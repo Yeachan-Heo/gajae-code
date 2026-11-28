@@ -277,8 +277,9 @@ const operatorEffort = (added: Added[]) =>
  * editor and must not be submitted.
  */
 /**
- * `parentSession` is an opaque lineage string (docs/session.md): the shared route records the
- * source id, the direct route the source's transcript path. Either names the source.
+ * `parentSession` is an opaque lineage string (docs/session.md): a fork records the source's
+ * transcript path, and one written by the removed shared route recorded the source id. Either
+ * names the source.
  */
 function namesParent(parentSession: string | undefined, sourceId: string, sourceFile: string): boolean {
 	return (
