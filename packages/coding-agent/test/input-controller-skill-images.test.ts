@@ -32,12 +32,15 @@ function createContext(opts: {
 	extensionRunner?: unknown;
 	compacting?: boolean;
 	activeBtw?: boolean;
+	/** Switch session on this getCwd call, which the skill path makes between its awaits. */
+	switchSessionOnCwdCall?: number;
 }) {
 	const customMessages: { content: unknown }[] = [];
 	const prompts: { text: string; options: { images?: PendingImages } | undefined }[] = [];
 	const followUps: { text: string; images: PendingImages | undefined }[] = [];
 	const showWarning = vi.fn();
 	const sessionId = { current: "session-a" };
+	let cwdCalls = 0;
 
 	// The real editor reports onChange("") when its buffer is emptied, which defers
 	// a pendingImages reset to a microtask. A controller that reads the images
@@ -83,7 +86,11 @@ function createContext(opts: {
 		},
 		settings: { get: () => undefined },
 		sessionManager: {
-			getCwd: () => process.cwd(),
+			getCwd: () => {
+				cwdCalls += 1;
+				if (cwdCalls === opts.switchSessionOnCwdCall) sessionId.current = "session-b";
+				return process.cwd();
+			},
 			getSessionName: () => "named",
 			getSessionId: () => sessionId.current,
 		},
@@ -101,6 +108,8 @@ function createContext(opts: {
 		hasActiveBtw: () => opts.activeBtw ?? false,
 		handleBtwFollowUp: vi.fn(async () => "accepted" as const),
 		queueCompactionMessage: vi.fn(),
+		handleBashCommand: vi.fn(async () => {}),
+		handlePythonCommand: vi.fn(async () => {}),
 	} as unknown as InteractiveModeContext;
 
 	return { ctx, editor: editor as typeof stubEditor, customMessages, prompts, followUps, showWarning, sessionId };
@@ -874,5 +883,66 @@ describe("InputController skill command images", () => {
 		release.resolve();
 		await oldFollowUp;
 		expect(stub.prompts.map(prompt => prompt.text)).toEqual(["new session draft"]);
+	});
+
+	it("drops an Enter skill submission whose session ended during skill preparation", async () => {
+		// The 2nd getCwd call is the prompt build, after the activation await and before dispatch.
+		const stub = createContext({ skillCommands, pendingImages: [IMAGE], switchSessionOnCwdCall: 2 });
+		const controller = new InputController(stub.ctx);
+		controller.setupEditorSubmitHandler();
+		await stub.editor.onSubmit?.("/skill:test-skill look at [image 1]");
+
+		expect(stub.sessionId.current).toBe("session-b");
+		expect(stub.customMessages).toHaveLength(0);
+	});
+
+	it("drops an Alt+Enter skill submission whose session ended during skill preparation", async () => {
+		const stub = createContext({
+			skillCommands,
+			pendingImages: [IMAGE],
+			streaming: true,
+			realEditor: true,
+			switchSessionOnCwdCall: 2,
+		});
+		const controller = new InputController(stub.ctx);
+		stub.ctx.editor.setText("/skill:test-skill look at [image 1]");
+		await controller.handleFollowUp();
+
+		expect(stub.sessionId.current).toBe("session-b");
+		expect(stub.customMessages).toHaveLength(0);
+	});
+
+	it("drops an Enter submission whose session ended during the input extension", async () => {
+		const release = Promise.withResolvers<void>();
+		const extensionRunner = {
+			hasHandlers: (event: string) => event === "input",
+			getShortcuts: () => [],
+			emitInput: vi.fn(async () => {
+				await release.promise;
+				return {};
+			}),
+		};
+		const stub = createContext({ skillCommands, pendingImages: [IMAGE], extensionRunner });
+		const controller = new InputController(stub.ctx);
+		controller.setupEditorSubmitHandler();
+		const pending = stub.editor.onSubmit?.("/skill:test-skill look at [image 1]");
+		stub.sessionId.current = "session-b";
+		release.resolve();
+		await pending;
+
+		expect(stub.customMessages).toHaveLength(0);
+	});
+
+	it("lets a shell or eval command carry a literal [image N] when nothing is attached", async () => {
+		const shell = await submit("!echo '[image 1]'", []);
+		expect(shell.ctx.handleBashCommand).toHaveBeenCalledWith("echo '[image 1]'", false);
+		expect(shell.showWarning).not.toHaveBeenCalled();
+
+		const evalRun = await submit("$print('[image 1]')", []);
+		expect(evalRun.ctx.handlePythonCommand).toHaveBeenCalledWith("print('[image 1]')", false);
+		expect(evalRun.showWarning).not.toHaveBeenCalled();
+
+		const prompt = await submit("is this fixed? [image 1]", []);
+		expect(prompt.showWarning).toHaveBeenCalledTimes(1);
 	});
 });

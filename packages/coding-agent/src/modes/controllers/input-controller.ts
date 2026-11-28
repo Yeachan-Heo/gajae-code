@@ -1143,7 +1143,11 @@ export class InputController {
 		}
 
 		const pendingImages = this.ctx.pendingImages;
+		const submittedSessionId = this.ctx.sessionManager.getSessionId();
 		const extensionResult = await this.#applyInputExtensions(text, pendingImages);
+		// New Session reuses this AgentSession and does not cancel a pending extension call. A
+		// submission made in the old session must not be delivered into its successor.
+		if (this.ctx.sessionManager.getSessionId() !== submittedSessionId) return;
 		if (extensionResult.handled) {
 			if (extensionResult.handledText) {
 				this.ctx.addMessageToChat({
@@ -1180,7 +1184,14 @@ export class InputController {
 			text = slashResult;
 		}
 
-		if (this.#rejectUnattachedImageReferences(text, effectiveImages, composer)) return;
+		// Shell and eval input is handled locally and never carries images, so a literal
+		// `[image N]` in it is not a missing attachment. Everything else is model-bound.
+		const isLocalCommand = submittedBashMode || text.startsWith("!") || text.startsWith("$");
+		if (!isLocalCommand && this.#rejectUnattachedImageReferences(text, effectiveImages, composer)) return;
+
+		// The slash command above may have switched sessions on purpose and handed back text, so
+		// the skill dispatch is bound to the session as it is now.
+		const dispatchSessionId = this.ctx.sessionManager.getSessionId();
 
 		// Handle skill commands (/skill:name [args]). While streaming, Enter
 		// honors `busyPromptMode`: "steer" interrupts the active turn, "queue"
@@ -1188,7 +1199,14 @@ export class InputController {
 		// a few lines below at the streaming branch). Explicit queue shortcuts
 		// route through `handleFollowUp` and dispatch as `followUp`.
 		if (
-			await this.#invokeSkillCommand(text, this.#busyStreamingBehavior(), composer, pendingImages, effectiveImages)
+			await this.#invokeSkillCommand(
+				text,
+				dispatchSessionId,
+				this.#busyStreamingBehavior(),
+				composer,
+				pendingImages,
+				effectiveImages,
+			)
 		) {
 			return;
 		}
@@ -1779,6 +1797,7 @@ export class InputController {
 	 */
 	async #invokeSkillCommand(
 		text: string,
+		sessionId: string,
 		streamingBehavior: "steer" | "followUp",
 		options?: ComposerSubmissionOptions,
 		pendingImages: InteractiveModeContext["pendingImages"] = this.ctx.pendingImages,
@@ -1819,6 +1838,9 @@ export class InputController {
 					cwd: this.ctx.sessionManager.getCwd(),
 					sessionId: this.ctx.session.sessionId,
 				});
+				// Activation and prompt building await. New Session can finish meanwhile, and this
+				// AgentSession accepts the dispatch afterwards, so images would reach the successor.
+				if (this.ctx.sessionManager.getSessionId() !== sessionId) return true;
 				const details: SkillPromptDetails = built.details;
 				const displayText = `/${invocation.commandName}${activationResult.cleanedArgs ? ` ${activationResult.cleanedArgs}` : ""}`;
 				// When the agent is streaming, register a compact slash-form text as
@@ -1975,6 +1997,7 @@ export class InputController {
 		if (
 			await this.#invokeSkillCommand(
 				text,
+				submittedSessionId,
 				"followUp",
 				undefined,
 				pendingImages,
