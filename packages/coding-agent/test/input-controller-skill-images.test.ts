@@ -1559,4 +1559,61 @@ describe("InputController skill command images", () => {
 
 		expect(stub.ctx.editor.getText()).toBe("newer draft");
 	});
+
+	it("keeps a pending follow-up when an interrupt happened in another session before the user came back", async () => {
+		const release = Promise.withResolvers<void>();
+		const extensionRunner = {
+			hasHandlers: (event: string) => event === "input",
+			getShortcuts: () => [],
+			emitInput: vi.fn(async () => {
+				await release.promise;
+				return {};
+			}),
+		};
+		const stub = createContext({
+			skillCommands,
+			pendingImages: [],
+			streaming: true,
+			realEditor: true,
+			extensionRunner,
+		});
+		const controller = new InputController(stub.ctx);
+		stub.ctx.editor.setText("draft in A");
+		const pending = controller.handleFollowUp();
+		// The user switches to B and interrupts B's turn, then returns to A before A's extension settles.
+		stub.sessionId.current = "session-b";
+		controller.restoreQueuedMessagesToEditor({ abort: true });
+		stub.sessionId.current = "session-a";
+		release.resolve();
+		await pending;
+
+		expect(stub.prompts.map(prompt => prompt.text)).toEqual(["draft in A"]);
+	});
+
+	it("still cancels a pending follow-up when the interrupt happens in its own session", async () => {
+		const release = Promise.withResolvers<void>();
+		const extensionRunner = {
+			hasHandlers: (event: string) => event === "input",
+			getShortcuts: () => [],
+			emitInput: vi.fn(async () => {
+				await release.promise;
+				return {};
+			}),
+		};
+		const stub = createContext({
+			skillCommands,
+			pendingImages: [],
+			streaming: true,
+			realEditor: true,
+			extensionRunner,
+		});
+		const controller = new InputController(stub.ctx);
+		stub.ctx.editor.setText("draft in A");
+		const pending = controller.handleFollowUp();
+		controller.restoreQueuedMessagesToEditor({ abort: true });
+		release.resolve();
+		await pending;
+
+		expect(stub.prompts).toHaveLength(0);
+	});
 });

@@ -677,11 +677,20 @@ export class InputController {
 		});
 	}
 
-	/** Counts user interrupts so work still waiting on an input extension can tell it was cancelled. */
-	#interruptCount = 0;
+	/**
+	 * Counts user interrupts per session so work still waiting on an input extension can tell it
+	 * was cancelled. One count for the whole controller would let an interrupt in another session
+	 * cancel a follow-up that belongs to this one.
+	 */
+	#interruptCounts = new Map<string, number>();
+
+	#interruptCountFor(sessionId: string): number {
+		return this.#interruptCounts.get(sessionId) ?? 0;
+	}
 
 	#abortInteractive(options?: { silent?: boolean }): Promise<void> {
-		this.#interruptCount += 1;
+		const sessionId = this.ctx.sessionManager.getSessionId();
+		this.#interruptCounts.set(sessionId, this.#interruptCountFor(sessionId) + 1);
 		this.#cancelPendingFollowUp();
 		return this.ctx.session.abort({
 			timeoutMs: INTERACTIVE_ABORT_CLEANUP_TIMEOUT_MS,
@@ -1983,7 +1992,7 @@ export class InputController {
 		}
 		const claim = { draft, pendingImages, sessionId: submittedSessionId, cancelled: false };
 		this.#followUpClaims.set(submittedSessionId, claim);
-		const interruptsBefore = this.#interruptCount;
+		const interruptsBefore = this.#interruptCountFor(submittedSessionId);
 		let extensionResult: InputExtensionResult | undefined;
 		try {
 			// A retry queued behind a cancelled call must not reach the extensions either.
@@ -2007,7 +2016,7 @@ export class InputController {
 		}
 		// Esc aborted the run while this follow-up was still outside the session queue, so
 		// nothing could restore it. Keep the draft in the composer instead of starting a new run.
-		if (this.#interruptCount !== interruptsBefore) {
+		if (this.#interruptCountFor(submittedSessionId) !== interruptsBefore) {
 			this.ctx.showStatus("Follow-up cancelled by the interrupt. The draft is still in the editor.");
 			return;
 		}
