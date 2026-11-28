@@ -1132,4 +1132,65 @@ describe("InputController skill command images", () => {
 		const inA = stub.prompts.map(prompt => prompt.text).filter(text => text !== "message in B");
 		expect(inA).toEqual(["first follow-up", "later message in A"]);
 	});
+
+	it("accepts a new Alt+Enter in the same session after Ctrl+C cancelled a follow-up still waiting on its extension", async () => {
+		const release = Promise.withResolvers<void>();
+		const extensionRunner = {
+			hasHandlers: (event: string) => event === "input",
+			getShortcuts: () => [],
+			emitInput: vi.fn(async (text: string) => {
+				if (text === "cancelled draft") await release.promise;
+				return {};
+			}),
+		};
+		const stub = createContext({
+			skillCommands,
+			pendingImages: [],
+			streaming: true,
+			realEditor: true,
+			extensionRunner,
+		});
+		const controller = new InputController(stub.ctx);
+		stub.ctx.editor.setText("cancelled draft");
+		const cancelled = controller.handleFollowUp();
+		controller.handleCtrlC();
+		stub.ctx.editor.setText("cancelled draft");
+		const retry = controller.handleFollowUp();
+		release.resolve();
+		await Promise.all([cancelled, retry]);
+
+		// Only the retry is delivered, once; the cancelled one is dropped.
+		expect(stub.prompts.map(prompt => prompt.text)).toEqual(["cancelled draft"]);
+		expect(stub.ctx.showStatus).not.toHaveBeenCalledWith("A queued follow-up is already being prepared.");
+	});
+
+	it("accepts an Enter retry of the same draft after Esc interrupted a follow-up still waiting on its extension", async () => {
+		const release = Promise.withResolvers<void>();
+		const extensionRunner = {
+			hasHandlers: (event: string) => event === "input",
+			getShortcuts: () => [],
+			emitInput: vi.fn(async () => {
+				await release.promise;
+				return {};
+			}),
+		};
+		const stub = createContext({
+			skillCommands,
+			pendingImages: [],
+			streaming: true,
+			realEditor: true,
+			extensionRunner,
+		});
+		const controller = new InputController(stub.ctx);
+		controller.setupEditorSubmitHandler();
+		stub.ctx.editor.setText("interrupted draft");
+		const interrupted = controller.handleFollowUp();
+		controller.restoreQueuedMessagesToEditor({ abort: true });
+		const retry = stub.editor.onSubmit?.("interrupted draft");
+		release.resolve();
+		await Promise.all([interrupted, retry]);
+
+		expect(stub.prompts.map(prompt => prompt.text)).toEqual(["interrupted draft"]);
+		expect(stub.ctx.showStatus).not.toHaveBeenCalledWith("The queued follow-up is still being prepared.");
+	});
 });

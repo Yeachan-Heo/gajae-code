@@ -679,6 +679,7 @@ export class InputController {
 
 	#abortInteractive(options?: { silent?: boolean }): Promise<void> {
 		this.#interruptCount += 1;
+		this.#cancelPendingFollowUp();
 		return this.ctx.session.abort({
 			timeoutMs: INTERACTIVE_ABORT_CLEANUP_TIMEOUT_MS,
 			cause: "user_interrupt",
@@ -1089,6 +1090,7 @@ export class InputController {
 		// so the successor session must not be refused because of it.
 		if (
 			claim &&
+			!claim.cancelled &&
 			claim.sessionId === this.ctx.sessionManager.getSessionId() &&
 			text === claim.draft &&
 			this.ctx.pendingImages === claim.pendingImages
@@ -1947,7 +1949,12 @@ export class InputController {
 		// New Session aborts the run but not a pending input extension, and it reuses this
 		// AgentSession, so bind the submission to the session it was made in.
 		const submittedSessionId = this.ctx.sessionManager.getSessionId();
-		if (this.#followUpClaim?.sessionId === submittedSessionId) {
+		// A cancelled claim only waits for its extension to settle; it must not refuse a retry.
+		if (
+			this.#followUpClaim &&
+			!this.#followUpClaim.cancelled &&
+			this.#followUpClaim.sessionId === submittedSessionId
+		) {
 			this.ctx.showStatus("A queued follow-up is already being prepared.");
 			return;
 		}
