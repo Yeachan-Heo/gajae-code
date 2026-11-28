@@ -1121,6 +1121,10 @@ export class InputController {
 		}
 
 		if (/^\/btw(?:\s|$)/.test(text)) {
+			// The side chat takes text only, and the builtin clears the editor, so a placeholder
+			// with no image or an attached image is refused here while the draft can still be kept.
+			if (this.#rejectUnattachedImageReferences(text, this.ctx.pendingImages, composer)) return;
+			if (this.#rejectImagesForBtw(text, this.ctx.pendingImages, composer)) return;
 			const slashResult = await executeBuiltinSlashCommand(text, {
 				ctx: this.ctx,
 				handleBackgroundCommand: () => this.handleBackgroundCommand(),
@@ -1843,8 +1847,8 @@ export class InputController {
 		// before its first await: clearing the editor makes onChange("") schedule a
 		// microtask that empties `ctx.pendingImages`, so reading it here finds nothing.
 		const imagesByInvocation = invocations.map(invocation => {
-			const visible = this.#visiblePendingImagesForText(invocation.args, effectiveImages);
-			return visible ? [...visible] : undefined;
+			const referenced = this.#referencedImagesForText(invocation.args, effectiveImages);
+			return referenced.length > 0 ? referenced : undefined;
 		});
 		const ownsComposer = !options || this.#canModifyComposer(options);
 		// Without composer options this is the queued follow-up shortcut, which awaits input
@@ -1891,8 +1895,16 @@ export class InputController {
 				}
 				const isLast = index === invocations.length - 1;
 				const images = imagesByInvocation[index];
+				// Images follow the order the args reference them, which need not be slot order, so
+				// each one is preceded by its `[image N]` label and the args keep their meaning.
 				const content = images?.length
-					? [{ type: "text" as const, text: built.message }, ...images]
+					? [
+							{ type: "text" as const, text: built.message },
+							...images.flatMap(({ number, image }) => [
+								{ type: "text" as const, text: `[image ${number}]` },
+								image,
+							]),
+						]
 					: built.message;
 				if (!this.ctx.session.isStreaming && !isLast) {
 					await this.ctx.session.sendCustomMessage({
@@ -2608,15 +2620,12 @@ export class InputController {
 		return selected;
 	}
 
-	#visiblePendingImagesForText(
+	/** The attached images `text` names, in reference order, each with the `[image N]` number it was named by. */
+	#referencedImagesForText(
 		text: string,
 		pendingImages: InteractiveModeContext["pendingImages"] = this.ctx.pendingImages,
-	): InteractiveModeContext["pendingImages"] | undefined {
-		if (pendingImages.length === 0) {
-			return undefined;
-		}
-
-		const images: InteractiveModeContext["pendingImages"] = [];
+	): { number: number; image: InteractiveModeContext["pendingImages"][number] }[] {
+		const referenced: { number: number; image: InteractiveModeContext["pendingImages"][number] }[] = [];
 		const seenImageIndexes = new Set<number>();
 		for (const placeholderNumber of imageReferenceNumbers(text)) {
 			const imageIndex = placeholderNumber - 1;
@@ -2625,10 +2634,17 @@ export class InputController {
 			}
 			const image = pendingImages[imageIndex];
 			if (!image) continue;
-			images.push(image);
+			referenced.push({ number: placeholderNumber, image });
 			seenImageIndexes.add(imageIndex);
 		}
+		return referenced;
+	}
 
+	#visiblePendingImagesForText(
+		text: string,
+		pendingImages: InteractiveModeContext["pendingImages"] = this.ctx.pendingImages,
+	): InteractiveModeContext["pendingImages"] | undefined {
+		const images = this.#referencedImagesForText(text, pendingImages).map(({ image }) => image);
 		return images.length > 0 ? images : undefined;
 	}
 

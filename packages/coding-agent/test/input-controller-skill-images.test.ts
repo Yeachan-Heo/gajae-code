@@ -116,6 +116,7 @@ function createContext(opts: {
 		withLocalSubmission: async (_text: string, fn: () => unknown) => fn(),
 		hasActiveBtw: () => opts.activeBtw ?? false,
 		handleBtwFollowUp: vi.fn(async () => "accepted" as const),
+		handleBtwCommand: vi.fn(async () => {}),
 		queueCompactionMessage: vi.fn(),
 		lastSigintTime: 0,
 		clearEditor: vi.fn(() => {
@@ -1330,5 +1331,50 @@ describe("InputController skill command images", () => {
 		await controller.handleFollowUp();
 
 		expect(stub.followUps.map(followUp => followUp.text)).toEqual(["a plain follow up"]);
+	});
+
+	it("keeps an initial /btw draft with an unattached placeholder instead of starting a text-only chat", async () => {
+		const stub = createContext({ skillCommands, pendingImages: [], realEditor: true });
+		const controller = new InputController(stub.ctx);
+		controller.setupEditorSubmitHandler();
+		stub.ctx.editor.setText("/btw inspect [image 1]");
+		await stub.ctx.editor.onSubmit?.("/btw inspect [image 1]");
+
+		expect(stub.ctx.handleBtwCommand).not.toHaveBeenCalled();
+		expect(stub.showWarning).toHaveBeenCalledTimes(1);
+		expect(stub.ctx.editor.getText()).toBe("/btw inspect [image 1]");
+	});
+
+	it("keeps an initial /btw draft and its image instead of dropping the attachment", async () => {
+		const pendingImages = [IMAGE];
+		const stub = createContext({ skillCommands, pendingImages, realEditor: true });
+		const controller = new InputController(stub.ctx);
+		controller.setupEditorSubmitHandler();
+		stub.ctx.editor.setText("/btw inspect [image 1]");
+		await stub.ctx.editor.onSubmit?.("/btw inspect [image 1]");
+
+		expect(stub.ctx.handleBtwCommand).not.toHaveBeenCalled();
+		expect(stub.showWarning).toHaveBeenCalledTimes(1);
+		expect(stub.ctx.editor.getText()).toBe("/btw inspect [image 1]");
+		expect(stub.ctx.pendingImages).toEqual([IMAGE]);
+	});
+
+	it("still opens /btw for a plain question", async () => {
+		const stub = createContext({ skillCommands, pendingImages: [], realEditor: true });
+		const controller = new InputController(stub.ctx);
+		controller.setupEditorSubmitHandler();
+		stub.ctx.editor.setText("/btw what is this");
+		await stub.ctx.editor.onSubmit?.("/btw what is this");
+
+		expect(stub.ctx.handleBtwCommand).toHaveBeenCalledWith("what is this");
+	});
+
+	it("labels each skill image with its [image N] slot when the args reference them out of order", async () => {
+		const { customMessages } = await submit("/skill:test-skill compare [image 2] to [image 1]", [IMAGE, OTHER_IMAGE]);
+
+		const content = customMessages[0]?.content as { type: string; text?: string }[];
+		const tail = content.slice(1).map(part => (part.type === "text" ? part.text : part));
+		// The payload follows the reference order; each image is introduced by the label the text uses for it.
+		expect(tail).toEqual(["[image 2]", OTHER_IMAGE, "[image 1]", IMAGE]);
 	});
 });
