@@ -111,4 +111,4 @@ Under the default `enforce` a second gjc writer is refused before it opens, so t
 
 ## History
 
-This page replaces `docs/session-shared-branches.md`. That page planned to let several processes write one managed session, each on its own branch, by publishing every write through a short cross-process transaction ("shared publication"). Single-owner claims replaced that plan: with one writer per session there are no concurrent branches to merge, so the shared-publication layer was removed and every session writes through the one path described here. The managed-store protections above stay.
+This page replaces the former "shared session branches" page. That page planned to let several processes write one managed session, each on its own branch, by publishing every write through a short cross-process transaction ("shared publication"). Single-owner claims replaced that plan: with one writer per session there are no concurrent branches to merge, so the shared-publication layer was removed and every session writes through the one path described here. The managed-store protections above stay.
