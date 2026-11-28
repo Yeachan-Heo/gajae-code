@@ -110,6 +110,10 @@ function createContext(opts: {
 		hasActiveBtw: () => opts.activeBtw ?? false,
 		handleBtwFollowUp: vi.fn(async () => "accepted" as const),
 		queueCompactionMessage: vi.fn(),
+		lastSigintTime: 0,
+		clearEditor: vi.fn(() => {
+			ctx.editor.setText("");
+		}),
 		handleBashCommand: vi.fn(async () => {}),
 		handlePythonCommand: vi.fn(async () => {}),
 	} as unknown as InteractiveModeContext;
@@ -723,9 +727,10 @@ describe("InputController skill command images", () => {
 		stub.ctx.editor.setText("first");
 		const followUp = controller.handleFollowUp();
 		stub.ctx.editor.setText("");
-		await stub.editor.onSubmit?.("second");
+		// Submissions are preprocessed in order, so the second waits for the first's extension.
+		const second = stub.editor.onSubmit?.("second");
 		release.resolve();
-		await followUp;
+		await Promise.all([followUp, second]);
 
 		// The claim covers only the draft being prepared; a different draft is not blocked by it.
 		expect(stub.prompts.map(prompt => prompt.text).sort()).toEqual(["first", "second"]);
@@ -1002,5 +1007,63 @@ describe("InputController skill command images", () => {
 		await pending;
 
 		expect(stub.prompts.map(prompt => prompt.text)).toEqual(["follow up after the stream"]);
+	});
+
+	it("delivers an Enter submission after an earlier Alt+Enter follow-up still waiting on its extension", async () => {
+		const releaseFirst = Promise.withResolvers<void>();
+		const extensionRunner = {
+			hasHandlers: (event: string) => event === "input",
+			getShortcuts: () => [],
+			emitInput: vi.fn(async (text: string) => {
+				if (text === "first follow-up") await releaseFirst.promise;
+				return {};
+			}),
+		};
+		const stub = createContext({
+			skillCommands,
+			pendingImages: [],
+			streaming: true,
+			realEditor: true,
+			extensionRunner,
+		});
+		const controller = new InputController(stub.ctx);
+		controller.setupEditorSubmitHandler();
+		stub.ctx.editor.setText("first follow-up");
+		const first = controller.handleFollowUp();
+		const second = stub.editor.onSubmit?.("second message");
+		releaseFirst.resolve();
+		await Promise.all([first, second]);
+
+		expect(stub.prompts.map(prompt => prompt.text)).toEqual(["first follow-up", "second message"]);
+	});
+
+	it("drops an Alt+Enter follow-up whose composer draft was cleared while its extension was pending", async () => {
+		const release = Promise.withResolvers<void>();
+		const extensionRunner = {
+			hasHandlers: (event: string) => event === "input",
+			getShortcuts: () => [],
+			emitInput: vi.fn(async () => {
+				await release.promise;
+				return {};
+			}),
+		};
+		const stub = createContext({
+			skillCommands,
+			pendingImages: [],
+			streaming: true,
+			realEditor: true,
+			extensionRunner,
+		});
+		const controller = new InputController(stub.ctx);
+		stub.ctx.editor.setText("draft the user then cleared");
+		const pending = controller.handleFollowUp();
+		// Ctrl+C clears the composer on purpose; the follow-up must not reappear afterwards.
+		controller.handleCtrlC();
+		release.resolve();
+		await pending;
+
+		expect(stub.prompts).toHaveLength(0);
+		expect(stub.followUps).toHaveLength(0);
+		expect(stub.ctx.editor.getText()).toBe("");
 	});
 });

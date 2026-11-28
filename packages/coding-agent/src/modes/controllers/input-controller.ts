@@ -385,7 +385,7 @@ export class InputController {
 	 * holds the claim is the only one allowed to send it.
 	 */
 	#followUpClaim:
-		| { draft: string; pendingImages: InteractiveModeContext["pendingImages"]; sessionId: string }
+		| { draft: string; pendingImages: InteractiveModeContext["pendingImages"]; sessionId: string; cancelled: boolean }
 		| undefined;
 
 	#resetEscapeGestures(): void {
@@ -685,7 +685,13 @@ export class InputController {
 			silent: options?.silent,
 		});
 	}
+	/** An explicit composer clear discards a follow-up still waiting on input extensions. */
+	#cancelPendingFollowUp(): void {
+		if (this.#followUpClaim) this.#followUpClaim.cancelled = true;
+	}
+
 	#clearComposer(): void {
+		this.#cancelPendingFollowUp();
 		const text = this.ctx.editor.getText();
 		if (text.trim()) {
 			this.ctx.editor.addToHistory(text);
@@ -1148,7 +1154,7 @@ export class InputController {
 
 		const pendingImages = this.ctx.pendingImages;
 		const submittedSessionId = this.ctx.sessionManager.getSessionId();
-		const extensionResult = await this.#applyInputExtensions(text, pendingImages);
+		const extensionResult = await this.#applyInputExtensionsInOrder(text, pendingImages);
 		// New Session reuses this AgentSession and does not cancel a pending extension call. A
 		// submission made in the old session must not be delivered into its successor.
 		if (this.ctx.sessionManager.getSessionId() !== submittedSessionId) return;
@@ -1380,6 +1386,7 @@ export class InputController {
 		if (now - this.ctx.lastSigintTime < 500) {
 			void this.ctx.shutdown();
 		} else {
+			this.#cancelPendingFollowUp();
 			this.ctx.clearEditor();
 			this.ctx.lastSigintTime = now;
 		}
@@ -1931,12 +1938,12 @@ export class InputController {
 			this.ctx.showStatus("A queued follow-up is already being prepared.");
 			return;
 		}
-		const claim = { draft, pendingImages, sessionId: submittedSessionId };
+		const claim = { draft, pendingImages, sessionId: submittedSessionId, cancelled: false };
 		this.#followUpClaim = claim;
 		const interruptsBefore = this.#interruptCount;
 		let extensionResult: InputExtensionResult;
 		try {
-			extensionResult = await this.#applyInputExtensions(draft, pendingImages);
+			extensionResult = await this.#applyInputExtensionsInOrder(draft, pendingImages);
 		} finally {
 			if (this.#followUpClaim === claim) this.#followUpClaim = undefined;
 		}
@@ -1949,6 +1956,8 @@ export class InputController {
 			this.ctx.showStatus("Follow-up cancelled by the interrupt. The draft is still in the editor.");
 			return;
 		}
+		// The user cleared the composer on purpose while the extensions ran (double Esc or Ctrl+C).
+		if (claim.cancelled) return;
 		if (extensionResult.handled) {
 			if (extensionResult.handledText) {
 				this.ctx.addMessageToChat({
@@ -2370,6 +2379,38 @@ export class InputController {
 	 */
 	#composerStillHolds(draft: string, pendingImages: InteractiveModeContext["pendingImages"]): boolean {
 		return this.ctx.editor.getText().trim() === draft && this.ctx.pendingImages === pendingImages;
+	}
+
+	/** Tail of the input-extension calls still running in one session, so its submissions are preprocessed in order. */
+	#extensionTail: { sessionId: string; done: Promise<void> } | undefined;
+
+	/**
+	 * Enter and Alt+Enter share this queue. Without it a later submission whose extension call
+	 * finishes first would reach the session before an earlier one still waiting on its own.
+	 * Only the extension phase is serialized, and only within one session: a call left running by
+	 * New Session must not hold up the successor. Dispatch is not held, so a long turn never blocks it.
+	 */
+	#applyInputExtensionsInOrder(
+		text: string,
+		pendingImages: InteractiveModeContext["pendingImages"],
+	): Promise<InputExtensionResult> {
+		const sessionId = this.ctx.sessionManager.getSessionId();
+		const previous = this.#extensionTail?.sessionId === sessionId ? this.#extensionTail.done : undefined;
+		const run = previous
+			? previous.then(() => this.#applyInputExtensions(text, pendingImages))
+			: this.#applyInputExtensions(text, pendingImages);
+		const tail = {
+			sessionId,
+			done: run.then(
+				() => undefined,
+				() => undefined,
+			),
+		};
+		this.#extensionTail = tail;
+		void tail.done.then(() => {
+			if (this.#extensionTail === tail) this.#extensionTail = undefined;
+		});
+		return run;
 	}
 
 	/**
