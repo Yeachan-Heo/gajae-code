@@ -1066,4 +1066,70 @@ describe("InputController skill command images", () => {
 		expect(stub.followUps).toHaveLength(0);
 		expect(stub.ctx.editor.getText()).toBe("");
 	});
+
+	it("keeps the draft and warns before a handling input extension can consume an unattached placeholder", async () => {
+		const extensionRunner = {
+			hasHandlers: (event: string) => event === "input",
+			getShortcuts: () => [],
+			emitInput: vi.fn(async () => ({ handled: true })),
+		};
+		const stub = createContext({ skillCommands, pendingImages: [], realEditor: true, extensionRunner });
+		const controller = new InputController(stub.ctx);
+		controller.setupEditorSubmitHandler();
+		stub.ctx.editor.setText("inspect [image 1]");
+		stub.ctx.editor.handleInput("\r");
+		await Bun.sleep(20);
+
+		expect(extensionRunner.emitInput).not.toHaveBeenCalled();
+		expect(stub.showWarning).toHaveBeenCalledTimes(1);
+		expect(stub.ctx.editor.getText()).toBe("inspect [image 1]");
+	});
+
+	it("still lets a handling input extension consume a submission whose images are attached", async () => {
+		const extensionRunner = {
+			hasHandlers: (event: string) => event === "input",
+			getShortcuts: () => [],
+			emitInput: vi.fn(async () => ({ handled: true })),
+		};
+		const stub = createContext({ skillCommands, pendingImages: [IMAGE], extensionRunner });
+		const controller = new InputController(stub.ctx);
+		controller.setupEditorSubmitHandler();
+		await stub.editor.onSubmit?.("inspect [image 1]");
+
+		expect(extensionRunner.emitInput).toHaveBeenCalledTimes(1);
+		expect(stub.showWarning).not.toHaveBeenCalled();
+	});
+
+	it("keeps a pending follow-up ahead of a later submission after switching A to B and back to A", async () => {
+		const releaseFirst = Promise.withResolvers<void>();
+		const extensionRunner = {
+			hasHandlers: (event: string) => event === "input",
+			getShortcuts: () => [],
+			emitInput: vi.fn(async (text: string) => {
+				if (text === "first follow-up") await releaseFirst.promise;
+				return {};
+			}),
+		};
+		const stub = createContext({
+			skillCommands,
+			pendingImages: [],
+			streaming: true,
+			realEditor: true,
+			extensionRunner,
+		});
+		const controller = new InputController(stub.ctx);
+		controller.setupEditorSubmitHandler();
+		stub.ctx.editor.setText("first follow-up");
+		const first = controller.handleFollowUp();
+		// A -> B: a submission in session B takes its own slot, then the user returns to A.
+		stub.sessionId.current = "session-b";
+		await stub.editor.onSubmit?.("message in B");
+		stub.sessionId.current = "session-a";
+		const later = stub.editor.onSubmit?.("later message in A");
+		releaseFirst.resolve();
+		await Promise.all([first, later]);
+
+		const inA = stub.prompts.map(prompt => prompt.text).filter(text => text !== "message in B");
+		expect(inA).toEqual(["first follow-up", "later message in A"]);
+	});
 });

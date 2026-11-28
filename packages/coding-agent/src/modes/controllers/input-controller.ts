@@ -1153,6 +1153,15 @@ export class InputController {
 		}
 
 		const pendingImages = this.ctx.pendingImages;
+		// A handled input extension consumes the draft and never reaches the check after the
+		// extension, so an unresolved placeholder is refused before an extension can see it.
+		if (
+			this.ctx.session.extensionRunner?.hasHandlers("input") &&
+			!this.#isLocalCommandInput(text, submittedBashMode) &&
+			this.#rejectUnattachedImageReferences(text, pendingImages, composer)
+		) {
+			return;
+		}
 		const submittedSessionId = this.ctx.sessionManager.getSessionId();
 		const extensionResult = await this.#applyInputExtensionsInOrder(text, pendingImages);
 		// New Session reuses this AgentSession and does not cancel a pending extension call. A
@@ -1196,8 +1205,12 @@ export class InputController {
 
 		// Shell and eval input is handled locally and never carries images, so a literal
 		// `[image N]` in it is not a missing attachment. Everything else is model-bound.
-		const isLocalCommand = submittedBashMode || text.startsWith("!") || text.startsWith("$");
-		if (!isLocalCommand && this.#rejectUnattachedImageReferences(text, effectiveImages, composer)) return;
+		if (
+			!this.#isLocalCommandInput(text, submittedBashMode) &&
+			this.#rejectUnattachedImageReferences(text, effectiveImages, composer)
+		) {
+			return;
+		}
 
 		// The slash command above may have switched sessions on purpose and handed back text, so
 		// the skill dispatch is bound to the session as it is now.
@@ -2381,34 +2394,32 @@ export class InputController {
 		return this.ctx.editor.getText().trim() === draft && this.ctx.pendingImages === pendingImages;
 	}
 
-	/** Tail of the input-extension calls still running in one session, so its submissions are preprocessed in order. */
-	#extensionTail: { sessionId: string; done: Promise<void> } | undefined;
+	/** Tail of the input-extension calls still running, per session, so a session's submissions are preprocessed in order. */
+	#extensionTails = new Map<string, Promise<void>>();
 
 	/**
 	 * Enter and Alt+Enter share this queue. Without it a later submission whose extension call
 	 * finishes first would reach the session before an earlier one still waiting on its own.
 	 * Only the extension phase is serialized, and only within one session: a call left running by
-	 * New Session must not hold up the successor. Dispatch is not held, so a long turn never blocks it.
+	 * New Session must not hold up the successor, while returning to a session id (A to B to A) must
+	 * still wait behind that session's earlier call. Dispatch is not held, so a long turn never blocks it.
 	 */
 	#applyInputExtensionsInOrder(
 		text: string,
 		pendingImages: InteractiveModeContext["pendingImages"],
 	): Promise<InputExtensionResult> {
 		const sessionId = this.ctx.sessionManager.getSessionId();
-		const previous = this.#extensionTail?.sessionId === sessionId ? this.#extensionTail.done : undefined;
+		const previous = this.#extensionTails.get(sessionId);
 		const run = previous
 			? previous.then(() => this.#applyInputExtensions(text, pendingImages))
 			: this.#applyInputExtensions(text, pendingImages);
-		const tail = {
-			sessionId,
-			done: run.then(
-				() => undefined,
-				() => undefined,
-			),
-		};
-		this.#extensionTail = tail;
-		void tail.done.then(() => {
-			if (this.#extensionTail === tail) this.#extensionTail = undefined;
+		const done = run.then(
+			() => undefined,
+			() => undefined,
+		);
+		this.#extensionTails.set(sessionId, done);
+		void done.then(() => {
+			if (this.#extensionTails.get(sessionId) === done) this.#extensionTails.delete(sessionId);
 		});
 		return run;
 	}
@@ -2466,6 +2477,11 @@ export class InputController {
 	 * before `onSubmit`, so a submission that still owns the composer puts its text back,
 	 * unless the user already typed something new while the submission was pending.
 	 */
+	/** Shell and eval input is handled locally and never carries images. */
+	#isLocalCommandInput(text: string, bashMode: boolean): boolean {
+		return bashMode || text.startsWith("!") || text.startsWith("$");
+	}
+
 	#rejectUnattachedImageReferences(
 		text: string,
 		pendingImages: InteractiveModeContext["pendingImages"] = this.ctx.pendingImages,
