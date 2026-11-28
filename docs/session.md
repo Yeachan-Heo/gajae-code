@@ -593,7 +593,7 @@ Right before the final `fetch` hand-off (after transport transforms such as gzip
 
 ## Session ownership
 
-A persisted session is written by one process at a time. A process that opens a session for writing takes a claim on it, a kernel lock on a sidecar under `~/.gjc/runtime/session-owners/`; under the default `session.ownership.mode: enforce`, a second process that tries to write the same session is warned and offered Fork (or, for a host the broker launched, Continue here) instead. Remote clients attach to the owning process through the SDK broker and never write the session themselves. The managed store also refuses a write whose expected transcript identity no longer matches the file.
+A persisted session is written by one process at a time. A process that opens a session for writing takes a claim on it, a kernel lock on a sidecar under `~/.gjc/runtime/session-owners/`; under the default `session.ownership.mode: enforce`, a second process that tries to write the same session is refused before it writes: a terminal shows a warning that offers Fork (and Continue here when the holder is a host the broker launched), and `-p` or the SDK gets an error that names the holder. Remote clients attach to the owning process through the SDK broker and never write the session themselves. The managed store also refuses a write whose expected transcript identity no longer matches the file.
 
 The claims, the modes, the second-writer flow, remote attach, those store checks and the "Another process changed this session's transcript" stop are described in [Session ownership](session-ownership.md).
 
