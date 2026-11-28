@@ -1165,10 +1165,15 @@ export class InputController {
 			return;
 		}
 		const submittedSessionId = this.ctx.sessionManager.getSessionId();
+		const submittedLeafId = this.#currentLeafId();
 		const extensionResult = await this.#applyInputExtensionsInOrder(text, pendingImages);
 		// New Session reuses this AgentSession and does not cancel a pending extension call. A
 		// submission made in the old session must not be delivered into its successor.
 		if (this.ctx.sessionManager.getSessionId() !== submittedSessionId) return;
+		if (!this.#leafStillOnBranch(submittedLeafId)) {
+			this.#refuseAfterBranchChange(text, composer);
+			return;
+		}
 		if (extensionResult.handled) {
 			if (extensionResult.handledText) {
 				this.ctx.addMessageToChat({
@@ -1217,6 +1222,7 @@ export class InputController {
 		// The slash command above may have switched sessions on purpose and handed back text, so
 		// the skill dispatch is bound to the session as it is now.
 		const dispatchSessionId = this.ctx.sessionManager.getSessionId();
+		const dispatchLeafId = this.#currentLeafId();
 
 		// Handle skill commands (/skill:name [args]). While streaming, Enter
 		// honors `busyPromptMode`: "steer" interrupts the active turn, "queue"
@@ -1226,7 +1232,7 @@ export class InputController {
 		if (
 			await this.#invokeSkillCommand(
 				text,
-				dispatchSessionId,
+				{ sessionId: dispatchSessionId, leafId: dispatchLeafId },
 				this.#busyStreamingBehavior(),
 				composer,
 				pendingImages,
@@ -1823,7 +1829,7 @@ export class InputController {
 	 */
 	async #invokeSkillCommand(
 		text: string,
-		sessionId: string,
+		origin: { sessionId: string; leafId: string | null },
 		streamingBehavior: "steer" | "followUp",
 		options?: ComposerSubmissionOptions,
 		pendingImages: InteractiveModeContext["pendingImages"] = this.ctx.pendingImages,
@@ -1866,7 +1872,12 @@ export class InputController {
 				});
 				// Activation and prompt building await. New Session can finish meanwhile, and this
 				// AgentSession accepts the dispatch afterwards, so images would reach the successor.
-				if (this.ctx.sessionManager.getSessionId() !== sessionId) return true;
+				if (this.ctx.sessionManager.getSessionId() !== origin.sessionId) return true;
+				if (!this.#leafStillOnBranch(origin.leafId)) {
+					// The composer was cleared before the awaits, so hand the text back for resubmission.
+					this.#refuseAfterBranchChange(draftText ?? text, options);
+					return true;
+				}
 				const details: SkillPromptDetails = built.details;
 				const displayText = `/${invocation.commandName}${activationResult.cleanedArgs ? ` ${activationResult.cleanedArgs}` : ""}`;
 				// When the agent is streaming, register a compact slash-form text as
@@ -1949,6 +1960,7 @@ export class InputController {
 		// New Session aborts the run but not a pending input extension, and it reuses this
 		// AgentSession, so bind the submission to the session it was made in.
 		const submittedSessionId = this.ctx.sessionManager.getSessionId();
+		const submittedLeafId = this.#currentLeafId();
 		// A cancelled claim only waits for its extension to settle; it must not refuse a retry.
 		if (
 			this.#followUpClaim &&
@@ -1970,6 +1982,11 @@ export class InputController {
 		// The session changed during the wait. Sending now would deliver this session's text and
 		// images into its successor, and the composer already belongs to the new session.
 		if (this.ctx.sessionManager.getSessionId() !== submittedSessionId) return;
+		// Tree navigation moved the conversation to another branch; the draft is still in the editor.
+		if (!this.#leafStillOnBranch(submittedLeafId)) {
+			this.#refuseAfterBranchChange(draft);
+			return;
+		}
 		// Esc aborted the run while this follow-up was still outside the session queue, so
 		// nothing could restore it. Keep the draft in the composer instead of starting a new run.
 		if (this.#interruptCount !== interruptsBefore) {
@@ -2016,6 +2033,14 @@ export class InputController {
 		// including slash skill input, until the process settles instead of
 		// expanding a skill and starting a competing model turn.
 		if (this.ctx.session.isBashRunning || this.ctx.session.isEvalRunning) {
+			// The queue turns this text into a plain user message, so a skill command would reach the
+			// model as a literal slash command with its image and no skill prompt. Keep the draft.
+			if ((images?.length ?? 0) > 0 && parseSkillInvocations(text, this.ctx.skillCommands ?? new Map()).length > 0) {
+				this.ctx.showStatus(
+					"A skill command with images cannot be queued while a shell or eval command is running. Retry after it finishes.",
+				);
+				return;
+			}
 			this.ctx.editor.addToHistory(text);
 			this.#clearFollowUpComposer(draft, pendingImages);
 			await this.ctx.withLocalSubmission(
@@ -2037,7 +2062,7 @@ export class InputController {
 		if (
 			await this.#invokeSkillCommand(
 				text,
-				submittedSessionId,
+				{ sessionId: submittedSessionId, leafId: submittedLeafId },
 				"followUp",
 				undefined,
 				pendingImages,
@@ -2484,7 +2509,32 @@ export class InputController {
 	 * before `onSubmit`, so a submission that still owns the composer puts its text back,
 	 * unless the user already typed something new while the submission was pending.
 	 */
+	/** The history leaf a submission was made on, so a later navigation to another branch is detectable. */
+	#currentLeafId(): string | null {
+		return this.ctx.sessionManager.getLeafId();
+	}
+
+	/**
+	 * The submission's leaf is still on the active branch. The leaf legitimately moves forward while
+	 * the agent keeps writing, so equality is too strict; navigating to another branch is the case
+	 * that must be refused, and there the submission's leaf is no longer an ancestor of the current one.
+	 */
+	#leafStillOnBranch(submittedLeafId: string | null): boolean {
+		if (submittedLeafId === null) return true;
+		const current = this.#currentLeafId();
+		if (current === submittedLeafId) return true;
+		return this.ctx.sessionManager.getBranch().some(entry => entry.id === submittedLeafId);
+	}
+
 	/** Shell and eval input is handled locally and never carries images. */
+	/** Tree navigation moved the conversation to another branch while the submission was prepared. */
+	#refuseAfterBranchChange(text: string, composer?: ComposerSubmissionOptions): void {
+		if (composer && this.#canModifyComposer(composer) && this.ctx.editor.getText().trim().length === 0) {
+			this.ctx.editor.setText(text);
+		}
+		this.ctx.showWarning("The conversation branch changed while the message was being prepared. Send it again.");
+	}
+
 	#isLocalCommandInput(text: string, bashMode: boolean): boolean {
 		return bashMode || text.startsWith("!") || text.startsWith("$");
 	}

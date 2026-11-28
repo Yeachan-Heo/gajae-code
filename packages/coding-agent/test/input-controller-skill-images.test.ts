@@ -34,6 +34,8 @@ function createContext(opts: {
 	activeBtw?: boolean;
 	/** Switch session on this getCwd call, which the skill path makes between its awaits. */
 	switchSessionOnCwdCall?: number;
+	/** Navigate the history tree to a sibling branch on this getCwd call. */
+	navigateOnCwdCall?: number;
 }) {
 	const customMessages: { content: unknown }[] = [];
 	const prompts: { text: string; options: { images?: PendingImages } | undefined }[] = [];
@@ -41,6 +43,8 @@ function createContext(opts: {
 	const showWarning = vi.fn();
 	const sessionId = { current: "session-a" };
 	let cwdCalls = 0;
+	// The active history leaf and the entries from the root down to it, as getBranch reports them.
+	const leaf = { current: "leaf-1" as string | null, path: [{ id: "leaf-1" }] as { id: string }[] };
 
 	// The real editor reports onChange("") when its buffer is emptied, which defers
 	// a pendingImages reset to a microtask. A controller that reads the images
@@ -91,10 +95,13 @@ function createContext(opts: {
 			getCwd: () => {
 				cwdCalls += 1;
 				if (cwdCalls === opts.switchSessionOnCwdCall) sessionId.current = "session-b";
+				if (cwdCalls === opts.navigateOnCwdCall) navigate();
 				return process.cwd();
 			},
 			getSessionName: () => "named",
 			getSessionId: () => sessionId.current,
+			getLeafId: () => leaf.current,
+			getBranch: () => leaf.path,
 		},
 		showError: vi.fn(),
 		showWarning,
@@ -118,7 +125,21 @@ function createContext(opts: {
 		handlePythonCommand: vi.fn(async () => {}),
 	} as unknown as InteractiveModeContext;
 
-	return { ctx, editor: editor as typeof stubEditor, customMessages, prompts, followUps, showWarning, sessionId };
+	function navigate() {
+		leaf.current = "leaf-2";
+		leaf.path = [{ id: "other-root" }, { id: "leaf-2" }];
+	}
+	return {
+		ctx,
+		editor: editor as typeof stubEditor,
+		customMessages,
+		prompts,
+		followUps,
+		showWarning,
+		sessionId,
+		leaf,
+		navigate,
+	};
 }
 
 function imageBlocks(content: unknown): unknown[] {
@@ -1192,5 +1213,122 @@ describe("InputController skill command images", () => {
 
 		expect(stub.prompts.map(prompt => prompt.text)).toEqual(["interrupted draft"]);
 		expect(stub.ctx.showStatus).not.toHaveBeenCalledWith("The queued follow-up is still being prepared.");
+	});
+
+	it("refuses an Enter skill submission whose branch changed during skill preparation and hands the draft back", async () => {
+		// The 2nd getCwd call is the prompt build, after activation and before dispatch.
+		const stub = createContext({
+			skillCommands,
+			pendingImages: [IMAGE],
+			realEditor: true,
+			navigateOnCwdCall: 2,
+		});
+		const controller = new InputController(stub.ctx);
+		controller.setupEditorSubmitHandler();
+		stub.ctx.editor.setText("/skill:test-skill look at [image 1]");
+		stub.ctx.editor.handleInput("\r");
+		await Bun.sleep(30);
+
+		expect(stub.leaf.current).toBe("leaf-2");
+		expect(stub.customMessages).toHaveLength(0);
+		expect(stub.showWarning).toHaveBeenCalledTimes(1);
+		expect(stub.ctx.editor.getText()).toBe("/skill:test-skill look at [image 1]");
+	});
+
+	it("refuses an Alt+Enter skill submission whose branch changed during skill preparation", async () => {
+		const stub = createContext({
+			skillCommands,
+			pendingImages: [IMAGE],
+			streaming: true,
+			realEditor: true,
+			navigateOnCwdCall: 2,
+		});
+		const controller = new InputController(stub.ctx);
+		stub.ctx.editor.setText("/skill:test-skill look at [image 1]");
+		await controller.handleFollowUp();
+
+		expect(stub.customMessages).toHaveLength(0);
+		expect(stub.showWarning).toHaveBeenCalledTimes(1);
+	});
+
+	it("refuses an Alt+Enter follow-up whose branch changed while its input extension was pending", async () => {
+		const release = Promise.withResolvers<void>();
+		const extensionRunner = {
+			hasHandlers: (event: string) => event === "input",
+			getShortcuts: () => [],
+			emitInput: vi.fn(async () => {
+				await release.promise;
+				return {};
+			}),
+		};
+		const stub = createContext({
+			skillCommands,
+			pendingImages: [],
+			streaming: true,
+			realEditor: true,
+			extensionRunner,
+		});
+		const controller = new InputController(stub.ctx);
+		stub.ctx.editor.setText("follow up on the old branch");
+		const pending = controller.handleFollowUp();
+		stub.navigate();
+		release.resolve();
+		await pending;
+
+		expect(stub.prompts).toHaveLength(0);
+		expect(stub.showWarning).toHaveBeenCalledTimes(1);
+		expect(stub.ctx.editor.getText()).toBe("follow up on the old branch");
+	});
+
+	it("still sends when the leaf only moved forward on the same branch during the extension wait", async () => {
+		const release = Promise.withResolvers<void>();
+		const extensionRunner = {
+			hasHandlers: (event: string) => event === "input",
+			getShortcuts: () => [],
+			emitInput: vi.fn(async () => {
+				await release.promise;
+				return {};
+			}),
+		};
+		const stub = createContext({
+			skillCommands,
+			pendingImages: [],
+			streaming: true,
+			realEditor: true,
+			extensionRunner,
+		});
+		const controller = new InputController(stub.ctx);
+		stub.ctx.editor.setText("follow up while the agent keeps writing");
+		const pending = controller.handleFollowUp();
+		// The agent appends an entry: the new leaf descends from the submission's leaf.
+		stub.leaf.current = "leaf-3";
+		stub.leaf.path = [{ id: "leaf-1" }, { id: "leaf-3" }];
+		release.resolve();
+		await pending;
+
+		expect(stub.prompts.map(prompt => prompt.text)).toEqual(["follow up while the agent keeps writing"]);
+	});
+
+	it("keeps an image-bearing skill follow-up in the composer while a shell command is running", async () => {
+		const stub = createContext({ skillCommands, pendingImages: [IMAGE], streaming: true, realEditor: true });
+		(stub.ctx.session as { isBashRunning: boolean }).isBashRunning = true;
+		const controller = new InputController(stub.ctx);
+		stub.ctx.editor.setText("/skill:test-skill look at [image 1]");
+		await controller.handleFollowUp();
+
+		expect(stub.followUps).toHaveLength(0);
+		expect(stub.customMessages).toHaveLength(0);
+		expect(stub.ctx.editor.getText()).toBe("/skill:test-skill look at [image 1]");
+		expect(stub.ctx.showStatus).toHaveBeenCalled();
+	});
+
+	it("still queues a plain follow-up while a shell command is running", async () => {
+		const stub = createContext({ skillCommands, pendingImages: [], streaming: true, realEditor: true });
+		(stub.ctx.session as { isBashRunning: boolean }).isBashRunning = true;
+		const controller = new InputController(stub.ctx);
+		stub.ctx.editor.setText("a plain follow up");
+		await controller.handleFollowUp();
+
+		expect(stub.followUps.map(followUp => followUp.text)).toEqual(["a plain follow up"]);
 	});
 });
