@@ -34,7 +34,7 @@ afterEach(async () => {
 });
 
 async function fresh() {
-	const root = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-shared-graph-successor-"));
+	const root = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-session-graph-successor-"));
 	roots.push(root);
 	const cwd = path.join(root, "workspace");
 	const agentDir = path.join(root, "agent");

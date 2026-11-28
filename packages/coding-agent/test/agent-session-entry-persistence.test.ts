@@ -52,7 +52,7 @@ afterEach(async () => {
 });
 
 async function fixture() {
-	const root = await fs.mkdtemp(path.join(import.meta.dirname, ".tmp-shared-title-eligibility-"));
+	const root = await fs.mkdtemp(path.join(import.meta.dirname, ".tmp-agent-session-entry-persistence-"));
 	roots.push(root);
 	const cwd = path.join(root, "workspace");
 	const agentDir = path.join(root, "agent");
