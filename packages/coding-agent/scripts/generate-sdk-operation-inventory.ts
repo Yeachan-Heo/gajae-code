@@ -404,13 +404,13 @@ const LOCKED_EXCLUSIONS: Readonly<Record<string, string>> = {
 	"agent_session:setSessionAgentModelSelection":
 		"internal agent-model selection plumbing behind the reviewed model selection seams, not an independent public SDK operation",
 	"agent_session:appendCustomEntryForSession":
-		"internal session transcript appendfor in-process extension and controller writers, not a user-facing SDK control seam",
+		"internal session transcript append for in-process extension and controller writers, not a user-facing SDK control seam",
 	"agent_session:appendCustomEntryInBackground":
-		"internal session transcript appendfrom synchronous in-process call sites, not a user-facing SDK control seam",
+		"internal session transcript append from synchronous in-process call sites, not a user-facing SDK control seam",
 	"agent_session:appendMessageInBackground":
-		"internal session transcript appendfrom synchronous in-process call sites, not a user-facing SDK control seam",
+		"internal session transcript append from synchronous in-process call sites, not a user-facing SDK control seam",
 	"agent_session:appendMessageForSession":
-		"internal session transcript appendfor in-process writers, not a user-facing SDK control seam",
+		"internal session transcript append for in-process writers, not a user-facing SDK control seam",
 	"agent_session:appendSessionRecapForSession":
 		"internal session recap append behind the reviewed session recap surfaces, not an independent public SDK operation",
 	"agent_session:appendLabelChangeInBackground":
