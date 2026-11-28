@@ -951,42 +951,12 @@ export type ConfiguredModelChain = Pick<
 	"role" | "entries" | "origin" | "identity" | "explicitHead" | "cleared"
 >;
 
-/**
- * One entry of an admitted shared control publication
- * ({@link SessionManager.appendControlEntriesSharingSession}). Controls describe
- * their transcript effect as data so every control shares one admission path.
- */
-export type SharedControlEntry =
-	| { readonly type: "configured_model_chain"; readonly chain: ConfiguredModelChain }
-	| {
-			readonly type: "model_change";
-			readonly model: string;
-			readonly role: string;
-			readonly metadata?: { previousModel?: string; reason?: string; thinkingLevel?: string | null };
-	  }
-	| { readonly type: "model_role_clear"; readonly role: string }
-	| { readonly type: "thinking_level_change"; readonly level: string | undefined; readonly operatorIntent: boolean }
-	| { readonly type: "service_tier_change"; readonly serviceTier: ServiceTier | null }
-	| { readonly type: "custom"; readonly customType: string; readonly data: unknown }
-	/**
-	 * A parentless `context_clear` root: it starts this opener's fresh active branch. Only
-	 * valid as the first entry of a publication; later entries descend from it.
-	 */
-	| { readonly type: "context_clear"; readonly data: Record<string, unknown> | undefined };
-
 export interface DefaultModelSelectionEntriesOptions {
 	readonly appendThinkingLevel: boolean;
 	readonly appendTemporaryModelChange?: boolean;
 	readonly configuredDefaultChain?: readonly string[];
 	readonly selectionRole?: string;
 }
-
-export type ModelProfileTranscriptPlan = {
-	configuredDefaultChain?: ConfiguredModelChain;
-	temporaryModel?: string;
-	thinking?: { readonly level: string | undefined };
-	resumeDefault?: { readonly selector: string | undefined };
-};
 
 export interface ServiceTierChangeEntry extends SessionEntryBase {
 	type: "service_tier_change";
@@ -2002,57 +1972,53 @@ export type CommittedTranscriptRead =
 	| { readonly kind: "absent" }
 	| { readonly kind: "unsupported"; readonly reason: string };
 
-/** The managed store's cross-process identity fence; the message is its only channel. */
-function isManagedReplaceIdentityMismatch(error: unknown): boolean {
-	return error instanceof Error && error.message === "managed_replace_identity_mismatch";
-}
-
-/** Title publication has patch evidence, not a conversation-graph entry ID. */
-export type SharedTitleOutcome =
-	| { readonly kind: "committed"; readonly title: string }
-	| { readonly kind: "skipped"; readonly reason: "stale" | "named" }
-	| {
-			readonly kind: "stale";
-			readonly reason: "transcript_moved" | "persistence_latched" | "rewrite_required" | "unsupported_transcript";
-	  }
-	| { readonly kind: "rejected"; readonly error: unknown }
-	| {
-			readonly kind: "unknown";
-			readonly sessionId: string;
-			readonly patch: Readonly<{ title: string; titleSource: "auto" | "user" }>;
-			readonly predecessor?: ManagedFileIdentity;
-			readonly receipt?: ManagedAppendReceipt;
-			readonly error: unknown;
-	  };
+/**
+ * Every spelling the managed store's identity fence refuses a write with, before writing it.
+ * `identity_changed_after_write` (the bytes were written, then the file changed) is not one: it
+ * keeps the uncertain committed-append handling.
+ */
+const MANAGED_PRE_WRITE_REFUSAL_MESSAGES = new Set([
+	"managed_replace_identity_mismatch",
+	"managed_replace_failed:identity_mismatch",
+	"identity_mismatch",
+	"source_changed",
+]);
 
 /**
- * Outcome of publishing an append into a transcript another opener may also be writing.
- *
- * `stale` means this process can no longer publish safely - its cursor names an entry the
- * transcript does not have, the transcript was replaced, or an earlier failure latched
- * persistence - and the caller has to reopen. `committed` means the entry is on disk.
- * `unknown` preserves the original attempted ID across publication and lease-release
- * failures; reconcile it against the transcript before retrying. `rejected` proves
- * no append was committed. Lock acquisition failures before staging still throw.
+ * The managed store's cross-process identity fence refused this write before writing it: another
+ * writer changed the transcript. The message is its only channel, and only a raw (unwrapped)
+ * refusal counts: a {@link ManagedCommittedMutationError} means the write may have landed (on
+ * macOS a `source_changed` can come from the check after publication), so it stays uncertain.
+ * The managed append and rewrite convert a refusal to {@link ManagedAppendIdentityMismatchError},
+ * the operator stop.
  */
-export type SharedEntriesAppendOutcome =
-	| { readonly kind: "committed"; readonly ids: readonly string[] }
-	| { readonly kind: "unknown"; readonly ids: readonly string[]; readonly error: unknown }
-	| Extract<SharedAppendOutcome, { kind: "stale" | "rejected" }>;
+function isPreWriteIdentityRefusal(error: unknown): boolean {
+	if (error instanceof ManagedAppendIdentityMismatchError) return true;
+	if (error instanceof ManagedCommittedMutationError) return false;
+	return error instanceof Error && MANAGED_PRE_WRITE_REFUSAL_MESSAGES.has(error.message);
+}
 
-export type SharedAppendOutcome =
-	| { readonly kind: "committed"; readonly id: string }
-	| { readonly kind: "unknown"; readonly id: string; readonly error: unknown }
-	| {
-			readonly kind: "stale";
-			readonly reason:
-				| "transcript_moved"
-				| "cursor_not_committed"
-				| "persistence_latched"
-				| "rewrite_required"
-				| "unsupported_transcript";
-	  }
-	| { readonly kind: "rejected"; readonly error: unknown };
+/**
+ * The native write gave up waiting for another writer's hold on the transcript, before writing
+ * anything. A retryable refusal: it neither latches a persistence failure nor stops the writer.
+ */
+function isTranscriptBusy(error: unknown): boolean {
+	return error instanceof Error && error.message === "transcript_busy";
+}
+
+/**
+ * Whether `observed` is the transcript a manager last wrote or bound (`expected`): the same file
+ * object with the same bytes. Metadata-only drift (a touch) is not a change.
+ */
+function sameManagedTranscript(observed: ManagedFileSnapshot["identity"], expected: ManagedFileIdentity): boolean {
+	return (
+		observed.dev === expected.dev &&
+		observed.ino === expected.ino &&
+		observed.nlink === expected.nlink &&
+		observed.size === expected.size &&
+		(expected.sha256 === undefined || observed.sha256 === expected.sha256)
+	);
+}
 
 /**
  * What a writable open did about pending migration.
@@ -2206,6 +2172,8 @@ export function reconcileUncertainAppend(input: AppendReconciliationInput): Appe
  */
 function classifyAppendFailure(error: unknown): DurableAppendOutcome {
 	if (error instanceof ManagedAppendIdentityMismatchError) return { kind: "not_committed", error };
+	// Enforce's write gate refuses before writing, and the entry is rolled back.
+	if (isOwnershipWriteRefusal(error)) return { kind: "not_committed", error };
 	if (error instanceof SessionAppendPersistenceError) {
 		if (error.phase === "prior_failure") return { kind: "not_committed", error };
 		return { kind: "unknown", id: error.entryId, error };
@@ -2626,6 +2594,30 @@ export const SESSION_LIMIT_RECOVERY_ACTIONS =
 export const SESSION_OVERSIZED_RECOVERY_MESSAGE =
 	"The selected session transcript is too large to resume safely. Resume a different session, or remove/archive this transcript after confirming its content is no longer needed.";
 
+/**
+ * Enforce's write gate refused a write before it wrote anything (another process holds the session,
+ * or its claim failed): not a persistence failure, and nothing to keep in memory.
+ */
+function isOwnershipWriteRefusal(error: unknown): error is SessionHeldError | SessionOwnershipError {
+	return error instanceof SessionHeldError || error instanceof SessionOwnershipError;
+}
+
+type HeaderPatchField = keyof HeaderPatchRecord["patch"];
+const HEADER_FIELDS = ["cwd", "title", "titleSource", "starred"] as const satisfies readonly HeaderPatchField[];
+type HeaderField = (typeof HEADER_FIELDS)[number];
+/** Compile-time: every header patch field is listed above. */
+const HEADER_FIELDS_COMPLETE: Exclude<HeaderPatchField, HeaderField> extends never ? true : never = true;
+void HEADER_FIELDS_COMPLETE;
+interface HeaderFieldValue {
+	readonly present: boolean;
+	readonly value: unknown;
+}
+/** A header's committed field values, and the last applied patch per field group (title and titleSource are one). */
+interface HeaderPatchState {
+	readonly committed: Map<HeaderField, HeaderFieldValue>;
+	readonly lastApplied: Map<"cwd" | "title" | "starred", symbol>;
+}
+
 export class SessionAppendPersistenceError extends Error {
 	readonly phase: SessionAppendPersistenceFailurePhase;
 	readonly entryId: string;
@@ -2716,20 +2708,6 @@ export class GraphSuccessorUnavailableError extends SharedSessionMutationUnsuppo
  * fields, and every rewrite/flush/close caller can point at compaction or
  * export as the continuation path.
  */
-/**
- * A shared append needed a whole-file rewrite and refused instead.
- *
- * A rewrite materializes only this process's resident entries, so publishing one while
- * another opener may have committed entries would delete that branch. Shared appends are
- * append-only; needing a rewrite is a reason to reopen, not to publish.
- */
-class SharedAppendRewriteRequiredError extends Error {
-	constructor() {
-		super("shared_append_rewrite_required");
-		this.name = "SharedAppendRewriteRequiredError";
-	}
-}
-
 export class SessionNearLimitRewriteError extends Error {
 	readonly code = "near_limit_rewrite" as const;
 	/** Serialized transcript size (bytes) rejected by the managed store. */
@@ -7720,8 +7698,6 @@ export const SessionManagerTestHooks: {
 	afterForkTranscriptPublished?: () => void | Promise<void>;
 	beforeEphemeralArtifactManagerInstall?: (dir: string) => void | Promise<void>;
 	beforePersistPatchFence?: (attempt: number) => void;
-	/** Runs just before a shared append publishes, so tests can make it need a rewrite. */
-	beforeSharedAppendPublish?: () => void;
 	beforeTitlePatchPersistence?: () => Promise<void>;
 	beforeTitleRewriteFence?: () => Promise<void>;
 	beforeLivePickerStarFence?: () => void;
@@ -8043,6 +8019,8 @@ export class SessionManager {
 	#sessionId: string = "";
 	/** The session claims this manager holds (design §2.5), under the decision its factory made. */
 	readonly #ownershipClaims: SessionClaimSet;
+	/** Per header object: what its transcript last received, for rolling back a refused header patch. */
+	readonly #headerPatchStates = new WeakMap<SessionHeader, HeaderPatchState>();
 	#committedIdentityGeneration = 0;
 	#committedIdentity: { id: string; file: string | undefined } | undefined;
 	#titleMutationRevision = 0;
@@ -8098,8 +8076,11 @@ export class SessionManager {
 	#persistWriterPath: string | undefined;
 	#persistChain: Promise<void> = Promise.resolve();
 	#persistError: Error | undefined;
-	/** Set while a shared append runs, so no persistence path may escalate to a rewrite. */
-	#sharedAppendOnly = false;
+	/*
+	 * The shared bars and in-flight counts below were latched only by the shared appends
+	 * removed in single-owner step 10d, so they stay empty now. They go, with the guards
+	 * that read them, in step 10e.
+	 */
 	/**
 	 * Permanent legacy-append refusal, set once a canonical shared append adopts a
 	 * committed identity whose sibling entries this manager never imported.
@@ -8116,7 +8097,7 @@ export class SessionManager {
 	/**
 	 * Permanent bar on resident-graph and whole-transcript rewrites. Latched once this
 	 * manager re-anchors to a committed transcript whose entries it did not import:
-	 * every canonical shared append, and a title that adopts an existing transcript.
+	 * every canonical shared append.
 	 * Enforced at the write funnels (`#writeEntriesAtomicallySync`,
 	 * `#rewriteFileContents`, `#rewriteFileSync`), so recovery and close-time
 	 * escalations cannot bypass it.
@@ -8130,19 +8111,8 @@ export class SessionManager {
 	/** Short-lived durable thinking commits, shared by local managers of the same logical session. */
 	static readonly #durableThinkingControls = new Map<string, number>();
 	static readonly #legacyThinkingControls = new Map<string, number>();
-	static readonly #ownedThinkingPublicationsInFlight = new Map<string, number>();
-	static readonly #thinkingControlOwner = new AsyncLocalStorage<{
-		manager: SessionManager;
-		sessionId: string;
-		active: boolean;
-		used: boolean;
-	}>();
 	/** Process-local overlap only; permanent shared admission remains owned by each manager. */
 	static readonly #sharedPublicationsInFlight = new Map<string, number>();
-	/** Single-use synchronous admission for exactly one shared entry. */
-	#sharedAppendEntryId: string | undefined;
-	/** Non-yielding staging owned by the first-publication transaction. */
-	#sharedBootstrapStaging = false;
 	#closeRetryOriginError: Error | undefined;
 	#persistErrorReported = false;
 	/**
@@ -12912,6 +12882,11 @@ export class SessionManager {
 					};
 					managedTranscript = managedSourceStore.readExpected(path.basename(oldSessionFile));
 					hadSessionFile = managedTranscript !== null;
+					// The move adopts the copied transcript and rewrites it from resident entries: bytes
+					// this manager never loaded (a writer it cannot see appended them) would be dropped.
+					const persisted = this.#managedPersistExpectedIdentity;
+					if (managedTranscript && persisted && !sameManagedTranscript(managedTranscript.identity, persisted))
+						throw new ManagedAppendIdentityMismatchError(path.basename(oldSessionFile));
 					if (managedTranscript) {
 						await managedDestinationStore.publishNoReplace(
 							path.basename(newSessionFile),
@@ -13322,6 +13297,11 @@ export class SessionManager {
 	}
 	#recordPersistError(err: unknown): Error {
 		const normalized = toError(err);
+		// Enforce's write gate refused the write before it wrote anything: not a persistence failure,
+		// so nothing latches and the next write is judged on its own.
+		if (isOwnershipWriteRefusal(normalized)) return normalized;
+		// So is a bounded wait for another writer that ran out: nothing was written.
+		if (isTranscriptBusy(normalized)) return normalized;
 		if (!this.#persistError) this.#persistError = normalized;
 		if (!this.#persistErrorReported) {
 			this.#persistErrorReported = true;
@@ -13412,6 +13392,8 @@ export class SessionManager {
 			return undefined;
 		}
 		if (this.#persistWriter && this.#persistWriterPath === this.#sessionFile) {
+			// Every append through an open writer, not only its open, passes enforce's write gate.
+			this.#ownershipClaims.refuseWriteIfRefused();
 			if (this.#persistWriter.isOpen()) return this.#persistWriter;
 			// Cached writer for the current file is mid-close (queued
 			// `#closePersistWriterInternal` has flipped `#closing` but not yet
@@ -17387,11 +17369,24 @@ export class SessionManager {
 							capBytes: MANAGED_ARTIFACT_MAX_FILE_BYTES,
 						});
 					}
+					// Another writer changed the transcript under this rewrite: stop as every fence
+					// refusal does.
+					if (isPreWriteIdentityRefusal(err)) throw new ManagedAppendIdentityMismatchError(relativePath);
 					throw err;
 				}
 				const descriptor = store.descriptorExpected(relativePath);
 				if (!descriptor) throw new Error("managed_replace_identity_unavailable");
-				this.#managedPersistExpectedIdentity = this.#captureManagedPersistIdentity(sessionFile);
+				// The replace returns no identity, so it is read back: only the bytes just written may
+				// become this manager's identity. An append that landed in between is another writer's,
+				// and adopting it would let the next rewrite drop it.
+				const written = this.#captureManagedPersistIdentity(sessionFile);
+				if (
+					written.size !== bytes.byteLength ||
+					written.sha256 !== crypto.createHash("sha256").update(bytes).digest("hex")
+				)
+					// The kept, now stale identity fails every later write closed; undefined would not.
+					throw new ManagedAppendIdentityMismatchError(relativePath);
+				this.#managedPersistExpectedIdentity = written;
 				this.#publishCommitMarkerFromCurrentTranscriptSync();
 				return;
 			}
@@ -17420,6 +17415,10 @@ export class SessionManager {
 				throw toError(err);
 			}
 		});
+		// The whole header is on disk now, including any patch still queued behind this rewrite.
+		const written = entries.find(entry => entry.type === "session") as SessionHeader | undefined;
+		const live = this.#fileEntries.find(entry => entry.type === "session") as SessionHeader | undefined;
+		if (written && live) this.#markHeaderCommitted(live, written, HEADER_FIELDS);
 	}
 
 	async #writeBoundedDefaultModelSelection(
@@ -17506,7 +17505,6 @@ export class SessionManager {
 	}
 
 	async #rewriteFileContents(options?: { check?: () => void; start?: () => void }): Promise<void> {
-		if (this.#sharedAppendOnly) throw new SharedAppendRewriteRequiredError();
 		this.assertLegacyMutationAllowed("rewrite transcript");
 		if (!this.persist || !this.#sessionFile) return;
 		// Bounded freshness loop: prepare whole-session bytes, then enter the
@@ -17554,7 +17552,6 @@ export class SessionManager {
 	}
 
 	#rewriteFileSync(): void {
-		if (this.#sharedAppendOnly) throw new SharedAppendRewriteRequiredError();
 		this.assertLegacyMutationAllowed("rewrite transcript");
 		if (!this.persist || !this.#sessionFile) return;
 		this.#refreshManagedTranscriptRelocation();
@@ -17582,37 +17579,6 @@ export class SessionManager {
 
 	isPersisted(): boolean {
 		return this.persist;
-	}
-
-	/**
-	 * The additive entries of a concrete default model selection, in the same order
-	 * {@link stageDefaultModelSelection} stages them, for admitted shared publication.
-	 */
-	defaultModelSelectionControlEntries(
-		model: string,
-		thinkingLevel: string | undefined,
-		options?: DefaultModelSelectionEntriesOptions,
-	): SharedControlEntry[] {
-		const entries: SharedControlEntry[] = [];
-		if (options?.appendTemporaryModelChange !== false)
-			entries.push({ type: "model_change", model, role: "temporary" });
-		if (options?.appendThinkingLevel)
-			entries.push({ type: "thinking_level_change", level: thinkingLevel, operatorIntent: false });
-		if (options?.configuredDefaultChain)
-			entries.push({
-				type: "configured_model_chain",
-				chain: {
-					role: "default",
-					entries: [...options.configuredDefaultChain],
-					origin: "model_selection",
-					explicitHead: true,
-					cleared: options.configuredDefaultChain.length === 0,
-				},
-			});
-		entries.push({ type: "model_change", model, role: "default" });
-		if (options?.selectionRole && options.selectionRole !== "default")
-			entries.push({ type: "model_change", model, role: options.selectionRole });
-		return entries;
 	}
 
 	async stageDefaultModelSelection(
@@ -19382,16 +19348,51 @@ export class SessionManager {
 		if (!header || this.isSessionStarred() === starred) return false;
 		await this.#ensureStarPatchCapability(header);
 		this.assertLegacyMutationAllowed("set session starred");
-		const previous = header.starred;
-		try {
-			await this.#appendHeaderPatch({ starred });
-			return true;
-		} catch (error) {
-			if (previous === undefined) delete header.starred;
-			else header.starred = previous;
-			this.#headerExportRevision++;
-			throw error;
+		// A failure puts `starred` back unless a later star patch has set it since (#appendHeaderPatch).
+		await this.#appendHeaderPatch({ starred }, { restoreOnFailure: true });
+		return true;
+	}
+
+	/** Set header fields to the given values (`present: false` removes the field). */
+	#restoreHeaderFields(header: SessionHeader, values: readonly (readonly [HeaderField, HeaderFieldValue])[]): void {
+		const restored = header as unknown as Record<string, unknown>;
+		for (const [field, { present, value }] of values) {
+			if (present) restored[field] = value;
+			else delete restored[field];
 		}
+		this.#headerExportRevision++;
+	}
+
+	/**
+	 * Record that the transcript now holds `written`'s values for `fields` (default: the fields it
+	 * sets), once a header is being tracked; an untracked header is seeded from itself when patched.
+	 */
+	#markHeaderCommitted(
+		header: SessionHeader,
+		written: Partial<Record<HeaderField, unknown>>,
+		fields: readonly HeaderField[] = HEADER_FIELDS.filter(field => written[field] !== undefined),
+	): void {
+		const state = this.#headerPatchStates.get(header);
+		if (!state) return;
+		for (const field of fields)
+			state.committed.set(field, { present: written[field] !== undefined, value: written[field] });
+	}
+
+	/**
+	 * What the transcript last received for each header field, and which queued patch last set each
+	 * field group in memory; seeded from the header the first time it is patched.
+	 */
+	#headerPatchState(header: SessionHeader): HeaderPatchState {
+		let state = this.#headerPatchStates.get(header);
+		if (!state) {
+			const read = (field: HeaderField): HeaderFieldValue => ({
+				present: header[field] !== undefined,
+				value: header[field],
+			});
+			state = { committed: new Map(HEADER_FIELDS.map(field => [field, read(field)])), lastApplied: new Map() };
+			this.#headerPatchStates.set(header, state);
+		}
+		return state;
 	}
 
 	async setSessionStarredForPicker(session: SessionInfo, starred: boolean): Promise<void> {
@@ -19471,6 +19472,12 @@ export class SessionManager {
 						!pickerDiskIdentityMatchesManagedSnapshot(expectedDiskIdentity, snapshot.identity)
 					)
 						throw new Error("Selected session identity changed. Reopen the session picker.");
+					// The star adopts the transcript it writes as this manager's own. Bytes this manager
+					// never loaded (a writer it cannot see appended them) must not become its own, or its
+					// next full rewrite passes the identity fence and drops them.
+					const persisted = this.destination.kind === "managed" ? this.#managedPersistExpectedIdentity : undefined;
+					if (persisted && !sameManagedTranscript(snapshot.identity, persisted))
+						throw new ManagedAppendIdentityMismatchError(relativePath);
 					const content = snapshot.bytes.toString("utf8");
 					const newline = content.indexOf("\n");
 					const rawHeader: unknown = JSON.parse(newline === -1 ? content : content.slice(0, newline));
@@ -19512,6 +19519,7 @@ export class SessionManager {
 					if (!liveHeader) throw new Error("Selected session identity changed. Reopen the session picker.");
 					liveHeader.starredPatchVersion = 1;
 					applyHeaderPatch(liveHeader, { starred });
+					this.#markHeaderCommitted(liveHeader, { starred }, ["starred"]);
 					this.#headerExportRevision++;
 					if (this.destination.kind === "managed") {
 						this.#adoptManagedPersistIdentity(sessionFile);
@@ -19652,7 +19660,11 @@ export class SessionManager {
 		header.starredPatchVersion = 1;
 		delete header.starred;
 		this.#headerExportRevision++;
-		if (!this.persist || !this.#sessionFile || !this.#storage.existsSync(this.#sessionFile)) return;
+		if (!this.persist || !this.#sessionFile || !this.#storage.existsSync(this.#sessionFile)) {
+			// Nothing on disk yet: the transcript is written from this header.
+			this.#markHeaderCommitted(header, header, HEADER_FIELDS);
+			return;
+		}
 		this.#needsFullRewriteOnNextPersist = true;
 		try {
 			await this.#persistPatches([{ type: "header_patch", patch: {} }]);
@@ -19748,7 +19760,10 @@ export class SessionManager {
 				// persistence lane had started: the identity fence refused before writing, so
 				// the transcript never received this title. Leaving it applied would make the
 				// opener show a title the shared transcript does not carry.
-				const definitelyNotCommitted = !persistenceStarted || error instanceof ManagedAppendIdentityMismatchError;
+				const definitelyNotCommitted =
+					!persistenceStarted ||
+					error instanceof ManagedAppendIdentityMismatchError ||
+					isOwnershipWriteRefusal(error);
 				if (
 					definitelyNotCommitted &&
 					this.#titleMutationRevision === revision &&
@@ -19775,204 +19790,6 @@ export class SessionManager {
 		}
 	}
 
-	/** Publish only a title patch, never a resident transcript or a legacy header replay. */
-	async setSessionNameSharingSession(
-		name: string,
-		source: "auto" | "user" = "auto",
-		options?: { isCurrent?: () => boolean; onlyIfUnnamed?: boolean; onApplied?: (name: string) => void },
-	): Promise<SharedTitleOutcome> {
-		this.#assertRecoveryHydrationWritable();
-		const sanitized = SessionManager.#sanitizeName(name);
-		if (!sanitized) return { kind: "rejected", error: new Error("empty_session_title") };
-		if (this.destination.kind !== "managed")
-			return { kind: "rejected", error: new Error("shared_title_requires_managed_destination") };
-		const sessionId = this.#sessionId;
-		const identityGeneration = this.#committedIdentityGeneration;
-		if (SessionManager.#durableThinkingControls.has(sessionId))
-			return { kind: "rejected", error: new Error("shared_title_durable_thinking_control_in_flight") };
-		this.#refreshManagedTranscriptRelocation();
-		const sessionFile = this.#sessionFile;
-		if (!sessionFile) return { kind: "rejected", error: new Error("shared_title_requires_session_file") };
-		const current = () =>
-			this.#sessionId === sessionId &&
-			this.#committedIdentityGeneration === identityGeneration &&
-			options?.isCurrent?.() !== false;
-		const patch = { title: sanitized, titleSource: source } as const;
-		const predecessor = this.#titleMutationTail;
-		const completion = Promise.withResolvers<void>();
-		this.#titleMutationTail = completion.promise;
-		let result: SharedTitleOutcome;
-		let releasePublication: (() => void) | undefined;
-		try {
-			releasePublication = this.#enterSharedPublication(sessionId, { append: false, rewrite: false });
-			await predecessor;
-			if (!current()) return { kind: "skipped", reason: "stale" };
-			this.#assertRecoveryHydrationWritable();
-			const locksDirectory = managedSessionTransactionLocksDirectory(path.dirname(sessionFile));
-			fs.mkdirSync(locksDirectory, { recursive: true, mode: 0o700 });
-			let attempted = false;
-			let predecessorIdentity: ManagedFileIdentity | undefined;
-			let priorCommittedDigest: string | undefined;
-			let receipt: ManagedAppendReceipt | undefined;
-			let retainedFailure: Error | undefined;
-			const retainUnknown = (error: unknown): SharedTitleOutcome => {
-				const outcome: SharedTitleOutcome = {
-					kind: "unknown",
-					sessionId,
-					patch,
-					predecessor: predecessorIdentity,
-					receipt,
-					error,
-				};
-				if (retainedFailure) retainedFailure.cause = outcome;
-				else {
-					retainedFailure = new Error("Shared session title publication outcome is unknown", { cause: outcome });
-					this.#recordPersistError(retainedFailure);
-				}
-				return outcome;
-			};
-			try {
-				result = await withManagedSessionTransaction<SharedTitleOutcome>({ locksDirectory, sessionId }, scope => {
-					scope.assertOwned();
-					if (!current()) return { kind: "skipped", reason: "stale" };
-					if (this.#persistError) return { kind: "stale", reason: "persistence_latched" };
-					this.#refreshManagedTranscriptRelocation();
-					if (this.#sessionFile !== sessionFile || this.#sessionId !== sessionId)
-						return { kind: "stale", reason: "transcript_moved" };
-					if (this.#needsFullRewriteOnNextPersist) return { kind: "stale", reason: "rewrite_required" };
-					const store = this.#managedTranscriptStore(sessionFile);
-					const relative = path.basename(sessionFile);
-					store.assertBound();
-					const snapshot = store.readExpected(relative);
-					if (!this.#flushed && snapshot) return { kind: "stale", reason: "transcript_moved" };
-					let committedHeader: SessionHeader;
-					if (snapshot) {
-						let entries: FileEntry[];
-						try {
-							entries = parseSessionEntries(new TextDecoder("utf-8", { fatal: true }).decode(snapshot.bytes));
-						} catch {
-							return { kind: "stale", reason: "unsupported_transcript" };
-						}
-						const header = entries[0];
-						if (header?.type !== "session" || header.id !== sessionId)
-							return { kind: "stale", reason: "transcript_moved" };
-						if (header.version !== CURRENT_SESSION_VERSION || snapshot.bytes.at(-1) !== 10)
-							return { kind: "stale", reason: "unsupported_transcript" };
-						committedHeader = header;
-						predecessorIdentity = snapshot.identity;
-						// The digest this manager last committed. Equal to the snapshot digest only
-						// when no other opener advanced this transcript since.
-						priorCommittedDigest = this.#managedPersistExpectedIdentity?.sha256 ?? this.#openCommittedDigest;
-					} else {
-						if (
-							this.#flushed ||
-							!this.persist ||
-							this.#readOnlyResume ||
-							this.#ensuredOnDisk ||
-							this.#managedPersistExpectedIdentity
-						)
-							return { kind: "stale", reason: "transcript_moved" };
-						const header = this.#fileEntries[0];
-						if (header?.type !== "session" || header.id !== sessionId)
-							return { kind: "stale", reason: "transcript_moved" };
-						committedHeader = header;
-					}
-					if (options?.onlyIfUnnamed && committedHeader.title) return { kind: "skipped", reason: "named" };
-					if (source === "auto" && committedHeader.titleSource === "user")
-						return { kind: "skipped", reason: "named" };
-					if (!current()) return { kind: "skipped", reason: "stale" };
-					try {
-						this.#ownershipClaims.checkWrite("shared title", sessionId);
-						const record: HeaderPatchRecord = { type: "header_patch", patch };
-						if (snapshot) {
-							attempted = true;
-							scope.assertOwned();
-							receipt = store.appendExpectedIdentitySync(
-								relative,
-								Buffer.from(`${JSON.stringify(record)}\n`),
-								snapshot.identity,
-							);
-						} else {
-							const entries = materializeResidentEntriesForPersistenceSync(
-								this.#fileEntries,
-								this.#residentBlobStores(),
-							).map(entry => prepareEntryForPersistenceSync(entry, this.#blobStore));
-							const first = entries[0];
-							if (first?.type !== "session") return { kind: "stale", reason: "transcript_moved" };
-							entries[0] = { ...first, title: sanitized, titleSource: source };
-							const bytes = Buffer.from(`${entries.map(entry => JSON.stringify(entry)).join("\n")}\n`);
-							attempted = true;
-							scope.assertOwned();
-							store.publishNoReplaceSync(relative, bytes);
-							const published = store.readExpected(relative);
-							if (!published?.bytes.equals(bytes)) throw new Error("durability_unproven");
-							receipt = { identity: published.identity, descriptor: store.descriptorExpected(relative)! };
-						}
-						const verified = store.readExpected(relative);
-						const patchBytes = Buffer.from(`${JSON.stringify(record)}\n`);
-						if (
-							!verified ||
-							!receipt ||
-							verified.identity.sha256 !== receipt.identity.sha256 ||
-							(snapshot &&
-								(!verified.bytes.subarray(0, snapshot.bytes.length).equals(snapshot.bytes) ||
-									!verified.bytes.subarray(snapshot.bytes.length).equals(patchBytes)))
-						)
-							throw new Error("durability_unproven");
-						return { kind: "committed", title: sanitized };
-					} catch (error) {
-						if (error instanceof ManagedAppendIdentityMismatchError)
-							return { kind: "stale", reason: "transcript_moved" };
-						return retainUnknown(error);
-					}
-				});
-			} catch (error) {
-				if (!attempted) throw error;
-				return retainUnknown(error);
-			}
-			if (result.kind === "committed") {
-				const header = this.#fileEntries.find(entry => entry.type === "session") as SessionHeader | undefined;
-				if (header) {
-					applyHeaderPatch(header, patch);
-					this.#headerExportRevision++;
-				}
-				this.#sessionName = sanitized;
-				this.#titleSource = source;
-				if (receipt) {
-					this.#managedPersistExpectedIdentity = receipt.identity;
-					this.#openCommittedDigest = receipt.identity.sha256;
-				}
-				// The snapshot branch imported only the header. Rewrite authority stays barred
-				// only when the transcript already held a state this manager never committed:
-				// renaming a transcript this manager wrote itself keeps full authority.
-				//
-				// Invariant behind not latching on the `unknown` outcome below: this latch only
-				// runs after `result.kind === "committed"`. When the patch outcome is `unknown`,
-				// rewrite authority is left open, so safety rests on the expected identity NOT
-				// advancing: a later whole-graph write then fails the identity fence instead of
-				// clobbering the sibling branch. Do not advance
-				// `#managedPersistExpectedIdentity` on a non-committed title outcome.
-				if (predecessorIdentity && predecessorIdentity.sha256 !== priorCommittedDigest)
-					this.#latchSharedRewriteBar(sessionId);
-				if (!this.#flushed) {
-					this.#flushed = true;
-					this.#ensuredOnDisk = true;
-					if (this.#effectiveSessionMemoryMode() !== "off") {
-						this.#buildDisposableSidecars(this.#fileEntries);
-						if (this.#effectiveSessionMemoryMode() === "enabled") this.#retireColdEntries();
-					}
-				}
-				invalidateSessionTitleGeneration(this);
-				this.#abandonedPublicationError = undefined;
-			}
-		} finally {
-			completion.resolve();
-			releasePublication?.();
-		}
-		if (result.kind === "committed") options?.onApplied?.(sanitized);
-		return result;
-	}
-
 	async #appendHeaderPatch(
 		patch: HeaderPatchRecord["patch"],
 		options?: {
@@ -19980,6 +19797,8 @@ export class SessionManager {
 			onPersistenceStart?: () => void;
 			onPersistenceCheck?: () => void;
 			isPersistenceOwner?: () => boolean;
+			/** On any other failure too, put this patch's fields back to what the transcript holds (setSessionStarred). */
+			restoreOnFailure?: boolean;
 		},
 	): Promise<void> {
 		this.assertLegacyMutationAllowed("append header patch");
@@ -19988,25 +19807,50 @@ export class SessionManager {
 		} else this.#assertRecoveryHydrationWritable();
 		const header = this.#fileEntries.find(entry => entry.type === "session") as SessionHeader | undefined;
 		if (!header) return;
+		// Patches apply in memory now and write later, in queue order. Each field group remembers the
+		// last patch applied to it, and the header remembers what its transcript last received.
+		const state = this.#headerPatchState(header);
+		const token = Symbol("header patch");
+		const fields = HEADER_FIELDS.filter(
+			field => patch[field] !== undefined && (field !== "starred" || header.starredPatchVersion === 1),
+		);
+		const group = (field: HeaderField) => (field === "titleSource" ? "title" : field);
+		for (const field of fields) state.lastApplied.set(group(field), token);
 		applyHeaderPatch(header, patch);
 		this.#headerExportRevision++;
-		const records: HeaderPatchRecord[] =
+		// The star companion record is built at write time, from what the transcript holds then.
+		const records = (): HeaderPatchRecord[] =>
 			header.starredPatchVersion === 1 && patch.starred === undefined
 				? [
-						{ type: "header_patch", patch: { starred: header.starred === true } },
+						{ type: "header_patch", patch: { starred: state.committed.get("starred")?.value === true } },
 						{ type: "header_patch", patch },
 					]
 				: [{ type: "header_patch", patch }];
-		await this.#persistPatches(
-			records,
-			options?.onPersistenceStart,
-			options?.onPersistenceCheck,
-			options?.isPersistenceOwner,
-		);
+		try {
+			await this.#persistPatches(
+				records,
+				options?.onPersistenceStart,
+				options?.onPersistenceCheck,
+				options?.isPersistenceOwner,
+				() => this.#markHeaderCommitted(header, patch, fields),
+			);
+		} catch (error) {
+			// An ownership refusal (nothing written), or any failure where the caller asks: put back what
+			// the transcript holds, so no later full rewrite writes a header the transcript never received.
+			// Only fields no later patch has set since: a later patch's own write or failure settles those.
+			// A failure after the append landed finds this patch's value already committed.
+			if ((isOwnershipWriteRefusal(error) || options?.restoreOnFailure) && this.#fileEntries.includes(header)) {
+				const owned = fields.filter(field => state.lastApplied.get(group(field)) === token);
+				this.#restoreHeaderFields(
+					header,
+					owned.map(field => [field, state.committed.get(field) ?? { present: false, value: undefined }] as const),
+				);
+			}
+			throw error;
+		}
 	}
 
 	#appendManagedRecordsSync(records: readonly (FileEntry | SessionPatchRecord)[]): void {
-		if (this.#sharedAppendOnly) SessionManagerTestHooks.beforeSharedAppendPublish?.();
 		this.#refreshManagedTranscriptRelocation();
 		if (!this.#sessionFile) throw new Error("Managed transcript path is unavailable");
 		this.#ownershipClaims.checkWrite("managed append");
@@ -20016,33 +19860,48 @@ export class SessionManager {
 			const relativePath = path.basename(sessionFile);
 			const bytes = Buffer.from(`${records.map(record => JSON.stringify(record)).join("\n")}\n`, "utf8");
 			let receipt: ManagedAppendReceipt;
-			if (this.#managedPersistExpectedIdentity) {
-				try {
-					receipt = store.appendExpectedIdentitySync(relativePath, bytes, this.#managedPersistExpectedIdentity);
-				} catch (err) {
-					const predecessorMissing = store.descriptorExpected(relativePath) === null;
-					if (!isEnoent(err) && (!(err instanceof ManagedAppendIdentityMismatchError) || !predecessorMissing))
-						throw err;
-					// Appending only the new records would create a truncated transcript.
-					// Recreate the missing file from the complete resident entry set instead.
-					this.#managedPersistExpectedIdentity = undefined;
-					this.#rewriteFileSync();
-					return;
-				}
-			} else receipt = store.appendSync(relativePath, bytes);
+			try {
+				if (this.#managedPersistExpectedIdentity) {
+					try {
+						receipt = store.appendExpectedIdentitySync(relativePath, bytes, this.#managedPersistExpectedIdentity);
+					} catch (err) {
+						let predecessorMissing = false;
+						try {
+							predecessorMissing = store.descriptorExpected(relativePath) === null;
+						} catch (descriptorError) {
+							// A transcript still changing under the read is present, not missing.
+							if (!isPreWriteIdentityRefusal(descriptorError)) throw descriptorError;
+						}
+						if (!isEnoent(err) && (!isPreWriteIdentityRefusal(err) || !predecessorMissing)) throw err;
+						// Appending only the new records would create a truncated transcript.
+						// Recreate the missing file from the complete resident entry set instead.
+						this.#managedPersistExpectedIdentity = undefined;
+						this.#rewriteFileSync();
+						return;
+					}
+				} else receipt = store.appendSync(relativePath, bytes);
+			} catch (err) {
+				// The one conversion for a managed append: a refusal before writing (another process
+				// changed the transcript) stops the writer as every fence refusal does. A failure after
+				// the write keeps the uncertain committed-append handling.
+				throw isPreWriteIdentityRefusal(err) ? new ManagedAppendIdentityMismatchError(relativePath) : err;
+			}
 			this.#managedPersistExpectedIdentity = receipt.identity;
 			this.#publishSessionCommitMarkerSync(receipt.descriptor);
 		});
 	}
 
+	/** `records` may be built at write time; `onCommitted` runs in queue order once they are on disk. */
 	async #persistPatches(
-		records: readonly SessionPatchRecord[],
+		recordsOrBuild: readonly SessionPatchRecord[] | (() => readonly SessionPatchRecord[]),
 		onPersistenceStart?: () => void,
 		onPersistenceCheck?: () => void,
 		isPersistenceOwner?: () => boolean,
+		onCommitted?: () => void,
 	): Promise<void> {
 		this.assertLegacyMutationAllowed("persist patches");
-		if (records.length === 0) return;
+		const recordsNow = () => (typeof recordsOrBuild === "function" ? recordsOrBuild() : recordsOrBuild);
+		if (recordsNow().length === 0) return;
 		try {
 			this.#refreshManagedTranscriptRelocation();
 		} catch (error) {
@@ -20051,6 +19910,8 @@ export class SessionManager {
 		}
 		if (!this.persist || !this.#sessionFile || !this.#storage.existsSync(this.#sessionFile)) {
 			if (this.#coldSidecarActive()) this.#deactivateColdForBranchMutation();
+			// Nothing on disk yet: the transcript is written from memory, patch included.
+			onCommitted?.();
 			return;
 		}
 		let sessionFile = this.#sessionFile;
@@ -20076,13 +19937,14 @@ export class SessionManager {
 						!this.#flushed ||
 						(header?.version ?? 1) < CURRENT_SESSION_VERSION
 					) {
+						// A full rewrite records the whole header as committed (#writeEntriesAtomicallySync).
 						await this.#rewriteFileContents({ check: onPersistenceCheck, start: markPersistenceStart });
 						sessionFile = this.#sessionFile!;
 						if (publishResumeBreadcrumb) writeTerminalBreadcrumb(this.cwd, sessionFile);
 						this.#readOnlyResume = false;
 						return;
 					}
-					const persistedRecords = records.map(record =>
+					const persistedRecords = recordsNow().map(record =>
 						record.type === "entry_patch"
 							? (prepareEntryForPersistenceSync(
 									materializeResidentEntryForPersistenceSync(
@@ -20119,6 +19981,7 @@ export class SessionManager {
 						return true;
 					});
 					if (written) {
+						if (persisted) onCommitted?.();
 						if (rewriteRequired) {
 							await this.#rewriteFileContents({ check: onPersistenceCheck, start: markPersistenceStart });
 							persisted = true;
@@ -20159,7 +20022,6 @@ export class SessionManager {
 			throw this.#persistError ?? toError(error);
 		}
 		const publishResumeBreadcrumb = this.#readOnlyResume;
-		if (this.#sharedBootstrapStaging) return;
 
 		// Normally we wait for the first assistant message before persisting to avoid
 		// creating files for sessions that never produce output. Once ensureOnDisk() has
@@ -20298,10 +20160,7 @@ export class SessionManager {
 					// typed near-limit outcome: keep that contract (and its
 					// SESSION_LIMIT_RECOVERY_ACTIONS guidance) instead of degrading into a
 					// generic stale "rewrite required" abort.
-					if (
-						rewriteError instanceof SharedSessionMutationUnsupportedError ||
-						rewriteError instanceof SharedAppendRewriteRequiredError
-					) {
+					if (rewriteError instanceof SharedSessionMutationUnsupportedError) {
 						this.#needsFullRewriteOnNextPersist = true;
 						throw nearLimit(liveBytesBefore);
 					}
@@ -20367,12 +20226,7 @@ export class SessionManager {
 	}
 
 	#appendEntryWithinPersistenceFence(entry: SessionEntry): void {
-		if (this.#sharedAppendEntryId === entry.id) {
-			// Consume before preparation or callbacks can re-enter an append.
-			this.#sharedAppendEntryId = undefined;
-		} else {
-			this.assertLegacyAppendAllowed("append entry");
-		}
+		this.assertLegacyAppendAllowed("append entry");
 		this.#assertRecoveryHydrationWritable();
 		if (this.#sidecarBranchActivationDirty) this.#deactivateColdForBranchMutation();
 		const normalizedEntry = normalizeSessionEntryForStorage(entry);
@@ -20380,7 +20234,7 @@ export class SessionManager {
 		let sidecarAppendCharge = 0;
 		let sidecarTailCharge = 0;
 		const activeRuntime = this.#sidecarRuntime;
-		let transcriptDurableForSidecar = this.destination.kind === "managed" && !this.#sharedBootstrapStaging;
+		let transcriptDurableForSidecar = this.destination.kind === "managed";
 		let transcriptDescriptor: SessionStorageStat | undefined;
 		if (activeRuntime && this.#coldSidecarActive()) {
 			const appendedBytes = this.#serializeEntryLine(residentEntry).byteLength + 1;
@@ -20449,7 +20303,11 @@ export class SessionManager {
 			// The pre-write fence is an expected ownership loss, not an uncertain
 			// append. Preserve its type after rolling back the rejected entry.
 			if (error instanceof ManagedAppendIdentityMismatchError) throw error;
-			if (error instanceof SharedAppendRewriteRequiredError) throw error;
+			// So is enforce's write gate: another process holds the session, or its claim failed
+			// (nothing was written).
+			if (isOwnershipWriteRefusal(error)) throw error;
+			// A busy transcript wrote nothing either; the next write tries again.
+			if (isTranscriptBusy(error)) throw error;
 			throw new SessionAppendPersistenceError(
 				priorPersistenceError ? "prior_failure" : "current_append",
 				residentEntry.id,
@@ -20751,7 +20609,7 @@ export class SessionManager {
 				this.#readOnlyResume = wasReadOnly;
 				// The lease does not exclude a writer that is not using it; the identity fence is
 				// the real check, and a rejection there means the transcript moved.
-				if (isManagedReplaceIdentityMismatch(error)) return "stale";
+				if (isPreWriteIdentityRefusal(error)) return "stale";
 				throw error;
 			}
 			const published = await this.captureCommittedSnapshot();
@@ -20844,30 +20702,6 @@ export class SessionManager {
 		}
 	}
 
-	/** Scope only an explicitly opted-in root control's own thinking publication. */
-	async withSharedThinkingControl<T>(body: () => Promise<T>): Promise<T> {
-		const sessionId = this.#sessionId;
-		const totalPublications = SessionManager.#sharedPublicationsInFlight.get(sessionId) ?? 0;
-		const ownedPublications = SessionManager.#ownedThinkingPublicationsInFlight.get(sessionId) ?? 0;
-		if (
-			this.destination.kind !== "managed" ||
-			SessionManager.#legacyThinkingControls.has(sessionId) ||
-			totalPublications !== ownedPublications
-		)
-			throw new SharedSessionMutationUnsupportedError("set thinking level during shared publication");
-		const controls = SessionManager.#durableThinkingControls;
-		const owner = { manager: this, sessionId, active: true, used: false };
-		controls.set(sessionId, (controls.get(sessionId) ?? 0) + 1);
-		try {
-			return await SessionManager.#thinkingControlOwner.run(owner, body);
-		} finally {
-			owner.active = false;
-			const remaining = controls.get(sessionId)! - 1;
-			if (remaining === 0) controls.delete(sessionId);
-			else controls.set(sessionId, remaining);
-		}
-	}
-
 	/** Whether this logical session must keep using shared mutation admission. */
 	requiresSharedMutationAdmission(): boolean {
 		const sessionId = this.#sessionId;
@@ -20876,6 +20710,29 @@ export class SessionManager {
 			this.#sharedRewriteBarSessionIds.has(sessionId) ||
 			(this.#activeSharedMutationSessionCounts.get(sessionId) ?? 0) > 0
 		);
+	}
+
+	/**
+	 * Refuse, with {@link ManagedAppendIdentityMismatchError}, a destructive control (`/drop`) on a
+	 * managed transcript that is no longer the one this manager last wrote or bound: a writer it
+	 * cannot see (ownership off, an older binary) changed it, and its entries would go with it.
+	 */
+	assertTranscriptUnchanged(): void {
+		if (this.#persistError instanceof ManagedAppendIdentityMismatchError) throw this.#persistError;
+		const expected = this.#managedPersistExpectedIdentity;
+		const sessionFile = this.#sessionFile;
+		if (this.destination.kind !== "managed" || !expected || !sessionFile) return;
+		const relativePath = path.basename(sessionFile);
+		const observed = this.#managedTranscriptStore(sessionFile).captureBoundedAppendExpectation(relativePath);
+		if (!observed) return;
+		if (
+			observed.dev !== expected.dev.toString() ||
+			observed.ino !== expected.ino.toString() ||
+			observed.nlink !== expected.nlink.toString() ||
+			observed.size !== String(expected.size) ||
+			(expected.sha256 !== undefined && observed.sha256 !== expected.sha256)
+		)
+			throw new ManagedAppendIdentityMismatchError(relativePath);
 	}
 
 	/** Refuse before caller-side agent, UI, settings, or external effects. */
@@ -20894,62 +20751,6 @@ export class SessionManager {
 		if (this.#sharedAppendBarSessionIds.has(sessionId)) throw new SharedSessionMutationUnsupportedError(operation);
 		if (includeRewrite && this.#sharedRewriteBarSessionIds.has(sessionId))
 			throw new SharedSessionMutationUnsupportedError(operation);
-	}
-
-	/**
-	 * Acquire one shared publication as a single token: the process-local
-	 * publication count, the in-flight mutation fence, and any permanent bars that
-	 * this publication must leave latched after it settles.
-	 *
-	 * Latch matrix:
-	 * - Canonical shared appends (`appendMessageSharingSession`,
-	 *   `appendCustomMessageEntrySharingSession`, `appendCustomEntrySharingSession`,
-	 *   `appendCompactionSharingSession`) latch the append and rewrite bars: they
-	 *   publish this opener's own branch into a graph it did not import.
-	 * - One-shot control appends (`appendTemporaryModelChangeSharingSession`,
-	 *   `appendThinkingLevelChangeSharingSession`,
-	 *   `appendToolSelectionsSharingSession`) latch only rewrite authority: their
-	 *   additive entries are safe to continue from, but the adopted transcript
-	 *   identity is not.
-	 * - A title arms neither bar at acquisition. It latches rewrite authority from its
-	 *   commit path (`#latchSharedRewriteBar`) only when it adopted an existing
-	 *   transcript, because the latch must be deferred until the patch is durable.
-	 *
-	 * Both bars latch at entry, not at commit: a publication that is later refused
-	 * (`stale`, `rejected`, superseded, or a pre-write failure) still leaves its bars
-	 * latched for the manager's lifetime. That is deliberate — the bar reasons about
-	 * "this manager re-anchored to an identity it does not own", which a refused
-	 * attempt cannot rule out, and the in-flight count is what covers the window
-	 * before the outcome is known. Over-blocking is the safe direction; no caller may
-	 * rely on a refused publication leaving admission open.
-	 */
-	#enterSharedPublication(sessionId: string, latch: { append: boolean; rewrite: boolean }): () => void {
-		const publications = SessionManager.#sharedPublicationsInFlight;
-		publications.set(sessionId, (publications.get(sessionId) ?? 0) + 1);
-		const counts = this.#activeSharedMutationSessionCounts;
-		counts.set(sessionId, (counts.get(sessionId) ?? 0) + 1);
-		if (latch.append) this.#sharedAppendBarSessionIds.add(sessionId);
-		if (latch.rewrite) this.#latchSharedRewriteBar(sessionId);
-		let released = false;
-		return () => {
-			if (released) return;
-			released = true;
-			const remaining = (counts.get(sessionId) ?? 1) - 1;
-			if (remaining === 0) counts.delete(sessionId);
-			else counts.set(sessionId, remaining);
-			const remainingPublications = (publications.get(sessionId) ?? 1) - 1;
-			if (remainingPublications === 0) publications.delete(sessionId);
-			else publications.set(sessionId, remainingPublications);
-		};
-	}
-
-	/**
-	 * The only writer of {@link #sharedRewriteBarSessionIds}. Used by
-	 * `#enterSharedPublication` for publications that arm before they write, and by a
-	 * title's commit path, which must defer the latch until its patch is durable.
-	 */
-	#latchSharedRewriteBar(sessionId: string): void {
-		this.#sharedRewriteBarSessionIds.add(sessionId);
 	}
 
 	#assertPreparedGraphPublicationAllowed(stage: PreparedNewSessionState): void {
@@ -21092,482 +20893,6 @@ export class SessionManager {
 	}
 
 	/**
-	 * Append this process's next entry into a transcript other openers may also be writing.
-	 *
-	 * The entry is a child of this process's own cursor and is published inside the session
-	 * transaction, after re-reading the committed transcript to confirm the cursor is still
-	 * part of it. Another opener's branch is never followed and never rewritten: this process
-	 * keeps its place in the graph and publishes a sibling.
-	 *
-	 * The lease covers this append and nothing else; it is not held for the conversation.
-	 * A never-published manager can publish its pending metadata and messages only after
-	 * proving absence under that lease, using descriptor-owned no-clobber publication.
-	 * This explicit durable operation publishes even user-only sessions; ordinary synchronous
-	 * appendMessage still leaves them unpublished until an assistant arrives.
-	 *
-	 * Append-only is enforced rather than assumed: a process that owes a whole-file rewrite
-	 * reports stale instead of publishing, because adopting the current identity would let
-	 * that rewrite satisfy the fence and republish its view over a sibling branch.
-	 */
-	async appendMessageSharingSession(
-		message:
-			| Message
-			| CustomMessage
-			| HookMessage
-			| BashExecutionMessage
-			| PythonExecutionMessage
-			| FileMentionMessage,
-	): Promise<SharedAppendOutcome> {
-		return this.#publishOwnedEntrySharingSession(id => this.#appendMessageWithId(message, id));
-	}
-
-	/** Publish a workflow custom entry at the same managed branch cursor as canonical messages. */
-	async appendCustomEntrySharingSession(customType: string, data?: unknown): Promise<SharedAppendOutcome> {
-		return this.#publishOwnedEntrySharingSession(id => this.#appendCustomEntryWithId(customType, data, id));
-	}
-
-	/** A bounded temporary model operation shares one lease and preserves both attempted IDs. */
-	async appendTemporaryModelChangeSharingSession(
-		model: string,
-		thinking: { readonly level: string | undefined } | undefined,
-		isCurrent: () => boolean,
-	): Promise<SharedEntriesAppendOutcome> {
-		return this.#publishOwnedEntriesSharingSession(
-			thinking ? 2 : 1,
-			(index, id) =>
-				index === 0
-					? this.#appendModelChangeWithId(model, "temporary", id)
-					: this.#appendThinkingLevelChangeWithId(thinking!.level, false, id),
-			undefined,
-			isCurrent,
-			true,
-			true,
-		);
-	}
-
-	/** Publish ordered profile entries under one managed lease at this opener's branch cursor. */
-	async appendModelProfileActivationSharingSession(
-		plan: ModelProfileTranscriptPlan,
-		isCurrent: () => boolean,
-	): Promise<SharedEntriesAppendOutcome> {
-		const entries: SharedControlEntry[] = [];
-		if (plan.configuredDefaultChain !== undefined)
-			entries.push({ type: "configured_model_chain", chain: plan.configuredDefaultChain });
-		if (plan.temporaryModel !== undefined)
-			entries.push({ type: "model_change", model: plan.temporaryModel, role: "temporary" });
-		if (plan.thinking !== undefined)
-			entries.push({ type: "thinking_level_change", level: plan.thinking.level, operatorIntent: false });
-		if (plan.resumeDefault !== undefined) {
-			const selector = plan.resumeDefault.selector;
-			entries.push(
-				selector === undefined
-					? { type: "model_role_clear", role: "default" }
-					: { type: "model_change", model: selector, role: "default" },
-			);
-		}
-		return this.appendControlEntriesSharingSession(entries, isCurrent);
-	}
-
-	/** Publish changed service-tier intent, or validate admission for an unchanged-tier rearm. */
-	async appendServiceTierChangeSharingSession(
-		serviceTier: ServiceTier | null,
-		appendEntry: boolean,
-		isCurrent: () => boolean,
-	): Promise<SharedEntriesAppendOutcome> {
-		return this.appendControlEntriesSharingSession(
-			appendEntry ? [{ type: "service_tier_change", serviceTier }] : [],
-			isCurrent,
-		);
-	}
-
-	/**
-	 * The common admitted publication for session controls once a session publishes
-	 * through the shared transaction (#7823, #7824).
-	 *
-	 * Every entry is a child of this opener's validated cursor and is written in order
-	 * under one managed lease; the transcript is never rewritten and an unseen sibling
-	 * branch is never followed. An empty list validates admission and currentness without
-	 * writing. Inside {@link withSharedThinkingControl} the active owner is consumed, so
-	 * one owned control scope admits exactly one publication.
-	 *
-	 * Control appends latch only rewrite authority (see {@link #enterSharedPublication}):
-	 * their additive entries are safe to continue from, the adopted identity is not.
-	 */
-	async appendControlEntriesSharingSession(
-		entries: readonly SharedControlEntry[],
-		isCurrent: () => boolean,
-	): Promise<SharedEntriesAppendOutcome> {
-		const snapshot = entries.map(entry => structuredClone(entry));
-		// A new root mid-publication would orphan the entries before it from the branch.
-		if (snapshot.some((entry, index) => entry.type === "context_clear" && index > 0))
-			return { kind: "rejected", error: new Error("shared_control_context_clear_must_be_first") };
-		const owner = SessionManager.#thinkingControlOwner.getStore();
-		if (owner) {
-			if (!owner.active || owner.used || owner.manager !== this || owner.sessionId !== this.#sessionId)
-				return { kind: "rejected", error: new Error("shared_thinking_control_owner_required") };
-			owner.used = true;
-		}
-		return this.#publishOwnedEntriesSharingSession(
-			snapshot.length,
-			(index, id) => {
-				const entry = snapshot[index];
-				if (!entry) throw new Error("shared_control_invalid_entry_index");
-				return this.#appendSharedControlEntryWithId(entry, id);
-			},
-			owner,
-			isCurrent,
-			true,
-			true,
-		);
-	}
-
-	#appendSharedControlEntryWithId(entry: SharedControlEntry, id: string): string {
-		switch (entry.type) {
-			case "configured_model_chain":
-				return this.#appendConfiguredModelChainWithId(entry.chain, id);
-			case "model_change":
-				return this.#appendModelChangeWithId(entry.model, entry.role, id, entry.metadata);
-			case "model_role_clear":
-				return this.#clearModelRoleWithId(entry.role, id);
-			case "thinking_level_change":
-				return this.#appendThinkingLevelChangeWithId(entry.level, entry.operatorIntent, id);
-			case "service_tier_change":
-				return this.#appendServiceTierChangeWithId(entry.serviceTier, id);
-			case "custom":
-				return this.#appendCustomEntryWithId(entry.customType, entry.data, id);
-			case "context_clear":
-				return this.#appendContextClearRootWithId(entry.data, id);
-		}
-	}
-
-	/** Publish a compaction at this opener's branch cursor without rewriting peer history. */
-	async appendCompactionSharingSession<T = unknown>(
-		payload: Omit<CompactionEntry<T>, "type" | "id" | "parentId" | "timestamp">,
-		isCurrent: () => boolean,
-	): Promise<SharedAppendOutcome> {
-		return this.#publishOwnedEntrySharingSession(
-			id => this.#appendCompactionWithId(payload, id),
-			undefined,
-			isCurrent,
-		);
-	}
-
-	/** Only the active owner may publish one thinking entry inside the existing shared transaction. */
-	async appendThinkingLevelChangeSharingSession(
-		thinkingLevel: string | undefined,
-		operatorIntent: boolean,
-		isCurrent: () => boolean,
-	): Promise<SharedAppendOutcome> {
-		const owner = SessionManager.#thinkingControlOwner.getStore();
-		if (!owner?.active || owner.used || owner.manager !== this || owner.sessionId !== this.#sessionId)
-			return { kind: "rejected", error: new Error("shared_thinking_control_owner_required") };
-		owner.used = true;
-		return this.#publishOwnedEntrySharingSession(
-			id => this.#appendThinkingLevelChangeWithId(thinkingLevel, operatorIntent, id),
-			owner,
-			isCurrent,
-			true,
-		);
-	}
-
-	async #publishOwnedEntrySharingSession(
-		appendWithId: (id: string) => string,
-		thinkingOwner?: { manager: SessionManager; sessionId: string; active: boolean; used: boolean },
-		isCurrent?: () => boolean,
-		scopedAppendAdmission = false,
-	): Promise<SharedAppendOutcome> {
-		const outcome = await this.#publishOwnedEntriesSharingSession(
-			1,
-			(_, id) => appendWithId(id),
-			thinkingOwner,
-			isCurrent,
-			false,
-			scopedAppendAdmission,
-		);
-		if (outcome.kind === "committed") return { kind: "committed", id: outcome.ids[0]! };
-		if (outcome.kind === "unknown") return { kind: "unknown", id: outcome.ids[0]!, error: outcome.error };
-		return outcome;
-	}
-
-	async #publishOwnedEntriesSharingSession(
-		count: number,
-		appendWithId: (index: number, id: string) => string,
-		thinkingOwner?: { manager: SessionManager; sessionId: string; active: boolean; used: boolean },
-		isCurrent?: () => boolean,
-		controlOperation = false,
-		scopedAppendAdmission = false,
-	): Promise<SharedEntriesAppendOutcome> {
-		if (this.destination.kind !== "managed")
-			return { kind: "rejected", error: new Error("shared_append_requires_managed_destination") };
-		const sessionId = this.#sessionId;
-		if (
-			(SessionManager.#durableThinkingControls.has(sessionId) || thinkingOwner) &&
-			!(
-				thinkingOwner?.active &&
-				!SessionManager.#legacyThinkingControls.has(sessionId) &&
-				(SessionManager.#sharedPublicationsInFlight.get(sessionId) ?? 0) ===
-					(SessionManager.#ownedThinkingPublicationsInFlight.get(sessionId) ?? 0) &&
-				thinkingOwner.manager === this &&
-				thinkingOwner.sessionId === sessionId &&
-				SessionManager.#thinkingControlOwner.getStore() === thinkingOwner
-			)
-		) {
-			return { kind: "rejected", error: new Error("shared_append_durable_thinking_control_in_flight") };
-		}
-		const ownedPublications = SessionManager.#ownedThinkingPublicationsInFlight;
-		if (thinkingOwner) ownedPublications.set(sessionId, (ownedPublications.get(sessionId) ?? 0) + 1);
-		try {
-			return await this.#appendEntrySharingSession(
-				count,
-				appendWithId,
-				thinkingOwner,
-				isCurrent,
-				controlOperation,
-				scopedAppendAdmission,
-			);
-		} finally {
-			if (thinkingOwner) {
-				const remainingOwned = ownedPublications.get(sessionId)! - 1;
-				if (remainingOwned === 0) ownedPublications.delete(sessionId);
-				else ownedPublications.set(sessionId, remainingOwned);
-			}
-		}
-	}
-
-	async #appendEntrySharingSession(
-		count: number,
-		appendWithId: (index: number, id: string) => string,
-		thinkingOwner?: { manager: SessionManager; sessionId: string; active: boolean; used: boolean },
-		isCurrent?: () => boolean,
-		controlOperation = false,
-		scopedAppendAdmission = false,
-	): Promise<SharedEntriesAppendOutcome> {
-		this.#refreshManagedTranscriptRelocation();
-		const sessionFile = this.#sessionFile;
-		if (!sessionFile) return { kind: "rejected", error: new Error("shared_append_requires_session_file") };
-		const sessionId = this.#sessionId;
-		const locksDirectory = managedSessionTransactionLocksDirectory(path.dirname(sessionFile));
-		let releasePublication: (() => void) | undefined;
-		let ids: string[] = [];
-		let attempted = 0;
-		const unknown = (error: unknown): SharedEntriesAppendOutcome => {
-			const outcome = { kind: "unknown" as const, ids: [...ids], error };
-			if (controlOperation) {
-				const retained = new Error("Shared control publication outcome is unknown", { cause: outcome });
-				// A synchronous append may already have latched the raw failure. Retain
-				// it in the outcome and preserve the full operation receipt on close.
-				if (this.#persistError) this.#persistError = retained;
-				else this.#recordPersistError(retained);
-			}
-			return outcome;
-		};
-		const allocateIds = () => {
-			ids = [];
-			for (let index = 0; index < count; index++) {
-				let id = this.#generateEntryId();
-				while (ids.includes(id)) id = this.#generateEntryId();
-				ids.push(id);
-			}
-		};
-		try {
-			// Arm before lease acquisition; waiting callbacks receive no mutation admission.
-			releasePublication = this.#enterSharedPublication(sessionId, {
-				append: !scopedAppendAdmission,
-				rewrite: true,
-			});
-			fs.mkdirSync(locksDirectory, { recursive: true, mode: 0o700 });
-			const publication = withManagedSessionTransaction<SharedEntriesAppendOutcome>(
-				{ locksDirectory, sessionId: this.#sessionId },
-				async scope => {
-					scope.assertOwned();
-					if (!thinkingOwner && isCurrent?.() === false)
-						return {
-							kind: "rejected",
-							error: new Error(
-								controlOperation ? "shared_model_control_superseded" : "shared_compaction_superseded",
-							),
-						};
-					if (
-						thinkingOwner &&
-						(!thinkingOwner.active ||
-							thinkingOwner.manager !== this ||
-							thinkingOwner.sessionId !== sessionId ||
-							SessionManager.#thinkingControlOwner.getStore() !== thinkingOwner ||
-							!isCurrent?.())
-					)
-						return { kind: "rejected", error: new Error("shared_thinking_control_superseded") };
-					// A latched failure means every later persist throws the same error, so the only
-					// honest answer is that this process has to reopen.
-					if (this.#persistError) return { kind: "stale", reason: "persistence_latched" };
-					this.#refreshManagedTranscriptRelocation();
-					if (this.#sessionFile !== sessionFile || this.#sessionId !== sessionId)
-						return { kind: "stale", reason: "transcript_moved" };
-					// Historical rewrite debt is never first-publication authority.
-					if (this.#needsFullRewriteOnNextPersist) return { kind: "stale", reason: "rewrite_required" };
-					if (!this.#flushed) {
-						if (
-							!this.persist ||
-							this.#readOnlyResume ||
-							this.#ensuredOnDisk ||
-							this.#managedPersistExpectedIdentity
-						)
-							return { kind: "stale", reason: "rewrite_required" };
-						const store = this.#managedTranscriptStore(sessionFile);
-						const name = path.basename(sessionFile);
-						store.assertBound();
-						// Prove absence through retained authority; never adopt an unexpected file.
-						if (store.readExpected(name) !== null) return { kind: "stale", reason: "transcript_moved" };
-						if (isCurrent?.() === false)
-							return {
-								kind: "rejected",
-								error: new Error(
-									thinkingOwner ? "shared_thinking_control_superseded" : "shared_publication_superseded",
-								),
-							};
-						// An empty control validates admission without publishing pending metadata.
-						if (count === 0) return { kind: "committed", ids: [] };
-						allocateIds();
-						try {
-							// No await from staging through publication: keep the local leaf and
-							// pending metadata together, without changing normal sync append behavior.
-							this.#sharedBootstrapStaging = true;
-							try {
-								for (let index = 0; index < ids.length; index++) {
-									if (isCurrent?.() === false)
-										throw new Error(
-											thinkingOwner ? "shared_thinking_control_superseded" : "shared_publication_superseded",
-										);
-									this.#sharedAppendEntryId = ids[index];
-									attempted++;
-									appendWithId(index, ids[index]!);
-								}
-							} finally {
-								this.#sharedAppendEntryId = undefined;
-								this.#sharedBootstrapStaging = false;
-							}
-							const entries = materializeResidentEntriesForPersistenceSync(
-								this.#fileEntries,
-								this.#residentBlobStores(),
-							).map(entry => prepareEntryForPersistenceSync(entry, this.#blobStore));
-							const bytes = Buffer.from(`${entries.map(entry => JSON.stringify(entry)).join("\n")}\n`, "utf8");
-							this.#ownershipClaims.checkWrite("shared bootstrap");
-							scope.assertOwned();
-							store.assertBound();
-							store.publishNoReplaceSync(name, bytes);
-							const published = store.readExpected(name);
-							if (!published?.bytes.equals(bytes)) throw new Error("durability_unproven");
-							this.#managedPersistExpectedIdentity = published.identity;
-							this.#openCommittedDigest = published.identity.sha256;
-							this.#flushed = true;
-							this.#ensuredOnDisk = true;
-							if (this.#effectiveSessionMemoryMode() !== "off") {
-								this.#buildDisposableSidecars(this.#fileEntries);
-								if (this.#effectiveSessionMemoryMode() === "enabled") this.#retireColdEntries();
-							}
-							return { kind: "committed", ids };
-						} catch (error) {
-							// Retain original identities without retrying or authorizing a rewrite.
-							this.#recordPersistError(error);
-							return unknown(error);
-						}
-					}
-					const read = await this.captureCommittedSnapshot();
-					if (read.kind === "unsupported") return { kind: "stale", reason: "unsupported_transcript" };
-					if (read.kind !== "snapshot" || read.snapshot.sessionId !== this.#sessionId)
-						return { kind: "stale", reason: "transcript_moved" };
-					const cursor = this.#leafId;
-					// The entry this append is a child of has to still be part of the committed graph;
-					// otherwise this process is about to graft onto state nobody else has.
-					if (cursor !== null && !read.snapshot.entryIds.includes(cursor))
-						return { kind: "stale", reason: "cursor_not_committed" };
-					// Adopt the transcript as it stands: another opener may have appended since this
-					// process last wrote, and the append fence compares against this identity.
-					// Bind the fence to the bytes that were just checked, and only those: a writer
-					// outside the lease can replace the file between the read and here.
-					try {
-						const identity = this.#captureManagedPersistIdentity(sessionFile);
-						if (identity.sha256 !== read.snapshot.digest) return { kind: "stale", reason: "transcript_moved" };
-						this.#managedPersistExpectedIdentity = identity;
-						this.#openCommittedDigest ??= read.snapshot.digest;
-					} catch {
-						return { kind: "stale", reason: "transcript_moved" };
-					}
-					allocateIds();
-					// An invalid cold index can hydrate the authoritative transcript while generating
-					// an ID. Hydration adopts its physical tail; shared publication must keep this
-					// opener's already-validated branch cursor instead.
-					if (this.#sessionFile !== sessionFile || this.#sessionId !== sessionId)
-						return { kind: "stale", reason: "transcript_moved" };
-					if (this.#needsFullRewriteOnNextPersist) return { kind: "stale", reason: "rewrite_required" };
-					if (this.#leafId !== cursor) {
-						if (cursor !== null && !this.#byId.has(cursor))
-							return { kind: "stale", reason: "cursor_not_committed" };
-						this.#leafId = cursor;
-						this.#leafRevision++;
-					}
-					if (isCurrent?.() === false)
-						return {
-							kind: "rejected",
-							error: new Error(
-								thinkingOwner ? "shared_thinking_control_superseded" : "shared_publication_superseded",
-							),
-						};
-					// An empty control validates admission and currentness without appending.
-					if (count === 0) return { kind: "committed", ids: [] };
-					this.#sharedAppendOnly = true;
-					try {
-						for (let index = 0; index < ids.length; index++) {
-							if (isCurrent?.() === false) {
-								const error = new Error(
-									thinkingOwner ? "shared_thinking_control_superseded" : "shared_publication_superseded",
-								);
-								if (attempted > 0) return unknown(error);
-								return { kind: "rejected", error };
-							}
-							this.#sharedAppendEntryId = ids[index];
-							attempted++;
-							appendWithId(index, ids[index]!);
-						}
-					} catch (error) {
-						if (attempted > 1) return unknown(error);
-						if (error instanceof SharedAppendRewriteRequiredError)
-							return { kind: "stale", reason: "rewrite_required" };
-						if (error instanceof ManagedAppendIdentityMismatchError)
-							return { kind: "stale", reason: "transcript_moved" };
-						const outcome = classifyAppendFailure(error);
-						if (outcome.kind === "not_committed") return { kind: "rejected", error };
-						return unknown(error);
-					} finally {
-						this.#sharedAppendEntryId = undefined;
-						this.#sharedAppendOnly = false;
-					}
-					// Append-only: this path refuses instead of escalating to a whole-file rewrite.
-					await this.flush();
-					const after = await this.captureCommittedSnapshot();
-					if (
-						after.kind !== "snapshot" ||
-						after.snapshot.sessionId !== this.#sessionId ||
-						!ids.every(id => after.snapshot.entryIds.includes(id))
-					)
-						return unknown(new Error("durability_unproven"));
-					this.#openCommittedDigest = after.snapshot.digest;
-					return { kind: "committed", ids };
-				},
-			);
-			try {
-				return await publication;
-			} catch (error) {
-				// Acquisition and pre-staging failures retain their existing throwing contract.
-				// Once an ID was assigned, even a release failure must carry that identity.
-				if (attempted === 0) throw error;
-				return unknown(error);
-			}
-		} finally {
-			releasePublication?.();
-		}
-	}
-
-	/**
 	 * Append a message and report whether it reached disk.
 	 *
 	 * The synchronous {@link appendMessage} returns an id after provisional admission;
@@ -21658,16 +20983,6 @@ export class SessionManager {
 	/** Append a mode change as child of current leaf, then advance leaf. Returns entry id. */
 	appendModeChange(mode: string, data?: Record<string, unknown>): string {
 		return this.#appendModeChangeWithId(mode, data, this.#generateEntryId());
-	}
-
-	/** Publish a mode change at this opener's admitted branch cursor under a shared lease. */
-	async appendModeChangeSharingSession(mode: string, data?: Record<string, unknown>): Promise<SharedAppendOutcome> {
-		return this.#publishOwnedEntrySharingSession(
-			id => this.#appendModeChangeWithId(mode, data, id),
-			undefined,
-			undefined,
-			true,
-		);
 	}
 
 	#appendModeChangeWithId(mode: string, data: Record<string, unknown> | undefined, id: string): string {
@@ -21847,26 +21162,6 @@ export class SessionManager {
 	}
 
 	/**
-	 * Publish a recap at this opener's admitted branch cursor under a shared lease.
-	 *
-	 * The plan is computed against this manager's own graph before the lease is taken: a
-	 * concurrent sibling append can only make the recap's freshness claim stale, and
-	 * {@link getSessionRecap} re-validates provenance on every read, so the entry itself
-	 * is always additive-safe.
-	 */
-	async appendSessionRecapSharingSession(input: SessionRecapInput): Promise<SessionRecapAppendResult> {
-		this.#assertRecoveryHydrationWritable();
-		const plan = planSessionRecapAppend(this.#walkActiveBranchNewestFirst(), input);
-		if (!plan.ok) return { status: "rejected", reason: plan.reason };
-		const outcome = await this.appendCustomEntrySharingSession(SESSION_RECAP_ENTRY, plan.data);
-		if (outcome.kind === "committed") return { status: "appended", entryId: outcome.id };
-		throw new Error(
-			`Shared session recap append ${outcome.kind}${outcome.kind === "stale" ? `: ${outcome.reason}` : ""}${outcome.kind === "unknown" ? ` (attempted id: ${outcome.id})` : ""}`,
-			{ cause: outcome },
-		);
-	}
-
-	/**
 	 * Recap of the active branch's last turn, or undefined when there is none or it
 	 * is stale (the conversation advanced past its source entry, the leaf moved to a
 	 * branch that does not contain it, or the payload/provenance is invalid). Never
@@ -21910,23 +21205,6 @@ export class SessionManager {
 		const id = this.#appendContextClearRootWithId(data, this.#generateEntryId());
 		if (ownershipMarker) this.appendModelProfileOwnershipMarker(ownershipMarker);
 		return id;
-	}
-
-	/**
-	 * The admitted shared form of {@link appendContextClearEntry}: the parentless root and
-	 * the carried-over profile ownership marker, as entries for
-	 * {@link appendControlEntriesSharingSession}. The root is appended, never rewritten, so
-	 * earlier history and any unseen sibling branch stay in the transcript.
-	 */
-	contextClearControlEntries(data: Record<string, unknown> | undefined): SharedControlEntry[] {
-		const ownershipMarker = this.getModelProfileOwnershipMarker();
-		const entries: SharedControlEntry[] = [{ type: "context_clear", data }];
-		if (ownershipMarker) {
-			const validated = validateModelProfileOwnershipMarker(ownershipMarker);
-			if (!validated) throw new InvalidModelProfileOwnershipError();
-			entries.push({ type: "custom", customType: MODEL_PROFILE_OWNERSHIP_ENTRY, data: validated });
-		}
-		return entries;
 	}
 
 	#appendContextClearRootWithId(data: Record<string, unknown> | undefined, id: string): string {
@@ -22092,25 +21370,6 @@ export class SessionManager {
 		);
 	}
 
-	/**
-	 * Publish a custom message at the managed branch cursor under a shared lease.
-	 * Sessions that publish canonical messages through the shared path must use this
-	 * for custom messages too: once shared admission is armed, the legacy append is
-	 * refused.
-	 */
-	async appendCustomMessageEntrySharingSession<T = unknown>(
-		customType: string,
-		content: string | (TextContent | ImageContent)[],
-		display: boolean,
-		details?: T,
-		attribution: MessageAttribution = "agent",
-		observationId?: string,
-	): Promise<SharedAppendOutcome> {
-		return this.#publishOwnedEntrySharingSession(id =>
-			this.#appendCustomMessageEntryWithId(customType, content, display, details, attribution, observationId, id),
-		);
-	}
-
 	#appendCustomMessageEntryWithId<T>(
 		customType: string,
 		content: string | (TextContent | ImageContent)[],
@@ -22147,31 +21406,6 @@ export class SessionManager {
 	// =========================================================================
 	// TTSR (Time Traveling Stream Rules)
 	// =========================================================================
-
-	/** Publish one or both discovered-tool authorities at this opener's branch cursor. */
-	async appendToolSelectionsSharingSession(
-		mcpToolNames: string[] | undefined,
-		builtinToolNames: string[] | undefined,
-		isCurrent: () => boolean,
-	): Promise<SharedEntriesAppendOutcome> {
-		if (!mcpToolNames && !builtinToolNames)
-			return { kind: "rejected", error: new Error("shared_tool_selection_requires_change") };
-		const mcp = mcpToolNames && [...mcpToolNames];
-		const builtin = builtinToolNames && [...builtinToolNames];
-		const correlationId = mcp && builtin ? crypto.randomUUID() : undefined;
-		return this.#publishOwnedEntriesSharingSession(
-			mcp && builtin ? 2 : 1,
-			(index, id) =>
-				mcp && index === 0
-					? this.#appendMCPToolSelectionWithId(mcp, correlationId, id)
-					: this.#appendDiscoveredBuiltinToolSelectionWithId(builtin!, correlationId, id),
-			undefined,
-			isCurrent,
-			// A control operation: verification and release failures latch persistence.
-			true,
-			true,
-		);
-	}
 
 	/** Append MCP discovery selection authority without altering discovered built-in authority. */
 	appendMCPToolSelection(selectedToolNames: string[], mutationCorrelationId?: string): string {
@@ -22228,24 +21462,6 @@ export class SessionManager {
 	 */
 	appendTtsrInjection(ruleNames: string[], records?: TtsrInjectionRecord[], ttsrMessageCount?: number): string {
 		return this.#appendTtsrInjectionWithId(ruleNames, records, ttsrMessageCount, this.#generateEntryId());
-	}
-
-	/**
-	 * Publish a TTSR injection marker at this opener's admitted branch cursor.
-	 * Sessions that publish canonical messages through the shared path must use this for
-	 * injection markers too: once shared admission is armed, the legacy append is refused.
-	 */
-	async appendTtsrInjectionSharingSession(
-		ruleNames: string[],
-		records?: TtsrInjectionRecord[],
-		ttsrMessageCount?: number,
-	): Promise<SharedAppendOutcome> {
-		return this.#publishOwnedEntrySharingSession(
-			id => this.#appendTtsrInjectionWithId(ruleNames, records, ttsrMessageCount, id),
-			undefined,
-			undefined,
-			true,
-		);
 	}
 
 	#appendTtsrInjectionWithId(
@@ -22885,15 +22101,6 @@ export class SessionManager {
 	 */
 	appendLabelChange(targetId: string, label: string | undefined): string {
 		return this.#appendLabelChangeWithId(targetId, label, this.#generateEntryId());
-	}
-
-	/**
-	 * Publish a label change at this opener's admitted branch cursor under a shared lease.
-	 * Sessions that publish canonical messages through the shared path must use this for
-	 * labels too: once shared admission is armed, the legacy append is refused.
-	 */
-	async appendLabelChangeSharingSession(targetId: string, label: string | undefined): Promise<SharedAppendOutcome> {
-		return this.#publishOwnedEntrySharingSession(id => this.#appendLabelChangeWithId(targetId, label, id));
 	}
 
 	#appendLabelChangeWithId(targetId: string, label: string | undefined, id: string): string {
@@ -24709,7 +23916,7 @@ export class SessionManager {
 		});
 		if (!header.ok) return undefined;
 		const sessionId = header.inspection.sessionId;
-		const attempt = await attemptSessionClaim(owner, sessionId);
+		const attempt = await attemptSessionClaim(owner, sessionId, undefined, { admission: true });
 		const refusal = claimRefusal(owner, sessionId, attempt);
 		if (refusal) throw refusal;
 		return attempt.status === "claimed" ? attempt.claim : undefined;
@@ -24723,9 +23930,11 @@ export class SessionManager {
 	/**
 	 * Enforce's admission of a switch target (design §1 rows 3 and 9): `open`'s pre-claim of the
 	 * target's header id, taken before the switch emits any event or begins its transition. It throws
-	 * {@link SessionHeldError} for a session another process holds; otherwise the caller keeps the
-	 * returned claim until the rotation's own claim of the target has landed, and then releases it.
-	 * `undefined`, with nothing awaited, outside enforce, so other modes keep their ordering.
+	 * {@link SessionHeldError} for a session another process holds. The returned claim is an
+	 * admission: the rotation's own claim of the target releases it when it lands, so the switched-to
+	 * session never has it as a second holder; the caller still releases it on every path (a no-op
+	 * by then), which covers a switch that ends before it claims. `undefined`, with nothing awaited,
+	 * outside enforce, so other modes keep their ordering.
 	 */
 	switchTargetAdmission(sessionFile: string): Promise<SessionOwnerClaim | undefined> | undefined {
 		const owner = this.#ownershipClaims.ownership;
@@ -26166,8 +25375,7 @@ export class SessionManager {
 	 * `restoreRollbackState`; and, for this session only, `setSessionStarredForPicker`.
 	 * `getArtifactManager` and `ensureArtifactManager` return null, so no caller gets
 	 * a manager that can write the source artifact directory; `getArtifactPath` still
-	 * resolves artifact paths. Shared-session appends (`*SharingSession`) are rejected
-	 * because a snapshot is never a managed destination.
+	 * resolves artifact paths.
 	 *
 	 * Not refused, by design: `setSessionStarredForPicker` on a different session
 	 * (compared by canonical path) still acts, as a session picker needs;

@@ -77,15 +77,14 @@ import {
 	type RoutingSettingsService,
 } from "../../sdk/routing-settings";
 import { clearPersistentPinForRemovedRows } from "../../session/account-inventory";
-import {
-	type AgentSessionProfileInstalledOverrideState,
-	type DefaultFallbackRuntimeState,
-	SharedControlPublicationError,
+import type {
+	AgentSessionProfileInstalledOverrideState,
+	DefaultFallbackRuntimeState,
 } from "../../session/agent-session";
 import { CREDENTIAL_STORE_UNREADABLE_MESSAGE } from "../../session/credential-store-errors";
 import { probeHeldSessions, resolveSessionOwnership } from "../../session/internal/session-claim-set";
 import { operatorErrorMessage } from "../../session/operator-error-message";
-import { findSessionHandoverTarget, handOverSession } from "../../session/session-handover";
+import { checkSessionHandover, handOverSession, type SessionHandoverCheck } from "../../session/session-handover";
 import { GraphSuccessorUnavailableError, type SessionInfo, SessionManager } from "../../session/session-manager";
 import { getTreeForInternalRead } from "../../session/session-manager-internal";
 import {
@@ -193,7 +192,11 @@ import {
 } from "../components/provider-onboarding-selector";
 import { ProviderOrderContext } from "../components/provider-order-context";
 import { ProviderOrderEditorComponent } from "../components/provider-order-editor";
-import { heldSessionChoice, heldSessionWarningDialog } from "../components/session-held-warning";
+import {
+	heldSessionChoice,
+	heldSessionWarningDialog,
+	SESSION_HOST_WAITING_MESSAGE,
+} from "../components/session-held-warning";
 import { SessionObserverOverlayComponent } from "../components/session-observer-overlay";
 import { SessionSelectorComponent } from "../components/session-selector";
 import { dashboardSessions, SessionsDashboardComponent } from "../components/sessions-dashboard";
@@ -336,18 +339,8 @@ export class SelectorController {
 		restoreProfileState: boolean = true,
 	): Promise<never> {
 		if (!restoreLiveModel && !restoreProfileState) throw error;
-		// An unknown or committed-but-unapplied shared outcome already closed the session:
-		// its transcript may hold the forward write, so nothing is compensated over it (#7824).
-		if (
-			this.ctx.session.sessionLifecycle?.disposed ||
-			(error instanceof SharedControlPublicationError &&
-				(error.code === "unknown" || error.code === "committed_not_applied"))
-		)
-			throw error;
-		// A shared session restores the chain, resume default and live model as one admitted
-		// publication of only what actually differs, so a forward write known not to have
-		// happened leaves nothing to compensate.
-		const sharedCompensation = this.ctx.session.usesSharedControlPublication?.() === true;
+		// A closed session is never compensated over.
+		if (this.ctx.session.sessionLifecycle?.disposed) throw error;
 		// Validate the durable owner under the same lock as compensation: the
 		// in-memory settings may not have seen another process's winning commit.
 		try {
@@ -408,32 +401,16 @@ export class SelectorController {
 				? this.ctx.settings.clearOverride("modelProfile.default")
 				: this.ctx.settings.override("modelProfile.default", snapshot.profileOverride),
 		);
-		if (sharedCompensation) {
-			try {
-				await this.ctx.session.restoreModelSelectionForRollback(
-					restoreLiveModel ? snapshot.model : this.ctx.session.model,
-					restoreLiveModel ? snapshot.thinkingLevel : this.ctx.session.thinkingLevel,
-					{
-						defaultChain: restoreProfileState ? { state: snapshot.chain } : undefined,
-						resumeDefault: restoreLiveModel ? { selector: snapshot.resumeDefaultSelector } : undefined,
-					},
-				);
-			} catch (rollbackError) {
-				rollbackErrors.push(rollbackError);
-			}
-		}
 		if (restoreProfileState) {
-			if (!sharedCompensation) {
-				restore(() =>
-					this.ctx.session.setConfiguredModelChain(
-						"default",
-						snapshot.chain?.entries ?? [],
-						snapshot.chain?.origin ?? "rollback",
-						snapshot.chain?.identity,
-						snapshot.chain?.explicitHead ?? true,
-					),
-				);
-			}
+			restore(() =>
+				this.ctx.session.setConfiguredModelChain(
+					"default",
+					snapshot.chain?.entries ?? [],
+					snapshot.chain?.origin ?? "rollback",
+					snapshot.chain?.identity,
+					snapshot.chain?.explicitHead ?? true,
+				),
+			);
 			restore(() => this.ctx.session.restoreDefaultFallbackRuntimeState(snapshot.fallbackRuntimeState));
 			restore(() => {
 				if (snapshot.canonicalVariant) {
@@ -446,7 +423,7 @@ export class SelectorController {
 				}
 			});
 		}
-		if (restoreLiveModel && !sharedCompensation) {
+		if (restoreLiveModel) {
 			restore(() => this.ctx.session.recordResumeDefaultModel(snapshot.resumeDefaultSelector));
 		}
 		restore(() => this.ctx.session.setActiveModelProfile?.(snapshot.activeProfile));
@@ -460,7 +437,7 @@ export class SelectorController {
 		} catch (rollbackError) {
 			rollbackErrors.push(rollbackError);
 		}
-		if (restoreLiveModel && !sharedCompensation) {
+		if (restoreLiveModel) {
 			try {
 				await this.ctx.session.restoreModelSelectionForRollback(snapshot.model, snapshot.thinkingLevel);
 			} catch (rollbackError) {
@@ -2547,7 +2524,14 @@ export class SelectorController {
 	 */
 	#resumeInFlight = false;
 
-	async handleResumeSession(sessionPath: string): Promise<void> {
+	/**
+	 * `cancelledStatus`: what Cancel on the held-session warning says (default `Resume cancelled`);
+	 * `continueHere: false` offers Fork and Cancel only.
+	 */
+	async handleResumeSession(
+		sessionPath: string,
+		options?: { readonly cancelledStatus?: string; readonly continueHere?: boolean },
+	): Promise<void> {
 		this.ctx.promptSuggestion?.clear();
 		if (this.#resumeInFlight) {
 			this.ctx.showStatus("Resume already in progress");
@@ -2573,7 +2557,7 @@ export class SelectorController {
 					admission = await admitting;
 				} catch (error) {
 					if (!(error instanceof SessionHeldError)) throw error;
-					const forked = await this.#forkHeldSession(sessionPath, error);
+					const forked = await this.#forkHeldSession(sessionPath, error, options);
 					if (!forked) return;
 					if (forked.kind === "continued") admission = forked.admission;
 					else {
@@ -2709,7 +2693,8 @@ export class SelectorController {
 	 */
 	async #forkHeldSession(
 		sessionPath: string,
-		error: SessionHeldError,
+		probed: SessionHeldError,
+		warning?: { readonly cancelledStatus?: string; readonly continueHere?: boolean },
 	): Promise<
 		| {
 				readonly kind: "forked";
@@ -2723,7 +2708,27 @@ export class SelectorController {
 	> {
 		// The session's own agent dir and claim decision, as the launch and this switch's admission use.
 		const agentDir = this.ctx.settings.getAgentDir();
-		const handover = await findSessionHandoverTarget(error, agentDir);
+		// A refused turn on the current session offers Fork and Cancel only, so it looks up no handover.
+		let check: SessionHandoverCheck = { error: probed, target: undefined };
+		if (warning?.continueHere !== false) {
+			// Waiting for a launched host to publish shows in the status line; quitting ends the wait.
+			const stop = new AbortController();
+			const offStop = this.ctx.onStop?.(() => stop.abort());
+			try {
+				check = await checkSessionHandover(probed, agentDir, {
+					signal: stop.signal,
+					onWaiting: () => this.ctx.showStatus(SESSION_HOST_WAITING_MESSAGE),
+				});
+			} finally {
+				offStop?.();
+			}
+			if (this.ctx.isStopped?.()) return undefined;
+		}
+		// The holder let go while the warning waited: take the switch's admission claim as for an unheld session.
+		if (!check.error)
+			return { kind: "continued", admission: await this.ctx.sessionManager.switchTargetAdmission(sessionPath) };
+		const error = check.error;
+		const handover = check.target;
 		let note: string | undefined;
 		for (;;) {
 			const { title, options } = heldSessionWarningDialog(error, { continueHere: handover !== undefined, note });
@@ -2741,7 +2746,7 @@ export class SelectorController {
 					continue;
 				}
 				case "cancel":
-					this.ctx.showStatus("Resume cancelled");
+					this.ctx.showStatus(warning?.cancelledStatus ?? "Resume cancelled");
 					return undefined;
 				default: {
 					const unknown: never = choice;
@@ -3095,9 +3100,9 @@ export class SelectorController {
 							{
 								accountProviderId: selectedProviderId,
 								// The selector fires these callbacks with `void`, so a rejection here is an
-								// unhandled rejection (a recorded GJC crash). Shared sessions refuse a
-								// credential write with SharedControlPublicationError (#7824); report every
-								// failure and keep the selector open so the user can retry or pick another row.
+								// unhandled rejection (a recorded GJC crash). A refused credential write
+								// (#7824) is reported and the selector stays open so the user can retry or
+								// pick another row.
 								onAccountSelect: async (selectorValue: AuthCredentialSelector) => {
 									try {
 										await this.ctx.session.setCredentialPin(selectedProviderId, selectorValue);
