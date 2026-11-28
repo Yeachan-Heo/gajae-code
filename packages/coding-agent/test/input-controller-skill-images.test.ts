@@ -1377,4 +1377,186 @@ describe("InputController skill command images", () => {
 		// The payload follows the reference order; each image is introduced by the label the text uses for it.
 		expect(tail).toEqual(["[image 2]", OTHER_IMAGE, "[image 1]", IMAGE]);
 	});
+
+	it("refuses a missing image placeholder in a Bash-prefixed inline skill command", async () => {
+		const stub = createContext({ skillCommands, pendingImages: [], realEditor: true });
+		const controller = new InputController(stub.ctx);
+		controller.setupEditorSubmitHandler();
+		stub.ctx.editor.setText("! /skill:test-skill inspect [image 1]");
+		await stub.ctx.editor.onSubmit?.("! /skill:test-skill inspect [image 1]");
+
+		expect(stub.customMessages).toHaveLength(0);
+		expect(stub.showWarning).toHaveBeenCalledTimes(1);
+	});
+
+	it("still treats a literal placeholder in a plain shell command as shell text", async () => {
+		const stub = createContext({ skillCommands, pendingImages: [], realEditor: true });
+		const controller = new InputController(stub.ctx);
+		controller.setupEditorSubmitHandler();
+		await stub.ctx.editor.onSubmit?.("! echo [image 1]");
+
+		expect(stub.showWarning).not.toHaveBeenCalled();
+		expect(stub.ctx.handleBashCommand).toHaveBeenCalledWith("echo [image 1]", false);
+	});
+
+	it("keeps an in-flight follow-up claim when another session ran in between, so a same-draft retry is refused", async () => {
+		const release = Promise.withResolvers<void>();
+		const extensionRunner = {
+			hasHandlers: (event: string) => event === "input",
+			getShortcuts: () => [],
+			emitInput: vi.fn(async (text: string) => {
+				if (text === "draft in A") await release.promise;
+				return {};
+			}),
+		};
+		const stub = createContext({
+			skillCommands,
+			pendingImages: [],
+			streaming: true,
+			realEditor: true,
+			extensionRunner,
+		});
+		const controller = new InputController(stub.ctx);
+		stub.ctx.editor.setText("draft in A");
+		const first = controller.handleFollowUp();
+		// New Session: B submits its own follow-up and finishes while A's extension still waits.
+		stub.sessionId.current = "session-b";
+		stub.ctx.editor.setText("message in B");
+		await controller.handleFollowUp();
+		// Back in A with the same draft: the first submission still owns it.
+		stub.sessionId.current = "session-a";
+		stub.ctx.editor.setText("draft in A");
+		await controller.handleFollowUp();
+		release.resolve();
+		await first;
+
+		expect(stub.prompts.map(prompt => prompt.text).filter(text => text === "draft in A")).toEqual(["draft in A"]);
+		expect(stub.ctx.showStatus).toHaveBeenCalledWith("A queued follow-up is already being prepared.");
+	});
+
+	it("does not run input extensions for a queued follow-up that was cancelled before its turn", async () => {
+		const release = Promise.withResolvers<void>();
+		const seen: string[] = [];
+		const extensionRunner = {
+			hasHandlers: (event: string) => event === "input",
+			getShortcuts: () => [],
+			emitInput: vi.fn(async (text: string) => {
+				seen.push(text);
+				if (text === "first draft") await release.promise;
+				return {};
+			}),
+		};
+		const stub = createContext({
+			skillCommands,
+			pendingImages: [],
+			streaming: true,
+			realEditor: true,
+			extensionRunner,
+		});
+		const controller = new InputController(stub.ctx);
+		stub.ctx.editor.setText("first draft");
+		const first = controller.handleFollowUp();
+		controller.handleCtrlC();
+		stub.ctx.editor.setText("second draft");
+		const second = controller.handleFollowUp();
+		// The retry is cancelled too before the first call settles. A second Ctrl+C inside the
+		// exit window would shut the app down, so the stub starts a fresh window.
+		stub.ctx.lastSigintTime = 0;
+		controller.handleCtrlC();
+		release.resolve();
+		await Promise.all([first, second]);
+
+		expect(seen).toEqual(["first draft"]);
+		expect(stub.prompts).toHaveLength(0);
+	});
+
+	it("runs a queued follow-up's extensions when it was not cancelled", async () => {
+		const release = Promise.withResolvers<void>();
+		const seen: string[] = [];
+		const extensionRunner = {
+			hasHandlers: (event: string) => event === "input",
+			getShortcuts: () => [],
+			emitInput: vi.fn(async (text: string) => {
+				seen.push(text);
+				if (text === "first draft") await release.promise;
+				return {};
+			}),
+		};
+		const stub = createContext({
+			skillCommands,
+			pendingImages: [],
+			streaming: true,
+			realEditor: true,
+			extensionRunner,
+		});
+		const controller = new InputController(stub.ctx);
+		stub.ctx.editor.setText("first draft");
+		const first = controller.handleFollowUp();
+		controller.handleCtrlC();
+		stub.ctx.editor.setText("second draft");
+		const second = controller.handleFollowUp();
+		release.resolve();
+		await Promise.all([first, second]);
+
+		expect(seen).toEqual(["first draft", "second draft"]);
+		expect(stub.prompts.map(prompt => prompt.text)).toEqual(["second draft"]);
+	});
+
+	it("hands the text and the image back when an Alt+Enter skill follow-up is refused after the branch changed", async () => {
+		const stub = createContext({
+			skillCommands,
+			pendingImages: [IMAGE],
+			streaming: true,
+			realEditor: true,
+			navigateOnCwdCall: 2,
+		});
+		const controller = new InputController(stub.ctx);
+		stub.ctx.editor.setText("/skill:test-skill look at [image 1]");
+		await controller.handleFollowUp();
+		await Bun.sleep(5);
+
+		expect(stub.customMessages).toHaveLength(0);
+		expect(stub.ctx.editor.getText()).toBe("/skill:test-skill look at [image 1]");
+		expect(stub.ctx.pendingImages).toEqual([IMAGE]);
+	});
+
+	it("hands the image back when an Enter skill submission is refused after the branch changed", async () => {
+		const stub = createContext({ skillCommands, pendingImages: [IMAGE], realEditor: true, navigateOnCwdCall: 2 });
+		const controller = new InputController(stub.ctx);
+		controller.setupEditorSubmitHandler();
+		stub.ctx.editor.setText("/skill:test-skill look at [image 1]");
+		stub.ctx.editor.handleInput("\r");
+		await Bun.sleep(30);
+
+		expect(stub.ctx.editor.getText()).toBe("/skill:test-skill look at [image 1]");
+		expect(stub.ctx.pendingImages).toEqual([IMAGE]);
+	});
+
+	it("does not overwrite a newer draft when a branch refusal hands the submission back", async () => {
+		const release = Promise.withResolvers<void>();
+		const extensionRunner = {
+			hasHandlers: (event: string) => event === "input",
+			getShortcuts: () => [],
+			emitInput: vi.fn(async () => {
+				await release.promise;
+				return {};
+			}),
+		};
+		const stub = createContext({
+			skillCommands,
+			pendingImages: [],
+			streaming: true,
+			realEditor: true,
+			extensionRunner,
+		});
+		const controller = new InputController(stub.ctx);
+		stub.ctx.editor.setText("older draft");
+		const pending = controller.handleFollowUp();
+		stub.navigate();
+		stub.ctx.editor.setText("newer draft");
+		release.resolve();
+		await pending;
+
+		expect(stub.ctx.editor.getText()).toBe("newer draft");
+	});
 });
