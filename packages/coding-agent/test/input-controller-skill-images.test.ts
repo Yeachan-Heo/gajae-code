@@ -70,6 +70,8 @@ function createContext(opts: {
 			isBashRunning: false,
 			isEvalRunning: false,
 			extensionRunner: opts.extensionRunner,
+			abort: vi.fn(async () => {}),
+			clearQueue: () => ({ steering: [], followUp: [] }),
 			enqueueCustomMessageDisplay: vi.fn(() => "sk-test-0"),
 			sendCustomMessage: vi.fn(async (message: { content: unknown }) => {
 				customMessages.push({ content: message.content });
@@ -944,5 +946,61 @@ describe("InputController skill command images", () => {
 
 		const prompt = await submit("is this fixed? [image 1]", []);
 		expect(prompt.showWarning).toHaveBeenCalledTimes(1);
+	});
+
+	it("keeps an Alt+Enter follow-up in the composer when Esc interrupts it while an input extension is pending", async () => {
+		const release = Promise.withResolvers<void>();
+		const extensionRunner = {
+			hasHandlers: (event: string) => event === "input",
+			getShortcuts: () => [],
+			emitInput: vi.fn(async () => {
+				await release.promise;
+				return {};
+			}),
+		};
+		const stub = createContext({
+			skillCommands,
+			pendingImages: [],
+			streaming: true,
+			realEditor: true,
+			extensionRunner,
+		});
+		const controller = new InputController(stub.ctx);
+		stub.ctx.editor.setText("follow up after the stream");
+		const pending = controller.handleFollowUp();
+		// Esc: the run is aborted while the follow-up is still outside the session queue.
+		controller.restoreQueuedMessagesToEditor({ abort: true });
+		release.resolve();
+		await pending;
+
+		expect(stub.prompts).toHaveLength(0);
+		expect(stub.followUps).toHaveLength(0);
+		expect(stub.ctx.editor.getText()).toBe("follow up after the stream");
+	});
+
+	it("still sends an Alt+Enter follow-up when no interrupt happens during the extension wait", async () => {
+		const release = Promise.withResolvers<void>();
+		const extensionRunner = {
+			hasHandlers: (event: string) => event === "input",
+			getShortcuts: () => [],
+			emitInput: vi.fn(async () => {
+				await release.promise;
+				return {};
+			}),
+		};
+		const stub = createContext({
+			skillCommands,
+			pendingImages: [],
+			streaming: true,
+			realEditor: true,
+			extensionRunner,
+		});
+		const controller = new InputController(stub.ctx);
+		stub.ctx.editor.setText("follow up after the stream");
+		const pending = controller.handleFollowUp();
+		release.resolve();
+		await pending;
+
+		expect(stub.prompts.map(prompt => prompt.text)).toEqual(["follow up after the stream"]);
 	});
 });

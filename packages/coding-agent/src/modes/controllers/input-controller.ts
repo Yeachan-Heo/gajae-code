@@ -674,7 +674,11 @@ export class InputController {
 		});
 	}
 
+	/** Counts user interrupts so work still waiting on an input extension can tell it was cancelled. */
+	#interruptCount = 0;
+
 	#abortInteractive(options?: { silent?: boolean }): Promise<void> {
+		this.#interruptCount += 1;
 		return this.ctx.session.abort({
 			timeoutMs: INTERACTIVE_ABORT_CLEANUP_TIMEOUT_MS,
 			cause: "user_interrupt",
@@ -1929,6 +1933,7 @@ export class InputController {
 		}
 		const claim = { draft, pendingImages, sessionId: submittedSessionId };
 		this.#followUpClaim = claim;
+		const interruptsBefore = this.#interruptCount;
 		let extensionResult: InputExtensionResult;
 		try {
 			extensionResult = await this.#applyInputExtensions(draft, pendingImages);
@@ -1938,6 +1943,12 @@ export class InputController {
 		// The session changed during the wait. Sending now would deliver this session's text and
 		// images into its successor, and the composer already belongs to the new session.
 		if (this.ctx.sessionManager.getSessionId() !== submittedSessionId) return;
+		// Esc aborted the run while this follow-up was still outside the session queue, so
+		// nothing could restore it. Keep the draft in the composer instead of starting a new run.
+		if (this.#interruptCount !== interruptsBefore) {
+			this.ctx.showStatus("Follow-up cancelled by the interrupt. The draft is still in the editor.");
+			return;
+		}
 		if (extensionResult.handled) {
 			if (extensionResult.handledText) {
 				this.ctx.addMessageToChat({

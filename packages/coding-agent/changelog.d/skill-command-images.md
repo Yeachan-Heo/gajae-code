@@ -11,3 +11,4 @@
 - An Alt+Enter follow-up that is still waiting on input extensions when the session changes (for example New Session) is dropped instead of being delivered into the new session, and it no longer touches the new session's composer.
 - The duplicate-submit guard for a pending Alt+Enter follow-up is scoped to its own session, so after New Session the same text can be submitted in the successor session without waiting for the old extension call to finish.
 - Enter and the queued follow-up shortcut now stop a skill submission whose session ended while the skill was being prepared, so its pasted images no longer reach the successor session.
+- Pressing Esc while a queued follow-up is still waiting on input extensions now cancels it and leaves the draft in the editor, instead of starting a new run once the extension finishes.
