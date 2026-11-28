@@ -13786,7 +13786,7 @@ export class AgentSession {
 		await this.sessionManager.flush();
 	}
 
-	/** Join in-flight background publications so teardown never races one. */
+	/** Join in-flight deferred-message flushes so teardown never races one. */
 	async #joinBackgroundPublications(): Promise<void> {
 		while (this.#backgroundPublications.size > 0) {
 			await Promise.all([...this.#backgroundPublications]);
