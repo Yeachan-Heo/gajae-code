@@ -105,7 +105,7 @@ for (const scenario of ["hydration", "finalize"] as const)
 						fs.mkdir(directory, { recursive: true, mode: 0o700 }),
 					),
 				);
-				const fixture = path.join(import.meta.dir, "fixtures/shared-session-concurrent-open-process-worker.ts");
+				const fixture = path.join(import.meta.dir, "fixtures/managed-session-concurrent-open-process-worker.ts");
 				for (const worker of ["a", "b"]) {
 					const child = Bun.spawn([process.execPath, "--no-env-file", fixture, worker, cwd, agentDir, scenario], {
 						cwd,

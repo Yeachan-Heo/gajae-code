@@ -37,7 +37,7 @@ afterEach(async () => {
 		);
 });
 
-const worker = path.join(import.meta.dirname, "fixtures", "shared-session-append-worker.ts");
+const worker = path.join(import.meta.dirname, "fixtures", "session-second-writer-append-worker.ts");
 type Outcome = { label: string; index?: number; kind: string; id?: string; reason?: string; holderPid?: number };
 type Worker = {
 	child: Bun.Subprocess<"ignore", "pipe", "pipe">;
