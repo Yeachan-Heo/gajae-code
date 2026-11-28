@@ -64,7 +64,7 @@ for (const scenario of ["hydration", "finalize"] as const)
 				XDG_RUNTIME_DIR: path.join(root, "run"),
 				GJC_CODING_AGENT_DIR: agentDir,
 				// Two writers on one session exist only below the default `enforce`, which refuses the
-				// second claim. Both workers write through the legacy appends, so these cases pin what the
+				// second claim. Both workers append directly, so these cases pin what the
 				// open transaction, finalization and the expected-identity fence do without that claim.
 				GJC_SESSION_OWNERSHIP: "observe",
 				PI_CODING_AGENT_DIR: agentDir,
@@ -252,7 +252,7 @@ for (const scenario of ["hydration", "finalize"] as const)
 							event.worker === first &&
 							["append-contention", "appended", "append-refused"].includes(event.event),
 					);
-					// A legacy append takes no session transaction, so it lands while the peer hydrates.
+					// An append takes no session transaction, so it lands while the peer hydrates.
 					expect(appendOrdering.event).toBe("appended");
 					gate(second, "hydrate");
 					const refusedOpen = await wait(

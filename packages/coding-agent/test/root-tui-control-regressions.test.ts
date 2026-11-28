@@ -1,8 +1,8 @@
 /**
  * Regression coverage for #7823 and #7824: after a root interactive TUI session's first
  * messages, user controls (model presets, /fast, the settings effort control, model, tool and
- * /rename, profile reloads, /fork) keep working. Since single-owner step 10a a root TUI writes on
- * the legacy route, and these cases run there.
+ * /rename, profile reloads, /fork) keep working. The issues were filed against shared
+ * publication, which is gone; a root TUI now writes its session directly, as these cases do.
  */
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
@@ -226,15 +226,15 @@ function selectorController(session: AgentSession): SelectorController {
 	} as unknown as ConstructorParameters<typeof SelectorController>[0]);
 }
 
-describe("#7823 model preset activation in a shared root TUI session", () => {
-	it("activates a preset after a canonical shared message", async () => {
+describe("#7823 model preset activation in a root TUI session", () => {
+	it("activates a preset after a canonical message", async () => {
 		const f = await fixture();
 		await canonicalMessage(f);
 		await activatePreset(f);
 		await expectPresetApplied(f);
 	});
 
-	it("activates a preset after a shared title", async () => {
+	it("activates a preset after a title", async () => {
 		const f = await fixture();
 		await title(f);
 		await activatePreset(f);
@@ -257,7 +257,7 @@ describe("#7823 model preset activation in a shared root TUI session", () => {
 		await expectPresetApplied(f);
 	});
 
-	it("persists a default preset after a canonical shared message and keeps the conversation", async () => {
+	it("persists a default preset after a canonical message and keeps the conversation", async () => {
 		const f = await fixture();
 		await canonicalMessage(f);
 		await activatePreset(f, true);
@@ -270,7 +270,7 @@ describe("#7823 model preset activation in a shared root TUI session", () => {
 	});
 });
 
-describe("#7824 /fast in a shared root TUI session", () => {
+describe("#7824 /fast in a root TUI session", () => {
 	it("enables fast mode after an ordinary message and publishes the tier", async () => {
 		const f = await fixture();
 		await canonicalMessage(f);
@@ -291,7 +291,7 @@ describe("#7824 /fast in a shared root TUI session", () => {
 	});
 });
 
-describe("#7824 settings effort in a shared root TUI session", () => {
+describe("#7824 settings effort in a root TUI session", () => {
 	it("applies the settings-screen default thinking level after an ordinary message", async () => {
 		const f = await fixture();
 		await canonicalMessage(f);
@@ -309,7 +309,7 @@ describe("#7824 settings effort in a shared root TUI session", () => {
 	});
 });
 
-describe("#7824 model, effort, tool and credential controls in a shared root TUI session", () => {
+describe("#7824 model, effort, tool and credential controls in a root TUI session", () => {
 	it("selects a default model additively after an ordinary message", async () => {
 		const f = await fixture();
 		await canonicalMessage(f);
@@ -355,7 +355,7 @@ describe("#7824 model, effort, tool and credential controls in a shared root TUI
 		expect((await Bun.file(f.file).text()).startsWith(bytes)).toBe(true);
 	});
 
-	it("/rename publishes the title through admitted shared publication", async () => {
+	it("/rename persists the title", async () => {
 		const f = await fixture();
 		await canonicalMessage(f);
 		const showError = vi.fn();
@@ -378,10 +378,10 @@ describe("#7824 model, effort, tool and credential controls in a shared root TUI
 	});
 });
 
-describe("#7824 profile assignment materialization in a shared root TUI session", () => {
+describe("#7824 profile assignment materialization in a root TUI session", () => {
 	const assignments = () => new Map([["executor" as const, selectedSelector]]);
 
-	it("materializes a role assignment over the active profile through shared publication", async () => {
+	it("materializes a role assignment over the active profile", async () => {
 		const f = await fixture();
 		await activatePreset(f);
 		await canonicalMessage(f);
@@ -409,7 +409,7 @@ describe("#7824 profile assignment materialization in a shared root TUI session"
 	});
 });
 
-describe("#7824 configuration reload that changes the active profile in a shared root TUI session", () => {
+describe("#7824 configuration reload that changes the active profile in a root TUI session", () => {
 	const reloadedChain = [`${fallbackSelector}:high`];
 
 	async function reloadCandidate(f: Fixture, revision: number): Promise<ConfigHotReloadCandidate> {
@@ -455,7 +455,7 @@ describe("#7824 configuration reload that changes the active profile in a shared
 	});
 });
 
-describe("#7823/#7824 interactive TUI command path after a canonical shared message", () => {
+describe("#7823/#7824 interactive TUI command path after a canonical message", () => {
 	/** The InteractiveMode surface the builtin TUI dispatcher and CommandController use. */
 	function tuiContext(f: Fixture) {
 		const errors: string[] = [];
@@ -536,7 +536,7 @@ describe("#7823/#7824 interactive TUI command path after a canonical shared mess
 	});
 });
 
-describe("/fork after canonical shared messages in a root TUI", () => {
+describe("/fork after canonical messages in a root TUI", () => {
 	it("branches from the selected prompt into a new session and leaves the source untouched", async () => {
 		const f = await fixture();
 		await canonicalMessage(f, "first shared prompt");
@@ -549,7 +549,7 @@ describe("/fork after canonical shared messages in a root TUI", () => {
 		const result = await f.session.branch(selected.entryId);
 		expect(result).toEqual({ selectedText: "second shared prompt", cancelled: false });
 		expect(f.manager.getSessionId()).not.toBe(sourceId);
-		// The legacy route names the parent by its transcript path.
+		// A branch names its parent by the parent's transcript path.
 		expect(f.manager.getHeader()?.parentSession).toBe(sourceFile);
 		expect(await Bun.file(f.file).bytes()).toEqual(bytes);
 		expect(f.manager.getEntries().some(entry => JSON.stringify(entry).includes('"second shared prompt"'))).toBe(

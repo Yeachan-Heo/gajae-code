@@ -205,7 +205,7 @@ describe("concurrent managed opens", () => {
 					throw new Error("Open settled before hydration barrier");
 				}),
 			]);
-			// This legacy mutation deliberately does NOT acquire the shared transaction.
+			// This append deliberately does NOT acquire the session transaction.
 			seed.appendMessage(user("outside the transaction", 2));
 			await seed.flush();
 			const changed = await Bun.file(file).text();

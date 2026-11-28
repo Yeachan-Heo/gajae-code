@@ -549,7 +549,7 @@ describe.skipIf(process.platform === "win32")("/fork in a single interactive TUI
 		const { root, cwd, agent, sessions, cli, model } = await fixture();
 		try {
 			// Two writers on one session exist only below the default `enforce`, which gives the
-			// second TUI the held-session warning instead. Below it, both write on the legacy route.
+			// second TUI the held-session warning instead. Below it, both write the session directly.
 			const a = startTui({ cli, cwd, root, agent, ownership: "observe" });
 			await ready(a);
 			a.pty.write("fork-a1\r");
@@ -643,7 +643,7 @@ async function navigateTree(tui: Tui, file: string, keys: string[], cursorOn: Re
 	return { mark, count };
 }
 
-// Single-owner design §7.2 #7: one TUI, no peer. Since step 10a it writes on the legacy route in every
+// Single-owner design §7.2 #7: one TUI, no peer. It writes its session directly in every
 // ownership mode, so after its first messages every control takes effect, claimed or not.
 describe.skipIf(process.platform === "win32")("single-TUI control matrix", () => {
 	it.each([

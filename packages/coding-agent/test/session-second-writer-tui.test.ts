@@ -137,8 +137,8 @@ function startTui(options: {
 		GJC_AUTOMATION: "1",
 		GJC_NOTIFY: "off",
 		// Two writers on one session exist only below the default `enforce`, which gives the second
-		// TUI the held-session warning instead. Since single-owner step 10a both write on the legacy
-		// route: a managed transcript's identity fence stops the one whose view is stale, while an
+		// TUI the held-session warning instead. Below it both write the session directly: a
+		// managed transcript's identity fence stops the one whose view is stale, while an
 		// explicit `--session-dir` transcript has no such fence and takes both appends.
 		GJC_SESSION_OWNERSHIP: options.ownership ?? "observe",
 	};

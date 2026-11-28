@@ -26,8 +26,8 @@ async function fresh() {
 	return { a, destination, file: a.getSessionFile()! };
 }
 
-describe("persistent shared mutation eligibility", () => {
-	it("keeps ordinary non-shared managed append behavior", async () => {
+describe("managed session append", () => {
+	it("appends custom, message and thinking entries to a managed transcript", async () => {
 		const { a, file } = await fresh();
 		const id = a.appendCustomEntry("ordinary", { value: 1 });
 		a.appendMessage(user("ordinary"));

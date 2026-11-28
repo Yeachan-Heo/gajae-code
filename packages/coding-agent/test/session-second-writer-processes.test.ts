@@ -4,8 +4,8 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { SessionManager } from "../src/session/session-manager";
 
-// Two processes writing one managed transcript (single-owner step 10a). Every writer takes the legacy
-// route. Under the default `enforce` the second opener is refused, naming the holder. Below it
+// Two processes writing one managed transcript (single-owner step 10a). Each writes the session
+// directly. Under the default `enforce` the second opener is refused, naming the holder. Below it
 // (`observe`, `off`, or a writer gjc cannot see) both open, and the managed transcript's identity
 // fence stops the writer whose view is stale: it reports the identity-mismatch message, and the
 // other's entries stay on disk.

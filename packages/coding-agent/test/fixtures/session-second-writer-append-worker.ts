@@ -1,7 +1,7 @@
 import { SessionManager } from "../../src/session/session-manager";
 import { SessionHeldError } from "../../src/session/session-owner-holder";
 
-// One writer of a managed transcript on the legacy route, in a process of its own. It reports a
+// One writer of a managed transcript, in a process of its own. It reports a
 // refused open (`held`) or every append outcome, so the parent can tell commits from refusals.
 // Signals: it writes `<label>.opened`, appends after `<label>.go`, writes `<label>.appended`, and
 // closes after `<label>.close`.
