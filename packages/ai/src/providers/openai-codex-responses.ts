@@ -367,7 +367,7 @@ function isPlainJsonObject(value: unknown): value is Record<string, unknown> {
 }
 
 /**
- * Incremental JSON validator that tracks string/escape/depth state across deltas.
+ * Incremental JSON validator that tracks string/escape/delimiter state across deltas.
  * Tracks the validation state per-ToolCall block to avoid re-parsing from the start.
  */
 interface IncrementalJsonValidatorState {
@@ -375,12 +375,14 @@ interface IncrementalJsonValidatorState {
 	inString: boolean;
 	/** Whether the last character was an unescaped backslash (for escape sequences). */
 	lastWasEscape: boolean;
-	/** Depth of braces/brackets nesting. */
-	depth: number;
+	/** Stack of opening delimiters: '{' for objects, '[' for arrays. */
+	delimiterStack: Array<"{" | "[">;
 	/** Whether we've seen content (non-whitespace after root open). */
 	sawContent: boolean;
 	/** Buffer size at last validation point. */
 	lastValidatedSize: number;
+	/** Whether a delimiter mismatch or other JSON error was detected. */
+	isInvalid: boolean;
 }
 
 /**
@@ -391,18 +393,24 @@ function createIncrementalJsonValidatorState(): IncrementalJsonValidatorState {
 	return {
 		inString: false,
 		lastWasEscape: false,
-		depth: 0,
+		delimiterStack: [],
 		sawContent: false,
 		lastValidatedSize: 0,
+		isInvalid: false,
 	};
 }
 
 /**
  * Update incremental JSON validator state with a new delta.
- * Returns whether the accumulated JSON (up to current position) forms a complete object.
+ * Returns whether the accumulated JSON (up to current position) forms a complete, valid object.
  * Cost is O(delta length), not O(accumulated length).
  */
 function updateIncrementalJsonValidatorState(state: IncrementalJsonValidatorState, buffer: string): boolean {
+	// If already marked invalid, stay invalid
+	if (state.isInvalid) {
+		return false;
+	}
+
 	// Process only the new portion of the buffer
 	const startIdx = state.lastValidatedSize;
 	const endIdx = buffer.length;
@@ -430,25 +438,36 @@ function updateIncrementalJsonValidatorState(state: IncrementalJsonValidatorStat
 			// Quote - start of string
 			state.inString = true;
 		} else if (code === 0x7b) {
-			// Open brace
-			state.depth++;
+			// Open brace {
+			state.delimiterStack.push("{");
 			state.sawContent = true;
 		} else if (code === 0x7d) {
-			// Close brace
-			if (state.depth > 0) state.depth--;
+			// Close brace }
+			const top = state.delimiterStack.pop();
+			if (top !== "{") {
+				// Mismatched delimiter or unexpected close
+				state.isInvalid = true;
+				return false;
+			}
 		} else if (code === 0x5b) {
-			// Open bracket
-			state.depth++;
+			// Open bracket [
+			state.delimiterStack.push("[");
+			state.sawContent = true;
 		} else if (code === 0x5d) {
-			// Close bracket
-			if (state.depth > 0) state.depth--;
+			// Close bracket ]
+			const top = state.delimiterStack.pop();
+			if (top !== "[") {
+				// Mismatched delimiter or unexpected close
+				state.isInvalid = true;
+				return false;
+			}
 		}
 	}
 
 	state.lastValidatedSize = endIdx;
 
-	// Complete JSON object: depth is 0, we saw content, and not currently in a string
-	return !state.inString && state.depth === 0 && state.sawContent;
+	// Complete JSON object: stack is empty, we saw content, not currently in a string, and no errors
+	return !state.inString && state.delimiterStack.length === 0 && state.sawContent && !state.isInvalid;
 }
 
 function isCompleteJsonObject(value: string): boolean {
@@ -3444,15 +3463,6 @@ function buildCodexWebSocketRequestWithoutStats(
 	return request;
 }
 
-function buildCodexWebSocketRequest(
-	requestBody: RequestBody,
-	state: CodexWebSocketSessionState | undefined,
-): Record<string, unknown> {
-	const request = buildCodexWebSocketRequestWithoutStats(requestBody, state);
-	recordCodexWebSocketRequestStats(state, request);
-	return request;
-}
-
 function toWebSocketUrl(url: string): string {
 	const parsed = new URL(url);
 	if (parsed.protocol === "https:") {
@@ -3868,25 +3878,6 @@ async function openCodexSseEventStream(
 	}
 	return readSseJson<Record<string, unknown>>(response.body, signal, event =>
 		onSseEvent?.({ event: event.event, data: event.data, raw: [...event.raw] }, undefined),
-	);
-}
-
-async function openCodexWebSocketEventStream(
-	url: string,
-	headers: Headers,
-	request: Record<string, unknown>,
-	state: CodexWebSocketSessionState,
-	signal?: AbortSignal,
-	options?: Pick<OpenAICodexResponsesOptions, "streamFirstEventTimeoutMs" | "streamIdleTimeoutMs" | "onStreamCreated">,
-	firstEventTimeoutMs?: number,
-): Promise<AsyncGenerator<Record<string, unknown>>> {
-	const connection = await getOrCreateCodexWebSocketConnection(state, url, headers, signal, options);
-	return connection.streamRequest(
-		request,
-		signal,
-		firstEventTimeoutMs,
-		getCodexWebSocketIdleTimeoutMs(options?.streamIdleTimeoutMs),
-		options?.onStreamCreated,
 	);
 }
 
