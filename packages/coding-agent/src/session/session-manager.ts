@@ -19621,7 +19621,7 @@ export class SessionManager {
 				// A definite not-committed rejection is safe to roll back even though the
 				// persistence lane had started: the identity fence refused before writing, so
 				// the transcript never received this title. Leaving it applied would make the
-				// opener show a title the shared transcript does not carry.
+				// opener show a title the transcript does not carry.
 				const definitelyNotCommitted =
 					!persistenceStarted ||
 					error instanceof ManagedAppendIdentityMismatchError ||
@@ -20410,7 +20410,7 @@ export class SessionManager {
 	 * whole-file rewrite driven by a snapshot someone else may already have replaced.
 	 * Doing it under the session transaction, after re-reading the committed transcript and
 	 * checking it is still the one this process loaded, is what keeps an open from
-	 * overwriting a branch it never saw. Read-only opens do not call this, so listing a
+	 * overwriting entries it never saw. Read-only opens do not call this, so listing a
 	 * legacy session does not rewrite it.
 	 *
 	 * Throws when the lease cannot be taken within the managed budget, when ownership is lost,
@@ -20418,7 +20418,7 @@ export class SessionManager {
 	 * them as "nothing to publish".
 	 *
 	 * `stale` obliges the caller to reopen before exposing the cursor. Migration rewrites ids,
-	 * so adopting another opener's committed graph into this resident one is not something
+	 * so merging entries another writer added into this resident session is not something
 	 * this seam can do; the honest recovery is a fresh read of the file.
 	 */
 	async finalizeWritableOpen(): Promise<WritableOpenOutcome> {
