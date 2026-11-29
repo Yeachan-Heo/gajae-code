@@ -68,7 +68,7 @@ function createTuiRuntime() {
 }
 
 function createClearTuiRuntime() {
-	const handleContextClearCommand = vi.fn(async () => {});
+	const handleContextClearCommand = vi.fn(async () => true);
 	const setText = vi.fn();
 	const ctx = {
 		handleContextClearCommand,

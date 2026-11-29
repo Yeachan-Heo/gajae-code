@@ -859,6 +859,7 @@ function parseNotifyServiceArgs(input: string, allowMessage: boolean): NotifySer
 const shutdownHandlerTui = (_command: ParsedSlashCommand, runtime: TuiSlashCommandRuntime): SlashCommandResult => {
 	runtime.ctx.editor.setText("");
 	void runtime.ctx.shutdown();
+	runtime.onSessionReset?.();
 	return commandConsumed();
 };
 
@@ -2312,7 +2313,7 @@ const BUILTIN_SLASH_COMMAND_REGISTRY: ReadonlyArray<SlashCommandSpec> = [
 		},
 		handleTui: async (_command, runtime) => {
 			runtime.ctx.editor.setText("");
-			await runtime.ctx.handleContextClearCommand();
+			if (await runtime.ctx.handleContextClearCommand()) runtime.onSessionReset?.();
 		},
 	},
 	{
@@ -2321,7 +2322,7 @@ const BUILTIN_SLASH_COMMAND_REGISTRY: ReadonlyArray<SlashCommandSpec> = [
 		description: "Start a new session",
 		handleTui: async (_command, runtime) => {
 			runtime.ctx.editor.setText("");
-			await runtime.ctx.handleClearCommand();
+			if (await runtime.ctx.handleClearCommand()) runtime.onSessionReset?.();
 		},
 	},
 	{
@@ -2329,7 +2330,7 @@ const BUILTIN_SLASH_COMMAND_REGISTRY: ReadonlyArray<SlashCommandSpec> = [
 		description: "Delete the current session and start a new one",
 		handleTui: async (_command, runtime) => {
 			runtime.ctx.editor.setText("");
-			await runtime.ctx.handleDropCommand();
+			if (await runtime.ctx.handleDropCommand()) runtime.onSessionReset?.();
 		},
 	},
 	{

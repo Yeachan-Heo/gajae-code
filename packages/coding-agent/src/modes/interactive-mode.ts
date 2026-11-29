@@ -2484,7 +2484,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		return switched;
 	}
 
-	handleContextClearCommand(): Promise<void> {
+	handleContextClearCommand(): Promise<boolean> {
 		this.#prepareSessionSwitch();
 		return this.#commandController.handleContextClearCommand();
 	}

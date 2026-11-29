@@ -117,7 +117,7 @@ function createContext(opts: {
 		hasActiveBtw: () => opts.activeBtw ?? false,
 		handleBtwFollowUp: vi.fn(async () => "accepted" as const),
 		handleBtwCommand: vi.fn(async () => {}),
-		handleContextClearCommand: vi.fn(async () => {}),
+		handleContextClearCommand: vi.fn(async () => true),
 		flushPendingBashComponents: vi.fn(),
 		handleClearCommand: vi.fn(async () => true),
 		queueCompactionMessage: vi.fn(),
@@ -1703,14 +1703,14 @@ describe("InputController skill command images", () => {
 		expect(seen).toEqual(["answer in flight", "/clearing is not a reset"]);
 	});
 
-	function pendingCallRunner(seen: string[], release: PromiseWithResolvers<void>) {
+	function pendingCallRunner(seen: string[], release: PromiseWithResolvers<void>, handledInput?: string) {
 		return {
 			hasHandlers: (event: string) => event === "input",
 			getShortcuts: () => [],
 			emitInput: vi.fn(async (text: string) => {
 				seen.push(text);
 				if (text === "answer in flight") await release.promise;
-				return {};
+				return text === handledInput ? { handled: true } : {};
 			}),
 		};
 	}
@@ -1804,6 +1804,118 @@ describe("InputController skill command images", () => {
 
 		expect(seen).toEqual(["answer in flight", "queued before the note", "/clear note"]);
 		expect(stub.ctx.handleContextClearCommand).not.toHaveBeenCalled();
+	});
+
+	function resetStub(
+		release: PromiseWithResolvers<void>,
+		seen: string[],
+		over: { handleDropCommand?: () => Promise<boolean>; handleContextClearCommand?: () => Promise<boolean> } = {},
+		handledInput?: string,
+	) {
+		const stub = createContext({
+			skillCommands,
+			pendingImages: [],
+			streaming: true,
+			realEditor: true,
+			extensionRunner: pendingCallRunner(seen, release, handledInput),
+		});
+		Object.assign(stub.ctx, over);
+		const controller = new InputController(stub.ctx);
+		const composer = { ownsComposer: false, editor: stub.ctx.editor };
+		return { stub, controller, composer };
+	}
+
+	it("keeps queued work when /drop is refused", async () => {
+		const release = Promise.withResolvers<void>();
+		const seen: string[] = [];
+		const { stub, controller, composer } = resetStub(release, seen, { handleDropCommand: async () => false });
+		const inFlight = controller.submitText("answer in flight", composer);
+		await Bun.sleep(0);
+		const queued = controller.submitText("queued before the drop", composer);
+		await Bun.sleep(0);
+		await controller.submitText("/drop", composer);
+		release.resolve();
+		await Promise.all([inFlight, queued]);
+
+		expect(seen).toEqual(["answer in flight", "/drop", "queued before the drop"]);
+		expect(stub.prompts.map(prompt => prompt.text)).toEqual(["answer in flight", "queued before the drop"]);
+	});
+
+	it("keeps queued work when an input extension handles /clear", async () => {
+		const release = Promise.withResolvers<void>();
+		const seen: string[] = [];
+		const { stub, controller, composer } = resetStub(release, seen, {}, "/clear");
+		const inFlight = controller.submitText("answer in flight", composer);
+		await Bun.sleep(0);
+		const queued = controller.submitText("queued before the handled clear", composer);
+		await Bun.sleep(0);
+		await controller.submitText("/clear", composer);
+		release.resolve();
+		await Promise.all([inFlight, queued]);
+
+		expect(stub.ctx.handleContextClearCommand).not.toHaveBeenCalled();
+		expect(stub.prompts.map(prompt => prompt.text)).toEqual(["answer in flight", "queued before the handled clear"]);
+	});
+
+	it("does not make a submission after /clear wait for the call it discarded", async () => {
+		const release = Promise.withResolvers<void>();
+		const seen: string[] = [];
+		const { stub, controller, composer } = resetStub(release, seen);
+		const inFlight = controller.submitText("answer in flight", composer);
+		await Bun.sleep(0);
+		await controller.submitText("/clear", composer);
+		await Promise.race([
+			controller.submitText("fresh after clear", composer),
+			Bun.sleep(1000).then(() => {
+				throw new Error("a submission after /clear waited for the discarded call");
+			}),
+		]);
+		release.resolve();
+		await inFlight;
+
+		expect(stub.prompts.map(prompt => prompt.text)).toEqual(["fresh after clear"]);
+	});
+
+	it("holds a submission made while /clear is still running until the clear has finished", async () => {
+		const release = Promise.withResolvers<void>();
+		const clearGate = Promise.withResolvers<void>();
+		const seen: string[] = [];
+		const order: string[] = [];
+		const { stub, controller, composer } = resetStub(release, seen, {
+			handleContextClearCommand: async () => {
+				await clearGate.promise;
+				order.push("cleared");
+				return true;
+			},
+		});
+		const clearing = controller.submitText("/clear", composer);
+		await Bun.sleep(0);
+		const later = controller.submitText("sent while clearing", composer);
+		await Bun.sleep(10);
+		expect(stub.prompts).toHaveLength(0);
+		clearGate.resolve();
+		await Promise.all([clearing, later]);
+		order.push(...stub.prompts.map(prompt => `prompt:${prompt.text}`));
+
+		expect(order).toEqual(["cleared", "prompt:sent while clearing"]);
+	});
+
+	it("lets the same follow-up draft be retried once /clear has discarded the pending one", async () => {
+		const release = Promise.withResolvers<void>();
+		const seen: string[] = [];
+		const { stub, controller, composer } = resetStub(release, seen);
+		stub.ctx.editor.setText("answer in flight");
+		const first = controller.handleFollowUp();
+		await Bun.sleep(0);
+		await controller.submitText("/clear", composer);
+		stub.ctx.editor.setText("answer in flight");
+		const retry = controller.handleFollowUp();
+		await Bun.sleep(10);
+
+		// Refused as a duplicate while the discarded claim was still registered.
+		expect(stub.ctx.showStatus).not.toHaveBeenCalledWith("A queued follow-up is already being prepared.");
+		release.resolve();
+		await Promise.all([first, retry]);
 	});
 
 	it("keeps queued work when a bare /clear is only a queued follow-up", async () => {

@@ -1278,8 +1278,8 @@ export class CommandController {
 		return this.#runNewSessionFlow();
 	}
 
-	async handleContextClearCommand(): Promise<void> {
-		if (this.ctx.isStopped?.()) return;
+	async handleContextClearCommand(): Promise<boolean> {
+		if (this.ctx.isStopped?.()) return false;
 		clearInteractiveActivityLoaders(this.ctx);
 		stopInteractiveActivityIndicator(this.ctx, { foregroundSettled: true });
 		if (this.ctx.session.isCompacting) {
@@ -1288,9 +1288,9 @@ export class CommandController {
 				await Bun.sleep(10);
 			}
 		}
-		if (this.ctx.isStopped?.()) return;
-		if (!(await this.ctx.session.clearContext())) return;
-		if (this.ctx.isStopped?.()) return;
+		if (this.ctx.isStopped?.()) return false;
+		if (!(await this.ctx.session.clearContext())) return false;
+		if (this.ctx.isStopped?.()) return false;
 		setSessionTerminalTitle(this.ctx.sessionManager.getSessionName(), this.ctx.sessionManager.getCwd());
 
 		this.ctx.statusLine.invalidate();
@@ -1312,8 +1312,10 @@ export class CommandController {
 			new Text(`${theme.fg("accent", `${theme.status.success} Context cleared`)}`, 1, 0),
 		);
 		await this.ctx.reloadTodos();
-		if (this.ctx.isStopped?.()) return;
+		// The context is cleared whether or not the view finishes redrawing.
+		if (this.ctx.isStopped?.()) return true;
 		this.ctx.ui.requestRender();
+		return true;
 	}
 
 	async handleDropCommand(): Promise<boolean> {

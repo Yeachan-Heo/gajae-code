@@ -247,9 +247,7 @@ describe("installed ooo bridge flow", () => {
 				flushPendingBashComponents: vi.fn(),
 				onInputCallback,
 				handleClearCommand: () => session.newSession(),
-				handleContextClearCommand: async () => {
-					await session.clearContext();
-				},
+				handleContextClearCommand: () => session.clearContext(),
 				startPendingSubmission: ({ text }: { text: string }) => ({ text, cancelled: false, started: false }),
 				ui: { requestRender: vi.fn() },
 			} as unknown as InteractiveModeContext;

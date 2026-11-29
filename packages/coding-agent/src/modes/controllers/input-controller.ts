@@ -119,6 +119,12 @@ type InputExtensionResult =
 			effectiveImages: InteractiveModeContext["pendingImages"];
 	  };
 
+/** A submission's place in the per-session extension queue. `supersededByReset` reports a reset accepted after it was queued. */
+interface QueuedExtensionPass {
+	run: Promise<InputExtensionResult | undefined>;
+	supersededByReset: () => boolean;
+}
+
 export class InputController {
 	readonly actionRegistry: ActionRegistry<void>;
 	readonly #loadPastedImageBatch: typeof loadPastedImageBatch;
@@ -1094,6 +1100,16 @@ export class InputController {
 	}
 
 	async submitText(text: string, composer: ComposerSubmissionOptions): Promise<void> {
+		const sessionId = this.ctx.sessionManager.getSessionId();
+		const trimmed = text.trim();
+		const isReset = !this.#isLocalCommandInput(trimmed, this.ctx.isBashMode) && isSessionResetSlashCommand(trimmed);
+		if (!isReset) return this.#submitText(text, composer, false);
+		// The reset must not wait for the pending call it discards, and what is submitted while it
+		// runs must not reach the model before it takes effect.
+		await this.#holdSubmissionsDuring(sessionId, () => this.#submitText(text, composer, true));
+	}
+
+	async #submitText(text: string, composer: ComposerSubmissionOptions, isReset: boolean): Promise<void> {
 		this.#imagePlaceholderDeletionUndo = undefined;
 		text = text.trim();
 		// Any submission supersedes a pending or shown next-prompt suggestion.
@@ -1181,7 +1197,7 @@ export class InputController {
 			text,
 			pendingImages,
 			() => this.ctx.sessionManager.getSessionId() === submittedSessionId,
-			!this.#isLocalCommandInput(text, submittedBashMode) && isSessionResetSlashCommand(text),
+			isReset,
 		);
 		const extensionResult = await ordered.run;
 		// New Session reuses this AgentSession and does not cancel a pending extension call. A
@@ -1225,6 +1241,7 @@ export class InputController {
 			ctx: this.ctx,
 			handleBackgroundCommand: () => this.handleBackgroundCommand(),
 			composer,
+			onSessionReset: () => this.#acceptSessionReset(submittedSessionId),
 		});
 		if (slashResult === true) {
 			return;
@@ -2468,11 +2485,30 @@ export class InputController {
 	/** Tail of the input-extension calls still running, per session, so a session's submissions are preprocessed in order. */
 	#extensionTails = new Map<string, Promise<void>>();
 
-	/** Counts session resets per session id; queued extension work from before a reset is dropped when its turn comes. */
+	/** Counts accepted session resets per session id; work submitted before one belongs to the context it cleared. */
 	#resetEpochs = new Map<string, number>();
+
+	/** A reset being attempted in a session. Later submissions wait for it to be accepted or rejected. */
+	#resetBarriers = new Map<string, Promise<void>>();
 
 	#resetEpochFor(sessionId: string): number {
 		return this.#resetEpochs.get(sessionId) ?? 0;
+	}
+
+	/**
+	 * A built-in reset has taken effect in `sessionId`. Everything submitted before it, queued or
+	 * already running, belongs to the context it cleared, and so does a follow-up still preparing.
+	 * The old tail is detached so a submission made after the reset does not wait on it; its cleanup
+	 * only removes its own entry, so it cannot delete the replacement a later submission installs.
+	 */
+	#acceptSessionReset(sessionId: string): void {
+		this.#resetEpochs.set(sessionId, this.#resetEpochFor(sessionId) + 1);
+		this.#extensionTails.delete(sessionId);
+		const claim = this.#followUpClaims.get(sessionId);
+		if (claim) {
+			claim.cancelled = true;
+			this.#followUpClaims.delete(sessionId);
+		}
 	}
 
 	/**
@@ -2482,25 +2518,53 @@ export class InputController {
 	 * New Session must not hold up the successor, while returning to a session id (A to B to A) must
 	 * still wait behind that session's earlier call. Dispatch is not held, so a long turn never blocks it.
 	 *
-	 * A session reset is the exception. The call it would wait behind is the one it exists to discard,
-	 * so it runs at once, and everything submitted before it in that session, queued or already running,
-	 * is dropped instead of reaching the extension or the model after the reset. `isReset` is true only
-	 * for input the caller will dispatch as a reset: the same input on a path that never dispatches it
-	 * (`/clear note`, which the built-in rejects, or the queued follow-up shortcut) queues like any other.
+	 * A session reset attempt is the exception. The call it would wait behind is the one it exists to
+	 * discard, so it runs at once. It publishes a barrier so submissions arriving meanwhile wait for
+	 * the reset to be accepted or rejected instead of reaching the model first. Only an accepted reset
+	 * (`#acceptSessionReset`) drops earlier work: an extension that handles or rewrites the input, or a
+	 * built-in that refuses it (`/drop` of an in-memory session), leaves the queue as it was.
+	 * `isReset` is true only for input the caller will dispatch as a reset; the same input on a path
+	 * that never dispatches it (`/clear note`, which the built-in rejects, or the queued follow-up
+	 * shortcut) queues like any other.
 	 */
 	#applyInputExtensionsInOrder(
 		text: string,
 		pendingImages: InteractiveModeContext["pendingImages"],
 		shouldRun: () => boolean = () => true,
 		isReset = false,
-	): { run: Promise<InputExtensionResult | undefined>; supersededByReset: () => boolean } {
-		const sessionId = this.ctx.sessionManager.getSessionId();
-		if (isReset) this.#resetEpochs.set(sessionId, this.#resetEpochFor(sessionId) + 1);
+	): QueuedExtensionPass {
+		return this.#enqueueExtensionPass(
+			this.ctx.sessionManager.getSessionId(),
+			text,
+			pendingImages,
+			shouldRun,
+			isReset,
+		);
+	}
+
+	#enqueueExtensionPass(
+		sessionId: string,
+		text: string,
+		pendingImages: InteractiveModeContext["pendingImages"],
+		shouldRun: () => boolean,
+		isReset: boolean,
+	): QueuedExtensionPass {
+		const barrier = isReset ? undefined : this.#resetBarriers.get(sessionId);
+		if (barrier) {
+			// Queue after the reset settles, against what it left behind: an accepted reset already
+			// dropped the old tail and moved the epoch, a rejected one left both as they were.
+			let queued: QueuedExtensionPass | undefined;
+			const run = barrier.then(() => {
+				queued = this.#enqueueExtensionPass(sessionId, text, pendingImages, shouldRun, false);
+				return queued.run;
+			});
+			return { run, supersededByReset: () => queued?.supersededByReset() ?? false };
+		}
 		const epoch = this.#resetEpochFor(sessionId);
 		const previous = isReset ? undefined : this.#extensionTails.get(sessionId);
 		// Work queued behind an earlier call re-checks its own validity when its turn comes, because
 		// extension handlers have side effects of their own even when the prompt is discarded after.
-		// A reset submitted since this call was queued also ends its turn.
+		// A reset accepted since this call was submitted also ends its turn.
 		const execute = () =>
 			shouldRun() && this.#resetEpochFor(sessionId) === epoch
 				? this.#applyInputExtensions(text, pendingImages)
@@ -2519,9 +2583,27 @@ export class InputController {
 				if (this.#extensionTails.get(sessionId) === done) this.#extensionTails.delete(sessionId);
 			});
 		}
-		// An extension that was already running when a reset arrived resolves afterwards. Its prompt
-		// belongs to the context the reset cleared, so the caller drops it once `run` settles.
+		// An extension that was already running when a reset was accepted resolves afterwards. Its
+		// prompt belongs to the context the reset cleared, so the caller drops it once `run` settles.
 		return { run, supersededByReset: () => this.#resetEpochFor(sessionId) !== epoch };
+	}
+
+	/**
+	 * Holds the session's later submissions until `attempt` settles. `attempt` runs the reset the
+	 * caller classified; it reports through `#acceptSessionReset` only if the reset took effect.
+	 */
+	async #holdSubmissionsDuring(sessionId: string, attempt: () => Promise<void>): Promise<void> {
+		const settled = Promise.withResolvers<void>();
+		// A second reset attempted while the first is still settling extends the barrier.
+		const prior = this.#resetBarriers.get(sessionId);
+		const barrier = prior ? Promise.all([prior, settled.promise]).then(() => undefined) : settled.promise;
+		this.#resetBarriers.set(sessionId, barrier);
+		try {
+			await attempt();
+		} finally {
+			if (this.#resetBarriers.get(sessionId) === barrier) this.#resetBarriers.delete(sessionId);
+			settled.resolve();
+		}
 	}
 
 	/**
