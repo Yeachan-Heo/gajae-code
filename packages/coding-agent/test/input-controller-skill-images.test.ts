@@ -1532,6 +1532,75 @@ describe("InputController skill command images", () => {
 		expect(stub.ctx.pendingImages).toEqual([IMAGE]);
 	});
 
+	it("retries an Enter skill submission with the original draft after a branch refusal, not the extension rewrite", async () => {
+		const draft = "/skill:test-skill look at [image 1]";
+		const extensionInputs: string[] = [];
+		const extensionRunner = {
+			hasHandlers: (event: string) => event === "input",
+			getShortcuts: () => [],
+			emitInput: vi.fn(async (text: string) => {
+				extensionInputs.push(text);
+				return { text: `${text} WRAPPED` };
+			}),
+		};
+		const stub = createContext({
+			skillCommands,
+			pendingImages: [IMAGE],
+			realEditor: true,
+			extensionRunner,
+			navigateOnCwdCall: 2,
+		});
+		const controller = new InputController(stub.ctx);
+		controller.setupEditorSubmitHandler();
+		// The real editor drops the submit promise, so capture it to await each Enter deterministically.
+		const submit = stub.editor.onSubmit;
+		if (!submit) throw new Error("expected an installed editor submit handler");
+		let pendingSubmit: Promise<void> | undefined;
+		stub.editor.onSubmit = text => {
+			const submitted = submit(text);
+			pendingSubmit = submitted;
+			return submitted;
+		};
+		const pressEnter = async () => {
+			pendingSubmit = undefined;
+			stub.ctx.editor.handleInput("\r");
+			expect(pendingSubmit).toBeDefined();
+			await pendingSubmit;
+		};
+
+		stub.ctx.editor.setText(draft);
+		await pressEnter();
+
+		// The branch changed during skill preparation, so the first Enter is refused and the composer's
+		// contents are handed back for resubmission. Capture them before the retry consumes them.
+		const restoredDraft = stub.ctx.editor.getText();
+		const restoredImages = stub.ctx.pendingImages;
+		expect(stub.leaf.current).toBe("leaf-2");
+		expect(stub.customMessages).toHaveLength(0);
+		expect(stub.prompts).toHaveLength(0);
+		expect(stub.showWarning).toHaveBeenCalledTimes(1);
+		expect(String(stub.showWarning.mock.calls[0]?.[0])).toContain("branch changed");
+
+		// The user sends the restored composer contents again now that navigation has settled.
+		await pressEnter();
+
+		// The retry preprocesses what was restored; it must be the original draft, not the extension's
+		// rewrite of it, or the second pass applies the transformation twice.
+		expect(extensionInputs).toEqual([draft, draft]);
+		expect(restoredDraft).toBe(draft);
+		expect(restoredImages).toEqual([IMAGE]);
+		expect(stub.showWarning).toHaveBeenCalledTimes(1);
+		expect(stub.customMessages).toHaveLength(1);
+		expect(imageBlocks(stub.customMessages[0]?.content)).toEqual([IMAGE]);
+		const sent = stub.customMessages[0]?.content;
+		const sentText = (Array.isArray(sent) ? sent : [])
+			.filter((part: { type: string }) => part.type === "text")
+			.map((part: { text: string }) => part.text)
+			.join("\n");
+		expect(sentText).toContain("User: look at [image 1] WRAPPED");
+		expect(sentText).not.toContain("WRAPPED WRAPPED");
+	});
+
 	it("does not overwrite a newer draft when a branch refusal hands the submission back", async () => {
 		const release = Promise.withResolvers<void>();
 		const extensionRunner = {
@@ -1615,5 +1684,86 @@ describe("InputController skill command images", () => {
 		await pending;
 
 		expect(stub.prompts).toHaveLength(0);
+	});
+
+	it("suppresses a handled input extension when the same session is interrupted, and re-runs it on an explicit retry", async () => {
+		const draft = "run the local effect for [image 1]";
+		const started = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		let effectCount = 0;
+		const extension = {
+			path: "local-effect-extension",
+			resolvedPath: "local-effect-extension",
+			label: "local-effect-extension",
+			handlers: new Map([
+				[
+					"input",
+					[
+						async () => {
+							effectCount += 1;
+							started.resolve();
+							await release.promise;
+							return { handled: true, text: "local effect completed" };
+						},
+					],
+				],
+			]),
+			tools: new Map(),
+			messageRenderers: new Map(),
+			commands: new Map(),
+			flags: new Map(),
+			shortcuts: new Map(),
+			functionHooks: new Map(),
+		};
+		const extensionRunner = new ExtensionRunner(
+			[extension as never],
+			new ExtensionRuntime(),
+			process.cwd(),
+			SessionManager.inMemory(),
+			{} as never,
+		);
+		const stub = createContext({ skillCommands, pendingImages: [IMAGE], realEditor: true, extensionRunner });
+		const addMessageToChat = vi.fn();
+		stub.ctx.addMessageToChat = addMessageToChat;
+		const controller = new InputController(stub.ctx);
+		stub.ctx.editor.setText(draft);
+
+		const pending = controller.handleFollowUp();
+		await started.promise;
+		expect(effectCount).toBe(1);
+
+		// The same session is interrupted while the handler is still awaiting its release.
+		controller.restoreQueuedMessagesToEditor({ abort: true });
+		expect(stub.ctx.session.abort).toHaveBeenCalledTimes(1);
+		release.resolve();
+		await pending;
+
+		// The interrupt check runs before the handled branch, so the handled outcome is suppressed
+		// even though the handler already ran once.
+		expect(effectCount).toBe(1);
+		expect(addMessageToChat).not.toHaveBeenCalled();
+		expect(stub.customMessages).toHaveLength(0);
+		expect(stub.prompts).toHaveLength(0);
+		expect(stub.followUps).toHaveLength(0);
+		expect(stub.ctx.showStatus).toHaveBeenCalledWith(
+			"Follow-up cancelled by the interrupt. The draft is still in the editor.",
+		);
+		expect(stub.ctx.editor.getText()).toBe(draft);
+		expect(stub.ctx.pendingImages).toEqual([IMAGE]);
+
+		// An explicit retry after the interrupt settled runs the handler again and completes normally.
+		await controller.handleFollowUp();
+
+		expect(effectCount).toBe(2);
+		expect(addMessageToChat).toHaveBeenCalledTimes(1);
+		expect(addMessageToChat.mock.calls[0]?.[0]).toMatchObject({
+			customType: "extension-input-result",
+			content: "local effect completed",
+			display: true,
+		});
+		expect(stub.customMessages).toHaveLength(0);
+		expect(stub.prompts).toHaveLength(0);
+		expect(stub.ctx.editor.getText()).toBe("");
+		expect(stub.ctx.pendingImages).toEqual([]);
 	});
 });

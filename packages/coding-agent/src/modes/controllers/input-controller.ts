@@ -1166,6 +1166,9 @@ export class InputController {
 		}
 
 		const pendingImages = this.ctx.pendingImages;
+		// The draft as submitted, before an input extension rewrites it. A refusal must hand this
+		// back rather than the rewrite, or resubmitting applies the extension a second time.
+		const draftText = text;
 		// A handled input extension consumes the draft and never reaches the check after the
 		// extension, so an unresolved placeholder is refused before an extension can see it.
 		if (
@@ -1252,6 +1255,7 @@ export class InputController {
 				composer,
 				pendingImages,
 				effectiveImages,
+				draftText,
 			)
 		) {
 			return;
