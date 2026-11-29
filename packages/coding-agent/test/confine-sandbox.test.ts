@@ -2,7 +2,10 @@ import { describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { AsyncJobManager } from "../src/async";
+import { BashTool } from "../src/tools/bash";
 import { confineSandboxProfile, sandboxedShellCommand } from "../src/tools/confine-sandbox";
+import { createSteerHarness, ptyTurnContext } from "./helpers/steer-fold-harness";
 
 describe("--confine shell sandbox", () => {
 	it("quotes a root containing spaces in the sandbox profile", () => {
@@ -130,6 +133,48 @@ describe("--confine shell sandbox", () => {
 		} finally {
 			await fs.rm(outside, { force: true });
 			await fs.rm(root, { recursive: true, force: true });
+		}
+	});
+	it("refuses an interactive PTY command before any shell or startup file runs", async () => {
+		const parent = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "confine-pty-")));
+		const root = path.join(parent, "repo");
+		const startupMarker = path.join(parent, "startup-ran");
+		const commandMarker = path.join(root, "command-ran");
+		const startupFile = path.join(root, "startup.sh");
+		await fs.mkdir(root);
+		await fs.writeFile(startupFile, `touch ${JSON.stringify(startupMarker)}\n`);
+		const harness = createSteerHarness(root);
+		let overlayOpened = false;
+		const ctx = ptyTurnContext();
+		const ui = ctx.ui as { custom: (...args: unknown[]) => unknown };
+		const custom = ui.custom.bind(ui);
+		ui.custom = (...args: unknown[]) => {
+			overlayOpened = true;
+			return custom(...args);
+		};
+		try {
+			const tool = new BashTool({ ...harness.session, filesystemRoot: root });
+			await expect(
+				tool.execute(
+					"confined-pty",
+					{
+						command: `touch ${JSON.stringify(commandMarker)}`,
+						pty: true,
+						timeout: 10,
+						env: { BASH_ENV: startupFile, ENV: startupFile },
+					},
+					undefined,
+					undefined,
+					ctx,
+				),
+			).rejects.toThrow("Interactive PTY execution is unavailable in a confined session");
+			expect(overlayOpened).toBe(false);
+			expect(await Bun.file(startupMarker).exists()).toBe(false);
+			expect(await Bun.file(commandMarker).exists()).toBe(false);
+		} finally {
+			await harness.manager.dispose();
+			AsyncJobManager.resetForTests();
+			await fs.rm(parent, { recursive: true, force: true });
 		}
 	});
 	it("pins the Seatbelt launcher to the trusted absolute executable", () => {

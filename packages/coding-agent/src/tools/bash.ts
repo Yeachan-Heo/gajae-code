@@ -78,7 +78,6 @@ import { canUseInteractiveBashPty } from "./bash-pty-selection";
 import { expandInternalUrls, type InternalUrlExpansionOptions } from "./bash-skill-urls";
 import { longSleepAdvisory } from "./bash-sleep-advisory";
 import { checkComposerBashPolicy } from "./composer-bash-policy";
-import { sandboxedShellCommand } from "./confine-sandbox";
 import {
 	formatArtifactReference,
 	formatStyledTruncationWarning,
@@ -2771,6 +2770,13 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				: canUseInteractiveBashPty(pty, ctx)
 					? ctx?.ui
 					: undefined;
+		if (interactiveUi && this.session.filesystemRoot) {
+			// The PTY launcher starts the configured login shell before any wrapper
+			// runs, so its startup files would execute outside the sandbox.
+			throw new ToolError(
+				"Interactive PTY execution is unavailable in a confined session because the PTY shell starts before the sandbox. Run the command without pty.",
+			);
+		}
 		const ptyAdmission = interactiveUi && ownedManager ? ownedManager.reserveCapacity() : undefined;
 		// A PTY command is foldable too: the runner owns the session, so the fold
 		// registers a job that delivers the run's real outcome after the foreground
@@ -2784,9 +2790,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		let ptyOutcome: BashInteractiveResult | undefined;
 		const result: BashResult | BashInteractiveResult = interactiveUi
 			? await runInteractiveBashPty(interactiveUi, {
-					command: this.session.filesystemRoot
-						? sandboxedShellCommand(command, this.session.filesystemRoot)
-						: command,
+					command,
 					cwd: commandCwd,
 					settings: this.session.settings,
 					timeoutMs,
