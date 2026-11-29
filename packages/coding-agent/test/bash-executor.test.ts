@@ -23,7 +23,7 @@ import {
 	parseOwnershipRecord,
 	retainOwnedProcess,
 } from "@gajae-code/coding-agent/exec/bash-shell-guardian";
-import { isReleasedSession, type ReleasedSession } from "@gajae-code/coding-agent/exec/bash-shell-release";
+import { selectReleasedPids } from "@gajae-code/coding-agent/exec/bash-shell-release";
 import {
 	createUtf8LineDecoder,
 	parseAuthenticatedWorkerResponse,
@@ -163,22 +163,33 @@ describe("executeBash", () => {
 		expect(known).toEqual(new Set([100n, 500n, 600n]));
 	});
 
-	it("recognizes a released session only while its leader is gone or the same incarnation", () => {
-		const released = new Map<number, ReleasedSession>([
-			[700, { id: 700, leaderIncarnation: "leader-a" }],
-			[800, { id: 800, leaderIncarnation: null }],
+	it("spares only members of a session a live released process is still in", () => {
+		const SHELL_SESSION = 100;
+		// pid -> [session, incarnation]; a missing pid is gone.
+		const live = new Map<number, [number, string]>([
+			[700, [700, "daemon"]], // released, leads its own session
+			[701, [700, "worker"]], // started later in that session
+			[702, [SHELL_SESSION, "job"]], // released, but still in the shell's session
+			[800, [800, "reused"]], // a later run reused a released pid for a new session
+			[801, [800, "leak"]],
+			[901, [900, "orphan"]], // its session's released leader has exited
 		]);
-		const present = (incarnation: string) => () => ({ status: "present" as const, incarnation });
-		const absent = () => ({ status: "absent" as const });
-		const unknown = () => ({ status: "unknown" as const });
-		expect(isReleasedSession(700, released, present("leader-a"))).toBe(true);
-		expect(isReleasedSession(700, released, absent)).toBe(true);
-		// A different leader incarnation is a new session on a reused pid.
-		expect(isReleasedSession(700, released, present("leader-b"))).toBe(false);
-		expect(isReleasedSession(700, released, unknown)).toBe(false);
-		expect(isReleasedSession(800, released, absent)).toBe(true);
-		expect(isReleasedSession(800, released, present("leader-c"))).toBe(false);
-		expect(isReleasedSession(900, released, absent)).toBe(false);
+		const probe = {
+			sessionIdOf: (pid: number) => live.get(pid)?.[0] ?? -1,
+			incarnationOf: (pid: number) => live.get(pid)?.[1],
+		};
+		const candidates = [...live].map(([pid, [, incarnation]]) => ({ pid, incarnation }));
+		const released = [
+			{ pid: 700, incarnation: "daemon" },
+			{ pid: 702, incarnation: "job" },
+			{ pid: 800, incarnation: "original" },
+			{ pid: 900, incarnation: "leader" },
+		];
+		expect(selectReleasedPids(candidates, released, SHELL_SESSION, probe)).toEqual(new Set([700, 701]));
+		// A candidate whose pid now names another incarnation is not spared.
+		expect(selectReleasedPids([{ pid: 701, incarnation: "previous" }], released, SHELL_SESSION, probe)).toEqual(
+			new Set(),
+		);
 	});
 	let tempDir: string;
 
@@ -1656,6 +1667,20 @@ describe("executeBash", () => {
 			"    time.sleep(30)",
 			"    os._exit(0)",
 		].join("\n");
+		const MIXED_SESSION_SCRIPT = [
+			"import os, sys, time",
+			"r, w = os.pipe()",
+			"child = os.fork()",
+			"if child == 0:",
+			"    os.setsid()",
+			"    os.write(w, b'1')",
+			"    time.sleep(30)",
+			"    os._exit(0)",
+			"os.read(r, 1)",
+			"open(sys.argv[1] + '.tmp', 'w').write(f'{os.getpid()} {child}')",
+			"os.rename(sys.argv[1] + '.tmp', sys.argv[1])",
+			"time.sleep(30)",
+		].join("\n");
 		const daemonized: number[] = [];
 
 		const daemonizeCommand = (pidFile: string): string => {
@@ -1763,6 +1788,33 @@ describe("executeBash", () => {
 				await shell.close();
 				await Bun.sleep(300);
 				expect(isAlive(daemon)).toBe(true);
+			} finally {
+				await shell.close();
+			}
+		}, 20_000);
+
+		it("keeps a released daemon whose parent stayed in the shell session", async () => {
+			if (process.platform === "win32") return;
+			const pidFile = path.join(tempDir, "mixed-session.pid");
+			const script = path.join(tempDir, "mixed-session.py");
+			fs.writeFileSync(script, MIXED_SESSION_SCRIPT);
+			const shell = new IsolatedShell();
+			try {
+				// The parent is a background job that stays in the shell's session; only its
+				// child detached. Reaping the parent must not reach the released child.
+				const command = `python3 ${JSON.stringify(script)} ${JSON.stringify(pidFile)} & while [ ! -s ${JSON.stringify(pidFile)} ]; do sleep 0.01; done`;
+				expect(await shell.run({ command, cwd: tempDir, timeoutMs: 10_000 })).toMatchObject({
+					exitCode: 0,
+					cancelled: false,
+				});
+				const [parent, daemon] = fs.readFileSync(pidFile, "utf8").split(" ").map(Number);
+				daemonized.push(parent!, daemon!);
+				// The runtime dying leaves the parent alive for the supervisor to adopt and reap.
+				const killed = await shell.run({ command: "kill -KILL $$", cwd: tempDir, timeoutMs: 10_000 });
+				expect(killed.signal).toBe("SIGKILL");
+				await shell.close();
+				expect(await waitForExit(parent!)).toBe(true);
+				expect(isAlive(daemon!)).toBe(true);
 			} finally {
 				await shell.close();
 			}

@@ -1,5 +1,5 @@
 import type { MinimizerOptions, ShellOptions, ShellRunOptions, ShellRunResult } from "@gajae-code/natives";
-import type { ReleasedSession } from "./bash-shell-release";
+import type { ReleasedProcess } from "./bash-shell-release";
 
 export const BASH_SHELL_WORKER_ARG = "--internal-bash-shell-worker";
 export const BASH_SHELL_SUPERVISOR_ARG = "--internal-bash-shell-supervisor";
@@ -28,11 +28,11 @@ export type BashShellWorkerRequest =
 	| { type: "abort"; token: string; id: number }
 	| { type: "close"; token: string; id: number }
 	/**
-	 * Sent by the host after a run completed normally: sessions that run detached into are
-	 * no longer owned. The guardian resolves them and forwards `sessions` to the supervisor;
-	 * the runtime never receives this record.
+	 * Sent by the host after a run completed normally: the sessions the shell's processes
+	 * detach into are no longer owned. The guardian pins the live processes and forwards
+	 * them as `processes` to the supervisor; the runtime never receives this record.
 	 */
-	| { type: "release"; token: string; sessions?: ReleasedSession[] };
+	| { type: "release"; token: string; processes?: ReleasedProcess[] };
 
 export type BashShellWorkerResponse =
 	| { type: "ready"; token: string; supervisorPid?: number }

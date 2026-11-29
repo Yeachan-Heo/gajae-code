@@ -9,7 +9,12 @@ import * as readline from "node:readline";
 import type { Process as NativeProcess } from "@gajae-code/natives";
 import { isCompiledBinary } from "@gajae-code/utils/env";
 import { projectSafeSpawnEnv } from "@gajae-code/utils/shell-config";
-import { isReleasedSession, openSessionIdReader, type ReleasedSession } from "./bash-shell-release";
+import {
+	openSessionIdReader,
+	type ReleasedProcess,
+	selectReleasedPids,
+	signalOwnedProcessAlone,
+} from "./bash-shell-release";
 import { BASH_SHELL_SUPERVISOR_ARG, type BashShellWorkerRequest } from "./bash-shell-worker-protocol";
 
 type NativeProcessBindings = { Process: typeof NativeProcess };
@@ -479,45 +484,6 @@ export async function findSparedSdkBrokerPidsBounded(
 	}
 }
 
-/** Process operations {@link signalOwnedProcessAlone} needs, injectable for tests. */
-export type SignalOwnedProcessDeps = {
-	/** Current kernel incarnation of a pid, or undefined when it is gone or unreadable. */
-	incarnationOf: (pid: number) => string | undefined;
-	/** Raw signal by pid; throws when delivery fails. */
-	killPid: (pid: number, signal: NodeJS.Signals) => void;
-};
-
-/**
- * SIGKILL one owned process without touching its descendants, and only while `pid`
- * still names the incarnation that was recorded as owned.
- *
- * The only caller is cleanup when a broker or a released session is spared. Darwin has no atomic
- * "signal iff start time matches" primitive, so `signalRoot` fails closed there
- * today; it is tried first so this picks up an identity-bound signal if the platform
- * ever gains one. The fallback re-reads the incarnation right before a raw `kill(2)`.
- * That is the same check-then-kill race the native `killTree` accepts per node on
- * darwin (slightly wider here because of the JS and napi hop), and narrower than
- * `killTree`'s unchecked process-group signal, which this path replaces. The
- * `signalRoot` rule against raw-pid fallback covers broker retirement, where failing
- * closed just spares the broker; here failing closed would leak an owned process.
- * Returns whether a signal was delivered.
- */
-export function signalOwnedProcessAlone(
-	owned: Pick<NativeProcess, "pid" | "incarnation" | "signalRoot">,
-	deps: SignalOwnedProcessDeps,
-): boolean {
-	try {
-		if (owned.signalRoot(9)) return true;
-	} catch {}
-	if (deps.incarnationOf(owned.pid) !== owned.incarnation) return false;
-	try {
-		deps.killPid(owned.pid, "SIGKILL");
-		return true;
-	} catch {
-		return false;
-	}
-}
-
 async function readPublishedSdkBroker(agentDir: string): Promise<{ pid: number; incarnation: string } | null> {
 	// Loaded lazily so guardian startup does not pull in the SDK discovery modules; it
 	// only runs at cleanup when an owned process has the broker launch argv.
@@ -574,7 +540,7 @@ export async function runBashShellGuardian(): Promise<void> {
 		stdio: ["pipe", "inherit", "inherit"],
 		windowsHide: true,
 	});
-	const releasedSessions = new Map<number, ReleasedSession>();
+	const releasedProcesses = new Map<string, ReleasedProcess>();
 	let protocolToken: string | undefined;
 	const forwardRequest = async (line: string): Promise<void> => {
 		let request: BashShellWorkerRequest | undefined;
@@ -590,14 +556,14 @@ export async function runBashShellGuardian(): Promise<void> {
 			});
 		} else if (request?.type === "release") {
 			if (!protocolToken || request.token !== protocolToken) return;
-			if (!(await releaseDetachedSessions())) {
+			if (!(await releaseRunProcesses())) {
 				retireSupervisor();
 				return;
 			}
 			forwarded = JSON.stringify({
 				type: "release",
 				token: request.token,
-				sessions: [...releasedSessions.values()],
+				processes: [...releasedProcesses.values()],
 			});
 		}
 		if (supervisor.stdin.writable) supervisor.stdin.write(`${forwarded}\n`);
@@ -674,51 +640,37 @@ export async function runBashShellGuardian(): Promise<void> {
 			pending.push(...processRef.children());
 		}
 	};
-	/** Owned pids that are members of a still-released session. */
-	const releasedPids = (): Set<number> => {
+	const incarnationOf = (pid: number): string | undefined => {
 		const { Process } = require("@gajae-code/natives") as NativeProcessBindings;
-		const pids = new Set<number>();
-		if (releasedSessions.size === 0) return pids;
-		for (const owned of ownedProcesses.values()) {
-			const sessionId = sessionReader.sessionIdOf(owned.pid);
-			if (!isReleasedSession(sessionId, releasedSessions, pid => Process.observe(pid))) continue;
-			// getsid read a bare pid; only trust it while the pid still names this owned incarnation.
-			if (Process.fromPid(owned.pid)?.incarnation === owned.incarnation) pids.add(owned.pid);
-		}
-		return pids;
+		return Process.fromPid(pid)?.incarnation;
 	};
+	/** Owned pids in a session that a live released process is a member of. */
+	const releasedPids = (): Set<number> =>
+		// The detached supervisor leads the shell's session; without its pid nothing can be told apart from it.
+		releasedProcesses.size === 0 || !supervisor.pid
+			? new Set()
+			: selectReleasedPids(ownedProcesses.values(), releasedProcesses.values(), supervisor.pid, {
+					sessionIdOf: pid => sessionReader.sessionIdOf(pid),
+					incarnationOf,
+				});
 	/**
-	 * Release the sessions of the run that just completed normally, so cleanup spares
-	 * their members. That is every session an owned process has already detached into
-	 * (`setsid()`), and the session any owned process starts later, keyed by its pid and
-	 * pinned to its incarnation: a child that is still in the shell's session now and
-	 * detaches before the shell closes is released too. Whether a process is spared is
-	 * decided from its session when cleanup runs, so one still in the shell's session
-	 * then is killed. The supervisor's own session is never released.
+	 * Release every live owned process after a run completed normally, pinned to its
+	 * incarnation. Cleanup then spares the members of any session one of them is alive
+	 * in when it runs (see `selectReleasedPids`), whether the process detached before
+	 * the run completed or afterwards; a process still in the shell's session then is
+	 * killed. Released processes that have since exited are dropped.
 	 */
-	const releaseDetachedSessions = async (): Promise<boolean> => {
-		// Cleanup has taken over and closes the session reader; nothing more can be released.
+	const releaseRunProcesses = async (): Promise<boolean> => {
 		if (cleaning) return true;
 		try {
 			retainGuardianDescendants();
 			if (!(await scanOwnership())) return false;
-			const { Process } = require("@gajae-code/natives") as NativeProcessBindings;
-			const observe = (pid: number) => Process.observe(pid);
-			for (const owned of ownedProcesses.values()) {
-				if (owned.pid === supervisor.pid) continue;
-				const sessionId = sessionReader.sessionIdOf(owned.pid);
-				// getsid read a bare pid; only trust it while the pid still names this owned incarnation.
-				if (Process.fromPid(owned.pid)?.incarnation !== owned.incarnation) continue;
-				// A live pid cannot also name a session whose leader is gone, so this entry
-				// supersedes any earlier one for the same pid.
-				releasedSessions.set(owned.pid, { id: owned.pid, leaderIncarnation: owned.incarnation });
-				if (sessionId <= 0 || sessionId === supervisor.pid) continue;
-				if (isReleasedSession(sessionId, releasedSessions, observe)) continue;
-				const leader = observe(sessionId);
-				releasedSessions.set(sessionId, {
-					id: sessionId,
-					leaderIncarnation: leader.status === "present" ? (leader.incarnation ?? null) : null,
-				});
+			for (const [key, released] of releasedProcesses) {
+				if (incarnationOf(released.pid) !== released.incarnation) releasedProcesses.delete(key);
+			}
+			for (const [key, owned] of ownedProcesses) {
+				if (owned.pid === supervisor.pid || incarnationOf(owned.pid) !== owned.incarnation) continue;
+				releasedProcesses.set(key, { pid: owned.pid, incarnation: owned.incarnation });
 			}
 			return true;
 		} catch {

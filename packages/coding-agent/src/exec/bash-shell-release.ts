@@ -1,46 +1,108 @@
 import { dlopen, FFIType } from "bun:ffi";
-import type { NativeProcessObservation } from "@gajae-code/natives";
+import type { Process as NativeProcess } from "@gajae-code/natives";
 
 /**
- * A POSIX session that a normally completed command created, or may still create,
- * with `setsid()`.
+ * A process that belonged to a shell when one of its commands completed normally.
  *
- * Detaching into a new session is how a command daemonizes on purpose (for
- * example `git gc --auto` with `gc.autoDetach`). Once the command has completed
- * normally, the shell no longer owns the sessions its processes detach into and
- * shell cleanup must not kill their members.
- *
- * `id` is the session id, which is the pid of the process that calls `setsid()`.
- * Every process of the completed run is released under its own pid, so a session it
- * starts after the run completed is covered too. `leaderIncarnation` pins that
- * leader: `null` when it had already exited when the session was released.
+ * Detaching into a new session (`setsid()`) is how a command daemonizes on purpose
+ * (for example `git gc --auto` with `gc.autoDetach`). Once the command has completed
+ * normally, the shell no longer owns the sessions these processes are in, or move
+ * into later, and shell cleanup must not kill their members. `incarnation` pins the
+ * process so a reused pid is never mistaken for it.
  */
-export type ReleasedSession = { id: number; leaderIncarnation: string | null };
+export type ReleasedProcess = { pid: number; incarnation: string };
+
+export type ReleaseProbe = {
+	/** `getsid(2)`: the session id of `pid`, or a value `<= 0` when it cannot be read. */
+	sessionIdOf(pid: number): number;
+	/** The current incarnation of `pid`, or `undefined` when it is gone or unreadable. */
+	incarnationOf(pid: number): string | undefined;
+};
 
 /**
- * Whether `sessionId` still names a released session.
+ * The pids among `candidates` that cleanup must spare: those whose session is not
+ * the shell's and currently has a released process, still the pinned incarnation,
+ * as a member.
  *
- * The kernel does not reuse a pid while a session with that id has members, so a
- * session whose leader is gone can only be the released one. A present leader must
- * be the exact released incarnation; any other incarnation means the old session
- * died and an unrelated process reused the pid for a new session. An inconclusive
- * leader lookup fails closed, so the session is treated as owned.
+ * A session id is only trusted while a released process is alive in it. While any
+ * member is alive the kernel does not reuse that id, and a session can only gain
+ * members by inheritance from its existing members, so such a session can only have
+ * been created by a process of a completed run. A session whose released members
+ * have all exited is no longer distinguishable from a later session on a reused id,
+ * so its remaining members fail closed and are killed.
  *
- * A process released under its own pid that exits without calling `setsid()` frees
- * that pid. If a later owned process reuses it, starts a session and exits while
- * members remain, that session also reads as released; the leader is gone, so its
- * identity can no longer be told apart.
+ * Every candidate's session is read before the released processes are checked, so a
+ * released process found in that session afterwards proves the session the
+ * candidate was read in. A candidate is spared only while its pid still names the
+ * candidate's incarnation.
  */
-export function isReleasedSession(
-	sessionId: number,
-	released: ReadonlyMap<number, ReleasedSession>,
-	observeLeader: (pid: number) => Pick<NativeProcessObservation, "status" | "incarnation">,
+export function selectReleasedPids(
+	candidates: Iterable<ReleasedProcess>,
+	released: Iterable<ReleasedProcess>,
+	shellSessionId: number,
+	probe: ReleaseProbe,
+): Set<number> {
+	const detached: Array<{ candidate: ReleasedProcess; sessionId: number }> = [];
+	for (const candidate of candidates) {
+		const sessionId = probe.sessionIdOf(candidate.pid);
+		if (sessionId > 0 && sessionId !== shellSessionId) detached.push({ candidate, sessionId });
+	}
+	const spared = new Set<number>();
+	if (detached.length === 0) return spared;
+	const releasedSessions = new Set<number>();
+	for (const member of released) {
+		const sessionId = probe.sessionIdOf(member.pid);
+		if (sessionId <= 0 || sessionId === shellSessionId) continue;
+		// getsid read a bare pid; it only names this released process while the incarnation still matches.
+		if (probe.incarnationOf(member.pid) === member.incarnation) releasedSessions.add(sessionId);
+	}
+	for (const { candidate, sessionId } of detached) {
+		if (releasedSessions.has(sessionId) && probe.incarnationOf(candidate.pid) === candidate.incarnation)
+			spared.add(candidate.pid);
+	}
+	return spared;
+}
+
+/** Process operations {@link signalOwnedProcessAlone} needs, injectable for tests. */
+export type SignalOwnedProcessDeps = {
+	/** Current kernel incarnation of a pid, or undefined when it is gone or unreadable. */
+	incarnationOf: (pid: number) => string | undefined;
+	/** Raw signal by pid; throws when delivery fails. */
+	killPid: (pid: number, signal: NodeJS.Signals) => void;
+};
+
+/**
+ * SIGKILL one owned process without touching its descendants, and only while `pid`
+ * still names the incarnation that was recorded as owned.
+ *
+ * Guardian cleanup and the supervisor's Linux subreaper reap use this instead of
+ * `killTree` whenever something is spared (a released session, the darwin SDK
+ * broker): `killTree` walks ppid descendants and would reach a spared process below
+ * an owned one. Darwin has no atomic
+ * "signal iff start time matches" primitive, so `signalRoot` fails closed there
+ * today; it is tried first so this picks up an identity-bound signal if the platform
+ * ever gains one. The fallback re-reads the incarnation right before a raw `kill(2)`.
+ * That is the same check-then-kill race the native `killTree` accepts per node on
+ * darwin (slightly wider here because of the JS and napi hop), and narrower than
+ * `killTree`'s unchecked process-group signal, which this path replaces. The
+ * `signalRoot` rule against raw-pid fallback covers broker retirement, where failing
+ * closed just spares the broker; here failing closed would leak an owned process.
+ * Returns whether a signal was delivered.
+ */
+export function signalOwnedProcessAlone(
+	owned: Pick<NativeProcess, "pid" | "incarnation" | "signalRoot">,
+	deps: SignalOwnedProcessDeps,
 ): boolean {
-	const session = released.get(sessionId);
-	if (!session) return false;
-	const leader = observeLeader(sessionId);
-	if (leader.status === "absent") return true;
-	return leader.status === "present" && leader.incarnation === session.leaderIncarnation;
+	try {
+		if (owned.signalRoot(9)) return true;
+	} catch {}
+	if (deps.incarnationOf(owned.pid) !== owned.incarnation) return false;
+	try {
+		deps.killPid(owned.pid, "SIGKILL");
+		return true;
+	} catch {
+		return false;
+	}
 }
 
 /** `getsid(2)` reader: the session id of `pid`, or -1 when it cannot be read. */
