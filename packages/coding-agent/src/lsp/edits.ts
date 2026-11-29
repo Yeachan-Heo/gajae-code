@@ -1,6 +1,10 @@
 import * as fs from "node:fs/promises";
 import path from "node:path";
-import { formatPathRelativeToCwd } from "../tools/path-utils";
+import {
+	formatPathRelativeToCwd,
+	readFileTextInsideActiveWorkspace,
+	writeFileTextInsideActiveWorkspace,
+} from "../tools/path-utils";
 import { ToolError } from "../tools/tool-errors";
 import type {
 	CreateFile,
@@ -112,9 +116,9 @@ export function flattenWorkspaceTextEdits(edit: WorkspaceEdit): Map<string, Text
  * Edits are applied in reverse order (bottom-to-top) to preserve line/character indices.
  */
 export async function applyTextEdits(filePath: string, edits: TextEdit[]): Promise<void> {
-	const content = await Bun.file(filePath).text();
+	const content = await readFileTextInsideActiveWorkspace(filePath);
 	const result = applyTextEditsToString(content, edits);
-	await Bun.write(filePath, result);
+	await writeFileTextInsideActiveWorkspace(filePath, result);
 }
 
 // =============================================================================

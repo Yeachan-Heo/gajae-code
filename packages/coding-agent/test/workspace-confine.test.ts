@@ -5,6 +5,8 @@ import * as path from "node:path";
 import { confinedMkdirAll, confinedOpenRead, confinedUnlink, confinedWriteFileAtomic } from "@gajae-code/natives";
 import fc from "fast-check";
 import { writethroughNoop } from "../src/lsp";
+import { applyTextEdits } from "../src/lsp/edits";
+import { readLocationContext, resolveSymbolColumn } from "../src/lsp/utils";
 import {
 	getActiveWorkspaceConfinement,
 	readFileTextInsideActiveWorkspace,
@@ -353,6 +355,34 @@ describe("--confine path boundary", () => {
 			await fs.rm(parent, { recursive: true, force: true });
 		}
 	});
+	it("keeps LSP location context, symbol lookup, and text edits inside the root", async () => {
+		if (process.platform === "win32") return;
+		const parent = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "confine-lsp-")));
+		const root = path.join(parent, "root");
+		const outside = path.join(parent, "secret.ts");
+		const linked = path.join(root, "linked.ts");
+		const inside = path.join(root, "inside.ts");
+		await fs.mkdir(root);
+		await fs.writeFile(outside, "const secret = 1;\n");
+		await fs.writeFile(inside, "const inside = 1;\n");
+		await fs.symlink(outside, linked);
+		const edit = [{ range: { start: { line: 0, character: 0 }, end: { line: 0, character: 5 } }, newText: "let" }];
+		try {
+			await runWithWorkspaceConfine(WorkspaceConfinement.forRoot(root), async () => {
+				expect(await readLocationContext(linked, 1)).toEqual([]);
+				expect(await readLocationContext(outside, 1)).toEqual([]);
+				expect(await readLocationContext(inside, 1, 0)).toEqual(["1: const inside = 1;"]);
+				await expect(resolveSymbolColumn(linked, 1, "secret")).rejects.toThrow(/outside/);
+				await expect(applyTextEdits(linked, edit)).rejects.toThrow(/outside/);
+				await applyTextEdits(inside, edit);
+			});
+			expect(await fs.readFile(outside, "utf8")).toBe("const secret = 1;\n");
+			expect(await fs.readFile(inside, "utf8")).toBe("let inside = 1;\n");
+		} finally {
+			await fs.rm(parent, { recursive: true, force: true });
+		}
+	});
+
 	it("publishes writethrough edits through the confined walk", async () => {
 		if (process.platform === "win32") return;
 		const parent = await fs.mkdtemp(path.join(os.tmpdir(), "confine-writethrough-"));
