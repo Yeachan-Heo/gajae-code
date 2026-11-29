@@ -194,8 +194,20 @@ function nonEmptyCustomInput(value: string | undefined): string | undefined {
 	return value !== undefined && value.trim().length > 0 ? value : undefined;
 }
 
-function deepInterviewExecutionTarget(selectedOptions: readonly string[]): "ultragoal" | undefined {
+function deepInterviewExecutionTarget(
+	selectedOptions: readonly string[],
+	options?: readonly { label: string; is_approval_option?: boolean }[],
+): "ultragoal" | undefined {
 	if (selectedOptions.length !== 1) return undefined;
+
+	// First, check structural marker: if the selected option is marked as an approval option
+	if (options) {
+		const selectedLabel = selectedOptions[0];
+		const selectedOption = options.find(opt => opt.label === selectedLabel);
+		if (selectedOption?.is_approval_option) return "ultragoal";
+	}
+
+	// Fall back to text-based matching for compatibility with existing flows
 	const normalized = selectedOptions[0]
 		?.trim()
 		.replace(/\s*\(Recommended\)\s*$/i, "")
@@ -363,6 +375,21 @@ export function legacyAskReceipt(value: string): {
 			return settled;
 		},
 	};
+}
+
+/**
+ * Check if a user message text is an execution approval phrase.
+ * The phrase must be exactly (case-insensitive, trimmed): "Approve execution via ultragoal"
+ * with optional trailing " (Recommended)".
+ */
+export function isChatExecutionApprovalPhrase(text: string): boolean {
+	if (!text || typeof text !== "string") return false;
+	const trimmed = text.trim();
+	const normalized = trimmed
+		.replace(/\s*\(Recommended\)\s*$/i, "")
+		.trim()
+		.toLowerCase();
+	return normalized === "approve execution via ultragoal";
 }
 
 // =============================================================================
@@ -930,7 +957,7 @@ export class AskTool implements AgentTool<AskParametersSchema, AskToolDetails> {
 		const deepInterviewExecution = q.workflowGate?.stage === "deep-interview" && q.workflowGate.kind === "execution";
 		const ralplanApproval = q.workflowGate?.stage === "ralplan" && q.workflowGate.kind === "approval";
 		if (!deepInterviewExecution && !ralplanApproval) return;
-		const target = deepInterviewExecutionTarget(selectedOptions);
+		const target = deepInterviewExecutionTarget(selectedOptions, q.options);
 		const sessionId = this.session.getSessionId?.();
 		if (!target || customInput !== undefined) {
 			if (sessionId) {

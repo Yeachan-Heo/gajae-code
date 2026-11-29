@@ -63,6 +63,10 @@ const OptionItem = z.object({
 						"ask option labels must not imitate the reserved custom-input control; omit the pseudo-option and let the Ask UI add Other (type your own)",
 				});
 		}),
+	is_approval_option: z
+		.boolean()
+		.describe("marks this option as an execution approval choice (for ralplan/deep-interview handoffs)")
+		.optional(),
 });
 
 const DEEP_INTERVIEW_INTENT_ID_PATTERN = /^(artifact|surface|integration|constraint):[a-z0-9][a-z0-9._/-]{0,127}$/;
