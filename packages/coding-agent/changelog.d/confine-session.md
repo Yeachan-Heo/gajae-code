@@ -1,6 +1,6 @@
 ### Added
 
-- Added `--confine`, which keeps a session inside its cwd and descendants and out of ordinary `--continue`/`--resume`. On macOS the shell process itself is sandboxed to that directory.
+- Added `--confine`, which keeps a session inside its cwd and descendants and out of ordinary `--continue`/`--resume`. On macOS the shell process itself is sandboxed to that directory. Confined transcripts are written as session version 6, so older binaries refuse them instead of resuming them unconfined. `eval`, `python`, and interactive `pty` bash are unavailable in a confined session.
 
 ### Fixed
 
@@ -9,5 +9,9 @@
 - Confined hashline edits of an existing file no longer fail on a read-only descriptor.
 - Confined task children no longer fail to start when their managed transcript was already persisted, and an explicit child transcript path is created confined instead of being rejected.
 - Confined `--continue` no longer stops at a newer, oversized opposite-scope transcript before reaching an older matching one.
-- Resolving a write conflict in a confined session re-checks and reads the target through the confined path.
+- Resolving a write conflict in a confined session, one at a time or all at once with `conflict://*`, re-checks and reads the target through the confined path.
+- Confined LSP document opens, symbol lookups, location previews, and text edits no longer follow an in-root symlink to an outside file.
+- `--confine --resume <id>` keeps the session confined when session memory is enabled or auto.
+- A rejected opposite-scope `--resume <path>` no longer rewrites the transcript before it is refused.
+- Autorouted task children of a confined session start instead of failing on the confinement guard.
 - A confined shell command no longer creates or loads the shell snapshot outside the sandbox.

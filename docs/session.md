@@ -405,7 +405,7 @@ Extension-provided message that does participate in LLM context. `content` can b
 
 ## Versioning and Migration
 
-Current session version: `5`.
+Current session version: `5` for ordinary transcripts and `6` for confined (`filesystemScope: "cwd"`) transcripts.
 
 ### v1 -> v2
 
@@ -436,11 +436,19 @@ Applied when header `version < 5`:
 
 - Sets header `version = 5`.
 - Separates MCP (`mcp_tool_selection`) and discovered built-in (`discovered_builtin_tool_selection`) selection authority. The legacy v4 combined built-in field remains readable.
-- Patch records replay for v4 and v5 transcripts. Headers with a version greater than 5 are rejected before replay.
+- Patch records replay for v4 and v5 transcripts. A v5-only reader rejects headers with a version greater than 5 before replay.
+
+### Confined transcripts (v6)
+
+Applied when a confined header (`filesystemScope: "cwd"`) has `version < 6`:
+
+- Sets header `version = 6`. The entry format is the v5 format; the version only marks the confinement boundary.
+- A v5-only reader rejects versions greater than 5, so an older binary refuses a confined transcript instead of resuming it without confinement.
+- A v6 header without `filesystemScope: "cwd"` is rejected. Ordinary transcripts stay v5.
 
 ### Migration Trigger and Persistence
 
-- v1-v4 transcripts remain readable without mutation during read-only inspection and strict resume selection. Patch records replay for v4 and v5 transcripts; headers with a version greater than 5 are rejected before replay.
+- v1-v4 transcripts remain readable without mutation during read-only inspection and strict resume selection. Patch records replay for v4, v5, and v6 transcripts; headers with a version greater than 6 are rejected before replay.
 - Mutable loads migrate v1-v4 entries in memory but do not rewrite on read. Migration and the complete v5 rewrite are deferred until the first authorized persistence.
 - v5 sessions load without a migration rewrite. Once v5 data exists, do not roll back to a v4 writer: v4 writers cannot preserve v5 selection authority.
 
@@ -580,7 +588,7 @@ Metadata extraction reads only a prefix (`readTextPrefix(..., 4096)`) where poss
 
 ## Confined Sessions (`--confine`)
 
-`gjc --confine` writes `filesystemScope: "cwd"` into the session header. Ordinary `--continue`, `--resume`, and the resume picker skip that transcript, and `--confine` resume skips ordinary ones. `--continue` reads each candidate's scope from its header prefix before opening it, so an opposite-scope transcript that is too large to open never blocks an older matching one. A missing path resumed with `--confine` is rejected instead of creating an ordinary transcript. A direct-path resume reads the header scope read-only before opening, so an opposite-scope path is rejected before hydration can rewrite it. Every open path, including session-memory bounded and sidecar reopens, restores the scope from the header, and startup refuses any opened session whose scope differs from the launch flag before tools are built. Task children open their transcripts with `SessionManager.open(..., "create")`: a missing child transcript is created confined, and an existing unconfined one is rejected.
+`gjc --confine` writes `filesystemScope: "cwd"` and `version: 6` into the session header, so a binary that predates confinement refuses the transcript. Ordinary `--continue`, `--resume`, and the resume picker skip that transcript, and `--confine` resume skips ordinary ones. `--continue` reads each candidate's scope from its header prefix before opening it, so an opposite-scope transcript that is too large to open never blocks an older matching one. A missing path resumed with `--confine` is rejected instead of creating an ordinary transcript. A direct-path resume reads the header scope read-only before opening, so an opposite-scope path is rejected before hydration can rewrite it. Every open path, including session-memory bounded and sidecar reopens, restores the scope from the header, and startup refuses any opened session whose scope differs from the launch flag before tools are built. Task children open their transcripts with `SessionManager.open(..., "create")`: a missing child transcript is created confined, and an existing unconfined one is rejected.
 
 In a confined session:
 
