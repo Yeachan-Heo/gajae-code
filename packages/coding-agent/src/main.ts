@@ -53,6 +53,7 @@ import { getDefault, type SettingPath, Settings, settings } from "./config/setti
 import { resolveMachineLocalUpdateChannel, type UpdateChannel } from "./config/update-channel";
 import { BUNDLED_GROK_BUILD_EXTENSION_ID, getBundledGrokBuildExtensionFactory } from "./defaults/gjc-grok-cli";
 import { initializeWithSettings } from "./discovery";
+import { findExactMCPConfigPathSymlink } from "./discovery/mcp-json";
 import { exportFromFile } from "./export/html";
 import type { ExtensionUIContext } from "./extensibility/extensions/types";
 import { releaseLaunchWorktreeReservationAfterRegistration } from "./gjc-runtime/launch-worktree-reservation";
@@ -1798,7 +1799,18 @@ async function buildSessionOptions(
 	const options: CreateAgentSessionOptions = {
 		cwd: parsed.cwd ?? getProjectDir(),
 	};
-	if (parsed.mcpConfig !== undefined) options.mcpConfigPath = parsed.mcpConfig;
+	if (parsed.mcpConfig !== undefined) {
+		options.mcpConfigPath = parsed.mcpConfig;
+		// The exact-file reader rejects linked paths with a generic warning (#8140);
+		// name the link here, where the path is the operator's own argument.
+		const symlink = await findExactMCPConfigPathSymlink(parsed.mcpConfig);
+		if (symlink) {
+			const fix = symlink.resolvedPath ? `use the resolved path ${symlink.resolvedPath}` : "use the resolved path";
+			process.stderr.write(
+				`${chalk.yellow(`Warning: --mcp-config path goes through a symbolic link (${symlink.link}), which exact-file MCP config rejects; ${fix}`)}\n`,
+			);
+		}
+	}
 	if (parsed.noMcp === true) options.enableMcpAutoload = false;
 
 	const systemPromptSource = parsed.systemPrompt;

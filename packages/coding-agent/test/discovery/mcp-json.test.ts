@@ -5,7 +5,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { loadCapability } from "@gajae-code/coding-agent/discovery";
 import { type MCPServer, mcpCapability } from "../../src/capability/mcp";
-import { loadMCPJsonFile } from "../../src/discovery/mcp-json";
+import { findExactMCPConfigPathSymlink, loadMCPJsonFile } from "../../src/discovery/mcp-json";
 import { loadAllMCPConfigs } from "../../src/runtime-mcp/config";
 
 async function loadStandaloneMcpConfig(cwd: string): Promise<MCPServer[]> {
@@ -810,5 +810,62 @@ describe("explicit MCP JSON exact-file trust", () => {
 			warnings: ["MCP configuration unavailable"],
 			disabledServers: [],
 		});
+	});
+});
+
+describe("findExactMCPConfigPathSymlink", () => {
+	let tempDir = "";
+
+	beforeEach(async () => {
+		tempDir = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "gjc-mcp-path-link-")));
+	});
+
+	afterEach(async () => {
+		await fs.rm(tempDir, { recursive: true, force: true });
+	});
+
+	test("returns undefined for a path with no linked component", async () => {
+		const configPath = path.join(tempDir, "exact.json");
+		await fs.writeFile(configPath, exactConfigText("exact"));
+
+		expect(await findExactMCPConfigPathSymlink(configPath)).toBeUndefined();
+	});
+
+	exactConfigDirectoryTest("names the linked parent directory and the resolved config path", async () => {
+		const targetDirectory = path.join(tempDir, "target");
+		const linkedDirectory = path.join(tempDir, "linked");
+		await fs.mkdir(targetDirectory);
+		await fs.writeFile(path.join(targetDirectory, "exact.json"), exactConfigText("target"));
+		await fs.symlink(targetDirectory, linkedDirectory, process.platform === "win32" ? "junction" : "dir");
+
+		expect(await findExactMCPConfigPathSymlink(path.join(linkedDirectory, "exact.json"))).toEqual({
+			link: linkedDirectory,
+			resolvedPath: path.join(targetDirectory, "exact.json"),
+		});
+	});
+
+	exactConfigFileTest("names a linked config file itself", async () => {
+		const targetPath = path.join(tempDir, "target.json");
+		const linkPath = path.join(tempDir, "exact.json");
+		await fs.writeFile(targetPath, exactConfigText("target"));
+		await fs.symlink(targetPath, linkPath, "file");
+
+		expect(await findExactMCPConfigPathSymlink(linkPath)).toEqual({ link: linkPath, resolvedPath: targetPath });
+	});
+
+	exactConfigDirectoryTest("still names the link when the config file is missing", async () => {
+		const targetDirectory = path.join(tempDir, "target");
+		const linkedDirectory = path.join(tempDir, "linked");
+		await fs.mkdir(targetDirectory);
+		await fs.symlink(targetDirectory, linkedDirectory, process.platform === "win32" ? "junction" : "dir");
+
+		expect(await findExactMCPConfigPathSymlink(path.join(linkedDirectory, "missing.json"))).toEqual({
+			link: linkedDirectory,
+			resolvedPath: undefined,
+		});
+	});
+
+	test("returns undefined when a component does not exist", async () => {
+		expect(await findExactMCPConfigPathSymlink(path.join(tempDir, "missing", "exact.json"))).toBeUndefined();
 	});
 });

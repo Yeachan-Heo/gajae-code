@@ -291,6 +291,39 @@ function exactMCPConfigDirectoryIdentity(stat: fs.BigIntStats): ExactMCPConfigId
 	return exactMCPConfigIdentity(stat);
 }
 
+/**
+ * First symbolic-link (or junction) component of an exact-file MCP config path.
+ * The exact-file reader rejects such paths with a deliberately generic warning;
+ * this is only for the CLI to tell the operator which component to resolve
+ * (macOS `/tmp` and `$TMPDIR` are links). A missing component or failed `lstat`
+ * returns undefined and is left to the reader.
+ */
+export async function findExactMCPConfigPathSymlink(
+	filePath: string,
+): Promise<{ link: string; resolvedPath: string | undefined } | undefined> {
+	if (!path.isAbsolute(filePath)) return undefined;
+	const root = path.parse(filePath).root;
+	const components = filePath
+		.slice(root.length)
+		.split(process.platform === "win32" ? /[\\/]+/ : path.sep)
+		.filter(component => component.length > 0);
+	let componentPath = root;
+	for (const component of components) {
+		componentPath = path.join(componentPath, component);
+		let stat: fs.Stats;
+		try {
+			stat = await fsPromises.lstat(componentPath);
+		} catch {
+			return undefined;
+		}
+		if (stat.isSymbolicLink()) {
+			const resolvedPath = await fsPromises.realpath(filePath).catch(() => undefined);
+			return { link: componentPath, resolvedPath };
+		}
+	}
+	return undefined;
+}
+
 async function exactMCPConfigPathState(filePath: string): Promise<ExactMCPConfigPathState | null> {
 	if (!path.isAbsolute(filePath)) return null;
 
