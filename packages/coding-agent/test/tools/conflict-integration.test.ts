@@ -5,6 +5,8 @@ import * as path from "node:path";
 import { resetSettingsForTest, Settings } from "@gajae-code/coding-agent/config/settings";
 import { createTools, type ToolSession } from "@gajae-code/coding-agent/tools";
 import { ConflictHistory } from "@gajae-code/coding-agent/tools/conflict-detect";
+import { runWithWorkspaceConfine } from "@gajae-code/coding-agent/tools/path-utils";
+import { WorkspaceConfinement } from "@gajae-code/coding-agent/tools/workspace-confine";
 
 function createTestSession(cwd: string, overrides: Partial<ToolSession> = {}): ToolSession {
 	return {
@@ -527,6 +529,38 @@ describe("write resolves conflicts via conflict://N", () => {
 		expect(await Bun.file(fileB).text()).toBe("line 1\nnewApi(x)\nline N\n");
 		// History cleared after bulk resolve.
 		expect(session.conflictHistory?.entries()).toHaveLength(0);
+	});
+
+	it("`write conflict://*` in a confined session neither reads nor changes a target swapped to an outside symlink", async () => {
+		if (process.platform === "win32") return;
+		const root = path.join(await fs.realpath(tempDir), "root");
+		const outside = path.join(path.dirname(root), "outside.ts");
+		const swapped = path.join(root, "swapped.ts");
+		const kept = path.join(root, "kept.ts");
+		await fs.mkdir(root);
+		await Bun.write(swapped, TWO_WAY);
+		await Bun.write(kept, TWO_WAY);
+		await Bun.write(outside, TWO_WAY);
+		const session = createTestSession(root);
+		const read = await getTool(session, "read");
+		const write = await getTool(session, "write");
+
+		const result = await runWithWorkspaceConfine(WorkspaceConfinement.forRoot(root), async () => {
+			await read.execute("read-swap", { path: "swapped.ts:conflicts" });
+			await read.execute("read-kept", { path: "kept.ts:conflicts" });
+			expect(session.conflictHistory?.entries()).toHaveLength(2);
+			await fs.rm(swapped);
+			await fs.symlink(outside, swapped);
+			return write.execute("write-bulk-swap", { path: "conflict://*", content: "@theirs" });
+		});
+
+		const text = getText(result);
+		expect(text).toContain("Resolved 1 conflict across 1 file");
+		expect(text).toContain("swapped.ts");
+		expect(text).not.toContain("oldApi");
+		expect(await Bun.file(outside).text()).toBe(TWO_WAY);
+		expect(await fs.readlink(swapped)).toBe(outside);
+		expect(await Bun.file(kept).text()).toBe("line 1\nnewApi(x)\nline N\n");
 	});
 
 	it("`write conflict://*` errors when no conflicts are registered", async () => {

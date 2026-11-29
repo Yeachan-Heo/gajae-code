@@ -607,7 +607,8 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 
 			let text: string;
 			try {
-				text = await Bun.file(absolutePath).text();
+				await assertRealpathInsideActiveWorkspace(absolutePath);
+				text = await readFileTextInsideActiveWorkspace(absolutePath);
 				for (const entry of fileEntries) {
 					const expanded = expandContentTokens(replacementContent, entry);
 					text = spliceConflict(text, entry, expanded);
