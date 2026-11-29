@@ -1246,6 +1246,37 @@ describe("managed staged publication certainty", () => {
 		await expect(manager.discardStaged()).rejects.toThrow(/Staged session cleanup failed/);
 	});
 
+	for (const managed of [false, true]) {
+		it(`stages a confined child transcript confined before publication (${managed ? "managed" : "unmanaged"})`, async () => {
+			const ctx = await createHarnessContext(managed);
+			const manager = ctx.managed
+				? await (() => {
+						const store = ctx.parentArtifacts.getManagedStore();
+						if (!store) throw new Error("managed artifact store unavailable");
+						return SessionManager.openStagedNestedManaged(
+							ctx.finalPath,
+							SessionManager.nestedManagedDestination(store, ctx.parentArtifacts.dir),
+							store,
+							undefined,
+							"attempt-confined",
+							"cwd",
+						);
+					})()
+				: await SessionManager.openStaged(ctx.finalPath, undefined, "attempt-confined", "cwd");
+			expect(manager.isFilesystemConfined()).toBe(true);
+			const stagedFile = manager.getSessionFile();
+			if (!stagedFile) throw new Error("staged transcript path unavailable");
+			const stagedHeader = JSON.parse((await readFile(stagedFile, "utf8")).split(/\r?\n/, 1)[0]!);
+			expect(stagedHeader.filesystemScope).toBe("cwd");
+			manager.appendSessionInit({ systemPrompt: "test", task: "confined", tools: [] });
+			if (ctx.managed) await manager.commitStagedNestedManaged();
+			else await manager.commitStaged();
+			const finalHeader = JSON.parse((await readFile(ctx.finalPath, "utf8")).split(/\r?\n/, 1)[0]!);
+			expect(finalHeader.filesystemScope).toBe("cwd");
+			await manager.close();
+		});
+	}
+
 	it("commits and discards cleanly when exactly one attempt root stays adopted", async () => {
 		const ctx = await createHarnessContext(true);
 		const manager = await openStagedCandidate(ctx, "attempt-single-root");
