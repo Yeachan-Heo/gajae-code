@@ -3,7 +3,7 @@ import * as os from "node:os";
 import type { Message, TextContent } from "@gajae-code/ai/core";
 import { type FilesystemScope, parseFilesystemScope } from "../../session/session-confinement";
 import {
-	CURRENT_SESSION_VERSION,
+	CONFINED_SESSION_VERSION,
 	type HeaderPatchRecord,
 	isHeaderPatchRecord,
 	parseStoredSessionEntries,
@@ -385,7 +385,7 @@ async function collectSessionFromFile(
 		const header = parseSessionListHeader(content, entries);
 		if (!header) return undefined;
 		if (header.starredPatchVersion !== 1) header.starred = undefined;
-		if (typeof header.version === "number" && header.version >= 4 && header.version <= CURRENT_SESSION_VERSION) {
+		if (typeof header.version === "number" && header.version >= 4 && header.version <= CONFINED_SESSION_VERSION) {
 			for (const patch of await readSessionListTrailingPatches(file, storage, header.starredPatchVersion === 1))
 				applySessionListHeaderPatch(header, patch);
 		}

@@ -7,6 +7,12 @@ import { parseArgs } from "../src/cli/args";
 import type { Settings } from "../src/config/settings";
 import type { SettingPath } from "../src/config/settings-schema";
 import { createSessionManager, SessionNotFoundError } from "../src/main";
+import {
+	buildStoredSessionEntries,
+	CONFINED_SESSION_VERSION,
+	CURRENT_SESSION_VERSION,
+	isSupportedSessionVersion,
+} from "../src/sdk/session-readonly/format";
 import { sessionMatchesConfinement } from "../src/session/session-confinement";
 import { SessionManager, SessionManagerTestHooks } from "../src/session/session-manager";
 
@@ -28,6 +34,80 @@ function writeTranscript(file: string, id: string, cwd: string, confined: boolea
 	};
 	fsSync.writeFileSync(file, `${JSON.stringify(header)}\n${JSON.stringify(message)}\n`);
 }
+
+async function readHeader(file: string): Promise<Record<string, unknown>> {
+	return JSON.parse((await fs.readFile(file, "utf8")).split(/\r?\n/, 1)[0]!) as Record<string, unknown>;
+}
+
+describe("--confine session format version", () => {
+	it("writes confined transcripts as v6, beyond what a v5-only reader accepts, and ordinary ones as v5", async () => {
+		const dir = await fs.mkdtemp(path.join(os.tmpdir(), "confine-version-"));
+		try {
+			const confined = SessionManager.create(
+				dir,
+				SessionManager.explicitDestination(dir),
+				undefined,
+				undefined,
+				true,
+			);
+			const ordinary = SessionManager.create(
+				dir,
+				SessionManager.explicitDestination(dir),
+				undefined,
+				undefined,
+				false,
+			);
+			await confined.ensureOnDisk();
+			await ordinary.ensureOnDisk();
+			const confinedHeader = await readHeader(confined.getSessionFile()!);
+			const ordinaryHeader = await readHeader(ordinary.getSessionFile()!);
+			await confined.close();
+			await ordinary.close();
+
+			expect(confinedHeader).toMatchObject({ version: CONFINED_SESSION_VERSION, filesystemScope: "cwd" });
+			expect(ordinaryHeader.version).toBe(CURRENT_SESSION_VERSION);
+			expect(ordinaryHeader.filesystemScope).toBeUndefined();
+			// A v5 binary accepts integer versions up to 5 only.
+			expect(confinedHeader.version as number).toBeGreaterThan(5);
+			expect(isSupportedSessionVersion(confinedHeader.version)).toBe(true);
+		} finally {
+			await fs.rm(dir, { recursive: true, force: true });
+		}
+	});
+	it("rejects a v6 header that does not record the confined scope", () => {
+		const base = { type: "session", id: "s", timestamp: "2025-01-01T00:00:00Z", cwd: "/w" };
+		expect(() => buildStoredSessionEntries([{ ...base, version: 6 }])).toThrow(/Unsupported session version: 6/);
+		expect(buildStoredSessionEntries([{ ...base, version: 6, filesystemScope: "cwd" } as never])).toHaveLength(1);
+		expect(() => buildStoredSessionEntries([{ ...base, version: 7 }])).toThrow(/Unsupported session version: 7/);
+	});
+	it("upgrades an older confined header to v6 and keeps it confined", async () => {
+		const dir = await fs.mkdtemp(path.join(os.tmpdir(), "confine-version-migrate-"));
+		const file = path.join(dir, "legacy.jsonl");
+		writeTranscript(file, "legacy-confined", dir, true);
+		try {
+			const opened = await SessionManager.open(
+				file,
+				SessionManager.explicitDestination(dir),
+				undefined,
+				"copy-retain",
+				"off",
+				undefined,
+				"resume",
+			);
+			expect(opened.isFilesystemConfined()).toBe(true);
+			opened.appendMessage({ role: "user", content: "after upgrade", timestamp: 2 });
+			await opened.flush();
+			await opened.close();
+			expect(await readHeader(file)).toMatchObject({
+				id: "legacy-confined",
+				version: CONFINED_SESSION_VERSION,
+				filesystemScope: "cwd",
+			});
+		} finally {
+			await fs.rm(dir, { recursive: true, force: true });
+		}
+	});
+});
 
 describe("--confine session selection", () => {
 	it("keeps a confined transcript out of an ordinary resume match", () => {

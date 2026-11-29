@@ -81,8 +81,8 @@ import type { ManagedLegacyLocalMigrationSource } from "../internal-urls/local-p
 import {
 	applyHeaderPatch,
 	buildStoredSessionEntries,
-	CURRENT_SESSION_VERSION,
 	type HeaderPatchRecord,
+	isCurrentSessionHeaderVersion,
 	isEntryPatchRecord,
 	isHeaderPatchRecord,
 	isSessionTranscriptFileName,
@@ -90,6 +90,7 @@ import {
 	type MutableSessionHeaderFields,
 	parseStoredSessionEntries,
 	type EntryPatchRecord as StoredEntryPatchRecord,
+	sessionVersionForScope,
 } from "../sdk/session-readonly/format";
 import {
 	captureManagedFileNoFollow,
@@ -3237,15 +3238,17 @@ function migrateV2ToV3(entries: FileEntry[]): void {
 /**
  * Run all necessary migrations to bring entries to the current semantic version.
  * Version 4 adds trailing patch records, so v3 transcripts must be atomically upgraded before they can receive one.
+ * A confined header targets version 6 so that v5-only readers refuse it.
  */
 function migrateToCurrentVersion(entries: FileEntry[]): boolean {
 	const header = entries.find(e => e.type === "session") as SessionHeader | undefined;
 	const version = header?.version ?? 1;
-	if (version >= CURRENT_SESSION_VERSION) return false;
+	const target = sessionVersionForScope(header?.filesystemScope);
+	if (version >= target) return false;
 	if (version < 2) migrateV1ToV2(entries);
 	if (version < 3) migrateV2ToV3(entries);
 	const migratedHeader = entries.find(entry => entry.type === "session") as SessionHeader | undefined;
-	if (migratedHeader) migratedHeader.version = CURRENT_SESSION_VERSION;
+	if (migratedHeader) migratedHeader.version = target;
 	return true;
 }
 
@@ -7521,7 +7524,7 @@ async function hasCurrentSessionHeader(handle: fs.promises.FileHandle, size: num
 			typeof header === "object" &&
 			header !== null &&
 			(header as { type?: unknown }).type === "session" &&
-			(header as { version?: unknown }).version === CURRENT_SESSION_VERSION
+			isCurrentSessionHeaderVersion(header as { version?: unknown; filesystemScope?: unknown })
 		);
 	} catch {
 		return false;
@@ -9376,7 +9379,7 @@ export class SessionManager {
 			sessionFile,
 			header: {
 				type: "session",
-				version: CURRENT_SESSION_VERSION,
+				version: sessionVersionForScope(this.filesystemScope),
 				starredPatchVersion: 1,
 				id: sessionId,
 				timestamp,
@@ -9566,7 +9569,7 @@ export class SessionManager {
 			const headerEnd = headerWindow.indexOf(10);
 			if (headerEnd < 0) return false;
 			const header = JSON.parse(Buffer.from(headerWindow.subarray(0, headerEnd)).toString("utf8")) as SessionHeader;
-			if (header.type !== "session" || header.version !== CURRENT_SESSION_VERSION) return false;
+			if (header.type !== "session" || !isCurrentSessionHeaderVersion(header)) return false;
 			this.#adoptCommittedDictionary(commit.dictionary, header.id);
 			this.#adoptCommittedParentArtifact(commit.parentIndex);
 			const hotEntries: SessionEntry[] = [];
@@ -9959,7 +9962,7 @@ export class SessionManager {
 					if (lineStart === 0) {
 						if (
 							record.type !== "session" ||
-							record.version !== CURRENT_SESSION_VERSION ||
+							!isCurrentSessionHeaderVersion(record) ||
 							typeof record.timestamp !== "string" ||
 							typeof record.cwd !== "string"
 						)
@@ -11078,7 +11081,7 @@ export class SessionManager {
 			: undefined;
 		const header: SessionHeader = {
 			type: "session",
-			version: CURRENT_SESSION_VERSION,
+			version: sessionVersionForScope(this.filesystemScope),
 			starredPatchVersion: 1,
 			id: sessionId,
 			timestamp,
@@ -11291,7 +11294,7 @@ export class SessionManager {
 		const sessionFile = path.join(this.getSessionDir(), `${timestamp.replace(/[:.]/g, "-")}_${sessionId}.jsonl`);
 		const header: SessionHeader = {
 			type: "session",
-			version: CURRENT_SESSION_VERSION,
+			version: sessionVersionForScope(this.filesystemScope),
 			starredPatchVersion: 1,
 			id: sessionId,
 			title: this.#sessionName,
@@ -11364,7 +11367,7 @@ export class SessionManager {
 			: undefined;
 		const header: SessionHeader = {
 			type: "session",
-			version: CURRENT_SESSION_VERSION,
+			version: sessionVersionForScope(this.filesystemScope),
 			starredPatchVersion: 1,
 			id: sessionId,
 			timestamp,
@@ -11747,7 +11750,7 @@ export class SessionManager {
 		const oldHeader = this.#fileEntries.find(entry => entry.type === "session") as SessionHeader | undefined;
 		const newHeader: SessionHeader = {
 			type: "session",
-			version: CURRENT_SESSION_VERSION,
+			version: sessionVersionForScope(this.filesystemScope),
 			starredPatchVersion: 1,
 			id: newSessionId,
 			title: oldHeader?.title ?? this.#sessionName,
@@ -16602,7 +16605,7 @@ export class SessionManager {
 				: this.#storage.readTextSync(this.#sessionFile);
 		const entries = parseSessionEntries(transcriptText);
 		const header = entries[0];
-		if (header?.type !== "session" || header.version !== CURRENT_SESSION_VERSION) {
+		if (header?.type !== "session" || !isCurrentSessionHeaderVersion(header)) {
 			throw new Error("cold_transcript_header_invalid");
 		}
 		if (!hasStrictSessionSchema(entries)) throw new Error("cold_transcript_schema_invalid");
@@ -19927,7 +19930,7 @@ export class SessionManager {
 					if (
 						this.#needsFullRewriteOnNextPersist ||
 						!this.#flushed ||
-						(header?.version ?? 1) < CURRENT_SESSION_VERSION
+						(header?.version ?? 1) < sessionVersionForScope(header?.filesystemScope)
 					) {
 						// A full rewrite records the whole header as committed (#writeEntriesAtomicallySync).
 						await this.#rewriteFileContents({ check: onPersistenceCheck, start: markPersistenceStart });
@@ -22417,7 +22420,7 @@ export class SessionManager {
 
 		const header: SessionHeader = {
 			type: "session",
-			version: CURRENT_SESSION_VERSION,
+			version: sessionVersionForScope(this.filesystemScope),
 			starredPatchVersion: 1,
 			id: newSessionId,
 			timestamp,
@@ -22830,7 +22833,7 @@ export class SessionManager {
 					if (ordinal++ === 0) {
 						if (
 							record.type !== "session" ||
-							record.version !== CURRENT_SESSION_VERSION ||
+							!isCurrentSessionHeaderVersion(record) ||
 							(expectedIdentity !== undefined && record.id !== expectedIdentity.sessionId)
 						)
 							preflightRejected = true;
@@ -23062,7 +23065,7 @@ export class SessionManager {
 				if (ordinal++ === 0) {
 					if (
 						record.type !== "session" ||
-						record.version !== CURRENT_SESSION_VERSION ||
+						!isCurrentSessionHeaderVersion(record) ||
 						record.id !== snapshot.identity.sessionId
 					)
 						rejected = true;
