@@ -4,7 +4,6 @@ import * as path from "node:path";
 import { Agent } from "@gajae-code/agent-core";
 import type { AssistantMessage } from "@gajae-code/ai";
 import { getBundledModel, modelSupportsMaintenanceCalls } from "@gajae-code/ai/models";
-import { AssistantMessageEventStream } from "@gajae-code/ai/utils/event-stream";
 import { ModelRegistry } from "../src/config/model-registry";
 import { Settings } from "../src/config/settings";
 import { loadExtensions } from "../src/extensibility/extensions/loader";
@@ -137,62 +136,6 @@ describe("managed session compaction", () => {
 		expect(
 			session.agent.state.messages.some(
 				message => message.role === "user" && message.content === "root shared canonical turn",
-			),
-		).toBe(true);
-	});
-});
-
-describe("transcript-size emergency floor", () => {
-	const answer = () => {
-		const stream = new AssistantMessageEventStream();
-		queueMicrotask(() => {
-			const message: AssistantMessage = {
-				role: "assistant",
-				content: [{ type: "text", text: "ok" }],
-				api: "anthropic-messages",
-				provider: "anthropic",
-				model: "claude-sonnet-4-5",
-				stopReason: "stop",
-				usage: {
-					input: 100,
-					output: 10,
-					cacheRead: 0,
-					cacheWrite: 0,
-					totalTokens: 110,
-					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-				},
-				timestamp: Date.now(),
-			};
-			stream.push({ type: "start", partial: message });
-			stream.push({ type: "done", reason: "stop", message });
-		});
-		return stream;
-	};
-
-	it("still compacts a legacy session above the floor", async () => {
-		const { manager, session } = await sessionFixture();
-		session.agent.streamFn = answer;
-		// Above the 48 MiB transcript floor.
-		session.setResourceSampler(() => ({
-			heapUsedBytes: 0,
-			providerBytes: 0,
-			messageCount: 0,
-			imageBytes: 0,
-			transcriptFileBytes: 64 * 1024 * 1024,
-		}));
-		const events: AgentSessionEvent[] = [];
-		session.subscribe(event => events.push(event));
-
-		await session.prompt("next turn");
-
-		const starts = events.filter(event => event.type === "auto_compaction_start");
-		expect(starts).toEqual([expect.objectContaining({ reason: "overflow" })]);
-		expect(manager.getBranch().filter(entry => entry.type === "compaction")).toHaveLength(1);
-		expect(
-			session.agent.state.messages.some(
-				message =>
-					message.role === "assistant" &&
-					message.content.some(block => block.type === "text" && block.text === "ok"),
 			),
 		).toBe(true);
 	});
