@@ -490,7 +490,7 @@ export class ManagedTaskPersistence {
 		session.registerManagedTranscriptRelocationResolver(this.#getArtifacts);
 		return session;
 	}
-	async openStagedSession(attemptId = this.#taskId): Promise<SessionManager> {
+	async openStagedSession(attemptId = this.#taskId, filesystemScope?: "cwd"): Promise<SessionManager> {
 		const store = this.#artifacts.getManagedStore();
 		if (!store) throw new Error("Managed task persistence authority is unavailable");
 		this.#artifacts.assertManagedBinding();
@@ -501,6 +501,7 @@ export class ManagedTaskPersistence {
 			store,
 			undefined,
 			attemptId,
+			filesystemScope,
 		);
 		const stagedArtifacts = this.#artifacts.createAttemptStaging(attemptId);
 		session.adoptArtifactManager(stagedArtifacts, this.#artifacts);
@@ -2041,11 +2042,19 @@ export async function runSubprocessOnce(options: ExecutorOptions): Promise<Singl
 				: options.preflightDurable
 					? options.managedPersistence
 						? await awaitAbortable(
-								options.managedPersistence.openStagedSession(options.autoroutingAttemptId ?? id),
+								options.managedPersistence.openStagedSession(
+									options.autoroutingAttemptId ?? id,
+									options.parentFilesystemRoot ? "cwd" : undefined,
+								),
 							)
 						: sessionFile
 							? await awaitAbortable(
-									SessionManager.openStaged(sessionFile, undefined, options.autoroutingAttemptId ?? id),
+									SessionManager.openStaged(
+										sessionFile,
+										undefined,
+										options.autoroutingAttemptId ?? id,
+										options.parentFilesystemRoot ? "cwd" : undefined,
+									),
 								)
 							: SessionManager.inMemory(worktree ?? cwd)
 					: options.managedPersistence
@@ -2080,8 +2089,8 @@ export async function runSubprocessOnce(options: ExecutorOptions): Promise<Singl
 				if (await directoryEscapesWorkspace(options.parentFilesystemRoot, childCwd)) {
 					throw new Error(`Task worktree escapes the confined session root (${options.parentFilesystemRoot}).`);
 				}
-				// Managed and explicit opens already carry the scope; only an unpublished
-				// in-memory or staged manager still needs it, and confineToCwd() rejects a
+				// Managed, explicit, and staged opens already carry the scope; only an
+				// in-memory manager still needs it, and confineToCwd() rejects a
 				// published unconfined transcript.
 				if (!sessionManager.isFilesystemConfined()) sessionManager.confineToCwd();
 			}

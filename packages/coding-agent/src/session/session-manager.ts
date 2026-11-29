@@ -23352,11 +23352,16 @@ export class SessionManager {
 	 * @param path Path to session file
 	 * @param sessionDir Optional session directory for /new or /branch. If omitted, derives from file's parent.
 	 */
-	/** Open an unpublished candidate transcript below the reserved staging directory. */
+	/**
+	 * Open an unpublished candidate transcript below the reserved staging directory.
+	 * `filesystemScope` is set before the staged header is written; confinement
+	 * cannot be added once the candidate transcript exists.
+	 */
 	static async openStaged(
 		finalSessionFile: string,
 		storage: SessionStorage = new FileSessionStorage(),
 		attemptId: string = crypto.randomUUID(),
+		filesystemScope?: FilesystemScope,
 	): Promise<SessionManager> {
 		assertSafeStagedAttemptId(attemptId);
 
@@ -23378,6 +23383,8 @@ export class SessionManager {
 			"exempt",
 			storage,
 			finalDestination,
+			false,
+			filesystemScope,
 		);
 		manager.#stagedPublication = {
 			finalSessionFile: finalPath,
@@ -23413,6 +23420,7 @@ export class SessionManager {
 		store: ManagedSessionDescendantStore,
 		storage: SessionStorage = new FileSessionStorage(),
 		attemptId: string = crypto.randomUUID(),
+		filesystemScope?: FilesystemScope,
 	): Promise<SessionManager> {
 		assertSafeStagedAttemptId(attemptId);
 
@@ -23437,6 +23445,8 @@ export class SessionManager {
 			"exempt",
 			storage,
 			stagedDestination,
+			false,
+			filesystemScope,
 		);
 		manager.#stagedPublication = {
 			finalSessionFile: finalPath,
@@ -23474,8 +23484,16 @@ export class SessionManager {
 		store: ManagedSessionDescendantStore,
 		storage: SessionStorage = new FileSessionStorage(),
 		attemptId: string = crypto.randomUUID(),
+		filesystemScope?: FilesystemScope,
 	): Promise<SessionManager> {
-		return SessionManager.stagedNestedManaged(finalSessionFile, destination, store, storage, attemptId);
+		return SessionManager.stagedNestedManaged(
+			finalSessionFile,
+			destination,
+			store,
+			storage,
+			attemptId,
+			filesystemScope,
+		);
 	}
 
 	async commitStaged(options?: { deferArtifactFinalize?: boolean }): Promise<void> {
