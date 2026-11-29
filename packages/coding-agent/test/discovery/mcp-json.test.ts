@@ -826,6 +826,7 @@ describe("findExactMCPConfigPathSymlink", () => {
 
 	afterEach(async () => {
 		await fs.rm(tempDir, { recursive: true, force: true });
+		vi.restoreAllMocks();
 	});
 
 	test("returns undefined for a path with no linked component", async () => {
@@ -835,17 +836,14 @@ describe("findExactMCPConfigPathSymlink", () => {
 		expect(await findExactMCPConfigPathSymlink(configPath)).toBeUndefined();
 	});
 
-	exactConfigDirectoryTest("names the linked parent directory and the resolved config path", async () => {
+	exactConfigDirectoryTest("names the linked parent directory", async () => {
 		const targetDirectory = path.join(tempDir, "target");
 		const linkedDirectory = path.join(tempDir, "linked");
 		await fs.mkdir(targetDirectory);
 		await fs.writeFile(path.join(targetDirectory, "exact.json"), exactConfigText("target"));
 		await fs.symlink(targetDirectory, linkedDirectory, process.platform === "win32" ? "junction" : "dir");
 
-		expect(await findExactMCPConfigPathSymlink(path.join(linkedDirectory, "exact.json"))).toEqual({
-			link: linkedDirectory,
-			resolvedPath: path.join(targetDirectory, "exact.json"),
-		});
+		expect(await findExactMCPConfigPathSymlink(path.join(linkedDirectory, "exact.json"))).toBe(linkedDirectory);
 	});
 
 	exactConfigFileTest("names a linked config file itself", async () => {
@@ -854,19 +852,30 @@ describe("findExactMCPConfigPathSymlink", () => {
 		await fs.writeFile(targetPath, exactConfigText("target"));
 		await fs.symlink(targetPath, linkPath, "file");
 
-		expect(await findExactMCPConfigPathSymlink(linkPath)).toEqual({ link: linkPath, resolvedPath: targetPath });
+		expect(await findExactMCPConfigPathSymlink(linkPath)).toBe(linkPath);
 	});
 
-	exactConfigDirectoryTest("still names the link when the config file is missing", async () => {
+	exactConfigDirectoryTest("never follows the link it reports", async () => {
 		const targetDirectory = path.join(tempDir, "target");
 		const linkedDirectory = path.join(tempDir, "linked");
 		await fs.mkdir(targetDirectory);
+		await fs.writeFile(path.join(targetDirectory, "exact.json"), exactConfigText("target"));
 		await fs.symlink(targetDirectory, linkedDirectory, process.platform === "win32" ? "junction" : "dir");
+		const lstat = vi.spyOn(fs, "lstat");
+		const followers = [
+			vi.spyOn(fs, "realpath"),
+			vi.spyOn(fs, "stat"),
+			vi.spyOn(fs, "readlink"),
+			vi.spyOn(fs, "open"),
+		];
 
-		expect(await findExactMCPConfigPathSymlink(path.join(linkedDirectory, "missing.json"))).toEqual({
-			link: linkedDirectory,
-			resolvedPath: undefined,
-		});
+		expect(await findExactMCPConfigPathSymlink(path.join(linkedDirectory, "exact.json"))).toBe(linkedDirectory);
+
+		for (const follower of followers) expect(follower).not.toHaveBeenCalled();
+		// The walk stops at the link: nothing at or below it is inspected.
+		const inspected = lstat.mock.calls.map(call => String(call[0]));
+		expect(inspected.at(-1)).toBe(linkedDirectory);
+		expect(inspected.some(inspectedPath => inspectedPath.startsWith(`${linkedDirectory}${path.sep}`))).toBe(false);
 	});
 
 	test("returns undefined when a component does not exist", async () => {
@@ -875,23 +884,17 @@ describe("findExactMCPConfigPathSymlink", () => {
 });
 
 describe("formatExactMCPConfigSymlinkWarning", () => {
-	test("names the link and the resolved path", () => {
-		expect(formatExactMCPConfigSymlinkWarning({ link: "/tmp", resolvedPath: "/private/tmp/gjc/mcp.json" })).toBe(
-			"--mcp-config path goes through a symbolic link (/tmp), which exact-file MCP config rejects; use the resolved path /private/tmp/gjc/mcp.json",
-		);
-		expect(formatExactMCPConfigSymlinkWarning({ link: "/tmp", resolvedPath: undefined })).toBe(
-			"--mcp-config path goes through a symbolic link (/tmp), which exact-file MCP config rejects; use the resolved path",
+	test("names the link without a resolved target", () => {
+		expect(formatExactMCPConfigSymlinkWarning("/tmp")).toBe(
+			"--mcp-config path goes through a symbolic link (/tmp), which exact-file MCP config rejects; pass the path with links resolved (for example from `realpath`)",
 		);
 	});
 
-	test("strips terminal controls from filesystem-derived paths", () => {
-		const warning = formatExactMCPConfigSymlinkWarning({
-			link: "/tmp/evil\u001b]0;owned\u0007link",
-			resolvedPath: "/private/tmp/\u001b[2Jreal\nnext/‮mcp.json",
-		});
+	test("strips terminal controls from the filesystem-derived link path", () => {
+		const warning = formatExactMCPConfigSymlinkWarning("/tmp/evil\u001b]0;owned\u0007link\u001b[2J\nnext/\u202ename");
 
-		expect(warning).not.toMatch(/[\u0000-\u001f\u007f-\u009f‪-‮⁦-⁩]/u);
+		expect(warning).not.toMatch(/[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/u);
 		expect(warning).toContain("/tmp/evil");
-		expect(warning).toContain("mcp.json");
+		expect(warning).toContain("name)");
 	});
 });

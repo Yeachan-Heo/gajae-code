@@ -295,12 +295,12 @@ function exactMCPConfigDirectoryIdentity(stat: fs.BigIntStats): ExactMCPConfigId
  * First symbolic-link (or junction) component of an exact-file MCP config path.
  * The exact-file reader rejects such paths with a deliberately generic warning;
  * this is only for the CLI to tell the operator which component to resolve
- * (macOS `/tmp` and `$TMPDIR` are links). A missing component or failed `lstat`
- * returns undefined and is left to the reader.
+ * (macOS `/tmp` and `$TMPDIR` are links). Like the reader it only `lstat`s and
+ * stops at the link: it never follows it (no `realpath`, `stat` or `readlink`),
+ * since on Windows a link can target a remote UNC share. A missing component or
+ * failed `lstat` returns undefined and is left to the reader.
  */
-export async function findExactMCPConfigPathSymlink(
-	filePath: string,
-): Promise<{ link: string; resolvedPath: string | undefined } | undefined> {
+export async function findExactMCPConfigPathSymlink(filePath: string): Promise<string | undefined> {
 	if (!path.isAbsolute(filePath)) return undefined;
 	const root = path.parse(filePath).root;
 	const components = filePath
@@ -316,27 +316,18 @@ export async function findExactMCPConfigPathSymlink(
 		} catch {
 			return undefined;
 		}
-		if (stat.isSymbolicLink()) {
-			const resolvedPath = await fsPromises.realpath(filePath).catch(() => undefined);
-			return { link: componentPath, resolvedPath };
-		}
+		if (stat.isSymbolicLink()) return componentPath;
 	}
 	return undefined;
 }
 
 /**
- * One-line CLI warning for {@link findExactMCPConfigPathSymlink}. Both paths come
- * from the filesystem (link names and targets), so terminal controls are stripped
- * before they reach stderr.
+ * One-line CLI warning for {@link findExactMCPConfigPathSymlink}. The link path
+ * comes from the filesystem, so terminal controls are stripped before it reaches
+ * stderr. The link's target is deliberately not resolved or shown.
  */
-export function formatExactMCPConfigSymlinkWarning(symlink: {
-	link: string;
-	resolvedPath: string | undefined;
-}): string {
-	const fix = symlink.resolvedPath
-		? `use the resolved path ${sanitizeDisplayLine(symlink.resolvedPath)}`
-		: "use the resolved path";
-	return `--mcp-config path goes through a symbolic link (${sanitizeDisplayLine(symlink.link)}), which exact-file MCP config rejects; ${fix}`;
+export function formatExactMCPConfigSymlinkWarning(link: string): string {
+	return `--mcp-config path goes through a symbolic link (${sanitizeDisplayLine(link)}), which exact-file MCP config rejects; pass the path with links resolved (for example from \`realpath\`)`;
 }
 
 async function exactMCPConfigPathState(filePath: string): Promise<ExactMCPConfigPathState | null> {
