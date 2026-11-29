@@ -1661,6 +1661,11 @@ export async function createSessionManager(
 				? SessionManager.explicitDestination(parsed.sessionDir)
 				: SessionManager.explicitDestination(path.dirname(sessionArg));
 			return await openAfterHandover(held, async () => {
+				// Read-only header check first: opening hydrates and may sanitize and persist
+				// the transcript, which a rejected opposite-scope resume must never do.
+				const headerScope = SessionManager.inspectTranscriptScope(sessionArg);
+				if (headerScope && headerScope.confined !== (parsed.confine === true))
+					throw new SessionNotFoundError(sessionArg);
 				const opened = await SessionManager.open(
 					sessionArg,
 					destination,
@@ -1713,7 +1718,7 @@ export async function createSessionManager(
 					{ confined: parsed.confine === true },
 				);
 			}
-			return await SessionManager.open(
+			const opened = await SessionManager.open(
 				match.session.path,
 				sessionDestination(),
 				undefined,
@@ -1722,6 +1727,11 @@ export async function createSessionManager(
 				ownership,
 				parsed.confine === true ? "resume" : "none",
 			);
+			if (opened.isFilesystemConfined() !== (parsed.confine === true)) {
+				await opened.close();
+				throw new SessionNotFoundError(sessionArg);
+			}
+			return opened;
 		});
 	}
 	// Enforce ends `continueRecent`'s search at a held session it would continue (design §1 row 4):
@@ -2822,6 +2832,19 @@ export async function runRootCommand(
 			await postmortem.cleanup();
 			return;
 		}
+	}
+	// Every route (fresh, continue, resume by id or path, picker, fork) must hand the
+	// tools a manager whose persisted scope matches this launch; a mismatch never starts.
+	if (sessionManager && sessionManager.isFilesystemConfined() !== (parsedArgs.confine === true)) {
+		await sessionManager.close().catch(() => undefined);
+		process.stderr.write(
+			`${parsedArgs.confine === true ? "The opened session is not confined; --confine cannot use it." : "The opened session is confined; resume it with --confine."}\n`,
+		);
+		if (!deps.suppressProcessExit) process.exitCode = 1;
+		authStorage.close();
+		stopThemeWatcher();
+		await postmortem.cleanup();
+		return;
 	}
 
 	// Restore the resumed session's working directory so the HUD branch, the

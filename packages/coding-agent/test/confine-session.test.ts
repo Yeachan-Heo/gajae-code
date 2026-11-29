@@ -1,8 +1,12 @@
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, vi } from "bun:test";
 import * as fsSync from "node:fs";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { parseArgs } from "../src/cli/args";
+import type { Settings } from "../src/config/settings";
+import type { SettingPath } from "../src/config/settings-schema";
+import { createSessionManager, SessionNotFoundError } from "../src/main";
 import { sessionMatchesConfinement } from "../src/session/session-confinement";
 import { SessionManager, SessionManagerTestHooks } from "../src/session/session-manager";
 
@@ -90,6 +94,80 @@ describe("--confine session selection", () => {
 			expect(resumed.getSessionId()).toBe(sessionId);
 			await resumed.close();
 		} finally {
+			await fs.rm(dir, { recursive: true, force: true });
+		}
+	});
+	for (const mode of ["enabled", "auto"] as const) {
+		it(`keeps confinement across bounded and sidecar reopens by id with session memory ${mode}`, async () => {
+			const dir = await fs.mkdtemp(path.join(os.tmpdir(), `confine-resume-${mode}-`));
+			const created = SessionManager.create(
+				dir,
+				SessionManager.explicitDestination(dir),
+				undefined,
+				undefined,
+				true,
+			);
+			created.appendMessage({ role: "user", content: "x".repeat(64 * 1024), timestamp: 1 });
+			await created.ensureOnDisk();
+			await created.flush();
+			const sessionPath = created.getSessionFile();
+			const sessionId = created.getSessionId();
+			await created.close();
+			if (!sessionPath || !sessionId) throw new Error("confined session was not persisted");
+			// Make this transcript eligible for auto's bounded path, as a large one would be.
+			if (mode === "auto") SessionManagerTestHooks.autoModeMinTranscriptBytesOverride = 1024;
+			try {
+				// The first open builds the bounded state; the second reopens from it.
+				for (let attempt = 0; attempt < 2; attempt++) {
+					const resumed = await SessionManager.open(
+						sessionPath,
+						SessionManager.explicitDestination(dir),
+						undefined,
+						"copy-retain",
+						mode,
+						undefined,
+						"resume",
+					);
+					try {
+						expect(resumed.getSessionId()).toBe(sessionId);
+						expect(resumed.isFilesystemConfined()).toBe(true);
+					} finally {
+						await resumed.close();
+					}
+				}
+			} finally {
+				SessionManagerTestHooks.autoModeMinTranscriptBytesOverride = undefined;
+				await fs.rm(dir, { recursive: true, force: true });
+			}
+		});
+	}
+	it("rejects an opposite-scope direct-path resume before opening or rewriting the transcript", async () => {
+		const dir = await fs.mkdtemp(path.join(os.tmpdir(), "confine-path-mismatch-"));
+		const ordinary = path.join(dir, "ordinary.jsonl");
+		const confined = path.join(dir, "confined.jsonl");
+		writeTranscript(ordinary, "ordinary-session", dir, false);
+		writeTranscript(confined, "confined-session", dir, true);
+		const before = { ordinary: await fs.readFile(ordinary), confined: await fs.readFile(confined) };
+		const settings = {
+			get: (key: SettingPath) => (key === "sessionMemory.mode" ? "off" : "copy-retain"),
+			getGlobal: (key: SettingPath) => (key === "session.ownership.mode" ? "off" : undefined),
+			getAgentDir: () => path.join(dir, "agent"),
+		} as unknown as Settings;
+		const open = vi.spyOn(SessionManager, "open");
+		try {
+			for (const args of [
+				["--confine", "--resume", ordinary],
+				["--resume", confined],
+			]) {
+				await expect(createSessionManager(parseArgs(args), dir, settings)).rejects.toBeInstanceOf(
+					SessionNotFoundError,
+				);
+			}
+			expect(open).not.toHaveBeenCalled();
+			expect(await fs.readFile(ordinary)).toEqual(before.ordinary);
+			expect(await fs.readFile(confined)).toEqual(before.confined);
+		} finally {
+			open.mockRestore();
 			await fs.rm(dir, { recursive: true, force: true });
 		}
 	});
