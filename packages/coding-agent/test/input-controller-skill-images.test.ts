@@ -117,6 +117,9 @@ function createContext(opts: {
 		hasActiveBtw: () => opts.activeBtw ?? false,
 		handleBtwFollowUp: vi.fn(async () => "accepted" as const),
 		handleBtwCommand: vi.fn(async () => {}),
+		handleContextClearCommand: vi.fn(async () => {}),
+		flushPendingBashComponents: vi.fn(),
+		handleClearCommand: vi.fn(async () => true),
 		queueCompactionMessage: vi.fn(),
 		lastSigintTime: 0,
 		clearEditor: vi.fn(() => {
@@ -1615,5 +1618,88 @@ describe("InputController skill command images", () => {
 		await pending;
 
 		expect(stub.prompts).toHaveLength(0);
+	});
+
+	it("runs /clear while an input extension call is still pending instead of waiting for it", async () => {
+		const release = Promise.withResolvers<void>();
+		const seen: string[] = [];
+		const extensionRunner = {
+			hasHandlers: (event: string) => event === "input",
+			getShortcuts: () => [],
+			emitInput: vi.fn(async (text: string) => {
+				seen.push(text);
+				if (text === "answer in flight") await release.promise;
+				return {};
+			}),
+		};
+		const stub = createContext({ skillCommands, pendingImages: [], realEditor: true, extensionRunner });
+		const controller = new InputController(stub.ctx);
+		const composer = { ownsComposer: false, editor: stub.ctx.editor };
+		const inFlight = controller.submitText("answer in flight", composer);
+		await Bun.sleep(0);
+		// Must settle while the first call is still pending; a queued /clear would hang here.
+		await Promise.race([
+			controller.submitText("/clear", composer),
+			Bun.sleep(1000).then(() => {
+				throw new Error("/clear waited for the pending extension call");
+			}),
+		]);
+		release.resolve();
+		await inFlight;
+
+		expect(stub.ctx.handleContextClearCommand).toHaveBeenCalledTimes(1);
+		expect(seen).toEqual(["answer in flight", "/clear"]);
+	});
+
+	it("drops a submission queued behind a pending call once /clear has run, without calling its extension", async () => {
+		const release = Promise.withResolvers<void>();
+		const seen: string[] = [];
+		const extensionRunner = {
+			hasHandlers: (event: string) => event === "input",
+			getShortcuts: () => [],
+			emitInput: vi.fn(async (text: string) => {
+				seen.push(text);
+				if (text === "answer in flight") await release.promise;
+				return {};
+			}),
+		};
+		const stub = createContext({ skillCommands, pendingImages: [], realEditor: true, extensionRunner });
+		const controller = new InputController(stub.ctx);
+		const composer = { ownsComposer: false, editor: stub.ctx.editor };
+		const inFlight = controller.submitText("answer in flight", composer);
+		await Bun.sleep(0);
+		const queued = controller.submitText("queued before the reset", composer);
+		await Bun.sleep(0);
+		await controller.submitText("/clear", composer);
+		release.resolve();
+		await Promise.all([inFlight, queued]);
+
+		expect(seen).toEqual(["answer in flight", "/clear"]);
+	});
+
+	it("keeps ordinary slash commands in the extension queue order", async () => {
+		const release = Promise.withResolvers<void>();
+		const seen: string[] = [];
+		const extensionRunner = {
+			hasHandlers: (event: string) => event === "input",
+			getShortcuts: () => [],
+			emitInput: vi.fn(async (text: string) => {
+				seen.push(text);
+				if (text === "answer in flight") await release.promise;
+				return {};
+			}),
+		};
+		const stub = createContext({ skillCommands, pendingImages: [], realEditor: true, extensionRunner });
+		const controller = new InputController(stub.ctx);
+		const composer = { ownsComposer: false, editor: stub.ctx.editor };
+		const inFlight = controller.submitText("answer in flight", composer);
+		await Bun.sleep(0);
+		const later = controller.submitText("/clearing is not a reset", composer);
+		await Bun.sleep(10);
+		expect(seen).toEqual(["answer in flight"]);
+		release.resolve();
+		await Promise.all([inFlight, later]);
+
+		expect(seen).toEqual(["answer in flight", "/clearing is not a reset"]);
 	});
 });

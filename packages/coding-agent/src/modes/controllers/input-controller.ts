@@ -119,6 +119,9 @@ type InputExtensionResult =
 			effectiveImages: InteractiveModeContext["pendingImages"];
 	  };
 
+/** Built-in commands that end or replace the session. They are the one submission an earlier extension call must not hold up. */
+const RESET_COMMAND_PATTERN = /^\/(?:clear|drop|exit|new|quit)(?:\s|$)/;
+
 export class InputController {
 	readonly actionRegistry: ActionRegistry<void>;
 	readonly #loadPastedImageBatch: typeof loadPastedImageBatch;
@@ -2456,12 +2459,23 @@ export class InputController {
 	/** Tail of the input-extension calls still running, per session, so a session's submissions are preprocessed in order. */
 	#extensionTails = new Map<string, Promise<void>>();
 
+	/** Counts session resets per session id; queued extension work from before a reset is dropped when its turn comes. */
+	#resetEpochs = new Map<string, number>();
+
+	#resetEpochFor(sessionId: string): number {
+		return this.#resetEpochs.get(sessionId) ?? 0;
+	}
+
 	/**
 	 * Enter and Alt+Enter share this queue. Without it a later submission whose extension call
 	 * finishes first would reach the session before an earlier one still waiting on its own.
 	 * Only the extension phase is serialized, and only within one session: a call left running by
 	 * New Session must not hold up the successor, while returning to a session id (A to B to A) must
 	 * still wait behind that session's earlier call. Dispatch is not held, so a long turn never blocks it.
+	 *
+	 * A session reset (`/clear`, `/new`, `/drop`, `/exit`, `/quit`) is the exception. The call it would
+	 * wait behind is the one it exists to discard, so it runs at once, and everything still queued ahead
+	 * of it in that session is dropped before its turn instead of reaching the extension after the reset.
 	 */
 	#applyInputExtensionsInOrder(
 		text: string,
@@ -2469,10 +2483,17 @@ export class InputController {
 		shouldRun: () => boolean = () => true,
 	): Promise<InputExtensionResult | undefined> {
 		const sessionId = this.ctx.sessionManager.getSessionId();
-		const previous = this.#extensionTails.get(sessionId);
+		const isReset = RESET_COMMAND_PATTERN.test(text);
+		if (isReset) this.#resetEpochs.set(sessionId, this.#resetEpochFor(sessionId) + 1);
+		const epoch = this.#resetEpochFor(sessionId);
+		const previous = isReset ? undefined : this.#extensionTails.get(sessionId);
 		// Work queued behind an earlier call re-checks its own validity when its turn comes, because
 		// extension handlers have side effects of their own even when the prompt is discarded after.
-		const execute = () => (shouldRun() ? this.#applyInputExtensions(text, pendingImages) : undefined);
+		// A reset submitted since this call was queued also ends its turn.
+		const execute = () =>
+			shouldRun() && this.#resetEpochFor(sessionId) === epoch
+				? this.#applyInputExtensions(text, pendingImages)
+				: undefined;
 		// With nothing ahead it starts now, not on a later tick, so the call begins in the
 		// session and state it was submitted in.
 		const run = previous ? previous.then(execute) : Promise.resolve(execute());
@@ -2480,10 +2501,13 @@ export class InputController {
 			() => undefined,
 			() => undefined,
 		);
-		this.#extensionTails.set(sessionId, done);
-		void done.then(() => {
-			if (this.#extensionTails.get(sessionId) === done) this.#extensionTails.delete(sessionId);
-		});
+		// A reset does not join the tail: the submissions after it queue behind each other, not behind it.
+		if (!isReset) {
+			this.#extensionTails.set(sessionId, done);
+			void done.then(() => {
+				if (this.#extensionTails.get(sessionId) === done) this.#extensionTails.delete(sessionId);
+			});
+		}
 		return run;
 	}
 
