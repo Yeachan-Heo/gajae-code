@@ -607,7 +607,9 @@ export async function runBashShellGuardian(): Promise<void> {
 	let forwarding = Promise.resolve();
 	const input = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
 	input.on("line", line => {
-		forwarding = forwarding.then(() => forwardRequest(line));
+		// A failed forward would otherwise skip every later line; the protocol cannot
+		// continue past a lost request, so retire the supervisor instead.
+		forwarding = forwarding.then(() => forwardRequest(line)).catch(() => retireSupervisor());
 	});
 	input.once("close", () => void forwarding.then(() => supervisor.stdin.end()));
 	let cleaning: Promise<void> | undefined;
@@ -686,8 +688,13 @@ export async function runBashShellGuardian(): Promise<void> {
 		return pids;
 	};
 	/**
-	 * Release every session an owned process has detached into (`setsid()`), so
-	 * cleanup spares its members. The supervisor's own session stays owned.
+	 * Release the sessions of the run that just completed normally, so cleanup spares
+	 * their members. That is every session an owned process has already detached into
+	 * (`setsid()`), and the session any owned process starts later, keyed by its pid and
+	 * pinned to its incarnation: a child that is still in the shell's session now and
+	 * detaches before the shell closes is released too. Whether a process is spared is
+	 * decided from its session when cleanup runs, so one still in the shell's session
+	 * then is killed. The supervisor's own session is never released.
 	 */
 	const releaseDetachedSessions = async (): Promise<boolean> => {
 		// Cleanup has taken over and closes the session reader; nothing more can be released.
@@ -698,10 +705,15 @@ export async function runBashShellGuardian(): Promise<void> {
 			const { Process } = require("@gajae-code/natives") as NativeProcessBindings;
 			const observe = (pid: number) => Process.observe(pid);
 			for (const owned of ownedProcesses.values()) {
+				if (owned.pid === supervisor.pid) continue;
 				const sessionId = sessionReader.sessionIdOf(owned.pid);
+				// getsid read a bare pid; only trust it while the pid still names this owned incarnation.
+				if (Process.fromPid(owned.pid)?.incarnation !== owned.incarnation) continue;
+				// A live pid cannot also name a session whose leader is gone, so this entry
+				// supersedes any earlier one for the same pid.
+				releasedSessions.set(owned.pid, { id: owned.pid, leaderIncarnation: owned.incarnation });
 				if (sessionId <= 0 || sessionId === supervisor.pid) continue;
 				if (isReleasedSession(sessionId, releasedSessions, observe)) continue;
-				if (Process.fromPid(owned.pid)?.incarnation !== owned.incarnation) continue;
 				const leader = observe(sessionId);
 				releasedSessions.set(sessionId, {
 					id: sessionId,

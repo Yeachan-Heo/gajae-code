@@ -116,11 +116,12 @@ Direct SDK `AgentSession.executeBash()` also captures its minimized-original pub
 - Background work / cancellation
   - Async and auto-background jobs continue after the initial tool return.
   - Cancellation aborts the native run; Escape and `job cancel` kill a PTY, while overlay disposal alone is non-owning for folded work.
-  - Processes a command leaves running when its shell closes (`packages/coding-agent/src/exec/bash-shell-guardian.ts`):
-    - After the command completes normally, every session it detached into with `setsid()` is released and keeps running (for example `git gc --auto` with `gc.autoDetach`). `IsolatedShell` sends a `release` record; the guardian resolves the sessions and the supervisor honors them (`packages/coding-agent/src/exec/bash-shell-release.ts`).
-    - Background jobs that stay in the shell's session (`cmd &`, `nohup cmd &`) are killed.
+  - Processes a non-PTY command leaves running when its shell closes, on POSIX hosts where `createShell()` runs it in an `IsolatedShell` (`packages/coding-agent/src/exec/bash-shell-guardian.ts`). PTY mode (`PtySession`) and Windows do not have this release step.
+    - After a command completes normally, `IsolatedShell` sends a `release` record. The guardian releases every session the shell's processes have detached into with `setsid()`, and the session any of them starts later under its own pid. The supervisor honors the same set (`packages/coding-agent/src/exec/bash-shell-release.ts`). Members of a released session keep running (for example `git gc --auto` with `gc.autoDetach`).
+    - Cleanup checks each process's session when the shell closes. A process still in the shell's session then is killed, including background jobs (`cmd &`, `nohup cmd &`) and a child that would only call `setsid()` later.
+    - On a persistent shell the release covers every process the shell owns at that moment, not just the command that completed: a background job from an earlier command that detaches later is released at the next normal completion.
     - A cancelled, timed-out, or signal-killed command releases nothing, so everything it started is killed, including detached sessions. On macOS the published shared SDK broker is the one exception.
-    - A process that a released process later moves into yet another new session is not released.
+    - A process that a released process starts after the release and that moves into yet another new session is not released.
 
 ## Limits & Caps
 - Default timeout: `300s` (`TOOL_TIMEOUTS.bash.default` in `packages/coding-agent/src/tools/tool-timeouts.ts`).

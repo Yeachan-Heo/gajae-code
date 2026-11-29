@@ -1646,6 +1646,16 @@ describe("executeBash", () => {
 			"    os._exit(0)",
 			"os.wait()",
 		].join("\n");
+		const LATE_DETACH_SCRIPT = [
+			"import os, sys, time",
+			"if os.fork() == 0:",
+			"    time.sleep(0.3)",
+			"    os.setsid()",
+			"    open(sys.argv[1] + '.tmp', 'w').write(str(os.getpid()))",
+			"    os.rename(sys.argv[1] + '.tmp', sys.argv[1])",
+			"    time.sleep(30)",
+			"    os._exit(0)",
+		].join("\n");
 		const daemonized: number[] = [];
 
 		const daemonizeCommand = (pidFile: string): string => {
@@ -1726,6 +1736,30 @@ describe("executeBash", () => {
 				// The runtime dying makes the supervisor reap everything it adopted.
 				const killed = await shell.run({ command: "kill -KILL $$", cwd: tempDir, timeoutMs: 10_000 });
 				expect(killed.signal).toBe("SIGKILL");
+				await shell.close();
+				await Bun.sleep(300);
+				expect(isAlive(daemon)).toBe(true);
+			} finally {
+				await shell.close();
+			}
+		}, 20_000);
+
+		it("keeps a descendant that detaches after its command completed, before the shell closes", async () => {
+			if (process.platform === "win32") return;
+			const pidFile = path.join(tempDir, "late-detach-daemon.pid");
+			// The command returns at once; its child is still in the shell's session when the
+			// run completes and only calls setsid() afterwards.
+			const script = path.join(tempDir, "late-detach.py");
+			fs.writeFileSync(script, LATE_DETACH_SCRIPT);
+			const shell = new IsolatedShell();
+			try {
+				const command = `python3 ${JSON.stringify(script)} ${JSON.stringify(pidFile)}`;
+				expect(await shell.run({ command, cwd: tempDir, timeoutMs: 10_000 })).toMatchObject({
+					exitCode: 0,
+					cancelled: false,
+				});
+				for (let attempt = 0; attempt < 150 && !fs.existsSync(pidFile); attempt++) await Bun.sleep(20);
+				const daemon = readDaemonPid(pidFile);
 				await shell.close();
 				await Bun.sleep(300);
 				expect(isAlive(daemon)).toBe(true);
