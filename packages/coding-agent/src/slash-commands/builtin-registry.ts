@@ -2765,6 +2765,22 @@ export async function executeLocalHeadlessBuiltinSlashCommand(
 	if (parsed.args.length > 0 && !command.allowArgs) return false;
 	return (await command.handle(parsed, runtime)) ?? { consumed: true };
 }
+/** Names of the built-ins that end or replace the session. Aliases resolve to the same spec, so `quit` is covered through `exit`. */
+const SESSION_RESET_COMMAND_NAMES: ReadonlySet<string> = new Set(["clear", "new", "drop", "exit"]);
+
+/**
+ * Whether the interactive TUI would dispatch this input as a session reset. It follows the same
+ * path as {@link executeBuiltinSlashCommand}: the parser's separators, alias lookup and the argument
+ * policy, so `/clear note` (arguments rejected, sent as a prompt) is not a reset while `/clear:` is.
+ */
+export function isSessionResetSlashCommand(text: string): boolean {
+	const parsed = parseSlashCommand(text);
+	if (!parsed) return false;
+	const command = BUILTIN_SLASH_COMMAND_LOOKUP.get(parsed.name);
+	if (!command || !SESSION_RESET_COMMAND_NAMES.has(command.name)) return false;
+	return parsed.args.length === 0 || command.allowArgs === true;
+}
+
 /** Look up a unified spec by name or alias. Used by the ACP dispatcher. */
 export function lookupBuiltinSlashCommand(name: string): SlashCommandSpec | undefined {
 	return BUILTIN_SLASH_COMMAND_LOOKUP.get(name);

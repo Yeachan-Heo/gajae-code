@@ -1702,4 +1702,132 @@ describe("InputController skill command images", () => {
 
 		expect(seen).toEqual(["answer in flight", "/clearing is not a reset"]);
 	});
+
+	function pendingCallRunner(seen: string[], release: PromiseWithResolvers<void>) {
+		return {
+			hasHandlers: (event: string) => event === "input",
+			getShortcuts: () => [],
+			emitInput: vi.fn(async (text: string) => {
+				seen.push(text);
+				if (text === "answer in flight") await release.promise;
+				return {};
+			}),
+		};
+	}
+
+	it("does not deliver a call that was already running when /clear completed", async () => {
+		const release = Promise.withResolvers<void>();
+		const seen: string[] = [];
+		const stub = createContext({
+			skillCommands,
+			pendingImages: [],
+			streaming: true,
+			realEditor: true,
+			extensionRunner: pendingCallRunner(seen, release),
+		});
+		const controller = new InputController(stub.ctx);
+		const composer = { ownsComposer: false, editor: stub.ctx.editor };
+		const inFlight = controller.submitText("answer in flight", composer);
+		await Bun.sleep(0);
+		await controller.submitText("/clear", composer);
+		release.resolve();
+		await inFlight;
+
+		expect(seen).toEqual(["answer in flight", "/clear"]);
+		expect(stub.prompts).toHaveLength(0);
+	});
+
+	it("delivers the same in-flight call when no reset happened", async () => {
+		const release = Promise.withResolvers<void>();
+		const seen: string[] = [];
+		const stub = createContext({
+			skillCommands,
+			pendingImages: [],
+			streaming: true,
+			realEditor: true,
+			extensionRunner: pendingCallRunner(seen, release),
+		});
+		const controller = new InputController(stub.ctx);
+		const composer = { ownsComposer: false, editor: stub.ctx.editor };
+		const inFlight = controller.submitText("answer in flight", composer);
+		await Bun.sleep(0);
+		release.resolve();
+		await inFlight;
+
+		expect(stub.prompts.map(prompt => prompt.text)).toEqual(["answer in flight"]);
+	});
+
+	it("treats a colon-separated /clear as a reset", async () => {
+		const release = Promise.withResolvers<void>();
+		const seen: string[] = [];
+		const stub = createContext({
+			skillCommands,
+			pendingImages: [],
+			realEditor: true,
+			extensionRunner: pendingCallRunner(seen, release),
+		});
+		const controller = new InputController(stub.ctx);
+		const composer = { ownsComposer: false, editor: stub.ctx.editor };
+		const inFlight = controller.submitText("answer in flight", composer);
+		await Bun.sleep(0);
+		await Promise.race([
+			controller.submitText("/clear:", composer),
+			Bun.sleep(1000).then(() => {
+				throw new Error("/clear: waited for the pending extension call");
+			}),
+		]);
+		release.resolve();
+		await inFlight;
+
+		expect(stub.ctx.handleContextClearCommand).toHaveBeenCalledTimes(1);
+	});
+
+	it("keeps queued work when /clear carries arguments the built-in rejects", async () => {
+		const release = Promise.withResolvers<void>();
+		const seen: string[] = [];
+		const stub = createContext({
+			skillCommands,
+			pendingImages: [],
+			realEditor: true,
+			extensionRunner: pendingCallRunner(seen, release),
+		});
+		const controller = new InputController(stub.ctx);
+		const composer = { ownsComposer: false, editor: stub.ctx.editor };
+		const inFlight = controller.submitText("answer in flight", composer);
+		await Bun.sleep(0);
+		const queued = controller.submitText("queued before the note", composer);
+		const withArgs = controller.submitText("/clear note", composer);
+		await Bun.sleep(10);
+		expect(seen).toEqual(["answer in flight"]);
+		release.resolve();
+		await Promise.all([inFlight, queued, withArgs]);
+
+		expect(seen).toEqual(["answer in flight", "queued before the note", "/clear note"]);
+		expect(stub.ctx.handleContextClearCommand).not.toHaveBeenCalled();
+	});
+
+	it("keeps queued work when a bare /clear is only a queued follow-up", async () => {
+		const release = Promise.withResolvers<void>();
+		const seen: string[] = [];
+		const stub = createContext({
+			skillCommands,
+			pendingImages: [],
+			streaming: true,
+			realEditor: true,
+			extensionRunner: pendingCallRunner(seen, release),
+		});
+		const controller = new InputController(stub.ctx);
+		const composer = { ownsComposer: false, editor: stub.ctx.editor };
+		const inFlight = controller.submitText("answer in flight", composer);
+		await Bun.sleep(0);
+		const queued = controller.submitText("queued before the follow-up", composer);
+		stub.ctx.editor.setText("/clear");
+		const followUp = controller.handleFollowUp();
+		await Bun.sleep(10);
+		release.resolve();
+		await Promise.all([inFlight, queued, followUp]);
+
+		expect(seen.slice(0, 2)).toEqual(["answer in flight", "queued before the follow-up"]);
+		expect(stub.ctx.handleContextClearCommand).not.toHaveBeenCalled();
+	});
 });

@@ -23,7 +23,7 @@ import type { AgentSession, AgentSessionEvent, QueuedMessageEditEntry } from "..
 import { SKILL_PROMPT_MESSAGE_TYPE, type SkillPromptDetails } from "../../session/messages";
 import { operatorErrorMessage } from "../../session/operator-error-message";
 import { getUserMessageViewportAnchorIds } from "../../session/session-manager";
-import { executeBuiltinSlashCommand } from "../../slash-commands/builtin-registry";
+import { executeBuiltinSlashCommand, isSessionResetSlashCommand } from "../../slash-commands/builtin-registry";
 import {
 	copyToClipboard,
 	pasteFromClipboard,
@@ -118,9 +118,6 @@ type InputExtensionResult =
 			inputImages: InteractiveModeContext["pendingImages"] | undefined;
 			effectiveImages: InteractiveModeContext["pendingImages"];
 	  };
-
-/** Built-in commands that end or replace the session. They are the one submission an earlier extension call must not hold up. */
-const RESET_COMMAND_PATTERN = /^\/(?:clear|drop|exit|new|quit)(?:\s|$)/;
 
 export class InputController {
 	readonly actionRegistry: ActionRegistry<void>;
@@ -1180,14 +1177,23 @@ export class InputController {
 		}
 		const submittedSessionId = this.ctx.sessionManager.getSessionId();
 		const submittedLeafId = this.#currentLeafId();
-		const extensionResult = await this.#applyInputExtensionsInOrder(
+		const ordered = this.#applyInputExtensionsInOrder(
 			text,
 			pendingImages,
 			() => this.ctx.sessionManager.getSessionId() === submittedSessionId,
+			!this.#isLocalCommandInput(text, submittedBashMode) && isSessionResetSlashCommand(text),
 		);
+		const extensionResult = await ordered.run;
 		// New Session reuses this AgentSession and does not cancel a pending extension call. A
-		// submission made in the old session must not be delivered into its successor.
-		if (!extensionResult || this.ctx.sessionManager.getSessionId() !== submittedSessionId) return;
+		// submission made in the old session must not be delivered into its successor, and one that
+		// a reset in this session overtook while its extension ran belongs to the context it cleared.
+		if (
+			!extensionResult ||
+			this.ctx.sessionManager.getSessionId() !== submittedSessionId ||
+			ordered.supersededByReset()
+		) {
+			return;
+		}
 		if (!this.#leafStillOnBranch(submittedLeafId)) {
 			this.#refuseAfterBranchChange(text, pendingImages, composer);
 			return;
@@ -1997,18 +2003,21 @@ export class InputController {
 		this.#followUpClaims.set(submittedSessionId, claim);
 		const interruptsBefore = this.#interruptCountFor(submittedSessionId);
 		let extensionResult: InputExtensionResult | undefined;
+		let supersededByReset = () => false;
 		try {
 			// A retry queued behind a cancelled call must not reach the extensions either.
-			extensionResult = await this.#applyInputExtensionsInOrder(
+			const ordered = this.#applyInputExtensionsInOrder(
 				draft,
 				pendingImages,
 				() => !claim.cancelled && this.ctx.sessionManager.getSessionId() === submittedSessionId,
 			);
+			supersededByReset = ordered.supersededByReset;
+			extensionResult = await ordered.run;
 		} finally {
 			if (this.#followUpClaims.get(submittedSessionId) === claim) this.#followUpClaims.delete(submittedSessionId);
 		}
 		// The extension pass never ran: the claim was cancelled or the session changed while queued.
-		if (!extensionResult) return;
+		if (!extensionResult || supersededByReset()) return;
 		// The session changed during the wait. Sending now would deliver this session's text and
 		// images into its successor, and the composer already belongs to the new session.
 		if (this.ctx.sessionManager.getSessionId() !== submittedSessionId) return;
@@ -2473,17 +2482,19 @@ export class InputController {
 	 * New Session must not hold up the successor, while returning to a session id (A to B to A) must
 	 * still wait behind that session's earlier call. Dispatch is not held, so a long turn never blocks it.
 	 *
-	 * A session reset (`/clear`, `/new`, `/drop`, `/exit`, `/quit`) is the exception. The call it would
-	 * wait behind is the one it exists to discard, so it runs at once, and everything still queued ahead
-	 * of it in that session is dropped before its turn instead of reaching the extension after the reset.
+	 * A session reset is the exception. The call it would wait behind is the one it exists to discard,
+	 * so it runs at once, and everything submitted before it in that session, queued or already running,
+	 * is dropped instead of reaching the extension or the model after the reset. `isReset` is true only
+	 * for input the caller will dispatch as a reset: the same input on a path that never dispatches it
+	 * (`/clear note`, which the built-in rejects, or the queued follow-up shortcut) queues like any other.
 	 */
 	#applyInputExtensionsInOrder(
 		text: string,
 		pendingImages: InteractiveModeContext["pendingImages"],
 		shouldRun: () => boolean = () => true,
-	): Promise<InputExtensionResult | undefined> {
+		isReset = false,
+	): { run: Promise<InputExtensionResult | undefined>; supersededByReset: () => boolean } {
 		const sessionId = this.ctx.sessionManager.getSessionId();
-		const isReset = RESET_COMMAND_PATTERN.test(text);
 		if (isReset) this.#resetEpochs.set(sessionId, this.#resetEpochFor(sessionId) + 1);
 		const epoch = this.#resetEpochFor(sessionId);
 		const previous = isReset ? undefined : this.#extensionTails.get(sessionId);
@@ -2508,7 +2519,9 @@ export class InputController {
 				if (this.#extensionTails.get(sessionId) === done) this.#extensionTails.delete(sessionId);
 			});
 		}
-		return run;
+		// An extension that was already running when a reset arrived resolves afterwards. Its prompt
+		// belongs to the context the reset cleared, so the caller drops it once `run` settles.
+		return { run, supersededByReset: () => this.#resetEpochFor(sessionId) !== epoch };
 	}
 
 	/**
