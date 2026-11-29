@@ -3534,11 +3534,6 @@ export class AgentSession {
 	/** Resolution-time switches that occur before a consumer can subscribe. */
 	#pendingFallbackSwitches: Extract<AgentSessionEvent, { type: "model_fallback_switched" }>[] = [];
 
-	/** Transcript file size immediately after a transcriptFile emergency compaction.
-	 *  Used to prevent re-triggering compaction on every prompt when the file cannot
-	 *  shrink further; allows 50% growth margin before re-triggering. */
-	#transcriptFileSizeAfterLastCompaction: number | undefined;
-
 	#rebuildEventListenerSnapshot(): void {
 		this.#eventListenerSnapshot = Object.freeze([...this.#eventListeners]);
 		__agentSessionPerfCounters.listenerSnapshotRebuilds += 1;
@@ -5476,11 +5471,6 @@ export class AgentSession {
 			this.#sessionTransitionGeneration += 1;
 			this.#discoveredToolActivationChain = Promise.resolve();
 			if (this.#sessionTransitionKind !== "mcp-control") this.#btwGeneration += 1;
-			// Reset transcript size baseline when the active transcript changes (new-session, switch-session, etc)
-			// but not for mcp-control which preserves the same transcript
-			if (this.#sessionTransitionKind !== "mcp-control") {
-				this.#transcriptFileSizeAfterLastCompaction = undefined;
-			}
 		}
 	}
 
@@ -27362,7 +27352,6 @@ export class AgentSession {
 				sessionMemory.metadataResidentBytes,
 			tuiChatChildren: retainedMemory.tuiChatChildren ?? 0,
 			tuiCachedRenderBytes: retainedMemory.tuiCachedRenderBytes ?? 0,
-			transcriptFileBytes: this.sessionManager.getTranscriptFileBytes(),
 		};
 	}
 
@@ -27377,7 +27366,6 @@ export class AgentSession {
 		const emergencyReason = emergencyCompactionReason(
 			sample,
 			undefined, // use default limits
-			this.#transcriptFileSizeAfterLastCompaction,
 		);
 		if (emergencyReason) {
 			logger.warn("Emergency compaction triggered (resource floor exceeded)", { reason: emergencyReason });
@@ -27388,17 +27376,6 @@ export class AgentSession {
 				emergencyReason,
 			});
 			// Update tracking for transcriptFile compactions to prevent re-triggering on every
-			// prompt when the file cannot shrink further. Update baseline on benign no-progress
-			// outcomes (skipped); keep failed/aborted attempts eligible for retry.
-			// Note: successful compaction ("compacted") baseline is recorded in #runAutoCompactionImpl
-			// right after entry appending to handle post-publication aborts correctly.
-			if (emergencyReason === "transcriptFile" && compactionResult.kind === "skipped") {
-				try {
-					this.#transcriptFileSizeAfterLastCompaction = this.sessionManager.getTranscriptFileBytes();
-				} catch {
-					// Best effort; if we can't stat the file, don't update the tracking
-				}
-			}
 			return;
 		}
 		const compactionSettings = this.settings.getGroup("compaction");
@@ -29418,13 +29395,6 @@ export class AgentSession {
 			// published, so a cancellation after publication won't cause re-triggering on the
 			// next prompt. Only update on successful compaction (kind would be "compacted"),
 			// not on skipped attempts.
-			if (options?.emergencyReason === "transcriptFile") {
-				try {
-					this.#transcriptFileSizeAfterLastCompaction = this.sessionManager.getTranscriptFileBytes();
-				} catch {
-					// Best effort; if we can't stat the file, don't update the tracking
-				}
-			}
 			if (autoCompactionSignal.aborted) return await emitAborted();
 
 			const result: CompactionResult = {
