@@ -114,7 +114,9 @@ The consensus workflow:
 
    Always include a free-text option for the ordinary `off` approval flow. Do not stop with plain text and no `ask` in that flow; its terminal action is this `ask`.
 
-   Example: a request to "plan this, then use `/skill:ultragoal`" still requires the tagged final approval `ask` after step 7 when the receipt resolves to `off`. Only an accepted **Approve execution via ultragoal** choice for that current final artifact admits step 9. Free text, refinement, cancellation, timeout, and **Stop here** do not authorize execution.
+   **Chat approval alternative:** While the `ask` tool is the standard structured approval path, users can also approve execution by sending a direct chat message containing an explicit approval phrase (e.g., "approve", "execute", translated labels like "승인" or "同意", etc.). The approval recording captures the message entry ID and transcript hash to maintain the same security boundary as ask-based approval. Chat approval requires the exact matching phrase and is recorded while the execution approval gate is pending.
+
+   Example: a request to "plan this, then use `/skill:ultragoal`" still requires the tagged final approval `ask` after step 7 when the receipt resolves to `off`. Only an accepted **Approve execution via ultragoal** choice for that current final artifact admits step 9. Free text, refinement, cancellation, timeout, and **Stop here** do not authorize execution. Alternatively, a direct "approve" or "execute" message records approval with the same security boundary.
 9. On valid automatic admission or explicit approval, invoke the admitted/approved `/skill:ultragoal` target by default. On **Refine further**, return to the step 5 re-review loop. On **Stop here**, leave the `pending approval` artifact and stop. A `planning_stuck` final receipt never reaches this step. Never implement directly.
 
    Before invoking `/skill:ultragoal`, mark ralplan ready for handoff so the skill tool's chain guard permits the transition:

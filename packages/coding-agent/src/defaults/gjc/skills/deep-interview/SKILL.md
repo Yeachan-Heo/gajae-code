@@ -882,7 +882,7 @@ The actual Phase 5 `ask` question MUST include `workflowGate: { stage: "deep-int
 }
 ```
 
-This tagged question does not itself authorize or automatically start implementation. Only an explicit ultragoal selection may be consumed by the separate `gjc deep-interview approve-execution --json` action; require that action to succeed before invoking `/skill:ultragoal`. Research/refinement choices, custom responses, cancellation, timeout, and untagged asks do not grant execution approval.
+This tagged question does not itself authorize or automatically start implementation. Only an explicit ultragoal selection may be consumed by the separate `gjc deep-interview approve-execution --json` action; require that action to succeed before invoking `/skill:ultragoal`. Research/refinement choices, custom responses, cancellation, timeout, and untagged asks do not grant execution approval. Users can also approve execution by sending a direct chat message containing an explicit approval phrase (e.g., "approve", "execute", translated labels like "승인" or "同意") while the execution approval gate is pending, which records approval with the same security boundary.
 
 **Options:**
 
