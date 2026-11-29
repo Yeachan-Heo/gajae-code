@@ -9,7 +9,7 @@
 import * as fs from "node:fs";
 import * as fsPromises from "node:fs/promises";
 import * as path from "node:path";
-import { isRecord, logger, tryParseJson } from "@gajae-code/utils";
+import { isRecord, logger, sanitizeDisplayLine, tryParseJson } from "@gajae-code/utils";
 import { registerProvider } from "../capability";
 import { type ReadFileOptions, readFile } from "../capability/fs";
 import { type MCPServer, mcpCapability } from "../capability/mcp";
@@ -322,6 +322,21 @@ export async function findExactMCPConfigPathSymlink(
 		}
 	}
 	return undefined;
+}
+
+/**
+ * One-line CLI warning for {@link findExactMCPConfigPathSymlink}. Both paths come
+ * from the filesystem (link names and targets), so terminal controls are stripped
+ * before they reach stderr.
+ */
+export function formatExactMCPConfigSymlinkWarning(symlink: {
+	link: string;
+	resolvedPath: string | undefined;
+}): string {
+	const fix = symlink.resolvedPath
+		? `use the resolved path ${sanitizeDisplayLine(symlink.resolvedPath)}`
+		: "use the resolved path";
+	return `--mcp-config path goes through a symbolic link (${sanitizeDisplayLine(symlink.link)}), which exact-file MCP config rejects; ${fix}`;
 }
 
 async function exactMCPConfigPathState(filePath: string): Promise<ExactMCPConfigPathState | null> {

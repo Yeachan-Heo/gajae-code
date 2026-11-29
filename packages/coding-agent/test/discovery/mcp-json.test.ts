@@ -5,7 +5,11 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { loadCapability } from "@gajae-code/coding-agent/discovery";
 import { type MCPServer, mcpCapability } from "../../src/capability/mcp";
-import { findExactMCPConfigPathSymlink, loadMCPJsonFile } from "../../src/discovery/mcp-json";
+import {
+	findExactMCPConfigPathSymlink,
+	formatExactMCPConfigSymlinkWarning,
+	loadMCPJsonFile,
+} from "../../src/discovery/mcp-json";
 import { loadAllMCPConfigs } from "../../src/runtime-mcp/config";
 
 async function loadStandaloneMcpConfig(cwd: string): Promise<MCPServer[]> {
@@ -867,5 +871,27 @@ describe("findExactMCPConfigPathSymlink", () => {
 
 	test("returns undefined when a component does not exist", async () => {
 		expect(await findExactMCPConfigPathSymlink(path.join(tempDir, "missing", "exact.json"))).toBeUndefined();
+	});
+});
+
+describe("formatExactMCPConfigSymlinkWarning", () => {
+	test("names the link and the resolved path", () => {
+		expect(formatExactMCPConfigSymlinkWarning({ link: "/tmp", resolvedPath: "/private/tmp/gjc/mcp.json" })).toBe(
+			"--mcp-config path goes through a symbolic link (/tmp), which exact-file MCP config rejects; use the resolved path /private/tmp/gjc/mcp.json",
+		);
+		expect(formatExactMCPConfigSymlinkWarning({ link: "/tmp", resolvedPath: undefined })).toBe(
+			"--mcp-config path goes through a symbolic link (/tmp), which exact-file MCP config rejects; use the resolved path",
+		);
+	});
+
+	test("strips terminal controls from filesystem-derived paths", () => {
+		const warning = formatExactMCPConfigSymlinkWarning({
+			link: "/tmp/evil\u001b]0;owned\u0007link",
+			resolvedPath: "/private/tmp/\u001b[2Jreal\nnext/‮mcp.json",
+		});
+
+		expect(warning).not.toMatch(/[\u0000-\u001f\u007f-\u009f‪-‮⁦-⁩]/u);
+		expect(warning).toContain("/tmp/evil");
+		expect(warning).toContain("mcp.json");
 	});
 });
