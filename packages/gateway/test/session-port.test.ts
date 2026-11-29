@@ -8,6 +8,7 @@ import { GjcCommandQueueTimeoutError } from "../src/orchestrator/broker";
 import { isDefinitiveSteerRejection } from "../src/orchestrator/persona-session";
 import {
 	BrokerSessionPort,
+	CREATE_HOLD_BASE_MS,
 	isPermanentBindFailure,
 	isPermanentRefusal,
 	MAX_POISONED_CREATE_ROTATIONS,
@@ -16,6 +17,7 @@ import {
 	modelRefusalCode,
 	SessionBusyStalledError,
 	SessionContractError,
+	SessionCreateHeldError,
 	SessionRequestTimeoutError,
 } from "../src/orchestrator/session-port";
 import {
@@ -200,6 +202,96 @@ test("poisoned create failures stop rotating epochs at the durable per-origin ca
 
 	expect(database.bindings.getSessionRecord(originKey)?.epoch).toBe(MAX_POISONED_CREATE_ROTATIONS);
 	expect(createCalls).toBe(MAX_POISONED_CREATE_ROTATIONS * 2 + 1);
+});
+
+test("a spent rotation budget holds session.create instead of resending it on every retry", async () => {
+	let createCalls = 0;
+	let clock = 1_000_000;
+	const run: CliRunner = async (args) => {
+		if (!args.includes("session.create")) throw new Error(`unexpected command ${args.join(" ")}`);
+		createCalls++;
+		return createFailure("resource_gone", "saved session no longer exists");
+	};
+	const { repo, database } = await brokerPortFixture(run);
+	const port = new BrokerSessionPort({
+		authority: database.inspectBrokerAuthority().authority!,
+		database,
+		cli: run,
+		tailRunner: new TailRunner({ stream: noRelay, repo }),
+		now: () => clock,
+		sleep: async () => {},
+	});
+	const originKey = "discord/dm/create-hold";
+	const attempt = () =>
+		port.bind({ originKey, epoch: database.bindings.getSessionRecord(originKey)?.epoch ?? 0, repo });
+
+	for (let index = 0; index < MAX_POISONED_CREATE_ROTATIONS; index++)
+		await expect(attempt()).rejects.toMatchObject({ details: { code: "resource_gone" } });
+	// The create that spends the budget is the last one allowed before the hold.
+	await expect(attempt()).rejects.toMatchObject({ details: { code: "resource_gone" } });
+	const sentBeforeHold = createCalls;
+	expect(sentBeforeHold).toBe(MAX_POISONED_CREATE_ROTATIONS * 2 + 1);
+
+	// A gateway retrying every minute for the whole hold sends nothing.
+	for (let minute = 0; minute < 4; minute++) {
+		clock += 60_000;
+		await expect(attempt()).rejects.toBeInstanceOf(SessionCreateHeldError);
+	}
+	expect(createCalls).toBe(sentBeforeHold);
+
+	// After the hold expires one probe goes out; its failure doubles the next hold.
+	clock += CREATE_HOLD_BASE_MS;
+	await expect(attempt()).rejects.toMatchObject({ details: { code: "resource_gone" } });
+	expect(createCalls).toBe(sentBeforeHold + 1);
+	clock += CREATE_HOLD_BASE_MS + 60_000;
+	await expect(attempt()).rejects.toBeInstanceOf(SessionCreateHeldError);
+	expect(createCalls).toBe(sentBeforeHold + 1);
+
+	// The hold is durable: a replacement port on the same store still sends nothing.
+	const afterRestart = new BrokerSessionPort({
+		authority: database.inspectBrokerAuthority().authority!,
+		database,
+		cli: run,
+		tailRunner: new TailRunner({ stream: noRelay, repo }),
+		now: () => clock,
+		sleep: async () => {},
+	});
+	await expect(
+		afterRestart.bind({ originKey, epoch: database.bindings.getSessionRecord(originKey)?.epoch ?? 0, repo }),
+	).rejects.toBeInstanceOf(SessionCreateHeldError);
+	expect(createCalls).toBe(sentBeforeHold + 1);
+});
+
+test("a successful create after a hold expires clears the hold", async () => {
+	let mode: "fail" | "success" = "fail";
+	let clock = 5_000_000;
+	const run: CliRunner = async (args) => {
+		if (!args.includes("session.create")) throw new Error(`unexpected command ${args.join(" ")}`);
+		return mode === "fail"
+			? createFailure("resource_gone", "saved session no longer exists")
+			: createSuccess("recovered-after-hold");
+	};
+	const { repo, database } = await brokerPortFixture(run);
+	const port = new BrokerSessionPort({
+		authority: database.inspectBrokerAuthority().authority!,
+		database,
+		cli: run,
+		tailRunner: new TailRunner({ stream: noRelay, repo }),
+		now: () => clock,
+		sleep: async () => {},
+	});
+	const originKey = "discord/dm/hold-clears";
+	const attempt = () =>
+		port.bind({ originKey, epoch: database.bindings.getSessionRecord(originKey)?.epoch ?? 0, repo });
+	for (let index = 0; index <= MAX_POISONED_CREATE_ROTATIONS; index++)
+		await expect(attempt()).rejects.toMatchObject({ details: { code: "resource_gone" } });
+	await expect(attempt()).rejects.toBeInstanceOf(SessionCreateHeldError);
+
+	mode = "success";
+	clock += CREATE_HOLD_BASE_MS + 1;
+	await expect(attempt()).resolves.toMatchObject({ sessionId: "recovered-after-hold" });
+	expect(database.core.metaGet(`create_hold:${originKey}`)).toBeUndefined();
+	await expect(attempt()).resolves.toMatchObject({ sessionId: "recovered-after-hold" });
 });
 
 test("a successful owned binding clears the poisoned-create rotation budget", async () => {

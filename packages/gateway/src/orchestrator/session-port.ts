@@ -578,6 +578,33 @@ function createRotationMetaKey(originKey: string): string {
 	return `create_rotation:${originKey}`;
 }
 /**
+ * Once an origin's rotation budget is spent, session.create stays held for this
+ * long before one probe create may go out again. Each probe that fails the same
+ * way doubles the hold, up to the maximum. A cause that outlives the budget (a
+ * missing provider credential, say) otherwise makes every retry send a create
+ * that the broker records as one more ledger row.
+ */
+export const CREATE_HOLD_BASE_MS = 5 * 60_000;
+export const CREATE_HOLD_MAX_MS = 6 * 60 * 60_000;
+
+function createHoldMetaKey(originKey: string): string {
+	return `create_hold:${originKey}`;
+}
+
+/** `session.create` was not sent: the origin's poisoned-create budget is spent and its hold has not expired. */
+export class SessionCreateHeldError extends Error {
+	readonly code = "session_create_held";
+	constructor(
+		readonly originKey: string,
+		readonly retryAtMs: number,
+	) {
+		super(
+			`session.create for ${originKey} is held after repeated create failures until ${new Date(retryAtMs).toISOString()}`,
+		);
+		this.name = "SessionCreateHeldError";
+	}
+}
+/**
  * The runtime refuses `turn.prompt` with `busy` while a previous turn on the
  * same session is still running. That is occupancy, not failure: the prompt
  * was never accepted and the op-ref is still unused. Wait for the session to
@@ -797,6 +824,13 @@ export class BrokerSessionPort implements SessionPort {
 			);
 			return await this.bind({ ...input, epoch: rebound });
 		}
+		const held = this.#createHold(input.originKey);
+		if (held !== undefined && held.untilMs > this.#now()) {
+			console.error(
+				`session_create_held origin=${input.originKey} epoch=${input.epoch} strikes=${held.strikes} retryAt=${new Date(held.untilMs).toISOString()}`,
+			);
+			throw new SessionCreateHeldError(input.originKey, held.untilMs);
+		}
 		// Intent first: the create is journaled under a fresh per-attempt key
 		// before the broker sees it. A crash or broker restart before readiness
 		// completes leaves the intent pending; retries replay an ambiguous create
@@ -872,6 +906,7 @@ export class BrokerSessionPort implements SessionPort {
 				console.error(
 					`session_create_rotation_capped origin=${input.originKey} rotations=${rotations} reason=poisoned_create_key_capped`,
 				);
+				this.#holdCreate(input.originKey);
 				throw error;
 			}
 			this.#database.core.metaSet(createRotationMetaKey(input.originKey), String(rotations + 1));
@@ -1031,6 +1066,22 @@ export class BrokerSessionPort implements SessionPort {
 
 	#resetCreateRotations(originKey: string): void {
 		this.#database.core.metaSet(createRotationMetaKey(originKey), "0");
+		this.#database.core.metaDelete(createHoldMetaKey(originKey));
+	}
+
+	#createHold(originKey: string): { readonly untilMs: number; readonly strikes: number } | undefined {
+		const match = /^(\d+):(\d+)$/.exec(this.#database.core.metaGet(createHoldMetaKey(originKey)) ?? "");
+		if (!match) return undefined;
+		const untilMs = Number(match[1]);
+		const strikes = Number(match[2]);
+		return Number.isSafeInteger(untilMs) && Number.isSafeInteger(strikes) ? { untilMs, strikes } : undefined;
+	}
+
+	/** Hold `session.create` for this origin; every consecutive hold doubles the wait. */
+	#holdCreate(originKey: string): void {
+		const strikes = (this.#createHold(originKey)?.strikes ?? 0) + 1;
+		const holdMs = Math.min(CREATE_HOLD_BASE_MS * 2 ** Math.min(strikes - 1, 16), CREATE_HOLD_MAX_MS);
+		this.#database.core.metaSet(createHoldMetaKey(originKey), `${this.#now() + holdMs}:${strikes}`);
 	}
 
 	#createChain: Promise<unknown> = Promise.resolve();
