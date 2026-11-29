@@ -32,6 +32,8 @@ export interface SessionPythonToolInput {
 	getSessionId: () => string | null;
 	/** Register cleanup with the current logical session lifecycle. */
 	registerSessionCleanup: (cleanup: () => Promise<void> | void) => (() => void) | undefined;
+	/** Root of a `--confine` session; Python is refused because its kernel is not sandboxed. */
+	getFilesystemRoot?: () => string | undefined;
 	/** Reject execution after the owning session has begun disposal. */
 	assertEvalExecutionAllowed?: () => void;
 	/** Track this whole invocation through its transcript append. */
@@ -52,6 +54,7 @@ const paramsSchema = z.object({
 });
 
 const NO_SESSION_ERROR = "Python requires a GJC session id. Start or resume a session before using this tool.";
+const CONFINED_SESSION_ERROR = "Python is unavailable in a confined session because its kernel is not sandboxed.";
 
 interface TranscriptExecutionResult {
 	output: string;
@@ -210,6 +213,9 @@ export function createSessionPythonTool(input: SessionPythonToolInput): AgentToo
 			params: Static<typeof paramsSchema>,
 			signal?: AbortSignal,
 		): Promise<AgentToolResult> {
+			if (input.getFilesystemRoot?.()) {
+				return { content: [{ type: "text", text: CONFINED_SESSION_ERROR }], isError: true };
+			}
 			const sessionId = input.getSessionId();
 			if (sessionId === null) {
 				return {
