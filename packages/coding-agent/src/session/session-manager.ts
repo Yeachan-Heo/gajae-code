@@ -9571,6 +9571,7 @@ export class SessionManager {
 			this.#bindSessionId(header.id);
 			this.#sessionName = header.title;
 			this.#titleSource = header.titleSource;
+			this.filesystemScope = parseFilesystemScope(header.filesystemScope);
 			this.#needsFullRewriteOnNextPersist = false;
 			runtime.base = commit.base;
 			runtime.tail = {
@@ -9783,6 +9784,7 @@ export class SessionManager {
 			this.#bindSessionId(discovery.header.id);
 			this.#sessionName = discovery.header.title;
 			this.#titleSource = discovery.header.titleSource;
+			this.filesystemScope = parseFilesystemScope(discovery.header.filesystemScope);
 			this.#needsFullRewriteOnNextPersist = false;
 			this.#commitResidentTextStoreTransition(prepared, false);
 			this.#usageStatistics = discovery.usageStatistics;
@@ -10579,6 +10581,7 @@ export class SessionManager {
 		this.#bindSessionId(sessionId);
 		this.#sessionName = header?.title;
 		this.#titleSource = header?.titleSource;
+		this.filesystemScope = parseFilesystemScope(header?.filesystemScope);
 		this.#needsFullRewriteOnNextPersist = migrationApplied;
 		this.#commitResidentTextStoreTransition(prepared);
 		if (this.#ownershipClaims.claiming) await this.#ownershipClaims.claim(sessionId);
