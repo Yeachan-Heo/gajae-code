@@ -3033,7 +3033,11 @@ export class DesktopHost {
 		this.#runStops.set(sessionId, Math.max(this.#runStops.get(sessionId) ?? 0, arrival));
 	}
 	/** Work Release would stop: a turn, queued input, a command, an approval, a question still waiting, or background work. */
-	#releaseWouldStop(live: LiveSession): { running: boolean; queued: number; background?: number } | undefined {
+	#releaseWouldStop(
+		live: LiveSession,
+		// What a confirmed Release would end; when the view cannot be read now, the count last read.
+		background = this.#backgroundWork(live) ?? live.backgroundSeen ?? 0,
+	): { running: boolean; queued: number; background?: number } | undefined {
 		// Read the gates now, not from the last published activity: an approval can be waiting with
 		// nothing else running, and releasing the writer would leave it unanswerable here.
 		const gates = live.activity.getSnapshot().sessionState?.gates;
@@ -3044,27 +3048,27 @@ export class DesktopHost {
 			(gates?.available === true && gates.pending.length > 0) ||
 			[...this.#questions.values()].some(pending => pending.ownerToken === live.viewOwnerToken);
 		// Releasing the writer disposes the session, which ends its background work too.
-		const background = this.#backgroundWork(live);
 		if (!running && live.queued.size === 0 && background === 0) return undefined;
 		return { running, queued: live.queued.size, ...(background > 0 ? { background } : {}) };
 	}
 	/**
 	 * Background work disposing this session would end: jobs still running, and tasks running,
 	 * queued or paused. Read from the SDK's job view, which, unlike the published activity snapshot,
-	 * is complete, current and consumes no acknowledgement. A session without that view, or one
-	 * whose view is retired mid-transition, shows no work. Schedules are not counted: the SDK keys
-	 * them by agent id, which every conversation the app opens shares, so the view lists every
-	 * conversation's schedules and cannot say which are this one's.
+	 * is complete, current and consumes no acknowledgement. A session without that view has no job
+	 * manager, so it owns no background work. `undefined` when the view cannot be read now: mid-
+	 * transition, or a read that failed. Schedules are not counted: the SDK keys them by agent id,
+	 * which every conversation the app opens shares, so the view lists every conversation's
+	 * schedules and cannot say which are this one's.
 	 */
-	#backgroundWork(live: LiveSession): number {
+	#backgroundWork(live: LiveSession): number | undefined {
 		// Reading the SDK's job view mid-transition retires it, and the SDK rebuilds it afterwards,
-		// which would leave the activity card on a stale view: use the count last read instead.
-		if (live.sdk.sessionLifecycle.transitioning) return live.backgroundSeen ?? 0;
+		// which would leave the activity card on a stale view.
+		if (live.sdk.sessionLifecycle.transitioning) return undefined;
 		let snapshot: JobObservationSnapshot | undefined;
 		try {
 			snapshot = live.factory.jobObservation?.getSnapshot();
 		} catch {
-			return 0;
+			return undefined;
 		}
 		if (!snapshot) return 0;
 		const tasks = snapshot.tasks.filter(
@@ -3197,9 +3201,12 @@ export class DesktopHost {
 	/**
 	 * Whether the app may let go of this conversation on its own: nothing runs, waits or is queued
 	 * in it, read now rather than from the last published activity, and it owns no background work.
+	 * Background work that cannot be read now counts as work: it is reconsidered at the next sweep.
 	 */
 	#idleForRelease(live: LiveSession): boolean {
+		const background = this.#backgroundWork(live);
 		return (
+			background === 0 &&
 			this.#live.get(live.metadata.id) === live &&
 			!this.#opening.has(live.metadata.id) &&
 			!this.#releasing.has(live.metadata.id) &&
@@ -3208,7 +3215,7 @@ export class DesktopHost {
 			!live.gateMutation &&
 			live.settling.size === 0 &&
 			(this.#inputs.get(live.metadata.id)?.size ?? 0) === 0 &&
-			this.#releaseWouldStop(live) === undefined
+			this.#releaseWouldStop(live, background) === undefined
 		);
 	}
 	/**

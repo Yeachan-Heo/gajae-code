@@ -14,6 +14,7 @@ import {
 	createAgentSession,
 	probeSessionOwners,
 } from "@gajae-code/coding-agent/sdk";
+import { approvalGate } from "@gajae-code/coding-agent/sdk/workflow-gates";
 import { SessionManager } from "@gajae-code/coding-agent/session/session-manager";
 import { getAgentDir, setAgentDir } from "@gajae-code/utils";
 import { DesktopHost, type ReleaseTimings } from "../src/host";
@@ -25,6 +26,7 @@ import {
 	type DesktopSession,
 	parseRequest,
 } from "../src/protocol";
+import { backgroundJob } from "./background-job";
 import {
 	holdInTerminal,
 	installOwnershipPeers,
@@ -435,6 +437,65 @@ describe.if(ownershipPeersSupported)("the app and a terminal on one session", ()
 		await running;
 		expect(await untilFree(h.sdkSessionId)).toBe("free");
 		expect(await Bun.file(h.file).text()).toContain("long turn");
+	}, 60_000);
+
+	test("a follow-up queued behind the turn keeps the conversation until it has run too", async () => {
+		const h = await fixture({ releaseTimings: { deselectGraceMs: 50, sweepMs: 50 } });
+		const other = await h.call<DesktopSession>("session.create", { projectId: h.project.id });
+		await h.call("session.select", { sessionId: h.session.id });
+		const turn = h.holdTurn();
+		const running = h.call("prompt", { sessionId: h.session.id, text: "long turn" });
+		await turn.entered;
+		await h.call("prompt", { sessionId: h.session.id, text: "queued follow-up", deliverAs: "followUp" });
+		const followUp = h.snapshot().deliveries.at(-1)!;
+		await h.call("session.select", { sessionId: other.id });
+		await Bun.sleep(400);
+		expect((await probeSessionOwners([h.sdkSessionId])).get(h.sdkSessionId)).toMatchObject({ state: "held" });
+		turn.release();
+		await running;
+		expect(await untilFree(h.sdkSessionId)).toBe("free");
+		expect(h.snapshot().deliveries.find(receipt => receipt.id === followUp.id)?.disposition).toBe("completed");
+		expect(await Bun.file(h.file).text()).toContain("queued follow-up");
+	}, 60_000);
+
+	test("an approval waiting in the conversation keeps it; once it is withdrawn the app lets go", async () => {
+		const h = await fixture({ releaseTimings: { deselectGraceMs: 50, sweepMs: 50 } });
+		const live = h.created.at(-1)!.session;
+		const other = await h.call<DesktopSession>("session.create", { projectId: h.project.id });
+		await h.call("session.select", { sessionId: h.session.id });
+		const emitter = live.getWorkflowGateEmitter();
+		if (!emitter) throw new Error("Missing the session's workflow gate emitter");
+		const withdraw = new AbortController();
+		void emitter
+			.emitGate(approvalGate({ plan: "Plan waiting for approval" }), { signal: withdraw.signal })
+			.catch(() => {});
+		for (let i = 0; i < 400 && !emitter.listPendingGates?.().length; i++) await Bun.sleep(5);
+		await h.call("session.select", { sessionId: other.id });
+		await Bun.sleep(400);
+		expect((await probeSessionOwners([h.sdkSessionId])).get(h.sdkSessionId)).toMatchObject({ state: "held" });
+		withdraw.abort();
+		expect(await untilFree(h.sdkSessionId)).toBe("free");
+	}, 60_000);
+
+	test("background work the conversation runs keeps it, and so does work the app cannot read", async () => {
+		const h = await fixture({ releaseTimings: { deselectGraceMs: 50, sweepMs: 50 } });
+		await h.call("session.select", { sessionId: h.session.id });
+		const result = h.created.at(-1)!;
+		const job = backgroundJob(h);
+		const other = await h.call<DesktopSession>("session.create", { projectId: h.project.id });
+		await h.call("session.select", { sessionId: other.id });
+		await Bun.sleep(400);
+		expect((await probeSessionOwners([h.sdkSessionId])).get(h.sdkSessionId)).toMatchObject({ state: "held" });
+		expect(job.running()).toBe(true);
+		// The job ends, but the app cannot read the job view now: it keeps the conversation.
+		job.cancel();
+		const unreadable = vi.spyOn(result.jobObservation!, "getSnapshot").mockImplementation(() => {
+			throw new Error("The job view is being rebuilt");
+		});
+		await Bun.sleep(400);
+		expect((await probeSessionOwners([h.sdkSessionId])).get(h.sdkSessionId)).toMatchObject({ state: "held" });
+		unreadable.mockRestore();
+		expect(await untilFree(h.sdkSessionId)).toBe("free");
 	}, 60_000);
 
 	test("in the background long enough the shown conversation is let go of; back in front, the app takes it again", async () => {

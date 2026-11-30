@@ -9,7 +9,6 @@ import { createMockModel } from "@gajae-code/ai/providers/mock";
 import { AsyncJobManager } from "@gajae-code/coding-agent/async/job-manager";
 import { setModelPresetRegistryDisabled } from "@gajae-code/coding-agent/config/model-preset-registry";
 import { ModelRegistry } from "@gajae-code/coding-agent/config/model-registry";
-import { MAIN_AGENT_ID } from "@gajae-code/coding-agent/registry/agent-registry";
 import * as sdk from "@gajae-code/coding-agent/sdk";
 import {
 	type CreateAgentSessionOptions,
@@ -34,6 +33,7 @@ import {
 	type DesktopSession,
 	parseRequest,
 } from "../src/protocol";
+import { backgroundJob } from "./background-job";
 
 let environment: NodeJS.ProcessEnv;
 let previousAgentDir: string;
@@ -1121,42 +1121,6 @@ test("a request that arrives while a Release waits for the conversation to open 
 	expect(h.snapshot().sessions[0]?.connection).toEqual({ state: "released" });
 	await h.close();
 });
-
-/** A background job run by the conversation's own SDK session, until the test or a stop ends it. */
-function backgroundJob(h: { created: CreateAgentSessionResult[] }) {
-	const result = h.created.at(-1);
-	const manager = AsyncJobManager.instance();
-	if (!result || !manager) throw new Error("The SDK session owns no background job manager");
-	const finished = Promise.withResolvers<string>();
-	let stopped = false;
-	const id = manager.register(
-		"bash",
-		"background build",
-		({ signal }) => {
-			signal.addEventListener(
-				"abort",
-				() => {
-					stopped = true;
-					finished.resolve("stopped");
-				},
-				{ once: true },
-			);
-			return finished.promise;
-		},
-		// A monitor, so the activity controls can cancel it.
-		{ ownerId: MAIN_AGENT_ID, metadata: { monitor: true } },
-	);
-	// The conversation's own job view lists it, so it runs in this conversation's manager.
-	if (!result.jobObservation?.getSnapshot().jobs.some(job => job.id === id && job.status === "running"))
-		throw new Error("The background job does not belong to the conversation");
-	return {
-		get stopped() {
-			return stopped;
-		},
-		running: () => manager.getJob(id)?.status === "running",
-		cancel: () => manager.cancel(id),
-	};
-}
 
 test("a stale copy kept for its background work says how to reload it sooner", async () => {
 	const h = await controlledFixture();
