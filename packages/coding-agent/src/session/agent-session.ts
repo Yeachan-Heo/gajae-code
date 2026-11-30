@@ -3312,6 +3312,13 @@ function framePlanModeDisplayPath(value: string): string {
 const SAMPLING_SETTING_PATHS = ["temperature", "topP", "topK", "minP", "presencePenalty", "repetitionPenalty"] as const;
 
 /** Session transitions that change which branch or session a pending recap would be committed to. */
+/** Whether two tool-name lists name the same tools, in any order. */
+function sameNames(left: Iterable<string>, right: Iterable<string>): boolean {
+	const names = new Set(left);
+	const other = new Set(right);
+	return names.size === other.size && [...other].every(name => names.has(name));
+}
+
 const RECAP_INVALIDATING_TRANSITIONS: readonly string[] = [
 	"new-session",
 	"switch-session",
@@ -14423,6 +14430,8 @@ export class AgentSession {
 				transitionCompletion = this.#sessionTransitionCompletion;
 				try {
 					assertCurrent(true);
+					// A server control acts before anything is recorded: refuse it first on a held session.
+					this.#assertSessionClaimAdmitsWrite();
 					const result = await body(signal);
 					assertCurrent(true);
 					return result;
@@ -14541,6 +14550,8 @@ export class AgentSession {
 			() => this.hasSessionMcpControls,
 			this.sessionManager.getSessionId(),
 			async () => {
+				// Inside the transition the gate refuses the session it began in, before the server moves.
+				this.#assertSessionClaimAdmitsWrite();
 				const declared = await port.listDeclaredServers();
 				const server = declared.find(item => item.name === name);
 				const manager = this.#sessionMcpManager();
@@ -14785,6 +14796,7 @@ export class AgentSession {
 		const controls = getExactMcpControls(this);
 		if (!controls) return undefined;
 		return this.#withExactMcpControlAdmission(controls, this.sessionManager.getSessionId(), async () => {
+			this.#assertSessionClaimAdmitsWrite();
 			const manager = this.#ownedMcpManager;
 			const declared = await this.#readExactMcpDeclaredServers(controls.configPath);
 			const known = declared?.has(name) ?? manager?.getAllServerNames().includes(name) ?? false;
@@ -15602,6 +15614,22 @@ export class AgentSession {
 				nextSelectedDiscoveredBuiltinToolNames.delete(name);
 			}
 		}
+		// A selection this call would record is refused before the tool set changes, so a refused call
+		// (a session another process holds) leaves the tools as the transcript has them.
+		if (
+			options?.persistMCPSelection !== false &&
+			(this.#mcpDiscoveryEnabled || this.#resolveEffectiveDiscoveryMode() === "all") &&
+			(!sameNames(
+				previousSelectedMCPToolNames,
+				options?.persistedMCPToolNames ??
+					this.#filterSelectableMCPToolNames(nextSelectedMCPToolNames).filter(
+						name => !this.#mandatoryMCPToolNames.has(name),
+					),
+			) ||
+				(this.#resolveEffectiveDiscoveryMode() === "all" &&
+					!sameNames(previousSelectedDiscoveredBuiltinToolNames, nextSelectedDiscoveredBuiltinToolNames)))
+		)
+			this.#assertSessionClaimAdmitsWrite();
 		const signature = this.#computeAppliedToolSignature(validToolNames, tools);
 		const promptRelevantToolsChanged =
 			signature !== (this.#pendingAppliedToolSignature ?? this.#lastAppliedToolSignature);

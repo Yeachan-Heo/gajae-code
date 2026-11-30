@@ -1718,7 +1718,7 @@ describe.if(supported)("history transitions on a session another process now hol
 		expect(await fs.readFile(file)).toEqual(before);
 	});
 
-	it("an active-tool change that records an MCP selection is refused with the holder (tools.active.set)", async () => {
+	it("an active-tool change that records an MCP selection, or an MCP server control, is refused before it applies", async () => {
 		const lookup = {
 			name: "mcp__held_lookup",
 			label: "Lookup",
@@ -1735,12 +1735,22 @@ describe.if(supported)("history transitions on a session another process now hol
 			toolRegistry: new Map([[lookup.name, lookup]]),
 			rebuildSystemPrompt: async names => ({ systemPrompt: [`tools:${names.join(",")}`] }),
 		});
+		const tools = session.getActiveToolNames();
 		await expect(session.setActiveToolsByName([lookup.name])).rejects.toMatchObject({
 			code: "session_held",
 			holder: { pid },
 		});
+		// Refused before the tool set changed: the session keeps the tools its transcript records.
+		expect([session.getActiveToolNames(), session.getSelectedMCPToolNames()]).toEqual([tools, []]);
 		await manager.flush();
 		expect(await fs.readFile(file)).toEqual(before);
+
+		// An MCP server control (suspend, resume, reconnect) is refused before it moves the server.
+		const control = vi.fn(async () => "moved");
+		await expect(session.withMcpControlAdmission(session.sessionLifecycle.generation, control)).rejects.toMatchObject(
+			{ code: "session_held", holder: { pid } },
+		);
+		expect([control.mock.calls.length, session.sessionLifecycle.transitioning]).toEqual([0, false]);
 	});
 
 	it("/new, fork, branch and handoff still leave a held session for a writable successor; the original stays its holder's", async () => {
