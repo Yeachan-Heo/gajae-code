@@ -856,6 +856,10 @@ export function associateSessionMessageEntryId(message: AgentMessage, entryId: s
 	sessionMessageEntryIds.set(message, entryId);
 }
 
+function dissociateSessionMessageEntryId(message: AgentMessage): void {
+	sessionMessageEntryIds.delete(message);
+}
+
 export function getSessionMessageEntryId(message: AgentMessage): string | undefined {
 	return sessionMessageEntryIds.get(message);
 }
@@ -20304,7 +20308,6 @@ export class SessionManager {
 	}
 
 	#appendMessageWithId(message: Parameters<SessionManager["appendMessage"]>[0], id: string): string {
-		if (message.role === "user") invalidateSessionTitleGeneration(this);
 		const entry: SessionMessageEntry = {
 			type: "message",
 			id,
@@ -20312,6 +20315,7 @@ export class SessionManager {
 			timestamp: new Date().toISOString(),
 			message,
 		};
+		const priorEntryId = getSessionMessageEntryId(message);
 		associateSessionMessageEntryId(message, entry.id);
 		// Defense-in-depth (#4443): detect directly adjacent thinking/redacted_thinking
 		// blocks in a persisted assistant transcript message and warn once per session.
@@ -20319,9 +20323,26 @@ export class SessionManager {
 		// bounded to development/test to avoid production noise, and names only the
 		// envelope shape (block count), never raw thinking text, signatures, or payloads.
 		this.#warnAdjacentPrivateThinking(message);
-		this.#appendEntry(entry);
-		const residentEntry = this.#byId.get(entry.id);
-		if (residentEntry?.type === "message") transferSessionMessageIdentity([message], [residentEntry.message]);
+		let rolledBack = false;
+		try {
+			this.#appendEntry(entry);
+		} catch (error) {
+			// A refused append rolled its entry back. An append whose write may have
+			// committed stays resident and keeps every side effect below.
+			rolledBack = !this.#byId.has(entry.id);
+			throw error;
+		} finally {
+			if (rolledBack) {
+				// The message must not claim an id the transcript lacks, nor retire title
+				// work for a message that never landed.
+				if (priorEntryId === undefined) dissociateSessionMessageEntryId(message);
+				else associateSessionMessageEntryId(message, priorEntryId);
+			} else {
+				const residentEntry = this.#byId.get(entry.id);
+				if (residentEntry?.type === "message") transferSessionMessageIdentity([message], [residentEntry.message]);
+				if (message.role === "user") invalidateSessionTitleGeneration(this);
+			}
+		}
 		return entry.id;
 	}
 

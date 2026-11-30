@@ -5,7 +5,12 @@ import {
 	ManagedCommittedMutationError,
 	ManagedSessionDescendantStore,
 } from "../src/session/internal/managed-session-storage";
-import { SessionAppendPersistenceError, SessionManager } from "../src/session/session-manager";
+import {
+	getSessionMessageEntryId,
+	SessionAppendPersistenceError,
+	SessionManager,
+} from "../src/session/session-manager";
+import { beginSessionTitleGeneration, isSessionTitleGenerationCurrent } from "../src/utils/session-title-generation";
 
 // Phase C requires rollback to remove only definitely uncommitted work. The other half
 // of that sentence is that an append whose write may have committed must stay resident
@@ -54,9 +59,11 @@ describe("retention after an uncertain managed append", () => {
 			throw new ManagedCommittedMutationError("append", new Error("committed_outcome_uncertain"));
 		});
 
+		const titleGeneration = beginSessionTitleGeneration(manager);
+		const attempt = { role: "user" as const, content: "attempt", timestamp: 2 };
 		let thrown: unknown;
 		try {
-			manager.appendMessage({ role: "user" as const, content: "attempt", timestamp: 2 });
+			manager.appendMessage(attempt);
 		} catch (error) {
 			thrown = error;
 		}
@@ -70,6 +77,10 @@ describe("retention after an uncertain managed append", () => {
 		expect(manager.getEntry(failure.entryId)).toBeDefined();
 		expect(manager.getLeafId()).toBe(failure.entryId);
 		expect(manager.getLeafId()).not.toBe(leafBefore);
+		// The retained entry is the message's durable identity, and it is a newer
+		// mutation: unlike a refusal, it keeps every append side effect.
+		expect(getSessionMessageEntryId(attempt)).toBe(failure.entryId);
+		expect(isSessionTitleGenerationCurrent(manager, titleGeneration)).toBe(false);
 		// Armed: the retained effect only reaches disk through a full rewrite.
 		expect(manager.captureState().needsFullRewriteOnNextPersist).toBe(true);
 		// A definite failure surfaces as a different error class entirely

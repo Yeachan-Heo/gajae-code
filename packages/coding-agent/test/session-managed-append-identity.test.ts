@@ -11,7 +11,8 @@ import {
 	ManagedSessionDescendantStore,
 	managedDirectoryRoot,
 } from "../src/session/internal/managed-session-storage";
-import { SessionManager } from "../src/session/session-manager";
+import { getSessionMessageEntryId, SessionManager } from "../src/session/session-manager";
+import { beginSessionTitleGeneration, isSessionTitleGenerationCurrent } from "../src/utils/session-title-generation";
 
 const roots: string[] = [];
 afterEach(async () => {
@@ -74,6 +75,36 @@ it.each([
 	} finally {
 		await session.dispose();
 		auth.close();
+	}
+});
+
+it("leaves no entry id or title invalidation behind a refused append", async () => {
+	const root = await makeRoot();
+	const manager = SessionManager.create(root, SessionManager.managedDestination(root, path.join(root, "agent")));
+	try {
+		manager.appendMessage({ role: "user", content: "original", timestamp: 1 });
+		await manager.ensureOnDisk();
+		const file = manager.getSessionFile();
+		if (!file) throw new Error("Missing transcript");
+		const winner = await Bun.file(file).text();
+		await Bun.write(`${file}.successor`, winner);
+		await fs.rename(`${file}.successor`, file);
+		const entriesBefore = manager.getEntries().map(entry => entry.id);
+		const leafBefore = manager.getLeafId();
+		const titleGeneration = beginSessionTitleGeneration(manager);
+		const loser = { role: "user" as const, content: "loser", timestamp: 2 };
+
+		expect(() => manager.appendMessage(loser)).toThrow(ManagedAppendIdentityMismatchError);
+
+		expect(manager.getEntries().map(entry => entry.id)).toEqual(entriesBefore);
+		expect(manager.getLeafId()).toBe(leafBefore);
+		// Nothing was written, so the message must not claim a transcript entry.
+		expect(getSessionMessageEntryId(loser)).toBeUndefined();
+		// A pending title regeneration is still current: no newer user message landed.
+		expect(isSessionTitleGenerationCurrent(manager, titleGeneration)).toBe(true);
+		expect(await Bun.file(file).text()).toBe(winner);
+	} finally {
+		await manager.closeStrict();
 	}
 });
 
