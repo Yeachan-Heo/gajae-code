@@ -740,7 +740,7 @@ test("a write the store still refuses returns the text, reloads and says what ha
 	});
 	const calls = h.model.calls.length;
 	try {
-		await expect(h.call("prompt", { sessionId, text: "stale write" })).rejects.toThrow("changed in another window");
+		await expect(h.call("prompt", { sessionId, text: "stale write" })).rejects.toThrow("was changed outside the app");
 	} finally {
 		unmoved.mockRestore();
 	}
@@ -775,7 +775,7 @@ test("a running turn is never reloaded under it; the stale copy is replaced once
 	await h.call("session.select", { sessionId });
 	expect(h.sdk()).toBe(live);
 	release.resolve();
-	await expect(running).rejects.toThrow("changed in another window");
+	await expect(running).rejects.toThrow("was changed outside the app");
 	// The provider was already asked, so the outcome stays uncertain rather than refused.
 	expect(h.snapshot().deliveries.at(-1)?.disposition).not.toBe("refused");
 	expect(h.sdk()).not.toBe(live);
@@ -806,7 +806,7 @@ test("a refused write whose reload cannot reopen says so, and selecting again re
 		unmoved.mockRestore();
 		reopen.mockRestore();
 	}
-	expect(message).toContain("changed in another window");
+	expect(message).toContain("was changed outside the app");
 	expect(message).toContain("could not reload it");
 	expect(message).not.toContain("reloaded it");
 	// The receipt never claims a reload either; it only says why the text came back.
@@ -921,7 +921,7 @@ test("a refused write hands back queued input it can never send, then reloads", 
 	await running.catch((error: Error) => {
 		message = error.message;
 	});
-	expect(message).toContain("changed in another window");
+	expect(message).toContain("was changed outside the app");
 	expect(message).toContain("reloaded it");
 	// The refused copy could never write the queued message; `refused` returns it to the composer.
 	expect(h.snapshot().deliveries.find(receipt => receipt.id === queued.id)?.disposition).toBe("refused");

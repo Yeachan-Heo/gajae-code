@@ -34,6 +34,7 @@ import {
 	type InputEventResult,
 	isEmbeddedAncestor,
 	isEmbeddedAppendRefused,
+	isEmbeddedWriteUncertain,
 	type JobObservationSnapshot,
 	listEmbeddedProjectSessions,
 	probeSessionOwners,
@@ -422,21 +423,40 @@ interface Catalog {
 }
 /** Every conversation the app writes is claimed as the app, so other processes name it as such. */
 const APP_OWNER = { surface: "app" } as const;
-/** A managed transcript is deleted under the app's claim of it; a private one is the app's alone. */
+/** A transcript is deleted under the app's claim of it, so one another process holds is left alone. */
 function deleteOptions(scope: SessionScope | undefined) {
-	return scope === "managed" ? { managed: true as const, owner: APP_OWNER } : undefined;
+	return scope === "managed" ? { managed: true as const, owner: APP_OWNER } : { owner: APP_OWNER };
 }
 /** The store refused a write because another process (the terminal) changed the transcript first. */
 const STALE_TRANSCRIPT =
-	"This conversation was changed in another window, such as the terminal, after the app opened it.";
-/** What became of the stale copy once the refused operation ended; the message names only that. */
+	"This conversation's transcript was changed outside the app after the app opened it (by a gjc process that does not take claims, an older gjc, or an editor).";
+/**
+ * The store found the transcript changed during the app's own write: the write may or may not have
+ * reached it, so the outcome is unknown and nothing is sent again on its own.
+ */
+const UNCERTAIN_WRITE =
+	"The app could not confirm that its last change to this conversation was saved: the transcript changed while it was being written.";
+/** Why a live copy can no longer write: the store refused it, or a write's outcome is uncertain. */
+type LatchedCopy = "stale" | "uncertain";
+/** What became of a latched copy once the operation ended; the message names only that. */
 type StaleReplacement = "reloaded" | "deferred" | "failed" | "held";
 const STALE_OUTCOME: Record<StaleReplacement, string> = {
-	held: `${STALE_TRANSCRIPT} Another gjc process has it open now, so the app shows it read-only.`,
-	reloaded: `${STALE_TRANSCRIPT} The app reloaded it with the latest messages. Try again.`,
-	deferred: `${STALE_TRANSCRIPT} The app will reload it with the latest messages once the work still running in it finishes. Then try again. To reload sooner, stop or cancel that work (background work is in the Session work panel), or Release it and then Continue here.`,
-	failed: `${STALE_TRANSCRIPT} The app could not reload it. Select the conversation again to retry.`,
+	held: "Another gjc process has it open now, so the app shows it read-only.",
+	reloaded: "The app reloaded it with the latest messages. Try again.",
+	deferred:
+		"The app will reload it with the latest messages once the work still running in it finishes. Then try again. To reload sooner, stop or cancel that work (background work is in the Session work panel), or Release it and then Continue here.",
+	failed: "The app could not reload it. Select the conversation again to retry.",
 };
+/** A latched copy's error, worded for what then became of the copy. */
+function latchedText(latched: LatchedCopy, replacement?: StaleReplacement): string {
+	const cause = latched === "stale" ? STALE_TRANSCRIPT : UNCERTAIN_WRITE;
+	return replacement ? `${cause} ${STALE_OUTCOME[replacement]}` : cause;
+}
+/** The copy's lasting write refusal, if any: it must be replaced before the conversation is written again. */
+function latchedCopy(session: AgentSession): LatchedCopy | undefined {
+	if (isEmbeddedAppendRefused(session)) return "stale";
+	return isEmbeddedWriteUncertain(session) ? "uncertain" : undefined;
+}
 /** A request that arrives once a Release has committed to releasing the conversation. */
 const RELEASING =
 	"This conversation is being released from the app, so nothing new can start in it. Continue here to write it in the app again.";
@@ -2300,7 +2320,7 @@ export class DesktopHost {
 			// A ready exclusive handoff permits capture while its receipt still holds busy.
 			// Failed publications never regain authority, including on cleanup retry. A copy
 			// the store refused keeps the last view it saved; its newer tail reopens elsewhere.
-			if ((live.busy && !handoff) || !this.#ownsView(live) || isEmbeddedAppendRefused(live.sdk)) return;
+			if ((live.busy && !handoff) || !this.#ownsView(live) || latchedCopy(live.sdk)) return;
 			const view = this.#captureView(live);
 			if (!view) return;
 			await live.sdk.sessionManager.flush();
@@ -2319,7 +2339,7 @@ export class DesktopHost {
 		do {
 			live.viewPending = false;
 			// A refused copy cannot write; the last view saved before the refusal stays.
-			if (!this.#ownsView(live) || isEmbeddedAppendRefused(live.sdk)) return;
+			if (!this.#ownsView(live) || latchedCopy(live.sdk)) return;
 			await this.#flushSession(live, live);
 			if (!this.#ownsView(live)) return;
 			await this.#save();
@@ -2891,15 +2911,22 @@ export class DesktopHost {
 			? { ready: ready.promise, settle: () => ready.resolve() }
 			: undefined;
 		live.exclusiveViewHandoff = viewHandoff;
-		// Set when the store refused this operation's write. Its wording waits for the replacement below.
+		// Set when the store refused this operation's write, or could not confirm it. Its wording waits
+		// for the replacement below.
 		let staleError: Error | undefined;
+		// Set when the SDK refused to write because another process holds the conversation now.
+		let heldNow: SessionHeldError | undefined;
 		try {
 			if (retireGates) await live.gatePresenter?.withdrawAll();
 			return await operation(() => viewHandoff?.settle());
 		} catch (caught) {
 			// Any write this operation made may meet the store's refusal; say it plainly, once.
-			if (isEmbeddedAppendRefused(live.sdk)) staleError = new Error(STALE_TRANSCRIPT);
-			const error = staleError ?? caught;
+			const latched = latchedCopy(live.sdk);
+			if (latched) staleError = new Error(latchedText(latched));
+			// The copy opened without the conversation's claim (it timed out or failed open) and another
+			// process holds it now: nothing was written, and the row turns held below.
+			heldNow = latched ? undefined : heldRefusal(caught);
+			const error = staleError ?? (heldNow ? new HeldElsewhere(heldNow.holder) : caught);
 			if (
 				recordFailure &&
 				!live.errorOwner &&
@@ -2928,13 +2955,16 @@ export class DesktopHost {
 				if (live.exclusiveDone === done.promise) live.exclusiveDone = undefined;
 				if (this.#live.get(live.metadata.id) === live) this.#publish(live);
 				// The refusal lasts for this copy's lifetime. Replace it now, so the user sees the
-				// other surface's turns instead of a conversation that fails every write.
-				if (isEmbeddedAppendRefused(live.sdk)) {
+				// other surface's turns (or, held, the holder) instead of a conversation that fails every
+				// write.
+				const latched = latchedCopy(live.sdk);
+				if (latched || heldNow) {
 					const replacement = await this.#replaceStale(live);
 					// The request's error tells only what actually happened to the conversation.
-					if (staleError) {
-						staleError.message = STALE_OUTCOME[replacement];
-						if (live.errorOwner && live.error === STALE_TRANSCRIPT) live.error = staleError.message;
+					if (staleError && latched) {
+						const before = staleError.message;
+						staleError.message = latchedText(latched, replacement);
+						if (live.errorOwner && live.error === before) live.error = staleError.message;
 					}
 				}
 			}
@@ -3399,7 +3429,7 @@ export class DesktopHost {
 	async #refreshIfMoved(live: LiveSession): Promise<LiveSession> {
 		if (!this.#reloadable(live)) return this.#current(live);
 		const tail = await this.#transcriptTail(live);
-		const moved = isEmbeddedAppendRefused(live.sdk) || (tail !== undefined && tail.committed !== tail.held);
+		const moved = latchedCopy(live.sdk) !== undefined || (tail !== undefined && tail.committed !== tail.held);
 		// Re-check after the read: another request may have started work on this copy, or already
 		// replaced it, meanwhile.
 		if (!moved || !this.#reloadable(live)) return this.#current(live);

@@ -14,6 +14,7 @@ import {
 	createAgentSession,
 	probeSessionOwners,
 } from "@gajae-code/coding-agent/sdk";
+import { SessionManager } from "@gajae-code/coding-agent/session/session-manager";
 import { getAgentDir, setAgentDir } from "@gajae-code/utils";
 import { DesktopHost, type ReleaseTimings } from "../src/host";
 import {
@@ -24,7 +25,13 @@ import {
 	type DesktopSession,
 	parseRequest,
 } from "../src/protocol";
-import { holdInTerminal, installOwnershipPeers, ownershipPeersSupported, resumeInTerminal } from "./ownership-peers";
+import {
+	holdInTerminal,
+	installOwnershipPeers,
+	ownershipPeersSupported,
+	ownershipSlot,
+	resumeInTerminal,
+} from "./ownership-peers";
 
 /**
  * The app and a real second gjc process on one session, through the kernel claim both take under
@@ -426,6 +433,66 @@ describe.if(ownershipPeersSupported)("the app and a terminal on one session", ()
 			state: "held",
 			holder: { surface: "terminal", pid: terminal.pid },
 		});
+	}, 60_000);
+
+	test("a turn the SDK refuses because another process took the conversation hands the text back and shows it held", async () => {
+		const h = await fixture();
+		await h.restart();
+		// The app opens the conversation without its claim (as when a claim times out or fails open)...
+		ownershipSlot().mode = "off";
+		try {
+			await h.call("session.select", { sessionId: h.session.id });
+		} finally {
+			delete ownershipSlot().mode;
+		}
+		// ...and a terminal takes it meanwhile. The SDK refuses the next turn before it starts.
+		const terminal = await holdInTerminal(h.sdkSessionId);
+		const live = h.created.at(-1)!.session;
+		vi.spyOn(live, "prompt").mockRejectedValue(
+			new sdk.SessionHeldError(h.sdkSessionId, { surface: "terminal", pid: terminal.pid }),
+		);
+		const before = await Bun.file(h.file).text();
+		const refused = await h.request("prompt", { sessionId: h.session.id, text: "not sent" });
+		expect(refused).toMatchObject({ ok: false, connectionRefusal: "held", deliveryDisposition: "refused" });
+		expect(h.snapshot().sessions[0]?.connection).toEqual({
+			state: "held",
+			holder: { surface: "terminal", pid: terminal.pid },
+		});
+		expect(await Bun.file(h.file).text()).toBe(before);
+	}, 60_000);
+
+	test("a copy whose last write could not be confirmed is reopened before it is shown again", async () => {
+		const h = await fixture();
+		await h.call("session.select", { sessionId: h.session.id });
+		const live = h.created.at(-1)!.session;
+		vi.spyOn(sdk, "isEmbeddedWriteUncertain").mockImplementation(session => session === live);
+		const opened = h.created.length;
+		const shown = await h.call<DesktopSession>("session.select", { sessionId: h.session.id });
+		expect(shown.connection).toEqual({ state: "connected" });
+		expect(h.created).toHaveLength(opened + 1);
+		expect(userTexts(shown)).toEqual(["app turn"]);
+		await h.call("prompt", { sessionId: h.session.id, text: "after the reopen" });
+		expect(await Bun.file(h.file).text()).toContain("after the reopen");
+	}, 60_000);
+
+	test("an app-private transcript another process holds is not deleted", async () => {
+		const h = await fixture();
+		const directory = path.join(path.dirname(h.agentDir), "private");
+		const manager = SessionManager.create(h.projectDir, directory);
+		manager.appendMessage({ role: "user", content: [{ type: "text", text: "private turn" }], timestamp: 1 });
+		await manager.ensureOnDisk();
+		await manager.flush();
+		const file = manager.getSessionFile()!;
+		const sessionId = manager.getSessionId();
+		await manager.close();
+		await holdInTerminal(sessionId);
+		const refused = await sdk.deleteEmbeddedSession(file, { owner: { surface: "app" } }).then(
+			() => undefined,
+			(error: unknown) => error,
+		);
+		expect(refused).toBeInstanceOf(Error);
+		expect((refused as Error).cause).toBeInstanceOf(sdk.SessionHeldError);
+		expect(await Bun.file(file).exists()).toBe(true);
 	}, 60_000);
 
 	test("quitting the app frees its conversations for a terminal", async () => {

@@ -13,6 +13,7 @@ import { initializeLocalRoot } from "../internal-urls";
 import { usePostmortemSignalExitAuthority } from "../lsp/client";
 import { type InitializeExtensionsOptions, initializeExtensions } from "../modes/runtime-init";
 import { AgentRegistry } from "../registry/agent-registry";
+import { ManagedCommittedMutationError } from "../session/internal/managed-session-storage";
 import {
 	buildSessionContext,
 	type FileEntry,
@@ -696,16 +697,28 @@ export function isEmbeddedAppendRefused(session: Pick<CreateAgentSessionResult["
 }
 
 /**
- * The embedding must first release its writer and remove the durable catalog reference. A managed
+ * True once a write of this session found the transcript changed after it wrote
+ * (`ManagedCommittedMutationError`): the write may or may not have landed, and the session writes
+ * nothing more. Reopen the transcript to continue; never send the write again on its own.
+ */
+export function isEmbeddedWriteUncertain(
+	session: Pick<CreateAgentSessionResult["session"], "sessionManager">,
+): boolean {
+	return session.sessionManager.getLatchedPersistenceFailure() instanceof ManagedCommittedMutationError;
+}
+
+/**
+ * The embedding must first release its writer and remove the durable catalog reference. The
  * transcript is claimed under `owner`'s surface for the delete, so one another process holds is
  * refused (an `Error` whose `cause` is the `SessionHeldError`) and left as it was.
  */
 export async function deleteEmbeddedSession(
 	file: string,
-	options?: { managed: true; owner?: { readonly surface: SessionOwnerSurface } },
+	options?: { managed?: true; owner?: { readonly surface: SessionOwnerSurface } },
 ): Promise<void> {
-	if (options?.managed && (await Bun.file(file).exists()))
-		await SessionManager.deleteManagedCandidate(file, embeddedOwnership(options.owner));
+	const ownership = embeddedOwnership(options?.owner);
+	if (!options?.managed) return SessionManager.deleteExplicitCandidate(file, ownership);
+	if (await Bun.file(file).exists()) await SessionManager.deleteManagedCandidate(file, ownership);
 	// Managed deletion tombstones the verified name before artifact cleanup.
 	await new FileSessionStorage().deleteSessionWithArtifacts(file);
 }

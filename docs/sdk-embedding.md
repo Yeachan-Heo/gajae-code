@@ -506,14 +506,18 @@ place without claiming it, so a held conversation can still be forked. A transcr
 process holds is refused with `SessionHeldError` before anything is written; show it from
 `readEmbeddedTranscriptHistory` instead, name the holder with
 `sessionOwnerHolderPhrase(error.holder)`, and open it again once `probeSessionOwners` reports
-it free. `deleteEmbeddedSession(file, { managed: true })` claims the session for the delete
-and throws `SessionHeldError` for a held one, leaving it as it was. The claim ends when the
-session is disposed, and with the process however it ends.
+it free. `deleteEmbeddedSession(file, { managed: true, owner })` (or without `managed` for a
+transcript in the embedding's own directory) claims the session for the delete and refuses a
+held one, with the `SessionHeldError` as the error's `cause`, leaving it as it was. The claim
+ends when the session is disposed, and with the process however it ends.
 
 The store's compare-and-append refusal (`isEmbeddedAppendRefused`) stays the backstop for
 writers that ownership cannot see (a process in `observe` or `off`, an older gjc, a claim that
 failed open, an editor): an append from a position older than the file's newest entry is
 refused (`managed_append_identity_mismatch`), and that writer reopens to continue.
+`isEmbeddedWriteUncertain` reports the other lasting stop: a write that found the transcript
+changed after it wrote (`ManagedCommittedMutationError`) may or may not have landed; reopen the
+transcript, and never send that write again on your own.
 
 `initializeUI(options)` binds the host UI through SDK-owned extension initialization;
 embedders do not import terminal runtime initialization or completion providers.

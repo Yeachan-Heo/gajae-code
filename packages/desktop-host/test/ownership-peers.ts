@@ -12,9 +12,14 @@ import type { Subprocess } from "bun";
  */
 const peerScript = path.join(import.meta.dir, "fixtures", "ownership-peer.ts");
 /** The ownership modules' code-only test slot; the test preload fills it with an isolated home. */
-const slot = (globalThis as unknown as Record<symbol, { homeOverride?: string }>)[
+const slot = (globalThis as unknown as Record<symbol, { homeOverride?: string; mode?: string }>)[
 	Symbol.for("gajae-code.session-ownership.test-hooks.v1")
-] as { homeOverride?: string };
+] as { homeOverride?: string; mode?: "off" | "observe" | "enforce" };
+
+/** The same slot, for a test that needs a factory to take no claim (`mode: "off"`) for a moment. */
+export function ownershipSlot(): { mode?: "off" | "observe" | "enforce" } {
+	return slot;
+}
 
 export const ownershipPeersSupported = process.platform === "linux" || process.platform === "darwin";
 
