@@ -13,6 +13,7 @@ import {
 	type CreateAgentSessionOptions,
 	type CreateAgentSessionResult,
 	captureSessionView,
+	checkSessionHandover,
 	createAgentSession,
 	createEmbeddedAgentSession,
 	createSdkComposerObservation,
@@ -29,21 +30,26 @@ import {
 	getEmbeddedAvailableModels,
 	getSessionMessageEntryId,
 	getSettingsCatalog,
+	handOverSession,
 	type InputEventResult,
 	isEmbeddedAncestor,
 	isEmbeddedAppendRefused,
 	type JobObservationSnapshot,
 	listEmbeddedProjectSessions,
+	probeSessionOwners,
 	type QueuedInputSubmission,
 	readEmbeddedTranscriptHistory,
 	readEmbeddedTranscriptTail,
 	resolveManagedSessionScope,
+	resolveSessionOwnership,
 	restoreSessionView,
 	type SdkComposerObservation,
 	type SdkPreferenceOutcome,
 	SdkRevisionError,
 	type SdkSessionView,
+	type SessionHandoverCheck,
 	SessionHeldError,
+	type SessionOwnerClaim,
 	type SessionOwnerHolder,
 	type SettingCatalogItem,
 	Settings,
@@ -480,6 +486,11 @@ const UNPLACED_UNCHECKED = "The app could not look up this conversation's transc
 /** A remove-only request for a row the shared store has placed meanwhile: it opens now. */
 const PLACED_NOT_REMOVED =
 	"This conversation can be opened now, so it was not removed. Select it to continue, or delete it from the conversation's actions.";
+/** How often the selected held conversation is checked for its holder letting go (one probe). */
+const HELD_PROBE_MS = 3_000;
+/** A request on a conversation nobody holds that the app has not taken back yet. */
+const RELEASED =
+	"The app is not writing this conversation now. Choose Continue here (or select it again) to continue it in the app.";
 /** The SDK's held-session refusal behind `error`: thrown directly, or as the cause of a refused write. */
 function heldRefusal(error: unknown): SessionHeldError | undefined {
 	if (error instanceof SessionHeldError) return error;
@@ -685,10 +696,21 @@ export class DesktopHost {
 	/** History of conversations the app does not write, by catalog id; filled when they are shown. */
 	#readOnly = new Map<string, ReadOnlyView>();
 	/**
-	 * Rows another process holds the claim of, with that holder, from the SDK's last refusal to open
-	 * them for writing; never persisted.
+	 * Rows another process holds the claim of, with the SDK's last refusal to open them for writing
+	 * (it names the holder); never persisted.
 	 */
-	#held = new Map<string, SessionOwnerHolder | undefined>();
+	#held = new Map<string, SessionHeldError>();
+	/** Held rows whose holder is a broker-launched host that Continue here can close between turns. */
+	#handover = new Set<string>();
+	/**
+	 * Rows nobody holds now that the app does not hold either, with the holder that let go while the
+	 * app showed the row, when one did. Shown read-only until Continue here or a select takes them.
+	 */
+	#released = new Map<string, SessionOwnerHolder | undefined>();
+	/** The conversation the window shows, from the last `session.select`. */
+	#selected?: string;
+	/** The next check whether the selected held conversation's holder has let go. */
+	#heldProbe?: Timer;
 	/** Why each unplaced row an earlier build saved cannot open, from the last listing; never persisted. */
 	#unplaced = new Map<string, "outside" | "missing">();
 	/**
@@ -1245,7 +1267,9 @@ export class DesktopHost {
 		};
 	}
 	#connection(metadata: SavedSession): DesktopSessionConnection["state"] {
-		return metadata.disconnected ? "disconnected" : this.#held.has(metadata.id) ? "held" : "connected";
+		if (metadata.disconnected) return "disconnected";
+		if (this.#held.has(metadata.id)) return "held";
+		return this.#released.has(metadata.id) ? "released" : "connected";
 	}
 	#connectionDto(metadata: SavedSession): DesktopSessionConnection {
 		if (metadata.managed) {
@@ -1253,8 +1277,21 @@ export class DesktopHost {
 			return reason ? { state: "unavailable", reason } : { state: "unavailable" };
 		}
 		const state = this.#connection(metadata);
-		const holder = state === "held" ? this.#held.get(metadata.id) : undefined;
-		return holder ? { state, holder: { surface: holder.surface, pid: holder.pid } } : { state };
+		const named = (holder: SessionOwnerHolder | undefined) =>
+			holder ? { surface: holder.surface, pid: holder.pid } : undefined;
+		if (state === "held") {
+			const holder = named(this.#held.get(metadata.id)?.holder);
+			return {
+				state,
+				...(holder ? { holder } : {}),
+				...(this.#handover.has(metadata.id) ? { handover: true as const } : {}),
+			};
+		}
+		if (state === "released") {
+			const closedBy = named(this.#released.get(metadata.id));
+			return closedBy ? { state, closedBy } : { state };
+		}
+		return { state };
 	}
 	/** The app may open its own writer for this conversation. */
 	#writable(metadata: SavedSession): boolean {
@@ -1263,18 +1300,111 @@ export class DesktopHost {
 	#notWritable(metadata: SavedSession): ConnectionRefusal {
 		if (metadata.disconnected) return new ConnectionRefusal("disconnected", DISCONNECTED);
 		if (this.#disconnecting.has(metadata.id)) return new ConnectionRefusal("disconnecting", DISCONNECTING);
-		return new HeldElsewhere(this.#held.get(metadata.id));
+		if (this.#released.has(metadata.id)) return new ConnectionRefusal("released", RELEASED);
+		return new HeldElsewhere(this.#held.get(metadata.id)?.holder);
 	}
 	/**
 	 * The SDK refused to open this conversation because another process holds its claim: remember
-	 * the holder and show the conversation read-only from its transcript.
+	 * the refusal and show the conversation read-only from its transcript. Whether Continue here can
+	 * take it over is looked up afterwards, off the request (a host may take seconds to publish).
 	 */
 	async #markHeld(metadata: SavedSession, error: SessionHeldError): Promise<HeldElsewhere> {
-		this.#held.set(metadata.id, error.holder);
+		const previous = this.#held.get(metadata.id);
+		this.#held.set(metadata.id, error);
+		this.#released.delete(metadata.id);
+		if (previous?.holder?.pid !== error.holder?.pid) {
+			this.#handover.delete(metadata.id);
+			void this.#lookUpHandover(metadata, error);
+		}
 		await this.#loadReadOnly(metadata).catch(() => {});
+		this.#emitRow(metadata);
+		this.#scheduleHeldProbe();
+		return new HeldElsewhere(error.holder);
+	}
+	/** A full session frame for a row still in the catalog. */
+	#emitRow(metadata: SavedSession): void {
 		if (!this.#closed && this.#catalog.sessions.includes(metadata))
 			this.#emit({ type: "session", session: this.#dto(metadata) });
-		return new HeldElsewhere(error.holder);
+	}
+	/** Whether the holder `error` names is a broker-launched host Continue here can close between turns. */
+	async #lookUpHandover(metadata: SavedSession, error: SessionHeldError): Promise<void> {
+		let check: SessionHandoverCheck;
+		try {
+			check = await checkSessionHandover(error, this.agentDir);
+		} catch {
+			return;
+		}
+		// Only the refusal this lookup was for: a later one looks up its own holder.
+		if (this.#closed || this.#held.get(metadata.id) !== error) return;
+		if (check.target) this.#handover.add(metadata.id);
+		else this.#handover.delete(metadata.id);
+		if (!check.error) return this.#letGo(metadata);
+		this.#emitRow(metadata);
+	}
+	/**
+	 * While the selected conversation is held, check every few seconds whether its holder has let
+	 * go. One probe takes nothing and writes nothing.
+	 */
+	#scheduleHeldProbe(): void {
+		if (this.#heldProbe || this.#closed) return;
+		const selected = this.#selected;
+		if (!selected || !this.#held.has(selected)) return;
+		this.#heldProbe = setTimeout(() => {
+			this.#heldProbe = undefined;
+			void this.#probeHeld().finally(() => this.#scheduleHeldProbe());
+		}, HELD_PROBE_MS);
+		this.#heldProbe.unref?.();
+	}
+	/** Checks the selected held conversation now: a holder that let go leaves it released here. */
+	async #probeHeld(): Promise<void> {
+		const metadata = this.#catalog.sessions.find(session => session.id === this.#selected);
+		const refusal = metadata && this.#held.get(metadata.id);
+		if (!metadata || !refusal) return;
+		const probe = (await probeSessionOwners([refusal.sessionId]).catch(() => undefined))?.get(refusal.sessionId);
+		if (this.#closed || this.#held.get(metadata.id) !== refusal || !probe) return;
+		if (probe.state === "free" || (probe.state === "held" && probe.self)) return this.#letGo(metadata);
+		// Another process took it meanwhile: name that one instead.
+		if (probe.state === "held" && probe.holder && probe.holder.pid !== refusal.holder?.pid)
+			await this.#markHeld(metadata, new SessionHeldError(refusal.sessionId, probe.holder));
+	}
+	/** The holder let go: the row is released, naming who closed it, until Continue here takes it. */
+	#letGo(metadata: SavedSession): void {
+		const refusal = this.#held.get(metadata.id);
+		this.#held.delete(metadata.id);
+		this.#handover.delete(metadata.id);
+		this.#released.set(metadata.id, refusal?.holder);
+		this.#emitRow(metadata);
+	}
+	/**
+	 * Continue here: take the conversation in this app. A broker-launched host that holds it is
+	 * closed between turns first; any other holder is asked about again, as a select does.
+	 */
+	async #continue(metadata: SavedSession): Promise<DesktopSession> {
+		const refusal = this.#held.get(metadata.id);
+		let cover: SessionOwnerClaim | undefined;
+		if (refusal && this.#handover.has(metadata.id)) {
+			const outcome = await handOverSession(refusal, this.agentDir, resolveSessionOwnership(APP_OWNER));
+			if (outcome.kind === "refused") throw new Error(outcome.message);
+			cover = outcome.claim;
+		}
+		try {
+			this.#held.delete(metadata.id);
+			this.#handover.delete(metadata.id);
+			this.#released.delete(metadata.id);
+			const live = await this.#open(metadata);
+			this.#readOnly.delete(metadata.id);
+			this.#publish(live);
+		} catch (error) {
+			// Still (or again) held: an answer, shown by the row itself.
+			if (!(error instanceof HeldElsewhere)) {
+				this.#emitRow(metadata);
+				throw error;
+			}
+		} finally {
+			// The handover's claim covered the gap until the app's own open claimed; that open shares it.
+			cover?.release();
+		}
+		return this.#dto(metadata);
 	}
 	snapshot(): DesktopSnapshot {
 		return {
@@ -1855,15 +1985,38 @@ export class DesktopHost {
 		await this.#flushSession(live, live);
 		assertSource();
 		if (!sourceFile) throw new Error("Session has no persisted transcript");
-		const project = this.#catalog.projects.find(item => item.id === live.metadata.projectId)!;
-		const directory = await this.#sessionDirectory(project.path, live.metadata);
-		if (live.metadata.scope !== "managed") await fs.mkdir(directory, { recursive: true, mode: 0o700 });
+		return this.#forkCopy(live.metadata, sourceFile, assertSource, entryId);
+	}
+	/**
+	 * Fork a conversation another process holds: its whole transcript is read in place, without a
+	 * writer, and copied into a new conversation the app holds; the original stays with its holder.
+	 */
+	async #forkHeld(metadata: SavedSession, params: Record<string, unknown>): Promise<DesktopForkResult> {
+		if (params.entryId !== undefined) throw new Error("A conversation open in another process is forked whole");
+		if (!metadata.file) throw new Error("Session has no persisted transcript");
+		const sourceFile = this.#sessionPath(metadata.file, metadata.scope);
+		const assertSource = () => {
+			if (this.#closed || !this.#catalog.sessions.includes(metadata))
+				throw new Error("Source session changed while forking");
+		};
+		return this.#forkCopy(metadata, sourceFile, assertSource);
+	}
+	/** Copy `sourceFile` (optionally branched at `entryId`) into a new conversation the app holds. */
+	async #forkCopy(
+		source: SavedSession,
+		sourceFile: string,
+		assertSource: () => void,
+		entryId?: string,
+	): Promise<DesktopForkResult> {
+		const project = this.#catalog.projects.find(item => item.id === source.projectId)!;
+		const directory = await this.#sessionDirectory(project.path, source);
+		if (source.scope !== "managed") await fs.mkdir(directory, { recursive: true, mode: 0o700 });
 		const fork: SavedSession = {
 			id: crypto.randomUUID(),
-			projectId: live.metadata.projectId,
-			title: `${live.metadata.title.slice(0, 190)} (fork)`,
+			projectId: source.projectId,
+			title: `${source.title.slice(0, 190)} (fork)`,
 			starred: false,
-			...(live.metadata.scope === "managed" ? { scope: "managed" as const } : {}),
+			...(source.scope === "managed" ? { scope: "managed" as const } : {}),
 			createdAt: Date.now(),
 		};
 		let manager: SessionManager | undefined;
@@ -1888,9 +2041,7 @@ export class DesktopHost {
 				file: sourceFile,
 				cwd: project.path,
 				owner: APP_OWNER,
-				...(live.metadata.scope === "managed"
-					? { agentDir: this.agentDir, managed: true as const }
-					: { directory }),
+				...(source.scope === "managed" ? { agentDir: this.agentDir, managed: true as const } : { directory }),
 			});
 			this.#holdTranscript(manager);
 			const copiedId = manager.getSessionId();
@@ -1911,8 +2062,7 @@ export class DesktopHost {
 				if (result.cancelled) {
 					await this.#disposeCandidate(candidate);
 					candidate = undefined;
-					for (const file of ownedFiles)
-						await deleteEmbeddedSession(file, deleteOptions(fork.scope));
+					for (const file of ownedFiles) await deleteEmbeddedSession(file, deleteOptions(fork.scope));
 					return { cancelled: true };
 				}
 				selectedText = result.selectedText;
@@ -3068,6 +3218,10 @@ export class DesktopHost {
 						connectionGeneration: this.#connectionGeneration,
 					},
 				} satisfies DesktopActivityUpdate;
+			case "session.fork":
+				// Fork into a new conversation: the held original is read in place, never written.
+				if (this.#held.has(metadata.id) || this.#released.has(metadata.id)) return this.#forkHeld(metadata, params);
+				throw this.#notWritable(metadata);
 			case "session.delete": {
 				// The transcript goes first, under the SDK's claim of it for the delete: one another
 				// process holds is refused before anything is removed, and the row stays.
@@ -3302,6 +3456,12 @@ export class DesktopHost {
 		}
 		if (method === "shutdown") {
 			await this.close();
+			return null;
+		}
+		if (method === "app.focus") {
+			if (typeof params.focused !== "boolean") throw new Error("Invalid focused");
+			// Back in the window: whether the shown conversation's holder has let go is checked at once.
+			if (params.focused) await this.#probeHeld();
 			return null;
 		}
 		if (method === "composer.complete") return this.#complete(params);
@@ -3599,6 +3759,7 @@ export class DesktopHost {
 		const sessionMethods = [
 			"session.disconnect",
 			"session.connect",
+			"session.continue",
 			"session.select",
 			"session.rename",
 			"session.delete",
@@ -3657,14 +3818,20 @@ export class DesktopHost {
 			return this.#disconnect(metadata, params.confirm === true, arrival);
 		}
 		if (method === "session.connect") return this.#connect(metadata);
+		if (method === "session.select") this.#selected = metadata.id;
+		if (method === "session.continue") return this.#continue(metadata);
 		if (!this.#writable(metadata)) {
 			// A select may take the conversation back, so it first joins an open still in progress and
 			// answers as that does. Anything else is refused now.
 			const pending = method === "session.select" ? this.#opening.get(metadata.id) : undefined;
 			if (pending) await pending.catch(() => {});
-			// The process that held it may have let go since: selecting asks the SDK again.
-			if (method === "session.select" && !metadata.disconnected && !pending) this.#held.delete(metadata.id);
-			else return this.#dispatchReadOnly(request, metadata);
+			// The process that held it may have let go since, and a released row is the app's to take:
+			// selecting asks the SDK again.
+			if (method === "session.select" && !metadata.disconnected && !pending) {
+				this.#held.delete(metadata.id);
+				this.#handover.delete(metadata.id);
+				this.#released.delete(metadata.id);
+			} else return this.#dispatchReadOnly(request, metadata);
 		}
 		// A transcript another surface removed must not wedge its row. A session this host
 		// still owns keeps the normal delete path, which disposes it and tolerates the
@@ -3684,7 +3851,7 @@ export class DesktopHost {
 			// Another process holds it: answer as a read-only conversation. A delete is refused, with the
 			// holder named, and nothing is removed.
 			if (error instanceof HeldElsewhere && method === "session.delete")
-				throw new Error(heldDeleteText(this.#held.get(metadata.id)));
+				throw new Error(heldDeleteText(this.#held.get(metadata.id)?.holder));
 			if (error instanceof HeldElsewhere || !this.#writable(metadata))
 				return this.#dispatchReadOnly(request, metadata);
 			// The open failed again where an earlier reopen left the transcript shown in its place:
@@ -5057,6 +5224,8 @@ export class DesktopHost {
 		if (this.#init) await this.#init.catch(() => {});
 		if (this.#authPoll) clearTimeout(this.#authPoll);
 		this.#authPoll = undefined;
+		if (this.#heldProbe) clearTimeout(this.#heldProbe);
+		this.#heldProbe = undefined;
 		const authorizationClose = this.#authorization?.close();
 		// Attach a handler immediately while unrelated session cleanup drains.
 		void authorizationClose?.catch(() => {});

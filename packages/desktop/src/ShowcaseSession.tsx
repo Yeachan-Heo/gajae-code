@@ -4,7 +4,12 @@ import { Button, Modal, SessionRow } from "./components";
 import { type DeliveryRecovery, recoveryNotice } from "./delivery-recovery";
 import { type MessageKey, t } from "./i18n";
 import { DeleteConversationConfirmation, RecoveryCard, recoveryDiscardLabel } from "./RecoveryConversation";
-import { DisconnectConfirmation, disconnectConfirmTitle, SessionConnectionNotice } from "./SessionConnection";
+import {
+	DisconnectConfirmation,
+	disconnectConfirmTitle,
+	HeldConversationNotice,
+	SessionConnectionNotice,
+} from "./SessionConnection";
 import { SessionConnectionBadge } from "./SessionConnectionMark";
 
 function State({ caption, narrow, children }: { caption: MessageKey; narrow?: boolean; children: ReactNode }) {
@@ -80,9 +85,9 @@ export function ShowcaseSessionNav() {
 }
 
 // Fixture rows only: nothing here is requested from the Host.
-/** Fixture holders, named as a terminal's claim names them. */
+/** Fixture holders, named as their claims name them. */
 const TERMINAL_HOLDER = { surface: "terminal", pid: 4242 };
-const APP_HOLDER = { surface: "app", pid: 5151 };
+const HOST_HOLDER = { surface: "sdk-host", pid: 5151 };
 
 const row = (id: string, title: string, state: DesktopSessionConnection["state"]): DesktopSession => ({
 	id,
@@ -139,6 +144,7 @@ function ComposerArea({ children }: { children: ReactNode }) {
 
 function ShowcaseConnection() {
 	const none = () => {};
+	const heldActions = { onFork: none, onContinue: none, onView: none, onCancel: none };
 	return (
 		<section id="showcase-session-connection">
 			<h2>{t("connection.showcaseHeading")}</h2>
@@ -156,17 +162,48 @@ function ShowcaseConnection() {
 				</State>
 				<State caption="connection.showcaseHeld">
 					<ComposerArea>
-						<SessionConnectionNotice state="held" holder={TERMINAL_HOLDER} pending={false} onConnect={none} />
+						<HeldConversationNotice
+							connection={{ state: "held", holder: TERMINAL_HOLDER }}
+							viewing={false}
+							{...heldActions}
+						/>
 					</ComposerArea>
 				</State>
-				<State caption="connection.showcaseHeldApp">
+				<State caption="connection.showcaseHeldHost">
 					<ComposerArea>
-						<SessionConnectionNotice state="held" holder={APP_HOLDER} pending={false} onConnect={none} />
+						<HeldConversationNotice
+							connection={{ state: "held", holder: HOST_HOLDER, handover: true }}
+							viewing={false}
+							{...heldActions}
+						/>
 					</ComposerArea>
 				</State>
-				<State caption="connection.showcaseChecking">
+				<State caption="connection.showcaseHeldViewing">
 					<ComposerArea>
-						<SessionConnectionNotice state="held" holder={TERMINAL_HOLDER} pending onConnect={none} />
+						<HeldConversationNotice
+							connection={{ state: "held", holder: TERMINAL_HOLDER }}
+							viewing
+							{...heldActions}
+						/>
+					</ComposerArea>
+				</State>
+				<State caption="connection.showcaseClosed">
+					<ComposerArea>
+						<HeldConversationNotice
+							connection={{ state: "released", closedBy: TERMINAL_HOLDER }}
+							viewing={false}
+							{...heldActions}
+						/>
+					</ComposerArea>
+				</State>
+				<State caption="connection.showcaseContinuing">
+					<ComposerArea>
+						<HeldConversationNotice
+							connection={{ state: "held", holder: HOST_HOLDER, handover: true }}
+							viewing={false}
+							pending="continue"
+							{...heldActions}
+						/>
 					</ComposerArea>
 				</State>
 				<State caption="connection.showcaseOutside">

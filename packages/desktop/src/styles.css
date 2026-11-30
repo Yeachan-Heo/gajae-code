@@ -1158,6 +1158,10 @@ summary { cursor: pointer; padding: 8px 0; overflow-wrap: anywhere; }
 .connection-notice-text { flex: 1 1 auto; min-width: 0; display: grid; gap: 2px; word-break: keep-all; overflow-wrap: anywhere; }
 .connection-notice-text > span { color: var(--muted); font-size: 0.8125rem; }
 .connection-notice-action { flex: none; margin-left: auto; }
+/* The held conversation's choices, Fork first as in the terminal's warning; they wrap as a group. */
+.connection-notice-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 0.5rem; margin-left: auto; }
+.connection-notice-actions > .connection-notice-action { margin-left: 0; }
+.connection-notice-actions > .connection-notice-action[aria-disabled="true"] { cursor: progress; }
 /* Every label of either state reserves the button's width (one generated line each), so a pending
    label never reflows the text beside it and both states' buttons, and layouts, match. */
 .connection-notice-label { display: inline-flex; flex-direction: column; align-items: center; }

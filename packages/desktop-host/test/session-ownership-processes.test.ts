@@ -7,6 +7,7 @@ import { registerCustomApi, unregisterCustomApis } from "@gajae-code/ai";
 import { createMockModel } from "@gajae-code/ai/providers/mock";
 import { setModelPresetRegistryDisabled } from "@gajae-code/coding-agent/config/model-preset-registry";
 import { ModelRegistry } from "@gajae-code/coding-agent/config/model-registry";
+import * as sdk from "@gajae-code/coding-agent/sdk";
 import {
 	type CreateAgentSessionOptions,
 	type CreateAgentSessionResult,
@@ -16,6 +17,7 @@ import {
 import { getAgentDir, setAgentDir } from "@gajae-code/utils";
 import { DesktopHost } from "../src/host";
 import {
+	type DesktopForkResult,
 	type DesktopFrame,
 	type DesktopProject,
 	type DesktopRequest,
@@ -205,6 +207,98 @@ describe.if(ownershipPeersSupported)("the app and a terminal on one session", ()
 			holder: { surface: "app", pid: process.pid },
 		});
 		expect(await Bun.file(h.file).text()).toBe(before);
+	}, 60_000);
+
+	test("when the terminal lets go, the app says who closed it, and Continue here takes it into the app", async () => {
+		const h = await fixture();
+		await h.restart();
+		const terminal = await holdInTerminal(h.sdkSessionId);
+		await h.call("session.select", { sessionId: h.session.id });
+		await terminal.kill();
+		// Back in the window: the Host checks at once instead of waiting for its next probe.
+		await h.call("app.focus", { focused: true });
+		expect(h.snapshot().sessions[0]?.connection).toEqual({
+			state: "released",
+			closedBy: { surface: "terminal", pid: terminal.pid },
+		});
+		// Still not the app's: nothing is written until the user continues here.
+		const prompt = await h.request("prompt", { sessionId: h.session.id, text: "not yet" });
+		expect(prompt).toMatchObject({ ok: false, connectionRefusal: "released" });
+		const continued = await h.call<DesktopSession>("session.continue", { sessionId: h.session.id });
+		expect(continued.connection).toEqual({ state: "connected" });
+		await h.call("prompt", { sessionId: h.session.id, text: "continued here" });
+		expect(await Bun.file(h.file).text()).toContain("continued here");
+	}, 60_000);
+
+	test("without a window focus, the selected held conversation is still checked every few seconds", async () => {
+		const h = await fixture();
+		await h.restart();
+		const terminal = await holdInTerminal(h.sdkSessionId);
+		await h.call("session.select", { sessionId: h.session.id });
+		await terminal.kill();
+		for (let attempt = 0; attempt < 100 && h.snapshot().sessions[0]?.connection?.state !== "released"; attempt++)
+			await Bun.sleep(100);
+		expect(h.snapshot().sessions[0]?.connection?.state).toBe("released");
+	}, 60_000);
+
+	test("Fork into a new conversation copies a held conversation; the original stays with the terminal", async () => {
+		const h = await fixture();
+		await h.restart();
+		const terminal = await holdInTerminal(h.sdkSessionId);
+		await h.call("session.select", { sessionId: h.session.id });
+		const before = await Bun.file(h.file).text();
+		const forked = await h.call<DesktopForkResult>("session.fork", { sessionId: h.session.id });
+		if (forked.cancelled) throw new Error("The fork was cancelled");
+		expect(forked.session.id).not.toBe(h.session.id);
+		expect(forked.session.connection).toEqual({ state: "connected" });
+		expect(userTexts(forked.session)).toEqual(["app turn"]);
+		await h.call("session.select", { sessionId: forked.session.id });
+		await h.call("prompt", { sessionId: forked.session.id, text: "in the fork" });
+		// The original is untouched and still the terminal's.
+		expect(await Bun.file(h.file).text()).toBe(before);
+		expect(h.snapshot().sessions.find(session => session.id === h.session.id)?.connection).toEqual({
+			state: "held",
+			holder: { surface: "terminal", pid: terminal.pid },
+		});
+	}, 60_000);
+
+	test("Continue here is offered only for a broker-launched host, and closes it between turns", async () => {
+		const h = await fixture();
+		await h.restart();
+		const host = await holdInTerminal(h.sdkSessionId);
+		// The holder stands in for a host the SDK broker launched; the SDK's own tests cover how the
+		// session index names one and how the broker closes it.
+		const check = vi.spyOn(sdk, "checkSessionHandover").mockImplementation(async error => ({
+			error,
+			target: {
+				sessionId: error.sessionId,
+				agentDir: h.agentDir,
+				cwd: h.projectDir,
+				endpointGeneration: 1,
+				endpointIncarnation: "fixture",
+			},
+		}));
+		const handOver = vi
+			.spyOn(sdk, "handOverSession")
+			.mockResolvedValueOnce({ kind: "refused", message: sdk.SESSION_HANDOVER_BUSY_MESSAGE })
+			.mockImplementationOnce(async () => {
+				await host.kill();
+				return { kind: "closed", claim: undefined };
+			});
+		await h.call("session.select", { sessionId: h.session.id });
+		for (let attempt = 0; attempt < 100 && !h.snapshot().sessions[0]?.connection?.handover; attempt++)
+			await Bun.sleep(20);
+		expect(h.snapshot().sessions[0]?.connection).toMatchObject({ state: "held", handover: true });
+		expect(check).toHaveBeenCalled();
+		// A host running a turn refuses; the conversation stays with it.
+		await expect(h.call("session.continue", { sessionId: h.session.id })).rejects.toThrow(
+			sdk.SESSION_HANDOVER_BUSY_MESSAGE,
+		);
+		expect(h.snapshot().sessions[0]?.connection?.state).toBe("held");
+		const continued = await h.call<DesktopSession>("session.continue", { sessionId: h.session.id });
+		expect(continued.connection).toEqual({ state: "connected" });
+		expect(handOver).toHaveBeenCalledTimes(2);
+		expect(handOver.mock.calls[1]?.[2]).toMatchObject({ surface: "app" });
 	}, 60_000);
 
 	test("quitting the app frees its conversations for a terminal", async () => {

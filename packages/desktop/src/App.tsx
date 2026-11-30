@@ -125,7 +125,12 @@ import { ProvidersSummary } from "./ProvidersPanel";
 import { ReasoningSelect } from "./ReasoningSelect";
 import { DeleteConversationConfirmation, RecoveryCard, recoveryDiscardLabel } from "./RecoveryConversation";
 import { Select } from "./Select";
-import { DisconnectConfirmation, disconnectConfirmTitle, SessionConnectionNotice } from "./SessionConnection";
+import {
+	DisconnectConfirmation,
+	disconnectConfirmTitle,
+	HeldConversationNotice,
+	SessionConnectionNotice,
+} from "./SessionConnection";
 import { connectionState, holderPhrase, SessionConnectionBadge } from "./SessionConnectionMark";
 import { SessionHudPanel } from "./SessionHudPanel";
 import { hasSessionWorkContent, SessionWorkPanel } from "./SessionWorkPanel";
@@ -254,6 +259,15 @@ export default function App() {
 	const selectionGeneration = useRef(0);
 	if (selectedRef.current !== selected) selectionGeneration.current += 1;
 	selectedRef.current = selected;
+	/** The conversation shown before the current one, where Cancel on a held conversation returns. */
+	const previousSelection = useRef("");
+	/**
+	 * Held conversations the user chose to view read-only, by the holder's pid at that time: a new
+	 * holder asks again.
+	 */
+	const [readOnlyViews, setReadOnlyViews] = useState<Record<string, number>>({});
+	/** A held conversation's Fork or Continue here in flight. */
+	const [heldPending, setHeldPending] = useState<Record<string, "fork" | "continue">>({});
 	const [activity, setActivity] = useState<DesktopActivityUpdate | null>(null);
 	const [activityDetail, setActivityDetail] = useState<DesktopActivityDetail | null>(null);
 	const [mcp, setMcp] = useState<{ sessionId: string; value: DesktopMcpSnapshot } | null>(null);
@@ -1112,6 +1126,19 @@ export default function App() {
 		window.addEventListener("focus", lookForConversations);
 		return () => window.removeEventListener("focus", lookForConversations);
 	}, [connected]);
+	// The Host checks at once whether a held conversation's holder let go when the window comes back.
+	useEffect(() => {
+		if (!connected) return;
+		const tell = (focused: boolean) => () => void request("app.focus", { focused }).catch(() => {});
+		const focus = tell(true);
+		const blur = tell(false);
+		window.addEventListener("focus", focus);
+		window.addEventListener("blur", blur);
+		return () => {
+			window.removeEventListener("focus", focus);
+			window.removeEventListener("blur", blur);
+		};
+	}, [connected]);
 	useEffect(() => {
 		setActivity(null);
 		if (!selected || !connected) return;
@@ -1489,6 +1516,7 @@ export default function App() {
 		});
 	const select = (item: DesktopSession) => {
 		if (!connected) return;
+		if (selectedRef.current && selectedRef.current !== item.id) previousSelection.current = selectedRef.current;
 		setSelected(item.id);
 		setOpening(item.id);
 		void call("session.select", { sessionId: item.id }, `select:${item.id}`).finally(() => {
@@ -1802,6 +1830,43 @@ export default function App() {
 					: t("connection.stillHeld", { holder: holderPhrase(connected.connection.holder) }),
 			);
 		});
+	/** A held conversation's Fork or Continue here, run in the conversation's connection scope. */
+	const heldAction = (sessionId: string, kind: "fork" | "continue", action: () => Promise<void>) => {
+		if (heldPending[sessionId]) return;
+		setHeldPending(previous => ({ ...previous, [sessionId]: kind }));
+		void run(connectionScope(sessionId), action).finally(() =>
+			setHeldPending(previous => {
+				const next = { ...previous };
+				delete next[sessionId];
+				return next;
+			}),
+		);
+	};
+	/** Fork into a new conversation: the held original is copied, and the copy opens here. */
+	const forkHeld = (sessionId: string) =>
+		heldAction(sessionId, "fork", async () => {
+			const value = await request<DesktopForkResult>("session.fork", { sessionId });
+			if (value.cancelled || selectedRef.current !== sessionId) return;
+			await request<DesktopSession>("session.select", { sessionId: value.session.id });
+			if (selectedRef.current === sessionId) setSelected(value.session.id);
+		});
+	/** Continue here: take the conversation into the app (closing a broker-launched host between turns). */
+	const continueHere = (sessionId: string) =>
+		heldAction(sessionId, "continue", async () => {
+			await request<DesktopSession>("session.continue", { sessionId });
+		});
+	/** View read-only: fold the held notice to one line for as long as this holder has it. */
+	const viewReadOnly = (item: DesktopSession) =>
+		setReadOnlyViews(previous => ({
+			...previous,
+			[item.id]: item.connection?.state === "held" ? (item.connection.holder?.pid ?? 0) : 0,
+		}));
+	/** Cancel: back to the conversation shown before this one, or to none. */
+	const leaveHeld = (sessionId: string) => {
+		const previous = snapshot?.sessions.find(item => item.id === previousSelection.current && item.id !== sessionId);
+		if (previous) select(previous);
+		else setSelected("");
+	};
 	/** Without `confirm` the Host refuses to stop work and says what Disconnect would stop. */
 	const disconnectSession = (sessionId: string, confirm = false) =>
 		void run(connectionScope(sessionId), async () => {
@@ -3106,10 +3171,25 @@ export default function App() {
 								{recoveries.filter(item => item.sessionId === session.id).map(recoveryPanel)}
 
 								<div className="composer-area">
-									{!writable && session.connection && session.connection.state !== "connected" ? (
+									{session.connection &&
+									(session.connection.state === "held" || session.connection.state === "released") ? (
+										<HeldConversationNotice
+											connection={session.connection}
+											viewing={
+												session.connection.state === "held" &&
+												readOnlyViews[session.id] === (session.connection.holder?.pid ?? 0)
+											}
+											pending={heldPending[session.id]}
+											onFork={() => forkHeld(session.id)}
+											onContinue={() => continueHere(session.id)}
+											onView={() => viewReadOnly(session)}
+											onCancel={() => leaveHeld(session.id)}
+										/>
+									) : session.connection &&
+										(session.connection.state === "disconnected" ||
+											session.connection.state === "unavailable") ? (
 										<SessionConnectionNotice
 											state={session.connection.state}
-											holder={session.connection.holder}
 											reason={session.connection.reason}
 											onRemove={() => {
 												setDeleteRemovesOnly(true);

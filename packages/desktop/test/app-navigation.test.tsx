@@ -1292,7 +1292,7 @@ suite("mounted desktop navigation", () => {
 		} finally { await context.close(); }
 	}, 30000);
 
-	test("a conversation another process has open is read-only and can be checked again", async () => {
+	test("a conversation another process holds asks what to do, then is taken back once its holder lets go", async () => {
 		const { context, page } = await fixture();
 		try {
 			await page.click('.session-select[title="Oldest conversation · Idle"]');
@@ -1301,22 +1301,50 @@ suite("mounted desktop navigation", () => {
 				const session = window.navigationFixture.snapshot().sessions.find(item => item.id === "old")!;
 				window.navigationFixture.emit({ type: "session", session: { ...session, controlGeneration: null, connection: { state: "held", holder: { surface: "terminal", pid: 4242 } } } });
 			});
-			await page.waitForSelector(".connection-notice");
+			await page.waitForSelector('.connection-notice[data-state="held"]');
 			expect(await page.$eval(".connection-notice", node => node.textContent)).toContain("This conversation is open in another process");
 			// The app names the holder as the terminal's warning does.
 			expect(await page.$eval(".connection-notice", node => node.textContent)).toContain("another terminal (pid 4242)");
 			expect(await page.$eval(".toolbar .connection-badge", node => node.textContent)).toBe("Open in another process");
-			// Still open there: the answer says so instead of looking like nothing happened.
-			await page.evaluate(() => window.navigationFixture.setHeld(["old"]));
-			await page.evaluate(() => [...document.querySelectorAll<HTMLButtonElement>(".connection-notice button")].find(button => button.textContent === "Check again")?.click());
-			await heldRequest(page, "session.connect");
-			await page.waitForFunction(() => document.querySelector(".conversation .notice")?.textContent?.includes("still open for writing"));
+			expect(await page.$$eval(".connection-notice-action", nodes => nodes.map(node => node.textContent))).toEqual([
+				"Fork into a new conversation",
+				"View read-only",
+				"Cancel",
+			]);
+			// View read-only folds the question to one line; the history stays readable.
+			await page.click('.connection-notice [data-action="view"]');
+			await page.waitForSelector(".connection-notice[data-viewing]");
+			expect(await page.$eval(".connection-notice strong", node => node.textContent)).toBe("Read-only · open in another terminal (pid 4242)");
 			expect(await page.$(".composer textarea")).toBeNull();
-			await page.evaluate(() => window.navigationFixture.setHeld([]));
-			await page.evaluate(() => [...document.querySelectorAll<HTMLButtonElement>(".connection-notice button")].find(button => button.textContent === "Check again")?.click());
-			await heldRequest(page, "session.connect", 2);
+			// The terminal closes it: the Host says so, and Continue here takes it into the app.
+			await page.evaluate(() => {
+				const session = window.navigationFixture.snapshot().sessions.find(item => item.id === "old")!;
+				window.navigationFixture.emit({ type: "session", session: { ...session, controlGeneration: null, connection: { state: "released", closedBy: { surface: "terminal", pid: 4242 } } } });
+			});
+			await page.waitForSelector('.connection-notice[data-state="released"]');
+			expect(await page.$eval(".connection-notice strong", node => node.textContent)).toBe("Another terminal (pid 4242) closed this conversation.");
+			await page.click('.connection-notice [data-action="continue"]');
+			await heldRequest(page, "session.continue");
 			await page.waitForSelector(".composer textarea");
-			expect(await page.$(".conversation .notice")).toBeNull();
+			expect(await page.$(".connection-notice")).toBeNull();
+		} finally { await context.close(); }
+	}, 30000);
+
+	test("Cancel on a held conversation goes back to the conversation shown before it", async () => {
+		const { context, page } = await fixture();
+		try {
+			await page.click('.session-select[title="Newest conversation · Done"]');
+			await page.waitForSelector('.session-select[title="Newest conversation · Done"][aria-current="page"]');
+			await page.click('.session-select[title="Oldest conversation · Idle"]');
+			await page.waitForSelector(".composer textarea");
+			await page.evaluate(() => {
+				const session = window.navigationFixture.snapshot().sessions.find(item => item.id === "old")!;
+				window.navigationFixture.emit({ type: "session", session: { ...session, controlGeneration: null, connection: { state: "held", holder: { surface: "app", pid: 5151 } } } });
+			});
+			await page.waitForSelector('.connection-notice[data-state="held"]');
+			expect(await page.$eval(".connection-notice", node => node.textContent)).toContain("the Gajae Code app (pid 5151)");
+			await page.click('.connection-notice [data-action="cancel"]');
+			await page.waitForSelector('.session-select[title="Newest conversation · Done"][aria-current="page"]');
 		} finally { await context.close(); }
 	}, 30000);
 });

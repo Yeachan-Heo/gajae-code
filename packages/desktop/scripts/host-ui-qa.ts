@@ -164,6 +164,8 @@ const allowed = new Set<DesktopMethod>([
 	"session.revision",
 	"session.disconnect",
 	"session.connect",
+	"session.continue",
+	"app.focus",
 	// Allowed so the failure path is exercised: the isolated QA home has no
 	// provider credentials, so a prompt fails before any network call.
 	"prompt",

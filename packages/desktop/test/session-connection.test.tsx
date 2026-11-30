@@ -183,32 +183,74 @@ suite("Session connection", () => {
 		try {
 			await mount(
 				page,
-				`import { SessionConnectionNotice } from '/src/SessionConnection.tsx';
+				`import { HeldConversationNotice } from '/src/SessionConnection.tsx';
 				import { SessionConnectionBadge, SessionConnectionMark } from '/src/SessionConnectionMark.tsx';`,
-				`const holders = { terminal: { surface: 'terminal', pid: 4242 }, host: { surface: 'sdk-host', pid: 77 }, none: undefined };
-				const held = holder => ({ connection: holder ? { state: 'held', holder } : { state: 'held' } });
-				ReactDOM.createRoot(root).render(Object.entries(holders).map(([key, holder]) =>
+				`window.chosen = [];
+				const actions = key => ({
+					onFork: () => window.chosen.push(key + ':fork'),
+					onContinue: () => window.chosen.push(key + ':continue'),
+					onView: () => window.chosen.push(key + ':view'),
+					onCancel: () => window.chosen.push(key + ':cancel'),
+				});
+				const rows = {
+					terminal: { state: 'held', holder: { surface: 'terminal', pid: 4242 } },
+					host: { state: 'held', holder: { surface: 'sdk-host', pid: 77 }, handover: true },
+					none: { state: 'held' },
+					viewing: { state: 'held', holder: { surface: 'terminal', pid: 4242 } },
+					closed: { state: 'released', closedBy: { surface: 'terminal', pid: 4242 } },
+				};
+				ReactDOM.createRoot(root).render(Object.entries(rows).map(([key, connection]) =>
 					h('section', { key, 'data-holder': key },
-						h(SessionConnectionNotice, { state: 'held', holder, pending: false, onConnect: () => {} }),
-						h(SessionConnectionBadge, { session: held(holder) }),
-						h(SessionConnectionMark, { session: held(holder) }))));`,
+						h(HeldConversationNotice, { connection, viewing: key === 'viewing', ...actions(key) }),
+						h(SessionConnectionBadge, { session: { connection } }),
+						h(SessionConnectionMark, { session: { connection } }))));`,
 			);
-			await page.waitForSelector('[data-holder="none"] .connection-notice');
+			await page.waitForSelector('[data-holder="closed"] .connection-notice');
 			const read = (holder: string) =>
 				page.$eval(`[data-holder="${holder}"]`, node => ({
 					notice: node.querySelector(".connection-notice strong")?.textContent,
 					body: node.querySelector(".connection-notice-text span")?.textContent ?? "",
+					actions: [...node.querySelectorAll(".connection-notice-action")].map(item => item.textContent),
 					badge: node.querySelector(".connection-badge")?.textContent,
 					mark: node.querySelector(".connection-mark")?.getAttribute("title"),
 				}));
+			// Worded as the terminal's held-session warning, with the app's read-only view as a third choice.
 			expect(await read("terminal")).toEqual({
 				notice: "This conversation is open in another process",
 				body: "It is open for writing in another terminal (pid 4242). Only one process can write a conversation at a time.",
+				actions: ["Fork into a new conversation", "View read-only", "Cancel"],
 				badge: "Open in another process",
 				mark: "open in another process",
 			});
-			expect((await read("host")).body).toContain("an SDK session host (pid 77)");
+			// Continue here only for a host the broker launched.
+			expect(await read("host")).toMatchObject({
+				body: expect.stringContaining("an SDK session host (pid 77)"),
+				actions: ["Fork into a new conversation", "Continue here", "View read-only", "Cancel"],
+			});
 			expect((await read("none")).body).toContain("another gjc process");
+			expect(await read("viewing")).toMatchObject({
+				notice: "Read-only · open in another terminal (pid 4242)",
+				actions: ["Fork into a new conversation"],
+			});
+			expect(await read("closed")).toMatchObject({
+				notice: "Another terminal (pid 4242) closed this conversation.",
+				actions: ["Continue here"],
+			});
+			for (const [key, action] of [
+				["terminal", "fork"],
+				["host", "continue"],
+				["terminal", "view"],
+				["terminal", "cancel"],
+				["closed", "continue"],
+			] as const)
+				await page.click(`[data-holder="${key}"] [data-action="${action}"]`);
+			expect(await page.evaluate(() => (window as unknown as { chosen: string[] }).chosen)).toEqual([
+				"terminal:fork",
+				"host:continue",
+				"terminal:view",
+				"terminal:cancel",
+				"closed:continue",
+			]);
 		} finally {
 			await context.close();
 		}
@@ -280,7 +322,7 @@ suite("Session connection", () => {
 				`import { SessionConnectionNotice } from '/src/SessionConnection.tsx';`,
 				`const notice = state => h(SessionConnectionNotice, { state, pending: false, onConnect: () => {} });
 				ReactDOM.createRoot(root).render([432, 632].map(width =>
-					h('div', { key: width, 'data-width': width, style: { width: width + 'px' } }, notice('disconnected'), notice('held'))));`,
+					h('div', { key: width, 'data-width': width, style: { width: width + 'px' } }, notice('disconnected'), notice('unavailable'))));`,
 			);
 			await page.waitForSelector(".connection-notice");
 			const layouts: Record<string, unknown> = {};
@@ -318,15 +360,13 @@ suite("Session connection", () => {
 				}
 			}
 			for (const [key, value] of Object.entries(layouts)) {
-				const [disconnected, held] = value as Array<Record<string, boolean>>;
-				expect({ key, ...disconnected }).toMatchObject({
-					key,
-					iconBesideTitle: true,
-					iconLevelWithTitle: true,
-					buttonClearOfIcon: true,
-				});
-				// The two sibling states lay out the same way at the same width.
-				expect({ key, ...held }).toEqual({ key, ...disconnected });
+				for (const notice of value as Array<Record<string, boolean>>)
+					expect({ key, ...notice }).toMatchObject({
+						key,
+						iconBesideTitle: true,
+						iconLevelWithTitle: true,
+						buttonClearOfIcon: true,
+					});
 			}
 		} finally {
 			await closeComponentFixture(context, page);
@@ -377,12 +417,12 @@ suite("Session connection", () => {
 				`const calls = [];
 				window.connectCalls = calls;
 				function Fixture() {
-					const [pending, setPending] = React.useState({ disconnected: false, held: false });
+					const [pending, setPending] = React.useState({ disconnected: false });
 					const notice = state => h(SessionConnectionNotice, { state, pending: pending[state], onConnect: () => {
 						calls.push(state);
 						setPending(previous => ({ ...previous, [state]: true }));
 					} });
-					return h('div', { style: { width: '632px' } }, notice('disconnected'), notice('held'));
+					return h('div', { style: { width: '632px' } }, notice('disconnected'));
 				}
 				ReactDOM.createRoot(root).render(h(Fixture));`,
 			);
@@ -392,10 +432,7 @@ suite("Session connection", () => {
 					button: Math.round(notice.querySelector(".connection-notice-action")!.getBoundingClientRect().width * 10) / 10,
 					text: Math.round(notice.querySelector(".connection-notice-text")!.getBoundingClientRect().width * 10) / 10,
 				}));
-			for (const [state, idle, busy] of [
-				["disconnected", "Connect", "Connecting…"],
-				["held", "Check again", "Checking…"],
-			] as const) {
+			for (const [state, idle, busy] of [["disconnected", "Connect", "Connecting…"]] as const) {
 				const before = await geometry(state);
 				const button = `.connection-notice[data-state="${state}"] .connection-notice-action`;
 				expect(await page.$eval(button, node => node.textContent)).toBe(idle);
@@ -426,7 +463,6 @@ suite("Session connection", () => {
 			}
 			expect(await page.evaluate(() => (window as unknown as { connectCalls: string[] }).connectCalls)).toEqual([
 				"disconnected",
-				"held",
 			]);
 			// The accessible name is the visible label only: the reserved width adds no text.
 			const snapshot = await page.accessibility.snapshot({
@@ -474,12 +510,12 @@ suite("Session connection", () => {
 				import { ProviderOnboardingNotice } from '/src/ProviderOnboardingNotice.tsx';`,
 				`ReactDOM.createRoot(root).render(h('div', { style: { width: '632px' } },
 					h(SessionConnectionNotice, { state: 'disconnected', pending: false, onConnect: () => {} }),
-					h(SessionConnectionNotice, { state: 'held', holder: { surface: 'terminal', pid: 4242 }, pending: false, onConnect: () => {} }),
+					h(SessionConnectionNotice, { state: 'unavailable', reason: 'missing', pending: false, onConnect: () => {}, onRemove: () => {} }),
 					h(ProviderOnboardingNotice, { onConnect: () => {} })));`,
 			);
 			const notices = [
 				['.connection-notice[data-state="disconnected"]', ".connection-notice-text > span", "your draft is kept"],
-				['.connection-notice[data-state="held"]', ".connection-notice-text > span", "Only one process can write a conversation at a time."],
+				['.connection-notice[data-state="unavailable"]', ".connection-notice-text > span", "may have been deleted or moved"],
 				[".provider-notice", ".provider-notice-text > span", "Connect an account or add an API key"],
 			] as const;
 			const shown = (notice: string, body: string) =>

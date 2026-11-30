@@ -15,6 +15,7 @@ export function connectionState(session: Pick<DesktopSession, "connection"> | un
 export const connectionIcons = {
 	disconnected: Unplug,
 	held: SquareTerminal,
+	released: Unplug,
 	unavailable: FileQuestionMark,
 } as const;
 
@@ -53,7 +54,9 @@ export function SessionConnectionBadge({ session }: { session: Pick<DesktopSessi
 					? "connection.badgeDisconnected"
 					: state === "unavailable"
 						? "connection.badgeUnavailable"
-						: "connection.badgeHeld",
+						: state === "released"
+							? "connection.badgeReleased"
+							: "connection.badgeHeld",
 			)}
 		</span>
 	);
@@ -65,6 +68,7 @@ export function connectionMarkLabel(session: Pick<DesktopSession, "connection">)
 	if (state === "connected") return "";
 	if (state === "disconnected") return t("connection.markDisconnected");
 	if (state === "unavailable") return t("connection.markUnavailable");
+	if (state === "released") return t("connection.markReleased");
 	return t("connection.markHeld");
 }
 

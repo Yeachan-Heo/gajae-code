@@ -577,6 +577,8 @@ fn encode_engine_request(request: &Value) -> Result<Vec<u8>, String> {
 			| "session.export"
 			| "session.disconnect"
 			| "session.connect"
+			| "session.continue"
+			| "app.focus"
 			| "prompt"
 			| "abort"
 			| "models.list"

@@ -25,6 +25,8 @@ export const DESKTOP_METHODS = [
 	"session.export",
 	"session.disconnect",
 	"session.connect",
+	"session.continue",
+	"app.focus",
 	"prompt",
 	"abort",
 	"models.list",
@@ -253,7 +255,13 @@ export interface DesktopSession {
  * removed. The session's `connection` state already says `held`, `disconnected` and
  * `unavailable`.
  */
-export type DesktopConnectionRefusal = "held" | "disconnected" | "disconnecting" | "unavailable" | "placed";
+export type DesktopConnectionRefusal =
+	| "held"
+	| "released"
+	| "disconnected"
+	| "disconnecting"
+	| "unavailable"
+	| "placed";
 
 /** The process that holds a conversation's claim, as that claim names it. */
 export interface DesktopSessionHolder {
@@ -267,14 +275,17 @@ export interface DesktopSessionHolder {
  * when the conversation is used. `disconnected`: the user released it (`session.disconnect`) so
  * another surface, such as the terminal, can continue it; it survives restarts, its history is read
  * from the transcript and nothing can be sent until `session.connect`. `held`: another gjc process
- * holds its claim, so the app shows it read-only; selecting it asks again.
+ * holds its claim, so the app shows it read-only; while it is the selected conversation the Host
+ * checks again every few seconds and on window focus. `released`: nobody holds it now, and the app
+ * does not either: it is shown read-only until `session.continue` (Continue here) or a select
+ * takes it.
  */
 export interface DesktopSessionConnection {
 	/**
 	 * `unavailable`: a row an earlier build saved without a transcript path that the shared store
 	 * cannot place, so nothing can open it; it can only be removed from the list.
 	 */
-	state: "connected" | "disconnected" | "held" | "unavailable";
+	state: "connected" | "disconnected" | "held" | "released" | "unavailable";
 	/**
 	 * Only with `unavailable`, once a listing has said why: the transcript is kept in the project's
 	 * `.gjc` folder, outside the store (`outside`), or was not found (`missing`).
@@ -282,6 +293,13 @@ export interface DesktopSessionConnection {
 	reason?: "outside" | "missing";
 	/** Only with `held`, when its claim names it: the process that holds the conversation. */
 	holder?: DesktopSessionHolder;
+	/**
+	 * Only with `held`: the holder is a host the SDK broker launched (for a phone, a chat or an
+	 * editor), so `session.continue` can close it between turns and continue here.
+	 */
+	handover?: true;
+	/** Only with `released`: the process that held it, when it let go while the app showed it. */
+	closedBy?: DesktopSessionHolder;
 }
 
 /**
