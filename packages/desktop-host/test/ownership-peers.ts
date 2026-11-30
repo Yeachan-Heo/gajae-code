@@ -57,11 +57,11 @@ export interface Peer {
 }
 
 /** Starts a peer, with `HOME` at the shared owners home and no gjc or XDG overrides. */
-export async function startPeer(variables: Record<string, string>): Promise<Peer> {
+export async function startPeer(variables: Record<string, string>, script = peerScript): Promise<Peer> {
 	const env: Record<string, string | undefined> = { ...process.env, HOME: home, ...variables };
 	for (const key of Object.keys(env))
 		if (key.startsWith("XDG_") || /^(GJC|PI)_(CONFIG|CODING_AGENT)_DIR$/.test(key)) delete env[key];
-	const peer = Bun.spawn([process.execPath, peerScript], {
+	const peer = Bun.spawn([process.execPath, script], {
 		cwd: import.meta.dir,
 		env,
 		stdin: "pipe",
@@ -101,6 +101,29 @@ export async function holdInTerminal(sessionId: string): Promise<Peer> {
 	const peer = await startPeer({ PEER_MODE: "hold", PEER_SESSION_ID: sessionId });
 	if (peer.first.status !== "claimed")
 		throw new Error(`The terminal could not take the session: ${peer.first.status}`);
+	return peer;
+}
+
+/**
+ * The app's Host in another process, on the catalog in `dataDir`, with `conversation` selected (so
+ * claimed as `app`). A Host this process ran on that catalog must be closed first.
+ */
+export async function selectInAppHost(input: {
+	dataDir: string;
+	agentDir: string;
+	conversation: string;
+}): Promise<Peer> {
+	const peer = await startPeer(
+		{
+			GJC_DESKTOP_ISOLATED: "0",
+			PEER_DATA_DIR: input.dataDir,
+			PEER_AGENT_DIR: input.agentDir,
+			PEER_CONVERSATION: input.conversation,
+		},
+		path.join(import.meta.dir, "fixtures", "app-host-peer.ts"),
+	);
+	if (peer.first.status !== "selected")
+		throw new Error(`The app Host could not open it: ${JSON.stringify(peer.first)}`);
 	return peer;
 }
 

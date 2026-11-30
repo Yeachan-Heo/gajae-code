@@ -34,6 +34,7 @@ import {
 	ownershipSlot,
 	type Peer,
 	resumeInTerminal,
+	selectInAppHost,
 } from "./ownership-peers";
 
 /**
@@ -683,6 +684,33 @@ describe.if(ownershipPeersSupported)("the app and a terminal on one session", ()
 	test("quitting the app frees its conversations for a terminal", async () => {
 		const h = await fixture();
 		await h.close();
+		expect(await resumeInTerminal({ file: h.file, cwd: h.projectDir, agentDir: h.agentDir })).toMatchObject({
+			status: "opened",
+			sessionId: h.sdkSessionId,
+		});
+	}, 60_000);
+
+	test("when the app's Host is killed (kill -9), its conversations are free for a terminal", async () => {
+		const h = await fixture();
+		await h.close();
+		expect(await untilFree(h.sdkSessionId)).toBe("free");
+		// The app's Host, in its own process, shows the conversation: it claims it as the app.
+		const app = await selectInAppHost({
+			dataDir: path.dirname(h.agentDir),
+			agentDir: h.agentDir,
+			conversation: h.session.id,
+		});
+		expect((await probeSessionOwners([h.sdkSessionId])).get(h.sdkSessionId)).toMatchObject({
+			state: "held",
+			self: false,
+			holder: { surface: "app", pid: app.pid },
+		});
+		expect(await resumeInTerminal({ file: h.file, cwd: h.projectDir, agentDir: h.agentDir })).toMatchObject({
+			status: "held",
+			holder: { surface: "app", pid: app.pid },
+		});
+		await app.kill();
+		expect(await untilFree(h.sdkSessionId)).toBe("free");
 		expect(await resumeInTerminal({ file: h.file, cwd: h.projectDir, agentDir: h.agentDir })).toMatchObject({
 			status: "opened",
 			sessionId: h.sdkSessionId,
