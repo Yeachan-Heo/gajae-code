@@ -1461,6 +1461,31 @@ export declare enum FileLockProbeState {
   Unknown = 'unknown'
 }
 
+/** Result of `pruneFileLock`. */
+export interface FileLockPruneResult {
+  status: FileLockPruneStatus
+  /** Present only for `unavailable`, `timed_out` and `failed`. */
+  code?: string
+  message?: string
+}
+
+/** Outcome of `pruneFileLock`. */
+export declare enum FileLockPruneStatus {
+  /** Free and old enough: removed, after its companion, under its lock. */
+  Removed = 'removed',
+  /** A lock handle holds it, in this process or another one. */
+  Held = 'held',
+  /** Nothing to prune: the path names no sidecar, or another prune removed it. */
+  Absent = 'absent',
+  /** Claimed within the minimum age; it was not locked. */
+  Recent = 'recent',
+  /** It records no file, or the recorded file still exists. */
+  Kept = 'kept',
+  Unavailable = 'unavailable',
+  TimedOut = 'timed_out',
+  Failed = 'failed'
+}
+
 /** Resolved filesystem entry kind for glob filters and match metadata. */
 export declare enum FileType {
   /** Regular file. */
@@ -2720,6 +2745,17 @@ export interface ProcessWaitOptions {
   signal?: unknown
 }
 
+/**
+ * Remove a free lock sidecar whose recorded file is gone, with its companion.
+ *
+ * The sidecar must hold an absolute path at which nothing exists, and must not
+ * have been claimed within `minAgeMs`; both are checked again under its lock,
+ * with the path still naming the locked file, before `companionPath` and then
+ * the sidecar are removed. A missing sidecar is `absent` and is not created.
+ * `timeoutMs` bounds the caller's wait (default 2000, clamped to 1-60000).
+ */
+export declare function pruneFileLock(path: string, minAgeMs: number, companionPath?: string | undefined | null, timeoutMs?: number | undefined | null): Promise<FileLockPruneResult>
+
 /** Result of a PTY command run. */
 export interface PtyRunResult {
   /** Exit code when the command completes. */
@@ -3203,9 +3239,11 @@ export declare function truncateToWidth(text: string, maxWidth: number, ellipsis
  * Creates the sidecar (mode 0600) when missing. The sidecar must be a
  * regular file owned by this user, with no group or other permission bits and
  * one link, reached without following a symlink. `timeoutMs` bounds the
- * caller's wait (default 2000, clamped to 1-60000).
+ * caller's wait (default 2000, clamped to 1-60000). A held lock with no file
+ * at `companionPath` (the record a holder writes once it has the lock) is
+ * retried briefly, as a prune holds the lock just before removing the sidecar.
  */
-export declare function tryAcquireFileLock(path: string, timeoutMs?: number | undefined | null): Promise<FileLockAcquireResult>
+export declare function tryAcquireFileLock(path: string, timeoutMs?: number | undefined | null, companionPath?: string | undefined | null): Promise<FileLockAcquireResult>
 
 /**
  * Verify owner-only security for the exact caller descriptor and retained

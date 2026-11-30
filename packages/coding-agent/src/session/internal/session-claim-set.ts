@@ -14,6 +14,7 @@ import {
 	claimSessionOwner,
 	countSessionOwnershipEvent,
 	probeSessionOwners,
+	recordSessionTranscript,
 	releaseSessionAdmissions,
 	SessionHeldError,
 	type SessionOwnerClaim,
@@ -268,6 +269,7 @@ const abandonedSets = new FinalizationRegistry<Map<string, SessionOwnerClaim>>(c
 
 export class SessionClaimSet {
 	readonly #claims = new Map<string, SessionOwnerClaim>();
+	readonly #transcriptOf: ((sessionId: string) => string | undefined) | undefined;
 	readonly #holds = new Map<string, DeferredHold>();
 	/** Claims in flight, by id. The detector counts them as covered: a factory started them before any write. */
 	readonly #pending = new Map<string, Promise<unknown>>();
@@ -287,8 +289,16 @@ export class SessionClaimSet {
 	/** Ids a refused write queued a background re-attempt for. */
 	readonly #reclaimQueued = new Set<string>();
 
-	constructor(ownership: ResolvedSessionOwnership = resolveSessionOwnership()) {
+	/**
+	 * `transcriptOf` names the transcript path of the manager's current session, which the set records
+	 * in that session's sidecar so a sweep can tell when the transcript is gone (design §2.8).
+	 */
+	constructor(
+		ownership: ResolvedSessionOwnership = resolveSessionOwnership(),
+		transcriptOf?: (sessionId: string) => string | undefined,
+	) {
 		this.#ownership = ownership;
+		this.#transcriptOf = transcriptOf;
 		abandonedSets.register(this, this.#claims);
 	}
 
@@ -564,6 +574,19 @@ export class SessionClaimSet {
 	}
 
 	/**
+	 * Record the current transcript path of `sessionId` in the sidecar this set's claim holds, when the
+	 * manager names one; the claim writes only a changed path that holds this session's transcript.
+	 * Called when the claim lands, before each claimed write, and by the manager once writes are on
+	 * disk (after a flush or a first write, and on close) and on every change of its transcript path,
+	 * so the sidecar follows the transcript.
+	 */
+	recordTranscript(sessionId: string | undefined = this.#current): void {
+		const claim = sessionId === undefined ? undefined : this.#claims.get(sessionId);
+		const transcript = claim && sessionId !== undefined ? this.#transcriptOf?.(sessionId) : undefined;
+		if (claim && transcript) recordSessionTranscript(claim, transcript);
+	}
+
+	/**
 	 * The write-path detector (design §2.5), called before a transcript write. When ownership is on
 	 * and this set holds no claim for `sessionId` (the current id unless a successor is named), it
 	 * logs `session_write_without_claim` with the call site and counts it. It never claims, and it
@@ -573,8 +596,11 @@ export class SessionClaimSet {
 	 * adopts it) must name its id: with nothing bound there is no current id.
 	 */
 	checkWrite(site: string, sessionId: string | undefined = this.#current): void {
-		if (sessionId === undefined) return;
-		if (this.#mode === "off" || this.#claims.has(sessionId)) return;
+		if (sessionId === undefined || this.#mode === "off") return;
+		if (this.#claims.has(sessionId)) {
+			this.recordTranscript(sessionId);
+			return;
+		}
 		this.refuseWriteIfRefused(sessionId);
 		// The claim for this id failed open (`none` while claiming) or failed: nothing to detect, and
 		// counting it would make every Windows or stalled-filesystem process report writes.
@@ -610,6 +636,7 @@ export class SessionClaimSet {
 		// The opener's own claim has landed: the covers its open or switch took go now, not when the
 		// caller's flow settles, so they are never a second holder of the open session.
 		releaseSessionAdmissions(claim);
+		this.recordTranscript(claim.sessionId);
 		// A target staged outside the transition that rotates to it is exposed to any unrelated
 		// transition's settle. Visible in observe; off stays inert.
 		if (

@@ -102,6 +102,7 @@ export const parseKittySequence = nativeBindings.parseKittySequence;
 export const pdfToMarkdown = nativeBindings.pdfToMarkdown;
 export const probeFileLock = nativeBindings.probeFileLock;
 export const probeWindowsJobMemory = nativeBindings.probeWindowsJobMemory;
+export const pruneFileLock = nativeBindings.pruneFileLock;
 export const ptyTimeoutCount = nativeBindings.ptyTimeoutCount;
 export const rasterizeSvg = nativeBindings.rasterizeSvg;
 export const readImageFromClipboard = nativeBindings.readImageFromClipboard;
@@ -170,6 +171,16 @@ export const FileLockProbeState = {
 	Free: "free",
 	Held: "held",
 	Unknown: "unknown",
+};
+export const FileLockPruneStatus = {
+	Removed: "removed",
+	Held: "held",
+	Absent: "absent",
+	Recent: "recent",
+	Kept: "kept",
+	Unavailable: "unavailable",
+	TimedOut: "timed_out",
+	Failed: "failed",
 };
 export const FileType = {
 	File: 1,

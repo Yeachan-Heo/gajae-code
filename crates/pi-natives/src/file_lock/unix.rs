@@ -12,21 +12,23 @@
 //! the same file, so a probe never releases a lock its own process holds.
 
 use std::{
-	ffi::CStr,
+	ffi::{CStr, OsStr},
 	fs::File,
-	io,
+	io::{self, Read, Seek, SeekFrom},
 	os::{
 		fd::{AsRawFd, FromRawFd},
-		unix::fs::MetadataExt,
+		unix::{ffi::OsStrExt, fs::MetadataExt},
 	},
+	path::Path,
+	time::{Duration, SystemTime},
 };
 
-use super::{Fault, FileLockFailure};
+use super::{Fault, FileLockFailure, FileLockPruneStatus};
 
 const SIDECAR_MODE: libc::c_uint = 0o600;
 const OWNER_ONLY: libc::mode_t = 0o600;
 /// How often an acquire retries when the sidecar vanishes between its
-/// exclusive create and its plain open.
+/// exclusive create and its plain open, or is pruned before its lock.
 const CREATE_ATTEMPTS: usize = 8;
 
 #[cfg(target_os = "linux")]
@@ -57,11 +59,156 @@ pub struct PlatformLock {
 	file: File,
 }
 
+#[cfg(test)]
 pub fn try_acquire(path: &CStr) -> Result<Option<PlatformLock>, Fault> {
-	let Some(file) = open_sidecar(path, true)? else {
-		return Err(failed("open", libc::ENOENT));
+	try_acquire_with(path, None)
+}
+
+/// Take the lock, then require that the path still names the locked file
+/// (a prune unlinks only under the lock: otherwise open the path again), and
+/// refresh the mtime a prune reads as the last claim. A held lock with no
+/// `companion` (the record a holder writes once locked) may be a prune about to
+/// unlink: retry it [`HELD_RETRIES`] times before answering held.
+pub fn try_acquire_with(
+	path: &CStr,
+	companion: Option<&CStr>,
+) -> Result<Option<PlatformLock>, Fault> {
+	let mut held_retries = HELD_RETRIES;
+	let mut attempts = 0;
+	while attempts < CREATE_ATTEMPTS {
+		attempts += 1;
+		let Some(file) = open_sidecar(path, true, true)? else {
+			continue;
+		};
+		#[cfg(test)]
+		tests::run_before_lock();
+		let locked = lock_exclusive(&file)?;
+		if !names_file(path, &file)? {
+			continue;
+		}
+		if !locked {
+			if held_retries == 0 || companion.is_none_or(|companion| !missing(companion.to_bytes())) {
+				return Ok(None);
+			}
+			held_retries -= 1;
+			attempts -= 1;
+			drop(file);
+			std::thread::sleep(HELD_RETRY);
+			continue;
+		}
+		// Best effort: a missed refresh only lets a prune take a free sidecar sooner.
+		let _ = file.set_modified(SystemTime::now());
+		return Ok(Some(PlatformLock { file }));
+	}
+	Err(Fault::new(
+		FileLockFailure::Failed,
+		"sidecar_replaced",
+		"lock sidecar was replaced on every attempt",
+	))
+}
+
+/// Remove a free sidecar that records an absolute path where nothing exists
+/// (its session's gone transcript) and was not claimed within `min_age`, its
+/// `companion` first. Both conditions are checked before locking and again
+/// under the lock, with the path still naming the locked file; only a holder
+/// writes the record. The unlink cannot split a lock only while every
+/// claimer rechecks its path after locking ([`try_acquire_with`]); one that
+/// does not can keep a lock on the removed file.
+pub fn prune(
+	path: &CStr,
+	companion: Option<&CStr>,
+	min_age: Duration,
+) -> Result<FileLockPruneStatus, Fault> {
+	let Some(mut file) = open_sidecar(path, false, true)? else {
+		return Ok(FileLockPruneStatus::Absent);
 	};
-	Ok(lock_exclusive(&file)?.then_some(PlatformLock { file }))
+	if !old_enough(&file, min_age)? {
+		return Ok(FileLockPruneStatus::Recent);
+	}
+	if !records_gone(&mut file)? {
+		return Ok(FileLockPruneStatus::Kept);
+	}
+	if !lock_exclusive(&file)? {
+		return Ok(FileLockPruneStatus::Held);
+	}
+	if !names_file(path, &file)? {
+		return Ok(FileLockPruneStatus::Absent);
+	}
+	if !old_enough(&file, min_age)? {
+		return Ok(FileLockPruneStatus::Recent);
+	}
+	if !records_gone(&mut file)? {
+		return Ok(FileLockPruneStatus::Kept);
+	}
+	if let Some(companion) = companion {
+		remove(companion)?;
+	}
+	remove(path)?;
+	drop(file);
+	Ok(FileLockPruneStatus::Removed)
+}
+
+/// Whether `path`, not followed if it is a link, still names `file`.
+fn names_file(path: &CStr, file: &File) -> Result<bool, Fault> {
+	let opened = file
+		.metadata()
+		.map_err(|error| failed("fstat", error.raw_os_error().unwrap_or(libc::EIO)))?;
+	if opened.nlink() == 0 {
+		return Ok(false);
+	}
+	match std::fs::symlink_metadata(Path::new(OsStr::from_bytes(path.to_bytes()))) {
+		Ok(named) => Ok(named.dev() == opened.dev() && named.ino() == opened.ino()),
+		Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+		Err(error) => Err(failed("lstat", error.raw_os_error().unwrap_or(libc::EIO))),
+	}
+}
+
+/// Whether `file` records an absolute path (at most 4 KiB) at which nothing
+/// exists, not following a final link.
+fn records_gone(file: &mut File) -> Result<bool, Fault> {
+	let mut recorded = Vec::new();
+	file
+		.seek(SeekFrom::Start(0))
+		.and_then(|_| file.by_ref().take(4097).read_to_end(&mut recorded))
+		.map_err(|error| failed("read", error.raw_os_error().unwrap_or(libc::EIO)))?;
+	Ok(recorded.len() <= 4096
+		&& recorded.first() == Some(&b'/')
+		&& !recorded.contains(&0)
+		&& missing(&recorded))
+}
+
+/// Whether `file` was last modified at least `min_age` ago; a time in the
+/// future is recent.
+fn old_enough(file: &File, min_age: Duration) -> Result<bool, Fault> {
+	let modified = file
+		.metadata()
+		.and_then(|metadata| metadata.modified())
+		.map_err(|error| failed("fstat", error.raw_os_error().unwrap_or(libc::EIO)))?;
+	Ok(SystemTime::now()
+		.duration_since(modified)
+		.is_ok_and(|age| age >= min_age))
+}
+
+/// An acquire retries a held lock with no companion this often, this far apart.
+const HELD_RETRIES: u32 = 3;
+const HELD_RETRY: Duration = Duration::from_millis(10);
+
+/// Whether nothing exists at `path`, not following a final link; any error but
+/// `ENOENT` reads as present.
+fn missing(path: &[u8]) -> bool {
+	matches!(
+		std::fs::symlink_metadata(Path::new(OsStr::from_bytes(path))),
+		Err(error) if error.kind() == io::ErrorKind::NotFound
+	)
+}
+
+/// Unlink `path`; a name already gone is not an error.
+fn remove(path: &CStr) -> Result<(), Fault> {
+	match std::fs::remove_file(Path::new(OsStr::from_bytes(path.to_bytes()))) {
+		Ok(()) => Ok(()),
+		Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+		Err(error) => Err(failed("unlink", error.raw_os_error().unwrap_or(libc::EIO))),
+	}
 }
 
 /// Whether a lock is held on `path`, observed without taking it.
@@ -73,7 +220,7 @@ pub fn try_acquire(path: &CStr) -> Result<Option<PlatformLock>, Fault> {
 /// locking anything, so a concurrent acquire never meets the probe. A missing
 /// sidecar means nobody has locked the path.
 pub fn probe(path: &CStr) -> Result<bool, Fault> {
-	let Some(file) = open_sidecar(path, false)? else {
+	let Some(file) = open_sidecar(path, false, false)? else {
 		return Ok(false);
 	};
 	let query = whole_file_lock(&file, PROBE_COMMAND, lock_type::READ)
@@ -198,13 +345,15 @@ fn last_errno() -> i32 {
 /// Open the sidecar without following a symlink and without blocking on a
 /// special file, then require a regular, single-link file owned by this user
 /// with no group or other permission bits. `Ok(None)` means a probe found no
-/// sidecar. Every error here fails closed.
+/// sidecar, or the file opened was pruned before it was checked (no links
+/// left). Every other error here fails closed. A prune opens an existing
+/// sidecar `writable`, as a Linux write lock needs; a probe opens it read-only.
 ///
 /// An acquire creates the sidecar with `O_EXCL`, so it knows when this call
 /// made the file; only then does it set mode 0600 on the descriptor, because
 /// `O_CREAT` honours the umask and an umask that clears owner bits would leave
 /// a sidecar no later acquire can open.
-fn open_sidecar(path: &CStr, create: bool) -> Result<Option<File>, Fault> {
+fn open_sidecar(path: &CStr, create: bool, writable: bool) -> Result<Option<File>, Fault> {
 	let base = libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK;
 	let file = if create {
 		let flags = base | libc::O_RDWR;
@@ -229,7 +378,12 @@ fn open_sidecar(path: &CStr, create: bool) -> Result<Option<File>, Fault> {
 		}
 		opened.ok_or_else(|| failed("open", libc::ENOENT))?
 	} else {
-		match open_raw(path, base | libc::O_RDONLY) {
+		let access = if writable {
+			libc::O_RDWR
+		} else {
+			libc::O_RDONLY
+		};
+		match open_raw(path, base | access) {
 			Ok(file) => file,
 			Err(libc::ENOENT) => return Ok(None),
 			Err(errno) => return Err(failed("open", errno)),
@@ -259,6 +413,9 @@ fn open_sidecar(path: &CStr, create: bool) -> Result<Option<File>, Fault> {
 			"not_owner_only",
 			"lock sidecar has group or other permission bits",
 		));
+	}
+	if metadata.nlink() == 0 {
+		return Ok(None);
 	}
 	if metadata.nlink() != 1 {
 		return Err(Fault::new(
@@ -325,12 +482,12 @@ pub(crate) mod tests {
 		path::{Path, PathBuf},
 		process::{Child, Command},
 		sync::{Mutex, MutexGuard, PoisonError},
-		time::{SystemTime, UNIX_EPOCH},
+		time::{Duration, SystemTime, UNIX_EPOCH},
 	};
 
 	use super::{
-		Fault, FileLockFailure, PlatformLock, errno_code, lock_exclusive, lock_fault, probe,
-		try_acquire,
+		Fault, FileLockFailure, PlatformLock, errno_code, lock_exclusive, lock_fault, names_file,
+		probe, try_acquire, try_acquire_with,
 	};
 
 	/// Serializes the tests that spawn children with the tests that assert a
@@ -340,6 +497,19 @@ pub(crate) mod tests {
 	/// held for well under a millisecond. Nextest runs each test in its own
 	/// process; this covers `cargo test`, which shares one.
 	static SPAWN_WINDOW: Mutex<()> = Mutex::new(());
+
+	type BeforeLock = Box<dyn FnOnce()>;
+
+	thread_local! {
+		/// Runs once, in this thread's next acquire, between its open and its lock.
+		static BEFORE_LOCK: std::cell::RefCell<Option<BeforeLock>> = const { std::cell::RefCell::new(None) };
+	}
+
+	pub(super) fn run_before_lock() {
+		if let Some(hook) = BEFORE_LOCK.with(|hook| hook.borrow_mut().take()) {
+			hook();
+		}
+	}
 
 	pub(crate) fn spawn_window() -> MutexGuard<'static, ()> {
 		SPAWN_WINDOW.lock().unwrap_or_else(PoisonError::into_inner)
@@ -618,5 +788,61 @@ pub(crate) mod tests {
 			super::whole_file_lock(&observer, libc::F_GETLK, super::lock_type::READ).expect("F_GETLK");
 		assert_eq!(query.l_type, super::lock_type::WRITE);
 		assert_eq!(query.l_pid, -1);
+	}
+
+	/// A prune holds the lock of the file the path names just before removing
+	/// it: an acquire that meets that lock with no holder record waits briefly
+	/// and takes the new sidecar, while a holder with a record is held at once.
+	#[test]
+	fn a_held_lock_without_a_record_is_retried_briefly() {
+		let _window = spawn_window();
+		let dir = TempDir::new("held-retry");
+		let path = dir.path("s.session-owner");
+		let record = dir.path("s.owner.json");
+		let removed = dir.0.join("s.session-owner");
+		let pruning = acquire(&path);
+		let pruner = std::thread::spawn(move || {
+			std::thread::sleep(Duration::from_millis(5));
+			std::fs::remove_file(removed).expect("prune");
+			drop(pruning);
+		});
+		let lock = try_acquire_with(&path, Some(&record))
+			.expect("acquire")
+			.expect("the pruned sidecar's successor is free");
+		pruner.join().expect("pruner");
+		assert!(names_file(&path, &lock.file).expect("names"));
+
+		std::fs::write(dir.0.join("s.owner.json"), b"{}").expect("write record");
+		let started = SystemTime::now();
+		assert!(
+			try_acquire_with(&path, Some(&record))
+				.expect("acquire")
+				.is_none()
+		);
+		assert!(
+			started.elapsed().expect("clock") < super::HELD_RETRY,
+			"a recorded holder is not retried"
+		);
+	}
+
+	/// A prune that removes the sidecar between an acquire's open and its lock
+	/// makes the acquire lock the file the path names next, which is the one
+	/// every later claimer meets.
+	#[test]
+	fn an_acquire_that_loses_its_file_to_a_prune_locks_the_new_one() {
+		let _window = spawn_window();
+		let dir = TempDir::new("pruned-open");
+		let path = dir.path("s.session-owner");
+		let pruned = dir.0.join("s.session-owner");
+		drop(acquire(&path));
+		BEFORE_LOCK.with(|hook| {
+			*hook.borrow_mut() = Some(Box::new(move || std::fs::remove_file(pruned).expect("prune")));
+		});
+		let lock = acquire(&path);
+		assert!(names_file(&path, &lock.file).expect("names"), "the lock is on a removed file");
+		assert!(
+			try_acquire(&path).expect("second acquire").is_none(),
+			"a later claimer meets the lock"
+		);
 	}
 }
