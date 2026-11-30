@@ -35,6 +35,7 @@ import {
 	isEmbeddedAncestor,
 	isEmbeddedAppendRefused,
 	isEmbeddedWriteUncertain,
+	isTranscriptBusy,
 	type JobObservationSnapshot,
 	listEmbeddedProjectSessions,
 	probeSessionOwners,
@@ -52,6 +53,7 @@ import {
 	SessionHeldError,
 	type SessionOwnerClaim,
 	type SessionOwnerHolder,
+	SessionOwnershipError,
 	type SettingCatalogItem,
 	Settings,
 	type SlashCommandRuntime,
@@ -537,6 +539,22 @@ function heldRefusal(error: unknown): SessionHeldError | undefined {
 	if (error instanceof SessionHeldError) return error;
 	const cause = error instanceof Error ? error.cause : undefined;
 	return cause instanceof SessionHeldError ? cause : undefined;
+}
+/** A write refused because another gjc process held the transcript's write lock past the wait. */
+const TRANSCRIPT_BUSY =
+	"Another gjc process was writing this conversation's transcript, so the app's change was not saved. Try again.";
+/**
+ * A write the SDK refused before writing anything, without stopping the copy: the transcript was
+ * busy, or the SDK could not check safely who holds the conversation. The error and its causes are
+ * read, as the SDK may wrap it. The words to show, or `undefined` for any other error.
+ */
+function passingRefusalText(error: unknown): string | undefined {
+	for (let cause = error, depth = 0; cause !== undefined && depth < 8; depth++) {
+		if (cause instanceof SessionOwnershipError) return cause.operatorMessage;
+		if (isTranscriptBusy(cause)) return TRANSCRIPT_BUSY;
+		cause = cause instanceof Error ? cause.cause : undefined;
+	}
+	return undefined;
 }
 /** The SDK refused to delete a transcript another process holds; nothing was removed. */
 function heldDeleteText(holder: SessionOwnerHolder | undefined): string {
@@ -2830,6 +2848,13 @@ export class DesktopHost {
 				await this.#delivery(id, { disposition: "refused", error: STALE_TRANSCRIPT });
 				throw new Error(STALE_TRANSCRIPT);
 			}
+			// A busy transcript, or an ownership check that failed, refused a write before writing it and
+			// stopped nothing. While the prompt's own turn is not in the transcript, its text goes back.
+			const passing = journalFailed ? undefined : passingRefusalText(error);
+			if (passing && !persistedUserTurn(live.sdk, promptMessage)) {
+				await this.#delivery(id, { disposition: "refused", error: passing });
+				throw new Error(passing);
+			}
 			await this.#delivery(
 				id,
 				journalFailed
@@ -2956,7 +2981,9 @@ export class DesktopHost {
 			// The copy opened without the conversation's claim (it timed out or failed open) and another
 			// process holds it now: nothing was written, and the row turns held below.
 			heldNow = latched ? undefined : heldRefusal(caught);
-			const error = staleError ?? (heldNow ? new HeldElsewhere(heldNow.holder) : caught);
+			const passing = passingRefusalText(caught);
+			const error =
+				staleError ?? (heldNow ? new HeldElsewhere(heldNow.holder) : passing ? new Error(passing) : caught);
 			if (
 				recordFailure &&
 				!live.errorOwner &&
@@ -4025,7 +4052,9 @@ export class DesktopHost {
 				if (!this.#closed && this.#catalog.sessions.includes(metadata))
 					this.#emit({ type: "session", session: this.#dto(metadata) });
 			}
-			throw error;
+			// The SDK could not check safely who holds it (or its transcript was busy): say so plainly.
+			const passing = passingRefusalText(error);
+			throw passing ? new Error(passing) : error;
 		}
 		// A Release that began while this request waited for the conversation to open fences it.
 		if (!this.#writable(metadata)) return this.#dispatchReadOnly(request, metadata);
@@ -4336,7 +4365,8 @@ export class DesktopHost {
 										},
 					);
 					if (stoppedBeforeQueue) return null;
-					throw error;
+					const passing = passingRefusalText(error);
+					throw passing ? new Error(passing) : error;
 				}
 				const queuedPersisted = this.#delivery(request.id, {
 					disposition: "queued",

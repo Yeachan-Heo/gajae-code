@@ -632,6 +632,34 @@ describe.if(ownershipPeersSupported)("the app and a terminal on one session", ()
 		60_000,
 	);
 
+	test.each([
+		["the transcript is busy", () => new Error("transcript_busy"), "was writing this conversation's transcript"],
+		[
+			"the ownership check fails",
+			() => new sdk.SessionOwnershipError("owners_directory_unsafe"),
+			"could not check safely whether another process has this session open",
+		],
+	] as const)(
+		"a prompt refused because %s comes back to the composer, and the next one is written",
+		async (_case, refusal, words) => {
+			const h = await fixture();
+			const manager = h.created.at(-1)!.session.sessionManager;
+			vi.spyOn(manager, "_persist").mockImplementationOnce(() => {
+				throw refusal();
+			});
+			const refused = await h.request("prompt", { sessionId: h.session.id, text: "refused turn" });
+			expect(refused.ok).toBe(false);
+			if (!refused.ok) expect(refused.error).toContain(words);
+			// Nothing was written: the text is handed back for the user to send again.
+			expect(h.snapshot().deliveries.at(-1)).toMatchObject({ disposition: "refused" });
+			expect(await Bun.file(h.file).text()).not.toContain("refused turn");
+			// The refusal did not stop the copy: the next prompt is written.
+			await h.call("prompt", { sessionId: h.session.id, text: "refused turn" });
+			expect(await Bun.file(h.file).text()).toContain("refused turn");
+		},
+		60_000,
+	);
+
 	test("an app-private transcript another process holds is not deleted", async () => {
 		const h = await fixture();
 		const directory = path.join(path.dirname(h.agentDir), "private");
