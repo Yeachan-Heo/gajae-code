@@ -38,9 +38,9 @@ import {
 	probeSessionOwner,
 	resetSessionOwnershipForTests,
 	SessionOwnershipTestHooks,
-	sessionOwnershipCounters,
 } from "../../src/session/session-ownership";
 import {
+	detectedWrites,
 	expectStrictDetections,
 	outsideStrictSeam,
 	undeclaredStrictDetections,
@@ -449,7 +449,7 @@ async function attribute(kind: Kind, writer: Writer, claimed = false) {
 		throw new Error(`setup failed: ${String(error)}`);
 	}
 	const before = await transcripts(root);
-	const detectedBefore = sessionOwnershipCounters().session_write_without_claim;
+	const detectedBefore = detectedWrites();
 	writes.reset();
 	try {
 		await staged.run(manager, context, prepared);
@@ -464,7 +464,7 @@ async function attribute(kind: Kind, writer: Writer, claimed = false) {
 	for (const file of changedPaths(root, before, await transcripts(root))) touched.add(file);
 	return {
 		wrote: touched.size > 0,
-		detected: sessionOwnershipCounters().session_write_without_claim - detectedBefore,
+		detected: detectedWrites() - detectedBefore,
 		/** Commits no detector call covered, and changed transcripts no spied primitive wrote. */
 		unattributed: [
 			...writes.uncovered,
@@ -969,15 +969,16 @@ describe.if(supported)("successor writes are checked against the successor's id"
 		try {
 			const destination = SessionManager.managedDestination(context.cwd, path.join(root, "agent"));
 			detectorLogs = [];
-			const before = sessionOwnershipCounters().session_write_without_claim;
+			const before = detectedWrites();
 			const forked = await SessionManager.forkFromCaptured(capture.snapshot, context.cwd, destination);
 			if (forked.kind !== "forked") throw new Error(`fork failed: ${forked.reason}`);
 			managers.push(forked.manager);
-			expect(sessionOwnershipCounters().session_write_without_claim - before).toBeGreaterThan(0);
+			expect(detectedWrites() - before).toBeGreaterThan(0);
 			expect(detectorLogs).toContainEqual({
 				site: "fork successor",
 				sessionId: forked.manager.getSessionId(),
 				mode: "observe",
+				counter: "write_while_held",
 			});
 		} finally {
 			capture.snapshot.close();
@@ -1049,6 +1050,7 @@ describe.if(supported)("recovery promotion", () => {
 			site: "recovery promotion",
 			sessionId: restored.manager.getSessionId(),
 			mode: "observe",
+			counter: "write_while_held",
 		});
 	});
 
@@ -1135,15 +1137,20 @@ describe.if(supported)("the detector", () => {
 	it("in production it logs and counts, and never claims or throws", async () => {
 		const { manager } = await bound("managed");
 		const id = manager.getSessionId();
-		const before = sessionOwnershipCounters().session_write_without_claim;
+		const before = detectedWrites();
 		manager.appendMessage(user("unclaimed"));
 		manager.appendMessage(user("unclaimed again"));
 		await manager.flush();
-		expect(sessionOwnershipCounters().session_write_without_claim - before).toBeGreaterThanOrEqual(2);
+		expect(detectedWrites() - before).toBeGreaterThanOrEqual(2);
 		expect(await probeSessionOwner(id)).toEqual({ state: "free" });
 		expect(sessionClaimSetOf(manager).sessionIds).toEqual([]);
 		// Logged once per session and site, counted every time.
-		expect(detectorLogs).toContainEqual({ site: "managed append", sessionId: id, mode: "observe" });
+		expect(detectorLogs).toContainEqual({
+			site: "managed append",
+			sessionId: id,
+			mode: "observe",
+			counter: "write_while_held",
+		});
 		const sites = detectorLogs.map(log => (log as { site: string }).site);
 		expect(new Set(sites).size).toBe(sites.length);
 	});

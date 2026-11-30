@@ -389,7 +389,7 @@ export class SessionClaimSet {
 			// Only a session another process holds is a write without a claim; a fail-open or failed
 			// claim (no lock on this platform, a stall, an owners-directory failure) is not.
 			if (coveredSite !== undefined && status === "held")
-				this.#reportWithoutClaim(`claim in flight: ${coveredSite}`, sessionId);
+				this.#reportWithoutClaim(`claim in flight: ${coveredSite}`, sessionId, true);
 		}
 		return this.#admit(sessionId);
 	}
@@ -589,7 +589,8 @@ export class SessionClaimSet {
 	/**
 	 * The write-path detector (design §2.5), called before a transcript write. When ownership is on
 	 * and this set holds no claim for `sessionId` (the current id unless a successor is named), it
-	 * logs `session_write_without_claim` with the call site and counts it. It never claims, and it
+	 * logs `session_write_without_claim` with the call site and counts it, as `write_while_held` or
+	 * `write_without_claim` ({@link #reportWithoutClaim}). It never claims, and it
 	 * throws only under the strict test seam. In `off` it returns at once.
 	 *
 	 * A write made before the manager's first bind (a factory publishing a new transcript before it
@@ -610,16 +611,21 @@ export class SessionClaimSet {
 			if (!this.#coveredByPending.has(sessionId)) this.#coveredByPending.set(sessionId, site);
 			return;
 		}
-		this.#reportWithoutClaim(site, sessionId);
+		this.#reportWithoutClaim(site, sessionId, outcome === "held");
 		if (sessionOwnershipTestHookSlot().strictWriteDetection) throw new SessionWriteWithoutClaimError(site);
 	}
 
-	#reportWithoutClaim(site: string, sessionId: string): void {
-		countSessionOwnershipEvent("session_write_without_claim");
+	/**
+	 * Count a write the detector caught: `write_while_held` when this set's claim found the session held
+	 * elsewhere (the write enforce refuses), `write_without_claim` otherwise (a write no claim covers).
+	 */
+	#reportWithoutClaim(site: string, sessionId: string, held: boolean): void {
+		const counter = held ? "write_while_held" : "write_without_claim";
+		countSessionOwnershipEvent(counter);
 		const report = `${sessionId} ${site}`;
 		if (this.#reported.has(report)) return;
 		this.#reported.add(report);
-		logger.warn("session_write_without_claim", { site, sessionId, mode: this.#mode });
+		logger.warn("session_write_without_claim", { site, sessionId, mode: this.#mode, counter });
 	}
 
 	/**

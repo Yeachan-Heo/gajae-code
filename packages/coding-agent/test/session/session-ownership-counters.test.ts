@@ -115,6 +115,11 @@ describe("session ownership counters", () => {
 		// claim is also a fail-open claim. Each skipped claim counts once.
 		expect((await claimSessionOwner("d", { surface: "terminal" })).status).toBe("skipped");
 		expect(sessionOwnershipCounters()).toMatchObject({ claim_conflict: 1, fail_open: 3, claim_taken: 1 });
+		// And by reason, in the stats database too.
+		const byReason = { fail_open_timed_out: 1, fail_open_enolck: 2, fail_open_unsupported_platform: 0 };
+		expect(sessionOwnershipCounters()).toMatchObject(byReason);
+		persistSessionOwnershipCounters();
+		expect(recorded()).toMatchObject({ fail_open: 3, fail_open_timed_out: 1, fail_open_enolck: 2 });
 	});
 
 	it.if(supported)("are written once each, and held locks count at exit", async () => {

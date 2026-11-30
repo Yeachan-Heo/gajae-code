@@ -420,14 +420,24 @@ export const SESSION_OWNERSHIP_COUNTERS = [
 	"claim_released",
 	/** A claim refused because another process holds the session. */
 	"claim_conflict",
-	/** A claim skipped by the narrow fail-open policy (design §2.7). */
+	/** A claim skipped by the narrow fail-open policy (design §2.7); each is also counted by reason below. */
 	"fail_open",
+	"fail_open_unsupported_platform",
+	"fail_open_enolck",
+	/** ENOTSUP or EOPNOTSUPP from the lock call. */
+	"fail_open_enotsup",
+	"fail_open_timed_out",
+	/** Any other `unavailable` code (an older native build, for example). */
+	"fail_open_other",
 	/** A claim that would refuse the session in enforce (an owners-directory failure), only logged before then. */
 	"claim_failed",
 	/** Locks this process still held when it exited: a missed release. */
 	"held_at_exit",
 	"release_after_deferred_timeout",
-	"session_write_without_claim",
+	/** A write to a session whose claim found it held by another process: a refusal under enforce. */
+	"write_while_held",
+	/** A write with no claim and no claim outcome that explains it: a funnel bug. */
+	"write_without_claim",
 	/** Claims still in the claim set of a manager that was garbage-collected: a missed release. */
 	"claims_abandoned",
 	/** A manager's session id changed outside any transition, so no settle followed it. */
@@ -604,12 +614,24 @@ function selfHolder(entry: RegistryEntry): SessionOwnerHolder {
 // Claim and probe
 // =============================================================================
 
+/** The by-reason counter of a fail-open claim. */
+function failOpenCounter(reason: "unavailable" | "timed_out", code: string | undefined): SessionOwnershipCounter {
+	if (reason === "timed_out") return "fail_open_timed_out";
+	if (code === "unsupported_platform") return "fail_open_unsupported_platform";
+	if (code === "ENOLCK") return "fail_open_enolck";
+	if (code === "ENOTSUP" || code === "EOPNOTSUPP") return "fail_open_enotsup";
+	return "fail_open_other";
+}
+
 function failOpen(
 	reason: "unavailable" | "timed_out",
 	code: string | undefined,
 	counted = true,
 ): SessionOwnerClaimResult {
-	if (counted) countSessionOwnershipEvent("fail_open");
+	if (counted) {
+		countSessionOwnershipEvent("fail_open");
+		countSessionOwnershipEvent(failOpenCounter(reason, code));
+	}
 	return { status: "skipped", reason, code };
 }
 

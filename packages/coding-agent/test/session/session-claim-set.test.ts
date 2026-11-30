@@ -492,7 +492,8 @@ describe("missed-release signals", () => {
 
 describe("the detector uses the mode its factory read", () => {
 	it("checks a named id before the first bind and the bound id after it, under one mode", () => {
-		const count = () => sessionOwnershipCounters().session_write_without_claim;
+		// No claim was attempted for these ids, so nothing explains the writes.
+		const count = () => sessionOwnershipCounters().write_without_claim;
 		// Ownership off: nothing is counted, bound or not, whatever the mode is later.
 		SessionOwnershipTestHooks.mode = "off";
 		const off = new SessionClaimSet();
@@ -522,7 +523,7 @@ describe("the detector uses the mode its factory read", () => {
 
 describe.if(supported)("the detector after a claim that did not lock", () => {
 	it("is quiet for a fail-open or failed claim, and still counts a session held elsewhere", async () => {
-		const count = () => sessionOwnershipCounters().session_write_without_claim;
+		const count = () => sessionOwnershipCounters().write_while_held + sessionOwnershipCounters().write_without_claim;
 		// A failed claim first: an `unavailable` answer latches, and later claims would not ask again.
 		const answers = [FileLockAcquireStatus.Failed, FileLockAcquireStatus.Unavailable];
 		SessionOwnershipTestHooks.mode = "observe";
@@ -548,7 +549,7 @@ describe.if(supported)("the detector after a claim that did not lock", () => {
 			expect(await held.claim("held")).toBe("held");
 			held.bind("held");
 			held.checkWrite("managed append");
-			expect(count()).toBe(1);
+			expect(sessionOwnershipCounters()).toMatchObject({ write_while_held: 1, write_without_claim: 0 });
 		} finally {
 			delete SessionOwnershipTestHooks.mode;
 			delete SessionOwnershipTestHooks.lockBackend;

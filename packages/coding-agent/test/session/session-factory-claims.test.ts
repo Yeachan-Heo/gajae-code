@@ -166,7 +166,7 @@ describe.if(supported)("factory claims", () => {
 		manager.appendMessage(user("same tick"));
 		await manager.ensureOnDisk();
 		expect(await sessionClaimSetOf(manager).settled()).toBe("claimed");
-		expect(sessionOwnershipCounters().session_write_without_claim).toBe(0);
+		expect(sessionOwnershipCounters()).toMatchObject({ write_while_held: 0, write_without_claim: 0 });
 		const owners = await inspectSessionOwners();
 		expect(owners.held.map(sidecar => [sidecar.sessionId, sidecar.self])).toEqual([[manager.getSessionId(), true]]);
 		await manager.close();
@@ -342,7 +342,7 @@ describe.if(supported)("factory claims", () => {
 		nested.appendMessage(user("nested"));
 		await nested.flush();
 		expect((await inspectSessionOwners()).held).toEqual([]);
-		expect(sessionOwnershipCounters().session_write_without_claim).toBe(0);
+		expect(sessionOwnershipCounters()).toMatchObject({ write_while_held: 0, write_without_claim: 0 });
 	});
 
 	it("a background claim that lands after the manager rotated away is released at once", async () => {
