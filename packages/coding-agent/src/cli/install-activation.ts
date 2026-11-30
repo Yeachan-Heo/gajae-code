@@ -56,17 +56,15 @@ export class InstallationAclPresentError extends Error {
 				const ordinaryRoot =
 					parent.endsWith("\\") && !parent.startsWith("\\\\?\\") && !parent.startsWith("\\\\.\\");
 				const directory = quotePowerShellLiteral(ordinaryRoot ? `${parent}.` : parent);
-				// Use a one-shot protected owner-only DACL that removes inherited ACEs by granting only to well-known SIDs.
-				const script = `$me = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value\nicacls ${directory} /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' "*\${me}:(OI)(CI)F"${retry}`;
-				message = `acl_present during exact replacement of ${targetPath}: ACE for "${principal}" is inherited from a parent directory${sideLabel}. Run in PowerShell: ${script}`;
+				// icacls cannot name an unmapped SID (exit 1332), and the native check reports only the first
+				// unsafe ACE. Replacing the DACL with SYSTEM, Administrators and the current user drops every
+				// inherited ACE at once while naming only SIDs that always resolve.
+				message = `acl_present during exact replacement of ${targetPath}: ACE for "${principal}" is inherited from a parent directory${sideLabel}. Run in PowerShell: $me = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value; icacls ${directory} /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' "*\${me}:(OI)(CI)F"${retry}`;
 			} else if (principal.startsWith("S-1-")) {
-				// For explicit SIDs that cannot be resolved by icacls (exit 1332), use .NET API instead.
-				const sidQuoted = quotePowerShellLiteral(principal);
-				const pathQuoted = quotePowerShellLiteral(rejectedPath);
-				const script = `$acl = [Security.AccessControl.DirectorySecurity]::new(${pathQuoted}, 'Access')\n$acl.PurgeAccessRules([Security.Principal.SecurityIdentifier]${sidQuoted})\n[IO.FileSystemAclExtensions]::SetAccessControl([IO.DirectoryInfo]${pathQuoted}, $acl)${retry}`;
-				message = `acl_present during exact replacement of ${targetPath}: ACE for "${principal}" is explicitly set${sideLabel}. Run in PowerShell: ${script}`;
+				// An unmapped SID cannot be removed through icacls; the .NET ACL API removes it by SID.
+				const file = quotePowerShellLiteral(rejectedPath);
+				message = `acl_present during exact replacement of ${targetPath}: ACE for "${principal}" is explicitly set${sideLabel}. Run in PowerShell: $acl = [Security.AccessControl.FileSecurity]::new(${file}, 'Access'); if ($?) { $acl.PurgeAccessRules([Security.Principal.SecurityIdentifier]${quotePowerShellLiteral(principal)}); if ($?) { Set-Acl -LiteralPath ${file} -AclObject $acl${retry} } }`;
 			} else {
-				// For named principals, icacls /remove works fine.
 				const icaclsPrincipal = quotePowerShellLiteral(principal);
 				message = `acl_present during exact replacement of ${targetPath}: ACE for "${principal}" is explicitly set${sideLabel}. Run in PowerShell: icacls ${quotePowerShellLiteral(rejectedPath)} /remove ${icaclsPrincipal}${retry}`;
 			}

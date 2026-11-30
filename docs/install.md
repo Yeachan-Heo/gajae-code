@@ -103,22 +103,22 @@ This can occur when `%LOCALAPPDATA%` has been granted access to a sandbox bounda
 
 To fix this:
 
-1. **For inherited ACEs**, set an owner-only protected DACL that removes inherited permissions:
+1. **Replace the inherited permissions** on `%LOCALAPPDATA%\gjc` (the directory, not the file) with access for SYSTEM, Administrators and your own account only. This removes every inherited ACE at once, including SIDs that do not resolve to an account, which `icacls /remove` cannot name (it processes 0 files and exits 1332):
    ```powershell
    $me = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
    icacls "$env:LOCALAPPDATA\gjc" /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' "*${me}:(OI)(CI)F"
    ```
-   This command grants access only to SYSTEM (`S-1-5-18`), Administrators (`S-1-5-32-544`), and the current user, removing all inherited ACEs. `CodexSandboxUsers` is a machine-local group created by the Codex sandbox (`$env:COMPUTERNAME\CodexSandboxUsers`, not `BUILTIN`), so it cannot be used directly in `icacls` commands and must be removed by resetting the DACL.
 
-2. **For explicit ACEs on a file or when icacls fails**, use the PowerShell .NET API:
+2. **Remove an explicit ACE** on the file named in the error, if the error says the ACE is explicitly set. For a named principal, use `icacls`. `CodexSandboxUsers` is a local group on your machine, not a `BUILTIN` alias:
    ```powershell
-   $acl = [Security.AccessControl.DirectorySecurity]::new("$env:LOCALAPPDATA\gjc", 'Access')
-   $acl.PurgeAccessRules([Security.Principal.SecurityIdentifier]'S-1-...')
-   [IO.FileSystemAclExtensions]::SetAccessControl([IO.DirectoryInfo]"$env:LOCALAPPDATA\gjc", $acl)
+   icacls "$env:LOCALAPPDATA\gjc\gjc.exe" /remove "$env:COMPUTERNAME\CodexSandboxUsers"
    ```
-   Replace `S-1-...` with the SID shown in the error message. If the principal is a named account (not a SID), you can also try:
+   For a SID (`S-1-...`), use the .NET ACL API, which works for SIDs that `icacls` cannot resolve. Replace the example with the SID from the error:
    ```powershell
-   icacls "$env:LOCALAPPDATA\gjc" /remove "$env:COMPUTERNAME\CodexSandboxUsers"
+   $file = "$env:LOCALAPPDATA\gjc\gjc.exe"
+   $acl = [Security.AccessControl.FileSecurity]::new($file, 'Access')
+   $acl.PurgeAccessRules([Security.Principal.SecurityIdentifier]'S-1-5-21-...')
+   Set-Acl -LiteralPath $file -AclObject $acl
    ```
 
 3. **Re-run the update**:
