@@ -15,12 +15,13 @@ import { buildSessionProjectProgress } from "../progress/collect-project-progres
 import { toProjectProgressSnapshot } from "../progress/progress-snapshot";
 import { isActivityControlOperation } from "../sdk/activity-controls";
 import { isAuthorizationControlOperation } from "../sdk/authorization-controls";
-import { enableOwnerRoutedSessionClose } from "../sdk/broker/runtime-close-capability";
+import { registerOwnerRoutedSession } from "../sdk/broker/runtime-close-capability";
 import { isSdkComposerObservationOperation } from "../sdk/composer-observation";
 import { isSdkDiffObservationOperation } from "../sdk/diff-observation";
 import {
 	BROKER_LIFECYCLE_OPERATIONS,
 	BROKER_RUNTIME_REVISE_CAPABILITY_FIELD,
+	hasBrokerLifecycleCloseCapability,
 	hasBrokerRuntimeCloseCapability,
 	hasBrokerRuntimeReviseCapability,
 	prohibitBrokerLifecycleOperation,
@@ -77,9 +78,10 @@ export async function initializeExtensions(session: AgentSession, options: Initi
 
 	const { reportSendError, reportRuntimeError, onShutdown, uiContext, onSessionClose } = options;
 	const shutdown = onShutdown ?? (() => {});
-	// Before session_start registers this session's endpoint, so the registration publishes the
-	// close marker the Broker routes the close with.
-	if (onSessionClose) enableOwnerRoutedSessionClose();
+	// Before session_start registers this session's endpoint, so that registration (and only this
+	// session's) publishes the close marker the Broker routes the close with. Disposal forgets it.
+	if (onSessionClose)
+		session.registerToolSessionCleanup(registerOwnerRoutedSession(() => session.sessionManager.getSessionId()));
 
 	runner.initialize(
 		// ExtensionActions
@@ -256,7 +258,9 @@ export async function initializeExtensions(session: AgentSession, options: Initi
 							await onSessionClose({ ifIdle: input.ifIdle === true });
 							return { closing: true };
 						}
-						if (input.ifIdle !== true || !hasBrokerRuntimeCloseCapability(input))
+						// Only a Broker-launched lifecycle host closes itself when idle; an owner's close
+						// marker never reaches this path.
+						if (input.ifIdle !== true || !hasBrokerLifecycleCloseCapability(input))
 							return prohibitBrokerLifecycleOperation(operation);
 						session.prepareCloseIfIdle();
 						return { closing: true };

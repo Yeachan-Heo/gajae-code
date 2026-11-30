@@ -6046,7 +6046,15 @@ async function hasOwnedEndpointPayload(
  * it only through its endpoint, never signals it, and does not wait for it to exit.
  */
 function ownerClosesInPlace(record: CloseRecord): boolean {
-	return record.lifecycleRequestId === undefined && typeof record.closeCapability === "string";
+	return record.lifecycleRequestId === undefined && typeof closeMarker(record) === "string";
+}
+
+/**
+ * The close marker this Broker honours on a row. The test seam that hides the discovery
+ * advertisement also makes the Broker ignore the marker, so it behaves as one that predates it.
+ */
+function closeMarker(record: CloseRecord): string | undefined {
+	return process.env.GJC_SDK_TEST_BROKER_WITHOUT_OWNER_CLOSE === "1" ? undefined : record.closeCapability;
 }
 
 async function waitForClose(
@@ -8155,7 +8163,7 @@ async function executeLifecycleResponse(
 				if (stale) return stale;
 				// A launched host proves the close with its lifecycle request; a host whose owner
 				// closes the session in place, with the close marker it published.
-				const closeAuthority = record.lifecycleRequestId ?? record.closeCapability;
+				const closeAuthority = record.lifecycleRequestId ?? closeMarker(record);
 				if (closeAuthority === undefined) {
 					usedSignalFallback = true;
 				} else {

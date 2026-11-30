@@ -251,6 +251,12 @@ function redactObservedInput(input: Record<string, unknown>): Record<string, unk
 	return redacted;
 }
 
+/** The Broker-launched lifecycle host's own close authority only (its `GJC_LIFECYCLE_REQUEST_ID`). */
+export function hasBrokerLifecycleCloseCapability(input: unknown): boolean {
+	const expected = EXPECTED_BROKER_RUNTIME_CLOSE_CAPABILITY;
+	return typeof expected === "string" && expected.length > 0 && brokerRuntimeCloseCapability(input) === expected;
+}
+
 /**
  * Runtime-local authority check for the Broker-only graceful close executor.
  *
