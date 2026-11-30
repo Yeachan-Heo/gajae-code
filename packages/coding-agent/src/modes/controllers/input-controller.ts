@@ -2957,7 +2957,10 @@ export class InputController {
 						void entry.handler();
 					} else {
 						const command = entry.id.slice("slash:/".length);
-						void this.#dispatchPaletteSlashCommand(command, close);
+						// Nothing awaits the overlay's selection: report a refusal as a typed submission's.
+						void this.#dispatchPaletteSlashCommand(command, close).catch(error =>
+							this.#reportSubmissionError(error),
+						);
 					}
 				},
 				close,
@@ -3023,7 +3026,7 @@ export class InputController {
 				{ dim: false },
 			);
 		} catch (error) {
-			this.ctx.showError(error instanceof Error ? error.message : String(error));
+			this.ctx.showError(operatorErrorMessage(error, String(error)));
 		}
 	}
 
@@ -3076,7 +3079,7 @@ export class InputController {
 			settings.set("hideThinkingBlock", hideThinkingBlock);
 		} catch (error) {
 			if (!settings.canWriteDurableConfig()) {
-				this.ctx.showError(error instanceof Error ? error.message : String(error));
+				this.ctx.showError(operatorErrorMessage(error, String(error)));
 				return;
 			}
 			throw error;

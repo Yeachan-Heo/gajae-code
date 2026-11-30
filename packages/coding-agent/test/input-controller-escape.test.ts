@@ -28,6 +28,7 @@ import type { ToolSession } from "@gajae-code/coding-agent/tools";
 import { SubagentTool } from "@gajae-code/coding-agent/tools/implementations";
 import type { SlashCommand } from "@gajae-code/tui";
 import { TempDir } from "@gajae-code/utils";
+import { SessionHeldError } from "../src/session/session-owner-holder";
 
 beforeAll(async () => {
 	resetSettingsForTest();
@@ -405,6 +406,51 @@ describe("InputController escape behavior", () => {
 		await manager.getJob(childJobId)?.promise;
 		await manager.dispose({ timeoutMs: 100 });
 		AsyncJobManager.resetForTests();
+	});
+
+	it("a /drop or /clear refused for a held session shows the holder sentence, typed or from the palette", async () => {
+		const refusal = new SessionHeldError("held-session-4", { surface: "terminal", pid: 4545 });
+		// The error's message is the machine code; a person reads the operator sentence.
+		expect(refusal.message).not.toBe(refusal.operatorMessage);
+		const { ctx, editor } = createContext();
+		const shown: string[] = [];
+		const refuse = async () => {
+			throw refusal;
+		};
+		let overlay: { handleInput(data: string): void } | undefined;
+		Object.assign(ctx, {
+			showError: (message: string) => shown.push(message),
+			handleDropCommand: refuse,
+			handleContextClearCommand: refuse,
+			getSlashCommands: () => [
+				{ name: "drop", description: "Drop" },
+				{ name: "clear", description: "Clear" },
+			],
+		});
+		Object.assign(ctx.ui, {
+			showOverlay: (component: { handleInput(data: string): void }) => {
+				overlay = component;
+				return { hide: () => {} };
+			},
+			setFocus: () => {},
+		});
+		const controller = new InputController(ctx);
+		controller.setupEditorSubmitHandler();
+		for (const command of ["/drop", "/clear"]) {
+			editor.setText(command);
+			await editor.onSubmit?.(command);
+		}
+		expect(shown).toEqual([refusal.operatorMessage, refusal.operatorMessage]);
+
+		// The palette overlay's selection is not awaited by anyone: its refusal is reported the same way.
+		controller.openCommandPalette();
+		for (const key of "/drop") overlay?.handleInput(key);
+		overlay?.handleInput("\n");
+		const refused = () => shown.filter(message => message === refusal.operatorMessage).length;
+		for (let turn = 0; turn < 10 && refused() < 3; turn++) await Bun.sleep(1);
+		// (This harness leaves some palette actions' availability probes failing; those report too.)
+		expect(refused()).toBe(3);
+		expect(shown).not.toContain(refusal.message);
 	});
 
 	it("runs /btw as a builtin side request instead of steering the active stream", async () => {
