@@ -219,7 +219,7 @@ test("discovers exact-project SDK sessions in creation order without opening or 
 	expect(listed.managed.map(session => session.id)).toContain(localId);
 	expect(h.created).toHaveLength(0);
 	// The same kind of row the app creates: the app writes it once it is used, so it offers
-	// Disconnect and Connect for it like any other.
+	// Release and Continue here for it like any other.
 	expect(h.snapshot().sessions.map(session => session.connection)).toEqual([
 		{ state: "connected" },
 		{ state: "connected" },
@@ -418,15 +418,15 @@ test("a conversation created in the terminal opens in the app like one the app c
 	const activity = await h.call<{ activity: { available: boolean } }>("activity.get", { sessionId: terminal.id });
 	expect(activity.activity.available).toBe(true);
 	await h.call("preferences.get", { sessionId: terminal.id });
-	// Disconnect releases it for the terminal, which continues the same transcript; Connect
+	// Release lets go of it for the terminal, which continues the same transcript; Continue here
 	// takes it back and lands on what the terminal added.
-	expect(await h.call("session.disconnect", { sessionId: terminal.id })).toMatchObject({ disconnected: true });
+	expect(await h.call("session.release", { sessionId: terminal.id })).toMatchObject({ released: true });
 	const released = crypto.randomUUID();
 	await expect(h.call("prompt", { sessionId: terminal.id, text: "while released" }, released)).rejects.toThrow(
-		"not connected to the app",
+		"The app is not writing this conversation now",
 	);
 	expect(h.frames.find(frame => frame.type === "response" && frame.id === released)).toMatchObject({
-		connectionRefusal: "disconnected",
+		connectionRefusal: "released",
 	});
 	// A failure that is not about the connection carries no such type.
 	const failed = crypto.randomUUID();
@@ -445,7 +445,7 @@ test("a conversation created in the terminal opens in the app like one the app c
 	});
 	await resumed.flush();
 	await resumed.close();
-	const connected = await h.call<DesktopSession>("session.connect", { sessionId: terminal.id });
+	const connected = await h.call<DesktopSession>("session.continue", { sessionId: terminal.id });
 	expect(connected.connection).toEqual({ state: "connected" });
 	expect(connected.messages.map(message => message.text)).toEqual([
 		"Message for Started in the terminal",
@@ -875,8 +875,8 @@ test("a conversation the terminal recorded under a symlinked spelling of the wor
 	await h.call("session.rename", { sessionId: terminal.id, title: "Renamed through the real path" });
 	const fork = await h.call<{ session: DesktopSession }>("session.fork", { sessionId: terminal.id });
 	expect(fork.session.messages.map(message => message.text)).toEqual(["Message for Started through a symlink"]);
-	expect(await h.call("session.disconnect", { sessionId: terminal.id })).toMatchObject({ disconnected: true });
-	expect((await h.call<DesktopSession>("session.connect", { sessionId: terminal.id })).connection).toEqual({
+	expect(await h.call("session.release", { sessionId: terminal.id })).toMatchObject({ released: true });
+	expect((await h.call<DesktopSession>("session.continue", { sessionId: terminal.id })).connection).toEqual({
 		state: "connected",
 	});
 	await h.call("session.delete", { sessionId: terminal.id });

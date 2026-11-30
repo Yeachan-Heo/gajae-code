@@ -23,8 +23,7 @@ export const DESKTOP_METHODS = [
 	"session.compact",
 	"session.retry",
 	"session.export",
-	"session.disconnect",
-	"session.connect",
+	"session.release",
 	"session.continue",
 	"app.focus",
 	"prompt",
@@ -249,19 +248,12 @@ export interface DesktopSession {
 
 /**
  * A request refused because the app does not write the conversation right now: it is released
- * (`disconnected`), being released (`disconnecting`), or another gjc process holds it (`held`).
+ * (`released`), being released (`releasing`), or another gjc process holds it (`held`).
  * `unavailable`: a row an earlier build saved that the shared store cannot place. `placed`: a
  * remove-only `session.delete` for a row the store has placed since, which opens now; nothing was
- * removed. The session's `connection` state already says `held`, `disconnected` and
- * `unavailable`.
+ * removed. The session's `connection` state already says `held`, `released` and `unavailable`.
  */
-export type DesktopConnectionRefusal =
-	| "held"
-	| "released"
-	| "disconnected"
-	| "disconnecting"
-	| "unavailable"
-	| "placed";
+export type DesktopConnectionRefusal = "held" | "released" | "releasing" | "unavailable" | "placed";
 
 /** The process that holds a conversation's claim, as that claim names it. */
 export interface DesktopSessionHolder {
@@ -271,21 +263,19 @@ export interface DesktopSessionHolder {
 }
 
 /**
- * Who writes a conversation, whichever surface created it. `connected`: the app opens its own writer
- * when the conversation is used. `disconnected`: the user released it (`session.disconnect`) so
- * another surface, such as the terminal, can continue it; it survives restarts, its history is read
- * from the transcript and nothing can be sent until `session.connect`. `held`: another gjc process
- * holds its claim, so the app shows it read-only; while it is the selected conversation the Host
- * checks again every few seconds and on window focus. `released`: nobody holds it now, and the app
- * does not either: it is shown read-only until `session.continue` (Continue here) or a select
- * takes it.
+ * Who writes a conversation, whichever surface created it. `connected`: the app holds it, or claims
+ * it when it is used. `held`: another gjc process holds its claim, so the app shows it read-only;
+ * while it is the selected conversation the Host checks again every few seconds and on window focus.
+ * `released`: the user released it (`session.release`), or its holder let go while the app showed
+ * it; nobody holds it, it is shown read-only, and Continue here (`session.continue`) or a select
+ * takes it. A release lasts for this run of the app only.
  */
 export interface DesktopSessionConnection {
 	/**
 	 * `unavailable`: a row an earlier build saved without a transcript path that the shared store
 	 * cannot place, so nothing can open it; it can only be removed from the list.
 	 */
-	state: "connected" | "disconnected" | "held" | "released" | "unavailable";
+	state: "connected" | "held" | "released" | "unavailable";
 	/**
 	 * Only with `unavailable`, once a listing has said why: the transcript is kept in the project's
 	 * `.gjc` folder, outside the store (`outside`), or was not found (`missing`).
@@ -303,15 +293,15 @@ export interface DesktopSessionConnection {
 }
 
 /**
- * `session.disconnect` answer. Without `confirm`, a conversation with a running turn, queued
- * input or background work is left untouched and the answer says what Disconnect would stop.
- * With `confirm: true` the turn and queue are stopped exactly as Stop does, and the background
- * work ends with the session, before the writer is released. `background` (present only when
- * above zero) counts running jobs and live tasks.
+ * `session.release` answer. Without `confirm`, a conversation with a running turn, queued input
+ * or background work is left untouched and the answer says what Release would stop. With
+ * `confirm: true` the turn and queue are stopped exactly as Stop does, and the background work
+ * ends with the session, before its claim is released. `background` (present only when above
+ * zero) counts running jobs and live tasks.
  */
-export type DesktopDisconnectResult =
-	| { disconnected: true; session: DesktopSession }
-	| { disconnected: false; confirm: { running: boolean; queued: number; background?: number } };
+export type DesktopReleaseResult =
+	| { released: true; session: DesktopSession }
+	| { released: false; confirm: { running: boolean; queued: number; background?: number } };
 
 export type DesktopForkResult =
 	| { cancelled: true }

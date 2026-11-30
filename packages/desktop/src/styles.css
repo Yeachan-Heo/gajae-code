@@ -1162,10 +1162,6 @@ summary { cursor: pointer; padding: 8px 0; overflow-wrap: anywhere; }
 .connection-notice-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 0.5rem; margin-left: auto; }
 .connection-notice-actions > .connection-notice-action { margin-left: 0; }
 .connection-notice-actions > .connection-notice-action[aria-disabled="true"] { cursor: progress; }
-/* Every label of either state reserves the button's width (one generated line each), so a pending
-   label never reflows the text beside it and both states' buttons, and layouts, match. */
-.connection-notice-label { display: inline-flex; flex-direction: column; align-items: center; }
-.connection-notice-label::after { content: attr(data-reserve); height: 0; overflow: hidden; visibility: hidden; white-space: pre; }
 /* Pending keeps the primary colors (a legible label is the only sign of progress), adds an inset edge
    and a progress cursor, and does not react to the pointer. */
 .button.primary.connection-notice-action[aria-disabled="true"] { cursor: progress; background: var(--accent); box-shadow: inset 0 0 0 2px color-mix(in srgb, var(--on-accent) 30%, transparent); }
@@ -1176,7 +1172,7 @@ summary { cursor: pointer; padding: 8px 0; overflow-wrap: anywhere; }
 .connection-badge svg, .connection-mark svg { width: 0.75rem; height: 0.75rem; }
 .connection-mark { flex: none; display: inline-flex; color: var(--muted); }
 .desktop-sidebar[data-compact] .connection-mark { display: none; }
-.disconnect-confirmation p { word-break: keep-all; overflow-wrap: anywhere; }
+.release-confirmation p { word-break: keep-all; overflow-wrap: anywhere; }
 @media (max-width: 480px) {
 	.connection-notice-action { flex: 1 1 100%; width: 100%; }
 }

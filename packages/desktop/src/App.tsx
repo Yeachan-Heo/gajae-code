@@ -26,13 +26,13 @@ import type {
 	DesktopCompletionResult,
 	DesktopDeliveryReceipt,
 	DesktopDiff,
-	DesktopDisconnectResult,
 	DesktopForkResult,
 	DesktopFrame,
 	DesktopHistory,
 	DesktopMessage,
 	DesktopMethod,
 	DesktopModel,
+	DesktopReleaseResult,
 	DesktopSession,
 	DesktopSetting,
 	DesktopSnapshot,
@@ -52,7 +52,6 @@ import {
 	Network,
 	PanelLeftClose,
 	PanelLeftOpen,
-	Plug,
 	Plus,
 	RotateCcw,
 	Settings2,
@@ -126,12 +125,12 @@ import { ReasoningSelect } from "./ReasoningSelect";
 import { DeleteConversationConfirmation, RecoveryCard, recoveryDiscardLabel } from "./RecoveryConversation";
 import { Select } from "./Select";
 import {
-	DisconnectConfirmation,
-	disconnectConfirmTitle,
 	HeldConversationNotice,
+	ReleaseConfirmation,
+	releaseConfirmTitle,
 	SessionConnectionNotice,
 } from "./SessionConnection";
-import { connectionState, holderPhrase, SessionConnectionBadge } from "./SessionConnectionMark";
+import { connectionState, SessionConnectionBadge } from "./SessionConnectionMark";
 import { SessionHudPanel } from "./SessionHudPanel";
 import { hasSessionWorkContent, SessionWorkPanel } from "./SessionWorkPanel";
 import { SessionWorkProgress, sessionWorkLabel } from "./SessionWorkProgress";
@@ -169,7 +168,7 @@ type Dialog =
 	| "mcp"
 	| "session-info"
 	| "btw"
-	| "disconnect"
+	| "release"
 	| null;
 /** One conversation's model list and preferences; each lands when its own request answers. */
 interface ModelCatalog {
@@ -738,8 +737,8 @@ export default function App() {
 	/** Sidebar rename target; independent of the selected conversation's dialogs. */
 	const [renaming, setRenaming] = useState<{ sessionId: string; title: string } | null>(null);
 	const [result, setResult] = useState("");
-	/** What a confirmed Disconnect would stop, for the conversation it was asked about. */
-	const [disconnectAsk, setDisconnectAsk] = useState<{
+	/** What a confirmed Release would stop, for the conversation it was asked about. */
+	const [releaseAsk, setReleaseAsk] = useState<{
 		sessionId: string;
 		running: boolean;
 		queued: number;
@@ -769,7 +768,7 @@ export default function App() {
 	const [deleteRemovesOnly, setDeleteRemovesOnly] = useState(false);
 	const sessionConnection = session ? connectionState(session) : undefined;
 	// A refusal about who writes this conversation goes stale when its connection changes: after
-	// Disconnect finishes, Connect, or "Check again" taking it back.
+	// Release finishes, or Continue here taking it back.
 	useEffect(() => {
 		if (!selected) return;
 		const stale = [...connectionRefusals.current].filter(([, sessionId]) => sessionId === selected);
@@ -1439,12 +1438,11 @@ export default function App() {
 		} catch (error) {
 			const refusal = error instanceof DesktopRequestError ? error.connectionRefusal : undefined;
 			// In the conversation itself, its connection notice already says it is read-only (another
-			// process has it, it is disconnected, or the app cannot open it): a banner there repeating
+			// process has it, it is released, or the app cannot open it): a banner there repeating
 			// that would only go stale. A dialog covers the notice, so its refusal is still shown there.
 			const conversationScope = scope === errorSessionId || scope === `select:${errorSessionId}`;
-			if (conversationScope && (refusal === "held" || refusal === "disconnected" || refusal === "unavailable"))
-				return;
-			// "Being disconnected" is not a connection state yet; it is shown until the state changes.
+			if (conversationScope && (refusal === "held" || refusal === "released" || refusal === "unavailable")) return;
+			// "Being released" is not a connection state yet; it is shown until the state changes.
 			if (refusal && errorSessionId) connectionRefusals.current.set(scope, errorSessionId);
 			if (error instanceof DesktopRequestError)
 				setErrorOwners(previous => ({
@@ -1816,20 +1814,9 @@ export default function App() {
 			onRevision: target => showPromptRevision(owner.id, target),
 		};
 	};
-	/** Connect, or re-check whether another process still has the conversation open. */
-	// Its own scope, like Stop's: a prompt in flight holds the conversation's scope for the whole turn.
+	// Release, Fork and Continue here have their own scope, like Stop's: a prompt in flight holds the
+	// conversation's scope for the whole turn.
 	const connectionScope = (sessionId: string) => `connection:${sessionId}`;
-	const connectSession = (sessionId: string) =>
-		void run(connectionScope(sessionId), async () => {
-			const connected = await request<DesktopSession>("session.connect", { sessionId });
-			// A check that finds the other process still there is an answer; say it, so the click shows.
-			if (selectedRef.current !== sessionId) return;
-			setNotice(
-				connected.connection?.state !== "held"
-					? ""
-					: t("connection.stillHeld", { holder: holderPhrase(connected.connection.holder) }),
-			);
-		});
 	/** A held conversation's Fork or Continue here, run in the conversation's connection scope. */
 	const heldAction = (sessionId: string, kind: "fork" | "continue", action: () => Promise<void>) => {
 		if (heldPending[sessionId]) return;
@@ -1867,19 +1854,19 @@ export default function App() {
 		if (previous) select(previous);
 		else setSelected("");
 	};
-	/** Without `confirm` the Host refuses to stop work and says what Disconnect would stop. */
-	const disconnectSession = (sessionId: string, confirm = false) =>
+	/** Release; without `confirm` the Host refuses to stop work and says what Release would stop. */
+	const releaseSession = (sessionId: string, confirm = false) =>
 		void run(connectionScope(sessionId), async () => {
-			const result = await request<DesktopDisconnectResult>("session.disconnect", {
+			const result = await request<DesktopReleaseResult>("session.release", {
 				sessionId,
 				...(confirm ? { confirm: true } : {}),
 			});
-			if (!result.disconnected) {
-				setDisconnectAsk({ sessionId, ...result.confirm });
-				setDialog("disconnect");
+			if (!result.released) {
+				setReleaseAsk({ sessionId, ...result.confirm });
+				setDialog("release");
 				return;
 			}
-			setDisconnectAsk(null);
+			setReleaseAsk(null);
 			if (selectedRef.current === sessionId) closeDialog();
 		});
 	const openFork = () => {
@@ -3185,18 +3172,13 @@ export default function App() {
 											onView={() => viewReadOnly(session)}
 											onCancel={() => leaveHeld(session.id)}
 										/>
-									) : session.connection &&
-										(session.connection.state === "disconnected" ||
-											session.connection.state === "unavailable") ? (
+									) : session.connection?.state === "unavailable" ? (
 										<SessionConnectionNotice
-											state={session.connection.state}
 											reason={session.connection.reason}
 											onRemove={() => {
 												setDeleteRemovesOnly(true);
 												setDialog("delete");
 											}}
-											pending={!connected || !!pending[connectionScope(session.id)]}
-											onConnect={() => connectSession(session.id)}
 										/>
 									) : (
 										<>
@@ -3406,9 +3388,7 @@ export default function App() {
 							mcp: t("shell.dialogMcp"),
 							"session-info": t("shell.sessionStatus"),
 							"session-actions": t("shell.conversationActions"),
-							disconnect: disconnectConfirmTitle(
-								(disconnectAsk?.running ?? true) || (disconnectAsk?.background ?? 0) > 0,
-							),
+							release: releaseConfirmTitle((releaseAsk?.running ?? true) || (releaseAsk?.background ?? 0) > 0),
 						}[dialog]
 					}
 					onClose={closeDialog}
@@ -3419,19 +3399,13 @@ export default function App() {
 					{notice && <p role="status">{notice}</p>}
 					{dialog === "session-actions" && (
 						<nav className="command-list" aria-label={t("shell.conversationActions")}>
-							{session?.connection && session.connection.state !== "unavailable" && (
+							{writable && (
 								<Button
 									disabled={!connected || !!pending[connectionScope(selected)]}
-									onClick={() => {
-										if (writable) disconnectSession(selected);
-										else {
-											closeDialog();
-											connectSession(selected);
-										}
-									}}
+									onClick={() => releaseSession(selected)}
 								>
-									{writable ? <Unplug aria-hidden="true" /> : <Plug aria-hidden="true" />}
-									{writable ? t("connection.disconnect") : t("connection.connect")}
+									<Unplug aria-hidden="true" />
+									{t("connection.release")}
 								</Button>
 							)}
 							{writable && (
@@ -3854,14 +3828,14 @@ export default function App() {
 						) : (
 							<p>{t("shell.loadingFullHistory")}</p>
 						))}
-					{dialog === "disconnect" && disconnectAsk?.sessionId === dialogOwner && (
-						<DisconnectConfirmation
-							running={disconnectAsk.running}
-							queued={disconnectAsk.queued}
-							background={disconnectAsk.background}
+					{dialog === "release" && releaseAsk?.sessionId === dialogOwner && (
+						<ReleaseConfirmation
+							running={releaseAsk.running}
+							queued={releaseAsk.queued}
+							background={releaseAsk.background}
 							pending={!connected || !!pending[connectionScope(dialogOwner)]}
 							onCancel={closeDialog}
-							onConfirm={() => disconnectSession(dialogOwner, true)}
+							onConfirm={() => releaseSession(dialogOwner, true)}
 						/>
 					)}
 					{dialog === "delete" && (

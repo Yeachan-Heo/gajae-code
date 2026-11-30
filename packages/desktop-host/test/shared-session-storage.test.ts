@@ -26,10 +26,10 @@ import { CronTool, clearOwnerSchedules } from "@gajae-code/coding-agent/tools/cr
 import { getAgentDir, setAgentDir } from "@gajae-code/utils";
 import { DesktopHost } from "../src/host";
 import {
-	type DesktopDisconnectResult,
 	type DesktopFrame,
 	type DesktopHistory,
 	type DesktopProject,
+	type DesktopReleaseResult,
 	type DesktopRequest,
 	type DesktopSession,
 	parseRequest,
@@ -598,18 +598,21 @@ test("a row saved before tails were recorded at the empty root opens at the newe
 	expect(captureSessionView(h.sdk())).toEqual(shown);
 });
 
-test("a released row saved before tails were recorded shows the terminal's continuation read-only", async () => {
+test("a released row saved before tails were recorded shows the terminal's continuation", async () => {
 	const h = await controlledFixture();
 	const sessionId = h.session.id;
 	await h.call("prompt", { sessionId, text: "app turn" });
 	const transcript = h.sdk().sessionFile!;
-	await h.call("session.disconnect", { sessionId });
-	await h.close();
+	await h.call("session.release", { sessionId });
 	await forgetRecordedTail(h);
 	await continueInTerminal(transcript, h.projectDir, h.agentDir, h.track);
+	// Released, it is read from the transcript; the terminal's turn is shown either way.
+	const page = await h.call<DesktopHistory>("history.get", { sessionId });
+	expect(page.messages.map(message => message.text)).toContain("continued in the terminal");
+	await h.close();
 	await h.restart();
 	const selected = await h.call<DesktopSession>("session.select", { sessionId });
-	expect(selected.connection).toEqual({ state: "disconnected" });
+	expect(selected.connection).toEqual({ state: "connected" });
 	expect(selected.messages.map(message => message.text)).toContain("continued in the terminal");
 });
 
@@ -967,24 +970,25 @@ function heldTurn() {
 	return { arm: () => (hold = true), entered: entered.promise, release: () => release.resolve(), handler };
 }
 
-test("Disconnect releases the app's writer without deleting; Connect reopens at the terminal's tail", async () => {
+test("Release lets go of the conversation without deleting it; Continue here reopens it at the terminal's tail", async () => {
 	const h = await controlledFixture();
 	const sessionId = h.session.id;
 	await h.call("prompt", { sessionId, text: "app turn" });
 	const live = h.sdk();
 	const file = live.sessionFile!;
-	const result = await h.call<DesktopDisconnectResult>("session.disconnect", { sessionId });
-	expect(result.disconnected).toBe(true);
-	expect(result.disconnected && result.session.connection).toEqual({ state: "disconnected" });
+	const result = await h.call<DesktopReleaseResult>("session.release", { sessionId });
+	expect(result.released).toBe(true);
+	expect(result.released && result.session.connection).toEqual({ state: "released" });
+	expect(result.released && result.session.messages.map(message => message.text)).toEqual([
+		"app turn",
+		"controlled answer",
+	]);
 	await live.awaitDisposeCompletion();
 	expect(live.isDisposed).toBe(true);
 	expect(await Bun.file(file).exists()).toBe(true);
 	expect(h.snapshot().sessions.map(session => session.id)).toEqual([sessionId]);
 	// History comes from the transcript; no read opens a writer.
 	const opened = h.created.length;
-	const selected = await h.call<DesktopSession>("session.select", { sessionId });
-	expect(selected.messages.map(message => message.text)).toEqual(["app turn", "controlled answer"]);
-	expect(selected.controlGeneration).toBeNull();
 	const page = await h.call<DesktopHistory>("history.get", { sessionId });
 	expect(page.messages.map(message => message.text)).toEqual(["app turn", "controlled answer"]);
 	await h.call("activity.get", { sessionId });
@@ -992,17 +996,15 @@ test("Disconnect releases the app's writer without deleting; Connect reopens at 
 	expect(h.created).toHaveLength(opened);
 	// A prompt is refused before anything reaches the provider; its text returns to the composer.
 	const calls = h.model.calls.length;
-	await expect(h.call("prompt", { sessionId, text: "while disconnected" })).rejects.toThrow("Connect");
+	await expect(h.call("prompt", { sessionId, text: "while released" })).rejects.toThrow("Continue here");
 	expect(h.snapshot().deliveries.at(-1)).toMatchObject({ sessionId, disposition: "refused" });
-	await expect(h.call("session.rename", { sessionId, title: "renamed" })).rejects.toThrow("Connect");
+	await expect(h.call("session.rename", { sessionId, title: "renamed" })).rejects.toThrow("Continue here");
 	expect(h.model.calls).toHaveLength(calls);
-	// The terminal continues; selecting again shows its turns, still read-only.
+	// The terminal continues meanwhile.
 	const { tail } = await continueInTerminal(file, h.projectDir, h.agentDir, h.track);
-	const reread = await h.call<DesktopSession>("session.select", { sessionId });
-	expect(reread.messages.map(message => message.text)).toEqual([...sideBySide]);
 	expect(h.created).toHaveLength(opened);
-	// Connect reopens through the normal path, at the terminal's tail.
-	const connected = await h.call<DesktopSession>("session.connect", { sessionId });
+	// Continue here reopens through the normal path, at the terminal's tail.
+	const connected = await h.call<DesktopSession>("session.continue", { sessionId });
 	expect(connected.connection).toEqual({ state: "connected" });
 	expect(h.created).toHaveLength(opened + 1);
 	expect(captureSessionView(h.sdk()).leafEntryId).toBe(tail);
@@ -1017,25 +1019,39 @@ test("Disconnect releases the app's writer without deleting; Connect reopens at 
 	await h.close();
 });
 
-test("a disconnected conversation stays disconnected across a restart and opens no writer", async () => {
+test("a release lasts for this run of the app; selecting the conversation takes it back", async () => {
 	const h = await controlledFixture();
 	const sessionId = h.session.id;
 	await h.call("prompt", { sessionId, text: "app turn" });
-	await h.call("session.disconnect", { sessionId });
-	expect((await readCatalog(h.dataDir)).sessions[0]).toMatchObject({ disconnected: true });
-	await h.restart();
-	const opened = h.created.length;
-	expect(h.snapshot().sessions[0]?.connection).toEqual({ state: "disconnected" });
-	const selected = await h.call<DesktopSession>("session.select", { sessionId });
-	expect(selected.messages.map(message => message.text)).toEqual(["app turn", "controlled answer"]);
-	expect(h.created).toHaveLength(opened);
-	await h.call("session.connect", { sessionId });
+	await h.call("session.release", { sessionId });
+	// Nothing about the release is saved.
 	expect((await readCatalog(h.dataDir)).sessions[0]).not.toHaveProperty("disconnected");
+	const opened = h.created.length;
+	const selected = await h.call<DesktopSession>("session.select", { sessionId });
+	expect(selected.connection).toEqual({ state: "connected" });
+	expect(h.created).toHaveLength(opened + 1);
+	await h.call("session.release", { sessionId });
 	await h.restart();
 	expect(h.snapshot().sessions[0]?.connection).toEqual({ state: "connected" });
 });
 
-test("Disconnect during a turn asks first, then stops it like Stop before releasing the writer", async () => {
+test("a Disconnect an earlier build saved is ignored: the conversation opens when selected", async () => {
+	const h = await controlledFixture();
+	const sessionId = h.session.id;
+	await h.call("prompt", { sessionId, text: "app turn" });
+	await h.close();
+	const catalog = await readCatalog(h.dataDir);
+	catalog.sessions[0]!.disconnected = true;
+	await Bun.write(path.join(h.dataDir, "catalog.json"), JSON.stringify(catalog));
+	await h.restart();
+	expect(h.snapshot().sessions[0]?.connection).toEqual({ state: "connected" });
+	const selected = await h.call<DesktopSession>("session.select", { sessionId });
+	expect(selected.connection).toEqual({ state: "connected" });
+	await h.call("prompt", { sessionId, text: "after the upgrade" });
+	expect((await readCatalog(h.dataDir)).sessions[0]).not.toHaveProperty("disconnected");
+});
+
+test("Release during a turn asks first, then stops it like Stop before letting go", async () => {
 	const held = heldTurn();
 	const h = await controlledFixture(held.handler);
 	cleanups.push(async () => held.release());
@@ -1047,12 +1063,12 @@ test("Disconnect during a turn asks first, then stops it like Stop before releas
 	await held.entered;
 	await h.call("prompt", { sessionId, text: "queued behind", deliverAs: "followUp" });
 	const live = h.sdk();
-	const asked = await h.call<DesktopDisconnectResult>("session.disconnect", { sessionId });
-	expect(asked).toEqual({ disconnected: false, confirm: { running: true, queued: 1 } });
+	const asked = await h.call<DesktopReleaseResult>("session.release", { sessionId });
+	expect(asked).toEqual({ released: false, confirm: { running: true, queued: 1 } });
 	expect(live.isDisposed).toBe(false);
 	expect(h.snapshot().sessions[0]?.connection).toEqual({ state: "connected" });
-	const confirmed = await h.call<DesktopDisconnectResult>("session.disconnect", { sessionId, confirm: true });
-	expect(confirmed.disconnected).toBe(true);
+	const confirmed = await h.call<DesktopReleaseResult>("session.release", { sessionId, confirm: true });
+	expect(confirmed.released).toBe(true);
 	await running;
 	// The stopped prompt and the queued follow-up end exactly as a user Stop leaves them: the
 	// prompt that ran is cancelled, and the follow-up that never ran is handed back to the composer.
@@ -1061,7 +1077,7 @@ test("Disconnect during a turn asks first, then stops it like Stop before releas
 	expect(queued?.disposition).toBe("removed");
 	await live.awaitDisposeCompletion();
 	expect(live.isDisposed).toBe(true);
-	expect(h.snapshot().sessions[0]?.connection).toEqual({ state: "disconnected" });
+	expect(h.snapshot().sessions[0]?.connection).toEqual({ state: "released" });
 	expect(h.snapshot().sessions[0]?.status).not.toBe("running");
 	await h.close();
 });
@@ -1080,7 +1096,7 @@ async function respond(
 	return h.frames.findLast(frame => frame.type === "response" && frame.id === id);
 }
 
-test("a request that arrives while a Disconnect waits for the conversation to open is refused", async () => {
+test("a request that arrives while a Release waits for the conversation to open is refused", async () => {
 	const h = await controlledFixture();
 	const sessionId = h.session.id;
 	await h.call("prompt", { sessionId, text: "app turn" });
@@ -1089,7 +1105,7 @@ test("a request that arrives while a Disconnect waits for the conversation to op
 	const selecting = h.call<DesktopSession>("session.select", { sessionId });
 	await opening.entered;
 	// Disconnect arrives while the conversation is still opening, then a prompt arrives after it.
-	const disconnecting = h.call<DesktopDisconnectResult>("session.disconnect", { sessionId });
+	const disconnecting = h.call<DesktopReleaseResult>("session.release", { sessionId });
 	const calls = h.model.calls.length;
 	const prompted = respond(h, "prompt", { sessionId, text: "sent after Disconnect" });
 	// The fence is up from the moment Disconnect arrived: the prompt is answered while the open is
@@ -1099,10 +1115,10 @@ test("a request that arrives while a Disconnect waits for the conversation to op
 	);
 	opening.release();
 	await selecting;
-	expect((await disconnecting).disconnected).toBe(true);
+	expect((await disconnecting).released).toBe(true);
 	expect(await prompted).toMatchObject({ ok: false, deliveryDisposition: "refused" });
 	expect(h.model.calls).toHaveLength(calls);
-	expect(h.snapshot().sessions[0]?.connection).toEqual({ state: "disconnected" });
+	expect(h.snapshot().sessions[0]?.connection).toEqual({ state: "released" });
 	await h.close();
 });
 
@@ -1157,7 +1173,7 @@ test("a stale copy kept for its background work says how to reload it sooner", a
 	// The copy is kept, so the work goes on, and the message names the ways to reload sooner.
 	expect(refusal).toContain("once the work still running in it finishes");
 	expect(refusal).toContain("Session work panel");
-	expect(refusal).toContain("Disconnect");
+	expect(refusal).toContain("Release");
 	expect(h.snapshot().deliveries.at(-1)).toMatchObject({ sessionId, disposition: "refused" });
 	expect(job.running()).toBe(true);
 	expect(live.isDisposed).toBe(false);
@@ -1188,12 +1204,12 @@ test("a schedule another conversation made is not counted as this conversation's
 		prompt: "scheduled in the first conversation",
 	});
 	// The other, idle conversation has nothing running: Disconnect releases it without asking.
-	const released = await h.call<DesktopDisconnectResult>("session.disconnect", { sessionId: other.id });
-	expect(released.disconnected).toBe(true);
+	const released = await h.call<DesktopReleaseResult>("session.release", { sessionId: other.id });
+	expect(released.released).toBe(true);
 	await h.close();
 });
 
-test("a Disconnect asked while the session is changing still sees its background work and keeps its job view", async () => {
+test("a Release asked while the session is changing still sees its background work and keeps its job view", async () => {
 	const h = await controlledFixture();
 	const sessionId = h.session.id;
 	await h.call("prompt", { sessionId, text: "app turn" });
@@ -1208,42 +1224,42 @@ test("a Disconnect asked while the session is changing still sees its background
 		configurable: true,
 		get: () => ({ ...lifecycle.get!.call(live), transitioning: true }),
 	});
-	let asked: DesktopDisconnectResult;
+	let asked: DesktopReleaseResult;
 	try {
-		asked = await h.call<DesktopDisconnectResult>("session.disconnect", { sessionId });
+		asked = await h.call<DesktopReleaseResult>("session.release", { sessionId });
 	} finally {
 		delete (live as { sessionLifecycle?: unknown }).sessionLifecycle;
 	}
-	expect(asked).toEqual({ disconnected: false, confirm: { running: false, queued: 0, background: 1 } });
+	expect(asked).toEqual({ released: false, confirm: { running: false, queued: 0, background: 1 } });
 	expect(job.running()).toBe(true);
 	// The activity card's job view was not retired by the question.
 	expect(result.jobObservation).toBe(view);
 	await h.close();
 });
 
-test("Disconnect asks before stopping background work, and a confirmed Disconnect stops it", async () => {
+test("Release asks before stopping background work, and a confirmed Release stops it", async () => {
 	const h = await controlledFixture();
 	const sessionId = h.session.id;
 	await h.call("prompt", { sessionId, text: "app turn" });
 	const live = h.sdk();
 	const job = backgroundJob(h);
-	const asked = await h.call<DesktopDisconnectResult>("session.disconnect", { sessionId });
-	expect(asked).toEqual({ disconnected: false, confirm: { running: false, queued: 0, background: 1 } });
+	const asked = await h.call<DesktopReleaseResult>("session.release", { sessionId });
+	expect(asked).toEqual({ released: false, confirm: { running: false, queued: 0, background: 1 } });
 	expect(live.isDisposed).toBe(false);
 	expect(job.running()).toBe(true);
 	expect(h.snapshot().sessions[0]?.connection).toEqual({ state: "connected" });
-	const confirmed = await h.call<DesktopDisconnectResult>("session.disconnect", { sessionId, confirm: true });
-	expect(confirmed.disconnected).toBe(true);
+	const confirmed = await h.call<DesktopReleaseResult>("session.release", { sessionId, confirm: true });
+	expect(confirmed.released).toBe(true);
 	// The job was stopped, not left running in a released conversation.
 	expect(job.stopped).toBe(true);
 	expect(job.running()).toBe(false);
 	await live.awaitDisposeCompletion();
 	expect(live.isDisposed).toBe(true);
-	expect(h.snapshot().sessions[0]?.connection).toEqual({ state: "disconnected" });
+	expect(h.snapshot().sessions[0]?.connection).toEqual({ state: "released" });
 	await h.close();
 });
 
-test("Disconnect and Connect never leave a long transcript shrunk to its snapshot share", async () => {
+test("Release and Continue here never leave a long transcript shrunk to its snapshot share", async () => {
 	const h = await controlledFixture();
 	const sessionId = h.session.id;
 	await h.call("prompt", { sessionId, text: "app turn" });
@@ -1273,10 +1289,10 @@ test("Disconnect and Connect never leave a long transcript shrunk to its snapsho
 		}
 		return shown;
 	};
-	const released = await shownAfter(() => h.call("session.disconnect", { sessionId }));
-	expect(released?.connection).toEqual({ state: "disconnected" });
+	const released = await shownAfter(() => h.call("session.release", { sessionId }));
+	expect(released?.connection).toEqual({ state: "released" });
 	expect(released?.messages.map(message => message.text)).toEqual(selected.messages.map(message => message.text));
-	const connected = await shownAfter(() => h.call("session.connect", { sessionId }));
+	const connected = await shownAfter(() => h.call("session.continue", { sessionId }));
 	expect(connected?.connection).toEqual({ state: "connected" });
 	expect(connected?.messages.map(message => message.text)).toEqual(selected.messages.map(message => message.text));
 	await h.close();
@@ -1468,7 +1484,7 @@ test("a released conversation never shows a credential the app knows, in its vie
 	await respond(h, "auth.setKey", { provider: "unknown-provider", key: secret });
 	await h.call("prompt", { sessionId, text: "app turn" });
 	const file = h.sdk().sessionFile!;
-	await h.call("session.disconnect", { sessionId });
+	await h.call("session.release", { sessionId });
 	// The terminal writes the key into the conversation: a prompt, a tool call's arguments, its output.
 	const terminal = h.track(await resumeAsTerminal(file, h.projectDir, h.agentDir));
 	const usage = {
@@ -1526,7 +1542,7 @@ test("a released conversation never shows another conversation's transcript foun
 	const sessionId = h.session.id;
 	await h.call("prompt", { sessionId, text: "app turn" });
 	const file = h.sdk().sessionFile!;
-	await h.call("session.disconnect", { sessionId });
+	await h.call("session.release", { sessionId });
 	const other = h.track(
 		SessionManager.create(h.projectDir, SessionManager.managedDestination(h.projectDir, h.agentDir)),
 	);
@@ -1539,10 +1555,12 @@ test("a released conversation never shows another conversation's transcript foun
 	await other.flush();
 	// Another conversation's transcript now sits at the recorded path.
 	await Bun.write(file, await Bun.file(other.getSessionFile()!).text());
-	const selected = await h.call<DesktopSession>("session.select", { sessionId });
 	const history = await h.call<DesktopHistory>("history.get", { sessionId, offset: 0, limit: 50 });
-	expect(JSON.stringify(selected.messages)).not.toContain("someone else's turn");
 	expect(JSON.stringify(history.messages)).not.toContain("someone else's turn");
+	// Selecting it would take it back, and the SDK refuses a transcript that is not this conversation's.
+	await expect(h.call("session.select", { sessionId })).rejects.toThrow("does not match");
+	const shown = h.snapshot().sessions.find(session => session.id === sessionId);
+	expect(JSON.stringify(shown?.messages)).not.toContain("someone else's turn");
 });
 
 test("refreshing the workspace does not list a branch fork's private ancestor as a conversation", async () => {

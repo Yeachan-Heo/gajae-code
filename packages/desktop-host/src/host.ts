@@ -115,13 +115,13 @@ import type {
 	DesktopConnectionRefusal,
 	DesktopDeliveryReceipt,
 	DesktopDiff,
-	DesktopDisconnectResult,
 	DesktopForkResult,
 	DesktopFrame,
 	DesktopHistory,
 	DesktopProject,
 	DesktopQuestion,
 	DesktopQueuedInput,
+	DesktopReleaseResult,
 	DesktopRequest,
 	DesktopSession,
 	DesktopSessionConnection,
@@ -401,8 +401,6 @@ interface SavedSession {
 	 * path, so nothing can be read or opened until the store's listing places it (`#place`).
 	 */
 	managed?: true;
-	/** The user released the app's writer (Disconnect); it stays read-only until Connect. */
-	disconnected?: true;
 }
 /** What one listing of a workspace's conversations found. */
 interface Discovery {
@@ -436,21 +434,32 @@ type StaleReplacement = "reloaded" | "deferred" | "failed" | "held";
 const STALE_OUTCOME: Record<StaleReplacement, string> = {
 	held: `${STALE_TRANSCRIPT} Another gjc process has it open now, so the app shows it read-only.`,
 	reloaded: `${STALE_TRANSCRIPT} The app reloaded it with the latest messages. Try again.`,
-	deferred: `${STALE_TRANSCRIPT} The app will reload it with the latest messages once the work still running in it finishes. Then try again. To reload sooner, stop or cancel that work (background work is in the Session work panel), or Disconnect and then Connect.`,
+	deferred: `${STALE_TRANSCRIPT} The app will reload it with the latest messages once the work still running in it finishes. Then try again. To reload sooner, stop or cancel that work (background work is in the Session work panel), or Release it and then Continue here.`,
 	failed: `${STALE_TRANSCRIPT} The app could not reload it. Select the conversation again to retry.`,
 };
-/** Every writing request on a released conversation answers with this, before any work starts. */
-const DISCONNECTED =
-	"This conversation is not connected to the app, so a terminal can continue it. Connect it to continue here.";
-/** A request that arrives once a Disconnect has committed to releasing the conversation. */
-const DISCONNECTING =
-	"This conversation is being disconnected from the app, so nothing new can start in it. Connect it again to continue here.";
-/** How long a Disconnect waits for inputs still being admitted, or settling, before it releases the writer. */
-const DISCONNECT_SETTLE_MS = 5_000;
-/** How long a Disconnect waits for the run, a shell command and the final view to stop and settle. */
-const DISCONNECT_STOP_MS = 5_000;
-/** A Disconnect that could not stop the conversation in time releases nothing; the user can try again. */
-const STILL_STOPPING = "The conversation is still stopping. Try Disconnect again.";
+/** A request that arrives once a Release has committed to releasing the conversation. */
+const RELEASING =
+	"This conversation is being released from the app, so nothing new can start in it. Continue here to write it in the app again.";
+/** How long a Release waits for inputs still being admitted, or settling, before it releases the claim. */
+const RELEASE_SETTLE_MS = 5_000;
+/** How long a Release waits for the run, a shell command and the final view to stop and settle. */
+const RELEASE_STOP_MS = 5_000;
+/** A Release that could not stop the conversation in time releases nothing; the user can try again. */
+const STILL_STOPPING = "The conversation is still stopping. Try Release again.";
+/**
+ * When the app lets go of conversations on its own (D2), unless a test sets other timings: a
+ * conversation switched away from is released this long after, once idle, and every idle
+ * conversation the window showed is released after this long with the window in the background.
+ */
+export interface ReleaseTimings {
+	/** After a select moves away from a conversation, before it is released (so Cancel keeps it). */
+	deselectGraceMs: number;
+	/** With the window in the background, before idle conversations are released. */
+	backgroundIdleMs: number;
+	/** How often pending releases are reconsidered. */
+	sweepMs: number;
+}
+const RELEASE_TIMINGS: ReleaseTimings = { deselectGraceMs: 5_000, backgroundIdleMs: 600_000, sweepMs: 5_000 };
 /** A request refused only because of who writes the conversation. */
 class ConnectionRefusal extends Error {
 	constructor(
@@ -607,6 +616,8 @@ export interface HostOptions {
 	dataDir?: string;
 	emit: (frame: DesktopFrame) => void;
 	createSession?: (options: CreateAgentSessionOptions) => Promise<CreateAgentSessionResult>;
+	/** When the app lets go of conversations on its own; tests shorten these. */
+	releaseTimings?: Partial<ReleaseTimings>;
 }
 
 /** A close stops its runs on a budget: a wedged abort must not strand the folder's queue. */
@@ -659,10 +670,23 @@ export class DesktopHost {
 	#workspaceRefresh?: Promise<void>;
 	#workspaceRefreshAgain = false;
 	/**
-	 * Conversations whose Disconnect has committed to releasing them. From that instant every new
-	 * request sees the conversation as not writable, and Connect or delete waits for the release.
+	 * Conversations whose Release has committed to releasing them. From that instant every new
+	 * request sees the conversation as not writable, and Continue here or delete waits for the release.
 	 */
-	#disconnecting = new Map<string, Promise<unknown>>();
+	#releasing = new Map<string, Promise<unknown>>();
+	/**
+	 * Conversations the app lets go of on its own, while their sessions are disposed: a request for
+	 * one waits for that and opens it again.
+	 */
+	#autoReleasing = new Map<string, Promise<void>>();
+	/** Conversations a select moved away from, with when; released once idle after the grace. */
+	#displaced = new Map<string, number>();
+	/** The selected conversation was released while the window was in the background; focus takes it back. */
+	#backgroundReleased?: string;
+	/** Since when the window has been in the background, if it is. */
+	#backgroundSince?: number;
+	#releaseSweep?: Timer;
+	readonly #releaseTimings: ReleaseTimings;
 	/** Input requests (`prompt`, `command.run`) still in flight, per conversation. */
 	#inputs = new Map<string, Set<Promise<void>>>();
 	#live = new Map<string, LiveSession>();
@@ -713,12 +737,6 @@ export class DesktopHost {
 	#heldProbe?: Timer;
 	/** Why each unplaced row an earlier build saved cannot open, from the last listing; never persisted. */
 	#unplaced = new Map<string, "outside" | "missing">();
-	/**
-	 * Disconnected rows the user asked to Connect while a terminal still had them. They read as
-	 * connected in this run, so the next select takes them, but stay released on disk until the
-	 * app actually holds the writer again.
-	 */
-	#connectPending = new Set<string>();
 	#opening = new Map<string, Promise<LiveSession>>();
 	/**
 	 * One queue per workspace path. Open and close both mutate the same catalog entry, and the
@@ -793,6 +811,7 @@ export class DesktopHost {
 			options.emit(detached);
 		};
 		this.#createSession = options.createSession ?? createAgentSession;
+		this.#releaseTimings = { ...RELEASE_TIMINGS, ...options.releaseTimings };
 	}
 	#redact(text: string): string {
 		for (const secret of this.#secrets) text = text.split(secret).join("[redacted]");
@@ -899,12 +918,8 @@ export class DesktopHost {
 						throw new Error("Invalid saved session view");
 					session.viewTail = item.viewTail === null ? null : requiredString(item, "viewTail", 128);
 				}
-				if (item.disconnected !== undefined) {
-					if (item.disconnected !== true || session.managed) throw new Error("Invalid session connection");
-					session.disconnected = true;
-				}
-				// An earlier build's `leftoverOwner` note is not read: a broker-started host that still
-				// holds the conversation now names itself through its claim.
+				// An earlier build's `disconnected` flag and `leftoverOwner` note are not read: who holds a
+				// conversation now comes from its claim, and a released one opens again when selected.
 				return session;
 			});
 			if (
@@ -1138,16 +1153,7 @@ export class DesktopHost {
 	}
 	/** Writes the catalog. A failure is kept for `close()` to report. */
 	#save(): Promise<void> {
-		const content = JSON.stringify(
-			this.#connectPending.size === 0
-				? this.#catalog
-				: {
-						...this.#catalog,
-						sessions: this.#catalog.sessions.map(session =>
-							this.#connectPending.has(session.id) ? { ...session, disconnected: true } : session,
-						),
-					},
-		);
+		const content = JSON.stringify(this.#catalog);
 		const save = this.#saving.then(async () => {
 			const temporary = path.join(this.dataDir, `catalog.${crypto.randomUUID()}.tmp`);
 			try {
@@ -1267,7 +1273,6 @@ export class DesktopHost {
 		};
 	}
 	#connection(metadata: SavedSession): DesktopSessionConnection["state"] {
-		if (metadata.disconnected) return "disconnected";
 		if (this.#held.has(metadata.id)) return "held";
 		return this.#released.has(metadata.id) ? "released" : "connected";
 	}
@@ -1295,11 +1300,10 @@ export class DesktopHost {
 	}
 	/** The app may open its own writer for this conversation. */
 	#writable(metadata: SavedSession): boolean {
-		return !this.#disconnecting.has(metadata.id) && this.#connection(metadata) === "connected";
+		return !this.#releasing.has(metadata.id) && this.#connection(metadata) === "connected";
 	}
 	#notWritable(metadata: SavedSession): ConnectionRefusal {
-		if (metadata.disconnected) return new ConnectionRefusal("disconnected", DISCONNECTED);
-		if (this.#disconnecting.has(metadata.id)) return new ConnectionRefusal("disconnecting", DISCONNECTING);
+		if (this.#releasing.has(metadata.id)) return new ConnectionRefusal("releasing", RELEASING);
 		if (this.#released.has(metadata.id)) return new ConnectionRefusal("released", RELEASED);
 		return new HeldElsewhere(this.#held.get(metadata.id)?.holder);
 	}
@@ -1483,6 +1487,13 @@ export class DesktopHost {
 		// Every path that would open the app's own writer passes here; reads of a released
 		// conversation are answered from its transcript before they reach it.
 		if (!this.#writable(metadata)) throw this.#notWritable(metadata);
+		// The app was letting go of it on its own: open it again once that has finished.
+		for (
+			let releasing = this.#autoReleasing.get(metadata.id);
+			releasing;
+			releasing = this.#autoReleasing.get(metadata.id)
+		)
+			await releasing;
 		const pending = this.#opening.get(metadata.id);
 		if (pending) return pending;
 		const existing = this.#live.get(metadata.id);
@@ -1520,19 +1531,18 @@ export class DesktopHost {
 			throw error;
 		}
 		const previousTitle = metadata.title;
-		// The writer is held from here: a Connect that waited for a terminal is now saved as connected.
-		const connected = this.#connectPending.delete(metadata.id);
 		try {
 			const live = this.#publishCandidate(candidate);
 			// The app holds the conversation's claim now.
 			this.#held.delete(metadata.id);
+			this.#handover.delete(metadata.id);
+			this.#released.delete(metadata.id);
 			const title = live.sdk.sessionManager.getSessionName();
 			if (title) metadata.title = title.slice(0, 200);
 			await this.#save();
 			if (metadata.title !== previousTitle) this.#publishSnapshot();
 			return live;
 		} catch (error) {
-			if (connected) this.#connectPending.add(metadata.id);
 			metadata.title = previousTitle;
 			const live = this.#live.get(metadata.id);
 			if (live) {
@@ -2590,7 +2600,7 @@ export class DesktopHost {
 			(live.gateMutation && !allowGateMutation)
 		) {
 			if (beforeTerminal) await beforeTerminal();
-			// A Stop (or a Disconnect stopping the run) ended this conversation's run while the hook
+			// A Stop (or a Release stopping the run) ended this conversation's run while the hook
 			// ran, so this input never reached it: hand its text back, as the Stop would have.
 			await this.#delivery(
 				id,
@@ -2931,7 +2941,7 @@ export class DesktopHost {
 		}
 	}
 	/**
-	 * A user Stop; a confirmed Disconnect stops a conversation exactly this way. `arrival` is the
+	 * A user Stop; a confirmed Release stops a conversation exactly this way. `arrival` is the
 	 * arrival number of the request that asked for it.
 	 */
 	async #stop(live: LiveSession, arrival: number): Promise<void> {
@@ -2965,8 +2975,8 @@ export class DesktopHost {
 	#recordRunStop(sessionId: string, arrival: number): void {
 		this.#runStops.set(sessionId, Math.max(this.#runStops.get(sessionId) ?? 0, arrival));
 	}
-	/** Work Disconnect would stop: a turn, queued input, a command, an approval, a question still waiting, or background work. */
-	#disconnectWouldStop(live: LiveSession): { running: boolean; queued: number; background?: number } | undefined {
+	/** Work Release would stop: a turn, queued input, a command, an approval, a question still waiting, or background work. */
+	#releaseWouldStop(live: LiveSession): { running: boolean; queued: number; background?: number } | undefined {
 		// Read the gates now, not from the last published activity: an approval can be waiting with
 		// nothing else running, and releasing the writer would leave it unanswerable here.
 		const gates = live.activity.getSnapshot().sessionState?.gates;
@@ -3010,29 +3020,36 @@ export class DesktopHost {
 		return live.backgroundSeen;
 	}
 	/**
-	 * Release the app's writer for one conversation without deleting it, so another surface (the
-	 * terminal) can continue it. The final view is saved first, so Connect lands where the app
-	 * left off unless someone appended. Work in progress needs explicit confirmation and is
-	 * stopped through Stop, whose receipts classify each input as usual.
+	 * Release: let go of one conversation's claim without deleting it, so another process (a
+	 * terminal) can continue it. The final view is saved first, so Continue here lands where the app
+	 * left off unless someone appended. Work in progress needs explicit confirmation and is stopped
+	 * through Stop, whose receipts classify each input as usual. The row stays released, read-only,
+	 * until Continue here or a select takes it again.
 	 */
-	async #disconnect(metadata: SavedSession, confirm: boolean, arrival: number): Promise<DesktopDisconnectResult> {
-		// One release at a time: a Disconnect already releasing this conversation finishes first.
-		for (let pending = this.#disconnecting.get(metadata.id); pending; pending = this.#disconnecting.get(metadata.id))
+	async #releaseConversation(
+		metadata: SavedSession,
+		confirm: boolean,
+		arrival: number,
+	): Promise<DesktopReleaseResult> {
+		// One release at a time: a Release already releasing this conversation finishes first.
+		for (let pending = this.#releasing.get(metadata.id); pending; pending = this.#releasing.get(metadata.id))
 			await pending.catch(() => {});
-		// Fence before this Disconnect's first await, so a request that arrives while it waits for an
+		// Fence before this Release's first await, so a request that arrives while it waits for an
 		// open in flight is refused like one that arrives after it commits. Every request that arrives
-		// from here sees the conversation as not writable; Connect or delete waits for the fence. A
-		// Disconnect that only asks for confirmation lifts it again.
+		// from here sees the conversation as not writable; Continue here or delete waits for the fence.
+		// A Release that only asks for confirmation lifts it again.
 		const release = Promise.withResolvers<void>();
 		release.promise.catch(() => {});
-		this.#disconnecting.set(metadata.id, release.promise);
+		this.#releasing.set(metadata.id, release.promise);
 		try {
 			const opening = this.#opening.get(metadata.id);
 			if (opening) await opening.catch(() => {});
+			for (let auto = this.#autoReleasing.get(metadata.id); auto; auto = this.#autoReleasing.get(metadata.id))
+				await auto;
 			// No await from here to the commit below.
 			const live = this.#live.get(metadata.id);
-			const stopping = live && !metadata.disconnected ? this.#disconnectWouldStop(live) : undefined;
-			if (stopping && !confirm) return { disconnected: false, confirm: stopping };
+			const stopping = live ? this.#releaseWouldStop(live) : undefined;
+			if (stopping && !confirm) return { released: false, confirm: stopping };
 			if (live && stopping && live.operator?.isBusy() && !live.operatorCurrentId)
 				throw new Error("Waiting for the previous command to settle. Stop cannot be proven for this conversation.");
 			// Committed. Like a Stop, this ends anything an earlier input would start: every input that
@@ -3040,27 +3057,27 @@ export class DesktopHost {
 			this.#recordRunStop(metadata.id, arrival);
 			return await this.#releaseWriter(metadata, live, stopping !== undefined, arrival);
 		} finally {
-			if (this.#disconnecting.get(metadata.id) === release.promise) this.#disconnecting.delete(metadata.id);
+			if (this.#releasing.get(metadata.id) === release.promise) this.#releasing.delete(metadata.id);
 			release.resolve();
 		}
 	}
-	/** The committed part of Disconnect: stop, settle every receipt, then release the writer. */
+	/** The committed part of Release: stop, settle every receipt, then dispose the session and its claim. */
 	async #releaseWriter(
 		metadata: SavedSession,
 		found: LiveSession | undefined,
 		stopping: boolean,
 		arrival: number,
-	): Promise<DesktopDisconnectResult> {
+	): Promise<DesktopReleaseResult> {
 		let live = found;
-		if (live && !metadata.disconnected) {
-			// Stopping is bounded like a workspace close's abort: a wedged run fails this Disconnect
+		if (live) {
+			// Stopping is bounded like a workspace close's abort: a wedged run fails this Release
 			// with "still stopping" (the fence lifts and nothing is released) instead of leaving the
 			// conversation refused until restart.
-			const stopBudget = AbortSignal.timeout(DISCONNECT_STOP_MS);
+			const stopBudget = AbortSignal.timeout(RELEASE_STOP_MS);
 			const stopped = live;
 			// Only running out of the budget means "still stopping". The stop itself is this
-			// Disconnect's own work, so its failure is the answer; the other waits join work another
-			// request owns and reports, so their failures are not this Disconnect's.
+			// Release's own work, so its failure is the answer; the other waits join work another
+			// request owns and reports, so their failures are not this Release's.
 			const within = async (work: Promise<unknown> | undefined, own = false) => {
 				if (!work) return;
 				const joined = own ? work : work.catch(() => {});
@@ -3088,7 +3105,7 @@ export class DesktopHost {
 			if (stopped.sdk.isStreaming) await within(stopped.sdk.waitForIdle());
 			// Inputs still being admitted (a delivery record, an input hook, the SDK's admission) are
 			// refused or handed back against the recorded stop; let them finish against this session.
-			const budget = AbortSignal.timeout(DISCONNECT_SETTLE_MS);
+			const budget = AbortSignal.timeout(RELEASE_SETTLE_MS);
 			await bounded(Promise.allSettled([...(this.#inputs.get(metadata.id) ?? [])]), budget).catch(() => {});
 			// The Stop's sweep, and the queued branch's own check after it, handed back what no run took.
 			// Let the inputs the run took settle from this session's transcript before it is disposed.
@@ -3099,63 +3116,141 @@ export class DesktopHost {
 			live = current;
 		}
 		// From here every writing request refuses, and nothing reopens the writer behind this.
-		metadata.disconnected = true;
-		this.#connectPending.delete(metadata.id);
+		if (!this.#held.has(metadata.id)) this.#released.set(metadata.id, undefined);
+		this.#displaced.delete(metadata.id);
 		const failures: unknown[] = [];
 		if (live) {
 			this.#live.delete(metadata.id);
 			this.#retiredLive.add(live);
 			live.queued.clear();
 			try {
-				// Persists the final view and saves the catalog, now carrying the released state.
+				// Persists the final view and saves the catalog; disposing the session ends its claim.
 				await this.#disposeLive(live);
 			} catch (error) {
 				failures.push(error);
 			}
 		}
-		try {
-			await this.#save();
-		} catch (error) {
-			failures.push(error);
-		}
 		await this.#loadReadOnly(metadata);
 		// No row was added or removed: a full session frame, never the snapshot's budget-split copy.
 		this.#emit({ type: "session", session: this.#dto(metadata) });
 		if (failures.length === 1) throw failures[0];
-		if (failures.length) throw new AggregateError(failures, "Disconnect could not release every resource");
-		return { disconnected: true, session: this.#dto(metadata) };
+		if (failures.length) throw new AggregateError(failures, "Release could not let go of every resource");
+		return { released: true, session: this.#dto(metadata) };
 	}
-	/** Take the conversation back through the normal open path, which lands on any newer tail. */
-	async #connect(metadata: SavedSession): Promise<DesktopSession> {
-		// Check again once the app has finished stepping aside (or opening), if it still is.
-		const pending = this.#opening.get(metadata.id);
-		if (pending) await pending.catch(() => {});
-		// Check again: the process that held it open may have closed.
-		this.#held.delete(metadata.id);
-		const wasDisconnected = metadata.disconnected === true;
-		if (wasDisconnected) {
-			// Saved as released until the open below (or a later select) holds the writer; the open
-			// saves the catalog then. A restart before that finds it still disconnected.
-			delete metadata.disconnected;
-			this.#connectPending.add(metadata.id);
-		}
-		try {
-			const live = await this.#open(metadata);
-			this.#readOnly.delete(metadata.id);
-			this.#publish(live);
-		} catch (error) {
-			// Another process still holds it: an answer, not a failure. The user asked to connect, so
-			// the next select takes it once that process closes.
-			if (this.#held.has(metadata.id)) {
-				this.#emit({ type: "session", session: this.#dto(metadata) });
-				return this.#dto(metadata);
+	/**
+	 * Whether the app may let go of this conversation on its own: nothing runs, waits or is queued
+	 * in it, read now rather than from the last published activity, and it owns no background work.
+	 */
+	#idleForRelease(live: LiveSession): boolean {
+		return (
+			this.#live.get(live.metadata.id) === live &&
+			!this.#opening.has(live.metadata.id) &&
+			!this.#releasing.has(live.metadata.id) &&
+			!live.busy &&
+			!live.startupPending &&
+			!live.gateMutation &&
+			live.settling.size === 0 &&
+			(this.#inputs.get(live.metadata.id)?.size ?? 0) === 0 &&
+			this.#releaseWouldStop(live) === undefined
+		);
+	}
+	/**
+	 * Let go of an idle conversation on its own (D2): dispose its session, which saves its final
+	 * view and ends its claim. A request for it meanwhile waits and opens it again; nothing about the
+	 * row changes, so selecting it later simply takes it back.
+	 */
+	#autoRelease(live: LiveSession): Promise<void> {
+		const id = live.metadata.id;
+		this.#displaced.delete(id);
+		this.#live.delete(id);
+		this.#retiredLive.add(live);
+		const done = Promise.withResolvers<void>();
+		this.#autoReleasing.set(id, done.promise);
+		void (async () => {
+			try {
+				this.#cancelQuestions(live);
+				await this.#disposeLive(live);
+				// Its history stays shown, from the transcript, until a select takes it again.
+				await this.#loadReadOnly(live.metadata);
+			} catch (error) {
+				console.error(`Desktop could not fully let go of an idle conversation: ${this.#diagnostic(error)}`);
+			} finally {
+				if (this.#autoReleasing.get(id) === done.promise) this.#autoReleasing.delete(id);
+				done.resolve();
 			}
-			// A reopen that fails leaves the conversation released, with Connect still offered.
-			if (wasDisconnected && this.#connectPending.delete(metadata.id)) metadata.disconnected = true;
-			this.#emit({ type: "session", session: this.#dto(metadata) });
-			throw error;
+		})();
+		return done.promise;
+	}
+	/** Starts the periodic check for conversations to let go of, while there may be any. */
+	#scheduleReleaseSweep(): void {
+		if (this.#releaseSweep || this.#closed) return;
+		if (this.#displaced.size === 0 && this.#backgroundSince === undefined) return;
+		this.#releaseSweep = setTimeout(() => {
+			this.#releaseSweep = undefined;
+			void this.#sweepReleases().finally(() => this.#scheduleReleaseSweep());
+		}, this.#releaseTimings.sweepMs);
+		this.#releaseSweep.unref?.();
+	}
+	/**
+	 * Lets go of what is due: a conversation switched away from (after the grace, so Cancel keeps
+	 * it), and, after the window has been in the background long enough, every conversation it
+	 * showed, the shown one included. Work in progress is never released; it is reconsidered later.
+	 */
+	async #sweepReleases(): Promise<void> {
+		if (this.#closed) return;
+		const now = Date.now();
+		const background =
+			this.#backgroundSince !== undefined && now - this.#backgroundSince >= this.#releaseTimings.backgroundIdleMs;
+		const due: LiveSession[] = [];
+		for (const [id, since] of this.#displaced) {
+			const live = this.#live.get(id);
+			if (!live || id === this.#selected) this.#displaced.delete(id);
+			else if ((background || now - since >= this.#releaseTimings.deselectGraceMs) && this.#idleForRelease(live))
+				due.push(live);
 		}
-		return this.#dto(metadata);
+		const shown = this.#selected ? this.#live.get(this.#selected) : undefined;
+		if (background && shown && this.#idleForRelease(shown)) {
+			this.#backgroundReleased = shown.metadata.id;
+			due.push(shown);
+		}
+		await Promise.all(due.map(live => this.#autoRelease(live)));
+	}
+	/** The window's focus: in the background long enough, idle conversations are let go of. */
+	async #focus(focused: boolean): Promise<void> {
+		if (!focused) {
+			this.#backgroundSince ??= Date.now();
+			this.#scheduleReleaseSweep();
+			return;
+		}
+		this.#backgroundSince = undefined;
+		// Whether the shown conversation's holder has let go is checked at once.
+		await this.#probeHeld();
+		// The shown conversation was let go of in the background: take it back if nobody took it.
+		const returning = this.#backgroundReleased;
+		this.#backgroundReleased = undefined;
+		const metadata = returning && returning === this.#selected ? this.#catalogRow(returning) : undefined;
+		if (!metadata || this.#live.has(metadata.id) || !this.#writable(metadata)) return;
+		try {
+			this.#publish(await this.#open(metadata));
+		} catch (error) {
+			// Held by another process now: the row says so.
+			if (!(error instanceof HeldElsewhere))
+				console.error(`Desktop could not take a conversation back: ${this.#diagnostic(error)}`);
+		}
+	}
+	/** The window shows `id` now: the conversation it showed before is let go of once idle, after the grace. */
+	#select(id: string): void {
+		const previous = this.#selected;
+		this.#selected = id;
+		this.#displaced.delete(id);
+		if (this.#backgroundReleased !== id) this.#backgroundReleased = undefined;
+		if (previous && previous !== id && this.#live.has(previous)) {
+			this.#displaced.set(previous, Date.now());
+			this.#scheduleReleaseSweep();
+		}
+	}
+	#catalogRow(id: string): SavedSession | undefined {
+		return this.#catalog.sessions.find(session => session.id === id);
 	}
 	/** Show a conversation the app does not write, from its transcript, re-reading only a changed file. */
 	async #loadReadOnly(metadata: SavedSession): Promise<ReadOnlyView> {
@@ -3286,7 +3381,7 @@ export class DesktopHost {
 		return (
 			this.#live.get(live.metadata.id) === live &&
 			!this.#opening.has(live.metadata.id) &&
-			!this.#disconnecting.has(live.metadata.id) &&
+			!this.#releasing.has(live.metadata.id) &&
 			!live.busy &&
 			!live.sdk.isStreaming &&
 			live.queued.size === 0 &&
@@ -3356,7 +3451,7 @@ export class DesktopHost {
 			const release = () => this.#tasks.delete(task);
 			void task.then(release, release);
 		}
-		// A Disconnect waits for inputs still being admitted, so none is left to a disposed session.
+		// A Release waits for inputs still being admitted, so none is left to a disposed session.
 		const sessionId = request.params.sessionId;
 		if ((request.method === "prompt" || request.method === "command.run") && typeof sessionId === "string") {
 			const inputs = this.#inputs.get(sessionId) ?? new Set<Promise<void>>();
@@ -3460,8 +3555,7 @@ export class DesktopHost {
 		}
 		if (method === "app.focus") {
 			if (typeof params.focused !== "boolean") throw new Error("Invalid focused");
-			// Back in the window: whether the shown conversation's holder has let go is checked at once.
-			if (params.focused) await this.#probeHeld();
+			await this.#focus(params.focused);
 			return null;
 		}
 		if (method === "composer.complete") return this.#complete(params);
@@ -3757,8 +3851,7 @@ export class DesktopHost {
 			} satisfies DesktopHistory;
 		}
 		const sessionMethods = [
-			"session.disconnect",
-			"session.connect",
+			"session.release",
 			"session.continue",
 			"session.select",
 			"session.rename",
@@ -3805,29 +3898,27 @@ export class DesktopHost {
 		];
 		if (!sessionMethods.includes(method)) throw new Error("Unknown method");
 		const metadata = this.#metadata(params);
-		// Connect and delete act on the released conversation, once a committed Disconnect has finished.
-		if (method === "session.connect" || method === "session.delete")
-			for (
-				let pending = this.#disconnecting.get(metadata.id);
-				pending;
-				pending = this.#disconnecting.get(metadata.id)
-			)
+		// Continue here and delete act on the released conversation, once a committed Release has finished.
+		if (method === "session.continue" || method === "session.delete")
+			for (let pending = this.#releasing.get(metadata.id); pending; pending = this.#releasing.get(metadata.id))
 				await pending.catch(() => {});
-		if (method === "session.disconnect") {
+		if (method === "session.release") {
 			if (params.confirm !== undefined && typeof params.confirm !== "boolean") throw new Error("Invalid confirm");
-			return this.#disconnect(metadata, params.confirm === true, arrival);
+			return this.#releaseConversation(metadata, params.confirm === true, arrival);
 		}
-		if (method === "session.connect") return this.#connect(metadata);
-		if (method === "session.select") this.#selected = metadata.id;
+		if (method === "session.select") this.#select(metadata.id);
 		if (method === "session.continue") return this.#continue(metadata);
 		if (!this.#writable(metadata)) {
-			// A select may take the conversation back, so it first joins an open still in progress and
-			// answers as that does. Anything else is refused now.
-			const pending = method === "session.select" ? this.#opening.get(metadata.id) : undefined;
+			// A select may take the conversation back, so it first joins an open or Release still in
+			// progress and answers as that does. Anything else is refused now.
+			const pending =
+				method === "session.select"
+					? (this.#opening.get(metadata.id) ?? this.#releasing.get(metadata.id))
+					: undefined;
 			if (pending) await pending.catch(() => {});
 			// The process that held it may have let go since, and a released row is the app's to take:
 			// selecting asks the SDK again.
-			if (method === "session.select" && !metadata.disconnected && !pending) {
+			if (method === "session.select" && !this.#releasing.has(metadata.id)) {
 				this.#held.delete(metadata.id);
 				this.#handover.delete(metadata.id);
 				this.#released.delete(metadata.id);
@@ -3863,7 +3954,7 @@ export class DesktopHost {
 			}
 			throw error;
 		}
-		// A Disconnect that began while this request waited for the conversation to open fences it.
+		// A Release that began while this request waited for the conversation to open fences it.
 		if (!this.#writable(metadata)) return this.#dispatchReadOnly(request, metadata);
 		if (method === "session.delete" && live.startupPending) {
 			if (live.gateMutation) throw new Error("Session change already in progress");
@@ -5226,6 +5317,8 @@ export class DesktopHost {
 		this.#authPoll = undefined;
 		if (this.#heldProbe) clearTimeout(this.#heldProbe);
 		this.#heldProbe = undefined;
+		if (this.#releaseSweep) clearTimeout(this.#releaseSweep);
+		this.#releaseSweep = undefined;
 		const authorizationClose = this.#authorization?.close();
 		// Attach a handler immediately while unrelated session cleanup drains.
 		void authorizationClose?.catch(() => {});

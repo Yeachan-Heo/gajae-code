@@ -5,9 +5,9 @@ import { type DeliveryRecovery, recoveryNotice } from "./delivery-recovery";
 import { type MessageKey, t } from "./i18n";
 import { DeleteConversationConfirmation, RecoveryCard, recoveryDiscardLabel } from "./RecoveryConversation";
 import {
-	DisconnectConfirmation,
-	disconnectConfirmTitle,
 	HeldConversationNotice,
+	ReleaseConfirmation,
+	releaseConfirmTitle,
 	SessionConnectionNotice,
 } from "./SessionConnection";
 import { SessionConnectionBadge } from "./SessionConnectionMark";
@@ -102,7 +102,7 @@ const row = (id: string, title: string, state: DesktopSessionConnection["state"]
 	connection: { state },
 });
 
-/** The Disconnect confirmation in the App's native dialog, opened from the showcase; it does nothing. */
+/** The Release confirmation in the App's native dialog, opened from the showcase; it does nothing. */
 function ConfirmationDialog({
 	running,
 	queued,
@@ -117,13 +117,13 @@ function ConfirmationDialog({
 	return (
 		<>
 			<div className="actions">
-				<Button className="disconnect-dialog-opener" onClick={() => setOpen(true)}>
+				<Button className="release-dialog-opener" onClick={() => setOpen(true)}>
 					{t("connection.showcaseOpenDialog")}
 				</Button>
 			</div>
 			{open && (
-				<Modal title={disconnectConfirmTitle(running || background > 0)} onClose={close}>
-					<DisconnectConfirmation
+				<Modal title={releaseConfirmTitle(running || background > 0)} onClose={close}>
+					<ReleaseConfirmation
 						running={running}
 						queued={queued}
 						background={background}
@@ -150,14 +150,9 @@ function ShowcaseConnection() {
 			<h2>{t("connection.showcaseHeading")}</h2>
 			<p className="muted">{t("connection.showcaseNote")}</p>
 			<div className="showcase-todo-states">
-				<State caption="connection.showcaseDisconnected">
+				<State caption="connection.showcaseReleased">
 					<ComposerArea>
-						<SessionConnectionNotice state="disconnected" pending={false} onConnect={none} />
-					</ComposerArea>
-				</State>
-				<State caption="connection.showcaseConnecting">
-					<ComposerArea>
-						<SessionConnectionNotice state="disconnected" pending onConnect={none} />
+						<HeldConversationNotice connection={{ state: "released" }} viewing={false} {...heldActions} />
 					</ComposerArea>
 				</State>
 				<State caption="connection.showcaseHeld">
@@ -208,29 +203,17 @@ function ShowcaseConnection() {
 				</State>
 				<State caption="connection.showcaseOutside">
 					<ComposerArea>
-						<SessionConnectionNotice
-							state="unavailable"
-							reason="outside"
-							pending={false}
-							onConnect={none}
-							onRemove={none}
-						/>
+						<SessionConnectionNotice reason="outside" onRemove={none} />
 					</ComposerArea>
 				</State>
 				<State caption="connection.showcaseMissing">
 					<ComposerArea>
-						<SessionConnectionNotice
-							state="unavailable"
-							reason="missing"
-							pending={false}
-							onConnect={none}
-							onRemove={none}
-						/>
+						<SessionConnectionNotice reason="missing" onRemove={none} />
 					</ComposerArea>
 				</State>
 				<State caption="connection.showcaseUnavailable">
 					<ComposerArea>
-						<SessionConnectionNotice state="unavailable" pending={false} onConnect={none} onRemove={none} />
+						<SessionConnectionNotice onRemove={none} />
 					</ComposerArea>
 				</State>
 				<State caption="connection.showcaseRemove">
@@ -239,7 +222,7 @@ function ShowcaseConnection() {
 				<State caption="connection.showcaseBadges">
 					<div className="toolbar-title">
 						<h1>Fix the flaky test</h1>
-						<SessionConnectionBadge session={row("b1", "", "disconnected")} />
+						<SessionConnectionBadge session={row("b1", "", "released")} />
 					</div>
 					<div className="toolbar-title">
 						<h1>Release checklist</h1>
@@ -253,7 +236,7 @@ function ShowcaseConnection() {
 				<State caption="connection.showcaseRows">
 					<div className="showcase-session-rows">
 						<SessionRow session={row("r1", "Connected conversation", "connected")} onSelect={none} />
-						<SessionRow session={row("r2", "Fix the flaky test", "disconnected")} selected onSelect={none} />
+						<SessionRow session={row("r2", "Fix the flaky test", "released")} selected onSelect={none} />
 						<SessionRow session={row("r3", "Release checklist", "held")} onSelect={none} />
 						<SessionRow session={row("r5", "Workflow subagent run", "unavailable")} onSelect={none} />
 					</div>
@@ -270,12 +253,16 @@ function ShowcaseConnection() {
 				<State caption="connection.showcaseNarrow" narrow>
 					<div className="showcase-session-rows">
 						<SessionRow
-							session={row("r4", "터미널에서 이어서 작업한 아주 긴 대화 제목", "disconnected")}
+							session={row("r4", "터미널에서 이어서 작업한 아주 긴 대화 제목", "held")}
 							onSelect={none}
 						/>
 					</div>
 					<ComposerArea>
-						<SessionConnectionNotice state="disconnected" pending={false} onConnect={none} />
+						<HeldConversationNotice
+							connection={{ state: "held", holder: TERMINAL_HOLDER }}
+							viewing={false}
+							{...heldActions}
+						/>
 					</ComposerArea>
 				</State>
 			</div>

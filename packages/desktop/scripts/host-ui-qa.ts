@@ -162,8 +162,7 @@ const allowed = new Set<DesktopMethod>([
 	"session.export",
 	"session.fork",
 	"session.revision",
-	"session.disconnect",
-	"session.connect",
+	"session.release",
 	"session.continue",
 	"app.focus",
 	// Allowed so the failure path is exercised: the isolated QA home has no

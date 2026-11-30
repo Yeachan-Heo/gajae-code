@@ -1186,56 +1186,56 @@ suite("mounted desktop navigation", () => {
 			expect(await page.$(".connection-state")).toBeNull();
 		} finally { await context.close(); }
 	}, 30000);
-	test("Disconnect releases the conversation: Connect replaces the composer and the draft comes back", async () => {
+	test("Release lets go of the conversation: Continue here replaces the composer and the draft comes back", async () => {
 		const { context, page } = await fixture();
 		try {
 			await page.click('.session-select[title="Oldest conversation · Idle"]');
 			await page.waitForSelector(".composer textarea:not([disabled])");
-			await page.type(".composer textarea", "kept while disconnected");
-			await conversationAction(page, "Disconnect from app");
-			await page.waitForSelector(".connection-notice");
+			await page.type(".composer textarea", "kept while released");
+			await conversationAction(page, "Release");
+			await page.waitForSelector('.connection-notice[data-state="released"]');
 			expect(await page.$(".composer textarea")).toBeNull();
-			expect(await page.$eval(".connection-notice", node => node.textContent)).toContain("Not connected to the app");
+			expect(await page.$eval(".connection-notice", node => node.textContent)).toContain("Released from the app");
 			// A terminal continues from the latest message, not from an earlier version the app may show.
 			expect(await page.$eval(".connection-notice", node => node.textContent)).toContain("from its latest message");
-			expect(await page.$eval(".toolbar .connection-badge", node => node.textContent)).toBe("Not connected here");
+			expect(await page.$eval(".toolbar .connection-badge", node => node.textContent)).toBe("Released");
 			expect(await page.$eval('.session-select[aria-current="page"]', node => node.getAttribute("aria-label"))).toBe(
-				"Oldest conversation · Idle · not connected to the app",
+				"Oldest conversation · Idle · released from the app",
 			);
 			// A read-only conversation offers only what works without the app's writer.
 			expect(await page.$eval('button[aria-label="Review changes"]', node => (node as HTMLButtonElement).disabled)).toBe(true);
 			await page.click('button[aria-label="Conversation actions menu"]');
 			await page.waitForSelector('dialog[open] [aria-label="Conversation actions"]');
-			expect(await page.$$eval('[aria-label="Conversation actions"] button', nodes => nodes.map(node => node.textContent?.trim()))).toEqual(["Connect", "Delete conversation"]);
+			expect(await page.$$eval('[aria-label="Conversation actions"] button', nodes => nodes.map(node => node.textContent?.trim()))).toEqual(["Delete conversation"]);
 			await page.keyboard.press("Escape");
-			await page.evaluate(() => [...document.querySelectorAll<HTMLButtonElement>(".connection-notice button")].find(button => button.textContent === "Connect")?.click());
-			const connect = await heldRequest(page, "session.connect");
-			expect(connect.params).toEqual({ sessionId: "old" });
+			await page.click('.connection-notice [data-action="continue"]');
+			const continued = await heldRequest(page, "session.continue");
+			expect(continued.params).toEqual({ sessionId: "old" });
 			await page.waitForSelector(".composer textarea");
-			expect(await page.$eval(".composer textarea", node => (node as HTMLTextAreaElement).value)).toBe("kept while disconnected");
+			expect(await page.$eval(".composer textarea", node => (node as HTMLTextAreaElement).value)).toBe("kept while released");
 			expect(await page.$(".toolbar .connection-badge")).toBeNull();
 		} finally { await context.close(); }
 	}, 30000);
 
-	test("Disconnect during a turn asks first and stops it only when confirmed", async () => {
+	test("Release during a turn asks first and stops it only when confirmed", async () => {
 		const { context, page } = await fixture();
 		try {
 			await page.click('.session-select[title="Middle conversation · Working"]');
 			await page.waitForSelector(".composer textarea");
-			await conversationAction(page, "Disconnect from app");
-			await page.waitForSelector(".disconnect-confirmation");
-			expect(await page.$eval("dialog[open]", node => node.textContent)).toContain("Disconnect while it is working?");
-			expect(await page.$eval(".disconnect-confirmation", node => node.textContent)).toContain("stops the current turn");
-			expect((await page.evaluate(() => window.navigationFixture.requests().filter(request => request.method === "session.disconnect"))).map(request => request.params)).toEqual([{ sessionId: "middle" }]);
-			await page.evaluate(() => [...document.querySelectorAll<HTMLButtonElement>(".disconnect-confirmation button")].find(button => button.textContent === "Stop and disconnect")?.click());
-			const confirmed = await heldRequest(page, "session.disconnect", 2);
+			await conversationAction(page, "Release");
+			await page.waitForSelector(".release-confirmation");
+			expect(await page.$eval("dialog[open]", node => node.textContent)).toContain("Release while it is working?");
+			expect(await page.$eval(".release-confirmation", node => node.textContent)).toContain("stops the current turn");
+			expect((await page.evaluate(() => window.navigationFixture.requests().filter(request => request.method === "session.release"))).map(request => request.params)).toEqual([{ sessionId: "middle" }]);
+			await page.evaluate(() => [...document.querySelectorAll<HTMLButtonElement>(".release-confirmation button")].find(button => button.textContent === "Stop and release")?.click());
+			const confirmed = await heldRequest(page, "session.release", 2);
 			expect(confirmed.params).toEqual({ sessionId: "middle", confirm: true });
 			await page.waitForSelector(".connection-notice");
-			await page.waitForSelector(".disconnect-confirmation", { hidden: true });
+			await page.waitForSelector(".release-confirmation", { hidden: true });
 		} finally { await context.close(); }
 	}, 30000);
 
-	test("in the minimum window at 20 px text, a long title and the connection notice keep Connect in view", async () => {
+	test("in the minimum window at 20 px text, a long title and the held notice keep Fork in view", async () => {
 		const { context, page } = await fixture();
 		try {
 			await page.setViewport({ width: 720, height: 520 });
@@ -1260,7 +1260,7 @@ suite("mounted desktop navigation", () => {
 							...session,
 							title: "터미널에서 이어서 작업한 아주 긴 대화 제목이 좁은 창에서도 몇 줄에 걸쳐 줄바꿈되는지 확인하는 제목입니다 ".repeat(repeat).trim(),
 							controlGeneration: null,
-							connection: { state: "disconnected" },
+							connection: { state: "held", holder: { surface: "terminal", pid: 4242 } },
 						},
 					});
 				}, repeat);
@@ -1273,9 +1273,7 @@ suite("mounted desktop navigation", () => {
 				lines = await titleLines();
 			}
 			const placement = await page.evaluate(() => {
-				const button = [...document.querySelectorAll<HTMLButtonElement>(".connection-notice button")].find(
-					node => node.textContent === "Connect",
-				)!;
+				const button = document.querySelector<HTMLButtonElement>('.connection-notice [data-action="fork"]')!;
 				const box = button.getBoundingClientRect();
 				const hit = document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2);
 				return {

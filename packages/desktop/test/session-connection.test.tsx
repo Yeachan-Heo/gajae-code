@@ -65,11 +65,11 @@ suite("Session connection", () => {
 			await mount(
 				page,
 				`import { Modal } from '/src/components.tsx';
-				import { DisconnectConfirmation } from '/src/SessionConnection.tsx';`,
-				`ReactDOM.createRoot(root).render(h(Modal, { title: 'Disconnect', onClose: () => {} },
-					h(DisconnectConfirmation, { running: true, queued: 2, pending: false, onConfirm: () => {}, onCancel: () => {} })));`,
+				import { ReleaseConfirmation } from '/src/SessionConnection.tsx';`,
+				`ReactDOM.createRoot(root).render(h(Modal, { title: 'Release', onClose: () => {} },
+					h(ReleaseConfirmation, { running: true, queued: 2, pending: false, onConfirm: () => {}, onCancel: () => {} })));`,
 			);
-			const danger = "dialog[open] .disconnect-confirmation .button.danger";
+			const danger = "dialog[open] .release-confirmation .button.danger";
 			await page.waitForSelector(danger);
 			const failures: string[] = [];
 			const check = async (theme: string, state: string) => {
@@ -94,7 +94,7 @@ suite("Session connection", () => {
 					probe.id = "danger-edge-probe";
 					probe.textContent = "edge";
 					probe.style.color = style.borderTopColor;
-					node.closest(".disconnect-confirmation")!.append(probe);
+					node.closest(".release-confirmation")!.append(probe);
 					return { width: Number.parseFloat(style.borderTopWidth), style: style.borderTopStyle };
 				});
 				const [edgeSample] = await page.evaluate(measureContrast, ["#danger-edge-probe"]);
@@ -108,14 +108,14 @@ suite("Session connection", () => {
 		}
 	}, 60000);
 
-	test("the showcase opens each Disconnect confirmation as a real dialog: title, focus, Escape and focus return", async () => {
+	test("the showcase opens each Release confirmation as a real dialog: title, focus, Escape and focus return", async () => {
 		const context = await browser.createBrowserContext();
 		try {
 			const page = await context.newPage();
 			await page.setViewport({ width: 1200, height: 900 });
 			await page.goto(`${origin}/?showcase`);
-			await page.waitForSelector("#showcase-session-connection .disconnect-dialog-opener");
-			const openers = await page.$$eval("#showcase-session-connection .disconnect-dialog-opener", nodes => nodes.length);
+			await page.waitForSelector("#showcase-session-connection .release-dialog-opener");
+			const openers = await page.$$eval("#showcase-session-connection .release-dialog-opener", nodes => nodes.length);
 			expect(openers).toBe(3);
 			const seen: unknown[] = [];
 			for (const index of [0, 1, 2]) {
@@ -123,12 +123,12 @@ suite("Session connection", () => {
 				await page.evaluate(
 					position =>
 						document
-							.querySelectorAll<HTMLButtonElement>("#showcase-session-connection .disconnect-dialog-opener")
+							.querySelectorAll<HTMLButtonElement>("#showcase-session-connection .release-dialog-opener")
 							[position]!.focus(),
 					index,
 				);
 				await page.keyboard.press("Enter");
-				await page.waitForSelector("dialog[open] .disconnect-confirmation");
+				await page.waitForSelector("dialog[open] .release-confirmation");
 				seen.push(
 					await page.evaluate(() => {
 						const dialog = document.querySelector("dialog[open]")!;
@@ -139,7 +139,7 @@ suite("Session connection", () => {
 						probe.remove();
 						return {
 							title: dialog.querySelector("header h2")?.textContent,
-							actions: [...dialog.querySelectorAll(".disconnect-confirmation button")].map(button => button.textContent),
+							actions: [...dialog.querySelectorAll(".release-confirmation button")].map(button => button.textContent),
 							focus: document.activeElement?.classList.contains("modal-close") ?? false,
 							onCard: getComputedStyle(dialog).backgroundColor === card,
 						};
@@ -151,24 +151,24 @@ suite("Session connection", () => {
 					await page.evaluate(
 						position =>
 							document.activeElement ===
-							document.querySelectorAll("#showcase-session-connection .disconnect-dialog-opener")[position],
+							document.querySelectorAll("#showcase-session-connection .release-dialog-opener")[position],
 						index,
 					),
 				).toBe(true);
 			}
 			expect(seen).toEqual([
 				{
-					title: "Disconnect while it is working?",
-					actions: ["Cancel", "Stop and disconnect"],
+					title: "Release while it is working?",
+					actions: ["Cancel", "Stop and release"],
 					focus: true,
 					onCard: true,
 				},
 				// Only queued messages go back: nothing is working, so nothing says it is.
-				{ title: "Disconnect with queued messages?", actions: ["Cancel", "Disconnect"], focus: true, onCard: true },
-				// Background work alone is work the Disconnect ends, so it reads as the working case.
+				{ title: "Release with queued messages?", actions: ["Cancel", "Release"], focus: true, onCard: true },
+				// Background work alone is work the Release ends, so it reads as the working case.
 				{
-					title: "Disconnect while it is working?",
-					actions: ["Cancel", "Stop and disconnect"],
+					title: "Release while it is working?",
+					actions: ["Cancel", "Stop and release"],
 					focus: true,
 					onCard: true,
 				},
@@ -320,9 +320,9 @@ suite("Session connection", () => {
 			await mount(
 				page,
 				`import { SessionConnectionNotice } from '/src/SessionConnection.tsx';`,
-				`const notice = state => h(SessionConnectionNotice, { state, pending: false, onConnect: () => {} });
+				`const notice = reason => h(SessionConnectionNotice, { reason, onRemove: () => {} });
 				ReactDOM.createRoot(root).render([432, 632].map(width =>
-					h('div', { key: width, 'data-width': width, style: { width: width + 'px' } }, notice('disconnected'), notice('unavailable'))));`,
+					h('div', { key: width, 'data-width': width, style: { width: width + 'px' } }, notice('outside'), notice('missing'))));`,
 			);
 			await page.waitForSelector(".connection-notice");
 			const layouts: Record<string, unknown> = {};
@@ -408,67 +408,48 @@ suite("Session connection", () => {
 		}
 	}, 30000);
 
-	test("a pending Connect keeps its width, its focus and a legible label, and ignores a second click", async () => {
+	test("a pending Continue here keeps its focus and a legible label, and ignores a second click", async () => {
 		const { context, page } = await fixture();
 		try {
 			await mount(
 				page,
-				`import { SessionConnectionNotice } from '/src/SessionConnection.tsx';`,
+				`import { HeldConversationNotice } from '/src/SessionConnection.tsx';`,
 				`const calls = [];
-				window.connectCalls = calls;
+				window.continueCalls = calls;
 				function Fixture() {
-					const [pending, setPending] = React.useState({ disconnected: false });
-					const notice = state => h(SessionConnectionNotice, { state, pending: pending[state], onConnect: () => {
-						calls.push(state);
-						setPending(previous => ({ ...previous, [state]: true }));
-					} });
-					return h('div', { style: { width: '632px' } }, notice('disconnected'));
+					const [pending, setPending] = React.useState(undefined);
+					return h('div', { style: { width: '632px' } }, h(HeldConversationNotice, {
+						connection: { state: 'released', closedBy: { surface: 'terminal', pid: 4242 } },
+						viewing: false,
+						pending,
+						onContinue: () => { calls.push('continue'); setPending('continue'); },
+						onFork: () => {},
+						onView: () => {},
+						onCancel: () => {},
+					}));
 				}
 				ReactDOM.createRoot(root).render(h(Fixture));`,
 			);
-			await page.waitForSelector(".connection-notice");
-			const geometry = (state: string) =>
-				page.$eval(`.connection-notice[data-state="${state}"]`, notice => ({
-					button: Math.round(notice.querySelector(".connection-notice-action")!.getBoundingClientRect().width * 10) / 10,
-					text: Math.round(notice.querySelector(".connection-notice-text")!.getBoundingClientRect().width * 10) / 10,
-				}));
-			for (const [state, idle, busy] of [["disconnected", "Connect", "Connecting…"]] as const) {
-				const before = await geometry(state);
-				const button = `.connection-notice[data-state="${state}"] .connection-notice-action`;
-				expect(await page.$eval(button, node => node.textContent)).toBe(idle);
-				await page.focus(button);
-				await page.keyboard.press("Enter");
-				await page.waitForFunction(
-					(selector, label) => document.querySelector(selector)?.textContent === label,
-					{},
-					button,
-					busy,
-				);
-				// A second press while pending sends nothing, and focus stays on the button.
-				await page.keyboard.press("Enter");
-				await page.click(button);
-				expect(await page.evaluate(selector => document.activeElement === document.querySelector(selector), button)).toBe(
-					true,
-				);
-				expect(await geometry(state)).toEqual(before);
-				const name = await page.$eval(button, node => node.textContent);
-				expect(name).toBe(busy);
-				const failures: string[] = [];
-				for (const theme of THEME_IDS) {
-					await page.evaluate(id => window.connectionTest.theme(id), theme);
-					const [sample] = await page.evaluate(measureContrast, [button]);
-					if (sample!.ratio < 4.5) failures.push(`${theme}: ${sample!.ratio}`);
-				}
-				expect(failures).toEqual([]);
+			const button = '.connection-notice [data-action="continue"]';
+			await page.waitForSelector(button);
+			expect(await page.$eval(button, node => node.textContent)).toBe("Continue here");
+			await page.focus(button);
+			await page.keyboard.press("Enter");
+			await page.waitForFunction(selector => document.querySelector(selector)?.textContent === "Continuing…", {}, button);
+			// A second press while pending sends nothing, and focus stays on the button.
+			await page.keyboard.press("Enter");
+			await page.click(button);
+			expect(await page.evaluate(selector => document.activeElement === document.querySelector(selector), button)).toBe(true);
+			const failures: string[] = [];
+			for (const theme of THEME_IDS) {
+				await page.evaluate(id => window.connectionTest.theme(id), theme);
+				const [sample] = await page.evaluate(measureContrast, [button]);
+				if (sample!.ratio < 4.5) failures.push(`${theme}: ${sample!.ratio}`);
 			}
-			expect(await page.evaluate(() => (window as unknown as { connectCalls: string[] }).connectCalls)).toEqual([
-				"disconnected",
+			expect(failures).toEqual([]);
+			expect(await page.evaluate(() => (window as unknown as { continueCalls: string[] }).continueCalls)).toEqual([
+				"continue",
 			]);
-			// The accessible name is the visible label only: the reserved width adds no text.
-			const snapshot = await page.accessibility.snapshot({
-				root: (await page.$('.connection-notice[data-state="disconnected"] .connection-notice-action')) ?? undefined,
-			});
-			expect(snapshot?.name).toBe("Connecting…");
 		} finally {
 			await closeComponentFixture(context, page);
 		}
@@ -509,13 +490,13 @@ suite("Session connection", () => {
 				`import { SessionConnectionNotice } from '/src/SessionConnection.tsx';
 				import { ProviderOnboardingNotice } from '/src/ProviderOnboardingNotice.tsx';`,
 				`ReactDOM.createRoot(root).render(h('div', { style: { width: '632px' } },
-					h(SessionConnectionNotice, { state: 'disconnected', pending: false, onConnect: () => {} }),
-					h(SessionConnectionNotice, { state: 'unavailable', reason: 'missing', pending: false, onConnect: () => {}, onRemove: () => {} }),
+					h(SessionConnectionNotice, { reason: 'outside', onRemove: () => {} }),
+					h(SessionConnectionNotice, { reason: 'missing', onRemove: () => {} }),
 					h(ProviderOnboardingNotice, { onConnect: () => {} })));`,
 			);
 			const notices = [
-				['.connection-notice[data-state="disconnected"]', ".connection-notice-text > span", "your draft is kept"],
-				['.connection-notice[data-state="unavailable"]', ".connection-notice-text > span", "may have been deleted or moved"],
+				['.connection-notice[data-reason="outside"]', ".connection-notice-text > span", "outside the conversation store"],
+				['.connection-notice[data-reason="missing"]', ".connection-notice-text > span", "may have been deleted or moved"],
 				[".provider-notice", ".provider-notice-text > span", "Connect an account or add an API key"],
 			] as const;
 			const shown = (notice: string, body: string) =>

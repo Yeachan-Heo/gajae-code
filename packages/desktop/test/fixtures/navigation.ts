@@ -348,24 +348,23 @@ export function installNavigationFixture(holdBootstrap = false, options: Navigat
 					break;
 				}
 				// Like the Host: work in progress needs confirmation; the answer follows the session frame.
-				case "session.disconnect": {
+				case "session.release": {
 					const target = snapshot.sessions.find(item => item.id === request.params.sessionId);
 					if (!target) break;
 					if (target.status === "running" && request.params.confirm !== true) {
-						result = { disconnected: false, confirm: { running: true, queued: target.queued?.length ?? 0 } };
+						result = { released: false, confirm: { running: true, queued: target.queued?.length ?? 0 } };
 						break;
 					}
 					const released: DesktopSession = {
 						...target,
 						status: "idle",
 						controlGeneration: null,
-						connection: { state: "disconnected" },
+						connection: { state: "released" },
 					};
 					emit({ type: "session", session: released });
-					result = { disconnected: true, session: released };
+					result = { released: true, session: released };
 					break;
 				}
-				case "session.connect":
 				case "session.continue": {
 					const target = snapshot.sessions.find(item => item.id === request.params.sessionId);
 					if (!target) break;

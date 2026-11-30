@@ -15,7 +15,7 @@ import {
 	probeSessionOwners,
 } from "@gajae-code/coding-agent/sdk";
 import { getAgentDir, setAgentDir } from "@gajae-code/utils";
-import { DesktopHost } from "../src/host";
+import { DesktopHost, type ReleaseTimings } from "../src/host";
 import {
 	type DesktopForkResult,
 	type DesktopFrame,
@@ -56,11 +56,22 @@ afterEach(async () => {
 });
 
 /** A real Host with one conversation the app has written a turn to, through a fixture model. */
-async function fixture() {
+async function fixture(options: { releaseTimings?: Partial<ReleaseTimings> } = {}) {
 	const api = `desktop-ownership-${crypto.randomUUID()}`;
+	// A turn can be held open, to show that work in progress is never let go of.
+	let turnHold: Promise<void> | undefined;
+	const turnEntered = { resolve: () => {} };
 	const model = createMockModel({
 		provider: "desktop-ownership-fixture",
-		handler: async () => ({ content: ["answer"] }),
+		handler: async () => {
+			const hold = turnHold;
+			turnHold = undefined;
+			if (hold) {
+				turnEntered.resolve();
+				await hold;
+			}
+			return { content: ["answer"] };
+		},
 	});
 	Object.defineProperty(model, "api", { value: api });
 	registerCustomApi(api, model.stream, api);
@@ -100,7 +111,13 @@ async function fixture() {
 		created.push(result);
 		return result;
 	};
-	const createHost = () => new DesktopHost({ dataDir, emit: frame => frames.push(frame), createSession });
+	const createHost = () =>
+		new DesktopHost({
+			dataDir,
+			emit: frame => frames.push(frame),
+			createSession,
+			...(options.releaseTimings ? { releaseTimings: options.releaseTimings } : {}),
+		});
 	let host = createHost();
 	await host.initialize();
 	cleanups.push(async () => {
@@ -137,6 +154,15 @@ async function fixture() {
 		session,
 		file,
 		sdkSessionId: sdk.sessionId,
+		created,
+		/** Holds the next model turn until the returned release; resolves `entered` once it runs. */
+		holdTurn: () => {
+			const release = Promise.withResolvers<void>();
+			const entered = Promise.withResolvers<void>();
+			turnHold = release.promise;
+			turnEntered.resolve = () => entered.resolve();
+			return { entered: entered.promise, release: () => release.resolve() };
+		},
 		/** Ends this Host (its claims end with its sessions) and starts a fresh one on the same catalog. */
 		restart: async () => {
 			await host.close();
@@ -299,6 +325,107 @@ describe.if(ownershipPeersSupported)("the app and a terminal on one session", ()
 		expect(continued.connection).toEqual({ state: "connected" });
 		expect(handOver).toHaveBeenCalledTimes(2);
 		expect(handOver.mock.calls[1]?.[2]).toMatchObject({ surface: "app" });
+	}, 60_000);
+
+	test("Release frees the conversation for a terminal; Continue here takes it back afterwards", async () => {
+		const h = await fixture();
+		await h.call("session.select", { sessionId: h.session.id });
+		const released = await h.call<{ released: boolean; session: DesktopSession }>("session.release", {
+			sessionId: h.session.id,
+		});
+		expect(released.released && released.session.connection).toEqual({ state: "released" });
+		expect(await resumeInTerminal({ file: h.file, cwd: h.projectDir, agentDir: h.agentDir })).toMatchObject({
+			status: "opened",
+		});
+		const continued = await h.call<DesktopSession>("session.continue", { sessionId: h.session.id });
+		expect(continued.connection).toEqual({ state: "connected" });
+		expect(await resumeInTerminal({ file: h.file, cwd: h.projectDir, agentDir: h.agentDir })).toMatchObject({
+			status: "held",
+			holder: { surface: "app" },
+		});
+	}, 60_000);
+
+	test("switching away lets go of the conversation shown before, once it is idle and the grace has passed", async () => {
+		const h = await fixture({ releaseTimings: { deselectGraceMs: 1_000, sweepMs: 50 } });
+		const other = await h.call<DesktopSession>("session.create", { projectId: h.project.id });
+		await h.call("session.select", { sessionId: h.session.id });
+		await h.call("session.select", { sessionId: other.id });
+		// Within the grace (Cancel goes back here) the app still holds it.
+		expect((await probeSessionOwners([h.sdkSessionId])).get(h.sdkSessionId)).toMatchObject({
+			state: "held",
+			self: true,
+			holder: { surface: "app" },
+		});
+		for (
+			let attempt = 0;
+			attempt < 100 && (await probeSessionOwners([h.sdkSessionId])).get(h.sdkSessionId)?.state !== "free";
+			attempt++
+		)
+			await Bun.sleep(50);
+		expect(await resumeInTerminal({ file: h.file, cwd: h.projectDir, agentDir: h.agentDir })).toMatchObject({
+			status: "opened",
+		});
+		// Its history is still shown, and selecting it takes it back.
+		expect(userTexts(h.snapshot().sessions.find(session => session.id === h.session.id)!)).toEqual(["app turn"]);
+		const back = await h.call<DesktopSession>("session.select", { sessionId: h.session.id });
+		expect(back.connection).toEqual({ state: "connected" });
+	}, 60_000);
+
+	test("a conversation running a turn is never let go of on its own; it is once the turn ends", async () => {
+		const h = await fixture({ releaseTimings: { deselectGraceMs: 50, sweepMs: 50 } });
+		const other = await h.call<DesktopSession>("session.create", { projectId: h.project.id });
+		await h.call("session.select", { sessionId: h.session.id });
+		const turn = h.holdTurn();
+		const running = h.call("prompt", { sessionId: h.session.id, text: "long turn" });
+		await turn.entered;
+		await h.call("session.select", { sessionId: other.id });
+		await Bun.sleep(400);
+		expect((await probeSessionOwners([h.sdkSessionId])).get(h.sdkSessionId)).toMatchObject({
+			state: "held",
+			self: true,
+		});
+		turn.release();
+		await running;
+		for (
+			let attempt = 0;
+			attempt < 100 && (await probeSessionOwners([h.sdkSessionId])).get(h.sdkSessionId)?.state !== "free";
+			attempt++
+		)
+			await Bun.sleep(50);
+		expect((await probeSessionOwners([h.sdkSessionId])).get(h.sdkSessionId)).toEqual({ state: "free" });
+		expect(await Bun.file(h.file).text()).toContain("long turn");
+	}, 60_000);
+
+	test("in the background long enough the shown conversation is let go of; back in front, the app takes it again", async () => {
+		const h = await fixture({ releaseTimings: { backgroundIdleMs: 200, sweepMs: 50 } });
+		await h.call("session.select", { sessionId: h.session.id });
+		await h.call("app.focus", { focused: false });
+		for (
+			let attempt = 0;
+			attempt < 100 && (await probeSessionOwners([h.sdkSessionId])).get(h.sdkSessionId)?.state !== "free";
+			attempt++
+		)
+			await Bun.sleep(50);
+		expect((await probeSessionOwners([h.sdkSessionId])).get(h.sdkSessionId)).toEqual({ state: "free" });
+		await h.call("app.focus", { focused: true });
+		expect(h.snapshot().sessions[0]?.connection).toEqual({ state: "connected" });
+		expect((await probeSessionOwners([h.sdkSessionId])).get(h.sdkSessionId)).toMatchObject({
+			state: "held",
+			self: true,
+			holder: { surface: "app" },
+		});
+	}, 60_000);
+
+	test("back in front after a terminal took the conversation, the app shows it held", async () => {
+		const h = await fixture({ releaseTimings: { backgroundIdleMs: 200, sweepMs: 50 } });
+		await h.call("session.select", { sessionId: h.session.id });
+		await h.call("app.focus", { focused: false });
+		const terminal = await holdInTerminal(h.sdkSessionId);
+		await h.call("app.focus", { focused: true });
+		expect(h.snapshot().sessions[0]?.connection).toEqual({
+			state: "held",
+			holder: { surface: "terminal", pid: terminal.pid },
+		});
 	}, 60_000);
 
 	test("quitting the app frees its conversations for a terminal", async () => {

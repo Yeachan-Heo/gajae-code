@@ -3,48 +3,28 @@ import { ChevronDown } from "lucide-react";
 import { useId, useState } from "react";
 import { Button } from "./components";
 import { type MessageKey, t } from "./i18n";
-import { connectionIcons, holderPhrase, type ReadOnlyConnection } from "./SessionConnectionMark";
+import { connectionIcons, holderPhrase } from "./SessionConnectionMark";
 
 /**
- * Replaces the composer while the app does not write the conversation: what happened, and the one
- * action that changes it. A released conversation offers Connect; one another process has open
- * offers a re-check; one the app cannot open at all (`unavailable`) offers only removal from the
- * list. The draft stays in the app's draft store and returns with the composer.
+ * Replaces the composer for a conversation the app cannot open at all (`unavailable`: a row an
+ * earlier build saved that the shared store cannot place): why, and the one action left, removing
+ * it from the list. The draft stays in the app's draft store.
  */
 export function SessionConnectionNotice({
-	state,
 	reason,
-	pending,
-	onConnect,
 	onRemove,
 }: {
-	state: Exclude<ReadOnlyConnection, "held" | "released">;
-	/** With `unavailable`: why it cannot open, once a listing has said. */
+	/** Why it cannot open, once a listing has said. */
 	reason?: "outside" | "missing";
-	pending: boolean;
-	onConnect: () => void;
-	/** With `unavailable`: remove it from the list (through the Delete confirmation). */
-	onRemove?: () => void;
+	/** Remove it from the list (through the Delete confirmation). */
+	onRemove: () => void;
 }) {
-	const Icon = connectionIcons[state];
-	const disconnected = state === "disconnected";
-	const unavailable = state === "unavailable";
-	const idle = unavailable ? t("connection.remove") : t(disconnected ? "connection.connect" : "connection.retry");
-	const busy = t(disconnected ? "connection.connecting" : "connection.checking");
-	const label = pending && !unavailable ? busy : idle;
-	// Every label the Connect and Check again states can show reserves the button's width, so those
-	// states' buttons, and so their layouts, match at any width and in any language.
-	const reserve = unavailable
-		? ""
-		: [t("connection.connect"), t("connection.connecting"), t("connection.retry"), t("connection.checking")]
-				.filter(text => text !== label)
-				.join("\n");
+	const Icon = connectionIcons.unavailable;
 	const bodyId = useId();
 	const [expanded, setExpanded] = useState(false);
 	const details = expanded ? t("connection.hideDetails") : t("connection.showDetails");
-	const [title, body]: [MessageKey, MessageKey] = disconnected
-		? ["connection.disconnectedTitle", "connection.disconnectedBody"]
-		: reason === "outside"
+	const [title, body]: [MessageKey, MessageKey] =
+		reason === "outside"
 			? ["connection.outsideTitle", "connection.outsideBody"]
 			: reason === "missing"
 				? ["connection.missingTitle", "connection.missingBody"]
@@ -53,7 +33,7 @@ export function SessionConnectionNotice({
 		<div
 			className="connection-notice"
 			role="status"
-			data-state={state}
+			data-state="unavailable"
 			data-reason={reason}
 			data-expanded={expanded || undefined}
 		>
@@ -76,21 +56,8 @@ export function SessionConnectionNotice({
 					<ChevronDown aria-hidden="true" />
 				</Button>
 			</div>
-			{/* While pending it stays focusable and legible (aria-disabled, not disabled) and ignores clicks. */}
-			<Button
-				className="primary connection-notice-action"
-				aria-disabled={pending || undefined}
-				aria-busy={(pending && !unavailable) || undefined}
-				onClick={() => {
-					if (pending) return;
-					if (unavailable) onRemove?.();
-					else onConnect();
-				}}
-			>
-				{/* The other labels reserve their width (as generated content, outside the accessible name). */}
-				<span className="connection-notice-label" data-reserve={reserve || undefined}>
-					{label}
-				</span>
+			<Button className="primary connection-notice-action" onClick={onRemove}>
+				{t("connection.remove")}
 			</Button>
 		</div>
 	);
@@ -215,16 +182,16 @@ export function HeldConversationNotice({
 }
 
 /**
- * The Disconnect confirmation's dialog title. A running turn or background work is stopped
+ * The Release confirmation's dialog title. A running turn or background work is stopped
  * (`working`); with only queued messages nothing is working, and those messages simply go back
  * to the message box.
  */
-export function disconnectConfirmTitle(working: boolean): string {
+export function releaseConfirmTitle(working: boolean): string {
 	return working ? t("connection.confirmTitle") : t("connection.confirmTitleQueued");
 }
 
-/** What a confirmed Disconnect stops; the conversation itself is always kept. */
-export function DisconnectConfirmation({
+/** What a confirmed Release stops; the conversation itself is always kept. */
+export function ReleaseConfirmation({
 	running,
 	queued,
 	background = 0,
@@ -234,7 +201,7 @@ export function DisconnectConfirmation({
 }: {
 	running: boolean;
 	queued: number;
-	/** Background jobs or tasks the conversation is still running; a confirmed Disconnect ends them. */
+	/** Background jobs or tasks the conversation is still running; a confirmed Release ends them. */
 	background?: number;
 	pending: boolean;
 	onConfirm: () => void;
@@ -243,7 +210,7 @@ export function DisconnectConfirmation({
 	// Stopping a turn or ending background work is the destructive case; queued messages just come back.
 	const working = running || background > 0;
 	return (
-		<div className="disconnect-confirmation">
+		<div className="release-confirmation">
 			{running && <p>{t("connection.confirmRunning")}</p>}
 			{background > 0 && (
 				<p>

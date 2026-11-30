@@ -12,12 +12,11 @@ export function connectionState(session: Pick<DesktopSession, "connection"> | un
 	return session?.connection?.state ?? "connected";
 }
 
-export const connectionIcons = {
-	disconnected: Unplug,
+export const connectionIcons: Record<ReadOnlyConnection, typeof Unplug> = {
 	held: SquareTerminal,
 	released: Unplug,
 	unavailable: FileQuestionMark,
-} as const;
+};
 
 const HOLDER_PHRASES: Record<string, MessageKey> = {
 	app: "connection.holderApp",
@@ -41,6 +40,18 @@ export function holderPhrase(holder: DesktopSessionHolder | undefined): string {
 	return subagent ? t("connection.holderSubagent", { holder: phrase }) : phrase;
 }
 
+const BADGES: Record<ReadOnlyConnection, MessageKey> = {
+	held: "connection.badgeHeld",
+	released: "connection.badgeReleased",
+	unavailable: "connection.badgeUnavailable",
+};
+
+const MARKS: Record<ReadOnlyConnection, MessageKey> = {
+	held: "connection.markHeld",
+	released: "connection.markReleased",
+	unavailable: "connection.markUnavailable",
+};
+
 /** A quiet header chip naming a read-only conversation's state; nothing for a connected one. */
 export function SessionConnectionBadge({ session }: { session: Pick<DesktopSession, "connection"> }) {
 	const state = connectionState(session);
@@ -49,15 +60,7 @@ export function SessionConnectionBadge({ session }: { session: Pick<DesktopSessi
 	return (
 		<span className="connection-badge" data-state={state}>
 			<Icon aria-hidden="true" />
-			{t(
-				state === "disconnected"
-					? "connection.badgeDisconnected"
-					: state === "unavailable"
-						? "connection.badgeUnavailable"
-						: state === "released"
-							? "connection.badgeReleased"
-							: "connection.badgeHeld",
-			)}
+			{t(BADGES[state])}
 		</span>
 	);
 }
@@ -65,11 +68,7 @@ export function SessionConnectionBadge({ session }: { session: Pick<DesktopSessi
 /** Accessible text for a sidebar row's mark, joined into the row's name; empty when connected. */
 export function connectionMarkLabel(session: Pick<DesktopSession, "connection">): string {
 	const state = connectionState(session);
-	if (state === "connected") return "";
-	if (state === "disconnected") return t("connection.markDisconnected");
-	if (state === "unavailable") return t("connection.markUnavailable");
-	if (state === "released") return t("connection.markReleased");
-	return t("connection.markHeld");
+	return state === "connected" ? "" : t(MARKS[state]);
 }
 
 /** The sidebar row's small, non-alarming mark beside the title. */

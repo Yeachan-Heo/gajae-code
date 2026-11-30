@@ -24,10 +24,10 @@ import { DeliveryJournal } from "../src/delivery-journal";
 import { DesktopHost } from "../src/host";
 import {
 	type DesktopCommandResult,
-	type DesktopDisconnectResult,
 	type DesktopFrame,
 	type DesktopHistory,
 	type DesktopProject,
+	type DesktopReleaseResult,
 	type DesktopRequest,
 	type DesktopSession,
 	type DesktopSnapshot,
@@ -1283,7 +1283,7 @@ describe("desktop streaming lifecycle", () => {
 			await finishAbort.promise;
 			return abort(options);
 		});
-		const disconnecting = call<DesktopDisconnectResult>("session.disconnect", { sessionId, confirm: true });
+		const disconnecting = call<DesktopReleaseResult>("session.release", { sessionId, confirm: true });
 		await abortReached.promise;
 		const prompt = await respond(h, "prompt", { sessionId, text: "typed while disconnecting" }, "prompt-late");
 		const steer = await respond(
@@ -1295,13 +1295,13 @@ describe("desktop streaming lifecycle", () => {
 		const command = await respond(h, "prompt", { sessionId, text: "/notify on" }, "command-late");
 		const rename = await respond(h, "session.rename", { sessionId, title: "renamed while disconnecting" });
 		finishAbort.resolve();
-		expect((await disconnecting).disconnected).toBe(true);
+		expect((await disconnecting).released).toBe(true);
 		expect(await running).toBeNull();
 		await Bun.sleep(50);
 		expect(control.prompts).toHaveLength(1);
 		for (const response of [prompt, steer, command])
 			expect(response).toMatchObject({ ok: false, deliveryDisposition: "refused" });
-		expect(rename).toMatchObject({ ok: false, error: expect.stringContaining("disconnect") });
+		expect(rename).toMatchObject({ ok: false, error: expect.stringContaining("being released") });
 		const state = await snapshot();
 		expect(
 			await settledReceipts(snapshot, [
@@ -1319,7 +1319,7 @@ describe("desktop streaming lifecycle", () => {
 			"command-late": "refused",
 		});
 		expect(active(state)).toEqual([]);
-		expect(state.sessions[0]?.connection).toEqual({ state: "disconnected" });
+		expect(state.sessions[0]?.connection).toEqual({ state: "released" });
 		expect(state.sessions[0]?.title).not.toBe("renamed while disconnecting");
 		expect(userTurns(sdk)).toEqual(["long task"]);
 	});
@@ -1342,7 +1342,7 @@ describe("desktop streaming lifecycle", () => {
 			await unwedge.promise;
 			return abort(options);
 		});
-		const disconnecting = call<DesktopDisconnectResult>("session.disconnect", { sessionId, confirm: true }).then(
+		const disconnecting = call<DesktopReleaseResult>("session.release", { sessionId, confirm: true }).then(
 			() => "disconnected",
 			(error: Error) => error.message,
 		);
@@ -1358,9 +1358,7 @@ describe("desktop streaming lifecycle", () => {
 		unwedge.resolve();
 		spy.mockRestore();
 		expect(await running).toBeNull();
-		expect(
-			(await call<DesktopDisconnectResult>("session.disconnect", { sessionId, confirm: true })).disconnected,
-		).toBe(true);
+		expect((await call<DesktopReleaseResult>("session.release", { sessionId, confirm: true })).released).toBe(true);
 	}, 20_000);
 
 	test("a Disconnect whose stop fails says why, at once, and releases nothing", async () => {
@@ -1388,7 +1386,7 @@ describe("desktop streaming lifecycle", () => {
 			return update.call(this, id, changes);
 		});
 		const started = performance.now();
-		const failed = await call<DesktopDisconnectResult>("session.disconnect", { sessionId, confirm: true }).then(
+		const failed = await call<DesktopReleaseResult>("session.release", { sessionId, confirm: true }).then(
 			() => "disconnected",
 			(error: Error) => error.message,
 		);
@@ -1403,9 +1401,7 @@ describe("desktop streaming lifecycle", () => {
 			state: "connected",
 		});
 		// Trying again stops the run and releases the writer.
-		expect(
-			(await call<DesktopDisconnectResult>("session.disconnect", { sessionId, confirm: true })).disconnected,
-		).toBe(true);
+		expect((await call<DesktopReleaseResult>("session.release", { sessionId, confirm: true })).released).toBe(true);
 		expect(await running).toBeNull();
 		// The queued text never ran, so it still goes back to the composer although the receipt
 		// that hands it back failed once.
@@ -1422,13 +1418,11 @@ describe("desktop streaming lifecycle", () => {
 		await call("operator.execute", { sessionId, text: "! sleep 30" });
 		for (let i = 0; i < 400 && !sdk.isBashRunning; i++) await Bun.sleep(5);
 		expect(sdk.isBashRunning).toBe(true);
-		expect(await call<DesktopDisconnectResult>("session.disconnect", { sessionId })).toEqual({
-			disconnected: false,
+		expect(await call<DesktopReleaseResult>("session.release", { sessionId })).toEqual({
+			released: false,
 			confirm: { running: true, queued: 0 },
 		});
-		expect(
-			(await call<DesktopDisconnectResult>("session.disconnect", { sessionId, confirm: true })).disconnected,
-		).toBe(true);
+		expect((await call<DesktopReleaseResult>("session.release", { sessionId, confirm: true })).released).toBe(true);
 		expect(sdk.isBashRunning).toBe(false);
 	}, 20_000);
 
@@ -1446,13 +1440,11 @@ describe("desktop streaming lifecycle", () => {
 		void waiting.catch(() => {});
 		for (let i = 0; i < 400 && !sdk.getWorkflowGateEmitter()?.listPendingGates?.().length; i++) await Bun.sleep(5);
 		// Waiting work, like a running turn, needs the user's confirmation before it is released.
-		expect(await call<DesktopDisconnectResult>("session.disconnect", { sessionId })).toEqual({
-			disconnected: false,
+		expect(await call<DesktopReleaseResult>("session.release", { sessionId })).toEqual({
+			released: false,
 			confirm: { running: true, queued: 0 },
 		});
-		expect(
-			(await call<DesktopDisconnectResult>("session.disconnect", { sessionId, confirm: true })).disconnected,
-		).toBe(true);
+		expect((await call<DesktopReleaseResult>("session.release", { sessionId, confirm: true })).released).toBe(true);
 		expect(answered).toBe(false);
 	});
 
@@ -1475,10 +1467,10 @@ describe("desktop streaming lifecycle", () => {
 			await finishAbort.promise;
 			return abort(options);
 		});
-		const first = call<DesktopDisconnectResult>("session.disconnect", { sessionId, confirm: true });
+		const first = call<DesktopReleaseResult>("session.release", { sessionId, confirm: true });
 		await abortReached.promise;
 		const order: string[] = [];
-		const second = call<DesktopDisconnectResult>("session.disconnect", { sessionId, confirm: true }).then(result => {
+		const second = call<DesktopReleaseResult>("session.release", { sessionId, confirm: true }).then(result => {
 			order.push("second disconnect");
 			return result;
 		});
@@ -1490,8 +1482,8 @@ describe("desktop streaming lifecycle", () => {
 		// Neither acts on the conversation while the first Disconnect is still releasing it.
 		expect(order).toEqual([]);
 		finishAbort.resolve();
-		expect((await first).disconnected).toBe(true);
-		expect((await second).disconnected).toBe(true);
+		expect((await first).released).toBe(true);
+		expect((await second).released).toBe(true);
 		await deleted;
 		expect(order).toEqual(["second disconnect", "delete"]);
 		expect(await running).toBeNull();
@@ -1517,9 +1509,7 @@ describe("desktop streaming lifecycle", () => {
 		for (let i = 0; i < 400 && control.prompts.length < 2; i++) await Bun.sleep(5);
 		expect(control.prompts[1]).toBe("long task\nsteer it");
 		await call("prompt", { sessionId, text: "still waiting", deliverAs: "followUp" }, "waiting-follow-up");
-		expect(
-			(await call<DesktopDisconnectResult>("session.disconnect", { sessionId, confirm: true })).disconnected,
-		).toBe(true);
+		expect((await call<DesktopReleaseResult>("session.release", { sessionId, confirm: true })).released).toBe(true);
 		// Every receipt is final the moment Disconnect answers, judged against this session's transcript.
 		const state = await snapshot();
 		expect(active(state)).toEqual([]);
@@ -1572,9 +1562,7 @@ describe("desktop streaming lifecycle", () => {
 		const steer = respond(h, "prompt", { sessionId, text: "slow steer", deliverAs: "steer" }, "steer-in-long-hook");
 		await entered.promise;
 		// Disconnect waits for it only so long, then releases the writer with the hook still running.
-		expect(
-			(await call<DesktopDisconnectResult>("session.disconnect", { sessionId, confirm: true })).disconnected,
-		).toBe(true);
+		expect((await call<DesktopReleaseResult>("session.release", { sessionId, confirm: true })).released).toBe(true);
 		hold.resolve();
 		await steer;
 		expect(await settledReceipts(snapshot, ["steer-in-long-hook"])).toEqual({ "steer-in-long-hook": "refused" });
@@ -1594,10 +1582,10 @@ describe("desktop streaming lifecycle", () => {
 		});
 		const renaming = call("session.rename", { sessionId, title: "Renamed before release" });
 		await entered.promise;
-		const disconnecting = call<DesktopDisconnectResult>("session.disconnect", { sessionId, confirm: true });
+		const disconnecting = call<DesktopReleaseResult>("session.release", { sessionId, confirm: true });
 		await Bun.sleep(100);
 		release.resolve();
-		expect((await disconnecting).disconnected).toBe(true);
+		expect((await disconnecting).released).toBe(true);
 		await renaming;
 		expect(sdk.sessionName).toBe("Renamed before release");
 	});
@@ -1631,13 +1619,13 @@ describe("desktop streaming lifecycle", () => {
 			}
 			return update.call(this, id, changes);
 		});
-		const disconnecting = call<DesktopDisconnectResult>("session.disconnect", { sessionId, confirm: true });
+		const disconnecting = call<DesktopReleaseResult>("session.release", { sessionId, confirm: true });
 		await entered.promise;
 		expect(await Promise.race([disconnecting.then(() => "answered"), Bun.sleep(200).then(() => "waiting")])).toBe(
 			"waiting",
 		);
 		release.resolve();
-		expect((await disconnecting).disconnected).toBe(true);
+		expect((await disconnecting).released).toBe(true);
 		// Final the moment Disconnect answers.
 		expect(active(await snapshot())).toEqual([]);
 		expect((await snapshot()).deliveries).toContainEqual(
@@ -1682,13 +1670,13 @@ describe("desktop streaming lifecycle", () => {
 		]);
 		const steer = respond(h, "prompt", { sessionId, text: "slow steer", deliverAs: "steer" }, "steer-in-hook");
 		await entered.promise;
-		const disconnecting = call<DesktopDisconnectResult>("session.disconnect", { sessionId, confirm: true });
+		const disconnecting = call<DesktopReleaseResult>("session.release", { sessionId, confirm: true });
 		// The writer is not released under an input that is still being admitted.
 		expect(await Promise.race([disconnecting.then(() => "released"), Bun.sleep(200).then(() => "waiting")])).toBe(
 			"waiting",
 		);
 		hold.resolve();
-		expect((await disconnecting).disconnected).toBe(true);
+		expect((await disconnecting).released).toBe(true);
 		const state = await snapshot();
 		expect(active(state)).toEqual([]);
 		expect(state.deliveries).toContainEqual(expect.objectContaining({ id: "steer-in-hook", disposition: "refused" }));

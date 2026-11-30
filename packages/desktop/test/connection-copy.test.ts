@@ -11,7 +11,7 @@ describe("conversation connection copy", () => {
 	});
 
 	test("says a terminal continues from the latest message", () => {
-		expect(connection["connection.disconnectedBody"]).toContain("from its latest message");
+		expect(connection["connection.releasedBody"]).toContain("from its latest message");
 		expect(connection["connection.confirmKept"]).toContain("from its latest message");
 	});
 });

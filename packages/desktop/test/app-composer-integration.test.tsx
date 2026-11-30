@@ -245,13 +245,13 @@ async function fixture(observeRecoveryNotices = false): Promise<{ context: Brows
 				};
 				if (request.method === "models.list") result = models;
 				// Like the Host: without confirmation, a conversation with a prompt in flight is left alone.
-				if (request.method === "session.disconnect") {
+				if (request.method === "session.release") {
 					const sessionId = String(request.params.sessionId);
-					if (request.params.confirm !== true) result = { disconnected: false, confirm: { running: true, queued: 0 } };
+					if (request.params.confirm !== true) result = { released: false, confirm: { running: true, queued: 0 } };
 					else {
-						const released: DesktopSession = { ...session(sessionId, sessionId === "a" ? "Session A" : "Session B"), controlGeneration: null, connection: { state: "disconnected" } };
+						const released: DesktopSession = { ...session(sessionId, sessionId === "a" ? "Session A" : "Session B"), controlGeneration: null, connection: { state: "released" } };
 						emit({ type: "session", session: released });
-						result = { disconnected: true, session: released };
+						result = { released: true, session: released };
 					}
 				}
 				if (request.method === "diff.get") result = diffs;
@@ -2980,7 +2980,7 @@ suite("mounted composer delivery recovery", () => {
 				await page.waitForFunction(() => !document.querySelector(".context-menu"));
 				return items;
 			};
-			for (const state of ["disconnected", "held"] as const) {
+			for (const state of ["released", "held"] as const) {
 				await page.evaluate(state => window.fixture.emit({ type: "session", session: { id: "b", title: "Session B", projectId: "p", status: "idle", starred: false, imageInput: { supported: true, blocked: false }, operatorRunning: false, controlGeneration: null, messages: [], connection: { state } } }), state);
 				await page.waitForSelector(`.desktop-sidebar .connection-mark[data-state="${state}"]`);
 				// The Host refuses a rename here, so the menu does not offer one, like the actions menu.
@@ -2993,7 +2993,7 @@ suite("mounted composer delivery recovery", () => {
 
 	test("a prompt refused because the conversation is read-only shows no banner, and none is left after it is writable again", async () => {
 		const { context, page } = await fixture();
-		const conversation = (state: "connected" | "disconnected" | "held") => ({
+		const conversation = (state: "connected" | "released" | "held") => ({
 			id: "a",
 			title: "Session A",
 			projectId: "p",
@@ -3031,8 +3031,8 @@ suite("mounted composer delivery recovery", () => {
 					error: "This conversation is open for writing in another terminal (pid 4242). Only one process can write a conversation at a time.",
 				},
 				{
-					state: "disconnected" as const,
-					error: "This conversation is not connected to the app, so a terminal can continue it. Connect it to continue here.",
+					state: "released" as const,
+					error: "The app is not writing this conversation now. Choose Continue here (or select it again) to continue it in the app.",
 				},
 			];
 			for (const { state, error } of cases) {
@@ -3054,7 +3054,7 @@ suite("mounted composer delivery recovery", () => {
 				await page.waitForSelector(".composer-area .connection-notice");
 				// The read-only notice says it; a red banner repeating it is not shown.
 				expect({ state, banners: await banners() }).toEqual({ state, banners: [] });
-				// "Check again" (or Connect) takes the conversation back: the draft is back, still no banner.
+				// Continue here takes the conversation back: the draft is back, still no banner.
 				await page.evaluate(session => window.fixture.emit({ type: "session", session }), conversation("connected"));
 				// The draft comes back through delivery recovery, which can be slow on a loaded machine.
 				await page.waitForFunction(
@@ -3070,10 +3070,10 @@ suite("mounted composer delivery recovery", () => {
 				});
 				await page.waitForFunction(() => (document.querySelector(".composer textarea") as HTMLTextAreaElement).value === "");
 			}
-			// "Being disconnected" is not a connection state the notice shows, so it is a banner, until the
+			// "Being released" is not a connection state the notice shows, so it is a banner, until the
 			// conversation's connection changes.
-			const request = await sendText("refused while disconnecting");
-			const disconnecting = "This conversation is being disconnected from the app, so nothing new can start in it. Connect it again to continue here.";
+			const request = await sendText("refused while releasing");
+			const releasing = "This conversation is being released from the app, so nothing new can start in it. Continue here to write it in the app again.";
 			await page.evaluate(
 				({ id, error }) =>
 					window.fixture.emit({
@@ -3082,16 +3082,16 @@ suite("mounted composer delivery recovery", () => {
 						ok: false,
 						error,
 						deliveryDisposition: "refused",
-						connectionRefusal: "disconnecting",
+						connectionRefusal: "releasing",
 					}),
-				{ id: request.id, error: disconnecting },
+				{ id: request.id, error: releasing },
 			);
 			await page.waitForFunction(
 				text => [...document.querySelectorAll(".conversation-column .error-banner")].some(node => node.textContent?.includes(text)),
 				{},
-				disconnecting,
+				releasing,
 			);
-			await page.evaluate(session => window.fixture.emit({ type: "session", session }), conversation("disconnected"));
+			await page.evaluate(session => window.fixture.emit({ type: "session", session }), conversation("released"));
 			await page.waitForSelector(".composer-area .connection-notice");
 			expect(await banners()).toEqual([]);
 		} finally {
@@ -4123,17 +4123,17 @@ suite("mounted composer delivery recovery", () => {
 		} finally { await closeFixture(context, page); }
 	}, 30000);
 
-	test("Disconnect stays available while a sent prompt is still in flight", async () => {
+	test("Release stays available while a sent prompt is still in flight", async () => {
 		const { context, page } = await fixture();
 		try {
-			await select(page); await send(page, "held while disconnecting");
+			await select(page); await send(page, "held while releasing");
 			await page.click('button[aria-label="Conversation actions menu"]');
 			await page.waitForSelector('dialog[open] [aria-label="Conversation actions"]');
-			expect(await page.evaluate(() => [...document.querySelectorAll<HTMLButtonElement>('[aria-label="Conversation actions"] button')].find(button => button.textContent?.trim() === "Disconnect from app")?.disabled)).toBe(false);
-			await page.evaluate(() => [...document.querySelectorAll<HTMLButtonElement>('[aria-label="Conversation actions"] button')].find(button => button.textContent?.trim() === "Disconnect from app")?.click());
-			await page.waitForSelector(".disconnect-confirmation");
-			await page.evaluate(() => [...document.querySelectorAll<HTMLButtonElement>(".disconnect-confirmation button")].find(button => button.textContent === "Stop and disconnect")?.click());
-			await page.waitForFunction(() => window.fixture.requests().some(r => r.method === "session.disconnect" && r.params.confirm === true));
+			expect(await page.evaluate(() => [...document.querySelectorAll<HTMLButtonElement>('[aria-label="Conversation actions"] button')].find(button => button.textContent?.trim() === "Release")?.disabled)).toBe(false);
+			await page.evaluate(() => [...document.querySelectorAll<HTMLButtonElement>('[aria-label="Conversation actions"] button')].find(button => button.textContent?.trim() === "Release")?.click());
+			await page.waitForSelector(".release-confirmation");
+			await page.evaluate(() => [...document.querySelectorAll<HTMLButtonElement>(".release-confirmation button")].find(button => button.textContent === "Stop and release")?.click());
+			await page.waitForFunction(() => window.fixture.requests().some(r => r.method === "session.release" && r.params.confirm === true));
 			await page.waitForSelector(".connection-notice");
 		} finally { await closeFixture(context, page); }
 	}, 30000);
