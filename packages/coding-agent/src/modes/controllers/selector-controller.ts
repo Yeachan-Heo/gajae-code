@@ -85,7 +85,7 @@ import { CREDENTIAL_STORE_UNREADABLE_MESSAGE } from "../../session/credential-st
 import { probeHeldSessions, resolveSessionOwnership } from "../../session/internal/session-claim-set";
 import { operatorErrorMessage } from "../../session/operator-error-message";
 import { checkSessionHandover, handOverSession, type SessionHandoverCheck } from "../../session/session-handover";
-import { GraphSuccessorUnavailableError, type SessionInfo, SessionManager } from "../../session/session-manager";
+import { type SessionInfo, SessionManager } from "../../session/session-manager";
 import { getTreeForInternalRead } from "../../session/session-manager-internal";
 import {
 	SessionHeldError,
@@ -2126,19 +2126,6 @@ export class SelectorController {
 			this.ctx.showStatus("No messages to branch from");
 			return;
 		}
-		// Refuse before goal continuation and the side chat are touched, unless some
-		// prompt starts a fresh session (no parent) and needs no graph successor.
-		// This picker-time probe checks ownership only; branch() proves the selected path.
-		const refusal = this.ctx.sessionManager.graphSuccessorRefusal();
-		if (
-			refusal &&
-			userMessages.every(message => this.ctx.sessionManager.getEntryForFidelity(message.entryId)?.parentId)
-		) {
-			this.ctx.showError(
-				`Fork failed: ${new GraphSuccessorUnavailableError("prepare branched session", refusal).message}`,
-			);
-			return;
-		}
 
 		this.ctx.goalModeController.cancelContinuation();
 		// Close the side-chat composer before the picker takes ownership, including
@@ -2377,8 +2364,7 @@ export class SelectorController {
 				},
 				(entryId, label) => {
 					// The tree navigator's submit callback is synchronous, so the label goes
-					// through the session's admitted background path: after a canonical shared
-					// append the legacy append is refused and the label would be lost on reload.
+					// through the session's background append path.
 					void this.ctx.session.appendLabelChangeInBackground(entryId, label);
 					this.ctx.ui.requestRender();
 				},

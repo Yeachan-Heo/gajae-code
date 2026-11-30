@@ -327,7 +327,7 @@ const opened = listed[0] ? await SessionManager.open(listed[0].path) : null;
 
 ### Sessions open in another process
 
-A process that opens a session for writing claims it (see [Session ownership](session.md#session-ownership-single-owner-claims)). Under the operator's `session.ownership.mode: enforce`, the factories (`SessionManager.open`, `openExistingStrict`, `continueRecent`) and `createAgentSession` refuse a session another live process holds by throwing `SessionHeldError`, before writing anything. Catch it and fork instead, or ask the user; never retry it in a loop.
+A process that opens a session for writing claims it (see [Session ownership](session-ownership.md)). Under the operator's `session.ownership.mode: enforce`, the factories (`SessionManager.open`, `openExistingStrict`, `continueRecent`) and `createAgentSession` refuse a session another live process holds by throwing `SessionHeldError`, before writing anything. Catch it and fork instead, or ask the user; never retry it in a loop.
 
 ```ts
 import { createAgentSession, probeSessionOwners, SessionHeldError, SessionManager } from "@gajae-code/coding-agent";
