@@ -1630,7 +1630,7 @@ async function heldAfterRefusedTurn(kind: "managed" | "explicit", config: Partia
 	setSystemTime(Date.now() + RECLAIM_BACKOFF_BASE_MS + 1);
 	await expect(turn.session.prompt("refused")).rejects.toMatchObject({ code: "session_held", holder: { pid } });
 	expect(await sessionClaimSetOf(manager).settled()).toBe("held");
-	return { ...turn, manager, file, id, pid, before: await fs.readFile(file) };
+	return { ...turn, place, destination, manager, file, id, pid, before: await fs.readFile(file) };
 }
 
 /** The summarization model, answering without a provider call. */
@@ -1781,11 +1781,71 @@ describe.if(supported)("history transitions on a session another process now hol
 		}
 	});
 
+	it("/resume away from a held session opens the other one, claimed and writable", async () => {
+		const { session, manager, place, destination, file, id, turns, before } = await heldAfterRefusedTurn("managed");
+		// Another session here, written in `off`: a user turn only, so no model is restored on the switch.
+		SessionOwnershipTestHooks.mode = "off";
+		const seed = SessionManager.create(place.cwd, destination);
+		seed.appendMessage(user("another question"));
+		await seed.ensureOnDisk();
+		await seed.flush();
+		const other = { file: seed.getSessionFile()!, id: seed.getSessionId() };
+		await seed.close();
+		SessionOwnershipTestHooks.mode = "enforce";
+		expect(await session.switchSession(other.file)).toBe(true);
+		expect(manager.getSessionId()).toBe(other.id);
+		await session.prompt("in the resumed session");
+		expect([turns(), await ownedHere(other.id), await ownedHere(id)]).toEqual([1, true, false]);
+		expect(await fs.readFile(file)).toEqual(before);
+	});
+
+	it("a tree move without a summary writes nothing, so it is not refused", async () => {
+		const { session, manager, file, before } = await heldAfterRefusedTurn("explicit");
+		const target = manager
+			.getBranch()
+			.find(entry => entry.type === "message" && entry.message.role === "user" && entry.parentId !== null);
+		if (!target) throw new Error("expected a user entry to move to");
+		expect((await session.navigateTree(target.id)).cancelled).toBe(false);
+		expect(manager.getLeafId()).toBe(target.parentId);
+		await manager.flush();
+		expect(await fs.readFile(file)).toEqual(before);
+	});
+
 	it("/drop of a held session is refused before it switches; the holder keeps its transcript", async () => {
 		const { session, manager, file, id, pid, before } = await heldAfterRefusedTurn("managed");
 		await expect(session.newSession({ drop: true })).rejects.toMatchObject({ code: "session_held", holder: { pid } });
 		expect(manager.getSessionId()).toBe(id);
 		expect(await fs.readFile(file)).toEqual(before);
+	});
+
+	it("deferred command results for a held session are dropped with a notice when /new leaves it", async () => {
+		const { session, manager, file, before } = await heldAfterRefusedTurn("explicit");
+		const unsaved: string[] = [];
+		session.subscribe(event => {
+			if (event.type === "notice" && event.source === "session-publication") unsaved.push(event.message);
+		});
+		const output = "queued deferred output";
+		// Recorded while a turn streams, so it waits for the transition's settle to save it.
+		Object.defineProperty(session, "isStreaming", { configurable: true, value: true });
+		session.recordBashResult("queued", {
+			output,
+			exitCode: 0,
+			cancelled: false,
+			truncated: false,
+			totalLines: 1,
+			totalBytes: output.length,
+			outputLines: 1,
+			outputBytes: output.length,
+		});
+		Reflect.deleteProperty(session, "isStreaming");
+		expect(session.hasPendingBashMessages).toBe(true);
+
+		expect(await session.newSession()).toBe(true);
+		expect(session.hasPendingBashMessages).toBe(false);
+		expect(unsaved).toEqual([expect.stringContaining("deferred command result")]);
+		await manager.flush();
+		expect(await fs.readFile(file)).toEqual(before);
+		expect(JSON.stringify(session.messages)).not.toContain(output);
 	});
 
 	it("observe counts a compaction and a clear of a session held elsewhere, and refuses neither", async () => {
