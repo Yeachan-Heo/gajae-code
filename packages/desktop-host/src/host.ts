@@ -1557,11 +1557,7 @@ export class DesktopHost {
 		const promise = this.#load(metadata, manager);
 		this.#opening.set(metadata.id, promise);
 		try {
-			const live = await promise;
-			// Opened while the window shows another conversation (a rename or export from the list, a
-			// select the user has since moved on from): it is let go of like one switched away from.
-			if (metadata.id !== this.#selected && !this.#displaced.has(metadata.id)) this.#displace(metadata.id);
-			return live;
+			return await promise;
 		} finally {
 			this.#opening.delete(metadata.id);
 		}
@@ -1877,6 +1873,10 @@ export class DesktopHost {
 			settling: new Set(),
 		};
 		this.#live.set(live.metadata.id, live);
+		// Every writer the app opens (a select, a request from the list, a fork, a new conversation,
+		// a reload) is published here. One the window does not show is let go of like one switched
+		// away from; a select of it lifts that.
+		if (live.metadata.id !== this.#selected) this.#displace(live.metadata.id);
 		// A read-only stand-in shown while a reopen failed is no longer needed.
 		this.#readOnly.delete(live.metadata.id);
 		this.#viewOwners.set(live.metadata, live.viewOwnerToken);

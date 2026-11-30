@@ -460,6 +460,49 @@ describe.if(ownershipPeersSupported)("the app and a terminal on one session", ()
 		expect(h.snapshot().sessions.find(session => session.id === h.session.id)?.title).toBe("Renamed from the list");
 	}, 60_000);
 
+	test("a fork the window never shows (the user switched away) is let go of, so a terminal can open it", async () => {
+		const h = await fixture({ releaseTimings: { deselectGraceMs: 200, sweepMs: 50 } });
+		const other = await h.call<DesktopSession>("session.create", { projectId: h.project.id });
+		await h.call("session.select", { sessionId: h.session.id });
+		// The user forks, and switches to another conversation before the fork is shown.
+		const forking = h.call<DesktopForkResult>("session.fork", { sessionId: h.session.id });
+		await h.call("session.select", { sessionId: other.id });
+		const forked = await forking;
+		if (forked.cancelled) throw new Error("The fork was cancelled");
+		// The fork is the last conversation the app opened.
+		const copy = h.created.at(-1)!;
+		expect(copy.session.sessionId).not.toBe(h.sdkSessionId);
+		const forkSessionId = copy.session.sessionId;
+		const forkFile = copy.session.sessionManager.getSessionFile()!;
+		expect(await untilFree(forkSessionId)).toBe("free");
+		expect(await resumeInTerminal({ file: forkFile, cwd: h.projectDir, agentDir: h.agentDir })).toMatchObject({
+			status: "opened",
+			sessionId: forkSessionId,
+		});
+	}, 60_000);
+
+	test("a copy reloaded while another conversation is shown is let go of, so a terminal can open it", async () => {
+		const h = await fixture({ releaseTimings: { deselectGraceMs: 200, sweepMs: 50 } });
+		const live = h.created.at(-1)!.session;
+		const other = await h.call<DesktopSession>("session.create", { projectId: h.project.id });
+		await h.call("session.select", { sessionId: h.session.id });
+		const turn = h.holdTurn();
+		const running = h.request("prompt", { sessionId: h.session.id, text: "turn before the reload" });
+		await turn.entered;
+		await h.call("session.select", { sessionId: other.id });
+		// The turn's write cannot be confirmed, so the copy is reloaded from the transcript when it ends.
+		vi.spyOn(sdk, "isEmbeddedWriteUncertain").mockImplementation(session => session === live);
+		const created = h.created.length;
+		turn.release();
+		await running;
+		for (let attempt = 0; attempt < 100 && h.created.length === created; attempt++) await Bun.sleep(20);
+		expect(h.created.length).toBeGreaterThan(created);
+		expect(await untilFree(h.sdkSessionId)).toBe("free");
+		expect(await resumeInTerminal({ file: h.file, cwd: h.projectDir, agentDir: h.agentDir })).toMatchObject({
+			status: "opened",
+		});
+	}, 60_000);
+
 	test("a dispose that fails while letting go still frees the claim; the SDK finishes the teardown", async () => {
 		const h = await fixture({ releaseTimings: { deselectGraceMs: 50, sweepMs: 50 } });
 		const live = h.created.at(-1)!.session;
