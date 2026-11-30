@@ -15,3 +15,4 @@
 - A rejected opposite-scope `--resume <path>` no longer rewrites the transcript before it is refused.
 - Autorouted task children of a confined session start instead of failing on the confinement guard.
 - A confined shell command no longer creates or loads the shell snapshot outside the sandbox.
+- The TUI `!` shortcut and SDK operator controls run in the confined shell sandbox, and `$` is refused, in a confined session.
