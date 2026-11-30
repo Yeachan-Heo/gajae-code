@@ -19,13 +19,19 @@ import {
 	openArchive,
 	parseArchivePathCandidates,
 } from "./archive-reader";
+import { confinedGrep, confinedWalkAvailable } from "./confine-walk";
 import { wrapUntrustedContent } from "./fetch";
 import { createFileRecorder, formatResultPath } from "./file-recorder";
 import { formatGroupedFiles } from "./grouped-file-output";
 import { renderGroupedFileTree } from "./grouped-file-tree";
 import { formatMatchLine } from "./match-line-format";
 import { formatFullOutputReference, type OutputMeta } from "./output-meta";
-import { assertRealpathInsideActiveWorkspace, resolveReadPath, resolveToolSearchScope } from "./path-utils";
+import {
+	assertRealpathInsideActiveWorkspace,
+	getActiveWorkspaceConfinement,
+	resolveReadPath,
+	resolveToolSearchScope,
+} from "./path-utils";
 import {
 	createCachedComponent,
 	formatCodeFrameLine,
@@ -379,7 +385,11 @@ export class SearchTool implements AgentTool<typeof searchSchema, SearchToolDeta
 				const immutableDisplayMode = resolveFileDisplayMode(this.session, { immutable: true });
 
 				const { GrepOutputMode, grep: nativeGrep } = await searchNatives();
-				const grep = this.options.grep ?? nativeGrep;
+				// A confined walk runs in a worker sandboxed to the root, so a target swapped
+				// for an outside symlink after the check above cannot be followed.
+				const confinedRoot = getActiveWorkspaceConfinement()?.root;
+				const grep =
+					this.options.grep ?? (confinedRoot && confinedWalkAvailable() ? confinedGrep(confinedRoot) : nativeGrep);
 				const effectiveOutputMode = GrepOutputMode.Content;
 				// Multi-scope = more than one file may match. We fetch up to
 				// INTERNAL_TOTAL_CAP matches from native grep, then in JS group by

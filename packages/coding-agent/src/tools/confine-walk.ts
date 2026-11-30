@@ -1,0 +1,113 @@
+import * as path from "node:path";
+import type { GlobMatch, GlobOptions, GlobResult, GrepResult, grep } from "@gajae-code/natives";
+import { isCompiledBinary } from "@gajae-code/utils/env";
+import { projectSafeSpawnEnv } from "@gajae-code/utils/shell-config";
+import { sandboxExecAvailable } from "./confine-sandbox";
+import { CONFINE_WALK_WORKER_ARG, type ConfineWalkRequest, type ConfineWalkResponse } from "./confine-walk-protocol";
+
+const STDERR_LIMIT = 8 * 1024;
+
+function workerArgv(): string[] {
+	return isCompiledBinary()
+		? [process.execPath, CONFINE_WALK_WORKER_ARG]
+		: [process.execPath, path.join(import.meta.dir, "confine-walk-worker-entry.ts")];
+}
+
+function abortError(signal: AbortSignal): Error {
+	const reason = signal.reason;
+	if (reason instanceof Error) return reason;
+	const error = new Error("The operation was aborted");
+	error.name = "AbortError";
+	return error;
+}
+
+/**
+ * Whether `search`/`find` of a confined session walk in the sandboxed worker. Only macOS
+ * has the process sandbox; elsewhere a confined session has no shell that could race the
+ * walk, and the walk runs in process after the path check.
+ */
+export function confinedWalkAvailable(): boolean {
+	return sandboxExecAvailable();
+}
+
+async function runWalk(
+	request: ConfineWalkRequest,
+	signal: AbortSignal | undefined,
+	onMatch?: (match: GlobMatch) => void,
+): Promise<GrepResult | GlobResult> {
+	if (signal?.aborted) throw abortError(signal);
+	const proc = Bun.spawn(workerArgv(), {
+		stdin: new Blob([JSON.stringify(request)]),
+		stdout: "pipe",
+		stderr: "pipe",
+		env: projectSafeSpawnEnv(),
+	});
+	const kill = () => proc.kill("SIGKILL");
+	signal?.addEventListener("abort", kill, { once: true });
+	let stderr = "";
+	const stderrDone = (async () => {
+		for await (const chunk of proc.stderr) {
+			stderr = `${stderr}${new TextDecoder().decode(chunk)}`.slice(-STDERR_LIMIT);
+		}
+	})();
+	try {
+		let outcome: ConfineWalkResponse | undefined;
+		let pending = "";
+		const decoder = new TextDecoder();
+		const handle = (line: string) => {
+			if (!line) return;
+			const response = JSON.parse(line) as ConfineWalkResponse;
+			if (response.type === "match") onMatch?.(response.match);
+			else outcome = response;
+		};
+		for await (const chunk of proc.stdout) {
+			pending += decoder.decode(chunk, { stream: true });
+			let newline = pending.indexOf("\n");
+			while (newline >= 0) {
+				handle(pending.slice(0, newline));
+				pending = pending.slice(newline + 1);
+				newline = pending.indexOf("\n");
+			}
+		}
+		handle(pending + decoder.decode());
+		await Promise.all([proc.exited, stderrDone]);
+		if (signal?.aborted) throw abortError(signal);
+		if (outcome?.type === "result") return outcome.result;
+		if (outcome?.type === "error") throw new Error(outcome.message);
+		const diagnostic = stderr.trim();
+		throw new Error(
+			`Confined walk worker exited with code ${proc.exitCode ?? "unknown"}${diagnostic ? `: ${diagnostic}` : ""}`,
+		);
+	} finally {
+		signal?.removeEventListener("abort", kill);
+	}
+}
+
+/**
+ * Native `grep` run in a worker process sandboxed to `root`: the kernel refuses every
+ * open outside it, so a path swapped for an outside symlink after the tool's check
+ * yields nothing instead of its target's content.
+ */
+export function confinedGrep(root: string): typeof grep {
+	return async (options, onMatch) => {
+		const { signal, ...rest } = options;
+		const result = (await runWalk(
+			{ op: "grep", root, options: rest },
+			signal as AbortSignal | undefined,
+		)) as GrepResult;
+		for (const match of result.matches) onMatch?.(null, match);
+		return result;
+	};
+}
+
+/** Native `glob` in the same sandboxed worker; matches stream to `onMatch` as they arrive. */
+export async function confinedGlob(
+	root: string,
+	options: GlobOptions,
+	onMatch?: (error: Error | null, match: GlobMatch) => void,
+): Promise<GlobResult> {
+	const { signal, ...rest } = options;
+	return (await runWalk({ op: "glob", root, options: rest }, signal as AbortSignal | undefined, match =>
+		onMatch?.(null, match),
+	)) as GlobResult;
+}
