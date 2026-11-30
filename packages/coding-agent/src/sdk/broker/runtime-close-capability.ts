@@ -8,13 +8,14 @@ import { randomBytes } from "node:crypto";
  * and the Broker closes it by closing the process. A process that serves several
  * sessions to an in-process owner (an application embedding the SDK, such as the
  * desktop app) must never be signalled for one of them: its owner answers the
- * close itself and lets go of that session only. Such a process opts in
- * (`enableOwnerRoutedSessionClose`), then publishes this marker in its own
- * `host_registered` index rows, and its endpoint gate accepts it. Like the abort
- * marker, it never leaves the index or the runtime.
+ * close itself and lets go of that session only. Each session whose owner does so
+ * is registered here (`registerOwnerRoutedSession`); only those sessions' own
+ * `host_registered` index rows publish the marker, and the endpoint gate accepts
+ * it. Like the abort marker, it never leaves the index or the runtime.
  */
 let mintedCapability: string | undefined;
-let ownerRouted = false;
+/** The sessions whose owner answers a Broker close in place, by their current session id. */
+const ownerRoutedSessions = new Set<() => string>();
 
 /** True when this process is a Broker-launched lifecycle host. */
 function hasLifecycleRequest(): boolean {
@@ -23,21 +24,33 @@ function hasLifecycleRequest(): boolean {
 }
 
 /**
- * Called by an owner that answers a Broker close of its sessions in place. A
- * lifecycle host never opts in: the Broker closes it by its lifecycle request.
+ * Registers a session whose owner answers a Broker close of it in place; `sessionId` reads the
+ * session's current id (it follows a switch). Returns the unregistration. A lifecycle host never
+ * registers: the Broker closes it by its lifecycle request.
  */
-export function enableOwnerRoutedSessionClose(): void {
-	if (!hasLifecycleRequest()) ownerRouted = true;
+export function registerOwnerRoutedSession(sessionId: () => string): () => void {
+	if (hasLifecycleRequest()) return () => {};
+	ownerRoutedSessions.add(sessionId);
+	return () => {
+		ownerRoutedSessions.delete(sessionId);
+	};
 }
 
-/** The marker this process publishes in its own endpoint registrations, minted on first use. */
-export function publishableRuntimeCloseCapability(): string | undefined {
-	if (!ownerRouted || hasLifecycleRequest()) return undefined;
+/** Whether the session with this id answers a Broker close in place (its owner registered it). */
+export function isOwnerRoutedSession(sessionId: string): boolean {
+	if (hasLifecycleRequest()) return false;
+	for (const current of ownerRoutedSessions) if (current() === sessionId) return true;
+	return false;
+}
+
+/** The marker a registered session publishes in its own endpoint registration, minted on first use. */
+export function publishableRuntimeCloseCapability(sessionId: string): string | undefined {
+	if (!isOwnerRoutedSession(sessionId)) return undefined;
 	mintedCapability ??= randomBytes(32).toString("base64url");
 	return mintedCapability;
 }
 
 /** The marker this process has already published, if any; the close gate accepts only that. */
 export function publishedRuntimeCloseCapability(): string | undefined {
-	return ownerRouted && !hasLifecycleRequest() ? mintedCapability : undefined;
+	return hasLifecycleRequest() ? undefined : mintedCapability;
 }

@@ -2058,8 +2058,12 @@ export class SessionIndex {
 					const abortCapability = publishableRuntimeAbortCapability();
 					if (abortCapability !== undefined) unsigned.abortCapability = abortCapability;
 				}
-				// The same registration publishes the close marker when this process's owner
-				// answers a Broker close of its sessions in place (an application embedding).
+				// The same registration publishes the close marker when this session's owner
+				// answers a Broker close of it in place (an application embedding). Such a row
+				// carries no process incarnation (its own liveness reads `hostIncarnation`): no
+				// broker, of any version, can then verify the process to signal it, so a broker
+				// that predates the marker refuses the close instead of ending every session
+				// the process serves.
 				if (
 					unsigned.type === "host_registered" &&
 					unsigned.pid === process.pid &&
@@ -2067,8 +2071,11 @@ export class SessionIndex {
 					unsigned.lifecycleRequestId === undefined &&
 					unsigned.closeCapability === undefined
 				) {
-					const closeCapability = publishableRuntimeCloseCapability();
-					if (closeCapability !== undefined) unsigned.closeCapability = closeCapability;
+					const closeCapability = publishableRuntimeCloseCapability(unsigned.sessionId);
+					if (closeCapability !== undefined) {
+						unsigned.closeCapability = closeCapability;
+						delete unsigned.processIncarnation;
+					}
 				}
 				const event: SessionIndexEvent = { ...unsigned, checksum: sessionIndexChecksum(unsigned) };
 				const serialized = JSON.stringify(event);
