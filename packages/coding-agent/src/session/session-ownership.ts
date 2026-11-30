@@ -5,8 +5,9 @@
  * (the native `FileLock`), so it ends when its holder exits, however it exits. A holder record
  * beside it names the holder for warnings; the lock is the truth and the record only a label.
  *
- * Dormant: no caller outside this module and its tests yet. The claim set, the mode setting and
- * the factory wiring arrive in later steps of the single-owner programme.
+ * The session factories claim through the claim set (`internal/session-claim-set.ts`). A held
+ * session is logged and counted; only under mode `enforce` does a factory refuse it, with
+ * {@link SessionHeldError} (`claimRefusal`).
  */
 import { createHash, randomUUID } from "node:crypto";
 import * as fs from "node:fs";
@@ -22,9 +23,24 @@ import {
 	probeFileLock,
 	tryAcquireFileLock,
 } from "@gajae-code/natives";
-import { getTrustedHomeDir, isEnoent, logger } from "@gajae-code/utils";
+import { recordSessionOwnershipCounts } from "@gajae-code/stats/session-ownership";
+import { getStatsDbPath, getTrustedHomeDir, isEnoent, logger } from "@gajae-code/utils";
 import { VERSION } from "@gajae-code/utils/cli-metadata";
 import { observeProcess, processIncarnation } from "../sdk/broker/process-incarnation";
+import {
+	isSessionOwnerSurface as isSurface,
+	SAFE_SESSION_HOST as SAFE_HOST,
+	SAFE_SESSION_ID as SAFE_ID,
+	type SessionOwnerBaseSurface,
+	type SessionOwnerHolder,
+	type SessionOwnerSurface,
+} from "./session-owner-holder";
+import {
+	classifySessionOwnerEntry,
+	SESSION_OWNER_RECORD_SUFFIX,
+	SESSION_OWNER_SIDECAR_SUFFIX,
+	SESSION_OWNERS_RELATIVE_DIR,
+} from "./session-owners-layout";
 import { type SessionOwnershipTestHookSlot, sessionOwnershipTestHookSlot } from "./session-ownership-mode";
 import {
 	assertAppendLockHomeNotSharedWritable,
@@ -35,33 +51,33 @@ import {
 	type RuntimeLockDirectory,
 } from "./session-storage";
 
-const SIDECAR_SUFFIX = ".session-owner";
-const RECORD_SUFFIX = ".owner.json";
+export {
+	SESSION_OWNER_SURFACES,
+	SessionHeldError,
+	type SessionOwnerBaseSurface,
+	type SessionOwnerHolder,
+	type SessionOwnerHolderSummary,
+	type SessionOwnerSurface,
+	sessionHeldForkCommand,
+	sessionHeldForkedNotice,
+	sessionHeldWarning,
+	sessionOwnerHolderMarker,
+	sessionOwnerHolderPhrase,
+	sessionOwnerHolderSummary,
+} from "./session-owner-holder";
+
+const SIDECAR_SUFFIX = SESSION_OWNER_SIDECAR_SUFFIX;
+const RECORD_SUFFIX = SESSION_OWNER_RECORD_SUFFIX;
 const RECORD_VERSION = 1;
 const RECORD_MAX_BYTES = 4096;
 /** Every native call answers within this budget, or reports `timed_out`. */
 const NATIVE_BUDGET_MS = 2_000;
 const PROBE_CONCURRENCY = 16;
-const SAFE_ID = /^[A-Za-z0-9_-]{1,128}$/;
 /** Keys must not differ only in case: macOS volumes are case-insensitive by default. */
 const PLAIN_KEY = /^[a-z0-9_-]{1,128}$/;
-const SAFE_HOST = /^[A-Za-z0-9][A-Za-z0-9.-]{0,252}$/;
 const SAFE_VERSION = /^[0-9A-Za-z.+-]{1,64}$/;
-
-export const SESSION_OWNER_SURFACES = ["app", "terminal", "print", "sdk-host", "acp-host", "sdk"] as const;
-export type SessionOwnerBaseSurface = (typeof SESSION_OWNER_SURFACES)[number];
-/** Where the holder runs; a subagent child carries its parent's surface plus ` (subagent)`. */
-export type SessionOwnerSurface = SessionOwnerBaseSurface | `${SessionOwnerBaseSurface} (subagent)`;
-
-/** A verified holder: its lock is held, and (on this host) its pid and incarnation match its record. */
-export interface SessionOwnerHolder {
-	readonly surface: SessionOwnerSurface;
-	readonly pid: number;
-	/** Present only when the holder runs on another host, whose pid cannot be checked here. */
-	readonly host?: string;
-	readonly gjcVersion?: string;
-	readonly claimedAt?: string;
-}
+/** A UTC instant as `Date#toISOString` writes it; anything else in a record is not shown. */
+const ISO_INSTANT = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?Z$/;
 
 export type SessionOwnerUnknownReason = "unavailable" | "timed_out" | "failed";
 
@@ -140,6 +156,24 @@ function directoryFailure(error: unknown): SessionOwnershipError {
 }
 
 // =============================================================================
+// Process surface
+// =============================================================================
+
+let processSurface: SessionOwnerBaseSurface = "sdk";
+
+/**
+ * The surface this process claims sessions as when a factory is not told one (design §1): the CLI
+ * sets it once at startup (`terminal`, `print`, `sdk-host`); an embedding keeps `sdk`.
+ */
+export function setSessionOwnerSurface(surface: SessionOwnerBaseSurface): void {
+	processSurface = surface;
+}
+
+export function sessionOwnerSurface(): SessionOwnerBaseSurface {
+	return processSurface;
+}
+
+// =============================================================================
 // Key and directory
 // =============================================================================
 
@@ -160,14 +194,14 @@ function trustedHome(): string {
 }
 
 export function sessionOwnersDirectory(): string {
-	return path.join(trustedHome(), ".gjc", "runtime", "session-owners");
+	return path.join(trustedHome(), SESSION_OWNERS_RELATIVE_DIR);
 }
 
 /** The append lock's checks without creating anything; `undefined` when no claim was ever made here. */
 function inspectOwnersDirectory(): string | undefined {
 	const home = trustedHome();
 	assertAppendLockHomeNotSharedWritable(home);
-	const owners = path.join(home, ".gjc", "runtime", "session-owners");
+	const owners = path.join(home, SESSION_OWNERS_RELATIVE_DIR);
 	assertNoReparsePath(owners);
 	try {
 		if (!fs.lstatSync(owners).isDirectory()) throw new Error("session_owners_not_directory");
@@ -200,12 +234,6 @@ interface OwnerRecord {
 	readonly host: string;
 	readonly gjcVersion: string;
 	readonly claimedAt: string;
-}
-
-function isSurface(value: unknown): value is SessionOwnerSurface {
-	if (typeof value !== "string") return false;
-	const base = value.endsWith(" (subagent)") ? value.slice(0, -" (subagent)".length) : value;
-	return (SESSION_OWNER_SURFACES as readonly string[]).includes(base);
 }
 
 function parseRecord(text: string): OwnerRecord | undefined {
@@ -279,11 +307,18 @@ function writeRecord(recordPath: string, record: OwnerRecord): void {
 	}
 }
 
+/** A record's `claimedAt`, re-serialised, or `undefined` when it is not a plain UTC instant. */
+function safeInstant(value: string): string | undefined {
+	if (!ISO_INSTANT.test(value)) return undefined;
+	const ms = Date.parse(value);
+	return Number.isFinite(ms) ? new Date(ms).toISOString() : undefined;
+}
+
 /** The holder a record names, if it checks out; otherwise `undefined` ("another gjc process"). */
 function verifiedHolder(record: OwnerRecord | undefined, sessionId: string): SessionOwnerHolder | undefined {
 	if (!record || record.sessionId !== sessionId) return undefined;
 	const gjcVersion = SAFE_VERSION.test(record.gjcVersion) ? record.gjcVersion : undefined;
-	const base = { surface: record.surface, pid: record.pid, gjcVersion, claimedAt: record.claimedAt };
+	const base = { surface: record.surface, pid: record.pid, gjcVersion, claimedAt: safeInstant(record.claimedAt) };
 	// A live pid with a matching start incarnation is this host's process even if the host name
 	// changed since the record was written (macOS renames hosts with the network).
 	if (observeProcess(record.pid, record.processIncarnation ?? undefined) === "alive") return base;
@@ -303,6 +338,11 @@ interface RegistryEntry {
 	readonly recordPath: string;
 	readonly lock: FileLock;
 	holders: number;
+	/**
+	 * Admission claims among the holders: an open's or a switch's cover, kept only until the opener's
+	 * own claim lands ({@link releaseSessionAdmissions}). Absent in a registry an older copy created.
+	 */
+	admissions?: Set<Claim>;
 }
 
 interface SessionOwnerRegistry {
@@ -310,8 +350,17 @@ interface SessionOwnerRegistry {
 	readonly entries: Map<string, RegistryEntry>;
 	/** Acquires in flight, so a second claim in this process waits instead of contending. */
 	readonly pending: Map<string, Promise<void>>;
-	/** Set once a lock call reports `unavailable`: claims are off for this process. */
+	/**
+	 * Set once a lock call reports `unavailable` (no usable lock on this platform): claims are off for
+	 * this process. A timeout never sets it (design §2.7): it skips that one call.
+	 */
 	unavailable: string | undefined;
+	/** Why the latch above was set; an older copy of this module may still latch `timed_out` here. */
+	latchReason?: "unavailable" | "timed_out";
+	/** In-process event counts (design §2.9); added after v1 shipped, so a v1 registry may lack it. */
+	counters?: Map<SessionOwnershipCounter, number>;
+	/** Counts already written to the stats database, and whether the exit write is armed. */
+	persisted?: { readonly counts: Map<SessionOwnershipCounter, number>; armed: boolean };
 }
 
 /** Versioned, so two copies of this module in one realm share one registry (design §2.5). */
@@ -328,16 +377,103 @@ function registry(): SessionOwnerRegistry {
 }
 
 /**
- * Test-only: forget the `unavailable` latch and drop any claim a test leaked, unlocking it, then
+ * Test-only: forget the `unavailable` latch and the counters, and drop any claim a test leaked, unlocking it, then
  * throw if one was leaked. The registry is clean either way, so one leak fails one test only.
  */
 export function resetSessionOwnershipForTests(): void {
 	const current = registry();
 	current.unavailable = undefined;
+	current.latchReason = undefined;
+	current.counters?.clear();
+	current.persisted?.counts.clear();
 	const leaked = [...current.entries.values()];
 	current.entries.clear();
 	for (const entry of leaked) entry.lock.release();
 	if (leaked.length > 0) throw new Error(`${leaked.length} session claim(s) were never released`);
+}
+
+/**
+ * Events counted for the observe phase (design §2.9). Lock-level: `claim_taken` and
+ * `claim_released` count locks, not shared references, so a clean process ends with
+ * taken - released - held_at_exit = 0.
+ */
+export const SESSION_OWNERSHIP_COUNTERS = [
+	"claim_taken",
+	"claim_released",
+	/** A claim refused because another process holds the session. */
+	"claim_conflict",
+	/** A claim skipped by the narrow fail-open policy (design §2.7). */
+	"fail_open",
+	/** A claim that would refuse the session in enforce (an owners-directory failure), only logged before then. */
+	"claim_failed",
+	/** Locks this process still held when it exited: a missed release. */
+	"held_at_exit",
+	"release_after_deferred_timeout",
+	"session_write_without_claim",
+	/** Claims still in the claim set of a manager that was garbage-collected: a missed release. */
+	"claims_abandoned",
+	/** A manager's session id changed outside any transition, so no settle followed it. */
+	"bind_outside_transition",
+	/** A claim for a non-current id was added outside any transition: an unrelated settle could drop it. */
+	"target_staged_outside_transition",
+] as const;
+export type SessionOwnershipCounter = (typeof SESSION_OWNERSHIP_COUNTERS)[number];
+
+/**
+ * Count an event. The first count of a process arms one write of its counts to the local stats
+ * database at exit, so a process that never counts (mode `off`) writes nothing.
+ */
+export function countSessionOwnershipEvent(name: SessionOwnershipCounter, by = 1): void {
+	const current = registry();
+	current.counters ??= new Map();
+	current.counters.set(name, (current.counters.get(name) ?? 0) + by);
+	current.persisted ??= { counts: new Map(), armed: false };
+	if (current.persisted.armed) return;
+	current.persisted.armed = true;
+	process.once("exit", () => persistSessionOwnershipCounters({ atExit: true }));
+}
+
+/** A snapshot of this process's counts; a name never counted reads 0. */
+export function sessionOwnershipCounters(): Readonly<Record<SessionOwnershipCounter, number>> {
+	const counters = registry().counters;
+	const snapshot = {} as Record<SessionOwnershipCounter, number>;
+	for (const name of SESSION_OWNERSHIP_COUNTERS) snapshot[name] = counters?.get(name) ?? 0;
+	return snapshot;
+}
+
+/** Where counts go: the stats database, or under a test home only the path a test names. */
+function countersDbPath(): string | undefined {
+	if (SessionOwnershipTestHooks.homeOverride !== undefined) return SessionOwnershipTestHooks.statsDbPath;
+	return getStatsDbPath();
+}
+
+/**
+ * Write the counts not yet written to the local stats database (design §2.9). Synchronous, as it
+ * runs from the `exit` handler, which also counts the locks still held as `held_at_exit`; it runs
+ * after the shutdown cleanup that releases them. Any failure drops the counts: they are local
+ * diagnostics, and never leave the machine.
+ */
+export function persistSessionOwnershipCounters(options: { readonly atExit?: boolean } = {}): void {
+	const current = registry();
+	if (options.atExit && current.entries.size > 0) countSessionOwnershipEvent("held_at_exit", current.entries.size);
+	const counters = current.counters;
+	if (!counters) return;
+	current.persisted ??= { counts: new Map(), armed: false };
+	const persisted = current.persisted.counts;
+	const delta: Partial<Record<SessionOwnershipCounter, number>> = {};
+	for (const [name, count] of counters) {
+		const unwritten = count - (persisted.get(name) ?? 0);
+		if (unwritten > 0) delta[name] = unwritten;
+	}
+	if (Object.keys(delta).length === 0) return;
+	try {
+		const dbPath = countersDbPath();
+		if (dbPath === undefined) return;
+		recordSessionOwnershipCounts(dbPath, delta, { timestamp: Date.now(), gjcVersion: VERSION });
+		for (const [name, count] of counters) persisted.set(name, count);
+	} catch (error) {
+		logger.debug("Session ownership counters were not recorded", { error: String(error) });
+	}
 }
 
 function markUnavailable(code: string | undefined): string {
@@ -345,9 +481,15 @@ function markUnavailable(code: string | undefined): string {
 	const latched = code ?? "unavailable";
 	if (current.unavailable === undefined) {
 		current.unavailable = latched;
+		current.latchReason = "unavailable";
 		logger.warn("Session ownership is unavailable; claims are off for this process", { code: latched });
 	}
 	return current.unavailable;
+}
+
+/** The fail-open a latched process returns for every later claim (`timed_out` only from an older copy). */
+function latchedFailOpen(current: SessionOwnerRegistry): SessionOwnerClaimResult {
+	return failOpen(current.latchReason ?? "unavailable", current.unavailable);
 }
 
 class Claim implements SessionOwnerClaim {
@@ -356,10 +498,20 @@ class Claim implements SessionOwnerClaim {
 	readonly shared: boolean;
 	#released = false;
 
-	constructor(sidecar: string, entry: RegistryEntry, shared: boolean) {
+	constructor(sidecar: string, entry: RegistryEntry, shared: boolean, admission: boolean) {
 		this.#sidecar = sidecar;
 		this.#entry = entry;
 		this.shared = shared;
+		if (admission) {
+			entry.admissions ??= new Set();
+			entry.admissions.add(this);
+		}
+	}
+
+	/** Release every admission claim of this session except this claim, which keeps the lock. */
+	releaseAdmissions(): void {
+		if (this.#released) return;
+		for (const admission of [...(this.#entry.admissions ?? [])]) if (admission !== this) admission.release();
 	}
 
 	get sessionId(): string {
@@ -378,6 +530,7 @@ class Claim implements SessionOwnerClaim {
 		if (this.#released) return;
 		this.#released = true;
 		const entry = this.#entry;
+		entry.admissions?.delete(this);
 		entry.holders -= 1;
 		if (entry.holders > 0) return;
 		const entries = registry().entries;
@@ -385,6 +538,7 @@ class Claim implements SessionOwnerClaim {
 		if (entries.get(this.#sidecar) !== entry) return;
 		// Synchronous from here to the unlock, so no claim in this process can meet its own lock.
 		entries.delete(this.#sidecar);
+		countSessionOwnershipEvent("claim_released");
 		// Remove the record before the lock, so a successor's record is never removed; leave a
 		// record whose nonce is not ours.
 		if (readRecord(entry.recordPath)?.claimNonce === entry.nonce) {
@@ -398,6 +552,14 @@ class Claim implements SessionOwnerClaim {
 	}
 }
 
+/**
+ * `claim`, an opener's own claim of its session, has landed: release the admission claims that
+ * covered the open. `claim` is held, so the lock never lapses between them (design §2.5).
+ */
+export function releaseSessionAdmissions(claim: SessionOwnerClaim): void {
+	if (claim instanceof Claim) claim.releaseAdmissions();
+}
+
 function selfHolder(entry: RegistryEntry): SessionOwnerHolder {
 	return { surface: entry.surface, pid: process.pid, gjcVersion: VERSION, claimedAt: entry.claimedAt };
 }
@@ -406,19 +568,40 @@ function selfHolder(entry: RegistryEntry): SessionOwnerHolder {
 // Claim and probe
 // =============================================================================
 
+function failOpen(
+	reason: "unavailable" | "timed_out",
+	code: string | undefined,
+	counted = true,
+): SessionOwnerClaimResult {
+	if (counted) countSessionOwnershipEvent("fail_open");
+	return { status: "skipped", reason, code };
+}
+
 /**
  * Claim `sessionId` for this process. A session this process already holds is shared (design D10).
  * Throws `SessionOwnershipError` when the owners directory or the lock fails in a way that must
  * refuse the session; only `unavailable` and `timed_out` fail open (design §2.7).
+ *
+ * `repeat` names the outcome the caller's previous attempt of this id had (a turn-start
+ * re-attempt): the same outcome again is neither counted nor logged again, so the counters count
+ * episodes, not turns.
+ *
+ * `admission` marks a cover an open or a switch takes before it reads the session: the opener's own
+ * claim releases it when it lands ({@link releaseSessionAdmissions}), so it is never a second holder
+ * once the session is open.
  */
 export async function claimSessionOwner(
 	sessionId: string,
-	request: { readonly surface: SessionOwnerSurface },
+	request: {
+		readonly surface: SessionOwnerSurface;
+		readonly repeat?: "held" | "timed_out";
+		readonly admission?: boolean;
+	},
 ): Promise<SessionOwnerClaimResult> {
+	const admission = request.admission === true;
 	const key = sessionOwnerKey(sessionId);
 	const current = registry();
-	if (current.unavailable !== undefined)
-		return { status: "skipped", reason: "unavailable", code: current.unavailable };
+	if (current.unavailable !== undefined) return latchedFailOpen(current);
 	let directory: RuntimeLockDirectory;
 	try {
 		directory = prepareRuntimeLockDirectory("session-owners", trustedHome());
@@ -431,15 +614,14 @@ export async function claimSessionOwner(
 		const held = current.entries.get(sidecar);
 		if (held) {
 			held.holders += 1;
-			return { status: "claimed", claim: new Claim(sidecar, held, true) };
+			return { status: "claimed", claim: new Claim(sidecar, held, true, admission) };
 		}
 		const pending = current.pending.get(sidecar);
 		if (!pending) break;
 		await pending;
 	}
 	// The acquire waited on may have found the platform unavailable.
-	if (current.unavailable !== undefined)
-		return { status: "skipped", reason: "unavailable", code: current.unavailable };
+	if (current.unavailable !== undefined) return latchedFailOpen(current);
 	const { promise, resolve } = Promise.withResolvers<void>();
 	current.pending.set(sidecar, promise);
 	try {
@@ -490,19 +672,24 @@ export async function claimSessionOwner(
 					}
 				}
 				current.entries.set(sidecar, entry);
-				return { status: "claimed", claim: new Claim(sidecar, entry, false) };
+				countSessionOwnershipEvent("claim_taken");
+				return { status: "claimed", claim: new Claim(sidecar, entry, false, admission) };
 			}
 			case FileLockAcquireStatus.Held:
+				if (request.repeat !== "held") countSessionOwnershipEvent("claim_conflict");
 				return {
 					status: "held",
 					holder: verifiedHolder(readRecord(path.join(owners, `${key}${RECORD_SUFFIX}`)), sessionId),
 				};
 			case FileLockAcquireStatus.Unavailable:
-				return { status: "skipped", reason: "unavailable", code: markUnavailable(result.code) };
+				return failOpen("unavailable", markUnavailable(result.code));
 			case FileLockAcquireStatus.TimedOut:
-				// A stall is not a platform property: skip this claim only, and try again next time.
-				logger.warn("Session ownership claim timed out; this claim is skipped", { code: result.code });
-				return { status: "skipped", reason: "timed_out", code: result.code };
+				// A stall skips this call only (design §2.7): latching it would leave a long-lived writer
+				// unclaimed, and so invisible to other processes, for the rest of its life. Turn start
+				// re-attempts the current session, with backoff (`SessionClaimSet.reclaimCurrent`).
+				if (request.repeat !== "timed_out")
+					logger.warn("Session ownership claim timed out; this claim was skipped", { code: result.code });
+				return failOpen("timed_out", result.code ?? "timed_out", request.repeat !== "timed_out");
 			default:
 				throw new SessionOwnershipError(result.code ?? "lock_failed");
 		}
@@ -575,52 +762,116 @@ export async function probeSessionOwner(sessionId: string): Promise<SessionOwner
 }
 
 // =============================================================================
-// Refusal
+// Inventory (read-only; design §2.9)
 // =============================================================================
 
-const SURFACE_NOUNS: Record<SessionOwnerBaseSurface, string> = {
-	app: "the Gajae Code app",
-	terminal: "another terminal",
-	print: "a gjc -p run",
-	"sdk-host": "an SDK session host",
-	"acp-host": "an ACP session host",
-	sdk: "an application using the gjc SDK",
-};
-
 /**
- * How a holder is named to a person (design §3.4). The holder is checked again here, because a
- * caller may build one: anything malformed reads as "another gjc process", never as raw text.
+ * What the record beside a held sidecar says: `verified` (its holder checks out), `holder_gone` (a
+ * process on this host that no longer exists, impossible under a kernel lock and so a bug signal),
+ * `unverified` (alive but unprovable), `absent`, or `invalid` (unreadable, or naming another key).
  */
-export function sessionOwnerHolderPhrase(holder: SessionOwnerHolder | undefined): string {
-	if (!holder || !Number.isSafeInteger(holder.pid) || holder.pid <= 0 || !isSurface(holder.surface))
-		return "another gjc process";
-	if (holder.host !== undefined)
-		return SAFE_HOST.test(holder.host)
-			? `a gjc process on ${holder.host} (pid ${holder.pid})`
-			: "another gjc process";
-	const subagent = holder.surface.endsWith(" (subagent)");
-	const base = (subagent ? holder.surface.slice(0, -" (subagent)".length) : holder.surface) as SessionOwnerBaseSurface;
-	const noun = SURFACE_NOUNS[base];
-	return subagent ? `a subagent of ${noun} (pid ${holder.pid})` : `${noun} (pid ${holder.pid})`;
+export type SessionOwnerRecordState = "verified" | "holder_gone" | "unverified" | "absent" | "invalid";
+
+/** A held (or unprobeable) sidecar. Every field is checked: records are untrusted input. */
+export interface SessionOwnerSidecar {
+	readonly key: string;
+	readonly state: "held" | "unknown";
+	/** This process holds it. */
+	readonly self: boolean;
+	readonly record: SessionOwnerRecordState;
+	/** The id the record names, only when it maps to this key and is a safe id. */
+	readonly sessionId?: string;
+	readonly holder?: SessionOwnerHolder;
+	/** The pid of a `holder_gone` record. */
+	readonly gonePid?: number;
+}
+
+export interface SessionOwnersInventory {
+	readonly directory: "missing" | "present";
+	readonly sidecars: number;
+	readonly records: number;
+	/** Entries that are neither a sidecar nor a record with a well-formed key. */
+	readonly unrecognized: number;
+	/** Allocated size of the directory and its entries (apparent size where blocks are not reported). */
+	readonly diskBytes: number;
+	readonly held: readonly SessionOwnerSidecar[];
+}
+
+function describeRecord(
+	record: OwnerRecord | undefined,
+	key: string,
+): Omit<SessionOwnerSidecar, "key" | "state" | "self"> {
+	if (!record) return { record: "absent" };
+	if (record.sessionId.length === 0 || sessionOwnerKey(record.sessionId) !== key) return { record: "invalid" };
+	const sessionId = SAFE_ID.test(record.sessionId) ? record.sessionId : undefined;
+	const holder = verifiedHolder(record, record.sessionId);
+	if (holder) return { record: "verified", sessionId, holder };
+	const gone =
+		record.host === os.hostname() && observeProcess(record.pid, record.processIncarnation ?? undefined) === "exited";
+	return gone ? { record: "holder_gone", sessionId, gonePid: record.pid } : { record: "unverified", sessionId };
 }
 
 /**
- * A session another live process holds for writing. `message` is the stable machine code; the
- * fixed, path-free `operatorMessage` is what a person sees.
+ * Every held sidecar under the owners directory, with its checked holder, plus the directory's
+ * counts. Read-only: it probes and reads, never claims, writes, unlinks or creates the directory.
+ * `keys` limits the probes (and the counts) to those sidecars, for a second look at suspects; this
+ * process's own claims, read from the registry, are always included.
+ * Throws `SessionOwnershipError` when the directory fails the append lock's safety checks.
  */
-export class SessionHeldError extends Error {
-	readonly code = "session_held";
-	readonly sessionId: string;
-	readonly holder: SessionOwnerHolder | undefined;
-	readonly operatorMessage: string;
-
-	constructor(sessionId: string, holder?: SessionOwnerHolder) {
-		super("session_held");
-		this.name = "SessionHeldError";
-		this.sessionId = sessionId;
-		this.holder = holder;
-		// Only a safe id is quoted, shortened as the CLI shows it; any other id may hold any text.
-		const subject = SAFE_ID.test(sessionId) ? `Session ${sessionId.slice(0, 8)}` : "This session";
-		this.operatorMessage = `${subject} is open for writing in ${sessionOwnerHolderPhrase(holder)}. Only one process can write a session at a time. Close it there, or fork it to continue in a copy.`;
+export async function inspectSessionOwners(
+	options: { readonly keys?: readonly string[] } = {},
+): Promise<SessionOwnersInventory> {
+	const current = registry();
+	let owners: string | undefined;
+	try {
+		owners = inspectOwnersDirectory();
+	} catch (error) {
+		throw directoryFailure(error);
 	}
+	const self = new Map<string, RegistryEntry>();
+	for (const [sidecar, entry] of current.entries) self.set(path.basename(sidecar, SIDECAR_SUFFIX), entry);
+	const held: SessionOwnerSidecar[] = [...self].map(([key, entry]) => ({
+		key,
+		state: "held",
+		self: true,
+		record: "verified",
+		sessionId: SAFE_ID.test(entry.sessionId) ? entry.sessionId : undefined,
+		holder: selfHolder(entry),
+	}));
+	const counts = { sidecars: 0, records: 0, unrecognized: 0, diskBytes: 0 };
+	if (!owners) return { directory: "missing", ...counts, held };
+	const keys: string[] = [];
+	const names = options.keys ? options.keys.map(key => `${key}${SIDECAR_SUFFIX}`) : [".", ...fs.readdirSync(owners)];
+	for (const name of names) {
+		let isFile = false;
+		try {
+			const stat = fs.lstatSync(path.join(owners, name));
+			counts.diskBytes += stat.blocks ? stat.blocks * 512 : stat.size;
+			isFile = stat.isFile();
+		} catch {}
+		if (name === ".") continue;
+		const entry = classifySessionOwnerEntry(name, isFile);
+		if (entry.kind === "sidecar") {
+			counts.sidecars += 1;
+			if (!self.has(entry.key)) keys.push(entry.key);
+		} else if (entry.kind === "record") counts.records += 1;
+		else counts.unrecognized += 1;
+	}
+	const directory = owners;
+	const inspectOne = async (key: string): Promise<SessionOwnerSidecar | undefined> => {
+		let state: SessionOwnerSidecar["state"] = "unknown";
+		if (current.unavailable === undefined) {
+			const probe = await backend().probe(path.join(directory, `${key}${SIDECAR_SUFFIX}`), NATIVE_BUDGET_MS);
+			if (probe.state === FileLockProbeState.Free) return undefined;
+			if (probe.state === FileLockProbeState.Held) state = "held";
+		}
+		const record = readRecord(path.join(directory, `${key}${RECORD_SUFFIX}`));
+		return { key, state, self: false, ...describeRecord(record, key) };
+	};
+	for (let start = 0; start < keys.length; start += PROBE_CONCURRENCY) {
+		const found = await Promise.all(keys.slice(start, start + PROBE_CONCURRENCY).map(inspectOne));
+		for (const sidecar of found) if (sidecar) held.push(sidecar);
+	}
+	held.sort((a, b) => a.key.localeCompare(b.key));
+	return { directory: "present", ...counts, held };
 }

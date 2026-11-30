@@ -22,11 +22,13 @@ import {
 	type Message,
 	type Model,
 	type ProviderSessionState,
+	type ResolvedApiKey,
 	resolveOAuthStorageProvider,
 	type SimpleStreamOptions,
 	streamSimple,
 	type ToolResultMessage,
 } from "@gajae-code/ai/core";
+import { registerFinalizedModelClone } from "@gajae-code/ai/utils/trusted-model-clone";
 import type { Component } from "@gajae-code/tui";
 import {
 	$flag,
@@ -193,9 +195,12 @@ import {
 	type SessionMcpDeclaredServer,
 } from "../session/agent-session";
 import { AuthBrokerClient, AuthStorage, RemoteAuthCredentialStore } from "../session/auth-storage";
+import { sessionClaimSetOf } from "../session/internal/session-claim-set";
 import { type CustomMessage, convertToLlm } from "../session/messages";
 import { primaryControlSurfaceFor } from "../session/primary-control-surface";
 import { createReadonlySessionManager, SessionManager, sessionArtifactCapability } from "../session/session-manager";
+import { type SessionOwnerSurface, sessionOwnerSurface } from "../session/session-ownership";
+import { sessionOwnershipModeFor } from "../session/session-ownership-mode";
 import {
 	parsePersistedCredentialSelector,
 	resolveStartupAuthConfig,
@@ -203,6 +208,7 @@ import {
 	startupAuthConfigError,
 } from "../session/startup-auth-config";
 import {
+	classifyOwnedEnvelope,
 	isOwnedCompletionEnvelopeAllowed,
 	lookupOwnedRegistration,
 	type OwnedCompletionEnvelope,
@@ -272,6 +278,8 @@ type AsyncResultEntry = {
 	durationMs: number | undefined;
 	/** Exact owned-completion origin when the job is registered left-running work of a terminal turn. */
 	ownedCompletion?: OwnedCompletionEnvelope;
+	/** The result carries a fold receipt for the wake turn that completes the folded task. */
+	foldReceipt?: boolean;
 };
 
 type AsyncResultJobDetails = {
@@ -683,6 +691,15 @@ export interface CreateAgentSessionOptions {
 
 	/** Session manager. Default: session stored under the configured agentDir sessions root */
 	sessionManager?: SessionManager;
+
+	/**
+	 * How this process is named to others while it holds the session it creates (design §3.4).
+	 * Default: `sdk`. A supplied `sessionManager` keeps the surface its factory claimed under; pass
+	 * the same `{ surface }` as that factory's ownership argument. When the session is open for
+	 * writing in another process, under `session.ownership.mode: enforce`, the factories and this
+	 * function throw `SessionHeldError`.
+	 */
+	owner?: { readonly surface: SessionOwnerSurface };
 
 	/** Override local:// protocol options for subagent local:// sharing. Default: uses the session's own artifacts dir and session ID. */
 	localProtocolOptions?: LocalProtocolOptions;
@@ -1691,6 +1708,11 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 	// Default factory-created managers remain on the existing fresh bootstrap path.
 	const suppliedSessionManager = options.sessionManager;
 	if (suppliedSessionManager) {
+		// Enforce's refusal comes before the pending rewrite below, the first write to the transcript.
+		// The caller's manager stays the caller's: it holds no claim for a refused session.
+		const suppliedClaims = sessionClaimSetOf(suppliedSessionManager);
+		const refusal = suppliedClaims.claiming ? await suppliedClaims.refusal() : undefined;
+		if (refusal) throw refusal;
 		const writableOpen = await suppliedSessionManager.finalizePendingWritableOpen();
 		switch (writableOpen) {
 			case "published":
@@ -2085,9 +2107,25 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		sessionManager =
 			suppliedSessionManager ??
 			(await logger.time("sessionManager", async () => {
-				return SessionManager.create(cwd, SessionManager.managedDestination(cwd, agentDir));
+				// The mode comes from this session's settings, like createSessionManager's: a broker-launched
+				// host or an embedding may have no global Settings.
+				return SessionManager.create(cwd, SessionManager.managedDestination(cwd, agentDir), undefined, {
+					surface: options.owner?.surface ?? sessionOwnerSurface(),
+					mode: sessionOwnershipModeFor(settings.getGlobal("session.ownership.mode")),
+				});
 			}));
 		liveSessionManager = sessionManager;
+		// The claim gate for the manager created here (a supplied one was checked on entry): `create`
+		// claims its fresh id in the background, and enforce refuses a failed claim now, before any
+		// write. The manager is ours, so it is closed; `create` wrote nothing.
+		const createdClaims = sessionClaimSetOf(sessionManager);
+		if (!suppliedSessionManager && createdClaims.claiming) {
+			const refusal = await createdClaims.refusal();
+			if (refusal) {
+				await sessionManager.close();
+				throw refusal;
+			}
+		}
 		const logicalSessionId = sessionManager.getSessionId();
 		// Fork-context seeds carry conversation content only, never provider identity:
 		// a shared continuity id would make concurrent subagents present the same
@@ -2297,7 +2335,20 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 					});
 					continue;
 				}
-				applyCredentialSelector(credentialSessionId, provider, selector);
+				// A configured pin outlives the account it names: the row may since have
+				// been removed or disabled (for example after a failed OAuth refresh).
+				// Like durable replay above, that must block only this provider, never
+				// abort startup for a session whose model authenticates elsewhere.
+				try {
+					applyCredentialSelector(credentialSessionId, provider, selector);
+				} catch {
+					authStorage.clearSessionCredentialSelector(provider, credentialSessionId);
+					authStorage.markSessionCredentialUnavailable(credentialSessionId, provider, selector);
+					// The selector may carry an email or account id; log the provider only.
+					logger.warn("Configured credential pin is unavailable; re-pin a credential or select AUTO explicitly", {
+						provider: sanitizeProviderForLog(provider),
+					});
+				}
 			}
 		}
 		if (options.credentialSelector?.provider) {
@@ -2829,6 +2880,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 								result: deliveredResult,
 								job,
 								durationMs,
+								...(foldDisposition.kind === "receipt" ? { foldReceipt: true } : {}),
 								...(ownedCompletion
 									? {
 											ownedCompletion: {
@@ -3209,8 +3261,6 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 										"Cannot rescope a session with caller-owned MCP authority; recreate the session at the target cwd.",
 									);
 								}
-								// Refuse before the cwd, capability and plugin rebinding below, not from moveTo.
-								sessionManager.assertLegacyMutationAllowed("move session");
 								return sessionManager.runExclusiveCwdMoveTransition(async () => {
 									if (moveConsumed) {
 										throw new Error(
@@ -3494,6 +3544,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				return promise;
 			},
 			getSessionId: () => sessionManager.getSessionId(),
+			getSessionIdentityGeneration: () => sessionManager.getSessionIdentityGeneration(),
 			// Subagents inherit the parent's manager; its registered endpoint is
 			// authoritative for owned-registration keying and endpoint-first
 			// manager lookup (the child's own id is never registered), so tools
@@ -3547,6 +3598,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			getSdkPermissionMode: () => session?.sdkPermissionMode ?? "allow",
 			getSdkPermissionProvider: () => session?.getSdkPermissionProvider(),
 			getClientBridge: () => session?.clientBridge,
+			isSessionDisposed: () => session?.isDisposed ?? false,
 			getCompactContext: () => session.formatCompactContext(),
 			getTodoPhases: () => session.getTodoPhases(),
 			setTodoPhases: phases => session.setTodoPhases(phases),
@@ -5592,7 +5644,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		}
 
 		const resolvedCredentialScopes = new Map<string, string | undefined>();
-		const resolveAgentApiKey = async (provider: string, signal?: AbortSignal): Promise<string> => {
+		const resolveAgentApiKey = async (provider: string, signal?: AbortSignal): Promise<ResolvedApiKey> => {
 			const liveModel = resolveLiveSessionApiKeyModel(sessionAgent?.state.model, model, provider);
 			const hasExplicitScopePolicy =
 				modelRegistry.authStorage.hasSessionCredentialSelector(provider, credentialSessionId) ||
@@ -5606,7 +5658,9 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				signal,
 			);
 			resolvedCredentialScopes.set(provider, resolution.credentialSessionId);
-			return resolution.apiKey;
+			return resolution.credentialRowId === undefined
+				? { apiKey: resolution.apiKey }
+				: { apiKey: resolution.apiKey, credentialId: resolution.credentialRowId };
 		};
 		const resolvedCredentialType = (provider: string): "api_key" | "oauth" | undefined => {
 			const scope = resolvedCredentialScopes.has(provider)
@@ -5665,8 +5719,28 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			streamFn: async (streamModel, context, streamOptions) => {
 				const requestStartedAt = performance.now();
 				let stream: Awaited<ReturnType<typeof streamSimple>>;
-				const startProviderStream = (providerOptions: SimpleStreamOptions) =>
-					streamSimple(streamModel, context, {
+				// Detach the shared model before any deferred work. A registry lookup renders
+				// its generated `Authorization` into the model object it resolves against, so a
+				// concurrent lookup on this session's model must not rewrite the header of a
+				// request that already resolved its own credential.
+				const requestClone = {
+					...streamModel,
+					headers: modelRegistry.getRequestHeaders(streamModel, streamOptions?.apiKey),
+				};
+				// Preserve catalog trust across the detach so first-party adapters keep
+				// their safety-stop authority. An untrusted model stays on the plain clone.
+				const requestModel = registerFinalizedModelClone(streamModel, requestClone) ?? requestClone;
+				const startProviderStream = (providerOptions: SimpleStreamOptions) => {
+					// An observer or gateway can supply the key actually dispatched, so the final
+					// provider-local model materializes its headers from that key. `streamSimple`'s
+					// internal 401 retry reuses this exact object, which is what lets `onAuthError`
+					// refresh its headers in place before handing back the replacement credential.
+					const providerClone = {
+						...requestModel,
+						headers: modelRegistry.getRequestHeaders(requestModel, providerOptions.apiKey),
+					};
+					const providerModel = registerFinalizedModelClone(requestModel, providerClone) ?? providerClone;
+					return streamSimple(providerModel, context, {
 						...providerOptions,
 						onAuthError: async (provider, oldKey, error) => {
 							const resolvedScope = resolvedCredentialScopes.has(provider)
@@ -5681,7 +5755,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 								provider,
 								error: error instanceof Error ? error.message : String(error),
 							});
-							const replacementApiKey = await resolveAgentApiKey(provider, streamOptions?.signal);
+							const replacement = await resolveAgentApiKey(provider, streamOptions?.signal);
 							if (
 								!isStableSessionApiKeyCredentialType(
 									streamOptions?.authCredentialType,
@@ -5690,14 +5764,19 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 							) {
 								return undefined;
 							}
-							return replacementApiKey;
+							// The retry re-dispatches this same model object, so its generated header must
+							// follow the replacement row. streamSimple permits one auth replacement on
+							// this object; an outer backoff re-enters streamFn with fresh request models.
+							providerModel.headers = modelRegistry.getRequestHeaders(providerModel, replacement.apiKey);
+							return replacement;
 						},
 					});
+				};
 				try {
 					// The session captures the exact dispatched request and the terminal result so /btw can
 					// extend the main provider prefix; the returned stream is the provider's own stream.
 					stream = session
-						? await session.observeMainProviderStream(streamModel, context, streamOptions, startProviderStream)
+						? await session.observeMainProviderStream(requestModel, context, streamOptions, startProviderStream)
 						: await startProviderStream(streamOptions ?? {});
 				} catch (error) {
 					const prewarm = await runtimeServices.networkPrewarm.get("first-request");
@@ -5922,8 +6001,6 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 
 		session = new AgentSession({
 			agent,
-			rootInteractiveSharedAppend:
-				primaryControlSurface === "cli" && options.hasUI === true && !isCanonicalSubSession,
 			thinkingLevel,
 			sessionManager,
 			settings,
@@ -6114,6 +6191,18 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 					entry.ownedCompletion
 						? `${entry.ownedCompletion.lineageIdHash}\u0000${entry.ownedCompletion.promptAttemptEpoch}`
 						: "ordinary",
+				// Completions that classify "ordinary" reach a running turn at its next
+				// tool step. That includes jobs launched by a tool call of a turn that
+				// was never terminal-aborted: they carry an ownership envelope whose
+				// terminal scope does not exist. A "fresh" envelope needs the follow-up
+				// path's resume admission (new lineage), a "drop" envelope must never
+				// reach the agent, and a fold receipt belongs to the wake turn, so
+				// those stay on the before-yield/idle path. The classification is
+				// read in the same synchronous tick in which the loop commits the
+				// built message, so it cannot change before delivery.
+				deliverAtStepBoundary: entry =>
+					entry.foldReceipt !== true &&
+					(entry.ownedCompletion === undefined || classifyOwnedEnvelope(entry.ownedCompletion) === "ordinary"),
 				build: entries => {
 					try {
 						return buildAsyncResultBatchMessage(entries);
@@ -6124,6 +6213,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			});
 		}
 		session.yieldQueue.register<McpNotificationEntry>("mcp-notification", {
+			deliverAtStepBoundary: () => true,
 			build: buildMcpNotificationBatchMessage,
 		});
 

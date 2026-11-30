@@ -259,6 +259,9 @@ function createContext(options: { interruptKeys?: string[]; clearKeys?: string[]
 		} as unknown as InteractiveModeContext["session"],
 		sessionManager: {
 			getSessionName: () => "existing session",
+			getSessionId: () => "existing-session-id",
+			getLeafId: () => null,
+			getBranch: () => [],
 		} as unknown as InteractiveModeContext["sessionManager"],
 		keybindings: {
 			getKeys: (action: string) =>
