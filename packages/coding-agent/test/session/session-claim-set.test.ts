@@ -19,6 +19,7 @@ import {
 	probeSessionOwner,
 	resetSessionOwnershipForTests,
 	SESSION_OWNERSHIP_COUNTERS,
+	SessionHeldError,
 	type SessionOwnerClaim,
 	SessionOwnershipTestHooks,
 	sessionOwnersDirectory,
@@ -514,6 +515,69 @@ describe("the detector uses the mode its factory read", () => {
 		} finally {
 			delete SessionOwnershipTestHooks.mode;
 			delete SessionOwnershipTestHooks.strictWriteDetection;
+		}
+	});
+});
+
+describe("enforce's write gate inside a transition", () => {
+	const enforce = { surface: "terminal", mode: "enforce" } as const;
+
+	it("refuses the id that was current when the outermost transition opened; the rotation's target passes", () => {
+		SessionOwnershipTestHooks.mode = "enforce";
+		const set = new SessionClaimSet(enforce);
+		try {
+			set.bind("entry");
+			set.noteOutcome("entry", { status: "held" });
+			{
+				using _outer = set.transition();
+				using _inner = set.transition();
+				expect(() => set.refuseWriteIfRefused()).toThrow(SessionHeldError);
+				expect(() => set.checkWrite("compaction")).toThrow(SessionHeldError);
+				// The target's claim lands held inside the transition: the transition's own, as before.
+				set.noteOutcome("target", { status: "held" });
+				expect(set.refuseWriteIfRefused("target")).toBeUndefined();
+				set.bind("target");
+				expect(set.refuseWriteIfRefused()).toBeUndefined();
+				expect(() => set.refuseWriteIfRefused("entry")).toThrow(SessionHeldError);
+			}
+			// Once the transition ends the target's outcome is refused like any other.
+			expect(() => set.refuseWriteIfRefused()).toThrow(SessionHeldError);
+		} finally {
+			// Synchronously, so the refusals' queued re-attempts find the set closed and claim nothing.
+			set.releaseAll();
+			delete SessionOwnershipTestHooks.mode;
+		}
+	});
+
+	it("refuses the entry id when its outcome turns held after the transition opened", () => {
+		SessionOwnershipTestHooks.mode = "enforce";
+		const set = new SessionClaimSet(enforce);
+		try {
+			set.bind("entry");
+			set.noteOutcome("entry", { status: "none", skipped: "timed_out" });
+			using _transition = set.transition();
+			expect(set.refuseWriteIfRefused()).toBeUndefined();
+			// A re-attempt already in flight when the transition opened lands held.
+			set.noteOutcome("entry", { status: "held" });
+			expect(() => set.refuseWriteIfRefused()).toThrow(SessionHeldError);
+		} finally {
+			set.releaseAll();
+			delete SessionOwnershipTestHooks.mode;
+		}
+	});
+
+	it("observe refuses nothing, inside a transition or outside it", () => {
+		SessionOwnershipTestHooks.mode = "observe";
+		const set = new SessionClaimSet({ surface: "terminal", mode: "observe" });
+		try {
+			set.bind("entry");
+			set.noteOutcome("entry", { status: "held" });
+			expect(set.refuseWriteIfRefused()).toBeUndefined();
+			using _transition = set.transition();
+			expect(set.refuseWriteIfRefused()).toBeUndefined();
+		} finally {
+			set.releaseAll();
+			delete SessionOwnershipTestHooks.mode;
 		}
 	});
 });

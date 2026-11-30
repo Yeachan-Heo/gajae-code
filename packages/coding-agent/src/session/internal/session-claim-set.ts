@@ -277,6 +277,8 @@ export class SessionClaimSet {
 	readonly #outcomes = new Map<string, SessionClaimOutcome>();
 	#current: string | undefined;
 	#transitions = 0;
+	/** The id current when the outermost open transition began: the one id the write gate still refuses inside it. */
+	#transitionEntry: string | undefined;
 	#closed = false;
 	/** The factory's decision, with the mode it read once; a settings reload never changes it under a manager. */
 	readonly #ownership: ResolvedSessionOwnership;
@@ -341,7 +343,8 @@ export class SessionClaimSet {
 	 * Outside any transition the claim is a factory's, made before the factory's first write and
 	 * before it hands the manager out: there enforce refuses a held or failed outcome by throwing
 	 * {@link claimRefusal}'s error. A transition's claim never refuses: a switch is refused before its
-	 * transition begins, by the manager's switch-target admission.
+	 * transition begins, by the manager's switch-target admission. (Its writes to the session it began
+	 * in still pass {@link refuseWriteIfRefused}.)
 	 */
 	async claim(sessionId: string): Promise<SessionClaimStatus> {
 		return this.#claim(sessionId, false);
@@ -536,10 +539,13 @@ export class SessionClaimSet {
 	 * writer outside a turn (a title, a rename, a compaction, an extension's entry, an SDK append)
 	 * writes over a holder. It reads only the recorded outcome and makes no lock call; the turn gate is
 	 * what finds the holder. A refusal starts a background re-attempt (within the backoff), so the gate
-	 * lifts on its own soon after the holder exits. Inside a transition nothing is refused.
+	 * lifts on its own soon after the holder exits. Inside a transition only the session it began in
+	 * is refused (a compaction, a clear, a branch summary write there); the ids it rotates to are its own,
+	 * claimed by the transition itself, so a new session, a fork or a branch still leaves a held one.
 	 */
 	refuseWriteIfRefused(sessionId: string | undefined = this.#current): void {
-		if (sessionId === undefined || this.#mode !== "enforce" || this.#transitions > 0) return;
+		if (sessionId === undefined || this.#mode !== "enforce") return;
+		if (this.#transitions > 0 && sessionId !== this.#transitionEntry) return;
 		if (this.#claims.has(sessionId)) return;
 		const outcome = this.#outcomes.get(sessionId);
 		if (outcome?.status !== "held" && outcome?.status !== "failed") return;
@@ -627,6 +633,7 @@ export class SessionClaimSet {
 	 * predecessor goes; rolled back or cancelled: the target goes).
 	 */
 	transition(): Disposable {
+		if (this.#transitions === 0) this.#transitionEntry = this.#current;
 		this.#transitions += 1;
 		let open = true;
 		return {
@@ -714,7 +721,18 @@ export function sessionClaimSetOf(manager: SessionManager): SessionClaimSet {
  * `undefined` for a stand-in manager that has no claim set, as a test's double has none.
  */
 export function reclaimCurrentSession(manager: SessionManager): Promise<SessionReclaim> | undefined {
+	return claimSetIfAny(manager)?.reclaimCurrent();
+}
+
+/**
+ * Enforce's write gate for `manager`'s current session ({@link SessionClaimSet.refuseWriteIfRefused});
+ * nothing for a stand-in manager that has no claim set.
+ */
+export function refuseCurrentSessionWrite(manager: SessionManager): void {
+	claimSetIfAny(manager)?.refuseWriteIfRefused();
+}
+
+function claimSetIfAny(manager: SessionManager): SessionClaimSet | undefined {
 	const owner = manager as unknown as Partial<ClaimSetOwner>;
-	if (typeof owner[sessionClaimSetCapability] !== "function") return undefined;
-	return sessionClaimSetOf(manager).reclaimCurrent();
+	return typeof owner[sessionClaimSetCapability] === "function" ? sessionClaimSetOf(manager) : undefined;
 }

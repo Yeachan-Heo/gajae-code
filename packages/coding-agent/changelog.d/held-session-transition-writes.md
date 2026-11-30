@@ -1,0 +1,3 @@
+### Fixed
+
+- Under the default `session.ownership.mode: enforce`, `/compact`, `/clear`, automatic compaction and a tree move with a branch summary no longer write to a session that another process took over after a turn found it held. Before, these wrote beside the holder, and a session opened by path or kept in a `--session-dir` got both processes' entries. `/compact` and `/clear` are now refused with the held-session message before the summarization model runs or the context is reset. Automatic compaction does not run and shows a notice. `/new`, fork and branching into a new session still work. Remote clients get `live_session` with the holder for `compaction.run` and `context.clear`, and for `tools.active.set` when it records an MCP selection.

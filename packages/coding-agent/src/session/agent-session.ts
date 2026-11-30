@@ -568,7 +568,7 @@ import {
 	FoldCoordinator,
 	type ForegroundFoldOutcome,
 } from "./fold-coordinator";
-import { reclaimCurrentSession, sessionClaimSetOf } from "./internal/session-claim-set";
+import { reclaimCurrentSession, refuseCurrentSessionWrite, sessionClaimSetOf } from "./internal/session-claim-set";
 import type { MemoryGuardRestoreResult } from "./memory-guard-checkpoint-participant";
 import {
 	type BashExecutionMessage,
@@ -5137,6 +5137,16 @@ export class AgentSession {
 	#assertTranscriptAcceptsTurn(): void {
 		const latched = this.sessionManager.getLatchedPersistenceFailure();
 		if (latched) throw latched;
+	}
+
+	/**
+	 * Enforce's write gate for the session this one is in, before a compaction, a clear or a branch
+	 * summary spends a model call or resets anything: once another process holds the session (a
+	 * turn-start re-attempt found it) or its claim failed, the transition's own write would be
+	 * refused there.
+	 */
+	#assertSessionClaimAdmitsWrite(): void {
+		refuseCurrentSessionWrite(this.sessionManager);
 	}
 
 	/**
@@ -22420,6 +22430,7 @@ export class AgentSession {
 		// resetting anything. A transcript that already refuses writes is refused before the
 		// agent reset, which would otherwise drop the in-memory history and then fail at the flush.
 		this.#assertTranscriptAcceptsTurn();
+		this.#assertSessionClaimAdmitsWrite();
 		const operation = "clear context";
 		const assertSessionCurrent = this.#controlSessionFence(operation);
 		this.#beginSessionTransition("clear-context");
@@ -26140,6 +26151,7 @@ export class AgentSession {
 		// Compaction runs hooks and a summarization model before its append; a transcript
 		// that already refuses writes would spend both and then fail.
 		this.#assertTranscriptAcceptsTurn();
+		this.#assertSessionClaimAdmitsWrite();
 		this.#assertSessionAdmissionOpen();
 		// Automatic context maintenance owns the transition lease while its
 		// post-append hooks run. A manual request must join behind that owner so
@@ -28815,6 +28827,13 @@ export class AgentSession {
 				},
 			);
 			return { kind: "skipped" };
+		}
+		try {
+			this.#assertSessionClaimAdmitsWrite();
+		} catch (error) {
+			const errorMessage = operatorErrorMessage(error);
+			this.emitNotice("warning", `Auto-compaction did not run: ${errorMessage}`, "session-ownership");
+			return { kind: "failed", errorMessage };
 		}
 		const generation = this.#promptGeneration;
 		if (
@@ -34698,6 +34717,8 @@ export class AgentSession {
 		// lease (handoff/compact/new/switch/branch/clear/fork). navigateTree rewrites
 		// live history in place, so a concurrent transition would race the same state.
 		const currentLeafId = this.sessionManager.getLeafId();
+		// A branch summary is written to this session: refused before the summarizer runs, as /compact is.
+		if (options.summarize) this.#assertSessionClaimAdmitsWrite();
 		this.#beginSessionTransition("navigate-tree");
 		try {
 			const oldLeafId = currentLeafId;

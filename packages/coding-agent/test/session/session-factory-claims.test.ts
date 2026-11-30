@@ -10,6 +10,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { Agent } from "@gajae-code/agent-core";
+import * as compactionModule from "@gajae-code/agent-core/compaction";
 import { getBundledModel } from "@gajae-code/ai";
 import { AssistantMessageEventStream } from "@gajae-code/ai/utils/event-stream";
 import { FileLockAcquireStatus, FileLockProbeState, probeFileLock, tryAcquireFileLock } from "@gajae-code/natives";
@@ -41,7 +42,7 @@ import {
 	RECLAIM_HELD_FLOOR_MS,
 	sessionClaimSetOf,
 } from "../../src/session/internal/session-claim-set";
-import { SessionManager, SessionManagerTestHooks } from "../../src/session/session-manager";
+import { type SessionDestination, SessionManager, SessionManagerTestHooks } from "../../src/session/session-manager";
 import {
 	claimSessionOwner,
 	inspectSessionOwners,
@@ -1047,7 +1048,7 @@ const turnSessions: AgentSession[] = [];
 const authStores: AuthStorage[] = [];
 
 /** An AgentSession on `manager` whose model answers every turn, counting the turns that reach it. */
-async function turnSession(manager: SessionManager) {
+async function turnSession(manager: SessionManager, settings: Record<string, unknown> = {}) {
 	const auth = await AuthStorage.create(path.join(roots.at(-1)!, `auth-${authStores.length}.db`));
 	authStores.push(auth);
 	auth.setRuntimeApiKey("anthropic", "test-key");
@@ -1071,7 +1072,7 @@ async function turnSession(manager: SessionManager) {
 	const session = new AgentSession({
 		agent,
 		sessionManager: manager,
-		settings: Settings.isolated({ "compaction.enabled": false }),
+		settings: Settings.isolated({ "compaction.enabled": false, ...settings }),
 		modelRegistry: new ModelRegistry(auth, path.join(roots.at(-1)!, "models.yml")),
 	});
 	turnSessions.push(session);
@@ -1574,6 +1575,162 @@ describe.if(supported)("turn start re-attempts the current session's claim", () 
 		manager.appendCustomEntry("reclaim-test", { note: "after the gate lifted" });
 		await manager.flush();
 		expect(await fs.readFile(file, "utf8")).toContain("after the gate lifted");
+	});
+});
+
+/** Compaction settings that leave the seeded conversation something to summarize. */
+const compactable = {
+	"compaction.keepRecentTokens": 1,
+	"contextPromotion.enabled": false,
+	"retry.enabled": false,
+	"todo.reminders": false,
+};
+
+/** A conversation long enough to compact, committed in `off` so its own writes claim nothing. */
+async function compactableConversation(cwd: string, destination: SessionDestination) {
+	SessionOwnershipTestHooks.mode = "off";
+	const seed = SessionManager.create(cwd, destination);
+	for (let turn = 0; turn < 4; turn++) {
+		seed.appendMessage(user(`question ${turn}`));
+		seed.appendMessage({ ...createAssistantMessage(`answer ${turn}`), timestamp: Date.now() });
+	}
+	await seed.ensureOnDisk();
+	await seed.flush();
+	const file = seed.getSessionFile()!;
+	const id = seed.getSessionId();
+	await seed.close();
+	return { file, id };
+}
+
+/**
+ * Process A's session after a turn-start re-attempt found process B holding it: A's recorded
+ * outcome is `held`. `kind` picks gjc's managed store or a `--session-dir` transcript, which has no
+ * identity fence underneath, so only the claim keeps A from appending beside B.
+ */
+async function heldAfterRefusedTurn(kind: "managed" | "explicit") {
+	const place = await workspace();
+	const destination =
+		kind === "managed" ? place.destination : SessionManager.explicitDestination(path.join(place.root, "explicit"));
+	const { file, id } = await compactableConversation(place.cwd, destination);
+	SessionOwnershipTestHooks.mode = "enforce";
+	const stall = { on: true };
+	SessionOwnershipTestHooks.lockBackend = stallingLocks(stall);
+	const manager = keep(await SessionManager.open(file, destination));
+	const turn = await turnSession(manager, compactable);
+	stall.on = false;
+	const pid = await holdInAnotherProcess(id);
+	setSystemTime(Date.now() + RECLAIM_BACKOFF_BASE_MS + 1);
+	await expect(turn.session.prompt("refused")).rejects.toMatchObject({ code: "session_held", holder: { pid } });
+	expect(await sessionClaimSetOf(manager).settled()).toBe("held");
+	return { ...turn, manager, file, id, pid, before: await fs.readFile(file) };
+}
+
+/** The summarization model, answering without a provider call. */
+function stubSummarizer() {
+	return vi.spyOn(compactionModule, "compact").mockImplementation(async preparation => ({
+		summary: "summary of the earlier turns",
+		firstKeptEntryId: preparation.firstKeptEntryId,
+		tokensBefore: preparation.tokensBefore,
+	}));
+}
+
+// A history transition writes to the session it runs in: under enforce one that another process now
+// holds is refused before the summarizer and before any reset, exactly as a turn is.
+describe.if(supported)("history transitions on a session another process now holds", () => {
+	for (const kind of ["managed", "explicit"] as const) {
+		it(`${kind}: /compact and /clear are refused with the holder, and the transcript is unchanged`, async () => {
+			const { session, manager, file, id, pid, before } = await heldAfterRefusedTurn(kind);
+			const summarize = stubSummarizer();
+			const messages = session.messages.length;
+
+			await expect(session.compact()).rejects.toMatchObject({
+				code: "session_held",
+				holder: { surface: "terminal", pid },
+			});
+			await expect(session.clearContext()).rejects.toMatchObject({ code: "session_held", holder: { pid } });
+			expect([summarize.mock.calls.length, session.messages.length, manager.getSessionId()]).toEqual([
+				0,
+				messages,
+				id,
+			]);
+			await manager.flush();
+			expect(await fs.readFile(file)).toEqual(before);
+
+			// Once the holder exits, the next turn claims the session and compaction writes again.
+			await stopHolder();
+			await session.prompt("after the holder exited");
+			await session.compact();
+			await manager.flush();
+			expect([summarize.mock.calls.length, await ownedHere(id)]).toEqual([1, true]);
+			expect(await fs.readFile(file, "utf8")).toContain("summary of the earlier turns");
+		});
+	}
+
+	it("auto-compaction does not run: a session-ownership notice, no summarizer call, transcript unchanged", async () => {
+		const { session, manager, file, notices, before } = await heldAfterRefusedTurn("explicit");
+		const summarize = stubSummarizer();
+		const started: string[] = [];
+		session.subscribe(event => {
+			if (event.type === "auto_compaction_start") started.push(event.reason);
+		});
+
+		await session.runIdleCompaction();
+		expect([summarize.mock.calls.length, started]).toEqual([0, []]);
+		expect(notices).toEqual([expect.stringContaining("Auto-compaction did not run")]);
+		await manager.flush();
+		expect(await fs.readFile(file)).toEqual(before);
+	});
+
+	it("a tree move with a branch summary is refused before the summarizer, and the leaf stays", async () => {
+		const { session, manager, file, pid, before } = await heldAfterRefusedTurn("explicit");
+		const summarize = vi
+			.spyOn(compactionModule, "generateBranchSummary")
+			.mockResolvedValue({ summary: "summary of the abandoned branch" });
+		const leaf = manager.getLeafId();
+		const target = manager
+			.getBranch()
+			.find(entry => entry.type === "message" && entry.message.role === "user" && entry.parentId !== null);
+		if (!target) throw new Error("expected a user entry to move to");
+
+		await expect(session.navigateTree(target.id, { summarize: true })).rejects.toMatchObject({
+			code: "session_held",
+			holder: { pid },
+		});
+		expect([summarize.mock.calls.length, manager.getLeafId()]).toEqual([0, leaf]);
+		await manager.flush();
+		expect(await fs.readFile(file)).toEqual(before);
+	});
+
+	it("/new and fork still leave a held session for a writable successor; the original stays its holder's", async () => {
+		for (const leave of ["new", "fork"] as const) {
+			const { session, manager, file, id, turns, before } = await heldAfterRefusedTurn("managed");
+			expect(await (leave === "new" ? session.newSession() : session.fork())).toBe(true);
+			const successor = manager.getSessionId();
+			expect(successor).not.toBe(id);
+			await session.prompt(`in the ${leave} session`);
+			expect([turns(), await ownedHere(successor), await ownedHere(id)]).toEqual([1, true, false]);
+			expect(await fs.readFile(file)).toEqual(before);
+			await stopHolder();
+		}
+	});
+
+	it("observe counts a compaction and a clear of a session held elsewhere, and refuses neither", async () => {
+		const place = await workspace();
+		const { file, id } = await compactableConversation(place.cwd, place.destination);
+		SessionOwnershipTestHooks.mode = "observe";
+		await holdInAnotherProcess(id);
+		const manager = keep(await SessionManager.open(file, place.destination));
+		expect(await sessionClaimSetOf(manager).settled()).toBe("held");
+		const { session } = await turnSession(manager, compactable);
+		const summarize = stubSummarizer();
+		const unclaimed = sessionOwnershipCounters().session_write_without_claim;
+
+		await session.compact();
+		expect(await session.clearContext()).toBe(true);
+		await manager.flush();
+		expect(summarize).toHaveBeenCalledTimes(1);
+		expect(await fs.readFile(file, "utf8")).toContain("summary of the earlier turns");
+		expect(sessionOwnershipCounters().session_write_without_claim).toBeGreaterThan(unclaimed);
 	});
 });
 
