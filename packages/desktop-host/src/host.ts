@@ -447,10 +447,22 @@ const STALE_OUTCOME: Record<StaleReplacement, string> = {
 		"The app will reload it with the latest messages once the work still running in it finishes. Then try again. To reload sooner, stop or cancel that work (background work is in the Session work panel), or Release it and then Continue here.",
 	failed: "The app could not reload it. Select the conversation again to retry.",
 };
+/**
+ * After an uncertain write the change may be in the transcript already, so nothing invites sending
+ * it again before the user has looked.
+ */
+const UNCERTAIN_OUTCOME: Record<StaleReplacement, string> = {
+	...STALE_OUTCOME,
+	reloaded:
+		"The app reloaded it with the latest messages. Check whether your last change is there before you send it again.",
+	deferred:
+		"The app will reload it with the latest messages once the work still running in it finishes. Then check whether your last change is there before you send it again.",
+};
 /** A latched copy's error, worded for what then became of the copy. */
 function latchedText(latched: LatchedCopy, replacement?: StaleReplacement): string {
-	const cause = latched === "stale" ? STALE_TRANSCRIPT : UNCERTAIN_WRITE;
-	return replacement ? `${cause} ${STALE_OUTCOME[replacement]}` : cause;
+	if (latched === "uncertain")
+		return replacement ? `${UNCERTAIN_WRITE} ${UNCERTAIN_OUTCOME[replacement]}` : UNCERTAIN_WRITE;
+	return replacement ? `${STALE_TRANSCRIPT} ${STALE_OUTCOME[replacement]}` : STALE_TRANSCRIPT;
 }
 /** The copy's lasting write refusal, if any: it must be replaced before the conversation is written again. */
 function latchedCopy(session: AgentSession): LatchedCopy | undefined {
@@ -2790,6 +2802,12 @@ export class DesktopHost {
 			await live.sdk.waitForIdle();
 		} catch (error) {
 			await settleTerminalView();
+			// A write of this conversation may have landed without the store confirming it: whatever
+			// else happened, the prompt's outcome is unknown, and its text is not offered for a re-send.
+			if (!journalFailed && latchedCopy(live.sdk) === "uncertain") {
+				await this.#delivery(id, { disposition: "unknown", error: UNCERTAIN_WRITE });
+				throw new Error(UNCERTAIN_WRITE);
+			}
 			if (!journalFailed && stopped()) {
 				// The user stopped this prompt. Once its text is in the transcript that is a
 				// cancellation. If no run ever took it, it definitively did not run: `refused`
@@ -2835,15 +2853,20 @@ export class DesktopHost {
 				await this.#delivery(id, { disposition: "cancelled" });
 				return;
 			}
+			// A failed turn after an uncertain write is unknown too: its text may be in the transcript.
+			const failed = owned.assistant === "error" && latchedCopy(live.sdk) !== "uncertain";
 			await this.#delivery(id, {
-				disposition: owned.assistant === "error" ? "failed" : "unknown",
-				error: owned.assistant === "error" ? "Prompt failed" : "Prompt outcome unknown",
+				disposition: failed ? "failed" : "unknown",
+				error: failed ? "Prompt failed" : "Prompt outcome unknown",
 			});
 			if (owned.assistant === "error" && run.started) this.#recordScopeFailure(live, run.started.scope, id);
 			throw new Error(owned.assistant === "error" ? "Prompt failed" : "Prompt outcome unknown");
 		}
 		await this.#delivery(id, {
-			disposition: accepted && owned?.reason === "completed" && owned.assistant ? "completed" : "unknown",
+			disposition:
+				accepted && owned?.reason === "completed" && owned.assistant && latchedCopy(live.sdk) !== "uncertain"
+					? "completed"
+					: "unknown",
 		});
 		if (accepted && run.started && owned?.reason === "completed" && owned.assistant === "stop")
 			completeTask(run.started.scope);
@@ -3390,7 +3413,10 @@ export class DesktopHost {
 		for (const tracked of [...live.queued.values()]) {
 			if (!tracked.submission.cancel()) continue;
 			live.queued.delete(tracked.dto.id);
-			await this.#delivery(tracked.deliveryId, { disposition: "refused", error: STALE_TRANSCRIPT });
+			await this.#delivery(tracked.deliveryId, {
+				disposition: "refused",
+				error: latchedText(latchedCopy(live.sdk) ?? "stale"),
+			});
 		}
 		// Input a run already took, a gate or extension startup still needs this copy. The next
 		// select or prompt after that work settles reloads it (see #refreshIfMoved).
@@ -4282,17 +4308,20 @@ export class DesktopHost {
 					unsubscribeTerminal();
 					// A Stop cancelled this steer's pending admission. As for a prompt Stop caught before
 					// its run, nothing of it reached the conversation, so its text goes back.
-					const stoppedBeforeQueue = !journalFailed && stopped() && !claimant.turns.length;
+					const uncertain = !journalFailed && latchedCopy(live.sdk) === "uncertain";
+					const stoppedBeforeQueue = !journalFailed && !uncertain && stopped() && !claimant.turns.length;
 					await this.#delivery(
 						request.id,
 						journalFailed
 							? { disposition: "unknown", error: "Delivery journal unavailable" }
-							: stoppedBeforeQueue
-								? { disposition: "refused", error: "Prompt stopped before it started" }
-								: {
-										disposition: accepted ? "unknown" : "refused",
-										error: accepted ? "Submission outcome unknown" : "Submission refused",
-									},
+							: uncertain
+								? { disposition: "unknown", error: UNCERTAIN_WRITE }
+								: stoppedBeforeQueue
+									? { disposition: "refused", error: "Prompt stopped before it started" }
+									: {
+											disposition: accepted ? "unknown" : "refused",
+											error: accepted ? "Submission outcome unknown" : "Submission refused",
+										},
 					);
 					if (stoppedBeforeQueue) return null;
 					throw error;
@@ -4383,7 +4412,10 @@ export class DesktopHost {
 										? "refused"
 										: "removed"
 								: terminal?.assistant === "error"
-									? "failed"
+									? // After an uncertain write its text may be in the transcript: not offered again.
+										latchedCopy(live.sdk) === "uncertain"
+										? "unknown"
+										: "failed"
 									: terminal?.reason === "completed" && terminal.assistant && terminal.assistant !== "aborted"
 										? // A run Stop ended after its final answer still completes, but an input
 											// it took and handed back unsent is not part of that answer.

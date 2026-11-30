@@ -66,7 +66,7 @@ afterEach(async () => {
 async function fixture(options: { releaseTimings?: Partial<ReleaseTimings> } = {}) {
 	const api = `desktop-ownership-${crypto.randomUUID()}`;
 	// A turn can be held open, to show that work in progress is never let go of.
-	let turnHold: Promise<void> | undefined;
+	let turnHold: { release: Promise<void>; fail: boolean } | undefined;
 	const turnEntered = { resolve: () => {} };
 	const model = createMockModel({
 		provider: "desktop-ownership-fixture",
@@ -75,7 +75,8 @@ async function fixture(options: { releaseTimings?: Partial<ReleaseTimings> } = {
 			turnHold = undefined;
 			if (hold) {
 				turnEntered.resolve();
-				await hold;
+				await hold.release;
+				if (hold.fail) throw new Error("The provider failed this turn");
 			}
 			return { content: ["answer"] };
 		},
@@ -164,11 +165,14 @@ async function fixture(options: { releaseTimings?: Partial<ReleaseTimings> } = {
 		file,
 		sdkSessionId: sdk.sessionId,
 		created,
-		/** Holds the next model turn until the returned release; resolves `entered` once it runs. */
-		holdTurn: () => {
+		/**
+		 * Holds the next model turn until the returned release; resolves `entered` once it runs. With
+		 * `fail`, the provider fails the turn once released.
+		 */
+		holdTurn: (options: { fail?: boolean } = {}) => {
 			const release = Promise.withResolvers<void>();
 			const entered = Promise.withResolvers<void>();
-			turnHold = release.promise;
+			turnHold = { release: release.promise, fail: options.fail === true };
 			turnEntered.resolve = () => entered.resolve();
 			return { entered: entered.promise, release: () => release.resolve() };
 		},
@@ -485,19 +489,35 @@ describe.if(ownershipPeersSupported)("the app and a terminal on one session", ()
 		expect(await Bun.file(h.file).text()).toBe(before);
 	}, 60_000);
 
-	test("a copy whose last write could not be confirmed is reopened before it is shown again", async () => {
-		const h = await fixture();
-		await h.call("session.select", { sessionId: h.session.id });
-		const live = h.created.at(-1)!.session;
-		vi.spyOn(sdk, "isEmbeddedWriteUncertain").mockImplementation(session => session === live);
-		const opened = h.created.length;
-		const shown = await h.call<DesktopSession>("session.select", { sessionId: h.session.id });
-		expect(shown.connection).toEqual({ state: "connected" });
-		expect(h.created).toHaveLength(opened + 1);
-		expect(userTexts(shown)).toEqual(["app turn"]);
-		await h.call("prompt", { sessionId: h.session.id, text: "after the reopen" });
-		expect(await Bun.file(h.file).text()).toContain("after the reopen");
-	}, 60_000);
+	test.each([
+		["completes", false],
+		["fails", true],
+	] as const)(
+		"a turn whose write could not be confirmed and then %s ends unknown, never offered again, and the copy is reopened",
+		async (_ending, fail) => {
+			const h = await fixture();
+			const live = h.created.at(-1)!.session;
+			const opened = h.created.length;
+			const turn = h.holdTurn({ fail });
+			const running = h.request("prompt", { sessionId: h.session.id, text: "unconfirmed turn" });
+			await turn.entered;
+			// The store finds the transcript changed during one of this turn's writes.
+			vi.spyOn(sdk, "isEmbeddedWriteUncertain").mockImplementation(session => session === live);
+			turn.release();
+			const answered = await running;
+			const receipt = h.snapshot().deliveries.at(-1);
+			// Unknown: its text may be in the transcript already, so the app does not hand it back.
+			expect(receipt?.disposition).toBe("unknown");
+			if (!answered.ok) expect(answered.error).toContain("could not confirm");
+			// The copy that cannot write any more was replaced by one reopened from the transcript.
+			const shown = await h.call<DesktopSession>("session.select", { sessionId: h.session.id });
+			expect(shown.connection).toEqual({ state: "connected" });
+			expect(h.created).toHaveLength(opened + 1);
+			await h.call("prompt", { sessionId: h.session.id, text: "after the reopen" });
+			expect(await Bun.file(h.file).text()).toContain("after the reopen");
+		},
+		60_000,
+	);
 
 	test("an app-private transcript another process holds is not deleted", async () => {
 		const h = await fixture();
