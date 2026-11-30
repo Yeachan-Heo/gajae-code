@@ -6640,12 +6640,27 @@ async function prepareEntryForPersistence(entry: FileEntry, blobStore: BlobStore
  * blob bytes are in the kernel page cache before the JSONL line referencing them is
  * written.
  */
-function truncateForPersistenceSync(obj: unknown, blobStore: BlobStore, key?: string): unknown {
+/**
+ * Detect if a string is a likely base64 image payload (renderer-only data like MCP rawContent).
+ * Checks for base64 patterns without requiring a data URL prefix.
+ */
+function isLikelyBase64ImagePayload(str: string): boolean {
+	if (str.length < BLOB_EXTERNALIZE_THRESHOLD) return false;
+	// Base64 uses only [A-Za-z0-9+/] with optional = padding
+	const base64Re = /^[A-Za-z0-9+/]+={0,2}$/;
+	return base64Re.test(str);
+}
+
+function truncateForPersistenceSync(obj: unknown, blobStore: BlobStore, key?: string, parentKey?: string): unknown {
 	if (obj === null || obj === undefined) return obj;
 
 	if (typeof obj === "string") {
 		if ((key === "image_url" || key === "image_url.url") && isImageDataUrl(obj)) {
 			return externalizeImageDataUrlSync(blobStore, obj);
+		}
+		// Externalize large base64 strings in tool result details (renderer-only image data like MCP rawContent)
+		if (parentKey === "details" && isLikelyBase64ImagePayload(obj) && !isBlobRef(obj)) {
+			return externalizeImageDataSync(blobStore, obj);
 		}
 		if (obj.length > MAX_PERSIST_CHARS) {
 			if (key === "thinkingSignature" || key === "thoughtSignature" || key === "textSignature") {
@@ -6670,7 +6685,7 @@ function truncateForPersistenceSync(obj: unknown, blobStore: BlobStore, key?: st
 					continue;
 				}
 			}
-			const newItem = truncateForPersistenceSync(item, blobStore, key);
+			const newItem = truncateForPersistenceSync(item, blobStore, key, parentKey);
 			if (newItem !== item) changed = true;
 			result[i] = newItem;
 		}
@@ -6694,7 +6709,7 @@ function truncateForPersistenceSync(obj: unknown, blobStore: BlobStore, key?: st
 				let imageUrlChanged = false;
 				const imageUrlEntries = Object.entries(value).map(([imageUrlKey, imageUrlValue]) => {
 					const persistenceKey = imageUrlKey === "url" ? "image_url.url" : imageUrlKey;
-					const newImageUrlValue = truncateForPersistenceSync(imageUrlValue, blobStore, persistenceKey);
+					const newImageUrlValue = truncateForPersistenceSync(imageUrlValue, blobStore, persistenceKey, childKey);
 					if (newImageUrlValue !== imageUrlValue) imageUrlChanged = true;
 					return [imageUrlKey, newImageUrlValue] as const;
 				});
@@ -6704,7 +6719,7 @@ function truncateForPersistenceSync(obj: unknown, blobStore: BlobStore, key?: st
 					continue;
 				}
 			}
-			const newValue = truncateForPersistenceSync(value, blobStore, childKey);
+			const newValue = truncateForPersistenceSync(value, blobStore, childKey, key);
 			if (newValue !== value) changed = true;
 			entries.push([childKey, newValue]);
 		}
