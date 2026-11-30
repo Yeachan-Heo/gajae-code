@@ -251,6 +251,7 @@ describe("installed ooo bridge flow", () => {
 					await session.clearContext();
 				},
 				startPendingSubmission: ({ text }: { text: string }) => ({ text, cancelled: false, started: false }),
+				showWarning: vi.fn(),
 				ui: { requestRender: vi.fn() },
 			} as unknown as InteractiveModeContext;
 			const controller = new InputController(ctx);

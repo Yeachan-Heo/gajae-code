@@ -88,6 +88,12 @@ export const BACKGROUND_FOLD_DOUBLE_PRESS_MS = 750;
 
 const DRAFT_CLEAR_DOUBLE_ESCAPE_WINDOW_MS = 800;
 const EMPTY_EDITOR_DOUBLE_ESCAPE_WINDOW_MS = 500;
+/**
+ * Commands that end the context earlier submissions were made in. Their input-extension pass is not
+ * queued behind those submissions: nothing ahead of them is still deliverable, and an extension may
+ * use them to cancel its own pending call (the ooo bridge does), which would otherwise never return.
+ */
+const SESSION_ENDING_COMMAND_PATTERN = /^\/(?:clear|drop|exit|new|quit)(?:\s|$)/;
 const ITERM_PET_DRAG_PATH_PATTERN = /^\/var\/folders\/[^/]+\/[^/]+\/T\/iTerm2\.[A-Za-z0-9]+\.gajae-pet\.(?:png|gif)$/;
 
 function isItermPetDragPaste(text: string): boolean {
@@ -1187,8 +1193,9 @@ export class InputController {
 		);
 		// New Session reuses this AgentSession and does not cancel a pending extension call. A
 		// submission made in the old session must not be delivered into its successor.
-		if (!extensionResult || this.ctx.sessionManager.getSessionId() !== submittedSessionId) return;
-		if (!this.#leafStillOnBranch(submittedLeafId)) {
+		if (this.ctx.sessionManager.getSessionId() !== submittedSessionId) return;
+		// No result means the pass was skipped because the branch moved while it was queued.
+		if (!extensionResult || !this.#leafStillOnBranch(submittedLeafId)) {
 			this.#refuseAfterBranchChange(text, pendingImages, composer);
 			return;
 		}
@@ -2008,13 +2015,14 @@ export class InputController {
 		} finally {
 			if (this.#followUpClaims.get(submittedSessionId) === claim) this.#followUpClaims.delete(submittedSessionId);
 		}
-		// The extension pass never ran: the claim was cancelled or the session changed while queued.
-		if (!extensionResult) return;
 		// The session changed during the wait. Sending now would deliver this session's text and
 		// images into its successor, and the composer already belongs to the new session.
 		if (this.ctx.sessionManager.getSessionId() !== submittedSessionId) return;
-		// Tree navigation moved the conversation to another branch; the draft is still in the editor.
-		if (!this.#leafStillOnBranch(submittedLeafId)) {
+		// The extension pass never ran because the claim was cancelled while queued.
+		if (!extensionResult && claim.cancelled) return;
+		// Tree navigation or a context clear moved the conversation to another branch, before or
+		// during the extension pass; the draft is still in the editor.
+		if (!extensionResult || !this.#leafStillOnBranch(submittedLeafId)) {
 			this.#refuseAfterBranchChange(draft, pendingImages);
 			return;
 		}
@@ -2472,11 +2480,15 @@ export class InputController {
 		pendingImages: InteractiveModeContext["pendingImages"],
 		shouldRun: () => boolean = () => true,
 	): Promise<InputExtensionResult | undefined> {
+		if (SESSION_ENDING_COMMAND_PATTERN.test(text)) return this.#applyInputExtensions(text, pendingImages);
 		const sessionId = this.ctx.sessionManager.getSessionId();
+		const leafId = this.#currentLeafId();
 		const previous = this.#extensionTails.get(sessionId);
 		// Work queued behind an earlier call re-checks its own validity when its turn comes, because
 		// extension handlers have side effects of their own even when the prompt is discarded after.
-		const execute = () => (shouldRun() ? this.#applyInputExtensions(text, pendingImages) : undefined);
+		// A context clear keeps the session id, so the branch the submission was made on is checked too.
+		const execute = () =>
+			shouldRun() && this.#leafStillOnBranch(leafId) ? this.#applyInputExtensions(text, pendingImages) : undefined;
 		// With nothing ahead it starts now, not on a later tick, so the call begins in the
 		// session and state it was submitted in.
 		const run = previous ? previous.then(execute) : Promise.resolve(execute());

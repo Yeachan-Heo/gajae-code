@@ -124,6 +124,9 @@ function createContext(opts: {
 		}),
 		handleBashCommand: vi.fn(async () => {}),
 		handlePythonCommand: vi.fn(async () => {}),
+		handleContextClearCommand: vi.fn(async () => {
+			navigate();
+		}),
 	} as unknown as InteractiveModeContext;
 
 	function navigate() {
@@ -1432,6 +1435,70 @@ describe("InputController skill command images", () => {
 
 		expect(stub.prompts.map(prompt => prompt.text).filter(text => text === "draft in A")).toEqual(["draft in A"]);
 		expect(stub.ctx.showStatus).toHaveBeenCalledWith("A queued follow-up is already being prepared.");
+	});
+
+	it("lets /clear reach input extensions past a pending call and drops submissions queued before it", async () => {
+		const release = Promise.withResolvers<void>();
+		const seen: string[] = [];
+		const extensionRunner = {
+			hasHandlers: (event: string) => event === "input",
+			getShortcuts: () => [],
+			emitInput: vi.fn(async (text: string) => {
+				seen.push(text);
+				if (text === "pending answer") await release.promise;
+				return {};
+			}),
+		};
+		const stub = createContext({ skillCommands, pendingImages: [], extensionRunner });
+		const controller = new InputController(stub.ctx);
+		const composer = { ownsComposer: false, editor: stub.ctx.editor };
+		const answer = controller.submitText("pending answer", composer);
+		const queued = controller.submitText("queued before clear", composer);
+		// An extension may use /clear to cancel its own pending call, so /clear must not wait behind it.
+		await controller.submitText("/clear", composer);
+		expect(seen).toEqual(["pending answer", "/clear"]);
+		release.resolve();
+		await Promise.all([answer, queued]);
+
+		// The queued submission was made on the cleared branch: it never reaches the extensions and is
+		// handed back with a warning, like the one whose extension call was already running.
+		expect(seen).toEqual(["pending answer", "/clear"]);
+		expect(stub.prompts).toHaveLength(0);
+		expect(stub.showWarning).toHaveBeenCalledTimes(2);
+	});
+
+	it("hands back a queued follow-up whose branch changed before its extension turn", async () => {
+		const release = Promise.withResolvers<void>();
+		const seen: string[] = [];
+		const extensionRunner = {
+			hasHandlers: (event: string) => event === "input",
+			getShortcuts: () => [],
+			emitInput: vi.fn(async (text: string) => {
+				seen.push(text);
+				if (text === "first message") await release.promise;
+				return {};
+			}),
+		};
+		const stub = createContext({
+			skillCommands,
+			pendingImages: [],
+			streaming: true,
+			realEditor: true,
+			extensionRunner,
+		});
+		const controller = new InputController(stub.ctx);
+		const first = controller.submitText("first message", { ownsComposer: false, editor: stub.ctx.editor });
+		stub.ctx.editor.setText("follow up on the old branch");
+		const followUp = controller.handleFollowUp();
+		stub.navigate();
+		release.resolve();
+		await Promise.all([first, followUp]);
+
+		expect(seen).toEqual(["first message"]);
+		expect(stub.prompts).toHaveLength(0);
+		expect(stub.followUps).toHaveLength(0);
+		expect(stub.showWarning).toHaveBeenCalledTimes(2);
+		expect(stub.ctx.editor.getText()).toBe("follow up on the old branch");
 	});
 
 	it("does not run input extensions for a queued follow-up that was cancelled before its turn", async () => {
