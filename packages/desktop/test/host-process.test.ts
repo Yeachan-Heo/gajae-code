@@ -46,6 +46,25 @@ test("shared policy preserves installation roots across entrypoint and host init
 	expect(environment).toEqual(first);
 });
 
+test("shared policy reads the agent directory a terminal from the same environment uses", () => {
+	const home = path.join(os.tmpdir(), "desktop-policy-config-dir");
+	const dataDir = path.join(os.tmpdir(), "desktop-policy-config-dir-app");
+	// Without an explicit agent directory, the terminal's `<HOME>/<GJC_CONFIG_DIR>/agent`, so both read
+	// one config.yml, and with it one `session.ownership.mode`.
+	const custom: Record<string, string | undefined> = { HOME: home, GJC_CONFIG_DIR: ".gjc-dev" };
+	expect(prepareDesktopEnvironment(custom, dataDir)).toBe(path.join(home, ".gjc-dev", "agent"));
+	expect(custom.GJC_CODING_AGENT_DIR).toBe(path.join(home, ".gjc-dev", "agent"));
+	expect(prepareDesktopEnvironment({ HOME: home }, dataDir)).toBe(path.join(home, ".gjc", "agent"));
+	// A name that climbs out of HOME is ignored, as the terminal ignores it.
+	expect(prepareDesktopEnvironment({ HOME: home, GJC_CONFIG_DIR: "../elsewhere" }, dataDir)).toBe(
+		path.join(home, ".gjc", "agent"),
+	);
+	// A shell override of the ownership mode never reaches the app; config.yml decides.
+	const lowered: Record<string, string | undefined> = { HOME: home, GJC_SESSION_OWNERSHIP: "off" };
+	prepareDesktopEnvironment(lowered, dataDir);
+	expect(lowered.GJC_SESSION_OWNERSHIP).toBeUndefined();
+});
+
 test("isolated policy rejects inherited installation roots and stays isolated on reuse", () => {
 	const dataDir = path.join(os.tmpdir(), "desktop-policy-isolated");
 	const environment: Record<string, string | undefined> = {

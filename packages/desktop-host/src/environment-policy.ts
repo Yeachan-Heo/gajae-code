@@ -39,6 +39,18 @@ const sharedRoots = [
 	"XDG_CACHE_HOME",
 ] as const;
 
+/**
+ * The configuration directory name under HOME, as the terminal resolves it: `GJC_CONFIG_DIR`, then
+ * `PI_CONFIG_DIR`, then `.gjc`; a name that climbs out of HOME (`..`) is ignored.
+ */
+function configDirName(roots: ReadonlyArray<readonly [string, string | undefined]>): string {
+	for (const key of ["GJC_CONFIG_DIR", "PI_CONFIG_DIR"]) {
+		const value = roots.find(([name]) => name === key)?.[1]?.trim();
+		if (value && !path.normalize(value).split(/[\\/]/).includes("..")) return value;
+	}
+	return ".gjc";
+}
+
 /** SDK-independent and idempotent: entrypoint and host initialization use the same policy. */
 export function prepareDesktopEnvironment(environment: Record<string, string | undefined>, dataDir: string): string {
 	const isolated = environment.GJC_DESKTOP_ISOLATED === "1";
@@ -64,7 +76,9 @@ export function prepareDesktopEnvironment(environment: Record<string, string | u
 		environment.XDG_CACHE_HOME = path.join(root, "cache");
 	} else {
 		environment.HOME = home;
-		agentDir = path.resolve(explicitAgent || inheritedAgent || path.join(home, ".gjc", "agent"));
+		// The same agent directory a terminal started from this environment uses, so both read one
+		// config.yml (credentials, model profiles and `session.ownership.mode`).
+		agentDir = path.resolve(explicitAgent || inheritedAgent || path.join(home, configDirName(roots), "agent"));
 		for (const [key, value] of roots) if (value !== undefined) environment[key] = value;
 	}
 	environment.USERPROFILE = environment.HOME;
