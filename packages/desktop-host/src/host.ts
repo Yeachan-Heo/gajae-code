@@ -3362,7 +3362,7 @@ export class DesktopHost {
 		} catch (error) {
 			// Held by another process now: the row says so.
 			if (!(error instanceof HeldElsewhere))
-				console.error(`Desktop could not take a conversation back: ${this.#diagnostic(error)}`);
+				logger.error("Desktop could not take a conversation back", { error: this.#diagnostic(error) });
 		}
 	}
 	/** The window shows `id` now: the conversation it showed before is let go of once idle, after the grace. */
@@ -3497,7 +3497,7 @@ export class DesktopHost {
 		} catch (error) {
 			// Another process holds it now; the row is shown read-only.
 			if (this.#held.has(id)) return "held";
-			console.error(`Desktop could not reopen a conversation changed elsewhere: ${this.#diagnostic(error)}`);
+			logger.error("Desktop could not reopen a conversation changed elsewhere", { error: this.#diagnostic(error) });
 			// The app keeps showing the last copy beside the error; selecting again opens a fresh one.
 			return "failed";
 		}
