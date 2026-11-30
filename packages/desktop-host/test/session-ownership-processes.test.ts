@@ -32,6 +32,7 @@ import {
 	installOwnershipPeers,
 	ownershipPeersSupported,
 	ownershipSlot,
+	type Peer,
 	resumeInTerminal,
 } from "./ownership-peers";
 
@@ -351,6 +352,44 @@ describe.if(ownershipPeersSupported)("the app and a terminal on one session", ()
 		expect(continued.connection).toEqual({ state: "connected" });
 		expect(handOver).toHaveBeenCalledTimes(2);
 		expect(handOver.mock.calls[1]?.[2]).toMatchObject({ surface: "app" });
+	}, 60_000);
+
+	test("when the holder changes while Continue here is looked up, the row and the handover name the new one", async () => {
+		const h = await fixture();
+		await h.restart();
+		const first = await holdInTerminal(h.sdkSessionId);
+		let second: Peer | undefined;
+		// While the lookup waits, the first holder exits and a broker-launched host takes the session.
+		vi.spyOn(sdk, "checkSessionHandover").mockImplementation(async error => {
+			await first.kill();
+			second = await holdInTerminal(error.sessionId);
+			const probe = (await probeSessionOwners([error.sessionId])).get(error.sessionId);
+			const holder = probe?.state === "held" ? probe.holder : undefined;
+			return {
+				error: new sdk.SessionHeldError(error.sessionId, holder),
+				target: {
+					sessionId: error.sessionId,
+					agentDir: h.agentDir,
+					cwd: h.projectDir,
+					endpointGeneration: 1,
+					endpointIncarnation: "fixture",
+				},
+			};
+		});
+		const handOver = vi.spyOn(sdk, "handOverSession").mockImplementation(async () => {
+			await second?.kill();
+			return { kind: "closed", claim: undefined };
+		});
+		await h.call("session.select", { sessionId: h.session.id });
+		for (let attempt = 0; attempt < 200 && !h.snapshot().sessions[0]?.connection?.handover; attempt++)
+			await Bun.sleep(20);
+		expect(h.snapshot().sessions[0]?.connection).toEqual({
+			state: "held",
+			holder: { surface: "terminal", pid: second!.pid },
+			handover: true,
+		});
+		await h.call("session.continue", { sessionId: h.session.id });
+		expect(handOver.mock.calls[0]?.[0].holder?.pid).toBe(second!.pid);
 	}, 60_000);
 
 	test("Release frees the conversation for a terminal; Continue here takes it back afterwards", async () => {

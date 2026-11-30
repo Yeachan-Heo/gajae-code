@@ -1372,9 +1372,12 @@ export class DesktopHost {
 		}
 		// Only the refusal this lookup was for: a later one looks up its own holder.
 		if (this.#closed || this.#held.get(metadata.id) !== error) return;
+		if (!check.error) return this.#letGo(metadata);
+		// The check names who holds it now, which may be a newer holder: the row, and the refusal a
+		// Continue here hands over from, are that one's, together with whether it can be handed over.
+		this.#held.set(metadata.id, check.error);
 		if (check.target) this.#handover.add(metadata.id);
 		else this.#handover.delete(metadata.id);
-		if (!check.error) return this.#letGo(metadata);
 		this.#emitRow(metadata);
 	}
 	/**
