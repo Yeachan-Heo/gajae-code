@@ -346,6 +346,12 @@ try {
 - `probeSessionOwners` never takes a claim and never creates files. A held session it reports as `self: true` is one this process holds; opening it again shares that claim.
 - Remote control does not open a second writer: ACP `session/load` and `gjc sdk session send` attach to the holder's endpoint.
 
+**A process that serves several sessions** (an application with one endpoint per session) must not be closed for one of them:
+- Initialize the session's extensions with an `onSessionClose` handler (`InitializeExtensionsOptions`) to answer a broker `session.close` of the session in place. Throw an error with `code: "busy"` to refuse an `ifIdle` close; otherwise resolve, and dispose the session once the SDK calls `onShutdown`. The broker then closes such a session only through its endpoint, never signals the process, and answers `close_refused` when the owner cannot take the close.
+- A broker that predates this would signal the process. Publish endpoints only while `brokerSupportsOwnerSessionClose(agentDir)` is true (it starts the broker on demand), and leave `sdkHostModeSupported` off otherwise.
+- `sdkEndpointAttachedClients(sessionId)` counts the clients attached to the session's endpoint, leaving out observer-only sockets (an idle chat daemon). Use it to keep a session open while a remote client is attached.
+- A process that sanitizes its own `process.env` names the environment a broker it launches starts from with `setBrokerLaunchEnvironment(env)`. The broker outlives the process and launches hosts for other sessions, which should see the user's environment as a terminal-launched broker's hosts do.
+
 ## Model and auth wiring
 
 `createAgentSession()` uses `ModelRegistry` + `AuthStorage` for model selection and API key resolution.
