@@ -8086,6 +8086,8 @@ export class SessionManager {
 	#warnedAdjacentThinkingPersist = false;
 	#closeRetryPending = false;
 	#strictClosePending = false;
+	/** The current strict close has closed (or quarantined) the writer: nothing more is written. */
+	#strictWriterSettled = false;
 	/** Serializes model, SDK, and ACP cwd transitions; dispose joins this tail. */
 	#cwdTransitionTail: Promise<void> = Promise.resolve();
 	#cwdTransitionOwner: symbol | undefined;
@@ -18051,7 +18053,16 @@ export class SessionManager {
 	 */
 	async closeStrict(): Promise<SessionManagerCloseOutcome> {
 		try {
-			const outcome = await this.#closeStrictSession();
+			let outcome: SessionManagerCloseOutcome;
+			try {
+				outcome = await this.#closeStrictSession();
+			} catch (error) {
+				// A close that throws after its writer closed (or was quarantined) writes nothing more,
+				// so the claims must not outlive it. One that throws earlier leaves a writer that can
+				// still write: its claims stay, for the close's retry.
+				if (this.#strictWriterSettled) this.#ownershipClaims.releaseAll();
+				throw error;
+			}
 			// `close_unknown` is terminal for its callers too; only a retryable close keeps its claims,
 			// because the retry still writes under them.
 			if (outcome.kind !== "close_failed_retryable") this.#ownershipClaims.releaseAll();
@@ -18062,6 +18073,7 @@ export class SessionManager {
 	}
 
 	async #closeStrictSession(): Promise<SessionManagerCloseOutcome> {
+		this.#strictWriterSettled = false;
 		this.#beginArtifactClose();
 		this.#strictClosePending = true;
 		await this.closeCwdMoveAdmission();
@@ -18120,6 +18132,7 @@ export class SessionManager {
 				const writer = this.#persistWriter;
 				if (!writer) {
 					this.#flushed = true;
+					this.#strictWriterSettled = true;
 					return;
 				}
 				try {
@@ -18128,6 +18141,8 @@ export class SessionManager {
 					// Outcome is captured from the underlying writer's close state below.
 				}
 				outcome = this.#closeOutcomeFromWriter(writer);
+				// Closed or quarantined: this writer writes nothing more.
+				this.#strictWriterSettled = outcome.kind !== "close_failed_retryable";
 				if (outcome.kind === "closed") {
 					this.#flushed = true;
 					// Confirmed closed: release writer ownership.
@@ -18173,6 +18188,8 @@ export class SessionManager {
 			} catch (error) {
 				observedPersistError = toError(error);
 				outcome = { kind: "close_failed_retryable", error: observedPersistError };
+				// The repair still owes the transcript a write, which the retry makes under the claims.
+				this.#strictWriterSettled = false;
 			}
 		}
 		const unpublishedMutation =
