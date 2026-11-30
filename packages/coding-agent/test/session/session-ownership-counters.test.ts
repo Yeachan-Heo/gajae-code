@@ -206,6 +206,38 @@ describe.if(supported)("a real process", () => {
 		},
 		TIMEOUT_MS,
 	);
+
+	// A signal ends a holder without a release: its claims are not a missed release, so they are
+	// counted apart from `held_at_exit`, and still written.
+	it(
+		"counts the claims a signal ends as held at signal exit",
+		async () => {
+			for (const [signal, code] of [
+				["SIGINT", 130],
+				["SIGTERM", 143],
+				["SIGHUP", 129],
+			] as const) {
+				const home = path.join(root, `home-${signal}`);
+				await fs.mkdir(home, { mode: 0o700 });
+				const env: Record<string, string | undefined> = { ...process.env, HOME: home };
+				for (const key of Object.keys(env))
+					if (key.startsWith("XDG_") || /^(GJC|PI)_(CONFIG|CODING_AGENT)_DIR$/.test(key)) delete env[key];
+				const child = Bun.spawn([process.execPath, holderScript], {
+					cwd: import.meta.dir,
+					env: { ...env, OWNER_SESSION_ID: signal.toLowerCase(), OWNER_SURFACE: "terminal" },
+					stdin: "pipe",
+					stdout: "pipe",
+					stderr: "pipe",
+				});
+				const reader = child.stdout.getReader();
+				expect(new TextDecoder().decode((await reader.read()).value)).toContain('"status":"claimed"');
+				child.kill(signal);
+				expect(await child.exited).toBe(code);
+				expect(recorded(path.join(home, ".gjc", "stats.db"))).toEqual({ claim_taken: 1, held_at_signal_exit: 1 });
+			}
+		},
+		TIMEOUT_MS,
+	);
 });
 
 describe("gjc stats", () => {

@@ -27,7 +27,7 @@ import {
 	tryAcquireFileLock,
 } from "@gajae-code/natives";
 import { recordSessionOwnershipCounts } from "@gajae-code/stats/session-ownership";
-import { getStatsDbPath, getTrustedHomeDir, isEnoent, logger } from "@gajae-code/utils";
+import { getStatsDbPath, getTrustedHomeDir, isEnoent, logger, postmortem } from "@gajae-code/utils";
 import { VERSION } from "@gajae-code/utils/cli-metadata";
 import { observeProcess, processIncarnation } from "../sdk/broker/process-incarnation";
 import {
@@ -379,6 +379,8 @@ interface SessionOwnerRegistry {
 	counters?: Map<SessionOwnershipCounter, number>;
 	/** Counts already written to the stats database, and whether the exit write is armed. */
 	persisted?: { readonly counts: Map<SessionOwnershipCounter, number>; armed: boolean };
+	/** Why the process is exiting, from its shutdown cleanup (`postmortem`); the first reason wins. */
+	exitReason?: string;
 }
 
 /** Versioned, so two copies of this module in one realm share one registry (design §2.5). */
@@ -402,6 +404,7 @@ export function resetSessionOwnershipForTests(): void {
 	const current = registry();
 	current.unavailable = undefined;
 	current.latchReason = undefined;
+	current.exitReason = undefined;
 	current.counters?.clear();
 	current.persisted?.counts.clear();
 	const leaked = [...current.entries.values()];
@@ -412,8 +415,8 @@ export function resetSessionOwnershipForTests(): void {
 
 /**
  * Events counted for the observe phase (design §2.9). Lock-level: `claim_taken` and
- * `claim_released` count locks, not shared references, so a clean process ends with
- * taken - released - held_at_exit = 0.
+ * `claim_released` count locks, not shared references, so a process ends with
+ * taken - released - held_at_exit - held_at_signal_exit = 0.
  */
 export const SESSION_OWNERSHIP_COUNTERS = [
 	"claim_taken",
@@ -431,8 +434,10 @@ export const SESSION_OWNERSHIP_COUNTERS = [
 	"fail_open_other",
 	/** A claim that would refuse the session in enforce (an owners-directory failure), only logged before then. */
 	"claim_failed",
-	/** Locks this process still held when it exited: a missed release. */
+	/** Locks this process still held when it exited on its own: a missed release. */
 	"held_at_exit",
+	/** Locks still held when SIGINT, SIGTERM or SIGHUP ended the process: no release was due. */
+	"held_at_signal_exit",
 	"release_after_deferred_timeout",
 	/** A write to a session whose claim found it held by another process: a refusal under enforce. */
 	"write_while_held",
@@ -458,6 +463,10 @@ export function countSessionOwnershipEvent(name: SessionOwnershipCounter, by = 1
 	current.persisted ??= { counts: new Map(), armed: false };
 	if (current.persisted.armed) return;
 	current.persisted.armed = true;
+	// A signal runs the shutdown cleanup and then exits; the cleanup names the signal before `exit`.
+	postmortem.register("session-ownership-exit-reason", reason => {
+		registry().exitReason ??= reason;
+	});
 	process.once("exit", () => persistSessionOwnershipCounters({ atExit: true }));
 }
 
@@ -469,6 +478,12 @@ export function sessionOwnershipCounters(): Readonly<Record<SessionOwnershipCoun
 	return snapshot;
 }
 
+const SIGNAL_EXIT_REASONS = new Set<string>([
+	postmortem.Reason.SIGINT,
+	postmortem.Reason.SIGTERM,
+	postmortem.Reason.SIGHUP,
+]);
+
 /** Where counts go: the stats database, or under a test home only the path a test names. */
 function countersDbPath(): string | undefined {
 	if (SessionOwnershipTestHooks.homeOverride !== undefined) return SessionOwnershipTestHooks.statsDbPath;
@@ -478,12 +493,18 @@ function countersDbPath(): string | undefined {
 /**
  * Write the counts not yet written to the local stats database (design §2.9). Synchronous, as it
  * runs from the `exit` handler, which also counts the locks still held as `held_at_exit`; it runs
- * after the shutdown cleanup that releases them. Any failure drops the counts: they are local
- * diagnostics, and never leave the machine.
+ * after the shutdown cleanup that releases them. A signal's cleanup does not release them (the
+ * kernel does, at exit), so after SIGINT, SIGTERM or SIGHUP they count as `held_at_signal_exit`
+ * instead, and `held_at_exit` keeps meaning a missed release. Any failure drops the counts: they
+ * are local diagnostics, and never leave the machine.
  */
 export function persistSessionOwnershipCounters(options: { readonly atExit?: boolean } = {}): void {
 	const current = registry();
-	if (options.atExit && current.entries.size > 0) countSessionOwnershipEvent("held_at_exit", current.entries.size);
+	if (options.atExit && current.entries.size > 0)
+		countSessionOwnershipEvent(
+			SIGNAL_EXIT_REASONS.has(current.exitReason ?? "") ? "held_at_signal_exit" : "held_at_exit",
+			current.entries.size,
+		);
 	const counters = current.counters;
 	if (!counters) return;
 	current.persisted ??= { counts: new Map(), armed: false };
