@@ -676,6 +676,41 @@ describe.if(ownershipPeersSupported)("the app and a terminal on one session", ()
 		60_000,
 	);
 
+	test("a follow-up removed from the queue after a write could not be confirmed ends unknown, not handed back", async () => {
+		const h = await fixture();
+		const live = h.created.at(-1)!.session;
+		const turn = h.holdTurn();
+		const running = h.request("prompt", { sessionId: h.session.id, text: "unconfirmed turn" });
+		await turn.entered;
+		// A write of the turn could not be confirmed, and the SDK then removes the queued follow-up (as
+		// when its own run fails to start); `removed` alone would hand its text back.
+		vi.spyOn(sdk, "isEmbeddedWriteUncertain").mockImplementation(session => session === live);
+		const removed = {
+			submissionId: "removed-follow-up",
+			delivery: "followUp",
+			disposition: "removed",
+			reason: "removed",
+		} as const;
+		vi.spyOn(live, "submitUserMessage").mockResolvedValueOnce({
+			submissionId: removed.submissionId,
+			admitted: new Promise(() => {}),
+			execution: Promise.resolve(removed),
+			terminal: Promise.resolve(removed),
+			cancel: () => false,
+		});
+		await h.call("prompt", { sessionId: h.session.id, text: "queued follow-up", deliverAs: "followUp" });
+		const followUp = h.snapshot().deliveries.at(-1)!;
+		turn.release();
+		await running;
+		for (
+			let attempt = 0;
+			attempt < 100 && h.snapshot().deliveries.find(receipt => receipt.id === followUp.id)?.disposition === "queued";
+			attempt++
+		)
+			await Bun.sleep(20);
+		expect(h.snapshot().deliveries.find(receipt => receipt.id === followUp.id)?.disposition).toBe("unknown");
+	}, 60_000);
+
 	test.each([
 		["the transcript is busy", () => new Error("transcript_busy"), "was writing this conversation's transcript"],
 		[

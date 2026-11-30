@@ -4391,6 +4391,18 @@ export class DesktopHost {
 					tracked.dto.cancelable = false;
 					this.#publish(live);
 				};
+				// What a queued input the SDK removed comes to. After a write the store could not confirm,
+				// its text may be in the transcript already: unknown, and never handed back.
+				const removedDisposition = (reason: "cancelled" | "removed" | "refused", handedBack: boolean) =>
+					latchedCopy(live.sdk) === "uncertain"
+						? "unknown"
+						: reason === "cancelled"
+							? handedBack
+								? "removed"
+								: "cancelled"
+							: reason === "refused"
+								? "refused"
+								: "removed";
 				this.#observeDelivery(
 					submission.execution.then(
 						async outcome => {
@@ -4407,14 +4419,7 @@ export class DesktopHost {
 							settle(outcome.disposition);
 							if (outcome.disposition === "removed")
 								await this.#delivery(request.id, {
-									disposition:
-										outcome.reason === "cancelled"
-											? this.#handedBack.has(request.id)
-												? "removed"
-												: "cancelled"
-											: outcome.reason === "refused"
-												? "refused"
-												: "removed",
+									disposition: removedDisposition(outcome.reason, this.#handedBack.has(request.id)),
 								});
 							else await this.#delivery(request.id, { disposition: "accepted" });
 						},
@@ -4446,13 +4451,7 @@ export class DesktopHost {
 						const handedBack = this.#handedBack.delete(request.id);
 						const disposition =
 							outcome.disposition === "removed"
-								? outcome.reason === "cancelled"
-									? handedBack
-										? "removed"
-										: "cancelled"
-									: outcome.reason === "refused"
-										? "refused"
-										: "removed"
+								? removedDisposition(outcome.reason, handedBack)
 								: terminal?.assistant === "error"
 									? // After an uncertain write its text may be in the transcript: not offered again.
 										latchedCopy(live.sdk) === "uncertain"
