@@ -487,9 +487,12 @@ interface ReleaseBudget {
 }
 const RELEASE_BUDGET: ReleaseBudget = { stopMs: RELEASE_STOP_MS, settleMs: RELEASE_SETTLE_MS };
 /**
- * A remote close's Release fits inside the broker's wait for the conversation to be let go of
- * (7 s), itself inside the remote client's default request timeout (10 s): at most 3 s to stop
- * and 1 s to settle, which leaves time to save the final view and end the claim.
+ * A remote close's Release stops and settles on a shorter budget, at most 3 s to stop and 1 s to
+ * settle, so that it usually lets go of the conversation within the broker's wait (7 s), itself
+ * inside the remote client's default request timeout (10 s). This is not a bound on the whole
+ * Release: it first waits for a release or open already in flight, and saving the final view and
+ * the SDK's teardown come after these waits. A Release that runs past the broker's wait still
+ * completes; the broker has then answered `close_refused`.
  */
 const REMOTE_RELEASE_BUDGET: ReleaseBudget = { stopMs: 3_000, settleMs: 1_000 };
 /**
@@ -3442,8 +3445,8 @@ export class DesktopHost {
 	/**
 	 * Releases a conversation whose remote close was accepted and answered. An idle-fenced close
 	 * releases without confirmation, so work that started meanwhile keeps it (the broker then
-	 * reports the close as not taken); any other close is a confirmed Release. Both run on the
-	 * remote budget, inside the broker's wait (`REMOTE_RELEASE_BUDGET`).
+	 * reports the close as not taken); any other close is a confirmed Release. Both stop and settle
+	 * on the remote budget (`REMOTE_RELEASE_BUDGET`).
 	 */
 	#remoteRelease(live: LiveSession): void {
 		const closing = live.remoteClosing;

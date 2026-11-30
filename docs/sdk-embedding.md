@@ -545,9 +545,10 @@ holds the session, and their prompts run in the embedding's own `AgentSession`.
   only while `brokerSupportsOwnerSessionClose(agentDir)` is true (it starts the broker on demand,
   which can take seconds, so bound the wait and reuse the answer), so a remote close is answered
   by the owner; leave `sdkHostModeSupported` off otherwise.
-  The budgets nest: answer the close at once and let go of the session (unregister) within
-  5 seconds; the broker waits 7 seconds for that before answering `close_refused`, inside the
-  client's default 10-second request timeout.
+  The budgets nest: answer the close at once and aim to let go of the session (unregister)
+  within 5 seconds; the broker waits 7 seconds for that, inside the client's default 10-second
+  request timeout. An owner that lets go later still lets go, but the broker has then answered
+  `close_refused`.
 - An embedding that sanitizes its own `process.env` names the environment a broker it launches
   starts from with `setBrokerLaunchEnvironment(env)`. The broker outlives the embedding and
   launches hosts for other sessions, which should see the user's environment as a
