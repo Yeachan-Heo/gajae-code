@@ -20117,6 +20117,11 @@ export class SessionManager {
 			}
 		}
 		const previousLeafId = this.#leafId;
+		const previousRevisions = {
+			entry: this.#entryRevision,
+			leaf: this.#leafRevision,
+			label: this.#labelRevision,
+		};
 		const priorPersistenceError = this.#persistError;
 		this.#fileEntries.push(residentEntry);
 		this.#byId.set(residentEntry.id, residentEntry);
@@ -20148,9 +20153,13 @@ export class SessionManager {
 				throw new Error("Session append rollback lost resident ordering.", { cause: error });
 			this.#byId.delete(residentEntry.id);
 			this.#leafId = previousLeafId;
-			this.#bumpEntryRevision();
-			this.#leafRevision++;
-			if (entry.type === "label") this.#labelRevision++;
+			// The resident state is exactly what it was, so its revisions are too: a
+			// refused append must not read as a mutation to freshness checks. Caches
+			// built while the entry was resident still have to go.
+			this.#entryRevision = previousRevisions.entry;
+			this.#leafRevision = previousRevisions.leaf;
+			this.#labelRevision = previousRevisions.label;
+			this.#resetMaterializedCaches();
 			if (sidecarAppendCharge > 0) activeRuntime?.accountant.release(sidecarAppendCharge);
 			if (sidecarTailCharge > 0) activeRuntime?.tailCache.release(sidecarTailCharge);
 			// The pre-write fence is an expected ownership loss, not an uncertain

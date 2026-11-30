@@ -78,7 +78,7 @@ it.each([
 	}
 });
 
-it("leaves no entry id or title invalidation behind a refused append", async () => {
+it("leaves no entry id, title invalidation or revision advance behind a refused append", async () => {
 	const root = await makeRoot();
 	const manager = SessionManager.create(root, SessionManager.managedDestination(root, path.join(root, "agent")));
 	try {
@@ -91,6 +91,7 @@ it("leaves no entry id or title invalidation behind a refused append", async () 
 		await fs.rename(`${file}.successor`, file);
 		const entriesBefore = manager.getEntries().map(entry => entry.id);
 		const leafBefore = manager.getLeafId();
+		const revisionsBefore = manager.revisionSnapshot();
 		const titleGeneration = beginSessionTitleGeneration(manager);
 		const loser = { role: "user" as const, content: "loser", timestamp: 2 };
 
@@ -102,6 +103,7 @@ it("leaves no entry id or title invalidation behind a refused append", async () 
 		expect(getSessionMessageEntryId(loser)).toBeUndefined();
 		// A pending title regeneration is still current: no newer user message landed.
 		expect(isSessionTitleGenerationCurrent(manager, titleGeneration)).toBe(true);
+		expect(manager.revisionSnapshot()).toEqual(revisionsBefore);
 		expect(await Bun.file(file).text()).toBe(winner);
 	} finally {
 		await manager.closeStrict();

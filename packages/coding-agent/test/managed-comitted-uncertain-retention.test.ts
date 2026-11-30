@@ -59,6 +59,7 @@ describe("retention after an uncertain managed append", () => {
 			throw new ManagedCommittedMutationError("append", new Error("committed_outcome_uncertain"));
 		});
 
+		const revisionsBefore = manager.revisionSnapshot();
 		const titleGeneration = beginSessionTitleGeneration(manager);
 		const attempt = { role: "user" as const, content: "attempt", timestamp: 2 };
 		let thrown: unknown;
@@ -81,6 +82,9 @@ describe("retention after an uncertain managed append", () => {
 		// mutation: unlike a refusal, it keeps every append side effect.
 		expect(getSessionMessageEntryId(attempt)).toBe(failure.entryId);
 		expect(isSessionTitleGenerationCurrent(manager, titleGeneration)).toBe(false);
+		const revisionsAfter = manager.revisionSnapshot();
+		expect(revisionsAfter.entry).toBeGreaterThan(revisionsBefore.entry);
+		expect(revisionsAfter.leaf).toBeGreaterThan(revisionsBefore.leaf);
 		// Armed: the retained effect only reaches disk through a full rewrite.
 		expect(manager.captureState().needsFullRewriteOnNextPersist).toBe(true);
 		// A definite failure surfaces as a different error class entirely
