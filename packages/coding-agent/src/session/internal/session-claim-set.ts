@@ -13,6 +13,7 @@ import type { SessionManager } from "../session-manager";
 import {
 	claimSessionOwner,
 	countSessionOwnershipEvent,
+	noteSessionOwnershipFailOpen,
 	probeSessionOwners,
 	recordSessionTranscript,
 	releaseSessionAdmissions,
@@ -121,6 +122,14 @@ export async function attemptSessionClaim(
 				});
 			return { status: "held", holder: result.holder };
 		}
+		// A turn start's re-attempt that times out has its own notice (`AgentSession`).
+		if (ownership.mode === "enforce" && !(result.reason === "timed_out" && previous))
+			noteSessionOwnershipFailOpen(
+				result.reason,
+				result.code,
+				ownership.surface,
+				() => liveSessionOwnershipModeFor("enforce") === "enforce",
+			);
 		return { status: "none", skipped: result.reason };
 	} catch (error) {
 		if (previous?.status !== "failed") {

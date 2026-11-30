@@ -381,6 +381,10 @@ interface SessionOwnerRegistry {
 	persisted?: { readonly counts: Map<SessionOwnershipCounter, number>; armed: boolean };
 	/** Why the process is exiting, from its shutdown cleanup (`postmortem`); the first reason wins. */
 	exitReason?: string;
+	/** This process's fail-open notice, once raised ({@link noteSessionOwnershipFailOpen}). */
+	failOpenNotice?: { readonly message: string; readonly terminal: boolean; delivered: boolean; exitArmed?: boolean };
+	/** Where the TUI shows the notice ({@link setSessionOwnershipNoticeSink}). */
+	noticeSink?: (message: string) => void;
 }
 
 /** Versioned, so two copies of this module in one realm share one registry (design §2.5). */
@@ -405,6 +409,8 @@ export function resetSessionOwnershipForTests(): void {
 	current.unavailable = undefined;
 	current.latchReason = undefined;
 	current.exitReason = undefined;
+	current.failOpenNotice = undefined;
+	current.noticeSink = undefined;
 	current.counters?.clear();
 	current.persisted?.counts.clear();
 	const leaked = [...current.entries.values()];
@@ -654,6 +660,82 @@ function failOpen(
 		countSessionOwnershipEvent(failOpenCounter(reason, code));
 	}
 	return { status: "skipped", reason, code };
+}
+
+/** The fail-open notice of design §3.3, naming why the claim could not lock. */
+export function sessionOwnershipFailOpenNotice(reason: "unavailable" | "timed_out", code: string | undefined): string {
+	const why =
+		reason === "timed_out"
+			? "the lock timed out"
+			: code === "unsupported_platform"
+				? `session locks are not supported on ${process.platform}`
+				: `the filesystem offers no usable lock${code ? `: ${code}` : ""}`;
+	return `gjc can't check whether other processes have sessions open on this system (${why}). Sessions open as before.`;
+}
+
+/**
+ * A claim failed open: under `enforce` (`enforced`, read only until the notice is raised), say so
+ * once per process (design §2.7). The TUI shows it as a warning through its sink; every other
+ * surface writes it to stderr, never stdout, which ACP and `-p --mode json` use for data. A claim
+ * made as `terminal` (the TUI, and its `--resume` picker before the process surface is set) is held
+ * until the TUI registers its sink, or goes to stderr at exit if none ever does. An unsupported
+ * platform (Windows) never changes, so its notice is shown once per install, not per process.
+ */
+export function noteSessionOwnershipFailOpen(
+	reason: "unavailable" | "timed_out",
+	code: string | undefined,
+	surface: SessionOwnerSurface,
+	enforced: () => boolean,
+): void {
+	const current = registry();
+	if (current.failOpenNotice || !enforced()) return;
+	const message = sessionOwnershipFailOpenNotice(reason, code);
+	const shown = code === "unsupported_platform" && !firstUnsupportedPlatformNotice();
+	current.failOpenNotice = { message, terminal: surface === "terminal", delivered: shown };
+	deliverFailOpenNotice(current);
+}
+
+/**
+ * Whether this install has not shown the unsupported-platform notice yet, claiming it if so: an empty
+ * marker, created exclusively and without following a link, beside the owners directory the claim
+ * just prepared. A marker that cannot be created lets the notice show (once per process).
+ */
+function firstUnsupportedPlatformNotice(): boolean {
+	const marker = path.join(path.dirname(sessionOwnersDirectory()), "session-ownership-unsupported.notice");
+	const flags = fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | (fs.constants.O_NOFOLLOW ?? 0);
+	try {
+		fs.closeSync(fs.openSync(marker, flags, 0o600));
+		return true;
+	} catch (error) {
+		return (error as { code?: unknown }).code !== "EEXIST";
+	}
+}
+
+/** Where the TUI shows the fail-open notice; a notice raised before this is shown now. */
+export function setSessionOwnershipNoticeSink(sink: ((message: string) => void) | undefined): void {
+	const current = registry();
+	current.noticeSink = sink;
+	deliverFailOpenNotice(current);
+}
+
+function deliverFailOpenNotice(current: SessionOwnerRegistry): void {
+	const notice = current.failOpenNotice;
+	if (!notice || notice.delivered) return;
+	if (current.noticeSink) {
+		notice.delivered = true;
+		current.noticeSink(notice.message);
+	} else if (!notice.terminal) {
+		notice.delivered = true;
+		process.stderr.write(`warning: ${notice.message}\n`);
+	} else if (!notice.exitArmed) {
+		// A terminal claim whose TUI never started (a cancelled picker, an early failure).
+		notice.exitArmed = true;
+		process.once("exit", () => {
+			if (notice.delivered) return;
+			notice.delivered = true;
+			process.stderr.write(`warning: ${notice.message}\n`);
+		});
+	}
 }
 
 /**

@@ -2,7 +2,7 @@
  * The per-manager claim set and the release table of the single-owner design (§2.5), driven through
  * real SessionManager rotations and real claims in the test preload's isolated home.
  */
-import { afterEach, describe, expect, it, vi } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fsSync from "node:fs";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
@@ -10,6 +10,7 @@ import * as path from "node:path";
 import { FileLockAcquireStatus, FileLockProbeState, probeFileLock, tryAcquireFileLock } from "@gajae-code/natives";
 import { logger } from "@gajae-code/utils";
 import {
+	attemptSessionClaim,
 	SessionClaimSet,
 	SessionWriteWithoutClaimError,
 	sessionClaimSetOf,
@@ -25,6 +26,8 @@ import {
 	SessionOwnershipTestHooks,
 	sessionOwnersDirectory,
 	sessionOwnershipCounters,
+	sessionOwnershipFailOpenNotice,
+	setSessionOwnershipNoticeSink,
 } from "../../src/session/session-ownership";
 import {
 	FileSessionStorage,
@@ -723,5 +726,79 @@ describe("with ownership off", () => {
 			delete SessionOwnershipTestHooks.mode;
 			delete SessionOwnershipTestHooks.lockBackend;
 		}
+	});
+});
+
+describe("the fail-open notice", () => {
+	const failing = (code: string, status = FileLockAcquireStatus.Unavailable) => ({
+		tryAcquire: async () => ({ status, code }),
+		probe: async () => ({ state: FileLockProbeState.Free }),
+	});
+	const enforce = { surface: "terminal", mode: "enforce" } as const;
+	let preloadHome: string | undefined;
+	let written: string[];
+
+	beforeEach(async () => {
+		const home = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "gjc-fail-open-notice-")));
+		roots.push(home);
+		preloadHome = SessionOwnershipTestHooks.homeOverride;
+		SessionOwnershipTestHooks.homeOverride = home;
+		written = [];
+		vi.spyOn(process.stderr, "write").mockImplementation(chunk => {
+			written.push(String(chunk));
+			return true;
+		});
+	});
+
+	afterEach(() => {
+		SessionOwnershipTestHooks.homeOverride = preloadHome;
+		delete SessionOwnershipTestHooks.lockBackend;
+		delete SessionOwnershipTestHooks.mode;
+		vi.restoreAllMocks();
+	});
+
+	it("is shown once per process under enforce, through the TUI's sink once it registers", async () => {
+		SessionOwnershipTestHooks.lockBackend = failing("ENOLCK");
+		const shown: string[] = [];
+		expect(await attemptSessionClaim(enforce, "first")).toEqual({ status: "none", skipped: "unavailable" });
+		await attemptSessionClaim(enforce, "second");
+		// A terminal claim holds the notice for the TUI instead of writing over its screen.
+		expect(written).toEqual([]);
+		setSessionOwnershipNoticeSink(message => shown.push(message));
+		await attemptSessionClaim(enforce, "third");
+		expect(shown).toEqual([sessionOwnershipFailOpenNotice("unavailable", "ENOLCK")]);
+		expect(shown[0]).toContain("Sessions open as before.");
+	});
+
+	it("goes to stderr on other surfaces, and is quiet in observe and off", async () => {
+		SessionOwnershipTestHooks.lockBackend = failing("ENOLCK");
+		await attemptSessionClaim({ surface: "print", mode: "observe" }, "observed");
+		await attemptSessionClaim({ surface: "print", mode: "off" }, "off");
+		expect(written).toEqual([]);
+		await attemptSessionClaim({ surface: "print", mode: "enforce" }, "enforced");
+		expect(written).toEqual([`warning: ${sessionOwnershipFailOpenNotice("unavailable", "ENOLCK")}\n`]);
+	});
+
+	it("is shown once per install on an unsupported platform", async () => {
+		SessionOwnershipTestHooks.lockBackend = failing("unsupported_platform");
+		const notice = `warning: ${sessionOwnershipFailOpenNotice("unavailable", "unsupported_platform")}\n`;
+		await attemptSessionClaim({ surface: "print", mode: "enforce" }, "first-process");
+		expect(written).toEqual([notice]);
+		// A later process of the same install: its registry starts over, the marker stays.
+		resetSessionOwnershipForTests();
+		SessionOwnershipTestHooks.lockBackend = failing("unsupported_platform");
+		await attemptSessionClaim({ surface: "print", mode: "enforce" }, "second-process");
+		expect(written).toEqual([notice]);
+	});
+
+	it("leaves a turn start's timed-out re-attempt to the turn's own notice", async () => {
+		SessionOwnershipTestHooks.lockBackend = failing("timed_out", FileLockAcquireStatus.TimedOut);
+		const shown: string[] = [];
+		setSessionOwnershipNoticeSink(message => shown.push(message));
+		const again = await attemptSessionClaim(enforce, "stalled", { status: "none", skipped: "timed_out" });
+		expect(again).toEqual({ status: "none", skipped: "timed_out" });
+		expect(shown).toEqual([]);
+		await attemptSessionClaim(enforce, "stalled-open");
+		expect(shown).toEqual([sessionOwnershipFailOpenNotice("timed_out", "timed_out")]);
 	});
 });

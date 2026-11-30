@@ -123,6 +123,7 @@ import {
 	sessionOwnerHolderPhrase,
 	sessionOwnerSurface,
 	setSessionOwnerSurface,
+	setSessionOwnershipNoticeSink,
 } from "./session/session-ownership";
 import { dropProjectSuppliedSessionOwnershipOverride, sessionOwnershipModeFor } from "./session/session-ownership-mode";
 import { resolveStartupAuthConfig } from "./session/startup-auth-config";
@@ -1176,6 +1177,8 @@ export async function runInteractiveMode(
 			mode.showStatus(notify.message);
 		}
 	}
+	// A session claim that could not lock under enforce (design §2.7): shown once, as startup notices are.
+	setSessionOwnershipNoticeSink(message => mode.showWarning(message));
 
 	// Open model selector on startup if session has no model and a fallback message.
 	if (options?.openModelSelectorWithFallback) {
