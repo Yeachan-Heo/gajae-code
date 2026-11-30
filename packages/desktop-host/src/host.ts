@@ -909,7 +909,6 @@ export class DesktopHost {
 		this.#createSession = options.createSession ?? createAgentSession;
 		this.#releaseTimings = { ...RELEASE_TIMINGS, ...options.releaseTimings };
 		this.#remoteControl = options.remoteControl === true;
-		if (this.#remoteControl) void this.#ownerCloseAnswer();
 	}
 	#redact(text: string): string {
 		for (const secret of this.#secrets) text = text.split(secret).join("[redacted]");
@@ -942,6 +941,9 @@ export class DesktopHost {
 		if (process.env.GJC_DESKTOP_ISOLATED === "1")
 			await fs.mkdir(path.join(this.dataDir, "home"), { recursive: true, mode: 0o700 });
 		setAgentDir(agentDir);
+		// Ask the broker about owner-routed close now that the agent directory is settled, so the
+		// answer is ready before the first conversation opens (`#ownerCloseAnswer`).
+		if (this.#remoteControl) void this.#ownerCloseAnswer();
 		// Ask the SDK where its store is instead of rebuilding the path: the default
 		// agent directory can route sessions through the XDG data lane.
 		const sessionsRoot = getSessionsDir(agentDir);
@@ -3381,7 +3383,7 @@ export class DesktopHost {
 	}
 	/**
 	 * The broker's answer about owner-routed close, asked once and reused for a minute; the Host
-	 * asks first as it starts, so the broker is started on demand (as a terminal starts it) before
+	 * asks first as it initializes (once the agent directory is settled), so the broker is started on demand (as a terminal starts it) before
 	 * the first conversation opens. A failed answer is asked again at the next open. An answer
 	 * reused after the broker was replaced is still safe: see `#remoteControlled`.
 	 */
