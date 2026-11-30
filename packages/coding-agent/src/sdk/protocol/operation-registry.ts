@@ -407,16 +407,20 @@ function controlErrors(id: string): string[] {
 		],
 		C08: ["action_claimed", "terminal_uncertain"],
 		C13: ["invalid_request", "busy", "default_model_selection_recovery"],
+		// C21 (compaction), C47 (context clear) and C42 (an active-tool change that records an MCP
+		// selection) write to the session: under enforce, a session another process now holds
+		// refuses them with `live_session` and its holder, as a turn is refused; appended too.
+		C21: ["invalid_request", "busy", "live_session"],
 		C36: ["revision_conflict", "secret_input_forbidden"],
 		C38: ["authentication_failed", "provider_required"],
 		C39: ["provider_required", "registration_failed"],
 		C40: ["provider_required", "registration_failed"],
-		C42: ["unknown_tool", "required_tool", "revision_conflict"],
+		C42: ["unknown_tool", "required_tool", "revision_conflict", "live_session"],
 		C43: ["already_delivered", "resource_gone", "revision_conflict"],
 		C44: ["already_delivered", "invalid_position", "resource_gone"],
 		C45: ["already_delivered", "invalid_message", "resource_gone"],
 		C46: ["unknown_extension", "reload_failed", "revision_conflict"],
-		C47: ["busy", "clear_failed"],
+		C47: ["busy", "clear_failed", "live_session"],
 		C48: ["live_session", "not_found", "delete_refused"],
 		C49: ["invalid_path", "busy", "reload_failed"],
 		C50: ["nothing_to_retry", "busy"],

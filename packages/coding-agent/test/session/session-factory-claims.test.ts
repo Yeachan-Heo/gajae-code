@@ -17,6 +17,7 @@ import { FileLockAcquireStatus, FileLockProbeState, probeFileLock, tryAcquireFil
 import { Container, getTerminalId, TUI } from "@gajae-code/tui";
 import { getAgentDir, getTerminalSessionsDir } from "@gajae-code/utils";
 import type { Subprocess } from "bun";
+import * as z from "zod/v4";
 import { VirtualTerminal } from "../../../tui/test/virtual-terminal";
 import type { Args } from "../../src/cli/args";
 import { deleteSessionPickerCandidate } from "../../src/cli/session-picker";
@@ -33,7 +34,7 @@ import { SelectorController } from "../../src/modes/controllers/selector-control
 import { initTheme } from "../../src/modes/theme/theme";
 import type { InteractiveModeContext } from "../../src/modes/types";
 import { createAgentSession, probeSessionOwners } from "../../src/sdk";
-import { AgentSession, type AgentSessionEvent } from "../../src/session/agent-session";
+import { AgentSession, type AgentSessionConfig, type AgentSessionEvent } from "../../src/session/agent-session";
 import { AuthStorage } from "../../src/session/auth-storage";
 import { ManagedSessionDescendantStore } from "../../src/session/internal/managed-session-storage";
 import {
@@ -1048,7 +1049,11 @@ const turnSessions: AgentSession[] = [];
 const authStores: AuthStorage[] = [];
 
 /** An AgentSession on `manager` whose model answers every turn, counting the turns that reach it. */
-async function turnSession(manager: SessionManager, settings: Record<string, unknown> = {}) {
+async function turnSession(
+	manager: SessionManager,
+	settings: Record<string, unknown> = {},
+	config: Partial<AgentSessionConfig> = {},
+) {
 	const auth = await AuthStorage.create(path.join(roots.at(-1)!, `auth-${authStores.length}.db`));
 	authStores.push(auth);
 	auth.setRuntimeApiKey("anthropic", "test-key");
@@ -1074,6 +1079,7 @@ async function turnSession(manager: SessionManager, settings: Record<string, unk
 		sessionManager: manager,
 		settings: Settings.isolated({ "compaction.enabled": false, ...settings }),
 		modelRegistry: new ModelRegistry(auth, path.join(roots.at(-1)!, "models.yml")),
+		...config,
 	});
 	turnSessions.push(session);
 	const notices: string[] = [];
@@ -1607,7 +1613,7 @@ async function compactableConversation(cwd: string, destination: SessionDestinat
  * outcome is `held`. `kind` picks gjc's managed store or a `--session-dir` transcript, which has no
  * identity fence underneath, so only the claim keeps A from appending beside B.
  */
-async function heldAfterRefusedTurn(kind: "managed" | "explicit") {
+async function heldAfterRefusedTurn(kind: "managed" | "explicit", config: Partial<AgentSessionConfig> = {}) {
 	const place = await workspace();
 	const destination =
 		kind === "managed" ? place.destination : SessionManager.explicitDestination(path.join(place.root, "explicit"));
@@ -1616,7 +1622,7 @@ async function heldAfterRefusedTurn(kind: "managed" | "explicit") {
 	const stall = { on: true };
 	SessionOwnershipTestHooks.lockBackend = stallingLocks(stall);
 	const manager = keep(await SessionManager.open(file, destination));
-	const turn = await turnSession(manager, compactable);
+	const turn = await turnSession(manager, compactable, config);
 	stall.on = false;
 	const pid = await holdInAnotherProcess(id);
 	setSystemTime(Date.now() + RECLAIM_BACKOFF_BASE_MS + 1);
@@ -1697,6 +1703,31 @@ describe.if(supported)("history transitions on a session another process now hol
 			holder: { pid },
 		});
 		expect([summarize.mock.calls.length, manager.getLeafId()]).toEqual([0, leaf]);
+		await manager.flush();
+		expect(await fs.readFile(file)).toEqual(before);
+	});
+
+	it("an active-tool change that records an MCP selection is refused with the holder (tools.active.set)", async () => {
+		const lookup = {
+			name: "mcp__held_lookup",
+			label: "Lookup",
+			description: "An MCP tool whose selection the session records",
+			parameters: z.object({}),
+			mcpServerName: "held",
+			mcpToolName: "lookup",
+			async execute(): Promise<never> {
+				throw new Error("not called");
+			},
+		};
+		const { session, manager, file, pid, before } = await heldAfterRefusedTurn("explicit", {
+			mcpDiscoveryEnabled: true,
+			toolRegistry: new Map([[lookup.name, lookup]]),
+			rebuildSystemPrompt: async names => ({ systemPrompt: [`tools:${names.join(",")}`] }),
+		});
+		await expect(session.setActiveToolsByName([lookup.name])).rejects.toMatchObject({
+			code: "session_held",
+			holder: { pid },
+		});
 		await manager.flush();
 		expect(await fs.readFile(file)).toEqual(before);
 	});
