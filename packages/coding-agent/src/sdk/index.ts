@@ -80,6 +80,7 @@ export type {
 	ExternalPermissionRequest,
 	ExternalPermissionResponseInput,
 } from "./host/external-permissions";
+export { sdkEndpointAttachedClients } from "./host/websocket-transport";
 export * from "./image-input";
 export * from "./job-observation";
 export * as lifecycle from "./lifecycle";
