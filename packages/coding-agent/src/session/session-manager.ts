@@ -1990,10 +1990,15 @@ function isPreWriteIdentityRefusal(error: unknown): boolean {
 
 /**
  * The native write gave up waiting for another writer's hold on the transcript, before writing
- * anything. A retryable refusal: it neither latches a persistence failure nor stops the writer.
+ * anything: `transcript_busy` from the Linux in-place write, or the exact replacement's
+ * `destination_busy` (it renames nothing before its bounded lock wait) elsewhere. A retryable
+ * refusal: it neither latches a persistence failure nor stops the writer.
  */
 function isTranscriptBusy(error: unknown): boolean {
-	return error instanceof Error && error.message === "transcript_busy";
+	return (
+		error instanceof Error &&
+		(error.message === "transcript_busy" || error.message === "managed_replace_failed:destination_busy")
+	);
 }
 
 /**

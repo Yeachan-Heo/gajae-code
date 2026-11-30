@@ -89,7 +89,7 @@ Claims decide who may write. The managed store (gjc's own session storage under 
 - **Off Linux (macOS, Windows).** The native in-place append and replacement exist only on Linux; elsewhere they report `unsupported_platform`, and the store takes another path without the in-place transcript lock:
   1. It checks the transcript's identity in TypeScript.
   2. It copies the whole transcript into a staged file beside it, checking the identity and digest before and after the copy, and adds the new bytes there.
-  3. It swaps the staged file in with the native exact replacement, which checks the destination's identity and digest once more just before the swap. On macOS it holds an exclusive `flock` on the destination for that check and swap, and verifies both names after the swap.
+  3. It swaps the staged file in with the native exact replacement, which checks the destination's identity and digest once more just before the swap. On macOS it holds an exclusive `flock` on the destination for that check and swap, and verifies both names after the swap. It waits at most 2 seconds for that lock, as the Linux write does, and then fails before renaming anything with `destination_busy`, which the session treats as a busy transcript.
 
   On macOS every gjc writer of the transcript goes through that locked check, so two gjc writers cannot both win: the second one's recheck under the lock finds the first one's file and is refused before it writes. On Windows the swap holds the destination open with read and delete sharing but takes no exclusive lock, so two concurrent swaps are not ruled out there, and claims fail open there too.
 - **Residual windows.** These checks narrow a race; they do not close it for a writer that takes no lock:
@@ -111,7 +111,7 @@ The stop is for a refusal before writing: nothing from the refused write reached
 Two other outcomes are not the stop:
 
 - **Uncertain writes.** A change found after the bytes were written is not a refusal, and the write may have landed. On Linux that is `identity_changed_after_write`; on macOS it is a mismatch found by the check after the swap. It is reported as `ManagedCommittedMutationError` (`managed_append_committed_outcome_uncertain` or `managed_replace_committed_outcome_uncertain`).
-- **A busy transcript.** `transcript_busy` is retryable and does not latch.
+- **A busy transcript.** `transcript_busy` (Linux) or `destination_busy` (the exact replacement elsewhere) is retryable and does not latch.
 
 Under the default `enforce` a second gjc writer is refused before it opens, so the stop means a writer that ownership could not see:
 
