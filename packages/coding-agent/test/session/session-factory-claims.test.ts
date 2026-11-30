@@ -1623,6 +1623,8 @@ async function heldAfterRefusedTurn(kind: "managed" | "explicit", config: Partia
 	SessionOwnershipTestHooks.lockBackend = stallingLocks(stall);
 	const manager = keep(await SessionManager.open(file, destination));
 	const turn = await turnSession(manager, compactable, config);
+	// The conversation in memory too, as a resumed session has it, so a clear has history to drop.
+	turn.session.agent.replaceMessages(manager.buildSessionContext().messages);
 	stall.on = false;
 	const pid = await holdInAnotherProcess(id);
 	setSystemTime(Date.now() + RECLAIM_BACKOFF_BASE_MS + 1);
@@ -1648,7 +1650,16 @@ describe.if(supported)("history transitions on a session another process now hol
 			const { session, manager, file, id, pid, before } = await heldAfterRefusedTurn(kind);
 			const summarize = stubSummarizer();
 			const messages = session.messages.length;
+			expect(messages).toBeGreaterThan(0);
 
+			// A write the transition makes to the session it began in reaches the claim set's own
+			// gate, even with the early checks below out of the way.
+			{
+				using _transition = sessionClaimSetOf(manager).transition();
+				expect(() => manager.appendCustomEntry("inside-transition", { note: "over the holder" })).toThrow(
+					SessionHeldError,
+				);
+			}
 			await expect(session.compact()).rejects.toMatchObject({
 				code: "session_held",
 				holder: { surface: "terminal", pid },
@@ -1732,13 +1743,28 @@ describe.if(supported)("history transitions on a session another process now hol
 		expect(await fs.readFile(file)).toEqual(before);
 	});
 
-	it("/new and fork still leave a held session for a writable successor; the original stays its holder's", async () => {
-		for (const leave of ["new", "fork"] as const) {
-			const { session, manager, file, id, turns, before } = await heldAfterRefusedTurn("managed");
-			expect(await (leave === "new" ? session.newSession() : session.fork())).toBe(true);
+	it("/new, fork, branch and handoff still leave a held session for a writable successor; the original stays its holder's", async () => {
+		vi.spyOn(compactionModule, "generateHandoff").mockResolvedValue("## Goal\nContinue");
+		const leave = {
+			new: async (session: AgentSession) => expect(await session.newSession()).toBe(true),
+			fork: async (session: AgentSession) => expect(await session.fork()).toBe(true),
+			branch: async (session: AgentSession, manager: SessionManager) => {
+				const entry = manager
+					.getBranch()
+					.find(item => item.type === "message" && item.message.role === "user" && item.parentId !== null);
+				if (!entry) throw new Error("expected a user entry to branch from");
+				expect((await session.branch(entry.id)).cancelled).toBe(false);
+			},
+			handoff: async (session: AgentSession) => expect(await session.handoff()).toBeDefined(),
+		};
+		for (const [kind, way] of ["managed", "explicit"].flatMap(kind =>
+			Object.keys(leave).map(way => [kind, way] as ["managed" | "explicit", keyof typeof leave]),
+		)) {
+			const { session, manager, file, id, turns, before } = await heldAfterRefusedTurn(kind);
+			await leave[way](session, manager);
 			const successor = manager.getSessionId();
 			expect(successor).not.toBe(id);
-			await session.prompt(`in the ${leave} session`);
+			await session.prompt(`in the ${way} session (${kind})`);
 			expect([turns(), await ownedHere(successor), await ownedHere(id)]).toEqual([1, true, false]);
 			expect(await fs.readFile(file)).toEqual(before);
 			await stopHolder();
