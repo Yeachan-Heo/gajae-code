@@ -66,6 +66,7 @@ export type { SlashCommandResult, SlashCommandRuntime } from "../slash-commands/
 export * from "./activity-controls";
 
 export * from "./authorization-controls";
+export { brokerSupportsOwnerSessionClose } from "./broker/ensure";
 export * as btw from "./btw";
 export * as bus from "./bus";
 export * from "./composer-observation";

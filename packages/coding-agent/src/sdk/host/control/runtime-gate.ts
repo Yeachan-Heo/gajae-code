@@ -1,5 +1,6 @@
 import { logger } from "@gajae-code/utils";
 import { publishedRuntimeAbortCapability } from "../../broker/runtime-abort-capability";
+import { publishedRuntimeCloseCapability } from "../../broker/runtime-close-capability";
 import { findOperation } from "../../protocol/operation-registry";
 import {
 	MAX_DURABLE_TERMINAL_RESERVATIONS,
@@ -254,10 +255,12 @@ function redactObservedInput(input: Record<string, unknown>): Record<string, unk
  * Runtime-local authority check for the Broker-only graceful close executor.
  *
  * A lifecycle child receives GJC_LIFECYCLE_REQUEST_ID from the Broker launch
- * environment. Generic SDK requests never receive that private marker.
+ * environment. A process whose in-process owner closes its sessions in place
+ * expects the marker it published in its own index registrations
+ * (`runtime-close-capability.ts`). Generic SDK requests never receive either.
  */
 export function hasBrokerRuntimeCloseCapability(input: unknown): boolean {
-	const expected = EXPECTED_BROKER_RUNTIME_CLOSE_CAPABILITY;
+	const expected = EXPECTED_BROKER_RUNTIME_CLOSE_CAPABILITY || publishedRuntimeCloseCapability();
 	const actual = brokerRuntimeCloseCapability(input);
 	return typeof expected === "string" && expected.length > 0 && actual === expected;
 }
