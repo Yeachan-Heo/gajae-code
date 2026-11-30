@@ -220,6 +220,8 @@ type AppHost = {
 	release(): void;
 	/** The app's own prompt in a conversation, as typed in the window (not awaited). */
 	prompt(conversation: string, text: string): void;
+	/** A turn an extension starts in the session with this SDK id (not awaited). */
+	extensionTurn(sessionId: string, text: string): void;
 	kill(): Promise<void>;
 };
 
@@ -279,6 +281,10 @@ async function startAppHost(
 		},
 		prompt: (conversation, text) => {
 			child.stdin.write(`prompt ${conversation} ${text}\n`);
+			child.stdin.flush();
+		},
+		extensionTurn: (sessionId, text) => {
+			child.stdin.write(`extension-turn ${sessionId} ${text}\n`);
 			child.stdin.flush();
 		},
 		kill: async () => {
@@ -717,6 +723,25 @@ test.if(supported)(
 		);
 		const ended = Date.now();
 		// Let go of after the grace, not held for the remote window.
+		await waitFor(async () => heldBy(await owners(f))[c!.sessionId] === undefined, "the app to let go of C");
+		expect(Date.now() - ended).toBeLessThan(RELEASE.backgroundIdleMs - 1_000);
+	},
+	180_000,
+);
+
+test.if(supported)(
+	"a turn an extension starts, with no request of the app's in flight, does not count as remote use",
+	async () => {
+		const f = await startFixture(2);
+		const [c, d] = f.conversations;
+		const app = await startAppHost(f, [c!.id, d!.id], RELEASE);
+		app.extensionTurn(c!.sessionId, "extension turn");
+		await waitFor(
+			async () =>
+				((await app.snapshot()).find(session => session.id === c!.id)?.userTexts ?? []).includes("extension turn"),
+			"the extension's turn to run",
+		);
+		const ended = Date.now();
 		await waitFor(async () => heldBy(await owners(f))[c!.sessionId] === undefined, "the app to let go of C");
 		expect(Date.now() - ended).toBeLessThan(RELEASE.backgroundIdleMs - 1_000);
 	},

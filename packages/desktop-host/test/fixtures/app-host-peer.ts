@@ -12,7 +12,8 @@
  *
  * On stdin, the line `snapshot` prints `{"status":"snapshot","sessions":[…]}`: each conversation's
  * id, connection and user turns, as the app shows them, `release` ends a held turn, and
- * `prompt <conversation> <text>` sends the app's own prompt. Models are
+ * `prompt <conversation> <text>` sends the app's own prompt, and `extension-turn <SDK session id>
+ * <text>` starts a turn as an extension does. Models are
  * not refreshed; the model is a local mock that answers every turn with `answer`, holding a turn
  * whose prompt says `[hold]` when `PEER_HOLD_MARKER` names a file to write once it holds.
  */
@@ -22,7 +23,11 @@ import { registerCustomApi } from "@gajae-code/ai";
 import { createMockModel } from "@gajae-code/ai/providers/mock";
 import { setModelPresetRegistryDisabled } from "@gajae-code/coding-agent/config/model-preset-registry";
 import { ModelRegistry } from "@gajae-code/coding-agent/config/model-registry";
-import { type CreateAgentSessionOptions, createAgentSession } from "@gajae-code/coding-agent/sdk";
+import {
+	type CreateAgentSessionOptions,
+	type CreateAgentSessionResult,
+	createAgentSession,
+} from "@gajae-code/coding-agent/sdk";
 import { sessionOwnersDirectory } from "../../../coding-agent/src/session/session-ownership";
 import { DesktopHost } from "../../src/host";
 import { type DesktopFrame, parseRequest } from "../../src/protocol";
@@ -61,6 +66,8 @@ const model = createMockModel({
 Object.defineProperty(model, "api", { value: api });
 registerCustomApi(api, model.stream, api);
 const frames: DesktopFrame[] = [];
+/** Every session the Host opened, for `extension-turn`. */
+const sessions: Array<CreateAgentSessionResult["session"]> = [];
 const host = new DesktopHost({
 	dataDir,
 	emit: frame => frames.push(frame),
@@ -89,6 +96,7 @@ const host = new DesktopHost({
 		result.session.modelRegistry.authStorage.setRuntimeApiKey(model.provider, "fixture-only");
 		result.session.settings.set("compaction.enabled", false);
 		result.session.settings.set("retry.enabled", false);
+		sessions.push(result.session);
 		return result;
 	},
 });
@@ -121,6 +129,14 @@ for await (const chunk of process.stdin) {
 		if (line.startsWith("prompt ")) {
 			const [, conversation, ...words] = line.split(" ");
 			void call("prompt", { sessionId: conversation, text: words.join(" ") });
+			continue;
+		}
+		// `extension-turn <SDK session id> <text>`: a turn an extension starts (`sendUserMessage`), with
+		// no request of the app's in flight.
+		if (line.startsWith("extension-turn ")) {
+			const [, sessionId, ...words] = line.split(" ");
+			const session = sessions.findLast(item => item.sessionId === sessionId);
+			void session?.sendUserMessage(words.join(" ")).catch(() => {});
 			continue;
 		}
 		if (line !== "snapshot") continue;
