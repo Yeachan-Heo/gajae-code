@@ -129,6 +129,35 @@ export function confineSandboxProfile(root: string, container: ConfinedShellCont
 	].join("\n");
 }
 
+/** Ignore files a walker reads above its start directory; only these names are opened there. */
+const ANCESTOR_IGNORE_FILES = [".gitignore", ".ignore", ".rgignore", ".git", ".git/info/exclude"] as const;
+
+/**
+ * Seatbelt profile the `search`/`find` walk worker applies to itself after loading its
+ * code. Every pathname the native walker opens is then checked by the kernel against
+ * the session root, so a directory swapped for a symlink between the tool's path check
+ * and the walk cannot lead it outside. Above the root only metadata and ignore files
+ * are readable, which keeps parent `.gitignore` rules in effect. The user's global git
+ * excludes are not read, as in the confined shell.
+ */
+export function confineWalkProfile(root: string): string {
+	const confinedRoot = seatbeltPath(root);
+	const ancestors = ancestorsOf(confinedRoot);
+	return [
+		"(version 1)",
+		"(allow default)",
+		'(deny file-read* file-write* (subpath "/"))',
+		"(deny network* process-exec process-fork)",
+		'(allow file-read* (literal "/"))',
+		`(allow file-read* (subpath ${quote(confinedRoot)}))`,
+		...ancestors.map(dir => `(allow file-read-metadata (literal ${quote(dir)}))`),
+		...ancestors.flatMap(dir =>
+			ANCESTOR_IGNORE_FILES.map(name => `(allow file-read* (literal ${quote(path.join(dir, name))}))`),
+		),
+		'(allow file-read* file-write* (literal "/dev/null"))',
+	].join("\n");
+}
+
 const MACH_SERVICES = [
 	"com.apple.system.opendirectoryd.libinfo",
 	"com.apple.system.opendirectoryd.membership",
