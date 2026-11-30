@@ -1781,6 +1781,13 @@ describe.if(supported)("history transitions on a session another process now hol
 		}
 	});
 
+	it("/drop of a held session is refused before it switches; the holder keeps its transcript", async () => {
+		const { session, manager, file, id, pid, before } = await heldAfterRefusedTurn("managed");
+		await expect(session.newSession({ drop: true })).rejects.toMatchObject({ code: "session_held", holder: { pid } });
+		expect(manager.getSessionId()).toBe(id);
+		expect(await fs.readFile(file)).toEqual(before);
+	});
+
 	it("observe counts a compaction and a clear of a session held elsewhere, and refuses neither", async () => {
 		const place = await workspace();
 		const { file, id } = await compactableConversation(place.cwd, place.destination);

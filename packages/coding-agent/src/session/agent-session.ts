@@ -22151,6 +22151,8 @@ export class AgentSession {
 		if (options?.drop) {
 			try {
 				this.sessionManager.assertTranscriptUnchanged();
+				// Nor is a session another process holds: deleting it would remove the holder's transcript.
+				this.#assertSessionClaimAdmitsWrite();
 			} catch (error) {
 				return Promise.reject(error);
 			}
