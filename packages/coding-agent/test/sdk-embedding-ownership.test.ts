@@ -2,7 +2,7 @@ import { afterEach, expect, test } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { isTranscriptBusy } from "../src/sdk";
+import { findSessionOwnershipError, isTranscriptBusy, SessionOwnershipError } from "../src/sdk";
 import { createEmbeddedAgentSession, forkEmbeddedSession } from "../src/sdk/embedding";
 import { ManagedCommittedMutationError } from "../src/session/internal/managed-session-storage";
 import { SessionManager } from "../src/session/session-manager";
@@ -100,7 +100,52 @@ test("isTranscriptBusy finds a busy refusal however an embedding sees it wrapped
 	expect(isTranscriptBusy(new Error("Prompt failed", { cause: new Error("append failed", { cause: busy }) }))).toBe(
 		true,
 	);
-	// A write that may have landed is not a refusal to retry, whatever it wraps.
+	// A tool-output prune whose rollback also failed throws an aggregate of both.
+	expect(isTranscriptBusy(new AggregateError([busy, new Error("rollback failed")]))).toBe(true);
+	// A write that may have landed is not a refusal to retry, whatever it wraps or sits beside.
 	expect(isTranscriptBusy(new ManagedCommittedMutationError("append", busy))).toBe(false);
+	expect(isTranscriptBusy(new AggregateError([busy, new Error("rollback failed", { cause: uncertain() })]))).toBe(
+		false,
+	);
 	expect(isTranscriptBusy(new Error("managed_append_identity_mismatch"))).toBe(false);
+	// Beside errors wrapped deeper than can be read, where an uncertain write hides: not retryable.
+	expect(isTranscriptBusy(new AggregateError([busy, wrappedDeep(uncertain(), 20)]))).toBe(false);
 });
+
+test("findSessionOwnershipError finds a failed ownership check however an embedding sees it wrapped", () => {
+	const failed = new SessionOwnershipError("owners_directory_unsafe");
+	expect(findSessionOwnershipError(failed)).toBe(failed);
+	expect(
+		findSessionOwnershipError(
+			new AggregateError([new Error("prune failed"), new Error("rollback failed", { cause: failed })]),
+		),
+	).toBe(failed);
+	expect(findSessionOwnershipError(new Error("Prompt failed"))).toBeUndefined();
+});
+
+test("findSessionOwnershipError finds nothing to retry when an uncertain write is involved or cannot be ruled out", () => {
+	const failed = new SessionOwnershipError("owners_directory_unsafe");
+	// Directly wrapping, or wrapped by, a write that may have landed.
+	expect(findSessionOwnershipError(new ManagedCommittedMutationError("append", failed))).toBeUndefined();
+	expect(findSessionOwnershipError(new Error("prompt failed", { cause: uncertain() }))).toBeUndefined();
+	// The prune rollback shape: the refusal beside a rollback whose own write may have landed.
+	expect(
+		findSessionOwnershipError(new AggregateError([failed, new Error("rollback failed", { cause: uncertain() })])),
+	).toBeUndefined();
+	// Beside errors wrapped deeper than can be read, an uncertain write could hide there.
+	expect(findSessionOwnershipError(new AggregateError([failed, wrappedDeep(uncertain(), 20)]))).toBeUndefined();
+	expect(findSessionOwnershipError(new AggregateError([failed, wrappedDeep(new Error("x"), 20)]))).toBeUndefined();
+	expect(findSessionOwnershipError(wrappedDeep(failed, 5))).toBe(failed);
+});
+
+/** A write whose outcome is uncertain: the store found the transcript changed after writing. */
+function uncertain(): ManagedCommittedMutationError {
+	return new ManagedCommittedMutationError("append", new Error("identity_changed_after_write"));
+}
+
+/** `error` wrapped `depth` times, each wrapper naming the next as its `cause`. */
+function wrappedDeep(error: unknown, depth: number): unknown {
+	let outer = error;
+	for (let level = 0; level < depth; level++) outer = new Error(`wrapper ${level}`, { cause: outer });
+	return outer;
+}

@@ -26,6 +26,7 @@ import {
 	type ExtensionUIContext,
 	type ExtensionUIDialogOptions,
 	executeAcpBuiltinSlashCommand,
+	findSessionOwnershipError,
 	forkEmbeddedSession,
 	getEmbeddedAvailableModels,
 	getSessionMessageEntryId,
@@ -53,7 +54,6 @@ import {
 	SessionHeldError,
 	type SessionOwnerClaim,
 	type SessionOwnerHolder,
-	SessionOwnershipError,
 	type SettingCatalogItem,
 	Settings,
 	type SlashCommandRuntime,
@@ -549,7 +549,8 @@ const TRANSCRIPT_BUSY =
  * `undefined` for any other error.
  */
 function passingRefusalText(error: unknown): string | undefined {
-	if (error instanceof SessionOwnershipError) return error.operatorMessage;
+	const ownership = findSessionOwnershipError(error);
+	if (ownership) return ownership.operatorMessage;
 	return isTranscriptBusy(error) ? TRANSCRIPT_BUSY : undefined;
 }
 /** The SDK refused to delete a transcript another process holds; nothing was removed. */
