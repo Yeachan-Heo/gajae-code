@@ -51,6 +51,48 @@ function configDirName(roots: ReadonlyArray<readonly [string, string | undefined
 	return ".gjc";
 }
 
+/**
+ * Settings that configure the desktop Host itself. A broker the Host launches is not a desktop
+ * Host, and the hosts it launches for other sessions must not inherit them.
+ */
+const desktopOnlyVariables = [
+	"GJC_DESKTOP_DATA_DIR",
+	"GJC_DESKTOP_ISOLATED",
+	"GJC_DESKTOP_AGENT_DIR",
+	"GJC_DESKTOP_TRACE",
+];
+
+/**
+ * The environment an SDK broker the Host launches starts from. The broker outlives the Host and
+ * launches hosts for other sessions (a phone or a chat resuming one), which must see the user's
+ * environment as a terminal-launched broker's hosts do (provider keys, PATH), not the sanitized
+ * one the Host keeps for itself. It is the environment the Host inherited, except:
+ * - the desktop-only settings (`GJC_DESKTOP_DATA_DIR`, `GJC_DESKTOP_ISOLATED`,
+ *   `GJC_DESKTOP_AGENT_DIR`, `GJC_DESKTOP_TRACE`), which configure the Host, not a broker;
+ * - the agent directory (`GJC_CODING_AGENT_DIR`, `PI_CODING_AGENT_DIR`), set to the one the Host
+ *   resolved, so the broker and its hosts use the Host's (`GJC_DESKTOP_AGENT_DIR` may have chosen
+ *   it).
+ * Everything else the Host sets for itself (its log directory `GJC_LOG_DIR`, `USERPROFILE`) is not
+ * in what it inherited, so it never reaches the broker. Isolated QA keeps its hermetic roots: the
+ * broker then gets the Host's own prepared environment.
+ */
+export function brokerLaunchEnvironment(
+	inherited: Record<string, string | undefined>,
+	prepared: Record<string, string | undefined>,
+	agentDir: string,
+): Record<string, string | undefined> {
+	if (prepared.GJC_DESKTOP_ISOLATED === "1") {
+		const hermetic = { ...prepared };
+		for (const key of desktopOnlyVariables) delete hermetic[key];
+		return hermetic;
+	}
+	const environment = { ...inherited };
+	for (const key of desktopOnlyVariables) delete environment[key];
+	environment.GJC_CODING_AGENT_DIR = agentDir;
+	environment.PI_CODING_AGENT_DIR = agentDir;
+	return environment;
+}
+
 /** SDK-independent and idempotent: entrypoint and host initialization use the same policy. */
 export function prepareDesktopEnvironment(environment: Record<string, string | undefined>, dataDir: string): string {
 	const isolated = environment.GJC_DESKTOP_ISOLATED === "1";

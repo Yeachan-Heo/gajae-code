@@ -1,0 +1,46 @@
+import { expect, test } from "bun:test";
+import { brokerLaunchEnvironment, prepareDesktopEnvironment } from "../src/environment-policy";
+
+/** What a Host launched from a user's shell inherits, plus the desktop's own settings. */
+const inherited = () => ({
+	PATH: "/app/bin:/usr/bin",
+	HOME: "/Users/someone",
+	ANTHROPIC_API_KEY: "user-key",
+	GJC_SESSION_OWNERSHIP: "observe",
+	GJC_DESKTOP_DATA_DIR: "/data",
+	GJC_DESKTOP_TRACE: "1",
+	GJC_DESKTOP_AGENT_DIR: "/agents/desktop",
+});
+
+test("a broker the Host launches gets the user's environment, without the desktop's own settings", () => {
+	const prepared: Record<string, string | undefined> = inherited();
+	const agentDir = prepareDesktopEnvironment(prepared, "/data");
+	// The Host sanitizes its own environment...
+	expect(prepared.ANTHROPIC_API_KEY).toBeUndefined();
+	const broker = brokerLaunchEnvironment(inherited(), prepared, agentDir);
+	// ...but the broker, and the hosts it launches for other sessions, see the user's.
+	expect(broker).toEqual({
+		PATH: "/app/bin:/usr/bin",
+		HOME: "/Users/someone",
+		ANTHROPIC_API_KEY: "user-key",
+		GJC_SESSION_OWNERSHIP: "observe",
+		// The agent directory the Host resolved, so the broker and the app share one.
+		GJC_CODING_AGENT_DIR: "/agents/desktop",
+		PI_CODING_AGENT_DIR: "/agents/desktop",
+	});
+	// Nothing the Host sets for itself reaches the broker.
+	expect(broker).not.toHaveProperty("GJC_LOG_DIR");
+	expect(broker).not.toHaveProperty("USERPROFILE");
+});
+
+test("an isolated QA Host's broker keeps the Host's hermetic roots", () => {
+	const isolated = { ...inherited(), GJC_DESKTOP_ISOLATED: "1" };
+	const prepared: Record<string, string | undefined> = { ...isolated };
+	const agentDir = prepareDesktopEnvironment(prepared, "/data");
+	const broker = brokerLaunchEnvironment(isolated, prepared, agentDir);
+	expect(broker.HOME).toBe("/data/home");
+	expect(broker.GJC_CODING_AGENT_DIR).toBe("/data/agent");
+	expect(broker).not.toHaveProperty("ANTHROPIC_API_KEY");
+	expect(broker).not.toHaveProperty("GJC_DESKTOP_ISOLATED");
+	expect(broker).not.toHaveProperty("GJC_DESKTOP_DATA_DIR");
+});

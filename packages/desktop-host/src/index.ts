@@ -1,5 +1,8 @@
+// First, before anything imports the SDK: it prepares the Host's environment.
 import "./environment";
+import { setBrokerLaunchEnvironment } from "@gajae-code/coding-agent/sdk";
 import { postmortem } from "@gajae-code/utils";
+import { desktopBrokerEnvironment } from "./environment";
 import { createFrameWriter, createWritableFrameSink } from "./frame-writer";
 import { DesktopHost } from "./host";
 import { registerDesktopProcessShutdown } from "./process-lifecycle";
@@ -23,6 +26,8 @@ export async function main(): Promise<void> {
 	});
 	const emit = (frame: DesktopFrame) => frames.write(frame);
 	// Remote control: held conversations publish SDK endpoints the broker routes to, as a terminal's do.
+	// A broker the Host starts gets the user's environment, not the Host's sanitized one.
+	setBrokerLaunchEnvironment(desktopBrokerEnvironment);
 	const host = new DesktopHost({ emit, remoteControl: true });
 	// Opt-in request trace for diagnosing a desktop connection. Method names only:
 	// parameters can carry user text or credentials.
