@@ -1348,6 +1348,15 @@ function registerBrokerOwner(
 	owners.set(agentDir, owner);
 	return owner;
 }
+/**
+ * Whether the broker for `agentDir` (started on demand) closes a session whose owner closes it in
+ * place only through that session's endpoint, never by signalling the owner's process. An owner
+ * that serves several sessions from one process publishes endpoints only to such a broker.
+ */
+export async function brokerSupportsOwnerSessionClose(agentDir: string): Promise<boolean> {
+	return (await ensureBroker({ agentDir })).ownerSessionClose === 1;
+}
+
 function brokerSpawnEnvironment(command: SdkInternalSpawnCommand, override?: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
 	const environment = { ...(override ?? command.env) };
 	delete environment.BUN_OPTIONS;
