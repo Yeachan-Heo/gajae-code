@@ -333,8 +333,8 @@ function controlErrors(id: string): string[] {
 			"stale_cursor",
 			"backend_failure",
 		];
-	if (["C72", "C73", "C74", "C75", "C76", "C77", "C78", "C79"].includes(id))
-		return [
+	if (["C72", "C73", "C74", "C75", "C76", "C77", "C78", "C79"].includes(id)) {
+		const activity = [
 			"invalid_input",
 			"invalid_owner",
 			"disposed",
@@ -361,6 +361,10 @@ function controlErrors(id: string): string[] {
 			"unknown_effect",
 			"backend_failure",
 		];
+		// An MCP server control (C77-C79) on a session another process holds is refused under enforce
+		// with `live_session` and its holder; appended, as for a turn.
+		return ["C77", "C78", "C79"].includes(id) ? [...activity, "live_session"] : activity;
+	}
 	if (["C80", "C81"].includes(id))
 		return ["invalid_input", "resource_gone", "busy", "unknown_effect", "redaction_failed"];
 	if (["C82", "C83"].includes(id)) return ["invalid_input", "resource_gone", "busy"];

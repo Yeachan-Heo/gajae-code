@@ -4,6 +4,7 @@ import {
 	MCPServerControlError,
 	type MCPServerControlTarget,
 } from "../runtime-mcp/manager";
+import { SessionHeldError } from "../session/session-owner-holder";
 import { collectSdkStoredSecrets, maskStoredSecrets } from "./credential-secrets";
 import {
 	JobObservationError,
@@ -168,8 +169,10 @@ function refInput(input: unknown, resume = false): { ref: string; message?: stri
 	return { ref: parsed.ref, ...(typeof parsed.message === "string" ? { message: parsed.message } : {}) };
 }
 
-function failure(error: unknown): ActivityControlError {
+function failure(error: unknown): ActivityControlError | SessionHeldError {
 	if (error instanceof ActivityControlError) return error;
+	// A session another process holds keeps its holder, so the control answers `live_session`.
+	if (error instanceof SessionHeldError) return error;
 	if (error instanceof JobObservationError) return new ActivityControlError(error.code);
 	if (error instanceof MCPServerControlError) {
 		return new ActivityControlError(error.code === "invalid_target" ? "invalid_input" : error.code);

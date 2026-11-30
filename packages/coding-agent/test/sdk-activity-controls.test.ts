@@ -23,6 +23,7 @@ import { createAgentSession } from "../src/sdk/session";
 import { bindSessionClientControlResources, getSdkClientControlOperations } from "../src/sdk/session-client-controls";
 import { AuthStorage } from "../src/session/auth-storage";
 import { SessionManager } from "../src/session/session-manager";
+import { SessionHeldError } from "../src/session/session-owner-holder";
 import { CronTool, resetCronRegistryForTests } from "../src/tools/cron";
 import type { ToolSession } from "../src/tools/index";
 
@@ -1046,6 +1047,21 @@ describe("real MCP lifecycle adapter", () => {
 			await f.controls.operateMcp({ ref: row.ref }, "reconnect");
 			expect(f.initializes()).toBe(before + 2);
 			expect(admission).toHaveBeenCalledTimes(4);
+		} finally {
+			admission.mockRestore();
+		}
+	}, 30_000);
+
+	test("an MCP control on a session another process holds keeps the held refusal, so it answers live_session", async () => {
+		const f = await mcpFixture();
+		const refusal = new SessionHeldError("held-session-3", { surface: "terminal", pid: 4444 });
+		const admission = spyOn(f.result.session, "withMcpControlAdmission").mockRejectedValue(refusal);
+		try {
+			const row = f.controls.getMcpSnapshot().servers[0]!;
+			const deletes = f.deletes();
+			await expect(f.controls.operateMcp({ ref: row.ref }, "suspend")).rejects.toBe(refusal);
+			await expect(f.controls.control("mcp.reconnect", { ref: row.ref })).rejects.toBe(refusal);
+			expect([f.deletes(), f.controls.getMcpSnapshot().servers[0]?.state]).toEqual([deletes, "connected"]);
 		} finally {
 			admission.mockRestore();
 		}
