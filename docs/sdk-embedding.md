@@ -537,17 +537,26 @@ holds the session, and their prompts run in the embedding's own `AgentSession`.
   `initializeUI({ onSessionClose })` to answer a broker `session.close` of the session in place:
   - throw an error with `code: "busy"` to refuse an `ifIdle` close;
   - otherwise resolve, then dispose the session once the SDK calls `onShutdown`.
-  The broker closes such a session only through its endpoint, never signals the process, and
-  answers `close_refused` when the owner cannot take the close. A broker that predates this would
-  signal the process: publish endpoints only while `brokerSupportsOwnerSessionClose(agentDir)` is
-  true (it starts the broker on demand), and leave `sdkHostModeSupported` off otherwise.
+  Only the endpoint registration of a session with `onSessionClose` carries the broker-private
+  close marker, and that registration carries no process identity, so no broker, of any version,
+  can verify the process to signal it. The broker closes such a session only through its
+  endpoint, never signals the process, and answers `close_refused` when the owner cannot take the
+  close. A broker that predates this refuses every close of such a session. Publish endpoints
+  only while `brokerSupportsOwnerSessionClose(agentDir)` is true (it starts the broker on demand,
+  which can take seconds, so bound the wait and reuse the answer), so a remote close is answered
+  by the owner; leave `sdkHostModeSupported` off otherwise.
+  The budgets nest: answer the close at once and let go of the session (unregister) within
+  5 seconds; the broker waits 7 seconds for that before answering `close_refused`, inside the
+  client's default 10-second request timeout.
 - An embedding that sanitizes its own `process.env` names the environment a broker it launches
   starts from with `setBrokerLaunchEnvironment(env)`. The broker outlives the embedding and
   launches hosts for other sessions, which should see the user's environment as a
   terminal-launched broker's hosts do.
 - `sdkEndpointAttachedClients(sessionId)` counts the clients attached to the endpoint, leaving
   out observer-only sockets (an idle chat daemon). Use it to keep a session open while a remote
-  client is attached.
+  client is attached. `session.isSdkRunActive` tells, from `agent_start` on, whether the run was
+  started through the endpoint (a remote client's prompt) rather than by the embedding, its
+  queued messages or an extension.
 
 `initializeUI(options)` binds the host UI through SDK-owned extension initialization;
 embedders do not import terminal runtime initialization or completion providers.
