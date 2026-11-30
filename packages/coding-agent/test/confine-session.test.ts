@@ -273,10 +273,12 @@ describe("--confine session selection", () => {
 			await fs.rm(dir, { recursive: true, force: true });
 		}
 	});
-	it("refuses to adopt an unconfined transcript in create mode", async () => {
+	it("refuses to adopt an unconfined v3 transcript in create mode without migrating or rewriting it", async () => {
 		const dir = await fs.mkdtemp(path.join(os.tmpdir(), "confine-create-existing-"));
 		const existing = path.join(dir, "existing.jsonl");
 		writeTranscript(existing, "ordinary-session", dir, false);
+		const before = await fs.readFile(existing);
+		const siblingsBefore = (await fs.readdir(dir)).sort();
 		try {
 			await expect(
 				SessionManager.open(
@@ -289,9 +291,8 @@ describe("--confine session selection", () => {
 					"create",
 				),
 			).rejects.toThrow(/unconfined transcript/);
-			const header = JSON.parse((await fs.readFile(existing, "utf8")).split(/\r?\n/, 1)[0]!);
-			expect(header.id).toBe("ordinary-session");
-			expect(header.filesystemScope).toBeUndefined();
+			expect(Buffer.compare(await fs.readFile(existing), before)).toBe(0);
+			expect((await fs.readdir(dir)).sort()).toEqual(siblingsBefore);
 		} finally {
 			await fs.rm(dir, { recursive: true, force: true });
 		}
