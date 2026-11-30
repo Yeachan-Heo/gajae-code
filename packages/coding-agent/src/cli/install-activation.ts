@@ -52,14 +52,12 @@ export class InstallationAclPresentError extends Error {
 			const retry = retryAfterRemediation ? "; if ($?) { gjc update }" : "";
 
 			if (inherited) {
-				// PowerShell 5.1 misquotes spaced roots ending in a backslash; device paths do not normalize dot segments.
-				const ordinaryRoot =
-					parent.endsWith("\\") && !parent.startsWith("\\\\?\\") && !parent.startsWith("\\\\.\\");
-				const directory = quotePowerShellLiteral(ordinaryRoot ? `${parent}.` : parent);
-				// icacls cannot name an unmapped SID (exit 1332), and the native check reports only the first
-				// unsafe ACE. Replacing the DACL with SYSTEM, Administrators and the current user drops every
-				// inherited ACE at once while naming only SIDs that always resolve.
-				message = `acl_present during exact replacement of ${targetPath}: ACE for "${principal}" is inherited from a parent directory${sideLabel}. Run in PowerShell: $me = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value; icacls ${directory} /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' "*\${me}:(OI)(CI)F"${retry}`;
+				// The inherited ACE may be explicit on the parent or inherited from further up, and icacls cannot
+				// name an unmapped SID (exit 1332) while the native check reports only the first unsafe ACE. A
+				// new protected DACL holding only SYSTEM, Administrators and the current user removes all of
+				// them at once; persisting it re-propagates inheritance to the files inside.
+				const update = retryAfterRemediation ? "; gjc update" : "";
+				message = `acl_present during exact replacement of ${targetPath}: ACE for "${principal}" is inherited from a parent directory${sideLabel}. Run in PowerShell: try { $d = ${quotePowerShellLiteral(parent)}; $acl = [Security.AccessControl.DirectorySecurity]::new(); $acl.SetAccessRuleProtection($true, $false); foreach ($sid in @([Security.Principal.SecurityIdentifier]'S-1-5-18', [Security.Principal.SecurityIdentifier]'S-1-5-32-544', [Security.Principal.WindowsIdentity]::GetCurrent().User)) { $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($sid, 'FullControl', 'ContainerInherit, ObjectInherit', 'None', 'Allow')) }; if ($PSVersionTable.PSVersion.Major -ge 6) { [IO.FileSystemAclExtensions]::SetAccessControl([IO.DirectoryInfo]$d, $acl) } else { [IO.Directory]::SetAccessControl($d, $acl) }${update} } catch { Write-Error $_ }`;
 			} else if (principal.startsWith("S-1-")) {
 				// An unmapped SID cannot be removed through icacls; the .NET ACL API removes it by SID. The
 				// setter differs between Windows PowerShell (.NET Framework) and PowerShell 7 (.NET), and

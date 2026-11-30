@@ -103,10 +103,15 @@ This can occur when `%LOCALAPPDATA%` has been granted access to a sandbox bounda
 
 To fix this:
 
-1. **Replace the inherited permissions** on `%LOCALAPPDATA%\gjc` (the directory, not the file) with access for SYSTEM, Administrators and your own account only. This removes every inherited ACE at once, including SIDs that do not resolve to an account, which `icacls /remove` cannot name (it processes 0 files and exits 1332):
+1. **Replace the permissions** on `%LOCALAPPDATA%\gjc` (the directory, not the file) with access for SYSTEM, Administrators and your own account only. This removes every unsafe ACE on the directory at once, whether it is set on the directory itself or inherited from `AppData`, including SIDs that do not resolve to an account, which `icacls /remove` cannot name (it processes 0 files and exits 1332). The files inside pick up the new permissions:
    ```powershell
-   $me = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
-   icacls "$env:LOCALAPPDATA\gjc" /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' "*${me}:(OI)(CI)F"
+   $d = "$env:LOCALAPPDATA\gjc"
+   $acl = [Security.AccessControl.DirectorySecurity]::new()
+   $acl.SetAccessRuleProtection($true, $false)
+   foreach ($sid in @([Security.Principal.SecurityIdentifier]'S-1-5-18', [Security.Principal.SecurityIdentifier]'S-1-5-32-544', [Security.Principal.WindowsIdentity]::GetCurrent().User)) {
+     $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($sid, 'FullControl', 'ContainerInherit, ObjectInherit', 'None', 'Allow'))
+   }
+   if ($PSVersionTable.PSVersion.Major -ge 6) { [IO.FileSystemAclExtensions]::SetAccessControl([IO.DirectoryInfo]$d, $acl) } else { [IO.Directory]::SetAccessControl($d, $acl) }
    ```
 
 2. **Remove an explicit ACE** on the file named in the error, if the error says the ACE is explicitly set. For a named principal, use `icacls`. `CodexSandboxUsers` is a local group on your machine, not a `BUILTIN` alias:
