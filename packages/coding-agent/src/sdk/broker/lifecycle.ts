@@ -162,9 +162,12 @@ const POLL_MS = 50;
 const CLOSE_TIMEOUT_MS = 2_000;
 /**
  * How long an owner that closes a session in place may take to let go of it, in one wait with no
- * escalation (it may stop a turn first). Inside the default SDK request timeout (10 s).
+ * escalation (it may stop a turn first). The budgets nest: an owner answers the close at once and
+ * should let go within 5 s (the desktop Host: at most 3 s to stop a turn, 1 s to settle); the
+ * Broker waits 7 s; the client's default request timeout is 10 s, which leaves 3 s for the
+ * endpoint lookup, the close round trip and the answer.
  */
-const OWNER_CLOSE_TIMEOUT_MS = 8_000;
+const OWNER_CLOSE_TIMEOUT_MS = 7_000;
 const MAX_RECEIVED_AT_SKEW_MS = 5_000;
 const MAX_LIFECYCLE_METADATA_BYTES = 4096;
 const MAX_EFFECT_MARKER_LENGTH = 128;
