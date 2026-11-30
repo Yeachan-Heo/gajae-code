@@ -22,6 +22,7 @@ import {
 	type SessionEntry,
 	SessionManager,
 } from "../session/session-manager";
+import { type SessionOwnerSurface, sessionOwnerSurface } from "../session/session-ownership";
 import { FileSessionStorage } from "../session/session-storage";
 import { type BrokerDiscovery, readBrokerDiscovery } from "./broker/discovery";
 import { observeProcess } from "./broker/process-incarnation";
@@ -179,6 +180,13 @@ export interface EmbeddedAgentSessionResult extends CreateAgentSessionResult {
 	modelProfileWarning?: string;
 }
 
+/** The claim decision for a manager an embedding factory builds: its `owner` surface, else the process's. */
+function embeddedOwnership(owner: { readonly surface: SessionOwnerSurface } | undefined): {
+	readonly surface: SessionOwnerSurface;
+} {
+	return { surface: owner?.surface ?? sessionOwnerSurface() };
+}
+
 /** Public validation without exposing mutable schema definitions or granting write authority. */
 export function validateEmbeddedConfigPatch(patch: Record<string, unknown>): Array<{ path: string; detail: string }> {
 	return validateSettingPatch(patch);
@@ -195,13 +203,16 @@ export async function createEmbeddedAgentSession(
 			: "managed" in storage
 				? SessionManager.managedDestination(options.cwd, options.agentDir)
 				: storage.directory;
+	// A manager this factory builds claims its session under the embedding's `owner` surface, as one
+	// `createAgentSession` builds does; a held session throws `SessionHeldError` here, before any write.
+	const ownership = embeddedOwnership(options.owner);
 	const manager =
 		"persist" in storage
 			? SessionManager.inMemory(options.cwd)
 			: (storage.manager ??
 				(storage.file
-					? await SessionManager.open(storage.file, destination)
-					: SessionManager.create(options.cwd, destination)));
+					? await SessionManager.open(storage.file, destination, undefined, undefined, undefined, ownership)
+					: SessionManager.create(options.cwd, destination, undefined, ownership)));
 	let settings: Settings;
 	try {
 		// The same directory, not the same spelling: a transcript a terminal wrote through a symlinked
@@ -462,14 +473,27 @@ export async function listEmbeddedProjectSessions(input: { cwd: string; agentDir
 
 /** Capture and copy through the SDK's strict immutable transcript boundary. */
 export async function forkEmbeddedSession(
-	input: { file: string; cwd: string } & ({ directory: string } | { agentDir: string; managed: true }),
+	input: { file: string; cwd: string; owner?: { readonly surface: SessionOwnerSurface } } & (
+		| { directory: string }
+		| { agentDir: string; managed: true }
+	),
 ) {
+	// The source is read in place and never claimed, so a session another process holds forks too;
+	// the copy is claimed under the embedding's surface.
 	const capture = SessionManager.captureTranscriptStrict(input.file);
 	if (capture.kind !== "captured") throw new Error("Could not capture source transcript for fork");
 	try {
 		const destination =
 			"managed" in input ? SessionManager.managedDestination(input.cwd, input.agentDir) : input.directory;
-		const copied = await SessionManager.forkFromCaptured(capture.snapshot, input.cwd, destination);
+		const copied = await SessionManager.forkFromCaptured(
+			capture.snapshot,
+			input.cwd,
+			destination,
+			undefined,
+			undefined,
+			undefined,
+			embeddedOwnership(input.owner),
+		);
 		if (copied.kind !== "forked") throw new Error("Could not create captured session fork");
 		return copied.manager;
 	} finally {

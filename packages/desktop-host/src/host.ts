@@ -47,6 +47,7 @@ import {
 	type SdkPreferenceOutcome,
 	SdkRevisionError,
 	type SdkSessionView,
+	SessionHeldError,
 	type SettingCatalogItem,
 	Settings,
 	type SlashCommandRuntime,
@@ -424,6 +425,8 @@ interface Catalog {
 	 */
 	released?: string[];
 }
+/** Every conversation the app writes is claimed as the app, so other processes name it as such. */
+const APP_OWNER = { surface: "app" } as const;
 /** The store refused a write because another process (the terminal) changed the transcript first. */
 const STALE_TRANSCRIPT =
 	"This conversation was changed in another window, such as the terminal, after the app opened it.";
@@ -1526,6 +1529,13 @@ export class DesktopHost {
 		try {
 			candidate = await this.#constructCandidate(metadata, manager);
 		} catch (error) {
+			// Another process holds the session's claim: the SDK refused before writing anything.
+			if (error instanceof SessionHeldError && !createdHere) {
+				this.#elsewhere.add(metadata.id);
+				await this.#loadReadOnly(metadata);
+				this.#emit({ type: "session", session: this.#dto(metadata) });
+				throw new SteppedAside(this.#elsewhereText(metadata));
+			}
 			// An AggregateError means the candidate's disposal is unproven; the SDK may still
 			// own that transcript, so it must be left alone.
 			if (!createdHere || error instanceof AggregateError) throw error;
@@ -1717,6 +1727,7 @@ export class DesktopHost {
 			hasUI: true,
 			notificationHostModeSupported: false,
 			sdkHostModeSupported: false,
+			owner: APP_OWNER,
 		});
 		this.#holdTranscript(result.session.sessionManager);
 		await this.#noteDirectory(result.session.sessionManager.getCwd(), project);
@@ -2031,6 +2042,7 @@ export class DesktopHost {
 			manager = await forkEmbeddedSession({
 				file: sourceFile,
 				cwd: project.path,
+				owner: APP_OWNER,
 				...(live.metadata.scope === "managed"
 					? { agentDir: this.agentDir, managed: true as const }
 					: { directory }),

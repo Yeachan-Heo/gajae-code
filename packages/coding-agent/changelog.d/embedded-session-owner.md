@@ -1,0 +1,2 @@
+### Changed
+- `createEmbeddedAgentSession` now claims the session it opens or creates under its `owner` surface (default `sdk`), as `createAgentSession` does for a manager it builds, so other processes' held-session warnings name the embedding (for example `the Gajae Code app (pid N)`). A session another process holds throws `SessionHeldError` before anything is written. `forkEmbeddedSession` takes the same `owner` for the copy it creates and still reads its source in place without claiming it.
