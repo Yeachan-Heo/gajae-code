@@ -1161,6 +1161,10 @@ summary { cursor: pointer; padding: 8px 0; overflow-wrap: anywhere; }
 /* The held conversation's choices, Fork first as in the terminal's warning; they wrap as a group. */
 .connection-notice-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 0.5rem; margin-left: auto; }
 .connection-notice-actions > .connection-notice-action { margin-left: 0; }
+/* The held question keeps its explanation at full width and puts its four choices on their own row. */
+.connection-notice[data-state="held"]:not([data-viewing]) > .connection-notice-actions { flex-basis: 100%; }
+/* Secondary choices read as buttons, not labels, on the card. */
+.connection-notice-actions > .connection-notice-action:not(.primary) { border: 1px solid var(--border-soft); }
 .connection-notice-actions > .connection-notice-action[aria-disabled="true"] { cursor: progress; }
 /* Pending keeps the primary colors (a legible label is the only sign of progress), adds an inset edge
    and a progress cursor, and does not react to the pointer. */
