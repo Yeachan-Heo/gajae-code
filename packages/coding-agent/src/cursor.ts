@@ -196,8 +196,15 @@ async function executeDelete(
 			throw new Error(`Path is not a file: ${pathArg}`);
 		}
 
-		await assertDeleteInsideWorkspace(options.cwd, absolutePath);
-		fs.rmSync(absolutePath);
+		// A confined session checks against its live root, which may have narrowed
+		// since the bridge captured `cwd`, and unlinks through the pinned walk.
+		const confinedRoot = options.filesystemRoot?.();
+		if (confinedRoot) {
+			await WorkspaceConfinement.forRoot(confinedRoot).unlink(absolutePath);
+		} else {
+			await assertDeleteInsideWorkspace(options.cwd, absolutePath);
+			fs.rmSync(absolutePath);
+		}
 
 		const sizeText = fileStat.size ? ` (${fileStat.size} bytes)` : "";
 		const message = `Deleted ${pathArg}${sizeText}`;
