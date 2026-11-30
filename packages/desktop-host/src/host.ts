@@ -3274,10 +3274,11 @@ export class DesktopHost {
 		this.#selected = id;
 		this.#displaced.delete(id);
 		if (this.#backgroundReleased !== id) this.#backgroundReleased = undefined;
-		if (previous && previous !== id && this.#live.has(previous)) {
-			this.#displaced.set(previous, Date.now());
-			this.#scheduleReleaseSweep();
-		}
+		if (previous && previous !== id && this.#live.has(previous)) this.#displace(previous);
+	}
+	#displace(id: string): void {
+		this.#displaced.set(id, Date.now());
+		this.#scheduleReleaseSweep();
 	}
 	#catalogRow(id: string): SavedSession | undefined {
 		return this.#catalog.sessions.find(session => session.id === id);
@@ -3999,6 +4000,8 @@ export class DesktopHost {
 			}
 		}
 		if (method === "session.select") {
+			// Switched away while it opened: nothing shows it now, so it is let go of like any other.
+			if (this.#selected !== metadata.id && !this.#displaced.has(metadata.id)) this.#displace(metadata.id);
 			this.#publish(live);
 			return this.#dto(metadata);
 		}

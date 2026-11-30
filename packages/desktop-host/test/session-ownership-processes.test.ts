@@ -378,6 +378,25 @@ describe.if(ownershipPeersSupported)("the app and a terminal on one session", ()
 		expect(back.connection).toEqual({ state: "connected" });
 	}, 60_000);
 
+	test("switching away while the conversation is still opening lets go of it once it is open", async () => {
+		const h = await fixture({ releaseTimings: { deselectGraceMs: 200, sweepMs: 50 } });
+		const other = await h.call<DesktopSession>("session.create", { projectId: h.project.id });
+		await h.call("session.release", { sessionId: h.session.id });
+		// Selecting it reopens it; the user moves on before that finishes.
+		const reopening = h.call<DesktopSession>("session.select", { sessionId: h.session.id });
+		await h.call("session.select", { sessionId: other.id });
+		await reopening;
+		for (
+			let attempt = 0;
+			attempt < 100 && (await probeSessionOwners([h.sdkSessionId])).get(h.sdkSessionId)?.state !== "free";
+			attempt++
+		)
+			await Bun.sleep(50);
+		expect(await resumeInTerminal({ file: h.file, cwd: h.projectDir, agentDir: h.agentDir })).toMatchObject({
+			status: "opened",
+		});
+	}, 60_000);
+
 	test("a conversation running a turn is never let go of on its own; it is once the turn ends", async () => {
 		const h = await fixture({ releaseTimings: { deselectGraceMs: 50, sweepMs: 50 } });
 		const other = await h.call<DesktopSession>("session.create", { projectId: h.project.id });
