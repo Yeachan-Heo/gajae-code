@@ -14,7 +14,6 @@ import {
 	probeSessionOwners,
 } from "@gajae-code/coding-agent/sdk";
 import { getAgentDir, setAgentDir } from "@gajae-code/utils";
-import type { Subprocess } from "bun";
 import { DesktopHost } from "../src/host";
 import {
 	type DesktopFrame,
@@ -23,83 +22,38 @@ import {
 	type DesktopSession,
 	parseRequest,
 } from "../src/protocol";
+import { holdInTerminal, installOwnershipPeers, ownershipPeersSupported, resumeInTerminal } from "./ownership-peers";
 
 /**
  * The app and a real second gjc process on one session, through the kernel claim both take under
  * the same home: whichever holds the session writes it, and the other is refused before it writes.
  */
-const supported = process.platform === "linux" || process.platform === "darwin";
-const peerScript = path.join(import.meta.dir, "fixtures", "ownership-peer.ts");
-/** The ownership modules' code-only test slot; the test preload fills it with an isolated home. */
-const ownershipSlot = (globalThis as unknown as Record<symbol, { homeOverride?: string }>)[
-	Symbol.for("gajae-code.session-ownership.test-hooks.v1")
-] as { homeOverride?: string };
+installOwnershipPeers();
 
 let environment: NodeJS.ProcessEnv;
 let previousAgentDir: string;
-let preloadHome: string | undefined;
-let home: string;
 const cleanups: Array<() => Promise<void>> = [];
-const peers: Subprocess<"pipe", "pipe", "pipe">[] = [];
 
-beforeEach(async () => {
+beforeEach(() => {
 	environment = { ...process.env };
 	previousAgentDir = getAgentDir();
 	process.env.GJC_DESKTOP_ISOLATED = "1";
 	process.env.GJC_NO_TITLE = "1";
 	vi.spyOn(ModelRegistry.prototype, "refresh").mockResolvedValue(undefined);
-	// The app (this process) and the peer claim under one home, as an app and a terminal of one user do.
-	home = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "gjc-desktop-owners-")));
-	preloadHome = ownershipSlot.homeOverride;
-	ownershipSlot.homeOverride = home;
 });
 
 afterEach(async () => {
 	try {
 		while (cleanups.length) await cleanups.pop()?.();
 	} finally {
-		for (const peer of peers.splice(0)) {
-			peer.kill("SIGKILL");
-			await peer.exited;
-		}
-		ownershipSlot.homeOverride = preloadHome;
 		vi.restoreAllMocks();
 		for (const key of Object.keys(process.env)) if (!(key in environment)) delete process.env[key];
 		Object.assign(process.env, environment);
 		setAgentDir(previousAgentDir);
-		await fs.rm(home, { recursive: true, force: true });
 	}
 });
 
-/** A real second process, with `HOME` at the shared temp home and no gjc or XDG overrides. */
-async function startPeer(variables: Record<string, string>) {
-	const env: Record<string, string | undefined> = { ...process.env, HOME: home, ...variables };
-	for (const key of Object.keys(env))
-		if (key.startsWith("XDG_") || /^(GJC|PI)_(CONFIG|CODING_AGENT)_DIR$/.test(key)) delete env[key];
-	const peer = Bun.spawn([process.execPath, peerScript], {
-		cwd: import.meta.dir,
-		env,
-		stdin: "pipe",
-		stdout: "pipe",
-		stderr: "pipe",
-	});
-	peers.push(peer);
-	const reader = peer.stdout.getReader();
-	let buffered = "";
-	const nextLine = async (): Promise<Record<string, unknown>> => {
-		while (!buffered.includes("\n")) {
-			const { value, done } = await reader.read();
-			if (done) throw new Error(`peer exited early: ${await new Response(peer.stderr).text()}`);
-			buffered += new TextDecoder().decode(value);
-		}
-		const index = buffered.indexOf("\n");
-		const line = buffered.slice(0, index);
-		buffered = buffered.slice(index + 1);
-		return JSON.parse(line) as Record<string, unknown>;
-	};
-	return { peer, first: await nextLine(), nextLine };
-}
-
+/** A real Host with one conversation the app has written a turn to, through a fixture model. */
 async function fixture() {
 	const api = `desktop-ownership-${crypto.randomUUID()}`;
 	const model = createMockModel({
@@ -152,11 +106,15 @@ async function fixture() {
 		await Promise.all(created.map(result => result.session.awaitDisposeCompletion()));
 		await fs.rm(directory, { recursive: true, force: true });
 	});
-	const call = async <T>(method: DesktopRequest["method"], params: Record<string, unknown> = {}): Promise<T> => {
+	const request = async (method: DesktopRequest["method"], params: Record<string, unknown> = {}) => {
 		const id = crypto.randomUUID();
 		await host.handle(parseRequest(JSON.stringify({ id, method, params })));
 		const frame = frames.findLast(item => item.type === "response" && item.id === id);
 		if (frame?.type !== "response") throw new Error(`Missing response for ${method}`);
+		return frame;
+	};
+	const call = async <T>(method: DesktopRequest["method"], params: Record<string, unknown> = {}): Promise<T> => {
+		const frame = await request(method, params);
 		if (!frame.ok) throw new Error(frame.error);
 		return frame.result as T;
 	};
@@ -167,9 +125,13 @@ async function fixture() {
 	const file = sdk.sessionManager.getSessionFile()!;
 	return {
 		call,
+		request,
+		frames,
+		snapshot: () => host.snapshot(),
 		model,
 		agentDir,
 		projectDir,
+		project,
 		session,
 		file,
 		sdkSessionId: sdk.sessionId,
@@ -187,55 +149,57 @@ async function fixture() {
 const userTexts = (session: DesktopSession) =>
 	session.messages.filter(message => message.role === "user").map(message => message.text);
 
-describe.if(supported)("the app and a terminal on one session", () => {
-	test("a conversation a terminal holds is shown read-only, and nothing the app sends reaches it", async () => {
+describe.if(ownershipPeersSupported)("the app and a terminal on one session", () => {
+	test("a conversation a terminal holds is shown read-only, naming the terminal, and nothing reaches it", async () => {
 		const h = await fixture();
 		await h.restart();
-		const { first } = await startPeer({ PEER_MODE: "hold", PEER_SESSION_ID: h.sdkSessionId });
-		expect(first).toMatchObject({ status: "claimed" });
+		const terminal = await holdInTerminal(h.sdkSessionId);
 		const before = await Bun.file(h.file).text();
 		const calls = h.model.calls.length;
 
 		const shown = await h.call<DesktopSession>("session.select", { sessionId: h.session.id });
-		expect(shown.connection?.state).toBe("elsewhere");
+		expect(shown.connection).toEqual({ state: "held", holder: { surface: "terminal", pid: terminal.pid } });
 		expect(userTexts(shown)).toEqual(["app turn"]);
-		await expect(h.call("prompt", { sessionId: h.session.id, text: "not here" })).rejects.toThrow();
+		expect(shown.controlGeneration).toBeNull();
+
+		const prompt = await h.request("prompt", { sessionId: h.session.id, text: "not here" });
+		expect(prompt).toMatchObject({ ok: false, connectionRefusal: "held", deliveryDisposition: "refused" });
+		expect(!prompt.ok && prompt.error).toContain(`is open for writing in another terminal (pid ${terminal.pid})`);
+		await expect(h.call("session.delete", { sessionId: h.session.id })).rejects.toThrow(
+			`Can't delete this conversation: it is open in another terminal (pid ${terminal.pid}).`,
+		);
 
 		expect(h.model.calls).toHaveLength(calls);
 		expect(await Bun.file(h.file).text()).toBe(before);
+		expect(h.snapshot().sessions.map(session => session.id)).toEqual([h.session.id]);
 	}, 60_000);
 
 	test("once the terminal is killed, the claim is free and the app opens and writes the conversation", async () => {
 		const h = await fixture();
 		await h.restart();
-		const { peer, first } = await startPeer({ PEER_MODE: "hold", PEER_SESSION_ID: h.sdkSessionId });
-		expect(first).toMatchObject({ status: "claimed" });
+		const terminal = await holdInTerminal(h.sdkSessionId);
 		expect((await h.call<DesktopSession>("session.select", { sessionId: h.session.id })).connection?.state).toBe(
-			"elsewhere",
+			"held",
 		);
 
-		peer.kill("SIGKILL");
-		await peer.exited;
+		await terminal.kill();
 		expect((await probeSessionOwners([h.sdkSessionId])).get(h.sdkSessionId)).toEqual({ state: "free" });
 
 		const reopened = await h.call<DesktopSession>("session.select", { sessionId: h.session.id });
-		expect(reopened.connection?.state).toBe("connected");
+		expect(reopened.connection).toEqual({ state: "connected" });
 		await h.call("prompt", { sessionId: h.session.id, text: "after the terminal" });
 		expect(await Bun.file(h.file).text()).toContain("after the terminal");
-		const probe = (await probeSessionOwners([h.sdkSessionId])).get(h.sdkSessionId);
-		expect(probe).toMatchObject({ state: "held", self: true, holder: { surface: "app", pid: process.pid } });
+		expect((await probeSessionOwners([h.sdkSessionId])).get(h.sdkSessionId)).toMatchObject({
+			state: "held",
+			self: true,
+			holder: { surface: "app", pid: process.pid },
+		});
 	}, 60_000);
 
 	test("a terminal resuming a conversation the app holds is refused, naming the app", async () => {
 		const h = await fixture();
 		const before = await Bun.file(h.file).text();
-		const { first } = await startPeer({
-			PEER_MODE: "open",
-			PEER_FILE: h.file,
-			PEER_CWD: h.projectDir,
-			PEER_AGENT_DIR: h.agentDir,
-		});
-		expect(first).toMatchObject({
+		expect(await resumeInTerminal({ file: h.file, cwd: h.projectDir, agentDir: h.agentDir })).toMatchObject({
 			status: "held",
 			code: "session_held",
 			holder: { surface: "app", pid: process.pid },
@@ -246,12 +210,9 @@ describe.if(supported)("the app and a terminal on one session", () => {
 	test("quitting the app frees its conversations for a terminal", async () => {
 		const h = await fixture();
 		await h.close();
-		const { first } = await startPeer({
-			PEER_MODE: "open",
-			PEER_FILE: h.file,
-			PEER_CWD: h.projectDir,
-			PEER_AGENT_DIR: h.agentDir,
+		expect(await resumeInTerminal({ file: h.file, cwd: h.projectDir, agentDir: h.agentDir })).toMatchObject({
+			status: "opened",
+			sessionId: h.sdkSessionId,
 		});
-		expect(first).toMatchObject({ status: "opened", sessionId: h.sdkSessionId });
 	}, 60_000);
 });

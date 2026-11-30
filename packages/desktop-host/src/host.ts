@@ -13,7 +13,6 @@ import {
 	type CreateAgentSessionOptions,
 	type CreateAgentSessionResult,
 	captureSessionView,
-	closeEmbeddedIdleOwner,
 	createAgentSession,
 	createEmbeddedAgentSession,
 	createSdkComposerObservation,
@@ -22,12 +21,10 @@ import {
 	createSessionImageInput,
 	deleteEmbeddedSession,
 	type EmbeddedAgentSessionResult,
-	type EmbeddedLiveOwner,
 	type EmbeddedTranscriptTail,
 	type ExtensionUIContext,
 	type ExtensionUIDialogOptions,
 	executeAcpBuiltinSlashCommand,
-	findEmbeddedLiveOwner,
 	forkEmbeddedSession,
 	getEmbeddedAvailableModels,
 	getSessionMessageEntryId,
@@ -36,7 +33,6 @@ import {
 	isEmbeddedAncestor,
 	isEmbeddedAppendRefused,
 	type JobObservationSnapshot,
-	type lifecycle,
 	listEmbeddedProjectSessions,
 	type QueuedInputSubmission,
 	readEmbeddedTranscriptHistory,
@@ -48,9 +44,11 @@ import {
 	SdkRevisionError,
 	type SdkSessionView,
 	SessionHeldError,
+	type SessionOwnerHolder,
 	type SettingCatalogItem,
 	Settings,
 	type SlashCommandRuntime,
+	sessionOwnerHolderPhrase,
 	validateEmbeddedConfigPatch,
 } from "@gajae-code/coding-agent/sdk";
 import { getAgentDir, getSessionsDir, pathIdentityKey, setAgentDir } from "@gajae-code/utils";
@@ -397,13 +395,6 @@ interface SavedSession {
 	 * path, so nothing can be read or opened until the store's listing places it (`#place`).
 	 */
 	managed?: true;
-	/**
-	 * An earlier build may have reached this conversation through an owner process the SDK broker
-	 * started, which may still be running idle. The value counts idle-close attempts that got no
-	 * definite answer (`busy` or no answer); the note is dropped on any definite answer, when nobody
-	 * holds the transcript, or after `LEFTOVER_CLOSE_ATTEMPTS` attempts.
-	 */
-	leftoverOwner?: number;
 	/** The user released the app's writer (Disconnect); it stays read-only until Connect. */
 	disconnected?: true;
 }
@@ -427,13 +418,17 @@ interface Catalog {
 }
 /** Every conversation the app writes is claimed as the app, so other processes name it as such. */
 const APP_OWNER = { surface: "app" } as const;
+/** A managed transcript is deleted under the app's claim of it; a private one is the app's alone. */
+function deleteOptions(scope: SessionScope | undefined) {
+	return scope === "managed" ? { managed: true as const, owner: APP_OWNER } : undefined;
+}
 /** The store refused a write because another process (the terminal) changed the transcript first. */
 const STALE_TRANSCRIPT =
 	"This conversation was changed in another window, such as the terminal, after the app opened it.";
 /** What became of the stale copy once the refused operation ended; the message names only that. */
-type StaleReplacement = "reloaded" | "deferred" | "failed" | "elsewhere";
+type StaleReplacement = "reloaded" | "deferred" | "failed" | "held";
 const STALE_OUTCOME: Record<StaleReplacement, string> = {
-	elsewhere: `${STALE_TRANSCRIPT} Another gjc process, such as a terminal, has it open, so the app now shows it read-only.`,
+	held: `${STALE_TRANSCRIPT} Another gjc process has it open now, so the app shows it read-only.`,
 	reloaded: `${STALE_TRANSCRIPT} The app reloaded it with the latest messages. Try again.`,
 	deferred: `${STALE_TRANSCRIPT} The app will reload it with the latest messages once the work still running in it finishes. Then try again. To reload sooner, stop or cancel that work (background work is in the Session work panel), or Disconnect and then Connect.`,
 	failed: `${STALE_TRANSCRIPT} The app could not reload it. Select the conversation again to retry.`,
@@ -450,14 +445,7 @@ const DISCONNECT_SETTLE_MS = 5_000;
 const DISCONNECT_STOP_MS = 5_000;
 /** A Disconnect that could not stop the conversation in time releases nothing; the user can try again. */
 const STILL_STOPPING = "The conversation is still stopping. Try Disconnect again.";
-/** A live process other than the app (usually a terminal) holds the transcript open. */
-const ELSEWHERE =
-	"A terminal (another gjc process) is using this conversation, so the app shows it read-only. Finish there, then check again.";
-/**
- * The app found another process holding the transcript and showed it read-only instead. The
- * request is answered as a read-only one even if a later "Check again" has already cleared the
- * finding by the time it is answered.
- */
+/** A request refused only because of who writes the conversation. */
 class ConnectionRefusal extends Error {
 	constructor(
 		readonly state: DesktopConnectionRefusal,
@@ -467,15 +455,20 @@ class ConnectionRefusal extends Error {
 		this.name = "ConnectionRefusal";
 	}
 }
-class SteppedAside extends ConnectionRefusal {
-	constructor(message = ELSEWHERE) {
-		super("elsewhere", message);
-		this.name = "SteppedAside";
+/** What the SDK's refusal of a held conversation means here, in the holder's words. */
+function heldText(holder: SessionOwnerHolder | undefined): string {
+	return `This conversation is open for writing in ${sessionOwnerHolderPhrase(holder)}. Only one process can write a conversation at a time.`;
+}
+/**
+ * Another process holds the conversation's claim, so the SDK refused to open it for writing; the
+ * app shows it read-only. The request is answered as a read-only one.
+ */
+class HeldElsewhere extends ConnectionRefusal {
+	constructor(holder: SessionOwnerHolder | undefined) {
+		super("held", heldText(holder));
+		this.name = "HeldElsewhere";
 	}
 }
-/** An owner an earlier build left behind, not a terminal, still has the conversation and is busy. */
-const ELSEWHERE_LEFTOVER =
-	"A background process that an earlier version of the app started is still working on this conversation, so the app shows it read-only. Check again when it has finished.";
 /** A row saved by an earlier build whose transcript the shared store does not list (any more). */
 const UNPLACED =
 	"The app cannot open this conversation: its transcript was not found in the shared conversation store. It may have been deleted or moved in the terminal. You can remove it from this list.";
@@ -487,61 +480,15 @@ const UNPLACED_UNCHECKED = "The app could not look up this conversation's transc
 /** A remove-only request for a row the shared store has placed meanwhile: it opens now. */
 const PLACED_NOT_REMOVED =
 	"This conversation can be opened now, so it was not removed. Select it to continue, or delete it from the conversation's actions.";
-/** How long an idle owner left by an earlier build gets to close before the app answers anyway. */
-const LEFTOVER_CLOSE_TIMEOUT_MS = 3_000;
-/** Idle-close attempts per row without a definite answer before the app stops asking. */
-const LEFTOVER_CLOSE_ATTEMPTS = 3;
-/** A terminal has the conversation open, but the app still holds it because its background work runs. */
-const ELSEWHERE_BACKGROUND =
-	"A terminal (another gjc process) is using this conversation. The app keeps it open while its background work runs and does not start what you send; when that work finishes, the app may still add its result and a reply. To leave it to the terminal now, stop or cancel that work in the Session work panel, or Disconnect.";
-/** A released conversation is not deleted while the running broker cannot say whether a terminal has it. */
-const OWNER_UNCHECKED_DELETE =
-	"The app could not check whether a terminal has this conversation open, so it was not deleted. Try again in a moment.";
-/**
- * No broker runs and the session index cannot tell whether the terminal that registered this
- * conversation is still running (a registration from an older gjc), so nothing proves it is free.
- */
-const OWNER_UNKNOWN_DELETE =
-	"The app could not tell whether a terminal still has this conversation open, so it was not deleted. Delete it from the terminal, or close any terminal using it and try again.";
-/** The app must not remove a transcript another process may be writing. */
-const ELSEWHERE_DELETE =
-	"Another gjc process, such as a terminal, has this conversation open. Close it there before deleting it here.";
-/**
- * How long the app waits for the broker's owner answer before going ahead as if none came. With
- * no broker running the check is one failed file read; a running broker answers in a few ms.
- */
-const OWNER_CHECK_TIMEOUT_MS = 500;
-/**
- * Requests that write the conversation, or show an idle writer, check for another owner first
- * (`#recheckOwner`). `command.run` checks in `#command`. Stop, queue cancel and reads never check.
- */
-const OWNER_CHECKED_METHODS = new Set<DesktopRequest["method"]>([
-	"session.select",
-	"prompt",
-	"session.retry",
-	"session.compact",
-	"session.rename",
-	"session.revision",
-	"session.delete",
-	"model.set",
-	"thinking.set",
-	"operator.execute",
-	"goal.operate",
-	"preferences.apply",
-	"tools.set",
-	"mcp.operate",
-	"activity.operate",
-]);
-/**
- * Activity operations that only end or halt work. They never wait on the broker or step aside: a
- * user stopping background work must not be held up, or have the conversation released under it.
- */
-const STOP_LIKE_ACTIVITY = new Set<unknown>(["cancel", "stop", "delete", "pause"] satisfies DesktopActivityOperation[]);
-/** Whether a request asks the broker first: one that starts or changes work, never one that only stops it. */
-function ownerChecked(method: DesktopRequest["method"], params: Record<string, unknown>): boolean {
-	return (
-		OWNER_CHECKED_METHODS.has(method) && !(method === "activity.operate" && STOP_LIKE_ACTIVITY.has(params.operation))
-	);
+/** The SDK's held-session refusal behind `error`: thrown directly, or as the cause of a refused write. */
+function heldRefusal(error: unknown): SessionHeldError | undefined {
+	if (error instanceof SessionHeldError) return error;
+	const cause = error instanceof Error ? error.cause : undefined;
+	return cause instanceof SessionHeldError ? cause : undefined;
+}
+/** The SDK refused to delete a transcript another process holds; nothing was removed. */
+function heldDeleteText(holder: SessionOwnerHolder | undefined): string {
+	return `Can't delete this conversation: it is open in ${sessionOwnerHolderPhrase(holder)}.`;
 }
 /** Activity for a conversation the app does not hold open; the Session work card shows the reason. */
 const READ_ONLY_ACTIVITY = "Background work is shown only while the app is connected to this conversation.";
@@ -649,8 +596,6 @@ export interface HostOptions {
 	dataDir?: string;
 	emit: (frame: DesktopFrame) => void;
 	createSession?: (options: CreateAgentSessionOptions) => Promise<CreateAgentSessionResult>;
-	/** Answers the live-owner lookup instead of the agent directory's running broker. */
-	liveOwnerClient?: lifecycle.SessionLifecycleClient;
 }
 
 /** A close stops its runs on a budget: a wedged abort must not strand the folder's queue. */
@@ -739,13 +684,11 @@ export class DesktopHost {
 	#endedTurns = new Set<string>();
 	/** History of conversations the app does not write, by catalog id; filled when they are shown. */
 	#readOnly = new Map<string, ReadOnlyView>();
-	/** Rows another live process holds open, from the last owner check; never persisted. */
-	#elsewhere = new Set<string>();
 	/**
-	 * Rows held by an owner an earlier build left behind that answered an idle close as busy: they
-	 * read as held by that process, not by a terminal. Cleared once an owner check answers otherwise.
+	 * Rows another process holds the claim of, with that holder, from the SDK's last refusal to open
+	 * them for writing; never persisted.
 	 */
-	#leftoverBusy = new Set<string>();
+	#held = new Map<string, SessionOwnerHolder | undefined>();
 	/** Why each unplaced row an earlier build saved cannot open, from the last listing; never persisted. */
 	#unplaced = new Map<string, "outside" | "missing">();
 	/**
@@ -754,7 +697,6 @@ export class DesktopHost {
 	 * app actually holds the writer again.
 	 */
 	#connectPending = new Set<string>();
-	readonly #liveOwnerClient?: lifecycle.SessionLifecycleClient;
 	#opening = new Map<string, Promise<LiveSession>>();
 	/**
 	 * One queue per workspace path. Open and close both mutate the same catalog entry, and the
@@ -829,7 +771,6 @@ export class DesktopHost {
 			options.emit(detached);
 		};
 		this.#createSession = options.createSession ?? createAgentSession;
-		this.#liveOwnerClient = options.liveOwnerClient;
 	}
 	#redact(text: string): string {
 		for (const secret of this.#secrets) text = text.split(secret).join("[redacted]");
@@ -940,20 +881,8 @@ export class DesktopHost {
 					if (item.disconnected !== true || session.managed) throw new Error("Invalid session connection");
 					session.disconnected = true;
 				}
-				if (item.leftoverOwner !== undefined) {
-					// `true` is the note as first written, before attempts were counted.
-					const attempts = item.leftoverOwner === true ? 0 : item.leftoverOwner;
-					if (
-						typeof attempts !== "number" ||
-						!Number.isInteger(attempts) ||
-						attempts < 0 ||
-						attempts >= LEFTOVER_CLOSE_ATTEMPTS ||
-						!session.file ||
-						!session.sessionId
-					)
-						throw new Error("Invalid session owner note");
-					session.leftoverOwner = attempts;
-				}
+				// An earlier build's `leftoverOwner` note is not read: a broker-started host that still
+				// holds the conversation now names itself through its claim.
 				return session;
 			});
 			if (
@@ -1185,11 +1114,8 @@ export class DesktopHost {
 			throw new Error(`Managed session storage is unavailable for this workspace: ${result.message}`);
 		return result.scope.directoryPath;
 	}
-	/**
-	 * Writes the catalog. A failure is kept for `close()` to report, unless the write only records
-	 * an advisory note (`advisory`), whose loss a later write repairs.
-	 */
-	#save(options: { advisory?: boolean } = {}): Promise<void> {
+	/** Writes the catalog. A failure is kept for `close()` to report. */
+	#save(): Promise<void> {
 		const content = JSON.stringify(
 			this.#connectPending.size === 0
 				? this.#catalog
@@ -1212,7 +1138,7 @@ export class DesktopHost {
 		// Keep the queue drain separate from failure history: a later successful
 		// rollback or teardown write cannot erase an earlier persistence failure.
 		this.#saving = save.catch(error => {
-			if (!options.advisory) this.#saveFailures.push(error);
+			this.#saveFailures.push(error);
 		});
 		return save;
 	}
@@ -1319,7 +1245,7 @@ export class DesktopHost {
 		};
 	}
 	#connection(metadata: SavedSession): DesktopSessionConnection["state"] {
-		return metadata.disconnected ? "disconnected" : this.#elsewhere.has(metadata.id) ? "elsewhere" : "connected";
+		return metadata.disconnected ? "disconnected" : this.#held.has(metadata.id) ? "held" : "connected";
 	}
 	#connectionDto(metadata: SavedSession): DesktopSessionConnection {
 		if (metadata.managed) {
@@ -1327,13 +1253,8 @@ export class DesktopHost {
 			return reason ? { state: "unavailable", reason } : { state: "unavailable" };
 		}
 		const state = this.#connection(metadata);
-		return state === "elsewhere" && this.#leftoverBusy.has(metadata.id)
-			? { state, holder: "earlier-app" }
-			: { state };
-	}
-	/** Who has the conversation, in the refusal's words. */
-	#elsewhereText(metadata: SavedSession): string {
-		return this.#leftoverBusy.has(metadata.id) ? ELSEWHERE_LEFTOVER : ELSEWHERE;
+		const holder = state === "held" ? this.#held.get(metadata.id) : undefined;
+		return holder ? { state, holder: { surface: holder.surface, pid: holder.pid } } : { state };
 	}
 	/** The app may open its own writer for this conversation. */
 	#writable(metadata: SavedSession): boolean {
@@ -1342,85 +1263,18 @@ export class DesktopHost {
 	#notWritable(metadata: SavedSession): ConnectionRefusal {
 		if (metadata.disconnected) return new ConnectionRefusal("disconnected", DISCONNECTED);
 		if (this.#disconnecting.has(metadata.id)) return new ConnectionRefusal("disconnecting", DISCONNECTING);
-		return new ConnectionRefusal("elsewhere", this.#elsewhereText(metadata));
+		return new HeldElsewhere(this.#held.get(metadata.id));
 	}
 	/**
-	 * Ask the broker whether another live process holds this transcript open, and remember the
-	 * answer. An absent, failing or slow broker means no: the app opens writable as before and the
-	 * store's compare-and-append refusal stays the backstop.
+	 * The SDK refused to open this conversation because another process holds its claim: remember
+	 * the holder and show the conversation read-only from its transcript.
 	 */
-	async #ownedElsewhere(metadata: SavedSession): Promise<boolean> {
-		const owner = await this.#ownerAnswer(metadata);
-		if (owner.kind === "live") this.#elsewhere.add(metadata.id);
-		else this.#elsewhere.delete(metadata.id);
-		return owner.kind === "live";
-	}
-	/** The broker's answer for this row's transcript, without changing what the row shows. */
-	async #ownerAnswer(metadata: SavedSession): Promise<EmbeddedLiveOwner> {
-		const sessionId = metadata.sessionId;
-		if (!sessionId || !metadata.file) return { kind: "none" };
-		const ask = () =>
-			findEmbeddedLiveOwner({
-				agentDir: this.agentDir,
-				sessionId,
-				timeoutMs: OWNER_CHECK_TIMEOUT_MS,
-				...(this.#liveOwnerClient ? { client: this.#liveOwnerClient } : {}),
-			});
-		const answer = await ask();
-		if (answer.kind !== "live") this.#leftoverBusy.delete(metadata.id);
-		const attempts = metadata.leftoverOwner;
-		if (attempts === undefined) return answer;
-		// Nobody has it open: the note has done its job.
-		if (answer.kind === "none") this.#dropLeftover(metadata);
-		if (answer.kind !== "live") return answer;
-		// An earlier build may have opened this conversation through an owner the broker started, and
-		// that owner may be what still holds it. Ask the broker to close it if it is idle. The broker
-		// refuses a busy owner and never sends an idle-fenced close as a signal to a process that has
-		// not accepted it, so a terminal keeps running.
-		const closed = await closeEmbeddedIdleOwner({
-			agentDir: this.agentDir,
-			sessionId,
-			timeoutMs: LEFTOVER_CLOSE_TIMEOUT_MS,
-			...(this.#liveOwnerClient ? { client: this.#liveOwnerClient } : {}),
-		});
-		if (closed.kind === "closed") {
-			this.#dropLeftover(metadata);
-			const after = await ask();
-			if (after.kind !== "live") this.#leftoverBusy.delete(metadata.id);
-			return after;
-		}
-		// Any other definite answer means the holder is not an idle owner the broker started (a
-		// terminal, say) or nothing is registered: there is nothing left to clean up, so the note goes.
-		if (closed.kind === "not_closed" && closed.code !== "busy") {
-			this.#dropLeftover(metadata);
-			return answer;
-		}
-		// No broker runs, so nothing could be asked: that is not an attempt. The owner check came from
-		// the session index, and the next check with a broker running asks.
-		if (closed.kind === "unknown" && closed.reason === "broker_absent") return answer;
-		// Busy, or no answer: try again at a later check, a bounded number of times. While the owner
-		// is busy, the row says an earlier app session's process is working, not a terminal.
-		if (closed.kind === "not_closed") this.#leftoverBusy.add(metadata.id);
-		if (attempts + 1 >= LEFTOVER_CLOSE_ATTEMPTS) this.#dropLeftover(metadata);
-		else {
-			metadata.leftoverOwner = attempts + 1;
-			this.#saveNote();
-		}
-		return answer;
-	}
-	/** Forgets a row's leftover-owner note, durably. */
-	#dropLeftover(metadata: SavedSession): void {
-		if (metadata.leftoverOwner === undefined) return;
-		delete metadata.leftoverOwner;
-		this.#saveNote();
-	}
-	/** Saves a leftover-owner note change; a failed save is retried by the next catalog write. */
-	#saveNote(): void {
-		// The note is advisory: its loss only means one more close attempt, so a failed write is
-		// logged here and never reported as a shutdown failure.
-		this.#save({ advisory: true }).catch(error => {
-			console.error(`Desktop could not save a conversation's owner note: ${this.#diagnostic(error)}`);
-		});
+	async #markHeld(metadata: SavedSession, error: SessionHeldError): Promise<HeldElsewhere> {
+		this.#held.set(metadata.id, error.holder);
+		await this.#loadReadOnly(metadata).catch(() => {});
+		if (!this.#closed && this.#catalog.sessions.includes(metadata))
+			this.#emit({ type: "session", session: this.#dto(metadata) });
+		return new HeldElsewhere(error.holder);
 	}
 	snapshot(): DesktopSnapshot {
 		return {
@@ -1515,13 +1369,6 @@ export class DesktopHost {
 		}
 	}
 	async #load(metadata: SavedSession, manager?: SessionManager): Promise<LiveSession> {
-		// One writer at a time: an existing transcript another live process holds open is shown
-		// read-only instead. A new conversation or a fork's own copy has no other owner yet.
-		if (!manager && (await this.#ownedElsewhere(metadata))) {
-			await this.#loadReadOnly(metadata);
-			this.#emit({ type: "session", session: this.#dto(metadata) });
-			throw new SteppedAside(this.#elsewhereText(metadata));
-		}
 		// A conversation this load creates has no catalog transcript yet; if it never
 		// publishes, its transcript must not survive as a conversation the user never got.
 		const createdHere = metadata.file === undefined;
@@ -1529,13 +1376,9 @@ export class DesktopHost {
 		try {
 			candidate = await this.#constructCandidate(metadata, manager);
 		} catch (error) {
-			// Another process holds the session's claim: the SDK refused before writing anything.
-			if (error instanceof SessionHeldError && !createdHere) {
-				this.#elsewhere.add(metadata.id);
-				await this.#loadReadOnly(metadata);
-				this.#emit({ type: "session", session: this.#dto(metadata) });
-				throw new SteppedAside(this.#elsewhereText(metadata));
-			}
+			// One writer at a time: the SDK claims the transcript as it opens it, and refuses, before
+			// writing anything, one another process holds. That conversation is shown read-only.
+			if (error instanceof SessionHeldError && !createdHere) throw await this.#markHeld(metadata, error);
 			// An AggregateError means the candidate's disposal is unproven; the SDK may still
 			// own that transcript, so it must be left alone.
 			if (!createdHere || error instanceof AggregateError) throw error;
@@ -1551,6 +1394,8 @@ export class DesktopHost {
 		const connected = this.#connectPending.delete(metadata.id);
 		try {
 			const live = this.#publishCandidate(candidate);
+			// The app holds the conversation's claim now.
+			this.#held.delete(metadata.id);
 			const title = live.sdk.sessionManager.getSessionName();
 			if (title) metadata.title = title.slice(0, 200);
 			await this.#save();
@@ -1613,7 +1458,7 @@ export class DesktopHost {
 	 * unlinking whatever now sits at that name.
 	 */
 	async #deleteTranscript(file: string, scope?: SessionScope): Promise<void> {
-		await deleteEmbeddedSession(this.#sessionPath(file, scope), scope === "managed" ? { managed: true } : undefined);
+		await deleteEmbeddedSession(this.#sessionPath(file, scope), deleteOptions(scope));
 	}
 	/** A catalog row whose transcript was removed by another surface. */
 	async #transcriptMissing(metadata: SavedSession): Promise<boolean> {
@@ -2067,7 +1912,7 @@ export class DesktopHost {
 					await this.#disposeCandidate(candidate);
 					candidate = undefined;
 					for (const file of ownedFiles)
-						await deleteEmbeddedSession(file, fork.scope === "managed" ? { managed: true } : undefined);
+						await deleteEmbeddedSession(file, deleteOptions(fork.scope));
 					return { cancelled: true };
 				}
 				selectedText = result.selectedText;
@@ -2137,7 +1982,7 @@ export class DesktopHost {
 			if (disposed && identityKnown && rollbackSaved) {
 				for (const file of ownedFiles) {
 					try {
-						await deleteEmbeddedSession(file, fork.scope === "managed" ? { managed: true } : undefined);
+						await deleteEmbeddedSession(file, deleteOptions(fork.scope));
 					} catch (failure) {
 						failures.push(failure);
 					}
@@ -2936,66 +2781,6 @@ export class DesktopHost {
 		}
 	}
 	/**
-	 * Before the app writes an idle conversation, or shows one it holds open, it checks again
-	 * whether a terminal has opened the same transcript meanwhile. If one has, the app steps aside,
-	 * keeping its final view, and the request is refused before anything runs (an input's text
-	 * returns to the composer). A slow or failing broker never holds this up past its timeout.
-	 */
-	async #recheckOwner(checked: LiveSession, method: DesktopRequest["method"]): Promise<void> {
-		if (!this.#idle(checked)) return;
-		const answer = await this.#ownerAnswer(checked.metadata);
-		// Deleting needs a definite answer, as for a released conversation: the broker, or with none
-		// running the session index and a process probe, says nobody has it open. Anything less may
-		// be hiding a terminal.
-		if (method === "session.delete" && answer.kind === "unknown")
-			throw new Error(answer.reason === "broker_unavailable" ? OWNER_UNCHECKED_DELETE : OWNER_UNKNOWN_DELETE);
-		if (answer.kind !== "live") return;
-		// The answer is about the transcript, not the copy that asked. If another request replaced
-		// that copy while the broker answered, it holds for the copy that replaced it; a copy still
-		// opening checks for itself, and a released conversation has none.
-		const live = this.#live.get(checked.metadata.id);
-		// Work started in the copy meanwhile (another request found no owner and started a turn).
-		// Releasing it now would dispose that work, so keep the copy writable; the next write checks
-		// again, and the store's compare-and-append refusal stays the backstop.
-		if (!live || !this.#idle(live)) return;
-		// Stepping aside would dispose the session and end its background work. Keep the copy, and
-		// start nothing the user sends while the terminal has it; selecting it still shows it. (A turn
-		// the SDK starts by itself when that work completes is not a request, so nothing checks it.)
-		if (this.#backgroundWork(live) > 0) {
-			if (method === "session.select") return;
-			throw new Error(ELSEWHERE_BACKGROUND);
-		}
-		const metadata = live.metadata;
-		this.#elsewhere.add(metadata.id);
-		// Registered like a reload, synchronously, so a request arriving while the copy is released
-		// joins this step-aside instead of opening a second copy on the same transcript.
-		const steppingAside = (async (): Promise<never> => {
-			this.#live.delete(metadata.id);
-			this.#retiredLive.add(live);
-			try {
-				this.#cancelQuestions(live);
-				await this.#disposeLive(live);
-			} catch (error) {
-				console.error(
-					`Desktop could not fully release a conversation another process opened: ${this.#diagnostic(error)}`,
-				);
-			}
-			try {
-				await this.#loadReadOnly(metadata);
-			} finally {
-				if (!this.#closed && this.#catalog.sessions.includes(metadata))
-					this.#emit({ type: "session", session: this.#dto(metadata) });
-			}
-			throw new SteppedAside(this.#elsewhereText(metadata));
-		})();
-		this.#opening.set(metadata.id, steppingAside);
-		const release = () => {
-			if (this.#opening.get(metadata.id) === steppingAside) this.#opening.delete(metadata.id);
-		};
-		void steppingAside.then(release, release);
-		await steppingAside;
-	}
-	/**
 	 * A user Stop; a confirmed Disconnect stops a conversation exactly this way. `arrival` is the
 	 * arrival number of the request that asked for it.
 	 */
@@ -3196,7 +2981,7 @@ export class DesktopHost {
 		const pending = this.#opening.get(metadata.id);
 		if (pending) await pending.catch(() => {});
 		// Check again: the process that held it open may have closed.
-		this.#elsewhere.delete(metadata.id);
+		this.#held.delete(metadata.id);
 		const wasDisconnected = metadata.disconnected === true;
 		if (wasDisconnected) {
 			// Saved as released until the open below (or a later select) holds the writer; the open
@@ -3211,7 +2996,7 @@ export class DesktopHost {
 		} catch (error) {
 			// Another process still holds it: an answer, not a failure. The user asked to connect, so
 			// the next select takes it once that process closes.
-			if (this.#elsewhere.has(metadata.id)) {
+			if (this.#held.has(metadata.id)) {
 				this.#emit({ type: "session", session: this.#dto(metadata) });
 				return this.#dto(metadata);
 			}
@@ -3284,18 +3069,18 @@ export class DesktopHost {
 					},
 				} satisfies DesktopActivityUpdate;
 			case "session.delete": {
-				// A released conversation may since have been opened by the terminal; never remove a
-				// transcript another process may be writing.
-				if (this.#elsewhere.has(metadata.id)) throw new Error(ELSEWHERE_DELETE);
-				// Deleting needs a definite answer: the broker, or with none running the session index and a
-				// process probe, says nobody has it open. Anything less may be hiding a terminal.
-				const owner = await this.#ownerAnswer(metadata);
-				if (owner.kind === "live") {
-					this.#elsewhere.add(metadata.id);
-					throw new Error(ELSEWHERE_DELETE);
+				// The transcript goes first, under the SDK's claim of it for the delete: one another
+				// process holds is refused before anything is removed, and the row stays.
+				if (metadata.file) {
+					try {
+						await this.#deleteTranscript(metadata.file, metadata.scope);
+					} catch (error) {
+						const held = heldRefusal(error);
+						if (!held) throw error;
+						await this.#markHeld(metadata, held);
+						throw new Error(heldDeleteText(held.holder));
+					}
 				}
-				if (owner.kind === "unknown")
-					throw new Error(owner.reason === "broker_unavailable" ? OWNER_UNCHECKED_DELETE : OWNER_UNKNOWN_DELETE);
 				this.#readOnly.delete(metadata.id);
 				return this.#forgetMissingSession(metadata);
 			}
@@ -3313,7 +3098,7 @@ export class DesktopHost {
 			if (!opening) return this.#live.has(id) ? "reloaded" : "failed";
 			return opening.then(
 				() => "reloaded" as const,
-				() => (this.#elsewhere.has(id) ? ("elsewhere" as const) : ("failed" as const)),
+				() => (this.#held.has(id) ? ("held" as const) : ("failed" as const)),
 			);
 		}
 		// Queued input can never be written by a refused copy. Hand back what no run has taken yet:
@@ -3330,8 +3115,8 @@ export class DesktopHost {
 			this.#publish(await this.#reload(live));
 			return "reloaded";
 		} catch (error) {
-			// The process that wrote it still has it open; the row is now shown read-only.
-			if (this.#elsewhere.has(id)) return "elsewhere";
+			// Another process holds it now; the row is shown read-only.
+			if (this.#held.has(id)) return "held";
 			console.error(`Desktop could not reopen a conversation changed elsewhere: ${this.#diagnostic(error)}`);
 			// The app keeps showing the last copy beside the error; selecting again opens a fresh one.
 			return "failed";
@@ -3873,12 +3658,12 @@ export class DesktopHost {
 		}
 		if (method === "session.connect") return this.#connect(metadata);
 		if (!this.#writable(metadata)) {
-			// A select may take the conversation back, so it first joins a step-aside still in progress
-			// (or an open finding the terminal) and answers as that does. Anything else is refused now.
+			// A select may take the conversation back, so it first joins an open still in progress and
+			// answers as that does. Anything else is refused now.
 			const pending = method === "session.select" ? this.#opening.get(metadata.id) : undefined;
 			if (pending) await pending.catch(() => {});
-			// The terminal that had it open may have closed since: selecting checks again.
-			if (method === "session.select" && !metadata.disconnected && !pending) this.#elsewhere.delete(metadata.id);
+			// The process that held it may have let go since: selecting asks the SDK again.
+			if (method === "session.select" && !metadata.disconnected && !pending) this.#held.delete(metadata.id);
 			else return this.#dispatchReadOnly(request, metadata);
 		}
 		// A transcript another surface removed must not wedge its row. A session this host
@@ -3894,21 +3679,13 @@ export class DesktopHost {
 		let live: LiveSession;
 		try {
 			const opened = await this.#open(metadata);
-			const checked = ownerChecked(method, params);
-			if (checked) await this.#recheckOwner(opened, method);
-			// The check may have waited for the broker while another request replaced the copy: go on
-			// with the conversation's current copy (joining a replacement still opening), never a retired one.
-			live =
-				method === "session.select" || method === "prompt"
-					? await this.#refreshIfMoved(opened)
-					: checked
-						? await this.#current(opened)
-						: opened;
+			live = method === "session.select" || method === "prompt" ? await this.#refreshIfMoved(opened) : opened;
 		} catch (error) {
-			// The owner check found another process holding it: answer as a read-only conversation. A
-			// delete it refused stays refused, whatever a "Check again" found since.
-			if (error instanceof SteppedAside && method === "session.delete") throw new Error(ELSEWHERE_DELETE);
-			if (error instanceof SteppedAside || !this.#writable(metadata))
+			// Another process holds it: answer as a read-only conversation. A delete is refused, with the
+			// holder named, and nothing is removed.
+			if (error instanceof HeldElsewhere && method === "session.delete")
+				throw new Error(heldDeleteText(this.#held.get(metadata.id)));
+			if (error instanceof HeldElsewhere || !this.#writable(metadata))
 				return this.#dispatchReadOnly(request, metadata);
 			// The open failed again where an earlier reopen left the transcript shown in its place:
 			// keep showing what the file holds now (it is re-read only when the file changed).
@@ -4806,14 +4583,11 @@ export class DesktopHost {
 		session.file = file;
 		session.scope = "managed";
 		session.sessionId = session.id;
-		// That build opened such rows through an owner the broker started; it may still be running.
-		session.leftoverOwner = 0;
 		return () => {
 			session.managed = true;
 			delete session.file;
 			delete session.scope;
 			delete session.sessionId;
-			delete session.leftoverOwner;
 		};
 	}
 
@@ -5121,13 +4895,7 @@ export class DesktopHost {
 		arrival: number,
 		alreadyBegun = false,
 	): Promise<DesktopCommandResult> {
-		let live = await this.#open(metadata);
-		// A slash command typed in the composer was checked as its prompt request; `command.run` checks
-		// here, then goes on with the current copy in case the check waited while it was replaced.
-		if (!alreadyBegun) {
-			await this.#recheckOwner(live, "command.run");
-			live = await this.#current(live);
-		}
+		const live = await this.#open(metadata);
 		if (!this.#writable(metadata)) throw this.#notWritable(metadata);
 		await this.#awaitStartup(live);
 		const name = text.trimStart().replace(/^\/+/, "").split(/\s+/, 1)[0]?.toLowerCase() ?? "";

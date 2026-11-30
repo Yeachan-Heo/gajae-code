@@ -26,7 +26,6 @@ import { CronTool, clearOwnerSchedules } from "@gajae-code/coding-agent/tools/cr
 import { getAgentDir, setAgentDir } from "@gajae-code/utils";
 import { DesktopHost } from "../src/host";
 import {
-	type DesktopActivityUpdate,
 	type DesktopDisconnectResult,
 	type DesktopFrame,
 	type DesktopHistory,
@@ -122,33 +121,7 @@ async function fixture(model?: Model) {
 		}
 		return result;
 	};
-	// The broker's live-owner answer: transcript ids a terminal holds open, or a broker that fails.
-	const liveOwners = new Set<string>();
-	let brokerFails = false;
-	let brokerHold: Promise<void> | undefined;
-	const ownerLookups: string[] = [];
-	const ownerTimeouts: Array<number | undefined> = [];
-	const liveOwnerClient = {
-		global: async (_operation: string, input: Record<string, unknown>, options?: { timeoutMs?: number }) => {
-			ownerLookups.push(String(input.resolveSessionId));
-			ownerTimeouts.push(options?.timeoutMs);
-			// A hold applies to the next lookup only; later lookups answer at once.
-			const hold = brokerHold;
-			brokerHold = undefined;
-			await hold;
-			if (brokerFails) throw new Error("broker connection refused");
-			return {
-				ok: true,
-				result: {
-					indexSeq: 1,
-					sessions: [...liveOwners].map(sessionId => ({ sessionId, live: true })),
-					warnings: [],
-				},
-			};
-		},
-	};
-	const createHost = () =>
-		new DesktopHost({ dataDir, emit: frame => frames.push(frame), createSession, liveOwnerClient });
+	const createHost = () => new DesktopHost({ dataDir, emit: frame => frames.push(frame), createSession });
 	let host = createHost();
 	await host.initialize();
 	cleanups.push(async () => {
@@ -189,13 +162,6 @@ async function fixture(model?: Model) {
 			managers.push(manager);
 			return manager;
 		},
-		liveOwners,
-		ownerLookups,
-		/** The time each owner lookup was given to answer. */
-		ownerTimeouts,
-		failBroker: (fails: boolean) => {
-			brokerFails = fails;
-		},
 		/** Holds the next created session right after its transcript first reaches the disk. */
 		holdNextWrite: () => {
 			const entered = Promise.withResolvers<void>();
@@ -209,12 +175,6 @@ async function fixture(model?: Model) {
 			const release = Promise.withResolvers<void>();
 			openHold = { entered: () => entered.resolve(), release: release.promise };
 			return { entered: entered.promise, release: () => release.resolve() };
-		},
-		/** Holds the next broker answer until the returned release is called; it reads the owners then. */
-		holdBroker: () => {
-			const held = Promise.withResolvers<void>();
-			brokerHold = held.promise;
-			return () => held.resolve();
 		},
 	};
 }
@@ -271,11 +231,6 @@ async function controlledFixture(handler?: (signal?: AbortSignal) => Promise<voi
 		return entryId;
 	};
 	return { ...h, project, session, sdk, model, lastUser };
-}
-
-async function until(check: () => boolean, what: string): Promise<void> {
-	for (let i = 0; i < 1_000 && !check(); i++) await Bun.sleep(5);
-	if (!check()) throw new Error(`Timed out waiting for ${what}`);
 }
 
 /** The terminal's own resume path, used here as the other surface of the shared store. */
@@ -1111,233 +1066,6 @@ test("Disconnect during a turn asks first, then stops it like Stop before releas
 	await h.close();
 });
 
-/** The SDK transcript identity the broker would list for the row. */
-async function transcriptId(h: { dataDir: string }): Promise<string> {
-	return (await readCatalog(h.dataDir)).sessions[0]!.sessionId;
-}
-
-test("a conversation a terminal has open is shown read-only and taken back once the terminal closes", async () => {
-	const h = await controlledFixture();
-	const sessionId = h.session.id;
-	await h.call("prompt", { sessionId, text: "app turn" });
-	await h.restart();
-	const owner = await transcriptId(h);
-	h.liveOwners.add(owner);
-	const opened = h.created.length;
-	// A settings read is the first request to find the other owner: it answers with the app's settings.
-	expect(Array.isArray(await h.call("settings.get", { sessionId }))).toBe(true);
-	expect(h.snapshot().sessions[0]?.connection).toEqual({ state: "elsewhere" });
-	const selected = await h.call<DesktopSession>("session.select", { sessionId });
-	expect(selected.connection).toEqual({ state: "elsewhere" });
-	expect(selected.messages.map(message => message.text)).toEqual(["app turn", "controlled answer"]);
-	expect(h.ownerLookups).toContain(owner);
-	// Nothing opened a writer, and nothing can be sent.
-	expect(h.created).toHaveLength(opened);
-	const calls = h.model.calls.length;
-	await expect(h.call("prompt", { sessionId, text: "while the terminal has it" })).rejects.toThrow("terminal");
-	expect(h.snapshot().deliveries.at(-1)).toMatchObject({ sessionId, disposition: "refused" });
-	await expect(h.call("session.delete", { sessionId })).rejects.toThrow("terminal");
-	expect(h.snapshot().sessions).toHaveLength(1);
-	// Checking again while the terminal still has it is an answer, not an error.
-	const still = await h.call<DesktopSession>("session.connect", { sessionId });
-	expect(still.connection).toEqual({ state: "elsewhere" });
-	expect(h.created).toHaveLength(opened);
-	expect(h.model.calls).toHaveLength(calls);
-	// The terminal closes: selecting takes the conversation back through the normal open.
-	h.liveOwners.delete(owner);
-	const back = await h.call<DesktopSession>("session.select", { sessionId });
-	expect(back.connection).toEqual({ state: "connected" });
-	expect(h.created).toHaveLength(opened + 1);
-	await h.call("prompt", { sessionId, text: "after the terminal closed" });
-	expect(h.model.calls).toHaveLength(calls + 1);
-	await h.close();
-});
-
-test("Connect on a disconnected conversation the terminal still has open waits for it, read-only", async () => {
-	const h = await controlledFixture();
-	const sessionId = h.session.id;
-	await h.call("prompt", { sessionId, text: "app turn" });
-	await h.call("session.disconnect", { sessionId });
-	const owner = await transcriptId(h);
-	h.liveOwners.add(owner);
-	// The terminal may be writing it: the app refuses to delete it underneath.
-	await expect(h.call("session.delete", { sessionId })).rejects.toThrow("terminal");
-	const opened = h.created.length;
-	const waiting = await h.call<DesktopSession>("session.connect", { sessionId });
-	expect(waiting.connection).toEqual({ state: "elsewhere" });
-	expect(h.created).toHaveLength(opened);
-	h.liveOwners.delete(owner);
-	expect((await h.call<DesktopSession>("session.connect", { sessionId })).connection).toEqual({ state: "connected" });
-	expect(h.created).toHaveLength(opened + 1);
-	await h.close();
-});
-
-test("Connect while a terminal still has the conversation keeps it released on disk until the app takes it", async () => {
-	const h = await controlledFixture();
-	const sessionId = h.session.id;
-	await h.call("prompt", { sessionId, text: "app turn" });
-	await h.call("session.disconnect", { sessionId });
-	const owner = await transcriptId(h);
-	h.liveOwners.add(owner);
-	expect((await h.call<DesktopSession>("session.connect", { sessionId })).connection).toEqual({ state: "elsewhere" });
-	// The app holds no writer yet, so a restart finds the conversation still released.
-	expect((await readCatalog(h.dataDir)).sessions[0]?.disconnected).toBe(true);
-	await h.restart();
-	expect(h.snapshot().sessions[0]?.connection).toEqual({ state: "disconnected" });
-	expect((await h.call<DesktopSession>("session.connect", { sessionId })).connection).toEqual({ state: "elsewhere" });
-	// Once the terminal closes, selecting takes it, and only then is the saved flag cleared.
-	h.liveOwners.delete(owner);
-	expect((await h.call<DesktopSession>("session.select", { sessionId })).connection).toEqual({ state: "connected" });
-	expect((await readCatalog(h.dataDir)).sessions[0]?.disconnected).toBeUndefined();
-	await h.restart();
-	expect(h.snapshot().sessions[0]?.connection).toEqual({ state: "connected" });
-	await h.close();
-});
-
-test("a released conversation is deleted only once the broker can say no terminal has it", async () => {
-	const h = await controlledFixture();
-	const sessionId = h.session.id;
-	await h.call("prompt", { sessionId, text: "app turn" });
-	const file = h.sdk().sessionFile!;
-	await h.call("session.disconnect", { sessionId });
-	// The broker is running but cannot answer: a terminal may be continuing it, so nothing is removed.
-	h.failBroker(true);
-	await expect(h.call("session.delete", { sessionId })).rejects.toThrow("could not check");
-	expect(await Bun.file(file).exists()).toBe(true);
-	expect(h.snapshot().sessions.map(session => session.id)).toEqual([sessionId]);
-	// A definite answer that nobody has it open lets the delete go ahead.
-	h.failBroker(false);
-	await h.call("session.delete", { sessionId });
-	expect(await Bun.file(file).exists()).toBe(false);
-	expect(h.snapshot().sessions).toEqual([]);
-	await h.close();
-});
-
-test("a connected conversation is deleted only once a running broker can say no terminal has it", async () => {
-	const h = await controlledFixture();
-	const sessionId = h.session.id;
-	await h.call("prompt", { sessionId, text: "app turn" });
-	const live = h.sdk();
-	const file = live.sessionFile!;
-	// The broker is running but cannot answer: a terminal may have it open, so nothing is removed.
-	h.failBroker(true);
-	await expect(h.call("session.delete", { sessionId })).rejects.toThrow("could not check");
-	expect(await Bun.file(file).exists()).toBe(true);
-	expect(h.snapshot().sessions.map(session => session.id)).toEqual([sessionId]);
-	expect(h.snapshot().sessions[0]?.connection).toEqual({ state: "connected" });
-	expect(live.isDisposed).toBe(false);
-	// A definite answer that nobody has it open lets the delete go ahead.
-	h.failBroker(false);
-	await h.call("session.delete", { sessionId });
-	expect(await Bun.file(file).exists()).toBe(false);
-	expect(h.snapshot().sessions).toEqual([]);
-	await h.close();
-});
-
-test("an unreachable broker never blocks opening; the app opens writable as before", async () => {
-	const h = await controlledFixture();
-	const sessionId = h.session.id;
-	await h.call("prompt", { sessionId, text: "app turn" });
-	await h.restart();
-	h.failBroker(true);
-	const opened = h.created.length;
-	const selected = await h.call<DesktopSession>("session.select", { sessionId });
-	expect(selected.connection).toEqual({ state: "connected" });
-	expect(h.created).toHaveLength(opened + 1);
-	await h.close();
-});
-
-test("a terminal that opens the conversation between two prompts makes the next prompt step aside", async () => {
-	const h = await controlledFixture();
-	const sessionId = h.session.id;
-	await h.call("prompt", { sessionId, text: "app turn" });
-	const live = h.sdk();
-	// Moments later a terminal resumes the same transcript; the app has not written since.
-	h.liveOwners.add(await transcriptId(h));
-	const calls = h.model.calls.length;
-	await expect(h.call("prompt", { sessionId, text: "right after" })).rejects.toThrow("terminal");
-	expect(h.model.calls).toHaveLength(calls);
-	// Refused before anything ran, so the app hands the text back to the composer.
-	expect(h.snapshot().deliveries.at(-1)).toMatchObject({ sessionId, disposition: "refused" });
-	await live.awaitDisposeCompletion();
-	expect(live.isDisposed).toBe(true);
-	const shown = h.snapshot().sessions[0];
-	expect(shown?.connection).toEqual({ state: "elsewhere" });
-	expect(shown?.messages.map(message => message.text)).toEqual(["app turn", "controlled answer"]);
-	await h.close();
-});
-
-test("a slash command run on an idle conversation a terminal has since opened steps aside first", async () => {
-	const h = await controlledFixture();
-	const sessionId = h.session.id;
-	await h.call("prompt", { sessionId, text: "app turn" });
-	const live = h.sdk();
-	const owner = await transcriptId(h);
-	const transcript = await Bun.file(live.sessionFile!).text();
-	h.liveOwners.add(owner);
-	const lookups = h.ownerLookups.length;
-	// `/clear` would start a new transcript in the app's copy; it is refused before it runs.
-	await expect(h.call("command.run", { sessionId, text: "/clear" })).rejects.toThrow("terminal");
-	expect(h.ownerLookups.length).toBeGreaterThan(lookups);
-	expect(await transcriptId(h)).toBe(owner);
-	expect(await Bun.file(live.sessionFile!).text()).toBe(transcript);
-	await live.awaitDisposeCompletion();
-	expect(live.isDisposed).toBe(true);
-	expect(h.snapshot().sessions[0]?.connection).toEqual({ state: "elsewhere" });
-	await h.close();
-});
-
-test("selecting an idle conversation a terminal has since opened shows it read-only", async () => {
-	const h = await controlledFixture();
-	const sessionId = h.session.id;
-	await h.call("prompt", { sessionId, text: "app turn" });
-	const live = h.sdk();
-	h.liveOwners.add(await transcriptId(h));
-	const selected = await h.call<DesktopSession>("session.select", { sessionId });
-	expect(selected.connection).toEqual({ state: "elsewhere" });
-	expect(selected.messages.map(message => message.text)).toEqual(["app turn", "controlled answer"]);
-	await live.awaitDisposeCompletion();
-	expect(live.isDisposed).toBe(true);
-	await h.close();
-});
-
-for (const broker of ["failing", "silent"] as const)
-	test(`a ${broker} broker never holds up or refuses a prompt; it runs as before`, async () => {
-		const h = await controlledFixture();
-		const sessionId = h.session.id;
-		await h.call("prompt", { sessionId, text: "app turn" });
-		const lookups = h.ownerLookups.length;
-		if (broker === "failing") h.failBroker(true);
-		// A silent broker never answers this lookup.
-		else h.holdBroker();
-		const started = performance.now();
-		await h.call("prompt", { sessionId, text: "despite the broker" });
-		// The app asked before writing, and went ahead when no answer came.
-		expect(h.ownerLookups.length).toBeGreaterThan(lookups);
-		expect(performance.now() - started).toBeLessThan(1_500);
-		expect(h.snapshot().deliveries.at(-1)).toMatchObject({ sessionId, disposition: "completed" });
-		expect(h.snapshot().sessions[0]?.connection).toEqual({ state: "connected" });
-		await h.close();
-	});
-
-test("a broker that does not answer holds a request up for at most half a second", async () => {
-	const h = await controlledFixture();
-	const sessionId = h.session.id;
-	await h.call("prompt", { sessionId, text: "app turn" });
-	const lookups = h.ownerLookups.length;
-	const releaseBroker = h.holdBroker();
-	cleanups.push(async () => releaseBroker());
-	const started = performance.now();
-	expect((await h.call<DesktopSession>("session.select", { sessionId })).connection).toEqual({ state: "connected" });
-	// It did ask, and gave the broker the app's half second, not the SDK's one-second default.
-	expect(h.ownerLookups.length).toBeGreaterThan(lookups);
-	const given = h.ownerTimeouts.at(-1) ?? Number.POSITIVE_INFINITY;
-	expect(given).toBeGreaterThan(400);
-	expect(given).toBeLessThanOrEqual(500);
-	expect(performance.now() - started).toBeLessThan(1_500);
-	await h.close();
-});
-
 /** A request's own response frame, whether it succeeded or not. */
 async function respond(
 	h: {
@@ -1378,32 +1106,6 @@ test("a request that arrives while a Disconnect waits for the conversation to op
 	await h.close();
 });
 
-test("a prompt sent just before a Disconnect of an idle conversation never runs in it", async () => {
-	const h = await controlledFixture();
-	const sessionId = h.session.id;
-	await h.call("prompt", { sessionId, text: "app turn" });
-	const live = h.sdk();
-	// The prompt has been admitted to the conversation but waits for the owner check.
-	const releaseBroker = h.holdBroker();
-	const lookups = h.ownerLookups.length;
-	const calls = h.model.calls.length;
-	const prompt = h.call("prompt", { sessionId, text: "sent before disconnect" });
-	void prompt.catch(() => {});
-	await until(() => h.ownerLookups.length > lookups, "the owner lookup");
-	// Nothing runs yet, so Disconnect needs no confirmation.
-	const disconnecting = h.call<DesktopDisconnectResult>("session.disconnect", { sessionId });
-	releaseBroker();
-	expect((await disconnecting).disconnected).toBe(true);
-	// Once its check answers it finds the conversation fenced, and is refused before anything runs.
-	await expect(prompt).rejects.toThrow("disconnected");
-	expect(h.model.calls).toHaveLength(calls);
-	expect(h.snapshot().deliveries.at(-1)).toMatchObject({ sessionId, disposition: "refused" });
-	await live.awaitDisposeCompletion();
-	expect(live.isDisposed).toBe(true);
-	expect(h.snapshot().sessions[0]?.connection).toEqual({ state: "disconnected" });
-	await h.close();
-});
-
 /** A background job run by the conversation's own SDK session, until the test or a stop ends it. */
 function backgroundJob(h: { created: CreateAgentSessionResult[] }) {
 	const result = h.created.at(-1);
@@ -1440,45 +1142,6 @@ function backgroundJob(h: { created: CreateAgentSessionResult[] }) {
 	};
 }
 
-test("selecting a conversation whose background job runs keeps it, even once a terminal has it open", async () => {
-	const h = await controlledFixture();
-	const sessionId = h.session.id;
-	await h.call("prompt", { sessionId, text: "app turn" });
-	const live = h.sdk();
-	const job = backgroundJob(h);
-	h.liveOwners.add(await transcriptId(h));
-	// Stepping aside would dispose the session and end its job, so selecting keeps the app's copy.
-	const selected = await h.call<DesktopSession>("session.select", { sessionId });
-	expect(selected.connection).toEqual({ state: "connected" });
-	expect(live.isDisposed).toBe(false);
-	expect(job.running()).toBe(true);
-	// Nothing new starts in it while the terminal has it: the prompt is refused before it runs.
-	const calls = h.model.calls.length;
-	// The refusal names the ways out: stopping that work, or Disconnect.
-	const refusal = await h.call("prompt", { sessionId, text: "while the job runs" }).then(
-		() => "",
-		(error: Error) => error.message,
-	);
-	expect(refusal).toContain("terminal");
-	expect(refusal).toContain("Session work panel");
-	expect(refusal).toContain("Disconnect");
-	expect(h.model.calls).toHaveLength(calls);
-	expect(h.snapshot().deliveries.at(-1)).toMatchObject({ sessionId, disposition: "refused" });
-	await expect(h.call("session.rename", { sessionId, title: "renamed meanwhile" })).rejects.toThrow("terminal");
-	expect(live.isDisposed).toBe(false);
-	expect(job.running()).toBe(true);
-	expect(job.stopped).toBe(false);
-	expect(h.snapshot().sessions[0]?.connection).toEqual({ state: "connected" });
-	// Once the job has ended, the next select steps aside as for any idle conversation.
-	job.cancel();
-	await until(() => !job.running(), "the job to end");
-	await until(() => !h.sdk().isStreaming, "the conversation to settle");
-	const after = await h.call<DesktopSession>("session.select", { sessionId });
-	expect(after.connection).toEqual({ state: "elsewhere" });
-	await live.awaitDisposeCompletion();
-	await h.close();
-});
-
 test("a stale copy kept for its background work says how to reload it sooner", async () => {
 	const h = await controlledFixture();
 	const sessionId = h.session.id;
@@ -1498,34 +1161,6 @@ test("a stale copy kept for its background work says how to reload it sooner", a
 	expect(h.snapshot().deliveries.at(-1)).toMatchObject({ sessionId, disposition: "refused" });
 	expect(job.running()).toBe(true);
 	expect(live.isDisposed).toBe(false);
-	await h.close();
-});
-
-test("stopping background work never waits on the broker or steps aside, while a terminal has it", async () => {
-	const h = await controlledFixture();
-	const sessionId = h.session.id;
-	await h.call("prompt", { sessionId, text: "app turn" });
-	const live = h.sdk();
-	const job = backgroundJob(h);
-	const update = await h.call<DesktopActivityUpdate>("activity.get", { sessionId });
-	if (!update.activity.available) throw new Error(update.activity.reason);
-	const ref = update.activity.jobs.find(entry => entry.label === "background build")?.ref;
-	if (!ref) throw new Error("The background job is not shown");
-	h.liveOwners.add(await transcriptId(h));
-	// A broker that never answers: a stop must not wait for it.
-	const releaseBroker = h.holdBroker();
-	cleanups.push(async () => releaseBroker());
-	const lookups = h.ownerLookups.length;
-	const stopped = await Promise.race([
-		h.call("activity.operate", { sessionId, ref, operation: "cancel" }).then(() => "answered"),
-		Bun.sleep(1_500).then(() => "waiting"),
-	]);
-	expect(stopped).toBe("answered");
-	expect(h.ownerLookups).toHaveLength(lookups);
-	await until(() => !job.running(), "the job to stop");
-	expect(job.stopped).toBe(true);
-	expect(live.isDisposed).toBe(false);
-	expect(h.snapshot().sessions[0]?.connection).toEqual({ state: "connected" });
 	await h.close();
 });
 
@@ -1605,185 +1240,6 @@ test("Disconnect asks before stopping background work, and a confirmed Disconnec
 	await live.awaitDisposeCompletion();
 	expect(live.isDisposed).toBe(true);
 	expect(h.snapshot().sessions[0]?.connection).toEqual({ state: "disconnected" });
-	await h.close();
-});
-
-test("a select while the app is stepping aside joins it, and nothing internal reaches the user", async () => {
-	const h = await controlledFixture();
-	const sessionId = h.session.id;
-	await h.call("prompt", { sessionId, text: "app turn" });
-	const first = h.sdk();
-	// The app's copy is held while it is being released.
-	const entered = Promise.withResolvers<void>();
-	const release = Promise.withResolvers<void>();
-	const dispose = first.dispose.bind(first);
-	vi.spyOn(first, "dispose").mockImplementation(async (...args) => {
-		entered.resolve();
-		await release.promise;
-		return dispose(...args);
-	});
-	const owner = await transcriptId(h);
-	h.liveOwners.add(owner);
-	const opened = h.created.length;
-	const stepping = respond(h, "session.select", { sessionId });
-	await entered.promise;
-	// The terminal closes while the app is still releasing its copy, and the row is selected again.
-	h.liveOwners.delete(owner);
-	const joining = respond(h, "session.select", { sessionId });
-	await Bun.sleep(50);
-	// No second copy opens on the transcript while the first is still being released.
-	expect(h.created).toHaveLength(opened);
-	release.resolve();
-	const answers = await Promise.all([stepping, joining]);
-	// Both selects answer as the step-aside did, and the row agrees with them.
-	for (const answer of answers)
-		expect(answer).toMatchObject({ ok: true, result: { connection: { state: "elsewhere" } } });
-	expect(h.snapshot().sessions[0]?.connection).toEqual({ state: "elsewhere" });
-	expect(JSON.stringify(h.frames)).not.toContain("Cannot construct session");
-	await first.awaitDisposeCompletion();
-	// The next select checks again, finds the terminal closed, and takes the conversation back.
-	expect((await h.call<DesktopSession>("session.select", { sessionId })).connection).toEqual({ state: "connected" });
-	await h.call("prompt", { sessionId, text: "after the terminal closed" });
-	expect(h.snapshot().deliveries.at(-1)).toMatchObject({ sessionId, disposition: "completed" });
-	await h.close();
-});
-
-for (const terminal of ["still open", "closed"] as const)
-	test(`Check again while the app is stepping aside answers once it has, with the terminal ${terminal}`, async () => {
-		const h = await controlledFixture();
-		const sessionId = h.session.id;
-		await h.call("prompt", { sessionId, text: "app turn" });
-		const first = h.sdk();
-		const entered = Promise.withResolvers<void>();
-		const release = Promise.withResolvers<void>();
-		const dispose = first.dispose.bind(first);
-		vi.spyOn(first, "dispose").mockImplementation(async (...args) => {
-			entered.resolve();
-			await release.promise;
-			return dispose(...args);
-		});
-		const owner = await transcriptId(h);
-		h.liveOwners.add(owner);
-		const stepping = respond(h, "session.select", { sessionId });
-		await entered.promise;
-		if (terminal === "closed") h.liveOwners.delete(owner);
-		const checking = respond(h, "session.connect", { sessionId });
-		await Bun.sleep(50);
-		release.resolve();
-		const [selected, checked] = await Promise.all([stepping, checking]);
-		const state = terminal === "closed" ? "connected" : "elsewhere";
-		// The select answers as the step-aside did; Check again checks once it is over.
-		expect(selected).toMatchObject({ ok: true });
-		expect(checked).toMatchObject({ ok: true, result: { connection: { state } } });
-		expect(h.snapshot().sessions[0]?.connection).toEqual({ state });
-		expect(JSON.stringify(h.frames)).not.toContain("Cannot construct session");
-		await first.awaitDisposeCompletion();
-		await h.close();
-	});
-
-test("an owner check that answers after its copy was replaced applies to the copy that replaced it", async () => {
-	const h = await controlledFixture();
-	const sessionId = h.session.id;
-	await h.call("prompt", { sessionId, text: "app turn" });
-	const stale = h.sdk();
-	const releaseBroker = h.holdBroker();
-	const lookups = h.ownerLookups.length;
-	// The prompt's owner check waits for the broker.
-	const checking = h.call("prompt", { sessionId, text: "checked late" });
-	void checking.catch(() => {});
-	await until(() => h.ownerLookups.length > lookups, "the owner lookup");
-	// Meanwhile the terminal appends, and a select replaces the stale copy with a fresh one.
-	await continueInTerminal(stale.sessionFile!, h.projectDir, h.agentDir, h.track);
-	await h.call("session.select", { sessionId });
-	const fresh = h.sdk();
-	expect(fresh).not.toBe(stale);
-	// The late answer says "live". It is about the transcript, so it holds for the fresh copy too:
-	// the prompt is refused before it runs and the app steps aside, disposing no other work.
-	h.liveOwners.add(await transcriptId(h));
-	const calls = h.model.calls.length;
-	releaseBroker();
-	await expect(checking).rejects.toThrow("terminal");
-	expect(h.model.calls).toHaveLength(calls);
-	expect(h.snapshot().deliveries.at(-1)).toMatchObject({ sessionId, disposition: "refused" });
-	await fresh.awaitDisposeCompletion();
-	expect(fresh.isDisposed).toBe(true);
-	expect(h.snapshot().sessions[0]?.connection).toEqual({ state: "elsewhere" });
-	await h.close();
-});
-
-for (const method of ["session.rename", "session.delete"] as const)
-	test(`a ${method.slice(8)} whose owner check waits while a select replaces the copy uses the new copy`, async () => {
-		const h = await controlledFixture();
-		const sessionId = h.session.id;
-		await h.call("prompt", { sessionId, text: "app turn" });
-		const stale = h.sdk();
-		const file = stale.sessionFile!;
-		const releaseBroker = h.holdBroker();
-		const lookups = h.ownerLookups.length;
-		const waiting = respond(h, method, { sessionId, ...(method === "session.rename" ? { title: "Renamed" } : {}) });
-		await until(() => h.ownerLookups.length > lookups, "the owner lookup");
-		// Meanwhile the terminal appends, and a select replaces the stale copy with a fresh one.
-		await continueInTerminal(file, h.projectDir, h.agentDir, h.track);
-		await h.call("session.select", { sessionId });
-		const fresh = h.sdk();
-		expect(fresh).not.toBe(stale);
-		releaseBroker();
-		// The request goes on with the copy that is now the conversation's, not the one it opened.
-		expect(await waiting).toMatchObject({ ok: true });
-		if (method === "session.rename") {
-			expect(fresh.sessionManager.getSessionName()).toBe("Renamed");
-			expect(h.snapshot().sessions[0]?.title).toBe("Renamed");
-			expect(fresh.isDisposed).toBe(false);
-		} else {
-			expect(h.snapshot().sessions).toEqual([]);
-			expect(await Bun.file(file).exists()).toBe(false);
-			await fresh.awaitDisposeCompletion();
-			expect(fresh.isDisposed).toBe(true);
-		}
-		await h.close();
-	});
-
-test("a turn that starts while the owner check is waiting is not released under it", async () => {
-	const held = heldTurn();
-	const h = await controlledFixture(held.handler);
-	cleanups.push(async () => held.release());
-	const sessionId = h.session.id;
-	await h.call("prompt", { sessionId, text: "app turn" });
-	const live = h.sdk();
-	const releaseBroker = h.holdBroker();
-	const lookups = h.ownerLookups.length;
-	// The first prompt asks the broker, which has not answered yet.
-	const checking = h.call("prompt", { sessionId, text: "first after idle" });
-	void checking.catch(() => {});
-	await until(() => h.ownerLookups.length > lookups, "the owner lookup");
-	// A second prompt's own check finds no owner yet, and it starts a turn.
-	held.arm();
-	const running = h.call("prompt", { sessionId, text: "started meanwhile" });
-	await held.entered;
-	// Only then does a terminal open the conversation, and the first check answers "live".
-	h.liveOwners.add(await transcriptId(h));
-	releaseBroker();
-	// The check answers "a terminal has it open", but a turn now runs in this copy: it stays, and
-	// the first prompt joins that turn as a steer instead of the turn being released under it.
-	expect(await checking).toMatchObject({ queued: true });
-	expect(live.isDisposed).toBe(false);
-	expect(h.snapshot().sessions[0]?.connection).toEqual({ state: "connected" });
-	held.release();
-	await running;
-	await until(
-		() =>
-			h
-				.snapshot()
-				.deliveries.slice(-2)
-				.every(receipt => receipt.disposition === "completed"),
-		"both prompts to complete",
-	);
-	// The next prompt checks again at once and steps aside, before anything runs.
-	const calls = h.model.calls.length;
-	await expect(h.call("prompt", { sessionId, text: "after the turn" })).rejects.toThrow("terminal");
-	expect(h.model.calls).toHaveLength(calls);
-	await live.awaitDisposeCompletion();
-	expect(h.snapshot().sessions[0]?.connection).toEqual({ state: "elsewhere" });
 	await h.close();
 });
 

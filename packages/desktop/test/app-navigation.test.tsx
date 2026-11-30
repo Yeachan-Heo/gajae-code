@@ -1299,20 +1299,20 @@ suite("mounted desktop navigation", () => {
 			await page.waitForSelector(".composer textarea");
 			await page.evaluate(() => {
 				const session = window.navigationFixture.snapshot().sessions.find(item => item.id === "old")!;
-				window.navigationFixture.emit({ type: "session", session: { ...session, controlGeneration: null, connection: { state: "elsewhere" } } });
+				window.navigationFixture.emit({ type: "session", session: { ...session, controlGeneration: null, connection: { state: "held", holder: { surface: "terminal", pid: 4242 } } } });
 			});
 			await page.waitForSelector(".connection-notice");
-			expect(await page.$eval(".connection-notice", node => node.textContent)).toContain("In use in a terminal");
-			// The app says what it found and what to do, never that only one surface can write.
-			expect(await page.$eval(".connection-notice", node => node.textContent)).toContain("Finish there, then check again.");
-			expect(await page.$eval(".toolbar .connection-badge", node => node.textContent)).toBe("In use in a terminal");
+			expect(await page.$eval(".connection-notice", node => node.textContent)).toContain("This conversation is open in another process");
+			// The app names the holder as the terminal's warning does.
+			expect(await page.$eval(".connection-notice", node => node.textContent)).toContain("another terminal (pid 4242)");
+			expect(await page.$eval(".toolbar .connection-badge", node => node.textContent)).toBe("Open in another process");
 			// Still open there: the answer says so instead of looking like nothing happened.
-			await page.evaluate(() => window.navigationFixture.setElsewhere(["old"]));
+			await page.evaluate(() => window.navigationFixture.setHeld(["old"]));
 			await page.evaluate(() => [...document.querySelectorAll<HTMLButtonElement>(".connection-notice button")].find(button => button.textContent === "Check again")?.click());
 			await heldRequest(page, "session.connect");
-			await page.waitForFunction(() => document.querySelector(".conversation .notice")?.textContent?.includes("still has this conversation open"));
+			await page.waitForFunction(() => document.querySelector(".conversation .notice")?.textContent?.includes("still open for writing"));
 			expect(await page.$(".composer textarea")).toBeNull();
-			await page.evaluate(() => window.navigationFixture.setElsewhere([]));
+			await page.evaluate(() => window.navigationFixture.setHeld([]));
 			await page.evaluate(() => [...document.querySelectorAll<HTMLButtonElement>(".connection-notice button")].find(button => button.textContent === "Check again")?.click());
 			await heldRequest(page, "session.connect", 2);
 			await page.waitForSelector(".composer textarea");

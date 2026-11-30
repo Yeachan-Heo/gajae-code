@@ -5,7 +5,6 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { setModelPresetRegistryDisabled } from "@gajae-code/coding-agent/config/model-preset-registry";
 import { ModelRegistry } from "@gajae-code/coding-agent/config/model-registry";
-import { registerDirectSession } from "@gajae-code/coding-agent/main";
 import * as sdk from "@gajae-code/coding-agent/sdk";
 import { type CreateAgentSessionResult, createAgentSession } from "@gajae-code/coding-agent/sdk";
 import { SessionManager } from "@gajae-code/coding-agent/session/session-manager";
@@ -19,6 +18,9 @@ import {
 	type DesktopSnapshot,
 	parseRequest,
 } from "../src/protocol";
+import { holdInTerminal, installOwnershipPeers, ownershipPeersSupported } from "./ownership-peers";
+
+installOwnershipPeers();
 
 let environment: NodeJS.ProcessEnv;
 let previousAgentDir: string;
@@ -56,7 +58,7 @@ async function waitForEntry(entered: Promise<void>, operation: Promise<unknown>)
 	}
 }
 
-async function fixture(options: { broker?: boolean } = {}) {
+async function fixture() {
 	const directory = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "gjc-desktop-discovery-")));
 	const dataDir = path.join(directory, "app");
 	const agentDir = path.join(dataDir, "agent");
@@ -69,35 +71,6 @@ async function fixture(options: { broker?: boolean } = {}) {
 	const frames: DesktopFrame[] = [];
 	const created: CreateAgentSessionResult[] = [];
 	const managers: SessionManager[] = [];
-	// The broker's answers: transcript ids a live process holds open, and how an idle-only close
-	// of one is answered. The app must never ask for any other kind of close.
-	const liveOwners = new Set<string>();
-	const closeRequests: string[] = [];
-	const broker = {
-		closeAnswer: "closed" as "closed" | "busy" | "close_refused" | "invalid_input" | "not_found" | "unreachable",
-	};
-	const liveOwnerClient = {
-		global: async (operation: string, input: Record<string, unknown>) => {
-			if (operation === "session.close") {
-				const sessionId = String(input.sessionId);
-				closeRequests.push(sessionId);
-				if (input.ifIdle !== true) throw new Error("The app asked for a close that is not idle-only");
-				if (broker.closeAnswer === "unreachable") throw new Error("broker connection reset");
-				if (broker.closeAnswer !== "closed")
-					return { ok: false, error: { code: broker.closeAnswer, message: "The owner was not closed." } };
-				liveOwners.delete(sessionId);
-				return { ok: true, result: { sessionId } };
-			}
-			return {
-				ok: true,
-				result: {
-					indexSeq: 1,
-					sessions: [...liveOwners].map(sessionId => ({ sessionId, live: true })),
-					warnings: [],
-				},
-			};
-		},
-	};
 	const createHost = () =>
 		new DesktopHost({
 			dataDir,
@@ -107,8 +80,6 @@ async function fixture(options: { broker?: boolean } = {}) {
 				created.push(result);
 				return result;
 			},
-			// Without one, the Host asks the agent directory's real broker, of which none runs here.
-			...(options.broker === false ? {} : { liveOwnerClient }),
 		});
 	let host = createHost();
 	cleanups.push(async () => {
@@ -169,22 +140,9 @@ async function fixture(options: { broker?: boolean } = {}) {
 		/** Waits for the workspace refresh a bootstrap started in the background. */
 		refreshed: () => host.workspacesRefreshed(),
 		restart,
-		liveOwners,
-		closeRequests,
-		broker,
 		/** The saved catalog's rows, as written. */
 		savedRows: async (): Promise<Array<Record<string, unknown>>> =>
 			((await Bun.file(catalogFile).json()) as { sessions: Array<Record<string, unknown>> }).sessions,
-		/** Waits until the saved catalog's first row carries this leftover-owner note (or none). */
-		noteSaved: async (expected: number | undefined) => {
-			for (let attempt = 0; attempt < 200; attempt++) {
-				const rows = ((await Bun.file(catalogFile).json()) as { sessions: Array<Record<string, unknown>> })
-					.sessions;
-				if (rows[0]?.leftoverOwner === expected) return;
-				await Bun.sleep(10);
-			}
-			throw new Error(`The saved owner note never became ${String(expected)}`);
-		},
 		/** Restarts the Host on exactly this catalog. */
 		restartWithCatalog: async (catalog: unknown) => {
 			await host.close();
@@ -451,7 +409,6 @@ test("a conversation created in the terminal opens in the app like one the app c
 	expect(selected.connection).toEqual({ state: "connected" });
 	expect(selected.controlGeneration).not.toBeNull();
 	expect(selected.promptEditing).toBe(true);
-	expect(h.closeRequests).toEqual([]);
 	// Everything an app-created conversation answers, this one answers too.
 	await h.call("session.rename", { sessionId: terminal.id, title: "Renamed in the app" });
 	await h.call("session.star", { sessionId: terminal.id, starred: true });
@@ -509,40 +466,43 @@ test("a conversation created in the terminal opens in the app like one the app c
 	expect(listed.managed.map(session => [session.id, session.title])).toEqual([[terminal.id, "Renamed in the app"]]);
 });
 
-test("a terminal-created conversation a terminal has open is read-only in the app until the terminal lets go", async () => {
-	const h = await fixture();
-	const terminal = await h.persist("Open in a terminal");
-	await h.call("project.open", { path: h.projectDir });
-	h.liveOwners.add(terminal.id);
-	const selected = await h.call<DesktopSession>("session.select", { sessionId: terminal.id });
-	// Shown from the transcript; the app opens no writer beside the terminal's.
-	expect(selected.connection).toEqual({ state: "elsewhere" });
-	expect(selected.messages.map(message => message.text)).toEqual(["Message for Open in a terminal"]);
-	expect(selected.controlGeneration).toBeNull();
-	expect(h.created).toHaveLength(0);
-	const refused = crypto.randomUUID();
-	await expect(h.call("prompt", { sessionId: terminal.id, text: "from the app" }, refused)).rejects.toThrow(
-		"A terminal (another gjc process) is using this conversation",
-	);
-	// The refusal is typed, so the app can tell it apart from a failure without matching its text.
-	expect(h.frames.find(frame => frame.type === "response" && frame.id === refused)).toMatchObject({
-		ok: false,
-		deliveryDisposition: "refused",
-		connectionRefusal: "elsewhere",
-	});
-	await expect(h.call("session.delete", { sessionId: terminal.id })).rejects.toThrow("has this conversation open");
-	// Reads of panels that need a writer answer as unavailable, not with an error.
-	const activity = await h.call<{ activity: { available: boolean } }>("activity.get", { sessionId: terminal.id });
-	expect(activity.activity.available).toBe(false);
-	expect(await Bun.file(terminal.file).text()).toBe(terminal.bytes);
-	// A live terminal is never asked to close: only an owner left by an earlier build is.
-	expect(h.closeRequests).toEqual([]);
-	h.liveOwners.delete(terminal.id);
-	const again = await h.call<DesktopSession>("session.select", { sessionId: terminal.id });
-	expect(again.connection).toEqual({ state: "connected" });
-	expect(again.controlGeneration).not.toBeNull();
-	expect(h.created).toHaveLength(1);
-});
+test.if(ownershipPeersSupported)(
+	"a terminal-created conversation a terminal holds is read-only in the app until the terminal lets go",
+	async () => {
+		const h = await fixture();
+		const terminal = await h.persist("Open in a terminal");
+		await h.call("project.open", { path: h.projectDir });
+		const holder = await holdInTerminal(terminal.id);
+		const selected = await h.call<DesktopSession>("session.select", { sessionId: terminal.id });
+		// Shown from the transcript; the SDK refused to open a writer beside the terminal's.
+		expect(selected.connection).toEqual({ state: "held", holder: { surface: "terminal", pid: holder.pid } });
+		expect(selected.messages.map(message => message.text)).toEqual(["Message for Open in a terminal"]);
+		expect(selected.controlGeneration).toBeNull();
+		expect(h.created).toHaveLength(0);
+		const refused = crypto.randomUUID();
+		await expect(h.call("prompt", { sessionId: terminal.id, text: "from the app" }, refused)).rejects.toThrow(
+			"is open for writing in another terminal",
+		);
+		// The refusal is typed, so the app can tell it apart from a failure without matching its text.
+		expect(h.frames.find(frame => frame.type === "response" && frame.id === refused)).toMatchObject({
+			ok: false,
+			deliveryDisposition: "refused",
+			connectionRefusal: "held",
+		});
+		await expect(h.call("session.delete", { sessionId: terminal.id })).rejects.toThrow(
+			"Can't delete this conversation: it is open in another terminal",
+		);
+		// Reads of panels that need a writer answer as unavailable, not with an error.
+		const activity = await h.call<{ activity: { available: boolean } }>("activity.get", { sessionId: terminal.id });
+		expect(activity.activity.available).toBe(false);
+		expect(await Bun.file(terminal.file).text()).toBe(terminal.bytes);
+		await holder.kill();
+		const again = await h.call<DesktopSession>("session.select", { sessionId: terminal.id });
+		expect(again.connection).toEqual({ state: "connected" });
+		expect(again.controlGeneration).not.toBeNull();
+	},
+	60_000,
+);
 
 test("sorts an older late discovery before newer desktop sessions across refresh and restart", async () => {
 	const h = await fixture();
@@ -647,28 +607,31 @@ test("deleting a terminal-created conversation in the app removes its transcript
 	expect((await h.savedRows()).map(row => row.id)).toEqual([kept.id]);
 });
 
-test("a window-focus refresh never shrinks a terminal-held conversation being read", async () => {
-	const h = await fixture();
-	// Long enough that the snapshot's per-row history budget cuts it short.
-	const terminal = await h.persist("Owned by the terminal", h.projectDir, false, 100, 9_000);
-	await h.call("project.open", { path: h.projectDir });
-	h.liveOwners.add(terminal.id);
-	const selected = await h.call<DesktopSession>("session.select", { sessionId: terminal.id });
-	expect(selected.connection).toEqual({ state: "elsewhere" });
-	expect(selected.messages).toHaveLength(100);
-	expect(h.snapshot().sessions[0]?.messages.length).toBeLessThan(100);
-	const from = h.frames.length;
-	await h.call("bootstrap");
-	await h.refreshed();
-	// Apply the frames in order, as the app does: the snapshot replaces rows, session frames follow.
-	let shown: DesktopSession | undefined;
-	for (const frame of h.frames.slice(from)) {
-		if (frame.type === "snapshot") shown = frame.snapshot.sessions.find(session => session.id === terminal.id);
-		if (frame.type === "session" && frame.session.id === terminal.id) shown = frame.session;
-	}
-	expect(shown?.messages).toHaveLength(100);
-	expect(h.created).toHaveLength(0);
-});
+test.if(ownershipPeersSupported)(
+	"a window-focus refresh never shrinks a terminal-held conversation being read",
+	async () => {
+		const h = await fixture();
+		// Long enough that the snapshot's per-row history budget cuts it short.
+		const terminal = await h.persist("Owned by the terminal", h.projectDir, false, 100, 9_000);
+		await h.call("project.open", { path: h.projectDir });
+		await holdInTerminal(terminal.id);
+		const selected = await h.call<DesktopSession>("session.select", { sessionId: terminal.id });
+		expect(selected.connection?.state).toBe("held");
+		expect(selected.messages).toHaveLength(100);
+		expect(h.snapshot().sessions[0]?.messages.length).toBeLessThan(100);
+		const from = h.frames.length;
+		await h.call("bootstrap");
+		await h.refreshed();
+		// Apply the frames in order, as the app does: the snapshot replaces rows, session frames follow.
+		let shown: DesktopSession | undefined;
+		for (const frame of h.frames.slice(from)) {
+			if (frame.type === "snapshot") shown = frame.snapshot.sessions.find(session => session.id === terminal.id);
+			if (frame.type === "session" && frame.session.id === terminal.id) shown = frame.session;
+		}
+		expect(shown?.messages).toHaveLength(100);
+		expect(h.created).toHaveLength(0);
+	},
+);
 
 test("a catalog saved by an earlier build keeps loading, and its terminal references become ordinary rows", async () => {
 	const h = await fixture();
@@ -692,9 +655,9 @@ test("a catalog saved by an earlier build keeps loading, and its terminal refere
 		[gone.id, { state: "unavailable", reason: "missing" }],
 	]);
 	const rows = await h.savedRows();
-	expect(rows.map(row => [row.id, row.sessionId, row.scope, row.managed, row.leftoverOwner])).toEqual([
-		[listed.id, listed.id, "managed", undefined, 0],
-		[gone.id, undefined, undefined, true, undefined],
+	expect(rows.map(row => [row.id, row.sessionId, row.scope, row.managed])).toEqual([
+		[listed.id, listed.id, "managed", undefined],
+		[gone.id, undefined, undefined, true],
 	]);
 	expect(path.isAbsolute(String(rows[0]?.file))).toBe(false);
 	// The placed row opens in the app, with its history.
@@ -836,160 +799,17 @@ test("an earlier build's terminal reference is not opened while the store cannot
 	expect(h.created).toHaveLength(0);
 });
 
-test("an idle owner an earlier build left behind is closed, so its conversation opens in the app", async () => {
+test("an earlier build's owner note loads, is ignored and is not saved again", async () => {
 	const h = await fixture();
-	const terminal = await h.persist("Attached to by an earlier build");
+	const terminal = await h.persist("Noted by an earlier build");
 	await h.call("project.open", { path: h.projectDir });
-	await h.restartOnEarlierCatalog([terminal.id]);
-	await h.call("bootstrap");
-	await h.refreshed();
-	expect((await h.savedRows())[0]?.leftoverOwner).toBe(0);
-	// That build's broker-started owner is still running, so the broker reports the transcript held.
-	h.liveOwners.add(terminal.id);
-	const selected = await h.call<DesktopSession>("session.select", { sessionId: terminal.id });
-	expect(h.closeRequests).toEqual([terminal.id]);
-	expect(selected.connection).toEqual({ state: "connected" });
-	expect(h.created).toHaveLength(1);
-	// Nobody holds it now: the note is gone, and no later check asks for a close again.
-	await h.noteSaved(undefined);
-	await h.call("session.disconnect", { sessionId: terminal.id });
-	h.liveOwners.add(terminal.id);
-	const held = await h.call<DesktopSession>("session.connect", { sessionId: terminal.id });
-	expect(held.connection).toEqual({ state: "elsewhere" });
-	expect(h.closeRequests).toEqual([terminal.id]);
-});
-
-/** An earlier build's reference, placed, with its leftover owner reported live by the broker. */
-async function leftoverRow(title: string) {
-	const h = await fixture();
-	const terminal = await h.persist(title);
-	await h.call("project.open", { path: h.projectDir });
-	await h.restartOnEarlierCatalog([terminal.id]);
-	await h.call("bootstrap");
-	await h.refreshed();
-	h.liveOwners.add(terminal.id);
-	return { h, terminal };
-}
-
-test("a definite refusal of the idle close drops the note: whatever holds it is not a leftover owner", async () => {
-	for (const answer of ["close_refused", "invalid_input", "not_found"] as const) {
-		const { h, terminal } = await leftoverRow(`Owner answers ${answer}`);
-		h.broker.closeAnswer = answer;
-		const selected = await h.call<DesktopSession>("session.select", { sessionId: terminal.id });
-		// A terminal (say) has it: read-only as a terminal's, and never asked to close again.
-		expect({ answer, connection: selected.connection }).toEqual({ answer, connection: { state: "elsewhere" } });
-		expect(h.closeRequests).toEqual([terminal.id]);
-		await h.noteSaved(undefined);
-		await h.restart();
-		await h.call("session.select", { sessionId: terminal.id });
-		expect(h.closeRequests).toEqual([terminal.id]);
-		expect(h.created).toHaveLength(0);
-	}
-});
-
-test("a busy leftover owner is asked again at later checks, at most three times, and named as the app's own", async () => {
-	const { h, terminal } = await leftoverRow("Leftover owner still working");
-	h.broker.closeAnswer = "busy";
-	const selected = await h.call<DesktopSession>("session.select", { sessionId: terminal.id });
-	// Not "in use in a terminal": the process is one an earlier app session left behind.
-	expect(selected.connection).toEqual({ state: "elsewhere", holder: "earlier-app" });
-	const refused = await h.call("prompt", { sessionId: terminal.id, text: "while it works" }).then(
-		() => "",
-		(error: Error) => error.message,
-	);
-	expect(refused).toContain("earlier version of the app");
-	expect(refused).not.toContain("terminal");
-	await h.noteSaved(1);
-	await h.call("session.select", { sessionId: terminal.id });
-	await h.noteSaved(2);
-	// The attempt count survives a restart, so the cap holds across app sessions.
-	await h.restart();
-	await h.call("session.select", { sessionId: terminal.id });
-	expect(h.closeRequests).toEqual([terminal.id, terminal.id, terminal.id]);
-	await h.noteSaved(undefined);
-	// No fourth attempt, ever.
-	await h.call("session.select", { sessionId: terminal.id });
-	await h.restart();
-	await h.call("session.select", { sessionId: terminal.id });
-	expect(h.closeRequests).toHaveLength(3);
-	// Once it finishes and lets go, the conversation opens like any other.
-	h.liveOwners.delete(terminal.id);
-	const free = await h.call<DesktopSession>("session.select", { sessionId: terminal.id });
-	expect(free.connection).toEqual({ state: "connected" });
-});
-
-test("an idle close with no answer is retried within the same cap, without naming the holder", async () => {
-	const { h, terminal } = await leftoverRow("Broker not answering the close");
-	h.broker.closeAnswer = "unreachable";
-	const selected = await h.call<DesktopSession>("session.select", { sessionId: terminal.id });
-	expect(selected.connection).toEqual({ state: "elsewhere" });
-	await h.noteSaved(1);
-	h.broker.closeAnswer = "closed";
-	const again = await h.call<DesktopSession>("session.select", { sessionId: terminal.id });
-	expect(again.connection).toEqual({ state: "connected" });
-	expect(h.closeRequests).toEqual([terminal.id, terminal.id]);
-	await h.noteSaved(undefined);
-});
-
-test("with no broker to ask, a leftover close is not counted as an attempt", async () => {
-	const { h, terminal } = await leftoverRow("No broker to close it");
-	// The owner check saw the owner (from the session index); the close had no broker to ask.
-	const closing = vi
-		.spyOn(sdk, "closeEmbeddedIdleOwner")
-		.mockResolvedValue({ kind: "unknown", reason: "broker_absent" });
-	for (let check = 0; check < 4; check++) {
-		const selected = await h.call<DesktopSession>("session.select", { sessionId: terminal.id });
-		expect(selected.connection).toEqual({ state: "elsewhere" });
-	}
-	expect(closing).toHaveBeenCalledTimes(4);
-	await h.noteSaved(0);
-	// Once a broker answers, the note is used as before.
-	closing.mockRestore();
-	const free = await h.call<DesktopSession>("session.select", { sessionId: terminal.id });
-	expect(free.connection).toEqual({ state: "connected" });
-	expect(h.closeRequests).toEqual([terminal.id]);
-});
-
-test("a failed owner-note save is logged, not reported when the app shuts down", async () => {
-	const { h, terminal } = await leftoverRow("Note save fails");
-	h.broker.closeAnswer = "busy";
-	const write = Bun.write;
-	const failing = vi.spyOn(Bun, "write").mockImplementation((async (...args: Parameters<typeof Bun.write>) => {
-		if (String(args[0]).includes(`${path.sep}catalog.`)) throw new Error("disk full");
-		return write(...args);
-	}) as typeof Bun.write);
-	const logged = vi.spyOn(console, "error").mockImplementation(() => {});
-	await h.call("session.select", { sessionId: terminal.id });
-	for (let attempt = 0; attempt < 200 && !logged.mock.calls.length; attempt++) await Bun.sleep(5);
-	failing.mockRestore();
-	expect(logged.mock.calls.map(call => String(call[0])).some(line => line.includes("owner note"))).toBe(true);
-	// Shutting down does not report the lost note as a failure.
-	await h.restart();
-	expect(h.snapshot().sessions.map(session => session.id)).toEqual([terminal.id]);
-});
-
-test("a note saved before attempts were counted loads and is used", async () => {
-	const { h, terminal } = await leftoverRow("Noted by the first version of the note");
-	await h.restart();
-	const catalogFile = path.join(h.dataDir, "catalog.json");
-	const catalog = (await Bun.file(catalogFile).json()) as { sessions: Array<Record<string, unknown>> };
-	catalog.sessions[0]!.leftoverOwner = true;
+	const catalog = (await Bun.file(path.join(h.dataDir, "catalog.json")).json()) as {
+		sessions: Array<Record<string, unknown>>;
+	};
+	catalog.sessions[0]!.leftoverOwner = 2;
 	await h.restartWithCatalog(catalog);
 	const selected = await h.call<DesktopSession>("session.select", { sessionId: terminal.id });
-	expect(h.closeRequests).toEqual([terminal.id]);
 	expect(selected.connection).toEqual({ state: "connected" });
-});
-
-test("an earlier build's reference nobody holds needs no close, and the note is dropped", async () => {
-	const h = await fixture();
-	const terminal = await h.persist("No owner left");
-	await h.call("project.open", { path: h.projectDir });
-	await h.restartOnEarlierCatalog([terminal.id]);
-	await h.call("bootstrap");
-	await h.refreshed();
-	const selected = await h.call<DesktopSession>("session.select", { sessionId: terminal.id });
-	expect(selected.connection).toEqual({ state: "connected" });
-	expect(h.closeRequests).toEqual([]);
 	expect((await h.savedRows())[0]?.leftoverOwner).toBeUndefined();
 });
 
@@ -1093,33 +913,24 @@ test.skipIf(process.platform !== "darwin")(
 	},
 );
 
-test("with no broker running, the session index tells whether a terminal still has a conversation open", async () => {
-	const h = await fixture({ broker: false });
-	const held = await h.persist("Open in a terminal with SDK hosting off", h.projectDir, true);
-	const unsure = await h.persist("Held by a process the app cannot inspect", h.projectDir, true);
-	const free = await h.persist("Nobody has this one");
-	await h.call("project.open", { path: h.projectDir });
-	// A terminal registers its session in the index at startup, whatever its SDK hosting; this test's
-	// own process stands in for it. The second is held by a process the index cannot decide on (another
-	// user's terminal, say); the SDK tests cover how the index decides, so the answer is given here.
-	await registerDirectSession(held.manager, h.agentDir, undefined, { registerPostmortem: () => () => {} });
-	const lookup = sdk.findEmbeddedLiveOwner;
-	vi.spyOn(sdk, "findEmbeddedLiveOwner").mockImplementation(input =>
-		input.sessionId === unsure.id ? Promise.resolve({ kind: "unknown", reason: "broker_absent" }) : lookup(input),
-	);
-	// Held: read-only, and not deleted.
-	const selected = await h.call<DesktopSession>("session.select", { sessionId: held.id });
-	expect(selected.connection).toEqual({ state: "elsewhere" });
-	await expect(h.call("session.delete", { sessionId: held.id })).rejects.toThrow("has this conversation open");
-	// Undecidable: it opens (the store's compare-and-append stays the backstop for writes), but a
-	// delete needs proof, so it is refused with a way out.
-	await expect(h.call("session.delete", { sessionId: unsure.id })).rejects.toThrow(
-		"Delete it from the terminal, or close any terminal using it and try again.",
-	);
-	expect(await Bun.file(unsure.file).exists()).toBe(true);
-	// Proven free: deleted.
-	await h.call("session.delete", { sessionId: free.id });
-	expect(await Bun.file(free.file).exists()).toBe(false);
-	expect(await Bun.file(held.file).exists()).toBe(true);
-	expect(await Bun.file(path.join(h.agentDir, "sdk", "broker.json")).exists()).toBe(false);
-});
+test.if(ownershipPeersSupported)(
+	"a conversation a terminal holds is never deleted; one nobody holds is, and no broker is started",
+	async () => {
+		const h = await fixture();
+		const held = await h.persist("Open in a terminal");
+		const free = await h.persist("Nobody has this one");
+		await h.call("project.open", { path: h.projectDir });
+		const holder = await holdInTerminal(held.id);
+		// Not even opened first: the SDK's claim for the delete is refused, and nothing is removed.
+		await expect(h.call("session.delete", { sessionId: held.id })).rejects.toThrow(
+			`Can't delete this conversation: it is open in another terminal (pid ${holder.pid}).`,
+		);
+		expect(await Bun.file(held.file).text()).toBe(held.bytes);
+		expect(h.snapshot().sessions.find(session => session.id === held.id)?.connection?.state).toBe("held");
+		await h.call("session.delete", { sessionId: free.id });
+		expect(await Bun.file(free.file).exists()).toBe(false);
+		expect(h.snapshot().sessions.map(session => session.id)).toEqual([held.id]);
+		expect(await Bun.file(path.join(h.agentDir, "sdk", "broker.json")).exists()).toBe(false);
+	},
+	60_000,
+);

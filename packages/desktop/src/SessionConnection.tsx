@@ -1,8 +1,9 @@
+import type { DesktopSessionHolder } from "@gajae-code/desktop-host/protocol";
 import { ChevronDown } from "lucide-react";
 import { useId, useState } from "react";
 import { Button } from "./components";
 import { type MessageKey, t } from "./i18n";
-import { connectionIcons, type ReadOnlyConnection } from "./SessionConnectionMark";
+import { connectionIcons, holderPhrase, type ReadOnlyConnection } from "./SessionConnectionMark";
 
 /**
  * Replaces the composer while the app does not write the conversation: what happened, and the one
@@ -19,8 +20,8 @@ export function SessionConnectionNotice({
 	onRemove,
 }: {
 	state: ReadOnlyConnection;
-	/** With `elsewhere`: an earlier app session's background process holds it, not a terminal. */
-	holder?: "earlier-app";
+	/** With `held`: the process that holds it, when its claim names it. */
+	holder?: DesktopSessionHolder;
 	/** With `unavailable`: why it cannot open, once a listing has said. */
 	reason?: "outside" | "missing";
 	pending: boolean;
@@ -44,7 +45,6 @@ export function SessionConnectionNotice({
 	const bodyId = useId();
 	const [expanded, setExpanded] = useState(false);
 	const details = expanded ? t("connection.hideDetails") : t("connection.showDetails");
-	const leftover = state === "elsewhere" && holder === "earlier-app";
 	const [title, body]: [MessageKey, MessageKey] = disconnected
 		? ["connection.disconnectedTitle", "connection.disconnectedBody"]
 		: unavailable
@@ -53,9 +53,7 @@ export function SessionConnectionNotice({
 				: reason === "missing"
 					? ["connection.missingTitle", "connection.missingBody"]
 					: ["connection.unavailableTitle", "connection.unavailableBody"]
-			: leftover
-				? ["connection.leftoverTitle", "connection.leftoverBody"]
-				: ["connection.elsewhereTitle", "connection.elsewhereBody"];
+			: ["connection.heldTitle", "connection.heldBody"];
 	return (
 		<div
 			className="connection-notice"
@@ -69,7 +67,7 @@ export function SessionConnectionNotice({
 				<Icon className="connection-notice-icon" aria-hidden="true" />
 				<div className="connection-notice-text">
 					<strong>{t(title)}</strong>
-					<span id={bodyId}>{t(body)}</span>
+					<span id={bodyId}>{t(body, { holder: holderPhrase(holder) })}</span>
 				</div>
 				{/* Shown only in short windows, where the explanation is folded away to keep the action in view. */}
 				<Button

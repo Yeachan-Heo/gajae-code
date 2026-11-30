@@ -2980,7 +2980,7 @@ suite("mounted composer delivery recovery", () => {
 				await page.waitForFunction(() => !document.querySelector(".context-menu"));
 				return items;
 			};
-			for (const state of ["disconnected", "elsewhere"] as const) {
+			for (const state of ["disconnected", "held"] as const) {
 				await page.evaluate(state => window.fixture.emit({ type: "session", session: { id: "b", title: "Session B", projectId: "p", status: "idle", starred: false, imageInput: { supported: true, blocked: false }, operatorRunning: false, controlGeneration: null, messages: [], connection: { state } } }), state);
 				await page.waitForSelector(`.desktop-sidebar .connection-mark[data-state="${state}"]`);
 				// The Host refuses a rename here, so the menu does not offer one, like the actions menu.
@@ -2993,7 +2993,7 @@ suite("mounted composer delivery recovery", () => {
 
 	test("a prompt refused because the conversation is read-only shows no banner, and none is left after it is writable again", async () => {
 		const { context, page } = await fixture();
-		const conversation = (state: "connected" | "disconnected" | "elsewhere") => ({
+		const conversation = (state: "connected" | "disconnected" | "held") => ({
 			id: "a",
 			title: "Session A",
 			projectId: "p",
@@ -3027,8 +3027,8 @@ suite("mounted composer delivery recovery", () => {
 			await select(page);
 			const cases = [
 				{
-					state: "elsewhere" as const,
-					error: "A terminal (another gjc process) is using this conversation, so the app shows it read-only. Finish there, then check again.",
+					state: "held" as const,
+					error: "This conversation is open for writing in another terminal (pid 4242). Only one process can write a conversation at a time.",
 				},
 				{
 					state: "disconnected" as const,

@@ -178,40 +178,37 @@ suite("Session connection", () => {
 		}
 	}, 30000);
 
-	test("a conversation held by an earlier app session's background process is not called a terminal's", async () => {
+	test("a held conversation names its holder as the terminal's warning does", async () => {
 		const { context, page } = await fixture();
 		try {
 			await mount(
 				page,
 				`import { SessionConnectionNotice } from '/src/SessionConnection.tsx';
 				import { SessionConnectionBadge, SessionConnectionMark } from '/src/SessionConnectionMark.tsx';`,
-				`const held = holder => ({ connection: holder ? { state: 'elsewhere', holder } : { state: 'elsewhere' } });
-				ReactDOM.createRoot(root).render([undefined, 'earlier-app'].map(holder =>
-					h('section', { key: String(holder), 'data-holder': String(holder) },
-						h(SessionConnectionNotice, { state: 'elsewhere', holder, pending: false, onConnect: () => {} }),
+				`const holders = { terminal: { surface: 'terminal', pid: 4242 }, host: { surface: 'sdk-host', pid: 77 }, none: undefined };
+				const held = holder => ({ connection: holder ? { state: 'held', holder } : { state: 'held' } });
+				ReactDOM.createRoot(root).render(Object.entries(holders).map(([key, holder]) =>
+					h('section', { key, 'data-holder': key },
+						h(SessionConnectionNotice, { state: 'held', holder, pending: false, onConnect: () => {} }),
 						h(SessionConnectionBadge, { session: held(holder) }),
 						h(SessionConnectionMark, { session: held(holder) }))));`,
 			);
-			await page.waitForSelector('[data-holder="earlier-app"] .connection-notice');
+			await page.waitForSelector('[data-holder="none"] .connection-notice');
 			const read = (holder: string) =>
 				page.$eval(`[data-holder="${holder}"]`, node => ({
 					notice: node.querySelector(".connection-notice strong")?.textContent,
 					body: node.querySelector(".connection-notice-text span")?.textContent ?? "",
 					badge: node.querySelector(".connection-badge")?.textContent,
 					mark: node.querySelector(".connection-mark")?.getAttribute("title"),
-					action: node.querySelector(".connection-notice-label")?.textContent,
 				}));
-			const terminal = await read("undefined");
-			expect(terminal).toMatchObject({ notice: "In use in a terminal", badge: "In use in a terminal" });
-			const leftover = await read("earlier-app");
-			expect(leftover).toMatchObject({
-				notice: "In use by an earlier app session",
-				badge: "In use by an earlier app session",
-				mark: "in use by an earlier app session",
-				action: "Check again",
+			expect(await read("terminal")).toEqual({
+				notice: "This conversation is open in another process",
+				body: "It is open for writing in another terminal (pid 4242). Only one process can write a conversation at a time.",
+				badge: "Open in another process",
+				mark: "open in another process",
 			});
-			expect(leftover.body).toContain("earlier version of the app");
-			expect(leftover.body).not.toContain("terminal");
+			expect((await read("host")).body).toContain("an SDK session host (pid 77)");
+			expect((await read("none")).body).toContain("another gjc process");
 		} finally {
 			await context.close();
 		}
@@ -283,7 +280,7 @@ suite("Session connection", () => {
 				`import { SessionConnectionNotice } from '/src/SessionConnection.tsx';`,
 				`const notice = state => h(SessionConnectionNotice, { state, pending: false, onConnect: () => {} });
 				ReactDOM.createRoot(root).render([432, 632].map(width =>
-					h('div', { key: width, 'data-width': width, style: { width: width + 'px' } }, notice('disconnected'), notice('elsewhere'))));`,
+					h('div', { key: width, 'data-width': width, style: { width: width + 'px' } }, notice('disconnected'), notice('held'))));`,
 			);
 			await page.waitForSelector(".connection-notice");
 			const layouts: Record<string, unknown> = {};
@@ -321,7 +318,7 @@ suite("Session connection", () => {
 				}
 			}
 			for (const [key, value] of Object.entries(layouts)) {
-				const [disconnected, elsewhere] = value as Array<Record<string, boolean>>;
+				const [disconnected, held] = value as Array<Record<string, boolean>>;
 				expect({ key, ...disconnected }).toMatchObject({
 					key,
 					iconBesideTitle: true,
@@ -329,7 +326,7 @@ suite("Session connection", () => {
 					buttonClearOfIcon: true,
 				});
 				// The two sibling states lay out the same way at the same width.
-				expect({ key, ...elsewhere }).toEqual({ key, ...disconnected });
+				expect({ key, ...held }).toEqual({ key, ...disconnected });
 			}
 		} finally {
 			await closeComponentFixture(context, page);
@@ -343,7 +340,7 @@ suite("Session connection", () => {
 				page,
 				`import { SessionConnectionBadge } from '/src/SessionConnectionMark.tsx';`,
 				`const title = (key, text, width) => h('div', { key, className: 'toolbar-title', 'data-badge': key, style: { width: width + 'px' } },
-					h('h1', null, text), h(SessionConnectionBadge, { session: { connection: { state: 'elsewhere' } } }));
+					h('h1', null, text), h(SessionConnectionBadge, { session: { connection: { state: 'held' } } }));
 				ReactDOM.createRoot(root).render([title('short', 'Short title', 600), title('wrapped', 'A title long enough to fill the line', 300)]);`,
 			);
 			await page.waitForSelector(".connection-badge");
@@ -380,12 +377,12 @@ suite("Session connection", () => {
 				`const calls = [];
 				window.connectCalls = calls;
 				function Fixture() {
-					const [pending, setPending] = React.useState({ disconnected: false, elsewhere: false });
+					const [pending, setPending] = React.useState({ disconnected: false, held: false });
 					const notice = state => h(SessionConnectionNotice, { state, pending: pending[state], onConnect: () => {
 						calls.push(state);
 						setPending(previous => ({ ...previous, [state]: true }));
 					} });
-					return h('div', { style: { width: '632px' } }, notice('disconnected'), notice('elsewhere'));
+					return h('div', { style: { width: '632px' } }, notice('disconnected'), notice('held'));
 				}
 				ReactDOM.createRoot(root).render(h(Fixture));`,
 			);
@@ -397,7 +394,7 @@ suite("Session connection", () => {
 				}));
 			for (const [state, idle, busy] of [
 				["disconnected", "Connect", "Connecting…"],
-				["elsewhere", "Check again", "Checking…"],
+				["held", "Check again", "Checking…"],
 			] as const) {
 				const before = await geometry(state);
 				const button = `.connection-notice[data-state="${state}"] .connection-notice-action`;
@@ -429,7 +426,7 @@ suite("Session connection", () => {
 			}
 			expect(await page.evaluate(() => (window as unknown as { connectCalls: string[] }).connectCalls)).toEqual([
 				"disconnected",
-				"elsewhere",
+				"held",
 			]);
 			// The accessible name is the visible label only: the reserved width adds no text.
 			const snapshot = await page.accessibility.snapshot({
@@ -477,12 +474,12 @@ suite("Session connection", () => {
 				import { ProviderOnboardingNotice } from '/src/ProviderOnboardingNotice.tsx';`,
 				`ReactDOM.createRoot(root).render(h('div', { style: { width: '632px' } },
 					h(SessionConnectionNotice, { state: 'disconnected', pending: false, onConnect: () => {} }),
-					h(SessionConnectionNotice, { state: 'elsewhere', pending: false, onConnect: () => {} }),
+					h(SessionConnectionNotice, { state: 'held', holder: { surface: 'terminal', pid: 4242 }, pending: false, onConnect: () => {} }),
 					h(ProviderOnboardingNotice, { onConnect: () => {} })));`,
 			);
 			const notices = [
 				['.connection-notice[data-state="disconnected"]', ".connection-notice-text > span", "your draft is kept"],
-				['.connection-notice[data-state="elsewhere"]', ".connection-notice-text > span", "Finish there, then check again."],
+				['.connection-notice[data-state="held"]', ".connection-notice-text > span", "Only one process can write a conversation at a time."],
 				[".provider-notice", ".provider-notice-text > span", "Connect an account or add an API key"],
 			] as const;
 			const shown = (notice: string, body: string) =>

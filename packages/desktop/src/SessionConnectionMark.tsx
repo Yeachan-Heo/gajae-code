@@ -1,6 +1,6 @@
-import type { DesktopSession, DesktopSessionConnection } from "@gajae-code/desktop-host/protocol";
+import type { DesktopSession, DesktopSessionConnection, DesktopSessionHolder } from "@gajae-code/desktop-host/protocol";
 import { FileQuestionMark, SquareTerminal, Unplug } from "lucide-react";
-import { t } from "./i18n";
+import { type MessageKey, t } from "./i18n";
 
 export type ReadOnlyConnection = Exclude<DesktopSessionConnection["state"], "connected">;
 
@@ -14,16 +14,37 @@ export function connectionState(session: Pick<DesktopSession, "connection"> | un
 
 export const connectionIcons = {
 	disconnected: Unplug,
-	elsewhere: SquareTerminal,
+	held: SquareTerminal,
 	unavailable: FileQuestionMark,
 } as const;
+
+const HOLDER_PHRASES: Record<string, MessageKey> = {
+	app: "connection.holderApp",
+	terminal: "connection.holderTerminal",
+	print: "connection.holderPrint",
+	"sdk-host": "connection.holderSdkHost",
+	"acp-host": "connection.holderAcpHost",
+	sdk: "connection.holderSdk",
+};
+
+/**
+ * The process that holds a conversation, named as the terminal's held-session warning names it
+ * (`another terminal (pid 4242)`). A holder the claim does not name reads as "another gjc process".
+ */
+export function holderPhrase(holder: DesktopSessionHolder | undefined): string {
+	if (!holder || !Number.isSafeInteger(holder.pid) || holder.pid <= 0) return t("connection.holderUnknown");
+	const subagent = holder.surface.endsWith(" (subagent)");
+	const key = HOLDER_PHRASES[subagent ? holder.surface.slice(0, -" (subagent)".length) : holder.surface];
+	if (!key) return t("connection.holderUnknown");
+	const phrase = t(key, { pid: holder.pid });
+	return subagent ? t("connection.holderSubagent", { holder: phrase }) : phrase;
+}
 
 /** A quiet header chip naming a read-only conversation's state; nothing for a connected one. */
 export function SessionConnectionBadge({ session }: { session: Pick<DesktopSession, "connection"> }) {
 	const state = connectionState(session);
 	if (state === "connected") return null;
 	const Icon = connectionIcons[state];
-	const leftover = state === "elsewhere" && session.connection?.holder === "earlier-app";
 	return (
 		<span className="connection-badge" data-state={state}>
 			<Icon aria-hidden="true" />
@@ -32,9 +53,7 @@ export function SessionConnectionBadge({ session }: { session: Pick<DesktopSessi
 					? "connection.badgeDisconnected"
 					: state === "unavailable"
 						? "connection.badgeUnavailable"
-						: leftover
-							? "connection.badgeLeftover"
-							: "connection.badgeElsewhere",
+						: "connection.badgeHeld",
 			)}
 		</span>
 	);
@@ -46,7 +65,7 @@ export function connectionMarkLabel(session: Pick<DesktopSession, "connection">)
 	if (state === "connected") return "";
 	if (state === "disconnected") return t("connection.markDisconnected");
 	if (state === "unavailable") return t("connection.markUnavailable");
-	return t(session.connection?.holder === "earlier-app" ? "connection.markLeftover" : "connection.markElsewhere");
+	return t("connection.markHeld");
 }
 
 /** The sidebar row's small, non-alarming mark beside the title. */

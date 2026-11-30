@@ -42,6 +42,7 @@ export {
 	type SessionOwnerProbe,
 	type SessionOwnerSurface,
 	type SessionOwnerUnknownReason,
+	sessionOwnerHolderPhrase,
 } from "../session/session-ownership";
 export { ACP_BUILTIN_SLASH_COMMANDS, executeAcpBuiltinSlashCommand } from "../slash-commands/acp-builtins";
 export type { SlashCommandResult, SlashCommandRuntime } from "../slash-commands/types";

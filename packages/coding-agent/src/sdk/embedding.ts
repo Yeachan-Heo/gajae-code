@@ -24,11 +24,6 @@ import {
 } from "../session/session-manager";
 import { type SessionOwnerSurface, sessionOwnerSurface } from "../session/session-ownership";
 import { FileSessionStorage } from "../session/session-storage";
-import { type BrokerDiscovery, readBrokerDiscovery } from "./broker/discovery";
-import { observeProcess } from "./broker/process-incarnation";
-import { SessionIndex, sessionIndexPresent, sessionIndexStartupLockOptions } from "./broker/session-index";
-import { SdkClient } from "./client/client";
-import { type SessionLifecycleClient, SessionLifecycleService } from "./lifecycle/service";
 import { createSdkPreferenceControls } from "./preference-controls";
 import type { SdkRevisionInput, SdkRevisionResult } from "./protocol/revision-contracts";
 import { reviseSession, SdkRevisionError, type SdkRevisionRuntimeOptions } from "./revision-controls";
@@ -701,197 +696,16 @@ export function isEmbeddedAppendRefused(session: Pick<CreateAgentSessionResult["
 }
 
 /**
- * Whether another live process holds a transcript open. `unknown` means the answer could not be
- * had: no broker is running and the session index cannot decide (`broker_absent`: its
- * registration predates recorded process incarnations, or the index could not be read), or the
- * broker failed or did not answer in time (`broker_unavailable`).
+ * The embedding must first release its writer and remove the durable catalog reference. A managed
+ * transcript is claimed under `owner`'s surface for the delete, so one another process holds is
+ * refused (an `Error` whose `cause` is the `SessionHeldError`) and left as it was.
  */
-export type EmbeddedLiveOwner =
-	| { kind: "live" }
-	| { kind: "none" }
-	| { kind: "unknown"; reason: "broker_absent" | "broker_unavailable" };
-
-const LIVE_OWNER_ACTOR = { id: "embedding", namespace: "embedding-live-owner" };
-const LIVE_OWNER_TIMEOUT_MS = 1_000;
-
-/**
- * The agent directory's running broker as a lifecycle client: one connection per request, no
- * reconnects, each bounded by what is left of the caller's deadline. Undefined when no broker
- * runs; reading the discovery file never starts, restarts or recovers one.
- */
-async function runningBrokerClient(
-	agentDir: string,
-	timeoutMs: number,
-	remaining: () => number,
-): Promise<SessionLifecycleClient | undefined> {
-	const discovery: BrokerDiscovery | null = await readBrokerDiscovery(agentDir);
-	if (!discovery) return undefined;
-	const { url, token } = discovery;
-	return {
-		global: async (operation, request, options) => {
-			const connection = await SdkClient.connect(url, token, {
-				timeoutMs: remaining(),
-				reconnectAttempts: 0,
-			});
-			try {
-				return await connection.global(operation, request, {
-					...(options.idempotencyKey === undefined ? {} : { idempotencyKey: options.idempotencyKey }),
-					timeoutMs: Math.min(options.timeoutMs ?? timeoutMs, remaining()),
-				});
-			} finally {
-				await connection.close().catch(() => {});
-			}
-		},
-	};
-}
-
-/**
- * With no broker running, the session index still holds every CLI run's registration, but nothing
- * keeps its liveness current. Read the session's latest registration from the index and observe
- * that exact process the way the broker does (`observeProcess`, by pid and recorded start
- * incarnation, `processIncarnation ?? hostIncarnation`): `alive` is live, `exited` is none, and
- * `uncertain` (no incarnation recorded, or a process the probe cannot inspect) decides nothing. A
- * row the broker itself would not act on, terminal-uncertain or ambiguous, decides nothing either.
- * Reading takes the machine-global index lock within the caller's deadline; see
- * `findEmbeddedLiveOwner` for what that does on disk.
- */
-async function indexedLiveOwner(
-	agentDir: string,
-	sessionId: string,
-	remaining: () => number,
-): Promise<EmbeddedLiveOwner> {
-	const undecided = { kind: "unknown", reason: "broker_absent" } as const;
-	// No index: nothing has registered here. Opening one would create it, so a reader does not.
-	if (!(await sessionIndexPresent(agentDir))) return { kind: "none" };
-	const index = await new SessionIndex(agentDir).open(
-		sessionIndexStartupLockOptions(performance.now() + remaining(), AbortSignal.timeout(remaining())),
-	);
-	const row = index.listSessions(new Map(), new Set([sessionId])).sessions.find(item => item.sessionId === sessionId);
-	if (!row) return { kind: "none" };
-	if (row.terminalUncertain || row.ambiguous) return undecided;
-	if (row.terminal) return { kind: "none" };
-	switch (observeProcess(row.pid, row.processIncarnation ?? row.hostIncarnation)) {
-		case "alive":
-			return { kind: "live" };
-		case "exited":
-			return { kind: "none" };
-		default:
-			return undecided;
-	}
-}
-
-/**
- * Ask the running SDK broker whether a live process holds `sessionId` open: any CLI run with a
- * durable transcript (it registers in the session index at startup, whatever its mode or SDK
- * hosting) or an owner the broker started. An embedding's own session, with SDK hosting off, is
- * never reported. Bounded: it never starts, restarts or recovers a broker, makes one exact
- * `session.list` lookup with a single connection and no reconnects, and answers `unknown` instead
- * of waiting past `timeoutMs`, which covers reading the discovery file too (only its synchronous
- * process-incarnation probe cannot be cut short). With a broker running it only reads.
- *
- * With no broker running, it reads the session's latest registration from the session index and
- * observes that exact process the way the broker does, which covers a terminal started with
- * `GJC_SDK_DISABLE=1` or one whose broker could not start. That is not a pure read: where an
- * index exists it takes the machine-global index lock (within the same deadline), may create the
- * index folder and set its permissions, replays the whole index, may append to or rotate the
- * index's rejection audit file, and may create the agent directory's machine identity file. On a
- * large index this costs about 100 to 250 ms. Where no index exists it answers `none` and writes
- * nothing. A replay that outlives `timeoutMs` keeps the lock until it finishes.
- * Advisory only: a process that opens the transcript after the answer is not seen.
- * `client` replaces the agent directory's broker connection (tests, custom transports).
- */
-export async function findEmbeddedLiveOwner(input: {
-	agentDir: string;
-	sessionId: string;
-	timeoutMs?: number;
-	client?: SessionLifecycleClient;
-}): Promise<EmbeddedLiveOwner> {
-	const timeoutMs = input.timeoutMs ?? LIVE_OWNER_TIMEOUT_MS;
-	const unavailable = { kind: "unknown", reason: "broker_unavailable" } as const;
-	const absent = { kind: "unknown", reason: "broker_absent" } as const;
-	// One deadline for the whole lookup, from reading the discovery file to the broker's answer. The
-	// discovery read's process-incarnation probe is synchronous, so the answer can come only once
-	// that probe returns; everything else stops counting at the deadline.
-	const deadline = Date.now() + timeoutMs;
-	const remaining = () => Math.max(1, deadline - Date.now());
-	const lookup = (async (): Promise<EmbeddedLiveOwner> => {
-		const client = input.client ?? (await runningBrokerClient(input.agentDir, timeoutMs, remaining));
-		if (!client) return indexedLiveOwner(input.agentDir, input.sessionId, remaining).catch(() => absent);
-		const listed = await new SessionLifecycleService(client).list({
-			actor: LIVE_OWNER_ACTOR,
-			capability: "session.list",
-			target: { resolveSessionId: input.sessionId },
-			timeoutMs: remaining(),
-		});
-		if (!listed.ok || "rows" in listed.result) return unavailable;
-		return listed.result.sessions.some(entry => entry.sessionId === input.sessionId && entry.live === true)
-			? { kind: "live" }
-			: { kind: "none" };
-	})().catch(() => unavailable);
-	return Promise.race([lookup, Bun.sleep(timeoutMs).then(() => unavailable)]);
-}
-
-/**
- * What became of an idle-only close request. `not_closed` carries the code of the broker's answer:
- * `busy` (the owner has work in progress), `close_refused` (the process was not started by the
- * broker or refused the idle fence), `invalid_input` (a terminal with no SDK endpoint), `not_found`
- * (nothing is registered for the session), and so on. `unknown` means no answer was had: no broker
- * is running (`broker_absent`), or the request failed in transport or outlived `timeoutMs`
- * (`broker_unavailable`), so the close may or may not still happen.
- */
-export type EmbeddedIdleOwnerClose =
-	| { kind: "closed" }
-	| { kind: "not_closed"; code: string }
-	| { kind: "unknown"; reason: "broker_absent" | "broker_unavailable" };
-
-const IDLE_CLOSE_ACTOR = { id: "embedding", namespace: "embedding-idle-close" };
-const IDLE_CLOSE_TIMEOUT_MS = 3_000;
-
-/**
- * Ask the running SDK broker to close the owner process it started for `sessionId`, only if that
- * owner is idle. For an embedding that used to reach a transcript through a broker-started owner
- * and now opens it itself: the leftover owner keeps `findEmbeddedLiveOwner` answering `live` with
- * nobody using it. The broker refuses instead of acting when the owner has any work in progress
- * (`busy`), and never signals or closes a process it did not start, such as a terminal
- * (`close_refused`). Bounded like `findEmbeddedLiveOwner`: it never starts, restarts or recovers a
- * broker, makes one `session.close` request with a single connection and no reconnects, and
- * answers `unknown` instead of waiting past `timeoutMs` (default 3 s). Only `closed` is an
- * answer about the owner; after anything else, ask `findEmbeddedLiveOwner` again.
- * `client` replaces the agent directory's broker connection (tests, custom transports).
- */
-export async function closeEmbeddedIdleOwner(input: {
-	agentDir: string;
-	sessionId: string;
-	timeoutMs?: number;
-	client?: SessionLifecycleClient;
-}): Promise<EmbeddedIdleOwnerClose> {
-	const timeoutMs = input.timeoutMs ?? IDLE_CLOSE_TIMEOUT_MS;
-	const unavailable = { kind: "unknown", reason: "broker_unavailable" } as const;
-	const deadline = Date.now() + timeoutMs;
-	const remaining = () => Math.max(1, deadline - Date.now());
-	const request = (async (): Promise<EmbeddedIdleOwnerClose> => {
-		const client = input.client ?? (await runningBrokerClient(input.agentDir, timeoutMs, remaining));
-		if (!client) return { kind: "unknown", reason: "broker_absent" };
-		const closed = await new SessionLifecycleService(client).close({
-			actor: IDLE_CLOSE_ACTOR,
-			capability: "session.close",
-			// A fresh key per request: a retry after `busy` must reach the owner, not replay the refusal.
-			requestKey: `embedding-idle-close:${crypto.randomUUID()}`,
-			target: { sessionId: input.sessionId, ifIdle: true },
-			timeoutMs: remaining(),
-		});
-		if (closed.ok) return { kind: "closed" };
-		// A refusal the broker decided on is an answer; a transport failure says nothing either way.
-		if (closed.certainty === "terminal" || closed.error.code === "busy")
-			return { kind: "not_closed", code: closed.error.code };
-		return unavailable;
-	})().catch(() => unavailable);
-	return Promise.race([request, Bun.sleep(timeoutMs).then(() => unavailable)]);
-}
-
-/** The embedding must first release its writer and remove the durable catalog reference. */
-export async function deleteEmbeddedSession(file: string, options?: { managed: true }): Promise<void> {
-	if (options?.managed && (await Bun.file(file).exists())) await SessionManager.deleteManagedCandidate(file);
+export async function deleteEmbeddedSession(
+	file: string,
+	options?: { managed: true; owner?: { readonly surface: SessionOwnerSurface } },
+): Promise<void> {
+	if (options?.managed && (await Bun.file(file).exists()))
+		await SessionManager.deleteManagedCandidate(file, embeddedOwnership(options.owner));
 	// Managed deletion tombstones the verified name before artifact cleanup.
 	await new FileSessionStorage().deleteSessionWithArtifacts(file);
 }

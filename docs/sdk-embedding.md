@@ -498,61 +498,22 @@ exactly those for which `pathIdentityKey(recordedCwd) === pathIdentityKey(projec
 (`pathIdentityKey` is exported by `@gajae-code/utils`). That is the same test the factory applies,
 so a listed transcript always opens.
 
-Before opening a writer for a transcript another surface may hold, an embedding can call
-`await findEmbeddedLiveOwner({ agentDir, sessionId })`. It asks the agent directory's running
-SDK broker, with one exact `session.list` lookup over a single connection, whether a live
-process holds that transcript open, and answers `{ kind: "live" }`, `{ kind: "none" }` or
-`{ kind: "unknown", reason }`. Every CLI run with a durable transcript registers its session in
-the agent directory's session index at startup, whatever its mode (interactive, `-p`, RPC; not
-ACP) and with or without `GJC_SDK_DISABLE=1`, and owners the broker started are registered too;
-a running broker reports each of them as live while its process is. An embedding's own session
-(created with SDK hosting off, as `createEmbeddedAgentSession` callers do) registers nothing and
-is never reported. The helper never starts, restarts or recovers a broker. With no broker
-running, nothing keeps the index's liveness current, so it reads the session's latest
-registration from the index itself and observes that exact process the way the broker does, by
-pid and the start incarnation the registration recorded (`processIncarnation`, or for an
-SDK-hosting terminal `hostIncarnation`): `live` while that process runs, `none` once it has
-exited (or its pid now belongs to another process) or when the session was never registered.
-`broker_absent` means the index could not decide: the process cannot be inspected (another
-user's, say), no incarnation was recorded, the row is one the broker itself would not act on
-(terminal-uncertain or ambiguous), or the index could not be read. This fallback is not a pure
-read: where an index exists it takes the machine-global index lock within the same deadline, may
-create the index folder and set its permissions, replays the whole index, may append to or
-rotate the index's rejection audit file and may create the agent directory's machine identity
-file; on a large index it costs about 100 to 250 ms, and a replay that outlives the deadline keeps
-the lock until it finishes. With no index on disk it answers `none` and writes nothing. A broker
-that fails or does not answer within `timeoutMs` (default 1 s) yields `broker_unavailable`. The bound covers the whole lookup, reading the discovery file included;
-only the synchronous check that the broker's process is still the one that wrote that file
-cannot be cut short, so on a slow system the answer can come that much later. The answer is advisory: a process that opens the transcript after the
-check, or a process that registered nothing (an ACP session, an older gjc), is not seen, so keep relying on the store's
-compare-and-append refusal (`isEmbeddedAppendRefused`) as the backstop. A turn the session
-starts by itself, for example when background work it owns completes, is preceded by no
-embedding request, so no check can run before it writes. The refusal covers every gjc writer
-of a managed transcript: an append from a position older than the file's newest entry is
-refused (`managed_append_identity_mismatch`), and that writer reopens to continue. Under the
-default `enforce` mode a second gjc writer is refused before it opens (see
-[Sessions open in another process](#sessions-open-in-another-process)), so the refusal is
-reached only by writers that ownership cannot see.
+`createEmbeddedAgentSession` claims the session it opens or creates, under its `owner` surface
+(`{ surface: "app" }` for an application the user knows by name; default `sdk`), as
+[Sessions open in another process](#sessions-open-in-another-process) describes:
+`forkEmbeddedSession` takes the same `owner` for the copy it creates, and reads its source in
+place without claiming it, so a held conversation can still be forked. A transcript another
+process holds is refused with `SessionHeldError` before anything is written; show it from
+`readEmbeddedTranscriptHistory` instead, name the holder with
+`sessionOwnerHolderPhrase(error.holder)`, and open it again once `probeSessionOwners` reports
+it free. `deleteEmbeddedSession(file, { managed: true })` claims the session for the delete
+and throws `SessionHeldError` for a held one, leaving it as it was. The claim ends when the
+session is disposed, and with the process however it ends.
 
-An embedding that used to reach a transcript through the broker (a lifecycle `session.resume`,
-which starts an owner process that outlives the embedding's connection) and now opens it
-itself finds that leftover owner reported as `live` with nobody using it.
-`await closeEmbeddedIdleOwner({ agentDir, sessionId })` asks the running broker for an
-idle-fenced `session.close` of that session and answers `{ kind: "closed" }`,
-`{ kind: "not_closed", code }` or `{ kind: "unknown", reason }`. The owner itself decides: with
-a turn, queued input, a shell command, background jobs or any session transition in progress it
-answers `busy` and nothing happens. The broker sends that request only to a process it started
-itself, and an idle-fenced close is never sent as a signal to a process that has not accepted
-it, so a terminal that has the transcript open keeps running: one hosting an SDK endpoint is
-refused with `close_refused`, and one without an endpoint (a direct registration, generation 0)
-with `invalid_input`, because the broker's endpoint lookup rejects that generation. An owner
-that accepts the close and has not exited within the broker's 2 s close window is terminated
-as any close is (SIGTERM, then SIGKILL), possibly after this helper has stopped waiting. Like
-the lookup, the helper never starts, restarts or recovers a broker, uses a single connection
-with no reconnects, and stops waiting at `timeoutMs` (default 3 s). Only `closed` says anything
-about the owner; after `unknown`, the close may still complete, so ask `findEmbeddedLiveOwner`
-again. Use it only for sessions the embedding itself once resumed
-through the broker: an idle owner that another client started would be closed as well.
+The store's compare-and-append refusal (`isEmbeddedAppendRefused`) stays the backstop for
+writers that ownership cannot see (a process in `observe` or `off`, an older gjc, a claim that
+failed open, an editor): an append from a position older than the file's newest entry is
+refused (`managed_append_identity_mismatch`), and that writer reopens to continue.
 
 `initializeUI(options)` binds the host UI through SDK-owned extension initialization;
 embedders do not import terminal runtime initialization or completion providers.

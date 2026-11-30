@@ -126,7 +126,7 @@ import { ReasoningSelect } from "./ReasoningSelect";
 import { DeleteConversationConfirmation, RecoveryCard, recoveryDiscardLabel } from "./RecoveryConversation";
 import { Select } from "./Select";
 import { DisconnectConfirmation, disconnectConfirmTitle, SessionConnectionNotice } from "./SessionConnection";
-import { connectionState, SessionConnectionBadge } from "./SessionConnectionMark";
+import { connectionState, holderPhrase, SessionConnectionBadge } from "./SessionConnectionMark";
 import { SessionHudPanel } from "./SessionHudPanel";
 import { hasSessionWorkContent, SessionWorkPanel } from "./SessionWorkPanel";
 import { SessionWorkProgress, sessionWorkLabel } from "./SessionWorkProgress";
@@ -1415,7 +1415,7 @@ export default function App() {
 			// process has it, it is disconnected, or the app cannot open it): a banner there repeating
 			// that would only go stale. A dialog covers the notice, so its refusal is still shown there.
 			const conversationScope = scope === errorSessionId || scope === `select:${errorSessionId}`;
-			if (conversationScope && (refusal === "elsewhere" || refusal === "disconnected" || refusal === "unavailable"))
+			if (conversationScope && (refusal === "held" || refusal === "disconnected" || refusal === "unavailable"))
 				return;
 			// "Being disconnected" is not a connection state yet; it is shown until the state changes.
 			if (refusal && errorSessionId) connectionRefusals.current.set(scope, errorSessionId);
@@ -1797,11 +1797,9 @@ export default function App() {
 			// A check that finds the other process still there is an answer; say it, so the click shows.
 			if (selectedRef.current !== sessionId) return;
 			setNotice(
-				connected.connection?.state !== "elsewhere"
+				connected.connection?.state !== "held"
 					? ""
-					: connected.connection.holder === "earlier-app"
-						? t("connection.stillLeftover")
-						: t("connection.stillElsewhere"),
+					: t("connection.stillHeld", { holder: holderPhrase(connected.connection.holder) }),
 			);
 		});
 	/** Without `confirm` the Host refuses to stop work and says what Disconnect would stop. */

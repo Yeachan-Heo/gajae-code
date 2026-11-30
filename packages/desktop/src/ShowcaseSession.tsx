@@ -80,6 +80,10 @@ export function ShowcaseSessionNav() {
 }
 
 // Fixture rows only: nothing here is requested from the Host.
+/** Fixture holders, named as a terminal's claim names them. */
+const TERMINAL_HOLDER = { surface: "terminal", pid: 4242 };
+const APP_HOLDER = { surface: "app", pid: 5151 };
+
 const row = (id: string, title: string, state: DesktopSessionConnection["state"]): DesktopSession => ({
 	id,
 	projectId: "p",
@@ -150,19 +154,19 @@ function ShowcaseConnection() {
 						<SessionConnectionNotice state="disconnected" pending onConnect={none} />
 					</ComposerArea>
 				</State>
-				<State caption="connection.showcaseElsewhere">
+				<State caption="connection.showcaseHeld">
 					<ComposerArea>
-						<SessionConnectionNotice state="elsewhere" pending={false} onConnect={none} />
+						<SessionConnectionNotice state="held" holder={TERMINAL_HOLDER} pending={false} onConnect={none} />
 					</ComposerArea>
 				</State>
-				<State caption="connection.showcaseLeftover">
+				<State caption="connection.showcaseHeldApp">
 					<ComposerArea>
-						<SessionConnectionNotice state="elsewhere" holder="earlier-app" pending={false} onConnect={none} />
+						<SessionConnectionNotice state="held" holder={APP_HOLDER} pending={false} onConnect={none} />
 					</ComposerArea>
 				</State>
 				<State caption="connection.showcaseChecking">
 					<ComposerArea>
-						<SessionConnectionNotice state="elsewhere" pending onConnect={none} />
+						<SessionConnectionNotice state="held" holder={TERMINAL_HOLDER} pending onConnect={none} />
 					</ComposerArea>
 				</State>
 				<State caption="connection.showcaseOutside">
@@ -202,7 +206,7 @@ function ShowcaseConnection() {
 					</div>
 					<div className="toolbar-title">
 						<h1>Release checklist</h1>
-						<SessionConnectionBadge session={row("b2", "", "elsewhere")} />
+						<SessionConnectionBadge session={row("b2", "", "held")} />
 					</div>
 					<div className="toolbar-title">
 						<h1>Workflow subagent run</h1>
@@ -213,7 +217,7 @@ function ShowcaseConnection() {
 					<div className="showcase-session-rows">
 						<SessionRow session={row("r1", "Connected conversation", "connected")} onSelect={none} />
 						<SessionRow session={row("r2", "Fix the flaky test", "disconnected")} selected onSelect={none} />
-						<SessionRow session={row("r3", "Release checklist", "elsewhere")} onSelect={none} />
+						<SessionRow session={row("r3", "Release checklist", "held")} onSelect={none} />
 						<SessionRow session={row("r5", "Workflow subagent run", "unavailable")} onSelect={none} />
 					</div>
 				</State>

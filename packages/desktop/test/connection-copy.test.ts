@@ -2,14 +2,12 @@ import { describe, expect, test } from "bun:test";
 import { connection } from "../src/i18n/en/connection";
 
 describe("conversation connection copy", () => {
-	test("never promises that only one surface writes a conversation", () => {
-		// The terminal check is best effort (a terminal registered with the local broker), so the copy
-		// describes what was found and what to do, not an exclusive guarantee.
-		for (const [key, text] of Object.entries(connection))
-			expect({ key, text }).not.toEqual({
-				key,
-				text: expect.stringMatching(/only one|at a time|same time|exclusive|never both/iu),
-			});
+	test("states the one-writer rule as the terminal's held-session warning does", () => {
+		// The claim is exact: a held conversation is refused before it opens, as in the terminal.
+		expect(connection["connection.heldTitle"]).toBe("This conversation is open in another process");
+		expect(connection["connection.heldBody"]).toContain("Only one process can write a conversation at a time.");
+		expect(connection["connection.holderTerminal"]).toBe("another terminal (pid {pid})");
+		expect(connection["connection.holderApp"]).toBe("the Gajae Code app (pid {pid})");
 	});
 
 	test("says a terminal continues from the latest message", () => {

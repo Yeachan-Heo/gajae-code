@@ -247,37 +247,41 @@ export interface DesktopSession {
 
 /**
  * A request refused because the app does not write the conversation right now: it is released
- * (`disconnected`), being released (`disconnecting`), or another gjc process has it (`elsewhere`).
+ * (`disconnected`), being released (`disconnecting`), or another gjc process holds it (`held`).
  * `unavailable`: a row an earlier build saved that the shared store cannot place. `placed`: a
  * remove-only `session.delete` for a row the store has placed since, which opens now; nothing was
- * removed. The session's `connection` state already says `elsewhere`, `disconnected` and
+ * removed. The session's `connection` state already says `held`, `disconnected` and
  * `unavailable`.
  */
-export type DesktopConnectionRefusal = "elsewhere" | "disconnected" | "disconnecting" | "unavailable" | "placed";
+export type DesktopConnectionRefusal = "held" | "disconnected" | "disconnecting" | "unavailable" | "placed";
+
+/** The process that holds a conversation's claim, as that claim names it. */
+export interface DesktopSessionHolder {
+	/** `app`, `terminal`, `print` (`gjc -p`), `sdk-host`, `acp-host` or `sdk`, possibly with ` (subagent)`. */
+	surface: string;
+	pid: number;
+}
 
 /**
  * Who writes a conversation, whichever surface created it. `connected`: the app opens its own writer
  * when the conversation is used. `disconnected`: the user released it (`session.disconnect`) so
  * another surface, such as the terminal, can continue it; it survives restarts, its history is read
- * from the transcript and nothing can be sent until `session.connect`. `elsewhere`: another gjc
- * process has it open, so the app shows it read-only; `session.connect` checks again.
+ * from the transcript and nothing can be sent until `session.connect`. `held`: another gjc process
+ * holds its claim, so the app shows it read-only; selecting it asks again.
  */
 export interface DesktopSessionConnection {
 	/**
 	 * `unavailable`: a row an earlier build saved without a transcript path that the shared store
 	 * cannot place, so nothing can open it; it can only be removed from the list.
 	 */
-	state: "connected" | "disconnected" | "elsewhere" | "unavailable";
+	state: "connected" | "disconnected" | "held" | "unavailable";
 	/**
 	 * Only with `unavailable`, once a listing has said why: the transcript is kept in the project's
 	 * `.gjc` folder, outside the store (`outside`), or was not found (`missing`).
 	 */
 	reason?: "outside" | "missing";
-	/**
-	 * Only with `elsewhere`: the process holding it is one an earlier version of the app started
-	 * (a background owner still busy with its work), not a terminal.
-	 */
-	holder?: "earlier-app";
+	/** Only with `held`, when its claim names it: the process that holds the conversation. */
+	holder?: DesktopSessionHolder;
 }
 
 /**

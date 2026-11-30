@@ -1,2 +1,3 @@
 ### Changed
 - The app claims every conversation it opens as the Gajae Code app, so a terminal that resumes one is warned that it is open in the app, and a conversation a terminal holds opens read-only in the app instead of failing.
+- Whether another process has a conversation open now comes from that process's claim, not from asking the SDK broker or reading the session index: the read-only notice names the holder as the terminal's warning does (`another terminal (pid 4242)`), nothing waits on a broker before a write, and a conversation another process holds is never deleted from the app. The note an earlier build kept about owners its broker started is no longer read.

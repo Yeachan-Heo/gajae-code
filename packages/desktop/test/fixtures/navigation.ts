@@ -23,7 +23,7 @@ export interface NavigationFixture {
 	/** The flow `auth.state` would report now. */
 	authState(): DesktopAuthState | null;
 	/** Conversations another process holds open: `session.connect` answers them read-only. */
-	setElsewhere(ids: string[]): void;
+	setHeld(ids: string[]): void;
 }
 
 declare global {
@@ -51,7 +51,7 @@ export function installNavigationFixture(holdBootstrap = false, options: Navigat
 	let bootstrapId: string | undefined;
 	let holdReorder = false;
 	let heldReorder: DesktopRequest | undefined;
-	let elsewhere = new Set<string>();
+	let held = new Set<string>();
 	const session = (id: string, title: string, status: DesktopSession["status"]): DesktopSession => ({
 		id,
 		title,
@@ -188,8 +188,8 @@ export function installNavigationFixture(holdBootstrap = false, options: Navigat
 			}
 		},
 		emit,
-		setElsewhere(ids) {
-			elsewhere = new Set(ids);
+		setHeld(ids) {
+			held = new Set(ids);
 		},
 		requests: () => requests,
 		authState: () => authState,
@@ -374,8 +374,12 @@ export function installNavigationFixture(holdBootstrap = false, options: Navigat
 				case "session.connect": {
 					const target = snapshot.sessions.find(item => item.id === request.params.sessionId);
 					if (!target) break;
-					const connected: DesktopSession = elsewhere.has(target.id)
-						? { ...target, controlGeneration: null, connection: { state: "elsewhere" } }
+					const connected: DesktopSession = held.has(target.id)
+						? {
+								...target,
+								controlGeneration: null,
+								connection: { state: "held", holder: { surface: "terminal", pid: 4242 } },
+							}
 						: { ...target, controlGeneration: 2, connection: { state: "connected" } };
 					emit({ type: "session", session: connected });
 					result = connected;
