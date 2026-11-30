@@ -103,18 +103,22 @@ This can occur when `%LOCALAPPDATA%` has been granted access to a sandbox bounda
 
 To fix this:
 
-1. **Disable inheritance** on `%LOCALAPPDATA%\gjc` (the directory, not the file):
+1. **For inherited ACEs**, set an owner-only protected DACL that removes inherited permissions:
    ```powershell
-   icacls "$env:LOCALAPPDATA\gjc" /inheritance:d
+   $me = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+   icacls "$env:LOCALAPPDATA\gjc" /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' "*${me}:(OI)(CI)F"
    ```
+   This command grants access only to SYSTEM (`S-1-5-18`), Administrators (`S-1-5-32-544`), and the current user, removing all inherited ACEs. `CodexSandboxUsers` is a machine-local group created by the Codex sandbox (`$env:COMPUTERNAME\CodexSandboxUsers`, not `BUILTIN`), so it cannot be used directly in `icacls` commands and must be removed by resetting the DACL.
 
-2. **Remove the offending principal** using the account name or SID shown in the error:
+2. **For explicit ACEs on a file or when icacls fails**, use the PowerShell .NET API:
    ```powershell
-   # For a named principal (e.g., "CodexSandboxUsers")
-   icacls "$env:LOCALAPPDATA\gjc" /remove "BUILTIN\CodexSandboxUsers"
-   
-   # Or use the numeric SID if the account cannot be resolved; replace the example with the SID from the error and keep the leading *
-   icacls "$env:LOCALAPPDATA\gjc" /remove "*S-1-5-21-..."
+   $acl = [Security.AccessControl.DirectorySecurity]::new("$env:LOCALAPPDATA\gjc", 'Access')
+   $acl.PurgeAccessRules([Security.Principal.SecurityIdentifier]'S-1-...')
+   [IO.FileSystemAclExtensions]::SetAccessControl([IO.DirectoryInfo]"$env:LOCALAPPDATA\gjc", $acl)
+   ```
+   Replace `S-1-...` with the SID shown in the error message. If the principal is a named account (not a SID), you can also try:
+   ```powershell
+   icacls "$env:LOCALAPPDATA\gjc" /remove "$env:COMPUTERNAME\CodexSandboxUsers"
    ```
 
 3. **Re-run the update**:
