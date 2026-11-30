@@ -527,15 +527,12 @@ cannot be cut short, so on a slow system the answer can come that much later. Th
 check, or a process that registered nothing (an ACP session, an older gjc), is not seen, so keep relying on the store's
 compare-and-append refusal (`isEmbeddedAppendRefused`) as the backstop. A turn the session
 starts by itself, for example when background work it owns completes, is preceded by no
-embedding request, so no check can run before it writes. The refusal covers the plain append
-path, which the embedding and a non-interactive CLI run (`gjc -p`) use: an append from a
-position older than the file's newest entry is refused (`managed_append_identity_mismatch`),
-and that writer reopens to continue. An interactive terminal appends through
-`appendMessageSharingSession` instead, which is not refused for a stale position: it commits
-its entry as a child of its own position, a sibling of what the embedding wrote since. The
-embedding's next append is then refused, a reopen lands on the terminal's entry (now the
-newest), and the embedding's turns from that window stay in the transcript on the other
-branch, where a view at the tail no longer shows them.
+embedding request, so no check can run before it writes. The refusal covers every gjc writer
+of a managed transcript: an append from a position older than the file's newest entry is
+refused (`managed_append_identity_mismatch`), and that writer reopens to continue. Under the
+default `enforce` mode a second gjc writer is refused before it opens (see
+[Sessions open in another process](#sessions-open-in-another-process)), so the refusal is
+reached only by writers that ownership cannot see.
 
 An embedding that used to reach a transcript through the broker (a lifecycle `session.resume`,
 which starts an owner process that outlives the embedding's connection) and now opens it
