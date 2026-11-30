@@ -7,6 +7,8 @@ import { InstallationAclPresentError } from "../src/cli/install-activation";
 const STAGED = String.raw`C:\Users\Alice\.local\bin\gjc.new.0123.exe`;
 // biome-ignore lint/suspicious/noTemplateCurlyInString: literal PowerShell text; PowerShell expands `${me}`.
 const OWNER_ONLY = "/inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' \"*${me}:(OI)(CI)F\"";
+const SET_FILE_ACL =
+	"if ($PSVersionTable.PSVersion.Major -ge 6) { [IO.FileSystemAclExtensions]::SetAccessControl([IO.FileInfo]$f, $acl) } else { [IO.File]::SetAccessControl($f, $acl) }";
 const ME = "$me = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value;";
 
 describe("InstallationAclPresentError", () => {
@@ -29,7 +31,7 @@ describe("InstallationAclPresentError", () => {
 		});
 
 		expect(error.message).toBe(
-			String.raw`acl_present during exact replacement of C:\Tools\gjc.exe: ACE for "S-1-5-32-545" is explicitly set. Run in PowerShell: $acl = [Security.AccessControl.FileSecurity]::new('C:\Tools\gjc.exe', 'Access'); if ($?) { $acl.PurgeAccessRules([Security.Principal.SecurityIdentifier]'S-1-5-32-545'); if ($?) { Set-Acl -LiteralPath 'C:\Tools\gjc.exe' -AclObject $acl; if ($?) { gjc update } } }`,
+			String.raw`acl_present during exact replacement of C:\Tools\gjc.exe: ACE for "S-1-5-32-545" is explicitly set. Run in PowerShell: try { $f = 'C:\Tools\gjc.exe'; $acl = [Security.AccessControl.FileSecurity]::new($f, 'Access'); $acl.PurgeAccessRules([Security.Principal.SecurityIdentifier]'S-1-5-32-545'); ${SET_FILE_ACL}; gjc update } catch { Write-Error $_ }`,
 		);
 	});
 
@@ -95,7 +97,7 @@ describe("InstallationAclPresentError", () => {
 		});
 
 		expect(error.message).toBe(
-			String.raw`acl_present during exact replacement of C:\Program Files\GJC\gjc.exe: ACE for "S-1-5-21-123456-123456-123456-1001" is explicitly set. Run in PowerShell: $acl = [Security.AccessControl.FileSecurity]::new('C:\Program Files\GJC\gjc.exe', 'Access'); if ($?) { $acl.PurgeAccessRules([Security.Principal.SecurityIdentifier]'S-1-5-21-123456-123456-123456-1001'); if ($?) { Set-Acl -LiteralPath 'C:\Program Files\GJC\gjc.exe' -AclObject $acl; if ($?) { gjc update } } }`,
+			String.raw`acl_present during exact replacement of C:\Program Files\GJC\gjc.exe: ACE for "S-1-5-21-123456-123456-123456-1001" is explicitly set. Run in PowerShell: try { $f = 'C:\Program Files\GJC\gjc.exe'; $acl = [Security.AccessControl.FileSecurity]::new($f, 'Access'); $acl.PurgeAccessRules([Security.Principal.SecurityIdentifier]'S-1-5-21-123456-123456-123456-1001'); ${SET_FILE_ACL}; gjc update } catch { Write-Error $_ }`,
 		);
 	});
 
@@ -311,7 +313,7 @@ exit 0
 			const sid = "S-1-5-21-1111111111-2222222222-3333333333-1234567890";
 			const file = path.join(directory, "O'Neil target.exe");
 			await Bun.write(file, "");
-			const plant = `$f = [Security.AccessControl.FileSecurity]::new('${file.replaceAll("'", "''")}', 'Access'); $f.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new([Security.Principal.SecurityIdentifier]'${sid}', 'Modify', 'Allow')); Set-Acl -LiteralPath '${file.replaceAll("'", "''")}' -AclObject $f`;
+			const plant = `$f = '${file.replaceAll("'", "''")}'; $acl = [Security.AccessControl.FileSecurity]::new($f, 'Access'); $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new([Security.Principal.SecurityIdentifier]'${sid}', 'Modify', 'Allow')); ${SET_FILE_ACL}`;
 			const present = `@([Security.AccessControl.FileSecurity]::new('${file.replaceAll("'", "''")}', 'Access').GetAccessRules($true, $false, [Security.Principal.SecurityIdentifier]) | Where-Object { $_.IdentityReference.Value -eq '${sid}' }).Count`;
 			const before = await run(`${plant}; ${present}`, 0);
 			expect({ exitCode: before.exitCode, stderr: before.stderr }).toEqual({ exitCode: 0, stderr: "" });

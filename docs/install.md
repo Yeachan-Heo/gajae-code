@@ -115,10 +115,10 @@ To fix this:
    ```
    For a SID (`S-1-...`), use the .NET ACL API, which works for SIDs that `icacls` cannot resolve. Replace the example with the SID from the error:
    ```powershell
-   $file = "$env:LOCALAPPDATA\gjc\gjc.exe"
-   $acl = [Security.AccessControl.FileSecurity]::new($file, 'Access')
+   $f = "$env:LOCALAPPDATA\gjc\gjc.exe"
+   $acl = [Security.AccessControl.FileSecurity]::new($f, 'Access')
    $acl.PurgeAccessRules([Security.Principal.SecurityIdentifier]'S-1-5-21-...')
-   Set-Acl -LiteralPath $file -AclObject $acl
+   if ($PSVersionTable.PSVersion.Major -ge 6) { [IO.FileSystemAclExtensions]::SetAccessControl([IO.FileInfo]$f, $acl) } else { [IO.File]::SetAccessControl($f, $acl) }
    ```
 
 3. **Re-run the update**:

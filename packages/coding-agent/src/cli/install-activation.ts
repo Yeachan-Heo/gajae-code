@@ -61,9 +61,12 @@ export class InstallationAclPresentError extends Error {
 				// inherited ACE at once while naming only SIDs that always resolve.
 				message = `acl_present during exact replacement of ${targetPath}: ACE for "${principal}" is inherited from a parent directory${sideLabel}. Run in PowerShell: $me = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value; icacls ${directory} /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' "*\${me}:(OI)(CI)F"${retry}`;
 			} else if (principal.startsWith("S-1-")) {
-				// An unmapped SID cannot be removed through icacls; the .NET ACL API removes it by SID.
-				const file = quotePowerShellLiteral(rejectedPath);
-				message = `acl_present during exact replacement of ${targetPath}: ACE for "${principal}" is explicitly set${sideLabel}. Run in PowerShell: $acl = [Security.AccessControl.FileSecurity]::new(${file}, 'Access'); if ($?) { $acl.PurgeAccessRules([Security.Principal.SecurityIdentifier]${quotePowerShellLiteral(principal)}); if ($?) { Set-Acl -LiteralPath ${file} -AclObject $acl${retry} } }`;
+				// An unmapped SID cannot be removed through icacls; the .NET ACL API removes it by SID. The
+				// setter differs between Windows PowerShell (.NET Framework) and PowerShell 7 (.NET), and
+				// Set-Acl is avoided because its module fails to autoload when one edition starts the other.
+				// try/catch keeps gjc update from running unless every step succeeded.
+				const update = retryAfterRemediation ? "; gjc update" : "";
+				message = `acl_present during exact replacement of ${targetPath}: ACE for "${principal}" is explicitly set${sideLabel}. Run in PowerShell: try { $f = ${quotePowerShellLiteral(rejectedPath)}; $acl = [Security.AccessControl.FileSecurity]::new($f, 'Access'); $acl.PurgeAccessRules([Security.Principal.SecurityIdentifier]${quotePowerShellLiteral(principal)}); if ($PSVersionTable.PSVersion.Major -ge 6) { [IO.FileSystemAclExtensions]::SetAccessControl([IO.FileInfo]$f, $acl) } else { [IO.File]::SetAccessControl($f, $acl) }${update} } catch { Write-Error $_ }`;
 			} else {
 				const icaclsPrincipal = quotePowerShellLiteral(principal);
 				message = `acl_present during exact replacement of ${targetPath}: ACE for "${principal}" is explicitly set${sideLabel}. Run in PowerShell: icacls ${quotePowerShellLiteral(rejectedPath)} /remove ${icaclsPrincipal}${retry}`;
