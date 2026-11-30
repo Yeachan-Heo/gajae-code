@@ -58,7 +58,7 @@ import {
 	sessionOwnerHolderPhrase,
 	validateEmbeddedConfigPatch,
 } from "@gajae-code/coding-agent/sdk";
-import { getAgentDir, getSessionsDir, pathIdentityKey, setAgentDir } from "@gajae-code/utils";
+import { getAgentDir, getSessionsDir, logger, pathIdentityKey, setAgentDir } from "@gajae-code/utils";
 import { createDesktopActivityController, type DesktopActivityController } from "./activity-controls";
 import type {
 	DesktopActivityAcknowledgement,
@@ -3236,11 +3236,13 @@ export class DesktopHost {
 		void (async () => {
 			try {
 				this.#cancelQuestions(live);
+				// A dispose that fails its deadline still ends the claim: the SDK keeps tearing the session
+				// down, and #disposeCandidate waits for that teardown, not only for the deadline.
 				await this.#disposeLive(live);
 				// Its history stays shown, from the transcript, until a select takes it again.
 				await this.#loadReadOnly(live.metadata);
 			} catch (error) {
-				console.error(`Desktop could not fully let go of an idle conversation: ${this.#diagnostic(error)}`);
+				logger.error("Desktop could not let go of an idle conversation", { error: this.#diagnostic(error) });
 			} finally {
 				if (this.#autoReleasing.get(id) === done.promise) this.#autoReleasing.delete(id);
 				done.resolve();

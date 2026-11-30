@@ -459,6 +459,19 @@ describe.if(ownershipPeersSupported)("the app and a terminal on one session", ()
 		expect(h.snapshot().sessions.find(session => session.id === h.session.id)?.title).toBe("Renamed from the list");
 	}, 60_000);
 
+	test("a dispose that fails while letting go still frees the claim; the SDK finishes the teardown", async () => {
+		const h = await fixture({ releaseTimings: { deselectGraceMs: 50, sweepMs: 50 } });
+		const live = h.created.at(-1)!.session;
+		// The host's dispose call fails (as when it passes its deadline) before any teardown starts.
+		vi.spyOn(live, "dispose").mockRejectedValueOnce(new Error("Dispose passed its deadline"));
+		const other = await h.call<DesktopSession>("session.create", { projectId: h.project.id });
+		await h.call("session.select", { sessionId: other.id });
+		expect(await untilFree(h.sdkSessionId)).toBe("free");
+		expect(await resumeInTerminal({ file: h.file, cwd: h.projectDir, agentDir: h.agentDir })).toMatchObject({
+			status: "opened",
+		});
+	}, 60_000);
+
 	test("a conversation running a turn is never let go of on its own; it is once the turn ends", async () => {
 		const h = await fixture({ releaseTimings: { deselectGraceMs: 50, sweepMs: 50 } });
 		const other = await h.call<DesktopSession>("session.create", { projectId: h.project.id });
