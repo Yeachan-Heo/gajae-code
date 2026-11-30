@@ -3363,7 +3363,12 @@ export class DesktopHost {
 	async #remoteControlled(metadata: SavedSession): Promise<boolean> {
 		if (!this.#remoteControl || metadata.scope !== "managed") return false;
 		const waited = Promise.withResolvers<boolean>();
-		const timer = setTimeout(() => waited.resolve(false), OWNER_CLOSE_PROBE_WAIT_MS);
+		const timer = setTimeout(() => {
+			logger.warn("Desktop remote control is off for a conversation: the SDK broker did not answer in time", {
+				waitedMs: OWNER_CLOSE_PROBE_WAIT_MS,
+			});
+			waited.resolve(false);
+		}, OWNER_CLOSE_PROBE_WAIT_MS);
 		timer.unref?.();
 		try {
 			return await Promise.race([this.#ownerCloseAnswer(), waited.promise]);
