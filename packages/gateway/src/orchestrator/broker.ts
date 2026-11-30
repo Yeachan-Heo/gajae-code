@@ -2,7 +2,9 @@ import { readFileSync, realpathSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import type { CliResult, CliRunner } from "@gajae-gateway/subsession";
 import {
+	BROKER_HEARTBEAT_TTL_MS,
 	type BrokerDiscovery,
+	BrokerHeartbeatObserver,
 	type BrokerLivenessVerdict,
 	BrokerStartupFailureTracker,
 	judgeBrokerLiveness,
@@ -18,6 +20,7 @@ import { extractRuntimeError, sanitizeDiagnostic } from "./rebind";
 export {
 	BROKER_HEARTBEAT_TTL_MS,
 	type BrokerDiscovery,
+	BrokerHeartbeatObserver,
 	type BrokerLivenessVerdict,
 	BrokerStartupFailureTracker,
 	describeBindHold,
@@ -484,6 +487,8 @@ export class GlobalGjcClient {
 	readonly #initialBackoff: number;
 	readonly #maxBackoff: number;
 	readonly #listeners = new Set<BrokerGenerationListener>();
+	/** Shared by every discovery read here, so a stepping wall clock cannot fake a wedge. */
+	readonly #heartbeat = new BrokerHeartbeatObserver();
 	readonly #children = new Set<ReturnType<SpawnFn>>();
 	readonly #childStartTimes = new Map<ReturnType<SpawnFn>, number>();
 	readonly #terminations = new Map<ReturnType<SpawnFn>, Promise<void>>();
@@ -583,7 +588,13 @@ export class GlobalGjcClient {
 	}
 	/** Judges the daemon from its own discovery file, bypassing SDK transport. */
 	judgeLiveness(): Promise<BrokerLivenessVerdict> {
-		return judgeBrokerLiveness(this.discoveryPath, this.#options.isPidAlive ?? defaultPidAlive);
+		return judgeBrokerLiveness(
+			this.discoveryPath,
+			this.#options.isPidAlive ?? defaultPidAlive,
+			Date.now(),
+			BROKER_HEARTBEAT_TTL_MS,
+			this.#heartbeat,
+		);
 	}
 
 	onGeneration(listener: BrokerGenerationListener): () => void {
@@ -762,7 +773,13 @@ export class GlobalGjcClient {
 		return await bounded(
 			this.#options.discovery
 				? this.#options.discovery()
-				: readBrokerDiscovery(this.discoveryPath, this.#options.isPidAlive ?? defaultPidAlive),
+				: readBrokerDiscovery(
+						this.discoveryPath,
+						this.#options.isPidAlive ?? defaultPidAlive,
+						Date.now(),
+						BROKER_HEARTBEAT_TTL_MS,
+						this.#heartbeat,
+					),
 			this.#timeout,
 		);
 	}

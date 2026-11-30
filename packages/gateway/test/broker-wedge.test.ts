@@ -4,10 +4,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
 	BROKER_HEARTBEAT_TTL_MS,
+	BrokerHeartbeatObserver,
 	type BrokerLivenessVerdict,
 	describeBindHold,
 	GlobalGjcClient,
 	judgeBrokerLiveness,
+	readBrokerDiscovery,
 } from "../src/orchestrator/broker";
 import { BIND_WEDGE_PROBE_STRIKES, PersonaSessionManager } from "../src/orchestrator/persona-session";
 import {
@@ -89,6 +91,115 @@ test("broker discovery liveness distinguishes dead owners, fresh owners, stale h
 		pid: 7003,
 		heartbeatAt: NOW,
 	});
+});
+
+test("a heartbeat seen advancing is live while the reader's wall clock is stepped ahead", async () => {
+	const home = await mkdtemp(join(tmpdir(), "gajaeway-broker-wedge-clock-step-"));
+	directories.push(home);
+	let monotonic = 0;
+	const observer = new BrokerHeartbeatObserver(() => monotonic);
+	const error = spyOn(console, "error").mockImplementation(() => {});
+	try {
+		// The reader samples once per TTL and every sample lands inside a wall-clock
+		// step that makes the newest heartbeat look older than the TTL.
+		const skewed = (heartbeatAt: number) => heartbeatAt + BROKER_HEARTBEAT_TTL_MS + 3_000;
+		const path = await discoveryFile(home, discovery(7101, NOW));
+		// The first read has nothing to compare with, so the wall clock decides.
+		expect(await judgeBrokerLiveness(path, () => true, skewed(NOW), BROKER_HEARTBEAT_TTL_MS, observer)).toEqual({
+			state: "wedged",
+			reason: "heartbeat_stale",
+			pid: 7101,
+			heartbeatAt: NOW,
+		});
+		for (let tick = 1; tick <= 3; tick++) {
+			monotonic += BROKER_HEARTBEAT_TTL_MS;
+			const heartbeatAt = NOW + tick * BROKER_HEARTBEAT_TTL_MS;
+			await discoveryFile(home, discovery(7101, heartbeatAt));
+			const now = skewed(heartbeatAt);
+			expect(await judgeBrokerLiveness(path, () => true, now, BROKER_HEARTBEAT_TTL_MS, observer)).toEqual({
+				state: "live",
+				pid: 7101,
+				heartbeatAt,
+			});
+			expect((await readBrokerDiscovery(path, () => true, now, BROKER_HEARTBEAT_TTL_MS, observer))?.pid).toBe(7101);
+			// Without the observer the same read is the false wedge.
+			expect(await readBrokerDiscovery(path, () => true, now)).toBeUndefined();
+		}
+		// The operator is told once, not on every read.
+		const steps = error.mock.calls.filter(([line]) => String(line).startsWith("broker_heartbeat_clock_step pid=7101"));
+		expect(steps).toHaveLength(1);
+	} finally {
+		error.mockRestore();
+	}
+});
+
+test("a heartbeat written inside a wall-clock step is live to a reader outside it", async () => {
+	const home = await mkdtemp(join(tmpdir(), "gajaeway-broker-wedge-clock-future-"));
+	directories.push(home);
+	let monotonic = 0;
+	const observer = new BrokerHeartbeatObserver(() => monotonic);
+	const error = spyOn(console, "error").mockImplementation(() => {});
+	try {
+		const path = await discoveryFile(home, discovery(7102, NOW));
+		expect((await judgeBrokerLiveness(path, () => true, NOW, BROKER_HEARTBEAT_TTL_MS, observer)).state).toBe("live");
+		monotonic += 5_000;
+		const future = NOW + 5_000 + BROKER_HEARTBEAT_TTL_MS + 3_000;
+		await discoveryFile(home, discovery(7102, future));
+		expect(await judgeBrokerLiveness(path, () => true, NOW + 5_000)).toEqual({ state: "absent" });
+		expect(await judgeBrokerLiveness(path, () => true, NOW + 5_000, BROKER_HEARTBEAT_TTL_MS, observer)).toEqual({
+			state: "live",
+			pid: 7102,
+			heartbeatAt: future,
+		});
+	} finally {
+		error.mockRestore();
+	}
+});
+
+test("a frozen heartbeat stays wedged under an observer, and advance evidence expires", async () => {
+	const home = await mkdtemp(join(tmpdir(), "gajaeway-broker-wedge-clock-frozen-"));
+	directories.push(home);
+	let monotonic = 0;
+	const observer = new BrokerHeartbeatObserver(() => monotonic);
+	const error = spyOn(console, "error").mockImplementation(() => {});
+	try {
+		const stale = (heartbeatAt: number) => heartbeatAt + BROKER_HEARTBEAT_TTL_MS + 1;
+		const judge = (path: string, heartbeatAt: number) =>
+			judgeBrokerLiveness(path, () => true, stale(heartbeatAt), BROKER_HEARTBEAT_TTL_MS, observer);
+		// Re-reading one unchanged heartbeat never proves a write.
+		const path = await discoveryFile(home, discovery(7103, NOW));
+		for (let read = 0; read < 3; read++) {
+			expect((await judge(path, NOW)).state).toBe("wedged");
+			monotonic += 1_000;
+		}
+		// One advance is evidence for two TTLs of monotonic time, then it is gone.
+		await discoveryFile(home, discovery(7103, NOW + 1));
+		expect((await judge(path, NOW + 1)).state).toBe("live");
+		monotonic += BROKER_HEARTBEAT_TTL_MS;
+		expect((await judge(path, NOW + 1)).state).toBe("live");
+		monotonic += BROKER_HEARTBEAT_TTL_MS;
+		expect(await judge(path, NOW + 1)).toEqual({
+			state: "wedged",
+			reason: "heartbeat_stale",
+			pid: 7103,
+			heartbeatAt: NOW + 1,
+		});
+		// A record from another pid is a new broker: its first read proves nothing,
+		// and a dead owner is dead whatever the heartbeat did.
+		await discoveryFile(home, discovery(7104, NOW + 2));
+		expect((await judge(path, NOW + 2)).state).toBe("wedged");
+		await discoveryFile(home, discovery(7104, NOW + 3));
+		expect((await judge(path, NOW + 3)).state).toBe("live");
+		await discoveryFile(home, discovery(7104, NOW + 4));
+		expect(await judgeBrokerLiveness(path, () => false, stale(NOW + 4), BROKER_HEARTBEAT_TTL_MS, observer)).toEqual({
+			state: "wedged",
+			reason: "pid_dead",
+			pid: 7104,
+			heartbeatAt: NOW + 4,
+		});
+	} finally {
+		error.mockRestore();
+	}
 });
 
 test("the broker supervisor exposes a discovery-file liveness seam with an injected pid probe", async () => {

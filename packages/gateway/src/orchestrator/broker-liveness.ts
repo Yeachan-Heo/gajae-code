@@ -28,6 +28,8 @@ const STARTUP_FAILURE_REASONS = new Set([
 
 /** gjc's own discovery heartbeat TTL. */
 export const BROKER_HEARTBEAT_TTL_MS = 15_000;
+/** Shortest gap between two `broker_heartbeat_clock_step` lines from one observer. */
+const CLOCK_STEP_LOG_INTERVAL_MS = 10 * 60_000;
 
 export type BrokerDiscovery = {
 	readonly pid: number;
@@ -85,12 +87,90 @@ function discoveryRecord(raw: unknown): BrokerDiscovery | undefined {
 	return { pid: value.pid, url: value.url, token: value.token, heartbeatAt: value.heartbeatAt };
 }
 
-/** Reads a currently live, fresh discovery record for the ordinary broker client path. */
+/**
+ * Evidence, on the monotonic clock, that a broker is still writing its heartbeat.
+ *
+ * `heartbeatAt` is the broker's wall clock and freshness compares it with the
+ * reader's, so a wall clock that steps (a guest resynced against a skewed host,
+ * an NTP correction) makes a healthy broker look frozen or future-dated for as
+ * long as the reader samples inside the step. A reader on a fixed interval can
+ * land inside a periodic step on every sample, which turns one bad read into a
+ * broker restart. Two reads where the second heartbeat is later prove a write
+ * between them whatever the wall clock says, so a caller that keeps an observer
+ * across reads does not take the wall-clock verdict alone.
+ */
+export class BrokerHeartbeatObserver {
+	readonly #monotonic: () => number;
+	#last: { readonly pid: number; readonly heartbeatAt: number; readonly seenAt: number } | undefined;
+	/** Earliest monotonic time the newest observed heartbeat write can have happened. */
+	#writtenAfter: number | undefined;
+	#loggedAt: number | undefined;
+
+	constructor(monotonic: () => number = () => performance.now()) {
+		this.#monotonic = monotonic;
+	}
+
+	/**
+	 * Records one read and reports whether a heartbeat write is proven inside the
+	 * last `windowMs` of monotonic time. A record from another pid starts over:
+	 * its first read proves nothing.
+	 */
+	observe(discovery: BrokerDiscovery, windowMs: number): boolean {
+		const at = this.#monotonic();
+		const last = this.#last;
+		this.#last = { pid: discovery.pid, heartbeatAt: discovery.heartbeatAt, seenAt: at };
+		if (!last || last.pid !== discovery.pid) {
+			this.#writtenAfter = undefined;
+			return false;
+		}
+		// Only a later heartbeat counts: the broker never writes an earlier one, so a
+		// value that went back says the file was replaced, not that it is being kept.
+		if (discovery.heartbeatAt > last.heartbeatAt) this.#writtenAfter = last.seenAt;
+		else if (discovery.heartbeatAt < last.heartbeatAt) this.#writtenAfter = undefined;
+		return this.#writtenAfter !== undefined && at - this.#writtenAfter <= windowMs;
+	}
+
+	/** Names the disagreement for the operator, at most once per ten minutes. */
+	noteClockStep(discovery: BrokerDiscovery, now: number): void {
+		const at = this.#monotonic();
+		if (this.#loggedAt !== undefined && at - this.#loggedAt < CLOCK_STEP_LOG_INTERVAL_MS) return;
+		this.#loggedAt = at;
+		console.error(
+			`broker_heartbeat_clock_step pid=${discovery.pid} wallAgeMs=${now - discovery.heartbeatAt}; heartbeat is advancing, trusting it over the wall clock`,
+		);
+	}
+}
+
+/**
+ * True when the heartbeat is fresh by the wall clock, or stale or future-dated
+ * by it while `observer` saw it advance inside two TTLs. The window is two TTLs
+ * because a reader that samples once per TTL can only prove a write inside the
+ * gap between two samples.
+ */
+function heartbeatFresh(
+	discovery: BrokerDiscovery,
+	now: number,
+	ttlMs: number,
+	observer: BrokerHeartbeatObserver | undefined,
+): boolean {
+	const advancing = observer?.observe(discovery, ttlMs * 2) ?? false;
+	if (now - discovery.heartbeatAt <= ttlMs && discovery.heartbeatAt <= now + ttlMs) return true;
+	if (!advancing) return false;
+	observer?.noteClockStep(discovery, now);
+	return true;
+}
+
+/**
+ * Reads a currently live, fresh discovery record for the ordinary broker client
+ * path. Pass the same `observer` on every read of one path to keep a stepping
+ * wall clock from hiding a broker that is still heartbeating.
+ */
 export async function readBrokerDiscovery(
 	discoveryPath: string,
 	isPidAlive: PidAliveProbe,
 	now = Date.now(),
 	ttlMs = BROKER_HEARTBEAT_TTL_MS,
+	observer?: BrokerHeartbeatObserver,
 ): Promise<BrokerDiscovery | undefined> {
 	let raw: unknown;
 	try {
@@ -100,7 +180,7 @@ export async function readBrokerDiscovery(
 	}
 	const discovery = discoveryRecord(raw);
 	if (!discovery) return undefined;
-	if (now - discovery.heartbeatAt > ttlMs || discovery.heartbeatAt > now + ttlMs) return undefined;
+	if (!heartbeatFresh(discovery, now, ttlMs, observer)) return undefined;
 	try {
 		if (!(await isPidAlive(discovery.pid))) return undefined;
 	} catch {
@@ -113,12 +193,15 @@ export async function readBrokerDiscovery(
  * Judges the daemon from its own discovery file without making an SDK request.
  * A malformed/missing file is absent; a valid file with a dead owner or frozen
  * heartbeat is a wedge verdict that callers can hold on rather than rotate.
+ * With an `observer`, a heartbeat seen advancing is live even when the wall
+ * clock calls it stale or future-dated.
  */
 export async function judgeBrokerLiveness(
 	discoveryPath: string,
 	isPidAlive: PidAliveProbe,
 	now = Date.now(),
 	ttlMs = BROKER_HEARTBEAT_TTL_MS,
+	observer?: BrokerHeartbeatObserver,
 ): Promise<BrokerLivenessVerdict> {
 	let raw: unknown;
 	try {
@@ -127,14 +210,16 @@ export async function judgeBrokerLiveness(
 		return { state: "absent" };
 	}
 	const discovery = discoveryRecord(raw);
-	if (!discovery || discovery.heartbeatAt > now + ttlMs) return { state: "absent" };
+	if (!discovery) return { state: "absent" };
+	const fresh = heartbeatFresh(discovery, now, ttlMs, observer);
+	if (!fresh && discovery.heartbeatAt > now + ttlMs) return { state: "absent" };
 	try {
 		if (!(await isPidAlive(discovery.pid)))
 			return { state: "wedged", reason: "pid_dead", pid: discovery.pid, heartbeatAt: discovery.heartbeatAt };
 	} catch {
 		return { state: "absent" };
 	}
-	if (now - discovery.heartbeatAt > ttlMs)
+	if (!fresh)
 		return { state: "wedged", reason: "heartbeat_stale", pid: discovery.pid, heartbeatAt: discovery.heartbeatAt };
 	return { state: "live", pid: discovery.pid, heartbeatAt: discovery.heartbeatAt };
 }
