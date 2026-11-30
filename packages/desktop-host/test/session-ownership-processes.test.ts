@@ -146,6 +146,8 @@ async function fixture(options: { releaseTimings?: Partial<ReleaseTimings> } = {
 	};
 	const project = await call<DesktopProject>("project.open", { path: projectDir });
 	const session = await call<DesktopSession>("session.create", { projectId: project.id });
+	// Shown, as the app shows a conversation it creates.
+	await call("session.select", { sessionId: session.id });
 	await call("prompt", { sessionId: session.id, text: "app turn" });
 	const sdk = created.at(-1)!.session;
 	const file = sdk.sessionManager.getSessionFile()!;
@@ -183,6 +185,17 @@ async function fixture(options: { releaseTimings?: Partial<ReleaseTimings> } = {
 
 const userTexts = (session: DesktopSession) =>
 	session.messages.filter(message => message.role === "user").map(message => message.text);
+
+/** Waits (up to 5 s) until nothing holds `sessionId`; the state it last saw is returned. */
+async function untilFree(sessionId: string): Promise<string | undefined> {
+	let state: string | undefined;
+	for (let attempt = 0; attempt < 100; attempt++) {
+		state = (await probeSessionOwners([sessionId])).get(sessionId)?.state;
+		if (state === "free") break;
+		await Bun.sleep(50);
+	}
+	return state;
+}
 
 describe.if(ownershipPeersSupported)("the app and a terminal on one session", () => {
 	test("a conversation a terminal holds is shown read-only, naming the terminal, and nothing reaches it", async () => {
@@ -363,12 +376,7 @@ describe.if(ownershipPeersSupported)("the app and a terminal on one session", ()
 			self: true,
 			holder: { surface: "app" },
 		});
-		for (
-			let attempt = 0;
-			attempt < 100 && (await probeSessionOwners([h.sdkSessionId])).get(h.sdkSessionId)?.state !== "free";
-			attempt++
-		)
-			await Bun.sleep(50);
+		expect(await untilFree(h.sdkSessionId)).toBe("free");
 		expect(await resumeInTerminal({ file: h.file, cwd: h.projectDir, agentDir: h.agentDir })).toMatchObject({
 			status: "opened",
 		});
@@ -386,15 +394,24 @@ describe.if(ownershipPeersSupported)("the app and a terminal on one session", ()
 		const reopening = h.call<DesktopSession>("session.select", { sessionId: h.session.id });
 		await h.call("session.select", { sessionId: other.id });
 		await reopening;
-		for (
-			let attempt = 0;
-			attempt < 100 && (await probeSessionOwners([h.sdkSessionId])).get(h.sdkSessionId)?.state !== "free";
-			attempt++
-		)
-			await Bun.sleep(50);
+		expect(await untilFree(h.sdkSessionId)).toBe("free");
 		expect(await resumeInTerminal({ file: h.file, cwd: h.projectDir, agentDir: h.agentDir })).toMatchObject({
 			status: "opened",
 		});
+	}, 60_000);
+
+	test("renaming a conversation that is not shown lets go of it again, so a terminal can open it", async () => {
+		const h = await fixture({ releaseTimings: { deselectGraceMs: 200, sweepMs: 50 } });
+		const other = await h.call<DesktopSession>("session.create", { projectId: h.project.id });
+		await h.restart();
+		await h.call("session.select", { sessionId: other.id });
+		// The rename dialog names its own conversation; renaming writes the title to its transcript.
+		await h.call("session.rename", { sessionId: h.session.id, title: "Renamed from the list" });
+		expect(await untilFree(h.sdkSessionId)).toBe("free");
+		expect(await resumeInTerminal({ file: h.file, cwd: h.projectDir, agentDir: h.agentDir })).toMatchObject({
+			status: "opened",
+		});
+		expect(h.snapshot().sessions.find(session => session.id === h.session.id)?.title).toBe("Renamed from the list");
 	}, 60_000);
 
 	test("a conversation running a turn is never let go of on its own; it is once the turn ends", async () => {
@@ -412,13 +429,7 @@ describe.if(ownershipPeersSupported)("the app and a terminal on one session", ()
 		});
 		turn.release();
 		await running;
-		for (
-			let attempt = 0;
-			attempt < 100 && (await probeSessionOwners([h.sdkSessionId])).get(h.sdkSessionId)?.state !== "free";
-			attempt++
-		)
-			await Bun.sleep(50);
-		expect((await probeSessionOwners([h.sdkSessionId])).get(h.sdkSessionId)).toEqual({ state: "free" });
+		expect(await untilFree(h.sdkSessionId)).toBe("free");
 		expect(await Bun.file(h.file).text()).toContain("long turn");
 	}, 60_000);
 
@@ -426,13 +437,7 @@ describe.if(ownershipPeersSupported)("the app and a terminal on one session", ()
 		const h = await fixture({ releaseTimings: { backgroundIdleMs: 200, sweepMs: 50 } });
 		await h.call("session.select", { sessionId: h.session.id });
 		await h.call("app.focus", { focused: false });
-		for (
-			let attempt = 0;
-			attempt < 100 && (await probeSessionOwners([h.sdkSessionId])).get(h.sdkSessionId)?.state !== "free";
-			attempt++
-		)
-			await Bun.sleep(50);
-		expect((await probeSessionOwners([h.sdkSessionId])).get(h.sdkSessionId)).toEqual({ state: "free" });
+		expect(await untilFree(h.sdkSessionId)).toBe("free");
 		await h.call("app.focus", { focused: true });
 		expect(h.snapshot().sessions[0]?.connection).toEqual({ state: "connected" });
 		expect((await probeSessionOwners([h.sdkSessionId])).get(h.sdkSessionId)).toMatchObject({

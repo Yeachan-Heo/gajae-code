@@ -1524,7 +1524,11 @@ export class DesktopHost {
 		const promise = this.#load(metadata, manager);
 		this.#opening.set(metadata.id, promise);
 		try {
-			return await promise;
+			const live = await promise;
+			// Opened while the window shows another conversation (a rename or export from the list, a
+			// select the user has since moved on from): it is let go of like one switched away from.
+			if (metadata.id !== this.#selected && !this.#displaced.has(metadata.id)) this.#displace(metadata.id);
+			return live;
 		} finally {
 			this.#opening.delete(metadata.id);
 		}
@@ -4000,8 +4004,6 @@ export class DesktopHost {
 			}
 		}
 		if (method === "session.select") {
-			// Switched away while it opened: nothing shows it now, so it is let go of like any other.
-			if (this.#selected !== metadata.id && !this.#displaced.has(metadata.id)) this.#displace(metadata.id);
 			this.#publish(live);
 			return this.#dto(metadata);
 		}
