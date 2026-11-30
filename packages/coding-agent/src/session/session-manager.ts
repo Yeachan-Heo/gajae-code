@@ -20153,13 +20153,26 @@ export class SessionManager {
 				throw new Error("Session append rollback lost resident ordering.", { cause: error });
 			this.#byId.delete(residentEntry.id);
 			this.#leafId = previousLeafId;
-			// The resident state is exactly what it was, so its revisions are too: a
-			// refused append must not read as a mutation to freshness checks. Caches
-			// built while the entry was resident still have to go.
-			this.#entryRevision = previousRevisions.entry;
-			this.#leafRevision = previousRevisions.leaf;
-			this.#labelRevision = previousRevisions.label;
-			this.#resetMaterializedCaches();
+			// A refusal before writing leaves the resident state exactly as it was, so its
+			// revisions are too, unless persistence moved them itself (a recovery rewrite
+			// can rebuild the resident store before it is refused). Any other failure is
+			// reported as a change. Caches built while the entry was resident go either way.
+			const refusedBeforeWrite =
+				isPreWriteIdentityRefusal(error) || isOwnershipWriteRefusal(error) || isTranscriptBusy(error);
+			const onlyThisAppendMoved =
+				this.#entryRevision === previousRevisions.entry + 1 &&
+				this.#leafRevision === previousRevisions.leaf + 1 &&
+				this.#labelRevision === previousRevisions.label + (entry.type === "label" ? 1 : 0);
+			if (refusedBeforeWrite && onlyThisAppendMoved) {
+				this.#entryRevision = previousRevisions.entry;
+				this.#leafRevision = previousRevisions.leaf;
+				this.#labelRevision = previousRevisions.label;
+				this.#resetMaterializedCaches();
+			} else {
+				this.#bumpEntryRevision();
+				this.#leafRevision++;
+				if (entry.type === "label") this.#labelRevision++;
+			}
 			if (sidecarAppendCharge > 0) activeRuntime?.accountant.release(sidecarAppendCharge);
 			if (sidecarTailCharge > 0) activeRuntime?.tailCache.release(sidecarTailCharge);
 			// The pre-write fence is an expected ownership loss, not an uncertain
