@@ -337,6 +337,10 @@ export const TOOL_CATALOG: Readonly<Record<string, ToolCatalogEntry>> = {
 										"label": {
 											"type": "string",
 											"description": "display label"
+										},
+										"is_approval_option": {
+											"type": "boolean",
+											"description": "marks this option as an execution approval choice (for ralplan/deep-interview handoffs)"
 										}
 									},
 									"required": [

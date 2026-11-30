@@ -399,12 +399,6 @@ import {
 	shouldWarnPersistFailure,
 } from "../gjc-runtime/session-state-lock";
 import {
-	authoritativeConversationSnapshot,
-	executionApprovalLineage,
-	recordNonCrystalExecutionApproval,
-	revokeNonCrystalExecutionApproval,
-} from "../gjc-runtime/state-runtime";
-import {
 	type CoordinatorToolObservation,
 	clearCoordinatorRuntimeStateRescope,
 	GJC_COORDINATOR_SESSION_STATE_FILE_ENV,
@@ -503,7 +497,7 @@ import {
 } from "../tool-discovery/tool-index";
 import type { AskAnswerSource, NestedToolScope, ToolSession } from "../tools";
 import { computeEssentialBuiltinNames } from "../tools";
-import { AskTool, isChatExecutionApprovalPhrase } from "../tools/ask";
+import { AskTool } from "../tools/ask";
 import {
 	getAskAnswerSource as getAskAnswerSourceFromRegistry,
 	notifyWorkflowGateEmitterChanged,
@@ -18431,11 +18425,6 @@ export class AgentSession {
 					});
 				}
 
-				// Check for chat approval: if user message contains the exact approval phrase while approval is pending
-				if (message.role === "user" && !options?.synthetic && isChatExecutionApprovalPhrase(expandedText)) {
-					await this.#tryRecordChatExecutionApproval(message);
-				}
-
 				try {
 					await this.#promptWithMessage(message, expandedText, {
 						...options,
@@ -18457,48 +18446,6 @@ export class AgentSession {
 			undefined,
 			{ startupPromptWaiterRelease: releaseStartupPromptWaiter },
 		);
-	}
-
-	/**
-	 * Attempt to record an execution approval from a user message containing the approval phrase.
-	 * Records the approval only if an execution approval is pending for ralplan (ordinary/non-crystal lineage).
-	 * This is a best-effort attempt that silently succeeds or fails without throwing.
-	 */
-	async #tryRecordChatExecutionApproval(message: AgentMessage): Promise<void> {
-		try {
-			if (message.role !== "user" || !message.content || message.content.length === 0) return;
-
-			const sessionId = this.sessionManager.getSessionId()?.trim();
-			if (!sessionId) return;
-
-			const cwd = this.sessionManager.getCwd();
-
-			// Check if approval is pending for ralplan
-			const lineage = await executionApprovalLineage(cwd, sessionId, "ralplan");
-			if (lineage !== "ordinary") return;
-
-			// Get the message entry from the session manager
-			const messageEntry = this.sessionManager.state.messages.find(m => m.message === message);
-			if (!messageEntry) return;
-
-			// Record the approval with the user message entry as evidence
-			const transcriptEvidence = await authoritativeConversationSnapshot(cwd, sessionId);
-
-			await recordNonCrystalExecutionApproval({
-				cwd,
-				sessionId,
-				approvalStage: "ralplan",
-				target: "ultragoal",
-				toolCallId: messageEntry.entryId,
-				transcriptPath: transcriptEvidence.transcriptPath,
-				transcriptSha256: transcriptEvidence.transcriptSha256,
-				selectedOptions: [],
-			});
-		} catch (error: unknown) {
-			// Silently ignore any errors during chat approval recording
-			// This is a best-effort feature that should not block prompt execution
-			logger.debug("Chat execution approval recording failed", { error });
-		}
 	}
 
 	async #syncSkillPromptActiveState(

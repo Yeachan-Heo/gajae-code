@@ -196,18 +196,11 @@ function nonEmptyCustomInput(value: string | undefined): string | undefined {
 
 function deepInterviewExecutionTarget(
 	selectedOptions: readonly string[],
-	options?: readonly { label: string; is_approval_option?: boolean }[],
+	options: readonly { label: string; is_approval_option?: boolean }[],
 ): "ultragoal" | undefined {
 	if (selectedOptions.length !== 1) return undefined;
-
-	// First, check structural marker: if the selected option is marked as an approval option
-	if (options) {
-		const selectedLabel = selectedOptions[0];
-		const selectedOption = options.find(opt => opt.label === selectedLabel);
-		if (selectedOption?.is_approval_option) return "ultragoal";
-	}
-
-	// Fall back to text-based matching for compatibility with existing flows
+	// The structural marker identifies the approval choice regardless of label language.
+	if (options.find(option => option.label === selectedOptions[0])?.is_approval_option === true) return "ultragoal";
 	const normalized = selectedOptions[0]
 		?.trim()
 		.replace(/\s*\(Recommended\)\s*$/i, "")
@@ -375,21 +368,6 @@ export function legacyAskReceipt(value: string): {
 			return settled;
 		},
 	};
-}
-
-/**
- * Check if a user message text is an execution approval phrase.
- * The phrase must be exactly (case-insensitive, trimmed): "Approve execution via ultragoal"
- * with optional trailing " (Recommended)".
- */
-export function isChatExecutionApprovalPhrase(text: string): boolean {
-	if (!text || typeof text !== "string") return false;
-	const trimmed = text.trim();
-	const normalized = trimmed
-		.replace(/\s*\(Recommended\)\s*$/i, "")
-		.trim()
-		.toLowerCase();
-	return normalized === "approve execution via ultragoal";
 }
 
 // =============================================================================

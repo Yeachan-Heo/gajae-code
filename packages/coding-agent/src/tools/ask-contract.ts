@@ -203,6 +203,19 @@ function createQuestionItemSchema(deepInterviewSchema: z.ZodType<DeepInterviewMe
 					path: ["question"],
 				});
 			}
+			const approvalOptionCount = value.options.filter(option => option.is_approval_option === true).length;
+			if (approvalOptionCount > 0) {
+				const executionGate =
+					(value.workflowGate?.stage === "ralplan" && value.workflowGate.kind === "approval") ||
+					(value.workflowGate?.stage === "deep-interview" && value.workflowGate.kind === "execution");
+				if (!executionGate || approvalOptionCount > 1 || value.multi === true)
+					context.addIssue({
+						code: "custom",
+						message:
+							"is_approval_option marks exactly one option of a single-select ralplan approval or deep-interview execution gate",
+						path: ["options"],
+					});
+			}
 			const labels = new Set(value.options.map(option => option.label));
 			const contract = intentContract(value.deepInterview);
 			const review = intentReview(value.deepInterview);
