@@ -13,6 +13,7 @@ import { AgentRegistry } from "../src/registry/agent-registry";
 import { MCPManager } from "../src/runtime-mcp/manager";
 import {
 	ACTIVITY_CONTROL_LIMITS,
+	ActivityControlError,
 	ActivityControls,
 	isActivityControlOperation,
 	isActivityControlQueryOperation,
@@ -1052,7 +1053,7 @@ describe("real MCP lifecycle adapter", () => {
 		}
 	}, 30_000);
 
-	test("an MCP control on a session another process holds keeps the held refusal, so it answers live_session", async () => {
+	test("an MCP server control on a session another process holds keeps the held refusal; other controls do not", async () => {
 		const f = await mcpFixture();
 		const refusal = new SessionHeldError("held-session-3", { surface: "terminal", pid: 4444 });
 		const admission = spyOn(f.result.session, "withMcpControlAdmission").mockRejectedValue(refusal);
@@ -1062,6 +1063,17 @@ describe("real MCP lifecycle adapter", () => {
 			await expect(f.controls.operateMcp({ ref: row.ref }, "suspend")).rejects.toBe(refusal);
 			await expect(f.controls.control("mcp.reconnect", { ref: row.ref })).rejects.toBe(refusal);
 			expect([f.deletes(), f.controls.getMcpSnapshot().servers[0]?.state]).toEqual([deletes, "connected"]);
+			// Only the MCP server controls declare `live_session`: another control keeps its own codes.
+			const acknowledge = spyOn(f.controls, "acknowledge").mockImplementation(() => {
+				throw refusal;
+			});
+			try {
+				const other = f.controls.control("activity.acknowledge", {});
+				await expect(other).rejects.toBeInstanceOf(ActivityControlError);
+				await expect(other).rejects.toMatchObject({ code: "backend_failure" });
+			} finally {
+				acknowledge.mockRestore();
+			}
 		} finally {
 			admission.mockRestore();
 		}
