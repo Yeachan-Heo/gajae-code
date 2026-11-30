@@ -32665,6 +32665,9 @@ export class AgentSession {
 		const identityGeneration = manager.getSessionIdentityGeneration();
 		const generation = this.#sessionTransitionGeneration;
 		const cwd = manager.getCwd();
+		// A user `!` command in a confined session runs in the bash tool's sandbox;
+		// the executor refuses it where no sandbox exists.
+		const sandboxRoot = manager.isFilesystemConfined() ? cwd : undefined;
 		const publishArtifact = manager.captureArtifactPublication();
 		const excludeFromContext = options?.excludeFromContext === true;
 		this.#markRetryReplayUnsafe();
@@ -32720,6 +32723,7 @@ export class AgentSession {
 				signal,
 				sessionKey: sessionId,
 				cwd,
+				sandboxRoot,
 				timeout: clampTimeout("bash") * 1000,
 				env: buildGjcRuntimeSessionEnv({
 					sessionFile: null,
@@ -32836,6 +32840,9 @@ export class AgentSession {
 		onChunk?: (chunk: string) => void,
 		options?: { excludeFromContext?: boolean; onPersisted?: () => void; signal?: AbortSignal },
 	): Promise<PythonResult> {
+		if (this.sessionManager.isFilesystemConfined()) {
+			throw new Error("Python is unavailable in a confined session because its kernel is not sandboxed.");
+		}
 		const manager = this.sessionManager;
 		const sessionId = this.sessionId;
 		const managerId = manager.getSessionId();
