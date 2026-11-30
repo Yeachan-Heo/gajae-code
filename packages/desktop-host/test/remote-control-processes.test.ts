@@ -85,7 +85,18 @@ type Fixture = {
 	discovery: { url: string; token: string };
 	/** The app's conversations, with the SDK session id and transcript of each. */
 	conversations: Array<{ id: string; sessionId: string; file: string }>;
+	/**
+	 * Stops the broker and starts another for the same agent directory (a restart, or a broker
+	 * that predates owner-routed close taking over); the session index carries over.
+	 */
+	replaceBroker(options?: { withoutOwnerClose?: boolean }): Promise<void>;
 };
+
+/** A fixture broker for `agentDir`, or one that predates owner-routed close (the broker's test seam). */
+function startBroker(agentDir: string, env: Record<string, string>, withoutOwnerClose?: boolean) {
+	const brokerEnv = withoutOwnerClose ? { ...env, GJC_SDK_TEST_BROKER_WITHOUT_OWNER_CLOSE: "1" } : env;
+	return withFixtureBrokerEnvironment(() => startFixtureBrokerWithLeaseForTest({ agentDir, env: brokerEnv }));
+}
 
 /**
  * An owned root, a fixture broker for its agent directory, and an app catalog with `count` managed
@@ -101,11 +112,7 @@ async function startFixture(count: number, options: { brokerWithoutOwnerClose?: 
 	await fs.mkdir(agentDir, { recursive: true, mode: 0o700 });
 	await fs.mkdir(workspace, { recursive: true });
 	await Bun.write(path.join(agentDir, "config.yml"), "session:\n  ownership:\n    mode: enforce\n");
-	// A broker that predates owner-routed close is stood in for by the broker's test seam.
-	const brokerEnv = options.brokerWithoutOwnerClose ? { ...env, GJC_SDK_TEST_BROKER_WITHOUT_OWNER_CLOSE: "1" } : env;
-	const started = await withFixtureBrokerEnvironment(() =>
-		startFixtureBrokerWithLeaseForTest({ agentDir, env: brokerEnv }),
-	);
+	const started = await startBroker(agentDir, env, options.brokerWithoutOwnerClose);
 	const cleanup = createFixtureRootCleanup(root, agentDir, started.lease);
 	cleanupRoots.push(cleanup);
 	registerFixtureRuntime(cleanup, {
@@ -117,7 +124,21 @@ async function startFixture(count: number, options: { brokerWithoutOwnerClose?: 
 		},
 	});
 	const conversations = await createConversations(root, agentDir, workspace, count);
-	return { root, env, agentDir, workspace, discovery: started.discovery, conversations };
+	const fixture: Fixture = {
+		root,
+		env,
+		agentDir,
+		workspace,
+		discovery: started.discovery,
+		conversations,
+		replaceBroker: async replacement => {
+			await cleanup.lease.close();
+			const next = await startBroker(agentDir, env, replacement?.withoutOwnerClose);
+			cleanup.lease = next.lease;
+			fixture.discovery = next.discovery;
+		},
+	};
+	return fixture;
 }
 
 /** The app's catalog in `root` (its agent directory `root/agent`), made by a Host in this process. */
@@ -449,6 +470,8 @@ test.if(supported)(
 		);
 		await app.kill();
 		await waitFor(async () => (await owners(f)).length === 0, "the claim to be free");
+		// The endpoint row the dead Host left behind is no longer offered as live.
+		await waitFor(async () => (await liveRows(f, c!.sessionId)).length === 0, "the stale endpoint row to clear");
 		const resumed = await broker(f, "session.resume", {
 			sessionId: c!.sessionId,
 			cwd: f.workspace,
@@ -504,6 +527,69 @@ test.if(supported)(
 		// The Host is up and still holds the conversation.
 		expect(() => process.kill(app.pid, 0)).not.toThrow();
 		expect(heldBy(await owners(f))).toEqual({ [c!.sessionId]: `app:${app.pid}` });
+	},
+	180_000,
+);
+
+test.if(supported)(
+	"a broker that predates owner-routed close, taking over after the app published, refuses a remote close and never signals the app",
+	async () => {
+		const f = await startFixture(2);
+		const [c, d] = f.conversations;
+		const app = await startAppHost(f, [d!.id, c!.id]);
+		for (const conversation of [c!, d!])
+			await waitFor(
+				async () => (await liveRows(f, conversation.sessionId)).some(row => row.pid === app.pid),
+				"the app's endpoint registrations",
+			);
+		// The app published to a broker that supports owner-routed close; an older one replaces it
+		// and reads the same session index.
+		await f.replaceBroker({ withoutOwnerClose: true });
+		const closed = await broker(f, "session.close", { sessionId: c!.sessionId }).then(
+			result => ({ result }),
+			(error: { code?: string }) => ({ refused: error.code }),
+		);
+		expect(closed).toEqual({ refused: "close_refused" });
+		// The Host was not signalled: it is running, and both conversations stay held by it.
+		await Bun.sleep(500);
+		expect(() => process.kill(app.pid, 0)).not.toThrow();
+		expect(heldBy(await owners(f))).toEqual({
+			[c!.sessionId]: `app:${app.pid}`,
+			[d!.sessionId]: `app:${app.pid}`,
+		});
+		const shown = await app.snapshot();
+		for (const conversation of [c!, d!])
+			expect(shown.find(session => session.id === conversation.id)?.connection?.state).toBe("connected");
+	},
+	180_000,
+);
+
+test.if(supported)(
+	"after a broker restart, a remote resume reaches the app's endpoint or answers cleanly, and never launches a second writer",
+	async () => {
+		const f = await startFixture(1);
+		const [c] = f.conversations;
+		const app = await startAppHost(f, [c!.id]);
+		await waitFor(
+			async () => (await liveRows(f, c!.sessionId)).some(row => row.pid === app.pid),
+			"the app's endpoint registration",
+		);
+		await f.replaceBroker();
+		const resumed = await broker(f, "session.resume", {
+			sessionId: c!.sessionId,
+			cwd: f.workspace,
+			sessionPath: c!.file,
+			target: { path: f.workspace },
+		}).then(
+			result => ({ result }),
+			(error: { code?: string }) => ({ refused: error.code }),
+		);
+		if ("result" in resumed) expect(resumed.result).toMatchObject({ reused: true, pid: app.pid });
+		else expect(resumed).toEqual({ refused: "live_session" });
+		// One writer: the app still holds the conversation, and no row names another process.
+		expect(heldBy(await owners(f))).toEqual({ [c!.sessionId]: `app:${app.pid}` });
+		expect((await liveRows(f, c!.sessionId)).every(row => row.pid === app.pid)).toBe(true);
+		expect(() => process.kill(app.pid, 0)).not.toThrow();
 	},
 	180_000,
 );
