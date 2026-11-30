@@ -2,7 +2,9 @@ import { afterEach, expect, test } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { isTranscriptBusy } from "../src/sdk";
 import { createEmbeddedAgentSession, forkEmbeddedSession } from "../src/sdk/embedding";
+import { ManagedCommittedMutationError } from "../src/session/internal/managed-session-storage";
 import { SessionManager } from "../src/session/session-manager";
 import { probeSessionOwners, type SessionOwnerProbe } from "../src/session/session-ownership";
 
@@ -90,4 +92,15 @@ test("a fork is claimed under the embedding's surface; its source is read in pla
 		holder: expect.objectContaining({ surface: "app" }),
 	});
 	expect(await probe(sessionId)).toEqual({ state: "free" });
+});
+
+test("isTranscriptBusy finds a busy refusal however an embedding sees it wrapped, but never under an uncertain write", () => {
+	const busy = new Error("transcript_busy");
+	expect(isTranscriptBusy(busy)).toBe(true);
+	expect(isTranscriptBusy(new Error("Prompt failed", { cause: new Error("append failed", { cause: busy }) }))).toBe(
+		true,
+	);
+	// A write that may have landed is not a refusal to retry, whatever it wraps.
+	expect(isTranscriptBusy(new ManagedCommittedMutationError("append", busy))).toBe(false);
+	expect(isTranscriptBusy(new Error("managed_append_identity_mismatch"))).toBe(false);
 });

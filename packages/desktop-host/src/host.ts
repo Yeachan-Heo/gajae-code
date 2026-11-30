@@ -545,16 +545,12 @@ const TRANSCRIPT_BUSY =
 	"Another gjc process was writing this conversation's transcript, so the app's change was not saved. Try again.";
 /**
  * A write the SDK refused before writing anything, without stopping the copy: the transcript was
- * busy, or the SDK could not check safely who holds the conversation. The error and its causes are
- * read, as the SDK may wrap it. The words to show, or `undefined` for any other error.
+ * busy, or the SDK could not check safely who holds the conversation. The words to show, or
+ * `undefined` for any other error.
  */
 function passingRefusalText(error: unknown): string | undefined {
-	for (let cause = error, depth = 0; cause !== undefined && depth < 8; depth++) {
-		if (cause instanceof SessionOwnershipError) return cause.operatorMessage;
-		if (isTranscriptBusy(cause)) return TRANSCRIPT_BUSY;
-		cause = cause instanceof Error ? cause.cause : undefined;
-	}
-	return undefined;
+	if (error instanceof SessionOwnershipError) return error.operatorMessage;
+	return isTranscriptBusy(error) ? TRANSCRIPT_BUSY : undefined;
 }
 /** The SDK refused to delete a transcript another process holds; nothing was removed. */
 function heldDeleteText(holder: SessionOwnerHolder | undefined): string {

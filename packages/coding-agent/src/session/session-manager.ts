@@ -1991,9 +1991,15 @@ function isPreWriteIdentityRefusal(error: unknown): boolean {
 /**
  * The native write gave up waiting for another writer's hold on the transcript, before writing
  * anything. A retryable refusal: it neither latches a persistence failure nor stops the writer.
+ * The error's causes are read too, since a caller may see it wrapped; a write whose outcome is
+ * uncertain is never a busy refusal, whatever it wraps.
  */
 export function isTranscriptBusy(error: unknown): boolean {
-	return error instanceof Error && error.message === "transcript_busy";
+	for (let cause = error, depth = 0; cause instanceof Error && depth < 8; cause = cause.cause, depth++) {
+		if (cause instanceof ManagedCommittedMutationError) return false;
+		if (cause.message === "transcript_busy") return true;
+	}
+	return false;
 }
 
 /**

@@ -519,9 +519,9 @@ refused (`managed_append_identity_mismatch`), and that writer reopens to continu
 changed after it wrote (`ManagedCommittedMutationError`) may or may not have landed; reopen the
 transcript, and never send that write again on your own. Two refusals stop nothing and wrote
 nothing, so the same session can simply try again: `isTranscriptBusy(error)` (another writer
-held the transcript lock past the wait; Linux only) and `SessionOwnershipError` (the owners
-directory failed a safety check; show its `operatorMessage`). Both may arrive as an error's
-`cause`.
+held the transcript lock past the wait; Linux only; it also finds the refusal as a wrapped
+error's `cause`, and never under an uncertain write) and `SessionOwnershipError` (the owners
+directory failed a safety check; show its `operatorMessage`).
 
 `initializeUI(options)` binds the host UI through SDK-owned extension initialization;
 embedders do not import terminal runtime initialization or completion providers.
