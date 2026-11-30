@@ -14,6 +14,7 @@ import { usePostmortemSignalExitAuthority } from "../lsp/client";
 import { type InitializeExtensionsOptions, initializeExtensions } from "../modes/runtime-init";
 import { AgentRegistry } from "../registry/agent-registry";
 import { ManagedCommittedMutationError } from "../session/internal/managed-session-storage";
+import { type PrimaryControlSurface, setPrimaryControlSurface } from "../session/primary-control-surface";
 import {
 	buildSessionContext,
 	type FileEntry,
@@ -158,6 +159,12 @@ export interface EmbeddedAgentSessionOptions
 	createSession?: (options: CreateAgentSessionOptions) => Promise<CreateAgentSessionResult>;
 	/** Control-only sessions own no transcript, extensions, MCP connections or project discovery. */
 	controlOnly?: boolean;
+	/**
+	 * Which surface controls the session first, as its SDK endpoint reports it to remote clients.
+	 * `"cli"`: the embedding's own UI does (it answers permissions and owns the session's lifetime),
+	 * so a remote client such as ACP attaches beside it and its close only detaches. Default `"sdk"`.
+	 */
+	primaryControlSurface?: PrimaryControlSurface;
 }
 
 export interface EmbeddedAgentSessionResult extends CreateAgentSessionResult {
@@ -192,7 +199,13 @@ export function validateEmbeddedConfigPatch(patch: Record<string, unknown>): Arr
 export async function createEmbeddedAgentSession(
 	options: EmbeddedAgentSessionOptions,
 ): Promise<EmbeddedAgentSessionResult> {
-	const { storage, createSession = createAgentSession, controlOnly = false, ...sessionOptions } = options;
+	const {
+		storage,
+		createSession = createAgentSession,
+		controlOnly = false,
+		primaryControlSurface,
+		...sessionOptions
+	} = options;
 	const destination =
 		"persist" in storage
 			? undefined
@@ -263,7 +276,7 @@ export async function createEmbeddedAgentSession(
 				}
 			}
 		}
-		result = await createSession({
+		const factoryOptions: CreateAgentSessionOptions = {
 			...sessionOptions,
 			...(controlOnly
 				? {
@@ -288,7 +301,10 @@ export async function createEmbeddedAgentSession(
 			...(registry ? { modelRegistry: registry } : {}),
 			agentRegistry: new AgentRegistry(),
 			sessionManager: manager,
-		});
+		};
+		// The factory reads the surface from the options object it is given.
+		if (primaryControlSurface) setPrimaryControlSurface(factoryOptions, primaryControlSurface);
+		result = await createSession(factoryOptions);
 		const created = result;
 		let revisionIdentity = manager.getSessionIdentityGeneration();
 		const ownsRevisionIdentity = () =>

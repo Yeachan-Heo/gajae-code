@@ -5,6 +5,7 @@ import * as path from "node:path";
 import { findSessionOwnershipError, isTranscriptBusy, SessionOwnershipError } from "../src/sdk";
 import { createEmbeddedAgentSession, forkEmbeddedSession } from "../src/sdk/embedding";
 import { ManagedCommittedMutationError } from "../src/session/internal/managed-session-storage";
+import { primaryControlSurfaceFor } from "../src/session/primary-control-surface";
 import { SessionManager } from "../src/session/session-manager";
 import { probeSessionOwners, type SessionOwnerProbe } from "../src/session/session-ownership";
 
@@ -65,6 +66,27 @@ test("an embedding opens a session claimed under the surface it names, and lets 
 		{ state: "held", self: true, holder: expect.objectContaining({ surface: "app", pid: process.pid }) },
 	]);
 	expect(await probe(sessionId)).toEqual({ state: "free" });
+});
+
+test("an embedding's primary control surface reaches the factory that builds the session's endpoint", async () => {
+	const { agentDir, cwd, file } = await transcript();
+	const surfaces: string[] = [];
+	const capture = async (options: object): Promise<never> => {
+		surfaces.push(primaryControlSurfaceFor(options));
+		throw stop;
+	};
+	for (const primaryControlSurface of ["cli", undefined] as const)
+		await expect(
+			createEmbeddedAgentSession({
+				cwd,
+				agentDir,
+				storage: { managed: true, file },
+				...(primaryControlSurface ? { primaryControlSurface } : {}),
+				createSession: capture,
+			}),
+		).rejects.toBe(stop);
+	// The embedding's own UI controls it first; an embedding that says nothing stays SDK-owned.
+	expect(surfaces).toEqual(["cli", "sdk"]);
 });
 
 test("without an owner, an embedding claims as an application using the SDK", async () => {
