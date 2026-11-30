@@ -16,3 +16,4 @@
 - A confined shell command no longer creates or loads the shell snapshot outside the sandbox.
 - The TUI `!` shortcut and SDK operator controls run in the confined shell sandbox, and `$` is refused, in a confined session.
 - Cursor deletes in a confined session are checked against the live root after `move_session` and go through the pinned walk.
+- A confined task child no longer migrates or rewrites an unconfined legacy transcript it refuses to adopt.

@@ -4516,6 +4516,8 @@ function inspectResumeSessionFile(
 export const TRANSCRIPT_CAPTURE_CHUNK_BYTES = 64 * 1024;
 const TRANSCRIPT_LINE_TERMINATOR = Buffer.from("\n", "utf8");
 
+const UNCONFINED_TRANSCRIPT_ERROR = "Cannot open an unconfined transcript as a confined session.";
+
 interface BoundedTranscriptInspection {
 	identity: ResumeSessionIdentity;
 	cwd: string | undefined;
@@ -4530,7 +4532,9 @@ function inspectTranscriptHeaderBounded(
 	storage: SessionStorage,
 	maxBytes: number,
 	options: { readonly growing?: boolean } = {},
-): { ok: true; inspection: { cwd: string | undefined; sessionId: string } } | { ok: false; error: ResumeTailError } {
+):
+	| { ok: true; inspection: { cwd: string | undefined; sessionId: string; confined: boolean } }
+	| { ok: false; error: ResumeTailError } {
 	const stable = (left: SessionStorageStat, right: SessionStorageStat) =>
 		options.growing === true || sameResumeStat(left, right);
 	const canonicalPath = resolveEquivalentPath(path.resolve(filePath));
@@ -4559,7 +4563,11 @@ function inspectTranscriptHeaderBounded(
 		if (!stable(before, after)) return { ok: false, error: { kind: "error", reason: "unstable" } };
 		return {
 			ok: true,
-			inspection: { cwd: typeof header.cwd === "string" ? header.cwd : undefined, sessionId: header.id },
+			inspection: {
+				cwd: typeof header.cwd === "string" ? header.cwd : undefined,
+				sessionId: header.id,
+				confined: isConfinedScope(header),
+			},
 		};
 	} catch {
 		return { ok: false, error: { kind: "error", reason: "malformed" } };
@@ -23789,6 +23797,15 @@ export class SessionManager {
 		confinement: SessionOpenConfinement = "none",
 	): Promise<SessionManager> {
 		const owner = resolveSessionOwnership(ownership);
+		// A confined open of an existing unconfined transcript is refused from its header
+		// line alone, before admission, migration, hydration, or a breadcrumb write can
+		// touch it.
+		if (confinement !== "none") {
+			const header = inspectTranscriptHeaderBounded(filePath, storage, BOUNDED_RESUME_TRANSCRIPT_MAX_BYTES, {
+				growing: true,
+			});
+			if (header.ok && !header.inspection.confined) throw new Error(UNCONFINED_TRANSCRIPT_ERROR);
+		}
 		const admission = await SessionManager.#admitExistingTranscript(owner, filePath, storage);
 		let manager: SessionManager;
 		try {
@@ -23805,9 +23822,10 @@ export class SessionManager {
 			// The manager took its own share of the claim; this one only covered the open.
 			admission?.release();
 		}
+		// Backstop for a header the bounded read above could not decode.
 		if (confinement === "create" && !manager.isFilesystemConfined()) {
 			await manager.close();
-			throw new Error("Cannot open an unconfined transcript as a confined session.");
+			throw new Error(UNCONFINED_TRANSCRIPT_ERROR);
 		}
 		return manager;
 	}
