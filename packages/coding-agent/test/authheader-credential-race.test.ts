@@ -760,9 +760,52 @@ describe("getRequestHeaders materializes detached request auth headers", () => {
 		expect(model.headers).toBe(sharedHeaders);
 	});
 
+	it("dispatches a caller-owned Authorization model as the original instance", async () => {
+		const dir = tempDirs.tempDirSync("@authheader-explicit-session-").path();
+		const authStorage = await AuthStorage.create(path.join(dir, "auth.db"));
+		authStorages.push(authStorage);
+		const registry = await createHeaderRegistry(dir, authStorage);
+		modelRegistries.push(registry);
+		// A stateful handle whose stream depends on its own identity and prototype, like MockModel.
+		class IdentityModel {}
+		const sessionModel = Object.assign(Object.create(IdentityModel.prototype), {
+			...headerModel(registry, "explicit"),
+			api: API,
+		}) as Model<Api>;
+		const dispatches = registerFakeProvider(() => "ok");
+		const { session } = await createAgentSession({
+			cwd: dir,
+			agentDir: dir,
+			authStorage,
+			modelRegistry: registry,
+			sessionManager: SessionManager.create(dir, dir),
+			model: sessionModel,
+			settings: Settings.isolated({ "compaction.enabled": false, "retry.enabled": false }),
+			disableExtensionDiscovery: true,
+			skills: [],
+			contextFiles: [],
+			promptTemplates: [],
+			slashCommands: [],
+			enableMCP: false,
+			enableLsp: false,
+		});
+		sessions.push(session);
+
+		await session.prompt("hello");
+		await session.waitForIdle();
+
+		expect(registry.rendersAuthHeader(sessionModel)).toBe(false);
+		expect(dispatches).toHaveLength(1);
+		expect(dispatches[0]!.model).toBe(sessionModel);
+		expect(dispatches[0]!.model).toBeInstanceOf(IdentityModel);
+		expect(authorizationOf(dispatches[0]!.model.headers)).toBe("Bearer literal-explicit");
+	});
+
 	it("reports only generated-header models as needing a request-local detach", async () => {
 		const registry = await headerRegistry();
 		expect(registry.rendersAuthHeader(headerModel(registry, "generated"))).toBe(true);
+		// authHeader is enabled for this provider, but the explicit model owns its Authorization.
+		expect(registry.rendersAuthHeader(headerModel(registry, "explicit"))).toBe(false);
 
 		// A provider without `authHeader: true` never gets a generated Authorization, so the
 		// session dispatches its model object as-is and keeps the handle's identity intact.

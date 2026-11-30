@@ -7847,19 +7847,19 @@ export class ModelRegistry {
 	/**
 	 * Whether the registry renders a generated `Authorization` into `model`.
 	 *
-	 * Only such models need a request-local copy before dispatch (see
-	 * {@link getRequestHeaders}); every other model is sent as-is, so provider
-	 * handles whose identity or prototype carries state (for example a MockModel)
-	 * reach their stream function unchanged.
+	 * True when the model already carries a registry-generated `Authorization`, or
+	 * when its provider enables `authHeader` and the model has no `Authorization`
+	 * of its own. A caller-owned `Authorization` is preserved by
+	 * {@link getRequestHeaders}, so such a model is never rewritten.
+	 *
+	 * Only such models need a request-local copy before dispatch; every other model
+	 * is sent as-is, so provider handles whose identity or prototype carries state
+	 * (for example a MockModel) reach their stream function unchanged.
 	 */
 	rendersAuthHeader(model: Model<Api>): boolean {
-		return (
-			this.#authHeaderSetting(model.provider) === true ||
-			this.#generatedAuthHeaders.has(model) ||
-			typeof (model.headers as { [GENERATED_AUTH_HEADER]?: string } | undefined)?.[GENERATED_AUTH_HEADER] ===
-				"string" ||
-			this.#generatedAuthHeaderProviders.has(model.provider)
-		);
+		const headers = (model.headers ?? {}) as Record<string, string> & { [GENERATED_AUTH_HEADER]?: string };
+		if (this.#generatedAuthHeaders.has(model) || typeof headers[GENERATED_AUTH_HEADER] === "string") return true;
+		return this.#authHeaderSetting(model.provider) === true && headerValue(headers, "Authorization") === undefined;
 	}
 
 	/**
