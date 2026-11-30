@@ -4,16 +4,22 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { AsyncJobManager } from "../src/async";
 import { BashTool } from "../src/tools/bash";
-import { confineSandboxProfile, sandboxedShellCommand } from "../src/tools/confine-sandbox";
+import {
+	confinedShellContainer,
+	confinedShellEnv,
+	confineSandboxProfile,
+	sandboxedShellCommand,
+} from "../src/tools/confine-sandbox";
 import { createSteerHarness, ptyTurnContext } from "./helpers/steer-fold-harness";
 
 describe("--confine shell sandbox", () => {
 	it("quotes a root containing spaces in the sandbox profile", () => {
-		expect(confineSandboxProfile(path.join(os.tmpdir(), "My Project"))).toContain("My Project");
+		const root = path.join(os.tmpdir(), "My Project");
+		expect(confineSandboxProfile(root, confinedShellContainer(root))).toContain("My Project");
 	});
 	it("accepts a Korean directory name in the sandbox profile", () => {
 		const root = path.join(os.tmpdir(), "프로젝트");
-		expect(confineSandboxProfile(root)).toContain("프로젝트");
+		expect(confineSandboxProfile(root, confinedShellContainer(root))).toContain("프로젝트");
 	});
 	it("denies a parent path, a dotdot path, and a symlink from inside the sandboxed process", async () => {
 		if (process.platform !== "darwin") return;
@@ -110,14 +116,18 @@ describe("--confine shell sandbox", () => {
 			await fs.rm(root, { recursive: true, force: true });
 		}
 	});
-	it("runs git with the user's git config while other home files stay denied", async () => {
+	it("runs git in an empty container home, without the host git config", async () => {
 		if (process.platform !== "darwin") return;
 		const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "confine-git-")));
-		const outside = path.join(os.homedir(), `.gjc-confine-git-secret-${process.pid}`);
-		await fs.writeFile(outside, "hidden");
 		try {
+			const hostGitConfig = path.join(os.homedir(), ".gitconfig");
 			const command = sandboxedShellCommand(
-				`git init -q . && git status --short && echo git-ok; cat ${JSON.stringify(outside)}`,
+				[
+					"git init -q . && echo a > f && git add f",
+					"git -c user.name=t -c user.email=t@example.com commit -qm m && echo git-ok",
+					"git config --global --list >/dev/null 2>&1 || echo no-global-config",
+					`cat ${JSON.stringify(hostGitConfig)} >/dev/null 2>&1 || echo host-config-denied`,
+				].join("; "),
 				root,
 			);
 			const proc = Bun.spawn(["/bin/sh", "-c", command], { cwd: root, stdout: "pipe", stderr: "pipe" });
@@ -127,13 +137,114 @@ describe("--confine shell sandbox", () => {
 				proc.exited,
 			]);
 			expect(stdout).toContain("git-ok");
-			expect(stdout).not.toContain("hidden");
-			expect(stderr).toContain("Operation not permitted");
+			expect(stdout).toContain("no-global-config");
+			expect(stdout).toContain("host-config-denied");
 			expect(stderr).not.toContain("xcrun_db");
 		} finally {
-			await fs.rm(outside, { force: true });
 			await fs.rm(root, { recursive: true, force: true });
 		}
+	});
+	it("starts from a cleared environment with a private home and temp directory that persist across commands", async () => {
+		if (process.platform !== "darwin") return;
+		const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "confine-env-")));
+		const secretName = `GJC_CONFINE_TEST_SECRET_${process.pid}`;
+		process.env[secretName] = "host-credential";
+		try {
+			const run = async (script: string) => {
+				const proc = Bun.spawn(["/bin/sh", "-c", sandboxedShellCommand(script, root, { GJC_CMD: "visible" })], {
+					cwd: root,
+					stdout: "pipe",
+					stderr: "pipe",
+				});
+				const [stdout] = await Promise.all([new Response(proc.stdout).text(), proc.exited]);
+				return stdout;
+			};
+			const first = await run(
+				`echo "[$${secretName}][$GJC_CMD][$HOME][$TMPDIR]"; echo kept > "$HOME/state"; echo t > "$TMPDIR/t" && echo tmp-ok`,
+			);
+			const second = await run('cat "$HOME/state"');
+			const container = confinedShellContainer(root);
+			expect(first).toContain(`[][visible][${container.home}][${container.tmp}/]`);
+			expect(first).toContain("tmp-ok");
+			expect(second).toBe("kept\n");
+			expect(container.home.startsWith(root)).toBe(false);
+		} finally {
+			delete process.env[secretName];
+			await fs.rm(root, { recursive: true, force: true });
+		}
+	});
+	it("keeps the host user's files, shared temp, and host services out of reach", async () => {
+		if (process.platform !== "darwin") return;
+		const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "confine-host-")));
+		try {
+			const script = [
+				`ls ${JSON.stringify(os.homedir())} >/dev/null 2>&1 || echo home-denied`,
+				"ls /tmp/ >/dev/null 2>&1 || echo shared-tmp-denied",
+				"ls /Library/Keychains >/dev/null 2>&1 || echo keychains-denied",
+				"ls /opt/homebrew/var >/dev/null 2>&1 || echo brew-var-denied",
+				`[ -z "$(launchctl list 2>/dev/null)" ] && echo launchd-denied`,
+				`[ -z "$(/bin/ps -Eww -o command= -p ${process.pid} 2>/dev/null)" ] && echo host-process-denied`,
+			].join("; ");
+			const proc = Bun.spawn(["/bin/sh", "-c", sandboxedShellCommand(script, root)], {
+				cwd: root,
+				stdout: "pipe",
+				stderr: "pipe",
+			});
+			const [stdout] = await Promise.all([new Response(proc.stdout).text(), proc.exited]);
+			for (const marker of [
+				"home-denied",
+				"shared-tmp-denied",
+				"keychains-denied",
+				"brew-var-denied",
+				"launchd-denied",
+				"host-process-denied",
+			]) {
+				expect(stdout).toContain(marker);
+			}
+		} finally {
+			await fs.rm(root, { recursive: true, force: true });
+		}
+	});
+	it("runs a bash tool command of a confined session inside the container", async () => {
+		if (process.platform !== "darwin") return;
+		const parent = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "confine-tool-")));
+		const root = path.join(parent, "repo");
+		await fs.mkdir(root);
+		await fs.writeFile(path.join(parent, "secret.txt"), "hidden");
+		const secretName = `GJC_CONFINE_TOOL_SECRET_${process.pid}`;
+		process.env[secretName] = "host-credential";
+		const harness = createSteerHarness(root);
+		try {
+			const tool = new BashTool({ ...harness.session, filesystemRoot: root });
+			const result = await tool.execute("confined-run", {
+				command: `echo "[$${secretName}]"; echo "$HOME"; cat ../secret.txt; echo done`,
+				timeout: 30,
+			});
+			const text = result.content.map(part => (part.type === "text" ? part.text : "")).join("");
+			expect(text).toContain("[]");
+			expect(text).toContain(confinedShellContainer(root).home);
+			expect(text).not.toContain("hidden");
+			expect(text).toContain("Operation not permitted");
+			expect(text).toContain("done");
+		} finally {
+			delete process.env[secretName];
+			await harness.manager.dispose();
+			AsyncJobManager.resetForTests();
+			await fs.rm(parent, { recursive: true, force: true });
+		}
+	});
+	it("keeps PATH entries the sandbox can read and drops host home toolchains", () => {
+		const root = path.join(os.tmpdir(), "confine-path");
+		const env = confinedShellEnv(
+			root,
+			{ home: "/c/home", tmp: "/c/tmp" },
+			{},
+			{ PATH: `/Users/u/.bun/bin:/opt/homebrew/bin:${root}/bin:/usr/bin`, AWS_SECRET_ACCESS_KEY: "x", LANG: "C" },
+		);
+		expect(env.PATH).toBe(`/opt/homebrew/bin:${path.resolve(root)}/bin:/usr/bin`);
+		expect(env.AWS_SECRET_ACCESS_KEY).toBeUndefined();
+		expect(env.LANG).toBe("C");
+		expect(env.GIT_CONFIG_NOSYSTEM).toBe("1");
 	});
 	it("refuses an interactive PTY command before any shell or startup file runs", async () => {
 		const parent = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "confine-pty-")));

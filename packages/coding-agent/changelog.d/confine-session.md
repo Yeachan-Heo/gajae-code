@@ -1,6 +1,6 @@
 ### Added
 
-- Added `--confine`, which keeps a session inside its cwd and descendants and out of ordinary `--continue`/`--resume`. On macOS the shell process itself is sandboxed to that directory. Confined transcripts are written as session version 6, so older binaries refuse them instead of resuming them unconfined. `eval`, `python`, and interactive `pty` bash are unavailable in a confined session.
+- Added `--confine`, which keeps a session inside its cwd and descendants and out of ordinary `--continue`/`--resume`. On macOS the shell runs like a fresh container that shares only that directory: a cleared environment, a private home and temp directory, no host git configuration, and no access to host user files, the keychain, or launchd. Confined transcripts are written as session version 6, so older binaries refuse them instead of resuming them unconfined. `eval`, `python`, and interactive `pty` bash are unavailable in a confined session.
 
 ### Fixed
 
@@ -14,6 +14,7 @@
 - A rejected opposite-scope `--resume <path>` no longer rewrites the transcript before it is refused.
 - Autorouted task children of a confined session start instead of failing on the confinement guard.
 - A confined shell command no longer creates or loads the shell snapshot outside the sandbox.
+- A confined shell no longer reads the host `~/.gitconfig` or `~/.config/git`, or inherits the gjc process environment.
 - The TUI `!` shortcut and SDK operator controls run in the confined shell sandbox, and `$` is refused, in a confined session.
 - Cursor deletes in a confined session are checked against the live root after `move_session` and go through the pinned walk.
 - A confined task child no longer migrates or rewrites an unconfined legacy transcript it refuses to adopt.
