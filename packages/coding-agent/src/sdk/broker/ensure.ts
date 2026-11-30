@@ -1348,6 +1348,20 @@ function registerBrokerOwner(
 	owners.set(agentDir, owner);
 	return owner;
 }
+/** The environment a broker this process launches starts from, when the caller passes none. */
+let defaultBrokerLaunchEnvironment: NodeJS.ProcessEnv | undefined;
+
+/**
+ * Sets the environment a broker this process launches starts from, for a process whose own
+ * `process.env` is not the user's: an application that sanitizes its environment for itself. The
+ * broker outlives that process and launches hosts for other sessions, which must see the user's
+ * environment (provider keys, PATH) as a terminal-launched broker's hosts do. The usual broker
+ * scrubbing (session identity, `BUN_OPTIONS`) still applies.
+ */
+export function setBrokerLaunchEnvironment(environment: NodeJS.ProcessEnv | undefined): void {
+	defaultBrokerLaunchEnvironment = environment === undefined ? undefined : { ...environment };
+}
+
 /**
  * Whether the broker for `agentDir` (started on demand) closes a session whose owner closes it in
  * place only through that session's endpoint, never by signalling the owner's process. An owner
@@ -1358,7 +1372,7 @@ export async function brokerSupportsOwnerSessionClose(agentDir: string): Promise
 }
 
 function brokerSpawnEnvironment(command: SdkInternalSpawnCommand, override?: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
-	const environment = { ...(override ?? command.env) };
+	const environment = { ...(override ?? defaultBrokerLaunchEnvironment ?? command.env) };
 	delete environment.BUN_OPTIONS;
 	// Master capability and owner-session markers are matched by the normalized
 	// identity-name set below, including differently-cased Windows environment keys.
