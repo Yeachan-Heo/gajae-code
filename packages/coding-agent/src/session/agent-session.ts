@@ -5354,29 +5354,37 @@ export class AgentSession {
 		}
 		// First fallible step, before any side effect: a throw here leaves no transition half begun.
 		const claimTransition = sessionClaimSetOf(this.sessionManager).transition();
-		if (["new-session", "switch-session", "clear-context", "fork", "branch", "navigate-tree"].includes(kind)) {
-			for (const controller of this.#configurationReloadControllers) controller.abort();
+		try {
+			if (["new-session", "switch-session", "clear-context", "fork", "branch", "navigate-tree"].includes(kind)) {
+				for (const controller of this.#configurationReloadControllers) controller.abort();
+			}
+			if (RECAP_INVALIDATING_TRANSITIONS.includes(kind)) this.#resetSessionRecapTurn();
+			// Any history transition invalidates the observed main prefix; a rejected (busy) start does not.
+			this.#btwPrefixLedger.clear();
+			this.#btwPrefixScopes = new WeakMap();
+			this.#sessionTransitionCommitted = false;
+			this.#sessionTransitionKind = kind;
+			this.#sessionClaimTransition = claimTransition;
+			// Refusals after this point (the transition's own abort included) bound its settle.
+			this.#transitionRefusalFloor = this.#deferredRefusalSequence;
+			const completion = Promise.withResolvers<void>();
+			this.#sessionTransitionCompletion = completion.promise;
+			this.#resolveSessionTransitionCompletion = completion.resolve;
+			if (kind !== "mcp-control" && kind !== "compact" && kind !== "auto-compaction") {
+				// Fence already-admitted preflight/stream callbacks before transition awaits.
+				// A cancelled transition keeps its scopes valid, but not its aborted work.
+				this.#btwAbortController.abort(new Error("The /btw session was retired."));
+				this.#btwAbortController = new AbortController();
+			}
+			this.#coordinatorPersistGeneration += 1;
+			this.#wakeFollowUpReservationTransitionWaiters();
+		} catch (error) {
+			// A throw past the claim-set transition must not leave its count open: an open count keeps
+			// refusing the entry id's writes. End what was begun, or drop the bare claim transition.
+			if (this.#sessionClaimTransition === claimTransition) this.#endSessionTransition();
+			else claimTransition[Symbol.dispose]();
+			throw error;
 		}
-		if (RECAP_INVALIDATING_TRANSITIONS.includes(kind)) this.#resetSessionRecapTurn();
-		// Any history transition invalidates the observed main prefix; a rejected (busy) start does not.
-		this.#btwPrefixLedger.clear();
-		this.#btwPrefixScopes = new WeakMap();
-		this.#sessionTransitionCommitted = false;
-		this.#sessionTransitionKind = kind;
-		this.#sessionClaimTransition = claimTransition;
-		// Refusals after this point (the transition's own abort included) bound its settle.
-		this.#transitionRefusalFloor = this.#deferredRefusalSequence;
-		const completion = Promise.withResolvers<void>();
-		this.#sessionTransitionCompletion = completion.promise;
-		this.#resolveSessionTransitionCompletion = completion.resolve;
-		if (kind !== "mcp-control" && kind !== "compact" && kind !== "auto-compaction") {
-			// Fence already-admitted preflight/stream callbacks before transition awaits.
-			// A cancelled transition keeps its scopes valid, but not its aborted work.
-			this.#btwAbortController.abort(new Error("The /btw session was retired."));
-			this.#btwAbortController = new AbortController();
-		}
-		this.#coordinatorPersistGeneration += 1;
-		this.#wakeFollowUpReservationTransitionWaiters();
 	}
 
 	async #settleBtwForSessionTransition(): Promise<void> {
