@@ -15,8 +15,16 @@ function literal(value: string): string {
 	return `'${value.replace(/['‘’‚‛]/g, "$&$&")}'`;
 }
 
-function ownerOnlyRemedy(directory: string, update = true): string {
-	return `try { $d = ${literal(directory)}; $acl = [Security.AccessControl.DirectorySecurity]::new(); $acl.SetAccessRuleProtection($true, $false); foreach ($sid in @([Security.Principal.SecurityIdentifier]'S-1-5-18', [Security.Principal.SecurityIdentifier]'S-1-5-32-544', [Security.Principal.WindowsIdentity]::GetCurrent().User)) { $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($sid, 'FullControl', 'ContainerInherit, ObjectInherit', 'None', 'Allow')) }; ${SET_DIR_ACL}${update ? "; gjc update" : ""} } catch { Write-Error $_ }`;
+/**
+ * The inherited remedy is checked for behavior by the Windows suites below; here only its target
+ * directory, quoting and the update that follows it are pinned.
+ */
+function inheritedRemedy(directory: string): string {
+	return `try { $d = ${literal(directory)}; `;
+}
+
+function inheritedRemedyEnd(update = true): string {
+	return `${update ? "; gjc update" : ""} } catch { Write-Error $_ }`;
 }
 
 describe("InstallationAclPresentError", () => {
@@ -27,9 +35,11 @@ describe("InstallationAclPresentError", () => {
 		});
 
 		expect(error.code).toBe("acl_present");
-		expect(error.message).toBe(
-			String.raw`acl_present during exact replacement of C:\Users\Alice\.local\bin\gjc.exe: ACE for "BUILTIN\Users" is inherited from a parent directory. Run in PowerShell: ${ownerOnlyRemedy(String.raw`C:\Users\Alice\.local\bin`)}`,
+		expect(error.message).toStartWith(
+			String.raw`acl_present during exact replacement of C:\Users\Alice\.local\bin\gjc.exe: ACE for "BUILTIN\Users" is inherited from a parent directory. Run in PowerShell: ` +
+				inheritedRemedy(String.raw`C:\Users\Alice\.local\bin`),
 		);
+		expect(error.message).toEndWith(inheritedRemedyEnd());
 	});
 
 	it("identifies an explicitly set unsafe principal when inherited is false", () => {
@@ -50,7 +60,8 @@ describe("InstallationAclPresentError", () => {
 			{ aclFailurePrincipal: "SandboxUsers", aclFailureInherited: true, aclFailureSide: "source" },
 			false,
 		);
-		expect(error.message).toEndWith(ownerOnlyRemedy(String.raw`C:\Users\Alice\.local\bin`, false));
+		expect(error.message).toContain(inheritedRemedy(String.raw`C:\Users\Alice\.local\bin`));
+		expect(error.message).toEndWith(inheritedRemedyEnd(false));
 		expect(error.message).not.toContain("gjc update");
 	});
 
@@ -82,9 +93,11 @@ describe("InstallationAclPresentError", () => {
 			aclFailureInherited: true,
 		});
 
-		expect(error.message).toBe(
-			String.raw`acl_present during exact replacement of C:\Program Files\GJC\gjc.exe: ACE for "CONTOSO\Domain Users" is inherited from a parent directory. Run in PowerShell: ${ownerOnlyRemedy(String.raw`C:\Program Files\GJC`)}`,
+		expect(error.message).toStartWith(
+			String.raw`acl_present during exact replacement of C:\Program Files\GJC\gjc.exe: ACE for "CONTOSO\Domain Users" is inherited from a parent directory. Run in PowerShell: ` +
+				inheritedRemedy(String.raw`C:\Program Files\GJC`),
 		);
+		expect(error.message).toEndWith(inheritedRemedyEnd());
 	});
 
 	it("includes the exact target file path while directing the remedy to its UNC parent directory", () => {
@@ -115,9 +128,11 @@ describe("InstallationAclPresentError", () => {
 			aclFailureInherited: true,
 		});
 
-		expect(error.message).toBe(
-			String.raw`acl_present during exact replacement of C:\Tools\gjc.exe: ACE for "S-1-5-32-544" is inherited from a parent directory. Run in PowerShell: ${ownerOnlyRemedy(String.raw`C:\Tools`)}`,
+		expect(error.message).toStartWith(
+			String.raw`acl_present during exact replacement of C:\Tools\gjc.exe: ACE for "S-1-5-32-544" is inherited from a parent directory. Run in PowerShell: ` +
+				inheritedRemedy(String.raw`C:\Tools`),
 		);
+		expect(error.message).toEndWith(inheritedRemedyEnd());
 	});
 
 	it("targets the file for explicit ACE with account name and spaces", () => {
@@ -166,7 +181,8 @@ describe("InstallationAclPresentError", () => {
 			},
 		);
 
-		expect(error.message).toEndWith(ownerOnlyRemedy(String.raw`D:\Staging`));
+		expect(error.message).toContain(inheritedRemedy(String.raw`D:\Staging`));
+		expect(error.message).toEndWith(inheritedRemedyEnd());
 		expect(error.message).not.toContain("Program Files\\GJC'");
 	});
 
@@ -276,8 +292,8 @@ exit 0
 		const update = { command: "gjc", arguments: ["update"] };
 		// Codex capability SIDs look like this and never map to an account (icacls exits 1332 on them).
 		const sid = "S-1-5-21-1111111111-2222222222-3333333333-1234567890";
-		const rules = (file: string) =>
-			`(@([Security.AccessControl.FileSecurity]::new(${literal(file)}, 'Access').GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]) | ForEach-Object { $_.IdentityReference.Value }) | Sort-Object -Unique) -join ','`;
+		const rules = (target: string, kind: "File" | "Directory" = "File") =>
+			`(@([Security.AccessControl.${kind}Security]::new(${literal(target)}, 'Access').GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]) | ForEach-Object { $_.IdentityReference.Value }) | Sort-Object -Unique) -join ','`;
 
 		async function stdout(script: string): Promise<string> {
 			const child = Bun.spawn([powerShell!, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], {
@@ -293,12 +309,12 @@ exit 0
 			return out.trim();
 		}
 
-		/** A directory carrying an explicit inheritable unsafe ACE, with a file that inherited it. */
+		/** A directory carrying explicit inheritable ACEs (an unsafe write grant and a safe read grant), with a file that inherited them. */
 		async function plantInherited(name: string): Promise<{ parent: string; file: string }> {
 			const parent = path.join(directory, name);
 			await fs.mkdir(parent);
 			await stdout(
-				`$d = ${literal(parent)}; $acl = [Security.AccessControl.DirectorySecurity]::new($d, 'Access'); $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new([Security.Principal.SecurityIdentifier]'${sid}', 'Modify', 'ContainerInherit, ObjectInherit', 'None', 'Allow')); ${SET_DIR_ACL}`,
+				`$d = ${literal(parent)}; $acl = [Security.AccessControl.DirectorySecurity]::new($d, 'Access'); $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new([Security.Principal.SecurityIdentifier]'${sid}', 'Modify', 'ContainerInherit, ObjectInherit', 'None', 'Allow')); $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new([Security.Principal.SecurityIdentifier]'S-1-1-0', 'ReadAndExecute', 'ContainerInherit, ObjectInherit', 'None', 'Allow')); ${SET_DIR_ACL}`,
 			);
 			const file = path.join(parent, "gjc.exe");
 			await Bun.write(file, "");
@@ -306,18 +322,23 @@ exit 0
 			return { parent, file };
 		}
 
-		it("removes an unsafe ACE set explicitly on the parent directory, then updates", async () => {
-			const { file } = await plantInherited("O'Neil $HOME %PATH% & (test) ‘x’");
-			const userSid = await stdout("[Security.Principal.WindowsIdentity]::GetCurrent().User.Value");
+		it("removes only the unsafe ACE set explicitly on the parent directory, then updates", async () => {
+			const { parent, file } = await plantInherited("O'Neil $HOME %PATH% & (test) ‘x’");
+			const before = (await stdout(rules(file))).split(",");
 			const error = new InstallationAclPresentError(file, STAGED, {
 				aclFailurePrincipal: sid,
 				aclFailureInherited: true,
 			});
 			expect(await execute(error, 0)).toEqual([update]);
-			expect((await stdout(rules(file))).split(",").sort()).toEqual(["S-1-5-18", "S-1-5-32-544", userSid].sort());
+			// Everything else, including the read-only grant for Everyone and what the temp directory passed
+			// down, is still in force on both the directory and the file inside it.
+			const expected = before.filter(entry => entry !== sid).sort();
+			expect((await stdout(rules(parent, "Directory"))).split(",").sort()).toEqual(expected);
+			expect((await stdout(rules(file))).split(",").sort()).toEqual(expected);
+			expect(expected).toContain("S-1-1-0");
 		}, 30_000);
 
-		it("replaces the DACL through an extended-length parent path", async () => {
+		it("cleans the parent through an extended-length path", async () => {
 			const { parent, file } = await plantInherited("extended");
 			const error = new InstallationAclPresentError(`\\\\?\\${parent}\\gjc.exe`, STAGED, {
 				aclFailurePrincipal: sid,
@@ -325,6 +346,20 @@ exit 0
 			});
 			expect(await execute(error, 0)).toEqual([update]);
 			expect((await stdout(rules(file))).split(",")).not.toContain(sid);
+		}, 30_000);
+
+		it("refuses to change a volume root and does not update", async () => {
+			const root = path.win32.parse(os.tmpdir()).root;
+			const sddl = `[Security.AccessControl.DirectorySecurity]::new(${literal(root)}, 'Access').GetSecurityDescriptorSddlForm('Access')`;
+			const before = await stdout(sddl);
+			const error = new InstallationAclPresentError(`${root}gjc.exe`, STAGED, {
+				aclFailurePrincipal: sid,
+				aclFailureInherited: true,
+			});
+			const result = await run(remedy(error), 0);
+			expect(result.stderr).toContain("volume root");
+			expect(result.calls).toEqual([]);
+			expect(await stdout(sddl)).toBe(before);
 		}, 30_000);
 
 		it("does not update when the inherited remedy fails", async () => {

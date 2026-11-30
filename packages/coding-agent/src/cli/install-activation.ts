@@ -28,6 +28,24 @@ function quotePowerShellLiteral(value: string): string {
 	return `'${value.replace(/['‘’‚‛]/g, "$&$&")}'`;
 }
 
+/**
+ * PowerShell that removes, from `directory`'s DACL, exactly the ACEs the native check rejects: allow
+ * ACEs carrying a write-capable right (`EXECUTABLE_WRITE_CAPABLE_MASK` in path_identity.rs) for anyone
+ * but SYSTEM, Administrators and the current user. Every other ACE is kept. icacls cannot do this: it
+ * cannot name a SID that does not map to an account (exit 1332), and the native check reports only the
+ * first unsafe ACE. Inheritance is first converted to explicit ACEs and persisted, so the unsafe ones
+ * can be removed whether they were inherited or set on the directory itself; files inside then
+ * re-inherit the cleaned DACL. A volume root is refused, since it is not GJC's directory to rewrite.
+ * The returned text opens a `try` block that the caller closes.
+ */
+function inheritedAceRemedy(directory: string): string {
+	const read =
+		"if ($PSVersionTable.PSVersion.Major -ge 6) { [IO.FileSystemAclExtensions]::GetAccessControl([IO.DirectoryInfo]$d) } else { [IO.Directory]::GetAccessControl($d) }";
+	const write =
+		"if ($PSVersionTable.PSVersion.Major -ge 6) { [IO.FileSystemAclExtensions]::SetAccessControl([IO.DirectoryInfo]$d, $acl) } else { [IO.Directory]::SetAccessControl($d, $acl) }";
+	return `try { $d = ${quotePowerShellLiteral(directory)}; if ([IO.Path]::GetPathRoot($d).TrimEnd('\\') -eq $d.TrimEnd('\\')) { throw "Refusing to change the permissions of the volume root $d. Install gjc into a dedicated directory (GJC_INSTALL_DIR) instead." }; $trusted = @('S-1-5-18', 'S-1-5-32-544', [Security.Principal.WindowsIdentity]::GetCurrent().User.Value); $acl = ${read}; $acl.SetAccessRuleProtection($true, $true); ${write}; $acl = ${read}; foreach ($rule in @($acl.GetAccessRules($true, $false, [Security.Principal.SecurityIdentifier]))) { if ($rule.AccessControlType -eq 'Allow' -and ([long][int]$rule.FileSystemRights -band 0x520D0156) -and $trusted -notcontains $rule.IdentityReference.Value) { [void]$acl.RemoveAccessRuleSpecific($rule) } }; ${write}`;
+}
+
 export class InstallationAclPresentError extends Error {
 	readonly code = "acl_present";
 
@@ -52,12 +70,8 @@ export class InstallationAclPresentError extends Error {
 			const retry = retryAfterRemediation ? "; if ($?) { gjc update }" : "";
 
 			if (inherited) {
-				// The inherited ACE may be explicit on the parent or inherited from further up, and icacls cannot
-				// name an unmapped SID (exit 1332) while the native check reports only the first unsafe ACE. A
-				// new protected DACL holding only SYSTEM, Administrators and the current user removes all of
-				// them at once; persisting it re-propagates inheritance to the files inside.
 				const update = retryAfterRemediation ? "; gjc update" : "";
-				message = `acl_present during exact replacement of ${targetPath}: ACE for "${principal}" is inherited from a parent directory${sideLabel}. Run in PowerShell: try { $d = ${quotePowerShellLiteral(parent)}; $acl = [Security.AccessControl.DirectorySecurity]::new(); $acl.SetAccessRuleProtection($true, $false); foreach ($sid in @([Security.Principal.SecurityIdentifier]'S-1-5-18', [Security.Principal.SecurityIdentifier]'S-1-5-32-544', [Security.Principal.WindowsIdentity]::GetCurrent().User)) { $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($sid, 'FullControl', 'ContainerInherit, ObjectInherit', 'None', 'Allow')) }; if ($PSVersionTable.PSVersion.Major -ge 6) { [IO.FileSystemAclExtensions]::SetAccessControl([IO.DirectoryInfo]$d, $acl) } else { [IO.Directory]::SetAccessControl($d, $acl) }${update} } catch { Write-Error $_ }`;
+				message = `acl_present during exact replacement of ${targetPath}: ACE for "${principal}" is inherited from a parent directory${sideLabel}. Run in PowerShell: ${inheritedAceRemedy(parent)}${update} } catch { Write-Error $_ }`;
 			} else if (principal.startsWith("S-1-")) {
 				// An unmapped SID cannot be removed through icacls; the .NET ACL API removes it by SID. The
 				// setter differs between Windows PowerShell (.NET Framework) and PowerShell 7 (.NET), and

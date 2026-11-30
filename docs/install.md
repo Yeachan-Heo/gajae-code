@@ -103,16 +103,7 @@ This can occur when `%LOCALAPPDATA%` has been granted access to a sandbox bounda
 
 To fix this:
 
-1. **Replace the permissions** on `%LOCALAPPDATA%\gjc` (the directory, not the file) with access for SYSTEM, Administrators and your own account only. This removes every unsafe ACE on the directory at once, whether it is set on the directory itself or inherited from `AppData`, including SIDs that do not resolve to an account, which `icacls /remove` cannot name (it processes 0 files and exits 1332). The files inside pick up the new permissions:
-   ```powershell
-   $d = "$env:LOCALAPPDATA\gjc"
-   $acl = [Security.AccessControl.DirectorySecurity]::new()
-   $acl.SetAccessRuleProtection($true, $false)
-   foreach ($sid in @([Security.Principal.SecurityIdentifier]'S-1-5-18', [Security.Principal.SecurityIdentifier]'S-1-5-32-544', [Security.Principal.WindowsIdentity]::GetCurrent().User)) {
-     $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($sid, 'FullControl', 'ContainerInherit, ObjectInherit', 'None', 'Allow'))
-   }
-   if ($PSVersionTable.PSVersion.Major -ge 6) { [IO.FileSystemAclExtensions]::SetAccessControl([IO.DirectoryInfo]$d, $acl) } else { [IO.Directory]::SetAccessControl($d, $acl) }
-   ```
+1. **Remove the unsafe permissions** from `%LOCALAPPDATA%\gjc` (the directory, not the file). The error names only the first unsafe ACE, and `icacls /remove` cannot name a SID that does not resolve to an account (it processes 0 files and exits 1332), so use the remedy printed in the error. It removes every write grant held by anyone other than SYSTEM, Administrators and you, whether the grant is set on the directory or inherited from `AppData`, and keeps every other permission. It turns inheritance off on that directory, keeping the inherited permissions as explicit ones, and the files inside pick up the result. It refuses to run on a volume root such as `C:\`. If gjc is installed directly in a volume root, reinstall it into a dedicated directory with `GJC_INSTALL_DIR`.
 
 2. **Remove an explicit ACE** on the file named in the error, if the error says the ACE is explicitly set. For a named principal, use `icacls`. `CodexSandboxUsers` is a local group on your machine, not a `BUILTIN` alias:
    ```powershell
