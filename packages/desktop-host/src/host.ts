@@ -10,6 +10,7 @@ import {
 	AuthorizationControls,
 	type AuthorizationFlowState,
 	type AuthorizationProviderStatus,
+	brokerSupportsOwnerSessionClose,
 	type CreateAgentSessionOptions,
 	type CreateAgentSessionResult,
 	captureSessionView,
@@ -57,6 +58,7 @@ import {
 	type SettingCatalogItem,
 	Settings,
 	type SlashCommandRuntime,
+	sdkEndpointAttachedClients,
 	sessionOwnerHolderPhrase,
 	validateEmbeddedConfigPatch,
 } from "@gajae-code/coding-agent/sdk";
@@ -580,6 +582,8 @@ interface SessionCandidate {
 	settings: Settings;
 	registry: ModelRegistry;
 	notices: AnchoredNotice[];
+	/** This conversation publishes an SDK endpoint remote clients attach to (remote control). */
+	remoteControl: boolean;
 }
 interface ExclusiveViewHandoff {
 	/** No more SDK mutations remain in the exclusive operation. Receipt writes may still be pending. */
@@ -613,6 +617,13 @@ interface LiveSession extends SessionCandidate {
 	startup?: Promise<void>;
 	startupGeneration?: number;
 	startupPending?: boolean;
+	/**
+	 * A broker close through this conversation's endpoint was accepted; it is released once answered.
+	 * An idle-fenced one (`ifIdle`) still stops nothing then.
+	 */
+	remoteClosing?: { ifIdle: boolean };
+	/** When a turn the app did not start (a remote client's, through the endpoint) last ran. */
+	remoteActivityAt?: number;
 	extensionRunner?: AgentSession["extensionRunner"];
 	extensionUI?: ExtensionUIContext;
 	timer?: Timer;
@@ -665,6 +676,13 @@ export interface HostOptions {
 	createSession?: (options: CreateAgentSessionOptions) => Promise<CreateAgentSessionResult>;
 	/** When the app lets go of conversations on its own; tests shorten these. */
 	releaseTimings?: Partial<ReleaseTimings>;
+	/**
+	 * Remote control: every managed conversation the app holds publishes an SDK endpoint, as a
+	 * terminal does, so remote clients (ACP, `gjc sdk`, chat daemons) attach to it through the
+	 * broker. The Host process enables it; tests that construct a Host leave it off, so no broker is
+	 * started for them.
+	 */
+	remoteControl?: boolean;
 }
 
 /** A close stops its runs on a budget: a wedged abort must not strand the folder's queue. */
@@ -736,6 +754,7 @@ export class DesktopHost {
 	#backgroundSince?: number;
 	#releaseSweep?: Timer;
 	readonly #releaseTimings: ReleaseTimings;
+	readonly #remoteControl: boolean;
 	/** Input requests (`prompt`, `command.run`) still in flight, per conversation. */
 	#inputs = new Map<string, Set<Promise<void>>>();
 	#live = new Map<string, LiveSession>();
@@ -861,6 +880,7 @@ export class DesktopHost {
 		};
 		this.#createSession = options.createSession ?? createAgentSession;
 		this.#releaseTimings = { ...RELEASE_TIMINGS, ...options.releaseTimings };
+		this.#remoteControl = options.remoteControl === true;
 	}
 	#redact(text: string): string {
 		for (const secret of this.#secrets) text = text.split(secret).join("[redacted]");
@@ -1750,6 +1770,7 @@ export class DesktopHost {
 			if (!existingFile.startsWith(`${root}${path.sep}`) || !(await fs.stat(existingFile)).isFile())
 				throw new Error("Invalid saved session file");
 		}
+		const remoteControl = await this.#remoteControlled(metadata);
 		const result = await createEmbeddedAgentSession({
 			cwd: project.path,
 			agentDir: this.agentDir,
@@ -1762,8 +1783,13 @@ export class DesktopHost {
 			},
 			createSession: this.#createSession,
 			hasUI: true,
+			// Completion notifications stay with the terminal: the notification host is not run by
+			// the app (several in one process are not supported upstream).
 			notificationHostModeSupported: false,
-			sdkHostModeSupported: false,
+			// The app stays the conversation's primary control surface; remote clients attach beside it.
+			...(remoteControl
+				? { sdkHostModeSupported: true, primaryControlSurface: "cli" as const }
+				: { sdkHostModeSupported: false }),
 			owner: APP_OWNER,
 		});
 		this.#holdTranscript(result.session.sessionManager);
@@ -1784,6 +1810,7 @@ export class DesktopHost {
 					isError: true,
 				},
 			})),
+			remoteControl,
 		};
 		this.#candidates.add(candidate);
 		try {
@@ -1883,6 +1910,9 @@ export class DesktopHost {
 		this.#attachOperatorController(live);
 		this.#attachBtwController(live);
 		live.unsubscribe = live.sdk.subscribe(event => {
+			// A turn the app did not start (a remote client's, through the endpoint): see #remotelyInUse.
+			if ((event.type === "agent_start" || event.type === "agent_end") && !live.busy)
+				live.remoteActivityAt = Date.now();
 			if (event.type === "agent_end") this.#endedTurns.add(live.metadata.id);
 			if (event.type === "message_update") live.streamingMessage = event.message;
 			if (event.type === "message_end" || event.type === "agent_end") live.streamingMessage = undefined;
@@ -1941,6 +1971,14 @@ export class DesktopHost {
 			uiContext: currentUI,
 			reportSendError: (action, error) => live.extensionUI?.notify(`Extension ${action}: ${error.message}`, "error"),
 			reportRuntimeError: error => live.extensionUI?.notify(`Extension ${error.event}: ${error.error}`, "error"),
+			// A broker close of this conversation (a remote client's `session.close`, a handover) is a
+			// Release of it alone, never of the app: the SDK answers the close, then shuts down.
+			...(live.remoteControl
+				? {
+						onSessionClose: (request: { ifIdle: boolean }) => this.#acceptRemoteClose(live, request),
+						onShutdown: () => this.#remoteRelease(live),
+					}
+				: {}),
 		});
 		void initialization.catch(() => {});
 		const startup = Promise.resolve()
@@ -3276,7 +3314,70 @@ export class DesktopHost {
 			!live.gateMutation &&
 			live.settling.size === 0 &&
 			(this.#inputs.get(live.metadata.id)?.size ?? 0) === 0 &&
-			this.#releaseWouldStop(live, background) === undefined
+			this.#releaseWouldStop(live, background) === undefined &&
+			!this.#remotelyInUse(live)
+		);
+	}
+	/**
+	 * Whether a conversation about to open publishes an SDK endpoint remote clients attach to.
+	 * Only a managed conversation (the broker reuses only those), and only when the broker closes
+	 * one session of an owner like the app through its endpoint: a broker that predates that would
+	 * signal the whole app to close one conversation, so to it the app publishes nothing and a
+	 * remote resume answers that the app holds the conversation. The broker is started on demand,
+	 * as a terminal starts it; one that cannot be reached counts as not supporting it.
+	 */
+	async #remoteControlled(metadata: SavedSession): Promise<boolean> {
+		if (!this.#remoteControl || metadata.scope !== "managed") return false;
+		try {
+			return await brokerSupportsOwnerSessionClose(this.agentDir);
+		} catch (error) {
+			logger.warn("Desktop remote control is off for a conversation: the SDK broker is unavailable", {
+				error: this.#diagnostic(error),
+			});
+			return false;
+		}
+	}
+	/**
+	 * A remote client keeps the conversation from being let go of on its own: while one is attached
+	 * through its endpoint (an observer-only chat daemon does not count), and for the background
+	 * window (`backgroundIdleMs`) after its last remote turn, so a client between prompts keeps it.
+	 */
+	#remotelyInUse(live: LiveSession): boolean {
+		if (!live.remoteControl) return false;
+		if ((sdkEndpointAttachedClients(live.sdk.sessionManager.getSessionId()) ?? 0) > 0) return true;
+		return (
+			live.remoteActivityAt !== undefined &&
+			Date.now() - live.remoteActivityAt < this.#releaseTimings.backgroundIdleMs
+		);
+	}
+	/**
+	 * A broker close of this conversation reached its endpoint: a remote client's `session.close`,
+	 * or a handover. It is a Release of this conversation alone, never of the app. With `ifIdle`
+	 * a conversation with work in progress refuses as busy, as any idle-fenced close does; without
+	 * it the close is a confirmed Release, which stops that work through Stop first. Every refusal is
+	 * made here, before the SDK answers; the Release itself runs once the answer is written
+	 * (`#remoteRelease`, from the SDK's shutdown call).
+	 */
+	async #acceptRemoteClose(live: LiveSession, request: { ifIdle: boolean }): Promise<void> {
+		if (this.#closed || this.#live.get(live.metadata.id) !== live || this.#releasing.has(live.metadata.id)) return;
+		if (request.ifIdle && (live.busy || this.#releaseWouldStop(live) !== undefined))
+			throw Object.assign(new Error("Session is not idle."), { code: "busy" });
+		live.remoteClosing = { ifIdle: request.ifIdle };
+	}
+	/**
+	 * Releases a conversation whose remote close was accepted and answered. An idle-fenced close
+	 * releases without confirmation, so work that started meanwhile keeps it (the broker then
+	 * reports the close as not taken); any other close is a confirmed Release.
+	 */
+	#remoteRelease(live: LiveSession): void {
+		const closing = live.remoteClosing;
+		if (!closing) return;
+		live.remoteClosing = undefined;
+		if (this.#closed || this.#live.get(live.metadata.id) !== live) return;
+		void this.#releaseConversation(live.metadata, !closing.ifIdle, ++this.#arrivals).catch(error =>
+			logger.error("Desktop could not release a conversation a remote client closed", {
+				error: this.#diagnostic(error),
+			}),
 		);
 	}
 	/**

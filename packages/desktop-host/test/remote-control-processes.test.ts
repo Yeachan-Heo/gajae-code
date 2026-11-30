@@ -1,0 +1,605 @@
+/**
+ * Remote control of conversations the desktop app holds, end to end with real processes: the
+ * app's Host runs in a process of its own with remote control on, as the app runs it, and
+ * publishes one SDK endpoint per held managed conversation. A real broker (a fixture lease this
+ * process owns) routes `gjc sdk` and broker clients to the Host, which runs their turns in its own
+ * sessions. Nothing opens a second writer, and closing one conversation remotely releases that
+ * conversation alone.
+ *
+ * Isolation: every child gets one environment from `buildChildEnv` rooted at an owned temp
+ * directory (HOME, TMPDIR, XDG dirs and the agent dir). The Host's model is an in-process mock,
+ * and the broker is a fixture lease, so no child starts a detached broker; `cleanupFixtureRoots`
+ * stops it. Every child this file starts is recorded and killed by its own handle.
+ */
+import { afterAll, afterEach, beforeEach, expect, test } from "bun:test";
+import * as crypto from "node:crypto";
+import * as fs from "node:fs/promises";
+import * as os from "node:os";
+import * as path from "node:path";
+import { registerCustomApi, unregisterCustomApis } from "@gajae-code/ai";
+import { createMockModel } from "@gajae-code/ai/providers/mock";
+import { setModelPresetRegistryDisabled } from "@gajae-code/coding-agent/config/model-preset-registry";
+import { ModelRegistry } from "@gajae-code/coding-agent/config/model-registry";
+import {
+	type CreateAgentSessionOptions,
+	type CreateAgentSessionResult,
+	checkSessionHandover,
+	createAgentSession,
+	SessionHeldError,
+} from "@gajae-code/coding-agent/sdk";
+import { getAgentDir, setAgentDir, withTimeout } from "@gajae-code/utils";
+import { startFixtureBrokerWithLeaseForTest } from "../../coding-agent/src/sdk/broker/ensure";
+import { SdkClient } from "../../coding-agent/src/sdk/client";
+import { buildChildEnv } from "../../coding-agent/test/helpers/acp-child-env";
+import {
+	cleanupFixtureRoots,
+	createFixtureRootCleanup,
+	type FixtureRootCleanup,
+	registerFixtureRuntime,
+	withFixtureBrokerEnvironment,
+} from "../../coding-agent/test/helpers/fixture-broker-cleanup";
+import { DesktopHost } from "../src/host";
+import { type DesktopFrame, type DesktopProject, type DesktopSession, parseRequest } from "../src/protocol";
+
+const cli = path.resolve(import.meta.dir, "../../coding-agent/src/cli.ts");
+const peerScript = path.join(import.meta.dir, "fixtures", "app-host-peer.ts");
+const supported = process.platform === "linux" || process.platform === "darwin";
+const cleanupRoots: FixtureRootCleanup[] = [];
+/** Every child this file starts, killed by its own handle when its test ends. */
+const children = new Set<Bun.Subprocess>();
+
+let environment: NodeJS.ProcessEnv;
+let previousAgentDir: string;
+beforeEach(() => {
+	environment = { ...process.env };
+	previousAgentDir = getAgentDir();
+});
+afterEach(async () => {
+	try {
+		for (const child of children) if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+		await Promise.all([...children].map(child => child.exited));
+		children.clear();
+	} finally {
+		for (const key of Object.keys(process.env)) if (!(key in environment)) delete process.env[key];
+		Object.assign(process.env, environment);
+		setAgentDir(previousAgentDir);
+	}
+});
+afterAll(async () => {
+	await cleanupFixtureRoots(cleanupRoots);
+}, 120_000);
+
+async function waitFor(check: () => Promise<boolean> | boolean, label: string, timeoutMs = 30_000): Promise<void> {
+	const deadline = Date.now() + timeoutMs;
+	while (!(await check())) {
+		if (Date.now() > deadline) throw new Error(`Timed out waiting for ${label}`);
+		await Bun.sleep(100);
+	}
+}
+
+type Fixture = {
+	root: string;
+	env: Record<string, string>;
+	agentDir: string;
+	workspace: string;
+	discovery: { url: string; token: string };
+	/** The app's conversations, with the SDK session id and transcript of each. */
+	conversations: Array<{ id: string; sessionId: string; file: string }>;
+};
+
+/**
+ * An owned root, a fixture broker for its agent directory, and an app catalog with `count` managed
+ * conversations, each with one turn, created by a Host in this process that is then closed.
+ */
+async function startFixture(count: number, options: { brokerWithoutOwnerClose?: boolean } = {}): Promise<Fixture> {
+	const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "gjc-desktop-remote-")));
+	const env = buildChildEnv(root);
+	const agentDir = env.GJC_CODING_AGENT_DIR!;
+	const workspace = path.join(root, "workspace");
+	for (const dir of [env.TMPDIR, env.XDG_DATA_HOME, env.XDG_CONFIG_HOME, env.XDG_STATE_HOME, env.XDG_CACHE_HOME])
+		await fs.mkdir(dir!, { recursive: true, mode: 0o700 });
+	await fs.mkdir(agentDir, { recursive: true, mode: 0o700 });
+	await fs.mkdir(workspace, { recursive: true });
+	await Bun.write(path.join(agentDir, "config.yml"), "session:\n  ownership:\n    mode: enforce\n");
+	// A broker that predates owner-routed close is stood in for by the broker's test seam.
+	const brokerEnv = options.brokerWithoutOwnerClose ? { ...env, GJC_SDK_TEST_BROKER_WITHOUT_OWNER_CLOSE: "1" } : env;
+	const started = await withFixtureBrokerEnvironment(() =>
+		startFixtureBrokerWithLeaseForTest({ agentDir, env: brokerEnv }),
+	);
+	const cleanup = createFixtureRootCleanup(root, agentDir, started.lease);
+	cleanupRoots.push(cleanup);
+	registerFixtureRuntime(cleanup, {
+		key: "children",
+		requiredOwner: "runtime",
+		shutdown: async () => {
+			for (const child of children) if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+			await Promise.all([...children].map(child => child.exited));
+		},
+	});
+	const conversations = await createConversations(root, agentDir, workspace, count);
+	return { root, env, agentDir, workspace, discovery: started.discovery, conversations };
+}
+
+/** The app's catalog in `root` (its agent directory `root/agent`), made by a Host in this process. */
+async function createConversations(root: string, agentDir: string, workspace: string, count: number) {
+	process.env.GJC_DESKTOP_ISOLATED = "1";
+	process.env.GJC_NO_TITLE = "1";
+	process.env.GJC_CODING_AGENT_DIR = agentDir;
+	setAgentDir(agentDir);
+	await setModelPresetRegistryDisabled({ agentDir, disabled: true });
+	const api = `desktop-remote-${crypto.randomUUID()}`;
+	const model = createMockModel({
+		provider: "desktop-remote-fixture",
+		handler: async () => ({ content: ["answer"] }),
+	});
+	Object.defineProperty(model, "api", { value: api });
+	registerCustomApi(api, model.stream, api);
+	const refresh = ModelRegistry.prototype.refresh;
+	ModelRegistry.prototype.refresh = async () => {};
+	const frames: DesktopFrame[] = [];
+	const created: CreateAgentSessionResult[] = [];
+	const host = new DesktopHost({
+		dataDir: root,
+		emit: frame => frames.push(frame),
+		createSession: async (options: CreateAgentSessionOptions) => {
+			const result = await createAgentSession({
+				...options,
+				extensions: [],
+				model,
+				systemPrompt: ["Test"],
+				toolNames: [],
+				skills: [],
+				rules: [],
+				contextFiles: [],
+				promptTemplates: [],
+				slashCommands: [],
+				enableMcpAutoload: false,
+				enableLsp: false,
+				skipPythonPreflight: true,
+				deferOptionalModelRefresh: true,
+			});
+			result.session.modelRegistry.authStorage.setRuntimeApiKey(model.provider, "fixture-only");
+			result.session.settings.set("compaction.enabled", false);
+			created.push(result);
+			return result;
+		},
+	});
+	const call = async <T>(method: string, params: Record<string, unknown> = {}): Promise<T> => {
+		const id = crypto.randomUUID();
+		await host.handle(parseRequest(JSON.stringify({ id, method, params })));
+		const frame = frames.findLast(item => item.type === "response" && item.id === id);
+		if (frame?.type !== "response") throw new Error(`Missing response for ${method}`);
+		if (!frame.ok) throw new Error(frame.error);
+		return frame.result as T;
+	};
+	try {
+		await host.initialize();
+		const project = await call<DesktopProject>("project.open", { path: workspace });
+		const conversations: Array<{ id: string; sessionId: string; file: string }> = [];
+		for (let index = 0; index < count; index++) {
+			const session = await call<DesktopSession>("session.create", { projectId: project.id });
+			await call("session.select", { sessionId: session.id });
+			await call("prompt", { sessionId: session.id, text: `app turn ${index}` });
+			const sdk = created.at(-1)!.session;
+			conversations.push({ id: session.id, sessionId: sdk.sessionId, file: sdk.sessionManager.getSessionFile()! });
+		}
+		return conversations;
+	} finally {
+		await host.close();
+		await Promise.all(created.map(result => result.session.awaitDisposeCompletion()));
+		ModelRegistry.prototype.refresh = refresh;
+		unregisterCustomApis(api);
+	}
+}
+
+type AppHost = {
+	pid: number;
+	snapshot(): Promise<Array<{ id: string; connection?: { state?: string }; userTexts: string[] }>>;
+	/** Ends a turn the Host's model holds (a prompt that says `[hold]`). */
+	release(): void;
+	kill(): Promise<void>;
+};
+
+/**
+ * The app's Host in its own process, with remote control on, holding `conversations` (last shown).
+ * With `holdMarker`, a turn whose prompt says `[hold]` writes that file and waits for `release`.
+ */
+async function startAppHost(
+	f: Fixture,
+	conversations: string[],
+	releaseTimings?: { deselectGraceMs: number; sweepMs: number; backgroundIdleMs: number },
+	holdMarker?: string,
+): Promise<AppHost> {
+	const child = Bun.spawn([process.execPath, peerScript], {
+		cwd: import.meta.dir,
+		env: {
+			...f.env,
+			GJC_DESKTOP_ISOLATED: "0",
+			PEER_DATA_DIR: f.root,
+			PEER_AGENT_DIR: f.agentDir,
+			PEER_CONVERSATION: conversations.join(","),
+			PEER_REMOTE_CONTROL: "1",
+			...(releaseTimings ? { PEER_RELEASE_TIMINGS: JSON.stringify(releaseTimings) } : {}),
+			...(holdMarker ? { PEER_HOLD_MARKER: holdMarker } : {}),
+		},
+		stdin: "pipe",
+		stdout: "pipe",
+		stderr: "pipe",
+	});
+	children.add(child);
+	const reader = child.stdout.getReader();
+	let buffered = "";
+	const nextReport = async (): Promise<Record<string, unknown>> => {
+		while (!buffered.includes("\n")) {
+			const { value, done } = await withTimeout(reader.read(), 60_000, "the app Host's report");
+			if (done) throw new Error(`The app Host exited: ${await new Response(child.stderr).text()}`);
+			buffered += new TextDecoder().decode(value);
+		}
+		const line = buffered.slice(0, buffered.indexOf("\n"));
+		buffered = buffered.slice(buffered.indexOf("\n") + 1);
+		return JSON.parse(line) as Record<string, unknown>;
+	};
+	const first = await nextReport();
+	if (first.status !== "selected")
+		throw new Error(`The app Host could not open its conversations: ${JSON.stringify(first)}`);
+	return {
+		pid: child.pid,
+		snapshot: async () => {
+			child.stdin.write("snapshot\n");
+			child.stdin.flush();
+			const report = await nextReport();
+			return report.sessions as Array<{ id: string; connection?: { state?: string }; userTexts: string[] }>;
+		},
+		release: () => {
+			child.stdin.write("release\n");
+			child.stdin.flush();
+		},
+		kill: async () => {
+			child.kill("SIGKILL");
+			await child.exited;
+		},
+	};
+}
+
+/** One short-lived `gjc` command in the fixture environment. */
+async function runGjc(f: Fixture, args: string[], timeoutMs = 90_000) {
+	const child = Bun.spawn([process.execPath, cli, ...args], {
+		cwd: f.workspace,
+		env: f.env,
+		stdin: "ignore",
+		stdout: "pipe",
+		stderr: "pipe",
+	});
+	children.add(child);
+	const exitCode = await withTimeout(child.exited, timeoutMs, `gjc ${args.join(" ")} did not exit`);
+	return {
+		exitCode,
+		stdout: await new Response(child.stdout).text(),
+		stderr: await new Response(child.stderr).text(),
+	};
+}
+
+type OwnerRow = { sessionId?: string; holder?: { pid?: number; surface?: string } };
+async function owners(f: Fixture): Promise<OwnerRow[]> {
+	const result = await runGjc(f, ["session", "owners", "--json"]);
+	if (result.exitCode !== 0) throw new Error(`gjc session owners failed: ${result.stderr}${result.stdout}`);
+	return (JSON.parse(result.stdout) as { owners?: OwnerRow[] }).owners ?? [];
+}
+
+/** One broker request over a fresh SDK client; the `result` payload, or the whole frame without one. */
+async function broker(f: Fixture, operation: string, input: Record<string, unknown>): Promise<Record<string, unknown>> {
+	const client = await SdkClient.connect(f.discovery.url, f.discovery.token);
+	try {
+		const response = (await client.global(operation, input, {
+			idempotencyKey: `${operation}-${crypto.randomUUID()}`,
+		})) as Record<string, unknown>;
+		return (response.result as Record<string, unknown> | undefined) ?? response;
+	} finally {
+		await client.close();
+	}
+}
+
+type BrokerRow = { sessionId?: unknown; pid?: unknown; live?: unknown };
+async function liveRows(f: Fixture, sessionId: string): Promise<BrokerRow[]> {
+	const page = await broker(f, "session.list", {});
+	const rows = Array.isArray(page.sessions) ? (page.sessions as BrokerRow[]) : [];
+	return rows.filter(row => row.sessionId === sessionId && row.live === true);
+}
+
+const heldBy = (rows: OwnerRow[]) =>
+	Object.fromEntries(rows.map(row => [row.sessionId, `${row.holder?.surface}:${row.holder?.pid}`]));
+
+test.if(supported)(
+	"a remote prompt to a conversation the app holds runs in the app's session and shows in the app, with no second writer",
+	async () => {
+		const f = await startFixture(1);
+		const [c] = f.conversations;
+		const app = await startAppHost(f, [c!.id]);
+		// The Host registered the conversation's endpoint with the broker, as a terminal does.
+		await waitFor(
+			async () => (await liveRows(f, c!.sessionId)).some(row => row.pid === app.pid),
+			"the app's endpoint registration",
+		);
+		const sent = await runGjc(f, [
+			"sdk",
+			"session",
+			"send",
+			c!.sessionId,
+			"--text",
+			"remote hello",
+			"--wait",
+			"--json",
+		]);
+		expect(sent.exitCode).toBe(0);
+		expect(JSON.parse(sent.stdout)).toMatchObject({ ok: true, result: { status: "terminal_ok" } });
+		// The app shows the remote turn in the conversation.
+		const shown = (await app.snapshot()).find(session => session.id === c!.id);
+		expect(shown?.userTexts).toEqual(["app turn 0", "remote hello"]);
+		// One writer: the app holds the claim, the broker routes to the app alone, and the turn is in
+		// the conversation's own transcript once.
+		expect(heldBy(await owners(f))).toEqual({ [c!.sessionId]: `app:${app.pid}` });
+		expect((await liveRows(f, c!.sessionId)).map(row => row.pid)).toEqual([app.pid]);
+		const userTurns = (await Bun.file(c!.file).text())
+			.split("\n")
+			.filter(line => line.trim().length > 0)
+			.map(line => JSON.parse(line) as { type?: string; message?: { role?: string } })
+			.filter(entry => entry.type === "message" && entry.message?.role === "user");
+		expect(userTurns.filter(entry => JSON.stringify(entry).includes('"remote hello"'))).toHaveLength(1);
+		// A broker resume (as Telegram, Mobile and ACP call it) reuses the app's endpoint.
+		const resumed = await broker(f, "session.resume", {
+			sessionId: c!.sessionId,
+			cwd: f.workspace,
+			sessionPath: c!.file,
+			target: { path: f.workspace },
+		});
+		expect(resumed).toMatchObject({ sessionId: c!.sessionId, reused: true, pid: app.pid });
+		// The endpoint reports the app as the primary control surface, so ACP attaches beside it.
+		const client = await attachToEndpoint(f, c!.sessionId);
+		try {
+			expect(JSON.stringify(await client.query("runtime.capabilities"))).toContain('"primaryControlSurface":"cli"');
+		} finally {
+			await client.close();
+		}
+	},
+	180_000,
+);
+
+test.if(supported)(
+	"a remote close of one conversation releases it alone: the app stays up and keeps the others",
+	async () => {
+		const f = await startFixture(2);
+		const [c, d] = f.conversations;
+		const app = await startAppHost(f, [d!.id, c!.id]);
+		await waitFor(
+			async () => (await liveRows(f, c!.sessionId)).some(row => row.pid === app.pid),
+			"the app's endpoint registration",
+		);
+		const closed = await broker(f, "session.close", { sessionId: c!.sessionId });
+		expect(closed).not.toMatchObject({ ok: false });
+		// The Host process is still running, C is released in the app and free, D stays held.
+		expect(() => process.kill(app.pid, 0)).not.toThrow();
+		await waitFor(
+			async () => (await app.snapshot()).find(session => session.id === c!.id)?.connection?.state === "released",
+			"the app to show the conversation released",
+		);
+		expect(heldBy(await owners(f))).toEqual({ [d!.sessionId]: `app:${app.pid}` });
+		// D is still reachable through the app's endpoint.
+		expect((await liveRows(f, d!.sessionId)).map(row => row.pid)).toEqual([app.pid]);
+		expect(await liveRows(f, c!.sessionId)).toEqual([]);
+	},
+	180_000,
+);
+
+test.if(supported)(
+	"a remote close while a turn runs: an idle-fenced one answers busy and the turn goes on; a plain one stops it and releases only that conversation",
+	async () => {
+		const f = await startFixture(2);
+		const [c, d] = f.conversations;
+		const marker = path.join(f.root, "held");
+		const app = await startAppHost(f, [d!.id, c!.id], undefined, marker);
+		await waitFor(
+			async () => (await liveRows(f, c!.sessionId)).some(row => row.pid === app.pid),
+			"the app's endpoint registration",
+		);
+		const send = (text: string) =>
+			runGjc(f, ["sdk", "session", "send", c!.sessionId, "--text", text, "--wait", "--json"]);
+		// A remote turn is running in C.
+		const first = send("[hold] first");
+		await waitFor(() => Bun.file(marker).exists(), "the remote turn to run");
+		const fenced = await broker(f, "session.close", { sessionId: c!.sessionId, ifIdle: true }).then(
+			result => result,
+			(error: { code?: string }) => ({ refused: error.code }),
+		);
+		expect(fenced).toEqual({ refused: "busy" });
+		app.release();
+		expect((await first).exitCode).toBe(0);
+		expect(heldBy(await owners(f))[c!.sessionId]).toBe(`app:${app.pid}`);
+		// Another remote turn runs, and a plain close stops it and releases C alone.
+		await fs.rm(marker);
+		const second = send("[hold] second");
+		await waitFor(() => Bun.file(marker).exists(), "the second remote turn to run");
+		const closed = await broker(f, "session.close", { sessionId: c!.sessionId });
+		expect(closed).not.toHaveProperty("error");
+		await second;
+		expect(() => process.kill(app.pid, 0)).not.toThrow();
+		await waitFor(
+			async () => (await app.snapshot()).find(session => session.id === c!.id)?.connection?.state === "released",
+			"the app to show C released",
+		);
+		expect(heldBy(await owners(f))).toEqual({ [d!.sessionId]: `app:${app.pid}` });
+	},
+	180_000,
+);
+
+test.if(supported)(
+	"killing the app's Host (kill -9) frees its conversation, and a later remote resume launches a host normally",
+	async () => {
+		const f = await startFixture(1);
+		const [c] = f.conversations;
+		const app = await startAppHost(f, [c!.id]);
+		await waitFor(
+			async () => (await liveRows(f, c!.sessionId)).some(row => row.pid === app.pid),
+			"the app's endpoint registration",
+		);
+		await app.kill();
+		await waitFor(async () => (await owners(f)).length === 0, "the claim to be free");
+		const resumed = await broker(f, "session.resume", {
+			sessionId: c!.sessionId,
+			cwd: f.workspace,
+			sessionPath: c!.file,
+			target: { path: f.workspace },
+		});
+		expect(resumed).toMatchObject({ sessionId: c!.sessionId });
+		expect(resumed.reused).not.toBe(true);
+		expect(resumed.pid).not.toBe(app.pid);
+		const launched = resumed.pid as number;
+		try {
+			// The launched host holds the conversation now, as a broker-launched host.
+			await waitFor(
+				async () => heldBy(await owners(f))[c!.sessionId] === `sdk-host:${launched}`,
+				"the launched host's claim",
+			);
+		} finally {
+			// Close the launched host through the broker, before the lease stops the broker itself.
+			await broker(f, "session.close", { sessionId: c!.sessionId });
+			await waitFor(() => {
+				try {
+					process.kill(launched, 0);
+					return false;
+				} catch {
+					return true;
+				}
+			}, "the launched host to exit");
+		}
+	},
+	180_000,
+);
+
+test.if(supported)(
+	"with a broker that predates owner-routed close, the app publishes no endpoint and a remote resume answers that the app holds it",
+	async () => {
+		const f = await startFixture(1, { brokerWithoutOwnerClose: true });
+		const [c] = f.conversations;
+		const app = await startAppHost(f, [c!.id]);
+		expect(heldBy(await owners(f))).toEqual({ [c!.sessionId]: `app:${app.pid}` });
+		// No endpoint: a remote resume waits for one and then names the app as the holder.
+		const resumed = await broker(f, "session.resume", {
+			sessionId: c!.sessionId,
+			cwd: f.workspace,
+			sessionPath: c!.file,
+			target: { path: f.workspace },
+		}).then(
+			result => ({ result }),
+			(error: { code?: string; message?: string }) => ({ refused: error.code, message: error.message }),
+		);
+		expect(resumed).toMatchObject({ refused: "live_session" });
+		expect(JSON.stringify(resumed)).toContain(String(app.pid));
+		expect(await liveRows(f, c!.sessionId)).toEqual([]);
+		// The Host is up and still holds the conversation.
+		expect(() => process.kill(app.pid, 0)).not.toThrow();
+		expect(heldBy(await owners(f))).toEqual({ [c!.sessionId]: `app:${app.pid}` });
+	},
+	180_000,
+);
+
+test.if(supported)(
+	"a terminal opening a conversation the app holds is refused naming the app, and Continue here is not offered",
+	async () => {
+		const f = await startFixture(1);
+		const [c] = f.conversations;
+		const app = await startAppHost(f, [c!.id]);
+		await waitFor(
+			async () => (await liveRows(f, c!.sessionId)).some(row => row.pid === app.pid),
+			"the app's endpoint registration",
+		);
+		// A real terminal resume: refused before any model call, naming the app.
+		const resumed = await runGjc(f, ["-p", "--resume", c!.sessionId, "hello"]);
+		expect(resumed.exitCode).not.toBe(0);
+		expect(resumed.stderr).toContain("the Gajae Code app");
+		// The app's row carries no lifecycle request, so the handover a terminal offers is not.
+		const check = await checkSessionHandover(
+			new SessionHeldError(c!.sessionId, { surface: "app", pid: app.pid }),
+			f.agentDir,
+		);
+		expect(check.target).toBeUndefined();
+		expect(heldBy(await owners(f))).toEqual({ [c!.sessionId]: `app:${app.pid}` });
+	},
+	180_000,
+);
+
+/** An SDK client attached straight to the endpoint the app publishes for `sessionId`. */
+async function attachToEndpoint(f: Fixture, sessionId: string): Promise<SdkClient> {
+	const endpoint = JSON.parse(
+		await Bun.file(path.join(f.workspace, ".gjc", "state", "sdk", `${sessionId}.json`)).text(),
+	) as { url: string; token: string };
+	return await SdkClient.connect(endpoint.url, endpoint.token, { reconnectAttempts: 0 });
+}
+
+/**
+ * The grace is long enough for a client to attach to a conversation switched away from before
+ * the app would let go of it; the window after a remote turn is longer than the grace.
+ */
+const RELEASE = { deselectGraceMs: 4_000, sweepMs: 100, backgroundIdleMs: 6_000 };
+
+test.if(supported)(
+	"a conversation the window does not show is kept while a remote client is attached, and let go of after it leaves",
+	async () => {
+		const f = await startFixture(2);
+		const [c, d] = f.conversations;
+		// C was switched away from (D is shown), so the app lets go of it once nothing keeps it.
+		const app = await startAppHost(f, [c!.id, d!.id], RELEASE);
+		await waitFor(
+			async () => (await liveRows(f, c!.sessionId)).some(row => row.pid === app.pid),
+			"the app's endpoint registration",
+		);
+		const client = await attachToEndpoint(f, c!.sessionId);
+		try {
+			// Past the grace: only the attached client keeps C.
+			await Bun.sleep(RELEASE.deselectGraceMs + 1_000);
+			expect(heldBy(await owners(f))[c!.sessionId]).toBe(`app:${app.pid}`);
+		} finally {
+			await client.close();
+		}
+		await waitFor(async () => heldBy(await owners(f))[c!.sessionId] === undefined, "the app to let go of C");
+		expect(heldBy(await owners(f))).toEqual({ [d!.sessionId]: `app:${app.pid}` });
+	},
+	180_000,
+);
+
+test.if(supported)(
+	"a remote turn keeps a conversation the window does not show for the release window after it ends",
+	async () => {
+		const f = await startFixture(2);
+		const [c, d] = f.conversations;
+		const app = await startAppHost(f, [c!.id, d!.id], RELEASE);
+		await waitFor(
+			async () => (await liveRows(f, c!.sessionId)).some(row => row.pid === app.pid),
+			"the app's endpoint registration",
+		);
+		// A client attached within the grace keeps C while a remote turn runs and ends in it.
+		const client = await attachToEndpoint(f, c!.sessionId);
+		let ended: number;
+		try {
+			const sent = await runGjc(f, [
+				"sdk",
+				"session",
+				"send",
+				c!.sessionId,
+				"--text",
+				"remote turn",
+				"--wait",
+				"--json",
+			]);
+			expect(sent.exitCode).toBe(0);
+			ended = Date.now();
+		} finally {
+			await client.close();
+		}
+		// Every client has left; the recent remote turn still keeps C for the window.
+		await Bun.sleep(RELEASE.deselectGraceMs / 4);
+		expect(heldBy(await owners(f))[c!.sessionId]).toBe(`app:${app.pid}`);
+		await waitFor(async () => heldBy(await owners(f))[c!.sessionId] === undefined, "the app to let go of C");
+		expect(Date.now() - ended).toBeGreaterThanOrEqual(RELEASE.backgroundIdleMs - 1_000);
+	},
+	180_000,
+);

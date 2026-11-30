@@ -22,7 +22,8 @@ export async function main(): Promise<void> {
 		},
 	});
 	const emit = (frame: DesktopFrame) => frames.write(frame);
-	const host = new DesktopHost({ emit });
+	// Remote control: held conversations publish SDK endpoints the broker routes to, as a terminal's do.
+	const host = new DesktopHost({ emit, remoteControl: true });
 	// Opt-in request trace for diagnosing a desktop connection. Method names only:
 	// parameters can carry user text or credentials.
 	const traced = {

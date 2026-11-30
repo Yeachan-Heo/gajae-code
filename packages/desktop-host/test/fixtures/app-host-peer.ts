@@ -1,14 +1,23 @@
 /**
- * The desktop app's Host in a process of its own, for the desktop ownership tests, run with `HOME`
- * at the test's temp home and `GJC_DESKTOP_ISOLATED=0`, so it claims where the test probes.
+ * The desktop app's Host in a process of its own, for the desktop ownership and remote-control
+ * tests, run with `HOME` at the test's temp home and `GJC_DESKTOP_ISOLATED=0`, so it claims where
+ * the test probes.
  *
- * It opens the catalog in `PEER_DATA_DIR` (agent directory `PEER_AGENT_DIR`), selects the
- * conversation `PEER_CONVERSATION` as the app does, which claims it as `app`, prints
- * `{"status":"selected","pid":N}` (or `{"status":"failed","error":…}`), and stays until killed.
- * No model is called; models are not refreshed.
+ * It opens the catalog in `PEER_DATA_DIR` (agent directory `PEER_AGENT_DIR`) and selects each
+ * conversation in `PEER_CONVERSATION` (comma separated) as the app does, which claims it as `app`;
+ * the last one stays shown. It prints `{"status":"selected","pid":N}` (or
+ * `{"status":"failed","error":…}`) and stays until killed. With `PEER_REMOTE_CONTROL=1` it runs as
+ * the app's Host process does, publishing an SDK endpoint for each managed conversation;
+ * `PEER_RELEASE_TIMINGS` (JSON) shortens when it lets go of conversations on its own.
+ *
+ * On stdin, the line `snapshot` prints `{"status":"snapshot","sessions":[…]}`: each conversation's
+ * id, connection and user turns, as the app shows them, and `release` ends a held turn. Models are
+ * not refreshed; the model is a local mock that answers every turn with `answer`, holding a turn
+ * whose prompt says `[hold]` when `PEER_HOLD_MARKER` names a file to write once it holds.
  */
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
+import { registerCustomApi } from "@gajae-code/ai";
 import { createMockModel } from "@gajae-code/ai/providers/mock";
 import { setModelPresetRegistryDisabled } from "@gajae-code/coding-agent/config/model-preset-registry";
 import { ModelRegistry } from "@gajae-code/coding-agent/config/model-registry";
@@ -21,8 +30,8 @@ const report = (value: Record<string, unknown>) => process.stdout.write(`${JSON.
 const home = process.env.HOME;
 const dataDir = process.env.PEER_DATA_DIR;
 const agentDir = process.env.PEER_AGENT_DIR;
-const conversation = process.env.PEER_CONVERSATION;
-if (!home || !dataDir || !agentDir || !conversation) throw new Error("missing peer variables");
+const conversations = process.env.PEER_CONVERSATION?.split(",").filter(Boolean) ?? [];
+if (!home || !dataDir || !agentDir || conversations.length === 0) throw new Error("missing peer variables");
 // Never claim outside the test's temp home.
 if (!sessionOwnersDirectory().startsWith(`${await fs.realpath(home)}${path.sep}`)) {
 	report({ status: "home_escaped" });
@@ -31,14 +40,36 @@ if (!sessionOwnersDirectory().startsWith(`${await fs.realpath(home)}${path.sep}`
 process.env.GJC_DESKTOP_AGENT_DIR = agentDir;
 ModelRegistry.prototype.refresh = async () => {};
 await setModelPresetRegistryDisabled({ agentDir, disabled: true });
-const model = createMockModel({ provider: "desktop-ownership-peer", handler: async () => ({ content: ["answer"] }) });
+const api = "desktop-app-host-peer";
+/** With `PEER_HOLD_MARKER`, a turn whose prompt says `[hold]` writes that file and waits for `release` or a stop. */
+const holdMarker = process.env.PEER_HOLD_MARKER;
+let releaseHeld: (() => void) | undefined;
+const model = createMockModel({
+	provider: "desktop-app-host-peer",
+	handler: async (context, options) => {
+		if (holdMarker && JSON.stringify(context.messages.at(-1) ?? "").includes("[hold]")) {
+			const release = Promise.withResolvers<void>();
+			releaseHeld = () => release.resolve();
+			options?.signal?.addEventListener("abort", () => release.resolve(), { once: true });
+			await Bun.write(holdMarker, "held");
+			await release.promise;
+		}
+		return { content: ["answer"], ...(options?.signal?.aborted ? { delayMs: 1 } : {}) };
+	},
+});
+Object.defineProperty(model, "api", { value: api });
+registerCustomApi(api, model.stream, api);
 const frames: DesktopFrame[] = [];
 const host = new DesktopHost({
 	dataDir,
 	emit: frame => frames.push(frame),
-	createSession: (options: CreateAgentSessionOptions) =>
-		createAgentSession({
-			...options,
+	remoteControl: process.env.PEER_REMOTE_CONTROL === "1",
+	// Shorter release timings (JSON), so a test can watch the app let go of a conversation.
+	...(process.env.PEER_RELEASE_TIMINGS ? { releaseTimings: JSON.parse(process.env.PEER_RELEASE_TIMINGS) } : {}),
+	createSession: async (options: CreateAgentSessionOptions) => {
+		// The options object itself carries what the Host asked for (its control surface), so the
+		// fixture overrides are written into it rather than spread into a copy.
+		Object.assign(options, {
 			extensions: [],
 			model,
 			systemPrompt: ["Test"],
@@ -52,13 +83,46 @@ const host = new DesktopHost({
 			enableLsp: false,
 			skipPythonPreflight: true,
 			deferOptionalModelRefresh: true,
-		}),
+		});
+		const result = await createAgentSession(options);
+		result.session.modelRegistry.authStorage.setRuntimeApiKey(model.provider, "fixture-only");
+		result.session.settings.set("compaction.enabled", false);
+		result.session.settings.set("retry.enabled", false);
+		return result;
+	},
 });
 await host.initialize();
-const id = crypto.randomUUID();
-await host.handle(parseRequest(JSON.stringify({ id, method: "session.select", params: { sessionId: conversation } })));
-const answer = frames.findLast(frame => frame.type === "response" && frame.id === id);
-if (answer?.type === "response" && answer.ok) report({ status: "selected", pid: process.pid });
-else report({ status: "failed", error: answer?.type === "response" && !answer.ok ? answer.error : "no answer" });
-// Stays, holding what it opened, until the test kills it.
-for await (const _ of process.stdin);
+const call = async (method: string, params: Record<string, unknown>) => {
+	const id = crypto.randomUUID();
+	await host.handle(parseRequest(JSON.stringify({ id, method, params })));
+	const answer = frames.findLast(frame => frame.type === "response" && frame.id === id);
+	if (answer?.type === "response" && answer.ok) return undefined;
+	return answer?.type === "response" && !answer.ok ? answer.error : "no answer";
+};
+for (const conversation of conversations) {
+	const error = await call("session.select", { sessionId: conversation });
+	if (error) {
+		report({ status: "failed", error });
+		break;
+	}
+}
+if (!frames.some(frame => frame.type === "response" && !frame.ok)) report({ status: "selected", pid: process.pid });
+// Stays, holding what it opened, until the test kills it, answering `snapshot` lines meanwhile.
+let buffered = "";
+for await (const chunk of process.stdin) {
+	buffered += Buffer.from(chunk).toString("utf8");
+	for (let newline = buffered.indexOf("\n"); newline >= 0; newline = buffered.indexOf("\n")) {
+		const line = buffered.slice(0, newline).trim();
+		buffered = buffered.slice(newline + 1);
+		if (line === "release") releaseHeld?.();
+		if (line !== "snapshot") continue;
+		report({
+			status: "snapshot",
+			sessions: host.snapshot().sessions.map(session => ({
+				id: session.id,
+				connection: session.connection,
+				userTexts: session.messages.filter(message => message.role === "user").map(message => message.text),
+			})),
+		});
+	}
+}
