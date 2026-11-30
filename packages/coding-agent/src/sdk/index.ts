@@ -47,7 +47,7 @@ export {
 	type SessionHandoverTarget,
 	type SessionHandoverWaitOptions,
 } from "../session/session-handover";
-export { getSessionMessageEntryId } from "../session/session-manager";
+export { getSessionMessageEntryId, isTranscriptBusy } from "../session/session-manager";
 // Session ownership (design §2.6, §3.3): who holds a session for writing, and the refusal enforce raises.
 export {
 	probeSessionOwners,
@@ -57,6 +57,7 @@ export {
 	type SessionOwnerHolder,
 	type SessionOwnerProbe,
 	type SessionOwnerSurface,
+	SessionOwnershipError,
 	type SessionOwnerUnknownReason,
 	sessionOwnerHolderPhrase,
 } from "../session/session-ownership";

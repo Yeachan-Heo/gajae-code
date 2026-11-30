@@ -1992,7 +1992,7 @@ function isPreWriteIdentityRefusal(error: unknown): boolean {
  * The native write gave up waiting for another writer's hold on the transcript, before writing
  * anything. A retryable refusal: it neither latches a persistence failure nor stops the writer.
  */
-function isTranscriptBusy(error: unknown): boolean {
+export function isTranscriptBusy(error: unknown): boolean {
 	return error instanceof Error && error.message === "transcript_busy";
 }
 
