@@ -132,9 +132,17 @@ async function fixture(options: { releaseTimings?: Partial<ReleaseTimings> } = {
 		});
 	let host = createHost();
 	await host.initialize();
+	// A test that makes a teardown fail for good expects the Host's close to report it.
+	let failedTeardown: CreateAgentSessionResult["session"] | undefined;
 	cleanups.push(async () => {
-		await host.close();
-		await Promise.all(created.map(result => result.session.awaitDisposeCompletion()));
+		await host.close().catch(error => {
+			if (!failedTeardown) throw error;
+		});
+		await Promise.all(
+			created
+				.filter(result => result.session !== failedTeardown)
+				.map(result => result.session.awaitDisposeCompletion()),
+		);
 		await fs.rm(directory, { recursive: true, force: true });
 	});
 	const request = async (method: DesktopRequest["method"], params: Record<string, unknown> = {}) => {
@@ -188,6 +196,10 @@ async function fixture(options: { releaseTimings?: Partial<ReleaseTimings> } = {
 			await host.initialize();
 		},
 		close: () => host.close(),
+		/** `session`'s teardown was made to fail for good: the cleanup does not wait on it. */
+		expectFailedTeardown: (session: CreateAgentSessionResult["session"]) => {
+			failedTeardown = session;
+		},
 	};
 }
 
@@ -503,17 +515,64 @@ describe.if(ownershipPeersSupported)("the app and a terminal on one session", ()
 		});
 	}, 60_000);
 
-	test("a dispose that fails while letting go still frees the claim; the SDK finishes the teardown", async () => {
+	test("a teardown that outlasts the dispose deadline is joined: selecting the conversation again waits for it", async () => {
 		const h = await fixture({ releaseTimings: { deselectGraceMs: 50, sweepMs: 50 } });
 		const live = h.created.at(-1)!.session;
-		// The host's dispose call fails (as when it passes its deadline) before any teardown starts.
-		vi.spyOn(live, "dispose").mockRejectedValueOnce(new Error("Dispose passed its deadline"));
+		live.setDisposeTimeoutForTests(50);
+		// Closing the transcript writer takes longer than the dispose call's deadline.
+		const closing = Promise.withResolvers<void>();
+		const finishClose = Promise.withResolvers<void>();
+		const joinReaders = live.sessionManager.joinCwdReaders.bind(live.sessionManager);
+		let closedWithOpens: number | undefined;
+		vi.spyOn(live.sessionManager, "joinCwdReaders").mockImplementation(async () => {
+			closing.resolve();
+			await finishClose.promise;
+			closedWithOpens = h.created.length;
+			return joinReaders();
+		});
+		const other = await h.call<DesktopSession>("session.create", { projectId: h.project.id });
+		await h.call("session.select", { sessionId: other.id });
+		await closing.promise;
+		const opens = h.created.length;
+		// The user goes back to it while the old writer is still closing, past the dispose deadline.
+		const back = h.call<DesktopSession>("session.select", { sessionId: h.session.id });
+		await Bun.sleep(300);
+		finishClose.resolve();
+		expect((await back).connection).toEqual({ state: "connected" });
+		// No new writer was opened while the old one was still closing.
+		expect(closedWithOpens).toBe(opens);
+		expect(h.created.length).toBe(opens + 1);
+	}, 60_000);
+
+	test("a teardown that throws after the transcript writer closed still ends the claim, so a terminal can open it", async () => {
+		const h = await fixture({ releaseTimings: { deselectGraceMs: 50, sweepMs: 50 } });
+		const live = h.created.at(-1)!.session;
+		// Closing the session manager fails for good in its last steps, after the writer is closed:
+		// once the close has begun, the first read of whether the session persists throws.
+		const manager = live.sessionManager;
+		const persists = Object.getOwnPropertyDescriptor(manager, "persist");
+		const closeStrict = manager.closeStrict.bind(manager);
+		let closing = false;
+		vi.spyOn(manager, "closeStrict").mockImplementation(() => {
+			closing = true;
+			return closeStrict();
+		});
+		Object.defineProperty(manager, "persist", {
+			configurable: true,
+			get: () => {
+				if (closing) throw new Error("late close step failed");
+				return persists?.value;
+			},
+		});
 		const other = await h.call<DesktopSession>("session.create", { projectId: h.project.id });
 		await h.call("session.select", { sessionId: other.id });
 		expect(await untilFree(h.sdkSessionId)).toBe("free");
 		expect(await resumeInTerminal({ file: h.file, cwd: h.projectDir, agentDir: h.agentDir })).toMatchObject({
 			status: "opened",
 		});
+		// The teardown failed for good, as it was made to, and the Host's close reports it.
+		await expect(live.awaitDisposeCompletion()).rejects.toThrow();
+		h.expectFailedTeardown(live);
 	}, 60_000);
 
 	test("a conversation running a turn is never let go of on its own; it is once the turn ends", async () => {

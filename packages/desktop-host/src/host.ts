@@ -673,6 +673,8 @@ export interface HostOptions {
 /** A close stops its runs on a budget: a wedged abort must not strand the folder's queue. */
 const CLOSE_ABORT_TIMEOUT_MS = 5_000;
 const CLOSE_TEARDOWN_TIMEOUT_MS = 15_000;
+/** How long letting go of one writer waits for the SDK's teardown past the dispose call's deadline. */
+const RETIRE_TEARDOWN_MS = 15_000;
 
 /** Resolves like the promise, or rejects once the budget signal fires. */
 function bounded<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
@@ -2296,6 +2298,38 @@ export class DesktopHost {
 		live.unsubscribeActivity = live.activity.onChange(() => this.#scheduleActivity(live));
 		this.#scheduleActivity(live);
 	}
+	/**
+	 * Disposes a writer the app lets go of (Release, the automatic release, a stale copy's reload)
+	 * and joins the SDK's own teardown, not only the dispose call's deadline: the teardown closes
+	 * the transcript writer and ends the claim, and a reopen should not start beside it. The wait
+	 * is bounded (RETIRE_TEARDOWN_MS), a trade-off: a teardown that never ends cannot wedge the
+	 * conversation, but past the limit a reopen may start while the old writer is still closing.
+	 * The claim does not refuse that reopen (a process shares its own claims); the SDK does, while
+	 * the old session's job manager still holds the session id, so the select fails and can be
+	 * retried rather than opening a second writer.
+	 */
+	async #retireWriter(live: LiveSession): Promise<void> {
+		let failure: { error: unknown } | undefined;
+		try {
+			await this.#disposeLive(live);
+		} catch (error) {
+			failure = { error };
+		}
+		const limit = Promise.withResolvers<never>();
+		const timer = setTimeout(
+			() => limit.reject(new Error("The conversation's teardown did not finish in time")),
+			RETIRE_TEARDOWN_MS,
+		);
+		timer.unref?.();
+		try {
+			await Promise.race([live.sdk.awaitDisposeCompletion(), limit.promise]);
+		} catch (error) {
+			failure ??= { error };
+		} finally {
+			clearTimeout(timer);
+		}
+		if (failure) throw failure.error;
+	}
 	async #disposeLive(live: LiveSession): Promise<void> {
 		live.titleAbort?.abort();
 		this.#retiredLive.add(live);
@@ -3215,8 +3249,8 @@ export class DesktopHost {
 			this.#retiredLive.add(live);
 			live.queued.clear();
 			try {
-				// Persists the final view and saves the catalog; disposing the session ends its claim.
-				await this.#disposeLive(live);
+				// Persists the final view and saves the catalog; the session's teardown ends its claim.
+				await this.#retireWriter(live);
 			} catch (error) {
 				failures.push(error);
 			}
@@ -3263,9 +3297,9 @@ export class DesktopHost {
 		void (async () => {
 			try {
 				this.#cancelQuestions(live);
-				// A dispose that fails its deadline still ends the claim: the SDK keeps tearing the session
-				// down, and #disposeCandidate waits for that teardown, not only for the deadline.
-				await this.#disposeLive(live);
+				// A select meanwhile waits for this (#open joins #autoReleasing), so it does not reopen the
+				// conversation beside the old writer's teardown, within #retireWriter's bounded wait.
+				await this.#retireWriter(live);
 				// Its history stays shown, from the transcript, until a select takes it again.
 				await this.#loadReadOnly(live.metadata);
 			} catch (error) {
@@ -3520,9 +3554,12 @@ export class DesktopHost {
 			this.#retiredLive.add(live);
 			try {
 				this.#cancelQuestions(live);
-				await this.#disposeLive(live);
+				// The new copy opens once the old one's writer is closed, or #retireWriter's bounded wait ends.
+				await this.#retireWriter(live);
 			} catch (error) {
-				console.error(`Desktop could not fully release a stale conversation copy: ${this.#diagnostic(error)}`);
+				logger.error("Desktop could not fully release a stale conversation copy", {
+					error: this.#diagnostic(error),
+				});
 			}
 			try {
 				return await this.#load(metadata);
