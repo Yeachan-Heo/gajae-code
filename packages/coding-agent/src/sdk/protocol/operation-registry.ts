@@ -406,6 +406,17 @@ function controlErrors(id: string): string[] {
 			"live_session",
 		],
 		C08: ["action_claimed", "terminal_uncertain"],
+		// After a refused turn start, enforce refuses every later transcript write of that session with
+		// the same `live_session` and holder. These rows reach such a write and let its refusal through:
+		// a plan-mode entry (C10), a thinking change (C15, C16), a bash result while idle (C25) and a
+		// service tier (C41). C37 can reach it through the reload's switch, whose target another process
+		// may hold. Appended, as above.
+		C10: ["invalid_request", "busy", "live_session"],
+		C15: ["invalid_request", "busy", "live_session"],
+		C16: ["invalid_request", "busy", "live_session"],
+		C25: ["invalid_request", "busy", "live_session"],
+		C37: ["invalid_request", "busy", "live_session"],
+		C41: ["invalid_request", "busy", "live_session"],
 		C13: ["invalid_request", "busy", "default_model_selection_recovery"],
 		C36: ["revision_conflict", "secret_input_forbidden"],
 		C38: ["authentication_failed", "provider_required"],
