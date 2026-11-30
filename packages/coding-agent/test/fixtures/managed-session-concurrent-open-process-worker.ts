@@ -28,7 +28,7 @@ process.on("message", (message: unknown) => {
 });
 const send = (event: string, detail: Record<string, unknown> = {}) => process.send!({ worker, event, ...detail });
 
-/** A legacy append and flush, reported as the id it wrote or the error class that refused it. */
+/** An append and flush, reported as the id it wrote or the error class that refused it. */
 async function legacyAppend(
 	target: SessionManager,
 	message: Parameters<SessionManager["appendMessage"]>[0],
@@ -112,7 +112,7 @@ try {
 		manager = await SessionManager.open(file, destination);
 	} catch (error) {
 		if (scenario === "finalize") throw error;
-		// A peer's legacy append changed the transcript under this open's hydration snapshot.
+		// A peer's append changed the transcript under this open's hydration snapshot.
 		// The open refuses it; a fresh open reads the transcript as it now stands.
 		send("open-refused", { error: error instanceof Error ? error.message : String(error) });
 		SessionManagerTestHooks.beforeExistingSessionHydration = undefined;
@@ -148,7 +148,7 @@ try {
 			phase = "stale-finalize";
 			const stale = await manager.finalizeWritableOpen();
 			send("stale-finalized", { outcome: stale, leaf: manager.getLeafId(), bytes: await Bun.file(file).text() });
-			// Its next legacy append is refused by the expected-identity fence before it writes.
+			// Its next append is refused by the expected-identity fence before it writes.
 			await gates.get("append")!.promise;
 			phase = "append";
 			const message = { role: "user" as const, content: "refused legacy append", timestamp: 4 };

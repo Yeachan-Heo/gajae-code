@@ -4,14 +4,11 @@ import * as path from "node:path";
 import { ManagedAppendIdentityMismatchError } from "../src/session/internal/managed-session-storage";
 import { SessionManager } from "../src/session/session-manager";
 
-// Current storage behavior, characterized before any shared-writer work. Several
-// earlier planning conclusions came from fixtures that never persisted at all, so
-// every precondition here is asserted rather than assumed.
-//
-// Two cases deliberately assert behavior the shared-branch work intends to replace:
-// the deleted-transcript recreation case and the latched-rejection case. They are the
-// red tests for the later phases and must be inverted, not deleted, when those phases
-// land.
+// The managed transcript's storage contract: when a transcript is created, what a
+// reopen keeps, and how the expected-identity fence treats a writer whose view is
+// stale (docs/session-ownership.md, "Managed-store protections"). Earlier conclusions
+// came from fixtures that never persisted at all, so every precondition here is
+// asserted rather than assumed.
 
 const roots: string[] = [];
 const managers: SessionManager[] = [];
@@ -64,7 +61,7 @@ async function persistSession(
 	return { manager, file, rootId, tipId };
 }
 
-describe("shared session transcript contract", () => {
+describe("managed transcript contract", () => {
 	it("does not create a transcript before durable admission", async () => {
 		const { cwd, agentDir } = await makeWorkspace();
 		const manager = createManager(cwd, agentDir);
@@ -134,9 +131,8 @@ describe("shared session transcript contract", () => {
 		// mtime/ctime drift when dev/ino/nlink/size/sha256 match; changing either would
 		// quietly re-couple this assertion to the moved transcript instead of the latch.
 		await Bun.write(file, beforeA);
-		// Every later send from the same process fails the same way: recovery today is
-		// reopen or replace the manager, not retry. Phase C must decide which of those
-		// the shared path requires.
+		// Every later send from the same process fails the same way: recovery is to
+		// reopen or replace the manager, not retry.
 		expect(() => b.appendMessage(user("from B again", 5))).toThrow(ManagedAppendIdentityMismatchError);
 		expect(b.getLeafId()).toBe(sharedParent);
 		const committed = await Bun.file(file).text();
@@ -157,9 +153,8 @@ describe("shared session transcript contract", () => {
 	});
 
 	it("recreates a deleted transcript from the resident graph", async () => {
-		// Red test for the later phases: a stale writer treats a deleted transcript as
-		// a missing predecessor and republishes the whole resident graph through the
-		// rewrite path. Deletion must become lifecycle-authorized instead.
+		// A writer treats a deleted transcript as a missing predecessor and republishes
+		// the whole resident graph through the rewrite path.
 		const { cwd, agentDir } = await makeWorkspace();
 		const { file } = await persistSession(cwd, agentDir);
 		const b = await openManager(file, cwd, agentDir);

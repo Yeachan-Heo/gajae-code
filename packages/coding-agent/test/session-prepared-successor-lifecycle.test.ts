@@ -32,7 +32,7 @@ async function fresh() {
 	return { root, cwd, destination, a, file: a.getSessionFile()! };
 }
 
-/** A source session persisted through the legacy route. */
+/** A source session persisted to disk. */
 async function persisted() {
 	const fixture = await fresh();
 	fixture.a.appendMessage(user("root"));
@@ -45,7 +45,7 @@ async function bytesAt(file: string): Promise<Buffer> {
 	return Buffer.from(await Bun.file(file).arrayBuffer());
 }
 
-describe("shared lifecycle admission", () => {
+describe("prepared successor lifecycle", () => {
 	it.skipIf(process.platform !== "darwin" && process.platform !== "linux")(
 		"propagates populated successor cleanup_pending while retaining its transcript and retired namespace",
 		async () => {
@@ -156,7 +156,7 @@ describe("shared lifecycle admission", () => {
 		expect(a.getLeafId()).toBe(entry);
 	});
 
-	it("still prepares and adopts an ordinary non-shared branch", async () => {
+	it("still prepares and adopts an ordinary branch", async () => {
 		const { a, file } = await fresh();
 		const first = a.appendMessage(user("ordinary root"));
 		await a.ensureOnDisk();

@@ -99,8 +99,8 @@ function snapshot(session: AgentSession) {
 	});
 }
 
-describe("shared AgentSession control admission", () => {
-	it("retains shared read-only and genuine no-op controls", async () => {
+describe("AgentSession control writes", () => {
+	it("leaves the session unchanged for read-only and genuine no-op controls", async () => {
 		const f = await fixture();
 		f.manager.appendMessage(user("local"));
 		await f.manager.flush();

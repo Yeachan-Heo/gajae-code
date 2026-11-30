@@ -102,10 +102,10 @@ function configureRoleCycle(f: { settings: Settings; initial: Model; selected: M
 	return roles;
 }
 
-describe("shared temporary model control", () => {
+describe("temporary model control", () => {
 	for (const optedIn of [false, true]) {
-		// #7824: an adopted session keeps using shared publication, and a persistent cycle
-		// publishes additively instead of staging a transcript rewrite.
+		// #7824: a persistent role cycle of an adopted session publishes additively instead
+		// of staging a transcript rewrite.
 		it(`publishes ${optedIn ? "persistent" : "temporary"} role cycles of an adopted session additively`, async () => {
 			const f = await fixture();
 			const roles = configureRoleCycle(f);

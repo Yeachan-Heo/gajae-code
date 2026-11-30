@@ -4,8 +4,8 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { type FileEntry, parseSessionEntries, SessionManager } from "../src/session/session-manager";
 
-// A root TUI publishes every message through the legacy route. A graph successor (fork or
-// branch) is prepared as a new session that leaves the source transcript untouched.
+// A graph successor (fork or branch) of a root TUI session is prepared as a new session
+// that leaves the source transcript untouched.
 
 const roots: string[] = [];
 const managers: SessionManager[] = [];
@@ -34,7 +34,7 @@ afterEach(async () => {
 });
 
 async function fresh() {
-	const root = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-shared-graph-successor-"));
+	const root = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-session-graph-successor-"));
 	roots.push(root);
 	const cwd = path.join(root, "workspace");
 	const agentDir = path.join(root, "agent");
@@ -68,7 +68,7 @@ async function twoSharedPrompts() {
 const bytesAt = async (file: string) => Buffer.from(await Bun.file(file).arrayBuffer());
 const readEntries = async (file: string): Promise<FileEntry[]> => parseSessionEntries(await Bun.file(file).text());
 
-describe("graph successors after root shared append", () => {
+describe("graph successors of a root TUI session", () => {
 	it("prepares a whole-session fork without touching the source", async () => {
 		const { manager, file, sourceId, p1, r1, p2, r2 } = await twoSharedPrompts();
 		const artifacts = file.slice(0, -6);
@@ -135,7 +135,7 @@ const IMAGE = Buffer.alloc(96 * 1024, 7).toString("base64");
 
 /**
  * Thinking, a tool call and result, an image, compaction, model changes, a label and an
- * OpenAI Responses reply with replay metadata, written through the legacy appends. Returns
+ * OpenAI Responses reply with replay metadata, written through ordinary appends. Returns
  * the label's id, the parent of the selected prompt.
  */
 async function mixedHistory(manager: SessionManager): Promise<string> {
