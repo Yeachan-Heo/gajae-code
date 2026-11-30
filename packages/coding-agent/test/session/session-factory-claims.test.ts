@@ -1613,7 +1613,11 @@ async function compactableConversation(cwd: string, destination: SessionDestinat
  * outcome is `held`. `kind` picks gjc's managed store or a `--session-dir` transcript, which has no
  * identity fence underneath, so only the claim keeps A from appending beside B.
  */
-async function heldAfterRefusedTurn(kind: "managed" | "explicit", config: Partial<AgentSessionConfig> = {}) {
+async function heldAfterRefusedTurn(
+	kind: "managed" | "explicit",
+	config: Partial<AgentSessionConfig> = {},
+	beforeHolder?: (session: AgentSession) => Promise<void>,
+) {
 	const place = await workspace();
 	const destination =
 		kind === "managed" ? place.destination : SessionManager.explicitDestination(path.join(place.root, "explicit"));
@@ -1626,6 +1630,7 @@ async function heldAfterRefusedTurn(kind: "managed" | "explicit", config: Partia
 	// The conversation in memory too, as a resumed session has it, so a clear has history to drop.
 	turn.session.agent.replaceMessages(manager.buildSessionContext().messages);
 	stall.on = false;
+	await beforeHolder?.(turn.session);
 	const pid = await holdInAnotherProcess(id);
 	setSystemTime(Date.now() + RECLAIM_BACKOFF_BASE_MS + 1);
 	await expect(turn.session.prompt("refused")).rejects.toMatchObject({ code: "session_held", holder: { pid } });
@@ -1718,18 +1723,48 @@ describe.if(supported)("history transitions on a session another process now hol
 		expect(await fs.readFile(file)).toEqual(before);
 	});
 
-	it("an active-tool change that records an MCP selection, or an MCP server control, is refused before it applies", async () => {
-		const lookup = {
-			name: "mcp__held_lookup",
-			label: "Lookup",
-			description: "An MCP tool whose selection the session records",
-			parameters: z.object({}),
-			mcpServerName: "held",
-			mcpToolName: "lookup",
-			async execute(): Promise<never> {
-				throw new Error("not called");
+	/** An MCP tool whose selection the session records. */
+	const mcpTool = (tool: string) => ({
+		name: `mcp__held_${tool}`,
+		label: tool,
+		description: "An MCP tool whose selection the session records",
+		parameters: z.object({}),
+		mcpServerName: "held",
+		mcpToolName: tool,
+		async execute(): Promise<never> {
+			throw new Error("not called");
+		},
+	});
+
+	it("a selection change that only reorders the MCP tools is refused before it applies", async () => {
+		const [first, second] = [mcpTool("first"), mcpTool("second")];
+		const { session, manager, file, pid, before } = await heldAfterRefusedTurn(
+			"explicit",
+			{
+				mcpDiscoveryEnabled: true,
+				toolRegistry: new Map([
+					[first.name, first],
+					[second.name, second],
+				]),
+				rebuildSystemPrompt: async names => ({ systemPrompt: [`tools:${names.join(",")}`] }),
 			},
-		};
+			// Recorded while the claim is unknown (the open timed out), before the holder claims.
+			async session => session.setActiveToolsByName([first.name, second.name]),
+		);
+		const tools = session.getActiveToolNames();
+		expect(tools).toEqual([first.name, second.name]);
+		// The save compares in order, so a reorder is a selection it records: refused before it applies.
+		await expect(session.setActiveToolsByName([second.name, first.name])).rejects.toMatchObject({
+			code: "session_held",
+			holder: { pid },
+		});
+		expect([session.getActiveToolNames(), session.getSelectedMCPToolNames()]).toEqual([tools, tools]);
+		await manager.flush();
+		expect(await fs.readFile(file)).toEqual(before);
+	});
+
+	it("an active-tool change that records an MCP selection, or an MCP server control, is refused before it applies", async () => {
+		const lookup = mcpTool("lookup");
 		const { session, manager, file, pid, before } = await heldAfterRefusedTurn("explicit", {
 			mcpDiscoveryEnabled: true,
 			toolRegistry: new Map([[lookup.name, lookup]]),

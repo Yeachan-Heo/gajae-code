@@ -3312,13 +3312,6 @@ function framePlanModeDisplayPath(value: string): string {
 const SAMPLING_SETTING_PATHS = ["temperature", "topP", "topK", "minP", "presencePenalty", "repetitionPenalty"] as const;
 
 /** Session transitions that change which branch or session a pending recap would be committed to. */
-/** Whether two tool-name lists name the same tools, in any order. */
-function sameNames(left: Iterable<string>, right: Iterable<string>): boolean {
-	const names = new Set(left);
-	const other = new Set(right);
-	return names.size === other.size && [...other].every(name => names.has(name));
-}
-
 const RECAP_INVALIDATING_TRANSITIONS: readonly string[] = [
 	"new-session",
 	"switch-session",
@@ -14043,9 +14036,39 @@ export class AgentSession {
 	}
 
 	#getSelectedDiscoveredBuiltinToolNames(): string[] {
-		return this.#selectRestorableDiscoveredBuiltinToolNames(this.#selectedDiscoveredToolNames).filter(name =>
-			this.getActiveToolNames().includes(name),
-		);
+		return this.#discoveredBuiltinToolNamesFrom(this.#selectedDiscoveredToolNames, this.getActiveToolNames());
+	}
+
+	#discoveredBuiltinToolNamesFrom(selected: Iterable<string>, active: readonly string[]): string[] {
+		return this.#selectRestorableDiscoveredBuiltinToolNames(selected).filter(name => active.includes(name));
+	}
+
+	/**
+	 * The MCP and discovered-tool selections a tool change records, from the selections and active
+	 * tools it leaves, and whether each differs, in order, from the previous one. `undefined` when no
+	 * selection is recorded. The save and the claim check before a change both read this.
+	 */
+	#selectionRecord(
+		previousMCP: string[],
+		previousDiscovered: string[],
+		next: {
+			readonly selectedMCP: Iterable<string>;
+			readonly selectedDiscovered: Iterable<string>;
+			readonly active: readonly string[];
+			readonly persistedMCP?: string[];
+		},
+	): { mcp: string[]; discovered: string[]; mcpChanged: boolean; discoveredChanged: boolean } | undefined {
+		if (!this.#mcpDiscoveryEnabled && this.#resolveEffectiveDiscoveryMode() !== "all") return undefined;
+		const mcp = next.persistedMCP ?? this.#selectedMCPToolNamesFrom(next.selectedMCP, next.active);
+		const discovered = this.#discoveredBuiltinToolNamesFrom(next.selectedDiscovered, next.active);
+		return {
+			mcp,
+			discovered,
+			mcpChanged: !this.#selectedMCPToolNamesMatch(previousMCP, mcp),
+			discoveredChanged:
+				this.#resolveEffectiveDiscoveryMode() === "all" &&
+				!this.#selectedMCPToolNamesMatch(previousDiscovered, discovered),
+		};
 	}
 
 	#persistSelectedMCPToolNamesIfChanged(
@@ -14053,19 +14076,19 @@ export class AgentSession {
 		previousSelectedDiscoveredBuiltinToolNames: string[],
 		nextPersistedMCPToolNames?: string[],
 	): void {
-		if (!this.#mcpDiscoveryEnabled && this.#resolveEffectiveDiscoveryMode() !== "all") return;
-		const nextSelectedMCPToolNames = nextPersistedMCPToolNames ?? this.getSelectedMCPToolNames();
-		const nextSelectedDiscoveredBuiltinToolNames = this.#getSelectedDiscoveredBuiltinToolNames();
-		const mcpSelectionChanged = !this.#selectedMCPToolNamesMatch(
-			previousSelectedMCPToolNames,
-			nextSelectedMCPToolNames,
-		);
-		const discoveredBuiltinSelectionChanged =
-			this.#resolveEffectiveDiscoveryMode() === "all" &&
-			!this.#selectedMCPToolNamesMatch(
-				previousSelectedDiscoveredBuiltinToolNames,
-				nextSelectedDiscoveredBuiltinToolNames,
-			);
+		const record = this.#selectionRecord(previousSelectedMCPToolNames, previousSelectedDiscoveredBuiltinToolNames, {
+			selectedMCP: this.#selectedMCPToolNames,
+			selectedDiscovered: this.#selectedDiscoveredToolNames,
+			active: this.getActiveToolNames(),
+			persistedMCP: nextPersistedMCPToolNames,
+		});
+		if (!record) return;
+		const {
+			mcp: nextSelectedMCPToolNames,
+			discovered: nextSelectedDiscoveredBuiltinToolNames,
+			mcpChanged: mcpSelectionChanged,
+			discoveredChanged: discoveredBuiltinSelectionChanged,
+		} = record;
 		if (!mcpSelectionChanged && !discoveredBuiltinSelectionChanged) return;
 		const mutationCorrelationId =
 			mcpSelectionChanged && discoveredBuiltinSelectionChanged ? crypto.randomUUID() : undefined;
@@ -15090,14 +15113,17 @@ export class AgentSession {
 	}
 
 	getSelectedMCPToolNames(): string[] {
+		return this.#selectedMCPToolNamesFrom(this.#selectedMCPToolNames, this.getActiveToolNames());
+	}
+
+	/** The MCP selection that `selected` and the active tools `active` make, as {@link getSelectedMCPToolNames} reads it. */
+	#selectedMCPToolNamesFrom(selected: Iterable<string>, active: readonly string[]): string[] {
 		if (!this.#mcpDiscoveryEnabled) {
-			return this.getActiveToolNames().filter(
+			return active.filter(
 				name => isMCPToolName(name) && this.#toolRegistry.has(name) && !this.#mandatoryMCPToolNames.has(name),
 			);
 		}
-		return this.#filterSelectableMCPToolNames(this.#selectedMCPToolNames).filter(
-			name => !this.#mandatoryMCPToolNames.has(name),
-		);
+		return this.#filterSelectableMCPToolNames(selected).filter(name => !this.#mandatoryMCPToolNames.has(name));
 	}
 
 	// ── Generic tool discovery (covers built-in + MCP + extension) ────────────
@@ -15616,20 +15642,19 @@ export class AgentSession {
 		}
 		// A selection this call would record is refused before the tool set changes, so a refused call
 		// (a session another process holds) leaves the tools as the transcript has them.
-		if (
-			options?.persistMCPSelection !== false &&
-			(this.#mcpDiscoveryEnabled || this.#resolveEffectiveDiscoveryMode() === "all") &&
-			(!sameNames(
+		if (options?.persistMCPSelection !== false) {
+			const record = this.#selectionRecord(
 				previousSelectedMCPToolNames,
-				options?.persistedMCPToolNames ??
-					this.#filterSelectableMCPToolNames(nextSelectedMCPToolNames).filter(
-						name => !this.#mandatoryMCPToolNames.has(name),
-					),
-			) ||
-				(this.#resolveEffectiveDiscoveryMode() === "all" &&
-					!sameNames(previousSelectedDiscoveredBuiltinToolNames, nextSelectedDiscoveredBuiltinToolNames)))
-		)
-			this.#assertSessionClaimAdmitsWrite();
+				previousSelectedDiscoveredBuiltinToolNames,
+				{
+					selectedMCP: nextSelectedMCPToolNames,
+					selectedDiscovered: nextSelectedDiscoveredBuiltinToolNames,
+					active: tools.map(tool => tool.name),
+					persistedMCP: options?.persistedMCPToolNames,
+				},
+			);
+			if (record?.mcpChanged || record?.discoveredChanged) this.#assertSessionClaimAdmitsWrite();
+		}
 		const signature = this.#computeAppliedToolSignature(validToolNames, tools);
 		const promptRelevantToolsChanged =
 			signature !== (this.#pendingAppliedToolSignature ?? this.#lastAppliedToolSignature);
