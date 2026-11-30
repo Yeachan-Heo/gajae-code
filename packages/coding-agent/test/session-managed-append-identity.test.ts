@@ -138,6 +138,27 @@ it.each([
 	}
 });
 
+it("keeps a message's previous entry id when appending it again is refused", async () => {
+	const root = await makeRoot();
+	const manager = SessionManager.create(root, SessionManager.managedDestination(root, path.join(root, "agent")));
+	try {
+		const message = { role: "user" as const, content: "original", timestamp: 1 };
+		const durableId = manager.appendMessage(message);
+		await manager.ensureOnDisk();
+		const file = manager.getSessionFile();
+		if (!file) throw new Error("Missing transcript");
+		await replaceTranscript(file);
+
+		expect(() => manager.appendMessage(message)).toThrow(ManagedAppendIdentityMismatchError);
+
+		// The refused attempt's id is gone; the entry the message already owns is not.
+		expect(getSessionMessageEntryId(message)).toBe(durableId);
+		expect(manager.getEntry(durableId)).toBeDefined();
+	} finally {
+		await manager.closeStrict();
+	}
+});
+
 it("retains close_unknown for a genuine managed append I/O failure", async () => {
 	const root = await makeRoot();
 	const manager = SessionManager.create(root, SessionManager.managedDestination(root, path.join(root, "agent")));
