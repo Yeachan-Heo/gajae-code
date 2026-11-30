@@ -526,6 +526,29 @@ which returns the `SessionOwnershipError` (the owners directory failed a safety 
 retry when anything they read is a write whose outcome is uncertain (it may have landed), or
 when the error wraps more errors than they read (16), since one could hide past that.
 
+**Remote control of an embedding's sessions.** An embedding publishes an SDK endpoint per
+session, as the terminal does, when it leaves `sdkHostModeSupported` on (the default). Remote
+clients (ACP, `gjc sdk`, chat daemons) then attach through the broker to the process that
+holds the session, and their prompts run in the embedding's own `AgentSession`.
+- `createEmbeddedAgentSession({ primaryControlSurface: "cli" })` keeps the embedding's UI the
+  session's primary control surface. ACP then attaches beside it, does not install its own
+  permission provider, and its `session/close` only detaches.
+- A process that serves several sessions must not be closed for one of them. Pass
+  `initializeUI({ onSessionClose })` to answer a broker `session.close` of the session in place:
+  - throw an error with `code: "busy"` to refuse an `ifIdle` close;
+  - otherwise resolve, then dispose the session once the SDK calls `onShutdown`.
+  The broker closes such a session only through its endpoint, never signals the process, and
+  answers `close_refused` when the owner cannot take the close. A broker that predates this would
+  signal the process: publish endpoints only while `brokerSupportsOwnerSessionClose(agentDir)` is
+  true (it starts the broker on demand), and leave `sdkHostModeSupported` off otherwise.
+- An embedding that sanitizes its own `process.env` names the environment a broker it launches
+  starts from with `setBrokerLaunchEnvironment(env)`. The broker outlives the embedding and
+  launches hosts for other sessions, which should see the user's environment as a
+  terminal-launched broker's hosts do.
+- `sdkEndpointAttachedClients(sessionId)` counts the clients attached to the endpoint, leaving
+  out observer-only sockets (an idle chat daemon). Use it to keep a session open while a remote
+  client is attached.
+
 `initializeUI(options)` binds the host UI through SDK-owned extension initialization;
 embedders do not import terminal runtime initialization or completion providers.
 `releaseResources()` joins actual session disposal before closing the embedding's
