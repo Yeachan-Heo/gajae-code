@@ -957,11 +957,20 @@ suite("Providers panel interactions", () => {
 	}, 60000);
 
 	test("the narrow layout follows the panel's width: the dialog in a 480 px window and the showcase's narrow frame", async () => {
+		// Narrow is read from where things land, not from a computed keyword (browsers serialize
+		// `align-items` differently): the status and tags narrower than the row's meta start at its
+		// left edge (in the wide layout they end at its right edge).
 		const narrowLayout = (page: Page, scope: string) =>
-			page.$eval(`${scope} .providers-panel`, panel => ({
-				width: Math.round(panel.getBoundingClientRect().width),
-				narrow: getComputedStyle(panel.querySelector(".provider-row-meta")!).alignItems === "flex-start",
-			}));
+			page.$eval(`${scope} .providers-panel`, panel => {
+				const meta = panel.querySelector(".provider-row-meta")!.getBoundingClientRect();
+				const inner = [...panel.querySelector(".provider-row-meta")!.children]
+					.map(item => item.getBoundingClientRect())
+					.filter(item => item.width < meta.width - 1);
+				return {
+					width: Math.round(panel.getBoundingClientRect().width),
+					narrow: inner.length > 0 && inner.every(item => Math.abs(item.left - meta.left) < 1),
+				};
+			});
 		const dialogPanel: Record<number, { width: number; narrow: boolean }> = {};
 		for (const width of [390, 480, 481]) {
 			const { context, page } = await fixture(width, { dialog: true });
