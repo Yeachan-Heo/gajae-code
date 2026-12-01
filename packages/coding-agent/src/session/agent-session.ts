@@ -2567,6 +2567,12 @@ type QueueFollowUpOptions = {
 	onPromoted?: (promotion: { startsOwnRun?: boolean; removed?: boolean }) => void;
 	onQueuedRunStartFailed?: (failure: QueuedRunStartFailure) => void;
 	sdkRunToken?: string;
+	/**
+	 * `sdkRunToken` is the running SDK run's, inherited by a message this session produced (an
+	 * extension's or a continuation's), not one a remote client sent: it correlates the message
+	 * with that run but is not remote input (`isSdkRunActive`).
+	 */
+	sdkRunTokenInherited?: boolean;
 	onQueued?: (message: AgentMessage) => void;
 	scheduleNonAdmittedWake?: boolean;
 	onQueuedAfterAdmission?: (message: AgentMessage, cancelQueued: () => boolean) => void;
@@ -4248,6 +4254,7 @@ export class AgentSession {
 	}
 	#resetActiveSdkRunOwnership(): void {
 		this.#activeSdkRunToken = undefined;
+		this.#activeRunRemoteInput = false;
 		this.#activeAttemptScope = undefined;
 		this.#activeLogicalRunId = undefined;
 	}
@@ -4713,6 +4720,14 @@ export class AgentSession {
 	#sdkRunCohortsByAttemptScope = new WeakMap<AttemptScope, string[]>();
 	#lifecycleScopesByAttemptScope = new WeakMap<AttemptScope, AttemptScope>();
 	#activeSdkRunToken: string | undefined;
+	/**
+	 * Whether the run that holds `#activeSdkRunToken` carries a remote client's message. The token
+	 * correlates SDK work with a run, and a message this session produced inherits it; remote input
+	 * is decided where a run starts or takes in queued messages (`isSdkRunActive`).
+	 */
+	#activeRunRemoteInput = false;
+	/** Queued messages whose SDK token was inherited from the running SDK run, not sent remotely. */
+	readonly #inheritedSdkRunTokenMessages = new WeakSet<AgentMessage>();
 	#activeAttemptScope: AttemptScope | undefined;
 	#attemptAuthority!: AttemptScopeAuthority;
 	#attemptRecordStore!: AttemptRecordStore;
@@ -7017,6 +7032,7 @@ export class AgentSession {
 					createDisplayEntry: false,
 					trackExternalFollowUp: false,
 					sdkRunToken: this.#activeSdkRunToken,
+					sdkRunTokenInherited: true,
 				}).catch(error => {
 					this.#settleDeliveredOwnedRegistrations([message]);
 					logger.warn("Owned streaming follow-up was rejected", { error: String(error) });
@@ -7376,6 +7392,7 @@ export class AgentSession {
 				this.#sdkRunTokensByAttemptScope.set(this.#activeAttemptScope, consumedSdkRunTokenForCurrentRun);
 				this.#skipPostPromptRecoveryWaitByAttemptScope.add(this.#activeAttemptScope);
 				this.#activeSdkRunToken = consumedSdkRunTokenForCurrentRun;
+				if (messages.some(message => this.#isRemoteInputMessage(message))) this.#activeRunRemoteInput = true;
 			}
 			// Monitor task-notifications now carry the owned-completion envelope
 			// (see tools/monitor.ts), so the general drop + fresh-admission paths
@@ -7399,7 +7416,11 @@ export class AgentSession {
 							.find((token): token is string => token !== undefined)
 					: undefined;
 			this.#fireQueuedPromotionHooks(messages, promotion);
-			if (consumedSdkRunToken !== undefined) this.#activeSdkRunToken = consumedSdkRunToken;
+			if (consumedSdkRunToken !== undefined) {
+				this.#activeSdkRunToken = consumedSdkRunToken;
+				// A run of its own: remote only if a remote client sent one of the messages it takes.
+				this.#activeRunRemoteInput = messages.some(message => this.#isRemoteInputMessage(message));
+			}
 			// Dropped or in-run follow-ups have no later own-run acceptance callback;
 			// delete those tokens now. Own-run messages stay mapped until
 			// #scheduleAgentContinue.onRunAccepted binds the new attempt scope.
@@ -7426,6 +7447,7 @@ export class AgentSession {
 				this.#sdkRunTokensByAttemptScope.set(this.#activeAttemptScope, consumedSdkRunToken);
 				this.#skipPostPromptRecoveryWaitByAttemptScope.add(this.#activeAttemptScope);
 				this.#activeSdkRunToken = consumedSdkRunToken;
+				if (messages.some(message => this.#isRemoteInputMessage(message))) this.#activeRunRemoteInput = true;
 			}
 			this.#fireQueuedPromotionHooks(messages, promotion);
 		};
@@ -10697,7 +10719,17 @@ export class AgentSession {
 												this.#fireQueuedPromotionHooks(acceptance.consumedQueuedMessages, {
 													startsOwnRun: startsOwn,
 												});
-												if (startsOwn) this.#activeSdkRunToken = sdkRunToken;
+												const takesRemoteInput = acceptance.consumedQueuedMessages.some(message =>
+													this.#isRemoteInputMessage(message),
+												);
+												if (startsOwn) {
+													this.#activeSdkRunToken = sdkRunToken;
+													// A run of its own is remote when it takes a remote client's message,
+													// or continues the ownership of a run that was.
+													this.#activeRunRemoteInput =
+														takesRemoteInput ||
+														(inheritedSdkOwnership !== undefined && this.#activeRunRemoteInput);
+												} else if (takesRemoteInput) this.#activeRunRemoteInput = true;
 												this.#acceptSdkAttemptRun(
 													handle,
 													sdkRunToken,
@@ -13723,10 +13755,15 @@ export class AgentSession {
 	 * session's SDK endpoint: a run started by one (true from its `agent_start`), a run continuing
 	 * one, or a run a remote steer or follow-up joined (true from the moment it is consumed, so from
 	 * the `turn_start` of the turn it opens). A run the embedding started itself, its own queued
-	 * messages and extension-triggered turns are not.
+	 * messages and extension-triggered turns are not, even when such a message carries a remote
+	 * run's SDK correlation token (it was queued while that run unwound) and starts a run of its own.
 	 */
 	get isSdkRunActive(): boolean {
-		return this.#activeSdkRunToken !== undefined;
+		return this.#activeSdkRunToken !== undefined && this.#activeRunRemoteInput;
+	}
+	/** Whether a queued message is a remote client's: it carries an SDK token it did not inherit. */
+	#isRemoteInputMessage(message: AgentMessage): boolean {
+		return this.#sdkRunTokensByQueuedMessage.has(message) && !this.#inheritedSdkRunTokenMessages.has(message);
 	}
 
 	/** Native ingress state observed by Broker-owned revision admission. */
@@ -18815,6 +18852,8 @@ export class AgentSession {
 					else this.#acceptRunHandle(handle);
 					if (handle && options?.sdkRunToken) {
 						this.#activeSdkRunToken = options.sdkRunToken;
+						// Only SDK ingress hands a prompt its token: a remote client's prompt.
+						this.#activeRunRemoteInput = true;
 						promptSdkPublication = this.#sdkTerminalPublications.get(options.sdkRunToken)?.promise;
 					}
 					options?.onRunAccepted?.(handle);
@@ -19449,6 +19488,7 @@ export class AgentSession {
 			this.#deepInterviewGenuineUserMessageEpochs.set(message, epoch);
 		}
 		if (options?.sdkRunToken) this.#sdkRunTokensByQueuedMessage.set(message, options.sdkRunToken);
+		if (options?.sdkRunToken && options.sdkRunTokenInherited) this.#inheritedSdkRunTokenMessages.add(message);
 		// If older deferred work is waiting while the Agent is idle, release
 		// that head before parking this newer message. Otherwise the newer message
 		// would enter the live queue first and invert SDK FIFO ownership.
@@ -20024,6 +20064,7 @@ export class AgentSession {
 					createDisplayEntry: false,
 					trackExternalFollowUp: false,
 					sdkRunToken: this.#activeSdkRunToken,
+					sdkRunTokenInherited: true,
 					onPromoted: options.onQueuedPromoted,
 				});
 				if (this.#abortUnwind && !sequential) this.#abortUnwindSteerFallbacks.push(appMessage);
@@ -20056,6 +20097,7 @@ export class AgentSession {
 				createDisplayEntry: false,
 				trackExternalFollowUp: false,
 				sdkRunToken: this.#activeSdkRunToken,
+				sdkRunTokenInherited: true,
 				onPromoted: options?.onQueuedPromoted,
 			});
 			this.#bindCustomDisplayEntry(appMessage, "followUp");
@@ -33764,6 +33806,7 @@ export class AgentSession {
 			const previousDeferredSdkFollowUps = [...this.#deferredSdkFollowUps];
 			const previousTrackedQueuedInputs = [...this.#trackedQueuedInputs.values()];
 			const previousActiveSdkRunToken = this.#activeSdkRunToken;
+			const previousActiveRunRemoteInput = this.#activeRunRemoteInput;
 			const previousActiveAttemptScope = this.#activeAttemptScope;
 			const previousActiveLogicalRunId = this.#activeLogicalRunId;
 
@@ -34321,6 +34364,7 @@ export class AgentSession {
 				this.#scheduledHiddenNextTurnGeneration = previousScheduledHiddenNextTurnGeneration;
 				this.#deferredSdkFollowUps = previousDeferredSdkFollowUps;
 				this.#activeSdkRunToken = previousActiveSdkRunToken;
+				this.#activeRunRemoteInput = previousActiveRunRemoteInput;
 				this.#activeAttemptScope = previousActiveAttemptScope;
 				this.#activeLogicalRunId = previousActiveLogicalRunId;
 				this.agent.clearAllQueues();
