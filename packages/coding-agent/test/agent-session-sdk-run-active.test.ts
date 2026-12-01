@@ -13,6 +13,7 @@ import { TempDir } from "@gajae-code/utils";
 import { z } from "zod";
 import { ModelRegistry } from "../src/config/model-registry";
 import { type SettingPath, Settings } from "../src/config/settings";
+import { TtsrManager } from "../src/export/ttsr";
 import { createSdkRunCapability } from "../src/sdk/host/sdk-run-capability";
 import { AgentSession } from "../src/session/agent-session";
 import { AuthStorage } from "../src/session/auth-storage";
@@ -45,6 +46,7 @@ describe("isSdkRunActive", () => {
 		responses?: MockHandler[],
 		tools: AgentTool[] = [],
 		settingsOverrides: Partial<Record<SettingPath, unknown>> = {},
+		ttsrManager?: TtsrManager,
 	) {
 		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
 		if (!model) throw new Error("Expected bundled Anthropic test model to exist");
@@ -63,6 +65,7 @@ describe("isSdkRunActive", () => {
 			sessionManager: SessionManager.inMemory(),
 			settings,
 			modelRegistry: new ModelRegistry(authStorage),
+			ttsrManager,
 		});
 		const atRunStart: boolean[] = [];
 		const atTurnStart: boolean[] = [];
@@ -260,6 +263,76 @@ describe("isSdkRunActive", () => {
 		await session.waitForIdle();
 		expect(atCall).toEqual([false, true, true, false]);
 	}
+
+	it("keeps the embedding's own run remote through a TTSR resume after a remote steer joined it", async () => {
+		const atCall: boolean[] = [];
+		const current = () => session!;
+		const record =
+			(response: MockResponse): MockHandler =>
+			() => {
+				atCall.push(current().isSdkRunActive);
+				return response;
+			};
+		const toolStarted = Promise.withResolvers<void>();
+		const gate = Promise.withResolvers<void>();
+		const tool: AgentTool = {
+			name: "wait",
+			label: "Wait",
+			description: "Waits for the test",
+			parameters: z.object({}),
+			async execute() {
+				toolStarted.resolve();
+				await gate.promise;
+				return { content: [{ type: "text", text: "waited" }] };
+			},
+		};
+		const ttsrManager = new TtsrManager({ interruptMode: "always", contextMode: "keep" });
+		ttsrManager.addRule({
+			name: "no-danger",
+			path: "/tmp/no-danger.md",
+			content: "Never pass --danger.",
+			condition: ["--danger"],
+			scope: ["text"],
+			repeatMode: "once",
+			_source: { provider: "test", providerName: "test", path: "/tmp/no-danger.md", level: "project" },
+		});
+		const built = buildSession(
+			0,
+			[
+				record({ content: [{ type: "toolCall", name: "wait", arguments: {} }] }),
+				// The turn the steer opens streams text an interrupting rule matches.
+				record({ content: ["about to pass --danger"] }),
+				record({ content: ["resumed answer"] }),
+				record({ content: ["local answer"] }),
+			],
+			[tool],
+			{},
+			ttsrManager,
+		);
+		session = built.session;
+		let interrupted = false;
+		session.subscribe(event => {
+			if (event.type === "ttsr_triggered") interrupted = true;
+		});
+		// The embedding's own run (no SDK token); a remote client steers into it while the tool runs.
+		const own = session.prompt("own prompt");
+		await toolStarted.promise;
+		await session.sendUserMessage("remote steer", {
+			deliverAs: "steer",
+			sdkRunCapability: createSdkRunCapability("remote-steer-ttsr"),
+		});
+		gate.resolve();
+		await own;
+		await session.waitForIdle();
+		expect(interrupted).toBe(true);
+		// The interrupted turn and its resume carry the steer's remote input.
+		expect(atCall).toEqual([false, true, true]);
+		expect(session.isSdkRunActive).toBe(false);
+		// The logical run ended: the embedding's next run is local.
+		await session.prompt("local prompt");
+		await session.waitForIdle();
+		expect(atCall).toEqual([false, true, true, false]);
+	});
 
 	/** A tool that waits for the test, or for the run to be aborted. */
 	function waitingTool() {
