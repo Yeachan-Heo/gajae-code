@@ -70,7 +70,7 @@ describe("installed ooo bridge flow", () => {
 				isStreaming: false,
 				queuedMessageCount: 0,
 			},
-			sessionManager: { getSessionId: () => "ooo-installed-flow", getLeafId: () => null, getBranch: () => [] },
+			sessionManager: { getSessionId: () => "ooo-installed-flow", getBranchGeneration: () => 0 },
 			pendingImages: [],
 			hasActiveBtw: () => false,
 			editor,
@@ -140,7 +140,7 @@ describe("installed ooo bridge flow", () => {
 		const onInputCallback = vi.fn();
 		const ctx = {
 			session: { extensionRunner: runner, isStreaming: false, isCompacting: false, queuedMessageCount: 0 },
-			sessionManager: { getSessionId: () => "ooo-installed-flow", getLeafId: () => null, getBranch: () => [] },
+			sessionManager: { getSessionId: () => "ooo-installed-flow", getBranchGeneration: () => 0 },
 			pendingImages: [],
 			hasActiveBtw: () => false,
 			editor,

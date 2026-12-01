@@ -8243,6 +8243,8 @@ export class SessionManager {
 	#memoryGuardCheckpointBlobs: Map<string, Buffer> | undefined;
 	#entryRevision = 0;
 	#leafRevision = 0;
+	/** See {@link getBranchGeneration}. */
+	#branchGeneration = 0;
 	/** Export/header cache invalidation contract; consumers may arrive after the revision field. */
 	#headerExportRevision = 0;
 	/** Label-view cache invalidation contract; consumers may arrive after the revision field. */
@@ -20909,6 +20911,7 @@ export class SessionManager {
 			timestamp: new Date().toISOString(),
 		};
 		this.#appendEntry(entry);
+		this.#branchGeneration++;
 		return entry.id;
 	}
 
@@ -21194,6 +21197,16 @@ export class SessionManager {
 
 	getLeafId(): string | null {
 		return this.#leafId;
+	}
+
+	/**
+	 * Moves whenever the active branch changes other than by appending a child of the current leaf:
+	 * tree navigation (`branch`, `resetLeaf`, `branchWithSummary`) and a context clear, whoever runs
+	 * it. Appends leave it alone, so work taken on a branch can tell whether that branch is still the
+	 * one it would land on. In memory only; it is not part of the transcript.
+	 */
+	getBranchGeneration(): number {
+		return this.#branchGeneration;
 	}
 
 	getLeafEntry(): SessionEntry | undefined {
@@ -22155,12 +22168,14 @@ export class SessionManager {
 		this.#assertRecoveryHydrationWritable();
 		if (this.#activateColdBranch(branchFromId)) {
 			this.#leafRevision++;
+			this.#branchGeneration++;
 			return;
 		}
 		this.#deactivateColdForBranchMutation();
 		if (!this.#resolveEntry(branchFromId)) throw new Error(`Entry ${branchFromId} not found`);
 		this.#leafId = branchFromId;
 		this.#leafRevision++;
+		this.#branchGeneration++;
 	}
 
 	/**
@@ -22173,6 +22188,7 @@ export class SessionManager {
 		this.#deactivateColdForBranchMutation();
 		this.#leafId = null;
 		this.#leafRevision++;
+		this.#branchGeneration++;
 	}
 
 	/**
@@ -22187,6 +22203,7 @@ export class SessionManager {
 			throw new Error(`Entry ${branchFromId} not found`);
 		}
 		this.#leafId = branchFromId;
+		this.#branchGeneration++;
 		const entry: BranchSummaryEntry = {
 			type: "branch_summary",
 			id: this.#generateEntryId(),

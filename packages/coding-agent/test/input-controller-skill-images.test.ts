@@ -43,8 +43,8 @@ function createContext(opts: {
 	const showWarning = vi.fn();
 	const sessionId = { current: "session-a" };
 	let cwdCalls = 0;
-	// The active history leaf and the entries from the root down to it, as getBranch reports them.
-	const leaf = { current: "leaf-1" as string | null, path: [{ id: "leaf-1" }] as { id: string }[] };
+	// The active history leaf and the session's branch generation, which tree navigation moves.
+	const leaf = { current: "leaf-1" as string | null, generation: 0 };
 
 	// The real editor reports onChange("") when its buffer is emptied, which defers
 	// a pendingImages reset to a microtask. A controller that reads the images
@@ -100,8 +100,7 @@ function createContext(opts: {
 			},
 			getSessionName: () => "named",
 			getSessionId: () => sessionId.current,
-			getLeafId: () => leaf.current,
-			getBranch: () => leaf.path,
+			getBranchGeneration: () => leaf.generation,
 		},
 		showError: vi.fn(),
 		showWarning,
@@ -131,7 +130,7 @@ function createContext(opts: {
 
 	function navigate() {
 		leaf.current = "leaf-2";
-		leaf.path = [{ id: "other-root" }, { id: "leaf-2" }];
+		leaf.generation++;
 	}
 	return {
 		ctx,
@@ -1301,12 +1300,15 @@ describe("InputController skill command images", () => {
 			realEditor: true,
 			extensionRunner,
 		});
+		const manager = SessionManager.inMemory();
+		manager.appendMessage({ role: "user", content: "earlier question", timestamp: Date.now() });
+		vi.spyOn(manager, "getSessionName").mockReturnValue("named");
+		stub.ctx.sessionManager = manager;
 		const controller = new InputController(stub.ctx);
 		stub.ctx.editor.setText("follow up while the agent keeps writing");
 		const pending = controller.handleFollowUp();
-		// The agent appends an entry: the new leaf descends from the submission's leaf.
-		stub.leaf.current = "leaf-3";
-		stub.leaf.path = [{ id: "leaf-1" }, { id: "leaf-3" }];
+		// The agent appends an entry: the leaf moves forward on the same branch.
+		manager.appendMessage({ role: "user", content: "agent progress", timestamp: Date.now() });
 		release.resolve();
 		await pending;
 
@@ -1465,6 +1467,132 @@ describe("InputController skill command images", () => {
 		expect(seen).toEqual(["pending answer", "/clear"]);
 		expect(stub.prompts).toHaveLength(0);
 		expect(stub.showWarning).toHaveBeenCalledTimes(2);
+	});
+
+	it("hands back input taken at the root position of a root-first transcript when /clear runs while it waits", async () => {
+		// A transcript whose first entry is the user message: selecting that entry in the tree moves the
+		// leaf before it, so submissions are taken at a null leaf on an empty branch.
+		const manager = SessionManager.inMemory();
+		manager.appendMessage({ role: "user", content: "root question", timestamp: Date.now() });
+		manager.resetLeaf();
+		// A named session skips auto-titling, which this stub session cannot serve.
+		vi.spyOn(manager, "getSessionName").mockReturnValue("named");
+		const release = Promise.withResolvers<void>();
+		const seen: string[] = [];
+		const extensionRunner = {
+			hasHandlers: (event: string) => event === "input",
+			getShortcuts: () => [],
+			emitInput: vi.fn(async (text: string) => {
+				seen.push(text);
+				if (text === "pending answer") await release.promise;
+				return {};
+			}),
+		};
+		const stub = createContext({ skillCommands, pendingImages: [], streaming: true, extensionRunner });
+		stub.ctx.sessionManager = manager;
+		// The context clear the session performs: a new parentless marker under the same session id.
+		stub.ctx.handleContextClearCommand = vi.fn(async () => {
+			manager.appendContextClearEntry();
+		});
+		const controller = new InputController(stub.ctx);
+		const composer = { ownsComposer: false, editor: stub.ctx.editor };
+		const answer = controller.submitText("pending answer", composer);
+		const queued = controller.submitText("queued before clear", composer);
+		await controller.submitText("/clear", composer);
+		release.resolve();
+		await Promise.all([answer, queued]);
+
+		expect(stub.ctx.handleContextClearCommand).toHaveBeenCalledTimes(1);
+		expect(seen).toEqual(["pending answer", "/clear"]);
+		expect(stub.prompts).toHaveLength(0);
+		expect(stub.showWarning).toHaveBeenCalledTimes(2);
+	});
+
+	it("hands back root-position input when another session client clears the context while it waits", async () => {
+		const manager = SessionManager.inMemory();
+		manager.appendMessage({ role: "user", content: "root question", timestamp: Date.now() });
+		manager.resetLeaf();
+		vi.spyOn(manager, "getSessionName").mockReturnValue("named");
+		const release = Promise.withResolvers<void>();
+		const seen: string[] = [];
+		const extensionRunner = {
+			hasHandlers: (event: string) => event === "input",
+			getShortcuts: () => [],
+			emitInput: vi.fn(async (text: string) => {
+				seen.push(text);
+				if (text === "pending answer") await release.promise;
+				return {};
+			}),
+		};
+		const stub = createContext({ skillCommands, pendingImages: [], streaming: true, extensionRunner });
+		stub.ctx.sessionManager = manager;
+		const controller = new InputController(stub.ctx);
+		const composer = { ownsComposer: false, editor: stub.ctx.editor };
+		const answer = controller.submitText("pending answer", composer);
+		const queued = controller.submitText("queued before clear", composer);
+		// An SDK or remote context.clear writes the same marker without going through this controller.
+		manager.appendContextClearEntry();
+		release.resolve();
+		await Promise.all([answer, queued]);
+
+		expect(seen).toEqual(["pending answer"]);
+		expect(stub.prompts).toHaveLength(0);
+		expect(stub.showWarning).toHaveBeenCalledTimes(2);
+	});
+
+	it("hands back root-position input when tree navigation moves to an existing branch while it waits", async () => {
+		const manager = SessionManager.inMemory();
+		manager.appendMessage({ role: "user", content: "root question", timestamp: Date.now() });
+		const childId = manager.appendMessage({ role: "user", content: "follow-up", timestamp: Date.now() });
+		manager.resetLeaf();
+		vi.spyOn(manager, "getSessionName").mockReturnValue("named");
+		const release = Promise.withResolvers<void>();
+		const extensionRunner = {
+			hasHandlers: (event: string) => event === "input",
+			getShortcuts: () => [],
+			emitInput: vi.fn(async (text: string) => {
+				if (text === "pending answer") await release.promise;
+				return {};
+			}),
+		};
+		const stub = createContext({ skillCommands, pendingImages: [], streaming: true, extensionRunner });
+		stub.ctx.sessionManager = manager;
+		const controller = new InputController(stub.ctx);
+		const answer = controller.submitText("pending answer", { ownsComposer: false, editor: stub.ctx.editor });
+		manager.branch(childId);
+		release.resolve();
+		await answer;
+
+		expect(stub.prompts).toHaveLength(0);
+		expect(stub.showWarning).toHaveBeenCalledTimes(1);
+	});
+
+	it("still sends root-position input once an earlier submission starts the branch there", async () => {
+		const manager = SessionManager.inMemory();
+		manager.appendMessage({ role: "user", content: "root question", timestamp: Date.now() });
+		manager.resetLeaf();
+		vi.spyOn(manager, "getSessionName").mockReturnValue("named");
+		const release = Promise.withResolvers<void>();
+		const extensionRunner = {
+			hasHandlers: (event: string) => event === "input",
+			getShortcuts: () => [],
+			emitInput: vi.fn(async (text: string) => {
+				if (text === "pending answer") await release.promise;
+				return {};
+			}),
+		};
+		const stub = createContext({ skillCommands, pendingImages: [], streaming: true, extensionRunner });
+		stub.ctx.sessionManager = manager;
+		const controller = new InputController(stub.ctx);
+		const composer = { ownsComposer: false, editor: stub.ctx.editor };
+		const answer = controller.submitText("pending answer", composer);
+		// The edited root message lands at the root position: a new branch, not a cleared context.
+		manager.appendMessage({ role: "user", content: "edited root question", timestamp: Date.now() });
+		release.resolve();
+		await answer;
+
+		expect(stub.prompts.map(prompt => prompt.text)).toEqual(["pending answer"]);
+		expect(stub.showWarning).not.toHaveBeenCalled();
 	});
 
 	it("hands back a queued follow-up whose branch changed before its extension turn", async () => {

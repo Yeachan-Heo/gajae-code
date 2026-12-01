@@ -1185,7 +1185,7 @@ export class InputController {
 			return;
 		}
 		const submittedSessionId = this.ctx.sessionManager.getSessionId();
-		const submittedLeafId = this.#currentLeafId();
+		const submittedBranch = this.#currentBranchGeneration();
 		const extensionResult = await this.#applyInputExtensionsInOrder(
 			text,
 			pendingImages,
@@ -1195,7 +1195,7 @@ export class InputController {
 		// submission made in the old session must not be delivered into its successor.
 		if (this.ctx.sessionManager.getSessionId() !== submittedSessionId) return;
 		// No result means the pass was skipped because the branch moved while it was queued.
-		if (!extensionResult || !this.#leafStillOnBranch(submittedLeafId)) {
+		if (!extensionResult || !this.#branchUnchanged(submittedBranch)) {
 			this.#refuseAfterBranchChange(text, pendingImages, composer);
 			return;
 		}
@@ -1247,7 +1247,7 @@ export class InputController {
 		// The slash command above may have switched sessions on purpose and handed back text, so
 		// the skill dispatch is bound to the session as it is now.
 		const dispatchSessionId = this.ctx.sessionManager.getSessionId();
-		const dispatchLeafId = this.#currentLeafId();
+		const dispatchBranch = this.#currentBranchGeneration();
 
 		// Handle skill commands (/skill:name [args]). While streaming, Enter
 		// honors `busyPromptMode`: "steer" interrupts the active turn, "queue"
@@ -1257,7 +1257,7 @@ export class InputController {
 		if (
 			await this.#invokeSkillCommand(
 				text,
-				{ sessionId: dispatchSessionId, leafId: dispatchLeafId },
+				{ sessionId: dispatchSessionId, branchGeneration: dispatchBranch },
 				this.#busyStreamingBehavior(),
 				composer,
 				pendingImages,
@@ -1855,7 +1855,7 @@ export class InputController {
 	 */
 	async #invokeSkillCommand(
 		text: string,
-		origin: { sessionId: string; leafId: string | null },
+		origin: { sessionId: string; branchGeneration: number },
 		streamingBehavior: "steer" | "followUp",
 		options?: ComposerSubmissionOptions,
 		pendingImages: InteractiveModeContext["pendingImages"] = this.ctx.pendingImages,
@@ -1899,7 +1899,7 @@ export class InputController {
 				// Activation and prompt building await. New Session can finish meanwhile, and this
 				// AgentSession accepts the dispatch afterwards, so images would reach the successor.
 				if (this.ctx.sessionManager.getSessionId() !== origin.sessionId) return true;
-				if (!this.#leafStillOnBranch(origin.leafId)) {
+				if (!this.#branchUnchanged(origin.branchGeneration)) {
 					// The composer was cleared before the awaits, so hand the text back for resubmission.
 					this.#refuseAfterBranchChange(draftText ?? text, pendingImages, options);
 					return true;
@@ -1994,7 +1994,7 @@ export class InputController {
 		// New Session aborts the run but not a pending input extension, and it reuses this
 		// AgentSession, so bind the submission to the session it was made in.
 		const submittedSessionId = this.ctx.sessionManager.getSessionId();
-		const submittedLeafId = this.#currentLeafId();
+		const submittedBranch = this.#currentBranchGeneration();
 		// A cancelled claim only waits for its extension to settle; it must not refuse a retry.
 		const existingClaim = this.#followUpClaims.get(submittedSessionId);
 		if (existingClaim && !existingClaim.cancelled) {
@@ -2022,7 +2022,7 @@ export class InputController {
 		if (!extensionResult && claim.cancelled) return;
 		// Tree navigation or a context clear moved the conversation to another branch, before or
 		// during the extension pass; the draft is still in the editor.
-		if (!extensionResult || !this.#leafStillOnBranch(submittedLeafId)) {
+		if (!extensionResult || !this.#branchUnchanged(submittedBranch)) {
 			this.#refuseAfterBranchChange(draft, pendingImages);
 			return;
 		}
@@ -2101,7 +2101,7 @@ export class InputController {
 		if (
 			await this.#invokeSkillCommand(
 				text,
-				{ sessionId: submittedSessionId, leafId: submittedLeafId },
+				{ sessionId: submittedSessionId, branchGeneration: submittedBranch },
 				"followUp",
 				undefined,
 				pendingImages,
@@ -2482,13 +2482,15 @@ export class InputController {
 	): Promise<InputExtensionResult | undefined> {
 		if (SESSION_ENDING_COMMAND_PATTERN.test(text)) return this.#applyInputExtensions(text, pendingImages);
 		const sessionId = this.ctx.sessionManager.getSessionId();
-		const leafId = this.#currentLeafId();
+		const branchGeneration = this.#currentBranchGeneration();
 		const previous = this.#extensionTails.get(sessionId);
 		// Work queued behind an earlier call re-checks its own validity when its turn comes, because
 		// extension handlers have side effects of their own even when the prompt is discarded after.
 		// A context clear keeps the session id, so the branch the submission was made on is checked too.
 		const execute = () =>
-			shouldRun() && this.#leafStillOnBranch(leafId) ? this.#applyInputExtensions(text, pendingImages) : undefined;
+			shouldRun() && this.#branchUnchanged(branchGeneration)
+				? this.#applyInputExtensions(text, pendingImages)
+				: undefined;
 		// With nothing ahead it starts now, not on a later tick, so the call begins in the
 		// session and state it was submitted in.
 		const run = previous ? previous.then(execute) : Promise.resolve(execute());
@@ -2556,21 +2558,20 @@ export class InputController {
 	 * before `onSubmit`, so a submission that still owns the composer puts its text back,
 	 * unless the user already typed something new while the submission was pending.
 	 */
-	/** The history leaf a submission was made on, so a later navigation to another branch is detectable. */
-	#currentLeafId(): string | null {
-		return this.ctx.sessionManager.getLeafId();
+	/** The session's branch generation when a submission was made, so a later branch change is detectable. */
+	#currentBranchGeneration(): number {
+		return this.ctx.sessionManager.getBranchGeneration();
 	}
 
 	/**
-	 * The submission's leaf is still on the active branch. The leaf legitimately moves forward while
-	 * the agent keeps writing, so equality is too strict; navigating to another branch is the case
-	 * that must be refused, and there the submission's leaf is no longer an ancestor of the current one.
+	 * The submission would still land on the branch it was made on. The leaf legitimately moves
+	 * forward while the agent keeps writing, and appends leave the generation alone; tree navigation
+	 * and a context clear move it, whoever runs them (this controller, an SDK or remote client). A
+	 * submission taken at the root position (null leaf) needs no special case: the new root appended
+	 * there keeps the generation, while navigating elsewhere or clearing the context moves it.
 	 */
-	#leafStillOnBranch(submittedLeafId: string | null): boolean {
-		if (submittedLeafId === null) return true;
-		const current = this.#currentLeafId();
-		if (current === submittedLeafId) return true;
-		return this.ctx.sessionManager.getBranch().some(entry => entry.id === submittedLeafId);
+	#branchUnchanged(submittedGeneration: number): boolean {
+		return this.#currentBranchGeneration() === submittedGeneration;
 	}
 
 	/** Tree navigation moved the conversation to another branch while the submission was prepared. */

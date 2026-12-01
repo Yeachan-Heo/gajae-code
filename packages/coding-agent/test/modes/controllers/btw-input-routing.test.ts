@@ -52,8 +52,7 @@ function createHarness(options: { btwOpen?: boolean; accepted?: boolean; streami
 		sessionManager: {
 			getSessionName: () => "existing",
 			getSessionId: () => "existing",
-			getLeafId: () => null,
-			getBranch: () => [],
+			getBranchGeneration: () => 0,
 			getCwd: () => process.cwd(),
 		},
 		keybindings: { getKeys: () => [] },
