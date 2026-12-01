@@ -446,4 +446,46 @@ describe("AgentSession session_context_clear event", () => {
 			if (outcome === "lands") expect(branch).toBe(false);
 		});
 	}
+
+	it("does not let a held row that failed at release hold back results typed before a later clear", async () => {
+		const harness = lateDeliveryHarness();
+		const { session } = harness;
+		const shellOutput = (output: string) => ({
+			output,
+			exitCode: 0,
+			cancelled: false,
+			truncated: false,
+			totalLines: 1,
+			totalBytes: output.length,
+			outputLines: 1,
+			outputBytes: output.length,
+		});
+		const firstClear = session.clearContext();
+		await harness.flushEntered;
+		session.recordBashResult("echo held", shellOutput("held output"));
+		// The release cannot append the held row, so it stays queued after the first clear.
+		vi.spyOn(session.agent, "appendMessage").mockImplementationOnce(() => {
+			throw new Error("append refused");
+		});
+		harness.settleFlush("passes");
+		expect(await firstClear).toBe(true);
+		await Bun.sleep(50);
+		expect(JSON.stringify(session.agent.state.messages)).not.toContain("held output");
+
+		// A later turn streams; a result typed now waits for its end, which the second clear brings.
+		const turn = session.prompt("second question").catch(() => undefined);
+		await waitForCondition(() => session.agent.state.isStreaming, 2_000, {
+			intervalMs: 5,
+			label: "second turn streaming",
+		});
+		session.recordBashResult("echo typed", shellOutput("typed before the second clear"));
+		expect(await session.clearContext()).toBe(true);
+		await turn;
+		await Bun.sleep(100);
+
+		// Typed before the second clear: saved to the branch it was typed on, not carried into the new one.
+		expect(JSON.stringify(session.sessionManager.getEntries())).toContain("typed before the second clear");
+		expect(JSON.stringify(session.sessionManager.getBranch())).not.toContain("typed before the second clear");
+		expect(JSON.stringify(session.agent.state.messages)).not.toContain("typed before the second clear");
+	});
 });

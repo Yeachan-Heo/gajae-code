@@ -4487,8 +4487,8 @@ export class AgentSession {
 		 * fence, an ownership refusal or a storage error refuses one.
 		 */
 		refusedAt?: number;
-		/** Recorded while a context clear held deliveries: it waits for the clear's release. */
-		heldForClear?: boolean;
+		/** The context clear that held this row when it was recorded; only that clear holds it back. */
+		heldForClear?: number;
 	}> = [];
 	/**
 	 * Set by a fold and consumed once by the pause checkpoint, so a fold ends its
@@ -4656,8 +4656,8 @@ export class AgentSession {
 		 * fence, an ownership refusal or a storage error refuses one.
 		 */
 		refusedAt?: number;
-		/** Recorded while a context clear held deliveries: it waits for the clear's release. */
-		heldForClear?: boolean;
+		/** The context clear that held this row when it was recorded; only that clear holds it back. */
+		heldForClear?: number;
 	}> = [];
 	/** Counts refused deferred command-result saves; see `refusedAt`. */
 	#deferredRefusalSequence = 0;
@@ -5282,6 +5282,12 @@ export class AgentSession {
 	 */
 	#holdsHistoryDeliveries(): boolean {
 		return this.#sessionTransitionKind === "clear-context";
+	}
+	/** Counts context clears, so a row holds back only for the clear it arrived during. */
+	#contextClearGeneration = 0;
+	/** The current clear's generation while it holds deliveries, for a row recorded now. */
+	#heldForClearMark(): number | undefined {
+		return this.#holdsHistoryDeliveries() ? this.#contextClearGeneration : undefined;
 	}
 	// Detects transitions that commit while an async preflight is staging.
 	#sessionTransitionGeneration = 0;
@@ -22568,6 +22574,7 @@ export class AgentSession {
 		const operation = "clear context";
 		const assertSessionCurrent = this.#controlSessionFence(operation);
 		this.#beginSessionTransition("clear-context");
+		this.#contextClearGeneration++;
 		let rootLanded = false;
 		// The live history as the persisting event processor last left it, before it is disconnected, and
 		// the transcript leaf it matches.
@@ -22631,9 +22638,11 @@ export class AgentSession {
 			return true;
 		} catch (error) {
 			// A clear that did not take effect leaves the predecessor in place, live history included. The
-			// abort above ran with the event processor disconnected, so some of what it drained into the
-			// agent (an admitted background exchange, the aborted reply) never reached the transcript; other
-			// rows (a command result typed before the clear) were saved to this branch. Follow the transcript.
+			// abort above ran with the event processor disconnected. As the run stopped, the agent loop
+			// committed what it held without the session persisting it: an exchange already steered into
+			// the run, the aborted reply. (Session-side exchange flushes are held during the clear and do
+			// not reach the agent.) The turn-end drain, by contrast, saved command results typed before the
+			// clear to this branch. Follow the transcript: keep what it gained, drop what it never saw.
 			if (!rootLanded) this.#restoreAgentHistory(messagesBeforeClear, leafBeforeClearStarted);
 			throw error;
 		} finally {
@@ -32338,8 +32347,8 @@ export class AgentSession {
 
 		// If agent is streaming, defer adding to avoid breaking tool_use/tool_result ordering; a
 		// context clear holds it until the clear's history is settled.
-		const heldForClear = this.#holdsHistoryDeliveries();
-		if (this.isStreaming || heldForClear) {
+		const heldForClear = this.#heldForClearMark();
+		if (this.isStreaming || heldForClear !== undefined) {
 			// Queue for later - will be flushed on agent_end
 			this.#pendingBashMessages.push({
 				message: bashMessage,
@@ -32544,8 +32553,8 @@ export class AgentSession {
 
 		// If agent is streaming, defer adding to avoid breaking tool_use/tool_result ordering; a
 		// context clear holds it until the clear's history is settled.
-		const heldForClear = this.#holdsHistoryDeliveries();
-		if (this.isStreaming || heldForClear) {
+		const heldForClear = this.#heldForClearMark();
+		if (this.isStreaming || heldForClear !== undefined) {
 			this.#pendingPythonMessages.push({
 				message: pythonMessage,
 				onPersisted: options?.onPersisted,
@@ -32640,7 +32649,7 @@ export class AgentSession {
 			onPersisted?: () => void;
 			appendedToAgent: boolean;
 			refusedAt?: number;
-			heldForClear?: boolean;
+			heldForClear?: number;
 		}>,
 		kind: "bash" | "python",
 	): Promise<void> {
@@ -32664,7 +32673,7 @@ export class AgentSession {
 			onPersisted?: () => void;
 			appendedToAgent: boolean;
 			refusedAt?: number;
-			heldForClear?: boolean;
+			heldForClear?: number;
 		}>,
 		kind: "bash" | "python",
 	): Promise<void> {
@@ -32678,9 +32687,14 @@ export class AgentSession {
 		for (const pending of pendingMessages) {
 			if (!pending.appendedToAgent) {
 				// Checked at each row, not once: a context clear can begin while this drain awaits a save.
-				// A row recorded after it began waits, with every row behind it, for the clear's release;
-				// rows recorded before it still land where they were typed.
-				if (!agentAppendBlocked && pending.heldForClear && this.#holdsHistoryDeliveries())
+				// A row recorded during the clear now running waits, with every row behind it, for that
+				// clear's release. Rows recorded before it, or held by an earlier clear whose release could
+				// not deliver them, still land where the drain runs now.
+				if (
+					!agentAppendBlocked &&
+					pending.heldForClear !== undefined &&
+					pending.heldForClear === this.#heldForClearMark()
+				)
 					agentAppendBlocked = true;
 				if (agentAppendBlocked) {
 					remaining.push(pending);
