@@ -411,6 +411,7 @@ describe("ooo bridge extension contract", () => {
 			connect: vi.fn(async () => connection),
 			callTool: invoke,
 			disconnect,
+			resetOn: "lifecycle",
 		});
 		const ctx = context();
 
@@ -508,6 +509,35 @@ describe("ooo bridge extension contract", () => {
 		expect(notify).not.toHaveBeenCalled();
 	});
 
+	for (const [text, resets] of [
+		["/clear", true],
+		["/clear:", true],
+		["/quit", true],
+		["/clear note", false],
+		["/help", false],
+	] as const) {
+		it(`${resets ? "resets" : "keeps the interview"} on ${text} as input when created without the lifecycle opt-in`, async () => {
+			const connection = { name: "legacy-input" } as MCPServerConnection;
+			const invoke = vi.fn<typeof runtimeMcpModule.callTool>().mockResolvedValueOnce({
+				content: [{ type: "text", text: "Session interview_legacy\n\nFirst question?" }],
+				_meta: { session_id: "interview_legacy", phase: "start" },
+			});
+			const disconnect = vi.fn(async () => {});
+			// Bridge files installed before the lifecycle events existed call the factory without options.
+			const handler = createOuroborosOooBridge({
+				connect: vi.fn(async () => connection),
+				callTool: invoke,
+				disconnect,
+			});
+			const ctx = context();
+
+			await handler(input("ooo interview Legacy", "interactive"), ctx);
+			expect(await handler(input(text, "interactive"), ctx)).toEqual({});
+			if (resets) expect(disconnect).toHaveBeenCalledWith(connection);
+			else expect(disconnect).not.toHaveBeenCalled();
+		});
+	}
+
 	for (const text of ["/clear", "/clear:", "/clear note", "/new", "/exit"]) {
 		it(`keeps the interview through ${text} as input, which only a lifecycle event can turn into a reset`, async () => {
 			const connection = { name: "slash-input" } as MCPServerConnection;
@@ -526,6 +556,7 @@ describe("ooo bridge extension contract", () => {
 				connect: vi.fn(async () => connection),
 				callTool: invoke,
 				disconnect,
+				resetOn: "lifecycle",
 			});
 			const ctx = context();
 

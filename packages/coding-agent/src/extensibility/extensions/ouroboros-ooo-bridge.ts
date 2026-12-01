@@ -4,6 +4,7 @@ import { canonicalEnvKey } from "@gajae-code/utils/env-file";
 import type { ExecResult } from "../../exec/exec";
 import type { MCPServerConnection, MCPToolCallResult } from "../../runtime-mcp";
 import { callTool, connectToServer, disconnectServer } from "../../runtime-mcp";
+import { isSessionResetSlashCommand } from "../../slash-commands/builtin-registry";
 import { createExactPrefixCommandBridge } from "./prefix-command-bridge";
 import type { ExtensionContext, InputEvent, InputEventResult } from "./types";
 
@@ -17,6 +18,15 @@ interface OuroborosOooBridgeOptions {
 	connect?: typeof connectToServer;
 	callTool?: typeof callTool;
 	disconnect?: typeof disconnectServer;
+	/**
+	 * What resets the interview. `"lifecycle"`: only `reset()`, which the extension wires to
+	 * `session_switch`, `session_context_clear` and `session_shutdown`, so resets follow what the
+	 * session did. `"input"` (the default, for bridge files installed before those events existed):
+	 * also reset on input GJC's slash registry reads as `/clear`, `/new`, `/drop` or `/exit`. Text
+	 * cannot tell how the input will be sent, so this fallback also resets on a `/clear` that the
+	 * queued follow-up shortcut sends as a prompt, and it misses SDK and remote clears.
+	 */
+	resetOn?: "lifecycle" | "input";
 }
 
 interface InterviewState {
@@ -134,6 +144,7 @@ export function createOuroborosOooBridge(options: OuroborosOooBridgeOptions = {}
 	const connect = options.connect ?? connectToServer;
 	const invoke = options.callTool ?? callTool;
 	const disconnect = options.disconnect ?? disconnectServer;
+	const resetOn = options.resetOn ?? "input";
 	let interview: InterviewState | undefined;
 	let interviewCaptureActive = false;
 	let activeConnection: MCPServerConnection | undefined;
@@ -279,10 +290,14 @@ export function createOuroborosOooBridge(options: OuroborosOooBridgeOptions = {}
 
 	const handler = async (event: InputEvent, ctx: ExtensionContext): Promise<InputEventResult> => {
 		if (event.source !== undefined && event.source !== "interactive") return {};
-		// Slash commands and the continue controls stay GJC's. A reset is never inferred from this text:
-		// it may be sent as a prompt, or refused. The extension calls `reset()` from the session's
-		// lifecycle events (`session_context_clear`, `session_switch`, `session_shutdown`) instead.
-		if (isBuiltInControlInput(event.text)) return {};
+		// Slash commands and the continue controls stay GJC's. In lifecycle mode a reset is never inferred
+		// from this text, which may be sent as a prompt or refused: the extension calls `reset()` from
+		// the session's lifecycle events. Only a factory called without that opt-in keeps the old
+		// input-text reset, so bridge files installed earlier still reset on `/clear`.
+		if (isBuiltInControlInput(event.text)) {
+			if (resetOn === "input" && isSessionResetSlashCommand(event.text)) await resetInterview();
+			return {};
+		}
 		const argument = interviewArgument(event.text);
 		const explicitInterview = argument !== undefined;
 		if (explicitInterview) interviewCaptureActive = true;

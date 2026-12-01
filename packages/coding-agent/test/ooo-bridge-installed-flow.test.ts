@@ -317,7 +317,10 @@ describe("installed ooo bridge flow", () => {
 		dispose(): Promise<void>;
 	}
 
-	async function startLifecycleFixture(cwd: string): Promise<LifecycleFixture> {
+	async function startLifecycleFixture(
+		cwd: string,
+		bridgeFile = path.resolve(import.meta.dirname, "../examples/extensions/ooo-bridge.ts"),
+	): Promise<LifecycleFixture> {
 		process.env.GJC_NO_TITLE = "1";
 		const connection = { name: `lifecycle-${path.basename(cwd)}` } as MCPServerConnection;
 		vi.spyOn(runtimeMcpModule, "connectToServer").mockResolvedValue(connection);
@@ -336,8 +339,8 @@ describe("installed ooo bridge flow", () => {
 				}),
 			);
 		const disconnectSpy = vi.spyOn(runtimeMcpModule, "disconnectServer").mockResolvedValue();
-		const examplePath = path.resolve(import.meta.dirname, "../examples/extensions/ooo-bridge.ts");
-		const loaded = await loadExtensions([examplePath], cwd);
+		const loaded = await loadExtensions([bridgeFile], cwd);
+		expect(loaded.errors).toEqual([]);
 		const runner = new ExtensionRunner(loaded.extensions, loaded.runtime, cwd, {} as never, {} as never);
 		const authStorage = await AuthStorage.create(":memory:");
 		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
@@ -467,6 +470,23 @@ describe("installed ooo bridge flow", () => {
 					session_id: "interview_lifecycle",
 					answer: "still answering",
 				});
+			} finally {
+				await fixture.dispose();
+			}
+		});
+	}
+
+	// The example as installed before the lifecycle events existed: input and session_switch only,
+	// and a factory called without the lifecycle opt-in.
+	const legacyBridgeFile = path.resolve(import.meta.dirname, "fixtures/ooo-bridge-legacy-example.ts");
+	for (const text of ["/clear", "/clear:"]) {
+		it(`keeps resetting an earlier installed bridge file on an Enter ${text}`, async () => {
+			const fixture = await startLifecycleFixture(`/tmp/ooo-legacy-${text.length}`, legacyBridgeFile);
+			try {
+				await fixture.controller.submitText(text, fixture.composer);
+				expect(fixture.disconnectSpy).toHaveBeenCalledWith(fixture.connection);
+				expect(await fixture.runner.emitInput("ordinary prompt", undefined, "interactive")).toEqual({});
+				expect(fixture.callSpy).toHaveBeenCalledTimes(1);
 			} finally {
 				await fixture.dispose();
 			}
