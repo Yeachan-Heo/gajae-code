@@ -5225,7 +5225,7 @@ function makeTestPng(): Buffer {
 }
 
 interface InvocationHarness {
-	control(operation: string, input: Record<string, unknown>): Promise<ResponseFrame>;
+	control(operation: string, input: Record<string, unknown>, confirm?: boolean): Promise<ResponseFrame>;
 	controlAs(
 		connectionId: string,
 		operation: string,
@@ -5275,6 +5275,10 @@ async function invocationHarness(
 				| undefined,
 		) => void;
 		sdkControl?: (operation: string, input: Record<string, unknown>) => Promise<unknown>;
+		/** The session's compaction, context clear and active-tool selection, as the control surface calls them. */
+		compact?: () => Promise<void>;
+		clearContext?: () => Promise<boolean>;
+		setActiveTools?: (names: string[]) => Promise<void>;
 		/** Install the authoritative test transport liveness and disconnect callbacks. */
 		connectionLiveness?: boolean;
 		/** Throw to inject a durable-write failure for matching transitions. */
@@ -5323,6 +5327,7 @@ async function invocationHarness(
 			const result = await hooks.sendUserMessage?.(content, options);
 			return result === undefined ? "completed" : result;
 		},
+		...(hooks.setActiveTools ? { setActiveTools: hooks.setActiveTools } : {}),
 	} as unknown as ExtensionAPI;
 	const interceptorStore = hooks.persistInterceptor
 		? createInterceptorReconciliationStore(
@@ -5410,6 +5415,8 @@ async function invocationHarness(
 		],
 		...(hooks.setSdkPermissionProvider ? { setSdkPermissionProvider: hooks.setSdkPermissionProvider } : {}),
 		...(hooks.sdkControl ? { sdkControl: hooks.sdkControl } : {}),
+		...(hooks.compact ? { compact: hooks.compact } : {}),
+		...(hooks.clearContext ? { clearContext: hooks.clearContext } : {}),
 		isIdle: hooks.isIdle ?? (() => true),
 		abort: hooks.abort ?? (() => {}),
 		getActivePromptHandle: hooks.activePromptHandle ?? (() => undefined),
@@ -5431,7 +5438,8 @@ async function invocationHarness(
 		return promise;
 	};
 	return {
-		control: (operation, input) => request({ type: "control_request", operation, input }),
+		control: (operation, input, confirm) =>
+			request({ type: "control_request", operation, input, ...(confirm ? { confirm } : {}) }),
 		controlAs: (connectionId, operation, input, idempotencyKey) =>
 			request(
 				{
@@ -10609,6 +10617,41 @@ describe("post-acceptance invocation terminalization", () => {
 				receiptState: "missing",
 				error: { code: "live_session" },
 			});
+			await harness.stop();
+		} finally {
+			await Bun.sleep(50);
+			await rm(cwd, { recursive: true, force: true });
+		}
+	});
+
+	test("a compaction, a context clear or an active-tool change on a held session answers live_session with the holder", async () => {
+		const cwd = await mkdtemp(path.join(os.tmpdir(), "gjc-control-held-"));
+		try {
+			const refusal = new SessionHeldError("held-session-2", {
+				surface: "terminal",
+				pid: 4343,
+				host: "build-box",
+				gjcVersion: "0.0.0",
+			});
+			const refuse = async (): Promise<never> => {
+				throw refusal;
+			};
+			const harness = await invocationHarness("control-held", cwd, {
+				compact: refuse,
+				clearContext: refuse,
+				setActiveTools: refuse,
+			});
+			const refused = {
+				ok: false,
+				error: {
+					code: "live_session",
+					message: refusal.operatorMessage,
+					holder: { surface: "terminal", pid: 4343 },
+				},
+			};
+			expect(await harness.control("compaction.run", {})).toMatchObject(refused);
+			expect(await harness.control("context.clear", {}, true)).toMatchObject(refused);
+			expect(await harness.control("tools.active.set", { names: ["read"] })).toMatchObject(refused);
 			await harness.stop();
 		} finally {
 			await Bun.sleep(50);

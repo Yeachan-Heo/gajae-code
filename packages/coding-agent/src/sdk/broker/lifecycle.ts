@@ -160,6 +160,14 @@ export {
 
 const POLL_MS = 50;
 const CLOSE_TIMEOUT_MS = 2_000;
+/**
+ * How long an owner that closes a session in place may take to let go of it, in one wait with no
+ * escalation (it may stop a turn first). The budgets nest: an owner answers the close at once and
+ * should let go within 5 s (the desktop Host: at most 3 s to stop a turn, 1 s to settle); the
+ * Broker waits 7 s; the client's default request timeout is 10 s, which leaves 3 s for the
+ * endpoint lookup, the close round trip and the answer.
+ */
+const OWNER_CLOSE_TIMEOUT_MS = 7_000;
 const MAX_RECEIVED_AT_SKEW_MS = 5_000;
 const MAX_LIFECYCLE_METADATA_BYTES = 4096;
 const MAX_EFFECT_MARKER_LENGTH = 128;
@@ -6035,6 +6043,23 @@ async function hasOwnedEndpointPayload(
 	}
 	return false;
 }
+/**
+ * A row whose in-process owner closes the session in place (it published a close marker
+ * and has no lifecycle request): its process serves other sessions too, so the Broker closes
+ * it only through its endpoint, never signals it, and does not wait for it to exit.
+ */
+function ownerClosesInPlace(record: CloseRecord): boolean {
+	return record.lifecycleRequestId === undefined && typeof closeMarker(record) === "string";
+}
+
+/**
+ * The close marker this Broker honours on a row. The test seam that hides the discovery
+ * advertisement also makes the Broker ignore the marker, so it behaves as one that predates it.
+ */
+function closeMarker(record: CloseRecord): string | undefined {
+	return process.env.GJC_SDK_TEST_BROKER_WITHOUT_OWNER_CLOSE === "1" ? undefined : record.closeCapability;
+}
+
 async function waitForClose(
 	broker: Broker,
 	id: string,
@@ -6057,7 +6082,8 @@ async function waitForClose(
 			registration &&
 			broker.index.hostUnregisteredAfter(registration) &&
 			(await endpointRemoved(record.locator.stateRoot, id)) &&
-			observedProcessExited(record.pid, record.processIncarnation, processExitObserver) &&
+			(ownerClosesInPlace(record) ||
+				observedProcessExited(record.pid, record.processIncarnation, processExitObserver)) &&
 			(!record.lifecycleRequestId ||
 				!(await hasOwnedEndpointPayload(
 					record.locator.stateRoot,
@@ -7127,6 +7153,7 @@ type CloseRecord = {
 	pid: number;
 	endpointMtimeMs?: number;
 	lifecycleRequestId?: string;
+	closeCapability?: string;
 	processIncarnation?: string;
 };
 
@@ -8137,12 +8164,15 @@ async function executeLifecycleResponse(
 					return fail("endpoint_stale", "session endpoint is stale");
 				const stale = await revalidateCloseGeneration(broker, id, record, requestedAuthority.authority);
 				if (stale) return stale;
-				if (record.lifecycleRequestId === undefined) {
+				// A launched host proves the close with its lifecycle request; a host whose owner
+				// closes the session in place, with the close marker it published.
+				const closeAuthority = record.lifecycleRequestId ?? closeMarker(record);
+				if (closeAuthority === undefined) {
 					usedSignalFallback = true;
 				} else {
 					processExitObserver ??= stableProcessExitObserver(record);
 					const response = await client.control("session.close", {
-						[BROKER_RUNTIME_CLOSE_CAPABILITY_FIELD]: record.lifecycleRequestId,
+						[BROKER_RUNTIME_CLOSE_CAPABILITY_FIELD]: closeAuthority,
 						...(input.ifIdle === true ? { ifIdle: true } : {}),
 					});
 					if ((response as { ok?: unknown }).ok !== true) {
@@ -8175,6 +8205,10 @@ async function executeLifecycleResponse(
 			}
 		}
 
+		// The process of a session its owner closes in place serves other sessions too: it is never
+		// signalled, so a close its endpoint cannot take is refused.
+		if (usedSignalFallback && ownerClosesInPlace(record))
+			return fail("close_refused", "The session's owner could not take the close; its process is never signalled.");
 		if (usedSignalFallback) {
 			if (input.ifIdle === true)
 				return fail("close_refused", "Session endpoint could not accept an idle-fenced close.");
@@ -8196,7 +8230,18 @@ async function executeLifecycleResponse(
 			}
 		}
 
-		let closed = await waitForClose(broker, id, record, CLOSE_TIMEOUT_MS, processExitObserver);
+		let closed = await waitForClose(
+			broker,
+			id,
+			record,
+			ownerClosesInPlace(record) ? OWNER_CLOSE_TIMEOUT_MS : CLOSE_TIMEOUT_MS,
+			processExitObserver,
+		);
+		if (!closed && ownerClosesInPlace(record))
+			return fail(
+				"close_refused",
+				"The session's owner accepted the close but did not let go of the session in time; its process is never signalled.",
+			);
 		if (!closed && !usedSignalFallback) {
 			const stale = await revalidateCloseGeneration(broker, id, record, requestedAuthority.authority);
 			if (stale) return stale;

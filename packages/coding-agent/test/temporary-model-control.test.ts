@@ -165,38 +165,12 @@ describe("temporary model control", () => {
 		expect(f.session.thinkingLevel).toBe(ThinkingLevel.Off);
 	});
 
-	for (const change of ["unchanged"]) {
-		it(`reports postcommit ${change} with correct selection certainty`, async () => {
-			const cancellation = new AbortController();
-			const failure = new Error("edit synchronization failed after durable selection");
-			let session!: AgentSession;
-			const f = await fixture(async () => {
-				if (change === "cancel") cancellation.abort();
-				else if (change === "thinking") await session.setThinkingLevelForControl(ThinkingLevel.High, false);
-				else if (change === "selection") session.markUserModelSelection();
-				else if (change === "failure") throw failure;
-				return { systemPrompt: ["Rebuilt"] };
-			});
-			session = f.session;
-			let thrown: unknown;
-			try {
-				await session.setModelTemporary(f.selected, ThinkingLevel.Low, { ...options, signal: cancellation.signal });
-			} catch (error) {
-				thrown = error;
-			}
-			if (change === "unchanged") expect(thrown).toBeUndefined();
-			else {
-				expect(thrown).toBeInstanceOf(Error);
-				expect((thrown as Error).message).toContain("Committed shared temporary model edit synchronization failed");
-				const evidence = (thrown as Error).cause as { ids: string[]; error: unknown };
-				expect(evidence.ids).toEqual([expect.any(String), expect.any(String)]);
-				if (change === "failure") expect(evidence.error).toBe(failure);
-			}
-			expect(session.model).toEqual(f.selected);
-			if (change === "thinking") expect(session.thinkingLevel).toBe(ThinkingLevel.High);
-			expect(
-				(await records(f.file)).filter(entry => entry.type === "model_change" && entry.role === "temporary"),
-			).toHaveLength(1);
-		});
-	}
+	it("reports an unchanged postcommit with correct selection certainty", async () => {
+		const f = await fixture(async () => ({ systemPrompt: ["Rebuilt"] }));
+		expect(await f.session.setModelTemporary(f.selected, ThinkingLevel.Low, options)).toBeDefined();
+		expect(f.session.model).toEqual(f.selected);
+		expect(
+			(await records(f.file)).filter(entry => entry.type === "model_change" && entry.role === "temporary"),
+		).toHaveLength(1);
+	});
 });
