@@ -10,7 +10,11 @@ Extensions register an `input` handler:
 import { createOuroborosOooBridge } from "@gajae-code/coding-agent/extensibility/extensions";
 
 export default function activate(gjc) {
-  gjc.on("input", createOuroborosOooBridge());
+  const bridge = createOuroborosOooBridge({ resetOn: "lifecycle" });
+  gjc.on("input", bridge);
+  gjc.on("session_switch", () => bridge.reset());
+  gjc.on("session_context_clear", () => bridge.reset());
+  gjc.on("session_shutdown", () => bridge.reset());
 }
 ```
 
@@ -48,7 +52,7 @@ Runner timeout aborts the handler context signal. The bridge passes that signal 
 
 Slash-prefixed UI commands bypass interview capture. The bare continue controls `.` and `c` also remain GJC controls; other ordinary text remains a valid interview answer.
 
-The installed example also registers `session_switch` disposal because GJC reuses one `ExtensionRunner` across `/new`, `/drop`, resume, and fork transitions. Session-changing input controls reset immediately, including `/clear`, and the lifecycle hook covers identity changes initiated outside the input path. Interview startup and continuation calls share one FIFO operation chain: a second submission during startup is claimed and waits for the session ID, while overlapping answers issue one MCP call at a time against the latest settled state. Every queue entry is bound to the lifecycle generation at submission, so resets consume predecessor-generation entries—including explicit `ooo interview` starts—without calling MCP in the successor session.
+Created with `{ resetOn: "lifecycle" }`, as the installed example does, the bridge never infers a reset from input text: text cannot say whether GJC will run it as a reset (`/clear note` and a `/clear` sent with the queued follow-up shortcut go to the model as prompts) or whether the reset will succeed. Resets come from the session's lifecycle events instead, which the example wires to `bridge.reset()`: `session_switch` for `/new`, `/drop`, resume and fork (GJC reuses one `ExtensionRunner` across them), `session_context_clear` for every successful context clear (`/clear` in any spelling, SDK or remote `context.clear`, an extension's `ctx.clearContext()`), and `session_shutdown` for `/exit`. A clear refused before it takes effect emits nothing and leaves the interview in place; a clear that took effect resets it even when saving the clear then reports an error. A bridge file installed earlier keeps working: it calls the factory without that option, and the bridge then also resets on input that GJC's slash registry reads as `/clear`, `/new`, `/drop` or `/exit` (including `/clear:` and the `/quit` alias, but not `/clear note`). That fallback cannot tell how the input will be sent, so it also resets on a `/clear` sent with the queued follow-up shortcut, and it misses SDK and remote clears. Reinstall the current example (see [Verified GJC bridge installation](#verified-gjc-bridge-installation)), which passes `resetOn: "lifecycle"`, for resets that follow exactly what the session did. Interview startup and continuation calls share one FIFO operation chain: a second submission during startup is claimed and waits for the session ID, while overlapping answers issue one MCP call at a time against the latest settled state. Every queue entry is bound to the lifecycle generation at submission, so resets consume predecessor-generation entries—including explicit `ooo interview` starts—without calling MCP in the successor session.
 
 ## Recursion guard
 
@@ -86,10 +90,11 @@ ouroboros setup --runtime gjc
 
 ### Verified GJC bridge installation
 
-Ouroboros setup installs its own managed GJC bridge. Replace it with the standalone GJC bridge from immutable commit `4311fefd49e9c6781c4d1111b8dd3f758e7d8974`, whose example file has SHA-256 `2b0e1e25ac145331f112da629076875542db6f6e63c3c17adcd6770a4dcaf7bd`:
+Ouroboros setup installs its own managed GJC bridge. Replace it with the standalone GJC bridge example. The current example, which creates the bridge with `resetOn: "lifecycle"` and registers `session_switch`, `session_context_clear` and `session_shutdown`, has SHA-256 `29530b51767932529d9fd0a1a46eba28c71dadc61f260674cba09b084c496075`. A pin is only immutable once its commit is on `dev`, and this example reaches `dev` in the merge commit of the change that added `session_context_clear`, so that commit is left as a placeholder below. Set it to the first `dev` commit whose `packages/coding-agent/examples/extensions/ooo-bridge.ts` has that digest; the digest check rejects any other file:
 
 ```bash
-curl -fL https://raw.githubusercontent.com/Yeachan-Heo/gajae-code/4311fefd49e9c6781c4d1111b8dd3f758e7d8974/packages/coding-agent/examples/extensions/ooo-bridge.ts -o /tmp/gjc-ooo-bridge.ts
+GJC_OOO_BRIDGE_COMMIT='<dev commit whose example has the digest above>'
+curl -fL "https://raw.githubusercontent.com/Yeachan-Heo/gajae-code/${GJC_OOO_BRIDGE_COMMIT}/packages/coding-agent/examples/extensions/ooo-bridge.ts" -o /tmp/gjc-ooo-bridge.ts
 shasum -a 256 /tmp/gjc-ooo-bridge.ts
 mkdir -p "${HOME}/${GJC_CONFIG_DIR:-.gjc}/agent/extensions/ouroboros-ooo-bridge" && cp /tmp/gjc-ooo-bridge.ts "${HOME}/${GJC_CONFIG_DIR:-.gjc}/agent/extensions/ouroboros-ooo-bridge/index.ts"
 ```
@@ -101,6 +106,8 @@ ooo interview "I want to build a task management CLI"
 ```
 
 Set `OUROBOROS_CLI=/absolute/path/to/ouroboros` when the executable is outside `PATH`.
+
+Legacy example: the earlier example is pinned at `dev` commit `0aa86a4c9537b2327145e09661de0aa85c95c16f`, with SHA-256 `2b0e1e25ac145331f112da629076875542db6f6e63c3c17adcd6770a4dcaf7bd` (the same file as the `4311fefd49e9c6781c4d1111b8dd3f758e7d8974` pin these instructions used before). It calls the factory without `resetOn`, so it gets the input-text resets described above: input that reads as `/clear` resets the interview even when it is sent as a prompt, and SDK and remote clears leave it in place. Install it with the same commands, with `GJC_OOO_BRIDGE_COMMIT=0aa86a4c9537b2327145e09661de0aa85c95c16f` and that digest, only on a GJC build that predates `session_context_clear`.
 
 ### Native interview versus external Ouroboros interview
 
