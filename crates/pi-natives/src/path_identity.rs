@@ -7293,23 +7293,39 @@ pub(crate) mod platform {
 	fn lock_replace_destination(fd: libc::c_int) -> Result<(), &'static str> {
 		let deadline = std::time::Instant::now() + EXACT_REPLACE_LOCK_BUDGET;
 		loop {
+			#[cfg(test)]
+			let interrupted = REPLACE_LOCK_ALWAYS_INTERRUPTED.get();
+			#[cfg(not(test))]
+			let interrupted = false;
 			// SAFETY: `fd` is the caller's live destination descriptor; the lock
 			// goes with its close.
-			if unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+			if !interrupted && unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) } == 0 {
 				return Ok(());
 			}
-			let errno = std::io::Error::last_os_error().raw_os_error();
-			if errno == Some(libc::EINTR) {
-				continue;
-			}
-			if errno != Some(libc::EWOULDBLOCK) {
+			let errno = if interrupted {
+				Some(libc::EINTR)
+			} else {
+				std::io::Error::last_os_error().raw_os_error()
+			};
+			if errno != Some(libc::EINTR) && errno != Some(libc::EWOULDBLOCK) {
 				return Err("lock_failed");
 			}
+			// Both an interrupted call (a FUSE filesystem can keep answering
+			// EINTR) and a held lock count against the one deadline.
 			if std::time::Instant::now() >= deadline {
 				return Err("destination_busy");
 			}
-			std::thread::sleep(std::time::Duration::from_millis(5));
+			if errno == Some(libc::EWOULDBLOCK) {
+				std::thread::sleep(std::time::Duration::from_millis(5));
+			}
 		}
+	}
+
+	#[cfg(test)]
+	thread_local! {
+		/// Every destination `flock` in this thread reads as interrupted.
+		pub(super) static REPLACE_LOCK_ALWAYS_INTERRUPTED: std::cell::Cell<bool> =
+			const { std::cell::Cell::new(false) };
 	}
 
 	#[expect(
@@ -17835,6 +17851,44 @@ mod exact_replace_path_tests {
 		);
 		assert!(result.ok, "exact replacement failed: {:?}", result.code);
 		assert_eq!(fs::read(&destination).expect("read committed successor"), b"successor");
+	}
+
+	/// A destination `flock` that keeps answering EINTR (a FUSE filesystem
+	/// whose daemon honours interrupts) is bounded by the same deadline as a
+	/// held lock: the replacement fails with `destination_busy` and renames
+	/// nothing.
+	#[test]
+	fn exact_replace_path_bounds_a_destination_lock_that_keeps_being_interrupted() {
+		let _guard = EXACT_REPLACE_HOOK_LOCK
+			.lock()
+			.unwrap_or_else(|poisoned| poisoned.into_inner());
+		let temporary = TempDir::new();
+		let source = temporary.0.join("staging");
+		let destination = temporary.0.join("session.json");
+		fs::write(&source, b"successor").expect("seed staged successor");
+		fs::write(&destination, b"predecessor").expect("seed destination predecessor");
+		let expected_source = identity(&source, &temporary.0, b"successor");
+		let expected_destination = identity(&destination, &temporary.0, b"predecessor");
+		let (sender, answered) = mpsc::channel();
+		let (call_source, call_destination) = (source.clone(), destination.clone());
+		thread::spawn(move || {
+			platform::REPLACE_LOCK_ALWAYS_INTERRUPTED.set(true);
+			let started = std::time::Instant::now();
+			let result = platform::exact_replace_path(
+				&call_source,
+				&call_destination,
+				&expected_source,
+				&expected_destination,
+			);
+			let _ = sender.send((result.code, started.elapsed()));
+		});
+		let (code, waited) = answered
+			.recv_timeout(platform::EXACT_REPLACE_LOCK_BUDGET * 5)
+			.expect("an always-interrupted lock must still answer within its budget");
+		assert_eq!(code.as_deref(), Some("destination_busy"));
+		assert!(waited >= platform::EXACT_REPLACE_LOCK_BUDGET, "returned after {waited:?}");
+		assert_eq!(fs::read(&destination).expect("read untouched destination"), b"predecessor");
+		assert_eq!(fs::read(&source).expect("read untouched successor"), b"successor");
 	}
 
 	#[test]
