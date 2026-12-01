@@ -22547,6 +22547,9 @@ export class AgentSession {
 		const operation = "clear context";
 		const assertSessionCurrent = this.#controlSessionFence(operation);
 		this.#beginSessionTransition("clear-context");
+		let rootLanded = false;
+		// The live history as the persisting event processor last left it, before it is disconnected.
+		const messagesBeforeClear = this.agent.state.messages.slice();
 		try {
 			const sessionId = this.sessionId;
 			this.#disconnectFromAgent();
@@ -22564,7 +22567,6 @@ export class AgentSession {
 			this.#commitSessionTransition();
 			await this.sessionManager.flush();
 			const leafBeforeClear = this.sessionManager.getLeafId();
-			let rootLanded = false;
 			try {
 				try {
 					this.sessionManager.appendContextClearEntry({ sessionId });
@@ -22604,10 +22606,28 @@ export class AgentSession {
 			}
 			await this.#emitContextCleared(sessionId);
 			return true;
+		} catch (error) {
+			// A clear that did not take effect leaves the predecessor in place, live history included. The
+			// abort above ran with the event processor disconnected, so what it drained into the agent (an
+			// admitted background exchange, the aborted reply) never reached the transcript and a restart
+			// would not have it: put the history back as it was before the disconnect.
+			if (!rootLanded) this.#restoreAgentHistory(messagesBeforeClear);
+			throw error;
 		} finally {
 			if (!this.#isDisposed) this.#reconnectToAgent();
 			this.#endSessionTransition();
 		}
+	}
+
+	/**
+	 * Put the live agent history back to `messages` after a transition that did not take effect. Only a
+	 * history that changed is replaced, so a refusal that touched nothing keeps the very same messages.
+	 */
+	#restoreAgentHistory(messages: readonly AgentMessage[]): void {
+		const current = this.agent.state.messages;
+		if (current.length === messages.length && current.every((message, index) => message === messages[index])) return;
+		this.agent.replaceMessages([...messages], { historyRewrite: { reason: "context-clear-rollback" } });
+		this.#resetInjectedContextSignatures();
 	}
 
 	/**

@@ -257,4 +257,50 @@ describe("AgentSession session_context_clear event", () => {
 		expect(session.sessionId).toBe(sessionId);
 		await expectQueuedWorkDropped(session, mock);
 	});
+
+	/**
+	 * Messages as role and content, the part a provider request and a restart both carry. Request-scoped
+	 * context (the volatile workspace reminder) is live only by design and injected again on each turn.
+	 */
+	function conversation(messages: readonly { role: string; content?: unknown; customType?: string }[]): unknown[] {
+		return messages
+			.filter(message => message.customType !== "volatile-project-context")
+			.map(message => ({ role: message.role, content: message.content }));
+	}
+
+	for (const [failure, inject] of [
+		[
+			"the flush before the clear root fails",
+			(session: AgentSession) =>
+				vi.spyOn(session.sessionManager, "flush").mockRejectedValueOnce(new Error("fsync failed")),
+		],
+		[
+			"the clear-root append is refused before writing",
+			(session: AgentSession) => failNthAppend(session, 1, () => new SessionHeldError(session.sessionId)),
+		],
+	] as const) {
+		it(`keeps the live history equal to the transcript when ${failure} after an abort drained an IRC exchange`, async () => {
+			const { session, mock, firstTurn } = await sessionWithQueuedWork();
+			// A background exchange admitted into the live run: the clear's abort drains it into the Agent
+			// while the event processor that persists messages is disconnected.
+			await session.respondAsBackground({ from: "0-Main", message: "drained ping", awaitReply: false });
+			inject(session);
+
+			await expect(session.clearContext()).rejects.toThrow();
+			await firstTurn;
+
+			// Nothing the transcript lacks stays live: the Agent matches what a restart reconstructs.
+			const live = JSON.stringify(session.agent.state.messages);
+			expect(live).not.toContain("drained ping");
+			expect(conversation(session.agent.state.messages)).toEqual(
+				conversation(session.buildDisplaySessionContext().messages),
+			);
+
+			await session.prompt("next question");
+			const sent = mock.calls.at(-1)?.context.messages ?? [];
+			expect(JSON.stringify(sent)).not.toContain("drained ping");
+			expect(JSON.stringify(sent)).toContain("first question");
+			expect(JSON.stringify(sent)).toContain("next question");
+		});
+	}
 });
