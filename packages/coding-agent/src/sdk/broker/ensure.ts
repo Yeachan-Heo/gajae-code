@@ -4,7 +4,7 @@ import type { FileHandle } from "node:fs/promises";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import path from "node:path";
-import { type ProjectEnvSnapshot, projectEnvSnapshot } from "@gajae-code/utils/env-file";
+import { canonicalEnvKey, type ProjectEnvSnapshot, projectEnvSnapshot } from "@gajae-code/utils/env-file";
 import { nativeProcessBindings } from "@gajae-code/utils/native-process";
 import packageJson from "../../../package.json" with { type: "json" };
 import {
@@ -1373,7 +1373,14 @@ export async function brokerSupportsOwnerSessionClose(agentDir: string): Promise
 
 function brokerSpawnEnvironment(command: SdkInternalSpawnCommand, override?: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
 	const environment = { ...(override ?? defaultBrokerLaunchEnvironment ?? command.env) };
-	delete environment.BUN_OPTIONS;
+	// Bun's own flags, and the compiled-binary markers a source-mode broker must not see, are
+	// matched by name as the platform reads it: in any case on Windows, whose environment names are
+	// case-insensitive, so an embedding's `bun_options` is removed like `BUN_OPTIONS`.
+	const scrubbedRuntimeNames = new Set(
+		["BUN_OPTIONS", ...(command.kind === "bun-source" ? ["PI_COMPILED", "GJC_COMPILED"] : [])].map(canonicalEnvKey),
+	);
+	for (const name of Object.keys(environment))
+		if (scrubbedRuntimeNames.has(canonicalEnvKey(name))) delete environment[name];
 	// Master capability and owner-session markers are matched by the normalized
 	// identity-name set below, including differently-cased Windows environment keys.
 	// The broker outlives the TUI session that happened to start it. Never let
@@ -1389,10 +1396,6 @@ function brokerSpawnEnvironment(command: SdkInternalSpawnCommand, override?: Nod
 			BROKER_SESSION_ENV_PREFIXES.some(prefix => normalizedName.startsWith(prefix))
 		)
 			delete environment[name];
-	}
-	if (command.kind === "bun-source") {
-		delete environment.PI_COMPILED;
-		delete environment.GJC_COMPILED;
 	}
 	scrubUntrustedBrokerTestSignalDirectory(environment);
 	return environment;

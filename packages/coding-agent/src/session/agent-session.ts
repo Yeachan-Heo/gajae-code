@@ -1380,11 +1380,18 @@ type SendUserMessageDispatchOptions = SendUserMessageOptions & {
 	expectedSdkRunToken?: string;
 };
 
-type InternalPromptOptions = PromptOptions & { sdkRunToken?: string };
+/**
+ * `sdkRunRemote` says whether the run that `sdkRunToken` hands its SDK ownership to carries a remote
+ * client's message (`isSdkRunActive`). Only SDK ingress, which reads the token from a remote
+ * client's run capability, sets it; a token passed without it is not remote input.
+ */
+type InternalPromptOptions = PromptOptions & { sdkRunToken?: string; sdkRunRemote?: boolean };
 interface SdkContinuationOwnership {
 	scope: AttemptScope;
 	token: string;
 	cohort: string[];
+	/** The owned run carries a remote client's message (`isSdkRunActive`); a continuation keeps it. */
+	remote: boolean;
 }
 type InternalCustomMessageOptions = Pick<
 	PromptOptions,
@@ -1397,6 +1404,8 @@ type InternalCustomMessageOptions = Pick<
 	| "preflightSignal"
 > & {
 	sdkRunToken?: string;
+	/** See `InternalPromptOptions.sdkRunRemote`. */
+	sdkRunRemote?: boolean;
 };
 
 function assertQueuedInputQueuePolicy(queuePolicy: unknown): asserts queuePolicy is QueuedInputQueuePolicy | undefined {
@@ -2567,6 +2576,12 @@ type QueueFollowUpOptions = {
 	onPromoted?: (promotion: { startsOwnRun?: boolean; removed?: boolean }) => void;
 	onQueuedRunStartFailed?: (failure: QueuedRunStartFailure) => void;
 	sdkRunToken?: string;
+	/**
+	 * `sdkRunToken` is the running SDK run's, inherited by a message this session produced (an
+	 * extension's or a continuation's), not one a remote client sent: it correlates the message
+	 * with that run but is not remote input (`isSdkRunActive`).
+	 */
+	sdkRunTokenInherited?: boolean;
 	onQueued?: (message: AgentMessage) => void;
 	scheduleNonAdmittedWake?: boolean;
 	onQueuedAfterAdmission?: (message: AgentMessage, cancelQueued: () => boolean) => void;
@@ -4246,21 +4261,73 @@ export class AgentSession {
 		}
 		for (const state of predecessorStates) this.#settleTrackedQueuedInputRemoved(state, "removed");
 	}
+	/**
+	 * Settle all queued work as removed for a session transition and drop it from every queue at the
+	 * same moment. The Agent's own reset happens only once the transition commits, so a transition that
+	 * then fails would otherwise keep work it already reported as removed, and run it on the next turn
+	 * without its SDK owner.
+	 */
+	#dropQueuedWorkForSessionTransition(): void {
+		this.#terminalizeQueuedSdkWorkForSessionTransition(this.#queuedMessagesForSessionTransition());
+		this.agent.clearAllQueues();
+		this.#steeringMessages = [];
+		this.#followUpMessages = [];
+		this.#pendingNextTurnMessages = [];
+	}
 	#resetActiveSdkRunOwnership(): void {
 		this.#activeSdkRunToken = undefined;
 		this.#activeAttemptScope = undefined;
+		this.#acceptedAttemptScope = undefined;
 		this.#activeLogicalRunId = undefined;
 	}
 	#captureSdkContinuationOwnership(scope: AttemptScope | undefined): SdkContinuationOwnership | undefined {
 		const token = scope ? this.#sdkRunTokensByAttemptScope.get(scope) : undefined;
 		if (!scope || token === undefined) return undefined;
-		return { scope, token, cohort: [...(this.#sdkRunCohortsByAttemptScope.get(scope) ?? [token])] };
+		return {
+			scope,
+			token,
+			cohort: [...(this.#sdkRunCohortsByAttemptScope.get(scope) ?? [token])],
+			remote: this.#remoteInputScopes.has(scope),
+		};
 	}
+	/** Records whether the run that owns `scope` carries remote input, for a continuation to keep. */
+	#recordScopeRemoteInput(scope: AttemptScope | undefined, remote: boolean): void {
+		if (!scope) return;
+		if (remote) this.#remoteInputScopes.add(scope);
+		else this.#remoteInputScopes.delete(scope);
+	}
+	/** Whether the attempt with `scope` belongs to a run that carries remote input. */
+	#scopeRemoteInput(scope: AttemptScope | undefined): boolean {
+		return scope !== undefined && this.#remoteInputScopes.has(scope);
+	}
+	/**
+	 * Whether the run in progress carries remote input, read from its active attempt scope. The
+	 * provenance lives on attempt scopes only, for runs with and without an SDK token alike: a new
+	 * scope of the same run inherits it, a retry or continuation restores it from the attempt it
+	 * continues, and the end of an attempt drops nothing a continuation still needs.
+	 */
+	#runInProgressRemote(): boolean {
+		return this.#scopeRemoteInput(this.#activeAttemptScope);
+	}
+	/**
+	 * The run in progress took a remote client's message: it carries remote input from now on. Taken
+	 * between attempts (no attempt scope active), it still lands on the scope the run was accepted
+	 * under, which the retry or continuation restores from.
+	 */
+	#markRunInProgressRemote(): void {
+		this.#recordScopeRemoteInput(this.#activeAttemptScope, true);
+		this.#recordScopeRemoteInput(this.#acceptedAttemptScope, true);
+	}
+	/**
+	 * `sdkRunRemote` says whether the accepted run carries remote input. Left out, a continuation
+	 * keeps its predecessor's, and any other run has none.
+	 */
 	#acceptSdkAttemptRun(
 		handle: AttemptRunHandle,
 		sdkRunToken?: string,
 		sdkRunTokens?: string[],
 		predecessorScope?: AttemptScope,
+		sdkRunRemote?: boolean,
 	): void {
 		const predecessorSdkRunToken =
 			predecessorScope === undefined ? undefined : this.#sdkRunTokensByAttemptScope.get(predecessorScope);
@@ -4278,6 +4345,11 @@ export class AgentSession {
 				this.#lifecycleScopesByAttemptScope.get(predecessorScope) ?? predecessorScope,
 			);
 		}
+		// Remote input is the accepted run's whether it holds an SDK token or not (the embedding's own
+		// run a remote steer joined has none): recorded on its scope, from the caller or, for a
+		// continuation, from the attempt it continues.
+		// (An integration double can accept a run without a handle, as `#acceptRunHandle` allows.)
+		this.#recordScopeRemoteInput(handle?.scope, sdkRunRemote ?? this.#scopeRemoteInput(predecessorScope));
 		if (sdkRunToken !== undefined) {
 			this.#activeSdkRunToken = sdkRunToken;
 			this.#sdkRunTokensByAttemptScope.set(handle.scope, sdkRunToken);
@@ -4474,6 +4546,8 @@ export class AgentSession {
 		 * fence, an ownership refusal or a storage error refuses one.
 		 */
 		refusedAt?: number;
+		/** The context clear that held this row when it was recorded; only that clear holds it back. */
+		heldForClear?: number;
 	}> = [];
 	/**
 	 * Set by a fold and consumed once by the pause checkpoint, so a fold ends its
@@ -4641,6 +4715,8 @@ export class AgentSession {
 		 * fence, an ownership refusal or a storage error refuses one.
 		 */
 		refusedAt?: number;
+		/** The context clear that held this row when it was recorded; only that clear holds it back. */
+		heldForClear?: number;
 	}> = [];
 	/** Counts refused deferred command-result saves; see `refusedAt`. */
 	#deferredRefusalSequence = 0;
@@ -4713,6 +4789,34 @@ export class AgentSession {
 	#sdkRunCohortsByAttemptScope = new WeakMap<AttemptScope, string[]>();
 	#lifecycleScopesByAttemptScope = new WeakMap<AttemptScope, AttemptScope>();
 	#activeSdkRunToken: string | undefined;
+	/**
+	 * Attempt scopes whose run carries a remote client's message (`isSdkRunActive`), with or without
+	 * an SDK token. The token correlates SDK work with a run, and a message this session produced
+	 * inherits it; remote input is decided where a run starts or takes in queued messages, recorded
+	 * here, and kept by a continuation of the attempt (`#runInProgressRemote`).
+	 */
+	readonly #remoteInputScopes = new WeakSet<AttemptScope>();
+	/**
+	 * The scope the run in progress was accepted under. Its later turns run under scopes of their own,
+	 * but a retry or continuation names this one (`ownership.handle.scope`), so remote input the run
+	 * takes on mid-run is recorded here too (`#markRunInProgressRemote`).
+	 */
+	#acceptedAttemptScope: AttemptScope | undefined;
+	/** Queued messages whose SDK token was inherited from the running SDK run, not sent remotely. */
+	readonly #inheritedSdkRunTokenMessages = new WeakSet<AgentMessage>();
+	/**
+	 * Remote steers whose SDK token is for a run of their own: taken inside a running run they join
+	 * it without taking its SDK ownership, as a steer always has; promoted to a run of their own,
+	 * that run is theirs.
+	 */
+	readonly #ownRunOnlySdkTokenMessages = new WeakSet<AgentMessage>();
+	/** The SDK token a running run takes from the queued messages it consumes, if any. */
+	#inRunSdkToken(messages: readonly AgentMessage[]): string | undefined {
+		return messages
+			.filter(message => !this.#ownRunOnlySdkTokenMessages.has(message))
+			.map(message => this.#sdkRunTokensByQueuedMessage.get(message))
+			.find((token): token is string => token !== undefined);
+	}
 	#activeAttemptScope: AttemptScope | undefined;
 	#attemptAuthority!: AttemptScopeAuthority;
 	#attemptRecordStore!: AttemptRecordStore;
@@ -4728,6 +4832,7 @@ export class AgentSession {
 		if (!handle) return;
 		this.#activeLogicalRunId = handle.logicalRunId;
 		this.#activeAttemptScope = handle.scope;
+		this.#acceptedAttemptScope = handle.scope;
 		this.#logicalRunIdByAttemptScope.set(handle.scope, handle.logicalRunId);
 		// Mid-run maintenance replaces the handle for the same logical run without
 		// re-entering #promptWithMessage, so continuation acceptances are published here.
@@ -5256,6 +5361,22 @@ export class AgentSession {
 	 * exposes an unowned history rewrite.
 	 */
 	#sessionTransitionKind: string | undefined;
+	/**
+	 * Whether history deliveries are held: during a context clear, from before it disconnects the
+	 * persisting event processor until its transition ends. A background exchange flushed then, or a
+	 * command result recorded then, would reach the agent outside the history the clear settles on, so it
+	 * stays queued and {@link #endSessionTransition} delivers it, persisted, into whichever history the
+	 * clear left. Command results recorded before the clear still drain to the branch they were typed on.
+	 */
+	#holdsHistoryDeliveries(): boolean {
+		return this.#sessionTransitionKind === "clear-context";
+	}
+	/** Counts context clears, so a row holds back only for the clear it arrived during. */
+	#contextClearGeneration = 0;
+	/** The current clear's generation while it holds deliveries, for a row recorded now. */
+	#heldForClearMark(): number | undefined {
+		return this.#holdsHistoryDeliveries() ? this.#contextClearGeneration : undefined;
+	}
 	// Detects transitions that commit while an async preflight is staging.
 	#sessionTransitionGeneration = 0;
 	readonly #btwScopes = new WeakMap<BtwConversationScope, { generation: number; sessionId: string }>();
@@ -5518,6 +5639,7 @@ export class AgentSession {
 	}
 
 	#endSessionTransition(): void {
+		const releasesHeldDeliveries = this.#holdsHistoryDeliveries();
 		const claimTransition = this.#sessionClaimTransition;
 		this.#sessionClaimTransition = undefined;
 		try {
@@ -5540,6 +5662,12 @@ export class AgentSession {
 			if (!this.#isDisposed && !this.#sessionAdmissionClosing && !this.#cancelAndSubmitInProgress) {
 				this.#scheduleQueuedDelivery();
 			}
+		}
+		if (releasesHeldDeliveries && !this.#isDisposed && !this.#sessionAdmissionClosing) {
+			// The normal drain persists each held row through the reconnected processor, in queue order.
+			void this.#flushPendingPromptMessages().catch(error => {
+				logger.warn("Failed to deliver history held during a context clear", { error: String(error) });
+			});
 		}
 	}
 
@@ -7017,6 +7145,7 @@ export class AgentSession {
 					createDisplayEntry: false,
 					trackExternalFollowUp: false,
 					sdkRunToken: this.#activeSdkRunToken,
+					sdkRunTokenInherited: true,
 				}).catch(error => {
 					this.#settleDeliveredOwnedRegistrations([message]);
 					logger.warn("Owned streaming follow-up was rejected", { error: String(error) });
@@ -7026,7 +7155,9 @@ export class AgentSession {
 				this.#withSessionAdmission("prompt", async () => body(), signal, undefined, { idleDelivery: true }),
 			onIdleEntriesDropped: (kind, entries) => this.#releaseDroppedYieldEntries(kind, entries),
 			injectIdle: async (messages, signal) => {
+				// The token and its remote input are taken together, so the delivery's run restores both.
 				const sdkRunToken = this.#activeSdkRunToken;
+				const sdkRunRemote = this.#runInProgressRemote();
 				// Mandated boundary comment (corrected turn semantics): same origin
 				// split as the streaming injector — an allowed owned-completion
 				// delivery starts a fresh turn attempt/lineage and is not a
@@ -7074,14 +7205,14 @@ export class AgentSession {
 						await this.agent.prompt(first, {
 							...this.#managedFallbackPromptOptions(),
 							onRunAccepted: (handle: AttemptRunHandle) => {
-								if (handle) this.#acceptSdkAttemptRun(handle, sdkRunToken);
+								if (handle) this.#acceptSdkAttemptRun(handle, sdkRunToken, undefined, undefined, sdkRunRemote);
 							},
 						});
 					} else {
 						await this.agent.prompt(survivors, {
 							...this.#managedFallbackPromptOptions(),
 							onRunAccepted: (handle: AttemptRunHandle) => {
-								if (handle) this.#acceptSdkAttemptRun(handle, sdkRunToken);
+								if (handle) this.#acceptSdkAttemptRun(handle, sdkRunToken, undefined, undefined, sdkRunRemote);
 							},
 						});
 					}
@@ -7365,9 +7496,7 @@ export class AgentSession {
 			if (messages.some(message => ownedCompletionResumeAction(message) === "fresh")) {
 				this.#resumeFromOwnedCompletion();
 			}
-			const consumedSdkRunTokenForCurrentRun = messages
-				.map(message => this.#sdkRunTokensByQueuedMessage.get(message))
-				.find((token): token is string => token !== undefined);
+			const consumedSdkRunTokenForCurrentRun = this.#inRunSdkToken(messages);
 			if (
 				consumedSdkRunTokenForCurrentRun !== undefined &&
 				this.#activeAttemptScope !== undefined &&
@@ -7375,8 +7504,9 @@ export class AgentSession {
 			) {
 				this.#sdkRunTokensByAttemptScope.set(this.#activeAttemptScope, consumedSdkRunTokenForCurrentRun);
 				this.#skipPostPromptRecoveryWaitByAttemptScope.add(this.#activeAttemptScope);
-				this.#activeSdkRunToken = consumedSdkRunTokenForCurrentRun;
+				this.#takeConsumedSdkToken(consumedSdkRunTokenForCurrentRun, messages, true);
 			}
+			if (promotion.startsOwnRun !== true) this.#joinRemoteSteers(messages);
 			// Monitor task-notifications now carry the owned-completion envelope
 			// (see tools/monitor.ts), so the general drop + fresh-admission paths
 			// above cover them exactly like async results — no monitor-specific
@@ -7399,7 +7529,10 @@ export class AgentSession {
 							.find((token): token is string => token !== undefined)
 					: undefined;
 			this.#fireQueuedPromotionHooks(messages, promotion);
-			if (consumedSdkRunToken !== undefined) this.#activeSdkRunToken = consumedSdkRunToken;
+			// The run that takes these messages decides its remote input as it is accepted (a promotion
+			// from what it takes, a retry or continuation from the ownership it carries); this can only
+			// add a remote client's message to it, never take remote input away.
+			if (consumedSdkRunToken !== undefined) this.#takeConsumedSdkToken(consumedSdkRunToken, messages, false);
 			// Dropped or in-run follow-ups have no later own-run acceptance callback;
 			// delete those tokens now. Own-run messages stay mapped until
 			// #scheduleAgentContinue.onRunAccepted binds the new attempt scope.
@@ -7415,9 +7548,7 @@ export class AgentSession {
 		// submitter to the in-flight run instead of parking the correlation for
 		// an unrelated later agent_start (#4668).
 		this.agent.onSteeringConsumed = (messages, promotion = { startsOwnRun: false }) => {
-			const consumedSdkRunToken = messages
-				.map(message => this.#sdkRunTokensByQueuedMessage.get(message))
-				.find((token): token is string => token !== undefined);
+			const consumedSdkRunToken = this.#inRunSdkToken(messages);
 			if (
 				consumedSdkRunToken !== undefined &&
 				this.#activeAttemptScope !== undefined &&
@@ -7425,8 +7556,9 @@ export class AgentSession {
 			) {
 				this.#sdkRunTokensByAttemptScope.set(this.#activeAttemptScope, consumedSdkRunToken);
 				this.#skipPostPromptRecoveryWaitByAttemptScope.add(this.#activeAttemptScope);
-				this.#activeSdkRunToken = consumedSdkRunToken;
+				this.#takeConsumedSdkToken(consumedSdkRunToken, messages, true);
 			}
+			if (promotion.startsOwnRun !== true) this.#joinRemoteSteers(messages);
 			this.#fireQueuedPromotionHooks(messages, promotion);
 		};
 		this.agent.providerSessionState = this.#providerSessionState;
@@ -9224,6 +9356,8 @@ export class AgentSession {
 		const attemptScope = (event as AgentEvent & { scope?: AttemptScope }).scope;
 		const terminalSdkOwnership =
 			event.type === "agent_end" ? this.#captureSdkContinuationOwnership(attemptScope) : undefined;
+		// The ended attempt's remote input, with or without an SDK token, for a continuation to keep.
+		const terminalRemoteInput = event.type === "agent_end" && this.#scopeRemoteInput(attemptScope);
 		// A background exchange queued while this session was busy retries on every
 		// event: a live run accepts it as steer as soon as its stream is open, and
 		// an idle session appends it here once the turn is over.
@@ -10066,7 +10200,15 @@ export class AgentSession {
 			const compactionTask = this.#schedulePostPromptTask(
 				async () => {
 					if (this.#isDisposed || this.#sessionAdmissionClosing) return;
-					await this.#checkCompaction(msg, true, undefined, activePromptHandle, undefined, terminalSdkOwnership);
+					await this.#checkCompaction(
+						msg,
+						true,
+						undefined,
+						activePromptHandle,
+						undefined,
+						terminalSdkOwnership,
+						terminalRemoteInput,
+					);
 				},
 				{ resourceRunId: activePromptHandle },
 			);
@@ -10497,6 +10639,11 @@ export class AgentSession {
 		deferredPredecessorAgentEnd?: AgentSessionEvent;
 		/** Internal causal SDK owner captured when this continuation was scheduled. */
 		sdkOwnership?: SdkContinuationOwnership;
+		/**
+		 * The run this continues carries remote input, with or without an SDK token (a run with no
+		 * token has no `sdkOwnership` to carry it).
+		 */
+		remoteInput?: boolean;
 		/** Disable managed fallback retries for this continuation (used for terminal server-initiated turns). */
 		disableManagedFallback?: boolean;
 	}): Promise<void> {
@@ -10687,7 +10834,11 @@ export class AgentSession {
 													options?.continueQueuedOnly || startsQueuedSuccessor
 														? undefined
 														: (inheritedSdkOwnership?.scope ?? predecessorScope);
+												// A maintenance continuation takes queued messages into the run in
+												// progress: a remote steer among them joins it without handing it its
+												// token, as at any other in-run consumption (`#inRunSdkToken`).
 												const consumedSdkRunTokens = acceptance.consumedQueuedMessages
+													.filter(message => startsOwn || !this.#ownRunOnlySdkTokenMessages.has(message))
 													.map(message => this.#sdkRunTokensByQueuedMessage.get(message))
 													.filter((token): token is string => token !== undefined);
 												const sdkRunToken = inheritedSdkOwnership?.token ?? consumedSdkRunTokens[0];
@@ -10697,13 +10848,32 @@ export class AgentSession {
 												this.#fireQueuedPromotionHooks(acceptance.consumedQueuedMessages, {
 													startsOwnRun: startsOwn,
 												});
+												const takesRemoteInput = acceptance.consumedQueuedMessages.some(message =>
+													this.#isRemoteInputMessage(message),
+												);
+												// Remote input travels with ownership: the run is remote when it takes a
+												// remote client's message, carries the ownership of a run that was, or (a
+												// maintenance continuation) continues the run in progress that was. A run of
+												// its own that takes only messages this session produced is not, whatever
+												// token they inherited.
+												const continuesPredecessor = !(
+													options?.continueQueuedOnly || startsQueuedSuccessor
+												);
+												const sdkRunRemote =
+													takesRemoteInput ||
+													inheritedSdkOwnership?.remote === true ||
+													this.#scopeRemoteInput(inheritedPredecessorScope) ||
+													(continuesPredecessor && options?.remoteInput === true) ||
+													(!startsOwn && this.#runInProgressRemote());
 												if (startsOwn) this.#activeSdkRunToken = sdkRunToken;
 												this.#acceptSdkAttemptRun(
 													handle,
 													sdkRunToken,
 													sdkRunTokens.length > 0 ? sdkRunTokens : undefined,
 													inheritedPredecessorScope,
+													sdkRunRemote,
 												);
+												if (!startsOwn) this.#joinRemoteSteers(acceptance.consumedQueuedMessages);
 												options?.onRunAccepted?.(handle);
 												// Keep the queued token available through the acceptance callback;
 												// SDK follow-up owners bind it to the new attempt scope there.
@@ -10833,6 +11003,7 @@ export class AgentSession {
 		generation: number,
 		resourceRunId?: string,
 		sdkOwnership?: SdkContinuationOwnership,
+		remoteInput?: boolean,
 	): Promise<boolean> {
 		this.#stripOverflowFailedTurnForRetry();
 		const snapshot = await this.#compactionStateSnapshot();
@@ -10851,6 +11022,7 @@ export class AgentSession {
 				suppressPredecessorAgentEnd: true,
 				resourceRunId,
 				sdkOwnership,
+				remoteInput,
 				onSkip: reason => this.#logCompactionContinuationSkipped("overflow_retry", reason),
 				onError: error => this.#logCompactionContinuationError("overflow_retry", error),
 			});
@@ -10859,7 +11031,15 @@ export class AgentSession {
 
 		const compactionSettings = this.settings.getGroup("compaction");
 		if (compactionSettings.autoContinue !== false) {
-			this.#scheduleAutoContinuePrompt(generation, false, resourceRunId, undefined, undefined, sdkOwnership);
+			this.#scheduleAutoContinuePrompt(
+				generation,
+				false,
+				resourceRunId,
+				undefined,
+				undefined,
+				sdkOwnership,
+				remoteInput,
+			);
 			return true;
 		}
 
@@ -10874,6 +11054,8 @@ export class AgentSession {
 		deferredSelectionFenceGeneration?: number,
 		deferredPredecessorAgentEnd?: AgentSessionEvent,
 		sdkOwnership?: SdkContinuationOwnership,
+		/** The run it continues carries remote input (with or without an SDK token). */
+		remoteInput?: boolean,
 	): void {
 		// Counted like every other continuation scheduler, so the terminal that scheduled this one knows the
 		// turn is not over and publishes no recap before the continuation's own terminal does.
@@ -10887,15 +11069,19 @@ export class AgentSession {
 					deferredSelectionFenceGeneration,
 					deferredPredecessorAgentEnd,
 					sdkOwnership,
+					remoteInput,
 				);
 			return;
 		}
 		const scheduledGeneration = generation;
-		const scheduledSdkOwnership =
-			sdkOwnership ??
-			this.#captureSdkContinuationOwnership(
-				(deferredPredecessorAgentEnd as (AgentSessionEvent & { scope?: AttemptScope }) | undefined)?.scope,
-			);
+		const predecessorScope = (
+			deferredPredecessorAgentEnd as (AgentSessionEvent & { scope?: AttemptScope }) | undefined
+		)?.scope;
+		const scheduledSdkOwnership = sdkOwnership ?? this.#captureSdkContinuationOwnership(predecessorScope);
+		// The run's remote input, with or without an SDK token, for the continuation to keep: as the
+		// caller passed it, or from the predecessor's ownership or attempt scope.
+		const scheduledRemoteInput =
+			remoteInput === true || scheduledSdkOwnership?.remote === true || this.#scopeRemoteInput(predecessorScope);
 		const continuationAuthorized = async (
 			signal: AbortSignal,
 			hasPendingNextTurnMessages = false,
@@ -10965,6 +11151,7 @@ export class AgentSession {
 						selectionFenceGeneration,
 						predecessorAgentEnd,
 						scheduledSdkOwnership,
+						scheduledRemoteInput,
 					);
 				} finally {
 					this.#endSelectionFenceDeferralTracking(selectionFenceGeneration);
@@ -11021,6 +11208,7 @@ export class AgentSession {
 									sdkRunToken: scheduledSdkOwnership?.token,
 									sdkRunTokens: scheduledSdkOwnership?.cohort,
 									sdkPredecessorScope: scheduledSdkOwnership?.scope,
+									sdkRunRemote: scheduledRemoteInput,
 									skipCompactionCheck: true,
 									predecessorAgentEndHold,
 									onRunAccepted: () => {
@@ -11723,6 +11911,9 @@ export class AgentSession {
 
 		this.#ttsrAbortPending = true;
 		this.#ensureTtsrResumePromise();
+		// The resume continues the interrupted run, and so its remote input. A run with no SDK token has
+		// no held ownership to carry it; read it before the abort ends the attempt.
+		const interruptedRemoteInput = this.#runInProgressRemote();
 		this.agent.abort();
 		this.#emitSessionEvent({ type: "ttsr_triggered", rules: matches }).catch(() => {});
 		const retryToken = ++this.#ttsrRetryToken;
@@ -11991,6 +12182,7 @@ export class AgentSession {
 					generation,
 					predecessorAgentEndHold: heldTerminal?.hold,
 					sdkOwnership: heldTerminal?.sdkOwnership,
+					remoteInput: interruptedRemoteInput,
 					// Owner-guarded like the outer onSkip: a newer interrupt may own the resume.
 					shouldContinue: () => {
 						if (this.#ttsrRetryToken !== retryToken) return false;
@@ -12754,6 +12946,7 @@ export class AgentSession {
 				)
 					this.#sdkRunTokensByAttemptScope.delete(deliveryScope as AttemptScope);
 			}
+			// The attempt's scope keeps its token and remote input for a retry or continuation to restore.
 			if (isActiveAttempt) this.#activeSdkRunToken = undefined;
 			if (isActiveAttempt) {
 				this.#activeAttemptScope = undefined;
@@ -12984,6 +13177,8 @@ export class AgentSession {
 	}
 
 	#bindAttemptScopeToActiveRun(scope: AttemptScope): void {
+		// A new attempt scope of the run in progress keeps the run's remote input, token or not.
+		if (scope !== this.#activeAttemptScope && this.#runInProgressRemote()) this.#recordScopeRemoteInput(scope, true);
 		this.#activeAttemptScope = scope;
 		if (this.#activeLogicalRunId !== undefined) {
 			this.#logicalRunIdByAttemptScope.set(scope, this.#activeLogicalRunId);
@@ -13723,10 +13918,36 @@ export class AgentSession {
 	 * session's SDK endpoint: a run started by one (true from its `agent_start`), a run continuing
 	 * one, or a run a remote steer or follow-up joined (true from the moment it is consumed, so from
 	 * the `turn_start` of the turn it opens). A run the embedding started itself, its own queued
-	 * messages and extension-triggered turns are not.
+	 * messages and extension-triggered turns are not, even when such a message carries a remote
+	 * run's SDK correlation token (it was queued while that run unwound) and starts a run of its own.
 	 */
 	get isSdkRunActive(): boolean {
-		return this.#activeSdkRunToken !== undefined;
+		return this.#runInProgressRemote();
+	}
+	/**
+	 * A running run took a remote steer, which joins it without taking its SDK ownership: from then
+	 * on the run carries remote input, recorded on its attempt scope whether it holds a token or not
+	 * (the embedding's own run holds none), so a retry or continuation of the run keeps it.
+	 */
+	#joinRemoteSteers(messages: readonly AgentMessage[]): void {
+		const joined = messages.some(
+			message => this.#ownRunOnlySdkTokenMessages.has(message) && this.#isRemoteInputMessage(message),
+		);
+		if (joined) this.#markRunInProgressRemote();
+	}
+	/** Whether a queued message is a remote client's: it carries an SDK token it did not inherit. */
+	#isRemoteInputMessage(message: AgentMessage): boolean {
+		return this.#sdkRunTokensByQueuedMessage.has(message) && !this.#inheritedSdkRunTokenMessages.has(message);
+	}
+	/**
+	 * A run takes queued messages carrying `token`: it holds that token, and, taking them in the run
+	 * in progress (`inRun`), carries remote input from then on if a remote client sent one of them.
+	 * Taking messages never removes remote input; a run promoted to its own decides it as it is
+	 * accepted.
+	 */
+	#takeConsumedSdkToken(token: string, messages: readonly AgentMessage[], inRun: boolean): void {
+		this.#activeSdkRunToken = token;
+		if (inRun && messages.some(message => this.#isRemoteInputMessage(message))) this.#markRunInProgressRemote();
 	}
 
 	/** Native ingress state observed by Broker-owned revision admission. */
@@ -16432,7 +16653,13 @@ export class AgentSession {
 				...this.#managedFallbackPromptOptions(),
 				onRunAccepted: (handle: AttemptRunHandle) => {
 					continuationSdkRunToken = this.#activeSdkRunToken;
-					this.#acceptSdkAttemptRun(handle, continuationSdkRunToken);
+					this.#acceptSdkAttemptRun(
+						handle,
+						continuationSdkRunToken,
+						undefined,
+						undefined,
+						this.#runInProgressRemote(),
+					);
 					if (hindsightRecall) hindsightState?.markRecallSnippetInjected(hindsightRecall);
 				},
 			});
@@ -17931,8 +18158,9 @@ export class AgentSession {
 			invalidateSessionTitleGeneration(this.sessionManager);
 		}
 		const sdkRunToken = readSdkRunCapability(options?.sdkRunCapability);
+		// A token read from a run capability is SDK ingress: a remote client's prompt.
 		const internalOptions: InternalPromptOptions | undefined = options
-			? { ...options, ...(sdkRunToken ? { sdkRunToken } : {}) }
+			? { ...options, ...(sdkRunToken ? { sdkRunToken, sdkRunRemote: true } : {}) }
 			: undefined;
 		this.#assertRecoveryHydrationPromoted();
 		this.#assertExternalSessionIngress();
@@ -18299,8 +18527,9 @@ export class AgentSession {
 		},
 	): Promise<void> {
 		const sdkRunToken = readSdkRunCapability(options?.sdkRunCapability);
+		// A token read from a run capability is SDK ingress: a remote client's prompt.
 		const internalOptions: InternalCustomMessageOptions | undefined = options
-			? { ...options, ...(sdkRunToken ? { sdkRunToken } : {}) }
+			? { ...options, ...(sdkRunToken ? { sdkRunToken, sdkRunRemote: true } : {}) }
 			: undefined;
 		this.#assertTranscriptAcceptsTurn();
 		this.#assertExternalSessionIngress();
@@ -18413,6 +18642,8 @@ export class AgentSession {
 			sdkRunToken?: string;
 			sdkRunTokens?: string[];
 			sdkPredecessorScope?: AttemptScope;
+			/** Whether the run carries remote input; a continuation passes its ownership's. */
+			sdkRunRemote?: boolean;
 			prependMessages?: AgentMessage[];
 			skipPostPromptRecoveryWait?: boolean;
 			predecessorAgentEndHold?: symbol;
@@ -18795,6 +19026,10 @@ export class AgentSession {
 				...this.#managedFallbackPromptOptions(),
 				...(options?.sdkRunToken ? { sdkRunToken: options.sdkRunToken } : {}),
 				onRunAccepted: (handle: AttemptRunHandle) => {
+					// Remote input comes only from an explicit `sdkRunRemote`: SDK ingress sets it, a
+					// continuation passes its ownership's, a re-submitted queued message its own. A
+					// token passed without it fails safe as local input.
+					const promptSdkRunRemote = options?.sdkRunRemote ?? false;
 					promptAttemptScope = handle?.scope;
 					// A synthetic recovery prompt can make Agent retire the old managed
 					// run at method entry. Suppress only that captured predecessor once
@@ -18811,6 +19046,7 @@ export class AgentSession {
 							options?.sdkRunToken,
 							options?.sdkRunTokens,
 							options?.sdkPredecessorScope,
+							promptSdkRunRemote,
 						);
 					else this.#acceptRunHandle(handle);
 					if (handle && options?.sdkRunToken) {
@@ -19229,6 +19465,12 @@ export class AgentSession {
 			onQueuedAfterAdmission?: (message: AgentMessage, cancelQueued: () => boolean) => void;
 			external?: boolean;
 			sdkRunToken?: string;
+			/**
+			 * `sdkRunToken` is for a run this steer starts of its own (it could not be admitted, or the
+			 * run ended before taking it): a steer that joins a running run does not take that run's
+			 * SDK ownership over (`#ownRunOnlySdkTokenMessages`).
+			 */
+			sdkRunTokenForOwnRun?: boolean;
 			expectedSdkRunToken?: string;
 			expectedPromptHandle?: string | null;
 			forceOneAtATime?: boolean;
@@ -19245,6 +19487,8 @@ export class AgentSession {
 		const content: (TextContent | ImageContent)[] = [{ type: "text", text }];
 		if (images && images.length > 0) content.push(...images);
 		const message = { role: "user" as const, content, attribution: "user" as const, timestamp: Date.now() };
+		if (options?.sdkRunToken !== undefined && options.sdkRunTokenForOwnRun)
+			this.#ownRunOnlySdkTokenMessages.add(message);
 		// Enqueue-time admission: the Agent only accepts a steer into a live,
 		// non-aborted run. Anything else (idle, unwinding after agent_end, another
 		// prompt still in preflight, aborting) has no run to steer. Ordinary steers
@@ -19449,6 +19693,7 @@ export class AgentSession {
 			this.#deepInterviewGenuineUserMessageEpochs.set(message, epoch);
 		}
 		if (options?.sdkRunToken) this.#sdkRunTokensByQueuedMessage.set(message, options.sdkRunToken);
+		if (options?.sdkRunToken && options.sdkRunTokenInherited) this.#inheritedSdkRunTokenMessages.add(message);
 		// If older deferred work is waiting while the Agent is idle, release
 		// that head before parking this newer message. Otherwise the newer message
 		// would enter the live queue first and invert SDK FIFO ownership.
@@ -20024,6 +20269,7 @@ export class AgentSession {
 					createDisplayEntry: false,
 					trackExternalFollowUp: false,
 					sdkRunToken: this.#activeSdkRunToken,
+					sdkRunTokenInherited: true,
 					onPromoted: options.onQueuedPromoted,
 				});
 				if (this.#abortUnwind && !sequential) this.#abortUnwindSteerFallbacks.push(appMessage);
@@ -20056,6 +20302,7 @@ export class AgentSession {
 				createDisplayEntry: false,
 				trackExternalFollowUp: false,
 				sdkRunToken: this.#activeSdkRunToken,
+				sdkRunTokenInherited: true,
 				onPromoted: options?.onQueuedPromoted,
 			});
 			this.#bindCustomDisplayEntry(appMessage, "followUp");
@@ -20452,6 +20699,8 @@ export class AgentSession {
 					onQueuedRunStartFailed: options?.onQueuedRunStartFailed,
 					external: true,
 					sdkRunToken: internalOptions?.sdkRunToken,
+					// An explicit steer joins the running run as a steer; its token is for a run of its own.
+					sdkRunTokenForOwnRun: true,
 					expectedSdkRunToken: internalOptions?.expectedSdkRunToken,
 					expectedPromptHandle: internalOptions?.expectedPromptHandle,
 					forceOneAtATime: options?.queuePolicy === "sequential",
@@ -20525,6 +20774,8 @@ export class AgentSession {
 				expandPromptTemplates: false,
 				images,
 				sdkRunToken: internalOptions?.sdkRunToken,
+				// This token was read from the caller's run capability: a remote client's message.
+				sdkRunRemote: internalOptions?.sdkRunToken !== undefined,
 				onPreflightAccepted: () => {
 					options?.onPreflightAccepted?.();
 					fireQueuedPromotion();
@@ -22121,6 +22372,10 @@ export class AgentSession {
 					const selectedSdkRunToken = selectedMessage
 						? this.#sdkRunTokensByQueuedMessage.get(selectedMessage)
 						: undefined;
+					// Read with the token, from the same queued entry: an extension's follow-up that only
+					// inherited a remote run's token is not remote input.
+					const selectedSdkRunRemote =
+						selectedMessage !== undefined && this.#isRemoteInputMessage(selectedMessage);
 					const messageText =
 						message.role === "custom"
 							? this.#getCustomMessageTextContent(message)
@@ -22140,6 +22395,7 @@ export class AgentSession {
 							admissionLease: admission,
 							resetRetryReplaySafety: true,
 							sdkRunToken: selectedSdkRunToken,
+							sdkRunRemote: selectedSdkRunRemote,
 							skipInitialSteeringPoll: heldSteering.length > 0,
 							onRunAccepted: (handle: AttemptRunHandle) => {
 								runAccepted = true;
@@ -22287,7 +22543,7 @@ export class AgentSession {
 			this.#cancelOwnAsyncJobs();
 			this.#closeAllProviderSessions("new session");
 			this.#rebindProviderSessionState(new Map());
-			this.#terminalizeQueuedSdkWorkForSessionTransition(this.#queuedMessagesForSessionTransition());
+			this.#dropQueuedWorkForSessionTransition();
 			this.#resetActiveSdkRunOwnership();
 			if (!options?.drop) await this.sessionManager.flushBeforeLeaving();
 			const noLeasePreviousSessionIdentity = this.sessionManager.getSessionId();
@@ -22402,7 +22658,7 @@ export class AgentSession {
 			this.#disconnectFromAgent();
 			this.#closeAllProviderSessions("new session");
 			this.#rebindProviderSessionState(new Map());
-			this.#terminalizeQueuedSdkWorkForSessionTransition(this.#queuedMessagesForSessionTransition());
+			this.#dropQueuedWorkForSessionTransition();
 			this.#resetActiveSdkRunOwnership();
 			this.agent.reset();
 			this.setTodoPhases([]);
@@ -22526,13 +22782,20 @@ export class AgentSession {
 	 */
 	async clearContext(): Promise<boolean> {
 		// A context clear appends a parentless root marker; the session fence runs before
-		// resetting anything. A transcript that already refuses writes is refused before the
-		// agent reset, which would otherwise drop the in-memory history and then fail at the flush.
+		// resetting anything. A transcript that already refuses writes is refused up front, and the
+		// live agent is reset only once the root has landed, so no failure before that point leaves
+		// the agent cleared while the transcript and lifecycle listeners still hold the old context.
 		this.#assertTranscriptAcceptsTurn();
 		this.#assertSessionClaimAdmitsWrite();
 		const operation = "clear context";
 		const assertSessionCurrent = this.#controlSessionFence(operation);
 		this.#beginSessionTransition("clear-context");
+		this.#contextClearGeneration++;
+		let rootLanded = false;
+		// The live history as the persisting event processor last left it, before it is disconnected, and
+		// the transcript leaf it matches.
+		const messagesBeforeClear = this.agent.state.messages.slice();
+		const leafBeforeClearStarted = this.sessionManager.getLeafId();
 		try {
 			const sessionId = this.sessionId;
 			this.#disconnectFromAgent();
@@ -22544,33 +22807,104 @@ export class AgentSession {
 			this.#pendingBackgroundExchanges = [];
 			this.#admittedBackgroundExchanges = [];
 			this.#closeAllProviderSessions("context clear");
-			this.#terminalizeQueuedSdkWorkForSessionTransition(this.#queuedMessagesForSessionTransition());
+			this.#dropQueuedWorkForSessionTransition();
 			this.#resetActiveSdkRunOwnership();
 			assertSessionCurrent();
 			this.#commitSessionTransition();
-			this.agent.reset();
 			await this.sessionManager.flush();
-			this.sessionManager.appendContextClearEntry({ sessionId });
-			this.setTodoPhases([]);
-			this.#syncAgentSessionId(sessionId);
-			this.#steeringMessages = [];
-			this.#followUpMessages = [];
-			this.#pendingNextTurnMessages = [];
-			this.#scheduledHiddenNextTurnGeneration = undefined;
+			const leafBeforeClear = this.sessionManager.getLeafId();
+			try {
+				try {
+					this.sessionManager.appendContextClearEntry({ sessionId });
+				} finally {
+					// The clear took effect once the leaf moved onto its root: SessionManager decides that. An
+					// append refused before writing rolls the leaf back; a near-limit or committed-uncertain one
+					// throws but keeps the root as the leaf. The live agent follows the same decision.
+					rootLanded = this.sessionManager.getLeafId() !== leafBeforeClear;
+					if (rootLanded) this.agent.reset();
+				}
+				this.setTodoPhases([]);
+				this.#syncAgentSessionId(sessionId);
+				this.#steeringMessages = [];
+				this.#followUpMessages = [];
+				this.#pendingNextTurnMessages = [];
+				this.#scheduledHiddenNextTurnGeneration = undefined;
 
-			this.sessionManager.appendThinkingLevelChange(this.thinkingLevel);
-			if (this.model) {
-				this.sessionManager.appendModelChange(`${this.model.provider}/${this.model.id}`);
+				this.sessionManager.appendThinkingLevelChange(this.thinkingLevel);
+				if (this.model) {
+					this.sessionManager.appendModelChange(`${this.model.provider}/${this.model.id}`);
+				}
+				this.sessionManager.appendServiceTierChange(this.serviceTier ?? null);
+				this.#todoReminderCount = 0;
+				this.#planReferenceSent = false;
+				this.#planReferencePath = "local://PLAN.md";
+			} catch (error) {
+				// A clear whose root landed took effect even when it or a later append then failed.
+				// Extensions must still learn of it, without the dispatch masking this error.
+				if (rootLanded) {
+					await this.#emitContextCleared(sessionId).catch(emitError =>
+						logger.warn("session_context_clear dispatch failed after a failed clear", {
+							error: safeErrorDescription(emitError),
+						}),
+					);
+				}
+				throw error;
 			}
-			this.sessionManager.appendServiceTierChange(this.serviceTier ?? null);
-			this.#todoReminderCount = 0;
-			this.#planReferenceSent = false;
-			this.#planReferencePath = "local://PLAN.md";
+			await this.#emitContextCleared(sessionId);
 			return true;
+		} catch (error) {
+			// A clear that did not take effect leaves the predecessor in place, live history included. The
+			// abort above ran with the event processor disconnected. As the run stopped, the agent loop
+			// committed what it held without the session persisting it: an exchange already steered into
+			// the run, the aborted reply. (Session-side exchange flushes are held during the clear and do
+			// not reach the agent.) The turn-end drain, by contrast, saved command results typed before the
+			// clear to this branch. Follow the transcript: keep what it gained, drop what it never saw.
+			if (!rootLanded) this.#restoreAgentHistory(messagesBeforeClear, leafBeforeClearStarted);
+			throw error;
 		} finally {
 			if (!this.#isDisposed) this.#reconnectToAgent();
 			this.#endSessionTransition();
 		}
+	}
+
+	/**
+	 * Put the live agent history back after a transition that did not take effect: the history taken at
+	 * `leafAtSnapshot`, then, in their live order, the messages added since whose entries this branch
+	 * gained after that leaf. Whatever reached the agent without reaching the transcript is dropped, so
+	 * the live history is the branch's content plus the request-scoped context it already carried. Only
+	 * a history that changed is replaced, so a refusal that touched nothing keeps the very same messages.
+	 */
+	#restoreAgentHistory(snapshot: readonly AgentMessage[], leafAtSnapshot: string | null): void {
+		const branch = this.sessionManager.getBranch();
+		const leafIndex = leafAtSnapshot === null ? -1 : branch.findIndex(entry => entry.id === leafAtSnapshot);
+		const savedSince = new Set(
+			leafAtSnapshot !== null && leafIndex === -1 ? [] : branch.slice(leafIndex + 1).map(entry => entry.id),
+		);
+		const inSnapshot = new Set(snapshot);
+		const restored = [
+			...snapshot,
+			...this.agent.state.messages.filter(message => {
+				if (inSnapshot.has(message)) return false;
+				const entryId = getSessionMessageEntryId(message);
+				return entryId !== undefined && savedSince.has(entryId);
+			}),
+		];
+		const current = this.agent.state.messages;
+		if (current.length === restored.length && current.every((message, index) => message === restored[index])) return;
+		this.agent.replaceMessages(restored, { historyRewrite: { reason: "context-clear-rollback" } });
+		this.#resetInjectedContextSignatures();
+	}
+
+	/**
+	 * Every clear funnels through `clearContext` (TUI, SDK and remote control, extensions, tasks, ACP),
+	 * so extensions learn of a clear that happened, not of input that looks like one. Emitted like
+	 * session_switch: the runner contains handler failures and bounds slow handlers.
+	 */
+	async #emitContextCleared(sessionId: string): Promise<void> {
+		if (!this.#extensionRunner) return;
+		await this.#runCommittedSuccessorHook(() =>
+			this.#extensionRunner!.emit({ type: "session_context_clear", sessionId }),
+		);
 	}
 
 	/**
@@ -27009,6 +27343,8 @@ export class AgentSession {
 		resourceRunId?: string,
 		ownershipSignal?: AbortSignal,
 		sdkOwnership?: SdkContinuationOwnership,
+		/** The ended run carries remote input; a continuation keeps it, with or without an SDK token. */
+		remoteInput = false,
 	): Promise<boolean> {
 		// Safety stops are terminal and must not trigger context maintenance.
 		if (
@@ -27084,6 +27420,7 @@ export class AgentSession {
 					suppressPredecessorAgentEnd: true,
 					resourceRunId,
 					sdkOwnership,
+					remoteInput,
 				});
 
 				return true;
@@ -27103,10 +27440,11 @@ export class AgentSession {
 					resourceRunId,
 					signal: ownershipSignal,
 					sdkOwnership,
+					remoteInput,
 				});
 				return "continuationScheduled" in status && status.continuationScheduled === true;
 			}
-			return await this.#scheduleOverflowRetryContinuation(generation, resourceRunId, sdkOwnership);
+			return await this.#scheduleOverflowRetryContinuation(generation, resourceRunId, sdkOwnership, remoteInput);
 		}
 		const compactionSettings = this.settings.getGroup("compaction");
 		if (!compactionSettings.enabled || compactionSettings.strategy === "off") return false;
@@ -27161,6 +27499,7 @@ export class AgentSession {
 					resourceRunId,
 					signal: ownershipSignal,
 					sdkOwnership,
+					remoteInput,
 				});
 			}
 		}
@@ -28870,6 +29209,8 @@ export class AgentSession {
 			beforeTerminalOverflowNoop?: () => void;
 			resourceRunId?: string;
 			sdkOwnership?: SdkContinuationOwnership;
+			/** The run being maintained carries remote input; its auto-continuation keeps it. */
+			remoteInput?: boolean;
 		},
 	): Promise<AutoCompactionTerminalStatus> {
 		if (this.#isDisposed || this.#sessionAdmissionClosing) return Promise.resolve({ kind: "skipped" });
@@ -28891,6 +29232,7 @@ export class AgentSession {
 			beforeTerminalOverflowNoop?: () => void;
 			resourceRunId?: string;
 			sdkOwnership?: SdkContinuationOwnership;
+			remoteInput?: boolean;
 		},
 	): Promise<AutoCompactionTerminalStatus> {
 		const compactionSettings = this.settings.getGroup("compaction");
@@ -29047,6 +29389,7 @@ export class AgentSession {
 							undefined,
 							undefined,
 							options?.sdkOwnership,
+							options?.remoteInput,
 						);
 					}
 
@@ -29107,6 +29450,7 @@ export class AgentSession {
 								generation,
 								options?.resourceRunId,
 								options?.sdkOwnership,
+								options?.remoteInput,
 							)
 						: false;
 				await this.#emitSessionEvent({
@@ -29164,6 +29508,7 @@ export class AgentSession {
 						undefined,
 						undefined,
 						options?.sdkOwnership,
+						options?.remoteInput,
 					);
 				}
 				return { kind: "skipped" };
@@ -29476,6 +29821,7 @@ export class AgentSession {
 							generation,
 							options?.resourceRunId,
 							options?.sdkOwnership,
+							options?.remoteInput,
 						)
 					: false;
 
@@ -29517,6 +29863,7 @@ export class AgentSession {
 					undefined,
 					undefined,
 					options?.sdkOwnership,
+					options?.remoteInput,
 				);
 			}
 			return { kind: "compacted" };
@@ -30153,6 +30500,8 @@ export class AgentSession {
 
 	async #handleManagedAttemptOutcome(outcome: ManagedAttemptOutcome): Promise<ManagedAttemptDecision> {
 		const sdkOwnership = this.#captureSdkContinuationOwnership(outcome.scope);
+		// The failed attempt's remote input, with or without an SDK token, for its retry to keep.
+		const outcomeRemoteInput = this.#scopeRemoteInput(outcome.scope);
 		const attemptAbortEpoch = this.#abortAdmissionEpoch;
 		const attemptCancelled = () =>
 			this.#isDisposed || this.#sessionAdmissionClosing || this.#abortAdmissionEpoch !== attemptAbortEpoch;
@@ -30295,6 +30644,9 @@ export class AgentSession {
 										continuationSdkOwnership?.token,
 										continuationSdkOwnership?.cohort,
 										continuationSdkOwnership?.scope,
+										outcomeRemoteInput ||
+											this.#scopeRemoteInput(ownership.handle.scope) ||
+											continuationSdkOwnership?.remote === true,
 									);
 								},
 							});
@@ -30345,6 +30697,9 @@ export class AgentSession {
 								continuationSdkOwnership?.token,
 								continuationSdkOwnership?.cohort,
 								continuationSdkOwnership?.scope,
+								outcomeRemoteInput ||
+									this.#scopeRemoteInput(ownership.handle.scope) ||
+									continuationSdkOwnership?.remote === true,
 							);
 						},
 					});
@@ -30382,6 +30737,7 @@ export class AgentSession {
 							resourceRunId,
 							ownership.lease.signal,
 							continuationSdkOwnership,
+							outcomeRemoteInput || this.#scopeRemoteInput(ownership.handle.scope),
 						);
 						if (
 							terminalized ||
@@ -31160,6 +31516,8 @@ export class AgentSession {
 		// Retry/continuation terminals must remain attributed to the prompt that
 		// admitted the provider call, even when the retry starts after agent_end.
 		const retrySdkOwnership = this.#captureSdkContinuationOwnership(scope);
+		// The failed attempt's remote input, with or without an SDK token, for the retry to keep.
+		const retryRemoteInput = this.#scopeRemoteInput(scope);
 		const retryAbortEpoch = this.#abortAdmissionEpoch;
 		const retryCancelled = () =>
 			this.#isDisposed || this.#sessionAdmissionClosing || this.#abortAdmissionEpoch !== retryAbortEpoch;
@@ -31822,6 +32180,9 @@ export class AgentSession {
 								continuationSdkOwnership?.token,
 								continuationSdkOwnership?.cohort,
 								continuationSdkOwnership?.scope,
+								retryRemoteInput ||
+									this.#scopeRemoteInput(ownership?.handle.scope) ||
+									continuationSdkOwnership?.remote === true,
 							);
 						},
 					});
@@ -31851,6 +32212,8 @@ export class AgentSession {
 				suppressPredecessorAgentEnd: resourceRunId !== undefined,
 				resourceRunId,
 				sdkOwnership: continuationSdkOwnership,
+				// Whether or not a predecessor scope reaches the continuation (it needs a resource run).
+				remoteInput: retryRemoteInput || this.#scopeRemoteInput(ownership?.handle.scope),
 				onError: () => this.#failRetryRecovery("Retry continuation failed to start"),
 				onSkip: () => this.#failRetryRecovery("Retry continuation was superseded"),
 			});
@@ -32227,13 +32590,16 @@ export class AgentSession {
 			excludeFromContext: options?.excludeFromContext,
 		};
 
-		// If agent is streaming, defer adding to avoid breaking tool_use/tool_result ordering
-		if (this.isStreaming) {
+		// If agent is streaming, defer adding to avoid breaking tool_use/tool_result ordering; a
+		// context clear holds it until the clear's history is settled.
+		const heldForClear = this.#heldForClearMark();
+		if (this.isStreaming || heldForClear !== undefined) {
 			// Queue for later - will be flushed on agent_end
 			this.#pendingBashMessages.push({
 				message: bashMessage,
 				onPersisted: options?.onPersisted,
 				appendedToAgent: false,
+				heldForClear,
 			});
 		} else {
 			// Add to agent state immediately
@@ -32430,12 +32796,15 @@ export class AgentSession {
 			excludeFromContext: options?.excludeFromContext,
 		};
 
-		// If agent is streaming, defer adding to avoid breaking tool_use/tool_result ordering
-		if (this.isStreaming) {
+		// If agent is streaming, defer adding to avoid breaking tool_use/tool_result ordering; a
+		// context clear holds it until the clear's history is settled.
+		const heldForClear = this.#heldForClearMark();
+		if (this.isStreaming || heldForClear !== undefined) {
 			this.#pendingPythonMessages.push({
 				message: pythonMessage,
 				onPersisted: options?.onPersisted,
 				appendedToAgent: false,
+				heldForClear,
 			});
 		} else {
 			this.agent.appendMessage(pythonMessage);
@@ -32520,7 +32889,13 @@ export class AgentSession {
 	 * only what the earlier one left queued, behind the entry that failed.
 	 */
 	async #flushPendingExecutionMessages<T extends BashExecutionMessage | PythonExecutionMessage>(
-		pendingMessages: Array<{ message: T; onPersisted?: () => void; appendedToAgent: boolean; refusedAt?: number }>,
+		pendingMessages: Array<{
+			message: T;
+			onPersisted?: () => void;
+			appendedToAgent: boolean;
+			refusedAt?: number;
+			heldForClear?: number;
+		}>,
 		kind: "bash" | "python",
 	): Promise<void> {
 		while (this.#executionMessageDrain) {
@@ -32538,7 +32913,13 @@ export class AgentSession {
 	}
 
 	async #drainPendingExecutionMessages<T extends BashExecutionMessage | PythonExecutionMessage>(
-		pendingMessages: Array<{ message: T; onPersisted?: () => void; appendedToAgent: boolean; refusedAt?: number }>,
+		pendingMessages: Array<{
+			message: T;
+			onPersisted?: () => void;
+			appendedToAgent: boolean;
+			refusedAt?: number;
+			heldForClear?: number;
+		}>,
 		kind: "bash" | "python",
 	): Promise<void> {
 		const total = pendingMessages.length;
@@ -32550,6 +32931,16 @@ export class AgentSession {
 		let agentAppendBlocked = false;
 		for (const pending of pendingMessages) {
 			if (!pending.appendedToAgent) {
+				// Checked at each row, not once: a context clear can begin while this drain awaits a save.
+				// A row recorded during the clear now running waits, with every row behind it, for that
+				// clear's release. Rows recorded before it, or held by an earlier clear whose release could
+				// not deliver them, still land where the drain runs now.
+				if (
+					!agentAppendBlocked &&
+					pending.heldForClear !== undefined &&
+					pending.heldForClear === this.#heldForClearMark()
+				)
+					agentAppendBlocked = true;
 				if (agentAppendBlocked) {
 					remaining.push(pending);
 					continue;
@@ -33553,6 +33944,7 @@ export class AgentSession {
 	 */
 	#flushOrSchedulePendingBackgroundExchanges(): void {
 		if (this.#isDisposed || this.#sessionAdmissionClosing || this.#sessionAdmissionClosed) return;
+		if (this.#holdsHistoryDeliveries()) return;
 		this.#settleDeliveredBackgroundExchanges();
 		if (this.#pendingBackgroundExchanges.length === 0 && this.#admittedBackgroundExchanges.length === 0) return;
 		if (!this.isStreaming) {
@@ -33574,6 +33966,7 @@ export class AgentSession {
 
 	#flushPendingBackgroundExchanges(): void {
 		if (this.#isDisposed || this.#sessionAdmissionClosing || this.#sessionAdmissionClosed) return;
+		if (this.#holdsHistoryDeliveries()) return;
 		this.#settleDeliveredBackgroundExchanges();
 		if (this.#pendingBackgroundExchanges.length === 0 && this.#admittedBackgroundExchanges.length === 0) return;
 		const batches = [...this.#pendingBackgroundExchanges, ...this.#admittedBackgroundExchanges];
@@ -33765,6 +34158,7 @@ export class AgentSession {
 			const previousTrackedQueuedInputs = [...this.#trackedQueuedInputs.values()];
 			const previousActiveSdkRunToken = this.#activeSdkRunToken;
 			const previousActiveAttemptScope = this.#activeAttemptScope;
+			const previousAcceptedAttemptScope = this.#acceptedAttemptScope;
 			const previousActiveLogicalRunId = this.#activeLogicalRunId;
 
 			// Conventional reset work must finish while the predecessor still owns its
@@ -34322,6 +34716,7 @@ export class AgentSession {
 				this.#deferredSdkFollowUps = previousDeferredSdkFollowUps;
 				this.#activeSdkRunToken = previousActiveSdkRunToken;
 				this.#activeAttemptScope = previousActiveAttemptScope;
+				this.#acceptedAttemptScope = previousAcceptedAttemptScope;
 				this.#activeLogicalRunId = previousActiveLogicalRunId;
 				this.agent.clearAllQueues();
 				this.agent.restoreSteering(previousAgentSteeringQueue);

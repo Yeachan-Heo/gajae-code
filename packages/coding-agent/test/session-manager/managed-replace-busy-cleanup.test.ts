@@ -71,4 +71,40 @@ describe.skipIf(process.platform === "linux")("a busy managed replacement", () =
 		expect(leftovers(directory, transcript)).toEqual([]);
 		await manager.close();
 	});
+
+	// The receipt is how recovery finds a staging copy: when the copy cannot be removed, the receipt
+	// must stay with it, never leave a transcript-sized copy that nothing points at.
+	it("keeps the receipt when its staging copy cannot be removed", async () => {
+		const root = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), "replace-busy-cleanup-"));
+		roots.push(root);
+		const cwd = path.join(root, "work");
+		const agentDir = path.join(root, "agent");
+		fs.mkdirSync(cwd);
+		fs.mkdirSync(agentDir);
+		const manager = SessionManager.create(cwd, SessionManager.managedDestination(cwd, agentDir));
+		manager.appendMessage({ role: "user", content: "x".repeat(64_000), timestamp: Date.now() });
+		manager.appendMessage(makeAssistantMessage());
+		await manager.flush();
+		const transcript = manager.getSessionFile()!;
+		const directory = path.dirname(transcript);
+		const before = fs.readFileSync(transcript);
+
+		const original = native.exactReplacePath;
+		vi.spyOn(native, "exactReplacePath").mockImplementation((source, target, from, to) =>
+			target === transcript ? { ok: false, code: "destination_busy" } : original(source, target, from, to),
+		);
+		const unlink = fs.unlinkSync;
+		vi.spyOn(fs, "unlinkSync").mockImplementation(file => {
+			if (String(file).endsWith(".replacement")) throw Object.assign(new Error("EIO: injected"), { code: "EIO" });
+			return unlink(file);
+		});
+		expect(() => manager.appendMessage(makeAssistantMessage())).toThrow("destination_busy");
+		vi.restoreAllMocks();
+
+		const left = leftovers(directory, transcript);
+		expect(left.filter(name => name.endsWith(".replacement"))).toHaveLength(1);
+		expect(left.filter(name => name.startsWith(".gjc-replace-cleanup-"))).toHaveLength(1);
+		expect(fs.readFileSync(transcript).equals(before)).toBe(true);
+		await manager.close().catch(() => {});
+	});
 });
