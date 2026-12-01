@@ -555,9 +555,11 @@ holds the session, and their prompts run in the embedding's own `AgentSession`.
   terminal-launched broker's hosts do.
 - `sdkEndpointAttachedClients(sessionId)` counts the clients attached to the endpoint, leaving
   out observer-only sockets (an idle chat daemon). Use it to keep a session open while a remote
-  client is attached. `session.isSdkRunActive` tells, from `agent_start` on, whether the run was
-  started through the endpoint (a remote client's prompt) rather than by the embedding, its
-  queued messages or an extension.
+  client is attached. `session.isSdkRunActive` tells whether the run in progress carries a
+  remote client's message received through the endpoint, rather than only the embedding's own
+  prompts, its queued messages or an extension's turns. It is true from `agent_start` for a run a
+  remote prompt started, and from the moment a remote steer or follow-up is consumed into a
+  running run; read it at `agent_start` and at `turn_start` to see both.
 
 `initializeUI(options)` binds the host UI through SDK-owned extension initialization;
 embedders do not import terminal runtime initialization or completion providers.
