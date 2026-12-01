@@ -13692,9 +13692,11 @@ export class AgentSession {
 	}
 
 	/**
-	 * Whether the run in progress was started through this session's SDK endpoint (a remote
-	 * client's prompt), or continues one. A run the embedding started itself, a queued message of
-	 * its own or an extension-triggered turn is not.
+	 * Whether the run in progress carries a remote client's message, received through this
+	 * session's SDK endpoint: a run started by one (true from its `agent_start`), a run continuing
+	 * one, or a run a remote steer or follow-up joined (true from the moment it is consumed, so from
+	 * the `turn_start` of the turn it opens). A run the embedding started itself, its own queued
+	 * messages and extension-triggered turns are not.
 	 */
 	get isSdkRunActive(): boolean {
 		return this.#activeSdkRunToken !== undefined;
