@@ -4274,6 +4274,27 @@ export class AgentSession {
 		this.#followUpMessages = [];
 		this.#pendingNextTurnMessages = [];
 	}
+	/**
+	 * Settle the steers an abort disowned while the event bridge was disconnected. The run's agent_end,
+	 * which normally settles disowned steering, never reaches the session then, and a transition refused
+	 * before its commit keeps the predecessor without dropping its queues. So exactly the steers the agent
+	 * no longer holds are settled as removed here (tracked execution and terminal, removal hooks, their
+	 * display entries), whatever the transition's outcome; follow-ups and next-turn work stay queued.
+	 */
+	#settleSteeringDisownedWhileDisconnected(steeringBeforeAbort: readonly AgentMessage[]): void {
+		const stillHeld = new Set([...this.agent.snapshotSteering(), ...this.agent.snapshotFollowUp()]);
+		const disowned = new Set(steeringBeforeAbort.filter(message => !stillHeld.has(message)));
+		if (disowned.size === 0) return;
+		this.#terminalizeQueuedSdkWorkForSessionTransition(
+			[...disowned],
+			[...this.#trackedQueuedInputs.values()].filter(
+				state => state.message !== undefined && disowned.has(state.message),
+			),
+		);
+		this.#steeringMessages = this.#steeringMessages.filter(
+			entry => entry.message === undefined || !disowned.has(entry.message),
+		);
+	}
 	#resetActiveSdkRunOwnership(): void {
 		this.#activeSdkRunToken = undefined;
 		this.#activeAttemptScope = undefined;
@@ -22531,6 +22552,7 @@ export class AgentSession {
 		}
 
 		if (!lease) {
+			const steeringBeforeAbort = this.agent.snapshotSteering();
 			this.#disconnectFromAgent();
 			await this.abort();
 			if (this.isCompacting) {
@@ -22540,10 +22562,10 @@ export class AgentSession {
 				}
 			}
 			await this.#settlePredecessorForSessionTransition();
+			this.#settleSteeringDisownedWhileDisconnected(steeringBeforeAbort);
 			this.#cancelOwnAsyncJobs();
 			this.#closeAllProviderSessions("new session");
 			this.#rebindProviderSessionState(new Map());
-			this.#dropQueuedWorkForSessionTransition();
 			this.#resetActiveSdkRunOwnership();
 			if (!options?.drop) await this.sessionManager.flushBeforeLeaving();
 			const noLeasePreviousSessionIdentity = this.sessionManager.getSessionId();
@@ -22559,6 +22581,10 @@ export class AgentSession {
 					throw new Error("Exact MCP control retirement changed before session adoption");
 				this.#commitPreparedSessionWithExactMcpBoundary(prepared);
 				this.#commitSessionTransition();
+				// The predecessor's queued work is settled and dropped only now: a /new refused before this
+				// point keeps the predecessor, its todos and its executable queues, and a retry carries them
+				// (#3138). Nothing is reported removed that may still run.
+				this.#dropQueuedWorkForSessionTransition();
 				await exactRetirement?.commit();
 				// Endpoint identity committed to the successor: re-register the
 				// manager so post-transition lineage bindings resolve and owned
