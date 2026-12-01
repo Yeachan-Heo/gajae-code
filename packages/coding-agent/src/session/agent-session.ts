@@ -22475,6 +22475,14 @@ export class AgentSession {
 			this.#todoReminderCount = 0;
 			this.#planReferenceSent = false;
 			this.#planReferencePath = "local://PLAN.md";
+			// Every clear funnels through here (TUI, SDK and remote control, extensions, tasks, ACP), so
+			// extensions learn of a clear that happened, not of input that looks like one. Emitted like
+			// session_switch: the runner contains handler failures and bounds slow handlers.
+			if (this.#extensionRunner) {
+				await this.#runCommittedSuccessorHook(() =>
+					this.#extensionRunner!.emit({ type: "session_context_clear", sessionId }),
+				);
+			}
 			return true;
 		} finally {
 			if (!this.#isDisposed) this.#reconnectToAgent();

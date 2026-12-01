@@ -52,6 +52,17 @@ export interface SessionSwitchEvent {
 	transition?: { origin: string };
 }
 
+/**
+ * Fired after the session's context was cleared: `/clear`, an SDK or remote `context.clear`, or an
+ * extension's `ctx.clearContext()`. The session id is unchanged; the conversation starts over. Not
+ * fired for a clear that was refused or failed, nor for input that only looks like `/clear`.
+ */
+export interface SessionContextClearEvent {
+	type: "session_context_clear";
+	/** The session whose context was cleared. */
+	sessionId: string;
+}
+
 /** Fired before branching a session (can be cancelled) */
 export interface SessionBeforeBranchEvent {
 	type: "session_before_branch";
@@ -147,6 +158,7 @@ export type SessionEvent =
 	| SessionStartEvent
 	| SessionBeforeSwitchEvent
 	| SessionSwitchEvent
+	| SessionContextClearEvent
 	| SessionBeforeBranchEvent
 	| SessionBranchEvent
 	| SessionBeforeCompactEvent

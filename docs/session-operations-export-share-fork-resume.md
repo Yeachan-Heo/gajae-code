@@ -288,6 +288,10 @@ For `newSession`, `fork`, and `switchSession`:
 
 `ExtensionRunner.emit()` returns early on the first cancelling before-event result.
 
+### Context clear lifecycle event
+
+`AgentSession.clearContext()` emits `session_context_clear` with the unchanged `sessionId` once the clear has committed: the context-clear marker is written and the session state is reset. It is not cancellable. Every clear goes through that method, so the event fires for TUI `/clear`, SDK and remote `context.clear`, an extension's `ctx.clearContext()`, the task executor and the ACP `/clear` handler alike. It is not fired for a clear that was refused or failed, or for input that only looks like `/clear` (for example `/clear note`, or a `/clear` sent with the queued follow-up shortcut, both of which are sent as prompts). Handler failures and slow handlers are contained by the runner, as for `session_switch`.
+
 ### Custom tool `onSession` behavior
 
 SDK bridges extension session events to custom tool `onSession` callbacks:
