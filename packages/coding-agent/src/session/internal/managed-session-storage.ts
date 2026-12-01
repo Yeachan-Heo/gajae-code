@@ -4189,14 +4189,21 @@ export function publishManagedFileNoReplaceSync(
  */
 const REFUSED_AT_DESTINATION_LOCK = new Set(["destination_busy", "lock_failed"]);
 
-/** Unlink `file` if it is still the entry `expected` names; any failure is only logged. */
-function removeOwnEntry(file: string, expected: { dev: bigint; ino: bigint }, label: string): void {
+/**
+ * Unlink `file` if it is still the entry `expected` names. True once that entry is gone from the
+ * name; false when it stays (a failed unlink, logged) or the name now holds another entry.
+ */
+function removeOwnEntry(file: string, expected: { dev: bigint; ino: bigint }, label: string): boolean {
 	try {
 		const named = fs.lstatSync(file, { bigint: true });
 		const same = (a: bigint, b: bigint) => canonicalFileId(a) === canonicalFileId(b);
-		if (same(named.dev, expected.dev) && same(named.ino, expected.ino)) fs.unlinkSync(file);
+		if (!same(named.dev, expected.dev) || !same(named.ino, expected.ino)) return false;
+		fs.unlinkSync(file);
+		return true;
 	} catch (error) {
-		if (!isEnoent(error)) logger.warn(`Refused managed replacement kept its ${label}`, { error: String(error) });
+		if (isEnoent(error)) return true;
+		logger.warn(`Refused managed replacement kept its ${label}`, { error: String(error) });
+		return false;
 	}
 }
 
@@ -4433,13 +4440,25 @@ function replaceManagedFileGeneratedSync(
 		// Each retry under contention would otherwise strand another transcript-sized copy. The refusal
 		// stays the thrown error, so a busy write stays retryable.
 		if (refusedAtLock) {
-			if (receiptCleanup) removeOwnEntry(receiptCleanup.path, receiptCleanup.identity, "cleanup receipt");
-			if (stagedIdentity) removeOwnEntry(staging, stagedIdentity, "staging copy");
+			// The receipt is what recovery finds a staging copy by: it goes only once the copy's removal
+			// is on disk, so an unlink that fails or a crash in between leaves a copy recovery still sees.
+			let stagingGone = !stagedIdentity || removeOwnEntry(staging, stagedIdentity, "staging copy");
 			try {
 				fsyncDirectory(parent);
 			} catch (error) {
+				stagingGone = false;
 				logger.warn("Refused managed replacement cleanup was not synced", { error: String(error) });
 			}
+			if (
+				stagingGone &&
+				receiptCleanup &&
+				removeOwnEntry(receiptCleanup.path, receiptCleanup.identity, "cleanup receipt")
+			)
+				try {
+					fsyncDirectory(parent);
+				} catch (error) {
+					logger.warn("Refused managed replacement cleanup was not synced", { error: String(error) });
+				}
 		} else if (stagedIdentity && !preserveStaging) {
 			try {
 				const named = fs.lstatSync(staging, { bigint: true });
