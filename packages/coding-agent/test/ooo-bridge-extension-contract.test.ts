@@ -592,5 +592,16 @@ describe("ooo bridge extension contract", () => {
 		expect(current).toBe(await sha256("../examples/extensions/ooo-bridge.ts"));
 		// The legacy pin is the factory-without-options example the legacy-mode tests load.
 		expect(legacy).toBe(await sha256("fixtures/ooo-bridge-legacy-example.ts"));
+
+		// The examples README defers to that section instead of repeating pins that could go stale.
+		const readme = await Bun.file(path.resolve(import.meta.dirname, "../examples/extensions/README.md")).text();
+		const bridgeSection = readme.slice(
+			readme.indexOf("### Enable the Ouroboros `ooo` bridge"),
+			readme.indexOf("## Examples"),
+		);
+		expect(bridgeSection).toContain("docs/ooo-bridge-extension-contract.md#verified-gjc-bridge-installation");
+		expect(bridgeSection).not.toContain("raw.githubusercontent.com/Yeachan-Heo/gajae-code/");
+		expect(bridgeSection).not.toContain(current);
+		expect(bridgeSection).not.toContain(legacy);
 	});
 });
