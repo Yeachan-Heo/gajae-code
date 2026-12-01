@@ -1,4 +1,6 @@
 import { AgentBusyError } from "@gajae-code/agent-core";
+import { SessionHeldError } from "../session-owner-holder";
+import { SessionOwnershipError } from "../session-ownership";
 
 /**
  * A prompt refused at session admission: a transition or handoff owns the session, or admission is
@@ -9,4 +11,13 @@ import { AgentBusyError } from "@gajae-code/agent-core";
  */
 export function isPromptIngressRefusal(error: unknown): boolean {
 	return error instanceof AgentBusyError && (error as { code?: unknown }).code === "busy";
+}
+
+/**
+ * A turn refused before anything was recorded, so its draft can go back to its author: at prompt
+ * ingress, or by session ownership (another process holds the session, or gjc could not check),
+ * which refuses at turn start, before the turn writes.
+ */
+export function isUnsentTurnRefusal(error: unknown): boolean {
+	return isPromptIngressRefusal(error) || error instanceof SessionHeldError || error instanceof SessionOwnershipError;
 }

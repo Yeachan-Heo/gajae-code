@@ -24,6 +24,7 @@ import { AuthStorage } from "@gajae-code/coding-agent/session/auth-storage";
 import { SessionManager, SessionNearLimitAppendError } from "@gajae-code/coding-agent/session/session-manager";
 import { TempDir } from "@gajae-code/utils";
 import { defaultEditorTheme } from "../../tui/test/test-themes";
+import { SessionHeldError } from "../src/session/session-owner-holder";
 
 const IMAGE = { type: "image" as const, data: "AAAA", mimeType: "image/png" };
 const OTHER_IMAGE = { type: "image" as const, data: "BBBB", mimeType: "image/png" };
@@ -1784,6 +1785,27 @@ describe("InputController skill command images", () => {
 
 		expect(stub.ctx.editor.getText()).toBe("look at [image 1]");
 		expect(stub.ctx.pendingImages).toEqual([IMAGE]);
+	});
+
+	it("hands the draft back when another process holds the session, as for an ingress refusal", async () => {
+		const held = new SessionHeldError("held-session-6", { surface: "terminal", pid: 4747 });
+		const stub = createContext({ skillCommands, pendingImages: [IMAGE], streaming: true, realEditor: true });
+		vi.spyOn(stub.ctx.session, "prompt").mockRejectedValue(held);
+		const controller = new InputController(stub.ctx);
+		await expect(
+			controller.submitText("look at [image 1]", { ownsComposer: true, editor: stub.ctx.editor }),
+		).rejects.toBe(held);
+		expect([stub.ctx.editor.getText(), stub.ctx.pendingImages]).toEqual(["look at [image 1]", [IMAGE]]);
+
+		// A skill refused before its first message went out comes back too, with the holder sentence.
+		const skill = createContext({ skillCommands, pendingImages: [], streaming: true, realEditor: true });
+		vi.spyOn(skill.ctx.session, "promptCustomMessage").mockRejectedValue(held);
+		await new InputController(skill.ctx).submitText("/skill:test-skill alpha", {
+			ownsComposer: true,
+			editor: skill.ctx.editor,
+		});
+		expect(skill.ctx.editor.getText()).toBe("/skill:test-skill alpha");
+		expect(skill.ctx.showError).toHaveBeenCalledWith(`Failed to load skill: ${held.operatorMessage}`);
 	});
 
 	it("does not hand back a multi-skill draft once its first skill was sent", async () => {

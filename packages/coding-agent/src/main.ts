@@ -97,7 +97,7 @@ import {
 	ManagedAppendIdentityMismatchError,
 	RESUME_REJECTED_OPERATOR_MESSAGE,
 } from "./session/internal/managed-session-storage";
-import { isPromptIngressRefusal } from "./session/internal/prompt-ingress-refusal";
+import { isUnsentTurnRefusal } from "./session/internal/prompt-ingress-refusal";
 import { probeHeldSessions, resolveSessionOwnership } from "./session/internal/session-claim-set";
 import { SessionMigrationBusyError } from "./session/internal/session-open-errors";
 import { composeOperatorMessage, operatorErrorMessage } from "./session/operator-error-message";
@@ -416,8 +416,7 @@ export async function submitInteractiveInput(
 	// refused at prompt ingress (a session transition or busy admission), restores the draft; a held
 	// session gets the held warning.
 	const reportFailure = (error: unknown): void => {
-		const refused =
-			error instanceof SessionHeldError || error instanceof SessionOwnershipError || isPromptIngressRefusal(error);
+		const refused = isUnsentTurnRefusal(error);
 		if (refused && mode.handleRefusedSessionTurn) mode.handleRefusedSessionTurn(error, input);
 		else mode.showError(operatorErrorMessage(error));
 	};
