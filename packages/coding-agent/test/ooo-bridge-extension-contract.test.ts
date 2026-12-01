@@ -576,7 +576,7 @@ describe("ooo bridge extension contract", () => {
 		expect(await handler(input("not ooo", "interactive"), context())).toEqual({});
 	});
 
-	it("documents install digests that match the shipped and the legacy example files", async () => {
+	it("documents install digests that match the shipped and legacy examples and gate the copy", async () => {
 		const sha256 = async (relative: string) =>
 			new Bun.CryptoHasher("sha256")
 				.update(await Bun.file(path.resolve(import.meta.dirname, relative)).text())
@@ -592,6 +592,23 @@ describe("ooo bridge extension contract", () => {
 		expect(current).toBe(await sha256("../examples/extensions/ooo-bridge.ts"));
 		// The legacy pin is the factory-without-options example the legacy-mode tests load.
 		expect(legacy).toBe(await sha256("fixtures/ooo-bridge-legacy-example.ts"));
+
+		// Each install command copies only after `shasum -c` accepts its own digest: every step is chained
+		// with `&&`, so a mismatch (or a failed download) stops before anything is installed.
+		const installSection = install.slice(0, install.indexOf("### Native interview"));
+		// Each bash block: the GJC_OOO_BRIDGE_COMMIT assignment, then the chained steps.
+		const commands = [...installSection.matchAll(/```bash\n([\s\S]*?)```/g)].map(match =>
+			match[1].trim().split("\n").slice(1),
+		);
+		expect(commands).toHaveLength(2);
+		for (const [steps, digest] of [
+			[commands[0], current],
+			[commands[1], legacy],
+		] as const) {
+			expect(steps.map(step => step.trim().split(" ")[0])).toEqual(["curl", "printf", "mkdir", "cp"]);
+			expect(steps.slice(0, -1).every(step => step.endsWith(" &&"))).toBe(true);
+			expect(steps[1].trim()).toBe(`printf '%s  %s\\n' ${digest} /tmp/gjc-ooo-bridge.ts | shasum -a 256 -c - &&`);
+		}
 
 		// The examples README defers to that section instead of repeating pins that could go stale.
 		const readme = await Bun.file(path.resolve(import.meta.dirname, "../examples/extensions/README.md")).text();
