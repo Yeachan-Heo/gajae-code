@@ -430,6 +430,72 @@ describe("ooo bridge extension contract", () => {
 		});
 	});
 
+	for (const reset of ["/clear", "/clear:"]) {
+		it(`resets on ${reset} while an interview answer is pending, so its late result restores nothing`, async () => {
+			const connection = { name: "pending-reset" } as MCPServerConnection;
+			const pendingAnswer = Promise.withResolvers<MCPToolCallResult>();
+			const invoke = vi
+				.fn<typeof runtimeMcpModule.callTool>()
+				.mockResolvedValueOnce({
+					content: [{ type: "text", text: "Session interview_pending_reset\n\nFirst question?" }],
+					_meta: { session_id: "interview_pending_reset", phase: "start" },
+				})
+				.mockImplementationOnce(() => pendingAnswer.promise);
+			const disconnect = vi.fn(async () => {});
+			const handler = createOuroborosOooBridge({
+				connect: vi.fn(async () => connection),
+				callTool: invoke,
+				disconnect,
+			});
+			const ctx = context();
+
+			await handler(input("ooo interview Pending reset", "interactive"), ctx);
+			const answer = handler(input("pending answer", "interactive"), ctx);
+			for (let attempt = 0; invoke.mock.calls.length < 2 && attempt < 100; attempt++) await Bun.sleep(1);
+			expect(invoke).toHaveBeenCalledTimes(2);
+			expect(await handler(input(reset, "interactive"), ctx)).toEqual({});
+			expect(disconnect).toHaveBeenCalledWith(connection);
+			pendingAnswer.resolve({
+				content: [{ type: "text", text: "Session interview_pending_reset\n\nStale question?" }],
+				_meta: { session_id: "interview_pending_reset", phase: "answer" },
+			});
+			expect(await answer).toEqual({ handled: true });
+
+			// The interview is gone: ordinary input passes through instead of being claimed as an answer.
+			expect(await handler(input("ordinary prompt", "interactive"), ctx)).toEqual({});
+			expect(invoke).toHaveBeenCalledTimes(2);
+		});
+	}
+
+	it("keeps the interview through /clear with arguments, which GJC sends as a prompt, not a reset", async () => {
+		const connection = { name: "clear-with-args" } as MCPServerConnection;
+		const invoke = vi
+			.fn<typeof runtimeMcpModule.callTool>()
+			.mockResolvedValueOnce({
+				content: [{ type: "text", text: "Session interview_clear_args\n\nFirst question?" }],
+				_meta: { session_id: "interview_clear_args", phase: "start" },
+			})
+			.mockResolvedValueOnce({
+				content: [{ type: "text", text: "Session interview_clear_args\n\nNext question?" }],
+				_meta: { session_id: "interview_clear_args", phase: "answer" },
+			});
+		const disconnect = vi.fn(async () => {});
+		const handler = createOuroborosOooBridge({
+			connect: vi.fn(async () => connection),
+			callTool: invoke,
+			disconnect,
+		});
+		const ctx = context();
+
+		await handler(input("ooo interview Clear with args", "interactive"), ctx);
+		expect(await handler(input("/clear note", "interactive"), ctx)).toEqual({});
+		expect(disconnect).not.toHaveBeenCalled();
+		expect(await handler(input("still answering", "interactive"), ctx)).toEqual({
+			handled: true,
+			text: "Session interview_clear_args\n\nNext question?",
+		});
+	});
+
 	it("canonical ouroboros helper uses the same exact-prefix contract", async () => {
 		const handler = createOuroborosOooBridge();
 		expect(await handler(input("not ooo", "interactive"), context())).toEqual({});

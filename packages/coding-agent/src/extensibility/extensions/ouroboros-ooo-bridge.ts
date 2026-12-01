@@ -4,6 +4,7 @@ import { canonicalEnvKey } from "@gajae-code/utils/env-file";
 import type { ExecResult } from "../../exec/exec";
 import type { MCPServerConnection, MCPToolCallResult } from "../../runtime-mcp";
 import { callTool, connectToServer, disconnectServer } from "../../runtime-mcp";
+import { isSessionResetSlashCommand } from "../../slash-commands/builtin-registry";
 import { createExactPrefixCommandBridge } from "./prefix-command-bridge";
 import type { ExtensionContext, InputEvent, InputEventResult } from "./types";
 
@@ -102,10 +103,6 @@ function isOooCommand(text: string): boolean {
 
 function isBuiltInControlInput(text: string): boolean {
 	return text === "." || text === "c" || text.startsWith("/");
-}
-
-function resetsInterviewState(text: string): boolean {
-	return /^\/(?:clear|drop|exit|new|quit)(?:\s|$)/.test(text);
 }
 
 function resultText(result: MCPToolCallResult): string {
@@ -281,7 +278,9 @@ export function createOuroborosOooBridge(options: OuroborosOooBridgeOptions = {}
 	const handler = async (event: InputEvent, ctx: ExtensionContext): Promise<InputEventResult> => {
 		if (event.source !== undefined && event.source !== "interactive") return {};
 		if (isBuiltInControlInput(event.text)) {
-			if (resetsInterviewState(event.text)) await resetInterview();
+			// Reset exactly when GJC will run the input as a session reset: the same parser (`/clear:` is
+			// `/clear`), alias (`/quit` is `/exit`) and argument rules (`/clear note` is a prompt).
+			if (isSessionResetSlashCommand(event.text)) await resetInterview();
 			return {};
 		}
 		const argument = interviewArgument(event.text);
