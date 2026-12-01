@@ -13,6 +13,7 @@ import {
 	OOO_BRIDGE_RECURSION_ENV,
 	OOO_BRIDGE_TIMEOUT_ENV,
 } from "@gajae-code/coding-agent/extensibility/extensions";
+import { $ } from "bun";
 import activateOooBridge from "../examples/extensions/ooo-bridge";
 import type { MCPRequestOptions, MCPServerConnection, MCPToolCallResult } from "../src/runtime-mcp";
 import * as runtimeMcpModule from "../src/runtime-mcp";
@@ -597,14 +598,23 @@ describe("ooo bridge extension contract", () => {
 		// with `&&`, so a mismatch (or a failed download) stops before anything is installed.
 		const installSection = install.slice(0, install.indexOf("### Native interview"));
 		// Each bash block: the GJC_OOO_BRIDGE_COMMIT assignment, then the chained steps.
-		const commands = [...installSection.matchAll(/```bash\n([\s\S]*?)```/g)].map(match =>
-			match[1].trim().split("\n").slice(1),
-		);
-		expect(commands).toHaveLength(2);
-		for (const [steps, digest] of [
-			[commands[0], current],
-			[commands[1], legacy],
+		const blocks = [...installSection.matchAll(/```bash\n([\s\S]*?)```/g)].map(match => match[1].trim().split("\n"));
+		expect(blocks).toHaveLength(2);
+		for (const [[pin, ...steps], digest] of [
+			[blocks[0], current],
+			[blocks[1], legacy],
 		] as const) {
+			// Each block pins a full commit id, never a placeholder or a branch.
+			const commit = /^GJC_OOO_BRIDGE_COMMIT=([0-9a-f]{40})$/.exec(pin)?.[1];
+			expect(commit).toBeDefined();
+			// Where the checkout carries that commit (CI checkouts may be shallow), its example has the digest.
+			const pinned = await $`git show ${commit}:packages/coding-agent/examples/extensions/ooo-bridge.ts`
+				.cwd(import.meta.dirname)
+				.quiet()
+				.nothrow();
+			if (pinned.exitCode === 0) {
+				expect(new Bun.CryptoHasher("sha256").update(pinned.stdout).digest("hex")).toBe(digest);
+			}
 			expect(steps.map(step => step.trim().split(" ")[0])).toEqual(["curl", "printf", "mkdir", "cp"]);
 			expect(steps.slice(0, -1).every(step => step.endsWith(" &&"))).toBe(true);
 			expect(steps[1].trim()).toBe(`printf '%s  %s\\n' ${digest} /tmp/gjc-ooo-bridge.ts | shasum -a 256 -c - &&`);

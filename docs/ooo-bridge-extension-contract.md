@@ -90,10 +90,10 @@ ouroboros setup --runtime gjc
 
 ### Verified GJC bridge installation
 
-Ouroboros setup installs its own managed GJC bridge. Replace it with the standalone GJC bridge example. The current example, which creates the bridge with `resetOn: "lifecycle"` and registers `session_switch`, `session_context_clear` and `session_shutdown`, has SHA-256 `29530b51767932529d9fd0a1a46eba28c71dadc61f260674cba09b084c496075`. A pin is only immutable once its commit is on `dev`, and this example reaches `dev` in the merge commit of the change that added `session_context_clear`, so that commit is left as a placeholder below. Set it to the first `dev` commit whose `packages/coding-agent/examples/extensions/ooo-bridge.ts` has that digest. The copy runs only when `shasum -c` confirms that digest, so any other file is rejected:
+Ouroboros setup installs its own managed GJC bridge. Replace it with the standalone GJC bridge example. The current example, which creates the bridge with `resetOn: "lifecycle"` and registers `session_switch`, `session_context_clear` and `session_shutdown`, has SHA-256 `29530b51767932529d9fd0a1a46eba28c71dadc61f260674cba09b084c496075`. It is pinned at `dev` commit `93af2348bb9e9be7a60dbd8fd6c3f5cdfae0770e`, the first `dev` commit whose `packages/coding-agent/examples/extensions/ooo-bridge.ts` has that digest. The copy runs only when `shasum -c` confirms that digest, so any other file is rejected:
 
 ```bash
-GJC_OOO_BRIDGE_COMMIT='<dev commit whose example has the digest above>'
+GJC_OOO_BRIDGE_COMMIT=93af2348bb9e9be7a60dbd8fd6c3f5cdfae0770e
 curl -fL "https://raw.githubusercontent.com/Yeachan-Heo/gajae-code/${GJC_OOO_BRIDGE_COMMIT}/packages/coding-agent/examples/extensions/ooo-bridge.ts" -o /tmp/gjc-ooo-bridge.ts &&
   printf '%s  %s\n' 29530b51767932529d9fd0a1a46eba28c71dadc61f260674cba09b084c496075 /tmp/gjc-ooo-bridge.ts | shasum -a 256 -c - &&
   mkdir -p "${HOME}/${GJC_CONFIG_DIR:-.gjc}/agent/extensions/ouroboros-ooo-bridge" &&
