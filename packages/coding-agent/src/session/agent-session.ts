@@ -4264,6 +4264,7 @@ export class AgentSession {
 	#resetActiveSdkRunOwnership(): void {
 		this.#activeSdkRunToken = undefined;
 		this.#activeAttemptScope = undefined;
+		this.#acceptedAttemptScope = undefined;
 		this.#activeLogicalRunId = undefined;
 	}
 	#captureSdkContinuationOwnership(scope: AttemptScope | undefined): SdkContinuationOwnership | undefined {
@@ -4295,9 +4296,12 @@ export class AgentSession {
 	#runInProgressRemote(): boolean {
 		return this.#scopeRemoteInput(this.#activeAttemptScope);
 	}
-	/** The run in progress took a remote client's message: it carries remote input from now on. */
+	/**
+	 * The run in progress took a remote client's message: it carries remote input from now on. Taken
+	 * between attempts (no attempt scope active), it still lands on the scope the run was accepted
+	 * under, which the retry or continuation restores from.
+	 */
 	#markRunInProgressRemote(): void {
-		if (this.#activeAttemptScope === undefined) return;
 		this.#recordScopeRemoteInput(this.#activeAttemptScope, true);
 		this.#recordScopeRemoteInput(this.#acceptedAttemptScope, true);
 	}
@@ -34030,6 +34034,7 @@ export class AgentSession {
 			const previousTrackedQueuedInputs = [...this.#trackedQueuedInputs.values()];
 			const previousActiveSdkRunToken = this.#activeSdkRunToken;
 			const previousActiveAttemptScope = this.#activeAttemptScope;
+			const previousAcceptedAttemptScope = this.#acceptedAttemptScope;
 			const previousActiveLogicalRunId = this.#activeLogicalRunId;
 
 			// Conventional reset work must finish while the predecessor still owns its
@@ -34587,6 +34592,7 @@ export class AgentSession {
 				this.#deferredSdkFollowUps = previousDeferredSdkFollowUps;
 				this.#activeSdkRunToken = previousActiveSdkRunToken;
 				this.#activeAttemptScope = previousActiveAttemptScope;
+				this.#acceptedAttemptScope = previousAcceptedAttemptScope;
 				this.#activeLogicalRunId = previousActiveLogicalRunId;
 				this.agent.clearAllQueues();
 				this.agent.restoreSteering(previousAgentSteeringQueue);
