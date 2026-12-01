@@ -3311,7 +3311,10 @@ function framePlanModeDisplayPath(value: string): string {
 
 const SAMPLING_SETTING_PATHS = ["temperature", "topP", "topK", "minP", "presencePenalty", "repetitionPenalty"] as const;
 
-/** Session transitions that change which branch or session a pending recap would be committed to. */
+/**
+ * Session transitions that change which branch or session pending work would be committed to: a
+ * recap, or a submission captured before the transition (see `SessionManager.getBranchGeneration`).
+ */
 const RECAP_INVALIDATING_TRANSITIONS: readonly string[] = [
 	"new-session",
 	"switch-session",
@@ -5347,7 +5350,13 @@ export class AgentSession {
 		if (["new-session", "switch-session", "clear-context", "fork", "branch", "navigate-tree"].includes(kind)) {
 			for (const controller of this.#configurationReloadControllers) controller.abort();
 		}
-		if (RECAP_INVALIDATING_TRANSITIONS.includes(kind)) this.#resetSessionRecapTurn();
+		if (RECAP_INVALIDATING_TRANSITIONS.includes(kind)) {
+			this.#resetSessionRecapTurn();
+			// The transition owns the session from now on, but its marker or switch lands only after
+			// async preparation. A submission captured before it is stale already: without this it
+			// would pass the branch check in that window and then be refused at prompt ingress.
+			this.sessionManager.invalidateBranchGeneration();
+		}
 		// Any history transition invalidates the observed main prefix; a rejected (busy) start does not.
 		this.#btwPrefixLedger.clear();
 		this.#btwPrefixScopes = new WeakMap();

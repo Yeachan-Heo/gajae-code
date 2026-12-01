@@ -9,12 +9,18 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { Agent } from "@gajae-code/agent-core";
+import { getBundledModel } from "@gajae-code/ai";
+import { ModelRegistry } from "@gajae-code/coding-agent/config/model-registry";
+import { Settings } from "@gajae-code/coding-agent/config/settings";
 import { ExtensionRuntime } from "@gajae-code/coding-agent/extensibility/extensions/loader";
 import { ExtensionRunner } from "@gajae-code/coding-agent/extensibility/extensions/runner";
 import type { Skill } from "@gajae-code/coding-agent/extensibility/skills";
 import { CustomEditor } from "@gajae-code/coding-agent/modes/components/custom-editor";
 import { InputController } from "@gajae-code/coding-agent/modes/controllers/input-controller";
 import type { InteractiveModeContext } from "@gajae-code/coding-agent/modes/types";
+import { AgentSession } from "@gajae-code/coding-agent/session/agent-session";
+import { AuthStorage } from "@gajae-code/coding-agent/session/auth-storage";
 import { SessionManager, SessionNearLimitAppendError } from "@gajae-code/coding-agent/session/session-manager";
 import { TempDir } from "@gajae-code/utils";
 import { defaultEditorTheme } from "../../tui/test/test-themes";
@@ -1708,6 +1714,60 @@ describe("InputController skill command images", () => {
 		} finally {
 			await manager.close();
 			root.removeSync();
+		}
+	});
+
+	it("hands back input checked while an admitted context clear is still preparing its marker", async () => {
+		const authStorage = await AuthStorage.create(":memory:");
+		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
+		if (!model) throw new Error("Expected bundled model");
+		const manager = SessionManager.inMemory();
+		manager.appendMessage({ role: "user", content: "earlier question", timestamp: Date.now() });
+		vi.spyOn(manager, "getSessionName").mockReturnValue("named");
+		const session = new AgentSession({
+			agent: new Agent({ initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] } }),
+			sessionManager: manager,
+			settings: Settings.isolated(),
+			modelRegistry: new ModelRegistry(authStorage),
+		});
+		try {
+			const release = Promise.withResolvers<void>();
+			const extensionRunner = {
+				hasHandlers: (event: string) => event === "input",
+				getShortcuts: () => [],
+				emitInput: vi.fn(async (text: string) => {
+					if (text === "pending answer") await release.promise;
+					return {};
+				}),
+			};
+			const stub = createContext({
+				skillCommands,
+				pendingImages: [],
+				streaming: true,
+				realEditor: true,
+				extensionRunner,
+			});
+			stub.ctx.sessionManager = manager;
+			const controller = new InputController(stub.ctx);
+			const answer = controller.submitText("pending answer", { ownsComposer: true, editor: stub.ctx.editor });
+			// The clear is admitted and then waits on its own preparation before it writes the marker.
+			const flushGate = Promise.withResolvers<void>();
+			const flush = vi.spyOn(manager, "flush").mockImplementation(() => flushGate.promise);
+			const clear = session.clearContext();
+			for (let attempt = 0; flush.mock.calls.length === 0 && attempt < 200; attempt++) await Bun.sleep(1);
+			expect(flush).toHaveBeenCalled();
+			release.resolve();
+			await answer;
+
+			expect(stub.prompts).toHaveLength(0);
+			expect(stub.showWarning).toHaveBeenCalledTimes(1);
+			expect(stub.ctx.editor.getText()).toBe("pending answer");
+			flush.mockRestore();
+			flushGate.resolve();
+			await clear;
+		} finally {
+			await session.dispose();
+			authStorage.close();
 		}
 	});
 

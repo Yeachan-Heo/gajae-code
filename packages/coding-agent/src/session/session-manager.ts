@@ -21214,6 +21214,14 @@ export class SessionManager {
 	}
 
 	/**
+	 * Moves the branch generation for a transition that will change the branch or session but has
+	 * not done so yet, so work captured before it is refused from the moment it is admitted.
+	 */
+	invalidateBranchGeneration(): void {
+		this.#branchGeneration++;
+	}
+
+	/**
 	 * Every leaf change other than appending a child of the leaf goes through here: navigation and
 	 * whatever restores the leaf from storage or a snapshot (switching to or reloading a session file,
 	 * state restore, rollback). Landing on a different leaf moves the branch generation.
