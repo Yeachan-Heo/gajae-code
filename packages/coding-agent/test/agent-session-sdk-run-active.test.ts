@@ -181,6 +181,86 @@ describe("isSdkRunActive", () => {
 		expect(atCall).toEqual([true, true, true]);
 	});
 
+	for (const route of ["ordinary retry", "fallback-chain retry"] as const)
+		it(`keeps the embedding's own run remote through an ${route} after a remote steer joined it`, async () => {
+			await steeredRetry(route);
+		});
+
+	async function steeredRetry(route: "ordinary retry" | "fallback-chain retry"): Promise<void> {
+		const atCall: boolean[] = [];
+		const current = () => session!;
+		const record =
+			(response: MockResponse): MockHandler =>
+			() => {
+				atCall.push(current().isSdkRunActive);
+				return response;
+			};
+		const toolStarted = Promise.withResolvers<void>();
+		const gate = Promise.withResolvers<void>();
+		const tool: AgentTool = {
+			name: "wait",
+			label: "Wait",
+			description: "Waits for the test",
+			parameters: z.object({}),
+			async execute() {
+				toolStarted.resolve();
+				await gate.promise;
+				return { content: [{ type: "text", text: "waited" }] };
+			},
+		};
+		const built = buildSession(
+			0,
+			[
+				record({ content: [{ type: "toolCall", name: "wait", arguments: {} }] }),
+				// The turn the steer opens fails with a retryable provider error.
+				record({ throw: "503 service unavailable: overloaded_error retry-after-ms=5" }),
+				record({ content: ["retried answer"] }),
+				record({ content: ["local answer"] }),
+			],
+			[tool],
+			{
+				"retry.baseDelayMs": 5,
+				"retry.maxDelayMs": 5_000,
+				...(route === "fallback-chain retry" ? { "fallback.maxAttempts": 2 } : {}),
+			},
+		);
+		session = built.session;
+		if (route === "fallback-chain retry") {
+			// A managed fallback chain: the failed attempt is retried on the next model.
+			const primary = getBundledModel("anthropic", "claude-sonnet-4-5");
+			const fallback = getBundledModel("openai", "gpt-4o-mini");
+			if (!primary || !fallback) throw new Error("Expected bundled test models");
+			authStorage.setRuntimeApiKey("openai", "openai-test-key");
+			session.setConfiguredModelChain(
+				"default",
+				[`${primary.provider}/${primary.id}`, `${fallback.provider}/${fallback.id}`],
+				"test",
+			);
+		}
+		const retried = Promise.withResolvers<void>();
+		session.subscribe(event => {
+			if (event.type === "auto_retry_end") retried.resolve();
+		});
+		// The embedding's own run (no SDK token); a remote client steers into it while the tool runs.
+		const own = session.prompt("own prompt");
+		await toolStarted.promise;
+		await session.sendUserMessage("remote steer", {
+			deliverAs: "steer",
+			sdkRunCapability: createSdkRunCapability("remote-steer-retry"),
+		});
+		gate.resolve();
+		await own;
+		await retried.promise;
+		await session.waitForIdle();
+		// The failed turn and its retry carry the steer's remote input; nothing is queued any more.
+		expect(atCall).toEqual([false, true, true]);
+		expect(session.isSdkRunActive).toBe(false);
+		// The logical run ended: the embedding's next run is local.
+		await session.prompt("local prompt");
+		await session.waitForIdle();
+		expect(atCall).toEqual([false, true, true, false]);
+	}
+
 	/** A tool that waits for the test, or for the run to be aborted. */
 	function waitingTool() {
 		const started = Promise.withResolvers<void>();
