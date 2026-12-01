@@ -10759,7 +10759,11 @@ export class AgentSession {
 													options?.continueQueuedOnly || startsQueuedSuccessor
 														? undefined
 														: (inheritedSdkOwnership?.scope ?? predecessorScope);
+												// A maintenance continuation takes queued messages into the run in
+												// progress: a remote steer among them joins it without handing it its
+												// token, as at any other in-run consumption (`#inRunSdkToken`).
 												const consumedSdkRunTokens = acceptance.consumedQueuedMessages
+													.filter(message => startsOwn || !this.#ownRunOnlySdkTokenMessages.has(message))
 													.map(message => this.#sdkRunTokensByQueuedMessage.get(message))
 													.filter((token): token is string => token !== undefined);
 												const sdkRunToken = inheritedSdkOwnership?.token ?? consumedSdkRunTokens[0];
@@ -10791,6 +10795,7 @@ export class AgentSession {
 													inheritedPredecessorScope,
 													sdkRunRemote,
 												);
+												if (!startsOwn) this.#joinRemoteSteers(acceptance.consumedQueuedMessages);
 												options?.onRunAccepted?.(handle);
 												// Keep the queued token available through the acceptance callback;
 												// SDK follow-up owners bind it to the new attempt scope there.
