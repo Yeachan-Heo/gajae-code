@@ -8075,7 +8075,18 @@ export class SessionManager {
 	#preparedNewSessions = new Set<PreparedNewSessionState>();
 	#sessionName: string | undefined;
 	#titleSource: "auto" | "user" | undefined;
-	#sessionFile: string | undefined;
+	#sessionFileValue: string | undefined;
+	/**
+	 * The transcript path. Every change re-records it in the claimed session's sidecar (design §2.8),
+	 * so no relocation leaves a stale record for a sidecar sweep to act on.
+	 */
+	get #sessionFile(): string | undefined {
+		return this.#sessionFileValue;
+	}
+	set #sessionFile(file: string | undefined) {
+		this.#sessionFileValue = file;
+		if (file !== undefined) this.#ownershipClaims?.recordTranscript();
+	}
 	#flushed: boolean = false;
 	#needsFullRewriteOnNextPersist: boolean = false;
 	#readOnlyResume = false;
@@ -8335,7 +8346,9 @@ export class SessionManager {
 		private destination: SessionDestination = explicitDestination(sessionDir),
 		skipEnsureSessionDir = false,
 	) {
-		this.#ownershipClaims = new SessionClaimSet(persist ? ownership : "exempt");
+		this.#ownershipClaims = new SessionClaimSet(persist ? ownership : "exempt", sessionId =>
+			sessionId === this.#sessionId ? this.#sessionFile : undefined,
+		);
 		this.#storage = new Proxy(storage, {
 			get: (target, property, receiver) => {
 				const value = Reflect.get(target, property, receiver);
@@ -17867,6 +17880,7 @@ export class SessionManager {
 		if (this.#flushed && !this.#needsFullRewriteOnNextPersist) return;
 		await this.#rewriteFile();
 		this.#ensuredOnDisk = true;
+		this.#ownershipClaims.recordTranscript();
 	}
 
 	/** Flush pending writes to disk. Call before switching sessions or on shutdown. */
@@ -17877,6 +17891,8 @@ export class SessionManager {
 				await this.#persistWriter.fsync();
 			}
 		});
+		// The first write created the transcript after its pre-write check could record it.
+		this.#ownershipClaims.recordTranscript();
 		if (this.#persistError) throw this.#persistError;
 	}
 
@@ -17902,6 +17918,7 @@ export class SessionManager {
 	#releaseClosedSessionState(): void {
 		// The terminal step of every close (close, a terminal closeStrict, a rejected open), so the
 		// claims go with the state they protect.
+		this.#ownershipClaims.recordTranscript();
 		this.#ownershipClaims.releaseAll();
 		this.#clearManagedTranscriptRelocationResolver();
 		const runtime = this.#sidecarRuntime;

@@ -20,7 +20,10 @@ import {
 	FileLockFailure,
 	type FileLockProbeResult,
 	FileLockProbeState,
+	type FileLockPruneResult,
+	FileLockPruneStatus,
 	probeFileLock,
+	pruneFileLock,
 	tryAcquireFileLock,
 } from "@gajae-code/natives";
 import { recordSessionOwnershipCounts } from "@gajae-code/stats/session-ownership";
@@ -73,6 +76,15 @@ const RECORD_MAX_BYTES = 4096;
 /** Every native call answers within this budget, or reports `timed_out`. */
 const NATIVE_BUDGET_MS = 2_000;
 const PROBE_CONCURRENCY = 16;
+/** A free sidecar whose transcript is gone is pruned only once no claim has touched it for this long. */
+const PRUNE_MIN_AGE_MS = 7 * 24 * 60 * 60 * 1000;
+/** Sidecars one sweep looks at, from a random place in the listing, so each is reached in time. */
+const PRUNE_SWEEP_LIMIT = 64;
+const PRUNE_FAILURES = new Set<string>([
+	FileLockPruneStatus.Unavailable,
+	FileLockPruneStatus.TimedOut,
+	FileLockPruneStatus.Failed,
+]);
 /** Keys must not differ only in case: macOS volumes are case-insensitive by default. */
 const PLAIN_KEY = /^[a-z0-9_-]{1,128}$/;
 const SAFE_VERSION = /^[0-9A-Za-z.+-]{1,64}$/;
@@ -104,8 +116,11 @@ export type SessionOwnerClaimResult =
 
 /** Lock calls, replaceable by tests to reach the fail-open paths. */
 export interface SessionOwnerLockBackend {
-	tryAcquire(sidecar: string, timeoutMs: number): Promise<FileLockAcquireResult>;
+	/** `record`: the holder record, whose absence makes a held answer worth a brief retry. */
+	tryAcquire(sidecar: string, timeoutMs: number, record?: string): Promise<FileLockAcquireResult>;
 	probe(sidecar: string, timeoutMs: number): Promise<FileLockProbeResult>;
+	/** Absent in a test backend: nothing is pruned. */
+	prune?(sidecar: string, minAgeMs: number, record: string, timeoutMs: number): Promise<FileLockPruneResult>;
 }
 
 /**
@@ -119,8 +134,9 @@ export const SessionOwnershipTestHooks: SessionOwnershipTestHookSlot & {
 } = sessionOwnershipTestHookSlot();
 
 const nativeBackend: SessionOwnerLockBackend = {
-	tryAcquire: (sidecar, timeoutMs) => tryAcquireFileLock(sidecar, timeoutMs),
+	tryAcquire: (sidecar, timeoutMs, record) => tryAcquireFileLock(sidecar, timeoutMs, record),
 	probe: (sidecar, timeoutMs) => probeFileLock(sidecar, timeoutMs),
+	prune: (sidecar, minAgeMs, record, timeoutMs) => pruneFileLock(sidecar, minAgeMs, record, timeoutMs),
 };
 
 function backend(): SessionOwnerLockBackend {
@@ -343,6 +359,8 @@ interface RegistryEntry {
 	 * own claim lands ({@link releaseSessionAdmissions}). Absent in a registry an older copy created.
 	 */
 	admissions?: Set<Claim>;
+	/** The transcript path this lock's sidecar records, once written. */
+	transcript?: string;
 }
 
 interface SessionOwnerRegistry {
@@ -508,6 +526,24 @@ class Claim implements SessionOwnerClaim {
 		}
 	}
 
+	/**
+	 * Record the session's transcript path in the sidecar ({@link recordSessionTranscript}), once the
+	 * file there is this session's transcript (its header names the session): a path set before the
+	 * session id moves, or a transcript not yet written, is left for a later call. One attempt per
+	 * path: a failed write is not retried until the path changes.
+	 */
+	recordTranscript(transcript: string): void {
+		const entry = this.#entry;
+		if (this.#released || entry.transcript === transcript || registry().entries.get(this.#sidecar) !== entry) return;
+		if (!transcriptNamesSession(transcript, entry.sessionId)) return;
+		entry.transcript = transcript;
+		try {
+			writeSidecarTranscript(this.#sidecar, transcript);
+		} catch (error) {
+			logger.warn("Session owner sidecar did not record its transcript", { error: String(error) });
+		}
+	}
+
 	/** Release every admission claim of this session except this claim, which keeps the lock. */
 	releaseAdmissions(): void {
 		if (this.#released) return;
@@ -626,7 +662,8 @@ export async function claimSessionOwner(
 	current.pending.set(sidecar, promise);
 	try {
 		assertOwnersDirectoryUnchanged(directory);
-		const result = await backend().tryAcquire(sidecar, NATIVE_BUDGET_MS);
+		const recordPath = path.join(owners, `${key}${RECORD_SUFFIX}`);
+		const result = await backend().tryAcquire(sidecar, NATIVE_BUDGET_MS, recordPath);
 		switch (result.status) {
 			case FileLockAcquireStatus.Acquired: {
 				if (!result.lock) throw new SessionOwnershipError("acquired_without_lock");
@@ -643,7 +680,7 @@ export async function claimSessionOwner(
 					surface: request.surface,
 					nonce: randomUUID(),
 					claimedAt: new Date().toISOString(),
-					recordPath: path.join(owners, `${key}${RECORD_SUFFIX}`),
+					recordPath,
 					lock: result.lock,
 					holders: 1,
 				};
@@ -679,7 +716,7 @@ export async function claimSessionOwner(
 				if (request.repeat !== "held") countSessionOwnershipEvent("claim_conflict");
 				return {
 					status: "held",
-					holder: verifiedHolder(readRecord(path.join(owners, `${key}${RECORD_SUFFIX}`)), sessionId),
+					holder: verifiedHolder(readRecord(recordPath), sessionId),
 				};
 			case FileLockAcquireStatus.Unavailable:
 				return failOpen("unavailable", markUnavailable(result.code));
@@ -759,6 +796,114 @@ export async function probeSessionOwner(sessionId: string): Promise<SessionOwner
 	const probe = (await probeSessionOwners([sessionId])).get(sessionId);
 	if (!probe) throw new Error("probe returned no result");
 	return probe;
+}
+
+// =============================================================================
+// Sidecar pruning (design §2.8)
+// =============================================================================
+
+/**
+ * Record `transcript`, the session's transcript path, in the sidecar `claim` holds, so a sweep can
+ * tell when the transcript is gone. Only a holder writes it, and only while it holds the lock.
+ * Best effort: a sidecar without the record is never pruned.
+ */
+export function recordSessionTranscript(claim: SessionOwnerClaim, transcript: string): void {
+	if (claim instanceof Claim) claim.recordTranscript(transcript);
+}
+
+/** Whether `file`'s first line is a session header naming `sessionId`; any failure reads as no. */
+function transcriptNamesSession(file: string, sessionId: string): boolean {
+	let fd: number;
+	try {
+		fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK);
+	} catch {
+		return false;
+	}
+	try {
+		const buffer = Buffer.alloc(64 * 1024);
+		const text = buffer.subarray(0, fs.readSync(fd, buffer, 0, buffer.byteLength, 0)).toString("utf8");
+		const header = JSON.parse(text.slice(0, text.indexOf("\n") >>> 0)) as { type?: unknown; id?: unknown };
+		return header.type === "session" && header.id === sessionId;
+	} catch {
+		return false;
+	} finally {
+		fs.closeSync(fd);
+	}
+}
+
+function writeSidecarTranscript(sidecar: string, transcript: string): void {
+	const bytes = Buffer.from(transcript, "utf8");
+	if (!path.isAbsolute(transcript) || bytes.byteLength > RECORD_MAX_BYTES || bytes.includes(0)) return;
+	const fd = fs.openSync(sidecar, fs.constants.O_WRONLY | fs.constants.O_NONBLOCK | (fs.constants.O_NOFOLLOW ?? 0));
+	try {
+		const stat = fs.fstatSync(fd);
+		const uid = process.getuid?.();
+		if (!stat.isFile() || (uid !== undefined && stat.uid !== uid)) return;
+		fs.ftruncateSync(fd, 0);
+		fs.writeSync(fd, bytes, 0, bytes.byteLength, 0);
+	} finally {
+		fs.closeSync(fd);
+	}
+}
+
+/**
+ * Remove the sidecars, with their records, of sessions whose transcript is gone (design §2.8), at
+ * most `limit` from a random place in the listing. Only a sidecar that records its transcript's path
+ * ({@link recordSessionTranscript}) can qualify; the native prune checks the path is gone and no
+ * claim came within `minAgeMs`, before locking and again under the lock. This process's own claims
+ * are skipped, and a claim of a sidecar being pruned here waits for it. Returns how many went.
+ *
+ * Nothing calls it yet. Unlinking a sidecar is safe only against acquirers that check, after
+ * locking, that the path still names the file they locked; gjc versions from before this change
+ * (releases, nightly and dev builds) do not, and a process of theirs that opened the sidecar just
+ * before the unlink would keep a lock no later claimer meets. It can be called once no such version
+ * can still run.
+ */
+export async function pruneSessionOwnerSidecars(
+	options: { readonly minAgeMs?: number; readonly limit?: number } = {},
+): Promise<number> {
+	const current = registry();
+	const prune = backend().prune;
+	if (!prune || current.unavailable !== undefined) return 0;
+	let owners: string | undefined;
+	let keys: string[];
+	try {
+		owners = inspectOwnersDirectory();
+		if (!owners) return 0;
+		keys = [];
+		for (const entry of await fs.promises.readdir(owners, { withFileTypes: true })) {
+			const kind = classifySessionOwnerEntry(entry.name, entry.isFile());
+			if (kind.kind === "sidecar") keys.push(kind.key);
+		}
+	} catch (error) {
+		logger.debug("Session owner sidecars were not pruned", { error: String(error) });
+		return 0;
+	}
+	const count = Math.min(options.limit ?? PRUNE_SWEEP_LIMIT, keys.length);
+	const start = Math.floor(Math.random() * keys.length);
+	let removed = 0;
+	for (let index = 0; index < count; index++) {
+		const key = keys[(start + index) % keys.length];
+		const sidecar = path.join(owners, `${key}${SIDECAR_SUFFIX}`);
+		if (current.entries.has(sidecar) || current.pending.has(sidecar)) continue;
+		const { promise, resolve } = Promise.withResolvers<void>();
+		current.pending.set(sidecar, promise);
+		let result: FileLockPruneResult;
+		try {
+			const record = path.join(owners, `${key}${RECORD_SUFFIX}`);
+			const minAgeMs = options.minAgeMs ?? PRUNE_MIN_AGE_MS;
+			result = await prune(sidecar, minAgeMs, record, NATIVE_BUDGET_MS);
+		} finally {
+			current.pending.delete(sidecar);
+			resolve();
+		}
+		if (result.status === FileLockPruneStatus.Removed) removed += 1;
+		else if (PRUNE_FAILURES.has(result.status)) {
+			logger.debug("Session owner sidecar sweep stopped", { status: result.status, code: result.code });
+			break;
+		}
+	}
+	return removed;
 }
 
 // =============================================================================
