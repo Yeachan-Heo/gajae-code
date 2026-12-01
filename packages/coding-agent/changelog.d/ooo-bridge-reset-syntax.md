@@ -7,3 +7,4 @@
 ### Changed
 
 - The example `ooo` bridge extension creates the bridge with `resetOn: "lifecycle"` and also registers `session_context_clear` and `session_shutdown`.
+- The `ooo` bridge install instructions publish the SHA-256 of that example and leave its `dev` commit as a placeholder until the example merges; the earlier pin is labelled as the legacy example, now pinned at a `dev` commit with the same file.

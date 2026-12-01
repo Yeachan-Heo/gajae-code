@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
+import * as path from "node:path";
 import type { ImageContent } from "@gajae-code/ai";
 import type { ExtensionAPI } from "@gajae-code/coding-agent";
 import type { ExecResult } from "@gajae-code/coding-agent/exec/exec";
@@ -573,5 +574,23 @@ describe("ooo bridge extension contract", () => {
 	it("canonical ouroboros helper uses the same exact-prefix contract", async () => {
 		const handler = createOuroborosOooBridge();
 		expect(await handler(input("not ooo", "interactive"), context())).toEqual({});
+	});
+
+	it("documents install digests that match the shipped and the legacy example files", async () => {
+		const sha256 = async (relative: string) =>
+			new Bun.CryptoHasher("sha256")
+				.update(await Bun.file(path.resolve(import.meta.dirname, relative)).text())
+				.digest("hex");
+		const doc = await Bun.file(
+			path.resolve(import.meta.dirname, "../../../docs/ooo-bridge-extension-contract.md"),
+		).text();
+		const install = doc.slice(doc.indexOf("### Verified GJC bridge installation"));
+		const [current, legacy] = [...install.matchAll(/SHA-256 `([0-9a-f]{64})`/g)].map(match => match[1]);
+
+		// The install command copies whichever file the digest names, so a stale digest would make the
+		// verified install fetch a different bridge than the one this repository ships.
+		expect(current).toBe(await sha256("../examples/extensions/ooo-bridge.ts"));
+		// The legacy pin is the factory-without-options example the legacy-mode tests load.
+		expect(legacy).toBe(await sha256("fixtures/ooo-bridge-legacy-example.ts"));
 	});
 });
