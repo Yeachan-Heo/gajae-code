@@ -181,6 +181,81 @@ describe("isSdkRunActive", () => {
 		expect(atCall).toEqual([true, true, true]);
 	});
 
+	/** A tool that waits for the test, or for the run to be aborted. */
+	function waitingTool() {
+		const started = Promise.withResolvers<void>();
+		const tool: AgentTool = {
+			name: "wait",
+			label: "Wait",
+			description: "Waits for the test",
+			parameters: z.object({}),
+			async execute(_toolCallId, _params, signal) {
+				started.resolve();
+				const aborted = Promise.withResolvers<void>();
+				signal?.addEventListener("abort", () => aborted.resolve(), { once: true });
+				await aborted.promise;
+				return { content: [{ type: "text", text: "stopped" }] };
+			},
+		};
+		return { tool, started: started.promise };
+	}
+
+	it("reads false when cancel-and-submit sends an extension follow-up that inherited a remote run's token", async () => {
+		const waiting = waitingTool();
+		const built = buildSession(
+			0,
+			[{ content: [{ type: "toolCall", name: "wait", arguments: {} }] }, { content: ["sent now"] }],
+			[waiting.tool],
+		);
+		session = built.session;
+		// A remote run waits in a tool; an extension queues a follow-up meanwhile, inheriting its token.
+		const remote = session.sendUserMessage("remote prompt", {
+			sdkRunCapability: createSdkRunCapability("remote-cancel"),
+		});
+		await waiting.started;
+		// Queued with a display entry, as the UI queues a custom message while a run streams.
+		const tag = session.enqueueCustomMessageDisplay("extension follow-up", "followUp");
+		await session.sendCustomMessage(
+			{
+				customType: "extension-note",
+				content: "extension follow-up",
+				display: true,
+				details: { __pendingDisplayTag: tag },
+			},
+			{ triggerTurn: true, origin: "external" },
+		);
+		const entry = session.getQueuedMessageEntries().find(candidate => candidate.text === "extension follow-up");
+		if (!entry) throw new Error("Expected the extension follow-up to be queued");
+		// The user sends that entry now: it replaces the remote run as a run of its own.
+		expect(await session.cancelAndSubmit(entry.text, { queuedEntryId: entry.id })).toEqual({ kind: "submitted" });
+		await remote.catch(() => {});
+		await session.waitForIdle();
+		expect(built.atRunStart).toEqual([true, false]);
+	});
+
+	it("reads true when cancel-and-submit sends a remote client's queued follow-up", async () => {
+		const waiting = waitingTool();
+		const built = buildSession(
+			0,
+			[{ content: [{ type: "toolCall", name: "wait", arguments: {} }] }, { content: ["sent now"] }],
+			[waiting.tool],
+		);
+		session = built.session;
+		// The embedding's own run waits in a tool; a remote client queues a follow-up meanwhile.
+		const own = session.prompt("own prompt");
+		await waiting.started;
+		await session.sendUserMessage("remote follow-up", {
+			deliverAs: "followUp",
+			sdkRunCapability: createSdkRunCapability("remote-follow-up"),
+		});
+		const entry = session.getQueuedMessageEntries().find(candidate => candidate.text === "remote follow-up");
+		if (!entry) throw new Error("Expected the remote follow-up to be queued");
+		expect(await session.cancelAndSubmit(entry.text, { queuedEntryId: entry.id })).toEqual({ kind: "submitted" });
+		await own.catch(() => {});
+		await session.waitForIdle();
+		expect(built.atRunStart).toEqual([false, true]);
+	});
+
 	it("reads false for a local run after a remote run and a background delivery", async () => {
 		const built = buildSession(3);
 		session = built.session;

@@ -1380,7 +1380,12 @@ type SendUserMessageDispatchOptions = SendUserMessageOptions & {
 	expectedSdkRunToken?: string;
 };
 
-type InternalPromptOptions = PromptOptions & { sdkRunToken?: string };
+/**
+ * `sdkRunRemote` says whether the run that `sdkRunToken` hands its SDK ownership to carries a remote
+ * client's message (`isSdkRunActive`). Only SDK ingress, which reads the token from a remote
+ * client's run capability, sets it; a token passed without it is not remote input.
+ */
+type InternalPromptOptions = PromptOptions & { sdkRunToken?: string; sdkRunRemote?: boolean };
 interface SdkContinuationOwnership {
 	scope: AttemptScope;
 	token: string;
@@ -1399,6 +1404,8 @@ type InternalCustomMessageOptions = Pick<
 	| "preflightSignal"
 > & {
 	sdkRunToken?: string;
+	/** See `InternalPromptOptions.sdkRunRemote`. */
+	sdkRunRemote?: boolean;
 };
 
 function assertQueuedInputQueuePolicy(queuePolicy: unknown): asserts queuePolicy is QueuedInputQueuePolicy | undefined {
@@ -18021,8 +18028,9 @@ export class AgentSession {
 			invalidateSessionTitleGeneration(this.sessionManager);
 		}
 		const sdkRunToken = readSdkRunCapability(options?.sdkRunCapability);
+		// A token read from a run capability is SDK ingress: a remote client's prompt.
 		const internalOptions: InternalPromptOptions | undefined = options
-			? { ...options, ...(sdkRunToken ? { sdkRunToken } : {}) }
+			? { ...options, ...(sdkRunToken ? { sdkRunToken, sdkRunRemote: true } : {}) }
 			: undefined;
 		this.#assertRecoveryHydrationPromoted();
 		this.#assertExternalSessionIngress();
@@ -18389,8 +18397,9 @@ export class AgentSession {
 		},
 	): Promise<void> {
 		const sdkRunToken = readSdkRunCapability(options?.sdkRunCapability);
+		// A token read from a run capability is SDK ingress: a remote client's prompt.
 		const internalOptions: InternalCustomMessageOptions | undefined = options
-			? { ...options, ...(sdkRunToken ? { sdkRunToken } : {}) }
+			? { ...options, ...(sdkRunToken ? { sdkRunToken, sdkRunRemote: true } : {}) }
 			: undefined;
 		this.#assertTranscriptAcceptsTurn();
 		this.#assertExternalSessionIngress();
@@ -18887,9 +18896,10 @@ export class AgentSession {
 				...this.#managedFallbackPromptOptions(),
 				...(options?.sdkRunToken ? { sdkRunToken: options.sdkRunToken } : {}),
 				onRunAccepted: (handle: AttemptRunHandle) => {
-					// SDK ingress hands a prompt its token: a remote client's prompt. A continuation
-					// prompt carries the ownership, and remote input, of the run it continues.
-					const promptSdkRunRemote = options?.sdkRunRemote ?? options?.sdkRunToken !== undefined;
+					// Remote input comes only from an explicit `sdkRunRemote`: SDK ingress sets it, a
+					// continuation passes its ownership's, a re-submitted queued message its own. A
+					// token passed without it fails safe as local input.
+					const promptSdkRunRemote = options?.sdkRunRemote ?? false;
 					promptAttemptScope = handle?.scope;
 					// A synthetic recovery prompt can make Agent retire the old managed
 					// run at method entry. Suppress only that captured predecessor once
@@ -20624,6 +20634,8 @@ export class AgentSession {
 				expandPromptTemplates: false,
 				images,
 				sdkRunToken: internalOptions?.sdkRunToken,
+				// This token was read from the caller's run capability: a remote client's message.
+				sdkRunRemote: internalOptions?.sdkRunToken !== undefined,
 				onPreflightAccepted: () => {
 					options?.onPreflightAccepted?.();
 					fireQueuedPromotion();
@@ -22220,6 +22232,10 @@ export class AgentSession {
 					const selectedSdkRunToken = selectedMessage
 						? this.#sdkRunTokensByQueuedMessage.get(selectedMessage)
 						: undefined;
+					// Read with the token, from the same queued entry: an extension's follow-up that only
+					// inherited a remote run's token is not remote input.
+					const selectedSdkRunRemote =
+						selectedMessage !== undefined && this.#isRemoteInputMessage(selectedMessage);
 					const messageText =
 						message.role === "custom"
 							? this.#getCustomMessageTextContent(message)
@@ -22239,6 +22255,7 @@ export class AgentSession {
 							admissionLease: admission,
 							resetRetryReplaySafety: true,
 							sdkRunToken: selectedSdkRunToken,
+							sdkRunRemote: selectedSdkRunRemote,
 							skipInitialSteeringPoll: heldSteering.length > 0,
 							onRunAccepted: (handle: AttemptRunHandle) => {
 								runAccepted = true;
