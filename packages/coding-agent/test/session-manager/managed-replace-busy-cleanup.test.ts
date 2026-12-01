@@ -10,6 +10,10 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import * as native from "@gajae-code/natives";
+import {
+	ManagedSessionDescendantStore,
+	managedDirectoryRoot,
+} from "../../src/session/internal/managed-session-storage";
 import { SessionManager } from "../../src/session/session-manager";
 import { makeAssistantMessage } from "./helpers";
 
@@ -106,5 +110,224 @@ describe.skipIf(process.platform === "linux")("a busy managed replacement", () =
 		expect(left.filter(name => name.startsWith(".gjc-replace-cleanup-"))).toHaveLength(1);
 		expect(fs.readFileSync(transcript).equals(before)).toBe(true);
 		await manager.close().catch(() => {});
+	});
+
+	/** A busy refusal whose staging unlink failed: its staging copy and canonical receipt remain. */
+	async function refusedWithStagingKept() {
+		const root = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), "replace-busy-reclaim-"));
+		roots.push(root);
+		const cwd = path.join(root, "work");
+		const agentDir = path.join(root, "agent");
+		fs.mkdirSync(cwd);
+		fs.mkdirSync(agentDir);
+		const destination = SessionManager.managedDestination(cwd, agentDir);
+		const manager = SessionManager.create(cwd, destination);
+		manager.appendMessage({ role: "user", content: "x".repeat(64_000), timestamp: Date.now() });
+		manager.appendMessage(makeAssistantMessage());
+		await manager.flush();
+		const transcript = manager.getSessionFile()!;
+		const directory = path.dirname(transcript);
+		const original = native.exactReplacePath;
+		vi.spyOn(native, "exactReplacePath").mockImplementation((source, target, from, to) =>
+			target === transcript ? { ok: false, code: "destination_busy" } : original(source, target, from, to),
+		);
+		const unlink = fs.unlinkSync;
+		vi.spyOn(fs, "unlinkSync").mockImplementation(file => {
+			if (String(file).endsWith(".replacement")) throw Object.assign(new Error("EIO: injected"), { code: "EIO" });
+			return unlink(file);
+		});
+		expect(() => manager.appendMessage(makeAssistantMessage())).toThrow("destination_busy");
+		vi.restoreAllMocks();
+		const staging = leftovers(directory, transcript).filter(name => name.endsWith(".replacement"));
+		const receipts = () => leftovers(directory, transcript).filter(name => name.startsWith(".gjc-replace-cleanup-"));
+		expect(staging).toHaveLength(1);
+		expect(receipts()).toHaveLength(1);
+		return { manager, destination, transcript, directory, staging: path.join(directory, staging[0]!), receipts };
+	}
+
+	it("reclaims the kept staging copy, then retires its receipt, at the next write", async () => {
+		const { manager, transcript, directory, staging, receipts } = await refusedWithStagingKept();
+		const before = fs.statSync(transcript).size;
+		// The next write reconciles receipts first.
+		manager.appendMessage(makeAssistantMessage());
+		await manager.flush();
+		expect(fs.existsSync(staging)).toBe(false);
+		expect(receipts()).toEqual([]);
+		expect(leftovers(directory, transcript).filter(name => name.endsWith(".replacement"))).toEqual([]);
+		expect(fs.statSync(transcript).size).toBeGreaterThan(before);
+		await manager.close();
+	});
+
+	/**
+	 * A store-level append to `name` refused with `code` before any rename, its staging unlink failing,
+	 * then the next append to the same store: it must reclaim the copy and retire the receipt.
+	 */
+	function reclaimAfterStoreRefusal(name: string, code: string): void {
+		const root = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), "replace-busy-store-"));
+		roots.push(root);
+		fs.chmodSync(root, 0o700);
+		const store = new ManagedSessionDescendantStore(managedDirectoryRoot(root), root);
+		const transcript = path.join(root, name);
+		store.publishNoReplaceSync(name, Buffer.from(`${JSON.stringify({ type: "session", id: "seed" })}\n`));
+		const original = native.exactReplacePath;
+		vi.spyOn(native, "exactReplacePath").mockImplementation((source, target, from, to) =>
+			target === transcript ? { ok: false, code } : original(source, target, from, to),
+		);
+		const unlink = fs.unlinkSync;
+		vi.spyOn(fs, "unlinkSync").mockImplementation(file => {
+			if (String(file).endsWith(".replacement")) throw Object.assign(new Error("EIO: injected"), { code: "EIO" });
+			return unlink(file);
+		});
+		const record = (id: string) => Buffer.from(`${JSON.stringify({ type: "message", id })}\n`);
+		try {
+			expect(() => store.appendSync(name, record("refused"))).toThrow(code);
+			vi.restoreAllMocks();
+			expect(leftovers(root, transcript).filter(entry => entry.endsWith(".replacement"))).toHaveLength(1);
+			expect(leftovers(root, transcript).filter(entry => entry.startsWith(".gjc-replace-cleanup-"))).toHaveLength(1);
+
+			store.appendSync(name, record("landed"));
+			expect(leftovers(root, transcript)).toEqual([]);
+			expect(fs.readdirSync(root).filter(entry => entry.startsWith(".gjc-refused-copy-"))).toEqual([]);
+			expect(fs.readFileSync(transcript, "utf8")).toContain('"id":"landed"');
+		} finally {
+			store.close();
+		}
+	}
+
+	// On Windows the native replacement answers `sharing_violation`, with no path left behind, when the
+	// destination stays open without delete sharing past its retries: a refusal before any rename.
+	it("reclaims the kept staging copy of a pre-rename sharing refusal at the next write", () => {
+		reclaimAfterStoreRefusal("transcript.jsonl", "sharing_violation");
+	});
+
+	// The name the reclaim parks the copy under is bounded: a transcript name at the length a nested
+	// task transcript can reach would otherwise push it past NAME_MAX and the reclaim could never run.
+	it("reclaims the kept staging copy of a transcript with a 107-byte name", () => {
+		const name = `${"t".repeat(101)}.jsonl`;
+		expect(Buffer.byteLength(name)).toBe(107);
+		reclaimAfterStoreRefusal(name, "destination_busy");
+	});
+
+	// The proof rests on the staging name, not on the destination: once the refused write is over,
+	// another writer may move the transcript on, and the copy is still one nothing published.
+	it("reclaims the kept staging copy after another writer has moved the transcript on", async () => {
+		const { manager, destination, transcript, directory, staging, receipts } = await refusedWithStagingKept();
+		await manager.close();
+		expect(fs.existsSync(staging)).toBe(true);
+		expect(receipts()).toHaveLength(1);
+		// Another writer appends an entry the way a managed append does off Linux: a whole new file
+		// renamed over the transcript, so the destination no longer names the predecessor.
+		const predecessor = fs.statSync(transcript, { bigint: true });
+		const lines = fs.readFileSync(transcript, "utf8").trimEnd().split("\n");
+		const last = JSON.parse(lines.at(-1)!) as { id: string };
+		const appended = { ...last, id: "0a1b2c3d", parentId: last.id, timestamp: new Date().toISOString() };
+		const written = path.join(directory, "other-writer.tmp");
+		fs.writeFileSync(written, `${lines.join("\n")}\n${JSON.stringify(appended)}\n`, { mode: 0o600 });
+		fs.renameSync(written, transcript);
+		const moved = fs.statSync(transcript, { bigint: true });
+		expect(moved.ino).not.toBe(predecessor.ino);
+
+		const reopened = await SessionManager.open(transcript, destination);
+		reopened.appendMessage(makeAssistantMessage());
+		await reopened.flush();
+		expect(fs.existsSync(staging)).toBe(false);
+		expect(receipts()).toEqual([]);
+		expect(leftovers(directory, transcript)).toEqual([]);
+		expect(fs.readFileSync(transcript, "utf8")).toContain('"id":"0a1b2c3d"');
+		await reopened.close();
+	});
+
+	// Another inode at the staging name is not this receipt's copy: it is left alone and the receipt
+	// is retired as before, never kept for good.
+	it("leaves another file at the staging name alone and retires the receipt", async () => {
+		const { manager, staging, receipts } = await refusedWithStagingKept();
+		fs.rmSync(staging);
+		fs.writeFileSync(staging, "not the staged copy\n", { mode: 0o600 });
+		manager.appendMessage(makeAssistantMessage());
+		await manager.flush();
+		expect(fs.readFileSync(staging, "utf8")).toBe("not the staged copy\n");
+		expect(receipts()).toEqual([]);
+		await manager.close();
+	});
+
+	// A second link to the refused copy is not one this process made: both names are left alone and the
+	// receipt is retired as before, never kept for good.
+	it("leaves a refused copy with a second link alone and retires the receipt", async () => {
+		const { manager, directory, staging, receipts } = await refusedWithStagingKept();
+		const linked = path.join(directory, "linked-copy");
+		fs.linkSync(staging, linked);
+		const inode = fs.statSync(staging, { bigint: true }).ino;
+		manager.appendMessage(makeAssistantMessage());
+		await manager.flush();
+		expect(fs.statSync(staging, { bigint: true }).ino).toBe(inode);
+		expect(fs.statSync(linked, { bigint: true }).ino).toBe(inode);
+		expect(receipts()).toEqual([]);
+		await manager.close();
+	});
+
+	// The recorded inode with other contents is not provably the copy the refused write made: it is
+	// left alone, and the receipt is kept for a later pass.
+	it("keeps the receipt when the staged inode no longer matches the recorded copy", async () => {
+		const { manager, staging, receipts } = await refusedWithStagingKept();
+		const inode = fs.statSync(staging, { bigint: true }).ino;
+		fs.appendFileSync(staging, "changed after the refusal\n");
+		expect(fs.statSync(staging, { bigint: true }).ino).toBe(inode);
+		manager.appendMessage(makeAssistantMessage());
+		await manager.flush();
+		expect(fs.readFileSync(staging, "utf8").endsWith("changed after the refusal\n")).toBe(true);
+		expect(receipts()).toHaveLength(1);
+		await manager.close();
+	});
+
+	// The exact unlink moves the copy to its quarantine name first; if neither the unlink nor the
+	// restore then succeeds, the staging name is gone but the copy is not, and its receipt must stay
+	// until the copy itself is removed.
+	it("reclaims a copy left at its quarantine name by a detached unlink failure", async () => {
+		const { manager, directory, staging, receipts } = await refusedWithStagingKept();
+		let detached: string | undefined;
+		const unlink = vi.spyOn(native, "exactUnlinkDirect").mockImplementation((pathname, identity) => {
+			if (pathname !== staging || !identity.quarantineName) throw new Error("unexpected exact unlink");
+			detached = path.join(directory, identity.quarantineName);
+			fs.renameSync(staging, detached);
+			return { ok: false, code: "cleanup_pending", detachedPath: detached };
+		});
+		manager.appendMessage(makeAssistantMessage());
+		await manager.flush();
+		expect(detached).toBeDefined();
+		expect(fs.existsSync(staging)).toBe(false);
+		expect(fs.existsSync(detached!)).toBe(true);
+		expect(receipts()).toHaveLength(1);
+
+		unlink.mockRestore();
+		manager.appendMessage(makeAssistantMessage());
+		await manager.flush();
+		expect(fs.existsSync(detached!)).toBe(false);
+		expect(fs.existsSync(staging)).toBe(false);
+		expect(receipts()).toEqual([]);
+		expect(fs.readdirSync(directory).filter(name => name.startsWith(".gjc-remnant-reap-"))).toEqual([]);
+		await manager.close();
+	});
+
+	it("keeps the copy and its receipt when the exact unlink of the copy fails", async () => {
+		const { manager, staging, receipts } = await refusedWithStagingKept();
+		const original = native.exactUnlinkDirect;
+		const unlink = vi
+			.spyOn(native, "exactUnlinkDirect")
+			.mockImplementation((pathname, identity) =>
+				pathname === staging ? { ok: false, code: "io_error" } : original(pathname, identity),
+			);
+		manager.appendMessage(makeAssistantMessage());
+		await manager.flush();
+		expect(unlink.mock.calls.some(([pathname]) => pathname === staging)).toBe(true);
+		expect(fs.existsSync(staging)).toBe(true);
+		expect(receipts()).toHaveLength(1);
+
+		// Once the unlink can finish, the next write reclaims the copy and retires the receipt.
+		unlink.mockRestore();
+		manager.appendMessage(makeAssistantMessage());
+		await manager.flush();
+		expect(fs.existsSync(staging)).toBe(false);
+		expect(receipts()).toEqual([]);
+		await manager.close();
 	});
 });
