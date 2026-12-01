@@ -222,6 +222,8 @@ type AppHost = {
 	prompt(conversation: string, text: string): void;
 	/** A turn an extension starts in the session with this SDK id (not awaited). */
 	extensionTurn(sessionId: string, text: string): void;
+	/** The window shows another conversation (not awaited). */
+	select(conversation: string): void;
 	kill(): Promise<void>;
 };
 
@@ -287,6 +289,10 @@ async function startAppHost(
 		},
 		extensionTurn: (sessionId, text) => {
 			child.stdin.write(`extension-turn ${sessionId} ${text}\n`);
+			child.stdin.flush();
+		},
+		select: conversation => {
+			child.stdin.write(`select ${conversation}\n`);
 			child.stdin.flush();
 		},
 		kill: async () => {
@@ -603,7 +609,7 @@ test.if(supported)(
 );
 
 test.if(supported)(
-	"conversations opened before the broker's late answer get their endpoints once it arrives, with no second writer",
+	"conversations opened before the broker's late answer get their endpoints once it arrives, the shown one once deselected, with no second writer",
 	async () => {
 		const f = await startFixture(2);
 		const [c, d] = f.conversations;
@@ -619,12 +625,20 @@ test.if(supported)(
 		);
 		expect(await liveRows(f, c!.sessionId)).toEqual([]);
 		expect(await liveRows(f, d!.sessionId)).toEqual([]);
-		// Once it answers, each idle conversation is reopened with its endpoint.
-		for (const conversation of [c!, d!])
-			await waitFor(
-				async () => (await liveRows(f, conversation.sessionId)).some(row => row.pid === app.pid),
-				"the late endpoint registrations",
-			);
+		// Once it answers, the idle conversation the window does not show (C) is reopened with its endpoint.
+		await waitFor(
+			async () => (await liveRows(f, c!.sessionId)).some(row => row.pid === app.pid),
+			"C's late endpoint registration",
+		);
+		// The shown one (D) is not reopened under the user, who may be typing in it.
+		await Bun.sleep(1_000);
+		expect(await liveRows(f, d!.sessionId)).toEqual([]);
+		// Shown no longer (the window selects C), D gets its endpoint too.
+		app.select(c!.id);
+		await waitFor(
+			async () => (await liveRows(f, d!.sessionId)).some(row => row.pid === app.pid),
+			"D's late endpoint registration once deselected",
+		);
 		expect(heldBy(await owners(f))).toEqual({
 			[c!.sessionId]: `app:${app.pid}`,
 			[d!.sessionId]: `app:${app.pid}`,

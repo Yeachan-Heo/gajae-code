@@ -3483,13 +3483,22 @@ export class DesktopHost {
 		for (const id of this.#lateEndpoints) {
 			const live = this.#live.get(id);
 			if (!live || live.remote) this.#lateEndpoints.delete(id);
-			else if (this.#reloadable(live)) {
+			else if (
+				// Never the shown conversation: the user may be typing a draft the Host cannot see. It gets
+				// its endpoint once deselected, or earlier through a select or send's stale-copy reload.
+				id !== this.#selected &&
+				// Inputs still being admitted finish against this copy first, as before a release.
+				(this.#inputs.get(id)?.size ?? 0) === 0 &&
+				this.#reloadable(live)
+			) {
 				this.#lateEndpoints.delete(id);
-				void this.#reload(live).catch(error =>
-					logger.warn("Desktop could not reopen a conversation to publish its endpoint", {
-						error: this.#diagnostic(error),
-					}),
-				);
+				void this.#reload(live).catch(error => {
+					// Held by another process now: the row says so.
+					if (!(error instanceof HeldElsewhere))
+						logger.warn("Desktop could not reopen a conversation to publish its endpoint", {
+							error: this.#diagnostic(error),
+						});
+				});
 			}
 		}
 		this.#scheduleLateEndpoints();
@@ -3803,12 +3812,18 @@ export class DesktopHost {
 	}
 	/**
 	 * Before showing or prompting an idle conversation, reopen it if another process appended
-	 * to its transcript since this copy read it. The reopen lands on the new tail.
+	 * to its transcript since this copy read it (the reopen lands on the new tail), or if it is
+	 * waiting for the endpoint a late broker answer allows (`#publishLateEndpoints`).
 	 */
 	async #refreshIfMoved(live: LiveSession): Promise<LiveSession> {
 		if (!this.#reloadable(live)) return this.#current(live);
 		const tail = await this.#transcriptTail(live);
-		const moved = latchedCopy(live.sdk) !== undefined || (tail !== undefined && tail.committed !== tail.held);
+		const moved =
+			latchedCopy(live.sdk) !== undefined ||
+			(tail !== undefined && tail.committed !== tail.held) ||
+			// Waiting for its endpoint (`#reopenLateEndpoints` skips the shown conversation): a select or
+			// a send reopens it here, before anything new starts in it.
+			this.#lateEndpoints.has(live.metadata.id);
 		// Re-check after the read: another request may have started work on this copy, or already
 		// replaced it, meanwhile.
 		if (!moved || !this.#reloadable(live)) return this.#current(live);

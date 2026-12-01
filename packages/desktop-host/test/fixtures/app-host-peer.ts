@@ -13,8 +13,8 @@
  *
  * On stdin, the line `snapshot` prints `{"status":"snapshot","sessions":[…]}`: each conversation's
  * id, connection and user turns, as the app shows them, `release` ends a held turn, and
- * `prompt <conversation> <text>` sends the app's own prompt, and `extension-turn <SDK session id>
- * <text>` starts a turn as an extension does. Models are
+ * `prompt <conversation> <text>` sends the app's own prompt, `select <conversation>` shows another
+ * conversation, and `extension-turn <SDK session id> <text>` starts a turn as an extension does. Models are
  * not refreshed; the model is a local mock that answers every turn with `answer`, holding a turn
  * whose prompt says `[hold]` when `PEER_HOLD_MARKER` names a file to write once it holds.
  */
@@ -142,6 +142,11 @@ for await (const chunk of process.stdin) {
 		if (line.startsWith("prompt ")) {
 			const [, conversation, ...words] = line.split(" ");
 			void call("prompt", { sessionId: conversation, text: words.join(" ") });
+			continue;
+		}
+		// `select <conversation>`: the window shows that conversation.
+		if (line.startsWith("select ")) {
+			void call("session.select", { sessionId: line.slice("select ".length) });
 			continue;
 		}
 		// `extension-turn <SDK session id> <text>`: a turn an extension starts (`sendUserMessage`), with
