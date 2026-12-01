@@ -19196,8 +19196,14 @@ export class AgentSession {
 				{ cause: error },
 			);
 		}
-		if (workflowIntentDiff) {
+		if (!workflowIntentDiff) return;
+		try {
 			this.sessionManager.appendCustomEntry(WORKFLOW_INTENT_DIFF_CUSTOM_TYPE, workflowIntentDiff);
+		} catch (error) {
+			// The message is queued and its acceptance committed, so it will be delivered. A refusal here
+			// (another process now holds the session) must not read as an unsent turn, or the caller
+			// would hand the draft back and it would be sent twice.
+			throw new Error("This message was queued, but its workflow note could not be saved.", { cause: error });
 		}
 	}
 
