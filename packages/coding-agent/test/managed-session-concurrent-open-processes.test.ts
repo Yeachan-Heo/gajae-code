@@ -207,8 +207,9 @@ for (const scenario of ["hydration", "finalize"] as const)
 						event => event.worker === "b" && event.event === "refused",
 					);
 					expect(refused.outcome).toEqual({ kind: "refused", error: "ManagedAppendIdentityMismatchError" });
-					// The refused entry never reached the transcript and the leaf rolled back.
-					if (refused.attemptedId) expect(migratedBytes).not.toContain(refused.attemptedId);
+					// The refused entry never reached the transcript, so the message claims no
+					// entry id, and the leaf rolled back.
+					expect(refused.attemptedId).toBeNull();
 					expect(refused.leaf).toBe(seed.parent);
 					expect(refused.bytes).toBe(migratedBytes);
 					gate("b", "reopen");
@@ -288,10 +289,12 @@ for (const scenario of ["hydration", "finalize"] as const)
 					expect(secondAppend.outcome).toEqual({ kind: "refused", error: "ManagedAppendIdentityMismatchError" });
 					expect(secondAppend.bytes).toBe(afterFirst);
 					expect(secondAppend.leaf).toBe(seed.parent);
+					expect(secondAppend.attemptedId).toBeNull();
 				} else {
 					// The reopened peer read the first append, so its append continues from it.
 					expect(secondAppend.event).toBe("appended");
 					expect(secondAppend.leaf).toBe(secondAppend.id);
+					expect(secondAppend.attemptedId).toBe(secondAppend.id);
 				}
 				for (const worker of children.keys())
 					await wait(`${worker} done`, event => event.worker === worker && event.event === "done");

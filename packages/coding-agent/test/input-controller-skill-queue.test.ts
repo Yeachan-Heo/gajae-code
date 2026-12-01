@@ -133,8 +133,7 @@ function createStubInputControllerContext(opts: {
 		sessionManager: {
 			getCwd: () => process.cwd(),
 			getSessionId: () => "test-session-id",
-			getLeafId: () => null,
-			getBranch: () => [],
+			getBranchGeneration: () => 0,
 		},
 		showError,
 		updatePendingMessagesDisplay,
