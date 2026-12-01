@@ -10,6 +10,9 @@ import { AuthStorage } from "@gajae-code/coding-agent/session/auth-storage";
 import { type CustomEntry, SessionManager } from "@gajae-code/coding-agent/session/session-manager";
 import type { WorkflowIntentDiff } from "@gajae-code/coding-agent/workflow/workflow-intent-diff";
 import { TempDir } from "@gajae-code/utils";
+import { isUnsentTurnRefusal } from "../src/session/internal/prompt-ingress-refusal";
+import { operatorErrorMessage } from "../src/session/operator-error-message";
+import { SessionHeldError } from "../src/session/session-owner-holder";
 
 type WorkflowIntentDiffEntry = CustomEntry<WorkflowIntentDiff>;
 
@@ -340,6 +343,33 @@ describe("AgentSession workflow intent-diff tracking", () => {
 		} finally {
 			release.resolve();
 			await maintenance;
+			session.agent.state.isStreaming = false;
+		}
+	});
+
+	it("reports a refused intent note after the queue as delivered, so the draft is not handed back", async () => {
+		const held = new SessionHeldError(sessionManager.getSessionId(), { surface: "terminal", pid: 4848 });
+		const append = sessionManager.appendCustomEntry.bind(sessionManager);
+		const note = vi.spyOn(sessionManager, "appendCustomEntry").mockImplementation((customType, data) => {
+			if (customType === "workflow-intent-diff") throw held;
+			return append(customType, data);
+		});
+		try {
+			session.agent.state.isStreaming = true;
+			const error = await session.prompt("fix the direct null check", { streamingBehavior: "steer" }).then(
+				() => undefined,
+				(failure: unknown) => failure,
+			);
+
+			// The steer stays queued and will run: the refusal must not read as an unsent turn, or the
+			// composer would get the draft back and the message would be sent twice.
+			// No live run to steer, so the steer waits as a sequential follow-up.
+			expect(session.getQueuedMessages().followUp).toEqual(["fix the direct null check"]);
+			expect(isUnsentTurnRefusal(error)).toBe(false);
+			expect((error as Error).cause).toBe(held);
+			expect(operatorErrorMessage(error)).toContain(held.operatorMessage);
+		} finally {
+			note.mockRestore();
 			session.agent.state.isStreaming = false;
 		}
 	});

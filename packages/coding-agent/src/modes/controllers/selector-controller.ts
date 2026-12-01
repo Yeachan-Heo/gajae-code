@@ -570,7 +570,7 @@ export class SelectorController {
 					void Promise.resolve()
 						.then(() => entry.handler?.())
 						.catch(error => {
-							this.ctx.showError(error instanceof Error ? error.message : String(error));
+							this.ctx.showError(operatorErrorMessage(error, String(error)));
 						});
 				},
 				done,
