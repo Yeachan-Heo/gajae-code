@@ -606,8 +606,18 @@ interface SessionCandidate {
 	settings: Settings;
 	registry: ModelRegistry;
 	notices: AnchoredNotice[];
-	/** This conversation publishes an SDK endpoint remote clients attach to (remote control). */
-	remoteControl: boolean;
+	/** Remote control of this conversation (`RemoteControl`), or none. */
+	remote?: RemoteControl;
+}
+/**
+ * Remote control of one conversation, as one value, so its two halves cannot diverge: with it the
+ * SDK publishes the conversation's endpoint (`sdkHostModeSupported`), and every initialization of
+ * its extensions passes these close hooks, which mark its endpoint row so the broker closes the
+ * conversation through the app, never by a signal. Without it, neither.
+ */
+interface RemoteControl {
+	onSessionClose(request: { ifIdle: boolean }): Promise<void>;
+	onShutdown(): void;
 }
 interface ExclusiveViewHandoff {
 	/** No more SDK mutations remain in the exclusive operation. Receipt writes may still be pending. */
@@ -1801,7 +1811,7 @@ export class DesktopHost {
 			if (!existingFile.startsWith(`${root}${path.sep}`) || !(await fs.stat(existingFile)).isFile())
 				throw new Error("Invalid saved session file");
 		}
-		const remoteControl = await this.#remoteControlled(metadata);
+		const remote = (await this.#remoteControlled(metadata)) ? this.#remoteControlFor(metadata.id) : undefined;
 		const result = await createEmbeddedAgentSession({
 			cwd: project.path,
 			agentDir: this.agentDir,
@@ -1818,7 +1828,7 @@ export class DesktopHost {
 			// the app (several in one process are not supported upstream).
 			notificationHostModeSupported: false,
 			// The app stays the conversation's primary control surface; remote clients attach beside it.
-			...(remoteControl
+			...(remote
 				? { sdkHostModeSupported: true, primaryControlSurface: "cli" as const }
 				: { sdkHostModeSupported: false }),
 			owner: APP_OWNER,
@@ -1841,7 +1851,7 @@ export class DesktopHost {
 					isError: true,
 				},
 			})),
-			remoteControl,
+			...(remote ? { remote } : {}),
 		};
 		this.#candidates.add(candidate);
 		try {
@@ -1991,6 +2001,7 @@ export class DesktopHost {
 					uiContext: currentUI,
 					reportSendError: (action, error) => currentUI.notify(`Extension ${action}: ${error.message}`, "error"),
 					reportRuntimeError: error => currentUI.notify(`Extension ${error.event}: ${error.error}`, "error"),
+					...live.remote,
 				})
 				.catch(() => {});
 			live.startupGeneration = generation;
@@ -2006,12 +2017,7 @@ export class DesktopHost {
 			reportRuntimeError: error => live.extensionUI?.notify(`Extension ${error.event}: ${error.error}`, "error"),
 			// A broker close of this conversation (a remote client's `session.close`, a handover) is a
 			// Release of it alone, never of the app: the SDK answers the close, then shuts down.
-			...(live.remoteControl
-				? {
-						onSessionClose: (request: { ifIdle: boolean }) => this.#acceptRemoteClose(live, request),
-						onShutdown: () => this.#remoteRelease(live),
-					}
-				: {}),
+			...live.remote,
 		});
 		void initialization.catch(() => {});
 		const startup = Promise.resolve()
@@ -3382,6 +3388,27 @@ export class DesktopHost {
 		}
 	}
 	/**
+	 * The remote control of the conversation `id` is about to open. Its hooks act only for the copy
+	 * that carries this value: one already replaced or let go of accepts and releases nothing.
+	 */
+	#remoteControlFor(id: string): RemoteControl {
+		const current = () => {
+			const live = this.#live.get(id);
+			return live?.remote === remote ? live : undefined;
+		};
+		const remote: RemoteControl = {
+			onSessionClose: async request => {
+				const live = current();
+				if (live) await this.#acceptRemoteClose(live, request);
+			},
+			onShutdown: () => {
+				const live = current();
+				if (live) this.#remoteRelease(live);
+			},
+		};
+		return remote;
+	}
+	/**
 	 * The broker's answer about owner-routed close, asked once and reused for a minute; the Host
 	 * asks first as it initializes (once the agent directory is settled), so the broker is started on demand (as a terminal starts it) before
 	 * the first conversation opens. A failed answer is asked again at the next open. An answer
@@ -3414,7 +3441,7 @@ export class DesktopHost {
 	 * window (`backgroundIdleMs`) after its last remote turn, so a client between prompts keeps it.
 	 */
 	#remotelyInUse(live: LiveSession): boolean {
-		if (!live.remoteControl) return false;
+		if (!live.remote) return false;
 		if ((sdkEndpointAttachedClients(live.sdk.sessionManager.getSessionId()) ?? 0) > 0) return true;
 		return (
 			live.remoteActivityAt !== undefined &&
