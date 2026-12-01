@@ -8,6 +8,7 @@ import {
 	SessionNearLimitAppendError,
 	SessionNearLimitRewriteError,
 } from "../src/session/session-manager";
+import { sessionOwnershipFailOpenNotice } from "../src/session/session-ownership";
 import { ACP_BUILTIN_SLASH_COMMANDS } from "../src/slash-commands/acp-builtins";
 import { BUILTIN_SLASH_COMMAND_DEFS } from "../src/slash-commands/builtin-registry";
 
@@ -31,6 +32,10 @@ import { BUILTIN_SLASH_COMMAND_DEFS } from "../src/slash-commands/builtin-regist
  * to ACP/text consumers too, and `ACP_BUILTIN_SLASH_COMMANDS` is filtered to
  * definitions carrying `handle`, so a `handleTui`-only command is unreachable
  * there — a different dead end, not a fix. Both registries are checked.
+ *
+ * Fail-open session-ownership warnings are in the matrix too: they describe a
+ * degraded check, so they must name what is unavailable and still say the
+ * session opens, while advising no command at all.
  *
  * These tests pin the properties that matter (every referenced command resolves,
  * on every surface) rather than one blessed sentence, so rewording stays free
@@ -82,9 +87,38 @@ const inSessionMessages: Array<[string, string]> = [
 	],
 ];
 
+/**
+ * Fail-open notices, built from the real renderer for each reason it can name.
+ *
+ * A process whose ownership claim cannot lock still opens the session, so its
+ * warning explains a degraded check rather than advising a recovery command.
+ * Every branch is here so a reworded reason cannot drift from what the notice
+ * promises.
+ */
+const failOpenNotices: Array<[string, "unavailable" | "timed_out", string | undefined, string]> = [
+	[
+		"unsupported platform",
+		"unavailable",
+		"unsupported_platform",
+		`session locks are not supported on ${process.platform}`,
+	],
+	["ENOLCK", "unavailable", "ENOLCK", "the filesystem offers no usable lock: ENOLCK"],
+	["ENOTSUP", "unavailable", "ENOTSUP", "the filesystem offers no usable lock: ENOTSUP"],
+	["EOPNOTSUPP", "unavailable", "EOPNOTSUPP", "the filesystem offers no usable lock: EOPNOTSUPP"],
+	["arbitrary code", "unavailable", "EIO", "the filesystem offers no usable lock: EIO"],
+	["no code", "unavailable", undefined, "the filesystem offers no usable lock"],
+	["lock timeout", "timed_out", "timed_out", "the lock timed out"],
+];
+
+const failOpenMessages: Array<[string, string]> = failOpenNotices.map(([label, reason, code]) => [
+	`session ownership fail-open (${label})`,
+	sessionOwnershipFailOpenNotice(reason, code),
+]);
+
 const allGuidanceMessages: Array<[string, string]> = [
 	...inSessionMessages,
 	["oversized resume", SESSION_OVERSIZED_RECOVERY_MESSAGE],
+	...failOpenMessages,
 ];
 
 describe("session recovery guidance references runnable commands", () => {
@@ -114,6 +148,18 @@ describe("session recovery guidance references runnable commands", () => {
 		// entirely would pass every assertion above.
 		expect(referencedCliCommands("Use `gjc export <session-file>` to recover.")).toEqual(["export"]);
 		expect(cliCommandNames).not.toContain("export");
+	});
+
+	test.each(
+		failOpenNotices,
+	)("the %s fail-open notice states the degraded check, its reason, and that sessions open", (_label, reason, code, expectedReason) => {
+		const notice = sessionOwnershipFailOpenNotice(reason, code);
+		// The claim failed open: the operator must learn both that ownership is
+		// not checked and that the session still works. It advises no command; a
+		// leading bare `gjc <verb>` is exactly what tripped the source scan.
+		expect(notice).toContain("Session ownership checks are unavailable on this system");
+		expect(notice).toContain(`(${expectedReason})`);
+		expect(notice).toContain("Sessions open as before.");
 	});
 
 	/**

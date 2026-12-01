@@ -670,7 +670,7 @@ export function sessionOwnershipFailOpenNotice(reason: "unavailable" | "timed_ou
 			: code === "unsupported_platform"
 				? `session locks are not supported on ${process.platform}`
 				: `the filesystem offers no usable lock${code ? `: ${code}` : ""}`;
-	return `gjc can't check whether other processes have sessions open on this system (${why}). Sessions open as before.`;
+	return `Session ownership checks are unavailable on this system (${why}). Sessions open as before.`;
 }
 
 /**
