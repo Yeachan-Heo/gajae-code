@@ -389,8 +389,24 @@ export class InputController {
 	 */
 	#followUpClaims = new Map<
 		string,
-		{ draft: string; pendingImages: InteractiveModeContext["pendingImages"]; sessionId: string; cancelled: boolean }
+		{
+			draft: string;
+			pendingImages: InteractiveModeContext["pendingImages"];
+			sessionId: string;
+			branchGeneration: number;
+			cancelled: boolean;
+		}
 	>();
+
+	/**
+	 * The session's follow-up claim, if it can still send. A claim made before the branch moved (a
+	 * context clear, tree navigation) is refused when its extension call returns, so it must not
+	 * hold up the same draft sent again on the new branch.
+	 */
+	#liveFollowUpClaim(sessionId: string) {
+		const claim = this.#followUpClaims.get(sessionId);
+		return claim && !claim.cancelled && this.#branchUnchanged(claim.branchGeneration) ? claim : undefined;
+	}
 
 	#resetEscapeGestures(): void {
 		this.ctx.lastEscapeTime = 0;
@@ -1101,8 +1117,8 @@ export class InputController {
 		if (text) this.ctx.promptSuggestion?.clear();
 		// Only this session's claim counts: New Session leaves another session's extension call
 		// running, and the successor must not be refused because of it.
-		const claim = this.#followUpClaims.get(this.ctx.sessionManager.getSessionId());
-		if (claim && !claim.cancelled && text === claim.draft && this.ctx.pendingImages === claim.pendingImages) {
+		const claim = this.#liveFollowUpClaim(this.ctx.sessionManager.getSessionId());
+		if (claim && text === claim.draft && this.ctx.pendingImages === claim.pendingImages) {
 			// The follow-up submission still owns this draft. The editor emptied its buffer before
 			// calling us, so put the text back for the user and let the claim holder send it once.
 			if (this.#canModifyComposer(composer) && this.ctx.editor.getText().trim().length === 0) {
@@ -2001,13 +2017,18 @@ export class InputController {
 		// AgentSession, so bind the submission to the session it was made in.
 		const submittedSessionId = this.ctx.sessionManager.getSessionId();
 		const submittedBranch = this.#currentBranchGeneration();
-		// A cancelled claim only waits for its extension to settle; it must not refuse a retry.
-		const existingClaim = this.#followUpClaims.get(submittedSessionId);
-		if (existingClaim && !existingClaim.cancelled) {
+		// A cancelled or superseded claim only waits for its extension to settle; it must not refuse a retry.
+		if (this.#liveFollowUpClaim(submittedSessionId)) {
 			this.ctx.showStatus("A queued follow-up is already being prepared.");
 			return;
 		}
-		const claim = { draft, pendingImages, sessionId: submittedSessionId, cancelled: false };
+		const claim = {
+			draft,
+			pendingImages,
+			sessionId: submittedSessionId,
+			branchGeneration: submittedBranch,
+			cancelled: false,
+		};
 		this.#followUpClaims.set(submittedSessionId, claim);
 		const interruptsBefore = this.#interruptCountFor(submittedSessionId);
 		let extensionResult: InputExtensionResult | undefined;
@@ -2477,8 +2498,11 @@ export class InputController {
 		return this.ctx.editor.getText().trim() === draft && this.ctx.pendingImages === pendingImages;
 	}
 
-	/** Tail of the input-extension calls still running, per session, so a session's submissions are preprocessed in order. */
-	#extensionTails = new Map<string, Promise<void>>();
+	/**
+	 * Tail of the input-extension calls still running, per session, so a session's submissions are
+	 * preprocessed in order. Each tail belongs to the branch generation its submissions were made on.
+	 */
+	#extensionTails = new Map<string, { branchGeneration: number; done: Promise<void> }>();
 
 	/**
 	 * Enter and Alt+Enter share this queue. Without it a later submission whose extension call
@@ -2493,6 +2517,11 @@ export class InputController {
 	 * text on a path that never dispatches the built-in (`/clear note`, Alt+Enter) queues as usual.
 	 * If an extension rewrites the reset into input that is no longer one, that input takes its place
 	 * behind the submissions that were ahead of it, so it cannot overtake them.
+	 *
+	 * Once the branch has moved, nothing in an older tail can still be delivered: queued work skips its
+	 * extensions and a call already running is refused when it returns. A submission on the new branch
+	 * therefore starts a fresh tail instead of waiting for a call the move discarded, which may never
+	 * return.
 	 */
 	#applyInputExtensionsInOrder(
 		text: string,
@@ -2502,7 +2531,8 @@ export class InputController {
 	): Promise<InputExtensionResult | undefined> {
 		const sessionId = this.ctx.sessionManager.getSessionId();
 		const branchGeneration = this.#currentBranchGeneration();
-		const previous = this.#extensionTails.get(sessionId);
+		const tail = this.#extensionTails.get(sessionId);
+		const previous = tail?.branchGeneration === branchGeneration ? tail.done : undefined;
 		let run: Promise<InputExtensionResult | undefined>;
 		if (isSessionReset) {
 			run = this.#applyInputExtensions(text, pendingImages).then(async result => {
@@ -2523,9 +2553,10 @@ export class InputController {
 		}
 		// A later submission waits for this one and for everything that was ahead of it.
 		const done = Promise.allSettled([previous, run]).then(() => undefined);
-		this.#extensionTails.set(sessionId, done);
+		const entry = { branchGeneration, done };
+		this.#extensionTails.set(sessionId, entry);
 		void done.then(() => {
-			if (this.#extensionTails.get(sessionId) === done) this.#extensionTails.delete(sessionId);
+			if (this.#extensionTails.get(sessionId) === entry) this.#extensionTails.delete(sessionId);
 		});
 		return run;
 	}
