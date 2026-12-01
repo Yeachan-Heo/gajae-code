@@ -22550,35 +22550,56 @@ export class AgentSession {
 			this.#commitSessionTransition();
 			this.agent.reset();
 			await this.sessionManager.flush();
-			this.sessionManager.appendContextClearEntry({ sessionId });
-			this.setTodoPhases([]);
-			this.#syncAgentSessionId(sessionId);
-			this.#steeringMessages = [];
-			this.#followUpMessages = [];
-			this.#pendingNextTurnMessages = [];
-			this.#scheduledHiddenNextTurnGeneration = undefined;
+			const leafBeforeClear = this.sessionManager.getLeafId();
+			try {
+				this.sessionManager.appendContextClearEntry({ sessionId });
+				this.setTodoPhases([]);
+				this.#syncAgentSessionId(sessionId);
+				this.#steeringMessages = [];
+				this.#followUpMessages = [];
+				this.#pendingNextTurnMessages = [];
+				this.#scheduledHiddenNextTurnGeneration = undefined;
 
-			this.sessionManager.appendThinkingLevelChange(this.thinkingLevel);
-			if (this.model) {
-				this.sessionManager.appendModelChange(`${this.model.provider}/${this.model.id}`);
+				this.sessionManager.appendThinkingLevelChange(this.thinkingLevel);
+				if (this.model) {
+					this.sessionManager.appendModelChange(`${this.model.provider}/${this.model.id}`);
+				}
+				this.sessionManager.appendServiceTierChange(this.serviceTier ?? null);
+				this.#todoReminderCount = 0;
+				this.#planReferenceSent = false;
+				this.#planReferencePath = "local://PLAN.md";
+			} catch (error) {
+				// The clear took effect once the leaf moved onto its root: SessionManager decides that. An
+				// append refused before writing rolls the leaf back; a near-limit or committed-uncertain one
+				// throws but keeps the root as the leaf, and a later append can fail after the root landed.
+				// Extensions must still learn of those clears, without the dispatch masking this error.
+				if (this.sessionManager.getLeafId() !== leafBeforeClear) {
+					await this.#emitContextCleared(sessionId).catch(emitError =>
+						logger.warn("session_context_clear dispatch failed after a failed clear", {
+							error: safeErrorDescription(emitError),
+						}),
+					);
+				}
+				throw error;
 			}
-			this.sessionManager.appendServiceTierChange(this.serviceTier ?? null);
-			this.#todoReminderCount = 0;
-			this.#planReferenceSent = false;
-			this.#planReferencePath = "local://PLAN.md";
-			// Every clear funnels through here (TUI, SDK and remote control, extensions, tasks, ACP), so
-			// extensions learn of a clear that happened, not of input that looks like one. Emitted like
-			// session_switch: the runner contains handler failures and bounds slow handlers.
-			if (this.#extensionRunner) {
-				await this.#runCommittedSuccessorHook(() =>
-					this.#extensionRunner!.emit({ type: "session_context_clear", sessionId }),
-				);
-			}
+			await this.#emitContextCleared(sessionId);
 			return true;
 		} finally {
 			if (!this.#isDisposed) this.#reconnectToAgent();
 			this.#endSessionTransition();
 		}
+	}
+
+	/**
+	 * Every clear funnels through `clearContext` (TUI, SDK and remote control, extensions, tasks, ACP),
+	 * so extensions learn of a clear that happened, not of input that looks like one. Emitted like
+	 * session_switch: the runner contains handler failures and bounds slow handlers.
+	 */
+	async #emitContextCleared(sessionId: string): Promise<void> {
+		if (!this.#extensionRunner) return;
+		await this.#runCommittedSuccessorHook(() =>
+			this.#extensionRunner!.emit({ type: "session_context_clear", sessionId }),
+		);
 	}
 
 	/**

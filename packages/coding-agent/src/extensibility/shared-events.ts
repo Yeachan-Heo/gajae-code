@@ -54,8 +54,10 @@ export interface SessionSwitchEvent {
 
 /**
  * Fired after the session's context was cleared: `/clear`, an SDK or remote `context.clear`, or an
- * extension's `ctx.clearContext()`. The session id is unchanged; the conversation starts over. Not
- * fired for a clear that was refused or failed, nor for input that only looks like `/clear`.
+ * extension's `ctx.clearContext()`. The session id is unchanged; the conversation starts over. Also
+ * fired when the clear took effect but its persistence then reported an error (the new context root
+ * was kept, or a later append failed), even though the clear call rejects. Not fired for a clear
+ * refused before it took effect, nor for input that only looks like `/clear`.
  */
 export interface SessionContextClearEvent {
 	type: "session_context_clear";

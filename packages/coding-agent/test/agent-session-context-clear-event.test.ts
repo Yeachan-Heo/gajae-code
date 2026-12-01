@@ -6,12 +6,21 @@ import { Settings } from "@gajae-code/coding-agent/config/settings";
 import type { ExtensionRunner } from "@gajae-code/coding-agent/extensibility/extensions/runner";
 import { AgentSession } from "@gajae-code/coding-agent/session/agent-session";
 import { AuthStorage } from "@gajae-code/coding-agent/session/auth-storage";
-import { SessionManager } from "@gajae-code/coding-agent/session/session-manager";
+import {
+	SessionAppendPersistenceError,
+	type SessionEntry,
+	SessionManager,
+	SessionNearLimitAppendError,
+} from "@gajae-code/coding-agent/session/session-manager";
+import { ManagedCommittedMutationError } from "../src/session/internal/managed-session-storage";
+import { SessionHeldError } from "../src/session/session-owner-holder";
 
 describe("AgentSession session_context_clear event", () => {
 	const cleanups: (() => Promise<void> | void)[] = [];
 
 	afterEach(async () => {
+		// Restore the persistence injection before the sessions are disposed.
+		vi.restoreAllMocks();
 		for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
 	});
 
@@ -67,6 +76,86 @@ describe("AgentSession session_context_clear event", () => {
 		release.resolve();
 		await control;
 
+		expect(events.filter(event => event.type === "session_context_clear")).toEqual([]);
+	});
+
+	/** Fail the clear's `nth` persisted append (1 = the clear root) with `failure`; the others persist. */
+	function failNthAppend(session: AgentSession, nth: number, failure: () => Error): void {
+		const persist = session.sessionManager._persist.bind(session.sessionManager);
+		let appends = 0;
+		vi.spyOn(session.sessionManager, "_persist").mockImplementation((entry: SessionEntry) => {
+			if (++appends === nth) throw failure();
+			persist(entry);
+		});
+	}
+
+	async function seedHistory(session: AgentSession): Promise<string | null> {
+		session.sessionManager.appendMessage({ role: "user", content: "earlier question", timestamp: Date.now() });
+		return session.sessionManager.getLeafId();
+	}
+
+	function isContextClearRoot(entry: SessionEntry | undefined): boolean {
+		return entry?.type === "custom" && entry.customType === "context_clear" && entry.parentId === null;
+	}
+
+	it("emits once when a near-limit clear-root append throws but keeps the new root", async () => {
+		const { session, events } = await createSession();
+		await seedHistory(session);
+		failNthAppend(
+			session,
+			1,
+			() => new SessionNearLimitAppendError({ entryBytes: 1, liveBytes: 1, capBytes: 1, entryRetained: true }),
+		);
+
+		await expect(session.clearContext()).rejects.toBeInstanceOf(SessionNearLimitAppendError);
+
+		expect(isContextClearRoot(session.sessionManager.getBranch()[0])).toBe(true);
+		expect(events.filter(event => event.type === "session_context_clear")).toEqual([
+			{ type: "session_context_clear", sessionId: session.sessionId },
+		]);
+	});
+
+	it("emits once when a committed-uncertain clear-root append throws but keeps the new root", async () => {
+		const { session, events } = await createSession();
+		await seedHistory(session);
+		failNthAppend(
+			session,
+			1,
+			() => new ManagedCommittedMutationError("append", new Error("committed_outcome_uncertain")),
+		);
+
+		await expect(session.clearContext()).rejects.toBeInstanceOf(SessionAppendPersistenceError);
+
+		expect(isContextClearRoot(session.sessionManager.getBranch()[0])).toBe(true);
+		expect(events.filter(event => event.type === "session_context_clear")).toEqual([
+			{ type: "session_context_clear", sessionId: session.sessionId },
+		]);
+	});
+
+	it("emits once when an append after the clear root fails", async () => {
+		const { session, events } = await createSession();
+		await seedHistory(session);
+		// The clear root persists; the thinking-level append that follows it fails and is rolled back.
+		failNthAppend(session, 2, () => new Error("disk full"));
+
+		await expect(session.clearContext()).rejects.toBeInstanceOf(SessionAppendPersistenceError);
+
+		expect(isContextClearRoot(session.sessionManager.getLeafEntry())).toBe(true);
+		expect(events.filter(event => event.type === "session_context_clear")).toEqual([
+			{ type: "session_context_clear", sessionId: session.sessionId },
+		]);
+	});
+
+	it("emits nothing when the clear-root append is refused before writing", async () => {
+		const { session, events } = await createSession();
+		const leafBefore = await seedHistory(session);
+		// Another process holds the session: the write gate refuses and the root is rolled back.
+		failNthAppend(session, 1, () => new SessionHeldError(session.sessionId));
+
+		await expect(session.clearContext()).rejects.toBeInstanceOf(SessionHeldError);
+
+		expect(session.sessionManager.getLeafId()).toBe(leafBefore);
+		expect(session.sessionManager.getBranch().some(isContextClearRoot)).toBe(false);
 		expect(events.filter(event => event.type === "session_context_clear")).toEqual([]);
 	});
 });
