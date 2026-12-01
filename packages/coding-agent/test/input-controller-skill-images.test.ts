@@ -15,7 +15,7 @@ import type { Skill } from "@gajae-code/coding-agent/extensibility/skills";
 import { CustomEditor } from "@gajae-code/coding-agent/modes/components/custom-editor";
 import { InputController } from "@gajae-code/coding-agent/modes/controllers/input-controller";
 import type { InteractiveModeContext } from "@gajae-code/coding-agent/modes/types";
-import { SessionManager } from "@gajae-code/coding-agent/session/session-manager";
+import { SessionManager, SessionNearLimitAppendError } from "@gajae-code/coding-agent/session/session-manager";
 import { TempDir } from "@gajae-code/utils";
 import { defaultEditorTheme } from "../../tui/test/test-themes";
 
@@ -1639,6 +1639,76 @@ describe("InputController skill command images", () => {
 
 		expect(stub.prompts).toHaveLength(0);
 		expect(stub.showWarning).toHaveBeenCalledTimes(1);
+	});
+
+	it("hands back pending input when a context clear takes effect although its append reports an error", async () => {
+		const manager = SessionManager.inMemory();
+		manager.appendMessage({ role: "user", content: "earlier question", timestamp: Date.now() });
+		vi.spyOn(manager, "getSessionName").mockReturnValue("named");
+		const release = Promise.withResolvers<void>();
+		const extensionRunner = {
+			hasHandlers: (event: string) => event === "input",
+			getShortcuts: () => [],
+			emitInput: vi.fn(async (text: string) => {
+				if (text === "pending answer") await release.promise;
+				return {};
+			}),
+		};
+		const stub = createContext({ skillCommands, pendingImages: [], streaming: true, extensionRunner });
+		stub.ctx.sessionManager = manager;
+		const controller = new InputController(stub.ctx);
+		const answer = controller.submitText("pending answer", { ownsComposer: false, editor: stub.ctx.editor });
+		// The near-limit recovery keeps the appended entry resident and throws: the clear took effect.
+		vi.spyOn(manager, "_persist").mockImplementation(() => {
+			throw new SessionNearLimitAppendError({ entryBytes: 1, liveBytes: 1, capBytes: 1, entryRetained: true });
+		});
+		expect(() => manager.appendContextClearEntry()).toThrow(SessionNearLimitAppendError);
+		expect(manager.getBranch().map(entry => entry.parentId)).toEqual([null]);
+		release.resolve();
+		await answer;
+
+		expect(stub.prompts).toHaveLength(0);
+		expect(stub.showWarning).toHaveBeenCalledTimes(1);
+	});
+
+	it("hands back pending input when the same session file is reloaded onto another branch tip", async () => {
+		const root = TempDir.createSync("@pi-branch-reload-");
+		const manager = SessionManager.create(root.path(), root.path());
+		try {
+			const firstId = manager.appendMessage({ role: "user", content: "first", timestamp: Date.now() });
+			manager.appendMessage({ role: "user", content: "second", timestamp: Date.now() });
+			await manager.ensureOnDisk();
+			await manager.flush();
+			const sessionFile = manager.getSessionFile();
+			if (!sessionFile) throw new Error("Expected a persisted session file");
+			// Tree navigation moves the leaf in memory; the file's tip stays at "second".
+			manager.branch(firstId);
+			vi.spyOn(manager, "getSessionName").mockReturnValue("named");
+			const release = Promise.withResolvers<void>();
+			const extensionRunner = {
+				hasHandlers: (event: string) => event === "input",
+				getShortcuts: () => [],
+				emitInput: vi.fn(async (text: string) => {
+					if (text === "pending answer") await release.promise;
+					return {};
+				}),
+			};
+			const stub = createContext({ skillCommands, pendingImages: [], streaming: true, extensionRunner });
+			stub.ctx.sessionManager = manager;
+			const controller = new InputController(stub.ctx);
+			const answer = controller.submitText("pending answer", { ownsComposer: false, editor: stub.ctx.editor });
+			// AgentSession.reload() switches to its own file, which rebuilds the leaf from disk.
+			await manager.setSessionFile(sessionFile);
+			expect(manager.getLeafId()).not.toBe(firstId);
+			release.resolve();
+			await answer;
+
+			expect(stub.prompts).toHaveLength(0);
+			expect(stub.showWarning).toHaveBeenCalledTimes(1);
+		} finally {
+			await manager.close();
+			root.removeSync();
+		}
 	});
 
 	it("still sends root-position input once an earlier submission starts the branch there", async () => {

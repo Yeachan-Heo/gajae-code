@@ -8758,7 +8758,7 @@ export class SessionManager {
 		this.#residentTextBlobStore = successor;
 		this.#byId = prepared.index.byId;
 		this.#labelsById = prepared.index.labelsById;
-		this.#leafId = prepared.index.leafId;
+		this.#moveLeaf(prepared.index.leafId);
 		this.#usageStatistics = prepared.index.usageStatistics;
 		this.#bumpAllRevisions();
 		this.#residentBlobRevision++;
@@ -9139,7 +9139,7 @@ export class SessionManager {
 			this.#installRollbackCandidateResidentStore(candidate);
 			this.#byId = candidate.#byId;
 			this.#labelsById = candidate.#labelsById;
-			this.#leafId = candidate.#leafId;
+			this.#moveLeaf(candidate.#leafId);
 			this.#usageStatistics = candidate.#usageStatistics;
 			this.#sidecarRuntime = candidate.#sidecarRuntime;
 			candidate.#sidecarRuntime = undefined;
@@ -9714,7 +9714,7 @@ export class SessionManager {
 			if (!built) return false;
 			runtime.enabled = true;
 			runtime.nextOrdinal = discovery.recordCount;
-			this.#leafId = discovery.leafId;
+			this.#moveLeaf(discovery.leafId);
 			this.#usageStatistics = discovery.usageStatistics;
 			const commitStarted = startFirstOpenPhase();
 			const published = this.#publishCommitMarkerFromCurrentTranscriptSync(discovery.header.id);
@@ -16444,7 +16444,7 @@ export class SessionManager {
 		);
 		this.#commitResidentTextStoreTransition(transition, false);
 		this.#usageStatistics = aggregateUsageStatistics;
-		this.#leafId = leafId;
+		this.#moveLeaf(leafId);
 		runtime.reducer = reducer;
 		const sortedBranchProvider = [...providerState.values()].sort((left, right) => left.order - right.order);
 		runtime.providerStateOrder = sortedBranchProvider.map(item => providerStateEntryKey(item.entry)!);
@@ -20910,8 +20910,10 @@ export class SessionManager {
 			parentId: null,
 			timestamp: new Date().toISOString(),
 		};
-		this.#appendEntry(entry);
+		// Before the append: a near-limit or committed-uncertain append throws but keeps the entry and
+		// the new root, so the clear took effect. A bump for an append that is rolled back only refuses.
 		this.#branchGeneration++;
+		this.#appendEntry(entry);
 		return entry.id;
 	}
 
@@ -21201,12 +21203,24 @@ export class SessionManager {
 
 	/**
 	 * Moves whenever the active branch changes other than by appending a child of the current leaf:
-	 * tree navigation (`branch`, `resetLeaf`, `branchWithSummary`) and a context clear, whoever runs
-	 * it. Appends leave it alone, so work taken on a branch can tell whether that branch is still the
-	 * one it would land on. In memory only; it is not part of the transcript.
+	 * tree navigation (`branch`, `resetLeaf`, `branchWithSummary`), a context clear, whoever runs it,
+	 * and a leaf restored from storage or a snapshot that differs from the current one (session file
+	 * switch or reload, `restoreState`, `restoreRollbackState`). Appends leave it alone, so work taken
+	 * on a branch can tell whether that branch is still the one it would land on. In memory only; it
+	 * is not part of the transcript.
 	 */
 	getBranchGeneration(): number {
 		return this.#branchGeneration;
+	}
+
+	/**
+	 * Every leaf change other than appending a child of the leaf goes through here: navigation and
+	 * whatever restores the leaf from storage or a snapshot (switching to or reloading a session file,
+	 * state restore, rollback). Landing on a different leaf moves the branch generation.
+	 */
+	#moveLeaf(leafId: string | null): void {
+		if (leafId !== this.#leafId) this.#branchGeneration++;
+		this.#leafId = leafId;
 	}
 
 	getLeafEntry(): SessionEntry | undefined {
@@ -22168,14 +22182,12 @@ export class SessionManager {
 		this.#assertRecoveryHydrationWritable();
 		if (this.#activateColdBranch(branchFromId)) {
 			this.#leafRevision++;
-			this.#branchGeneration++;
 			return;
 		}
 		this.#deactivateColdForBranchMutation();
 		if (!this.#resolveEntry(branchFromId)) throw new Error(`Entry ${branchFromId} not found`);
-		this.#leafId = branchFromId;
+		this.#moveLeaf(branchFromId);
 		this.#leafRevision++;
-		this.#branchGeneration++;
 	}
 
 	/**
@@ -22186,9 +22198,8 @@ export class SessionManager {
 	resetLeaf(): void {
 		this.#assertRecoveryHydrationWritable();
 		this.#deactivateColdForBranchMutation();
-		this.#leafId = null;
+		this.#moveLeaf(null);
 		this.#leafRevision++;
-		this.#branchGeneration++;
 	}
 
 	/**
@@ -22202,8 +22213,7 @@ export class SessionManager {
 		if (branchFromId !== null && !this.#byId.has(branchFromId)) {
 			throw new Error(`Entry ${branchFromId} not found`);
 		}
-		this.#leafId = branchFromId;
-		this.#branchGeneration++;
+		this.#moveLeaf(branchFromId);
 		const entry: BranchSummaryEntry = {
 			type: "branch_summary",
 			id: this.#generateEntryId(),
