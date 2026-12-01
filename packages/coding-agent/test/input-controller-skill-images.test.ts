@@ -1469,6 +1469,80 @@ describe("InputController skill command images", () => {
 		expect(stub.showWarning).toHaveBeenCalledTimes(2);
 	});
 
+	it("lets /clear: reach input extensions past a pending call, as the slash parser reads it as /clear", async () => {
+		const release = Promise.withResolvers<void>();
+		const seen: string[] = [];
+		const extensionRunner = {
+			hasHandlers: (event: string) => event === "input",
+			getShortcuts: () => [],
+			emitInput: vi.fn(async (text: string) => {
+				seen.push(text);
+				if (text === "pending answer") await release.promise;
+				return {};
+			}),
+		};
+		const stub = createContext({ skillCommands, pendingImages: [], extensionRunner });
+		const controller = new InputController(stub.ctx);
+		const composer = { ownsComposer: false, editor: stub.ctx.editor };
+		const answer = controller.submitText("pending answer", composer);
+		await controller.submitText("/clear:", composer);
+		expect(seen).toEqual(["pending answer", "/clear:"]);
+		expect(stub.ctx.handleContextClearCommand).toHaveBeenCalledTimes(1);
+		release.resolve();
+		await answer;
+	});
+
+	it("lets /clear past a pending call in shell mode too, where the built-in still runs", async () => {
+		const release = Promise.withResolvers<void>();
+		const seen: string[] = [];
+		const extensionRunner = {
+			hasHandlers: (event: string) => event === "input",
+			getShortcuts: () => [],
+			emitInput: vi.fn(async (text: string) => {
+				seen.push(text);
+				if (text === "pending answer") await release.promise;
+				return {};
+			}),
+		};
+		const stub = createContext({ skillCommands, pendingImages: [], extensionRunner });
+		const controller = new InputController(stub.ctx);
+		const composer = { ownsComposer: false, editor: stub.ctx.editor };
+		const answer = controller.submitText("pending answer", composer);
+		stub.ctx.isBashMode = true;
+		await controller.submitText("/clear", composer);
+		expect(seen).toEqual(["pending answer", "/clear"]);
+		expect(stub.ctx.handleContextClearCommand).toHaveBeenCalledTimes(1);
+		release.resolve();
+		await answer;
+	});
+
+	it("keeps /clear with arguments in submission order, since the built-in rejects it as a prompt", async () => {
+		const release = Promise.withResolvers<void>();
+		const seen: string[] = [];
+		const extensionRunner = {
+			hasHandlers: (event: string) => event === "input",
+			getShortcuts: () => [],
+			emitInput: vi.fn(async (text: string) => {
+				seen.push(text);
+				if (text === "pending answer") await release.promise;
+				return {};
+			}),
+		};
+		const stub = createContext({ skillCommands, pendingImages: [], streaming: true, extensionRunner });
+		const controller = new InputController(stub.ctx);
+		const composer = { ownsComposer: false, editor: stub.ctx.editor };
+		const answer = controller.submitText("pending answer", composer);
+		const withArgs = controller.submitText("/clear extra", composer);
+		await Bun.sleep(0);
+		expect(seen).toEqual(["pending answer"]);
+		release.resolve();
+		await Promise.all([answer, withArgs]);
+
+		expect(seen).toEqual(["pending answer", "/clear extra"]);
+		expect(stub.ctx.handleContextClearCommand).not.toHaveBeenCalled();
+		expect(stub.prompts.map(prompt => prompt.text)).toEqual(["pending answer", "/clear extra"]);
+	});
+
 	it("hands back input taken at the root position of a root-first transcript when /clear runs while it waits", async () => {
 		// A transcript whose first entry is the user message: selecting that entry in the tree moves the
 		// leaf before it, so submissions are taken at a null leaf on an empty branch.

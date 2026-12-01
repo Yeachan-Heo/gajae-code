@@ -23,7 +23,7 @@ import type { AgentSession, AgentSessionEvent, QueuedMessageEditEntry } from "..
 import { SKILL_PROMPT_MESSAGE_TYPE, type SkillPromptDetails } from "../../session/messages";
 import { operatorErrorMessage } from "../../session/operator-error-message";
 import { getUserMessageViewportAnchorIds } from "../../session/session-manager";
-import { executeBuiltinSlashCommand } from "../../slash-commands/builtin-registry";
+import { executeBuiltinSlashCommand, isSessionResetSlashCommand } from "../../slash-commands/builtin-registry";
 import {
 	copyToClipboard,
 	pasteFromClipboard,
@@ -88,12 +88,6 @@ export const BACKGROUND_FOLD_DOUBLE_PRESS_MS = 750;
 
 const DRAFT_CLEAR_DOUBLE_ESCAPE_WINDOW_MS = 800;
 const EMPTY_EDITOR_DOUBLE_ESCAPE_WINDOW_MS = 500;
-/**
- * Commands that end the context earlier submissions were made in. Their input-extension pass is not
- * queued behind those submissions: nothing ahead of them is still deliverable, and an extension may
- * use them to cancel its own pending call (the ooo bridge does), which would otherwise never return.
- */
-const SESSION_ENDING_COMMAND_PATTERN = /^\/(?:clear|drop|exit|new|quit)(?:\s|$)/;
 const ITERM_PET_DRAG_PATH_PATTERN = /^\/var\/folders\/[^/]+\/[^/]+\/T\/iTerm2\.[A-Za-z0-9]+\.gajae-pet\.(?:png|gif)$/;
 
 function isItermPetDragPaste(text: string): boolean {
@@ -1190,6 +1184,8 @@ export class InputController {
 			text,
 			pendingImages,
 			() => this.ctx.sessionManager.getSessionId() === submittedSessionId,
+			// Matches the built-in dispatch below, which runs in shell mode too.
+			isSessionResetSlashCommand(text),
 		);
 		// New Session reuses this AgentSession and does not cancel a pending extension call. A
 		// submission made in the old session must not be delivered into its successor.
@@ -2474,13 +2470,19 @@ export class InputController {
 	 * Only the extension phase is serialized, and only within one session: a call left running by
 	 * New Session must not hold up the successor, while returning to a session id (A to B to A) must
 	 * still wait behind that session's earlier call. Dispatch is not held, so a long turn never blocks it.
+	 *
+	 * `isSessionReset` marks input Enter will dispatch as a session-reset built-in. It is not queued:
+	 * nothing ahead of it is still deliverable once it takes effect, and an extension may use it to
+	 * cancel its own pending call (the ooo bridge does), which would otherwise never return. The same
+	 * text on a path that never dispatches the built-in (`/clear note`, Alt+Enter) queues as usual.
 	 */
 	#applyInputExtensionsInOrder(
 		text: string,
 		pendingImages: InteractiveModeContext["pendingImages"],
 		shouldRun: () => boolean = () => true,
+		isSessionReset = false,
 	): Promise<InputExtensionResult | undefined> {
-		if (SESSION_ENDING_COMMAND_PATTERN.test(text)) return this.#applyInputExtensions(text, pendingImages);
+		if (isSessionReset) return this.#applyInputExtensions(text, pendingImages);
 		const sessionId = this.ctx.sessionManager.getSessionId();
 		const branchGeneration = this.#currentBranchGeneration();
 		const previous = this.#extensionTails.get(sessionId);
