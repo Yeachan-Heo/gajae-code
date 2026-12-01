@@ -1858,7 +1858,8 @@ describe.if(supported)("history transitions on a session another process now hol
 			expect(await fs.readFile(file)).toEqual(before);
 			await stopHolder();
 		}
-	});
+		// Eight held fixtures, each with its own holder process: past the default per-test budget.
+	}, 60_000);
 
 	it("/resume away from a held session opens the other one, claimed and writable", async () => {
 		const { session, manager, place, destination, file, id, turns, before } = await heldAfterRefusedTurn("managed");
