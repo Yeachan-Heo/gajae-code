@@ -8,11 +8,11 @@ import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as path from "node:path";
 import { Agent, type AgentTool } from "@gajae-code/agent-core";
 import { getBundledModel } from "@gajae-code/ai";
-import { createMockModel, type MockHandler } from "@gajae-code/ai/providers/mock";
+import { createMockModel, type MockHandler, type MockResponse } from "@gajae-code/ai/providers/mock";
 import { TempDir } from "@gajae-code/utils";
 import { z } from "zod";
 import { ModelRegistry } from "../src/config/model-registry";
-import { Settings } from "../src/config/settings";
+import { type SettingPath, Settings } from "../src/config/settings";
 import { createSdkRunCapability } from "../src/sdk/host/sdk-run-capability";
 import { AgentSession } from "../src/session/agent-session";
 import { AuthStorage } from "../src/session/auth-storage";
@@ -40,7 +40,12 @@ describe("isSdkRunActive", () => {
 	 * A session whose model answers each call in order (`responses`, or `answers` plain answers),
 	 * recording `isSdkRunActive` at every run start and every turn start.
 	 */
-	function buildSession(answers: number, responses?: MockHandler[], tools: AgentTool[] = []) {
+	function buildSession(
+		answers: number,
+		responses?: MockHandler[],
+		tools: AgentTool[] = [],
+		settingsOverrides: Partial<Record<SettingPath, unknown>> = {},
+	) {
 		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
 		if (!model) throw new Error("Expected bundled Anthropic test model to exist");
 		const mock = createMockModel({
@@ -51,7 +56,7 @@ describe("isSdkRunActive", () => {
 			initialState: { model, systemPrompt: ["Test"], tools, messages: [] },
 			streamFn: mock.stream,
 		});
-		const settings = Settings.isolated({ "compaction.enabled": false });
+		const settings = Settings.isolated({ "compaction.enabled": false, ...settingsOverrides });
 		settings.setModelRole("default", `${model.provider}/${model.id}`);
 		const created = new AgentSession({
 			agent,
@@ -131,5 +136,66 @@ describe("isSdkRunActive", () => {
 		await session.waitForIdle();
 		expect(built.mock.calls).toHaveLength(2);
 		expect(built.atRunStart).toEqual([true, false]);
+	});
+
+	it("stays true through the auto-retry of a remote run that takes an extension follow-up", async () => {
+		// Each model call records whether the run making it reads as remote.
+		const atCall: boolean[] = [];
+		const current = () => session!;
+		const record =
+			(response: MockResponse): MockHandler =>
+			() => {
+				atCall.push(current().isSdkRunActive);
+				return response;
+			};
+		const built = buildSession(
+			0,
+			[
+				record({ throw: "503 service unavailable: overloaded_error retry-after-ms=5" }),
+				record({ content: ["retried answer"] }),
+				record({ content: ["after the follow-up"] }),
+			],
+			[],
+			{ "retry.baseDelayMs": 5, "retry.maxDelayMs": 5_000 },
+		);
+		session = built.session;
+		let queued: Promise<void> | undefined;
+		// While the remote run streams, an extension queues a follow-up: it inherits the run's token.
+		built.agent.subscribe(event => {
+			if (event.type !== "turn_start" || queued) return;
+			queued = current().sendCustomMessage(
+				{ customType: "extension-note", content: "extension follow-up", display: true },
+				{ triggerTurn: true, origin: "external" },
+			);
+		});
+		const retried = Promise.withResolvers<void>();
+		session.subscribe(event => {
+			if (event.type === "auto_retry_end") retried.resolve();
+		});
+		await session.sendUserMessage("remote prompt", { sdkRunCapability: createSdkRunCapability("remote-retry") });
+		await queued;
+		await retried.promise;
+		await session.waitForIdle();
+		// The failed attempt, its retry and the turn that takes the extension follow-up are all the
+		// remote run's: each reads as remote.
+		expect(atCall).toEqual([true, true, true]);
+	});
+
+	it("reads false for a local run after a remote run and a background delivery", async () => {
+		const built = buildSession(3);
+		session = built.session;
+		await session.sendUserMessage("remote prompt", { sdkRunCapability: createSdkRunCapability("remote-then-idle") });
+		await session.waitForIdle();
+		// A background result delivered while idle (an async job's), then the embedding's own prompt.
+		session.yieldQueue.register<string>("background", {
+			build: entries => ({ role: "user", content: entries.join("\n"), timestamp: Date.now() }),
+		});
+		session.yieldQueue.enqueue("background", "background result");
+		await session.waitForIdle();
+		await session.prompt("own prompt");
+		await session.waitForIdle();
+		expect(built.mock.calls).toHaveLength(3);
+		expect(built.atRunStart).toEqual([true, false, false]);
+		expect(session.isSdkRunActive).toBe(false);
 	});
 });
