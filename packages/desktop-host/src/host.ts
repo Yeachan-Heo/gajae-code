@@ -498,6 +498,9 @@ const REMOTE_RELEASE_BUDGET: ReleaseBudget = { stopMs: 3_000, settleMs: 1_000 };
  * shutdown call (an extension's, say) does not release the conversation for it.
  */
 const REMOTE_CLOSE_ACCEPTANCE_MS = 5_000;
+/** How long the broker's answer about owner-routed close is reused, and how long an open waits for it. */
+const OWNER_CLOSE_PROBE_TTL_MS = 60_000;
+const OWNER_CLOSE_PROBE_WAIT_MS = 2_000;
 /** A Release that could not stop the conversation in time releases nothing; the user can try again. */
 const STILL_STOPPING = "The conversation is still stopping. Try Release again.";
 /**
@@ -775,6 +778,8 @@ export class DesktopHost {
 	#releaseSweep?: Timer;
 	readonly #releaseTimings: ReleaseTimings;
 	readonly #remoteControl: boolean;
+	/** The broker's answer about owner-routed close, in flight or reused (`#remoteControlled`). */
+	#ownerCloseProbe?: { answer: Promise<boolean>; at: number; settled: boolean };
 	/** Input requests (`prompt`, `command.run`) still in flight, per conversation. */
 	#inputs = new Map<string, Set<Promise<void>>>();
 	#live = new Map<string, LiveSession>();
@@ -901,6 +906,7 @@ export class DesktopHost {
 		this.#createSession = options.createSession ?? createAgentSession;
 		this.#releaseTimings = { ...RELEASE_TIMINGS, ...options.releaseTimings };
 		this.#remoteControl = options.remoteControl === true;
+		if (this.#remoteControl) void this.#ownerCloseAnswer();
 	}
 	#redact(text: string): string {
 		for (const secret of this.#secrets) text = text.split(secret).join("[redacted]");
@@ -3345,21 +3351,52 @@ export class DesktopHost {
 	/**
 	 * Whether a conversation about to open publishes an SDK endpoint remote clients attach to.
 	 * Only a managed conversation (the broker reuses only those), and only when the broker closes
-	 * one session of an owner like the app through its endpoint: a broker that predates that would
-	 * signal the whole app to close one conversation, so to it the app publishes nothing and a
-	 * remote resume answers that the app holds the conversation. The broker is started on demand,
-	 * as a terminal starts it; one that cannot be reached counts as not supporting it.
+	 * one session of an owner like the app through its endpoint, so a remote close is a Release of
+	 * that conversation. A broker that predates that refuses every close of the app's rows (they
+	 * carry no process identity it could signal), so to it the app publishes nothing and a remote
+	 * resume answers that the app holds the conversation. One that cannot be reached counts as not
+	 * supporting it.
+	 *
+	 * An open waits at most 2 seconds for the answer (a broker that has to be started can take far
+	 * longer): past that the conversation opens without an endpoint (`#ownerCloseAnswer`).
 	 */
 	async #remoteControlled(metadata: SavedSession): Promise<boolean> {
 		if (!this.#remoteControl || metadata.scope !== "managed") return false;
+		const waited = Promise.withResolvers<boolean>();
+		const timer = setTimeout(() => waited.resolve(false), OWNER_CLOSE_PROBE_WAIT_MS);
+		timer.unref?.();
 		try {
-			return await brokerSupportsOwnerSessionClose(this.agentDir);
-		} catch (error) {
-			logger.warn("Desktop remote control is off for a conversation: the SDK broker is unavailable", {
-				error: this.#diagnostic(error),
-			});
-			return false;
+			return await Promise.race([this.#ownerCloseAnswer(), waited.promise]);
+		} finally {
+			clearTimeout(timer);
 		}
+	}
+	/**
+	 * The broker's answer about owner-routed close, asked once and reused for a minute; the Host
+	 * asks first as it starts, so the broker is started on demand (as a terminal starts it) before
+	 * the first conversation opens. A failed answer is asked again at the next open. An answer
+	 * reused after the broker was replaced is still safe: see `#remoteControlled`.
+	 */
+	#ownerCloseAnswer(): Promise<boolean> {
+		const probe = this.#ownerCloseProbe;
+		if (probe && !(probe.settled && Date.now() - probe.at > OWNER_CLOSE_PROBE_TTL_MS)) return probe.answer;
+		const started: { answer: Promise<boolean>; at: number; settled: boolean } = {
+			at: Date.now(),
+			settled: false,
+			answer: brokerSupportsOwnerSessionClose(this.agentDir).catch(error => {
+				logger.warn("Desktop remote control is off: the SDK broker is unavailable", {
+					error: this.#diagnostic(error),
+				});
+				if (this.#ownerCloseProbe === started) this.#ownerCloseProbe = undefined;
+				return false;
+			}),
+		};
+		void started.answer.finally(() => {
+			started.settled = true;
+			started.at = Date.now();
+		});
+		this.#ownerCloseProbe = started;
+		return started.answer;
 	}
 	/**
 	 * A remote client keeps the conversation from being let go of on its own: while one is attached
