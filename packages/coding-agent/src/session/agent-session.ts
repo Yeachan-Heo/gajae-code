@@ -9311,6 +9311,8 @@ export class AgentSession {
 		const attemptScope = (event as AgentEvent & { scope?: AttemptScope }).scope;
 		const terminalSdkOwnership =
 			event.type === "agent_end" ? this.#captureSdkContinuationOwnership(attemptScope) : undefined;
+		// The ended attempt's remote input, with or without an SDK token, for a continuation to keep.
+		const terminalRemoteInput = event.type === "agent_end" && this.#scopeRemoteInput(attemptScope);
 		// A background exchange queued while this session was busy retries on every
 		// event: a live run accepts it as steer as soon as its stream is open, and
 		// an idle session appends it here once the turn is over.
@@ -10153,7 +10155,15 @@ export class AgentSession {
 			const compactionTask = this.#schedulePostPromptTask(
 				async () => {
 					if (this.#isDisposed || this.#sessionAdmissionClosing) return;
-					await this.#checkCompaction(msg, true, undefined, activePromptHandle, undefined, terminalSdkOwnership);
+					await this.#checkCompaction(
+						msg,
+						true,
+						undefined,
+						activePromptHandle,
+						undefined,
+						terminalSdkOwnership,
+						terminalRemoteInput,
+					);
 				},
 				{ resourceRunId: activePromptHandle },
 			);
@@ -10584,6 +10594,11 @@ export class AgentSession {
 		deferredPredecessorAgentEnd?: AgentSessionEvent;
 		/** Internal causal SDK owner captured when this continuation was scheduled. */
 		sdkOwnership?: SdkContinuationOwnership;
+		/**
+		 * The run this continues carries remote input, with or without an SDK token (a run with no
+		 * token has no `sdkOwnership` to carry it).
+		 */
+		remoteInput?: boolean;
 		/** Disable managed fallback retries for this continuation (used for terminal server-initiated turns). */
 		disableManagedFallback?: boolean;
 	}): Promise<void> {
@@ -10796,11 +10811,14 @@ export class AgentSession {
 												// maintenance continuation) continues the run in progress that was. A run of
 												// its own that takes only messages this session produced is not, whatever
 												// token they inherited.
+												const continuesPredecessor = !(
+													options?.continueQueuedOnly || startsQueuedSuccessor
+												);
 												const sdkRunRemote =
 													takesRemoteInput ||
-													(inheritedSdkOwnership?.remote ??
-														(inheritedPredecessorScope !== undefined &&
-															this.#remoteInputScopes.has(inheritedPredecessorScope))) ||
+													inheritedSdkOwnership?.remote === true ||
+													this.#scopeRemoteInput(inheritedPredecessorScope) ||
+													(continuesPredecessor && options?.remoteInput === true) ||
 													(!startsOwn && this.#runInProgressRemote());
 												if (startsOwn) this.#activeSdkRunToken = sdkRunToken;
 												this.#acceptSdkAttemptRun(
@@ -10940,6 +10958,7 @@ export class AgentSession {
 		generation: number,
 		resourceRunId?: string,
 		sdkOwnership?: SdkContinuationOwnership,
+		remoteInput?: boolean,
 	): Promise<boolean> {
 		this.#stripOverflowFailedTurnForRetry();
 		const snapshot = await this.#compactionStateSnapshot();
@@ -10958,6 +10977,7 @@ export class AgentSession {
 				suppressPredecessorAgentEnd: true,
 				resourceRunId,
 				sdkOwnership,
+				remoteInput,
 				onSkip: reason => this.#logCompactionContinuationSkipped("overflow_retry", reason),
 				onError: error => this.#logCompactionContinuationError("overflow_retry", error),
 			});
@@ -10966,7 +10986,15 @@ export class AgentSession {
 
 		const compactionSettings = this.settings.getGroup("compaction");
 		if (compactionSettings.autoContinue !== false) {
-			this.#scheduleAutoContinuePrompt(generation, false, resourceRunId, undefined, undefined, sdkOwnership);
+			this.#scheduleAutoContinuePrompt(
+				generation,
+				false,
+				resourceRunId,
+				undefined,
+				undefined,
+				sdkOwnership,
+				remoteInput,
+			);
 			return true;
 		}
 
@@ -10981,6 +11009,8 @@ export class AgentSession {
 		deferredSelectionFenceGeneration?: number,
 		deferredPredecessorAgentEnd?: AgentSessionEvent,
 		sdkOwnership?: SdkContinuationOwnership,
+		/** The run it continues carries remote input (with or without an SDK token). */
+		remoteInput?: boolean,
 	): void {
 		// Counted like every other continuation scheduler, so the terminal that scheduled this one knows the
 		// turn is not over and publishes no recap before the continuation's own terminal does.
@@ -10994,6 +11024,7 @@ export class AgentSession {
 					deferredSelectionFenceGeneration,
 					deferredPredecessorAgentEnd,
 					sdkOwnership,
+					remoteInput,
 				);
 			return;
 		}
@@ -11002,8 +11033,10 @@ export class AgentSession {
 			deferredPredecessorAgentEnd as (AgentSessionEvent & { scope?: AttemptScope }) | undefined
 		)?.scope;
 		const scheduledSdkOwnership = sdkOwnership ?? this.#captureSdkContinuationOwnership(predecessorScope);
-		// The run's remote input, with or without an SDK token, for the continuation to keep.
-		const scheduledRemoteInput = scheduledSdkOwnership?.remote ?? this.#scopeRemoteInput(predecessorScope);
+		// The run's remote input, with or without an SDK token, for the continuation to keep: as the
+		// caller passed it, or from the predecessor's ownership or attempt scope.
+		const scheduledRemoteInput =
+			remoteInput === true || scheduledSdkOwnership?.remote === true || this.#scopeRemoteInput(predecessorScope);
 		const continuationAuthorized = async (
 			signal: AbortSignal,
 			hasPendingNextTurnMessages = false,
@@ -11073,6 +11106,7 @@ export class AgentSession {
 						selectionFenceGeneration,
 						predecessorAgentEnd,
 						scheduledSdkOwnership,
+						scheduledRemoteInput,
 					);
 				} finally {
 					this.#endSelectionFenceDeferralTracking(selectionFenceGeneration);
@@ -27211,6 +27245,8 @@ export class AgentSession {
 		resourceRunId?: string,
 		ownershipSignal?: AbortSignal,
 		sdkOwnership?: SdkContinuationOwnership,
+		/** The ended run carries remote input; a continuation keeps it, with or without an SDK token. */
+		remoteInput = false,
 	): Promise<boolean> {
 		// Safety stops are terminal and must not trigger context maintenance.
 		if (
@@ -27286,6 +27322,7 @@ export class AgentSession {
 					suppressPredecessorAgentEnd: true,
 					resourceRunId,
 					sdkOwnership,
+					remoteInput,
 				});
 
 				return true;
@@ -27305,10 +27342,11 @@ export class AgentSession {
 					resourceRunId,
 					signal: ownershipSignal,
 					sdkOwnership,
+					remoteInput,
 				});
 				return "continuationScheduled" in status && status.continuationScheduled === true;
 			}
-			return await this.#scheduleOverflowRetryContinuation(generation, resourceRunId, sdkOwnership);
+			return await this.#scheduleOverflowRetryContinuation(generation, resourceRunId, sdkOwnership, remoteInput);
 		}
 		const compactionSettings = this.settings.getGroup("compaction");
 		if (!compactionSettings.enabled || compactionSettings.strategy === "off") return false;
@@ -27363,6 +27401,7 @@ export class AgentSession {
 					resourceRunId,
 					signal: ownershipSignal,
 					sdkOwnership,
+					remoteInput,
 				});
 			}
 		}
@@ -29072,6 +29111,8 @@ export class AgentSession {
 			beforeTerminalOverflowNoop?: () => void;
 			resourceRunId?: string;
 			sdkOwnership?: SdkContinuationOwnership;
+			/** The run being maintained carries remote input; its auto-continuation keeps it. */
+			remoteInput?: boolean;
 		},
 	): Promise<AutoCompactionTerminalStatus> {
 		if (this.#isDisposed || this.#sessionAdmissionClosing) return Promise.resolve({ kind: "skipped" });
@@ -29093,6 +29134,7 @@ export class AgentSession {
 			beforeTerminalOverflowNoop?: () => void;
 			resourceRunId?: string;
 			sdkOwnership?: SdkContinuationOwnership;
+			remoteInput?: boolean;
 		},
 	): Promise<AutoCompactionTerminalStatus> {
 		const compactionSettings = this.settings.getGroup("compaction");
@@ -29249,6 +29291,7 @@ export class AgentSession {
 							undefined,
 							undefined,
 							options?.sdkOwnership,
+							options?.remoteInput,
 						);
 					}
 
@@ -29309,6 +29352,7 @@ export class AgentSession {
 								generation,
 								options?.resourceRunId,
 								options?.sdkOwnership,
+								options?.remoteInput,
 							)
 						: false;
 				await this.#emitSessionEvent({
@@ -29366,6 +29410,7 @@ export class AgentSession {
 						undefined,
 						undefined,
 						options?.sdkOwnership,
+						options?.remoteInput,
 					);
 				}
 				return { kind: "skipped" };
@@ -29678,6 +29723,7 @@ export class AgentSession {
 							generation,
 							options?.resourceRunId,
 							options?.sdkOwnership,
+							options?.remoteInput,
 						)
 					: false;
 
@@ -29719,6 +29765,7 @@ export class AgentSession {
 					undefined,
 					undefined,
 					options?.sdkOwnership,
+					options?.remoteInput,
 				);
 			}
 			return { kind: "compacted" };
@@ -30592,6 +30639,7 @@ export class AgentSession {
 							resourceRunId,
 							ownership.lease.signal,
 							continuationSdkOwnership,
+							outcomeRemoteInput || this.#scopeRemoteInput(ownership.handle.scope),
 						);
 						if (
 							terminalized ||
@@ -32066,6 +32114,8 @@ export class AgentSession {
 				suppressPredecessorAgentEnd: resourceRunId !== undefined,
 				resourceRunId,
 				sdkOwnership: continuationSdkOwnership,
+				// Whether or not a predecessor scope reaches the continuation (it needs a resource run).
+				remoteInput: retryRemoteInput || this.#scopeRemoteInput(ownership?.handle.scope),
 				onError: () => this.#failRetryRecovery("Retry continuation failed to start"),
 				onSkip: () => this.#failRetryRecovery("Retry continuation was superseded"),
 			});
