@@ -20,7 +20,7 @@ import {
 	stopInteractiveActivityIndicator,
 } from "../../modes/types";
 import type { AgentSession, AgentSessionEvent, QueuedMessageEditEntry } from "../../session/agent-session";
-import { isPromptIngressRefusal } from "../../session/internal/prompt-ingress-refusal";
+import { isUnsentTurnRefusal } from "../../session/internal/prompt-ingress-refusal";
 import { SKILL_PROMPT_MESSAGE_TYPE, type SkillPromptDetails } from "../../session/messages";
 import { operatorErrorMessage } from "../../session/operator-error-message";
 import { getUserMessageViewportAnchorIds } from "../../session/session-manager";
@@ -1959,9 +1959,9 @@ export class InputController {
 				this.ctx.ui.requestRender();
 			}
 		} catch (err) {
-			// Refused at prompt ingress before any skill message was sent, so nothing was recorded. Once one
+			// Refused at prompt ingress or by session ownership before any skill message was sent, so nothing was recorded. Once one
 			// went out the draft stays consumed: resending it would run that skill a second time.
-			if (dispatched === 0 && isPromptIngressRefusal(err))
+			if (dispatched === 0 && isUnsentTurnRefusal(err))
 				this.#handBackDraft(draftText ?? text, pendingImages, options);
 			this.ctx.showError(`Failed to load skill: ${operatorErrorMessage(err, String(err))}`);
 		}
@@ -2628,8 +2628,9 @@ export class InputController {
 
 	/**
 	 * Sends a submission whose composer is already cleared. A refusal at prompt ingress (the session
-	 * is in a transition, or its admission is busy) records nothing, so the draft and its attachments
-	 * go back to the composer before the error is reported.
+	 * is in a transition, or its admission is busy) or by session ownership (another process holds
+	 * the session) records nothing, so the draft and its attachments go back to the composer before
+	 * the error is reported.
 	 */
 	async #sendOrHandBack(
 		draft: string,
@@ -2640,7 +2641,7 @@ export class InputController {
 		try {
 			await send();
 		} catch (error) {
-			if (isPromptIngressRefusal(error)) this.#handBackDraft(draft, pendingImages, composer);
+			if (isUnsentTurnRefusal(error)) this.#handBackDraft(draft, pendingImages, composer);
 			throw error;
 		}
 	}
@@ -3024,7 +3025,10 @@ export class InputController {
 						void entry.handler();
 					} else {
 						const command = entry.id.slice("slash:/".length);
-						void this.#dispatchPaletteSlashCommand(command, close);
+						// Nothing awaits the overlay's selection: report a refusal as a typed submission's.
+						void this.#dispatchPaletteSlashCommand(command, close).catch(error =>
+							this.#reportSubmissionError(error),
+						);
 					}
 				},
 				close,
@@ -3090,7 +3094,7 @@ export class InputController {
 				{ dim: false },
 			);
 		} catch (error) {
-			this.ctx.showError(error instanceof Error ? error.message : String(error));
+			this.ctx.showError(operatorErrorMessage(error, String(error)));
 		}
 	}
 
@@ -3143,7 +3147,7 @@ export class InputController {
 			settings.set("hideThinkingBlock", hideThinkingBlock);
 		} catch (error) {
 			if (!settings.canWriteDurableConfig()) {
-				this.ctx.showError(error instanceof Error ? error.message : String(error));
+				this.ctx.showError(operatorErrorMessage(error, String(error)));
 				return;
 			}
 			throw error;

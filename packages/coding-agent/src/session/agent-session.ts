@@ -568,7 +568,7 @@ import {
 	FoldCoordinator,
 	type ForegroundFoldOutcome,
 } from "./fold-coordinator";
-import { reclaimCurrentSession, sessionClaimSetOf } from "./internal/session-claim-set";
+import { reclaimCurrentSession, refuseCurrentSessionWrite, sessionClaimSetOf } from "./internal/session-claim-set";
 import type { MemoryGuardRestoreResult } from "./memory-guard-checkpoint-participant";
 import {
 	type BashExecutionMessage,
@@ -5143,6 +5143,16 @@ export class AgentSession {
 	}
 
 	/**
+	 * Enforce's write gate for the session this one is in, before a compaction, a clear or a branch
+	 * summary spends a model call or resets anything: once another process holds the session (a
+	 * turn-start re-attempt found it) or its claim failed, the transition's own write would be
+	 * refused there.
+	 */
+	#assertSessionClaimAdmitsWrite(): void {
+		refuseCurrentSessionWrite(this.sessionManager);
+	}
+
+	/**
 	 * A peer write detected mid-turn latches the mismatch at the failed append, and
 	 * agent-core turns that listener failure into an aborted run. Report the typed
 	 * refusal at the public boundary instead of a provider-level abort or a silent
@@ -5347,35 +5357,43 @@ export class AgentSession {
 		}
 		// First fallible step, before any side effect: a throw here leaves no transition half begun.
 		const claimTransition = sessionClaimSetOf(this.sessionManager).transition();
-		if (["new-session", "switch-session", "clear-context", "fork", "branch", "navigate-tree"].includes(kind)) {
-			for (const controller of this.#configurationReloadControllers) controller.abort();
+		try {
+			if (["new-session", "switch-session", "clear-context", "fork", "branch", "navigate-tree"].includes(kind)) {
+				for (const controller of this.#configurationReloadControllers) controller.abort();
+			}
+			if (RECAP_INVALIDATING_TRANSITIONS.includes(kind)) {
+				this.#resetSessionRecapTurn();
+				// The transition owns the session from now on, but its marker or switch lands only after
+				// async preparation. A submission captured before it is stale already: without this it
+				// would pass the branch check in that window and then be refused at prompt ingress.
+				this.sessionManager.invalidateBranchGeneration();
+			}
+			// Any history transition invalidates the observed main prefix; a rejected (busy) start does not.
+			this.#btwPrefixLedger.clear();
+			this.#btwPrefixScopes = new WeakMap();
+			this.#sessionTransitionCommitted = false;
+			this.#sessionTransitionKind = kind;
+			this.#sessionClaimTransition = claimTransition;
+			// Refusals after this point (the transition's own abort included) bound its settle.
+			this.#transitionRefusalFloor = this.#deferredRefusalSequence;
+			const completion = Promise.withResolvers<void>();
+			this.#sessionTransitionCompletion = completion.promise;
+			this.#resolveSessionTransitionCompletion = completion.resolve;
+			if (kind !== "mcp-control" && kind !== "compact" && kind !== "auto-compaction") {
+				// Fence already-admitted preflight/stream callbacks before transition awaits.
+				// A cancelled transition keeps its scopes valid, but not its aborted work.
+				this.#btwAbortController.abort(new Error("The /btw session was retired."));
+				this.#btwAbortController = new AbortController();
+			}
+			this.#coordinatorPersistGeneration += 1;
+			this.#wakeFollowUpReservationTransitionWaiters();
+		} catch (error) {
+			// A throw past the claim-set transition must not leave its count open: an open count keeps
+			// refusing the entry id's writes. End what was begun, or drop the bare claim transition.
+			if (this.#sessionClaimTransition === claimTransition) this.#endSessionTransition();
+			else claimTransition[Symbol.dispose]();
+			throw error;
 		}
-		if (RECAP_INVALIDATING_TRANSITIONS.includes(kind)) {
-			this.#resetSessionRecapTurn();
-			// The transition owns the session from now on, but its marker or switch lands only after
-			// async preparation. A submission captured before it is stale already: without this it
-			// would pass the branch check in that window and then be refused at prompt ingress.
-			this.sessionManager.invalidateBranchGeneration();
-		}
-		// Any history transition invalidates the observed main prefix; a rejected (busy) start does not.
-		this.#btwPrefixLedger.clear();
-		this.#btwPrefixScopes = new WeakMap();
-		this.#sessionTransitionCommitted = false;
-		this.#sessionTransitionKind = kind;
-		this.#sessionClaimTransition = claimTransition;
-		// Refusals after this point (the transition's own abort included) bound its settle.
-		this.#transitionRefusalFloor = this.#deferredRefusalSequence;
-		const completion = Promise.withResolvers<void>();
-		this.#sessionTransitionCompletion = completion.promise;
-		this.#resolveSessionTransitionCompletion = completion.resolve;
-		if (kind !== "mcp-control" && kind !== "compact" && kind !== "auto-compaction") {
-			// Fence already-admitted preflight/stream callbacks before transition awaits.
-			// A cancelled transition keeps its scopes valid, but not its aborted work.
-			this.#btwAbortController.abort(new Error("The /btw session was retired."));
-			this.#btwAbortController = new AbortController();
-		}
-		this.#coordinatorPersistGeneration += 1;
-		this.#wakeFollowUpReservationTransitionWaiters();
 	}
 
 	async #settleBtwForSessionTransition(): Promise<void> {
@@ -13700,6 +13718,17 @@ export class AgentSession {
 		return this.agent.state.isStreaming || this.#livePromptsInFlight() > 0;
 	}
 
+	/**
+	 * Whether the run in progress carries a remote client's message, received through this
+	 * session's SDK endpoint: a run started by one (true from its `agent_start`), a run continuing
+	 * one, or a run a remote steer or follow-up joined (true from the moment it is consumed, so from
+	 * the `turn_start` of the turn it opens). A run the embedding started itself, its own queued
+	 * messages and extension-triggered turns are not.
+	 */
+	get isSdkRunActive(): boolean {
+		return this.#activeSdkRunToken !== undefined;
+	}
+
 	/** Native ingress state observed by Broker-owned revision admission. */
 	get isRevisionControlBusy(): boolean {
 		return (
@@ -14027,9 +14056,39 @@ export class AgentSession {
 	}
 
 	#getSelectedDiscoveredBuiltinToolNames(): string[] {
-		return this.#selectRestorableDiscoveredBuiltinToolNames(this.#selectedDiscoveredToolNames).filter(name =>
-			this.getActiveToolNames().includes(name),
-		);
+		return this.#discoveredBuiltinToolNamesFrom(this.#selectedDiscoveredToolNames, this.getActiveToolNames());
+	}
+
+	#discoveredBuiltinToolNamesFrom(selected: Iterable<string>, active: readonly string[]): string[] {
+		return this.#selectRestorableDiscoveredBuiltinToolNames(selected).filter(name => active.includes(name));
+	}
+
+	/**
+	 * The MCP and discovered-tool selections a tool change records, from the selections and active
+	 * tools it leaves, and whether each differs, in order, from the previous one. `undefined` when no
+	 * selection is recorded. The save and the claim check before a change both read this.
+	 */
+	#selectionRecord(
+		previousMCP: string[],
+		previousDiscovered: string[],
+		next: {
+			readonly selectedMCP: Iterable<string>;
+			readonly selectedDiscovered: Iterable<string>;
+			readonly active: readonly string[];
+			readonly persistedMCP?: string[];
+		},
+	): { mcp: string[]; discovered: string[]; mcpChanged: boolean; discoveredChanged: boolean } | undefined {
+		if (!this.#mcpDiscoveryEnabled && this.#resolveEffectiveDiscoveryMode() !== "all") return undefined;
+		const mcp = next.persistedMCP ?? this.#selectedMCPToolNamesFrom(next.selectedMCP, next.active);
+		const discovered = this.#discoveredBuiltinToolNamesFrom(next.selectedDiscovered, next.active);
+		return {
+			mcp,
+			discovered,
+			mcpChanged: !this.#selectedMCPToolNamesMatch(previousMCP, mcp),
+			discoveredChanged:
+				this.#resolveEffectiveDiscoveryMode() === "all" &&
+				!this.#selectedMCPToolNamesMatch(previousDiscovered, discovered),
+		};
 	}
 
 	#persistSelectedMCPToolNamesIfChanged(
@@ -14037,19 +14096,19 @@ export class AgentSession {
 		previousSelectedDiscoveredBuiltinToolNames: string[],
 		nextPersistedMCPToolNames?: string[],
 	): void {
-		if (!this.#mcpDiscoveryEnabled && this.#resolveEffectiveDiscoveryMode() !== "all") return;
-		const nextSelectedMCPToolNames = nextPersistedMCPToolNames ?? this.getSelectedMCPToolNames();
-		const nextSelectedDiscoveredBuiltinToolNames = this.#getSelectedDiscoveredBuiltinToolNames();
-		const mcpSelectionChanged = !this.#selectedMCPToolNamesMatch(
-			previousSelectedMCPToolNames,
-			nextSelectedMCPToolNames,
-		);
-		const discoveredBuiltinSelectionChanged =
-			this.#resolveEffectiveDiscoveryMode() === "all" &&
-			!this.#selectedMCPToolNamesMatch(
-				previousSelectedDiscoveredBuiltinToolNames,
-				nextSelectedDiscoveredBuiltinToolNames,
-			);
+		const record = this.#selectionRecord(previousSelectedMCPToolNames, previousSelectedDiscoveredBuiltinToolNames, {
+			selectedMCP: this.#selectedMCPToolNames,
+			selectedDiscovered: this.#selectedDiscoveredToolNames,
+			active: this.getActiveToolNames(),
+			persistedMCP: nextPersistedMCPToolNames,
+		});
+		if (!record) return;
+		const {
+			mcp: nextSelectedMCPToolNames,
+			discovered: nextSelectedDiscoveredBuiltinToolNames,
+			mcpChanged: mcpSelectionChanged,
+			discoveredChanged: discoveredBuiltinSelectionChanged,
+		} = record;
 		if (!mcpSelectionChanged && !discoveredBuiltinSelectionChanged) return;
 		const mutationCorrelationId =
 			mcpSelectionChanged && discoveredBuiltinSelectionChanged ? crypto.randomUUID() : undefined;
@@ -14414,6 +14473,8 @@ export class AgentSession {
 				transitionCompletion = this.#sessionTransitionCompletion;
 				try {
 					assertCurrent(true);
+					// A server control acts before anything is recorded: refuse it first on a held session.
+					this.#assertSessionClaimAdmitsWrite();
 					const result = await body(signal);
 					assertCurrent(true);
 					return result;
@@ -14532,6 +14593,8 @@ export class AgentSession {
 			() => this.hasSessionMcpControls,
 			this.sessionManager.getSessionId(),
 			async () => {
+				// Inside the transition the gate refuses the session it began in, before the server moves.
+				this.#assertSessionClaimAdmitsWrite();
 				const declared = await port.listDeclaredServers();
 				const server = declared.find(item => item.name === name);
 				const manager = this.#sessionMcpManager();
@@ -14776,6 +14839,7 @@ export class AgentSession {
 		const controls = getExactMcpControls(this);
 		if (!controls) return undefined;
 		return this.#withExactMcpControlAdmission(controls, this.sessionManager.getSessionId(), async () => {
+			this.#assertSessionClaimAdmitsWrite();
 			const manager = this.#ownedMcpManager;
 			const declared = await this.#readExactMcpDeclaredServers(controls.configPath);
 			const known = declared?.has(name) ?? manager?.getAllServerNames().includes(name) ?? false;
@@ -15069,14 +15133,17 @@ export class AgentSession {
 	}
 
 	getSelectedMCPToolNames(): string[] {
+		return this.#selectedMCPToolNamesFrom(this.#selectedMCPToolNames, this.getActiveToolNames());
+	}
+
+	/** The MCP selection that `selected` and the active tools `active` make, as {@link getSelectedMCPToolNames} reads it. */
+	#selectedMCPToolNamesFrom(selected: Iterable<string>, active: readonly string[]): string[] {
 		if (!this.#mcpDiscoveryEnabled) {
-			return this.getActiveToolNames().filter(
+			return active.filter(
 				name => isMCPToolName(name) && this.#toolRegistry.has(name) && !this.#mandatoryMCPToolNames.has(name),
 			);
 		}
-		return this.#filterSelectableMCPToolNames(this.#selectedMCPToolNames).filter(
-			name => !this.#mandatoryMCPToolNames.has(name),
-		);
+		return this.#filterSelectableMCPToolNames(selected).filter(name => !this.#mandatoryMCPToolNames.has(name));
 	}
 
 	// ── Generic tool discovery (covers built-in + MCP + extension) ────────────
@@ -15592,6 +15659,21 @@ export class AgentSession {
 			if (!activeNameSet.has(name) || this.#discoverableMCPTools.has(name) || !this.#toolRegistry.has(name)) {
 				nextSelectedDiscoveredBuiltinToolNames.delete(name);
 			}
+		}
+		// A selection this call would record is refused before the tool set changes, so a refused call
+		// (a session another process holds) leaves the tools as the transcript has them.
+		if (options?.persistMCPSelection !== false) {
+			const record = this.#selectionRecord(
+				previousSelectedMCPToolNames,
+				previousSelectedDiscoveredBuiltinToolNames,
+				{
+					selectedMCP: nextSelectedMCPToolNames,
+					selectedDiscovered: nextSelectedDiscoveredBuiltinToolNames,
+					active: tools.map(tool => tool.name),
+					persistedMCP: options?.persistedMCPToolNames,
+				},
+			);
+			if (record?.mcpChanged || record?.discoveredChanged) this.#assertSessionClaimAdmitsWrite();
 		}
 		const signature = this.#computeAppliedToolSignature(validToolNames, tools);
 		const promptRelevantToolsChanged =
@@ -19125,8 +19207,14 @@ export class AgentSession {
 				{ cause: error },
 			);
 		}
-		if (workflowIntentDiff) {
+		if (!workflowIntentDiff) return;
+		try {
 			this.sessionManager.appendCustomEntry(WORKFLOW_INTENT_DIFF_CUSTOM_TYPE, workflowIntentDiff);
+		} catch (error) {
+			// The message is queued and its acceptance committed, so it will be delivered. A refusal here
+			// (another process now holds the session) must not read as an unsent turn, or the caller
+			// would hand the draft back and it would be sent twice.
+			throw new Error("This message was queued, but its workflow note could not be saved.", { cause: error });
 		}
 	}
 
@@ -22124,6 +22212,8 @@ export class AgentSession {
 		if (options?.drop) {
 			try {
 				this.sessionManager.assertTranscriptUnchanged();
+				// Nor is a session another process holds: deleting it would remove the holder's transcript.
+				this.#assertSessionClaimAdmitsWrite();
 			} catch (error) {
 				return Promise.reject(error);
 			}
@@ -22439,6 +22529,7 @@ export class AgentSession {
 		// resetting anything. A transcript that already refuses writes is refused before the
 		// agent reset, which would otherwise drop the in-memory history and then fail at the flush.
 		this.#assertTranscriptAcceptsTurn();
+		this.#assertSessionClaimAdmitsWrite();
 		const operation = "clear context";
 		const assertSessionCurrent = this.#controlSessionFence(operation);
 		this.#beginSessionTransition("clear-context");
@@ -26167,6 +26258,7 @@ export class AgentSession {
 		// Compaction runs hooks and a summarization model before its append; a transcript
 		// that already refuses writes would spend both and then fail.
 		this.#assertTranscriptAcceptsTurn();
+		this.#assertSessionClaimAdmitsWrite();
 		this.#assertSessionAdmissionOpen();
 		// Automatic context maintenance owns the transition lease while its
 		// post-append hooks run. A manual request must join behind that owner so
@@ -28842,6 +28934,13 @@ export class AgentSession {
 				},
 			);
 			return { kind: "skipped" };
+		}
+		try {
+			this.#assertSessionClaimAdmitsWrite();
+		} catch (error) {
+			const errorMessage = operatorErrorMessage(error);
+			this.emitNotice("warning", `Auto-compaction did not run: ${errorMessage}`, "session-ownership");
+			return { kind: "failed", errorMessage };
 		}
 		const generation = this.#promptGeneration;
 		if (
@@ -34725,6 +34824,8 @@ export class AgentSession {
 		// lease (handoff/compact/new/switch/branch/clear/fork). navigateTree rewrites
 		// live history in place, so a concurrent transition would race the same state.
 		const currentLeafId = this.sessionManager.getLeafId();
+		// A branch summary is written to this session: refused before the summarizer runs, as /compact is.
+		if (options.summarize) this.#assertSessionClaimAdmitsWrite();
 		this.#beginSessionTransition("navigate-tree");
 		try {
 			const oldLeafId = currentLeafId;

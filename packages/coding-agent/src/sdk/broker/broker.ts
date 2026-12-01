@@ -4893,6 +4893,9 @@ export class Broker {
 				// broker answers. An old broker simply omits both.
 				diagnosticGeneration: this.#diagnosticGeneration,
 				diagnosticProtocol: 1,
+				// Owner-routed close (`runtime-close-capability.ts`). A test seam publishes a broker
+				// without it, standing in for one that predates it.
+				...(process.env.GJC_SDK_TEST_BROKER_WITHOUT_OWNER_CLOSE === "1" ? {} : { ownerSessionClose: 1 as const }),
 				host: "127.0.0.1",
 				port,
 				url: `ws://127.0.0.1:${port}`,
@@ -5800,6 +5803,7 @@ export class Broker {
 			const {
 				lifecycleRequestId: _lifecycleRequestId,
 				abortCapability: _abortCapability,
+				closeCapability: _closeCapability,
 				...publicSession
 			} = session;
 			const incarnation = endpointIncarnation(session, session.sessionId);

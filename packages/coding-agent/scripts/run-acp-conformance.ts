@@ -1,8 +1,10 @@
 #!/usr/bin/env bun
 
+import * as fsSync from "node:fs";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import type { AgentDirClosure } from "./acp-conformance-close";
 
 export const ACPX_VERSION = "0.13.0";
 export const ACPX_GIT_HEAD = "47dc1c56b20da3c248a4a1b5c5106f52e65e6594";
@@ -58,8 +60,19 @@ export type ConformanceReport = {
  */
 export const AGENT_HOME_ENV = "GJC_ACP_CONFORMANCE_HOME";
 
-/** `home` is the HOME the upstream runner and the agent command it spawns run under. */
-export type RunnerOptions = { command: string[]; cwd: string; sessionCwd?: string; home: string };
+/**
+ * A directory the run passes to the agent command. The conformance agent records there each agent
+ * directory it makes and leaves it to the run, which closes the session hosts and SDK broker its ACP
+ * child launched (detached, they outlive the agent by up to an hour, each with a stderr drain) and
+ * then removes it.
+ */
+export const AGENT_DIRS_ENV = "GJC_ACP_CONFORMANCE_AGENT_DIRS";
+
+/**
+ * `home` is the HOME the upstream runner and the agent command it spawns run under; `agentDirs` is
+ * the {@link AGENT_DIRS_ENV} directory.
+ */
+export type RunnerOptions = { command: string[]; cwd: string; sessionCwd?: string; home: string; agentDirs: string };
 
 export interface RunAcpConformanceOptions {
 	agentCommand: string;
@@ -72,6 +85,8 @@ export interface RunAcpConformanceOptions {
 	runRunner?: (options: RunnerOptions) => Promise<void>;
 	readReport?: (reportPath: string) => Promise<unknown>;
 	writeReport?: (reportPath: string, report: ConformanceReport) => Promise<void>;
+	/** Close and remove the agent directories recorded in `agentDirs`, run with the agent HOME. */
+	closeAgentDirs?: (agentDirs: string, home: string) => Promise<void>;
 }
 
 function assertProvenance(metadata: AcpxMetadata, checkout: AcpxCheckout): void {
@@ -153,17 +168,23 @@ export async function runAcpConformance(options: RunAcpConformanceOptions): Prom
 	const callerHome = callerHomeSetting ? path.resolve(callerHomeSetting) : undefined;
 	const home =
 		callerHome ?? (await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "gjc-acp-conformance-home-"))));
+	const agentDirs = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-acp-conformance-agents-"));
 	try {
 		await (options.runRunner ?? runRunner)({
 			command,
 			cwd: checkout.root,
 			sessionCwd: options.cwd ?? process.cwd(),
 			home,
+			agentDirs,
 		});
 	} catch (error) {
 		runnerFailure = error;
 	} finally {
-		// Cleanup must never fail the run: lingering session hosts may still be writing logs here.
+		// Cleanup must never fail the run.
+		await (options.closeAgentDirs ?? closeAgentDirs)(agentDirs, home).catch(error => {
+			process.stderr.write(`acp conformance: could not close the agents' sessions: ${String(error)}\n`);
+		});
+		await fs.rm(agentDirs, { recursive: true, force: true }).catch(() => undefined);
 		if (!callerHome)
 			await fs.rm(home, { recursive: true, force: true, maxRetries: 3 }).catch(error => {
 				process.stderr.write(`acp conformance: could not remove the agent HOME ${home}: ${String(error)}\n`);
@@ -263,9 +284,117 @@ async function runRunner(options: RunnerOptions): Promise<void> {
 	await commandOutput(options.command, options.cwd, {
 		HOME: options.home,
 		USERPROFILE: options.home,
+		[AGENT_DIRS_ENV]: options.agentDirs,
 		// The fixture seeds the corpus scratch workspace; the runner only creates it.
 		...(options.sessionCwd ? { GJC_ACP_CONFORMANCE_CWD: options.sessionCwd } : {}),
 	});
+}
+
+const CLOSE_SCRIPT = path.join(import.meta.dir, "acp-conformance-close.ts");
+/** How long a closed agent directory's broker or drains get to exit before SIGTERM. */
+const LEFTOVER_EXIT_MS = 5_000;
+
+function warn(message: string): void {
+	process.stderr.write(`acp conformance: ${message}\n`);
+}
+
+/**
+ * This user's gjc processes that belong to `agentDir`: its SDK broker (`sdk broker-internal
+ * --agent-dir <agentDir>`) and the stderr drain of each of its session hosts (`sdk
+ * stderr-drain-internal --path <agentDir>/sdk/...`). A host's own command line names no directory;
+ * its broker closes it. Any other process, whatever it mentions, is never matched. `agentDirs` are
+ * the spellings of one directory: the broker may get it resolved (macOS `/private/var` for `/var`).
+ */
+export function agentDirProcesses(listing: string, agentDirs: readonly string[], uid: number): number[] {
+	const owned = agentDirs.flatMap(dir => [
+		{ prefix: `sdk broker-internal --agent-dir ${dir}`, whole: true },
+		{ prefix: `sdk stderr-drain-internal --path ${dir}/sdk/`, whole: false },
+	]);
+	const pids: number[] = [];
+	for (const line of listing.split("\n")) {
+		const match = /^\s*(\d+)\s+(\d+)\s+(.*)$/.exec(line);
+		if (!match || Number(match[2]) !== uid || !/\bcli\.ts sdk |\bgjc sdk /.test(match[3])) continue;
+		const args = match[3];
+		// The broker's agent directory must end its argument, not prefix a longer path.
+		const owner = owned.find(({ prefix, whole }) => {
+			const at = args.indexOf(prefix);
+			return at >= 0 && (!whole || [undefined, " "].includes(args[at + prefix.length]));
+		});
+		const pid = Number(match[1]);
+		if (owner && pid !== process.pid) pids.push(pid);
+	}
+	return pids;
+}
+
+/** `agentDir` as written and as resolved: `/var/...` and `/private/var/...` on macOS. */
+function agentDirSpellings(agentDir: string): string[] {
+	const spellings = new Set([agentDir]);
+	try {
+		spellings.add(fsSync.realpathSync(agentDir));
+	} catch {}
+	for (const spelling of [...spellings])
+		if (spelling.startsWith("/private/")) spellings.add(spelling.slice("/private".length));
+	return [...spellings];
+}
+
+function processesNaming(agentDir: string): number[] {
+	const uid = process.getuid?.();
+	// `-ww`: never truncate a long command line, or its agent directory could be cut off.
+	const listing = Bun.spawnSync(["ps", "-A", "-ww", "-o", "pid=,uid=,args="]);
+	if (uid === undefined || !listing.success) return [];
+	return agentDirProcesses(listing.stdout.toString(), agentDirSpellings(agentDir), uid);
+}
+
+/**
+ * Close one agent directory the conformance agent recorded: its session hosts and SDK broker, through
+ * the broker, under the agent HOME. Then its broker or a host's stderr drain still running
+ * ({@link agentDirProcesses}) gets {@link LEFTOVER_EXIT_MS} to exit before SIGTERM, and the directory goes.
+ */
+async function closeAgentDir(agentDir: string, home: string): Promise<void> {
+	try {
+		const closure = JSON.parse(
+			await commandOutput(["bun", CLOSE_SCRIPT, agentDir], undefined, { HOME: home, USERPROFILE: home }),
+		) as AgentDirClosure;
+		for (const host of closure.unclosed) warn(`session ${host.sessionId} did not close: ${host.reason}`);
+		if (closure.brokerError) warn(`the SDK broker of ${agentDir} did not stop: ${closure.brokerError}`);
+	} catch (error) {
+		warn(`could not close the sessions in ${agentDir}: ${String(error)}`);
+	}
+	if (process.platform !== "win32") {
+		const deadline = Date.now() + LEFTOVER_EXIT_MS;
+		let leftovers = processesNaming(agentDir);
+		while (leftovers.length > 0 && Date.now() < deadline) {
+			await Bun.sleep(100);
+			leftovers = processesNaming(agentDir);
+		}
+		for (const pid of leftovers) {
+			try {
+				process.kill(pid, "SIGTERM");
+			} catch {}
+		}
+		if (leftovers.length > 0) warn(`stopped ${leftovers.length} leftover process(es) of ${agentDir}.`);
+	}
+	await fs.rm(agentDir, { recursive: true, force: true });
+}
+
+/** Only directories the conformance agent makes, in this machine's temp directory, are closed. */
+function recordedAgentDir(value: string): string | undefined {
+	const agentDir = value.trim();
+	const fresh =
+		path.dirname(agentDir) === path.resolve(os.tmpdir()) &&
+		path.basename(agentDir).startsWith("gjc-acp-conformance-");
+	return path.isAbsolute(agentDir) && fresh ? agentDir : undefined;
+}
+
+async function closeAgentDirs(agentDirs: string, home: string): Promise<void> {
+	const recorded: string[] = [];
+	for (const name of await fs.readdir(agentDirs)) {
+		const agentDir = recordedAgentDir(await Bun.file(path.join(agentDirs, name)).text());
+		if (agentDir) recorded.push(agentDir);
+		else warn(`ignored an unexpected agent directory record ${name}.`);
+	}
+	for (let start = 0; start < recorded.length; start += 4)
+		await Promise.all(recorded.slice(start, start + 4).map(agentDir => closeAgentDir(agentDir, home)));
 }
 async function readReport(reportPath: string): Promise<unknown> {
 	return await Bun.file(reportPath).json();
