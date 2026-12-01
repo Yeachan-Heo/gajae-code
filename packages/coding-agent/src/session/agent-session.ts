@@ -4335,7 +4335,8 @@ export class AgentSession {
 		// Remote input is the accepted run's whether it holds an SDK token or not (the embedding's own
 		// run a remote steer joined has none): recorded on its scope, from the caller or, for a
 		// continuation, from the attempt it continues.
-		this.#recordScopeRemoteInput(handle.scope, sdkRunRemote ?? this.#scopeRemoteInput(predecessorScope));
+		// (An integration double can accept a run without a handle, as `#acceptRunHandle` allows.)
+		this.#recordScopeRemoteInput(handle?.scope, sdkRunRemote ?? this.#scopeRemoteInput(predecessorScope));
 		if (sdkRunToken !== undefined) {
 			this.#activeSdkRunToken = sdkRunToken;
 			this.#sdkRunTokensByAttemptScope.set(handle.scope, sdkRunToken);
