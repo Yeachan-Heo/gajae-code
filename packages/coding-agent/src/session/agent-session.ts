@@ -22526,8 +22526,9 @@ export class AgentSession {
 	 */
 	async clearContext(): Promise<boolean> {
 		// A context clear appends a parentless root marker; the session fence runs before
-		// resetting anything. A transcript that already refuses writes is refused before the
-		// agent reset, which would otherwise drop the in-memory history and then fail at the flush.
+		// resetting anything. A transcript that already refuses writes is refused up front, and the
+		// live agent is reset only once the root has landed, so no failure before that point leaves
+		// the agent cleared while the transcript and lifecycle listeners still hold the old context.
 		this.#assertTranscriptAcceptsTurn();
 		this.#assertSessionClaimAdmitsWrite();
 		const operation = "clear context";
@@ -22548,11 +22549,19 @@ export class AgentSession {
 			this.#resetActiveSdkRunOwnership();
 			assertSessionCurrent();
 			this.#commitSessionTransition();
-			this.agent.reset();
 			await this.sessionManager.flush();
 			const leafBeforeClear = this.sessionManager.getLeafId();
+			let rootLanded = false;
 			try {
-				this.sessionManager.appendContextClearEntry({ sessionId });
+				try {
+					this.sessionManager.appendContextClearEntry({ sessionId });
+				} finally {
+					// The clear took effect once the leaf moved onto its root: SessionManager decides that. An
+					// append refused before writing rolls the leaf back; a near-limit or committed-uncertain one
+					// throws but keeps the root as the leaf. The live agent follows the same decision.
+					rootLanded = this.sessionManager.getLeafId() !== leafBeforeClear;
+					if (rootLanded) this.agent.reset();
+				}
 				this.setTodoPhases([]);
 				this.#syncAgentSessionId(sessionId);
 				this.#steeringMessages = [];
@@ -22569,11 +22578,9 @@ export class AgentSession {
 				this.#planReferenceSent = false;
 				this.#planReferencePath = "local://PLAN.md";
 			} catch (error) {
-				// The clear took effect once the leaf moved onto its root: SessionManager decides that. An
-				// append refused before writing rolls the leaf back; a near-limit or committed-uncertain one
-				// throws but keeps the root as the leaf, and a later append can fail after the root landed.
-				// Extensions must still learn of those clears, without the dispatch masking this error.
-				if (this.sessionManager.getLeafId() !== leafBeforeClear) {
+				// A clear whose root landed took effect even when it or a later append then failed.
+				// Extensions must still learn of it, without the dispatch masking this error.
+				if (rootLanded) {
 					await this.#emitContextCleared(sessionId).catch(emitError =>
 						logger.warn("session_context_clear dispatch failed after a failed clear", {
 							error: safeErrorDescription(emitError),

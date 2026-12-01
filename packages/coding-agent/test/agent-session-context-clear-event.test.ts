@@ -90,8 +90,14 @@ describe("AgentSession session_context_clear event", () => {
 	}
 
 	async function seedHistory(session: AgentSession): Promise<string | null> {
-		session.sessionManager.appendMessage({ role: "user", content: "earlier question", timestamp: Date.now() });
+		const message = { role: "user" as const, content: "earlier question", timestamp: Date.now() };
+		session.sessionManager.appendMessage(message);
+		session.agent.appendMessage(message);
 		return session.sessionManager.getLeafId();
+	}
+
+	function liveContents(session: AgentSession): unknown[] {
+		return session.agent.state.messages.map(message => ("content" in message ? message.content : undefined));
 	}
 
 	function isContextClearRoot(entry: SessionEntry | undefined): boolean {
@@ -110,6 +116,7 @@ describe("AgentSession session_context_clear event", () => {
 		await expect(session.clearContext()).rejects.toBeInstanceOf(SessionNearLimitAppendError);
 
 		expect(isContextClearRoot(session.sessionManager.getBranch()[0])).toBe(true);
+		expect(liveContents(session)).toEqual([]);
 		expect(events.filter(event => event.type === "session_context_clear")).toEqual([
 			{ type: "session_context_clear", sessionId: session.sessionId },
 		]);
@@ -127,6 +134,7 @@ describe("AgentSession session_context_clear event", () => {
 		await expect(session.clearContext()).rejects.toBeInstanceOf(SessionAppendPersistenceError);
 
 		expect(isContextClearRoot(session.sessionManager.getBranch()[0])).toBe(true);
+		expect(liveContents(session)).toEqual([]);
 		expect(events.filter(event => event.type === "session_context_clear")).toEqual([
 			{ type: "session_context_clear", sessionId: session.sessionId },
 		]);
@@ -141,6 +149,7 @@ describe("AgentSession session_context_clear event", () => {
 		await expect(session.clearContext()).rejects.toBeInstanceOf(SessionAppendPersistenceError);
 
 		expect(isContextClearRoot(session.sessionManager.getLeafEntry())).toBe(true);
+		expect(liveContents(session)).toEqual([]);
 		expect(events.filter(event => event.type === "session_context_clear")).toEqual([
 			{ type: "session_context_clear", sessionId: session.sessionId },
 		]);
@@ -156,6 +165,22 @@ describe("AgentSession session_context_clear event", () => {
 
 		expect(session.sessionManager.getLeafId()).toBe(leafBefore);
 		expect(session.sessionManager.getBranch().some(isContextClearRoot)).toBe(false);
+		// Nothing was cleared, so the live agent keeps its history too.
+		expect(liveContents(session)).toEqual(["earlier question"]);
+		expect(events.filter(event => event.type === "session_context_clear")).toEqual([]);
+	});
+
+	it("keeps the live history and emits nothing when the flush before the clear root fails", async () => {
+		const { session, events } = await createSession();
+		const leafBefore = await seedHistory(session);
+		// A fresh writer's flush or fsync fails after the preflight, before any clear root is appended.
+		vi.spyOn(session.sessionManager, "flush").mockRejectedValueOnce(new Error("fsync failed"));
+
+		await expect(session.clearContext()).rejects.toThrow("fsync failed");
+
+		expect(session.sessionManager.getLeafId()).toBe(leafBefore);
+		expect(session.sessionManager.getBranch().some(isContextClearRoot)).toBe(false);
+		expect(liveContents(session)).toEqual(["earlier question"]);
 		expect(events.filter(event => event.type === "session_context_clear")).toEqual([]);
 	});
 });
