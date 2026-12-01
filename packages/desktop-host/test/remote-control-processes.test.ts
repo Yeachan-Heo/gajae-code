@@ -197,6 +197,8 @@ type AppHost = {
 	snapshot(): Promise<Array<{ id: string; connection?: { state?: string }; userTexts: string[] }>>;
 	/** Ends a turn the Host's model holds (a prompt that says `[hold]`). */
 	release(): void;
+	/** The app's own prompt in a conversation, as typed in the window (not awaited). */
+	prompt(conversation: string, text: string): void;
 	kill(): Promise<void>;
 };
 
@@ -252,6 +254,10 @@ async function startAppHost(
 		},
 		release: () => {
 			child.stdin.write("release\n");
+			child.stdin.flush();
+		},
+		prompt: (conversation, text) => {
+			child.stdin.write(`prompt ${conversation} ${text}\n`);
 			child.stdin.flush();
 		},
 		kill: async () => {
@@ -600,6 +606,33 @@ test.if(supported)(
 		expect(heldBy(await owners(f))[c!.sessionId]).toBe(`app:${app.pid}`);
 		await waitFor(async () => heldBy(await owners(f))[c!.sessionId] === undefined, "the app to let go of C");
 		expect(Date.now() - ended).toBeGreaterThanOrEqual(RELEASE.backgroundIdleMs - 1_000);
+	},
+	180_000,
+);
+
+test.if(supported)(
+	"the app's own turns, including a queued one, do not count as remote use",
+	async () => {
+		const f = await startFixture(2);
+		const [c, d] = f.conversations;
+		const marker = path.join(f.root, "held");
+		const app = await startAppHost(f, [c!.id, d!.id], RELEASE, marker);
+		// The app runs a turn in C (switched away from), and queues another behind it.
+		app.prompt(c!.id, "[hold] own turn");
+		await waitFor(() => Bun.file(marker).exists(), "the app's turn to run");
+		app.prompt(c!.id, "queued own turn");
+		// Let the Host admit the second prompt behind the held turn before ending that turn.
+		await Bun.sleep(500);
+		app.release();
+		await waitFor(
+			async () =>
+				((await app.snapshot()).find(session => session.id === c!.id)?.userTexts ?? []).includes("queued own turn"),
+			"the queued turn to run",
+		);
+		const ended = Date.now();
+		// Let go of after the grace, not held for the remote window.
+		await waitFor(async () => heldBy(await owners(f))[c!.sessionId] === undefined, "the app to let go of C");
+		expect(Date.now() - ended).toBeLessThan(RELEASE.backgroundIdleMs - 1_000);
 	},
 	180_000,
 );

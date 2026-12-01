@@ -11,7 +11,8 @@
  * `PEER_RELEASE_TIMINGS` (JSON) shortens when it lets go of conversations on its own.
  *
  * On stdin, the line `snapshot` prints `{"status":"snapshot","sessions":[…]}`: each conversation's
- * id, connection and user turns, as the app shows them, and `release` ends a held turn. Models are
+ * id, connection and user turns, as the app shows them, `release` ends a held turn, and
+ * `prompt <conversation> <text>` sends the app's own prompt. Models are
  * not refreshed; the model is a local mock that answers every turn with `answer`, holding a turn
  * whose prompt says `[hold]` when `PEER_HOLD_MARKER` names a file to write once it holds.
  */
@@ -115,6 +116,13 @@ for await (const chunk of process.stdin) {
 		const line = buffered.slice(0, newline).trim();
 		buffered = buffered.slice(newline + 1);
 		if (line === "release") releaseHeld?.();
+		// `prompt <conversation> <text>`: the app's own prompt, as typed in the window. It answers
+		// with nothing printed, so `snapshot` replies stay in order.
+		if (line.startsWith("prompt ")) {
+			const [, conversation, ...words] = line.split(" ");
+			void call("prompt", { sessionId: conversation, text: words.join(" ") });
+			continue;
+		}
 		if (line !== "snapshot") continue;
 		report({
 			status: "snapshot",

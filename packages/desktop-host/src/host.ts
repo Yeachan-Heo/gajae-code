@@ -622,8 +622,10 @@ interface LiveSession extends SessionCandidate {
 	 * An idle-fenced one (`ifIdle`) still stops nothing then.
 	 */
 	remoteClosing?: { ifIdle: boolean };
-	/** When a turn the app did not start (a remote client's, through the endpoint) last ran. */
+	/** When a turn a remote client started (through the endpoint) last ran. */
 	remoteActivityAt?: number;
+	/** Whether the turn that started last was a remote client's. */
+	remoteTurn?: boolean;
 	extensionRunner?: AgentSession["extensionRunner"];
 	extensionUI?: ExtensionUIContext;
 	timer?: Timer;
@@ -1910,8 +1912,10 @@ export class DesktopHost {
 		this.#attachOperatorController(live);
 		this.#attachBtwController(live);
 		live.unsubscribe = live.sdk.subscribe(event => {
-			// A turn the app did not start (a remote client's, through the endpoint): see #remotelyInUse.
-			if ((event.type === "agent_start" || event.type === "agent_end") && !live.busy)
+			// A turn a remote client started through the endpoint (see #remotelyInUse); the app's own
+			// prompts, its queued messages and extension-triggered turns are not.
+			if (event.type === "agent_start") live.remoteTurn = live.sdk.isSdkRunActive;
+			if ((event.type === "agent_start" || event.type === "agent_end") && live.remoteTurn)
 				live.remoteActivityAt = Date.now();
 			if (event.type === "agent_end") this.#endedTurns.add(live.metadata.id);
 			if (event.type === "message_update") live.streamingMessage = event.message;
