@@ -43,6 +43,7 @@ import { PROGRESS_COMMAND_ACP_DESCRIPTION } from "../progress/render-progress";
 import type { NotificationProvider } from "../sdk/bus/config";
 import type { AgentSession, ExactMcpStatusSnapshot, SessionMcpControlAction } from "../session/agent-session";
 import { computeCacheMissCostSummary, formatCacheMissSummaryLines } from "../session/cache-economics";
+import { findOperatorMessage } from "../session/operator-error-message";
 import { formatProviderSessionImportSummary, runSessionImportCommand } from "../session-import";
 import {
 	formatModelOnboardingGuidance,
@@ -445,11 +446,20 @@ async function handleSessionMcpTui(
 				break;
 		}
 	} catch (error) {
-		if ((error as { code?: string } | undefined)?.code === "busy")
-			runtime.ctx.showWarning(`MCP ${subcommand} is unavailable while this session is busy.`);
-		else runtime.ctx.showError(`MCP ${subcommand} failed.`);
+		reportMcpControlFailure(runtime, subcommand, error);
 	}
 	return commandConsumed();
+}
+
+/**
+ * A /mcp control that threw: a busy session warns; a refusal with operator text (another process
+ * holds the session) shows that text; any other failure keeps the generic message, since its own
+ * message may carry backend detail.
+ */
+function reportMcpControlFailure(runtime: BuiltinSlashCommandRuntime, subcommand: string, error: unknown): void {
+	if ((error as { code?: string } | undefined)?.code === "busy")
+		runtime.ctx.showWarning(`MCP ${subcommand} is unavailable while this session is busy.`);
+	else runtime.ctx.showError(findOperatorMessage(error) ?? `MCP ${subcommand} failed.`);
 }
 
 /** One status row. Arrays keep the historical comma join; controls never reach the terminal. */
@@ -1924,11 +1934,7 @@ const BUILTIN_SLASH_COMMAND_REGISTRY: ReadonlyArray<SlashCommandSpec> = [
 				try {
 					result = await runtime.ctx.session.controlExactMcpServer(subcommand, name);
 				} catch (error) {
-					if ((error as { code?: string } | undefined)?.code === "busy") {
-						runtime.ctx.showWarning(`MCP ${subcommand} is unavailable while this session is busy.`);
-						return commandConsumed();
-					}
-					runtime.ctx.showError(`MCP ${subcommand} failed.`);
+					reportMcpControlFailure(runtime, subcommand, error);
 					return commandConsumed();
 				}
 				if (!result) {
