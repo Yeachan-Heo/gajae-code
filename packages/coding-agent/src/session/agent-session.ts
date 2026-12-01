@@ -17952,17 +17952,11 @@ export class AgentSession {
 				await awaitPromptInvocationPreflight(this.#selectionFenceTail, admissionSignal);
 			}
 			if (this.#eagerDelegationDirty) throw new Error("Session delegation is not ready");
-			await this.#queueSteer(expandedText, options?.images, {
+			const queued = await this.#queueSteer(expandedText, options?.images, {
 				claimsGenuineUserIntent,
 				forceOneAtATime: options.steerQueuePolicy === "sequential",
 			});
-			if (workflowIntentDiff) {
-				this.sessionManager.appendCustomEntry(WORKFLOW_INTENT_DIFF_CUSTOM_TYPE, workflowIntentDiff);
-			}
-			this.#assertExternalSessionIngress();
-			if (options?.onPreflightAcceptCommit) await options.onPreflightAcceptCommit();
-			else options?.onPreflightAccepted?.();
-			this.#assertExternalSessionIngress();
+			await this.#finishQueuedPromptAcceptance(queued, workflowIntentDiff, options);
 			return;
 		}
 
@@ -17986,24 +17980,17 @@ export class AgentSession {
 			if (!options?.streamingBehavior) {
 				throw new AgentBusyError();
 			}
-			if (options.streamingBehavior === "followUp") {
-				await this.#queueFollowUpTextAfterReservation(expandedText, options?.images, {
-					forceOneAtATime: options.followUpQueuePolicy === "sequential",
-					claimsGenuineUserIntent,
-				});
-			} else {
-				await this.#queueSteer(expandedText, options?.images, {
-					claimsGenuineUserIntent,
-					forceOneAtATime: options.steerQueuePolicy === "sequential",
-				});
-			}
-			if (workflowIntentDiff) {
-				this.sessionManager.appendCustomEntry(WORKFLOW_INTENT_DIFF_CUSTOM_TYPE, workflowIntentDiff);
-			}
-			this.#assertExternalSessionIngress();
-			if (options?.onPreflightAcceptCommit) await options.onPreflightAcceptCommit();
-			else options?.onPreflightAccepted?.();
-			this.#assertExternalSessionIngress();
+			const queued =
+				options.streamingBehavior === "followUp"
+					? await this.#queueFollowUpTextAfterReservation(expandedText, options?.images, {
+							forceOneAtATime: options.followUpQueuePolicy === "sequential",
+							claimsGenuineUserIntent,
+						})
+					: await this.#queueSteer(expandedText, options?.images, {
+							claimsGenuineUserIntent,
+							forceOneAtATime: options.steerQueuePolicy === "sequential",
+						});
+			await this.#finishQueuedPromptAcceptance(queued, workflowIntentDiff, options);
 			return;
 		}
 
@@ -18021,24 +18008,17 @@ export class AgentSession {
 					!this.#abortUnwind
 				) {
 					admission.release();
-					if (options.streamingBehavior === "followUp") {
-						await this.#queueFollowUpTextAfterReservation(expandedText, options?.images, {
-							forceOneAtATime: options.followUpQueuePolicy === "sequential",
-							claimsGenuineUserIntent,
-						});
-					} else {
-						await this.#queueSteer(expandedText, options?.images, {
-							claimsGenuineUserIntent,
-							forceOneAtATime: options.steerQueuePolicy === "sequential",
-						});
-					}
-					if (workflowIntentDiff) {
-						this.sessionManager.appendCustomEntry(WORKFLOW_INTENT_DIFF_CUSTOM_TYPE, workflowIntentDiff);
-					}
-					this.#assertExternalSessionIngress();
-					if (options?.onPreflightAcceptCommit) await options.onPreflightAcceptCommit();
-					else options?.onPreflightAccepted?.();
-					this.#assertExternalSessionIngress();
+					const queued =
+						options.streamingBehavior === "followUp"
+							? await this.#queueFollowUpTextAfterReservation(expandedText, options?.images, {
+									forceOneAtATime: options.followUpQueuePolicy === "sequential",
+									claimsGenuineUserIntent,
+								})
+							: await this.#queueSteer(expandedText, options?.images, {
+									claimsGenuineUserIntent,
+									forceOneAtATime: options.steerQueuePolicy === "sequential",
+								});
+					await this.#finishQueuedPromptAcceptance(queued, workflowIntentDiff, options);
 					return;
 				}
 				this.#throwIfPromptPreflightCancelled(admissionGeneration, admissionSignal);
@@ -19120,6 +19100,36 @@ export class AgentSession {
 	/**
 	 * Internal: Queue a steering message (already expanded, no extension command check).
 	 */
+	/**
+	 * Accepts a prompt queued against a live turn. A transition admitted while the enqueue awaited
+	 * (compaction, MCP control or a history transition) is refused here, after the message is already
+	 * queued, so the entry is cancelled first: a busy refusal then still means nothing was recorded.
+	 * An entry that is no longer queued (a run took it, or the transition already discarded it) cannot
+	 * be withdrawn. The refusal is then rethrown as an ordinary failure, so no caller hands the message
+	 * back and risks sending it twice. The workflow intent entry is written only once acceptance holds.
+	 */
+	async #finishQueuedPromptAcceptance(
+		queued: QueuedFollowUpOwner,
+		workflowIntentDiff: WorkflowIntentDiff | null | undefined,
+		options: Pick<PromptOptions, "onPreflightAccepted" | "onPreflightAcceptCommit"> | undefined,
+	): Promise<void> {
+		try {
+			this.#assertExternalSessionIngress();
+			if (options?.onPreflightAcceptCommit) await options.onPreflightAcceptCommit();
+			else options?.onPreflightAccepted?.();
+			this.#assertExternalSessionIngress();
+		} catch (error) {
+			if (queued.cancel()) throw error;
+			throw new Error(
+				"The session changed after this message was queued. Check the conversation before sending it again.",
+				{ cause: error },
+			);
+		}
+		if (workflowIntentDiff) {
+			this.sessionManager.appendCustomEntry(WORKFLOW_INTENT_DIFF_CUSTOM_TYPE, workflowIntentDiff);
+		}
+	}
+
 	async #queueSteer(
 		text: string,
 		images?: ImageContent[],

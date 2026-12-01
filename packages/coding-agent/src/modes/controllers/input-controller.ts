@@ -20,6 +20,7 @@ import {
 	stopInteractiveActivityIndicator,
 } from "../../modes/types";
 import type { AgentSession, AgentSessionEvent, QueuedMessageEditEntry } from "../../session/agent-session";
+import { isPromptIngressRefusal } from "../../session/internal/prompt-ingress-refusal";
 import { SKILL_PROMPT_MESSAGE_TYPE, type SkillPromptDetails } from "../../session/messages";
 import { operatorErrorMessage } from "../../session/operator-error-message";
 import { getUserMessageViewportAnchorIds } from "../../session/session-manager";
@@ -1358,9 +1359,11 @@ export class InputController {
 				streamingBehavior === "followUp"
 					? { streamingBehavior, images, followUpQueuePolicy: "sequential" as const }
 					: { streamingBehavior, images, steerQueuePolicy: "sequential" as const };
-			await this.ctx.withLocalSubmission(text, () => this.ctx.session.prompt(text, promptOptions), {
-				imageCount: images?.length ?? 0,
-			});
+			await this.#sendOrHandBack(draftText, pendingImages, composer, () =>
+				this.ctx.withLocalSubmission(text, () => this.ctx.session.prompt(text, promptOptions), {
+					imageCount: images?.length ?? 0,
+				}),
+			);
 			this.ctx.updatePendingMessagesDisplay();
 			this.ctx.ui.requestRender();
 			return;
@@ -1876,6 +1879,7 @@ export class InputController {
 			ownsComposer && (options !== undefined || this.#composerStillHolds(draftText ?? text, pendingImages));
 		if (ownsComposer) this.ctx.editor.addToHistory(text);
 		if (clearsComposer) this.ctx.editor.setText("");
+		let dispatched = 0;
 		try {
 			for (let index = 0; index < invocations.length; index += 1) {
 				const invocation = invocations[index];
@@ -1932,6 +1936,7 @@ export class InputController {
 						details,
 						attribution: "user",
 					});
+					dispatched += 1;
 					continue;
 				}
 				await this.ctx.session.promptCustomMessage(
@@ -1946,6 +1951,7 @@ export class InputController {
 						? { streamingBehavior, followUpQueuePolicy: "sequential" }
 						: { streamingBehavior, steerQueuePolicy: "sequential" },
 				);
+				dispatched += 1;
 			}
 			if (clearsComposer && this.ctx.pendingImages === pendingImages) this.ctx.pendingImages = [];
 			if (this.ctx.session.isStreaming) {
@@ -1953,6 +1959,10 @@ export class InputController {
 				this.ctx.ui.requestRender();
 			}
 		} catch (err) {
+			// Refused at prompt ingress before any skill message was sent, so nothing was recorded. Once one
+			// went out the draft stays consumed: resending it would run that skill a second time.
+			if (dispatched === 0 && isPromptIngressRefusal(err))
+				this.#handBackDraft(draftText ?? text, pendingImages, options);
 			this.ctx.showError(`Failed to load skill: ${operatorErrorMessage(err, String(err))}`);
 		}
 		return true;
@@ -2078,13 +2088,15 @@ export class InputController {
 			}
 			this.ctx.editor.addToHistory(text);
 			this.#clearFollowUpComposer(draft, pendingImages);
-			await this.ctx.withLocalSubmission(
-				text,
-				() =>
-					this.ctx.session.followUp(text, images, {
-						followUpQueuePolicy: "sequential",
-					}),
-				{ imageCount: images?.length ?? 0 },
+			await this.#sendOrHandBack(draft, pendingImages, undefined, () =>
+				this.ctx.withLocalSubmission(
+					text,
+					() =>
+						this.ctx.session.followUp(text, images, {
+							followUpQueuePolicy: "sequential",
+						}),
+					{ imageCount: images?.length ?? 0 },
+				),
 			);
 			this.maybeGenerateSessionTitle(text);
 			this.ctx.updatePendingMessagesDisplay();
@@ -2112,15 +2124,17 @@ export class InputController {
 		if (this.ctx.session.isStreaming) {
 			this.ctx.editor.addToHistory(text);
 			this.#clearFollowUpComposer(draft, pendingImages);
-			await this.ctx.withLocalSubmission(
-				text,
-				() =>
-					this.ctx.session.prompt(text, {
-						streamingBehavior: "followUp",
-						images,
-						followUpQueuePolicy: "sequential",
-					}),
-				{ imageCount: images?.length ?? 0 },
+			await this.#sendOrHandBack(draft, pendingImages, undefined, () =>
+				this.ctx.withLocalSubmission(
+					text,
+					() =>
+						this.ctx.session.prompt(text, {
+							streamingBehavior: "followUp",
+							images,
+							followUpQueuePolicy: "sequential",
+						}),
+					{ imageCount: images?.length ?? 0 },
+				),
 			);
 			this.ctx.updatePendingMessagesDisplay();
 			this.ctx.ui.requestRender();
@@ -2130,10 +2144,12 @@ export class InputController {
 		// Not streaming — just submit normally
 		this.ctx.editor.addToHistory(text);
 		this.#clearFollowUpComposer(draft, pendingImages);
-		await this.ctx.withLocalSubmission(
-			text,
-			() => (images ? this.ctx.session.prompt(text, { images }) : this.ctx.session.prompt(text)),
-			{ imageCount: images?.length ?? 0 },
+		await this.#sendOrHandBack(draft, pendingImages, undefined, () =>
+			this.ctx.withLocalSubmission(
+				text,
+				() => (images ? this.ctx.session.prompt(text, { images }) : this.ctx.session.prompt(text)),
+				{ imageCount: images?.length ?? 0 },
+			),
 		);
 	}
 
@@ -2582,15 +2598,44 @@ export class InputController {
 		pendingImages: InteractiveModeContext["pendingImages"],
 		composer?: ComposerSubmissionOptions,
 	): void {
-		// The submission cleared the composer before it prepared, and emptying the editor also
-		// dropped its attachments. Give back both, but only into a composer nothing newer has used.
+		this.#handBackDraft(text, pendingImages, composer);
+		this.ctx.showWarning("The conversation branch changed while the message was being prepared. Send it again.");
+	}
+
+	/**
+	 * The submission cleared the composer before it was sent, and emptying the editor also dropped
+	 * its attachments. Give back both, but only into a composer nothing newer has used.
+	 */
+	#handBackDraft(
+		text: string,
+		pendingImages: InteractiveModeContext["pendingImages"],
+		composer?: ComposerSubmissionOptions,
+	): void {
 		const available = !composer || this.#canModifyComposer(composer);
 		const imagesFree = this.ctx.pendingImages.length === 0 || this.ctx.pendingImages === pendingImages;
 		if (available && imagesFree && this.ctx.editor.getText().trim().length === 0) {
 			if (pendingImages.length > 0) this.ctx.pendingImages = pendingImages;
 			this.ctx.editor.setText(text);
 		}
-		this.ctx.showWarning("The conversation branch changed while the message was being prepared. Send it again.");
+	}
+
+	/**
+	 * Sends a submission whose composer is already cleared. A refusal at prompt ingress (the session
+	 * is in a transition, or its admission is busy) records nothing, so the draft and its attachments
+	 * go back to the composer before the error is reported.
+	 */
+	async #sendOrHandBack(
+		draft: string,
+		pendingImages: InteractiveModeContext["pendingImages"],
+		composer: ComposerSubmissionOptions | undefined,
+		send: () => Promise<unknown>,
+	): Promise<void> {
+		try {
+			await send();
+		} catch (error) {
+			if (isPromptIngressRefusal(error)) this.#handBackDraft(draft, pendingImages, composer);
+			throw error;
+		}
 	}
 
 	/**

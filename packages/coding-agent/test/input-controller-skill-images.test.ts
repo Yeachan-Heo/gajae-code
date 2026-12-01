@@ -9,7 +9,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { Agent } from "@gajae-code/agent-core";
+import { Agent, AgentBusyError } from "@gajae-code/agent-core";
 import { getBundledModel } from "@gajae-code/ai";
 import { ModelRegistry } from "@gajae-code/coding-agent/config/model-registry";
 import { Settings } from "@gajae-code/coding-agent/config/settings";
@@ -1769,6 +1769,43 @@ describe("InputController skill command images", () => {
 			await session.dispose();
 			authStorage.close();
 		}
+	});
+
+	it("hands the draft and its images back when prompt ingress refuses a sent submission", async () => {
+		const stub = createContext({ skillCommands, pendingImages: [IMAGE], streaming: true, realEditor: true });
+		const busy = Object.assign(new AgentBusyError("Cannot start a turn while clear-context is in progress."), {
+			code: "busy",
+		});
+		vi.spyOn(stub.ctx.session, "prompt").mockRejectedValue(busy);
+		const controller = new InputController(stub.ctx);
+		await expect(
+			controller.submitText("look at [image 1]", { ownsComposer: true, editor: stub.ctx.editor }),
+		).rejects.toBe(busy);
+
+		expect(stub.ctx.editor.getText()).toBe("look at [image 1]");
+		expect(stub.ctx.pendingImages).toEqual([IMAGE]);
+	});
+
+	it("does not hand back a multi-skill draft once its first skill was sent", async () => {
+		const stub = createContext({ skillCommands, pendingImages: [], streaming: true, realEditor: true });
+		const busy = Object.assign(new AgentBusyError("Cannot submit work while auto-compaction is in progress."), {
+			code: "busy",
+		});
+		let sent = 0;
+		vi.spyOn(stub.ctx.session, "promptCustomMessage").mockImplementation(async () => {
+			sent += 1;
+			if (sent === 2) throw busy;
+		});
+		const controller = new InputController(stub.ctx);
+		await controller.submitText("/skill:test-skill alpha /skill:test-skill beta", {
+			ownsComposer: true,
+			editor: stub.ctx.editor,
+		});
+
+		// The first skill already went out as a turn; handing the draft back would run it twice.
+		expect(sent).toBe(2);
+		expect(stub.ctx.editor.getText()).toBe("");
+		expect(stub.ctx.showError).toHaveBeenCalledTimes(1);
 	});
 
 	it("still sends root-position input once an earlier submission starts the branch there", async () => {
