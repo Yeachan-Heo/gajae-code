@@ -244,8 +244,11 @@ export function createOuroborosOooBridge(options: OuroborosOooBridgeOptions = {}
 			}
 			return output ? { handled: true, text: output } : { handled: true };
 		} catch (error) {
+			// A lifecycle reset or the runner's timeout cancelled this call on purpose: that is not an MCP
+			// failure to report. Read it before resetting, which aborts this operation's signal itself.
+			const cancelled = operationSignal.aborted || generation !== lifecycleGeneration;
 			await resetInterview();
-			if (!ctx.signal?.aborted) {
+			if (!cancelled) {
 				const message = error instanceof Error ? error.message : String(error);
 				ctx.ui?.notify(message, "error");
 			}

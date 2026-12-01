@@ -472,6 +472,42 @@ describe("ooo bridge extension contract", () => {
 		expect(invoke).toHaveBeenCalledTimes(2);
 	});
 
+	it("stays silent when a reset cancels its own pending interview call", async () => {
+		const connection = { name: "silent-reset" } as MCPServerConnection;
+		const invoke = vi
+			.fn<typeof runtimeMcpModule.callTool>()
+			.mockResolvedValueOnce({
+				content: [{ type: "text", text: "Session interview_silent_reset\n\nFirst question?" }],
+				_meta: { session_id: "interview_silent_reset", phase: "start" },
+			})
+			// The pending answer rejects when the reset aborts the bridge's operation signal, as a real
+			// MCP request does.
+			.mockImplementationOnce((_connection, _tool, _args, options?: MCPRequestOptions) => {
+				const { promise, reject } = Promise.withResolvers<MCPToolCallResult>();
+				options?.signal?.addEventListener("abort", () => reject(options.signal?.reason), { once: true });
+				return promise;
+			});
+		const disconnect = vi.fn(async () => {});
+		const handler = createOuroborosOooBridge({
+			connect: vi.fn(async () => connection),
+			callTool: invoke,
+			disconnect,
+		});
+		const notify = vi.fn();
+		const ctx = context(notify);
+
+		await handler(input("ooo interview Silent reset", "interactive"), ctx);
+		const answer = handler(input("pending answer", "interactive"), ctx);
+		for (let attempt = 0; invoke.mock.calls.length < 2 && attempt < 100; attempt++) await Bun.sleep(1);
+		expect(invoke).toHaveBeenCalledTimes(2);
+		await handler.reset();
+
+		expect(await answer).toEqual({ handled: true });
+		expect(disconnect).toHaveBeenCalledWith(connection);
+		// The bridge cancelled its own call: that is not an MCP failure to report.
+		expect(notify).not.toHaveBeenCalled();
+	});
+
 	for (const text of ["/clear", "/clear:", "/clear note", "/new", "/exit"]) {
 		it(`keeps the interview through ${text} as input, which only a lifecycle event can turn into a reset`, async () => {
 			const connection = { name: "slash-input" } as MCPServerConnection;
