@@ -412,4 +412,38 @@ describe("AgentSession session_context_clear event", () => {
 			await expectDeliveredAndPersisted(session, "late command output");
 		});
 	}
+
+	for (const outcome of ["fails", "lands"] as const) {
+		it(`keeps a command result queued before the clear where it was typed when the clear ${outcome}`, async () => {
+			const { session, firstTurn } = await sessionWithQueuedWork();
+			// Recorded while the turn streams, so it waits for the turn's end, which the clear's abort brings.
+			session.recordBashResult("echo before", {
+				output: "before clear output",
+				exitCode: 0,
+				cancelled: false,
+				truncated: false,
+				totalLines: 1,
+				totalBytes: 19,
+				outputLines: 1,
+				outputBytes: 19,
+			});
+			if (outcome === "fails") {
+				vi.spyOn(session.sessionManager, "flush").mockRejectedValueOnce(new Error("fsync failed"));
+				await expect(session.clearContext()).rejects.toThrow("fsync failed");
+			} else {
+				expect(await session.clearContext()).toBe(true);
+			}
+			await firstTurn;
+			await Bun.sleep(100);
+
+			const live = JSON.stringify(session.agent.state.messages).includes("before clear output");
+			const branch = JSON.stringify(session.sessionManager.getBranch()).includes("before clear output");
+			const saved = JSON.stringify(session.sessionManager.getEntries()).includes("before clear output");
+			// Typed before the clear: it is saved to the predecessor, and the live history matches the branch.
+			expect(saved).toBe(true);
+			expect(live).toBe(branch);
+			// A clear that lands starts the new context without it, as before.
+			if (outcome === "lands") expect(branch).toBe(false);
+		});
+	}
 });

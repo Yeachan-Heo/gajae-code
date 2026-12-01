@@ -22569,8 +22569,10 @@ export class AgentSession {
 		const assertSessionCurrent = this.#controlSessionFence(operation);
 		this.#beginSessionTransition("clear-context");
 		let rootLanded = false;
-		// The live history as the persisting event processor last left it, before it is disconnected.
+		// The live history as the persisting event processor last left it, before it is disconnected, and
+		// the transcript leaf it matches.
 		const messagesBeforeClear = this.agent.state.messages.slice();
+		const leafBeforeClearStarted = this.sessionManager.getLeafId();
 		try {
 			const sessionId = this.sessionId;
 			this.#disconnectFromAgent();
@@ -22629,10 +22631,10 @@ export class AgentSession {
 			return true;
 		} catch (error) {
 			// A clear that did not take effect leaves the predecessor in place, live history included. The
-			// abort above ran with the event processor disconnected, so what it drained into the agent (an
-			// admitted background exchange, the aborted reply) never reached the transcript and a restart
-			// would not have it: put the history back as it was before the disconnect.
-			if (!rootLanded) this.#restoreAgentHistory(messagesBeforeClear);
+			// abort above ran with the event processor disconnected, so some of what it drained into the
+			// agent (an admitted background exchange, the aborted reply) never reached the transcript; other
+			// rows (a command result typed before the clear) were saved to this branch. Follow the transcript.
+			if (!rootLanded) this.#restoreAgentHistory(messagesBeforeClear, leafBeforeClearStarted);
 			throw error;
 		} finally {
 			if (!this.#isDisposed) this.#reconnectToAgent();
@@ -22641,13 +22643,30 @@ export class AgentSession {
 	}
 
 	/**
-	 * Put the live agent history back to `messages` after a transition that did not take effect. Only a
-	 * history that changed is replaced, so a refusal that touched nothing keeps the very same messages.
+	 * Put the live agent history back after a transition that did not take effect: the history taken at
+	 * `leafAtSnapshot`, then, in their live order, the messages added since whose entries this branch
+	 * gained after that leaf. Whatever reached the agent without reaching the transcript is dropped, so
+	 * the live history is the branch's content plus the request-scoped context it already carried. Only
+	 * a history that changed is replaced, so a refusal that touched nothing keeps the very same messages.
 	 */
-	#restoreAgentHistory(messages: readonly AgentMessage[]): void {
+	#restoreAgentHistory(snapshot: readonly AgentMessage[], leafAtSnapshot: string | null): void {
+		const branch = this.sessionManager.getBranch();
+		const leafIndex = leafAtSnapshot === null ? -1 : branch.findIndex(entry => entry.id === leafAtSnapshot);
+		const savedSince = new Set(
+			leafAtSnapshot !== null && leafIndex === -1 ? [] : branch.slice(leafIndex + 1).map(entry => entry.id),
+		);
+		const inSnapshot = new Set(snapshot);
+		const restored = [
+			...snapshot,
+			...this.agent.state.messages.filter(message => {
+				if (inSnapshot.has(message)) return false;
+				const entryId = getSessionMessageEntryId(message);
+				return entryId !== undefined && savedSince.has(entryId);
+			}),
+		];
 		const current = this.agent.state.messages;
-		if (current.length === messages.length && current.every((message, index) => message === messages[index])) return;
-		this.agent.replaceMessages([...messages], { historyRewrite: { reason: "context-clear-rollback" } });
+		if (current.length === restored.length && current.every((message, index) => message === restored[index])) return;
+		this.agent.replaceMessages(restored, { historyRewrite: { reason: "context-clear-rollback" } });
 		this.#resetInjectedContextSignatures();
 	}
 
