@@ -856,6 +856,10 @@ export function associateSessionMessageEntryId(message: AgentMessage, entryId: s
 	sessionMessageEntryIds.set(message, entryId);
 }
 
+function dissociateSessionMessageEntryId(message: AgentMessage): void {
+	sessionMessageEntryIds.delete(message);
+}
+
 export function getSessionMessageEntryId(message: AgentMessage): string | undefined {
 	return sessionMessageEntryIds.get(message);
 }
@@ -8086,6 +8090,8 @@ export class SessionManager {
 	#warnedAdjacentThinkingPersist = false;
 	#closeRetryPending = false;
 	#strictClosePending = false;
+	/** The current strict close has closed (or quarantined) the writer: nothing more is written. */
+	#strictWriterSettled = false;
 	/** Serializes model, SDK, and ACP cwd transitions; dispose joins this tail. */
 	#cwdTransitionTail: Promise<void> = Promise.resolve();
 	#cwdTransitionOwner: symbol | undefined;
@@ -18051,7 +18057,16 @@ export class SessionManager {
 	 */
 	async closeStrict(): Promise<SessionManagerCloseOutcome> {
 		try {
-			const outcome = await this.#closeStrictSession();
+			let outcome: SessionManagerCloseOutcome;
+			try {
+				outcome = await this.#closeStrictSession();
+			} catch (error) {
+				// A close that throws after its writer closed (or was quarantined) writes nothing more,
+				// so the claims must not outlive it. One that throws earlier leaves a writer that can
+				// still write: its claims stay, for the close's retry.
+				if (this.#strictWriterSettled) this.#ownershipClaims.releaseAll();
+				throw error;
+			}
 			// `close_unknown` is terminal for its callers too; only a retryable close keeps its claims,
 			// because the retry still writes under them.
 			if (outcome.kind !== "close_failed_retryable") this.#ownershipClaims.releaseAll();
@@ -18062,6 +18077,7 @@ export class SessionManager {
 	}
 
 	async #closeStrictSession(): Promise<SessionManagerCloseOutcome> {
+		this.#strictWriterSettled = false;
 		this.#beginArtifactClose();
 		this.#strictClosePending = true;
 		await this.closeCwdMoveAdmission();
@@ -18120,6 +18136,7 @@ export class SessionManager {
 				const writer = this.#persistWriter;
 				if (!writer) {
 					this.#flushed = true;
+					this.#strictWriterSettled = true;
 					return;
 				}
 				try {
@@ -18128,6 +18145,8 @@ export class SessionManager {
 					// Outcome is captured from the underlying writer's close state below.
 				}
 				outcome = this.#closeOutcomeFromWriter(writer);
+				// Closed or quarantined: this writer writes nothing more.
+				this.#strictWriterSettled = outcome.kind !== "close_failed_retryable";
 				if (outcome.kind === "closed") {
 					this.#flushed = true;
 					// Confirmed closed: release writer ownership.
@@ -18173,6 +18192,8 @@ export class SessionManager {
 			} catch (error) {
 				observedPersistError = toError(error);
 				outcome = { kind: "close_failed_retryable", error: observedPersistError };
+				// The repair still owes the transcript a write, which the retry makes under the claims.
+				this.#strictWriterSettled = false;
 			}
 		}
 		const unpublishedMutation =
@@ -19621,7 +19642,7 @@ export class SessionManager {
 				// A definite not-committed rejection is safe to roll back even though the
 				// persistence lane had started: the identity fence refused before writing, so
 				// the transcript never received this title. Leaving it applied would make the
-				// opener show a title the shared transcript does not carry.
+				// opener show a title the transcript does not carry.
 				const definitelyNotCommitted =
 					!persistenceStarted ||
 					error instanceof ManagedAppendIdentityMismatchError ||
@@ -20113,6 +20134,11 @@ export class SessionManager {
 			}
 		}
 		const previousLeafId = this.#leafId;
+		const previousRevisions = {
+			entry: this.#entryRevision,
+			leaf: this.#leafRevision,
+			label: this.#labelRevision,
+		};
 		const priorPersistenceError = this.#persistError;
 		this.#fileEntries.push(residentEntry);
 		this.#byId.set(residentEntry.id, residentEntry);
@@ -20144,9 +20170,26 @@ export class SessionManager {
 				throw new Error("Session append rollback lost resident ordering.", { cause: error });
 			this.#byId.delete(residentEntry.id);
 			this.#leafId = previousLeafId;
-			this.#bumpEntryRevision();
-			this.#leafRevision++;
-			if (entry.type === "label") this.#labelRevision++;
+			// A refusal before writing leaves the resident state exactly as it was, so its
+			// revisions are too, unless persistence moved them itself (a recovery rewrite
+			// can rebuild the resident store before it is refused). Any other failure is
+			// reported as a change. Caches built while the entry was resident go either way.
+			const refusedBeforeWrite =
+				isPreWriteIdentityRefusal(error) || isOwnershipWriteRefusal(error) || isTranscriptBusy(error);
+			const onlyThisAppendMoved =
+				this.#entryRevision === previousRevisions.entry + 1 &&
+				this.#leafRevision === previousRevisions.leaf + 1 &&
+				this.#labelRevision === previousRevisions.label + (entry.type === "label" ? 1 : 0);
+			if (refusedBeforeWrite && onlyThisAppendMoved) {
+				this.#entryRevision = previousRevisions.entry;
+				this.#leafRevision = previousRevisions.leaf;
+				this.#labelRevision = previousRevisions.label;
+				this.#resetMaterializedCaches();
+			} else {
+				this.#bumpEntryRevision();
+				this.#leafRevision++;
+				if (entry.type === "label") this.#labelRevision++;
+			}
 			if (sidecarAppendCharge > 0) activeRuntime?.accountant.release(sidecarAppendCharge);
 			if (sidecarTailCharge > 0) activeRuntime?.tailCache.release(sidecarTailCharge);
 			// The pre-write fence is an expected ownership loss, not an uncertain
@@ -20304,7 +20347,6 @@ export class SessionManager {
 	}
 
 	#appendMessageWithId(message: Parameters<SessionManager["appendMessage"]>[0], id: string): string {
-		if (message.role === "user") invalidateSessionTitleGeneration(this);
 		const entry: SessionMessageEntry = {
 			type: "message",
 			id,
@@ -20312,6 +20354,7 @@ export class SessionManager {
 			timestamp: new Date().toISOString(),
 			message,
 		};
+		const priorEntryId = getSessionMessageEntryId(message);
 		associateSessionMessageEntryId(message, entry.id);
 		// Defense-in-depth (#4443): detect directly adjacent thinking/redacted_thinking
 		// blocks in a persisted assistant transcript message and warn once per session.
@@ -20319,9 +20362,26 @@ export class SessionManager {
 		// bounded to development/test to avoid production noise, and names only the
 		// envelope shape (block count), never raw thinking text, signatures, or payloads.
 		this.#warnAdjacentPrivateThinking(message);
-		this.#appendEntry(entry);
-		const residentEntry = this.#byId.get(entry.id);
-		if (residentEntry?.type === "message") transferSessionMessageIdentity([message], [residentEntry.message]);
+		let rolledBack = false;
+		try {
+			this.#appendEntry(entry);
+		} catch (error) {
+			// A refused append rolled its entry back. An append whose write may have
+			// committed stays resident and keeps every side effect below.
+			rolledBack = !this.#byId.has(entry.id);
+			throw error;
+		} finally {
+			if (rolledBack) {
+				// The message must not claim an id the transcript lacks, nor retire title
+				// work for a message that never landed.
+				if (priorEntryId === undefined) dissociateSessionMessageEntryId(message);
+				else associateSessionMessageEntryId(message, priorEntryId);
+			} else {
+				const residentEntry = this.#byId.get(entry.id);
+				if (residentEntry?.type === "message") transferSessionMessageIdentity([message], [residentEntry.message]);
+				if (message.role === "user") invalidateSessionTitleGeneration(this);
+			}
+		}
 		return entry.id;
 	}
 
@@ -20410,7 +20470,7 @@ export class SessionManager {
 	 * whole-file rewrite driven by a snapshot someone else may already have replaced.
 	 * Doing it under the session transaction, after re-reading the committed transcript and
 	 * checking it is still the one this process loaded, is what keeps an open from
-	 * overwriting a branch it never saw. Read-only opens do not call this, so listing a
+	 * overwriting entries it never saw. Read-only opens do not call this, so listing a
 	 * legacy session does not rewrite it.
 	 *
 	 * Throws when the lease cannot be taken within the managed budget, when ownership is lost,
@@ -20418,7 +20478,7 @@ export class SessionManager {
 	 * them as "nothing to publish".
 	 *
 	 * `stale` obliges the caller to reopen before exposing the cursor. Migration rewrites ids,
-	 * so adopting another opener's committed graph into this resident one is not something
+	 * so merging entries another writer added into this resident session is not something
 	 * this seam can do; the honest recovery is a fresh read of the file.
 	 */
 	async finalizeWritableOpen(): Promise<WritableOpenOutcome> {

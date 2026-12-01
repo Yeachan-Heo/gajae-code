@@ -64,7 +64,7 @@ for (const scenario of ["hydration", "finalize"] as const)
 				XDG_RUNTIME_DIR: path.join(root, "run"),
 				GJC_CODING_AGENT_DIR: agentDir,
 				// Two writers on one session exist only below the default `enforce`, which refuses the
-				// second claim. Both workers write through the legacy appends, so these cases pin what the
+				// second claim. Both workers append directly, so these cases pin what the
 				// open transaction, finalization and the expected-identity fence do without that claim.
 				GJC_SESSION_OWNERSHIP: "observe",
 				PI_CODING_AGENT_DIR: agentDir,
@@ -105,7 +105,7 @@ for (const scenario of ["hydration", "finalize"] as const)
 						fs.mkdir(directory, { recursive: true, mode: 0o700 }),
 					),
 				);
-				const fixture = path.join(import.meta.dir, "fixtures/shared-session-concurrent-open-process-worker.ts");
+				const fixture = path.join(import.meta.dir, "fixtures/managed-session-concurrent-open-process-worker.ts");
 				for (const worker of ["a", "b"]) {
 					const child = Bun.spawn([process.execPath, "--no-env-file", fixture, worker, cwd, agentDir, scenario], {
 						cwd,
@@ -207,8 +207,9 @@ for (const scenario of ["hydration", "finalize"] as const)
 						event => event.worker === "b" && event.event === "refused",
 					);
 					expect(refused.outcome).toEqual({ kind: "refused", error: "ManagedAppendIdentityMismatchError" });
-					// The refused entry never reached the transcript and the leaf rolled back.
-					if (refused.attemptedId) expect(migratedBytes).not.toContain(refused.attemptedId);
+					// The refused entry never reached the transcript, so the message claims no
+					// entry id, and the leaf rolled back.
+					expect(refused.attemptedId).toBeNull();
 					expect(refused.leaf).toBe(seed.parent);
 					expect(refused.bytes).toBe(migratedBytes);
 					gate("b", "reopen");
@@ -252,7 +253,7 @@ for (const scenario of ["hydration", "finalize"] as const)
 							event.worker === first &&
 							["append-contention", "appended", "append-refused"].includes(event.event),
 					);
-					// A legacy append takes no session transaction, so it lands while the peer hydrates.
+					// An append takes no session transaction, so it lands while the peer hydrates.
 					expect(appendOrdering.event).toBe("appended");
 					gate(second, "hydrate");
 					const refusedOpen = await wait(
@@ -288,10 +289,12 @@ for (const scenario of ["hydration", "finalize"] as const)
 					expect(secondAppend.outcome).toEqual({ kind: "refused", error: "ManagedAppendIdentityMismatchError" });
 					expect(secondAppend.bytes).toBe(afterFirst);
 					expect(secondAppend.leaf).toBe(seed.parent);
+					expect(secondAppend.attemptedId).toBeNull();
 				} else {
 					// The reopened peer read the first append, so its append continues from it.
 					expect(secondAppend.event).toBe("appended");
 					expect(secondAppend.leaf).toBe(secondAppend.id);
+					expect(secondAppend.attemptedId).toBe(secondAppend.id);
 				}
 				for (const worker of children.keys())
 					await wait(`${worker} done`, event => event.worker === worker && event.event === "done");

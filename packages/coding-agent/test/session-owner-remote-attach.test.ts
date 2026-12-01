@@ -686,8 +686,8 @@ describe.skipIf(process.platform === "win32")("remote clients attach to the TUI 
 		// The claim is still the TUI's.
 		onlyTheTuiHolds(await sessionOwners(env, workspace));
 
-		// --- The owner's own rewrite controls after remote turns landed in it. Since single-owner step 10a
-		// the TUI writes on the legacy route in every mode: star and /drop take effect.
+		// --- The owner's own rewrite controls after remote turns landed in it. The TUI writes its
+		// session directly in every mode: star and /drop take effect.
 		const controlsMark = tui.screen().length;
 		pty.write("/star\r");
 		await waitFor(

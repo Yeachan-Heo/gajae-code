@@ -3239,7 +3239,7 @@ function deobfuscateSessionContext(context: SessionContext, obfuscator: SecretOb
  * Canonical message_end admission slot. A reservation whose slot is already
  * `released` needs no await at the canonical append site, so an uncontended
  * admission never costs a microtask and external emitters keep synchronous
- * visibility of the legacy append. Release schedules the next admission;
+ * visibility of the append. Release schedules the next admission;
  * completion separately reports whether this admission actually appended.
  */
 interface CanonicalMessageAdmissionSlot {
@@ -4467,8 +4467,8 @@ export class AgentSession {
 		appendedToAgent: boolean;
 		/**
 		 * Set to `#deferredRefusalSequence` when this row's own save was refused (and
-		 * reported), so a transition drops it without a retry. In practice only lease
-		 * contention under shared publication refuses one.
+		 * reported), so a transition drops it without a retry. The transcript's identity
+		 * fence, an ownership refusal or a storage error refuses one.
 		 */
 		refusedAt?: number;
 	}> = [];
@@ -4634,8 +4634,8 @@ export class AgentSession {
 		appendedToAgent: boolean;
 		/**
 		 * Set to `#deferredRefusalSequence` when this row's own save was refused (and
-		 * reported), so a transition drops it without a retry. In practice only lease
-		 * contention under shared publication refuses one.
+		 * reported), so a transition drops it without a retry. The transcript's identity
+		 * fence, an ownership refusal or a storage error refuses one.
 		 */
 		refusedAt?: number;
 	}> = [];
@@ -5389,8 +5389,8 @@ export class AgentSession {
 	/**
 	 * Save the predecessor's deferred `!`/`$` results to the predecessor before a
 	 * transition replaces its history or session. The abort only waits for them while
-	 * the turn is live; once it has ended, its drain can still be publishing through
-	 * the shared lease and would append its later rows to the successor's agent state
+	 * the turn is live; once it has ended, its drain can still be saving rows
+	 * and would append its later rows to the successor's agent state
 	 * and transcript. Join that whole flush (it is one tracked background publication,
 	 * both kinds), then publish every queued row whose own save has not been refused,
 	 * so each result lands once where it was typed.
@@ -6328,7 +6328,7 @@ export class AgentSession {
 			// agent state and the session now, not at the next prompt. Until it does,
 			// the TUI shows output the transcript lacks and `onPersisted` stays unfired,
 			// so a rebuild in that gap drops the only rendering of the execution.
-			// Shared sessions publish through the lease, so this flush is asynchronous;
+			// The flush is asynchronous (it joins any drain already in flight);
 			// awaiting it here is what keeps the retry/requeue guarantee before the next
 			// prompt rather than after it.
 			await this.#flushPendingPromptMessages();
@@ -6373,7 +6373,7 @@ export class AgentSession {
 	/**
 	 * The whole flush is one tracked background publication, so
 	 * {@link #joinBackgroundPublications} covers rows its drain has not reached yet,
-	 * not only the row currently at the lease.
+	 * not only the row it is saving now.
 	 */
 	#flushPendingPromptMessages(): Promise<void> {
 		return this.#trackBackgroundPublication(this.#drainPendingPromptMessages());
@@ -8621,7 +8621,7 @@ export class AgentSession {
 	}
 
 	#canonicalMessageAdmissionTail: CanonicalMessageAdmissionSlot = { promise: Promise.resolve(), released: true };
-	/** Background shared publications that teardown must join before the manager goes away. */
+	/** Deferred-message flushes that teardown must join before the manager goes away. */
 	#backgroundPublications = new Set<Promise<void>>();
 
 	#reserveCanonicalSchedulingSlot() {
@@ -13793,7 +13793,7 @@ export class AgentSession {
 		await this.sessionManager.flush();
 	}
 
-	/** Join in-flight background shared publications so teardown never races one. */
+	/** Join in-flight deferred-message flushes so teardown never races one. */
 	async #joinBackgroundPublications(): Promise<void> {
 		while (this.#backgroundPublications.size > 0) {
 			await Promise.all([...this.#backgroundPublications]);
@@ -21129,7 +21129,7 @@ export class AgentSession {
 		const hadLivePrompt = this.#livePromptsInFlight() > 0;
 		for (const token of this.#inFlightPromptTokens.keys()) this.#abandonedInFlightPrompts.add(token);
 		if (hadLivePrompt) this.#releasePowerAssertion();
-		// Recovery must not block on a shared publication; the flush keeps uncommitted
+		// Recovery must not block on the deferred flush; the flush keeps uncommitted
 		// entries queued for a later retry and logs its own failure here instead.
 		void this.#flushPendingPromptMessages().catch(error => {
 			logger.warn("Failed to flush deferred prompt messages during forced recovery", { error: String(error) });
@@ -32395,7 +32395,7 @@ export class AgentSession {
 	/**
 	 * Serialize deferred command-result drains.
 	 *
-	 * Queue items stay in place while a shared publication awaits, so a second drain
+	 * Queue items stay in place while a drain awaits, so a second drain
 	 * (forced recovery, a replacement prompt, a prompt finalizer) must wait for the
 	 * in-flight one instead of publishing the same item again and running its
 	 * `onPersisted` twice. Waiting also keeps transcript order: a later drain retries

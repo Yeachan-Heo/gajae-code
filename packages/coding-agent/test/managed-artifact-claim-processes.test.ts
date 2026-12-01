@@ -104,7 +104,7 @@ it.skipIf(process.platform === "win32")(
 			seed = undefined;
 			const transcript = await Bun.file(file).text();
 			const transcriptDigest = digest(transcript);
-			const fixture = path.join(import.meta.dir, "fixtures/shared-artifact-ownership-process-worker.ts");
+			const fixture = path.join(import.meta.dir, "fixtures/managed-artifact-claim-process-worker.ts");
 			for (const worker of ["a", "b"]) {
 				const child = Bun.spawn([process.execPath, "--no-env-file", fixture, worker, cwd, agentDir, file], {
 					cwd,

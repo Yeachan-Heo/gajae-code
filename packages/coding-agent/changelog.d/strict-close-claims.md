@@ -1,0 +1,2 @@
+### Fixed
+- A strict session close that throws after its transcript writer closed (for example during disposal) now releases the session's ownership claims, as a close with an unknown outcome already did; before, the claim stayed held until the process exited, so terminals were refused the session. A close that throws before the writer closed keeps the claims, because that writer can still write until a retry closes it.

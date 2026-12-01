@@ -61,7 +61,7 @@ async function seeded(withReplay = true) {
 	return { a, destination, file: a.getSessionFile()!, root, custom, assistant, kept, compaction };
 }
 
-describe("early direct shared mutation admission", () => {
+describe("SessionManager direct mutations", () => {
 	it("keeps ordinary metadata, payload, eviction, sanitation, and summary mutations working", async () => {
 		const { a, file, destination, root, custom, assistant, kept, compaction } = await seeded();
 		expect(await a.setSessionName("ordinary title", "user")).toBe(true);

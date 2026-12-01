@@ -52,7 +52,7 @@ afterEach(async () => {
 });
 
 async function fixture() {
-	const root = await fs.mkdtemp(path.join(import.meta.dirname, ".tmp-shared-title-eligibility-"));
+	const root = await fs.mkdtemp(path.join(import.meta.dirname, ".tmp-agent-session-entry-persistence-"));
 	roots.push(root);
 	const cwd = path.join(root, "workspace");
 	const agentDir = path.join(root, "agent");
@@ -83,7 +83,7 @@ async function fixture() {
 	return { session, manager, file: manager.getSessionFile()!, destination };
 }
 
-describe("shared publication admission split", () => {
+describe("AgentSession entry persistence", () => {
 	it("keeps ordinary appends and message_end persistence available after an automatic title", async () => {
 		const f = await fixture();
 		vi.spyOn(titleGenerator, "generateSessionTitle").mockResolvedValue("Automatic title");
@@ -111,7 +111,7 @@ describe("shared publication admission split", () => {
 		await f.session.awaitSessionSettlement();
 		expect(f.session.agent.state.error).toBeUndefined();
 
-		// The legacy route materializes the transcript lazily; force it to disk before reading.
+		// The transcript is materialized lazily; force it to disk before reading.
 		await f.manager.ensureOnDisk();
 		await f.manager.flush();
 		const persisted = await Bun.file(f.file).text();
@@ -288,11 +288,11 @@ describe("shared publication admission split", () => {
 		expect((await Bun.file(f.file).text()).split("deferred callback output")).toHaveLength(2);
 	});
 
-	it("fires Python onPersisted inline for a legacy session", async () => {
+	it("fires Python onPersisted inline", async () => {
 		const f = await fixture();
 		const persisted = vi.fn();
 		f.session.recordPythonResult("print('legacy')", shellResult("python legacy output"), { onPersisted: persisted });
-		// The legacy path has no shared commit to wait for: the callback follows the
+		// There is no background commit to wait for: the callback follows the
 		// in-memory append and a throw stays inline instead of becoming a background failure.
 		expect(persisted).toHaveBeenCalledTimes(1);
 		expect(() =>
@@ -304,7 +304,7 @@ describe("shared publication admission split", () => {
 		).toThrow("legacy callback exploded");
 	});
 
-	it("withholds Python onPersisted when the legacy append throws", async () => {
+	it("withholds Python onPersisted when the append throws", async () => {
 		const f = await fixture();
 		const append = f.manager.appendMessage.bind(f.manager);
 		vi.spyOn(f.manager, "appendMessage").mockImplementation(message => {
@@ -320,7 +320,7 @@ describe("shared publication admission split", () => {
 		expect(persisted).not.toHaveBeenCalled();
 	});
 
-	it("reserves the queued continuation before a throwing legacy Python callback", async () => {
+	it("reserves the queued continuation before a throwing Python callback", async () => {
 		const f = await fixture();
 		// Queue directly on the agent: the session's own follow-up path would schedule
 		// delivery itself and hide whether this callback path reserved the continuation.
@@ -334,7 +334,7 @@ describe("shared publication admission split", () => {
 			f.session.recordPythonResult("print('legacy-queued-throw')", shellResult("python legacy queued throw"), {
 				onPersisted: () => {
 					// Record instead of asserting: an assertion throw here would replace the sentinel
-					// whose exact identity the legacy append/callback boundary must preserve.
+					// whose exact identity the append/callback boundary must preserve.
 					callbackSaw = {
 						appended: f.manager
 							.getEntries()
