@@ -11,8 +11,11 @@
 //! target, Windows and the BSDs included, reports `unavailable`. The kernel
 //! drops the lock when the holding descriptor closes, including when the
 //! process dies, and the descriptor is close-on-exec, so a spawned child never
-//! keeps it. Sidecars are never removed: unlinking a lock file can split one
-//! lock between the holder of the old inode and the creator of a new one.
+//! keeps it. Only a prune removes a sidecar, and only a free one, under its
+//! lock. Every acquire here checks after locking that its path still names the
+//! file it locked; only while every acquirer of a sidecar does so can the
+//! unlink not split one lock between the holder of the old inode and the
+//! creator of a new one (see `pruneFileLock`).
 //!
 //! Acquire and probe run on a blocking thread, and the time budget bounds how
 //! long the caller waits, not the thread: a call stuck in a stalled filesystem
@@ -35,7 +38,7 @@ mod platform;
 mod platform {
 	use std::ffi::CStr;
 
-	use super::{Fault, FileLockFailure};
+	use super::{Fault, FileLockFailure, FileLockPruneStatus};
 
 	/// No lock can exist on this target.
 	pub enum PlatformLock {}
@@ -45,11 +48,22 @@ mod platform {
 		Fault::new(FileLockFailure::Unavailable, "unsupported_platform", message)
 	}
 
-	pub fn try_acquire(_path: &CStr) -> Result<Option<PlatformLock>, Fault> {
+	pub fn try_acquire_with(
+		_path: &CStr,
+		_companion: Option<&CStr>,
+	) -> Result<Option<PlatformLock>, Fault> {
 		Err(unsupported())
 	}
 
 	pub fn probe(_path: &CStr) -> Result<bool, Fault> {
+		Err(unsupported())
+	}
+
+	pub fn prune(
+		_path: &CStr,
+		_companion: Option<&CStr>,
+		_min_age: std::time::Duration,
+	) -> Result<FileLockPruneStatus, Fault> {
 		Err(unsupported())
 	}
 }
@@ -112,6 +126,43 @@ pub enum FileLockProbeState {
 	/// The probe has no answer; see `reason`.
 	#[napi(value = "unknown")]
 	Unknown,
+}
+
+/// Outcome of `pruneFileLock`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[napi(string_enum)]
+pub enum FileLockPruneStatus {
+	/// Free and old enough: removed, after its companion, under its lock.
+	#[napi(value = "removed")]
+	Removed,
+	/// A lock handle holds it, in this process or another one.
+	#[napi(value = "held")]
+	Held,
+	/// Nothing to prune: the path names no sidecar, or another prune removed it.
+	#[napi(value = "absent")]
+	Absent,
+	/// Claimed within the minimum age; it was not locked.
+	#[napi(value = "recent")]
+	Recent,
+	/// It records no file, or the recorded file still exists.
+	#[napi(value = "kept")]
+	Kept,
+	#[napi(value = "unavailable")]
+	Unavailable,
+	#[napi(value = "timed_out")]
+	TimedOut,
+	#[napi(value = "failed")]
+	Failed,
+}
+
+impl From<FileLockFailure> for FileLockPruneStatus {
+	fn from(failure: FileLockFailure) -> Self {
+		match failure {
+			FileLockFailure::Unavailable => Self::Unavailable,
+			FileLockFailure::TimedOut => Self::TimedOut,
+			FileLockFailure::Failed => Self::Failed,
+		}
+	}
 }
 
 /// A call that produced no answer.
@@ -217,11 +268,20 @@ fn lock_path(path: &str) -> Result<CString, Fault> {
 /// Creates the sidecar (mode 0600) when missing. The sidecar must be a
 /// regular file owned by this user, with no group or other permission bits and
 /// one link, reached without following a symlink. `timeoutMs` bounds the
-/// caller's wait (default 2000, clamped to 1-60000).
+/// caller's wait (default 2000, clamped to 1-60000). A held lock with no file
+/// at `companionPath` (the record a holder writes once it has the lock) is
+/// retried briefly, as a prune holds the lock just before removing the sidecar.
 #[napi(js_name = "tryAcquireFileLock")]
-pub async fn try_acquire_file_lock(path: String, timeout_ms: Option<i64>) -> FileLockAcquireResult {
-	let outcome =
-		bounded(budget(timeout_ms), move || platform::try_acquire(&lock_path(&path)?)).await;
+pub async fn try_acquire_file_lock(
+	path: String,
+	timeout_ms: Option<i64>,
+	companion_path: Option<String>,
+) -> FileLockAcquireResult {
+	let outcome = bounded(budget(timeout_ms), move || {
+		let companion = companion_path.as_deref().map(lock_path).transpose()?;
+		platform::try_acquire_with(&lock_path(&path)?, companion.as_deref())
+	})
+	.await;
 	let (status, lock) = match outcome {
 		Ok(Some(inner)) => (FileLockAcquireStatus::Acquired, Some(FileLock { inner: Some(inner) })),
 		Ok(None) => (FileLockAcquireStatus::Held, None),
@@ -261,6 +321,45 @@ pub async fn probe_file_lock(path: String, timeout_ms: Option<i64>) -> FileLockP
 		Err(fault) => FileLockProbeResult {
 			state:   FileLockProbeState::Unknown,
 			reason:  Some(fault.kind),
+			code:    Some(fault.code),
+			message: Some(fault.message),
+		},
+	}
+}
+
+/// Result of `pruneFileLock`.
+#[napi(object, object_from_js = false)]
+pub struct FileLockPruneResult {
+	pub status:  FileLockPruneStatus,
+	/// Present only for `unavailable`, `timed_out` and `failed`.
+	pub code:    Option<String>,
+	pub message: Option<String>,
+}
+
+/// Remove a free lock sidecar whose recorded file is gone, with its companion.
+///
+/// The sidecar must hold an absolute path at which nothing exists, and must not
+/// have been claimed within `minAgeMs`; both are checked again under its lock,
+/// with the path still naming the locked file, before `companionPath` and then
+/// the sidecar are removed. A missing sidecar is `absent` and is not created.
+/// `timeoutMs` bounds the caller's wait (default 2000, clamped to 1-60000).
+#[napi(js_name = "pruneFileLock")]
+pub async fn prune_file_lock(
+	path: String,
+	min_age_ms: i64,
+	companion_path: Option<String>,
+	timeout_ms: Option<i64>,
+) -> FileLockPruneResult {
+	let min_age = Duration::from_millis(min_age_ms.max(0).unsigned_abs());
+	let outcome = bounded(budget(timeout_ms), move || {
+		let companion = companion_path.as_deref().map(lock_path).transpose()?;
+		platform::prune(&lock_path(&path)?, companion.as_deref(), min_age)
+	})
+	.await;
+	match outcome {
+		Ok(status) => FileLockPruneResult { status, code: None, message: None },
+		Err(fault) => FileLockPruneResult {
+			status:  fault.kind.into(),
 			code:    Some(fault.code),
 			message: Some(fault.message),
 		},

@@ -1,0 +1,3 @@
+### Changed
+
+- Session claims now prepare for removing the owner sidecars of deleted sessions. Each claim checks after locking that the sidecar under `~/.gjc/runtime/session-owners/` it locked is still the one on disk, refreshes the sidecar's modification time, and records the session's transcript path in it (when the claim lands, with its writes, when it closes, and whenever the path changes, once the file there names the session). Sidecars are not removed yet: gjc versions from before this change, nightly and dev builds included, do not make the after-lock check, and removal waits until no such version can still run.
