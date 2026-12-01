@@ -267,6 +267,57 @@ describe("AgentSession session_context_clear event", () => {
 		expect(session.pendingMessageCounts).toEqual({ steering: 0, followUp: 0, nextTurn: 0 });
 	});
 
+	it("drops a skill chip whose dispatch fails before it is queued when a new session is refused", async () => {
+		const { session, firstTurn } = await sessionWithQueuedWork();
+		// A skill registers its chip, then dispatches; the dispatch reaches the session only once /new runs.
+		const tag = session.enqueueCustomMessageDisplay("skill chip", "followUp");
+		const prepareEntered = Promise.withResolvers<void>();
+		const prepareGate = Promise.withResolvers<void>();
+		vi.spyOn(session.sessionManager, "prepareNewSession").mockImplementationOnce(async () => {
+			prepareEntered.resolve();
+			await prepareGate.promise;
+			throw new Error("prepare failed");
+		});
+		const transition = session.newSession();
+		await prepareEntered.promise;
+
+		await expect(
+			session.sendCustomMessage(
+				{ customType: "skill", content: "skill body", display: true, details: { __pendingDisplayTag: tag } },
+				{ deliverAs: "followUp" },
+			),
+		).rejects.toMatchObject({ code: "busy" });
+		prepareGate.resolve();
+		await expect(transition).rejects.toThrow("prepare failed");
+		await firstTurn;
+
+		// Nothing was queued for the chip, so it is gone; the predecessor's queued follow-up stays (#3138).
+		expect(session.getQueuedMessages().followUp).toEqual(["queued follow-up"]);
+		expect(session.agent.snapshotFollowUp()).toHaveLength(1);
+	});
+
+	it("drops the tag-only chip of a custom steer its abort disowned when a new session is refused", async () => {
+		const { session, firstTurn } = await sessionWithQueuedWork();
+		const tag = session.enqueueCustomMessageDisplay("steer chip", "steer");
+		// Steered straight into the run, so its chip is still tag-only when the abort disowns it.
+		const admission = session.agent.steer({
+			role: "custom",
+			customType: "skill",
+			content: "skill steer",
+			display: true,
+			details: { __pendingDisplayTag: tag },
+			timestamp: Date.now(),
+		});
+		expect(admission.admitted).toBe(true);
+		vi.spyOn(session.sessionManager, "prepareNewSession").mockRejectedValueOnce(new Error("prepare failed"));
+
+		await expect(session.newSession()).rejects.toThrow("prepare failed");
+		await firstTurn;
+
+		expect(session.getQueuedMessages().steering).not.toContain("steer chip");
+		expect(session.getQueuedMessages().followUp).toEqual(["queued follow-up"]);
+	});
+
 	it("settles the steers its abort disowned when a new session fails before it commits", async () => {
 		const { session, firstTurn } = await sessionWithQueuedWork();
 		const tracked = await session.submitUserMessage("tracked steer", { deliverAs: "steer", trackSubmission: true });
