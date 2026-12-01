@@ -619,6 +619,13 @@ interface RemoteControl {
 	onSessionClose(request: { ifIdle: boolean }): Promise<void>;
 	onShutdown(): void;
 }
+/** The broker's answer about owner-routed close, in flight or settled (`supported`) at `at`. */
+interface OwnerCloseProbe {
+	answer: Promise<boolean>;
+	at: number;
+	settled: boolean;
+	supported?: boolean;
+}
 interface ExclusiveViewHandoff {
 	/** No more SDK mutations remain in the exclusive operation. Receipt writes may still be pending. */
 	ready: Promise<void>;
@@ -719,6 +726,8 @@ export interface HostOptions {
 	 * started for them.
 	 */
 	remoteControl?: boolean;
+	/** Asks the broker whether it supports owner-routed close; tests delay the answer. */
+	brokerSupportsOwnerSessionClose?: (agentDir: string) => Promise<boolean>;
 }
 
 /** A close stops its runs on a budget: a wedged abort must not strand the folder's queue. */
@@ -792,7 +801,11 @@ export class DesktopHost {
 	readonly #releaseTimings: ReleaseTimings;
 	readonly #remoteControl: boolean;
 	/** The broker's answer about owner-routed close, in flight or reused (`#remoteControlled`). */
-	#ownerCloseProbe?: { answer: Promise<boolean>; at: number; settled: boolean };
+	#ownerCloseProbe?: OwnerCloseProbe;
+	readonly #brokerSupportsOwnerSessionClose: (agentDir: string) => Promise<boolean>;
+	/** Conversations to reopen with an endpoint once idle (`#publishLateEndpoints`). */
+	#lateEndpoints = new Set<string>();
+	#lateEndpointsTimer?: Timer;
 	/** Input requests (`prompt`, `command.run`) still in flight, per conversation. */
 	#inputs = new Map<string, Set<Promise<void>>>();
 	#live = new Map<string, LiveSession>();
@@ -919,6 +932,8 @@ export class DesktopHost {
 		this.#createSession = options.createSession ?? createAgentSession;
 		this.#releaseTimings = { ...RELEASE_TIMINGS, ...options.releaseTimings };
 		this.#remoteControl = options.remoteControl === true;
+		this.#brokerSupportsOwnerSessionClose =
+			options.brokerSupportsOwnerSessionClose ?? brokerSupportsOwnerSessionClose;
 	}
 	#redact(text: string): string {
 		for (const secret of this.#secrets) text = text.split(secret).join("[redacted]");
@@ -1946,6 +1961,12 @@ export class DesktopHost {
 		if (live.metadata.id !== this.#selected) this.#displace(live.metadata.id);
 		// A read-only stand-in shown while a reopen failed is no longer needed.
 		this.#readOnly.delete(live.metadata.id);
+		// Opened without an endpoint just as the broker answered that it supports one (the open had
+		// stopped waiting): reopen it with one once idle (`#publishLateEndpoints`).
+		if (!live.remote && live.metadata.scope === "managed" && this.#ownerCloseProbe?.supported === true) {
+			this.#lateEndpoints.add(live.metadata.id);
+			this.#scheduleLateEndpoints();
+		}
 		this.#viewOwners.set(live.metadata, live.viewOwnerToken);
 		this.#attachGatePresenter(live);
 		this.#attachOperatorController(live);
@@ -3415,18 +3436,20 @@ export class DesktopHost {
 		return remote;
 	}
 	/**
-	 * The broker's answer about owner-routed close, asked once and reused for a minute; the Host
-	 * asks first as it initializes (once the agent directory is settled), so the broker is started on demand (as a terminal starts it) before
-	 * the first conversation opens. A failed answer is asked again at the next open. An answer
-	 * reused after the broker was replaced is still safe: see `#remoteControlled`.
+	 * The broker's answer about owner-routed close, asked once and reused for a minute. The Host
+	 * asks first as it initializes (once the agent directory is settled), so the broker is started
+	 * on demand (as a terminal starts it) before the first conversation opens. A failed answer is
+	 * asked again at the next open. An answer reused after the broker was replaced is still safe:
+	 * see `#remoteControlled`. A positive answer publishes endpoints for conversations already open
+	 * without one (`#publishLateEndpoints`).
 	 */
 	#ownerCloseAnswer(): Promise<boolean> {
 		const probe = this.#ownerCloseProbe;
 		if (probe && !(probe.settled && Date.now() - probe.at > OWNER_CLOSE_PROBE_TTL_MS)) return probe.answer;
-		const started: { answer: Promise<boolean>; at: number; settled: boolean } = {
+		const started: OwnerCloseProbe = {
 			at: Date.now(),
 			settled: false,
-			answer: brokerSupportsOwnerSessionClose(this.agentDir).catch(error => {
+			answer: this.#brokerSupportsOwnerSessionClose(this.agentDir).catch(error => {
 				logger.warn("Desktop remote control is off: the SDK broker is unavailable", {
 					error: this.#diagnostic(error),
 				});
@@ -3434,12 +3457,50 @@ export class DesktopHost {
 				return false;
 			}),
 		};
-		void started.answer.finally(() => {
+		void started.answer.then(supported => {
 			started.settled = true;
+			started.supported = supported;
 			started.at = Date.now();
+			if (supported) this.#publishLateEndpoints();
 		});
 		this.#ownerCloseProbe = started;
 		return started.answer;
+	}
+	/**
+	 * Conversations open without an endpoint when the broker's positive answer arrives (an open
+	 * stopped waiting for it, or an earlier answer was negative) get one: each is reopened, the way a
+	 * stale copy is, once it is idle, and the ones still busy are tried again every sweep interval.
+	 * Each is reopened at most once for this answer.
+	 */
+	#publishLateEndpoints(): void {
+		if (this.#closed || !this.#remoteControl) return;
+		for (const live of this.#live.values())
+			if (!live.remote && live.metadata.scope === "managed") this.#lateEndpoints.add(live.metadata.id);
+		this.#reopenLateEndpoints();
+	}
+	#reopenLateEndpoints(): void {
+		if (this.#closed) return;
+		for (const id of this.#lateEndpoints) {
+			const live = this.#live.get(id);
+			if (!live || live.remote) this.#lateEndpoints.delete(id);
+			else if (this.#reloadable(live)) {
+				this.#lateEndpoints.delete(id);
+				void this.#reload(live).catch(error =>
+					logger.warn("Desktop could not reopen a conversation to publish its endpoint", {
+						error: this.#diagnostic(error),
+					}),
+				);
+			}
+		}
+		this.#scheduleLateEndpoints();
+	}
+	#scheduleLateEndpoints(): void {
+		if (this.#closed || this.#lateEndpointsTimer || this.#lateEndpoints.size === 0) return;
+		this.#lateEndpointsTimer = setTimeout(() => {
+			this.#lateEndpointsTimer = undefined;
+			this.#reopenLateEndpoints();
+		}, this.#releaseTimings.sweepMs);
+		this.#lateEndpointsTimer.unref?.();
 	}
 	/**
 	 * A remote client keeps the conversation from being let go of on its own: while one is attached
@@ -5678,6 +5739,9 @@ export class DesktopHost {
 		this.#heldProbe = undefined;
 		if (this.#releaseSweep) clearTimeout(this.#releaseSweep);
 		this.#releaseSweep = undefined;
+		if (this.#lateEndpointsTimer) clearTimeout(this.#lateEndpointsTimer);
+		this.#lateEndpointsTimer = undefined;
+		this.#lateEndpoints.clear();
 		const authorizationClose = this.#authorization?.close();
 		// Attach a handler immediately while unrelated session cleanup drains.
 		void authorizationClose?.catch(() => {});

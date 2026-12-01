@@ -234,6 +234,7 @@ async function startAppHost(
 	conversations: string[],
 	releaseTimings?: { deselectGraceMs: number; sweepMs: number; backgroundIdleMs: number },
 	holdMarker?: string,
+	extraEnv: Record<string, string> = {},
 ): Promise<AppHost> {
 	const child = Bun.spawn([process.execPath, peerScript], {
 		cwd: import.meta.dir,
@@ -246,6 +247,7 @@ async function startAppHost(
 			PEER_REMOTE_CONTROL: "1",
 			...(releaseTimings ? { PEER_RELEASE_TIMINGS: JSON.stringify(releaseTimings) } : {}),
 			...(holdMarker ? { PEER_HOLD_MARKER: holdMarker } : {}),
+			...extraEnv,
 		},
 		stdin: "pipe",
 		stdout: "pipe",
@@ -596,6 +598,49 @@ test.if(supported)(
 		expect(heldBy(await owners(f))).toEqual({ [c!.sessionId]: `app:${app.pid}` });
 		expect((await liveRows(f, c!.sessionId)).every(row => row.pid === app.pid)).toBe(true);
 		expect(() => process.kill(app.pid, 0)).not.toThrow();
+	},
+	180_000,
+);
+
+test.if(supported)(
+	"conversations opened before the broker's late answer get their endpoints once it arrives, with no second writer",
+	async () => {
+		const f = await startFixture(2);
+		const [c, d] = f.conversations;
+		// The broker answers well after the 2 s each open waits, so both conversations open without an
+		// endpoint (the answer is asked for as the Host initializes, before the two opens).
+		// A long grace, so the app does not let go of C (switched away from) before the answer arrives.
+		const app = await startAppHost(
+			f,
+			[c!.id, d!.id],
+			{ deselectGraceMs: 120_000, sweepMs: 100, backgroundIdleMs: 600_000 },
+			undefined,
+			{ PEER_OWNER_CLOSE_DELAY_MS: "10000" },
+		);
+		expect(await liveRows(f, c!.sessionId)).toEqual([]);
+		expect(await liveRows(f, d!.sessionId)).toEqual([]);
+		// Once it answers, each idle conversation is reopened with its endpoint.
+		for (const conversation of [c!, d!])
+			await waitFor(
+				async () => (await liveRows(f, conversation.sessionId)).some(row => row.pid === app.pid),
+				"the late endpoint registrations",
+			);
+		expect(heldBy(await owners(f))).toEqual({
+			[c!.sessionId]: `app:${app.pid}`,
+			[d!.sessionId]: `app:${app.pid}`,
+		});
+		const sent = await runGjc(f, [
+			"sdk",
+			"session",
+			"send",
+			c!.sessionId,
+			"--text",
+			"late remote",
+			"--wait",
+			"--json",
+		]);
+		expect(sent.exitCode).toBe(0);
+		expect((await app.snapshot()).find(session => session.id === c!.id)?.userTexts).toContain("late remote");
 	},
 	180_000,
 );

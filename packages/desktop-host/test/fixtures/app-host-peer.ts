@@ -8,7 +8,8 @@
  * the last one stays shown. It prints `{"status":"selected","pid":N}` (or
  * `{"status":"failed","error":…}`) and stays until killed. With `PEER_REMOTE_CONTROL=1` it runs as
  * the app's Host process does, publishing an SDK endpoint for each managed conversation;
- * `PEER_RELEASE_TIMINGS` (JSON) shortens when it lets go of conversations on its own.
+ * `PEER_RELEASE_TIMINGS` (JSON) shortens when it lets go of conversations on its own, and
+ * `PEER_OWNER_CLOSE_DELAY_MS` delays the broker's answer about owner-routed close.
  *
  * On stdin, the line `snapshot` prints `{"status":"snapshot","sessions":[…]}`: each conversation's
  * id, connection and user turns, as the app shows them, `release` ends a held turn, and
@@ -24,6 +25,7 @@ import { createMockModel } from "@gajae-code/ai/providers/mock";
 import { setModelPresetRegistryDisabled } from "@gajae-code/coding-agent/config/model-preset-registry";
 import { ModelRegistry } from "@gajae-code/coding-agent/config/model-registry";
 import {
+	brokerSupportsOwnerSessionClose,
 	type CreateAgentSessionOptions,
 	type CreateAgentSessionResult,
 	createAgentSession,
@@ -66,12 +68,23 @@ const model = createMockModel({
 Object.defineProperty(model, "api", { value: api });
 registerCustomApi(api, model.stream, api);
 const frames: DesktopFrame[] = [];
+const ownerCloseDelayMs = Number(process.env.PEER_OWNER_CLOSE_DELAY_MS ?? 0);
 /** Every session the Host opened, for `extension-turn`. */
 const sessions: Array<CreateAgentSessionResult["session"]> = [];
 const host = new DesktopHost({
 	dataDir,
 	emit: frame => frames.push(frame),
 	remoteControl: process.env.PEER_REMOTE_CONTROL === "1",
+	// A broker slow to say whether it supports owner-routed close (milliseconds).
+	// Read now: the Host's environment policy drops unknown variables as it initializes.
+	...(ownerCloseDelayMs
+		? {
+				brokerSupportsOwnerSessionClose: async (dir: string) => {
+					await Bun.sleep(ownerCloseDelayMs);
+					return await brokerSupportsOwnerSessionClose(dir);
+				},
+			}
+		: {}),
 	// Shorter release timings (JSON), so a test can watch the app let go of a conversation.
 	...(process.env.PEER_RELEASE_TIMINGS ? { releaseTimings: JSON.parse(process.env.PEER_RELEASE_TIMINGS) } : {}),
 	createSession: async (options: CreateAgentSessionOptions) => {
