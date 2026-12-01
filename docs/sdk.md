@@ -522,6 +522,8 @@ prompt-only alias that injects the same `kind`.
 
 Every prompt and skill status response includes `receiptState`: active records are `absent`; terminal records are `present`, `missing`, or `unknown`; unknown lookup is `unknown`. Ordinary success requires `status: "terminal_ok"`, `receiptState: "present"`, and readable non-empty text or an artifact path. A failed execution may retain a partial `present` receipt. Legacy version-1 reconciliation records without this additive field remain readable and project `unknown` rather than optimistic success.
 
+An `unknown` prompt or skill lookup also carries `evictedThrough` (epoch ms). The host keeps the newest 512 terminal records per kind and trims the oldest first; `evictedThrough` is the latest `terminalAt` it may have trimmed, and never earlier than when the running host created its ledger, because records from an earlier process are only known if they were reloaded. A record terminates after it is accepted, so a client that recorded when it submitted a clientRef can treat `unknown` with `evictedThrough` earlier than that submission time as proof that this session never accepted it. A later or missing `evictedThrough` proves nothing.
+
 Callers that must recover from a lost acknowledgement should assign one fresh
 `clientRef` (a trimmed, non-empty string of at most 128 characters) to each
 logical prompt, then reconcile through the broker-bound CLI:

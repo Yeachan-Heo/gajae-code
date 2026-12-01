@@ -33,6 +33,13 @@ export interface TurnResultPage {
 	startedAt?: number;
 	terminalAt?: number;
 	receiptState?: TurnResultReceiptState;
+	/**
+	 * Present on `unknown`: epoch ms through which this session's records may
+	 * have been trimmed by the terminal capacity limit (or predate the running
+	 * host). A clientRef whose acceptance could only be later than this was
+	 * never accepted by this session.
+	 */
+	evictedThrough?: number;
 	outcome?: unknown;
 	content?: TurnResultContent;
 	error?: TurnResultError;

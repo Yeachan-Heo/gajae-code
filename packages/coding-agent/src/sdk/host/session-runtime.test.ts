@@ -948,7 +948,11 @@ test("a failed acceptance persist rolls back the provisional record and reservat
 		"accept persist failed",
 	);
 	reconciliation.release("prompt", "accept-failed-ref");
-	expect(reconciliation.lookup("prompt", first)).toEqual({ status: "unknown", receiptState: "unknown" });
+	expect(reconciliation.lookup("prompt", first)).toEqual({
+		status: "unknown",
+		receiptState: "unknown",
+		evictedThrough: expect.any(Number),
+	});
 
 	const retry = { commandId: "accept-retry-command", turnId: "accept-retry-turn" };
 	reconciliation.admit("prompt", "accept-failed-ref");
@@ -1854,6 +1858,7 @@ test("capacity eviction still releases the clientRef and reports honest unknown"
 	reconciliation.admit("prompt", "capacity-ref-1");
 	await reconciliation.noteAccepted("prompt", first, "capacity-ref-1");
 	await reconciliation.noteTransition("prompt", first, { type: "agent_end" });
+	const firstTerminalAt = (reconciliation.lookup("prompt", first) as { terminalAt: number }).terminalAt;
 	const TERMINAL_CAPACITY = 512;
 	for (let index = 2; index <= TERMINAL_CAPACITY + 1; index++) {
 		const correlation = { commandId: `capacity-command-${index}`, turnId: `capacity-turn-${index}` };
@@ -1864,10 +1869,11 @@ test("capacity eviction still releases the clientRef and reports honest unknown"
 			content: { version: 1, type: "text", text: "completed", byteLength: 9, truncated: false },
 		});
 	}
-	expect(reconciliation.lookup("prompt", { clientRef: "capacity-ref-1" })).toEqual({
-		status: "unknown",
-		receiptState: "unknown",
-	});
+	const evicted = reconciliation.lookup("prompt", { clientRef: "capacity-ref-1" }) as Record<string, unknown>;
+	expect(evicted).toEqual({ status: "unknown", receiptState: "unknown", evictedThrough: expect.any(Number) });
+	// The watermark covers the trimmed record, so a client cannot read this
+	// unknown as "never accepted" (gajae-way#910).
+	expect(evicted.evictedThrough as number).toBeGreaterThanOrEqual(firstTerminalAt);
 	expect(() => reconciliation.admit("prompt", "capacity-ref-1")).not.toThrow();
 	const retained = {
 		commandId: `capacity-command-${TERMINAL_CAPACITY + 1}`,

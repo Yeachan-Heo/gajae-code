@@ -1188,18 +1188,23 @@ export function createInvocationReconciliation(
 	const PENDING_TERMINAL_OUTCOME_RETRIES = 3;
 	const PENDING_TERMINAL_OUTCOME_RETRY_DELAY_MS = 25;
 	const records = new Map<string, InvocationRecord>();
+	// Per-kind eviction watermark: every record this ledger can no longer report
+	// terminated at or before it. Records from an earlier process are only
+	// known through hydrate, and they all terminated before this ledger existed,
+	// so the watermark starts at creation; the capacity trim only raises it. A
+	// clientRef reported `unknown` that could only have been accepted after the
+	// watermark was never accepted here (#910 in gajae-way).
+	const createdAt = Date.now();
+	const evictedThrough = new Map<"prompt" | "skill", number>([
+		["prompt", createdAt],
+		["skill", createdAt],
+	]);
 	const reservations = new Map<string, InvocationKind>();
 	const admissions = new PreflightAdmissionLedger();
 	const reservationCounts = new Map<InvocationKind, number>([
 		["prompt", 0],
 		["skill", 0],
 		["steer", 0],
-	]);
-	// Watermark of the largest terminalAt of any evicted record per kind.
-	// Null means nothing has been evicted. Never decreases.
-	const evictedThrough = new Map<"prompt" | "skill", number | null>([
-		["prompt", null],
-		["skill", null],
 	]);
 	const key = (kind: InvocationKind, correlation: InvocationCorrelation) =>
 		`${kind}:${correlation.commandId}:${correlation.turnId}`;
@@ -1320,13 +1325,9 @@ export function createInvocationReconciliation(
 			try {
 				options.onPersistenceInstrumentationForTests?.({ at: Date.now(), phase: "started", substep: "writeFile" });
 			} catch {}
-			const watermarksToWrite: Record<string, number | null> = {};
-			for (const kind of ["prompt", "skill"] as const) {
-				watermarksToWrite[kind] = evictedThrough.get(kind) ?? null;
-			}
 			await fs.writeFile(
 				temporary,
-				JSON.stringify({ version: 1, sessionId: options.sessionId, records: [...snapshot], evictedThrough: watermarksToWrite }),
+				JSON.stringify({ version: 1, sessionId: options.sessionId, records: [...snapshot] }),
 				{ encoding: "utf8", mode: 0o600 },
 			);
 			try {
@@ -1384,15 +1385,9 @@ export function createInvocationReconciliation(
 						record.kind === kind && record.terminalAt !== undefined && !pendingTerminalVisibility.has(recordKey),
 				)
 				.sort(([, left], [, right]) => (left.terminalAt as number) - (right.terminalAt as number));
-			const toEvict = terminal.slice(0, Math.max(0, terminal.length - TERMINAL_CAPACITY));
-			for (const [recordKey, record] of toEvict) {
+			for (const [recordKey, record] of terminal.slice(0, Math.max(0, terminal.length - TERMINAL_CAPACITY))) {
 				records.delete(recordKey);
-				// Update watermark: track the largest terminalAt of evicted records
-				const currentWatermark = evictedThrough.get(kind);
-				const recordTerminalAt = record.terminalAt as number;
-				if (currentWatermark === null || recordTerminalAt > currentWatermark) {
-					evictedThrough.set(kind, recordTerminalAt);
-				}
+				evictedThrough.set(kind, Math.max(evictedThrough.get(kind)!, record.terminalAt as number));
 			}
 		}
 	};
@@ -1408,14 +1403,8 @@ export function createInvocationReconciliation(
 	};
 	const hydrate = async (): Promise<void> => {
 		if (store) {
-			const loaded = (await store.load()) as (SdkOnlyInvocationRecord & { evictedThrough?: Record<string, number | null> })[];
-			let storeEvictedThrough: Record<string, number | null> | undefined;
+			const loaded = (await store.load()) as SdkOnlyInvocationRecord[];
 			for (const candidate of loaded) {
-				// Extract watermarks from the first record or metadata entry
-				if ((candidate as unknown as { evictedThrough?: unknown }).evictedThrough !== undefined) {
-					storeEvictedThrough = (candidate as unknown as { evictedThrough?: Record<string, number | null> }).evictedThrough;
-					continue;
-				}
 				if (candidate.kind !== "prompt" && candidate.kind !== "skill") continue;
 				if (!candidate.commandId || !candidate.turnId || typeof candidate.acceptedAt !== "number") continue;
 				const kind = candidate.kind as InvocationKind;
@@ -1431,15 +1420,6 @@ export function createInvocationReconciliation(
 				if (record.status === "failed") record.error = sanitizePromptFailure(record.error);
 				records.set(key(kind, candidate), canonicalizeHydratedDiagnostics(record));
 			}
-			// Load watermarks from store or initialize to null for legacy stores
-			for (const kind of ["prompt", "skill"] as const) {
-				if (storeEvictedThrough && typeof storeEvictedThrough[kind] === "number") {
-					evictedThrough.set(kind, storeEvictedThrough[kind]);
-				} else if (!storeEvictedThrough) {
-					// Legacy store: conservatively initialize to load time
-					evictedThrough.set(kind, Date.now());
-				}
-			}
 			cleanup();
 			return;
 		}
@@ -1451,24 +1431,9 @@ export function createInvocationReconciliation(
 			if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
 			throw error;
 		}
-		const parsed = JSON.parse(raw) as { version?: unknown; sessionId?: unknown; records?: unknown; evictedThrough?: unknown };
+		const parsed = JSON.parse(raw) as { version?: unknown; sessionId?: unknown; records?: unknown };
 		if (parsed.version !== 1 || parsed.sessionId !== options.sessionId || !Array.isArray(parsed.records))
 			throw new Error("Invalid SDK reconciliation store.");
-		// Load persisted watermarks if present, otherwise initialize conservatively
-		if (typeof parsed.evictedThrough === "object" && parsed.evictedThrough !== null) {
-			const storedWatermarks = parsed.evictedThrough as Record<string, unknown>;
-			for (const kind of ["prompt", "skill"] as const) {
-				if (typeof storedWatermarks[kind] === "number") {
-					evictedThrough.set(kind, storedWatermarks[kind]);
-				}
-			}
-		} else {
-			// Legacy store: conservatively initialize to load time
-			const now = Date.now();
-			for (const kind of ["prompt", "skill"] as const) {
-				evictedThrough.set(kind, now);
-			}
-		}
 		for (const candidate of parsed.records) {
 			if (!candidate || typeof candidate !== "object") continue;
 			const record = candidate as InvocationRecord;
@@ -2010,7 +1975,10 @@ export function createInvocationReconciliation(
 		},
 		lookup(kind, selector) {
 			const found = find(kind, selector);
-			if (!found) return { status: "unknown", receiptState: "unknown", evictedThrough: evictedThrough.get(kind as "prompt" | "skill") ?? null };
+			if (!found)
+				return kind === "steer"
+					? { status: "unknown", receiptState: "unknown" }
+					: { status: "unknown", receiptState: "unknown", evictedThrough: evictedThrough.get(kind)! };
 			const recordKey = key(kind, { commandId: found.commandId, turnId: found.turnId });
 			const record = pendingTerminalVisibility.get(recordKey)?.visibleRecord ?? found;
 			const identity = {

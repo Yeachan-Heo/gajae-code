@@ -6,6 +6,7 @@ import {
 	sanitizePromptFailure,
 } from "../src/sdk/bus/prompt-reconciliation";
 import { CursorRegistry, QueryHandlers, RevisionStore } from "../src/sdk/host/query/index.js";
+import { createInvocationReconciliation } from "../src/sdk/host/session-runtime";
 import { formatPromptFailureForLocalLog } from "../src/sdk/prompt-failure";
 import { SessionHeldError } from "../src/session/session-owner-holder";
 
@@ -569,5 +570,63 @@ describe("turn.result query handler and retained aliases", () => {
 		const h = new QueryHandlers(restricted as never, "s1", store, cursors);
 		const response = await h.dispatch({ query: "turn.prompt_status", input: { clientRef: "r" }, connectionId: "c" });
 		expect(response).toMatchObject({ ok: false, error: { code: "operation_not_session_owned" } });
+	});
+});
+
+describe("turn.result evictedThrough watermark (gajae-way#910)", () => {
+	// The host's default turn.result surface is `reconciliation.lookupResult`.
+	function served() {
+		const reconciliation = createInvocationReconciliation();
+		const h = handlers(selector => reconciliation.lookupResult(selector.kind, selector));
+		const query = async (clientRef: string) =>
+			(await h.dispatch({ query: "turn.result", input: { kind: "prompt", clientRef }, connectionId: "c" })) as {
+				ok: boolean;
+				result: Record<string, unknown>;
+			};
+		const complete = async (i: number) => {
+			const correlation = { commandId: `cmd-${i}`, turnId: `turn-${i}` };
+			reconciliation.admit("prompt", `ref-${i}`);
+			await reconciliation.noteAccepted("prompt", correlation, `ref-${i}`);
+			await reconciliation.noteTransition("prompt", correlation, {
+				type: "agent_end",
+				outcome: { kind: "stopped", reason: "end_turn", provenance: "agent" },
+			});
+		};
+		return { reconciliation, query, complete };
+	}
+
+	it("an unknown clientRef reports the ledger's creation time when nothing has been trimmed", async () => {
+		const before = Date.now();
+		const { query } = served();
+		const after = Date.now();
+		const response = await query("never-submitted");
+		expect(response.ok).toBe(true);
+		expect(response.result).toMatchObject({ status: "unknown", receiptState: "unknown" });
+		expect(response.result.evictedThrough).toBeGreaterThanOrEqual(before);
+		expect(response.result.evictedThrough).toBeLessThanOrEqual(after);
+	});
+
+	it("a prompt trimmed by the terminal capacity reads unknown with a watermark at or after its terminalAt", async () => {
+		const { query, complete } = served();
+		await complete(0);
+		const terminalAt = (await query("ref-0")).result.terminalAt as number;
+		expect(typeof terminalAt).toBe("number");
+		for (let i = 1; i <= 512; i++) await complete(i);
+		const trimmed = await query("ref-0");
+		expect(trimmed.result).toMatchObject({ status: "unknown", receiptState: "unknown" });
+		expect(trimmed.result.evictedThrough).toBeGreaterThanOrEqual(terminalAt);
+		// The oldest retained record ended no earlier than the watermark.
+		const retained = (await query("ref-1")).result;
+		expect(retained.status).not.toBe("unknown");
+		expect(retained.terminalAt as number).toBeGreaterThanOrEqual(trimmed.result.evictedThrough as number);
+	});
+
+	it("the watermark never moves backwards", async () => {
+		const { query, complete } = served();
+		for (let i = 0; i <= 512; i++) await complete(i);
+		const first = (await query("missing")).result.evictedThrough as number;
+		for (let i = 513; i <= 520; i++) await complete(i);
+		const second = (await query("missing")).result.evictedThrough as number;
+		expect(second).toBeGreaterThanOrEqual(first);
 	});
 });

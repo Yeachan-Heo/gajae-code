@@ -159,6 +159,13 @@ export interface TurnPromptReconciliationFailed extends TurnPromptReconciliation
 export interface TurnPromptReconciliationUnknown {
 	status: "unknown";
 	receiptState: Extract<ReceiptState, "unknown">;
+	/**
+	 * Present on `unknown`: epoch ms through which this session's records may
+	 * have been trimmed by the terminal capacity limit (or predate the running
+	 * host). A clientRef whose acceptance could only be later than this was
+	 * never accepted by this session.
+	 */
+	evictedThrough?: number;
 }
 
 export type TurnPromptReconciliation =
