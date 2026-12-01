@@ -176,14 +176,12 @@ try {
 	await gates.get(scenario === "finalize" ? "publish" : "append")!.promise;
 	phase = "append";
 	send("appending");
-	const outcome = await legacyAppend(manager, {
-		role: "user",
-		content: `branch ${worker}`,
-		timestamp: worker === "a" ? 2 : 3,
-	});
+	const branch = { role: "user" as const, content: `branch ${worker}`, timestamp: worker === "a" ? 2 : 3 };
+	const outcome = await legacyAppend(manager, branch);
 	send(outcome.kind === "appended" ? "appended" : "append-refused", {
 		outcome,
 		id: outcome.kind === "appended" ? outcome.id : undefined,
+		attemptedId: getSessionMessageEntryId(branch) ?? null,
 		leaf: manager.getLeafId(),
 		logicalId: manager.getSessionId(),
 		bytes: await Bun.file(file).text(),
