@@ -22543,7 +22543,6 @@ export class AgentSession {
 			this.#cancelOwnAsyncJobs();
 			this.#closeAllProviderSessions("new session");
 			this.#rebindProviderSessionState(new Map());
-			this.#dropQueuedWorkForSessionTransition();
 			this.#resetActiveSdkRunOwnership();
 			if (!options?.drop) await this.sessionManager.flushBeforeLeaving();
 			const noLeasePreviousSessionIdentity = this.sessionManager.getSessionId();
@@ -22559,6 +22558,10 @@ export class AgentSession {
 					throw new Error("Exact MCP control retirement changed before session adoption");
 				this.#commitPreparedSessionWithExactMcpBoundary(prepared);
 				this.#commitSessionTransition();
+				// The predecessor's queued work is settled and dropped only now: a /new refused before this
+				// point keeps the predecessor, its todos and its executable queues, and a retry carries them
+				// (#3138). Nothing is reported removed that may still run.
+				this.#dropQueuedWorkForSessionTransition();
 				await exactRetirement?.commit();
 				// Endpoint identity committed to the successor: re-register the
 				// manager so post-transition lineage bindings resolve and owned
