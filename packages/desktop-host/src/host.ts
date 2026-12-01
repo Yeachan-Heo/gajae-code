@@ -476,10 +476,28 @@ function latchedCopy(session: AgentSession): LatchedCopy | undefined {
 /** A request that arrives once a Release has committed to releasing the conversation. */
 const RELEASING =
 	"This conversation is being released from the app, so nothing new can start in it. Continue here to write it in the app again.";
-/** How long a Release waits for inputs still being admitted, or settling, before it releases the claim. */
-const RELEASE_SETTLE_MS = 5_000;
 /** How long a Release waits for the run, a shell command and the final view to stop and settle. */
 const RELEASE_STOP_MS = 5_000;
+/** How long a Release waits for inputs still being admitted, or settling, before it releases the claim. */
+const RELEASE_SETTLE_MS = 5_000;
+/** A Release's two waits, in milliseconds. */
+interface ReleaseBudget {
+	stopMs: number;
+	settleMs: number;
+}
+const RELEASE_BUDGET: ReleaseBudget = { stopMs: RELEASE_STOP_MS, settleMs: RELEASE_SETTLE_MS };
+/**
+ * A remote close's Release fits inside the broker's wait for the conversation to be let go of
+ * (7 s), itself inside the remote client's default request timeout (10 s): at most 3 s to stop
+ * and 1 s to settle, which leaves time to save the final view and end the claim.
+ */
+const REMOTE_RELEASE_BUDGET: ReleaseBudget = { stopMs: 3_000, settleMs: 1_000 };
+/**
+ * The SDK answers an accepted remote close and then calls the shutdown hook, delivered or not, at
+ * once. An acceptance that no shutdown call followed within this window is forgotten, so a later
+ * shutdown call (an extension's, say) does not release the conversation for it.
+ */
+const REMOTE_CLOSE_ACCEPTANCE_MS = 5_000;
 /** A Release that could not stop the conversation in time releases nothing; the user can try again. */
 const STILL_STOPPING = "The conversation is still stopping. Try Release again.";
 /**
@@ -621,7 +639,7 @@ interface LiveSession extends SessionCandidate {
 	 * A broker close through this conversation's endpoint was accepted; it is released once answered.
 	 * An idle-fenced one (`ifIdle`) still stops nothing then.
 	 */
-	remoteClosing?: { ifIdle: boolean };
+	remoteClosing?: { ifIdle: boolean; timer: Timer };
 	/** When a turn a remote client started (through the endpoint) last ran. */
 	remoteActivityAt?: number;
 	/** Whether the turn that started last was a remote client's. */
@@ -3194,6 +3212,7 @@ export class DesktopHost {
 		metadata: SavedSession,
 		confirm: boolean,
 		arrival: number,
+		budget = RELEASE_BUDGET,
 	): Promise<DesktopReleaseResult> {
 		// One release at a time: a Release already releasing this conversation finishes first.
 		for (let pending = this.#releasing.get(metadata.id); pending; pending = this.#releasing.get(metadata.id))
@@ -3219,7 +3238,7 @@ export class DesktopHost {
 			// Committed. Like a Stop, this ends anything an earlier input would start: every input that
 			// arrived before it is refused or handed back.
 			this.#recordRunStop(metadata.id, arrival);
-			return await this.#releaseWriter(metadata, live, stopping !== undefined, arrival);
+			return await this.#releaseWriter(metadata, live, stopping !== undefined, arrival, budget);
 		} finally {
 			if (this.#releasing.get(metadata.id) === release.promise) this.#releasing.delete(metadata.id);
 			release.resolve();
@@ -3231,13 +3250,14 @@ export class DesktopHost {
 		found: LiveSession | undefined,
 		stopping: boolean,
 		arrival: number,
+		releaseBudget: ReleaseBudget,
 	): Promise<DesktopReleaseResult> {
 		let live = found;
 		if (live) {
 			// Stopping is bounded like a workspace close's abort: a wedged run fails this Release
 			// with "still stopping" (the fence lifts and nothing is released) instead of leaving the
 			// conversation refused until restart.
-			const stopBudget = AbortSignal.timeout(RELEASE_STOP_MS);
+			const stopBudget = AbortSignal.timeout(releaseBudget.stopMs);
 			const stopped = live;
 			// Only running out of the budget means "still stopping". The stop itself is this
 			// Release's own work, so its failure is the answer; the other waits join work another
@@ -3269,7 +3289,7 @@ export class DesktopHost {
 			if (stopped.sdk.isStreaming) await within(stopped.sdk.waitForIdle());
 			// Inputs still being admitted (a delivery record, an input hook, the SDK's admission) are
 			// refused or handed back against the recorded stop; let them finish against this session.
-			const budget = AbortSignal.timeout(RELEASE_SETTLE_MS);
+			const budget = AbortSignal.timeout(releaseBudget.settleMs);
 			await bounded(Promise.allSettled([...(this.#inputs.get(metadata.id) ?? [])]), budget).catch(() => {});
 			// The Stop's sweep, and the queued branch's own check after it, handed back what no run took.
 			// Let the inputs the run took settle from this session's transcript before it is disposed.
@@ -3366,22 +3386,34 @@ export class DesktopHost {
 		if (this.#closed || this.#live.get(live.metadata.id) !== live || this.#releasing.has(live.metadata.id)) return;
 		if (request.ifIdle && (live.busy || this.#releaseWouldStop(live) !== undefined))
 			throw Object.assign(new Error("Session is not idle."), { code: "busy" });
-		live.remoteClosing = { ifIdle: request.ifIdle };
+		if (live.remoteClosing) clearTimeout(live.remoteClosing.timer);
+		const closing = {
+			ifIdle: request.ifIdle,
+			// Forgotten unless the SDK's shutdown call follows the answer (REMOTE_CLOSE_ACCEPTANCE_MS).
+			timer: setTimeout(() => {
+				if (live.remoteClosing === closing) live.remoteClosing = undefined;
+			}, REMOTE_CLOSE_ACCEPTANCE_MS),
+		};
+		closing.timer.unref?.();
+		live.remoteClosing = closing;
 	}
 	/**
 	 * Releases a conversation whose remote close was accepted and answered. An idle-fenced close
 	 * releases without confirmation, so work that started meanwhile keeps it (the broker then
-	 * reports the close as not taken); any other close is a confirmed Release.
+	 * reports the close as not taken); any other close is a confirmed Release. Both run on the
+	 * remote budget, inside the broker's wait (`REMOTE_RELEASE_BUDGET`).
 	 */
 	#remoteRelease(live: LiveSession): void {
 		const closing = live.remoteClosing;
 		if (!closing) return;
+		clearTimeout(closing.timer);
 		live.remoteClosing = undefined;
 		if (this.#closed || this.#live.get(live.metadata.id) !== live) return;
-		void this.#releaseConversation(live.metadata, !closing.ifIdle, ++this.#arrivals).catch(error =>
-			logger.error("Desktop could not release a conversation a remote client closed", {
-				error: this.#diagnostic(error),
-			}),
+		void this.#releaseConversation(live.metadata, !closing.ifIdle, ++this.#arrivals, REMOTE_RELEASE_BUDGET).catch(
+			error =>
+				logger.error("Desktop could not release a conversation a remote client closed", {
+					error: this.#diagnostic(error),
+				}),
 		);
 	}
 	/**
