@@ -173,6 +173,50 @@ describe.if(supported)("factory claims", () => {
 		expect(await state(manager.getSessionId())).toBe("free");
 	});
 
+	it("a strict close that throws after its writer closed releases the claims: nothing more is written", async () => {
+		const place = await workspace();
+		const manager = keep(SessionManager.create(place.cwd, place.destination));
+		manager.appendMessage(user("before the close"));
+		await manager.ensureOnDisk();
+		expect(await sessionClaimSetOf(manager).settled()).toBe("claimed");
+		// Once the close has begun, the first read of whether the session persists fails. The close
+		// reads it only after the writer is closed, in its last steps.
+		const persists = Object.getOwnPropertyDescriptor(manager, "persist");
+		let closing = false;
+		const readers = vi.spyOn(manager, "joinCwdReaders").mockImplementation(async () => {
+			closing = true;
+		});
+		Object.defineProperty(manager, "persist", {
+			configurable: true,
+			get: () => {
+				if (closing) throw new Error("late close step failed");
+				return persists?.value;
+			},
+		});
+		await expect(manager.closeStrict()).rejects.toThrow("late close step failed");
+		if (persists) Object.defineProperty(manager, "persist", persists);
+		readers.mockRestore();
+		expect(await state(manager.getSessionId())).toBe("free");
+	});
+
+	it("a strict close that throws before its writer closed keeps the claims for its retry", async () => {
+		const place = await workspace();
+		const manager = keep(SessionManager.create(place.cwd, place.destination));
+		manager.appendMessage(user("before the close"));
+		await manager.ensureOnDisk();
+		expect(await sessionClaimSetOf(manager).settled()).toBe("claimed");
+		const readers = vi.spyOn(manager, "joinCwdReaders").mockImplementation(async () => {
+			throw new Error("cwd readers failed");
+		});
+		await expect(manager.closeStrict()).rejects.toThrow("cwd readers failed");
+		readers.mockRestore();
+		// The writer is still open and could still write, so no other process may take the session.
+		expect(await state(manager.getSessionId())).toBe("held");
+		// The retry closes it, and then lets the claims go.
+		expect((await manager.closeStrict()).kind).toBe("closed");
+		expect(await state(manager.getSessionId())).toBe("free");
+	});
+
 	it("observe: a session held elsewhere, or a lock failure enforce would refuse, opens without a claim and is counted", async () => {
 		const place = await workspace();
 		const { file, id } = await committed(place);

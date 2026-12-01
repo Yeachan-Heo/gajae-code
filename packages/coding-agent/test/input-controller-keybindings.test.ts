@@ -285,8 +285,7 @@ async function createContext(options?: {
 			getSessionId() {
 				return "test-session-id";
 			},
-			getLeafId: () => null,
-			getBranch: () => [],
+			getBranchGeneration: () => 0,
 		} as unknown as InteractiveModeContext["sessionManager"],
 		locallySubmittedUserSignatures: new Set<string>(),
 		isKnownSlashCommand: () => false,

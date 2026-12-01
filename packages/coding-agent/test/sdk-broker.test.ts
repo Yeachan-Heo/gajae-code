@@ -1621,8 +1621,12 @@ describe("SDK broker identity and discovery", () => {
 		const dir = await temp();
 		const readFile = fs.readFile;
 		const rollbackFailure = Object.assign(new Error("EIO rollback read"), { code: "EIO" });
+		// Publication reads broker.json by name twice: first to confirm it is still the
+		// record this broker wrote, then again in rollback. Only the rollback read fails,
+		// so the native open is what refuses acquisition.
+		let brokerRecordReads = 0;
 		const spy = vi.spyOn(fs, "readFile").mockImplementation((async (file: string, ...rest: unknown[]) => {
-			if (String(file).endsWith("broker.json")) throw rollbackFailure;
+			if (String(file).endsWith("broker.json") && ++brokerRecordReads > 1) throw rollbackFailure;
 			return (readFile as (f: string, ...r: unknown[]) => Promise<unknown>)(file, ...rest);
 		}) as typeof fs.readFile);
 		try {

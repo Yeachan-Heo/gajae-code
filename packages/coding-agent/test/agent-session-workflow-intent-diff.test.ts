@@ -315,6 +315,35 @@ describe("AgentSession workflow intent-diff tracking", () => {
 		}
 	});
 
+	it("withdraws a queued steer refused after enqueue, keeping it out of the queue and intent tracking", async () => {
+		const entered = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		let maintenance: Promise<unknown> | undefined;
+		try {
+			session.agent.state.isStreaming = true;
+			const refused = session.prompt("fix the direct null check", {
+				streamingBehavior: "steer",
+				// A transition that keeps the queue (MCP control here) is admitted while the steer is
+				// being accepted, after the message was already queued.
+				onPreflightAcceptCommit: async () => {
+					maintenance = session.withMcpControlAdmission(session.sessionLifecycle.generation, async () => {
+						entered.resolve();
+						await release.promise;
+					});
+					await entered.promise;
+				},
+			});
+
+			await expect(refused).rejects.toMatchObject({ name: "AgentBusyError", code: "busy" });
+			expect(session.getQueuedMessages().steering).toEqual([]);
+			expect(workflowIntentEntries()).toEqual([]);
+		} finally {
+			release.resolve();
+			await maintenance;
+			session.agent.state.isStreaming = false;
+		}
+	});
+
 	it("keeps preflight-cancelled prompts out of workflow intent tracking", async () => {
 		const controller = new AbortController();
 		let releaseRefresh!: () => void;
