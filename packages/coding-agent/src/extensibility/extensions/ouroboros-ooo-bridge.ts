@@ -4,7 +4,6 @@ import { canonicalEnvKey } from "@gajae-code/utils/env-file";
 import type { ExecResult } from "../../exec/exec";
 import type { MCPServerConnection, MCPToolCallResult } from "../../runtime-mcp";
 import { callTool, connectToServer, disconnectServer } from "../../runtime-mcp";
-import { isSessionResetSlashCommand } from "../../slash-commands/builtin-registry";
 import { createExactPrefixCommandBridge } from "./prefix-command-bridge";
 import type { ExtensionContext, InputEvent, InputEventResult } from "./types";
 
@@ -277,12 +276,10 @@ export function createOuroborosOooBridge(options: OuroborosOooBridgeOptions = {}
 
 	const handler = async (event: InputEvent, ctx: ExtensionContext): Promise<InputEventResult> => {
 		if (event.source !== undefined && event.source !== "interactive") return {};
-		if (isBuiltInControlInput(event.text)) {
-			// Reset exactly when GJC will run the input as a session reset: the same parser (`/clear:` is
-			// `/clear`), alias (`/quit` is `/exit`) and argument rules (`/clear note` is a prompt).
-			if (isSessionResetSlashCommand(event.text)) await resetInterview();
-			return {};
-		}
+		// Slash commands and the continue controls stay GJC's. A reset is never inferred from this text:
+		// it may be sent as a prompt, or refused. The extension calls `reset()` from the session's
+		// lifecycle events (`session_context_clear`, `session_switch`, `session_shutdown`) instead.
+		if (isBuiltInControlInput(event.text)) return {};
 		const argument = interviewArgument(event.text);
 		const explicitInterview = argument !== undefined;
 		if (explicitInterview) interviewCaptureActive = true;

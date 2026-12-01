@@ -10,7 +10,11 @@ Extensions register an `input` handler:
 import { createOuroborosOooBridge } from "@gajae-code/coding-agent/extensibility/extensions";
 
 export default function activate(gjc) {
-  gjc.on("input", createOuroborosOooBridge());
+  const bridge = createOuroborosOooBridge();
+  gjc.on("input", bridge);
+  gjc.on("session_switch", () => bridge.reset());
+  gjc.on("session_context_clear", () => bridge.reset());
+  gjc.on("session_shutdown", () => bridge.reset());
 }
 ```
 
@@ -48,7 +52,7 @@ Runner timeout aborts the handler context signal. The bridge passes that signal 
 
 Slash-prefixed UI commands bypass interview capture. The bare continue controls `.` and `c` also remain GJC controls; other ordinary text remains a valid interview answer.
 
-The installed example also registers `session_switch` disposal because GJC reuses one `ExtensionRunner` across `/new`, `/drop`, resume, and fork transitions. Session-changing input controls reset immediately, including `/clear`. The bridge resets on exactly the input GJC dispatches as `/clear`, `/new`, `/drop` or `/exit`, using GJC's own slash-command classifier, so `/clear:` and the `/quit` alias reset while `/clear note`, which GJC sends as a prompt, does not. The lifecycle hook covers identity changes initiated outside the input path. Interview startup and continuation calls share one FIFO operation chain: a second submission during startup is claimed and waits for the session ID, while overlapping answers issue one MCP call at a time against the latest settled state. Every queue entry is bound to the lifecycle generation at submission, so resets consume predecessor-generation entries—including explicit `ooo interview` starts—without calling MCP in the successor session.
+The bridge never infers a reset from input text: text cannot say whether GJC will run it as a reset (`/clear note` and a `/clear` sent with the queued follow-up shortcut go to the model as prompts) or whether the reset will succeed. Resets come from the session's lifecycle events instead, which the installed example wires to `bridge.reset()`: `session_switch` for `/new`, `/drop`, resume and fork (GJC reuses one `ExtensionRunner` across them), `session_context_clear` for every successful context clear (`/clear` in any spelling, SDK or remote `context.clear`, an extension's `ctx.clearContext()`), and `session_shutdown` for `/exit`. A refused or failed clear emits nothing and leaves the interview in place. A bridge file that registers only `input`, or only `input` and `session_switch`, no longer resets on `/clear`; reinstall the example from a commit that registers `session_context_clear`. Interview startup and continuation calls share one FIFO operation chain: a second submission during startup is claimed and waits for the session ID, while overlapping answers issue one MCP call at a time against the latest settled state. Every queue entry is bound to the lifecycle generation at submission, so resets consume predecessor-generation entries—including explicit `ooo interview` starts—without calling MCP in the successor session.
 
 ## Recursion guard
 

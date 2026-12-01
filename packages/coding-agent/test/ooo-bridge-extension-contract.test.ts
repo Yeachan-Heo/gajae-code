@@ -281,7 +281,12 @@ describe("ooo bridge extension contract", () => {
 			pi: { createOuroborosOooBridge },
 		} as unknown as ExtensionAPI);
 
-		expect(registrations.map(registration => registration.event)).toEqual(["input", "session_switch"]);
+		expect(registrations.map(registration => registration.event)).toEqual([
+			"input",
+			"session_switch",
+			"session_context_clear",
+			"session_shutdown",
+		]);
 		const handler = registrations.find(registration => registration.event === "input")?.handler as ExtensionHandler<
 			InputEvent,
 			InputEventResult
@@ -385,7 +390,7 @@ describe("ooo bridge extension contract", () => {
 		expect(invoke.mock.calls[2]?.[2]).toEqual({ cwd: ctx.cwd, initial_context: "Fresh" });
 	});
 
-	it("bypasses UI controls, resets session controls, and preserves ordinary answers", async () => {
+	it("bypasses UI controls, resets only through reset(), and preserves ordinary answers", async () => {
 		const connection = { name: "controls" } as MCPServerConnection;
 		const invoke = vi
 			.fn<typeof runtimeMcpModule.callTool>()
@@ -410,11 +415,13 @@ describe("ooo bridge extension contract", () => {
 		const ctx = context();
 
 		await handler(input("ooo interview Controls", "interactive"), ctx);
-		for (const control of ["/help", ".", "c"]) {
+		for (const control of ["/help", ".", "c", "/clear"]) {
 			expect(await handler(input(control, "interactive"), ctx)).toEqual({});
 		}
 		expect(invoke).toHaveBeenCalledTimes(1);
-		expect(await handler(input("/clear", "interactive"), ctx)).toEqual({});
+		expect(disconnect).not.toHaveBeenCalled();
+		// The extension calls reset() from the session's lifecycle events.
+		await handler.reset();
 		expect(disconnect).toHaveBeenCalledWith(connection);
 		expect(await handler(input("ordinary prompt", "interactive"), ctx)).toEqual({});
 
@@ -430,55 +437,16 @@ describe("ooo bridge extension contract", () => {
 		});
 	});
 
-	for (const reset of ["/clear", "/clear:"]) {
-		it(`resets on ${reset} while an interview answer is pending, so its late result restores nothing`, async () => {
-			const connection = { name: "pending-reset" } as MCPServerConnection;
-			const pendingAnswer = Promise.withResolvers<MCPToolCallResult>();
-			const invoke = vi
-				.fn<typeof runtimeMcpModule.callTool>()
-				.mockResolvedValueOnce({
-					content: [{ type: "text", text: "Session interview_pending_reset\n\nFirst question?" }],
-					_meta: { session_id: "interview_pending_reset", phase: "start" },
-				})
-				.mockImplementationOnce(() => pendingAnswer.promise);
-			const disconnect = vi.fn(async () => {});
-			const handler = createOuroborosOooBridge({
-				connect: vi.fn(async () => connection),
-				callTool: invoke,
-				disconnect,
-			});
-			const ctx = context();
-
-			await handler(input("ooo interview Pending reset", "interactive"), ctx);
-			const answer = handler(input("pending answer", "interactive"), ctx);
-			for (let attempt = 0; invoke.mock.calls.length < 2 && attempt < 100; attempt++) await Bun.sleep(1);
-			expect(invoke).toHaveBeenCalledTimes(2);
-			expect(await handler(input(reset, "interactive"), ctx)).toEqual({});
-			expect(disconnect).toHaveBeenCalledWith(connection);
-			pendingAnswer.resolve({
-				content: [{ type: "text", text: "Session interview_pending_reset\n\nStale question?" }],
-				_meta: { session_id: "interview_pending_reset", phase: "answer" },
-			});
-			expect(await answer).toEqual({ handled: true });
-
-			// The interview is gone: ordinary input passes through instead of being claimed as an answer.
-			expect(await handler(input("ordinary prompt", "interactive"), ctx)).toEqual({});
-			expect(invoke).toHaveBeenCalledTimes(2);
-		});
-	}
-
-	it("keeps the interview through /clear with arguments, which GJC sends as a prompt, not a reset", async () => {
-		const connection = { name: "clear-with-args" } as MCPServerConnection;
+	it("resets while an interview answer is pending, so its late result restores nothing", async () => {
+		const connection = { name: "pending-reset" } as MCPServerConnection;
+		const pendingAnswer = Promise.withResolvers<MCPToolCallResult>();
 		const invoke = vi
 			.fn<typeof runtimeMcpModule.callTool>()
 			.mockResolvedValueOnce({
-				content: [{ type: "text", text: "Session interview_clear_args\n\nFirst question?" }],
-				_meta: { session_id: "interview_clear_args", phase: "start" },
+				content: [{ type: "text", text: "Session interview_pending_reset\n\nFirst question?" }],
+				_meta: { session_id: "interview_pending_reset", phase: "start" },
 			})
-			.mockResolvedValueOnce({
-				content: [{ type: "text", text: "Session interview_clear_args\n\nNext question?" }],
-				_meta: { session_id: "interview_clear_args", phase: "answer" },
-			});
+			.mockImplementationOnce(() => pendingAnswer.promise);
 		const disconnect = vi.fn(async () => {});
 		const handler = createOuroborosOooBridge({
 			connect: vi.fn(async () => connection),
@@ -487,14 +455,53 @@ describe("ooo bridge extension contract", () => {
 		});
 		const ctx = context();
 
-		await handler(input("ooo interview Clear with args", "interactive"), ctx);
-		expect(await handler(input("/clear note", "interactive"), ctx)).toEqual({});
-		expect(disconnect).not.toHaveBeenCalled();
-		expect(await handler(input("still answering", "interactive"), ctx)).toEqual({
-			handled: true,
-			text: "Session interview_clear_args\n\nNext question?",
+		await handler(input("ooo interview Pending reset", "interactive"), ctx);
+		const answer = handler(input("pending answer", "interactive"), ctx);
+		for (let attempt = 0; invoke.mock.calls.length < 2 && attempt < 100; attempt++) await Bun.sleep(1);
+		expect(invoke).toHaveBeenCalledTimes(2);
+		await handler.reset();
+		expect(disconnect).toHaveBeenCalledWith(connection);
+		pendingAnswer.resolve({
+			content: [{ type: "text", text: "Session interview_pending_reset\n\nStale question?" }],
+			_meta: { session_id: "interview_pending_reset", phase: "answer" },
 		});
+		expect(await answer).toEqual({ handled: true });
+
+		// The interview is gone: ordinary input passes through instead of being claimed as an answer.
+		expect(await handler(input("ordinary prompt", "interactive"), ctx)).toEqual({});
+		expect(invoke).toHaveBeenCalledTimes(2);
 	});
+
+	for (const text of ["/clear", "/clear:", "/clear note", "/new", "/exit"]) {
+		it(`keeps the interview through ${text} as input, which only a lifecycle event can turn into a reset`, async () => {
+			const connection = { name: "slash-input" } as MCPServerConnection;
+			const invoke = vi
+				.fn<typeof runtimeMcpModule.callTool>()
+				.mockResolvedValueOnce({
+					content: [{ type: "text", text: "Session interview_slash_input\n\nFirst question?" }],
+					_meta: { session_id: "interview_slash_input", phase: "start" },
+				})
+				.mockResolvedValueOnce({
+					content: [{ type: "text", text: "Session interview_slash_input\n\nNext question?" }],
+					_meta: { session_id: "interview_slash_input", phase: "answer" },
+				});
+			const disconnect = vi.fn(async () => {});
+			const handler = createOuroborosOooBridge({
+				connect: vi.fn(async () => connection),
+				callTool: invoke,
+				disconnect,
+			});
+			const ctx = context();
+
+			await handler(input("ooo interview Slash input", "interactive"), ctx);
+			expect(await handler(input(text, "interactive"), ctx)).toEqual({});
+			expect(disconnect).not.toHaveBeenCalled();
+			expect(await handler(input("still answering", "interactive"), ctx)).toEqual({
+				handled: true,
+				text: "Session interview_slash_input\n\nNext question?",
+			});
+		});
+	}
 
 	it("canonical ouroboros helper uses the same exact-prefix contract", async () => {
 		const handler = createOuroborosOooBridge();

@@ -1,3 +1,7 @@
 ### Fixed
 
-- The `ooo` interview bridge now resets on every spelling GJC runs as a session reset, such as `/clear:`, not only `/clear` followed by a space or the end of input. A pending interview answer could otherwise restore the interview after the context was cleared. `/clear note`, which GJC sends as a prompt, no longer resets the interview.
+- The `ooo` interview bridge now resets when the session actually changes, from its lifecycle events, instead of guessing from input text. A cleared context resets it in every form: `/clear` in any spelling, such as `/clear:`, and an SDK or remote clear, which previously left a pending interview answer able to restore the interview. Input GJC sends as a prompt, such as `/clear note` or a `/clear` sent with the queued follow-up shortcut, and a refused clear no longer reset the interview.
+
+### Changed
+
+- The example `ooo` bridge extension also registers `session_context_clear` and `session_shutdown`. A bridge file installed from an earlier example resets only on `session_switch` and no longer on `/clear`; reinstall the example to restore `/clear` resets.
