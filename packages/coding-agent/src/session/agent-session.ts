@@ -13718,6 +13718,17 @@ export class AgentSession {
 		return this.agent.state.isStreaming || this.#livePromptsInFlight() > 0;
 	}
 
+	/**
+	 * Whether the run in progress carries a remote client's message, received through this
+	 * session's SDK endpoint: a run started by one (true from its `agent_start`), a run continuing
+	 * one, or a run a remote steer or follow-up joined (true from the moment it is consumed, so from
+	 * the `turn_start` of the turn it opens). A run the embedding started itself, its own queued
+	 * messages and extension-triggered turns are not.
+	 */
+	get isSdkRunActive(): boolean {
+		return this.#activeSdkRunToken !== undefined;
+	}
+
 	/** Native ingress state observed by Broker-owned revision admission. */
 	get isRevisionControlBusy(): boolean {
 		return (

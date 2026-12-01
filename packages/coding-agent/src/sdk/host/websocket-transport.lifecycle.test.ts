@@ -5,7 +5,11 @@ import * as path from "node:path";
 import { SdkClient } from "../client/client";
 import { SESSION_HOST_OBSERVER_CAPABILITY, TURN_STREAM_CAPABILITY } from "./host";
 import { SessionSdkSessionRuntime, type SessionSdkTransport } from "./session-runtime";
-import { createSdkWebSocketTransport, type SdkWebSocketTransportDependencies } from "./websocket-transport";
+import {
+	createSdkWebSocketTransport,
+	type SdkWebSocketTransportDependencies,
+	sdkEndpointAttachedClients,
+} from "./websocket-transport";
 
 async function tempStateRoot(): Promise<string> {
 	return await fs.mkdtemp(path.join(os.tmpdir(), "gjc-sdk-transport-"));
@@ -212,6 +216,35 @@ describe("SDK WebSocket transport lifecycle", () => {
 		} finally {
 			await capable?.close();
 			await legacy?.close();
+			await runtime.stop().catch(() => undefined);
+			await fs.rm(stateRoot, { recursive: true, force: true });
+		}
+	});
+	test("the attached-client count of a served endpoint leaves out observer-only sockets, and ends with the endpoint", async () => {
+		const stateRoot = await tempStateRoot();
+		const sessionId = "attached-clients";
+		const transport = await createSdkWebSocketTransport({ sessionId, stateRoot, token: "token" });
+		const runtime = new SessionSdkSessionRuntime({ transport });
+		let client: SdkClient | undefined;
+		let observer: SdkClient | undefined;
+		try {
+			expect(sdkEndpointAttachedClients(sessionId)).toBeUndefined();
+			const endpoint = await runtime.start();
+			expect(sdkEndpointAttachedClients(sessionId)).toBe(0);
+			client = await SdkClient.connect(endpoint.url, "token", { capabilities: [], reconnectAttempts: 0 });
+			observer = await SdkClient.connect(endpoint.url, "token", {
+				capabilities: [SESSION_HOST_OBSERVER_CAPABILITY],
+				reconnectAttempts: 0,
+			});
+			await waitFor(() => sdkEndpointAttachedClients(sessionId) === 1, "one attached client besides the observer");
+			await client.close();
+			client = undefined;
+			await waitFor(() => sdkEndpointAttachedClients(sessionId) === 0, "the client detaching");
+			await runtime.stop();
+			expect(sdkEndpointAttachedClients(sessionId)).toBeUndefined();
+		} finally {
+			await client?.close();
+			await observer?.close();
 			await runtime.stop().catch(() => undefined);
 			await fs.rm(stateRoot, { recursive: true, force: true });
 		}
