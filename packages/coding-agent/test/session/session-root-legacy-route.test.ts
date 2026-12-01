@@ -318,23 +318,27 @@ describe.skipIf(!supported)("a root session's controls after its first messages"
 	);
 
 	// The native write gave up waiting for another writer's hold before writing anything: a
-	// retryable refusal. No operator stop and nothing latched, so the next write goes through.
+	// retryable refusal. No operator stop and nothing latched, so the next write goes through. Linux
+	// spells it `transcript_busy`; elsewhere the exact replacement's bounded lock wait reports
+	// `destination_busy`, which the store wraps.
 	it.each([
-		"appendExpectedSync",
-		"replaceExpectedIdentitySync",
-	] as const)("transcript_busy from %s is retryable, not a stop", async method => {
+		["appendExpectedSync", "transcript_busy"],
+		["replaceExpectedIdentitySync", "transcript_busy"],
+		["appendExpectedSync", "managed_replace_failed:destination_busy"],
+		["replaceExpectedIdentitySync", "managed_replace_failed:destination_busy"],
+	] as const)("%s failing with %s is retryable, not a stop", async (method, busy) => {
 		const { sessionManager, file } = await prompted("observe");
 		vi.spyOn(ManagedSessionDescendantStore.prototype, method).mockImplementationOnce(() => {
-			throw new Error("transcript_busy");
+			throw new Error(busy);
 		});
 		const before = await Bun.file(file).text();
 		if (method === "appendExpectedSync") {
 			expect(() =>
 				sessionManager.appendMessage({ role: "user", content: "busy entry", timestamp: Date.now() }),
-			).toThrow("transcript_busy");
+			).toThrow(busy);
 			// Not committed: the entry was rolled back.
 			expect(JSON.stringify(sessionManager.getEntries())).not.toContain("busy entry");
-		} else await expect(sessionManager.rewriteEntries()).rejects.toThrow("transcript_busy");
+		} else await expect(sessionManager.rewriteEntries()).rejects.toThrow(busy);
 		expect(await Bun.file(file).text()).toBe(before);
 		expect(sessionManager.getAppendIdentityMismatch()).toBeUndefined();
 		sessionManager.appendMessage({ role: "user", content: "after busy", timestamp: Date.now() });

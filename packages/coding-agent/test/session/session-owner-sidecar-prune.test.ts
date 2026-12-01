@@ -125,6 +125,20 @@ describe.if(supported)("session owner sidecar pruning", () => {
 		expect(await pruneSessionOwnerSidecars()).toBe(1);
 	}, 20_000);
 
+	it("never records a transcript path that is a symlink", async () => {
+		await fs.mkdir(path.join(home, "sessions"));
+		const real = path.join(home, "sessions", "linked.jsonl");
+		const link = path.join(home, "sessions", "link.jsonl");
+		await fs.writeFile(real, `${JSON.stringify({ type: "session", id: "linked" })}\n`);
+		await fs.symlink(real, link);
+		const claimed = await claim("linked");
+		claims.push(claimed);
+		recordSessionTranscript(claimed, link);
+		expect(await fs.readFile(ownersPath("linked", ".session-owner"), "utf8")).toBe("");
+		recordSessionTranscript(claimed, real);
+		expect(await fs.readFile(ownersPath("linked", ".session-owner"), "utf8")).toBe(real);
+	});
+
 	it("never creates the owners directory", async () => {
 		expect(await pruneSessionOwnerSidecars()).toBe(0);
 		expect(await fs.readdir(home)).toEqual([]);

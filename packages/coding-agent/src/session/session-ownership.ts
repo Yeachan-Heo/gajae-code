@@ -27,7 +27,7 @@ import {
 	tryAcquireFileLock,
 } from "@gajae-code/natives";
 import { recordSessionOwnershipCounts } from "@gajae-code/stats/session-ownership";
-import { getStatsDbPath, getTrustedHomeDir, isEnoent, logger } from "@gajae-code/utils";
+import { getStatsDbPath, getTrustedHomeDir, isEnoent, logger, postmortem } from "@gajae-code/utils";
 import { VERSION } from "@gajae-code/utils/cli-metadata";
 import { observeProcess, processIncarnation } from "../sdk/broker/process-incarnation";
 import {
@@ -379,6 +379,12 @@ interface SessionOwnerRegistry {
 	counters?: Map<SessionOwnershipCounter, number>;
 	/** Counts already written to the stats database, and whether the exit write is armed. */
 	persisted?: { readonly counts: Map<SessionOwnershipCounter, number>; armed: boolean };
+	/** Why the process is exiting, from its shutdown cleanup (`postmortem`); the first reason wins. */
+	exitReason?: string;
+	/** This process's fail-open notice, once raised ({@link noteSessionOwnershipFailOpen}). */
+	failOpenNotice?: { readonly message: string; readonly terminal: boolean; delivered: boolean; exitArmed?: boolean };
+	/** Where the TUI shows the notice ({@link setSessionOwnershipNoticeSink}). */
+	noticeSink?: (message: string) => void;
 }
 
 /** Versioned, so two copies of this module in one realm share one registry (design §2.5). */
@@ -402,6 +408,9 @@ export function resetSessionOwnershipForTests(): void {
 	const current = registry();
 	current.unavailable = undefined;
 	current.latchReason = undefined;
+	current.exitReason = undefined;
+	current.failOpenNotice = undefined;
+	current.noticeSink = undefined;
 	current.counters?.clear();
 	current.persisted?.counts.clear();
 	const leaked = [...current.entries.values()];
@@ -412,22 +421,34 @@ export function resetSessionOwnershipForTests(): void {
 
 /**
  * Events counted for the observe phase (design §2.9). Lock-level: `claim_taken` and
- * `claim_released` count locks, not shared references, so a clean process ends with
- * taken - released - held_at_exit = 0.
+ * `claim_released` count locks, not shared references, so a process ends with
+ * taken - released - held_at_exit - held_at_signal_exit = 0.
  */
 export const SESSION_OWNERSHIP_COUNTERS = [
 	"claim_taken",
 	"claim_released",
 	/** A claim refused because another process holds the session. */
 	"claim_conflict",
-	/** A claim skipped by the narrow fail-open policy (design §2.7). */
+	/** A claim skipped by the narrow fail-open policy (design §2.7); each is also counted by reason below. */
 	"fail_open",
+	"fail_open_unsupported_platform",
+	"fail_open_enolck",
+	/** ENOTSUP or EOPNOTSUPP from the lock call. */
+	"fail_open_enotsup",
+	"fail_open_timed_out",
+	/** Any other `unavailable` code (an older native build, for example). */
+	"fail_open_other",
 	/** A claim that would refuse the session in enforce (an owners-directory failure), only logged before then. */
 	"claim_failed",
-	/** Locks this process still held when it exited: a missed release. */
+	/** Locks this process still held when it exited on its own: a missed release. */
 	"held_at_exit",
+	/** Locks still held when SIGINT, SIGTERM or SIGHUP ended the process: no release was due. */
+	"held_at_signal_exit",
 	"release_after_deferred_timeout",
-	"session_write_without_claim",
+	/** A write to a session whose claim found it held by another process: a refusal under enforce. */
+	"write_while_held",
+	/** A write with no claim and no claim outcome that explains it: a funnel bug. */
+	"write_without_claim",
 	/** Claims still in the claim set of a manager that was garbage-collected: a missed release. */
 	"claims_abandoned",
 	/** A manager's session id changed outside any transition, so no settle followed it. */
@@ -448,6 +469,10 @@ export function countSessionOwnershipEvent(name: SessionOwnershipCounter, by = 1
 	current.persisted ??= { counts: new Map(), armed: false };
 	if (current.persisted.armed) return;
 	current.persisted.armed = true;
+	// A signal runs the shutdown cleanup and then exits; the cleanup names the signal before `exit`.
+	postmortem.register("session-ownership-exit-reason", reason => {
+		registry().exitReason ??= reason;
+	});
 	process.once("exit", () => persistSessionOwnershipCounters({ atExit: true }));
 }
 
@@ -459,6 +484,12 @@ export function sessionOwnershipCounters(): Readonly<Record<SessionOwnershipCoun
 	return snapshot;
 }
 
+const SIGNAL_EXIT_REASONS = new Set<string>([
+	postmortem.Reason.SIGINT,
+	postmortem.Reason.SIGTERM,
+	postmortem.Reason.SIGHUP,
+]);
+
 /** Where counts go: the stats database, or under a test home only the path a test names. */
 function countersDbPath(): string | undefined {
 	if (SessionOwnershipTestHooks.homeOverride !== undefined) return SessionOwnershipTestHooks.statsDbPath;
@@ -468,12 +499,18 @@ function countersDbPath(): string | undefined {
 /**
  * Write the counts not yet written to the local stats database (design §2.9). Synchronous, as it
  * runs from the `exit` handler, which also counts the locks still held as `held_at_exit`; it runs
- * after the shutdown cleanup that releases them. Any failure drops the counts: they are local
- * diagnostics, and never leave the machine.
+ * after the shutdown cleanup that releases them. A signal's cleanup does not release them (the
+ * kernel does, at exit), so after SIGINT, SIGTERM or SIGHUP they count as `held_at_signal_exit`
+ * instead, and `held_at_exit` keeps meaning a missed release. Any failure drops the counts: they
+ * are local diagnostics, and never leave the machine.
  */
 export function persistSessionOwnershipCounters(options: { readonly atExit?: boolean } = {}): void {
 	const current = registry();
-	if (options.atExit && current.entries.size > 0) countSessionOwnershipEvent("held_at_exit", current.entries.size);
+	if (options.atExit && current.entries.size > 0)
+		countSessionOwnershipEvent(
+			SIGNAL_EXIT_REASONS.has(current.exitReason ?? "") ? "held_at_signal_exit" : "held_at_exit",
+			current.entries.size,
+		);
 	const counters = current.counters;
 	if (!counters) return;
 	current.persisted ??= { counts: new Map(), armed: false };
@@ -604,13 +641,101 @@ function selfHolder(entry: RegistryEntry): SessionOwnerHolder {
 // Claim and probe
 // =============================================================================
 
+/** The by-reason counter of a fail-open claim. */
+function failOpenCounter(reason: "unavailable" | "timed_out", code: string | undefined): SessionOwnershipCounter {
+	if (reason === "timed_out") return "fail_open_timed_out";
+	if (code === "unsupported_platform") return "fail_open_unsupported_platform";
+	if (code === "ENOLCK") return "fail_open_enolck";
+	if (code === "ENOTSUP" || code === "EOPNOTSUPP") return "fail_open_enotsup";
+	return "fail_open_other";
+}
+
 function failOpen(
 	reason: "unavailable" | "timed_out",
 	code: string | undefined,
 	counted = true,
 ): SessionOwnerClaimResult {
-	if (counted) countSessionOwnershipEvent("fail_open");
+	if (counted) {
+		countSessionOwnershipEvent("fail_open");
+		countSessionOwnershipEvent(failOpenCounter(reason, code));
+	}
 	return { status: "skipped", reason, code };
+}
+
+/** The fail-open notice of design §3.3, naming why the claim could not lock. */
+export function sessionOwnershipFailOpenNotice(reason: "unavailable" | "timed_out", code: string | undefined): string {
+	const why =
+		reason === "timed_out"
+			? "the lock timed out"
+			: code === "unsupported_platform"
+				? `session locks are not supported on ${process.platform}`
+				: `the filesystem offers no usable lock${code ? `: ${code}` : ""}`;
+	return `gjc can't check whether other processes have sessions open on this system (${why}). Sessions open as before.`;
+}
+
+/**
+ * A claim failed open: under `enforce` (`enforced`, read only until the notice is raised), say so
+ * once per process (design §2.7). The TUI shows it as a warning through its sink; every other
+ * surface writes it to stderr, never stdout, which ACP and `-p --mode json` use for data. A claim
+ * made as `terminal` (the TUI, and its `--resume` picker before the process surface is set) is held
+ * until the TUI registers its sink, or goes to stderr at exit if none ever does. An unsupported
+ * platform (Windows) never changes, so its notice is shown once per install, not per process.
+ */
+export function noteSessionOwnershipFailOpen(
+	reason: "unavailable" | "timed_out",
+	code: string | undefined,
+	surface: SessionOwnerSurface,
+	enforced: () => boolean,
+): void {
+	const current = registry();
+	if (current.failOpenNotice || !enforced()) return;
+	const message = sessionOwnershipFailOpenNotice(reason, code);
+	const shown = code === "unsupported_platform" && !firstUnsupportedPlatformNotice();
+	current.failOpenNotice = { message, terminal: surface === "terminal", delivered: shown };
+	deliverFailOpenNotice(current);
+}
+
+/**
+ * Whether this install has not shown the unsupported-platform notice yet, claiming it if so: an empty
+ * marker, created exclusively and without following a link, beside the owners directory the claim
+ * just prepared. A marker that cannot be created lets the notice show (once per process).
+ */
+function firstUnsupportedPlatformNotice(): boolean {
+	const marker = path.join(path.dirname(sessionOwnersDirectory()), "session-ownership-unsupported.notice");
+	const flags = fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | (fs.constants.O_NOFOLLOW ?? 0);
+	try {
+		fs.closeSync(fs.openSync(marker, flags, 0o600));
+		return true;
+	} catch (error) {
+		return (error as { code?: unknown }).code !== "EEXIST";
+	}
+}
+
+/** Where the TUI shows the fail-open notice; a notice raised before this is shown now. */
+export function setSessionOwnershipNoticeSink(sink: ((message: string) => void) | undefined): void {
+	const current = registry();
+	current.noticeSink = sink;
+	deliverFailOpenNotice(current);
+}
+
+function deliverFailOpenNotice(current: SessionOwnerRegistry): void {
+	const notice = current.failOpenNotice;
+	if (!notice || notice.delivered) return;
+	if (current.noticeSink) {
+		notice.delivered = true;
+		current.noticeSink(notice.message);
+	} else if (!notice.terminal) {
+		notice.delivered = true;
+		process.stderr.write(`warning: ${notice.message}\n`);
+	} else if (!notice.exitArmed) {
+		// A terminal claim whose TUI never started (a cancelled picker, an early failure).
+		notice.exitArmed = true;
+		process.once("exit", () => {
+			if (notice.delivered) return;
+			notice.delivered = true;
+			process.stderr.write(`warning: ${notice.message}\n`);
+		});
+	}
 }
 
 /**
@@ -811,11 +936,14 @@ export function recordSessionTranscript(claim: SessionOwnerClaim, transcript: st
 	if (claim instanceof Claim) claim.recordTranscript(transcript);
 }
 
-/** Whether `file`'s first line is a session header naming `sessionId`; any failure reads as no. */
+/**
+ * Whether `file`'s first line is a session header naming `sessionId`; any failure reads as no. A
+ * symlink at `file` is not followed (ELOOP), so only the transcript itself is ever recorded.
+ */
 function transcriptNamesSession(file: string, sessionId: string): boolean {
 	let fd: number;
 	try {
-		fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK);
+		fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK | (fs.constants.O_NOFOLLOW ?? 0));
 	} catch {
 		return false;
 	}

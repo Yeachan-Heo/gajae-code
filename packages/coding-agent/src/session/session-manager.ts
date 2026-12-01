@@ -2020,13 +2020,20 @@ function retryableRefusal<T>(error: unknown, pick: (cause: unknown) => T | undef
 
 /**
  * The native write gave up waiting for another writer's hold on the transcript, before writing
- * anything. A retryable refusal: it neither latches a persistence failure nor stops the writer.
- * Found however the error wraps it, and never alongside an uncertain write (see `retryableRefusal`).
+ * anything: `transcript_busy` from the Linux in-place write, or the exact replacement's
+ * `destination_busy` (it renames nothing before its bounded lock wait) elsewhere. A retryable
+ * refusal: it neither latches a persistence failure nor stops the writer. Found however the error
+ * wraps it, and never alongside an uncertain write (see `retryableRefusal`).
  */
 export function isTranscriptBusy(error: unknown): boolean {
 	return (
-		retryableRefusal(error, cause => (cause instanceof Error && cause.message === "transcript_busy") || undefined) ===
-		true
+		retryableRefusal(
+			error,
+			cause =>
+				(cause instanceof Error &&
+					(cause.message === "transcript_busy" || cause.message === "managed_replace_failed:destination_busy")) ||
+				undefined,
+		) === true
 	);
 }
 
