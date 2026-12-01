@@ -1951,10 +1951,16 @@ export class DesktopHost {
 		this.#attachOperatorController(live);
 		this.#attachBtwController(live);
 		live.unsubscribe = live.sdk.subscribe(event => {
-			// A turn a remote client started through the endpoint (see #remotelyInUse); the app's own
-			// prompts, its queued messages and extension-triggered turns are not.
+			// A run a remote client started or joined through the endpoint (see #remotelyInUse); the
+			// app's own prompts, its queued messages and extension-triggered turns are not. A remote
+			// steer or follow-up joins a running run without a new `agent_start`; the turn it opens
+			// starts with `turn_start`, so the origin is read there too.
 			if (event.type === "agent_start") live.remoteTurn = live.sdk.isSdkRunActive;
-			if ((event.type === "agent_start" || event.type === "agent_end") && live.remoteTurn)
+			if (event.type === "turn_start" && live.sdk.isSdkRunActive) live.remoteTurn = true;
+			if (
+				(event.type === "agent_start" || event.type === "turn_start" || event.type === "agent_end") &&
+				live.remoteTurn
+			)
 				live.remoteActivityAt = Date.now();
 			if (event.type === "agent_end") this.#endedTurns.add(live.metadata.id);
 			if (event.type === "message_update") live.streamingMessage = event.message;

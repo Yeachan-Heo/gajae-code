@@ -747,3 +747,34 @@ test.if(supported)(
 	},
 	180_000,
 );
+
+test.if(supported)(
+	"a remote message that joins a run the app started keeps the conversation for the remote window",
+	async () => {
+		const f = await startFixture(2);
+		const [c, d] = f.conversations;
+		const marker = path.join(f.root, "held");
+		const app = await startAppHost(f, [c!.id, d!.id], RELEASE, marker);
+		await waitFor(
+			async () => (await liveRows(f, c!.sessionId)).some(row => row.pid === app.pid),
+			"the app's endpoint registration",
+		);
+		// The app's own turn runs in C (switched away from); a remote client sends into it meanwhile.
+		app.prompt(c!.id, "[hold] own turn");
+		await waitFor(() => Bun.file(marker).exists(), "the app's turn to run");
+		// Without --wait the command returns once the app's session accepted the message, still queued.
+		const sent = await runGjc(f, ["sdk", "session", "send", c!.sessionId, "--text", "remote steer", "--json"]);
+		expect(sent.exitCode).toBe(0);
+		app.release();
+		await waitFor(
+			async () =>
+				((await app.snapshot()).find(session => session.id === c!.id)?.userTexts ?? []).includes("remote steer"),
+			"the remote message to run",
+		);
+		const ended = Date.now();
+		// The remote message ran in the app's run, so the conversation is kept for the remote window.
+		await waitFor(async () => heldBy(await owners(f))[c!.sessionId] === undefined, "the app to let go of C");
+		expect(Date.now() - ended).toBeGreaterThanOrEqual(RELEASE.backgroundIdleMs - 1_000);
+	},
+	180_000,
+);
