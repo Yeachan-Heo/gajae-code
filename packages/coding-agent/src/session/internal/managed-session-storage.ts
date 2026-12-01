@@ -4181,6 +4181,25 @@ export function publishManagedFileNoReplaceSync(
 	return publishedIdentity;
 }
 
+/**
+ * What the native exact replacement answers only from opening and locking its destination, which it
+ * does before any identity check or rename: `destination_busy` (the lock stayed held past its wait)
+ * and `lock_failed` (the open failed for any reason but a symlink, such as ENOENT or EACCES, or
+ * `flock` failed). Both are failures before any mutation.
+ */
+const REFUSED_AT_DESTINATION_LOCK = new Set(["destination_busy", "lock_failed"]);
+
+/** Unlink `file` if it is still the entry `expected` names; any failure is only logged. */
+function removeOwnEntry(file: string, expected: { dev: bigint; ino: bigint }, label: string): void {
+	try {
+		const named = fs.lstatSync(file, { bigint: true });
+		const same = (a: bigint, b: bigint) => canonicalFileId(a) === canonicalFileId(b);
+		if (same(named.dev, expected.dev) && same(named.ino, expected.ino)) fs.unlinkSync(file);
+	} catch (error) {
+		if (!isEnoent(error)) logger.warn(`Refused managed replacement kept its ${label}`, { error: String(error) });
+	}
+}
+
 /** Replace one managed regular file while retaining the secured staging fd through publication. */
 function replaceManagedFileGeneratedSync(
 	destination: string,
@@ -4226,6 +4245,10 @@ function replaceManagedFileGeneratedSync(
 	let publicationDurable = false;
 	let publicationCommitted = false;
 	let expectedSuccessor: ManagedFileSnapshot["identity"] | undefined;
+	// The exact replacement refused at its destination lock, its first step: nothing was checked or
+	// renamed, so no recovery needs this attempt's staging copy or receipt. Every other uncommitted
+	// outcome keeps them, as its state is not known.
+	let refusedAtLock = false;
 	activeReplacementAttempts.add(attemptId);
 	try {
 		fd = fs.openSync(
@@ -4331,6 +4354,7 @@ function replaceManagedFileGeneratedSync(
 							replaced.retainedPlaceholderPath ??
 							replaced.retainedUnknownPath,
 					);
+				refusedAtLock = !publicationCommitted && REFUSED_AT_DESTINATION_LOCK.has(replaced.code ?? "");
 				throw new ManagedReplaceError(replaced, receiptCleanup.path);
 			}
 			publicationCommitted = true;
@@ -4406,7 +4430,17 @@ function replaceManagedFileGeneratedSync(
 				}
 			}
 		}
-		if (stagedIdentity && !preserveStaging) {
+		// Each retry under contention would otherwise strand another transcript-sized copy. The refusal
+		// stays the thrown error, so a busy write stays retryable.
+		if (refusedAtLock) {
+			if (receiptCleanup) removeOwnEntry(receiptCleanup.path, receiptCleanup.identity, "cleanup receipt");
+			if (stagedIdentity) removeOwnEntry(staging, stagedIdentity, "staging copy");
+			try {
+				fsyncDirectory(parent);
+			} catch (error) {
+				logger.warn("Refused managed replacement cleanup was not synced", { error: String(error) });
+			}
+		} else if (stagedIdentity && !preserveStaging) {
 			try {
 				const named = fs.lstatSync(staging, { bigint: true });
 				if (named.dev === stagedIdentity.dev && named.ino === stagedIdentity.ino) fs.unlinkSync(staging);

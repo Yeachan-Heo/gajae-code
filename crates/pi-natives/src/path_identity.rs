@@ -7278,6 +7278,56 @@ pub(crate) mod platform {
 		})()
 	}
 
+	/// How long an exact replacement waits for another holder of the
+	/// destination's `flock`, such as a managed transcript append. It runs on
+	/// the JS thread inside a synchronous call, so it is bounded like the
+	/// managed transcript lock (`recovery_fs::MANAGED_TRANSCRIPT_LOCK_BUDGET`).
+	pub(super) const EXACT_REPLACE_LOCK_BUDGET: std::time::Duration =
+		std::time::Duration::from_secs(2);
+
+	/// Exclusive `flock` on the destination of an exact replacement, waiting at
+	/// most [`EXACT_REPLACE_LOCK_BUDGET`]. A holder that never lets go (a peer
+	/// stopped inside its own locked write) fails the replacement with the
+	/// retryable `destination_busy` before anything is renamed; any other
+	/// `flock` error is `lock_failed`.
+	fn lock_replace_destination(fd: libc::c_int) -> Result<(), &'static str> {
+		let deadline = std::time::Instant::now() + EXACT_REPLACE_LOCK_BUDGET;
+		loop {
+			#[cfg(test)]
+			let interrupted = REPLACE_LOCK_ALWAYS_INTERRUPTED.get();
+			#[cfg(not(test))]
+			let interrupted = false;
+			// SAFETY: `fd` is the caller's live destination descriptor; the lock
+			// goes with its close.
+			if !interrupted && unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+				return Ok(());
+			}
+			let errno = if interrupted {
+				Some(libc::EINTR)
+			} else {
+				std::io::Error::last_os_error().raw_os_error()
+			};
+			if errno != Some(libc::EINTR) && errno != Some(libc::EWOULDBLOCK) {
+				return Err("lock_failed");
+			}
+			// Both an interrupted call (a FUSE filesystem can keep answering
+			// EINTR) and a held lock count against the one deadline.
+			if std::time::Instant::now() >= deadline {
+				return Err("destination_busy");
+			}
+			if errno == Some(libc::EWOULDBLOCK) {
+				std::thread::sleep(std::time::Duration::from_millis(5));
+			}
+		}
+	}
+
+	#[cfg(test)]
+	thread_local! {
+		/// Every destination `flock` in this thread reads as interrupted.
+		pub(super) static REPLACE_LOCK_ALWAYS_INTERRUPTED: std::cell::Cell<bool> =
+			const { std::cell::Cell::new(false) };
+	}
+
 	#[expect(
 		clippy::undocumented_unsafe_blocks,
 		reason = "the exact transaction retains all parent and file descriptors until terminal \
@@ -7326,9 +7376,16 @@ pub(crate) mod platform {
 				libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK,
 			)
 		};
-		if destination_lock < 0 || unsafe { libc::flock(destination_lock, libc::LOCK_EX) } != 0 {
-			let symlink_replacement =
-				std::io::Error::last_os_error().raw_os_error() == Some(libc::ELOOP);
+		let locked = if destination_lock < 0 {
+			Err(if std::io::Error::last_os_error().raw_os_error() == Some(libc::ELOOP) {
+				"identity_mismatch"
+			} else {
+				"lock_failed"
+			})
+		} else {
+			lock_replace_destination(destination_lock)
+		};
+		if let Err(code) = locked {
 			if destination_lock >= 0 {
 				unsafe { libc::close(destination_lock) };
 			}
@@ -7336,11 +7393,7 @@ pub(crate) mod platform {
 				libc::close(source_parent);
 				libc::close(destination_parent);
 			}
-			return NativeExactUnlinkResult::failure(if symlink_replacement {
-				"identity_mismatch"
-			} else {
-				"lock_failed"
-			});
+			return NativeExactUnlinkResult::failure(code);
 		}
 		let result = (|| {
 			for (parent, identity) in
@@ -7623,9 +7676,16 @@ pub(crate) mod platform {
 				libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK,
 			)
 		};
-		if destination_lock < 0 || unsafe { libc::flock(destination_lock, libc::LOCK_EX) } != 0 {
-			let symlink_replacement =
-				std::io::Error::last_os_error().raw_os_error() == Some(libc::ELOOP);
+		let locked = if destination_lock < 0 {
+			Err(if std::io::Error::last_os_error().raw_os_error() == Some(libc::ELOOP) {
+				"identity_mismatch"
+			} else {
+				"lock_failed"
+			})
+		} else {
+			lock_replace_destination(destination_lock)
+		};
+		if let Err(code) = locked {
 			if destination_lock >= 0 {
 				unsafe { libc::close(destination_lock) };
 			}
@@ -7633,11 +7693,7 @@ pub(crate) mod platform {
 				libc::close(source_parent);
 				libc::close(destination_parent);
 			}
-			return NativeExactUnlinkResult::failure(if symlink_replacement {
-				"identity_mismatch"
-			} else {
-				"lock_failed"
-			});
+			return NativeExactUnlinkResult::failure(code);
 		}
 		let result = (|| {
 			for (parent, identity) in
@@ -17747,6 +17803,92 @@ mod exact_replace_path_tests {
 		for path in retained {
 			assert_eq!(fs::read(path).expect("read scrubbed placeholder"), b"");
 		}
+	}
+
+	/// A holder that keeps the destination's `flock` (a peer stopped inside a
+	/// locked transcript append) bounds the replacement's wait: it fails with
+	/// the retryable `destination_busy` and renames nothing, and the next
+	/// attempt after the holder lets go commits.
+	#[test]
+	fn exact_replace_path_waits_a_bounded_time_for_a_destination_holder() {
+		use std::os::fd::AsRawFd;
+		let _guard = EXACT_REPLACE_HOOK_LOCK
+			.lock()
+			.unwrap_or_else(|poisoned| poisoned.into_inner());
+		let temporary = TempDir::new();
+		let source = temporary.0.join("staging");
+		let destination = temporary.0.join("session.json");
+		fs::write(&source, b"successor").expect("seed staged successor");
+		fs::write(&destination, b"predecessor").expect("seed destination predecessor");
+		let expected_source = identity(&source, &temporary.0, b"successor");
+		let expected_destination = identity(&destination, &temporary.0, b"predecessor");
+		let holder = fs::File::open(&destination).expect("open destination holder");
+		// SAFETY: `holder` owns a live descriptor; the lock goes with its close.
+		assert_eq!(unsafe { libc::flock(holder.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) }, 0);
+
+		let started = std::time::Instant::now();
+		let busy = platform::exact_replace_path(
+			&source,
+			&destination,
+			&expected_source,
+			&expected_destination,
+		);
+		let waited = started.elapsed();
+
+		assert!(!busy.ok);
+		assert_eq!(busy.code.as_deref(), Some("destination_busy"));
+		assert!(waited >= platform::EXACT_REPLACE_LOCK_BUDGET, "returned after {waited:?}");
+		assert!(waited < platform::EXACT_REPLACE_LOCK_BUDGET * 5, "waited {waited:?}");
+		assert_eq!(fs::read(&destination).expect("read untouched destination"), b"predecessor");
+		assert_eq!(fs::read(&source).expect("read untouched successor"), b"successor");
+		drop(holder);
+
+		let result = platform::exact_replace_path(
+			&source,
+			&destination,
+			&expected_source,
+			&expected_destination,
+		);
+		assert!(result.ok, "exact replacement failed: {:?}", result.code);
+		assert_eq!(fs::read(&destination).expect("read committed successor"), b"successor");
+	}
+
+	/// A destination `flock` that keeps answering EINTR (a FUSE filesystem
+	/// whose daemon honours interrupts) is bounded by the same deadline as a
+	/// held lock: the replacement fails with `destination_busy` and renames
+	/// nothing.
+	#[test]
+	fn exact_replace_path_bounds_a_destination_lock_that_keeps_being_interrupted() {
+		let _guard = EXACT_REPLACE_HOOK_LOCK
+			.lock()
+			.unwrap_or_else(|poisoned| poisoned.into_inner());
+		let temporary = TempDir::new();
+		let source = temporary.0.join("staging");
+		let destination = temporary.0.join("session.json");
+		fs::write(&source, b"successor").expect("seed staged successor");
+		fs::write(&destination, b"predecessor").expect("seed destination predecessor");
+		let expected_source = identity(&source, &temporary.0, b"successor");
+		let expected_destination = identity(&destination, &temporary.0, b"predecessor");
+		let (sender, answered) = mpsc::channel();
+		let (call_source, call_destination) = (source.clone(), destination.clone());
+		thread::spawn(move || {
+			platform::REPLACE_LOCK_ALWAYS_INTERRUPTED.set(true);
+			let started = std::time::Instant::now();
+			let result = platform::exact_replace_path(
+				&call_source,
+				&call_destination,
+				&expected_source,
+				&expected_destination,
+			);
+			let _ = sender.send((result.code, started.elapsed()));
+		});
+		let (code, waited) = answered
+			.recv_timeout(platform::EXACT_REPLACE_LOCK_BUDGET * 5)
+			.expect("an always-interrupted lock must still answer within its budget");
+		assert_eq!(code.as_deref(), Some("destination_busy"));
+		assert!(waited >= platform::EXACT_REPLACE_LOCK_BUDGET, "returned after {waited:?}");
+		assert_eq!(fs::read(&destination).expect("read untouched destination"), b"predecessor");
+		assert_eq!(fs::read(&source).expect("read untouched successor"), b"successor");
 	}
 
 	#[test]
