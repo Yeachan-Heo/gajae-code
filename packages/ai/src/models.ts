@@ -166,5 +166,9 @@ export const AGENT_LEVEL_PROVIDER_APIS: ReadonlySet<Api> = new Set<Api>(["devin-
  * report a guaranteed refusal, so callers should skip rather than surface it.
  */
 export function modelSupportsMaintenanceCalls(model: Model<Api>): boolean {
-	return !AGENT_LEVEL_PROVIDER_APIS.has(model.api);
+	if (AGENT_LEVEL_PROVIDER_APIS.has(model.api)) return false;
+	if (model.api === "antigravity-acp" && process.env.GJC_AGY_MODE?.trim().toLowerCase() === "agent") {
+		return false;
+	}
+	return true;
 }

@@ -26,6 +26,7 @@ const BUILTIN_APIS = new Set<KnownApi>([
 	"ollama-chat",
 	"cursor-agent",
 	"devin-acp",
+	"antigravity-acp",
 	"kiro-codewhisperer-stream",
 ]);
 

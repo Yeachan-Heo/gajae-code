@@ -144,6 +144,7 @@ const ModelDefinitionSchema = z
 				"ollama-chat",
 				"cursor-agent",
 				"devin-acp",
+				"antigravity-acp",
 				"kiro-codewhisperer-stream",
 			])
 			.optional(),
@@ -279,6 +280,7 @@ const ProviderConfigSchema = z
 				"ollama-chat",
 				"cursor-agent",
 				"devin-acp",
+				"antigravity-acp",
 				"kiro-codewhisperer-stream",
 			])
 			.optional(),

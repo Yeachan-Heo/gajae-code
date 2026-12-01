@@ -50,6 +50,12 @@ export function getProviderDetails(context: ProviderDetailsContext): ProviderDet
 		fields.push({ label: "Reuse", value: formatCodexReuse(codexDetails, context.sessionId) });
 	}
 
+	if (context.model.api === "antigravity-acp") {
+		const isAgentMode = process.env.GJC_AGY_MODE?.trim().toLowerCase() === "agent";
+		fields.push({ label: "Transport", value: "ACP (stdio)" });
+		fields.push({ label: "Mode", value: isAgentMode ? "agent (Antigravity native)" : "bridge (GJC tools)" });
+	}
+
 	return {
 		provider: context.model.provider,
 		api: context.model.api,

@@ -43,6 +43,7 @@
 							"ollama-chat",
 							"cursor-agent",
 							"devin-acp",
+							"antigravity-acp",
 							"kiro-codewhisperer-stream"
 						]
 					},
@@ -388,6 +389,7 @@
 										"ollama-chat",
 										"cursor-agent",
 										"devin-acp",
+										"antigravity-acp",
 										"kiro-codewhisperer-stream"
 									]
 								},

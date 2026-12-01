@@ -1,0 +1,3 @@
+### Added
+
+- Official `antigravity-acp` provider (`agy`) backed by `agy acp` stdio with a default Inverted MCP Tool-Yield ACP Bridge (`"bridge"` mode) that strips Antigravity's built-in coding tools in an isolated temp agent workspace and exposes GJC's exact normalized `context.tools` over a 256-bit token-authenticated loopback HTTP MCP server (`127.0.0.1`), suspending `tools/call` responses so GJC owns every tool execution, hook, permission check, maintenance call, and KV-cache continuation, plus optional native `"agent"` mode (`GJC_AGY_MODE=agent`) and live model/effort discovery via `fetchAntigravityAcpModels`.

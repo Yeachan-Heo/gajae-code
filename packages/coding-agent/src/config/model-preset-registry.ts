@@ -371,6 +371,7 @@ const RegistryPresetSchema = z
 		name: z.string().min(1).max(256).regex(SAFE_TEXT_PATTERN),
 		api: z.enum([
 			"anthropic-messages",
+			"antigravity-acp",
 			"azure-openai-responses",
 			"bedrock-converse-stream",
 			"cursor-agent",

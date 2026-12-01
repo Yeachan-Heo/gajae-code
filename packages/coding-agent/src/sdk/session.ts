@@ -5740,8 +5740,18 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 					// internal 401 retry reuses this exact object, which is what lets `onAuthError`
 					// refresh its headers in place before handing back the replacement credential.
 					const providerModel = detachRequestModel(requestModel, providerOptions.apiKey);
+					const antigravityAcpOptions =
+						providerModel.api === "antigravity-acp" && !providerOptions.antigravityAcp?.cwd
+							? {
+									antigravityAcp: {
+										...providerOptions.antigravityAcp,
+										cwd: sessionManager.getCwd(),
+									},
+								}
+							: {};
 					return streamSimple(providerModel, context, {
 						...providerOptions,
+						...antigravityAcpOptions,
 						onAuthError: async (provider, oldKey, error) => {
 							const resolvedScope = resolvedCredentialScopes.has(provider)
 								? resolvedCredentialScopes.get(provider)
