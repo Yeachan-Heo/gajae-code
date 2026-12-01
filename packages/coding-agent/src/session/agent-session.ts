@@ -4283,6 +4283,7 @@ export class AgentSession {
 	#setActiveSdkRun(token: string | undefined, remote: boolean): void {
 		this.#activeSdkRunToken = token;
 		this.#activeRunRemoteInput = token !== undefined && remote;
+		if (token === undefined) this.#remoteSteerJoinedRun = false;
 	}
 	/** Records whether the run that owns `scope` carries remote input, for a continuation to keep. */
 	#recordScopeRemoteInput(scope: AttemptScope | undefined, remote: boolean): void {
@@ -4765,6 +4766,21 @@ export class AgentSession {
 	readonly #remoteInputScopes = new WeakSet<AttemptScope>();
 	/** Queued messages whose SDK token was inherited from the running SDK run, not sent remotely. */
 	readonly #inheritedSdkRunTokenMessages = new WeakSet<AgentMessage>();
+	/**
+	 * Remote steers whose SDK token is for a run of their own: taken inside a running run they join
+	 * it without taking its SDK ownership, as a steer always has; promoted to a run of their own,
+	 * that run is theirs.
+	 */
+	readonly #ownRunOnlySdkTokenMessages = new WeakSet<AgentMessage>();
+	/** A run with no SDK token took a remote steer (`#joinRemoteSteers`); cleared when the run ends. */
+	#remoteSteerJoinedRun = false;
+	/** The SDK token a running run takes from the queued messages it consumes, if any. */
+	#inRunSdkToken(messages: readonly AgentMessage[]): string | undefined {
+		return messages
+			.filter(message => !this.#ownRunOnlySdkTokenMessages.has(message))
+			.map(message => this.#sdkRunTokensByQueuedMessage.get(message))
+			.find((token): token is string => token !== undefined);
+	}
 	#activeAttemptScope: AttemptScope | undefined;
 	#attemptAuthority!: AttemptScopeAuthority;
 	#attemptRecordStore!: AttemptRecordStore;
@@ -7420,9 +7436,7 @@ export class AgentSession {
 			if (messages.some(message => ownedCompletionResumeAction(message) === "fresh")) {
 				this.#resumeFromOwnedCompletion();
 			}
-			const consumedSdkRunTokenForCurrentRun = messages
-				.map(message => this.#sdkRunTokensByQueuedMessage.get(message))
-				.find((token): token is string => token !== undefined);
+			const consumedSdkRunTokenForCurrentRun = this.#inRunSdkToken(messages);
 			if (
 				consumedSdkRunTokenForCurrentRun !== undefined &&
 				this.#activeAttemptScope !== undefined &&
@@ -7432,6 +7446,7 @@ export class AgentSession {
 				this.#skipPostPromptRecoveryWaitByAttemptScope.add(this.#activeAttemptScope);
 				this.#takeConsumedSdkToken(consumedSdkRunTokenForCurrentRun, messages, this.#activeAttemptScope);
 			}
+			if (promotion.startsOwnRun !== true) this.#joinRemoteSteers(messages);
 			// Monitor task-notifications now carry the owned-completion envelope
 			// (see tools/monitor.ts), so the general drop + fresh-admission paths
 			// above cover them exactly like async results — no monitor-specific
@@ -7473,9 +7488,7 @@ export class AgentSession {
 		// submitter to the in-flight run instead of parking the correlation for
 		// an unrelated later agent_start (#4668).
 		this.agent.onSteeringConsumed = (messages, promotion = { startsOwnRun: false }) => {
-			const consumedSdkRunToken = messages
-				.map(message => this.#sdkRunTokensByQueuedMessage.get(message))
-				.find((token): token is string => token !== undefined);
+			const consumedSdkRunToken = this.#inRunSdkToken(messages);
 			if (
 				consumedSdkRunToken !== undefined &&
 				this.#activeAttemptScope !== undefined &&
@@ -7485,6 +7498,7 @@ export class AgentSession {
 				this.#skipPostPromptRecoveryWaitByAttemptScope.add(this.#activeAttemptScope);
 				this.#takeConsumedSdkToken(consumedSdkRunToken, messages, this.#activeAttemptScope);
 			}
+			if (promotion.startsOwnRun !== true) this.#joinRemoteSteers(messages);
 			this.#fireQueuedPromotionHooks(messages, promotion);
 		};
 		this.agent.providerSessionState = this.#providerSessionState;
@@ -13803,7 +13817,22 @@ export class AgentSession {
 	 * run's SDK correlation token (it was queued while that run unwound) and starts a run of its own.
 	 */
 	get isSdkRunActive(): boolean {
-		return this.#activeSdkRunToken !== undefined && this.#activeRunRemoteInput;
+		return (this.#activeSdkRunToken !== undefined && this.#activeRunRemoteInput) || this.#remoteSteerJoinedRun;
+	}
+	/**
+	 * A running run took a remote steer, which joins it without taking its SDK ownership: from then
+	 * on the run carries remote input. A run that holds an SDK token records it with that ownership;
+	 * one that holds none (the embedding's own) records it until the run ends.
+	 */
+	#joinRemoteSteers(messages: readonly AgentMessage[]): void {
+		const joined = messages.some(
+			message => this.#ownRunOnlySdkTokenMessages.has(message) && this.#isRemoteInputMessage(message),
+		);
+		if (!joined) return;
+		if (this.#activeSdkRunToken !== undefined) {
+			this.#activeRunRemoteInput = true;
+			this.#recordScopeRemoteInput(this.#activeAttemptScope, true);
+		} else this.#remoteSteerJoinedRun = true;
 	}
 	/** Whether a queued message is a remote client's: it carries an SDK token it did not inherit. */
 	#isRemoteInputMessage(message: AgentMessage): boolean {
@@ -19335,6 +19364,12 @@ export class AgentSession {
 			onQueuedAfterAdmission?: (message: AgentMessage, cancelQueued: () => boolean) => void;
 			external?: boolean;
 			sdkRunToken?: string;
+			/**
+			 * `sdkRunToken` is for a run this steer starts of its own (it could not be admitted, or the
+			 * run ended before taking it): a steer that joins a running run does not take that run's
+			 * SDK ownership over (`#ownRunOnlySdkTokenMessages`).
+			 */
+			sdkRunTokenForOwnRun?: boolean;
 			expectedSdkRunToken?: string;
 			expectedPromptHandle?: string | null;
 			forceOneAtATime?: boolean;
@@ -19351,6 +19386,8 @@ export class AgentSession {
 		const content: (TextContent | ImageContent)[] = [{ type: "text", text }];
 		if (images && images.length > 0) content.push(...images);
 		const message = { role: "user" as const, content, attribution: "user" as const, timestamp: Date.now() };
+		if (options?.sdkRunToken !== undefined && options.sdkRunTokenForOwnRun)
+			this.#ownRunOnlySdkTokenMessages.add(message);
 		// Enqueue-time admission: the Agent only accepts a steer into a live,
 		// non-aborted run. Anything else (idle, unwinding after agent_end, another
 		// prompt still in preflight, aborting) has no run to steer. Ordinary steers
@@ -20561,6 +20598,8 @@ export class AgentSession {
 					onQueuedRunStartFailed: options?.onQueuedRunStartFailed,
 					external: true,
 					sdkRunToken: internalOptions?.sdkRunToken,
+					// An explicit steer joins the running run as a steer; its token is for a run of its own.
+					sdkRunTokenForOwnRun: true,
 					expectedSdkRunToken: internalOptions?.expectedSdkRunToken,
 					expectedPromptHandle: internalOptions?.expectedPromptHandle,
 					forceOneAtATime: options?.queuePolicy === "sequential",
@@ -33884,6 +33923,7 @@ export class AgentSession {
 			const previousTrackedQueuedInputs = [...this.#trackedQueuedInputs.values()];
 			const previousActiveSdkRunToken = this.#activeSdkRunToken;
 			const previousActiveRunRemoteInput = this.#activeRunRemoteInput;
+			const previousRemoteSteerJoinedRun = this.#remoteSteerJoinedRun;
 			const previousActiveAttemptScope = this.#activeAttemptScope;
 			const previousActiveLogicalRunId = this.#activeLogicalRunId;
 
@@ -34442,6 +34482,7 @@ export class AgentSession {
 				this.#deferredSdkFollowUps = previousDeferredSdkFollowUps;
 				this.#activeSdkRunToken = previousActiveSdkRunToken;
 				this.#activeRunRemoteInput = previousActiveRunRemoteInput;
+				this.#remoteSteerJoinedRun = previousRemoteSteerJoinedRun;
 				this.#activeAttemptScope = previousActiveAttemptScope;
 				this.#activeLogicalRunId = previousActiveLogicalRunId;
 				this.agent.clearAllQueues();
