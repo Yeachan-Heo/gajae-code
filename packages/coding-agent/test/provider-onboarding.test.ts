@@ -646,6 +646,50 @@ describe("provider onboarding setup core", () => {
 		expect(provider?.models).toBeUndefined();
 	});
 
+	it("adds Morse with a seeded vendor/model list", async () => {
+		const modelsPath = await tempModelsPath();
+		const result = await addApiCompatibleProvider({ preset: "morse", modelsPath });
+		const parsed = YAML.parse(await Bun.file(modelsPath).text()) as {
+			providers?: Record<
+				string,
+				{
+					baseUrl?: string;
+					api?: string;
+					apiKeyEnv?: string;
+					discovery?: unknown;
+					compat?: Record<string, unknown>;
+					models?: Array<{ id: string }>;
+				}
+			>;
+		};
+		const provider = parsed.providers?.morse;
+		const seeded = [
+			"deepseek/deepseek-v4.1-flash",
+			"z-ai/glm-5.3",
+			"deepseek-ai/deepseek-v4.1-flash-uncensored",
+			"z-ai/glm-5.3-uncensored",
+			"google/gemma-4-26b-a4b-uncensored",
+			"moonshotai/kimi-k3.1-pro-uncensored",
+		];
+
+		expect(result.providerId).toBe("morse");
+		expect(result.presetName).toBe("Morse");
+		expect(provider).toMatchObject({
+			baseUrl: "https://inference.trymorse.ai/v1",
+			api: "openai-completions",
+			apiKeyEnv: "MORSE_API_KEY",
+			compat: {
+				supportsStore: false,
+				supportsDeveloperRole: false,
+				reasoningContentField: "reasoning_content",
+			},
+		});
+		expect(provider?.discovery).toBeUndefined();
+		expect(result.modelIds).toEqual(seeded);
+		expect(provider?.models?.map(model => model.id)).toEqual(seeded);
+		expect(findProviderPreset("trymorse")?.id).toBe("morse");
+	});
+
 	it("loads the generated Alibaba Token Plan config into ModelRegistry with per-model routing and exact profile efforts", async () => {
 		const modelsPath = await tempModelsPath();
 		await addApiCompatibleProvider({ preset: "alibaba-token-plan", modelsPath });
