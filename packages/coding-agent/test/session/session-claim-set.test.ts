@@ -2,12 +2,13 @@
  * The per-manager claim set and the release table of the single-owner design (§2.5), driven through
  * real SessionManager rotations and real claims in the test preload's isolated home.
  */
-import { afterEach, describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as fsSync from "node:fs";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { FileLockAcquireStatus, FileLockProbeState, probeFileLock, tryAcquireFileLock } from "@gajae-code/natives";
+import { logger } from "@gajae-code/utils";
 import {
 	SessionClaimSet,
 	SessionWriteWithoutClaimError,
@@ -17,6 +18,7 @@ import { type SessionDestination, SessionManager } from "../../src/session/sessi
 import {
 	claimSessionOwner,
 	probeSessionOwner,
+	recordSessionTranscript,
 	resetSessionOwnershipForTests,
 	SESSION_OWNERSHIP_COUNTERS,
 	type SessionOwnerClaim,
@@ -551,6 +553,72 @@ describe.if(supported)("the detector after a claim that did not lock", () => {
 			delete SessionOwnershipTestHooks.mode;
 			delete SessionOwnershipTestHooks.lockBackend;
 		}
+	});
+});
+
+describe.if(supported)("the sidecar's transcript record", () => {
+	it("names the transcript a claimed write goes to, so a prune can tell when it is gone", async () => {
+		const { manager } = await persisted();
+		const sidecar = path.join(sessionOwnersDirectory(), `${manager.getSessionId()}.session-owner`);
+		expect(await sessionClaimSetOf(manager).settled()).toBe("claimed");
+		manager.appendMessage(user("third"));
+		await manager.flush();
+		expect(await fs.readFile(sidecar, "utf8")).toBe(manager.getSessionFile()!);
+	});
+
+	// The first write creates the transcript after its own pre-write check, which can only record a
+	// file that already names the session: the record must land once that write is on disk.
+	it.each(["managed", "explicit"] as const)("is written after a %s session's one and only write", async kind => {
+		const { cwd, destination } = await workspace(kind);
+		const manager = SessionManager.create(cwd, destination);
+		managers.push(manager);
+		expect(await sessionClaimSetOf(manager).settled()).toBe("claimed");
+		const sidecar = path.join(sessionOwnersDirectory(), `${manager.getSessionId()}.session-owner`);
+		manager.appendMessage(user("only"));
+		await manager.ensureOnDisk();
+		expect(await fs.readFile(sidecar, "utf8")).toBe(manager.getSessionFile()!);
+	});
+
+	it("follows a move at once, with no write after it", async () => {
+		const { manager, cwd } = await persisted();
+		const sidecar = path.join(sessionOwnersDirectory(), `${manager.getSessionId()}.session-owner`);
+		expect(await sessionClaimSetOf(manager).settled()).toBe("claimed");
+		manager.appendMessage(user("recorded"));
+		await manager.flush();
+		const before = manager.getSessionFile()!;
+		expect(await fs.readFile(sidecar, "utf8")).toBe(before);
+		await fs.mkdir(path.join(cwd, "moved"));
+		await manager.moveTo(path.join(cwd, "moved"));
+		expect(manager.getSessionFile()).not.toBe(before);
+		expect(await fs.readFile(sidecar, "utf8")).toBe(manager.getSessionFile()!);
+	});
+
+	it("records only a file whose header names the session, and tries a failing path once", async () => {
+		const { manager, root } = await persisted();
+		const id = manager.getSessionId();
+		const sidecar = path.join(sessionOwnersDirectory(), `${id}.session-owner`);
+		const claim = await claimSessionOwner(id, { surface: "terminal" });
+		if (claim.status !== "claimed") throw new Error("expected a shared claim");
+		const header = (sessionId: string) => `${JSON.stringify({ type: "session", id: sessionId })}\n`;
+		const other = path.join(root, "other.jsonl");
+		await fs.writeFile(other, header("another-session"));
+		const before = await fs.readFile(sidecar, "utf8");
+		recordSessionTranscript(claim.claim, other);
+		expect(await fs.readFile(sidecar, "utf8")).toBe(before);
+
+		const warn = vi.spyOn(logger, "warn").mockImplementation(() => {});
+		const elsewhere = path.join(root, "elsewhere.jsonl");
+		await fs.writeFile(elsewhere, header(id));
+		await fs.chmod(sidecar, 0o400);
+		try {
+			recordSessionTranscript(claim.claim, elsewhere);
+			recordSessionTranscript(claim.claim, elsewhere);
+		} finally {
+			await fs.chmod(sidecar, 0o600);
+			claim.claim.release();
+		}
+		expect(warn.mock.calls.filter(([message]) => String(message).includes("record its transcript"))).toHaveLength(1);
+		warn.mockRestore();
 	});
 });
 
