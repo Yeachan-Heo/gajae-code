@@ -20128,8 +20128,13 @@ export class AgentSession {
 		// see job === undefined and remove a still-live registration (review
 		// thread P1).
 		for (const message of messages) {
-			const details = (message as { details?: { ownedCompletions?: OwnedCompletionEnvelope[] } }).details;
-			for (const envelope of details?.ownedCompletions ?? []) this.#settleOwnedCompletionEnvelope(envelope);
+			// Extension-provided details are untrusted, as in ownedCompletionResumeAction: only structurally
+			// valid internal envelopes are settled, so malformed metadata cannot throw in a transition's cleanup.
+			const envelopes = (message as { details?: { ownedCompletions?: unknown } }).details?.ownedCompletions;
+			if (!Array.isArray(envelopes)) continue;
+			for (const envelope of envelopes) {
+				if (isOwnedCompletionEnvelope(envelope)) this.#settleOwnedCompletionEnvelope(envelope);
+			}
 		}
 	}
 

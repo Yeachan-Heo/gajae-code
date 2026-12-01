@@ -248,6 +248,25 @@ describe("AgentSession session_context_clear event", () => {
 		await expectQueuedWorkDropped(session, mock);
 	});
 
+	it("ignores malformed owned-completion metadata on a steer its abort disowned", async () => {
+		const { session, firstTurn } = await sessionWithQueuedWork();
+		// Extension details reach the session unnormalized; this steer carries a malformed envelope.
+		const admission = session.agent.steer({
+			role: "custom",
+			customType: "extension-steer",
+			content: "malformed metadata",
+			display: false,
+			details: { ownedCompletions: [null] },
+			timestamp: Date.now(),
+		});
+		expect(admission.admitted).toBe(true);
+
+		// The abort disowns it and /new settles it: the malformed envelope is skipped, not dereferenced.
+		expect(await session.newSession()).toBe(true);
+		await firstTurn;
+		expect(session.pendingMessageCounts).toEqual({ steering: 0, followUp: 0, nextTurn: 0 });
+	});
+
 	it("settles the steers its abort disowned when a new session fails before it commits", async () => {
 		const { session, firstTurn } = await sessionWithQueuedWork();
 		const tracked = await session.submitUserMessage("tracked steer", { deliverAs: "steer", trackSubmission: true });
