@@ -1195,6 +1195,12 @@ export function createInvocationReconciliation(
 		["skill", 0],
 		["steer", 0],
 	]);
+	// Watermark of the largest terminalAt of any evicted record per kind.
+	// Null means nothing has been evicted. Never decreases.
+	const evictedThrough = new Map<"prompt" | "skill", number | null>([
+		["prompt", null],
+		["skill", null],
+	]);
 	const key = (kind: InvocationKind, correlation: InvocationCorrelation) =>
 		`${kind}:${correlation.commandId}:${correlation.turnId}`;
 	const ref = (kind: InvocationKind, clientRef: string) => `${kind}\\0${clientRef}`;
@@ -1314,9 +1320,13 @@ export function createInvocationReconciliation(
 			try {
 				options.onPersistenceInstrumentationForTests?.({ at: Date.now(), phase: "started", substep: "writeFile" });
 			} catch {}
+			const watermarksToWrite: Record<string, number | null> = {};
+			for (const kind of ["prompt", "skill"] as const) {
+				watermarksToWrite[kind] = evictedThrough.get(kind) ?? null;
+			}
 			await fs.writeFile(
 				temporary,
-				JSON.stringify({ version: 1, sessionId: options.sessionId, records: [...snapshot] }),
+				JSON.stringify({ version: 1, sessionId: options.sessionId, records: [...snapshot], evictedThrough: watermarksToWrite }),
 				{ encoding: "utf8", mode: 0o600 },
 			);
 			try {
@@ -1374,8 +1384,16 @@ export function createInvocationReconciliation(
 						record.kind === kind && record.terminalAt !== undefined && !pendingTerminalVisibility.has(recordKey),
 				)
 				.sort(([, left], [, right]) => (left.terminalAt as number) - (right.terminalAt as number));
-			for (const [recordKey] of terminal.slice(0, Math.max(0, terminal.length - TERMINAL_CAPACITY)))
+			const toEvict = terminal.slice(0, Math.max(0, terminal.length - TERMINAL_CAPACITY));
+			for (const [recordKey, record] of toEvict) {
 				records.delete(recordKey);
+				// Update watermark: track the largest terminalAt of evicted records
+				const currentWatermark = evictedThrough.get(kind);
+				const recordTerminalAt = record.terminalAt as number;
+				if (currentWatermark === null || recordTerminalAt > currentWatermark) {
+					evictedThrough.set(kind, recordTerminalAt);
+				}
+			}
 		}
 	};
 	const find = (kind: InvocationKind, selector: { commandId?: string; turnId?: string; clientRef?: string }) => {
@@ -1390,8 +1408,14 @@ export function createInvocationReconciliation(
 	};
 	const hydrate = async (): Promise<void> => {
 		if (store) {
-			const loaded = (await store.load()) as SdkOnlyInvocationRecord[];
+			const loaded = (await store.load()) as (SdkOnlyInvocationRecord & { evictedThrough?: Record<string, number | null> })[];
+			let storeEvictedThrough: Record<string, number | null> | undefined;
 			for (const candidate of loaded) {
+				// Extract watermarks from the first record or metadata entry
+				if ((candidate as unknown as { evictedThrough?: unknown }).evictedThrough !== undefined) {
+					storeEvictedThrough = (candidate as unknown as { evictedThrough?: Record<string, number | null> }).evictedThrough;
+					continue;
+				}
 				if (candidate.kind !== "prompt" && candidate.kind !== "skill") continue;
 				if (!candidate.commandId || !candidate.turnId || typeof candidate.acceptedAt !== "number") continue;
 				const kind = candidate.kind as InvocationKind;
@@ -1407,6 +1431,15 @@ export function createInvocationReconciliation(
 				if (record.status === "failed") record.error = sanitizePromptFailure(record.error);
 				records.set(key(kind, candidate), canonicalizeHydratedDiagnostics(record));
 			}
+			// Load watermarks from store or initialize to null for legacy stores
+			for (const kind of ["prompt", "skill"] as const) {
+				if (storeEvictedThrough && typeof storeEvictedThrough[kind] === "number") {
+					evictedThrough.set(kind, storeEvictedThrough[kind]);
+				} else if (!storeEvictedThrough) {
+					// Legacy store: conservatively initialize to load time
+					evictedThrough.set(kind, Date.now());
+				}
+			}
 			cleanup();
 			return;
 		}
@@ -1418,9 +1451,24 @@ export function createInvocationReconciliation(
 			if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
 			throw error;
 		}
-		const parsed = JSON.parse(raw) as { version?: unknown; sessionId?: unknown; records?: unknown };
+		const parsed = JSON.parse(raw) as { version?: unknown; sessionId?: unknown; records?: unknown; evictedThrough?: unknown };
 		if (parsed.version !== 1 || parsed.sessionId !== options.sessionId || !Array.isArray(parsed.records))
 			throw new Error("Invalid SDK reconciliation store.");
+		// Load persisted watermarks if present, otherwise initialize conservatively
+		if (typeof parsed.evictedThrough === "object" && parsed.evictedThrough !== null) {
+			const storedWatermarks = parsed.evictedThrough as Record<string, unknown>;
+			for (const kind of ["prompt", "skill"] as const) {
+				if (typeof storedWatermarks[kind] === "number") {
+					evictedThrough.set(kind, storedWatermarks[kind]);
+				}
+			}
+		} else {
+			// Legacy store: conservatively initialize to load time
+			const now = Date.now();
+			for (const kind of ["prompt", "skill"] as const) {
+				evictedThrough.set(kind, now);
+			}
+		}
 		for (const candidate of parsed.records) {
 			if (!candidate || typeof candidate !== "object") continue;
 			const record = candidate as InvocationRecord;
@@ -1962,7 +2010,7 @@ export function createInvocationReconciliation(
 		},
 		lookup(kind, selector) {
 			const found = find(kind, selector);
-			if (!found) return { status: "unknown", receiptState: "unknown" };
+			if (!found) return { status: "unknown", receiptState: "unknown", evictedThrough: evictedThrough.get(kind as "prompt" | "skill") ?? null };
 			const recordKey = key(kind, { commandId: found.commandId, turnId: found.turnId });
 			const record = pendingTerminalVisibility.get(recordKey)?.visibleRecord ?? found;
 			const identity = {
