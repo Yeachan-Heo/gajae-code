@@ -4487,6 +4487,8 @@ export class AgentSession {
 		 * fence, an ownership refusal or a storage error refuses one.
 		 */
 		refusedAt?: number;
+		/** Recorded while a context clear held deliveries: it waits for the clear's release. */
+		heldForClear?: boolean;
 	}> = [];
 	/**
 	 * Set by a fold and consumed once by the pause checkpoint, so a fold ends its
@@ -4654,6 +4656,8 @@ export class AgentSession {
 		 * fence, an ownership refusal or a storage error refuses one.
 		 */
 		refusedAt?: number;
+		/** Recorded while a context clear held deliveries: it waits for the clear's release. */
+		heldForClear?: boolean;
 	}> = [];
 	/** Counts refused deferred command-result saves; see `refusedAt`. */
 	#deferredRefusalSequence = 0;
@@ -5269,6 +5273,16 @@ export class AgentSession {
 	 * exposes an unowned history rewrite.
 	 */
 	#sessionTransitionKind: string | undefined;
+	/**
+	 * Whether history deliveries are held: during a context clear, from before it disconnects the
+	 * persisting event processor until its transition ends. A background exchange flushed then, or a
+	 * command result recorded then, would reach the agent outside the history the clear settles on, so it
+	 * stays queued and {@link #endSessionTransition} delivers it, persisted, into whichever history the
+	 * clear left. Command results recorded before the clear still drain to the branch they were typed on.
+	 */
+	#holdsHistoryDeliveries(): boolean {
+		return this.#sessionTransitionKind === "clear-context";
+	}
 	// Detects transitions that commit while an async preflight is staging.
 	#sessionTransitionGeneration = 0;
 	readonly #btwScopes = new WeakMap<BtwConversationScope, { generation: number; sessionId: string }>();
@@ -5531,6 +5545,7 @@ export class AgentSession {
 	}
 
 	#endSessionTransition(): void {
+		const releasesHeldDeliveries = this.#holdsHistoryDeliveries();
 		const claimTransition = this.#sessionClaimTransition;
 		this.#sessionClaimTransition = undefined;
 		try {
@@ -5553,6 +5568,12 @@ export class AgentSession {
 			if (!this.#isDisposed && !this.#sessionAdmissionClosing && !this.#cancelAndSubmitInProgress) {
 				this.#scheduleQueuedDelivery();
 			}
+		}
+		if (releasesHeldDeliveries && !this.#isDisposed && !this.#sessionAdmissionClosing) {
+			// The normal drain persists each held row through the reconnected processor, in queue order.
+			void this.#flushPendingPromptMessages().catch(error => {
+				logger.warn("Failed to deliver history held during a context clear", { error: String(error) });
+			});
 		}
 	}
 
@@ -32296,13 +32317,16 @@ export class AgentSession {
 			excludeFromContext: options?.excludeFromContext,
 		};
 
-		// If agent is streaming, defer adding to avoid breaking tool_use/tool_result ordering
-		if (this.isStreaming) {
+		// If agent is streaming, defer adding to avoid breaking tool_use/tool_result ordering; a
+		// context clear holds it until the clear's history is settled.
+		const heldForClear = this.#holdsHistoryDeliveries();
+		if (this.isStreaming || heldForClear) {
 			// Queue for later - will be flushed on agent_end
 			this.#pendingBashMessages.push({
 				message: bashMessage,
 				onPersisted: options?.onPersisted,
 				appendedToAgent: false,
+				heldForClear,
 			});
 		} else {
 			// Add to agent state immediately
@@ -32499,12 +32523,15 @@ export class AgentSession {
 			excludeFromContext: options?.excludeFromContext,
 		};
 
-		// If agent is streaming, defer adding to avoid breaking tool_use/tool_result ordering
-		if (this.isStreaming) {
+		// If agent is streaming, defer adding to avoid breaking tool_use/tool_result ordering; a
+		// context clear holds it until the clear's history is settled.
+		const heldForClear = this.#holdsHistoryDeliveries();
+		if (this.isStreaming || heldForClear) {
 			this.#pendingPythonMessages.push({
 				message: pythonMessage,
 				onPersisted: options?.onPersisted,
 				appendedToAgent: false,
+				heldForClear,
 			});
 		} else {
 			this.agent.appendMessage(pythonMessage);
@@ -32589,7 +32616,13 @@ export class AgentSession {
 	 * only what the earlier one left queued, behind the entry that failed.
 	 */
 	async #flushPendingExecutionMessages<T extends BashExecutionMessage | PythonExecutionMessage>(
-		pendingMessages: Array<{ message: T; onPersisted?: () => void; appendedToAgent: boolean; refusedAt?: number }>,
+		pendingMessages: Array<{
+			message: T;
+			onPersisted?: () => void;
+			appendedToAgent: boolean;
+			refusedAt?: number;
+			heldForClear?: boolean;
+		}>,
 		kind: "bash" | "python",
 	): Promise<void> {
 		while (this.#executionMessageDrain) {
@@ -32607,7 +32640,13 @@ export class AgentSession {
 	}
 
 	async #drainPendingExecutionMessages<T extends BashExecutionMessage | PythonExecutionMessage>(
-		pendingMessages: Array<{ message: T; onPersisted?: () => void; appendedToAgent: boolean; refusedAt?: number }>,
+		pendingMessages: Array<{
+			message: T;
+			onPersisted?: () => void;
+			appendedToAgent: boolean;
+			refusedAt?: number;
+			heldForClear?: boolean;
+		}>,
 		kind: "bash" | "python",
 	): Promise<void> {
 		const total = pendingMessages.length;
@@ -32619,6 +32658,11 @@ export class AgentSession {
 		let agentAppendBlocked = false;
 		for (const pending of pendingMessages) {
 			if (!pending.appendedToAgent) {
+				// Checked at each row, not once: a context clear can begin while this drain awaits a save.
+				// A row recorded after it began waits, with every row behind it, for the clear's release;
+				// rows recorded before it still land where they were typed.
+				if (!agentAppendBlocked && pending.heldForClear && this.#holdsHistoryDeliveries())
+					agentAppendBlocked = true;
 				if (agentAppendBlocked) {
 					remaining.push(pending);
 					continue;
@@ -33622,6 +33666,7 @@ export class AgentSession {
 	 */
 	#flushOrSchedulePendingBackgroundExchanges(): void {
 		if (this.#isDisposed || this.#sessionAdmissionClosing || this.#sessionAdmissionClosed) return;
+		if (this.#holdsHistoryDeliveries()) return;
 		this.#settleDeliveredBackgroundExchanges();
 		if (this.#pendingBackgroundExchanges.length === 0 && this.#admittedBackgroundExchanges.length === 0) return;
 		if (!this.isStreaming) {
@@ -33643,6 +33688,7 @@ export class AgentSession {
 
 	#flushPendingBackgroundExchanges(): void {
 		if (this.#isDisposed || this.#sessionAdmissionClosing || this.#sessionAdmissionClosed) return;
+		if (this.#holdsHistoryDeliveries()) return;
 		this.#settleDeliveredBackgroundExchanges();
 		if (this.#pendingBackgroundExchanges.length === 0 && this.#admittedBackgroundExchanges.length === 0) return;
 		const batches = [...this.#pendingBackgroundExchanges, ...this.#admittedBackgroundExchanges];

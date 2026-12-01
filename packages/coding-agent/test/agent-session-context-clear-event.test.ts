@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import { Agent, type AgentOptions } from "@gajae-code/agent-core";
 import { getBundledModel } from "@gajae-code/ai";
-import { createMockModel, type MockModel } from "@gajae-code/ai/providers/mock";
+import { createMockModel, type MockModel, registerMockApi } from "@gajae-code/ai/providers/mock";
 import { ModelRegistry } from "@gajae-code/coding-agent/config/model-registry";
 import { Settings } from "@gajae-code/coding-agent/config/settings";
 import type { ExtensionRunner } from "@gajae-code/coding-agent/extensibility/extensions/runner";
@@ -17,6 +17,8 @@ import {
 import { waitForCondition } from "../../utils/test/helpers/wait-for";
 import { ManagedCommittedMutationError } from "../src/session/internal/managed-session-storage";
 import { SessionHeldError } from "../src/session/session-owner-holder";
+
+registerMockApi();
 
 describe("AgentSession session_context_clear event", () => {
 	const cleanups: (() => Promise<void> | void)[] = [];
@@ -301,6 +303,113 @@ describe("AgentSession session_context_clear event", () => {
 			expect(JSON.stringify(sent)).not.toContain("drained ping");
 			expect(JSON.stringify(sent)).toContain("first question");
 			expect(JSON.stringify(sent)).toContain("next question");
+		});
+	}
+
+	/**
+	 * A session on the mock model whose IRC reply generation waits for `releaseReply`, and whose next
+	 * flush (the clear's, before its root) waits for `settleFlush` and then fails or passes.
+	 */
+	function lateDeliveryHarness() {
+		const replyStarted = Promise.withResolvers<void>();
+		const replyGate = Promise.withResolvers<void>();
+		const model = createMockModel({
+			handler: async () => {
+				replyStarted.resolve();
+				await replyGate.promise;
+				return { content: ["late pong"] };
+			},
+		});
+		const sessionManager = SessionManager.inMemory();
+		const session = new AgentSession({
+			agent: new Agent({
+				getApiKey: () => "test-key",
+				convertToLlm,
+				initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] },
+			}),
+			sessionManager,
+			settings: Settings.isolated({ "compaction.enabled": false }),
+			modelRegistry: {
+				getApiKey: async () => "test-key",
+				getAvailable: () => [model],
+				withConsumerLease: async <T>(body: () => T | Promise<T>): Promise<T> => await body(),
+			} as never,
+		});
+		cleanups.push(() => session.dispose());
+		const flushEntered = Promise.withResolvers<void>();
+		const flushGate = Promise.withResolvers<"fails" | "passes">();
+		const flush = sessionManager.flush.bind(sessionManager);
+		vi.spyOn(sessionManager, "flush").mockImplementationOnce(async () => {
+			flushEntered.resolve();
+			if ((await flushGate.promise) === "fails") throw new Error("fsync failed");
+			await flush();
+		});
+		return {
+			session,
+			replyStarted: replyStarted.promise,
+			releaseReply: () => replyGate.resolve(),
+			flushEntered: flushEntered.promise,
+			settleFlush: (outcome: "fails" | "passes") => flushGate.resolve(outcome),
+		};
+	}
+
+	async function settleClear(session: AgentSession, clear: Promise<boolean>, outcome: "fails" | "passes") {
+		if (outcome === "fails") await expect(clear).rejects.toThrow("fsync failed");
+		else expect(await clear).toBe(true);
+		if (outcome === "passes") expect(isContextClearRoot(session.sessionManager.getBranch()[0])).toBe(true);
+	}
+
+	/** The live history and the current transcript branch both carry `text`, once the held delivery lands. */
+	async function expectDeliveredAndPersisted(session: AgentSession, text: string): Promise<void> {
+		await waitForCondition(() => JSON.stringify(session.agent.state.messages).includes(text), 2_000, {
+			intervalMs: 5,
+			label: `${text} delivered`,
+		});
+		await waitForCondition(() => JSON.stringify(session.sessionManager.getBranch()).includes(text), 2_000, {
+			intervalMs: 5,
+			label: `${text} persisted`,
+		});
+	}
+
+	for (const outcome of ["fails", "passes"] as const) {
+		it(`delivers and persists an IRC exchange that completes during the clear when its flush ${outcome}`, async () => {
+			const harness = lateDeliveryHarness();
+			const { session } = harness;
+			const exchange = session.respondAsBackground({ from: "0-Main", message: "late ping", awaitReply: true });
+			await harness.replyStarted;
+			const clear = session.clearContext();
+			await harness.flushEntered;
+
+			// The reply finishes while the clear waits on its flush: the sender is told it was delivered.
+			harness.releaseReply();
+			expect((await exchange).replyText).toBe("late pong");
+			harness.settleFlush(outcome);
+			await settleClear(session, clear, outcome);
+
+			await expectDeliveredAndPersisted(session, "late ping");
+			await expectDeliveredAndPersisted(session, "late pong");
+		});
+
+		it(`delivers and persists a command result recorded during the clear when its flush ${outcome}`, async () => {
+			const harness = lateDeliveryHarness();
+			const { session } = harness;
+			const clear = session.clearContext();
+			await harness.flushEntered;
+
+			session.recordBashResult("echo late", {
+				output: "late command output",
+				exitCode: 0,
+				cancelled: false,
+				truncated: false,
+				totalLines: 1,
+				totalBytes: 19,
+				outputLines: 1,
+				outputBytes: 19,
+			});
+			harness.settleFlush(outcome);
+			await settleClear(session, clear, outcome);
+
+			await expectDeliveredAndPersisted(session, "late command output");
 		});
 	}
 });
