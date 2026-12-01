@@ -856,6 +856,10 @@ export function associateSessionMessageEntryId(message: AgentMessage, entryId: s
 	sessionMessageEntryIds.set(message, entryId);
 }
 
+function dissociateSessionMessageEntryId(message: AgentMessage): void {
+	sessionMessageEntryIds.delete(message);
+}
+
 export function getSessionMessageEntryId(message: AgentMessage): string | undefined {
 	return sessionMessageEntryIds.get(message);
 }
@@ -8243,6 +8247,8 @@ export class SessionManager {
 	#memoryGuardCheckpointBlobs: Map<string, Buffer> | undefined;
 	#entryRevision = 0;
 	#leafRevision = 0;
+	/** See {@link getBranchGeneration}. */
+	#branchGeneration = 0;
 	/** Export/header cache invalidation contract; consumers may arrive after the revision field. */
 	#headerExportRevision = 0;
 	/** Label-view cache invalidation contract; consumers may arrive after the revision field. */
@@ -8756,7 +8762,7 @@ export class SessionManager {
 		this.#residentTextBlobStore = successor;
 		this.#byId = prepared.index.byId;
 		this.#labelsById = prepared.index.labelsById;
-		this.#leafId = prepared.index.leafId;
+		this.#moveLeaf(prepared.index.leafId);
 		this.#usageStatistics = prepared.index.usageStatistics;
 		this.#bumpAllRevisions();
 		this.#residentBlobRevision++;
@@ -9137,7 +9143,7 @@ export class SessionManager {
 			this.#installRollbackCandidateResidentStore(candidate);
 			this.#byId = candidate.#byId;
 			this.#labelsById = candidate.#labelsById;
-			this.#leafId = candidate.#leafId;
+			this.#moveLeaf(candidate.#leafId);
 			this.#usageStatistics = candidate.#usageStatistics;
 			this.#sidecarRuntime = candidate.#sidecarRuntime;
 			candidate.#sidecarRuntime = undefined;
@@ -9712,7 +9718,7 @@ export class SessionManager {
 			if (!built) return false;
 			runtime.enabled = true;
 			runtime.nextOrdinal = discovery.recordCount;
-			this.#leafId = discovery.leafId;
+			this.#moveLeaf(discovery.leafId);
 			this.#usageStatistics = discovery.usageStatistics;
 			const commitStarted = startFirstOpenPhase();
 			const published = this.#publishCommitMarkerFromCurrentTranscriptSync(discovery.header.id);
@@ -16442,7 +16448,7 @@ export class SessionManager {
 		);
 		this.#commitResidentTextStoreTransition(transition, false);
 		this.#usageStatistics = aggregateUsageStatistics;
-		this.#leafId = leafId;
+		this.#moveLeaf(leafId);
 		runtime.reducer = reducer;
 		const sortedBranchProvider = [...providerState.values()].sort((left, right) => left.order - right.order);
 		runtime.providerStateOrder = sortedBranchProvider.map(item => providerStateEntryKey(item.entry)!);
@@ -20130,6 +20136,11 @@ export class SessionManager {
 			}
 		}
 		const previousLeafId = this.#leafId;
+		const previousRevisions = {
+			entry: this.#entryRevision,
+			leaf: this.#leafRevision,
+			label: this.#labelRevision,
+		};
 		const priorPersistenceError = this.#persistError;
 		this.#fileEntries.push(residentEntry);
 		this.#byId.set(residentEntry.id, residentEntry);
@@ -20161,9 +20172,26 @@ export class SessionManager {
 				throw new Error("Session append rollback lost resident ordering.", { cause: error });
 			this.#byId.delete(residentEntry.id);
 			this.#leafId = previousLeafId;
-			this.#bumpEntryRevision();
-			this.#leafRevision++;
-			if (entry.type === "label") this.#labelRevision++;
+			// A refusal before writing leaves the resident state exactly as it was, so its
+			// revisions are too, unless persistence moved them itself (a recovery rewrite
+			// can rebuild the resident store before it is refused). Any other failure is
+			// reported as a change. Caches built while the entry was resident go either way.
+			const refusedBeforeWrite =
+				isPreWriteIdentityRefusal(error) || isOwnershipWriteRefusal(error) || isTranscriptBusy(error);
+			const onlyThisAppendMoved =
+				this.#entryRevision === previousRevisions.entry + 1 &&
+				this.#leafRevision === previousRevisions.leaf + 1 &&
+				this.#labelRevision === previousRevisions.label + (entry.type === "label" ? 1 : 0);
+			if (refusedBeforeWrite && onlyThisAppendMoved) {
+				this.#entryRevision = previousRevisions.entry;
+				this.#leafRevision = previousRevisions.leaf;
+				this.#labelRevision = previousRevisions.label;
+				this.#resetMaterializedCaches();
+			} else {
+				this.#bumpEntryRevision();
+				this.#leafRevision++;
+				if (entry.type === "label") this.#labelRevision++;
+			}
 			if (sidecarAppendCharge > 0) activeRuntime?.accountant.release(sidecarAppendCharge);
 			if (sidecarTailCharge > 0) activeRuntime?.tailCache.release(sidecarTailCharge);
 			// The pre-write fence is an expected ownership loss, not an uncertain
@@ -20321,7 +20349,6 @@ export class SessionManager {
 	}
 
 	#appendMessageWithId(message: Parameters<SessionManager["appendMessage"]>[0], id: string): string {
-		if (message.role === "user") invalidateSessionTitleGeneration(this);
 		const entry: SessionMessageEntry = {
 			type: "message",
 			id,
@@ -20329,6 +20356,7 @@ export class SessionManager {
 			timestamp: new Date().toISOString(),
 			message,
 		};
+		const priorEntryId = getSessionMessageEntryId(message);
 		associateSessionMessageEntryId(message, entry.id);
 		// Defense-in-depth (#4443): detect directly adjacent thinking/redacted_thinking
 		// blocks in a persisted assistant transcript message and warn once per session.
@@ -20336,9 +20364,26 @@ export class SessionManager {
 		// bounded to development/test to avoid production noise, and names only the
 		// envelope shape (block count), never raw thinking text, signatures, or payloads.
 		this.#warnAdjacentPrivateThinking(message);
-		this.#appendEntry(entry);
-		const residentEntry = this.#byId.get(entry.id);
-		if (residentEntry?.type === "message") transferSessionMessageIdentity([message], [residentEntry.message]);
+		let rolledBack = false;
+		try {
+			this.#appendEntry(entry);
+		} catch (error) {
+			// A refused append rolled its entry back. An append whose write may have
+			// committed stays resident and keeps every side effect below.
+			rolledBack = !this.#byId.has(entry.id);
+			throw error;
+		} finally {
+			if (rolledBack) {
+				// The message must not claim an id the transcript lacks, nor retire title
+				// work for a message that never landed.
+				if (priorEntryId === undefined) dissociateSessionMessageEntryId(message);
+				else associateSessionMessageEntryId(message, priorEntryId);
+			} else {
+				const residentEntry = this.#byId.get(entry.id);
+				if (residentEntry?.type === "message") transferSessionMessageIdentity([message], [residentEntry.message]);
+				if (message.role === "user") invalidateSessionTitleGeneration(this);
+			}
+		}
 		return entry.id;
 	}
 
@@ -20908,6 +20953,9 @@ export class SessionManager {
 			parentId: null,
 			timestamp: new Date().toISOString(),
 		};
+		// Before the append: a near-limit or committed-uncertain append throws but keeps the entry and
+		// the new root, so the clear took effect. A bump for an append that is rolled back only refuses.
+		this.#branchGeneration++;
 		this.#appendEntry(entry);
 		return entry.id;
 	}
@@ -21194,6 +21242,36 @@ export class SessionManager {
 
 	getLeafId(): string | null {
 		return this.#leafId;
+	}
+
+	/**
+	 * Moves whenever the active branch changes other than by appending a child of the current leaf:
+	 * tree navigation (`branch`, `resetLeaf`, `branchWithSummary`), a context clear, whoever runs it,
+	 * and a leaf restored from storage or a snapshot that differs from the current one (session file
+	 * switch or reload, `restoreState`, `restoreRollbackState`). Appends leave it alone, so work taken
+	 * on a branch can tell whether that branch is still the one it would land on. In memory only; it
+	 * is not part of the transcript.
+	 */
+	getBranchGeneration(): number {
+		return this.#branchGeneration;
+	}
+
+	/**
+	 * Moves the branch generation for a transition that will change the branch or session but has
+	 * not done so yet, so work captured before it is refused from the moment it is admitted.
+	 */
+	invalidateBranchGeneration(): void {
+		this.#branchGeneration++;
+	}
+
+	/**
+	 * Every leaf change other than appending a child of the leaf goes through here: navigation and
+	 * whatever restores the leaf from storage or a snapshot (switching to or reloading a session file,
+	 * state restore, rollback). Landing on a different leaf moves the branch generation.
+	 */
+	#moveLeaf(leafId: string | null): void {
+		if (leafId !== this.#leafId) this.#branchGeneration++;
+		this.#leafId = leafId;
 	}
 
 	getLeafEntry(): SessionEntry | undefined {
@@ -22159,7 +22237,7 @@ export class SessionManager {
 		}
 		this.#deactivateColdForBranchMutation();
 		if (!this.#resolveEntry(branchFromId)) throw new Error(`Entry ${branchFromId} not found`);
-		this.#leafId = branchFromId;
+		this.#moveLeaf(branchFromId);
 		this.#leafRevision++;
 	}
 
@@ -22171,7 +22249,7 @@ export class SessionManager {
 	resetLeaf(): void {
 		this.#assertRecoveryHydrationWritable();
 		this.#deactivateColdForBranchMutation();
-		this.#leafId = null;
+		this.#moveLeaf(null);
 		this.#leafRevision++;
 	}
 
@@ -22186,7 +22264,7 @@ export class SessionManager {
 		if (branchFromId !== null && !this.#byId.has(branchFromId)) {
 			throw new Error(`Entry ${branchFromId} not found`);
 		}
-		this.#leafId = branchFromId;
+		this.#moveLeaf(branchFromId);
 		const entry: BranchSummaryEntry = {
 			type: "branch_summary",
 			id: this.#generateEntryId(),
