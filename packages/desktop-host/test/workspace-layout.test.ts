@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, test, vi } from "bun:test";
+import { afterEach, beforeEach, describe, expect, setDefaultTimeout, test, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -29,6 +29,10 @@ import {
 	type DesktopSnapshot,
 	parseRequest,
 } from "../src/protocol";
+
+// Whichever test runs first pays the process's one-time host and SDK initialisation (about half a
+// second here, several seconds on a loaded CI runner), so bun's 5 s default is no bound on it.
+setDefaultTimeout(20_000);
 
 let environment: NodeJS.ProcessEnv;
 let agentDir: string;
