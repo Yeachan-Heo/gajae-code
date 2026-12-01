@@ -185,7 +185,10 @@ describe("runAcpConformance", () => {
 	});
 	test("removes a recorded agent directory with no broker, and ignores a record outside the temp directory", async () => {
 		const agentDir = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-acp-conformance-"));
-		const outside = await fs.mkdtemp(path.join(os.homedir(), ".gjc-acp-conformance-test-"));
+		// Not directly under the temp directory, but still inside a test-cleanable root (CI's HOME is not).
+		const outsideParent = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-acp-conformance-test-parent-"));
+		const outside = path.join(outsideParent, "nested");
+		await fs.mkdir(outside);
 		const { closeAgentDirs: _stub, ...real } = options(successfulReport());
 		try {
 			await runAcpConformance({
@@ -199,7 +202,7 @@ describe("runAcpConformance", () => {
 			expect((await fs.stat(outside)).isDirectory()).toBe(true);
 		} finally {
 			await fs.rm(agentDir, { recursive: true, force: true });
-			await fs.rm(outside, { recursive: true, force: true });
+			await fs.rm(outsideParent, { recursive: true, force: true });
 		}
 	}, 60_000);
 });
