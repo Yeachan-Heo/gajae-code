@@ -1808,6 +1808,36 @@ describe("InputController skill command images", () => {
 		expect(stub.ctx.showError).toHaveBeenCalledTimes(1);
 	});
 
+	it("keeps queue order for a /clear that an extension rewrites into an ordinary prompt", async () => {
+		const release = Promise.withResolvers<void>();
+		const extensionRunner = {
+			hasHandlers: (event: string) => event === "input",
+			getShortcuts: () => [],
+			emitInput: vi.fn(async (text: string) => {
+				if (text === "pending answer") await release.promise;
+				if (text === "/clear") return { text: "rewritten prompt" };
+				return {};
+			}),
+		};
+		const stub = createContext({ skillCommands, pendingImages: [], streaming: true, extensionRunner });
+		const controller = new InputController(stub.ctx);
+		const composer = { ownsComposer: false, editor: stub.ctx.editor };
+		const first = controller.submitText("pending answer", composer);
+		const rewritten = controller.submitText("/clear", composer);
+		const later = controller.submitText("after the clear", composer);
+		await Bun.sleep(0);
+		expect(stub.prompts).toHaveLength(0);
+		release.resolve();
+		await Promise.all([first, rewritten, later]);
+
+		expect(stub.ctx.handleContextClearCommand).not.toHaveBeenCalled();
+		expect(stub.prompts.map(prompt => prompt.text)).toEqual([
+			"pending answer",
+			"rewritten prompt",
+			"after the clear",
+		]);
+	});
+
 	it("still sends root-position input once an earlier submission starts the branch there", async () => {
 		const manager = SessionManager.inMemory();
 		manager.appendMessage({ role: "user", content: "root question", timestamp: Date.now() });

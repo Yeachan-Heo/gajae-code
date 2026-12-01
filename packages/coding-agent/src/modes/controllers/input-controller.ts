@@ -2491,6 +2491,8 @@ export class InputController {
 	 * nothing ahead of it is still deliverable once it takes effect, and an extension may use it to
 	 * cancel its own pending call (the ooo bridge does), which would otherwise never return. The same
 	 * text on a path that never dispatches the built-in (`/clear note`, Alt+Enter) queues as usual.
+	 * If an extension rewrites the reset into input that is no longer one, that input takes its place
+	 * behind the submissions that were ahead of it, so it cannot overtake them.
 	 */
 	#applyInputExtensionsInOrder(
 		text: string,
@@ -2498,24 +2500,29 @@ export class InputController {
 		shouldRun: () => boolean = () => true,
 		isSessionReset = false,
 	): Promise<InputExtensionResult | undefined> {
-		if (isSessionReset) return this.#applyInputExtensions(text, pendingImages);
 		const sessionId = this.ctx.sessionManager.getSessionId();
 		const branchGeneration = this.#currentBranchGeneration();
 		const previous = this.#extensionTails.get(sessionId);
-		// Work queued behind an earlier call re-checks its own validity when its turn comes, because
-		// extension handlers have side effects of their own even when the prompt is discarded after.
-		// A context clear keeps the session id, so the branch the submission was made on is checked too.
-		const execute = () =>
-			shouldRun() && this.#branchUnchanged(branchGeneration)
-				? this.#applyInputExtensions(text, pendingImages)
-				: undefined;
-		// With nothing ahead it starts now, not on a later tick, so the call begins in the
-		// session and state it was submitted in.
-		const run = previous ? previous.then(execute) : Promise.resolve(execute());
-		const done = run.then(
-			() => undefined,
-			() => undefined,
-		);
+		let run: Promise<InputExtensionResult | undefined>;
+		if (isSessionReset) {
+			run = this.#applyInputExtensions(text, pendingImages).then(async result => {
+				if (previous && !result.handled && !isSessionResetSlashCommand(result.text)) await previous;
+				return result;
+			});
+		} else {
+			// Work queued behind an earlier call re-checks its own validity when its turn comes, because
+			// extension handlers have side effects of their own even when the prompt is discarded after.
+			// A context clear keeps the session id, so the branch the submission was made on is checked too.
+			const execute = () =>
+				shouldRun() && this.#branchUnchanged(branchGeneration)
+					? this.#applyInputExtensions(text, pendingImages)
+					: undefined;
+			// With nothing ahead it starts now, not on a later tick, so the call begins in the
+			// session and state it was submitted in.
+			run = previous ? previous.then(execute) : Promise.resolve(execute());
+		}
+		// A later submission waits for this one and for everything that was ahead of it.
+		const done = Promise.allSettled([previous, run]).then(() => undefined);
 		this.#extensionTails.set(sessionId, done);
 		void done.then(() => {
 			if (this.#extensionTails.get(sessionId) === done) this.#extensionTails.delete(sessionId);
