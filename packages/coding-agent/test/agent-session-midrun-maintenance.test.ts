@@ -20,6 +20,7 @@ import {
 } from "@gajae-code/coding-agent/session/session-manager";
 import { getProjectAgentDir, TempDir } from "@gajae-code/utils";
 import * as z from "zod/v4";
+import { createSdkRunCapability } from "../src/sdk/host/sdk-run-capability";
 
 /**
  * Outcome-contract coverage for cooperative mid-run context maintenance
@@ -374,6 +375,101 @@ describe("AgentSession mid-run maintenance outcomes", () => {
 			expect(completed[1].scope).toBe(subsequentAccepted[0].scope);
 		});
 	}
+
+	it("a remote steer a maintenance continuation takes joins the run as remote input without handing it its SDK token", async () => {
+		let providerCalls = 0;
+		const atCall: boolean[] = [];
+		let remoteSteer: unknown;
+		const tool: AgentTool = {
+			name: "maintenance_probe",
+			label: "Maintenance probe",
+			description: "Complete a tool iteration before context maintenance",
+			parameters: z.object({}),
+			async execute() {
+				// A remote client steers into the embedding's own run while the tool runs.
+				await session.sendUserMessage("remote steer", {
+					deliverAs: "steer",
+					sdkRunCapability: createSdkRunCapability("remote-maintenance-steer"),
+				});
+				remoteSteer = session.agent
+					.snapshotQueues()
+					.steering.find(message => JSON.stringify(message).includes("remote steer"));
+				return { content: [{ type: "text", text: "probe complete" }] };
+			},
+		};
+		session = await buildSession({
+			shortCircuit: true,
+			settings: { "compaction.keepRecentTokens": 10, "todo.reminders": false },
+			tools: [tool],
+			streamFn: model => {
+				atCall.push(session.isSdkRunActive);
+				const stream = new AssistantMessageEventStream();
+				const firstResponse = providerCalls++ === 0;
+				const response = assistant(
+					model,
+					usage(firstResponse ? THRESHOLD + 20_000 : 1_000),
+					firstResponse ? "check before continuing" : "completed after maintenance",
+				);
+				if (firstResponse)
+					response.content.push({
+						type: "toolCall",
+						id: "maintenance-probe-call",
+						name: tool.name,
+						arguments: {},
+					});
+				else response.stopReason = "stop";
+				queueMicrotask(() => {
+					stream.push({ type: "start", partial: response });
+					stream.push({ type: "done", reason: firstResponse ? "toolUse" : "stop", message: response });
+				});
+				return stream;
+			},
+		});
+		await seedCompactableConversation(session, 1_000);
+		// The SDK tokens the session reports to its extensions (the SDK host reads them from there).
+		const reportedTokens: unknown[] = [];
+		const runner = session.extensionRunner;
+		if (!runner) throw new Error("Expected an extension runner");
+		const emit = runner.emit.bind(runner);
+		const emitSpy = vi.spyOn(runner, "emit").mockImplementation((event => {
+			const { sdkRunToken, sdkRunTokens } = event as { sdkRunToken?: unknown; sdkRunTokens?: unknown };
+			if (sdkRunToken !== undefined) reportedTokens.push(sdkRunToken);
+			if (Array.isArray(sdkRunTokens)) reportedTokens.push(...sdkRunTokens);
+			return emit(event as never);
+		}) as typeof runner.emit);
+		// The maintenance continuation that resumes the run reports the queued remote steer as taken
+		// at its acceptance (`consumedQueuedMessages`), as `continue()` does when it drains queued
+		// steering from an assistant tail.
+		const continueRun = session.agent.continue.bind(session.agent);
+		const continuationSpy = vi.spyOn(session.agent, "continue").mockImplementation(options =>
+			continueRun({
+				...options,
+				onRunAccepted: (handle, acceptance) =>
+					options?.onRunAccepted?.(handle, {
+						consumedQueuedMessages: [
+							...acceptance.consumedQueuedMessages,
+							...(remoteSteer ? [remoteSteer as never] : []),
+						],
+					}),
+			}),
+		);
+		try {
+			await session.prompt("continue through real context maintenance");
+			await session.awaitSessionSettlement();
+			expect(continuationSpy).toHaveBeenCalledTimes(1);
+		} finally {
+			continuationSpy.mockRestore();
+			emitSpy.mockRestore();
+		}
+		expect(remoteSteer).toBeDefined();
+		expect(providerCalls).toBe(2);
+		// The embedding's own run: local before the steer, remote input once it took the steer.
+		expect(atCall).toEqual([false, true]);
+		// The run kept its own (absent) SDK ownership: the steer's token never became the run's, so no
+		// run event names it to the SDK host, which never registered it.
+		expect(reportedTokens).not.toContain("remote-maintenance-steer");
+		expect(session.isSdkRunActive).toBe(false);
+	});
 
 	it("estimates on last-assistant totalTokens, not the prompt-only anchor", async () => {
 		session = await buildSession({});
