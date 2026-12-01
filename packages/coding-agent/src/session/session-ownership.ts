@@ -936,11 +936,14 @@ export function recordSessionTranscript(claim: SessionOwnerClaim, transcript: st
 	if (claim instanceof Claim) claim.recordTranscript(transcript);
 }
 
-/** Whether `file`'s first line is a session header naming `sessionId`; any failure reads as no. */
+/**
+ * Whether `file`'s first line is a session header naming `sessionId`; any failure reads as no. A
+ * symlink at `file` is not followed (ELOOP), so only the transcript itself is ever recorded.
+ */
 function transcriptNamesSession(file: string, sessionId: string): boolean {
 	let fd: number;
 	try {
-		fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK);
+		fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK | (fs.constants.O_NOFOLLOW ?? 0));
 	} catch {
 		return false;
 	}
