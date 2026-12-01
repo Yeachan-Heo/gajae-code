@@ -1,0 +1,3 @@
+### Fixed
+
+- A managed session write refused at a locked transcript (or, on Windows, one held open without delete sharing) whose staged copy could not be removed at the time no longer leaves that copy behind while the process runs. The process's next write to a session in that directory removes the copy before it retires the cleanup receipt, as long as the staged copy is still exactly the one the refused write made, even if another writer has changed the transcript since. Copies left by other processes, by versions before this change, or by a process that has since exited are left alone, as before. If the copy's contents changed or it cannot be removed yet, the receipt is kept for a later attempt.
