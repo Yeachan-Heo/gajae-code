@@ -9,13 +9,19 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { Agent, AgentBusyError } from "@gajae-code/agent-core";
+import { getBundledModel } from "@gajae-code/ai";
+import { ModelRegistry } from "@gajae-code/coding-agent/config/model-registry";
+import { Settings } from "@gajae-code/coding-agent/config/settings";
 import { ExtensionRuntime } from "@gajae-code/coding-agent/extensibility/extensions/loader";
 import { ExtensionRunner } from "@gajae-code/coding-agent/extensibility/extensions/runner";
 import type { Skill } from "@gajae-code/coding-agent/extensibility/skills";
 import { CustomEditor } from "@gajae-code/coding-agent/modes/components/custom-editor";
 import { InputController } from "@gajae-code/coding-agent/modes/controllers/input-controller";
 import type { InteractiveModeContext } from "@gajae-code/coding-agent/modes/types";
-import { SessionManager } from "@gajae-code/coding-agent/session/session-manager";
+import { AgentSession } from "@gajae-code/coding-agent/session/agent-session";
+import { AuthStorage } from "@gajae-code/coding-agent/session/auth-storage";
+import { SessionManager, SessionNearLimitAppendError } from "@gajae-code/coding-agent/session/session-manager";
 import { TempDir } from "@gajae-code/utils";
 import { defaultEditorTheme } from "../../tui/test/test-themes";
 
@@ -43,8 +49,8 @@ function createContext(opts: {
 	const showWarning = vi.fn();
 	const sessionId = { current: "session-a" };
 	let cwdCalls = 0;
-	// The active history leaf and the entries from the root down to it, as getBranch reports them.
-	const leaf = { current: "leaf-1" as string | null, path: [{ id: "leaf-1" }] as { id: string }[] };
+	// The active history leaf and the session's branch generation, which tree navigation moves.
+	const leaf = { current: "leaf-1" as string | null, generation: 0 };
 
 	// The real editor reports onChange("") when its buffer is emptied, which defers
 	// a pendingImages reset to a microtask. A controller that reads the images
@@ -100,8 +106,7 @@ function createContext(opts: {
 			},
 			getSessionName: () => "named",
 			getSessionId: () => sessionId.current,
-			getLeafId: () => leaf.current,
-			getBranch: () => leaf.path,
+			getBranchGeneration: () => leaf.generation,
 		},
 		showError: vi.fn(),
 		showWarning,
@@ -117,9 +122,6 @@ function createContext(opts: {
 		hasActiveBtw: () => opts.activeBtw ?? false,
 		handleBtwFollowUp: vi.fn(async () => "accepted" as const),
 		handleBtwCommand: vi.fn(async () => {}),
-		handleContextClearCommand: vi.fn(async () => true),
-		flushPendingBashComponents: vi.fn(),
-		handleClearCommand: vi.fn(async () => true),
 		queueCompactionMessage: vi.fn(),
 		lastSigintTime: 0,
 		clearEditor: vi.fn(() => {
@@ -127,11 +129,14 @@ function createContext(opts: {
 		}),
 		handleBashCommand: vi.fn(async () => {}),
 		handlePythonCommand: vi.fn(async () => {}),
+		handleContextClearCommand: vi.fn(async () => {
+			navigate();
+		}),
 	} as unknown as InteractiveModeContext;
 
 	function navigate() {
 		leaf.current = "leaf-2";
-		leaf.path = [{ id: "other-root" }, { id: "leaf-2" }];
+		leaf.generation++;
 	}
 	return {
 		ctx,
@@ -1301,12 +1306,15 @@ describe("InputController skill command images", () => {
 			realEditor: true,
 			extensionRunner,
 		});
+		const manager = SessionManager.inMemory();
+		manager.appendMessage({ role: "user", content: "earlier question", timestamp: Date.now() });
+		vi.spyOn(manager, "getSessionName").mockReturnValue("named");
+		stub.ctx.sessionManager = manager;
 		const controller = new InputController(stub.ctx);
 		stub.ctx.editor.setText("follow up while the agent keeps writing");
 		const pending = controller.handleFollowUp();
-		// The agent appends an entry: the new leaf descends from the submission's leaf.
-		stub.leaf.current = "leaf-3";
-		stub.leaf.path = [{ id: "leaf-1" }, { id: "leaf-3" }];
+		// The agent appends an entry: the leaf moves forward on the same branch.
+		manager.appendMessage({ role: "user", content: "agent progress", timestamp: Date.now() });
 		release.resolve();
 		await pending;
 
@@ -1435,6 +1443,461 @@ describe("InputController skill command images", () => {
 
 		expect(stub.prompts.map(prompt => prompt.text).filter(text => text === "draft in A")).toEqual(["draft in A"]);
 		expect(stub.ctx.showStatus).toHaveBeenCalledWith("A queued follow-up is already being prepared.");
+	});
+
+	it("lets /clear reach input extensions past a pending call and drops submissions queued before it", async () => {
+		const release = Promise.withResolvers<void>();
+		const seen: string[] = [];
+		const extensionRunner = {
+			hasHandlers: (event: string) => event === "input",
+			getShortcuts: () => [],
+			emitInput: vi.fn(async (text: string) => {
+				seen.push(text);
+				if (text === "pending answer") await release.promise;
+				return {};
+			}),
+		};
+		const stub = createContext({ skillCommands, pendingImages: [], extensionRunner });
+		const controller = new InputController(stub.ctx);
+		const composer = { ownsComposer: false, editor: stub.ctx.editor };
+		const answer = controller.submitText("pending answer", composer);
+		const queued = controller.submitText("queued before clear", composer);
+		// An extension may use /clear to cancel its own pending call, so /clear must not wait behind it.
+		await controller.submitText("/clear", composer);
+		expect(seen).toEqual(["pending answer", "/clear"]);
+		release.resolve();
+		await Promise.all([answer, queued]);
+
+		// The queued submission was made on the cleared branch: it never reaches the extensions and is
+		// handed back with a warning, like the one whose extension call was already running.
+		expect(seen).toEqual(["pending answer", "/clear"]);
+		expect(stub.prompts).toHaveLength(0);
+		expect(stub.showWarning).toHaveBeenCalledTimes(2);
+	});
+
+	it("lets /clear: reach input extensions past a pending call, as the slash parser reads it as /clear", async () => {
+		const release = Promise.withResolvers<void>();
+		const seen: string[] = [];
+		const extensionRunner = {
+			hasHandlers: (event: string) => event === "input",
+			getShortcuts: () => [],
+			emitInput: vi.fn(async (text: string) => {
+				seen.push(text);
+				if (text === "pending answer") await release.promise;
+				return {};
+			}),
+		};
+		const stub = createContext({ skillCommands, pendingImages: [], extensionRunner });
+		const controller = new InputController(stub.ctx);
+		const composer = { ownsComposer: false, editor: stub.ctx.editor };
+		const answer = controller.submitText("pending answer", composer);
+		await controller.submitText("/clear:", composer);
+		expect(seen).toEqual(["pending answer", "/clear:"]);
+		expect(stub.ctx.handleContextClearCommand).toHaveBeenCalledTimes(1);
+		release.resolve();
+		await answer;
+	});
+
+	it("lets /clear past a pending call in shell mode too, where the built-in still runs", async () => {
+		const release = Promise.withResolvers<void>();
+		const seen: string[] = [];
+		const extensionRunner = {
+			hasHandlers: (event: string) => event === "input",
+			getShortcuts: () => [],
+			emitInput: vi.fn(async (text: string) => {
+				seen.push(text);
+				if (text === "pending answer") await release.promise;
+				return {};
+			}),
+		};
+		const stub = createContext({ skillCommands, pendingImages: [], extensionRunner });
+		const controller = new InputController(stub.ctx);
+		const composer = { ownsComposer: false, editor: stub.ctx.editor };
+		const answer = controller.submitText("pending answer", composer);
+		stub.ctx.isBashMode = true;
+		await controller.submitText("/clear", composer);
+		expect(seen).toEqual(["pending answer", "/clear"]);
+		expect(stub.ctx.handleContextClearCommand).toHaveBeenCalledTimes(1);
+		release.resolve();
+		await answer;
+	});
+
+	it("keeps /clear with arguments in submission order, since the built-in rejects it as a prompt", async () => {
+		const release = Promise.withResolvers<void>();
+		const seen: string[] = [];
+		const extensionRunner = {
+			hasHandlers: (event: string) => event === "input",
+			getShortcuts: () => [],
+			emitInput: vi.fn(async (text: string) => {
+				seen.push(text);
+				if (text === "pending answer") await release.promise;
+				return {};
+			}),
+		};
+		const stub = createContext({ skillCommands, pendingImages: [], streaming: true, extensionRunner });
+		const controller = new InputController(stub.ctx);
+		const composer = { ownsComposer: false, editor: stub.ctx.editor };
+		const answer = controller.submitText("pending answer", composer);
+		const withArgs = controller.submitText("/clear extra", composer);
+		await Bun.sleep(0);
+		expect(seen).toEqual(["pending answer"]);
+		release.resolve();
+		await Promise.all([answer, withArgs]);
+
+		expect(seen).toEqual(["pending answer", "/clear extra"]);
+		expect(stub.ctx.handleContextClearCommand).not.toHaveBeenCalled();
+		expect(stub.prompts.map(prompt => prompt.text)).toEqual(["pending answer", "/clear extra"]);
+	});
+
+	it("hands back input taken at the root position of a root-first transcript when /clear runs while it waits", async () => {
+		// A transcript whose first entry is the user message: selecting that entry in the tree moves the
+		// leaf before it, so submissions are taken at a null leaf on an empty branch.
+		const manager = SessionManager.inMemory();
+		manager.appendMessage({ role: "user", content: "root question", timestamp: Date.now() });
+		manager.resetLeaf();
+		// A named session skips auto-titling, which this stub session cannot serve.
+		vi.spyOn(manager, "getSessionName").mockReturnValue("named");
+		const release = Promise.withResolvers<void>();
+		const seen: string[] = [];
+		const extensionRunner = {
+			hasHandlers: (event: string) => event === "input",
+			getShortcuts: () => [],
+			emitInput: vi.fn(async (text: string) => {
+				seen.push(text);
+				if (text === "pending answer") await release.promise;
+				return {};
+			}),
+		};
+		const stub = createContext({ skillCommands, pendingImages: [], streaming: true, extensionRunner });
+		stub.ctx.sessionManager = manager;
+		// The context clear the session performs: a new parentless marker under the same session id.
+		stub.ctx.handleContextClearCommand = vi.fn(async () => {
+			manager.appendContextClearEntry();
+		});
+		const controller = new InputController(stub.ctx);
+		const composer = { ownsComposer: false, editor: stub.ctx.editor };
+		const answer = controller.submitText("pending answer", composer);
+		const queued = controller.submitText("queued before clear", composer);
+		await controller.submitText("/clear", composer);
+		release.resolve();
+		await Promise.all([answer, queued]);
+
+		expect(stub.ctx.handleContextClearCommand).toHaveBeenCalledTimes(1);
+		expect(seen).toEqual(["pending answer", "/clear"]);
+		expect(stub.prompts).toHaveLength(0);
+		expect(stub.showWarning).toHaveBeenCalledTimes(2);
+	});
+
+	it("hands back root-position input when another session client clears the context while it waits", async () => {
+		const manager = SessionManager.inMemory();
+		manager.appendMessage({ role: "user", content: "root question", timestamp: Date.now() });
+		manager.resetLeaf();
+		vi.spyOn(manager, "getSessionName").mockReturnValue("named");
+		const release = Promise.withResolvers<void>();
+		const seen: string[] = [];
+		const extensionRunner = {
+			hasHandlers: (event: string) => event === "input",
+			getShortcuts: () => [],
+			emitInput: vi.fn(async (text: string) => {
+				seen.push(text);
+				if (text === "pending answer") await release.promise;
+				return {};
+			}),
+		};
+		const stub = createContext({ skillCommands, pendingImages: [], streaming: true, extensionRunner });
+		stub.ctx.sessionManager = manager;
+		const controller = new InputController(stub.ctx);
+		const composer = { ownsComposer: false, editor: stub.ctx.editor };
+		const answer = controller.submitText("pending answer", composer);
+		const queued = controller.submitText("queued before clear", composer);
+		// An SDK or remote context.clear writes the same marker without going through this controller.
+		manager.appendContextClearEntry();
+		release.resolve();
+		await Promise.all([answer, queued]);
+
+		expect(seen).toEqual(["pending answer"]);
+		expect(stub.prompts).toHaveLength(0);
+		expect(stub.showWarning).toHaveBeenCalledTimes(2);
+	});
+
+	it("hands back root-position input when tree navigation moves to an existing branch while it waits", async () => {
+		const manager = SessionManager.inMemory();
+		manager.appendMessage({ role: "user", content: "root question", timestamp: Date.now() });
+		const childId = manager.appendMessage({ role: "user", content: "follow-up", timestamp: Date.now() });
+		manager.resetLeaf();
+		vi.spyOn(manager, "getSessionName").mockReturnValue("named");
+		const release = Promise.withResolvers<void>();
+		const extensionRunner = {
+			hasHandlers: (event: string) => event === "input",
+			getShortcuts: () => [],
+			emitInput: vi.fn(async (text: string) => {
+				if (text === "pending answer") await release.promise;
+				return {};
+			}),
+		};
+		const stub = createContext({ skillCommands, pendingImages: [], streaming: true, extensionRunner });
+		stub.ctx.sessionManager = manager;
+		const controller = new InputController(stub.ctx);
+		const answer = controller.submitText("pending answer", { ownsComposer: false, editor: stub.ctx.editor });
+		manager.branch(childId);
+		release.resolve();
+		await answer;
+
+		expect(stub.prompts).toHaveLength(0);
+		expect(stub.showWarning).toHaveBeenCalledTimes(1);
+	});
+
+	it("hands back pending input when a context clear takes effect although its append reports an error", async () => {
+		const manager = SessionManager.inMemory();
+		manager.appendMessage({ role: "user", content: "earlier question", timestamp: Date.now() });
+		vi.spyOn(manager, "getSessionName").mockReturnValue("named");
+		const release = Promise.withResolvers<void>();
+		const extensionRunner = {
+			hasHandlers: (event: string) => event === "input",
+			getShortcuts: () => [],
+			emitInput: vi.fn(async (text: string) => {
+				if (text === "pending answer") await release.promise;
+				return {};
+			}),
+		};
+		const stub = createContext({ skillCommands, pendingImages: [], streaming: true, extensionRunner });
+		stub.ctx.sessionManager = manager;
+		const controller = new InputController(stub.ctx);
+		const answer = controller.submitText("pending answer", { ownsComposer: false, editor: stub.ctx.editor });
+		// The near-limit recovery keeps the appended entry resident and throws: the clear took effect.
+		vi.spyOn(manager, "_persist").mockImplementation(() => {
+			throw new SessionNearLimitAppendError({ entryBytes: 1, liveBytes: 1, capBytes: 1, entryRetained: true });
+		});
+		expect(() => manager.appendContextClearEntry()).toThrow(SessionNearLimitAppendError);
+		expect(manager.getBranch().map(entry => entry.parentId)).toEqual([null]);
+		release.resolve();
+		await answer;
+
+		expect(stub.prompts).toHaveLength(0);
+		expect(stub.showWarning).toHaveBeenCalledTimes(1);
+	});
+
+	it("hands back pending input when the same session file is reloaded onto another branch tip", async () => {
+		const root = TempDir.createSync("@pi-branch-reload-");
+		const manager = SessionManager.create(root.path(), root.path());
+		try {
+			const firstId = manager.appendMessage({ role: "user", content: "first", timestamp: Date.now() });
+			manager.appendMessage({ role: "user", content: "second", timestamp: Date.now() });
+			await manager.ensureOnDisk();
+			await manager.flush();
+			const sessionFile = manager.getSessionFile();
+			if (!sessionFile) throw new Error("Expected a persisted session file");
+			// Tree navigation moves the leaf in memory; the file's tip stays at "second".
+			manager.branch(firstId);
+			vi.spyOn(manager, "getSessionName").mockReturnValue("named");
+			const release = Promise.withResolvers<void>();
+			const extensionRunner = {
+				hasHandlers: (event: string) => event === "input",
+				getShortcuts: () => [],
+				emitInput: vi.fn(async (text: string) => {
+					if (text === "pending answer") await release.promise;
+					return {};
+				}),
+			};
+			const stub = createContext({ skillCommands, pendingImages: [], streaming: true, extensionRunner });
+			stub.ctx.sessionManager = manager;
+			const controller = new InputController(stub.ctx);
+			const answer = controller.submitText("pending answer", { ownsComposer: false, editor: stub.ctx.editor });
+			// AgentSession.reload() switches to its own file, which rebuilds the leaf from disk.
+			await manager.setSessionFile(sessionFile);
+			expect(manager.getLeafId()).not.toBe(firstId);
+			release.resolve();
+			await answer;
+
+			expect(stub.prompts).toHaveLength(0);
+			expect(stub.showWarning).toHaveBeenCalledTimes(1);
+		} finally {
+			await manager.close();
+			root.removeSync();
+		}
+	});
+
+	it("hands back input checked while an admitted context clear is still preparing its marker", async () => {
+		const authStorage = await AuthStorage.create(":memory:");
+		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
+		if (!model) throw new Error("Expected bundled model");
+		const manager = SessionManager.inMemory();
+		manager.appendMessage({ role: "user", content: "earlier question", timestamp: Date.now() });
+		vi.spyOn(manager, "getSessionName").mockReturnValue("named");
+		const session = new AgentSession({
+			agent: new Agent({ initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] } }),
+			sessionManager: manager,
+			settings: Settings.isolated(),
+			modelRegistry: new ModelRegistry(authStorage),
+		});
+		try {
+			const release = Promise.withResolvers<void>();
+			const extensionRunner = {
+				hasHandlers: (event: string) => event === "input",
+				getShortcuts: () => [],
+				emitInput: vi.fn(async (text: string) => {
+					if (text === "pending answer") await release.promise;
+					return {};
+				}),
+			};
+			const stub = createContext({
+				skillCommands,
+				pendingImages: [],
+				streaming: true,
+				realEditor: true,
+				extensionRunner,
+			});
+			stub.ctx.sessionManager = manager;
+			const controller = new InputController(stub.ctx);
+			const answer = controller.submitText("pending answer", { ownsComposer: true, editor: stub.ctx.editor });
+			// The clear is admitted and then waits on its own preparation before it writes the marker.
+			const flushGate = Promise.withResolvers<void>();
+			const flush = vi.spyOn(manager, "flush").mockImplementation(() => flushGate.promise);
+			const clear = session.clearContext();
+			for (let attempt = 0; flush.mock.calls.length === 0 && attempt < 200; attempt++) await Bun.sleep(1);
+			expect(flush).toHaveBeenCalled();
+			release.resolve();
+			await answer;
+
+			expect(stub.prompts).toHaveLength(0);
+			expect(stub.showWarning).toHaveBeenCalledTimes(1);
+			expect(stub.ctx.editor.getText()).toBe("pending answer");
+			flush.mockRestore();
+			flushGate.resolve();
+			await clear;
+		} finally {
+			await session.dispose();
+			authStorage.close();
+		}
+	});
+
+	it("hands the draft and its images back when prompt ingress refuses a sent submission", async () => {
+		const stub = createContext({ skillCommands, pendingImages: [IMAGE], streaming: true, realEditor: true });
+		const busy = Object.assign(new AgentBusyError("Cannot start a turn while clear-context is in progress."), {
+			code: "busy",
+		});
+		vi.spyOn(stub.ctx.session, "prompt").mockRejectedValue(busy);
+		const controller = new InputController(stub.ctx);
+		await expect(
+			controller.submitText("look at [image 1]", { ownsComposer: true, editor: stub.ctx.editor }),
+		).rejects.toBe(busy);
+
+		expect(stub.ctx.editor.getText()).toBe("look at [image 1]");
+		expect(stub.ctx.pendingImages).toEqual([IMAGE]);
+	});
+
+	it("does not hand back a multi-skill draft once its first skill was sent", async () => {
+		const stub = createContext({ skillCommands, pendingImages: [], streaming: true, realEditor: true });
+		const busy = Object.assign(new AgentBusyError("Cannot submit work while auto-compaction is in progress."), {
+			code: "busy",
+		});
+		let sent = 0;
+		vi.spyOn(stub.ctx.session, "promptCustomMessage").mockImplementation(async () => {
+			sent += 1;
+			if (sent === 2) throw busy;
+		});
+		const controller = new InputController(stub.ctx);
+		await controller.submitText("/skill:test-skill alpha /skill:test-skill beta", {
+			ownsComposer: true,
+			editor: stub.ctx.editor,
+		});
+
+		// The first skill already went out as a turn; handing the draft back would run it twice.
+		expect(sent).toBe(2);
+		expect(stub.ctx.editor.getText()).toBe("");
+		expect(stub.ctx.showError).toHaveBeenCalledTimes(1);
+	});
+
+	it("keeps queue order for a /clear that an extension rewrites into an ordinary prompt", async () => {
+		const release = Promise.withResolvers<void>();
+		const extensionRunner = {
+			hasHandlers: (event: string) => event === "input",
+			getShortcuts: () => [],
+			emitInput: vi.fn(async (text: string) => {
+				if (text === "pending answer") await release.promise;
+				if (text === "/clear") return { text: "rewritten prompt" };
+				return {};
+			}),
+		};
+		const stub = createContext({ skillCommands, pendingImages: [], streaming: true, extensionRunner });
+		const controller = new InputController(stub.ctx);
+		const composer = { ownsComposer: false, editor: stub.ctx.editor };
+		const first = controller.submitText("pending answer", composer);
+		const rewritten = controller.submitText("/clear", composer);
+		const later = controller.submitText("after the clear", composer);
+		await Bun.sleep(0);
+		expect(stub.prompts).toHaveLength(0);
+		release.resolve();
+		await Promise.all([first, rewritten, later]);
+
+		expect(stub.ctx.handleContextClearCommand).not.toHaveBeenCalled();
+		expect(stub.prompts.map(prompt => prompt.text)).toEqual([
+			"pending answer",
+			"rewritten prompt",
+			"after the clear",
+		]);
+	});
+
+	it("still sends root-position input once an earlier submission starts the branch there", async () => {
+		const manager = SessionManager.inMemory();
+		manager.appendMessage({ role: "user", content: "root question", timestamp: Date.now() });
+		manager.resetLeaf();
+		vi.spyOn(manager, "getSessionName").mockReturnValue("named");
+		const release = Promise.withResolvers<void>();
+		const extensionRunner = {
+			hasHandlers: (event: string) => event === "input",
+			getShortcuts: () => [],
+			emitInput: vi.fn(async (text: string) => {
+				if (text === "pending answer") await release.promise;
+				return {};
+			}),
+		};
+		const stub = createContext({ skillCommands, pendingImages: [], streaming: true, extensionRunner });
+		stub.ctx.sessionManager = manager;
+		const controller = new InputController(stub.ctx);
+		const composer = { ownsComposer: false, editor: stub.ctx.editor };
+		const answer = controller.submitText("pending answer", composer);
+		// The edited root message lands at the root position: a new branch, not a cleared context.
+		manager.appendMessage({ role: "user", content: "edited root question", timestamp: Date.now() });
+		release.resolve();
+		await answer;
+
+		expect(stub.prompts.map(prompt => prompt.text)).toEqual(["pending answer"]);
+		expect(stub.showWarning).not.toHaveBeenCalled();
+	});
+
+	it("hands back a queued follow-up whose branch changed before its extension turn", async () => {
+		const release = Promise.withResolvers<void>();
+		const seen: string[] = [];
+		const extensionRunner = {
+			hasHandlers: (event: string) => event === "input",
+			getShortcuts: () => [],
+			emitInput: vi.fn(async (text: string) => {
+				seen.push(text);
+				if (text === "first message") await release.promise;
+				return {};
+			}),
+		};
+		const stub = createContext({
+			skillCommands,
+			pendingImages: [],
+			streaming: true,
+			realEditor: true,
+			extensionRunner,
+		});
+		const controller = new InputController(stub.ctx);
+		const first = controller.submitText("first message", { ownsComposer: false, editor: stub.ctx.editor });
+		stub.ctx.editor.setText("follow up on the old branch");
+		const followUp = controller.handleFollowUp();
+		stub.navigate();
+		release.resolve();
+		await Promise.all([first, followUp]);
+
+		expect(seen).toEqual(["first message"]);
+		expect(stub.prompts).toHaveLength(0);
+		expect(stub.followUps).toHaveLength(0);
+		expect(stub.showWarning).toHaveBeenCalledTimes(2);
+		expect(stub.ctx.editor.getText()).toBe("follow up on the old branch");
 	});
 
 	it("does not run input extensions for a queued follow-up that was cancelled before its turn", async () => {
@@ -1687,329 +2150,6 @@ describe("InputController skill command images", () => {
 		await pending;
 
 		expect(stub.prompts).toHaveLength(0);
-	});
-
-	it("runs /clear while an input extension call is still pending instead of waiting for it", async () => {
-		const release = Promise.withResolvers<void>();
-		const seen: string[] = [];
-		const extensionRunner = {
-			hasHandlers: (event: string) => event === "input",
-			getShortcuts: () => [],
-			emitInput: vi.fn(async (text: string) => {
-				seen.push(text);
-				if (text === "answer in flight") await release.promise;
-				return {};
-			}),
-		};
-		const stub = createContext({ skillCommands, pendingImages: [], realEditor: true, extensionRunner });
-		const controller = new InputController(stub.ctx);
-		const composer = { ownsComposer: false, editor: stub.ctx.editor };
-		const inFlight = controller.submitText("answer in flight", composer);
-		await Bun.sleep(0);
-		// Must settle while the first call is still pending; a queued /clear would hang here.
-		await Promise.race([
-			controller.submitText("/clear", composer),
-			Bun.sleep(1000).then(() => {
-				throw new Error("/clear waited for the pending extension call");
-			}),
-		]);
-		release.resolve();
-		await inFlight;
-
-		expect(stub.ctx.handleContextClearCommand).toHaveBeenCalledTimes(1);
-		expect(seen).toEqual(["answer in flight", "/clear"]);
-	});
-
-	it("drops a submission queued behind a pending call once /clear has run, without calling its extension", async () => {
-		const release = Promise.withResolvers<void>();
-		const seen: string[] = [];
-		const extensionRunner = {
-			hasHandlers: (event: string) => event === "input",
-			getShortcuts: () => [],
-			emitInput: vi.fn(async (text: string) => {
-				seen.push(text);
-				if (text === "answer in flight") await release.promise;
-				return {};
-			}),
-		};
-		const stub = createContext({ skillCommands, pendingImages: [], realEditor: true, extensionRunner });
-		const controller = new InputController(stub.ctx);
-		const composer = { ownsComposer: false, editor: stub.ctx.editor };
-		const inFlight = controller.submitText("answer in flight", composer);
-		await Bun.sleep(0);
-		const queued = controller.submitText("queued before the reset", composer);
-		await Bun.sleep(0);
-		await controller.submitText("/clear", composer);
-		release.resolve();
-		await Promise.all([inFlight, queued]);
-
-		expect(seen).toEqual(["answer in flight", "/clear"]);
-	});
-
-	it("keeps ordinary slash commands in the extension queue order", async () => {
-		const release = Promise.withResolvers<void>();
-		const seen: string[] = [];
-		const extensionRunner = {
-			hasHandlers: (event: string) => event === "input",
-			getShortcuts: () => [],
-			emitInput: vi.fn(async (text: string) => {
-				seen.push(text);
-				if (text === "answer in flight") await release.promise;
-				return {};
-			}),
-		};
-		const stub = createContext({ skillCommands, pendingImages: [], realEditor: true, extensionRunner });
-		const controller = new InputController(stub.ctx);
-		const composer = { ownsComposer: false, editor: stub.ctx.editor };
-		const inFlight = controller.submitText("answer in flight", composer);
-		await Bun.sleep(0);
-		const later = controller.submitText("/clearing is not a reset", composer);
-		await Bun.sleep(10);
-		expect(seen).toEqual(["answer in flight"]);
-		release.resolve();
-		await Promise.all([inFlight, later]);
-
-		expect(seen).toEqual(["answer in flight", "/clearing is not a reset"]);
-	});
-
-	function pendingCallRunner(seen: string[], release: PromiseWithResolvers<void>, handledInput?: string) {
-		return {
-			hasHandlers: (event: string) => event === "input",
-			getShortcuts: () => [],
-			emitInput: vi.fn(async (text: string) => {
-				seen.push(text);
-				if (text === "answer in flight") await release.promise;
-				return text === handledInput ? { handled: true } : {};
-			}),
-		};
-	}
-
-	it("does not deliver a call that was already running when /clear completed", async () => {
-		const release = Promise.withResolvers<void>();
-		const seen: string[] = [];
-		const stub = createContext({
-			skillCommands,
-			pendingImages: [],
-			streaming: true,
-			realEditor: true,
-			extensionRunner: pendingCallRunner(seen, release),
-		});
-		const controller = new InputController(stub.ctx);
-		const composer = { ownsComposer: false, editor: stub.ctx.editor };
-		const inFlight = controller.submitText("answer in flight", composer);
-		await Bun.sleep(0);
-		await controller.submitText("/clear", composer);
-		release.resolve();
-		await inFlight;
-
-		expect(seen).toEqual(["answer in flight", "/clear"]);
-		expect(stub.prompts).toHaveLength(0);
-	});
-
-	it("delivers the same in-flight call when no reset happened", async () => {
-		const release = Promise.withResolvers<void>();
-		const seen: string[] = [];
-		const stub = createContext({
-			skillCommands,
-			pendingImages: [],
-			streaming: true,
-			realEditor: true,
-			extensionRunner: pendingCallRunner(seen, release),
-		});
-		const controller = new InputController(stub.ctx);
-		const composer = { ownsComposer: false, editor: stub.ctx.editor };
-		const inFlight = controller.submitText("answer in flight", composer);
-		await Bun.sleep(0);
-		release.resolve();
-		await inFlight;
-
-		expect(stub.prompts.map(prompt => prompt.text)).toEqual(["answer in flight"]);
-	});
-
-	it("treats a colon-separated /clear as a reset", async () => {
-		const release = Promise.withResolvers<void>();
-		const seen: string[] = [];
-		const stub = createContext({
-			skillCommands,
-			pendingImages: [],
-			realEditor: true,
-			extensionRunner: pendingCallRunner(seen, release),
-		});
-		const controller = new InputController(stub.ctx);
-		const composer = { ownsComposer: false, editor: stub.ctx.editor };
-		const inFlight = controller.submitText("answer in flight", composer);
-		await Bun.sleep(0);
-		await Promise.race([
-			controller.submitText("/clear:", composer),
-			Bun.sleep(1000).then(() => {
-				throw new Error("/clear: waited for the pending extension call");
-			}),
-		]);
-		release.resolve();
-		await inFlight;
-
-		expect(stub.ctx.handleContextClearCommand).toHaveBeenCalledTimes(1);
-	});
-
-	it("keeps queued work when /clear carries arguments the built-in rejects", async () => {
-		const release = Promise.withResolvers<void>();
-		const seen: string[] = [];
-		const stub = createContext({
-			skillCommands,
-			pendingImages: [],
-			realEditor: true,
-			extensionRunner: pendingCallRunner(seen, release),
-		});
-		const controller = new InputController(stub.ctx);
-		const composer = { ownsComposer: false, editor: stub.ctx.editor };
-		const inFlight = controller.submitText("answer in flight", composer);
-		await Bun.sleep(0);
-		const queued = controller.submitText("queued before the note", composer);
-		const withArgs = controller.submitText("/clear note", composer);
-		await Bun.sleep(10);
-		expect(seen).toEqual(["answer in flight"]);
-		release.resolve();
-		await Promise.all([inFlight, queued, withArgs]);
-
-		expect(seen).toEqual(["answer in flight", "queued before the note", "/clear note"]);
-		expect(stub.ctx.handleContextClearCommand).not.toHaveBeenCalled();
-	});
-
-	function resetStub(
-		release: PromiseWithResolvers<void>,
-		seen: string[],
-		over: { handleDropCommand?: () => Promise<boolean>; handleContextClearCommand?: () => Promise<boolean> } = {},
-		handledInput?: string,
-	) {
-		const stub = createContext({
-			skillCommands,
-			pendingImages: [],
-			streaming: true,
-			realEditor: true,
-			extensionRunner: pendingCallRunner(seen, release, handledInput),
-		});
-		Object.assign(stub.ctx, over);
-		const controller = new InputController(stub.ctx);
-		const composer = { ownsComposer: false, editor: stub.ctx.editor };
-		return { stub, controller, composer };
-	}
-
-	it("keeps queued work when /drop is refused", async () => {
-		const release = Promise.withResolvers<void>();
-		const seen: string[] = [];
-		const { stub, controller, composer } = resetStub(release, seen, { handleDropCommand: async () => false });
-		const inFlight = controller.submitText("answer in flight", composer);
-		await Bun.sleep(0);
-		const queued = controller.submitText("queued before the drop", composer);
-		await Bun.sleep(0);
-		await controller.submitText("/drop", composer);
-		release.resolve();
-		await Promise.all([inFlight, queued]);
-
-		expect(seen).toEqual(["answer in flight", "/drop", "queued before the drop"]);
-		expect(stub.prompts.map(prompt => prompt.text)).toEqual(["answer in flight", "queued before the drop"]);
-	});
-
-	it("keeps queued work when an input extension handles /clear", async () => {
-		const release = Promise.withResolvers<void>();
-		const seen: string[] = [];
-		const { stub, controller, composer } = resetStub(release, seen, {}, "/clear");
-		const inFlight = controller.submitText("answer in flight", composer);
-		await Bun.sleep(0);
-		const queued = controller.submitText("queued before the handled clear", composer);
-		await Bun.sleep(0);
-		await controller.submitText("/clear", composer);
-		release.resolve();
-		await Promise.all([inFlight, queued]);
-
-		expect(stub.ctx.handleContextClearCommand).not.toHaveBeenCalled();
-		expect(stub.prompts.map(prompt => prompt.text)).toEqual(["answer in flight", "queued before the handled clear"]);
-	});
-
-	it("does not make a submission after /clear wait for the call it discarded", async () => {
-		const release = Promise.withResolvers<void>();
-		const seen: string[] = [];
-		const { stub, controller, composer } = resetStub(release, seen);
-		const inFlight = controller.submitText("answer in flight", composer);
-		await Bun.sleep(0);
-		await controller.submitText("/clear", composer);
-		await Promise.race([
-			controller.submitText("fresh after clear", composer),
-			Bun.sleep(1000).then(() => {
-				throw new Error("a submission after /clear waited for the discarded call");
-			}),
-		]);
-		release.resolve();
-		await inFlight;
-
-		expect(stub.prompts.map(prompt => prompt.text)).toEqual(["fresh after clear"]);
-	});
-
-	it("holds a submission made while /clear is still running until the clear has finished", async () => {
-		const release = Promise.withResolvers<void>();
-		const clearGate = Promise.withResolvers<void>();
-		const seen: string[] = [];
-		const order: string[] = [];
-		const { stub, controller, composer } = resetStub(release, seen, {
-			handleContextClearCommand: async () => {
-				await clearGate.promise;
-				order.push("cleared");
-				return true;
-			},
-		});
-		const clearing = controller.submitText("/clear", composer);
-		await Bun.sleep(0);
-		const later = controller.submitText("sent while clearing", composer);
-		await Bun.sleep(10);
-		expect(stub.prompts).toHaveLength(0);
-		clearGate.resolve();
-		await Promise.all([clearing, later]);
-		order.push(...stub.prompts.map(prompt => `prompt:${prompt.text}`));
-
-		expect(order).toEqual(["cleared", "prompt:sent while clearing"]);
-	});
-
-	it("lets the same follow-up draft be retried once /clear has discarded the pending one", async () => {
-		const release = Promise.withResolvers<void>();
-		const seen: string[] = [];
-		const { stub, controller, composer } = resetStub(release, seen);
-		stub.ctx.editor.setText("answer in flight");
-		const first = controller.handleFollowUp();
-		await Bun.sleep(0);
-		await controller.submitText("/clear", composer);
-		stub.ctx.editor.setText("answer in flight");
-		const retry = controller.handleFollowUp();
-		await Bun.sleep(10);
-
-		// Refused as a duplicate while the discarded claim was still registered.
-		expect(stub.ctx.showStatus).not.toHaveBeenCalledWith("A queued follow-up is already being prepared.");
-		release.resolve();
-		await Promise.all([first, retry]);
-	});
-
-	it("keeps queued work when a bare /clear is only a queued follow-up", async () => {
-		const release = Promise.withResolvers<void>();
-		const seen: string[] = [];
-		const stub = createContext({
-			skillCommands,
-			pendingImages: [],
-			streaming: true,
-			realEditor: true,
-			extensionRunner: pendingCallRunner(seen, release),
-		});
-		const controller = new InputController(stub.ctx);
-		const composer = { ownsComposer: false, editor: stub.ctx.editor };
-		const inFlight = controller.submitText("answer in flight", composer);
-		await Bun.sleep(0);
-		const queued = controller.submitText("queued before the follow-up", composer);
-		stub.ctx.editor.setText("/clear");
-		const followUp = controller.handleFollowUp();
-		await Bun.sleep(10);
-		release.resolve();
-		await Promise.all([inFlight, queued, followUp]);
-
-		expect(seen.slice(0, 2)).toEqual(["answer in flight", "queued before the follow-up"]);
-		expect(stub.ctx.handleContextClearCommand).not.toHaveBeenCalled();
 	});
 
 	it("suppresses a handled input extension when the same session is interrupted, and re-runs it on an explicit retry", async () => {

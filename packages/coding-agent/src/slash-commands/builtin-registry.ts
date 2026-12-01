@@ -859,7 +859,6 @@ function parseNotifyServiceArgs(input: string, allowMessage: boolean): NotifySer
 const shutdownHandlerTui = (_command: ParsedSlashCommand, runtime: TuiSlashCommandRuntime): SlashCommandResult => {
 	runtime.ctx.editor.setText("");
 	void runtime.ctx.shutdown();
-	runtime.onSessionReset?.();
 	return commandConsumed();
 };
 
@@ -2313,7 +2312,7 @@ const BUILTIN_SLASH_COMMAND_REGISTRY: ReadonlyArray<SlashCommandSpec> = [
 		},
 		handleTui: async (_command, runtime) => {
 			runtime.ctx.editor.setText("");
-			if (await runtime.ctx.handleContextClearCommand()) runtime.onSessionReset?.();
+			await runtime.ctx.handleContextClearCommand();
 		},
 	},
 	{
@@ -2322,7 +2321,7 @@ const BUILTIN_SLASH_COMMAND_REGISTRY: ReadonlyArray<SlashCommandSpec> = [
 		description: "Start a new session",
 		handleTui: async (_command, runtime) => {
 			runtime.ctx.editor.setText("");
-			if (await runtime.ctx.handleClearCommand()) runtime.onSessionReset?.();
+			await runtime.ctx.handleClearCommand();
 		},
 	},
 	{
@@ -2330,7 +2329,7 @@ const BUILTIN_SLASH_COMMAND_REGISTRY: ReadonlyArray<SlashCommandSpec> = [
 		description: "Delete the current session and start a new one",
 		handleTui: async (_command, runtime) => {
 			runtime.ctx.editor.setText("");
-			if (await runtime.ctx.handleDropCommand()) runtime.onSessionReset?.();
+			await runtime.ctx.handleDropCommand();
 		},
 	},
 	{
@@ -2766,13 +2765,14 @@ export async function executeLocalHeadlessBuiltinSlashCommand(
 	if (parsed.args.length > 0 && !command.allowArgs) return false;
 	return (await command.handle(parsed, runtime)) ?? { consumed: true };
 }
-/** Names of the built-ins that end or replace the session. Aliases resolve to the same spec, so `quit` is covered through `exit`. */
+
+/** Built-ins that end or replace the session's current context. Aliases resolve to these specs, so `quit` is `exit`. */
 const SESSION_RESET_COMMAND_NAMES: ReadonlySet<string> = new Set(["clear", "new", "drop", "exit"]);
 
 /**
- * Whether the interactive TUI would dispatch this input as a session reset. It follows the same
- * path as {@link executeBuiltinSlashCommand}: the parser's separators, alias lookup and the argument
- * policy, so `/clear note` (arguments rejected, sent as a prompt) is not a reset while `/clear:` is.
+ * Whether {@link executeBuiltinSlashCommand} would consume this input as a session reset. It follows
+ * the same parser (whitespace or `:` separator), alias lookup and argument policy, so `/clear:` is a
+ * reset while `/clear note` is not: the built-in rejects its arguments and the input goes on as a prompt.
  */
 export function isSessionResetSlashCommand(text: string): boolean {
 	const parsed = parseSlashCommand(text);

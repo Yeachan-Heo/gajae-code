@@ -18,6 +18,7 @@ import {
 	BUILTIN_SLASH_COMMAND_DEFS,
 	BUILTIN_SLASH_COMMANDS_INTERNAL,
 	executeBuiltinSlashCommand,
+	isSessionResetSlashCommand,
 	lookupBuiltinSlashCommand,
 } from "@gajae-code/coding-agent/slash-commands/builtin-registry";
 import { buildAutoroutingStatusReport } from "@gajae-code/coding-agent/slash-commands/helpers/autorouting-status";
@@ -68,7 +69,7 @@ function createTuiRuntime() {
 }
 
 function createClearTuiRuntime() {
-	const handleContextClearCommand = vi.fn(async () => true);
+	const handleContextClearCommand = vi.fn(async () => {});
 	const setText = vi.fn();
 	const ctx = {
 		handleContextClearCommand,
@@ -81,6 +82,21 @@ function createClearTuiRuntime() {
 		setText,
 	};
 }
+
+describe("isSessionResetSlashCommand", () => {
+	it("matches the reset built-ins and their aliases as the dispatcher parses them", () => {
+		for (const text of ["/clear", "/clear:", "/new", "/drop", "/exit", "/quit"]) {
+			expect(isSessionResetSlashCommand(text)).toBe(true);
+		}
+	});
+
+	it("rejects input the reset built-ins would not consume", () => {
+		// `/clear note` has arguments the built-in rejects, so it goes on as a prompt.
+		for (const text of ["/clear note", "/clear: note", "/quit now", "/clearing", "/compact", "clear", "/"]) {
+			expect(isSessionResetSlashCommand(text)).toBe(false);
+		}
+	});
+});
 
 describe("builtin /pet slash command", () => {
 	it("exposes the named Gajae choices", () => {

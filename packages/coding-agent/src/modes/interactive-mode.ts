@@ -61,7 +61,7 @@ import type { HistoryStorage } from "../session/history-storage";
 import { operatorErrorMessage } from "../session/operator-error-message";
 import type { SessionContext, SessionManager } from "../session/session-manager";
 import { getRecentSessions, getSessionMessageEntryId } from "../session/session-manager";
-import { SessionHeldError, type SessionOwnershipError } from "../session/session-ownership";
+import { SessionHeldError } from "../session/session-ownership";
 import { createDefaultPaseoAnnounceDependencies, startPaseoAnnouncement } from "../setup/paseo/announce";
 import type { LspStartupServerInfo } from "../tools";
 import { formatPhaseDisplayName } from "../tools/todo-write";
@@ -2484,7 +2484,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		return switched;
 	}
 
-	handleContextClearCommand(): Promise<boolean> {
+	handleContextClearCommand(): Promise<void> {
 		this.#prepareSessionSwitch();
 		return this.#commandController.handleContextClearCommand();
 	}
@@ -2796,16 +2796,22 @@ export class InteractiveMode implements InteractiveModeContext {
 	 * comes back to the editor, after any text typed since. A held session then gets the held-session
 	 * warning, through `/resume`'s flow for this session's own file, with Fork and Cancel only.
 	 */
-	handleRefusedSessionTurn(error: SessionHeldError | SessionOwnershipError, input: SubmittedUserInput): void {
-		const restored = !input.customType && (input.text.length > 0 || (input.images?.length ?? 0) > 0);
+	/** A turn refused before it recorded anything: enforce ownership or prompt ingress. The draft goes back. */
+	handleRefusedSessionTurn(error: unknown, input: SubmittedUserInput): void {
+		// Like the controller's hand-back, the draft only returns to a composer nothing newer has used.
+		const restored =
+			!input.customType &&
+			(input.text.length > 0 || (input.images?.length ?? 0) > 0) &&
+			this.editor.getText().trim().length === 0 &&
+			this.pendingImages.length === 0;
+		// The optimistic user message was never sent, whether or not the draft can come back.
+		if (!input.customType) this.rebuildChatFromMessages("reconcile-same-transcript");
 		if (restored) {
-			this.rebuildChatFromMessages("reconcile-same-transcript");
-			const typed = this.editor.getText();
-			if (input.text.length > 0) this.editor.setText(typed.length === 0 ? input.text : `${typed}\n${input.text}`);
-			if (input.images?.length) this.pendingImages = [...this.pendingImages, ...input.images];
+			if (input.text.length > 0) this.editor.setText(input.text);
+			if (input.images?.length) this.pendingImages = [...input.images];
 			this.updateEditorChrome();
-			this.ui.requestRender();
 		}
+		this.ui.requestRender();
 		const sessionFile = this.sessionManager.getSessionFile();
 		if (
 			!(error instanceof SessionHeldError) ||

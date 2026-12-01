@@ -78,8 +78,6 @@ export interface SlashCommandRuntime {
 export interface TuiSlashCommandRuntime {
 	ctx: InteractiveModeContext;
 	handleBackgroundCommand: () => void;
-	/** Called once a session reset (`/clear`, `/new`, `/drop`, `/exit`, `/quit`) has actually taken effect. */
-	onSessionReset?: () => void;
 }
 
 /** Unified slash-command spec consumed by both TUI and ACP dispatchers. */

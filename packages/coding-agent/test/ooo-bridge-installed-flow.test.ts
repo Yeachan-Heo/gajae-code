@@ -70,6 +70,7 @@ describe("installed ooo bridge flow", () => {
 				isStreaming: false,
 				queuedMessageCount: 0,
 			},
+			sessionManager: { getSessionId: () => "ooo-installed-flow", getBranchGeneration: () => 0 },
 			pendingImages: [],
 			hasActiveBtw: () => false,
 			editor,
@@ -139,6 +140,7 @@ describe("installed ooo bridge flow", () => {
 		const onInputCallback = vi.fn();
 		const ctx = {
 			session: { extensionRunner: runner, isStreaming: false, isCompacting: false, queuedMessageCount: 0 },
+			sessionManager: { getSessionId: () => "ooo-installed-flow", getBranchGeneration: () => 0 },
 			pendingImages: [],
 			hasActiveBtw: () => false,
 			editor,
@@ -247,8 +249,11 @@ describe("installed ooo bridge flow", () => {
 				flushPendingBashComponents: vi.fn(),
 				onInputCallback,
 				handleClearCommand: () => session.newSession(),
-				handleContextClearCommand: () => session.clearContext(),
+				handleContextClearCommand: async () => {
+					await session.clearContext();
+				},
 				startPendingSubmission: ({ text }: { text: string }) => ({ text, cancelled: false, started: false }),
+				showWarning: vi.fn(),
 				ui: { requestRender: vi.fn() },
 			} as unknown as InteractiveModeContext;
 			const controller = new InputController(ctx);

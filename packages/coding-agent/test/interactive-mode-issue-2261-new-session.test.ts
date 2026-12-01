@@ -141,7 +141,9 @@ describe("Issue #2261 InteractiveMode session-switch preparation", () => {
 	}
 
 	it("keeps /context clear eagerly prepared on its separate session contract", async () => {
-		const contextClear = vi.spyOn(CommandController.prototype, "handleContextClearCommand").mockResolvedValue(true);
+		const contextClear = vi
+			.spyOn(CommandController.prototype, "handleContextClearCommand")
+			.mockResolvedValue(undefined);
 		const disposeBtw = vi.spyOn(BtwController.prototype, "dispose");
 		const clearExtensionListeners = vi.spyOn(ExtensionUiController.prototype, "clearExtensionTerminalInputListeners");
 
