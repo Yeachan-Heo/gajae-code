@@ -90,16 +90,17 @@ ouroboros setup --runtime gjc
 
 ### Verified GJC bridge installation
 
-Ouroboros setup installs its own managed GJC bridge. Replace it with the standalone GJC bridge example. The current example, which creates the bridge with `resetOn: "lifecycle"` and registers `session_switch`, `session_context_clear` and `session_shutdown`, has SHA-256 `29530b51767932529d9fd0a1a46eba28c71dadc61f260674cba09b084c496075`. A pin is only immutable once its commit is on `dev`, and this example reaches `dev` in the merge commit of the change that added `session_context_clear`, so that commit is left as a placeholder below. Set it to the first `dev` commit whose `packages/coding-agent/examples/extensions/ooo-bridge.ts` has that digest; the digest check rejects any other file:
+Ouroboros setup installs its own managed GJC bridge. Replace it with the standalone GJC bridge example. The current example, which creates the bridge with `resetOn: "lifecycle"` and registers `session_switch`, `session_context_clear` and `session_shutdown`, has SHA-256 `29530b51767932529d9fd0a1a46eba28c71dadc61f260674cba09b084c496075`. It is pinned at `dev` commit `93af2348bb9e9be7a60dbd8fd6c3f5cdfae0770e`, the first `dev` commit whose `packages/coding-agent/examples/extensions/ooo-bridge.ts` has that digest. The copy runs only when `shasum -c` confirms that digest, so any other file is rejected:
 
 ```bash
-GJC_OOO_BRIDGE_COMMIT='<dev commit whose example has the digest above>'
-curl -fL "https://raw.githubusercontent.com/Yeachan-Heo/gajae-code/${GJC_OOO_BRIDGE_COMMIT}/packages/coding-agent/examples/extensions/ooo-bridge.ts" -o /tmp/gjc-ooo-bridge.ts
-shasum -a 256 /tmp/gjc-ooo-bridge.ts
-mkdir -p "${HOME}/${GJC_CONFIG_DIR:-.gjc}/agent/extensions/ouroboros-ooo-bridge" && cp /tmp/gjc-ooo-bridge.ts "${HOME}/${GJC_CONFIG_DIR:-.gjc}/agent/extensions/ouroboros-ooo-bridge/index.ts"
+GJC_OOO_BRIDGE_COMMIT=93af2348bb9e9be7a60dbd8fd6c3f5cdfae0770e
+curl -fL "https://raw.githubusercontent.com/Yeachan-Heo/gajae-code/${GJC_OOO_BRIDGE_COMMIT}/packages/coding-agent/examples/extensions/ooo-bridge.ts" -o /tmp/gjc-ooo-bridge.ts &&
+  printf '%s  %s\n' 29530b51767932529d9fd0a1a46eba28c71dadc61f260674cba09b084c496075 /tmp/gjc-ooo-bridge.ts | shasum -a 256 -c - &&
+  mkdir -p "${HOME}/${GJC_CONFIG_DIR:-.gjc}/agent/extensions/ouroboros-ooo-bridge" &&
+  cp /tmp/gjc-ooo-bridge.ts "${HOME}/${GJC_CONFIG_DIR:-.gjc}/agent/extensions/ouroboros-ooo-bridge/index.ts"
 ```
 
-The `shasum` output must match the published example digest before the copy. The example has no runtime imports: it obtains the bundled bridge helper from the injected extension API, so the copied file works in compiled GJC binaries without extension-local `node_modules`. For project-only installation, copy the same verified file to `.gjc/extensions/ouroboros-ooo-bridge/index.ts`. Start a new GJC session after installation, then run:
+`shasum -c` prints `/tmp/gjc-ooo-bridge.ts: OK` and exits 0 only for the published digest; on a mismatch it reports `FAILED`, exits non-zero, and nothing is installed. The example has no runtime imports: it obtains the bundled bridge helper from the injected extension API, so the copied file works in compiled GJC binaries without extension-local `node_modules`. For project-only installation, copy the same verified file to `.gjc/extensions/ouroboros-ooo-bridge/index.ts`. Start a new GJC session after installation, then run:
 
 ```text
 ooo interview "I want to build a task management CLI"
@@ -107,7 +108,15 @@ ooo interview "I want to build a task management CLI"
 
 Set `OUROBOROS_CLI=/absolute/path/to/ouroboros` when the executable is outside `PATH`.
 
-Legacy example: the earlier example is pinned at `dev` commit `0aa86a4c9537b2327145e09661de0aa85c95c16f`, with SHA-256 `2b0e1e25ac145331f112da629076875542db6f6e63c3c17adcd6770a4dcaf7bd` (the same file as the `4311fefd49e9c6781c4d1111b8dd3f758e7d8974` pin these instructions used before). It calls the factory without `resetOn`, so it gets the input-text resets described above: input that reads as `/clear` resets the interview even when it is sent as a prompt, and SDK and remote clears leave it in place. Install it with the same commands, with `GJC_OOO_BRIDGE_COMMIT=0aa86a4c9537b2327145e09661de0aa85c95c16f` and that digest, only on a GJC build that predates `session_context_clear`.
+Legacy example: the earlier example is pinned at `dev` commit `0aa86a4c9537b2327145e09661de0aa85c95c16f`, with SHA-256 `2b0e1e25ac145331f112da629076875542db6f6e63c3c17adcd6770a4dcaf7bd` (the same file as the `4311fefd49e9c6781c4d1111b8dd3f758e7d8974` pin these instructions used before). It calls the factory without `resetOn`, so it gets the input-text resets described above: input that reads as `/clear` resets the interview even when it is sent as a prompt, and SDK and remote clears leave it in place. Install it only on a GJC build that predates `session_context_clear`, with the same enforced check against its own digest:
+
+```bash
+GJC_OOO_BRIDGE_COMMIT=0aa86a4c9537b2327145e09661de0aa85c95c16f
+curl -fL "https://raw.githubusercontent.com/Yeachan-Heo/gajae-code/${GJC_OOO_BRIDGE_COMMIT}/packages/coding-agent/examples/extensions/ooo-bridge.ts" -o /tmp/gjc-ooo-bridge.ts &&
+  printf '%s  %s\n' 2b0e1e25ac145331f112da629076875542db6f6e63c3c17adcd6770a4dcaf7bd /tmp/gjc-ooo-bridge.ts | shasum -a 256 -c - &&
+  mkdir -p "${HOME}/${GJC_CONFIG_DIR:-.gjc}/agent/extensions/ouroboros-ooo-bridge" &&
+  cp /tmp/gjc-ooo-bridge.ts "${HOME}/${GJC_CONFIG_DIR:-.gjc}/agent/extensions/ouroboros-ooo-bridge/index.ts"
+```
 
 ### Native interview versus external Ouroboros interview
 

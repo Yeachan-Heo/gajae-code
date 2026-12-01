@@ -4246,6 +4246,19 @@ export class AgentSession {
 		}
 		for (const state of predecessorStates) this.#settleTrackedQueuedInputRemoved(state, "removed");
 	}
+	/**
+	 * Settle all queued work as removed for a session transition and drop it from every queue at the
+	 * same moment. The Agent's own reset happens only once the transition commits, so a transition that
+	 * then fails would otherwise keep work it already reported as removed, and run it on the next turn
+	 * without its SDK owner.
+	 */
+	#dropQueuedWorkForSessionTransition(): void {
+		this.#terminalizeQueuedSdkWorkForSessionTransition(this.#queuedMessagesForSessionTransition());
+		this.agent.clearAllQueues();
+		this.#steeringMessages = [];
+		this.#followUpMessages = [];
+		this.#pendingNextTurnMessages = [];
+	}
 	#resetActiveSdkRunOwnership(): void {
 		this.#activeSdkRunToken = undefined;
 		this.#activeAttemptScope = undefined;
@@ -4474,6 +4487,8 @@ export class AgentSession {
 		 * fence, an ownership refusal or a storage error refuses one.
 		 */
 		refusedAt?: number;
+		/** The context clear that held this row when it was recorded; only that clear holds it back. */
+		heldForClear?: number;
 	}> = [];
 	/**
 	 * Set by a fold and consumed once by the pause checkpoint, so a fold ends its
@@ -4641,6 +4656,8 @@ export class AgentSession {
 		 * fence, an ownership refusal or a storage error refuses one.
 		 */
 		refusedAt?: number;
+		/** The context clear that held this row when it was recorded; only that clear holds it back. */
+		heldForClear?: number;
 	}> = [];
 	/** Counts refused deferred command-result saves; see `refusedAt`. */
 	#deferredRefusalSequence = 0;
@@ -5256,6 +5273,22 @@ export class AgentSession {
 	 * exposes an unowned history rewrite.
 	 */
 	#sessionTransitionKind: string | undefined;
+	/**
+	 * Whether history deliveries are held: during a context clear, from before it disconnects the
+	 * persisting event processor until its transition ends. A background exchange flushed then, or a
+	 * command result recorded then, would reach the agent outside the history the clear settles on, so it
+	 * stays queued and {@link #endSessionTransition} delivers it, persisted, into whichever history the
+	 * clear left. Command results recorded before the clear still drain to the branch they were typed on.
+	 */
+	#holdsHistoryDeliveries(): boolean {
+		return this.#sessionTransitionKind === "clear-context";
+	}
+	/** Counts context clears, so a row holds back only for the clear it arrived during. */
+	#contextClearGeneration = 0;
+	/** The current clear's generation while it holds deliveries, for a row recorded now. */
+	#heldForClearMark(): number | undefined {
+		return this.#holdsHistoryDeliveries() ? this.#contextClearGeneration : undefined;
+	}
 	// Detects transitions that commit while an async preflight is staging.
 	#sessionTransitionGeneration = 0;
 	readonly #btwScopes = new WeakMap<BtwConversationScope, { generation: number; sessionId: string }>();
@@ -5518,6 +5551,7 @@ export class AgentSession {
 	}
 
 	#endSessionTransition(): void {
+		const releasesHeldDeliveries = this.#holdsHistoryDeliveries();
 		const claimTransition = this.#sessionClaimTransition;
 		this.#sessionClaimTransition = undefined;
 		try {
@@ -5540,6 +5574,12 @@ export class AgentSession {
 			if (!this.#isDisposed && !this.#sessionAdmissionClosing && !this.#cancelAndSubmitInProgress) {
 				this.#scheduleQueuedDelivery();
 			}
+		}
+		if (releasesHeldDeliveries && !this.#isDisposed && !this.#sessionAdmissionClosing) {
+			// The normal drain persists each held row through the reconnected processor, in queue order.
+			void this.#flushPendingPromptMessages().catch(error => {
+				logger.warn("Failed to deliver history held during a context clear", { error: String(error) });
+			});
 		}
 	}
 
@@ -22287,7 +22327,7 @@ export class AgentSession {
 			this.#cancelOwnAsyncJobs();
 			this.#closeAllProviderSessions("new session");
 			this.#rebindProviderSessionState(new Map());
-			this.#terminalizeQueuedSdkWorkForSessionTransition(this.#queuedMessagesForSessionTransition());
+			this.#dropQueuedWorkForSessionTransition();
 			this.#resetActiveSdkRunOwnership();
 			if (!options?.drop) await this.sessionManager.flushBeforeLeaving();
 			const noLeasePreviousSessionIdentity = this.sessionManager.getSessionId();
@@ -22402,7 +22442,7 @@ export class AgentSession {
 			this.#disconnectFromAgent();
 			this.#closeAllProviderSessions("new session");
 			this.#rebindProviderSessionState(new Map());
-			this.#terminalizeQueuedSdkWorkForSessionTransition(this.#queuedMessagesForSessionTransition());
+			this.#dropQueuedWorkForSessionTransition();
 			this.#resetActiveSdkRunOwnership();
 			this.agent.reset();
 			this.setTodoPhases([]);
@@ -22526,13 +22566,20 @@ export class AgentSession {
 	 */
 	async clearContext(): Promise<boolean> {
 		// A context clear appends a parentless root marker; the session fence runs before
-		// resetting anything. A transcript that already refuses writes is refused before the
-		// agent reset, which would otherwise drop the in-memory history and then fail at the flush.
+		// resetting anything. A transcript that already refuses writes is refused up front, and the
+		// live agent is reset only once the root has landed, so no failure before that point leaves
+		// the agent cleared while the transcript and lifecycle listeners still hold the old context.
 		this.#assertTranscriptAcceptsTurn();
 		this.#assertSessionClaimAdmitsWrite();
 		const operation = "clear context";
 		const assertSessionCurrent = this.#controlSessionFence(operation);
 		this.#beginSessionTransition("clear-context");
+		this.#contextClearGeneration++;
+		let rootLanded = false;
+		// The live history as the persisting event processor last left it, before it is disconnected, and
+		// the transcript leaf it matches.
+		const messagesBeforeClear = this.agent.state.messages.slice();
+		const leafBeforeClearStarted = this.sessionManager.getLeafId();
 		try {
 			const sessionId = this.sessionId;
 			this.#disconnectFromAgent();
@@ -22544,15 +22591,22 @@ export class AgentSession {
 			this.#pendingBackgroundExchanges = [];
 			this.#admittedBackgroundExchanges = [];
 			this.#closeAllProviderSessions("context clear");
-			this.#terminalizeQueuedSdkWorkForSessionTransition(this.#queuedMessagesForSessionTransition());
+			this.#dropQueuedWorkForSessionTransition();
 			this.#resetActiveSdkRunOwnership();
 			assertSessionCurrent();
 			this.#commitSessionTransition();
-			this.agent.reset();
 			await this.sessionManager.flush();
 			const leafBeforeClear = this.sessionManager.getLeafId();
 			try {
-				this.sessionManager.appendContextClearEntry({ sessionId });
+				try {
+					this.sessionManager.appendContextClearEntry({ sessionId });
+				} finally {
+					// The clear took effect once the leaf moved onto its root: SessionManager decides that. An
+					// append refused before writing rolls the leaf back; a near-limit or committed-uncertain one
+					// throws but keeps the root as the leaf. The live agent follows the same decision.
+					rootLanded = this.sessionManager.getLeafId() !== leafBeforeClear;
+					if (rootLanded) this.agent.reset();
+				}
 				this.setTodoPhases([]);
 				this.#syncAgentSessionId(sessionId);
 				this.#steeringMessages = [];
@@ -22569,11 +22623,9 @@ export class AgentSession {
 				this.#planReferenceSent = false;
 				this.#planReferencePath = "local://PLAN.md";
 			} catch (error) {
-				// The clear took effect once the leaf moved onto its root: SessionManager decides that. An
-				// append refused before writing rolls the leaf back; a near-limit or committed-uncertain one
-				// throws but keeps the root as the leaf, and a later append can fail after the root landed.
-				// Extensions must still learn of those clears, without the dispatch masking this error.
-				if (this.sessionManager.getLeafId() !== leafBeforeClear) {
+				// A clear whose root landed took effect even when it or a later append then failed.
+				// Extensions must still learn of it, without the dispatch masking this error.
+				if (rootLanded) {
 					await this.#emitContextCleared(sessionId).catch(emitError =>
 						logger.warn("session_context_clear dispatch failed after a failed clear", {
 							error: safeErrorDescription(emitError),
@@ -22584,10 +22636,47 @@ export class AgentSession {
 			}
 			await this.#emitContextCleared(sessionId);
 			return true;
+		} catch (error) {
+			// A clear that did not take effect leaves the predecessor in place, live history included. The
+			// abort above ran with the event processor disconnected. As the run stopped, the agent loop
+			// committed what it held without the session persisting it: an exchange already steered into
+			// the run, the aborted reply. (Session-side exchange flushes are held during the clear and do
+			// not reach the agent.) The turn-end drain, by contrast, saved command results typed before the
+			// clear to this branch. Follow the transcript: keep what it gained, drop what it never saw.
+			if (!rootLanded) this.#restoreAgentHistory(messagesBeforeClear, leafBeforeClearStarted);
+			throw error;
 		} finally {
 			if (!this.#isDisposed) this.#reconnectToAgent();
 			this.#endSessionTransition();
 		}
+	}
+
+	/**
+	 * Put the live agent history back after a transition that did not take effect: the history taken at
+	 * `leafAtSnapshot`, then, in their live order, the messages added since whose entries this branch
+	 * gained after that leaf. Whatever reached the agent without reaching the transcript is dropped, so
+	 * the live history is the branch's content plus the request-scoped context it already carried. Only
+	 * a history that changed is replaced, so a refusal that touched nothing keeps the very same messages.
+	 */
+	#restoreAgentHistory(snapshot: readonly AgentMessage[], leafAtSnapshot: string | null): void {
+		const branch = this.sessionManager.getBranch();
+		const leafIndex = leafAtSnapshot === null ? -1 : branch.findIndex(entry => entry.id === leafAtSnapshot);
+		const savedSince = new Set(
+			leafAtSnapshot !== null && leafIndex === -1 ? [] : branch.slice(leafIndex + 1).map(entry => entry.id),
+		);
+		const inSnapshot = new Set(snapshot);
+		const restored = [
+			...snapshot,
+			...this.agent.state.messages.filter(message => {
+				if (inSnapshot.has(message)) return false;
+				const entryId = getSessionMessageEntryId(message);
+				return entryId !== undefined && savedSince.has(entryId);
+			}),
+		];
+		const current = this.agent.state.messages;
+		if (current.length === restored.length && current.every((message, index) => message === restored[index])) return;
+		this.agent.replaceMessages(restored, { historyRewrite: { reason: "context-clear-rollback" } });
+		this.#resetInjectedContextSignatures();
 	}
 
 	/**
@@ -32256,13 +32345,16 @@ export class AgentSession {
 			excludeFromContext: options?.excludeFromContext,
 		};
 
-		// If agent is streaming, defer adding to avoid breaking tool_use/tool_result ordering
-		if (this.isStreaming) {
+		// If agent is streaming, defer adding to avoid breaking tool_use/tool_result ordering; a
+		// context clear holds it until the clear's history is settled.
+		const heldForClear = this.#heldForClearMark();
+		if (this.isStreaming || heldForClear !== undefined) {
 			// Queue for later - will be flushed on agent_end
 			this.#pendingBashMessages.push({
 				message: bashMessage,
 				onPersisted: options?.onPersisted,
 				appendedToAgent: false,
+				heldForClear,
 			});
 		} else {
 			// Add to agent state immediately
@@ -32459,12 +32551,15 @@ export class AgentSession {
 			excludeFromContext: options?.excludeFromContext,
 		};
 
-		// If agent is streaming, defer adding to avoid breaking tool_use/tool_result ordering
-		if (this.isStreaming) {
+		// If agent is streaming, defer adding to avoid breaking tool_use/tool_result ordering; a
+		// context clear holds it until the clear's history is settled.
+		const heldForClear = this.#heldForClearMark();
+		if (this.isStreaming || heldForClear !== undefined) {
 			this.#pendingPythonMessages.push({
 				message: pythonMessage,
 				onPersisted: options?.onPersisted,
 				appendedToAgent: false,
+				heldForClear,
 			});
 		} else {
 			this.agent.appendMessage(pythonMessage);
@@ -32549,7 +32644,13 @@ export class AgentSession {
 	 * only what the earlier one left queued, behind the entry that failed.
 	 */
 	async #flushPendingExecutionMessages<T extends BashExecutionMessage | PythonExecutionMessage>(
-		pendingMessages: Array<{ message: T; onPersisted?: () => void; appendedToAgent: boolean; refusedAt?: number }>,
+		pendingMessages: Array<{
+			message: T;
+			onPersisted?: () => void;
+			appendedToAgent: boolean;
+			refusedAt?: number;
+			heldForClear?: number;
+		}>,
 		kind: "bash" | "python",
 	): Promise<void> {
 		while (this.#executionMessageDrain) {
@@ -32567,7 +32668,13 @@ export class AgentSession {
 	}
 
 	async #drainPendingExecutionMessages<T extends BashExecutionMessage | PythonExecutionMessage>(
-		pendingMessages: Array<{ message: T; onPersisted?: () => void; appendedToAgent: boolean; refusedAt?: number }>,
+		pendingMessages: Array<{
+			message: T;
+			onPersisted?: () => void;
+			appendedToAgent: boolean;
+			refusedAt?: number;
+			heldForClear?: number;
+		}>,
 		kind: "bash" | "python",
 	): Promise<void> {
 		const total = pendingMessages.length;
@@ -32579,6 +32686,16 @@ export class AgentSession {
 		let agentAppendBlocked = false;
 		for (const pending of pendingMessages) {
 			if (!pending.appendedToAgent) {
+				// Checked at each row, not once: a context clear can begin while this drain awaits a save.
+				// A row recorded during the clear now running waits, with every row behind it, for that
+				// clear's release. Rows recorded before it, or held by an earlier clear whose release could
+				// not deliver them, still land where the drain runs now.
+				if (
+					!agentAppendBlocked &&
+					pending.heldForClear !== undefined &&
+					pending.heldForClear === this.#heldForClearMark()
+				)
+					agentAppendBlocked = true;
 				if (agentAppendBlocked) {
 					remaining.push(pending);
 					continue;
@@ -33582,6 +33699,7 @@ export class AgentSession {
 	 */
 	#flushOrSchedulePendingBackgroundExchanges(): void {
 		if (this.#isDisposed || this.#sessionAdmissionClosing || this.#sessionAdmissionClosed) return;
+		if (this.#holdsHistoryDeliveries()) return;
 		this.#settleDeliveredBackgroundExchanges();
 		if (this.#pendingBackgroundExchanges.length === 0 && this.#admittedBackgroundExchanges.length === 0) return;
 		if (!this.isStreaming) {
@@ -33603,6 +33721,7 @@ export class AgentSession {
 
 	#flushPendingBackgroundExchanges(): void {
 		if (this.#isDisposed || this.#sessionAdmissionClosing || this.#sessionAdmissionClosed) return;
+		if (this.#holdsHistoryDeliveries()) return;
 		this.#settleDeliveredBackgroundExchanges();
 		if (this.#pendingBackgroundExchanges.length === 0 && this.#admittedBackgroundExchanges.length === 0) return;
 		const batches = [...this.#pendingBackgroundExchanges, ...this.#admittedBackgroundExchanges];
