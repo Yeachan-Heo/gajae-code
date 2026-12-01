@@ -471,6 +471,67 @@ describe("AgentSession mid-run maintenance outcomes", () => {
 		expect(session.isSdkRunActive).toBe(false);
 	});
 
+	it("keeps the embedding's own run remote through a maintenance continuation after a remote steer joined it", async () => {
+		let providerCalls = 0;
+		const atCall: boolean[] = [];
+		const steerTool: AgentTool = {
+			name: "steer_probe",
+			label: "Steer probe",
+			description: "Lets a remote client steer into the run",
+			parameters: z.object({}),
+			async execute() {
+				// A remote client steers into the embedding's own run while the tool runs.
+				await session.sendUserMessage("remote steer", {
+					deliverAs: "steer",
+					sdkRunCapability: createSdkRunCapability("remote-steer-before-maintenance"),
+				});
+				return { content: [{ type: "text", text: "steered" }] };
+			},
+		};
+		const maintenanceTool: AgentTool = {
+			name: "maintenance_probe",
+			label: "Maintenance probe",
+			description: "Complete a tool iteration before context maintenance",
+			parameters: z.object({}),
+			async execute() {
+				return { content: [{ type: "text", text: "probe complete" }] };
+			},
+		};
+		session = await buildSession({
+			shortCircuit: true,
+			settings: { "compaction.keepRecentTokens": 10, "todo.reminders": false },
+			tools: [steerTool, maintenanceTool],
+			streamFn: model => {
+				atCall.push(session.isSdkRunActive);
+				const call = providerCalls++;
+				const stream = new AssistantMessageEventStream();
+				// The turn the steer opens crosses the threshold, so maintenance runs after its tool.
+				const response = assistant(model, usage(call === 1 ? THRESHOLD + 20_000 : 1_000), `turn ${call}`);
+				const tool = call === 0 ? steerTool : call === 1 ? maintenanceTool : undefined;
+				if (tool) response.content.push({ type: "toolCall", id: `call-${call}`, name: tool.name, arguments: {} });
+				else response.stopReason = "stop";
+				queueMicrotask(() => {
+					stream.push({ type: "start", partial: response });
+					stream.push({ type: "done", reason: tool ? "toolUse" : "stop", message: response });
+				});
+				return stream;
+			},
+		});
+		await seedCompactableConversation(session, 1_000);
+		const continuationSpy = vi.spyOn(session.agent, "continue");
+		try {
+			await session.prompt("continue through real context maintenance");
+			await session.awaitSessionSettlement();
+			expect(continuationSpy).toHaveBeenCalledTimes(1);
+		} finally {
+			continuationSpy.mockRestore();
+		}
+		expect(providerCalls).toBe(3);
+		// Local before the steer; the steer's turn and the maintenance continuation carry its remote input.
+		expect(atCall).toEqual([false, true, true]);
+		expect(session.isSdkRunActive).toBe(false);
+	});
+
 	it("estimates on last-assistant totalTokens, not the prompt-only anchor", async () => {
 		session = await buildSession({});
 		const model = session.model!;

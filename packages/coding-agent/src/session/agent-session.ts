@@ -11911,6 +11911,9 @@ export class AgentSession {
 
 		this.#ttsrAbortPending = true;
 		this.#ensureTtsrResumePromise();
+		// The resume continues the interrupted run, and so its remote input. A run with no SDK token has
+		// no held ownership to carry it; read it before the abort ends the attempt.
+		const interruptedRemoteInput = this.#runInProgressRemote();
 		this.agent.abort();
 		this.#emitSessionEvent({ type: "ttsr_triggered", rules: matches }).catch(() => {});
 		const retryToken = ++this.#ttsrRetryToken;
@@ -12179,6 +12182,7 @@ export class AgentSession {
 					generation,
 					predecessorAgentEndHold: heldTerminal?.hold,
 					sdkOwnership: heldTerminal?.sdkOwnership,
+					remoteInput: interruptedRemoteInput,
 					// Owner-guarded like the outer onSkip: a newer interrupt may own the resume.
 					shouldContinue: () => {
 						if (this.#ttsrRetryToken !== retryToken) return false;
