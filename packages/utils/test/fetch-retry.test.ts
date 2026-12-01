@@ -454,3 +454,43 @@ describe("extractRetryHint", () => {
 		expect(extractRetryHint(undefined, body)).toBe(expected);
 	});
 });
+
+// Issue #7917: `x-should-retry: false` is the server's explicit "do not replay"
+// verdict and must stop the retry loop even for a normally retryable status.
+describe("fetchWithRetry honors x-should-retry: false", () => {
+	afterEach(() => {
+		vi.restoreAllMocks();
+	});
+
+	it.each([429, 503])("returns a %i carrying x-should-retry: false after one attempt", async status => {
+		const waitSpy = vi.spyOn(scheduler, "wait").mockResolvedValue(undefined);
+		let calls = 0;
+		const response = await fetchWithRetry("https://example.invalid/should-retry-false", {
+			fetch: async () => {
+				calls += 1;
+				return new Response("stop", { status, headers: { "x-should-retry": "false", "retry-after": "0" } });
+			},
+			maxAttempts: 5,
+		});
+		expect(response.status).toBe(status);
+		expect(await response.text()).toBe("stop");
+		expect(calls).toBe(1);
+		expect(waitSpy).not.toHaveBeenCalled();
+	});
+
+	it.each([
+		["absent", undefined],
+		["true", "true"],
+	])("still retries the same 429 when x-should-retry is %s", async (_label, value) => {
+		vi.spyOn(scheduler, "wait").mockResolvedValue(undefined);
+		let calls = 0;
+		const headers: Record<string, string> = { "retry-after": "0" };
+		if (value !== undefined) headers["x-should-retry"] = value;
+		const response = await fetchWithRetry("https://example.invalid/should-retry-default", {
+			fetch: async () => (++calls < 3 ? new Response("busy", { status: 429, headers }) : new Response("done")),
+			maxAttempts: 5,
+		});
+		expect(await response.text()).toBe("done");
+		expect(calls).toBe(3);
+	});
+});

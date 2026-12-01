@@ -103,7 +103,7 @@ import { parseGitHubCopilotApiKey } from "../utils/oauth/github-copilot";
 import { GLM_ZCODE_ANTHROPIC_BASE_URL } from "../utils/oauth/glm-zcode";
 import { notifyProviderResponse } from "../utils/provider-response";
 import { isCopilotTransientModelError } from "../utils/retry";
-import { getRetryAfterMsFromHeaders } from "../utils/retry-after";
+import { getHeadersFromError, getRetryAfterMsFromHeaders, getShouldRetryFromHeaders } from "../utils/retry-after";
 import { resolveRetryBudget } from "../utils/retry-budget";
 import {
 	COMBINATOR_KEYS,
@@ -2178,6 +2178,9 @@ function isProviderRetryableStreamEnvelopeError(error: unknown): boolean {
 
 export function isProviderRetryableError(error: unknown, provider?: string): boolean {
 	if (!(error instanceof Error)) return false;
+	// An explicit `x-should-retry: false` is the upstream's verdict that replaying
+	// cannot succeed (the SDK already stopped on it); it overrides the heuristics below.
+	if (getShouldRetryFromHeaders(getHeadersFromError(error)) === false) return false;
 	if (provider === "github-copilot" && isCopilotTransientModelError(error)) return true;
 	const msg = error.message.toLowerCase();
 	if (isUsageLimitError(error.message)) return false;

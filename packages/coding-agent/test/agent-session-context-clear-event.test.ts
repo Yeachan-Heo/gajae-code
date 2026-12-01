@@ -248,7 +248,33 @@ describe("AgentSession session_context_clear event", () => {
 		await expectQueuedWorkDropped(session, mock);
 	});
 
-	it("drops queued work it reported removed when a new session fails before it commits", async () => {
+	it("settles the steers its abort disowned when a new session fails before it commits", async () => {
+		const { session, firstTurn } = await sessionWithQueuedWork();
+		const tracked = await session.submitUserMessage("tracked steer", { deliverAs: "steer", trackSubmission: true });
+		session.setTodoPhases([{ name: "Keep", tasks: [{ content: "predecessor todo", status: "in_progress" }] }]);
+		const todos = session.getTodoPhases();
+		vi.spyOn(session.sessionManager, "prepareNewSession").mockRejectedValueOnce(new Error("prepare failed"));
+
+		await expect(session.newSession()).rejects.toThrow("prepare failed");
+		await firstTurn;
+
+		// The abort ran with the event bridge disconnected and disowned the run's steering: those steers
+		// are settled as removed, receipts and display included, instead of waiting for an agent_end.
+		const settled = (receipt: Promise<unknown>) =>
+			Promise.race([receipt, Bun.sleep(1_000).then(() => "still pending")]);
+		expect(await settled(tracked.execution)).toMatchObject({ disposition: "removed" });
+		expect(await settled(tracked.terminal)).toMatchObject({ disposition: "removed" });
+		expect(session.getQueuedMessages().steering).toEqual([]);
+		// Everything else the predecessor queued, and its todos, survive the refusal (#3138).
+		expect(session.agent.snapshotFollowUp()).toHaveLength(1);
+		expect(session.getPendingNextTurnMessagesForTests()).toHaveLength(1);
+		expect(session.getTodoPhases()).toEqual(todos);
+
+		expect(await session.newSession()).toBe(true);
+		expect(session.pendingMessageCounts).toEqual({ steering: 0, followUp: 0, nextTurn: 0 });
+	});
+
+	it("keeps queued work through a new session that fails before it commits, and drops it at the commit", async () => {
 		const { session, mock, firstTurn } = await sessionWithQueuedWork();
 		const sessionId = session.sessionId;
 		vi.spyOn(session.sessionManager, "prepareNewSession").mockRejectedValueOnce(new Error("prepare failed"));
@@ -256,8 +282,22 @@ describe("AgentSession session_context_clear event", () => {
 		await expect(session.newSession()).rejects.toThrow("prepare failed");
 		await firstTurn;
 
+		// Refused before its commit: the predecessor keeps its executable queues, none reported removed
+		// (#3138). The abort itself still settles the interrupted run's unconsumed steer.
 		expect(session.sessionId).toBe(sessionId);
-		await expectQueuedWorkDropped(session, mock);
+		expect(session.agent.snapshotFollowUp()).toHaveLength(1);
+		expect(session.getPendingNextTurnMessagesForTests()).toHaveLength(1);
+
+		// The retry commits: the predecessor's queued work is dropped there and never runs in the successor.
+		expect(await session.newSession()).toBe(true);
+		expect(session.agent.snapshotSteering()).toEqual([]);
+		expect(session.agent.snapshotFollowUp()).toEqual([]);
+		expect(session.pendingMessageCounts).toEqual({ steering: 0, followUp: 0, nextTurn: 0 });
+		await session.prompt("next question");
+		const sent = JSON.stringify(mock.calls.at(-1)?.context.messages);
+		expect(sent).toContain("next question");
+		for (const dropped of ["queued steer", "queued follow-up", "queued next turn"])
+			expect(sent).not.toContain(dropped);
 	});
 
 	/**

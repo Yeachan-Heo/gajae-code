@@ -194,6 +194,8 @@ export async function fetchWithRetry(
 		}
 
 		if (!isRetryableStatus(response.status)) return response;
+		// `x-should-retry: false` is the server's explicit "do not replay" verdict.
+		if (response.headers.get("x-should-retry") === "false") return response;
 		if (attempt + 1 >= maxAttempts) return response;
 
 		// Header hints take precedence and must not wait for an error body to finish.
