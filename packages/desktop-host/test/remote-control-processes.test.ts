@@ -693,26 +693,31 @@ async function attachToEndpoint(f: Fixture, sessionId: string): Promise<SdkClien
 }
 
 /**
- * The grace is long enough for a client to attach to a conversation switched away from before
- * the app would let go of it; the window after a remote turn is longer than the grace.
+ * Timings for the release-rule tests. Each test shows C first and switches away from it (to D) only
+ * once its setup is done, so the grace starts at that select, never while the setup is still
+ * running on a loaded machine. The window after a remote turn is far longer than the grace, so a
+ * check made just past the grace tells the two apart with seconds of slack either way.
  */
-const RELEASE = { deselectGraceMs: 4_000, sweepMs: 100, backgroundIdleMs: 6_000 };
+const RELEASE = { deselectGraceMs: 4_000, sweepMs: 100, backgroundIdleMs: 20_000 };
+/** Past the grace started by a select, with slack for the sweep: a conversation kept only by the grace is gone. */
+const PAST_GRACE_MS = RELEASE.deselectGraceMs + 1_500;
 
 test.if(supported)(
 	"a conversation the window does not show is kept while a remote client is attached, and let go of after it leaves",
 	async () => {
 		const f = await startFixture(2);
 		const [c, d] = f.conversations;
-		// C was switched away from (D is shown), so the app lets go of it once nothing keeps it.
-		const app = await startAppHost(f, [c!.id, d!.id], RELEASE);
+		// C is shown while a client attaches to it.
+		const app = await startAppHost(f, [d!.id, c!.id], RELEASE);
 		await waitFor(
 			async () => (await liveRows(f, c!.sessionId)).some(row => row.pid === app.pid),
 			"the app's endpoint registration",
 		);
 		const client = await attachToEndpoint(f, c!.sessionId);
 		try {
-			// Past the grace: only the attached client keeps C.
-			await Bun.sleep(RELEASE.deselectGraceMs + 1_000);
+			// Switched away from, past the grace: only the attached client keeps C.
+			app.select(d!.id);
+			await Bun.sleep(PAST_GRACE_MS);
 			expect(heldBy(await owners(f))[c!.sessionId]).toBe(`app:${app.pid}`);
 		} finally {
 			await client.close();
@@ -728,14 +733,13 @@ test.if(supported)(
 	async () => {
 		const f = await startFixture(2);
 		const [c, d] = f.conversations;
-		const app = await startAppHost(f, [c!.id, d!.id], RELEASE);
+		const app = await startAppHost(f, [d!.id, c!.id], RELEASE);
 		await waitFor(
 			async () => (await liveRows(f, c!.sessionId)).some(row => row.pid === app.pid),
 			"the app's endpoint registration",
 		);
-		// A client attached within the grace keeps C while a remote turn runs and ends in it.
+		// A remote client runs a turn in C while it is shown.
 		const client = await attachToEndpoint(f, c!.sessionId);
-		let ended: number;
 		try {
 			const sent = await runGjc(f, [
 				"sdk",
@@ -748,15 +752,19 @@ test.if(supported)(
 				"--json",
 			]);
 			expect(sent.exitCode).toBe(0);
-			ended = Date.now();
 		} finally {
 			await client.close();
 		}
-		// Every client has left; the recent remote turn still keeps C for the window.
-		await Bun.sleep(RELEASE.deselectGraceMs / 4);
+		// Every client has left and C is switched away from: past the grace, the recent remote turn
+		// still keeps it, and the app lets go of it once the window ends.
+		app.select(d!.id);
+		await Bun.sleep(PAST_GRACE_MS);
 		expect(heldBy(await owners(f))[c!.sessionId]).toBe(`app:${app.pid}`);
-		await waitFor(async () => heldBy(await owners(f))[c!.sessionId] === undefined, "the app to let go of C");
-		expect(Date.now() - ended).toBeGreaterThanOrEqual(RELEASE.backgroundIdleMs - 1_000);
+		await waitFor(
+			async () => heldBy(await owners(f))[c!.sessionId] === undefined,
+			"the app to let go of C",
+			RELEASE.backgroundIdleMs + 30_000,
+		);
 	},
 	180_000,
 );
@@ -767,8 +775,8 @@ test.if(supported)(
 		const f = await startFixture(2);
 		const [c, d] = f.conversations;
 		const marker = path.join(f.root, "held");
-		const app = await startAppHost(f, [c!.id, d!.id], RELEASE, marker);
-		// The app runs a turn in C (switched away from), and queues another behind it.
+		const app = await startAppHost(f, [d!.id, c!.id], RELEASE, marker);
+		// The app runs a turn in C (shown), and queues another behind it.
 		app.prompt(c!.id, "[hold] own turn");
 		await waitFor(() => Bun.file(marker).exists(), "the app's turn to run");
 		app.prompt(c!.id, "queued own turn");
@@ -780,10 +788,11 @@ test.if(supported)(
 				((await app.snapshot()).find(session => session.id === c!.id)?.userTexts ?? []).includes("queued own turn"),
 			"the queued turn to run",
 		);
-		const ended = Date.now();
-		// Let go of after the grace, not held for the remote window.
+		// Switched away from: let go of after the grace, not held for the remote window.
+		const switched = Date.now();
+		app.select(d!.id);
 		await waitFor(async () => heldBy(await owners(f))[c!.sessionId] === undefined, "the app to let go of C");
-		expect(Date.now() - ended).toBeLessThan(RELEASE.backgroundIdleMs - 1_000);
+		expect(Date.now() - switched).toBeLessThan(RELEASE.backgroundIdleMs - 5_000);
 	},
 	180_000,
 );
@@ -793,16 +802,17 @@ test.if(supported)(
 	async () => {
 		const f = await startFixture(2);
 		const [c, d] = f.conversations;
-		const app = await startAppHost(f, [c!.id, d!.id], RELEASE);
+		const app = await startAppHost(f, [d!.id, c!.id], RELEASE);
 		app.extensionTurn(c!.sessionId, "extension turn");
 		await waitFor(
 			async () =>
 				((await app.snapshot()).find(session => session.id === c!.id)?.userTexts ?? []).includes("extension turn"),
 			"the extension's turn to run",
 		);
-		const ended = Date.now();
+		const switched = Date.now();
+		app.select(d!.id);
 		await waitFor(async () => heldBy(await owners(f))[c!.sessionId] === undefined, "the app to let go of C");
-		expect(Date.now() - ended).toBeLessThan(RELEASE.backgroundIdleMs - 1_000);
+		expect(Date.now() - switched).toBeLessThan(RELEASE.backgroundIdleMs - 5_000);
 	},
 	180_000,
 );
@@ -813,12 +823,12 @@ test.if(supported)(
 		const f = await startFixture(2);
 		const [c, d] = f.conversations;
 		const marker = path.join(f.root, "held");
-		const app = await startAppHost(f, [c!.id, d!.id], RELEASE, marker);
+		const app = await startAppHost(f, [d!.id, c!.id], RELEASE, marker);
 		await waitFor(
 			async () => (await liveRows(f, c!.sessionId)).some(row => row.pid === app.pid),
 			"the app's endpoint registration",
 		);
-		// The app's own turn runs in C (switched away from); a remote client sends into it meanwhile.
+		// The app's own turn runs in C (shown); a remote client sends into it meanwhile.
 		app.prompt(c!.id, "[hold] own turn");
 		await waitFor(() => Bun.file(marker).exists(), "the app's turn to run");
 		// Without --wait the command returns once the app's session accepted the message, still queued.
@@ -830,10 +840,11 @@ test.if(supported)(
 				((await app.snapshot()).find(session => session.id === c!.id)?.userTexts ?? []).includes("remote steer"),
 			"the remote message to run",
 		);
-		const ended = Date.now();
-		// The remote message ran in the app's run, so the conversation is kept for the remote window.
-		await waitFor(async () => heldBy(await owners(f))[c!.sessionId] === undefined, "the app to let go of C");
-		expect(Date.now() - ended).toBeGreaterThanOrEqual(RELEASE.backgroundIdleMs - 1_000);
+		// The remote message ran in the app's run, so once switched away from the conversation is kept
+		// past the grace, for the remote window.
+		app.select(d!.id);
+		await Bun.sleep(PAST_GRACE_MS);
+		expect(heldBy(await owners(f))[c!.sessionId]).toBe(`app:${app.pid}`);
 	},
 	180_000,
 );
