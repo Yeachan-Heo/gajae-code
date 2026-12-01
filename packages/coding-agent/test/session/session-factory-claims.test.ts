@@ -1937,14 +1937,15 @@ describe.if(supported)("history transitions on a session another process now hol
 		expect(await sessionClaimSetOf(manager).settled()).toBe("held");
 		const { session } = await turnSession(manager, compactable);
 		const summarize = stubSummarizer();
-		const unclaimed = sessionOwnershipCounters().session_write_without_claim;
+		// A held outcome counts its writes as write_while_held.
+		const whileHeld = sessionOwnershipCounters().write_while_held;
 
 		await session.compact();
 		expect(await session.clearContext()).toBe(true);
 		await manager.flush();
 		expect(summarize).toHaveBeenCalledTimes(1);
 		expect(await fs.readFile(file, "utf8")).toContain("summary of the earlier turns");
-		expect(sessionOwnershipCounters().session_write_without_claim).toBeGreaterThan(unclaimed);
+		expect(sessionOwnershipCounters().write_while_held).toBeGreaterThan(whileHeld);
 	});
 });
 
