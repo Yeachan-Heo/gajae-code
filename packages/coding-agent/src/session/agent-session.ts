@@ -4246,6 +4246,19 @@ export class AgentSession {
 		}
 		for (const state of predecessorStates) this.#settleTrackedQueuedInputRemoved(state, "removed");
 	}
+	/**
+	 * Settle all queued work as removed for a session transition and drop it from every queue at the
+	 * same moment. The Agent's own reset happens only once the transition commits, so a transition that
+	 * then fails would otherwise keep work it already reported as removed, and run it on the next turn
+	 * without its SDK owner.
+	 */
+	#dropQueuedWorkForSessionTransition(): void {
+		this.#terminalizeQueuedSdkWorkForSessionTransition(this.#queuedMessagesForSessionTransition());
+		this.agent.clearAllQueues();
+		this.#steeringMessages = [];
+		this.#followUpMessages = [];
+		this.#pendingNextTurnMessages = [];
+	}
 	#resetActiveSdkRunOwnership(): void {
 		this.#activeSdkRunToken = undefined;
 		this.#activeAttemptScope = undefined;
@@ -22287,7 +22300,7 @@ export class AgentSession {
 			this.#cancelOwnAsyncJobs();
 			this.#closeAllProviderSessions("new session");
 			this.#rebindProviderSessionState(new Map());
-			this.#terminalizeQueuedSdkWorkForSessionTransition(this.#queuedMessagesForSessionTransition());
+			this.#dropQueuedWorkForSessionTransition();
 			this.#resetActiveSdkRunOwnership();
 			if (!options?.drop) await this.sessionManager.flushBeforeLeaving();
 			const noLeasePreviousSessionIdentity = this.sessionManager.getSessionId();
@@ -22402,7 +22415,7 @@ export class AgentSession {
 			this.#disconnectFromAgent();
 			this.#closeAllProviderSessions("new session");
 			this.#rebindProviderSessionState(new Map());
-			this.#terminalizeQueuedSdkWorkForSessionTransition(this.#queuedMessagesForSessionTransition());
+			this.#dropQueuedWorkForSessionTransition();
 			this.#resetActiveSdkRunOwnership();
 			this.agent.reset();
 			this.setTodoPhases([]);
@@ -22545,7 +22558,7 @@ export class AgentSession {
 			this.#pendingBackgroundExchanges = [];
 			this.#admittedBackgroundExchanges = [];
 			this.#closeAllProviderSessions("context clear");
-			this.#terminalizeQueuedSdkWorkForSessionTransition(this.#queuedMessagesForSessionTransition());
+			this.#dropQueuedWorkForSessionTransition();
 			this.#resetActiveSdkRunOwnership();
 			assertSessionCurrent();
 			this.#commitSessionTransition();

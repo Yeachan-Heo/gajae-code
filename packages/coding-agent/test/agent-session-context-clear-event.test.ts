@@ -1,17 +1,20 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
-import { Agent } from "@gajae-code/agent-core";
+import { Agent, type AgentOptions } from "@gajae-code/agent-core";
 import { getBundledModel } from "@gajae-code/ai";
+import { createMockModel, type MockModel } from "@gajae-code/ai/providers/mock";
 import { ModelRegistry } from "@gajae-code/coding-agent/config/model-registry";
 import { Settings } from "@gajae-code/coding-agent/config/settings";
 import type { ExtensionRunner } from "@gajae-code/coding-agent/extensibility/extensions/runner";
 import { AgentSession } from "@gajae-code/coding-agent/session/agent-session";
 import { AuthStorage } from "@gajae-code/coding-agent/session/auth-storage";
+import { convertToLlm } from "@gajae-code/coding-agent/session/messages";
 import {
 	SessionAppendPersistenceError,
 	type SessionEntry,
 	SessionManager,
 	SessionNearLimitAppendError,
 } from "@gajae-code/coding-agent/session/session-manager";
+import { waitForCondition } from "../../utils/test/helpers/wait-for";
 import { ManagedCommittedMutationError } from "../src/session/internal/managed-session-storage";
 import { SessionHeldError } from "../src/session/session-owner-holder";
 
@@ -26,10 +29,15 @@ describe("AgentSession session_context_clear event", () => {
 
 	type EmittedEvent = { type: string; sessionId?: string };
 
-	async function createSession(): Promise<{ session: AgentSession; events: EmittedEvent[] }> {
+	async function createSession(
+		agentOptions: Partial<AgentOptions> = {},
+		/** The recording runner stubs only emit; a session that runs turns needs none. */
+		recordEvents = true,
+	): Promise<{ session: AgentSession; events: EmittedEvent[] }> {
 		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
 		if (!model) throw new Error("Expected bundled model");
 		const authStorage = await AuthStorage.create(":memory:");
+		authStorage.setRuntimeApiKey("anthropic", "test-key");
 		const events: EmittedEvent[] = [];
 		const extensionRunner = {
 			hasHandlers: () => false,
@@ -38,11 +46,14 @@ describe("AgentSession session_context_clear event", () => {
 			}),
 		} as unknown as ExtensionRunner;
 		const session = new AgentSession({
-			agent: new Agent({ initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] } }),
+			agent: new Agent({
+				...agentOptions,
+				initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] },
+			}),
 			sessionManager: SessionManager.inMemory(),
 			settings: Settings.isolated(),
 			modelRegistry: new ModelRegistry(authStorage),
-			extensionRunner,
+			extensionRunner: recordEvents ? extensionRunner : undefined,
 		});
 		cleanups.push(async () => {
 			await session.dispose();
@@ -182,5 +193,68 @@ describe("AgentSession session_context_clear event", () => {
 		expect(session.sessionManager.getBranch().some(isContextClearRoot)).toBe(false);
 		expect(liveContents(session)).toEqual(["earlier question"]);
 		expect(events.filter(event => event.type === "session_context_clear")).toEqual([]);
+	});
+
+	/** A session whose first turn streams until a transition aborts it, with steer, follow-up and next-turn work queued. */
+	async function sessionWithQueuedWork() {
+		// The first turn streams until the transition aborts it; every later turn answers at once.
+		const mock = createMockModel({
+			responses: [{ delayMs: 60_000, content: ["never delivered"] }],
+			handler: { content: ["answered"], stopReason: "stop" },
+		});
+		const { session } = await createSession(
+			{ getApiKey: () => "test-key", convertToLlm, streamFn: mock.stream },
+			false,
+		);
+		const firstTurn = session.prompt("first question").catch(() => undefined);
+		await waitForCondition(() => session.agent.state.isStreaming, 5_000, {
+			intervalMs: 5,
+			label: "first turn streaming",
+		});
+		await session.steer("queued steer");
+		await session.followUp("queued follow-up");
+		session.queueDeferredMessageForTests(
+			{ role: "custom", customType: "probe", content: "queued next turn", display: false, timestamp: Date.now() },
+			false,
+		);
+		expect(session.agent.snapshotSteering()).toHaveLength(1);
+		expect(session.agent.snapshotFollowUp()).toHaveLength(1);
+		return { session, mock, firstTurn };
+	}
+
+	/** Everything the failed transition settled as removed is gone from every queue, and the next turn sends none of it. */
+	async function expectQueuedWorkDropped(session: AgentSession, mock: MockModel): Promise<void> {
+		expect(session.agent.snapshotSteering()).toEqual([]);
+		expect(session.agent.snapshotFollowUp()).toEqual([]);
+		expect(session.pendingMessageCounts).toEqual({ steering: 0, followUp: 0, nextTurn: 0 });
+
+		await session.prompt("next question");
+		const sent = JSON.stringify(mock.calls.at(-1)?.context.messages);
+		expect(sent).toContain("first question");
+		expect(sent).toContain("next question");
+		for (const dropped of ["queued steer", "queued follow-up", "queued next turn"])
+			expect(sent).not.toContain(dropped);
+	}
+
+	it("drops queued steer, follow-up and next-turn work it reported removed when the flush fails", async () => {
+		const { session, mock, firstTurn } = await sessionWithQueuedWork();
+		vi.spyOn(session.sessionManager, "flush").mockRejectedValueOnce(new Error("fsync failed"));
+
+		await expect(session.clearContext()).rejects.toThrow("fsync failed");
+		await firstTurn;
+
+		await expectQueuedWorkDropped(session, mock);
+	});
+
+	it("drops queued work it reported removed when a new session fails before it commits", async () => {
+		const { session, mock, firstTurn } = await sessionWithQueuedWork();
+		const sessionId = session.sessionId;
+		vi.spyOn(session.sessionManager, "prepareNewSession").mockRejectedValueOnce(new Error("prepare failed"));
+
+		await expect(session.newSession()).rejects.toThrow("prepare failed");
+		await firstTurn;
+
+		expect(session.sessionId).toBe(sessionId);
+		await expectQueuedWorkDropped(session, mock);
 	});
 });
