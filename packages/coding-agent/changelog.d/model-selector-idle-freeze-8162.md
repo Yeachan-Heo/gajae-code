@@ -1,3 +1,3 @@
-**8162**: TUI: `/model` selector no longer freezes when a default-model assignment waits for the agent to become idle. The selector now closes immediately with a "queued" status message, matching the behavior of model-profile changes. Keys and Escape are responsive during the wait. 
+### Fixed
 
-Audited similar paths: `roles` multi-target branch is unaffected (not a tracked assignment); `thinking-selector` does not gate on idle; `extension-ui-controller` exposes `waitForIdle()` only for SDK usage, not selector UI.
+- Choosing a DEFAULT model (with or without a reasoning level) in `/model` while a turn is running no longer leaves the selector frozen until the turn ends. The selector closes with a "queued until the agent is idle" status, and the change applies when the turn finishes, matching model-profile changes ([#8162](https://github.com/Yeachan-Heo/gajae-code/issues/8162)).

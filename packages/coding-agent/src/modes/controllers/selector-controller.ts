@@ -1897,13 +1897,14 @@ export class SelectorController {
 								this.ctx.session.credentialSessionId,
 							);
 							if (!apiKey) throw new Error(`No API key for ${model.provider}/${model.id}`);
-							// Close the selector first so a selection waiting for session idle
-							// does not freeze the UI. Matches the profile branch pattern.
-							done();
+							// setModel waits for the running turn before it takes the selection
+							// admission. Close the selector first, as the profile branch does, so a
+							// pick during a turn does not leave an inert menu mounted until it ends.
 							if (this.ctx.session.isAwaitingIdle) {
-								this.ctx.showStatus("Default model assignment queued until the agent is idle.");
+								done();
+								this.ctx.showStatus("Default model change queued until the agent is idle.");
+								this.ctx.ui.requestRender();
 							}
-							this.ctx.ui.requestRender();
 							let defaultMutationStarted = false;
 							let defaultUsageSequence: number | undefined;
 

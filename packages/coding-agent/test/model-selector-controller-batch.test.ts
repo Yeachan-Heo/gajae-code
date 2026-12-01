@@ -73,6 +73,7 @@ function createControllerContext() {
 	};
 
 	const session = {
+		isAwaitingIdle: false,
 		model: model("provider-a", "current") as Model | undefined,
 		thinkingLevel: ThinkingLevel.Medium as ThinkingLevel | undefined,
 		sessionId: "session-1",
@@ -328,6 +329,33 @@ describe("SelectorController model batch assignments", () => {
 		expect(ctx.showStatus).toHaveBeenCalledWith(
 			"All model targets set to provider-a/selected for DEFAULT, EXECUTOR, ARCHITECT, PLANNER, CRITIC, IMAGE.",
 		);
+		expect(ctx.restoreComposer).toHaveBeenCalledTimes(1);
+	});
+
+	test("a DEFAULT pick during a running turn closes the selector before the turn ends (#8162)", async () => {
+		const { ctx, session } = createControllerContext();
+		const turnEnded = Promise.withResolvers<void>();
+		const originalSetModel = session.setModel.bind(session);
+		session.isAwaitingIdle = true;
+		session.setModel = async (nextModel, role, options) => {
+			await turnEnded.promise;
+			await originalSetModel(nextModel, role, options);
+		};
+		const selector = await openReadySelector(ctx);
+
+		selectMenuAction(selector, 0);
+		await settleSelectorInput();
+
+		expect(ctx.restoreComposer).toHaveBeenCalledTimes(1);
+		expect(ctx.showStatus).toHaveBeenCalledWith("Default model change queued until the agent is idle.");
+
+		session.isAwaitingIdle = false;
+		turnEnded.resolve();
+		await settleSelectorInput();
+		await settleSelectorInput();
+
+		expect(session.model).toBe(selectedModel);
+		expect(ctx.showStatus).toHaveBeenCalledWith("Default model: provider-a/selected");
 		expect(ctx.restoreComposer).toHaveBeenCalledTimes(1);
 	});
 
