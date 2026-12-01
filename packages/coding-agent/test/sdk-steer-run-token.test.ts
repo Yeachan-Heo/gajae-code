@@ -51,6 +51,7 @@ async function withHost(
 		session: Awaited<ReturnType<typeof createAgentSession>>["session"];
 		mock: ReturnType<typeof createMockModel>;
 		atRunStart: boolean[];
+		atTurnStart: boolean[];
 		terminal: (commandId: string) => SdkFrame | undefined;
 	}) => Promise<void>,
 ): Promise<void> {
@@ -105,8 +106,10 @@ async function withHost(
 			dispose: () => session.dispose(),
 		});
 		const atRunStart: boolean[] = [];
+		const atTurnStart: boolean[] = [];
 		session.subscribe(event => {
 			if (event.type === "agent_start") atRunStart.push(session.isSdkRunActive);
+			if (event.type === "turn_start") atTurnStart.push(session.isSdkRunActive);
 		});
 		await initializeExtensions(session, { reportSendError: () => {}, reportRuntimeError: () => {} });
 		const endpointFile = Bun.file(path.join(root, ".gjc", "state", "sdk", `${session.sessionId}.json`));
@@ -124,7 +127,7 @@ async function withHost(
 					frame =>
 						(frame?.type === "agent_end" || frame?.type === "agent_failed") && frame.commandId === commandId,
 				);
-		await body({ client, session, mock, atRunStart, terminal });
+		await body({ client, session, mock, atRunStart, atTurnStart, terminal });
 	} catch (error) {
 		failures.push(error);
 	} finally {
@@ -198,6 +201,38 @@ test("a remote steer admitted into a running remote run joins it, as before", as
 			expect(terminal(prompt.result.commandId)).toMatchObject({ type: "agent_end", turnId: prompt.result.turnId });
 			// The admitted steer publishes no terminal of its own, as before.
 			expect(terminal(steer.result.commandId)).toBeUndefined();
+		},
+	);
+}, 60_000);
+
+test("a remote steer into the embedding's own run marks it remote until it ends; the next local run is not", async () => {
+	await withHost(
+		[
+			{ content: ["APP-FIRST"], stopReason: "stop", delayMs: 1_500 },
+			{ content: ["AFTER-STEER"], stopReason: "stop" },
+			{ content: ["LOCAL"], stopReason: "stop" },
+		],
+		async ({ client, session, mock, atRunStart, atTurnStart, terminal }) => {
+			// The embedding starts its own run: it holds no SDK token.
+			const own = session.prompt("app prompt");
+			await waitFor(() => mock.calls.length === 1, "the app's first model call");
+			// A remote client steers into it without naming a run (unfenced).
+			const steer = (await client.control("turn.steer", { text: "remote steer" })) as Accepted;
+			expect(steer).toMatchObject({ ok: true, result: { accepted: true } });
+			await own;
+			await session.waitForIdle();
+			// The app's run read local at its start and remote from the turn the steer opened.
+			expect(atRunStart).toEqual([false]);
+			expect(atTurnStart).toEqual([false, true]);
+			expect(JSON.stringify(mock.calls[1]?.context.messages)).toContain("remote steer");
+			// It stayed the app's run: the steer publishes no terminal of its own.
+			expect(terminal(steer.result.commandId)).toBeUndefined();
+			// The run ended; the embedding's next run is local again.
+			expect(session.isSdkRunActive).toBe(false);
+			await session.prompt("local prompt");
+			await session.waitForIdle();
+			expect(atRunStart).toEqual([false, false]);
+			expect(atTurnStart).toEqual([false, true, false]);
 		},
 	);
 }, 60_000);
