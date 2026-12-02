@@ -235,6 +235,17 @@ describe("desktop authorization through the public SDK", () => {
 		// A local server needs no credential; a headless-only sign-in is not offered at all.
 		expect(providers.find(provider => provider.id === "ollama")?.methods?.keyless).toBe(true);
 		expect(providers.some(provider => provider.id === "openai-codex-device")).toBe(false);
+		// Catalog providers with neither a sign-in nor a stored key are still offered: local servers
+		// that need no credential (with their address form) and a provider set up outside the app.
+		for (const id of ["llama.cpp", "omlx", "rapid-mlx"]) {
+			const local = providers.find(provider => provider.id === id);
+			expect(local).toMatchObject({ category: "local", canSignIn: false });
+			expect(local?.methods?.keyless).toBe(true);
+			expect(local?.methods?.endpoint?.fields.map(field => field.id)).toEqual(["baseUrl"]);
+		}
+		const devin = providers.find(provider => provider.id === "devin");
+		expect(devin).toMatchObject({ canSignIn: false, canStoreKey: false });
+		expect(devin?.methods?.external?.hint).toContain("devin auth login");
 		expect(new Set(providers.map(provider => provider.id)).size).toBe(providers.length);
 		// Every API-key provider is still listed, so the list is a superset of the key-only lookup.
 		const keyProviders = await h.call<string[]>("auth.keyProviders");
