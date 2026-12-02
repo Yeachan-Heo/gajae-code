@@ -70,11 +70,12 @@ describe.skipIf(process.platform !== "win32")("session ownership on Windows, def
 
 		const counts = sessionOwnershipCounters();
 		expect(counts.fail_open).toBeGreaterThanOrEqual(2);
+		expect(counts.fail_open_unsupported_platform).toBe(counts.fail_open);
 		expect(counts.claim_failed).toBe(0);
 		expect(counts.claim_taken).toBe(0);
 		expect(counts.claim_conflict).toBe(0);
 		// A write after a fail-open claim is not a write without a claim: Windows reports none.
-		expect(counts.session_write_without_claim).toBe(0);
+		expect(counts).toMatchObject({ write_while_held: 0, write_without_claim: 0 });
 
 		const inventory = await inspectSessionOwners();
 		expect(inventory.held).toEqual([]);

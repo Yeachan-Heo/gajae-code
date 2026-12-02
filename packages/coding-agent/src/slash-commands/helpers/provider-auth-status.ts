@@ -407,8 +407,10 @@ export async function buildProviderAuthStatusText(session: ProviderAuthStatusSes
 		} else {
 			active = undefined;
 		}
+		// Only a literal models.yml key outranks an unavailable pin; an `apiKeyEnv` override yields
+		// to it in getApiKey and peekApiKey, so reporting the env source would name a key never sent.
 		const configOverridePrecedesUnavailablePin =
-			authStorage.hasConfigApiKey(provider, owner) &&
+			authStorage.hasLiteralConfigApiKey(provider, owner) &&
 			modelRegistry.getProviderConfigApiKeySources(provider).length > 0;
 		const overridePrecedesUnavailablePin =
 			active?.layer === "runtime-override" ||

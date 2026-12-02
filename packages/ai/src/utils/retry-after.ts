@@ -28,7 +28,21 @@ export function getRetryAfterMsFromHeaders(headers: HeadersLike): number | undef
 	return Math.max(...candidates);
 }
 
-function getHeadersFromError(error: unknown): HeadersLike {
+/**
+ * The server's explicit `x-should-retry` verdict: `true`/`false` when the header
+ * says so, `undefined` when it is absent or unrecognised. Anthropic, OpenAI and
+ * retrying gateways send it; gjc's own 429 wrappers set `false` on exhausted
+ * usage so the SDK gives up at once.
+ */
+export function getShouldRetryFromHeaders(headers: HeadersLike): boolean | undefined {
+	if (!headers) return undefined;
+	const value = getHeaderValue(headers, "x-should-retry");
+	if (value === "true") return true;
+	if (value === "false") return false;
+	return undefined;
+}
+
+export function getHeadersFromError(error: unknown): HeadersLike {
 	if (!error || typeof error !== "object") return undefined;
 	const record = error as { headers?: unknown; response?: { headers?: unknown }; cause?: unknown };
 	const direct = extractHeaders(record.headers) ?? extractHeaders(record.response?.headers);

@@ -102,7 +102,7 @@ async function sessionFixture() {
 
 async function fixture() {
 	const base = await sessionFixture();
-	// A legacy-route canonical turn after the summarized prefix, which compaction must keep live.
+	// A canonical turn after the summarized prefix, which compaction must keep live.
 	base.manager.appendMessage(user("root shared canonical turn", 100));
 	return base;
 }

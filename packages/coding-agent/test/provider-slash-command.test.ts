@@ -628,7 +628,7 @@ describe("provider slash command", () => {
 		}
 	});
 
-	it("reports configured overrides ahead of unavailable session pins", async () => {
+	it("reports runtime and literal config overrides ahead of unavailable session pins, env overrides behind them", async () => {
 		tempAgentDir = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-provider-slash-"));
 		setAgentDir(tempAgentDir);
 		const originalConfigKey = Bun.env[TEST_PROVIDER_KEY_ENV];
@@ -642,6 +642,22 @@ describe("provider slash command", () => {
 				path.join(tempAgentDir, "models.yml"),
 				YAML.stringify({
 					providers: {
+						"status-literal-override": {
+							api: "openai-completions",
+							baseUrl: "https://literal-override.example.test/v1",
+							apiKey: "literal-override-secret-test-value",
+							models: [
+								{
+									id: "literal-override-model",
+									name: "Literal Override Model",
+									reasoning: false,
+									input: ["text"],
+									cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+									contextWindow: 100_000,
+									maxTokens: 8_000,
+								},
+							],
+						},
 						"status-config-override": {
 							api: "openai-completions",
 							baseUrl: "https://config-override.example.test/v1",
@@ -673,13 +689,20 @@ describe("provider slash command", () => {
 				kind: "id",
 				value: "missing-config-row",
 			});
+			authStorage.markSessionCredentialUnavailable(sessionId, "status-literal-override", {
+				kind: "id",
+				value: "missing-literal-row",
+			});
+			const owner = registry.getAuthStorageOwner();
 			authStorage.setRuntimeApiKey("openai", "runtime-override-secret-test-value");
 			expect(await authStorage.getApiKey("openai", sessionId)).toBe("runtime-override-secret-test-value");
-			expect(
-				await authStorage.getApiKey("status-config-override", sessionId, {
-					owner: registry.getAuthStorageOwner(),
-				}),
-			).toBe("config-override-secret-test-value");
+			expect(await authStorage.getApiKey("status-literal-override", sessionId, { owner })).toBe(
+				"literal-override-secret-test-value",
+			);
+			// An apiKeyEnv override yields to the unavailable pin, so status must not name its env source.
+			await expect(authStorage.getApiKey("status-config-override", sessionId, { owner })).rejects.toThrow(
+				"is unavailable",
+			);
 
 			const outputs: string[] = [];
 			const command = BUILTIN_SLASH_COMMANDS_INTERNAL.find(entry => entry.name === "provider");
@@ -690,21 +713,26 @@ describe("provider slash command", () => {
 
 			const output = outputs.join("\n");
 			expect(output).toContain("openai: API key (runtime override)");
-			expect(output).toContain(`status-config-override: API key (env ${TEST_PROVIDER_KEY_ENV})`);
-			expect(output).not.toContain("selected credential unavailable");
+			expect(output).toContain("status-literal-override: API key (models.yml)");
+			expect(output).toContain("status-config-override: selected credential unavailable");
+			expect(output).not.toContain(`status-config-override: API key (env ${TEST_PROVIDER_KEY_ENV})`);
 			expect(output).not.toContain("runtime-override-secret-test-value");
+			expect(output).not.toContain("literal-override-secret-test-value");
 			expect(output).not.toContain("config-override-secret-test-value");
 
+			// Without a pin, a stored api_key still outranks the apiKeyEnv override, and a failed
+			// command-backed key is reported as retry pending while the env value is used.
+			const unpinnedSessionId = "unpinned-config-override-session";
 			await authStorage.set("status-config-override", {
 				type: "api_key",
 				key: "!empty-config-command-key",
 			});
-			expect(await registry.getApiKeyForProvider("status-config-override", sessionId)).toBe(
+			expect(await registry.getApiKeyForProvider("status-config-override", unpinnedSessionId)).toBe(
 				"config-override-secret-test-value",
 			);
 			outputs.length = 0;
 			await command?.handle?.({ name: "provider", args: "status", text: "/provider status" }, {
-				session: { modelRegistry: registry, credentialSessionId: sessionId },
+				session: { modelRegistry: registry, credentialSessionId: unpinnedSessionId },
 				output: (text: string) => outputs.push(text),
 			} as unknown as SlashCommandRuntime);
 			const retryPendingOutput = outputs.join("\n");
