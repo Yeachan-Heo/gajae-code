@@ -4998,7 +4998,7 @@
 		"sourceFile": "packages/coding-agent/src/session/agent-session.ts",
 		"sourceKind": "agent_session",
 		"decision": "exclude",
-		"rationale": "internal shared-session transcript publication for in-process extension and controller writers, not a user-facing SDK control seam",
+		"rationale": "internal session transcript append for in-process extension and controller writers, not a user-facing SDK control seam",
 		"exclusionMetadata": {
 			"adapterMappings": "not_applicable",
 			"testIds": "not_applicable"
@@ -5009,7 +5009,7 @@
 		"sourceFile": "packages/coding-agent/src/session/agent-session.ts",
 		"sourceKind": "agent_session",
 		"decision": "exclude",
-		"rationale": "internal shared-session transcript publication from synchronous in-process call sites, not a user-facing SDK control seam",
+		"rationale": "internal session transcript append from synchronous in-process call sites, not a user-facing SDK control seam",
 		"exclusionMetadata": {
 			"adapterMappings": "not_applicable",
 			"testIds": "not_applicable"
@@ -5020,7 +5020,7 @@
 		"sourceFile": "packages/coding-agent/src/session/agent-session.ts",
 		"sourceKind": "agent_session",
 		"decision": "exclude",
-		"rationale": "internal shared-session transcript publication from synchronous in-process call sites, not a user-facing SDK control seam",
+		"rationale": "internal session transcript append from synchronous in-process call sites, not a user-facing SDK control seam",
 		"exclusionMetadata": {
 			"adapterMappings": "not_applicable",
 			"testIds": "not_applicable"
@@ -5031,7 +5031,7 @@
 		"sourceFile": "packages/coding-agent/src/session/agent-session.ts",
 		"sourceKind": "agent_session",
 		"decision": "exclude",
-		"rationale": "internal shared-session transcript publication for in-process writers, not a user-facing SDK control seam",
+		"rationale": "internal session transcript append for in-process writers, not a user-facing SDK control seam",
 		"exclusionMetadata": {
 			"adapterMappings": "not_applicable",
 			"testIds": "not_applicable"
@@ -5042,7 +5042,7 @@
 		"sourceFile": "packages/coding-agent/src/session/agent-session.ts",
 		"sourceKind": "agent_session",
 		"decision": "exclude",
-		"rationale": "internal shared-session recap publication behind the reviewed session recap surfaces, not an independent public SDK operation",
+		"rationale": "internal session recap append behind the reviewed session recap surfaces, not an independent public SDK operation",
 		"exclusionMetadata": {
 			"adapterMappings": "not_applicable",
 			"testIds": "not_applicable"
@@ -5053,7 +5053,7 @@
 		"sourceFile": "packages/coding-agent/src/session/agent-session.ts",
 		"sourceKind": "agent_session",
 		"decision": "exclude",
-		"rationale": "internal shared-session label publication for the local TUI tree navigator, not a user-facing SDK control seam",
+		"rationale": "internal session label append for the local TUI tree navigator, not a user-facing SDK control seam",
 		"exclusionMetadata": {
 			"adapterMappings": "not_applicable",
 			"testIds": "not_applicable"
@@ -5064,7 +5064,7 @@
 		"sourceFile": "packages/coding-agent/src/session/agent-session.ts",
 		"sourceKind": "agent_session",
 		"decision": "exclude",
-		"rationale": "internal shared-session mode-change publication for plan/goal mode persistence, not a user-facing SDK control seam",
+		"rationale": "internal session mode-change append for plan/goal mode persistence, not a user-facing SDK control seam",
 		"exclusionMetadata": {
 			"adapterMappings": "not_applicable",
 			"testIds": "not_applicable"

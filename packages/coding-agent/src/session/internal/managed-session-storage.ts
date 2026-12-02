@@ -493,6 +493,12 @@ type ReplacementReceiptPublisher = {
 // evidence that its sibling has finished publishing.
 const replacementPublisherOwnerId = randomUUID();
 const activeReplacementAttempts = new Set<string>();
+// Attempts this isolate saw refused at the destination lock, before the exact replacement renamed
+// anything, whose staging copy could not be removed and whose receipt was kept: the only copies
+// reconciliation may reclaim, as nothing else proves a copy was never published and its writer is
+// done with it. Keyed by attempt id; an empty map after a restart leaves any residue to the old
+// receipt handling.
+const refusedReplacementCopies = new Map<string, { staging: string; successor: ManagedFileSnapshot["identity"] }>();
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
 /** Exact quarantine names used when native exact-unlink leaves a scrubbed lock inode. */
@@ -839,6 +845,16 @@ function remnantReapQuarantineName(pathname: string): string {
 	const basename = path.basename(pathname);
 	const destination = replacementStagingDestination(basename) ?? remnantReapDestination(basename) ?? basename;
 	return `.gjc-remnant-reap-${Buffer.from(destination).toString("hex")}-${randomUUID()}`;
+}
+
+/**
+ * The name reclaiming a refused copy parks it under while unlinking: derived from the attempt id and a
+ * short digest of the destination basename, so every pass finds the same name, and bounded whatever
+ * the basename's length (any valid transcript name keeps it far under NAME_MAX).
+ */
+function refusedCopyQuarantineName(destinationBasename: string, attempt: string): string {
+	const digest = createHash("sha256").update(destinationBasename).digest("hex").slice(0, 16);
+	return `.gjc-refused-copy-${attempt}-${digest}`;
 }
 
 function isRegularReaperFile(stat: fs.BigIntStats): boolean {
@@ -2120,6 +2136,95 @@ export class ManagedSessionDescendantStore {
 		return true;
 	}
 
+	/**
+	 * A receipt this isolate kept for a replacement it saw refused at the destination lock, before the
+	 * exact replacement renamed anything, because the staging copy could not be removed. That refusal
+	 * is the only proof accepted that a copy was never published and that its writer is done with it,
+	 * so only those copies are reclaimed. Any other receipt (another process's, an older or dead
+	 * publisher's, or this process's own after a restart) keeps the old handling, and its files are not
+	 * touched. The copy is at the staging name or at the quarantine name derived from it, holding
+	 * exactly the successor recorded at the refusal with a single link. It is removed through the
+	 * native exact unlink, and the removal synced, before the caller retires the receipt. Names holding
+	 * no file or another inode, or the recorded inode with a second link, are left alone and the
+	 * receipt retired as before. The recorded single-link inode with any other size, mtime or digest,
+	 * or a removal that does not finish, keeps the canonical receipt for a later pass (a retryable
+	 * cleanup error).
+	 */
+	#reclaimRefusedReplacementStaging(bytes: Uint8Array): void {
+		const parsed = parseReplacementCleanupReceipt(bytes);
+		const successor = parsed ? parseReplacementIdentity(parsed.successor) : undefined;
+		if (!parsed || !successor) return;
+		const staging = path.resolve(parsed.staging);
+		const stagingName = path.basename(staging);
+		const stagingPrefix = `.${path.basename(path.resolve(parsed.destination))}.`;
+		if (!stagingName.startsWith(stagingPrefix) || !stagingName.endsWith(".replacement")) return;
+		const attempt = stagingName.slice(stagingPrefix.length, -".replacement".length);
+		const refused = refusedReplacementCopies.get(attempt);
+		if (
+			!refused ||
+			refused.staging !== staging ||
+			path.dirname(staging) !== this.#baseDir ||
+			!sameReplacementIdentity(refused.successor, successor)
+		)
+			return;
+		const pending = new Error("managed_replace_receipt_cleanup_pending:io_error");
+		// The exact unlink only ever moves the copy between the staging name and this quarantine name:
+		// when it can neither finish the unlink nor restore the name, the copy stays at the other one,
+		// where the next pass finds it.
+		const quarantine = path.join(
+			this.#baseDir,
+			refusedCopyQuarantineName(path.basename(path.resolve(parsed.destination)), attempt),
+		);
+		let held: { path: string; nlink: bigint } | undefined;
+		for (const candidate of [staging, quarantine]) {
+			let named: ManagedFileSnapshot["identity"];
+			try {
+				named = identity(fs.lstatSync(candidate, { bigint: true }));
+			} catch (error) {
+				if (isEnoent(error)) continue;
+				throw pending;
+			}
+			if (named.dev === successor.dev && named.ino === successor.ino) {
+				held = { path: candidate, nlink: named.nlink };
+				break;
+			}
+		}
+		// Neither name holds the recorded inode: the copy is gone, or another file sits there, which is
+		// not this receipt's copy and is left alone. Nor is a second link to the recorded inode, which
+		// this process did not make.
+		if (held?.nlink !== 1n) {
+			refusedReplacementCopies.delete(attempt);
+			return;
+		}
+		let staged: ManagedFileSnapshot["identity"];
+		try {
+			staged = captureManagedFileIdentityStreamingNoFollow(held.path);
+		} catch {
+			throw pending;
+		}
+		if (staged.nlink !== 1n || !sameReplacementIdentity(staged, successor)) throw pending;
+		const removed = nativeSessionStorage().exactUnlinkDirect(held.path, {
+			dev: staged.dev,
+			ino: staged.ino,
+			nlink: staged.nlink,
+			parentDev: this.#subtreeRoot.dev,
+			parentIno: this.#subtreeRoot.ino,
+			size: BigInt(staged.size),
+			mtimeNs: staged.mtimeNs,
+			sha256: staged.sha256,
+			quarantineName: path.basename(held.path === staging ? quarantine : staging),
+		});
+		// Anything short of a finished unlink keeps the receipt, a vanished name included: the next pass
+		// retires it only once neither name holds the copy.
+		if (!removed.ok) throw pending;
+		try {
+			fsyncDirectory(this.#baseDir);
+		} catch {
+			throw pending;
+		}
+		refusedReplacementCopies.delete(attempt);
+	}
+
 	#detachReplacementCleanupReceipt(receiptPath: string): void {
 		const binding = replacementCleanupReceiptBinding(path.basename(receiptPath));
 		if (!binding) throw new Error("managed_replace_cleanup_receipt_invalid");
@@ -2141,6 +2246,7 @@ export class ManagedSessionDescendantStore {
 			throw new Error("managed_replace_cleanup_receipt_invalid");
 		}
 		if (replacementReceiptIsOwned(receipt.bytes)) return;
+		this.#reclaimRefusedReplacementStaging(receipt.bytes);
 		const predecessor = binding.predecessor;
 		const quarantineName = replacementReceiptRetirementName(receipt.identity, predecessor);
 		const detached = nativeSessionStorage().exactUnlink(receiptPath, {
@@ -4181,6 +4287,35 @@ export function publishManagedFileNoReplaceSync(
 	return publishedIdentity;
 }
 
+/**
+ * What the native exact replacement answers only from opening and locking its destination, which it
+ * does before any identity check or rename: `destination_busy` (the lock stayed held past its wait)
+ * and `lock_failed` (the open failed for any reason but a symlink, such as ENOENT or EACCES, or
+ * `flock` failed). Both are failures before any mutation. On Windows, `sharing_violation` with no
+ * detached or retained path is the same refusal: the destination open, retried while another holder
+ * denies delete sharing, or the source open, both before the first rename; every failure after a
+ * rename carries the path it left behind. Callers only take these codes without such paths.
+ */
+const REFUSED_AT_DESTINATION_LOCK = new Set(["destination_busy", "lock_failed", "sharing_violation"]);
+
+/**
+ * Unlink `file` if it is still the entry `expected` names. True once that entry is gone from the
+ * name; false when it stays (a failed unlink, logged) or the name now holds another entry.
+ */
+function removeOwnEntry(file: string, expected: { dev: bigint; ino: bigint }, label: string): boolean {
+	try {
+		const named = fs.lstatSync(file, { bigint: true });
+		const same = (a: bigint, b: bigint) => canonicalFileId(a) === canonicalFileId(b);
+		if (!same(named.dev, expected.dev) || !same(named.ino, expected.ino)) return false;
+		fs.unlinkSync(file);
+		return true;
+	} catch (error) {
+		if (isEnoent(error)) return true;
+		logger.warn(`Refused managed replacement kept its ${label}`, { error: String(error) });
+		return false;
+	}
+}
+
 /** Replace one managed regular file while retaining the secured staging fd through publication. */
 function replaceManagedFileGeneratedSync(
 	destination: string,
@@ -4226,6 +4361,10 @@ function replaceManagedFileGeneratedSync(
 	let publicationDurable = false;
 	let publicationCommitted = false;
 	let expectedSuccessor: ManagedFileSnapshot["identity"] | undefined;
+	// The exact replacement refused at its destination lock, its first step: nothing was checked or
+	// renamed, so no recovery needs this attempt's staging copy or receipt. Every other uncommitted
+	// outcome keeps them, as its state is not known.
+	let refusedAtLock = false;
 	activeReplacementAttempts.add(attemptId);
 	try {
 		fd = fs.openSync(
@@ -4331,6 +4470,7 @@ function replaceManagedFileGeneratedSync(
 							replaced.retainedPlaceholderPath ??
 							replaced.retainedUnknownPath,
 					);
+				refusedAtLock = !publicationCommitted && REFUSED_AT_DESTINATION_LOCK.has(replaced.code ?? "");
 				throw new ManagedReplaceError(replaced, receiptCleanup.path);
 			}
 			publicationCommitted = true;
@@ -4406,7 +4546,34 @@ function replaceManagedFileGeneratedSync(
 				}
 			}
 		}
-		if (stagedIdentity && !preserveStaging) {
+		// Each retry under contention would otherwise strand another transcript-sized copy. The refusal
+		// stays the thrown error, so a busy write stays retryable.
+		if (refusedAtLock) {
+			// The receipt is what recovery finds a staging copy by: it goes only once the copy's removal
+			// is on disk, so an unlink that fails or a crash in between leaves a copy recovery still sees.
+			let stagingGone = !stagedIdentity || removeOwnEntry(staging, stagedIdentity, "staging copy");
+			try {
+				fsyncDirectory(parent);
+			} catch (error) {
+				stagingGone = false;
+				logger.warn("Refused managed replacement cleanup was not synced", { error: String(error) });
+			}
+			if (
+				stagingGone &&
+				receiptCleanup &&
+				removeOwnEntry(receiptCleanup.path, receiptCleanup.identity, "cleanup receipt")
+			) {
+				try {
+					fsyncDirectory(parent);
+				} catch (error) {
+					logger.warn("Refused managed replacement cleanup was not synced", { error: String(error) });
+				}
+			} else if (!stagingGone && receiptCleanup && expectedSuccessor) {
+				// A copy left behind with its receipt is one this process knows was never exchanged: the
+				// next reconciliation here may reclaim it.
+				refusedReplacementCopies.set(attemptId, { staging, successor: expectedSuccessor });
+			}
+		} else if (stagedIdentity && !preserveStaging) {
 			try {
 				const named = fs.lstatSync(staging, { bigint: true });
 				if (named.dev === stagedIdentity.dev && named.ino === stagedIdentity.ino) fs.unlinkSync(staging);

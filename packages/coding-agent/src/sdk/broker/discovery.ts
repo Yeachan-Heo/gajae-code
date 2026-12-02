@@ -414,6 +414,13 @@ export interface BrokerDiscovery {
 	diagnosticGeneration?: string;
 	/** Diagnostic protocol the publisher answers; absent means no capability. */
 	diagnosticProtocol?: number;
+	/**
+	 * The broker closes a session whose owner closes it in place (a row with a close marker)
+	 * only through its endpoint and never signals that owner's process. Absent on a broker that
+	 * predates owner-routed close: an owner serving several sessions must not publish endpoints to
+	 * it, since it would signal the whole process for one session.
+	 */
+	ownerSessionClose?: 1;
 	host: "127.0.0.1";
 	port: number;
 	url: string;

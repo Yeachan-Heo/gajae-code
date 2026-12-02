@@ -70,6 +70,7 @@ describe("installed ooo bridge flow", () => {
 				isStreaming: false,
 				queuedMessageCount: 0,
 			},
+			sessionManager: { getSessionId: () => "ooo-installed-flow", getBranchGeneration: () => 0 },
 			pendingImages: [],
 			hasActiveBtw: () => false,
 			editor,
@@ -139,6 +140,7 @@ describe("installed ooo bridge flow", () => {
 		const onInputCallback = vi.fn();
 		const ctx = {
 			session: { extensionRunner: runner, isStreaming: false, isCompacting: false, queuedMessageCount: 0 },
+			sessionManager: { getSessionId: () => "ooo-installed-flow", getBranchGeneration: () => 0 },
 			pendingImages: [],
 			hasActiveBtw: () => false,
 			editor,
@@ -251,6 +253,7 @@ describe("installed ooo bridge flow", () => {
 					await session.clearContext();
 				},
 				startPendingSubmission: ({ text }: { text: string }) => ({ text, cancelled: false, started: false }),
+				showWarning: vi.fn(),
 				ui: { requestRender: vi.fn() },
 			} as unknown as InteractiveModeContext;
 			const controller = new InputController(ctx);
@@ -297,6 +300,198 @@ describe("installed ooo bridge flow", () => {
 			authStorage.close();
 		}
 	});
+
+	/**
+	 * A real AgentSession whose extension runner hosts the installed example, and an InputController in
+	 * front of it whose `/clear` runs the session's own clear. Every case starts an interview first.
+	 */
+	interface LifecycleFixture {
+		controller: InputController;
+		session: AgentSession;
+		runner: ExtensionRunner;
+		composer: { ownsComposer: boolean; editor: InteractiveModeContext["editor"] };
+		connection: MCPServerConnection;
+		callSpy: { mock: { calls: unknown[][] } } & ((...args: never[]) => unknown);
+		disconnectSpy: (...args: never[]) => unknown;
+		setDraft(text: string): void;
+		dispose(): Promise<void>;
+	}
+
+	async function startLifecycleFixture(
+		cwd: string,
+		bridgeFile = path.resolve(import.meta.dirname, "../examples/extensions/ooo-bridge.ts"),
+	): Promise<LifecycleFixture> {
+		process.env.GJC_NO_TITLE = "1";
+		const connection = { name: `lifecycle-${path.basename(cwd)}` } as MCPServerConnection;
+		vi.spyOn(runtimeMcpModule, "connectToServer").mockResolvedValue(connection);
+		const callSpy = vi
+			.spyOn(runtimeMcpModule, "callTool")
+			.mockResolvedValueOnce(
+				result("Session interview_lifecycle\n\nFirst question?", {
+					session_id: "interview_lifecycle",
+					phase: "start",
+				}),
+			)
+			.mockResolvedValueOnce(
+				result("Session interview_lifecycle\n\nNext question?", {
+					session_id: "interview_lifecycle",
+					phase: "answer",
+				}),
+			);
+		const disconnectSpy = vi.spyOn(runtimeMcpModule, "disconnectServer").mockResolvedValue();
+		const loaded = await loadExtensions([bridgeFile], cwd);
+		expect(loaded.errors).toEqual([]);
+		const runner = new ExtensionRunner(loaded.extensions, loaded.runtime, cwd, {} as never, {} as never);
+		const authStorage = await AuthStorage.create(":memory:");
+		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
+		if (!model) throw new Error("Expected bundled model");
+		const sessionManager = SessionManager.inMemory(cwd);
+		const settings = Settings.isolated();
+		const session = new AgentSession({
+			agent: new Agent({ initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] } }),
+			sessionManager,
+			settings,
+			modelRegistry: new ModelRegistry(authStorage),
+			extensionRunner: runner,
+		});
+		let editorText = "";
+		const editor = {
+			getText: () => editorText,
+			setText: (text: string) => {
+				editorText = text;
+			},
+			addToHistory: vi.fn(),
+		} as unknown as InteractiveModeContext["editor"];
+		// Prompt delivery is observed, not run: the session under test only clears.
+		const prompt = vi.fn(async () => {});
+		const ctx = {
+			session: {
+				extensionRunner: runner,
+				isStreaming: false,
+				isCompacting: false,
+				isBashRunning: false,
+				isEvalRunning: false,
+				queuedMessageCount: 0,
+				prompt,
+			},
+			sessionManager,
+			settings,
+			pendingImages: [],
+			hasActiveBtw: () => false,
+			editor,
+			addMessageToChat: vi.fn(() => []),
+			flushPendingBashComponents: vi.fn(),
+			onInputCallback: vi.fn(),
+			startPendingSubmission: ({ text }: { text: string }) => ({ text, cancelled: false, started: false }),
+			withLocalSubmission: async (_text: string, fn: () => Promise<unknown>) => fn(),
+			handleContextClearCommand: async () => {
+				await session.clearContext();
+			},
+			showStatus: vi.fn(),
+			showWarning: vi.fn(),
+			ui: { requestRender: vi.fn() },
+		} as unknown as InteractiveModeContext;
+		const controller = new InputController(ctx);
+		const composer = { ownsComposer: false, editor };
+		await controller.submitText("ooo interview Lifecycle", composer);
+		expect(callSpy).toHaveBeenCalledTimes(1);
+		return {
+			controller,
+			session,
+			runner,
+			composer,
+			connection,
+			callSpy,
+			disconnectSpy,
+			setDraft: (text: string) => {
+				editorText = text;
+			},
+			dispose: async () => {
+				await session.dispose();
+				authStorage.close();
+			},
+		};
+	}
+
+	const resettingCases: Array<[string, (fixture: LifecycleFixture) => Promise<void>]> = [
+		["an Enter /clear", fixture => fixture.controller.submitText("/clear", fixture.composer)],
+		["an Enter /clear:", fixture => fixture.controller.submitText("/clear:", fixture.composer)],
+		["an SDK or remote clear of the session", async fixture => void (await fixture.session.clearContext())],
+		["a new session (/new, /drop)", async fixture => void (await fixture.session.newSession())],
+		["session shutdown (/exit)", fixture => fixture.session.dispose()],
+	];
+	for (const [name, act] of resettingCases) {
+		it(`resets the interview after ${name}`, async () => {
+			const fixture = await startLifecycleFixture(
+				`/tmp/ooo-lifecycle-reset-${resettingCases.findIndex(entry => entry[0] === name)}`,
+			);
+			try {
+				await act(fixture);
+				expect(fixture.disconnectSpy).toHaveBeenCalledWith(fixture.connection);
+				expect(await fixture.runner.emitInput("ordinary prompt", undefined, "interactive")).toEqual({});
+				expect(fixture.callSpy).toHaveBeenCalledTimes(1);
+			} finally {
+				await fixture.dispose();
+			}
+		});
+	}
+
+	const keepingCases: Array<[string, (fixture: LifecycleFixture) => Promise<void>]> = [
+		[
+			"an Alt+Enter /clear:, which is sent as a prompt",
+			async fixture => {
+				fixture.setDraft("/clear:");
+				await fixture.controller.handleFollowUp();
+			},
+		],
+		[
+			"an Enter /clear note, which is sent as a prompt",
+			fixture => fixture.controller.submitText("/clear note", fixture.composer),
+		],
+		[
+			"a clear refused while another transition owns the session",
+			async fixture => {
+				await fixture.session.withMcpControlAdmission(fixture.session.sessionLifecycle.generation, async () => {
+					await expect(fixture.session.clearContext()).rejects.toMatchObject({ code: "busy" });
+				});
+			},
+		],
+	];
+	for (const [name, act] of keepingCases) {
+		it(`keeps the interview through ${name}`, async () => {
+			const fixture = await startLifecycleFixture(
+				`/tmp/ooo-lifecycle-keep-${keepingCases.findIndex(entry => entry[0] === name)}`,
+			);
+			try {
+				await act(fixture);
+				expect(fixture.disconnectSpy).not.toHaveBeenCalled();
+				await fixture.controller.submitText("still answering", fixture.composer);
+				expect(fixture.callSpy.mock.calls.at(-1)?.[2]).toMatchObject({
+					session_id: "interview_lifecycle",
+					answer: "still answering",
+				});
+			} finally {
+				await fixture.dispose();
+			}
+		});
+	}
+
+	// The example as installed before the lifecycle events existed: input and session_switch only,
+	// and a factory called without the lifecycle opt-in.
+	const legacyBridgeFile = path.resolve(import.meta.dirname, "fixtures/ooo-bridge-legacy-example.ts");
+	for (const text of ["/clear", "/clear:"]) {
+		it(`keeps resetting an earlier installed bridge file on an Enter ${text}`, async () => {
+			const fixture = await startLifecycleFixture(`/tmp/ooo-legacy-${text.length}`, legacyBridgeFile);
+			try {
+				await fixture.controller.submitText(text, fixture.composer);
+				expect(fixture.disconnectSpy).toHaveBeenCalledWith(fixture.connection);
+				expect(await fixture.runner.emitInput("ordinary prompt", undefined, "interactive")).toEqual({});
+				expect(fixture.callSpy).toHaveBeenCalledTimes(1);
+			} finally {
+				await fixture.dispose();
+			}
+		});
+	}
 
 	it.skipIf(process.platform !== "linux" || process.arch !== "x64")(
 		"loads the copied one-file extension from a compiled binary without peer node_modules",
