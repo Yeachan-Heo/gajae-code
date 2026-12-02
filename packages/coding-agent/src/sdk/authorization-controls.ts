@@ -1,6 +1,16 @@
 import * as crypto from "node:crypto";
-import { getOAuthProviders, resolveOAuthStorageProvider } from "@gajae-code/ai/core";
-import type { OAuthPrompt } from "@gajae-code/ai/utils/oauth/types";
+import {
+	getOAuthProvider,
+	getOAuthProviders,
+	getProviderAuthDescriptor,
+	listProviderAuthDescriptors,
+	ProviderApiKeyCheckError,
+	type ProviderAuthMethods,
+	type ProviderCategory,
+	resolveOAuthStorageProvider,
+	validateProviderApiKey,
+} from "@gajae-code/ai/core";
+import type { OAuthPrompt, OAuthPromptKind } from "@gajae-code/ai/utils/oauth/types";
 import type { AgentSession } from "../session/agent-session";
 import type { SessionManager } from "../session/session-manager";
 
@@ -14,10 +24,103 @@ export {
 	isAuthorizationControlOperation,
 } from "./protocol/client-control-contracts";
 
+/** Why a flow or a key store failed. Each code has one fixed text; provider exception text never crosses. */
+export type AuthorizationErrorCode =
+	| "invalid_key"
+	| "network"
+	| "timeout"
+	| "provider_rejected"
+	| "cancelled"
+	| "unsafe_url"
+	| "provider_unavailable"
+	| "unknown";
+
+export const AUTHORIZATION_ERROR_TEXT: Readonly<Record<AuthorizationErrorCode, string>> = {
+	invalid_key: "The provider rejected the API key",
+	network: "Could not reach the provider",
+	timeout: "Authorization timed out",
+	provider_rejected: "The provider declined the authorization",
+	cancelled: "Authorization was cancelled",
+	unsafe_url: "Provider supplied an unsafe authorization URL",
+	provider_unavailable: "The provider could not check the key right now",
+	unknown: "Authorization failed",
+};
+
+/**
+ * Classify a sign-in failure for its fixed text. Login flows throw plain errors, so the
+ * text is read here (never forwarded); `invalid_key` is kept for a pasted key the login
+ * flow's own check refused, and token-exchange refusals (401/403) are `provider_rejected`.
+ */
+function classifyAuthorizationError(error: unknown): AuthorizationErrorCode {
+	const text = error instanceof Error ? error.message : "";
+	if (/timed? ?out|timeout/i.test(text)) return "timeout";
+	if (/cancel|declined by user/i.test(text)) return "cancelled";
+	if (/request failed|fetch failed|network|ECONN|ENOTFOUND|EAI_AGAIN|socket|unreachable/i.test(text)) return "network";
+	if (/API key (?:validation failed|is required|contains)/i.test(text)) return "invalid_key";
+	if (
+		/denied|declined|rejected|forbidden|unauthori[sz]ed|\b40[13]\b|invalid_grant|access_denied|invalid (?:token|credential)/i.test(
+			text,
+		)
+	)
+		return "provider_rejected";
+	return "unknown";
+}
+
+type AuthorizationKeyCheckCode = "invalid_key" | "network" | "timeout" | "provider_unavailable";
+
+/** Map a typed key-check failure; the status decides, never the message. */
+function keyCheckCode(error: ProviderApiKeyCheckError): AuthorizationKeyCheckCode {
+	switch (error.reason) {
+		case "rejected":
+			return "invalid_key";
+		case "unreachable":
+			return "network";
+		case "timeout":
+			return "timeout";
+		case "bad-response":
+			return "provider_unavailable";
+	}
+}
+
+/** A stored key failed the provider check; the code is safe to expose on the control protocol. */
+export class AuthorizationKeyRejectedError extends Error {
+	constructor(readonly code: AuthorizationKeyCheckCode) {
+		super(AUTHORIZATION_ERROR_TEXT[code]);
+		this.name = "AuthorizationKeyRejectedError";
+	}
+}
+
+const PROMPT_KINDS: ReadonlySet<string> = new Set<OAuthPromptKind>(["secret", "email", "code", "url", "text"]);
+/** Answers to these prompts are credentials and are redacted from later provider text. */
+const SECRET_PROMPT_KINDS: ReadonlySet<string> = new Set<OAuthPromptKind>(["secret", "code"]);
+/** Device-flow providers whose instructions carry only the one-time code. */
+const DEVICE_CODE_PROVIDERS: ReadonlySet<string> = new Set([
+	"github-copilot",
+	"kilo",
+	"kimi-code",
+	"kiro",
+	"openai-codex-device",
+]);
+
+function boundedLabel(text: string): string {
+	const safe = text.replace(/[\u0000-\u001f\u007f-\u009f]/g, " ").trim();
+	return safe.length > 120 ? `${safe.slice(0, 119)}…` : safe;
+}
+
+const EXTENSION_PROMPT_LABEL = "Enter the authorization answer supplied by the provider";
+const MANUAL_CODE_PROMPT = "Paste the authorization code (or full redirect URL)";
+
 export interface AuthorizationProviderStatus {
 	provider: string;
+	displayName: string;
+	category: ProviderCategory;
+	/** Registration methods from the provider auth catalog. */
+	methods: ProviderAuthMethods;
+	/** Headless-only flows the desktop app does not offer. */
+	desktopHidden?: true;
 	/** Enrollment calls the real AuthStorage provider login implementation. */
 	canEnroll: boolean;
+	/** Storing a key replaces every credential of the provider, sign-ins included (see `methods.apiKey.replacesSignIn`). */
 	canStoreApiKey: boolean;
 	stored: boolean;
 	/** Effective auth includes this registry's overrides and this session's selector. */
@@ -43,10 +146,28 @@ export interface AuthorizationFlowState {
 	url?: string;
 	/** One-time browser device challenge, never a stored access token. */
 	verificationCode?: string;
+	/** Built-in provider instructions shown with the URL; redacted and bounded. */
+	instructions?: string;
 	/** OAuth risk warning that must be explicitly confirmed before proceeding. */
 	warning?: { id: string; message: string };
-	prompt?: { id: string; message: string; allowEmpty: boolean };
+	prompt?: AuthorizationFlowPrompt;
+	/** Latest built-in provider progress message; redacted and bounded. */
+	progress?: string;
+	/** Fixed text for `errorCode`. */
 	error?: string;
+	errorCode?: AuthorizationErrorCode;
+}
+
+export interface AuthorizationFlowPrompt {
+	id: string;
+	/** Built-in provider text (redacted, bounded), or a fixed label for extension providers. */
+	message: string;
+	placeholder?: string;
+	allowEmpty: boolean;
+	/** What the answer is; a prompt without a declared kind is a secret. */
+	kind: OAuthPromptKind;
+	/** Optional paste-a-code alternative to a browser callback that is still being awaited. */
+	fallback?: true;
 }
 
 export interface AuthorizationKeyStored {
@@ -180,8 +301,10 @@ export class AuthorizationControls {
 	}
 
 	#providerIds(): Set<string> {
+		// Catalog providers count even with no models yet (a local server not running, devin).
 		const ids = new Set([
 			...getOAuthProviders().map(provider => provider.id),
+			...listProviderAuthDescriptors().map(descriptor => descriptor.id),
 			...this.#session.modelRegistry.getConfiguredProviderIds(),
 		]);
 		for (const model of this.#session.modelRegistry.getAll(this.#session.credentialSessionId))
@@ -196,6 +319,21 @@ export class AuthorizationControls {
 		return provider;
 	}
 
+	/**
+	 * Catalog methods, plus a sign-in when an extension registers OAuth under a built-in
+	 * key-only id (for example `openai`): `AuthStorage.login` then routes to the extension,
+	 * so enrollment stays available as it was before the catalog.
+	 */
+	#methods(provider: string): ProviderAuthMethods {
+		const { methods } = getProviderAuthDescriptor(provider);
+		if (methods.signIn || !getOAuthProvider(provider)) return methods;
+		return {
+			...methods,
+			signIn: { kind: "browser", manualCodeFallback: true },
+			...(methods.apiKey ? { apiKey: { ...methods.apiKey, replacesSignIn: true } } : {}),
+		};
+	}
+
 	#status(provider: string): AuthorizationProviderStatus {
 		const auth = this.#session.modelRegistry.authStorage;
 		const credentialKinds = new Set<"api_key" | "oauth">();
@@ -203,10 +341,19 @@ export class AuthorizationControls {
 			if (!row.disabled && (row.credentialKind === "api_key" || row.credentialKind === "oauth"))
 				credentialKinds.add(row.credentialKind);
 		}
+		const descriptor = getProviderAuthDescriptor(provider);
+		const methods = this.#methods(provider);
 		return {
 			provider,
-			canEnroll: getOAuthProviders().some(item => item.id === provider && item.available && item.id !== "opencodex"),
-			canStoreApiKey: provider !== "opencodex",
+			// Extension providers name themselves; keep that text a bounded single line.
+			displayName: boundedLabel(descriptor.displayName) || provider,
+			category: descriptor.category,
+			methods,
+			...(descriptor.desktopHidden ? { desktopHidden: true as const } : {}),
+			canEnroll:
+				methods.signIn !== undefined &&
+				getOAuthProviders().some(item => item.id === provider && item.available && item.id !== "opencodex"),
+			canStoreApiKey: methods.apiKey !== undefined && provider !== "opencodex",
 			stored: credentialKinds.size > 0,
 			configured: auth.hasAuth(provider, this.#session.credentialSessionId, {
 				owner: this.#session.modelRegistry.getAuthStorageOwner(),
@@ -269,6 +416,7 @@ export class AuthorizationControls {
 		} catch (error) {
 			// Reconstruct only our fixed contention error; never pass through dependency text or codes.
 			if (error instanceof AuthorizationBusyError) throw new AuthorizationBusyError();
+			if (error instanceof AuthorizationKeyRejectedError) throw new AuthorizationKeyRejectedError(error.code);
 			// Neither provider/storage exception text nor request values cross this boundary.
 			throw new Error("Authorization operation failed or is no longer available");
 		}
@@ -295,7 +443,7 @@ export class AuthorizationControls {
 		);
 	}
 
-	#stop(flow: AuthorizationFlow, status: "cancelled" | "error", error?: string): void {
+	#stop(flow: AuthorizationFlow, status: "cancelled" | "error", errorCode?: AuthorizationErrorCode): void {
 		if (flow.abort.signal.aborted) return;
 		clearTimeout(flow.timer);
 		if (flow.state.status === "authorizing" || flow.state.status === "waiting") {
@@ -304,7 +452,7 @@ export class AuthorizationControls {
 				provider: flow.state.provider,
 				status,
 				stored: flow.state.stored,
-				...(error ? { error } : {}),
+				...(errorCode ? { error: AUTHORIZATION_ERROR_TEXT[errorCode], errorCode } : {}),
 			};
 		}
 		flow.abort.abort();
@@ -337,7 +485,7 @@ export class AuthorizationControls {
 		return url.href;
 	}
 
-	#containsSecret(flow: AuthorizationFlow, text: string): boolean {
+	#secrets(flow: AuthorizationFlow): string[] {
 		const secrets = [...flow.answers];
 		for (const entry of Object.values(this.#session.modelRegistry.authStorage.getAll())) {
 			for (const credential of Array.isArray(entry) ? entry : [entry]) {
@@ -345,7 +493,37 @@ export class AuthorizationControls {
 				else secrets.push(credential.access, credential.refresh);
 			}
 		}
-		return secrets.some(secret => secret.length > 0 && text.includes(secret));
+		return secrets.filter(secret => typeof secret === "string" && secret.length > 0);
+	}
+
+	#containsSecret(flow: AuthorizationFlow, text: string): boolean {
+		return this.#secrets(flow).some(secret => text.includes(secret));
+	}
+
+	/**
+	 * Provider text for display: control characters removed, every known secret and
+	 * flow answer replaced, then bounded. Oversized input is dropped, not truncated,
+	 * so a cut can never leave part of a secret behind.
+	 */
+	#displayText(flow: AuthorizationFlow, text: string, maximum: number): string | undefined {
+		if (typeof text !== "string" || text.length > 16_384) return undefined;
+		let safe = text
+			.replace(/\u001b\[[0-?]*[ -/]*[@-~]/g, "")
+			.replace(/[\u0000-\u0009\u000b-\u001f\u007f-\u009f]/g, " ");
+		// Answers shorter than four characters ("y", "yes") are confirmations, not secrets.
+		for (const secret of this.#secrets(flow).sort((left, right) => right.length - left.length))
+			if (secret.length >= 4) safe = safe.replaceAll(secret, "[redacted]");
+		safe = safe.trim();
+		if (!safe) return undefined;
+		return safe.length > maximum ? `${safe.slice(0, maximum - 1)}…` : safe;
+	}
+
+	/** Built-in providers' prompt and progress literals are passed through; extension text never is. */
+	#builtIn(provider: string): boolean {
+		return (
+			getOAuthProvider(provider) === undefined &&
+			listProviderAuthDescriptors().some(descriptor => descriptor.id === provider)
+		);
 	}
 
 	#start(provider: string, manualCode: boolean): AuthorizationFlowState {
@@ -358,7 +536,13 @@ export class AuthorizationControls {
 			promptCount: 0,
 		};
 		this.#active = this.#retained = flow;
-		flow.timer = setTimeout(() => this.#stop(flow, "error", "Authorization timed out"), this.#deadlineMs);
+		const descriptor = getProviderAuthDescriptor(provider);
+		const builtIn = this.#builtIn(provider);
+		// Only a provider whose pasted code stands in for a loopback callback gets the generic paste
+		// prompt (marked `fallback` unless the caller chose manual code). Others (glm-zcode, which
+		// has no loopback) keep their own, more specific paste prompt.
+		const manualCodeInput = this.#methods(provider).signIn?.manualCodeFallback === true;
+		flow.timer = setTimeout(() => this.#stop(flow, "error", "timeout"), this.#deadlineMs);
 		flow.task = Promise.resolve().then(async () => {
 			try {
 				if (!this.#live(flow)) return;
@@ -378,34 +562,63 @@ export class AuthorizationControls {
 							try {
 								flow.state.url = this.#safeUrl(flow, info.url);
 								delete flow.state.verificationCode;
-								if (["github-copilot", "kilo", "kimi-code", "kiro", "openai-codex-device"].includes(provider)) {
+								delete flow.state.instructions;
+								if (DEVICE_CODE_PROVIDERS.has(provider)) {
+									// Only the one-time code crosses for device flows, never other instruction text.
 									const match = /^Enter code: ([A-Z0-9]{3,8}(?:-[A-Z0-9]{3,8}){0,2})$/.exec(
 										info.instructions ?? "",
 									);
-									if (match?.[1] && !this.#containsSecret(flow, match[1]))
+									if (match?.[1] && !this.#containsSecret(flow, match[1])) {
 										flow.state.verificationCode = match[1];
+										flow.state.instructions = `Enter code: ${match[1]}`;
+									}
+								} else if (builtIn && info.instructions) {
+									const instructions = this.#displayText(flow, info.instructions, 1000);
+									if (instructions) flow.state.instructions = instructions;
 								}
 							} catch {
-								this.#stop(flow, "error", "Provider supplied an unsafe authorization URL");
+								this.#stop(flow, "error", "unsafe_url");
 								throw new Error("Unsafe authorization URL");
 							}
 						},
-						onPrompt: prompt => this.#prompt(flow, prompt),
-						onManualCodeInput: () => this.#prompt(flow, { message: "Authorization answer required" }),
+						onPrompt: prompt => this.#prompt(flow, prompt, builtIn),
+						...(manualCodeInput
+							? {
+									onManualCodeInput: () =>
+										this.#prompt(flow, { message: MANUAL_CODE_PROMPT, kind: "code" }, true, !manualCode),
+								}
+							: {}),
 						onConfirmWarning: warning => this.#confirmWarning(flow, warning),
+						...(builtIn
+							? {
+									onProgress: (message: string) => {
+										if (!this.#live(flow)) return;
+										const progress = this.#displayText(flow, message, 300);
+										if (progress) flow.state.progress = progress;
+									},
+								}
+							: {}),
 					},
 					{ manualCode },
 				);
 				flow.state.stored = this.#status(provider).stored;
 				if (!this.#live(flow)) return;
-				if (!flow.state.stored) throw new Error("Provider did not store credentials");
+				// A keyless local server is usable without a stored credential (an empty optional answer).
+				if (!flow.state.stored && !descriptor.methods.keyless)
+					throw new Error("Provider did not store credentials");
 				clearTimeout(flow.timer);
 				flow.pending?.reject(new Error("Authorization completed"));
 				flow.pending = undefined;
-				flow.state = { id: flow.state.id, provider, status: "stored", stored: true, catalogRefreshed: false };
-				flow.state.catalogRefreshed = await this.#refreshCatalog();
-			} catch {
-				this.#stop(flow, "error", "Authorization failed");
+				flow.state = {
+					id: flow.state.id,
+					provider,
+					status: "stored",
+					stored: flow.state.stored,
+					catalogRefreshed: false,
+				};
+				flow.state.catalogRefreshed = await this.#refreshCatalog(provider);
+			} catch (error) {
+				this.#stop(flow, "error", classifyAuthorizationError(error));
 			} finally {
 				// Clean up warning subscription
 				flow.warningUnsubscribe?.();
@@ -425,10 +638,15 @@ export class AuthorizationControls {
 		return this.#snapshot(flow);
 	}
 
-	#prompt(flow: AuthorizationFlow, prompt: OAuthPrompt): Promise<string> {
+	/**
+	 * Publish one prompt. `passThrough` is set only for built-in providers, whose
+	 * prompt literals are static; extension text is replaced by a fixed label.
+	 * Either way the text is redacted against known secrets and answers, and bounded.
+	 */
+	#prompt(flow: AuthorizationFlow, prompt: OAuthPrompt, passThrough: boolean, fallback = false): Promise<string> {
 		if (!this.#live(flow)) return Promise.reject(new Error("Authorization stopped"));
 		if (flow.pending || flow.promptCount >= 16) {
-			this.#stop(flow, "error", "Provider authorization prompt limit exceeded");
+			this.#stop(flow, "error", "unknown");
 			return Promise.reject(new Error("Authorization prompt limit exceeded"));
 		}
 		flow.promptCount += 1;
@@ -437,15 +655,17 @@ export class AuthorizationControls {
 		const id = crypto.randomUUID();
 		flow.pending = { id, resolve: waiter.resolve, reject: waiter.reject };
 		flow.state.status = "waiting";
-		// Project only static labels, never provider free text which can echo keys/codes.
-		const enterprisePrompt = "GitHub Enterprise URL/domain (blank for github.com)";
+		const message = passThrough ? this.#displayText(flow, prompt.message, 500) : undefined;
+		const placeholder =
+			passThrough && prompt.placeholder ? this.#displayText(flow, prompt.placeholder, 120) : undefined;
 		flow.state.prompt = {
 			id,
-			message:
-				flow.state.provider === "github-copilot" && prompt.message === enterprisePrompt
-					? enterprisePrompt
-					: "Enter the authorization answer supplied by the provider",
+			message: message ?? EXTENSION_PROMPT_LABEL,
+			...(placeholder ? { placeholder } : {}),
 			allowEmpty: prompt.allowEmpty === true,
+			// Anything but a declared, known kind is treated as a secret.
+			kind: typeof prompt.kind === "string" && PROMPT_KINDS.has(prompt.kind) ? prompt.kind : "secret",
+			...(fallback ? { fallback: true as const } : {}),
 		};
 		return waiter.promise;
 	}
@@ -463,12 +683,16 @@ export class AuthorizationControls {
 			(!value && !flow.state.prompt?.allowEmpty)
 		)
 			throw new Error("Invalid authorization answer");
-		if (value) flow.answers.push(value);
+		// Only key and code answers are credentials. A GitHub Enterprise domain, an email or a
+		// confirmation must stay usable in later provider URLs and text.
+		if (value && SECRET_PROMPT_KINDS.has(flow.state.prompt?.kind ?? "")) flow.answers.push(value);
 		const pending = flow.pending;
 		flow.pending = undefined;
 		// A later callback must not make an already-projected URL reveal the submitted answer.
 		delete flow.state.url;
 		delete flow.state.verificationCode;
+		delete flow.state.instructions;
+		delete flow.state.progress;
 		delete flow.state.prompt;
 		flow.state.status = "authorizing";
 		pending.resolve(value);
@@ -485,7 +709,7 @@ export class AuthorizationControls {
 	#confirmWarning(flow: AuthorizationFlow, warning: { provider: string; message: string }): Promise<boolean> {
 		if (!this.#live(flow)) return Promise.reject(new Error("Authorization stopped"));
 		if (flow.pending || flow.promptCount >= 16) {
-			this.#stop(flow, "error", "Provider authorization prompt limit exceeded");
+			this.#stop(flow, "error", "unknown");
 			return Promise.reject(new Error("Authorization prompt limit exceeded"));
 		}
 		flow.promptCount += 1;
@@ -518,10 +742,19 @@ export class AuthorizationControls {
 		});
 	}
 
-	async #refreshCatalog(): Promise<boolean> {
+	/**
+	 * Refresh only the provider whose credentials changed. A new credential can unlock models
+	 * no cache has seen yet, so fetch where uncached; scoping it to one provider keeps the
+	 * authorization slot from waiting on every other provider's discovery.
+	 */
+	async #refreshCatalog(provider: string): Promise<boolean> {
 		if (!this.#current()) return false;
 		try {
-			await this.#session.modelRegistry.refresh("offline", this.#session.credentialSessionId);
+			await this.#session.modelRegistry.refreshProvider(
+				resolveOAuthStorageProvider(provider),
+				"online-if-uncached",
+				this.#session.credentialSessionId,
+			);
 			return this.#current();
 		} catch {
 			return false;
@@ -539,11 +772,24 @@ export class AuthorizationControls {
 			throw new Error("API key storage is unavailable");
 		const task = Promise.resolve().then(async (): Promise<AuthorizationKeyStored> => {
 			this.#assertCurrent();
+			if (getProviderAuthDescriptor(provider).methods.apiKey?.validates) {
+				try {
+					await validateProviderApiKey(provider, key, { signal: this.#signal });
+				} catch (error) {
+					// Anything else (retirement aborting the check) is not a verdict on the key.
+					if (error instanceof ProviderApiKeyCheckError)
+						throw new AuthorizationKeyRejectedError(keyCheckCode(error));
+					throw new Error("API key check did not complete");
+				}
+				this.#assertCurrent();
+			}
+			// Replace, not add: stored keys resolve before sign-ins, so a key beside OAuth rows
+			// would silently move the provider to key billing (`methods.apiKey.replacesSignIn`).
 			await this.#session.modelRegistry.authStorage.set(provider, { type: "api_key", key });
 			this.#assertCurrent();
 			const stored = this.#session.modelRegistry.authStorage.get(resolveOAuthStorageProvider(provider));
 			if (stored?.type !== "api_key" || stored.key !== key) throw new Error("API key was not stored");
-			const catalogRefreshed = await this.#refreshCatalog();
+			const catalogRefreshed = await this.#refreshCatalog(provider);
 			this.#assertCurrent();
 			return { provider, saved: true, catalogRefreshed };
 		});
