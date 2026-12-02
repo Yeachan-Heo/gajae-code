@@ -129,7 +129,13 @@ export function KeyMethod({
 				else submit(draft);
 			}}
 		>
-			<h4 id={headingId}>{row.canSignIn ? t("providers.keyHeadingAlternative") : t("providers.keyHeading")}</h4>
+			<h4 id={headingId}>
+				{row.canSignIn
+					? t("providers.keyHeadingAlternative")
+					: apiKey?.required === false
+						? t("providers.keyHeadingOptional")
+						: t("providers.keyHeading")}
+			</h4>
 			<p className="provider-hint">
 				{t("providers.keyHint")}
 				{apiKey?.validates && <> {t("providers.keyHintValidates", { name: row.name })}</>}

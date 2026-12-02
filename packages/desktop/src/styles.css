@@ -1044,7 +1044,7 @@ summary { cursor: pointer; padding: 8px 0; overflow-wrap: anywhere; }
 .provider-account { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 0.5rem 0.75rem; min-width: 0; padding: 0.5rem 0.625rem; border: 1px solid var(--border-soft); border-radius: var(--radius-sm); background: var(--card); }
 .provider-account-main { flex: 1 1 12rem; display: grid; gap: 0.25rem; justify-items: start; min-width: 0; }
 .provider-account-main > strong { overflow-wrap: anywhere; }
-.provider-account[data-outcome="failed"] .provider-hint { color: var(--provider-error-ink); }
+.provider-account:is([data-outcome="failed"], [data-outcome="invalid"]) .provider-hint { color: var(--provider-error-ink); }
 .provider-preset { min-width: 0; }
 .provider-preset-form { display: grid; gap: 0.5rem; padding: 0.625rem; border: 1px solid var(--border-soft); border-radius: var(--radius-sm); background: var(--card); }
 .provider-presets { display: grid; gap: 0.5rem; min-width: 0; }

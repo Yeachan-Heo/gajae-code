@@ -373,6 +373,11 @@ function FlowCard({
 	const url = active ? safeAuthorizationUrl(flow?.url) : undefined;
 	const insecure = active && !!flow?.url && !url;
 	const code = active ? flow?.verificationCode : undefined;
+	// The provider's own instructions, unless they only repeat the device code shown as its own block.
+	const instructions =
+		active && flow?.instructions && flow.instructions !== `Verification code: ${code}`
+			? flow.instructions
+			: undefined;
 	// A manual-code fallback beside a sign-in page is optional: the page stays the main step and
 	// the code field opens only on request.
 	const optionalPrompt = !!prompt?.fallback && !!url;
@@ -454,6 +459,7 @@ function FlowCard({
 					{statusLine}
 				</p>
 			)}
+			{instructions && <p className="provider-hint provider-progress">{instructions}</p>}
 			{active && flow?.progress && <p className="provider-hint provider-progress">{flow.progress}</p>}
 			{view === "failed" && (
 				<ErrorBanner>

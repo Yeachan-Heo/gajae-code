@@ -497,16 +497,26 @@ export interface DesktopAccountRemoveResult {
 export interface DesktopImportCandidate {
 	id: string;
 	provider: string;
-	/** The tool it came from: `claude-code`, `codex`, `kiro`, or another id shown verbatim. */
+	/**
+	 * Where it was found, as `<tool>-<place>` (`claude-code-file`, `claude-code-keychain`,
+	 * `codex-file`, `kiro-cli-social`); the renderer names the tool from the prefix.
+	 */
 	origin: string;
+	/** Names the account (email, account id or a redacted token), never a secret. */
 	label: string;
+	kind?: "api_key" | "oauth";
+	/** The credential has expired; importing it is allowed but unlikely to work. */
+	expired?: true;
 }
 export interface DesktopImportResult {
 	results: {
 		id: string;
 		provider: string;
-		/** `skipped-existing`: the provider already has credentials, which were left as they are. */
-		outcome: "imported" | "skipped-existing" | "failed";
+		/**
+		 * `skipped-existing`: the provider already has credentials, left as they are. `updated`: the
+		 * same account was refreshed. `invalid`: the found credential could not be used.
+		 */
+		outcome: "imported" | "updated" | "skipped-existing" | "invalid" | "failed";
 	}[];
 	catalogRefreshed: boolean;
 }
@@ -544,8 +554,9 @@ export interface DesktopAuthState {
 	provider: string;
 	status: "authorizing" | "waiting" | "complete" | "cancelled" | "error";
 	url?: string;
+	/** The provider's own instructions (redacted, bounded), or `Verification code: <code>` beside a device code. */
 	instructions?: string;
-	/** One-time device code to enter on the provider's page; `instructions` carries the same code as prose. */
+	/** One-time device code to enter on the provider's page. */
 	verificationCode?: string;
 	/**
 	 * A provider risk notice the user must accept before the flow continues. Present only while

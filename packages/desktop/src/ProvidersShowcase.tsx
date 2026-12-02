@@ -205,11 +205,25 @@ const fixtureCandidates: DesktopImportCandidate[] = [
 	{
 		id: "DESIGN-ONLY-import-1",
 		provider: "design-subscription",
-		origin: "claude-code",
-		label: "design.person@example.invalid",
+		origin: "claude-code-keychain",
+		label: t("providers.showcaseImportLabelOne"),
+		kind: "oauth",
 	},
-	{ id: "DESIGN-ONLY-import-2", provider: "design-browser-sign-in", origin: "codex", label: "Design Example Team" },
-	{ id: "DESIGN-ONLY-import-3", provider: "design-key-page", origin: "kiro", label: "…9f3a" },
+	{
+		id: "DESIGN-ONLY-import-2",
+		provider: "design-browser-sign-in",
+		origin: "codex-file",
+		label: t("providers.showcaseImportLabelTwo"),
+		kind: "oauth",
+	},
+	{
+		id: "DESIGN-ONLY-import-3",
+		provider: "design-key-page",
+		origin: "kiro-cli-social",
+		label: t("providers.showcaseImportLabelThree"),
+		kind: "oauth",
+		expired: true,
+	},
 ];
 
 function fixturePresets(): DesktopProviderPreset[] {
@@ -493,7 +507,7 @@ function fixtureStates(): FixtureState[] {
 				results: [
 					{ id: "DESIGN-ONLY-import-1", provider: "design-subscription", outcome: "imported" },
 					{ id: "DESIGN-ONLY-import-2", provider: "design-browser-sign-in", outcome: "skipped-existing" },
-					{ id: "DESIGN-ONLY-import-3", provider: "design-key-page", outcome: "failed" },
+					{ id: "DESIGN-ONLY-import-3", provider: "design-key-page", outcome: "invalid" },
 				],
 			},
 		},

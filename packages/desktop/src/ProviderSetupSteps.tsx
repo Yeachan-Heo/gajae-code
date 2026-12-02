@@ -12,15 +12,15 @@ import {
 	validEndpointUrl,
 } from "./provider-status";
 
-const originNames: Record<string, MessageKey> = {
-	"claude-code": "providers.importOriginClaudeCode",
-	codex: "providers.importOriginCodex",
-	kiro: "providers.importOriginKiro",
-};
+const originNames: [prefix: string, name: MessageKey][] = [
+	["claude-code", "providers.importOriginClaudeCode"],
+	["codex", "providers.importOriginCodex"],
+	["kiro", "providers.importOriginKiro"],
+];
 
-/** The tool a sign-in was found in, by name; an unknown origin is shown verbatim. */
+/** The tool a sign-in was found in (`claude-code-keychain` is Claude Code); an unknown origin is shown verbatim. */
 export function importOriginName(origin: string): string {
-	const key = originNames[origin];
+	const key = originNames.find(([prefix]) => origin === prefix || origin.startsWith(`${prefix}-`))?.[1];
 	return key ? t(key) : origin;
 }
 
@@ -30,7 +30,9 @@ function counted(count: number, one: MessageKey, many: MessageKey, params: Recor
 
 const importOutcomeWords = {
 	imported: "providers.importImported",
+	updated: "providers.importUpdated",
 	"skipped-existing": "providers.importSkipped",
+	invalid: "providers.importInvalid",
 	failed: "providers.importFailed",
 } as const satisfies Record<NonNullable<ProviderImportState["results"]>[number]["outcome"], MessageKey>;
 
@@ -59,7 +61,9 @@ export function ImportStep({
 }) {
 	const headingId = useId();
 	const [chosen, setChosen] = useState<ReadonlySet<string> | null>(null);
-	const selected = chosen ?? new Set(state.candidates.map(candidate => candidate.id));
+	// Everything found starts checked except an expired credential, which would not work.
+	const selected =
+		chosen ?? new Set(state.candidates.filter(candidate => !candidate.expired).map(candidate => candidate.id));
 	const busy = state.status === "discovering" || state.status === "applying";
 	return (
 		<section className="provider-step" aria-labelledby={headingId}>
@@ -122,10 +126,14 @@ export function ImportStep({
 										}}
 									/>
 									<span className="provider-choice-main">
-										<strong>{providerName(candidate.provider)}</strong>
-										<small>
-											{importOriginName(candidate.origin)} · {candidate.label}
-										</small>
+										{/* The label already names the product and the account; the tool leads. */}
+										<strong>{importOriginName(candidate.origin)}</strong>
+										<small>{candidate.label}</small>
+										{candidate.expired && (
+											<span className="model-role-tags">
+												<span className="model-role-tag">{t("providers.importExpired")}</span>
+											</span>
+										)}
 									</span>
 								</label>
 							))}
