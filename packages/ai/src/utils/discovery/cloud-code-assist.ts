@@ -1,7 +1,7 @@
 import { logger } from "@gajae-code/utils";
 import * as z from "zod/v4";
 import { isRetiredModelKey } from "../../model-retirements";
-import { getAntigravityUserAgent, getGeminiCliUserAgent } from "../../providers/google-gemini-headers";
+import { getAntigravityUserAgent } from "../../providers/google-gemini-headers";
 import type { Model } from "../../types";
 
 /**
@@ -454,14 +454,6 @@ function toPositiveNumber(value: unknown, fallback: number): number {
 
 function trimTrailingSlashes(value: string): string {
 	return value.replace(/\/+$/, "");
-}
-
-/**
- * Returns the user agent to use for Cloud Code Assist discovery.
- * Respects PI_AI_ANTIGRAVITY_USER_AGENT environment variable for compatibility.
- */
-export function getCloudCodeAssistDiscoveryUserAgent(): string {
-	return process.env.PI_AI_ANTIGRAVITY_USER_AGENT ? getAntigravityUserAgent() : getGeminiCliUserAgent();
 }
 
 function redactCloudCodeAssistEndpoint(value: string): string {
