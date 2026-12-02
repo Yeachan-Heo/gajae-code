@@ -8,10 +8,10 @@ import { type InputHTMLAttributes, type ReactNode, type RefObject, useEffect, us
 import { Button, ErrorBanner } from "./components";
 import { type MessageKey, t } from "./i18n";
 import {
-	hasUrlQuery,
 	type ProviderAccountsState,
 	type ProviderEndpointState,
 	type ProviderRow,
+	urlSuffix,
 	validEndpointUrl,
 } from "./provider-status";
 
@@ -349,6 +349,16 @@ export function AccountsSection({
 	);
 }
 
+/** Why an address can't be sent as an endpoint because of its query or fragment, else undefined. */
+export function urlSuffixError(value: string): string | undefined {
+	const suffix = urlSuffix(value);
+	return suffix === "query"
+		? t("providers.fieldUrlQuery")
+		: suffix === "fragment"
+			? t("providers.fieldUrlFragment")
+			: undefined;
+}
+
 /** Trimmed endpoint values with the empty optional ones left out; errors per field id. */
 export function checkEndpointValues(
 	fields: readonly DesktopProviderEndpointField[],
@@ -362,7 +372,8 @@ export function checkEndpointValues(
 			if (field.required) errors[field.id] = t("providers.fieldRequired", { label: field.label });
 			continue;
 		}
-		if (field.kind === "url" && hasUrlQuery(value)) errors[field.id] = t("providers.fieldUrlQuery");
+		const suffix = field.kind === "url" ? urlSuffixError(value) : undefined;
+		if (suffix) errors[field.id] = suffix;
 		else if (field.kind === "url" && !validEndpointUrl(value)) errors[field.id] = t("providers.fieldInvalidUrl");
 		clean[field.id] = value;
 	}

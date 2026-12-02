@@ -135,6 +135,7 @@ export const providers = {
 	"providers.fieldRequired": "Enter {label}.",
 	"providers.fieldInvalidUrl": "Enter a full address that starts with http:// or https://.",
 	"providers.fieldUrlQuery": "Remove the part from ? on. An address can't include a query.",
+	"providers.fieldUrlFragment": "Remove the part from # on. An address can't include a fragment.",
 	"providers.endpointRebindHeading": "Use your stored key at the new address?",
 	"providers.endpointRebindBody":
 		"{name} has an API key stored for its current address. Keep it to send it to the new address too. To use a different key, cancel and remove the stored one under Accounts first.",

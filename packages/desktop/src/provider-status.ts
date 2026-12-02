@@ -125,9 +125,14 @@ export function customProviderId(name: string): string {
 		.replace(/-+$/u, "");
 }
 
-/** The address carries a query (`?…`), which the SDK refuses in an endpoint. */
-export function hasUrlQuery(value: string): boolean {
-	return value.includes("?");
+/**
+ * The part of an address the SDK refuses in an endpoint: a query (`?…`) or a fragment (`#…`), checked
+ * in that order on the raw text, so an empty `?` or `#` counts too.
+ */
+export function urlSuffix(value: string): "query" | "fragment" | undefined {
+	if (value.includes("?")) return "query";
+	if (value.includes("#")) return "fragment";
+	return undefined;
 }
 
 /** An http(s) address without credentials, as an endpoint field or custom provider takes it. */

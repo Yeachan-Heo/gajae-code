@@ -7,13 +7,13 @@ import { CircleCheck, LoaderCircle } from "lucide-react";
 import { type ReactNode, type RefObject, useEffect, useId, useRef, useState } from "react";
 import { Button, ErrorBanner } from "./components";
 import { type MessageKey, t } from "./i18n";
-import { SecretInput } from "./ProviderMethods";
+import { SecretInput, urlSuffixError } from "./ProviderMethods";
 import {
 	customProviderId,
-	hasUrlQuery,
 	type ProviderCustomState,
 	type ProviderImportState,
 	type ProviderPresetsState,
+	urlSuffix,
 	validEndpointUrl,
 } from "./provider-status";
 
@@ -178,7 +178,7 @@ export function ImportStep({
  * credentials in it.
  */
 export function serverAddressAllowed(value: string): boolean {
-	if (!validEndpointUrl(value) || hasUrlQuery(value)) return false;
+	if (!validEndpointUrl(value) || urlSuffix(value)) return false;
 	const url = new URL(value.trim());
 	return url.protocol === "https:" || ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname);
 }
@@ -214,7 +214,7 @@ function PresetCard({
 					event.preventDefault();
 					if (!ready) return;
 					if (preset.requiresBaseUrl && !serverAddressAllowed(baseUrl)) {
-						setUrlError(hasUrlQuery(baseUrl) ? t("providers.fieldUrlQuery") : t("providers.errorUnsafeUrl"));
+						setUrlError(urlSuffixError(baseUrl) ?? t("providers.errorUnsafeUrl"));
 						return;
 					}
 					const submitted = key.trim();
@@ -339,11 +339,9 @@ function CustomForm({
 					...(serverAddressAllowed(baseUrl)
 						? {}
 						: {
-								baseUrl: hasUrlQuery(baseUrl)
-									? t("providers.fieldUrlQuery")
-									: validEndpointUrl(baseUrl)
-										? t("providers.errorUnsafeUrl")
-										: t("providers.fieldInvalidUrl"),
+								baseUrl:
+									urlSuffixError(baseUrl) ??
+									(validEndpointUrl(baseUrl) ? t("providers.errorUnsafeUrl") : t("providers.fieldInvalidUrl")),
 							}),
 					...(key ? {} : { key: t("providers.customKeyRequired") }),
 					...(listed.length || discover ? {} : { models: t("providers.customModelsRequired") }),

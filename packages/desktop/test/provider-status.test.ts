@@ -6,7 +6,6 @@ import {
 	filterProviders,
 	flowOutcome,
 	groupByCategory,
-	hasUrlQuery,
 	nameProviders,
 	normalizeApiKeyDraft,
 	type ProviderGroups,
@@ -16,6 +15,7 @@ import {
 	searchProviders,
 	settledCatalogAnswer,
 	shouldShowProviderOnboarding,
+	urlSuffix,
 	validEndpointUrl,
 	visibleFlow,
 } from "../src/provider-status";
@@ -214,10 +214,12 @@ describe("provider status projection", () => {
 			expect(validEndpointUrl(ok)).toBe(true);
 		for (const bad of ["llm.example.com", "ftp://x.example", "https://user:pw@x.example", ""])
 			expect(validEndpointUrl(bad)).toBe(false);
-		// The SDK refuses a query in an endpoint, so the form names that before sending.
-		expect(hasUrlQuery("https://llm.example.com/v1?tenant=a")).toBe(true);
-		expect(hasUrlQuery("https://llm.example.com/v1?")).toBe(true);
-		expect(hasUrlQuery("https://llm.example.com/v1")).toBe(false);
+		// The SDK refuses a query or a fragment in an endpoint, so the form names them before sending.
+		expect(urlSuffix("https://llm.example.com/v1?tenant=a")).toBe("query");
+		expect(urlSuffix("https://llm.example.com/v1?")).toBe("query");
+		expect(urlSuffix("https://llm.example.com/v1#models")).toBe("fragment");
+		expect(urlSuffix("https://llm.example.com/v1#")).toBe("fragment");
+		expect(urlSuffix("https://llm.example.com/v1")).toBeUndefined();
 	});
 
 	test("names an id-only provider by what the user typed, never over a catalog name", () => {
