@@ -17,7 +17,6 @@ import { getEnvApiKey } from "./stream";
 import type { Provider } from "./types";
 import {
 	type CredentialRankingStrategy,
-	resolveAntigravityQuotaPool,
 	UsageAuthenticationError,
 	type UsageCredential,
 	type UsageFetchContext,
@@ -988,14 +987,7 @@ const DEFAULT_USAGE_PROVIDER_DESCRIPTORS: readonly UsageProviderDescriptor[] = [
 			return module.kimiUsageProvider;
 		}),
 	},
-	{
-		id: "google-antigravity",
-		supports: supportsProvider("google-antigravity"),
-		load: memoizeUsageProvider(() => {
-			const module = require("./usage/google-antigravity") as { antigravityUsageProvider: UsageProvider };
-			return module.antigravityUsageProvider;
-		}),
-	},
+
 	{
 		id: "google-gemini-cli",
 		supports: (params: UsageFetchParams) =>
@@ -1113,42 +1105,7 @@ const DEFAULT_RANKING_STRATEGIES = new Map<Provider, CredentialRankingStrategy>(
 			windowDefaults: { primaryMs: 5 * 60 * 60 * 1000, secondaryMs: 30 * 24 * 60 * 60 * 1000 },
 		} satisfies CredentialRankingStrategy,
 	],
-	[
-		"google-antigravity",
-		{
-			findWindowLimits(report) {
-				const isUntouchedFiveHour = (limit: UsageLimit): boolean => {
-					const windowId = (limit.window?.id ?? limit.scope.windowId)?.toLowerCase();
-					const used = limit.amount.usedFraction;
-					return windowId === "5h" && typeof used === "number" && Number.isFinite(used) && used === 0;
-				};
-				const fiveHour = report.limits.find(
-					limit => (limit.window?.id ?? limit.scope.windowId)?.toLowerCase() === "5h",
-				);
-				const weekly = report.limits.find(limit => {
-					const windowId = (limit.window?.id ?? limit.scope.windowId)?.toLowerCase();
-					return windowId === "7d" || windowId === "weekly";
-				});
-				const fallback = report.limits[0];
-				const primary = fiveHour ?? weekly ?? fallback;
-				const secondary = weekly ?? fiveHour ?? fallback;
-				// An untouched 5h window in Antigravity reports a sliding `now + 5h`
-				// horizon rather than an active countdown; strip `resetsAt` from that
-				// unstarted horizon so `earliest-reset` drains accounts with actively
-				// ticking windows before starting a fresh account's 5h timer.
-				const normalizeHorizon = (limit: UsageLimit | undefined): UsageLimit | undefined => {
-					if (!limit || !isUntouchedFiveHour(limit) || !limit.window?.resetsAt) return limit;
-					const { resetsAt: _slidingResetAt, ...restWindow } = limit.window;
-					return { ...limit, window: restWindow };
-				};
-				return {
-					primary: normalizeHorizon(primary),
-					secondary: normalizeHorizon(secondary),
-				};
-			},
-			windowDefaults: { primaryMs: 5 * 60 * 60 * 1000, secondaryMs: 7 * 24 * 60 * 60 * 1000 },
-		} satisfies CredentialRankingStrategy,
-	],
+
 ]);
 
 const USAGE_CACHE_PREFIX = "usage_cache:";
@@ -1162,7 +1119,7 @@ const USAGE_CACHE_PREFIX = "usage_cache:";
  * per-model labels and pool nothing.
  */
 // openai-codex 2: reports carry the ChatGPT workspace id as `orgId`, so cached reports without it are not reused.
-const USAGE_REPORT_SCHEMA_VERSIONS: Readonly<Record<string, number>> = { "google-antigravity": 2, "openai-codex": 2 };
+const USAGE_REPORT_SCHEMA_VERSIONS: Readonly<Record<string, number>> = { "openai-codex": 2 };
 
 function usageReportSchemaTag(provider: string): string {
 	const version = USAGE_REPORT_SCHEMA_VERSIONS[provider];
@@ -3375,8 +3332,6 @@ export class AuthStorage {
 		}
 		let blockedUntil: number | undefined;
 		const wanted = modelId?.trim().toLowerCase();
-		const isAntigravity = providerKey.startsWith("google-antigravity:");
-		const wantedPool = wanted && isAntigravity ? resolveAntigravityQuotaPool(wanted) : undefined;
 		const hasExactEntryForWanted =
 			wanted !== undefined && live.some(entry => entry.modelId?.toLowerCase() === wanted);
 		// A recorded scope may name a model or a model-family tier, so match a tier
@@ -3386,9 +3341,6 @@ export class AuthStorage {
 			const scope = entryModel.toLowerCase();
 			if (scope === wanted) return true;
 			if (MODEL_FAMILY_TIERS.has(scope) && wanted.includes(scope)) return true;
-			if (wantedPool !== undefined && !hasExactEntryForWanted) {
-				return resolveAntigravityQuotaPool(scope) === wantedPool;
-			}
 			return false;
 		};
 		for (const entry of live) {
@@ -4673,14 +4625,7 @@ export class AuthStorage {
 				});
 				break;
 			}
-			case "google-antigravity": {
-				const { loginAntigravity } = await import("./utils/oauth/google-antigravity");
-				credentials = await loginAntigravity({
-					...ctrl,
-					onManualCodeInput: ctrl.onManualCodeInput ?? manualCodeInput,
-				});
-				break;
-			}
+
 			case "openai-codex": {
 				const { loginOpenAICodex } = await import("./utils/oauth/openai-codex");
 				credentials = await loginOpenAICodex({
@@ -5726,17 +5671,6 @@ export class AuthStorage {
 		const scopedModel = limit.scope?.modelId?.trim();
 		if (scopedModel) {
 			if (wantedLower === scopedModel.toLowerCase()) return true;
-			if (limit.scope?.provider === "google-antigravity") {
-				const hasExactModelInReport = allLimits?.some(
-					entry => entry.scope?.modelId?.trim().toLowerCase() === wantedLower,
-				);
-				if (!hasExactModelInReport) {
-					const wantedPool = resolveAntigravityQuotaPool(wanted);
-					if (wantedPool !== undefined && wantedPool === resolveAntigravityQuotaPool(scopedModel)) {
-						return true;
-					}
-				}
-			}
 			return false;
 		}
 		const tier = limit.scope?.tier?.trim().toLowerCase();

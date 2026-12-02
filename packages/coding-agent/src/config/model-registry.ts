@@ -23,7 +23,6 @@ import {
 	getBundledProviders,
 	getEnvApiKey,
 	getMiniMaxThinkingMode,
-	googleAntigravityModelManagerOptions,
 	googleGeminiCliModelManagerOptions,
 	isCodexGpt56Tier,
 	isKnownProvider,
@@ -47,7 +46,8 @@ import {
 } from "@gajae-code/ai/core";
 import { fetchModelsDevPayload, isRapidMlxCatalogRecord } from "@gajae-code/ai/provider-models/openai-compat";
 import { isDirectXaiReasoningEffortModel } from "@gajae-code/ai/providers/openai-completions-compat";
-import { getAntigravityDiscoveryUserAgent } from "@gajae-code/ai/utils/discovery/antigravity";
+import { getGeminiCliUserAgent } from "@gajae-code/ai/providers/google-gemini-headers";
+
 import {
 	detectDiscoveredApiFamily,
 	isSafeCatalogModelId,
@@ -1459,8 +1459,8 @@ function fingerprintDescriptorDiscoveryProvenance(
 		return undefined;
 	}
 	const discoveryIdentity =
-		providerId === "google-antigravity" || providerId === "google-gemini-cli"
-			? getAntigravityDiscoveryUserAgent()
+		providerId === "google-gemini-cli"
+			? getGeminiCliUserAgent()
 			: undefined;
 	const localIdentityGuard = localIdentityGuardVersion(providerId, endpoint);
 	return crypto
@@ -5481,25 +5481,7 @@ export class ModelRegistry {
 
 	#specialProviderDescriptors(credentialSessionId?: string): SpecialProviderDescriptor[] {
 		return [
-			{
-				providerId: "google-antigravity",
-				resolveKey: extractGoogleOAuthToken,
-				resolveProjectId: (oauthToken, rawValue) =>
-					resolveGoogleOAuthProjectId(
-						this.authStorage,
-						"google-antigravity",
-						oauthToken,
-						rawValue,
-						credentialSessionId,
-						this.#authStorageConfigOwner,
-					),
-				createOptions: (oauthToken, projectId) =>
-					googleAntigravityModelManagerOptions({
-						oauthToken,
-						endpoint: this.getProviderBaseUrl("google-antigravity"),
-						project: projectId,
-					}),
-			},
+
 			{
 				providerId: "google-gemini-cli",
 				resolveKey: extractGoogleOAuthToken,

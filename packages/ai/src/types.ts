@@ -145,7 +145,6 @@ export const KNOWN_PROVIDERS = [
 	"anthropic",
 	"google",
 	"google-gemini-cli",
-	"google-antigravity",
 	"google-vertex",
 	"openai",
 	"openai-codex",

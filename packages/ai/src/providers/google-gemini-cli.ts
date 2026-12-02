@@ -1,7 +1,6 @@
 /**
- * Google Gemini CLI / Antigravity provider.
- * Shared implementation for both google-gemini-cli and google-antigravity providers.
- * Uses the Cloud Code Assist API endpoint to access Gemini and Anthropic model models.
+ * Google Gemini CLI provider.
+ * Uses the Cloud Code Assist API endpoint to access Gemini models.
  */
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { scheduler } from "node:timers/promises";
@@ -39,11 +38,7 @@ import {
 	markToolChoiceIncapability,
 	resolveToolChoice,
 } from "../utils/tool-choice-capability";
-import {
-	ANTIGRAVITY_SYSTEM_INSTRUCTION,
-	getAntigravityRequestHeaders,
-	getGeminiCliHeaders,
-} from "./google-gemini-headers";
+import { getGeminiCliHeaders } from "./google-gemini-headers";
 import type { Content, FunctionCallingConfigMode, ThinkingConfig } from "./google-shared";
 import {
 	convertMessages,
@@ -88,13 +83,8 @@ export interface GoogleGeminiCliOptions extends StreamOptions {
 }
 
 const DEFAULT_ENDPOINT = "https://cloudcode-pa.googleapis.com";
-const ANTIGRAVITY_DAILY_ENDPOINT = "https://daily-cloudcode-pa.googleapis.com";
-const ANTIGRAVITY_SANDBOX_ENDPOINT = "https://daily-cloudcode-pa.sandbox.googleapis.com";
-const ANTIGRAVITY_ENDPOINT_FALLBACKS = [ANTIGRAVITY_DAILY_ENDPOINT, ANTIGRAVITY_SANDBOX_ENDPOINT] as const;
 
 export {
-	ANTIGRAVITY_SYSTEM_INSTRUCTION,
-	getAntigravityRequestHeaders,
 	getGeminiCliHeaders,
 	getGeminiCliUserAgent,
 } from "./google-gemini-headers";
@@ -107,17 +97,14 @@ const EMPTY_STREAM_BASE_DELAY_MS = 500;
 const RATE_LIMIT_BUDGET_MS = 5 * 60 * 1000;
 const CLAUDE_THINKING_BETA_HEADER = "interleaved-thinking-2025-05-14";
 const GOOGLE_GEMINI_REFRESH_SKEW_MS = 60_000;
-const ANTIGRAVITY_REFRESH_SKEW_MS = 60_000;
 
 function isClaudeModel(modelId: string): boolean {
 	return modelId.toLowerCase().includes("claude");
 }
 
-function needsClaudeThinkingBetaHeader(model: Model<"google-gemini-cli">): boolean {
-	return model.provider === "google-antigravity" && model.id.startsWith("claude-") && model.reasoning;
-}
 
-function shouldInjectAntigravitySystemInstruction(modelId: string): boolean {
+
+function shouldInjectClaudeSystemInstruction(modelId: string): boolean {
 	const normalized = modelId.toLowerCase();
 	return normalized.includes("claude") || normalized.includes("gemini-3");
 }
@@ -218,15 +205,13 @@ export function parseGeminiCliCredentials(apiKeyRaw: string): ParsedGeminiCliCre
 
 export function shouldRefreshGeminiCliCredentials(
 	expiresAt: number | undefined,
-	isAntigravity: boolean,
 	nowMs = Date.now(),
 ): boolean {
 	if (expiresAt === undefined) {
 		return false;
 	}
 
-	const skewMs = isAntigravity ? ANTIGRAVITY_REFRESH_SKEW_MS : GOOGLE_GEMINI_REFRESH_SKEW_MS;
-	return nowMs + skewMs >= expiresAt;
+	return nowMs + GOOGLE_GEMINI_REFRESH_SKEW_MS >= expiresAt;
 }
 
 interface CloudCodeAssistRequest {
@@ -358,7 +343,6 @@ export const streamGoogleGeminiCli: StreamFunction<"google-gemini-cli"> = (
 				throw new Error("Google Cloud Code Assist requires OAuth authentication. Use /login to authenticate.");
 			}
 
-			const isAntigravity = model.provider === "google-antigravity";
 			const parsedCredentials = parseGeminiCliCredentials(apiKeyRaw);
 			// AuthStorage already refreshed credentials before threading them
 			// here (see {@link OAUTH_REFRESH_SKEW_MS}). If the credential lands
@@ -366,7 +350,7 @@ export const streamGoogleGeminiCli: StreamFunction<"google-gemini-cli"> = (
 			// — driven by AuthStorage's invalidate+retry path — will carry a
 			// fresh credential.
 			if (
-				shouldRefreshGeminiCliCredentials(parsedCredentials.expiresAt, isAntigravity) &&
+				shouldRefreshGeminiCliCredentials(parsedCredentials.expiresAt) &&
 				parsedCredentials.expiresAt !== undefined &&
 				Date.now() >= parsedCredentials.expiresAt
 			) {
@@ -377,9 +361,9 @@ export const streamGoogleGeminiCli: StreamFunction<"google-gemini-cli"> = (
 			const { accessToken, projectId } = parsedCredentials;
 
 			const baseUrl = model.baseUrl?.trim();
-			const endpoints = baseUrl ? [baseUrl] : isAntigravity ? ANTIGRAVITY_ENDPOINT_FALLBACKS : [DEFAULT_ENDPOINT];
+			const endpoints = baseUrl ? [baseUrl] : [DEFAULT_ENDPOINT];
 
-			let requestBody = buildRequest(model, context, projectId, options, isAntigravity);
+			let requestBody = buildRequest(model, context, projectId, options);
 			const replacementPayload = await options?.onPayload?.(
 				requestBody,
 				model,
@@ -389,16 +373,13 @@ export const streamGoogleGeminiCli: StreamFunction<"google-gemini-cli"> = (
 			if (replacementPayload !== undefined) {
 				requestBody = replacementPayload as typeof requestBody;
 			}
-			const headers = isAntigravity
-				? getAntigravityRequestHeaders() // Evidence: UA = "antigravity-ide" (disassembly 0x5ecb1dd)
-				: getGeminiCliHeaders(model.id);
+			const headers = getGeminiCliHeaders(model.id);
 
 			const requestHeaders = {
 				Authorization: `Bearer ${accessToken}`,
 				"Content-Type": "application/json",
 				Accept: "text/event-stream",
 				...headers,
-				...(needsClaudeThinkingBetaHeader(model) ? { "anthropic-beta": CLAUDE_THINKING_BETA_HEADER } : {}),
 				...(options?.headers ?? {}),
 			};
 			let requestBodyJson = JSON.stringify(requestBody);
@@ -807,95 +788,15 @@ export const streamGoogleGeminiCli: StreamFunction<"google-gemini-cli"> = (
 	return stream;
 };
 
-const INT63_MASK = (1n << 63n) - 1n;
-const ANTIGRAVITY_RANDOM_BOUND = 9_000_000_000_000_000_000n;
 
-function formatSignedDecimalSessionId(value: bigint): string {
-	return `-${value.toString()}`;
-}
 
-function deriveSignedDecimalFromHash(text: string): string {
-	const digest = createHash("sha256").update(text).digest();
-	let value = 0n;
-	for (let index = 0; index < 8; index += 1) {
-		value = (value << 8n) | BigInt(digest[index] ?? 0);
-	}
-	return formatSignedDecimalSessionId(value & INT63_MASK);
-}
 
-function randomBoundedInt63(maxExclusive: bigint): bigint {
-	while (true) {
-		const bytes = randomBytes(8);
-		let value = 0n;
-		for (const byte of bytes) {
-			value = (value << 8n) | BigInt(byte);
-		}
-		value &= INT63_MASK;
-		if (value < maxExclusive) {
-			return value;
-		}
-	}
-}
-
-function randomSignedDecimalSessionId(): string {
-	return formatSignedDecimalSessionId(randomBoundedInt63(ANTIGRAVITY_RANDOM_BOUND));
-}
-
-function getFirstUserTextForAntigravitySession(context: Context): string | undefined {
-	for (const message of context.messages) {
-		if (message.role !== "user") {
-			continue;
-		}
-
-		if (typeof message.content === "string") {
-			return message.content;
-		}
-
-		if (Array.isArray(message.content)) {
-			const firstTextPart = message.content.find((item): item is TextContent => item.type === "text");
-			return firstTextPart?.text;
-		}
-
-		return undefined;
-	}
-
-	return undefined;
-}
-
-function deriveAntigravitySessionId(context: Context): string {
-	const text = getFirstUserTextForAntigravitySession(context);
-	if (text && text.trim().length > 0) {
-		return deriveSignedDecimalFromHash(text);
-	}
-
-	return randomSignedDecimalSessionId();
-}
-
-function normalizeAntigravityTools(
-	tools: CloudCodeAssistRequest["request"]["tools"],
-): CloudCodeAssistRequest["request"]["tools"] {
-	return tools?.map(tool => ({
-		...tool,
-		functionDeclarations: tool.functionDeclarations.map(declaration => {
-			if ("parameters" in declaration) {
-				return declaration;
-			}
-
-			const { parametersJsonSchema, ...rest } = declaration;
-			return {
-				...rest,
-				parameters: normalizeSchemaForCCA(parametersJsonSchema),
-			};
-		}),
-	}));
-}
 
 export function buildRequest(
 	model: Model<"google-gemini-cli">,
 	context: Context,
 	projectId: string,
 	options: GoogleGeminiCliOptions = {},
-	isAntigravity = false,
 ): CloudCodeAssistRequest {
 	const systemPrompts = normalizeSystemPrompts(context.systemPrompt);
 	const contents = convertMessages(model, context);
@@ -940,17 +841,9 @@ export function buildRequest(
 		contents,
 	};
 
-	if (isAntigravity) {
-		request.sessionId = deriveAntigravitySessionId(context);
-	}
-
 	// System instruction must be object with parts, not plain string.
-	// Evidence: Real Antigravity IDE sets role: "user" on systemInstruction
-	// (confirmed in request body dumps from network interception).
-	// Only applied for Antigravity path — standard gemini-cli omits role.
 	if (systemPrompts.length > 0) {
 		request.systemInstruction = {
-			...(isAntigravity && { role: "user" }),
 			parts: systemPrompts.map(text => ({ text })),
 		};
 	}
@@ -962,7 +855,7 @@ export function buildRequest(
 	const resolvedToolChoice = resolveToolChoice(model, options.toolChoice);
 	if (context.tools && context.tools.length > 0) {
 		const convertedTools = convertTools(context.tools, model);
-		request.tools = isAntigravity ? normalizeAntigravityTools(convertedTools) : convertedTools;
+		request.tools = convertedTools;
 		const resolved = resolvedToolChoice;
 		if (resolved.resolvedChoice) {
 			request.toolConfig = {
@@ -973,75 +866,11 @@ export function buildRequest(
 		}
 	}
 
-	if (isAntigravity && !isClaudeModel(model.id) && request.generationConfig?.maxOutputTokens !== undefined) {
-		delete request.generationConfig.maxOutputTokens;
-		if (Object.keys(request.generationConfig).length === 0) {
-			delete request.generationConfig;
-		}
-	}
 
-	// Claude Antigravity: use VALIDATED mode only when tools are present
-	// and the caller hasn't explicitly requested "none" tool choice.
-	//
-	// Evidence:
-	// - Real Antigravity IDE sends VALIDATED for Claude requests with tools
-	//   (confirmed via network interception of official IDE traffic)
-	// - The original GJC code used resolvedToolChoice.resolvedLevel to gate
-	//   VALIDATED, but the real IDE doesn't check tool choice resolution —
-	//   it sends VALIDATED whenever tools exist and toolChoice != "none"
-	// - omp reference: packages/ai/src/providers/google-gemini-cli.ts
-	//   `antigravityClaudeToolConfig` guard pattern
-	if (
-		isAntigravity &&
-		isClaudeModel(model.id) &&
-		context.tools &&
-		context.tools.length > 0 &&
-		options?.toolChoice !== "none"
-	) {
-		request.toolConfig = {
-			functionCallingConfig: {
-				mode: "VALIDATED" as FunctionCallingConfigMode,
-			},
-		};
-	}
-
-	// Stateless system instruction injection: send on EVERY Antigravity request.
-	// This is safer than client-side session dedup because:
-	// - preambleConfig server-side persistence is unproven
-	// - A failed first request would poison the session if we skipped injection
-	// - Token cost is acceptable for Antigravity's long-context models
-	//
-	// Evidence:
-	// - Real Antigravity IDE sends the full system prompt on every request
-	//   (confirmed via repeated request dumps — no client-side dedup observed)
-	// - The [ignore] wrapper was a GJC-original addition not present in the
-	//   real IDE wire format. Removed for byte-faithful emulation.
-	// - preambleConfig: { mode: "SYSTEM_INSTRUCTION_MODE_REPLACE" } is the
-	//   mechanism the real IDE uses to deliver system instructions. Without it,
-	//   the server may append (not replace) the system prompt.
-	// - omp reference: `sessionSystemInstructionSent` Map was omp's approach;
-	//   we chose stateless injection for simplicity and safety.
-	if (isAntigravity && shouldInjectAntigravitySystemInstruction(model.id)) {
-		const existingParts = request.systemInstruction?.parts ?? [];
-		request.systemInstruction = {
-			role: "user",
-			parts: [{ text: ANTIGRAVITY_SYSTEM_INSTRUCTION }, ...existingParts],
-		};
-		request.preambleConfig = {
-			mode: "SYSTEM_INSTRUCTION_MODE_REPLACE",
-		};
-	}
 
 	return {
 		project: projectId,
 		model: model.id,
 		request,
-		...(isAntigravity
-			? {
-					requestType: "agent",
-					userAgent: "antigravity",
-					requestId: `agent-${randomUUID()}`,
-				}
-			: {}),
 	};
 }

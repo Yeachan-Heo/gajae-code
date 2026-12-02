@@ -35,7 +35,6 @@ export type OAuthProvider =
 	| "fugu"
 	| "github-copilot"
 	| "google-gemini-cli"
-	| "google-antigravity"
 	| "gitlab-duo"
 	| "huggingface"
 	| "kimi-code"

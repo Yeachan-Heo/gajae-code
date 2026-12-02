@@ -1,5 +1,5 @@
 import type { ModelManagerOptions } from "../model-manager";
-import { fetchAntigravityDiscoveryModels, getDefaultAntigravityUserAgent } from "../utils/discovery/antigravity";
+
 import { fetchGeminiModels } from "../utils/discovery/gemini";
 
 export interface GoogleModelManagerConfig {
@@ -9,12 +9,6 @@ export interface GoogleModelManagerConfig {
 
 export interface GoogleVertexModelManagerConfig {
 	apiKey?: string;
-}
-
-export interface GoogleAntigravityModelManagerConfig {
-	oauthToken?: string;
-	endpoint?: string;
-	project?: string;
 }
 
 export interface GoogleGeminiCliModelManagerConfig {
@@ -46,57 +40,10 @@ export function googleVertexModelManagerOptions(
 	};
 }
 
-export function googleAntigravityModelManagerOptions(
-	config?: GoogleAntigravityModelManagerConfig,
-): ModelManagerOptions<"google-gemini-cli"> {
-	const token = config?.oauthToken;
-	const ua = getDefaultAntigravityUserAgent();
-	return {
-		providerId: "google-antigravity",
-		discoveryUserAgent: ua,
-		...(token
-			? {
-					fetchDynamicModels: () =>
-						fetchAntigravityDiscoveryModels({
-							token,
-							endpoint: config?.endpoint,
-							project: config?.project,
-							userAgent: ua,
-						}),
-				}
-			: undefined),
-	};
-}
-
 export function googleGeminiCliModelManagerOptions(
-	config?: GoogleGeminiCliModelManagerConfig,
+	_config?: GoogleGeminiCliModelManagerConfig,
 ): ModelManagerOptions<"google-gemini-cli"> {
-	const token = config?.oauthToken;
-	const endpoint = config?.endpoint ?? CLOUD_CODE_ASSIST_ENDPOINT;
-	const ua = getDefaultAntigravityUserAgent();
 	return {
 		providerId: "google-gemini-cli",
-		discoveryUserAgent: ua,
-		...(token
-			? {
-					fetchDynamicModels: async () => {
-						const models = await fetchAntigravityDiscoveryModels({
-							token,
-							endpoint,
-							project: config?.project,
-							targetProvider: "google-gemini-cli",
-							userAgent: ua,
-						});
-						if (models === null) {
-							return null;
-						}
-						return models.map(m => ({
-							...m,
-							provider: "google-gemini-cli" as const,
-							baseUrl: endpoint,
-						}));
-					},
-				}
-			: undefined),
 	};
 }
