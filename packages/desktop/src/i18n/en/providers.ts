@@ -191,6 +191,7 @@ export const providers = {
 	"providers.compatibilityOpenai": "Works like the OpenAI API",
 	"providers.compatibilityAnthropic": "Works like the Anthropic API",
 	"providers.customOwnHeading": "Your own server",
+	"providers.customJumpToOwn": "Add your own server instead",
 	"providers.customOwnHint": "Any server that works like the OpenAI or Anthropic API, such as a company gateway.",
 	"providers.customName": "Name",
 	"providers.customNamePlaceholder": "My company gateway",

@@ -302,9 +302,12 @@ function PresetCard({
  */
 function CustomForm({
 	locked,
+	heading,
 	onAdd,
 }: {
 	locked: boolean;
+	/** The form's heading, which the step's jump link focuses. */
+	heading: RefObject<HTMLHeadingElement | null>;
 	/** `name` is the display name the user typed, kept only to report the result. */
 	onAdd(input: DesktopCustomProviderInput, name: string): void;
 }) {
@@ -364,7 +367,9 @@ function CustomForm({
 				);
 			}}
 		>
-			<h4 id={field("heading")}>{t("providers.customOwnHeading")}</h4>
+			<h4 id={field("heading")} ref={heading} tabIndex={-1}>
+				{t("providers.customOwnHeading")}
+			</h4>
 			<p className="provider-hint">{t("providers.customOwnHint")}</p>
 			<div className="provider-field">
 				<label htmlFor={field("name")}>{t("providers.customName")}</label>
@@ -527,7 +532,13 @@ export function CustomStep({
 	const presetsId = useId();
 	const rebind = state?.status === "error" && state.code === "credential_rebind_required" ? state.provider : undefined;
 	const result = useRef<HTMLHeadingElement>(null);
+	const ownHeading = useRef<HTMLHeadingElement>(null);
 	const saving = state?.status === "saving";
+	/** Focus lands on the form's heading, so the next Tab enters its first field. */
+	const jumpToOwn = () => {
+		ownHeading.current?.focus({ preventScroll: true });
+		ownHeading.current?.closest("form")?.scrollIntoView({ block: "start" });
+	};
 	// The forms sit below the result card, so a settled add moves focus (and the view) up to it.
 	useEffect(() => {
 		if (state && state.status !== "saving") result.current?.focus();
@@ -538,6 +549,12 @@ export function CustomStep({
 				{t("providers.customHeading")}
 			</h3>
 			<p className="provider-hint">{t("providers.customFileHint")}</p>
+			{/* The own-server form follows every ready-made provider; this reaches it without the scroll. */}
+			<div className="provider-actions">
+				<Button className="provider-link" onClick={jumpToOwn}>
+					{t("providers.customJumpToOwn")}
+				</Button>
+			</div>
 			{state && (
 				<div
 					className="provider-flow"
@@ -624,6 +641,7 @@ export function CustomStep({
 			<CustomForm
 				key={state?.status === "saved" && state.source === "custom" ? state.provider : "form"}
 				locked={locked || saving}
+				heading={ownHeading}
 				onAdd={onAddCustom}
 			/>
 		</section>
