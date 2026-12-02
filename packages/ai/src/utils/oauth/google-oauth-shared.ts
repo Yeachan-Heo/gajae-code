@@ -7,6 +7,55 @@
 import { OAuthCallbackFlow } from "./callback-server";
 import type { OAuthController, OAuthCredentials } from "./types";
 
+/**
+ * Per-request timeout for the post-callback provisioning phase (token exchange,
+ * user-info, project discovery/onboarding). These Cloud Code Assist calls normally
+ * settle in well under this window; a longer stall means a hung endpoint that must
+ * surface a login error instead of hanging forever. The callback server's own 300s
+ * deadline covers only the browser-callback wait and does not gate this phase.
+ */
+export const OAUTH_REQUEST_TIMEOUT_MS = 30_000;
+
+/** Options for {@link oauthFetch}. */
+export interface OAuthFetchOptions {
+	/** Override the per-request timeout (defaults to {@link OAUTH_REQUEST_TIMEOUT_MS}). */
+	timeoutMs?: number;
+	/** Controller signal; when it aborts, the in-flight request is cancelled. */
+	signal?: AbortSignal;
+}
+
+/**
+ * Throw an error when the controller signal has already aborted. Gates each
+ * provisioning round-trip, which the callback-wait cancellation checks do not reach.
+ */
+export function throwIfLoginCancelled(signal: AbortSignal | undefined): void {
+	if (signal?.aborted) {
+		throw new Error(`OAuth login cancelled: ${String(signal.reason)}`);
+	}
+}
+
+/**
+ * `fetch` for the provisioning phase: composes the controller signal with a
+ * per-request timeout so a stalled endpoint aborts instead of hanging login,
+ * and user cancellation aborts the in-flight request.
+ */
+export async function oauthFetch(url: string, init: RequestInit, options: OAuthFetchOptions = {}): Promise<Response> {
+	const { signal, timeoutMs = OAUTH_REQUEST_TIMEOUT_MS } = options;
+	const timeoutSignal = AbortSignal.timeout(timeoutMs);
+	const requestSignal = signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;
+	try {
+		return await fetch(url, { ...init, signal: requestSignal });
+	} catch (err) {
+		if (signal?.aborted) {
+			throw new Error(`OAuth login cancelled: ${String(signal.reason)}`);
+		}
+		if (timeoutSignal.aborted) {
+			throw new Error(`Timed out after ${timeoutMs}ms waiting for ${url}`);
+		}
+		throw err;
+	}
+}
+
 export interface GoogleOAuthFlowConfig {
 	clientId: string;
 	clientSecret: string;
@@ -15,7 +64,11 @@ export interface GoogleOAuthFlowConfig {
 	scopes: string[];
 	callbackPort: number;
 	callbackPath: string;
-	discoverProject: (accessToken: string, onProgress?: (message: string) => void) => Promise<string>;
+	discoverProject: (
+		accessToken: string,
+		onProgress?: (message: string) => void,
+		signal?: AbortSignal,
+	) => Promise<string>;
 }
 
 async function getUserEmail(accessToken: string): Promise<string | undefined> {
@@ -60,7 +113,7 @@ export class GoogleOAuthFlow extends OAuthCallbackFlow {
 	async exchangeToken(code: string, _state: string, redirectUri: string): Promise<OAuthCredentials> {
 		this.ctrl.onProgress?.("Exchanging authorization code for tokens...");
 
-		const tokenResponse = await fetch(this.config.tokenUrl, {
+		const tokenResponse = await oauthFetch(this.config.tokenUrl, {
 			method: "POST",
 			headers: { "Content-Type": "application/x-www-form-urlencoded" },
 			body: new URLSearchParams({

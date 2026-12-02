@@ -1,9 +1,9 @@
 /**
- * Antigravity OAuth flow (Gemini 3, Anthropic model, GPT-OSS via Google Cloud)
+ * Antigravity OAuth flow (Gemini, Claude, GPT-OSS via Google Cloud)
  * Uses different OAuth credentials than google-gemini-cli for access to additional models.
  */
-import { getAntigravityUserAgent } from "../../providers/google-gemini-headers";
-import { runGoogleOAuthLogin } from "./google-oauth-shared";
+import { getAntigravityRequestHeaders } from "../../providers/google-gemini-headers";
+import { oauthFetch, runGoogleOAuthLogin, throwIfLoginCancelled } from "./google-oauth-shared";
 import type { OAuthController, OAuthCredentials } from "./types";
 
 const decode = (s: string) => atob(s);
@@ -24,22 +24,48 @@ const SCOPES = [
 
 const AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth";
 const TOKEN_URL = "https://oauth2.googleapis.com/token";
-const CLOUD_CODE_ENDPOINT = "https://cloudcode-pa.googleapis.com";
-const TIER_LEGACY = "legacy-tier";
-const PROJECT_ONBOARD_MAX_ATTEMPTS = 5;
-const PROJECT_ONBOARD_INTERVAL_MS = 2000;
+const CLOUD_CODE_ENDPOINT = "https://daily-cloudcode-pa.googleapis.com";
+const LOAD_CODE_ASSIST_URL = `${CLOUD_CODE_ENDPOINT}/v1internal:loadCodeAssist`;
+const ONBOARD_USER_URL = `${CLOUD_CODE_ENDPOINT}/v1internal:onboardUser`;
+const OPERATIONS_URL = `${CLOUD_CODE_ENDPOINT}/v1internal`;
+const FREE_TIER_ID = "free-tier";
+const ONBOARD_TIMEOUT_MS = 30_000;
+const ONBOARD_POLL_INTERVAL_MS = 1_000;
 
 interface LoadCodeAssistPayload {
-	cloudaicompanionProject?: string | { id?: string };
-	currentTier?: { id?: string };
+	currentTier?: { id?: string } | null;
+	paidTier?: { id?: string } | null;
 	allowedTiers?: Array<{ id?: string; isDefault?: boolean }>;
+	ineligibleTiers?: Array<{ tierId?: string; reasonMessage?: string; validationUrl?: string }>;
+	cloudaicompanionProject?: string;
 }
 
-interface LongRunningOperationResponse {
+interface OperationError {
+	code?: number;
+	message?: string;
+}
+
+interface OnboardOperation {
+	name?: string;
 	done?: boolean;
+	error?: OperationError | null;
 	response?: {
-		cloudaicompanionProject?: string | { id?: string };
-	};
+		"@type"?: string;
+		cloudaicompanionProject?: string;
+	} | null;
+}
+
+interface CloudCodeContext {
+	headers: Record<string, string>;
+	signal?: AbortSignal;
+}
+
+interface CloudCodeRequest extends CloudCodeContext {
+	label: string;
+	url: string;
+	method: "GET" | "POST";
+	body?: string;
+	timeoutMs?: number;
 }
 
 export const ANTIGRAVITY_LOAD_CODE_ASSIST_METADATA = Object.freeze({
@@ -48,106 +74,173 @@ export const ANTIGRAVITY_LOAD_CODE_ASSIST_METADATA = Object.freeze({
 	pluginType: "GEMINI",
 });
 
-function readProjectId(value: string | { id?: string } | undefined): string | undefined {
-	if (typeof value === "string" && value.length > 0) {
-		return value;
-	}
-	if (value && typeof value === "object" && typeof value.id === "string" && value.id.length > 0) {
-		return value.id;
-	}
-	return undefined;
+function extractProjectId(value: string | undefined): string | undefined {
+	return value && value.length > 0 ? value : undefined;
 }
 
-function getDefaultTierId(allowedTiers?: Array<{ id?: string; isDefault?: boolean }>): string {
-	if (!allowedTiers || allowedTiers.length === 0) {
-		return TIER_LEGACY;
-	}
-	const defaultTier = allowedTiers.find(tier => tier.isDefault && typeof tier.id === "string" && tier.id.length > 0);
-	if (defaultTier?.id) {
-		return defaultTier.id;
-	}
-	return TIER_LEGACY;
+function hasMessageField(payload: LoadCodeAssistPayload, field: "currentTier" | "paidTier"): boolean {
+	return payload[field] !== undefined && payload[field] !== null;
 }
 
-async function onboardProjectWithRetries(
-	endpoint: string,
-	headers: Record<string, string>,
-	onboardBody: { tierId: string; metadata: typeof ANTIGRAVITY_LOAD_CODE_ASSIST_METADATA },
-	onProgress?: (message: string) => void,
-): Promise<string> {
-	for (let attempt = 1; attempt <= PROJECT_ONBOARD_MAX_ATTEMPTS; attempt += 1) {
-		if (attempt > 1) {
-			onProgress?.(`Waiting for project provisioning (attempt ${attempt}/${PROJECT_ONBOARD_MAX_ATTEMPTS})...`);
-			await Bun.sleep(PROJECT_ONBOARD_INTERVAL_MS);
-		}
+function isFreeTierAllowed(payload: LoadCodeAssistPayload): boolean {
+	return payload.allowedTiers?.some(tier => tier.id === FREE_TIER_ID) === true;
+}
 
-		const onboardResponse = await fetch(`${endpoint}/v1internal:onboardUser`, {
-			method: "POST",
-			headers,
-			body: JSON.stringify(onboardBody),
+function getFreeTierIneligibility(
+	payload: LoadCodeAssistPayload,
+): { reasonMessage: string; validationUrl: string | undefined } | undefined {
+	const tier = payload.ineligibleTiers?.find(candidate => candidate.tierId === FREE_TIER_ID);
+	if (!tier?.reasonMessage) return undefined;
+	return {
+		reasonMessage: tier.reasonMessage,
+		validationUrl: tier.validationUrl && tier.validationUrl.length > 0 ? tier.validationUrl : undefined,
+	};
+}
+
+function assertFreeTierEligible(payload: LoadCodeAssistPayload): void {
+	if (isFreeTierAllowed(payload)) return;
+	const ineligibility = getFreeTierIneligibility(payload);
+	if (!ineligibility) return;
+	const validation = ineligibility.validationUrl ? `\n${ineligibility.validationUrl}` : "";
+	throw new Error(`${ineligibility.reasonMessage}${validation}`);
+}
+
+function remainingOnboardTime(deadline: number): number {
+	const remaining = deadline - Date.now();
+	if (remaining > 0) return remaining;
+	throw new Error(`onboardUser timed out after ${ONBOARD_TIMEOUT_MS}ms`);
+}
+
+function describeOperationError(error: OperationError): string {
+	if (error.message) {
+		return typeof error.code === "number" ? `${error.code}: ${error.message}` : error.message;
+	}
+	return JSON.stringify(error) ?? String(error);
+}
+
+async function requestCloudCodeAssist({
+	label,
+	url,
+	method,
+	headers,
+	body,
+	signal,
+	timeoutMs,
+}: CloudCodeRequest): Promise<unknown> {
+	throwIfLoginCancelled(signal);
+	const init: RequestInit = body === undefined ? { method, headers } : { method, headers, body };
+	const response = await oauthFetch(url, init, { signal, timeoutMs });
+	if (response.status !== 200) {
+		const errorText = await response.text();
+		throw new Error(`${label} failed: ${response.status} ${response.statusText}: ${errorText}`);
+	}
+	return response.json();
+}
+
+async function postLoadCodeAssist(
+	context: CloudCodeContext,
+	body: Record<string, unknown>,
+): Promise<LoadCodeAssistPayload> {
+	const payload = await requestCloudCodeAssist({
+		...context,
+		label: "loadCodeAssist",
+		url: LOAD_CODE_ASSIST_URL,
+		method: "POST",
+		body: JSON.stringify(body),
+	});
+	return (payload as LoadCodeAssistPayload) || {};
+}
+
+async function loadCodeAssist(context: CloudCodeContext): Promise<LoadCodeAssistPayload> {
+	let payload = await postLoadCodeAssist(context, {
+		metadata: ANTIGRAVITY_LOAD_CODE_ASSIST_METADATA,
+	});
+	const projectId = extractProjectId(payload.cloudaicompanionProject);
+	if (!hasMessageField(payload, "paidTier") && projectId) {
+		payload = await postLoadCodeAssist(context, {
+			cloudaicompanionProject: projectId,
+			metadata: ANTIGRAVITY_LOAD_CODE_ASSIST_METADATA,
 		});
-
-		if (!onboardResponse.ok) {
-			const errorText = await onboardResponse.text();
-			throw new Error(`onboardUser failed: ${onboardResponse.status} ${onboardResponse.statusText}: ${errorText}`);
-		}
-
-		const operation = (await onboardResponse.json()) as LongRunningOperationResponse;
-		if (!operation.done) {
-			continue;
-		}
-
-		const projectId = readProjectId(operation.response?.cloudaicompanionProject);
-		if (projectId) {
-			return projectId;
-		}
 	}
-
-	throw new Error(
-		`onboardUser did not return a provisioned project id after ${PROJECT_ONBOARD_MAX_ATTEMPTS} attempts`,
-	);
+	return payload;
 }
 
-async function discoverProject(accessToken: string, onProgress?: (message: string) => void): Promise<string> {
+async function onboardUser(context: CloudCodeContext): Promise<void> {
+	const deadline = Date.now() + ONBOARD_TIMEOUT_MS;
+	let operation = (await requestCloudCodeAssist({
+		...context,
+		label: "onboardUser",
+		url: ONBOARD_USER_URL,
+		method: "POST",
+		body: JSON.stringify({
+			tierId: FREE_TIER_ID,
+			metadata: ANTIGRAVITY_LOAD_CODE_ASSIST_METADATA,
+		}),
+		timeoutMs: remainingOnboardTime(deadline),
+	})) as OnboardOperation;
+
+	while (true) {
+		if (operation.done === true) {
+			if (operation.error !== undefined && operation.error !== null) {
+				throw new Error(`OnboardUser operation failed: ${describeOperationError(operation.error)}`);
+			}
+			if (operation.response === undefined || operation.response === null) {
+				throw new Error("failed to unmarshal OnboardUserResponse");
+			}
+			return;
+		}
+
+		await Bun.sleep(Math.min(ONBOARD_POLL_INTERVAL_MS, remainingOnboardTime(deadline)));
+		throwIfLoginCancelled(context.signal);
+
+		const operationName = operation.name ?? "";
+		if (operationName.length === 0) {
+			throw new Error("onboardUser returned an operation without a name");
+		}
+
+		operation = (await requestCloudCodeAssist({
+			...context,
+			label: "onboardUser operation",
+			url: `${OPERATIONS_URL}/${operationName}`,
+			method: "GET",
+			timeoutMs: remainingOnboardTime(deadline),
+		})) as OnboardOperation;
+	}
+}
+
+async function discoverProject(
+	accessToken: string,
+	onProgress?: (message: string) => void,
+	signal?: AbortSignal,
+): Promise<string> {
 	const headers = {
 		Authorization: `Bearer ${accessToken}`,
 		"Content-Type": "application/json",
-		"User-Agent": getAntigravityUserAgent(),
+		...getAntigravityRequestHeaders(),
 	};
 
-	onProgress?.("Checking for existing project...");
-	const endpoint = CLOUD_CODE_ENDPOINT;
+	const context: CloudCodeContext = { headers, signal };
+
+	onProgress?.("Checking Cloud Code Assist account status...");
 	try {
-		const loadResponse = await fetch(`${endpoint}/v1internal:loadCodeAssist`, {
-			method: "POST",
-			headers,
-			body: JSON.stringify({
-				metadata: ANTIGRAVITY_LOAD_CODE_ASSIST_METADATA,
-			}),
-		});
+		const initial = await loadCodeAssist(context);
+		assertFreeTierEligible(initial);
 
-		if (!loadResponse.ok) {
-			const errorText = await loadResponse.text();
-			throw new Error(`loadCodeAssist failed: ${loadResponse.status} ${loadResponse.statusText}: ${errorText}`);
+		if (!hasMessageField(initial, "currentTier")) {
+			onProgress?.("Provisioning the Antigravity free tier...");
+			await onboardUser(context);
 		}
 
-		const loadPayload = (await loadResponse.json()) as LoadCodeAssistPayload;
-		const existingProject = readProjectId(loadPayload.cloudaicompanionProject);
-		if (existingProject) {
-			return existingProject;
-		}
+		onProgress?.("Refreshing Cloud Code Assist project...");
+		const refreshed = await loadCodeAssist(context);
+		const projectId = extractProjectId(refreshed.cloudaicompanionProject);
+		if (projectId) return projectId;
 
-		const tierId = getDefaultTierId(loadPayload.allowedTiers);
-		onProgress?.("Provisioning project...");
-		const onboardBody = {
-			tierId,
-			metadata: ANTIGRAVITY_LOAD_CODE_ASSIST_METADATA,
-		};
-		const provisionedProject = await onboardProjectWithRetries(endpoint, headers, onboardBody, onProgress);
-		return provisionedProject;
+		throw new Error("loadCodeAssist did not return a cloudaicompanionProject");
 	} catch (error) {
+		throwIfLoginCancelled(signal);
 		throw new Error(
-			`Could not discover or provision an Antigravity project. ${error instanceof Error ? error.message : String(error)}`,
+			`Could not discover an Antigravity project. ${error instanceof Error ? error.message : String(error)}`,
 		);
 	}
 }
