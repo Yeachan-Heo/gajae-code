@@ -76,6 +76,19 @@ const RECORD_MAX_BYTES = 4096;
 /** Every native call answers within this budget, or reports `timed_out`. */
 const NATIVE_BUDGET_MS = 2_000;
 const PROBE_CONCURRENCY = 16;
+/**
+ * The claim protocol this gjc speaks. 2: a claim checks after locking that the sidecar it locked is
+ * still the one on disk. gjc up to 0.22.3 (protocol 1) does not.
+ */
+const OWNER_PROTOCOL = 2;
+/**
+ * A file in the owners directory naming the lowest claim protocol allowed to claim there. A later
+ * gjc that changes how claims work writes it, so this one refuses to claim (and stops pruning)
+ * instead of acting in a way that later gjc cannot see. Absent means protocol 1. Nothing writes it
+ * yet; a writer must publish it whole (a temp file renamed into place), since a partial file reads as
+ * unreadable and refuses every claim. It binds gjc from this change on, not earlier protocol 2 builds.
+ */
+const REQUIRED_PROTOCOL_FILE = "required-protocol";
 /** A free sidecar whose transcript is gone is pruned only once no claim has touched it for this long. */
 const PRUNE_MIN_AGE_MS = 7 * 24 * 60 * 60 * 1000;
 /**
@@ -182,14 +195,19 @@ function backend(): SessionOwnerLockBackend {
 export class SessionOwnershipError extends Error {
 	readonly code: string;
 	readonly errno: string | undefined;
-	readonly operatorMessage =
-		"gjc could not check safely whether another process has this session open, so it was not opened for writing. Check that .gjc/runtime in your home directory belongs to you and is writable.";
+	readonly operatorMessage: string;
 
 	constructor(code: string, options?: { cause?: unknown; errno?: string }) {
 		super(`session_ownership_failed: ${code}`, options);
 		this.name = "SessionOwnershipError";
 		this.code = code;
 		this.errno = options?.errno;
+		this.operatorMessage =
+			code === "owners_protocol_newer"
+				? "A newer version of GJC changed how it records which process has a session open, so this version did not open the session for writing. Update GJC to open it."
+				: code === "owners_protocol_unreadable"
+					? "GJC could not read .gjc/runtime/session-owners/required-protocol in your home directory, so the session was not opened for writing. Only a newer version of GJC writes that file: update GJC, or remove the file if no version of GJC wrote it."
+					: "gjc could not check safely whether another process has this session open, so it was not opened for writing. Check that .gjc/runtime in your home directory belongs to you and is writable.";
 	}
 }
 
@@ -827,15 +845,20 @@ export async function claimSessionOwner(
 	current.pending.set(sidecar, promise);
 	try {
 		assertOwnersDirectoryUnchanged(directory);
+		assertOwnerProtocolAllowed(owners);
 		const recordPath = path.join(owners, `${key}${RECORD_SUFFIX}`);
 		const result = await backend().tryAcquire(sidecar, NATIVE_BUDGET_MS, recordPath);
 		switch (result.status) {
 			case FileLockAcquireStatus.Acquired: {
 				if (!result.lock) throw new SessionOwnershipError("acquired_without_lock");
 				// A swap during the acquire would leave this lock in a directory other processes no
-				// longer see; release it and refuse, as the append lock does.
+				// longer see; release it and refuse, as the append lock does. The protocol is read
+				// again under the lock: a later gjc that requires a newer one writes the file before it
+				// looks at held locks, so a lock taken after the file appeared refuses here, and one
+				// taken before it is one that later gjc sees.
 				try {
 					assertOwnersDirectoryUnchanged(directory);
+					assertOwnerProtocolAllowed(owners);
 				} catch (error) {
 					result.lock.release();
 					throw error;
@@ -899,6 +922,46 @@ export async function claimSessionOwner(
 	} finally {
 		current.pending.delete(sidecar);
 		resolve();
+	}
+}
+
+/**
+ * Refuse a claim in `owners` when a later gjc that changed how claims work requires a newer protocol
+ * there ({@link REQUIRED_PROTOCOL_FILE}): a claim made the old way would be invisible to it. A file
+ * that does not hold a protocol number is refused too, as any unsafe directory is.
+ */
+function assertOwnerProtocolAllowed(owners: string): void {
+	const required = requiredOwnerProtocol(owners);
+	if (required === undefined) throw new SessionOwnershipError("owners_protocol_unreadable");
+	if (required > OWNER_PROTOCOL) throw new SessionOwnershipError("owners_protocol_newer");
+}
+
+/**
+ * The lowest claim protocol `owners` allows ({@link REQUIRED_PROTOCOL_FILE}): 1 when the file is
+ * absent, `undefined` when it cannot be read as a protocol number.
+ */
+function requiredOwnerProtocol(owners: string): number | undefined {
+	let fd: number;
+	try {
+		fd = fs.openSync(
+			path.join(owners, REQUIRED_PROTOCOL_FILE),
+			fs.constants.O_RDONLY | fs.constants.O_NONBLOCK | (fs.constants.O_NOFOLLOW ?? 0),
+		);
+	} catch (error) {
+		return isEnoent(error) ? 1 : undefined;
+	}
+	try {
+		if (!fs.fstatSync(fd).isFile()) return undefined;
+		// At most 16 bytes: one more is read so that anything past them makes the file unreadable.
+		const buffer = Buffer.alloc(17);
+		const read = fs.readSync(fd, buffer, 0, buffer.byteLength, 0);
+		if (read > 16) return undefined;
+		const text = buffer.subarray(0, read).toString("utf8");
+		return /^[1-9][0-9]{0,8}\s*$/.test(text) ? Number.parseInt(text, 10) : undefined;
+	} catch {
+		return undefined;
+	} finally {
+		fs.closeSync(fd);
 	}
 }
 
@@ -1058,9 +1121,18 @@ export async function pruneSessionOwnerSidecars(
 	const start = Math.floor(Math.random() * keys.length);
 	const minAgeMs = options.minAgeMs ?? PRUNE_MIN_AGE_MS;
 	const markGraceMs = options.markGraceMs ?? PRUNE_MARK_GRACE_MS;
+	// A later gjc that requires a newer protocol may not allow pruning this way: once it says so (or
+	// the file cannot be read), start no new pass over a sidecar (a mark or a removal). The file is read
+	// before each native call, not under the sidecar's lock, so a pass already started still finishes;
+	// whoever writes the file must allow for such in-flight passes.
+	const allowed = (): boolean => {
+		const required = requiredOwnerProtocol(owners);
+		return required !== undefined && required <= OWNER_PROTOCOL;
+	};
+	if (!allowed()) return 0;
 	const pruneOne = async (key: string): Promise<FileLockPruneResult | undefined> => {
 		const sidecar = path.join(owners, `${key}${SIDECAR_SUFFIX}`);
-		if (current.entries.has(sidecar) || current.pending.has(sidecar)) return undefined;
+		if (current.entries.has(sidecar) || current.pending.has(sidecar) || !allowed()) return undefined;
 		const { promise, resolve } = Promise.withResolvers<void>();
 		current.pending.set(sidecar, promise);
 		try {

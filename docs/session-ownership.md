@@ -55,6 +55,14 @@ Each splits ownership only if that process locks the removed file and another pr
 
 A claim from this process waits for a pass over the same sidecar to finish. A sidecar that records no transcript, such as one only gjc 0.22.3 or earlier ever claimed, is never marked or removed.
 
+A `required-protocol` file in the owners directory can name the lowest claim protocol allowed to claim there. This gjc speaks protocol 2: it checks after locking. No gjc writes the file yet. It is there so a later gjc that changes how claims work can stop this one from claiming in a way the later gjc cannot see:
+- A newer protocol refuses the claim with `owners_protocol_newer`, whose message says to update GJC.
+- A file that does not hold a protocol number, or holds more than 16 bytes, refuses it with `owners_protocol_unreadable`.
+- A claim reads the file before it locks and again once it holds the lock, so a claim whose lock comes after the file appears always refuses.
+- Pruning stops too: once the file appears, a sweep starts no new pass over a sidecar, marking included. It reads the file before each pass, not under the sidecar's lock, so a pass already started still finishes; whoever writes the file must allow for such in-flight passes.
+- The file binds gjc from this change on, not the dev builds between the after-lock check and this change.
+- Whoever writes it must publish it whole, as a temp file renamed into place: a partly written file refuses every claim.
+
 Do not delete sidecars by hand while gjc runs: a deleted sidecar lets a second process lock a new one for the same session while the first still holds the old file. `gjc doctor` warns only above 100,000 of them. Remote clients (ACP editors, `gjc sdk`, the notification daemons) attach to the endpoint of the process that owns the session and never claim. When no process is running the session, the host the broker launches for it is that owner and claims it as `sdk-host`.
 
 The lock is the truth; the holder record (surface, pid, host, gjc version, claim time) only labels it for warnings. A session this process already holds is shared by its later claims instead of being refused.
