@@ -77,12 +77,15 @@ export type ProviderKeyState =
  */
 export function KeyMethod({
 	row,
+	alternative,
 	keyState,
 	locked,
 	disconnected,
 	onSaveKey,
 }: {
 	row: ProviderRow;
+	/** A sign-in is offered above, so the key reads as the other way in. */
+	alternative: boolean;
 	keyState: ProviderKeyState | null;
 	/** Save is refused: a request runs, the Host is away, or another flow is active. */
 	locked: boolean;
@@ -130,7 +133,7 @@ export function KeyMethod({
 			}}
 		>
 			<h4 id={headingId}>
-				{row.canSignIn
+				{alternative
 					? t("providers.keyHeadingAlternative")
 					: apiKey?.required === false
 						? t("providers.keyHeadingOptional")
@@ -231,7 +234,7 @@ export function AccountsSection({
 				</p>
 			)}
 			{state.error && <ErrorBanner>{state.error}</ErrorBanner>}
-			{state.status === "error" && (
+			{state.status === "error" && !state.unavailable && (
 				<div className="provider-actions">
 					<Button disabled={locked} onClick={onRetry}>
 						{t("providers.accountsRetry")}
@@ -346,7 +349,8 @@ export function EndpointMethod({
 	useEffect(() => {
 		if (loaded) setValues({ ...loaded.values });
 	}, [loaded]);
-	const saving = state?.status === "saving";
+	// Saving waits on a request, or cannot happen at all when the Host has no endpoint support yet.
+	const saving = state?.status === "saving" || !!state?.unavailable;
 	return (
 		<form
 			className="provider-method provider-endpoint"
@@ -409,9 +413,9 @@ export function EndpointMethod({
 			})}
 			<div className="provider-actions">
 				<Button type="submit" className="primary" disabled={locked || saving || fields.length === 0}>
-					{saving ? t("providers.endpointSaving") : t("providers.endpointSave")}
+					{state?.status === "saving" ? t("providers.endpointSaving") : t("providers.endpointSave")}
 				</Button>
-				{state?.status === "error" && !state.endpoint && (
+				{state?.status === "error" && !state.endpoint && !state.unavailable && (
 					<Button disabled={locked} onClick={onRetry}>
 						{t("providers.accountsRetry")}
 					</Button>

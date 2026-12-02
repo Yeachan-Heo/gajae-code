@@ -59,6 +59,8 @@ export interface ProviderAccountsState {
 	/** The last removal this dialog made. */
 	removed?: { label: string; outcome: DesktopAccountRemoveResult["outcome"] };
 	error?: string;
+	/** The Host cannot do this at all yet: no retry is offered. */
+	unavailable?: boolean;
 }
 
 /** The open provider's endpoint values: read when the detail opens, then saved from its form. */
@@ -68,6 +70,8 @@ export interface ProviderEndpointState {
 	endpoint?: DesktopProviderEndpoint;
 	catalogRefreshed?: boolean;
 	error?: string;
+	/** The Host cannot read or save endpoints yet: the form stays visible but cannot be sent. */
+	unavailable?: boolean;
 }
 
 /** Import from other tools. Discovery runs only when the user asks for it. */
@@ -76,12 +80,14 @@ export interface ProviderImportState {
 	candidates: DesktopImportCandidate[];
 	results?: DesktopImportResult["results"];
 	error?: string;
+	unavailable?: boolean;
 }
 
 export interface ProviderPresetsState {
 	status: "loading" | "ready" | "error";
 	presets: DesktopProviderPreset[];
 	error?: string;
+	unavailable?: boolean;
 }
 
 /** The last preset or custom provider this dialog added. */

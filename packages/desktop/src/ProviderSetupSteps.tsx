@@ -76,7 +76,7 @@ export function ImportStep({
 				<div className="provider-actions">
 					<Button
 						className="primary"
-						disabled={locked || busy}
+						disabled={locked || busy || !!state.unavailable}
 						onClick={() => {
 							setChosen(null);
 							onDiscover();
@@ -463,7 +463,7 @@ export function CustomStep({
 					</p>
 				)}
 				{presets?.error && <ErrorBanner>{presets.error}</ErrorBanner>}
-				{presets?.status === "error" && (
+				{presets?.status === "error" && !presets.unavailable && (
 					<div className="provider-actions">
 						<Button disabled={locked} onClick={onRetryPresets}>
 							{t("providers.accountsRetry")}

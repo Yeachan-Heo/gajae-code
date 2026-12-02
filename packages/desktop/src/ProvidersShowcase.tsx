@@ -402,6 +402,7 @@ function fixtureStates(): FixtureState[] {
 				status: "error",
 				accounts: [],
 				error: providerErrorText("unavailable", ""),
+				unavailable: true,
 			},
 		},
 		{ label: "providers.showcaseStateDevice", group: "detail", selected: "design-device" },
@@ -515,7 +516,12 @@ function fixtureStates(): FixtureState[] {
 			label: "providers.showcaseStateImportUnavailable",
 			group: "setup",
 			tool: "import",
-			importState: { status: "error", candidates: [], error: providerErrorText("unavailable", "") },
+			importState: {
+				status: "error",
+				candidates: [],
+				error: providerErrorText("unavailable", ""),
+				unavailable: true,
+			},
 		},
 		{
 			label: "providers.showcaseStateCustom",
@@ -540,7 +546,7 @@ function fixtureStates(): FixtureState[] {
 			label: "providers.showcaseStateCustomUnavailable",
 			group: "setup",
 			tool: "custom",
-			presets: { status: "error", presets: [], error: providerErrorText("unavailable", "") },
+			presets: { status: "error", presets: [], error: providerErrorText("unavailable", ""), unavailable: true },
 		},
 	];
 }

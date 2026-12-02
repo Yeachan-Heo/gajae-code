@@ -625,7 +625,9 @@ function ProviderDetail(
 	const accounts = props.accounts?.provider === row.id ? props.accounts : null;
 	const endpoint = props.endpoint?.provider === row.id ? props.endpoint : null;
 	const { methods } = row;
-	const signIn = methods.signIn;
+	// A local server's key-page sign-in only asks for the optional key the key field already takes,
+	// so it is not offered as a second way in.
+	const signIn = methods.keyless && methods.signIn?.kind === "key-page" ? undefined : methods.signIn;
 	const back = () => props.onSelect(null);
 	const chooseModel = row.models > 0 ? props.onChooseModel : undefined;
 	return (
@@ -727,6 +729,7 @@ function ProviderDetail(
 					{methods.apiKey && (
 						<KeyMethod
 							row={row}
+							alternative={!!signIn}
 							keyState={ownKey}
 							locked={locked || !!otherFlow}
 							disconnected={props.disconnected}

@@ -53,6 +53,11 @@ function failureText(failure: unknown, name: string, fallback: string): string {
 		: failureMessage(failure, fallback);
 }
 
+/** The Host refused because it cannot do this at all yet; retrying would only repeat the refusal. */
+function unavailable(failure: unknown): boolean {
+	return failure instanceof DesktopRequestError && failure.errorCode === "unavailable";
+}
+
 /**
  * The Host's single authorization flow as one mounted dialog sees it.
  *
@@ -223,6 +228,7 @@ function useProviderAuthorization(connected: boolean, models: readonly DesktopMo
 								...previous,
 								status: "error",
 								error: failureText(failure, nameOf(accountsFor), t("providers.requestFailed")),
+								unavailable: unavailable(failure),
 							}
 						: previous,
 				);
@@ -257,6 +263,7 @@ function useProviderAuthorization(connected: boolean, models: readonly DesktopMo
 									provider: endpointFor,
 									status: "error",
 									error: failureText(failure, nameOf(endpointFor), t("providers.requestFailed")),
+									unavailable: unavailable(failure),
 								}
 							: previous,
 					);
@@ -360,6 +367,7 @@ function useProviderAuthorization(connected: boolean, models: readonly DesktopMo
 					...previous,
 					status: previous.endpoint ? "ready" : "error",
 					error: failureText(outcome.failure, nameOf(provider), t("providers.requestFailed")),
+					unavailable: unavailable(outcome.failure),
 				};
 			return {
 				provider,
@@ -380,6 +388,7 @@ function useProviderAuthorization(connected: boolean, models: readonly DesktopMo
 				status: "error",
 				candidates: [],
 				error: failureText(outcome.failure, "", t("providers.requestFailed")),
+				unavailable: unavailable(outcome.failure),
 			});
 		else setImportState({ status: "found", candidates: Array.isArray(outcome.value) ? outcome.value : [] });
 	}
@@ -413,6 +422,7 @@ function useProviderAuthorization(connected: boolean, models: readonly DesktopMo
 						status: "error",
 						presets: [],
 						error: failureText(failure, "", t("providers.requestFailed")),
+						unavailable: unavailable(failure),
 					});
 			},
 		);

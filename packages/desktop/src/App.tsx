@@ -3386,7 +3386,7 @@ export default function App() {
 					// The picker lives in the open conversation's composer; with none open there is no
 					// model to choose, so the action is not offered.
 					onChooseModel={
-						session && !session.connection
+						session && (!session.connection || session.connection.state === "connected")
 							? () => {
 									setProvidersOpen(false);
 									setModelPickerRequest(value => value + 1);
