@@ -1,13 +1,28 @@
 import {
+	type AuthorizationAccount,
+	type AuthorizationAccountRemoved,
 	type AuthorizationFlowState,
+	type AuthorizationImportApplied,
+	type AuthorizationImportCandidate,
 	AuthorizationKeyRejectedError,
 	type AuthorizationProviderStatus,
+	type ProviderEndpointState,
+	type ProviderPresetSummary,
+	ProviderSetupError,
+	type ProviderSetupSaved,
 } from "@gajae-code/coding-agent/sdk";
 import type {
+	DesktopAccountRemoveResult,
+	DesktopAuthAccount,
 	DesktopAuthErrorCode,
 	DesktopAuthProvider,
 	DesktopAuthState,
+	DesktopImportCandidate,
+	DesktopImportResult,
 	DesktopProviderAuthMethods,
+	DesktopProviderEndpoint,
+	DesktopProviderPreset,
+	DesktopProviderSetupResult,
 } from "./protocol";
 
 /** A provider request refused for a reason the renderer words itself, from the code. */
@@ -21,16 +36,120 @@ export class ProviderRequestFailure extends Error {
 	}
 }
 
-/** Provider setup the public SDK cannot do yet: visibly refused, never a silent no-op. */
-export function providerSetupUnavailable(): ProviderRequestFailure {
-	return new ProviderRequestFailure("unavailable", "This kind of provider setup isn't available in the app yet.");
-}
-
 /** The SDK's key-check refusal as a coded failure; any other error passes through unchanged. */
 export function providerKeyFailure(error: unknown): unknown {
 	return error instanceof AuthorizationKeyRejectedError
 		? new ProviderRequestFailure(error.code, error.message)
 		: error;
+}
+
+/**
+ * An SDK provider failure as the renderer may see it. Every SDK text here is a fixed literal.
+ * A refusal with its own fix keeps a code the renderer words (`busy` included, from the
+ * authorization slot); `invalid_input` keeps only its sentence, which names the field to fix; a
+ * setup service that is gone or not usable for this registry reads as a plain failure, never as
+ * "not in this build".
+ */
+export function providerSetupFailure(error: unknown): unknown {
+	if (error instanceof AuthorizationKeyRejectedError) return providerKeyFailure(error);
+	if (error instanceof ProviderSetupError) {
+		switch (error.code) {
+			case "already_exists":
+			case "discovery_failed":
+			case "signed_in_accounts":
+			case "busy":
+				return new ProviderRequestFailure(error.code, error.message);
+			case "invalid_input":
+				return new Error(error.message);
+			default:
+				return new ProviderRequestFailure("unknown", error.message);
+		}
+	}
+	if (error instanceof Error && (error as Error & { code?: unknown }).code === "busy")
+		return new ProviderRequestFailure("busy", error.message);
+	return error;
+}
+
+export function isProviderStatusList(value: unknown): value is AuthorizationProviderStatus[] {
+	return Array.isArray(value) && value.every(item => !!item && typeof item === "object" && "canEnroll" in item);
+}
+
+export function projectAccounts(value: unknown): DesktopAuthAccount[] {
+	if (!Array.isArray(value)) throw new Error("Invalid account list response");
+	return (value as AuthorizationAccount[]).map(account => ({
+		id: account.id,
+		kind: account.kind,
+		label: account.label,
+		active: account.active,
+	}));
+}
+
+export function projectAccountRemoved(
+	value: AuthorizationAccountRemoved,
+	catalogRefreshed: boolean,
+): DesktopAccountRemoveResult {
+	return {
+		provider: value.provider,
+		accountId: value.accountId,
+		outcome: value.mode === "deleted" ? "removed" : value.mode,
+		catalogRefreshed: value.catalogRefreshed && catalogRefreshed,
+	};
+}
+
+export function projectImportCandidates(value: unknown): DesktopImportCandidate[] {
+	if (!Array.isArray(value)) throw new Error("Invalid import discovery response");
+	return (value as AuthorizationImportCandidate[]).map(candidate => ({
+		id: candidate.id,
+		provider: candidate.provider,
+		origin: candidate.origin,
+		label: candidate.label,
+		kind: candidate.kind,
+		...(candidate.expired ? { expired: true as const } : {}),
+	}));
+}
+
+export function projectImportApplied(
+	value: AuthorizationImportApplied,
+	catalogRefreshed: boolean,
+): DesktopImportResult {
+	return {
+		results: value.results.map(result => ({ id: result.id, provider: result.provider, outcome: result.outcome })),
+		catalogRefreshed: value.catalogRefreshed && catalogRefreshed,
+	};
+}
+
+export function projectPresets(value: unknown): DesktopProviderPreset[] {
+	if (!Array.isArray(value)) throw new Error("Invalid preset list response");
+	return (value as ProviderPresetSummary[]).map(preset => ({
+		id: preset.id,
+		name: preset.name,
+		description: preset.description,
+		compatibility: preset.compatibility,
+		baseUrl: preset.baseUrl,
+		requiresBaseUrl: preset.requiresBaseUrl,
+		needsKey: preset.needsKey,
+		provider: preset.provider,
+		configured: preset.configured,
+	}));
+}
+
+export function projectEndpoint(value: ProviderEndpointState): DesktopProviderEndpoint {
+	return {
+		provider: value.provider,
+		fields: value.fields.map(field => ({ ...field })),
+		values: { ...value.values },
+		source: { ...value.source },
+		...(value.keyless !== undefined ? { keyless: value.keyless } : {}),
+	};
+}
+
+export function projectSetupSaved(value: ProviderSetupSaved, catalogRefreshed: boolean): DesktopProviderSetupResult {
+	return {
+		provider: value.provider,
+		catalogRefreshed: value.catalogRefreshed && catalogRefreshed,
+		...(value.credential ? { credential: value.credential } : {}),
+		...(value.shadowedBy ? { shadowedBy: value.shadowedBy } : {}),
+	};
 }
 
 /** Whether the app lists the provider: it offers at least one method and is not headless-only. */

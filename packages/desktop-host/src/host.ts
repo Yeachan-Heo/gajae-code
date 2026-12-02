@@ -42,6 +42,7 @@ import {
 	type JobObservationSnapshot,
 	listEmbeddedProjectSessions,
 	operatorErrorMessage,
+	ProviderSetupControls,
 	probeSessionOwners,
 	type QueuedInputSubmission,
 	readEmbeddedTranscriptHistory,
@@ -112,15 +113,6 @@ import {
 } from "./preferences-controls";
 import type { DesktopPreferenceOutcome, DesktopPreferenceResult } from "./preferences-protocol";
 import { PromptRevisions } from "./prompt-revisions";
-import {
-	listsProvider,
-	ProviderRequestFailure,
-	projectAuthFlowExtras,
-	projectAuthPrompt,
-	projectAuthProvider,
-	providerKeyFailure,
-	providerSetupUnavailable,
-} from "./provider-auth";
 import type {
 	DesktopActivityUpdate,
 	DesktopAuthProvider,
@@ -146,6 +138,23 @@ import type {
 	DesktopSnapshot,
 } from "./protocol";
 import { MAX_FRAME_BYTES, PROTOCOL_VERSION } from "./protocol";
+import {
+	isProviderStatusList,
+	listsProvider,
+	ProviderRequestFailure,
+	projectAccountRemoved,
+	projectAccounts,
+	projectAuthFlowExtras,
+	projectAuthPrompt,
+	projectAuthProvider,
+	projectEndpoint,
+	projectImportApplied,
+	projectImportCandidates,
+	projectPresets,
+	projectSetupSaved,
+	providerKeyFailure,
+	providerSetupFailure,
+} from "./provider-auth";
 import { readDesktopPullRequest, readDesktopSessionInfo } from "./session-info";
 import { projectGoal, projectTodos } from "./session-state";
 import { createDesktopStreamRedactor } from "./stream-redactor";
@@ -245,18 +254,8 @@ export const CAPABILITIES: DesktopCapability[] = [
 		label: "App-owned account authorization",
 		available: true,
 	},
-	{
-		id: "provider-removal",
-		label: "Disconnect a provider",
-		available: false,
-		reason: "The public SDK has no credential-removal operation yet.",
-	},
-	{
-		id: "custom-provider-endpoints",
-		label: "Custom OpenAI-compatible endpoints",
-		available: false,
-		reason: "The public SDK cannot register custom endpoints yet; add them to models.yml from the terminal app.",
-	},
+	{ id: "provider-removal", label: "Remove a provider account", available: true },
+	{ id: "custom-provider-endpoints", label: "Custom providers, presets and endpoints", available: true },
 ];
 
 function record(value: unknown): Record<string, unknown> | undefined {
@@ -887,6 +886,7 @@ export class DesktopHost {
 	#auth?: AuthStorage;
 	#control?: EmbeddedAgentSessionResult;
 	#authorization?: AuthorizationControls;
+	#providerSetup?: ProviderSetupControls;
 	#authState: DesktopAuthState | null = null;
 	#authPoll?: Timer;
 	#authEpoch = 0;
@@ -1099,6 +1099,7 @@ export class DesktopHost {
 		this.#registry = this.#control.session.modelRegistry;
 		this.#auth = this.#registry.authStorage;
 		this.#authorization = new AuthorizationControls(this.#control.session);
+		this.#providerSetup = new ProviderSetupControls(this.#control.session);
 		this.#rememberCredentials();
 		// The terminal refreshes the model catalog before applying the default preset;
 		// without it a configured profile such as cdx-lhigh cannot resolve models that
@@ -1159,8 +1160,91 @@ export class DesktopHost {
 	}
 	async #authorizationProviders(): Promise<AuthorizationProviderStatus[]> {
 		const result = await this.#authorization!.execute("auth.providers.status", {});
-		if (!Array.isArray(result)) throw new Error("Invalid authorization provider response");
+		if (!isProviderStatusList(result)) throw new Error("Invalid authorization provider response");
 		return result;
+	}
+	/**
+	 * Accounts, import and provider setup through the SDK's secure-local controls. A change to
+	 * credentials or models.yml refreshes every live catalog and publishes a snapshot, as a saved
+	 * key does, so model counts and Choose a model follow. Changes wait for an active sign-in: the
+	 * setup service does not share the authorization slot. Keys sent here join the redaction set
+	 * before anything can echo them.
+	 */
+	async #providerSetupRequest(
+		method:
+			| "auth.accounts.list"
+			| "auth.accounts.remove"
+			| "auth.import.discover"
+			| "auth.import.apply"
+			| "provider.presets.list"
+			| "provider.preset.add"
+			| "provider.custom.add"
+			| "provider.endpoint.get"
+			| "provider.endpoint.set",
+		params: Record<string, unknown>,
+	): Promise<unknown> {
+		if (typeof params.apiKey === "string") this.#secrets.add(params.apiKey);
+		const authorization = this.#authorization!;
+		const setup = this.#providerSetup!;
+		const changes =
+			method === "auth.accounts.remove" ||
+			method === "auth.import.apply" ||
+			method === "provider.preset.add" ||
+			method === "provider.custom.add" ||
+			method === "provider.endpoint.set";
+		if (changes && (this.#authState?.status === "authorizing" || this.#authState?.status === "waiting"))
+			throw new ProviderRequestFailure("busy", "Wait for account authorization to finish before changing providers");
+		const refreshed = async (): Promise<boolean> => {
+			this.#rememberCredentials();
+			const ok = await this.#refreshModelCatalogs([
+				this.#control!,
+				...[...this.#live.values()].map(live => live.factory),
+			]);
+			this.#publishSnapshot();
+			return ok;
+		};
+		try {
+			switch (method) {
+				case "auth.accounts.list":
+					return projectAccounts(
+						await authorization.execute(method, { provider: requiredString(params, "provider", 100) }),
+					);
+				case "auth.accounts.remove": {
+					const result = await authorization.execute(method, {
+						provider: requiredString(params, "provider", 100),
+						accountId: requiredString(params, "accountId", 256),
+					});
+					if (Array.isArray(result) || !("mode" in result)) throw new Error("Invalid account removal response");
+					return projectAccountRemoved(result, await refreshed());
+				}
+				case "auth.import.discover":
+					return projectImportCandidates(await authorization.execute(method, {}));
+				case "auth.import.apply": {
+					const ids = params.ids;
+					if (!Array.isArray(ids) || !ids.length || ids.length > 16 || ids.some(id => typeof id !== "string"))
+						throw new Error("Invalid import selection");
+					const result = await authorization.execute(method, { ids: [...ids] });
+					if (Array.isArray(result) || !("results" in result)) throw new Error("Invalid import response");
+					return projectImportApplied(result, await refreshed());
+				}
+				case "provider.presets.list":
+					return projectPresets(await setup.execute(method, {}));
+				case "provider.endpoint.get": {
+					const result = await setup.execute(method, { provider: requiredString(params, "provider", 100) });
+					if (Array.isArray(result) || !("values" in result)) throw new Error("Invalid endpoint response");
+					return projectEndpoint(result);
+				}
+				case "provider.preset.add":
+				case "provider.custom.add":
+				case "provider.endpoint.set": {
+					const result = await setup.execute(method, { ...params });
+					if (Array.isArray(result) || !("saved" in result)) throw new Error("Invalid provider setup response");
+					return projectSetupSaved(result, await refreshed());
+				}
+			}
+		} catch (error) {
+			throw providerSetupFailure(error);
+		}
 	}
 	#publishAuthorization(state: AuthorizationFlowState): DesktopAuthState {
 		this.#rememberCredentials();
@@ -4108,12 +4192,8 @@ export class DesktopHost {
 			method === "provider.custom.add" ||
 			method === "provider.endpoint.get" ||
 			method === "provider.endpoint.set"
-		) {
-			// Phase-1 contract: the SDK operations behind these land separately. Until then each is
-			// refused with a code the renderer words as "not available yet".
-			if (params.apiKey !== undefined && typeof params.apiKey === "string") this.#secrets.add(params.apiKey);
-			throw providerSetupUnavailable();
-		}
+		)
+			return this.#providerSetupRequest(method, params);
 		if (method === "auth.keyProviders") {
 			// Enrollment metadata is not a model selection catalog. Unauthenticated
 			// providers belong here, never in snapshot.models or models.list.
@@ -5855,9 +5935,10 @@ export class DesktopHost {
 		if (this.#lateEndpointsTimer) clearTimeout(this.#lateEndpointsTimer);
 		this.#lateEndpointsTimer = undefined;
 		this.#lateEndpoints.clear();
-		const authorizationClose = this.#authorization?.close();
+		// Provider setup settles its in-flight write with the authorization controls.
+		const authorizationClose = Promise.all([this.#authorization?.close(), this.#providerSetup?.close()]);
 		// Attach a handler immediately while unrelated session cleanup drains.
-		void authorizationClose?.catch(() => {});
+		void authorizationClose.catch(() => {});
 		await attempt(() => this.#cancelQuestions());
 		// A background workspace refresh saves the catalog; let it finish before teardown.
 		await this.#workspaceRefresh?.catch(() => {});

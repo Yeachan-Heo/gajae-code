@@ -9,10 +9,17 @@ import * as sdk from "@gajae-code/coding-agent/sdk";
 import { getAgentDir, hookFetch, setAgentDir } from "@gajae-code/utils";
 import { DesktopHost } from "../src/host";
 import type {
+	DesktopAccountRemoveResult,
+	DesktopAuthAccount,
 	DesktopAuthProvider,
 	DesktopAuthState,
 	DesktopCredentialSaveResult,
 	DesktopFrame,
+	DesktopImportCandidate,
+	DesktopImportResult,
+	DesktopProviderEndpoint,
+	DesktopProviderPreset,
+	DesktopProviderSetupResult,
 	DesktopRequest,
 	DesktopSnapshot,
 } from "../src/protocol";
@@ -70,7 +77,12 @@ describe("desktop authorization through the public SDK", () => {
 			owners.push(result);
 			// Keep real SDK/session/auth ownership; only model-catalog networking is outside this fixture.
 			const refresh = vi.spyOn(result.session.modelRegistry, "refresh").mockResolvedValue(undefined);
-			restores.push(() => refresh.mockRestore());
+			// The SDK refreshes only the provider a flow or key changed.
+			const refreshProvider = vi.spyOn(result.session.modelRegistry, "refreshProvider").mockResolvedValue(undefined);
+			restores.push(
+				() => refresh.mockRestore(),
+				() => refreshProvider.mockRestore(),
+			);
 			return result;
 		});
 		const execute = vi.spyOn(sdk.AuthorizationControls.prototype, "execute").mockImplementation(function (
@@ -302,22 +314,130 @@ describe("desktop authorization through the public SDK", () => {
 		expect(failed.progress).toBeUndefined();
 	});
 
-	test("refuses provider setup the SDK cannot do yet with a code, and never echoes a key it was sent", async () => {
+	/** The response frame for one raw request, for failures `call` would only throw. */
+	async function respondTo(
+		h: { host: DesktopHost; frames: DesktopFrame[] },
+		method: DesktopRequest["method"],
+		params: Record<string, unknown> = {},
+	) {
+		const id = `raw-${crypto.randomUUID()}`;
+		await h.host.handle({ id, method, params });
+		const response = h.frames.find(frame => frame.type === "response" && frame.id === id);
+		if (response?.type !== "response") throw new Error("Missing desktop response");
+		return response;
+	}
+
+	test("lists a provider's stored accounts by label and removes one through the SDK", async () => {
 		const h = await launch();
-		const key = "sk-private-preset-key-0123456789";
-		for (const [method, params] of [
-			["auth.accounts.list", { provider: "minimax-code" }],
-			["auth.import.discover", {}],
-			["provider.presets.list", {}],
-			["provider.preset.add", { presetId: "design", apiKey: key }],
-			["provider.endpoint.get", { provider: "ollama" }],
-		] as const) {
-			const id = `refused-${method}`;
-			await h.host.handle({ id, method, params });
-			const response = h.frames.find(frame => frame.type === "response" && frame.id === id);
-			expect(response).toMatchObject({ ok: false, errorCode: "unavailable" });
-		}
+		const key = "sk-private-account-key-0123456789";
+		await h.call<DesktopCredentialSaveResult>("auth.setKey", { provider: "minimax-code", key });
+		const accounts = await h.call<DesktopAuthAccount[]>("auth.accounts.list", { provider: "minimax-code" });
+		expect(accounts).toHaveLength(1);
+		expect(accounts[0]).toMatchObject({ kind: "api_key", active: true });
+		expect(accounts[0]!.label).not.toContain(key);
+		const removed = await h.call<DesktopAccountRemoveResult>("auth.accounts.remove", {
+			provider: "minimax-code",
+			accountId: accounts[0]!.id,
+		});
+		expect(removed).toMatchObject({ provider: "minimax-code", accountId: accounts[0]!.id, outcome: "removed" });
+		expect(h.owner.session.modelRegistry.authStorage.get("minimax-code")).toBeUndefined();
+		expect(await h.call<DesktopAuthAccount[]>("auth.accounts.list", { provider: "minimax-code" })).toEqual([]);
+		// The removal reached the published snapshot, as a saved key does.
+		expect(h.frames.some(frame => frame.type === "snapshot")).toBe(true);
 		expect(JSON.stringify(h.frames)).not.toContain(key);
+	});
+
+	test("reads and saves a local server's address in the shared models.yml", async () => {
+		const h = await launch();
+		const before = await h.call<DesktopProviderEndpoint>("provider.endpoint.get", { provider: "ollama" });
+		expect(before.fields?.map(field => field.id)).toEqual(["baseUrl"]);
+		const saved = await h.call<DesktopProviderSetupResult>("provider.endpoint.set", {
+			provider: "ollama",
+			values: { baseUrl: "http://127.0.0.1:11500" },
+		});
+		expect(saved.provider).toBe("ollama");
+		expect(saved.shadowedBy).toBeUndefined();
+		const after = await h.call<DesktopProviderEndpoint>("provider.endpoint.get", { provider: "ollama" });
+		expect(after).toMatchObject({ values: { baseUrl: "http://127.0.0.1:11500" }, source: { baseUrl: "models.yml" } });
+		// An address on another machine over http is refused with the SDK's own sentence, no code.
+		const refused = await respondTo(h, "provider.endpoint.set", {
+			provider: "ollama",
+			values: { baseUrl: "http://192.0.2.10:11434" },
+		});
+		expect(refused).toMatchObject({ ok: false });
+		expect(refused.ok === false && refused.errorCode).toBeFalsy();
+	});
+
+	test("lists presets and adds a custom provider without echoing its key", async () => {
+		const h = await launch();
+		const presets = await h.call<DesktopProviderPreset[]>("provider.presets.list");
+		expect(presets.length).toBeGreaterThan(0);
+		expect(presets.every(preset => preset.id && preset.name && typeof preset.requiresBaseUrl === "boolean")).toBe(
+			true,
+		);
+		const key = "sk-private-custom-key-0123456789";
+		const added = await h.call<DesktopProviderSetupResult>("provider.custom.add", {
+			id: "design-gateway",
+			compatibility: "openai",
+			baseUrl: "https://gateway.example.invalid/v1",
+			apiKey: key,
+			models: ["design-model"],
+		});
+		expect(added).toMatchObject({ provider: "design-gateway", credential: "stored" });
+		const again = await respondTo(h, "provider.custom.add", {
+			id: "design-gateway",
+			compatibility: "openai",
+			baseUrl: "https://gateway.example.invalid/v1",
+			apiKey: key,
+			models: ["design-model"],
+		});
+		expect(again).toMatchObject({ ok: false, errorCode: "already_exists" });
+		expect(JSON.stringify(h.frames)).not.toContain(key);
+	});
+
+	test("provider changes wait for an active sign-in, and import passes the SDK's candidates and outcomes", async () => {
+		minimaxValidation();
+		const h = await launch();
+		await h.call<DesktopAuthState>("auth.login", { provider: "minimax-code" });
+		await observe(h.state, state => state.status === "waiting");
+		expect(
+			await respondTo(h, "provider.endpoint.set", { provider: "ollama", values: { baseUrl: "http://127.0.0.1:1" } }),
+		).toMatchObject({ ok: false, errorCode: "busy" });
+		const flow = await h.state();
+		await h.call("auth.cancel", { flowId: flow.id });
+		await observe(h.state, state => state.status === "cancelled");
+		// Discovery may read the machine's keychain, so the SDK's answer is stood in for here.
+		flowOverride = operation =>
+			operation === "auth.import.discover"
+				? [
+						{
+							id: "candidate-1",
+							provider: "anthropic",
+							origin: "claude-code-file",
+							label: "Claude (Anthropic) · person@example.invalid",
+							kind: "oauth",
+							expired: true,
+						},
+					]
+				: operation === "auth.import.apply"
+					? {
+							results: [{ id: "candidate-1", provider: "anthropic", outcome: "skipped-existing" }],
+							catalogRefreshed: true,
+						}
+					: undefined;
+		expect(await h.call<DesktopImportCandidate[]>("auth.import.discover")).toEqual([
+			{
+				id: "candidate-1",
+				provider: "anthropic",
+				origin: "claude-code-file",
+				label: "Claude (Anthropic) · person@example.invalid",
+				kind: "oauth",
+				expired: true,
+			},
+		]);
+		const applied = await h.call<DesktopImportResult>("auth.import.apply", { ids: ["candidate-1"] });
+		expect(applied.results).toEqual([{ id: "candidate-1", provider: "anthropic", outcome: "skipped-existing" }]);
+		expect((await respondTo(h, "auth.import.apply", { ids: [] })).ok).toBe(false);
 	});
 
 	test("routes exact flow/prompt identities to native login and waits for catalog settlement before completion", async () => {
@@ -326,7 +446,13 @@ describe("desktop authorization through the public SDK", () => {
 		const refresh = Promise.withResolvers<void>();
 		releases.push(() => refresh.resolve());
 		const refreshSpy = vi.spyOn(h.owner.session.modelRegistry, "refresh").mockImplementation(() => refresh.promise);
-		restores.push(() => refreshSpy.mockRestore());
+		const providerSpy = vi
+			.spyOn(h.owner.session.modelRegistry, "refreshProvider")
+			.mockImplementation(() => refresh.promise);
+		restores.push(
+			() => refreshSpy.mockRestore(),
+			() => providerSpy.mockRestore(),
+		);
 		const admitted = await h.call<DesktopAuthState>("auth.login", { provider: "minimax-code" });
 		const waiting = await observe(h.state, state => state.status === "waiting");
 		expect(waiting.id).toBe(admitted.id);
@@ -401,7 +527,13 @@ describe("desktop authorization through the public SDK", () => {
 		const refresh = vi
 			.spyOn(h.owner.session.modelRegistry, "refresh")
 			.mockRejectedValue(new Error(`private-owner ${key}`));
-		restores.push(() => refresh.mockRestore());
+		const refreshProvider = vi
+			.spyOn(h.owner.session.modelRegistry, "refreshProvider")
+			.mockRejectedValue(new Error(`private-owner ${key}`));
+		restores.push(
+			() => refresh.mockRestore(),
+			() => refreshProvider.mockRestore(),
+		);
 		const flow = await h.call<DesktopAuthState>("auth.login", { provider: "minimax-code" });
 		const waiting = await observe(h.state, state => state.status === "waiting");
 		await h.call("auth.answer", { flowId: flow.id, promptId: promptId(waiting), value: key });
