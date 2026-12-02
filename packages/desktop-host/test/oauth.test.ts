@@ -366,7 +366,7 @@ describe("desktop authorization through the public SDK", () => {
 	test("offers no removal for an account the local store cannot remove, and passes the broker refusal as its code", async () => {
 		const h = await launch();
 		const auth = h.owner.session.modelRegistry.authStorage;
-		auth.set("minimax-code", { type: "api_key", key: "sk-broker-held-account-0123456789" });
+		await auth.set("minimax-code", { type: "api_key", key: "sk-broker-held-account-0123456789" });
 		// A broker store lists the row but has no local removal target for it.
 		const targets = vi.spyOn(auth, "listCredentialRemovalTargets").mockReturnValue([]);
 		restores.push(() => targets.mockRestore());
@@ -398,7 +398,7 @@ describe("desktop authorization through the public SDK", () => {
 		delete process.env.VLLM_BASE_URL;
 		const h = await launch();
 		const auth = h.owner.session.modelRegistry.authStorage;
-		auth.set("litellm", { type: "api_key", key: "sk-litellm-stored-key-0123456789" });
+		await auth.set("litellm", { type: "api_key", key: "sk-litellm-stored-key-0123456789" });
 		const values = { baseUrl: "https://litellm.example.invalid/v1" };
 		// The stored key was bound to the default local address; another origin is refused, nothing written.
 		const refused = await respondTo(h, "provider.endpoint.set", { provider: "litellm", values });
