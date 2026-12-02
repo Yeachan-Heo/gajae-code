@@ -367,7 +367,7 @@ describe.if(ownershipPeersSupported)("the app and a terminal on one session", ()
 		expect(handOver.mock.calls[1]?.[2]).toMatchObject({ surface: "app" });
 	}, 60_000);
 
-	test("Continue here that fails to open keeps the held card and says why in words", async () => {
+	test("Continue here that fails to open says why in words, and lets the row go once its holder was closed", async () => {
 		const h = await fixture();
 		await h.restart();
 		const host = await holdInTerminal(h.sdkSessionId);
@@ -393,7 +393,27 @@ describe.if(ownershipPeersSupported)("the app and a terminal on one session", ()
 		await expect(h.call("session.continue", { sessionId: h.session.id })).rejects.toThrow(
 			"gjc could not check safely whether another process has this session open",
 		);
-		expect(h.snapshot().sessions[0]?.connection).toMatchObject({ state: "held", handover: true });
+		// The handover closed the holder, so the conversation is nobody's now: released, not held by
+		// a process that is gone, and Continue here can be tried again.
+		expect(h.snapshot().sessions[0]?.connection?.state).toBe("released");
+		await host.kill();
+	}, 60_000);
+
+	test("Continue here that fails before any handover keeps the held card", async () => {
+		const h = await fixture();
+		await h.restart();
+		const host = await holdInTerminal(h.sdkSessionId);
+		await h.call("session.select", { sessionId: h.session.id });
+		for (let attempt = 0; attempt < 100 && h.snapshot().sessions[0]?.connection?.state !== "held"; attempt++)
+			await Bun.sleep(20);
+		expect(h.snapshot().sessions[0]?.connection?.state).toBe("held");
+		vi.spyOn(sdk, "createEmbeddedAgentSession").mockRejectedValueOnce(
+			new sdk.SessionOwnershipError("owners_directory_unsafe"),
+		);
+		await expect(h.call("session.continue", { sessionId: h.session.id })).rejects.toThrow(
+			"gjc could not check safely whether another process has this session open",
+		);
+		expect(h.snapshot().sessions[0]?.connection).toMatchObject({ state: "held" });
 		await host.kill();
 	}, 60_000);
 

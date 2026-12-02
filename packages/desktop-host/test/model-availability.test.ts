@@ -414,10 +414,19 @@ describe("desktop canonical model availability", () => {
 		});
 		const roles = structuredClone(sdk.settings.getGlobal("modelRoles"));
 		const defaultSelection = vi.spyOn(sdk, "setDefaultModelSelection");
+		const thinking = vi.spyOn(sdk, "setThinkingLevelForControl");
 		await call("model.set", { sessionId: first.id, modelId: "desktop-runtime/registered-only", scope: "session" });
 		expect(sdk.model?.id).toBe("registered-only");
 		expect(defaultSelection).not.toHaveBeenCalled();
 		expect(sdk.settings.getGlobal("modelRoles")).toEqual(roles);
+		// A level chosen with it stays this conversation's too, as `thinking.set` keeps it.
+		await call("model.set", {
+			sessionId: first.id,
+			modelId: "desktop-runtime/registered-only",
+			scope: "session",
+			thinkingLevel: "off",
+		});
+		expect(thinking.mock.calls).toEqual([["off", false]]);
 		await expect(
 			call("model.set", { sessionId: first.id, modelId: "desktop-runtime/registered-only", scope: "project" }),
 		).rejects.toThrow("Invalid model scope");

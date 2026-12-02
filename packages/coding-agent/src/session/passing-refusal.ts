@@ -15,6 +15,8 @@ const MAX_CAUSE_DEPTH = 8;
 function reraised<T extends Error>(error: unknown, pick: (candidate: Error) => candidate is T): T | undefined {
 	let current: unknown = error;
 	for (let depth = 0; depth < MAX_CAUSE_DEPTH && current instanceof Error; depth++) {
+		// Several failures together (a refusal and a cleanup that also failed) are never just the refusal.
+		if (current instanceof AggregateError) return undefined;
 		if (pick(current)) return current;
 		const cause: unknown = current.cause;
 		if (!(cause instanceof Error) || !purelyReraises(current, cause)) return undefined;

@@ -145,6 +145,12 @@ test("findSessionOwnershipError finds a failed ownership check itself or purely 
 	).toBeUndefined();
 	expect(findSessionOwnershipError(new ManagedCommittedMutationError("append", failed))).toBeUndefined();
 	expect(findSessionOwnershipError(new Error("prompt failed", { cause: uncertain() }))).toBeUndefined();
+	// A failed cleanup beside it, even when the aggregate re-uses the refusal's message and cause.
+	expect(
+		findSessionOwnershipError(
+			new AggregateError([failed, new Error("cleanup failed")], failed.message, { cause: failed }),
+		),
+	).toBeUndefined();
 });
 
 /** A write whose outcome is uncertain: the store found the transcript changed after writing. */

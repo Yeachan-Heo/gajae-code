@@ -528,10 +528,19 @@ transcript, and never send that write again on your own. Two refusals stop nothi
 nothing, so the same session can simply try again: `isTranscriptBusy(error)` (another writer
 held the transcript lock past the wait; Linux only) and `findSessionOwnershipError(error)`,
 which returns the `SessionOwnershipError` (the owners directory failed a safety check; show its
-`operatorMessage`). Both read what the error wraps, its `cause` and an `AggregateError`'s
-`errors`, since a session can surface the refusal wrapped that way. Neither reports a refusal to
-retry when anything they read is a write whose outcome is uncertain (it may have landed), or
-when the error wraps more errors than they read (16), since one could hide past that.
+`operatorMessage`). Both find the refusal in the error itself or behind wrappers that only
+re-raise it (the same message or machine code), the rule operator text follows. A wrapper that
+reports a failure of its own (a rollback that failed), an `AggregateError` of several failures,
+or a write whose outcome is uncertain (it may have landed) is not a refusal to retry: the session
+may no longer match its transcript.
+
+For any session error shown to a person, `operatorErrorMessage(error, fallback)` gives the
+operator text in place of a machine code, after any failure of the wrapper's own. A claim that
+cannot lock (Windows, a filesystem without locks, a stalled lock) fails open and raises one
+notice per process. Without a sink it goes to stderr, so an embedding whose stderr nobody reads
+registers `setSessionOwnershipNoticeSink(message => …)` before its first session opens and shows
+the message itself. A session's own notices (a turn that runs without a claim, an automatic
+compaction that did not run) arrive as `notice` events on `subscribe`.
 
 **Remote control of an embedding's sessions.** An embedding publishes an SDK endpoint per
 session, as the terminal does, when it leaves `sdkHostModeSupported` on (the default). Remote

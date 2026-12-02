@@ -100,7 +100,7 @@ describe("desktop activity panel", () => {
 
 	test("separates disconnected, pending, error and unavailable from observed empty lists", () => {
 		const disconnected = render(null);
-		expect(disconnected).toContain("Activity information is not connected.");
+		expect(disconnected).toContain("Activity information has not been read yet.");
 		expect(disconnected).not.toContain("No entries to show.");
 		const pending = render(null, { pending: true });
 		expect(pending).toContain("Waiting for activity reads, operations or the connection…");

@@ -2041,10 +2041,11 @@ describe("desktop streaming lifecycle", () => {
 		expect(after?.status).toBe("done");
 	});
 
-	test("the session's own notices show in its conversation, warnings as errors", async () => {
+	test("the session's own warnings and errors show in its conversation; passing info does not", async () => {
 		const { snapshot, sdk } = await launch();
+		sdk.emitNotice("info", "reclaimed 1200 tokens");
 		sdk.emitNotice("warning", "the lock timed out, so this turn runs without a claim", "session-ownership");
-		sdk.emitNotice("info", "a background note");
+		sdk.emitNotice("error", "a background result was not delivered");
 		let messages = (await snapshot()).sessions[0]?.messages ?? [];
 		for (let i = 0; i < 200 && messages.length < 2; i++) {
 			await Bun.sleep(5);
@@ -2056,7 +2057,7 @@ describe("desktop streaming lifecycle", () => {
 				text: "the lock timed out, so this turn runs without a claim",
 				isError: true,
 			}),
-			expect.objectContaining({ role: "system", text: "a background note", isError: false }),
+			expect.objectContaining({ role: "system", text: "a background result was not delivered", isError: true }),
 		]);
 	});
 

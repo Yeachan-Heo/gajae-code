@@ -1045,7 +1045,7 @@ suite("mounted model and preset scope confirmation", () => {
 			const writes = await selectionWrites(page);
 			expect(writes).toHaveLength(1);
 			expect(writes[0]!.method).toBe("model.set");
-			expect(writes[0]!.params).toEqual({ sessionId: "a", sessionGeneration: 1, modelId: "fixture/model-two" });
+			expect(writes[0]!.params).toEqual({ sessionId: "a", sessionGeneration: 1, modelId: "fixture/model-two", scope: "session" });
 		} finally { await closeFixture(context, page); }
 	}, 30000);
 	for (const kind of ["model", "profile"] as const) {
@@ -1061,7 +1061,7 @@ suite("mounted model and preset scope confirmation", () => {
 					expect(writes).toHaveLength(1);
 					if (kind === "model" && scope === "session") {
 						expect(writes[0]!.method).toBe("model.set");
-						expect(writes[0]!.params).toEqual({ sessionId: "a", sessionGeneration: 1, modelId: "fixture/model-two" });
+						expect(writes[0]!.params).toEqual({ sessionId: "a", sessionGeneration: 1, modelId: "fixture/model-two", scope: "session" });
 					} else {
 						expect(writes[0]!.method).toBe("preferences.apply");
 						expect(writes[0]!.params).toEqual({
@@ -1187,7 +1187,7 @@ suite("mounted model and preset scope confirmation", () => {
 				expect(writes).toHaveLength(1);
 				expect(writes[0]!.params).toEqual(kind === "profile"
 					? { sessionId: "a", action: { type: "profile.select", name: "focused", scope: "session" } }
-					: { sessionId: "a", sessionGeneration: 1, modelId: "fixture/model-two" });
+					: { sessionId: "a", sessionGeneration: 1, modelId: "fixture/model-two", scope: "session" });
 			} finally { await closeFixture(context, page); }
 		}, 30000);
 	}
@@ -1270,7 +1270,7 @@ suite("mounted model selection deferral", () => {
 			await page.waitForFunction(() => window.fixture.requests().some(request => request.method === "model.set"));
 			const applied = (await page.evaluate(() => window.fixture.requests())).filter(request => request.method === "model.set");
 			expect(applied).toHaveLength(1);
-			expect(applied[0]!.params).toEqual({ sessionId: "a", sessionGeneration: 1, modelId: "fixture/model-two" });
+			expect(applied[0]!.params).toEqual({ sessionId: "a", sessionGeneration: 1, modelId: "fixture/model-two", scope: "session" });
 			await page.evaluate(({ id }) => window.fixture.response(id, true), { id: applied[0]!.id });
 			// The host reflects the applied model; the picker follows the host, not its own intent.
 			await page.evaluate(() =>
@@ -1357,7 +1357,7 @@ suite("mounted deferred selection intent", () => {
 			await page.waitForFunction(() => window.fixture.requests().some(request => request.method === "model.set"));
 			const applied = (await page.evaluate(() => window.fixture.requests())).filter(request => request.method === "model.set");
 			expect(applied).toHaveLength(1);
-			expect(applied[0]!.params).toEqual({ sessionId: "a", sessionGeneration: 1, modelId: "fixture/model-two", thinkingLevel: "high" });
+			expect(applied[0]!.params).toEqual({ sessionId: "a", sessionGeneration: 1, modelId: "fixture/model-two", scope: "session", thinkingLevel: "high" });
 			await page.evaluate(({ id }) => window.fixture.response(id, true), { id: applied[0]!.id });
 			await sessionFrame("done", []);
 			// The intent is cleared: the picker returns to the host's own model and sends nothing more.

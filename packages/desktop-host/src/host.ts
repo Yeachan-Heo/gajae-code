@@ -959,7 +959,8 @@ export class DesktopHost {
 	 */
 	#diagnostic(error: unknown): string {
 		const home = os.homedir();
-		const safe = this.#error(error);
+		// The machine message, which tells failures with the same operator text apart.
+		const safe = this.#redact(error instanceof Error ? error.message : "Operation failed").slice(0, 1000);
 		return home ? safe.replaceAll(home, "~") : safe;
 	}
 	initialize(): Promise<void> {
@@ -980,6 +981,7 @@ export class DesktopHost {
 		// The SDK would write it to this process's stderr, which a launched app shows nobody.
 		noticeSinkOwner = this;
 		setSessionOwnershipNoticeSink(message => {
+			logger.warn("Session ownership notice", { message });
 			if (!this.#closed) this.#ownershipNotices.push(message);
 		});
 		// Ask the broker about owner-routed close now that the agent directory is settled, so the
@@ -1530,10 +1532,13 @@ export class DesktopHost {
 	async #continue(metadata: SavedSession): Promise<DesktopSession> {
 		const refusal = this.#held.get(metadata.id);
 		let cover: SessionOwnerClaim | undefined;
+		/** The broker-launched holder was closed for this Continue here. */
+		let handedOver = false;
 		if (refusal && this.#handover.has(metadata.id)) {
 			const outcome = await handOverSession(refusal, this.agentDir, resolveSessionOwnership(APP_OWNER));
 			if (outcome.kind === "refused") throw new Error(outcome.message);
 			cover = outcome.claim;
+			handedOver = true;
 		}
 		const handover = this.#handover.has(metadata.id);
 		const released = this.#released.has(metadata.id) ? { holder: this.#released.get(metadata.id) } : undefined;
@@ -1547,11 +1552,19 @@ export class DesktopHost {
 		} catch (error) {
 			// Still (or again) held: an answer, shown by the row itself.
 			if (!(error instanceof HeldElsewhere)) {
-				// Any other failure opened nothing: the row keeps the state it had, so its held card
-				// (or its released state) stays and Continue here can be tried again.
-				if (refusal && !this.#held.has(metadata.id)) this.#held.set(metadata.id, refusal);
-				if (handover) this.#handover.add(metadata.id);
-				if (released && !this.#released.has(metadata.id)) this.#released.set(metadata.id, released.holder);
+				// Any other failure opened nothing. A row nothing re-marked meanwhile keeps the state it
+				// had: a holder the handover just closed lets the row go, as the held probe would; any
+				// other held card (or released state) stays, and Continue here can be tried again.
+				const untouched =
+					!this.#held.has(metadata.id) && !this.#handover.has(metadata.id) && !this.#released.has(metadata.id);
+				if (untouched && handedOver && refusal) {
+					this.#released.set(metadata.id, refusal.holder);
+				} else if (untouched) {
+					if (refusal) this.#held.set(metadata.id, refusal);
+					if (refusal && handover) this.#handover.add(metadata.id);
+					if (released) this.#released.set(metadata.id, released.holder);
+				}
+				this.#scheduleHeldProbe();
 				this.#emitRow(metadata);
 				throw error;
 			}
@@ -2017,9 +2030,10 @@ export class DesktopHost {
 			)
 				live.remoteActivityAt = Date.now();
 			if (event.type === "agent_end") this.#endedTurns.add(live.metadata.id);
-			// The session's own notices: a turn that runs without a claim, an automatic compaction that
-			// did not run, a background result that was not delivered.
-			if (event.type === "notice") this.#pushNotice(live, event.message, event.level !== "info");
+			// The session's own warnings and errors: a turn that runs without a claim, an automatic
+			// compaction that did not run, a background result that was not delivered. Its `info` notices
+			// are passing status (a terminal shows them as a status line), not part of the conversation.
+			if (event.type === "notice" && event.level !== "info") this.#pushNotice(live, event.message, true);
 			if (event.type === "message_update") live.streamingMessage = event.message;
 			if (event.type === "message_end" || event.type === "agent_end") live.streamingMessage = undefined;
 			if (event.type === "agent_end")
@@ -4973,7 +4987,8 @@ export class DesktopHost {
 						} finally {
 							controls.dispose();
 						}
-						if (level !== undefined) await live.sdk.setThinkingLevelForControl(level, true);
+						// A session-only choice keeps its level session-only too, as `thinking.set` does.
+						if (level !== undefined) await live.sdk.setThinkingLevelForControl(level, scope === "global");
 						return null;
 					}
 					case "thinking.set": {
