@@ -428,6 +428,8 @@ function controlErrors(id: string): string[] {
 		C21: ["invalid_request", "busy", "live_session"],
 		C36: ["revision_conflict", "secret_input_forbidden"],
 		C38: ["authentication_failed", "provider_required"],
+		// A key the provider check rejects, or a check that could not run, is reported by fixed code.
+		C68: ["invalid_request", "busy", "invalid_key", "network", "timeout", "provider_unavailable"],
 		C39: ["provider_required", "registration_failed"],
 		C40: ["provider_required", "registration_failed"],
 		C42: ["unknown_tool", "required_tool", "revision_conflict", "live_session"],
