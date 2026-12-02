@@ -98,6 +98,4 @@ describe("schema compatibility validation", () => {
 		expect(hasRule(compatibility, "google-type-array")).toBe(true);
 		expect(hasRule(compatibility, "google-forbidden-key")).toBe(true);
 	});
-
-
 });

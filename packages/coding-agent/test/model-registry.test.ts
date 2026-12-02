@@ -3661,13 +3661,6 @@ describe("ModelRegistry", () => {
 			expect(afterOfflineIds).toEqual(discoveredIds);
 		});
 
-
-
-
-
-
-
-
 		test("modelOverrides still apply after discoverable refresh", async () => {
 			writeRawModelsJson({
 				openai: {

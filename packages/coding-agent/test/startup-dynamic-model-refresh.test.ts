@@ -238,10 +238,7 @@ describe("startup dynamic model refresh", () => {
 		try {
 			expect(registry.getRefreshableProviders()).not.toContain("google");
 			const refreshSpy = vi.spyOn(registry, "refreshProvider").mockResolvedValue(undefined);
-			const refreshed = await refreshMissingQualifiedModelProviders(
-				"google/gemini-3.8-flash-tiered",
-				registry,
-			);
+			const refreshed = await refreshMissingQualifiedModelProviders("google/gemini-3.8-flash-tiered", registry);
 			expect(refreshed).toBe(false);
 			expect(refreshSpy).not.toHaveBeenCalled();
 		} finally {

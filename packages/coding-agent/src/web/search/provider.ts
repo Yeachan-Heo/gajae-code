@@ -326,9 +326,7 @@ function looksXaiFamilyModelId(ctx: ActiveSearchModelContext): boolean {
 	return looksXaiModelId(ctx.wireModelId) || looksXaiModelId(ctx.modelId);
 }
 
-const OFFICIAL_GEMINI_HOSTS = new Set([
-	"generativelanguage.googleapis.com",
-]);
+const OFFICIAL_GEMINI_HOSTS = new Set(["generativelanguage.googleapis.com"]);
 
 function normalizedHost(baseUrl: string): string | undefined {
 	try {

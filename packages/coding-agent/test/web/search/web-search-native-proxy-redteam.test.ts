@@ -131,9 +131,7 @@ describe("native-over-proxy provider-chain red-team", () => {
 		};
 
 		expect(activeContextNativeId(ctx)).toBeUndefined();
-		await expect(chainIds(ctx, keyAuth({ google: "sk-not-used" }))).resolves.toEqual([
-			"duckduckgo",
-		]);
+		await expect(chainIds(ctx, keyAuth({ google: "sk-not-used" }))).resolves.toEqual(["duckduckgo"]);
 	});
 });
 
@@ -253,7 +251,6 @@ describe("native-over-proxy provider red-team", () => {
 		expect(result.details.error).toContain("Gemini native search returned no grounding sources");
 	});
 
-
 	it("canonical Gemini provider uses the owner key and proxy endpoint over canonical OAuth", async () => {
 		let capturedUrl = "";
 		let capturedHeaders: Record<string, string> = {};
@@ -276,7 +273,7 @@ describe("native-over-proxy provider red-team", () => {
 		await new GeminiProvider().search({
 			query: "hello",
 			systemPrompt: "Use web search.",
-			authStorage: keyAuth({ "google": "oauth-canonical" }),
+			authStorage: keyAuth({ google: "oauth-canonical" }),
 			activeModelContext: {
 				provider: "google",
 				modelId: "gemini-local-name",
@@ -317,7 +314,7 @@ describe("native-over-proxy provider red-team", () => {
 		const result = await new GeminiProvider().search({
 			query: "hello",
 			systemPrompt: "Use web search.",
-			authStorage: keyAuth({ "google": "oauth-canonical" }),
+			authStorage: keyAuth({ google: "oauth-canonical" }),
 			activeModelContext: {
 				provider: "custom-proxy",
 				modelId: "gemini-local-name",

@@ -766,7 +766,6 @@ export const TIER_MAP_SKIP_LIST = {
 		rationale: "post-rebase catalog addition from dev; not yet curated",
 	},
 
-
 	"alibaba-token-plan/MiniMax-M2.5": { rationale: "post-rebase catalog addition from dev; not yet curated" },
 	"alibaba-token-plan/deepseek-v3.2": { rationale: "post-rebase catalog addition from dev; not yet curated" },
 	"alibaba-token-plan/deepseek-v4-flash": { rationale: "post-rebase catalog addition from dev; not yet curated" },

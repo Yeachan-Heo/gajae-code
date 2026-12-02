@@ -19,8 +19,6 @@ import { classifyProviderHttpError, withHardTimeout } from "./utils";
 
 const DEFAULT_MODEL = "gemini-2.5-flash";
 
-
-
 function isGenerativeLanguageWire(api: string): boolean {
 	return api === "google-generative-ai" || api === "google-generative-language" || api === "gemini-wire";
 }
@@ -29,9 +27,7 @@ function isGoogleWire(api: string): boolean {
 	return isGenerativeLanguageWire(api) || api === "google-vertex";
 }
 
-const OFFICIAL_GEMINI_HOSTS = new Set([
-	"generativelanguage.googleapis.com",
-]);
+const OFFICIAL_GEMINI_HOSTS = new Set(["generativelanguage.googleapis.com"]);
 const CANONICAL_GEMINI_PROVIDERS = new Set(["google", "gemini"]);
 
 function isOfficialGeminiBaseUrl(baseUrl: string | undefined): boolean {
@@ -67,8 +63,6 @@ interface GeminiToolParams {
 	url_context?: Record<string, unknown>;
 }
 
-
-
 export function buildGeminiRequestTools(params: GeminiToolParams): Array<Record<string, Record<string, unknown>>> {
 	const tools: Array<Record<string, Record<string, unknown>>> = [{ googleSearch: params.google_search ?? {} }];
 	if (params.code_execution !== undefined) {
@@ -79,8 +73,6 @@ export function buildGeminiRequestTools(params: GeminiToolParams): Array<Record<
 	}
 	return tools;
 }
-
-
 
 /** Gemini grounding metadata for web search results. */
 interface GeminiGroundingChunk {
@@ -105,8 +97,6 @@ interface GeminiGroundingMetadata {
 	groundingSupports?: GeminiGroundingSupport[];
 	webSearchQueries?: string[];
 }
-
-
 
 /**
  * Native Gemini web search over the public Generative Language REST API

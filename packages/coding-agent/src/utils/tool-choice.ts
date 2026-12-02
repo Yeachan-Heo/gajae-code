@@ -30,10 +30,7 @@ export function buildNamedToolChoiceResult(toolName: string, model?: Model<Api>)
 	) {
 		namedChoice = { type: "function", name: toolName };
 		namedShape = true;
-	} else if (
-		model.api === "google-generative-ai" ||
-		model.api === "google-vertex"
-	) {
+	} else if (model.api === "google-generative-ai" || model.api === "google-vertex") {
 		namedChoice = "required";
 	}
 

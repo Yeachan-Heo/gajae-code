@@ -1117,8 +1117,6 @@ describe("imageGenTool", () => {
 	});
 });
 
-
-
 describe("imageGenTool OpenRouter remote images", () => {
 	it("downloads a public image through a connection pinned to the approved DNS answer", async () => {
 		mockOpenRouterResponse("https://images.example/cat.png");

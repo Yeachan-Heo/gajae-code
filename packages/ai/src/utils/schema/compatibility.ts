@@ -1,8 +1,4 @@
-import {
-	COMBINATOR_KEYS,
-	NON_STRUCTURAL_SCHEMA_KEYS,
-	UNSUPPORTED_SCHEMA_FIELDS,
-} from "./fields";
+import { COMBINATOR_KEYS, NON_STRUCTURAL_SCHEMA_KEYS, UNSUPPORTED_SCHEMA_FIELDS } from "./fields";
 import { isJsonObject, type JsonObject } from "./types";
 
 /**
