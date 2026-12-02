@@ -78,6 +78,24 @@ const NATIVE_BUDGET_MS = 2_000;
 const PROBE_CONCURRENCY = 16;
 /** A free sidecar whose transcript is gone is pruned only once no claim has touched it for this long. */
 const PRUNE_MIN_AGE_MS = 7 * 24 * 60 * 60 * 1000;
+/**
+ * How long a sidecar stays marked for removal before a sweep removes it (see `pruneFileLock`): an
+ * acquirer from before the mark that opened the sidecar just before it was marked would have to stall
+ * this long between its open and its lock to lock a removed file.
+ */
+const PRUNE_MARK_GRACE_MS = 24 * 60 * 60 * 1000;
+/**
+ * The `in_use` codes of a prune that cannot trust what it sees, so it neither marks nor removes: it
+ * cannot see every process (a Linux container), the sidecars are not on a trusted local filesystem
+ * (a network home, or one it does not know), or this host runs a file server, whose remote openers
+ * it cannot see.
+ */
+const PRUNE_BLIND = new Set<string>(["nested_pid_namespace", "non_local_filesystem", "file_server_running"]);
+/** Sidecars one sweep prunes together. */
+const PRUNE_BATCH = 16;
+/** A claiming process first prunes this long after its first claim, then daily (design §2.8). */
+const PRUNE_START_DELAY_MS = 60_000;
+const PRUNE_INTERVAL_MS = 24 * 60 * 60 * 1000;
 /** Sidecars one sweep looks at, from a random place in the listing, so each is reached in time. */
 const PRUNE_SWEEP_LIMIT = 64;
 const PRUNE_FAILURES = new Set<string>([
@@ -120,7 +138,13 @@ export interface SessionOwnerLockBackend {
 	tryAcquire(sidecar: string, timeoutMs: number, record?: string): Promise<FileLockAcquireResult>;
 	probe(sidecar: string, timeoutMs: number): Promise<FileLockProbeResult>;
 	/** Absent in a test backend: nothing is pruned. */
-	prune?(sidecar: string, minAgeMs: number, record: string, timeoutMs: number): Promise<FileLockPruneResult>;
+	prune?(
+		sidecar: string,
+		minAgeMs: number,
+		record: string,
+		timeoutMs: number,
+		markGraceMs: number,
+	): Promise<FileLockPruneResult>;
 }
 
 /**
@@ -131,12 +155,18 @@ export const SessionOwnershipTestHooks: SessionOwnershipTestHookSlot & {
 	lockBackend?: SessionOwnerLockBackend;
 	/** Runs after a record's temp file is written and before it is renamed into place. */
 	beforeRecordPublish?: () => void;
+	/**
+	 * When a claiming process first prunes. Under `homeOverride` (tests) a claim schedules no
+	 * pruning unless this is set.
+	 */
+	pruneDelayMs?: number;
 } = sessionOwnershipTestHookSlot();
 
 const nativeBackend: SessionOwnerLockBackend = {
 	tryAcquire: (sidecar, timeoutMs, record) => tryAcquireFileLock(sidecar, timeoutMs, record),
 	probe: (sidecar, timeoutMs) => probeFileLock(sidecar, timeoutMs),
-	prune: (sidecar, minAgeMs, record, timeoutMs) => pruneFileLock(sidecar, minAgeMs, record, timeoutMs),
+	prune: (sidecar, minAgeMs, record, timeoutMs, markGraceMs) =>
+		pruneFileLock(sidecar, minAgeMs, record, timeoutMs, markGraceMs),
 };
 
 function backend(): SessionOwnerLockBackend {
@@ -385,6 +415,13 @@ interface SessionOwnerRegistry {
 	failOpenNotice?: { readonly message: string; readonly terminal: boolean; delivered: boolean; exitArmed?: boolean };
 	/** Where the TUI shows the notice ({@link setSessionOwnershipNoticeSink}). */
 	noticeSink?: (message: string) => void;
+	/** The next sidecar prune ({@link schedulePrune}), once a claim scheduled it. */
+	prune?: NodeJS.Timeout;
+	/**
+	 * Set once a prune reported it cannot trust what it sees ({@link PRUNE_BLIND}: a container, or a
+	 * network or unknown filesystem): this process never prunes again, not even a mark.
+	 */
+	pruneBlind?: boolean;
 }
 
 /** Versioned, so two copies of this module in one realm share one registry (design §2.5). */
@@ -411,6 +448,9 @@ export function resetSessionOwnershipForTests(): void {
 	current.exitReason = undefined;
 	current.failOpenNotice = undefined;
 	current.noticeSink = undefined;
+	clearTimeout(current.prune);
+	current.prune = undefined;
+	current.pruneBlind = undefined;
 	current.counters?.clear();
 	current.persisted?.counts.clear();
 	const leaked = [...current.entries.values()];
@@ -835,6 +875,7 @@ export async function claimSessionOwner(
 				}
 				current.entries.set(sidecar, entry);
 				countSessionOwnershipEvent("claim_taken");
+				schedulePrune();
 				return { status: "claimed", claim: new Claim(sidecar, entry, false, admission) };
 			}
 			case FileLockAcquireStatus.Held:
@@ -981,18 +1022,24 @@ function writeSidecarTranscript(sidecar: string, transcript: string): void {
  * claim came within `minAgeMs`, before locking and again under the lock. This process's own claims
  * are skipped, and a claim of a sidecar being pruned here waits for it. Returns how many went.
  *
- * Nothing calls it yet. Unlinking a sidecar is safe only against acquirers that check, after
- * locking, that the path still names the file they locked; gjc versions from before this change
- * (releases, nightly and dev builds) do not, and a process of theirs that opened the sidecar just
- * before the unlink would keep a lock no later claimer meets. It can be called once no such version
- * can still run.
+ * Removal takes two sweeps. The first marks a qualifying sidecar on disk; a later one removes it once
+ * the mark is `markGraceMs` old (a day), unless a claim cleared it in between; a sweep that finds a
+ * marked sidecar no longer qualifying (its transcript is back) clears the mark. A gjc from before the
+ * mark (up to 0.22.3, and dev builds before this change) refuses a marked sidecar before it locks, so
+ * none of them can lock it once marked, whatever happens to this process. One that opened it before
+ * the mark still holds that descriptor, so the removal also waits while any other process of this
+ * user holds the sidecar open (`in_use`). `marked`, `recent` and `in_use` answers are progress, not
+ * failures, except an `in_use` code in {@link PRUNE_BLIND}: a prune that cannot see every process (a
+ * Linux container), whose sidecars are not on a trusted local filesystem (a network home), or on a
+ * host that runs a file server neither marks nor removes, and this process stops pruning for good.
+ * A claiming process runs this on its own ({@link schedulePrune}).
  */
 export async function pruneSessionOwnerSidecars(
-	options: { readonly minAgeMs?: number; readonly limit?: number } = {},
+	options: { readonly minAgeMs?: number; readonly limit?: number; readonly markGraceMs?: number } = {},
 ): Promise<number> {
 	const current = registry();
 	const prune = backend().prune;
-	if (!prune || current.unavailable !== undefined) return 0;
+	if (!prune || current.unavailable !== undefined || current.pruneBlind) return 0;
 	let owners: string | undefined;
 	let keys: string[];
 	try {
@@ -1009,29 +1056,72 @@ export async function pruneSessionOwnerSidecars(
 	}
 	const count = Math.min(options.limit ?? PRUNE_SWEEP_LIMIT, keys.length);
 	const start = Math.floor(Math.random() * keys.length);
-	let removed = 0;
-	for (let index = 0; index < count; index++) {
-		const key = keys[(start + index) % keys.length];
+	const minAgeMs = options.minAgeMs ?? PRUNE_MIN_AGE_MS;
+	const markGraceMs = options.markGraceMs ?? PRUNE_MARK_GRACE_MS;
+	const pruneOne = async (key: string): Promise<FileLockPruneResult | undefined> => {
 		const sidecar = path.join(owners, `${key}${SIDECAR_SUFFIX}`);
-		if (current.entries.has(sidecar) || current.pending.has(sidecar)) continue;
+		if (current.entries.has(sidecar) || current.pending.has(sidecar)) return undefined;
 		const { promise, resolve } = Promise.withResolvers<void>();
 		current.pending.set(sidecar, promise);
-		let result: FileLockPruneResult;
 		try {
 			const record = path.join(owners, `${key}${RECORD_SUFFIX}`);
-			const minAgeMs = options.minAgeMs ?? PRUNE_MIN_AGE_MS;
-			result = await prune(sidecar, minAgeMs, record, NATIVE_BUDGET_MS);
+			return await prune(sidecar, minAgeMs, record, NATIVE_BUDGET_MS, markGraceMs);
 		} finally {
 			current.pending.delete(sidecar);
 			resolve();
 		}
-		if (result.status === FileLockPruneStatus.Removed) removed += 1;
-		else if (PRUNE_FAILURES.has(result.status)) {
-			logger.debug("Session owner sidecar sweep stopped", { status: result.status, code: result.code });
+	};
+	let removed = 0;
+	for (let first = 0; first < count; first += PRUNE_BATCH) {
+		const batch: string[] = [];
+		for (let index = first; index < Math.min(count, first + PRUNE_BATCH); index++)
+			batch.push(keys[(start + index) % keys.length]);
+		const results = await Promise.all(batch.map(pruneOne));
+		removed += results.filter(result => result?.status === FileLockPruneStatus.Removed).length;
+		const inUse = results.find(result => result?.status === FileLockPruneStatus.InUse);
+		if (inUse) logger.debug("Session owner sidecar kept while it may be open", { code: inUse.code });
+		const blind = results.find(result => result?.code && PRUNE_BLIND.has(result.code));
+		if (blind) {
+			// A container, a network home or a file server: nothing here can be pruned, and a mark could never
+			// be finished.
+			logger.debug("Session owner sidecars are not pruned here", { code: blind.code });
+			current.pruneBlind = true;
+			break;
+		}
+		const failure = results.find(result => result !== undefined && PRUNE_FAILURES.has(result.status));
+		if (failure) {
+			logger.debug("Session owner sidecar sweep stopped", { status: failure.status, code: failure.code });
 			break;
 		}
 	}
 	return removed;
+}
+
+/**
+ * Arm this process's sidecar pruning, once: {@link PRUNE_START_DELAY_MS} after its first claim, then
+ * every {@link PRUNE_INTERVAL_MS}. The timer never keeps a process alive, so a short run exits before
+ * it fires and only a process that stays up prunes.
+ */
+function schedulePrune(): void {
+	const current = registry();
+	if (current.prune !== undefined) return;
+	const delay =
+		SessionOwnershipTestHooks.pruneDelayMs ??
+		(SessionOwnershipTestHooks.homeOverride === undefined ? PRUNE_START_DELAY_MS : undefined);
+	if (delay === undefined) return;
+	const arm = (ms: number): void => {
+		const timer = setTimeout(() => {
+			void pruneSessionOwnerSidecars()
+				.catch(error => logger.debug("Session owner sidecars were not pruned", { error: String(error) }))
+				.finally(() => {
+					// A test reset cleared it: stop.
+					if (registry().prune === timer) arm(PRUNE_INTERVAL_MS);
+				});
+		}, ms);
+		timer.unref();
+		current.prune = timer;
+	};
+	arm(delay);
 }
 
 // =============================================================================
