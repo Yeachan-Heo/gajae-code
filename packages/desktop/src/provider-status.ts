@@ -163,6 +163,20 @@ function byName(left: ProviderRow, right: ProviderRow): number {
  * or resumed and has not dismissed. A terminal flow it does not own is history and changes no
  * row; an active flow is the Host's current state and always shows as connecting.
  */
+/**
+ * A provider the Host names only by its id (a custom one: models.yml keeps no display name) takes
+ * the name the user typed in this dialog. A name from the catalog always wins.
+ */
+export function nameProviders(
+	providers: readonly DesktopAuthProvider[],
+	typed: ReadonlyMap<string, string>,
+): DesktopAuthProvider[] {
+	return providers.map(provider => {
+		const name = typed.get(provider.id);
+		return name && provider.name === provider.id ? { ...provider, name } : provider;
+	});
+}
+
 export function projectProviders(
 	providers: readonly DesktopAuthProvider[],
 	models: readonly DesktopModel[],

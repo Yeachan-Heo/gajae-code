@@ -7,6 +7,7 @@ import {
 	flowOutcome,
 	groupByCategory,
 	hasUrlQuery,
+	nameProviders,
 	normalizeApiKeyDraft,
 	type ProviderGroups,
 	projectProviders,
@@ -217,6 +218,15 @@ describe("provider status projection", () => {
 		expect(hasUrlQuery("https://llm.example.com/v1?tenant=a")).toBe(true);
 		expect(hasUrlQuery("https://llm.example.com/v1?")).toBe(true);
 		expect(hasUrlQuery("https://llm.example.com/v1")).toBe(false);
+	});
+
+	test("names an id-only provider by what the user typed, never over a catalog name", () => {
+		const typed = new Map([
+			["qa-local", "QA Local"],
+			["anthropic", "Typed over a catalog name"],
+		]);
+		const named = nameProviders([provider("qa-local"), provider("anthropic", { name: "Anthropic" })], typed);
+		expect(named.map(item => item.name)).toEqual(["QA Local", "Anthropic"]);
 	});
 
 	test("normalizes API key drafts with the SDK's storage rule", () => {

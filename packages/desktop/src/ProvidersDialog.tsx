@@ -24,6 +24,7 @@ import { type ProviderKeyState, ProvidersPanel } from "./ProvidersPanel";
 import {
 	isActiveFlow,
 	modelCounts,
+	nameProviders,
 	normalizeApiKeyDraft,
 	type ProviderAccountsState,
 	type ProviderCustomState,
@@ -76,6 +77,8 @@ function unavailable(failure: unknown): boolean {
  */
 function useProviderAuthorization(connected: boolean, models: readonly DesktopModel[]) {
 	const [providers, setProviders] = useState<DesktopAuthProvider[]>([]);
+	/** Display names typed for providers this dialog added, by provider id. */
+	const [typedNames, setTypedNames] = useState<ReadonlyMap<string, string>>(() => new Map());
 	const [loaded, setLoaded] = useState(false);
 	const [loadError, setLoadError] = useState("");
 	const [ready, setReady] = useState(false);
@@ -202,8 +205,9 @@ function useProviderAuthorization(connected: boolean, models: readonly DesktopMo
 		);
 	}, [connected, loaded, key]);
 
-	const selectedProvider = selected ? providers.find(provider => provider.id === selected) : undefined;
-	const nameOf = (id: string) => providers.find(provider => provider.id === id)?.name ?? id;
+	const named = nameProviders(providers, typedNames);
+	const selectedProvider = selected ? named.find(provider => provider.id === selected) : undefined;
+	const nameOf = (id: string) => named.find(provider => provider.id === id)?.name ?? typedNames.get(id) ?? id;
 
 	// The open provider's accounts, re-read after anything that may have changed them.
 	const accountsFor = ready && connected && selectedProvider?.stored ? selectedProvider.id : null;
@@ -482,6 +486,8 @@ function useProviderAuthorization(connected: boolean, models: readonly DesktopMo
 		send: () => Promise<DesktopProviderSetupResult>,
 	): Promise<void> {
 		setCustomState({ status: "saving", source, name, provider });
+		// The Host names a custom provider by its id; this dialog keeps calling it what the user typed.
+		if (name && name !== provider) setTypedNames(previous => new Map(previous).set(provider, name));
 		const outcome = await exclusive(send);
 		if (!outcome) {
 			setCustomState(null);
@@ -555,7 +561,7 @@ function useProviderAuthorization(connected: boolean, models: readonly DesktopMo
 	}
 
 	return {
-		groups: projectProviders(providers, models, auth, owned),
+		groups: projectProviders(named, models, auth, owned),
 		flow: visibleFlow(auth, owned),
 		loaded,
 		loadError: loaded ? undefined : loadError || undefined,
