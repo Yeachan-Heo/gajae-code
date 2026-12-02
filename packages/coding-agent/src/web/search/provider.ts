@@ -147,7 +147,7 @@ const MODEL_PROVIDER_TO_SEARCH: Record<string, SearchProviderId> = {
 	"openai-codex": "codex",
 	"openai-responses": "codex",
 	xai: "xai",
-	anthtropic: "anthropic",
+	anthropic: "anthropic",
 	google: "gemini",
 	gemini: "gemini",
 	moonshot: "kimi",
