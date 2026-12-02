@@ -7684,6 +7684,12 @@ export class ModelRegistry {
 		return resolveProviderModelReference(provider, modelId, models);
 	}
 
+	/** Whether `models.yml` declares an explicit positive `contextWindow` override for this model. */
+	hasContextWindowOverride(model: Pick<Model<Api>, "provider" | "id">): boolean {
+		const override = this.#modelOverrides.get(model.provider.toLowerCase())?.get(model.id.toLowerCase());
+		return override !== undefined && toPositiveNumberOrUndefined(override.contextWindow) !== undefined;
+	}
+
 	/**
 	 * Get the base URL associated with a provider, if any model defines one.
 	 */

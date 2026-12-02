@@ -701,7 +701,7 @@ Devin authentication lives entirely in the Devin CLI (`devin auth login`, or `WI
 | `GJC_AGY_MODE` | `bridge`, `agent` | `bridge` | Selects Inverted MCP Tool-Yield ACP Bridge (`bridge`, running GJC's own tools, permissions, system prompt, and maintenance calls) vs native Antigravity agent execution (`agent`, like `devin-acp`). |
 | `GJC_AGY_PERMISSION_MODE` | `allow`, `deny` | `allow` | How GJC answers ACP `session/request_permission` prompts (`allow` grants `allow_once`; `deny` selects `reject_once`/`reject_always`; unknown values fail closed to `deny`). |
 
-Antigravity authentication stays inside `agy` itself; GJC stores no Antigravity credential. See [Antigravity CLI provider (ACP)](./antigravity-acp-provider.md) for details on the bridge architecture, `/model` role bindings, and troubleshooting.
+Antigravity authentication stays inside `agy` itself; GJC stores no Antigravity credential. All three variables resolve from trusted operator environment sources only (launching shell or user/agent `.env` files); repository `.env` values are intentionally ignored. See [Antigravity CLI provider (ACP)](./antigravity-acp-provider.md) for details on the bridge architecture, `/model` role bindings, and troubleshooting.
 
 ---
 

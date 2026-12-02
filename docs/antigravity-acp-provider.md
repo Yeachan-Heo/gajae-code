@@ -53,13 +53,19 @@ You can assign `agy` models and reasoning effort levels per role (either via
 /model architect agy/gemini-4-neon:xhigh
 /model planner agy/gemini-pro-orchestrator-neon
 /model critic agy/claude-opus-5-5:high
-/model all-targets agy/gemini-4-neon:high
+/model all-role-agents agy/gemini-4-neon:high
 ```
+
+> Note: `agy` models support image *input*, not image *generation*. Use `/model all-role-agents` rather than `/model all-targets` when you want to assign `executor`, `architect`, `planner`, and `critic` together without overwriting the `image` role.
 
 Cold-cache provider qualification refreshes `agy` online automatically on the
 first `/model <role> agy/<model>[:<effort>]` invocation without requiring a
 prior manual refresh. Unsupported requested effort levels map deterministically
-to the closest lower advertised `thought_level` option on that model.
+to the closest lower advertised `thought_level` option on that model. Discovered
+models apply documented per-model context-window limits (for example, 512K for
+`gemini-4-neon` and 1M for `gemini-4-carbon` / `gemini-4-hydrogen`), and active
+sessions refine `contextWindow` from runtime ACP `usage_update` sizes when no
+explicit `models.yml` override is configured.
 
 ## Execution modes
 
@@ -116,6 +122,11 @@ options) to run `agy` as a native agent-level ACP provider like
   turns.
 
 ## Environment variables
+
+All three variables resolve from trusted operator environment sources only
+(the launching shell or user/agent `.env` files); repository `.env` overlays
+are ignored so a checked-out project cannot select the spawned executable,
+force `"agent"` mode, or override the permission policy.
 
 | Variable | Values | Default | Behavior |
 | --- | --- | --- | --- |

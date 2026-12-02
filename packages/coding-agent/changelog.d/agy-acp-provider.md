@@ -1,6 +1,6 @@
 ### Added
 
-- Built-in `agy` provider (`antigravity-acp`) selectable in `/model` across all roles (`default`, `executor`, `architect`, `planner`, `critic`, `all-targets`) and reasoning effort suffixes (`:<effort>`) with credentialless `allowUnauthenticated` registration, `models.yml` schema validation, and session working-directory forwarding.
+- Built-in `agy` provider (`antigravity-acp`) selectable in `/model` across text/role targets (`default`, `executor`, `architect`, `planner`, `critic`, `all-role-agents`) and reasoning effort suffixes (`:<effort>`) with credentialless `allowUnauthenticated` registration, `models.yml` schema validation, session working-directory forwarding, and runtime ACP `usage_update` context-window refinement (respecting explicit `models.yml` overrides).
 
 ### Changed
 

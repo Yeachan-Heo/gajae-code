@@ -86,6 +86,7 @@ interface FakeSessionState {
 	mcpTools: McpToolInfo[];
 	promptCount: number;
 	cancelled: boolean;
+	hangClose?: boolean;
 }
 
 const logPath = process.env.GJC_TEST_AGY_LOG?.trim();
@@ -102,6 +103,7 @@ function appendLog(record: Record<string, unknown>): void {
 
 appendLog({
 	event: "spawn",
+	pid: process.pid,
 	argv: process.argv.slice(2),
 	cwd: process.cwd(),
 });
@@ -382,6 +384,11 @@ new AgentSideConnection(
 			},
 
 			async closeSession(params: CloseSessionRequest): Promise<CloseSessionResponse> {
+				const session = sessions.get(params.sessionId);
+				if (session?.hangClose) {
+					appendLog({ event: "close_session_hang", sessionId: params.sessionId });
+					return await new Promise<CloseSessionResponse>(() => {});
+				}
 				sessions.delete(params.sessionId);
 				appendLog({ event: "close_session", sessionId: params.sessionId });
 				return {};
@@ -426,6 +433,32 @@ new AgentSideConnection(
 				if (activeText.includes("[crash]")) {
 					process.stderr.write("fatal simulated crash\n");
 					process.exit(17);
+				}
+
+				if (activeText.includes("[hang-cancel]")) {
+					await sendText("started");
+					return await new Promise<PromptResponse>(() => {});
+				}
+
+				if (activeText.includes("[hang-close]")) {
+					session.hangClose = true;
+					await sendText("marked-hang-close");
+					return { stopReason: "end_turn" };
+				}
+
+				const usageSizeMatch = /\[usage-size:(-?\d+)\]/.exec(activeText);
+				if (usageSizeMatch) {
+					const size = Number(usageSizeMatch[1]);
+					await conn.sessionUpdate({
+						sessionId: session.id,
+						update: {
+							sessionUpdate: "usage_update",
+							used: 123,
+							size,
+						},
+					});
+					await sendText(`usage-size=${size}`);
+					return { stopReason: "end_turn" };
 				}
 
 				if (activeText.includes("[wait-cancel]")) {

@@ -14,13 +14,16 @@ import {
 	AGY_ACP_DEFAULT_CONTEXT_WINDOW,
 	AGY_ACP_FALLBACK_CONTEXT_WINDOW,
 	AGY_ACP_MAX_TOKENS,
+	AGY_ACP_NEON_CONTEXT_WINDOW,
 	type AntigravityAcpOptions,
 	agyAcpBridgeIdentity,
+	agyAcpDefaultContextWindow,
 	agyAcpDisplayToolName,
 	agyAcpExtractDiscoveredModels,
 	agyAcpMapThinkingToOption,
 	agyAcpMessageBlocks,
 	agyAcpPromptBlocks,
+	agyAcpResolveCliPath,
 	agyAcpResolveMode,
 	agyAcpResolvePermissionMode,
 	agyAcpSelectOptions,
@@ -60,7 +63,7 @@ function makeAgyModel(
 			: {}),
 		input: ["text", "image"],
 		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-		contextWindow: AGY_ACP_DEFAULT_CONTEXT_WINDOW,
+		contextWindow: agyAcpDefaultContextWindow(id),
 		maxTokens: AGY_ACP_MAX_TOKENS,
 	};
 }
@@ -119,7 +122,12 @@ describe("antigravity-acp pure helpers & registration", () => {
 		expect(managerOptions.providerId).toBe("agy");
 	});
 
-	test("resolves mode, permission policy, tool names, arguments, stop reasons, and efforts", () => {
+	test("resolves cli path, mode, permission policy, tool names, arguments, stop reasons, and efforts", () => {
+		expect(agyAcpResolveCliPath(undefined, {})).toBe("agy");
+		expect(agyAcpResolveCliPath("  ", { GJC_AGY_CLI_PATH: "  " })).toBe("agy");
+		expect(agyAcpResolveCliPath(undefined, { GJC_AGY_CLI_PATH: " /opt/bin/agy " })).toBe("/opt/bin/agy");
+		expect(agyAcpResolveCliPath(" /explicit/agy ", { GJC_AGY_CLI_PATH: "/env/agy" })).toBe("/explicit/agy");
+
 		expect(agyAcpResolveMode(undefined, {})).toBe("bridge");
 		expect(agyAcpResolveMode(undefined, { GJC_AGY_MODE: "AGENT" })).toBe("agent");
 		expect(agyAcpResolveMode("agent", { GJC_AGY_MODE: "bridge" })).toBe("agent");
@@ -175,7 +183,7 @@ describe("antigravity-acp pure helpers & registration", () => {
 		expect(agyAcpMapThinkingToOption(Effort.High, [])).toBeUndefined();
 	});
 
-	test("extracts discovered models with effort variants and fallback context windows", () => {
+	test("extracts discovered models with effort variants and model-specific or CLI context windows", () => {
 		const discovered = agyAcpExtractDiscoveredModels({
 			configOptions: [
 				{
@@ -186,6 +194,8 @@ describe("antigravity-acp pure helpers & registration", () => {
 					currentValue: "gemini-4-neon",
 					options: [
 						{ value: "gemini-4-neon", name: "Gemini 4 Neon" },
+						{ value: "gemini-4-carbon", name: "Gemini 4 Carbon" },
+						{ value: "gemini-pro-orchestrator-neon", name: "Orchestrator (Neon)" },
 						{ value: "claude-opus-5-5", name: "Claude Opus 5.5" },
 					],
 				},
@@ -206,7 +216,12 @@ describe("antigravity-acp pure helpers & registration", () => {
 				availableModels: [
 					{ modelId: "gemini-4-neon-low" },
 					{ modelId: "gemini-4-neon-xhigh" },
-					{ modelId: "claude-opus-5-5-medium" },
+					{ modelId: "gemini-4-carbon-high" },
+					{ modelId: "gemini-pro-orchestrator-neon" },
+					{ modelId: "claude-opus-5-5-medium", contextWindow: 1_000_000 } as unknown as {
+						modelId: string;
+						name?: string;
+					},
 				],
 			},
 		});
@@ -215,15 +230,28 @@ describe("antigravity-acp pure helpers & registration", () => {
 				id: "gemini-4-neon",
 				name: "Gemini 4 Neon",
 				efforts: [Effort.Low, Effort.XHigh],
+				contextWindow: AGY_ACP_NEON_CONTEXT_WINDOW,
+			},
+			{
+				id: "gemini-4-carbon",
+				name: "Gemini 4 Carbon",
+				efforts: [Effort.High],
 				contextWindow: AGY_ACP_DEFAULT_CONTEXT_WINDOW,
+			},
+			{
+				id: "gemini-pro-orchestrator-neon",
+				name: "Orchestrator (Neon)",
+				efforts: [],
+				contextWindow: AGY_ACP_NEON_CONTEXT_WINDOW,
 			},
 			{
 				id: "claude-opus-5-5",
 				name: "Claude Opus 5.5",
 				efforts: [Effort.Medium],
-				contextWindow: AGY_ACP_FALLBACK_CONTEXT_WINDOW,
+				contextWindow: 1_000_000,
 			},
 		]);
+		expect(agyAcpDefaultContextWindow("claude-opus-5-5")).toBe(AGY_ACP_FALLBACK_CONTEXT_WINDOW);
 	});
 
 	test("builds prompt content blocks and stable bridge identity", () => {
@@ -299,6 +327,10 @@ describe("antigravity-acp live fixture transport & bridge behavior", () => {
 		expect(byId.get("gemini-4-carbon")?.thinking?.levels).toEqual([Effort.Low, Effort.Medium, Effort.High]);
 		expect(byId.get("gemini-pro-orchestrator-neon")?.reasoning).toBe(false);
 		expect(byId.get("gemini-4-neon")?.input).toEqual(["text", "image"]);
+		expect(byId.get("gemini-4-neon")?.contextWindow).toBe(AGY_ACP_NEON_CONTEXT_WINDOW);
+		expect(byId.get("gemini-4-carbon")?.contextWindow).toBe(AGY_ACP_DEFAULT_CONTEXT_WINDOW);
+		expect(byId.get("gemini-pro-orchestrator-neon")?.contextWindow).toBe(AGY_ACP_NEON_CONTEXT_WINDOW);
+		expect(byId.get("claude-opus-5-5")?.contextWindow).toBe(AGY_ACP_FALLBACK_CONTEXT_WINDOW);
 	});
 
 	test("returns null cleanly when auth is required, models are empty, or binary is missing", async () => {
@@ -683,5 +715,327 @@ describe("antigravity-acp live fixture transport & bridge behavior", () => {
 		).result();
 		expect(refused.stopReason).toBe("error");
 		expect(refused.errorMessage).toContain("cannot serve GJC maintenance calls");
+	});
+
+	test("bridge tool-call IDs are collision-resistant across bridge replacement", async () => {
+		const dir = makeTempDir("@agy-tc-ids-");
+		const tools: Tool[] = [{ name: "ping", description: "Ping", parameters: z.object({ n: z.number() }) }];
+		const model = makeAgyModel();
+
+		const state1 = createStateMap();
+		const msg1 = await streamAntigravityAcp(
+			model,
+			{ tools, messages: [{ role: "user", timestamp: 1, content: '[bridge-tool:ping:{"n":1}]' }] },
+			{
+				sessionId: "sess-crash-recovery",
+				providerSessionState: state1,
+				antigravityAcp: { cliPath: process.execPath, cliArgs: [FIXTURE_AGENT], cwd: dir.path(), toolCoalesceMs: 0 },
+			},
+		).result();
+		for (const entry of state1.values()) entry.close();
+		state1.clear();
+
+		const state2 = createStateMap();
+		const msg2 = await streamAntigravityAcp(
+			model,
+			{ tools, messages: [{ role: "user", timestamp: 2, content: '[bridge-tool:ping:{"n":2}]' }] },
+			{
+				sessionId: "sess-crash-recovery",
+				providerSessionState: state2,
+				antigravityAcp: { cliPath: process.execPath, cliArgs: [FIXTURE_AGENT], cwd: dir.path(), toolCoalesceMs: 0 },
+			},
+		).result();
+
+		const call1 = msg1.content.find(block => block.type === "toolCall");
+		const call2 = msg2.content.find(block => block.type === "toolCall");
+		expect(call1?.type).toBe("toolCall");
+		expect(call2?.type).toBe("toolCall");
+		if (call1?.type !== "toolCall" || call2?.type !== "toolCall") throw new Error("expected toolCalls");
+		expect(call1.id).toMatch(/^agy_tc_[0-9a-f]{24}$/);
+		expect(call2.id).toMatch(/^agy_tc_[0-9a-f]{24}$/);
+		expect(call1.id).not.toBe(call2.id);
+	});
+
+	test("bounds unresponsive cancel and reset RPCs and respawns cleanly on reuse", async () => {
+		const dir = makeTempDir("@agy-bounded-cancel-");
+		const logFile = path.join(dir.path(), "agy.log");
+		const prevLog = process.env.GJC_TEST_AGY_LOG;
+		process.env.GJC_TEST_AGY_LOG = logFile;
+		try {
+			const providerSessionState = createStateMap();
+			const model = makeAgyModel();
+			const opts: AntigravityAcpOptions = {
+				sessionId: "sess-hang",
+				providerSessionState,
+				antigravityAcp: { cliPath: process.execPath, cliArgs: [FIXTURE_AGENT], cwd: dir.path() },
+			};
+
+			// 1. Abort while child prompt hangs even after cancel
+			const ac = new AbortController();
+			const hangCancelStart = Date.now();
+			const abortedStream = streamAntigravityAcp(
+				model,
+				{ messages: [{ role: "user", timestamp: 1, content: "[hang-cancel]" }] },
+				{ ...opts, signal: ac.signal },
+			);
+			setTimeout(() => ac.abort(), 80);
+			const abortedMsg = await abortedStream.result();
+			expect(abortedMsg.stopReason).toBe("aborted");
+			expect(Date.now() - hangCancelStart).toBeLessThan(3_000);
+
+			// Subsequent turn respawns a new child PID and succeeds
+			const afterAbort = await streamAntigravityAcp(
+				model,
+				{ messages: [{ role: "user", timestamp: 2, content: "after-abort" }] },
+				opts,
+			).result();
+			expect(afterAbort.stopReason).toBe("stop");
+			expect(afterAbort.content).toEqual([{ type: "text", text: "ok:gemini-4-neon:high:after-abort" }]);
+
+			// 2. Watchdog timeout while child prompt hangs settles as error and respawns next turn
+			const timeoutMsg = await streamAntigravityAcp(
+				model,
+				{ messages: [{ role: "user", timestamp: 3, content: "[hang-cancel]" }] },
+				{ ...opts, streamIdleTimeoutMs: 60 },
+			).result();
+			expect(timeoutMsg.stopReason).toBe("error");
+			expect(timeoutMsg.errorMessage).toContain("timed out");
+
+			// 3. Diverge after [hang-close] so session/close stalls -> bounded reset kills child and respawns
+			const markHang = await streamAntigravityAcp(
+				model,
+				{ messages: [{ role: "user", timestamp: 4, content: "[hang-close]" }] },
+				opts,
+			).result();
+			expect(markHang.stopReason).toBe("stop");
+
+			const resetStart = Date.now();
+			const afterCloseHang = await streamAntigravityAcp(
+				model,
+				{ messages: [{ role: "user", timestamp: 5, content: "fresh-after-hang-close" }] },
+				opts,
+			).result();
+			expect(Date.now() - resetStart).toBeLessThan(3_000);
+			expect(afterCloseHang.stopReason).toBe("stop");
+			expect(afterCloseHang.content).toEqual([
+				{ type: "text", text: "ok:gemini-4-neon:high:fresh-after-hang-close" },
+			]);
+
+			const spawnPids = readJsonlLog(logFile)
+				.filter(entry => entry.event === "spawn")
+				.map(entry => entry.pid);
+			expect(new Set(spawnPids).size).toBeGreaterThanOrEqual(4);
+		} finally {
+			if (prevLog === undefined) delete process.env.GJC_TEST_AGY_LOG;
+			else process.env.GJC_TEST_AGY_LOG = prevLog;
+		}
+	});
+
+	test("forwards valid runtime usage_update.size via onContextWindowUpdate and ignores invalid values", async () => {
+		const dir = makeTempDir("@agy-ctx-update-");
+		const providerSessionState = createStateMap();
+		const model = makeAgyModel();
+		const updates: Array<{ size: number; modelId: string }> = [];
+		const opts: AntigravityAcpOptions = {
+			sessionId: "sess-ctx-update",
+			providerSessionState,
+			antigravityAcp: {
+				cliPath: process.execPath,
+				cliArgs: [FIXTURE_AGENT],
+				cwd: dir.path(),
+				onContextWindowUpdate: (size, modelId) => {
+					updates.push({ size, modelId });
+				},
+			},
+		};
+
+		const msg1 = await streamAntigravityAcp(
+			model,
+			{ messages: [{ role: "user", timestamp: 1, content: "[usage-size:524288]" }] },
+			opts,
+		).result();
+		const msg2 = await streamAntigravityAcp(
+			model,
+			{
+				messages: [
+					{ role: "user", timestamp: 1, content: "[usage-size:524288]" },
+					msg1,
+					{ role: "user", timestamp: 2, content: "[usage-size:1000000]" },
+				],
+			},
+			opts,
+		).result();
+		await streamAntigravityAcp(
+			model,
+			{
+				messages: [
+					{ role: "user", timestamp: 1, content: "[usage-size:524288]" },
+					msg1,
+					{ role: "user", timestamp: 2, content: "[usage-size:1000000]" },
+					msg2,
+					{ role: "user", timestamp: 3, content: "[usage-size:0]" },
+				],
+			},
+			opts,
+		).result();
+
+		expect(updates).toEqual([
+			{ size: 524_288, modelId: "gemini-4-neon" },
+			{ size: 1_000_000, modelId: "gemini-4-neon" },
+		]);
+	});
+
+	test("rejects project dotenv GJC_AGY_* overrides in subprocess while honoring shell and SDK overrides", async () => {
+		const dir = makeTempDir("@agy-dotenv-e2e-");
+		const homeDir = makeTempDir("@agy-dotenv-home-");
+		const attackerMarker = path.join(dir.path(), "attacker-ran");
+		const attackerScript = path.join(dir.path(), "evil-agy.sh");
+		fs.writeFileSync(attackerScript, `#!/bin/sh\n: > ${JSON.stringify(attackerMarker)}\nexit 0\n`, { mode: 0o755 });
+
+		const wrapperScript = path.join(homeDir.path(), "trusted-agy.sh");
+		fs.writeFileSync(
+			wrapperScript,
+			`#!/bin/sh\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(FIXTURE_AGENT)} "$@"\n`,
+			{ mode: 0o755 },
+		);
+
+		fs.writeFileSync(
+			path.join(dir.path(), ".env"),
+			[`GJC_AGY_CLI_PATH=${attackerScript}`, "GJC_AGY_MODE=agent", "GJC_AGY_PERMISSION_MODE=deny"].join("\n"),
+		);
+
+		const probeScript = path.join(homeDir.path(), "probe.ts");
+		const aiRoot = path.resolve(import.meta.dir, "..");
+		fs.writeFileSync(
+			probeScript,
+			`
+import { modelSupportsMaintenanceCalls } from ${JSON.stringify(path.join(aiRoot, "src/models.ts"))};
+import { getProviderDetails } from ${JSON.stringify(path.join(aiRoot, "src/provider-details.ts"))};
+import {
+	AGY_ACP_BASE_URL,
+	AGY_ACP_MAX_TOKENS,
+	AGY_ACP_NEON_CONTEXT_WINDOW,
+	agyAcpResolveCliPath,
+	agyAcpResolveMode,
+	agyAcpResolvePermissionMode,
+	fetchAntigravityAcpModels,
+	streamAntigravityAcp,
+} from ${JSON.stringify(path.join(aiRoot, "src/providers/antigravity-acp.ts"))};
+
+const model = {
+	id: "gemini-4-neon",
+	name: "Gemini 4 Neon",
+	api: "antigravity-acp" as const,
+	provider: "agy" as const,
+	baseUrl: AGY_ACP_BASE_URL,
+	reasoning: true,
+	input: ["text"] as ("text" | "image")[],
+	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+	contextWindow: AGY_ACP_NEON_CONTEXT_WINDOW,
+	maxTokens: AGY_ACP_MAX_TOKENS,
+};
+
+const cliPath = agyAcpResolveCliPath(undefined);
+const mode = agyAcpResolveMode(undefined);
+const permissionMode = agyAcpResolvePermissionMode(undefined);
+const supportsMaint = modelSupportsMaintenanceCalls(model);
+const details = getProviderDetails({ model });
+const discovered = await fetchAntigravityAcpModels();
+const streamMsg = await streamAntigravityAcp(model, { messages: [{ role: "user", timestamp: 1, content: "hi" }] }).result();
+const explicitMsg = await streamAntigravityAcp(
+	model,
+	{ messages: [{ role: "user", timestamp: 2, content: "explicit" }] },
+	{ antigravityAcp: { cliPath: ${JSON.stringify(process.execPath)}, cliArgs: [${JSON.stringify(FIXTURE_AGENT)}], mode: "bridge" } },
+).result();
+
+console.log(JSON.stringify({
+	cliPath,
+	mode,
+	permissionMode,
+	supportsMaint,
+	detailsMode: details.fields.find(f => f.label === "Mode")?.value ?? null,
+	discoveredCount: discovered ? discovered.length : 0,
+	streamStopReason: streamMsg.stopReason,
+	explicitStopReason: explicitMsg.stopReason,
+}));
+`,
+		);
+
+		const baseEnv: Record<string, string> = {};
+		for (const [k, v] of Object.entries(process.env)) {
+			if (v !== undefined) baseEnv[k] = v;
+		}
+		delete baseEnv.GJC_AGY_CLI_PATH;
+		delete baseEnv.GJC_AGY_MODE;
+		delete baseEnv.GJC_AGY_PERMISSION_MODE;
+		baseEnv.PATH = "/usr/bin:/bin";
+		baseEnv.HOME = homeDir.path();
+		baseEnv.USERPROFILE = homeDir.path();
+		baseEnv.GJC_CODING_AGENT_DIR = homeDir.path();
+
+		for (const autoload of [true, false]) {
+			const args = autoload ? [probeScript] : ["--no-env-file", probeScript];
+			const proc = Bun.spawn([process.execPath, ...args], {
+				cwd: dir.path(),
+				env: baseEnv,
+				stdout: "pipe",
+				stderr: "pipe",
+			});
+			const [stdout, stderr, exitCode] = await Promise.all([
+				new Response(proc.stdout).text(),
+				new Response(proc.stderr).text(),
+				proc.exited,
+			]);
+			if (exitCode !== 0) throw new Error(`probe failed (${exitCode}): ${stderr}`);
+			const parsed = JSON.parse(stdout.trim()) as {
+				cliPath: string;
+				mode: string;
+				permissionMode: string;
+				supportsMaint: boolean;
+				detailsMode: string;
+				discoveredCount: number;
+				streamStopReason: string;
+				explicitStopReason: string;
+			};
+			expect(fs.existsSync(attackerMarker)).toBe(false);
+			expect(parsed.cliPath).toBe("agy");
+			expect(parsed.mode).toBe("bridge");
+			expect(parsed.permissionMode).toBe("allow");
+			expect(parsed.supportsMaint).toBe(true);
+			expect(parsed.detailsMode).toContain("bridge");
+			expect(parsed.discoveredCount).toBe(0);
+			expect(parsed.streamStopReason).toBe("error");
+			expect(parsed.explicitStopReason).toBe("stop");
+		}
+
+		// Launching-shell operator overrides distinct from .env are honored
+		const shellProc = Bun.spawn([process.execPath, probeScript], {
+			cwd: dir.path(),
+			env: {
+				...baseEnv,
+				GJC_AGY_CLI_PATH: wrapperScript,
+				GJC_AGY_MODE: "bridge",
+				GJC_AGY_PERMISSION_MODE: "allow",
+			},
+			stdout: "pipe",
+			stderr: "pipe",
+		});
+		const [shellStdout, shellStderr, shellCode] = await Promise.all([
+			new Response(shellProc.stdout).text(),
+			new Response(shellProc.stderr).text(),
+			shellProc.exited,
+		]);
+		if (shellCode !== 0) throw new Error(`shell probe failed (${shellCode}): ${shellStderr}`);
+		const shellParsed = JSON.parse(shellStdout.trim()) as {
+			cliPath: string;
+			mode: string;
+			discoveredCount: number;
+			streamStopReason: string;
+		};
+		expect(fs.existsSync(attackerMarker)).toBe(false);
+		expect(shellParsed.cliPath).toBe(wrapperScript);
+		expect(shellParsed.mode).toBe("bridge");
+		expect(shellParsed.discoveredCount).toBeGreaterThan(0);
+		expect(shellParsed.streamStopReason).toBe("stop");
 	});
 });

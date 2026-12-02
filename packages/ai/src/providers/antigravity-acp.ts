@@ -58,7 +58,8 @@ import {
 	type StopReason,
 	type ToolCallUpdate,
 } from "@agentclientprotocol/sdk";
-import { VERSION } from "@gajae-code/utils";
+import { $credentialEnv, VERSION } from "@gajae-code/utils";
+import { projectSafeSpawnEnv } from "@gajae-code/utils/shell-config";
 import { Effort } from "../model-thinking";
 import type {
 	Api,
@@ -94,7 +95,9 @@ export const AGY_ACP_PERMISSION_MODE_ENV = "GJC_AGY_PERMISSION_MODE";
 export const AGY_ACP_DEFAULT_CLI = "agy";
 /** Placeholder base URL required by the model registry. */
 export const AGY_ACP_BASE_URL = "acp://agy-cli";
-/** Default context window advertised for Gemini models served via Antigravity. */
+/** Documented Antigravity context window for Gemini 4 Neon (512K tokens). */
+export const AGY_ACP_NEON_CONTEXT_WINDOW = 524_288;
+/** Default context window advertised for non-Neon Gemini models served via Antigravity. */
 export const AGY_ACP_DEFAULT_CONTEXT_WINDOW = 1_048_576;
 /** Fallback context window for non-Gemini (e.g. Claude) models when size is not yet observed. */
 export const AGY_ACP_FALLBACK_CONTEXT_WINDOW = 200_000;
@@ -110,6 +113,10 @@ const ACP_TOOL_ARGUMENT_MAX_BYTES = 16 * 1024;
 const AGY_ACP_STDERR_TAIL_BYTES = 4 * 1024;
 /** Bound on waiting for a live ACP session before a cancellation settles anyway. */
 const AGY_ACP_CANCEL_DELIVERY_GRACE_MS = 250;
+/** Bound on waiting for an ACP cancel notification/RPC write before terminating the child. */
+const AGY_ACP_CANCEL_RPC_TIMEOUT_MS = 250;
+/** Bound on waiting for an ACP session/close RPC before terminating the child. */
+const AGY_ACP_CLOSE_SESSION_TIMEOUT_MS = 250;
 /** Bound on waiting for a cancelled agent to acknowledge before a child is reaped. */
 const AGY_ACP_CANCEL_ACK_GRACE_MS = 500;
 /** Default short coalesce window for batching concurrent MCP tool calls into one GJC turn. */
@@ -177,6 +184,8 @@ export interface AntigravityAcpConfig {
 	permissionHandler?: AntigravityAcpPermissionHandler;
 	/** Window (ms) for coalescing parallel MCP tool calls into one GJC toolUse turn. */
 	toolCoalesceMs?: number;
+	/** Invoked when the ACP server advertises a reliable positive context-window size via `usage_update.size`. */
+	onContextWindowUpdate?: (contextWindow: number, modelId: string) => void;
 }
 
 /** Antigravity ACP stream options. */
@@ -188,23 +197,33 @@ export type AntigravityAcpOptions = StreamOptions & {
 // Pure helpers (exported for tests)
 // ---------------------------------------------------------------------------
 
+/** Resolve the Antigravity CLI executable from explicit config or trusted operator env. */
+export function agyAcpResolveCliPath(configured: string | undefined, env?: Record<string, string | undefined>): string {
+	const explicit = configured?.trim();
+	if (explicit) return explicit;
+	const fromEnv = (env ? env[AGY_ACP_CLI_ENV] : $credentialEnv(AGY_ACP_CLI_ENV))?.trim();
+	return fromEnv || AGY_ACP_DEFAULT_CLI;
+}
+
 /** Resolve whether to run in `"bridge"` (default) or `"agent"` mode. */
 export function agyAcpResolveMode(
 	configured: AntigravityAcpMode | undefined,
-	env: Record<string, string | undefined> = process.env,
+	env?: Record<string, string | undefined>,
 ): AntigravityAcpMode {
 	if (configured !== undefined) return configured === "agent" ? "agent" : "bridge";
-	const raw = env[AGY_ACP_MODE_ENV]?.trim().toLowerCase();
+	const raw = (env ? env[AGY_ACP_MODE_ENV] : $credentialEnv(AGY_ACP_MODE_ENV))?.trim().toLowerCase();
 	return raw === "agent" ? "agent" : "bridge";
 }
 
-/** Resolve the permission policy from an explicit config value or the environment. */
+/** Resolve the permission policy from an explicit config value or trusted operator env. */
 export function agyAcpResolvePermissionMode(
 	configured: AntigravityAcpPermissionMode | undefined,
-	env: Record<string, string | undefined> = process.env,
+	env?: Record<string, string | undefined>,
 ): AntigravityAcpPermissionMode {
 	if (configured !== undefined) return configured === "allow" ? "allow" : "deny";
-	const raw = env[AGY_ACP_PERMISSION_MODE_ENV]?.trim().toLowerCase();
+	const raw = (env ? env[AGY_ACP_PERMISSION_MODE_ENV] : $credentialEnv(AGY_ACP_PERMISSION_MODE_ENV))
+		?.trim()
+		.toLowerCase();
 	if (raw === undefined || raw.length === 0) return "allow";
 	return raw === "allow" ? "allow" : "deny";
 }
@@ -321,6 +340,53 @@ export interface DiscoveredAgyModelEntry {
 	contextWindow: number;
 }
 
+/** Return the documented Antigravity default context window for a model ID. */
+export function agyAcpDefaultContextWindow(modelId: string): number {
+	const normalized = modelId.trim().toLowerCase();
+	if (
+		normalized === "gemini-4-neon" ||
+		normalized.startsWith("gemini-4-neon-") ||
+		normalized === "gemini-pro-orchestrator-neon"
+	) {
+		return AGY_ACP_NEON_CONTEXT_WINDOW;
+	}
+	return normalized.startsWith("gemini") ? AGY_ACP_DEFAULT_CONTEXT_WINDOW : AGY_ACP_FALLBACK_CONTEXT_WINDOW;
+}
+
+function normalizeReliableContextSize(value: unknown): number | undefined {
+	return typeof value === "number" && Number.isSafeInteger(value) && value >= 4_096 && value <= 10_000_000
+		? value
+		: undefined;
+}
+
+function extractCliContextWindow(record: unknown): number | undefined {
+	if (!record || typeof record !== "object") return undefined;
+	const obj = record as Record<string, unknown>;
+	const candidateContainers: Array<Record<string, unknown>> = [obj];
+	if (obj._meta && typeof obj._meta === "object") {
+		const meta = obj._meta as Record<string, unknown>;
+		candidateContainers.push(meta);
+		if (meta.antigravity && typeof meta.antigravity === "object") {
+			candidateContainers.push(meta.antigravity as Record<string, unknown>);
+		}
+	}
+	const keys = [
+		"contextWindow",
+		"context_window",
+		"contextLength",
+		"context_length",
+		"maxContextTokens",
+		"max_context_tokens",
+	] as const;
+	for (const container of candidateContainers) {
+		for (const key of keys) {
+			const parsed = normalizeReliableContextSize(container[key]);
+			if (parsed !== undefined) return parsed;
+		}
+	}
+	return undefined;
+}
+
 /**
  * Extract discoverable models and their exact supported thinking efforts from an
  * ACP `session/new` response (`configOptions` + `models.availableModels`).
@@ -351,6 +417,17 @@ export function agyAcpExtractDiscoveredModels(
 				.sort((a, b) => EFFORT_RANK[a] - EFFORT_RANK[b])
 		: [];
 
+	const modelOptionById = new Map<string, unknown>();
+	if (modelConfig) {
+		for (const candidate of modelConfig.options) {
+			if ("group" in candidate) {
+				for (const grouped of candidate.options) modelOptionById.set(grouped.value, grouped);
+			} else {
+				modelOptionById.set(candidate.value, candidate);
+			}
+		}
+	}
+
 	const baseEntries: Array<{ id: string; name: string }> = modelConfig
 		? agyAcpSelectOptions(modelConfig.options)
 		: availableVariants.map(entry => ({ id: entry.modelId, name: entry.name ?? entry.modelId }));
@@ -365,9 +442,21 @@ export function agyAcpExtractDiscoveredModels(
 		} else if (globalThoughtEfforts.length > 0) {
 			efforts = [...globalThoughtEfforts];
 		}
-		const contextWindow = entry.id.toLowerCase().startsWith("gemini")
-			? AGY_ACP_DEFAULT_CONTEXT_WINDOW
-			: AGY_ACP_FALLBACK_CONTEXT_WINDOW;
+		const cliVariantContextWindow = (() => {
+			const exact = availableVariants.find(variant => variant.modelId === entry.id);
+			const exactCw = extractCliContextWindow(exact);
+			if (exactCw !== undefined) return exactCw;
+			for (const variant of availableVariants) {
+				if (!variant.modelId.startsWith(`${entry.id}-`)) continue;
+				const variantCw = extractCliContextWindow(variant);
+				if (variantCw !== undefined) return variantCw;
+			}
+			return undefined;
+		})();
+		const contextWindow =
+			cliVariantContextWindow ??
+			extractCliContextWindow(modelOptionById.get(entry.id)) ??
+			agyAcpDefaultContextWindow(entry.id);
 		return {
 			id: entry.id,
 			name: entry.name,
@@ -817,6 +906,8 @@ interface ActiveTurn {
 	thinkingIndex: number | null;
 	toolCallIndexes: Map<string, number>;
 	settled: boolean;
+	cancelRequested: boolean;
+	cancelReason: Error | undefined;
 	cancellation: Promise<void>;
 	requestCancellation: () => void;
 	/** Resolved when `bridge` suspends this GJC turn with `stopReason: "toolUse"`. */
@@ -1087,6 +1178,23 @@ function spawnFailureMessage(error: unknown): string {
 	return /ENOENT|not found|EACCES/i.test(base) ? `${base} ${AGY_ACP_INSTALL_HINT}` : base;
 }
 
+async function raceTimeout<T>(
+	promise: Promise<T>,
+	timeoutMs: number,
+): Promise<{ timedOut: false; value: T } | { timedOut: true }> {
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	try {
+		return await Promise.race([
+			promise.then(value => ({ timedOut: false as const, value })),
+			new Promise<{ timedOut: true }>(resolve => {
+				timer = setTimeout(() => resolve({ timedOut: true }), timeoutMs);
+			}),
+		]);
+	} finally {
+		if (timer !== undefined) clearTimeout(timer);
+	}
+}
+
 class AntigravityAcpBridge implements ProviderSessionState {
 	readonly #baseArgv: readonly string[];
 	readonly #cliArgs: readonly string[];
@@ -1116,9 +1224,10 @@ class AntigravityAcpBridge implements ProviderSessionState {
 	#queuedIncomingCalls: IncomingMcpCall[] = [];
 	#coalesceTimer: ReturnType<typeof setTimeout> | undefined;
 	#transcriptState: BridgeTranscriptState | null = null;
-	#toolCallSeq = 0;
 	#lastUsageUpdateUsed: number | undefined;
 	#latestContextSize: number | undefined;
+	#activePromptModelId: string | null = null;
+	#onContextWindowUpdate: ((contextWindow: number, modelId: string) => void) | undefined;
 
 	constructor(config: {
 		cliPath: string;
@@ -1191,7 +1300,7 @@ class AntigravityAcpBridge implements ProviderSessionState {
 			stdin: "pipe",
 			stdout: "pipe",
 			stderr: "pipe",
-			env: process.env,
+			env: projectSafeSpawnEnv(),
 		});
 		this.#proc = proc;
 		const sink = proc.stdin;
@@ -1221,6 +1330,7 @@ class AntigravityAcpBridge implements ProviderSessionState {
 		this.#clearCoalesceTimer();
 		this.#rejectPendingCalls(new Error("Antigravity ACP session was reset."));
 		this.#inFlightPrompt = null;
+		this.#activePromptModelId = null;
 		this.#transcriptState = null;
 		this.#init = undefined;
 		this.#session = undefined;
@@ -1237,6 +1347,12 @@ class AntigravityAcpBridge implements ProviderSessionState {
 		if (this.#workspace) {
 			this.#workspace.dispose();
 			this.#workspace = undefined;
+		}
+	}
+
+	#stopChildIfMatches(proc: Bun.Subprocess<"pipe", "pipe", "pipe"> | undefined): void {
+		if (proc !== undefined && this.#proc === proc) {
+			this.#stopChildOnly();
 		}
 	}
 
@@ -1257,7 +1373,17 @@ class AntigravityAcpBridge implements ProviderSessionState {
 				const update = notification.update;
 				if (update.sessionUpdate === "usage_update") {
 					if (typeof update.used === "number") this.#lastUsageUpdateUsed = update.used;
-					if (typeof update.size === "number" && update.size > 0) this.#latestContextSize = update.size;
+					const reportedSize = normalizeReliableContextSize(update.size);
+					if (reportedSize !== undefined) {
+						this.#latestContextSize = reportedSize;
+						if (this.#activePromptModelId) {
+							try {
+								this.#onContextWindowUpdate?.(reportedSize, this.#activePromptModelId);
+							} catch {
+								// Observer errors must not break streaming.
+							}
+						}
+					}
 				}
 				const turn = this.#turn;
 				if (!turn || turn.settled) return;
@@ -1330,6 +1456,7 @@ class AntigravityAcpBridge implements ProviderSessionState {
 		this.#clearCoalesceTimer();
 		this.#rejectPendingCalls(this.#exitError);
 		this.#inFlightPrompt = null;
+		this.#activePromptModelId = null;
 		this.#transcriptState = null;
 		const turn = this.#turn;
 		if (turn && !turn.settled) {
@@ -1412,36 +1539,65 @@ class AntigravityAcpBridge implements ProviderSessionState {
 	async #resetAcpSession(): Promise<void> {
 		this.#clearCoalesceTimer();
 		this.#rejectPendingCalls(new Error("Antigravity ACP session was reset."));
-		const oldSession = await Promise.race([
-			this.#session?.catch(() => undefined) ?? Promise.resolve(undefined),
-			Bun.sleep(100).then(() => undefined),
-		]);
+		this.#activePromptModelId = null;
+		let unresponsive = false;
+		const sessionPromise = this.#session;
+		let oldSession: AgyAcpSessionHandle | undefined;
+		if (sessionPromise) {
+			const lookup = await raceTimeout(
+				sessionPromise.catch(() => undefined),
+				100,
+			);
+			if (lookup.timedOut) {
+				unresponsive = true;
+			} else {
+				oldSession = lookup.value;
+			}
+		}
 		if (oldSession && this.#connection) {
 			if (this.#inFlightPrompt) {
-				try {
-					await this.#connection.cancel({ sessionId: oldSession.id });
-				} catch {
-					// Ignore cancellation errors on reset.
-				}
+				const cancelReq = this.#connection.cancel({ sessionId: oldSession.id });
+				const cancelOutcome = await raceTimeout(
+					cancelReq.then(
+						() => undefined,
+						() => undefined,
+					),
+					AGY_ACP_CANCEL_RPC_TIMEOUT_MS,
+				);
+				if (cancelOutcome.timedOut) unresponsive = true;
 			}
-			try {
-				await this.#connection.closeSession({ sessionId: oldSession.id });
-			} catch {
-				// Older ACP servers may not support session/close.
+			if (!unresponsive) {
+				const closeReq = this.#connection.closeSession({ sessionId: oldSession.id });
+				const closeOutcome = await raceTimeout(
+					closeReq.then(
+						() => undefined,
+						() => undefined,
+					),
+					AGY_ACP_CLOSE_SESSION_TIMEOUT_MS,
+				);
+				if (closeOutcome.timedOut) unresponsive = true;
 			}
 		}
 		this.#inFlightPrompt = null;
 		this.#session = undefined;
 		this.#transcriptState = null;
+		if (unresponsive) {
+			this.#stopChildOnly();
+		}
 	}
 
 	async discoverModels(): Promise<DiscoveredAgyModelEntry[]> {
 		const session = await this.#ensureSession();
 		const discovered = agyAcpExtractDiscoveredModels(session);
-		try {
-			await this.#connection?.closeSession({ sessionId: session.id });
-		} catch {
-			// Best-effort close after discovery.
+		if (this.#connection) {
+			const closeReq = this.#connection.closeSession({ sessionId: session.id });
+			await raceTimeout(
+				closeReq.then(
+					() => undefined,
+					() => undefined,
+				),
+				AGY_ACP_CLOSE_SESSION_TIMEOUT_MS,
+			);
 		}
 		return discovered;
 	}
@@ -1578,7 +1734,7 @@ class AntigravityAcpBridge implements ProviderSessionState {
 		if (!turn || turn.settled || this.#queuedIncomingCalls.length === 0) return;
 		const batch = this.#queuedIncomingCalls.splice(0);
 		for (const incoming of batch) {
-			const toolCallId = `agy_tc_${++this.#toolCallSeq}`;
+			const toolCallId = `agy_tc_${crypto.randomBytes(12).toString("hex")}`;
 			this.#suspendedCalls.set(toolCallId, {
 				id: toolCallId,
 				name: incoming.name,
@@ -1617,6 +1773,7 @@ class AntigravityAcpBridge implements ProviderSessionState {
 		this.#turn = turn;
 		this.#permissionMode = agyAcpResolvePermissionMode(options?.antigravityAcp?.permissionMode);
 		this.#permissionHandler = options?.antigravityAcp?.permissionHandler;
+		this.#onContextWindowUpdate = options?.antigravityAcp?.onContextWindowUpdate;
 		return this.#mode === "bridge"
 			? this.#runBridgeTurn(turn, model, context, options)
 			: this.#runAgentTurn(turn, model, context, options);
@@ -1640,6 +1797,7 @@ class AntigravityAcpBridge implements ProviderSessionState {
 			return;
 		}
 		if (!this.#proc) this.#startProcess(false);
+		const procAtTurn = this.#proc;
 
 		const startedAt = Date.now();
 		const idleTimeoutMs = options?.streamIdleTimeoutMs ?? getStreamIdleTimeoutMs();
@@ -1668,9 +1826,20 @@ class AntigravityAcpBridge implements ProviderSessionState {
 			const handshake = this.#ensureSession();
 			void handshake.catch(() => undefined);
 			const session = await Promise.race([handshake, turn.cancellation.then(() => null)]);
-			if (session === null || turn.settled) return;
-			await this.#applyModelAndThinking(session, model.id, options?.reasoning);
-			if (turn.settled) return;
+			if (session === null || turn.settled) {
+				if (session === null) this.#stopChildIfMatches(procAtTurn);
+				return;
+			}
+			const applyReq = this.#applyModelAndThinking(session, model.id, options?.reasoning);
+			void applyReq.catch(() => undefined);
+			const applyOutcome = await Promise.race([
+				applyReq.then(() => "ok" as const),
+				turn.cancellation.then(() => "cancelled" as const),
+			]);
+			if (applyOutcome === "cancelled" || turn.settled) {
+				if (applyOutcome === "cancelled") this.#stopChildIfMatches(procAtTurn);
+				return;
+			}
 			const blocks = agyAcpPromptBlocks(context, this.supportsImages);
 			if (blocks.length === 0) {
 				throw new Error(
@@ -1678,23 +1847,25 @@ class AntigravityAcpBridge implements ProviderSessionState {
 				);
 			}
 			this.#lastUsageUpdateUsed = undefined;
+			this.#activePromptModelId = model.id;
 			arm(idleTimeoutMs, "agent-update");
 			turn.rearmIdle = () => arm(idleTimeoutMs, "agent-update");
 			const promptCall = this.#connection!.prompt({ sessionId: session.id, prompt: blocks });
 			void promptCall.catch(() => undefined);
-			const response = await Promise.race([
-				promptCall,
-				turn.cancellation.then(async () => {
-					await Bun.sleep(AGY_ACP_CANCEL_ACK_GRACE_MS);
-					return null;
-				}),
-			]);
-			if (response === null || turn.settled) return;
+			this.#inFlightPrompt = { promise: promptCall, sessionId: session.id };
+			const response = await Promise.race([promptCall, turn.cancellation.then(() => null)]);
+			this.#inFlightPrompt = null;
+			if (response === null || turn.settled) {
+				if (response === null) this.#stopChildIfMatches(procAtTurn);
+				return;
+			}
 			closeTextBlock(turn);
 			closeThinkingBlock(turn);
-			if (options?.signal?.aborted) {
-				output.stopReason = "aborted";
-				settleTurn(turn, "aborted");
+			if (turn.cancelRequested || options?.signal?.aborted) {
+				const cancelReason = turn.cancelReason;
+				output.stopReason = cancelReason ? "error" : "aborted";
+				if (cancelReason) output.errorMessage = errorMessage(cancelReason);
+				settleTurn(turn, cancelReason ? "error" : "aborted");
 				return;
 			}
 			applyUsageFromPrompt(turn, response, this.#lastUsageUpdateUsed);
@@ -1715,9 +1886,13 @@ class AntigravityAcpBridge implements ProviderSessionState {
 			}
 		} finally {
 			if (watchdog !== undefined) clearTimeout(watchdog);
+			this.#activePromptModelId = null;
 			turn.rearmIdle = undefined;
 			options?.signal?.removeEventListener("abort", onAbort);
-			if (this.#turn === turn) this.#turn = null;
+			if (this.#turn === turn) {
+				this.#inFlightPrompt = null;
+				this.#turn = null;
+			}
 		}
 	}
 
@@ -1772,6 +1947,7 @@ class AntigravityAcpBridge implements ProviderSessionState {
 			if (!this.#proc || this.#exitFailure() || this.#childHasTools !== hasTools || toolsetChanged) {
 				this.#startProcess(hasTools);
 			}
+			let procAtTurn = this.#proc;
 			if (hasTools && this.#mcpServer) {
 				this.#mcpServer.setTools(mcpTools);
 			}
@@ -1817,7 +1993,13 @@ class AntigravityAcpBridge implements ProviderSessionState {
 						this.#flushQueuedMcpCallsToTurn();
 						if (turn.settled) return;
 					}
-					await this.#awaitInFlightPromptOrYield(turn, this.#inFlightPrompt!, startedAt, options?.signal);
+					await this.#awaitInFlightPromptOrYield(
+						turn,
+						this.#inFlightPrompt!,
+						procAtTurn,
+						startedAt,
+						options?.signal,
+					);
 					return;
 				}
 			}
@@ -1840,9 +2022,20 @@ class AntigravityAcpBridge implements ProviderSessionState {
 				const handshake = this.#ensureSession();
 				void handshake.catch(() => undefined);
 				session = await Promise.race([handshake, turn.cancellation.then(() => null)]);
-				if (session === null || turn.settled) return;
-				await this.#applyModelAndThinking(session, model.id, options?.reasoning);
-				if (turn.settled) return;
+				if (session === null || turn.settled) {
+					if (session === null) this.#stopChildIfMatches(procAtTurn);
+					return;
+				}
+				const applyReq = this.#applyModelAndThinking(session, model.id, options?.reasoning);
+				void applyReq.catch(() => undefined);
+				const applyOutcome = await Promise.race([
+					applyReq.then(() => "ok" as const),
+					turn.cancellation.then(() => "cancelled" as const),
+				]);
+				if (applyOutcome === "cancelled" || turn.settled) {
+					if (applyOutcome === "cancelled") this.#stopChildIfMatches(procAtTurn);
+					return;
+				}
 				state.modelId = model.id;
 				state.reasoningKey = reasoningKey;
 				promptBlocks = [];
@@ -1858,6 +2051,13 @@ class AntigravityAcpBridge implements ProviderSessionState {
 					await this.#resetAcpSession();
 				}
 				if (turn.settled) return;
+				if (!this.#proc) {
+					this.#startProcess(hasTools);
+					procAtTurn = this.#proc;
+					if (hasTools && this.#mcpServer) {
+						this.#mcpServer.setTools(mcpTools);
+					}
+				}
 				arm(firstEventTimeoutMs, "first-agent-update");
 				const systemPromptAppend = buildBridgeSystemPromptAppend(
 					context.systemPrompt,
@@ -1867,9 +2067,20 @@ class AntigravityAcpBridge implements ProviderSessionState {
 				const handshake = this.#ensureSession({ systemPromptAppend, withMcp: hasTools });
 				void handshake.catch(() => undefined);
 				session = await Promise.race([handshake, turn.cancellation.then(() => null)]);
-				if (session === null || turn.settled) return;
-				await this.#applyModelAndThinking(session, model.id, options?.reasoning);
-				if (turn.settled) return;
+				if (session === null || turn.settled) {
+					if (session === null) this.#stopChildIfMatches(procAtTurn);
+					return;
+				}
+				const applyReq = this.#applyModelAndThinking(session, model.id, options?.reasoning);
+				void applyReq.catch(() => undefined);
+				const applyOutcome = await Promise.race([
+					applyReq.then(() => "ok" as const),
+					turn.cancellation.then(() => "cancelled" as const),
+				]);
+				if (applyOutcome === "cancelled" || turn.settled) {
+					if (applyOutcome === "cancelled") this.#stopChildIfMatches(procAtTurn);
+					return;
+				}
 				promptBlocks = buildReplayPromptBlocks(messages, this.supportsImages);
 				this.#transcriptState = {
 					systemPromptHash,
@@ -1888,13 +2099,14 @@ class AntigravityAcpBridge implements ProviderSessionState {
 			}
 
 			this.#lastUsageUpdateUsed = undefined;
+			this.#activePromptModelId = model.id;
 			arm(idleTimeoutMs, "agent-update");
 			const promptPromise = this.#connection!.prompt({ sessionId: session.id, prompt: promptBlocks });
 			void promptPromise.catch(() => undefined);
 			const inFlight: InFlightPrompt = { promise: promptPromise, sessionId: session.id };
 			this.#inFlightPrompt = inFlight;
 
-			await this.#awaitInFlightPromptOrYield(turn, inFlight, startedAt, options?.signal);
+			await this.#awaitInFlightPromptOrYield(turn, inFlight, procAtTurn, startedAt, options?.signal);
 		} catch (error) {
 			closeTextBlock(turn);
 			closeThinkingBlock(turn);
@@ -1905,6 +2117,7 @@ class AntigravityAcpBridge implements ProviderSessionState {
 				settleTurn(turn, output.stopReason === "aborted" ? "aborted" : "error");
 			}
 			this.#inFlightPrompt = null;
+			this.#activePromptModelId = null;
 			this.#rejectPendingCalls(new Error(errorMessage(mapped)));
 		} finally {
 			pauseIdle();
@@ -1918,16 +2131,14 @@ class AntigravityAcpBridge implements ProviderSessionState {
 	async #awaitInFlightPromptOrYield(
 		turn: ActiveTurn,
 		inFlight: InFlightPrompt,
+		procAtTurn: Bun.Subprocess<"pipe", "pipe", "pipe"> | undefined,
 		startedAt: number,
 		signal: AbortSignal | undefined,
 	): Promise<void> {
 		const outcome = await Promise.race([
 			inFlight.promise.then(response => ({ kind: "prompt" as const, response })),
 			turn.yielded.then(() => ({ kind: "yielded" as const })),
-			turn.cancellation.then(async () => {
-				await Bun.sleep(AGY_ACP_CANCEL_ACK_GRACE_MS);
-				return { kind: "cancelled" as const };
-			}),
+			turn.cancellation.then(() => ({ kind: "cancelled" as const })),
 		]);
 		if (outcome.kind === "yielded") {
 			turn.output.duration = Date.now() - startedAt;
@@ -1935,6 +2146,8 @@ class AntigravityAcpBridge implements ProviderSessionState {
 		}
 		if (outcome.kind === "cancelled") {
 			this.#inFlightPrompt = null;
+			this.#activePromptModelId = null;
+			this.#stopChildIfMatches(procAtTurn);
 			return;
 		}
 		// Flush any final queued MCP tool calls before settling if they arrived right at completion.
@@ -1943,13 +2156,16 @@ class AntigravityAcpBridge implements ProviderSessionState {
 			if (turn.settled) return;
 		}
 		this.#inFlightPrompt = null;
+		this.#activePromptModelId = null;
 		this.#rejectPendingCalls(new Error("Antigravity ACP prompt completed."));
 		if (turn.settled) return;
 		closeTextBlock(turn);
 		closeThinkingBlock(turn);
-		if (signal?.aborted) {
-			turn.output.stopReason = "aborted";
-			settleTurn(turn, "aborted");
+		if (turn.cancelRequested || signal?.aborted) {
+			const cancelReason = turn.cancelReason;
+			turn.output.stopReason = cancelReason ? "error" : "aborted";
+			if (cancelReason) turn.output.errorMessage = errorMessage(cancelReason);
+			settleTurn(turn, cancelReason ? "error" : "aborted");
 			return;
 		}
 		applyUsageFromPrompt(turn, outcome.response, this.#lastUsageUpdateUsed);
@@ -1975,27 +2191,68 @@ class AntigravityAcpBridge implements ProviderSessionState {
 	/** Cancel the in-flight turn: unblock suspended MCP calls, notify the agent best-effort, and settle the stream. */
 	async cancelTurn(reason?: Error): Promise<void> {
 		const turn = this.#turn;
+		if (turn) {
+			turn.cancelRequested = true;
+			if (reason && !turn.cancelReason) turn.cancelReason = reason;
+		}
+		const procAtCancel = this.#proc;
+		const inFlight = this.#inFlightPrompt;
 		this.#clearCoalesceTimer();
-		const cancelError = reason ?? new Error("Antigravity ACP turn was cancelled.");
+		const effectiveReason = turn?.cancelReason ?? reason;
+		const cancelError = effectiveReason ?? new Error("Antigravity ACP turn was cancelled.");
 		this.#rejectPendingCalls(cancelError);
 		this.#inFlightPrompt = null;
-		const session = await Promise.race([
-			this.#session?.catch(() => undefined) ?? Promise.resolve(undefined),
-			Bun.sleep(AGY_ACP_CANCEL_DELIVERY_GRACE_MS).then(() => undefined),
-		]);
+		this.#activePromptModelId = null;
+		let unresponsive = false;
+		let session: AgyAcpSessionHandle | undefined;
+		if (this.#session) {
+			const lookup = await raceTimeout(
+				this.#session.catch(() => undefined),
+				AGY_ACP_CANCEL_DELIVERY_GRACE_MS,
+			);
+			if (lookup.timedOut) {
+				unresponsive = true;
+			} else {
+				session = lookup.value;
+			}
+		}
 		if (session && this.#connection) {
-			try {
-				await this.#connection.cancel({ sessionId: session.id });
-			} catch {
-				// Best effort.
+			const cancelReq = this.#connection.cancel({ sessionId: session.id });
+			void cancelReq.catch(() => undefined);
+			const cancelOutcome = await raceTimeout(
+				cancelReq.then(
+					() => undefined,
+					() => undefined,
+				),
+				AGY_ACP_CANCEL_RPC_TIMEOUT_MS,
+			);
+			if (cancelOutcome.timedOut) {
+				unresponsive = true;
+			}
+		}
+		if (!unresponsive && inFlight !== null) {
+			const ack = await raceTimeout(
+				inFlight.promise.then(
+					() => undefined,
+					() => undefined,
+				),
+				AGY_ACP_CANCEL_ACK_GRACE_MS,
+			);
+			if (ack.timedOut) {
+				unresponsive = true;
 			}
 		}
 		this.#transcriptState = null;
+		if (unresponsive) {
+			this.#stopChildIfMatches(procAtCancel);
+		}
 		turn?.requestCancellation();
 		if (turn && !turn.settled) {
-			turn.output.stopReason = reason ? "error" : "aborted";
-			if (reason) turn.output.errorMessage = errorMessage(reason);
-			settleTurn(turn, reason ? "error" : "aborted");
+			closeTextBlock(turn);
+			closeThinkingBlock(turn);
+			turn.output.stopReason = effectiveReason ? "error" : "aborted";
+			if (effectiveReason) turn.output.errorMessage = errorMessage(effectiveReason);
+			settleTurn(turn, effectiveReason ? "error" : "aborted");
 		}
 	}
 
@@ -2047,6 +2304,8 @@ function createTurn(model: Model<"antigravity-acp">): ActiveTurn {
 		thinkingIndex: null,
 		toolCallIndexes: new Map(),
 		settled: false,
+		cancelRequested: false,
+		cancelReason: undefined,
 		cancellation: cancellation.promise,
 		requestCancellation: cancellation.resolve,
 		yielded: yielded.promise,
@@ -2064,7 +2323,7 @@ function resolveBridge(config: {
 	owned: boolean;
 } {
 	const acp = config.streamOptions?.antigravityAcp;
-	const cliPath = acp?.cliPath ?? process.env[AGY_ACP_CLI_ENV]?.trim() ?? AGY_ACP_DEFAULT_CLI;
+	const cliPath = agyAcpResolveCliPath(acp?.cliPath);
 	const cliArgs = acp?.cliArgs ?? [];
 	const mode = agyAcpResolveMode(acp?.mode);
 	const cwd = acp?.cwd ?? process.cwd();
@@ -2134,7 +2393,7 @@ export const streamAntigravityAcp: (
 export async function fetchAntigravityAcpModels(
 	config: { cliPath?: string; cliArgs?: readonly string[]; cwd?: string } = {},
 ): Promise<Model<"antigravity-acp">[] | null> {
-	const cliPath = config.cliPath ?? process.env[AGY_ACP_CLI_ENV]?.trim() ?? AGY_ACP_DEFAULT_CLI;
+	const cliPath = agyAcpResolveCliPath(config.cliPath);
 	const bridge = (() => {
 		try {
 			return new AntigravityAcpBridge({

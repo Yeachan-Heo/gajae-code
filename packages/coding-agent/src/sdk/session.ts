@@ -5741,13 +5741,38 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 					// refresh its headers in place before handing back the replacement credential.
 					const providerModel = detachRequestModel(requestModel, providerOptions.apiKey);
 					const antigravityAcpOptions =
-						providerModel.api === "antigravity-acp" && !providerOptions.antigravityAcp?.cwd
-							? {
-									antigravityAcp: {
-										...providerOptions.antigravityAcp,
-										cwd: sessionManager.getCwd(),
-									},
-								}
+						providerModel.api === "antigravity-acp"
+							? (() => {
+									const existingContextUpdate = providerOptions.antigravityAcp?.onContextWindowUpdate;
+									return {
+										antigravityAcp: {
+											...providerOptions.antigravityAcp,
+											cwd: providerOptions.antigravityAcp?.cwd ?? sessionManager.getCwd(),
+											onContextWindowUpdate: (contextWindow: number, modelId: string) => {
+												if (
+													streamModel.api === "antigravity-acp" &&
+													streamModel.id === modelId &&
+													modelRegistry.hasContextWindowOverride?.(streamModel) !== true
+												) {
+													if (
+														!Object.isFrozen(streamModel) &&
+														streamModel.contextWindow !== contextWindow
+													) {
+														streamModel.contextWindow = contextWindow;
+													}
+													if (
+														providerModel !== streamModel &&
+														!Object.isFrozen(providerModel) &&
+														providerModel.contextWindow !== contextWindow
+													) {
+														providerModel.contextWindow = contextWindow;
+													}
+												}
+												existingContextUpdate?.(contextWindow, modelId);
+											},
+										},
+									};
+								})()
 							: {};
 					return streamSimple(providerModel, context, {
 						...providerOptions,
