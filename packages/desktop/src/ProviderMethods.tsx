@@ -47,6 +47,17 @@ function counted(count: number, one: MessageKey, many: MessageKey, params: Recor
 }
 
 /**
+ * A confirmation opens below the control that asked for it, often past the bottom of the dialog.
+ * Its question takes focus (never the button that acts), without the browser's own scroll, and the
+ * whole group, answers included, is then scrolled into view.
+ */
+function showQuestion(questionId: string): void {
+	const question = document.getElementById(questionId);
+	question?.focus({ preventScroll: true });
+	question?.closest(".provider-confirm")?.scrollIntoView({ block: "nearest" });
+}
+
+/**
  * Answering a question removes the button that answered it, and a save disables the one that
  * started it; either drops focus to the page, where Tab restarts at the top of the dialog. When
  * `phase` changes and focus was lost that way, it goes to the section's heading instead.
@@ -142,7 +153,7 @@ export function KeyMethod({
 	};
 	useEffect(() => {
 		// The question takes focus, never the button that removes the sign-in.
-		if (confirming) document.getElementById(`${confirmId}-heading`)?.focus();
+		if (confirming) showQuestion(`${confirmId}-heading`);
 	}, [confirming, confirmId]);
 	const heading = useRef<HTMLHeadingElement>(null);
 	useFocusFallback(heading, `${confirming}:${keyState?.status ?? ""}`);
@@ -253,7 +264,7 @@ export function AccountsSection({
 	}, [confirming, confirmFor]);
 	useEffect(() => {
 		// The question takes focus, never the button that removes the account.
-		if (confirming) document.getElementById(questionId)?.focus();
+		if (confirming) showQuestion(questionId);
 	}, [confirming, questionId]);
 	const heading = useRef<HTMLHeadingElement>(null);
 	useFocusFallback(heading, `${confirming ?? ""}:${state.removing ?? ""}:${state.status}`);
@@ -385,7 +396,7 @@ export function EndpointMethod({
 	const rebind = state?.rebind;
 	useEffect(() => {
 		// The question takes focus, never the button that moves the key.
-		if (rebind) document.getElementById(rebindId)?.focus();
+		if (rebind) showQuestion(rebindId);
 	}, [rebind, rebindId]);
 	const heading = useRef<HTMLHeadingElement>(null);
 	useFocusFallback(heading, `${!!rebind}:${state?.status ?? ""}`);
