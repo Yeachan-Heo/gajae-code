@@ -101,7 +101,6 @@ Commands:
 Providers:
   anthropic         Anthropic
   github-copilot    GitHub Copilot
-  google-gemini-cli Google Gemini CLI
   openai-codex      OpenAI code provider (ChatGPT Plus/Pro)
   commandcode-goat    Command Code GOAT (API key)
   kimi-code         Kimi Code

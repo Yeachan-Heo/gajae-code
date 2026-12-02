@@ -1524,7 +1524,6 @@ export interface Model<TApi extends Api = any> {
 			: TApi extends
 						| "bedrock-converse-stream"
 						| "google-generative-ai"
-						| "google-gemini-cli"
 						| "google-vertex"
 						| "ollama-chat"
 						| "azure-openai-responses"

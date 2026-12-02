@@ -594,12 +594,12 @@ describe("pricing normalization", () => {
 });
 
 describe("injectGemini4CarbonModels", () => {
-	it("bundles Carbon models for google, google-gemini-cli, and google-vertex providers", () => {
+	it("bundles Carbon models for google and google-vertex providers", () => {
 		const models: Model[] = [];
 		injectGemini4CarbonModels(models);
 
-		expect(models.length).toBe(3);
-		expect(models.map(m => m.provider)).toEqual(["google", "google-gemini-cli", "google-vertex"]);
+		expect(models.length).toBe(2);
+		expect(models.map(m => m.provider)).toEqual(["google", "google-vertex"]);
 		expect(models.every(m => m.id === "gemini-4-carbon")).toBe(true);
 	});
 
@@ -610,7 +610,6 @@ describe("injectGemini4CarbonModels", () => {
 
 		const specs = [
 			{ provider: "google", maxTokens: 32768, baseUrl: "https://generativelanguage.googleapis.com/v1beta" },
-			{ provider: "google-gemini-cli", maxTokens: 65536, baseUrl: "https://cloudcode-pa.googleapis.com" },
 			{ provider: "google-vertex", maxTokens: 65536, baseUrl: "https://{location}-aiplatform.googleapis.com" },
 		];
 
@@ -647,6 +646,6 @@ describe("injectGemini4CarbonModels", () => {
 		expect(googleCarbon?.cost.input).toBe(4);
 		expect(googleCarbon?.cost.output).toBe(20);
 		expect(googleCarbon?.cost.cacheRead).toBe(0.2);
-		expect(models.length).toBe(3); // No duplicates
+		expect(models.length).toBe(2); // No duplicates
 	});
 });

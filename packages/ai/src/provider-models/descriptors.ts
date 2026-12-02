@@ -139,8 +139,8 @@ function catalogDescriptor(
 }
 
 /**
- * All standard providers. Special providers (google-gemini-cli,
- * OpenAI code provider) are handled separately because they require different config shapes.
+ * All standard providers. Special providers (OpenAI code provider) are handled
+ * separately because they require different config shapes.
  */
 export const PROVIDER_DESCRIPTORS: readonly ProviderDescriptor[] = [
 	descriptor("anthropic", "claude-sonnet-5", config => anthropicModelManagerOptions(config)),

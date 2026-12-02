@@ -1160,7 +1160,6 @@ function inferThinkingControlMode<TApi extends Api>(
 ): ThinkingConfig["mode"] {
 	switch (model.api) {
 		case "google-generative-ai":
-		case "google-gemini-cli":
 		case "google-vertex":
 			return parsedModel.family === "gemini" && semverGte(parsedModel.version, "3.0") ? "google-level" : "budget";
 

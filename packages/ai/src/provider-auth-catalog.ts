@@ -135,12 +135,6 @@ const SPECS: Readonly<Record<string, ProviderAuthSpec>> = {
 		desktopHidden: true,
 	},
 	"github-copilot": { name: "GitHub Copilot", category: "subscription", signIn: device },
-	"google-gemini-cli": {
-		name: "Gemini CLI (Cloud Code Assist)",
-		category: "subscription",
-		signIn: browser,
-		key: "none",
-	},
 	"gitlab-duo": { name: "GitLab Duo", category: "subscription", signIn: browser },
 	"kimi-code": { name: "Kimi Code", category: "subscription", signIn: device },
 	kiro: {

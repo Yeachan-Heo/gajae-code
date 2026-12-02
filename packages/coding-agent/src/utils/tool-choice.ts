@@ -32,7 +32,6 @@ export function buildNamedToolChoiceResult(toolName: string, model?: Model<Api>)
 		namedShape = true;
 	} else if (
 		model.api === "google-generative-ai" ||
-		model.api === "google-gemini-cli" ||
 		model.api === "google-vertex"
 	) {
 		namedChoice = "required";

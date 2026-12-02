@@ -479,13 +479,12 @@ export function injectKiroModels(models: Model[]): void {
 }
 
 /**
- * Bundle Gemini 4 Carbon models for google, google-gemini-cli, and google-vertex
+ * Bundle Gemini 4 Carbon models for google and google-vertex
  * providers with per-transport specifications (context window, maxTokens, baseUrl).
  *
  * All variants support thinking with levels low, medium, and high.
  * Per-transport limits from models.dev:
  * - google (google-generative-ai): maxTokens 32768
- * - google-gemini-cli: maxTokens 65536
  * - google-vertex: maxTokens 65536
  */
 export function injectGemini4CarbonModels(models: Model[]): void {
@@ -517,13 +516,6 @@ export function injectGemini4CarbonModels(models: Model[]): void {
 			baseUrl: "https://generativelanguage.googleapis.com/v1beta",
 			maxTokens: 32_768,
 		} as Model<"google-generative-ai">,
-		{
-			...carbonBase,
-			api: "google-gemini-cli",
-			provider: "google-gemini-cli",
-			baseUrl: "https://cloudcode-pa.googleapis.com",
-			maxTokens: 65_536,
-		} as Model<"google-gemini-cli">,
 		{
 			...carbonBase,
 			api: "google-vertex",

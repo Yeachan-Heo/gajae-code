@@ -106,7 +106,6 @@ function writeCommandFailure(action: AuthBrokerAction, flags: AuthBrokerCommandA
 const CALLBACK_PORTS: Record<string, number> = {
 	anthropic: 54545,
 	"openai-codex": 1455,
-	"google-gemini-cli": 8085,
 	"gitlab-duo": 8080,
 	xai: 56121,
 	"grok-build": 56121,
@@ -296,8 +295,6 @@ async function runLogout(flags: AuthBrokerCommandArgs["flags"]): Promise<void> {
 const CLIPROXY_TYPE_TO_PROVIDER: Record<string, string> = {
 	claude: "anthropic",
 	codex: "openai-codex",
-	gemini: "google-gemini-cli",
-	"gemini-cli": "google-gemini-cli",
 };
 
 interface CliProxyCredentialJson {

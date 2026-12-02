@@ -147,9 +147,8 @@ const MODEL_PROVIDER_TO_SEARCH: Record<string, SearchProviderId> = {
 	"openai-codex": "codex",
 	"openai-responses": "codex",
 	xai: "xai",
-	anthropic: "anthropic",
+	anthtropic: "anthropic",
 	google: "gemini",
-	"google-gemini-cli": "gemini",
 	gemini: "gemini",
 	moonshot: "kimi",
 	"kimi-code": "kimi",
@@ -295,8 +294,7 @@ function isGoogleWire(api: string): boolean {
 		api === "google-generative-ai" ||
 		api === "google-generative-language" ||
 		api === "gemini-wire" ||
-		api === "google-vertex" ||
-		api === "google-gemini-cli"
+		api === "google-vertex"
 	);
 }
 
@@ -354,7 +352,7 @@ function isOfficialXaiBaseUrl(baseUrl: string | undefined): boolean {
 	return normalizedHost(baseUrl) === "api.x.ai";
 }
 
-const CANONICAL_GEMINI_PROVIDERS = new Set(["google", "gemini", "google-gemini-cli"]);
+const CANONICAL_GEMINI_PROVIDERS = new Set(["google", "gemini"]);
 
 function hasCustomGeminiSearchContext(ctx: ActiveSearchModelContext): boolean {
 	if (!isGoogleWire(ctx.api)) return false;

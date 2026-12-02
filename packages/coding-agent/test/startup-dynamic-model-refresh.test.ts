@@ -204,16 +204,16 @@ describe("startup dynamic model refresh", () => {
 		const authStorage = await AuthStorage.create(path.join(tempDir.path(), "auth.db"));
 		const registry = new ModelRegistry(authStorage, path.join(tempDir.path(), "models.yml"));
 		try {
-			expect(registry.getDiscoverableProviders()).not.toContain("google-gemini-cli");
-			expect(registry.getRefreshableProviders()).toContain("google-gemini-cli");
+			expect(registry.getDiscoverableProviders()).not.toContain("google");
+			expect(registry.getRefreshableProviders()).toContain("google");
 			expect(registry.getRefreshableProviders()).not.toContain("unknown-provider");
-			const exactSelector = "google-gemini-cli/gemini-3.8-flash-tiered";
-			expect(registry.find("google-gemini-cli", "gemini-3.8-flash-tiered")).toBeUndefined();
+			const exactSelector = "google/gemini-3.8-flash-tiered";
+			expect(registry.find("google", "gemini-3.8-flash-tiered")).toBeUndefined();
 			const refreshSpy = vi.spyOn(registry, "refreshProvider").mockResolvedValue(undefined);
 			const refreshed = await refreshMissingQualifiedModelProviders(exactSelector, registry);
 			expect(refreshed).toBe(true);
 			expect(refreshSpy).toHaveBeenCalledTimes(1);
-			expect(refreshSpy).toHaveBeenCalledWith("google-gemini-cli", "online-if-uncached");
+			expect(refreshSpy).toHaveBeenCalledWith("google", "online-if-uncached");
 		} finally {
 			await registry.dispose();
 			authStorage.close();

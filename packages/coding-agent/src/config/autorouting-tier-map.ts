@@ -158,9 +158,6 @@ export const TIER_MAP_SKIP_LIST = {
 	"google/gemini-4-carbon": {
 		rationale: "Gemini 4 Carbon catalog addition (#7745); tier ordering not yet reviewed",
 	},
-	"google-gemini-cli/gemini-4-carbon": {
-		rationale: "Gemini 4 Carbon provider catalog addition (#7745); not yet curated",
-	},
 	"google-vertex/gemini-4-carbon": {
 		rationale: "Gemini 4 Carbon provider catalog addition (#7745); not yet curated",
 	},
@@ -769,7 +766,7 @@ export const TIER_MAP_SKIP_LIST = {
 		rationale: "post-rebase catalog addition from dev; not yet curated",
 	},
 
-	"google-gemini-cli/gemini-3.7-flash": { rationale: "post-rebase catalog addition from dev; not yet curated" },
+
 	"alibaba-token-plan/MiniMax-M2.5": { rationale: "post-rebase catalog addition from dev; not yet curated" },
 	"alibaba-token-plan/deepseek-v3.2": { rationale: "post-rebase catalog addition from dev; not yet curated" },
 	"alibaba-token-plan/deepseek-v4-flash": { rationale: "post-rebase catalog addition from dev; not yet curated" },
@@ -1957,17 +1954,6 @@ export const TIER_MAP_SKIP_LIST = {
 	"gitlab-duo/gpt-5-mini-2025-08-07": { baseline: true, rationale: "pre-feature baseline; not yet curated" },
 	"gitlab-duo/gpt-5.1-2025-11-13": { baseline: true, rationale: "pre-feature baseline; not yet curated" },
 	"glm-zcode/glm-5.2": { baseline: true, rationale: "pre-feature baseline; not yet curated" },
-	"google-gemini-cli/gemini-2.0-flash": { baseline: true, rationale: "pre-feature baseline; not yet curated" },
-	"google-gemini-cli/gemini-2.5-flash": { baseline: true, rationale: "pre-feature baseline; not yet curated" },
-	"google-gemini-cli/gemini-2.5-pro": { baseline: true, rationale: "pre-feature baseline; not yet curated" },
-	"google-gemini-cli/gemini-3-flash-preview": { baseline: true, rationale: "pre-feature baseline; not yet curated" },
-	"google-gemini-cli/gemini-3-pro-preview": { baseline: true, rationale: "pre-feature baseline; not yet curated" },
-	"google-gemini-cli/gemini-3.1-flash-lite-preview": {
-		baseline: true,
-		rationale: "pre-feature baseline; not yet curated",
-	},
-	"google-gemini-cli/gemini-3.1-pro-preview": { baseline: true, rationale: "pre-feature baseline; not yet curated" },
-	"google-gemini-cli/gemini-3.5-flash": { baseline: true, rationale: "pre-feature baseline; not yet curated" },
 	"google-vertex/gemini-1.5-flash": { baseline: true, rationale: "pre-feature baseline; not yet curated" },
 	"google-vertex/gemini-1.5-flash-8b": { baseline: true, rationale: "pre-feature baseline; not yet curated" },
 	"google-vertex/gemini-1.5-pro": { baseline: true, rationale: "pre-feature baseline; not yet curated" },
