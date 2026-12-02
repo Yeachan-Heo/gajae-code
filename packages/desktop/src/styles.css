@@ -391,7 +391,9 @@ summary { cursor: pointer; padding: 8px 0; overflow-wrap: anywhere; }
 .option-list .button { text-align: left; justify-content: flex-start; }
 .modal { background: var(--card); color: var(--text); border: 1px solid var(--border-soft); border-radius: var(--radius-xl); padding: 24px; width: min(680px, calc(100vw - 32px)); max-height: calc(100dvh - 48px); overflow: hidden; box-shadow: var(--shadow-soft); }
 .modal[open] { display: flex; flex-direction: column; }
-.modal-content { min-height: 0; overflow: auto; overscroll-behavior: contain; padding: 4px; }
+/* Positioned, so absolute descendants (.sr-only labels) overflow this scroller instead of the clipped
+   dialog, which focus() would otherwise scroll past its header. */
+.modal-content { position: relative; min-height: 0; overflow: auto; overscroll-behavior: contain; padding: 4px; }
 .delete-confirmation { display: grid; gap: 12px; margin-bottom: 16px; overflow-wrap: anywhere; }
 .delete-confirmation p { margin: 0; }
 /* The warning's words mix the status red toward the body ink (as tool-card error text does), so they
