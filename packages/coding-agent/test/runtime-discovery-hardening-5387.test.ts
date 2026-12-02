@@ -183,6 +183,36 @@ describe("runtime models-list discovery hardening", () => {
 		expect(scrubDiscoveryError("plain sk-hardened text", ["sk-hardened"])).toBe("plain [redacted] text");
 	});
 
+	test("scrubDiscoveryError handles read-only errors (e.g. AbortSignal.timeout DOMException) without throwing", async () => {
+		// Create a real AbortSignal.timeout error which has read-only message
+		const signal = AbortSignal.timeout(1);
+		await Bun.sleep(20);
+		if (!signal.aborted || signal.reason.name !== "TimeoutError") throw new Error("Timeout setup failed");
+		const original = signal.reason as Error;
+
+		// Direct read-only error should not throw
+		const scrubbedDirect = scrubDiscoveryError(original, []) as Error;
+		expect(scrubbedDirect.name).toBe("TimeoutError");
+		expect(scrubbedDirect.message).toContain("timed out");
+		// Should preserve the error so it can be classified by error.name
+		expect(scrubbedDirect instanceof Error).toBe(true);
+
+		// Nested read-only error should also not throw
+		const nested = new Error("outer discovery failure", { cause: original });
+		const scrubbedNested = scrubDiscoveryError(nested, []) as Error;
+		expect(scrubbedNested.message).toBe("outer discovery failure");
+		expect(scrubbedNested.cause).toBeDefined();
+		const cause = scrubbedNested.cause as Error;
+		expect(cause.name).toBe("TimeoutError");
+		expect(cause.message).toContain("timed out");
+
+		// Test with a frozen Error object
+		const frozenError = Object.freeze(new Error("frozen error"));
+		const scrubbedFrozen = scrubDiscoveryError(frozenError, ["secret"]) as Error;
+		expect(scrubbedFrozen.message).toBe("frozen error");
+		expect(scrubbedFrozen instanceof Error).toBe(true);
+	});
+
 	test("treats malformed and non-JSON bodies as unavailable without publishing cache", async () => {
 		for (const body of ["not json at all", JSON.stringify({ unexpected: "shape" })]) {
 			using _hook = hookFetch(
