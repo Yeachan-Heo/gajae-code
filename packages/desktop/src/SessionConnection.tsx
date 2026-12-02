@@ -153,8 +153,7 @@ export function HeldConversationNotice({
 					</div>
 				</div>
 				<div className="connection-notice-actions">
-					{action("fork", false)}
-					{connection.handover && action("continue", false)}
+					{connection.handover ? action("continue", false) : action("fork", false)}
 				</div>
 			</div>
 		);
@@ -168,8 +167,9 @@ export function HeldConversationNotice({
 				</div>
 			</div>
 			<div className="connection-notice-actions" aria-label={t("connection.heldActions")}>
-				{action("fork", true)}
-				{connection.handover && action("continue", false)}
+				{/* A holder the app can take over (a host the broker launched for remote control) is not a
+				    second writer of its own, so Continue here is the way on; Fork is for an independent one. */}
+				{connection.handover ? action("continue", true) : action("fork", true)}
 				<Button className="connection-notice-action" data-action="view" onClick={onView}>
 					{t("connection.viewReadOnly")}
 				</Button>

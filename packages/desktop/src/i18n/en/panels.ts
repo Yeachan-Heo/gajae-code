@@ -73,7 +73,7 @@ export const panels = {
 	"panels.activityErrorLastReceived":
 		"The information below is the last received. It does not mean the change succeeded.",
 	"panels.activityReadFailed": "Activity information could not be read. Check the error and refresh again.",
-	"panels.activityDisconnected": "Activity information is not connected. Connect, then refresh.",
+	"panels.activityDisconnected": "Activity information has not been read yet. Refresh to read it.",
 	"panels.activityUnavailable": "Job observation is unavailable",
 	"panels.activitySummaryLabel": "SDK activity summary",
 	"panels.activityCounts": "{monitors} running monitors · {schedules} active schedules",

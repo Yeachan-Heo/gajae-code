@@ -222,10 +222,10 @@ suite("Session connection", () => {
 				badge: "Open in another process",
 				mark: "open in another process",
 			});
-			// Continue here only for a host the broker launched.
+			// A host the broker launched is taken over with Continue here; Fork is for an independent writer.
 			expect(await read("host")).toMatchObject({
 				body: expect.stringContaining("an SDK session host (pid 77)"),
-				actions: ["Fork into a new conversation", "Continue here", "View read-only", "Cancel"],
+				actions: ["Continue here", "View read-only", "Cancel"],
 			});
 			expect((await read("none")).body).toContain("another gjc process");
 			expect(await read("viewing")).toMatchObject({
