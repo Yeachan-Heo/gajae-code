@@ -13,9 +13,34 @@ import {
 import type { OAuthPrompt, OAuthPromptKind } from "@gajae-code/ai/utils/oauth/types";
 import type { AgentSession } from "../session/agent-session";
 import type { SessionManager } from "../session/session-manager";
+import {
+	type CredentialDiscoveryResult,
+	discoverExternalCredentials,
+	type ImportableCredential,
+} from "../setup/credential-import";
+import {
+	type AuthorizationAccount,
+	type AuthorizationAccountRemoved,
+	AuthorizationBrokerManagedError,
+	type AuthorizationImportApplied,
+	type AuthorizationImportCandidate,
+	applyImports,
+	importCandidate,
+	isImportUsable,
+	listAccounts,
+	removeAccount,
+} from "./authorization-accounts";
 
 import type { AuthorizationControlOperation } from "./protocol/client-control-contracts";
 
+export type {
+	AuthorizationAccount,
+	AuthorizationAccountRemoved,
+	AuthorizationImportApplied,
+	AuthorizationImportCandidate,
+	AuthorizationImportResult,
+} from "./authorization-accounts";
+export { AuthorizationBrokerManagedError } from "./authorization-accounts";
 export {
 	AUTHORIZATION_CONTROL_OPERATIONS,
 	AUTHORIZATION_MUTATION_OPERATIONS,
@@ -180,13 +205,22 @@ export type AuthorizationControlResult =
 	| AuthorizationProviderStatus[]
 	| AuthorizationProviderStatus
 	| AuthorizationFlowState
-	| AuthorizationKeyStored;
+	| AuthorizationKeyStored
+	| AuthorizationAccount[]
+	| AuthorizationAccountRemoved
+	| AuthorizationImportCandidate[]
+	| AuthorizationImportApplied;
 
 export interface AuthorizationControlsOptions {
 	/** Trusted host lifetime, not a caller-supplied cancellation capability. */
 	signal?: AbortSignal;
 	deadlineMs?: number;
 	joinMs?: number;
+	/** Trusted host override of external credential discovery (Claude Code, Codex, Kiro CLI). */
+	/** It must stop when the signal aborts (on timeout or close). */
+	discoverCredentials?: (signal: AbortSignal) => Promise<CredentialDiscoveryResult>;
+	/** Bound on one discovery, which may wait on a keychain dialog. Default 30 s. */
+	discoverMs?: number;
 }
 
 interface AuthorizationFlow {
@@ -262,10 +296,19 @@ export class AuthorizationControls {
 	#closed = false;
 	#active: AuthorizationFlow | undefined;
 	#retained: AuthorizationFlow | undefined;
-	#keyTask: Promise<AuthorizationKeyStored> | undefined;
+	/** Key store, account removal or import; one at a time, never beside a flow. */
+	#mutation: Promise<unknown> | undefined;
+	readonly #discoverCredentials: (signal: AbortSignal) => Promise<CredentialDiscoveryResult>;
+	/** Payloads of the latest discovery, addressed by opaque candidate id; never returned. */
+	#imports = new Map<string, ImportableCredential>();
+	readonly #discoverMs: number;
+	/** The running discovery; held until its worker has stopped, not just until its call returned. */
+	#discovery: { abort: AbortController; stopped: Promise<void> } | undefined;
 
 	constructor(session: AgentSession, options: AuthorizationControlsOptions = {}) {
 		if (session.isDisposed || options.signal?.aborted) throw new Error("Authorization service is unavailable");
+		this.#discoverCredentials = options.discoverCredentials ?? (signal => discoverExternalCredentials({ signal }));
+		this.#discoverMs = boundedDuration(options.discoverMs, 30_000, 120_000);
 		this.#deadlineMs = boundedDuration(options.deadlineMs, 300_000, 900_000);
 		this.#joinMs = boundedDuration(options.joinMs, 1000, 10_000);
 		this.#session = session;
@@ -410,6 +453,18 @@ export class AuthorizationControls {
 				case "auth.apiKey.store":
 					requireFields(input, ["provider", "key"]);
 					return await this.#storeKey(this.#provider(input), requireText(input, "key", 32_000));
+				case "auth.accounts.list":
+					requireFields(input, ["provider"]);
+					return listAccounts(this.#session.modelRegistry.authStorage, this.#provider(input));
+				case "auth.accounts.remove":
+					requireFields(input, ["provider", "accountId"]);
+					return await this.#removeAccount(this.#provider(input), requireText(input, "accountId", 32));
+				case "auth.import.discover":
+					requireFields(input, []);
+					return await this.#discoverImports();
+				case "auth.import.apply":
+					requireFields(input, ["ids"]);
+					return await this.#applyImports(input);
 				default:
 					throw new Error("Unknown authorization operation");
 			}
@@ -417,6 +472,7 @@ export class AuthorizationControls {
 			// Reconstruct only our fixed contention error; never pass through dependency text or codes.
 			if (error instanceof AuthorizationBusyError) throw new AuthorizationBusyError();
 			if (error instanceof AuthorizationKeyRejectedError) throw new AuthorizationKeyRejectedError(error.code);
+			if (error instanceof AuthorizationBrokerManagedError) throw new AuthorizationBrokerManagedError();
 			// Neither provider/storage exception text nor request values cross this boundary.
 			throw new Error("Authorization operation failed or is no longer available");
 		}
@@ -527,7 +583,7 @@ export class AuthorizationControls {
 	}
 
 	#start(provider: string, manualCode: boolean): AuthorizationFlowState {
-		if (this.#active || this.#keyTask) throw new AuthorizationBusyError();
+		if (this.#active || this.#mutation) throw new AuthorizationBusyError();
 		if (!this.#status(provider).canEnroll) throw new Error("Provider enrollment is unavailable");
 		const flow: AuthorizationFlow = {
 			state: { id: crypto.randomUUID(), provider, status: "authorizing", stored: this.#status(provider).stored },
@@ -764,14 +820,13 @@ export class AuthorizationControls {
 	async #storeKey(provider: string, key: string): Promise<AuthorizationKeyStored> {
 		if (
 			this.#active ||
-			this.#keyTask ||
+			this.#mutation ||
 			!this.#status(provider).canStoreApiKey ||
 			key.startsWith("!") ||
 			key.trim() !== key
 		)
 			throw new Error("API key storage is unavailable");
-		const task = Promise.resolve().then(async (): Promise<AuthorizationKeyStored> => {
-			this.#assertCurrent();
+		return this.#exclusive(async (): Promise<AuthorizationKeyStored> => {
 			if (getProviderAuthDescriptor(provider).methods.apiKey?.validates) {
 				try {
 					await validateProviderApiKey(provider, key, { signal: this.#signal });
@@ -789,16 +844,116 @@ export class AuthorizationControls {
 			this.#assertCurrent();
 			const stored = this.#session.modelRegistry.authStorage.get(resolveOAuthStorageProvider(provider));
 			if (stored?.type !== "api_key" || stored.key !== key) throw new Error("API key was not stored");
-			const catalogRefreshed = await this.#refreshCatalog(provider);
-			this.#assertCurrent();
-			return { provider, saved: true, catalogRefreshed };
+			return { provider, saved: true, catalogRefreshed: await this.#refreshCatalog(provider) };
 		});
-		this.#keyTask = task;
+	}
+
+	/** Run one credential mutation in the shared slot; the session must still be current before and after. */
+	async #exclusive<T>(run: () => Promise<T>): Promise<T> {
+		if (this.#active || this.#mutation) throw new AuthorizationBusyError();
+		const task = Promise.resolve().then(async () => {
+			this.#assertCurrent();
+			const result = await run();
+			this.#assertCurrent();
+			return result;
+		});
+		this.#mutation = task;
 		try {
 			return await task;
 		} finally {
-			if (this.#keyTask === task) this.#keyTask = undefined;
+			if (this.#mutation === task) this.#mutation = undefined;
 		}
+	}
+
+	async #removeAccount(provider: string, accountId: string): Promise<AuthorizationAccountRemoved> {
+		return this.#exclusive(async () => {
+			await removeAccount(
+				this.#session.modelRegistry.authStorage,
+				this.#session.settings,
+				provider,
+				accountId,
+				this.#session.credentialStoreIdentity,
+			);
+			return { provider, accountId, removed: true, catalogRefreshed: await this.#refreshCatalog(provider) };
+		});
+	}
+
+	/**
+	 * Reads other tools' credential stores and, on macOS, may wait on a keychain dialog: run
+	 * only on an explicit request. It runs outside the mutation slot, one at a time and
+	 * bounded, so a pending dialog never holds sign-in or key storage busy. On timeout or
+	 * close the worker is aborted (killing `security`) and joined; the single-flight slot
+	 * stays taken until the worker has actually stopped.
+	 */
+	async #discoverImports(): Promise<AuthorizationImportCandidate[]> {
+		if (this.#discovery) throw new AuthorizationBusyError();
+		const abort = new AbortController();
+		const timer = setTimeout(() => abort.abort(new Error("Credential discovery timed out")), this.#discoverMs);
+		const worker = Promise.resolve().then(() => this.#discoverCredentials(abort.signal));
+		const stopped = worker.then(
+			() => {},
+			() => {},
+		);
+		const discovery = { abort, stopped };
+		this.#discovery = discovery;
+		void stopped.then(() => {
+			if (this.#discovery === discovery) this.#discovery = undefined;
+		});
+		const aborted = Promise.withResolvers<never>();
+		void aborted.promise.catch(() => {});
+		const onAbort = (): void => aborted.reject(abort.signal.reason);
+		abort.signal.addEventListener("abort", onAbort, { once: true });
+		try {
+			const discovered = await Promise.race([worker, aborted.promise]);
+			this.#assertCurrent();
+			// A key under a provider that never reads a stored key (a Codex OPENAI_API_KEY filed under
+			// openai-codex) would replace its sign-ins and then go unused: it is not offered.
+			const usable = discovered.importable.filter(credential => isImportUsable(credential));
+			this.#imports = new Map(usable.map(credential => [crypto.randomUUID(), credential]));
+			return [...this.#imports].map(([id, credential]) => importCandidate(id, credential));
+		} finally {
+			clearTimeout(timer);
+			abort.signal.removeEventListener("abort", onAbort);
+			// A timed-out (or closed) worker is joined, bounded, before reporting.
+			if (abort.signal.aborted) await this.#joined([stopped]).catch(() => {});
+		}
+	}
+
+	/** Wait for tasks to settle, at most the join bound. */
+	async #joined(tasks: Promise<unknown>[]): Promise<void> {
+		const deadline = Promise.withResolvers<void>();
+		const timer = setTimeout(() => deadline.reject(new Error("Authorization provider did not stop")), this.#joinMs);
+		try {
+			await Promise.race([Promise.allSettled(tasks), deadline.promise]);
+		} finally {
+			clearTimeout(timer);
+		}
+	}
+
+	async #applyImports(input: Record<string, unknown>): Promise<AuthorizationImportApplied> {
+		const ids: unknown = input.ids;
+		if (!Array.isArray(ids) || ids.length === 0 || ids.length > 16 || new Set(ids).size !== ids.length)
+			throw new Error("Invalid authorization input");
+		const selected: [string, ImportableCredential][] = [];
+		for (const id of ids) {
+			const credential = typeof id === "string" ? this.#imports.get(id) : undefined;
+			if (!credential) throw new Error("Invalid authorization input");
+			selected.push([id, credential]);
+		}
+		return this.#exclusive(async () => {
+			const results = await applyImports(
+				this.#session.modelRegistry.authStorage,
+				this.#session.modelRegistry.getAuthStorageOwner(),
+				selected,
+			);
+			for (const [id] of selected) this.#imports.delete(id);
+			const changed = new Set(
+				results.filter(result => result.outcome === "imported").map(result => result.provider),
+			);
+			let catalogRefreshed = changed.size > 0;
+			for (const provider of changed) catalogRefreshed = (await this.#refreshCatalog(provider)) && catalogRefreshed;
+			return { results, catalogRefreshed };
+		});
 	}
 
 	async close(): Promise<void> {
@@ -809,14 +964,14 @@ export class AuthorizationControls {
 		if (flow) this.#stop(flow, "cancelled");
 		const tasks: Promise<unknown>[] = [];
 		if (flow?.task) tasks.push(flow.task);
-		if (this.#keyTask) tasks.push(this.#keyTask);
-		if (tasks.length === 0) return;
-		const deadline = Promise.withResolvers<void>();
-		const timer = setTimeout(() => deadline.reject(new Error("Authorization provider did not stop")), this.#joinMs);
-		try {
-			await Promise.race([Promise.allSettled(tasks), deadline.promise]);
-		} finally {
-			clearTimeout(timer);
+		if (this.#mutation) tasks.push(this.#mutation);
+		const discovery = this.#discovery;
+		if (discovery) {
+			discovery.abort.abort(new Error("Authorization service closed"));
+			tasks.push(discovery.stopped);
 		}
+		this.#imports.clear();
+		if (tasks.length === 0) return;
+		await this.#joined(tasks);
 	}
 }

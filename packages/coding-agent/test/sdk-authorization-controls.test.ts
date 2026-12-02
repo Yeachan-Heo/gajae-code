@@ -825,7 +825,9 @@ describe("SDK secure-local authorization controls", () => {
 			expect(auth.get(configured)).toBeUndefined();
 			const inventory = await customControls.execute("auth.providers.status", {});
 			if (!Array.isArray(inventory)) throw new Error("Expected provider status inventory");
-			expect(inventory.map(status => status.provider)).not.toContain(unconfigured);
+			expect((inventory as AuthorizationProviderStatus[]).map(status => status.provider)).not.toContain(
+				unconfigured,
+			);
 		} finally {
 			await customControls.close();
 			await customSession.dispose();

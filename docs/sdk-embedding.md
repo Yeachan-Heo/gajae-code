@@ -440,7 +440,8 @@ must not authorize selection of a different stored account.
 
 Secure-local hosts register providers through the authorization controls
 (`auth.providers.status`, `auth.status`, `auth.start/read/answer/cancel`,
-`auth.apiKey.store`; see [SDK](sdk.md#secure-local-provider-authorization)).
+`auth.apiKey.store`, `auth.accounts.list/remove`, `auth.import.discover/apply`;
+see [SDK](sdk.md#secure-local-provider-authorization)).
 Each status carries the provider's entry from the `@gajae-code/ai` provider
 auth catalog (`getProviderAuthDescriptor`): `displayName`, `category`
 (`subscription`, `api-key`, `cloud`, `local`, `gateway`, `search-tool`),

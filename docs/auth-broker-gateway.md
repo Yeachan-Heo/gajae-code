@@ -75,6 +75,7 @@ durability are rejected before the listener binds.
 | `GET`  | `/v1/healthz` | none | Liveness + version |
 | `GET`  | `/v1/snapshot` | bearer | Redacted snapshot (refresh tokens replaced by sentinel) |
 | `POST` | `/v1/credential` | bearer | Upsert one OAuth or API-key credential |
+| `POST` | `/v1/credential/if-provider-empty` | bearer | Insert one credential only if the provider has no row (checked in the broker's transaction; never updates) |
 | `POST` | `/v1/credential/:id/refresh` | bearer | Force-refresh one OAuth credential |
 | `POST` | `/v1/credential/:id/disable` | bearer | Disable one credential with a recorded cause |
 | `GET`  | `/v1/usage` | bearer | Aggregate `UsageReport[]` across credentials |
