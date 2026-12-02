@@ -49,14 +49,29 @@ export class ConfigDirectoryError extends Error {
 		super(`Failed to create config directory: ${directory}`);
 		this.name = "ConfigDirectoryError";
 		this.errno = errno;
-		// Provide a path-free operator message that mentions the environment override
+		// Path-free operator message. GJC_CONFIG_DIR is only a directory *name* joined
+		// with the home directory, so it cannot route around a read-only home (#8074).
 		this.operatorMessage =
 			`gjc could not create or write to the configuration directory. ` +
-			`Check that your home directory is writable, or set the GJC_CONFIG_DIR environment variable ` +
-			`to override the default location. ` +
+			`Check that your home directory (or GJC_CODING_AGENT_DIR, if you set it) is writable by your account. ` +
+			`GJC_CONFIG_DIR only renames the directory inside your home directory, so it does not help when the home directory itself is read-only. ` +
 			`Error: ${errno === "EPERM" || errno === "EACCES" ? "Permission denied" : String(errno ?? originalError)}`;
 		this.cause = originalError;
 	}
+}
+
+const CONFIG_DIRECTORY_PERMISSION_ERRNOS = new Set(["EPERM", "EACCES", "EROFS"]);
+
+/**
+ * Wrap a filesystem permission failure (EPERM, EACCES, EROFS) raised while creating
+ * a config directory in a {@link ConfigDirectoryError}. Any other error is returned
+ * as `undefined` so the caller rethrows it unchanged.
+ */
+export function asConfigDirectoryError(error: unknown, directory: string): ConfigDirectoryError | undefined {
+	if (error instanceof ConfigDirectoryError) return error;
+	const errno = (error as { code?: unknown } | undefined)?.code;
+	if (typeof errno !== "string" || !CONFIG_DIRECTORY_PERMISSION_ERRNOS.has(errno)) return undefined;
+	return new ConfigDirectoryError(directory, errno, error);
 }
 
 async function loadInstallationSecret(deps: MachineIdentityDeps): Promise<string> {
