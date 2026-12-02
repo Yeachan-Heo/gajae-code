@@ -22,6 +22,9 @@ const errorWords: Record<DesktopAuthErrorCode, MessageKey> = {
 	cancelled: "providers.errorCancelled",
 	unsafe_url: "providers.errorUnsafeUrl",
 	unavailable: "providers.errorUnavailable",
+	discovery_failed: "providers.errorDiscoveryFailed",
+	already_exists: "providers.errorAlreadyExists",
+	busy: "providers.errorBusy",
 	unknown: "providers.errorUnknown",
 };
 

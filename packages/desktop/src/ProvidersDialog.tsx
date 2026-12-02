@@ -8,6 +8,7 @@ import type {
 	DesktopImportCandidate,
 	DesktopImportResult,
 	DesktopModel,
+	DesktopPresetAddInput,
 	DesktopProviderEndpoint,
 	DesktopProviderPreset,
 	DesktopProviderSetupResult,
@@ -530,14 +531,14 @@ function useProviderAuthorization(connected: boolean, models: readonly DesktopMo
 		discoverImports: () => void discoverImports(),
 		applyImports: (ids: string[]) => void applyImports(ids),
 		retryPresets: loadPresets,
-		addPreset: (presetId: string, apiKey: string | undefined) => {
-			const preset = presets?.presets.find(item => item.id === presetId);
-			void addProvider(presetId, preset?.name ?? presetId, () =>
-				request<DesktopProviderSetupResult>("provider.preset.add", { presetId, ...(apiKey ? { apiKey } : {}) }),
+		addPreset: (input: DesktopPresetAddInput) => {
+			const preset = presets?.presets.find(item => item.id === input.presetId);
+			void addProvider(input.presetId, preset?.name ?? input.presetId, () =>
+				request<DesktopProviderSetupResult>("provider.preset.add", { ...input }),
 			);
 		},
-		addCustom: (input: DesktopCustomProviderInput) =>
-			void addProvider("custom", input.name, () =>
+		addCustom: (input: DesktopCustomProviderInput, name: string) =>
+			void addProvider("custom", name || input.id, () =>
 				request<DesktopProviderSetupResult>("provider.custom.add", { ...input }),
 			),
 	};

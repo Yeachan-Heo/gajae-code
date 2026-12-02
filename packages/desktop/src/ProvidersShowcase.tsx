@@ -234,7 +234,21 @@ function fixturePresets(): DesktopProviderPreset[] {
 			description: t("providers.showcasePresetGatewayDescription"),
 			compatibility: "openai",
 			baseUrl: "https://gateway.example.invalid/v1",
+			requiresBaseUrl: false,
 			needsKey: true,
+			provider: "design-preset-gateway",
+			configured: false,
+		},
+		{
+			id: "design-preset-proxy",
+			name: t("providers.showcasePresetProxy"),
+			description: t("providers.showcasePresetProxyDescription"),
+			compatibility: "openai",
+			baseUrl: null,
+			requiresBaseUrl: true,
+			needsKey: true,
+			provider: "design-preset-proxy",
+			configured: false,
 		},
 		{
 			id: "design-preset-local",
@@ -242,7 +256,10 @@ function fixturePresets(): DesktopProviderPreset[] {
 			description: t("providers.showcasePresetLocalDescription"),
 			compatibility: "anthropic",
 			baseUrl: "http://127.0.0.1:8080",
+			requiresBaseUrl: false,
 			needsKey: false,
+			provider: "design-preset-local",
+			configured: true,
 		},
 	];
 }

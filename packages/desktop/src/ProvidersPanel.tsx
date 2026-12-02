@@ -3,6 +3,7 @@ import type {
 	DesktopAuthState,
 	DesktopCustomProviderInput,
 	DesktopModel,
+	DesktopPresetAddInput,
 	DesktopProviderCategory,
 } from "@gajae-code/desktop-host/protocol";
 import { ChevronDown, ChevronLeft, CircleCheck, LoaderCircle, Search, TriangleAlert } from "lucide-react";
@@ -89,8 +90,9 @@ export interface ProvidersPanelProps {
 	presets?: ProviderPresetsState | null;
 	onRetryPresets?(): void;
 	customState?: ProviderCustomState | null;
-	onAddPreset?(presetId: string, apiKey: string | undefined): void;
-	onAddCustom?(input: DesktopCustomProviderInput): void;
+	onAddPreset?(input: DesktopPresetAddInput): void;
+	/** `name` is the display name the user typed; the Host takes only the id. */
+	onAddCustom?(input: DesktopCustomProviderInput, name: string): void;
 	/** Opens the model picker; absent when there is no conversation to choose a model for. */
 	onChooseModel?(): void;
 }
@@ -625,9 +627,7 @@ function ProviderDetail(
 	const accounts = props.accounts?.provider === row.id ? props.accounts : null;
 	const endpoint = props.endpoint?.provider === row.id ? props.endpoint : null;
 	const { methods } = row;
-	// A local server's key-page sign-in only asks for the optional key the key field already takes,
-	// so it is not offered as a second way in.
-	const signIn = methods.keyless && methods.signIn?.kind === "key-page" ? undefined : methods.signIn;
+	const signIn = methods.signIn;
 	const back = () => props.onSelect(null);
 	const chooseModel = row.models > 0 ? props.onChooseModel : undefined;
 	return (
@@ -782,8 +782,8 @@ function ToolStep(props: ProvidersPanelProps & { tool: ProviderTool; heading: Re
 					heading={props.heading}
 					models={addedModels}
 					onRetryPresets={() => props.onRetryPresets?.()}
-					onAddPreset={(presetId, apiKey) => props.onAddPreset?.(presetId, apiKey)}
-					onAddCustom={input => props.onAddCustom?.(input)}
+					onAddPreset={input => props.onAddPreset?.(input)}
+					onAddCustom={(input, name) => props.onAddCustom?.(input, name)}
 					actions={
 						<SetupDoneActions
 							onDone={props.onDone}

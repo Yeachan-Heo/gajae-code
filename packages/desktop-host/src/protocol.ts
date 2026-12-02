@@ -473,7 +473,14 @@ export type DesktopAuthErrorCode =
 	| "provider_rejected"
 	| "cancelled"
 	| "unsafe_url"
+	/** This build cannot do it at all; retrying would only repeat the refusal. */
 	| "unavailable"
+	/** A server's model list could not be read with the address and key given; nothing was saved. */
+	| "discovery_failed"
+	/** A provider with that id is already set up; adding it again needs `replace`. */
+	| "already_exists"
+	/** Another change to providers is still being saved. */
+	| "busy"
 	| "unknown";
 /** One stored credential of a provider. `label` is an email, an organization or `…last4`, never a secret. */
 export interface DesktopAuthAccount {
@@ -526,18 +533,36 @@ export interface DesktopProviderPreset {
 	name: string;
 	description: string;
 	compatibility: "openai" | "anthropic";
-	baseUrl: string;
+	/** Fixed address, or null when the preset needs one (`requiresBaseUrl`). */
+	baseUrl: string | null;
+	requiresBaseUrl: boolean;
+	/** No key resolves for it yet, so adding it needs one. */
 	needsKey: boolean;
+	/** The provider id the preset adds. */
+	provider: string;
+	/** Already added: adding it again replaces it (`replace: true`). */
+	configured: boolean;
+}
+/** `provider.preset.add` parameters. */
+export interface DesktopPresetAddInput {
+	presetId: string;
+	apiKey?: string;
+	/** Only, and then required, for a preset with `requiresBaseUrl`. */
+	baseUrl?: string;
+	replace?: boolean;
 }
 export interface DesktopCustomProviderInput {
+	/** `^[a-z0-9][a-z0-9._-]{0,63}$`, not a built-in provider id. */
 	id: string;
-	name: string;
 	compatibility: "openai" | "anthropic";
 	baseUrl: string;
-	apiKey?: string;
+	apiKey: string;
+	/** Required unless `discover` asks an OpenAI-compatible server for them. */
 	models?: string[];
-	/** Ask the server for its models instead of (or besides) the listed ones. */
+	/** Ask an OpenAI-compatible server for its models with the key before saving. */
 	discover?: boolean;
+	/** Replace a custom provider with the same id. */
+	replace?: boolean;
 }
 export interface DesktopProviderSetupResult {
 	provider: string;
@@ -546,6 +571,8 @@ export interface DesktopProviderSetupResult {
 /** A provider's current endpoint values and where each one comes from. */
 export interface DesktopProviderEndpoint {
 	provider: string;
+	/** The catalog's fields for the provider; the renderer uses the provider row's own. */
+	fields?: DesktopProviderEndpointField[];
 	values: Record<string, string>;
 	source: Record<string, "models.yml" | "env" | "default">;
 }

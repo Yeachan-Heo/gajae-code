@@ -1,4 +1,8 @@
-import type { DesktopCustomProviderInput, DesktopProviderPreset } from "@gajae-code/desktop-host/protocol";
+import type {
+	DesktopCustomProviderInput,
+	DesktopPresetAddInput,
+	DesktopProviderPreset,
+} from "@gajae-code/desktop-host/protocol";
 import { CircleCheck, LoaderCircle } from "lucide-react";
 import { type ReactNode, type RefObject, useId, useState } from "react";
 import { Button, ErrorBanner } from "./components";
@@ -168,7 +172,20 @@ export function ImportStep({
 	);
 }
 
-/** One ready-made provider: its description and, when it needs one, the key field. */
+/**
+ * An address the SDK accepts for a server: https, or http only for this computer, without
+ * credentials in it.
+ */
+export function serverAddressAllowed(value: string): boolean {
+	if (!validEndpointUrl(value)) return false;
+	const url = new URL(value.trim());
+	return url.protocol === "https:" || ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname);
+}
+
+/**
+ * One ready-made provider: its description, an address field when it needs one, and a key field
+ * when no key is set up for it yet. One already added is replaced, and says so.
+ */
 function PresetCard({
 	preset,
 	locked,
@@ -176,10 +193,17 @@ function PresetCard({
 }: {
 	preset: DesktopProviderPreset;
 	locked: boolean;
-	onAdd(apiKey: string | undefined): void;
+	onAdd(input: Omit<DesktopPresetAddInput, "presetId">): void;
 }) {
 	const keyId = useId();
+	const urlId = useId();
 	const [key, setKey] = useState("");
+	const [baseUrl, setBaseUrl] = useState("");
+	const [urlError, setUrlError] = useState("");
+	const action = preset.configured
+		? t("providers.presetReplace", { name: preset.name })
+		: t("providers.presetAdd", { name: preset.name });
+	const ready = !locked && (!preset.needsKey || !!key.trim()) && (!preset.requiresBaseUrl || !!baseUrl.trim());
 	return (
 		<li className="provider-preset">
 			<form
@@ -187,10 +211,20 @@ function PresetCard({
 				noValidate
 				onSubmit={event => {
 					event.preventDefault();
-					if (locked || (preset.needsKey && !key.trim())) return;
+					if (!ready) return;
+					if (preset.requiresBaseUrl && !serverAddressAllowed(baseUrl)) {
+						setUrlError(t("providers.errorUnsafeUrl"));
+						return;
+					}
 					const submitted = key.trim();
+					// The key never outlives the submit.
 					setKey("");
-					onAdd(submitted || undefined);
+					setUrlError("");
+					onAdd({
+						...(submitted ? { apiKey: submitted } : {}),
+						...(preset.requiresBaseUrl ? { baseUrl: baseUrl.trim() } : {}),
+						...(preset.configured ? { replace: true } : {}),
+					});
 				}}
 			>
 				<span className="provider-account-main">
@@ -202,8 +236,34 @@ function PresetCard({
 								? t("providers.compatibilityAnthropic")
 								: t("providers.compatibilityOpenai")}
 						</span>
+						{preset.configured && <span className="model-role-tag">{t("providers.presetConfigured")}</span>}
 					</span>
 				</span>
+				{preset.requiresBaseUrl && (
+					<div className="provider-field">
+						<label htmlFor={urlId}>{t("providers.customBaseUrl")}</label>
+						<input
+							id={urlId}
+							type="url"
+							autoComplete="off"
+							spellCheck={false}
+							placeholder={t("providers.customBaseUrlPlaceholder")}
+							value={baseUrl}
+							disabled={locked}
+							aria-invalid={urlError ? true : undefined}
+							aria-describedby={urlError ? `${urlId}-error` : undefined}
+							onChange={event => {
+								setBaseUrl(event.target.value);
+								setUrlError("");
+							}}
+						/>
+						{urlError && (
+							<p className="provider-field-error" id={`${urlId}-error`} role="alert">
+								{urlError}
+							</p>
+						)}
+					</div>
+				)}
 				{preset.needsKey ? (
 					<>
 						<label htmlFor={keyId} className="sr-only">
@@ -217,15 +277,15 @@ function PresetCard({
 								disabled={locked}
 								onChange={event => setKey(event.target.value)}
 							/>
-							<Button type="submit" disabled={locked || !key.trim()}>
-								{t("providers.presetAdd", { name: preset.name })}
+							<Button type="submit" disabled={!ready}>
+								{action}
 							</Button>
 						</div>
 					</>
 				) : (
 					<div className="provider-actions">
-						<Button type="submit" disabled={locked}>
-							{t("providers.presetAdd", { name: preset.name })}
+						<Button type="submit" disabled={!ready}>
+							{action}
 						</Button>
 						<span className="provider-hint">{t("providers.presetNoKey")}</span>
 					</div>
@@ -235,17 +295,30 @@ function PresetCard({
 	);
 }
 
-/** The own-server form: a name, an address and the API it speaks; the rest is optional. */
-function CustomForm({ locked, onAdd }: { locked: boolean; onAdd(input: DesktopCustomProviderInput): void }) {
+/**
+ * The own-server form: a name (saved as its short id), an address, the API it speaks, its key,
+ * and model names unless an OpenAI-compatible server is asked for them.
+ */
+function CustomForm({
+	locked,
+	onAdd,
+}: {
+	locked: boolean;
+	/** `name` is the display name the user typed, kept only to report the result. */
+	onAdd(input: DesktopCustomProviderInput, name: string): void;
+}) {
 	const formId = useId();
 	const [name, setName] = useState("");
 	const [baseUrl, setBaseUrl] = useState("");
 	const [compatibility, setCompatibility] = useState<DesktopCustomProviderInput["compatibility"]>("openai");
 	const [apiKey, setApiKey] = useState("");
 	const [models, setModels] = useState("");
-	const [discover, setDiscover] = useState(true);
-	const [errors, setErrors] = useState<{ name?: string; baseUrl?: string }>({});
+	const [discoverChoice, setDiscover] = useState(true);
+	const [replace, setReplace] = useState(false);
+	const [errors, setErrors] = useState<{ name?: string; baseUrl?: string; key?: string; models?: string }>({});
 	const id = customProviderId(name);
+	// Only an OpenAI-compatible server can be asked for its models.
+	const discover = compatibility === "openai" && discoverChoice;
 	const field = (key: string) => `${formId}-${key}`;
 	return (
 		<form
@@ -255,28 +328,39 @@ function CustomForm({ locked, onAdd }: { locked: boolean; onAdd(input: DesktopCu
 			onSubmit={event => {
 				event.preventDefault();
 				if (locked) return;
-				const next = {
-					...(id ? {} : { name: t("providers.customNameInvalid") }),
-					...(validEndpointUrl(baseUrl) ? {} : { baseUrl: t("providers.fieldInvalidUrl") }),
-				};
-				setErrors(next);
-				if (next.name || next.baseUrl) return;
 				const key = apiKey.trim();
 				const listed = models
 					.split(",")
 					.map(item => item.trim())
 					.filter(Boolean);
+				const next = {
+					...(id ? {} : { name: t("providers.customNameInvalid") }),
+					...(serverAddressAllowed(baseUrl)
+						? {}
+						: {
+								baseUrl: validEndpointUrl(baseUrl)
+									? t("providers.errorUnsafeUrl")
+									: t("providers.fieldInvalidUrl"),
+							}),
+					...(key ? {} : { key: t("providers.customKeyRequired") }),
+					...(listed.length || discover ? {} : { models: t("providers.customModelsRequired") }),
+				};
+				setErrors(next);
+				if (Object.keys(next).length) return;
 				// The key never outlives the submit; the other fields stay for a retry.
 				setApiKey("");
-				onAdd({
-					id,
-					name: name.trim(),
-					compatibility,
-					baseUrl: baseUrl.trim(),
-					...(key ? { apiKey: key } : {}),
-					...(listed.length ? { models: listed } : {}),
-					discover,
-				});
+				onAdd(
+					{
+						id,
+						compatibility,
+						baseUrl: baseUrl.trim(),
+						apiKey: key,
+						...(listed.length ? { models: listed } : {}),
+						...(discover ? { discover: true } : {}),
+						...(replace ? { replace: true } : {}),
+					},
+					name.trim(),
+				);
 			}}
 		>
 			<h4 id={field("heading")}>{t("providers.customOwnHeading")}</h4>
@@ -349,32 +433,59 @@ function CustomForm({ locked, onAdd }: { locked: boolean; onAdd(input: DesktopCu
 					placeholder={t("providers.keyPlaceholder")}
 					value={apiKey}
 					disabled={locked}
+					aria-invalid={errors.key ? true : undefined}
+					aria-describedby={errors.key ? field("key-error") : undefined}
 					onChange={event => setApiKey(event.target.value)}
 				/>
+				{errors.key && (
+					<p className="provider-field-error" id={field("key-error")} role="alert">
+						{errors.key}
+					</p>
+				)}
 			</div>
+			{compatibility === "openai" && (
+				<label className="provider-choice">
+					<input
+						type="checkbox"
+						checked={discoverChoice}
+						disabled={locked}
+						onChange={event => setDiscover(event.target.checked)}
+					/>
+					{t("providers.customDiscover")}
+				</label>
+			)}
 			<div className="provider-field">
-				<label htmlFor={field("models")}>{t("providers.customModels")}</label>
+				<label htmlFor={field("models")}>
+					{discover ? t("providers.customModelsOptional") : t("providers.customModels")}
+				</label>
 				<input
 					id={field("models")}
 					autoComplete="off"
 					spellCheck={false}
 					value={models}
 					disabled={locked}
-					aria-describedby={field("models-hint")}
+					aria-invalid={errors.models ? true : undefined}
+					aria-describedby={errors.models ? field("models-error") : field("models-hint")}
 					onChange={event => setModels(event.target.value)}
 				/>
-				<p className="provider-hint" id={field("models-hint")}>
-					{t("providers.customModelsHint")}
-				</p>
+				{errors.models ? (
+					<p className="provider-field-error" id={field("models-error")} role="alert">
+						{errors.models}
+					</p>
+				) : (
+					<p className="provider-hint" id={field("models-hint")}>
+						{t("providers.customModelsHint")}
+					</p>
+				)}
 			</div>
 			<label className="provider-choice">
 				<input
 					type="checkbox"
-					checked={discover}
+					checked={replace}
 					disabled={locked}
-					onChange={event => setDiscover(event.target.checked)}
+					onChange={event => setReplace(event.target.checked)}
 				/>
-				{t("providers.customDiscover")}
+				{t("providers.customReplace")}
 			</label>
 			<div className="provider-actions">
 				<Button type="submit" className="primary" disabled={locked}>
@@ -404,8 +515,8 @@ export function CustomStep({
 	/** Available models of the provider the last add created. */
 	models: number;
 	onRetryPresets(): void;
-	onAddPreset(presetId: string, apiKey: string | undefined): void;
-	onAddCustom(input: DesktopCustomProviderInput): void;
+	onAddPreset(input: DesktopPresetAddInput): void;
+	onAddCustom(input: DesktopCustomProviderInput, name: string): void;
 	actions?: ReactNode;
 }) {
 	const headingId = useId();
@@ -480,7 +591,7 @@ export function CustomStep({
 									key={preset.id}
 									preset={preset}
 									locked={locked || saving}
-									onAdd={apiKey => onAddPreset(preset.id, apiKey)}
+									onAdd={input => onAddPreset({ presetId: preset.id, ...input })}
 								/>
 							))}
 						</ul>

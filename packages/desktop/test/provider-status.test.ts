@@ -189,6 +189,20 @@ describe("provider status projection", () => {
 		const keyless = { keyless: true as const };
 		const row = projectProviders([provider("local", { methods: keyless })], [], null, new Set()).available[0]!;
 		expect(row).toMatchObject({ methods: keyless, canSignIn: false, canStoreKey: false });
+		// A method the Host would refuse is not offered, whatever the catalog describes.
+		const apiKey = { required: true, validates: false, envVars: [] };
+		const described = { signIn: { kind: "browser" as const }, apiKey };
+		expect(
+			providerMethods(provider("refused", { methods: described, canSignIn: false, canStoreKey: false })),
+		).toEqual({});
+		// A local server's key-page sign-in is the key field again, so it is not offered twice.
+		expect(
+			providerMethods(
+				provider("ollama", {
+					methods: { keyless: true, signIn: { kind: "key-page" }, apiKey: { ...apiKey, required: false } },
+				}),
+			),
+		).toEqual({ keyless: true, apiKey: { ...apiKey, required: false } });
 	});
 
 	test("derives a custom provider id and accepts only http(s) endpoint addresses", () => {
