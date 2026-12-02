@@ -1581,23 +1581,6 @@ function extractLlamaCppInputCapabilities(payload: Record<string, unknown>): ("t
 	return modalities.vision === true ? ["text", "image"] : ["text"];
 }
 
-function extractGoogleOAuthToken(value: string | undefined): string | undefined {
-	if (!isAuthenticated(value)) return undefined;
-	try {
-		const parsed = JSON.parse(value) as { token?: unknown };
-		if (Object.hasOwn(parsed, "token")) {
-			if (typeof parsed.token !== "string") {
-				return undefined;
-			}
-			const token = parsed.token.trim();
-			return token.length > 0 ? token : undefined;
-		}
-	} catch {
-		// OAuth values for Google providers are expected to be JSON, but custom setups may already provide raw token.
-	}
-	return value;
-}
-
 function getOAuthCredentialsForProvider(authStorage: AuthStorage, provider: string): OAuthCredential[] {
 	const providerEntry = authStorage.getAll()[resolveOAuthStorageProvider(provider)];
 	if (!providerEntry) return [];
@@ -1616,35 +1599,6 @@ export function extractGoogleOAuthProjectId(value: string | undefined, accessTok
 	} catch {
 		return undefined;
 	}
-}
-
-function resolveGoogleOAuthProjectId(
-	authStorage: AuthStorage,
-	provider: string,
-	accessToken: string,
-	rawValue?: string,
-	sessionId?: string,
-	owner?: object,
-): string | undefined {
-	const configuredProjectId = extractGoogleOAuthProjectId(rawValue, accessToken);
-	if (authStorage.getEffectiveCredentialType(provider, sessionId, owner ? { owner } : undefined) !== "oauth") {
-		return configuredProjectId;
-	}
-	const selector = authStorage.resolveEffectiveCredentialSelector(provider, sessionId);
-	if (selector) {
-		const selectedCredential = authStorage.getOAuthCredential(provider, sessionId, owner ? { owner } : undefined);
-		if (selectedCredential?.access !== accessToken) return configuredProjectId;
-		return selectedCredential.projectId?.trim() || configuredProjectId;
-	}
-	const matchingCredentials = getOAuthCredentialsForProvider(authStorage, provider).filter(
-		credential => credential.access === accessToken,
-	);
-	if (matchingCredentials.length === 0) return configuredProjectId;
-	const projectId = matchingCredentials[0]?.projectId?.trim();
-	if (matchingCredentials.some(credential => (credential.projectId?.trim() ?? "") !== (projectId ?? ""))) {
-		return configuredProjectId;
-	}
-	return projectId || configuredProjectId;
 }
 
 function resolveOAuthAccountIdForAccessToken(
