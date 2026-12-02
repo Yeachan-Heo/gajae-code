@@ -1,5 +1,5 @@
 /** ZenMux login flow (API key paste, validated via /models). */
-import { createApiKeyLogin } from "./api-key-login";
+import { createApiKeyLogin, MODELS_ENDPOINT_KEY_VALIDATIONS } from "./api-key-login";
 
 export const loginZenMux = createApiKeyLogin({
 	providerLabel: "ZenMux",
@@ -7,9 +7,5 @@ export const loginZenMux = createApiKeyLogin({
 	instructions: "Create or copy your ZenMux API key",
 	promptMessage: "Paste your ZenMux API key",
 	placeholder: "sk-...",
-	validation: {
-		kind: "models-endpoint",
-		provider: "ZenMux",
-		modelsUrl: "https://zenmux.ai/api/v1/models",
-	},
+	validation: MODELS_ENDPOINT_KEY_VALIDATIONS.zenmux,
 });

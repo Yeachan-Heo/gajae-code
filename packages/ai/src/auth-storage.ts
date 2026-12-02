@@ -42,6 +42,7 @@ import type {
 	OAuthController,
 	OAuthCredentials,
 	OAuthLoginOptions,
+	OAuthPrompt,
 	OAuthProvider,
 	OAuthProviderId,
 } from "./utils/oauth/types";
@@ -4533,7 +4534,7 @@ export class AuthStorage {
 			/** onAuth is required by auth-storage but optional in OAuthController */
 			onAuth: (info: { url: string; instructions?: string }) => void;
 			/** onPrompt is required for some providers (github-copilot, OpenAI code provider) */
-			onPrompt: (prompt: { message: string; placeholder?: string }) => Promise<string>;
+			onPrompt: (prompt: OAuthPrompt) => Promise<string>;
 		},
 		options: OAuthLoginOptions = {},
 	): Promise<void> {
@@ -4542,7 +4543,8 @@ export class AuthStorage {
 			const newCredential: ApiKeyCredential = { type: "api_key", key: apiKey };
 			await this.set(provider, newCredential);
 		};
-		const manualCodeInput = () => ctrl.onPrompt({ message: "Paste the authorization code (or full redirect URL):" });
+		const manualCodeInput = () =>
+			ctrl.onPrompt({ message: "Paste the authorization code (or full redirect URL):", kind: "code" });
 
 		switch (provider) {
 			case "opencodex": {
@@ -4595,6 +4597,7 @@ export class AuthStorage {
 					const answer = await ctrl.onPrompt({
 						message: `${warningMessage}\n\nContinue with Gemini CLI OAuth authorization? (yes/no)`,
 						allowEmpty: false,
+						kind: "text",
 					});
 					const confirmed = /^(yes|y)$/i.test(answer);
 					if (!confirmed) {
@@ -4742,7 +4745,8 @@ export class AuthStorage {
 				credentials = await loginGlmZcode({
 					...ctrl,
 					onManualCodeInput:
-						ctrl.onManualCodeInput ?? (() => ctrl.onPrompt({ message: GLM_ZCODE_MANUAL_INPUT_PROMPT })),
+						ctrl.onManualCodeInput ??
+						(() => ctrl.onPrompt({ message: GLM_ZCODE_MANUAL_INPUT_PROMPT, kind: "code" })),
 				});
 				break;
 			}

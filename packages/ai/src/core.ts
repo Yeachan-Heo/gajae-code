@@ -17,6 +17,7 @@ export * from "./model-cache";
 export * from "./model-manager";
 export * from "./model-thinking";
 export * from "./models";
+export * from "./provider-auth-catalog";
 export * from "./provider-diagnostic";
 export * from "./provider-models";
 export {
@@ -34,6 +35,8 @@ export * from "./utils/fallback-transport";
 export * from "./utils/oauth";
 export type {
 	OAuthCredentials,
+	OAuthPrompt,
+	OAuthPromptKind,
 	OAuthProvider,
 	OAuthProviderId,
 	OAuthProviderInfo,
