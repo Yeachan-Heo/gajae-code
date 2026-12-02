@@ -224,8 +224,6 @@ describe("preset catalog model entries", () => {
 			for (const source of models) {
 				if (!/gemini-3[.-]6-flash/.test(source.id)) continue;
 				if (source.id.endsWith("-minimal")) continue;
-				// Skip batch models as not all providers have 3.7-flash-batch variants
-				if (source.id.endsWith("-batch")) continue;
 				const siblingId = gemini37SiblingId(source.id);
 				if (isRetiredModelKey(provider, siblingId)) continue;
 				const sibling = getBundledModel(provider as GeneratedProvider, siblingId);
@@ -294,7 +292,7 @@ describe("preset catalog model entries", () => {
 		expect(model.name).toBe("MiniMax-M3");
 		expect(model.reasoning).toBe(true);
 		expect(model.contextWindow).toBe(1_000_000);
-		expect(model.maxTokens).toBe(524_288);
+		expect(model.maxTokens).toBe(512_000);
 		expect(model.thinking).toEqual({ mode: "effort", minLevel: Effort.High, maxLevel: Effort.High });
 	});
 

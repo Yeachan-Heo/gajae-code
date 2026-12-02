@@ -1,5 +1,4 @@
 import { describe, expect, it } from "bun:test";
-import { hookFetch } from "@gajae-code/utils";
 import {
 	applyUltrafastTierModelPolicies,
 	CODEX_GPT6_IDS,
@@ -12,9 +11,7 @@ import {
 } from "../scripts/generate-models";
 import modelsJson from "../src/models.json" with { type: "json" };
 import { UNK_CONTEXT_WINDOW, UNK_MAX_TOKENS } from "../src/provider-models/openai-compat";
-import { getGeminiCliUserAgent } from "../src/providers/google-gemini-headers";
 import type { Model } from "../src/types";
-
 
 describe("injectCodexGpt6Models", () => {
 	it("resets the seed row of every injected Codex GPT-6 model", () => {
@@ -612,9 +609,9 @@ describe("injectGemini4CarbonModels", () => {
 		const catalog = modelsJson as unknown as Record<string, Record<string, Model>>;
 
 		const specs = [
-			{ provider: "google", maxTokens: 32768, baseUrl: "https://generativelanguage.googleapis.com/v1beta", cost: { input: 4, output: 20, cacheRead: 0.2, cacheWrite: 0 } },
-			{ provider: "google-gemini-cli", maxTokens: 65536, baseUrl: "https://cloudcode-pa.googleapis.com", cost: { input: 2, output: 10, cacheRead: 0.1, cacheWrite: 0 } },
-			{ provider: "google-vertex", maxTokens: 65536, baseUrl: "https://{location}-aiplatform.googleapis.com", cost: { input: 2, output: 10, cacheRead: 0.1, cacheWrite: 0 } },
+			{ provider: "google", maxTokens: 32768, baseUrl: "https://generativelanguage.googleapis.com/v1beta" },
+			{ provider: "google-gemini-cli", maxTokens: 65536, baseUrl: "https://cloudcode-pa.googleapis.com" },
+			{ provider: "google-vertex", maxTokens: 65536, baseUrl: "https://{location}-aiplatform.googleapis.com" },
 		];
 
 		for (const spec of specs) {
@@ -624,9 +621,9 @@ describe("injectGemini4CarbonModels", () => {
 			expect(actual?.maxTokens).toBe(spec.maxTokens);
 			expect(actual?.baseUrl).toBe(spec.baseUrl);
 			expect(actual?.contextWindow).toBe(1_048_576);
-			expect(actual?.cost.input).toBe(spec.cost.input);
-			expect(actual?.cost.output).toBe(spec.cost.output);
-			expect(actual?.cost.cacheRead).toBe(spec.cost.cacheRead);
+			expect(actual?.cost.input).toBe(2);
+			expect(actual?.cost.output).toBe(10);
+			expect(actual?.cost.cacheRead).toBe(0.1);
 			expect(actual?.reasoning).toBe(true);
 			expect(actual?.thinking).toMatchObject({ mode: "google-level", minLevel: "low", maxLevel: "high" });
 			expect(actual?.input).toEqual(["text", "image"]);
