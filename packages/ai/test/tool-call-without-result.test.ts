@@ -9,10 +9,10 @@ import { e2eApiKey, resolveApiKey } from "./oauth";
 const oauthTokens = await Promise.all([
 	resolveApiKey("anthropic"),
 	resolveApiKey("github-copilot"),
-	resolveApiKey("google-gemini-cli"),
+	resolveApiKey("google"),
 	resolveApiKey("openai-codex"),
 ]);
-const [anthropicOAuthToken, githubCopilotToken, geminiCliToken, openaiCodexToken] = oauthTokens;
+const [anthropicOAuthToken, githubCopilotToken, googleToken, openaiCodexToken] = oauthTokens;
 
 // Simple calculate tool
 const calculateSchema = z.object({
@@ -237,12 +237,12 @@ describe("Tool Call Without Result Tests", () => {
 		);
 	});
 
-	describe("Google Gemini CLI Provider", () => {
-		it.skipIf(!geminiCliToken)(
+	describe("Google Provider", () => {
+		it.skipIf(!googleToken)(
 			"gemini-2.5-flash - should filter out tool calls without corresponding tool results",
 			async () => {
-				const model = getBundledModel("google-gemini-cli", "gemini-2.5-flash");
-				await testToolCallWithoutResult(model, { apiKey: geminiCliToken });
+				const model = getBundledModel("google", "gemini-2.5-flash");
+				await testToolCallWithoutResult(model, { apiKey: googleToken });
 			},
 			{ retry: 3, timeout: 30000 },
 		);

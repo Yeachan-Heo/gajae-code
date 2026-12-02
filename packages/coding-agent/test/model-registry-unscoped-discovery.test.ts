@@ -1,14 +1,13 @@
-import { afterEach, beforeEach, describe, expect, test, vi } from "bun:test";
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { extractGoogleOAuthProjectId, ModelRegistry } from "@gajae-code/coding-agent/config/model-registry";
+import { extractGoogleOAuthProjectId } from "@gajae-code/coding-agent/config/model-registry";
 import { resetSettingsForTest } from "@gajae-code/coding-agent/config/settings";
 import { AuthStorage } from "@gajae-code/coding-agent/session/auth-storage";
-import { hookFetch, Snowflake } from "@gajae-code/utils";
+import { Snowflake } from "@gajae-code/utils";
 
 let tempDir: string;
-let modelsJsonPath: string;
 let authStorage: AuthStorage;
 let previousPresetRegistryDisabled: string | undefined;
 
@@ -18,7 +17,6 @@ beforeEach(async () => {
 	Bun.env.GJC_MODEL_PRESET_REGISTRY_DISABLED = "true";
 	tempDir = path.join(os.tmpdir(), `pi-test-unscoped-discovery-${Snowflake.next()}`);
 	fs.mkdirSync(tempDir, { recursive: true });
-	modelsJsonPath = path.join(tempDir, "models.json");
 	authStorage = await AuthStorage.create(path.join(tempDir, "testauth.db"));
 });
 

@@ -8,10 +8,10 @@ import { e2eApiKey, resolveApiKey } from "./oauth";
 const oauthTokens = await Promise.all([
 	resolveApiKey("anthropic"),
 	resolveApiKey("github-copilot"),
-	resolveApiKey("google-gemini-cli"),
+	resolveApiKey("google"),
 	resolveApiKey("openai-codex"),
 ]);
-const [anthropicOAuthToken, githubCopilotToken, geminiCliToken, openaiCodexToken] = oauthTokens;
+const [anthropicOAuthToken, githubCopilotToken, googleToken, openaiCodexToken] = oauthTokens;
 
 async function testTokensOnAbort<TApi extends Api>(llm: Model<TApi>, options: OptionsForApi<TApi> = {}) {
 	const context: Context = {
@@ -206,12 +206,12 @@ describe("Token Statistics on Abort", () => {
 		);
 	});
 
-	describe("Google Gemini CLI Provider", () => {
-		it.skipIf(!geminiCliToken)(
+	describe("Google Provider", () => {
+		it.skipIf(!googleToken)(
 			"gemini-2.5-flash - should include token stats when aborted mid-stream",
 			async () => {
-				const llm = getBundledModel("google-gemini-cli", "gemini-2.5-flash");
-				await testTokensOnAbort(llm, { apiKey: geminiCliToken });
+				const llm = getBundledModel("google", "gemini-2.5-flash");
+				await testTokensOnAbort(llm, { apiKey: googleToken });
 			},
 			{ retry: 3, timeout: 30000 },
 		);

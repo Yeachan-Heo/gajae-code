@@ -1,6 +1,7 @@
 import { describe, expect, it } from "bun:test";
 import type { TJsonSchema } from "@gajae-code/ai/types";
 import { normalizeSchemaForGoogle } from "@gajae-code/ai/utils/schema";
+
 describe("normalizeSchemaForGoogle parity with python-genai process_schema", () => {
 	// Mirrors python-genai test_schema.py::test_schema_with_no_null_fields_is_unchanged
 	it("leaves anyOf alone when no variant has type null", () => {

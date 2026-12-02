@@ -34,14 +34,7 @@ describe("provider auth catalog", () => {
 	});
 
 	it("gives no stored-key method to providers whose stored key is never used or has the wrong shape", () => {
-		for (const id of [
-			"openai-codex",
-			"openai-codex-device",
-			"google-gemini-cli",
-			"amazon-bedrock",
-			"opencodex",
-			"perplexity",
-		]) {
+		for (const id of ["openai-codex", "openai-codex-device", "amazon-bedrock", "opencodex", "perplexity"]) {
 			expect(getProviderAuthDescriptor(id).methods.apiKey).toBeUndefined();
 		}
 		expect(getProviderAuthDescriptor("amazon-bedrock").methods.external?.hint).toContain("AWS_REGION");

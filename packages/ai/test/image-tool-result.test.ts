@@ -11,10 +11,10 @@ import { e2eApiKey, resolveApiKey } from "./oauth";
 const oauthTokens = await Promise.all([
 	resolveApiKey("anthropic"),
 	resolveApiKey("github-copilot"),
-	resolveApiKey("google-gemini-cli"),
+	resolveApiKey("google"),
 	resolveApiKey("openai-codex"),
 ]);
-const [anthropicOAuthToken, githubCopilotToken, geminiCliToken, openaiCodexToken] = oauthTokens;
+const [anthropicOAuthToken, githubCopilotToken, googleToken, openaiCodexToken] = oauthTokens;
 
 /**
  * Test that tool results containing only images work correctly across all providers.
@@ -381,21 +381,21 @@ describe("Tool Results with Images", () => {
 		);
 	});
 
-	describe("Google Gemini CLI Provider", () => {
-		it.skipIf(!geminiCliToken)(
+	describe("Google Provider", () => {
+		it.skipIf(!googleToken)(
 			"gemini-2.5-flash - should handle tool result with only image",
 			async () => {
-				const llm = getBundledModel("google-gemini-cli", "gemini-2.5-flash");
-				await handleToolWithImageResult(llm, { apiKey: geminiCliToken });
+				const llm = getBundledModel("google", "gemini-2.5-flash");
+				await handleToolWithImageResult(llm, { apiKey: googleToken });
 			},
 			{ retry: 3, timeout: 30000 },
 		);
 
-		it.skipIf(!geminiCliToken)(
+		it.skipIf(!googleToken)(
 			"gemini-2.5-flash - should handle tool result with text and image",
 			async () => {
-				const llm = getBundledModel("google-gemini-cli", "gemini-2.5-flash");
-				await handleToolWithTextAndImageResult(llm, { apiKey: geminiCliToken });
+				const llm = getBundledModel("google", "gemini-2.5-flash");
+				await handleToolWithTextAndImageResult(llm, { apiKey: googleToken });
 			},
 			{ retry: 3, timeout: 30000 },
 		);
