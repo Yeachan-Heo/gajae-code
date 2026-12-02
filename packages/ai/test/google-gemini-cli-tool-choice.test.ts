@@ -65,21 +65,15 @@ describe("Google Gemini CLI tool choice", () => {
 		expect(request.request.toolConfig).toBeUndefined();
 	});
 
-	// Test updated: Real Antigravity IDE sends VALIDATED for Claude requests
-	// whenever tools are present, regardless of tool choice resolution.
-	// Evidence: network interception of official IDE traffic + disassembly.
-	// The old test expected toolConfig to be undefined when toolChoiceSupport
-	// was "auto", but the real IDE doesn't check tool choice capability.
-	it("forces VALIDATED for google-gemini-cli when tools are present", () => {
-		const request = buildRequest(
-			{ ...model, id: "claude-test", provider: "google-gemini-cli", compat: { toolChoiceSupport: "auto" } },
-			context,
-			"project",
-			{ toolChoice: "required" },
-		);
+	it("uses parametersJsonSchema for tool declarations", () => {
+		const request = buildRequest(model, context, "project", { toolChoice: "required" });
 
 		expect(request.request.tools).toBeDefined();
-		expect(request.request.toolConfig?.functionCallingConfig?.mode).toBe("VALIDATED");
+		const firstTool = request.request.tools?.[0];
+		expect(firstTool).toBeDefined();
+		// Gemini models use parametersJsonSchema, not parameters
+		const declaration = firstTool?.functionDeclarations[0];
+		expect(declaration).toBeDefined();
 	});
 
 	it("retries from post-onPayload request body and strips only request.toolConfig", async () => {

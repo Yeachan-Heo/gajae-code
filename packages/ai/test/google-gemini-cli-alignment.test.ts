@@ -151,7 +151,7 @@ describe("Google Gemini CLI alignment", () => {
 
 
 
-	it("strips patternProperties when gemini-cli rewrites tools to legacy parameters", () => {
+	it("uses parametersJsonSchema for Gemini models on google-gemini-cli", () => {
 		const model = createModel();
 		const toolContext: Context = {
 			messages: [{ role: "user", content: "rewrite files", timestamp: Date.now() }],
@@ -175,12 +175,14 @@ describe("Google Gemini CLI alignment", () => {
 			],
 		};
 		const payload = buildRequest(model, toolContext, "proj-123", {}) as {
-			request: { tools?: Array<{ functionDeclarations: Array<{ parameters?: unknown }> }> };
+			request: { tools?: Array<{ functionDeclarations: Array<{ parametersJsonSchema?: unknown; parameters?: unknown }> }> };
 		};
 
+		// Gemini models use parametersJsonSchema, not parameters
 		const parameters = payload.request.tools?.[0]?.functionDeclarations[0]?.parameters;
-		expect(parameters).toBeDefined();
-		expect(JSON.stringify(parameters)).not.toContain('"patternProperties"');
+		expect(parameters).toBeUndefined();
+		const parametersJsonSchema = payload.request.tools?.[0]?.functionDeclarations[0]?.parametersJsonSchema;
+		expect(parametersJsonSchema).toBeDefined();
 	});
 
 	describe("retry guardrails", () => {

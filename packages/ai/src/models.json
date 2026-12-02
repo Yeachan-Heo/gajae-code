@@ -35507,9 +35507,9 @@
 			"baseUrl": "https://api.kilo.ai/api/gateway",
 			"contextWindow": 262144,
 			"cost": {
-				"input": 0.036,
-				"output": 0.053,
-				"cacheRead": 0.032999999999999995,
+				"input": 0.042499999999999996,
+				"output": 0.0625,
+				"cacheRead": 0.03825,
 				"cacheWrite": 0
 			},
 			"id": "qwen/qwen3.5-9b",
@@ -94204,9 +94204,9 @@
 			"baseUrl": "https://openrouter.ai/api/v1",
 			"contextWindow": 262144,
 			"cost": {
-				"input": 0.12,
-				"output": 0.8999999999999999,
-				"cacheRead": 0.108,
+				"input": 0.117,
+				"output": 0.878,
+				"cacheRead": 0.105,
 				"cacheWrite": 0
 			},
 			"id": "qwen/qwen3.6-35b-a3b",
