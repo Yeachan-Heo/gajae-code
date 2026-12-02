@@ -367,6 +367,36 @@ describe.if(ownershipPeersSupported)("the app and a terminal on one session", ()
 		expect(handOver.mock.calls[1]?.[2]).toMatchObject({ surface: "app" });
 	}, 60_000);
 
+	test("Continue here that fails to open keeps the held card and says why in words", async () => {
+		const h = await fixture();
+		await h.restart();
+		const host = await holdInTerminal(h.sdkSessionId);
+		vi.spyOn(sdk, "checkSessionHandover").mockImplementation(async error => ({
+			error,
+			target: {
+				sessionId: error.sessionId,
+				agentDir: h.agentDir,
+				cwd: h.projectDir,
+				endpointGeneration: 1,
+				endpointIncarnation: "fixture",
+			},
+		}));
+		vi.spyOn(sdk, "handOverSession").mockResolvedValue({ kind: "closed", claim: undefined });
+		await h.call("session.select", { sessionId: h.session.id });
+		for (let attempt = 0; attempt < 100 && !h.snapshot().sessions[0]?.connection?.handover; attempt++)
+			await Bun.sleep(20);
+		expect(h.snapshot().sessions[0]?.connection).toMatchObject({ state: "held", handover: true });
+		// The open after the handover fails its ownership check: its operator text, not the machine code.
+		vi.spyOn(sdk, "createEmbeddedAgentSession").mockRejectedValueOnce(
+			new sdk.SessionOwnershipError("owners_directory_unsafe"),
+		);
+		await expect(h.call("session.continue", { sessionId: h.session.id })).rejects.toThrow(
+			"gjc could not check safely whether another process has this session open",
+		);
+		expect(h.snapshot().sessions[0]?.connection).toMatchObject({ state: "held", handover: true });
+		await host.kill();
+	}, 60_000);
+
 	test("when the holder changes while Continue here is looked up, the row and the handover name the new one", async () => {
 		const h = await fixture();
 		await h.restart();

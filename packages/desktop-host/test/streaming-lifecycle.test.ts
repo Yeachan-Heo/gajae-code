@@ -20,6 +20,7 @@ import { AgentSession } from "@gajae-code/coding-agent/session/agent-session";
 import { EventBus } from "@gajae-code/coding-agent/utils/event-bus";
 import { getAgentDir, setAgentDir } from "@gajae-code/utils";
 import { createSdkRunCapability } from "../../coding-agent/src/sdk/host/sdk-run-capability";
+import { noteSessionOwnershipFailOpen } from "../../coding-agent/src/session/session-ownership";
 import { DeliveryJournal } from "../src/delivery-journal";
 import { DesktopHost } from "../src/host";
 import {
@@ -2038,6 +2039,45 @@ describe("desktop streaming lifecycle", () => {
 			"second answer",
 		]);
 		expect(after?.status).toBe("done");
+	});
+
+	test("the session's own notices show in its conversation, warnings as errors", async () => {
+		const { snapshot, sdk } = await launch();
+		sdk.emitNotice("warning", "the lock timed out, so this turn runs without a claim", "session-ownership");
+		sdk.emitNotice("info", "a background note");
+		let messages = (await snapshot()).sessions[0]?.messages ?? [];
+		for (let i = 0; i < 200 && messages.length < 2; i++) {
+			await Bun.sleep(5);
+			messages = (await snapshot()).sessions[0]?.messages ?? [];
+		}
+		expect(messages).toEqual([
+			expect.objectContaining({
+				role: "system",
+				text: "the lock timed out, so this turn runs without a claim",
+				isError: true,
+			}),
+			expect.objectContaining({ role: "system", text: "a background note", isError: false }),
+		]);
+	});
+
+	test("the once-per-process notice that claims could not lock shows in the conversation being opened", async () => {
+		const { call, project, snapshot } = await launch();
+		// As a claim made while the conversation opens would raise it, on a filesystem without locks.
+		// Raised once per process: no other test in this file expects it.
+		noteSessionOwnershipFailOpen("unavailable", "ENOLCK", "app", () => true);
+		const opened = await call<DesktopSession>("session.create", { projectId: project.id });
+		let messages = (await snapshot()).sessions.find(session => session.id === opened.id)?.messages ?? [];
+		for (let i = 0; i < 200 && messages.length === 0; i++) {
+			await Bun.sleep(5);
+			messages = (await snapshot()).sessions.find(session => session.id === opened.id)?.messages ?? [];
+		}
+		expect(messages).toEqual([
+			expect.objectContaining({
+				role: "system",
+				text: "GJC can't check whether other processes have sessions open on this system (the filesystem offers no usable lock: ENOLCK). Sessions open as before.",
+				isError: true,
+			}),
+		]);
 	});
 
 	test("editing a prompt rewinds like /tree and its revisions switch between branches", async () => {

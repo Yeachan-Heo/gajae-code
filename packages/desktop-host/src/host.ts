@@ -40,6 +40,7 @@ import {
 	isTranscriptBusy,
 	type JobObservationSnapshot,
 	listEmbeddedProjectSessions,
+	operatorErrorMessage,
 	probeSessionOwners,
 	type QueuedInputSubmission,
 	readEmbeddedTranscriptHistory,
@@ -60,6 +61,7 @@ import {
 	type SlashCommandRuntime,
 	sdkEndpointAttachedClients,
 	sessionOwnerHolderPhrase,
+	setSessionOwnershipNoticeSink,
 	validateEmbeddedConfigPatch,
 } from "@gajae-code/coding-agent/sdk";
 import { getAgentDir, getSessionsDir, logger, pathIdentityKey, setAgentDir } from "@gajae-code/utils";
@@ -566,6 +568,8 @@ function heldRefusal(error: unknown): SessionHeldError | undefined {
 	const cause = error instanceof Error ? error.cause : undefined;
 	return cause instanceof SessionHeldError ? cause : undefined;
 }
+/** The Host whose sink receives the SDK's process-wide ownership notice; a later Host takes it over. */
+let noticeSinkOwner: object | undefined;
 /** A write refused because another gjc process held the transcript's write lock past the wait. */
 const TRANSCRIPT_BUSY =
 	"Another gjc process was writing this conversation's transcript, so the app's change was not saved. Try again.";
@@ -813,6 +817,11 @@ export class DesktopHost {
 	#viewOwners = new WeakMap<SavedSession, symbol>();
 	/** Unpublished SDK ownership, retained until publication or proven disposal. */
 	#candidates = new Set<SessionCandidate>();
+	/**
+	 * The SDK's notice that claims could not lock (Windows, a filesystem without locks, a stalled lock),
+	 * raised once per process while a conversation opens: shown in the next conversation built.
+	 */
+	#ownershipNotices: string[] = [];
 	/** Retired publications remain owned even after their catalog/live entry is removed. */
 	#retiredLive = new Set<LiveSession>();
 	/** Failed publication callers own catalog compensation, including on later cleanup retries. */
@@ -940,7 +949,9 @@ export class DesktopHost {
 		return text;
 	}
 	#error(error: unknown): string {
-		return this.#redact(error instanceof Error ? error.message : "Operation failed").slice(0, 1000);
+		// A session refusal's machine code (`session_ownership_failed: …`) reads as its operator text,
+		// after any failure of the wrapper's own.
+		return this.#redact(operatorErrorMessage(error, "Operation failed")).slice(0, 1000);
 	}
 	/**
 	 * A stderr diagnostic: the Host's safe error description (message only, known secrets redacted,
@@ -966,6 +977,11 @@ export class DesktopHost {
 		if (process.env.GJC_DESKTOP_ISOLATED === "1")
 			await fs.mkdir(path.join(this.dataDir, "home"), { recursive: true, mode: 0o700 });
 		setAgentDir(agentDir);
+		// The SDK would write it to this process's stderr, which a launched app shows nobody.
+		noticeSinkOwner = this;
+		setSessionOwnershipNoticeSink(message => {
+			if (!this.#closed) this.#ownershipNotices.push(message);
+		});
 		// Ask the broker about owner-routed close now that the agent directory is settled, so the
 		// answer is ready before the first conversation opens (`#ownerCloseAnswer`).
 		if (this.#remoteControl) void this.#ownerCloseAnswer();
@@ -1519,6 +1535,8 @@ export class DesktopHost {
 			if (outcome.kind === "refused") throw new Error(outcome.message);
 			cover = outcome.claim;
 		}
+		const handover = this.#handover.has(metadata.id);
+		const released = this.#released.has(metadata.id) ? { holder: this.#released.get(metadata.id) } : undefined;
 		try {
 			this.#held.delete(metadata.id);
 			this.#handover.delete(metadata.id);
@@ -1529,6 +1547,11 @@ export class DesktopHost {
 		} catch (error) {
 			// Still (or again) held: an answer, shown by the row itself.
 			if (!(error instanceof HeldElsewhere)) {
+				// Any other failure opened nothing: the row keeps the state it had, so its held card
+				// (or its released state) stays and Continue here can be tried again.
+				if (refusal && !this.#held.has(metadata.id)) this.#held.set(metadata.id, refusal);
+				if (handover) this.#handover.add(metadata.id);
+				if (released && !this.#released.has(metadata.id)) this.#released.set(metadata.id, released.holder);
 				this.#emitRow(metadata);
 				throw error;
 			}
@@ -1869,6 +1892,16 @@ export class DesktopHost {
 			...(remote ? { remote } : {}),
 		};
 		this.#candidates.add(candidate);
+		for (const message of this.#ownershipNotices.splice(0))
+			candidate.notices.push({
+				anchor: 0,
+				message: {
+					id: crypto.randomUUID(),
+					role: "system",
+					text: this.#redact(message).slice(0, TEXT_LIMIT),
+					isError: true,
+				},
+			});
 		try {
 			if (result.modelProfileWarning)
 				candidate.notices.push({
@@ -1984,6 +2017,9 @@ export class DesktopHost {
 			)
 				live.remoteActivityAt = Date.now();
 			if (event.type === "agent_end") this.#endedTurns.add(live.metadata.id);
+			// The session's own notices: a turn that runs without a claim, an automatic compaction that
+			// did not run, a background result that was not delivered.
+			if (event.type === "notice") this.#pushNotice(live, event.message, event.level !== "info");
 			if (event.type === "message_update") live.streamingMessage = event.message;
 			if (event.type === "message_end" || event.type === "agent_end") live.streamingMessage = undefined;
 			if (event.type === "agent_end")
@@ -2016,6 +2052,15 @@ export class DesktopHost {
 		this.#initializeLiveExtensions(live);
 		this.#candidates.delete(candidate);
 		return live;
+	}
+	/** Show `text` in `live`'s transcript, after its current messages; the newest 20 are kept. */
+	#pushNotice(live: LiveSession, text: string, isError: boolean): void {
+		live.notices.push({
+			anchor: live.sdk.messages.length,
+			message: { id: crypto.randomUUID(), role: "system", text: this.#redact(text).slice(0, TEXT_LIMIT), isError },
+		});
+		live.notices = live.notices.slice(-20);
+		this.#schedule(live);
 	}
 	#initializeLiveExtensions(live: LiveSession): void {
 		const generation = live.sdk.sessionLifecycle.generation;
@@ -2700,17 +2745,7 @@ export class DesktopHost {
 					live.sdk.sessionLifecycle.generation !== generation
 				)
 					return;
-				live.notices.push({
-					anchor: live.sdk.messages.length,
-					message: {
-						id: crypto.randomUUID(),
-						role: "system",
-						text: this.#redact(message).slice(0, TEXT_LIMIT),
-						isError: type === "error",
-					},
-				});
-				live.notices = live.notices.slice(-20);
-				this.#schedule(live);
+				this.#pushNotice(live, message, type === "error");
 			},
 			onTerminalInput: unsupported,
 			setStatus: unsupported,
@@ -4925,10 +4960,15 @@ export class DesktopHost {
 							params.thinkingLevel === undefined
 								? undefined
 								: validateModelThinking(model, params.thinkingLevel);
+						// `session`: this conversation only ("Current session only"); otherwise the choice is
+						// also the default model for new conversations.
+						if (params.scope !== undefined && params.scope !== "session" && params.scope !== "global")
+							throw new Error("Invalid model scope");
+						const scope = params.scope === "session" ? "session" : "global";
 						const controls = createSdkPreferenceControls(live.sdk);
 						try {
 							requireAppliedPreference(
-								await controls.selectModel({ provider: model.provider, modelId: model.id, scope: "global" }),
+								await controls.selectModel({ provider: model.provider, modelId: model.id, scope }),
 							);
 						} finally {
 							controls.dispose();
@@ -5738,6 +5778,10 @@ export class DesktopHost {
 	}
 	async #close(): Promise<void> {
 		this.#closed = true;
+		if (noticeSinkOwner === this) {
+			noticeSinkOwner = undefined;
+			setSessionOwnershipNoticeSink(undefined);
+		}
 		const failures: unknown[] = [];
 		const attempt = async (operation: () => unknown | Promise<unknown>) => {
 			try {

@@ -403,6 +403,26 @@ describe("desktop canonical model availability", () => {
 		).rejects.toThrow("This model is not available from a registered provider");
 	});
 
+	test("a session-only model choice leaves the default model for new conversations alone", async () => {
+		const { call, first, sessions } = await launch();
+		const sdk = sessions[0]!;
+		sdk.modelRegistry.registerProvider("desktop-runtime", {
+			baseUrl: "https://runtime.example.invalid",
+			api: "anthropic-messages",
+			apiKey: "runtime-secret",
+			models: [model("registered-only")],
+		});
+		const roles = structuredClone(sdk.settings.getGlobal("modelRoles"));
+		const defaultSelection = vi.spyOn(sdk, "setDefaultModelSelection");
+		await call("model.set", { sessionId: first.id, modelId: "desktop-runtime/registered-only", scope: "session" });
+		expect(sdk.model?.id).toBe("registered-only");
+		expect(defaultSelection).not.toHaveBeenCalled();
+		expect(sdk.settings.getGlobal("modelRoles")).toEqual(roles);
+		await expect(
+			call("model.set", { sessionId: first.id, modelId: "desktop-runtime/registered-only", scope: "project" }),
+		).rejects.toThrow("Invalid model scope");
+	});
+
 	test("session credential pins fail closed without leaking another scope's eligible models", async () => {
 		const { host, call, first, second, sessions, list } = await launch();
 		const [sdkA, sdkB] = sessions;
