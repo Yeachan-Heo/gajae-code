@@ -368,7 +368,9 @@ export function EndpointMethod({
 	const fields = row.methods.endpoint?.fields ?? [];
 	const [values, setValues] = useState<Record<string, string>>({});
 	const [errors, setErrors] = useState<Record<string, string>>({});
-	const loaded = state?.status === "ready" ? state.endpoint : undefined;
+	// Only a new reading (or a save's result) replaces the fields. The reading object outlives a save
+	// in flight and a refused one, so what the user typed stays to be corrected or retried.
+	const loaded = state?.endpoint;
 	useEffect(() => {
 		if (loaded) setValues({ ...loaded.values });
 	}, [loaded]);
