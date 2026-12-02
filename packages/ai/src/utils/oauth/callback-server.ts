@@ -182,7 +182,7 @@ export abstract class OAuthCallbackFlow {
 			if (this.redirectUri) {
 				return { server, redirectUri: this.redirectUri };
 			}
-			const redirectUri = `http://${this.callbackHostname}:${this.preferredPort}${this.callbackPath}`;
+			const redirectUri = `http://${this.callbackHostname}:${server.port}${this.callbackPath}`;
 			return { server, redirectUri };
 		} catch {
 			if (this.redirectUri) {
