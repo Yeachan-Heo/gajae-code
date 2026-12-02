@@ -137,6 +137,7 @@ export function ModelPicker({
 	openRequest = 0,
 }: ModelPickerProps) {
 	const tabId = useId();
+	const triggerId = useId();
 	const [open, setOpen] = useState(false);
 	const [tab, setTab] = useState<PickerTab>("models");
 	const [modelQuery, setModelQuery] = useState("");
@@ -340,7 +341,10 @@ export function ModelPicker({
 	useEffect(() => {
 		if (openRequest === seenOpenRequest.current) return;
 		seenOpenRequest.current = openRequest;
-		if (!disabled && !pending && !applying) openDialog();
+		if (disabled || pending || applying) return;
+		// Opened from elsewhere (the Providers dialog), the picker still returns focus to its trigger.
+		document.getElementById(triggerId)?.focus();
+		openDialog();
 	}, [openRequest]);
 	function showTab(next: PickerTab) {
 		focusSearch.current = false;
@@ -379,6 +383,7 @@ export function ModelPicker({
 	return (
 		<>
 			<Button
+				id={triggerId}
 				className="model-trigger"
 				aria-label={t("models.triggerLabel", {
 					model: loading ? t("models.loadingModels") : (current?.name ?? selectedId ?? t("models.notSelected")),
