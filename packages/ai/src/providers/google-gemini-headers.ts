@@ -19,3 +19,30 @@ export const getGeminiCliHeaders = (modelId?: string) => ({
 	"User-Agent": getGeminiCliUserAgent(modelId),
 	"Client-Metadata": "ideType=IDE_UNSPECIFIED,platform=PLATFORM_UNSPECIFIED,pluginType=GEMINI",
 });
+
+/**
+ * Antigravity / Cloud Code Assist user agent.
+ *
+ * Field-evidence-based default: A/B/A test on Windows+Ultra (subscriber) confirmed that
+ * 'antigravity/cli/1.3.4 (os_type=darwin; arch=arm64; aidev_client; auth_method=oauth)'
+ * unlocks Gemini 4 Argon (low/medium/high) and Gemini 3.8 Flash (low/medium/high) models,
+ * plus Opus 5.5. Reverting to 'antigravity-ide' hides Argon models again. Pro accounts
+ * receive 'gemini-4-argon-disabled' with disabled:true, confirming the UA gates model
+ * visibility by account tier. The darwin/arm64 values were tested on Windows and worked,
+ * suggesting this is not platform-specific but rather a client identity string.
+ *
+ * Historical note: Disassembly (0x5ecb1dd) showed the IDE binary loads 'antigravity-ide';
+ * this appears to be outdated or a fallback for older clients.
+ *
+ * Overridable via PI_AI_ANTIGRAVITY_USER_AGENT environment variable.
+ */
+export function getAntigravityUserAgent(): string {
+	return (
+		process.env.PI_AI_ANTIGRAVITY_USER_AGENT ||
+		"antigravity/cli/1.3.4 (os_type=darwin; arch=arm64; aidev_client; auth_method=oauth)"
+	);
+}
+
+export const getAntigravityRequestHeaders = () => ({
+	"User-Agent": getAntigravityUserAgent(),
+});

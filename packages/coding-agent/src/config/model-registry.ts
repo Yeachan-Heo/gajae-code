@@ -47,6 +47,7 @@ import {
 import { fetchModelsDevPayload, isRapidMlxCatalogRecord } from "@gajae-code/ai/provider-models/openai-compat";
 import { isDirectXaiReasoningEffortModel } from "@gajae-code/ai/providers/openai-completions-compat";
 import { getGeminiCliUserAgent } from "@gajae-code/ai/providers/google-gemini-headers";
+import { getDefaultCloudCodeAssistUserAgent } from "@gajae-code/ai/utils/discovery/cloud-code-assist";
 
 import {
 	detectDiscoveredApiFamily,
@@ -1459,7 +1460,7 @@ function fingerprintDescriptorDiscoveryProvenance(
 	}
 	const discoveryIdentity =
 		providerId === "google-gemini-cli"
-			? getGeminiCliUserAgent()
+			? getDefaultCloudCodeAssistUserAgent()
 			: undefined;
 	const localIdentityGuard = localIdentityGuardVersion(providerId, endpoint);
 	return crypto

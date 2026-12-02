@@ -1,5 +1,6 @@
 import type { ModelManagerOptions } from "../model-manager";
 
+import { fetchCloudCodeAssistDiscoveryModels, getDefaultCloudCodeAssistUserAgent } from "../utils/discovery/cloud-code-assist";
 import { fetchGeminiModels } from "../utils/discovery/gemini";
 
 export interface GoogleModelManagerConfig {
@@ -41,9 +42,34 @@ export function googleVertexModelManagerOptions(
 }
 
 export function googleGeminiCliModelManagerOptions(
-	_config?: GoogleGeminiCliModelManagerConfig,
+	config?: GoogleGeminiCliModelManagerConfig,
 ): ModelManagerOptions<"google-gemini-cli"> {
+	const token = config?.oauthToken;
+	const endpoint = config?.endpoint ?? CLOUD_CODE_ASSIST_ENDPOINT;
+	const ua = getDefaultCloudCodeAssistUserAgent();
 	return {
 		providerId: "google-gemini-cli",
+		discoveryUserAgent: ua,
+		...(token
+			? {
+					fetchDynamicModels: async () => {
+						const models = await fetchCloudCodeAssistDiscoveryModels({
+							token,
+							endpoint,
+							project: config?.project,
+							targetProvider: "google-gemini-cli",
+							userAgent: ua,
+						});
+						if (models === null) {
+							return null;
+						}
+						return models.map(m => ({
+							...m,
+							provider: "google-gemini-cli" as const,
+							baseUrl: endpoint,
+						}));
+					},
+				}
+			: undefined),
 	};
 }

@@ -16,6 +16,7 @@ import {
 	type ThinkingConfig,
 	writeModelCache,
 } from "@gajae-code/ai";
+import { getAntigravityUserAgent } from "@gajae-code/ai/providers/google-gemini-headers";
 import { streamOpenAICompletions } from "@gajae-code/ai/providers/openai-completions";
 import {
 	isQuietLocalDiscoveryFailure,
@@ -3873,59 +3874,60 @@ describe("ModelRegistry", () => {
 					);
 				});
 
-				for (const provider of ["google-gemini-cli", "google-gemini-cli"] as const) {
-					const accessToken = `${provider}-projectless-access`;
-					await authStorage.set(provider, [
+				const loopProvider = "google-gemini-cli";
+				{
+					const accessToken = `${loopProvider}-projectless-access`;
+					await authStorage.set(loopProvider, [
 						{
 							type: "oauth",
 							access: accessToken,
-							refresh: `${provider}-projectless-refresh`,
+							refresh: `${loopProvider}-projectless-refresh`,
 							expires: Date.now() + 60 * 60 * 1000,
-							email: `${provider}@example.test`,
+							email: `${loopProvider}@example.test`,
 						},
 					]);
-					const endpoint = registry.getProviderBaseUrl(provider);
-					if (!endpoint) throw new Error(`Expected a bundled endpoint for ${provider}`);
-					const authEvidence = authStorage.getProviderEvidenceGeneration(provider, accessToken);
+					const endpoint = registry.getProviderBaseUrl(loopProvider);
+					if (!endpoint) throw new Error(`Expected a bundled endpoint for ${loopProvider}`);
+					const authEvidence = authStorage.getProviderEvidenceGeneration(loopProvider, accessToken);
 					const legacyProvenance = crypto
 						.createHash("sha256")
 						.update("gajae:model-discovery-provenance\0")
 						.update(JSON.stringify({ authEvidence, endpoint }))
 						.digest("hex");
 					writeModelCache(
-						provider,
+						loopProvider,
 						Date.now(),
-						getBundledModels(provider),
+						getBundledModels(loopProvider),
 						true,
 						"",
 						cacheDbPath,
 						[],
 						legacyProvenance,
 					);
-					currentProvider = provider;
+					currentProvider = loopProvider;
 					const requestStart = requests.length;
-					await registry.refreshProvider(provider, "online-if-uncached");
+					await registry.refreshProvider(loopProvider, "online-if-uncached");
 
 					expect(requests.slice(requestStart)).toEqual([
-						{ provider, userAgent: getGeminiCliUserAgent(), body: {} },
+						{ provider: loopProvider, userAgent: getAntigravityUserAgent(), body: {} },
 					]);
-					expect(registry.find(provider, "gemini-4-argon")).toBeDefined();
+					expect(registry.find(loopProvider, "gemini-4-argon")).toBeDefined();
 				}
 
-				const provider = "google-gemini-cli";
-				const accessToken = `${provider}-projectless-access`;
-				const endpoint = registry.getProviderBaseUrl(provider);
-				if (!endpoint) throw new Error("Expected a bundled Antigravity endpoint");
-				const authEvidence = authStorage.getProviderEvidenceGeneration(provider, accessToken);
+				const overrideProvider = "google-gemini-cli";
+				const accessToken = `${overrideProvider}-projectless-access`;
+				const endpoint = registry.getProviderBaseUrl(overrideProvider);
+				if (!endpoint) throw new Error("Expected a bundled Cloud Code Assist endpoint");
+				const authEvidence = authStorage.getProviderEvidenceGeneration(overrideProvider, accessToken);
 				const defaultIdentityProvenance = crypto
 					.createHash("sha256")
 					.update("gajae:model-discovery-provenance\0")
-					.update(JSON.stringify({ authEvidence, endpoint, discoveryIdentity: getGeminiCliUserAgent() }))
+					.update(JSON.stringify({ authEvidence, endpoint, discoveryIdentity: getAntigravityUserAgent() }))
 					.digest("hex");
 				writeModelCache(
-					provider,
+					overrideProvider,
 					Date.now(),
-					getBundledModels(provider),
+					getBundledModels(overrideProvider),
 					true,
 					"",
 					cacheDbPath,
@@ -3936,10 +3938,10 @@ describe("ModelRegistry", () => {
 				const overrideUserAgent = "antigravity-test-cache-identity";
 				const restoreOverride = setEnvForTest("PI_AI_ANTIGRAVITY_USER_AGENT", overrideUserAgent);
 				try {
-					currentProvider = provider;
+					currentProvider = overrideProvider;
 					const requestStart = requests.length;
-					await registry.refreshProvider(provider, "online-if-uncached");
-					expect(requests.slice(requestStart)).toEqual([{ provider, userAgent: overrideUserAgent, body: {} }]);
+					await registry.refreshProvider(overrideProvider, "online-if-uncached");
+					expect(requests.slice(requestStart)).toEqual([{ provider: overrideProvider, userAgent: overrideUserAgent, body: {} }]);
 				} finally {
 					restoreOverride();
 				}
