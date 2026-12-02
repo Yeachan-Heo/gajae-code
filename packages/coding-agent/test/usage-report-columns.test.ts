@@ -226,13 +226,13 @@ describe("usage text rows", () => {
 
 	test("collectCachedUsageReports forwards inventory identity when cached report metadata was stripped", () => {
 		const strippedReport: UsageReport = {
-			provider: "google-antigravity",
+			provider: "google-gemini-cli",
 			fetchedAt: NOW,
 			limits: [
 				{
 					id: "gemini-3-flash:default:5h",
 					label: "Gemini",
-					scope: { provider: "google-antigravity", modelId: "gemini-3-flash", windowId: "5h" },
+					scope: { provider: "google-gemini-cli", modelId: "gemini-3-flash", windowId: "5h" },
 					window: { id: "5h", label: "5 Hour", durationMs: 5 * 3_600_000, resetsAt: NOW + 2 * 3_600_000 },
 					amount: {
 						unit: "percent",
@@ -251,7 +251,7 @@ describe("usage text rows", () => {
 				sessionId: "sess-1",
 				credentialSessionId: "sess-1",
 				modelRegistry: {
-					getAvailable: () => [{ provider: "google-antigravity" }],
+					getAvailable: () => [{ provider: "google-gemini-cli" }],
 					getProviderBaseUrl: () => undefined,
 					getAuthStorageOwner: () => undefined,
 					authStorage: {
@@ -260,7 +260,7 @@ describe("usage text rows", () => {
 						listCredentialInventory: () => [
 							{
 								id: 51,
-								provider: "google-antigravity",
+								provider: "google-gemini-cli",
 								credentialType: "oauth",
 								disabled: false,
 								disabledCause: null,

@@ -962,8 +962,7 @@ async function generateModels() {
 				!fetchedKeys.has(`${model.provider}/${model.id}`) &&
 				!discoveryOnlyProviders.has(model.provider) &&
 				!isRetiredBundledModel(model) &&
-				!(model.provider === "openai-codex" && codexGpt6Ids.has(model.id)) &&
-				model.provider !== "google-antigravity"
+				!(model.provider === "openai-codex" && codexGpt6Ids.has(model.id))
 			) {
 				allModels.push(model.provider === "openai" ? { ...model, baseUrl: "" } : model);
 			}

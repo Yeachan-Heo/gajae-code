@@ -1117,50 +1117,9 @@ describe("imageGenTool", () => {
 	});
 });
 
-const ANTIGRAVITY_URL = "https://daily-cloudcode-pa.sandbox.googleapis.com/v1internal:streamGenerateContent?alt=sse";
+// Antigravity URL and response helpers removed (provider retired)
 
-function antigravitySseResponse(): Response {
-	const chunk = {
-		response: {
-			candidates: [
-				{
-					content: {
-						role: "model",
-						parts: [{ inlineData: { mimeType: "image/png", data: Buffer.from("fake-png").toString("base64") } }],
-					},
-				},
-			],
-		},
-	};
-	return new Response(`data: ${JSON.stringify(chunk)}\n\n`, {
-		status: 200,
-		headers: { "content-type": "text/event-stream" },
-	});
-}
-
-const ANTIGRAVITY_MODEL = {
-	api: "google-gemini-cli",
-	provider: "google-antigravity",
-	id: "gemini-3-pro-image",
-	name: "Gemini 3 Pro Image (Antigravity)",
-	baseUrl: "https://daily-cloudcode-pa.sandbox.googleapis.com",
-	output: ["text", "image"],
-} as Model;
-
-function makeAntigravityCtx(modelRegistry: Partial<ModelRegistry>): CustomToolContext {
-	return {
-		sessionManager: {
-			getCwd: () => "/tmp",
-			getSessionId: () => "test-session",
-		} as unknown as ReadonlySessionManager,
-		modelRegistry: makeMockRegistry(modelRegistry, [ANTIGRAVITY_MODEL]),
-		model: ANTIGRAVITY_MODEL,
-		settings: makeMockSettings("google-antigravity/gemini-3-pro-image"),
-		isIdle: () => true,
-		hasQueuedMessages: () => false,
-		abort: () => {},
-	};
-}
+// Antigravity model fixture removed (provider retired)
 
 describe("imageGenTool selected image-role model", () => {
 	const models: Model[] = [
@@ -1182,7 +1141,7 @@ describe("imageGenTool selected image-role model", () => {
 			const fetchMock = (async (input: string | URL | Request, init?: RequestInit) => {
 				requestUrl = String(input);
 				requestedModel = (JSON.parse(String(init?.body)) as { model?: string }).model;
-				return model.provider === "google-antigravity" ? antigravitySseResponse() : Response.json({});
+				return model.provider === "google-gemini-cli" ? antigravitySseResponse() : Response.json({});
 			}) as typeof fetch;
 			fetchMock.preconnect = originalFetch.preconnect;
 			global.fetch = fetchMock;
@@ -1288,7 +1247,7 @@ describe("imageGenTool antigravity provider", () => {
 			},
 			[ANTIGRAVITY_MODEL],
 		);
-		const settings = makeMockSettings("google-antigravity/gemini-3-pro-image");
+		const settings = makeMockSettings("google-gemini-cli/gemini-3-pro-image");
 
 		const tools = await getImageGenToolsWithRegistry(modelRegistry, settings);
 		// Tool registers because the model is resolvable; credential failure happens at execute time
@@ -1343,14 +1302,14 @@ describe("imageGenTool antigravity provider", () => {
 			},
 			[ANTIGRAVITY_MODEL],
 		);
-		const settings = makeMockSettings("google-antigravity/gemini-3-pro-image");
+		const settings = makeMockSettings("google-gemini-cli/gemini-3-pro-image");
 
 		const tools = await getImageGenToolsWithRegistry(modelRegistry, settings);
 		expect(tools).toHaveLength(1);
 
 		const ctx = makeAntigravityCtx(modelRegistry);
 		await expect(imageGenTool.execute("call-1", { subject: "a cat" }, undefined, ctx)).rejects.toThrow(
-			/projectId.*google-antigravity|google-antigravity.*projectId/s,
+			/projectId.*google-gemini-cli|google-gemini-cli.*projectId/s,
 		);
 		await expect(imageGenTool.execute("call-2", { subject: "a cat" }, undefined, ctx)).rejects.toThrow(/login/);
 		expect(fetchCalled).toBe(false);
@@ -1374,14 +1333,14 @@ describe("imageGenTool antigravity provider", () => {
 			},
 			[ANTIGRAVITY_MODEL],
 		);
-		const settings = makeMockSettings("google-antigravity/gemini-3-pro-image");
+		const settings = makeMockSettings("google-gemini-cli/gemini-3-pro-image");
 
 		const tools = await getImageGenToolsWithRegistry(modelRegistry, settings);
 		expect(tools).toHaveLength(1);
 
 		const ctx = makeAntigravityCtx(modelRegistry);
 		await expect(imageGenTool.execute("call-1", { subject: "a cat" }, undefined, ctx)).rejects.toThrow(
-			/projectId.*google-antigravity|google-antigravity.*projectId/s,
+			/projectId.*google-gemini-cli|google-gemini-cli.*projectId/s,
 		);
 		await expect(imageGenTool.execute("call-2", { subject: "a cat" }, undefined, ctx)).rejects.toThrow(/login/);
 		expect(fetchCalled).toBe(false);

@@ -3680,7 +3680,7 @@ describe("ModelRegistry", () => {
 			const registry = new ModelRegistry(authStorage, modelsJsonPath);
 			try {
 				for (const [provider, projectId] of [
-					["google-antigravity", "antigravity-project"],
+					["google-gemini-cli", "antigravity-project"],
 					["google-gemini-cli", "gemini-cli-project"],
 				] as const) {
 					const otherAccessToken = `${provider}-other-access`;
@@ -3742,7 +3742,7 @@ describe("ModelRegistry", () => {
 			});
 			const registry = new ModelRegistry(authStorage, modelsJsonPath);
 			try {
-				for (const provider of ["google-antigravity", "google-gemini-cli"] as const) {
+				for (const provider of ["google-gemini-cli", "google-gemini-cli"] as const) {
 					const accessToken = `${provider}-shared-access`;
 					const projectA = `${provider}-project-a`;
 					const projectB = `${provider}-project-b`;
@@ -3812,7 +3812,7 @@ describe("ModelRegistry", () => {
 							.filter(model => model.provider === provider)
 							.map(model => model.id),
 					);
-					const staticModelId = provider === "google-antigravity" ? "gemini-2.5-flash" : "gemini-2.0-flash";
+					const staticModelId = provider === "google-gemini-cli" ? "gemini-2.5-flash" : "gemini-2.0-flash";
 					expect(projectAAvailableIds.has(staticModelId)).toBe(true);
 					expect(projectBAvailableIds.has(staticModelId)).toBe(true);
 					expect(projectAAllIds.has(`${projectA}-model`)).toBe(true);
@@ -3874,7 +3874,7 @@ describe("ModelRegistry", () => {
 					);
 				});
 
-				for (const provider of ["google-antigravity", "google-gemini-cli"] as const) {
+				for (const provider of ["google-gemini-cli", "google-gemini-cli"] as const) {
 					const accessToken = `${provider}-projectless-access`;
 					await authStorage.set(provider, [
 						{
@@ -3913,7 +3913,7 @@ describe("ModelRegistry", () => {
 					expect(registry.find(provider, "gemini-4-argon")).toBeDefined();
 				}
 
-				const provider = "google-antigravity";
+				const provider = "google-gemini-cli";
 				const accessToken = `${provider}-projectless-access`;
 				const endpoint = registry.getProviderBaseUrl(provider);
 				if (!endpoint) throw new Error("Expected a bundled Antigravity endpoint");
@@ -3974,7 +3974,7 @@ describe("ModelRegistry", () => {
 				});
 			});
 			const registry = new ModelRegistry(authStorage, modelsJsonPath);
-			const provider = "google-antigravity";
+			const provider = "google-gemini-cli";
 			const accessToken = "antigravity-shared-access";
 			const projectA = "antigravity-project-a";
 			const projectB = "antigravity-project-b";
@@ -4048,7 +4048,7 @@ describe("ModelRegistry", () => {
 			});
 
 			for (const projectField of ["projectId", "project_id"] as const) {
-				for (const provider of ["google-antigravity", "google-gemini-cli"] as const) {
+				for (const provider of ["google-gemini-cli", "google-gemini-cli"] as const) {
 					for (const source of ["models-config", "runtime-override"] as const) {
 						const accessToken = `${provider}-${source}-${projectField}-access`;
 						const projectId = `${provider}-${source}-${projectField}-project`;
@@ -4090,7 +4090,7 @@ describe("ModelRegistry", () => {
 			const writeConfig = (modelId: string) =>
 				writeModelsJson({ anthropic: providerConfig("https://marker-proxy.example.com/v1", [{ id: modelId }]) });
 			writeConfig("claude-rotation-marker-1");
-			await authStorage.set("google-antigravity", [credential("antigravity-access-1", Date.now() + 60 * 60 * 1000)]);
+			await authStorage.set("google-gemini-cli", [credential("antigravity-access-1", Date.now() + 60 * 60 * 1000)]);
 			let discoveryFetches = 0;
 			using _hook = hookFetch(input => {
 				const url = String(input);
@@ -4107,11 +4107,11 @@ describe("ModelRegistry", () => {
 				throw new Error(`Unexpected URL: ${url}`);
 			});
 			const registry = new ModelRegistry(authStorage, modelsJsonPath);
-			await registry.refreshProvider("google-antigravity", "online");
-			expect(registry.find("google-antigravity", "gemini-rotation-dynamic")).toBeDefined();
+			await registry.refreshProvider("google-gemini-cli", "online");
+			expect(registry.find("google-gemini-cli", "gemini-rotation-dynamic")).toBeDefined();
 			const fetchesAfterDiscovery = discoveryFetches;
 
-			await authStorage.set("google-antigravity", [
+			await authStorage.set("google-gemini-cli", [
 				credential("antigravity-access-2", Date.now() + 2 * 60 * 60 * 1000),
 			]);
 			writeConfig("claude-rotation-marker-2");
@@ -4122,7 +4122,7 @@ describe("ModelRegistry", () => {
 			expect(registry.find("anthropic", "claude-rotation-marker-2")).toBeDefined();
 			// The offline rebuild must restore the model from cached discovery, not by fetching the catalog again.
 			expect(discoveryFetches).toBe(fetchesAfterDiscovery);
-			expect(registry.find("google-antigravity", "gemini-rotation-dynamic")).toBeDefined();
+			expect(registry.find("google-gemini-cli", "gemini-rotation-dynamic")).toBeDefined();
 		});
 
 		test("modelOverrides still apply after discoverable refresh", async () => {

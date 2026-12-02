@@ -50,20 +50,15 @@ async function testTokensOnAbort<TApi extends Api>(llm: Model<TApi>, options: Op
 		llm.api === "openai-responses" ||
 		llm.api === "openai-codex-responses" ||
 		llm.provider === "google-gemini-cli" ||
-		llm.provider === "zai" ||
-		(llm.provider === "google-antigravity" && llm.id.includes("gpt-oss"))
+		llm.provider === "zai"
 	) {
 		expect(msg.usage.input).toBe(0);
 		expect(msg.usage.output).toBe(0);
 	} else {
 		expect(msg.usage.input).toBeGreaterThan(0);
 		expect(msg.usage.output).toBeGreaterThan(0);
-
-		// Antigravity Gemini and Anthropic model models report token usage, but no cost
-		if (llm.provider !== "google-antigravity") {
-			expect(msg.usage.cost.input).toBeGreaterThan(0);
-			expect(msg.usage.cost.total).toBeGreaterThan(0);
-		}
+		expect(msg.usage.cost.input).toBeGreaterThan(0);
+		expect(msg.usage.cost.total).toBeGreaterThan(0);
 	}
 }
 
@@ -217,35 +212,6 @@ describe("Token Statistics on Abort", () => {
 			async () => {
 				const llm = getBundledModel("google-gemini-cli", "gemini-2.5-flash");
 				await testTokensOnAbort(llm, { apiKey: geminiCliToken });
-			},
-			{ retry: 3, timeout: 30000 },
-		);
-	});
-
-	describe("Google Antigravity Provider", () => {
-		it.skipIf(!antigravityToken)(
-			"gemini-3-flash - should include token stats when aborted mid-stream",
-			async () => {
-				const llm = getBundledModel("google-antigravity", "gemini-3-flash");
-				await testTokensOnAbort(llm, { apiKey: antigravityToken });
-			},
-			{ retry: 3, timeout: 30000 },
-		);
-
-		it.skipIf(!antigravityToken)(
-			"claude-sonnet-4-5 - should include token stats when aborted mid-stream",
-			async () => {
-				const llm = getBundledModel("google-antigravity", "claude-sonnet-4-5");
-				await testTokensOnAbort(llm, { apiKey: antigravityToken });
-			},
-			{ retry: 3, timeout: 30000 },
-		);
-
-		it.skipIf(!antigravityToken)(
-			"gpt-oss-120b-medium - should include token stats when aborted mid-stream",
-			async () => {
-				const llm = getBundledModel("google-antigravity", "gpt-oss-120b-medium");
-				await testTokensOnAbort(llm, { apiKey: antigravityToken });
 			},
 			{ retry: 3, timeout: 30000 },
 		);

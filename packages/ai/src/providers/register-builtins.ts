@@ -230,7 +230,7 @@ const PROVIDER_OWNED_STREAM_WATCHDOG: LazyStreamLimits = {
 };
 
 /**
- * Cloud Code Assist (google-gemini-cli / google-antigravity) routinely takes
+ * Cloud Code Assist (google-gemini-cli) routinely takes
  * longer than the global 100s default to emit its first SSE event when serving
  * the heavier Gemini 3.x Pro tiers at high thinking levels. Bump the first-event
  * floor to five minutes so duke et al. stop seeing spurious "stream timed out

@@ -32,7 +32,7 @@ afterEach(() => {
 
 describe("unscoped Google discovery", () => {
 	test("a discovery refresh without a credential session remains visible to unscoped readers", async () => {
-		await authStorage.set("google-antigravity", [
+		await authStorage.set("google-gemini-cli", [
 			{
 				type: "oauth",
 				access: "unscoped-access",
@@ -55,10 +55,10 @@ describe("unscoped Google discovery", () => {
 		const registry = new ModelRegistry(authStorage, modelsJsonPath);
 		try {
 			// `--list-models` refreshes and reads without a credential session.
-			await registry.refreshProvider("google-antigravity", "online");
+			await registry.refreshProvider("google-gemini-cli", "online");
 			const ids = registry
 				.getAvailable()
-				.filter(model => model.provider === "google-antigravity")
+				.filter(model => model.provider === "google-gemini-cli")
 				.map(model => model.id);
 			expect(ids).toContain("unscoped-discovered-model");
 		} finally {

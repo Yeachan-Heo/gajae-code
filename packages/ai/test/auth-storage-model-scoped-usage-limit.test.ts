@@ -412,7 +412,7 @@ describe("AuthStorage model-scoped usage limits", () => {
 		authStorage = new AuthStorage(store, {
 			credentialRankingMode: "earliest-reset",
 			credentialPreferences: {
-				"google-antigravity": [
+				"google-gemini-cli": [
 					{ selector: { kind: "email", value: "acct-gemini-ok@example.com" }, maxUsedFraction: 0.85 },
 					{ selector: { kind: "email", value: "acct-claude-ok@example.com" }, maxUsedFraction: 0.85 },
 					{ selector: { kind: "email", value: "acct-untouched-claude@example.com" }, maxUsedFraction: 0.85 },
@@ -425,23 +425,23 @@ describe("AuthStorage model-scoped usage limits", () => {
 			}) as unknown as typeof fetch,
 		});
 		await authStorage.reload();
-		await authStorage.set("google-antigravity", [
+		await authStorage.set("google-gemini-cli", [
 			{ type: "oauth", ...createCredential("acct-gemini-ok"), projectId: "proj-1" },
 			{ type: "oauth", ...createCredential("acct-claude-ok"), projectId: "proj-1" },
 			{ type: "oauth", ...createCredential("acct-untouched-claude"), projectId: "proj-1" },
 		]);
 		vi.spyOn(oauthUtils, "getOAuthApiKey").mockImplementation(async (_provider, credentials) => {
-			const credential = credentials["google-antigravity"] as OAuthCredentials | undefined;
+			const credential = credentials["google-gemini-cli"] as OAuthCredentials | undefined;
 			if (!credential?.accountId) return null;
 			return { apiKey: `api-${credential.accountId}`, newCredentials: credential };
 		});
 
 		// 1. Gemini Argon request (exact and base model id): acct-gemini-ok is 23.6% used (< 85% cap),
 		//    not penalized by its 94.45% Claude/GPT usage, while the other two accounts have Argon exhausted.
-		const argonExact = await authStorage.getApiKey("google-antigravity", "agy-argon-1", {
+		const argonExact = await authStorage.getApiKey("google-gemini-cli", "agy-argon-1", {
 			modelId: "gemini-4-argon-high",
 		});
-		const argonBase = await authStorage.getApiKey("google-antigravity", "agy-argon-2", {
+		const argonBase = await authStorage.getApiKey("google-gemini-cli", "agy-argon-2", {
 			modelId: "gemini-4-argon",
 		});
 		expect(argonExact).toBe("api-acct-gemini-ok");
@@ -450,10 +450,10 @@ describe("AuthStorage model-scoped usage limits", () => {
 		// 2. Claude request (exact and pool-matched bundled id): acct-gemini-ok is 94.45% used (>= 85% cap),
 		//    so preference evaluation demotes it and picks acct-claude-ok (58.16% < 85% cap) despite
 		//    acct-claude-ok having 100% exhausted Gemini Argon.
-		const claudeExact = await authStorage.getApiKey("google-antigravity", "agy-claude-1", {
+		const claudeExact = await authStorage.getApiKey("google-gemini-cli", "agy-claude-1", {
 			modelId: "claude-opus-5-5-high",
 		});
-		const claudeBundled = await authStorage.getApiKey("google-antigravity", "agy-claude-2", {
+		const claudeBundled = await authStorage.getApiKey("google-gemini-cli", "agy-claude-2", {
 			modelId: "claude-opus-4-6-thinking",
 		});
 		expect(claudeExact).toBe("api-acct-claude-ok");
@@ -472,13 +472,13 @@ describe("AuthStorage model-scoped usage limits", () => {
 			}) as unknown as typeof fetch,
 		});
 		await earliestStorage.reload();
-		await earliestStorage.set("google-antigravity", [
+		await earliestStorage.set("google-gemini-cli", [
 			{ type: "oauth", ...createCredential("acct-untouched-claude"), projectId: "proj-1" },
 			{ type: "oauth", ...createCredential("acct-claude-ok"), projectId: "proj-1" },
 		]);
 		// acct-untouched-claude has 0% used with a sliding `now + 5h` horizon; acct-claude-ok has 58.16% used
 		// in an active 7d weekly window expiring in 12h. earliest-reset must drain acct-claude-ok first.
-		const earliestPick = await earliestStorage.getApiKey("google-antigravity", "agy-earliest", {
+		const earliestPick = await earliestStorage.getApiKey("google-gemini-cli", "agy-earliest", {
 			modelId: "claude-opus-5-5-high",
 		});
 		expect(earliestPick).toBe("api-acct-claude-ok");
@@ -494,11 +494,11 @@ describe("AuthStorage model-scoped usage limits", () => {
 			}) as unknown as typeof fetch,
 		});
 		await balancedStorage.reload();
-		await balancedStorage.set("google-antigravity", [
+		await balancedStorage.set("google-gemini-cli", [
 			{ type: "oauth", ...createCredential("acct-claude-ok"), projectId: "proj-1" },
 			{ type: "oauth", ...createCredential("acct-untouched-claude"), projectId: "proj-1" },
 		]);
-		const balancedPick = await balancedStorage.getApiKey("google-antigravity", "agy-balanced", {
+		const balancedPick = await balancedStorage.getApiKey("google-gemini-cli", "agy-balanced", {
 			modelId: "claude-opus-5-5-high",
 		});
 		expect(balancedPick).toBe("api-acct-untouched-claude");
@@ -539,22 +539,22 @@ describe("AuthStorage usage report cache schema version", () => {
 				)) as unknown as typeof fetch,
 		});
 		await storage.reload();
-		await storage.set("google-antigravity", [
+		await storage.set("google-gemini-cli", [
 			{ type: "oauth", ...createCredential("acct-cache"), projectId: "proj-1" },
 		]);
 
 		// What an older broker left behind: window `default`, per-model label,
 		// no quota-pool split, under the unversioned cache key.
 		const legacyKey =
-			"usage_cache:report:google-antigravity:default:oauth|account:acct-cache|email:acct-cache@example.com|project:proj-1";
+			"usage_cache:report:google-gemini-cli:default:oauth|account:acct-cache|email:acct-cache@example.com|project:proj-1";
 		const legacyReport: UsageReport = {
-			provider: "google-antigravity",
+			provider: "google-gemini-cli",
 			fetchedAt: now - HOUR_MS,
 			limits: [
 				{
 					id: "legacy:default",
 					label: "Gemini 3 Flash",
-					scope: { provider: "google-antigravity", windowId: "default" },
+					scope: { provider: "google-gemini-cli", windowId: "default" },
 					window: { id: "default", label: "Default", resetsAt: now + HOUR_MS },
 					amount: { unit: "percent", remainingFraction: 0, usedFraction: 1, remaining: 0, used: 100, limit: 100 },
 					status: "exhausted",
@@ -579,7 +579,7 @@ describe("AuthStorage usage report cache schema version", () => {
 			expect(activeStore.getCache(legacyKey, { includeExpired: true })).toContain("legacy:default");
 
 			// Provider-scoped purge still matches both key shapes.
-			activeStore.deleteCachePrefix("usage_cache:report:google-antigravity:");
+			activeStore.deleteCachePrefix("usage_cache:report:google-gemini-cli:");
 			expect(activeStore.getCache(`${legacyKey}|schema:2`, { includeExpired: true })).toBeNull();
 			expect(activeStore.getCache(legacyKey, { includeExpired: true })).toBeNull();
 		} finally {

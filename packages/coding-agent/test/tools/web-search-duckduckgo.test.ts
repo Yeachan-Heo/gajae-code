@@ -244,7 +244,7 @@ describe("resolveProviderChain — active-model-gated resolution", () => {
 			"gemini",
 			"duckduckgo",
 		]);
-		expect(await chainIds(fakeAuth({ oauth: ["google-antigravity"] }), "auto", "google-antigravity")).toEqual([
+		expect(await chainIds(fakeAuth({ oauth: ["google-gemini-cli"] }), "auto", "google-gemini-cli")).toEqual([
 			"gemini",
 			"duckduckgo",
 		]);

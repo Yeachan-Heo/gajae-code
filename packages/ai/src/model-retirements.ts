@@ -5,10 +5,6 @@
 //   global.anthropic.claude-fable-5-1. See hasBedrockEuInferenceProfile.
 export const RETIRED_MODEL_KEYS = [
 	"amazon-bedrock/eu.anthropic.claude-fable-5-1",
-	"google-antigravity/gemini-3.1-pro-high",
-	"google-antigravity/gemini-3.7-flash-high",
-	"google-antigravity/gemini-3.7-flash-low",
-	"google-antigravity/gemini-3.7-flash-medium",
 ] as const;
 
 const RETIRED_MODEL_KEY_SET = new Set<string>(RETIRED_MODEL_KEYS);
