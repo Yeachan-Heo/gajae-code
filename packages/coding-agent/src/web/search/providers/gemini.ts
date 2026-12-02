@@ -2,9 +2,8 @@
  * Google Gemini Web Search Provider
  *
  * Uses Gemini's Google Search grounding via Cloud Code Assist API.
- * Auth is resolved through `AuthStorage.getOAuthAccess(...)` for both
- * `google-gemini-cli` (stable prod) and `google-antigravity` (daily sandbox)
- * — the broker is the sole refresh authority, so this module never opens a
+ * Auth is resolved through `AuthStorage.getOAuthAccess(...)` for `google-gemini-cli`.
+ * The broker is the sole refresh authority, so this module never opens a
  * sibling SQLite store and never POSTs the broker sentinel to a Google token
  * endpoint.
  */
@@ -41,7 +40,7 @@ const BASE_DELAY_MS = 1000;
 // retry delays (previously a 5-minute budget).
 const RATE_LIMIT_BUDGET_MS = 30 * 1000;
 
-const GEMINI_PROVIDERS = ["google-gemini-cli", "google-antigravity"] as const;
+const GEMINI_PROVIDERS = ["google-gemini-cli"] as const;
 type GeminiProviderId = (typeof GEMINI_PROVIDERS)[number];
 
 function isGenerativeLanguageWire(api: string): boolean {
@@ -58,7 +57,7 @@ const OFFICIAL_GEMINI_HOSTS = new Set([
 	"daily-cloudcode-pa.sandbox.googleapis.com",
 	"generativelanguage.googleapis.com",
 ]);
-const CANONICAL_GEMINI_PROVIDERS = new Set(["google", "gemini", "google-gemini-cli", "google-antigravity"]);
+const CANONICAL_GEMINI_PROVIDERS = new Set(["google", "gemini", "google-gemini-cli"]);
 
 function isOfficialGeminiBaseUrl(baseUrl: string | undefined): boolean {
 	if (!baseUrl?.trim()) return true;
@@ -141,7 +140,7 @@ export async function findGeminiAuth(
 		return {
 			accessToken: access.accessToken,
 			projectId: access.projectId,
-			isAntigravity: provider === "google-antigravity",
+			isAntigravity: false,
 		};
 	}
 	return null;
@@ -443,7 +442,7 @@ export async function searchGemini(params: GeminiSearchParams): Promise<SearchRe
 	const auth = await findGeminiAuth(params.authStorage, params.sessionId, params.signal);
 	if (!auth) {
 		throw new Error(
-			"No Gemini OAuth credentials found. Login with 'gjc /login google-gemini-cli' or 'gjc /login google-antigravity' to enable Gemini web search.",
+			"No Gemini OAuth credentials found. Login with 'gjc /login google-gemini-cli' to enable Gemini web search.",
 		);
 	}
 

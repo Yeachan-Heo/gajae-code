@@ -38,7 +38,6 @@ import { getGitLabDuoModels } from "../src/providers/gitlab-duo";
 import { kiroApiStaticModels } from "../src/providers/kiro-api-key";
 import { JWT_CLAIM_PATH } from "../src/providers/openai-codex/constants";
 import type { Model, OpenAICompat } from "../src/types";
-import { fetchAntigravityDiscoveryModels } from "../src/utils/discovery/antigravity";
 import { fetchCodexModels } from "../src/utils/discovery/codex";
 import type { OAuthProvider } from "../src/utils/oauth/types";
 
@@ -847,8 +846,6 @@ function applyClaudeOpusVisionCorrections(models: readonly Model[]): Model[] {
 	});
 }
 
-const ANTIGRAVITY_ENDPOINT = "https://daily-cloudcode-pa.sandbox.googleapis.com";
-
 async function getOAuthAccessFromStorage(provider: OAuthProvider): Promise<OAuthAccess | null> {
 	try {
 		const store = await SqliteAuthCredentialStore.open();
@@ -868,38 +865,6 @@ async function getOAuthAccessFromStorage(provider: OAuthProvider): Promise<OAuth
 	}
 }
 
-/**
- * Fetch available Antigravity models from the API using the discovery module.
- * Returns empty array if no auth is available (previous models used as fallback).
- */
-export async function fetchAntigravityModels(accessOverride?: OAuthAccess): Promise<Model<"google-gemini-cli">[]> {
-	const access = accessOverride ?? (await getOAuthAccessFromStorage("google-antigravity"));
-	if (!access) {
-		console.log("No Antigravity credentials found, will use previous models");
-		return [];
-	}
-	try {
-		console.log("Fetching models from Antigravity API...");
-		const discovered = await fetchAntigravityDiscoveryModels({
-			token: access.accessToken,
-			endpoint: ANTIGRAVITY_ENDPOINT,
-			project: access.projectId,
-		});
-		if (discovered === null) {
-			console.warn("Antigravity API fetch failed, will use previous models");
-			return [];
-		}
-		if (discovered.length > 0) {
-			console.log(`Fetched ${discovered.length} models from Antigravity API`);
-			return discovered;
-		}
-		console.warn("Antigravity API returned no models, will use previous models");
-		return [];
-	} catch (error) {
-		console.error("Failed to fetch Antigravity models:", error);
-		return [];
-	}
-}
 
 /**
  * Extract accountId from a OpenAI code backend JWT access token.
@@ -965,7 +930,6 @@ async function generateModels() {
 	}
 
 	const specialDiscoverySources = [
-		{ label: "Antigravity", fetch: fetchAntigravityModels },
 		{ label: "OpenAI code", fetch: fetchCodexDiscoveryModels },
 	] as const;
 	const specialDiscoveries = await Promise.all(
@@ -1001,7 +965,8 @@ async function generateModels() {
 				!fetchedKeys.has(`${model.provider}/${model.id}`) &&
 				!discoveryOnlyProviders.has(model.provider) &&
 				!isRetiredBundledModel(model) &&
-				!(model.provider === "openai-codex" && codexGpt6Ids.has(model.id))
+				!(model.provider === "openai-codex" && codexGpt6Ids.has(model.id)) &&
+				model.provider !== "google-antigravity"
 			) {
 				allModels.push(model.provider === "openai" ? { ...model, baseUrl: "" } : model);
 			}

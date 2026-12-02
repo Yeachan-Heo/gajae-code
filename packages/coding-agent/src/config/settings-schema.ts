@@ -4242,7 +4242,7 @@ export const SETTINGS_SCHEMA = {
 				{
 					value: "gemini",
 					label: "Gemini",
-					description: "Google Search grounding via Gemini (uses google-gemini-cli or google-antigravity OAuth)",
+					description: "Google Search grounding via Gemini (uses google-gemini-cli OAuth)",
 				},
 				{ value: "zai", label: "Z.AI", description: "Calls Z.AI webSearchPrime MCP" },
 				{ value: "tavily", label: "Tavily", description: "Requires TAVILY_API_KEY" },

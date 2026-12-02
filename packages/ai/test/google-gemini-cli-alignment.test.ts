@@ -2,7 +2,6 @@ import { afterEach, describe, expect, it, vi } from "bun:test";
 import { hookFetch } from "@gajae-code/utils";
 import * as geminiCliProvider from "../src/providers/google-gemini-cli";
 import {
-	ANTIGRAVITY_SYSTEM_INSTRUCTION,
 	buildRequest,
 	parseGeminiCliCredentials,
 	shouldRefreshGeminiCliCredentials,
@@ -12,12 +11,12 @@ import type { Context, Model, TJsonSchema } from "../src/types";
 import { classifyFallbackTrigger } from "../src/utils/fallback-transport";
 import { getOAuthApiKey } from "../src/utils/oauth";
 
-function createModel(provider: "google-gemini-cli" | "google-antigravity"): Model<"google-gemini-cli"> {
+function createModel(provider: "google-gemini-cli" = "google-gemini-cli"): Model<"google-gemini-cli"> {
 	return {
-		id: provider === "google-antigravity" ? "gemini-3-flash" : "gemini-2.5-flash",
+		id: "gemini-2.5-flash",
 		name: provider,
 		api: "google-gemini-cli",
-		provider,
+		provider: "google-gemini-cli",
 		baseUrl: "https://example.com",
 		reasoning: false,
 		input: ["text"],
@@ -171,8 +170,8 @@ describe("Google Gemini CLI alignment", () => {
 		expect(payload.request.contents).toEqual([{ role: "user", parts: [{ text: "implement token refresh" }] }]);
 	});
 
-	it("keeps antigravity metadata in antigravity request payloads", () => {
-		const model = createModel("google-antigravity");
+	it("keeps gemini-cli metadata in request payloads", () => {
+		const model = createModel();
 		const payload = buildRequest(model, createContext(), "proj-123", {}, true) as {
 			request: { sessionId?: string };
 			requestType?: string;
@@ -186,8 +185,8 @@ describe("Google Gemini CLI alignment", () => {
 		expect(payload.requestId).toMatch(/^agent-/);
 	});
 
-	it("strips patternProperties when antigravity rewrites tools to legacy parameters", () => {
-		const model = createModel("google-antigravity");
+	it("strips patternProperties when gemini-cli rewrites tools to legacy parameters", () => {
+		const model = createModel();
 		const toolContext: Context = {
 			messages: [{ role: "user", content: "rewrite files", timestamp: Date.now() }],
 			tools: [
@@ -216,54 +215,6 @@ describe("Google Gemini CLI alignment", () => {
 		const parameters = payload.request.tools?.[0]?.functionDeclarations[0]?.parameters;
 		expect(parameters).toBeDefined();
 		expect(JSON.stringify(parameters)).not.toContain('"patternProperties"');
-	});
-	it("injects ANTIGRAVITY_SYSTEM_INSTRUCTION for gemini-3.1-pro-high and gemini-3.1-pro-low", () => {
-		// Regression test for #1274: shouldInjectAntigravitySystemInstruction checked
-		// "gemini-3-pro-high" (hyphen) but the deployed model IDs use "gemini-3.1-pro-high" (dot),
-		// so the injection was silently skipped and the Cloud Code Assist API returned HTTP 400.
-		for (const modelId of ["gemini-3.1-pro-high", "gemini-3.1-pro-low"] as const) {
-			const model: Model<"google-gemini-cli"> = {
-				...createModel("google-antigravity"),
-				id: modelId,
-			};
-			const context: Context = {
-				systemPrompt: ["my instructions"],
-				messages: [{ role: "user", content: "hi", timestamp: Date.now() }],
-			};
-			const payload = buildRequest(model, context, "proj-123", {}, true) as {
-				request: { systemInstruction?: { role?: string; parts: Array<{ text: string }> } };
-			};
-
-			const parts = payload.request.systemInstruction?.parts ?? [];
-			// The antigravity identity header must be injected as the first part.
-			expect(parts[0]?.text).toBe(ANTIGRAVITY_SYSTEM_INSTRUCTION);
-			// The user-supplied system prompt must appear after the injected parts.
-			expect(parts.some(p => p.text === "my instructions")).toBe(true);
-		}
-	});
-	it("adds anthropic-beta for Antigravity Claude reasoning models without relying on id suffix", async () => {
-		let requestHeaders: Headers | undefined;
-		using _hook = hookFetch(async (_url, init) => {
-			requestHeaders = new Headers(init?.headers);
-			return new Response('{"error":{"message":"bad request"}}', { status: 400 });
-		});
-
-		const model: Model<"google-gemini-cli"> = {
-			...createModel("google-antigravity"),
-			id: "claude-sonnet-4-6",
-			name: "Claude Sonnet 4.6",
-			reasoning: true,
-		};
-
-		const result = await streamGoogleGeminiCli(model, createContext(), {
-			apiKey: JSON.stringify({ token: "token", projectId: "proj-123" }),
-		}).result();
-
-		expect(result.stopReason).toBe("error");
-		expect(requestHeaders).toBeDefined();
-		expect(requestHeaders!.get("anthropic-beta")).toBe("interleaved-thinking-2025-05-14");
-		expect(requestHeaders!.get("X-Goog-Api-Client")).toBeNull();
-		expect(requestHeaders!.get("Client-Metadata")).toBeNull();
 	});
 
 	describe("retry guardrails", () => {

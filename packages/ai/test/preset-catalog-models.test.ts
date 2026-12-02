@@ -250,7 +250,6 @@ describe("preset catalog model entries", () => {
 		const selectors = [
 			["google", "gemini-3.7-flash"],
 			["google-gemini-cli", "gemini-3.7-flash"],
-			["google-antigravity", "gemini-3.7-flash-tiered"],
 			["opencode-zen", "gemini-3.7-flash"],
 		] as const;
 

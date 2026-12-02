@@ -38,7 +38,6 @@ describe("provider auth catalog", () => {
 			"openai-codex",
 			"openai-codex-device",
 			"google-gemini-cli",
-			"google-antigravity",
 			"amazon-bedrock",
 			"opencodex",
 			"perplexity",

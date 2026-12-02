@@ -4,9 +4,9 @@ import { streamGoogleGeminiCli } from "../src/providers/google-gemini-cli";
 import type { Context, Model } from "../src/types";
 import { collectEvents, createSseResponse } from "./openai-tool-choice-test-helpers";
 
-type GeminiCliProvider = "google-gemini-cli" | "google-antigravity";
+type GeminiCliProvider = "google-gemini-cli";
 
-const providers: GeminiCliProvider[] = ["google-gemini-cli", "google-antigravity"];
+const providers: GeminiCliProvider[] = ["google-gemini-cli"];
 const context: Context = {
 	messages: [{ role: "user", content: "hi", timestamp: 0 }],
 	tools: [],

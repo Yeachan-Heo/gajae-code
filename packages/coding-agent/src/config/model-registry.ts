@@ -1222,7 +1222,6 @@ type SpecialProviderDescriptor = {
 const PROVIDER_BASE_URL_ENV_ALIASES: Record<string, readonly string[]> = {
 	anthropic: ["ANTHROPIC_BASE_URL"],
 	google: ["GOOGLE_BASE_URL", "GEMINI_BASE_URL"],
-	"google-antigravity": ["GOOGLE_ANTIGRAVITY_BASE_URL", "GOOGLE_BASE_URL", "GEMINI_BASE_URL"],
 	"google-gemini-cli": ["GOOGLE_GEMINI_CLI_BASE_URL", "GOOGLE_BASE_URL", "GEMINI_BASE_URL"],
 	"google-vertex": ["GOOGLE_VERTEX_BASE_URL", "GOOGLE_BASE_URL", "GEMINI_BASE_URL"],
 	openai: ["OPENAI_BASE_URL"],
@@ -4742,7 +4741,7 @@ export class ModelRegistry {
 	): Promise<void> {
 		const profileAvailabilityEvidenceBefore = this.#profileAvailabilityEvidenceFingerprint();
 		const googleDescriptorGenerationsBefore = new Map(
-			(["google-antigravity", "google-gemini-cli"] as const).map(provider => [
+			(["google-gemini-cli"] as const).map(provider => [
 				provider,
 				this.#descriptorDiscoveryGenerations.get(provider) ?? 0,
 			]),
@@ -4899,7 +4898,7 @@ export class ModelRegistry {
 			}
 		});
 		let sessionCatalogChanged = false;
-		for (const provider of ["google-antigravity", "google-gemini-cli"] as const) {
+		for (const provider of ["google-gemini-cli"] as const) {
 			if (
 				this.authStorage.getEffectiveCredentialType(provider, credentialSessionId, {
 					owner: this.#authStorageConfigOwner,
@@ -5014,7 +5013,7 @@ export class ModelRegistry {
 	}
 
 	#googleDescriptorContextIdentity(
-		provider: "google-antigravity" | "google-gemini-cli",
+		provider: "google-gemini-cli",
 		authGeneration: string,
 		endpoint: string,
 		projectId?: string,
@@ -5023,7 +5022,7 @@ export class ModelRegistry {
 	}
 
 	#googleSessionDescriptorIdentity(
-		provider: "google-antigravity" | "google-gemini-cli",
+		provider: "google-gemini-cli",
 		credentialSessionId?: string,
 	): string | undefined {
 		if (
@@ -5052,7 +5051,7 @@ export class ModelRegistry {
 
 	#getGoogleSessionDiscoveryModels(credentialSessionId?: string): Model<Api>[] {
 		const models: Model<Api>[] = [];
-		for (const provider of ["google-antigravity", "google-gemini-cli"] as const) {
+		for (const provider of ["google-gemini-cli"] as const) {
 			const identity = this.#googleSessionDescriptorIdentity(provider, credentialSessionId);
 			if (!identity) continue;
 			models.push(...(this.#googleSessionDiscoveryCatalogs.get(provider)?.get(identity)?.models ?? []));
@@ -5666,8 +5665,7 @@ export class ModelRegistry {
 			(previousEvidence.authGeneration !== authGeneration ||
 				previousEvidence.endpoint !== endpoint ||
 				previousEvidence.projectId !== projectId);
-		const isGoogleProjectScopedProvider =
-			options.providerId === "google-antigravity" || options.providerId === "google-gemini-cli";
+		const isGoogleProjectScopedProvider = options.providerId === "google-gemini-cli";
 		const requiresAdmissionProvenance = localIdentityGuardVersion(options.providerId, endpoint) !== undefined;
 		const canUseCredentialDerivedXiaomiEndpoint =
 			options.providerId === "xiaomi" &&
@@ -7513,7 +7511,7 @@ export class ModelRegistry {
 
 	#getCredentialScopedCatalog(credentialSessionId?: string): Model<Api>[] {
 		const sessionScopedProviders = new Set(
-			(["google-antigravity", "google-gemini-cli"] as const).filter(
+			(["google-gemini-cli"] as const).filter(
 				provider =>
 					this.authStorage.getEffectiveCredentialType(provider, credentialSessionId, {
 						owner: this.#authStorageConfigOwner,
@@ -7521,7 +7519,7 @@ export class ModelRegistry {
 			),
 		);
 		const commonModels = this.#models.filter(model => {
-			if (model.provider !== "google-antigravity" && model.provider !== "google-gemini-cli") {
+			if (model.provider !== "google-gemini-cli") {
 				return true;
 			}
 			if (!sessionScopedProviders.has(model.provider) || this.#discoveryManager.providerIds().has(model.provider))

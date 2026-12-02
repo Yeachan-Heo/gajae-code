@@ -150,7 +150,6 @@ const MODEL_PROVIDER_TO_SEARCH: Record<string, SearchProviderId> = {
 	anthropic: "anthropic",
 	google: "gemini",
 	"google-gemini-cli": "gemini",
-	"google-antigravity": "gemini",
 	gemini: "gemini",
 	moonshot: "kimi",
 	"kimi-code": "kimi",
@@ -355,7 +354,7 @@ function isOfficialXaiBaseUrl(baseUrl: string | undefined): boolean {
 	return normalizedHost(baseUrl) === "api.x.ai";
 }
 
-const CANONICAL_GEMINI_PROVIDERS = new Set(["google", "gemini", "google-gemini-cli", "google-antigravity"]);
+const CANONICAL_GEMINI_PROVIDERS = new Set(["google", "gemini", "google-gemini-cli"]);
 
 function hasCustomGeminiSearchContext(ctx: ActiveSearchModelContext): boolean {
 	if (!isGoogleWire(ctx.api)) return false;

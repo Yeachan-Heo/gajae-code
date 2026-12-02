@@ -18,7 +18,7 @@ const model: Model<"google-gemini-cli"> = {
 	id: "gemini-test",
 	name: "Gemini Test",
 	api: "google-gemini-cli",
-	provider: "google-antigravity",
+	provider: "google-gemini-cli",
 	baseUrl: "https://gemini-cli.example.test",
 	reasoning: false,
 	input: ["text"],

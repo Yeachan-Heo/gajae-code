@@ -139,7 +139,7 @@ function catalogDescriptor(
 }
 
 /**
- * All standard providers. Special providers (google-antigravity, google-gemini-cli,
+ * All standard providers. Special providers (google-gemini-cli,
  * OpenAI code provider) are handled separately because they require different config shapes.
  */
 export const PROVIDER_DESCRIPTORS: readonly ProviderDescriptor[] = [

@@ -72,7 +72,7 @@ describe("Google Gemini CLI tool choice", () => {
 	// was "auto", but the real IDE doesn't check tool choice capability.
 	it("forces VALIDATED for Antigravity Claude when tools are present", () => {
 		const request = buildRequest(
-			{ ...model, id: "claude-test", provider: "google-antigravity", compat: { toolChoiceSupport: "auto" } },
+			{ ...model, id: "claude-test", provider: "google-gemini-cli", compat: { toolChoiceSupport: "auto" } },
 			context,
 			"project",
 			{ toolChoice: "required" },
