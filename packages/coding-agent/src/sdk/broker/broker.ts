@@ -3214,13 +3214,17 @@ export class Broker {
 				// commit); admission below still needs the exact predicate on that fresh
 				// read and the late verdict, which requires the host's startup commit.
 				let firstMiss: SpawnRegistrationMiss | undefined;
+				// Retain exact-launch validated evidence for refusal diagnostics only, not
+				// cleanup authority: promotion may fence the receipt before the next read.
+				let observedStartupFailure: LifecycleFailureArtifact | undefined;
 				const ownerAlive = (): boolean => processIncarnationForBroker(this, pid) === incarnation;
 				if (
 					!registration.ok &&
 					registration.reason !== "mismatch" &&
 					ownerAlive() &&
 					(await hasSessionLifecycleReadiness(prep.stateRoot, prep.childId, marker)) &&
-					(await readSessionLifecycleFailure(prep.stateRoot, prep.childId, marker)) === undefined
+					(observedStartupFailure = await readSessionLifecycleFailure(prep.stateRoot, prep.childId, marker)) ===
+						undefined
 				) {
 					firstMiss = registration.reason ?? "inconclusive";
 					registration = await this.#spawnPromptLayer.awaitRegistration({
@@ -3234,9 +3238,15 @@ export class Broker {
 						// not yet readable (ending on it would misreport the failure as a
 						// timeout); both keep waiting.
 						recheck: {
-							decided: async () =>
-								spawnOwnerProvablyExited(pid, incarnation) ||
-								(await readSessionLifecycleFailure(prep.stateRoot, prep.childId, marker)) !== undefined,
+							decided: async () => {
+								if (spawnOwnerProvablyExited(pid, incarnation)) return true;
+								observedStartupFailure ??= await readSessionLifecycleFailure(
+									prep.stateRoot,
+									prep.childId,
+									marker,
+								);
+								return observedStartupFailure !== undefined;
+							},
 						},
 					});
 				}
@@ -3270,7 +3280,8 @@ export class Broker {
 					const startupFailure =
 						lateVerdict.kind === "failed"
 							? lateVerdict.failure
-							: await readSessionLifecycleFailure(prep.stateRoot, prep.childId, marker);
+							: (observedStartupFailure ??
+								(await readSessionLifecycleFailure(prep.stateRoot, prep.childId, marker)));
 					const miss: SpawnRegistrationMiss | undefined = !registration.ok
 						? registration.reason
 						: registrationMatches
