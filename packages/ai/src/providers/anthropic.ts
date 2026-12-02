@@ -3500,7 +3500,11 @@ export const streamAnthropic: StreamFunction<"anthropic-messages"> = (
 					}
 					const isTransientEnvelopeFailure =
 						isTransientStreamParseError(streamFailure) || isTransientStreamEnvelopeError(streamFailure);
-					const canRetryTransientEnvelopeFailure = isTransientEnvelopeFailure && !streamedReplayUnsafeContent;
+					// `x-should-retry: false` vetoes this replay too, not only the
+					// provider-failure one that isProviderRetryableError guards (#7917).
+					const upstreamForbidsRetry = getShouldRetryFromHeaders(getHeadersFromError(streamFailure)) === false;
+					const canRetryTransientEnvelopeFailure =
+						isTransientEnvelopeFailure && !streamedReplayUnsafeContent && !upstreamForbidsRetry;
 					const canRetryProviderFailure =
 						firstTokenTime === undefined && isProviderRetryableError(streamFailure, model.provider);
 					if (

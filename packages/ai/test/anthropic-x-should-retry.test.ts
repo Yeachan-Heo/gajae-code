@@ -30,13 +30,23 @@ function overloaded(extraHeaders: Record<string, string>): Response {
 	});
 }
 
-// The same overloaded error delivered as an SSE `error` event on an HTTP-200 stream.
-function overloadedSse(extraHeaders: Record<string, string>): Response {
-	const data = JSON.stringify({ type: "error", error: { type: "overloaded_error", message: "Overloaded" } });
+function sseError(type: string, message: string, extraHeaders: Record<string, string>): Response {
+	const data = JSON.stringify({ type: "error", error: { type, message } });
 	return new Response(`event: error\ndata: ${data}\n\n`, {
 		status: 200,
 		headers: { "content-type": "text/event-stream", ...extraHeaders },
 	});
+}
+
+// The same overloaded error delivered as an SSE `error` event on an HTTP-200 stream.
+function overloadedSse(extraHeaders: Record<string, string>): Response {
+	return sseError("overloaded_error", "Overloaded", extraHeaders);
+}
+
+// An SSE `error` event whose message matches the transient-parse heuristic, which
+// the retry loop checks separately from isProviderRetryableError.
+function transientParseSse(extraHeaders: Record<string, string>): Response {
+	return sseError("api_error", "Unexpected end of JSON input", extraHeaders);
 }
 
 async function run(
@@ -83,6 +93,22 @@ describe("provider retry loop and x-should-retry (#7917)", () => {
 		expect(message.stopReason).toBe("error");
 		expect(wireCalls).toBe(1);
 		expect(providerRetryWait).not.toHaveBeenCalled();
+	});
+
+	it("makes exactly one wire call when a transient-parse SSE error carries x-should-retry: false", async () => {
+		const { message, wireCalls, providerRetryWait } = await run({ "x-should-retry": "false" }, transientParseSse);
+
+		expect(message.stopReason).toBe("error");
+		expect(wireCalls).toBe(1);
+		expect(providerRetryWait).not.toHaveBeenCalled();
+	});
+
+	it("still retries the same transient-parse SSE error when the header is absent", async () => {
+		const { message, wireCalls, providerRetryWait } = await run({}, transientParseSse);
+
+		expect(message.stopReason).toBe("error");
+		expect(wireCalls).toBe(3);
+		expect(providerRetryWait).toHaveBeenCalledTimes(2);
 	});
 
 	it("still retries the same HTTP-200 SSE error when the header is absent", async () => {
