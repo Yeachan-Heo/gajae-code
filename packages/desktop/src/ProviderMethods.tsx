@@ -229,7 +229,9 @@ export function AccountsSection({
 	const headingId = useId();
 	const questionId = useId();
 	const [confirming, setConfirming] = useState<string | null>(null);
-	const confirmFor = state.accounts.find(account => account.id === confirming && account.removable);
+	// Only an explicit `removable: false` hides Remove; a missing flag still offers it, and the SDK's
+	// `broker_managed` refusal then settles it.
+	const confirmFor = state.accounts.find(account => account.id === confirming && account.removable !== false);
 	useEffect(() => {
 		if (confirming && !confirmFor) setConfirming(null);
 	}, [confirming, confirmFor]);
@@ -276,7 +278,7 @@ export function AccountsSection({
 								<span className="provider-hint" role="status">
 									{t("providers.accountRemoving")}
 								</span>
-							) : !account.removable ? (
+							) : account.removable === false ? (
 								// A broker's account is removed on the broker host; Remove would only be refused.
 								<span className="provider-hint">{t("providers.accountBrokerManaged")}</span>
 							) : (

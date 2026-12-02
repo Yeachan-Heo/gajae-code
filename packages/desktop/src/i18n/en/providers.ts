@@ -218,7 +218,7 @@ export const providers = {
 	"providers.customCredentialUnverified":
 		"The app couldn't check your stored keys. If {name} already has a stored key, that key is used instead of the one from your environment.",
 	"providers.customRebindHint":
-		"Open its accounts, remove the stored API key, then come back and add it again. You'll need to enter the key again.",
+		"Open its accounts and remove the stored API key, then come back here and add the provider again with its address and key.",
 	"providers.customRebindOpen": "Open {name} accounts",
 	"providers.otherFlowActive": "A sign-in to {name} is still in progress. Finish or cancel it first.",
 	"providers.goToFlow": "Go to {name}",

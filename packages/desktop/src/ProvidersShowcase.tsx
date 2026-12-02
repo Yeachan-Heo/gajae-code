@@ -533,9 +533,10 @@ function fixtureStates(): FixtureState[] {
 			endpoint: {
 				provider: "design-cloud-gateway",
 				status: "ready",
+				// The form shows what the user typed, which is what the question is about.
 				endpoint: {
 					provider: "design-cloud-gateway",
-					values: { accountId: "design-account", baseUrl: "https://gateway.example.invalid/v1" },
+					values: { accountId: "design-account", baseUrl: "https://other-gateway.example.invalid/v1" },
 					source: { accountId: "models.yml", baseUrl: "models.yml" },
 				},
 				rebind: { accountId: "design-account", baseUrl: "https://other-gateway.example.invalid/v1" },
