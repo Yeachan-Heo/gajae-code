@@ -50,6 +50,7 @@ export const providers = {
 	"providers.signInHintFallback":
 		"If the browser can't come back to the app, you can paste the code it shows instead.",
 	"providers.signInHintDevice": "Shows a short code to enter on {name}'s website.",
+	"providers.signInHintEmailCode": "{name} emails you a code to paste here.",
 	"providers.signInHintKeyPage": "Opens {name}'s page where you create a key, then asks you to paste it here.",
 	"providers.signIn": "Sign in",
 	"providers.addAccount": "Add account",
@@ -237,7 +238,7 @@ export const providers = {
 	"providers.showcaseStateKoreanSearch": "Korean search",
 	"providers.showcaseStateBoth": "Both methods",
 	"providers.showcaseStateKeyOnly": "API key only",
-	"providers.showcaseStateConnected": "Connected · Disconnect unavailable",
+	"providers.showcaseStateConnected": "Connected with a key",
 	"providers.showcaseStateExternal": "Set outside the app",
 	"providers.showcaseStateExternalModels": "Set outside the app · with models",
 	"providers.showcaseStateStarting": "Signing in",

@@ -580,7 +580,8 @@ const signInHints = {
 	browser: "providers.signInHintBrowser",
 	device: "providers.signInHintDevice",
 	"key-page": "providers.signInHintKeyPage",
-} as const satisfies Record<string, MessageKey>;
+	"email-code": "providers.signInHintEmailCode",
+} as const satisfies Record<NonNullable<ProviderRow["methods"]["signIn"]>["kind"], MessageKey>;
 
 /** Done (and Choose a model) after a setup step that is not a sign-in reported its result. */
 function SetupDoneActions({ onDone, onChooseModel }: { onDone(): void; onChooseModel?(): void }) {
@@ -706,15 +707,7 @@ function ProviderDetail(
 							</div>
 						</section>
 					)}
-					{methods.apiKey && (
-						<KeyMethod
-							row={row}
-							keyState={ownKey}
-							locked={locked || !!otherFlow}
-							disconnected={props.disconnected}
-							onSaveKey={props.onSaveKey}
-						/>
-					)}
+					{/* Where the provider is comes before how to authenticate to it. */}
 					{methods.endpoint && (
 						<EndpointMethod
 							row={row}
@@ -723,6 +716,15 @@ function ProviderDetail(
 							onSave={values => props.onSaveEndpoint?.(row.id, values)}
 							onRetry={() => props.onRetryEndpoint?.(row.id)}
 							actions={<SetupDoneActions onDone={props.onDone} onChooseModel={chooseModel} />}
+						/>
+					)}
+					{methods.apiKey && (
+						<KeyMethod
+							row={row}
+							keyState={ownKey}
+							locked={locked || !!otherFlow}
+							disconnected={props.disconnected}
+							onSaveKey={props.onSaveKey}
 						/>
 					)}
 					{methods.external && <ExternalMethod row={row} />}

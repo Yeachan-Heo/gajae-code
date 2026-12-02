@@ -249,7 +249,16 @@ function fixtureStates(): FixtureState[] {
 		{ label: "providers.showcaseStateKoreanSearch", group: "list", query: "게이트웨이" },
 		{ label: "providers.showcaseStateBoth", group: "detail", selected: korean },
 		{ label: "providers.showcaseStateKeyOnly", group: "detail", selected: "design-key-only" },
-		{ label: "providers.showcaseStateConnected", group: "detail", selected: "design-ready" },
+		{
+			label: "providers.showcaseStateConnected",
+			group: "detail",
+			selected: "design-ready",
+			accounts: {
+				provider: "design-ready",
+				status: "ready",
+				accounts: [{ id: "DESIGN-ONLY-key", kind: "api_key", label: "…9f3a", active: true }],
+			},
+		},
 		{ label: "providers.showcaseStateExternal", group: "detail", selected: "design-local-gateway" },
 		{ label: "providers.showcaseStateExternalModels", group: "detail", selected: "design-configured-outside" },
 		{ label: "providers.showcaseStateStarting", group: "flow", selected: korean, flow: flow(korean, "authorizing") },

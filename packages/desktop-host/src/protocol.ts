@@ -416,7 +416,7 @@ export interface DesktopProviderEndpointField {
 }
 /** The ways a provider can be set up. A method that is absent is not offered. */
 export interface DesktopProviderAuthMethods {
-	signIn?: { kind: "browser" | "device" | "key-page"; manualCodeFallback?: boolean };
+	signIn?: { kind: "browser" | "device" | "key-page" | "email-code"; manualCodeFallback?: boolean };
 	apiKey?: {
 		required: boolean;
 		/** The key is checked with the provider before it is stored. */
@@ -425,7 +425,8 @@ export interface DesktopProviderAuthMethods {
 		/** Saving a key replaces this provider's signed-in accounts (here and in the terminal). */
 		replacesSignIn?: boolean;
 	};
-	endpoint?: { fields: DesktopProviderEndpointField[] };
+	/** `hint`: advanced settings the form does not take, such as an API version set in the environment. */
+	endpoint?: { fields: DesktopProviderEndpointField[]; hint?: string };
 	/** Credentials come only from outside the app (a cloud profile, environment variables). */
 	external?: { hint: string };
 	/** A local server that works without any credential. */

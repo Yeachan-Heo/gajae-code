@@ -424,6 +424,7 @@ export function EndpointMethod({
 					{actions}
 				</>
 			)}
+			{row.methods.endpoint?.hint && <p className="provider-hint provider-secondary">{row.methods.endpoint.hint}</p>}
 			<p className="provider-hint provider-secondary">{t("providers.endpointFileHint")}</p>
 		</form>
 	);
