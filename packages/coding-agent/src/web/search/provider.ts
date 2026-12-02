@@ -327,9 +327,6 @@ function looksXaiFamilyModelId(ctx: ActiveSearchModelContext): boolean {
 }
 
 const OFFICIAL_GEMINI_HOSTS = new Set([
-	"cloudcode-pa.googleapis.com",
-	"daily-cloudcode-pa.googleapis.com",
-	"daily-cloudcode-pa.sandbox.googleapis.com",
 	"generativelanguage.googleapis.com",
 ]);
 

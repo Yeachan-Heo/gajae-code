@@ -240,14 +240,6 @@ describe("resolveProviderChain — active-model-gated resolution", () => {
 			"codex",
 			"duckduckgo",
 		]);
-		expect(await chainIds(fakeAuth({ oauth: ["google-gemini-cli"] }), "auto", "google-gemini-cli")).toEqual([
-			"gemini",
-			"duckduckgo",
-		]);
-		expect(await chainIds(fakeAuth({ oauth: ["google-gemini-cli"] }), "auto", "google-gemini-cli")).toEqual([
-			"gemini",
-			"duckduckgo",
-		]);
 		expect(await chainIds(fakeAuth({ auth: ["kimi-code"] }), "auto", "kimi-code")).toEqual(["kimi", "duckduckgo"]);
 	});
 
