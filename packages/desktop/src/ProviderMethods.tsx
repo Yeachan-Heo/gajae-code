@@ -4,7 +4,7 @@ import type {
 	DesktopProviderEndpointField,
 } from "@gajae-code/desktop-host/protocol";
 import { Eye, EyeOff, TriangleAlert } from "lucide-react";
-import { type InputHTMLAttributes, type ReactNode, useEffect, useId, useState } from "react";
+import { type InputHTMLAttributes, type ReactNode, type RefObject, useEffect, useId, useRef, useState } from "react";
 import { Button, ErrorBanner } from "./components";
 import { type MessageKey, t } from "./i18n";
 import {
@@ -44,6 +44,20 @@ export function providerErrorText(code: DesktopAuthErrorCode, name: string): str
 
 function counted(count: number, one: MessageKey, many: MessageKey, params: Record<string, string> = {}): string {
 	return count === 1 ? t(one, params) : t(many, { ...params, count });
+}
+
+/**
+ * Answering a question removes the button that answered it, and a save disables the one that
+ * started it; either drops focus to the page, where Tab restarts at the top of the dialog. When
+ * `phase` changes and focus was lost that way, it goes to the section's heading instead.
+ */
+function useFocusFallback(heading: RefObject<HTMLElement | null>, phase: string) {
+	const shown = useRef(phase);
+	useEffect(() => {
+		if (shown.current === phase) return;
+		shown.current = phase;
+		if (document.activeElement === document.body) heading.current?.focus();
+	}, [heading, phase]);
 }
 
 /**
@@ -130,6 +144,8 @@ export function KeyMethod({
 		// The question takes focus, never the button that removes the sign-in.
 		if (confirming) document.getElementById(`${confirmId}-heading`)?.focus();
 	}, [confirming, confirmId]);
+	const heading = useRef<HTMLHeadingElement>(null);
+	useFocusFallback(heading, `${confirming}:${keyState?.status ?? ""}`);
 	return (
 		<form
 			className="provider-method provider-key"
@@ -144,7 +160,7 @@ export function KeyMethod({
 				else submit(draft);
 			}}
 		>
-			<h4 id={headingId}>
+			<h4 id={headingId} ref={heading} tabIndex={-1}>
 				{alternative
 					? t("providers.keyHeadingAlternative")
 					: apiKey?.required === false
@@ -239,9 +255,13 @@ export function AccountsSection({
 		// The question takes focus, never the button that removes the account.
 		if (confirming) document.getElementById(questionId)?.focus();
 	}, [confirming, questionId]);
+	const heading = useRef<HTMLHeadingElement>(null);
+	useFocusFallback(heading, `${confirming ?? ""}:${state.removing ?? ""}:${state.status}`);
 	return (
 		<section className="provider-method provider-accounts" aria-labelledby={headingId}>
-			<h4 id={headingId}>{t("providers.accountsHeading")}</h4>
+			<h4 id={headingId} ref={heading} tabIndex={-1}>
+				{t("providers.accountsHeading")}
+			</h4>
 			{state.status === "loading" && (
 				<p className="provider-hint" role="status">
 					{t("providers.accountsLoading")}
@@ -367,6 +387,8 @@ export function EndpointMethod({
 		// The question takes focus, never the button that moves the key.
 		if (rebind) document.getElementById(rebindId)?.focus();
 	}, [rebind, rebindId]);
+	const heading = useRef<HTMLHeadingElement>(null);
+	useFocusFallback(heading, `${!!rebind}:${state?.status ?? ""}`);
 	const fields = row.methods.endpoint?.fields ?? [];
 	const [values, setValues] = useState<Record<string, string>>({});
 	const [errors, setErrors] = useState<Record<string, string>>({});
@@ -391,7 +413,7 @@ export function EndpointMethod({
 				if (Object.keys(checked.errors).length === 0) onSave(checked.values);
 			}}
 		>
-			<h4 id={headingId}>
+			<h4 id={headingId} ref={heading} tabIndex={-1}>
 				{row.methods.keyless ? t("providers.endpointHeadingLocal") : t("providers.endpointHeading")}
 			</h4>
 			<p className="provider-hint">{t("providers.endpointHint")}</p>
