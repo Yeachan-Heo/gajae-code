@@ -109,10 +109,8 @@ function ActivityEntryCard({
 						</>
 					)}
 				</p>
-				{entry.type === "job" && (
-					<p className="activity-meta">
-						{entry.outputAvailable ? t("panels.outputAvailable") : t("panels.outputUnavailable")}
-					</p>
+				{entry.type === "job" && entry.outputAvailable && (
+					<p className="activity-meta">{t("panels.outputAvailable")}</p>
 				)}
 				{entry.reason && (
 					<p className="activity-meta">
@@ -195,7 +193,6 @@ function ActivityEntryCard({
 						{operationLabels[operation]()}
 					</Button>
 				))}
-				{entry.controls.length === 0 && <small>{t("panels.noControls")}</small>}
 			</div>
 		</article>
 	);

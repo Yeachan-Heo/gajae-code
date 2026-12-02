@@ -562,9 +562,6 @@ export class DesktopActivityController {
 					...(row.controls.includes("pause") ? ["pause" as const] : []),
 					...(row.controls.includes("resume") ? ["resume" as const] : []),
 				],
-				...(!row.controls.length
-					? { reason: "The SDK advertises no controls for this task's current lifecycle." }
-					: {}),
 				...(row.requestedModel === undefined ? {} : { requestedModel: this.#text(row.requestedModel).text }),
 				...(row.effectiveModel === undefined ? {} : { effectiveModel: this.#text(row.effectiveModel).text }),
 			};
@@ -580,11 +577,10 @@ export class DesktopActivityController {
 			status,
 			backgrounded: row.backgrounded,
 			deliveryState: row.deliveryState,
+			// Output is readable only for a foreground monitor (running, or finished and retained), and
+			// Cancel only while it runs, as in the terminal's jobs view; other jobs show their status alone.
 			outputAvailable: row.readable,
 			controls: row.controls.includes("cancel") ? ["cancel"] : [],
-			...(!row.readable
-				? { reason: "Only non-folded monitor jobs support output and cancellation through the public API." }
-				: {}),
 		};
 	}
 

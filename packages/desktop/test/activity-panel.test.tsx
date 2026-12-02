@@ -74,11 +74,13 @@ describe("desktop activity panel", () => {
 		expect(button(html, "Delete")).not.toContain('disabled=""');
 		expect(html).not.toContain(">Stop</button>");
 		expect(html).not.toContain(">Pause</button>");
-		expect(html).toContain("No controls provided · Read only");
+		// A card without controls shows no buttons and no note about it.
+		expect(html).not.toContain("No controls provided");
 		expect(html).toContain("No public control was declared");
 		expect(html).toContain("effective/model");
 		expect(html).toContain("Output available");
-		expect(html).toContain("No output provided");
+		// A job without readable output says nothing about output.
+		expect(html).not.toContain("No output provided");
 		expect(html).not.toContain("Cancellation completed");
 	});
 
