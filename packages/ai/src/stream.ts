@@ -1169,15 +1169,6 @@ export const ANTHROPIC_THINKING: Record<Effort, number> = {
 	max: 65536,
 };
 
-const GOOGLE_THINKING: Record<Effort, number> = {
-	minimal: 1024,
-	low: 4096,
-	medium: 8192,
-	high: 16384,
-	xhigh: 24575,
-	max: 24575,
-};
-
 const BEDROCK_CLAUDE_THINKING: Record<Effort, number> = {
 	minimal: 1024,
 	low: 2048,

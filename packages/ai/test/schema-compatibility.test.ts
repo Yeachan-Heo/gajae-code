@@ -1,7 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import {
 	adaptSchemaForStrict,
-	normalizeSchemaForCCA,
 	normalizeSchemaForGoogle,
 	type SchemaCompatibilityResult,
 	validateSchemaCompatibility,

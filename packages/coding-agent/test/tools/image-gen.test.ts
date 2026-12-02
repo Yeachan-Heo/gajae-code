@@ -61,12 +61,6 @@ afterEach(async () => {
 	}
 });
 
-function clearFallbackImageProviderEnv(): void {
-	delete Bun.env.OPENROUTER_API_KEY;
-	delete Bun.env.GEMINI_API_KEY;
-	delete Bun.env.GOOGLE_API_KEY;
-}
-
 const MAX_IMAGE_BYTES = 35 * 1024 * 1024;
 
 /** Create a mock Settings that returns the given selector for modelRoles.image */

@@ -88,13 +88,6 @@ function usedFractionOf(limit: UsageLimit): number {
 	return -1;
 }
 
-function quotaSignature(limit: UsageLimit): string {
-	const windowId = limit.window?.id ?? limit.scope.windowId ?? "default";
-	const resetsAt = limit.window?.resetsAt ?? 0;
-	const used = Math.round(Math.max(0, usedFractionOf(limit)) * 10_000);
-	return `${limit.scope.tier ?? ""}|${windowId}|${resetsAt}|${used}`;
-}
-
 /**
  * Collapse limits that render as the same meter: one entry per
  * (label, tier, window) within a single report.

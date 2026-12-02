@@ -1,11 +1,8 @@
 import { describe, expect, it } from "bun:test";
-import { convertTools } from "@gajae-code/ai/providers/google-shared";
-import type { Context, Model, TJsonSchema, Tool } from "@gajae-code/ai/types";
 import {
 	enforceStrictSchema,
 	isValidJsonSchema,
 	mergeCompatibleEnumSchemas,
-	normalizeSchemaForCCA,
 	normalizeSchemaForGoogle,
 	normalizeSchemaForMCP,
 	sanitizeSchemaForOpenAIResponses,

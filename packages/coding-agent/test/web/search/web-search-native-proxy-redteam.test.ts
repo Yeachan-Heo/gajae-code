@@ -22,17 +22,6 @@ function keyAuth(keys: Record<string, string> = {}): AuthStorage {
 	} as unknown as AuthStorage;
 }
 
-function oauthAuth(keys: Record<string, string> = {}): AuthStorage {
-	return {
-		hasAuth: (provider: string) => Boolean(keys[provider]),
-		hasOAuth: (provider: string) => Boolean(keys[provider]),
-		getOAuthAccess: (provider: string) =>
-			keys[provider] ? { accessToken: keys[provider], projectId: `${provider}-project` } : undefined,
-		getApiKey: (provider: string) => keys[provider],
-		getSessionCredentialType: () => "oauth",
-	} as unknown as AuthStorage;
-}
-
 async function chainIds(ctx: ActiveSearchModelContext, store: AuthStorage): Promise<string[]> {
 	const chain = await resolveProviderChain({
 		authStorage: store,

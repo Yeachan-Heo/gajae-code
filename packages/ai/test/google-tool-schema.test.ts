@@ -1,5 +1,4 @@
 import { describe, expect, it } from "bun:test";
-import type { TJsonSchema } from "@gajae-code/ai/types";
 import { normalizeSchemaForGoogle } from "@gajae-code/ai/utils/schema";
 
 describe("normalizeSchemaForGoogle parity with python-genai process_schema", () => {

@@ -319,7 +319,7 @@ function createLazyLoadErrorMessage<TApi extends Api>(
 	model: Model<TApi>,
 	error: unknown,
 	stopReason: Extract<AssistantMessage["stopReason"], "aborted" | "error"> = "error",
-	source?: AsyncIterable<AssistantMessageEvent>,
+	_source?: AsyncIterable<AssistantMessageEvent>,
 ): AssistantMessage {
 	const transportFailure = transportFailureFacts(error);
 

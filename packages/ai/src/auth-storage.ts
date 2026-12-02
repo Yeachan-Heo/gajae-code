@@ -1177,12 +1177,6 @@ const OAUTH_REFRESH_SKEW_MS = 60_000;
  */
 const MAX_PENDING_DISABLED_EVENTS = 32;
 /**
- * Cap on the buffered OAuth warning backlog held while no handler is attached.
- * OAuth warnings (e.g., account suspension risk) are critical for SDK consumers,
- * so this is bounded to prevent unbounded memory growth in edge cases.
- */
-const MAX_PENDING_OAUTH_WARNING_EVENTS = 16;
-/**
  * Cap on how many times an OAuth resolution may reload the credential store and
  * re-resolve after a failed refresh. Each retry exists to recover from a peer
  * process rotating (or replacing) the row under us, which is a bounded event:
@@ -3318,8 +3312,6 @@ export class AuthStorage {
 		}
 		let blockedUntil: number | undefined;
 		const wanted = modelId?.trim().toLowerCase();
-		const hasExactEntryForWanted =
-			wanted !== undefined && live.some(entry => entry.modelId?.toLowerCase() === wanted);
 		// A recorded scope may name a model or a model-family tier, so match a tier
 		// against the requested model id the same way limit scoping does.
 		const entryApplies = (entryModel: string): boolean => {
@@ -4087,25 +4079,6 @@ export class AuthStorage {
 			}
 		} catch (error) {
 			logListenerError(error);
-		}
-	}
-
-	#emitOAuthWarning(event: OAuthWarningEvent): void {
-		if (this.#oauthWarningListeners.size === 0) {
-			// No subscribers — buffer for later replay. Cap the backlog so a process that runs
-			// without subscribers for a long time can't grow memory unboundedly; drop oldest
-			// under pressure.
-			if (this.#pendingOAuthWarningEvents.length >= MAX_PENDING_OAUTH_WARNING_EVENTS) {
-				this.#pendingOAuthWarningEvents.shift();
-			}
-			this.#pendingOAuthWarningEvents.push(event);
-			return;
-		}
-		// Snapshot before iteration so a listener that subscribes/unsubscribes during fan-out
-		// can't observe a partially-mutated set or receive an event it just registered for.
-		const listeners = [...this.#oauthWarningListeners];
-		for (const listener of listeners) {
-			this.#invokeOAuthWarningListener(listener, event);
 		}
 	}
 
@@ -5615,7 +5588,7 @@ export class AuthStorage {
 	 * tiers are treated as model scoping: `scope.tier` also carries plans
 	 * (Codex/Copilot) and quota tiers (Gemini), which apply to every model.
 	 */
-	#limitAppliesToModel(limit: UsageLimit, modelId?: string, allLimits?: readonly UsageLimit[]): boolean {
+	#limitAppliesToModel(limit: UsageLimit, modelId?: string, _allLimits?: readonly UsageLimit[]): boolean {
 		const wanted = modelId?.trim();
 		// Without a requested model, every limit applies: callers that do not know
 		// the model keep today's conservative "any exhausted limit blocks".

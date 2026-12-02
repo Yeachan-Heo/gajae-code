@@ -6,7 +6,6 @@
  */
 
 import type {
-	ActiveSearchModelContext,
 	ActiveSearchModelCredentials,
 	SearchCitation,
 	SearchResponse,
@@ -17,39 +16,8 @@ import type { SearchParams } from "./base";
 import { SearchProvider } from "./base";
 import { classifyProviderHttpError, withHardTimeout } from "./utils";
 
-const DEFAULT_MODEL = "gemini-2.5-flash";
-
 function isGenerativeLanguageWire(api: string): boolean {
 	return api === "google-generative-ai" || api === "google-generative-language" || api === "gemini-wire";
-}
-
-function isGoogleWire(api: string): boolean {
-	return isGenerativeLanguageWire(api) || api === "google-vertex";
-}
-
-const OFFICIAL_GEMINI_HOSTS = new Set(["generativelanguage.googleapis.com"]);
-const CANONICAL_GEMINI_PROVIDERS = new Set(["google", "gemini"]);
-
-function isOfficialGeminiBaseUrl(baseUrl: string | undefined): boolean {
-	if (!baseUrl?.trim()) return true;
-	try {
-		const host = new URL(baseUrl).hostname.toLowerCase().replace(/^\[/, "").replace(/\]$/, "").replace(/\.$/, "");
-		return OFFICIAL_GEMINI_HOSTS.has(host);
-	} catch {
-		return false;
-	}
-}
-
-function isCustomGeminiContext(ctx: ActiveSearchModelContext | undefined): boolean {
-	if (!ctx || !isGoogleWire(ctx.api)) return false;
-	if (ctx.ownerAuthOverride) return true;
-	if (!isOfficialGeminiBaseUrl(ctx.baseUrl)) return true;
-	const provider = ctx.provider.toLowerCase();
-	return Boolean(ctx.resolveCredentials && !CANONICAL_GEMINI_PROVIDERS.has(provider));
-}
-
-function isCustomGenerativeLanguageContext(ctx: ActiveSearchModelContext | undefined): boolean {
-	return isGenerativeLanguageWire(ctx?.api ?? "") && isCustomGeminiContext(ctx);
 }
 
 function hasHeader(headers: Record<string, string>, name: string): boolean {
