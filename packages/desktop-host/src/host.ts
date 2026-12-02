@@ -4,9 +4,10 @@ import * as os from "node:os";
 import * as path from "node:path";
 import type { AgentMessage } from "@gajae-code/agent-core";
 import type { AttemptRunHandle } from "@gajae-code/agent-core/attempt-scope";
-import { getOAuthProviders, type ImageContent, type Model } from "@gajae-code/ai/core";
+import type { ImageContent, Model } from "@gajae-code/ai/core";
 import {
 	ACP_BUILTIN_SLASH_COMMANDS,
+	type AuthorizationControlResult,
 	AuthorizationControls,
 	type AuthorizationFlowState,
 	type AuthorizationProviderStatus,
@@ -117,6 +118,7 @@ import {
 	projectAuthFlowExtras,
 	projectAuthPrompt,
 	projectAuthProvider,
+	providerKeyFailure,
 	providerSetupUnavailable,
 } from "./provider-auth";
 import type {
@@ -1168,9 +1170,13 @@ export class DesktopHost {
 			provider: state.provider,
 			status: state.status === "stored" ? (state.catalogRefreshed === false ? "error" : "complete") : state.status,
 			...(state.url ? { url: state.url } : {}),
-			...(state.verificationCode
-				? { instructions: `Verification code: ${state.verificationCode}`, verificationCode: state.verificationCode }
-				: {}),
+			...(state.verificationCode ? { verificationCode: state.verificationCode } : {}),
+			// The provider's own instructions when it gave some, else the device code as prose.
+			...(state.instructions
+				? { instructions: redact(state.instructions) }
+				: state.verificationCode
+					? { instructions: `Verification code: ${state.verificationCode}` }
+					: {}),
 			// A warning is a pending answer with no prompt: dropping it leaves the flow waiting on
 			// a confirmation the user was never shown. The SDK holds one pending answer at a time
 			// and clears a confirmed warning a step after it resumes, so it is only answerable
@@ -1229,7 +1235,13 @@ export class DesktopHost {
 			// The SDK publishes credential commitment before its catalog-refresh task settles.
 			if (result.status === "stored" && !settled) observed = { ...result, status: "authorizing" };
 		}
-		if (result.stored && settled && result.status !== "authorizing" && result.status !== "waiting") {
+		// A keyless local server completes without storing anything; its models still need the refresh.
+		if (
+			(result.stored || result.status === "stored") &&
+			settled &&
+			result.status !== "authorizing" &&
+			result.status !== "waiting"
+		) {
 			if (this.#authCatalogRefresh?.id !== result.id) {
 				this.#authCatalogRefresh = {
 					id: result.id,
@@ -4077,10 +4089,9 @@ export class DesktopHost {
 			}
 		}
 		if (method === "auth.providers") {
-			const names = new Map(getOAuthProviders().map(provider => [provider.id, provider.name]));
 			return (await this.#authorizationProviders())
 				.filter(listsProvider)
-				.map((status): DesktopAuthProvider => projectAuthProvider(status, names));
+				.map((status): DesktopAuthProvider => projectAuthProvider(status));
 		}
 		if (
 			method === "auth.accounts.list" ||
@@ -4236,7 +4247,13 @@ export class DesktopHost {
 				)
 			)
 				throw new Error("Unknown provider");
-			const stored = await this.#authorization!.execute("auth.apiKey.store", { provider, key });
+			let stored: AuthorizationControlResult;
+			try {
+				stored = await this.#authorization!.execute("auth.apiKey.store", { provider, key });
+			} catch (error) {
+				// A key the provider checked and refused crosses as its code, never as provider text.
+				throw providerKeyFailure(error);
+			}
 			if (Array.isArray(stored) || !("saved" in stored)) throw new Error("Invalid authorization storage response");
 			this.#rememberCredentials();
 			const catalogRefreshed = await this.#refreshModelCatalogs([

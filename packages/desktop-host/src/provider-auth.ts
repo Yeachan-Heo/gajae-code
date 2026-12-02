@@ -1,27 +1,14 @@
-import type { AuthorizationFlowState, AuthorizationProviderStatus } from "@gajae-code/coding-agent/sdk";
+import {
+	type AuthorizationFlowState,
+	AuthorizationKeyRejectedError,
+	type AuthorizationProviderStatus,
+} from "@gajae-code/coding-agent/sdk";
 import type {
 	DesktopAuthErrorCode,
 	DesktopAuthProvider,
 	DesktopAuthState,
 	DesktopProviderAuthMethods,
-	DesktopProviderCategory,
 } from "./protocol";
-
-/** Longest provider-supplied line (prompt, placeholder, progress) the Host passes on. */
-const MAX_PROVIDER_TEXT = 500;
-
-const AUTH_ERROR_CODES = new Set<DesktopAuthErrorCode>([
-	"invalid_key",
-	"network",
-	"timeout",
-	"provider_rejected",
-	"cancelled",
-	"unsafe_url",
-	"unavailable",
-	"unknown",
-]);
-const PROMPT_KINDS = new Set(["secret", "text", "email", "url", "code"] as const);
-type PromptKind = NonNullable<NonNullable<DesktopAuthState["prompt"]>["kind"]>;
 
 /** A provider request refused for a reason the renderer words itself, from the code. */
 export class ProviderRequestFailure extends Error {
@@ -39,73 +26,44 @@ export function providerSetupUnavailable(): ProviderRequestFailure {
 	return new ProviderRequestFailure("unavailable", "This kind of provider setup isn't available in the app yet.");
 }
 
-export function authErrorCode(value: unknown): DesktopAuthErrorCode | undefined {
-	return typeof value === "string" && AUTH_ERROR_CODES.has(value as DesktopAuthErrorCode)
-		? (value as DesktopAuthErrorCode)
-		: undefined;
-}
-
-/**
- * The provider-catalog fields a newer SDK status carries. Until the SDK's provider auth catalog
- * reaches this build, they are absent and `providerAuthMetadata` derives them from the v1 flags.
- */
-interface ProviderStatusMetadata {
-	displayName?: string;
-	category?: DesktopProviderCategory;
-	methods?: DesktopProviderAuthMethods;
-	docsUrl?: string;
-	desktopHidden?: boolean;
-}
-
-function catalogMetadata(status: AuthorizationProviderStatus): ProviderStatusMetadata {
-	return status as AuthorizationProviderStatus & ProviderStatusMetadata;
-}
-
-/**
- * The display name, group and methods of one provider. A status from the SDK's provider catalog
- * is used as it is; an older status is described from what it admits: sign-in as a browser
- * sign-in (a subscription), a key as a key paste that replaces a sign-in.
- */
-export function providerAuthMetadata(
-	status: AuthorizationProviderStatus,
-	oauthNames: ReadonlyMap<string, string>,
-): { name: string; category: DesktopProviderCategory; methods: DesktopProviderAuthMethods; docsUrl?: string } {
-	const metadata = catalogMetadata(status);
-	const name = metadata.displayName || oauthNames.get(status.provider) || status.provider;
-	if (metadata.methods && metadata.category)
-		return {
-			name,
-			category: metadata.category,
-			methods: structuredClone(metadata.methods),
-			...(metadata.docsUrl ? { docsUrl: metadata.docsUrl } : {}),
-		};
-	const methods: DesktopProviderAuthMethods = {};
-	if (status.canEnroll) methods.signIn = { kind: "browser" };
-	if (status.canStoreApiKey)
-		methods.apiKey = { required: true, validates: false, envVars: [], replacesSignIn: status.canEnroll };
-	return { name, category: status.canEnroll ? "subscription" : "api-key", methods };
+/** The SDK's key-check refusal as a coded failure; any other error passes through unchanged. */
+export function providerKeyFailure(error: unknown): unknown {
+	return error instanceof AuthorizationKeyRejectedError
+		? new ProviderRequestFailure(error.code, error.message)
+		: error;
 }
 
 /** Whether the app lists the provider: it offers at least one method and is not headless-only. */
 export function listsProvider(status: AuthorizationProviderStatus): boolean {
-	const metadata = catalogMetadata(status);
-	if (metadata.desktopHidden) return false;
-	const methods = metadata.methods;
-	if (!methods) return status.canEnroll || status.canStoreApiKey;
+	if (status.desktopHidden) return false;
+	const { methods } = status;
 	return !!(methods.signIn || methods.apiKey || methods.endpoint || methods.external || methods.keyless);
 }
 
-export function projectAuthProvider(
-	status: AuthorizationProviderStatus,
-	oauthNames: ReadonlyMap<string, string>,
-): DesktopAuthProvider {
-	const { name, category, methods, docsUrl } = providerAuthMetadata(status, oauthNames);
+/** The catalog's methods as the protocol carries them (mutable copies of its readonly lists). */
+function desktopMethods(methods: AuthorizationProviderStatus["methods"]): DesktopProviderAuthMethods {
+	return {
+		...(methods.signIn ? { signIn: { ...methods.signIn } } : {}),
+		...(methods.apiKey ? { apiKey: { ...methods.apiKey, envVars: [...methods.apiKey.envVars] } } : {}),
+		...(methods.endpoint
+			? {
+					endpoint: {
+						fields: methods.endpoint.fields.map(field => ({ ...field })),
+						...(methods.endpoint.hint ? { hint: methods.endpoint.hint } : {}),
+					},
+				}
+			: {}),
+		...(methods.external ? { external: { hint: methods.external.hint } } : {}),
+		...(methods.keyless ? { keyless: true as const } : {}),
+	};
+}
+
+export function projectAuthProvider(status: AuthorizationProviderStatus): DesktopAuthProvider {
 	return {
 		id: status.provider,
-		name,
-		category,
-		methods,
-		...(docsUrl ? { docsUrl } : {}),
+		name: status.displayName || status.provider,
+		category: status.category,
+		methods: desktopMethods(status.methods),
 		configured: status.configured,
 		stored: status.stored,
 		credentialKinds: [...status.credentialKinds],
@@ -114,49 +72,34 @@ export function projectAuthProvider(
 	};
 }
 
-/** The prompt and flow fields a newer SDK flow state carries; absent until it reaches this build. */
-interface FlowStateMetadata {
-	prompt?: { placeholder?: string; kind?: string; fallback?: boolean };
-	progress?: string;
-	errorCode?: string;
-}
-
-function bounded(text: string): string {
-	return text.length > MAX_PROVIDER_TEXT ? `${text.slice(0, MAX_PROVIDER_TEXT - 1)}…` : text;
-}
-
 /**
- * The prompt as the renderer may show it: provider text redacted and bounded, an unknown kind
- * dropped (the renderer then treats the answer as a secret).
+ * The prompt as the renderer may show it. The SDK has already redacted and bounded provider
+ * text; the Host redacts again against the secrets it knows (keys the app sent, stored tokens).
  */
 export function projectAuthPrompt(
 	state: AuthorizationFlowState,
 	redact: (text: string) => string,
 ): DesktopAuthState["prompt"] {
-	if (!state.prompt) return undefined;
-	const extra: NonNullable<FlowStateMetadata["prompt"]> =
-		(state as AuthorizationFlowState & FlowStateMetadata).prompt ?? {};
-	const kind = PROMPT_KINDS.has(extra.kind as PromptKind) ? (extra.kind as PromptKind) : undefined;
+	const prompt = state.prompt;
+	if (!prompt) return undefined;
 	return {
-		id: state.prompt.id,
-		message: bounded(redact(state.prompt.message)),
-		allowEmpty: state.prompt.allowEmpty,
-		...(extra.placeholder ? { placeholder: bounded(redact(extra.placeholder)) } : {}),
-		...(kind ? { kind } : {}),
-		...(extra.fallback === true ? { fallback: true as const } : {}),
+		id: prompt.id,
+		message: redact(prompt.message),
+		allowEmpty: prompt.allowEmpty,
+		kind: prompt.kind,
+		...(prompt.placeholder ? { placeholder: redact(prompt.placeholder) } : {}),
+		...(prompt.fallback ? { fallback: true as const } : {}),
 	};
 }
 
-/** The flow's progress line and error code, when the SDK reports them. */
+/** The flow's progress line (while it runs) and error code (once it failed). */
 export function projectAuthFlowExtras(
 	state: AuthorizationFlowState,
 	redact: (text: string) => string,
 ): Pick<DesktopAuthState, "progress" | "errorCode"> {
-	const extra = state as AuthorizationFlowState & FlowStateMetadata;
 	const active = state.status === "authorizing" || state.status === "waiting";
-	const errorCode = state.status === "error" ? authErrorCode(extra.errorCode) : undefined;
 	return {
-		...(active && extra.progress ? { progress: bounded(redact(extra.progress)) } : {}),
-		...(errorCode ? { errorCode } : {}),
+		...(active && state.progress ? { progress: redact(state.progress) } : {}),
+		...(state.status === "error" && state.errorCode ? { errorCode: state.errorCode } : {}),
 	};
 }

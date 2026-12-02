@@ -194,7 +194,7 @@ describe("desktop authorization through the public SDK", () => {
 		const minimax = providers.find(provider => provider.id === "minimax-code");
 		expect(minimax).toMatchObject({
 			id: "minimax-code",
-			name: "MiniMax Coding Plan (International)",
+			name: "MiniMax Coding Plan",
 			configured: false,
 			stored: false,
 			credentialKinds: [],
@@ -204,20 +204,100 @@ describe("desktop authorization through the public SDK", () => {
 		// Every row carries its group and methods; a key beside a sign-in says it replaces the sign-in.
 		expect(minimax?.category).toBeDefined();
 		expect(minimax?.methods?.signIn).toBeDefined();
-		expect(minimax?.methods?.apiKey?.replacesSignIn).toBe(true);
-		// A catalog-only provider admits only an API key.
+		expect(minimax?.methods?.apiKey).toBeDefined();
+		// A key beside a sign-in that stores accounts says it replaces them.
+		expect(providers.find(provider => provider.id === "anthropic")?.methods?.apiKey?.replacesSignIn).toBe(true);
+		// A catalog-only provider admits only an API key, under its catalog name.
 		const openai = providers.find(provider => provider.id === "openai");
 		expect(openai).toMatchObject({ canSignIn: false, canStoreKey: true });
+		expect(openai?.name).not.toBe("openai");
 		expect(openai?.methods?.signIn).toBeUndefined();
 		expect(openai?.methods?.apiKey).toBeDefined();
 		expect(providers.every(provider => provider.category && provider.methods)).toBe(true);
-		// The local proxy status provider admits neither method, so it is not offered.
-		expect(providers.some(provider => provider.id === "opencodex")).toBe(false);
-		expect(providers.every(provider => provider.canSignIn || provider.canStoreKey)).toBe(true);
+		// Providers set up outside the app are listed with guidance, never with a key field.
+		const bedrock = providers.find(provider => provider.id === "amazon-bedrock");
+		expect(bedrock?.methods?.external?.hint).toBeTruthy();
+		expect(bedrock?.methods?.apiKey).toBeUndefined();
+		// A local server needs no credential; a headless-only sign-in is not offered at all.
+		expect(providers.find(provider => provider.id === "ollama")?.methods?.keyless).toBe(true);
+		expect(providers.some(provider => provider.id === "openai-codex-device")).toBe(false);
 		expect(new Set(providers.map(provider => provider.id)).size).toBe(providers.length);
 		// Every API-key provider is still listed, so the list is a superset of the key-only lookup.
 		const keyProviders = await h.call<string[]>("auth.keyProviders");
 		expect(keyProviders.every(id => providers.some(provider => provider.id === id))).toBe(true);
+	});
+
+	test("a key the provider rejects fails with its code, and the key never crosses", async () => {
+		const h = await launch();
+		const key = "sk-rejected-by-the-provider-0123";
+		flowOverride = operation => {
+			if (operation === "auth.apiKey.store") throw new sdk.AuthorizationKeyRejectedError("invalid_key");
+			return undefined;
+		};
+		await h.host.handle({ id: "rejected-key", method: "auth.setKey", params: { provider: "minimax-code", key } });
+		expect(h.frames.find(frame => frame.type === "response" && frame.id === "rejected-key")).toMatchObject({
+			ok: false,
+			errorCode: "invalid_key",
+		});
+		expect(JSON.stringify(h.frames)).not.toContain(key);
+	});
+
+	test("passes the prompt's kind, placeholder and fallback, the progress line and the error code", async () => {
+		const h = await launch();
+		const key = "sk-secret-echoed-in-progress";
+		await h.call<DesktopCredentialSaveResult>("auth.setKey", { provider: "minimax-code", key });
+		const flowId = crypto.randomUUID();
+		const prompt = {
+			id: crypto.randomUUID(),
+			message: "Paste the authorization code (or full redirect URL)",
+			placeholder: "code#state",
+			allowEmpty: false,
+			kind: "code" as const,
+			fallback: true as const,
+		};
+		let state: sdk.AuthorizationFlowState = {
+			id: flowId,
+			provider: "anthropic",
+			status: "waiting",
+			stored: false,
+			url: "https://sign-in.example.invalid/authorize",
+			prompt,
+			progress: `Waiting for ${key}`,
+		};
+		flowOverride = operation => (["auth.start", "auth.read", "auth.cancel"].includes(operation) ? state : undefined);
+		const waiting = await h.call<DesktopAuthState>("auth.login", { provider: "anthropic" });
+		expect(waiting.prompt).toEqual(prompt);
+		expect(waiting.progress).toStartWith("Waiting for ");
+		expect(waiting.progress).not.toContain(key);
+		state = {
+			id: flowId,
+			provider: "anthropic",
+			status: "error",
+			stored: false,
+			error: "Could not reach the provider",
+			errorCode: "network",
+			progress: "stale",
+		};
+		flowOverride = operation =>
+			operation === "auth.status"
+				? {
+						provider: "anthropic",
+						displayName: "Anthropic",
+						category: "subscription",
+						methods: { signIn: { kind: "browser" } },
+						canEnroll: true,
+						canStoreApiKey: true,
+						stored: false,
+						configured: false,
+						credentialKinds: [],
+						flow: { flowId, status: "error", providerSettled: true },
+					}
+				: ["auth.read"].includes(operation)
+					? state
+					: undefined;
+		const failed = await h.state();
+		expect(failed).toMatchObject({ status: "error", errorCode: "network" });
+		expect(failed.progress).toBeUndefined();
 	});
 
 	test("refuses provider setup the SDK cannot do yet with a code, and never echoes a key it was sent", async () => {
@@ -404,11 +484,13 @@ describe("desktop authorization through the public SDK", () => {
 		const waiting = await observe(h.state, state => state.id === failedFlow.id && state.status === "waiting");
 		await h.call("auth.answer", { flowId: failedFlow.id, promptId: promptId(waiting), value: "sk-rejected-answer" });
 		const failed = await observe(h.state, state => state.status === "error");
+		// The failure crosses as the SDK's code and its fixed text, never the provider's words.
 		expect(failed).toEqual({
 			id: failedFlow.id,
 			provider: "minimax-code",
 			status: "error",
-			error: "Authorization failed",
+			error: "The provider rejected the API key",
+			errorCode: "invalid_key",
 		});
 		expect(h.owner.session.modelRegistry.authStorage.get("minimax-code")).toEqual({ type: "api_key", key });
 		for (const frame of h.frames)
@@ -556,6 +638,9 @@ describe("desktop authorization through the public SDK", () => {
 			operation === "auth.status"
 				? {
 						provider: state.provider,
+						displayName: "Google Cloud Code Assist (Gemini CLI)",
+						category: "subscription",
+						methods: { signIn: { kind: "browser" } },
 						canEnroll: true,
 						canStoreApiKey: true,
 						stored: false,
@@ -570,7 +655,10 @@ describe("desktop authorization through the public SDK", () => {
 		expect(waiting.warning?.id).toBe(warning.id);
 		expect(waiting.warning?.message).toStartWith("Risk notice: ");
 		expect(waiting.warning?.message).not.toContain(key);
-		state = { ...state, prompt: { id: crypto.randomUUID(), message: "Enter the code", allowEmpty: false } };
+		state = {
+			...state,
+			prompt: { id: crypto.randomUUID(), message: "Enter the code", allowEmpty: false, kind: "code" },
+		};
 		expect((await h.state()).warning).toBeUndefined();
 		state = { id: flowId, provider: "google-gemini-cli", status: "authorizing", stored: false, warning };
 		expect(await h.state()).toEqual({ id: flowId, provider: "google-gemini-cli", status: "authorizing" });
@@ -620,7 +708,8 @@ describe("desktop authorization through the public SDK", () => {
 			value => value,
 		);
 		const display = await h.state();
-		expect(display.instructions).toBe("Verification code: ABCD-EFGH");
+		// The provider's own instructions pass through; the code also arrives as its own field.
+		expect(display.instructions).toContain("ABCD-EFGH");
 		expect(display.verificationCode).toBe("ABCD-EFGH");
 		expect(display.url).toBe("https://example.invalid/device");
 		await expect(h.call("auth.cancel", { flowId: crypto.randomUUID() })).rejects.toThrow();
