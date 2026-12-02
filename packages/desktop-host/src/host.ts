@@ -4089,9 +4089,14 @@ export class DesktopHost {
 			}
 		}
 		if (method === "auth.providers") {
+			const home = os.homedir();
+			const agentDir =
+				home && (this.agentDir === home || this.agentDir.startsWith(`${home}${path.sep}`))
+					? `~${this.agentDir.slice(home.length)}`
+					: this.agentDir;
 			return (await this.#authorizationProviders())
 				.filter(listsProvider)
-				.map((status): DesktopAuthProvider => projectAuthProvider(status));
+				.map((status): DesktopAuthProvider => projectAuthProvider(status, agentDir));
 		}
 		if (
 			method === "auth.accounts.list" ||

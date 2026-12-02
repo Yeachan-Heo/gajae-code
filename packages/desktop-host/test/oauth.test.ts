@@ -217,6 +217,8 @@ describe("desktop authorization through the public SDK", () => {
 		// Providers set up outside the app are listed with guidance, never with a key field.
 		const bedrock = providers.find(provider => provider.id === "amazon-bedrock");
 		expect(bedrock?.methods?.external?.hint).toBeTruthy();
+		// Guidance names the settings folder itself, never the catalog's placeholder.
+		expect(JSON.stringify(providers)).not.toContain("<agentDir>");
 		expect(bedrock?.methods?.apiKey).toBeUndefined();
 		// A local server needs no credential; a headless-only sign-in is not offered at all.
 		expect(providers.find(provider => provider.id === "ollama")?.methods?.keyless).toBe(true);

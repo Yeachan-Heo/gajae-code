@@ -40,8 +40,12 @@ export function listsProvider(status: AuthorizationProviderStatus): boolean {
 	return !!(methods.signIn || methods.apiKey || methods.endpoint || methods.external || methods.keyless);
 }
 
-/** The catalog's methods as the protocol carries them (mutable copies of its readonly lists). */
-function desktopMethods(methods: AuthorizationProviderStatus["methods"]): DesktopProviderAuthMethods {
+/**
+ * The catalog's methods as the protocol carries them (mutable copies of its readonly lists). Its
+ * guidance names the settings folder as `<agentDir>`; the app shows the folder itself.
+ */
+function desktopMethods(methods: AuthorizationProviderStatus["methods"], agentDir: string): DesktopProviderAuthMethods {
+	const hint = (text: string) => text.replaceAll("<agentDir>", agentDir);
 	return {
 		...(methods.signIn ? { signIn: { ...methods.signIn } } : {}),
 		...(methods.apiKey ? { apiKey: { ...methods.apiKey, envVars: [...methods.apiKey.envVars] } } : {}),
@@ -49,21 +53,22 @@ function desktopMethods(methods: AuthorizationProviderStatus["methods"]): Deskto
 			? {
 					endpoint: {
 						fields: methods.endpoint.fields.map(field => ({ ...field })),
-						...(methods.endpoint.hint ? { hint: methods.endpoint.hint } : {}),
+						...(methods.endpoint.hint ? { hint: hint(methods.endpoint.hint) } : {}),
 					},
 				}
 			: {}),
-		...(methods.external ? { external: { hint: methods.external.hint } } : {}),
+		...(methods.external ? { external: { hint: hint(methods.external.hint) } } : {}),
 		...(methods.keyless ? { keyless: true as const } : {}),
 	};
 }
 
-export function projectAuthProvider(status: AuthorizationProviderStatus): DesktopAuthProvider {
+/** `agentDir` is the settings folder as the user reads it, the home directory shortened to `~`. */
+export function projectAuthProvider(status: AuthorizationProviderStatus, agentDir: string): DesktopAuthProvider {
 	return {
 		id: status.provider,
 		name: status.displayName || status.provider,
 		category: status.category,
-		methods: desktopMethods(status.methods),
+		methods: desktopMethods(status.methods, agentDir),
 		configured: status.configured,
 		stored: status.stored,
 		credentialKinds: [...status.credentialKinds],
