@@ -1,10 +1,12 @@
 import type {
 	DesktopAccountRemoveResult,
 	DesktopAuthAccount,
+	DesktopAuthErrorCode,
 	DesktopAuthProvider,
 	DesktopAuthState,
 	DesktopCredentialSaveResult,
 	DesktopCustomProviderInput,
+	DesktopEndpointSetInput,
 	DesktopImportCandidate,
 	DesktopImportResult,
 	DesktopModel,
@@ -54,9 +56,14 @@ function failureText(failure: unknown, name: string, fallback: string): string {
 		: failureMessage(failure, fallback);
 }
 
+/** The failure's fixed code, when the Host sent one. */
+function errorCode(failure: unknown): DesktopAuthErrorCode | undefined {
+	return failure instanceof DesktopRequestError ? failure.errorCode : undefined;
+}
+
 /** The Host refused because it cannot do this at all yet; retrying would only repeat the refusal. */
 function unavailable(failure: unknown): boolean {
-	return failure instanceof DesktopRequestError && failure.errorCode === "unavailable";
+	return errorCode(failure) === "unavailable";
 }
 
 /**
@@ -343,8 +350,17 @@ function useProviderAuthorization(connected: boolean, models: readonly DesktopMo
 			if (previous?.provider !== provider) return previous;
 			const { removing: _, ...rest } = previous;
 			if (!outcome) return rest;
-			if ("failure" in outcome)
-				return { ...rest, error: failureText(outcome.failure, nameOf(provider), t("providers.requestFailed")) };
+			if ("failure" in outcome) {
+				const error = failureText(outcome.failure, nameOf(provider), t("providers.requestFailed"));
+				// The SDK's refusal is the authority: an account a broker holds stops offering Remove.
+				if (errorCode(outcome.failure) === "broker_managed")
+					return {
+						...rest,
+						error,
+						accounts: rest.accounts.map(item => (item.id === account.id ? { ...item, removable: false } : item)),
+					};
+				return { ...rest, error };
+			}
 			return {
 				...rest,
 				error: undefined,
@@ -358,23 +374,32 @@ function useProviderAuthorization(connected: boolean, models: readonly DesktopMo
 		}
 	}
 
-	async function saveEndpoint(provider: string, values: Record<string, string>) {
+	/**
+	 * `keepStoredKey` is sent only after the user confirmed moving the provider's stored key to the new
+	 * address; without it the SDK refuses such a save and the values wait for that answer.
+	 */
+	async function saveEndpoint(provider: string, values: Record<string, string>, keepStoredKey = false) {
 		setEndpoint(previous =>
-			previous?.provider === provider ? { ...previous, status: "saving", error: undefined } : previous,
+			previous?.provider === provider
+				? { ...previous, status: "saving", error: undefined, rebind: undefined }
+				: previous,
 		);
-		const outcome = await exclusive(() =>
-			request<DesktopProviderSetupResult>("provider.endpoint.set", { provider, values }),
-		);
+		const input: DesktopEndpointSetInput = { provider, values, ...(keepStoredKey ? { keepStoredKey: true } : {}) };
+		const outcome = await exclusive(() => request<DesktopProviderSetupResult>("provider.endpoint.set", { ...input }));
 		setEndpoint(previous => {
 			if (previous?.provider !== provider) return previous;
 			if (!outcome) return { ...previous, status: previous.endpoint ? "ready" : "error" };
-			if ("failure" in outcome)
+			if ("failure" in outcome) {
+				const status = previous.endpoint ? "ready" : "error";
+				if (!keepStoredKey && errorCode(outcome.failure) === "credential_rebind_required")
+					return { ...previous, status, rebind: values };
 				return {
 					...previous,
-					status: previous.endpoint ? "ready" : "error",
+					status,
 					error: failureText(outcome.failure, nameOf(provider), t("providers.requestFailed")),
 					unavailable: unavailable(outcome.failure),
 				};
+			}
 			return {
 				provider,
 				status: "saved",
@@ -391,6 +416,11 @@ function useProviderAuthorization(connected: boolean, models: readonly DesktopMo
 		if (outcome && "value" in outcome) setProvidersRevision(value => value + 1);
 	}
 
+	/** The user kept the stored key where it is: the refused values are dropped, the form keeps them. */
+	function cancelEndpointRebind(provider: string) {
+		setEndpoint(previous => (previous?.provider === provider ? { ...previous, rebind: undefined } : previous));
+	}
+
 	async function discoverImports() {
 		setImportState({ status: "discovering", candidates: [] });
 		const outcome = await exclusive(() => request<DesktopImportCandidate[]>("auth.import.discover"));
@@ -399,7 +429,11 @@ function useProviderAuthorization(connected: boolean, models: readonly DesktopMo
 			setImportState({
 				status: "error",
 				candidates: [],
-				error: failureText(outcome.failure, "", t("providers.requestFailed")),
+				// Discovery is busy only while an earlier search (perhaps a keychain prompt) is still stopping.
+				error:
+					errorCode(outcome.failure) === "busy"
+						? t("providers.importBusy")
+						: failureText(outcome.failure, "", t("providers.requestFailed")),
 				unavailable: unavailable(outcome.failure),
 			});
 		else setImportState({ status: "found", candidates: Array.isArray(outcome.value) ? outcome.value : [] });
@@ -440,34 +474,46 @@ function useProviderAuthorization(connected: boolean, models: readonly DesktopMo
 		);
 	}
 
+	/** `provider` is the id the add writes: the preset's provider, or the custom short name. */
 	async function addProvider(
 		source: string,
 		name: string,
+		provider: string,
 		send: () => Promise<DesktopProviderSetupResult>,
 	): Promise<void> {
-		setCustomState({ status: "saving", source, name });
+		setCustomState({ status: "saving", source, name, provider });
 		const outcome = await exclusive(send);
 		if (!outcome) {
 			setCustomState(null);
 			return;
 		}
-		if ("failure" in outcome)
+		if ("failure" in outcome) {
+			const code = errorCode(outcome.failure);
 			setCustomState({
 				status: "error",
 				source,
 				name,
+				provider,
 				error: failureText(outcome.failure, name, t("providers.requestFailed")),
+				...(code ? { code } : {}),
 			});
-		else {
+		} else {
 			setCustomState({
 				status: "saved",
 				source,
 				name,
 				provider: outcome.value.provider,
 				catalogRefreshed: outcome.value.catalogRefreshed,
+				...(outcome.value.credential ? { credential: outcome.value.credential } : {}),
 			});
 			setProvidersRevision(value => value + 1);
 		}
+	}
+
+	/** Leaves the add step for one provider's detail, where its stored key can be removed. */
+	function openProvider(provider: string) {
+		openTool(null);
+		select(provider);
 	}
 
 	function openUrl(url: string) {
@@ -538,18 +584,21 @@ function useProviderAuthorization(connected: boolean, models: readonly DesktopMo
 		retryAccounts: () => setAccountsRevision(value => value + 1),
 		removeAccount: (provider: string, account: DesktopAuthAccount) => void removeAccount(provider, account),
 		retryEndpoint: () => setEndpointRevision(value => value + 1),
-		saveEndpoint: (provider: string, values: Record<string, string>) => void saveEndpoint(provider, values),
+		saveEndpoint: (provider: string, values: Record<string, string>, keepStoredKey?: boolean) =>
+			void saveEndpoint(provider, values, keepStoredKey),
+		cancelEndpointRebind,
+		openProvider,
 		discoverImports: () => void discoverImports(),
 		applyImports: (ids: string[]) => void applyImports(ids),
 		retryPresets: loadPresets,
 		addPreset: (input: DesktopPresetAddInput) => {
 			const preset = presets?.presets.find(item => item.id === input.presetId);
-			void addProvider(input.presetId, preset?.name ?? input.presetId, () =>
+			void addProvider(input.presetId, preset?.name ?? input.presetId, preset?.provider ?? input.presetId, () =>
 				request<DesktopProviderSetupResult>("provider.preset.add", { ...input }),
 			);
 		},
 		addCustom: (input: DesktopCustomProviderInput, name: string) =>
-			void addProvider("custom", name || input.id, () =>
+			void addProvider("custom", name || input.id, input.id, () =>
 				request<DesktopProviderSetupResult>("provider.custom.add", { ...input }),
 			),
 	};
@@ -597,6 +646,8 @@ export function ProvidersDialog({ connected, models, onClose, onChooseModel }: P
 				endpoint={authorization.endpoint}
 				onRetryEndpoint={authorization.retryEndpoint}
 				onSaveEndpoint={authorization.saveEndpoint}
+				onCancelEndpointRebind={authorization.cancelEndpointRebind}
+				onOpenProvider={authorization.openProvider}
 				importState={authorization.importState}
 				onDiscoverImports={authorization.discoverImports}
 				onApplyImports={authorization.applyImports}

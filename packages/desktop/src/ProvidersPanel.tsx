@@ -83,7 +83,12 @@ export interface ProvidersPanelProps {
 	/** The open provider's endpoint values; absent until the owner reads them. */
 	endpoint?: ProviderEndpointState | null;
 	onRetryEndpoint?(provider: string): void;
-	onSaveEndpoint?(provider: string, values: Record<string, string>): void;
+	/** `keepStoredKey` only after the user chose to keep the stored key for the new address. */
+	onSaveEndpoint?(provider: string, values: Record<string, string>, keepStoredKey?: boolean): void;
+	/** Drops a save that waits on that choice. */
+	onCancelEndpointRebind?(provider: string): void;
+	/** Opens one provider's detail from a setup step (its Accounts, to remove a stored key). */
+	onOpenProvider?(provider: string): void;
 	importState?: ProviderImportState | null;
 	onDiscoverImports?(): void;
 	onApplyImports?(ids: string[]): void;
@@ -730,7 +735,8 @@ function ProviderDetail(
 							row={row}
 							state={endpoint}
 							locked={locked || !!otherFlow}
-							onSave={values => props.onSaveEndpoint?.(row.id, values)}
+							onSave={(values, keepStoredKey) => props.onSaveEndpoint?.(row.id, values, keepStoredKey)}
+							onCancelRebind={() => props.onCancelEndpointRebind?.(row.id)}
 							onRetry={() => props.onRetryEndpoint?.(row.id)}
 							actions={<SetupDoneActions onDone={props.onDone} onChooseModel={chooseModel} />}
 						/>
@@ -793,6 +799,7 @@ function ToolStep(props: ProvidersPanelProps & { tool: ProviderTool; heading: Re
 					onRetryPresets={() => props.onRetryPresets?.()}
 					onAddPreset={input => props.onAddPreset?.(input)}
 					onAddCustom={(input, name) => props.onAddCustom?.(input, name)}
+					onOpenProvider={props.onOpenProvider}
 					actions={
 						<SetupDoneActions
 							onDone={props.onDone}

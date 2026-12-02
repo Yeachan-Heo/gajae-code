@@ -6,6 +6,7 @@ import {
 	filterProviders,
 	flowOutcome,
 	groupByCategory,
+	hasUrlQuery,
 	normalizeApiKeyDraft,
 	type ProviderGroups,
 	projectProviders,
@@ -212,6 +213,10 @@ describe("provider status projection", () => {
 			expect(validEndpointUrl(ok)).toBe(true);
 		for (const bad of ["llm.example.com", "ftp://x.example", "https://user:pw@x.example", ""])
 			expect(validEndpointUrl(bad)).toBe(false);
+		// The SDK refuses a query in an endpoint, so the form names that before sending.
+		expect(hasUrlQuery("https://llm.example.com/v1?tenant=a")).toBe(true);
+		expect(hasUrlQuery("https://llm.example.com/v1?")).toBe(true);
+		expect(hasUrlQuery("https://llm.example.com/v1")).toBe(false);
 	});
 
 	test("normalizes API key drafts with the SDK's storage rule", () => {

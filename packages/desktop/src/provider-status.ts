@@ -1,5 +1,6 @@
 import type {
 	DesktopAuthAccount,
+	DesktopAuthErrorCode,
 	DesktopAuthProvider,
 	DesktopAuthState,
 	DesktopImportCandidate,
@@ -9,6 +10,7 @@ import type {
 	DesktopProviderCategory,
 	DesktopProviderEndpoint,
 	DesktopProviderPreset,
+	DesktopProviderSetupResult,
 	DesktopSession,
 } from "@gajae-code/desktop-host/protocol";
 
@@ -70,6 +72,11 @@ export interface ProviderEndpointState {
 	catalogRefreshed?: boolean;
 	/** The last save is still overridden by the environment. */
 	shadowedBy?: "env";
+	/**
+	 * Values a save refused because the provider's stored key would move to another address; they wait
+	 * here for the user to keep the key for the new address (`keepStoredKey`) or cancel.
+	 */
+	rebind?: Record<string, string>;
 	error?: string;
 	/** The Host cannot read or save endpoints yet: the form stays visible but cannot be sent. */
 	unavailable?: boolean;
@@ -96,10 +103,15 @@ export interface ProviderCustomState {
 	status: "saving" | "saved" | "error";
 	/** The preset id, or `custom` for the own-server form. */
 	source: string;
+	/** The provider id the add wrote, or would have written when it failed. */
 	provider?: string;
 	name: string;
 	catalogRefreshed?: boolean;
+	/** Where the added provider's key resolves; `unverified` when the store could not be read to tell. */
+	credential?: DesktopProviderSetupResult["credential"];
 	error?: string;
+	/** The failure's code, when the step offers a way out for it (a stored key to remove first). */
+	code?: DesktopAuthErrorCode;
 }
 
 /** A provider's short id from its display name: lowercase letters, digits and single hyphens. */
@@ -111,6 +123,11 @@ export function customProviderId(name: string): string {
 		.replace(/^-+|-+$/gu, "")
 		.slice(0, 64)
 		.replace(/-+$/u, "");
+}
+
+/** The address carries a query (`?…`), which the SDK refuses in an endpoint. */
+export function hasUrlQuery(value: string): boolean {
+	return value.includes("?");
 }
 
 /** An http(s) address without credentials, as an endpoint field or custom provider takes it. */

@@ -8,6 +8,7 @@ import { type InputHTMLAttributes, type ReactNode, useEffect, useId, useState } 
 import { Button, ErrorBanner } from "./components";
 import { type MessageKey, t } from "./i18n";
 import {
+	hasUrlQuery,
 	type ProviderAccountsState,
 	type ProviderEndpointState,
 	type ProviderRow,
@@ -228,7 +229,7 @@ export function AccountsSection({
 	const headingId = useId();
 	const questionId = useId();
 	const [confirming, setConfirming] = useState<string | null>(null);
-	const confirmFor = state.accounts.find(account => account.id === confirming);
+	const confirmFor = state.accounts.find(account => account.id === confirming && account.removable);
 	useEffect(() => {
 		if (confirming && !confirmFor) setConfirming(null);
 	}, [confirming, confirmFor]);
@@ -275,6 +276,9 @@ export function AccountsSection({
 								<span className="provider-hint" role="status">
 									{t("providers.accountRemoving")}
 								</span>
+							) : !account.removable ? (
+								// A broker's account is removed on the broker host; Remove would only be refused.
+								<span className="provider-hint">{t("providers.accountBrokerManaged")}</span>
 							) : (
 								<Button
 									aria-label={t("providers.accountRemoveLabel", { label: account.label })}
@@ -325,7 +329,8 @@ export function checkEndpointValues(
 			if (field.required) errors[field.id] = t("providers.fieldRequired", { label: field.label });
 			continue;
 		}
-		if (field.kind === "url" && !validEndpointUrl(value)) errors[field.id] = t("providers.fieldInvalidUrl");
+		if (field.kind === "url" && hasUrlQuery(value)) errors[field.id] = t("providers.fieldUrlQuery");
+		else if (field.kind === "url" && !validEndpointUrl(value)) errors[field.id] = t("providers.fieldInvalidUrl");
 		clean[field.id] = value;
 	}
 	return { values: clean, errors };
@@ -337,19 +342,29 @@ export function EndpointMethod({
 	state,
 	locked,
 	onSave,
+	onCancelRebind,
 	onRetry,
 	actions,
 }: {
 	row: ProviderRow;
 	state: ProviderEndpointState | null;
 	locked: boolean;
-	onSave(values: Record<string, string>): void;
+	/** `keepStoredKey` only once the user chose to keep the stored key for the new address. */
+	onSave(values: Record<string, string>, keepStoredKey?: boolean): void;
+	/** Drops a save that waits on that choice. */
+	onCancelRebind?(): void;
 	onRetry(): void;
 	/** Shown after a save, such as Choose a model. */
 	actions?: ReactNode;
 }) {
 	const headingId = useId();
 	const formId = useId();
+	const rebindId = useId();
+	const rebind = state?.rebind;
+	useEffect(() => {
+		// The question takes focus, never the button that moves the key.
+		if (rebind) document.getElementById(rebindId)?.focus();
+	}, [rebind, rebindId]);
 	const fields = row.methods.endpoint?.fields ?? [];
 	const [values, setValues] = useState<Record<string, string>>({});
 	const [errors, setErrors] = useState<Record<string, string>>({});
@@ -366,7 +381,7 @@ export function EndpointMethod({
 			noValidate
 			onSubmit={event => {
 				event.preventDefault();
-				if (locked || saving) return;
+				if (locked || saving || rebind) return;
 				const checked = checkEndpointValues(fields, values);
 				setErrors(checked.errors);
 				if (Object.keys(checked.errors).length === 0) onSave(checked.values);
@@ -395,7 +410,8 @@ export function EndpointMethod({
 							spellCheck={false}
 							placeholder={field.placeholder}
 							value={values[field.id] ?? ""}
-							disabled={locked || saving}
+							// While the stored-key question is open, Keep sends exactly the values it was asked about.
+							disabled={locked || saving || !!rebind}
 							required={field.required}
 							aria-invalid={error ? true : undefined}
 							aria-describedby={error ? `${id}-error` : fromEnv ? `${id}-source` : undefined}
@@ -420,7 +436,7 @@ export function EndpointMethod({
 				);
 			})}
 			<div className="provider-actions">
-				<Button type="submit" className="primary" disabled={locked || saving || fields.length === 0}>
+				<Button type="submit" className="primary" disabled={locked || saving || !!rebind || fields.length === 0}>
 					{state?.status === "saving" ? t("providers.endpointSaving") : t("providers.endpointSave")}
 				</Button>
 				{state?.status === "error" && !state.endpoint && !state.unavailable && (
@@ -429,6 +445,21 @@ export function EndpointMethod({
 					</Button>
 				)}
 			</div>
+			{rebind && (
+				<div className="provider-confirm" role="group" aria-labelledby={rebindId}>
+					<h5 id={rebindId} tabIndex={-1}>
+						<TriangleAlert aria-hidden="true" />
+						{t("providers.endpointRebindHeading")}
+					</h5>
+					<p>{t("providers.endpointRebindBody", { name: row.name })}</p>
+					<div className="provider-actions">
+						<Button disabled={locked} onClick={() => onSave(rebind, true)}>
+							{t("providers.endpointRebindKeep")}
+						</Button>
+						<Button onClick={() => onCancelRebind?.()}>{t("providers.endpointRebindCancel")}</Button>
+					</div>
+				</div>
+			)}
 			{state?.error && <ErrorBanner>{state.error}</ErrorBanner>}
 			{state?.status === "saved" && (
 				<>

@@ -10,6 +10,7 @@ import { type MessageKey, t } from "./i18n";
 import { SecretInput } from "./ProviderMethods";
 import {
 	customProviderId,
+	hasUrlQuery,
 	type ProviderCustomState,
 	type ProviderImportState,
 	type ProviderPresetsState,
@@ -177,7 +178,7 @@ export function ImportStep({
  * credentials in it.
  */
 export function serverAddressAllowed(value: string): boolean {
-	if (!validEndpointUrl(value)) return false;
+	if (!validEndpointUrl(value) || hasUrlQuery(value)) return false;
 	const url = new URL(value.trim());
 	return url.protocol === "https:" || ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname);
 }
@@ -213,7 +214,7 @@ function PresetCard({
 					event.preventDefault();
 					if (!ready) return;
 					if (preset.requiresBaseUrl && !serverAddressAllowed(baseUrl)) {
-						setUrlError(t("providers.errorUnsafeUrl"));
+						setUrlError(hasUrlQuery(baseUrl) ? t("providers.fieldUrlQuery") : t("providers.errorUnsafeUrl"));
 						return;
 					}
 					const submitted = key.trim();
@@ -338,9 +339,11 @@ function CustomForm({
 					...(serverAddressAllowed(baseUrl)
 						? {}
 						: {
-								baseUrl: validEndpointUrl(baseUrl)
-									? t("providers.errorUnsafeUrl")
-									: t("providers.fieldInvalidUrl"),
+								baseUrl: hasUrlQuery(baseUrl)
+									? t("providers.fieldUrlQuery")
+									: validEndpointUrl(baseUrl)
+										? t("providers.errorUnsafeUrl")
+										: t("providers.fieldInvalidUrl"),
 							}),
 					...(key ? {} : { key: t("providers.customKeyRequired") }),
 					...(listed.length || discover ? {} : { models: t("providers.customModelsRequired") }),
@@ -506,6 +509,7 @@ export function CustomStep({
 	onRetryPresets,
 	onAddPreset,
 	onAddCustom,
+	onOpenProvider,
 	actions,
 }: {
 	presets: ProviderPresetsState | null;
@@ -517,10 +521,13 @@ export function CustomStep({
 	onRetryPresets(): void;
 	onAddPreset(input: DesktopPresetAddInput): void;
 	onAddCustom(input: DesktopCustomProviderInput, name: string): void;
+	/** Opens one provider's detail, where a stored key that blocks the add can be removed. */
+	onOpenProvider?(provider: string): void;
 	actions?: ReactNode;
 }) {
 	const headingId = useId();
 	const presetsId = useId();
+	const rebind = state?.status === "error" && state.code === "credential_rebind_required" ? state.provider : undefined;
 	const result = useRef<HTMLHeadingElement>(null);
 	const saving = state?.status === "saving";
 	// The forms sit below the result card, so a settled add moves focus (and the view) up to it.
@@ -567,7 +574,20 @@ export function CustomStep({
 							{t("providers.flowSavedNoRefresh")}
 						</p>
 					)}
+					{state.status === "saved" && state.credential === "unverified" && (
+						<p className="provider-hint">{t("providers.customCredentialUnverified", { name: state.name })}</p>
+					)}
 					{state.error && <ErrorBanner>{state.error}</ErrorBanner>}
+					{rebind && onOpenProvider && (
+						<>
+							<p className="provider-hint">{t("providers.customRebindHint")}</p>
+							<div className="provider-actions">
+								<Button className="primary" disabled={locked} onClick={() => onOpenProvider(rebind)}>
+									{t("providers.customRebindOpen", { name: state.name })}
+								</Button>
+							</div>
+						</>
+					)}
 					{state.status === "saved" && actions}
 				</div>
 			)}

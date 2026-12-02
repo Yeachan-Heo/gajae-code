@@ -430,6 +430,16 @@ function fixtureStates(): FixtureState[] {
 				unavailable: true,
 			},
 		},
+		{
+			label: "providers.showcaseStateAccountsBroker",
+			group: "detail",
+			selected: "design-subscription",
+			accounts: {
+				provider: "design-subscription",
+				status: "ready",
+				accounts: fixtureAccounts.map(account => ({ ...account, removable: false })),
+			},
+		},
 		{ label: "providers.showcaseStateDevice", group: "detail", selected: "design-device" },
 		{ label: "providers.showcaseStateKeyPage", group: "detail", selected: "design-key-page" },
 		{ label: "providers.showcaseStateFallbackHint", group: "detail", selected: "design-code-fallback" },
@@ -516,6 +526,21 @@ function fixtureStates(): FixtureState[] {
 			selected: "design-cloud-gateway",
 			endpoint: { provider: "design-cloud-gateway", status: "saved", catalogRefreshed: true, shadowedBy: "env" },
 		},
+		{
+			label: "providers.showcaseStateEndpointRebind",
+			group: "flow",
+			selected: "design-cloud-gateway",
+			endpoint: {
+				provider: "design-cloud-gateway",
+				status: "ready",
+				endpoint: {
+					provider: "design-cloud-gateway",
+					values: { accountId: "design-account", baseUrl: "https://gateway.example.invalid/v1" },
+					source: { accountId: "models.yml", baseUrl: "models.yml" },
+				},
+				rebind: { accountId: "design-account", baseUrl: "https://other-gateway.example.invalid/v1" },
+			},
+		},
 		{ label: "providers.showcaseStateImportStart", group: "setup", tool: "import" },
 		{
 			label: "providers.showcaseStateImportFound",
@@ -540,6 +565,7 @@ function fixtureStates(): FixtureState[] {
 					{ id: "DESIGN-ONLY-import-1", provider: "design-subscription", outcome: "imported" },
 					{ id: "DESIGN-ONLY-import-2", provider: "design-browser-sign-in", outcome: "skipped-existing" },
 					{ id: "DESIGN-ONLY-import-3", provider: "design-key-page", outcome: "invalid" },
+					{ id: "DESIGN-ONLY-import-4", provider: "design-device", outcome: "unsupported" },
 				],
 			},
 		},
@@ -571,6 +597,34 @@ function fixtureStates(): FixtureState[] {
 				provider: "design-ready",
 				name: t("providers.showcaseNameReady"),
 				catalogRefreshed: true,
+			},
+		},
+		{
+			label: "providers.showcaseStateCustomUnverified",
+			group: "setup",
+			tool: "custom",
+			presets: { status: "ready", presets: fixturePresets() },
+			customState: {
+				status: "saved",
+				source: "design-preset-local",
+				provider: "design-preset-local",
+				name: t("providers.showcasePresetLocal"),
+				catalogRefreshed: true,
+				credential: "unverified",
+			},
+		},
+		{
+			label: "providers.showcaseStateCustomRebind",
+			group: "setup",
+			tool: "custom",
+			presets: { status: "ready", presets: fixturePresets() },
+			customState: {
+				status: "error",
+				source: "custom",
+				provider: "design-ready",
+				name: t("providers.showcaseNameReady"),
+				error: providerErrorText("credential_rebind_required", t("providers.showcaseNameReady")),
+				code: "credential_rebind_required",
 			},
 		},
 		{
@@ -630,6 +684,8 @@ function FixturePanel({ state, onLocal, onDone }: { state: FixtureState; onLocal
 			endpoint={state.endpoint ?? null}
 			onRetryEndpoint={onLocal}
 			onSaveEndpoint={onLocal}
+			onCancelEndpointRebind={onLocal}
+			onOpenProvider={onLocal}
 			importState={state.importState ?? null}
 			onDiscoverImports={onLocal}
 			onApplyImports={onLocal}
