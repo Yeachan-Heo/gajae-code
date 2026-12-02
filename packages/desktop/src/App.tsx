@@ -1417,9 +1417,8 @@ export default function App() {
 	// available without that deadlock.
 	const [deferredSelection, setDeferredSelection] = useState<{
 		ownerKey: string;
+		/** A model for this conversation only: a default model goes through `preferences.apply`. */
 		modelId?: string;
-		/** `session`: the model is this conversation's only, and the default model stays. */
-		modelScope?: "session";
 		thinkingLevel?: DesktopThinkingLevel;
 		preference?: DesktopPreferenceAction;
 	} | null>(null);
@@ -1478,7 +1477,7 @@ export default function App() {
 		if (locks.current.has(scope) || pending[scope]) return;
 		const sessionId = session.id;
 		const controlOwner = { sessionId, sessionGeneration: session.controlGeneration };
-		const { modelId, modelScope, thinkingLevel, preference } = target;
+		const { modelId, thinkingLevel, preference } = target;
 		// A level only merges into model.set when the target model declares it, so an
 		// incompatible or inherited level cannot reject the model change wholesale.
 		const targetModel = modelId === undefined ? undefined : modelCatalog.models.find(item => item.id === modelId);
@@ -1499,7 +1498,7 @@ export default function App() {
 				await request("model.set", {
 					...controlOwner,
 					modelId,
-					...(modelScope ? { scope: modelScope } : {}),
+					scope: "session",
 					...(merged ? { thinkingLevel: merged } : {}),
 				});
 			else if (thinkingLevel !== undefined) {
@@ -2198,15 +2197,10 @@ export default function App() {
 		const changing = !!(pending[modelScope] || pending[thinkingScope] || pending[selectionScope]);
 		// Every write goes through one rule: settled now, dispatch now; otherwise hold it.
 		const settled = isSettled(owner);
-		// A later choice replaces an earlier one, scope included: a plain pick after "Current session
-		// only" changes the default again, as it would if dispatched at once.
-		const deferModel = (modelId: string, modelScope?: "session") =>
-			setDeferredSelection(previous => {
-				const next = { ...(previous?.ownerKey === ownerKey ? previous : { ownerKey }), modelId };
-				if (modelScope) return { ...next, modelScope };
-				const { modelScope: _dropped, ...rest } = next;
-				return rest;
-			});
+		const deferModel = (modelId: string) =>
+			setDeferredSelection(previous =>
+				previous?.ownerKey === ownerKey ? { ...previous, modelId } : { ownerKey, modelId },
+			);
 		const deferThinking = (thinkingLevel: DesktopThinkingLevel) =>
 			setDeferredSelection(previous =>
 				previous?.ownerKey === ownerKey ? { ...previous, thinkingLevel } : { ownerKey, thinkingLevel },
@@ -2268,10 +2262,12 @@ export default function App() {
 					}
 					pending={pending[modelScope]}
 					applying={changing}
+					// The picker calls this only for "Current session only" when it cannot offer roles
+					// (owner preferences unavailable): the choice is this conversation's alone.
 					onSelect={modelId => {
 						if (modelOwnerRef.current !== ownerKey) return;
 						route(
-							() => void call("model.set", { ...controlOwner, modelId }, modelScope),
+							() => void call("model.set", { ...controlOwner, modelId, scope: "session" }, modelScope),
 							() => deferModel(modelId),
 						);
 					}}
@@ -2288,7 +2284,7 @@ export default function App() {
 													if (modelOwnerRef.current === ownerKey)
 														setModelCatalogRevision(value => value + 1);
 												}),
-											() => deferModel(modelId, "session"),
+											() => deferModel(modelId),
 										);
 										return;
 									}
