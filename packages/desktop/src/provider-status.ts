@@ -6,10 +6,10 @@ import type {
 	DesktopImportCandidate,
 	DesktopImportResult,
 	DesktopModel,
-	DesktopProviderEndpoint,
-	DesktopProviderPreset,
 	DesktopProviderAuthMethods,
 	DesktopProviderCategory,
+	DesktopProviderEndpoint,
+	DesktopProviderPreset,
 	DesktopSession,
 } from "@gajae-code/desktop-host/protocol";
 

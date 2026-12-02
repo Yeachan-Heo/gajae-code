@@ -287,7 +287,7 @@ function fixtureStates(): FixtureState[] {
 			accounts: {
 				provider: "design-ready",
 				status: "ready",
-				accounts: [{ id: "DESIGN-ONLY-key", kind: "api_key", label: "…9f3a", active: true }],
+				accounts: [{ id: "DESIGN-ONLY-key", kind: "api_key", label: "API key …9f3a", active: true }],
 			},
 		},
 		{ label: "providers.showcaseStateExternal", group: "detail", selected: "design-local-gateway" },

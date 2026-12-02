@@ -202,7 +202,12 @@ function useProviderAuthorization(connected: boolean, models: readonly DesktopMo
 	const accountsFor = ready && connected && selectedProvider?.stored ? selectedProvider.id : null;
 	useEffect(() => {
 		if (!accountsFor) {
-			setAccounts(null);
+			// Removing the last account leaves nothing stored; its result stays until the user moves on.
+			setAccounts(previous =>
+				previous?.removed && previous.provider === selected
+					? { provider: previous.provider, status: "ready", accounts: [], removed: previous.removed }
+					: null,
+			);
 			return;
 		}
 		const scope = generation.current;
@@ -235,7 +240,7 @@ function useProviderAuthorization(connected: boolean, models: readonly DesktopMo
 				);
 			},
 		);
-	}, [accountsFor, accountsRevision]);
+	}, [accountsFor, accountsRevision, selected]);
 
 	// The open provider's endpoint values, read when its detail opens.
 	const endpointFor =

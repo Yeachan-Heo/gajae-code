@@ -101,7 +101,6 @@ export const providers = {
 	"providers.accountsLoading": "Loading accounts…",
 	"providers.accountsRetry": "Try again",
 	"providers.accountKindOAuth": "Signed in",
-	"providers.accountKindKey": "API key",
 	"providers.accountActive": "In use",
 	"providers.accountRemove": "Remove",
 	"providers.accountRemoveLabel": "Remove {label}",

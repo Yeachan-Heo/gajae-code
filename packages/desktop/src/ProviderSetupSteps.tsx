@@ -4,15 +4,15 @@ import type {
 	DesktopProviderPreset,
 } from "@gajae-code/desktop-host/protocol";
 import { CircleCheck, LoaderCircle } from "lucide-react";
-import { type ReactNode, type RefObject, useId, useState } from "react";
+import { type ReactNode, type RefObject, useEffect, useId, useRef, useState } from "react";
 import { Button, ErrorBanner } from "./components";
 import { type MessageKey, t } from "./i18n";
 import { SecretInput } from "./ProviderMethods";
 import {
+	customProviderId,
 	type ProviderCustomState,
 	type ProviderImportState,
 	type ProviderPresetsState,
-	customProviderId,
 	validEndpointUrl,
 } from "./provider-status";
 
@@ -521,7 +521,12 @@ export function CustomStep({
 }) {
 	const headingId = useId();
 	const presetsId = useId();
+	const result = useRef<HTMLHeadingElement>(null);
 	const saving = state?.status === "saving";
+	// The forms sit below the result card, so a settled add moves focus (and the view) up to it.
+	useEffect(() => {
+		if (state && state.status !== "saving") result.current?.focus();
+	}, [state]);
 	return (
 		<section className="provider-step" aria-labelledby={headingId}>
 			<h3 id={headingId} ref={heading} tabIndex={-1}>
@@ -541,7 +546,7 @@ export function CustomStep({
 								: "running"
 					}
 				>
-					<h4 className="provider-flow-heading">
+					<h4 className="provider-flow-heading" ref={result} tabIndex={-1}>
 						{state.status === "saved" ? (
 							<CircleCheck aria-hidden="true" />
 						) : state.status === "saving" ? (

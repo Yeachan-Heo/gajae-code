@@ -262,11 +262,10 @@ export function AccountsSection({
 							<span className="provider-account-main">
 								<strong>{account.label}</strong>
 								<span className="model-role-tags">
-									<span className="model-role-tag">
-										{account.kind === "oauth"
-											? t("providers.accountKindOAuth")
-											: t("providers.accountKindKey")}
-									</span>
+									{/* A key's label already says it is a key ("API key …1234"). */}
+									{account.kind === "oauth" && (
+										<span className="model-role-tag">{t("providers.accountKindOAuth")}</span>
+									)}
 									{account.active && <span className="model-role-tag">{t("providers.accountActive")}</span>}
 								</span>
 							</span>
