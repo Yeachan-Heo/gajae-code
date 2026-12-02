@@ -3,6 +3,7 @@ import type {
 	DesktopAuthErrorCode,
 	DesktopAuthProvider,
 	DesktopAuthState,
+	DesktopCatalogStatus,
 	DesktopCustomProviderInput,
 	DesktopImportCandidate,
 	DesktopImportResult,
@@ -73,6 +74,8 @@ export interface ProviderEndpointState {
 	catalogRefreshed?: boolean;
 	/** The last save is still overridden by the environment. */
 	shadowedBy?: "env";
+	/** Why the saved provider's models could not be listed; the save stands. */
+	catalogStatus?: DesktopCatalogStatus;
 	/**
 	 * Values a save refused because the provider's stored key would move to another address; they wait
 	 * here for the user to keep the key for the new address (`keepStoredKey`) or cancel.
@@ -108,12 +111,17 @@ export interface ProviderCustomState {
 	provider?: string;
 	name: string;
 	catalogRefreshed?: boolean;
+	/** Why the added provider's models could not be listed; the add stands. */
+	catalogStatus?: DesktopCatalogStatus;
 	/** Where the added provider's key resolves; `unverified` when the store could not be read to tell. */
 	credential?: DesktopProviderSetupResult["credential"];
 	error?: string;
 	/** The failure's code, when the step offers a way out for it (a stored key to remove first). */
 	code?: DesktopAuthErrorCode;
 }
+
+/** The two API formats an OpenAI-compatible server may speak; Responses is the default. */
+export type OpenAiApiFormat = "openai-responses" | "openai-completions";
 
 /**
  * What the own-server form held when its last add did not succeed, without the key (which never
@@ -123,6 +131,8 @@ export interface CustomProviderDraft {
 	name: string;
 	baseUrl: string;
 	compatibility: "openai" | "anthropic";
+	/** The API format chosen for an OpenAI-compatible server. */
+	api: OpenAiApiFormat;
 	/** The model names as the field shows them, comma-separated. */
 	models: string;
 	discover: boolean;
@@ -135,6 +145,7 @@ export function customProviderDraft(input: DesktopCustomProviderInput, name: str
 		name,
 		baseUrl: input.baseUrl,
 		compatibility: input.compatibility,
+		api: input.api === "openai-completions" ? "openai-completions" : "openai-responses",
 		models: (input.models ?? []).join(", "),
 		discover: input.compatibility === "anthropic" || input.discover === true,
 		replace: input.replace === true,

@@ -417,6 +417,7 @@ function useProviderAuthorization(connected: boolean, models: readonly DesktopMo
 					keyless: undefined,
 				},
 				catalogRefreshed: outcome.value.catalogRefreshed,
+				...(outcome.value.catalogStatus ? { catalogStatus: outcome.value.catalogStatus } : {}),
 				...(outcome.value.shadowedBy ? { shadowedBy: outcome.value.shadowedBy } : {}),
 			};
 		});
@@ -513,6 +514,7 @@ function useProviderAuthorization(connected: boolean, models: readonly DesktopMo
 				name,
 				provider: outcome.value.provider,
 				catalogRefreshed: outcome.value.catalogRefreshed,
+				...(outcome.value.catalogStatus ? { catalogStatus: outcome.value.catalogStatus } : {}),
 				...(outcome.value.credential ? { credential: outcome.value.credential } : {}),
 			});
 			// The next own-server entry starts empty (the form remounts under the added provider's key).

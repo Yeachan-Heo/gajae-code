@@ -148,6 +148,7 @@ export function projectPresets(value: unknown): DesktopProviderPreset[] {
 		baseUrl: preset.baseUrl,
 		requiresBaseUrl: preset.requiresBaseUrl,
 		needsKey: preset.needsKey,
+		keyStored: preset.keyStored,
 		provider: preset.provider,
 		configured: preset.configured,
 	}));
@@ -164,9 +165,12 @@ export function projectEndpoint(value: ProviderEndpointState): DesktopProviderEn
 }
 
 export function projectSetupSaved(value: ProviderSetupSaved, catalogRefreshed: boolean): DesktopProviderSetupResult {
+	// The SDK's reason wins: it says why the provider's own list is missing. Without one, a false
+	// result means the app's model lists failed to refresh after the save.
 	return {
 		provider: value.provider,
 		catalogRefreshed: value.catalogRefreshed && catalogRefreshed,
+		...(!value.catalogRefreshed && value.catalogStatus ? { catalogStatus: value.catalogStatus } : {}),
 		...(value.credential ? { credential: value.credential } : {}),
 		...(value.shadowedBy ? { shadowedBy: value.shadowedBy } : {}),
 	};

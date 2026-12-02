@@ -7,10 +7,11 @@ import { CircleCheck, LoaderCircle } from "lucide-react";
 import { type ReactNode, type RefObject, useEffect, useId, useRef, useState } from "react";
 import { Button, ErrorBanner } from "./components";
 import { type MessageKey, t } from "./i18n";
-import { SecretInput, urlSuffixError } from "./ProviderMethods";
+import { catalogStatusText, SecretInput, urlSuffixError } from "./ProviderMethods";
 import {
 	type CustomProviderDraft,
 	customProviderId,
+	type OpenAiApiFormat,
 	type ProviderCustomState,
 	type ProviderImportState,
 	type ProviderPresetsState,
@@ -186,7 +187,8 @@ export function serverAddressAllowed(value: string): boolean {
 
 /**
  * One ready-made provider: its description, an address field when it needs one, and a key field
- * when no key is set up for it yet. One already added is replaced, and says so.
+ * when no key is set up for it yet, or an optional one that replaces a saved key. One already added
+ * is replaced, and says so; without a new key the saved one stays in use.
  */
 function PresetCard({
 	preset,
@@ -284,6 +286,24 @@ function PresetCard({
 							</Button>
 						</div>
 					</>
+				) : preset.keyStored ? (
+					// A saved key keeps being used when the field stays empty; a key typed here replaces it.
+					<>
+						<p className="provider-hint">{t("providers.presetKeySaved")}</p>
+						<label htmlFor={keyId}>{t("providers.presetKeyReplaceLabel")}</label>
+						<div className="provider-field-row">
+							<SecretInput
+								id={keyId}
+								placeholder={t("providers.presetKeyReplacePlaceholder")}
+								value={key}
+								disabled={locked}
+								onChange={event => setKey(event.target.value)}
+							/>
+							<Button type="submit" disabled={!ready}>
+								{action}
+							</Button>
+						</div>
+					</>
 				) : (
 					<div className="provider-actions">
 						<Button type="submit" disabled={!ready}>
@@ -323,6 +343,7 @@ function CustomForm({
 	);
 	const [apiKey, setApiKey] = useState("");
 	const [models, setModels] = useState(draft?.models ?? "");
+	const [apiChoice, setApi] = useState<OpenAiApiFormat>(draft?.api ?? "openai-responses");
 	const [discoverChoice, setDiscover] = useState(draft?.discover ?? true);
 	const [replace, setReplace] = useState(draft?.replace ?? false);
 	const [errors, setErrors] = useState<{ name?: string; baseUrl?: string; key?: string; models?: string }>({});
@@ -363,6 +384,8 @@ function CustomForm({
 					{
 						id,
 						compatibility,
+						// An Anthropic-compatible server speaks only Messages, the SDK's default for it.
+						...(compatibility === "openai" ? { api: apiChoice } : {}),
 						baseUrl: baseUrl.trim(),
 						apiKey: key,
 						...(listed.length ? { models: listed } : {}),
@@ -438,6 +461,34 @@ function CustomForm({
 					</label>
 				))}
 			</fieldset>
+			{compatibility === "openai" && (
+				<fieldset
+					className="provider-field provider-segmented"
+					disabled={locked}
+					aria-describedby={field("api-hint")}
+				>
+					<legend>{t("providers.customApiFormat")}</legend>
+					{(["openai-responses", "openai-completions"] as const).map(value => (
+						<label key={value} className="provider-choice">
+							<input
+								type="radio"
+								name={field("api")}
+								value={value}
+								checked={apiChoice === value}
+								onChange={() => setApi(value)}
+							/>
+							{value === "openai-responses"
+								? t("providers.customApiResponses")
+								: t("providers.customApiCompletions")}
+						</label>
+					))}
+				</fieldset>
+			)}
+			{compatibility === "openai" && (
+				<p className="provider-hint" id={field("api-hint")}>
+					{t("providers.customApiHint")}
+				</p>
+			)}
 			<div className="provider-field">
 				<label htmlFor={field("key")}>{t("providers.customKey")}</label>
 				<SecretInput
@@ -575,7 +626,8 @@ export function CustomStep({
 					className="provider-flow"
 					data-tone={
 						state.status === "saved"
-							? state.catalogRefreshed === false
+							? // A reason for the missing model list is a follow-up, not a failed add.
+								state.catalogRefreshed === false && !state.catalogStatus
 								? "waiting"
 								: "done"
 							: state.status === "error"
@@ -599,10 +651,17 @@ export function CustomStep({
 									: t("providers.customAdded", { name: state.name })
 								: state.name}
 					</h4>
-					{state.status === "saved" && state.catalogRefreshed === false && (
+					{state.status === "saved" && state.catalogStatus ? (
 						<p className="provider-flow-status" role="status">
-							{t("providers.flowSavedNoRefresh")}
+							{catalogStatusText(state.catalogStatus, state.source === "custom")}
 						</p>
+					) : (
+						state.status === "saved" &&
+						state.catalogRefreshed === false && (
+							<p className="provider-flow-status" role="status">
+								{t("providers.flowSavedNoRefresh")}
+							</p>
+						)
 					)}
 					{state.status === "saved" && state.credential === "unverified" && (
 						<p className="provider-hint">{t("providers.customCredentialUnverified", { name: state.name })}</p>

@@ -228,6 +228,7 @@ describe("provider status projection", () => {
 			{
 				id: "qa-local",
 				compatibility: "openai",
+				api: "openai-completions",
 				baseUrl: "http://127.0.0.1:9000/v1",
 				apiKey: "sk-never-kept-0123456789",
 				models: ["alpha", "beta"],
@@ -239,6 +240,7 @@ describe("provider status projection", () => {
 			name: "QA Local",
 			baseUrl: "http://127.0.0.1:9000/v1",
 			compatibility: "openai",
+			api: "openai-completions",
 			models: "alpha, beta",
 			discover: false,
 			replace: true,

@@ -422,7 +422,7 @@ describe("desktop authorization through the public SDK", () => {
 			provider: "litellm",
 			values: { baseUrl: "https://litellm.example.invalid/v1?tenant=a" },
 		});
-		expect(query).toMatchObject({ ok: false, error: "Endpoint URLs can't include a query." });
+		expect(query).toMatchObject({ ok: false, error: "Remove the ? part from the address." });
 		expect(query.ok === false && query.errorCode).toBeFalsy();
 		// A remote vLLM server without any key cannot be saved keyless.
 		expect(
@@ -490,6 +490,72 @@ describe("desktop authorization through the public SDK", () => {
 		const frames = JSON.stringify(h.frames);
 		expect(frames).not.toContain(first);
 		expect(frames).not.toContain(second);
+	});
+
+	test("a preset with a saved key is added again without one, and keeps that key", async () => {
+		const h = await launch();
+		const auth = h.owner.session.modelRegistry.authStorage;
+		const preset = (await h.call<DesktopProviderPreset[]>("provider.presets.list")).find(
+			item => !item.requiresBaseUrl,
+		);
+		if (!preset) throw new Error("Expected a ready-made provider with a fixed address");
+		expect(preset).toMatchObject({ keyStored: false });
+		const key = "sk-private-preset-key-0123456789";
+		await auth.set(preset.provider, { type: "api_key", key });
+		const listed = (await h.call<DesktopProviderPreset[]>("provider.presets.list")).find(
+			item => item.id === preset.id,
+		);
+		expect(listed).toMatchObject({ keyStored: true, needsKey: false });
+		const added = await h.call<DesktopProviderSetupResult>("provider.preset.add", {
+			presetId: preset.id,
+			...(listed?.configured ? { replace: true } : {}),
+		});
+		expect(added).toMatchObject({ provider: preset.provider, credential: "stored" });
+		expect(auth.get(preset.provider)).toEqual({ type: "api_key", key });
+		expect(JSON.stringify(h.frames)).not.toContain(key);
+	});
+
+	test("a custom provider keeps the API format chosen for it", async () => {
+		const h = await launch();
+		await h.call<DesktopProviderSetupResult>("provider.custom.add", {
+			id: "design-completions",
+			compatibility: "openai",
+			api: "openai-completions",
+			baseUrl: "https://completions.example.invalid/v1",
+			apiKey: "sk-private-completions-key-0123456789",
+			models: ["design-model"],
+		});
+		const modelsPath = h.owner.session.modelRegistry.getModelsConfigPath();
+		if (!modelsPath) throw new Error("Expected a models.yml path");
+		const written = Bun.YAML.parse(await Bun.file(modelsPath).text()) as {
+			providers: Record<string, { api?: string }>;
+		};
+		expect(written.providers["design-completions"]?.api).toBe("openai-completions");
+		// Anthropic-compatible servers speak only Messages.
+		expect(
+			await respondTo(h, "provider.custom.add", {
+				id: "design-anthropic",
+				compatibility: "anthropic",
+				api: "openai-completions",
+				baseUrl: "https://anthropic.example.invalid/v1",
+				apiKey: "sk-private-anthropic-key-0123456789",
+				models: ["design-model"],
+			}),
+		).toMatchObject({ ok: false });
+	});
+
+	test("a saved provider whose models could not be listed passes the SDK's reason", async () => {
+		const h = await launch();
+		const registry = h.owner.session.modelRegistry;
+		const state = vi
+			.spyOn(registry, "getProviderDiscoveryState")
+			.mockReturnValue({ provider: "ollama", status: "unavailable", optional: false, stale: false, models: [] });
+		restores.push(() => state.mockRestore());
+		const saved = await h.call<DesktopProviderSetupResult>("provider.endpoint.set", {
+			provider: "ollama",
+			values: { baseUrl: "http://127.0.0.1:11500" },
+		});
+		expect(saved).toMatchObject({ provider: "ollama", catalogRefreshed: false, catalogStatus: "unreachable" });
 	});
 
 	test("saves an Azure resource and says when the environment still overrides it", async () => {

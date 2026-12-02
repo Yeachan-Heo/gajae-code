@@ -558,6 +558,8 @@ export interface DesktopProviderPreset {
 	requiresBaseUrl: boolean;
 	/** No key resolves for it yet, so adding it needs one. */
 	needsKey: boolean;
+	/** A key is saved for it: an add without a key keeps using it, an add with one replaces it. */
+	keyStored: boolean;
 	/** The provider id the preset adds. */
 	provider: string;
 	/** Already added: adding it again replaces it (`replace: true`). */
@@ -575,6 +577,12 @@ export interface DesktopCustomProviderInput {
 	/** `^[a-z0-9][a-z0-9._-]{0,63}$`, not a built-in provider id. */
 	id: string;
 	compatibility: "openai" | "anthropic";
+	/**
+	 * The API the server speaks. OpenAI-compatible: `openai-responses` (the default) or
+	 * `openai-completions` for servers with only Chat Completions; Anthropic-compatible:
+	 * `anthropic-messages` only.
+	 */
+	api?: "openai-responses" | "openai-completions" | "anthropic-messages";
 	baseUrl: string;
 	apiKey: string;
 	/** Required unless `discover` asks an OpenAI-compatible server for them. */
@@ -591,9 +599,20 @@ export interface DesktopEndpointSetInput {
 	/** Move the provider's stored key to the new endpoint's origin, after the user confirmed it. */
 	keepStoredKey?: boolean;
 }
+/**
+ * Why a saved provider's models could not be listed; the save itself stands. `unreachable`: its
+ * address did not answer; `unauthenticated`: it refused the key; `empty`: it lists no models;
+ * `stale`: the fetch failed and an earlier list is shown; `config_error`: the saved settings don't load.
+ */
+export type DesktopCatalogStatus = "unreachable" | "unauthenticated" | "empty" | "stale" | "config_error";
 export interface DesktopProviderSetupResult {
 	provider: string;
+	/**
+	 * False when the provider's models could not be listed (with `catalogStatus`), or when the
+	 * app's own model lists could not refresh afterwards (without it).
+	 */
 	catalogRefreshed: boolean;
+	catalogStatus?: DesktopCatalogStatus;
 	/**
 	 * Adds only: where the provider's key resolves now. `unverified`: the environment reference was
 	 * written but the credential store could not be read, so a stored key may still take precedence.

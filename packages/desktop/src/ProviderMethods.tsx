@@ -1,6 +1,7 @@
 import type {
 	DesktopAuthAccount,
 	DesktopAuthErrorCode,
+	DesktopCatalogStatus,
 	DesktopProviderEndpointField,
 } from "@gajae-code/desktop-host/protocol";
 import { Eye, EyeOff, TriangleAlert } from "lucide-react";
@@ -36,6 +37,23 @@ const errorWords: Record<DesktopAuthErrorCode, MessageKey> = {
 	provider_setup_failed: "providers.errorSetupFailed",
 	unknown: "providers.errorUnknown",
 };
+
+const catalogWords: Record<DesktopCatalogStatus, MessageKey> = {
+	unreachable: "providers.catalogUnreachable",
+	unauthenticated: "providers.catalogUnauthenticated",
+	empty: "providers.catalogEmpty",
+	stale: "providers.catalogStale",
+	config_error: "providers.catalogConfigError",
+};
+
+/**
+ * The follow-up line after a save whose models could not be listed; the save itself stands. A
+ * custom provider keeps the models saved with it even when its server doesn't answer, so its
+ * `unreachable` line does not call the provider broken.
+ */
+export function catalogStatusText(status: DesktopCatalogStatus, custom = false): string {
+	return t(custom && status === "unreachable" ? "providers.catalogUnreachableCustom" : catalogWords[status]);
+}
 
 /** The fixed sentence for a provider error code; `name` is the provider the request was about. */
 export function providerErrorText(code: DesktopAuthErrorCode, name: string): string {
@@ -512,12 +530,16 @@ export function EndpointMethod({
 			{state?.status === "saved" && (
 				<>
 					<p className="provider-flow-status" role="status">
-						{state.catalogRefreshed === false
-							? t("providers.endpointSavedNoRefresh")
-							: row.models > 0
-								? counted(row.models, "providers.endpointSavedModelsOne", "providers.endpointSavedModels")
-								: t("providers.endpointSaved")}
+						{state.catalogStatus
+							? t("providers.endpointSaved")
+							: state.catalogRefreshed === false
+								? t("providers.endpointSavedNoRefresh")
+								: row.models > 0
+									? counted(row.models, "providers.endpointSavedModelsOne", "providers.endpointSavedModels")
+									: t("providers.endpointSaved")}
 					</p>
+					{/* The save stands; this only says why its models aren't listed yet. */}
+					{state.catalogStatus && <p className="provider-hint">{catalogStatusText(state.catalogStatus)}</p>}
 					{state.shadowedBy === "env" && (
 						<p className="provider-field-note" role="status">
 							{t("providers.endpointShadowed", {
