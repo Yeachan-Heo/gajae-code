@@ -1992,58 +1992,17 @@ function isPreWriteIdentityRefusal(error: unknown): boolean {
 	return error instanceof Error && MANAGED_PRE_WRITE_REFUSAL_MESSAGES.has(error.message);
 }
 
-/** How many errors a retryable-refusal check reads, the error itself and what it wraps. */
-const WRAPPED_ERROR_LIMIT = 16;
-
-/**
- * A write refusal that wrote nothing and stopped nothing, so the same session may simply try
- * again: what `pick` returns for the first error it recognises, reading `error` and what it wraps
- * (its `cause`, an aggregate's `errors`), breadth first. A session can surface a refusal wrapped
- * this way: a tool-output prune whose rollback also failed throws an `AggregateError`, and its
- * rollback errors keep their `cause`. The answer is `undefined`, not retryable, when anything read
- * is a write whose outcome is uncertain (`ManagedCommittedMutationError`), which may have landed,
- * or when the error wraps more than `WRAPPED_ERROR_LIMIT` errors, since one could hide past that.
- */
-function retryableRefusal<T>(error: unknown, pick: (cause: unknown) => T | undefined): T | undefined {
-	const queue: unknown[] = [error];
-	let found: T | undefined;
-	for (let read = 0; read < queue.length; read++) {
-		if (read >= WRAPPED_ERROR_LIMIT) return undefined;
-		const next = queue[read];
-		if (next instanceof ManagedCommittedMutationError) return undefined;
-		found ??= pick(next);
-		if (next instanceof AggregateError) queue.push(...next.errors);
-		if (next instanceof Error && next.cause !== undefined) queue.push(next.cause);
-	}
-	return found;
-}
-
 /**
  * The native write gave up waiting for another writer's hold on the transcript, before writing
  * anything: `transcript_busy` from the Linux in-place write, or the exact replacement's
  * `destination_busy` (it renames nothing before its bounded lock wait) elsewhere. A retryable
- * refusal: it neither latches a persistence failure nor stops the writer. Found however the error
- * wraps it, and never alongside an uncertain write (see `retryableRefusal`).
+ * refusal: it neither latches a persistence failure nor stops the writer.
  */
-export function isTranscriptBusy(error: unknown): boolean {
+function isTranscriptBusy(error: unknown): boolean {
 	return (
-		retryableRefusal(
-			error,
-			cause =>
-				(cause instanceof Error &&
-					(cause.message === "transcript_busy" || cause.message === "managed_replace_failed:destination_busy")) ||
-				undefined,
-		) === true
+		error instanceof Error &&
+		(error.message === "transcript_busy" || error.message === "managed_replace_failed:destination_busy")
 	);
-}
-
-/**
- * The `SessionOwnershipError` (the owners directory failed a safety check, so nothing was opened
- * or written) in `error` or anything it wraps, and never alongside an uncertain write (see
- * `retryableRefusal`). Show its `operatorMessage`; the same session may try again.
- */
-export function findSessionOwnershipError(error: unknown): SessionOwnershipError | undefined {
-	return retryableRefusal(error, cause => (cause instanceof SessionOwnershipError ? cause : undefined));
 }
 
 /**

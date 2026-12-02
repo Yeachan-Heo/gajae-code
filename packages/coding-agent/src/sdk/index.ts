@@ -38,6 +38,8 @@ export {
 	resolveSessionOwnership,
 	type SessionOwnershipDecision,
 } from "../session/internal/session-claim-set";
+export { operatorErrorMessage } from "../session/operator-error-message";
+export { findSessionOwnershipError, isTranscriptBusy } from "../session/passing-refusal";
 export {
 	checkSessionHandover,
 	handOverSession,
@@ -47,7 +49,7 @@ export {
 	type SessionHandoverTarget,
 	type SessionHandoverWaitOptions,
 } from "../session/session-handover";
-export { findSessionOwnershipError, getSessionMessageEntryId, isTranscriptBusy } from "../session/session-manager";
+export { getSessionMessageEntryId } from "../session/session-manager";
 // Session ownership (design §2.6, §3.3): who holds a session for writing, and the refusal enforce raises.
 export {
 	probeSessionOwners,
@@ -60,6 +62,8 @@ export {
 	SessionOwnershipError,
 	type SessionOwnerUnknownReason,
 	sessionOwnerHolderPhrase,
+	/** Where an embedding shows the once-per-process notice that claims could not lock (design §2.7). */
+	setSessionOwnershipNoticeSink,
 } from "../session/session-ownership";
 export { ACP_BUILTIN_SLASH_COMMANDS, executeAcpBuiltinSlashCommand } from "../slash-commands/acp-builtins";
 export type { SlashCommandResult, SlashCommandRuntime } from "../slash-commands/types";
