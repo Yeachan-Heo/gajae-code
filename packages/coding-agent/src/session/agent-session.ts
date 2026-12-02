@@ -3381,6 +3381,27 @@ interface SessionRecapSnapshot extends SessionRecapTurn {
 	language: string;
 }
 
+/** Delivery options of {@link AgentSession.sendCustomMessage}. */
+interface SendCustomMessageOptions {
+	triggerTurn?: boolean;
+	deliverAs?: "steer" | "followUp" | "nextTurn";
+	followUpQueuePolicy?: "respect-mode" | "sequential";
+	steerQueuePolicy?: "respect-mode" | "sequential";
+	/** INTERNAL trusted option: origin of a hidden next-turn message —
+	 *  "turn" (produced by the current turn's continuation machinery,
+	 *  purged by a terminal abort) or "external" (background producers,
+	 *  preserved). Extension sendMessage callers are classified
+	 *  "external" at the trusted bridge and never supply this bit
+	 *  (review thread P2). */
+	origin?: "turn" | "external";
+	/** Observes a message that waits in the follow-up queue: called once when it
+	 *  is taken from the queue for delivery, or with `removed: true` when it
+	 *  leaves the queue unconsumed (queue clear, dequeue, queue edit, purge,
+	 *  session transition). Not called when the message starts a turn directly,
+	 *  is admitted as a live steer, or is held as hidden next-turn context. */
+	onQueuedPromoted?: (promotion: { startsOwnRun?: boolean; removed?: boolean }) => void;
+}
+
 export class AgentSession {
 	#provisionalStreamingToolCallIds = new Set<string>();
 	readonly agent: Agent;
@@ -4291,9 +4312,20 @@ export class AgentSession {
 				state => state.message !== undefined && disowned.has(state.message),
 			),
 		);
-		this.#steeringMessages = this.#steeringMessages.filter(
-			entry => entry.message === undefined || !disowned.has(entry.message),
+		// A skill chip is tag-only until its message is bound, so a disowned custom steer's chip is matched
+		// by its display tag as well as by message, as the run's own disowned-steering settlement does.
+		const disownedTags = new Set(
+			[...disowned].flatMap(message => {
+				const tag = message.role === "custom" ? readPendingDisplayTag(message.details) : undefined;
+				return tag === undefined ? [] : [tag];
+			}),
 		);
+		const isDisowned = (entry: QueuedDisplayEntry) =>
+			entry.message !== undefined
+				? disowned.has(entry.message)
+				: entry.tag !== undefined && disownedTags.has(entry.tag);
+		this.#steeringMessages = this.#steeringMessages.filter(entry => !isDisowned(entry));
+		this.#followUpMessages = this.#followUpMessages.filter(entry => !isDisowned(entry));
 	}
 	#resetActiveSdkRunOwnership(): void {
 		this.#activeSdkRunToken = undefined;
@@ -20128,8 +20160,13 @@ export class AgentSession {
 		// see job === undefined and remove a still-live registration (review
 		// thread P1).
 		for (const message of messages) {
-			const details = (message as { details?: { ownedCompletions?: OwnedCompletionEnvelope[] } }).details;
-			for (const envelope of details?.ownedCompletions ?? []) this.#settleOwnedCompletionEnvelope(envelope);
+			// Extension-provided details are untrusted, as in ownedCompletionResumeAction: only structurally
+			// valid internal envelopes are settled, so malformed metadata cannot throw in a transition's cleanup.
+			const envelopes = (message as { details?: { ownedCompletions?: unknown } }).details?.ownedCompletions;
+			if (!Array.isArray(envelopes)) continue;
+			for (const envelope of envelopes) {
+				if (isOwnedCompletionEnvelope(envelope)) this.#settleOwnedCompletionEnvelope(envelope);
+			}
 		}
 	}
 
@@ -20217,25 +20254,30 @@ export class AgentSession {
 	 */
 	async sendCustomMessage<T = unknown>(
 		message: Pick<CustomMessage<T>, "customType" | "content" | "display" | "details" | "attribution">,
-		options?: {
-			triggerTurn?: boolean;
-			deliverAs?: "steer" | "followUp" | "nextTurn";
-			followUpQueuePolicy?: "respect-mode" | "sequential";
-			steerQueuePolicy?: "respect-mode" | "sequential";
-			/** INTERNAL trusted option: origin of a hidden next-turn message —
-			 *  "turn" (produced by the current turn's continuation machinery,
-			 *  purged by a terminal abort) or "external" (background producers,
-			 *  preserved). Extension sendMessage callers are classified
-			 *  "external" at the trusted bridge and never supply this bit
-			 *  (review thread P2). */
-			origin?: "turn" | "external";
-			/** Observes a message that waits in the follow-up queue: called once when it
-			 *  is taken from the queue for delivery, or with `removed: true` when it
-			 *  leaves the queue unconsumed (queue clear, dequeue, queue edit, purge,
-			 *  session transition). Not called when the message starts a turn directly,
-			 *  is admitted as a live steer, or is held as hidden next-turn context. */
-			onQueuedPromoted?: (promotion: { startsOwnRun?: boolean; removed?: boolean }) => void;
-		},
+		options?: SendCustomMessageOptions,
+	): Promise<void> {
+		try {
+			await this.#dispatchCustomMessage(message, options);
+		} catch (error) {
+			// A caller registers a display chip (enqueueCustomMessageDisplay) before it dispatches. A dispatch
+			// that fails before the message is queued leaves that chip with nothing behind it.
+			this.#discardUnboundCustomDisplay(message.details);
+			throw error;
+		}
+	}
+
+	/** Drop the display entries carrying `details`' display tag that no queued message backs. */
+	#discardUnboundCustomDisplay(details: unknown): void {
+		const tag = readPendingDisplayTag(details);
+		if (tag === undefined) return;
+		const unbound = (entry: QueuedDisplayEntry) => entry.tag === tag && entry.message === undefined;
+		this.#steeringMessages = this.#steeringMessages.filter(entry => !unbound(entry));
+		this.#followUpMessages = this.#followUpMessages.filter(entry => !unbound(entry));
+	}
+
+	async #dispatchCustomMessage<T>(
+		message: Pick<CustomMessage<T>, "customType" | "content" | "display" | "details" | "attribution">,
+		options?: SendCustomMessageOptions,
 	): Promise<void> {
 		this.#assertRecoveryHydrationPromoted();
 		this.#assertExternalSessionIngress();
