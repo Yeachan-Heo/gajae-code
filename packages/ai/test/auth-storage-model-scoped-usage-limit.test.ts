@@ -370,7 +370,7 @@ describe("AuthStorage model-scoped usage limits", () => {
 		}, 20_000);
 	});
 
-	it("separates Google Antigravity Claude/GPT and Gemini pools across ranking and preference caps", async () => {
+	it("separates Google Gemini CLI Claude/GPT and Gemini pools across ranking and preference caps", async () => {
 		const now = Date.now();
 		const twoHoursIso = new Date(now + 2 * HOUR_MS).toISOString();
 		const fiveHoursIso = new Date(now + 5 * HOUR_MS).toISOString();
@@ -408,7 +408,7 @@ describe("AuthStorage model-scoped usage limits", () => {
 		};
 
 		store?.close();
-		store = await SqliteAuthCredentialStore.open(path.join(tempDir, "antigravity-pools.db"));
+		store = await SqliteAuthCredentialStore.open(path.join(tempDir, "gemini-cli-pools.db"));
 		authStorage = new AuthStorage(store, {
 			credentialRankingMode: "earliest-reset",
 			credentialPreferences: {
@@ -524,7 +524,7 @@ describe("AuthStorage usage report cache schema version", () => {
 		tempDir = "";
 	});
 
-	it("ignores the pre-pool Antigravity cache row and writes the versioned key", async () => {
+	it("ignores the pre-pool Gemini CLI cache row and writes the versioned key", async () => {
 		if (!store) throw new Error("test setup failed");
 		const activeStore = store;
 		const now = Date.now();

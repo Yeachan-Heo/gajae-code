@@ -238,7 +238,7 @@ async function fetchImageProvider(
 	}
 }
 
-const ANTIGRAVITY_ENDPOINT = "https://daily-cloudcode-pa.sandbox.googleapis.com";
+
 const ALIBABA_TOKEN_PLAN_HOST = "https://token-plan.ap-southeast-1.maas.aliyuncs.com";
 const ALIBABA_IMAGE_GENERATION_URL = `${ALIBABA_TOKEN_PLAN_HOST}/api/v1/services/aigc/multimodal-generation/generation`;
 const IMAGE_SYSTEM_INSTRUCTION =
@@ -597,38 +597,6 @@ interface OpenRouterResponse {
 	choices?: OpenRouterChoice[];
 }
 
-interface AntigravityRequest {
-	project: string;
-	model: string;
-	request: {
-		contents: Array<{ role: "user"; parts: Array<{ text?: string; inlineData?: InlineImageData }> }>;
-		systemInstruction?: { parts: Array<{ text: string }> };
-		generationConfig?: {
-			responseModalities?: GeminiResponseModality[];
-			imageConfig?: { aspectRatio?: string; imageSize?: string };
-			candidateCount?: number;
-		};
-		safetySettings?: Array<{ category: string; threshold: string }>;
-	};
-	requestType?: string;
-	userAgent?: string;
-	requestId?: string;
-}
-
-interface AntigravityResponseChunk {
-	response?: {
-		candidates?: Array<{
-			content?: {
-				role: string;
-				parts?: Array<{
-					text?: string;
-					inlineData?: { mimeType?: string; data?: string };
-				}>;
-			};
-		}>;
-		usageMetadata?: GeminiUsageMetadata;
-	};
-}
 
 interface AlibabaImageContentPart {
 	type?: string;
@@ -1691,107 +1659,6 @@ function combineParts(response: GeminiGenerateContentResponse): GeminiPart[] {
 	return parts;
 }
 
-function buildAntigravityRequest(
-	prompt: string,
-	model: string,
-	projectId: string,
-	aspectRatio: string | undefined,
-	imageSize: string | undefined,
-	inputImages: InlineImageData[],
-): AntigravityRequest {
-	const parts: Array<{ text?: string; inlineData?: InlineImageData }> = [];
-	for (const image of inputImages) {
-		parts.push({ inlineData: image });
-	}
-	parts.push({ text: prompt });
-
-	const imageConfig = aspectRatio || imageSize ? { aspectRatio: aspectRatio, imageSize: imageSize } : undefined;
-
-	return {
-		project: projectId,
-		model,
-		request: {
-			contents: [{ role: "user", parts }],
-			systemInstruction: { parts: [{ text: IMAGE_SYSTEM_INSTRUCTION }] },
-			generationConfig: {
-				responseModalities: ["IMAGE"],
-				imageConfig,
-				candidateCount: 1,
-			},
-			safetySettings: [
-				{ category: "HARM_CATEGORY_HARASSMENT", threshold: "BLOCK_ONLY_HIGH" },
-				{ category: "HARM_CATEGORY_HATE_SPEECH", threshold: "BLOCK_ONLY_HIGH" },
-				{ category: "HARM_CATEGORY_SEXUALLY_EXPLICIT", threshold: "BLOCK_ONLY_HIGH" },
-				{ category: "HARM_CATEGORY_DANGEROUS_CONTENT", threshold: "BLOCK_ONLY_HIGH" },
-				{ category: "HARM_CATEGORY_CIVIC_INTEGRITY", threshold: "BLOCK_ONLY_HIGH" },
-			],
-		},
-		requestType: "agent",
-		requestId: `agent-${Date.now()}-${Math.random().toString(36).slice(2, 11)}`,
-		userAgent: "antigravity",
-	};
-}
-
-interface AntigravitySseResult {
-	images: InlineImageData[];
-	text: string[];
-	usage?: GeminiUsageMetadata;
-}
-
-async function parseAntigravitySseForImage(
-	response: Response,
-	signal: AbortSignal | undefined,
-	activeApiKey?: string,
-): Promise<AntigravitySseResult> {
-	if (!response.body) {
-		throw new Error("No response body");
-	}
-
-	const textParts: string[] = [];
-	const images: InlineImageData[] = [];
-	let usage: GeminiUsageMetadata | undefined;
-	let chunks: AntigravityResponseChunk[];
-	try {
-		chunks = [];
-		for await (const chunk of readSseJson<AntigravityResponseChunk>(
-			response.body,
-			signal,
-			undefined,
-			PROVIDER_SSE_READ_OPTIONS,
-		)) {
-			if (!chunk || typeof chunk !== "object" || Array.isArray(chunk)) throw new Error(PROVIDER_MALFORMED_RESPONSE);
-			chunks.push(chunk);
-		}
-	} catch (error) {
-		if (signal?.aborted) throw signal.reason ?? error;
-		throw new Error(redactImageProviderText(PROVIDER_MALFORMED_RESPONSE, activeApiKey));
-	}
-
-	for (const chunk of chunks) {
-		const responseData = chunk.response;
-		if (!responseData || typeof responseData !== "object") continue;
-		const candidates = Array.isArray(responseData.candidates) ? responseData.candidates : [];
-		for (const candidate of candidates) {
-			if (!candidate || typeof candidate !== "object") continue;
-			const parts = Array.isArray(candidate.content?.parts) ? candidate.content.parts : [];
-			for (const part of parts) {
-				if (!part || typeof part !== "object") continue;
-				if (typeof part.text === "string" && part.text.length > 0) {
-					textParts.push(part.text);
-				}
-				const inlineData = part.inlineData;
-				if (inlineData && typeof inlineData === "object" && inlineData.data && inlineData.mimeType) {
-					images.push({ data: inlineData.data, mimeType: inlineData.mimeType });
-				}
-			}
-		}
-		if (responseData.usageMetadata && typeof responseData.usageMetadata === "object") {
-			usage = responseData.usageMetadata;
-		}
-	}
-
-	return { images, text: textParts, usage };
-}
 
 export const imageGenTool: CustomTool<typeof imageGenSchema, ImageGenToolDetails> = {
 	name: "generate_image",
@@ -1883,84 +1750,8 @@ export const imageGenTool: CustomTool<typeof imageGenSchema, ImageGenToolDetails
 						revisedPrompt: parsed.revisedPrompt,
 						usage: parsed.usage,
 					},
-				};
-			}
-
-
-
-				const prompt = assemblePrompt(params);
-				const requestBody = buildAntigravityRequest(
-					prompt,
-					model,
-					apiKey.projectId,
-					params.aspect_ratio,
-					params.image_size,
-					resolvedImages,
-				);
-
-				const { getAntigravityUserAgent } =
-					require("@gajae-code/ai/providers/google-gemini-headers") as typeof import("@gajae-code/ai/providers/google-gemini-headers");
-				const response = await fetchImageProvider(
-					`${ANTIGRAVITY_ENDPOINT}/v1internal:streamGenerateContent?alt=sse`,
-					{
-						method: "POST",
-						headers: {
-							Authorization: `Bearer ${apiKey.apiKey}`,
-							"Content-Type": "application/json",
-							Accept: "text/event-stream",
-							"User-Agent": getAntigravityUserAgent(),
-						},
-						body: JSON.stringify(requestBody),
-						signal: requestSignal,
-					},
-					apiKey.apiKey,
-				);
-
-				if (!response.ok) {
-					const errorText = await readProviderResponseText(response, apiKey.apiKey, requestSignal);
-					const parsed = tryParseProviderJson<{ error?: { message?: string } }>(errorText);
-					const message = parsed?.error?.message;
-					throw new Error(
-						`Antigravity image request failed (${response.status}): ${redactImageProviderText(message ?? "provider returned an error", apiKey.apiKey)}`,
-					);
-				}
-
-				const parsed = await parseAntigravitySseForImage(response, requestSignal, apiKey.apiKey);
-				const prose = providerProseForResult(
-					parsed.text.length > 0 ? parsed.text.join(" ") : undefined,
-					apiKey.apiKey,
-				);
-
-				if (parsed.images.length === 0) {
-					return {
-						content: [{ type: "text", text: prefixWithFramedProse("No image data returned.", prose.framed) }],
-						details: {
-							provider,
-							model,
-							imageCount: 0,
-							imagePaths: [],
-							images: [],
-							responseText: prose.details,
-							usage: parsed.usage,
-						},
-					};
-				}
-
-				const imagePaths = await saveImagesToTemp(parsed.images);
-
-				return {
-					content: [{ type: "text", text: buildResponseSummary(provider, model, imagePaths, prose.framed) }],
-					details: {
-						provider,
-						model,
-						imageCount: parsed.images.length,
-						imagePaths,
-						images: parsed.images,
-						responseText: prose.details,
-						usage: parsed.usage,
-					},
-				};
-			}
+			};
+		}
 
 			if (provider === "openrouter") {
 				const prompt = assemblePrompt(params);

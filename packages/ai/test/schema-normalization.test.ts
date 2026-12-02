@@ -1233,8 +1233,8 @@ describe("normalizeSchemaForCCA", () => {
 			messages: [{ role: "user", content: "hello", timestamp: 0 }],
 			tools,
 		};
-		const antigravityRequest = buildRequest(createGoogleCliModel("gemini-2.5-pro"), context, "project", {}, true);
-		const antigravityDeclaration = antigravityRequest.request.tools?.[0]?.functionDeclarations[0] as Record<
+		const geminicliRequest = buildRequest(createGoogleCliModel("gemini-2.5-pro"), context, "project");
+		const geminicliDeclaration = geminicliRequest.request.tools?.[0]?.functionDeclarations[0] as Record<
 			string,
 			unknown
 		>;
@@ -1249,9 +1249,9 @@ describe("normalizeSchemaForCCA", () => {
 			required: ["shared"],
 		};
 		expect(sharedDeclaration.parameters).toEqual(expected);
-		expect(antigravityDeclaration.parameters).toEqual(expected);
-		expect(antigravityDeclaration.parameters).toEqual(sharedDeclaration.parameters);
-		expect(antigravityDeclaration.parametersJsonSchema).toBeUndefined();
+		expect(geminicliDeclaration.parameters).toEqual(expected);
+		expect(geminicliDeclaration.parameters).toEqual(sharedDeclaration.parameters);
+		expect(geminicliDeclaration.parametersJsonSchema).toBeUndefined();
 	});
 
 	it("does not retain stale required keys after an object-union anyOf merge", () => {

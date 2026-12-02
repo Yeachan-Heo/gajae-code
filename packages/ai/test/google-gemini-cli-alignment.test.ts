@@ -108,33 +108,12 @@ describe("Google Gemini CLI alignment", () => {
 		});
 	});
 
-	it("avoids excessive antigravity refresh churn with pre-buffered OAuth expiry", () => {
-		const issuedAt = 1_700_000_000_000;
-		const preBufferedExpiry = issuedAt + 55 * 60 * 1000;
-
-		expect(shouldRefreshGeminiCliCredentials(preBufferedExpiry, true, issuedAt + 10 * 60 * 1000)).toBe(false);
-		expect(shouldRefreshGeminiCliCredentials(preBufferedExpiry, true, issuedAt + 54 * 60 * 1000)).toBe(true);
-		expect(shouldRefreshGeminiCliCredentials(preBufferedExpiry, false, issuedAt + 54 * 60 * 1000)).toBe(true);
-	});
 
 	it("does not export provider-direct refresh helper", () => {
 		expect(shouldRefreshGeminiCliCredentials).toBe(geminiCliProvider.shouldRefreshGeminiCliCredentials);
 		expect(Object.hasOwn(geminiCliProvider, "refreshGeminiCliCredentialsIfNeeded")).toBe(false);
 	});
-	it("omits antigravity-only metadata in non-antigravity request payloads", () => {
-		const model = createModel("google-gemini-cli");
-		const payload = buildRequest(model, createContext(), "proj-123", {}, false) as {
-			request: { sessionId?: string };
-			requestType?: string;
-			userAgent?: string;
-			requestId?: string;
-		};
 
-		expect(payload.request.sessionId).toBeUndefined();
-		expect(payload.requestType).toBeUndefined();
-		expect(payload.userAgent).toBeUndefined();
-		expect(payload.requestId).toBeUndefined();
-	});
 	// #976
 	it("normalizes a string systemPrompt into systemInstruction text parts", () => {
 		const context = {
@@ -156,7 +135,7 @@ describe("Google Gemini CLI alignment", () => {
 			systemPrompt: ["primary instruction", "", "supplemental \uD800instruction"],
 			messages: [{ role: "user", content: "implement token refresh", timestamp: Date.now() }],
 		};
-		const payload = buildRequest(model, context, "proj-123", {}, false) as {
+		const payload = buildRequest(model, context, "proj-123", {}) as {
 			request: {
 				contents: Array<{ role?: string; parts?: Array<{ text?: string }> }>;
 				systemInstruction?: { role?: string; parts: Array<{ text: string }> };
@@ -170,20 +149,7 @@ describe("Google Gemini CLI alignment", () => {
 		expect(payload.request.contents).toEqual([{ role: "user", parts: [{ text: "implement token refresh" }] }]);
 	});
 
-	it("keeps gemini-cli metadata in request payloads", () => {
-		const model = createModel();
-		const payload = buildRequest(model, createContext(), "proj-123", {}, true) as {
-			request: { sessionId?: string };
-			requestType?: string;
-			userAgent?: string;
-			requestId?: string;
-		};
 
-		expect(payload.request.sessionId).toMatch(/^-[0-9]+$/);
-		expect(payload.requestType).toBe("agent");
-		expect(payload.userAgent).toBe("antigravity");
-		expect(payload.requestId).toMatch(/^agent-/);
-	});
 
 	it("strips patternProperties when gemini-cli rewrites tools to legacy parameters", () => {
 		const model = createModel();
@@ -208,7 +174,7 @@ describe("Google Gemini CLI alignment", () => {
 				},
 			],
 		};
-		const payload = buildRequest(model, toolContext, "proj-123", {}, true) as {
+		const payload = buildRequest(model, toolContext, "proj-123", {}) as {
 			request: { tools?: Array<{ functionDeclarations: Array<{ parameters?: unknown }> }> };
 		};
 

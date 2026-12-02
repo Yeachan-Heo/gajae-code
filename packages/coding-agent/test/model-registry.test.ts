@@ -7,7 +7,6 @@ import {
 	type Api,
 	type Context,
 	Effort,
-	getAntigravityUserAgent,
 	getBundledModels,
 	getGeminiCliUserAgent,
 	getSupportedEfforts,
@@ -3908,7 +3907,7 @@ describe("ModelRegistry", () => {
 					await registry.refreshProvider(provider, "online-if-uncached");
 
 					expect(requests.slice(requestStart)).toEqual([
-						{ provider, userAgent: getAntigravityUserAgent(), body: {} },
+						{ provider, userAgent: getGeminiCliUserAgent(), body: {} },
 					]);
 					expect(registry.find(provider, "gemini-4-argon")).toBeDefined();
 				}
@@ -4076,54 +4075,7 @@ describe("ModelRegistry", () => {
 			}
 		});
 
-		test("dynamically discovered Antigravity model survives token rotation followed by a models config change", async () => {
-			// Antigravity models outside the bundled catalog exist only through discovery. When a long-running session
-			// rebuilds its catalog after the same account's token refreshed, the discovered model must stay available.
-			const credential = (access: string, expires: number) => ({
-				type: "oauth" as const,
-				access,
-				refresh: `${access}-refresh`,
-				expires,
-				email: "rotation@example.com",
-				projectId: "rotation-project",
-			});
-			const writeConfig = (modelId: string) =>
-				writeModelsJson({ anthropic: providerConfig("https://marker-proxy.example.com/v1", [{ id: modelId }]) });
-			writeConfig("claude-rotation-marker-1");
-			await authStorage.set("google-gemini-cli", [credential("antigravity-access-1", Date.now() + 60 * 60 * 1000)]);
-			let discoveryFetches = 0;
-			using _hook = hookFetch(input => {
-				const url = String(input);
-				if (url.endsWith("/v1internal:fetchAvailableModels")) {
-					discoveryFetches += 1;
-					return new Response(
-						JSON.stringify({ models: { "gemini-rotation-dynamic": { displayName: "Rotation" } } }),
-						{
-							status: 200,
-							headers: { "Content-Type": "application/json" },
-						},
-					);
-				}
-				throw new Error(`Unexpected URL: ${url}`);
-			});
-			const registry = new ModelRegistry(authStorage, modelsJsonPath);
-			await registry.refreshProvider("google-gemini-cli", "online");
-			expect(registry.find("google-gemini-cli", "gemini-rotation-dynamic")).toBeDefined();
-			const fetchesAfterDiscovery = discoveryFetches;
 
-			await authStorage.set("google-gemini-cli", [
-				credential("antigravity-access-2", Date.now() + 2 * 60 * 60 * 1000),
-			]);
-			writeConfig("claude-rotation-marker-2");
-			const configChangedAt = new Date(Date.now() + 5_000);
-			fs.utimesSync(modelsJsonPath, configChangedAt, configChangedAt);
-			await registry.refresh("offline");
-
-			expect(registry.find("anthropic", "claude-rotation-marker-2")).toBeDefined();
-			// The offline rebuild must restore the model from cached discovery, not by fetching the catalog again.
-			expect(discoveryFetches).toBe(fetchesAfterDiscovery);
-			expect(registry.find("google-gemini-cli", "gemini-rotation-dynamic")).toBeDefined();
-		});
 
 		test("modelOverrides still apply after discoverable refresh", async () => {
 			writeRawModelsJson({

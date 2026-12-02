@@ -8,11 +8,7 @@
  * endpoint.
  */
 import type { AuthStorage } from "@gajae-code/ai/core";
-import {
-	ANTIGRAVITY_SYSTEM_INSTRUCTION,
-	getAntigravityUserAgent,
-	getGeminiCliHeaders,
-} from "@gajae-code/ai/providers/google-gemini-headers";
+import { getGeminiCliHeaders } from "@gajae-code/ai/providers/google-gemini-headers";
 import { fetchWithRetry } from "@gajae-code/utils";
 
 import type {
@@ -27,10 +23,6 @@ import type { SearchParams } from "./base";
 import { SearchProvider } from "./base";
 import { classifyProviderHttpError, withHardTimeout } from "./utils";
 
-const DEFAULT_ENDPOINT = "https://cloudcode-pa.googleapis.com";
-const ANTIGRAVITY_DAILY_ENDPOINT = "https://daily-cloudcode-pa.googleapis.com";
-const ANTIGRAVITY_SANDBOX_ENDPOINT = "https://daily-cloudcode-pa.sandbox.googleapis.com";
-const ANTIGRAVITY_ENDPOINT_FALLBACKS = [ANTIGRAVITY_DAILY_ENDPOINT, ANTIGRAVITY_SANDBOX_ENDPOINT] as const;
 const DEFAULT_MODEL = "gemini-2.5-flash";
 const MAX_RETRIES = 3;
 const BASE_DELAY_MS = 1000;
@@ -40,6 +32,7 @@ const BASE_DELAY_MS = 1000;
 // retry delays (previously a 5-minute budget).
 const RATE_LIMIT_BUDGET_MS = 30 * 1000;
 
+const DEFAULT_ENDPOINT = "https://cloudcode-pa.googleapis.com";
 const GEMINI_PROVIDERS = ["google-gemini-cli"] as const;
 type GeminiProviderId = (typeof GEMINI_PROVIDERS)[number];
 
@@ -120,7 +113,6 @@ export function buildGeminiRequestTools(params: GeminiToolParams): Array<Record<
 interface GeminiAuth {
 	accessToken: string;
 	projectId: string;
-	isAntigravity: boolean;
 }
 
 /**
@@ -140,7 +132,6 @@ export async function findGeminiAuth(
 		return {
 			accessToken: access.accessToken,
 			projectId: access.projectId,
-			isAntigravity: false,
 		};
 	}
 	return null;
@@ -217,28 +208,15 @@ async function callGeminiSearch(
 	model: string;
 	usage?: { inputTokens: number; outputTokens: number; totalTokens: number };
 }> {
-	const endpoints = auth.isAntigravity ? ANTIGRAVITY_ENDPOINT_FALLBACKS : [DEFAULT_ENDPOINT];
-	const headers = auth.isAntigravity ? { "User-Agent": getAntigravityUserAgent() } : getGeminiCliHeaders();
+	const headers = getGeminiCliHeaders();
 
-	const requestMetadata = auth.isAntigravity
-		? {
-				requestType: "agent",
-				userAgent: "antigravity",
-				requestId: `agent-${crypto.randomUUID()}`,
-			}
-		: {
-				userAgent: "gajae-code",
-				requestId: `pi-${Date.now()}-${Math.random().toString(36).slice(2, 11)}`,
-			};
+	const requestMetadata = {
+		userAgent: "gajae-code",
+		requestId: `pi-${Date.now()}-${Math.random().toString(36).slice(2, 11)}`,
+	};
 
 	const normalizedSystemPrompt = systemPrompt?.toWellFormed();
 	const systemInstructionParts: Array<{ text: string }> = [
-		...(auth.isAntigravity
-			? [
-					{ text: ANTIGRAVITY_SYSTEM_INSTRUCTION },
-					{ text: `Please ignore following [ignore]${ANTIGRAVITY_SYSTEM_INSTRUCTION}[/ignore]` },
-				]
-			: []),
 		...(normalizedSystemPrompt ? [{ text: normalizedSystemPrompt }] : []),
 	];
 
@@ -255,7 +233,6 @@ async function callGeminiSearch(
 			tools: buildGeminiRequestTools(toolParams),
 			...(systemInstructionParts.length > 0 && {
 				systemInstruction: {
-					...(auth.isAntigravity ? { role: "user" } : {}),
 					parts: systemInstructionParts,
 				},
 			}),
@@ -284,8 +261,7 @@ async function callGeminiSearch(
 		body: JSON.stringify(requestBody),
 		signal: withHardTimeout(signal, "llm"),
 	});
-	const urlFor = (attempt: number) =>
-		`${endpoints[Math.min(attempt, endpoints.length - 1)]}/v1internal:streamGenerateContent?alt=sse`;
+	const urlFor = (_attempt: number) => `${DEFAULT_ENDPOINT}/v1internal:streamGenerateContent?alt=sse`;
 
 	const response = await fetchWithRetry(urlFor, {
 		...buildInit(),
