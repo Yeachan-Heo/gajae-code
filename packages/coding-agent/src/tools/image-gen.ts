@@ -238,7 +238,6 @@ async function fetchImageProvider(
 	}
 }
 
-
 const ALIBABA_TOKEN_PLAN_HOST = "https://token-plan.ap-southeast-1.maas.aliyuncs.com";
 const ALIBABA_IMAGE_GENERATION_URL = `${ALIBABA_TOKEN_PLAN_HOST}/api/v1/services/aigc/multimodal-generation/generation`;
 const IMAGE_SYSTEM_INSTRUCTION =
@@ -597,7 +596,6 @@ interface OpenRouterResponse {
 	choices?: OpenRouterChoice[];
 }
 
-
 interface AlibabaImageContentPart {
 	type?: string;
 	text?: string;
@@ -884,8 +882,6 @@ export function resolveImageRoleModel(
 	return resolved.model;
 }
 
-
-
 async function findAlibabaImageCredentials(
 	modelRegistry: ModelRegistry | undefined,
 	sessionId?: string,
@@ -959,7 +955,6 @@ async function resolveCredentialsForImageModel(
 			authCredentialType: modelRegistry.getSessionCredentialType?.(model.provider, sessionId),
 		};
 	}
-
 
 	if ((provider === "alibaba" || provider === "alibaba-token-plan") && model.output?.includes("image")) {
 		return await findAlibabaImageCredentials(modelRegistry, sessionId);
@@ -1659,7 +1654,6 @@ function combineParts(response: GeminiGenerateContentResponse): GeminiPart[] {
 	return parts;
 }
 
-
 export const imageGenTool: CustomTool<typeof imageGenSchema, ImageGenToolDetails> = {
 	name: "generate_image",
 	label: "GenerateImage",
@@ -1750,8 +1744,8 @@ export const imageGenTool: CustomTool<typeof imageGenSchema, ImageGenToolDetails
 						revisedPrompt: parsed.revisedPrompt,
 						usage: parsed.usage,
 					},
-			};
-		}
+				};
+			}
 
 			if (provider === "openrouter") {
 				const prompt = assemblePrompt(params);

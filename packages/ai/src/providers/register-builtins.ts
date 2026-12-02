@@ -37,7 +37,6 @@ import type { AzureOpenAIResponsesOptions } from "./azure-openai-responses";
 import type { CursorOptions } from "./cursor";
 import type { DevinAcpOptions } from "./devin-acp";
 import type { GoogleOptions } from "./google";
-import type { GoogleGeminiCliOptions } from "./google-gemini-cli";
 import type { GoogleVertexOptions } from "./google-vertex";
 import type { KiroCodeWhispererOptions } from "./kiro-codewhisperer";
 import type { OllamaChatOptions } from "./ollama";
@@ -89,14 +88,6 @@ interface GoogleProviderModule {
 		model: Model<"google-generative-ai">,
 		context: Context,
 		options: GoogleOptions,
-	) => AssistantMessageEventStream;
-}
-
-interface GoogleGeminiCliProviderModule {
-	streamGoogleGeminiCli: (
-		model: Model<"google-gemini-cli">,
-		context: Context,
-		options: GoogleGeminiCliOptions,
 	) => AssistantMessageEventStream;
 }
 
@@ -179,7 +170,6 @@ interface KiroCodeWhispererProviderModule {
 let anthropicProviderModulePromise: Promise<LazyProviderModule<"anthropic-messages">> | undefined;
 let azureOpenAIResponsesProviderModulePromise: Promise<LazyProviderModule<"azure-openai-responses">> | undefined;
 let googleProviderModulePromise: Promise<LazyProviderModule<"google-generative-ai">> | undefined;
-let googleGeminiCliProviderModulePromise: Promise<LazyProviderModule<"google-gemini-cli">> | undefined;
 let googleVertexProviderModulePromise: Promise<LazyProviderModule<"google-vertex">> | undefined;
 let openAICodexResponsesProviderModulePromise: Promise<LazyProviderModule<"openai-codex-responses">> | undefined;
 let openAICompletionsProviderModulePromise: Promise<LazyProviderModule<"openai-completions">> | undefined;
@@ -227,27 +217,6 @@ interface LazyStreamLimits {
 
 const PROVIDER_OWNED_STREAM_WATCHDOG: LazyStreamLimits = {
 	providerOwnsWatchdog: true,
-};
-
-/**
- * Cloud Code Assist (google-gemini-cli) routinely takes
- * longer than the global 100s default to emit its first SSE event when serving
- * the heavier Gemini 3.x Pro tiers at high thinking levels. Bump the first-event
- * floor to five minutes so duke et al. stop seeing spurious "stream timed out
- * while waiting for the first event" aborts on legitimate cold reasoning starts.
- *
- * The steady-state idle window gets the same five-minute floor. Cloud Code
- * Assist delivers a `functionCall` part only after the model has generated its
- * complete arguments, so a large tool call (for example a `bash` or `write`
- * call carrying a multi-kilobyte file body) is preceded by minutes with no
- * SSE data at all after earlier text/thinking chunks. Under the shared 120s
- * idle default those turns failed with "Provider stream stalled while waiting
- * for the next event" and lost every streamed chunk, and the retry regenerated
- * the same oversized call into the same silent gap.
- */
-const GOOGLE_GEMINI_CLI_LAZY_STREAM_LIMITS: LazyStreamLimits = {
-	defaultFirstEventTimeoutMs: 300_000,
-	defaultIdleTimeoutMs: 300_000,
 };
 
 /**
@@ -353,34 +322,7 @@ function createLazyLoadErrorMessage<TApi extends Api>(
 	source?: AsyncIterable<AssistantMessageEvent>,
 ): AssistantMessage {
 	const transportFailure = transportFailureFacts(error);
-	const carriedDiagnostics =
-		source && typeof source === "object"
-			? (source as { googleGeminiCliDiagnostics?: AssistantMessage["googleGeminiCliDiagnostics"] })
-					.googleGeminiCliDiagnostics
-			: undefined;
-	const diagnostics =
-		carriedDiagnostics ??
-		(error instanceof FirstEventTimeoutError
-			? (
-					error as FirstEventTimeoutError & {
-						googleGeminiCliDiagnostics?: AssistantMessage["googleGeminiCliDiagnostics"];
-					}
-				).googleGeminiCliDiagnostics
-			: undefined);
-	if (diagnostics && typeof error === "object" && error !== null) {
-		const timeoutFacts = error as {
-			firstEventTimeoutMs?: unknown;
-			firstEventTimeoutSource?: unknown;
-		};
-		if (typeof timeoutFacts.firstEventTimeoutMs === "number") {
-			diagnostics.firstEventTimeoutMs = timeoutFacts.firstEventTimeoutMs;
-		}
-		if (typeof timeoutFacts.firstEventTimeoutSource === "string") {
-			diagnostics.firstEventTimeoutSource = timeoutFacts.firstEventTimeoutSource as NonNullable<
-				AssistantMessage["googleGeminiCliDiagnostics"]
-			>["firstEventTimeoutSource"];
-		}
-	}
+
 	return {
 		role: "assistant",
 		content: [],
@@ -399,7 +341,6 @@ function createLazyLoadErrorMessage<TApi extends Api>(
 		errorMessage:
 			stopReason === "aborted" ? "Request was aborted" : error instanceof Error ? error.message : String(error),
 		...(transportFailure ? { transportFailure } : {}),
-		...(diagnostics ? { googleGeminiCliDiagnostics: diagnostics } : {}),
 		timestamp: Date.now(),
 	};
 }
@@ -467,14 +408,6 @@ function loadGoogleProviderModule(): Promise<LazyProviderModule<"google-generati
 		return { stream: provider.streamGoogle };
 	});
 	return googleProviderModulePromise;
-}
-
-function loadGoogleGeminiCliProviderModule(): Promise<LazyProviderModule<"google-gemini-cli">> {
-	googleGeminiCliProviderModulePromise ||= Promise.resolve().then(() => {
-		const provider = require("./google-gemini-cli") as GoogleGeminiCliProviderModule;
-		return { stream: provider.streamGoogleGeminiCli };
-	});
-	return googleGeminiCliProviderModulePromise;
 }
 
 function loadGoogleVertexProviderModule(): Promise<LazyProviderModule<"google-vertex">> {
@@ -559,7 +492,6 @@ export const PROVIDER_RUNTIME_DESCRIPTORS: readonly ProviderRuntimeDescriptor<Ap
 	{ api: "anthropic-messages", load: loadAnthropicProviderModule },
 	{ api: "azure-openai-responses", load: loadAzureOpenAIResponsesProviderModule },
 	{ api: "google-generative-ai", load: loadGoogleProviderModule },
-	{ api: "google-gemini-cli", load: loadGoogleGeminiCliProviderModule },
 	{ api: "google-vertex", load: loadGoogleVertexProviderModule },
 	{ api: "openai-codex-responses", load: loadOpenAICodexResponsesProviderModule },
 	{ api: "openai-completions", load: loadOpenAICompletionsProviderModule },
@@ -595,10 +527,7 @@ export const streamAzureOpenAIResponses = createLazyStream(
 	PROVIDER_OWNED_STREAM_WATCHDOG,
 );
 export const streamGoogle = createLazyStream(loadGoogleProviderModule);
-export const streamGoogleGeminiCli = createLazyStream(
-	loadGoogleGeminiCliProviderModule,
-	GOOGLE_GEMINI_CLI_LAZY_STREAM_LIMITS,
-);
+
 export const streamGoogleVertex = createLazyStream(loadGoogleVertexProviderModule);
 export const streamOpenAICodexResponses = createLazyStream(
 	loadOpenAICodexResponsesProviderModule,

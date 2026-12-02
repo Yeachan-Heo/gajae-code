@@ -47,7 +47,6 @@ import type { CursorOptions } from "./providers/cursor";
 import type { DevinAcpOptions } from "./providers/devin-acp";
 import type { GoogleOptions } from "./providers/google";
 import { getVertexCredentialSource, isValidVertexLocation } from "./providers/google-auth";
-import type { GoogleGeminiCliOptions } from "./providers/google-gemini-cli";
 import type { GoogleVertexOptions } from "./providers/google-vertex";
 import type { KiroCodeWhispererOptions } from "./providers/kiro-codewhisperer";
 import type { OllamaChatOptions } from "./providers/ollama";
@@ -63,7 +62,6 @@ import {
 	streamCursor,
 	streamDevinAcp,
 	streamGoogle,
-	streamGoogleGeminiCli,
 	streamGoogleVertex,
 	streamKiroCodeWhisperer,
 	streamOllama,
@@ -101,7 +99,6 @@ function isBuiltInApi(api: Api): boolean {
 		case "anthropic-messages":
 		case "bedrock-converse-stream":
 		case "google-generative-ai":
-		case "google-gemini-cli":
 		case "google-vertex":
 		case "ollama-chat":
 		case "cursor-agent":
@@ -666,14 +663,6 @@ export function stream<TApi extends Api>(
 		case "google-generative-ai":
 			return streamGoogle(model as Model<"google-generative-ai">, context, adapterProviderOptions, onStreamCreated);
 
-		case "google-gemini-cli":
-			return streamGoogleGeminiCli(
-				model as Model<"google-gemini-cli">,
-				context,
-				adapterProviderOptions as GoogleGeminiCliOptions,
-				onStreamCreated,
-			);
-
 		case "ollama-chat":
 			return streamOllama(
 				model as Model<"ollama-chat">,
@@ -1225,9 +1214,7 @@ export function mapAnthropicToolChoice(choice?: ToolChoice): AnthropicOptions["t
 	return undefined;
 }
 
-function mapGoogleToolChoice(
-	choice?: ToolChoice,
-): GoogleOptions["toolChoice"] | GoogleGeminiCliOptions["toolChoice"] | GoogleVertexOptions["toolChoice"] {
+function mapGoogleToolChoice(choice?: ToolChoice): GoogleOptions["toolChoice"] | GoogleVertexOptions["toolChoice"] {
 	if (!choice) return undefined;
 	if (typeof choice === "string") {
 		if (choice === "required") return "any";
@@ -1536,7 +1523,7 @@ function mapOptionsForApi<TApi extends Api>(
 				});
 			}
 
-			return castApi<"google-gemini-cli">({
+			return castApi<"google-generative-ai">({
 				...base,
 				thinking: {
 					enabled: true,
@@ -1544,62 +1531,6 @@ function mapOptionsForApi<TApi extends Api>(
 				},
 				toolChoice: mapGoogleToolChoice(options?.toolChoice),
 			});
-		}
-
-		case "google-gemini-cli": {
-			const reasoning = options?.reasoning;
-			if (!reasoning || !model.reasoning) {
-				return castApi<"google-gemini-cli">({
-					...base,
-					thinking: { enabled: false },
-					toolChoice: mapGoogleToolChoice(options?.toolChoice),
-				});
-			}
-
-			const effort = requireSupportedEffort(model, reasoning);
-
-			// Gemini 3+ models use thinkingLevel instead of thinkingBudget
-			if (model.thinking?.mode === "google-level") {
-				return castApi<"google-gemini-cli">({
-					...base,
-					thinking: {
-						enabled: true,
-						level: mapEffortToGoogleThinkingLevel(model, effort),
-					},
-					toolChoice: mapGoogleToolChoice(options?.toolChoice),
-				});
-			}
-
-			let thinkingBudget = options.thinkingBudgets?.[effort] ?? GOOGLE_THINKING[effort];
-
-			// Caller's maxTokens is the desired output; add thinking budget on top,
-			// capped at the model limit. `base.maxTokens` is already resolver-sanitized,
-			// so only a finite positive model cap participates (malformed metadata
-			// cannot reintroduce NaN into the wire budget).
-			const modelCap =
-				Number.isSafeInteger(model.maxTokens) && model.maxTokens > 0 ? model.maxTokens : base.maxTokens;
-			const maxTokens = Math.min((base.maxTokens || 0) + thinkingBudget, modelCap);
-
-			// If not enough room for thinking + output, reduce thinking budget
-			if (maxTokens <= thinkingBudget) {
-				thinkingBudget = Math.max(0, maxTokens - MIN_OUTPUT_TOKENS);
-			}
-
-			// If thinking budget is too low, disable thinking
-			if (thinkingBudget <= 0) {
-				return castApi<"google-gemini-cli">({
-					...base,
-					thinking: { enabled: false },
-					toolChoice: mapGoogleToolChoice(options?.toolChoice),
-				});
-			} else {
-				return castApi<"google-gemini-cli">({
-					...base,
-					maxTokens,
-					thinking: { enabled: true, budgetTokens: thinkingBudget },
-					toolChoice: mapGoogleToolChoice(options?.toolChoice),
-				});
-			}
 		}
 
 		case "google-vertex": {

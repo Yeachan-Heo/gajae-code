@@ -39,7 +39,6 @@ import type {
 } from "./providers/cursor/gen/agent_pb";
 import type { DevinAcpConfig, DevinAcpOptions } from "./providers/devin-acp";
 import type { GoogleOptions } from "./providers/google";
-import type { GoogleGeminiCliOptions } from "./providers/google-gemini-cli";
 import type { GoogleVertexOptions } from "./providers/google-vertex";
 import type { KiroCodeWhispererOptions } from "./providers/kiro-codewhisperer";
 import type { OllamaChatOptions } from "./providers/ollama";
@@ -60,7 +59,6 @@ export type KnownApi =
 	| "anthropic-messages"
 	| "bedrock-converse-stream"
 	| "google-generative-ai"
-	| "google-gemini-cli"
 	| "google-vertex"
 	| "ollama-chat"
 	| "cursor-agent"
@@ -75,7 +73,6 @@ export interface ApiOptionsMap {
 	"openai-codex-responses": OpenAICodexResponsesOptions;
 	"azure-openai-responses": AzureOpenAIResponsesOptions;
 	"google-generative-ai": GoogleOptions;
-	"google-gemini-cli": GoogleGeminiCliOptions;
 	"google-vertex": GoogleVertexOptions;
 	"ollama-chat": OllamaChatOptions;
 	"cursor-agent": CursorOptions;
@@ -144,7 +141,6 @@ export const KNOWN_PROVIDERS = [
 	"azure-openai",
 	"anthropic",
 	"google",
-	"google-gemini-cli",
 	"google-vertex",
 	"openai",
 	"openai-codex",
@@ -985,8 +981,6 @@ export interface AssistantMessage {
 	 * supplied no trustworthy structured evidence.
 	 */
 	providerDiagnostic?: ProviderDiagnostic;
-	/** Redacted first-event transport timing and chunk-shape diagnostics for Google Gemini CLI. */
-	googleGeminiCliDiagnostics?: GoogleGeminiCliDiagnostics;
 	/** Typed upstream failure facts retained for retry classification without parsing errorMessage. */
 	transportFailure?: TransportFailureFacts;
 	/**
@@ -1010,20 +1004,6 @@ export interface AssistantMessage {
 	 * unknown keys.
 	 */
 	credentialId?: number;
-}
-
-export interface GoogleGeminiCliDiagnostics {
-	responseAtMs?: number;
-	firstRawSseAtMs?: number;
-	chunkCounts: {
-		content: number;
-		thinking: number;
-		functionCall: number;
-		usageOnly: number;
-		other: number;
-	};
-	firstEventTimeoutMs?: number;
-	firstEventTimeoutSource?: "stream-option" | "env" | "idle-timeout" | "provider-fallback" | "default";
 }
 
 export interface ToolResultMessage<TDetails = any> {

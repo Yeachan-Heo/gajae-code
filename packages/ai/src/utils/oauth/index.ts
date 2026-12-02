@@ -354,14 +354,6 @@ export async function refreshOAuthToken(
 			newCredentials = await refreshGitHubCopilotToken(credentials.refresh, credentials.enterpriseUrl);
 			break;
 		}
-		case "google-gemini-cli": {
-			const { refreshGoogleCloudToken } = await import("./google-gemini-cli");
-			if (!credentials.projectId) {
-				throw new Error("Google Cloud credentials missing projectId");
-			}
-			newCredentials = await refreshGoogleCloudToken(credentials.refresh, credentials.projectId);
-			break;
-		}
 
 		case "openai-codex":
 		case "openai-codex-device": {

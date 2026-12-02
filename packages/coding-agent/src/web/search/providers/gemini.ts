@@ -1,14 +1,10 @@
 /**
  * Google Gemini Web Search Provider
  *
- * Uses Gemini's Google Search grounding via Cloud Code Assist API.
- * Auth is resolved through `AuthStorage.getOAuthAccess(...)` for `google-gemini-cli`.
- * The broker is the sole refresh authority, so this module never opens a
- * sibling SQLite store and never POSTs the broker sentinel to a Google token
- * endpoint.
+ * Supports native Gemini web search via the Generative Language REST API.
+ * Auth is resolved through API key environment variables.
  */
 import type { AuthStorage } from "@gajae-code/ai/core";
-import { getGeminiCliHeaders } from "@gajae-code/ai/providers/google-gemini-headers";
 import { fetchWithRetry } from "@gajae-code/utils";
 
 import type {
@@ -33,7 +29,7 @@ const BASE_DELAY_MS = 1000;
 const RATE_LIMIT_BUDGET_MS = 30 * 1000;
 
 const DEFAULT_ENDPOINT = "https://cloudcode-pa.googleapis.com";
-const GEMINI_PROVIDERS = ["google-gemini-cli"] as const;
+const GEMINI_PROVIDERS = [] as const;
 type GeminiProviderId = (typeof GEMINI_PROVIDERS)[number];
 
 function isGenerativeLanguageWire(api: string): boolean {
@@ -41,7 +37,7 @@ function isGenerativeLanguageWire(api: string): boolean {
 }
 
 function isGoogleWire(api: string): boolean {
-	return isGenerativeLanguageWire(api) || api === "google-gemini-cli" || api === "google-vertex";
+	return isGenerativeLanguageWire(api) || api === "google-vertex";
 }
 
 const OFFICIAL_GEMINI_HOSTS = new Set([
@@ -50,7 +46,7 @@ const OFFICIAL_GEMINI_HOSTS = new Set([
 	"daily-cloudcode-pa.sandbox.googleapis.com",
 	"generativelanguage.googleapis.com",
 ]);
-const CANONICAL_GEMINI_PROVIDERS = new Set(["google", "gemini", "google-gemini-cli"]);
+const CANONICAL_GEMINI_PROVIDERS = new Set(["google", "gemini"]);
 
 function isOfficialGeminiBaseUrl(baseUrl: string | undefined): boolean {
 	if (!baseUrl?.trim()) return true;
@@ -208,7 +204,7 @@ async function callGeminiSearch(
 	model: string;
 	usage?: { inputTokens: number; outputTokens: number; totalTokens: number };
 }> {
-	const headers = getGeminiCliHeaders();
+	const headers = {};
 
 	const requestMetadata = {
 		userAgent: "gajae-code",
@@ -418,7 +414,7 @@ export async function searchGemini(params: GeminiSearchParams): Promise<SearchRe
 	const auth = await findGeminiAuth(params.authStorage, params.sessionId, params.signal);
 	if (!auth) {
 		throw new Error(
-			"No Gemini OAuth credentials found. Login with 'gjc /login google-gemini-cli' to enable Gemini web search.",
+			"No Gemini credentials found. Set GEMINI_API_KEY or use 'gjc /login google' to enable Gemini web search.",
 		);
 	}
 

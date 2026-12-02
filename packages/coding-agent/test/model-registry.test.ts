@@ -8,7 +8,6 @@ import {
 	type Context,
 	Effort,
 	getBundledModels,
-	getGeminiCliUserAgent,
 	getSupportedEfforts,
 	type Model,
 	type OpenAICompat,
@@ -16,7 +15,7 @@ import {
 	type ThinkingConfig,
 	writeModelCache,
 } from "@gajae-code/ai";
-import { getAntigravityUserAgent } from "@gajae-code/ai/providers/google-gemini-headers";
+
 import { streamOpenAICompletions } from "@gajae-code/ai/providers/openai-completions";
 import {
 	isQuietLocalDiscoveryFailure,
@@ -3844,112 +3843,6 @@ describe("ModelRegistry", () => {
 			}
 		});
 
-		test("invalidates Google discovery caches when the effective user agent changes", async () => {
-			const restoreUserAgent = unsetEnvForTest("PI_AI_ANTIGRAVITY_USER_AGENT");
-			let registry: ModelRegistry | undefined;
-			try {
-				registry = new ModelRegistry(authStorage, modelsJsonPath);
-				let currentProvider = "";
-				const requests: Array<{ provider: string; userAgent: string | null; body: unknown }> = [];
-				using _hook = hookFetch((input, init) => {
-					if (!String(input).endsWith("/v1internal:fetchAvailableModels")) {
-						throw new Error(`Unexpected URL: ${String(input)}`);
-					}
-					requests.push({
-						provider: currentProvider,
-						userAgent: new Headers(init?.headers).get("user-agent"),
-						body: JSON.parse(String(init?.body ?? "{}")) as unknown,
-					});
-					return new Response(
-						JSON.stringify({
-							models: {
-								"gemini-4-argon": {
-									displayName: "Gemini 4 Argon",
-									supportsImages: true,
-									supportsThinking: true,
-								},
-							},
-						}),
-						{ status: 200, headers: { "Content-Type": "application/json" } },
-					);
-				});
-
-				const loopProvider = "google-gemini-cli";
-				{
-					const accessToken = `${loopProvider}-projectless-access`;
-					await authStorage.set(loopProvider, [
-						{
-							type: "oauth",
-							access: accessToken,
-							refresh: `${loopProvider}-projectless-refresh`,
-							expires: Date.now() + 60 * 60 * 1000,
-							email: `${loopProvider}@example.test`,
-						},
-					]);
-					const endpoint = registry.getProviderBaseUrl(loopProvider);
-					if (!endpoint) throw new Error(`Expected a bundled endpoint for ${loopProvider}`);
-					const authEvidence = authStorage.getProviderEvidenceGeneration(loopProvider, accessToken);
-					const legacyProvenance = crypto
-						.createHash("sha256")
-						.update("gajae:model-discovery-provenance\0")
-						.update(JSON.stringify({ authEvidence, endpoint }))
-						.digest("hex");
-					writeModelCache(
-						loopProvider,
-						Date.now(),
-						getBundledModels(loopProvider),
-						true,
-						"",
-						cacheDbPath,
-						[],
-						legacyProvenance,
-					);
-					currentProvider = loopProvider;
-					const requestStart = requests.length;
-					await registry.refreshProvider(loopProvider, "online-if-uncached");
-
-					expect(requests.slice(requestStart)).toEqual([
-						{ provider: loopProvider, userAgent: getAntigravityUserAgent(), body: {} },
-					]);
-					expect(registry.find(loopProvider, "gemini-4-argon")).toBeDefined();
-				}
-
-				const overrideProvider = "google-gemini-cli";
-				const accessToken = `${overrideProvider}-projectless-access`;
-				const endpoint = registry.getProviderBaseUrl(overrideProvider);
-				if (!endpoint) throw new Error("Expected a bundled Cloud Code Assist endpoint");
-				const authEvidence = authStorage.getProviderEvidenceGeneration(overrideProvider, accessToken);
-				const defaultIdentityProvenance = crypto
-					.createHash("sha256")
-					.update("gajae:model-discovery-provenance\0")
-					.update(JSON.stringify({ authEvidence, endpoint, discoveryIdentity: getAntigravityUserAgent() }))
-					.digest("hex");
-				writeModelCache(
-					overrideProvider,
-					Date.now(),
-					getBundledModels(overrideProvider),
-					true,
-					"",
-					cacheDbPath,
-					[],
-					defaultIdentityProvenance,
-				);
-
-				const overrideUserAgent = "antigravity-test-cache-identity";
-				const restoreOverride = setEnvForTest("PI_AI_ANTIGRAVITY_USER_AGENT", overrideUserAgent);
-				try {
-					currentProvider = overrideProvider;
-					const requestStart = requests.length;
-					await registry.refreshProvider(overrideProvider, "online-if-uncached");
-					expect(requests.slice(requestStart)).toEqual([{ provider: overrideProvider, userAgent: overrideUserAgent, body: {} }]);
-				} finally {
-					restoreOverride();
-				}
-			} finally {
-				await registry?.dispose();
-				restoreUserAgent();
-			}
-		});
 
 		test("does not publish Google discovery after its selected project changes in flight", async () => {
 			const firstResponse = Promise.withResolvers<Response>();

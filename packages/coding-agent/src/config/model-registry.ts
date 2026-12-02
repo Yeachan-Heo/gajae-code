@@ -23,7 +23,6 @@ import {
 	getBundledProviders,
 	getEnvApiKey,
 	getMiniMaxThinkingMode,
-	googleGeminiCliModelManagerOptions,
 	isCodexGpt56Tier,
 	isKnownProvider,
 	isStoredApiKeyCredentialForProvider,
@@ -46,8 +45,6 @@ import {
 } from "@gajae-code/ai/core";
 import { fetchModelsDevPayload, isRapidMlxCatalogRecord } from "@gajae-code/ai/provider-models/openai-compat";
 import { isDirectXaiReasoningEffortModel } from "@gajae-code/ai/providers/openai-completions-compat";
-import { getGeminiCliUserAgent } from "@gajae-code/ai/providers/google-gemini-headers";
-import { getDefaultCloudCodeAssistUserAgent } from "@gajae-code/ai/utils/discovery/cloud-code-assist";
 
 import {
 	detectDiscoveredApiFamily,
@@ -1458,10 +1455,7 @@ function fingerprintDescriptorDiscoveryProvenance(
 	} catch {
 		return undefined;
 	}
-	const discoveryIdentity =
-		providerId === "google-gemini-cli"
-			? getDefaultCloudCodeAssistUserAgent()
-			: undefined;
+	const discoveryIdentity = undefined;
 	const localIdentityGuard = localIdentityGuardVersion(providerId, endpoint);
 	return crypto
 		.createHash("sha256")
@@ -5022,10 +5016,7 @@ export class ModelRegistry {
 		return fingerprintDescriptorDiscoveryProvenance(provider, authGeneration, endpoint, projectId);
 	}
 
-	#googleSessionDescriptorIdentity(
-		provider: "google-gemini-cli",
-		credentialSessionId?: string,
-	): string | undefined {
+	#googleSessionDescriptorIdentity(provider: "google-gemini-cli", credentialSessionId?: string): string | undefined {
 		if (
 			this.authStorage.getEffectiveCredentialType(provider, credentialSessionId, {
 				owner: this.#authStorageConfigOwner,
@@ -5481,26 +5472,6 @@ export class ModelRegistry {
 
 	#specialProviderDescriptors(credentialSessionId?: string): SpecialProviderDescriptor[] {
 		return [
-
-			{
-				providerId: "google-gemini-cli",
-				resolveKey: extractGoogleOAuthToken,
-				resolveProjectId: (oauthToken, rawValue) =>
-					resolveGoogleOAuthProjectId(
-						this.authStorage,
-						"google-gemini-cli",
-						oauthToken,
-						rawValue,
-						credentialSessionId,
-						this.#authStorageConfigOwner,
-					),
-				createOptions: (oauthToken, projectId) =>
-					googleGeminiCliModelManagerOptions({
-						oauthToken,
-						endpoint: this.getProviderBaseUrl("google-gemini-cli"),
-						project: projectId,
-					}),
-			},
 			{
 				providerId: "openai-codex",
 				resolveKey: value => value,

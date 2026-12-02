@@ -948,10 +948,6 @@ function supportsOAuthUsage(params: UsageFetchParams): boolean {
 	return params.credential.type === "oauth";
 }
 
-function supportsGoogleGeminiCliUsage(params: UsageFetchParams): boolean {
-	return params.credential.type === "oauth" && Boolean(params.credential.accessToken);
-}
-
 function supportsGithubCopilotUsage(params: UsageFetchParams): boolean {
 	if (params.provider !== "github-copilot") return false;
 	if (params.credential.type === "oauth") {
@@ -988,15 +984,6 @@ const DEFAULT_USAGE_PROVIDER_DESCRIPTORS: readonly UsageProviderDescriptor[] = [
 		}),
 	},
 
-	{
-		id: "google-gemini-cli",
-		supports: (params: UsageFetchParams) =>
-			params.provider === "google-gemini-cli" && supportsGoogleGeminiCliUsage(params),
-		load: memoizeUsageProvider(() => {
-			const module = require("./usage/gemini") as { googleGeminiCliUsageProvider: UsageProvider };
-			return module.googleGeminiCliUsageProvider;
-		}),
-	},
 	{
 		id: "anthropic",
 		supports: (params: UsageFetchParams) => params.provider === "anthropic" && supportsOAuthUsage(params),
@@ -4588,39 +4575,6 @@ export class AuthStorage {
 					onPrompt: ctrl.onPrompt,
 					onProgress: ctrl.onProgress,
 					signal: ctrl.signal,
-				});
-				break;
-			}
-			case "google-gemini-cli": {
-				const warningMessage =
-					"⚠️  WARNING: Google may suspend accounts using Gemini subscription OAuth through third-party clients like this one. Consider using the Google provider (google) or Vertex AI (google-vertex) for direct API key authentication instead to avoid account suspension risk.";
-				// Emit warning via both event system (for SDK consumers without callbacks) and onProgress callback (for CLI/UI).
-				// IMPORTANT: Emit BEFORE calling login function to surface warning before OAuth URL is generated.
-				this.#emitOAuthWarning({ provider, message: warningMessage });
-				ctrl.onProgress?.(warningMessage);
-				// Require explicit confirmation before proceeding with OAuth.
-				if (ctrl.onConfirmWarning) {
-					// SDK path: use the dedicated confirmation callback
-					const confirmed = await ctrl.onConfirmWarning({ provider, message: warningMessage });
-					if (!confirmed) {
-						throw new Error("OAuth authorization was declined by user");
-					}
-				} else if (ctrl.onPrompt) {
-					// CLI/TUI path: use onPrompt to get explicit confirmation
-					const answer = await ctrl.onPrompt({
-						message: `${warningMessage}\n\nContinue with Gemini CLI OAuth authorization? (yes/no)`,
-						allowEmpty: false,
-						kind: "text",
-					});
-					const confirmed = /^(yes|y)$/i.test(answer);
-					if (!confirmed) {
-						throw new Error("OAuth authorization was declined by user");
-					}
-				}
-				const { loginGeminiCli } = await import("./utils/oauth/google-gemini-cli");
-				credentials = await loginGeminiCli({
-					...ctrl,
-					onManualCodeInput: ctrl.onManualCodeInput ?? manualCodeInput,
 				});
 				break;
 			}

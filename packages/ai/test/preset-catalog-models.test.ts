@@ -169,21 +169,6 @@ describe("preset catalog model entries", () => {
 		});
 	});
 
-	test("bundles google-gemini-cli/gemini-3.5-flash", () => {
-		const model = getBundledModel("google-gemini-cli", "gemini-3.5-flash");
-
-		expect(model.id).toBe("gemini-3.5-flash");
-		expect(model.provider).toBe("google-gemini-cli");
-		expect(model.api).toBe("google-gemini-cli");
-		expect(model.baseUrl).toBe("https://cloudcode-pa.googleapis.com");
-		expect(model.name).toBe("Gemini 3.5 Flash");
-		expect(model.reasoning).toBe(true);
-		expect(model.input).toContain("image");
-		expect(model.contextWindow).toBe(1_048_576);
-		expect(model.maxTokens).toBe(65_536);
-		expect(model.thinking).toEqual({ mode: "google-level", minLevel: Effort.Minimal, maxLevel: Effort.High });
-	});
-
 	test("bundles google/gemini-3.7-flash flagship", () => {
 		const model = getBundledModel("google", "gemini-3.7-flash");
 
@@ -197,21 +182,6 @@ describe("preset catalog model entries", () => {
 		expect(model.contextWindow).toBe(1_048_576);
 		expect(model.maxTokens).toBe(65_536);
 		expect(model.cost).toEqual({ input: 0.75, output: 3.75, cacheRead: 0.075, cacheWrite: 0 });
-		expect(model.thinking).toEqual({ mode: "google-level", minLevel: Effort.Low, maxLevel: Effort.High });
-	});
-
-	test("bundles google-gemini-cli/gemini-3.7-flash", () => {
-		const model = getBundledModel("google-gemini-cli", "gemini-3.7-flash");
-
-		expect(model.id).toBe("gemini-3.7-flash");
-		expect(model.provider).toBe("google-gemini-cli");
-		expect(model.api).toBe("google-gemini-cli");
-		expect(model.baseUrl).toBe("https://cloudcode-pa.googleapis.com");
-		expect(model.name).toBe("Gemini 3.7 Flash");
-		expect(model.reasoning).toBe(true);
-		expect(model.input).toContain("image");
-		expect(model.contextWindow).toBe(1_048_576);
-		expect(model.maxTokens).toBe(65_536);
 		expect(model.thinking).toEqual({ mode: "google-level", minLevel: Effort.Low, maxLevel: Effort.High });
 	});
 
@@ -249,7 +219,6 @@ describe("preset catalog model entries", () => {
 	test("pins google-level Gemini 3.7 Flash thinking to low/medium/high", () => {
 		const selectors = [
 			["google", "gemini-3.7-flash"],
-			["google-gemini-cli", "gemini-3.7-flash"],
 			["opencode-zen", "gemini-3.7-flash"],
 		] as const;
 
