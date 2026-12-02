@@ -1,6 +1,7 @@
 import { assertDesktopAttachmentRequestSize } from "@gajae-code/desktop-host/attachment-protocol";
 import type { DesktopPreferenceOutcome } from "@gajae-code/desktop-host/preferences-protocol";
 import type {
+	DesktopAuthErrorCode,
 	DesktopConnectionRefusal,
 	DesktopFrame,
 	DesktopMethod,
@@ -18,6 +19,8 @@ export class DesktopRequestError extends Error {
 		readonly preferenceOutcome?: DesktopPreferenceOutcome,
 		/** The Host refused only because the app does not write the conversation right now. */
 		readonly connectionRefusal?: DesktopConnectionRefusal,
+		/** A provider request's reason, worded by the renderer. */
+		readonly errorCode?: DesktopAuthErrorCode,
 	) {
 		super(message);
 		this.name = "DesktopRequestError";
@@ -63,6 +66,7 @@ function receive(frame: DesktopFrame): void {
 						frame.deliveryDisposition,
 						frame.preferenceOutcome ? structuredClone(frame.preferenceOutcome) : undefined,
 						frame.connectionRefusal,
+						frame.errorCode,
 					),
 				);
 		}

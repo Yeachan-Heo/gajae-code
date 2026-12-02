@@ -40,6 +40,15 @@ export const DESKTOP_METHODS = [
 	"auth.state",
 	"auth.answer",
 	"auth.cancel",
+	"auth.accounts.list",
+	"auth.accounts.remove",
+	"auth.import.discover",
+	"auth.import.apply",
+	"provider.presets.list",
+	"provider.preset.add",
+	"provider.custom.add",
+	"provider.endpoint.get",
+	"provider.endpoint.set",
 	"question.answer",
 	"command.list",
 	"command.run",
@@ -393,11 +402,46 @@ export interface DesktopHistory {
 	messages: DesktopMessage[];
 	truncated: boolean;
 }
-/** One provider the app can enroll: `auth.login` and/or `auth.setKey` is admitted for it. */
+/** How the provider list groups a provider (the SDK's provider auth catalog). */
+export type DesktopProviderCategory = "subscription" | "api-key" | "cloud" | "local" | "gateway" | "search-tool";
+/** One value a provider needs besides a credential, such as its server address. */
+export interface DesktopProviderEndpointField {
+	id: string;
+	label: string;
+	required: boolean;
+	placeholder?: string;
+	/** The environment variable the runtime already reads for this value. */
+	envVar?: string;
+	kind: "url" | "text";
+}
+/** The ways a provider can be set up. A method that is absent is not offered. */
+export interface DesktopProviderAuthMethods {
+	signIn?: { kind: "browser" | "device" | "key-page"; manualCodeFallback?: boolean };
+	apiKey?: {
+		required: boolean;
+		/** The key is checked with the provider before it is stored. */
+		validates: boolean;
+		envVars: string[];
+		/** Saving a key replaces this provider's signed-in accounts (here and in the terminal). */
+		replacesSignIn?: boolean;
+	};
+	endpoint?: { fields: DesktopProviderEndpointField[] };
+	/** Credentials come only from outside the app (a cloud profile, environment variables). */
+	external?: { hint: string };
+	/** A local server that works without any credential. */
+	keyless?: true;
+}
+/**
+ * One provider the app can set up. `canSignIn`/`canStoreKey` stay for older renderers; `methods`
+ * is the full description, and a renderer that finds it absent derives it from the two flags.
+ */
 export interface DesktopAuthProvider {
 	id: string;
-	/** OAuth catalog name when one exists, otherwise the provider id verbatim. */
+	/** The catalog's display name ("Amazon Bedrock"), or the id verbatim when there is none. */
 	name: string;
+	category?: DesktopProviderCategory;
+	methods?: DesktopProviderAuthMethods;
+	docsUrl?: string;
 	/** Effective authentication now: a stored credential, models.yml or a runtime key. */
 	configured: boolean;
 	/**
@@ -417,6 +461,83 @@ export interface DesktopCredentialSaveResult {
 	/** False means credentials are stored but at least one catalog needs a retry. */
 	catalogRefreshed: boolean;
 }
+/**
+ * Why a provider request or sign-in failed. Each code has fixed renderer text; provider and
+ * exception text never crosses as the reason.
+ */
+export type DesktopAuthErrorCode =
+	| "invalid_key"
+	| "network"
+	| "timeout"
+	| "provider_rejected"
+	| "cancelled"
+	| "unsafe_url"
+	| "unavailable"
+	| "unknown";
+/** One stored credential of a provider. `label` is an email, an organization or `…last4`, never a secret. */
+export interface DesktopAuthAccount {
+	id: string;
+	kind: "api_key" | "oauth";
+	label: string;
+	/** The credential new requests use now. */
+	active: boolean;
+}
+export interface DesktopAccountRemoveResult {
+	provider: string;
+	accountId: string;
+	/**
+	 * `removed`: deleted from the shared store. `disabled`: a remote store kept the row but no
+	 * longer uses it. Both read as removed from use.
+	 */
+	outcome: "removed" | "disabled";
+	catalogRefreshed: boolean;
+}
+/** A sign-in another tool on this computer already holds, found only on an explicit request. */
+export interface DesktopImportCandidate {
+	id: string;
+	provider: string;
+	/** The tool it came from: `claude-code`, `codex`, `kiro`, or another id shown verbatim. */
+	origin: string;
+	label: string;
+}
+export interface DesktopImportResult {
+	results: {
+		id: string;
+		provider: string;
+		/** `skipped-existing`: the provider already has credentials, which were left as they are. */
+		outcome: "imported" | "skipped-existing" | "failed";
+	}[];
+	catalogRefreshed: boolean;
+}
+/** A ready-made provider definition the app can add in one step. */
+export interface DesktopProviderPreset {
+	id: string;
+	name: string;
+	description: string;
+	compatibility: "openai" | "anthropic";
+	baseUrl: string;
+	needsKey: boolean;
+}
+export interface DesktopCustomProviderInput {
+	id: string;
+	name: string;
+	compatibility: "openai" | "anthropic";
+	baseUrl: string;
+	apiKey?: string;
+	models?: string[];
+	/** Ask the server for its models instead of (or besides) the listed ones. */
+	discover?: boolean;
+}
+export interface DesktopProviderSetupResult {
+	provider: string;
+	catalogRefreshed: boolean;
+}
+/** A provider's current endpoint values and where each one comes from. */
+export interface DesktopProviderEndpoint {
+	provider: string;
+	values: Record<string, string>;
+	source: Record<string, "models.yml" | "env" | "default">;
+}
 export interface DesktopAuthState {
 	id: string;
 	provider: string;
@@ -431,8 +552,24 @@ export interface DesktopAuthState {
 	 * `auth.answer {promptId: warning.id, value: "confirm"}`; decline with `auth.cancel`.
 	 */
 	warning?: { id: string; message: string };
-	prompt?: { id: string; message: string; placeholder?: string; allowEmpty?: boolean };
+	prompt?: {
+		id: string;
+		message: string;
+		placeholder?: string;
+		allowEmpty?: boolean;
+		/** What the answer is; absent reads as `secret`, so an unknown answer is never shown. */
+		kind?: "secret" | "text" | "email" | "url" | "code";
+		/**
+		 * An optional manual-code answer beside a browser sign-in: the browser normally returns on
+		 * its own, and this is the way in when it cannot.
+		 */
+		fallback?: true;
+	};
+	/** The provider's latest progress line, redacted and bounded. */
+	progress?: string;
 	error?: string;
+	/** Present on an `error` state; the renderer shows its fixed text instead of `error`. */
+	errorCode?: DesktopAuthErrorCode;
 	/**
 	 * Present only as `false`, on an `error` state whose credentials were saved but whose model
 	 * catalog refresh failed (mirrors `DesktopCredentialSaveResult.catalogRefreshed`). Every other
@@ -463,6 +600,8 @@ export type DesktopFrame =
 			preferenceOutcome?: DesktopPreferenceOutcome;
 			/** Set when the request was refused only because of who writes the conversation. */
 			connectionRefusal?: DesktopConnectionRefusal;
+			/** Set by provider requests: the reason as a code with fixed renderer text. */
+			errorCode?: DesktopAuthErrorCode;
 	  }
 	| { type: "snapshot"; snapshot: DesktopSnapshot }
 	| { type: "session"; session: DesktopSession }

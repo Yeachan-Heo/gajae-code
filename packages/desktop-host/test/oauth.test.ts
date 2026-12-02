@@ -191,7 +191,8 @@ describe("desktop authorization through the public SDK", () => {
 		const h = await launch();
 		const providers = await h.call<DesktopAuthProvider[]>("auth.providers");
 		// A login provider is named from the OAuth catalog and admits both methods.
-		expect(providers.find(provider => provider.id === "minimax-code")).toEqual({
+		const minimax = providers.find(provider => provider.id === "minimax-code");
+		expect(minimax).toMatchObject({
 			id: "minimax-code",
 			name: "MiniMax Coding Plan (International)",
 			configured: false,
@@ -200,12 +201,16 @@ describe("desktop authorization through the public SDK", () => {
 			canSignIn: true,
 			canStoreKey: true,
 		});
-		// A catalog-only provider has no OAuth name and admits only an API key.
-		expect(providers.find(provider => provider.id === "openai")).toMatchObject({
-			name: "openai",
-			canSignIn: false,
-			canStoreKey: true,
-		});
+		// Every row carries its group and methods; a key beside a sign-in says it replaces the sign-in.
+		expect(minimax?.category).toBeDefined();
+		expect(minimax?.methods?.signIn).toBeDefined();
+		expect(minimax?.methods?.apiKey?.replacesSignIn).toBe(true);
+		// A catalog-only provider admits only an API key.
+		const openai = providers.find(provider => provider.id === "openai");
+		expect(openai).toMatchObject({ canSignIn: false, canStoreKey: true });
+		expect(openai?.methods?.signIn).toBeUndefined();
+		expect(openai?.methods?.apiKey).toBeDefined();
+		expect(providers.every(provider => provider.category && provider.methods)).toBe(true);
 		// The local proxy status provider admits neither method, so it is not offered.
 		expect(providers.some(provider => provider.id === "opencodex")).toBe(false);
 		expect(providers.every(provider => provider.canSignIn || provider.canStoreKey)).toBe(true);
@@ -213,6 +218,24 @@ describe("desktop authorization through the public SDK", () => {
 		// Every API-key provider is still listed, so the list is a superset of the key-only lookup.
 		const keyProviders = await h.call<string[]>("auth.keyProviders");
 		expect(keyProviders.every(id => providers.some(provider => provider.id === id))).toBe(true);
+	});
+
+	test("refuses provider setup the SDK cannot do yet with a code, and never echoes a key it was sent", async () => {
+		const h = await launch();
+		const key = "sk-private-preset-key-0123456789";
+		for (const [method, params] of [
+			["auth.accounts.list", { provider: "minimax-code" }],
+			["auth.import.discover", {}],
+			["provider.presets.list", {}],
+			["provider.preset.add", { presetId: "design", apiKey: key }],
+			["provider.endpoint.get", { provider: "ollama" }],
+		] as const) {
+			const id = `refused-${method}`;
+			await h.host.handle({ id, method, params });
+			const response = h.frames.find(frame => frame.type === "response" && frame.id === id);
+			expect(response).toMatchObject({ ok: false, errorCode: "unavailable" });
+		}
+		expect(JSON.stringify(h.frames)).not.toContain(key);
 	});
 
 	test("routes exact flow/prompt identities to native login and waits for catalog settlement before completion", async () => {

@@ -111,6 +111,14 @@ import {
 } from "./preferences-controls";
 import type { DesktopPreferenceOutcome, DesktopPreferenceResult } from "./preferences-protocol";
 import { PromptRevisions } from "./prompt-revisions";
+import {
+	listsProvider,
+	ProviderRequestFailure,
+	projectAuthFlowExtras,
+	projectAuthPrompt,
+	projectAuthProvider,
+	providerSetupUnavailable,
+} from "./provider-auth";
 import type {
 	DesktopActivityUpdate,
 	DesktopAuthProvider,
@@ -1154,6 +1162,7 @@ export class DesktopHost {
 	}
 	#publishAuthorization(state: AuthorizationFlowState): DesktopAuthState {
 		this.#rememberCredentials();
+		const redact = (text: string) => this.#redact(text);
 		const projected: DesktopAuthState = {
 			id: state.id,
 			provider: state.provider,
@@ -1169,7 +1178,8 @@ export class DesktopHost {
 			...(state.warning && state.status === "waiting" && !state.prompt
 				? { warning: { id: state.warning.id, message: this.#redact(state.warning.message) } }
 				: {}),
-			...(state.prompt ? { prompt: { ...state.prompt, message: this.#redact(state.prompt.message) } } : {}),
+			...(state.prompt ? { prompt: projectAuthPrompt(state, redact) } : {}),
+			...projectAuthFlowExtras(state, redact),
 			...(state.error ? { error: this.#redact(state.error) } : {}),
 			// Only this outcome says the flow saved credentials. The SDK's `stored` flag is current
 			// presence (it also covers credentials that predate the flow), so it is never projected.
@@ -4005,6 +4015,7 @@ export class DesktopHost {
 					...(deliveryDisposition ? { deliveryDisposition } : {}),
 					...(preferenceOutcome ? { preferenceOutcome } : {}),
 					...(error instanceof ConnectionRefusal ? { connectionRefusal: error.state } : {}),
+					...(error instanceof ProviderRequestFailure ? { errorCode: error.code } : {}),
 				},
 				false,
 				preferenceOutcome,
@@ -4068,18 +4079,24 @@ export class DesktopHost {
 		if (method === "auth.providers") {
 			const names = new Map(getOAuthProviders().map(provider => [provider.id, provider.name]));
 			return (await this.#authorizationProviders())
-				.filter(status => status.canEnroll || status.canStoreApiKey)
-				.map(
-					(status): DesktopAuthProvider => ({
-						id: status.provider,
-						name: names.get(status.provider) ?? status.provider,
-						configured: status.configured,
-						stored: status.stored,
-						credentialKinds: [...status.credentialKinds],
-						canSignIn: status.canEnroll,
-						canStoreKey: status.canStoreApiKey,
-					}),
-				);
+				.filter(listsProvider)
+				.map((status): DesktopAuthProvider => projectAuthProvider(status, names));
+		}
+		if (
+			method === "auth.accounts.list" ||
+			method === "auth.accounts.remove" ||
+			method === "auth.import.discover" ||
+			method === "auth.import.apply" ||
+			method === "provider.presets.list" ||
+			method === "provider.preset.add" ||
+			method === "provider.custom.add" ||
+			method === "provider.endpoint.get" ||
+			method === "provider.endpoint.set"
+		) {
+			// Phase-1 contract: the SDK operations behind these land separately. Until then each is
+			// refused with a code the renderer words as "not available yet".
+			if (params.apiKey !== undefined && typeof params.apiKey === "string") this.#secrets.add(params.apiKey);
+			throw providerSetupUnavailable();
 		}
 		if (method === "auth.keyProviders") {
 			// Enrollment metadata is not a model selection catalog. Unauthenticated
