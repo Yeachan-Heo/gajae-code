@@ -27,6 +27,12 @@ const errorWords: Record<DesktopAuthErrorCode, MessageKey> = {
 	busy: "providers.errorBusy",
 	provider_unavailable: "providers.errorProviderUnavailable",
 	signed_in_accounts: "providers.errorSignedInAccounts",
+	broker_managed: "providers.errorBrokerManaged",
+	credential_required: "providers.errorCredentialRequired",
+	credential_rebind_required: "providers.errorCredentialRebind",
+	unsupported_endpoint: "providers.errorUnsupportedEndpoint",
+	resource_gone: "providers.errorResourceGone",
+	provider_setup_failed: "providers.errorSetupFailed",
 	unknown: "providers.errorUnknown",
 };
 
@@ -248,11 +254,7 @@ export function AccountsSection({
 			)}
 			{state.removed && (
 				<p className="provider-hint" role="status">
-					{state.removed.outcome === "disabled"
-						? t("providers.accountDisabled", { label: state.removed.label })
-						: state.removed.outcome === "already-disabled"
-							? t("providers.accountAlreadyDisabled", { label: state.removed.label })
-							: t("providers.accountRemoved", { label: state.removed.label })}
+					{t("providers.accountRemoved", { label: state.removed.label })}
 				</p>
 			)}
 			{state.accounts.length > 0 && (

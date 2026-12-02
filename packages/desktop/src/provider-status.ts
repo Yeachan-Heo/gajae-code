@@ -1,5 +1,4 @@
 import type {
-	DesktopAccountRemoveResult,
 	DesktopAuthAccount,
 	DesktopAuthProvider,
 	DesktopAuthState,
@@ -57,7 +56,7 @@ export interface ProviderAccountsState {
 	/** The account whose removal is in flight. */
 	removing?: string;
 	/** The last removal this dialog made. */
-	removed?: { label: string; outcome: DesktopAccountRemoveResult["outcome"] };
+	removed?: { label: string };
 	error?: string;
 	/** The Host cannot do this at all yet: no retry is offered. */
 	unavailable?: boolean;

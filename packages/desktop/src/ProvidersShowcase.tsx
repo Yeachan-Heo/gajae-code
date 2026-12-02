@@ -197,8 +197,14 @@ interface FixtureState {
 }
 
 const fixtureAccounts: DesktopAuthAccount[] = [
-	{ id: "DESIGN-ONLY-account-1", kind: "oauth", label: "design.person@example.invalid", active: true },
-	{ id: "DESIGN-ONLY-account-2", kind: "oauth", label: "Design Example Team", active: false },
+	{
+		id: "DESIGN-ONLY-account-1",
+		kind: "oauth",
+		label: "design.person@example.invalid",
+		active: true,
+		removable: true,
+	},
+	{ id: "DESIGN-ONLY-account-2", kind: "oauth", label: "Design Example Team", active: false, removable: true },
 ];
 
 const fixtureCandidates: DesktopImportCandidate[] = [
@@ -287,7 +293,9 @@ function fixtureStates(): FixtureState[] {
 			accounts: {
 				provider: "design-ready",
 				status: "ready",
-				accounts: [{ id: "DESIGN-ONLY-key", kind: "api_key", label: "API key …9f3a", active: true }],
+				accounts: [
+					{ id: "DESIGN-ONLY-key", kind: "api_key", label: "API key …9f3a", active: true, removable: true },
+				],
 			},
 		},
 		{ label: "providers.showcaseStateExternal", group: "detail", selected: "design-local-gateway" },

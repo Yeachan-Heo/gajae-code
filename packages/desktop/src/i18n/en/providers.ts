@@ -93,7 +93,17 @@ export const providers = {
 	"providers.errorProviderUnavailable": "The provider couldn't check the key right now. Try again in a little while.",
 	"providers.errorSignedInAccounts":
 		"This provider has signed-in accounts. Remove them under Accounts before saving a key here.",
-	"providers.accountAlreadyDisabled": "{label} was already out of use.",
+	"providers.errorBrokerManaged":
+		"This account is managed by your credential broker. Remove it on the computer that runs the broker.",
+	"providers.errorCredentialRequired":
+		"{name} needs an API key at this address. Save its API key first, then save the address again.",
+	"providers.errorCredentialRebind":
+		"{name} has a stored API key for its current address. Remove that key first, then add the provider again.",
+	"providers.errorUnsupportedEndpoint":
+		"The saved address for {name} includes a query (the part after ?), which the app can't change. Edit models.yml in your gjc settings folder instead.",
+	"providers.errorResourceGone":
+		"Provider setup stopped before the change finished. Close Providers, open it again and check {name} before trying again.",
+	"providers.errorSetupFailed": "Couldn't confirm the change to {name} was saved. Check it, then try again.",
 	"providers.endpointShadowed":
 		"Saved, but your environment still sets this ({vars}), so the saved value isn't used yet. Remove it from your shell or settings to use it.",
 	"providers.endpointKeylessWithKey": "Save the address again to start using your stored key.",
@@ -109,7 +119,6 @@ export const providers = {
 	"providers.accountRemoveCancel": "Keep it",
 	"providers.accountRemoving": "Removing…",
 	"providers.accountRemoved": "Removed {label}.",
-	"providers.accountDisabled": "{label} is no longer used.",
 	"providers.endpointHeading": "Connection details",
 	"providers.endpointHeadingLocal": "Server address",
 	"providers.endpointHint": "Saved for both the app and the terminal.",
@@ -152,9 +161,9 @@ export const providers = {
 	"providers.importApplying": "Importing…",
 	"providers.importApplied": "Import finished",
 	"providers.importImported": "Imported",
-	"providers.importSkipped": "Already set up, left as it is",
+	"providers.importSkipped": "Not imported: this provider already has a key or sign-in, which stays as it is",
 	"providers.importFailed": "Couldn't import",
-	"providers.importUpdated": "Updated",
+	"providers.importUnsupported": "Not imported: your credential broker needs an update before it can import",
 	"providers.importInvalid": "Couldn't be used, not imported",
 	"providers.importExpired": "Expired",
 	"providers.importAgain": "Look again",

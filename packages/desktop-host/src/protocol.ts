@@ -485,6 +485,22 @@ export type DesktopAuthErrorCode =
 	| "provider_unavailable"
 	/** A key would replace signed-in accounts here; they must be removed first. */
 	| "signed_in_accounts"
+	/** An auth broker holds the account; it is removed on the broker host, not here. */
+	| "broker_managed"
+	/** The provider needs a key that resolves before this endpoint can be saved; nothing was written. */
+	| "credential_required"
+	/**
+	 * The provider has a stored key bound to its current endpoint, and this change moves it to another
+	 * origin. `provider.endpoint.set` can be repeated with `keepStoredKey: true`; an add needs the key
+	 * removed (`auth.accounts.remove`) first. Nothing was written.
+	 */
+	| "credential_rebind_required"
+	/** The saved endpoint has a form the app can't change (a URL with a query); models.yml is edited by hand. */
+	| "unsupported_endpoint"
+	/** Provider setup stopped (the app's setup session closed) before the change finished. */
+	| "resource_gone"
+	/** The change could not be confirmed; the provider settings may or may not have been written. */
+	| "provider_setup_failed"
 	| "unknown";
 /** One stored credential of a provider. `label` is an email, an organization or `…last4`, never a secret. */
 export interface DesktopAuthAccount {
@@ -493,16 +509,14 @@ export interface DesktopAuthAccount {
 	label: string;
 	/** The credential new requests use now. */
 	active: boolean;
+	/** False for an account an auth broker holds: it is removed on the broker host, so no Remove is offered. */
+	removable: boolean;
 }
+/** `auth.accounts.remove` deleted the account from the shared store. */
 export interface DesktopAccountRemoveResult {
 	provider: string;
 	accountId: string;
-	/**
-	 * `removed`: deleted from the shared store. `disabled`: a remote store kept the row but no
-	 * longer uses it. Both read as removed from use. `already-disabled`: the remote row was already
-	 * out of use and nothing changed.
-	 */
-	outcome: "removed" | "disabled" | "already-disabled";
+	removed: true;
 	catalogRefreshed: boolean;
 }
 /** A sign-in another tool on this computer already holds, found only on an explicit request. */
@@ -525,10 +539,11 @@ export interface DesktopImportResult {
 		id: string;
 		provider: string;
 		/**
-		 * `skipped-existing`: the provider already has credentials, left as they are. `updated`: the
-		 * same account was refreshed. `invalid`: the found credential could not be used.
+		 * Import only adds: `skipped-existing` means the provider already has a credential (any key or
+		 * sign-in, even one out of use), which is kept unchanged. `invalid`: the found credential could
+		 * not be used. `unsupported`: the credential store is an auth broker too old to import safely.
 		 */
-		outcome: "imported" | "updated" | "skipped-existing" | "invalid" | "failed";
+		outcome: "imported" | "skipped-existing" | "invalid" | "unsupported" | "failed";
 	}[];
 	catalogRefreshed: boolean;
 }
@@ -569,11 +584,21 @@ export interface DesktopCustomProviderInput {
 	/** Replace a custom provider with the same id. */
 	replace?: boolean;
 }
+/** `provider.endpoint.set` parameters. */
+export interface DesktopEndpointSetInput {
+	provider: string;
+	values: Record<string, string>;
+	/** Move the provider's stored key to the new endpoint's origin, after the user confirmed it. */
+	keepStoredKey?: boolean;
+}
 export interface DesktopProviderSetupResult {
 	provider: string;
 	catalogRefreshed: boolean;
-	/** Adds only: where the provider's key resolves now. */
-	credential?: "stored" | "environment";
+	/**
+	 * Adds only: where the provider's key resolves now. `unverified`: the environment reference was
+	 * written but the credential store could not be read, so a stored key may still take precedence.
+	 */
+	credential?: "stored" | "environment" | "unverified";
 	/** An endpoint save the environment still overrides (Azure's AZURE_OPENAI_* variables). */
 	shadowedBy?: "env";
 }

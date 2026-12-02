@@ -349,7 +349,7 @@ function useProviderAuthorization(connected: boolean, models: readonly DesktopMo
 				...rest,
 				error: undefined,
 				accounts: rest.accounts.filter(item => item.id !== account.id),
-				removed: { label: account.label, outcome: outcome.value.outcome },
+				removed: { label: account.label },
 			};
 		});
 		if (outcome && "value" in outcome) {

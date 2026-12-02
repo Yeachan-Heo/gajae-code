@@ -344,18 +344,152 @@ describe("desktop authorization through the public SDK", () => {
 		await h.call<DesktopCredentialSaveResult>("auth.setKey", { provider: "minimax-code", key });
 		const accounts = await h.call<DesktopAuthAccount[]>("auth.accounts.list", { provider: "minimax-code" });
 		expect(accounts).toHaveLength(1);
-		expect(accounts[0]).toMatchObject({ kind: "api_key", active: true });
+		expect(accounts[0]).toMatchObject({ kind: "api_key", active: true, removable: true });
 		expect(accounts[0]!.label).not.toContain(key);
 		const removed = await h.call<DesktopAccountRemoveResult>("auth.accounts.remove", {
 			provider: "minimax-code",
 			accountId: accounts[0]!.id,
 		});
-		expect(removed).toMatchObject({ provider: "minimax-code", accountId: accounts[0]!.id, outcome: "removed" });
+		expect(removed).toEqual({
+			provider: "minimax-code",
+			accountId: accounts[0]!.id,
+			removed: true,
+			catalogRefreshed: true,
+		});
 		expect(h.owner.session.modelRegistry.authStorage.get("minimax-code")).toBeUndefined();
 		expect(await h.call<DesktopAuthAccount[]>("auth.accounts.list", { provider: "minimax-code" })).toEqual([]);
 		// The removal reached the published snapshot, as a saved key does.
 		expect(h.frames.some(frame => frame.type === "snapshot")).toBe(true);
 		expect(JSON.stringify(h.frames)).not.toContain(key);
+	});
+
+	test("offers no removal for an account the local store cannot remove, and passes the broker refusal as its code", async () => {
+		const h = await launch();
+		const auth = h.owner.session.modelRegistry.authStorage;
+		auth.set("minimax-code", { type: "api_key", key: "sk-broker-held-account-0123456789" });
+		// A broker store lists the row but has no local removal target for it.
+		const targets = vi.spyOn(auth, "listCredentialRemovalTargets").mockReturnValue([]);
+		restores.push(() => targets.mockRestore());
+		const [account] = await h.call<DesktopAuthAccount[]>("auth.accounts.list", { provider: "minimax-code" });
+		expect(account).toMatchObject({ kind: "api_key", removable: false });
+		const refused = await respondTo(h, "auth.accounts.remove", { provider: "minimax-code", accountId: account!.id });
+		expect(refused).toMatchObject({ ok: false, errorCode: "broker_managed" });
+		expect(auth.get("minimax-code")).toEqual({ type: "api_key", key: "sk-broker-held-account-0123456789" });
+	});
+
+	test("a key store or import discovery still busy crosses as busy", async () => {
+		const h = await launch();
+		const busy = () => Object.assign(new Error("Authorization is busy"), { code: "busy" });
+		flowOverride = operation => {
+			if (operation === "auth.apiKey.store" || operation === "auth.import.discover") throw busy();
+			return undefined;
+		};
+		const key = "sk-waits-on-the-models-lock-0123";
+		expect(await respondTo(h, "auth.setKey", { provider: "minimax-code", key })).toMatchObject({
+			ok: false,
+			errorCode: "busy",
+		});
+		expect(await respondTo(h, "auth.import.discover")).toMatchObject({ ok: false, errorCode: "busy" });
+		expect(JSON.stringify(h.frames)).not.toContain(key);
+	});
+
+	test("an endpoint move with a stored key needs keepStoredKey, and the SDK's endpoint refusals keep their codes", async () => {
+		delete process.env.LITELLM_BASE_URL;
+		delete process.env.VLLM_BASE_URL;
+		const h = await launch();
+		const auth = h.owner.session.modelRegistry.authStorage;
+		auth.set("litellm", { type: "api_key", key: "sk-litellm-stored-key-0123456789" });
+		const values = { baseUrl: "https://litellm.example.invalid/v1" };
+		// The stored key was bound to the default local address; another origin is refused, nothing written.
+		const refused = await respondTo(h, "provider.endpoint.set", { provider: "litellm", values });
+		expect(refused).toMatchObject({ ok: false, errorCode: "credential_rebind_required" });
+		expect(
+			(await h.call<DesktopProviderEndpoint>("provider.endpoint.get", { provider: "litellm" })).source.baseUrl,
+		).not.toBe("models.yml");
+		const kept = await h.call<DesktopProviderSetupResult>("provider.endpoint.set", {
+			provider: "litellm",
+			values,
+			keepStoredKey: true,
+		});
+		expect(kept).toMatchObject({ provider: "litellm" });
+		expect(await h.call<DesktopProviderEndpoint>("provider.endpoint.get", { provider: "litellm" })).toMatchObject({
+			values,
+			source: { baseUrl: "models.yml" },
+		});
+		expect(auth.get("litellm")).toEqual({ type: "api_key", key: "sk-litellm-stored-key-0123456789" });
+		// A query in a new address is the SDK's own sentence, without a code.
+		const query = await respondTo(h, "provider.endpoint.set", {
+			provider: "litellm",
+			values: { baseUrl: "https://litellm.example.invalid/v1?tenant=a" },
+		});
+		expect(query).toMatchObject({ ok: false, error: "Endpoint URLs can't include a query." });
+		expect(query.ok === false && query.errorCode).toBeFalsy();
+		// A remote vLLM server without any key cannot be saved keyless.
+		expect(
+			await respondTo(h, "provider.endpoint.set", {
+				provider: "vllm",
+				values: { baseUrl: "https://vllm.example.invalid/v1" },
+			}),
+		).toMatchObject({ ok: false, errorCode: "credential_required" });
+		// An address saved with a query outside the app is left for models.yml.
+		const modelsPath = h.owner.session.modelRegistry.getModelsConfigPath();
+		if (!modelsPath) throw new Error("Expected a models.yml path");
+		await Bun.write(modelsPath, "providers:\n  lm-studio:\n    baseUrl: http://127.0.0.1:1234/v1?tenant=a\n");
+		expect(
+			await respondTo(h, "provider.endpoint.set", {
+				provider: "lm-studio",
+				values: { baseUrl: "http://127.0.0.1:1235/v1" },
+			}),
+		).toMatchObject({ ok: false, errorCode: "unsupported_endpoint" });
+		expect(JSON.stringify(h.frames)).not.toContain("sk-litellm-stored-key");
+	});
+
+	test("an add that would move a stored key is refused until the key is removed, then succeeds", async () => {
+		const h = await launch();
+		// The registry must read the new models.yml entry to list the provider; offline keeps it local.
+		const registry = h.owner.session.modelRegistry;
+		const reload = Object.getPrototypeOf(registry).refresh as typeof registry.refresh;
+		const offline = vi
+			.spyOn(registry, "refresh")
+			.mockImplementation((_mode, ...rest) => reload.call(registry, "offline", ...rest));
+		restores.push(() => offline.mockRestore());
+		const first = "sk-private-first-origin-0123456789";
+		const second = "sk-private-second-origin-0123456789";
+		const input = {
+			id: "design-gateway",
+			compatibility: "openai",
+			apiKey: first,
+			models: ["design-model"],
+		};
+		await h.call<DesktopProviderSetupResult>("provider.custom.add", {
+			...input,
+			baseUrl: "https://gateway.example.invalid/v1",
+		});
+		const moved = { ...input, apiKey: second, baseUrl: "https://other-gateway.example.invalid/v1", replace: true };
+		expect(await respondTo(h, "provider.custom.add", moved)).toMatchObject({
+			ok: false,
+			errorCode: "credential_rebind_required",
+		});
+		// The way out the app offers: the provider is listed, so its stored key can be removed there.
+		const providers = await h.call<DesktopAuthProvider[]>("auth.providers");
+		expect(providers.find(provider => provider.id === "design-gateway")).toMatchObject({ stored: true });
+		const accounts = await h.call<DesktopAuthAccount[]>("auth.accounts.list", { provider: "design-gateway" });
+		expect(accounts).toEqual([expect.objectContaining({ kind: "api_key", removable: true })]);
+		await h.call<DesktopAccountRemoveResult>("auth.accounts.remove", {
+			provider: "design-gateway",
+			accountId: accounts[0]!.id,
+		});
+		expect(await h.call<DesktopProviderSetupResult>("provider.custom.add", moved)).toMatchObject({
+			provider: "design-gateway",
+			credential: "stored",
+		});
+		expect(h.owner.session.modelRegistry.authStorage.get("design-gateway")).toEqual({
+			type: "api_key",
+			key: second,
+		});
+		const frames = JSON.stringify(h.frames);
+		expect(frames).not.toContain(first);
+		expect(frames).not.toContain(second);
 	});
 
 	test("saves an Azure resource and says when the environment still overrides it", async () => {
@@ -456,7 +590,10 @@ describe("desktop authorization through the public SDK", () => {
 					]
 				: operation === "auth.import.apply"
 					? {
-							results: [{ id: "candidate-1", provider: "anthropic", outcome: "skipped-existing" }],
+							results: [
+								{ id: "candidate-1", provider: "anthropic", outcome: "skipped-existing" },
+								{ id: "candidate-2", provider: "openai-codex", outcome: "unsupported" },
+							],
 							catalogRefreshed: true,
 						}
 					: undefined;
@@ -470,8 +607,11 @@ describe("desktop authorization through the public SDK", () => {
 				expired: true,
 			},
 		]);
-		const applied = await h.call<DesktopImportResult>("auth.import.apply", { ids: ["candidate-1"] });
-		expect(applied.results).toEqual([{ id: "candidate-1", provider: "anthropic", outcome: "skipped-existing" }]);
+		const applied = await h.call<DesktopImportResult>("auth.import.apply", { ids: ["candidate-1", "candidate-2"] });
+		expect(applied.results).toEqual([
+			{ id: "candidate-1", provider: "anthropic", outcome: "skipped-existing" },
+			{ id: "candidate-2", provider: "openai-codex", outcome: "unsupported" },
+		]);
 		expect((await respondTo(h, "auth.import.apply", { ids: [] })).ok).toBe(false);
 	});
 

@@ -34,9 +34,9 @@ function counted(count: number, one: MessageKey, many: MessageKey, params: Recor
 
 const importOutcomeWords = {
 	imported: "providers.importImported",
-	updated: "providers.importUpdated",
 	"skipped-existing": "providers.importSkipped",
 	invalid: "providers.importInvalid",
+	unsupported: "providers.importUnsupported",
 	failed: "providers.importFailed",
 } as const satisfies Record<NonNullable<ProviderImportState["results"]>[number]["outcome"], MessageKey>;
 

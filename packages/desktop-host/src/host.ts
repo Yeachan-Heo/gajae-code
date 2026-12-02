@@ -4,7 +4,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import type { AgentMessage } from "@gajae-code/agent-core";
 import type { AttemptRunHandle } from "@gajae-code/agent-core/attempt-scope";
-import type { ImageContent, Model } from "@gajae-code/ai/core";
+import { type ImageContent, type Model, resolveOAuthStorageProvider } from "@gajae-code/ai/core";
 import {
 	ACP_BUILTIN_SLASH_COMMANDS,
 	type AuthorizationControlResult,
@@ -139,6 +139,7 @@ import type {
 } from "./protocol";
 import { MAX_FRAME_BYTES, PROTOCOL_VERSION } from "./protocol";
 import {
+	isAccountRemoved,
 	isProviderStatusList,
 	listsProvider,
 	ProviderRequestFailure,
@@ -152,8 +153,7 @@ import {
 	projectImportCandidates,
 	projectPresets,
 	projectSetupSaved,
-	providerKeyFailure,
-	providerSetupFailure,
+	providerRequestFailure,
 } from "./provider-auth";
 import { readDesktopPullRequest, readDesktopSessionInfo } from "./session-info";
 import { projectGoal, projectTodos } from "./session-state";
@@ -1205,16 +1205,23 @@ export class DesktopHost {
 		};
 		try {
 			switch (method) {
-				case "auth.accounts.list":
-					return projectAccounts(
-						await authorization.execute(method, { provider: requiredString(params, "provider", 100) }),
+				case "auth.accounts.list": {
+					const provider = requiredString(params, "provider", 100);
+					const accounts = await authorization.execute(method, { provider });
+					// The SDK's own removal rule: a listed row the local store cannot remove is a broker's.
+					const removable = new Set(
+						this.#auth!.listCredentialRemovalTargets(resolveOAuthStorageProvider(provider)).map(target =>
+							String(target.id),
+						),
 					);
+					return projectAccounts(accounts, accountId => removable.has(accountId));
+				}
 				case "auth.accounts.remove": {
 					const result = await authorization.execute(method, {
 						provider: requiredString(params, "provider", 100),
 						accountId: requiredString(params, "accountId", 256),
 					});
-					if (Array.isArray(result) || !("mode" in result)) throw new Error("Invalid account removal response");
+					if (!isAccountRemoved(result)) throw new Error("Invalid account removal response");
 					return projectAccountRemoved(result, await refreshed());
 				}
 				case "auth.import.discover":
@@ -1243,7 +1250,7 @@ export class DesktopHost {
 				}
 			}
 		} catch (error) {
-			throw providerSetupFailure(error);
+			throw providerRequestFailure(error);
 		}
 	}
 	#publishAuthorization(state: AuthorizationFlowState): DesktopAuthState {
@@ -4336,8 +4343,9 @@ export class DesktopHost {
 			try {
 				stored = await this.#authorization!.execute("auth.apiKey.store", { provider, key });
 			} catch (error) {
-				// A key the provider checked and refused crosses as its code, never as provider text.
-				throw providerKeyFailure(error);
+				// A key the provider checked and refused, or a store that waited too long on the
+				// models.yml lock (`busy`), crosses as its code, never as provider text.
+				throw providerRequestFailure(error);
 			}
 			if (Array.isArray(stored) || !("saved" in stored)) throw new Error("Invalid authorization storage response");
 			this.#rememberCredentials();

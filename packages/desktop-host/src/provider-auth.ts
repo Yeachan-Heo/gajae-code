@@ -1,6 +1,7 @@
 import {
 	type AuthorizationAccount,
 	type AuthorizationAccountRemoved,
+	AuthorizationBrokerManagedError,
 	type AuthorizationFlowState,
 	type AuthorizationImportApplied,
 	type AuthorizationImportCandidate,
@@ -9,6 +10,7 @@ import {
 	type ProviderEndpointState,
 	type ProviderPresetSummary,
 	ProviderSetupError,
+	type ProviderSetupErrorCode,
 	type ProviderSetupSaved,
 } from "@gajae-code/coding-agent/sdk";
 import type {
@@ -36,35 +38,43 @@ export class ProviderRequestFailure extends Error {
 	}
 }
 
-/** The SDK's key-check refusal as a coded failure; any other error passes through unchanged. */
-export function providerKeyFailure(error: unknown): unknown {
-	return error instanceof AuthorizationKeyRejectedError
-		? new ProviderRequestFailure(error.code, error.message)
-		: error;
-}
-
 /**
  * An SDK provider failure as the renderer may see it. Every SDK text here is a fixed literal.
- * A refusal with its own fix keeps a code the renderer words (`busy` included, from the
- * authorization slot); `invalid_input` keeps only its sentence, which names the field to fix; a
- * setup service that is gone or not usable for this registry reads as a plain failure, never as
- * "not in this build".
+ * A refusal with its own fix keeps a code the renderer words, because several SDK sentences name
+ * protocol fields (`keepStoredKey`, `auth.accounts.remove`) rather than what to do in the app.
+ * `invalid_input` keeps only its sentence, which names the value to fix. A setup service that is
+ * not usable for this registry reads as a plain failure, never as "not in this build". The switch
+ * is exhaustive so a new SDK code fails the typecheck instead of falling through as `unknown`.
  */
-export function providerSetupFailure(error: unknown): unknown {
-	if (error instanceof AuthorizationKeyRejectedError) return providerKeyFailure(error);
+export function providerRequestFailure(error: unknown): unknown {
+	if (error instanceof AuthorizationKeyRejectedError) return new ProviderRequestFailure(error.code, error.message);
+	if (error instanceof AuthorizationBrokerManagedError)
+		return new ProviderRequestFailure("broker_managed", error.message);
 	if (error instanceof ProviderSetupError) {
-		switch (error.code) {
+		const code: ProviderSetupErrorCode = error.code;
+		switch (code) {
 			case "already_exists":
 			case "discovery_failed":
 			case "signed_in_accounts":
+			case "credential_required":
+			case "credential_rebind_required":
+			case "unsupported_endpoint":
+			case "resource_gone":
+			case "provider_setup_failed":
 			case "busy":
-				return new ProviderRequestFailure(error.code, error.message);
+				return new ProviderRequestFailure(code, error.message);
 			case "invalid_input":
 				return new Error(error.message);
-			default:
+			case "unavailable":
 				return new ProviderRequestFailure("unknown", error.message);
+			default: {
+				const unhandled: never = code;
+				return new ProviderRequestFailure("unknown", String(unhandled));
+			}
 		}
 	}
+	// The authorization slot (`auth.apiKey.store` waiting on the models.yml lock, account removal,
+	// import beside another change, a discovery still stopping) answers `busy` with a fixed text.
 	if (error instanceof Error && (error as Error & { code?: unknown }).code === "busy")
 		return new ProviderRequestFailure("busy", error.message);
 	return error;
@@ -74,14 +84,24 @@ export function isProviderStatusList(value: unknown): value is AuthorizationProv
 	return Array.isArray(value) && value.every(item => !!item && typeof item === "object" && "canEnroll" in item);
 }
 
-export function projectAccounts(value: unknown): DesktopAuthAccount[] {
+/**
+ * `removable` answers whether `auth.accounts.remove` can delete the account here. The SDK refuses
+ * a row the local store cannot remove (an auth broker's) with `broker_managed`, and that refusal
+ * stays the authority; this flag only keeps the app from offering a Remove it would refuse.
+ */
+export function projectAccounts(value: unknown, removable: (accountId: string) => boolean): DesktopAuthAccount[] {
 	if (!Array.isArray(value)) throw new Error("Invalid account list response");
 	return (value as AuthorizationAccount[]).map(account => ({
 		id: account.id,
 		kind: account.kind,
 		label: account.label,
 		active: account.active,
+		removable: removable(account.id),
 	}));
+}
+
+export function isAccountRemoved(value: unknown): value is AuthorizationAccountRemoved {
+	return !!value && typeof value === "object" && (value as { removed?: unknown }).removed === true;
 }
 
 export function projectAccountRemoved(
@@ -91,7 +111,7 @@ export function projectAccountRemoved(
 	return {
 		provider: value.provider,
 		accountId: value.accountId,
-		outcome: value.mode === "deleted" ? "removed" : value.mode,
+		removed: true,
 		catalogRefreshed: value.catalogRefreshed && catalogRefreshed,
 	};
 }
