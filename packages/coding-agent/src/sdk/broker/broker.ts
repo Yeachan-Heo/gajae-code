@@ -3222,33 +3222,34 @@ export class Broker {
 					!registration.ok &&
 					registration.reason !== "mismatch" &&
 					ownerAlive() &&
-					(await hasSessionLifecycleReadiness(prep.stateRoot, prep.childId, marker)) &&
-					(observedStartupFailure = await readSessionLifecycleFailure(prep.stateRoot, prep.childId, marker)) ===
-						undefined
+					(await hasSessionLifecycleReadiness(prep.stateRoot, prep.childId, marker))
 				) {
-					firstMiss = registration.reason ?? "inconclusive";
-					registration = await this.#spawnPromptLayer.awaitRegistration({
-						...registrationRequest,
-						deadlineAt: Date.now() + SPAWN_LATE_REGISTRATION_RECHECK_MS,
-						// An owner that provably exited or a readable failure receipt already
-						// decides the refusal; do not hold the spawn (or keep polling a
-						// contended index) for the bound. Only the tri-state observer decides
-						// exit: an owner it cannot query (a Windows PID that fails to open is
-						// one) is uncertain, not death, and a receipt still being promoted is
-						// not yet readable (ending on it would misreport the failure as a
-						// timeout); both keep waiting.
-						recheck: {
-							decided: async () => {
-								if (spawnOwnerProvablyExited(pid, incarnation)) return true;
-								observedStartupFailure ??= await readSessionLifecycleFailure(
-									prep.stateRoot,
-									prep.childId,
-									marker,
-								);
-								return observedStartupFailure !== undefined;
+					observedStartupFailure = await readSessionLifecycleFailure(prep.stateRoot, prep.childId, marker);
+					if (observedStartupFailure === undefined) {
+						firstMiss = registration.reason ?? "inconclusive";
+						registration = await this.#spawnPromptLayer.awaitRegistration({
+							...registrationRequest,
+							deadlineAt: Date.now() + SPAWN_LATE_REGISTRATION_RECHECK_MS,
+							// An owner that provably exited or a readable failure receipt already
+							// decides the refusal; do not hold the spawn (or keep polling a
+							// contended index) for the bound. Only the tri-state observer decides
+							// exit: an owner it cannot query (a Windows PID that fails to open is
+							// one) is uncertain, not death, and a receipt still being promoted is
+							// not yet readable (ending on it would misreport the failure as a
+							// timeout); both keep waiting.
+							recheck: {
+								decided: async () => {
+									if (spawnOwnerProvablyExited(pid, incarnation)) return true;
+									observedStartupFailure ??= await readSessionLifecycleFailure(
+										prep.stateRoot,
+										prep.childId,
+										marker,
+									);
+									return observedStartupFailure !== undefined;
+								},
 							},
-						},
-					});
+						});
+					}
 				}
 				const registrationMatches =
 					registration.ok &&
