@@ -16860,6 +16860,11 @@ export class AgentSession {
 		return this.#credentialSessionId ?? this.sessionId;
 	}
 
+	/** Identity of the active credential store (`local:<db>` or `broker:<url>`) that numeric `id:` pins are bound to. */
+	get credentialStoreIdentity(): string | undefined {
+		return this.#credentialStoreIdentity;
+	}
+
 	/** Pin one OAuth credential for this session scope and persist the minimal intent. */
 	async setCredentialPin(provider: string, selector: AuthCredentialSelector): Promise<void> {
 		const scopeId = this.credentialSessionId;
