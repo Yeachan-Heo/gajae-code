@@ -244,7 +244,7 @@ const ALIBABA_IMAGE_GENERATION_URL = `${ALIBABA_TOKEN_PLAN_HOST}/api/v1/services
 const IMAGE_SYSTEM_INSTRUCTION =
 	"You are an AI image generator. Generate images based on user descriptions. Focus on creating high-quality, visually appealing images that match the user's request.";
 
-type ImageProvider = "alibaba" | "antigravity" | "gemini" | "openai" | "openai-codex" | "openrouter";
+type ImageProvider = "alibaba" | "gemini" | "openai" | "openai-codex" | "openrouter";
 interface ImageApiKey {
 	provider: ImageProvider;
 	apiKey: string;
@@ -916,52 +916,7 @@ export function resolveImageRoleModel(
 	return resolved.model;
 }
 
-interface ParsedAntigravityCredentials {
-	accessToken: string;
-	projectId?: string;
-}
 
-function parseAntigravityCredentials(raw: string): ParsedAntigravityCredentials | null {
-	try {
-		const parsed = JSON.parse(raw) as { token?: string; accessToken?: string; projectId?: string };
-		const token = parsed.token ?? parsed.accessToken;
-		if (typeof token === "string" && token.trim().length > 0) {
-			return { accessToken: token.trim(), projectId: parsed.projectId };
-		}
-		// Parsed as JSON but no usable token field.
-		return null;
-	} catch {
-		// Not JSON: treat the value as a raw bearer token.
-	}
-	const rawToken = raw.trim();
-	return rawToken.length > 0 ? { accessToken: rawToken } : null;
-}
-
-async function findAntigravityCredentials(
-	modelRegistry: ModelRegistry,
-	sessionId?: string,
-): Promise<ImageApiKey | null> {
-	const oauthAccess = await modelRegistry.authStorage.getOAuthAccess("google-antigravity", sessionId);
-	if (oauthAccess?.accessToken) {
-		return {
-			provider: "antigravity",
-			apiKey: oauthAccess.accessToken,
-			projectId: oauthAccess.projectId,
-		};
-	}
-
-	const apiKey = await modelRegistry.getApiKeyForProvider("google-antigravity", sessionId);
-	if (!apiKey) return null;
-
-	const parsed = parseAntigravityCredentials(apiKey);
-	if (!parsed) return null;
-
-	return {
-		provider: "antigravity",
-		apiKey: parsed.accessToken,
-		projectId: parsed.projectId,
-	};
-}
 
 async function findAlibabaImageCredentials(
 	modelRegistry: ModelRegistry | undefined,
@@ -1037,13 +992,7 @@ async function resolveCredentialsForImageModel(
 		};
 	}
 
-	if (
-		(provider === "antigravity" || provider === "google-antigravity") &&
-		model.api === "google-gemini-cli" &&
-		model.output?.includes("image")
-	) {
-		return await findAntigravityCredentials(modelRegistry, sessionId);
-	}
+
 	if ((provider === "alibaba" || provider === "alibaba-token-plan") && model.output?.includes("image")) {
 		return await findAlibabaImageCredentials(modelRegistry, sessionId);
 	}
@@ -1937,12 +1886,7 @@ export const imageGenTool: CustomTool<typeof imageGenSchema, ImageGenToolDetails
 				};
 			}
 
-			if (provider === "antigravity") {
-				if (!apiKey.projectId) {
-					throw new Error(
-						"Antigravity image generation requires a projectId, but the stored google-antigravity credential only contains an access token. Run the google-antigravity login flow again so the projectId is stored, then retry.",
-					);
-				}
+
 
 				const prompt = assemblePrompt(params);
 				const requestBody = buildAntigravityRequest(

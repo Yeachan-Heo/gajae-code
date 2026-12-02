@@ -222,7 +222,6 @@ const CALLBACK_SERVER_PROVIDERS = new Set<string>([
 	"openai-codex",
 	"gitlab-duo",
 	"google-gemini-cli",
-	"google-antigravity",
 	"xai",
 	"grok-build",
 ]);
