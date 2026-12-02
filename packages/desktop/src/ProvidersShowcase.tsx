@@ -502,6 +502,12 @@ function fixtureStates(): FixtureState[] {
 			selected: "design-local-server",
 			endpoint: { provider: "design-local-server", status: "saved", catalogRefreshed: true },
 		},
+		{
+			label: "providers.showcaseStateEndpointShadowed",
+			group: "flow",
+			selected: "design-cloud-gateway",
+			endpoint: { provider: "design-cloud-gateway", status: "saved", catalogRefreshed: true, shadowedBy: "env" },
+		},
 		{ label: "providers.showcaseStateImportStart", group: "setup", tool: "import" },
 		{
 			label: "providers.showcaseStateImportFound",

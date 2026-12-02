@@ -69,6 +69,8 @@ export interface ProviderEndpointState {
 	status: "loading" | "ready" | "error" | "saving" | "saved";
 	endpoint?: DesktopProviderEndpoint;
 	catalogRefreshed?: boolean;
+	/** The last save is still overridden by the environment. */
+	shadowedBy?: "env";
 	error?: string;
 	/** The Host cannot read or save endpoints yet: the form stays visible but cannot be sent. */
 	unavailable?: boolean;

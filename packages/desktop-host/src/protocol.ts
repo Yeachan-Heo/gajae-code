@@ -481,6 +481,10 @@ export type DesktopAuthErrorCode =
 	| "already_exists"
 	/** Another change to providers is still being saved. */
 	| "busy"
+	/** The provider could not check a key right now (rate limit, server error, an unexpected reply). */
+	| "provider_unavailable"
+	/** A key would replace signed-in accounts here; they must be removed first. */
+	| "signed_in_accounts"
 	| "unknown";
 /** One stored credential of a provider. `label` is an email, an organization or `…last4`, never a secret. */
 export interface DesktopAuthAccount {
@@ -495,9 +499,10 @@ export interface DesktopAccountRemoveResult {
 	accountId: string;
 	/**
 	 * `removed`: deleted from the shared store. `disabled`: a remote store kept the row but no
-	 * longer uses it. Both read as removed from use.
+	 * longer uses it. Both read as removed from use. `already-disabled`: the remote row was already
+	 * out of use and nothing changed.
 	 */
-	outcome: "removed" | "disabled";
+	outcome: "removed" | "disabled" | "already-disabled";
 	catalogRefreshed: boolean;
 }
 /** A sign-in another tool on this computer already holds, found only on an explicit request. */
@@ -567,6 +572,10 @@ export interface DesktopCustomProviderInput {
 export interface DesktopProviderSetupResult {
 	provider: string;
 	catalogRefreshed: boolean;
+	/** Adds only: where the provider's key resolves now. */
+	credential?: "stored" | "environment";
+	/** An endpoint save the environment still overrides (Azure's AZURE_OPENAI_* variables). */
+	shadowedBy?: "env";
 }
 /** A provider's current endpoint values and where each one comes from. */
 export interface DesktopProviderEndpoint {
@@ -575,6 +584,8 @@ export interface DesktopProviderEndpoint {
 	fields?: DesktopProviderEndpointField[];
 	values: Record<string, string>;
 	source: Record<string, "models.yml" | "env" | "default">;
+	/** A local server set up to send no key (a stored key is not used until the address is saved again). */
+	keyless?: boolean;
 }
 export interface DesktopAuthState {
 	id: string;

@@ -90,6 +90,13 @@ export const providers = {
 	"providers.errorAlreadyExists":
 		"A provider with this short name is already set up. Choose Replace it to overwrite it.",
 	"providers.errorBusy": "Another provider change is still being saved. Try again in a moment.",
+	"providers.errorProviderUnavailable": "The provider couldn't check the key right now. Try again in a little while.",
+	"providers.errorSignedInAccounts":
+		"This provider has signed-in accounts. Remove them under Accounts before saving a key here.",
+	"providers.accountAlreadyDisabled": "{label} was already out of use.",
+	"providers.endpointShadowed":
+		"Saved, but your environment still sets this ({vars}), so the saved value isn't used yet. Remove it from your shell or settings to use it.",
+	"providers.endpointKeylessWithKey": "Save the address again to start using your stored key.",
 	"providers.accountsHeading": "Accounts",
 	"providers.accountsLoading": "Loading accounts…",
 	"providers.accountsRetry": "Try again",
@@ -293,6 +300,7 @@ export const providers = {
 	"providers.showcaseStateFailedCode": "Failed · network",
 	"providers.showcaseStateKeyRejected": "Key rejected",
 	"providers.showcaseStateEndpointSaved": "Address saved",
+	"providers.showcaseStateEndpointShadowed": "Saved · environment overrides",
 	"providers.showcaseStateImportStart": "Import · start",
 	"providers.showcaseStateImportFound": "Import · found",
 	"providers.showcaseStateImportNone": "Import · none found",

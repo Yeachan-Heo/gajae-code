@@ -1024,6 +1024,8 @@ summary { cursor: pointer; padding: 8px 0; overflow-wrap: anywhere; }
 .provider-reveal { flex: none; min-height: 34px; padding: 0 0.5rem; color: var(--muted); }
 .provider-reveal > svg { width: 1rem; height: 1rem; }
 .provider-secondary { overflow-wrap: anywhere; }
+/* A saved value something else still overrides: amber-tinted, in the body ink for contrast. */
+.provider-field-note { padding: 0.5rem 0.625rem; border: 1px solid color-mix(in srgb, var(--status-waiting) 45%, var(--border-soft)); border-radius: var(--radius-sm); background: color-mix(in srgb, var(--status-waiting) 8%, var(--card)); font-size: 0.8125rem; overflow-wrap: anywhere; }
 .provider-field { display: grid; gap: 0.25rem; min-width: 0; margin: 0; padding: 0; border: 0; }
 .provider-field > label, .provider-field > legend { margin: 0; padding: 0; font-size: 0.8125rem; }
 .provider-segmented { display: flex; flex-wrap: wrap; gap: 0.25rem 1rem; }

@@ -373,8 +373,14 @@ function useProviderAuthorization(connected: boolean, models: readonly DesktopMo
 			return {
 				provider,
 				status: "saved",
-				endpoint: previous.endpoint && { ...previous.endpoint, values: { ...previous.endpoint.values, ...values } },
+				// A save recomputes whether a local server sends a stored key, so the old reading is dropped.
+				endpoint: previous.endpoint && {
+					...previous.endpoint,
+					values: { ...previous.endpoint.values, ...values },
+					keyless: undefined,
+				},
 				catalogRefreshed: outcome.value.catalogRefreshed,
+				...(outcome.value.shadowedBy ? { shadowedBy: outcome.value.shadowedBy } : {}),
 			};
 		});
 		if (outcome && "value" in outcome) setProvidersRevision(value => value + 1);

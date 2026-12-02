@@ -25,6 +25,8 @@ const errorWords: Record<DesktopAuthErrorCode, MessageKey> = {
 	discovery_failed: "providers.errorDiscoveryFailed",
 	already_exists: "providers.errorAlreadyExists",
 	busy: "providers.errorBusy",
+	provider_unavailable: "providers.errorProviderUnavailable",
+	signed_in_accounts: "providers.errorSignedInAccounts",
 	unknown: "providers.errorUnknown",
 };
 
@@ -248,7 +250,9 @@ export function AccountsSection({
 				<p className="provider-hint" role="status">
 					{state.removed.outcome === "disabled"
 						? t("providers.accountDisabled", { label: state.removed.label })
-						: t("providers.accountRemoved", { label: state.removed.label })}
+						: state.removed.outcome === "already-disabled"
+							? t("providers.accountAlreadyDisabled", { label: state.removed.label })
+							: t("providers.accountRemoved", { label: state.removed.label })}
 				</p>
 			)}
 			{state.accounts.length > 0 && (
@@ -434,8 +438,18 @@ export function EndpointMethod({
 								? counted(row.models, "providers.endpointSavedModelsOne", "providers.endpointSavedModels")
 								: t("providers.endpointSaved")}
 					</p>
+					{state.shadowedBy === "env" && (
+						<p className="provider-field-note" role="status">
+							{t("providers.endpointShadowed", {
+								vars: fields.flatMap(field => (field.envVar ? [field.envVar] : [])).join(", "),
+							})}
+						</p>
+					)}
 					{actions}
 				</>
+			)}
+			{state?.endpoint?.keyless && row.credentialKinds.includes("api_key") && state.status !== "saving" && (
+				<p className="provider-hint">{t("providers.endpointKeylessWithKey")}</p>
 			)}
 			{row.methods.endpoint?.hint && <p className="provider-hint provider-secondary">{row.methods.endpoint.hint}</p>}
 			<p className="provider-hint provider-secondary">{t("providers.endpointFileHint")}</p>
