@@ -557,7 +557,8 @@ suite("Providers panel interactions", () => {
 			expect(await page.$eval(".provider-summary", node => node.textContent)).toContain("disconnected");
 			await select(page, "alpha");
 			await page.waitForSelector(".provider-detail");
-			expect(await disabled()).toMatchObject({ Reconnect: true, "Save key": true, Disconnect: true });
+			// A provider with a signed-in account offers another sign-in as Add account.
+			expect(await disabled()).toMatchObject({ "Add account": true, "Save key": true });
 			expect(await page.$eval(".provider-key input", node => (node as HTMLInputElement).disabled)).toBe(true);
 		} finally {
 			await closeComponentFixture(context, page);

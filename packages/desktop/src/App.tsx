@@ -813,6 +813,8 @@ export default function App() {
 	const connected = snapshot !== null && !fatal && recoveryReady;
 	/** The Providers dialog is its own native modal, so it stacks above Settings when opened there. */
 	const [providersOpen, setProvidersOpen] = useState(false);
+	/** Bumped by the Providers dialog's Choose a model; the open conversation's picker opens on it. */
+	const [modelPickerRequest, setModelPickerRequest] = useState(0);
 	/** Connected with no available model (and none in the open conversation's catalog): guide to providers. */
 	const providerOnboarding = useProviderOnboarding({
 		connected,
@@ -2232,6 +2234,7 @@ export default function App() {
 					roles={catalog?.roles}
 					profiles={catalog?.profiles}
 					onConfigureProviders={() => setProvidersOpen(true)}
+					openRequest={modelPickerRequest}
 					selectedId={deferred?.modelId ?? owner.model}
 					disabled={!connected || changing}
 					onRefresh={() => {
@@ -3380,6 +3383,16 @@ export default function App() {
 					connected={connected}
 					models={snapshot?.models ?? []}
 					onClose={() => setProvidersOpen(false)}
+					// The picker lives in the open conversation's composer; with none open there is no
+					// model to choose, so the action is not offered.
+					onChooseModel={
+						session && !session.connection
+							? () => {
+									setProvidersOpen(false);
+									setModelPickerRequest(value => value + 1);
+								}
+							: undefined
+					}
 				/>
 			)}
 			{dialog && dialog !== "btw" && dialog !== "tools" && dialogOwner === selected && (

@@ -1,7 +1,15 @@
 import type {
+	DesktopAccountRemoveResult,
+	DesktopAuthAccount,
 	DesktopAuthProvider,
 	DesktopAuthState,
+	DesktopImportCandidate,
+	DesktopImportResult,
 	DesktopModel,
+	DesktopProviderEndpoint,
+	DesktopProviderPreset,
+	DesktopProviderAuthMethods,
+	DesktopProviderCategory,
 	DesktopSession,
 } from "@gajae-code/desktop-host/protocol";
 
@@ -14,8 +22,12 @@ export type ProviderStatus = "connecting" | "failed" | "ready" | "configured" | 
 
 export interface ProviderRow {
 	id: string;
-	/** OAuth catalog name, or the id verbatim. */
+	/** The catalog's display name, or the id verbatim. */
 	name: string;
+	/** Absent when the Host does not group providers; such rows are listed under All providers. */
+	category?: DesktopProviderCategory;
+	/** How the provider is set up: the Host's methods, or derived from `canSignIn`/`canStoreKey`. */
+	methods: DesktopProviderAuthMethods;
 	status: ProviderStatus;
 	/** This provider's models in the snapshot's available list. */
 	models: number;
@@ -32,6 +44,76 @@ export interface ProviderRow {
 export interface ProviderGroups {
 	connected: ProviderRow[];
 	available: ProviderRow[];
+}
+
+/** A list-level step that is not one provider: importing sign-ins, or adding a provider. */
+export type ProviderTool = "import" | "custom";
+
+/** The open provider's stored accounts as the dialog last read them. Errors arrive worded. */
+export interface ProviderAccountsState {
+	provider: string;
+	status: "loading" | "ready" | "error";
+	accounts: DesktopAuthAccount[];
+	/** The account whose removal is in flight. */
+	removing?: string;
+	/** The last removal this dialog made. */
+	removed?: { label: string; outcome: DesktopAccountRemoveResult["outcome"] };
+	error?: string;
+}
+
+/** The open provider's endpoint values: read when the detail opens, then saved from its form. */
+export interface ProviderEndpointState {
+	provider: string;
+	status: "loading" | "ready" | "error" | "saving" | "saved";
+	endpoint?: DesktopProviderEndpoint;
+	catalogRefreshed?: boolean;
+	error?: string;
+}
+
+/** Import from other tools. Discovery runs only when the user asks for it. */
+export interface ProviderImportState {
+	status: "idle" | "discovering" | "found" | "applying" | "applied" | "error";
+	candidates: DesktopImportCandidate[];
+	results?: DesktopImportResult["results"];
+	error?: string;
+}
+
+export interface ProviderPresetsState {
+	status: "loading" | "ready" | "error";
+	presets: DesktopProviderPreset[];
+	error?: string;
+}
+
+/** The last preset or custom provider this dialog added. */
+export interface ProviderCustomState {
+	status: "saving" | "saved" | "error";
+	/** The preset id, or `custom` for the own-server form. */
+	source: string;
+	provider?: string;
+	name: string;
+	catalogRefreshed?: boolean;
+	error?: string;
+}
+
+/** A provider's short id from its display name: lowercase letters, digits and single hyphens. */
+export function customProviderId(name: string): string {
+	return name
+		.normalize("NFKD")
+		.toLowerCase()
+		.replace(/[^a-z0-9]+/gu, "-")
+		.replace(/^-+|-+$/gu, "")
+		.slice(0, 64)
+		.replace(/-+$/u, "");
+}
+
+/** An http(s) address without credentials, as an endpoint field or custom provider takes it. */
+export function validEndpointUrl(value: string): boolean {
+	try {
+		const url = new URL(value.trim());
+		return (url.protocol === "https:" || url.protocol === "http:") && !url.username && !url.password;
+	} catch {
+		return false;
+	}
 }
 
 /** The flow still runs: it is authorizing or waiting on an answer. */
@@ -79,17 +161,20 @@ export function projectProviders(
 							? "configured"
 							: "external"
 						: "none";
+		const methods = providerMethods(provider);
 		const row: ProviderRow = {
 			id: provider.id,
 			name: provider.name,
+			...(provider.category ? { category: provider.category } : {}),
+			methods,
 			status,
 			models: count,
 			connected: provider.configured || count > 0,
 			configured: provider.configured,
 			stored: provider.stored,
 			credentialKinds: provider.credentialKinds,
-			canSignIn: provider.canSignIn,
-			canStoreKey: provider.canStoreKey,
+			canSignIn: !!methods.signIn,
+			canStoreKey: !!methods.apiKey,
 		};
 		(row.connected ? groups.connected : groups.available).push(row);
 	}
@@ -98,13 +183,108 @@ export function projectProviders(
 	return groups;
 }
 
-/** Case-insensitive match on the display name or the id; a blank query keeps every row. */
+/**
+ * The provider's methods. A Host that describes them is taken at its word; an older one is read
+ * from what it admits: sign-in as a browser sign-in, a key as a key paste that, beside a sign-in,
+ * replaces it.
+ */
+export function providerMethods(provider: DesktopAuthProvider): DesktopProviderAuthMethods {
+	if (provider.methods) return provider.methods;
+	return {
+		...(provider.canSignIn ? { signIn: { kind: "browser" as const } } : {}),
+		...(provider.canStoreKey
+			? { apiKey: { required: true, validates: false, envVars: [], replacesSignIn: provider.canSignIn } }
+			: {}),
+	};
+}
+
+/** The order of the list's category groups; rows without a category follow them. */
+export const PROVIDER_CATEGORIES: readonly DesktopProviderCategory[] = [
+	"subscription",
+	"api-key",
+	"cloud",
+	"gateway",
+	"local",
+	"search-tool",
+];
+
+/** Rows grouped by category in list order, then the uncategorized rows (`category: undefined`). */
+export function groupByCategory(
+	rows: readonly ProviderRow[],
+): { category: DesktopProviderCategory | undefined; rows: ProviderRow[] }[] {
+	const groups = [...PROVIDER_CATEGORIES, undefined].map(category => ({
+		category,
+		rows: rows.filter(row =>
+			category ? row.category === category : !row.category || !PROVIDER_CATEGORIES.includes(row.category),
+		),
+	}));
+	return groups.filter(group => group.rows.length > 0);
+}
+
+/** Whole words of a name or id: split on spaces and punctuation, never inside a CJK run. */
+function words(text: string): string[] {
+	return text.split(/[\s\p{P}\p{S}]+/u).filter(Boolean);
+}
+
+/**
+ * How well one search term fits a row; 0 is no match. A word that starts with the term beats a
+ * term found inside a word, and both beat a loose match: the term's letters in order inside one
+ * word that starts with the same letter (`bedrok`, `oai`), so a typo or abbreviation still finds
+ * the provider without every short query matching everything.
+ */
+function termScore(term: string, haystacks: readonly string[]): number {
+	let best = 0;
+	for (const haystack of haystacks) {
+		if (!haystack.includes(term)) continue;
+		best = Math.max(best, words(haystack).some(word => word.startsWith(term)) ? 3 : 2);
+	}
+	if (best > 0 || term.length < 2 || words(term).length !== 1 || words(term)[0] !== term) return best;
+	for (const haystack of haystacks)
+		for (const word of words(haystack)) {
+			if (word[0] !== term[0] || word.length < term.length) continue;
+			let index = 0;
+			for (const char of word) if (char === term[index]) index++;
+			if (index === term.length) return 1;
+		}
+	return 0;
+}
+
+/**
+ * How well a query fits a row: every whitespace-separated term must match the display name, the
+ * id or the category id, case-insensitively. 0 means the row is filtered out.
+ */
+export function providerMatchScore(row: ProviderRow, query: string): number {
+	const terms = query.trim().toLocaleLowerCase().split(/\s+/u).filter(Boolean);
+	if (!terms.length) return 1;
+	const haystacks = [row.name.toLocaleLowerCase(), row.id.toLocaleLowerCase(), row.category ?? ""];
+	let total = 0;
+	for (const term of terms) {
+		const score = termScore(term, haystacks);
+		if (!score) return 0;
+		total += score;
+	}
+	return total;
+}
+
+/** Rows matching the query; a blank query keeps every row. */
 export function filterProviders(groups: ProviderGroups, query: string): ProviderGroups {
-	const needle = query.trim().toLocaleLowerCase();
-	if (!needle) return groups;
-	const matches = (row: ProviderRow) =>
-		row.name.toLocaleLowerCase().includes(needle) || row.id.toLocaleLowerCase().includes(needle);
+	if (!query.trim()) return groups;
+	const matches = (row: ProviderRow) => providerMatchScore(row, query) > 0;
 	return { connected: groups.connected.filter(matches), available: groups.available.filter(matches) };
+}
+
+/** Every matching row, best match first; connected rows win a tie, then the display name. */
+export function searchProviders(groups: ProviderGroups, query: string): ProviderRow[] {
+	return [...groups.connected, ...groups.available]
+		.map(row => ({ row, score: providerMatchScore(row, query) }))
+		.filter(item => item.score > 0)
+		.sort(
+			(left, right) =>
+				right.score - left.score ||
+				Number(right.row.connected) - Number(left.row.connected) ||
+				byName(left.row, right.row),
+		)
+		.map(item => item.row);
 }
 
 export type ApiKeyDraft = { ok: true; key: string } | { ok: false; reason: "empty" | "command" };

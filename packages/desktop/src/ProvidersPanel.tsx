@@ -1,28 +1,43 @@
-import type { DesktopAuthState, DesktopModel } from "@gajae-code/desktop-host/protocol";
-import { ChevronLeft, CircleCheck, LoaderCircle, Search, TriangleAlert } from "lucide-react";
+import type {
+	DesktopAuthAccount,
+	DesktopAuthState,
+	DesktopCustomProviderInput,
+	DesktopModel,
+	DesktopProviderCategory,
+} from "@gajae-code/desktop-host/protocol";
+import { ChevronDown, ChevronLeft, CircleCheck, LoaderCircle, Search, TriangleAlert } from "lucide-react";
 import { type KeyboardEvent, type ReactNode, type RefObject, useEffect, useId, useRef, useState } from "react";
 import { Button, ErrorBanner } from "./components";
 import { type MessageKey, t } from "./i18n";
 import {
-	filterProviders,
+	AccountsSection,
+	EndpointMethod,
+	ExternalMethod,
+	KeylessStatus,
+	KeyMethod,
+	type ProviderKeyState,
+	providerErrorText,
+} from "./ProviderMethods";
+import { CustomStep, ImportStep } from "./ProviderSetupSteps";
+import {
 	flowOutcome,
+	groupByCategory,
 	isActiveFlow,
 	modelCounts,
+	type ProviderAccountsState,
+	type ProviderCustomState,
+	type ProviderEndpointState,
 	type ProviderGroups,
+	type ProviderImportState,
+	type ProviderPresetsState,
 	type ProviderRow,
 	type ProviderStatus,
+	type ProviderTool,
 	safeAuthorizationUrl,
+	searchProviders,
 } from "./provider-status";
 
-/**
- * The dialog's own key submission for one provider. `invalid` is a draft refused before any
- * request (see `normalizeApiKeyDraft`). The key itself is never kept.
- */
-export type ProviderKeyState =
-	| { provider: string; status: "invalid"; reason: "empty" | "command" }
-	| { provider: string; status: "saving" }
-	| { provider: string; status: "saved"; catalogRefreshed: boolean }
-	| { provider: string; status: "error"; error: string };
+export type { ProviderKeyState } from "./ProviderMethods";
 
 export interface ProvidersPanelProps {
 	groups: ProviderGroups;
@@ -57,6 +72,27 @@ export interface ProvidersPanelProps {
 	onSaveKey(provider: string, draft: string): void;
 	onOpenUrl(url: string): void;
 	onDone(): void;
+	/** A list-level step (import or add a provider) open instead of the list; wins over `selected`. */
+	tool?: ProviderTool | null;
+	onTool?(tool: ProviderTool | null): void;
+	/** The open provider's accounts; absent until the owner reads them. */
+	accounts?: ProviderAccountsState | null;
+	onRetryAccounts?(provider: string): void;
+	onRemoveAccount?(provider: string, account: DesktopAuthAccount): void;
+	/** The open provider's endpoint values; absent until the owner reads them. */
+	endpoint?: ProviderEndpointState | null;
+	onRetryEndpoint?(provider: string): void;
+	onSaveEndpoint?(provider: string, values: Record<string, string>): void;
+	importState?: ProviderImportState | null;
+	onDiscoverImports?(): void;
+	onApplyImports?(ids: string[]): void;
+	presets?: ProviderPresetsState | null;
+	onRetryPresets?(): void;
+	customState?: ProviderCustomState | null;
+	onAddPreset?(presetId: string, apiKey: string | undefined): void;
+	onAddCustom?(input: DesktopCustomProviderInput): void;
+	/** Opens the model picker; absent when there is no conversation to choose a model for. */
+	onChooseModel?(): void;
 }
 
 function counted(count: number, one: MessageKey, many: MessageKey): string {
@@ -69,6 +105,15 @@ const statusWords: Record<Exclude<ProviderStatus, "ready">, MessageKey> = {
 	configured: "providers.statusConfigured",
 	external: "providers.statusExternal",
 	none: "providers.statusNone",
+};
+
+const categoryWords: Record<DesktopProviderCategory, MessageKey> = {
+	subscription: "providers.categorySubscription",
+	"api-key": "providers.categoryApiKey",
+	cloud: "providers.categoryCloud",
+	gateway: "providers.categoryGateway",
+	local: "providers.categoryLocal",
+	"search-tool": "providers.categorySearchTool",
 };
 
 export function providerStatusLabel(row: ProviderRow): string {
@@ -85,12 +130,28 @@ function StatusPill({ row }: { row: ProviderRow }) {
 	);
 }
 
+/** At most two tags naming how the provider is set up, the most common way first. */
+function methodTags(row: ProviderRow): MessageKey[] {
+	const { methods } = row;
+	const tags: MessageKey[] = [];
+	if (methods.signIn) tags.push("providers.methodSignIn");
+	if (methods.apiKey) tags.push("providers.methodKey");
+	if (methods.keyless) tags.push("providers.methodLocal");
+	else if (methods.endpoint && !methods.signIn && !methods.apiKey) tags.push("providers.methodAddress");
+	if (methods.external) tags.push("providers.methodOutside");
+	return tags.slice(0, 2);
+}
+
 function MethodTags({ row }: { row: ProviderRow }) {
-	if (!row.canSignIn && !row.canStoreKey) return null;
+	const tags = methodTags(row);
+	if (tags.length === 0) return null;
 	return (
 		<span className="model-role-tags provider-methods">
-			{row.canSignIn && <span className="model-role-tag">{t("providers.methodSignIn")}</span>}
-			{row.canStoreKey && <span className="model-role-tag">{t("providers.methodKey")}</span>}
+			{tags.map(tag => (
+				<span key={tag} className="model-role-tag">
+					{t(tag)}
+				</span>
+			))}
 		</span>
 	);
 }
@@ -112,9 +173,14 @@ function navigateRows(event: KeyboardEvent<HTMLDivElement>) {
 	rows[next]?.scrollIntoView({ block: "nearest" });
 }
 
-function ProviderList(props: ProvidersPanelProps & { listRef: RefObject<HTMLDivElement | null> }) {
+function ProviderList(
+	props: ProvidersPanelProps & {
+		listRef: RefObject<HTMLDivElement | null>;
+		footerRef: RefObject<HTMLDivElement | null>;
+	},
+) {
 	const { groups, query } = props;
-	const filtered = filterProviders(groups, query);
+	const results = query.trim() ? searchProviders(groups, query) : null;
 	const connectedCount = groups.connected.length;
 	const total = groups.connected.length + groups.available.length;
 	const summary = !props.loaded
@@ -129,10 +195,10 @@ function ProviderList(props: ProvidersPanelProps & { listRef: RefObject<HTMLDivE
 				? `${t("providers.summaryConnected", { count: connectedCount })} · ${counted(props.totalModels, "providers.summaryModelsOne", "providers.summaryModels")}`
 				: t("providers.summaryNone");
 	const rowsDisabled = !props.loaded || props.disconnected;
-	const group = (label: MessageKey, rows: ProviderRow[]) =>
+	const group = (key: string, label: string, rows: ProviderRow[]) =>
 		rows.length > 0 && (
-			<section className="provider-group" aria-label={t(label)}>
-				<h3 className="provider-group-heading">{t(label)}</h3>
+			<section key={key} className="provider-group" aria-label={label}>
+				<h3 className="provider-group-heading">{label}</h3>
 				<ul className="provider-rows">
 					{rows.map(row => (
 						<li key={row.id}>
@@ -201,23 +267,61 @@ function ProviderList(props: ProvidersPanelProps & { listRef: RefObject<HTMLDivE
 				>
 					{total === 0 ? (
 						<p className="provider-empty">{t("providers.noProviders")}</p>
-					) : filtered.connected.length + filtered.available.length === 0 ? (
-						<p className="provider-empty">{t("providers.noMatches")}</p>
+					) : results ? (
+						results.length === 0 ? (
+							<p className="provider-empty">{t("providers.noMatches")}</p>
+						) : (
+							group("results", t("providers.groupResults"), results)
+						)
 					) : (
 						<>
-							{group("providers.groupConnected", filtered.connected)}
-							{group("providers.groupAll", filtered.available)}
+							{group("connected", t("providers.groupConnected"), groups.connected)}
+							{groupByCategory(groups.available).map(item =>
+								group(
+									item.category ?? "all",
+									item.category ? t(categoryWords[item.category]) : t("providers.groupAll"),
+									item.rows,
+								),
+							)}
 						</>
 					)}
 				</div>
 			)}
-			<p className="provider-footer">{t("providers.customEndpointsUnavailable")}</p>
+			<div className="provider-footer" ref={props.footerRef}>
+				<Button
+					className="provider-link"
+					data-tool="import"
+					disabled={rowsDisabled}
+					onClick={() => props.onTool?.("import")}
+				>
+					{t("providers.importAction")}
+				</Button>
+				<Button
+					className="provider-link"
+					data-tool="custom"
+					disabled={rowsDisabled}
+					onClick={() => props.onTool?.("custom")}
+				>
+					{t("providers.customAction")}
+				</Button>
+			</div>
 		</>
 	);
 }
 
 function FlowActions({ children }: { children: ReactNode }) {
 	return <div className="provider-actions">{children}</div>;
+}
+
+/** The input type for a prompt's answer; an answer of unknown kind is treated as a secret. */
+function promptInputType(kind: NonNullable<DesktopAuthState["prompt"]>["kind"]): string {
+	return kind === "code" || kind === "text"
+		? "text"
+		: kind === "email"
+			? "email"
+			: kind === "url"
+				? "url"
+				: "password";
 }
 
 /** The single authorization flow (or this dialog's key save) for the open provider. */
@@ -233,6 +337,7 @@ function FlowCard({
 	onSignIn,
 	onBack,
 	onDone,
+	onChooseModel,
 }: {
 	row: ProviderRow;
 	flow: DesktopAuthState | null;
@@ -246,6 +351,7 @@ function FlowCard({
 	onSignIn(): void;
 	onBack(): void;
 	onDone(): void;
+	onChooseModel?(): void;
 }) {
 	const headingId = useId();
 	const answerId = useId();
@@ -253,6 +359,7 @@ function FlowCard({
 	const warningHeading = useRef<HTMLHeadingElement>(null);
 	const answerInput = useRef<HTMLInputElement>(null);
 	const [answer, setAnswer] = useState("");
+	const [pasteCode, setPasteCode] = useState(false);
 	const outcome = flow
 		? flowOutcome(flow)
 		: keySaved?.catalogRefreshed === false
@@ -266,15 +373,29 @@ function FlowCard({
 	const url = active ? safeAuthorizationUrl(flow?.url) : undefined;
 	const insecure = active && !!flow?.url && !url;
 	const code = active ? flow?.verificationCode : undefined;
-	const view = warning ? "warning" : prompt ? "prompt" : url || insecure || code ? "browser" : outcome;
+	// A manual-code fallback beside a sign-in page is optional: the page stays the main step and
+	// the code field opens only on request.
+	const optionalPrompt = !!prompt?.fallback && !!url;
+	const showPrompt = !!prompt && (!optionalPrompt || pasteCode);
+	const view = warning
+		? "warning"
+		: prompt && !optionalPrompt
+			? "prompt"
+			: url || insecure || code
+				? "browser"
+				: outcome;
 	const viewKey = `${flow?.id ?? "key"}:${view}:${prompt?.id ?? ""}:${warning?.id ?? ""}`;
 	useEffect(() => {
 		// The answer belongs to one prompt: a new prompt or flow starts empty.
 		setAnswer("");
+		setPasteCode(false);
 		if (view === "warning") warningHeading.current?.focus();
 		else if (view === "prompt") answerInput.current?.focus();
 		else heading.current?.focus();
 	}, [viewKey]);
+	useEffect(() => {
+		if (pasteCode) answerInput.current?.focus();
+	}, [pasteCode]);
 	const name = row.name;
 	const headings: Record<string, string> = {
 		warning: t("providers.flowWarningHeading"),
@@ -315,6 +436,7 @@ function FlowCard({
 					: active
 						? "running"
 						: "muted";
+	const chooseModel = view === "connected" && row.models > 0 && onChooseModel;
 	return (
 		<section className="provider-flow" data-view={view} data-tone={tone} aria-labelledby={headingId}>
 			<h4 id={headingId} ref={heading} tabIndex={-1} className="provider-flow-heading">
@@ -332,7 +454,12 @@ function FlowCard({
 					{statusLine}
 				</p>
 			)}
-			{view === "failed" && <ErrorBanner>{flow?.error || t("providers.flowFailed")}</ErrorBanner>}
+			{active && flow?.progress && <p className="provider-hint provider-progress">{flow.progress}</p>}
+			{view === "failed" && (
+				<ErrorBanner>
+					{flow?.errorCode ? providerErrorText(flow.errorCode, name) : flow?.error || t("providers.flowFailed")}
+				</ErrorBanner>
+			)}
 			{code && (
 				<div className="provider-code">
 					<span>{t("providers.flowCodeLabel")}</span>
@@ -374,7 +501,18 @@ function FlowCard({
 					)}
 				</div>
 			)}
-			{prompt && flow && (
+			{optionalPrompt && !pasteCode && (
+				<Button
+					className="provider-disclosure"
+					aria-expanded={false}
+					disabled={locked}
+					onClick={() => setPasteCode(true)}
+				>
+					<ChevronDown aria-hidden="true" />
+					{t("providers.flowPasteCode")}
+				</Button>
+			)}
+			{prompt && flow && showPrompt && (
 				<form
 					className="provider-prompt"
 					onSubmit={event => {
@@ -386,12 +524,13 @@ function FlowCard({
 					}}
 				>
 					<label htmlFor={answerId}>{prompt.message}</label>
+					{optionalPrompt && <p className="provider-hint">{t("providers.flowPasteCodeHint")}</p>}
 					<div className="provider-field-row">
 						<input
 							id={answerId}
 							ref={answerInput}
-							type="password"
-							autoComplete="off"
+							type={promptInputType(prompt.kind)}
+							autoComplete={prompt.kind === "code" ? "one-time-code" : "off"}
 							spellCheck={false}
 							placeholder={prompt.placeholder}
 							value={answer}
@@ -414,7 +553,12 @@ function FlowCard({
 			)}
 			{(view === "connected" || view === "saved-refresh-failed") && (
 				<FlowActions>
-					<Button className="primary" onClick={onDone}>
+					{chooseModel && (
+						<Button className="primary" onClick={onChooseModel}>
+							{t("providers.chooseModel")}
+						</Button>
+					)}
+					<Button className={chooseModel ? "" : "primary"} onClick={onDone}>
 						{t("providers.done")}
 					</Button>
 					<Button onClick={onBack}>{t("providers.backToProviders")}</Button>
@@ -432,14 +576,33 @@ function FlowCard({
 	);
 }
 
+const signInHints = {
+	browser: "providers.signInHintBrowser",
+	device: "providers.signInHintDevice",
+	"key-page": "providers.signInHintKeyPage",
+} as const satisfies Record<string, MessageKey>;
+
+/** Done (and Choose a model) after a setup step that is not a sign-in reported its result. */
+function SetupDoneActions({ onDone, onChooseModel }: { onDone(): void; onChooseModel?(): void }) {
+	return (
+		<FlowActions>
+			{onChooseModel && (
+				<Button className="primary" onClick={onChooseModel}>
+					{t("providers.chooseModel")}
+				</Button>
+			)}
+			<Button className={onChooseModel ? "" : "primary"} onClick={onDone}>
+				{t("providers.done")}
+			</Button>
+		</FlowActions>
+	);
+}
+
 function ProviderDetail(
 	props: ProvidersPanelProps & { row: ProviderRow; heading: RefObject<HTMLHeadingElement | null> },
 ) {
 	const { row, flow, keyState } = props;
 	const headingId = useId();
-	const keyId = useId();
-	const keyErrorId = useId();
-	const [draft, setDraft] = useState("");
 	const locked = props.disconnected || !props.loaded || props.busy;
 	const ownFlow = flow?.provider === row.id ? flow : null;
 	const otherFlow = flow && isActiveFlow(flow) && flow.provider !== row.id ? flow : null;
@@ -448,12 +611,16 @@ function ProviderDetail(
 		([...props.groups.connected, ...props.groups.available].find(item => item.id === otherFlow.provider)?.name ??
 			otherFlow.provider);
 	const ownKey = keyState?.provider === row.id ? keyState : null;
-	const invalid = ownKey?.status === "invalid" ? ownKey.reason : null;
 	const keySaved = ownKey?.status === "saved" ? { catalogRefreshed: ownKey.catalogRefreshed } : undefined;
 	// A connected outcome states this provider's models itself, so the note does not repeat them.
 	const outcomeCountsModels = ownFlow ? flowOutcome(ownFlow) === "connected" : keySaved?.catalogRefreshed === true;
-	const reconnect = row.credentialKinds.includes("oauth");
+	const signedIn = row.credentialKinds.includes("oauth");
+	const accounts = props.accounts?.provider === row.id ? props.accounts : null;
+	const endpoint = props.endpoint?.provider === row.id ? props.endpoint : null;
+	const { methods } = row;
+	const signIn = methods.signIn;
 	const back = () => props.onSelect(null);
+	const chooseModel = row.models > 0 ? props.onChooseModel : undefined;
 	return (
 		<div className="provider-detail">
 			<Button className="provider-back" onClick={back}>
@@ -469,7 +636,7 @@ function ProviderDetail(
 				</div>
 				<StatusPill row={row} />
 			</header>
-			{row.connected && (
+			{row.connected && !methods.keyless && (
 				<div className="provider-detail-note">
 					{!outcomeCountsModels && (
 						<p>
@@ -498,6 +665,7 @@ function ProviderDetail(
 					onSignIn={() => props.onSignIn(row.id)}
 					onBack={back}
 					onDone={props.onDone}
+					onChooseModel={props.onChooseModel}
 				/>
 			) : (
 				<>
@@ -509,82 +677,57 @@ function ProviderDetail(
 							</Button>
 						</p>
 					)}
-					{row.canSignIn && (
+					{methods.keyless && <KeylessStatus row={row} />}
+					{accounts && (
+						<AccountsSection
+							state={accounts}
+							locked={locked || !!otherFlow}
+							onRetry={() => props.onRetryAccounts?.(row.id)}
+							onRemove={account => props.onRemoveAccount?.(row.id, account)}
+						/>
+					)}
+					{signIn && (
 						<section className="provider-method" aria-labelledby={`${headingId}-sign-in`}>
 							<h4 id={`${headingId}-sign-in`}>{t("providers.signInHeading")}</h4>
-							<p className="provider-hint">{t("providers.signInHint")}</p>
+							<p className="provider-hint">
+								{t(signInHints[signIn.kind], { name: row.name })}
+								{signIn.kind === "browser" && signIn.manualCodeFallback && (
+									<> {t("providers.signInHintFallback")}</>
+								)}
+							</p>
 							<div className="provider-actions">
 								<Button
 									className="primary"
 									disabled={locked || !!otherFlow}
 									onClick={() => props.onSignIn(row.id)}
 								>
-									{reconnect ? t("providers.reconnect") : t("providers.signIn")}
+									{signedIn ? t("providers.addAccount") : t("providers.signIn")}
 								</Button>
 							</div>
 						</section>
 					)}
-					{row.canStoreKey && (
-						<form
-							className="provider-method provider-key"
-							aria-labelledby={`${headingId}-key`}
-							noValidate
-							onSubmit={event => {
-								event.preventDefault();
-								if (locked || otherFlow) return;
-								const submitted = draft;
-								// The secret never survives a submit, even a refused one.
-								setDraft("");
-								props.onSaveKey(row.id, submitted);
-							}}
-						>
-							<h4 id={`${headingId}-key`}>
-								{row.canSignIn ? t("providers.keyHeadingAlternative") : t("providers.keyHeading")}
-							</h4>
-							<p className="provider-hint">{t("providers.keyHint")}</p>
-							<label htmlFor={keyId} className="sr-only">
-								{t("providers.keyLabel", { name: row.name })}
-							</label>
-							<div className="provider-field-row">
-								<input
-									id={keyId}
-									type="password"
-									autoComplete="off"
-									spellCheck={false}
-									placeholder={t("providers.keyPlaceholder")}
-									value={draft}
-									disabled={props.disconnected}
-									aria-invalid={invalid ? true : undefined}
-									aria-describedby={invalid ? keyErrorId : undefined}
-									onChange={event => setDraft(event.target.value)}
-								/>
-								<Button type="submit" disabled={locked || !!otherFlow || !draft}>
-									{t("providers.saveKey")}
-								</Button>
-							</div>
-							{invalid && (
-								<p className="provider-field-error" id={keyErrorId} role="alert">
-									{invalid === "empty" ? t("providers.keyEmpty") : t("providers.keyCommand")}
-								</p>
-							)}
-							{ownKey?.status === "saving" && (
-								<p className="provider-hint" role="status">
-									{t("providers.savingKey")}
-								</p>
-							)}
-							{ownKey?.status === "error" && <ErrorBanner>{ownKey.error}</ErrorBanner>}
-						</form>
+					{methods.apiKey && (
+						<KeyMethod
+							row={row}
+							keyState={ownKey}
+							locked={locked || !!otherFlow}
+							disconnected={props.disconnected}
+							onSaveKey={props.onSaveKey}
+						/>
 					)}
-					{!row.canSignIn && !row.canStoreKey && <p className="provider-hint">{t("providers.noMethods")}</p>}
-					{row.stored && (
-						<div className="provider-disconnect">
-							<Button disabled aria-describedby={`${headingId}-disconnect`}>
-								{t("providers.disconnect")}
-							</Button>
-							<p className="provider-hint" id={`${headingId}-disconnect`}>
-								{t("providers.disconnectUnavailable")}
-							</p>
-						</div>
+					{methods.endpoint && (
+						<EndpointMethod
+							row={row}
+							state={endpoint}
+							locked={locked || !!otherFlow}
+							onSave={values => props.onSaveEndpoint?.(row.id, values)}
+							onRetry={() => props.onRetryEndpoint?.(row.id)}
+							actions={<SetupDoneActions onDone={props.onDone} onChooseModel={chooseModel} />}
+						/>
+					)}
+					{methods.external && <ExternalMethod row={row} />}
+					{!signIn && !methods.apiKey && !methods.endpoint && !methods.external && !methods.keyless && (
+						<p className="provider-hint">{t("providers.noMethods")}</p>
 					)}
 				</>
 			)}
@@ -592,57 +735,116 @@ function ProviderDetail(
 	);
 }
 
+function ToolStep(props: ProvidersPanelProps & { tool: ProviderTool; heading: RefObject<HTMLHeadingElement | null> }) {
+	const locked = props.disconnected || !props.loaded || props.busy || isActiveFlow(props.flow);
+	const rows = [...props.groups.connected, ...props.groups.available];
+	const nameOf = (id: string) => rows.find(row => row.id === id)?.name ?? id;
+	const added = props.customState?.status === "saved" ? props.customState.provider : undefined;
+	const addedModels = added ? (rows.find(row => row.id === added)?.models ?? 0) : 0;
+	const imported = props.importState?.results?.some(result => result.outcome === "imported");
+	return (
+		<div className="provider-detail">
+			<Button className="provider-back" onClick={() => props.onTool?.(null)}>
+				<ChevronLeft aria-hidden="true" />
+				{t("providers.back")}
+			</Button>
+			{props.tool === "import" ? (
+				<ImportStep
+					state={props.importState ?? { status: "idle", candidates: [] }}
+					locked={locked}
+					heading={props.heading}
+					providerName={nameOf}
+					onDiscover={() => props.onDiscoverImports?.()}
+					onApply={ids => props.onApplyImports?.(ids)}
+					actions={
+						<SetupDoneActions
+							onDone={props.onDone}
+							onChooseModel={imported && props.totalModels > 0 ? props.onChooseModel : undefined}
+						/>
+					}
+				/>
+			) : (
+				<CustomStep
+					presets={props.presets ?? null}
+					state={props.customState ?? null}
+					locked={locked}
+					heading={props.heading}
+					models={addedModels}
+					onRetryPresets={() => props.onRetryPresets?.()}
+					onAddPreset={(presetId, apiKey) => props.onAddPreset?.(presetId, apiKey)}
+					onAddCustom={input => props.onAddCustom?.(input)}
+					actions={
+						<SetupDoneActions
+							onDone={props.onDone}
+							onChooseModel={addedModels > 0 ? props.onChooseModel : undefined}
+						/>
+					}
+				/>
+			)}
+		</div>
+	);
+}
+
 /**
- * The providers dialog body: a searchable list and one provider's detail. It owns only drafts
- * and focus; the dialog (or a showcase fixture) owns the data, the step and every request.
+ * The providers dialog body: a searchable list, one provider's detail, and the import and
+ * add-a-provider steps. It owns only drafts and focus; the dialog (or a showcase fixture) owns
+ * the data, the step and every request.
  */
 export function ProvidersPanel(props: ProvidersPanelProps) {
 	const listRef = useRef<HTMLDivElement>(null);
+	const footerRef = useRef<HTMLDivElement>(null);
 	const heading = useRef<HTMLHeadingElement>(null);
 	const searchFallback = useRef<HTMLInputElement>(null);
 	const search = props.searchRef ?? searchFallback;
-	const previous = useRef(props.selected);
+	const tool = props.tool ?? null;
+	const step = tool ? `tool:${tool}` : props.selected ? `provider:${props.selected}` : null;
+	const previous = useRef(step);
 	useEffect(() => {
 		const from = previous.current;
-		previous.current = props.selected;
-		if (from === props.selected) return;
-		if (props.selected) {
+		previous.current = step;
+		if (from === step) return;
+		if (step) {
 			// A flow card already moved focus to its own target (warning, prompt or heading).
 			if (!heading.current?.closest(".provider-detail")?.querySelector(".provider-flow")) heading.current?.focus();
 			return;
 		}
-		// Back returns to the row that opened the detail, or to search when it is filtered out.
-		const row = from
-			? [...(listRef.current?.querySelectorAll<HTMLButtonElement>(".provider-row") ?? [])].find(
-					item => item.dataset.providerId === from,
-				)
-			: undefined;
-		if (row && !row.disabled) {
-			row.focus();
-			row.scrollIntoView({ block: "nearest" });
+		// Back returns to what opened the step: the provider's row, or the footer action. A row the
+		// search filters out leaves focus on the search field.
+		const target = from?.startsWith("tool:")
+			? footerRef.current?.querySelector<HTMLButtonElement>(`[data-tool="${from.slice(5)}"]`)
+			: [...(listRef.current?.querySelectorAll<HTMLButtonElement>(".provider-row") ?? [])].find(
+					item => from && item.dataset.providerId === from.slice(9),
+				);
+		if (target && !target.disabled) {
+			target.focus();
+			target.scrollIntoView({ block: "nearest" });
 		} else search.current?.focus();
-	}, [props.selected, search]);
+	}, [step, search]);
 	const rows = [...props.groups.connected, ...props.groups.available];
-	const selectedRow: ProviderRow | null = props.selected
-		? (rows.find(row => row.id === props.selected) ?? {
-				id: props.selected,
-				name: props.selected,
-				status: "none",
-				models: 0,
-				connected: false,
-				configured: false,
-				stored: false,
-				credentialKinds: [],
-				canSignIn: false,
-				canStoreKey: false,
-			})
-		: null;
+	const selectedRow: ProviderRow | null =
+		!tool && props.selected
+			? (rows.find(row => row.id === props.selected) ?? {
+					id: props.selected,
+					name: props.selected,
+					methods: {},
+					status: "none",
+					models: 0,
+					connected: false,
+					configured: false,
+					stored: false,
+					credentialKinds: [],
+					canSignIn: false,
+					canStoreKey: false,
+				})
+			: null;
 	return (
-		<div className="providers-panel" data-step={selectedRow ? "detail" : "list"}>
-			{selectedRow ? (
+		<div className="providers-panel" data-step={tool ? "setup" : selectedRow ? "detail" : "list"}>
+			{tool ? (
+				<ToolStep {...props} tool={tool} heading={heading} />
+			) : selectedRow ? (
 				<ProviderDetail key={selectedRow.id} {...props} row={selectedRow} heading={heading} />
 			) : (
-				<ProviderList {...props} searchRef={search} listRef={listRef} />
+				<ProviderList {...props} searchRef={search} listRef={listRef} footerRef={footerRef} />
 			)}
 		</div>
 	);

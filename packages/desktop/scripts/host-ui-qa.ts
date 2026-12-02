@@ -181,6 +181,18 @@ if (fixtureMode) {
 	allowed.add("thinking.set");
 	allowed.add("auth.setKey");
 	allowed.add("tools.set");
+	// Provider setup against the isolated QA home. Import discovery stays out: it may read the
+	// machine's keychain, which no QA run should touch.
+	for (const method of [
+		"auth.accounts.list",
+		"auth.accounts.remove",
+		"provider.presets.list",
+		"provider.preset.add",
+		"provider.custom.add",
+		"provider.endpoint.get",
+		"provider.endpoint.set",
+	] as const)
+		allowed.add(method);
 }
 const clients = new Map<string, ReadableStreamDefaultController<Uint8Array>>();
 const encoder = new TextEncoder();

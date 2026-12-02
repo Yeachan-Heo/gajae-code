@@ -1,25 +1,56 @@
 import type {
+	DesktopAccountRemoveResult,
+	DesktopAuthAccount,
 	DesktopAuthProvider,
 	DesktopAuthState,
 	DesktopCredentialSaveResult,
+	DesktopCustomProviderInput,
+	DesktopImportCandidate,
+	DesktopImportResult,
 	DesktopModel,
+	DesktopProviderEndpoint,
+	DesktopProviderPreset,
+	DesktopProviderSetupResult,
 } from "@gajae-code/desktop-host/protocol";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { openExternalUrl, request, subscribe } from "./bridge";
+import { DesktopRequestError, openExternalUrl, request, subscribe } from "./bridge";
 import { Modal } from "./components";
 import { t } from "./i18n";
+import { providerErrorText } from "./ProviderMethods";
 import { type ProviderKeyState, ProvidersPanel } from "./ProvidersPanel";
-import { isActiveFlow, modelCounts, normalizeApiKeyDraft, projectProviders, visibleFlow } from "./provider-status";
+import {
+	isActiveFlow,
+	modelCounts,
+	normalizeApiKeyDraft,
+	type ProviderAccountsState,
+	type ProviderCustomState,
+	type ProviderEndpointState,
+	type ProviderImportState,
+	type ProviderPresetsState,
+	type ProviderTool,
+	projectProviders,
+	providerMethods,
+	visibleFlow,
+} from "./provider-status";
 
 export interface ProvidersDialogProps {
 	connected: boolean;
 	/** `snapshot.models`: the available models, counted per provider. */
 	models: readonly DesktopModel[];
 	onClose(): void;
+	/** Opens the model picker after a provider connects; absent when there is no conversation to choose for. */
+	onChooseModel?(): void;
 }
 
 function failureMessage(failure: unknown, fallback: string): string {
 	return failure instanceof Error && failure.message ? failure.message : fallback;
+}
+
+/** A provider request's failure as the dialog words it: the code's fixed text, else the Host's message. */
+function failureText(failure: unknown, name: string, fallback: string): string {
+	return failure instanceof DesktopRequestError && failure.errorCode
+		? providerErrorText(failure.errorCode, name)
+		: failureMessage(failure, fallback);
 }
 
 /**
@@ -42,8 +73,16 @@ function useProviderAuthorization(connected: boolean, models: readonly DesktopMo
 	const [error, setError] = useState("");
 	const [keyState, setKeyState] = useState<ProviderKeyState | null>(null);
 	const [selected, setSelected] = useState<string | null>(null);
+	const [tool, setTool] = useState<ProviderTool | null>(null);
+	const [accounts, setAccounts] = useState<ProviderAccountsState | null>(null);
+	const [endpoint, setEndpoint] = useState<ProviderEndpointState | null>(null);
+	const [importState, setImportState] = useState<ProviderImportState>({ status: "idle", candidates: [] });
+	const [presets, setPresets] = useState<ProviderPresetsState | null>(null);
+	const [customState, setCustomState] = useState<ProviderCustomState | null>(null);
 	const [reload, setReload] = useState(0);
 	const [providersRevision, setProvidersRevision] = useState(0);
+	const [accountsRevision, setAccountsRevision] = useState(0);
+	const [endpointRevision, setEndpointRevision] = useState(0);
 	const generation = useRef(0);
 	const revision = useRef(0);
 	const locked = useRef(false);
@@ -60,8 +99,10 @@ function useProviderAuthorization(connected: boolean, models: readonly DesktopMo
 		current.current = state;
 		setAuth(state);
 		// A flow seen settling may have changed which credentials exist; the first read is not one.
-		if (previous && state && !isActiveFlow(state) && (previous.id !== state.id || isActiveFlow(previous)))
+		if (previous && state && !isActiveFlow(state) && (previous.id !== state.id || isActiveFlow(previous))) {
 			setProvidersRevision(value => value + 1);
+			setAccountsRevision(value => value + 1);
+		}
 	}, []);
 
 	useEffect(() => {
@@ -148,26 +189,111 @@ function useProviderAuthorization(connected: boolean, models: readonly DesktopMo
 		);
 	}, [connected, loaded, key]);
 
-	async function act(method: "auth.login" | "auth.answer" | "auth.cancel", params: Record<string, unknown>) {
-		if (!ready || !connected || locked.current) return;
+	const selectedProvider = selected ? providers.find(provider => provider.id === selected) : undefined;
+	const nameOf = (id: string) => providers.find(provider => provider.id === id)?.name ?? id;
+
+	// The open provider's accounts, re-read after anything that may have changed them.
+	const accountsFor = ready && connected && selectedProvider?.stored ? selectedProvider.id : null;
+	useEffect(() => {
+		if (!accountsFor) {
+			setAccounts(null);
+			return;
+		}
+		const scope = generation.current;
+		setAccounts(previous => ({
+			provider: accountsFor,
+			status: "loading",
+			accounts: previous?.provider === accountsFor ? previous.accounts : [],
+			...(previous?.provider === accountsFor && previous.removed ? { removed: previous.removed } : {}),
+		}));
+		void request<DesktopAuthAccount[]>("auth.accounts.list", { provider: accountsFor }).then(
+			list => {
+				if (generation.current !== scope) return;
+				setAccounts(previous =>
+					previous?.provider === accountsFor
+						? { ...previous, status: "ready", accounts: Array.isArray(list) ? list : [], error: undefined }
+						: previous,
+				);
+			},
+			failure => {
+				if (generation.current !== scope) return;
+				setAccounts(previous =>
+					previous?.provider === accountsFor
+						? {
+								...previous,
+								status: "error",
+								error: failureText(failure, nameOf(accountsFor), t("providers.requestFailed")),
+							}
+						: previous,
+				);
+			},
+		);
+	}, [accountsFor, accountsRevision]);
+
+	// The open provider's endpoint values, read when its detail opens.
+	const endpointFor =
+		ready && connected && selectedProvider && providerMethods(selectedProvider).endpoint ? selectedProvider.id : null;
+	useEffect(() => {
+		if (!endpointFor) {
+			setEndpoint(null);
+			return;
+		}
+		const scope = generation.current;
+		setEndpoint({ provider: endpointFor, status: "loading" });
+		void request<DesktopProviderEndpoint>("provider.endpoint.get", { provider: endpointFor }).then(
+			value => {
+				if (generation.current === scope)
+					setEndpoint(previous =>
+						previous?.provider === endpointFor
+							? { provider: endpointFor, status: "ready", ...(value ? { endpoint: value } : {}) }
+							: previous,
+					);
+			},
+			failure => {
+				if (generation.current === scope)
+					setEndpoint(previous =>
+						previous?.provider === endpointFor
+							? {
+									provider: endpointFor,
+									status: "error",
+									error: failureText(failure, nameOf(endpointFor), t("providers.requestFailed")),
+								}
+							: previous,
+					);
+			},
+		);
+	}, [endpointFor, endpointRevision]);
+
+	/** One mutation at a time, retired by a reconnect; `run` resolves undefined when it was not admitted. */
+	async function exclusive<T>(run: () => Promise<T>): Promise<{ value: T } | { failure: unknown } | undefined> {
+		if (!ready || !connected || locked.current) return undefined;
 		locked.current = true;
 		setBusy(true);
 		setError("");
 		const scope = generation.current;
-		const version = revision.current;
 		try {
-			const state = await request<DesktopAuthState>(method, params);
-			if (generation.current !== scope) return;
-			if (method === "auth.login") own(state.id);
-			if (revision.current === version) apply(state);
+			const value = await run();
+			return generation.current === scope ? { value } : undefined;
 		} catch (failure) {
-			if (generation.current === scope) setError(failureMessage(failure, t("providers.requestFailed")));
+			return generation.current === scope ? { failure } : undefined;
 		} finally {
 			if (generation.current === scope) {
 				locked.current = false;
 				setBusy(false);
 			}
 		}
+	}
+
+	async function act(method: "auth.login" | "auth.answer" | "auth.cancel", params: Record<string, unknown>) {
+		const version = revision.current;
+		const outcome = await exclusive(() => request<DesktopAuthState>(method, params));
+		if (!outcome) return;
+		if ("failure" in outcome) {
+			setError(failureMessage(outcome.failure, t("providers.requestFailed")));
+			return;
+		}
+		if (method === "auth.login") own(outcome.value.id);
+		if (revision.current === version) apply(outcome.value);
 	}
 
 	async function saveKey(provider: string, draft: string) {
@@ -177,24 +303,148 @@ function useProviderAuthorization(connected: boolean, models: readonly DesktopMo
 			return;
 		}
 		if (!ready || !connected || locked.current) return;
-		locked.current = true;
-		setBusy(true);
-		setError("");
 		setKeyState({ provider, status: "saving" });
+		const outcome = await exclusive(() =>
+			request<DesktopCredentialSaveResult>("auth.setKey", { provider, key: result.key }),
+		);
+		if (!outcome) return;
+		if ("failure" in outcome) {
+			const code = outcome.failure instanceof DesktopRequestError ? outcome.failure.errorCode : undefined;
+			setKeyState({
+				provider,
+				status: "error",
+				error: failureText(outcome.failure, nameOf(provider), t("providers.keySaveFailed")),
+				...(code ? { code } : {}),
+			});
+		} else setKeyState({ provider, status: "saved", catalogRefreshed: outcome.value.catalogRefreshed });
+		setProvidersRevision(value => value + 1);
+		setAccountsRevision(value => value + 1);
+	}
+
+	async function removeAccount(provider: string, account: DesktopAuthAccount) {
+		setAccounts(previous => (previous?.provider === provider ? { ...previous, removing: account.id } : previous));
+		const outcome = await exclusive(() =>
+			request<DesktopAccountRemoveResult>("auth.accounts.remove", { provider, accountId: account.id }),
+		);
+		setAccounts(previous => {
+			if (previous?.provider !== provider) return previous;
+			const { removing: _, ...rest } = previous;
+			if (!outcome) return rest;
+			if ("failure" in outcome)
+				return { ...rest, error: failureText(outcome.failure, nameOf(provider), t("providers.requestFailed")) };
+			return {
+				...rest,
+				error: undefined,
+				accounts: rest.accounts.filter(item => item.id !== account.id),
+				removed: { label: account.label, outcome: outcome.value.outcome },
+			};
+		});
+		if (outcome && "value" in outcome) {
+			setProvidersRevision(value => value + 1);
+			setAccountsRevision(value => value + 1);
+		}
+	}
+
+	async function saveEndpoint(provider: string, values: Record<string, string>) {
+		setEndpoint(previous =>
+			previous?.provider === provider ? { ...previous, status: "saving", error: undefined } : previous,
+		);
+		const outcome = await exclusive(() =>
+			request<DesktopProviderSetupResult>("provider.endpoint.set", { provider, values }),
+		);
+		setEndpoint(previous => {
+			if (previous?.provider !== provider) return previous;
+			if (!outcome) return { ...previous, status: previous.endpoint ? "ready" : "error" };
+			if ("failure" in outcome)
+				return {
+					...previous,
+					status: previous.endpoint ? "ready" : "error",
+					error: failureText(outcome.failure, nameOf(provider), t("providers.requestFailed")),
+				};
+			return {
+				provider,
+				status: "saved",
+				endpoint: previous.endpoint && { ...previous.endpoint, values: { ...previous.endpoint.values, ...values } },
+				catalogRefreshed: outcome.value.catalogRefreshed,
+			};
+		});
+		if (outcome && "value" in outcome) setProvidersRevision(value => value + 1);
+	}
+
+	async function discoverImports() {
+		setImportState({ status: "discovering", candidates: [] });
+		const outcome = await exclusive(() => request<DesktopImportCandidate[]>("auth.import.discover"));
+		if (!outcome) setImportState({ status: "idle", candidates: [] });
+		else if ("failure" in outcome)
+			setImportState({
+				status: "error",
+				candidates: [],
+				error: failureText(outcome.failure, "", t("providers.requestFailed")),
+			});
+		else setImportState({ status: "found", candidates: Array.isArray(outcome.value) ? outcome.value : [] });
+	}
+
+	async function applyImports(ids: string[]) {
+		setImportState(previous => ({ ...previous, status: "applying", error: undefined }));
+		const outcome = await exclusive(() => request<DesktopImportResult>("auth.import.apply", { ids }));
+		setImportState(previous => {
+			if (!outcome) return { ...previous, status: "found" };
+			if ("failure" in outcome)
+				return {
+					...previous,
+					status: "found",
+					error: failureText(outcome.failure, "", t("providers.requestFailed")),
+				};
+			return { ...previous, status: "applied", results: outcome.value.results };
+		});
+		if (outcome && "value" in outcome) setProvidersRevision(value => value + 1);
+	}
+
+	function loadPresets() {
 		const scope = generation.current;
-		try {
-			const saved = await request<DesktopCredentialSaveResult>("auth.setKey", { provider, key: result.key });
-			if (generation.current === scope)
-				setKeyState({ provider, status: "saved", catalogRefreshed: saved.catalogRefreshed });
-		} catch (failure) {
-			if (generation.current === scope)
-				setKeyState({ provider, status: "error", error: failureMessage(failure, t("providers.keySaveFailed")) });
-		} finally {
-			if (generation.current === scope) {
-				locked.current = false;
-				setBusy(false);
-				setProvidersRevision(value => value + 1);
-			}
+		setPresets({ status: "loading", presets: [] });
+		void request<DesktopProviderPreset[]>("provider.presets.list").then(
+			list => {
+				if (generation.current === scope) setPresets({ status: "ready", presets: Array.isArray(list) ? list : [] });
+			},
+			failure => {
+				if (generation.current === scope)
+					setPresets({
+						status: "error",
+						presets: [],
+						error: failureText(failure, "", t("providers.requestFailed")),
+					});
+			},
+		);
+	}
+
+	async function addProvider(
+		source: string,
+		name: string,
+		send: () => Promise<DesktopProviderSetupResult>,
+	): Promise<void> {
+		setCustomState({ status: "saving", source, name });
+		const outcome = await exclusive(send);
+		if (!outcome) {
+			setCustomState(null);
+			return;
+		}
+		if ("failure" in outcome)
+			setCustomState({
+				status: "error",
+				source,
+				name,
+				error: failureText(outcome.failure, name, t("providers.requestFailed")),
+			});
+		else {
+			setCustomState({
+				status: "saved",
+				source,
+				name,
+				provider: outcome.value.provider,
+				catalogRefreshed: outcome.value.catalogRefreshed,
+			});
+			setProvidersRevision(value => value + 1);
 		}
 	}
 
@@ -225,6 +475,17 @@ function useProviderAuthorization(connected: boolean, models: readonly DesktopMo
 		setSelected(next);
 	}
 
+	/** Opening a step starts it fresh; presets are read when the add-a-provider step opens. */
+	function openTool(next: ProviderTool | null) {
+		setError("");
+		if (next === "import") setImportState({ status: "idle", candidates: [] });
+		if (next === "custom") {
+			setCustomState(null);
+			loadPresets();
+		}
+		setTool(next);
+	}
+
 	return {
 		groups: projectProviders(providers, models, auth, owned),
 		flow: visibleFlow(auth, owned),
@@ -236,6 +497,13 @@ function useProviderAuthorization(connected: boolean, models: readonly DesktopMo
 		keyState,
 		selected,
 		select,
+		tool,
+		openTool,
+		accounts,
+		endpoint,
+		importState,
+		presets,
+		customState,
 		retry: () => setReload(value => value + 1),
 		signIn: (provider: string) => {
 			setKeyState(null);
@@ -245,11 +513,28 @@ function useProviderAuthorization(connected: boolean, models: readonly DesktopMo
 		cancel: (flowId: string) => void act("auth.cancel", { flowId }),
 		saveKey: (provider: string, draft: string) => void saveKey(provider, draft),
 		openUrl,
+		retryAccounts: () => setAccountsRevision(value => value + 1),
+		removeAccount: (provider: string, account: DesktopAuthAccount) => void removeAccount(provider, account),
+		retryEndpoint: () => setEndpointRevision(value => value + 1),
+		saveEndpoint: (provider: string, values: Record<string, string>) => void saveEndpoint(provider, values),
+		discoverImports: () => void discoverImports(),
+		applyImports: (ids: string[]) => void applyImports(ids),
+		retryPresets: loadPresets,
+		addPreset: (presetId: string, apiKey: string | undefined) => {
+			const preset = presets?.presets.find(item => item.id === presetId);
+			void addProvider(presetId, preset?.name ?? presetId, () =>
+				request<DesktopProviderSetupResult>("provider.preset.add", { presetId, ...(apiKey ? { apiKey } : {}) }),
+			);
+		},
+		addCustom: (input: DesktopCustomProviderInput) =>
+			void addProvider("custom", input.name, () =>
+				request<DesktopProviderSetupResult>("provider.custom.add", { ...input }),
+			),
 	};
 }
 
 /** Provider registration: one modal that owns the app's authorization requests while it is open. */
-export function ProvidersDialog({ connected, models, onClose }: ProvidersDialogProps) {
+export function ProvidersDialog({ connected, models, onClose, onChooseModel }: ProvidersDialogProps) {
 	const authorization = useProviderAuthorization(connected, models);
 	const [query, setQuery] = useState("");
 	const search = useRef<HTMLInputElement>(null);
@@ -282,6 +567,23 @@ export function ProvidersDialog({ connected, models, onClose }: ProvidersDialogP
 				onSaveKey={authorization.saveKey}
 				onOpenUrl={authorization.openUrl}
 				onDone={onClose}
+				tool={authorization.tool}
+				onTool={authorization.openTool}
+				accounts={authorization.accounts}
+				onRetryAccounts={authorization.retryAccounts}
+				onRemoveAccount={authorization.removeAccount}
+				endpoint={authorization.endpoint}
+				onRetryEndpoint={authorization.retryEndpoint}
+				onSaveEndpoint={authorization.saveEndpoint}
+				importState={authorization.importState}
+				onDiscoverImports={authorization.discoverImports}
+				onApplyImports={authorization.applyImports}
+				presets={authorization.presets}
+				onRetryPresets={authorization.retryPresets}
+				customState={authorization.customState}
+				onAddPreset={authorization.addPreset}
+				onAddCustom={authorization.addCustom}
+				onChooseModel={onChooseModel}
 			/>
 		</Modal>
 	);

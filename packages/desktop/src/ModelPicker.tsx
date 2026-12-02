@@ -114,6 +114,8 @@ export interface ModelPickerProps {
 	loading?: boolean;
 	/** Presets are still arriving; the model list is already usable. */
 	loadingProfiles?: boolean;
+	/** Each new value opens the picker, as its trigger does; the value at mount opens nothing. */
+	openRequest?: number;
 }
 
 export function ModelPicker({
@@ -132,6 +134,7 @@ export function ModelPicker({
 	refreshing,
 	loading = false,
 	loadingProfiles = false,
+	openRequest = 0,
 }: ModelPickerProps) {
 	const tabId = useId();
 	const [open, setOpen] = useState(false);
@@ -333,6 +336,12 @@ export function ModelPicker({
 		setTab(selectedId ? "models" : profileList.length > 0 ? "presets" : "models");
 		setOpen(true);
 	}
+	const seenOpenRequest = useRef(openRequest);
+	useEffect(() => {
+		if (openRequest === seenOpenRequest.current) return;
+		seenOpenRequest.current = openRequest;
+		if (!disabled && !pending && !applying) openDialog();
+	}, [openRequest]);
 	function showTab(next: PickerTab) {
 		focusSearch.current = false;
 		setScopeChoice(null);

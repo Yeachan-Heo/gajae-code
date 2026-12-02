@@ -1,0 +1,462 @@
+import type {
+	DesktopAuthAccount,
+	DesktopAuthErrorCode,
+	DesktopProviderEndpointField,
+} from "@gajae-code/desktop-host/protocol";
+import { Eye, EyeOff, TriangleAlert } from "lucide-react";
+import { type InputHTMLAttributes, type ReactNode, useEffect, useId, useState } from "react";
+import { Button, ErrorBanner } from "./components";
+import { type MessageKey, t } from "./i18n";
+import {
+	type ProviderAccountsState,
+	type ProviderEndpointState,
+	type ProviderRow,
+	validEndpointUrl,
+} from "./provider-status";
+
+const errorWords: Record<DesktopAuthErrorCode, MessageKey> = {
+	invalid_key: "providers.errorInvalidKey",
+	network: "providers.errorNetwork",
+	timeout: "providers.errorTimeout",
+	provider_rejected: "providers.errorProviderRejected",
+	cancelled: "providers.errorCancelled",
+	unsafe_url: "providers.errorUnsafeUrl",
+	unavailable: "providers.errorUnavailable",
+	unknown: "providers.errorUnknown",
+};
+
+/** The fixed sentence for a provider error code; `name` is the provider the request was about. */
+export function providerErrorText(code: DesktopAuthErrorCode, name: string): string {
+	return t(errorWords[code], { name });
+}
+
+function counted(count: number, one: MessageKey, many: MessageKey, params: Record<string, string> = {}): string {
+	return count === 1 ? t(one, params) : t(many, { ...params, count });
+}
+
+/**
+ * A secret field with a show/hide toggle. It is hidden again whenever its value empties, so a
+ * cleared field never reveals the next key typed into it.
+ */
+export function SecretInput({
+	revealLabel,
+	...props
+}: InputHTMLAttributes<HTMLInputElement> & { value: string; revealLabel?: { show: string; hide: string } }) {
+	const [visible, setVisible] = useState(false);
+	useEffect(() => {
+		if (!props.value) setVisible(false);
+	}, [props.value]);
+	const labels = revealLabel ?? { show: t("providers.keyShow"), hide: t("providers.keyHide") };
+	return (
+		<span className="provider-secret">
+			<input {...props} type={visible ? "text" : "password"} autoComplete="off" spellCheck={false} />
+			<Button
+				className="provider-reveal"
+				aria-label={visible ? labels.hide : labels.show}
+				aria-pressed={visible}
+				title={visible ? labels.hide : labels.show}
+				disabled={props.disabled}
+				onClick={() => setVisible(value => !value)}
+			>
+				{visible ? <EyeOff aria-hidden="true" /> : <Eye aria-hidden="true" />}
+			</Button>
+		</span>
+	);
+}
+
+/** The state of this dialog's own key save for one provider. */
+export type ProviderKeyState =
+	| { provider: string; status: "invalid"; reason: "empty" | "command" }
+	| { provider: string; status: "saving" }
+	| { provider: string; status: "saved"; catalogRefreshed: boolean }
+	| { provider: string; status: "error"; error: string; code?: DesktopAuthErrorCode };
+
+/**
+ * Paste an API key. A provider with signed-in accounts asks first, because a saved key replaces
+ * them; the key waits in this component only for that answer and is cleared either way.
+ */
+export function KeyMethod({
+	row,
+	keyState,
+	locked,
+	disconnected,
+	onSaveKey,
+}: {
+	row: ProviderRow;
+	keyState: ProviderKeyState | null;
+	/** Save is refused: a request runs, the Host is away, or another flow is active. */
+	locked: boolean;
+	disconnected: boolean;
+	onSaveKey(provider: string, draft: string): void;
+}) {
+	const headingId = useId();
+	const keyId = useId();
+	const keyErrorId = useId();
+	const confirmId = useId();
+	const [draft, setDraft] = useState("");
+	const [confirming, setConfirming] = useState(false);
+	const apiKey = row.methods.apiKey;
+	const invalid = keyState?.status === "invalid" ? keyState.reason : null;
+	const rejected = keyState?.status === "error" && keyState.code === "invalid_key";
+	const fieldError = invalid
+		? invalid === "empty"
+			? t("providers.keyEmpty")
+			: t("providers.keyCommand")
+		: rejected
+			? providerErrorText("invalid_key", row.name)
+			: null;
+	const replacesSignIn = row.credentialKinds.includes("oauth");
+	const submit = (value: string) => {
+		setDraft("");
+		setConfirming(false);
+		onSaveKey(row.id, value);
+	};
+	useEffect(() => {
+		// The question takes focus, never the button that removes the sign-in.
+		if (confirming) document.getElementById(`${confirmId}-heading`)?.focus();
+	}, [confirming, confirmId]);
+	return (
+		<form
+			className="provider-method provider-key"
+			aria-labelledby={headingId}
+			noValidate
+			onSubmit={event => {
+				event.preventDefault();
+				if (locked || confirming) return;
+				// A key that would replace a sign-in waits for the answer; anything else goes now and
+				// never survives the submit, even a refused one.
+				if (replacesSignIn && draft.trim()) setConfirming(true);
+				else submit(draft);
+			}}
+		>
+			<h4 id={headingId}>{row.canSignIn ? t("providers.keyHeadingAlternative") : t("providers.keyHeading")}</h4>
+			<p className="provider-hint">
+				{t("providers.keyHint")}
+				{apiKey?.validates && <> {t("providers.keyHintValidates", { name: row.name })}</>}
+			</p>
+			<label htmlFor={keyId} className="sr-only">
+				{t("providers.keyLabel", { name: row.name })}
+			</label>
+			<div className="provider-field-row">
+				<SecretInput
+					id={keyId}
+					placeholder={t("providers.keyPlaceholder")}
+					value={draft}
+					disabled={disconnected || confirming}
+					aria-invalid={fieldError ? true : undefined}
+					aria-describedby={fieldError ? keyErrorId : undefined}
+					onChange={event => setDraft(event.target.value)}
+				/>
+				<Button type="submit" disabled={locked || confirming || !draft}>
+					{t("providers.saveKey")}
+				</Button>
+			</div>
+			{fieldError && (
+				<p className="provider-field-error" id={keyErrorId} role="alert">
+					{fieldError}
+				</p>
+			)}
+			{confirming && (
+				<div className="provider-confirm" role="group" aria-labelledby={`${confirmId}-heading`}>
+					<h5 id={`${confirmId}-heading`} tabIndex={-1}>
+						<TriangleAlert aria-hidden="true" />
+						{t("providers.keyReplaceHeading")}
+					</h5>
+					<p>{t("providers.keyReplaceBody", { name: row.name })}</p>
+					<div className="provider-actions">
+						<Button className="danger" disabled={locked} onClick={() => submit(draft)}>
+							{t("providers.keyReplaceConfirm")}
+						</Button>
+						<Button
+							onClick={() => {
+								setDraft("");
+								setConfirming(false);
+							}}
+						>
+							{t("providers.keyReplaceCancel")}
+						</Button>
+					</div>
+				</div>
+			)}
+			{keyState?.status === "saving" && (
+				<p className="provider-hint" role="status">
+					{apiKey?.validates ? t("providers.checkingKey", { name: row.name }) : t("providers.savingKey")}
+				</p>
+			)}
+			{keyState?.status === "error" && !rejected && <ErrorBanner>{keyState.error}</ErrorBanner>}
+			{apiKey && apiKey.envVars.length > 0 && (
+				<p className="provider-hint provider-secondary">
+					{t("providers.keyEnvHint", { vars: apiKey.envVars.join(", ") })}
+				</p>
+			)}
+		</form>
+	);
+}
+
+/** The provider's stored accounts, each removable after a confirmation. */
+export function AccountsSection({
+	state,
+	locked,
+	onRetry,
+	onRemove,
+}: {
+	state: ProviderAccountsState;
+	locked: boolean;
+	onRetry(): void;
+	onRemove(account: DesktopAuthAccount): void;
+}) {
+	const headingId = useId();
+	const questionId = useId();
+	const [confirming, setConfirming] = useState<string | null>(null);
+	const confirmFor = state.accounts.find(account => account.id === confirming);
+	useEffect(() => {
+		if (confirming && !confirmFor) setConfirming(null);
+	}, [confirming, confirmFor]);
+	useEffect(() => {
+		// The question takes focus, never the button that removes the account.
+		if (confirming) document.getElementById(questionId)?.focus();
+	}, [confirming, questionId]);
+	return (
+		<section className="provider-method provider-accounts" aria-labelledby={headingId}>
+			<h4 id={headingId}>{t("providers.accountsHeading")}</h4>
+			{state.status === "loading" && (
+				<p className="provider-hint" role="status">
+					{t("providers.accountsLoading")}
+				</p>
+			)}
+			{state.error && <ErrorBanner>{state.error}</ErrorBanner>}
+			{state.status === "error" && (
+				<div className="provider-actions">
+					<Button disabled={locked} onClick={onRetry}>
+						{t("providers.accountsRetry")}
+					</Button>
+				</div>
+			)}
+			{state.removed && (
+				<p className="provider-hint" role="status">
+					{state.removed.outcome === "disabled"
+						? t("providers.accountDisabled", { label: state.removed.label })
+						: t("providers.accountRemoved", { label: state.removed.label })}
+				</p>
+			)}
+			{state.accounts.length > 0 && (
+				<ul className="provider-account-list" aria-label={t("providers.accountsHeading")}>
+					{state.accounts.map(account => (
+						<li key={account.id} className="provider-account">
+							<span className="provider-account-main">
+								<strong>{account.label}</strong>
+								<span className="model-role-tags">
+									<span className="model-role-tag">
+										{account.kind === "oauth"
+											? t("providers.accountKindOAuth")
+											: t("providers.accountKindKey")}
+									</span>
+									{account.active && <span className="model-role-tag">{t("providers.accountActive")}</span>}
+								</span>
+							</span>
+							{state.removing === account.id ? (
+								<span className="provider-hint" role="status">
+									{t("providers.accountRemoving")}
+								</span>
+							) : (
+								<Button
+									aria-label={t("providers.accountRemoveLabel", { label: account.label })}
+									disabled={locked || !!state.removing || confirming === account.id}
+									onClick={() => setConfirming(account.id)}
+								>
+									{t("providers.accountRemove")}
+								</Button>
+							)}
+						</li>
+					))}
+				</ul>
+			)}
+			{confirmFor && (
+				<div className="provider-confirm" role="group" aria-labelledby={questionId}>
+					<p id={questionId} tabIndex={-1}>
+						{t("providers.accountRemoveConfirm", { label: confirmFor.label })}
+					</p>
+					<div className="provider-actions">
+						<Button
+							className="danger"
+							disabled={locked}
+							onClick={() => {
+								setConfirming(null);
+								onRemove(confirmFor);
+							}}
+						>
+							{t("providers.accountRemoveConfirmAction")}
+						</Button>
+						<Button onClick={() => setConfirming(null)}>{t("providers.accountRemoveCancel")}</Button>
+					</div>
+				</div>
+			)}
+		</section>
+	);
+}
+
+/** Trimmed endpoint values with the empty optional ones left out; errors per field id. */
+export function checkEndpointValues(
+	fields: readonly DesktopProviderEndpointField[],
+	values: Record<string, string>,
+): { values: Record<string, string>; errors: Record<string, string> } {
+	const clean: Record<string, string> = {};
+	const errors: Record<string, string> = {};
+	for (const field of fields) {
+		const value = (values[field.id] ?? "").trim();
+		if (!value) {
+			if (field.required) errors[field.id] = t("providers.fieldRequired", { label: field.label });
+			continue;
+		}
+		if (field.kind === "url" && !validEndpointUrl(value)) errors[field.id] = t("providers.fieldInvalidUrl");
+		clean[field.id] = value;
+	}
+	return { values: clean, errors };
+}
+
+/** The values a provider needs besides a credential (address, resource, account), from its catalog fields. */
+export function EndpointMethod({
+	row,
+	state,
+	locked,
+	onSave,
+	onRetry,
+	actions,
+}: {
+	row: ProviderRow;
+	state: ProviderEndpointState | null;
+	locked: boolean;
+	onSave(values: Record<string, string>): void;
+	onRetry(): void;
+	/** Shown after a save, such as Choose a model. */
+	actions?: ReactNode;
+}) {
+	const headingId = useId();
+	const formId = useId();
+	const fields = row.methods.endpoint?.fields ?? [];
+	const [values, setValues] = useState<Record<string, string>>({});
+	const [errors, setErrors] = useState<Record<string, string>>({});
+	const loaded = state?.status === "ready" ? state.endpoint : undefined;
+	useEffect(() => {
+		if (loaded) setValues({ ...loaded.values });
+	}, [loaded]);
+	const saving = state?.status === "saving";
+	return (
+		<form
+			className="provider-method provider-endpoint"
+			aria-labelledby={headingId}
+			noValidate
+			onSubmit={event => {
+				event.preventDefault();
+				if (locked || saving) return;
+				const checked = checkEndpointValues(fields, values);
+				setErrors(checked.errors);
+				if (Object.keys(checked.errors).length === 0) onSave(checked.values);
+			}}
+		>
+			<h4 id={headingId}>
+				{row.methods.keyless ? t("providers.endpointHeadingLocal") : t("providers.endpointHeading")}
+			</h4>
+			<p className="provider-hint">{t("providers.endpointHint")}</p>
+			{state?.status === "loading" && (
+				<p className="provider-hint" role="status">
+					{t("providers.endpointLoading")}
+				</p>
+			)}
+			{fields.map(field => {
+				const id = `${formId}-${field.id}`;
+				const error = errors[field.id];
+				const fromEnv = state?.endpoint?.source[field.id] === "env" && field.envVar;
+				return (
+					<div className="provider-field" key={field.id}>
+						<label htmlFor={id}>{field.label}</label>
+						<input
+							id={id}
+							type={field.kind === "url" ? "url" : "text"}
+							autoComplete="off"
+							spellCheck={false}
+							placeholder={field.placeholder}
+							value={values[field.id] ?? ""}
+							disabled={locked || saving}
+							required={field.required}
+							aria-invalid={error ? true : undefined}
+							aria-describedby={error ? `${id}-error` : fromEnv ? `${id}-source` : undefined}
+							onChange={event => {
+								const value = event.target.value;
+								setValues(previous => ({ ...previous, [field.id]: value }));
+								if (error) setErrors(previous => ({ ...previous, [field.id]: "" }));
+							}}
+						/>
+						{error ? (
+							<p className="provider-field-error" id={`${id}-error`} role="alert">
+								{error}
+							</p>
+						) : (
+							fromEnv && (
+								<p className="provider-hint" id={`${id}-source`}>
+									{t("providers.endpointFromEnv", { envVar: field.envVar ?? "" })}
+								</p>
+							)
+						)}
+					</div>
+				);
+			})}
+			<div className="provider-actions">
+				<Button type="submit" className="primary" disabled={locked || saving || fields.length === 0}>
+					{saving ? t("providers.endpointSaving") : t("providers.endpointSave")}
+				</Button>
+				{state?.status === "error" && !state.endpoint && (
+					<Button disabled={locked} onClick={onRetry}>
+						{t("providers.accountsRetry")}
+					</Button>
+				)}
+			</div>
+			{state?.error && <ErrorBanner>{state.error}</ErrorBanner>}
+			{state?.status === "saved" && (
+				<>
+					<p className="provider-flow-status" role="status">
+						{state.catalogRefreshed === false
+							? t("providers.endpointSavedNoRefresh")
+							: row.models > 0
+								? counted(row.models, "providers.endpointSavedModelsOne", "providers.endpointSavedModels")
+								: t("providers.endpointSaved")}
+					</p>
+					{actions}
+				</>
+			)}
+			<p className="provider-hint provider-secondary">{t("providers.endpointFileHint")}</p>
+		</form>
+	);
+}
+
+/** Credentials that only come from outside the app: what to do, with the catalog's hint as detail. */
+export function ExternalMethod({ row }: { row: ProviderRow }) {
+	const headingId = useId();
+	const hint = row.methods.external?.hint;
+	return (
+		<section className="provider-method provider-external" aria-labelledby={headingId}>
+			<h4 id={headingId}>{t("providers.externalHeading")}</h4>
+			<p>{t("providers.externalBody", { name: row.name })}</p>
+			{hint && <p className="provider-hint provider-secondary">{hint}</p>}
+			<p className="provider-hint">{t("providers.externalRestart")}</p>
+		</section>
+	);
+}
+
+/** A keyless local server: whether its models reached the catalog, and that nothing else is needed. */
+export function KeylessStatus({ row }: { row: ProviderRow }) {
+	const headingId = useId();
+	return (
+		<section className="provider-method provider-keyless" aria-labelledby={headingId}>
+			<h4 id={headingId}>{t("providers.keylessHeading")}</h4>
+			<p className="provider-keyless-status" data-detected={row.models > 0 ? "" : undefined}>
+				{row.models > 0
+					? counted(row.models, "providers.keylessDetectedOne", "providers.keylessDetected")
+					: row.methods.endpoint
+						? t("providers.keylessMissing", { name: row.name })
+						: t("providers.keylessMissingNoAddress", { name: row.name })}
+			</p>
+			<p className="provider-hint">{t("providers.keylessNoKey")}</p>
+		</section>
+	);
+}

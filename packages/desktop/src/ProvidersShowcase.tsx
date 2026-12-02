@@ -1,10 +1,28 @@
-import type { DesktopAuthProvider, DesktopAuthState, DesktopModel } from "@gajae-code/desktop-host/protocol";
+import type {
+	DesktopAuthAccount,
+	DesktopAuthProvider,
+	DesktopAuthState,
+	DesktopImportCandidate,
+	DesktopModel,
+	DesktopProviderPreset,
+} from "@gajae-code/desktop-host/protocol";
 import { useState } from "react";
 import { Button, Composer, Modal } from "./components";
 import { type MessageKey, t } from "./i18n";
+import { providerErrorText } from "./ProviderMethods";
 import { ProviderOnboardingNotice } from "./ProviderOnboardingNotice";
 import { type ProviderKeyState, ProvidersPanel, ProvidersSummary } from "./ProvidersPanel";
-import { normalizeApiKeyDraft, projectProviders, visibleFlow } from "./provider-status";
+import {
+	normalizeApiKeyDraft,
+	type ProviderAccountsState,
+	type ProviderCustomState,
+	type ProviderEndpointState,
+	type ProviderImportState,
+	type ProviderPresetsState,
+	type ProviderTool,
+	projectProviders,
+	visibleFlow,
+} from "./provider-status";
 
 // Every id below is a design fixture; nothing here reaches the host, the SDK or a provider.
 const fixtureProvider = (
@@ -22,29 +40,117 @@ const fixtureProvider = (
 	...overrides,
 });
 
+const keyMethod = { required: true, validates: true, envVars: ["DESIGN_EXAMPLE_API_KEY"] };
+
 function fixtureProviders(): DesktopAuthProvider[] {
 	return [
 		fixtureProvider("design-ready", "providers.showcaseNameReady", {
+			category: "api-key",
 			configured: true,
 			stored: true,
 			credentialKinds: ["api_key"],
+			canSignIn: false,
+			methods: { apiKey: keyMethod },
 		}),
 		fixtureProvider("design-subscription", "providers.showcaseNameSubscription", {
+			category: "subscription",
 			configured: true,
 			stored: true,
 			credentialKinds: ["oauth"],
+			methods: { signIn: { kind: "browser" }, apiKey: { ...keyMethod, validates: false, replacesSignIn: true } },
 		}),
-		fixtureProvider("design-local-gateway", "providers.showcaseNameGateway", { configured: true }),
-		fixtureProvider("design-configured-outside", "providers.showcaseNameOutside", { configured: true }),
-		fixtureProvider("design-korean-gateway", "providers.showcaseNameKorean"),
-		fixtureProvider("design-key-only", null, { canSignIn: false }),
-		fixtureProvider("design-browser-sign-in", "providers.showcaseNameBrowser", { canStoreKey: false }),
+		fixtureProvider("design-local-gateway", "providers.showcaseNameGateway", {
+			category: "gateway",
+			configured: true,
+		}),
+		fixtureProvider("design-configured-outside", "providers.showcaseNameOutside", {
+			category: "cloud",
+			configured: true,
+		}),
+		fixtureProvider("design-korean-gateway", "providers.showcaseNameKorean", { category: "gateway" }),
+		fixtureProvider("design-key-only", null, { category: "api-key", canSignIn: false }),
+		fixtureProvider("design-browser-sign-in", "providers.showcaseNameBrowser", {
+			category: "subscription",
+			canStoreKey: false,
+		}),
+		fixtureProvider("design-code-fallback", "providers.showcaseNameFallback", {
+			category: "subscription",
+			canStoreKey: false,
+			methods: { signIn: { kind: "browser", manualCodeFallback: true } },
+		}),
+		fixtureProvider("design-device", "providers.showcaseNameDevice", {
+			category: "subscription",
+			canStoreKey: false,
+			methods: { signIn: { kind: "device" } },
+		}),
+		fixtureProvider("design-key-page", "providers.showcaseNameKeyPage", {
+			category: "api-key",
+			methods: { signIn: { kind: "key-page" }, apiKey: { ...keyMethod, replacesSignIn: true } },
+		}),
+		fixtureProvider("design-cloud-gateway", "providers.showcaseNameEndpoint", {
+			category: "gateway",
+			canSignIn: false,
+			methods: {
+				apiKey: { ...keyMethod, validates: false },
+				endpoint: {
+					fields: [
+						{ id: "accountId", label: t("providers.showcaseFieldAccount"), required: true, kind: "text" },
+						{
+							id: "baseUrl",
+							label: t("providers.showcaseFieldAddress"),
+							required: false,
+							kind: "url",
+							placeholder: "https://gateway.example.invalid/v1",
+							envVar: "DESIGN_EXAMPLE_BASE_URL",
+						},
+					],
+				},
+			},
+		}),
+		fixtureProvider("design-local-server", "providers.showcaseNameLocal", {
+			category: "local",
+			canSignIn: false,
+			canStoreKey: false,
+			methods: {
+				keyless: true,
+				endpoint: {
+					fields: [
+						{
+							id: "baseUrl",
+							label: t("providers.showcaseFieldAddress"),
+							required: false,
+							kind: "url",
+							placeholder: "http://127.0.0.1:11434",
+						},
+					],
+				},
+			},
+		}),
+		fixtureProvider("design-local-missing", "providers.showcaseNameLocalMissing", {
+			category: "local",
+			canSignIn: false,
+			canStoreKey: false,
+			methods: { keyless: true },
+		}),
+		fixtureProvider("design-cloud-profile", "providers.showcaseNameCloudProfile", {
+			category: "cloud",
+			canSignIn: false,
+			canStoreKey: false,
+			methods: { external: { hint: t("providers.showcaseExternalHint") } },
+		}),
+		fixtureProvider("design-search", "providers.showcaseNameSearch", {
+			category: "search-tool",
+			canSignIn: false,
+		}),
 		fixtureProvider(
 			"design-provider-with-a-deliberately-long-identifier-for-wrapping-checks",
 			"providers.showcaseNameLong",
+			{ category: "api-key" },
 		),
 		...Array.from({ length: 18 }, (_, index) => ({
-			...fixtureProvider(`design-example-${String(index + 1).padStart(2, "0")}`, null),
+			...fixtureProvider(`design-example-${String(index + 1).padStart(2, "0")}`, null, {
+				category: index % 2 ? ("api-key" as const) : ("gateway" as const),
+			}),
 			name: t("providers.showcaseNameNumbered", { index: String(index + 1).padStart(2, "0") }),
 		})),
 	];
@@ -53,6 +159,7 @@ function fixtureProviders(): DesktopAuthProvider[] {
 const fixtureModels: DesktopModel[] = [
 	...["alpha", "beta", "gamma"].map(id => ["design-ready", id]),
 	["design-configured-outside", "delta"],
+	["design-local-server", "local-epsilon"],
 ].map(([provider, id]) => ({
 	id: `${provider}/${id}`,
 	name: `Design ${id}`,
@@ -72,8 +179,9 @@ const flow = (provider: string, status: DesktopAuthState["status"], extra: Parti
 
 interface FixtureState {
 	label: MessageKey;
-	group: "list" | "detail" | "flow";
+	group: "list" | "detail" | "flow" | "setup";
 	selected?: string;
+	tool?: ProviderTool;
 	query?: string;
 	loaded?: boolean;
 	loadError?: boolean;
@@ -81,6 +189,48 @@ interface FixtureState {
 	busy?: boolean;
 	flow?: DesktopAuthState;
 	keyState?: ProviderKeyState;
+	accounts?: ProviderAccountsState;
+	endpoint?: ProviderEndpointState;
+	importState?: ProviderImportState;
+	presets?: ProviderPresetsState;
+	customState?: ProviderCustomState;
+}
+
+const fixtureAccounts: DesktopAuthAccount[] = [
+	{ id: "DESIGN-ONLY-account-1", kind: "oauth", label: "design.person@example.invalid", active: true },
+	{ id: "DESIGN-ONLY-account-2", kind: "oauth", label: "Design Example Team", active: false },
+];
+
+const fixtureCandidates: DesktopImportCandidate[] = [
+	{
+		id: "DESIGN-ONLY-import-1",
+		provider: "design-subscription",
+		origin: "claude-code",
+		label: "design.person@example.invalid",
+	},
+	{ id: "DESIGN-ONLY-import-2", provider: "design-browser-sign-in", origin: "codex", label: "Design Example Team" },
+	{ id: "DESIGN-ONLY-import-3", provider: "design-key-page", origin: "kiro", label: "…9f3a" },
+];
+
+function fixturePresets(): DesktopProviderPreset[] {
+	return [
+		{
+			id: "design-preset-gateway",
+			name: t("providers.showcasePresetGateway"),
+			description: t("providers.showcasePresetGatewayDescription"),
+			compatibility: "openai",
+			baseUrl: "https://gateway.example.invalid/v1",
+			needsKey: true,
+		},
+		{
+			id: "design-preset-local",
+			name: t("providers.showcasePresetLocal"),
+			description: t("providers.showcasePresetLocalDescription"),
+			compatibility: "anthropic",
+			baseUrl: "http://127.0.0.1:8080",
+			needsKey: false,
+		},
+	];
 }
 
 function fixtureStates(): FixtureState[] {
@@ -213,6 +363,162 @@ function fixtureStates(): FixtureState[] {
 			selected: "design-ready",
 			keyState: { provider: "design-ready", status: "saved", catalogRefreshed: true },
 		},
+		{ label: "providers.showcaseStateFuzzySearch", group: "list", query: "dsign locl" },
+		{
+			label: "providers.showcaseStateAccounts",
+			group: "detail",
+			selected: "design-subscription",
+			accounts: { provider: "design-subscription", status: "ready", accounts: fixtureAccounts },
+		},
+		{
+			label: "providers.showcaseStateAccountsUnavailable",
+			group: "detail",
+			selected: "design-subscription",
+			accounts: {
+				provider: "design-subscription",
+				status: "error",
+				accounts: [],
+				error: providerErrorText("unavailable", ""),
+			},
+		},
+		{ label: "providers.showcaseStateDevice", group: "detail", selected: "design-device" },
+		{ label: "providers.showcaseStateKeyPage", group: "detail", selected: "design-key-page" },
+		{ label: "providers.showcaseStateFallbackHint", group: "detail", selected: "design-code-fallback" },
+		{
+			label: "providers.showcaseStateEndpoint",
+			group: "detail",
+			selected: "design-cloud-gateway",
+			endpoint: {
+				provider: "design-cloud-gateway",
+				status: "ready",
+				endpoint: {
+					provider: "design-cloud-gateway",
+					values: { accountId: "", baseUrl: "https://gateway.example.invalid/v1" },
+					source: { accountId: "default", baseUrl: "env" },
+				},
+			},
+		},
+		{ label: "providers.showcaseStateLocalDetected", group: "detail", selected: "design-local-server" },
+		{ label: "providers.showcaseStateLocalMissing", group: "detail", selected: "design-local-missing" },
+		{ label: "providers.showcaseStateExternalProfile", group: "detail", selected: "design-cloud-profile" },
+		{
+			label: "providers.showcaseStateCodeFallback",
+			group: "flow",
+			selected: "design-code-fallback",
+			flow: flow("design-code-fallback", "waiting", {
+				url: signInUrl,
+				prompt: {
+					id: "DESIGN-ONLY-prompt-fallback",
+					message: t("providers.showcaseFallbackMessage"),
+					kind: "code",
+					fallback: true,
+				},
+			}),
+		},
+		{
+			label: "providers.showcaseStateCodePrompt",
+			group: "flow",
+			selected: korean,
+			flow: flow(korean, "waiting", {
+				prompt: {
+					id: "DESIGN-ONLY-prompt-code",
+					message: t("providers.showcaseCodeMessage"),
+					placeholder: "123456",
+					kind: "code",
+				},
+			}),
+		},
+		{
+			label: "providers.showcaseStateProgress",
+			group: "flow",
+			selected: "design-device",
+			flow: flow("design-device", "waiting", {
+				url: "https://sign-in.example.invalid/device",
+				verificationCode: "WDJB-MJHT",
+				progress: t("providers.showcaseProgressMessage"),
+			}),
+		},
+		{
+			label: "providers.showcaseStateFailedCode",
+			group: "flow",
+			selected: korean,
+			flow: flow(korean, "error", { error: t("providers.showcaseFlowError"), errorCode: "network" }),
+		},
+		{
+			label: "providers.showcaseStateKeyRejected",
+			group: "flow",
+			selected: "design-ready",
+			keyState: {
+				provider: "design-ready",
+				status: "error",
+				error: providerErrorText("invalid_key", t("providers.showcaseNameReady")),
+				code: "invalid_key",
+			},
+		},
+		{
+			label: "providers.showcaseStateEndpointSaved",
+			group: "flow",
+			selected: "design-local-server",
+			endpoint: { provider: "design-local-server", status: "saved", catalogRefreshed: true },
+		},
+		{ label: "providers.showcaseStateImportStart", group: "setup", tool: "import" },
+		{
+			label: "providers.showcaseStateImportFound",
+			group: "setup",
+			tool: "import",
+			importState: { status: "found", candidates: fixtureCandidates },
+		},
+		{
+			label: "providers.showcaseStateImportNone",
+			group: "setup",
+			tool: "import",
+			importState: { status: "found", candidates: [] },
+		},
+		{
+			label: "providers.showcaseStateImportApplied",
+			group: "setup",
+			tool: "import",
+			importState: {
+				status: "applied",
+				candidates: fixtureCandidates,
+				results: [
+					{ id: "DESIGN-ONLY-import-1", provider: "design-subscription", outcome: "imported" },
+					{ id: "DESIGN-ONLY-import-2", provider: "design-browser-sign-in", outcome: "skipped-existing" },
+					{ id: "DESIGN-ONLY-import-3", provider: "design-key-page", outcome: "failed" },
+				],
+			},
+		},
+		{
+			label: "providers.showcaseStateImportUnavailable",
+			group: "setup",
+			tool: "import",
+			importState: { status: "error", candidates: [], error: providerErrorText("unavailable", "") },
+		},
+		{
+			label: "providers.showcaseStateCustom",
+			group: "setup",
+			tool: "custom",
+			presets: { status: "ready", presets: fixturePresets() },
+		},
+		{
+			label: "providers.showcaseStateCustomAdded",
+			group: "setup",
+			tool: "custom",
+			presets: { status: "ready", presets: fixturePresets() },
+			customState: {
+				status: "saved",
+				source: "custom",
+				provider: "design-ready",
+				name: t("providers.showcaseNameReady"),
+				catalogRefreshed: true,
+			},
+		},
+		{
+			label: "providers.showcaseStateCustomUnavailable",
+			group: "setup",
+			tool: "custom",
+			presets: { status: "error", presets: [], error: providerErrorText("unavailable", "") },
+		},
 	];
 }
 
@@ -220,11 +526,13 @@ const groupLabels: Record<FixtureState["group"], MessageKey> = {
 	list: "providers.showcaseGroupList",
 	detail: "providers.showcaseGroupDetail",
 	flow: "providers.showcaseGroupFlow",
+	setup: "providers.showcaseGroupSetup",
 };
 
 /** One panel instance with its own step, query and key state, reset whenever the fixture changes. */
 function FixturePanel({ state, onLocal, onDone }: { state: FixtureState; onLocal(): void; onDone(): void }) {
 	const [selected, setSelected] = useState<string | null>(state.selected ?? null);
+	const [tool, setTool] = useState<ProviderTool | null>(state.tool ?? null);
 	const [query, setQuery] = useState(state.query ?? "");
 	const [keyState, setKeyState] = useState<ProviderKeyState | null>(state.keyState ?? null);
 	const owned = new Set([flowId]);
@@ -254,6 +562,23 @@ function FixturePanel({ state, onLocal, onDone }: { state: FixtureState; onLocal
 			}}
 			onOpenUrl={onLocal}
 			onDone={onDone}
+			tool={tool}
+			onTool={setTool}
+			accounts={state.accounts ?? null}
+			onRetryAccounts={onLocal}
+			onRemoveAccount={onLocal}
+			endpoint={state.endpoint ?? null}
+			onRetryEndpoint={onLocal}
+			onSaveEndpoint={onLocal}
+			importState={state.importState ?? null}
+			onDiscoverImports={onLocal}
+			onApplyImports={onLocal}
+			presets={state.presets ?? { status: "ready", presets: fixturePresets() }}
+			onRetryPresets={onLocal}
+			customState={state.customState ?? null}
+			onAddPreset={onLocal}
+			onAddCustom={onLocal}
+			onChooseModel={onLocal}
 		/>
 	);
 }
@@ -267,7 +592,7 @@ function FixtureProvidersPanel() {
 	return (
 		<>
 			<p className="fixture-note muted">{t("providers.showcaseNote")}</p>
-			{(["list", "detail", "flow"] as const).map(group => (
+			{(["list", "detail", "flow", "setup"] as const).map(group => (
 				<div className="actions" role="group" aria-label={t(groupLabels[group])} key={group}>
 					<strong>{t(groupLabels[group])}</strong>
 					{states

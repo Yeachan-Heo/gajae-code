@@ -1016,6 +1016,49 @@ summary { cursor: pointer; padding: 8px 0; overflow-wrap: anywhere; }
    where the focus halo takes the error hue instead of the accent. */
 .provider-key input[aria-invalid="true"] { border-color: var(--status-error); }
 .provider-key input[aria-invalid="true"]:focus-visible { border-color: var(--status-error); box-shadow: 0 0 0 3px color-mix(in srgb, var(--status-error) 45%, transparent); }
+.providers-panel :is(.provider-endpoint, .provider-custom) input[aria-invalid="true"] { border-color: var(--status-error); }
+/* A secret field and its show/hide toggle share one row slot, so the toggle never takes the narrow
+   layout's full-width button line. */
+.provider-secret { flex: 1 1 12rem; min-width: 0; display: flex; align-items: center; gap: 0.25rem; }
+.provider-secret > input { flex: 1 1 auto; }
+.provider-reveal { flex: none; min-height: 34px; padding: 0 0.5rem; color: var(--muted); }
+.provider-reveal > svg { width: 1rem; height: 1rem; }
+.provider-secondary { overflow-wrap: anywhere; }
+.provider-field { display: grid; gap: 0.25rem; min-width: 0; margin: 0; padding: 0; border: 0; }
+.provider-field > label, .provider-field > legend { margin: 0; padding: 0; font-size: 0.8125rem; }
+.provider-segmented { display: flex; flex-wrap: wrap; gap: 0.25rem 1rem; }
+.provider-segmented > legend { flex: 1 1 100%; margin-bottom: 0.25rem; }
+.provider-choice { display: flex; align-items: center; gap: 0.5rem; margin: 0; min-width: 0; font-size: 0.8125rem; }
+.provider-choice > input { flex: none; width: auto; min-height: 0; margin: 0; box-shadow: none; accent-color: var(--accent); }
+.provider-choices { display: grid; gap: 0.5rem; margin: 0; padding: 0; border: 0; min-width: 0; }
+.provider-choices > .provider-choice { align-items: flex-start; padding: 0.5rem 0.625rem; border: 1px solid var(--border-soft); border-radius: var(--radius-sm); background: var(--card); }
+.provider-choices > .provider-choice > input { margin-top: 0.2rem; }
+.provider-choice-main { display: grid; gap: 2px; min-width: 0; }
+.provider-choice-main > small { overflow-wrap: anywhere; }
+/* A confirmation that something saved elsewhere is replaced or removed: amber, the question focused. */
+.provider-confirm { display: grid; gap: 0.5rem; min-width: 0; padding: 0.75rem; border: 1px solid color-mix(in srgb, var(--status-waiting) 45%, var(--border-soft)); border-radius: var(--radius-md); background: color-mix(in srgb, var(--status-waiting) 8%, var(--card)); }
+.provider-confirm > h5 { display: flex; align-items: center; gap: 0.375rem; color: var(--status-waiting); font-size: 0.8125rem; font-weight: 600; }
+.provider-confirm > h5 > svg { flex: none; width: 1rem; height: 1rem; }
+.provider-confirm > p:focus-visible { outline: none; }
+.provider-account-list { display: grid; gap: 0.375rem; margin: 0; padding: 0; list-style: none; min-width: 0; }
+.provider-account { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 0.5rem 0.75rem; min-width: 0; padding: 0.5rem 0.625rem; border: 1px solid var(--border-soft); border-radius: var(--radius-sm); background: var(--card); }
+.provider-account-main { flex: 1 1 12rem; display: grid; gap: 0.25rem; justify-items: start; min-width: 0; }
+.provider-account-main > strong { overflow-wrap: anywhere; }
+.provider-account[data-outcome="failed"] .provider-hint { color: var(--provider-error-ink); }
+.provider-preset { min-width: 0; }
+.provider-preset-form { display: grid; gap: 0.5rem; padding: 0.625rem; border: 1px solid var(--border-soft); border-radius: var(--radius-sm); background: var(--card); }
+.provider-presets { display: grid; gap: 0.5rem; min-width: 0; }
+.provider-presets > h4 { font-size: 0.8125rem; }
+.provider-step { display: grid; gap: 0.75rem; min-width: 0; }
+.provider-step > h3 { font-size: 1rem; }
+.provider-keyless-status { font-size: 0.8125rem; }
+.provider-keyless-status[data-detected] { color: var(--status-done); }
+.provider-disclosure { justify-self: start; color: var(--muted); }
+.provider-disclosure > svg { width: 1rem; height: 1rem; }
+.provider-progress { overflow-wrap: anywhere; }
+/* The list's footer actions read as links on one wrapping line, so the pinned footer stays short. */
+.provider-footer { display: flex; flex-wrap: wrap; gap: 0.25rem 1rem; }
+.provider-footer > .provider-link { font-size: 0.75rem; }
 .provider-actions { display: flex; flex-wrap: wrap; gap: 0.5rem; }
 .provider-blocked { display: flex; flex-wrap: wrap; align-items: center; gap: 0.25rem 0.5rem; padding: 0.625rem 0.75rem; border-radius: var(--radius-sm); background: var(--surface-2); color: var(--muted); font-size: 0.8125rem; }
 .provider-link { min-height: 0; padding: 0; color: var(--accent); text-decoration: underline; text-underline-offset: 3px; }

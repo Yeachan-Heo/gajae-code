@@ -2,14 +2,19 @@ import { describe, expect, test } from "bun:test";
 import type { DesktopAuthProvider, DesktopAuthState, DesktopModel } from "@gajae-code/desktop-host/protocol";
 import {
 	type ConversationCatalog,
+	customProviderId,
 	filterProviders,
 	flowOutcome,
+	groupByCategory,
 	normalizeApiKeyDraft,
 	type ProviderGroups,
 	projectProviders,
+	providerMethods,
 	safeAuthorizationUrl,
+	searchProviders,
 	settledCatalogAnswer,
 	shouldShowProviderOnboarding,
+	validEndpointUrl,
 	visibleFlow,
 } from "../src/provider-status";
 
@@ -130,6 +135,70 @@ describe("provider status projection", () => {
 		});
 		expect(filterProviders(groups, "   ")).toBe(groups);
 		expect(order(filterProviders(groups, "nothing-matches"))).toEqual({ connected: [], available: [] });
+	});
+
+	test("a loose query finds a typo or abbreviation inside one word, best match first", () => {
+		const groups = projectProviders(
+			[
+				provider("amazon-bedrock", { name: "Amazon Bedrock", category: "cloud" }),
+				provider("openai", { name: "OpenAI API", category: "api-key" }),
+				provider("ollama", { name: "Ollama", category: "local" }),
+				provider("bedrock-gateway", { name: "Bedrock Gateway", category: "gateway" }),
+			],
+			[],
+			null,
+			new Set(),
+		);
+		expect(searchProviders(groups, "bedrok").map(row => row.id)).toEqual(["amazon-bedrock", "bedrock-gateway"]);
+		// A word that starts with the term beats a term found only inside a word.
+		expect(searchProviders(groups, "bedrock").map(row => row.id)).toEqual(["amazon-bedrock", "bedrock-gateway"]);
+		expect(searchProviders(groups, "oai").map(row => row.id)).toEqual(["openai"]);
+		// Every term must match, and a category id is searchable.
+		expect(searchProviders(groups, "local oll").map(row => row.id)).toEqual(["ollama"]);
+		// A loose match stays inside one word: a term with a separator must appear as written.
+		expect(searchProviders(groups, "no-such-provider")).toEqual([]);
+		expect(searchProviders(groups, "b")).toHaveLength(2);
+	});
+
+	test("groups the rest by category in list order, uncategorized rows last", () => {
+		const groups = projectProviders(
+			[
+				provider("search", { category: "search-tool" }),
+				provider("legacy"),
+				provider("sub", { category: "subscription" }),
+				provider("local", { category: "local" }),
+			],
+			[],
+			null,
+			new Set(),
+		);
+		expect(groupByCategory(groups.available).map(group => [group.category, group.rows.map(row => row.id)])).toEqual([
+			["subscription", ["sub"]],
+			["local", ["local"]],
+			["search-tool", ["search"]],
+			[undefined, ["legacy"]],
+		]);
+	});
+
+	test("reads methods from the Host, or from what an older Host admits", () => {
+		expect(providerMethods(provider("both"))).toEqual({
+			signIn: { kind: "browser" },
+			apiKey: { required: true, validates: false, envVars: [], replacesSignIn: true },
+		});
+		expect(providerMethods(provider("key", { canSignIn: false })).signIn).toBeUndefined();
+		const keyless = { keyless: true as const };
+		const row = projectProviders([provider("local", { methods: keyless })], [], null, new Set()).available[0]!;
+		expect(row).toMatchObject({ methods: keyless, canSignIn: false, canStoreKey: false });
+	});
+
+	test("derives a custom provider id and accepts only http(s) endpoint addresses", () => {
+		expect(customProviderId("  My Company Gateway!  ")).toBe("my-company-gateway");
+		expect(customProviderId("Café LLM")).toBe("cafe-llm");
+		expect(customProviderId("한국어")).toBe("");
+		for (const ok of ["https://llm.example.com/v1", "http://127.0.0.1:11434"])
+			expect(validEndpointUrl(ok)).toBe(true);
+		for (const bad of ["llm.example.com", "ftp://x.example", "https://user:pw@x.example", ""])
+			expect(validEndpointUrl(bad)).toBe(false);
 	});
 
 	test("normalizes API key drafts with the SDK's storage rule", () => {
