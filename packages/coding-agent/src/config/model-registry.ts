@@ -172,10 +172,12 @@ function redactDiscoveryUrl(value: string | URL): string {
 
 /**
  * Scrub resolved credential material from a discovery failure before it is
- * published to discovery state, cache provenance, or the logger. Returns a
- * scrubbed copy with read-only properties preserved; never mutates a read-only
- * error. For DOMException errors (e.g. AbortSignal.timeout), preserves the
- * name so error.name classification (e.g. TimeoutError) still works.
+ * published to discovery state, cache provenance, or the logger. An Error that
+ * carries no secret is returned untouched. Otherwise its message, stack and
+ * cause are redacted in place to preserve class/identity; when the error does
+ * not allow that (an `AbortSignal.timeout` DOMException has a read-only
+ * `message`, a frozen Error rejects every write), a redacted plain-Error copy
+ * that keeps `name` and transport codes is returned instead (#8192).
  */
 export function scrubDiscoveryError(error: unknown, secrets: ReadonlyArray<string | undefined>): unknown {
 	const redact = (text: string): string => {
@@ -186,69 +188,35 @@ export function scrubDiscoveryError(error: unknown, secrets: ReadonlyArray<strin
 		return scrubbed;
 	};
 	if (error instanceof Error) {
-		const seen = new Set<Error>();
 		const scrubbed = new Map<Error, Error>();
-
 		const scrubError = (current: Error): Error => {
-			if (seen.has(current)) return scrubbed.get(current) ?? current;
-			seen.add(current);
-
-			// Try to mutate in place first (for backward compatibility with writable errors)
+			const known = scrubbed.get(current);
+			if (known) return known;
+			scrubbed.set(current, current);
+			const message = redact(current.message);
+			const stack = typeof current.stack === "string" ? redact(current.stack) : current.stack;
+			const cause =
+				current.cause instanceof Error
+					? scrubError(current.cause)
+					: typeof current.cause === "string"
+						? redact(current.cause)
+						: current.cause;
+			if (message === current.message && stack === current.stack && cause === current.cause) return current;
 			try {
-				current.message = redact(current.message);
-				if (typeof current.stack === "string") current.stack = redact(current.stack);
-				if (current.cause instanceof Error) current.cause = scrubError(current.cause);
-				else if (typeof current.cause === "string") current.cause = redact(current.cause);
-				scrubbed.set(current, current);
+				if (message !== current.message) current.message = message;
+				if (stack !== current.stack) current.stack = stack;
+				if (cause !== current.cause) current.cause = cause;
 				return current;
-			} catch (assignmentError) {
-				// Error has read-only properties; create a scrubbed copy instead
-				if (assignmentError instanceof TypeError && String(assignmentError).includes("readonly")) {
-					// Create a new Error-like object that preserves the name
-					const copy = new Error(redact(current.message));
-					// Preserve the name for DOMException classification (e.g. TimeoutError)
-					Object.defineProperty(copy, "name", { value: current.name });
-					if (typeof current.stack === "string") {
-						try {
-							copy.stack = redact(current.stack);
-						} catch {
-							// stack may also be read-only
-						}
-					}
-					// Preserve error codes and other properties
-					for (const field of ["code", "errno", "errorCode", "transportCode"]) {
-						try {
-							const value = Reflect.get(current, field);
-							if (value !== undefined) {
-								Object.defineProperty(copy, field, { value });
-							}
-						} catch {
-							// Skip properties that can't be read
-						}
-					}
-					// Scrub and preserve the cause
-					if (current.cause instanceof Error) {
-						try {
-							Object.defineProperty(copy, "cause", {
-								value: scrubError(current.cause),
-							});
-						} catch {
-							// cause may be read-only; keep undefined
-						}
-					} else if (typeof current.cause === "string") {
-						try {
-							Object.defineProperty(copy, "cause", {
-								value: redact(current.cause),
-							});
-						} catch {
-							// cause may be read-only; keep undefined
-						}
-					}
-					scrubbed.set(current, copy);
-					return copy;
+			} catch {
+				const copy = new Error(message, cause === undefined ? undefined : { cause });
+				copy.name = current.name;
+				copy.stack = stack;
+				for (const field of ["code", "errno", "errorCode", "transportCode"]) {
+					const value: unknown = Reflect.get(current, field);
+					if (value !== undefined) Reflect.set(copy, field, value);
 				}
-				// Not a readonly error; re-throw
-				throw assignmentError;
+				scrubbed.set(current, copy);
+				return copy;
 			}
 		};
 		return scrubError(error);

@@ -183,34 +183,65 @@ describe("runtime models-list discovery hardening", () => {
 		expect(scrubDiscoveryError("plain sk-hardened text", ["sk-hardened"])).toBe("plain [redacted] text");
 	});
 
-	test("scrubDiscoveryError handles read-only errors (e.g. AbortSignal.timeout DOMException) without throwing", async () => {
-		// Create a real AbortSignal.timeout error which has read-only message
+	test("records a read-only timeout DOMException as the discovery failure (#8192)", async () => {
+		const warn = vi.spyOn(logger, "warn").mockImplementation(() => {});
 		const signal = AbortSignal.timeout(1);
 		await Bun.sleep(20);
-		if (!signal.aborted || signal.reason.name !== "TimeoutError") throw new Error("Timeout setup failed");
-		const original = signal.reason as Error;
+		const timeout = signal.reason as DOMException;
+		expect(timeout.name).toBe("TimeoutError");
+		using _hook = hookFetch(() => {
+			throw timeout;
+		});
+		try {
+			const registry = new ModelRegistryImpl(authStorage, modelsPath);
+			await registry.refreshProvider("hardened");
+			const state = registry.getProviderDiscoveryState("hardened");
+			expect(state?.status).toBe("unavailable");
+			expect(state?.error ?? "").toContain(timeout.message);
+			expect(state?.error ?? "").not.toContain("readonly");
+			expect(state?.error ?? "").not.toContain("read only");
+		} finally {
+			warn.mockRestore();
+		}
+	});
 
-		// Direct read-only error should not throw
-		const scrubbedDirect = scrubDiscoveryError(original, []) as Error;
-		expect(scrubbedDirect.name).toBe("TimeoutError");
-		expect(scrubbedDirect.message).toContain("timed out");
-		// Should preserve the error so it can be classified by error.name
-		expect(scrubbedDirect instanceof Error).toBe(true);
+	test("redacts the bearer from a frozen transport error instead of masking it (#8192)", async () => {
+		const warn = vi.spyOn(logger, "warn").mockImplementation(() => {});
+		const frozen = new Error("socket hang up (Authorization: Bearer sk-hardened)");
+		void frozen.stack;
+		Object.freeze(frozen);
+		using _hook = hookFetch(() => {
+			throw frozen;
+		});
+		try {
+			const registry = new ModelRegistryImpl(authStorage, modelsPath);
+			await registry.refreshProvider("hardened");
+			const state = registry.getProviderDiscoveryState("hardened");
+			expect(state?.status).toBe("unavailable");
+			expect(state?.error ?? "").toContain("socket hang up");
+			expect(state?.error ?? "").not.toContain("sk-hardened");
+			expect(JSON.stringify(warn.mock.calls)).not.toContain("sk-hardened");
+		} finally {
+			warn.mockRestore();
+		}
+	});
 
-		// Nested read-only error should also not throw
-		const nested = new Error("outer discovery failure", { cause: original });
-		const scrubbedNested = scrubDiscoveryError(nested, []) as Error;
-		expect(scrubbedNested.message).toBe("outer discovery failure");
-		expect(scrubbedNested.cause).toBeDefined();
-		const cause = scrubbedNested.cause as Error;
-		expect(cause.name).toBe("TimeoutError");
-		expect(cause.message).toContain("timed out");
+	test("scrubDiscoveryError keeps a secret-free read-only error and copies one that needs redaction", async () => {
+		const signal = AbortSignal.timeout(1);
+		await Bun.sleep(20);
+		const timeout = signal.reason as DOMException;
+		expect(scrubDiscoveryError(timeout, ["sk-hardened"])).toBe(timeout);
 
-		// Test with a frozen Error object
-		const frozenError = Object.freeze(new Error("frozen error"));
-		const scrubbedFrozen = scrubDiscoveryError(frozenError, ["secret"]) as Error;
-		expect(scrubbedFrozen.message).toBe("frozen error");
-		expect(scrubbedFrozen instanceof Error).toBe(true);
+		const inner = Object.freeze(Object.assign(new Error("refused sk-hardened"), { code: "ECONNREFUSED" }));
+		const outer = new Error("discovery failed", { cause: inner });
+		const scrubbed = scrubDiscoveryError(outer, ["sk-hardened"]) as Error;
+		expect(scrubbed).toBe(outer);
+		const cause = scrubbed.cause as Error & { code?: string };
+		expect(cause).not.toBe(inner);
+		expect(cause.message).toBe("refused [redacted]");
+		expect(cause.stack ?? "").not.toContain("sk-hardened");
+		expect(cause.code).toBe("ECONNREFUSED");
+		expect(inner.message).toBe("refused sk-hardened");
 	});
 
 	test("treats malformed and non-JSON bodies as unavailable without publishing cache", async () => {

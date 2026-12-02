@@ -1,3 +1,3 @@
 ### Fixed
 
-- `scrubDiscoveryError` now handles read-only errors (e.g., `AbortSignal.timeout` DOMException) without throwing `TypeError`. The function creates a scrubbed copy that preserves the error name and structure, so discovery timeouts are correctly recorded instead of being masked by assignment errors.
+- Model discovery now records a local server's discovery timeout (and other read-only or frozen transport errors) as the failure reason instead of "Attempted to assign to readonly property" (#8192).
