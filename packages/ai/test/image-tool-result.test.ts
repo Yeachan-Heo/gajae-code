@@ -401,8 +401,6 @@ describe("Tool Results with Images", () => {
 		);
 	});
 
-
-
 	describe("OpenAI Codex Provider", () => {
 		it.skipIf(!openaiCodexToken)(
 			"gpt-5.2-codex - should handle tool result with only image",

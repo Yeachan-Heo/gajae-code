@@ -865,7 +865,6 @@ async function getOAuthAccessFromStorage(provider: OAuthProvider): Promise<OAuth
 	}
 }
 
-
 /**
  * Extract accountId from a OpenAI code backend JWT access token.
  */
@@ -929,9 +928,7 @@ async function generateModels() {
 		allModels.push(CLOUDFLARE_FALLBACK_MODEL);
 	}
 
-	const specialDiscoverySources = [
-		{ label: "OpenAI code", fetch: fetchCodexDiscoveryModels },
-	] as const;
+	const specialDiscoverySources = [{ label: "OpenAI code", fetch: fetchCodexDiscoveryModels }] as const;
 	const specialDiscoveries = await Promise.all(
 		specialDiscoverySources.map(async source => ({
 			label: source.label,

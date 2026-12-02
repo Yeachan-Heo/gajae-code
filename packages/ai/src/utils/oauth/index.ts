@@ -514,9 +514,7 @@ export async function getOAuthApiKey(
 	}
 	// For providers that need request-time credential metadata, return JSON.
 	const needsStructuredApiKey =
-		provider === "github-copilot" ||
-		provider === "google-gemini-cli" ||
-		provider === "kiro";
+		provider === "github-copilot" || provider === "google-gemini-cli" || provider === "kiro";
 	const apiKey = needsStructuredApiKey
 		? JSON.stringify({
 				token: creds.access,

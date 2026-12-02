@@ -80,12 +80,6 @@ export interface UsageReport {
 	raw?: unknown;
 }
 
-
-
-
-
-
-
 function usedFractionOf(limit: UsageLimit): number {
 	const { amount } = limit;
 	if (amount.usedFraction !== undefined) return amount.usedFraction;

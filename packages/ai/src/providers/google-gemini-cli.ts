@@ -102,8 +102,6 @@ function isClaudeModel(modelId: string): boolean {
 	return modelId.toLowerCase().includes("claude");
 }
 
-
-
 function shouldInjectClaudeSystemInstruction(modelId: string): boolean {
 	const normalized = modelId.toLowerCase();
 	return normalized.includes("claude") || normalized.includes("gemini-3");
@@ -203,10 +201,7 @@ export function parseGeminiCliCredentials(apiKeyRaw: string): ParsedGeminiCliCre
 	};
 }
 
-export function shouldRefreshGeminiCliCredentials(
-	expiresAt: number | undefined,
-	nowMs = Date.now(),
-): boolean {
+export function shouldRefreshGeminiCliCredentials(expiresAt: number | undefined, nowMs = Date.now()): boolean {
 	if (expiresAt === undefined) {
 		return false;
 	}
@@ -788,10 +783,6 @@ export const streamGoogleGeminiCli: StreamFunction<"google-gemini-cli"> = (
 	return stream;
 };
 
-
-
-
-
 export function buildRequest(
 	model: Model<"google-gemini-cli">,
 	context: Context,
@@ -865,8 +856,6 @@ export function buildRequest(
 			};
 		}
 	}
-
-
 
 	return {
 		project: projectId,

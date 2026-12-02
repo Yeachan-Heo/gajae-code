@@ -1521,10 +1521,6 @@ describe("Generate E2E Tests", () => {
 		);
 	});
 
-
-
-
-
 	describe("OpenAI Codex Provider (gpt-5.2-codex)", () => {
 		const llm = getBundledModel("openai-codex", "gpt-5.2-codex");
 

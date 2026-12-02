@@ -230,8 +230,7 @@ describe("Context overflow error handling", () => {
 	// Tests both Gemini and Anthropic models via Antigravity
 	// =============================================================================
 
-	describe("Google Antigravity (OAuth)", () => {
-	});
+	describe("Google Antigravity (OAuth)", () => {});
 
 	// =============================================================================
 	// OpenAI code provider (OAuth)

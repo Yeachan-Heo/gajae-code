@@ -19,5 +19,3 @@ export const getGeminiCliHeaders = (modelId?: string) => ({
 	"User-Agent": getGeminiCliUserAgent(modelId),
 	"Client-Metadata": "ideType=IDE_UNSPECIFIED,platform=PLATFORM_UNSPECIFIED,pluginType=GEMINI",
 });
-
-
