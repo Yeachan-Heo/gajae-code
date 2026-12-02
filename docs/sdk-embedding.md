@@ -451,7 +451,7 @@ auth catalog (`getProviderAuthDescriptor`): `displayName`, `category`
   when a pasted code can replace the browser callback);
 - `apiKey` (`required`, `validates`, `envVars`, and `replacesSignIn` when the
   provider also signs in). It is absent where a stored key is never used:
-  `openai-codex`, `openai-codex-device`, `google-gemini-cli`,
+  `openai-codex`, `openai-codex-device`,
   `amazon-bedrock`, `perplexity`, `opencodex`, `devin`;
 - `endpoint.fields` for values besides a credential (base URL, Azure resource,
   Cloudflare account and gateway);

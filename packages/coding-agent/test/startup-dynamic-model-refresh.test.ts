@@ -233,13 +233,13 @@ describe("startup dynamic model refresh", () => {
 	test("disabled built-in dynamic providers are omitted from refreshable ids and suppress refresh", async () => {
 		using tempDir = TempDir.createSync("@gjc-startup-builtin-disabled-");
 		const authStorage = await AuthStorage.create(path.join(tempDir.path(), "auth.db"));
-		const settings = Settings.isolated({ disabledProviders: ["google-gemini-cli"] });
+		const settings = Settings.isolated({ disabledProviders: ["google"] });
 		const registry = new ModelRegistry(authStorage, path.join(tempDir.path(), "models.yml"), settings);
 		try {
-			expect(registry.getRefreshableProviders()).not.toContain("google-gemini-cli");
+			expect(registry.getRefreshableProviders()).not.toContain("google");
 			const refreshSpy = vi.spyOn(registry, "refreshProvider").mockResolvedValue(undefined);
 			const refreshed = await refreshMissingQualifiedModelProviders(
-				"google-gemini-cli/gemini-3.8-flash-tiered",
+				"google/gemini-3.8-flash-tiered",
 				registry,
 			);
 			expect(refreshed).toBe(false);
@@ -250,7 +250,7 @@ describe("startup dynamic model refresh", () => {
 		}
 	});
 
-	test("credential-less antigravity refresh does not prune the existing catalog", async () => {
+	test("credential-less google refresh does not prune the existing catalog", async () => {
 		using tempDir = TempDir.createSync("@gjc-startup-builtin-noauth-");
 		const authStorage = await AuthStorage.create(path.join(tempDir.path(), "auth.db"));
 		const registry = new ModelRegistry(authStorage, path.join(tempDir.path(), "models.yml"));
@@ -258,12 +258,12 @@ describe("startup dynamic model refresh", () => {
 			const beforeAll = registry.getAll().map(entry => `${entry.provider}/${entry.id}`);
 			const beforeAvailable = registry.getAvailable().map(entry => `${entry.provider}/${entry.id}`);
 			expect(beforeAll).not.toEqual([]);
-			await registry.refreshProvider("google-gemini-cli", "online-if-uncached");
+			await registry.refreshProvider("google", "online-if-uncached");
 			const afterAll = registry.getAll().map(entry => `${entry.provider}/${entry.id}`);
 			const afterAvailable = registry.getAvailable().map(entry => `${entry.provider}/${entry.id}`);
 			expect(afterAll).toEqual(beforeAll);
 			expect(afterAvailable).toEqual(beforeAvailable);
-			expect(registry.find("google-gemini-cli", "gemini-3.8-flash-tiered")).toBeUndefined();
+			expect(registry.find("google", "gemini-3.8-flash-tiered")).toBeUndefined();
 		} finally {
 			await registry.dispose();
 			authStorage.close();

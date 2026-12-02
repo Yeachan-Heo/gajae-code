@@ -99,38 +99,5 @@ describe("schema compatibility validation", () => {
 		expect(hasRule(compatibility, "google-forbidden-key")).toBe(true);
 	});
 
-	it("validates Cloud Code Assist Claude schemas after normalization", () => {
-		const prepared = normalizeSchemaForCCA({
-			type: "object",
-			properties: {
-				mode: { anyOf: [{ const: "fast" }, { const: "safe" }, { type: "null" }] },
-			},
-			required: ["mode"],
-		});
 
-		const compatibility = validateSchemaCompatibility(prepared, "cloud-code-assist-claude");
-		expect(compatibility.compatible).toBe(true);
-		expect(compatibility.violations).toEqual([]);
-	});
-
-	it("reports Cloud Code Assist residual incompatibilities", () => {
-		const compatibility = validateSchemaCompatibility(
-			{
-				type: "object",
-				properties: {
-					value: {
-						nullable: true,
-						anyOf: [{ type: "string" }, { type: "null" }],
-					},
-				},
-				required: ["value"],
-			},
-			"cloud-code-assist-claude",
-		);
-
-		expect(compatibility.compatible).toBe(false);
-		expect(hasRule(compatibility, "cca-nullable-key")).toBe(true);
-		expect(hasRule(compatibility, "cca-combiner")).toBe(true);
-		expect(hasRule(compatibility, "cca-null-type")).toBe(true);
-	});
 });

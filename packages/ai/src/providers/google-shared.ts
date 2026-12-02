@@ -493,8 +493,7 @@ export function nextToolCallId(name: string): string {
 
 /**
  * Push the appropriate `text_end` / `thinking_end` event for the given block.
- * Shared between the SDK-backed stream consumer and the gemini-cli SSE consumer so
- * the end-of-block event shape stays in lockstep.
+ * Event shapes stay in lockstep across different stream consumers.
  */
 export function pushBlockEndEvent(
 	block: TextContent | ThinkingContent,

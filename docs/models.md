@@ -148,7 +148,6 @@ modelBindings:
 - `anthropic-messages`
 - `google-generative-ai`
 - `google-vertex`
-- `google-gemini-cli`
 - `ollama-chat`
 - `cursor-agent`
 - `devin-acp`
@@ -352,9 +351,9 @@ Built-in profiles are grouped by provider mix and tier:
 
 GLM-5.3 always enables thinking and accepts only `low`, `high`, and `max`; `max` is the provider default and is recommended for coding. The GLM tiers preserve the former role ordering by collapsing `minimal`/`low` to `low`, `medium`/`high` to `high`, and `xhigh` to `max`. GLM-5.3-Flash keeps the same text contract (per z.ai docs, its text parameters are consistent with GLM-5.3 with a 1M-token context window) and now backs the high-volume lanes of the GLM tiers: `glm-eco` runs default, executor, and planner on `glm-5.3-flash:low` while critic and architect stay on `glm-5.3:high`; `glm-medium` and `glm-pro` keep every role on `glm-5.3` except the executor, which uses `glm-5.3-flash:low` (Medium) and `glm-5.3-flash:high` (Pro).
 
-Gemini 3.7 Flash is bundled wherever Gemini 3.6 Flash already was (`google/gemini-3.7-flash`, `google-gemini-cli/gemini-3.7-flash`, Copilot, Antigravity effort variants, OpenCode Zen, OpenRouter, Vercel AI Gateway, Cursor, and the other 3.6 Flash gateways). First-class Google transports use `google-level` thinking and accept only `low`, `medium`, and `high`; `minimal` is rejected because the official Gemini API returns an error. Provider defaults stay on the existing Pro-class models.
+Gemini 3.7 Flash is bundled wherever Gemini 3.6 Flash already was (`google/gemini-3.7-flash`, Copilot, Antigravity effort variants, OpenCode Zen, OpenRouter, Vercel AI Gateway, Cursor, and the other 3.6 Flash gateways). First-class Google transports use `google-level` thinking and accept only `low`, `medium`, and `high`; `minimal` is rejected because the official Gemini API returns an error. Provider defaults stay on the existing Pro-class models.
 
-Gemini 4 Carbon (`gemini-4-carbon`) is bundled in the `google`, `google-gemini-cli`, and `google-vertex` providers with a 1,048,576-token context window. Maximum output is 32,768 tokens on `google` and 65,536 on `google-gemini-cli` and `google-vertex`, following models.dev. It accepts text and image input and uses `google-level` thinking with `low`, `medium`, and `high` levels. It is not bundled for Antigravity until that transport is confirmed to serve it.
+Gemini 4 Carbon (`gemini-4-carbon`) is bundled in the `google` and `google-vertex` providers with a 1,048,576-token context window. Maximum output is 32,768 tokens on `google`  and `google-vertex`, following models.dev. It accepts text and image input and uses `google-level` thinking with `low`, `medium`, and `high` levels. It is not bundled for Antigravity until that transport is confirmed to serve it.
 
 
 The `eco`, `medium`, and `pro` Codex profile mappings are current product judgments: Eco assigns Luna low/Luna low/Luna high/Luna xhigh/Luna high to default/executor/planner/critic/architect, which is Medium with Sol lowered to Luna at the same effort; Medium assigns Sol low/Sol low/Sol high/Sol xhigh/Sol high; Pro assigns Sol medium/Sol medium/Sol high/Sol max/Sol xhigh; Sol is `openai-codex/gpt-6.2-sol` and Luna is `openai-codex/gpt-6-luna`; and LunaMaxxing assigns Luna medium/Luna xhigh/Luna max/Luna max/Luna max. `opus-codex` retains the Medium Codex executor, critic, and architect roles but uses `anthropic/claude-sonnet-5-5` for planner; `codex-opencodego` retains the Medium Codex default and architect roles; and `fable-opus-codex` uses the Pro Codex executor and architect roles with `anthropic/claude-opus-5-5:medium` for planner.
@@ -952,16 +951,6 @@ When `GJC_AUTH_BROKER_URL` (or `auth.broker.url`) is set, the local SQLite crede
 
 `AuthStorage.setConfigApiKey` lets a `models.yml` `apiKey` win over a broker-resolved OAuth token without overriding a runtime `--api-key`. See [`auth-broker-gateway.md`](./auth-broker-gateway.md) for the full broker / gateway design and env surface (`GJC_AUTH_BROKER_URL`, `GJC_AUTH_BROKER_TOKEN`, `auth.broker.url`, `auth.broker.token`).
 
-### Google account suspension risk for Gemini CLI OAuth
-
-⚠️ **Important:** Google reportedly suspends accounts that use Gemini subscription OAuth through third-party clients like this one. If you are using the `google-gemini-cli` provider with OAuth login (`gjc auth-broker login google-gemini-cli` or `/login google-gemini-cli`), consider using one of these alternatives instead:
-
-- **Google Cloud API key** (`google` provider): Direct API authentication without OAuth
-- **Google Vertex AI** (`google-vertex` provider): Use your own Google Cloud project credentials
-
-⚠️ **Note on `--api-key` with `google-gemini-cli`:** The `--api-key` option for `google-gemini-cli` expects JSON credentials (token + projectId), not a plain API key. Use the `google` or `google-vertex` providers instead for API key authentication.
-
-Using these alternatives avoids the risk of account suspension. The OAuth flow for `google-gemini-cli` will show this warning before proceeding.
 
 ## Model availability vs all models
 
