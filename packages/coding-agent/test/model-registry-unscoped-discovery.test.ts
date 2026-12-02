@@ -31,10 +31,39 @@ afterEach(() => {
 });
 
 describe("unscoped Google discovery", () => {
-	test.skip("discovery for google-gemini-cli is no longer supported after Antigravity removal", async () => {
-		// google-gemini-cli is no longer in PROVIDER_DESCRIPTORS and has no discovery manager configuration.
-		// This test was specific to Antigravity's discovery functionality.
-		// Skipped: discovery functionality was removed with Antigravity support.
+	test("a discovery refresh without a credential session remains visible to unscoped readers", async () => {
+		await authStorage.set("google-gemini-cli", [
+			{
+				type: "oauth",
+				access: "unscoped-access",
+				refresh: "unscoped-refresh",
+				expires: Date.now() + 60 * 60_000,
+				projectId: "unscoped-project",
+			},
+		]);
+		using _hook = hookFetch((input, init) => {
+			if (!String(input).endsWith("/v1internal:fetchAvailableModels")) {
+				throw new Error(`Unexpected URL: ${String(input)}`);
+			}
+			const body = JSON.parse(String(init?.body ?? "{}")) as { project?: string };
+			expect(body.project).toBe("unscoped-project");
+			return new Response(
+				JSON.stringify({ models: { "unscoped-discovered-model": { displayName: "Unscoped Discovered" } } }),
+				{ status: 200, headers: { "Content-Type": "application/json" } },
+			);
+		});
+		const registry = new ModelRegistry(authStorage, modelsJsonPath);
+		try {
+			// `--list-models` refreshes and reads without a credential session.
+			await registry.refreshProvider("google-gemini-cli", "online");
+			const ids = registry
+				.getAvailable()
+				.filter(model => model.provider === "google-gemini-cli")
+				.map(model => model.id);
+			expect(ids).toContain("unscoped-discovered-model");
+		} finally {
+			await registry.dispose();
+		}
 	});
 
 	test("background refreshes coalesce per credential context instead of dropping later sessions", async () => {

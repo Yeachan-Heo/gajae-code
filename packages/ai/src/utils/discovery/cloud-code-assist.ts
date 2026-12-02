@@ -12,11 +12,6 @@ export function getDefaultCloudCodeAssistUserAgent(): string {
 	return getAntigravityUserAgent();
 }
 
-/**
- * Alias for backwards compatibility with old naming conventions.
- */
-export const getDefaultAntigravityUserAgent = getDefaultCloudCodeAssistUserAgent;
-
 const DEFAULT_CLOUD_CODE_ASSIST_DISCOVERY_ENDPOINTS = [
 	"https://daily-cloudcode-pa.googleapis.com",
 	"https://daily-cloudcode-pa.sandbox.googleapis.com",
@@ -468,11 +463,6 @@ function trimTrailingSlashes(value: string): string {
 export function getCloudCodeAssistDiscoveryUserAgent(): string {
 	return process.env.PI_AI_ANTIGRAVITY_USER_AGENT ? getAntigravityUserAgent() : getGeminiCliUserAgent();
 }
-
-/**
- * Alias for backwards compatibility with old naming conventions.
- */
-export const getAntigravityDiscoveryUserAgent = getCloudCodeAssistDiscoveryUserAgent;
 
 function redactCloudCodeAssistEndpoint(value: string): string {
 	try {

@@ -226,13 +226,6 @@ describe("Context overflow error handling", () => {
 	});
 
 	// =============================================================================
-	// Google Antigravity (OAuth)
-	// Tests both Gemini and Anthropic models via Antigravity
-	// =============================================================================
-
-	describe("Google Antigravity (OAuth)", () => {});
-
-	// =============================================================================
 	// OpenAI code provider (OAuth)
 	// Uses ChatGPT Plus/Pro subscription via OAuth
 	// =============================================================================
