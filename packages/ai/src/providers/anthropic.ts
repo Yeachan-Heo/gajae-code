@@ -1802,7 +1802,15 @@ async function* iterateAnthropicEvents(
 			// Error message: the structured `error.type` is the only trustworthy
 			// evidence here, and recovering it later from message text would be
 			// provenance laundering. The thrown error itself is unchanged.
-			throw attachProviderDiagnostic(new Error(sse.data), anthropicProviderDiagnosticFromSseErrorData(sse.data));
+			const error = attachProviderDiagnostic(
+				new Error(sse.data),
+				anthropicProviderDiagnosticFromSseErrorData(sse.data),
+			);
+			// This error is built from the event body, so it would lose the HTTP-200
+			// response's headers; keep them so `x-should-retry: false` still stops the
+			// provider retry loop (#7917).
+			(error as { headers?: Headers }).headers = response.headers;
+			throw error;
 		}
 
 		if (sse.event === "ping") {

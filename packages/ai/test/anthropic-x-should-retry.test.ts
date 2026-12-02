@@ -30,11 +30,23 @@ function overloaded(extraHeaders: Record<string, string>): Response {
 	});
 }
 
-async function run(extraHeaders: Record<string, string>) {
+// The same overloaded error delivered as an SSE `error` event on an HTTP-200 stream.
+function overloadedSse(extraHeaders: Record<string, string>): Response {
+	const data = JSON.stringify({ type: "error", error: { type: "overloaded_error", message: "Overloaded" } });
+	return new Response(`event: error\ndata: ${data}\n\n`, {
+		status: 200,
+		headers: { "content-type": "text/event-stream", ...extraHeaders },
+	});
+}
+
+async function run(
+	extraHeaders: Record<string, string>,
+	respond: (extraHeaders: Record<string, string>) => Response = overloaded,
+) {
 	let wireCalls = 0;
 	const fetch = (async () => {
 		wireCalls += 1;
-		return overloaded(extraHeaders);
+		return respond(extraHeaders);
 	}) as unknown as FetchImpl;
 	const providerRetryWait = vi.fn(async () => {});
 	const message = await streamAnthropic(model, context, {
@@ -59,6 +71,22 @@ describe("provider retry loop and x-should-retry (#7917)", () => {
 
 	it("still retries the same overloaded error when the header is absent", async () => {
 		const { message, wireCalls, providerRetryWait } = await run({});
+
+		expect(message.stopReason).toBe("error");
+		expect(wireCalls).toBe(3);
+		expect(providerRetryWait).toHaveBeenCalledTimes(2);
+	});
+
+	it("makes exactly one wire call when an HTTP-200 SSE error carries x-should-retry: false", async () => {
+		const { message, wireCalls, providerRetryWait } = await run({ "x-should-retry": "false" }, overloadedSse);
+
+		expect(message.stopReason).toBe("error");
+		expect(wireCalls).toBe(1);
+		expect(providerRetryWait).not.toHaveBeenCalled();
+	});
+
+	it("still retries the same HTTP-200 SSE error when the header is absent", async () => {
+		const { message, wireCalls, providerRetryWait } = await run({}, overloadedSse);
 
 		expect(message.stopReason).toBe("error");
 		expect(wireCalls).toBe(3);
