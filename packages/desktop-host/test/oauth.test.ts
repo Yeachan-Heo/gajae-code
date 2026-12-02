@@ -347,6 +347,30 @@ describe("desktop authorization through the public SDK", () => {
 		expect(JSON.stringify(h.frames)).not.toContain(key);
 	});
 
+	test("saves an Azure resource and says when the environment still overrides it", async () => {
+		delete process.env.AZURE_OPENAI_BASE_URL;
+		delete process.env.AZURE_OPENAI_RESOURCE_NAME;
+		const h = await launch();
+		const saved = await h.call<DesktopProviderSetupResult>("provider.endpoint.set", {
+			provider: "azure-openai",
+			values: { resourceName: "design-example" },
+		});
+		expect(saved).toMatchObject({ provider: "azure-openai" });
+		expect(saved.shadowedBy).toBeUndefined();
+		expect(
+			await h.call<DesktopProviderEndpoint>("provider.endpoint.get", { provider: "azure-openai" }),
+		).toMatchObject({
+			values: { resourceName: "design-example" },
+			source: { resourceName: "models.yml" },
+		});
+		process.env.AZURE_OPENAI_RESOURCE_NAME = "design-environment";
+		const shadowed = await h.call<DesktopProviderSetupResult>("provider.endpoint.set", {
+			provider: "azure-openai",
+			values: { resourceName: "design-example" },
+		});
+		expect(shadowed.shadowedBy).toBe("env");
+	});
+
 	test("reads and saves a local server's address in the shared models.yml", async () => {
 		const h = await launch();
 		const before = await h.call<DesktopProviderEndpoint>("provider.endpoint.get", { provider: "ollama" });

@@ -181,10 +181,44 @@ if (fixtureMode) {
 	allowed.add("thinking.set");
 	allowed.add("auth.setKey");
 	allowed.add("tools.set");
-	// Provider setup reads only. Mutations stay out until each has a fixture-only guard like
-	// auth.setKey's, and import discovery stays out because it may read the machine's keychain.
-	for (const method of ["auth.accounts.list", "provider.presets.list", "provider.endpoint.get"] as const)
+	// Provider setup against the isolated QA home. Changes are guarded below so no fake key reaches a
+	// real provider; preset adds and import (discovery may read the machine's keychain) stay out.
+	for (const method of [
+		"auth.accounts.list",
+		"auth.accounts.remove",
+		"provider.presets.list",
+		"provider.endpoint.get",
+		"provider.endpoint.set",
+		"provider.custom.add",
+	] as const)
 		allowed.add(method);
+}
+
+/** QA-only: a custom provider may point only at a reserved test domain or this machine, never probed. */
+function qaCustomProviderAllowed(params: Record<string, unknown>): boolean {
+	if (params.discover === true || typeof params.baseUrl !== "string") return false;
+	try {
+		const host = new URL(params.baseUrl).hostname;
+		return host.endsWith(".invalid") || host === "127.0.0.1" || host === "localhost";
+	} catch {
+		return false;
+	}
+}
+
+/** QA-only: endpoint saves keep to this machine, plus Azure resource names (no key is ever sent). */
+function qaEndpointAllowed(params: Record<string, unknown>): boolean {
+	const values = params.values;
+	if (!values || typeof values !== "object") return false;
+	return Object.entries(values).every(([field, value]) => {
+		if (typeof value !== "string") return false;
+		if (field === "resourceName") return params.provider === "azure-openai";
+		try {
+			const host = new URL(value).hostname;
+			return host === "127.0.0.1" || host === "localhost";
+		} catch {
+			return false;
+		}
+	});
 }
 const clients = new Map<string, ReadableStreamDefaultController<Uint8Array>>();
 const encoder = new TextEncoder();
@@ -758,6 +792,10 @@ try {
 					(envelope.params.provider !== QA_PROVIDER || envelope.params.key !== QA_KEY)
 				)
 					return reply("Only the fixture-only fake credential is permitted", 403);
+				if (envelope.method === "provider.custom.add" && !qaCustomProviderAllowed(envelope.params))
+					return reply("Only an undiscovered test-domain or local custom provider is permitted", 403);
+				if (envelope.method === "provider.endpoint.set" && !qaEndpointAllowed(envelope.params))
+					return reply("Only local addresses or an Azure resource name are permitted", 403);
 				if (envelope.method === "project.open" && envelope.params.path !== project)
 					return reply("Only the isolated QA project may be opened", 403);
 				const child = host;
