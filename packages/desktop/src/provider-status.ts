@@ -199,9 +199,8 @@ export function providerMethods(provider: DesktopAuthProvider): DesktopProviderA
 		const { signIn, apiKey, ...rest } = provider.methods;
 		return {
 			...rest,
-			// A method the Host would refuse is not offered. A local server's key-page sign-in only
-			// asks for the optional key the key field takes, so it is not a second way in.
-			...(signIn && provider.canSignIn && !(rest.keyless && signIn.kind === "key-page") ? { signIn } : {}),
+			// A method the Host would refuse is not offered.
+			...(signIn && provider.canSignIn ? { signIn } : {}),
 			...(apiKey && provider.canStoreKey ? { apiKey } : {}),
 		};
 	}

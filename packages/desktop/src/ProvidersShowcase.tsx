@@ -109,10 +109,10 @@ function fixtureProviders(): DesktopAuthProvider[] {
 		}),
 		fixtureProvider("design-local-server", "providers.showcaseNameLocal", {
 			category: "local",
-			canSignIn: false,
-			canStoreKey: false,
 			methods: {
 				keyless: true,
+				signIn: { kind: "key-page" },
+				apiKey: { required: false, validates: false, envVars: ["DESIGN_EXAMPLE_LOCAL_KEY"] },
 				endpoint: {
 					fields: [
 						{

@@ -136,7 +136,8 @@ function StatusPill({ row }: { row: ProviderRow }) {
 function methodTags(row: ProviderRow): MessageKey[] {
 	const { methods } = row;
 	const tags: MessageKey[] = [];
-	if (methods.signIn) tags.push("providers.methodSignIn");
+	// A local server's sign-in is its Connect action, not an account sign-in.
+	if (methods.signIn && !methods.keyless) tags.push("providers.methodSignIn");
 	if (methods.apiKey) tags.push("providers.methodKey");
 	if (methods.keyless) tags.push("providers.methodLocal");
 	else if (methods.endpoint && !methods.signIn && !methods.apiKey) tags.push("providers.methodAddress");
@@ -627,7 +628,9 @@ function ProviderDetail(
 	const accounts = props.accounts?.provider === row.id ? props.accounts : null;
 	const endpoint = props.endpoint?.provider === row.id ? props.endpoint : null;
 	const { methods } = row;
-	const signIn = methods.signIn;
+	// A local server's sign-in only asks for an optional key: it is offered as Connect in the
+	// server's own section, and the key field below reads as optional rather than as an alternative.
+	const signIn = methods.keyless ? undefined : methods.signIn;
 	const back = () => props.onSelect(null);
 	const chooseModel = row.models > 0 ? props.onChooseModel : undefined;
 	return (
@@ -686,7 +689,13 @@ function ProviderDetail(
 							</Button>
 						</p>
 					)}
-					{methods.keyless && <KeylessStatus row={row} />}
+					{methods.keyless && (
+						<KeylessStatus
+							row={row}
+							disabled={locked || !!otherFlow}
+							onConnect={methods.signIn ? () => props.onSignIn(row.id) : undefined}
+						/>
+					)}
 					{accounts && (
 						<AccountsSection
 							state={accounts}

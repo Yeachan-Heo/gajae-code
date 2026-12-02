@@ -195,14 +195,13 @@ describe("provider status projection", () => {
 		expect(
 			providerMethods(provider("refused", { methods: described, canSignIn: false, canStoreKey: false })),
 		).toEqual({});
-		// A local server's key-page sign-in is the key field again, so it is not offered twice.
-		expect(
-			providerMethods(
-				provider("ollama", {
-					methods: { keyless: true, signIn: { kind: "key-page" }, apiKey: { ...apiKey, required: false } },
-				}),
-			),
-		).toEqual({ keyless: true, apiKey: { ...apiKey, required: false } });
+		// A local server keeps its sign-in: the detail offers it as Connect, with no key needed.
+		const local = {
+			keyless: true as const,
+			signIn: { kind: "key-page" as const },
+			apiKey: { ...apiKey, required: false },
+		};
+		expect(providerMethods(provider("ollama", { methods: local }))).toEqual(local);
 	});
 
 	test("derives a custom provider id and accepts only http(s) endpoint addresses", () => {

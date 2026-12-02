@@ -458,7 +458,16 @@ export function ExternalMethod({ row }: { row: ProviderRow }) {
 }
 
 /** A keyless local server: whether its models reached the catalog, and that nothing else is needed. */
-export function KeylessStatus({ row }: { row: ProviderRow }) {
+export function KeylessStatus({
+	row,
+	disabled,
+	onConnect,
+}: {
+	row: ProviderRow;
+	disabled: boolean;
+	/** The server's own sign-in, which connects without a key; absent when it has none. */
+	onConnect?(): void;
+}) {
 	const headingId = useId();
 	return (
 		<section className="provider-method provider-keyless" aria-labelledby={headingId}>
@@ -470,7 +479,16 @@ export function KeylessStatus({ row }: { row: ProviderRow }) {
 						? t("providers.keylessMissing", { name: row.name })
 						: t("providers.keylessMissingNoAddress", { name: row.name })}
 			</p>
-			<p className="provider-hint">{t("providers.keylessNoKey")}</p>
+			<p className="provider-hint">
+				{onConnect ? t("providers.keylessConnectHint", { name: row.name }) : t("providers.keylessNoKey")}
+			</p>
+			{onConnect && (
+				<div className="provider-actions">
+					<Button className="primary" disabled={disabled} onClick={onConnect}>
+						{t("providers.keylessConnect")}
+					</Button>
+				</div>
+			)}
 		</section>
 	);
 }

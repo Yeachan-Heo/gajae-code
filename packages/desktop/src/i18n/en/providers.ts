@@ -128,6 +128,9 @@ export const providers = {
 	"providers.keylessMissing": "Not detected. Start {name} on this computer, or set its address below.",
 	"providers.keylessMissingNoAddress": "Not detected. Start {name} on this computer.",
 	"providers.keylessNoKey": "No key or sign-in needed.",
+	"providers.keylessConnect": "Connect",
+	"providers.keylessConnectHint":
+		"No key needed: Connect looks for {name} on this computer. Leave the key empty when asked, unless your server needs one.",
 	"providers.chooseModel": "Choose a model",
 	"providers.importHeading": "Import existing sign-ins",
 	"providers.importBody":

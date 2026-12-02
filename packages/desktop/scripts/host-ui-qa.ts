@@ -181,17 +181,9 @@ if (fixtureMode) {
 	allowed.add("thinking.set");
 	allowed.add("auth.setKey");
 	allowed.add("tools.set");
-	// Provider setup against the isolated QA home. Import discovery stays out: it may read the
-	// machine's keychain, which no QA run should touch.
-	for (const method of [
-		"auth.accounts.list",
-		"auth.accounts.remove",
-		"provider.presets.list",
-		"provider.preset.add",
-		"provider.custom.add",
-		"provider.endpoint.get",
-		"provider.endpoint.set",
-	] as const)
+	// Provider setup reads only. Mutations stay out until each has a fixture-only guard like
+	// auth.setKey's, and import discovery stays out because it may read the machine's keychain.
+	for (const method of ["auth.accounts.list", "provider.presets.list", "provider.endpoint.get"] as const)
 		allowed.add(method);
 }
 const clients = new Map<string, ReadableStreamDefaultController<Uint8Array>>();
