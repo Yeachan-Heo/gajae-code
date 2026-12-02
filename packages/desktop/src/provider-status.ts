@@ -3,6 +3,7 @@ import type {
 	DesktopAuthErrorCode,
 	DesktopAuthProvider,
 	DesktopAuthState,
+	DesktopCustomProviderInput,
 	DesktopImportCandidate,
 	DesktopImportResult,
 	DesktopModel,
@@ -112,6 +113,32 @@ export interface ProviderCustomState {
 	error?: string;
 	/** The failure's code, when the step offers a way out for it (a stored key to remove first). */
 	code?: DesktopAuthErrorCode;
+}
+
+/**
+ * What the own-server form held when its last add did not succeed, without the key (which never
+ * outlives a submit), so the form can be filled again when the user comes back to it.
+ */
+export interface CustomProviderDraft {
+	name: string;
+	baseUrl: string;
+	compatibility: "openai" | "anthropic";
+	/** The model names as the field shows them, comma-separated. */
+	models: string;
+	discover: boolean;
+	replace: boolean;
+}
+
+/** The draft for a submitted custom provider; an Anthropic-compatible one keeps discovery's default. */
+export function customProviderDraft(input: DesktopCustomProviderInput, name: string): CustomProviderDraft {
+	return {
+		name,
+		baseUrl: input.baseUrl,
+		compatibility: input.compatibility,
+		models: (input.models ?? []).join(", "),
+		discover: input.compatibility === "anthropic" || input.discover === true,
+		replace: input.replace === true,
+	};
 }
 
 /** A provider's short id from its display name: lowercase letters, digits and single hyphens. */

@@ -22,6 +22,8 @@ import { t } from "./i18n";
 import { providerErrorText } from "./ProviderMethods";
 import { type ProviderKeyState, ProvidersPanel } from "./ProvidersPanel";
 import {
+	type CustomProviderDraft,
+	customProviderDraft,
 	isActiveFlow,
 	modelCounts,
 	nameProviders,
@@ -95,6 +97,7 @@ function useProviderAuthorization(connected: boolean, models: readonly DesktopMo
 	const [importState, setImportState] = useState<ProviderImportState>({ status: "idle", candidates: [] });
 	const [presets, setPresets] = useState<ProviderPresetsState | null>(null);
 	const [customState, setCustomState] = useState<ProviderCustomState | null>(null);
+	const [customDraft, setCustomDraft] = useState<CustomProviderDraft | null>(null);
 	const [reload, setReload] = useState(0);
 	const [providersRevision, setProvidersRevision] = useState(0);
 	const [accountsRevision, setAccountsRevision] = useState(0);
@@ -512,6 +515,8 @@ function useProviderAuthorization(connected: boolean, models: readonly DesktopMo
 				catalogRefreshed: outcome.value.catalogRefreshed,
 				...(outcome.value.credential ? { credential: outcome.value.credential } : {}),
 			});
+			// The next own-server entry starts empty (the form remounts under the added provider's key).
+			if (source === "custom") setCustomDraft(null);
 			setProvidersRevision(value => value + 1);
 		}
 	}
@@ -603,10 +608,14 @@ function useProviderAuthorization(connected: boolean, models: readonly DesktopMo
 				request<DesktopProviderSetupResult>("provider.preset.add", { ...input }),
 			);
 		},
-		addCustom: (input: DesktopCustomProviderInput, name: string) =>
+		customDraft,
+		addCustom: (input: DesktopCustomProviderInput, name: string) => {
+			// Kept until an add succeeds, so leaving the step (to remove a stored key) loses nothing but the key.
+			setCustomDraft(customProviderDraft(input, name));
 			void addProvider("custom", name || input.id, input.id, () =>
 				request<DesktopProviderSetupResult>("provider.custom.add", { ...input }),
-			),
+			);
+		},
 	};
 }
 
@@ -660,6 +669,7 @@ export function ProvidersDialog({ connected, models, onClose, onChooseModel }: P
 				presets={authorization.presets}
 				onRetryPresets={authorization.retryPresets}
 				customState={authorization.customState}
+				customDraft={authorization.customDraft}
 				onAddPreset={authorization.addPreset}
 				onAddCustom={authorization.addCustom}
 				onChooseModel={onChooseModel}

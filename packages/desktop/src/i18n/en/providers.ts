@@ -192,6 +192,7 @@ export const providers = {
 	"providers.compatibilityAnthropic": "Works like the Anthropic API",
 	"providers.customOwnHeading": "Your own server",
 	"providers.customJumpToOwn": "Add your own server instead",
+	"providers.customDraftKept": "What you entered for {name} is still in Your own server below, except the key.",
 	"providers.customOwnHint": "Any server that works like the OpenAI or Anthropic API, such as a company gateway.",
 	"providers.customName": "Name",
 	"providers.customNamePlaceholder": "My company gateway",
@@ -220,7 +221,9 @@ export const providers = {
 	"providers.customCredentialUnverified":
 		"The app couldn't check your stored keys. If {name} already has a stored key, that key is used instead of the one from your environment.",
 	"providers.customRebindHint":
-		"Open its accounts and remove the stored API key, then come back here and add the provider again with its address and key.",
+		"Open its accounts and remove the stored API key, then come back here and add it again. Everything you entered is kept except the key.",
+	"providers.customRebindHintPreset":
+		"Open its accounts and remove the stored API key, then come back here and add it again with its key.",
 	"providers.customRebindOpen": "Open {name} accounts",
 	"providers.otherFlowActive": "A sign-in to {name} is still in progress. Finish or cancel it first.",
 	"providers.goToFlow": "Go to {name}",
@@ -334,6 +337,7 @@ export const providers = {
 	"providers.showcaseStateCustomUnavailable": "Add a provider · unavailable",
 	"providers.showcaseStateCustomUnverified": "Provider added · stored keys unchecked",
 	"providers.showcaseStateCustomRebind": "Add a provider · stored key in the way",
+	"providers.showcaseStateCustomDraft": "Add a provider · entry kept",
 	"providers.showcaseStateAccountsBroker": "Accounts · held by a broker",
 	"providers.showcaseStateEndpointRebind": "Address change · stored key",
 	"providers.showcaseNameFallback": "Design example sign-in with a code fallback",

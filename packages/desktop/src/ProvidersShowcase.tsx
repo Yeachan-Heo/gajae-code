@@ -13,6 +13,7 @@ import { providerErrorText } from "./ProviderMethods";
 import { ProviderOnboardingNotice } from "./ProviderOnboardingNotice";
 import { type ProviderKeyState, ProvidersPanel, ProvidersSummary } from "./ProvidersPanel";
 import {
+	type CustomProviderDraft,
 	normalizeApiKeyDraft,
 	type ProviderAccountsState,
 	type ProviderCustomState,
@@ -194,6 +195,7 @@ interface FixtureState {
 	importState?: ProviderImportState;
 	presets?: ProviderPresetsState;
 	customState?: ProviderCustomState;
+	customDraft?: CustomProviderDraft;
 }
 
 const fixtureAccounts: DesktopAuthAccount[] = [
@@ -629,6 +631,20 @@ function fixtureStates(): FixtureState[] {
 			},
 		},
 		{
+			label: "providers.showcaseStateCustomDraft",
+			group: "setup",
+			tool: "custom",
+			presets: { status: "ready", presets: fixturePresets() },
+			customDraft: {
+				name: t("providers.showcaseNameGateway"),
+				baseUrl: "https://other-gateway.example.invalid/v1",
+				compatibility: "openai",
+				models: "design-alpha, design-beta",
+				discover: false,
+				replace: true,
+			},
+		},
+		{
 			label: "providers.showcaseStateCustomUnavailable",
 			group: "setup",
 			tool: "custom",
@@ -693,6 +709,7 @@ function FixturePanel({ state, onLocal, onDone }: { state: FixtureState; onLocal
 			presets={state.presets ?? { status: "ready", presets: fixturePresets() }}
 			onRetryPresets={onLocal}
 			customState={state.customState ?? null}
+			customDraft={state.customDraft ?? null}
 			onAddPreset={onLocal}
 			onAddCustom={onLocal}
 			onChooseModel={onLocal}

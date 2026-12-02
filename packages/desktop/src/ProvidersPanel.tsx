@@ -21,6 +21,7 @@ import {
 } from "./ProviderMethods";
 import { CustomStep, ImportStep } from "./ProviderSetupSteps";
 import {
+	type CustomProviderDraft,
 	flowOutcome,
 	groupByCategory,
 	isActiveFlow,
@@ -95,6 +96,8 @@ export interface ProvidersPanelProps {
 	presets?: ProviderPresetsState | null;
 	onRetryPresets?(): void;
 	customState?: ProviderCustomState | null;
+	/** The own-server form's last unfinished entry, restored when the add step opens again. */
+	customDraft?: CustomProviderDraft | null;
 	onAddPreset?(input: DesktopPresetAddInput): void;
 	/** `name` is the display name the user typed; the Host takes only the id. */
 	onAddCustom?(input: DesktopCustomProviderInput, name: string): void;
@@ -800,6 +803,7 @@ function ToolStep(props: ProvidersPanelProps & { tool: ProviderTool; heading: Re
 					onAddPreset={input => props.onAddPreset?.(input)}
 					onAddCustom={(input, name) => props.onAddCustom?.(input, name)}
 					onOpenProvider={props.onOpenProvider}
+					draft={props.customDraft}
 					actions={
 						<SetupDoneActions
 							onDone={props.onDone}

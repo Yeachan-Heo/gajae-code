@@ -9,6 +9,7 @@ import { Button, ErrorBanner } from "./components";
 import { type MessageKey, t } from "./i18n";
 import { SecretInput, urlSuffixError } from "./ProviderMethods";
 import {
+	type CustomProviderDraft,
 	customProviderId,
 	type ProviderCustomState,
 	type ProviderImportState,
@@ -303,22 +304,27 @@ function PresetCard({
 function CustomForm({
 	locked,
 	heading,
+	draft,
 	onAdd,
 }: {
 	locked: boolean;
 	/** The form's heading, which the step's jump link focuses. */
 	heading: RefObject<HTMLHeadingElement | null>;
+	/** What the form held when its last add did not succeed; read only when the form mounts. */
+	draft?: CustomProviderDraft | null;
 	/** `name` is the display name the user typed, kept only to report the result. */
 	onAdd(input: DesktopCustomProviderInput, name: string): void;
 }) {
 	const formId = useId();
-	const [name, setName] = useState("");
-	const [baseUrl, setBaseUrl] = useState("");
-	const [compatibility, setCompatibility] = useState<DesktopCustomProviderInput["compatibility"]>("openai");
+	const [name, setName] = useState(draft?.name ?? "");
+	const [baseUrl, setBaseUrl] = useState(draft?.baseUrl ?? "");
+	const [compatibility, setCompatibility] = useState<DesktopCustomProviderInput["compatibility"]>(
+		draft?.compatibility ?? "openai",
+	);
 	const [apiKey, setApiKey] = useState("");
-	const [models, setModels] = useState("");
-	const [discoverChoice, setDiscover] = useState(true);
-	const [replace, setReplace] = useState(false);
+	const [models, setModels] = useState(draft?.models ?? "");
+	const [discoverChoice, setDiscover] = useState(draft?.discover ?? true);
+	const [replace, setReplace] = useState(draft?.replace ?? false);
 	const [errors, setErrors] = useState<{ name?: string; baseUrl?: string; key?: string; models?: string }>({});
 	const id = customProviderId(name);
 	// Only an OpenAI-compatible server can be asked for its models.
@@ -513,6 +519,7 @@ export function CustomStep({
 	onAddPreset,
 	onAddCustom,
 	onOpenProvider,
+	draft,
 	actions,
 }: {
 	presets: ProviderPresetsState | null;
@@ -526,6 +533,8 @@ export function CustomStep({
 	onAddCustom(input: DesktopCustomProviderInput, name: string): void;
 	/** Opens one provider's detail, where a stored key that blocks the add can be removed. */
 	onOpenProvider?(provider: string): void;
+	/** The own-server form's last unfinished entry, restored when the form mounts. */
+	draft?: CustomProviderDraft | null;
 	actions?: ReactNode;
 }) {
 	const headingId = useId();
@@ -550,6 +559,12 @@ export function CustomStep({
 			</h3>
 			<p className="provider-hint">{t("providers.customFileHint")}</p>
 			{/* The own-server form follows every ready-made provider; this reaches it without the scroll. */}
+			{/* Coming back (from removing a stored key, say) finds the last unfinished entry kept below. */}
+			{draft && !state && (
+				<p className="provider-hint" role="status">
+					{t("providers.customDraftKept", { name: draft.name })}
+				</p>
+			)}
 			<div className="provider-actions">
 				<Button className="provider-link" onClick={jumpToOwn}>
 					{t("providers.customJumpToOwn")}
@@ -595,7 +610,12 @@ export function CustomStep({
 					{state.error && <ErrorBanner>{state.error}</ErrorBanner>}
 					{rebind && onOpenProvider && (
 						<>
-							<p className="provider-hint">{t("providers.customRebindHint")}</p>
+							<p className="provider-hint">
+								{/* Only the own-server form keeps its entries while the user is away. */}
+								{state.source === "custom"
+									? t("providers.customRebindHint")
+									: t("providers.customRebindHintPreset")}
+							</p>
 							<div className="provider-actions">
 								<Button className="primary" disabled={locked} onClick={() => onOpenProvider(rebind)}>
 									{t("providers.customRebindOpen", { name: state.name })}
@@ -642,6 +662,7 @@ export function CustomStep({
 				key={state?.status === "saved" && state.source === "custom" ? state.provider : "form"}
 				locked={locked || saving}
 				heading={ownHeading}
+				draft={draft}
 				onAdd={onAddCustom}
 			/>
 		</section>

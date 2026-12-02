@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import type { DesktopAuthProvider, DesktopAuthState, DesktopModel } from "@gajae-code/desktop-host/protocol";
 import {
 	type ConversationCatalog,
+	customProviderDraft,
 	customProviderId,
 	filterProviders,
 	flowOutcome,
@@ -220,6 +221,36 @@ describe("provider status projection", () => {
 		expect(urlSuffix("https://llm.example.com/v1#models")).toBe("fragment");
 		expect(urlSuffix("https://llm.example.com/v1#")).toBe("fragment");
 		expect(urlSuffix("https://llm.example.com/v1")).toBeUndefined();
+	});
+
+	test("keeps a submitted custom provider as a draft without its key", () => {
+		const draft = customProviderDraft(
+			{
+				id: "qa-local",
+				compatibility: "openai",
+				baseUrl: "http://127.0.0.1:9000/v1",
+				apiKey: "sk-never-kept-0123456789",
+				models: ["alpha", "beta"],
+				replace: true,
+			},
+			"QA Local",
+		);
+		expect(draft).toEqual({
+			name: "QA Local",
+			baseUrl: "http://127.0.0.1:9000/v1",
+			compatibility: "openai",
+			models: "alpha, beta",
+			discover: false,
+			replace: true,
+		});
+		expect(JSON.stringify(draft)).not.toContain("sk-never-kept");
+		// An Anthropic-compatible server cannot be asked for models; the checkbox keeps its default.
+		expect(
+			customProviderDraft(
+				{ id: "a", compatibility: "anthropic", baseUrl: "https://a.example/v1", apiKey: "k", models: ["m"] },
+				"A",
+			).discover,
+		).toBe(true);
 	});
 
 	test("names an id-only provider by what the user typed, never over a catalog name", () => {
