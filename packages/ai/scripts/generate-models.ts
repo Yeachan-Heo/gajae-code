@@ -268,9 +268,11 @@ export function injectAlibabaTokenPlanModels(models: Model[]): void {
 		completions("deepseek-v4-flash-0731", "DeepSeek V4 Flash 0731", 1_000_000, 384_000),
 		completions("deepseek-v4-pro-0813", "DeepSeek V4 Pro 0813", 1_000_000, 384_000),
 		completions("deepseek-v4.1-flash", "DeepSeek V4.1 Flash", 1_000_000, 384_000),
+		completions("deepseek-v4.1-flash-1017", "DeepSeek V4.1 Flash 1017", 1_000_000, 384_000),
 		completions("glm-5.3", "GLM-5.3", 1_000_000, 131_072),
 		responses("qwen3.8-max", "Qwen3.8 Max"),
 		responses("qwen3.8-max-preview", "Qwen3.8 Max Preview"),
+		responses("qwen4-max", "Qwen4 Max"),
 	];
 	for (let index = models.length - 1; index >= 0; index--) {
 		const model = models[index]!;

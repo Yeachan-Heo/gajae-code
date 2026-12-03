@@ -165,9 +165,9 @@ const expectedProfiles: Array<{
 		name: "opencodego",
 		requiredProviders: ["opencode-go"],
 		mapping: {
-			default: "opencode-go/kimi-k3",
+			default: "opencode-go/kimi-k3.1-pro",
 			executor: "opencode-go/deepseek-v4.1-flash",
-			planner: "opencode-go/kimi-k3",
+			planner: "opencode-go/kimi-k3.1-pro",
 			critic: "opencode-go/mimo-v2.6-pro",
 			architect: "opencode-go/deepseek-v4-pro",
 		},
@@ -616,44 +616,44 @@ const expectedProfiles: Array<{
 		name: "alibaba-token-plan-balanced",
 		requiredProviders: ["alibaba-token-plan"],
 		mapping: {
-			default: "alibaba-token-plan/qwen3.8-max:medium",
+			default: "alibaba-token-plan/qwen4-max:medium",
 			executor: "alibaba-token-plan/deepseek-v4-pro:xhigh",
 			planner: "alibaba-token-plan/glm-5.3:high",
 			critic: "alibaba-token-plan/glm-5.3:high",
-			architect: "alibaba-token-plan/qwen3.8-max:xhigh",
+			architect: "alibaba-token-plan/qwen4-max:xhigh",
 		},
 	},
 	{
 		name: "alibaba-token-plan-pro",
 		requiredProviders: ["alibaba-token-plan"],
 		mapping: {
-			default: "alibaba-token-plan/qwen3.8-max:medium",
-			executor: "alibaba-token-plan/deepseek-v4.1-flash:max",
+			default: "alibaba-token-plan/qwen4-max:medium",
+			executor: "alibaba-token-plan/deepseek-v4.1-flash-1017:max",
 			planner: "alibaba-token-plan/glm-5.3:high",
 			critic: "alibaba-token-plan/glm-5.3:max",
-			architect: "alibaba-token-plan/qwen3.8-max:xhigh",
+			architect: "alibaba-token-plan/qwen4-max:xhigh",
 		},
 	},
 	{
 		name: "alibaba-token-plan-qwenmaxxing",
 		requiredProviders: ["alibaba-token-plan"],
 		mapping: {
-			default: "alibaba-token-plan/qwen3.8-max:medium",
-			executor: "alibaba-token-plan/qwen3.8-max:low",
-			planner: "alibaba-token-plan/qwen3.8-max:medium",
-			critic: "alibaba-token-plan/qwen3.8-max:xhigh",
-			architect: "alibaba-token-plan/qwen3.8-max:xhigh",
+			default: "alibaba-token-plan/qwen4-max:medium",
+			executor: "alibaba-token-plan/qwen4-max:low",
+			planner: "alibaba-token-plan/qwen4-max:medium",
+			critic: "alibaba-token-plan/qwen4-max:xhigh",
+			architect: "alibaba-token-plan/qwen4-max:xhigh",
 		},
 	},
 	{
 		name: "alibaba-token-plan-qwen-deepseek",
 		requiredProviders: ["alibaba-token-plan"],
 		mapping: {
-			default: "alibaba-token-plan/qwen3.8-max:high",
-			executor: "alibaba-token-plan/deepseek-v4.1-flash:high",
-			planner: "alibaba-token-plan/deepseek-v4.1-flash:max",
-			critic: "alibaba-token-plan/qwen3.8-max:xhigh",
-			architect: "alibaba-token-plan/qwen3.8-max:xhigh",
+			default: "alibaba-token-plan/qwen4-max:high",
+			executor: "alibaba-token-plan/deepseek-v4.1-flash-1017:high",
+			planner: "alibaba-token-plan/deepseek-v4.1-flash-1017:max",
+			critic: "alibaba-token-plan/qwen4-max:xhigh",
+			architect: "alibaba-token-plan/qwen4-max:xhigh",
 		},
 	},
 	{
@@ -661,8 +661,8 @@ const expectedProfiles: Array<{
 		requiredProviders: ["alibaba-token-plan"],
 		mapping: {
 			default: "alibaba-token-plan/glm-5.3:high",
-			executor: "alibaba-token-plan/deepseek-v4.1-flash:high",
-			planner: "alibaba-token-plan/deepseek-v4.1-flash:max",
+			executor: "alibaba-token-plan/deepseek-v4.1-flash-1017:high",
+			planner: "alibaba-token-plan/deepseek-v4.1-flash-1017:max",
 			critic: "alibaba-token-plan/glm-5.3:max",
 			architect: "alibaba-token-plan/glm-5.3:max",
 		},
@@ -684,7 +684,7 @@ const expectedProfiles: Array<{
 		mapping: {
 			default: "openai-codex/gpt-6.2-sol:low",
 			executor: "opencode-go/deepseek-v4-pro",
-			planner: "opencode-go/kimi-k3",
+			planner: "opencode-go/kimi-k3.1-pro",
 			critic: "opencode-go/mimo-v2.6-pro",
 			architect: "openai-codex/gpt-6.2-sol:high",
 		},
@@ -791,7 +791,7 @@ const fixedNonCodexComboMappings: Record<string, Partial<Record<Role, string>>> 
 	},
 	"codex-opencodego": {
 		executor: "opencode-go/deepseek-v4-pro",
-		planner: "opencode-go/kimi-k3",
+		planner: "opencode-go/kimi-k3.1-pro",
 		critic: "opencode-go/mimo-v2.6-pro",
 	},
 	"fable-opus-codex": {
@@ -1256,37 +1256,37 @@ describe("built-in model profile catalog", () => {
 
 	test("Alibaba Token Plan profiles route their intended roles", () => {
 		expect(builtinMapping("alibaba-token-plan-balanced")).toEqual({
-			default: "alibaba-token-plan/qwen3.8-max:medium",
+			default: "alibaba-token-plan/qwen4-max:medium",
 			executor: "alibaba-token-plan/deepseek-v4-pro:xhigh",
 			planner: "alibaba-token-plan/glm-5.3:high",
 			critic: "alibaba-token-plan/glm-5.3:high",
-			architect: "alibaba-token-plan/qwen3.8-max:xhigh",
+			architect: "alibaba-token-plan/qwen4-max:xhigh",
 		});
 		expect(builtinMapping("alibaba-token-plan-pro")).toEqual({
-			default: "alibaba-token-plan/qwen3.8-max:medium",
-			executor: "alibaba-token-plan/deepseek-v4.1-flash:max",
+			default: "alibaba-token-plan/qwen4-max:medium",
+			executor: "alibaba-token-plan/deepseek-v4.1-flash-1017:max",
 			planner: "alibaba-token-plan/glm-5.3:high",
 			critic: "alibaba-token-plan/glm-5.3:max",
-			architect: "alibaba-token-plan/qwen3.8-max:xhigh",
+			architect: "alibaba-token-plan/qwen4-max:xhigh",
 		});
 		expect(builtinMapping("alibaba-token-plan-qwenmaxxing")).toEqual({
-			default: "alibaba-token-plan/qwen3.8-max:medium",
-			executor: "alibaba-token-plan/qwen3.8-max:low",
-			planner: "alibaba-token-plan/qwen3.8-max:medium",
-			critic: "alibaba-token-plan/qwen3.8-max:xhigh",
-			architect: "alibaba-token-plan/qwen3.8-max:xhigh",
+			default: "alibaba-token-plan/qwen4-max:medium",
+			executor: "alibaba-token-plan/qwen4-max:low",
+			planner: "alibaba-token-plan/qwen4-max:medium",
+			critic: "alibaba-token-plan/qwen4-max:xhigh",
+			architect: "alibaba-token-plan/qwen4-max:xhigh",
 		});
 		expect(builtinMapping("alibaba-token-plan-qwen-deepseek")).toEqual({
-			default: "alibaba-token-plan/qwen3.8-max:high",
-			executor: "alibaba-token-plan/deepseek-v4.1-flash:high",
-			planner: "alibaba-token-plan/deepseek-v4.1-flash:max",
-			critic: "alibaba-token-plan/qwen3.8-max:xhigh",
-			architect: "alibaba-token-plan/qwen3.8-max:xhigh",
+			default: "alibaba-token-plan/qwen4-max:high",
+			executor: "alibaba-token-plan/deepseek-v4.1-flash-1017:high",
+			planner: "alibaba-token-plan/deepseek-v4.1-flash-1017:max",
+			critic: "alibaba-token-plan/qwen4-max:xhigh",
+			architect: "alibaba-token-plan/qwen4-max:xhigh",
 		});
 		expect(builtinMapping("alibaba-token-plan-glm-deepseek")).toEqual({
 			default: "alibaba-token-plan/glm-5.3:high",
-			executor: "alibaba-token-plan/deepseek-v4.1-flash:high",
-			planner: "alibaba-token-plan/deepseek-v4.1-flash:max",
+			executor: "alibaba-token-plan/deepseek-v4.1-flash-1017:high",
+			planner: "alibaba-token-plan/deepseek-v4.1-flash-1017:max",
 			critic: "alibaba-token-plan/glm-5.3:max",
 			architect: "alibaba-token-plan/glm-5.3:max",
 		});
