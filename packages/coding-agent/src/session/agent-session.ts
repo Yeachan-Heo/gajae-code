@@ -83,7 +83,6 @@ import {
 	type RemoteCompactionFallbackHealthEvent,
 	type RemoteCompactionFallbackHealthHooks,
 	resolveThresholdTokens,
-	SummarizationRefusedError,
 	type SummaryOptions,
 	shouldCompact,
 } from "@gajae-code/agent-core/compaction";
@@ -29191,16 +29190,6 @@ export class AgentSession {
 					),
 				});
 			} catch (error) {
-				if (error instanceof SummarizationRefusedError) {
-					// A refused summarization call is deterministic for this history, so
-					// retrying the same candidate only re-bills the context. Walk to the
-					// next candidate like an auth failure does; the original refusal
-					// error stays the surfaced failure when the chain is exhausted
-					// (issue #8204).
-					previousCandidate = candidate;
-					previousFailure = error;
-					continue;
-				}
 				if (!this.#isCompactionAuthFailure(error)) {
 					throw error;
 				}
