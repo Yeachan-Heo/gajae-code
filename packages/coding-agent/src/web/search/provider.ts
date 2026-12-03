@@ -88,6 +88,11 @@ const PROVIDER_META: Record<SearchProviderId, ProviderMeta> = {
 		label: "Keenable",
 		load: async () => new (await import("./providers/keenable")).KeenableProvider(),
 	},
+	specstream: {
+		id: "specstream",
+		label: "SpecStream",
+		load: async () => new (await import("./providers/specstream")).SpecStreamProvider(),
+	},
 	duckduckgo: {
 		id: "duckduckgo",
 		label: "DuckDuckGo",
@@ -140,6 +145,7 @@ export const SEARCH_PROVIDER_ORDER: SearchProviderId[] = [
 	"synthetic",
 	"searxng",
 	"keenable",
+	"specstream",
 ];
 
 const MODEL_PROVIDER_TO_SEARCH: Record<string, SearchProviderId> = {

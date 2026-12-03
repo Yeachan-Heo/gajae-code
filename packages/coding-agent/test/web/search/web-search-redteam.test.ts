@@ -182,6 +182,17 @@ describe("red-team provider chain resolution", () => {
 		await expect(chainIds(undefined, { keys: { keenable: "keenable-key" } })).resolves.toEqual(["duckduckgo"]);
 	});
 
+	it("uses SpecStream only when selected with credentials, never in auto", async () => {
+		await expect(chainIds(undefined, { preferred: "specstream" })).resolves.toEqual(["duckduckgo"]);
+		await expect(
+			chainIds(undefined, { preferred: "specstream", keys: { specstream: "specstream-key" } }),
+		).resolves.toEqual(["specstream", "duckduckgo"]);
+		await expect(
+			chainIds(undefined, { fallback: ["specstream"], keys: { specstream: "specstream-key" } }),
+		).resolves.toEqual(["specstream", "duckduckgo"]);
+		await expect(chainIds(undefined, { keys: { specstream: "specstream-key" } })).resolves.toEqual(["duckduckgo"]);
+	});
+
 	it("does not inject openai-compatible in a generic no-credential context", async () => {
 		await expect(
 			chainIds({ ...hostedOpenAI, provider: "no-key" }, { auth: ["openai-codex"] }),

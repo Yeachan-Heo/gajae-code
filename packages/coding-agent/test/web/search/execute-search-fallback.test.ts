@@ -8,6 +8,7 @@ import type { SearchParams } from "../../../src/web/search/providers/base";
 import { KeenableProvider } from "../../../src/web/search/providers/keenable";
 import { OpenAICompatibleSearchProvider } from "../../../src/web/search/providers/openai-compatible";
 import { PerplexityProvider } from "../../../src/web/search/providers/perplexity";
+import { SpecStreamProvider } from "../../../src/web/search/providers/specstream";
 import { SearchProviderError, type SearchProviderId, type SearchResponse } from "../../../src/web/search/types";
 
 function fakeProvider(
@@ -129,6 +130,33 @@ describe("executeSearch fallback", () => {
 		expect(calls).toEqual(["keenable", "exa"]);
 		expect(result.details.response.provider).toBe("exa");
 		expect(result.details.warning).toContain("Keenable API returned malformed response body (no result has a URL)");
+	});
+
+	it("falls through after a SpecStream 2xx without data.sources", async () => {
+		const calls: string[] = [];
+		using _hook = hookFetch(async () => {
+			calls.push("specstream");
+			return Response.json({ sources: [{ url: "https://top-level.example" }] });
+		});
+		vi.spyOn(provider, "resolveProviderChain").mockResolvedValue([
+			new SpecStreamProvider(),
+			fakeProvider("exa", async () => {
+				calls.push("exa");
+				return { provider: "exa", sources: [{ title: "Exa", url: "https://exa.example" }] };
+			}),
+		]);
+
+		const result = await runSearchQuery(
+			{ query: "anything" },
+			{ authStorage: { getApiKey: async () => "specstream-key" } as unknown as AuthStorage },
+		);
+
+		expect(calls).toEqual(["specstream", "exa"]);
+		expect(result.details.response.provider).toBe("exa");
+		expect(result.content[0]?.text).toContain("https://exa.example");
+		expect(result.details.warning).toContain(
+			"SpecStream API returned malformed response body (data must be an object)",
+		);
 	});
 
 	it("keeps Keenable error text inside the untrusted fence in model-facing output", async () => {

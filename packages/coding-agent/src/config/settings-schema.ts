@@ -4193,6 +4193,7 @@ export const SETTINGS_SCHEMA = {
 			"parallel",
 			"searxng",
 			"keenable",
+			"specstream",
 		] as const,
 		default: "auto",
 		ui: {
@@ -4255,6 +4256,7 @@ export const SETTINGS_SCHEMA = {
 					label: "Keenable",
 					description: "Keyless; optional KEENABLE_API_KEY raises rate limits",
 				},
+				{ value: "specstream", label: "SpecStream", description: "Requires SPECSTREAM_API_KEY" },
 			],
 		},
 	},
