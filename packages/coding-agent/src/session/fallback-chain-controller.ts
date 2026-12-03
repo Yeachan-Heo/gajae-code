@@ -1,5 +1,5 @@
-import { cleanReason } from "@gajae-code/ai/auth-broker/redact";
 import type { FallbackTriggerClass } from "@gajae-code/ai/utils/fallback-transport";
+import { redactCrashSecrets } from "@gajae-code/utils";
 
 /** Immutable configured fallback intent. Transient attempt state never belongs here. */
 export interface ConfiguredFallbackChain {
@@ -269,9 +269,22 @@ export interface CompactionCandidateFailure {
 	readonly message: string;
 }
 
+const COMPACTION_FAILURE_REASON_MAX_LENGTH = 512;
+
+/**
+ * A candidate failure is an ordinary provider error, usually multi-line or carrying escaped JSON.
+ * Scrub credentials and provider URLs in place and keep the rest of the reason, single-lined and
+ * bounded. The auth-broker `cleanReason` is not used here: it drops the whole message on any
+ * newline or backslash, which hid every real provider failure (#8216).
+ */
 export function sanitizeCompactionCandidateFailureMessage(message: string): string {
-	const cleaned = cleanReason(message) ?? "Compaction candidate failed.";
-	return cleaned.replace(/\b[a-z][a-z0-9+.-]*:\/\/[^\s<>'"]+/gi, "[redacted URL]");
+	const reason = redactCrashSecrets(message.replace(/\b[a-z][a-z0-9+.-]*:\/\/[^\s<>'"\\]+/gi, "[redacted URL]"))
+		.replace(/[\u0000-\u001f\u007f-\u009f\s]+/gu, " ")
+		.trim();
+	if (!reason) return "Compaction candidate failed.";
+	return reason.length > COMPACTION_FAILURE_REASON_MAX_LENGTH
+		? `${reason.slice(0, COMPACTION_FAILURE_REASON_MAX_LENGTH - 3)}...`
+		: reason;
 }
 
 /**

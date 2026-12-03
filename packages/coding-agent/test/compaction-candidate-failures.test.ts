@@ -50,6 +50,35 @@ describe("describeCompactionCandidateFailures", () => {
 		expect(error.message).not.toContain("secret.example");
 		expect(error.message).not.toContain("secret-token");
 		expect(error.message).toContain("[redacted URL]");
-		expect(error.message).toContain("Credential diagnostic unavailable.");
+	});
+
+	// #8216: provider errors are multi-line and carry escaped JSON; the reason must survive.
+	it("keeps a multi-line, escaped-JSON provider reason while scrubbing its secrets", () => {
+		const providerError = [
+			"400 Bad Request",
+			'{\\"type\\":\\"error\\",\\"error\\":{\\"message\\":\\"prompt is too long: 523041 tokens > 500000 maximum\\"}}',
+			"x-api-key: sk-ant-api03-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+			"Authorization: Bearer sk-proj-BBBBBBBBBBBBBBBBBBBBBBBBBBBB",
+			"see https://api.example.test/v1/messages?key=CCCC",
+		].join("\n");
+		const error = describeCompactionCandidateFailures(
+			[{ model: "anthropic/claude-opus-5-5", message: providerError }],
+			new Error("final"),
+		);
+
+		expect(error.message).toContain("prompt is too long: 523041 tokens > 500000 maximum");
+		expect(error.message).not.toContain("Credential diagnostic unavailable.");
+		for (const secret of ["AAAAAAAAAAAAAAAA", "BBBBBBBBBBBBBBBB", "CCCC", "api.example.test"])
+			expect(error.message).not.toContain(secret);
+		// One line per candidate: the provider's own newlines are folded.
+		expect(error.message.split("\n")).toHaveLength(2);
+	});
+
+	it("bounds a very long provider reason", () => {
+		const error = describeCompactionCandidateFailures(
+			[{ model: "p/m", message: "x".repeat(5_000) }],
+			new Error("final"),
+		);
+		expect(error.message.split("\n")[1]!.length).toBeLessThan(600);
 	});
 });
