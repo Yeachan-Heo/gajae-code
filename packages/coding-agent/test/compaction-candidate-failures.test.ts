@@ -127,6 +127,28 @@ describe("describeCompactionCandidateFailures", () => {
 		expect(error.cause).toBe(last);
 	});
 
+	it("scrubs short and all-letter labelled keys, unicode-escaped fields and local paths", () => {
+		const error = describeCompactionCandidateFailures(
+			[
+				{ model: "p/a", message: "Invalid API key AbCdEfGh123" },
+				{ model: "p/b", message: "key: ABCDEFGHIJKLMNOPQRSTUVWX" },
+				{ model: "p/c", message: '{"\\u0061pi_key":"\\u0073hortSecret9"}' },
+				{ model: "p/d", message: "TLS file not found: C:\\Users\\alice\\certs\\foundry.pem" },
+			],
+			new Error("final"),
+		);
+		for (const secret of ["AbCdEfGh123", "ABCDEFGHIJKLMNOPQRSTUVWX", "hortSecret9", "alice", "foundry.pem"])
+			expect(error.message).not.toContain(secret);
+		expect(error.message).toContain("TLS file not found");
+	});
+
+	it("scans a huge hostile provider body in bounded time", () => {
+		const hostile = "ab-".repeat(500_000);
+		const started = performance.now();
+		describeCompactionCandidateFailures([{ model: "p/a", message: hostile }], new Error("final"));
+		expect(performance.now() - started).toBeLessThan(1_000);
+	});
+
 	it("bounds a very long provider reason", () => {
 		const error = describeCompactionCandidateFailures(
 			[{ model: "p/m", message: "x".repeat(5_000) }],

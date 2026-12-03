@@ -29958,7 +29958,7 @@ export class AgentSession {
 				error instanceof CompactionCandidatesFailedError
 					? error.cause instanceof Error
 						? error.cause.message
-						: ""
+						: String(error.cause ?? "")
 					: errorMessage;
 			if (maintenanceAttemptSignature && this.#isOversizedMaintenanceError(overflowEvidence)) {
 				this.#lastOversizedAutoMaintenanceAttemptSignature = maintenanceAttemptSignature;

@@ -1,5 +1,5 @@
 import type { FallbackTriggerClass } from "@gajae-code/ai/utils/fallback-transport";
-import { redactCrashSecrets } from "@gajae-code/utils";
+import { redactCrashSecrets, replaceAbsolutePaths } from "@gajae-code/utils";
 
 /** Immutable configured fallback intent. Transient attempt state never belongs here. */
 export interface ConfiguredFallbackChain {
@@ -270,30 +270,43 @@ export interface CompactionCandidateFailure {
 }
 
 const COMPACTION_FAILURE_REASON_MAX_LENGTH = 512;
-// An unseparated alphanumeric run of 20+ characters, with any prefix such as `sk-proj-`. Model ids
-// and dates split into short hyphenated segments and never match.
+/** Provider bodies are unbounded; every scan below runs on at most this much input. */
+const COMPACTION_FAILURE_SCAN_MAX_LENGTH = 8_192;
+/** Credential wording a provider echoes a value after, with or without a delimiter. */
 const ECHOED_CREDENTIAL_PATTERN =
-	/\b((?:api[\s_-]?key|access[\s_-]?token|refresh[\s_-]?token|token|secret|password|credential)s?(?:\s+(?:provided|is|was))?\s*[:=]?\s*["'`]?)(?!\[redacted)[A-Za-z0-9_\-.+/=]{12,}/gi;
-const OPAQUE_TOKEN_PATTERN = /[A-Za-z0-9_-]*[A-Za-z0-9]{20,}[A-Za-z0-9_+/=-]*/g;
+	/\b((?:api[\s_-]?key|access[\s_-]?token|refresh[\s_-]?token|token|secret|password|credential|key)s?(?:\s+(?:provided|is|was))?)(\s*[:=]?\s*["'`]?)([^\s"'`,;]+)/gi;
+/** Non-overlapping runs of token characters; a single pass, no backtracking across runs. */
+const TOKEN_RUN_PATTERN = /[A-Za-z0-9_+/=-]+/g;
+
+function decodeJsonEscapes(text: string): string {
+	return text
+		.replace(/\\u([0-9a-fA-F]{4})/g, (_match, hex: string) => String.fromCharCode(Number.parseInt(hex, 16)))
+		.replace(/\\[nrt]/g, " ")
+		.replace(/\\(["/])/g, "$1");
+}
 
 /**
  * A candidate failure is an ordinary provider error, usually multi-line or carrying escaped JSON.
- * Scrub credentials and provider URLs in place and keep the rest of the reason, single-lined and
- * bounded. The auth-broker `cleanReason` is not used here: it drops the whole message on any
- * newline or backslash, which hid every real provider failure (#8216).
+ * Scrub credentials, provider URLs and local paths in place and keep the rest of the reason,
+ * single-lined and bounded. The auth-broker `cleanReason` is not used here: it drops the whole
+ * message on any newline or backslash, which hid every real provider failure (#8216).
  */
 export function sanitizeCompactionCandidateFailureMessage(message: string): string {
+	const decoded = decodeJsonEscapes(message.slice(0, COMPACTION_FAILURE_SCAN_MAX_LENGTH));
 	const reason = redactCrashSecrets(
-		message
-			// JSON-escaped slashes (`https:\\/\\/host`) would hide URLs from the scrubbers below.
-			.replace(/\\+\//g, "/")
-			.replace(/\b[a-z][a-z0-9+.-]*:\/\/[^\s<>'"\\]+/gi, "[redacted URL]")
-			// A value a provider echoes after credential wording, with or without a delimiter.
-			.replace(ECHOED_CREDENTIAL_PATTERN, "$1[redacted]"),
+		replaceAbsolutePaths(decoded.replace(/\b[a-z][a-z0-9+.-]*:\/\/[^\s<>'"\\]+/gi, "[redacted URL]")).replace(
+			ECHOED_CREDENTIAL_PATTERN,
+			(match, label: string, separator: string, value: string) =>
+				// A delimited value is always a credential. After a bare label, only a value that looks like
+				// one (digits or length) is, so ordinary prose such as "API key for project" survives.
+				/[:=]/.test(separator) || /\d/.test(value) || value.length >= 12 ? `${label}${separator}[redacted]` : match,
+		),
 	)
-		// Fail closed on free-form echoes ("Invalid API key AIza…"): any long unseparated run that mixes
-		// letters and digits is treated as a credential, whatever label precedes it.
-		.replace(OPAQUE_TOKEN_PATTERN, token => (/[a-z]/i.test(token) && /\d/.test(token) ? "[redacted]" : token))
+		// Fail closed on free-form echoes: a run with a 20+ alphanumeric stretch that mixes letters and
+		// digits is a credential, whatever label precedes it.
+		.replace(TOKEN_RUN_PATTERN, token =>
+			/[A-Za-z0-9]{20,}/.test(token) && /[a-z]/i.test(token) && /\d/.test(token) ? "[redacted]" : token,
+		)
 		.replace(/[\u0000-\u001f\u007f-\u009f\s]+/gu, " ")
 		.trim();
 	if (!reason) return "Compaction candidate failed.";
