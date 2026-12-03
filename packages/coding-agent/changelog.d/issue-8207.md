@@ -1,3 +1,3 @@
 ### Fixed
 
-- Classify `session.close` refusals per call site to distinguish pre-dispatch (not-sent) from post-dispatch failures. The idle-fenced close, owner-takes-a-close before dispatch, and malformed-endpoint failures are now correctly marked as `pre-send` proofs. The endpoint-rejected-after-dispatch, client-control-error, and owner-closes-in-place-after-dispatch failures correctly report `unknown` proof.
+- An idle-fenced `session.close` that the broker refuses before sending anything, such as on a dead endpoint, is now published as definitely not applied instead of `operation_failed` with an unknown outcome. Refusals that happen after the close was dispatched still report an unknown outcome (#8207).

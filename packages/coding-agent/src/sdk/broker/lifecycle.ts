@@ -8079,6 +8079,9 @@ async function executeLifecycleResponse(
 		let processExitObserver = stableProcessExitObserver(record);
 
 		let usedSignalFallback = false;
+		// Set immediately before the endpoint `session.close` dispatch: a refusal raised while this is
+		// still false provably sent nothing, so its public outcome is definite (#8207).
+		let closeDispatched = false;
 		let note: string | undefined;
 		let endpointResult = await broker.handleRequest("session.get_endpoint", {
 			sessionId: id,
@@ -8124,7 +8127,6 @@ async function executeLifecycleResponse(
 			if (!endpoint)
 				return fail("close_refused", "Session endpoint is malformed.", undefined, { closeDispatched: false });
 			let client: SdkClient | undefined;
-			let closeDispatched = false;
 			try {
 				client = await SdkClient.connect(endpoint.url, endpoint.token, {
 					timeoutMs: 2_000,
@@ -8222,12 +8224,12 @@ async function executeLifecycleResponse(
 				"close_refused",
 				"The session's owner could not take the close; its process is never signalled.",
 				undefined,
-				{ closeDispatched: false },
+				{ closeDispatched },
 			);
 		if (usedSignalFallback) {
 			if (input.ifIdle === true)
 				return fail("close_refused", "Session endpoint could not accept an idle-fenced close.", undefined, {
-					closeDispatched: false,
+					closeDispatched,
 				});
 			const stale = await revalidateCloseGeneration(broker, id, record, requestedAuthority.authority);
 			if (stale) return stale;
@@ -8243,7 +8245,7 @@ async function executeLifecycleResponse(
 						"close_refused",
 						"Session endpoint is unavailable and its durable process identity could not be verified.",
 						undefined,
-						{ closeDispatched: false },
+						{ closeDispatched },
 					);
 				note = "Endpoint close was unreachable; sent SIGTERM to the durably identified session process.";
 			}
