@@ -266,7 +266,10 @@ describe("provider auth catalog", () => {
 	});
 
 	it("keeps the deadline active while reading a successful response body", async () => {
-		const fetchImpl = (async () => new Response(new ReadableStream(), { status: 200 })) as typeof globalThis.fetch;
+		const fetchImpl: typeof globalThis.fetch = Object.assign(
+			async () => new Response(new ReadableStream(), { status: 200 }),
+			{ preconnect: globalThis.fetch.preconnect },
+		);
 		await expect(
 			validateProviderApiKey("deepseek", "fixture-key", { fetch: fetchImpl, timeoutMs: 20 }),
 		).rejects.toMatchObject({ reason: "timeout", status: 200 });
