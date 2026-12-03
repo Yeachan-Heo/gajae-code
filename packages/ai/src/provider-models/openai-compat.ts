@@ -11,7 +11,7 @@ import {
 	resolveLoopbackOpenAIBaseUrl,
 } from "../utils/discovery/openai-compatible";
 import { toFireworksPublicModelId } from "../utils/fireworks-model-id";
-import { createLoopbackDirectFetch } from "../utils/loopback-transport";
+import { createLoopbackDirectFetch, fetchDiscovery } from "../utils/loopback-transport";
 import { getGitHubCopilotBaseUrl, OPENCODE_HEADERS, parseGitHubCopilotApiKey } from "../utils/oauth/github-copilot";
 import { isClaudeForcedToolChoiceIncapableModelId } from "../utils/tool-choice-capability";
 import { createBundledReferenceMap, createReferenceResolver } from "./bundled-references";
@@ -357,7 +357,7 @@ async function fetchOllamaNativeModels(
 	const nativeBaseUrl = toOllamaNativeBaseUrl(baseUrl);
 	let response: Response;
 	try {
-		response = await fetch(`${nativeBaseUrl}/api/tags`, {
+		response = await fetchDiscovery(`${nativeBaseUrl}/api/tags`, {
 			method: "GET",
 			headers: { Accept: "application/json" },
 		});
@@ -462,7 +462,7 @@ async function fetchOllamaShowMetadata(
 	modelId: string,
 ): Promise<OllamaShowMetadata | undefined> {
 	try {
-		const response = await fetch(`${nativeBaseUrl}/api/show`, {
+		const response = await fetchDiscovery(`${nativeBaseUrl}/api/show`, {
 			method: "POST",
 			headers: { "Content-Type": "application/json", Accept: "application/json" },
 			body: JSON.stringify({ model: modelId }),
@@ -2078,7 +2078,7 @@ export function vllmModelManagerOptions(config?: VllmModelManagerConfig): ModelM
 				// descriptor, exactly like the Rapid-MLX operator-selected policy.
 				filterModel: entry => !(isLoopback && isRapidMlxCatalogRecord(entry)),
 				fetch: (input, init) =>
-					fetch(input, {
+					fetchDiscovery(input, {
 						...init,
 						redirect: "error",
 						signal:
@@ -2130,7 +2130,7 @@ export function sglangModelManagerOptions(
 				// See vLLM: the reciprocal of the Rapid-MLX identity guard.
 				filterModel: entry => !(isLoopback && isRapidMlxCatalogRecord(entry)),
 				fetch: (input, init) =>
-					fetch(input, {
+					fetchDiscovery(input, {
 						...init,
 						redirect: "error",
 						signal:

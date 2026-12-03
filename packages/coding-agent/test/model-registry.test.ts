@@ -40,6 +40,9 @@ import { resetSettingsForTest, Settings, settings } from "@gajae-code/coding-age
 import { AuthStorage } from "@gajae-code/coding-agent/session/auth-storage";
 import { addApiCompatibleProvider } from "@gajae-code/coding-agent/setup/provider-onboarding";
 import { $credentialEnv, hookFetch, Snowflake } from "@gajae-code/utils";
+import { routeDiscoveryThroughGlobalFetch } from "./helpers/discovery-through-fetch";
+
+const discoveryTransport = routeDiscoveryThroughGlobalFetch();
 
 describe("model roles", () => {
 	test("default is the only built-in model role", () => {
@@ -4872,10 +4875,11 @@ describe("ModelRegistry", () => {
 		});
 
 		test("refresh skips discovery probes for disabled local providers", async () => {
-			// Rapid-MLX discovery leaves through the direct loopback transport, so the
+			// Loopback discovery leaves through the direct loopback transport, so the
 			// global fetch hook cannot see it. Watch the endpoint itself; the positive
 			// control below proves the observation channel is live when the provider is
 			// enabled, so an empty probe list is the disabled guard and not a blind spot.
+			discoveryTransport.useDirectTransport();
 			const rapidMlxProbes: string[] = [];
 			const rapidMlxAuthorizations: (string | null)[] = [];
 			const rapidMlxServer = Bun.serve({
@@ -4965,10 +4969,10 @@ describe("ModelRegistry", () => {
 			}
 		});
 		test("routes a Rapid-MLX discovery probe to the loopback endpoint directly", async () => {
-			// The transport exemption follows provider identity, not the absence of a
-			// credential: a Rapid-MLX entry that carries a secret header still probes
-			// over the direct socket, so no proxy can read the header or inject a
-			// catalog. A fetch hook throws if the probe regresses to the shared path.
+			// A loopback entry that carries a secret header probes over the direct
+			// socket, so no proxy can read the header or inject a catalog. A fetch hook
+			// throws if the probe regresses to the shared path.
+			discoveryTransport.useDirectTransport();
 			const probes: { pathname: string; apiKey: string | null }[] = [];
 			const server = Bun.serve({
 				port: 0,
@@ -5007,18 +5011,20 @@ describe("ModelRegistry", () => {
 				server.stop(true);
 			}
 		});
-		test("routes a non-Rapid-MLX implicit probe to the configured proxy target, not the loopback endpoint", async () => {
-			// The destination is the criterion: only a loopback Rapid-MLX probe is
-			// direct, so an oMLX probe must address the configured proxy target and
-			// never the implicit endpoint. Bun resolves and caches the proxy decision
-			// at startup, so the probe runs in a fresh process with the variables
-			// planted.
-			const endpointProbes: string[] = [];
+		test("keeps a credentialed non-Rapid-MLX loopback probe off the configured proxy", async () => {
+			// Loopback discovery is direct whatever the provider, so the oMLX bearer
+			// reaches only the implicit endpoint and the planted proxy sees nothing.
+			// Bun resolves and caches the proxy decision at startup, so the probe runs
+			// in a fresh process with the variables planted.
+			const endpointProbes: { pathname: string; authorization: string | null }[] = [];
 			const endpointServer = Bun.serve({
 				port: 0,
 				hostname: "127.0.0.1",
 				fetch(request) {
-					endpointProbes.push(new URL(request.url).pathname);
+					endpointProbes.push({
+						pathname: new URL(request.url).pathname,
+						authorization: request.headers.get("authorization"),
+					});
 					return Response.json({ data: [{ id: "omlx-proxy-probe-model" }] });
 				},
 			});
@@ -5083,14 +5089,12 @@ describe("ModelRegistry", () => {
 					child.exited,
 				]);
 				expect({ exitCode, stderr }).toEqual({ exitCode: 0, stderr: "" });
-				// The credentialed probe reached the configured proxy...
-				expect(proxiedRequests.filter(request => request.url === `${endpointBaseUrl}/models`)).toEqual([
-					{ url: `${endpointBaseUrl}/models`, authorization: "Bearer omlx-proxy-probe-key" },
-				]);
-				// ...and no direct socket was opened to the implicit endpoint.
-				expect(endpointProbes).toEqual([]);
-				// The proxy refused the request, so no direct-socket catalog may slip in.
-				expect(JSON.parse(stdout)).toEqual({ modelIds: [] });
+				// The proxy received nothing...
+				expect(proxiedRequests).toEqual([]);
+				// ...the implicit endpoint received the bearer over the direct socket...
+				expect(endpointProbes).toEqual([{ pathname: "/v1/models", authorization: "Bearer omlx-proxy-probe-key" }]);
+				// ...and its catalog was published.
+				expect(JSON.parse(stdout)).toEqual({ modelIds: ["omlx-proxy-probe-model"] });
 			} finally {
 				endpointServer.stop(true);
 				proxyServer.stop(true);
