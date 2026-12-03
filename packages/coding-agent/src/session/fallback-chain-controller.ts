@@ -278,8 +278,21 @@ const ECHOED_CREDENTIAL_PATTERN =
 /** Non-overlapping runs of token characters; a single pass, no backtracking across runs. */
 const TOKEN_RUN_PATTERN = /[A-Za-z0-9_+/=-]+/g;
 
+/**
+ * A Windows drive or UNC path may contain spaces (`C:\\Users\\First Last\\…`), so no word boundary
+ * marks its end. Fail closed: everything up to the next quote, newline or list delimiter is the path.
+ */
+const WINDOWS_PATH_PATTERN = /(?:\b[A-Za-z]:|\\\\[^\\\s"'`]+)\\[^"'`\r\n<>|,;)\]]*/g;
+/** `Basic`/`Bearer` scheme values, including colon-bearing `user:password` pairs. */
+const AUTH_SCHEME_PATTERN = /\b(basic|bearer)\s+[^\s"'`,;]+/gi;
+
 function scrubUrlsAndPaths(text: string): string {
-	return replaceAbsolutePaths(text.replace(/\b[a-z][a-z0-9+.-]*:\/\/[^\s<>'"\\]+/gi, "[redacted URL]"));
+	return replaceAbsolutePaths(
+		text
+			.replace(/\b[a-z][a-z0-9+.-]*:\/\/[^\s<>'"\\]+/gi, "[redacted URL]")
+			.replace(WINDOWS_PATH_PATTERN, "<path>")
+			.replace(AUTH_SCHEME_PATTERN, "$1 [redacted]"),
+	);
 }
 
 function decodeJsonEscapes(text: string): string {
@@ -334,6 +347,13 @@ export function sanitizeCompactionCandidateFailureMessage(message: string): stri
 /** The display aggregate of every failed compaction candidate; `cause` is the last raw failure. */
 export class CompactionCandidatesFailedError extends Error {
 	override readonly name = "CompactionCandidatesFailedError";
+	/** The raw, unsanitized failure of every candidate, for classification only; never display these. */
+	readonly failures: readonly CompactionCandidateFailure[];
+
+	constructor(message: string, failures: readonly CompactionCandidateFailure[], options?: ErrorOptions) {
+		super(message, options);
+		this.failures = failures;
+	}
 }
 
 export function describeCompactionCandidateFailures(
@@ -341,9 +361,13 @@ export function describeCompactionCandidateFailures(
 	lastError: unknown,
 ): Error {
 	if (failures.length === 0)
-		return new CompactionCandidatesFailedError("Compaction failed: no candidate failure details available.", {
-			cause: lastError,
-		});
+		return new CompactionCandidatesFailedError(
+			"Compaction failed: no candidate failure details available.",
+			failures,
+			{
+				cause: lastError,
+			},
+		);
 	const first = failures[0]!;
 	const firstMessage = sanitizeCompactionCandidateFailureMessage(first.message);
 	const lines = failures.map(
@@ -351,6 +375,7 @@ export function describeCompactionCandidateFailures(
 	);
 	return new CompactionCandidatesFailedError(
 		`${firstMessage} (${first.model}); ${failures.length} compaction candidates failed:\n${lines.join("\n")}`,
+		failures,
 		{ cause: lastError },
 	);
 }

@@ -125,6 +125,11 @@ describe("describeCompactionCandidateFailures", () => {
 		);
 		expect(error).toBeInstanceOf(CompactionCandidatesFailedError);
 		expect(error.cause).toBe(last);
+		// Every raw failure stays available for classification, including the earlier overflow.
+		expect((error as CompactionCandidatesFailedError).failures.map(failure => failure.message)).toEqual([
+			"proxy says: prompt is too long for this tier",
+			"rate limited",
+		]);
 	});
 
 	it("scrubs short and all-letter labelled keys, unicode-escaped fields and local paths", () => {
@@ -149,6 +154,20 @@ describe("describeCompactionCandidateFailures", () => {
 		])
 			expect(error.message).not.toContain(secret);
 		expect(error.message).toContain("TLS file not found");
+	});
+
+	it("scrubs space-containing Windows paths and colon-bearing Basic credentials", () => {
+		const error = describeCompactionCandidateFailures(
+			[
+				{ model: "p/a", message: "cannot read C:\\Users\\First Last\\workspace\\settings.json" },
+				{ model: "p/b", message: "upstream rejected Authorization: Basic alice:s3cretpw, retry later" },
+			],
+			new Error("final"),
+		);
+		for (const secret of ["First", "Last", "workspace", "settings.json", "alice", "s3cretpw"])
+			expect(error.message).not.toContain(secret);
+		expect(error.message).toContain("cannot read");
+		expect(error.message).toContain("retry later");
 	});
 
 	it("scans a huge hostile provider body in bounded time", () => {
