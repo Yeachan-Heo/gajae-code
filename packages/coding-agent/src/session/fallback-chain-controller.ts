@@ -274,15 +274,43 @@ const COMPACTION_FAILURE_REASON_MAX_LENGTH = 512;
 const COMPACTION_FAILURE_SCAN_MAX_LENGTH = 8_192;
 /** Credential wording a provider echoes a value after, with or without a delimiter. */
 const ECHOED_CREDENTIAL_PATTERN =
-	/\b((?:api[\s_-]?key|access[\s_-]?token|refresh[\s_-]?token|token|secret|password|credential|key)s?(?:\s+(?:provided|is|was))?)(\s*[:=]?\s*["'`]?)([^\s"'`,;]+)/gi;
+	/\b((?:api[\s_-]?key|access[\s_-]?token|refresh[\s_-]?token|token|secret|password|credential|key)s?(?:\s+(?:provided|is|was))?)(["'`]?\s*[:=]?\s*["'`]?)([^\s"'`,;]+)/gi;
+/** Function words that follow credential wording in ordinary sentences, never a key value. */
+const CREDENTIAL_PROSE_WORDS = new Set([
+	"a",
+	"an",
+	"and",
+	"are",
+	"at",
+	"by",
+	"for",
+	"from",
+	"has",
+	"have",
+	"in",
+	"into",
+	"is",
+	"missing",
+	"not",
+	"of",
+	"on",
+	"or",
+	"the",
+	"to",
+	"via",
+	"was",
+	"were",
+	"with",
+]);
 /** Non-overlapping runs of token characters; a single pass, no backtracking across runs. */
 const TOKEN_RUN_PATTERN = /[A-Za-z0-9_+/=-]+/g;
 
 /**
  * A Windows drive or UNC path may contain spaces (`C:\\Users\\First Last\\…`), so no word boundary
- * marks its end. Fail closed: everything up to the next quote, newline or list delimiter is the path.
+ * marks its end, and spaces and commas are valid in it. Fail closed: everything up to the next quote or
+ * line break is the path.
  */
-const WINDOWS_PATH_PATTERN = /(?:\b[A-Za-z]:|\\\\[^\\\s"'`]+)\\[^"'`\r\n<>|,;)\]]*/g;
+const WINDOWS_PATH_PATTERN = /(?:\b[A-Za-z]:|\\\\[^\\\s"'`]+)\\[^"'`\r\n<>|]*/g;
 /** `Basic`/`Bearer` scheme values, including colon-bearing `user:password` pairs. */
 const AUTH_SCHEME_PATTERN = /\b(basic|bearer)\s+[^\s"'`,;]+/gi;
 
@@ -317,9 +345,15 @@ export function sanitizeCompactionCandidateFailureMessage(message: string): stri
 		scrubUrlsAndPaths(decoded).replace(
 			ECHOED_CREDENTIAL_PATTERN,
 			(match, label: string, separator: string, value: string) =>
-				// A delimited value is always a credential. After a bare label, only a value that looks like
-				// one (digits or length) is, so ordinary prose such as "API key for project" survives.
-				/[:=]/.test(separator) || /\d/.test(value) || value.length >= 12 ? `${label}${separator}[redacted]` : match,
+				// Fail closed: the word after key, secret, password or credential wording is redacted even
+				// when short ("Invalid API key foo"), unless it is a sentence function word ("credentials
+				// for", "key or"). Bare "token(s)" keeps the shape test so "523041 tokens > 500000" survives.
+				/[:=]/.test(separator) ||
+				/\d/.test(value) ||
+				value.length >= 12 ||
+				(!/^tokens?$/i.test(label) && !CREDENTIAL_PROSE_WORDS.has(value.toLowerCase()))
+					? `${label}${separator}[redacted]`
+					: match,
 		),
 	)
 		// Fail closed on free-form echoes: a run with a 20+ alphanumeric stretch that mixes letters and
@@ -345,6 +379,15 @@ export function sanitizeCompactionCandidateFailureMessage(message: string): stri
  * the same object.
  */
 /** The display aggregate of every failed compaction candidate; `cause` is the last raw failure. */
+/**
+ * The part of a raw candidate failure that overflow classification may read: the same bounded
+ * prefix the display keeps, so an incidental phrase deep in an unbounded proxy body cannot arm the
+ * unchanged-request skip.
+ */
+export function compactionFailureClassificationText(message: string): string {
+	return message.slice(0, COMPACTION_FAILURE_REASON_MAX_LENGTH);
+}
+
 export class CompactionCandidatesFailedError extends Error {
 	override readonly name = "CompactionCandidatesFailedError";
 	/** The raw, unsanitized failure of every candidate, for classification only; never display these. */

@@ -538,6 +538,7 @@ import {
 	CompactionCandidatesFailedError,
 	type ConfiguredFallbackChain,
 	cappedExponentialWithFullJitter,
+	compactionFailureClassificationText,
 	compactionRetryDelay,
 	describeCompactionCandidateFailures,
 	effectiveFallbackDelay,
@@ -29959,7 +29960,7 @@ export class AgentSession {
 			// aggregate is never classified.
 			const overflowEvidence =
 				error instanceof CompactionCandidatesFailedError
-					? error.failures.map(failure => failure.message)
+					? error.failures.map(failure => compactionFailureClassificationText(failure.message))
 					: [errorMessage];
 			if (
 				maintenanceAttemptSignature &&

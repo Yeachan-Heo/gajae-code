@@ -7,6 +7,7 @@
 import { describe, expect, it } from "bun:test";
 import {
 	CompactionCandidatesFailedError,
+	compactionFailureClassificationText,
 	describeCompactionCandidateFailures,
 } from "@gajae-code/coding-agent/session/fallback-chain-controller";
 
@@ -168,6 +169,25 @@ describe("describeCompactionCandidateFailures", () => {
 			expect(error.message).not.toContain(secret);
 		expect(error.message).toContain("cannot read");
 		expect(error.message).toContain("retry later");
+	});
+
+	it("scrubs comma-bearing Windows paths and short keys after bare labels", () => {
+		const error = describeCompactionCandidateFailures(
+			[
+				{ model: "p/a", message: "TLS file not found: C:\\Users\\First, Last\\certs\\ca.pem" },
+				{ model: "p/b", message: "Invalid API key foo" },
+				{ model: "p/c", message: "prompt is too long: 523041 tokens > 500000 maximum" },
+			],
+			new Error("final"),
+		);
+		for (const secret of ["First", "Last", "certs", "ca.pem", " foo"]) expect(error.message).not.toContain(secret);
+		expect(error.message).toContain("TLS file not found");
+		expect(error.message).toContain("523041 tokens > 500000 maximum");
+	});
+
+	it("classifies only the bounded prefix of a raw candidate failure", () => {
+		const text = compactionFailureClassificationText(`${"x".repeat(600)} too many tokens`);
+		expect(text).not.toContain("too many tokens");
 	});
 
 	it("scans a huge hostile provider body in bounded time", () => {
