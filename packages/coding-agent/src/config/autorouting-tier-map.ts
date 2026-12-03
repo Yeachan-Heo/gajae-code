@@ -6733,6 +6733,36 @@ export const TIER_MAP_SKIP_LIST = {
 	"vercel-ai-gateway/openai/gpt-6.2-sol-fast": {
 		rationale: "GPT-6.2 catalog addition (2026-11-17 release); not yet curated",
 	},
+	"alibaba-token-plan/deepseek-v4.1-flash-1017": {
+		rationale: "deepseek-v4.1-flash-1017 in alibaba-token-plan; not yet curated",
+	},
+	"alibaba-token-plan/qwen4-max": {
+		rationale: "qwen4-max in alibaba-token-plan; not yet curated",
+	},
+	"opencode-go/gemini-4-argon": {
+		rationale: "gemini-4-argon in opencode-go; not yet curated",
+	},
+	"opencode-go/hy4": {
+		rationale: "hy4 in opencode-go; not yet curated",
+	},
+	"opencode-go/hy4-flash": {
+		rationale: "hy4-flash in opencode-go; not yet curated",
+	},
+	"opencode-go/kimi-k3.1-pro": {
+		rationale: "kimi-k3.1-pro in opencode-go; not yet curated",
+	},
+	"opencode-go/longcat-2.5": {
+		rationale: "longcat-2.5 in opencode-go; not yet curated",
+	},
+	"opencode-go/minimax-m3.1-flash": {
+		rationale: "minimax-m3.1-flash in opencode-go; not yet curated",
+	},
+	"opencode-go/qwen4-max": {
+		rationale: "qwen4-max in opencode-go; not yet curated",
+	},
+	"opencode-go/step-5": {
+		rationale: "step-5 in opencode-go; not yet curated",
+	},
 } as const satisfies TierMapSkipList;
 
 export const CURATED_TIER_MAP: AutoroutingCuratedTierMap = {
