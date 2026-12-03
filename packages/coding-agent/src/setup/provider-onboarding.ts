@@ -15,7 +15,7 @@ import { fetchDiscovery } from "@gajae-code/ai/utils/loopback-transport";
 import { getAgentDbPath, getAgentDir, logger } from "@gajae-code/utils";
 import { $rotatingCredentialEnv } from "@gajae-code/utils/env";
 import { YAML } from "bun";
-import type { LoadResult } from "../config/config-file";
+import { absoluteConfigPath, type LoadResult } from "../config/config-file";
 import { withFileLock } from "../config/file-lock";
 import {
 	type ModelsConfig,
@@ -263,6 +263,19 @@ export function parseModelList(values: readonly string[]): string[] {
 
 export function redactSecret(_secret: string): string {
 	return "***";
+}
+
+/** models.yml changed this provider's entry while setup was deciding; nothing was written. Retryable. */
+export class ModelsConfigChangedError extends Error {
+	constructor(providerId: string) {
+		super(`Provider '${providerId}' settings changed while setup was running; nothing was written. Try again.`);
+		this.name = "ModelsConfigChangedError";
+	}
+}
+
+function assertProviderEntryUnchanged(before: ModelsConfig, after: ModelsConfig, providerId: string): void {
+	if (!Bun.deepEquals(before.providers?.[providerId], after.providers?.[providerId]))
+		throw new ModelsConfigChangedError(providerId);
 }
 
 /**
@@ -723,7 +736,8 @@ async function writeModelsConfig(
 
 export async function addApiCompatibleProvider(input: ProviderSetupInput): Promise<ProviderSetupResult> {
 	const validated = validateSetupInput(input);
-	const modelsPath = input.modelsPath ?? getDefaultModelsPath();
+	// Resolve a relative --models-path once, so the lock, every read and the write reach the same file.
+	const modelsPath = absoluteConfigPath(input.modelsPath ?? getDefaultModelsPath());
 	assertModelsConfigPath(modelsPath);
 	// Evaluate the lazily imported registry module before taking the file lock:
 	// module evaluation has nothing to do with the config transaction and must
@@ -882,15 +896,19 @@ export async function addApiCompatibleProvider(input: ProviderSetupInput): Promi
 			});
 		}
 		if (input.discoverySignal?.aborted) throw cancelledError();
+		// After the awaited checks above, write into (and restore) the document as it is now, so a
+		// change written meanwhile is not lost; this provider's own entry must not have changed.
+		const latest = await readModelsConfig(modelsPath);
+		assertProviderEntryUnchanged(current, latest, validated.providerId);
 		const configExistedBeforeCommit = await Bun.file(modelsPath).exists();
 		let configCommitted = false;
 		try {
 			await writeModelsConfig(
 				modelsPath,
 				{
-					...current,
+					...latest,
 					providers: {
-						...(current.providers ?? {}),
+						...(latest.providers ?? {}),
 						[validated.providerId]: provider,
 					},
 				},
@@ -924,7 +942,7 @@ export async function addApiCompatibleProvider(input: ProviderSetupInput): Promi
 			if (configCommitted) {
 				try {
 					if (configExistedBeforeCommit)
-						await writeModelsConfig(modelsPath, current, undefined, { bypassSemanticValidation: true });
+						await writeModelsConfig(modelsPath, latest, undefined, { bypassSemanticValidation: true });
 					else await fs.rm(modelsPath, { force: true });
 				} catch {
 					// Store/config errors can contain credentials; never log or
