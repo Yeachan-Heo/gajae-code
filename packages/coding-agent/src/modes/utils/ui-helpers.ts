@@ -173,6 +173,15 @@ function withUnreferencedImageMarkers(message: Message, text: string): string {
 	return text ? `${text}\n\n${markers.join(" ")}` : markers.join(" ");
 }
 
+/**
+ * Extract image content blocks from a message for rendering inline previews.
+ */
+function extractImagesFromMessage(message: Message): ImageContent[] | undefined {
+	if (message.role !== "user" || typeof message.content === "string") return undefined;
+	const images = message.content.filter(block => block.type === "image");
+	return images.length > 0 ? images : undefined;
+}
+
 function canMountResumeProgressLease(ctx: Pick<InteractiveModeContext, "ui" | "statusContainer">): boolean {
 	const status = ctx.statusContainer as
 		| Partial<{
@@ -712,10 +721,12 @@ export class UiHelpers {
 				const displayText = withUnreferencedImageMarkers(message, textContent);
 				if (displayText) {
 					const isSynthetic = message.role === "developer" ? true : (message.synthetic ?? false);
+					const images = extractImagesFromMessage(message);
 					const userComponent = new UserMessageComponent(
 						displayText,
 						isSynthetic,
 						message.role === "user" && !isSynthetic ? this.#userViewportAnchorId(message) : undefined,
+						images,
 					);
 					addChatChild(this.ctx, userComponent);
 					if (options?.populateHistory && message.role === "user" && !isSynthetic && textContent) {
