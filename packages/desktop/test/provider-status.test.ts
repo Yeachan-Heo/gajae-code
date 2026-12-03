@@ -9,6 +9,7 @@ import {
 	groupByCategory,
 	nameProviders,
 	normalizeApiKeyDraft,
+	onThisComputer,
 	type ProviderGroups,
 	projectProviders,
 	providerMethods,
@@ -262,6 +263,13 @@ describe("provider status projection", () => {
 		]);
 		const named = nameProviders([provider("qa-local"), provider("anthropic", { name: "Anthropic" })], typed);
 		expect(named.map(item => item.name)).toEqual(["QA Local", "Anthropic"]);
+	});
+
+	test("treats localhost names and loopback addresses as this computer", () => {
+		for (const host of ["localhost", "LOCALHOST.", "ollama.localhost", "127.0.0.1", "127.1.2.3", "[::1]"])
+			expect(onThisComputer(host)).toBe(true);
+		for (const host of ["localhost.example.com", "128.0.0.1", "192.168.1.10", "127.0.0.256", "[::2]", "example"])
+			expect(onThisComputer(host)).toBe(false);
 	});
 
 	test("normalizes API key drafts with the SDK's storage rule", () => {

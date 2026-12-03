@@ -173,6 +173,24 @@ export function urlSuffix(value: string): "query" | "fragment" | undefined {
 	return undefined;
 }
 
+/**
+ * A host name that addresses this computer, where provider setup accepts plain http: `localhost`
+ * and any `*.localhost` name, `127.x.x.x` and `::1` (the SDK's direct-loopback rule). The URL
+ * parser's brackets and a trailing root dot are ignored.
+ */
+export function onThisComputer(hostname: string): boolean {
+	const host = hostname
+		.toLowerCase()
+		.replace(/^\[|\]$/g, "")
+		.replace(/\.$/, "");
+	return (
+		host === "localhost" ||
+		host.endsWith(".localhost") ||
+		host === "::1" ||
+		/^127(?:\.(?:25[0-5]|2[0-4]\d|1?\d?\d)){3}$/.test(host)
+	);
+}
+
 /** An http(s) address without credentials, as an endpoint field or custom provider takes it. */
 export function validEndpointUrl(value: string): boolean {
 	try {

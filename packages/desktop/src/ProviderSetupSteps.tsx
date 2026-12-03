@@ -12,6 +12,7 @@ import {
 	type CustomProviderDraft,
 	customProviderId,
 	type OpenAiApiFormat,
+	onThisComputer,
 	type ProviderCustomState,
 	type ProviderImportState,
 	type ProviderPresetsState,
@@ -182,7 +183,7 @@ export function ImportStep({
 export function serverAddressAllowed(value: string): boolean {
 	if (!validEndpointUrl(value) || urlSuffix(value)) return false;
 	const url = new URL(value.trim());
-	return url.protocol === "https:" || ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname);
+	return url.protocol === "https:" || onThisComputer(url.hostname);
 }
 
 /**
