@@ -8722,7 +8722,14 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 			// Ignore chmod failures (e.g., Windows)
 		}
 
-		return new SqliteAuthCredentialStore(db);
+		try {
+			return new SqliteAuthCredentialStore(db);
+		} catch (error) {
+			// Schema setup failed (e.g. a read-only database): release the handle so the
+			// file is not left open for the rest of the process.
+			db.close();
+			throw error;
+		}
 	}
 
 	#initializeSchema(): void {

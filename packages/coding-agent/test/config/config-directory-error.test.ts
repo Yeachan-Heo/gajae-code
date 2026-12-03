@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import * as fs from "node:fs/promises";
 import { tmpdir } from "node:os";
 import * as path from "node:path";
-import { asConfigDirectoryError, ConfigDirectoryError } from "../../src/config/machine-identity";
+import { asConfigDatabaseError, asConfigDirectoryError, ConfigDirectoryError } from "../../src/config/machine-identity";
 import { discoverAuthStorage } from "../../src/sdk/session";
 
 function errnoError(code: string): NodeJS.ErrnoException {
@@ -71,5 +71,93 @@ describe.if(supported)("discoverAuthStorage with an unwritable home", () => {
 		expect(error).toBeInstanceOf(ConfigDirectoryError);
 		expect((error as ConfigDirectoryError).errno).toBe("EACCES");
 		expect((error as ConfigDirectoryError).operatorMessage).not.toContain(tempHome);
+	});
+});
+
+// Existing agent dir and database: SQLite reports the denial itself (SQLITE_READONLY /
+// SQLITE_CANTOPEN), so the errno-only wrapper is not enough (#8201 review).
+describe("discoverAuthStorage with an existing, unwritable database", () => {
+	const nonRoot = process.getuid?.() !== 0;
+	let tempHome: string;
+	let agentDir: string;
+	let dbPath: string;
+
+	beforeEach(async () => {
+		tempHome = path.join(tmpdir(), `gjc-test-${randomUUID()}`);
+		agentDir = path.join(tempHome, ".gjc", "agent");
+		await fs.mkdir(agentDir, { recursive: true, mode: 0o700 });
+		(await discoverAuthStorage(agentDir)).close();
+		dbPath = (await fs.readdir(agentDir)).map(name => path.join(agentDir, name)).find(p => p.endsWith(".db")) ?? "";
+		expect(dbPath).not.toBe("");
+	});
+
+	afterEach(async () => {
+		await fs.chmod(agentDir, 0o700).catch(() => undefined);
+		await fs.chmod(dbPath, 0o600).catch(() => undefined);
+		await fs.rm(tempHome, { recursive: true, force: true });
+	});
+
+	// On Windows chmod 0o444 sets the read-only attribute, which SQLite reports as SQLITE_READONLY.
+	it.if(nonRoot)("wraps a read-only database file in a ConfigDirectoryError", async () => {
+		await fs.chmod(dbPath, 0o444);
+
+		const error = await discoverAuthStorage(agentDir).catch((e: unknown) => e);
+
+		expect(error).toBeInstanceOf(ConfigDirectoryError);
+		expect((error as ConfigDirectoryError).errno).toBe("SQLITE_READONLY");
+		expect((error as ConfigDirectoryError).operatorMessage).toContain("Read-only database");
+		expect((error as ConfigDirectoryError).operatorMessage).not.toContain(tempHome);
+	});
+
+	it.if(process.platform !== "win32" && nonRoot)(
+		"wraps a read-only agent directory in a ConfigDirectoryError",
+		async () => {
+			await fs.chmod(agentDir, 0o500);
+
+			const error = await discoverAuthStorage(agentDir).catch((e: unknown) => e);
+
+			expect(error).toBeInstanceOf(ConfigDirectoryError);
+			expect((error as ConfigDirectoryError).cause).toMatchObject({ code: expect.stringMatching(/^SQLITE_/) });
+		},
+	);
+});
+
+describe("asConfigDatabaseError", () => {
+	let tempDir: string;
+
+	beforeEach(async () => {
+		tempDir = path.join(tmpdir(), `gjc-test-${randomUUID()}`);
+		await fs.mkdir(tempDir, { recursive: true });
+	});
+
+	afterEach(async () => {
+		await fs.rm(tempDir, { recursive: true, force: true });
+	});
+
+	it("leaves a SQLite error alone when the directory and database are writable", async () => {
+		const dbPath = path.join(tempDir, "agent.db");
+		await fs.writeFile(dbPath, "");
+		const sqliteError = Object.assign(new Error("unable to open database file"), { code: "SQLITE_CANTOPEN" });
+
+		expect(await asConfigDatabaseError(sqliteError, dbPath)).toBeUndefined();
+		expect(await fs.readdir(tempDir)).toEqual(["agent.db"]);
+	});
+
+	it("wraps SQLITE_READONLY without probing", async () => {
+		const readonly = Object.assign(new Error("attempt to write a readonly database"), { code: "SQLITE_READONLY" });
+		const wrapped = await asConfigDatabaseError(readonly, path.join(tempDir, "agent.db"));
+		expect(wrapped).toBeInstanceOf(ConfigDirectoryError);
+		expect(wrapped?.cause).toBe(readonly);
+	});
+
+	it("leaves other SQLite codes alone", async () => {
+		const corrupt = Object.assign(new Error("database disk image is malformed"), { code: "SQLITE_CORRUPT" });
+		expect(await asConfigDatabaseError(corrupt, path.join(tempDir, "agent.db"))).toBeUndefined();
+	});
+
+	it("still wraps a permission errno", async () => {
+		expect(await asConfigDatabaseError(errnoError("EACCES"), path.join(tempDir, "agent.db"))).toBeInstanceOf(
+			ConfigDirectoryError,
+		);
 	});
 });
