@@ -29193,13 +29193,17 @@ export class AgentSession {
 	 * would send: the live system prompt, the live tools with the same intent
 	 * normalization, and the session's own pre-LLM pipeline for the history. A
 	 * thinking signature is bound to the tools list and the earlier messages, so
-	 * none of these may be rebuilt by a separate path.
+	 * none of these may be rebuilt by a separate path. The reasoning level is the
+	 * turns' own when the candidate is the session's model: the effort is part of
+	 * the cached prefix, so another level would not read the conversation cache.
 	 */
-	#nativeCompactionRequestOptions(): Pick<
-		SummaryOptions,
-		"systemPrompt" | "tools" | "intentTracing" | "requestConvertToLlm"
-	> {
+	#nativeCompactionRequestOptions(
+		candidate: Model,
+	): Pick<SummaryOptions, "systemPrompt" | "tools" | "intentTracing" | "requestConvertToLlm" | "turnReasoning"> {
+		const live = this.agent.state.model;
+		const sameModel = live !== undefined && modelsAreEqual(candidate, live);
 		return {
+			turnReasoning: sameModel ? { level: this.agent.state.thinkingLevel } : undefined,
 			systemPrompt: this.agent.state.systemPrompt,
 			tools: this.agent.state.tools,
 			intentTracing: this.agent.intentTracing,
@@ -29257,7 +29261,7 @@ export class AgentSession {
 				return await compact(preparation, candidate, apiKey, customInstructions, signal, {
 					...options,
 					...this.#maintenanceProviderTransport(),
-					...this.#nativeCompactionRequestOptions(),
+					...this.#nativeCompactionRequestOptions(candidate),
 					metadata: this.agent.metadataForProvider(candidate.provider),
 					convertToLlm: messages => this.#summaryConvertToLlm(messages),
 					telemetry,
@@ -29798,7 +29802,7 @@ export class AgentSession {
 								promptOverride: compactionPrep.hookPrompt,
 								extraContext: compactionPrep.hookContext,
 								remoteInstructions: this.#baseSystemPrompt.join("\n\n"),
-								...this.#nativeCompactionRequestOptions(),
+								...this.#nativeCompactionRequestOptions(candidate),
 								metadata: this.agent.metadataForProvider(candidate.provider),
 								initiatorOverride: "agent",
 								convertToLlm: messages => this.#summaryConvertToLlm(messages),

@@ -176,7 +176,11 @@ describe("native compaction request equals the ordinary turn of the same session
 		fs.rmSync(dir, { recursive: true, force: true });
 	});
 
-	async function openSession(extensions: ExtensionFactory[] = [], keepRecentTokens = 1): Promise<AgentSession> {
+	async function openSession(
+		extensions: ExtensionFactory[] = [],
+		keepRecentTokens = 1,
+		thinkingLevel: Effort = Effort.Medium,
+	): Promise<AgentSession> {
 		const model = getBundledModel("anthropic", "claude-sonnet-5-5") as Model<"anthropic-messages">;
 		const { session } = await createAgentSession({
 			cwd: dir,
@@ -185,7 +189,7 @@ describe("native compaction request equals the ordinary turn of the same session
 			modelRegistry,
 			sessionManager: SessionManager.inMemory(),
 			model,
-			thinkingLevel: Effort.Medium,
+			thinkingLevel,
 			settings: Settings.isolated({
 				"tools.intentTracing": true,
 				"compaction.enabled": false,
@@ -378,6 +382,25 @@ describe("native compaction request equals the ordinary turn of the same session
 		// Block types of the compacted history match the leading messages of the turn.
 		expect(compactionShape.blocks).toEqual(turnShape.blocks.slice(0, compactionShape.blocks.length));
 	});
+
+	// Anthropic puts the effort level into the cached prefix: a request at another effort than the
+	// turns do not read the conversation cache the turns built, and writes the whole history again.
+	for (const level of [Effort.Low, Effort.Medium, Effort.High]) {
+		it(`sends the cache-keying fields of the ordinary turn at thinking level ${level}`, async () => {
+			const session = await openSession([], 1, level);
+			const { ordinary, compaction } = await runTurnsThenCompaction(session);
+
+			expect((ordinary.output_config as { effort?: string } | undefined)?.effort).toBe(level);
+			expect(compaction.output_config).toEqual(ordinary.output_config);
+			expect(compaction.thinking).toEqual(ordinary.thinking);
+			expect(compaction.system).toEqual(ordinary.system);
+			expect(compaction.tools).toEqual(ordinary.tools);
+			expect(compaction.model).toEqual(ordinary.model);
+			expect(compaction.metadata).toEqual(ordinary.metadata);
+			expect(compaction.speed).toEqual(ordinary.speed);
+			expect(compaction.tool_choice).toEqual(ordinary.tool_choice);
+		});
+	}
 
 	describe("after the session was compacted once", () => {
 		type Seen = Record<string, unknown>;

@@ -272,6 +272,27 @@ describe("Anthropic native compaction request (wire)", () => {
 		expect(properties(wire.calls[1])).toEqual(["path"]);
 	});
 
+	it("sends the reasoning level of the turns when the session supplies it and the maintenance level otherwise", async () => {
+		const firstParty = { ...OPUS, baseUrl: "https://api.anthropic.com" } as Model;
+		const calls = spyCompleteSimple(() =>
+			assistant([{ type: "text", text: "Native summary." }], { stopReason: "stop", compaction: true }),
+		);
+		const base = { systemPrompt: SYSTEM_PROMPT, tools: TOOLS };
+
+		await compact(preparation(), firstParty, "sk-ant-api-test", undefined, undefined, base);
+		await compact(preparation(), firstParty, "sk-ant-api-test", undefined, undefined, {
+			...base,
+			turnReasoning: { level: Effort.Medium },
+		});
+		await compact(preparation(), firstParty, "sk-ant-api-test", undefined, undefined, {
+			...base,
+			turnReasoning: { level: undefined },
+		});
+
+		const native = calls.filter(call => call.options.anthropicCompaction);
+		expect(native.map(call => call.options.reasoning)).toEqual([Effort.High, Effort.Medium, undefined]);
+	});
+
 	it("converts the history with the session pipeline and annotates tool images like a turn", async () => {
 		using wire = hookAnthropic(() => compactionResponse("Native summary."));
 		const imageResult: ToolResultMessage = {

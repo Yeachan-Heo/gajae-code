@@ -946,6 +946,14 @@ export interface SummaryOptions {
 	 * plain `convertToLlm` stays the conversion for local summaries.
 	 */
 	requestConvertToLlm?: (messages: AgentMessage[], signal?: AbortSignal) => Message[] | Promise<Message[]>;
+	/**
+	 * The reasoning level the session's ordinary turns send (`undefined` inside
+	 * the wrapper means thinking is off), supplied only when the compaction model
+	 * is the session's own model. Anthropic includes the effort in the cached
+	 * prefix, so a native request at another effort misses the conversation cache
+	 * the turns built; without this field the request uses the maintenance level.
+	 */
+	turnReasoning?: { level: Effort | undefined };
 }
 
 /**
@@ -1618,6 +1626,7 @@ export async function compact(
 		tools: options?.tools,
 		intentTracing: options?.intentTracing,
 		requestConvertToLlm: options?.requestConvertToLlm,
+		turnReasoning: options?.turnReasoning,
 	};
 
 	let preserveData = withOpenAiRemoteCompactionPreserveData(previousPreserveData, undefined);
@@ -1828,7 +1837,7 @@ async function tryAnthropicNativeSummary(
 				maxTokens: Math.floor(0.8 * settings.reserveTokens),
 				signal,
 				apiKey,
-				reasoning: maintenanceReasoning(model),
+				reasoning: options.turnReasoning ? options.turnReasoning.level : maintenanceReasoning(model),
 				initiatorOverride: options.initiatorOverride,
 				maintenanceCall: options.maintenanceCall,
 				metadata: options.metadata,
