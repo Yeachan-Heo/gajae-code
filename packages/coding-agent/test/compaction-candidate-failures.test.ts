@@ -94,8 +94,7 @@ describe("describeCompactionCandidateFailures", () => {
 			"AIzaSyA1234567890",
 		])
 			expect(error.message).not.toContain(secret);
-		expect(error.message).toContain("Incorrect API key provided");
-		expect(error.message).toContain("rejected");
+		expect(error.message).toContain("Incorrect API key provided: [credential details withheld]");
 	});
 
 	it("scrubs JSON-escaped URLs and all-letter echoed keys", () => {
@@ -197,7 +196,7 @@ describe("describeCompactionCandidateFailures", () => {
 			new Error("final"),
 		);
 		expect(error.message).not.toContain("opaque-sensitive-value");
-		expect(error.message).toContain("denied");
+		expect(error.message).toContain("[credential details withheld]");
 	});
 
 	it("redacts quoted Basic and Bearer values", () => {
@@ -220,8 +219,21 @@ describe("describeCompactionCandidateFailures", () => {
 				new Error("final"),
 			);
 			expect(error.message, prefix).not.toContain("hunter2");
-			expect(error.message, prefix).toContain("denied");
+			expect(error.message, prefix).toContain("[credential details withheld]");
 		}
+	});
+
+	it("withholds everything after the first detected credential", () => {
+		const error = describeCompactionCandidateFailures(
+			[
+				{ model: "p/a", message: "upstream rejected Basic longusername:s3cretpw" },
+				{ model: "p/b", message: String.raw`{"\u0070assword":"prefix\" hunter2","error":"denied"}` },
+			],
+			new Error("final"),
+		);
+		for (const secret of ["longusername", "s3cretpw", "hunter2"]) expect(error.message).not.toContain(secret);
+		expect(error.message).toContain("  p/a: upstream rejected [credential details withheld]");
+		expect(error.message).toContain("[credential details withheld]");
 	});
 
 	it("scans a huge hostile provider body in bounded time", () => {

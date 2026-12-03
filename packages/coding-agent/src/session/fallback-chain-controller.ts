@@ -304,6 +304,8 @@ const CREDENTIAL_PROSE_WORDS = new Set([
 ]);
 /** Non-overlapping runs of token characters; a single pass, no backtracking across runs. */
 const TOKEN_RUN_PATTERN = /[A-Za-z0-9_+/=-]+/g;
+/** Markers left by `redactCrashSecrets` («redacted…») and by the echo/token rules above ([redacted]). */
+const CREDENTIAL_MARKER_PATTERN = /«redacted[^»]*»|\[redacted\]/;
 
 /**
  * A Windows drive or UNC path may contain spaces (`C:\\Users\\First Last\\…`), so no word boundary
@@ -368,6 +370,14 @@ export function sanitizeCompactionCandidateFailureMessage(message: string): stri
 		.replace(/[\u0000-\u001f\u007f-\u009f\s]+/gu, " ")
 		.trim();
 	if (!reason) return "Compaction candidate failed.";
+	// Fail closed after the first credential: partial in-place redaction has repeatedly let a secret's
+	// remainder through when a rewrite moved its boundary (escaped quotes, escaped keys, scheme pairs).
+	// Text before the first detected credential is kept; everything from it on is withheld.
+	const credentialAt = reason.search(CREDENTIAL_MARKER_PATTERN);
+	if (credentialAt >= 0) {
+		const prefix = reason.slice(0, credentialAt).trimEnd();
+		return prefix ? `${prefix} [credential details withheld]` : "[credential details withheld]";
+	}
 	return reason.length > COMPACTION_FAILURE_REASON_MAX_LENGTH
 		? `${reason.slice(0, COMPACTION_FAILURE_REASON_MAX_LENGTH - 3)}...`
 		: reason;
