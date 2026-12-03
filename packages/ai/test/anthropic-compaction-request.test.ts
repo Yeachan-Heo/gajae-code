@@ -1,4 +1,5 @@
 import { describe, expect, it } from "bun:test";
+import { Anthropic } from "@anthropic-ai/sdk";
 import { Effort, supportsAnthropicOnDemandCompaction } from "../src/model-thinking";
 import { ANTHROPIC_COMPACTION_BETA, streamAnthropic } from "../src/providers/anthropic";
 import { completeSimple } from "../src/stream";
@@ -194,6 +195,10 @@ describe("Anthropic on-demand compaction request", () => {
 		const [{ body, beta }] = calls;
 		expect(body.compaction).toEqual({ type: "summarize", instructions: "Summarize the session." });
 		expect(beta.split(",")).toContain(ANTHROPIC_COMPACTION_BETA);
+		// Client defaults stay on the wire: the compaction beta is added there
+		// once, and a request-level header must not replace them.
+		expect(beta.split(",").filter(value => value === ANTHROPIC_COMPACTION_BETA)).toHaveLength(1);
+		expect(beta.split(",")).toContain("context-management-2025-06-27");
 		// The API rejects these on a compaction request.
 		expect(body.tool_choice).toBeUndefined();
 		expect(body.stop_sequences).toBeUndefined();
@@ -244,6 +249,95 @@ describe("Anthropic on-demand compaction request", () => {
 
 		expect(calls[0]?.body.compaction).toEqual({ type: "summarize", instructions: "Summarize." });
 		expect(message.content).toEqual([{ type: "text", text: "Routed summary." }]);
+	});
+
+	it("flags the response as compaction when the compaction block streams", async () => {
+		const { fetch } = capturingFetch(() =>
+			sse([
+				messageStart,
+				{
+					type: "content_block_start",
+					index: 0,
+					content_block: { type: "compaction", content: "Block summary.", signature: "sig" },
+				},
+				{ type: "content_block_stop", index: 0 },
+				{ type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: 1 } },
+				{ type: "message_stop" },
+			]),
+		);
+
+		const message = await streamAnthropic(model, context, {
+			apiKey: "test-key",
+			fetch,
+			compaction: { type: "summarize" },
+		}).result();
+
+		// A streamed compaction block is proof on its own, even when a proxy
+		// echoes a plain end_turn stop reason.
+		expect(message.stopReason).toBe("stop");
+		expect(message.compaction).toBe(true);
+		expect(message.content).toEqual([{ type: "text", text: "Block summary." }]);
+	});
+
+	it("flags the response as compaction on the compaction stop reason alone", async () => {
+		const { fetch } = capturingFetch(() =>
+			sse([
+				messageStart,
+				{ type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
+				{ type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "Stop-reason summary." } },
+				{ type: "content_block_stop", index: 0 },
+				{ type: "message_delta", delta: { stop_reason: "compaction" }, usage: { output_tokens: 1 } },
+				{ type: "message_stop" },
+			]),
+		);
+
+		const message = await streamAnthropic(model, context, {
+			apiKey: "test-key",
+			fetch,
+			compaction: { type: "summarize" },
+		}).result();
+
+		expect(message.stopReason).toBe("stop");
+		expect(message.compaction).toBe(true);
+		expect(message.content).toEqual([{ type: "text", text: "Stop-reason summary." }]);
+	});
+
+	it("does not flag an ordinary response as compaction", async () => {
+		const { fetch } = capturingFetch(() => textResponse("A plain answer."));
+
+		const message = await streamAnthropic(model, context, { apiKey: "test-key", fetch }).result();
+
+		expect(message.stopReason).toBe("stop");
+		expect(message.compaction).toBeUndefined();
+	});
+
+	it("sends the compaction beta header per request for an injected client", async () => {
+		const { fetch, calls } = capturingFetch(() => compactionResponse("Injected summary."));
+		const client = new Anthropic({ apiKey: "test-key", baseURL: model.baseUrl, fetch });
+
+		const message = await streamAnthropic(model, context, {
+			client,
+			compaction: { type: "summarize", instructions: "Summarize." },
+		}).result();
+
+		// The injected-client branch skips the client-level beta setup, so the
+		// beta must ride on the request options of `messages.create`.
+		expect(calls).toHaveLength(1);
+		expect(calls[0].beta.split(",")).toContain(ANTHROPIC_COMPACTION_BETA);
+		expect(calls[0].body.compaction).toEqual({ type: "summarize", instructions: "Summarize." });
+		expect(message.stopReason).toBe("stop");
+		expect(message.compaction).toBe(true);
+	});
+
+	it("leaves an injected-client ordinary request without a beta header", async () => {
+		const { fetch, calls } = capturingFetch(() => textResponse("plain"));
+		const client = new Anthropic({ apiKey: "test-key", baseURL: model.baseUrl, fetch });
+
+		await streamAnthropic(model, context, { client }).result();
+
+		expect(calls).toHaveLength(1);
+		expect(calls[0].beta).toBe("");
+		expect("compaction" in calls[0].body).toBe(false);
 	});
 });
 

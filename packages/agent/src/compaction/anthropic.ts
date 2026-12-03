@@ -45,9 +45,9 @@ const REJECTED_THINKING_SIGNATURE_REASON =
 
 /**
  * Request a server-side summary of `context`. Resolves to the summary text, or
- * throws with the reason when no usable summary came back (refusal, empty
- * end_turn, max_tokens, tool_use, or an HTTP error), so the caller can fall
- * back to local summarization.
+ * throws with the reason when no usable summary came back (refusal, a plain
+ * stop without compaction proof, empty text, max_tokens, tool_use, or an HTTP
+ * error), so the caller can fall back to local summarization.
  */
 export async function requestAnthropicNativeCompaction(
 	model: Model,
@@ -81,6 +81,15 @@ export async function requestAnthropicNativeCompaction(
 		}
 		const detail = response.errorMessage ? `: ${response.errorMessage}` : "";
 		throw new Error(`Anthropic native compaction stopped with ${response.stopReason}${detail}`);
+	}
+	// `mapStopReason` maps both `end_turn` and `compaction` to `stop`, so a
+	// plain `stop` alone proves nothing: a proxy that ignored the beta or the
+	// compaction field answers the last user turn, and that answer must reach
+	// the fallback below, not replace the discarded history as a "summary".
+	if (!response.compaction) {
+		throw new Error(
+			"Anthropic native compaction reply carries no proof of compaction (stop reason was not compaction and no compaction block streamed)",
+		);
 	}
 	const summary = response.content
 		.filter((block): block is { type: "text"; text: string } => block.type === "text")

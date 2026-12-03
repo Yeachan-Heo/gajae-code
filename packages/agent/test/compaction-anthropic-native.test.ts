@@ -419,6 +419,90 @@ describe("Anthropic native compaction request (wire)", () => {
 		expect(JSON.stringify(messages)).not.toContain("Continue.");
 		expect(health.events).toEqual([{ kind: "success", model: OPUS.id, provider: OPUS.provider }]);
 	});
+
+	it("rejects a plain end_turn answer and falls back to the local summary", async () => {
+		// A proxy that ignores the beta or the compaction field answers the last
+		// user turn; that answer must never replace the discarded history.
+		using wire = hookAnthropic(call =>
+			call.body.compaction
+				? textResponse("max_retries = 5, as asked.")
+				: textResponse("Local summary after plain stop."),
+		);
+		const health = healthSink();
+
+		const result = await compact(preparation(), OPUS, "sk-ant-api-test", undefined, undefined, {
+			systemPrompt: SYSTEM_PROMPT,
+			tools: TOOLS,
+			remoteCompactionFallbackHealth: health.hooks,
+		});
+
+		expect(wire.calls.map(call => "compaction" in call.body)).toEqual([true, false]);
+		expect(result.summary).toContain("Local summary after plain stop.");
+		expect(health.events).toHaveLength(1);
+		expect(health.events[0]).toMatchObject({ kind: "fallback", model: OPUS.id, provider: OPUS.provider });
+		expect((health.events[0] as { error: string }).error).toContain("no proof of compaction");
+	});
+
+	it("accepts a compaction block even when the stop reason stays a plain end_turn", async () => {
+		using wire = hookAnthropic(call =>
+			call.body.compaction
+				? sse([
+						MESSAGE_START,
+						{
+							type: "content_block_start",
+							index: 0,
+							content_block: { type: "compaction", content: "Native block summary.", signature: "s" },
+						},
+						{ type: "content_block_stop", index: 0 },
+						{ type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: 1 } },
+						{ type: "message_stop" },
+					])
+				: textResponse("LOCAL SUMMARY"),
+		);
+		const health = healthSink();
+
+		const result = await compact(preparation(), OPUS, "sk-ant-api-test", undefined, undefined, {
+			systemPrompt: SYSTEM_PROMPT,
+			tools: TOOLS,
+			remoteCompactionFallbackHealth: health.hooks,
+		});
+
+		// A streamed compaction block is proof on its own.
+		expect(wire.calls).toHaveLength(1);
+		expect(result.summary).toContain("Native block summary.");
+		expect(health.events).toEqual([{ kind: "success", model: OPUS.id, provider: OPUS.provider }]);
+	});
+
+	it("accepts a compaction stop reason without a compaction block", async () => {
+		using wire = hookAnthropic(call =>
+			call.body.compaction
+				? sse([
+						MESSAGE_START,
+						{ type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
+						{
+							type: "content_block_delta",
+							index: 0,
+							delta: { type: "text_delta", text: "Native stop-reason summary." },
+						},
+						{ type: "content_block_stop", index: 0 },
+						{ type: "message_delta", delta: { stop_reason: "compaction" }, usage: { output_tokens: 1 } },
+						{ type: "message_stop" },
+					])
+				: textResponse("LOCAL SUMMARY"),
+		);
+		const health = healthSink();
+
+		const result = await compact(preparation(), OPUS, "sk-ant-api-test", undefined, undefined, {
+			systemPrompt: SYSTEM_PROMPT,
+			tools: TOOLS,
+			remoteCompactionFallbackHealth: health.hooks,
+		});
+
+		// The raw compaction stop reason is proof on its own.
+		expect(wire.calls).toHaveLength(1);
+		expect(result.summary).toContain("Native stop-reason summary.");
+		expect(health.events).toEqual([{ kind: "success", model: OPUS.id, provider: OPUS.provider }]);
+	});
 });
 
 // ---------------------------------------------------------------------------
@@ -447,7 +531,7 @@ const FALLBACK_CASES: Array<[string, () => AssistantMessage | Promise<AssistantM
 		() => assistant([], { stopReason: "error", errorMessage: "Refusal (reasoning_extraction): blocked" }),
 		/stopped with error: Refusal \(reasoning_extraction\)/,
 	],
-	["end_turn without text", () => assistant([], { stopReason: "stop" }), /returned no summary text/],
+	["plain stop without compaction proof", () => assistant([], { stopReason: "stop" }), /no proof of compaction/],
 	[
 		"max_tokens",
 		() => assistant([{ type: "text", text: "## Goal\nPartial" }], { stopReason: "length" }),
@@ -548,7 +632,10 @@ describe("Anthropic native compaction routing", () => {
 	});
 
 	it("uses the native summary without a local call when the server returns one", async () => {
-		const calls = spyCompleteSimple(() => assistant([{ type: "text", text: "NATIVE SUMMARY" }]));
+		// The mocked provider response carries the proof the real provider sets.
+		const calls = spyCompleteSimple(() =>
+			assistant([{ type: "text", text: "NATIVE SUMMARY" }], { compaction: true }),
+		);
 
 		const result = await compact(preparation(), OPUS, "k", "focus on retries", undefined, {
 			systemPrompt: SYSTEM_PROMPT,

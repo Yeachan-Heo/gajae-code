@@ -1003,6 +1003,14 @@ export interface AssistantMessage {
 	 * server's actual state.
 	 */
 	disabledFeatures?: string[];
+	/**
+	 * Anthropic on-demand compaction proof: the raw stop reason was `compaction`
+	 * or a `compaction` block actually streamed. Set only by the Anthropic
+	 * provider on the request that asked for a summary; an ordinary reply never
+	 * carries it, so a compaction consumer can reject a plain `stop` answer
+	 * instead of accepting its text as the summary.
+	 */
+	compaction?: boolean;
 	/** Provider-specific opaque payload used to reconstruct transport-native history. */
 	providerPayload?: ProviderPayload;
 	timestamp: number; // Unix timestamp in milliseconds

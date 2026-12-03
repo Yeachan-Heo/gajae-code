@@ -1266,9 +1266,11 @@ export interface AnthropicOptions extends StreamOptions {
 	betas?: string[] | string;
 	/**
 	 * Ask for on-demand compaction instead of a reply. Adds the compaction beta
-	 * header and drops request fields the API rejects on a compaction request.
+	 * header (in the client defaults, or per request when a pre-built client is
+	 * injected) and drops request fields the API rejects on a compaction request.
 	 * The returned summary arrives as a single text block; `stop_reason`
-	 * `"compaction"` maps to `"stop"`.
+	 * `"compaction"` maps to `"stop"`, and the response is flagged `compaction`
+	 * so the caller can tell a real summary from a plain answer.
 	 */
 	compaction?: AnthropicCompactionRequest;
 	/**
@@ -2406,6 +2408,8 @@ export const streamAnthropic: StreamFunction<"anthropic-messages"> = (
 			let isOAuthToken: boolean;
 
 			if (options?.client) {
+				// Injected clients keep their own defaults; the compaction beta is
+				// added per request at the `messages.create` call below.
 				client = options.client;
 				isOAuthToken = false;
 			} else {
@@ -2648,6 +2652,7 @@ export const streamAnthropic: StreamFunction<"anthropic-messages"> = (
 				output.providerDiagnostic = undefined;
 				output.errorMessage = strictFallbackErrorMessage;
 				output.providerPayload = undefined;
+				output.compaction = undefined;
 				output.usage = createEmptyUsage(copilotDynamicHeaders?.premiumRequests);
 				output.stopReason = "stop";
 				firstTokenTime = undefined;
@@ -2694,6 +2699,13 @@ export const streamAnthropic: StreamFunction<"anthropic-messages"> = (
 					{
 						signal: requestSignal,
 						...(requestUploadCeilingBound ? { maxRetries: 0 } : {}),
+						// An injected client skipped the client-level beta setup above, so
+						// the compaction beta rides on the request itself. The built-client
+						// path already carries it in the client defaults and must not have
+						// it replaced by a request-level header.
+						...(options?.client && options?.compaction
+							? { headers: { "anthropic-beta": ANTHROPIC_COMPACTION_BETA } }
+							: {}),
 					},
 				);
 				let streamedReplayUnsafeContent = false;
@@ -2870,6 +2882,9 @@ export const streamAnthropic: StreamFunction<"anthropic-messages"> = (
 								const compactionBlock: Record<string, unknown> = event.content_block;
 								if (compactionBlock.type === "compaction" && typeof compactionBlock.content === "string") {
 									streamedReplayUnsafeContent = true;
+									// Proof for the caller: this response really compacted, even
+									// if a proxy echoes a plain end_turn stop reason.
+									output.compaction = true;
 									const block: Block = { type: "text", text: compactionBlock.content, index: event.index };
 									output.content.push(block);
 									trackBlockByAnthropicIndex(event.index, block);
@@ -3030,6 +3045,11 @@ export const streamAnthropic: StreamFunction<"anthropic-messages"> = (
 								stopDetails?.type === "refusal" ||
 								stopDetails?.type === "sensitive";
 							if (rawStopReason) {
+								if (rawStopReason === "compaction") {
+									// Proof for the caller when the API reports the stop reason but
+									// no compaction block reached the stream.
+									output.compaction = true;
+								}
 								output.stopReason = isProviderSafetyStop ? "error" : mapStopReason(rawStopReason);
 								sawTerminalEnvelope = true;
 							}
