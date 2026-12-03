@@ -255,16 +255,19 @@ async function finishSlowDisposal(
 	graceMs: number,
 	failures: unknown[],
 ): Promise<void> {
-	try {
-		await writeStderrAndQuiesce(`Warning: ${error.message} Still waiting up to ${Math.ceil(graceMs / 1000)}s.\n`);
-	} catch (warningError) {
-		failures.push(warningError);
-	}
+	// The deadline starts before the warning: a stderr callback stalled under backpressure must not
+	// hold the join or the caller's cleanup past the grace period.
 	const { promise: graceExpired, resolve } = Promise.withResolvers<"expired">();
 	const timer = setTimeout(() => resolve("expired"), graceMs);
+	const warning = writeStderrAndQuiesce(
+		`Warning: ${error.message} Still waiting up to ${Math.ceil(graceMs / 1000)}s.\n`,
+	).catch((warningError: unknown) => {
+		failures.push(warningError);
+	});
 	try {
 		const outcome = await Promise.race([session.awaitDisposeCompletion().then(() => "done" as const), graceExpired]);
 		if (outcome === "expired") failures.push(error);
+		else await Promise.race([warning, graceExpired]);
 	} catch (completionError) {
 		failures.push(completionError);
 	} finally {

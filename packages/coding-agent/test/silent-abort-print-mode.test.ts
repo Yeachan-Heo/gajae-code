@@ -741,6 +741,20 @@ describe("Print mode", () => {
 			expect(process.stdout.listenerCount("error")).toBe(stdoutErrorListeners);
 		});
 
+		it("does not let a stalled warning write hold the join past the grace period", async () => {
+			// A stderr callback that never fires, as under pipe backpressure.
+			vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+			installImmediateStdoutMock();
+			const { tracking, awaitDisposeCompletion } = slowTeardownSession({ completion: Promise.resolve() });
+			const stdoutErrorListeners = process.stdout.listenerCount("error");
+
+			await runPrintMode(tracking.session, { mode: "text", disposalGraceMs: 50 });
+
+			expect(process.exitCode ?? 0).toBe(0);
+			expect(awaitDisposeCompletion).toHaveBeenCalledTimes(1);
+			expect(process.stdout.listenerCount("error")).toBe(stdoutErrorListeners);
+		});
+
 		it("still reports the teardown error when the run itself failed under suppressProcessExit", async () => {
 			const stderr: string[] = [];
 			installImmediateStderrMock(stderr);
