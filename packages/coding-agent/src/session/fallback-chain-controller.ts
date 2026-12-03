@@ -270,6 +270,9 @@ export interface CompactionCandidateFailure {
 }
 
 const COMPACTION_FAILURE_REASON_MAX_LENGTH = 512;
+// An unseparated alphanumeric run of 20+ characters, with any prefix such as `sk-proj-`. Model ids
+// and dates split into short hyphenated segments and never match.
+const OPAQUE_TOKEN_PATTERN = /[A-Za-z0-9_-]*[A-Za-z0-9]{20,}[A-Za-z0-9_+/=-]*/g;
 
 /**
  * A candidate failure is an ordinary provider error, usually multi-line or carrying escaped JSON.
@@ -279,6 +282,9 @@ const COMPACTION_FAILURE_REASON_MAX_LENGTH = 512;
  */
 export function sanitizeCompactionCandidateFailureMessage(message: string): string {
 	const reason = redactCrashSecrets(message.replace(/\b[a-z][a-z0-9+.-]*:\/\/[^\s<>'"\\]+/gi, "[redacted URL]"))
+		// Fail closed on free-form echoes ("Invalid API key AIza…"): any long unseparated run that mixes
+		// letters and digits is treated as a credential, whatever label precedes it.
+		.replace(OPAQUE_TOKEN_PATTERN, token => (/[a-z]/i.test(token) && /\d/.test(token) ? "[redacted]" : token))
 		.replace(/[\u0000-\u001f\u007f-\u009f\s]+/gu, " ")
 		.trim();
 	if (!reason) return "Compaction candidate failed.";

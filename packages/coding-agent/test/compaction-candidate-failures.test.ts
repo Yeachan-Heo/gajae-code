@@ -74,6 +74,26 @@ describe("describeCompactionCandidateFailures", () => {
 		expect(error.message.split("\n")).toHaveLength(2);
 	});
 
+	it("scrubs credentials a provider echoes without a key=value label", () => {
+		const echoes = [
+			"Incorrect API key provided: sk-proj-abcdefghijklmnopqrstuvwxyz0123456789.",
+			"Invalid API key ABCDEFGHIJKLMNOPQRSTUVWX1234567890abcd for project",
+			"x-goog-api-key AIzaSyA1234567890abcdefghijklmnopqrstu rejected",
+		];
+		const error = describeCompactionCandidateFailures(
+			echoes.map((message, index) => ({ model: `p/m${index}`, message })),
+			new Error("final"),
+		);
+		for (const secret of [
+			"abcdefghijklmnopqrstuvwxyz0123456789",
+			"ABCDEFGHIJKLMNOPQRSTUVWX1234567890abcd",
+			"AIzaSyA1234567890",
+		])
+			expect(error.message).not.toContain(secret);
+		expect(error.message).toContain("Incorrect API key provided");
+		expect(error.message).toContain("rejected");
+	});
+
 	it("bounds a very long provider reason", () => {
 		const error = describeCompactionCandidateFailures(
 			[{ model: "p/m", message: "x".repeat(5_000) }],
