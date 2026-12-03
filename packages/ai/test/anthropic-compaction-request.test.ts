@@ -168,6 +168,20 @@ function replayedThinkingTypes(body: Record<string, unknown>): string[] {
 			: [],
 	);
 }
+/** 400 shape Anthropic sends when the latest assistant turn comes back without a thinking block it produced. */
+function mutationRejection(): Response {
+	return new Response(
+		JSON.stringify({
+			type: "error",
+			error: {
+				type: "invalid_request_error",
+				message:
+					"messages.3.content.0: `thinking` block in the latest assistant message cannot be modified. These blocks must remain as in the original response.",
+			},
+		}),
+		{ status: 400, headers: { "content-type": "application/json" } },
+	);
+}
 
 const assistantTextTurn: AssistantMessage = {
 	...assistantTurn,
@@ -176,6 +190,22 @@ const assistantTextTurn: AssistantMessage = {
 		{ type: "text", text: "alpha.cfg sets max_retries = 5." },
 	],
 	stopReason: "stop",
+};
+// Latest turn whose thinking arrived as a bare start/stop pair: empty and
+// unsigned in history, so the block cannot go back on the wire.
+const unsignedFinalTurn: AssistantMessage = {
+	...assistantTurn,
+	content: [
+		{ type: "thinking", thinking: "" },
+		{ type: "text", text: "alpha.cfg sets max_retries = 5." },
+	],
+	stopReason: "stop",
+};
+
+// Signed thinking earlier in the history, unreplayable thinking on the last turn.
+const unreplayableFinalContext: Context = {
+	...context,
+	messages: [...context.messages, assistantTextTurn, unsignedFinalTurn],
 };
 
 describe("Anthropic on-demand compaction request", () => {
@@ -428,6 +458,80 @@ describe("Anthropic on-demand compaction request", () => {
 });
 
 describe("Anthropic compaction request failure isolation", () => {
+	it("surfaces the server rejection instead of stripping all thinking from a compaction request", async () => {
+		// The latest assistant thinking is unreplayable (empty, unsigned) and earlier
+		// turns carry signed thinking. A proactive all-thinking drop would hand the
+		// summarizer a thinking-free conversation and let a compaction proof succeed;
+		// instead the request must carry the surviving thinking and take the server's
+		// rejection to the compaction caller, which falls back locally.
+		const { fetch, calls } = capturingFetchByCall(call =>
+			replayedThinkingTypes(call.body).length > 0
+				? mutationRejection()
+				: compactionResponse("Thinking-free summary."),
+		);
+
+		const message = await streamAnthropic(model, unreplayableFinalContext, {
+			apiKey: "test-key",
+			fetch,
+			thinkingEnabled: true,
+			compaction: { type: "summarize", instructions: "Summarize the session." },
+		}).result();
+
+		expect(message.stopReason).toBe("error");
+		expect(message.errorStatus).toBe(400);
+		expect(message.errorMessage).toContain("cannot be modified");
+		expect(calls).toHaveLength(1);
+		expect(replayedThinkingTypes(calls[0].body)).toHaveLength(2);
+	});
+
+	it("does not inherit the session's thinking replay repair scope on a compaction request", async () => {
+		const providerSessionState = new Map<string, ProviderSessionState>();
+		// An ordinary turn is repaired in place and records the session-wide scope.
+		const ordinary = capturingFetchByCall((_call, index) =>
+			index === 0 ? signatureRejection() : textResponse("repaired"),
+		);
+		const repaired = await streamAnthropic(model, context, {
+			apiKey: "test-key",
+			fetch: ordinary.fetch,
+			thinkingEnabled: true,
+			providerSessionState,
+		}).result();
+		expect(repaired.stopReason).toBe("stop");
+		expect(replayedThinkingTypes(ordinary.calls[1].body)).toHaveLength(0);
+
+		// The compaction request on the same session must still carry its thinking:
+		// the scope exists to keep ordinary turns sendable, not to pre-strip the
+		// one request that exists to read that thinking.
+		const compaction = capturingFetch(() => compactionResponse("Summary with thinking."));
+		const message = await streamAnthropic(model, context, {
+			apiKey: "test-key",
+			fetch: compaction.fetch,
+			thinkingEnabled: true,
+			providerSessionState,
+			compaction: { type: "summarize", instructions: "Summarize the session." },
+		}).result();
+
+		expect(message.stopReason).toBe("stop");
+		expect(compaction.calls).toHaveLength(1);
+		expect(replayedThinkingTypes(compaction.calls[0].body)).toHaveLength(1);
+	});
+
+	it("still repairs an ordinary request whose latest assistant thinking is unreplayable", async () => {
+		const { fetch, calls } = capturingFetch(() => textResponse("ok"));
+
+		const message = await streamAnthropic(model, unreplayableFinalContext, {
+			apiKey: "test-key",
+			fetch,
+			thinkingEnabled: true,
+		}).result();
+
+		// Ordinary requests keep the proactive first-build drop: the round trip it
+		// saves is worth more there than the dropped blocks.
+		expect(message.stopReason).toBe("stop");
+		expect(calls).toHaveLength(1);
+		expect(replayedThinkingTypes(calls[0].body)).toHaveLength(0);
+	});
+
 	it("surfaces a rejected thinking signature instead of silently repairing a compaction request", async () => {
 		const { fetch, calls } = capturingFetchByCall((_call, index) =>
 			index === 0 ? signatureRejection() : textResponse("repaired"),

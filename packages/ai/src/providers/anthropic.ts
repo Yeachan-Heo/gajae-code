@@ -2549,10 +2549,19 @@ export const streamAnthropic: StreamFunction<"anthropic-messages"> = (
 					isOAuthToken,
 					options,
 					disableStrictTools,
-					{
-						repairLatestAssistantThinking: thinkingReplayRepairScope === "latest",
-						repairAllAssistantThinking: thinkingReplayRepairScope === "all",
-					},
+					// A compaction request never inherits the session's thinking replay
+					// repair. The scope exists to keep ordinary turns sendable after a
+					// rejection; applied here it would strip exactly the thinking the
+					// summarizer exists to read, and a then-valid compaction proof would
+					// report a thinking-free summary as success. The compaction guards on
+					// the repair branches below already let a rejection reach the caller,
+					// which falls back to the local summary and names the reason.
+					options?.compaction
+						? undefined
+						: {
+								repairLatestAssistantThinking: thinkingReplayRepairScope === "latest",
+								repairAllAssistantThinking: thinkingReplayRepairScope === "all",
+							},
 					generatedCacheBudget,
 				);
 				let nextParams = builtParams.params;
@@ -4435,7 +4444,17 @@ function buildParams(
 	// the whole replay — but only after a full round trip has been spent, and the
 	// condition is visible locally, so detect it here and degrade in the first
 	// build instead of paying for the 400 to discover it.
+	//
+	// A compaction request is the one request that exists to read this thinking,
+	// so the proactive drop never applies to it: stripping thinking before the
+	// request would let a then-valid compaction proof accept a summary that lost
+	// every reasoning-only decision as success. The request carries the surviving
+	// thinking instead; the server's rejection (the turn is missing a block it
+	// produced) is not repaired here either, and reaches the compaction caller,
+	// which falls back to the local summary and names the reason. Ordinary
+	// requests keep the proactive repair.
 	if (
+		!options?.compaction &&
 		!thinkingRepair?.repairAllAssistantThinking &&
 		latestAssistantThinkingIsUnreplayable(context.messages, model) &&
 		hasNativeThinkingBlocks(params.messages)

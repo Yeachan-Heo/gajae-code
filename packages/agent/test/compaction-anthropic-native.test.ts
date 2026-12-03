@@ -93,6 +93,12 @@ const TOOL_RESULT: ToolResultMessage = {
 	isError: false,
 	timestamp: 2,
 };
+// Latest turn whose thinking arrived as a bare start/stop pair: the block is
+// empty and unsigned in history, so it cannot go back on the wire.
+const UNREPLAYABLE_FINAL_TURN = assistant([
+	{ type: "thinking", thinking: "" },
+	{ type: "text", text: "alpha.cfg sets max_retries = 5." },
+]);
 
 function preparation(overrides: Partial<CompactionPreparation> = {}): CompactionPreparation {
 	const messagesToSummarize: AgentMessage[] = [
@@ -399,6 +405,63 @@ describe("Anthropic native compaction request (wire)", () => {
 		expect(health.events).toHaveLength(1);
 		expect(health.events[0]).toMatchObject({ kind: "fallback", model: OPUS.id, provider: OPUS.provider });
 		expect((health.events[0] as { error: string }).error).toContain("thinking signature");
+	});
+
+	it("falls back to the local summary with a named reason when the compaction history ends with an unreplayable thinking block", async () => {
+		// The last turn's thinking block is empty and unsigned, so the base
+		// conversion drops it; the earlier signed thinking must still ride on the
+		// wire and take the server's rejection to the local fallback. A proactive
+		// all-thinking drop would instead let a thinking-free compaction proof
+		// replace the history as success.
+		using wire = hookAnthropic(call => {
+			if (!call.body.compaction) return textResponse("Local summary after unreplayable thinking.");
+			const messages = call.body.messages as WireMessage[];
+			const hasThinking = messages.some(
+				message => Array.isArray(message.content) && message.content.some(block => block.type === "thinking"),
+			);
+			return hasThinking
+				? new Response(
+						JSON.stringify({
+							type: "error",
+							error: {
+								type: "invalid_request_error",
+								message:
+									"messages.3.content.0: `thinking` block in the latest assistant message cannot be modified. These blocks must remain as in the original response.",
+							},
+						}),
+						{ status: 400, headers: { "content-type": "application/json" } },
+					)
+				: compactionResponse("Native summary without thinking.");
+		});
+		const health = healthSink();
+
+		const result = await compact(
+			preparation({
+				messagesToSummarize: [
+					{ role: "user", content: "Find the retry policy.", timestamp: 0 },
+					THINKING_TURN,
+					TOOL_RESULT,
+					UNREPLAYABLE_FINAL_TURN,
+				],
+			}),
+			OPUS,
+			"sk-ant-api-test",
+			undefined,
+			undefined,
+			{ systemPrompt: SYSTEM_PROMPT, tools: TOOLS, remoteCompactionFallbackHealth: health.hooks },
+		);
+
+		expect(wire.calls.map(call => "compaction" in call.body)).toEqual([true, false]);
+		const firstMessages = wire.calls[0].body.messages as WireMessage[];
+		expect(
+			firstMessages.some(
+				message => Array.isArray(message.content) && message.content.some(block => block.type === "thinking"),
+			),
+		).toBe(true);
+		expect(result.summary).toContain("Local summary after unreplayable thinking.");
+		expect(health.events).toHaveLength(1);
+		expect(health.events[0]).toMatchObject({ kind: "fallback", model: OPUS.id, provider: OPUS.provider });
+		expect((health.events[0] as { error: string }).error).toContain("cannot be modified");
 	});
 
 	it("sends an assistant-final conversation without the synthetic Continue. user turn", async () => {
