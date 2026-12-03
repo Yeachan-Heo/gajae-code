@@ -45,13 +45,20 @@ export class SummarizationRefusedError extends Error {
  * First-party adapters mint `errorKind: "provider_safety_stop"` for structured
  * refusal signals. The same parse sites also stamp stable labels on
  * `errorMessage` ("Refusal (...)", "Content flagged by safety filters"), which
- * stay recognizable when the mint cannot authenticate the mark. Scoped to the
- * provider response object, never to arbitrary strings.
+ * stay recognizable when the mint cannot authenticate the mark. The label
+ * match requires the complete label through the end of the message, the same
+ * boundaries as the session-layer `isLegacyProviderSafetyStopMessage`, so an
+ * incidental message that merely begins with a label prefix
+ * ("Content flagged by safety filtersXYZ", "Refusal (unterminated transient
+ * transport error") stays an ordinary failure. Scoped to the provider
+ * response object, never to arbitrary strings.
  */
 export function isSummarizationRefusalResponse(response: { errorKind?: string; errorMessage?: string }): boolean {
 	if (response.errorKind === "provider_safety_stop") return true;
 	const message = response.errorMessage ?? "";
-	return /^Refusal\b/.test(message) || /^Content flagged by safety filters/.test(message);
+	return /^(?:refusal(?: \([^()\s\r\n](?:[^()\r\n]*[^()\s\r\n])?\))?(?:: \S(?:[^\r\n]*\S)?)?|content flagged by safety filters)[ \t]*(?![\s\S])/i.test(
+		message,
+	);
 }
 
 /**

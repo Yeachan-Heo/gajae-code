@@ -176,4 +176,36 @@ describe("compaction candidate chain advances on provider refusal (#8204)", () =
 		const substitutions = events.filter(event => event.type === "notice" && event.source === "compaction-recovery");
 		expect(substitutions).toHaveLength(1);
 	});
+
+	it("keeps the surfaced refusal when a fallback candidate cannot resolve credentials", async () => {
+		const { currentModel, fallbackModel } = await createSession();
+
+		// Swap the fallback runtime key for a stored credential row, then put
+		// that row into quota backoff: the model stays listed as a candidate
+		// but credential resolution fails before any LLM call.
+		authStorage.removeRuntimeApiKey(fallbackModel.provider);
+		await authStorage.set(fallbackModel.provider, { type: "api_key", key: "anthropic-token" });
+		await authStorage.invalidateCredentialMatching(fallbackModel.provider, "anthropic-token");
+
+		const completeSpy = vi.spyOn(ai, "completeSimple").mockImplementation(async model => {
+			if (model.provider === currentModel.provider) {
+				return refusalResponse(model) as never;
+			}
+			throw new Error("unavailable fallback candidate must not reach the provider");
+		});
+
+		const error = await session.compact().catch(err => err);
+
+		// The active model had working credentials and refused the request, so
+		// the surfaced failure must still be that refusal, not a credential
+		// hint about the fallback that never ran.
+		expect(error).toBeInstanceOf(Error);
+		expect(error.name).toBe("SummarizationRefusedError");
+		expect((error as Error).message).toContain("Refusal (reasoning_extraction)");
+		expect((error as Error).message).toContain(`${fallbackModel.provider}/${fallbackModel.id}`);
+		expect((error as Error).message).toContain(`No available stored credential for ${fallbackModel.provider}`);
+		const providers = completeSpy.mock.calls.map(call => (call[0] as Model).provider);
+		expect(providers.filter(provider => provider === currentModel.provider)).toHaveLength(1);
+		expect(providers.filter(provider => provider === fallbackModel.provider)).toHaveLength(0);
+	});
 });

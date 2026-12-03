@@ -125,6 +125,27 @@ describe("generateSummary classifies provider refusals (#8204)", () => {
 		expect(error.name).toBe("Error");
 		expect(error.message).toBe("Summarization failed: Upstream provider error");
 	});
+
+	it("keeps a plain error when the message only begins with a refusal label prefix", async () => {
+		// Same incidental boundaries the session retry layer treats as ordinary
+		// failures: a truncated transport error that starts with "Refusal (" is
+		// not the stable refusal label.
+		mockResponse(refusalResponse("Refusal (unterminated transient transport error"));
+
+		const error = await caught(generateSummary([userMessage("hello")], MODEL, 4096, "k"));
+
+		expect(error.name).toBe("Error");
+		expect(error.message).toBe("Summarization failed: Refusal (unterminated transient transport error");
+	});
+
+	it("keeps a plain error when the safety-flag label has trailing characters", async () => {
+		mockResponse(refusalResponse("Content flagged by safety filtersXYZ"));
+
+		const error = await caught(generateSummary([userMessage("hello")], MODEL, 4096, "k"));
+
+		expect(error.name).toBe("Error");
+		expect(error.message).toBe("Summarization failed: Content flagged by safety filtersXYZ");
+	});
 });
 
 describe("turn-prefix summarization classifies provider refusals (#8204)", () => {

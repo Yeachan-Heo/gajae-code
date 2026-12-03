@@ -29112,6 +29112,19 @@ export class AgentSession {
 				`Configure ${currentModel.provider} credentials or assign an authenticated fallback via modelRoles.default.`,
 		);
 	}
+	/**
+	 * Surfaced failure for an exhausted manual compaction chain. A refusal is
+	 * deterministic for the submitted history and is the failure the user can
+	 * act on, so a later candidate that cannot even authenticate never
+	 * replaces it: the auth failure is appended as context to the typed
+	 * refusal instead of overwriting it.
+	 */
+	#mergeCompactionCandidateFailure(previousFailure: unknown, candidate: Model, failure: Error): unknown {
+		if (!(previousFailure instanceof SummarizationRefusedError)) return failure;
+		return new SummarizationRefusedError(
+			`${previousFailure.message} Fallback candidate ${candidate.provider}/${candidate.id} is unavailable: ${failure.message}`,
+		);
+	}
 
 	/**
 	 * Transport-affinity fields forwarded into local maintenance one-shot LLM
@@ -29174,7 +29187,7 @@ export class AgentSession {
 			);
 			if (apiKey === undefined) {
 				previousCandidate = candidate;
-				previousFailure = authError;
+				previousFailure = this.#mergeCompactionCandidateFailure(previousFailure, candidate, authError);
 				continue;
 			}
 
@@ -29205,7 +29218,11 @@ export class AgentSession {
 					throw error;
 				}
 				previousCandidate = candidate;
-				previousFailure = this.#buildCompactionAuthError(candidate);
+				previousFailure = this.#mergeCompactionCandidateFailure(
+					previousFailure,
+					candidate,
+					this.#buildCompactionAuthError(candidate),
+				);
 			}
 		}
 
