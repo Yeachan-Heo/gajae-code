@@ -4601,9 +4601,10 @@ export class AuthStorage {
 		options: OAuthLoginOptions = {},
 	): Promise<void> {
 		let credentials: OAuthCredentials;
+		const persist = options.persist ?? (write => write());
 		const saveApiKeyCredential = async (apiKey: string): Promise<void> => {
 			const newCredential: ApiKeyCredential = { type: "api_key", key: apiKey };
-			await this.set(provider, newCredential);
+			await persist(() => this.set(provider, newCredential));
 		};
 		const manualCodeInput = () =>
 			ctrl.onPrompt({ message: "Paste the authorization code (or full redirect URL):", kind: "code" });
@@ -4694,7 +4695,7 @@ export class AuthStorage {
 				// provider can pick them up without a separate provider configuration.
 				const deviceCredentials = await loginOpenAICodexDevice(ctrl);
 				const newCredential: OAuthCredential = { type: "oauth", ...deviceCredentials };
-				await this.#upsertOAuthCredential("openai-codex", newCredential);
+				await persist(() => this.#upsertOAuthCredential("openai-codex", newCredential));
 				return;
 			}
 			case "gitlab-duo": {
@@ -5023,10 +5024,10 @@ export class AuthStorage {
 			const existingOAuthCredentials = this.#getCredentialsForProvider(provider).filter(
 				(credential): credential is OAuthCredential => credential.type === "oauth",
 			);
-			await this.set(provider, [...existingOAuthCredentials, newCredential]);
+			await persist(() => this.set(provider, [...existingOAuthCredentials, newCredential]));
 			return;
 		}
-		await this.#upsertOAuthCredential(provider, newCredential);
+		await persist(() => this.#upsertOAuthCredential(provider, newCredential));
 	}
 
 	/**

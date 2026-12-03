@@ -113,7 +113,7 @@ describe("SDK secure-local authorization controls", () => {
 		});
 		expect(auth.get("minimax-code")).toEqual({ type: "api_key", key: answer });
 		expect(login).toHaveBeenCalledTimes(1);
-		expect(login.mock.calls[0]?.[2]).toEqual({ manualCode: true });
+		expect(login.mock.calls[0]?.[2]).toEqual({ manualCode: true, persist: expect.any(Function) });
 		expect(JSON.stringify([admitted, waiting, answered, stored, controls])).not.toContain(answer);
 		expect(await controls.execute("auth.status", { provider: "minimax-code" })).toMatchObject({
 			stored: true,

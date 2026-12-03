@@ -1,0 +1,796 @@
+import {
+	getBundledProviders,
+	getOAuthProviders,
+	getProviderAuthDescriptor,
+	listProviderAuthDescriptors,
+	type ProviderEndpointField,
+	resolveOAuthStorageProvider,
+} from "@gajae-code/ai/core";
+import { isLoopbackHost } from "@gajae-code/ai/utils/loopback-transport";
+import { $pickCredentialEnv, $rotatingCredentialEnv } from "@gajae-code/utils/env";
+import type { ProviderDiscoveryStatus } from "../config/model-discovery-manager";
+import { resolveApiKeyConfig } from "../config/model-registry";
+import type { AgentSession } from "../session/agent-session";
+import type { SessionManager } from "../session/session-manager";
+import {
+	addApiCompatibleProvider,
+	endpointOrigin,
+	findProviderPreset,
+	PROVIDER_PRESETS,
+	type ProviderConfig,
+	type ProviderDiscoveryProbeInput,
+	type ProviderDiscoveryProbeResult,
+	type ProviderSetupApi,
+	type ProviderSetupInput,
+	probeOpenAIModelsList,
+	readModelsConfigProviders,
+	updateModelsConfigProvider,
+} from "../setup/provider-onboarding";
+import type { ProviderSetupOperation } from "./protocol/client-control-contracts";
+
+export {
+	isProviderSetupOperation,
+	PROVIDER_SETUP_MUTATION_OPERATIONS,
+	PROVIDER_SETUP_OPERATIONS,
+	PROVIDER_SETUP_QUERY_OPERATIONS,
+	type ProviderSetupOperation,
+} from "./protocol/client-control-contracts";
+
+export interface ProviderPresetSummary {
+	id: string;
+	name: string;
+	description: string;
+	compatibility: "openai" | "anthropic";
+	/** Fixed endpoint, or null when `provider.preset.add` must receive `baseUrl`. */
+	baseUrl: string | null;
+	requiresBaseUrl: boolean;
+	/** No key resolves yet (neither the preset's environment variable nor a stored key): pass `apiKey`. */
+	needsKey: boolean;
+	/** A key is stored for the provider; adding without `apiKey` keeps using it, a new key replaces it. */
+	keyStored: boolean;
+	/** models.yml provider id the preset writes. */
+	provider: string;
+	/** models.yml already has this provider; adding again needs `replace: true`. */
+	configured: boolean;
+}
+
+export type ProviderEndpointSource = "models.yml" | "env" | "default";
+
+export interface ProviderEndpointState {
+	provider: string;
+	/** The provider auth catalog's endpoint fields (`methods.endpoint.fields`). */
+	fields: readonly ProviderEndpointField[];
+	/** URLs without userinfo, query or fragment. */
+	values: Record<string, string>;
+	source: Record<string, ProviderEndpointSource>;
+	/** Local servers only: models.yml says `auth: none`, so a stored key is not sent until `endpoint.set` runs again. */
+	keyless?: boolean;
+}
+
+export interface ProviderSetupSaved {
+	provider: string;
+	saved: true;
+	/**
+	 * Where the provider's key resolves from after an add; absent for endpoint changes. "unverified":
+	 * the env reference was written but the credential store could not be read, so a stored key may outrank it.
+	 */
+	credential?: "stored" | "environment" | "unverified";
+	/** The saved endpoint does not apply: an environment endpoint takes precedence (Azure). */
+	shadowedBy?: "env";
+	/** The changed provider's catalog was fetched from its address and lists models. */
+	catalogRefreshed: boolean;
+	/** Why not, when `catalogRefreshed` is false. */
+	catalogStatus?: ProviderCatalogStatus;
+}
+
+/**
+ * unreachable: the address did not answer (or the service retired first); unauthenticated: no key
+ * the provider accepts; empty: it answered with no models; stale: fetch failed, an earlier list is
+ * shown; config_error: the saved settings do not load.
+ */
+export type ProviderCatalogStatus = "unreachable" | "unauthenticated" | "empty" | "stale" | "config_error";
+
+type CatalogOutcome = { catalogRefreshed: true } | { catalogRefreshed: false; catalogStatus: ProviderCatalogStatus };
+
+const DISCOVERY_CATALOG_STATUS: Readonly<Record<ProviderDiscoveryStatus, ProviderCatalogStatus | undefined>> = {
+	ok: undefined,
+	cached: "stale",
+	empty: "empty",
+	unavailable: "unreachable",
+	unauthenticated: "unauthenticated",
+	idle: "unreachable",
+};
+
+export type ProviderSetupControlResult = ProviderPresetSummary[] | ProviderEndpointState | ProviderSetupSaved;
+
+export type ProviderSetupErrorCode =
+	| "invalid_input"
+	| "already_exists"
+	| "discovery_failed"
+	| "signed_in_accounts"
+	| "credential_required"
+	| "credential_rebind_required"
+	| "unsupported_endpoint"
+	| "busy"
+	| "unavailable"
+	| "resource_gone"
+	| "provider_setup_failed";
+
+/** Fixed-text failure; never carries exception text, paths or request values. */
+export class ProviderSetupError extends Error {
+	constructor(
+		readonly code: ProviderSetupErrorCode,
+		message: string,
+	) {
+		super(message);
+		this.name = "ProviderSetupError";
+	}
+}
+
+function invalid(message: string): never {
+	throw new ProviderSetupError("invalid_input", message);
+}
+
+const CONTROL_CHARACTERS = /[\u0000-\u001f\u007f]/;
+
+function requireFields(input: Record<string, unknown>, allowed: readonly string[]): void {
+	if (Object.keys(input).some(key => !allowed.includes(key))) invalid("The request has an unknown field.");
+}
+
+function text(value: unknown, maximum: number, message: string): string {
+	if (typeof value !== "string" || !value || value.length > maximum || value.trim() !== value) invalid(message);
+	if (CONTROL_CHARACTERS.test(value)) invalid(message);
+	return value;
+}
+
+function optionalBoolean(value: unknown): boolean {
+	if (value !== undefined && typeof value !== "boolean") invalid("The request has a malformed flag.");
+	return value === true;
+}
+
+/** The same guards as `auth.apiKey.store`: a `!command` value would execute during discovery. */
+function optionalKey(value: unknown): string | undefined {
+	if (value === undefined) return undefined;
+	const key = text(value, 32_000, "The API key is malformed.");
+	if (key.startsWith("!")) invalid("The API key is malformed.");
+	return key;
+}
+
+function endpointUrl(raw: string, rule: "https" | "loopback" | "https-or-loopback"): string {
+	let url: URL;
+	try {
+		url = new URL(raw);
+	} catch {
+		invalid("Enter a full address, such as https://example.com/v1.");
+	}
+	if (url.username || url.password || (url.protocol !== "https:" && url.protocol !== "http:"))
+		invalid("Enter an address that starts with http:// or https://, without a user name or password.");
+	// An empty `#` or `?` is not reflected in hash/search, so check the text too.
+	if (url.hash || raw.includes("#")) invalid("Remove the # part from the address.");
+	// endpoint.get never returns a query, so one could not be read back or kept.
+	if (url.search || raw.includes("?")) invalid("Remove the ? part from the address.");
+	const loopback = isLoopbackHost(url.hostname);
+	if (rule === "loopback" && !loopback) invalid("This provider runs on this computer; use a localhost address.");
+	if (rule === "https" && url.protocol !== "https:") invalid("The address must use https.");
+	if (url.protocol === "http:" && !loopback) invalid("The address must use https unless it is on this computer.");
+	return raw;
+}
+
+/** A URL safe to return: no userinfo, query or fragment, which can carry credentials. */
+function displayUrl(raw: string | undefined): string | undefined {
+	if (!raw) return undefined;
+	try {
+		const url = new URL(raw);
+		if (!url.username && !url.password && !url.search && !url.hash && !raw.includes("@")) return raw;
+		return `${url.origin}${url.pathname === "/" ? "" : url.pathname}`;
+	} catch {
+		return undefined;
+	}
+}
+
+const TOKEN = /^[A-Za-z0-9_-]{1,128}$/;
+const AZURE_RESOURCE = /^[a-z0-9][a-z0-9-]{0,62}$/i;
+const AZURE_URL = /^https:\/\/([a-z0-9][a-z0-9-]{0,62})\.openai\.azure\.com\/openai\/v1\/?$/i;
+const CLOUDFLARE_URL =
+	/^https:\/\/gateway\.ai\.cloudflare\.com\/v1\/([A-Za-z0-9_-]{1,128})\/([A-Za-z0-9_-]{1,128})\/anthropic\/?$/;
+
+function azureUrl(resource: string | undefined): string | undefined {
+	return resource && AZURE_RESOURCE.test(resource) ? `https://${resource}.openai.azure.com/openai/v1` : undefined;
+}
+
+/** How the writer maps the catalog's endpoint fields onto models.yml; field definitions live in the catalog. */
+interface EndpointSpec {
+	defaultBaseUrl?: string;
+	/** Trusted environment value the runtime reads for the endpoint (never a project `.env`). */
+	env(): string | undefined;
+	/** The runtime resolves the environment endpoint ahead of models.yml (Azure). */
+	envFirst?: true;
+	rule: "https" | "loopback" | "https-or-loopback";
+	/** Field values to the written base URL. */
+	compose(values: Record<string, string>): string;
+	/** A base URL back to field values, or undefined when it does not fit the fields. */
+	decompose(baseUrl: string): Record<string, string> | undefined;
+	/** Entry keys the runtime needs to discover the server; keys already in the entry win. */
+	entry?: ProviderConfig;
+	/**
+	 * A keyless local server: `auth: none` while no credential resolves and the entry declares none.
+	 * Without it an explicit entry and no key discovers nothing; with it a stored key is never sent.
+	 * "loopback": the runtime refuses credentialless discovery elsewhere, so a remote endpoint needs a key.
+	 */
+	keyless?: "anywhere" | "loopback";
+}
+
+function baseUrlSpec(
+	envVar: string,
+	defaultBaseUrl: string | undefined,
+	extra: Partial<EndpointSpec> = {},
+): EndpointSpec {
+	return {
+		defaultBaseUrl,
+		env: () => $pickCredentialEnv(envVar),
+		rule: "https-or-loopback",
+		compose: values => values.baseUrl ?? invalid("Enter the address."),
+		decompose: baseUrl => ({ baseUrl }),
+		...extra,
+	};
+}
+
+/**
+ * models.yml writer per catalog endpoint provider (keys must match the
+ * catalog's providers with `methods.endpoint`): decision D3 shapes, verified
+ * against the registry loader (a `providers.<id>` entry replaces implicit
+ * discovery, so local servers keep their discovery block). Runtime env keys
+ * and defaults stay here; the catalog's `envVar` is display metadata.
+ */
+const ENDPOINTS: Readonly<Record<string, EndpointSpec>> = {
+	"azure-openai": {
+		env: () =>
+			$pickCredentialEnv("AZURE_OPENAI_BASE_URL") ?? azureUrl($pickCredentialEnv("AZURE_OPENAI_RESOURCE_NAME")),
+		envFirst: true,
+		rule: "https",
+		compose: values => {
+			if ((values.resourceName === undefined) === (values.baseUrl === undefined))
+				invalid("Give either an Azure resource name or an endpoint URL.");
+			return values.baseUrl ?? azureUrl(values.resourceName) ?? invalid("The Azure resource name is malformed.");
+		},
+		// One of the two, as `set` takes it, so a read value can be written back unchanged.
+		decompose: (baseUrl): Record<string, string> => {
+			const resourceName = AZURE_URL.exec(baseUrl)?.[1];
+			return resourceName ? { resourceName } : { baseUrl };
+		},
+	},
+	"cloudflare-ai-gateway": {
+		env: () => $pickCredentialEnv("CLOUDFLARE_AI_GATEWAY_BASE_URL"),
+		rule: "https",
+		compose: ({ accountId, gatewayId }) => {
+			if (accountId === undefined || gatewayId === undefined || !TOKEN.test(accountId) || !TOKEN.test(gatewayId))
+				invalid("The account or gateway ID is malformed.");
+			return `https://gateway.ai.cloudflare.com/v1/${accountId}/${gatewayId}/anthropic`;
+		},
+		decompose: baseUrl => {
+			const match = CLOUDFLARE_URL.exec(baseUrl);
+			return match ? { accountId: match[1]!, gatewayId: match[2]! } : undefined;
+		},
+	},
+	litellm: baseUrlSpec("LITELLM_BASE_URL", "http://localhost:4000/v1"),
+	"lm-studio": baseUrlSpec("LM_STUDIO_BASE_URL", "http://127.0.0.1:1234/v1"),
+	ollama: baseUrlSpec("OLLAMA_BASE_URL", "http://127.0.0.1:11434", {
+		entry: { api: "openai-responses", discovery: { type: "ollama" } },
+		keyless: "anywhere",
+	}),
+	"llama.cpp": baseUrlSpec("LLAMA_CPP_BASE_URL", "http://127.0.0.1:8080", {
+		entry: { api: "openai-responses", discovery: { type: "llama.cpp" } },
+		keyless: "anywhere",
+	}),
+	vllm: baseUrlSpec("VLLM_BASE_URL", "http://127.0.0.1:8000/v1", {
+		entry: { api: "openai-completions", discovery: { type: "vllm" } },
+		keyless: "loopback",
+	}),
+	sglang: baseUrlSpec("SGLANG_BASE_URL", "http://127.0.0.1:30000/v1", {
+		entry: { api: "openai-completions", discovery: { type: "sglang" } },
+		keyless: "loopback",
+	}),
+	omlx: baseUrlSpec("OMLX_BASE_URL", "http://127.0.0.1:8080/v1", { rule: "loopback" }),
+	"rapid-mlx": baseUrlSpec("RAPID_MLX_BASE_URL", "http://localhost:8000/v1", { rule: "loopback" }),
+};
+
+function endpointFields(provider: string): readonly ProviderEndpointField[] {
+	return getProviderAuthDescriptor(provider).methods.endpoint?.fields ?? [];
+}
+
+/** Provider ids `provider.endpoint.get/set` accept. */
+export const PROVIDER_ENDPOINT_PROVIDERS: readonly string[] = Object.keys(ENDPOINTS);
+
+const CUSTOM_ID = /^[a-z0-9][a-z0-9._-]{0,63}$/;
+
+/**
+ * Trusted, exact-session service for provider registration: presets, custom
+ * OpenAI/Anthropic-compatible providers and endpoint settings in models.yml.
+ * Like AuthorizationControls it requires secure-local transport authority,
+ * never returns exception text, paths or keys, and retires with its session.
+ * One mutation runs at a time.
+ */
+export class ProviderSetupControls {
+	readonly #session: AgentSession;
+	readonly #manager: SessionManager;
+	readonly #sessionId: string;
+	readonly #managerSessionId: string;
+	readonly #credentialSessionId: string;
+	readonly #identity: number;
+	readonly #abort = new AbortController();
+	readonly #unregister: (() => void)[] = [];
+	#closed = false;
+	#task: Promise<ProviderSetupSaved> | undefined;
+
+	constructor(session: AgentSession) {
+		if (session.isDisposed) throw new ProviderSetupError("unavailable", "Provider setup is unavailable.");
+		this.#session = session;
+		this.#manager = session.sessionManager;
+		this.#sessionId = session.sessionId;
+		this.#managerSessionId = this.#manager.getSessionId();
+		this.#credentialSessionId = session.credentialSessionId;
+		this.#identity = this.#manager.getSessionIdentityGeneration();
+		this.#unregister.push(session.registerToolSessionCleanup(() => this.close()));
+		this.#unregister.push(session.registerToolSessionTransitionCleanup(() => this.close()));
+		this.#unregister.push(session.subscribeSessionIdentityChanges(() => this.close()));
+	}
+
+	#current(): boolean {
+		return (
+			!this.#closed &&
+			!this.#session.isDisposed &&
+			this.#session.sessionManager === this.#manager &&
+			this.#session.sessionId === this.#sessionId &&
+			this.#manager.getSessionId() === this.#managerSessionId &&
+			this.#session.credentialSessionId === this.#credentialSessionId &&
+			this.#manager.getSessionIdentityGeneration() === this.#identity
+		);
+	}
+
+	#assertCurrent(): void {
+		if (this.#current()) return;
+		void this.close().catch(() => {});
+		throw new ProviderSetupError("resource_gone", "Provider setup is no longer active for this session.");
+	}
+
+	async execute(
+		operation: ProviderSetupOperation,
+		input: Record<string, unknown>,
+	): Promise<ProviderSetupControlResult> {
+		this.#assertCurrent();
+		try {
+			switch (operation) {
+				case "provider.presets.list":
+					requireFields(input, []);
+					return await this.#presets();
+				case "provider.endpoint.get":
+					requireFields(input, ["provider"]);
+					return await this.#endpoint(this.#endpointProvider(input.provider));
+				case "provider.preset.add":
+					requireFields(input, ["presetId", "apiKey", "baseUrl", "replace"]);
+					return await this.#mutate(() => this.#addPreset(input));
+				case "provider.custom.add":
+					requireFields(input, [
+						"id",
+						"compatibility",
+						"api",
+						"baseUrl",
+						"apiKey",
+						"models",
+						"discover",
+						"replace",
+					]);
+					return await this.#mutate(() => this.#addCustom(input));
+				case "provider.endpoint.set":
+					requireFields(input, ["provider", "values", "keepStoredKey"]);
+					return await this.#mutate(() => this.#setEndpoint(input));
+				default:
+					invalid("Unknown provider setup operation.");
+			}
+		} catch (error) {
+			// Rebuild only our fixed-text errors; dependency text, paths and values never cross.
+			if (error instanceof ProviderSetupError) throw new ProviderSetupError(error.code, error.message);
+			// A write the retirement signal stopped (at the lock or before the rename) is not a setup failure.
+			if (!this.#current())
+				throw new ProviderSetupError("resource_gone", "Provider setup is no longer active for this session.");
+			throw new ProviderSetupError(
+				"provider_setup_failed",
+				"Provider setup failed; the provider settings were not confirmed.",
+			);
+		}
+	}
+
+	#modelsPath(): string {
+		const modelsPath = this.#session.modelRegistry.getModelsConfigPath();
+		if (!modelsPath || !/\.ya?ml$/.test(modelsPath))
+			throw new ProviderSetupError("unavailable", "Provider setup needs a models.yml configuration file.");
+		return modelsPath;
+	}
+
+	#storedKeyRows(provider: string): number[] {
+		return this.#session.modelRegistry.authStorage
+			.listCredentialInventory(resolveOAuthStorageProvider(provider))
+			.filter(row => !row.disabled && row.credentialKind === "api_key")
+			.map(row => row.id);
+	}
+
+	/** Any enabled stored key row, usable or not: what a host move could carry (rebind decisions). */
+	#hasStoredKey(provider: string): boolean {
+		return this.#storedKeyRows(provider).length > 0;
+	}
+
+	/**
+	 * Whether a stored key actually yields a key now (readiness and keeping a stored key). A literal
+	 * key does; a command-backed one only once it has produced a non-empty value, so a command that
+	 * fails or prints nothing counts as no key. Unresolved commands run at most once per call.
+	 */
+	async #storedKeyResolves(provider: string): Promise<boolean> {
+		const auth = this.#session.modelRegistry.authStorage;
+		const rows = this.#storedKeyRows(provider);
+		const usable = () => rows.some(id => auth.getStoredApiKeyUsability(provider, id) === true);
+		if (rows.length === 0) return false;
+		if (usable()) return true;
+		await auth.peekApiKey(provider).catch(() => undefined);
+		return usable();
+	}
+
+	/** After a reload: a stored key row is still there and not known to yield nothing. Runs no command. */
+	#storedKeyStillUsable(provider: string): boolean {
+		const auth = this.#session.modelRegistry.authStorage;
+		return this.#storedKeyRows(provider).some(id => auth.getStoredApiKeyUsability(provider, id) !== false);
+	}
+
+	/**
+	 * Whether saving `baseUrl` would send the provider's stored key to another host. The previous
+	 * origin is the configured URL, else the registry's endpoint, else the endpoint default; when none
+	 * is known the key was never bound to a host, so a first endpoint is not a move.
+	 */
+	#movesStoredKey(provider: string, configuredBaseUrl: string | undefined, baseUrl: string): boolean {
+		const previous = endpointOrigin(
+			configuredBaseUrl ??
+				this.#session.modelRegistry.getProviderBaseUrl(provider) ??
+				ENDPOINTS[provider]?.defaultBaseUrl,
+		);
+		return previous !== undefined && previous !== endpointOrigin(baseUrl) && this.#hasStoredKey(provider);
+	}
+
+	async #presets(): Promise<ProviderPresetSummary[]> {
+		const configured = await readModelsConfigProviders(this.#modelsPath());
+		const keyStored = new Map<string, boolean>();
+		for (const preset of PROVIDER_PRESETS)
+			if (!keyStored.has(preset.providerId))
+				keyStored.set(preset.providerId, await this.#storedKeyResolves(preset.providerId));
+		return PROVIDER_PRESETS.map(preset => ({
+			id: preset.id,
+			name: preset.name,
+			description: preset.description,
+			compatibility: preset.compatibility,
+			baseUrl: preset.baseUrl ?? null,
+			requiresBaseUrl: preset.parameterized === true,
+			needsKey: !$rotatingCredentialEnv(preset.apiKeyEnv)?.trim() && keyStored.get(preset.providerId) !== true,
+			keyStored: keyStored.get(preset.providerId) === true,
+			provider: preset.providerId,
+			configured: Object.hasOwn(configured, preset.providerId),
+		}));
+	}
+
+	#endpointProvider(value: unknown): string {
+		const provider = text(value, 128, "The provider id is malformed.");
+		if (!Object.hasOwn(ENDPOINTS, provider)) invalid("This provider has no endpoint settings.");
+		return provider;
+	}
+
+	async #endpoint(provider: string): Promise<ProviderEndpointState> {
+		const spec = ENDPOINTS[provider]!;
+		const entry = (await readModelsConfigProviders(this.#modelsPath()))[provider];
+		const yml = { source: "models.yml" as const, url: entry?.baseUrl };
+		const env = { source: "env" as const, url: spec.env() };
+		const candidates = [
+			...(spec.envFirst ? [env, yml] : [yml, env]),
+			{ source: "default" as const, url: spec.defaultBaseUrl },
+		];
+		const state: ProviderEndpointState = {
+			provider,
+			fields: endpointFields(provider),
+			values: {},
+			source: {},
+			...(spec.keyless ? { keyless: entry?.auth === "none" } : {}),
+		};
+		for (const candidate of candidates) {
+			const url = displayUrl(candidate.url);
+			const values = url ? spec.decompose(url) : undefined;
+			if (!values) continue;
+			for (const [field, value] of Object.entries(values)) {
+				state.values[field] = value;
+				state.source[field] = candidate.source;
+			}
+			break;
+		}
+		return state;
+	}
+
+	async #mutate(run: () => Promise<ProviderSetupSaved>): Promise<ProviderSetupSaved> {
+		if (this.#task) throw new ProviderSetupError("busy", "Another provider setup change is in progress.");
+		const task = run();
+		this.#task = task;
+		try {
+			return await task;
+		} finally {
+			if (this.#task === task) this.#task = undefined;
+		}
+	}
+
+	/**
+	 * Reload the changed config, then fetch the changed provider's catalog now. `online-if-uncached`
+	 * would let a cached row from its previous endpoint, or a failed earlier probe still inside its
+	 * retry backoff, stand in for the new endpoint; a fresh fetch also rewrites that shared cache row.
+	 */
+	async #refresh(provider: string): Promise<CatalogOutcome> {
+		if (!this.#current()) return { catalogRefreshed: false, catalogStatus: "unreachable" };
+		const registry = this.#session.modelRegistry;
+		try {
+			await registry.refresh("offline", this.#credentialSessionId);
+			await registry.refreshProvider(provider, "online", this.#credentialSessionId);
+		} catch {
+			return { catalogRefreshed: false, catalogStatus: "unreachable" };
+		}
+		if (!this.#current()) return { catalogRefreshed: false, catalogStatus: "unreachable" };
+		if (registry.getError()?.id === "models") return { catalogRefreshed: false, catalogStatus: "config_error" };
+		// A fetch failure is recorded as discovery state, not thrown. Providers discovered through
+		// their bundled descriptor keep no state; for them a listed model is the evidence.
+		const state = registry.getProviderDiscoveryState(provider);
+		const catalogStatus = state
+			? DISCOVERY_CATALOG_STATUS[state.status]
+			: registry.getAll(this.#credentialSessionId).some(model => model.provider === provider)
+				? undefined
+				: "empty";
+		return catalogStatus ? { catalogRefreshed: false, catalogStatus } : { catalogRefreshed: true };
+	}
+
+	/** An extension owns this id; its own registration decides the provider, so models.yml must not compete. */
+	#refuseExtensionProvider(provider: string): void {
+		if (this.#session.modelRegistry.isRuntimeRegisteredProvider(provider))
+			invalid("An extension provides this provider; change it in the extension.");
+	}
+
+	async #add(
+		provider: string,
+		replace: boolean,
+		baseUrl: string,
+		setup: ProviderSetupInput,
+	): Promise<ProviderSetupSaved> {
+		this.#refuseExtensionProvider(provider);
+		const modelsPath = this.#modelsPath();
+		const existing = (await readModelsConfigProviders(modelsPath))[provider];
+		if (!replace && existing !== undefined)
+			throw new ProviderSetupError(
+				"already_exists",
+				"This provider is already set up. Replace it to change its settings.",
+			);
+		// Storing a key replaces every row of the provider; onboarding refuses that over sign-in rows (D1).
+		const rows = this.#session.modelRegistry.authStorage.listCredentialInventory(
+			resolveOAuthStorageProvider(provider),
+		);
+		if (setup.apiKey !== undefined && rows.some(row => row.credentialKind !== "api_key"))
+			throw new ProviderSetupError(
+				"signed_in_accounts",
+				"This provider has signed-in accounts; remove them before saving a key here.",
+			);
+		this.#assertCurrent();
+		const result = await addApiCompatibleProvider({
+			...setup,
+			modelsPath,
+			force: replace,
+			authStorage: this.#session.modelRegistry.authStorage,
+			discoverySignal: this.#abort.signal,
+			probeDiscovery: probeModels,
+			// An add that moves a stored key's provider to another origin (replacing an entry or not) could
+			// send that key to the new host. Decided inside the models.yml lock auth.apiKey.store also takes.
+			beforeCommit: async current => {
+				await this.#session.modelRegistry.authStorage.reload();
+				// The kept key is checked against persisted state here, not the pre-lock read.
+				// Resolved before the lock; here only re-check, never run a key command under the lock.
+				if (setup.keepStoredKey && !this.#storedKeyStillUsable(provider)) invalid("This preset needs an API key.");
+				if (this.#movesStoredKey(provider, current.providers?.[provider]?.baseUrl, baseUrl))
+					throw new ProviderSetupError(
+						"credential_rebind_required",
+						"This provider has a saved key for its current address. Remove the saved key first, then add the provider again.",
+					);
+			},
+		});
+		const catalog = await this.#refresh(result.providerId);
+		return {
+			provider: result.providerId,
+			saved: true,
+			// A stored key outranks the env reference, so report where the key actually resolves; when the
+			// store could not be read that is unknown.
+			credential: result.storedCredentialShadowUnverified
+				? "unverified"
+				: result.credentialSource === "literal" || result.storedCredentialShadow
+					? "stored"
+					: "environment",
+			...catalog,
+		};
+	}
+
+	async #addPreset(input: Record<string, unknown>): Promise<ProviderSetupSaved> {
+		const preset = findProviderPreset(text(input.presetId, 128, "The preset id is malformed."));
+		if (!preset) invalid("Unknown provider preset.");
+		const apiKey = optionalKey(input.apiKey);
+		const baseUrl =
+			input.baseUrl === undefined
+				? undefined
+				: endpointUrl(text(input.baseUrl, 2048, "The URL is malformed."), "https-or-loopback");
+		if (preset.parameterized && !baseUrl) invalid("This preset needs your server's address.");
+		if (!preset.parameterized && baseUrl) invalid("This preset uses a fixed address.");
+		// Without a new key, keys already stored for the provider keep being used, untouched.
+		const keepStoredKey = !apiKey && (await this.#storedKeyResolves(preset.providerId));
+		if (!apiKey && !keepStoredKey && !$rotatingCredentialEnv(preset.apiKeyEnv)?.trim())
+			invalid("This preset needs an API key.");
+		return this.#add(preset.providerId, optionalBoolean(input.replace), baseUrl ?? preset.baseUrl ?? "", {
+			preset: preset.id,
+			apiKey,
+			keepStoredKey,
+			baseUrl,
+		});
+	}
+
+	async #addCustom(input: Record<string, unknown>): Promise<ProviderSetupSaved> {
+		const id = text(input.id, 64, "The provider id is malformed.");
+		if (!CUSTOM_ID.test(id))
+			invalid("The provider id may use lowercase letters, digits, dots, dashes and underscores.");
+		this.#refuseExtensionProvider(id);
+		const configured = await readModelsConfigProviders(this.#modelsPath());
+		if (
+			getBundledProviders().some(known => known === id) ||
+			getOAuthProviders().some(known => known.id === id) ||
+			listProviderAuthDescriptors().some(known => known.id === id) ||
+			PROVIDER_PRESETS.some(preset => preset.providerId === id) ||
+			// Bundled and discovered providers; a custom provider this models.yml already declares may be
+			// replaced unless an extension owns the id (refused above, configured or not).
+			(!Object.hasOwn(configured, id) &&
+				(this.#session.modelRegistry.isKnownProvider(id) ||
+					this.#session.modelRegistry.getAll().some(model => model.provider === id)))
+		)
+			invalid("Choose an id that is not a built-in provider.");
+		const compatibility = input.compatibility;
+		if (compatibility !== "openai" && compatibility !== "anthropic")
+			invalid("Choose OpenAI- or Anthropic-compatible.");
+		// OpenAI-compatible servers speak Responses or Chat Completions; the first is the CLI's default.
+		const apis: readonly ProviderSetupApi[] =
+			compatibility === "openai" ? ["openai-responses", "openai-completions"] : ["anthropic-messages"];
+		const api =
+			apis.find(candidate => candidate === (input.api ?? apis[0])) ??
+			invalid("Choose an API this kind of provider supports.");
+		const baseUrl = endpointUrl(text(input.baseUrl, 2048, "The URL is malformed."), "https-or-loopback");
+		const apiKey = optionalKey(input.apiKey) ?? invalid("A custom provider needs an API key.");
+		const discover = optionalBoolean(input.discover);
+		if (discover && compatibility !== "openai") invalid("Model discovery needs an OpenAI-compatible provider.");
+		const models = input.models ?? [];
+		if (!Array.isArray(models) || models.length > 128) invalid("The model list is malformed.");
+		for (const model of models)
+			if (text(model, 256, "A model id is malformed.").includes(",")) invalid("A model id is malformed.");
+		if (models.length === 0 && !discover) invalid("Give at least one model id or enable discovery.");
+		return this.#add(id, optionalBoolean(input.replace), baseUrl, {
+			compatibility,
+			api,
+			providerId: id,
+			baseUrl,
+			apiKey,
+			models: models as string[],
+			discover,
+		});
+	}
+
+	async #setEndpoint(input: Record<string, unknown>): Promise<ProviderSetupSaved> {
+		const provider = this.#endpointProvider(input.provider);
+		this.#refuseExtensionProvider(provider);
+		const spec = ENDPOINTS[provider]!;
+		const raw = input.values;
+		if (typeof raw !== "object" || raw === null || Array.isArray(raw)) invalid("The endpoint values are malformed.");
+		const fields = endpointFields(provider);
+		const values: Record<string, string> = {};
+		for (const [field, value] of Object.entries(raw)) {
+			if (!fields.some(candidate => candidate.id === field)) invalid("The request has an unknown field.");
+			values[field] = text(value, 2048, "An endpoint value is malformed.");
+		}
+		for (const field of fields)
+			if (field.required && values[field.id] === undefined) invalid(`${field.label} is required.`);
+		const baseUrl = endpointUrl(spec.compose(values), spec.rule);
+		const registry = this.#session.modelRegistry;
+		const remote = !isLoopbackHost(new URL(baseUrl).hostname);
+		const keepStoredKey = optionalBoolean(input.keepStoredKey);
+		this.#assertCurrent();
+		// The service signal aborts on retirement: nothing is written once the lock is held after that.
+		await updateModelsConfigProvider(
+			this.#modelsPath(),
+			provider,
+			async current => {
+				// Persisted credential state, read inside the lock auth.apiKey.store also takes: a stale
+				// cache must not write `auth: none` over a key another process stored.
+				await registry.authStorage.reload();
+				this.#assertCurrent();
+				if (current?.baseUrl && new URL(current.baseUrl).search)
+					throw new ProviderSetupError(
+						"unsupported_endpoint",
+						"This provider's saved address has a ? part, so it can't be changed here.",
+					);
+				// A stored key follows the provider: moving it to another origin is the caller's explicit choice.
+				if (!keepStoredKey && this.#movesStoredKey(provider, current?.baseUrl ?? spec.env(), baseUrl))
+					throw new ProviderSetupError(
+						"credential_rebind_required",
+						"This provider has a saved key for its current address. Confirm that the key should also be used with the new address.",
+					);
+				const next: ProviderConfig = { ...structuredClone(spec.entry ?? {}), ...current, baseUrl };
+				if (spec.keyless) {
+					// A declaration (`credential: store`, `apiKeyEnv`) counts only when a key actually resolves.
+					const resolves =
+						literalKeyResolves(next.apiKey) ||
+						Boolean(next.apiKeyEnv && $rotatingCredentialEnv(next.apiKeyEnv)?.trim()) ||
+						registry.authStorage.hasAuth(provider, this.#credentialSessionId, {
+							owner: registry.getAuthStorageOwner(),
+						});
+					if (resolves) {
+						if (next.auth === "none") delete next.auth;
+					} else if (next.apiKeyEnv || next.credential) {
+						// `auth: none` cannot sit beside a declaration, and without it no models load.
+						throw new ProviderSetupError(
+							"credential_required",
+							"This provider's settings name a key that isn't available. Save the key, or remove it from the provider's settings.",
+						);
+					} else if (spec.keyless === "loopback" && remote) {
+						throw new ProviderSetupError(
+							"credential_required",
+							"This address isn't on this computer, so the provider needs an API key. Save one first.",
+						);
+					} else next.auth ??= "none";
+				}
+				return next;
+			},
+			this.#abort.signal,
+		);
+		const shadowed = spec.envFirst && spec.env() !== undefined;
+		return {
+			provider,
+			saved: true,
+			...(shadowed ? { shadowedBy: "env" } : {}),
+			...(await this.#refresh(provider)),
+		};
+	}
+
+	async close(): Promise<void> {
+		this.#closed = true;
+		this.#abort.abort();
+		for (const unregister of this.#unregister.splice(0)) unregister();
+		const task = this.#task;
+		if (!task) return;
+		const deadline = Promise.withResolvers<void>();
+		const timer = setTimeout(deadline.resolve, 1000);
+		try {
+			await Promise.race([task.catch(() => undefined), deadline.promise]);
+		} finally {
+			clearTimeout(timer);
+		}
+	}
+}
+
+/**
+ * Whether a models.yml `apiKey` yields a key, by the runtime's own resolver: an env var of that
+ * name, else the value itself as the literal key. A `!command` is not run at save time.
+ */
+function literalKeyResolves(apiKey: string | undefined): boolean {
+	return Boolean(apiKey && resolveApiKeyConfig(apiKey)?.trim());
+}
+
+/** Discovery probe whose failures stay a fixed code instead of endpoint/exception text. */
+async function probeModels(input: ProviderDiscoveryProbeInput): Promise<ProviderDiscoveryProbeResult> {
+	let result: ProviderDiscoveryProbeResult | undefined;
+	try {
+		result = await probeOpenAIModelsList(input);
+	} catch {
+		result = undefined;
+	}
+	if (!result || result.models.length === 0)
+		throw new ProviderSetupError("discovery_failed", "The endpoint did not return a usable model list.");
+	return result;
+}
