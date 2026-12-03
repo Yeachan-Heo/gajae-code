@@ -254,6 +254,58 @@ describe("Anthropic native compaction request (wire)", () => {
 		expect(instructions).toContain("partway through the latest turn");
 	});
 
+	it("picks the update prompt for iterative native compaction and the plain prompt otherwise", async () => {
+		using wire = hookAnthropic(() => compactionResponse("Native summary."));
+		const options = { systemPrompt: SYSTEM_PROMPT, tools: TOOLS };
+
+		// Iterative: the discarded turns live only in the previous summary, so the
+		// update prompt must govern the native request, like generateSummary does.
+		await compact(
+			preparation({ previousSummary: "Earlier summary: chose alpha.cfg." }),
+			OPUS,
+			"sk-ant-api-test",
+			undefined,
+			undefined,
+			options,
+		);
+		// Initial compaction keeps the plain summary prompt.
+		await compact(preparation(), OPUS, "sk-ant-api-test", undefined, undefined, options);
+
+		expect(wire.calls).toHaveLength(2);
+		const iterative = (wire.calls[0].body.compaction as { instructions: string }).instructions;
+		expect(iterative).toContain("MUST preserve all information from previous summary");
+		expect(iterative).not.toContain("structured context checkpoint");
+		expect(iterative).toContain("begins with the existing handoff summary message");
+		expect(iterative.length).toBeLessThanOrEqual(16_384);
+		// The previous summary travels as the native conversation's first message.
+		const messages = wire.calls[0].body.messages as WireMessage[];
+		expect(messages[0].role).toBe("user");
+		expect(JSON.stringify(messages[0].content)).toContain("Earlier summary: chose alpha.cfg.");
+		const initial = (wire.calls[1].body.compaction as { instructions: string }).instructions;
+		expect(initial).toContain("structured context checkpoint");
+		expect(initial).not.toContain("MUST preserve all information from previous summary");
+		expect(initial).not.toContain("begins with the existing handoff summary message");
+	});
+
+	it("lets the prompt override replace the update prompt on the native path", async () => {
+		using wire = hookAnthropic(() => compactionResponse("Native summary."));
+
+		await compact(
+			preparation({ previousSummary: "Earlier summary: chose alpha.cfg." }),
+			OPUS,
+			"sk-ant-api-test",
+			"focus on retries",
+			undefined,
+			{ systemPrompt: SYSTEM_PROMPT, tools: TOOLS, promptOverride: "Hook override prompt." },
+		);
+
+		const instructions = (wire.calls[0].body.compaction as { instructions: string }).instructions;
+		expect(instructions).toContain("Hook override prompt.");
+		expect(instructions).toContain("Additional focus: focus on retries");
+		expect(instructions).not.toContain("MUST preserve all information from previous summary");
+		expect(instructions).not.toContain("structured context checkpoint");
+	});
+
 	it("falls back to local summarization after an HTTP 400 from the compaction request", async () => {
 		using wire = hookAnthropic(call =>
 			call.body.compaction

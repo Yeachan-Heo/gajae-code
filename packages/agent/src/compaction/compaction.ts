@@ -859,6 +859,18 @@ const SUMMARIZATION_PROMPT = prompt.render(compactionSummaryPrompt);
 
 const UPDATE_SUMMARIZATION_PROMPT = prompt.render(compactionUpdateSummaryPrompt);
 
+/**
+ * Base summary instructions for one compaction request: the caller's prompt
+ * override wins; otherwise a previous summary gets the update prompt, which
+ * preserves its content (the discarded turns exist only there), and a first
+ * compaction gets the plain prompt. Shared by the local and the native path so
+ * the two cannot diverge in prompt selection.
+ */
+function baseSummaryPrompt(previousSummary: string | undefined, promptOverride: string | undefined): string {
+	if (promptOverride) return promptOverride;
+	return previousSummary ? UPDATE_SUMMARIZATION_PROMPT : SUMMARIZATION_PROMPT;
+}
+
 const HANDOFF_DOCUMENT_PROMPT = prompt.render(handoffDocumentPrompt);
 
 export const AUTO_HANDOFF_THRESHOLD_FOCUS = prompt.render(autoHandoffThresholdFocusPrompt);
@@ -1066,11 +1078,7 @@ export async function generateSummary(
 	assertEndpointConfiguration(options?.endpointConfiguration);
 	const maxTokens = Math.floor(0.8 * reserveTokens);
 
-	// Use update prompt if we have a previous summary, otherwise initial prompt
-	let basePrompt = previousSummary ? UPDATE_SUMMARIZATION_PROMPT : SUMMARIZATION_PROMPT;
-	if (options?.promptOverride) {
-		basePrompt = options.promptOverride;
-	}
+	let basePrompt = baseSummaryPrompt(previousSummary, options?.promptOverride);
 	if (customInstructions) {
 		basePrompt = `${basePrompt}\n\nAdditional focus: ${customInstructions}`;
 	}
@@ -1746,13 +1754,14 @@ async function tryAnthropicNativeSummary(
 	}
 	nativeMessages.push(...messagesToSummarize, ...turnPrefixMessages);
 
-	let basePrompt = options.promptOverride ?? SUMMARIZATION_PROMPT;
+	let basePrompt = baseSummaryPrompt(previousSummary, options.promptOverride);
 	if (customInstructions) {
 		basePrompt = `${basePrompt}\n\nAdditional focus: ${customInstructions}`;
 	}
 	const instructions = prompt.render(compactionNativeInstructionsPrompt, {
 		system: SUMMARIZATION_SYSTEM_PROMPT,
 		splitTurn: isSplitTurn && turnPrefixMessages.length > 0,
+		previousSummary: Boolean(previousSummary),
 		additionalContext: formatAdditionalContext(options.extraContext),
 		instructions: basePrompt,
 	});
