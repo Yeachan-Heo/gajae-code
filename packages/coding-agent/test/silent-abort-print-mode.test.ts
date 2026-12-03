@@ -724,6 +724,23 @@ describe("Print mode", () => {
 			);
 		});
 
+		it("still joins the teardown and finishes cleanup when the warning write fails", async () => {
+			const stderrFailure = new Error("stderr closed");
+			vi.spyOn(process.stderr, "write").mockImplementation((...args: unknown[]) => {
+				invokeWriteCallback(args, stderrFailure);
+				return true;
+			});
+			installImmediateStdoutMock();
+			const { tracking, awaitDisposeCompletion } = slowTeardownSession({ completion: Promise.resolve() });
+			const stdoutErrorListeners = process.stdout.listenerCount("error");
+
+			await expect(runPrintMode(tracking.session, { mode: "text", disposalGraceMs: 1_000 })).rejects.toBe(
+				stderrFailure,
+			);
+			expect(awaitDisposeCompletion).toHaveBeenCalledTimes(1);
+			expect(process.stdout.listenerCount("error")).toBe(stdoutErrorListeners);
+		});
+
 		it("still reports the teardown error when the run itself failed under suppressProcessExit", async () => {
 			const stderr: string[] = [];
 			installImmediateStderrMock(stderr);

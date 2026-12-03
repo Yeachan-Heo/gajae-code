@@ -255,7 +255,11 @@ async function finishSlowDisposal(
 	graceMs: number,
 	failures: unknown[],
 ): Promise<void> {
-	await writeStderrAndQuiesce(`Warning: ${error.message} Still waiting up to ${Math.ceil(graceMs / 1000)}s.\n`);
+	try {
+		await writeStderrAndQuiesce(`Warning: ${error.message} Still waiting up to ${Math.ceil(graceMs / 1000)}s.\n`);
+	} catch (warningError) {
+		failures.push(warningError);
+	}
 	const { promise: graceExpired, resolve } = Promise.withResolvers<"expired">();
 	const timer = setTimeout(() => resolve("expired"), graceMs);
 	try {
