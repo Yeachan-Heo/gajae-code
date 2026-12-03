@@ -541,12 +541,6 @@ function fixtureStates(): FixtureState[] {
 			flow: flow(korean, "error", { error: t("providers.showcaseFlowError"), errorCode: "network" }),
 		},
 		{
-			label: "providers.showcaseStateFailedBusy",
-			group: "flow",
-			selected: korean,
-			flow: flow(korean, "error", { error: t("providers.showcaseFlowError"), errorCode: "busy" }),
-		},
-		{
 			label: "providers.showcaseStateKeyRejected",
 			group: "flow",
 			selected: "design-ready",

@@ -277,8 +277,6 @@ export const providers = {
 	"providers.flowSavedNoRefresh": "Saved. The model list couldn't refresh; refresh it in the model picker.",
 	"providers.flowFailedHeading": "Sign-in failed",
 	"providers.flowFailed": "Sign-in failed.",
-	"providers.flowBusy":
-		"Provider settings were being saved, so this sign-in to {name} wasn't stored. Try again in a moment.",
 	"providers.flowCancelledHeading": "Sign-in cancelled",
 	"providers.tryAgain": "Try again",
 	"providers.backToProviders": "Back to providers",
@@ -347,7 +345,6 @@ export const providers = {
 	"providers.showcaseStateCodePrompt": "Code prompt",
 	"providers.showcaseStateProgress": "Progress line",
 	"providers.showcaseStateFailedCode": "Failed · network",
-	"providers.showcaseStateFailedBusy": "Failed · settings being saved",
 	"providers.showcaseStateKeyRejected": "Key rejected",
 	"providers.showcaseStateEndpointSaved": "Address saved",
 	"providers.showcaseStateEndpointShadowed": "Saved · environment overrides",

@@ -325,9 +325,6 @@ describe("desktop authorization through the public SDK", () => {
 		const failed = await h.state();
 		expect(failed).toMatchObject({ status: "error", errorCode: "network" });
 		expect(failed.progress).toBeUndefined();
-		// A sign-in whose credential write waited out a provider-setup save stored nothing: `busy`.
-		state = { ...state, error: "Provider settings are being saved; sign in again in a moment", errorCode: "busy" };
-		expect(await h.state()).toMatchObject({ status: "error", errorCode: "busy" });
 	});
 
 	/** The response frame for one raw request, for failures `call` would only throw. */
@@ -1152,7 +1149,7 @@ describe("desktop authorization through the public SDK", () => {
 		expect(JSON.stringify(h.frames)).not.toContain("private-stale-answer");
 	});
 
-	test("does not mistake cancellation for provider settlement, joins the provider before owner shutdown and stores nothing late", async () => {
+	test("does not mistake cancellation for provider settlement and joins late storage before owner shutdown", async () => {
 		let providerPolled = false;
 		const approval = Promise.withResolvers<Response>();
 		const token = "private-late-provider-access-token";
@@ -1199,9 +1196,7 @@ describe("desktop authorization through the public SDK", () => {
 		approval.resolve(json({ status: "approved", token }));
 		await closing;
 		expect(dispose).toHaveBeenCalledTimes(1);
-		// Shutdown still waits for the provider to settle, but a cancelled flow's late tokens are no
-		// longer written: the SDK's credential write checks the flow is live under the models.yml lock.
-		expect(storedAtDispose).toBeUndefined();
+		expect(storedAtDispose).toMatchObject({ type: "oauth", access: token });
 		expect(h.owner.session.isDisposed).toBe(true);
 		expect(h.frames.some(frame => frame.type === "auth" && frame.auth.status === "complete")).toBe(false);
 		for (const secret of [token, "private-contended-key"]) expect(JSON.stringify(h.frames)).not.toContain(secret);

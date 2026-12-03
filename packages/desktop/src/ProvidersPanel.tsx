@@ -474,12 +474,7 @@ function FlowCard({
 			{active && flow?.progress && <p className="provider-hint provider-progress">{flow.progress}</p>}
 			{view === "failed" && (
 				<ErrorBanner>
-					{/* A sign-in that waited too long on a provider-setup save stored nothing; Try again repeats it. */}
-					{flow?.errorCode === "busy"
-						? t("providers.flowBusy", { name })
-						: flow?.errorCode
-							? providerErrorText(flow.errorCode, name)
-							: flow?.error || t("providers.flowFailed")}
+					{flow?.errorCode ? providerErrorText(flow.errorCode, name) : flow?.error || t("providers.flowFailed")}
 				</ErrorBanner>
 			)}
 			{code && (
