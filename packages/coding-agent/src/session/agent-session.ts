@@ -16745,11 +16745,13 @@ export class AgentSession {
 		messages: AgentMessage[],
 		signal?: AbortSignal,
 		scope?: AttemptScope,
+		inspectTransformed?: (transformed: AgentMessage[]) => void,
 	): Promise<Message[]> {
 		const transformedMessages =
 			scope === undefined
 				? await this.#transformContext(messages, signal)
 				: await this.#transformContext(messages, signal, scope);
+		inspectTransformed?.(transformedMessages);
 		return await this.#convertToLlm(transformedMessages);
 	}
 
@@ -17913,11 +17915,19 @@ export class AgentSession {
 			}
 			const persisted = history[matched];
 			const sameRole = live.role === persisted.role;
-			const sameStamp = live.role === "compactionSummary" || live.timestamp === persisted.timestamp;
-			if (!sameRole || !sameStamp) {
+			if (!sameRole || live.timestamp !== persisted.timestamp) {
 				throw new Error("Native compaction history does not line up with the live conversation");
 			}
-			result.push(...pending, persisted);
+			// The previous summary is the live message itself (timestamp, token count, short summary,
+			// payload), the one a turn sends; the persisted copy only proves it is the same summary.
+			if (live.role === "compactionSummary") {
+				if (live.summary !== (persisted as typeof live).summary) {
+					throw new Error("Native compaction history does not line up with the live conversation");
+				}
+				result.push(...pending, live);
+			} else {
+				result.push(...pending, persisted);
+			}
 			pending = [];
 			matched++;
 		}
@@ -29193,8 +29203,18 @@ export class AgentSession {
 			systemPrompt: this.agent.state.systemPrompt,
 			tools: this.agent.state.tools,
 			intentTracing: this.agent.intentTracing,
-			requestConvertToLlm: (messages, signal) =>
-				this.convertMessagesToLlm(this.#withRetainedEphemeralContext(messages), signal),
+			requestConvertToLlm: (messages, signal) => {
+				const replay = this.#withRetainedEphemeralContext(messages);
+				const previous = replay.find(message => message.role === "compactionSummary");
+				return this.convertMessagesToLlm(replay, signal, undefined, transformed => {
+					// The update prompt holds no copy of the summary it updates, so a transform that
+					// dropped or rewrote it would let a valid reply overwrite that state.
+					if (previous?.role !== "compactionSummary") return;
+					if (!transformed.some(m => m.role === "compactionSummary" && m.summary === previous.summary)) {
+						throw new Error("The context transform removed or changed the previous compaction summary");
+					}
+				});
+			},
 		};
 	}
 

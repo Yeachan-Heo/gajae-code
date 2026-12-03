@@ -24,6 +24,7 @@ import type { AdaptiveCompactionDecisionState, AdaptiveCompactionOptions } from 
 import { requestAnthropicNativeCompaction, shouldUseAnthropicNativeCompaction } from "./anthropic";
 import type { CompactionEntry, SessionEntry } from "./entries";
 import {
+	type CompactionSummaryMessage,
 	type ConvertToLlm,
 	convertToLlm,
 	createBranchSummaryMessage,
@@ -1327,6 +1328,10 @@ export interface CompactionPreparation {
 	tokensBefore: number;
 	/** Summary from previous compaction, for iterative update */
 	previousSummary?: string;
+	/** The previous compaction as the session context holds it (entry timestamp, token count, short summary). */
+	previousSummaryMessage?: CompactionSummaryMessage;
+	/** Messages the previous compaction kept; they follow its summary in the conversation. */
+	previousKeptMessages?: AgentMessage[];
 	/** Preserved opaque compaction payload from the previous compaction, if any. */
 	previousPreserveData?: Record<string, unknown>;
 	/** File operations extracted from messagesToSummarize */
@@ -1495,10 +1500,23 @@ export function prepareCompaction(
 
 	// Get previous summary and preserved data for iterative updates
 	let previousSummary: string | undefined;
+	let previousSummaryMessage: CompactionSummaryMessage | undefined;
+	const previousKeptMessages: AgentMessage[] = [];
 	let previousPreserveData: Record<string, unknown> | undefined;
 	if (prevCompactionIndex >= 0) {
 		const prevCompaction = pathEntries[prevCompactionIndex] as CompactionEntry;
 		previousSummary = prevCompaction.summary;
+		previousSummaryMessage = createCompactionSummaryMessage(
+			prevCompaction.summary,
+			prevCompaction.tokensBefore,
+			prevCompaction.timestamp,
+			prevCompaction.shortSummary,
+		);
+		const keptFrom = pathEntries.findIndex(entry => entry.id === prevCompaction.firstKeptEntryId);
+		for (let i = keptFrom; i >= 0 && i < prevCompactionIndex; i++) {
+			const kept = getMessageFromEntry(pathEntries[i]);
+			if (kept) previousKeptMessages.push(kept);
+		}
 		previousPreserveData = prevCompaction.preserveData;
 	}
 
@@ -1520,6 +1538,8 @@ export function prepareCompaction(
 		isSplitTurn: cutPoint.isSplitTurn,
 		tokensBefore,
 		previousSummary,
+		previousSummaryMessage,
+		previousKeptMessages,
 		previousPreserveData,
 		fileOps,
 		settings,
@@ -1758,17 +1778,22 @@ async function tryAnthropicNativeSummary(
 	signal: AbortSignal | undefined,
 	options: SummaryOptions,
 ): Promise<string | undefined> {
-	const { messagesToSummarize, turnPrefixMessages, isSplitTurn, previousSummary, tokensBefore, settings } =
-		preparation;
+	const {
+		messagesToSummarize,
+		turnPrefixMessages,
+		isSplitTurn,
+		previousSummary,
+		previousSummaryMessage,
+		previousKeptMessages = [],
+		settings,
+	} = preparation;
 	if (!options.systemPrompt || !shouldUseAnthropicNativeCompaction(model)) return undefined;
 	if (messagesToSummarize.length === 0 && turnPrefixMessages.length === 0) return undefined;
 
-	// The conversation as the model saw it: the previous summary message, then the
-	// summarized turns, converted exactly like a normal request.
+	// The conversation as the model saw it: the previous summary message exactly as the
+	// session context holds it, then the summarized turns, converted like a normal request.
 	const nativeMessages: AgentMessage[] = [];
-	if (previousSummary) {
-		nativeMessages.push(createCompactionSummaryMessage(previousSummary, tokensBefore, new Date(0).toISOString()));
-	}
+	if (previousSummaryMessage) nativeMessages.push(previousSummaryMessage, ...previousKeptMessages);
 	nativeMessages.push(...messagesToSummarize, ...turnPrefixMessages);
 
 	let basePrompt = baseSummaryPrompt(previousSummary, options.promptOverride);
@@ -1784,6 +1809,10 @@ async function tryAnthropicNativeSummary(
 	});
 
 	try {
+		// An update prompt without the summary it updates would let the reply overwrite it.
+		if (previousSummary && !previousSummaryMessage) {
+			throw new Error("Native compaction needs the previous summary message and the preparation has none");
+		}
 		const summary = await requestAnthropicNativeCompaction(
 			model,
 			{

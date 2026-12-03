@@ -17,6 +17,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { gunzipSync } from "node:zlib";
+import type { AgentMessage } from "@gajae-code/agent-core/types";
 import { Effort, type Model } from "@gajae-code/ai";
 import { getBundledModel } from "@gajae-code/ai/models";
 import { ModelRegistry } from "@gajae-code/coding-agent/config/model-registry";
@@ -376,6 +377,127 @@ describe("native compaction request equals the ordinary turn of the same session
 		expect(compactionShape.tools).toEqual(turnShape.tools);
 		// Block types of the compacted history match the leading messages of the turn.
 		expect(compactionShape.blocks).toEqual(turnShape.blocks.slice(0, compactionShape.blocks.length));
+	});
+
+	describe("after the session was compacted once", () => {
+		type Seen = Record<string, unknown>;
+		/** Records the compaction summary messages an extension sees; `transform` may rewrite the list. */
+		function summaryProbe(transform?: (messages: Seen[]) => Seen[]) {
+			const seen: Array<{ call: number; summaries: Seen[] }> = [];
+			const factory: ExtensionFactory = pi => {
+				pi.on("context", event => {
+					const messages = event.messages as unknown as Seen[];
+					const summaries = messages.filter(message => message.role === "compactionSummary");
+					seen.push({ call: calls.length, summaries });
+					return transform ? { messages: transform(messages) as never } : undefined;
+				});
+			};
+			return { seen, factory };
+		}
+
+		/** A compaction, two more turns, then the second compaction. `before` is the wire index of its request. */
+		async function compactTwice(
+			session: AgentSession,
+			second: () => Response = compactionReply,
+			editLive?: (messages: AgentMessage[]) => AgentMessage[],
+		) {
+			queue.push(toolTurn, () => answerTurn("sig-2", "alpha, then beta."), compactionReply);
+			await session.prompt("Read notes.txt");
+			await session.waitForIdle();
+			await session.compact();
+			setSystemTime(new Date(Date.now() + 10 * 60_000));
+			queue.push(
+				() => answerTurn("sig-3", "Beta."),
+				() => answerTurn("sig-4", "Done."),
+			);
+			await session.prompt("What is the second line?");
+			await session.waitForIdle();
+			setSystemTime(new Date(Date.now() + 10 * 60_000));
+			await session.prompt("Thanks.");
+			await session.waitForIdle();
+			if (editLive) session.agent.replaceMessages(editLive(session.agent.state.messages));
+			const before = calls.length;
+			queue.push(second, second);
+			return { before, result: await session.compact() };
+		}
+
+		it("sends the previous summary with the metadata the ordinary turn of the session sends", async () => {
+			const probe = summaryProbe();
+			const session = await openSession([probe.factory]);
+			const { before } = await compactTwice(session);
+
+			const ordinary = probe.seen.filter(entry => entry.call < before && entry.summaries.length > 0).at(-1);
+			const nativeRequest = probe.seen.find(entry => entry.call === before);
+			expect(ordinary?.summaries).toHaveLength(1);
+			expect(nativeRequest?.summaries).toHaveLength(1);
+			expect(nativeRequest?.summaries[0]).toEqual(ordinary?.summaries[0]);
+			expect(nativeRequest?.summaries[0]?.timestamp).toBeGreaterThan(Date.parse("2020-01-01"));
+		});
+
+		it("keeps the previous summary in the request when an extension filters messages by timestamp", async () => {
+			const epoch = Date.parse("2020-01-01");
+			const probe = summaryProbe(messages => messages.filter(message => (message.timestamp as number) > epoch));
+			const session = await openSession([probe.factory]);
+			const { before, result } = await compactTwice(session);
+
+			expect(calls.filter(call => call.kind === "compaction")).toHaveLength(2);
+			expect(JSON.stringify(withoutCacheControl(calls[before].body.messages))).toContain("native summary");
+			expect(result.summary).toContain("native summary");
+		});
+
+		const localReply = () => sse([start, ...text(0, "## Goal\nLocal summary."), ...stop("end_turn")]);
+
+		it("falls back to the local summary when the live summary is not the one the compaction updates", async () => {
+			const session = await openSession();
+			const { before, result } = await compactTwice(session, localReply, messages =>
+				messages.map(message =>
+					message.role === "compactionSummary" ? { ...message, summary: `${message.summary} (edited)` } : message,
+				),
+			);
+
+			expect(calls.slice(before).every(call => call.kind === "turn")).toBe(true);
+			expect(result.summary).toContain("Local summary.");
+		});
+
+		it("falls back to the local summary when an extension rewrites the previous summary", async () => {
+			const probe = summaryProbe(messages =>
+				messages.map(message =>
+					message.role === "compactionSummary"
+						? { ...message, summary: `${message.summary as string} (rewritten)` }
+						: message,
+				),
+			);
+			const session = await openSession([probe.factory]);
+			const { before, result } = await compactTwice(session, localReply);
+
+			expect(calls.slice(before).every(call => call.kind === "turn")).toBe(true);
+			expect(result.summary).toContain("Local summary.");
+		});
+
+		it("sends the live summary message itself, not a copy rebuilt from the compaction entry", async () => {
+			const probe = summaryProbe();
+			const session = await openSession([probe.factory]);
+			const { before } = await compactTwice(session, compactionReply, messages =>
+				messages.map(message =>
+					message.role === "compactionSummary" ? { ...message, shortSummary: "live-only short summary" } : message,
+				),
+			);
+
+			const nativeRequest = probe.seen.find(entry => entry.call === before);
+			expect(nativeRequest?.summaries[0]?.shortSummary).toBe("live-only short summary");
+		});
+
+		it("falls back to the local summary when an extension drops the previous summary", async () => {
+			const probe = summaryProbe(messages => messages.filter(message => message.role !== "compactionSummary"));
+			const session = await openSession([probe.factory]);
+			const local = () => sse([start, ...text(0, "## Goal\nLocal summary."), ...stop("end_turn")]);
+			const { before, result } = await compactTwice(session, local);
+
+			// Only the first compaction went native; the second sent no native request.
+			expect(calls.filter(call => call.kind === "compaction")).toHaveLength(1);
+			expect(calls.slice(before).every(call => call.kind === "turn")).toBe(true);
+			expect(result.summary).toContain("Local summary.");
+		});
 	});
 });
 

@@ -10,9 +10,12 @@ import {
 	type CompactionPreparation,
 	compact,
 	convertToLlm,
+	createCompactionSummaryMessage,
 	createFileOps,
 	DEFAULT_COMPACTION_SETTINGS,
+	prepareCompaction,
 	type RemoteCompactionFallbackHealthEvent,
+	type SessionEntry,
 } from "@gajae-code/agent-core/compaction";
 import type { AgentMessage, AgentTool } from "@gajae-code/agent-core/types";
 import * as ai from "@gajae-code/ai";
@@ -20,6 +23,7 @@ import {
 	type AssistantMessage,
 	type Context,
 	Effort,
+	type Message,
 	type Model,
 	type SimpleStreamOptions,
 	type ToolResultMessage,
@@ -121,6 +125,21 @@ function preparation(overrides: Partial<CompactionPreparation> = {}): Compaction
 		tokenCorrection: { ratio: 1, keepRecentTokensCorrected: DEFAULT_COMPACTION_SETTINGS.keepRecentTokens },
 		...overrides,
 	};
+}
+
+/** A preparation that has a previous compaction: the summary and the message the session context holds for it. */
+function preparationAfterCompaction(overrides: Partial<CompactionPreparation> = {}): CompactionPreparation {
+	const previousSummary = "Earlier summary: chose alpha.cfg.";
+	return preparation({
+		previousSummary,
+		previousSummaryMessage: createCompactionSummaryMessage(
+			previousSummary,
+			40_000,
+			"2026-12-01T10:00:00.000Z",
+			"Earlier short.",
+		),
+		...overrides,
+	});
 }
 
 function healthSink(): {
@@ -314,6 +333,95 @@ describe("Anthropic native compaction request (wire)", () => {
 		]);
 	});
 
+	it("sends the previous summary message with the timestamp and token count of its compaction", async () => {
+		using wire = hookAnthropic(() => compactionResponse("Native summary."));
+		const converted: Message[][] = [];
+		await compact(
+			preparationAfterCompaction({ tokensBefore: 99_999 }),
+			OPUS,
+			"sk-ant-api-test",
+			undefined,
+			undefined,
+			{
+				systemPrompt: SYSTEM_PROMPT,
+				tools: TOOLS,
+				requestConvertToLlm: messages => {
+					const result = convertToLlm(messages);
+					converted.push(result);
+					return result;
+				},
+			},
+		);
+
+		expect(wire.calls).toHaveLength(1);
+		expect(converted[0][0].timestamp).toBe(Date.parse("2026-12-01T10:00:00.000Z"));
+	});
+
+	it("prepares the previous summary message and the messages it kept from the previous compaction entry", () => {
+		const at = "2026-12-01T10:00:00.000Z";
+		const msg = (id: string, role: "user" | "assistant", text: string, usage?: unknown) =>
+			({
+				type: "message",
+				id,
+				parentId: null,
+				timestamp: at,
+				message: {
+					role,
+					content: text,
+					timestamp: Date.parse(at),
+					...(usage ? { usage, stopReason: "stop" } : {}),
+				},
+			}) as SessionEntry;
+		const usage = { input: 500, output: 10, cacheRead: 0, cacheWrite: 0 };
+		const entries: SessionEntry[] = [
+			msg("u0", "user", "old question"),
+			msg("u1", "user", "kept question"),
+			{
+				type: "compaction",
+				id: "c1",
+				parentId: null,
+				timestamp: "2026-12-01T11:00:00.000Z",
+				summary: "First summary.",
+				shortSummary: "First short.",
+				firstKeptEntryId: "u1",
+				tokensBefore: 12_345,
+			} as SessionEntry,
+			msg("u2", "user", "new question"),
+			msg("a2", "assistant", "new answer", usage),
+			msg("u3", "user", "latest question"),
+			msg("a3", "assistant", "latest answer", usage),
+		];
+
+		const prepared = prepareCompaction(entries, { ...DEFAULT_COMPACTION_SETTINGS, keepRecentTokens: 1 });
+
+		expect(prepared?.previousSummary).toBe("First summary.");
+		expect(prepared?.previousSummaryMessage).toMatchObject({
+			role: "compactionSummary",
+			summary: "First summary.",
+			shortSummary: "First short.",
+			tokensBefore: 12_345,
+			timestamp: Date.parse("2026-12-01T11:00:00.000Z"),
+		});
+		expect(prepared?.previousKeptMessages?.map(m => m.role === "user" && m.content)).toEqual(["kept question"]);
+	});
+
+	it("falls back to local summarization when the preparation has a previous summary but no message for it", async () => {
+		using wire = hookAnthropic(() => textResponse("Local summary."));
+		const health = healthSink();
+		const result = await compact(
+			preparation({ previousSummary: "Earlier summary: chose alpha.cfg." }),
+			OPUS,
+			"sk-ant-api-test",
+			undefined,
+			undefined,
+			{ systemPrompt: SYSTEM_PROMPT, tools: TOOLS, remoteCompactionFallbackHealth: health.hooks },
+		);
+
+		expect(wire.calls.some(call => "compaction" in call.body)).toBe(false);
+		expect(result.summary).toContain("Local summary.");
+		expect(health.events[0]?.kind).toBe("fallback");
+	});
+
 	it("puts the previous summary first and flags a split turn in the instructions", async () => {
 		using wire = hookAnthropic(() => compactionResponse("Native summary."));
 		const prefix: AgentMessage[] = [
@@ -322,8 +430,7 @@ describe("Anthropic native compaction request (wire)", () => {
 		];
 
 		await compact(
-			preparation({
-				previousSummary: "Earlier summary: chose alpha.cfg.",
+			preparationAfterCompaction({
 				isSplitTurn: true,
 				turnPrefixMessages: prefix,
 			}),
@@ -349,14 +456,7 @@ describe("Anthropic native compaction request (wire)", () => {
 
 		// Iterative: the discarded turns live only in the previous summary, so the
 		// update prompt must govern the native request, like generateSummary does.
-		await compact(
-			preparation({ previousSummary: "Earlier summary: chose alpha.cfg." }),
-			OPUS,
-			"sk-ant-api-test",
-			undefined,
-			undefined,
-			options,
-		);
+		await compact(preparationAfterCompaction(), OPUS, "sk-ant-api-test", undefined, undefined, options);
 		// Initial compaction keeps the plain summary prompt.
 		await compact(preparation(), OPUS, "sk-ant-api-test", undefined, undefined, options);
 
@@ -379,14 +479,11 @@ describe("Anthropic native compaction request (wire)", () => {
 	it("lets the prompt override replace the update prompt on the native path", async () => {
 		using wire = hookAnthropic(() => compactionResponse("Native summary."));
 
-		await compact(
-			preparation({ previousSummary: "Earlier summary: chose alpha.cfg." }),
-			OPUS,
-			"sk-ant-api-test",
-			"focus on retries",
-			undefined,
-			{ systemPrompt: SYSTEM_PROMPT, tools: TOOLS, promptOverride: "Hook override prompt." },
-		);
+		await compact(preparationAfterCompaction(), OPUS, "sk-ant-api-test", "focus on retries", undefined, {
+			systemPrompt: SYSTEM_PROMPT,
+			tools: TOOLS,
+			promptOverride: "Hook override prompt.",
+		});
 
 		const instructions = (wire.calls[0].body.compaction as { instructions: string }).instructions;
 		expect(instructions).toContain("Hook override prompt.");
