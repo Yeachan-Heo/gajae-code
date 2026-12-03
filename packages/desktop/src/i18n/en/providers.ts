@@ -239,6 +239,10 @@ export const providers = {
 		"The app couldn't check your stored keys. If {name} already has a stored key, that key is used instead of the one from your environment.",
 	"providers.customRebindHint":
 		"Open its accounts and remove the stored API key, then come back here and add it again. Everything you entered is kept except the key.",
+	"providers.customSignedInHint":
+		"A key would replace those sign-ins. To use a key instead, open its accounts and remove them, then come back here and add it again. Everything you entered is kept except the key.",
+	"providers.customSignedInHintPreset":
+		"A key would replace those sign-ins. To use a key instead, open its accounts and remove them, then come back here and add it again with its key.",
 	"providers.customRebindHintPreset":
 		"Open its accounts and remove the stored API key, then come back here and add it again with its key.",
 	"providers.customRebindOpen": "Open {name} accounts",

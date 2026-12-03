@@ -590,7 +590,13 @@ export function CustomStep({
 }) {
 	const headingId = useId();
 	const presetsId = useId();
-	const rebind = state?.status === "error" && state.code === "credential_rebind_required" ? state.provider : undefined;
+	// Refusals whose way out is in the provider's Accounts: a saved key bound to its current address,
+	// or signed-in accounts a pasted key would replace.
+	const accountsFix =
+		state?.status === "error" && (state.code === "credential_rebind_required" || state.code === "signed_in_accounts")
+			? state.provider
+			: undefined;
+	const signedIn = state?.code === "signed_in_accounts";
 	const result = useRef<HTMLHeadingElement>(null);
 	const ownHeading = useRef<HTMLHeadingElement>(null);
 	const saving = state?.status === "saving";
@@ -667,16 +673,20 @@ export function CustomStep({
 						<p className="provider-hint">{t("providers.customCredentialUnverified", { name: state.name })}</p>
 					)}
 					{state.error && <ErrorBanner>{state.error}</ErrorBanner>}
-					{rebind && onOpenProvider && (
+					{accountsFix && onOpenProvider && (
 						<>
 							<p className="provider-hint">
 								{/* Only the own-server form keeps its entries while the user is away. */}
-								{state.source === "custom"
-									? t("providers.customRebindHint")
-									: t("providers.customRebindHintPreset")}
+								{signedIn
+									? state.source === "custom"
+										? t("providers.customSignedInHint")
+										: t("providers.customSignedInHintPreset")
+									: state.source === "custom"
+										? t("providers.customRebindHint")
+										: t("providers.customRebindHintPreset")}
 							</p>
 							<div className="provider-actions">
-								<Button className="primary" disabled={locked} onClick={() => onOpenProvider(rebind)}>
+								<Button className="primary" disabled={locked} onClick={() => onOpenProvider(accountsFix)}>
 									{t("providers.customRebindOpen", { name: state.name })}
 								</Button>
 							</div>
