@@ -498,6 +498,9 @@ export interface AuthCredentialIfAbsentResult {
 	entries: StoredAuthCredential[];
 }
 
+/** Outcome of a store's conditional API-key replacement: refused while a sign-in is present. */
+export type ConditionalApiKeyReplaceResult = { replaced: true; entries: StoredAuthCredential[] } | { replaced: false };
+
 export interface AuthCredentialIfAbsentSnapshotResult {
 	inserted: boolean;
 	reason: AuthCredentialIfAbsentReason;
@@ -598,6 +601,17 @@ export interface AuthCredentialStore {
 	 * atomically; never updates a row. Absent on remote stores and stores that cannot do this.
 	 */
 	insertAuthCredentialIfProviderEmpty?(provider: string, credential: AuthCredential): AuthCredentialIfAbsentResult;
+	/**
+	 * Replace the provider's credentials with one API key unless an active non-API-key credential
+	 * (a sign-in) exists, checked and written atomically. Absent on remote stores.
+	 */
+	replaceApiKeysIfNoSignIn?(provider: string, credential: ApiKeyCredential): ConditionalApiKeyReplaceResult;
+	/**
+	 * Run `fn` synchronously holding the store's write lock (an immediate transaction that writes
+	 * nothing), so no credential write from any process commits while it runs; an exception from
+	 * `fn` propagates. Absent on remote stores.
+	 */
+	withWriteLock?<T>(fn: () => T): T;
 	/** Soft-deletes every active row of `provider`. Throws when the write fails; a remote store always throws. */
 	deleteAuthCredentialsForProvider(provider: string, disabledCause: string): void;
 	getCache(key: string, options?: { includeExpired?: boolean }): string | null;
@@ -3089,6 +3103,32 @@ export class AuthStorage {
 	}
 
 	/**
+	 * Reload credentials after asking a snapshot-backed store (the credential broker) for a fresh
+	 * snapshot, so rows another client already stored are seen. For a local store this is `reload()`.
+	 */
+	async reloadFresh(): Promise<void> {
+		await this.#store.refreshSnapshot?.();
+		await this.reload();
+	}
+
+	/**
+	 * Whether the store answers from a snapshot (the credential broker): a key another client stores
+	 * becomes visible only later, and no read or write here is ordered with that client's writes.
+	 */
+	get snapshotBacked(): boolean {
+		return this.#store.refreshSnapshot !== undefined;
+	}
+
+	/**
+	 * Run `fn` synchronously while no credential write can commit, from this or any other process
+	 * sharing the local store (its write lock). A store without one (a broker) runs `fn` directly.
+	 * `fn` must not await; credential reads inside it see every committed row.
+	 */
+	underCredentialWriteLock<T>(fn: () => T): T {
+		return this.#store.withWriteLock ? this.#store.withWriteLock(fn) : fn();
+	}
+
+	/**
 	 * Acquire a store-owned provider-admission ticket when the backing store
 	 * provides one (for example, a remote broker snapshot store). Local stores
 	 * need no additional ordering and return `undefined`.
@@ -4210,6 +4250,43 @@ export class AuthStorage {
 			stored.map(record => ({ id: record.id, credential: record.credential, revision: record.revision })),
 		);
 		this.#resetProviderAssignments(storageProvider);
+	}
+
+	/**
+	 * Store a pasted API key, replacing the provider's API-key rows, unless the provider has an
+	 * active sign-in (non-API-key credential); returns `false` and changes nothing in that case.
+	 * A local store decides and writes in one transaction. A store without that operation (the
+	 * broker) cannot order the decision with a sign-in another client commits, so it is refused.
+	 */
+	async setApiKeyUnlessSignedIn(provider: string, key: string): Promise<boolean> {
+		const storageProvider = resolveOAuthStorageProvider(provider);
+		const credential: ApiKeyCredential = { type: "api_key", key };
+		if (this.#store.replaceApiKeysIfNoSignIn && !this.#store.replaceAuthCredentialsRemote) {
+			const result = this.#store.replaceApiKeysIfNoSignIn(storageProvider, credential);
+			if (!result.replaced) {
+				this.#reloadCredentialRowsFromStore();
+				return false;
+			}
+			this.#setStoredCredentials(
+				storageProvider,
+				result.entries.map(record => ({ id: record.id, credential: record.credential, revision: record.revision })),
+			);
+			this.#resetProviderAssignments(storageProvider);
+			return true;
+		}
+		throw new Error("This credential store cannot store an API key only when no sign-in exists.");
+	}
+
+	/**
+	 * Resolve every stored `!command` API key of the provider once (running the commands), so
+	 * {@link getStoredApiKeyUsability} is known for each row. Literal keys need no resolution.
+	 */
+	async resolveStoredApiKeys(provider: string): Promise<void> {
+		const storageProvider = resolveOAuthStorageProvider(provider);
+		for (const entry of this.#getStoredCredentials(storageProvider)) {
+			if (entry.credential.type !== "api_key" || !entry.credential.key.startsWith("!")) continue;
+			await this.#resolveStoredApiKey(storageProvider, entry.credential.key).catch(() => undefined);
+		}
 	}
 
 	#toSnapshotEntries(provider: string, stored: StoredAuthCredential[]): AuthCredentialSnapshotEntry[] {
@@ -9160,60 +9237,85 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 	}
 
 	replaceAuthCredentialsForProvider(provider: string, credentials: AuthCredential[]): StoredAuthCredential[] {
-		const replace = this.#db.transaction((providerName: string, items: AuthCredential[]) => {
-			const existingRows = this.#listActiveByProviderStmt.all(providerName) as AuthRow[];
-			const existing = existingRows.map(row => ({
-				id: row.id,
-				credential: deserializeCredential(row),
-				identityKey: resolveRowCredentialIdentityKey(providerName, row),
-				revision: row.revision,
-			}));
-
-			const result: StoredAuthCredential[] = [];
-			const matchedExistingIds = new Set<number>();
-
-			for (const credential of items) {
-				const serialized = serializeCredential(providerName, credential);
-				if (!serialized) continue;
-				const match = existing.find(
-					entry =>
-						!matchedExistingIds.has(entry.id) &&
-						matchesReplacementCredential(providerName, entry.credential, entry.identityKey, credential),
-				);
-				if (match) {
-					matchedExistingIds.add(match.id);
-					this.#updateStmt.run(serialized.credentialType, serialized.data, serialized.identityKey, match.id);
-					result.push({
-						id: match.id,
-						provider: providerName,
-						credential,
-						disabledCause: null,
-						revision: match.revision + 1,
-					});
-				} else {
-					const row = this.#insertStmt.get(
-						providerName,
-						serialized.credentialType,
-						serialized.data,
-						serialized.identityKey,
-					) as { id?: number } | undefined;
-					if (row?.id) {
-						result.push({ id: row.id, provider: providerName, credential, disabledCause: null, revision: 1 });
-					}
-				}
-			}
-
-			for (const row of existing) {
-				if (!matchedExistingIds.has(row.id)) {
-					this.#deleteStmt.run("replaced by newer credential", row.id);
-				}
-			}
-
-			return result;
-		});
-
+		const replace = this.#db.transaction((providerName: string, items: AuthCredential[]) =>
+			this.#replaceRows(providerName, items),
+		);
 		const result = replace.immediate(provider, credentials);
 		this.#purgeSupersededDisabledRows(provider, result);
+		return result;
+	}
+
+	/**
+	 * Replace the provider's credentials with one API key unless it has an active non-API-key
+	 * credential (a sign-in). The check and the replacement share one immediate transaction, so a
+	 * sign-in another writer commits first turns this into `{ replaced: false }` and nothing changes.
+	 */
+	withWriteLock<T>(fn: () => T): T {
+		return this.#db.transaction(fn).immediate();
+	}
+
+	replaceApiKeysIfNoSignIn(provider: string, credential: ApiKeyCredential): ConditionalApiKeyReplaceResult {
+		const replace = this.#db.transaction((providerName: string, item: ApiKeyCredential) => {
+			const active = this.#listActiveByProviderStmt.all(providerName) as AuthRow[];
+			if (active.some(row => row.credential_type !== "api_key")) return undefined;
+			return this.#replaceRows(providerName, [item]);
+		});
+		const result = replace.immediate(provider, credential);
+		if (!result) return { replaced: false };
+		this.#purgeSupersededDisabledRows(provider, result);
+		return { replaced: true, entries: result };
+	}
+
+	/** Replace-all body shared by the immediate transactions above; must run inside one. */
+	#replaceRows(providerName: string, items: AuthCredential[]): StoredAuthCredential[] {
+		const existingRows = this.#listActiveByProviderStmt.all(providerName) as AuthRow[];
+		const existing = existingRows.map(row => ({
+			id: row.id,
+			credential: deserializeCredential(row),
+			identityKey: resolveRowCredentialIdentityKey(providerName, row),
+			revision: row.revision,
+		}));
+
+		const result: StoredAuthCredential[] = [];
+		const matchedExistingIds = new Set<number>();
+
+		for (const credential of items) {
+			const serialized = serializeCredential(providerName, credential);
+			if (!serialized) continue;
+			const match = existing.find(
+				entry =>
+					!matchedExistingIds.has(entry.id) &&
+					matchesReplacementCredential(providerName, entry.credential, entry.identityKey, credential),
+			);
+			if (match) {
+				matchedExistingIds.add(match.id);
+				this.#updateStmt.run(serialized.credentialType, serialized.data, serialized.identityKey, match.id);
+				result.push({
+					id: match.id,
+					provider: providerName,
+					credential,
+					disabledCause: null,
+					revision: match.revision + 1,
+				});
+			} else {
+				const row = this.#insertStmt.get(
+					providerName,
+					serialized.credentialType,
+					serialized.data,
+					serialized.identityKey,
+				) as { id?: number } | undefined;
+				if (row?.id) {
+					result.push({ id: row.id, provider: providerName, credential, disabledCause: null, revision: 1 });
+				}
+			}
+		}
+
+		for (const row of existing) {
+			if (!matchedExistingIds.has(row.id)) {
+				this.#deleteStmt.run("replaced by newer credential", row.id);
+			}
+		}
+
 		return result;
 	}
 

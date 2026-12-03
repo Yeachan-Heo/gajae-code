@@ -25,6 +25,24 @@ export function isAuthorizationControlOperation(operation: string): operation is
 	return AUTHORIZATION_CONTROL_OPERATIONS.some(candidate => candidate === operation);
 }
 
+export const PROVIDER_SETUP_QUERY_OPERATIONS = ["provider.presets.list", "provider.endpoint.get"] as const;
+export const PROVIDER_SETUP_MUTATION_OPERATIONS = [
+	"provider.preset.add",
+	"provider.custom.add",
+	"provider.endpoint.set",
+] as const;
+export const PROVIDER_SETUP_OPERATIONS = [
+	...PROVIDER_SETUP_QUERY_OPERATIONS,
+	...PROVIDER_SETUP_MUTATION_OPERATIONS,
+] as const;
+export type ProviderSetupOperation = (typeof PROVIDER_SETUP_OPERATIONS)[number];
+export type ProviderSetupQueryOperation = (typeof PROVIDER_SETUP_QUERY_OPERATIONS)[number];
+export type ProviderSetupMutationOperation = (typeof PROVIDER_SETUP_MUTATION_OPERATIONS)[number];
+
+export function isProviderSetupOperation(operation: string): operation is ProviderSetupOperation {
+	return PROVIDER_SETUP_OPERATIONS.some(candidate => candidate === operation);
+}
+
 /** Installed by a trusted local application in SessionRouter, never accepted from a wire request. */
 export const SECURE_LOCAL_OPERATIONS = [
 	"auth.login",
@@ -39,6 +57,7 @@ export const SECURE_LOCAL_OPERATIONS = [
 	"auth.accounts.remove",
 	"auth.import.discover",
 	"auth.import.apply",
+	...PROVIDER_SETUP_OPERATIONS,
 ] as const;
 export type SecureLocalOperation = (typeof SECURE_LOCAL_OPERATIONS)[number];
 export function isSecureLocalOperation(value: unknown): value is SecureLocalOperation {
