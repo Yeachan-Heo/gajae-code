@@ -3,9 +3,16 @@ import { streamGoogleInteractions as stream } from "../src/providers/google-inte
 import type { Context, FetchImpl, Model } from "../src/types";
 
 const model: Model<"google-interactions"> = {
-	id: "gemini-4-hydrogen", name: "Gemini 4 Hydrogen", api: "google-interactions", provider: "google-ai-ultra",
-	baseUrl: "https://generativelanguage.googleapis.com/v1beta", reasoning: true, input: ["text", "image"],
-	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 1048576, maxTokens: 65536,
+	id: "gemini-4-hydrogen",
+	name: "Gemini 4 Hydrogen",
+	api: "google-interactions",
+	provider: "google-ai-ultra",
+	baseUrl: "https://generativelanguage.googleapis.com/v1beta",
+	reasoning: true,
+	input: ["text", "image"],
+	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+	contextWindow: 1048576,
+	maxTokens: 65536,
 };
 const context: Context = { messages: [{ role: "user", content: "Hi", timestamp: 0 }] };
 const headers = { Authorization: "Bearer token" };
@@ -22,17 +29,37 @@ describe("google-interactions stream", () => {
 	it("turns thought, text and function_call steps into one message", async () => {
 		const frames = [
 			frame({ event_type: "step.start", index: 0, step: { type: "thought" } }),
-			frame({ event_type: "step.delta", index: 0, delta: { type: "thought_summary", content: { type: "text", text: "Need the file." } } }),
+			frame({
+				event_type: "step.delta",
+				index: 0,
+				delta: { type: "thought_summary", content: { type: "text", text: "Need the file." } },
+			}),
 			frame({ event_type: "step.delta", index: 0, delta: { type: "thought_signature", signature: "c2ln" } }),
 			frame({ event_type: "step.stop", index: 0 }),
 			frame({ event_type: "step.start", index: 1, step: { type: "model_output" } }),
 			frame({ event_type: "step.delta", index: 1, delta: { type: "text", text: "Reading it." } }),
 			frame({ event_type: "step.stop", index: 1 }),
-			frame({ event_type: "step.start", index: 2, step: { type: "function_call", id: "call_1", name: "read_file", arguments: {} } }),
+			frame({
+				event_type: "step.start",
+				index: 2,
+				step: { type: "function_call", id: "call_1", name: "read_file", arguments: {} },
+			}),
 			frame({ event_type: "step.delta", index: 2, delta: { type: "arguments_delta", arguments: '{"path":' } }),
 			frame({ event_type: "step.delta", index: 2, delta: { type: "arguments_delta", arguments: '"a.py"}' } }),
 			frame({ event_type: "step.stop", index: 2 }),
-			frame({ event_type: "interaction.completed", interaction: { status: "requires_action", usage: { total_tokens: 184, total_input_tokens: 114, total_cached_tokens: 10, total_output_tokens: 26, total_thought_tokens: 44 } } }),
+			frame({
+				event_type: "interaction.completed",
+				interaction: {
+					status: "requires_action",
+					usage: {
+						total_tokens: 184,
+						total_input_tokens: 114,
+						total_cached_tokens: 10,
+						total_output_tokens: 26,
+						total_thought_tokens: 44,
+					},
+				},
+			}),
 			"event: done\ndata: [DONE]\n\n",
 		];
 		const fetch: FetchImpl = async () => sseResponse(frames);
@@ -43,14 +70,21 @@ describe("google-interactions stream", () => {
 			{ type: "toolCall", id: "call_1", name: "read_file", arguments: { path: "a.py" } },
 		]);
 		expect(message.stopReason).toBe("toolUse");
-		expect(message.usage).toMatchObject({ input: 104, cacheRead: 10, output: 70, reasoningTokens: 44, totalTokens: 184 });
+		expect(message.usage).toMatchObject({
+			input: 104,
+			cacheRead: 10,
+			output: 70,
+			reasoningTokens: 44,
+			totalTokens: 184,
+		});
 	});
 
 	it("fails a stream that closes before interaction.completed", async () => {
-		const fetch: FetchImpl = async () => sseResponse([
-			frame({ event_type: "step.start", index: 0, step: { type: "model_output" } }),
-			frame({ event_type: "step.delta", index: 0, delta: { type: "text", text: "Partial" } }),
-		]);
+		const fetch: FetchImpl = async () =>
+			sseResponse([
+				frame({ event_type: "step.start", index: 0, step: { type: "model_output" } }),
+				frame({ event_type: "step.delta", index: 0, delta: { type: "text", text: "Partial" } }),
+			]);
 		const message = await stream(model, context, { headers, fetch, maxRetries: 0 }).result();
 		expect(message.stopReason).toBe("error");
 		expect(message.errorMessage).toContain("Google stream ended before interaction.completed");
@@ -64,13 +98,26 @@ describe("google-interactions request", () => {
 			body = JSON.parse(String(init?.body));
 			return new Response("", { status: 500 });
 		};
-		await stream(model, {
-			systemPrompt: "Be brief.",
-			tools: [{ name: "read_file", description: "Read a file", parameters: { type: "object", properties: { path: { type: "string" } }, required: ["path"] } }],
-			messages: [{ role: "user", content: "Hi", timestamp: 0 }],
-		}, { headers, fetch, thinkingLevel: "low", temperature: 0.5, maxRetries: 0 }).result();
+		await stream(
+			model,
+			{
+				systemPrompt: ["Be brief."],
+				tools: [
+					{
+						name: "read_file",
+						description: "Read a file",
+						parameters: { type: "object", properties: { path: { type: "string" } }, required: ["path"] },
+					},
+				],
+				messages: [{ role: "user", content: "Hi", timestamp: 0 }],
+			},
+			{ headers, fetch, thinkingLevel: "low", temperature: 0.5, maxRetries: 0 },
+		).result();
 		expect(body).toMatchObject({
-			model: "gemini-4-hydrogen", store: false, stream: true, system_instruction: "Be brief.",
+			model: "gemini-4-hydrogen",
+			store: false,
+			stream: true,
+			system_instruction: "Be brief.",
 			tools: [{ type: "function", name: "read_file", description: "Read a file" }],
 			generation_config: { thinking_level: "low", thinking_summaries: "auto" },
 		});
@@ -82,11 +129,17 @@ describe("google-interactions request timeout", () => {
 	it("covers only the wait for the response headers, not a long stream", async () => {
 		const body = new ReadableStream<Uint8Array>({
 			async start(controller) {
-				controller.enqueue(encoder.encode(frame({ event_type: "step.start", index: 0, step: { type: "model_output" } })));
+				controller.enqueue(
+					encoder.encode(frame({ event_type: "step.start", index: 0, step: { type: "model_output" } })),
+				);
 				await Bun.sleep(100);
-				controller.enqueue(encoder.encode(frame({ event_type: "step.delta", index: 0, delta: { type: "text", text: "Hello" } })));
+				controller.enqueue(
+					encoder.encode(frame({ event_type: "step.delta", index: 0, delta: { type: "text", text: "Hello" } })),
+				);
 				controller.enqueue(encoder.encode(frame({ event_type: "step.stop", index: 0 })));
-				controller.enqueue(encoder.encode(frame({ event_type: "interaction.completed", interaction: { status: "completed" } })));
+				controller.enqueue(
+					encoder.encode(frame({ event_type: "interaction.completed", interaction: { status: "completed" } })),
+				);
 				controller.close();
 			},
 		});

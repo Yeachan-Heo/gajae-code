@@ -32,7 +32,10 @@ export interface GoogleInteractionsOptions extends StreamOptions {
 	/** Response-header deadline only; streaming is governed by the caller's signal. */
 	timeoutMs?: number;
 	maxRetries?: number;
-	onProviderStreamEvent?: (event: GoogleInteractionsSseEvent, model: Model<"google-interactions">) => void | Promise<void>;
+	onProviderStreamEvent?: (
+		event: GoogleInteractionsSseEvent,
+		model: Model<"google-interactions">,
+	) => void | Promise<void>;
 }
 
 // Wire types are kept local, like google-types.ts: no Google SDK is needed for this HTTP transport.
@@ -41,7 +44,13 @@ type Step =
 	| { type: "user_input" | "model_output"; content?: InteractionContent[] }
 	| { type: "thought"; signature?: string; summary?: { type: "text"; text: string }[] }
 	| { type: "function_call"; id: string; name: string; arguments?: Record<string, unknown> }
-	| { type: "function_result"; call_id: string; name: string; result: string | InteractionContent[]; is_error?: boolean };
+	| {
+			type: "function_result";
+			call_id: string;
+			name: string;
+			result: string | InteractionContent[];
+			is_error?: boolean;
+	  };
 type StepDelta =
 	| { type: "text"; text: string }
 	| { type: "thought_summary"; content?: { type: "text"; text: string } }
@@ -129,33 +138,54 @@ export const streamGoogleInteractions: StreamFunction<"google-interactions"> = (
 			if (nextPayload !== undefined) payload = nextPayload;
 			const body = JSON.stringify(sanitizeJsonStrings(payload));
 
-			const response = await retryRequest(async () => {
-				signal.throwIfAborted();
-				// Only bound the wait for headers: a legitimate streamed turn can last many minutes.
-				const timeoutMs = options?.timeoutMs;
-				const headerTimeout = new AbortController();
-				const timer = timeoutMs !== undefined && timeoutMs > 0
-					? setTimeout(() => headerTimeout.abort(new Error(`Google response headers timed out after ${timeoutMs}ms`)), timeoutMs)
-					: undefined;
-				let res: Response;
-				try {
-					options?.onStreamCreated?.();
-					res = await (options?.fetch ?? globalThis.fetch)(url, {
-						method: "POST",
-						headers,
-						body,
-						signal: AbortSignal.any([signal, headerTimeout.signal]),
-					});
-				} finally {
-					clearTimeout(timer);
-				}
-				await options?.onResponse?.({ status: res.status, headers: Object.fromEntries(res.headers) }, model, options.attemptScope, signal);
-				if (!res.ok) {
-					const error = classifyGoogleInteractionsError({ status: res.status, headers: res.headers, body: await res.text(), modelId: model.id });
-					throw error.final ? new Error(error.message) : new GoogleInteractionsResponseError(res.status, res.headers, error.message);
-				}
-				return res;
-			}, options, signal);
+			const response = await retryRequest(
+				async () => {
+					signal.throwIfAborted();
+					// Only bound the wait for headers: a legitimate streamed turn can last many minutes.
+					const timeoutMs = options?.timeoutMs;
+					const headerTimeout = new AbortController();
+					const timer =
+						timeoutMs !== undefined && timeoutMs > 0
+							? setTimeout(
+									() =>
+										headerTimeout.abort(new Error(`Google response headers timed out after ${timeoutMs}ms`)),
+									timeoutMs,
+								)
+							: undefined;
+					let res: Response;
+					try {
+						options?.onStreamCreated?.();
+						res = await (options?.fetch ?? globalThis.fetch)(url, {
+							method: "POST",
+							headers,
+							body,
+							signal: AbortSignal.any([signal, headerTimeout.signal]),
+						});
+					} finally {
+						clearTimeout(timer);
+					}
+					await options?.onResponse?.(
+						{ status: res.status, headers: Object.fromEntries(res.headers) },
+						model,
+						options.attemptScope,
+						signal,
+					);
+					if (!res.ok) {
+						const error = classifyGoogleInteractionsError({
+							status: res.status,
+							headers: res.headers,
+							body: await res.text(),
+							modelId: model.id,
+						});
+						throw error.final
+							? new Error(error.message)
+							: new GoogleInteractionsResponseError(res.status, res.headers, error.message);
+					}
+					return res;
+				},
+				options,
+				signal,
+			);
 			if (!response.body) throw new Error(`${model.provider} response has no body`);
 
 			eventStream.push({ type: "start", partial: output });
@@ -197,13 +227,16 @@ async function retryRequest(
 		} catch (error) {
 			signal.throwIfAborted();
 			if (!(error instanceof GoogleInteractionsResponseError) || attempt >= maxRetries) throw error;
-			const shouldRetry = getShouldRetryFromHeaders(error.headers)
-				?? (error.status === 408 || error.status === 409 || error.status === 429 || error.status >= 500);
+			const shouldRetry =
+				getShouldRetryFromHeaders(error.headers) ??
+				(error.status === 408 || error.status === 409 || error.status === 429 || error.status >= 500);
 			if (!shouldRetry) throw error;
 			const serverDelay = getRetryAfterMsFromHeaders(error.headers);
 			const maxDelay = options?.maxRetryDelayMs ?? 60_000;
 			if (serverDelay !== undefined && maxDelay > 0 && serverDelay > maxDelay) {
-				throw new Error(`Server requested ${Math.ceil(serverDelay / 1000)}s retry delay (max: ${Math.ceil(maxDelay / 1000)}s). ${error.message}`);
+				throw new Error(
+					`Server requested ${Math.ceil(serverDelay / 1000)}s retry delay (max: ${Math.ceil(maxDelay / 1000)}s). ${error.message}`,
+				);
 			}
 			const wait = serverDelay ?? Math.min(500 * 2 ** attempt, 8_000) * (1 - Math.random() * 0.25);
 			await delay(Math.max(0, wait), undefined, { signal });
@@ -211,7 +244,11 @@ async function retryRequest(
 	}
 }
 
-function buildRequest(model: Model<"google-interactions">, context: Context, options: GoogleInteractionsOptions | undefined): InteractionRequest {
+function buildRequest(
+	model: Model<"google-interactions">,
+	context: Context,
+	options: GoogleInteractionsOptions | undefined,
+): InteractionRequest {
 	const systemInstruction = normalizeSystemPrompts(context.systemPrompt).join("\n\n");
 	const tools = context.tools ?? [];
 	const generationConfig: GenerationConfig = {};
@@ -226,7 +263,14 @@ function buildRequest(model: Model<"google-interactions">, context: Context, opt
 		store: false,
 		stream: true,
 		...(systemInstruction && { system_instruction: systemInstruction }),
-		...(tools.length > 0 && { tools: tools.map(tool => ({ type: "function" as const, name: tool.name, description: tool.description, parameters: toolWireSchema(tool) })) }),
+		...(tools.length > 0 && {
+			tools: tools.map(tool => ({
+				type: "function" as const,
+				name: tool.name,
+				description: tool.description,
+				parameters: toolWireSchema(tool),
+			})),
+		}),
 		...(Object.keys(generationConfig).length > 0 && { generation_config: generationConfig }),
 		input: convertMessages(model, context),
 	};
@@ -235,14 +279,28 @@ function buildRequest(model: Model<"google-interactions">, context: Context, opt
 const SKIP_THOUGHT_SIGNATURE = "skip_thought_signature_validator";
 
 function convertMessages(model: Model<"google-interactions">, context: Context): Step[] {
-	const messages = transformMessages(context.messages, model);
+	// Interactions thoughts are model-bound steps, not visible model output. Drop
+	// foreign thoughts before the shared transformer can turn them into plain text.
+	const replay = context.messages.map(message => {
+		if (
+			message.role !== "assistant" ||
+			(message.provider === model.provider && message.api === model.api && message.model === model.id)
+		)
+			return message;
+		return {
+			...message,
+			content: message.content.filter(block => block.type !== "thinking" && block.type !== "redactedThinking"),
+		};
+	});
+	const messages = transformMessages(replay, model);
 	const steps: Step[] = [];
 	const supportsImages = model.input.includes("image");
 	for (const message of messages) {
 		if (message.role === "user" || message.role === "developer") {
-			const content = typeof message.content === "string"
-				? [{ type: "text" as const, text: message.content.toWellFormed() }]
-				: message.content.map(block => convertContent(block, supportsImages));
+			const content =
+				typeof message.content === "string"
+					? [{ type: "text" as const, text: message.content.toWellFormed() }]
+					: message.content.map(block => convertContent(block, supportsImages));
 			if (content.length > 0) steps.push({ type: "user_input", content });
 		} else if (message.role === "assistant") {
 			let signed = false;
@@ -271,7 +329,10 @@ function convertMessages(model: Model<"google-interactions">, context: Context):
 		} else if (message.role === "toolResult") {
 			const converted = message.content.map(block => convertContent(block, supportsImages));
 			const images = converted.filter(block => block.type === "image");
-			const text = converted.filter(block => block.type === "text").map(block => block.text).join("\n");
+			const text = converted
+				.filter(block => block.type === "text")
+				.map(block => block.text)
+				.join("\n");
 			steps.push({
 				type: "function_result",
 				call_id: message.toolCallId,
@@ -299,7 +360,11 @@ class StepConverter {
 	readonly #blocks = new Map<number, number>();
 	readonly #toolArguments = new Map<number, string>();
 
-	constructor(model: Model<"google-interactions">, output: AssistantMessage, emit: (event: AssistantMessageEvent) => void) {
+	constructor(
+		model: Model<"google-interactions">,
+		output: AssistantMessage,
+		emit: (event: AssistantMessageEvent) => void,
+	) {
 		this.#model = model;
 		this.#output = output;
 		this.#emit = emit;
@@ -307,9 +372,15 @@ class StepConverter {
 
 	handle(event: GoogleInteractionsSseEvent): void {
 		switch (event.event_type) {
-			case "step.start": this.#start(event.index, event.step); break;
-			case "step.delta": this.#delta(event.index, event.delta); break;
-			case "step.stop": this.#stop(event.index); break;
+			case "step.start":
+				this.#start(event.index, event.step);
+				break;
+			case "step.delta":
+				this.#delta(event.index, event.delta);
+				break;
+			case "step.stop":
+				this.#stop(event.index);
+				break;
 			case "interaction.completed": {
 				const { status, usage, id } = event.interaction;
 				this.#output.responseId ||= id;
@@ -317,7 +388,8 @@ class StepConverter {
 				this.status = status;
 				break;
 			}
-			case "error": throw new Error(event.error?.message ?? "Google stream error");
+			case "error":
+				throw new Error(event.error?.message ?? "Google stream error");
 		}
 	}
 
@@ -377,7 +449,8 @@ class StepConverter {
 			this.#toolArguments.delete(index);
 			try {
 				const args: unknown = JSON.parse(text || "{}");
-				if (args === null || typeof args !== "object" || Array.isArray(args)) throw new Error("Invalid tool arguments");
+				if (args === null || typeof args !== "object" || Array.isArray(args))
+					throw new Error("Invalid tool arguments");
 				block.arguments = args as Record<string, unknown>;
 			} catch {
 				block.arguments = parseStreamingJson(text);
@@ -407,9 +480,13 @@ class StepConverter {
 
 function mapStatus(status: string): Extract<StopReason, "stop" | "toolUse" | "length" | "error"> {
 	switch (status) {
-		case "completed": return "stop";
-		case "requires_action": return "toolUse";
-		case "incomplete": return "length";
-		default: return "error";
+		case "completed":
+			return "stop";
+		case "requires_action":
+			return "toolUse";
+		case "incomplete":
+			return "length";
+		default:
+			return "error";
 	}
 }

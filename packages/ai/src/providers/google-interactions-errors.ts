@@ -114,7 +114,7 @@ function parseErrorBody(body: string): ErrorBody {
 		? trimmed
 		: trimmed
 				.split("\n")
-				.find((line) => line.startsWith("data:"))
+				.find(line => line.startsWith("data:"))
 				?.slice(5)
 				.trim();
 	let parsed: unknown;
@@ -128,11 +128,11 @@ function parseErrorBody(body: string): ErrorBody {
 	const error = (first as { error?: { message?: unknown; details?: unknown } } | null)?.error;
 	if (typeof error?.message !== "string") return { message: trimmed };
 	const details = Array.isArray(error.details) ? (error.details as Record<string, unknown>[]) : [];
-	const reason = details.find((d) => String(d["@type"]).endsWith("google.rpc.ErrorInfo"))?.reason;
-	const violations = details.find((d) => String(d["@type"]).endsWith("google.rpc.QuotaFailure"))?.violations;
+	const reason = details.find(d => String(d["@type"]).endsWith("google.rpc.ErrorInfo"))?.reason;
+	const violations = details.find(d => String(d["@type"]).endsWith("google.rpc.QuotaFailure"))?.violations;
 	const perDay = Array.isArray(violations)
 		? (violations as { quotaId?: unknown; quotaValue?: unknown }[]).find(
-				(v) => typeof v.quotaId === "string" && v.quotaId.includes("PerDay"),
+				v => typeof v.quotaId === "string" && v.quotaId.includes("PerDay"),
 			)
 		: undefined;
 	// `quotaValue` is an int64, which JSON carries as a string.
