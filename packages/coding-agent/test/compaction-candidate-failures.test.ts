@@ -190,6 +190,15 @@ describe("describeCompactionCandidateFailures", () => {
 		expect(text).not.toContain("too many tokens");
 	});
 
+	it("redacts nested credential containers before free-form echo rewriting", () => {
+		const error = describeCompactionCandidateFailures(
+			[{ model: "p/a", message: '{"credentials":{"value":"opaque-sensitive-value"},"error":"denied"}' }],
+			new Error("final"),
+		);
+		expect(error.message).not.toContain("opaque-sensitive-value");
+		expect(error.message).toContain("denied");
+	});
+
 	it("scans a huge hostile provider body in bounded time", () => {
 		const hostile = "ab-".repeat(500_000);
 		const started = performance.now();

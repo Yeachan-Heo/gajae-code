@@ -122,7 +122,7 @@ describe("AgentSession oversized auto-maintenance guard", () => {
 		});
 	});
 
-	it("arms the skip when an earlier candidate overflowed and a later fallback failed differently", async () => {
+	it("does not latch the skip when one candidate overflowed but another failed differently", async () => {
 		const fallback = getBundledModel("openai-codex", "gpt-5.4-mini");
 		if (!fallback) throw new Error("Expected bundled fallback model to exist");
 		authStorage.setRuntimeApiKey(fallback.provider, "test-key");
@@ -137,9 +137,24 @@ describe("AgentSession oversized auto-maintenance guard", () => {
 		const callsAfterFirstRun = compactSpy.mock.calls.length;
 		await session.runIdleCompaction();
 
-		// Both candidates were tried once; the unchanged retry is skipped because the first
-		// candidate's raw failure was an overflow, even though the last one was not.
+		// The 502 fallback could recover, so the unchanged request is tried again on both candidates.
 		expect(callsAfterFirstRun).toBe(2);
+		expect(compactSpy).toHaveBeenCalledTimes(4);
+	});
+
+	it("latches the skip when every candidate overflowed", async () => {
+		const fallback = getBundledModel("openai-codex", "gpt-5.4-mini");
+		if (!fallback) throw new Error("Expected bundled fallback model to exist");
+		authStorage.setRuntimeApiKey(fallback.provider, "test-key");
+		session.settings.setModelRole("default", `${fallback.provider}/${fallback.id}`);
+		appendConversation("all-overflow");
+		const compactSpy = vi
+			.spyOn(compactionModule, "compact")
+			.mockRejectedValue(new Error("prompt is too long: 213462 tokens > 200000 maximum"));
+
+		await session.runIdleCompaction();
+		await session.runIdleCompaction();
+
 		expect(compactSpy).toHaveBeenCalledTimes(2);
 	});
 

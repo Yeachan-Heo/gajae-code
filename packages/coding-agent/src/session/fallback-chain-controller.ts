@@ -341,21 +341,20 @@ export function sanitizeCompactionCandidateFailureMessage(message: string): stri
 	// (`C:\temp\alice`) would otherwise split it before the path scrubber sees it. They are scrubbed
 	// again after decoding for forms only the escapes hid (`https:\/\/…`).
 	const decoded = decodeJsonEscapes(scrubUrlsAndPaths(message.slice(0, COMPACTION_FAILURE_SCAN_MAX_LENGTH)));
-	const reason = redactCrashSecrets(
-		scrubUrlsAndPaths(decoded).replace(
-			ECHOED_CREDENTIAL_PATTERN,
-			(match, label: string, separator: string, value: string) =>
-				// Fail closed: the word after key, secret, password or credential wording is redacted even
-				// when short ("Invalid API key foo"), unless it is a sentence function word ("credentials
-				// for", "key or"). Bare "token(s)" keeps the shape test so "523041 tokens > 500000" survives.
-				/[:=]/.test(separator) ||
-				/\d/.test(value) ||
-				value.length >= 12 ||
-				(!/^tokens?$/i.test(label) && !CREDENTIAL_PROSE_WORDS.has(value.toLowerCase()))
-					? `${label}${separator}[redacted]`
-					: match,
-		),
-	)
+	// Structured credential containers first: the echo rewrite below would otherwise consume their
+	// delimiters and hide them from the shared redactor.
+	const reason = redactCrashSecrets(scrubUrlsAndPaths(decoded))
+		.replace(ECHOED_CREDENTIAL_PATTERN, (match, label: string, separator: string, value: string) =>
+			// Fail closed: the word after key, secret, password or credential wording is redacted even
+			// when short ("Invalid API key foo"), unless it is a sentence function word ("credentials
+			// for", "key or"). Bare "token(s)" keeps the shape test so "523041 tokens > 500000" survives.
+			/[:=]/.test(separator) ||
+			/\d/.test(value) ||
+			value.length >= 12 ||
+			(!/^tokens?$/i.test(label) && !CREDENTIAL_PROSE_WORDS.has(value.toLowerCase()))
+				? `${label}${separator}[redacted]`
+				: match,
+		)
 		// Fail closed on free-form echoes: a run with a 20+ alphanumeric stretch that mixes letters and
 		// digits is a credential, whatever label precedes it.
 		.replace(TOKEN_RUN_PATTERN, token =>

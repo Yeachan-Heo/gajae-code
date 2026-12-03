@@ -29955,16 +29955,16 @@ export class AgentSession {
 			const errorMessage = error instanceof Error ? error.message : "compaction failed";
 			// The candidate aggregate is display text built from scrubbed provider reasons; only the
 			// last candidate's raw failure may arm the unchanged-request skip.
-			// Classify every candidate's raw failure, as a single-candidate run classifies its one error:
-			// an earlier overflow must not be hidden by a later auth failure, and the sanitized display
-			// aggregate is never classified.
+			// The skip latches only when every candidate overflowed: if any candidate failed for another
+			// reason (auth, transport), restoring it could let the unchanged request succeed. The sanitized
+			// display aggregate is never classified.
 			const overflowEvidence =
 				error instanceof CompactionCandidatesFailedError
 					? error.failures.map(failure => compactionFailureClassificationText(failure.message))
 					: [errorMessage];
 			if (
 				maintenanceAttemptSignature &&
-				overflowEvidence.some(message => this.#isOversizedMaintenanceError(message))
+				overflowEvidence.every(message => this.#isOversizedMaintenanceError(message))
 			) {
 				this.#lastOversizedAutoMaintenanceAttemptSignature = maintenanceAttemptSignature;
 			}
