@@ -10,6 +10,7 @@ import { type AssistantMessage, type ImageContent, isContextOverflow } from "@ga
 import { isKnownSinkPeerClosedError, logger, sanitizeText } from "@gajae-code/utils";
 import { loadSlashCommands } from "../extensibility/slash-commands";
 import type { AgentSession } from "../session/agent-session";
+import { isSessionDisposalIncompleteError } from "../session/agent-session";
 import { ManagedAppendIdentityMismatchError } from "../session/internal/managed-session-storage";
 import { isSilentAbort } from "../session/messages";
 import { operatorErrorMessage } from "../session/operator-error-message";
@@ -399,7 +400,31 @@ export async function runPrintMode(session: AgentSession, options: PrintModeOpti
 		try {
 			await session.dispose();
 		} catch (error) {
-			failures.push(error);
+			if (isSessionDisposalIncompleteError(error)) {
+				// If the print was successful (exit code not set or already set to 0),
+				// incomplete disposal should not fail the run. Warn about it, but join
+				// the async cleanup to give persistence a chance to settle.
+				if (process.exitCode === 0 || process.exitCode === undefined) {
+					await writeStderrAndQuiesce(
+						`Warning: Session disposal incomplete while flushing state. Waiting for final persistence to complete.\n`,
+					);
+					try {
+						await session.awaitDisposeCompletion();
+					} catch (completionError) {
+						// If the completion join itself fails, that's a cleanup error but
+						// the successful print has already been delivered to the user.
+						if (!isSessionDisposalIncompleteError(completionError)) {
+							failures.push(completionError);
+						}
+					}
+				} else {
+					// If the print itself failed, the disposal timeout is a secondary
+					// issue but should not mask the actual failure.
+					failures.push(error);
+				}
+			} else {
+				failures.push(error);
+			}
 		}
 
 		// Disposal may have written JSON or delivered a late stdout error.

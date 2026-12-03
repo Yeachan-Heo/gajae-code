@@ -688,6 +688,37 @@ describe("Print mode", () => {
 			process.stdout.removeListener("error", externalListener);
 		}
 	});
+
+	it("warns on stderr but exits successfully when dispose times out during a successful print", async () => {
+		const stderrOutput: string[] = [];
+		installImmediateStderrMock(stderrOutput);
+		installImmediateStdoutMock();
+		const awaitDisposeCompletion = vi.fn(async () => {});
+		const tracking = createPrintModeTrackingSession({
+			messages: [makeAssistantMessage({ content: [{ type: "text", text: "successful output" }] })],
+		});
+		// Mock awaitDisposeCompletion on the session
+		(tracking.session as any).awaitDisposeCompletion = awaitDisposeCompletion;
+		// Import to get access to the actual error class
+		const { SessionDisposalIncompleteError } = await import("../src/session/agent-session");
+		// Mock dispose to throw incomplete error
+		vi.spyOn(tracking.session, "dispose").mockRejectedValue(
+			new SessionDisposalIncompleteError("coordinator persistence"),
+		);
+
+		// Run print mode and verify it doesn't throw despite incomplete disposal
+		await runPrintMode(tracking.session, { mode: "text" });
+
+		// Verify exit code is 0 (success) for a successful print
+		expect(process.exitCode).toBe(0);
+
+		// Verify that awaitDisposeCompletion was called to allow async disposal to settle
+		expect(awaitDisposeCompletion).toHaveBeenCalledTimes(1);
+
+		// Verify that a warning about incomplete disposal was printed
+		const stderrText = stderrOutput.join("");
+		expect(stderrText).toContain("incomplete");
+	});
 });
 
 describe("Print mode slash-command expansion", () => {
