@@ -2,7 +2,7 @@
  * Shared utilities for compaction and branch summarization.
  */
 
-import type { Message } from "@gajae-code/ai";
+import type { AssistantMessage, Message, ThinkingContent } from "@gajae-code/ai";
 import { prompt } from "@gajae-code/utils";
 import type { AgentMessage } from "../types";
 import fileOperationsTemplate from "./prompts/file-operations.md" with { type: "text" };
@@ -119,6 +119,36 @@ function truncateForSummary(text: string, maxChars: number): string {
 }
 
 /**
+ * APIs that speak the OpenAI Responses protocol. Their reasoning items carry a
+ * `summary` array that the protocol defines as provider-displayable text, kept
+ * apart from raw reasoning (`content` / `encrypted_content`); the adapters
+ * record that split as `provenance` plus `summaryText` / `rawText`.
+ */
+const RESPONSES_PROTOCOL_APIS: ReadonlySet<AssistantMessage["api"]> = new Set([
+	"openai-responses",
+	"openai-codex-responses",
+	"azure-openai-responses",
+]);
+
+/**
+ * The provider-published reasoning summary of a thinking block, or undefined.
+ *
+ * Only a Responses-protocol summary qualifies: a block from a Responses API that
+ * is explicitly marked `provenance: "summary" | "mixed"`, and then only its
+ * `summaryText`. Raw (`rawText`), unmarked, and redacted reasoning never
+ * qualify. Anthropic thinking does not qualify either, even when it carries
+ * `provenance: "summary"` from `display: "summarized"`: that text is Claude's
+ * own reasoning, and pasting it back as text is the request shape refused as
+ * "Refusal (reasoning_extraction)" (issue #8204).
+ */
+function providerReasoningSummary(block: ThinkingContent, api: AssistantMessage["api"]): string | undefined {
+	if (!RESPONSES_PROTOCOL_APIS.has(api)) return undefined;
+	if (block.provenance !== "summary" && block.provenance !== "mixed") return undefined;
+	const summary = block.summaryText;
+	return summary?.trim() ? summary : undefined;
+}
+
+/**
  * Serialize LLM messages to text for summarization.
  * This prevents the model from treating it as a conversation to continue.
  * Call convertToLlm() first to handle custom message types.
@@ -137,17 +167,25 @@ export function serializeConversation(messages: Message[]): string {
 							.join("");
 			if (content) parts.push(`[User]: ${content}`);
 		} else if (msg.role === "assistant") {
+			const reasoningSummaryParts: string[] = [];
 			const textParts: string[] = [];
 			const toolCalls: string[] = [];
 
-			// Thinking blocks never enter the summarization transcript. Sending a
+			// Thinking content never enters the summarization transcript. Sending a
 			// model's reasoning back as plain text is the pattern Anthropic's
 			// reasoning_extraction classifier refuses with "Refusal
 			// (reasoning_extraction)" (issue #8204), and the summary does not need
 			// it: assistant text and tool calls carry the work. Redacted (opaque)
-			// payloads stay out too.
+			// payloads stay out too. The one exception is a provider-published
+			// Responses reasoning summary, which can be the only rationale next to
+			// a tool call; see providerReasoningSummary.
 			for (const block of msg.content) {
-				if (block.type === "thinking" || block.type === "redactedThinking") {
+				if (block.type === "thinking") {
+					const summary = providerReasoningSummary(block, msg.api);
+					if (summary) reasoningSummaryParts.push(summary);
+					continue;
+				}
+				if (block.type === "redactedThinking") {
 					continue;
 				}
 				if (block.type === "text") {
@@ -165,6 +203,9 @@ export function serializeConversation(messages: Message[]): string {
 				}
 			}
 
+			if (reasoningSummaryParts.length > 0) {
+				parts.push(`[Assistant reasoning summary]: ${reasoningSummaryParts.join("\n")}`);
+			}
 			if (textParts.length > 0) {
 				parts.push(`[Assistant]: ${textParts.join("\n")}`);
 			}
@@ -183,6 +224,50 @@ export function serializeConversation(messages: Message[]): string {
 	}
 
 	return parts.join("\n\n");
+}
+
+/** The label the serializer put in front of assistant thinking before issue #8204. */
+const LEGACY_THINKING_PART_LABEL = "[Assistant thinking]:";
+
+/** Part labels {@link serializeConversation} writes; each one opens the next part. */
+const SERIALIZER_PART_LABEL = /^\[(?:User|Assistant|Assistant reasoning summary|Assistant tool calls|Tool result)\]:/;
+
+/**
+ * Structure that compaction itself puts in a stored summary: the headings of the
+ * summary templates, the split-turn separator, and the file-operation blocks.
+ */
+const SUMMARY_STRUCTURE_LINE = /^(?:#{1,6}\s|---\s*$|<(?:read-files|modified-files)>)/;
+
+/**
+ * Drop thinking parts that a summary stored before issue #8204 copied from the
+ * old transcript, for an outbound copy of that summary.
+ *
+ * The old serializer sent each assistant thinking block to the summarizer as a
+ * part starting with `[Assistant thinking]:` at the start of a line, and the
+ * returned summary was stored as is. A stored summary is re-sent on every later
+ * turn and as the previous summary of the next compaction, so a copied part
+ * would keep putting reasoning text into requests after the serializer stopped
+ * producing it. Only that exact shape is removed: a line starting with the old
+ * label, through the line before the next serializer part label or the next line
+ * of summary structure (template heading, split-turn separator, file-operation
+ * block). The label anywhere else in a line, such as a summary that discusses
+ * the serializer, stays. The stored summary itself is not rewritten.
+ */
+export function stripLegacyThinkingParts(summary: string): string {
+	if (!summary.includes(LEGACY_THINKING_PART_LABEL)) return summary;
+	const kept: string[] = [];
+	let inThinkingPart = false;
+	for (const line of summary.split("\n")) {
+		if (line.startsWith(LEGACY_THINKING_PART_LABEL)) {
+			inThinkingPart = true;
+			continue;
+		}
+		if (inThinkingPart && (SERIALIZER_PART_LABEL.test(line) || SUMMARY_STRUCTURE_LINE.test(line))) {
+			inThinkingPart = false;
+		}
+		if (!inThinkingPart) kept.push(line);
+	}
+	return kept.join("\n");
 }
 
 // ============================================================================
