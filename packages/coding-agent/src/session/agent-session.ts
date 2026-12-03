@@ -17891,6 +17891,42 @@ export class AgentSession {
 		return false;
 	}
 
+	/**
+	 * Re-insert the ephemeral copies the live conversation retained into a history
+	 * rebuilt from persisted entries. A turn sends those copies at the positions
+	 * where they were appended, and a thinking signature is bound to everything
+	 * that preceded it, so a replay that leaves them out is rejected. Copies that
+	 * sit after the last summarized message belong to the kept tail and stay out.
+	 * Throws when the persisted history does not line up with the live messages:
+	 * the replay could not be proven equal to the turn, so the caller falls back to
+	 * the local summary instead of sending a request the API is bound to reject.
+	 */
+	#withRetainedEphemeralContext(history: AgentMessage[]): AgentMessage[] {
+		const result: AgentMessage[] = [];
+		let pending: AgentMessage[] = [];
+		let matched = 0;
+		for (const live of this.agent.state.messages) {
+			if (matched === history.length) break;
+			if (live.role === "custom" && this.#isEphemeralCustomMessageType(live.customType)) {
+				pending.push(live);
+				continue;
+			}
+			const persisted = history[matched];
+			const sameRole = live.role === persisted.role;
+			const sameStamp = live.role === "compactionSummary" || live.timestamp === persisted.timestamp;
+			if (!sameRole || !sameStamp) {
+				throw new Error("Native compaction history does not line up with the live conversation");
+			}
+			result.push(...pending, persisted);
+			pending = [];
+			matched++;
+		}
+		if (matched !== history.length) {
+			throw new Error("Native compaction history does not line up with the live conversation");
+		}
+		return result;
+	}
+
 	#removeEphemeralCustomMessages(): void {
 		const messages = this.agent.state.messages;
 		const withoutEphemeralMessages = this.#withoutEphemeralCustomMessages(messages);
@@ -29143,6 +29179,26 @@ export class AgentSession {
 	}
 
 	/**
+	 * What Anthropic on-demand compaction needs to send the request a normal turn
+	 * would send: the live system prompt, the live tools with the same intent
+	 * normalization, and the session's own pre-LLM pipeline for the history. A
+	 * thinking signature is bound to the tools list and the earlier messages, so
+	 * none of these may be rebuilt by a separate path.
+	 */
+	#nativeCompactionRequestOptions(): Pick<
+		SummaryOptions,
+		"systemPrompt" | "tools" | "intentTracing" | "requestConvertToLlm"
+	> {
+		return {
+			systemPrompt: this.agent.state.systemPrompt,
+			tools: this.agent.state.tools,
+			intentTracing: this.agent.intentTracing,
+			requestConvertToLlm: (messages, signal) =>
+				this.convertMessagesToLlm(this.#withRetainedEphemeralContext(messages), signal),
+		};
+	}
+
+	/**
 	 * Manual compact, auto compact, handoff, and branch summary keep the
 	 * existing conversion and obfuscate with the session registry prompt turns
 	 * already use.
@@ -29181,8 +29237,7 @@ export class AgentSession {
 				return await compact(preparation, candidate, apiKey, customInstructions, signal, {
 					...options,
 					...this.#maintenanceProviderTransport(),
-					systemPrompt: this.agent.state.systemPrompt,
-					tools: this.agent.state.tools,
+					...this.#nativeCompactionRequestOptions(),
 					metadata: this.agent.metadataForProvider(candidate.provider),
 					convertToLlm: messages => this.#summaryConvertToLlm(messages),
 					telemetry,
@@ -29723,8 +29778,7 @@ export class AgentSession {
 								promptOverride: compactionPrep.hookPrompt,
 								extraContext: compactionPrep.hookContext,
 								remoteInstructions: this.#baseSystemPrompt.join("\n\n"),
-								systemPrompt: this.agent.state.systemPrompt,
-								tools: this.agent.state.tools,
+								...this.#nativeCompactionRequestOptions(),
 								metadata: this.agent.metadataForProvider(candidate.provider),
 								initiatorOverride: "agent",
 								convertToLlm: messages => this.#summaryConvertToLlm(messages),

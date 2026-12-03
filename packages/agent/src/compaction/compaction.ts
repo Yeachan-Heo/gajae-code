@@ -17,6 +17,7 @@ import {
 	type Usage,
 } from "@gajae-code/ai";
 import { assertEndpointConfiguration, type EndpointConfiguration, logger, prompt } from "@gajae-code/utils";
+import { normalizeMessagesForProvider, normalizeTools } from "../agent-loop";
 import { type AgentTelemetry, instrumentedCompleteSimple } from "../telemetry";
 import type { AgentMessage, AgentTool } from "../types";
 import type { AdaptiveCompactionDecisionState, AdaptiveCompactionOptions } from "./adaptive";
@@ -930,6 +931,20 @@ export interface SummaryOptions {
 	systemPrompt?: string[];
 	/** Live agent tool list, sent with Anthropic on-demand compaction. */
 	tools?: AgentTool<any>[];
+	/**
+	 * Whether the live agent injects the intent field into tool schemas
+	 * (`Agent.intentTracing`). Anthropic on-demand compaction normalizes the tools
+	 * with the same function a turn does, because a thinking signature is bound
+	 * to the exact tools list.
+	 */
+	intentTracing?: boolean;
+	/**
+	 * The live session's full pre-LLM pipeline (context transform, image
+	 * blocking, secret obfuscation). Anthropic on-demand compaction converts its
+	 * history with it so the replayed messages equal what a turn sends; the
+	 * plain `convertToLlm` stays the conversion for local summaries.
+	 */
+	requestConvertToLlm?: (messages: AgentMessage[], signal?: AbortSignal) => Message[] | Promise<Message[]>;
 }
 
 /**
@@ -1581,6 +1596,8 @@ export async function compact(
 		remoteCompactionFallbackHealth: options?.remoteCompactionFallbackHealth,
 		systemPrompt: options?.systemPrompt,
 		tools: options?.tools,
+		intentTracing: options?.intentTracing,
+		requestConvertToLlm: options?.requestConvertToLlm,
 	};
 
 	let preserveData = withOpenAiRemoteCompactionPreserveData(previousPreserveData, undefined);
@@ -1771,8 +1788,11 @@ async function tryAnthropicNativeSummary(
 			model,
 			{
 				systemPrompt: options.systemPrompt,
-				messages: (options.convertToLlm ?? convertToLlm)(nativeMessages),
-				tools: options.tools,
+				messages: normalizeMessagesForProvider(
+					await (options.requestConvertToLlm ?? options.convertToLlm ?? convertToLlm)(nativeMessages, signal),
+					model,
+				),
+				tools: normalizeTools(options.tools, options.intentTracing === true),
 			},
 			instructions,
 			{

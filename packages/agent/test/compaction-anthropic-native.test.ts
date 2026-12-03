@@ -5,9 +5,11 @@
  * with the reason recorded; other models keep the local path.
  */
 import { afterEach, describe, expect, it, vi } from "bun:test";
+import { TOOL_IMAGE_UNTRUSTED_NOTICE } from "@gajae-code/agent-core";
 import {
 	type CompactionPreparation,
 	compact,
+	convertToLlm,
 	createFileOps,
 	DEFAULT_COMPACTION_SETTINGS,
 	type RemoteCompactionFallbackHealthEvent,
@@ -229,6 +231,87 @@ describe("Anthropic native compaction request (wire)", () => {
 		expect((body.tools as Array<{ name: string }>).map(tool => tool.name)).toEqual(["read_file"]);
 		expect(result.summary).toContain("Find the retry policy (native summary).");
 		expect(health.events).toEqual([{ kind: "success", model: OPUS.id, provider: OPUS.provider }]);
+	});
+
+	it("normalizes the live tools like a turn: the intent field only when intent tracing is on", async () => {
+		using wire = hookAnthropic(() => compactionResponse("Native summary."));
+
+		await compact(preparation(), OPUS, "sk-ant-api-test", undefined, undefined, {
+			systemPrompt: SYSTEM_PROMPT,
+			tools: TOOLS,
+			intentTracing: true,
+		});
+		await compact(preparation(), OPUS, "sk-ant-api-test", undefined, undefined, {
+			systemPrompt: SYSTEM_PROMPT,
+			tools: TOOLS,
+		});
+
+		expect(wire.calls).toHaveLength(2);
+		const properties = (call: WireCall) =>
+			Object.keys((call.body.tools as Array<{ input_schema: { properties: object } }>)[0].input_schema.properties);
+		expect(properties(wire.calls[0])).toEqual(["_i", "path"]);
+		expect(properties(wire.calls[1])).toEqual(["path"]);
+	});
+
+	it("converts the history with the session pipeline and annotates tool images like a turn", async () => {
+		using wire = hookAnthropic(() => compactionResponse("Native summary."));
+		const imageResult: ToolResultMessage = {
+			...TOOL_RESULT,
+			content: [{ type: "image", data: "aGk=", mimeType: "image/png" }],
+		};
+		const seen: Array<AbortSignal | undefined> = [];
+		const controller = new AbortController();
+
+		await compact(
+			preparation({ messagesToSummarize: [...preparation().messagesToSummarize.slice(0, 2), imageResult] }),
+			OPUS,
+			"sk-ant-api-test",
+			undefined,
+			controller.signal,
+			{
+				systemPrompt: SYSTEM_PROMPT,
+				tools: TOOLS,
+				convertToLlm: () => {
+					throw new Error("the plain conversion must not build the native history");
+				},
+				requestConvertToLlm: async (messages, signal) => {
+					seen.push(signal);
+					return convertToLlm(messages).map(message =>
+						message.role === "user" && typeof message.content === "string"
+							? { ...message, content: `${message.content} [session pipeline]` }
+							: message,
+					);
+				},
+			},
+		);
+
+		expect(seen).toEqual([controller.signal]);
+		const messages = wire.calls[0].body.messages as WireMessage[];
+		expect(JSON.stringify(messages[0].content)).toContain("Find the retry policy. [session pipeline]");
+		// The provider turns the image of this text-only test model into a placeholder after the
+		// untrusted-output notice a turn adds first.
+		const toolResult = (messages[2].content as Array<{ content: string }>)[0];
+		expect(toolResult.content.startsWith(TOOL_IMAGE_UNTRUSTED_NOTICE)).toBe(true);
+	});
+
+	it("falls back to the local summary with a reason when the session pipeline cannot build the history", async () => {
+		using wire = hookAnthropic(() => textResponse("Local summary."));
+		const health = healthSink();
+
+		const result = await compact(preparation(), OPUS, "sk-ant-api-test", undefined, undefined, {
+			systemPrompt: SYSTEM_PROMPT,
+			tools: TOOLS,
+			remoteCompactionFallbackHealth: health.hooks,
+			requestConvertToLlm: async () => {
+				throw new Error("history does not line up");
+			},
+		});
+
+		expect(wire.calls.some(call => "compaction" in call.body)).toBe(false);
+		expect(result.summary).toContain("Local summary.");
+		expect(health.events).toEqual([
+			{ kind: "fallback", error: "history does not line up", model: OPUS.id, provider: OPUS.provider },
+		]);
 	});
 
 	it("puts the previous summary first and flags a split turn in the instructions", async () => {
@@ -707,7 +790,9 @@ describe("Anthropic native compaction routing", () => {
 
 		expect(calls).toHaveLength(1);
 		expect(calls[0].context.systemPrompt).toEqual(SYSTEM_PROMPT);
-		expect(calls[0].context.tools).toBe(TOOLS);
+		// Normalized like a turn's tools: same names, same parameters, no intent field without tracing.
+		expect(calls[0].context.tools?.map(tool => tool.name)).toEqual(["read_file"]);
+		expect(JSON.stringify(calls[0].context.tools?.[0].parameters)).toBe(JSON.stringify(TOOLS[0].parameters));
 		expect(calls[0].options.anthropicCompaction?.instructions).toContain("Additional focus: focus on retries");
 		expect(result.summary).toContain("NATIVE SUMMARY");
 		expect(result.summary).not.toContain("LOCAL SUMMARY");
