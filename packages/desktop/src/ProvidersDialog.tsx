@@ -108,6 +108,8 @@ function useProviderAuthorization(connected: boolean, models: readonly DesktopMo
 	const current = useRef<DesktopAuthState | null>(null);
 	const resumed = useRef(false);
 	const providerReads = useRef(0);
+	/** The latest accounts read; an answer from an earlier one is dropped. */
+	const accountReads = useRef(0);
 	/** What the provider list was last read for: model counts and settled-flow revision. */
 	const readFor = useRef("");
 	const readKey = useRef("");
@@ -225,6 +227,7 @@ function useProviderAuthorization(connected: boolean, models: readonly DesktopMo
 			return;
 		}
 		const scope = generation.current;
+		const read = ++accountReads.current;
 		setAccounts(previous => ({
 			provider: accountsFor,
 			status: "loading",
@@ -233,7 +236,8 @@ function useProviderAuthorization(connected: boolean, models: readonly DesktopMo
 		}));
 		void request<DesktopAuthAccount[]>("auth.accounts.list", { provider: accountsFor }).then(
 			list => {
-				if (generation.current !== scope) return;
+				// Only the latest read lands: an older list must not bring back a row removed since.
+				if (generation.current !== scope || read !== accountReads.current) return;
 				setAccounts(previous =>
 					previous?.provider === accountsFor
 						? { ...previous, status: "ready", accounts: Array.isArray(list) ? list : [], error: undefined }
@@ -241,7 +245,7 @@ function useProviderAuthorization(connected: boolean, models: readonly DesktopMo
 				);
 			},
 			failure => {
-				if (generation.current !== scope) return;
+				if (generation.current !== scope || read !== accountReads.current) return;
 				setAccounts(previous =>
 					previous?.provider === accountsFor
 						? {
@@ -353,6 +357,9 @@ function useProviderAuthorization(connected: boolean, models: readonly DesktopMo
 		const outcome = await exclusive(() =>
 			request<DesktopAccountRemoveResult>("auth.accounts.remove", { provider, accountId: account.id }),
 		);
+		// A list read before this removal answered is out of date; it is dropped, and the re-read
+		// below replaces it.
+		if (outcome && "value" in outcome) accountReads.current += 1;
 		setAccounts(previous => {
 			if (previous?.provider !== provider) return previous;
 			const { removing: _, ...rest } = previous;
