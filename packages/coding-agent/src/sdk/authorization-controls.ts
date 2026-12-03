@@ -11,6 +11,12 @@ import {
 	validateProviderApiKey,
 } from "@gajae-code/ai/core";
 import type { OAuthPrompt, OAuthPromptKind } from "@gajae-code/ai/utils/oauth/types";
+import type { FileLockOptions } from "../config/file-lock";
+import {
+	ModelsConfigLockBusyError,
+	PATIENT_MODELS_CONFIG_LOCK_WAIT as PATIENT_LOCK_WAIT,
+	withModelsConfigWriteLock,
+} from "../config/models-config-lock";
 import type { AgentSession } from "../session/agent-session";
 import type { SessionManager } from "../session/session-manager";
 import {
@@ -58,6 +64,7 @@ export type AuthorizationErrorCode =
 	| "cancelled"
 	| "unsafe_url"
 	| "provider_unavailable"
+	| "busy"
 	| "unknown";
 
 export const AUTHORIZATION_ERROR_TEXT: Readonly<Record<AuthorizationErrorCode, string>> = {
@@ -68,6 +75,7 @@ export const AUTHORIZATION_ERROR_TEXT: Readonly<Record<AuthorizationErrorCode, s
 	cancelled: "Authorization was cancelled",
 	unsafe_url: "Provider supplied an unsafe authorization URL",
 	provider_unavailable: "The provider could not check the key right now",
+	busy: "Provider settings are being saved; sign in again in a moment",
 	unknown: "Authorization failed",
 };
 
@@ -77,6 +85,8 @@ export const AUTHORIZATION_ERROR_TEXT: Readonly<Record<AuthorizationErrorCode, s
  * flow's own check refused, and token-exchange refusals (401/403) are `provider_rejected`.
  */
 function classifyAuthorizationError(error: unknown): AuthorizationErrorCode {
+	// The models.yml lock stayed held through the patient wait: retryable, not a verdict.
+	if (error instanceof AuthorizationBusyError) return "busy";
 	const text = error instanceof Error ? error.message : "";
 	if (/timed? ?out|timeout/i.test(text)) return "timeout";
 	if (/cancel|declined by user/i.test(text)) return "cancelled";
@@ -240,6 +250,20 @@ class AuthorizationBusyError extends Error {
 
 	constructor() {
 		super("Authorization is busy");
+	}
+}
+
+/** The shared credential-write fence (`withModelsConfigWriteLock`), with a held lock reported as `busy`. */
+async function underModelsLock<T>(
+	modelsPath: string | undefined,
+	write: () => Promise<T>,
+	lockOptions?: FileLockOptions,
+): Promise<T> {
+	try {
+		return await withModelsConfigWriteLock(modelsPath, write, lockOptions);
+	} catch (error) {
+		if (error instanceof ModelsConfigLockBusyError) throw new AuthorizationBusyError();
+		throw error;
 	}
 }
 
@@ -655,7 +679,20 @@ export class AuthorizationControls {
 								}
 							: {}),
 					},
-					{ manualCode },
+					// Only the final credential write takes the models.yml lock, never the interactive
+					// steps. It waits patiently (the user already has the tokens) but stops as soon as the
+					// flow is cancelled or retired, and then writes nothing.
+					{
+						manualCode,
+						persist: write =>
+							this.#underModelsLock(
+								async () => {
+									if (!this.#live(flow)) throw new Error("Authorization stopped");
+									await write();
+								},
+								{ ...PATIENT_LOCK_WAIT, signal: flow.abort.signal },
+							),
+					},
 				);
 				flow.state.stored = this.#status(provider).stored;
 				if (!this.#live(flow)) return;
@@ -840,7 +877,11 @@ export class AuthorizationControls {
 			}
 			// Replace, not add: stored keys resolve before sign-ins, so a key beside OAuth rows
 			// would silently move the provider to key billing (`methods.apiKey.replacesSignIn`).
-			await this.#session.modelRegistry.authStorage.set(provider, { type: "api_key", key });
+			// Under the models.yml lock provider setup commits with, so a key write never lands between
+			// its stored-key/origin check and its endpoint commit.
+			await this.#underModelsLock(() =>
+				this.#session.modelRegistry.authStorage.set(provider, { type: "api_key", key }),
+			);
 			this.#assertCurrent();
 			const stored = this.#session.modelRegistry.authStorage.get(resolveOAuthStorageProvider(provider));
 			if (stored?.type !== "api_key" || stored.key !== key) throw new Error("API key was not stored");
@@ -941,10 +982,14 @@ export class AuthorizationControls {
 			selected.push([id, credential]);
 		}
 		return this.#exclusive(async () => {
-			const results = await applyImports(
-				this.#session.modelRegistry.authStorage,
-				this.#session.modelRegistry.getAuthStorageOwner(),
-				selected,
+			const results = await this.#underModelsLock(
+				() =>
+					applyImports(
+						this.#session.modelRegistry.authStorage,
+						this.#session.modelRegistry.getAuthStorageOwner(),
+						selected,
+					),
+				{ ...PATIENT_LOCK_WAIT, ...(this.#signal ? { signal: this.#signal } : {}) },
 			);
 			for (const [id] of selected) this.#imports.delete(id);
 			const changed = new Set(
@@ -954,6 +999,11 @@ export class AuthorizationControls {
 			for (const provider of changed) catalogRefreshed = (await this.#refreshCatalog(provider)) && catalogRefreshed;
 			return { results, catalogRefreshed };
 		});
+	}
+
+	/** Every credential write (key store, sign-in, import) under the lock provider setup commits with. */
+	#underModelsLock<T>(write: () => Promise<T>, lockOptions?: FileLockOptions): Promise<T> {
+		return underModelsLock(this.#session.modelRegistry.getModelsConfigPath(), write, lockOptions);
 	}
 
 	async close(): Promise<void> {

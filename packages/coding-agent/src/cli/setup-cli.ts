@@ -7,7 +7,7 @@
 import * as path from "node:path";
 import { createInterface } from "node:readline/promises";
 import { AuthStorage, SqliteAuthCredentialStore } from "@gajae-code/ai/core";
-import { $which, APP_NAME, getAgentDbPath, getPythonEnvDir } from "@gajae-code/utils";
+import { $which, APP_NAME, getAgentDbPath, getAgentDir, getPythonEnvDir } from "@gajae-code/utils";
 import { $ } from "bun";
 import chalk from "chalk";
 import { installDefaultGjcDefinitions } from "../defaults/gjc-defaults";
@@ -791,6 +791,7 @@ export async function handleCredentialsSetup(
 	await authStorage.reload();
 	try {
 		const preview = await runExternalCredentialAutoImport({
+			modelsPath: undefined,
 			authStorage: {
 				importCredentialIfAbsent: async () => ({
 					inserted: false,
@@ -865,6 +866,7 @@ export async function handleCredentialsSetup(
 
 		const summary = await runExternalCredentialAutoImport({
 			authStorage,
+			modelsPath: path.join(getAgentDir(), "models.yml"),
 			discover: deps.discover,
 			discoveryOptions,
 			trigger: "setup-cli",
