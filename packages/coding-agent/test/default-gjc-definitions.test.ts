@@ -735,6 +735,7 @@ Project executor override body.
 		expect(input.questions[0].multi).toBe(false);
 		expect(input.questions[0].options).toContainEqual({
 			label: "Execute with ultragoal (only when spec is already implementation-ready and really simple)",
+			is_approval_option: true,
 		});
 		expect(phase5).toContain("separate `gjc deep-interview approve-execution --json` action");
 		expect(phase5).toContain("require that action to succeed before invoking `/skill:ultragoal`");
