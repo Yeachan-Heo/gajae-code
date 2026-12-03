@@ -429,6 +429,12 @@ function invoke(
 			if (!surface.authorizationControl)
 				throw new TypedControlError("unavailable", "Authorization controls are unavailable.");
 			return surface.authorizationControl(operation, input);
+		case "provider.preset.add":
+		case "provider.custom.add":
+		case "provider.endpoint.set":
+			if (!surface.providerSetupControl)
+				throw new TypedControlError("unavailable", "Provider setup controls are unavailable.");
+			return surface.providerSetupControl(operation, input);
 		case "host_tools.register":
 			return surface.registerHostTools(input.defs);
 		case "host_uri.register":
