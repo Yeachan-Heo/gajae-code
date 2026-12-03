@@ -1513,7 +1513,7 @@ class RemoteCompactionFallbackHealth implements RemoteCompactionFallbackHealthHo
 	recordRemoteCompactionFallback(event: RemoteCompactionFallbackHealthEvent): void {
 		if (event.kind === "success") {
 			if (this.#status === "fallback") {
-				logger.info("OpenAI remote compaction recovered", {
+				logger.info("Remote compaction recovered", {
 					model: event.model,
 					provider: event.provider,
 					suppressedCount: this.#suppressedCount,
@@ -1531,7 +1531,7 @@ class RemoteCompactionFallbackHealth implements RemoteCompactionFallbackHealthHo
 
 		this.#status = "fallback";
 		this.#suppressedCount = 0;
-		logger.warn("OpenAI remote compaction failed, falling back to local summarization", {
+		logger.warn("Remote compaction failed, falling back to local summarization", {
 			error: event.error,
 			model: event.model,
 			provider: event.provider,
@@ -29181,6 +29181,8 @@ export class AgentSession {
 				return await compact(preparation, candidate, apiKey, customInstructions, signal, {
 					...options,
 					...this.#maintenanceProviderTransport(),
+					systemPrompt: this.agent.state.systemPrompt,
+					tools: this.agent.state.tools,
 					metadata: this.agent.metadataForProvider(candidate.provider),
 					convertToLlm: messages => this.#summaryConvertToLlm(messages),
 					telemetry,
@@ -29721,6 +29723,8 @@ export class AgentSession {
 								promptOverride: compactionPrep.hookPrompt,
 								extraContext: compactionPrep.hookContext,
 								remoteInstructions: this.#baseSystemPrompt.join("\n\n"),
+								systemPrompt: this.agent.state.systemPrompt,
+								tools: this.agent.state.tools,
 								metadata: this.agent.metadataForProvider(candidate.provider),
 								initiatorOverride: "agent",
 								convertToLlm: messages => this.#summaryConvertToLlm(messages),

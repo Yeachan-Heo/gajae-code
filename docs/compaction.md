@@ -217,6 +217,7 @@ Remote summarization modes:
   - `{ systemPrompt, prompt }`
 - Expects JSON containing at least `{ summary }`.
 - For OpenAI/OpenAI code provider models, compaction first tries the provider-native `/responses/compact` endpoint when remote compaction is enabled. It preserves provider replacement history in `preserveData.openaiRemoteCompaction` and falls back to local summarization if that native request fails.
+- For first-party Anthropic models that support on-demand compaction (`supportsAnthropicOnDemandCompaction`), when remote compaction is enabled, no `remoteEndpoint` is set, and the caller passes the live `systemPrompt` (and `tools`), compaction sends one request with `compaction: {type: "summarize", instructions}` and the `compact-2026-09-04` beta header (`packages/agent/src/compaction/anthropic.ts`). The request carries the previous summary message, the summarized messages, and the turn prefix converted like a normal turn, so signed thinking blocks go out unchanged and the server-side summarizer reads them. `instructions` is `compaction-native-instructions.md` around `SUMMARIZATION_SYSTEM_PROMPT` and the summary prompt (at most 16,384 characters). The returned `compaction` block text becomes the whole summary (history and split-turn prefix in one); the signed block is not replayed. A refusal, an empty `end_turn`, `max_tokens`, `tool_use`, or an HTTP error falls back to the local summary above, with the reason sent to the remote-compaction health hook.
 
 ### Handoff generation
 

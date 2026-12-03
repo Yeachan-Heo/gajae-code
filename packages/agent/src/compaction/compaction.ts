@@ -20,8 +20,15 @@ import { assertEndpointConfiguration, type EndpointConfiguration, logger, prompt
 import { type AgentTelemetry, instrumentedCompleteSimple } from "../telemetry";
 import type { AgentMessage, AgentTool } from "../types";
 import type { AdaptiveCompactionDecisionState, AdaptiveCompactionOptions } from "./adaptive";
+import { requestAnthropicNativeCompaction, shouldUseAnthropicNativeCompaction } from "./anthropic";
 import type { CompactionEntry, SessionEntry } from "./entries";
-import { type ConvertToLlm, convertToLlm, createBranchSummaryMessage, createCustomMessage } from "./messages";
+import {
+	type ConvertToLlm,
+	convertToLlm,
+	createBranchSummaryMessage,
+	createCompactionSummaryMessage,
+	createCustomMessage,
+} from "./messages";
 import {
 	buildOpenAiNativeHistory,
 	getPreservedOpenAiRemoteCompactionData,
@@ -31,6 +38,7 @@ import {
 	withOpenAiRemoteCompactionPreserveData,
 } from "./openai";
 import autoHandoffThresholdFocusPrompt from "./prompts/auto-handoff-threshold-focus.md" with { type: "text" };
+import compactionNativeInstructionsPrompt from "./prompts/compaction-native-instructions.md" with { type: "text" };
 import compactionSummaryPrompt from "./prompts/compaction-summary.md" with { type: "text" };
 import compactionTurnPrefixPrompt from "./prompts/compaction-turn-prefix.md" with { type: "text" };
 import compactionUpdateSummaryPrompt from "./prompts/compaction-update-summary.md" with { type: "text" };
@@ -902,6 +910,14 @@ export interface SummaryOptions {
 	preferWebsockets?: boolean;
 	/** Session-owned health sink for remote-compaction fallback transition logging. */
 	remoteCompactionFallbackHealth?: RemoteCompactionFallbackHealthHooks;
+	/**
+	 * Live agent system prompt. Anthropic on-demand compaction sends the
+	 * conversation natively and needs the same system prompt the turns used;
+	 * without it, compaction uses local summarization.
+	 */
+	systemPrompt?: string[];
+	/** Live agent tool list, sent with Anthropic on-demand compaction. */
+	tools?: AgentTool<any>[];
 }
 
 /**
@@ -1555,6 +1571,8 @@ export async function compact(
 		providerSessionState: options?.providerSessionState,
 		preferWebsockets: options?.preferWebsockets,
 		remoteCompactionFallbackHealth: options?.remoteCompactionFallbackHealth,
+		systemPrompt: options?.systemPrompt,
+		tools: options?.tools,
 	};
 
 	let preserveData = withOpenAiRemoteCompactionPreserveData(previousPreserveData, undefined);
@@ -1610,6 +1628,11 @@ export async function compact(
 		}
 	}
 
+	const nativeSummary =
+		settings.remoteEnabled !== false && !summaryOptions.remoteEndpoint
+			? await tryAnthropicNativeSummary(preparation, model, apiKey, customInstructions, signal, summaryOptions)
+			: undefined;
+
 	// Generate summaries (can be parallel if both needed) and merge into one
 	let summary: string;
 
@@ -1627,7 +1650,9 @@ export async function compact(
 			summaryOptions.preferWebsockets !== false,
 	);
 
-	if (isSplitTurn && turnPrefixMessages.length > 0) {
+	if (nativeSummary !== undefined) {
+		summary = nativeSummary;
+	} else if (isSplitTurn && turnPrefixMessages.length > 0) {
 		const runHistorySummary = () =>
 			messagesToSummarize.length > 0
 				? generateSummary(
@@ -1692,6 +1717,97 @@ export async function compact(
 		details: { readFiles, modifiedFiles } as CompactionDetails,
 		preserveData,
 	};
+}
+
+/**
+ * Summarize history and turn prefix with Anthropic on-demand compaction when the
+ * model supports it and the caller supplied the live system prompt. Returns
+ * undefined (after recording why) when no usable summary came back, so the
+ * caller runs local summarization instead.
+ */
+async function tryAnthropicNativeSummary(
+	preparation: CompactionPreparation,
+	model: Model,
+	apiKey: string,
+	customInstructions: string | undefined,
+	signal: AbortSignal | undefined,
+	options: SummaryOptions,
+): Promise<string | undefined> {
+	const { messagesToSummarize, turnPrefixMessages, isSplitTurn, previousSummary, tokensBefore, settings } =
+		preparation;
+	if (!options.systemPrompt || !shouldUseAnthropicNativeCompaction(model)) return undefined;
+	if (messagesToSummarize.length === 0 && turnPrefixMessages.length === 0) return undefined;
+
+	// The conversation as the model saw it: the previous summary message, then the
+	// summarized turns, converted exactly like a normal request.
+	const nativeMessages: AgentMessage[] = [];
+	if (previousSummary) {
+		nativeMessages.push(createCompactionSummaryMessage(previousSummary, tokensBefore, new Date(0).toISOString()));
+	}
+	nativeMessages.push(...messagesToSummarize, ...turnPrefixMessages);
+
+	let basePrompt = options.promptOverride ?? SUMMARIZATION_PROMPT;
+	if (customInstructions) {
+		basePrompt = `${basePrompt}\n\nAdditional focus: ${customInstructions}`;
+	}
+	const instructions = prompt.render(compactionNativeInstructionsPrompt, {
+		system: SUMMARIZATION_SYSTEM_PROMPT,
+		splitTurn: isSplitTurn && turnPrefixMessages.length > 0,
+		additionalContext: formatAdditionalContext(options.extraContext),
+		instructions: basePrompt,
+	});
+
+	try {
+		const summary = await requestAnthropicNativeCompaction(
+			model,
+			{
+				systemPrompt: options.systemPrompt,
+				messages: (options.convertToLlm ?? convertToLlm)(nativeMessages),
+				tools: options.tools,
+			},
+			instructions,
+			{
+				maxTokens: Math.floor(0.8 * settings.reserveTokens),
+				signal,
+				apiKey,
+				reasoning: maintenanceReasoning(model),
+				initiatorOverride: options.initiatorOverride,
+				maintenanceCall: options.maintenanceCall,
+				metadata: options.metadata,
+				sessionId: options.sessionId,
+				providerSessionId: options.providerSessionId,
+				providerSessionState: options.providerSessionState,
+				preferWebsockets: options.preferWebsockets,
+				endpointConfiguration: options.endpointConfiguration,
+				authCredentialType: options.authCredentialType,
+			},
+			options.telemetry,
+		);
+		options.remoteCompactionFallbackHealth?.recordRemoteCompactionFallback({
+			kind: "success",
+			model: model.id,
+			provider: model.provider,
+		});
+		return summary;
+	} catch (err) {
+		if (signal?.aborted || isAbortError(err)) throw err;
+		const error = err instanceof Error ? err.message : String(err);
+		if (options.remoteCompactionFallbackHealth) {
+			options.remoteCompactionFallbackHealth.recordRemoteCompactionFallback({
+				kind: "fallback",
+				error,
+				model: model.id,
+				provider: model.provider,
+			});
+		} else {
+			logger.warn("Anthropic native compaction failed, falling back to local summarization", {
+				error,
+				model: model.id,
+				provider: model.provider,
+			});
+		}
+		return undefined;
+	}
 }
 
 /**

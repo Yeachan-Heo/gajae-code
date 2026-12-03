@@ -212,6 +212,8 @@ const claudeCodeBetaDefaults = ["claude-code-20250219", "oauth-2025-04-20", ...f
 const fineGrainedToolStreamingBeta = "fine-grained-tool-streaming-2025-05-14";
 const interleavedThinkingBeta = "interleaved-thinking-2025-05-14";
 const fastModeBeta = "fast-mode-2026-02-01";
+/** Beta header for on-demand compaction; sent only on the request that asks for a summary. */
+export const ANTHROPIC_COMPACTION_BETA = "compact-2026-09-04";
 
 function getHeaderCaseInsensitive(headers: Record<string, string> | undefined, headerName: string): string | undefined {
 	if (!headers) return undefined;
@@ -910,6 +912,7 @@ function hasStrictAnthropicTools(params: MessageCreateParamsStreaming): boolean 
  * include it. This alias narrows the cast to one place.
  */
 type ParamsWithSpeed = MessageCreateParamsStreaming & { speed?: "fast" };
+type ParamsWithCompaction = MessageCreateParamsStreaming & { compaction?: AnthropicCompactionRequest };
 
 function dropAnthropicFastMode(params: MessageCreateParamsStreaming): void {
 	delete (params as ParamsWithSpeed).speed;
@@ -1209,6 +1212,19 @@ function convertContentBlocks(
 	return blocks;
 }
 
+/**
+ * On-demand compaction request. The API summarizes the whole request (thinking
+ * included) and returns one `compaction` block with `stop_reason: "compaction"`
+ * instead of a reply. `instructions` replaces the server's summarization prompt
+ * (non-blank, at most {@link ANTHROPIC_COMPACTION_INSTRUCTIONS_MAX_CHARS} characters).
+ */
+export interface AnthropicCompactionRequest {
+	type: "summarize";
+	instructions?: string;
+}
+
+export const ANTHROPIC_COMPACTION_INSTRUCTIONS_MAX_CHARS = 16_384;
+
 export type AnthropicEffort = "low" | "medium" | "high" | "xhigh" | "max";
 export type AnthropicThinkingDisplay = "summarized" | "omitted";
 
@@ -1248,6 +1264,13 @@ export interface AnthropicOptions extends StreamOptions {
 	interleavedThinking?: boolean;
 	toolChoice?: "auto" | "any" | "none" | { type: "tool"; name: string };
 	betas?: string[] | string;
+	/**
+	 * Ask for on-demand compaction instead of a reply. Adds the compaction beta
+	 * header and drops request fields the API rejects on a compaction request.
+	 * The returned summary arrives as a single text block; `stop_reason`
+	 * `"compaction"` maps to `"stop"`.
+	 */
+	compaction?: AnthropicCompactionRequest;
 	/**
 	 * Realization of `serviceTier: "priority"` on Anthropic models. When
 	 * `"priority"`, sets `speed: "fast"` on the request and appends the
@@ -2393,6 +2416,9 @@ export const streamAnthropic: StreamFunction<"anthropic-messages"> = (
 				if (wantsAnthropicPriority && !extraBetas.includes(fastModeBeta)) {
 					extraBetas.push(fastModeBeta);
 				}
+				if (options?.compaction && !extraBetas.includes(ANTHROPIC_COMPACTION_BETA)) {
+					extraBetas.push(ANTHROPIC_COMPACTION_BETA);
+				}
 
 				const dispatchObserver = options?.onProviderDispatch;
 				const created = createClient(model, {
@@ -2837,6 +2863,20 @@ export const streamAnthropic: StreamFunction<"anthropic-messages"> = (
 									contentIndex: output.content.length - 1,
 									partial: output,
 								});
+							} else if (options?.compaction && isRecord(event.content_block)) {
+								// On-demand compaction streams its summary as one whole `compaction`
+								// block (no deltas). The signed block is not replayed; its readable
+								// summary becomes the response text.
+								const compactionBlock: Record<string, unknown> = event.content_block;
+								if (compactionBlock.type === "compaction" && typeof compactionBlock.content === "string") {
+									streamedReplayUnsafeContent = true;
+									const block: Block = { type: "text", text: compactionBlock.content, index: event.index };
+									output.content.push(block);
+									trackBlockByAnthropicIndex(event.index, block);
+									const contentIndex = output.content.length - 1;
+									stream.push({ type: "text_start", contentIndex, partial: output });
+									stream.push({ type: "text_delta", contentIndex, delta: block.text, partial: output });
+								}
 							}
 						} else if (event.type === "content_block_delta") {
 							if (event.delta.type === "text_delta") {
@@ -4183,7 +4223,8 @@ function buildParams(
 	if (options?.topK !== undefined) {
 		params.top_k = options.topK;
 	}
-	if (options?.stopSequences?.length) {
+	// A compaction request rejects stop_sequences and a forced tool_choice.
+	if (options?.stopSequences?.length && !options.compaction) {
 		const seqs = options.stopSequences;
 		if (seqs.length > ANTHROPIC_STOP_SEQUENCES_MAX && !warnedStopSequencesTrim) {
 			warnedStopSequencesTrim = true;
@@ -4270,7 +4311,9 @@ function buildParams(
 		(params as ParamsWithSpeed).speed = "fast";
 	}
 
-	if (options?.toolChoice) {
+	if (options?.compaction) {
+		(params as ParamsWithCompaction).compaction = { ...options.compaction };
+	} else if (options?.toolChoice) {
 		const resolution = resolveToolChoice(model, options.toolChoice);
 		if (resolution.degraded && resolution.supportSource !== "runtime") {
 			logger.debug("anthropic: degrading tool_choice for model capability", {
@@ -5052,6 +5095,8 @@ function mapStopReason(reason: Anthropic.Messages.StopReason | string): StopReas
 		case "refusal":
 			return "error";
 		case "pause_turn": // Stop is good enough -> resubmit
+			return "stop";
+		case "compaction": // On-demand compaction produced its summary block
 			return "stop";
 		case "stop_sequence":
 			return "stop"; // We don't supply stop sequences, so this should never happen

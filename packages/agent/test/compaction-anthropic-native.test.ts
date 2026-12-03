@@ -1,0 +1,456 @@
+/**
+ * Anthropic on-demand compaction: supported first-party Anthropic models summarize
+ * the native conversation server-side (signed thinking, live system prompt and
+ * tools, `compaction` parameter); every failure falls back to local summarization
+ * with the reason recorded; other models keep the local path.
+ */
+import { afterEach, describe, expect, it, vi } from "bun:test";
+import {
+	type CompactionPreparation,
+	compact,
+	createFileOps,
+	DEFAULT_COMPACTION_SETTINGS,
+	type RemoteCompactionFallbackHealthEvent,
+} from "@gajae-code/agent-core/compaction";
+import type { AgentMessage, AgentTool } from "@gajae-code/agent-core/types";
+import * as ai from "@gajae-code/ai";
+import {
+	type AssistantMessage,
+	type Context,
+	Effort,
+	type Model,
+	type SimpleStreamOptions,
+	type ToolResultMessage,
+} from "@gajae-code/ai";
+import { hookFetch } from "@gajae-code/utils";
+
+const OPUS: Model = {
+	id: "claude-opus-5-5",
+	name: "Claude Opus 5.5",
+	api: "anthropic-messages",
+	provider: "anthropic",
+	// Non-first-party host: the request body stays uncompressed for inspection.
+	baseUrl: "https://gateway.example.test",
+	reasoning: true,
+	thinking: { mode: "anthropic-adaptive", minLevel: Effort.Minimal, maxLevel: Effort.Max },
+	input: ["text"],
+	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+	contextWindow: 1_000_000,
+	maxTokens: 128_000,
+};
+
+const SYSTEM_PROMPT = ["Live agent system prompt."];
+const TOOLS = [
+	{
+		name: "read_file",
+		label: "Read",
+		description: "Read a file.",
+		parameters: { type: "object", properties: { path: { type: "string" } }, required: ["path"] },
+		execute: async () => ({ content: [] }),
+	},
+] as unknown as AgentTool<any>[];
+
+const ZERO_USAGE = {
+	input: 0,
+	output: 0,
+	cacheRead: 0,
+	cacheWrite: 0,
+	totalTokens: 0,
+	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+};
+
+function assistant(content: AssistantMessage["content"], extra: Partial<AssistantMessage> = {}): AssistantMessage {
+	return {
+		role: "assistant",
+		content,
+		api: "anthropic-messages",
+		provider: "anthropic",
+		model: "claude-opus-5-5",
+		usage: ZERO_USAGE,
+		stopReason: "stop",
+		timestamp: 1,
+		...extra,
+	};
+}
+
+const THINKING_TURN = assistant(
+	[
+		{
+			type: "thinking",
+			thinking: "Pick alpha.cfg: the newer loader ignores beta.cfg.",
+			thinkingSignature: "sig-alpha",
+		},
+		{ type: "toolCall", id: "toolu_1", name: "read_file", arguments: { path: "alpha.cfg" } },
+	],
+	{ stopReason: "toolUse" },
+);
+
+const TOOL_RESULT: ToolResultMessage = {
+	role: "toolResult",
+	toolCallId: "toolu_1",
+	toolName: "read_file",
+	content: [{ type: "text", text: "max_retries = 5" }],
+	isError: false,
+	timestamp: 2,
+};
+
+function preparation(overrides: Partial<CompactionPreparation> = {}): CompactionPreparation {
+	const messagesToSummarize: AgentMessage[] = [
+		{ role: "user", content: "Find the retry policy.", timestamp: 0 },
+		THINKING_TURN,
+		TOOL_RESULT,
+		assistant([{ type: "text", text: "alpha.cfg sets max_retries = 5." }]),
+	];
+	return {
+		firstKeptEntryId: "kept-1",
+		messagesToSummarize,
+		turnPrefixMessages: [],
+		recentMessages: [{ role: "user", content: "Next question", timestamp: 3 }],
+		isSplitTurn: false,
+		tokensBefore: 50_000,
+		fileOps: createFileOps(),
+		settings: { ...DEFAULT_COMPACTION_SETTINGS, remoteEnabled: true, remoteEndpoint: undefined },
+		tokenCorrection: { ratio: 1, keepRecentTokensCorrected: DEFAULT_COMPACTION_SETTINGS.keepRecentTokens },
+		...overrides,
+	};
+}
+
+function healthSink(): {
+	events: RemoteCompactionFallbackHealthEvent[];
+	hooks: { recordRemoteCompactionFallback(e: RemoteCompactionFallbackHealthEvent): void };
+} {
+	const events: RemoteCompactionFallbackHealthEvent[] = [];
+	return { events, hooks: { recordRemoteCompactionFallback: event => events.push(event) } };
+}
+
+afterEach(() => {
+	vi.restoreAllMocks();
+});
+
+// ---------------------------------------------------------------------------
+// Wire level: the real Anthropic provider behind a fetch hook.
+// ---------------------------------------------------------------------------
+
+function sse(events: Array<Record<string, unknown>>): Response {
+	const body = events.map(event => `event: ${String(event.type)}\ndata: ${JSON.stringify(event)}\n\n`).join("");
+	return new Response(body, { status: 200, headers: { "content-type": "text/event-stream" } });
+}
+
+const MESSAGE_START = {
+	type: "message_start",
+	message: {
+		id: "msg_1",
+		usage: { input_tokens: 0, output_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 },
+	},
+};
+
+function compactionResponse(summary: string): Response {
+	return sse([
+		MESSAGE_START,
+		{
+			type: "content_block_start",
+			index: 0,
+			content_block: { type: "compaction", content: summary, signature: "s" },
+		},
+		{ type: "content_block_stop", index: 0 },
+		{ type: "message_delta", delta: { stop_reason: "compaction" }, usage: { output_tokens: 0 } },
+		{ type: "message_stop" },
+	]);
+}
+
+function textResponse(text: string): Response {
+	return sse([
+		MESSAGE_START,
+		{ type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
+		{ type: "content_block_delta", index: 0, delta: { type: "text_delta", text } },
+		{ type: "content_block_stop", index: 0 },
+		{ type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: 1 } },
+		{ type: "message_stop" },
+	]);
+}
+
+interface WireCall {
+	body: Record<string, unknown>;
+	beta: string;
+}
+
+function hookAnthropic(respond: (call: WireCall) => Response): { calls: WireCall[]; [Symbol.dispose](): void } {
+	const calls: WireCall[] = [];
+	const hook = hookFetch((input, init, next) => {
+		const url = input instanceof Request ? input.url : String(input);
+		if (!url.startsWith("https://gateway.example.test")) return next(input, init);
+		const call = {
+			body: JSON.parse(String(init?.body)) as Record<string, unknown>,
+			beta: new Headers(init?.headers).get("anthropic-beta") ?? "",
+		};
+		calls.push(call);
+		return respond(call);
+	});
+	return { calls, [Symbol.dispose]: () => hook[Symbol.dispose]() };
+}
+
+type WireMessage = { role: string; content: string | Array<Record<string, unknown>> };
+
+describe("Anthropic native compaction request (wire)", () => {
+	it("sends the native history with signed thinking, live system and tools, and the compaction parameter", async () => {
+		using wire = hookAnthropic(() => compactionResponse("## Goal\nFind the retry policy (native summary)."));
+		const health = healthSink();
+
+		const result = await compact(preparation(), OPUS, "sk-ant-api-test", undefined, undefined, {
+			systemPrompt: SYSTEM_PROMPT,
+			tools: TOOLS,
+			remoteCompactionFallbackHealth: health.hooks,
+		});
+
+		expect(wire.calls).toHaveLength(1);
+		const [{ body, beta }] = wire.calls;
+		expect(beta.split(",")).toContain("compact-2026-09-04");
+		const compaction = body.compaction as { type: string; instructions: string };
+		expect(compaction.type).toBe("summarize");
+		expect(compaction.instructions).toContain("structured context checkpoint");
+		expect(compaction.instructions).toContain("You MUST NOT call tools");
+		expect(compaction.instructions.length).toBeLessThanOrEqual(16_384);
+		const messages = body.messages as WireMessage[];
+		const assistantBlocks = messages[1].content as Array<Record<string, unknown>>;
+		expect(assistantBlocks[0]).toEqual({
+			type: "thinking",
+			thinking: "Pick alpha.cfg: the newer loader ignores beta.cfg.",
+			signature: "sig-alpha",
+		});
+		// No serialized transcript: the conversation goes out as real turns.
+		expect(JSON.stringify(messages)).not.toContain("<conversation>");
+		expect(JSON.stringify(body.system)).toContain("Live agent system prompt.");
+		expect((body.tools as Array<{ name: string }>).map(tool => tool.name)).toEqual(["read_file"]);
+		expect(result.summary).toContain("Find the retry policy (native summary).");
+		expect(health.events).toEqual([{ kind: "success", model: OPUS.id, provider: OPUS.provider }]);
+	});
+
+	it("puts the previous summary first and flags a split turn in the instructions", async () => {
+		using wire = hookAnthropic(() => compactionResponse("Native summary."));
+		const prefix: AgentMessage[] = [
+			{ role: "user", content: "Now fix the loader.", timestamp: 4 },
+			assistant([{ type: "text", text: "Editing loader.ts." }]),
+		];
+
+		await compact(
+			preparation({
+				previousSummary: "Earlier summary: chose alpha.cfg.",
+				isSplitTurn: true,
+				turnPrefixMessages: prefix,
+			}),
+			OPUS,
+			"sk-ant-api-test",
+			undefined,
+			undefined,
+			{ systemPrompt: SYSTEM_PROMPT, tools: TOOLS },
+		);
+
+		expect(wire.calls).toHaveLength(1);
+		const messages = wire.calls[0].body.messages as WireMessage[];
+		expect(messages[0].role).toBe("user");
+		expect(JSON.stringify(messages[0].content)).toContain("Earlier summary: chose alpha.cfg.");
+		expect(JSON.stringify(messages)).toContain("Editing loader.ts.");
+		const instructions = (wire.calls[0].body.compaction as { instructions: string }).instructions;
+		expect(instructions).toContain("partway through the latest turn");
+	});
+
+	it("falls back to local summarization after an HTTP 400 from the compaction request", async () => {
+		using wire = hookAnthropic(call =>
+			call.body.compaction
+				? new Response(
+						JSON.stringify({
+							type: "error",
+							error: { type: "invalid_request_error", message: "compaction is not supported here" },
+						}),
+						{ status: 400, headers: { "content-type": "application/json" } },
+					)
+				: textResponse("Local summary after 400."),
+		);
+		const health = healthSink();
+
+		const result = await compact(preparation(), OPUS, "sk-ant-api-test", undefined, undefined, {
+			systemPrompt: SYSTEM_PROMPT,
+			tools: TOOLS,
+			remoteCompactionFallbackHealth: health.hooks,
+		});
+
+		expect(wire.calls.map(call => "compaction" in call.body)).toEqual([true, false]);
+		expect(result.summary).toContain("Local summary after 400.");
+		expect(health.events).toHaveLength(1);
+		expect(health.events[0]).toMatchObject({ kind: "fallback", model: OPUS.id, provider: OPUS.provider });
+		expect((health.events[0] as { error: string }).error).toContain("compaction is not supported here");
+	});
+
+	it("falls back to local summarization after a reasoning_extraction refusal", async () => {
+		using wire = hookAnthropic(call =>
+			call.body.compaction
+				? sse([
+						MESSAGE_START,
+						{
+							type: "message_delta",
+							delta: {
+								stop_reason: "refusal",
+								stop_details: { type: "refusal", category: "reasoning_extraction", explanation: "blocked" },
+							},
+							usage: { output_tokens: 0 },
+						},
+						{ type: "message_stop" },
+					])
+				: textResponse("Local summary after refusal."),
+		);
+		const health = healthSink();
+
+		const result = await compact(preparation(), OPUS, "sk-ant-api-test", undefined, undefined, {
+			systemPrompt: SYSTEM_PROMPT,
+			tools: TOOLS,
+			remoteCompactionFallbackHealth: health.hooks,
+		});
+
+		expect(wire.calls.map(call => "compaction" in call.body)).toEqual([true, false]);
+		expect(result.summary).toContain("Local summary after refusal.");
+		expect((health.events[0] as { error: string }).error).toContain("reasoning_extraction");
+	});
+});
+
+// ---------------------------------------------------------------------------
+// Fallback matrix and routing at the completeSimple boundary.
+// ---------------------------------------------------------------------------
+
+interface CapturedCall {
+	model: Model;
+	context: Context;
+	options: SimpleStreamOptions;
+}
+
+function spyCompleteSimple(nativeResponse: () => AssistantMessage | Promise<AssistantMessage>): CapturedCall[] {
+	const calls: CapturedCall[] = [];
+	vi.spyOn(ai, "completeSimple").mockImplementation(async (model, context, options) => {
+		calls.push({ model, context, options: options as SimpleStreamOptions });
+		if ((options as SimpleStreamOptions | undefined)?.anthropicCompaction) return nativeResponse();
+		return assistant([{ type: "text", text: "LOCAL SUMMARY" }]);
+	});
+	return calls;
+}
+
+const FALLBACK_CASES: Array<[string, () => AssistantMessage | Promise<AssistantMessage>, RegExp]> = [
+	[
+		"refusal",
+		() => assistant([], { stopReason: "error", errorMessage: "Refusal (reasoning_extraction): blocked" }),
+		/stopped with error: Refusal \(reasoning_extraction\)/,
+	],
+	["end_turn without text", () => assistant([], { stopReason: "stop" }), /returned no summary text/],
+	[
+		"max_tokens",
+		() => assistant([{ type: "text", text: "## Goal\nPartial" }], { stopReason: "length" }),
+		/stopped with length/,
+	],
+	[
+		"tool_use",
+		() =>
+			assistant([{ type: "toolCall", id: "toolu_9", name: "read_file", arguments: { path: "x" } }], {
+				stopReason: "toolUse",
+			}),
+		/stopped with toolUse/,
+	],
+	[
+		"HTTP 400",
+		() =>
+			assistant([], { stopReason: "error", errorStatus: 400, errorMessage: "400 compaction_nothing_to_summarize" }),
+		/400 compaction_nothing_to_summarize/,
+	],
+	[
+		"HTTP 529",
+		() => assistant([], { stopReason: "error", errorStatus: 529, errorMessage: "529 compaction_unavailable" }),
+		/529 compaction_unavailable/,
+	],
+	[
+		"thrown transport error",
+		() => {
+			throw new Error("socket hang up");
+		},
+		/socket hang up/,
+	],
+];
+
+describe("Anthropic native compaction fallback", () => {
+	it.each(
+		FALLBACK_CASES,
+	)("%s: falls back to the local summary and records the reason", async (_name, native, reason) => {
+		const calls = spyCompleteSimple(native);
+		const health = healthSink();
+
+		const result = await compact(preparation(), OPUS, "k", undefined, undefined, {
+			systemPrompt: SYSTEM_PROMPT,
+			tools: TOOLS,
+			remoteCompactionFallbackHealth: health.hooks,
+		});
+
+		expect(calls).toHaveLength(2);
+		expect(calls[0].options.anthropicCompaction?.type).toBe("summarize");
+		expect(calls[1].options.anthropicCompaction).toBeUndefined();
+		// The local path is the serialized transcript in one user message.
+		expect(JSON.stringify(calls[1].context.messages)).toContain("<conversation>");
+		expect(result.summary).toContain("LOCAL SUMMARY");
+		expect(health.events).toHaveLength(1);
+		expect(health.events[0]?.kind).toBe("fallback");
+		expect((health.events[0] as { error: string }).error).toMatch(reason);
+	});
+
+	it("propagates an abort instead of falling back", async () => {
+		const controller = new AbortController();
+		spyCompleteSimple(() => {
+			controller.abort();
+			const error = new Error("aborted");
+			error.name = "AbortError";
+			throw error;
+		});
+
+		await expect(
+			compact(preparation(), OPUS, "k", undefined, controller.signal, { systemPrompt: SYSTEM_PROMPT }),
+		).rejects.toThrow("aborted");
+	});
+});
+
+describe("Anthropic native compaction routing", () => {
+	const OLD_PATH_CASES: Array<[string, Model, Partial<CompactionPreparation>, { systemPrompt?: string[] }]> = [
+		["model without on-demand compaction", { ...OPUS, id: "claude-sonnet-4-5" }, {}, { systemPrompt: SYSTEM_PROMPT }],
+		["non-first-party provider", { ...OPUS, provider: "github-copilot" }, {}, { systemPrompt: SYSTEM_PROMPT }],
+		["caller without the live system prompt", OPUS, {}, {}],
+		[
+			"remote compaction disabled",
+			OPUS,
+			{ settings: { ...DEFAULT_COMPACTION_SETTINGS, remoteEnabled: false } },
+			{ systemPrompt: SYSTEM_PROMPT },
+		],
+	];
+
+	it.each(OLD_PATH_CASES)("%s: uses only the local summary", async (_name, model, overrides, options) => {
+		const calls = spyCompleteSimple(() => assistant([{ type: "text", text: "NATIVE" }]));
+
+		const result = await compact(preparation(overrides), model, "k", undefined, undefined, {
+			...options,
+			tools: TOOLS,
+		});
+
+		expect(calls).toHaveLength(1);
+		expect(calls[0].options.anthropicCompaction).toBeUndefined();
+		expect(JSON.stringify(calls[0].context.messages)).toContain("<conversation>");
+		expect(result.summary).toContain("LOCAL SUMMARY");
+	});
+
+	it("uses the native summary without a local call when the server returns one", async () => {
+		const calls = spyCompleteSimple(() => assistant([{ type: "text", text: "NATIVE SUMMARY" }]));
+
+		const result = await compact(preparation(), OPUS, "k", "focus on retries", undefined, {
+			systemPrompt: SYSTEM_PROMPT,
+			tools: TOOLS,
+		});
+
+		expect(calls).toHaveLength(1);
+		expect(calls[0].context.systemPrompt).toEqual(SYSTEM_PROMPT);
+		expect(calls[0].context.tools).toBe(TOOLS);
+		expect(calls[0].options.anthropicCompaction?.instructions).toContain("Additional focus: focus on retries");
+		expect(result.summary).toContain("NATIVE SUMMARY");
+		expect(result.summary).not.toContain("LOCAL SUMMARY");
+	});
+});
