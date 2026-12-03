@@ -1,5 +1,5 @@
 /** OpenGateway (by Sionic AI) login flow (API key paste, validated via /v1/models). */
-import { createApiKeyLogin } from "./api-key-login";
+import { createApiKeyLogin, MODELS_ENDPOINT_KEY_VALIDATIONS } from "./api-key-login";
 
 export const loginOpenGateway = createApiKeyLogin({
 	providerLabel: "OpenGateway by Sionic AI",
@@ -7,9 +7,5 @@ export const loginOpenGateway = createApiKeyLogin({
 	instructions: "Create or copy your OpenGateway API key",
 	promptMessage: "Paste your OpenGateway API key",
 	placeholder: "sk-...",
-	validation: {
-		kind: "models-endpoint",
-		provider: "OpenGateway by Sionic AI",
-		modelsUrl: "https://apis.opengateway.ai/v1/models",
-	},
+	validation: MODELS_ENDPOINT_KEY_VALIDATIONS.opengateway,
 });

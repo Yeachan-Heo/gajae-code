@@ -1807,8 +1807,9 @@ async function buildSessionOptions(
 	if (parsed.mcpConfig !== undefined) {
 		options.mcpConfigPath = parsed.mcpConfig;
 		// The exact-file reader rejects linked paths with a generic warning (#8140);
-		// name the link here, where the path is the operator's own argument.
-		const symlink = await findExactMCPConfigPathSymlink(parsed.mcpConfig);
+		// name the link here, where the path is the operator's own argument. ACP
+		// rejects the option itself, so link advice could not help there.
+		const symlink = parsed.mode === "acp" ? undefined : await findExactMCPConfigPathSymlink(parsed.mcpConfig);
 		if (symlink) {
 			process.stderr.write(`${chalk.yellow(`Warning: ${formatExactMCPConfigSymlinkWarning(symlink)}`)}\n`);
 		}

@@ -34,6 +34,7 @@ export async function loginQianfan(options: OAuthController): Promise<string> {
 	const apiKey = await options.onPrompt({
 		message: "Paste your Qianfan API key",
 		placeholder: "bce-v3/ALTAK-...",
+		kind: "secret",
 	});
 
 	if (options.signal?.aborted) {

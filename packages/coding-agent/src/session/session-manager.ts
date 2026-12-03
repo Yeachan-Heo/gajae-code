@@ -6549,7 +6549,7 @@ async function truncateForPersistence(obj: unknown, blobStore: BlobStore, key?: 
 				// Keep durable JSONL bounded and lossless for large images. Resident
 				// sentinels are materialized before this serializer runs, so persistence
 				// still owns the existing blob-ref-on-disk contract.
-				if (key === TEXT_CONTENT_KEY && isImageBlock(item)) {
+				if (isImageBlock(item)) {
 					if (!isBlobRef(item.data) && item.data.length >= BLOB_EXTERNALIZE_THRESHOLD) {
 						changed = true;
 						const blobRef = await externalizeImageData(blobStore, item.data);
@@ -6671,7 +6671,7 @@ function truncateForPersistenceSync(obj: unknown, blobStore: BlobStore, key?: st
 		const result: unknown[] = new Array(obj.length);
 		for (let i = 0; i < obj.length; i++) {
 			const item = obj[i];
-			if (key === TEXT_CONTENT_KEY && isImageBlock(item)) {
+			if (isImageBlock(item)) {
 				if (!isBlobRef(item.data) && item.data.length >= BLOB_EXTERNALIZE_THRESHOLD) {
 					changed = true;
 					const blobRef = externalizeImageDataSync(blobStore, item.data);

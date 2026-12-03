@@ -1,5 +1,5 @@
 /** Synthetic login flow (API key paste against https://api.synthetic.new/openai/v1). */
-import { createApiKeyLogin } from "./api-key-login";
+import { createApiKeyLogin, MODELS_ENDPOINT_KEY_VALIDATIONS } from "./api-key-login";
 
 export const loginSynthetic = createApiKeyLogin({
 	providerLabel: "Synthetic",
@@ -7,9 +7,5 @@ export const loginSynthetic = createApiKeyLogin({
 	instructions: "Copy your API key from the Synthetic dashboard",
 	promptMessage: "Paste your Synthetic API key",
 	placeholder: "sk-...",
-	validation: {
-		kind: "models-endpoint",
-		provider: "Synthetic",
-		modelsUrl: "https://api.synthetic.new/openai/v1/models",
-	},
+	validation: MODELS_ENDPOINT_KEY_VALIDATIONS.synthetic,
 });

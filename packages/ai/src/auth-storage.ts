@@ -42,6 +42,7 @@ import type {
 	OAuthController,
 	OAuthCredentials,
 	OAuthLoginOptions,
+	OAuthPrompt,
 	OAuthProvider,
 	OAuthProviderId,
 } from "./utils/oauth/types";
@@ -364,6 +365,19 @@ export type OAuthCredentialSelectorFailureReason =
 	| "ambiguous"
 	| "gateway-managed";
 
+/**
+ * The credential store cannot insert only-if-the-provider-is-empty atomically (an auth
+ * broker that predates `POST /v1/credential/if-provider-empty`). Import is refused rather
+ * than falling back to an insert that may update a same-account row.
+ */
+export class CredentialImportUnsupportedError extends Error {
+	readonly code = "import_unsupported";
+	constructor() {
+		super("This credential store cannot import without possibly updating an existing credential");
+		this.name = "CredentialImportUnsupportedError";
+	}
+}
+
 export class OAuthCredentialSelectorError extends Error {
 	readonly reason: OAuthCredentialSelectorFailureReason;
 	readonly provider: string;
@@ -579,6 +593,11 @@ export interface AuthCredentialStore {
 	replaceAuthCredentialsForProvider(provider: string, credentials: AuthCredential[]): StoredAuthCredential[];
 	upsertAuthCredentialForProvider(provider: string, credential: AuthCredential): StoredAuthCredential[];
 	upsertAuthCredentialForProviderIfAbsent(provider: string, credential: AuthCredential): AuthCredentialIfAbsentResult;
+	/**
+	 * Insert only when the provider has no row at all (disabled included), checked and written
+	 * atomically; never updates a row. Absent on remote stores and stores that cannot do this.
+	 */
+	insertAuthCredentialIfProviderEmpty?(provider: string, credential: AuthCredential): AuthCredentialIfAbsentResult;
 	/** Soft-deletes every active row of `provider`. Throws when the write fails; a remote store always throws. */
 	deleteAuthCredentialsForProvider(provider: string, disabledCause: string): void;
 	getCache(key: string, options?: { includeExpired?: boolean }): string | null;
@@ -723,6 +742,15 @@ export interface AuthCredentialStore {
 	 */
 	upsertAuthCredentialRemote?(provider: string, credential: AuthCredential): Promise<StoredAuthCredential[]>;
 	upsertAuthCredentialRemoteIfAbsent?(
+		provider: string,
+		credential: AuthCredential,
+	): Promise<AuthCredentialIfAbsentResult>;
+	/**
+	 * Remote form of {@link insertAuthCredentialIfProviderEmpty}: the broker checks and
+	 * inserts in its own transaction. Throws {@link CredentialImportUnsupportedError} when
+	 * the broker predates the operation.
+	 */
+	insertAuthCredentialRemoteIfProviderEmpty?(
 		provider: string,
 		credential: AuthCredential,
 	): Promise<AuthCredentialIfAbsentResult>;
@@ -4208,23 +4236,58 @@ export class AuthStorage {
 		};
 	}
 
+	#importSkipReason(storageProvider: string, owner?: object): AuthCredentialIfAbsentReason | undefined {
+		if (this.#runtimeOverrides.has(storageProvider)) return "skipped-existing-runtime";
+		if (this.#hasConfigOverride(storageProvider, owner)) return "skipped-existing-config";
+		if (getEnvApiKey(storageProvider)) return "skipped-existing-env";
+		if (this.#resolveFallback(storageProvider, owner)) return "skipped-existing-fallback";
+		return undefined;
+	}
+
 	async importCredentialIfAbsent(
 		provider: string,
 		credential: AuthCredential,
 		owner?: object,
 	): Promise<AuthCredentialIfAbsentSnapshotResult> {
 		const storageProvider = resolveOAuthStorageProvider(provider);
-		if (this.#runtimeOverrides.has(storageProvider))
-			return this.#snapshotSkipResult(storageProvider, "skipped-existing-runtime");
-		if (this.#hasConfigOverride(storageProvider, owner))
-			return this.#snapshotSkipResult(storageProvider, "skipped-existing-config");
-		if (getEnvApiKey(storageProvider)) return this.#snapshotSkipResult(storageProvider, "skipped-existing-env");
-		if (this.#resolveFallback(storageProvider, owner))
-			return this.#snapshotSkipResult(storageProvider, "skipped-existing-fallback");
-
+		const skip = this.#importSkipReason(storageProvider, owner);
+		if (skip) return this.#snapshotSkipResult(storageProvider, skip);
 		const result = this.#store.upsertAuthCredentialRemoteIfAbsent
 			? await this.#store.upsertAuthCredentialRemoteIfAbsent(storageProvider, credential)
 			: this.#store.upsertAuthCredentialForProviderIfAbsent(storageProvider, credential);
+		return this.#applyImportResult(storageProvider, result);
+	}
+
+	/**
+	 * Import only when the provider has no credential row at all, decided by the store in
+	 * the same transaction as the insert (the broker's, for a remote store), so a row another
+	 * client commits first is never updated. Unlike {@link importCredentialIfAbsent} it never
+	 * refreshes a same-account row. Throws {@link CredentialImportUnsupportedError} when the
+	 * store (or an older broker) cannot make that check atomically; it never falls back.
+	 */
+	async importCredentialIfProviderEmpty(
+		provider: string,
+		credential: AuthCredential,
+		owner?: object,
+	): Promise<AuthCredentialIfAbsentSnapshotResult> {
+		const storageProvider = resolveOAuthStorageProvider(provider);
+		const skip = this.#importSkipReason(storageProvider, owner);
+		if (skip) return this.#snapshotSkipResult(storageProvider, skip);
+		let result: AuthCredentialIfAbsentResult;
+		if (this.#store.upsertAuthCredentialRemoteIfAbsent) {
+			if (!this.#store.insertAuthCredentialRemoteIfProviderEmpty) throw new CredentialImportUnsupportedError();
+			result = await this.#store.insertAuthCredentialRemoteIfProviderEmpty(storageProvider, credential);
+		} else {
+			if (!this.#store.insertAuthCredentialIfProviderEmpty) throw new CredentialImportUnsupportedError();
+			result = this.#store.insertAuthCredentialIfProviderEmpty(storageProvider, credential);
+		}
+		return this.#applyImportResult(storageProvider, result);
+	}
+
+	#applyImportResult(
+		storageProvider: string,
+		result: AuthCredentialIfAbsentResult,
+	): AuthCredentialIfAbsentSnapshotResult {
 		this.#setStoredCredentials(
 			storageProvider,
 			result.entries.map(entry => ({ id: entry.id, credential: entry.credential, revision: entry.revision })),
@@ -4533,7 +4596,7 @@ export class AuthStorage {
 			/** onAuth is required by auth-storage but optional in OAuthController */
 			onAuth: (info: { url: string; instructions?: string }) => void;
 			/** onPrompt is required for some providers (github-copilot, OpenAI code provider) */
-			onPrompt: (prompt: { message: string; placeholder?: string }) => Promise<string>;
+			onPrompt: (prompt: OAuthPrompt) => Promise<string>;
 		},
 		options: OAuthLoginOptions = {},
 	): Promise<void> {
@@ -4542,7 +4605,8 @@ export class AuthStorage {
 			const newCredential: ApiKeyCredential = { type: "api_key", key: apiKey };
 			await this.set(provider, newCredential);
 		};
-		const manualCodeInput = () => ctrl.onPrompt({ message: "Paste the authorization code (or full redirect URL):" });
+		const manualCodeInput = () =>
+			ctrl.onPrompt({ message: "Paste the authorization code (or full redirect URL):", kind: "code" });
 
 		switch (provider) {
 			case "opencodex": {
@@ -4595,6 +4659,7 @@ export class AuthStorage {
 					const answer = await ctrl.onPrompt({
 						message: `${warningMessage}\n\nContinue with Gemini CLI OAuth authorization? (yes/no)`,
 						allowEmpty: false,
+						kind: "text",
 					});
 					const confirmed = /^(yes|y)$/i.test(answer);
 					if (!confirmed) {
@@ -4742,7 +4807,8 @@ export class AuthStorage {
 				credentials = await loginGlmZcode({
 					...ctrl,
 					onManualCodeInput:
-						ctrl.onManualCodeInput ?? (() => ctrl.onPrompt({ message: GLM_ZCODE_MANUAL_INPUT_PROMPT })),
+						ctrl.onManualCodeInput ??
+						(() => ctrl.onPrompt({ message: GLM_ZCODE_MANUAL_INPUT_PROMPT, kind: "code" })),
 				});
 				break;
 			}
@@ -9285,6 +9351,43 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 		const result = writeIfAbsent.immediate(provider, credential, serialized);
 		if (result.inserted) this.#purgeSupersededDisabledRows(provider, result.entries);
 		return result;
+	}
+
+	/**
+	 * Insert only when the provider has no credential row at all, disabled rows included.
+	 * The check and the insert share one immediate transaction, so a row another writer
+	 * commits first turns this into `skipped-existing`; an existing row is never updated.
+	 */
+	insertAuthCredentialIfProviderEmpty(provider: string, credential: AuthCredential): AuthCredentialIfAbsentResult {
+		let serialized: SerializedCredentialRecord | null;
+		try {
+			serialized = serializeCredential(provider, credential);
+		} catch {
+			serialized = null;
+		}
+		if (!serialized) {
+			return { inserted: false, reason: "skipped-invalid", provider, entries: this.listAuthCredentials(provider) };
+		}
+		const insertIfEmpty = this.#db.transaction(
+			(providerName: string, record: SerializedCredentialRecord): AuthCredentialIfAbsentResult => {
+				if ((this.#listAllByProviderStmt.all(providerName) as AuthRow[]).length > 0) {
+					return {
+						inserted: false,
+						reason: "skipped-existing",
+						provider: providerName,
+						entries: this.listAuthCredentials(providerName),
+					};
+				}
+				this.#insertStmt.get(providerName, record.credentialType, record.data, record.identityKey);
+				return {
+					inserted: true,
+					reason: "inserted",
+					provider: providerName,
+					entries: this.listAuthCredentials(providerName),
+				};
+			},
+		);
+		return insertIfEmpty.immediate(provider, serialized);
 	}
 
 	/**

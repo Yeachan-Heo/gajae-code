@@ -9,6 +9,7 @@ export * from "./model-cache";
 export * from "./model-manager";
 export * from "./model-thinking";
 export * from "./models";
+export * from "./provider-auth-catalog";
 export * from "./provider-details";
 export * from "./provider-diagnostic";
 export * from "./provider-models";
@@ -51,6 +52,8 @@ export * from "./utils/oauth";
 export type {
 	OAuthCredentials,
 	OAuthLoginOptions,
+	OAuthPrompt,
+	OAuthPromptKind,
 	OAuthProvider,
 	OAuthProviderId,
 	OAuthProviderInfo,

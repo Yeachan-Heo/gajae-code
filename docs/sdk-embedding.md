@@ -627,6 +627,34 @@ current model registry can override that availability failure without clearing
 the unavailable-pin marker. Another registry's key or an `apiKeyEnv` indirection
 must not authorize selection of a different stored account.
 
+### Authorization controls and the provider auth catalog
+
+Secure-local hosts register providers through the authorization controls
+(`auth.providers.status`, `auth.status`, `auth.start/read/answer/cancel`,
+`auth.apiKey.store`, `auth.accounts.list/remove`, `auth.import.discover/apply`;
+see [SDK](sdk.md#secure-local-provider-authorization)).
+Each status carries the provider's entry from the `@gajae-code/ai` provider
+auth catalog (`getProviderAuthDescriptor`): `displayName`, `category`
+(`subscription`, `api-key`, `cloud`, `local`, `gateway`, `search-tool`),
+`methods` and `desktopHidden?`. `methods` says how the provider registers:
+
+- `signIn` (`browser`, `device`, `key-page`, `email-code`; `manualCodeFallback`
+  when a pasted code can replace the browser callback);
+- `apiKey` (`required`, `validates`, `envVars`, and `replacesSignIn` when the
+  provider also signs in). It is absent where a stored key is never used:
+  `openai-codex`, `openai-codex-device`, `google-gemini-cli`,
+  `google-antigravity`, `amazon-bedrock`, `perplexity`, `opencodex`, `devin`;
+- `endpoint.fields` for values besides a credential (base URL, Azure resource,
+  Cloudflare account and gateway);
+- `external.hint` for credentials only another tool provides (AWS, gcloud ADC);
+- `keyless` for local servers that need no credential.
+
+`canEnroll` requires `methods.signIn`; `canStoreApiKey` requires
+`methods.apiKey`. Storing a key replaces every credential of that provider,
+signed-in accounts included, because stored keys resolve before sign-ins; when
+`replacesSignIn` is set and `credentialKinds` includes `oauth`, ask before
+storing.
+
 ## Event subscription model
 
 Subscribe with `session.subscribe(listener)`; it returns an unsubscribe function.

@@ -1,9 +1,19 @@
-export const AUTHORIZATION_QUERY_OPERATIONS = ["auth.providers.status", "auth.status", "auth.read"] as const;
+export const AUTHORIZATION_QUERY_OPERATIONS = [
+	"auth.providers.status",
+	"auth.status",
+	"auth.read",
+	"auth.accounts.list",
+] as const;
 export const AUTHORIZATION_MUTATION_OPERATIONS = [
 	"auth.start",
 	"auth.answer",
 	"auth.cancel",
 	"auth.apiKey.store",
+	"auth.accounts.remove",
+	// A control, not a query: it reads other tools' credential stores and the macOS keychain,
+	// so it runs only on an explicit request, never on a poll.
+	"auth.import.discover",
+	"auth.import.apply",
 ] as const;
 export const AUTHORIZATION_CONTROL_OPERATIONS = [
 	...AUTHORIZATION_QUERY_OPERATIONS,
@@ -25,6 +35,10 @@ export const SECURE_LOCAL_OPERATIONS = [
 	"auth.answer",
 	"auth.cancel",
 	"auth.apiKey.store",
+	"auth.accounts.list",
+	"auth.accounts.remove",
+	"auth.import.discover",
+	"auth.import.apply",
 ] as const;
 export type SecureLocalOperation = (typeof SECURE_LOCAL_OPERATIONS)[number];
 export function isSecureLocalOperation(value: unknown): value is SecureLocalOperation {

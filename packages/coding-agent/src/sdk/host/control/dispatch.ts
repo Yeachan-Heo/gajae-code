@@ -423,6 +423,9 @@ function invoke(
 		case "auth.answer":
 		case "auth.cancel":
 		case "auth.apiKey.store":
+		case "auth.accounts.remove":
+		case "auth.import.discover":
+		case "auth.import.apply":
 			if (!surface.authorizationControl)
 				throw new TypedControlError("unavailable", "Authorization controls are unavailable.");
 			return surface.authorizationControl(operation, input);

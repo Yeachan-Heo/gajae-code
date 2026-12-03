@@ -174,10 +174,12 @@ export const FileLockProbeState = {
 };
 export const FileLockPruneStatus = {
 	Removed: "removed",
+	Marked: "marked",
 	Held: "held",
 	Absent: "absent",
 	Recent: "recent",
 	Kept: "kept",
+	InUse: "in_use",
 	Unavailable: "unavailable",
 	TimedOut: "timed_out",
 	Failed: "failed",

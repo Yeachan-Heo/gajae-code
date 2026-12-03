@@ -239,15 +239,29 @@ const functionResolverEnvNames: Record<string, readonly string[]> = {
 	"qwen-portal": ["QWEN_OAUTH_TOKEN", "QWEN_PORTAL_API_KEY"],
 };
 
+function anthropicEnvApiKeyNames(foundry: boolean): readonly string[] {
+	return foundry
+		? ["ANTHROPIC_FOUNDRY_API_KEY", "ANTHROPIC_OAUTH_TOKEN", "ANTHROPIC_API_KEY"]
+		: ["ANTHROPIC_OAUTH_TOKEN", "ANTHROPIC_API_KEY"];
+}
+
 function getFunctionResolverEnvNames(
 	provider: string,
 	endpointConfiguration?: EndpointConfiguration,
 ): readonly string[] {
-	if (provider === "anthropic") {
-		return isFoundryEnabled(endpointConfiguration)
-			? ["ANTHROPIC_FOUNDRY_API_KEY", "ANTHROPIC_OAUTH_TOKEN", "ANTHROPIC_API_KEY"]
-			: ["ANTHROPIC_OAUTH_TOKEN", "ANTHROPIC_API_KEY"];
-	}
+	if (provider === "anthropic") return anthropicEnvApiKeyNames(isFoundryEnabled(endpointConfiguration));
+	return functionResolverEnvNames[provider] ?? [];
+}
+
+/**
+ * Every environment variable name {@link getEnvApiKey} may read for a provider,
+ * whether set or not, in precedence order. Static: no environment value is read,
+ * and Anthropic lists its default (non-Foundry) names.
+ */
+export function listEnvApiKeyNames(provider: string): readonly string[] {
+	const resolver = serviceProviderMap[provider];
+	if (typeof resolver === "string") return [resolver];
+	if (provider === "anthropic") return anthropicEnvApiKeyNames(false);
 	return functionResolverEnvNames[provider] ?? [];
 }
 
