@@ -5,7 +5,10 @@
  * candidate the chain happened to end on.
  */
 import { describe, expect, it } from "bun:test";
-import { describeCompactionCandidateFailures } from "@gajae-code/coding-agent/session/fallback-chain-controller";
+import {
+	CompactionCandidatesFailedError,
+	describeCompactionCandidateFailures,
+} from "@gajae-code/coding-agent/session/fallback-chain-controller";
 
 describe("describeCompactionCandidateFailures", () => {
 	const failures = [
@@ -92,6 +95,36 @@ describe("describeCompactionCandidateFailures", () => {
 			expect(error.message).not.toContain(secret);
 		expect(error.message).toContain("Incorrect API key provided");
 		expect(error.message).toContain("rejected");
+	});
+
+	it("scrubs JSON-escaped URLs and all-letter echoed keys", () => {
+		const error = describeCompactionCandidateFailures(
+			[
+				{
+					model: "p/a",
+					message: '{"error":"upstream https:\\/\\/alice:hunter2pass@private.example\\/v1 refused"}',
+				},
+				{ model: "p/b", message: "Invalid API key ABCDEFGHIJKLMNOPQRSTUVWX for project" },
+			],
+			new Error("final"),
+		);
+		for (const secret of ["alice", "hunter2pass", "private.example", "ABCDEFGHIJKLMNOPQRSTUVWX"])
+			expect(error.message).not.toContain(secret);
+		expect(error.message).toContain("refused");
+		expect(error.message).toContain("Invalid API key");
+	});
+
+	it("marks the aggregate so overflow classification reads the raw last failure", () => {
+		const last = new Error("rate limited");
+		const error = describeCompactionCandidateFailures(
+			[
+				{ model: "p/a", message: "proxy says: prompt is too long for this tier" },
+				{ model: "p/b", message: "rate limited" },
+			],
+			last,
+		);
+		expect(error).toBeInstanceOf(CompactionCandidatesFailedError);
+		expect(error.cause).toBe(last);
 	});
 
 	it("bounds a very long provider reason", () => {

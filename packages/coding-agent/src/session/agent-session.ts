@@ -535,6 +535,7 @@ import {
 	type DefaultModelSelectionRollbackStage,
 } from "./default-model-selection";
 import {
+	CompactionCandidatesFailedError,
 	type ConfiguredFallbackChain,
 	cappedExponentialWithFullJitter,
 	compactionRetryDelay,
@@ -29951,7 +29952,15 @@ export class AgentSession {
 				return { kind: "aborted", source: "signal" };
 			}
 			const errorMessage = error instanceof Error ? error.message : "compaction failed";
-			if (maintenanceAttemptSignature && this.#isOversizedMaintenanceError(errorMessage)) {
+			// The candidate aggregate is display text built from scrubbed provider reasons; only the
+			// last candidate's raw failure may arm the unchanged-request skip.
+			const overflowEvidence =
+				error instanceof CompactionCandidatesFailedError
+					? error.cause instanceof Error
+						? error.cause.message
+						: ""
+					: errorMessage;
+			if (maintenanceAttemptSignature && this.#isOversizedMaintenanceError(overflowEvidence)) {
 				this.#lastOversizedAutoMaintenanceAttemptSignature = maintenanceAttemptSignature;
 			}
 			await this.#emitSessionEvent({

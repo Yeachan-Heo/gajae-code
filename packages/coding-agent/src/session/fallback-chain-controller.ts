@@ -272,6 +272,8 @@ export interface CompactionCandidateFailure {
 const COMPACTION_FAILURE_REASON_MAX_LENGTH = 512;
 // An unseparated alphanumeric run of 20+ characters, with any prefix such as `sk-proj-`. Model ids
 // and dates split into short hyphenated segments and never match.
+const ECHOED_CREDENTIAL_PATTERN =
+	/\b((?:api[\s_-]?key|access[\s_-]?token|refresh[\s_-]?token|token|secret|password|credential)s?(?:\s+(?:provided|is|was))?\s*[:=]?\s*["'`]?)(?!\[redacted)[A-Za-z0-9_\-.+/=]{12,}/gi;
 const OPAQUE_TOKEN_PATTERN = /[A-Za-z0-9_-]*[A-Za-z0-9]{20,}[A-Za-z0-9_+/=-]*/g;
 
 /**
@@ -281,7 +283,14 @@ const OPAQUE_TOKEN_PATTERN = /[A-Za-z0-9_-]*[A-Za-z0-9]{20,}[A-Za-z0-9_+/=-]*/g;
  * newline or backslash, which hid every real provider failure (#8216).
  */
 export function sanitizeCompactionCandidateFailureMessage(message: string): string {
-	const reason = redactCrashSecrets(message.replace(/\b[a-z][a-z0-9+.-]*:\/\/[^\s<>'"\\]+/gi, "[redacted URL]"))
+	const reason = redactCrashSecrets(
+		message
+			// JSON-escaped slashes (`https:\\/\\/host`) would hide URLs from the scrubbers below.
+			.replace(/\\+\//g, "/")
+			.replace(/\b[a-z][a-z0-9+.-]*:\/\/[^\s<>'"\\]+/gi, "[redacted URL]")
+			// A value a provider echoes after credential wording, with or without a delimiter.
+			.replace(ECHOED_CREDENTIAL_PATTERN, "$1[redacted]"),
+	)
 		// Fail closed on free-form echoes ("Invalid API key AIza…"): any long unseparated run that mixes
 		// letters and digits is treated as a credential, whatever label precedes it.
 		.replace(OPAQUE_TOKEN_PATTERN, token => (/[a-z]/i.test(token) && /\d/.test(token) ? "[redacted]" : token))
@@ -302,18 +311,25 @@ export function sanitizeCompactionCandidateFailureMessage(message: string): stri
  * own error. `cause` is the final error so callers that classify by type keep
  * the same object.
  */
+/** The display aggregate of every failed compaction candidate; `cause` is the last raw failure. */
+export class CompactionCandidatesFailedError extends Error {
+	override readonly name = "CompactionCandidatesFailedError";
+}
+
 export function describeCompactionCandidateFailures(
 	failures: readonly CompactionCandidateFailure[],
 	lastError: unknown,
 ): Error {
 	if (failures.length === 0)
-		return new Error("Compaction failed: no candidate failure details available.", { cause: lastError });
+		return new CompactionCandidatesFailedError("Compaction failed: no candidate failure details available.", {
+			cause: lastError,
+		});
 	const first = failures[0]!;
 	const firstMessage = sanitizeCompactionCandidateFailureMessage(first.message);
 	const lines = failures.map(
 		failure => `  ${failure.model}: ${sanitizeCompactionCandidateFailureMessage(failure.message)}`,
 	);
-	return new Error(
+	return new CompactionCandidatesFailedError(
 		`${firstMessage} (${first.model}); ${failures.length} compaction candidates failed:\n${lines.join("\n")}`,
 		{ cause: lastError },
 	);
