@@ -439,7 +439,8 @@ export function EndpointMethod({
 		if (loaded) setValues({ ...loaded.values });
 	}, [loaded]);
 	// Saving waits on a request, or cannot happen at all when the Host has no endpoint support yet.
-	const saving = state?.status === "saving" || !!state?.unavailable;
+	// While the current values load, the fields stay closed: the reading would overwrite what was typed.
+	const saving = state?.status === "saving" || state?.status === "loading" || !!state?.unavailable;
 	return (
 		<form
 			className="provider-method provider-endpoint"
