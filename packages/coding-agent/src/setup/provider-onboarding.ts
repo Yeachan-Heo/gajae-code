@@ -11,6 +11,7 @@ import {
 	MODELS_LIST_REQUEST_TIMEOUT_MS,
 	readBoundedModelsJson,
 } from "@gajae-code/ai/utils/discovery/openai-compatible";
+import { fetchDiscovery } from "@gajae-code/ai/utils/loopback-transport";
 import { getAgentDbPath, getAgentDir, logger } from "@gajae-code/utils";
 import { $rotatingCredentialEnv } from "@gajae-code/utils/env";
 import { YAML } from "bun";
@@ -1134,7 +1135,8 @@ export async function probeOpenAIModelsList(input: ProviderDiscoveryProbeInput):
 	const headers: Record<string, string> = {};
 	let response: Response;
 	try {
-		response = await fetch(modelsUrl, {
+		// The registry's discovery transport: a loopback bearer never reaches HTTP(S)_PROXY.
+		response = await fetchDiscovery(modelsUrl, {
 			headers: { ...headers, Authorization: `Bearer ${apiKey}` },
 			// Combine the caller signal with the shared deadline: a caller
 			// signal alone must never leave the request without a timeout.

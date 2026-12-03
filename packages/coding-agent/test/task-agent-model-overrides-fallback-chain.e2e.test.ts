@@ -6,6 +6,7 @@ import { Agent, type AgentOptions } from "@gajae-code/agent-core";
 import { type AssistantMessage, Effort, getBundledModel, type Model, writeModelCache } from "@gajae-code/ai";
 import { createMockModel } from "@gajae-code/ai/providers/mock";
 import { AssistantMessageEventStream } from "@gajae-code/ai/utils/event-stream";
+import { isDirectLoopbackEndpointUrl } from "@gajae-code/ai/utils/loopback-transport";
 import { ModelRegistry } from "@gajae-code/coding-agent/config/model-registry";
 import {
 	isExplicitProviderModelSelector,
@@ -19,6 +20,9 @@ import { SessionManager } from "@gajae-code/coding-agent/session/session-manager
 import { runSubprocess, runSubprocessOnce } from "@gajae-code/coding-agent/task/executor";
 import type { TaskRoutingEvidence } from "@gajae-code/coding-agent/task/types";
 import { getAgentDir, hookFetch, setAgentDir, TempDir } from "@gajae-code/utils";
+import { routeDiscoveryThroughGlobalFetch } from "./helpers/discovery-through-fetch";
+
+routeDiscoveryThroughGlobalFetch();
 
 const selector = (model: Model) => `${model.provider}/${model.id}`;
 const discardedAttemptContent = "Discarded primary provisional content";
@@ -70,6 +74,7 @@ function configuredDiscoveryProvenance(authEvidence: string, endpoint: string): 
 		api: "openai-completions",
 		apiByModelPrefix: [],
 		modelsDevProvider: "",
+		...(isDirectLoopbackEndpointUrl(endpoint) ? { transport: "direct-loopback" } : {}),
 	});
 	return crypto.createHash("sha256").update("gajae:model-discovery-provenance\0").update(context).digest("hex");
 }

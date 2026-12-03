@@ -18,6 +18,7 @@ import {
 	writeModelCache,
 } from "@gajae-code/ai";
 import { streamOpenAICompletions } from "@gajae-code/ai/providers/openai-completions";
+import { isDirectLoopbackEndpointUrl } from "@gajae-code/ai/utils/loopback-transport";
 import {
 	isQuietLocalDiscoveryFailure,
 	kNoAuth,
@@ -40,6 +41,9 @@ import { resetSettingsForTest, Settings, settings } from "@gajae-code/coding-age
 import { AuthStorage } from "@gajae-code/coding-agent/session/auth-storage";
 import { addApiCompatibleProvider } from "@gajae-code/coding-agent/setup/provider-onboarding";
 import { $credentialEnv, hookFetch, Snowflake } from "@gajae-code/utils";
+import { routeDiscoveryThroughGlobalFetch } from "./helpers/discovery-through-fetch";
+
+const discoveryTransport = routeDiscoveryThroughGlobalFetch();
 
 describe("model roles", () => {
 	test("default is the only built-in model role", () => {
@@ -306,7 +310,13 @@ describe("ModelRegistry", () => {
 		});
 	}
 
-	function configuredDiscoveryProvenance(authEvidence: string, endpoint: string, api: Api): string {
+	/** The provenance the registry writes; `legacy` is the pre-direct-transport form for loopback rows. */
+	function configuredDiscoveryProvenance(
+		authEvidence: string,
+		endpoint: string,
+		api: Api,
+		options: { legacy?: boolean } = {},
+	): string {
 		const context = JSON.stringify({
 			authEvidence,
 			endpoint,
@@ -315,6 +325,7 @@ describe("ModelRegistry", () => {
 			api,
 			apiByModelPrefix: [],
 			modelsDevProvider: "",
+			...(!options.legacy && isDirectLoopbackEndpointUrl(endpoint) ? { transport: "direct-loopback" } : {}),
 		});
 		return crypto.createHash("sha256").update("gajae:model-discovery-provenance\0").update(context).digest("hex");
 	}
@@ -4872,10 +4883,11 @@ describe("ModelRegistry", () => {
 		});
 
 		test("refresh skips discovery probes for disabled local providers", async () => {
-			// Rapid-MLX discovery leaves through the direct loopback transport, so the
+			// Loopback discovery leaves through the direct loopback transport, so the
 			// global fetch hook cannot see it. Watch the endpoint itself; the positive
 			// control below proves the observation channel is live when the provider is
 			// enabled, so an empty probe list is the disabled guard and not a blind spot.
+			discoveryTransport.useDirectTransport();
 			const rapidMlxProbes: string[] = [];
 			const rapidMlxAuthorizations: (string | null)[] = [];
 			const rapidMlxServer = Bun.serve({
@@ -4965,10 +4977,10 @@ describe("ModelRegistry", () => {
 			}
 		});
 		test("routes a Rapid-MLX discovery probe to the loopback endpoint directly", async () => {
-			// The transport exemption follows provider identity, not the absence of a
-			// credential: a Rapid-MLX entry that carries a secret header still probes
-			// over the direct socket, so no proxy can read the header or inject a
-			// catalog. A fetch hook throws if the probe regresses to the shared path.
+			// A loopback entry that carries a secret header probes over the direct
+			// socket, so no proxy can read the header or inject a catalog. A fetch hook
+			// throws if the probe regresses to the shared path.
+			discoveryTransport.useDirectTransport();
 			const probes: { pathname: string; apiKey: string | null }[] = [];
 			const server = Bun.serve({
 				port: 0,
@@ -5007,18 +5019,20 @@ describe("ModelRegistry", () => {
 				server.stop(true);
 			}
 		});
-		test("routes a non-Rapid-MLX implicit probe to the configured proxy target, not the loopback endpoint", async () => {
-			// The destination is the criterion: only a loopback Rapid-MLX probe is
-			// direct, so an oMLX probe must address the configured proxy target and
-			// never the implicit endpoint. Bun resolves and caches the proxy decision
-			// at startup, so the probe runs in a fresh process with the variables
-			// planted.
-			const endpointProbes: string[] = [];
+		test("keeps a credentialed non-Rapid-MLX loopback probe off the configured proxy", async () => {
+			// Loopback discovery is direct whatever the provider, so the oMLX bearer
+			// reaches only the implicit endpoint and the planted proxy sees nothing.
+			// Bun resolves and caches the proxy decision at startup, so the probe runs
+			// in a fresh process with the variables planted.
+			const endpointProbes: { pathname: string; authorization: string | null }[] = [];
 			const endpointServer = Bun.serve({
 				port: 0,
 				hostname: "127.0.0.1",
 				fetch(request) {
-					endpointProbes.push(new URL(request.url).pathname);
+					endpointProbes.push({
+						pathname: new URL(request.url).pathname,
+						authorization: request.headers.get("authorization"),
+					});
 					return Response.json({ data: [{ id: "omlx-proxy-probe-model" }] });
 				},
 			});
@@ -5083,14 +5097,12 @@ describe("ModelRegistry", () => {
 					child.exited,
 				]);
 				expect({ exitCode, stderr }).toEqual({ exitCode: 0, stderr: "" });
-				// The credentialed probe reached the configured proxy...
-				expect(proxiedRequests.filter(request => request.url === `${endpointBaseUrl}/models`)).toEqual([
-					{ url: `${endpointBaseUrl}/models`, authorization: "Bearer omlx-proxy-probe-key" },
-				]);
-				// ...and no direct socket was opened to the implicit endpoint.
-				expect(endpointProbes).toEqual([]);
-				// The proxy refused the request, so no direct-socket catalog may slip in.
-				expect(JSON.parse(stdout)).toEqual({ modelIds: [] });
+				// The proxy received nothing...
+				expect(proxiedRequests).toEqual([]);
+				// ...the implicit endpoint received the bearer over the direct socket...
+				expect(endpointProbes).toEqual([{ pathname: "/v1/models", authorization: "Bearer omlx-proxy-probe-key" }]);
+				// ...and its catalog was published.
+				expect(JSON.parse(stdout)).toEqual({ modelIds: ["omlx-proxy-probe-model"] });
 			} finally {
 				endpointServer.stop(true);
 				proxyServer.stop(true);
@@ -8475,6 +8487,64 @@ describe("ModelRegistry", () => {
 					.filter(model => model.provider === "litellm")
 					.map(model => model.id),
 			).toContain(modelId);
+			await registry.dispose();
+		});
+
+		test("does not trust a loopback catalog row written before discovery dialed loopback directly", async () => {
+			// The base version wrote loopback rows with no transport component, and may have fetched them
+			// through an environment proxy. Under head such a row must not seed publication, must not
+			// survive as a failure fallback, and is replaced by the next direct fetch.
+			const legacyModelId = "proxy-injected-model";
+			const endpoint = "http://localhost:4000/v1";
+			const legacyModel: Model<"openai-completions"> = {
+				id: legacyModelId,
+				name: legacyModelId,
+				api: "openai-completions",
+				provider: "litellm",
+				baseUrl: endpoint,
+				reasoning: false,
+				input: ["text"],
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+				contextWindow: 128000,
+				maxTokens: 8192,
+			};
+			authStorage.setRuntimeApiKey("litellm", "legacy-litellm-key");
+			writeRawModelsJson({
+				litellm: { baseUrl: endpoint, api: "openai-completions", discovery: { type: "openai-models-list" } },
+			});
+			const evidence = authStorage.getProviderEvidenceGeneration("litellm", "legacy-litellm-key");
+			const legacy = configuredDiscoveryProvenance(evidence, endpoint, "openai-completions", { legacy: true });
+			writeModelCache("litellm", Date.now(), [legacyModel], true, "", cacheDbPath, [legacyModelId], legacy);
+			const litellmIds = (registry: ModelRegistry) =>
+				registry
+					.getAvailable()
+					.filter(model => model.provider === "litellm")
+					.map(model => model.id);
+
+			let respond = false;
+			let requests = 0;
+			using _hook = hookFetch(input => {
+				requests++;
+				if (!respond) throw new Error(`models-list unavailable: ${String(input)}`);
+				return Response.json({ data: [{ id: "direct-model" }] });
+			});
+			const registry = new ModelRegistry(authStorage, modelsJsonPath, Settings.isolated(), {
+				automaticRefresh: false,
+			});
+			// Not seeded at startup.
+			expect(litellmIds(registry)).not.toContain(legacyModelId);
+			// online-if-uncached does not treat it as cached, and a failed fetch does not fall back to it.
+			await registry.refreshProvider("litellm", "online-if-uncached");
+			expect(requests).toBe(1);
+			expect(litellmIds(registry)).not.toContain(legacyModelId);
+			// A successful direct fetch republishes under the current provenance.
+			respond = true;
+			await registry.refreshProvider("litellm", "online");
+			expect(litellmIds(registry)).toContain("direct-model");
+			expect(litellmIds(registry)).not.toContain(legacyModelId);
+			expect(readModelCache("litellm", 86_400_000, Date.now, cacheDbPath)?.dynamicModelProvenance).toBe(
+				configuredDiscoveryProvenance(evidence, endpoint, "openai-completions"),
+			);
 			await registry.dispose();
 		});
 
