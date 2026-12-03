@@ -28848,7 +28848,26 @@ export class AgentSession {
 		// as auth fallbacks when the current model has no usable credentials.
 		addCandidate(currentModel);
 		for (const role of MODEL_ROLE_IDS) {
-			addCandidate(this.#resolveRoleModelFull(role, availableModels, currentModel).model);
+			if (role === "default") {
+				// When a profile has been activated with a default model, use that profile's
+				// default entries for compaction candidates, not the global modelRoles.default.
+				const defaultChain = this.getConfiguredModelChainState("default");
+				if (defaultChain?.origin === "profile-activation") {
+					// Resolve from profile's default chain entries, not global default
+					const profileResolved = resolveModelRoleValue(defaultChain.entries, availableModels, {
+						settings: this.settings,
+						matchPreferences: { usageOrder: this.settings.getStorage()?.getModelUsageOrder() },
+						modelRegistry: this.#modelRegistry,
+						credentialSessionId: this.credentialSessionId,
+					});
+					addCandidate(profileResolved.model);
+				} else {
+					// No profile activation, use the normal path (global default or fallback)
+					addCandidate(this.#resolveRoleModelFull(role, availableModels, currentModel).model);
+				}
+			} else {
+				addCandidate(this.#resolveRoleModelFull(role, availableModels, currentModel).model);
+			}
 		}
 
 		return candidates;
@@ -28857,12 +28876,41 @@ export class AgentSession {
 		const currentModel = this.model;
 		if (currentModel && modelsAreEqual(candidate, currentModel)) return "active session model";
 		for (const role of MODEL_ROLE_IDS) {
-			const roleModel = this.#resolveRoleModelFull(
-				role,
-				this.#modelRegistry.getAvailable(this.credentialSessionId),
-				currentModel,
-			).model;
-			if (roleModel && modelsAreEqual(candidate, roleModel)) return `modelRoles.${role}`;
+			if (role === "default") {
+				// Check if this role is using a profile-activated default chain
+				const defaultChain = this.getConfiguredModelChainState("default");
+				if (defaultChain?.origin === "profile-activation") {
+					// Resolve from profile's default chain entries
+					const profileResolved = resolveModelRoleValue(
+						defaultChain.entries,
+						this.#modelRegistry.getAvailable(this.credentialSessionId),
+						{
+							settings: this.settings,
+							matchPreferences: { usageOrder: this.settings.getStorage()?.getModelUsageOrder() },
+							modelRegistry: this.#modelRegistry,
+							credentialSessionId: this.credentialSessionId,
+						},
+					);
+					if (profileResolved.model && modelsAreEqual(candidate, profileResolved.model)) {
+						return `modelRoles.${role} (profile: ${defaultChain.identity ?? "active"})`;
+					}
+				} else {
+					// No profile activation, use the normal path
+					const roleModel = this.#resolveRoleModelFull(
+						role,
+						this.#modelRegistry.getAvailable(this.credentialSessionId),
+						currentModel,
+					).model;
+					if (roleModel && modelsAreEqual(candidate, roleModel)) return `modelRoles.${role}`;
+				}
+			} else {
+				const roleModel = this.#resolveRoleModelFull(
+					role,
+					this.#modelRegistry.getAvailable(this.credentialSessionId),
+					currentModel,
+				).model;
+				if (roleModel && modelsAreEqual(candidate, roleModel)) return `modelRoles.${role}`;
+			}
 		}
 		return "configured compaction fallback";
 	}
