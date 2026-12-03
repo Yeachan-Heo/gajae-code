@@ -168,7 +168,8 @@ describe("describeCompactionCandidateFailures", () => {
 		for (const secret of ["First", "Last", "workspace", "settings.json", "alice", "s3cretpw"])
 			expect(error.message).not.toContain(secret);
 		expect(error.message).toContain("cannot read");
-		expect(error.message).toContain("retry later");
+		// The shared redactor owns Authorization headers and fails closed to the end of the value.
+		expect(error.message).toContain("upstream rejected Authorization:");
 	});
 
 	it("scrubs comma-bearing Windows paths and short keys after bare labels", () => {
@@ -211,13 +212,16 @@ describe("describeCompactionCandidateFailures", () => {
 		expect(error.message).toContain("upstream rejected");
 	});
 
-	it("redacts JSON credential values that contain escaped quotes", () => {
-		const error = describeCompactionCandidateFailures(
-			[{ model: "p/a", message: JSON.stringify({ password: 'prefix" hunter2', error: "denied" }) }],
-			new Error("final"),
-		);
-		expect(error.message).not.toContain("hunter2");
-		expect(error.message).toContain("denied");
+	it("redacts JSON credential values with escaped quotes whatever else the value contains", () => {
+		const prefixes = ["prefix", "Bearer abc", "Basic a:b", "https://x.example/p", "C:\\Users\\alice", "/home/alice"];
+		for (const prefix of prefixes) {
+			const error = describeCompactionCandidateFailures(
+				[{ model: "p/a", message: JSON.stringify({ password: `${prefix}" hunter2`, error: "denied" }) }],
+				new Error("final"),
+			);
+			expect(error.message, prefix).not.toContain("hunter2");
+			expect(error.message, prefix).toContain("denied");
+		}
 	});
 
 	it("scans a huge hostile provider body in bounded time", () => {
