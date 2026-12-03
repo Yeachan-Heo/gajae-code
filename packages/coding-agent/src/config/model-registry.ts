@@ -87,7 +87,8 @@ import type { AuthStorage, OAuthCredential } from "../session/auth-storage";
 import { writeExplicitOwnerOnlyTextSync } from "../session/session-storage";
 import type { ActiveSearchModelContext, WebSearchMode } from "../web/search/types";
 import { type BillingPath, deriveBillingPath } from "./billing-path";
-import { ConfigError, ConfigFile, type LoadResult } from "./config-file";
+import { absoluteConfigPath, ConfigError, ConfigFile, type LoadResult } from "./config-file";
+import { FileLockAcquireError, withFileLock } from "./file-lock";
 import { isAuthenticated, kNoAuth } from "./model-auth";
 import { type ConfiguredModelBindings, ModelBindingsApplier } from "./model-bindings-applier";
 import { ModelDiscoveryManager, type ProviderDiscoveryState } from "./model-discovery-manager";
@@ -4526,30 +4527,34 @@ export class ModelRegistry {
 			const where = first?.path.length ? `/${first.path.map(String).join("/")}` : "root";
 			throw new Error(`Custom model profile is invalid at ${where}: ${first?.message ?? "unknown schema error"}`);
 		}
-		const loaded = this.#modelsConfigFile.tryLoad();
-		if (loaded.status === "error") {
-			throw new Error(
-				`Cannot create custom model profile because ${this.#modelsConfigFile.path()} is invalid. Fix the existing config before saving a new preset.`,
-			);
-		}
-		const current = loaded.value ?? this.#modelsConfigFile.createDefault();
-		if (current.profiles?.[normalizedName] !== undefined) {
-			throw new Error(`Custom model profile already exists: ${normalizedName}. Choose a unique preset id.`);
-		}
-		const next: ModelsConfig = {
-			...current,
-			profiles: {
-				...(current.profiles ?? {}),
-				[normalizedName]: definition,
-			},
-		};
-		const checkedConfig = ModelsConfigSchema.safeParse(next);
-		if (!checkedConfig.success) {
-			const first = checkedConfig.error.issues[0];
-			const where = first?.path.length ? `/${first.path.map(String).join("/")}` : "root";
-			throw new Error(`Generated models config is invalid at ${where}: ${first?.message ?? "unknown schema error"}`);
-		}
-		await this.#writeCheckedModelsConfig(checkedConfig.data);
+		await this.#withModelsConfigLock(async configFile => {
+			const loaded = configFile.tryLoad();
+			if (loaded.status === "error") {
+				throw new Error(
+					`Cannot create custom model profile because ${this.#modelsConfigFile.path()} is invalid. Fix the existing config before saving a new preset.`,
+				);
+			}
+			const current = loaded.value ?? this.#modelsConfigFile.createDefault();
+			if (current.profiles?.[normalizedName] !== undefined) {
+				throw new Error(`Custom model profile already exists: ${normalizedName}. Choose a unique preset id.`);
+			}
+			const next: ModelsConfig = {
+				...current,
+				profiles: {
+					...(current.profiles ?? {}),
+					[normalizedName]: definition,
+				},
+			};
+			const checkedConfig = ModelsConfigSchema.safeParse(next);
+			if (!checkedConfig.success) {
+				const first = checkedConfig.error.issues[0];
+				const where = first?.path.length ? `/${first.path.map(String).join("/")}` : "root";
+				throw new Error(
+					`Generated models config is invalid at ${where}: ${first?.message ?? "unknown schema error"}`,
+				);
+			}
+			await this.#writeCheckedModelsConfig(configFile, checkedConfig.data);
+		});
 		const modelMapping = { ...definition.model_mapping };
 		const profile: ModelProfileDefinition = {
 			name: normalizedName,
@@ -4566,21 +4571,26 @@ export class ModelRegistry {
 		const nextDisplayName = displayName.trim();
 		if (!normalizedName) throw new Error("Profile name is required.");
 		if (!nextDisplayName) throw new Error("Profile display name is required.");
-		const { current, profile } = this.#loadCustomProfileForMutation(normalizedName, "rename");
-		const nextProfiles = {
-			...(current.profiles ?? {}),
-			[normalizedName]: {
-				...profile,
-				display_name: nextDisplayName,
-			},
-		};
-		const checkedConfig = ModelsConfigSchema.safeParse({ ...current, profiles: nextProfiles });
-		if (!checkedConfig.success) {
-			const first = checkedConfig.error.issues[0];
-			const where = first?.path.length ? `/${first.path.map(String).join("/")}` : "root";
-			throw new Error(`Generated models config is invalid at ${where}: ${first?.message ?? "unknown schema error"}`);
-		}
-		await this.#writeCheckedModelsConfig(checkedConfig.data);
+		const profile = await this.#withModelsConfigLock(async configFile => {
+			const { current, profile } = this.#loadCustomProfileForMutation(configFile, normalizedName, "rename");
+			const nextProfiles = {
+				...(current.profiles ?? {}),
+				[normalizedName]: {
+					...profile,
+					display_name: nextDisplayName,
+				},
+			};
+			const checkedConfig = ModelsConfigSchema.safeParse({ ...current, profiles: nextProfiles });
+			if (!checkedConfig.success) {
+				const first = checkedConfig.error.issues[0];
+				const where = first?.path.length ? `/${first.path.map(String).join("/")}` : "root";
+				throw new Error(
+					`Generated models config is invalid at ${where}: ${first?.message ?? "unknown schema error"}`,
+				);
+			}
+			await this.#writeCheckedModelsConfig(configFile, checkedConfig.data);
+			return profile;
+		});
 		const modelMapping = { ...profile.model_mapping };
 		return {
 			name: normalizedName,
@@ -4604,32 +4614,34 @@ export class ModelRegistry {
 			if (durableOwnership.marker.kind === "profile" && durableOwnership.marker.profile === normalizedName) {
 				throw new ModelProfileReplacementRequiredError(normalizedName);
 			}
-			const { current, profile } = this.#loadCustomProfileForMutation(normalizedName, "delete");
-			const nextProfiles = { ...(current.profiles ?? {}) };
-			delete nextProfiles[normalizedName];
-			const checkedConfig = ModelsConfigSchema.safeParse({
-				...current,
-				profiles: Object.keys(nextProfiles).length > 0 ? nextProfiles : undefined,
-			});
-			if (!checkedConfig.success) {
-				const first = checkedConfig.error.issues[0];
-				const where = first?.path.length ? `/${first.path.map(String).join("/")}` : "root";
-				throw new Error(
-					`Generated models config is invalid at ${where}: ${first?.message ?? "unknown schema error"}`,
-				);
-			}
-			await this.#writeCheckedModelsConfig(checkedConfig.data, () => {
-				// A settings write can claim this profile while the batch is suspended on
-				// the filesystem. The claim wins: refuse before the deletion reaches disk,
-				// otherwise the durable owner would point at a profile that no longer exists.
-				const live = this.#settings;
-				if (!live) return;
-				const currentOwnership = readDurableModelProfileOwnership(live);
-				if (currentOwnership.marker.kind === "profile" && currentOwnership.marker.profile === normalizedName) {
-					throw new ModelProfileReplacementRequiredError(normalizedName);
+			deletedProfile = await this.#withModelsConfigLock(async configFile => {
+				const { current, profile } = this.#loadCustomProfileForMutation(configFile, normalizedName, "delete");
+				const nextProfiles = { ...(current.profiles ?? {}) };
+				delete nextProfiles[normalizedName];
+				const checkedConfig = ModelsConfigSchema.safeParse({
+					...current,
+					profiles: Object.keys(nextProfiles).length > 0 ? nextProfiles : undefined,
+				});
+				if (!checkedConfig.success) {
+					const first = checkedConfig.error.issues[0];
+					const where = first?.path.length ? `/${first.path.map(String).join("/")}` : "root";
+					throw new Error(
+						`Generated models config is invalid at ${where}: ${first?.message ?? "unknown schema error"}`,
+					);
 				}
+				await this.#writeCheckedModelsConfig(configFile, checkedConfig.data, () => {
+					// A settings write can claim this profile while the batch is suspended on
+					// the filesystem. The claim wins: refuse before the deletion reaches disk,
+					// otherwise the durable owner would point at a profile that no longer exists.
+					const live = this.#settings;
+					if (!live) return;
+					const currentOwnership = readDurableModelProfileOwnership(live);
+					if (currentOwnership.marker.kind === "profile" && currentOwnership.marker.profile === normalizedName) {
+						throw new ModelProfileReplacementRequiredError(normalizedName);
+					}
+				});
+				return profile;
 			});
-			deletedProfile = profile;
 			return [];
 		});
 		if (!deletedProfile) throw new Error(`Model profile "${normalizedName}" was not deleted.`);
@@ -4637,10 +4649,11 @@ export class ModelRegistry {
 	}
 
 	#loadCustomProfileForMutation(
+		configFile: ConfigFile<ModelsConfig>,
 		normalizedName: string,
 		action: "rename" | "delete",
 	): { current: ModelsConfig; profile: ModelProfileConfig } {
-		const loaded = this.#modelsConfigFile.tryLoad();
+		const loaded = configFile.tryLoad();
 		if (loaded.status === "error") {
 			throw new Error(
 				`Cannot ${action} custom model profile because ${this.#modelsConfigFile.path()} is invalid. Fix the existing config before modifying presets.`,
@@ -4658,8 +4671,35 @@ export class ModelRegistry {
 		return { current, profile };
 	}
 
-	async #writeCheckedModelsConfig(config: ModelsConfig, beforeCommit?: () => void): Promise<void> {
-		const configPath = this.#modelsConfigFile.path();
+	/**
+	 * Run a models.yml read-modify-write under the lock provider setup and onboarding write under,
+	 * reading the file afresh inside it, so a concurrent setup write is not overwritten.
+	 * A relative models path is resolved once, against the cwd at save time, and the lock,
+	 * the read and the write all use that one absolute path.
+	 */
+	async #withModelsConfigLock<T>(mutate: (configFile: ConfigFile<ModelsConfig>) => Promise<T>): Promise<T> {
+		const configPath = absoluteConfigPath(this.#modelsConfigFile.path());
+		const configFile = this.#modelsConfigFile.relocate(configPath);
+		await fs.mkdir(path.dirname(configPath), { recursive: true, mode: 0o700 });
+		try {
+			return await withFileLock(configPath, async () => {
+				configFile.invalidate();
+				return mutate(configFile);
+			});
+		} catch (error) {
+			// The lock stayed held (another save in progress): a retryable message without the lock path.
+			if (error instanceof FileLockAcquireError)
+				throw new Error("Model settings are being saved; try again in a moment.");
+			throw error;
+		}
+	}
+
+	async #writeCheckedModelsConfig(
+		configFile: ConfigFile<ModelsConfig>,
+		config: ModelsConfig,
+		beforeCommit?: () => void,
+	): Promise<void> {
+		const configPath = configFile.path();
 		const parentPath = path.dirname(configPath);
 		await fs.mkdir(parentPath, { recursive: true, mode: 0o700 });
 		// The owner-only writer rejects a symlink in any path component and rejects
