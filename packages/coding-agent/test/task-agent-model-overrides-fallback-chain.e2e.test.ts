@@ -19,6 +19,9 @@ import { SessionManager } from "@gajae-code/coding-agent/session/session-manager
 import { runSubprocess, runSubprocessOnce } from "@gajae-code/coding-agent/task/executor";
 import type { TaskRoutingEvidence } from "@gajae-code/coding-agent/task/types";
 import { getAgentDir, hookFetch, setAgentDir, TempDir } from "@gajae-code/utils";
+import { routeDiscoveryThroughGlobalFetch } from "./helpers/discovery-through-fetch";
+
+routeDiscoveryThroughGlobalFetch();
 
 const selector = (model: Model) => `${model.provider}/${model.id}`;
 const discardedAttemptContent = "Discarded primary provisional content";
