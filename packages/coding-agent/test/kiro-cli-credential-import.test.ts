@@ -87,7 +87,6 @@ describe("Kiro CLI social credential discovery", () => {
 		const discovery = await discoverExternalCredentials({ homeDir, env: {}, platform: "darwin" });
 		const imports: string[] = [];
 		const summary = await runExternalCredentialAutoImport({
-			modelsPath: undefined,
 			authStorage: {
 				importCredentialIfAbsent: async provider => {
 					imports.push(provider);

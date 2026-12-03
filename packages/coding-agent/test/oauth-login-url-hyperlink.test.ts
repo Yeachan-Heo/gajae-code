@@ -128,9 +128,7 @@ async function renderLoginRows(
 		copyOAuthUrl: async () => {},
 		openInBrowser: () => {},
 		oauthManualInput: { waitForInput: async () => "", clear: () => {} },
-		session: {
-			modelRegistry: { authStorage, getModelProfiles: () => new Map(), getModelsConfigPath: () => undefined },
-		},
+		session: { modelRegistry: { authStorage, getModelProfiles: () => new Map() } },
 	} as unknown as InteractiveModeContext;
 
 	await new SelectorController(ctx).showOAuthSelector("login", "anthropic");

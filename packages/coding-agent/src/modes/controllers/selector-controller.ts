@@ -34,7 +34,6 @@ import { formatModelProfileDisplayLabel, recommendModelProfileForProvider } from
 import { GJC_MODEL_ASSIGNMENT_TARGETS, type GjcModelAssignmentTargetId } from "../../config/model-registry";
 import { formatModelSelectorValue } from "../../config/model-resolver";
 import { selectorHead } from "../../config/model-selector-value";
-import { loginWithModelsConfigLock } from "../../config/models-config-lock";
 import type { ModelProfileConfig } from "../../config/models-config-schema";
 import { type Settings, settings } from "../../config/settings";
 import type { SettingValue } from "../../config/settings-schema";
@@ -723,7 +722,6 @@ export class SelectorController {
 	async #handleCredentialImport(): Promise<void> {
 		this.ctx.showStatus("Scanning for existing Claude Code / Codex CLI / Kiro CLI credentials…");
 		const preview = await runExternalCredentialAutoImport({
-			modelsPath: undefined,
 			authStorage: {
 				importCredentialIfAbsent: async () => ({
 					inserted: false,
@@ -768,7 +766,6 @@ export class SelectorController {
 
 		const summary = await runExternalCredentialAutoImport({
 			authStorage: this.ctx.session.modelRegistry.authStorage,
-			modelsPath: this.ctx.session.modelRegistry.getModelsConfigPath(),
 			trigger: "bare-login",
 		});
 		await this.ctx.session.modelRegistry.refresh("online-if-uncached", this.ctx.session.credentialSessionId);
@@ -2908,10 +2905,7 @@ export class SelectorController {
 			this.ctx.showStatus("Checking the local OpenCodex proxy…");
 		}
 		try {
-			// Only the final credential store takes the models.yml lock provider setup commits under.
-			await loginWithModelsConfigLock(
-				this.ctx.session.modelRegistry.authStorage,
-				this.ctx.session.modelRegistry.getModelsConfigPath(),
+			await this.ctx.session.modelRegistry.authStorage.login(
 				providerId as OAuthProvider,
 				{
 					onAuth: (info: { url: string; instructions?: string }) => {
@@ -3203,7 +3197,6 @@ export class SelectorController {
 				this.ctx.showWarning(CREDENTIAL_AUTO_IMPORT_STATE_UNREADABLE_WARNING);
 			} else if (stateRead && !isCredentialAutoImportStateResolvedForVersion(stateRead.state, VERSION)) {
 				const preview = await runExternalCredentialAutoImport({
-					modelsPath: undefined,
 					authStorage: {
 						importCredentialIfAbsent: async () => ({
 							inserted: false,
@@ -3241,7 +3234,6 @@ export class SelectorController {
 						} else {
 							const summary = await runExternalCredentialAutoImport({
 								authStorage: this.ctx.session.modelRegistry.authStorage,
-								modelsPath: this.ctx.session.modelRegistry.getModelsConfigPath(),
 								trigger: "bare-login",
 								discover: options.externalCredentialDiscover,
 							});

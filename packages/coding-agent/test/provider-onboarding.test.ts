@@ -1264,11 +1264,10 @@ describe("provider onboarding precommit cancellation", () => {
 			},
 		});
 		await Bun.write(modelsPath, original);
-		// The pasted key is published through the conditional store write.
-		const underlyingSet = authStorage.setApiKeyUnlessSignedIn.bind(authStorage);
+		const underlyingSet = authStorage.set.bind(authStorage);
 		const setSpy = vi
-			.spyOn(authStorage, "setApiKeyUnlessSignedIn")
-			.mockImplementation(async (...args: Parameters<AuthStorage["setApiKeyUnlessSignedIn"]>) => {
+			.spyOn(authStorage, "set")
+			.mockImplementation(async (...args: Parameters<AuthStorage["set"]>) => {
 				await underlyingSet(...args);
 				throw new Error("broker echoed sk-new-secret");
 			});
@@ -1308,7 +1307,7 @@ describe("provider onboarding precommit cancellation", () => {
 		});
 		await Bun.write(modelsPath, original);
 		const publishError = new Error("credential authority unavailable");
-		const setSpy = vi.spyOn(authStorage, "setApiKeyUnlessSignedIn").mockRejectedValue(publishError);
+		const setSpy = vi.spyOn(authStorage, "set").mockRejectedValue(publishError);
 		try {
 			await expect(
 				addApiCompatibleProvider({

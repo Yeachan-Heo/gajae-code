@@ -4252,6 +4252,18 @@ export class AuthStorage {
 		return true;
 	}
 
+	/**
+	 * Resolve every stored `!command` API key of the provider once (running the commands), so
+	 * {@link getStoredApiKeyUsability} is known for each row. Literal keys need no resolution.
+	 */
+	async resolveStoredApiKeys(provider: string): Promise<void> {
+		const storageProvider = resolveOAuthStorageProvider(provider);
+		for (const entry of this.#getStoredCredentials(storageProvider)) {
+			if (entry.credential.type !== "api_key" || !entry.credential.key.startsWith("!")) continue;
+			await this.#resolveStoredApiKey(storageProvider, entry.credential.key).catch(() => undefined);
+		}
+	}
+
 	#toSnapshotEntries(provider: string, stored: StoredAuthCredential[]): AuthCredentialSnapshotEntry[] {
 		return stored.map(entry => {
 			const persisted = entry.credential;
@@ -4641,10 +4653,9 @@ export class AuthStorage {
 		options: OAuthLoginOptions = {},
 	): Promise<void> {
 		let credentials: OAuthCredentials;
-		const persist = options.persist ?? (write => write());
 		const saveApiKeyCredential = async (apiKey: string): Promise<void> => {
 			const newCredential: ApiKeyCredential = { type: "api_key", key: apiKey };
-			await persist(() => this.set(provider, newCredential));
+			await this.set(provider, newCredential);
 		};
 		const manualCodeInput = () =>
 			ctrl.onPrompt({ message: "Paste the authorization code (or full redirect URL):", kind: "code" });
@@ -4735,7 +4746,7 @@ export class AuthStorage {
 				// provider can pick them up without a separate provider configuration.
 				const deviceCredentials = await loginOpenAICodexDevice(ctrl);
 				const newCredential: OAuthCredential = { type: "oauth", ...deviceCredentials };
-				await persist(() => this.#upsertOAuthCredential("openai-codex", newCredential));
+				await this.#upsertOAuthCredential("openai-codex", newCredential);
 				return;
 			}
 			case "gitlab-duo": {
@@ -5064,10 +5075,10 @@ export class AuthStorage {
 			const existingOAuthCredentials = this.#getCredentialsForProvider(provider).filter(
 				(credential): credential is OAuthCredential => credential.type === "oauth",
 			);
-			await persist(() => this.set(provider, [...existingOAuthCredentials, newCredential]));
+			await this.set(provider, [...existingOAuthCredentials, newCredential]);
 			return;
 		}
-		await persist(() => this.#upsertOAuthCredential(provider, newCredential));
+		await this.#upsertOAuthCredential(provider, newCredential);
 	}
 
 	/**

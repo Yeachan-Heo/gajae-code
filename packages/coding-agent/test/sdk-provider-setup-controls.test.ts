@@ -6,17 +6,11 @@ import { Agent } from "@gajae-code/agent-core";
 import { getProviderAuthDescriptor, listProviderAuthDescriptors } from "@gajae-code/ai/core";
 import { readModelCache } from "@gajae-code/ai/model-cache";
 import type { ConfigFile } from "@gajae-code/coding-agent/config/config-file";
-import * as fileLock from "@gajae-code/coding-agent/config/file-lock";
-import { type FileLockOptions, withFileLock } from "@gajae-code/coding-agent/config/file-lock";
+import { withFileLock } from "@gajae-code/coding-agent/config/file-lock";
 import { ModelRegistry, ModelsConfigFile } from "@gajae-code/coding-agent/config/model-registry";
-import { loginWithModelsConfigLock } from "@gajae-code/coding-agent/config/models-config-lock";
-import type { ModelsConfig } from "@gajae-code/coding-agent/config/models-config-schema";
+import type { ModelProfileConfig, ModelsConfig } from "@gajae-code/coding-agent/config/models-config-schema";
 import { resolveConfigValue } from "@gajae-code/coding-agent/config/resolve-config-value";
 import { Settings } from "@gajae-code/coding-agent/config/settings";
-import {
-	AuthorizationControls,
-	type AuthorizationFlowState,
-} from "@gajae-code/coding-agent/sdk/authorization-controls";
 import {
 	PROVIDER_ENDPOINT_PROVIDERS,
 	type ProviderEndpointState,
@@ -26,7 +20,6 @@ import {
 import { AgentSession } from "@gajae-code/coding-agent/session/agent-session";
 import { AuthStorage } from "@gajae-code/coding-agent/session/auth-storage";
 import { SessionManager } from "@gajae-code/coding-agent/session/session-manager";
-import { runExternalCredentialAutoImport } from "@gajae-code/coding-agent/setup/credential-auto-import";
 import { hookFetch } from "@gajae-code/utils";
 import { YAML } from "bun";
 
@@ -280,14 +273,29 @@ describe("SDK secure-local provider setup controls", () => {
 			((await controls.execute("provider.presets.list", {})) as ProviderPresetSummary[]).find(
 				preset => preset.id === "minimax",
 			);
+		const resolveAll = auth.resolveStoredApiKeys.bind(auth);
+		let resolutions = 0;
+		const resolveSpy = spyOn(auth, "resolveStoredApiKeys").mockImplementation(async provider => {
+			resolutions++;
+			return resolveAll(provider);
+		});
+		restore.push(() => resolveSpy.mockRestore());
 		for (const key of ["!true", "!exit 3"]) {
 			await auth.set("minimax-code", { type: "api_key", key });
-			expect(await minimax()).toMatchObject({ needsKey: true, keyStored: false });
+			// The query runs no command: an unresolved command key still counts as stored.
+			expect(await minimax()).toMatchObject({ needsKey: false, keyStored: true });
+			expect(resolutions).toBe(0);
+			// The add resolves it, finds nothing, and refuses.
 			await expect(controls.execute("provider.preset.add", { presetId: "minimax" })).rejects.toMatchObject({
 				code: "invalid_input",
 				message: "This preset needs an API key.",
 			});
+			expect(resolutions).toBe(1);
+			resolutions = 0;
 			expect(await Bun.file(modelsPath).exists()).toBe(false);
+			// Once known to yield nothing, the query reports it from the cached result.
+			expect(await minimax()).toMatchObject({ needsKey: true, keyStored: false });
+			expect(resolutions).toBe(0);
 		}
 		await auth.set("minimax-code", { type: "api_key", key: "!printf sk-from-command" });
 		expect(await minimax()).toMatchObject({ needsKey: false, keyStored: true });
@@ -943,6 +951,28 @@ describe("SDK secure-local provider setup controls", () => {
 			models: ["m"],
 		});
 		expect((await models())["local-dot"]).toMatchObject({ baseUrl: "http://localhost.:9/v1" });
+		// Plain http on a `*.localhost` name stays accepted (as `gjc setup provider` accepted it), for
+		// custom providers and endpoint providers other than oMLX/Rapid-MLX (refused above).
+		await controls.execute("provider.custom.add", {
+			id: "local-name",
+			compatibility: "openai",
+			baseUrl: "http://models.localhost:9/v1",
+			apiKey: "sk-local",
+			models: ["m"],
+		});
+		expect((await models())["local-name"]).toMatchObject({ baseUrl: "http://models.localhost:9/v1" });
+		expect(
+			await controls.execute("provider.endpoint.set", {
+				provider: "litellm",
+				values: { baseUrl: "http://proxy.localhost:4000/v1" },
+			}),
+		).toMatchObject({ saved: true });
+		await expect(
+			controls.execute("provider.endpoint.set", {
+				provider: "omlx",
+				values: { baseUrl: "http://models.localhost:8080/v1" },
+			}),
+		).rejects.toMatchObject({ code: "invalid_input" });
 	});
 
 	it("requires a key for a remote vLLM or SGLang endpoint and never writes auth: none there", async () => {
@@ -1029,10 +1059,11 @@ describe("SDK secure-local provider setup controls", () => {
 	});
 
 	it("counts a credential declaration for a remote vLLM endpoint only when a key resolves", async () => {
-		const set = () =>
+		const set = (extra: Record<string, unknown> = {}) =>
 			controls.execute("provider.endpoint.set", {
 				provider: "vllm",
 				values: { baseUrl: "https://vllm.example.test/v1" },
+				...extra,
 			});
 		for (const declaration of [{ credential: "store" }, { apiKeyEnv: "VLLM_REMOTE_KEY" }]) {
 			await Bun.write(
@@ -1043,7 +1074,9 @@ describe("SDK secure-local provider setup controls", () => {
 			expect((await models()).vllm).toEqual({ baseUrl: "http://127.0.0.1:1/v1", ...declaration });
 		}
 		process.env.VLLM_REMOTE_KEY = "remote-key-value";
-		expect(await set()).toMatchObject({ saved: true });
+		// The entry's key now resolves and would follow it to the remote address: an explicit choice.
+		await expect(set()).rejects.toMatchObject({ code: "credential_rebind_required" });
+		expect(await set({ keepStoredKey: true })).toMatchObject({ saved: true });
 		expect((await models()).vllm).toMatchObject({
 			baseUrl: "https://vllm.example.test/v1",
 			apiKeyEnv: "VLLM_REMOTE_KEY",
@@ -1052,7 +1085,8 @@ describe("SDK secure-local provider setup controls", () => {
 		// The runtime sends an `apiKey` with no matching env var as the literal key, whatever it looks like.
 		for (const apiKey of ["sk-literal-remote", "MYKEY123"]) {
 			await Bun.write(modelsPath, YAML.stringify({ providers: { vllm: { apiKey } } }));
-			expect(await set()).toMatchObject({ saved: true });
+			await expect(set()).rejects.toMatchObject({ code: "credential_rebind_required" });
+			expect(await set({ keepStoredKey: true })).toMatchObject({ saved: true });
 		}
 	});
 
@@ -1234,6 +1268,120 @@ describe("SDK secure-local provider setup controls", () => {
 		expect(await Bun.file(modelsPath).text()).toBe(original);
 	});
 
+	it("treats a key kept in the models.yml entry like a stored key when the address moves", async () => {
+		const litellmAt = (entry: Record<string, unknown>) =>
+			Bun.write(
+				modelsPath,
+				YAML.stringify({ providers: { litellm: { baseUrl: "https://a.litellm.example.test/v1", ...entry } } }),
+			);
+		const move = (extra: Record<string, unknown> = {}) =>
+			controls.execute("provider.endpoint.set", {
+				provider: "litellm",
+				values: { baseUrl: "https://b.litellm.example.test/v1" },
+				...extra,
+			});
+		// A literal apiKey kept in the entry would follow it to the new origin.
+		await litellmAt({ apiKey: "sk-in-entry" });
+		await expect(move()).rejects.toMatchObject({ code: "credential_rebind_required" });
+		expect(await move({ keepStoredKey: true })).toMatchObject({ saved: true });
+		// So would an apiKeyEnv that resolves; one that is unset carries nothing.
+		await litellmAt({ apiKeyEnv: "LITELLM_API_KEY" });
+		process.env.LITELLM_API_KEY = "sk-from-env";
+		await expect(move()).rejects.toMatchObject({ code: "credential_rebind_required" });
+		delete process.env.LITELLM_API_KEY;
+		expect(await move()).toMatchObject({ saved: true });
+		// A keyless preset replace writes the same env reference again, so it carries that key too...
+		await litellmAt({ apiKeyEnv: "LITELLM_API_KEY", api: "openai-completions" });
+		process.env.LITELLM_API_KEY = "sk-from-env";
+		await expect(
+			controls.execute("provider.preset.add", {
+				presetId: "litellm",
+				baseUrl: "https://b.litellm.example.test/v1",
+				replace: true,
+			}),
+		).rejects.toMatchObject({ code: "credential_rebind_required" });
+		// ...while a replace with a new key stores that key for the new address.
+		expect(
+			await controls.execute("provider.preset.add", {
+				presetId: "litellm",
+				baseUrl: "https://b.litellm.example.test/v1",
+				apiKey: "sk-new-for-b",
+				replace: true,
+			}),
+		).toMatchObject({ saved: true });
+	});
+
+	it("compares a stored key's move against the endpoint in effect (Azure: env ahead of models.yml)", async () => {
+		await auth.set("azure-openai", { type: "api_key", key: "sk-azure-stored" });
+		await Bun.write(
+			modelsPath,
+			YAML.stringify({ providers: { "azure-openai": { baseUrl: "https://yml.openai.azure.com/openai/v1" } } }),
+		);
+		process.env.AZURE_OPENAI_BASE_URL = "https://env.openai.azure.com/openai/v1";
+		// The key is in use with the env address, so writing that address down is not a move.
+		expect(
+			await controls.execute("provider.endpoint.set", {
+				provider: "azure-openai",
+				values: { baseUrl: "https://env.openai.azure.com/openai/v1" },
+			}),
+		).toMatchObject({ saved: true, shadowedBy: "env" });
+		await expect(
+			controls.execute("provider.endpoint.set", {
+				provider: "azure-openai",
+				values: { baseUrl: "https://other.openai.azure.com/openai/v1" },
+			}),
+		).rejects.toMatchObject({ code: "credential_rebind_required" });
+	});
+
+	it("does not count a stored key command that yields nothing for a remote vLLM endpoint", async () => {
+		const remote = { provider: "vllm", values: { baseUrl: "https://gpu.example.test/v1" }, keepStoredKey: true };
+		for (const key of ["!true", "!exit 3"]) {
+			await auth.set("vllm", { type: "api_key", key });
+			await expect(controls.execute("provider.endpoint.set", remote)).rejects.toMatchObject({
+				code: "credential_required",
+			});
+			expect(await Bun.file(modelsPath).exists()).toBe(false);
+		}
+		await auth.set("vllm", { type: "api_key", key: "!printf sk-vllm-from-command" });
+		expect(await controls.execute("provider.endpoint.set", remote)).toMatchObject({ saved: true });
+		expect((await models()).vllm).toMatchObject({ baseUrl: "https://gpu.example.test/v1" });
+		expect((await models()).vllm?.auth).toBeUndefined();
+	});
+
+	it("runs stored key commands only before the models.yml lock; a row added inside it counts as no key", async () => {
+		const lockHeld = () =>
+			fs.stat(`${modelsPath}.lock`).then(
+				() => true,
+				() => false,
+			);
+		const resolveAll = auth.resolveStoredApiKeys.bind(auth);
+		const resolvedUnderLock: boolean[] = [];
+		const resolveSpy = spyOn(auth, "resolveStoredApiKeys").mockImplementation(async provider => {
+			resolvedUnderLock.push(await lockHeld());
+			return resolveAll(provider);
+		});
+		restore.push(() => resolveSpy.mockRestore());
+		await auth.set("vllm", { type: "api_key", key: "!true" });
+		// A peer replaces it with a working command key just after this call took the lock.
+		const peer = await AuthStorage.create(path.join(dir, "auth.db"), { configValueResolver: resolveConfigValue });
+		restore.push(() => peer.close());
+		const reload = auth.reload.bind(auth);
+		const reloadSpy = spyOn(auth, "reload").mockImplementationOnce(async () => {
+			await peer.set("vllm", { type: "api_key", key: "!printf sk-added-inside-the-lock" });
+			await reload();
+		});
+		restore.push(() => reloadSpy.mockRestore());
+		await expect(
+			controls.execute("provider.endpoint.set", {
+				provider: "vllm",
+				values: { baseUrl: "https://gpu.example.test/v1" },
+				keepStoredKey: true,
+			}),
+		).rejects.toMatchObject({ code: "credential_required" });
+		expect(resolvedUnderLock.length).toBeGreaterThan(0);
+		expect(resolvedUnderLock.every(held => !held)).toBe(true);
+	});
+
 	it("refuses only the redacted write-back of an env address that has a query", async () => {
 		// endpoint.get shows the env URL without its query; saving that back must not drop it silently.
 		process.env.OLLAMA_BASE_URL = "http://127.0.0.1:11434?tenant=a";
@@ -1296,264 +1444,117 @@ describe("SDK secure-local provider setup controls", () => {
 			expect(await Bun.file(modelsPath).exists()).toBe(false);
 		});
 
-		it("makes auth.apiKey.store wait for the lock", async () => {
-			const authorization = new AuthorizationControls(session);
-			restore.push(() => void authorization.close());
-			const release = await holdLock();
-			const pending = authorization.execute("auth.apiKey.store", { provider: "litellm", key: "sk-fenced" });
-			await Bun.sleep(50);
-			expect(auth.get("litellm")).toBeUndefined();
-			await release();
-			expect(await pending).toMatchObject({ saved: true });
-			expect(auth.get("litellm")).toEqual({ type: "api_key", key: "sk-fenced" });
+		const profile: ModelProfileConfig = {
+			display_name: "Fenced",
+			required_providers: ["litellm"],
+			model_mapping: { default: "litellm/some-model" },
+		};
+		const movedLitellm = "https://moved.litellm.example.test/v1";
+		const savedDocument = async () =>
+			YAML.parse(await Bun.file(modelsPath).text()) as {
+				providers?: Record<string, { baseUrl?: string }>;
+				profiles?: Record<string, unknown>;
+			};
+
+		it("keeps a profile saved while endpoint.set awaits inside its models.yml update", async () => {
+			const inside = Promise.withResolvers<void>();
+			const gate = Promise.withResolvers<void>();
+			const reload = auth.reload.bind(auth);
+			const reloadSpy = spyOn(auth, "reload").mockImplementationOnce(async () => {
+				inside.resolve();
+				await gate.promise;
+				await reload();
+			});
+			restore.push(() => reloadSpy.mockRestore());
+			const moved = controls.execute("provider.endpoint.set", {
+				provider: "litellm",
+				values: { baseUrl: movedLitellm },
+			});
+			await inside.promise;
+			const saved = registry.saveCustomModelProfile("during-endpoint", profile);
+			await Bun.sleep(100);
+			// The profile save waits for the lock endpoint.set holds...
+			expect(await Bun.file(modelsPath).exists()).toBe(false);
+			gate.resolve();
+			await moved;
+			await saved;
+			// ...and both changes end up in models.yml.
+			const document = await savedDocument();
+			expect(document.providers?.litellm?.baseUrl).toBe(movedLitellm);
+			expect(document.profiles?.["during-endpoint"]).toMatchObject({ display_name: "Fenced" });
 		});
 
-		/** Starts an auth.start LiteLLM key flow and returns it at its key prompt. */
-		async function litellmKeyPrompt(authorization: AuthorizationControls) {
-			const read = async (flowId: string) =>
-				(await authorization.execute("auth.read", { flowId })) as AuthorizationFlowState;
-			const started = (await authorization.execute("auth.start", { provider: "litellm" })) as AuthorizationFlowState;
-			for (let attempt = 0; attempt < 500; attempt += 1) {
-				const state = await read(started.id);
-				if (state.status === "waiting" && state.prompt) {
-					const promptId = state.prompt.id;
-					return {
-						answer: (value: string) =>
-							authorization.execute("auth.answer", { flowId: started.id, promptId, value }),
-						until: async (predicate: (state: AuthorizationFlowState) => boolean) => {
-							for (let poll = 0; poll < 2000; poll += 1) {
-								const next = await read(started.id);
-								if (predicate(next)) return next;
-								await Bun.sleep(5);
-							}
-							throw new Error("Authorization flow did not settle");
-						},
-						cancel: () => authorization.execute("auth.cancel", { flowId: started.id }),
-					};
+		it("merges into the document as it is after its awaited check, refusing if the provider moved", async () => {
+			// An outside edit (no lock) during endpoint.set's awaited callback: an unrelated change survives...
+			const outsideEdit = async (providers: Record<string, unknown>) => {
+				const inside = Promise.withResolvers<void>();
+				const gate = Promise.withResolvers<void>();
+				const reload = auth.reload.bind(auth);
+				const reloadSpy = spyOn(auth, "reload").mockImplementationOnce(async () => {
+					inside.resolve();
+					await gate.promise;
+					await reload();
+				});
+				const pending = controls
+					.execute("provider.endpoint.set", { provider: "litellm", values: { baseUrl: movedLitellm } })
+					.catch((error: unknown) => error);
+				await inside.promise;
+				await Bun.write(modelsPath, YAML.stringify({ providers }));
+				gate.resolve();
+				const result = await pending;
+				reloadSpy.mockRestore();
+				return result;
+			};
+			expect(await outsideEdit({ other: { baseUrl: "https://other.example.test/v1" } })).toMatchObject({
+				saved: true,
+			});
+			expect((await savedDocument()).providers).toMatchObject({
+				other: { baseUrl: "https://other.example.test/v1" },
+				litellm: { baseUrl: movedLitellm },
+			});
+			// ...while a change to the same provider refuses the write (busy, retryable) and keeps the edit.
+			const edited = { litellm: { baseUrl: "https://hand-edited.example.test/v1" } };
+			expect(await outsideEdit(edited)).toMatchObject({ code: "busy" });
+			expect((await savedDocument()).providers).toEqual(edited);
+		});
+
+		it("keeps an endpoint change made while a profile save is mid-write", async () => {
+			const entered = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			const realpath = fs.realpath;
+			let paused = false;
+			const realpathSpy = spyOn(fs, "realpath").mockImplementation((async (target, options) => {
+				// The profile writer resolves the models directory right before writing, after reading under
+				// the lock (lock acquisition resolves it too, so wait until the lock file exists).
+				const locked = await fs.stat(`${modelsPath}.lock`).then(
+					() => true,
+					() => false,
+				);
+				if (!paused && locked && target === dir) {
+					paused = true;
+					entered.resolve();
+					await release.promise;
 				}
-				await Bun.sleep(2);
-			}
-			throw new Error("LiteLLM login did not prompt for a key");
-		}
-
-		it("makes an auth.start key flow wait for the lock only at the final store", async () => {
-			const authorization = new AuthorizationControls(session);
-			restore.push(() => void authorization.close());
-			const release = await holdLock();
-			// The interactive steps run while the lock is held; only the store waits.
-			const flow = await litellmKeyPrompt(authorization);
-			await flow.answer("sk-flow-fenced");
-			await Bun.sleep(100);
-			expect(auth.get("litellm")).toBeUndefined();
-			await release();
-			expect(await flow.until(state => state.status === "stored")).toMatchObject({ stored: true });
-			expect(auth.get("litellm")).toEqual({ type: "api_key", key: "sk-flow-fenced" });
-		});
-
-		it("keeps a sign-in's key when provider setup holds the lock past the default wait", async () => {
-			const authorization = new AuthorizationControls(session);
-			restore.push(() => void authorization.close());
-			const release = await holdLock();
-			const flow = await litellmKeyPrompt(authorization);
-			await flow.answer("sk-flow-patient");
-			// Longer than the ~5 s default acquisition budget that auth.apiKey.store uses.
-			await Bun.sleep(6_000);
-			expect(auth.get("litellm")).toBeUndefined();
-			await release();
-			expect(await flow.until(state => state.status === "stored")).toMatchObject({ stored: true });
-			expect(auth.get("litellm")).toEqual({ type: "api_key", key: "sk-flow-patient" });
-		}, 30_000);
-
-		it("ends a sign-in as busy, not unknown, when the lock stays held through the patient wait", async () => {
-			const authorization = new AuthorizationControls(session);
-			restore.push(() => void authorization.close());
-			const flow = await litellmKeyPrompt(authorization);
-			const waits: (FileLockOptions | undefined)[] = [];
-			const lock = spyOn(fileLock, "withFileLock").mockImplementation(async (filePath, _write, options) => {
-				waits.push(options);
-				throw new fileLock.FileLockAcquireError(filePath, `${filePath}.lock`, 300, "peer");
-			});
-			restore.push(() => lock.mockRestore());
-			await flow.answer("sk-flow-held");
-			expect(await flow.until(state => state.status === "error")).toMatchObject({ errorCode: "busy" });
-			expect(auth.get("litellm")).toBeUndefined();
-			// The sign-in's store waits ~30 s (not the ~5 s default) and can still be cancelled.
-			expect(waits).toHaveLength(1);
-			expect((waits[0]?.retries ?? 0) * (waits[0]?.retryDelayMs ?? 0)).toBeGreaterThanOrEqual(30_000);
-			expect(waits[0]?.signal).toBeInstanceOf(AbortSignal);
-		});
-
-		it("writes nothing for a key flow cancelled while it waits for the lock", async () => {
-			const authorization = new AuthorizationControls(session);
-			restore.push(() => void authorization.close());
-			const release = await holdLock();
-			const flow = await litellmKeyPrompt(authorization);
-			await flow.answer("sk-flow-cancelled");
-			await Bun.sleep(50);
-			await flow.cancel();
-			await release();
-			await flow.until(state => state.status === "cancelled");
-			await Bun.sleep(50);
-			expect(auth.get("litellm")).toBeUndefined();
-		});
-
-		it("serializes an auth.start key store behind an endpoint.set commit", async () => {
-			const authorization = new AuthorizationControls(session);
-			restore.push(() => void authorization.close());
-			const flow = await litellmKeyPrompt(authorization);
-			// Park endpoint.set inside the lock, right where it re-reads the credential store.
-			const inside = Promise.withResolvers<void>();
-			const gate = Promise.withResolvers<void>();
-			const reload = auth.reload.bind(auth);
-			const reloadSpy = spyOn(auth, "reload").mockImplementationOnce(async () => {
-				inside.resolve();
-				await gate.promise;
-				await reload();
-			});
-			restore.push(() => reloadSpy.mockRestore());
-			const storedOver: unknown[] = [];
-			const set = auth.set.bind(auth);
-			const setSpy = spyOn(auth, "set").mockImplementation(async (provider, credential) => {
-				storedOver.push((await models()).litellm?.baseUrl);
-				return set(provider, credential);
-			});
-			restore.push(() => setSpy.mockRestore());
+				const encoding = typeof options === "string" ? options : options?.encoding;
+				return encoding === "buffer" ? realpath(target, { encoding: "buffer" }) : realpath(target, { encoding });
+			}) as typeof fs.realpath);
+			restore.push(() => realpathSpy.mockRestore());
+			const saving = registry.saveCustomModelProfile("mid-write", profile);
+			await entered.promise;
 			const moved = controls.execute("provider.endpoint.set", {
 				provider: "litellm",
-				values: { baseUrl: "https://moved.litellm.example.test/v1" },
-			});
-			await inside.promise;
-			await flow.answer("sk-raced");
-			await Bun.sleep(100);
-			// endpoint.set decided "no stored key" and holds the lock, so the key must not land yet.
-			expect(auth.get("litellm")).toBeUndefined();
-			gate.resolve();
-			expect(await moved).toMatchObject({ provider: "litellm", saved: true });
-			await flow.until(state => state.status === "stored");
-			// The key was written only after the endpoint change was committed.
-			expect(storedOver).toEqual(["https://moved.litellm.example.test/v1"]);
-			expect(auth.get("litellm")).toEqual({ type: "api_key", key: "sk-raced" });
-		});
-
-		it("serializes a TUI /login key store behind an endpoint.set commit, then applies the rebind rule", async () => {
-			// Park endpoint.set inside the lock, right where it re-reads the credential store.
-			const inside = Promise.withResolvers<void>();
-			const gate = Promise.withResolvers<void>();
-			const reload = auth.reload.bind(auth);
-			const reloadSpy = spyOn(auth, "reload").mockImplementationOnce(async () => {
-				inside.resolve();
-				await gate.promise;
-				await reload();
-			});
-			restore.push(() => reloadSpy.mockRestore());
-			const storedOver: unknown[] = [];
-			const set = auth.set.bind(auth);
-			const setSpy = spyOn(auth, "set").mockImplementation(async (provider, credential) => {
-				storedOver.push((await models()).litellm?.baseUrl);
-				return set(provider, credential);
-			});
-			restore.push(() => setSpy.mockRestore());
-			const moved = controls.execute("provider.endpoint.set", {
-				provider: "litellm",
-				values: { baseUrl: "https://moved.litellm.example.test/v1" },
-			});
-			await inside.promise;
-			// The same call the TUI's /login makes: the prompt answers at once, the store is fenced.
-			const login = loginWithModelsConfigLock(auth, registry.getModelsConfigPath(), "litellm", {
-				onAuth: () => {},
-				onPrompt: async () => "sk-tui-login",
+				values: { baseUrl: movedLitellm },
 			});
 			await Bun.sleep(100);
-			expect(auth.get("litellm")).toBeUndefined();
-			gate.resolve();
-			expect(await moved).toMatchObject({ provider: "litellm", saved: true });
-			await login;
-			expect(storedOver).toEqual(["https://moved.litellm.example.test/v1"]);
-			expect(auth.get("litellm")).toEqual({ type: "api_key", key: "sk-tui-login" });
-			// The key is now bound to the new address: the next move needs explicit consent.
-			await expect(
-				controls.execute("provider.endpoint.set", {
-					provider: "litellm",
-					values: { baseUrl: "https://other.litellm.example.test/v1" },
-				}),
-			).rejects.toMatchObject({ code: "credential_rebind_required" });
-		});
-
-		it("makes a CLI credential import wait for the lock", async () => {
-			const release = await holdLock();
-			const expires = Date.now() + 3_600_000;
-			const imported = runExternalCredentialAutoImport({
-				authStorage: auth,
-				modelsPath: registry.getModelsConfigPath(),
-				trigger: "setup-cli",
-				discover: async () => ({
-					importable: [
-						{
-							provider: "openai-codex",
-							origin: "codex-file",
-							source: "~/.codex/auth.json",
-							kind: "oauth",
-							identity: { accountId: "acct-cli" },
-							expiresAt: expires,
-							redactedToken: "eyJh…abcd",
-							credential: {
-								type: "oauth",
-								access: "secret-cli-import",
-								refresh: "secret-cli-refresh",
-								expires,
-								accountId: "acct-cli",
-							},
-						},
-					],
-					skipped: [],
-					environment: [],
-				}),
-			});
-			await Bun.sleep(100);
-			expect(auth.get("openai-codex")).toBeUndefined();
-			await release();
-			expect((await imported).imported.map(credential => credential.provider)).toEqual(["openai-codex"]);
-			expect(auth.get("openai-codex")).toMatchObject({ type: "oauth", access: "secret-cli-import" });
-		});
-
-		it("reports busy when the lock stays held past its acquisition budget", async () => {
-			const authorization = new AuthorizationControls(session);
-			restore.push(() => void authorization.close());
-			const release = await holdLock();
-			try {
-				await expect(
-					authorization.execute("auth.apiKey.store", { provider: "litellm", key: "sk-held" }),
-				).rejects.toMatchObject({ code: "busy" });
-				expect(auth.get("litellm")).toBeUndefined();
-			} finally {
-				await release();
-			}
-		}, 30_000);
-
-		it("stores the key where the lock cannot be created (read-only config directory)", async () => {
-			const readOnly = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-sdk-readonly-config-"));
-			const readOnlyRegistry = new ModelRegistry(auth, path.join(readOnly, "models.yml"), Settings.isolated());
-			const readOnlySession = new AgentSession({
-				agent: new Agent({ initialState: { systemPrompt: ["Test"], tools: [], messages: [] } }),
-				sessionManager: SessionManager.inMemory(),
-				settings: Settings.isolated(),
-				modelRegistry: readOnlyRegistry,
-			});
-			const refresh = spyOn(readOnlyRegistry, "refresh").mockResolvedValue(undefined);
-			const authorization = new AuthorizationControls(readOnlySession);
-			await fs.chmod(readOnly, 0o555);
-			try {
-				expect(
-					await authorization.execute("auth.apiKey.store", { provider: "litellm", key: "sk-readonly-dir" }),
-				).toMatchObject({ saved: true });
-				expect(auth.get("litellm")).toEqual({ type: "api_key", key: "sk-readonly-dir" });
-			} finally {
-				await fs.chmod(readOnly, 0o755);
-				await authorization.close();
-				await readOnlySession.dispose();
-				refresh.mockRestore();
-				await fs.rm(readOnly, { recursive: true, force: true });
-			}
+			// endpoint.set waits for the lock the profile save holds...
+			expect(await Bun.file(modelsPath).exists()).toBe(false);
+			release.resolve();
+			await saving;
+			await moved;
+			// ...then merges into the document that includes the profile.
+			const document = await savedDocument();
+			expect(document.profiles?.["mid-write"]).toMatchObject({ display_name: "Fenced" });
+			expect(document.providers?.litellm?.baseUrl).toBe(movedLitellm);
 		});
 
 		it("reads a key another process stored before deciding auth: none", async () => {

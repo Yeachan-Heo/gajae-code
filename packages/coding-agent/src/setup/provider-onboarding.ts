@@ -11,7 +11,7 @@ import {
 	MODELS_LIST_REQUEST_TIMEOUT_MS,
 	readBoundedModelsJson,
 } from "@gajae-code/ai/utils/discovery/openai-compatible";
-import { fetchDiscovery, isLoopbackHost } from "@gajae-code/ai/utils/loopback-transport";
+import { fetchDiscovery, isDirectLoopbackHost } from "@gajae-code/ai/utils/loopback-transport";
 import { getAgentDbPath, getAgentDir, logger } from "@gajae-code/utils";
 import { $rotatingCredentialEnv } from "@gajae-code/utils/env";
 import { YAML } from "bun";
@@ -97,6 +97,12 @@ export interface ProviderSetupInput {
 	apiKey?: string;
 	/** Write `credential: store` and leave the provider's stored key rows as they are (the caller checked one exists). */
 	keepStoredKey?: boolean;
+	/**
+	 * Refuse to store the pasted key (ProviderSignedInError, settings restored) when the provider has
+	 * a sign-in at the moment of the write, decided atomically by the credential store. Off by default:
+	 * interactive setup keeps replacing the provider's credentials as before.
+	 */
+	refuseOverSignIn?: boolean;
 	apiKeyEnv?: string;
 	models?: string[];
 	modelsPath?: string;
@@ -275,6 +281,19 @@ export function redactSecret(_secret: string): string {
 	return "***";
 }
 
+/** models.yml changed this provider's entry while setup was deciding; nothing was written. Retryable. */
+export class ModelsConfigChangedError extends Error {
+	constructor(providerId: string) {
+		super(`Provider '${providerId}' settings changed while setup was running; nothing was written. Try again.`);
+		this.name = "ModelsConfigChangedError";
+	}
+}
+
+function assertProviderEntryUnchanged(before: ModelsConfig, after: ModelsConfig, providerId: string): void {
+	if (!Bun.deepEquals(before.providers?.[providerId], after.providers?.[providerId]))
+		throw new ModelsConfigChangedError(providerId);
+}
+
 /**
  * Raised when setup committed a config that replaces a `credential: store`
  * declaration with an `apiKeyEnv` reference but could not disable the stored
@@ -288,10 +307,6 @@ class CredentialCleanupError extends Error {
 	}
 }
 
-/**
- * The provider has a sign-in (non-API-key credential) when the pasted key is written, so the key
- * was not stored; the config write was rolled back and nothing changed.
- */
 /**
  * Store a pasted key unless the provider has a sign-in, atomically where the store supports it
  * (every AuthStorage does). A test double without the operation is re-checked, then written.
@@ -311,6 +326,10 @@ async function setApiKeyUnlessSignedIn(
 	return true;
 }
 
+/**
+ * The provider has a sign-in (non-API-key credential) when the pasted key is written, so the key
+ * was not stored; the config write was rolled back and nothing changed.
+ */
 export class ProviderSignedInError extends Error {
 	constructor(providerId: string) {
 		super(
@@ -656,7 +675,7 @@ function validateSetupInput(input: ProviderSetupInput): {
 		throw new Error("Base URL must use http or https.");
 	}
 	// The runtime's loopback rule, so setup accepts exactly the http hosts the runtime treats as local.
-	if (url.protocol === "http:" && !isLoopbackHost(url.hostname)) {
+	if (url.protocol === "http:" && !isDirectLoopbackHost(url.hostname)) {
 		throw new Error("Base URL must use https unless it targets localhost or a loopback address.");
 	}
 
@@ -928,15 +947,19 @@ export async function addApiCompatibleProvider(input: ProviderSetupInput): Promi
 		}
 		await input.beforeCommit?.(current);
 		if (input.discoverySignal?.aborted) throw cancelledError();
+		// Earlier awaits (credential checks, beforeCommit): write into and restore the document as it
+		// is now, so nothing written meanwhile is lost; this provider's entry must not have moved.
+		const latest = await readModelsConfig(modelsPath);
+		assertProviderEntryUnchanged(current, latest, validated.providerId);
 		const configExistedBeforeCommit = await Bun.file(modelsPath).exists();
 		let configCommitted = false;
 		try {
 			await writeModelsConfig(
 				modelsPath,
 				{
-					...current,
+					...latest,
 					providers: {
-						...(current.providers ?? {}),
+						...(latest.providers ?? {}),
 						[validated.providerId]: provider,
 					},
 				},
@@ -952,10 +975,14 @@ export async function addApiCompatibleProvider(input: ProviderSetupInput): Promi
 			// provider. Finish publishing the matching literal credential even if
 			// the caller dismissed the wizard during the rename.
 			if (validated.credentialSource !== "env") {
-				// One atomic decision at the credential authority: a sign-in committed after the earlier
-				// checks (by any writer on this credential database) refuses the replacement.
+				// With refuseOverSignIn (the SDK), one atomic decision at the credential store: a sign-in
+				// committed after the earlier checks refuses the replacement. Otherwise replace as before.
 				if (!input.keepStoredKey)
 					await withCredentialStore(async store => {
+						if (!input.refuseOverSignIn) {
+							await store.set(validated.providerId, { type: "api_key", key: validated.apiKey });
+							return;
+						}
 						if (!(await setApiKeyUnlessSignedIn(store, validated.providerId, validated.apiKey)))
 							throw new ProviderSignedInError(validated.providerId);
 					});
@@ -974,7 +1001,7 @@ export async function addApiCompatibleProvider(input: ProviderSetupInput): Promi
 			if (configCommitted) {
 				try {
 					if (configExistedBeforeCommit)
-						await writeModelsConfig(modelsPath, current, undefined, { bypassSemanticValidation: true });
+						await writeModelsConfig(modelsPath, latest, undefined, { bypassSemanticValidation: true });
 					else await fs.rm(modelsPath, { force: true });
 				} catch {
 					// Store/config errors can contain credentials; never log or
@@ -1137,10 +1164,15 @@ export async function updateModelsConfigProvider(
 	await loadModelRegistryModule();
 	await withFileLock(modelsPath, async () => {
 		if (signal?.aborted) throw new Error("Provider setup was cancelled; setup did not write any config.");
+		const before = await readModelsConfig(modelsPath);
+		const entry = await update(before.providers?.[providerId]);
+		// The callback awaited: merge this provider into the document as it is now, never the
+		// snapshot read before it (every gjc writer holds this lock; this covers outside edits).
 		const file = Bun.file(modelsPath);
 		const original = (await file.exists()) ? await file.bytes() : undefined;
 		const current = await readModelsConfig(modelsPath);
-		const providers = { ...(current.providers ?? {}), [providerId]: await update(current.providers?.[providerId]) };
+		assertProviderEntryUnchanged(before, current, providerId);
+		const providers = { ...(current.providers ?? {}), [providerId]: entry };
 		await writeModelsConfig(modelsPath, { ...current, providers }, signal);
 		try {
 			await assertWrittenModelsConfigLoads(modelsPath, providerId);
@@ -1204,7 +1236,7 @@ export async function probeOpenAIModelsList(input: ProviderDiscoveryProbeInput):
 	// P1: never transmit the bearer before the URL passes the same
 	// HTTPS-unless-loopback validation that setup itself enforces — a remote
 	// http:// URL must be rejected before any secret crosses the network.
-	if (baseUrl.protocol === "http:" && !isLoopbackHost(baseUrl.hostname)) {
+	if (baseUrl.protocol === "http:" && !isDirectLoopbackHost(baseUrl.hostname)) {
 		throw new Error("Model discovery needs https unless the endpoint targets localhost or a loopback address.");
 	}
 	const modelsUrl = new URL(baseUrl);

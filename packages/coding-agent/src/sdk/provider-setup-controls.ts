@@ -6,7 +6,7 @@ import {
 	type ProviderEndpointField,
 	resolveOAuthStorageProvider,
 } from "@gajae-code/ai/core";
-import { isLoopbackHost } from "@gajae-code/ai/utils/loopback-transport";
+import { isDirectLoopbackHost, isLoopbackHost } from "@gajae-code/ai/utils/loopback-transport";
 import { $pickCredentialEnv, $rotatingCredentialEnv } from "@gajae-code/utils/env";
 import type { ProviderDiscoveryStatus } from "../config/model-discovery-manager";
 import { resolveApiKeyConfig } from "../config/model-registry";
@@ -16,6 +16,7 @@ import {
 	addApiCompatibleProvider,
 	endpointOrigin,
 	findProviderPreset,
+	ModelsConfigChangedError,
 	PROVIDER_PRESETS,
 	type ProviderConfig,
 	type ProviderDiscoveryProbeInput,
@@ -170,8 +171,12 @@ function endpointUrl(raw: string, rule: "https" | "loopback" | "https-or-loopbac
 	if (url.hash || raw.includes("#")) invalid("Remove the # part from the address.");
 	// endpoint.get never returns a query, so one could not be read back or kept.
 	if (url.search || raw.includes("?")) invalid("Remove the ? part from the address.");
-	const loopback = isLoopbackHost(url.hostname);
-	if (rule === "loopback" && !loopback) invalid("This provider runs on this computer; use a localhost address.");
+	// The discovery transport's classifier (as onboarding uses): `localhost`, `*.localhost` and loopback
+	// addresses may use plain http. oMLX and Rapid-MLX only take the addresses their runtime keeps
+	// (`*.localhost` is replaced by the default there), so they use the narrower loopback check.
+	const loopback = isDirectLoopbackHost(url.hostname);
+	if (rule === "loopback" && !isLoopbackHost(url.hostname))
+		invalid("This provider runs on this computer; use a localhost address.");
 	if (rule === "https" && url.protocol !== "https:") invalid("The address must use https.");
 	if (url.protocol === "http:" && !loopback) invalid("The address must use https unless it is on this computer.");
 	return raw;
@@ -423,22 +428,24 @@ export class ProviderSetupControls {
 	/**
 	 * Whether a stored key actually yields a key now (readiness and keeping a stored key). A literal
 	 * key does; a command-backed one only once it has produced a non-empty value, so a command that
-	 * fails or prints nothing counts as no key. Unresolved commands run at most once per call.
+	 * fails or prints nothing counts as no key. Runs every unresolved command row once; never call
+	 * this while holding the models.yml lock (use {@link #storedKeyResolvedBeforeLock} there).
 	 */
 	async #storedKeyResolves(provider: string): Promise<boolean> {
-		const auth = this.#session.modelRegistry.authStorage;
-		const rows = this.#storedKeyRows(provider);
-		const usable = () => rows.some(id => auth.getStoredApiKeyUsability(provider, id) === true);
-		if (rows.length === 0) return false;
-		if (usable()) return true;
-		await auth.peekApiKey(provider).catch(() => undefined);
-		return usable();
+		if (this.#storedKeyRows(provider).length === 0) return false;
+		if (this.#storedKeyResolvedBeforeLock(provider)) return true;
+		await this.#session.modelRegistry.authStorage.resolveStoredApiKeys(provider);
+		return this.#storedKeyResolvedBeforeLock(provider);
 	}
 
-	/** After a reload: a stored key row is still there and not known to yield nothing. Runs no command. */
-	#storedKeyStillUsable(provider: string): boolean {
+	/**
+	 * Inside the models.yml lock, after its reload: whether a stored key row is known (from the
+	 * resolution done before the lock) to yield a key. Runs no command. A row changed or added
+	 * since then has no known result and counts as no key, so the decision errs toward refusing.
+	 */
+	#storedKeyResolvedBeforeLock(provider: string): boolean {
 		const auth = this.#session.modelRegistry.authStorage;
-		return this.#storedKeyRows(provider).some(id => auth.getStoredApiKeyUsability(provider, id) !== false);
+		return this.#storedKeyRows(provider).some(id => auth.getStoredApiKeyUsability(provider, id) === true);
 	}
 
 	/**
@@ -446,33 +453,50 @@ export class ProviderSetupControls {
 	 * origin is the configured URL, else the registry's endpoint, else the endpoint default; when none
 	 * is known the key was never bound to a host, so a first endpoint is not a move.
 	 */
-	#movesStoredKey(provider: string, configuredBaseUrl: string | undefined, baseUrl: string): boolean {
+	#movesStoredKey(
+		provider: string,
+		configuredBaseUrl: string | undefined,
+		baseUrl: string,
+		retainedEntryKey = false,
+	): boolean {
 		const previous = endpointOrigin(
 			configuredBaseUrl ??
 				this.#session.modelRegistry.getProviderBaseUrl(provider) ??
 				ENDPOINTS[provider]?.defaultBaseUrl,
 		);
-		return previous !== undefined && previous !== endpointOrigin(baseUrl) && this.#hasStoredKey(provider);
+		return (
+			previous !== undefined &&
+			previous !== endpointOrigin(baseUrl) &&
+			(retainedEntryKey || this.#hasStoredKey(provider))
+		);
+	}
+
+	/**
+	 * For a query: a stored key row exists that is not already known to yield nothing (a `!command`
+	 * whose last run failed or printed nothing). Runs no command; an unresolved command counts.
+	 */
+	#storedKeyNotKnownUnusable(provider: string): boolean {
+		const auth = this.#session.modelRegistry.authStorage;
+		return this.#storedKeyRows(provider).some(id => auth.getStoredApiKeyUsability(provider, id) !== false);
 	}
 
 	async #presets(): Promise<ProviderPresetSummary[]> {
 		const configured = await readModelsConfigProviders(this.#modelsPath());
-		const keyStored = new Map<string, boolean>();
-		for (const preset of PROVIDER_PRESETS)
-			if (!keyStored.has(preset.providerId))
-				keyStored.set(preset.providerId, await this.#storedKeyResolves(preset.providerId));
-		return PROVIDER_PRESETS.map(preset => ({
-			id: preset.id,
-			name: preset.name,
-			description: preset.description,
-			compatibility: preset.compatibility,
-			baseUrl: preset.baseUrl ?? null,
-			requiresBaseUrl: preset.parameterized === true,
-			needsKey: !$rotatingCredentialEnv(preset.apiKeyEnv)?.trim() && keyStored.get(preset.providerId) !== true,
-			keyStored: keyStored.get(preset.providerId) === true,
-			provider: preset.providerId,
-			configured: Object.hasOwn(configured, preset.providerId),
-		}));
+		return PROVIDER_PRESETS.map(preset => {
+			const keyStored = this.#storedKeyNotKnownUnusable(preset.providerId);
+			return {
+				id: preset.id,
+				name: preset.name,
+				description: preset.description,
+				compatibility: preset.compatibility,
+				baseUrl: preset.baseUrl ?? null,
+				requiresBaseUrl: preset.parameterized === true,
+				needsKey: !$rotatingCredentialEnv(preset.apiKeyEnv)?.trim() && !keyStored,
+				keyStored,
+				provider: preset.providerId,
+				configured: Object.hasOwn(configured, preset.providerId),
+			};
+		});
 	}
 
 	#endpointProvider(value: unknown): string {
@@ -587,14 +611,26 @@ export class ProviderSetupControls {
 			authStorage: this.#session.modelRegistry.authStorage,
 			discoverySignal: this.#abort.signal,
 			probeDiscovery: probeModels,
+			// The pasted key is refused, atomically at the credential store, if a sign-in appeared meanwhile.
+			refuseOverSignIn: true,
 			// An add that moves a stored key's provider to another origin (replacing an entry or not) could
-			// send that key to the new host. Decided inside the models.yml lock auth.apiKey.store also takes.
+			// send that key to the new host. Decided inside this add's models.yml lock, after a reload.
 			beforeCommit: async current => {
 				await this.#session.modelRegistry.authStorage.reload();
 				// The kept key is checked against persisted state here, not the pre-lock read.
 				// Resolved before the lock; here only re-check, never run a key command under the lock.
-				if (setup.keepStoredKey && !this.#storedKeyStillUsable(provider)) invalid("This preset needs an API key.");
-				if (this.#movesStoredKey(provider, current.providers?.[provider]?.baseUrl, baseUrl))
+				if (setup.keepStoredKey && !this.#storedKeyResolvedBeforeLock(provider))
+					invalid("This preset needs an API key.");
+				// A keyless preset writes its env reference again; if the replaced entry already used it and it
+				// resolves, that key carries over to the new address like a stored one.
+				const replaced = current.providers?.[provider];
+				const carriedEnv =
+					setup.apiKey === undefined && !setup.keepStoredKey && setup.preset
+						? findProviderPreset(setup.preset)?.apiKeyEnv
+						: undefined;
+				const carriesEntryKey =
+					carriedEnv !== undefined && replaced?.apiKeyEnv === carriedEnv && envKeyResolves(carriedEnv);
+				if (this.#movesStoredKey(provider, replaced?.baseUrl, baseUrl, carriesEntryKey))
 					throw new ProviderSetupError(
 						"credential_rebind_required",
 						"This provider has a saved key for its current address. Remove the saved key first, then add the provider again.",
@@ -603,7 +639,7 @@ export class ProviderSetupControls {
 		}).catch((error: unknown) => {
 			// A sign-in committed after the early check: the key write was refused and models.yml restored.
 			if (error instanceof ProviderSignedInError) throw signedIn();
-			throw error;
+			throw settingsChangedAsBusy(error);
 		});
 		const catalog = await this.#refresh(result.providerId);
 		return {
@@ -705,16 +741,19 @@ export class ProviderSetupControls {
 			if (field.required && values[field.id] === undefined) invalid(`${field.label} is required.`);
 		const baseUrl = endpointUrl(spec.compose(values), spec.rule);
 		const registry = this.#session.modelRegistry;
-		const remote = !isLoopbackHost(new URL(baseUrl).hostname);
+		const remote = !isDirectLoopbackHost(new URL(baseUrl).hostname);
 		const keepStoredKey = optionalBoolean(input.keepStoredKey);
+		// Resolve every stored key command before taking the lock; inside it nothing runs and a row
+		// added or changed since then counts as no key.
+		if (spec.keyless) await this.#storedKeyResolves(provider);
 		this.#assertCurrent();
 		// The service signal aborts on retirement: nothing is written once the lock is held after that.
 		await updateModelsConfigProvider(
 			this.#modelsPath(),
 			provider,
 			async current => {
-				// Persisted credential state, read inside the lock auth.apiKey.store also takes: a stale
-				// cache must not write `auth: none` over a key another process stored.
+				// Persisted credential state, re-read inside this write's models.yml lock: a stale cache
+				// must not write `auth: none` over a key another process already stored.
 				await registry.authStorage.reload();
 				this.#assertCurrent();
 				// A saved address with a query is never overwritten. An env address with one is shown by
@@ -732,7 +771,13 @@ export class ProviderSetupControls {
 						"This provider's current address has a ? part, so it can't be changed here.",
 					);
 				// A stored key follows the provider: moving it to another origin is the caller's explicit choice.
-				if (!keepStoredKey && this.#movesStoredKey(provider, current?.baseUrl ?? spec.env(), baseUrl))
+				// The prior origin is the endpoint in effect, with the runtime's precedence (Azure: env first).
+				const prior = spec.envFirst ? (spec.env() ?? current?.baseUrl) : (current?.baseUrl ?? spec.env());
+				// The entry is kept across the change, so a key it declares (literal apiKey or a set
+				// apiKeyEnv) moves with it just like a stored key.
+				const entryKey =
+					literalKeyResolves(current?.apiKey) || Boolean(current?.apiKeyEnv && envKeyResolves(current.apiKeyEnv));
+				if (!keepStoredKey && this.#movesStoredKey(provider, prior, baseUrl, entryKey))
 					throw new ProviderSetupError(
 						"credential_rebind_required",
 						"This provider has a saved key for its current address. Confirm that the key should also be used with the new address.",
@@ -740,12 +785,17 @@ export class ProviderSetupControls {
 				const next: ProviderConfig = { ...structuredClone(spec.entry ?? {}), ...current, baseUrl };
 				if (spec.keyless) {
 					// A declaration (`credential: store`, `apiKeyEnv`) counts only when a key actually resolves.
+					// Stored API keys count only when one yields a key (a `!command` that fails or prints
+					// nothing does not, keepStoredKey or not), as resolved before the lock: no command runs
+					// here. Other credentials (env, sign-ins) still count.
 					const resolves =
 						literalKeyResolves(next.apiKey) ||
 						Boolean(next.apiKeyEnv && $rotatingCredentialEnv(next.apiKeyEnv)?.trim()) ||
-						registry.authStorage.hasAuth(provider, this.#credentialSessionId, {
-							owner: registry.getAuthStorageOwner(),
-						});
+						(this.#hasStoredKey(provider)
+							? this.#storedKeyResolvedBeforeLock(provider)
+							: registry.authStorage.hasAuth(provider, this.#credentialSessionId, {
+									owner: registry.getAuthStorageOwner(),
+								}));
 					if (resolves) {
 						if (next.auth === "none") delete next.auth;
 					} else if (next.apiKeyEnv || next.credential) {
@@ -764,7 +814,9 @@ export class ProviderSetupControls {
 				return next;
 			},
 			this.#abort.signal,
-		);
+		).catch((error: unknown) => {
+			throw settingsChangedAsBusy(error);
+		});
 		const shadowed = spec.envFirst && spec.env() !== undefined;
 		return {
 			provider,
@@ -788,6 +840,18 @@ export class ProviderSetupControls {
 			clearTimeout(timer);
 		}
 	}
+}
+
+/** models.yml changed this provider's entry mid-write (an outside edit): retryable, nothing written. */
+function settingsChangedAsBusy(error: unknown): unknown {
+	return error instanceof ModelsConfigChangedError
+		? new ProviderSetupError("busy", "The provider settings changed meanwhile; try again.")
+		: error;
+}
+
+/** Whether a models.yml `apiKeyEnv` names a variable set in the trusted environment. */
+function envKeyResolves(name: string): boolean {
+	return Boolean($rotatingCredentialEnv(name)?.trim());
 }
 
 /**

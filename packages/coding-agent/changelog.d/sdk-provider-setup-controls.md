@@ -4,6 +4,4 @@
 
 ### Changed
 
-- Provider setup (`gjc setup provider`, `/provider add` and the custom-provider wizard) now accepts a plain-http base URL only for the hosts the runtime treats as loopback: `*.localhost` names are refused, while `localhost.` and IPv4-mapped IPv6 loopback addresses are accepted.
-- Provider setup with a pasted key (`gjc setup provider`, the wizard and the SDK) no longer replaces a provider's signed-in accounts: the key write is refused, and the settings restored, when the provider has a sign-in at the moment of the write, including one another session just added.
-- Every credential writer now stores under the `models.yml` lock that provider setup commits under (one shared helper): SDK sign-ins (`auth.start`), `auth.apiKey.store` and `auth.import.apply`, the terminal's `/login` and credential import, `gjc setup` credential import, and `gjc auth-broker` local login and import. Only the store waits for the lock, never a sign-in's prompts. Sign-ins and imports wait up to about 30 seconds and then fail as retryable (`busy` for SDK sign-ins, a new `errorCode`); an SDK sign-in cancelled while waiting stores nothing. The automatic import at startup tries the lock once and, if provider setup holds it, leaves the credentials for the next start.
+- Provider setup (`gjc setup provider`, `/provider add` and the custom-provider wizard) also accepts plain-http base URLs on `localhost.` and IPv4-mapped IPv6 loopback addresses, next to `localhost`, `*.localhost` and loopback addresses as before.

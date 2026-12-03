@@ -4,7 +4,6 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { Agent } from "@gajae-code/agent-core";
 import { CredentialImportUnsupportedError } from "@gajae-code/ai/core";
-import { withFileLock } from "@gajae-code/coding-agent/config/file-lock";
 import { ModelRegistry } from "@gajae-code/coding-agent/config/model-registry";
 import { Settings } from "@gajae-code/coding-agent/config/settings";
 import {
@@ -370,43 +369,6 @@ describe("SDK secure-local account and import controls", () => {
 		// Applied and unknown ids are spent; a new discovery issues new ids.
 		for (const ids of [[candidates[1]?.id], ["unknown"], [], "not-a-list"])
 			await expect(controls.execute("auth.import.apply", { ids })).rejects.toThrow("Authorization operation failed");
-	});
-
-	it("applies an import only once the models.yml lock is free", async () => {
-		discovered = {
-			importable: [
-				{
-					provider: "openai-codex",
-					origin: "codex-file",
-					source: "~/.codex/auth.json",
-					kind: "oauth",
-					identity: { accountId: "acct-locked" },
-					expiresAt: FUTURE,
-					redactedToken: "eyJh…abcd",
-					credential: oauth("codex@example.com", "secret-codex-locked"),
-				},
-			],
-			skipped: [],
-			environment: [],
-		};
-		const [candidate] = (await controls.execute("auth.import.discover", {})) as AuthorizationImportCandidate[];
-		const modelsPath = session.modelRegistry.getModelsConfigPath();
-		if (!modelsPath) throw new Error("Expected a models config path");
-		const entered = Promise.withResolvers<void>();
-		const release = Promise.withResolvers<void>();
-		const holder = withFileLock(modelsPath, async () => {
-			entered.resolve();
-			await release.promise;
-		});
-		await entered.promise;
-		const applied = controls.execute("auth.import.apply", { ids: [candidate?.id] });
-		await Bun.sleep(100);
-		// Provider setup commits endpoints under this lock, so the import waits for it.
-		expect(auth.get("openai-codex")).toBeUndefined();
-		release.resolve();
-		await holder;
-		expect(await applied).toMatchObject({ results: [{ provider: "openai-codex", outcome: "imported" }] });
-		expect(auth.get("openai-codex")).toMatchObject({ type: "oauth", access: "secret-codex-locked" });
 	});
 
 	it("never updates an existing sign-in, even for the same account with later tokens", async () => {

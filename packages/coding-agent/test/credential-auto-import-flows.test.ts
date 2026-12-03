@@ -7,8 +7,6 @@ import { Container } from "@gajae-code/tui";
 import { logger, VERSION } from "@gajae-code/utils";
 
 import { handleCredentialsSetup } from "../src/cli/setup-cli";
-import { withFileLock } from "../src/config/file-lock";
-import { ModelsConfigLockBusyError } from "../src/config/models-config-lock";
 import { ProviderOnboardingSelectorComponent } from "../src/modes/components/provider-onboarding-selector";
 import { SelectorController } from "../src/modes/controllers/selector-controller";
 import { setThemeInstance } from "../src/modes/theme/theme";
@@ -192,7 +190,6 @@ describe("startup credential auto-import marker matrix", () => {
 		lastVersion?: string;
 		discover: (options?: DiscoveryOptions) => Promise<CredentialDiscoveryResult>;
 		outcomes?: Array<AuthCredentialIfAbsentSnapshotResult | Error>;
-		modelsPath?: string;
 	}) {
 		const marker = makeStateStore(args.lastVersion);
 		const a = authStorage(args.outcomes ?? []);
@@ -202,7 +199,6 @@ describe("startup credential auto-import marker matrix", () => {
 			modelRegistry: {
 				refresh: async (mode?: string) => refreshCalls.push(mode ?? ""),
 				withConsumerLease: async <T>(body: () => T | Promise<T>): Promise<T> => await body(),
-				getModelsConfigPath: () => args.modelsPath,
 			} as never,
 			discover: args.discover,
 			stateStore: marker.stateStore,
@@ -249,55 +245,6 @@ describe("startup credential auto-import marker matrix", () => {
 		} finally {
 			warning.mockRestore();
 		}
-	});
-
-	test("skips a startup import while provider setup holds the models.yml lock and retries next start", async () => {
-		const dir = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-startup-import-lock-"));
-		const modelsPath = path.join(dir, "models.yml");
-		const entered = Promise.withResolvers<void>();
-		const release = Promise.withResolvers<void>();
-		const holder = withFileLock(modelsPath, async () => {
-			entered.resolve();
-			await release.promise;
-		});
-		await entered.promise;
-		try {
-			const startedAt = performance.now();
-			const held = await runCase({
-				discover: async () => discovery([oauthCredential()]),
-				outcomes: [inserted()],
-				modelsPath,
-			});
-			// One lock attempt, no ~30 s wait: startup is not held up by a setup commit.
-			expect(performance.now() - startedAt).toBeLessThan(2_000);
-			expect(held.auth.calls).toEqual([]);
-			expect(held.marker.writes).toBe(0);
-			expect(held.marker.marker).toBeUndefined();
-			expect(held.notice).toBeUndefined();
-		} finally {
-			release.resolve();
-			await holder;
-		}
-		const next = await runCase({
-			discover: async () => discovery([oauthCredential()]),
-			outcomes: [inserted()],
-			modelsPath,
-		});
-		expect(next.auth.calls).toEqual(["anthropic"]);
-		expect(next.marker.marker).toBe(VERSION);
-		await fs.rm(dir, { recursive: true, force: true });
-	});
-
-	test("leaves the startup import unresolved when one credential is deferred by a busy lock", async () => {
-		const result = await runCase({
-			discover: async () =>
-				discovery([oauthCredential(), oauthCredential({ provider: "openai-codex", origin: "codex-file" })]),
-			outcomes: [inserted(), new ModelsConfigLockBusyError()],
-		});
-		expect(result.auth.calls).toEqual(["anthropic", "openai-codex"]);
-		// The imported one is kept; nothing is recorded, so the next start retries the deferred one.
-		expect(result.marker.writes).toBe(0);
-		expect(result.marker.marker).toBeUndefined();
 	});
 
 	test("no candidates advances marker without refresh or notice", async () => {
@@ -358,7 +305,7 @@ describe("startup credential auto-import marker matrix", () => {
 					skipped("openai-codex"),
 					new Error(`write conflict ${errorSentinel}`),
 				]).authStorage as never,
-				modelRegistry: { refresh: async () => {}, getModelsConfigPath: () => undefined } as never,
+				modelRegistry: { refresh: async () => {} } as never,
 				discover: async () => ({
 					importable: [
 						oauthCredential({ source: sourceSentinel }),
@@ -398,7 +345,7 @@ describe("startup credential auto-import marker matrix", () => {
 		const marker = makeStateStore();
 		const result = await runStartupCredentialAutoImportIfNeeded({
 			authStorage: authStorage([]).authStorage as never,
-			modelRegistry: { refresh: async () => {}, getModelsConfigPath: () => undefined } as never,
+			modelRegistry: { refresh: async () => {} } as never,
 			discover: async () =>
 				discovery(
 					[],
@@ -425,7 +372,6 @@ describe("startup credential auto-import marker matrix", () => {
 				refresh: async () => {
 					throw new Error("refresh failed");
 				},
-				getModelsConfigPath: () => undefined,
 			} as never,
 			discover: async () => discovery([oauthCredential()]),
 			stateStore: marker.stateStore,
@@ -547,7 +493,7 @@ describe("credential auto-import state classification and compatibility", () => 
 		};
 		await runStartupCredentialAutoImportIfNeeded({
 			authStorage: { importCredentialIfAbsent: mock(async () => inserted()) },
-			modelRegistry: { refresh: async () => {}, getModelsConfigPath: () => undefined } as never,
+			modelRegistry: { refresh: async () => {} } as never,
 			discover: async () => {
 				discoveryReads += 1;
 				return discovery([oauthCredential()]);
@@ -706,14 +652,14 @@ describe("credential auto-import state classification and compatibility", () => 
 		};
 		await runStartupCredentialAutoImportIfNeeded({
 			authStorage: acceptedAuthStorage as never,
-			modelRegistry: { refresh: async () => {}, getModelsConfigPath: () => undefined } as never,
+			modelRegistry: { refresh: async () => {} } as never,
 			discover: acceptedDiscover,
 			version: "1.2.3",
 			agentDir: acceptedAgentDir,
 		});
 		await runStartupCredentialAutoImportIfNeeded({
 			authStorage: acceptedAuthStorage as never,
-			modelRegistry: { refresh: async () => {}, getModelsConfigPath: () => undefined } as never,
+			modelRegistry: { refresh: async () => {} } as never,
 			discover: acceptedDiscover,
 			version: "1.2.4",
 			agentDir: acceptedAgentDir,
@@ -726,7 +672,7 @@ describe("credential auto-import state classification and compatibility", () => 
 		let declinedDiscoveryReads = 0;
 		await runStartupCredentialAutoImportIfNeeded({
 			authStorage: acceptedAuthStorage as never,
-			modelRegistry: { refresh: async () => {}, getModelsConfigPath: () => undefined } as never,
+			modelRegistry: { refresh: async () => {} } as never,
 			discover: async () => {
 				declinedDiscoveryReads += 1;
 				return discovery([oauthCredential()]);
@@ -737,7 +683,7 @@ describe("credential auto-import state classification and compatibility", () => 
 		expect(declinedDiscoveryReads).toBe(0);
 		await runStartupCredentialAutoImportIfNeeded({
 			authStorage: acceptedAuthStorage as never,
-			modelRegistry: { refresh: async () => {}, getModelsConfigPath: () => undefined } as never,
+			modelRegistry: { refresh: async () => {} } as never,
 			discover: async () => {
 				declinedDiscoveryReads += 1;
 				return discovery([oauthCredential()]);
@@ -765,7 +711,7 @@ describe("credential auto-import state classification and compatibility", () => 
 			await fs.writeFile(statePath, serialized);
 			await runStartupCredentialAutoImportIfNeeded({
 				authStorage: { importCredentialIfAbsent: async () => inserted() },
-				modelRegistry: { refresh: async () => {}, getModelsConfigPath: () => undefined } as never,
+				modelRegistry: { refresh: async () => {} } as never,
 				discover: async () => {
 					discoveryReads += 1;
 					return discovery([oauthCredential()]);
@@ -960,7 +906,6 @@ describe("bare /login external credential import gate", () => {
 						},
 					},
 					getApiKeyForProvider: mock(async () => undefined),
-					getModelsConfigPath: () => undefined,
 				},
 			},
 		} as never;

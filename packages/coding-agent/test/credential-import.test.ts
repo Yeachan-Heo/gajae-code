@@ -577,7 +577,6 @@ describe("auto-import OAuth filter and orchestrator", () => {
 		const credential = oauthCredential();
 		const calls: string[] = [];
 		const result = await runExternalCredentialAutoImport({
-			modelsPath: undefined,
 			authStorage: {
 				importCredentialIfAbsent: async (provider: string, _credential: unknown) => {
 					calls.push(provider);
@@ -598,7 +597,6 @@ describe("auto-import OAuth filter and orchestrator", () => {
 		});
 		const calls: string[] = [];
 		const result = await runExternalCredentialAutoImport({
-			modelsPath: undefined,
 			authStorage: {
 				importCredentialIfAbsent: async (provider: string) => {
 					calls.push(provider);
@@ -625,7 +623,6 @@ describe("auto-import OAuth filter and orchestrator", () => {
 
 	test("global discovery failure does not mark discovered", async () => {
 		const result = await runExternalCredentialAutoImport({
-			modelsPath: undefined,
 			authStorage: {
 				importCredentialIfAbsent: async () => ({
 					inserted: true,

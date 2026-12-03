@@ -34,14 +34,9 @@ import {
 	SqliteAuthCredentialStore,
 	startAuthBroker,
 } from "@gajae-code/ai/core";
-import { $which, APP_NAME, getAgentDbPath, getAgentDir, logger, VERSION } from "@gajae-code/utils";
+import { $which, APP_NAME, getAgentDbPath, logger, VERSION } from "@gajae-code/utils";
 import { $ } from "bun";
 import chalk from "chalk";
-import {
-	loginWithModelsConfigLock,
-	PATIENT_MODELS_CONFIG_LOCK_WAIT,
-	withModelsConfigWriteLock,
-} from "../config/models-config-lock";
 import { resolveStartupAuthConfig } from "../session/startup-auth-config";
 import { createAuthTokenFile } from "./auth-token-file";
 
@@ -220,8 +215,7 @@ async function runLocalLogin(provider: OAuthProvider): Promise<void> {
 	const storage = new AuthStorage(store);
 	await storage.reload();
 	try {
-		// Only the final credential store takes the models.yml lock provider setup commits under.
-		await loginWithModelsConfigLock(storage, path.join(getAgentDir(), "models.yml"), provider, {
+		await storage.login(provider, {
 			onAuth(info) {
 				const { url, instructions } = info;
 				process.stdout.write(`\nOpen this URL in your browser:\n${url}\n`);
@@ -515,11 +509,7 @@ async function runImport(flags: AuthBrokerCommandArgs["flags"]): Promise<void> {
 	const store = await SqliteAuthCredentialStore.open(getAgentDbPath());
 	try {
 		for (const entry of entries) {
-			await withModelsConfigWriteLock(
-				path.join(getAgentDir(), "models.yml"),
-				async () => store.upsertAuthCredentialForProvider(entry.provider, entry.credential),
-				PATIENT_MODELS_CONFIG_LOCK_WAIT,
-			);
+			store.upsertAuthCredentialForProvider(entry.provider, entry.credential);
 			if (!flags.json) process.stdout.write(`${chalk.green("imported")} ${describeImportEntry(entry)}\n`);
 		}
 	} finally {

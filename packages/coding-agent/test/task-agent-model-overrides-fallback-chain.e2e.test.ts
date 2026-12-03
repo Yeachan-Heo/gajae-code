@@ -6,7 +6,6 @@ import { Agent, type AgentOptions } from "@gajae-code/agent-core";
 import { type AssistantMessage, Effort, getBundledModel, type Model, writeModelCache } from "@gajae-code/ai";
 import { createMockModel } from "@gajae-code/ai/providers/mock";
 import { AssistantMessageEventStream } from "@gajae-code/ai/utils/event-stream";
-import { isDirectLoopbackEndpointUrl } from "@gajae-code/ai/utils/loopback-transport";
 import { ModelRegistry } from "@gajae-code/coding-agent/config/model-registry";
 import {
 	isExplicitProviderModelSelector,
@@ -74,7 +73,6 @@ function configuredDiscoveryProvenance(authEvidence: string, endpoint: string): 
 		api: "openai-completions",
 		apiByModelPrefix: [],
 		modelsDevProvider: "",
-		...(isDirectLoopbackEndpointUrl(endpoint) ? { transport: "direct-loopback" } : {}),
 	});
 	return crypto.createHash("sha256").update("gajae:model-discovery-provenance\0").update(context).digest("hex");
 }

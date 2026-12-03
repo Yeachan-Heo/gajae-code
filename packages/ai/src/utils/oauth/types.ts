@@ -114,11 +114,6 @@ export interface OAuthLoginOptions {
 	 * ignore it.
 	 */
 	manualCode?: boolean;
-	/**
-	 * Wraps each credential write the login makes (after the interactive steps), for
-	 * example to hold a lock just around persistence. Defaults to running the write.
-	 */
-	persist?: (write: () => Promise<void>) => Promise<void>;
 }
 
 export interface OAuthController {
