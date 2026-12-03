@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, vi } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, spyOn, vi } from "bun:test";
 import { UNK_CONTEXT_WINDOW, UNK_MAX_TOKENS } from "@gajae-code/ai";
 import { PROVIDER_DESCRIPTORS } from "../src/provider-models/descriptors";
 import { rapidMlxModelManagerOptions } from "../src/provider-models/openai-compat";
@@ -9,11 +9,19 @@ import {
 	MODELS_LIST_REQUEST_TIMEOUT_MS,
 	resolveLoopbackOpenAIBaseUrl,
 } from "../src/utils/discovery/openai-compatible";
+import * as loopbackTransport from "../src/utils/loopback-transport";
 
 const originalFetch = global.fetch;
 
+// The stubs answer through the global fetch; the direct loopback socket that discovery
+// dials in production is covered by the child-process proxy tests.
+beforeEach(() => {
+	spyOn(loopbackTransport, "fetchDiscovery").mockImplementation((input, init) => global.fetch(input, init));
+});
+
 afterEach(() => {
 	global.fetch = originalFetch;
+	vi.restoreAllMocks();
 });
 
 function respondWithModels(models: unknown): void {

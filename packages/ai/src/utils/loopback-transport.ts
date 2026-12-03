@@ -283,9 +283,24 @@ export function createLoopbackDirectFetch(baseFetch: FetchImpl): FetchImpl {
 }
 
 /**
+ * The one transport for model-discovery (catalog) requests, whatever the provider.
+ * Bun applies HTTP(S)_PROXY/ALL_PROXY to loopback destinations (including a proxy a
+ * project `.env` declared) with no per-request bypass, so a loopback catalog request,
+ * and the bearer it may carry, goes over the direct socket; every other host keeps the
+ * proxy-aware global `fetch`, looked up per call.
+ */
+export function fetchDiscovery(input: string | URL | Request, init?: RequestInit): Promise<Response> {
+	return createLoopbackDirectFetch(globalThis.fetch)(input, init);
+}
+
+/**
  * Providers whose loopback endpoint contract requires the direct transport.
  *
- * Transport selection is provider identity, never the destination host. Bun
+ * This governs inference only. Model discovery (catalog requests) dials every
+ * loopback destination directly whatever the provider, because a catalog probe
+ * is not a transport the operator routes deliberately and may carry the bearer.
+ *
+ * Inference transport selection is provider identity, never the destination host. Bun
  * applies `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY` to loopback requests, so a
  * host-based rule would silently override the proxy configuration that other
  * local runtimes document as their transport knob (vLLM, SGLang, Ollama, or any
