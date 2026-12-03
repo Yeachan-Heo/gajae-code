@@ -375,6 +375,7 @@ export const providers = {
 	"providers.showcaseNameEndpoint": "Design example cloud gateway",
 	"providers.showcaseNameLocal": "Design example local server",
 	"providers.showcaseNameLocalMissing": "Design example local server (stopped)",
+	"providers.showcaseNameLocalUnreachable": "Design example local server at a saved address",
 	"providers.showcaseNameCloudProfile": "Design example cloud profile",
 	"providers.showcaseNameSearch": "Design example web search",
 	"providers.showcaseFieldAccount": "Account ID",

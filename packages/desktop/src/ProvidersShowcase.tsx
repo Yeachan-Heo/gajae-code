@@ -133,6 +133,26 @@ function fixtureProviders(): DesktopAuthProvider[] {
 			canStoreKey: false,
 			methods: { keyless: true },
 		}),
+		// A stopped server with an address field: where a saved address that didn't answer shows.
+		fixtureProvider("design-local-unreachable", "providers.showcaseNameLocalUnreachable", {
+			category: "local",
+			canSignIn: false,
+			canStoreKey: false,
+			methods: {
+				keyless: true,
+				endpoint: {
+					fields: [
+						{
+							id: "baseUrl",
+							label: t("providers.showcaseFieldAddress"),
+							required: false,
+							kind: "url",
+							placeholder: "http://127.0.0.1:8080",
+						},
+					],
+				},
+			},
+		}),
 		fixtureProvider("design-cloud-profile", "providers.showcaseNameCloudProfile", {
 			category: "cloud",
 			canSignIn: false,
@@ -552,9 +572,9 @@ function fixtureStates(): FixtureState[] {
 		{
 			label: "providers.showcaseStateEndpointUnreachable",
 			group: "flow",
-			selected: "design-local-missing",
+			selected: "design-local-unreachable",
 			endpoint: {
-				provider: "design-local-missing",
+				provider: "design-local-unreachable",
 				status: "saved",
 				catalogRefreshed: false,
 				catalogStatus: "unreachable",
