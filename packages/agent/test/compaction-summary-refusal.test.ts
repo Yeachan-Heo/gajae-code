@@ -178,6 +178,120 @@ describe("turn-prefix summarization classifies provider refusals (#8204)", () =>
 	});
 });
 
+describe("split-turn summaries settle before compact() surfaces a refusal (#8204)", () => {
+	const REFUSAL = "Refusal (reasoning_extraction): This request was blocked.";
+
+	function splitTurnPreparation() {
+		return {
+			firstKeptEntryId: "kept-1",
+			messagesToSummarize: [userMessage("history work")],
+			turnPrefixMessages: [userMessage("prefix work")],
+			recentMessages: [userMessage("kept suffix")],
+			isSplitTurn: true,
+			tokensBefore: 12345,
+			fileOps: createFileOps(),
+			settings: { ...DEFAULT_COMPACTION_SETTINGS, remoteEnabled: false },
+			tokenCorrection: { ratio: 1, keepRecentTokensCorrected: DEFAULT_COMPACTION_SETTINGS.keepRecentTokens },
+		};
+	}
+
+	function isTurnPrefixCall(context: unknown): boolean {
+		return JSON.stringify(context).includes("This is the PREFIX of a turn");
+	}
+
+	/**
+	 * The refused call answers at once; its sibling stays in flight until its
+	 * request signal aborts and then settles one timer tick later, the way a
+	 * provider stream winds down. `settle` lets the test release a sibling that
+	 * was never aborted so nothing outlives the test.
+	 */
+	function mockRefusalWithPendingSibling(refuseTurnPrefix: boolean, siblingRejects: boolean) {
+		const sibling = { settled: false, signalAborted: false, settle: () => {} };
+		vi.spyOn(ai, "completeSimple").mockImplementation(async (_model, context, options) => {
+			if (isTurnPrefixCall(context) === refuseTurnPrefix) {
+				return refusalResponse(REFUSAL, "provider_safety_stop") as never;
+			}
+			return (await new Promise<AssistantMessage>((resolve, reject) => {
+				sibling.settle = () => {
+					sibling.settled = true;
+					if (siblingRejects) {
+						reject(new DOMException("The operation was aborted.", "AbortError"));
+					} else {
+						resolve({ ...refusalResponse(undefined), stopReason: "aborted" });
+					}
+				};
+				options?.signal?.addEventListener(
+					"abort",
+					() => {
+						sibling.signalAborted = true;
+						setTimeout(() => sibling.settle(), 5);
+					},
+					{ once: true },
+				);
+			})) as never;
+		});
+		return sibling;
+	}
+
+	it("aborts and awaits the turn-prefix call before surfacing a history refusal", async () => {
+		const sibling = mockRefusalWithPendingSibling(false, true);
+		const caller = new AbortController();
+		try {
+			const error = await caught(compact(splitTurnPreparation(), MODEL, "k", undefined, caller.signal));
+
+			// The refusal, not the sibling's abort, is the surfaced failure.
+			expect(error.name).toBe("SummarizationRefusedError");
+			expect(error.message).toContain("Summarization failed: Refusal (reasoning_extraction)");
+			expect(sibling.signalAborted).toBe(true);
+			expect(sibling.settled).toBe(true);
+			expect(caller.signal.aborted).toBe(false);
+		} finally {
+			sibling.settle();
+		}
+	});
+
+	it("aborts and awaits the history call before surfacing a turn-prefix refusal", async () => {
+		const sibling = mockRefusalWithPendingSibling(true, false);
+		const caller = new AbortController();
+		try {
+			const error = await caught(compact(splitTurnPreparation(), MODEL, "k", undefined, caller.signal));
+
+			expect(error.name).toBe("SummarizationRefusedError");
+			expect(error.message).toContain("Turn prefix summarization failed: Refusal (reasoning_extraction)");
+			expect(sibling.signalAborted).toBe(true);
+			expect(sibling.settled).toBe(true);
+			expect(caller.signal.aborted).toBe(false);
+		} finally {
+			sibling.settle();
+		}
+	});
+
+	it("still forwards the caller's abort to both concurrent summary calls", async () => {
+		const seen: boolean[] = [];
+		vi.spyOn(ai, "completeSimple").mockImplementation(
+			async (_model, _context, options) =>
+				(await new Promise<AssistantMessage>(resolve => {
+					options?.signal?.addEventListener(
+						"abort",
+						() => {
+							seen.push(true);
+							resolve({ ...refusalResponse(undefined), stopReason: "aborted" });
+						},
+						{ once: true },
+					);
+				})) as never,
+		);
+		const caller = new AbortController();
+
+		const pending = compact(splitTurnPreparation(), MODEL, "k", undefined, caller.signal).catch(() => undefined);
+		await Bun.sleep(5);
+		caller.abort();
+		await pending;
+
+		expect(seen).toEqual([true, true]);
+	});
+});
+
 describe("calls without a compaction candidate chain keep their error shapes (#8204)", () => {
 	it("generateHandoff keeps a plain error on refusal", async () => {
 		mockResponse(refusalResponse("Refusal (no details provided)", "provider_safety_stop"));

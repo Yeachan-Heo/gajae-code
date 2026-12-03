@@ -29115,14 +29115,16 @@ export class AgentSession {
 	/**
 	 * Surfaced failure for an exhausted manual compaction chain. A refusal is
 	 * deterministic for the submitted history and is the failure the user can
-	 * act on, so a later candidate that cannot even authenticate never
-	 * replaces it: the auth failure is appended as context to the typed
-	 * refusal instead of overwriting it.
+	 * act on, so once a candidate has refused, no later candidate replaces that
+	 * first refusal: a later refusal, or a later candidate that cannot even
+	 * authenticate, is appended as context to the first typed refusal instead
+	 * of overwriting it.
 	 */
 	#mergeCompactionCandidateFailure(previousFailure: unknown, candidate: Model, failure: Error): unknown {
 		if (!(previousFailure instanceof SummarizationRefusedError)) return failure;
+		const outcome = failure instanceof SummarizationRefusedError ? "also refused" : "is unavailable";
 		return new SummarizationRefusedError(
-			`${previousFailure.message} Fallback candidate ${candidate.provider}/${candidate.id} is unavailable: ${failure.message}`,
+			`${previousFailure.message} Fallback candidate ${candidate.provider}/${candidate.id} ${outcome}: ${failure.message}`,
 		);
 	}
 
@@ -29207,11 +29209,10 @@ export class AgentSession {
 				if (error instanceof SummarizationRefusedError) {
 					// A refused summarization call is deterministic for this history, so
 					// retrying the same candidate only re-bills the context. Walk to the
-					// next candidate like an auth failure does; the original refusal
-					// error stays the surfaced failure when the chain is exhausted
-					// (issue #8204).
+					// next candidate like an auth failure does; the first refusal stays
+					// the surfaced failure when the chain is exhausted (issue #8204).
 					previousCandidate = candidate;
-					previousFailure = error;
+					previousFailure = this.#mergeCompactionCandidateFailure(previousFailure, candidate, error);
 					continue;
 				}
 				if (!this.#isCompactionAuthFailure(error)) {
