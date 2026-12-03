@@ -1,6 +1,7 @@
 import { describe, expect, it } from "bun:test";
 import { type PublicCommandErrorEnvelope, renderPublicCommandFailure } from "../src/cli/public-command-errors";
 import { lifecyclePublicFailure } from "../src/sdk/cli/session-cli";
+import { SdkClientError } from "../src/sdk/client/client";
 import {
 	type SessionLifecycleClient,
 	type SessionLifecycleOperation,
@@ -18,23 +19,35 @@ import {
 const actor = { id: "operator-1", namespace: "telegram:account-1" } as const;
 
 class FakeLifecycleClient implements SessionLifecycleClient {
-	constructor(readonly response: unknown) {}
+	constructor(
+		readonly response: unknown,
+		readonly delivery: "response" | "thrown",
+	) {}
 
 	async global(_operation: SessionLifecycleOperation): Promise<unknown> {
-		return this.response;
+		if (this.delivery === "response") return this.response;
+		// The real broker client rejects with the whole broker error as `details` (`errorFrom`).
+		const error = (this.response as { error: { code: string; message: string } }).error;
+		throw new SdkClientError(error.code, error.message, error);
 	}
 }
 
-async function closeEnvelope(details?: Record<string, unknown>): Promise<PublicCommandErrorEnvelope> {
+async function closeEnvelope(
+	details?: Record<string, unknown>,
+	delivery: "response" | "thrown" = "response",
+): Promise<PublicCommandErrorEnvelope> {
 	const service = new SessionLifecycleService(
-		new FakeLifecycleClient({
-			ok: false,
-			error: {
-				code: "close_refused",
-				message: "Session endpoint could not accept an idle-fenced close.",
-				...(details ? { details } : {}),
+		new FakeLifecycleClient(
+			{
+				ok: false,
+				error: {
+					code: "close_refused",
+					message: "Session endpoint could not accept an idle-fenced close.",
+					...(details ? { details } : {}),
+				},
 			},
-		}),
+			delivery,
+		),
 	);
 	const outcome = (await service.close({
 		actor,
@@ -54,6 +67,11 @@ describe("close_refused effect proof", () => {
 	it("publishes a refusal that sent nothing as definitely not applied", async () => {
 		const envelope = await closeEnvelope({ closeDispatched: false });
 		expect(envelope.error.outcomeCertainty).toBe("not-applied");
+	});
+
+	it("reads the marker from a refusal the broker client threw", async () => {
+		expect((await closeEnvelope({ closeDispatched: false }, "thrown")).error.outcomeCertainty).toBe("not-applied");
+		expect((await closeEnvelope({ closeDispatched: true }, "thrown")).error.outcomeCertainty).toBe("unknown");
 	});
 
 	it("keeps a refusal after the close was dispatched unknown", async () => {

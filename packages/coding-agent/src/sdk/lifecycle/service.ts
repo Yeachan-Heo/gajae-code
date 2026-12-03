@@ -1090,15 +1090,14 @@ function brokerErrorFromThrown(
 			: typeof value.requestSent === "boolean"
 				? value.requestSent
 				: undefined;
-	// Preserve other details fields like closeDispatched
-	const otherDetails = details
-		? Object.fromEntries(Object.entries(details).filter(([k]) => k !== "requestSent"))
-		: undefined;
+	// A thrown SdkClientError carries the whole broker error as `details`; the broker's own
+	// details (e.g. `closeDispatched`) sit one level down.
+	const brokerDetails = isRecord(details?.details) ? details.details : undefined;
 	return {
 		code,
 		message,
 		...(requestSent === undefined ? {} : { requestSent }),
-		...(otherDetails && Object.keys(otherDetails).length > 0 ? { details: otherDetails } : {}),
+		...(brokerDetails ? { details: brokerDetails } : {}),
 	};
 }
 
