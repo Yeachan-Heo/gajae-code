@@ -73,8 +73,8 @@ export function providerRequestFailure(error: unknown): unknown {
 			}
 		}
 	}
-	// The authorization slot (`auth.apiKey.store` waiting on the models.yml lock, account removal,
-	// import beside another change, a discovery still stopping) answers `busy` with a fixed text.
+	// The authorization slot (a key store, account removal or import beside another change, a
+	// discovery still stopping) answers `busy` with a fixed text.
 	if (error instanceof Error && (error as Error & { code?: unknown }).code === "busy")
 		return new ProviderRequestFailure("busy", error.message);
 	return error;

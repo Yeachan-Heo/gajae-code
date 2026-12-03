@@ -4367,8 +4367,8 @@ export class DesktopHost {
 			try {
 				stored = await this.#authorization!.execute("auth.apiKey.store", { provider, key });
 			} catch (error) {
-				// A key the provider checked and refused, or a store that waited too long on the
-				// models.yml lock (`busy`), crosses as its code, never as provider text.
+				// A key the provider checked and refused, or a store refused beside another change
+				// (`busy`), crosses as its code, never as provider text.
 				throw providerRequestFailure(error);
 			}
 			if (Array.isArray(stored) || !("saved" in stored)) throw new Error("Invalid authorization storage response");
