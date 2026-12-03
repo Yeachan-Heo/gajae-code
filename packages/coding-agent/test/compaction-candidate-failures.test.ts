@@ -134,10 +134,19 @@ describe("describeCompactionCandidateFailures", () => {
 				{ model: "p/b", message: "key: ABCDEFGHIJKLMNOPQRSTUVWX" },
 				{ model: "p/c", message: '{"\\u0061pi_key":"\\u0073hortSecret9"}' },
 				{ model: "p/d", message: "TLS file not found: C:\\Users\\alice\\certs\\foundry.pem" },
+				{ model: "p/e", message: "TLS file not found: C:\\temp\\bob\\note\\cert.pem" },
 			],
 			new Error("final"),
 		);
-		for (const secret of ["AbCdEfGh123", "ABCDEFGHIJKLMNOPQRSTUVWX", "hortSecret9", "alice", "foundry.pem"])
+		for (const secret of [
+			"AbCdEfGh123",
+			"ABCDEFGHIJKLMNOPQRSTUVWX",
+			"hortSecret9",
+			"alice",
+			"foundry.pem",
+			"bob",
+			"cert.pem",
+		])
 			expect(error.message).not.toContain(secret);
 		expect(error.message).toContain("TLS file not found");
 	});

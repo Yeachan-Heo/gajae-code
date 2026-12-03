@@ -278,6 +278,10 @@ const ECHOED_CREDENTIAL_PATTERN =
 /** Non-overlapping runs of token characters; a single pass, no backtracking across runs. */
 const TOKEN_RUN_PATTERN = /[A-Za-z0-9_+/=-]+/g;
 
+function scrubUrlsAndPaths(text: string): string {
+	return replaceAbsolutePaths(text.replace(/\b[a-z][a-z0-9+.-]*:\/\/[^\s<>'"\\]+/gi, "[redacted URL]"));
+}
+
 function decodeJsonEscapes(text: string): string {
 	return text
 		.replace(/\\u([0-9a-fA-F]{4})/g, (_match, hex: string) => String.fromCharCode(Number.parseInt(hex, 16)))
@@ -292,9 +296,12 @@ function decodeJsonEscapes(text: string): string {
  * message on any newline or backslash, which hid every real provider failure (#8216).
  */
 export function sanitizeCompactionCandidateFailureMessage(message: string): string {
-	const decoded = decodeJsonEscapes(message.slice(0, COMPACTION_FAILURE_SCAN_MAX_LENGTH));
+	// URLs and paths are scrubbed on the raw text first: decoding `\t`/`\n` inside a raw Windows path
+	// (`C:\temp\alice`) would otherwise split it before the path scrubber sees it. They are scrubbed
+	// again after decoding for forms only the escapes hid (`https:\/\/…`).
+	const decoded = decodeJsonEscapes(scrubUrlsAndPaths(message.slice(0, COMPACTION_FAILURE_SCAN_MAX_LENGTH)));
 	const reason = redactCrashSecrets(
-		replaceAbsolutePaths(decoded.replace(/\b[a-z][a-z0-9+.-]*:\/\/[^\s<>'"\\]+/gi, "[redacted URL]")).replace(
+		scrubUrlsAndPaths(decoded).replace(
 			ECHOED_CREDENTIAL_PATTERN,
 			(match, label: string, separator: string, value: string) =>
 				// A delimited value is always a credential. After a bare label, only a value that looks like
