@@ -99,7 +99,8 @@ describe("issue #8215 compaction profile default candidate isolation", () => {
 		const compactSpy = vi.spyOn(compactionModule, "compact").mockImplementation(async (_preparation, model) => {
 			const key = `${model.provider}/${model.id}`;
 			// All candidates fail
-			throw new Error(`Compaction failed for ${key}`);
+			// An auth failure is what walks the candidate chain past the session model.
+			throw new Error(`auth_unavailable: no auth available for ${key}`);
 		});
 
 		// Attempt compaction - this should try candidates and eventually fail
@@ -113,8 +114,21 @@ describe("issue #8215 compaction profile default candidate isolation", () => {
 
 		// This is the key assertion: when a profile has been activated with a different default,
 		// the global modelRoles.default should NOT be included in compaction candidates
+		expect(triedModels).toContain(profileDefaultKey);
 		expect(triedModels).not.toContain(globalDefaultKey);
 
 		compactSpy.mockRestore();
+	});
+
+	it("keeps the global default as a candidate when no profile owns the default chain", async () => {
+		const { globalDefault } = await createSession();
+		const compactSpy = vi.spyOn(compactionModule, "compact").mockImplementation(async (_preparation, model) => {
+			throw new Error(`auth_unavailable: no auth available for ${model.provider}/${model.id}`);
+		});
+
+		await session.compact().catch(error => error);
+
+		const triedModels = compactSpy.mock.calls.map(([, model]) => `${model.provider}/${model.id}`);
+		expect(triedModels).toContain(`${globalDefault.provider}/${globalDefault.id}`);
 	});
 });
