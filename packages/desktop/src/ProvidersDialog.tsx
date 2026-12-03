@@ -463,15 +463,20 @@ function useProviderAuthorization(connected: boolean, models: readonly DesktopMo
 		if (outcome && "value" in outcome) setProvidersRevision(value => value + 1);
 	}
 
-	function loadPresets() {
+	/**
+	 * Listing presets may run stored key commands, so it happens only when the step opens, on Retry,
+	 * and once after a ready-made provider is added (`refresh`). A refresh keeps the cards on screen
+	 * and, should it fail, the list it already had.
+	 */
+	function loadPresets(refresh = false) {
 		const scope = generation.current;
-		setPresets({ status: "loading", presets: [] });
+		if (!refresh) setPresets({ status: "loading", presets: [] });
 		void request<DesktopProviderPreset[]>("provider.presets.list").then(
 			list => {
 				if (generation.current === scope) setPresets({ status: "ready", presets: Array.isArray(list) ? list : [] });
 			},
 			failure => {
-				if (generation.current === scope)
+				if (generation.current === scope && !refresh)
 					setPresets({
 						status: "error",
 						presets: [],
@@ -519,6 +524,8 @@ function useProviderAuthorization(connected: boolean, models: readonly DesktopMo
 			});
 			// The next own-server entry starts empty (the form remounts under the added provider's key).
 			if (source === "custom") setCustomDraft(null);
+			// The card now shows it as added (a second add replaces it) and whether a key is saved.
+			else loadPresets(true);
 			setProvidersRevision(value => value + 1);
 		}
 	}
@@ -603,7 +610,7 @@ function useProviderAuthorization(connected: boolean, models: readonly DesktopMo
 		openProvider,
 		discoverImports: () => void discoverImports(),
 		applyImports: (ids: string[]) => void applyImports(ids),
-		retryPresets: loadPresets,
+		retryPresets: () => loadPresets(),
 		addPreset: (input: DesktopPresetAddInput) => {
 			const preset = presets?.presets.find(item => item.id === input.presetId);
 			void addProvider(input.presetId, preset?.name ?? input.presetId, preset?.provider ?? input.presetId, () =>
