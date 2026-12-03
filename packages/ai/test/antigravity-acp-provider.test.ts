@@ -6,6 +6,7 @@ import * as z from "zod/v4";
 import { getCustomApi, registerCustomApi } from "../src/api-registry";
 import { Effort } from "../src/model-thinking";
 import { modelSupportsMaintenanceCalls } from "../src/models";
+import { getProviderAuthDescriptor } from "../src/provider-auth-catalog";
 import { getProviderDetails } from "../src/provider-details";
 import { PROVIDER_DESCRIPTORS } from "../src/provider-models/descriptors";
 import { agyModelManagerOptions } from "../src/provider-models/special";
@@ -120,6 +121,11 @@ describe("antigravity-acp pure helpers & registration", () => {
 
 		const managerOptions = agyModelManagerOptions();
 		expect(managerOptions.providerId).toBe("agy");
+
+		const authDescriptor = getProviderAuthDescriptor("agy");
+		expect(authDescriptor.category).toBe("subscription");
+		expect(authDescriptor.methods.apiKey).toBeUndefined();
+		expect(authDescriptor.methods.external?.hint).toContain("agy");
 	});
 
 	test("resolves cli path, mode, permission policy, tool names, arguments, stop reasons, and efforts", () => {
