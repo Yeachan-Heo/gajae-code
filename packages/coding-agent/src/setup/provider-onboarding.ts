@@ -265,6 +265,19 @@ export function redactSecret(_secret: string): string {
 	return "***";
 }
 
+/** models.yml changed this provider's entry while setup was deciding; nothing was written. Retryable. */
+export class ModelsConfigChangedError extends Error {
+	constructor(providerId: string) {
+		super(`Provider '${providerId}' settings changed while setup was running; nothing was written. Try again.`);
+		this.name = "ModelsConfigChangedError";
+	}
+}
+
+function assertProviderEntryUnchanged(before: ModelsConfig, after: ModelsConfig, providerId: string): void {
+	if (!Bun.deepEquals(before.providers?.[providerId], after.providers?.[providerId]))
+		throw new ModelsConfigChangedError(providerId);
+}
+
 /**
  * Raised when setup committed a config that replaces a `credential: store`
  * declaration with an `apiKeyEnv` reference but could not disable the stored
@@ -882,15 +895,19 @@ export async function addApiCompatibleProvider(input: ProviderSetupInput): Promi
 			});
 		}
 		if (input.discoverySignal?.aborted) throw cancelledError();
+		// After the awaited checks above, write into (and restore) the document as it is now, so a
+		// change written meanwhile is not lost; this provider's own entry must not have changed.
+		const latest = await readModelsConfig(modelsPath);
+		assertProviderEntryUnchanged(current, latest, validated.providerId);
 		const configExistedBeforeCommit = await Bun.file(modelsPath).exists();
 		let configCommitted = false;
 		try {
 			await writeModelsConfig(
 				modelsPath,
 				{
-					...current,
+					...latest,
 					providers: {
-						...(current.providers ?? {}),
+						...(latest.providers ?? {}),
 						[validated.providerId]: provider,
 					},
 				},
@@ -924,7 +941,7 @@ export async function addApiCompatibleProvider(input: ProviderSetupInput): Promi
 			if (configCommitted) {
 				try {
 					if (configExistedBeforeCommit)
-						await writeModelsConfig(modelsPath, current, undefined, { bypassSemanticValidation: true });
+						await writeModelsConfig(modelsPath, latest, undefined, { bypassSemanticValidation: true });
 					else await fs.rm(modelsPath, { force: true });
 				} catch {
 					// Store/config errors can contain credentials; never log or
