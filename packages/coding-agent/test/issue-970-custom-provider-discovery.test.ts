@@ -11,7 +11,10 @@ import { setThemeInstance } from "@gajae-code/coding-agent/modes/theme/theme";
 import { AuthStorage } from "@gajae-code/coding-agent/session/auth-storage";
 import type { TUI } from "@gajae-code/tui";
 import { hookFetch, Snowflake } from "@gajae-code/utils";
+import { routeDiscoveryThroughGlobalFetch } from "./helpers/discovery-through-fetch";
 import { loadTestTheme } from "./helpers/test-theme";
+
+routeDiscoveryThroughGlobalFetch();
 
 function normalizeRenderedText(text: string): string {
 	return text

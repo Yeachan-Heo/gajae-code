@@ -50,13 +50,12 @@ import { isDirectXaiReasoningEffortModel } from "@gajae-code/ai/providers/openai
 import { getAntigravityDiscoveryUserAgent } from "@gajae-code/ai/utils/discovery/antigravity";
 import {
 	detectDiscoveredApiFamily,
-	fetchLoopbackDirect,
 	isSafeCatalogModelId,
 	MODELS_LIST_REQUEST_TIMEOUT_MS,
 	readBoundedModelsJson,
 	resolveLoopbackOpenAIBaseUrl,
 } from "@gajae-code/ai/utils/discovery/openai-compatible";
-import { isLoopbackEndpointUrl } from "@gajae-code/ai/utils/loopback-transport";
+import { fetchDiscovery, isDirectLoopbackEndpointUrl } from "@gajae-code/ai/utils/loopback-transport";
 // Internal-only: registerFinalizedModelClone is not part of the public @gajae-code/ai surface
 import { registerFinalizedModelClone } from "@gajae-code/ai/utils/trusted-model-clone";
 import { JSONC, YAML } from "bun";
@@ -1439,7 +1438,7 @@ const RAPID_MLX_IDENTITY_GUARD_VERSION = "rapid-mlx-identity-v1";
 function localIdentityGuardVersion(providerId: string, endpoint: string): string | undefined {
 	if (providerId !== "vllm" && providerId !== "sglang") return undefined;
 	try {
-		if (!isLoopbackEndpointUrl(new URL(endpoint))) return undefined;
+		if (!isDirectLoopbackEndpointUrl(new URL(endpoint))) return undefined;
 	} catch {
 		return undefined;
 	}
@@ -5836,7 +5835,7 @@ export class ModelRegistry {
 	): Promise<OllamaDiscoveredModelMetadata | null> {
 		const showUrl = `${endpoint}/api/show`;
 		try {
-			const response = await fetch(showUrl, {
+			const response = await fetchDiscovery(showUrl, {
 				method: "POST",
 				headers: { ...(headers ?? {}), "Content-Type": "application/json" },
 				body: JSON.stringify({ model: modelId }),
@@ -5902,7 +5901,7 @@ export class ModelRegistry {
 		) {
 			headers.Authorization = `Bearer ${apiKey}`;
 		}
-		const response = await fetch(tagsUrl, {
+		const response = await fetchDiscovery(tagsUrl, {
 			headers,
 			signal: AbortSignal.timeout(250),
 		});
@@ -5946,7 +5945,7 @@ export class ModelRegistry {
 	): Promise<LlamaCppDiscoveredServerMetadata | null> {
 		const propsUrl = `${this.#toLlamaCppNativeBaseUrl(baseUrl)}/props`;
 		try {
-			const response = await fetch(propsUrl, {
+			const response = await fetchDiscovery(propsUrl, {
 				headers,
 				signal: AbortSignal.timeout(150),
 			});
@@ -5991,7 +5990,7 @@ export class ModelRegistry {
 		}
 
 		const [response, serverMetadata] = await Promise.all([
-			fetch(modelsUrl, {
+			fetchDiscovery(modelsUrl, {
 				headers: requestHeaders,
 				signal: AbortSignal.timeout(250),
 			}),
@@ -6247,37 +6246,17 @@ export class ModelRegistry {
 				providerConfig.discovery.type === "sglang") &&
 			loopbackDiscovery;
 		const signal = AbortSignal.timeout(hardenedLocalDiscovery ? 500 : MODELS_LIST_REQUEST_TIMEOUT_MS);
-		// Discovery bypasses `fetch` only for a loopback Rapid-MLX probe: Bun
-		// applies HTTP_PROXY/HTTPS_PROXY/ALL_PROXY to loopback requests — including
-		// a proxy a project `.env` declared — caches that decision per process, and
-		// offers no per-request bypass, so only a direct socket proves that exact
-		// request cannot reach a proxy. A proxy that can answer `/models` can inject
-		// a catalog just as easily as it can read a bearer.
-		//
-		// The rule is narrower than "local probe". The direct socket requires BOTH
-		// an HTTP(S) loopback endpoint AND a Rapid-MLX identity: the canonical
-		// provider id (a configured `providers.rapid-mlx` entry that auto-selects
-		// `openai-models-list` because it has no discovery stanza) or
-		// `discovery.type: rapid-mlx` (an alias named in models.json). A configured
-		// Rapid-MLX endpoint can be non-loopback, and it then takes the ordinary
-		// `fetch` path. Every other provider — including the implicit Ollama,
-		// llama.cpp, LM Studio, and oMLX probes — is never direct, so a configured
-		// proxy is honoured for its discovery exactly as it is for inference;
-		// carrying a credential is not a transport exemption.
-		const directLoopbackProbe =
-			loopbackDiscovery &&
-			(providerConfig.provider === "rapid-mlx" || providerConfig.discovery.type === "rapid-mlx");
-		const response = directLoopbackProbe
-			? await fetchLoopbackDirect(modelsUrl, { headers: requestHeaders, signal })
-			: await fetch(modelsUrl, {
-					headers: requestHeaders,
-					...(providerConfig.discovery.type === "rapid-mlx" ||
-					providerConfig.discovery.type === "vllm" ||
-					providerConfig.discovery.type === "sglang"
-						? { redirect: "error" as const }
-						: {}),
-					signal,
-				});
+		// Loopback catalog requests take the direct socket (see `fetchDiscovery`);
+		// other hosts keep the proxy-aware fetch.
+		const response = await fetchDiscovery(modelsUrl, {
+			headers: requestHeaders,
+			...(providerConfig.discovery.type === "rapid-mlx" ||
+			providerConfig.discovery.type === "vllm" ||
+			providerConfig.discovery.type === "sglang"
+				? { redirect: "error" as const }
+				: {}),
+			signal,
+		});
 		if (!response.ok) {
 			if (response.status === 401 || response.status === 403) {
 				// Redacted by construction: name the provider, endpoint, and the
