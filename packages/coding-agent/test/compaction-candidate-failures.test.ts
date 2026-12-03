@@ -236,6 +236,17 @@ describe("describeCompactionCandidateFailures", () => {
 		expect(error.message).toContain("[credential details withheld]");
 	});
 
+	it("caps the reason length when a credential is withheld after a long prefix", () => {
+		const error = describeCompactionCandidateFailures(
+			[{ model: "p/a", message: `${"x".repeat(5000)} API key foo` }],
+			new Error("final"),
+		);
+		const line = error.message.split("\n").find(entry => entry.startsWith("  p/a: "));
+		expect(line?.length).toBeLessThanOrEqual("  p/a: ".length + 512);
+		expect(line).toEndWith("... [credential details withheld]");
+		expect(error.message).not.toContain("foo");
+	});
+
 	it("scans a huge hostile provider body in bounded time", () => {
 		const hostile = "ab-".repeat(500_000);
 		const started = performance.now();

@@ -305,6 +305,7 @@ const CREDENTIAL_PROSE_WORDS = new Set([
 /** Non-overlapping runs of token characters; a single pass, no backtracking across runs. */
 const TOKEN_RUN_PATTERN = /[A-Za-z0-9_+/=-]+/g;
 /** Markers left by `redactCrashSecrets` («redacted…») and by the echo/token rules above ([redacted]). */
+const CREDENTIAL_WITHHELD = "[credential details withheld]";
 const CREDENTIAL_MARKER_PATTERN = /«redacted[^»]*»|\[redacted\]/;
 
 /**
@@ -374,13 +375,12 @@ export function sanitizeCompactionCandidateFailureMessage(message: string): stri
 	// remainder through when a rewrite moved its boundary (escaped quotes, escaped keys, scheme pairs).
 	// Text before the first detected credential is kept; everything from it on is withheld.
 	const credentialAt = reason.search(CREDENTIAL_MARKER_PATTERN);
-	if (credentialAt >= 0) {
-		const prefix = reason.slice(0, credentialAt).trimEnd();
-		return prefix ? `${prefix} [credential details withheld]` : "[credential details withheld]";
-	}
-	return reason.length > COMPACTION_FAILURE_REASON_MAX_LENGTH
-		? `${reason.slice(0, COMPACTION_FAILURE_REASON_MAX_LENGTH - 3)}...`
-		: reason;
+	const withheld = credentialAt < 0 ? undefined : reason.slice(0, credentialAt).trimEnd();
+	const kept = withheld ?? reason;
+	const suffix = withheld === undefined ? "" : withheld ? ` ${CREDENTIAL_WITHHELD}` : CREDENTIAL_WITHHELD;
+	// The display cap covers the withheld form too: the first reason is shown twice in the aggregate.
+	const budget = COMPACTION_FAILURE_REASON_MAX_LENGTH - suffix.length;
+	return kept.length > budget ? `${kept.slice(0, budget - 3)}...${suffix}` : `${kept}${suffix}`;
 }
 
 /**
