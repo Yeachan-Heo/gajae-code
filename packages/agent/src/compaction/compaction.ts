@@ -21,6 +21,7 @@ import { type AgentTelemetry, instrumentedCompleteSimple } from "../telemetry";
 import type { AgentMessage, AgentTool } from "../types";
 import type { AdaptiveCompactionDecisionState, AdaptiveCompactionOptions } from "./adaptive";
 import type { CompactionEntry, SessionEntry } from "./entries";
+import { isSummarizationRefusalResponse, SummarizationRefusedError } from "./errors";
 import { type ConvertToLlm, convertToLlm, createBranchSummaryMessage, createCustomMessage } from "./messages";
 import {
 	buildOpenAiNativeHistory,
@@ -1117,6 +1118,12 @@ export async function generateSummary(
 	);
 
 	if (response.stopReason === "error") {
+		if (isSummarizationRefusalResponse(response)) {
+			// Deterministic provider refusal: the typed sentinel lets the
+			// compaction fallback-model chain move to the next candidate instead
+			// of failing the turn (issue #8204).
+			throw new SummarizationRefusedError(`Summarization failed: ${response.errorMessage || "Refused by provider"}`);
+		}
 		throw new Error(`Summarization failed: ${response.errorMessage || "Unknown error"}`);
 	}
 
@@ -1741,6 +1748,14 @@ async function generateTurnPrefixSummary(
 	);
 
 	if (response.stopReason === "error") {
+		if (isSummarizationRefusalResponse(response)) {
+			// Same classification as the history summary: a refused prefix call is
+			// deterministic for this history and must reach the candidate chain
+			// (issue #8204).
+			throw new SummarizationRefusedError(
+				`Turn prefix summarization failed: ${response.errorMessage || "Refused by provider"}`,
+			);
+		}
 		throw new Error(`Turn prefix summarization failed: ${response.errorMessage || "Unknown error"}`);
 	}
 
