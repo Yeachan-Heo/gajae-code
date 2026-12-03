@@ -211,6 +211,15 @@ describe("describeCompactionCandidateFailures", () => {
 		expect(error.message).toContain("upstream rejected");
 	});
 
+	it("redacts JSON credential values that contain escaped quotes", () => {
+		const error = describeCompactionCandidateFailures(
+			[{ model: "p/a", message: JSON.stringify({ password: 'prefix" hunter2', error: "denied" }) }],
+			new Error("final"),
+		);
+		expect(error.message).not.toContain("hunter2");
+		expect(error.message).toContain("denied");
+	});
+
 	it("scans a huge hostile provider body in bounded time", () => {
 		const hostile = "ab-".repeat(500_000);
 		const started = performance.now();

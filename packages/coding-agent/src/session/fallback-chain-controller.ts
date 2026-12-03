@@ -340,7 +340,11 @@ export function sanitizeCompactionCandidateFailureMessage(message: string): stri
 	// URLs and paths are scrubbed on the raw text first: decoding `\t`/`\n` inside a raw Windows path
 	// (`C:\temp\alice`) would otherwise split it before the path scrubber sees it. They are scrubbed
 	// again after decoding for forms only the escapes hid (`https:\/\/…`).
-	const decoded = decodeJsonEscapes(scrubUrlsAndPaths(message.slice(0, COMPACTION_FAILURE_SCAN_MAX_LENGTH)));
+	// Structured credentials are redacted before decoding too: unescaping `\"` inside a JSON string
+	// value would turn an embedded quote into a delimiter and expose the value's suffix.
+	const decoded = decodeJsonEscapes(
+		redactCrashSecrets(scrubUrlsAndPaths(message.slice(0, COMPACTION_FAILURE_SCAN_MAX_LENGTH))),
+	);
 	// Structured credential containers first: the echo rewrite below would otherwise consume their
 	// delimiters and hide them from the shared redactor.
 	const reason = redactCrashSecrets(scrubUrlsAndPaths(decoded))
