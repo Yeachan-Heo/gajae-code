@@ -1010,7 +1010,9 @@ summary { cursor: pointer; padding: 8px 0; overflow-wrap: anywhere; }
 .provider-detail-note { display: grid; gap: 2px; color: var(--muted); font-size: 0.8125rem; }
 .provider-method { display: grid; gap: 0.5rem; min-width: 0; padding: 0.875rem; border: 1px solid var(--border-soft); border-radius: var(--radius-md); background: var(--surface-2); }
 .provider-method h4 { font-size: 0.8125rem; }
-.provider-field-row { display: flex; align-items: center; gap: 0.5rem; min-width: 0; }
+/* Wraps rather than squeezing the field: a long action ("Replace <a long provider name>") moves to
+   its own line instead of clipping the field's placeholder. */
+.provider-field-row { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem; min-width: 0; }
 .provider-field-row > input { flex: 1 1 12rem; }
 .provider-field-row > .button { flex: none; }
 .provider-field-error { color: var(--provider-error-ink); font-size: 0.75rem; }
@@ -1021,7 +1023,7 @@ summary { cursor: pointer; padding: 8px 0; overflow-wrap: anywhere; }
 .providers-panel :is(.provider-endpoint, .provider-custom) input[aria-invalid="true"] { border-color: var(--status-error); }
 /* A secret field and its show/hide toggle share one row slot, so the toggle never takes the narrow
    layout's full-width button line. */
-.provider-secret { flex: 1 1 12rem; min-width: 0; display: flex; align-items: center; gap: 0.25rem; }
+.provider-secret { flex: 1 1 18rem; min-width: 0; display: flex; align-items: center; gap: 0.25rem; }
 .provider-secret > input { flex: 1 1 auto; }
 .provider-reveal { flex: none; min-height: 34px; padding: 0 0.5rem; color: var(--muted); }
 .provider-reveal > svg { width: 1rem; height: 1rem; }
