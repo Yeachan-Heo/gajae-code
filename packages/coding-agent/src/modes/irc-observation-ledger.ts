@@ -26,7 +26,7 @@ export const __ircLedgerPerfCounters = {
 };
 
 export type IrcObservationRecord = Readonly<
-	ParseIrcMessage & {
+	ParsedIrcMessage & {
 		mode: InlineMode;
 		observedAt: number;
 		sequence: number;
