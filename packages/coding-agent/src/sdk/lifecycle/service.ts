@@ -368,6 +368,8 @@ export interface SessionLifecycleError {
 	readonly message: string;
 	/** The process that holds the session, when a resume was refused under `enforce` (`live_session`). */
 	readonly holder?: SessionOwnerHolderSummary;
+	/** Error details including close operation metadata like whether the close was dispatched. */
+	readonly details?: Record<string, unknown>;
 }
 
 export type SessionCreateFailure = {
@@ -516,13 +518,19 @@ function failure<TOperation extends SessionLifecycleMutationOperation | "session
 	certainty: SessionLifecycleCertainty,
 	code: string,
 	message: string,
+	details?: Record<string, unknown>,
 ): {
 	ok: false;
 	operation: TOperation;
 	certainty: SessionLifecycleCertainty;
 	error: SessionLifecycleError;
 } {
-	return { ok: false, operation, certainty, error: { code, message } };
+	return {
+		ok: false,
+		operation,
+		certainty,
+		error: { code, message, ...(details ? { details } : {}) },
+	};
 }
 
 function validActor(actor: unknown): actor is SessionLifecycleActor {
@@ -1038,10 +1046,14 @@ type LifecycleListPage = {
 	readonly observedAt?: string;
 };
 
-function brokerError(value: unknown): { code: string; message: string } | undefined {
+function brokerError(value: unknown): { code: string; message: string; details?: Record<string, unknown> } | undefined {
 	if (!isRecord(value) || value.ok !== false || !isRecord(value.error)) return undefined;
 	if (typeof value.error.code !== "string" || typeof value.error.message !== "string") return undefined;
-	return { code: value.error.code, message: value.error.message };
+	return {
+		code: value.error.code,
+		message: value.error.message,
+		...(isRecord(value.error.details) ? { details: value.error.details } : {}),
+	};
 }
 
 class BrokerSessionListResponseError extends Error {
@@ -1058,7 +1070,9 @@ class BrokerSessionListResponseError extends Error {
 	}
 }
 
-function brokerErrorFromThrown(value: unknown): { code: string; message: string; requestSent?: boolean } | undefined {
+function brokerErrorFromThrown(
+	value: unknown,
+): { code: string; message: string; requestSent?: boolean; details?: Record<string, unknown> } | undefined {
 	if (!isRecord(value)) return undefined;
 	const details = isRecord(value.details) ? value.details : undefined;
 	const code =
@@ -1076,7 +1090,16 @@ function brokerErrorFromThrown(value: unknown): { code: string; message: string;
 			: typeof value.requestSent === "boolean"
 				? value.requestSent
 				: undefined;
-	return { code, message, ...(requestSent === undefined ? {} : { requestSent }) };
+	// Preserve other details fields like closeDispatched
+	const otherDetails = details
+		? Object.fromEntries(Object.entries(details).filter(([k]) => k !== "requestSent"))
+		: undefined;
+	return {
+		code,
+		message,
+		...(requestSent === undefined ? {} : { requestSent }),
+		...(otherDetails && Object.keys(otherDetails).length > 0 ? { details: otherDetails } : {}),
+	};
 }
 
 /** The holder a broker refusal names, from a response or a thrown client error, checked field by field. */
@@ -1414,6 +1437,7 @@ export class SessionLifecycleService {
 							certaintyForThrownError(error),
 							operation === "session.revise" ? revisionErrorCode(error.code, normalizedTarget) : error.code,
 							operation === "session.revise" ? "lifecycle broker revision request failed" : error.message,
+							error.details,
 						),
 						brokerErrorHolder(thrown),
 					)
@@ -1428,6 +1452,7 @@ export class SessionLifecycleService {
 					certaintyForBrokerCode(error.code),
 					operation === "session.revise" ? revisionErrorCode(error.code, normalizedTarget) : error.code,
 					operation === "session.revise" ? "lifecycle broker revision request failed" : error.message,
+					error.details,
 				),
 				brokerErrorHolder(response),
 			);
@@ -1631,7 +1656,7 @@ export class SessionLifecycleService {
 			if (locallyResolvedScope && (!error || error.code === "unavailable"))
 				return unavailableScopedList(locallyResolvedScope);
 			return error
-				? failure("session.list", certaintyForThrownError(error), error.code, error.message)
+				? failure("session.list", certaintyForThrownError(error), error.code, error.message, error.details)
 				: failure("session.list", "retryable", "unavailable", "lifecycle broker request was unavailable");
 		}
 		const firstPage = pages[0];

@@ -1271,7 +1271,7 @@ const fail = (
 	code: string,
 	message: string,
 	cleanup?: CleanupEvidence,
-	details?: ModelProfileErrorDetails,
+	details?: Record<string, unknown>,
 ): BrokerResponse => ({
 	ok: false,
 	error: { code: code as never, message, ...(details ? { details } : {}), ...(cleanup ? { cleanup } : {}) },
@@ -1293,7 +1293,8 @@ export function validateBrokerModelPresetSync(agentDir: string, requestedProfile
 			accepted.error ?? (loaded.status === "error" ? loaded.error : undefined),
 		);
 	} catch (error) {
-		if (isModelProfileError(error)) return fail(error.code, error.message, undefined, error.details);
+		if (isModelProfileError(error))
+			return fail(error.code, error.message, undefined, error.details as unknown as Record<string, unknown>);
 		throw error;
 	}
 }
@@ -1311,7 +1312,8 @@ async function validateBrokerModelPreset(agentDir: string, requestedProfile: str
 			accepted.error ?? (loaded.status === "error" ? loaded.error : undefined),
 		);
 	} catch (error) {
-		if (isModelProfileError(error)) return fail(error.code, error.message, undefined, error.details);
+		if (isModelProfileError(error))
+			return fail(error.code, error.message, undefined, error.details as unknown as Record<string, unknown>);
 		throw error;
 	}
 }
@@ -7911,7 +7913,7 @@ async function executeLifecycleResponse(
 							`${sanitizeSdkStartupMessage(readiness.failure.message, knownSecrets)} ${diagnostic ?? "stage=startup waiting_for=startup completion child=uncertain exit=not_observed signal=not_observed stderr=none"}`,
 							undefined,
 							// Only a model-profile failure carries details here; a held one returned above.
-							readiness.failure.details as ModelProfileErrorDetails | undefined,
+							readiness.failure.details as unknown as Record<string, unknown> | undefined,
 						)
 					: readiness.kind === "ready_then_exited"
 						? readyThenExitedResponse(launch.id, child)
@@ -8119,8 +8121,10 @@ async function executeLifecycleResponse(
 			usedSignalFallback = true;
 		} else {
 			const endpoint = closeEndpoint(endpointResult.result);
-			if (!endpoint) return fail("close_refused", "Session endpoint is malformed.");
+			if (!endpoint)
+				return fail("close_refused", "Session endpoint is malformed.", undefined, { closeDispatched: false });
 			let client: SdkClient | undefined;
+			let closeDispatched = false;
 			try {
 				client = await SdkClient.connect(endpoint.url, endpoint.token, {
 					timeoutMs: 2_000,
@@ -8171,6 +8175,7 @@ async function executeLifecycleResponse(
 					usedSignalFallback = true;
 				} else {
 					processExitObserver ??= stableProcessExitObserver(record);
+					closeDispatched = true;
 					const response = await client.control("session.close", {
 						[BROKER_RUNTIME_CLOSE_CAPABILITY_FIELD]: closeAuthority,
 						...(input.ifIdle === true ? { ifIdle: true } : {}),
@@ -8179,13 +8184,16 @@ async function executeLifecycleResponse(
 						const closeError = (response as { error?: { code?: unknown } }).error;
 						if (closeError?.code === "busy") return fail("busy", "Session is not idle.");
 						if (closeError?.code === "operation_prohibited") usedSignalFallback = true;
-						else return fail("close_refused", "Session endpoint rejected session.close.");
+						else
+							return fail("close_refused", "Session endpoint rejected session.close.", undefined, {
+								closeDispatched: true,
+							});
 					}
 				}
 			} catch (error) {
 				if (isTransportFailure(error)) usedSignalFallback = true;
 				else if (error instanceof SdkClientError && error.code === "operation_prohibited" && input.ifIdle === true)
-					return fail("close_refused", error.message);
+					return fail("close_refused", error.message, undefined, { closeDispatched });
 				else if (error instanceof SdkClientError && error.code === "operation_prohibited")
 					usedSignalFallback = true;
 				else if (error instanceof SdkClientError) return fail(error.code, error.message);
@@ -8193,6 +8201,8 @@ async function executeLifecycleResponse(
 					return fail(
 						"close_refused",
 						`Session endpoint close failed: ${error instanceof Error ? error.message : String(error)}`,
+						undefined,
+						{ closeDispatched },
 					);
 			} finally {
 				await client
@@ -8208,10 +8218,17 @@ async function executeLifecycleResponse(
 		// The process of a session its owner closes in place serves other sessions too: it is never
 		// signalled, so a close its endpoint cannot take is refused.
 		if (usedSignalFallback && ownerClosesInPlace(record))
-			return fail("close_refused", "The session's owner could not take the close; its process is never signalled.");
+			return fail(
+				"close_refused",
+				"The session's owner could not take the close; its process is never signalled.",
+				undefined,
+				{ closeDispatched: false },
+			);
 		if (usedSignalFallback) {
 			if (input.ifIdle === true)
-				return fail("close_refused", "Session endpoint could not accept an idle-fenced close.");
+				return fail("close_refused", "Session endpoint could not accept an idle-fenced close.", undefined, {
+					closeDispatched: false,
+				});
 			const stale = await revalidateCloseGeneration(broker, id, record, requestedAuthority.authority);
 			if (stale) return stale;
 			processExitObserver ??= stableProcessExitObserver(record);
@@ -8225,6 +8242,8 @@ async function executeLifecycleResponse(
 					return fail(
 						"close_refused",
 						"Session endpoint is unavailable and its durable process identity could not be verified.",
+						undefined,
+						{ closeDispatched: false },
 					);
 				note = "Endpoint close was unreachable; sent SIGTERM to the durably identified session process.";
 			}
