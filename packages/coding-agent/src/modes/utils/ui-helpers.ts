@@ -948,6 +948,10 @@ export class UiHelpers {
 		for (const message of deferredMessages) {
 			this.ctx.addMessageToChat(message, options);
 		}
+
+		// Build the set of entry ids on the current branch for anchor filtering
+		const currentBranchEntryIds = new Set<string>(this.ctx.sessionManager.getBranch().map(entry => entry.id));
+
 		for (const record of this.ctx.ircLedger.getInlineProjection(now)) {
 			if (
 				persistedIrcObservationIds.has(record.observationId) ||
@@ -955,6 +959,16 @@ export class UiHelpers {
 			) {
 				continue;
 			}
+
+			// Runtime-only persistent records render only if anchored on the current branch
+			if (record.mode === "persistent" && !persistedIrcObservationIds.has(record.observationId)) {
+				// Record is not persisted in session history, so it's runtime-only.
+				// Only render if its anchor is on the current branch or anchor is undefined (empty session)
+				if (record.anchorEntryId !== undefined && !currentBranchEntryIds.has(record.anchorEntryId)) {
+					continue;
+				}
+			}
+
 			this.#renderedIrcInlineComponents.set(record.observationId, this.addRebuiltIrcObservationToChat(record));
 		}
 
