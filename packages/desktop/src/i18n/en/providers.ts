@@ -361,6 +361,7 @@ export const providers = {
 	"providers.showcaseStateCustomUnavailable": "Add a provider · unavailable",
 	"providers.showcaseStateCustomUnverified": "Provider added · stored keys unchecked",
 	"providers.showcaseStateCustomRebind": "Add a provider · stored key in the way",
+	"providers.showcaseStateCustomSignedIn": "Add a provider · sign-ins in the way",
 	"providers.showcaseStateCustomDraft": "Add a provider · entry kept",
 	"providers.showcaseStateCustomUnlisted": "Provider added · models not listed",
 	"providers.showcaseStateEndpointUnreachable": "Address saved · server didn't answer",

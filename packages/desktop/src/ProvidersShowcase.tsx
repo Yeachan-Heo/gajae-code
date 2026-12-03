@@ -677,6 +677,20 @@ function fixtureStates(): FixtureState[] {
 			},
 		},
 		{
+			label: "providers.showcaseStateCustomSignedIn",
+			group: "setup",
+			tool: "custom",
+			presets: { status: "ready", presets: fixturePresets() },
+			customState: {
+				status: "error",
+				source: "design-subscription",
+				provider: "design-subscription",
+				name: t("providers.showcaseNameSubscription"),
+				error: providerErrorText("signed_in_accounts", t("providers.showcaseNameSubscription")),
+				code: "signed_in_accounts",
+			},
+		},
+		{
 			label: "providers.showcaseStateCustomDraft",
 			group: "setup",
 			tool: "custom",
