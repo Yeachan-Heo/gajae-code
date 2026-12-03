@@ -199,6 +199,18 @@ describe("describeCompactionCandidateFailures", () => {
 		expect(error.message).toContain("denied");
 	});
 
+	it("redacts quoted Basic and Bearer values", () => {
+		const error = describeCompactionCandidateFailures(
+			[
+				{ model: "p/a", message: 'upstream rejected Basic "alice:s3cretpw"' },
+				{ model: "p/b", message: "upstream rejected Bearer 'opaque-sensitive-token'" },
+			],
+			new Error("final"),
+		);
+		for (const secret of ["alice", "s3cretpw", "opaque-sensitive-token"]) expect(error.message).not.toContain(secret);
+		expect(error.message).toContain("upstream rejected");
+	});
+
 	it("scans a huge hostile provider body in bounded time", () => {
 		const hostile = "ab-".repeat(500_000);
 		const started = performance.now();

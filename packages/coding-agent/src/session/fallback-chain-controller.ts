@@ -311,8 +311,8 @@ const TOKEN_RUN_PATTERN = /[A-Za-z0-9_+/=-]+/g;
  * line break is the path.
  */
 const WINDOWS_PATH_PATTERN = /(?:\b[A-Za-z]:|\\\\[^\\\s"'`]+)\\[^"'`\r\n<>|]*/g;
-/** `Basic`/`Bearer` scheme values, including colon-bearing `user:password` pairs. */
-const AUTH_SCHEME_PATTERN = /\b(basic|bearer)\s+[^\s"'`,;]+/gi;
+/** `Basic`/`Bearer` scheme values, quoted or not, including colon-bearing `user:password` pairs. */
+const AUTH_SCHEME_PATTERN = /\b(basic|bearer)\s+(?:"[^"\r\n]*"?|'[^'\r\n]*'?|`[^`\r\n]*`?|[^\s"'`,;]+)/gi;
 
 function scrubUrlsAndPaths(text: string): string {
 	return replaceAbsolutePaths(
