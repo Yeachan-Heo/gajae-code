@@ -8,6 +8,13 @@
  * compaction must equal what the same session sends for an ordinary turn,
  * built by the same code, not by a second copy of the normalization.
  *
+ * One thing a turn sends never goes into the request: the request-scoped
+ * messages (project context, MCP instructions, memory recall, peer roster) are
+ * not persisted, and the summary the server returns is. When one of them sits
+ * before signed thinking in the summarized part, the signed history cannot be
+ * rebuilt without it, so no native request is sent and the local summary runs;
+ * without signed thinking the request goes out without them.
+ *
  * The session is built by `createAgentSession` (intent tracing, append-only
  * context, secret obfuscation and the extension context transform all come from
  * the SDK wiring) and every request is read at the HTTP boundary.
@@ -27,7 +34,8 @@ import { createAgentSession } from "@gajae-code/coding-agent/sdk";
 import type { AgentSession } from "@gajae-code/coding-agent/session/agent-session";
 import { AuthStorage } from "@gajae-code/coding-agent/session/auth-storage";
 import { SessionManager } from "@gajae-code/coding-agent/session/session-manager";
-import { Snowflake } from "@gajae-code/utils";
+import { logger, Snowflake } from "@gajae-code/utils";
+import { MCPManager } from "../src/runtime-mcp";
 import goldenShapes from "./fixtures/native-compaction-rejected-request-shapes.json";
 
 type Block = Record<string, unknown>;
@@ -73,31 +81,55 @@ function stop(reason: string): Array<Record<string, unknown>> {
 	];
 }
 
-/** A turn answered with signed thinking and a `read` call whose arguments carry the intent field. */
-function toolTurn(): Response {
+/**
+ * A turn answered with a `read` call whose arguments carry the intent field, after signed thinking
+ * unless `signed` is false (a model turn that kept no thinking).
+ */
+function toolTurn(signed = true): Response {
+	const index = signed ? 1 : 0;
 	return sse([
 		start,
-		...thinking(0, "Open the notes first.", "sig-1"),
+		...(signed ? thinking(0, "Open the notes first.", "sig-1") : []),
 		{
 			type: "content_block_start",
-			index: 1,
+			index,
 			content_block: { type: "tool_use", id: "toolu_1", name: "read", input: {} },
 		},
 		{
 			type: "content_block_delta",
-			index: 1,
+			index,
 			delta: {
 				type: "input_json_delta",
 				partial_json: JSON.stringify({ _i: "Reading the notes", path: "notes.txt" }),
 			},
 		},
-		{ type: "content_block_stop", index: 1 },
+		{ type: "content_block_stop", index },
 		...stop("tool_use"),
 	]);
 }
 
-function answerTurn(signature: string, answer: string): Response {
+/** An answer after signed thinking, or without thinking when no signature is given. */
+function answerTurn(signature: string | undefined, answer: string): Response {
+	if (signature === undefined) return sse([start, ...text(0, answer), ...stop("end_turn")]);
 	return sse([start, ...thinking(0, "Answer from the notes.", signature), ...text(1, answer), ...stop("end_turn")]);
+}
+
+const RECALL_MARKER = "RECALL-MARKER";
+const ROSTER_MARKER = "ROSTER-MARKER";
+const MCP_MARKER = "untrusted data supplied by connected MCP servers";
+const MCP_INSTRUCTIONS = new Map([["notes-server", "MCP-INSTRUCTIONS-MARKER"]]);
+
+/** A message a turn sends and the session never persists: project context, MCP instructions, recall, roster. */
+function isRequestScoped(message: WireMessage): boolean {
+	const body = typeof message.content === "string" ? message.content : JSON.stringify(message.content);
+	return (
+		body.startsWith("<system-reminder>") ||
+		[MCP_MARKER, "MCP-INSTRUCTIONS-MARKER", RECALL_MARKER, ROSTER_MARKER].some(marker => body.includes(marker))
+	);
+}
+
+function withoutRequestScoped(messages: WireMessage[]): WireMessage[] {
+	return messages.filter(message => !isRequestScoped(message));
 }
 
 function compactionReply(): Response {
@@ -180,9 +212,16 @@ describe("native compaction request equals the ordinary turn of the same session
 		extensions: ExtensionFactory[] = [],
 		keepRecentTokens = 1,
 		thinkingLevel: Effort = Effort.Medium,
+		mcpInstructions?: Map<string, string>,
 	): Promise<AgentSession> {
 		const model = getBundledModel("anthropic", "claude-sonnet-5-5") as Model<"anthropic-messages">;
+		let mcpManager: MCPManager | undefined;
+		if (mcpInstructions) {
+			mcpManager = new MCPManager(dir);
+			vi.spyOn(mcpManager, "getServerInstructions").mockReturnValue(mcpInstructions);
+		}
 		const { session } = await createAgentSession({
+			mcpManager,
 			cwd: dir,
 			agentDir: dir,
 			authStorage,
@@ -213,20 +252,64 @@ describe("native compaction request equals the ordinary turn of the same session
 		return session;
 	}
 
-	/** Two ordinary turns (the first with a tool loop), then one manual compaction. */
-	async function runTurnsThenCompaction(session: AgentSession) {
-		queue.push(
-			toolTurn,
-			() => answerTurn("sig-2", "alpha, then beta."),
-			() => answerTurn("sig-3", "Beta."),
-		);
+	/** What the model's turns carry: `signed` thinking blocks, or answers that kept none. */
+	function turnResponses(signed: boolean) {
+		return {
+			tool: () => toolTurn(signed),
+			second: () => answerTurn(signed ? "sig-2" : undefined, "alpha, then beta."),
+			third: () => answerTurn(signed ? "sig-3" : undefined, "Beta."),
+		};
+	}
+
+	/** The session builds the project context and the MCP instructions itself; recall and roster are added by hand. */
+	type ScopedProducer = "project-context" | "mcp-instructions" | "memory-recall" | "peer-roster";
+	const PRODUCERS: ScopedProducer[] = ["project-context", "mcp-instructions", "memory-recall", "peer-roster"];
+
+	/** Put a recall or roster message where a prompt puts it: right before the first prompt's user message. */
+	function insertBeforeFirstPrompt(session: AgentSession, producer: ScopedProducer): void {
+		if (producer === "project-context" || producer === "mcp-instructions") return;
+		const live = session.agent.state.messages;
+		const at = live.findIndex(message => message.role === "user");
+		session.agent.replaceMessages([
+			...live.slice(0, at),
+			{
+				role: "custom",
+				customType: producer === "memory-recall" ? "hindsight-recall" : "irc-peer-roster",
+				content: producer === "memory-recall" ? RECALL_MARKER : ROSTER_MARKER,
+				display: false,
+				attribution: "agent",
+				timestamp: Date.now(),
+			},
+			...live.slice(at),
+		]);
+	}
+
+	/**
+	 * Two ordinary turns (the first with a tool loop), then one manual compaction. `reopened` drops the
+	 * request-scoped messages from the live conversation first, as a session reopened from its file has none.
+	 */
+	async function runTurns(
+		session: AgentSession,
+		options: { signed?: boolean; reopened?: boolean; producer?: ScopedProducer } = {},
+	): Promise<void> {
+		const turns = turnResponses(options.signed ?? false);
+		queue.push(turns.tool, turns.second, turns.third);
 		await session.prompt("Read notes.txt");
 		await session.waitForIdle();
 		// The per-turn project context carries the clock, so the second turn retains a second copy
 		// of it in the live conversation, between the first turn and the second prompt.
 		setSystemTime(new Date(Date.now() + 10 * 60_000));
+		if (options.producer) insertBeforeFirstPrompt(session, options.producer);
 		await session.prompt("What is the second line?");
 		await session.waitForIdle();
+		if (options.reopened) session.agent.replaceMessages(session.messages);
+	}
+
+	async function runTurnsThenCompaction(
+		session: AgentSession,
+		options: { signed?: boolean; reopened?: boolean; producer?: ScopedProducer } = {},
+	) {
+		await runTurns(session, options);
 		queue.push(compactionReply);
 		const result = await session.compact();
 		const turns = calls.filter(call => call.kind === "turn");
@@ -235,7 +318,7 @@ describe("native compaction request equals the ordinary turn of the same session
 		return { result, ordinary: turns[turns.length - 1].body, compaction: compactions[0].body };
 	}
 
-	it("sends the same tools, system prompt and earlier messages as the ordinary turn", async () => {
+	it("sends the tools, system prompt and earlier messages of the ordinary turn, minus its request-scoped messages", async () => {
 		const session = await openSession();
 		const { result, ordinary, compaction } = await runTurnsThenCompaction(session);
 
@@ -246,27 +329,135 @@ describe("native compaction request equals the ordinary turn of the same session
 		expect(compaction.model).toEqual(ordinary.model);
 		expect(compaction.thinking).toEqual(ordinary.thinking);
 
-		// The compacted history is a prefix of what the ordinary turn sent, block for block
+		// The ordinary turn sent both copies of the per-turn project context; the compaction request
+		// sends none of them and otherwise the same messages, block for block
 		// (cache markers sit at different positions per request and do not enter the binding).
+		expect(ordinary.messages.filter(isRequestScoped)).toHaveLength(2);
 		const sent = withoutCacheControl(compaction.messages);
 		expect(sent.length).toBeGreaterThanOrEqual(4);
-		expect(sent).toEqual(withoutCacheControl(ordinary.messages).slice(0, sent.length));
-		// Both retained copies of the per-turn project context are in the replay, each where the turn put it.
-		const reminders = (messages: WireMessage[]) =>
-			messages.filter(m => typeof m.content === "string" && m.content.startsWith("<system-reminder>")).length;
-		expect(reminders(ordinary.messages)).toBe(2);
-		expect(reminders(sent)).toBe(2);
-		// The signed thinking of the first turn is part of that history, unchanged.
-		const thinkingBlocks = sent.flatMap(message => (Array.isArray(message.content) ? message.content : []));
-		expect(thinkingBlocks.some(block => block.type === "thinking" && block.signature === "sig-1")).toBe(true);
+		expect(sent.filter(isRequestScoped)).toHaveLength(0);
+		expect(sent).toEqual(withoutCacheControl(withoutRequestScoped(ordinary.messages)).slice(0, sent.length));
 		// The tool call keeps the intent field the model produced.
+		const blocks = sent.flatMap(message => (Array.isArray(message.content) ? message.content : []));
 		expect(
-			thinkingBlocks.some(
+			blocks.some(
 				block => block.type === "tool_use" && (block.input as { _i?: string } | undefined)?._i !== undefined,
 			),
 		).toBe(true);
 
 		expect(result.summary).toContain("native summary");
+	});
+
+	it("sends signed thinking and the intent field unchanged when the live conversation holds no request-scoped message", async () => {
+		const session = await openSession();
+		const { ordinary, compaction } = await runTurnsThenCompaction(session, { signed: true, reopened: true });
+
+		expect(compaction.tools).toEqual(ordinary.tools);
+		expect(compaction.system).toEqual(ordinary.system);
+		// Nothing was left out, so the history is a prefix of what the turn sent, signatures included.
+		const sent = withoutCacheControl(compaction.messages);
+		expect(sent.length).toBeGreaterThanOrEqual(4);
+		expect(sent.filter(isRequestScoped)).toHaveLength(0);
+		expect(sent).toEqual(withoutCacheControl(withoutRequestScoped(ordinary.messages)).slice(0, sent.length));
+		const blocks = sent.flatMap(message => (Array.isArray(message.content) ? message.content : []));
+		expect(blocks.some(block => block.type === "thinking" && block.signature === "sig-1")).toBe(true);
+		expect(
+			blocks.some(
+				block => block.type === "tool_use" && (block.input as { _i?: string } | undefined)?._i !== undefined,
+			),
+		).toBe(true);
+	});
+
+	for (const producer of PRODUCERS) {
+		const instructions = producer === "mcp-instructions" ? MCP_INSTRUCTIONS : undefined;
+
+		it(`sends no ${producer} message when no signed thinking follows it`, async () => {
+			const session = await openSession([], 1, Effort.Medium, instructions);
+			const { ordinary, compaction, result } = await runTurnsThenCompaction(session, { producer });
+
+			// The ordinary turn carried the message; the live conversation still holds it.
+			const scoped = (messages: WireMessage[]) => messages.filter(isRequestScoped).length;
+			expect(scoped(ordinary.messages)).toBeGreaterThan(producer === "project-context" ? 1 : 0);
+			if (producer === "mcp-instructions") {
+				expect(JSON.stringify(ordinary.messages)).toContain("MCP-INSTRUCTIONS-MARKER");
+			}
+			if (producer === "memory-recall" || producer === "peer-roster") {
+				expect(JSON.stringify(ordinary.messages)).toContain(
+					producer === "memory-recall" ? RECALL_MARKER : ROSTER_MARKER,
+				);
+			}
+			// The compaction request carries none of them, and the rest is the turn's history.
+			expect(scoped(compaction.messages)).toBe(0);
+			expect(JSON.stringify(compaction)).not.toContain("MCP-INSTRUCTIONS-MARKER");
+			expect(JSON.stringify(compaction)).not.toContain(RECALL_MARKER);
+			expect(JSON.stringify(compaction)).not.toContain(ROSTER_MARKER);
+			const sent = withoutCacheControl(compaction.messages);
+			expect(sent).toEqual(withoutCacheControl(withoutRequestScoped(ordinary.messages)).slice(0, sent.length));
+			expect(result.summary).toContain("native summary");
+		});
+
+		it(`runs the local summary when ${producer} context precedes signed thinking, and names why`, async () => {
+			const warn = vi.spyOn(logger, "warn");
+			const session = await openSession([], 1, Effort.Medium, instructions);
+			await runTurns(session, { signed: true, producer });
+			const local = () => sse([start, ...text(0, "## Goal\nLocal summary."), ...stop("end_turn")]);
+			queue.push(local, local);
+			const result = await session.compact();
+
+			expect(calls.filter(call => call.kind === "compaction")).toHaveLength(0);
+			expect(result.summary).toContain("Local summary.");
+			const customType = {
+				"project-context": "volatile-project-context",
+				"mcp-instructions": "untrusted-mcp-server-instructions",
+				"memory-recall": "hindsight-recall",
+				"peer-roster": "irc-peer-roster",
+			}[producer];
+			// The session's own project context sits first in every live conversation.
+			const named = producer === "project-context" ? customType : `volatile-project-context, ${customType}`;
+			const reasons = warn.mock.calls
+				.filter(call => call[0] === "Remote compaction failed, falling back to local summarization")
+				.map(call => String((call[1] as { error?: unknown } | undefined)?.error));
+			expect(reasons).toEqual([
+				`The summarized history holds request-scoped context (${named}) before signed thinking; ` +
+					"the thinking is bound to that context, which a native compaction request never carries",
+			]);
+		});
+	}
+
+	it("counts redacted thinking as signed content too", async () => {
+		// The first turn (summarized) carries a redacted thinking block before its tool call.
+		const redactedToolTurn = () =>
+			sse([
+				start,
+				{
+					type: "content_block_start",
+					index: 0,
+					content_block: { type: "redacted_thinking", data: "opaque-redacted-payload" },
+				},
+				{ type: "content_block_stop", index: 0 },
+				{
+					type: "content_block_start",
+					index: 1,
+					content_block: { type: "tool_use", id: "toolu_1", name: "read", input: {} },
+				},
+				{
+					type: "content_block_delta",
+					index: 1,
+					delta: { type: "input_json_delta", partial_json: JSON.stringify({ _i: "Reading", path: "notes.txt" }) },
+				},
+				{ type: "content_block_stop", index: 1 },
+				...stop("tool_use"),
+			]);
+		const session = await openSession();
+		queue.push(redactedToolTurn, () => answerTurn(undefined, "alpha, then beta."));
+		await session.prompt("Read notes.txt");
+		await session.waitForIdle();
+		const local = () => sse([start, ...text(0, "## Goal\nLocal summary."), ...stop("end_turn")]);
+		queue.push(local, local);
+		const result = await session.compact();
+
+		expect(calls.filter(call => call.kind === "compaction")).toHaveLength(0);
+		expect(result.summary).toContain("Local summary.");
 	});
 
 	it("gives each tool the intent field the live ordinary turn of the golden gave it", async () => {
@@ -309,36 +500,35 @@ describe("native compaction request equals the ordinary turn of the same session
 	it("leaves out the retained copy that precedes the kept tail", async () => {
 		// A budget this small keeps the second and third turn: the cut sits right before the second
 		// prompt, which a retained copy of the project context precedes in the live conversation.
-		const session = await openSession([], 10);
-		queue.push(
-			toolTurn,
-			() => answerTurn("sig-2", "alpha, then beta."),
-			() => answerTurn("sig-3", "Beta."),
-		);
+		const session = await openSession([], 6);
+		const turns = turnResponses(false);
+		queue.push(turns.tool, turns.second, turns.third);
 		await session.prompt("Read notes.txt");
 		await session.waitForIdle();
 		setSystemTime(new Date(Date.now() + 10 * 60_000));
 		await session.prompt("What is the second line?");
 		await session.waitForIdle();
 		setSystemTime(new Date(Date.now() + 20 * 60_000));
-		queue.push(() => answerTurn("sig-4", "Done."));
+		queue.push(() => answerTurn(undefined, "Done."));
 		await session.prompt("Thanks.");
 		await session.waitForIdle();
 		queue.push(compactionReply);
 		await session.compact();
 
-		const turns = calls.filter(call => call.kind === "turn");
-		const ordinary = turns[turns.length - 1].body;
+		const turnCalls = calls.filter(call => call.kind === "turn");
+		const ordinary = turnCalls[turnCalls.length - 1].body;
 		const compaction = calls.filter(call => call.kind === "compaction")[0].body;
-		// The history ends with the first turn's answer, before the retained copy the second prompt follows.
+		// The history ends with the first turn's answer, before the retained copy the second prompt follows;
+		// the copy that precedes the first prompt is not sent either.
 		expect(requestShape(compaction).blocks).toEqual([
 			"user:string",
-			"user:string",
-			"assistant:thinking+tool_use",
+			"assistant:tool_use",
 			"user:tool_result",
-			"assistant:thinking+text",
+			"assistant:text",
 		]);
-		expect(withoutCacheControl(compaction.messages)).toEqual(withoutCacheControl(ordinary.messages).slice(0, 5));
+		expect(withoutCacheControl(compaction.messages)).toEqual(
+			withoutCacheControl(withoutRequestScoped(ordinary.messages)).slice(0, 4),
+		);
 	});
 
 	it("carries the same extension context transform as the ordinary turn", async () => {
@@ -375,11 +565,11 @@ describe("native compaction request equals the ordinary turn of the same session
 		const session = await openSession();
 		const { ordinary, compaction } = await runTurnsThenCompaction(session);
 
-		const turnShape = requestShape(ordinary);
+		const turnShape = requestShape({ ...ordinary, messages: withoutRequestScoped(ordinary.messages) });
 		const compactionShape = requestShape(compaction);
 		expect(compactionShape.fields).toEqual([...turnShape.fields, "compaction"].sort());
 		expect(compactionShape.tools).toEqual(turnShape.tools);
-		// Block types of the compacted history match the leading messages of the turn.
+		// Block types of the compacted history match the leading messages of the turn (minus its request-scoped ones).
 		expect(compactionShape.blocks).toEqual(turnShape.blocks.slice(0, compactionShape.blocks.length));
 	});
 
@@ -424,15 +614,13 @@ describe("native compaction request equals the ordinary turn of the same session
 			second: () => Response = compactionReply,
 			editLive?: (messages: AgentMessage[]) => AgentMessage[],
 		) {
-			queue.push(toolTurn, () => answerTurn("sig-2", "alpha, then beta."), compactionReply);
+			const turns = turnResponses(false);
+			queue.push(turns.tool, turns.second, compactionReply);
 			await session.prompt("Read notes.txt");
 			await session.waitForIdle();
 			await session.compact();
 			setSystemTime(new Date(Date.now() + 10 * 60_000));
-			queue.push(
-				() => answerTurn("sig-3", "Beta."),
-				() => answerTurn("sig-4", "Done."),
-			);
+			queue.push(turns.third, () => answerTurn(undefined, "Done."));
 			await session.prompt("What is the second line?");
 			await session.waitForIdle();
 			setSystemTime(new Date(Date.now() + 10 * 60_000));

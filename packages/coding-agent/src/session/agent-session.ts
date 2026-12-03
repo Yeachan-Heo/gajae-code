@@ -1506,6 +1506,16 @@ interface TemporaryProviderSessionScopeRecord {
 	providerSessionState: Map<string, ProviderSessionState>;
 }
 
+/** Whether the message carries a thinking block the provider signed (it binds to all earlier context). */
+function hasSignedThinking(message: AgentMessage): boolean {
+	if (message.role !== "assistant") return false;
+	return message.content.some(block =>
+		block.type === "thinking"
+			? !!block.thinkingSignature?.trim()
+			: block.type === "redactedThinking" && block.data.trim().length > 0,
+	);
+}
+
 class RemoteCompactionFallbackHealth implements RemoteCompactionFallbackHealthHooks {
 	#status: "healthy" | "fallback" = "healthy";
 	#suppressedCount = 0;
@@ -17894,23 +17904,39 @@ export class AgentSession {
 	}
 
 	/**
-	 * Re-insert the ephemeral copies the live conversation retained into a history
-	 * rebuilt from persisted entries. A turn sends those copies at the positions
-	 * where they were appended, and a thinking signature is bound to everything
-	 * that preceded it, so a replay that leaves them out is rejected. Copies that
-	 * sit after the last summarized message belong to the kept tail and stay out.
-	 * Throws when the persisted history does not line up with the live messages:
-	 * the replay could not be proven equal to the turn, so the caller falls back to
-	 * the local summary instead of sending a request the API is bound to reject.
+	 * The custom type of a message a turn sends but the session never persists: the
+	 * project-context and MCP instruction copies, the memory recall, and the peer
+	 * roster. They live only in the request, so none of them may reach the input of a
+	 * summary that is stored.
 	 */
-	#withRetainedEphemeralContext(history: AgentMessage[]): AgentMessage[] {
+	#requestScopedType(message: AgentMessage): string | undefined {
+		if (message.role !== "custom") return undefined;
+		const { customType } = message;
+		if (this.#isEphemeralCustomMessageType(customType)) return customType;
+		return customType === "hindsight-recall" || customType === "irc-peer-roster" ? customType : undefined;
+	}
+
+	/**
+	 * The persisted history the native compaction request summarizes, proven to be the
+	 * live conversation minus its request-scoped messages, which are never part of it.
+	 * A thinking signature is bound to everything that preceded it, so when such a
+	 * message sits before signed thinking inside the summarized part, the history the
+	 * server signed cannot be rebuilt without it: this throws, and the caller falls back
+	 * to the local summary with the reason. Messages after the last summarized message
+	 * belong to the kept tail and are not looked at. Also throws when the persisted
+	 * history does not line up with the live messages, since the request could not be
+	 * proven equal to what the turns sent.
+	 */
+	#nativeCompactionHistory(history: AgentMessage[]): AgentMessage[] {
 		const result: AgentMessage[] = [];
-		let pending: AgentMessage[] = [];
+		const scopedTypes = new Set<string>();
+		const pendingTypes: string[] = [];
 		let matched = 0;
 		for (const live of this.agent.state.messages) {
 			if (matched === history.length) break;
-			if (live.role === "custom" && this.#isEphemeralCustomMessageType(live.customType)) {
-				pending.push(live);
+			const scopedType = this.#requestScopedType(live);
+			if (scopedType !== undefined) {
+				pendingTypes.push(scopedType);
 				continue;
 			}
 			const persisted = history[matched];
@@ -17924,11 +17950,17 @@ export class AgentSession {
 				if (live.summary !== (persisted as typeof live).summary) {
 					throw new Error("Native compaction history does not line up with the live conversation");
 				}
-				result.push(...pending, live);
+				result.push(live);
 			} else {
-				result.push(...pending, persisted);
+				result.push(persisted);
 			}
-			pending = [];
+			for (const type of pendingTypes.splice(0)) scopedTypes.add(type);
+			if (scopedTypes.size > 0 && hasSignedThinking(persisted)) {
+				throw new Error(
+					`The summarized history holds request-scoped context (${[...scopedTypes].join(", ")}) before signed thinking; ` +
+						"the thinking is bound to that context, which a native compaction request never carries",
+				);
+			}
 			matched++;
 		}
 		if (matched !== history.length) {
@@ -29193,7 +29225,10 @@ export class AgentSession {
 	 * would send: the live system prompt, the live tools with the same intent
 	 * normalization, and the session's own pre-LLM pipeline for the history. A
 	 * thinking signature is bound to the tools list and the earlier messages, so
-	 * none of these may be rebuilt by a separate path. The reasoning level is the
+	 * none of these may be rebuilt by a separate path. Request-scoped messages (project
+	 * context, MCP instructions, memory recall, peer roster) are never part of the
+	 * history: it is the persisted one, and a summarized part that held them before
+	 * signed thinking is not sent natively at all. The reasoning level is the
 	 * turns' own when the candidate is the session's model: the effort is part of
 	 * the cached prefix, so another level would not read the conversation cache.
 	 */
@@ -29208,7 +29243,7 @@ export class AgentSession {
 			tools: this.agent.state.tools,
 			intentTracing: this.agent.intentTracing,
 			requestConvertToLlm: (messages, signal) => {
-				const replay = this.#withRetainedEphemeralContext(messages);
+				const replay = this.#nativeCompactionHistory(messages);
 				const previous = replay.find(message => message.role === "compactionSummary");
 				return this.convertMessagesToLlm(replay, signal, undefined, transformed => {
 					// The update prompt holds no copy of the summary it updates, so a transform that
