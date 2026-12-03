@@ -442,7 +442,6 @@ export interface DesktopAuthProvider {
 	name: string;
 	category?: DesktopProviderCategory;
 	methods?: DesktopProviderAuthMethods;
-	docsUrl?: string;
 	/** Effective authentication now: a stored credential, models.yml or a runtime key. */
 	configured: boolean;
 	/**
