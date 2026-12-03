@@ -3276,9 +3276,14 @@ export const streamAnthropic: StreamFunction<"anthropic-messages"> = (
 					const thinkingSignatureInvalid = isAnthropicThinkingSignatureInvalidError(streamFailure);
 					const thinkingBlocksImmutable = isAnthropicThinkingBlockMutationError(streamFailure);
 					const maskedProxyRejection = isAnthropicMaskedProxyRejection(streamFailure);
+					// A compaction request must fail loudly: its thinking replay is the
+					// summarizer's input, so a silent retry without thinking would strip
+					// exactly the content the summary exists to read and report success.
+					// The caller falls back to the local summary instead.
 					if (
 						!options?.fallbackManaged &&
 						!options?.disableProviderRetries &&
+						!options?.compaction &&
 						thinkingReplayRepairScope === "none" &&
 						thinkingReplayRepairAttempts < ANTHROPIC_MAX_THINKING_REPAIRS &&
 						firstTokenTime === undefined &&
@@ -3371,6 +3376,9 @@ export const streamAnthropic: StreamFunction<"anthropic-messages"> = (
 					// replayed thinking blocks may cost the session its native replay.
 					if (
 						options?.fallbackManaged &&
+						// A compaction rejection must not record the session-wide repair:
+						// that would strip native thinking from every later ordinary turn.
+						!options?.compaction &&
 						providerSessionState &&
 						providerSessionState.thinkingReplayRepairScope !== "all" &&
 						firstTokenTime === undefined &&
@@ -4206,10 +4214,14 @@ function buildParams(
 		cacheControl,
 		warnUnknownLongCacheRetention,
 	} = getCacheControl(model, baseUrl, options?.cacheRetention, generatedCacheBudget);
+	// A compaction request may end on an assistant turn (the API only rejects a
+	// trailing unanswered tool call); the summarizer must not read the synthetic
+	// "Continue." transport marker as a user reply, so it is dropped there.
+	const messageOptions = options?.compaction ? { ...thinkingRepair, appendTrailingContinue: false } : thinkingRepair;
 
 	const params: AnthropicSamplingParams = {
 		model: model.id,
-		messages: convertAnthropicMessages(context.messages, model, isOAuthToken, thinkingRepair),
+		messages: convertAnthropicMessages(context.messages, model, isOAuthToken, messageOptions),
 		max_tokens: options?.maxTokens || (model.maxTokens / 3) | 0,
 		stream: true,
 	};
@@ -4339,7 +4351,7 @@ function buildParams(
 	// snapshot so the attribution hash covers the messages actually sent.
 	if (disableThinkingIfToolChoiceForced(params, model.id) && hasNativeThinkingBlocks(params.messages)) {
 		params.messages = convertAnthropicMessages(context.messages, model, isOAuthToken, {
-			...thinkingRepair,
+			...messageOptions,
 			repairAllAssistantThinking: true,
 		});
 	}
@@ -4360,7 +4372,7 @@ function buildParams(
 		hasNativeThinkingBlocks(params.messages)
 	) {
 		params.messages = convertAnthropicMessages(context.messages, model, isOAuthToken, {
-			...thinkingRepair,
+			...messageOptions,
 			repairAllAssistantThinking: true,
 		});
 	}
@@ -4493,7 +4505,12 @@ export function convertAnthropicMessages(
 	messages: Message[],
 	model: Model<"anthropic-messages">,
 	isOAuthToken: boolean,
-	options?: { repairLatestAssistantThinking?: boolean; repairAllAssistantThinking?: boolean },
+	options?: {
+		repairLatestAssistantThinking?: boolean;
+		repairAllAssistantThinking?: boolean;
+		/** Keep the synthetic trailing user turn for assistant-final requests. */
+		appendTrailingContinue?: boolean;
+	},
 ): MessageParam[] {
 	const params: MessageParam[] = [];
 
@@ -4631,7 +4648,15 @@ export function convertAnthropicMessages(
 	// the first block. This runs on the wire output because earlier phases here
 	// (e.g. skipping empty text blocks) can themselves create the adjacency.
 	collapseAdjacentThinkingBlocks(params);
-	if (params.length > 0 && params[params.length - 1]?.role === "assistant") {
+	// The synthetic turn is transport glue for assistant-final requests: the API
+	// rejects a trailing unanswered tool call otherwise. A compaction request
+	// (appendTrailingContinue: false) may end on an assistant turn, and the
+	// server-side summarizer must not read the marker as a user reply.
+	if (
+		(options?.appendTrailingContinue ?? true) &&
+		params.length > 0 &&
+		params[params.length - 1]?.role === "assistant"
+	) {
 		params.push({ role: "user", content: "Continue." });
 	}
 

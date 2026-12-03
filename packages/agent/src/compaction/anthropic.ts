@@ -11,7 +11,9 @@
  */
 import {
 	ANTHROPIC_COMPACTION_INSTRUCTIONS_MAX_CHARS,
+	type AssistantMessage,
 	type Context,
+	isAnthropicThinkingSignatureInvalidError,
 	type Model,
 	type SimpleStreamOptions,
 	supportsAnthropicOnDemandCompaction,
@@ -26,6 +28,20 @@ export function shouldUseAnthropicNativeCompaction(model: Model): boolean {
 		supportsAnthropicOnDemandCompaction(model.id)
 	);
 }
+
+/**
+ * True when the provider reported the documented 400: a replayed thinking
+ * signature failed the prefix check. The provider deliberately does not repair
+ * this for a compaction request, so the reason is named for the health hook.
+ */
+function rejectedThinkingSignature(status: number | undefined, detail: string | undefined): boolean {
+	if (!detail) return false;
+	const error = Object.assign(new Error(detail), status === undefined ? {} : { status });
+	return isAnthropicThinkingSignatureInvalidError(error);
+}
+
+const REJECTED_THINKING_SIGNATURE_REASON =
+	"Anthropic rejected the compaction request: thinking signature rejected (HTTP 400); the local summary runs without thinking";
 
 /**
  * Request a server-side summary of `context`. Resolves to the summary text, or
@@ -45,13 +61,24 @@ export async function requestAnthropicNativeCompaction(
 			`Anthropic native compaction instructions are ${instructions.length} characters (allowed 1-${ANTHROPIC_COMPACTION_INSTRUCTIONS_MAX_CHARS})`,
 		);
 	}
-	const response = await instrumentedCompleteSimple(
-		model,
-		context,
-		{ ...options, anthropicCompaction: { type: "summarize", instructions } },
-		{ telemetry, oneshotKind: "compaction_native" },
-	);
+	let response: AssistantMessage;
+	try {
+		response = await instrumentedCompleteSimple(
+			model,
+			context,
+			{ ...options, anthropicCompaction: { type: "summarize", instructions } },
+			{ telemetry, oneshotKind: "compaction_native" },
+		);
+	} catch (err) {
+		if (isAnthropicThinkingSignatureInvalidError(err)) {
+			throw new Error(`${REJECTED_THINKING_SIGNATURE_REASON}: ${err instanceof Error ? err.message : String(err)}`);
+		}
+		throw err;
+	}
 	if (response.stopReason !== "stop") {
+		if (response.stopReason === "error" && rejectedThinkingSignature(response.errorStatus, response.errorMessage)) {
+			throw new Error(`${REJECTED_THINKING_SIGNATURE_REASON}: ${response.errorMessage}`);
+		}
 		const detail = response.errorMessage ? `: ${response.errorMessage}` : "";
 		throw new Error(`Anthropic native compaction stopped with ${response.stopReason}${detail}`);
 	}

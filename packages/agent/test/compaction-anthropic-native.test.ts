@@ -310,6 +310,63 @@ describe("Anthropic native compaction request (wire)", () => {
 		expect(result.summary).toContain("Local summary after refusal.");
 		expect((health.events[0] as { error: string }).error).toContain("reasoning_extraction");
 	});
+
+	it("falls back to the local summary with a named reason when the compaction request's thinking signatures are rejected", async () => {
+		// The server rejects the thinking-carrying compaction request and accepts
+		// the same request without thinking, so a silent provider repair would
+		// report a thinking-free summary as success.
+		using wire = hookAnthropic(call => {
+			if (!call.body.compaction) return textResponse("Local summary after signature rejection.");
+			const messages = call.body.messages as WireMessage[];
+			const hasThinking = messages.some(
+				message => Array.isArray(message.content) && message.content.some(block => block.type === "thinking"),
+			);
+			return hasThinking
+				? new Response(
+						JSON.stringify({
+							type: "error",
+							error: {
+								type: "invalid_request_error",
+								message: "messages.5.content.24: Invalid `signature` in `thinking` block",
+							},
+						}),
+						{ status: 400, headers: { "content-type": "application/json" } },
+					)
+				: compactionResponse("Native summary without thinking.");
+		});
+		const health = healthSink();
+
+		const result = await compact(preparation(), OPUS, "sk-ant-api-test", undefined, undefined, {
+			systemPrompt: SYSTEM_PROMPT,
+			tools: TOOLS,
+			remoteCompactionFallbackHealth: health.hooks,
+		});
+
+		expect(wire.calls.map(call => "compaction" in call.body)).toEqual([true, false]);
+		expect(result.summary).toContain("Local summary after signature rejection.");
+		expect(health.events).toHaveLength(1);
+		expect(health.events[0]).toMatchObject({ kind: "fallback", model: OPUS.id, provider: OPUS.provider });
+		expect((health.events[0] as { error: string }).error).toContain("thinking signature");
+	});
+
+	it("sends an assistant-final conversation without the synthetic Continue. user turn", async () => {
+		using wire = hookAnthropic(() => compactionResponse("Native summary."));
+		const health = healthSink();
+
+		await compact(preparation(), OPUS, "sk-ant-api-test", undefined, undefined, {
+			systemPrompt: SYSTEM_PROMPT,
+			tools: TOOLS,
+			remoteCompactionFallbackHealth: health.hooks,
+		});
+
+		expect(wire.calls).toHaveLength(1);
+		const messages = wire.calls[0].body.messages as WireMessage[];
+		// The summarized history ends on the assistant reply; the transport
+		// marker must not reach the summarizer as a user response.
+		expect(messages.at(-1)?.role).toBe("assistant");
+		expect(JSON.stringify(messages)).not.toContain("Continue.");
+		expect(health.events).toEqual([{ kind: "success", model: OPUS.id, provider: OPUS.provider }]);
+	});
 });
 
 // ---------------------------------------------------------------------------

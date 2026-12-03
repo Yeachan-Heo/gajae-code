@@ -2,7 +2,14 @@ import { describe, expect, it } from "bun:test";
 import { Effort, supportsAnthropicOnDemandCompaction } from "../src/model-thinking";
 import { ANTHROPIC_COMPACTION_BETA, streamAnthropic } from "../src/providers/anthropic";
 import { completeSimple } from "../src/stream";
-import type { AssistantMessage, Context, FetchImpl, Model, ToolResultMessage } from "../src/types";
+import type {
+	AssistantMessage,
+	Context,
+	FetchImpl,
+	Model,
+	ProviderSessionState,
+	ToolResultMessage,
+} from "../src/types";
 
 // A non-first-party host keeps the request body uncompressed, so it can be inspected directly.
 const model: Model<"anthropic-messages"> = {
@@ -120,6 +127,55 @@ function capturingFetch(respond: () => Response): { fetch: FetchImpl; calls: Cap
 	}) as FetchImpl;
 	return { fetch: fetchImpl, calls };
 }
+function capturingFetchByCall(respond: (call: Captured, index: number) => Response): {
+	fetch: FetchImpl;
+	calls: Captured[];
+} {
+	const calls: Captured[] = [];
+	const fetchImpl = (async (_input: string | URL | Request, init?: RequestInit) => {
+		const call = {
+			body: JSON.parse(String(init?.body)) as Record<string, unknown>,
+			beta: new Headers(init?.headers).get("anthropic-beta") ?? "",
+		};
+		calls.push(call);
+		return respond(call, calls.length - 1);
+	}) as FetchImpl;
+	return { fetch: fetchImpl, calls };
+}
+
+/** 400 shape Anthropic sends when a replayed thinking signature fails the prefix check. */
+function signatureRejection(): Response {
+	return new Response(
+		JSON.stringify({
+			type: "error",
+			error: {
+				type: "invalid_request_error",
+				message: "messages.1.content.0: Invalid `signature` in `thinking` block",
+			},
+		}),
+		{ status: 400, headers: { "content-type": "application/json" } },
+	);
+}
+
+function replayedThinkingTypes(body: Record<string, unknown>): string[] {
+	const messages = (body.messages as Array<{ content?: unknown }> | undefined) ?? [];
+	return messages.flatMap(message =>
+		Array.isArray(message.content)
+			? (message.content as Array<{ type?: string }>)
+					.map(block => block.type ?? "")
+					.filter(type => type === "thinking" || type === "redacted_thinking")
+			: [],
+	);
+}
+
+const assistantTextTurn: AssistantMessage = {
+	...assistantTurn,
+	content: [
+		{ type: "thinking", thinking: "The retry policy lives in alpha.cfg.", thinkingSignature: "sig-final" },
+		{ type: "text", text: "alpha.cfg sets max_retries = 5." },
+	],
+	stopReason: "stop",
+};
 
 describe("Anthropic on-demand compaction request", () => {
 	it("sends the compaction parameter and beta header with the native history unchanged", async () => {
@@ -188,6 +244,95 @@ describe("Anthropic on-demand compaction request", () => {
 
 		expect(calls[0]?.body.compaction).toEqual({ type: "summarize", instructions: "Summarize." });
 		expect(message.content).toEqual([{ type: "text", text: "Routed summary." }]);
+	});
+});
+
+describe("Anthropic compaction request failure isolation", () => {
+	it("surfaces a rejected thinking signature instead of silently repairing a compaction request", async () => {
+		const { fetch, calls } = capturingFetchByCall((_call, index) =>
+			index === 0 ? signatureRejection() : textResponse("repaired"),
+		);
+
+		const message = await streamAnthropic(model, context, {
+			apiKey: "test-key",
+			fetch,
+			thinkingEnabled: true,
+			compaction: { type: "summarize", instructions: "Summarize the session." },
+		}).result();
+
+		// The provider must not retry a compaction request without thinking: the
+		// summarizer exists to read that thinking, so the rejection has to reach
+		// the caller and send compaction to the local fallback.
+		expect(message.stopReason).toBe("error");
+		expect(message.errorStatus).toBe(400);
+		expect(message.errorMessage).toContain("Invalid `signature` in `thinking` block");
+		expect(calls).toHaveLength(1);
+		expect(replayedThinkingTypes(calls[0].body)).toHaveLength(1);
+	});
+
+	it("still repairs an ordinary request whose thinking signatures are rejected", async () => {
+		const { fetch, calls } = capturingFetchByCall((_call, index) =>
+			index === 0 ? signatureRejection() : textResponse("recovered"),
+		);
+
+		const message = await streamAnthropic(model, context, {
+			apiKey: "test-key",
+			fetch,
+			thinkingEnabled: true,
+		}).result();
+
+		expect(message.stopReason).toBe("stop");
+		expect(calls).toHaveLength(2);
+		expect(replayedThinkingTypes(calls[1].body)).toHaveLength(0);
+	});
+
+	it("does not append the trailing Continue. user turn to a compaction request", async () => {
+		const assistantFinal: Context = { ...context, messages: [...context.messages, assistantTextTurn] };
+		const { fetch, calls } = capturingFetch(() => compactionResponse("Summary text."));
+
+		await streamAnthropic(model, assistantFinal, {
+			apiKey: "test-key",
+			fetch,
+			compaction: { type: "summarize" },
+		}).result();
+
+		expect(calls).toHaveLength(1);
+		const messages = calls[0].body.messages as Array<{ role: string }>;
+		// The documented request may end on an assistant turn (only an unanswered
+		// trailing tool call is rejected), and the summarizer must not read the
+		// synthetic transport marker as a user reply.
+		expect(messages.at(-1)?.role).toBe("assistant");
+		expect(JSON.stringify(calls[0].body.messages)).not.toContain("Continue.");
+	});
+
+	it("keeps the session thinking replay intact after a managed compaction request is rejected", async () => {
+		const { fetch, calls } = capturingFetchByCall(() => signatureRejection());
+		const providerSessionState = new Map<string, ProviderSessionState>();
+
+		const first = await streamAnthropic(model, context, {
+			apiKey: "test-key",
+			fetch,
+			thinkingEnabled: true,
+			fallbackManaged: true,
+			providerSessionState,
+			compaction: { type: "summarize", instructions: "Summarize the session." },
+		}).result();
+		expect(first.stopReason).toBe("error");
+		expect(calls).toHaveLength(1);
+
+		// The next managed attempt is an ordinary turn: a compaction rejection
+		// must not record the session-wide repair that strips its thinking.
+		const ordinary = capturingFetch(() => textResponse("ok"));
+		const second = await streamAnthropic(model, context, {
+			apiKey: "test-key",
+			fetch: ordinary.fetch,
+			thinkingEnabled: true,
+			fallbackManaged: true,
+			providerSessionState,
+		}).result();
+
+		expect(second.stopReason).toBe("stop");
+		expect(replayedThinkingTypes(ordinary.calls[0].body)).toHaveLength(1);
 	});
 });
 

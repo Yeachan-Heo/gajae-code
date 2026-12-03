@@ -1,3 +1,5 @@
 ### Added
 
 - Anthropic on-demand compaction: `AnthropicOptions.compaction` (and `SimpleStreamOptions.anthropicCompaction`) sends `compaction: {type: "summarize", instructions}` with the `compact-2026-09-04` beta header on that request only, drops the fields the API rejects there (`stop_sequences`, `tool_choice`), returns the `compaction` block text as the response text, and maps `stop_reason: "compaction"` to `stop` instead of failing with "Unhandled stop reason". `supportsAnthropicOnDemandCompaction(modelId)` reports the documented models (Fable, Mythos, Opus 4.6+, Sonnet 4.6+, Haiku 5.5+).
+- A compaction request that ends on an assistant turn is sent as it is: the synthetic trailing `Continue.` user turn is not appended there, so the server-side summarizer never reads it as a user reply. Ordinary requests keep the marker.
+- The thinking-replay repair (retry without thinking after a rejected signature or mutated block) does not apply to compaction requests: their rejection reaches the caller so compaction can fall back to the local summary, and it never records the session-wide repair that would strip thinking from later ordinary turns.
