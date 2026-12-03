@@ -379,6 +379,13 @@ describe("desktop authorization through the public SDK", () => {
 		expect(account).toMatchObject({ kind: "api_key", removable: false });
 		const refused = await respondTo(h, "auth.accounts.remove", { provider: "minimax-code", accountId: account!.id });
 		expect(refused).toMatchObject({ ok: false, errorCode: "broker_managed" });
+		// A store that fails that read never leaks its text: the account is offered and the SDK decides.
+		targets.mockImplementation(() => {
+			throw new Error("/private/broker/store.db: locked");
+		});
+		const listed = await h.call<DesktopAuthAccount[]>("auth.accounts.list", { provider: "minimax-code" });
+		expect(listed).toEqual([expect.objectContaining({ id: account!.id, removable: true })]);
+		expect(JSON.stringify(h.frames)).not.toContain("/private/broker");
 		expect(auth.get("minimax-code")).toEqual({ type: "api_key", key: "sk-broker-held-account-0123456789" });
 	});
 

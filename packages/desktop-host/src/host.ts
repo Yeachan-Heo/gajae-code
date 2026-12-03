@@ -1226,12 +1226,19 @@ export class DesktopHost {
 					const provider = requiredString(params, "provider", 100);
 					const accounts = await authorization.execute(method, { provider });
 					// The SDK's own removal rule: a listed row the local store cannot remove is a broker's.
-					const removable = new Set(
-						this.#auth!.listCredentialRemovalTargets(resolveOAuthStorageProvider(provider)).map(target =>
-							String(target.id),
-						),
-					);
-					return projectAccounts(accounts, accountId => removable.has(accountId));
+					// This read is outside the SDK's fixed-text boundary, so its failure never crosses: the
+					// accounts are offered for removal and the SDK's `broker_managed` refusal decides.
+					let removable: ReadonlySet<string> | undefined;
+					try {
+						removable = new Set(
+							this.#auth!.listCredentialRemovalTargets(resolveOAuthStorageProvider(provider)).map(target =>
+								String(target.id),
+							),
+						);
+					} catch {
+						removable = undefined;
+					}
+					return projectAccounts(accounts, accountId => removable?.has(accountId) ?? true);
 				}
 				case "auth.accounts.remove": {
 					const result = await authorization.execute(method, {
