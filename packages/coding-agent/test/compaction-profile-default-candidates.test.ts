@@ -11,14 +11,14 @@ import { AuthStorage } from "../src/session/auth-storage";
 import { SessionManager } from "../src/session/session-manager";
 import { assistantMsg, userMsg } from "./utilities";
 
-describe("issue #8215 compaction profile default candidate isolation", () => {
+describe("compaction candidates under a session-activated profile", () => {
 	let tempDir: TempDir;
 	let authStorage: AuthStorage;
 	let session: AgentSession;
 	let modelRegistry: ModelRegistry;
 
 	beforeEach(() => {
-		tempDir = TempDir.createSync("@pi-issue-8215-");
+		tempDir = TempDir.createSync("@pi-compaction-profile-default-");
 	});
 
 	afterEach(async () => {

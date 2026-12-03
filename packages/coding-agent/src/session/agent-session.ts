@@ -28869,6 +28869,9 @@ export class AgentSession {
 							matchPreferences: { usageOrder: this.settings.getStorage()?.getModelUsageOrder() },
 							modelRegistry: this.#modelRegistry,
 							credentialSessionId: this.credentialSessionId,
+							// Same alias intent #resolveRoleModelFull applies, so a profile's preset alias
+							// resolves to the same model here as everywhere else.
+							...(this.#persistedModelProfileAliasIntent(role) ?? {}),
 						}).model;
 			}
 		}
