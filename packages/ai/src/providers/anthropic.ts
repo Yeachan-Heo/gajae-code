@@ -223,6 +223,52 @@ function getHeaderCaseInsensitive(headers: Record<string, string> | undefined, h
 	}
 	return undefined;
 }
+/** Shapes accepted by the SDK for `ClientOptions.defaultHeaders`. */
+type InjectedClientDefaultHeaders = Headers | readonly unknown[][] | Record<string, unknown>;
+
+/**
+ * Reads the injected client's own default `anthropic-beta` value. The SDK has
+ * no public accessor for client defaults; it keeps the constructor options bag
+ * in the protected `_options` field, so the read goes through a cast.
+ * The last match wins: the SDK replaces same-name headers between header
+ * sources instead of merging them.
+ */
+function injectedClientDefaultBetaHeader(client: Anthropic): string | undefined {
+	const defaultHeaders = (client as unknown as { _options?: { defaultHeaders?: InjectedClientDefaultHeaders } })
+		._options?.defaultHeaders;
+	if (!defaultHeaders) return undefined;
+	if (defaultHeaders instanceof Headers) return defaultHeaders.get("anthropic-beta") ?? undefined;
+	let value: string | undefined;
+	if (Array.isArray(defaultHeaders)) {
+		for (const entry of defaultHeaders) {
+			const [name, headerValue] = entry as readonly [string, unknown];
+			if (typeof name !== "string" || name.toLowerCase() !== "anthropic-beta") continue;
+			const candidates = Array.isArray(headerValue) ? headerValue : [headerValue];
+			const joined = candidates
+				.filter((candidate): candidate is string => typeof candidate === "string")
+				.map(candidate => candidate.trim())
+				.filter(Boolean)
+				.join(",");
+			if (joined) value = joined;
+		}
+		return value;
+	}
+	for (const [name, headerValue] of Object.entries(defaultHeaders)) {
+		if (name.toLowerCase() !== "anthropic-beta") continue;
+		if (typeof headerValue === "string" && headerValue.trim()) value = headerValue;
+	}
+	return value;
+}
+
+/**
+ * The beta header for a compaction request on an injected client. The SDK
+ * merges header sources by replacing same-name values (`defaultHeaders` lose
+ * to the request-level header), so the request-level value must carry the
+ * client's own default betas plus the compaction beta, each once.
+ */
+function injectedClientCompactionBetaHeader(client: Anthropic): string {
+	return buildBetaHeader(normalizeExtraBetas(injectedClientDefaultBetaHeader(client)), [ANTHROPIC_COMPACTION_BETA]);
+}
 
 function isClaudeCodeClientUserAgent(userAgent: string | undefined): userAgent is string {
 	if (!userAgent) return false;
@@ -1266,8 +1312,8 @@ export interface AnthropicOptions extends StreamOptions {
 	betas?: string[] | string;
 	/**
 	 * Ask for on-demand compaction instead of a reply. Adds the compaction beta
-	 * header (in the client defaults, or per request when a pre-built client is
-	 * injected) and drops request fields the API rejects on a compaction request.
+	 * header (in the client defaults, or per request merged with the injected
+	 * client's own defaults) and drops request fields the API rejects on a compaction request.
 	 * The returned summary arrives as a single text block; `stop_reason`
 	 * `"compaction"` maps to `"stop"`, and the response is flagged `compaction`
 	 * so the caller can tell a real summary from a plain answer.
@@ -2409,7 +2455,7 @@ export const streamAnthropic: StreamFunction<"anthropic-messages"> = (
 
 			if (options?.client) {
 				// Injected clients keep their own defaults; the compaction beta is
-				// added per request at the `messages.create` call below.
+				// merged with them per request at the `messages.create` call below
 				client = options.client;
 				isOAuthToken = false;
 			} else {
@@ -2700,11 +2746,14 @@ export const streamAnthropic: StreamFunction<"anthropic-messages"> = (
 						signal: requestSignal,
 						...(requestUploadCeilingBound ? { maxRetries: 0 } : {}),
 						// An injected client skipped the client-level beta setup above, so
-						// the compaction beta rides on the request itself. The built-client
-						// path already carries it in the client defaults and must not have
-						// it replaced by a request-level header.
+						// the compaction beta rides on the request itself, merged with the
+						// client's own default betas: the SDK replaces same-name headers
+						// between header sources, so a bare compaction header would drop
+						// the injected defaults. The built-client path already carries the
+						// beta in the client defaults and must not have a request-level
+						// header.
 						...(options?.client && options?.compaction
-							? { headers: { "anthropic-beta": ANTHROPIC_COMPACTION_BETA } }
+							? { headers: { "anthropic-beta": injectedClientCompactionBetaHeader(options.client) } }
 							: {}),
 					},
 				);

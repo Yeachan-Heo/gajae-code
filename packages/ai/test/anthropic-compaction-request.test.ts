@@ -339,6 +339,92 @@ describe("Anthropic on-demand compaction request", () => {
 		expect(calls[0].beta).toBe("");
 		expect("compaction" in calls[0].body).toBe(false);
 	});
+
+	it("merges the compaction beta with the injected client's own default betas", async () => {
+		const { fetch, calls } = capturingFetch(() => compactionResponse("Merged summary."));
+		const client = new Anthropic({
+			apiKey: "test-key",
+			baseURL: model.baseUrl,
+			fetch,
+			defaultHeaders: { "anthropic-beta": "context-management-2025-06-27" },
+		});
+
+		const message = await streamAnthropic(model, context, {
+			client,
+			compaction: { type: "summarize", instructions: "Summarize." },
+		}).result();
+
+		// The SDK replaces same-name headers between header sources, so the
+		// request-level header must carry the client's default betas too.
+		expect(calls).toHaveLength(1);
+		const betas = calls[0].beta.split(",").map(value => value.trim());
+		expect(betas).toContain(ANTHROPIC_COMPACTION_BETA);
+		expect(betas).toContain("context-management-2025-06-27");
+		expect(betas.filter(value => value === ANTHROPIC_COMPACTION_BETA)).toHaveLength(1);
+		expect(betas.filter(value => value === "context-management-2025-06-27")).toHaveLength(1);
+		expect(calls[0].body.compaction).toEqual({ type: "summarize", instructions: "Summarize." });
+		expect(message.stopReason).toBe("stop");
+		expect(message.compaction).toBe(true);
+	});
+
+	it("merges default betas under a differently cased header name", async () => {
+		const { fetch, calls } = capturingFetch(() => compactionResponse("Case-insensitive summary."));
+		const client = new Anthropic({
+			apiKey: "test-key",
+			baseURL: model.baseUrl,
+			fetch,
+			defaultHeaders: { "Anthropic-Beta": "context-management-2025-06-27" },
+		});
+
+		await streamAnthropic(model, context, {
+			client,
+			compaction: { type: "summarize" },
+		}).result();
+
+		const betas = calls[0].beta.split(",").map(value => value.trim());
+		expect(betas).toContain(ANTHROPIC_COMPACTION_BETA);
+		expect(betas).toContain("context-management-2025-06-27");
+		expect(betas.filter(value => value === ANTHROPIC_COMPACTION_BETA)).toHaveLength(1);
+	});
+
+	it("does not double the compaction beta already present in the client defaults", async () => {
+		const { fetch, calls } = capturingFetch(() => compactionResponse("Default-carried summary."));
+		const client = new Anthropic({
+			apiKey: "test-key",
+			baseURL: model.baseUrl,
+			fetch,
+			defaultHeaders: { "anthropic-beta": `context-management-2025-06-27,${ANTHROPIC_COMPACTION_BETA}` },
+		});
+
+		await streamAnthropic(model, context, {
+			client,
+			compaction: { type: "summarize" },
+		}).result();
+
+		const betas = calls[0].beta.split(",").map(value => value.trim());
+		expect(betas.filter(value => value === ANTHROPIC_COMPACTION_BETA)).toHaveLength(1);
+		expect(betas).toContain("context-management-2025-06-27");
+	});
+
+	it("merges default betas given as a Headers instance", async () => {
+		const { fetch, calls } = capturingFetch(() => compactionResponse("Headers-instance summary."));
+		const client = new Anthropic({
+			apiKey: "test-key",
+			baseURL: model.baseUrl,
+			fetch,
+			defaultHeaders: new Headers({ "anthropic-beta": "context-management-2025-06-27" }),
+		});
+
+		await streamAnthropic(model, context, {
+			client,
+			compaction: { type: "summarize" },
+		}).result();
+
+		const betas = calls[0].beta.split(",").map(value => value.trim());
+		expect(betas).toContain(ANTHROPIC_COMPACTION_BETA);
+		expect(betas).toContain("context-management-2025-06-27");
+		expect(betas.filter(value => value === ANTHROPIC_COMPACTION_BETA)).toHaveLength(1);
+	});
 });
 
 describe("Anthropic compaction request failure isolation", () => {
