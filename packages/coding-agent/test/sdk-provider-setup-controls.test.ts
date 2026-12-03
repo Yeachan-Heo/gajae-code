@@ -9,6 +9,7 @@ import type { ConfigFile } from "@gajae-code/coding-agent/config/config-file";
 import * as fileLock from "@gajae-code/coding-agent/config/file-lock";
 import { type FileLockOptions, withFileLock } from "@gajae-code/coding-agent/config/file-lock";
 import { ModelRegistry, ModelsConfigFile } from "@gajae-code/coding-agent/config/model-registry";
+import { loginWithModelsConfigLock } from "@gajae-code/coding-agent/config/models-config-lock";
 import type { ModelsConfig } from "@gajae-code/coding-agent/config/models-config-schema";
 import { resolveConfigValue } from "@gajae-code/coding-agent/config/resolve-config-value";
 import { Settings } from "@gajae-code/coding-agent/config/settings";
@@ -25,6 +26,7 @@ import {
 import { AgentSession } from "@gajae-code/coding-agent/session/agent-session";
 import { AuthStorage } from "@gajae-code/coding-agent/session/auth-storage";
 import { SessionManager } from "@gajae-code/coding-agent/session/session-manager";
+import { runExternalCredentialAutoImport } from "@gajae-code/coding-agent/setup/credential-auto-import";
 import { hookFetch } from "@gajae-code/utils";
 import { YAML } from "bun";
 
@@ -217,6 +219,31 @@ describe("SDK secure-local provider setup controls", () => {
 		await controls.execute("provider.preset.add", { presetId: "minimax" });
 		expect(rows()).toEqual(before);
 		expect((await models())["minimax-code"]).toMatchObject({ credential: "store" });
+	});
+
+	it("refuses a pasted key when a sign-in lands after the early check, leaving models.yml and the sign-in", async () => {
+		// Another session (its own models.yml, the same credential database) signs in while this add
+		// is past its signed_in_accounts check; this store's in-memory view never sees the row.
+		const peer = await AuthStorage.create(path.join(dir, "auth.db"));
+		restore.push(() => peer.close());
+		const originalReload = auth.reload.bind(auth);
+		const reload = spyOn(auth, "reload").mockImplementationOnce(async () => {
+			await originalReload();
+			await peer.set("minimax-code", {
+				type: "oauth",
+				access: "peer-access",
+				refresh: "peer-refresh",
+				expires: Date.now() + 3_600_000,
+			});
+		});
+		restore.push(() => reload.mockRestore());
+		await expect(
+			controls.execute("provider.preset.add", { presetId: "minimax", apiKey: "sk-pasted-over-sign-in" }),
+		).rejects.toMatchObject({ code: "signed_in_accounts" });
+		expect(reload).toHaveBeenCalled();
+		expect(await Bun.file(modelsPath).exists()).toBe(false);
+		await originalReload();
+		expect(auth.listCredentialInventory("minimax-code").map(row => row.credentialKind)).toEqual(["oauth"]);
 	});
 
 	it("refuses to keep a stored key that disappeared before the commit", async () => {
@@ -1207,6 +1234,39 @@ describe("SDK secure-local provider setup controls", () => {
 		expect(await Bun.file(modelsPath).text()).toBe(original);
 	});
 
+	it("refuses only the redacted write-back of an env address that has a query", async () => {
+		// endpoint.get shows the env URL without its query; saving that back must not drop it silently.
+		process.env.OLLAMA_BASE_URL = "http://127.0.0.1:11434?tenant=a";
+		const shown = (await controls.execute("provider.endpoint.get", { provider: "ollama" })) as ProviderEndpointState;
+		expect(shown).toMatchObject({ values: { baseUrl: "http://127.0.0.1:11434" }, source: { baseUrl: "env" } });
+		await expect(
+			controls.execute("provider.endpoint.set", { provider: "ollama", values: { baseUrl: shown.values.baseUrl } }),
+		).rejects.toMatchObject({ code: "unsupported_endpoint" });
+		expect(await Bun.file(modelsPath).exists()).toBe(false);
+		// A different address is an explicit choice and may override the env one.
+		expect(
+			await controls.execute("provider.endpoint.set", {
+				provider: "ollama",
+				values: { baseUrl: "http://127.0.0.1:11500" },
+			}),
+		).toMatchObject({ provider: "ollama", saved: true });
+		expect((await models()).ollama).toMatchObject({ baseUrl: "http://127.0.0.1:11500" });
+		// Azure reads its env URL ahead of models.yml, so that one is the address in effect.
+		process.env.AZURE_OPENAI_BASE_URL = "https://env.openai.azure.com/openai/v1?api-version=x";
+		const azure = (await controls.execute("provider.endpoint.get", {
+			provider: "azure-openai",
+		})) as ProviderEndpointState;
+		await expect(
+			controls.execute("provider.endpoint.set", { provider: "azure-openai", values: azure.values }),
+		).rejects.toMatchObject({ code: "unsupported_endpoint" });
+		expect(
+			await controls.execute("provider.endpoint.set", {
+				provider: "azure-openai",
+				values: { baseUrl: "https://next.openai.azure.com/openai/v1" },
+			}),
+		).toMatchObject({ provider: "azure-openai", saved: true, shadowedBy: "env" });
+	});
+
 	describe("fencing key writes with endpoint commits on the models.yml lock", () => {
 		/** Hold the models.yml lock until the returned release is called. */
 		async function holdLock(): Promise<() => Promise<void>> {
@@ -1373,6 +1433,87 @@ describe("SDK secure-local provider setup controls", () => {
 			// The key was written only after the endpoint change was committed.
 			expect(storedOver).toEqual(["https://moved.litellm.example.test/v1"]);
 			expect(auth.get("litellm")).toEqual({ type: "api_key", key: "sk-raced" });
+		});
+
+		it("serializes a TUI /login key store behind an endpoint.set commit, then applies the rebind rule", async () => {
+			// Park endpoint.set inside the lock, right where it re-reads the credential store.
+			const inside = Promise.withResolvers<void>();
+			const gate = Promise.withResolvers<void>();
+			const reload = auth.reload.bind(auth);
+			const reloadSpy = spyOn(auth, "reload").mockImplementationOnce(async () => {
+				inside.resolve();
+				await gate.promise;
+				await reload();
+			});
+			restore.push(() => reloadSpy.mockRestore());
+			const storedOver: unknown[] = [];
+			const set = auth.set.bind(auth);
+			const setSpy = spyOn(auth, "set").mockImplementation(async (provider, credential) => {
+				storedOver.push((await models()).litellm?.baseUrl);
+				return set(provider, credential);
+			});
+			restore.push(() => setSpy.mockRestore());
+			const moved = controls.execute("provider.endpoint.set", {
+				provider: "litellm",
+				values: { baseUrl: "https://moved.litellm.example.test/v1" },
+			});
+			await inside.promise;
+			// The same call the TUI's /login makes: the prompt answers at once, the store is fenced.
+			const login = loginWithModelsConfigLock(auth, registry.getModelsConfigPath(), "litellm", {
+				onAuth: () => {},
+				onPrompt: async () => "sk-tui-login",
+			});
+			await Bun.sleep(100);
+			expect(auth.get("litellm")).toBeUndefined();
+			gate.resolve();
+			expect(await moved).toMatchObject({ provider: "litellm", saved: true });
+			await login;
+			expect(storedOver).toEqual(["https://moved.litellm.example.test/v1"]);
+			expect(auth.get("litellm")).toEqual({ type: "api_key", key: "sk-tui-login" });
+			// The key is now bound to the new address: the next move needs explicit consent.
+			await expect(
+				controls.execute("provider.endpoint.set", {
+					provider: "litellm",
+					values: { baseUrl: "https://other.litellm.example.test/v1" },
+				}),
+			).rejects.toMatchObject({ code: "credential_rebind_required" });
+		});
+
+		it("makes a CLI credential import wait for the lock", async () => {
+			const release = await holdLock();
+			const expires = Date.now() + 3_600_000;
+			const imported = runExternalCredentialAutoImport({
+				authStorage: auth,
+				modelsPath: registry.getModelsConfigPath(),
+				trigger: "setup-cli",
+				discover: async () => ({
+					importable: [
+						{
+							provider: "openai-codex",
+							origin: "codex-file",
+							source: "~/.codex/auth.json",
+							kind: "oauth",
+							identity: { accountId: "acct-cli" },
+							expiresAt: expires,
+							redactedToken: "eyJh…abcd",
+							credential: {
+								type: "oauth",
+								access: "secret-cli-import",
+								refresh: "secret-cli-refresh",
+								expires,
+								accountId: "acct-cli",
+							},
+						},
+					],
+					skipped: [],
+					environment: [],
+				}),
+			});
+			await Bun.sleep(100);
+			expect(auth.get("openai-codex")).toBeUndefined();
+			await release();
+			expect((await imported).imported.map(credential => credential.provider)).toEqual(["openai-codex"]);
+			expect(auth.get("openai-codex")).toMatchObject({ type: "oauth", access: "secret-cli-import" });
 		});
 
 		it("reports busy when the lock stays held past its acquisition budget", async () => {

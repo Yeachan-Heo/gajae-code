@@ -2,6 +2,8 @@ import * as dns from "node:dns/promises";
 import * as http from "node:http";
 import * as https from "node:https";
 import * as net from "node:net";
+import type { Readable, Transform } from "node:stream";
+import * as zlib from "node:zlib";
 import type { FetchImpl, Provider } from "../types";
 
 /**
@@ -63,6 +65,29 @@ export function isLoopbackHost(hostname: string): boolean {
 export function isLoopbackEndpointUrl(url: URL): boolean {
 	if (url.protocol !== "http:" && url.protocol !== "https:") return false;
 	return isLoopbackHost(url.hostname);
+}
+
+/**
+ * Hosts the direct transport dials: loopback literals and `localhost`, plus `*.localhost`
+ * names (RFC 6761; trailing root dot allowed). A `*.localhost` name is only a routing hint:
+ * its DNS answer and the connected peer must still be loopback, and when they are not the
+ * request fails instead of falling back to the proxy-aware `fetch`.
+ */
+export function isDirectLoopbackHost(hostname: string): boolean {
+	if (isLoopbackHost(hostname)) return true;
+	return /\.localhost$/.test(
+		hostname
+			.toLowerCase()
+			.replace(/^\[|\]$/g, "")
+			.replace(/\.$/, ""),
+	);
+}
+
+/** Whether discovery dials this http(s) URL over the direct loopback socket (see {@link isDirectLoopbackHost}). */
+export function isDirectLoopbackEndpointUrl(url: URL | string): boolean {
+	const parsed = typeof url === "string" ? URL.parse(url) : url;
+	if (!parsed || (parsed.protocol !== "http:" && parsed.protocol !== "https:")) return false;
+	return isDirectLoopbackHost(parsed.hostname);
 }
 
 export interface LoopbackDirectFetchInit {
@@ -131,7 +156,7 @@ function isNullBodyStatus(status: number | undefined): boolean {
  */
 export async function fetchLoopbackDirect(url: URL, init: LoopbackDirectFetchInit = {}): Promise<Response> {
 	const hostname = url.hostname.replace(/^\[|\]$/g, "");
-	if (!isLoopbackHost(hostname)) {
+	if (!isDirectLoopbackHost(hostname)) {
 		throw new Error("Loopback transport requires a loopback host");
 	}
 	const addresses = net.isIP(hostname) ? [hostname] : await resolveLoopbackAddresses(hostname, init.signal);
@@ -184,14 +209,13 @@ export async function fetchLoopbackDirect(url: URL, init: LoopbackDirectFetchIni
 		throw new Error("Loopback peer was not a loopback address");
 	}
 	const status = response.statusCode ?? 502;
+	const responseHeaders = toResponseHeaders(response.headers);
 	if (isNullBodyStatus(status)) {
 		response.resume();
-		return new Response(null, {
-			status,
-			statusText: response.statusMessage,
-			headers: toResponseHeaders(response.headers),
-		});
+		return new Response(null, { status, statusText: response.statusMessage, headers: responseHeaders });
 	}
+	// Decode gzip/deflate/br like `fetch` does, so callers read the same bytes on either path.
+	const source = decodeContentEncoding(response, responseHeaders);
 	const body = new ReadableStream<Uint8Array>({
 		start(controller) {
 			let closed = false;
@@ -205,7 +229,7 @@ export async function fetchLoopbackDirect(url: URL, init: LoopbackDirectFetchIni
 					// The consumer already cancelled or errored the stream.
 				}
 			};
-			response.on("data", (chunk: Buffer) => {
+			source.on("data", (chunk: Buffer) => {
 				if (closed) return;
 				try {
 					controller.enqueue(new Uint8Array(chunk));
@@ -214,24 +238,50 @@ export async function fetchLoopbackDirect(url: URL, init: LoopbackDirectFetchIni
 					response.destroy();
 					return;
 				}
-				if ((controller.desiredSize ?? 1) <= 0) response.pause();
+				if ((controller.desiredSize ?? 1) <= 0) source.pause();
 			});
-			response.once("end", () => finish());
-			response.once("error", error => finish(error));
+			source.once("end", () => finish());
+			source.once("error", error => finish(error));
+			if (source !== response) response.once("error", error => finish(error));
 			response.once("aborted", () => finish(new Error("Loopback response aborted")));
 		},
 		pull() {
-			response.resume();
+			source.resume();
 		},
 		cancel() {
 			response.destroy();
+			if (source !== response) source.destroy();
 		},
 	});
-	return new Response(body, {
-		status,
-		statusText: response.statusMessage,
-		headers: toResponseHeaders(response.headers),
-	});
+	return new Response(body, { status, statusText: response.statusMessage, headers: responseHeaders });
+}
+
+/**
+ * Pipe `response` through decoders for its `Content-Encoding` (applied in reverse order) and
+ * drop the encoding and length headers, which describe the encoded bytes. An encoding this
+ * cannot decode leaves the body and headers untouched, as `fetch` would pass it through.
+ */
+function decodeContentEncoding(response: http.IncomingMessage, headers: Headers): Readable {
+	const encodings = (headers.get("content-encoding") ?? "")
+		.split(",")
+		.map(encoding => encoding.trim().toLowerCase())
+		.filter(encoding => encoding && encoding !== "identity");
+	if (encodings.length === 0) return response;
+	const decoders: Transform[] = [];
+	for (const encoding of encodings.reverse()) {
+		if (encoding === "gzip" || encoding === "x-gzip") decoders.push(zlib.createGunzip());
+		else if (encoding === "deflate") decoders.push(zlib.createInflate());
+		else if (encoding === "br") decoders.push(zlib.createBrotliDecompress());
+		else return response;
+	}
+	headers.delete("content-encoding");
+	headers.delete("content-length");
+	let source: Readable = response;
+	for (const decoder of decoders) {
+		source.once("error", error => decoder.destroy(error));
+		source = source.pipe(decoder);
+	}
+	return source;
 }
 
 async function toBodyBytes(body: NonNullable<RequestInit["body"]>): Promise<Uint8Array> {
@@ -275,7 +325,7 @@ export function createLoopbackDirectFetch(baseFetch: FetchImpl): FetchImpl {
 	const directFetch = (async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
 		const request = input instanceof Request ? input : undefined;
 		const url = new URL(request ? request.url : String(input));
-		if (!isLoopbackEndpointUrl(url)) return baseFetch(input, init);
+		if (!isDirectLoopbackEndpointUrl(url)) return baseFetch(input, init);
 		return fetchLoopbackDirect(url, await toLoopbackDirectInit(request, init));
 	}) as FetchImpl;
 	if (baseFetch.preconnect) directFetch.preconnect = baseFetch.preconnect;

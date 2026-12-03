@@ -55,7 +55,7 @@ import {
 	readBoundedModelsJson,
 	resolveLoopbackOpenAIBaseUrl,
 } from "@gajae-code/ai/utils/discovery/openai-compatible";
-import { fetchDiscovery, isLoopbackEndpointUrl } from "@gajae-code/ai/utils/loopback-transport";
+import { fetchDiscovery, isDirectLoopbackEndpointUrl } from "@gajae-code/ai/utils/loopback-transport";
 // Internal-only: registerFinalizedModelClone is not part of the public @gajae-code/ai surface
 import { registerFinalizedModelClone } from "@gajae-code/ai/utils/trusted-model-clone";
 import { JSONC, YAML } from "bun";
@@ -1423,8 +1423,19 @@ function fingerprintConfiguredDiscoveryRequestShape(
 		...(providerConfig.discovery.type === "rapid-mlx"
 			? { rapidMlxAdmission: rapidMlxAdmissionPolicy(providerConfig) }
 			: {}),
+		...discoveryTransportProvenance(endpoint),
 	});
 	return crypto.createHash("sha256").update("gajae:model-discovery-provenance\0").update(context).digest("hex");
+}
+
+/**
+ * The discovery transport is part of a catalog row's provenance. Loopback catalogs written
+ * before discovery dialed loopback directly may have come through an environment proxy (which
+ * can inject a catalog), so those rows must not match: they cannot seed startup publication or
+ * a failure fallback, and the next successful direct fetch republishes the catalog.
+ */
+function discoveryTransportProvenance(endpoint: string): { transport?: "direct-loopback" } {
+	return isDirectLoopbackEndpointUrl(endpoint) ? { transport: "direct-loopback" } : {};
 }
 
 /**
@@ -1438,7 +1449,7 @@ const RAPID_MLX_IDENTITY_GUARD_VERSION = "rapid-mlx-identity-v1";
 function localIdentityGuardVersion(providerId: string, endpoint: string): string | undefined {
 	if (providerId !== "vllm" && providerId !== "sglang") return undefined;
 	try {
-		if (!isLoopbackEndpointUrl(new URL(endpoint))) return undefined;
+		if (!isDirectLoopbackEndpointUrl(new URL(endpoint))) return undefined;
 	} catch {
 		return undefined;
 	}
@@ -1472,6 +1483,7 @@ function fingerprintDescriptorDiscoveryProvenance(
 				...(projectId !== undefined ? { projectId } : {}),
 				...(discoveryIdentity !== undefined ? { discoveryIdentity } : {}),
 				...(localIdentityGuard !== undefined ? { localIdentityGuard } : {}),
+				...discoveryTransportProvenance(endpoint),
 			}),
 		)
 		.digest("hex");
@@ -5990,7 +6002,7 @@ export class ModelRegistry {
 		}
 
 		const [response, serverMetadata] = await Promise.all([
-			fetch(modelsUrl, {
+			fetchDiscovery(modelsUrl, {
 				headers: requestHeaders,
 				signal: AbortSignal.timeout(250),
 			}),

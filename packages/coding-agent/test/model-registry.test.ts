@@ -18,6 +18,7 @@ import {
 	writeModelCache,
 } from "@gajae-code/ai";
 import { streamOpenAICompletions } from "@gajae-code/ai/providers/openai-completions";
+import { isDirectLoopbackEndpointUrl } from "@gajae-code/ai/utils/loopback-transport";
 import {
 	isQuietLocalDiscoveryFailure,
 	kNoAuth,
@@ -309,7 +310,13 @@ describe("ModelRegistry", () => {
 		});
 	}
 
-	function configuredDiscoveryProvenance(authEvidence: string, endpoint: string, api: Api): string {
+	/** The provenance the registry writes; `legacy` is the pre-direct-transport form for loopback rows. */
+	function configuredDiscoveryProvenance(
+		authEvidence: string,
+		endpoint: string,
+		api: Api,
+		options: { legacy?: boolean } = {},
+	): string {
 		const context = JSON.stringify({
 			authEvidence,
 			endpoint,
@@ -318,6 +325,7 @@ describe("ModelRegistry", () => {
 			api,
 			apiByModelPrefix: [],
 			modelsDevProvider: "",
+			...(!options.legacy && isDirectLoopbackEndpointUrl(endpoint) ? { transport: "direct-loopback" } : {}),
 		});
 		return crypto.createHash("sha256").update("gajae:model-discovery-provenance\0").update(context).digest("hex");
 	}
@@ -8479,6 +8487,64 @@ describe("ModelRegistry", () => {
 					.filter(model => model.provider === "litellm")
 					.map(model => model.id),
 			).toContain(modelId);
+			await registry.dispose();
+		});
+
+		test("does not trust a loopback catalog row written before discovery dialed loopback directly", async () => {
+			// The base version wrote loopback rows with no transport component, and may have fetched them
+			// through an environment proxy. Under head such a row must not seed publication, must not
+			// survive as a failure fallback, and is replaced by the next direct fetch.
+			const legacyModelId = "proxy-injected-model";
+			const endpoint = "http://localhost:4000/v1";
+			const legacyModel: Model<"openai-completions"> = {
+				id: legacyModelId,
+				name: legacyModelId,
+				api: "openai-completions",
+				provider: "litellm",
+				baseUrl: endpoint,
+				reasoning: false,
+				input: ["text"],
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+				contextWindow: 128000,
+				maxTokens: 8192,
+			};
+			authStorage.setRuntimeApiKey("litellm", "legacy-litellm-key");
+			writeRawModelsJson({
+				litellm: { baseUrl: endpoint, api: "openai-completions", discovery: { type: "openai-models-list" } },
+			});
+			const evidence = authStorage.getProviderEvidenceGeneration("litellm", "legacy-litellm-key");
+			const legacy = configuredDiscoveryProvenance(evidence, endpoint, "openai-completions", { legacy: true });
+			writeModelCache("litellm", Date.now(), [legacyModel], true, "", cacheDbPath, [legacyModelId], legacy);
+			const litellmIds = (registry: ModelRegistry) =>
+				registry
+					.getAvailable()
+					.filter(model => model.provider === "litellm")
+					.map(model => model.id);
+
+			let respond = false;
+			let requests = 0;
+			using _hook = hookFetch(input => {
+				requests++;
+				if (!respond) throw new Error(`models-list unavailable: ${String(input)}`);
+				return Response.json({ data: [{ id: "direct-model" }] });
+			});
+			const registry = new ModelRegistry(authStorage, modelsJsonPath, Settings.isolated(), {
+				automaticRefresh: false,
+			});
+			// Not seeded at startup.
+			expect(litellmIds(registry)).not.toContain(legacyModelId);
+			// online-if-uncached does not treat it as cached, and a failed fetch does not fall back to it.
+			await registry.refreshProvider("litellm", "online-if-uncached");
+			expect(requests).toBe(1);
+			expect(litellmIds(registry)).not.toContain(legacyModelId);
+			// A successful direct fetch republishes under the current provenance.
+			respond = true;
+			await registry.refreshProvider("litellm", "online");
+			expect(litellmIds(registry)).toContain("direct-model");
+			expect(litellmIds(registry)).not.toContain(legacyModelId);
+			expect(readModelCache("litellm", 86_400_000, Date.now, cacheDbPath)?.dynamicModelProvenance).toBe(
+				configuredDiscoveryProvenance(evidence, endpoint, "openai-completions"),
+			);
 			await registry.dispose();
 		});
 

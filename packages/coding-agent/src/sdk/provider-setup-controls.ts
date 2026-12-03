@@ -22,6 +22,7 @@ import {
 	type ProviderDiscoveryProbeResult,
 	type ProviderSetupApi,
 	type ProviderSetupInput,
+	ProviderSignedInError,
 	probeOpenAIModelsList,
 	readModelsConfigProviders,
 	updateModelsConfigProvider,
@@ -568,14 +569,16 @@ export class ProviderSetupControls {
 				"This provider is already set up. Replace it to change its settings.",
 			);
 		// Storing a key replaces every row of the provider; onboarding refuses that over sign-in rows (D1).
-		const rows = this.#session.modelRegistry.authStorage.listCredentialInventory(
-			resolveOAuthStorageProvider(provider),
-		);
-		if (setup.apiKey !== undefined && rows.some(row => row.credentialKind !== "api_key"))
-			throw new ProviderSetupError(
+		// This early check gives a fast answer; the credential store decides atomically at the write.
+		const signedIn = () =>
+			new ProviderSetupError(
 				"signed_in_accounts",
 				"This provider has signed-in accounts; remove them before saving a key here.",
 			);
+		const rows = this.#session.modelRegistry.authStorage.listCredentialInventory(
+			resolveOAuthStorageProvider(provider),
+		);
+		if (setup.apiKey !== undefined && rows.some(row => row.credentialKind !== "api_key")) throw signedIn();
 		this.#assertCurrent();
 		const result = await addApiCompatibleProvider({
 			...setup,
@@ -597,6 +600,10 @@ export class ProviderSetupControls {
 						"This provider has a saved key for its current address. Remove the saved key first, then add the provider again.",
 					);
 			},
+		}).catch((error: unknown) => {
+			// A sign-in committed after the early check: the key write was refused and models.yml restored.
+			if (error instanceof ProviderSignedInError) throw signedIn();
+			throw error;
 		});
 		const catalog = await this.#refresh(result.providerId);
 		return {
@@ -710,10 +717,19 @@ export class ProviderSetupControls {
 				// cache must not write `auth: none` over a key another process stored.
 				await registry.authStorage.reload();
 				this.#assertCurrent();
-				if (current?.baseUrl && new URL(current.baseUrl).search)
+				// A saved address with a query is never overwritten. An env address with one is shown by
+				// endpoint.get without it, so only writing that redacted value back is refused (it would
+				// silently drop the query); a different address may still override the env one.
+				const envInEffect = spec.envFirst || !current?.baseUrl;
+				const envUrl = envInEffect ? spec.env() : undefined;
+				const redactedEnvWriteBack =
+					envUrl !== undefined &&
+					Boolean(URL.parse(envUrl)?.search) &&
+					displayUrl(envUrl)?.replace(/\/$/, "") === baseUrl.replace(/\/$/, "");
+				if ((current?.baseUrl && URL.parse(current.baseUrl)?.search) || redactedEnvWriteBack)
 					throw new ProviderSetupError(
 						"unsupported_endpoint",
-						"This provider's saved address has a ? part, so it can't be changed here.",
+						"This provider's current address has a ? part, so it can't be changed here.",
 					);
 				// A stored key follows the provider: moving it to another origin is the caller's explicit choice.
 				if (!keepStoredKey && this.#movesStoredKey(provider, current?.baseUrl ?? spec.env(), baseUrl))

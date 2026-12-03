@@ -1,7 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, spyOn, vi } from "bun:test";
 import { UNK_CONTEXT_WINDOW, UNK_MAX_TOKENS } from "@gajae-code/ai";
 import { PROVIDER_DESCRIPTORS } from "../src/provider-models/descriptors";
-import { rapidMlxModelManagerOptions } from "../src/provider-models/openai-compat";
+import {
+	rapidMlxModelManagerOptions,
+	sglangModelManagerOptions,
+	vllmModelManagerOptions,
+} from "../src/provider-models/openai-compat";
 import {
 	detectDiscoveredApiFamily,
 	fetchOpenAICompatibleModels,
@@ -351,6 +355,36 @@ describe("detectDiscoveredApiFamily", () => {
 		expect(detectDiscoveredApiFamily({ id: 123 })).toBeUndefined();
 		expect(detectDiscoveredApiFamily({})).toBeUndefined();
 	});
+});
+
+describe("vLLM and SGLang Rapid-MLX identity filter", () => {
+	const catalog = [
+		{ id: "plain-model", object: "model", max_model_len: 4096 },
+		{ id: "rapid-mlx-row", object: "model", context_window: 8192 },
+	];
+	for (const [name, managerOptions] of [
+		["vllm", vllmModelManagerOptions],
+		["sglang", sglangModelManagerOptions],
+	] as const) {
+		it(`${name} classifies loopback like the direct transport, *.localhost and trailing dot included`, async () => {
+			respondWithModels(catalog);
+			for (const baseUrl of [
+				"http://127.0.0.1:8000/v1",
+				"http://models.localhost:8000/v1",
+				"http://models.localhost.:8000/v1",
+				"http://localhost.:8000/v1",
+			]) {
+				const models = await managerOptions({ baseUrl }).fetchDynamicModels!();
+				expect({ baseUrl, ids: models?.map(model => model.id) }).toEqual({ baseUrl, ids: ["plain-model"] });
+			}
+			// A remote server is not filtered: the Rapid-MLX shared-port ambiguity is a loopback concern.
+			const remote = await managerOptions({
+				baseUrl: "https://gpu.example.test/v1",
+				apiKey: "k",
+			}).fetchDynamicModels!();
+			expect(remote?.map(model => model.id)).toEqual(["plain-model", "rapid-mlx-row"]);
+		});
+	}
 });
 
 describe("Rapid-MLX model discovery", () => {

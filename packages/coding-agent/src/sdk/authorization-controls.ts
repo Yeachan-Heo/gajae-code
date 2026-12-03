@@ -11,8 +11,12 @@ import {
 	validateProviderApiKey,
 } from "@gajae-code/ai/core";
 import type { OAuthPrompt, OAuthPromptKind } from "@gajae-code/ai/utils/oauth/types";
-import { logger } from "@gajae-code/utils";
-import { FileLockAcquireError, type FileLockOptions, withFileLock } from "../config/file-lock";
+import type { FileLockOptions } from "../config/file-lock";
+import {
+	ModelsConfigLockBusyError,
+	PATIENT_MODELS_CONFIG_LOCK_WAIT as PATIENT_LOCK_WAIT,
+	withModelsConfigWriteLock,
+} from "../config/models-config-lock";
 import type { AgentSession } from "../session/agent-session";
 import type { SessionManager } from "../session/session-manager";
 import {
@@ -249,41 +253,17 @@ class AuthorizationBusyError extends Error {
 	}
 }
 
-/**
- * Lock wait for writes that persist something the user already obtained (a sign-in's tokens or
- * key, imported credentials): ~30 s instead of the default ~5 s, so a provider-setup commit in
- * progress delays them rather than dropping them. Still ends early through its abort signal.
- */
-const PATIENT_LOCK_WAIT: FileLockOptions = { retries: 300, retryDelayMs: 100 };
-
-/**
- * Run `write` under the models.yml lock provider setup commits with. A lock held past the
- * acquisition budget is `busy`. Where the lock cannot be created (read-only or missing config
- * directory) no provider-setup commit can happen either, so the write goes ahead without it.
- */
+/** The shared credential-write fence (`withModelsConfigWriteLock`), with a held lock reported as `busy`. */
 async function underModelsLock<T>(
 	modelsPath: string | undefined,
 	write: () => Promise<T>,
 	lockOptions?: FileLockOptions,
 ): Promise<T> {
-	if (!modelsPath) return write();
-	let entered = false;
 	try {
-		return await withFileLock(
-			modelsPath,
-			() => {
-				entered = true;
-				return write();
-			},
-			lockOptions,
-		);
+		return await withModelsConfigWriteLock(modelsPath, write, lockOptions);
 	} catch (error) {
-		if (entered) throw error;
-		if (error instanceof FileLockAcquireError) throw new AuthorizationBusyError();
-		const code = (error as { code?: unknown }).code;
-		if (code !== "EACCES" && code !== "EROFS" && code !== "ENOENT" && code !== "EPERM") throw error;
-		logger.debug("models.yml lock unavailable; storing the credential without it", { code });
-		return write();
+		if (error instanceof ModelsConfigLockBusyError) throw new AuthorizationBusyError();
+		throw error;
 	}
 }
 

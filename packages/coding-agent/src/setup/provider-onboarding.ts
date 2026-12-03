@@ -183,15 +183,16 @@ type ProviderCompatConfig = NonNullable<ProviderConfig["compat"]>;
 type ProviderSetupCredentialStore = Pick<
 	AuthStorage,
 	"set" | "remove" | "exportSnapshot" | "disableCredentialById" | "reload"
-> & {
-	/**
-	 * Resolves a stored api_key value the way the runtime does: a
-	 * `!<command>` value is executed and an env-name value is read from the
-	 * environment. Optional so test doubles can omit it; the probe then uses
-	 * the raw stored value, refusing a command-backed reference it cannot run.
-	 */
-	peekApiKey?: AuthStorage["peekApiKey"];
-};
+> &
+	Partial<Pick<AuthStorage, "setApiKeyUnlessSignedIn">> & {
+		/**
+		 * Resolves a stored api_key value the way the runtime does: a
+		 * `!<command>` value is executed and an env-name value is read from the
+		 * environment. Optional so test doubles can omit it; the probe then uses
+		 * the raw stored value, refusing a command-backed reference it cannot run.
+		 */
+		peekApiKey?: AuthStorage["peekApiKey"];
+	};
 
 interface ProviderPreset {
 	id: string;
@@ -284,6 +285,38 @@ class CredentialCleanupError extends Error {
 	constructor(message: string, options?: ErrorOptions) {
 		super(message, options);
 		this.name = "CredentialCleanupError";
+	}
+}
+
+/**
+ * The provider has a sign-in (non-API-key credential) when the pasted key is written, so the key
+ * was not stored; the config write was rolled back and nothing changed.
+ */
+/**
+ * Store a pasted key unless the provider has a sign-in, atomically where the store supports it
+ * (every AuthStorage does). A test double without the operation is re-checked, then written.
+ */
+async function setApiKeyUnlessSignedIn(
+	store: ProviderSetupCredentialStore,
+	providerId: string,
+	apiKey: string,
+): Promise<boolean> {
+	if (store.setApiKeyUnlessSignedIn) return store.setApiKeyUnlessSignedIn(providerId, apiKey);
+	const storageProvider = resolveOAuthStorageProvider(providerId);
+	const signedIn = store
+		.exportSnapshot()
+		.credentials.some(entry => entry.provider === storageProvider && entry.credential.type !== "api_key");
+	if (signedIn) return false;
+	await store.set(providerId, { type: "api_key", key: apiKey });
+	return true;
+}
+
+export class ProviderSignedInError extends Error {
+	constructor(providerId: string) {
+		super(
+			`Provider '${providerId}' has signed-in accounts; remove them before saving an API key. Setup did not change any settings.`,
+		);
+		this.name = "ProviderSignedInError";
 	}
 }
 
@@ -919,10 +952,13 @@ export async function addApiCompatibleProvider(input: ProviderSetupInput): Promi
 			// provider. Finish publishing the matching literal credential even if
 			// the caller dismissed the wizard during the rename.
 			if (validated.credentialSource !== "env") {
+				// One atomic decision at the credential authority: a sign-in committed after the earlier
+				// checks (by any writer on this credential database) refuses the replacement.
 				if (!input.keepStoredKey)
-					await withCredentialStore(store =>
-						store.set(validated.providerId, { type: "api_key", key: validated.apiKey }),
-					);
+					await withCredentialStore(async store => {
+						if (!(await setApiKeyUnlessSignedIn(store, validated.providerId, validated.apiKey)))
+							throw new ProviderSignedInError(validated.providerId);
+					});
 			} else if (replacingStoreBackedEntry) {
 				replacementCleanedStoredKeys = true;
 				// A stored api_key outranks an apiKeyEnv indirection, so replacing a
@@ -951,6 +987,8 @@ export async function addApiCompatibleProvider(input: ProviderSetupInput): Promi
 				// A cleanup failure already explains rollback and recovery; do not
 				// replace it with the generic credential-update message.
 				if (error instanceof CredentialCleanupError) throw error;
+				// The key was refused at the credential authority and the config is restored.
+				if (error instanceof ProviderSignedInError) throw error;
 				// The written config never loaded, so nothing credential-related ran;
 				// keep the loader's detail and add the rollback outcome.
 				if (error instanceof WrittenModelsConfigLoadError) {

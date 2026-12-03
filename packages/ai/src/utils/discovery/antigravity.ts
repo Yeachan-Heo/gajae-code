@@ -3,6 +3,7 @@ import * as z from "zod/v4";
 import { isRetiredModelKey } from "../../model-retirements";
 import { getAntigravityUserAgent, getGeminiCliUserAgent } from "../../providers/google-gemini-headers";
 import type { Model } from "../../types";
+import { fetchDiscovery } from "../loopback-transport";
 
 /**
  * Returns the default Antigravity discovery User-Agent.
@@ -199,7 +200,7 @@ export interface FetchAntigravityDiscoveryModelsOptions {
 export async function fetchAntigravityDiscoveryModels(
 	options: FetchAntigravityDiscoveryModelsOptions,
 ): Promise<Model<"google-gemini-cli">[] | null> {
-	const fetcher = options.fetcher ?? fetch;
+	const fetcher = options.fetcher ?? fetchDiscovery;
 	const signal = options.signal ?? AbortSignal.timeout(5_000);
 	const targetProvider = options.targetProvider ?? "google-antigravity";
 	const userAgent = options.userAgent ?? getAntigravityDiscoveryUserAgent();

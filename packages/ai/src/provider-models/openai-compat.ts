@@ -11,7 +11,7 @@ import {
 	resolveLoopbackOpenAIBaseUrl,
 } from "../utils/discovery/openai-compatible";
 import { toFireworksPublicModelId } from "../utils/fireworks-model-id";
-import { createLoopbackDirectFetch, fetchDiscovery } from "../utils/loopback-transport";
+import { createLoopbackDirectFetch, fetchDiscovery, isDirectLoopbackEndpointUrl } from "../utils/loopback-transport";
 import { getGitHubCopilotBaseUrl, OPENCODE_HEADERS, parseGitHubCopilotApiKey } from "../utils/oauth/github-copilot";
 import { isClaudeForcedToolChoiceIncapableModelId } from "../utils/tool-choice-capability";
 import { createBundledReferenceMap, createReferenceResolver } from "./bundled-references";
@@ -2062,7 +2062,8 @@ export function isRapidMlxCatalogRecord(entry: Record<string, unknown>): boolean
 export function vllmModelManagerOptions(config?: VllmModelManagerConfig): ModelManagerOptions<"openai-completions"> {
 	const apiKey = config?.apiKey;
 	const baseUrl = config?.baseUrl ?? "http://127.0.0.1:8000/v1";
-	const isLoopback = resolveLoopbackOpenAIBaseUrl(baseUrl, "") === baseUrl;
+	// The same classifier as the direct transport, so *.localhost and `localhost.` count too.
+	const isLoopback = isDirectLoopbackEndpointUrl(baseUrl);
 	const references = createBundledReferenceMap<"openai-completions">("vllm" as Parameters<typeof getBundledModels>[0]);
 	return {
 		providerId: "vllm",
@@ -2115,7 +2116,8 @@ export function sglangModelManagerOptions(
 ): ModelManagerOptions<"openai-completions"> {
 	const apiKey = config?.apiKey;
 	const baseUrl = config?.baseUrl ?? "http://127.0.0.1:30000/v1";
-	const isLoopback = resolveLoopbackOpenAIBaseUrl(baseUrl, "") === baseUrl;
+	// The same classifier as the direct transport, so *.localhost and `localhost.` count too.
+	const isLoopback = isDirectLoopbackEndpointUrl(baseUrl);
 	const references = createBundledReferenceMap<"openai-completions">(
 		"sglang" as Parameters<typeof getBundledModels>[0],
 	);

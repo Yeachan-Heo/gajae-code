@@ -8,8 +8,13 @@ import type {
 	AuthStorage,
 } from "@gajae-code/ai/core";
 import { getAgentDir, logger, VERSION } from "@gajae-code/utils";
-import { withFileLock } from "../config/file-lock";
+import { type FileLockOptions, withFileLock } from "../config/file-lock";
 import type { ModelRegistry } from "../config/model-registry";
+import {
+	ModelsConfigLockBusyError,
+	PATIENT_MODELS_CONFIG_LOCK_WAIT,
+	withModelsConfigWriteLock,
+} from "../config/models-config-lock";
 import {
 	type CredentialDiscoveryResult,
 	type CredentialOrigin,
@@ -238,6 +243,8 @@ export enum CredentialAutoImportFailureClass {
 	WriteConflict = "write-conflict",
 	BrokerUnavailable = "broker-unavailable",
 	BrokerUnsupported = "broker-unsupported",
+	/** Provider setup held the models.yml lock; nothing was written and the import can be retried. */
+	LockBusy = "lock-busy",
 	Unknown = "unknown",
 }
 
@@ -326,6 +333,13 @@ export type CredentialAutoImportAuthStorage = Pick<AuthStorage, "importCredentia
 
 export interface CredentialAutoImportOptions {
 	authStorage: CredentialAutoImportAuthStorage;
+	/**
+	 * models.yml whose lock fences each credential write against provider-setup commits
+	 * (`withModelsConfigWriteLock`); `undefined` only for a preview store that writes nothing.
+	 */
+	modelsPath: string | undefined;
+	/** Lock wait per credential write; defaults to the patient ~30 s wait for user-initiated imports. */
+	lockWait?: FileLockOptions;
 	discover?: (options?: DiscoveryOptions) => Promise<CredentialDiscoveryResult>;
 	discoveryOptions?: DiscoveryOptions;
 	trigger: CredentialAutoImportTrigger;
@@ -364,6 +378,8 @@ function classifyWriteFailure(error: unknown): CredentialAutoImportFailureClass 
 
 export async function runExternalCredentialAutoImport({
 	authStorage,
+	modelsPath,
+	lockWait = PATIENT_MODELS_CONFIG_LOCK_WAIT,
 	discover = discoverExternalCredentials,
 	discoveryOptions,
 }: CredentialAutoImportOptions): Promise<CredentialAutoImportResult> {
@@ -393,10 +409,10 @@ export async function runExternalCredentialAutoImport({
 
 	for (const credential of candidates) {
 		try {
-			const outcome = await importIfAbsent.call(
-				authStorage,
-				credential.provider,
-				credential.credential as AuthCredential,
+			const outcome = await withModelsConfigWriteLock(
+				modelsPath,
+				() => importIfAbsent.call(authStorage, credential.provider, credential.credential as AuthCredential),
+				lockWait,
 			);
 			if (outcome.inserted === true) {
 				imported.push(credential);
@@ -404,7 +420,11 @@ export async function runExternalCredentialAutoImport({
 				skipped.push({ credential, reason: outcome.reason, entries: outcome.entries });
 			}
 		} catch (error) {
-			failures.push({ credential, failureClass: classifyWriteFailure(error) });
+			const failureClass =
+				error instanceof ModelsConfigLockBusyError
+					? CredentialAutoImportFailureClass.LockBusy
+					: classifyWriteFailure(error);
+			failures.push({ credential, failureClass });
 		}
 	}
 
@@ -436,9 +456,12 @@ export function formatCredentialAutoImportResult(result: CredentialAutoImportRes
 	return lines;
 }
 
+/** A single models.yml lock attempt (no waiting) for imports during interactive startup. */
+const STARTUP_LOCK_ATTEMPT: FileLockOptions = { retries: 1 };
+
 export interface StartupCredentialAutoImportOptions {
 	authStorage: CredentialAutoImportOptions["authStorage"];
-	modelRegistry: Pick<ModelRegistry, "refresh">;
+	modelRegistry: Pick<ModelRegistry, "refresh" | "getModelsConfigPath">;
 	discover?: CredentialAutoImportOptions["discover"];
 	version?: string;
 	agentDir?: string;
@@ -488,6 +511,9 @@ export async function runStartupCredentialAutoImportIfNeeded({
 
 	const result = await runExternalCredentialAutoImport({
 		authStorage: activeAuthStorage,
+		modelsPath: activeModelRegistry.getModelsConfigPath(),
+		// Startup must not stall behind a provider-setup commit: one lock attempt per credential.
+		lockWait: STARTUP_LOCK_ATTEMPT,
 		discover,
 		trigger: "startup",
 	});
@@ -499,8 +525,12 @@ export async function runStartupCredentialAutoImportIfNeeded({
 	const candidates = filterAutoImportOAuthCredentials(result.discovery?.importable ?? []);
 	const handledCandidates = result.imported.length + result.skipped.length > 0;
 	if (result.failures.length > 0) logCredentialAutoImportFailures("startup", result.failures);
+	// A credential skipped because setup held the lock is left for the next start: record nothing.
+	const lockBusy = result.failures.some(failure => failure.failureClass === CredentialAutoImportFailureClass.LockBusy);
 	let persisted = true;
-	if (handledCandidates) {
+	if (lockBusy) {
+		logger.debug("Credential auto-import deferred: provider settings were being saved");
+	} else if (handledCandidates) {
 		persisted = await writeStateSafely(store, {
 			lastImportVersion: version,
 			initialImportResolution: "accepted",

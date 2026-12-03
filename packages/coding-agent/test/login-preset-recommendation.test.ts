@@ -127,6 +127,7 @@ function createControllerContext(
 		getActiveModelProfile: vi.fn(() => activeProfile),
 		modelRegistry: {
 			refresh: vi.fn(async () => {}),
+			getModelsConfigPath: () => undefined,
 			authStorage: {
 				login: vi.fn(async () => {}),
 				listCredentialInventory: vi.fn(() => []),
