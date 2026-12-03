@@ -1,4 +1,5 @@
-const MAX_SECRET_LENGTH = 65_536;
+/** The longest secret a stream redactor accepts; a longer one makes construction fail. */
+export const MAX_SECRET_LENGTH = 65_536;
 const REDACTION_MARKER = "[redacted]";
 const FAILURE_MESSAGE = "Desktop stream redaction failed; output was withheld.";
 const MAX_CONTROL_LENGTH = 4_096;

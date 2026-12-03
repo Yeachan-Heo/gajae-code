@@ -770,13 +770,14 @@ describe("catalog-owned selected-entry forks with the real SDK", () => {
 
 	test("redacts thinking and withholds secret-bearing previews across DTOs and emitted frames", async () => {
 		const h = await launch();
-		await expect(h.call("auth.setKey", { provider: "unknown-provider", key: "QUFB" })).rejects.toThrow();
+		// At least 8 characters: shorter values are placeholders the Host never masks.
+		await expect(h.call("auth.setKey", { provider: "unknown-provider", key: "QUFBQUFB" })).rejects.toThrow();
 		const existing = h.sdk.messages.find(message => message.role === "assistant") as AssistantMessage;
 		h.sdk.agent.state.messages.push({
 			...existing,
 			content: [
-				{ type: "thinking", thinking: "secret QUFB", thinkingSignature: "signature-secret" },
-				{ type: "image", mimeType: "image/png", data: "QUFB" },
+				{ type: "thinking", thinking: "secret QUFBQUFB", thinkingSignature: "signature-secret" },
+				{ type: "image", mimeType: "image/png", data: "QUFBQUFB" },
 				{ type: "image", mimeType: "image/png", data: "QkJC" },
 			],
 		} as unknown as AssistantMessage);
@@ -802,12 +803,12 @@ describe("catalog-owned selected-entry forks with the real SDK", () => {
 				"messages" in frame.result,
 		);
 		expect(frame).toBeDefined();
-		expect(JSON.stringify(frame)).not.toContain("QUFB");
+		expect(JSON.stringify(frame)).not.toContain("QUFBQUFB");
 		expect(JSON.stringify(frame)).toContain("QkJC");
 		await h.call("bootstrap");
 		const snapshotFrame = h.frames.findLast(frame => frame.type === "snapshot");
 		expect(snapshotFrame).toBeDefined();
-		expect(JSON.stringify(snapshotFrame)).not.toContain("QUFB");
+		expect(JSON.stringify(snapshotFrame)).not.toContain("QUFBQUFB");
 		expect(JSON.stringify(snapshotFrame)).toContain("QkJC");
 	});
 

@@ -137,9 +137,10 @@ describe("desktop authorization through the public SDK", () => {
 		if (failures.length) throw new AggregateError(failures, "Authorization fixture cleanup failed");
 	});
 
-	async function launch() {
-		const dataDir = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "gjc-desktop-sdk-auth-")));
-		directories.push(dataDir);
+	/** `reuse` starts a Host on an earlier one's data directory, as a restart does. */
+	async function launch(reuse?: string) {
+		const dataDir = reuse ?? (await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "gjc-desktop-sdk-auth-"))));
+		if (!reuse) directories.push(dataDir);
 		const frames: DesktopFrame[] = [];
 		const visibleSessionFactory = vi.fn(async (): Promise<sdk.CreateAgentSessionResult> => {
 			throw new Error("Authorization must use its hidden SDK owner, not a conversation factory");
@@ -165,6 +166,7 @@ describe("desktop authorization through the public SDK", () => {
 		return {
 			host,
 			owner,
+			dataDir,
 			frames,
 			call,
 			visibleSessionFactory,
@@ -559,6 +561,54 @@ describe("desktop authorization through the public SDK", () => {
 			values: { baseUrl: "http://127.0.0.1:11500" },
 		});
 		expect(saved).toMatchObject({ provider: "ollama", catalogRefreshed: false, catalogStatus: "unreachable" });
+	});
+
+	test("a keyless server's short dummy key is stored but never masks ordinary text, also after a restart", async () => {
+		const h = await launch();
+		// "Invalid" is a plausible dummy key and also the first word of the Host's input errors.
+		await h.call<DesktopProviderSetupResult>("provider.custom.add", {
+			id: "design-dummy-key",
+			compatibility: "openai",
+			baseUrl: "http://127.0.0.1:9/v1",
+			apiKey: "Invalid",
+			models: ["design-model"],
+		});
+		expect(h.owner.session.modelRegistry.authStorage.get("design-dummy-key")).toEqual({
+			type: "api_key",
+			key: "Invalid",
+		});
+		const unredacted = (response: DesktopFrame) =>
+			response.type === "response" && !response.ok ? response.error : "expected a refusal";
+		expect(unredacted(await respondTo(h, "auth.accounts.list"))).toBe("Invalid provider");
+		// A restarted Host reads the stored key again at bootstrap and still leaves the word alone.
+		await h.host.close();
+		hosts.splice(hosts.indexOf(h.host), 1);
+		const restarted = await launch(h.dataDir);
+		expect(restarted.owner.session.modelRegistry.authStorage.get("design-dummy-key")).toMatchObject({
+			key: "Invalid",
+		});
+		expect(unredacted(await respondTo(restarted, "auth.accounts.list"))).toBe("Invalid provider");
+	});
+
+	test("refuses an empty or oversized provider key before it reaches the SDK or the redactor", async () => {
+		const h = await launch();
+		const custom = {
+			id: "design-bounded-key",
+			compatibility: "openai",
+			baseUrl: "https://bounded.example.invalid/v1",
+			models: ["design-model"],
+		};
+		for (const apiKey of ["", "   ", "k".repeat(16_385), "k".repeat(70_000)]) {
+			const refused = await respondTo(h, "provider.custom.add", { ...custom, apiKey });
+			expect(refused).toMatchObject({ ok: false, error: "Invalid apiKey" });
+		}
+		expect(h.owner.session.modelRegistry.authStorage.get("design-bounded-key")).toBeUndefined();
+		// Text still passes through unmasked: nothing empty was registered as a secret.
+		expect(await respondTo(h, "auth.accounts.list")).toMatchObject({ ok: false, error: "Invalid provider" });
+		// A key at the bound is accepted and masked.
+		const longest = `sk-${"k".repeat(16_381)}`;
+		await h.call<DesktopProviderSetupResult>("provider.custom.add", { ...custom, apiKey: longest });
+		expect(JSON.stringify(h.frames)).not.toContain(longest);
 	});
 
 	test("saves an Azure resource and says when the environment still overrides it", async () => {

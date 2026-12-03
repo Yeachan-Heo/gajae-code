@@ -522,7 +522,7 @@ describe("desktop preference receipt transport", () => {
 		expect(f.first.sdk.hasSessionAgentModelOverride("executor")).toBe(true);
 	}, 30_000);
 
-	test("success receipt enums survive an enum-shaped credential while preference display strings remain redacted", async () => {
+	test("success receipt enums and display strings survive an enum-shaped short credential", async () => {
 		const f = await fixture("session");
 		const result = await f.call<DesktopPreferenceResult>("preferences.apply", {
 			sessionId: f.first.dto.id,
@@ -534,8 +534,9 @@ describe("desktop preference receipt transport", () => {
 			durability: "session",
 			application: "session",
 		});
+		// A stored key under 8 characters is a placeholder, never masked, so the word stays readable.
 		expect(result.preferences?.roles.find(role => role.id === "planner")?.canClear.reason).toBe(
-			"No [redacted]-owned role choice is present.",
+			"No session-owned role choice is present.",
 		);
 	}, 30_000);
 
@@ -1202,7 +1203,7 @@ describe("desktop service public SDK transport", () => {
 		expect(f.first.sdk.sessionLifecycle.generation).toBe(generation);
 	}, 30_000);
 
-	test("registered '-' credential cannot corrupt opaque transport refs, operation/catalog UUIDs or protocol enums; display secrets stay masked", async () => {
+	test("a stored '-' credential cannot corrupt opaque transport refs, operation/catalog UUIDs, protocol enums or display text; display secrets stay masked", async () => {
 		const f = await fixture("-");
 		const sessionId = f.first.dto.id;
 		const snapshot = await f.snapshot();
@@ -1252,16 +1253,10 @@ describe("desktop service public SDK transport", () => {
 			operationId: operation.operationId,
 		});
 		expect(completed).toMatchObject({ status: "completed", exitCode: 0 });
-		expect(completed.output).toContain("visible[redacted]secret[redacted]value");
-		expect(completed.output).not.toContain("visible-secret-value");
-		for (const value of [
-			configSecret,
-			"Authorization",
-			"Bearer",
-			f.loopbackOrigin,
-			"https://example.invalid/",
-			"visible-secret-value",
-		])
+		// A one-character key is a placeholder, never masked: ordinary output keeps its dashes.
+		expect(completed.output).toContain("visible-secret-value");
+		expect(completed.output).not.toContain("[redacted]");
+		for (const value of [configSecret, "Authorization", "Bearer", f.loopbackOrigin, "https://example.invalid/"])
 			expect(JSON.stringify(f.frames)).not.toContain(value);
 	}, 30_000);
 });

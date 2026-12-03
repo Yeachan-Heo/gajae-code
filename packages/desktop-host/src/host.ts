@@ -157,7 +157,7 @@ import {
 } from "./provider-auth";
 import { readDesktopPullRequest, readDesktopSessionInfo } from "./session-info";
 import { projectGoal, projectTodos } from "./session-state";
-import { createDesktopStreamRedactor } from "./stream-redactor";
+import { createDesktopStreamRedactor, MAX_SECRET_LENGTH as MAX_REDACTED_SECRET_LENGTH } from "./stream-redactor";
 import { projectToolCatalog } from "./tool-catalog";
 import { observeToolEvent, projectLiveToolCalls, projectToolDetail } from "./tool-projection";
 
@@ -263,6 +263,11 @@ function record(value: unknown): Record<string, unknown> | undefined {
 		? (value as Record<string, unknown>)
 		: undefined;
 }
+/** The longest API key the app accepts (`auth.setKey`, provider adds). */
+const MAX_API_KEY_LENGTH = 16_384;
+/** Shorter values are placeholders (a keyless server's dummy key), never masked as secrets. */
+const MIN_REDACTED_SECRET_LENGTH = 8;
+
 export function requiredString(params: Record<string, unknown>, key: string, max = 32_000): string {
 	const value = params[key];
 	if (typeof value !== "string" || !value.trim() || value.length > max || value.includes("\0"))
@@ -1150,13 +1155,24 @@ export class DesktopHost {
 	#rememberCredentials(): void {
 		for (const entries of Object.values(this.#auth!.getAll())) {
 			for (const credential of Array.isArray(entries) ? entries : [entries]) {
-				if (credential.type === "api_key" && credential.key) this.#secrets.add(credential.key);
+				if (credential.type === "api_key") this.#rememberSecret(credential.key);
 				if (credential.type === "oauth") {
-					if (credential.access) this.#secrets.add(credential.access);
-					if (credential.refresh) this.#secrets.add(credential.refresh);
+					this.#rememberSecret(credential.access);
+					this.#rememberSecret(credential.refresh);
 				}
 			}
 		}
+	}
+	/**
+	 * Every redaction (errors, transcripts, streams) masks the values registered here. A short value
+	 * is a placeholder, not a secret: the dummy key a keyless local server takes (`none`, `EMPTY`,
+	 * `ollama`) would otherwise turn every occurrence of that word into `[redacted]`, and an empty one
+	 * would mangle all text. A value the stream redactor cannot hold is skipped rather than making
+	 * every later stream fail; keys the app accepts are bounded far below that.
+	 */
+	#rememberSecret(value: string | undefined): void {
+		if (value && value.length >= MIN_REDACTED_SECRET_LENGTH && value.length <= MAX_REDACTED_SECRET_LENGTH)
+			this.#secrets.add(value);
 	}
 	async #authorizationProviders(): Promise<AuthorizationProviderStatus[]> {
 		const result = await this.#authorization!.execute("auth.providers.status", {});
@@ -1183,7 +1199,8 @@ export class DesktopHost {
 			| "provider.endpoint.set",
 		params: Record<string, unknown>,
 	): Promise<unknown> {
-		if (typeof params.apiKey === "string") this.#secrets.add(params.apiKey);
+		// The same bound as `auth.setKey`; an absent key is allowed (a preset that keeps its saved key).
+		if (params.apiKey !== undefined) this.#rememberSecret(requiredString(params, "apiKey", MAX_API_KEY_LENGTH));
 		const authorization = this.#authorization!;
 		const setup = this.#providerSetup!;
 		const changes =
@@ -4331,8 +4348,8 @@ export class DesktopHost {
 			if (this.#authState?.status === "authorizing" || this.#authState?.status === "waiting")
 				throw new Error("Wait for account authorization to finish before saving an API key");
 			const provider = requiredString(params, "provider", 100);
-			const key = requiredString(params, "key", 16_384);
-			this.#secrets.add(key);
+			const key = requiredString(params, "key", MAX_API_KEY_LENGTH);
+			this.#rememberSecret(key);
 			if (
 				!(await this.#authorizationProviders()).some(
 					status => status.provider === provider && status.canStoreApiKey,
