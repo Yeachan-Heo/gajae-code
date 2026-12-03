@@ -590,6 +590,37 @@ describe("desktop authorization through the public SDK", () => {
 		expect(unredacted(await respondTo(restarted, "auth.accounts.list"))).toBe("Invalid provider");
 	});
 
+	test("shutdown joins provider setup before it retires the hidden owner", async () => {
+		const h = await launch();
+		const realClose = sdk.ProviderSetupControls.prototype.close;
+		const held = Promise.withResolvers<void>();
+		const close = vi.spyOn(sdk.ProviderSetupControls.prototype, "close").mockImplementation(async function (
+			this: sdk.ProviderSetupControls,
+		) {
+			await held.promise;
+			return realClose.call(this);
+		});
+		restores.push(() => close.mockRestore());
+		releases.push(() => held.resolve());
+		const dispose = vi.spyOn(h.owner.session, "dispose");
+		restores.push(() => dispose.mockRestore());
+		let closed = false;
+		const closing = h.host.close().then(() => {
+			closed = true;
+		});
+		await observe(
+			async () => close.mock.calls.length,
+			calls => calls === 1,
+		);
+		await Bun.sleep(20);
+		expect(closed).toBe(false);
+		expect(dispose).not.toHaveBeenCalled();
+		held.resolve();
+		await closing;
+		expect(dispose).toHaveBeenCalledTimes(1);
+		expect(h.owner.session.isDisposed).toBe(true);
+	});
+
 	test("refuses an empty or oversized provider key before it reaches the SDK or the redactor", async () => {
 		const h = await launch();
 		const custom = {
