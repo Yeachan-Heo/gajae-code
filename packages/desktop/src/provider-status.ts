@@ -175,20 +175,40 @@ export function urlSuffix(value: string): "query" | "fragment" | undefined {
 
 /**
  * A host name that addresses this computer, where provider setup accepts plain http: `localhost`
- * and any `*.localhost` name, `127.x.x.x` and `::1` (the SDK's direct-loopback rule). The URL
- * parser's brackets and a trailing root dot are ignored.
+ * and any `*.localhost` name, `127.x.x.x`, `::1` and IPv4-mapped `127.x.x.x` (the SDK's
+ * direct-loopback rule). The URL parser's brackets and a trailing root dot are ignored.
  */
 export function onThisComputer(hostname: string): boolean {
 	const host = hostname
 		.toLowerCase()
 		.replace(/^\[|\]$/g, "")
 		.replace(/\.$/, "");
-	return (
-		host === "localhost" ||
-		host.endsWith(".localhost") ||
-		host === "::1" ||
-		/^127(?:\.(?:25[0-5]|2[0-4]\d|1?\d?\d)){3}$/.test(host)
-	);
+	if (host === "localhost" || host.endsWith(".localhost")) return true;
+	if (/^127(?:\.(?:25[0-5]|2[0-4]\d|1?\d?\d)){3}$/.test(host)) return true;
+	const hextets = ipv6Hextets(host);
+	if (!hextets) return false;
+	// `::1`, or an IPv4-mapped 127.0.0.0/8 address (`::ffff:127.0.0.1` parses as `::ffff:7f00:1`).
+	const zeros = (count: number) => hextets.slice(0, count).every(part => part === 0);
+	return (zeros(7) && hextets[7] === 1) || (zeros(5) && hextets[5] === 0xffff && hextets[6]! >> 8 === 0x7f);
+}
+
+/** The eight groups of an IPv6 address in the URL parser's hex form (at most one `::`), else undefined. */
+function ipv6Hextets(host: string): number[] | undefined {
+	const halves = host.split("::");
+	if (halves.length > 2) return undefined;
+	const side = (text: string): number[] | undefined => {
+		if (!text) return [];
+		const parts = text.split(":");
+		return parts.every(part => /^[0-9a-f]{1,4}$/.test(part))
+			? parts.map(part => Number.parseInt(part, 16))
+			: undefined;
+	};
+	const left = side(halves[0]!);
+	if (!left) return undefined;
+	if (halves.length === 1) return left.length === 8 ? left : undefined;
+	const right = side(halves[1]!);
+	if (!right || left.length + right.length > 7) return undefined;
+	return [...left, ...new Array<number>(8 - left.length - right.length).fill(0), ...right];
 }
 
 /** An http(s) address without credentials, as an endpoint field or custom provider takes it. */

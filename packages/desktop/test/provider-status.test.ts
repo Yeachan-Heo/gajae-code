@@ -270,6 +270,16 @@ describe("provider status projection", () => {
 			expect(onThisComputer(host)).toBe(true);
 		for (const host of ["localhost.example.com", "128.0.0.1", "192.168.1.10", "127.0.0.256", "[::2]", "example"])
 			expect(onThisComputer(host)).toBe(false);
+		// IPv4-mapped loopback, as the URL parser writes it; any other mapped address is remote.
+		for (const url of ["http://[::ffff:127.0.0.1]:8080", "http://[::ffff:127.9.8.7]", "http://[0:0:0:0:0:0:0:1]"])
+			expect(onThisComputer(new URL(url).hostname)).toBe(true);
+		for (const url of [
+			"http://[::ffff:10.0.0.1]",
+			"http://[::ffff:128.0.0.1]",
+			"http://[::127.0.0.1]",
+			"http://[1::1]",
+		])
+			expect(onThisComputer(new URL(url).hostname)).toBe(false);
 	});
 
 	test("normalizes API key drafts with the SDK's storage rule", () => {
