@@ -502,15 +502,17 @@ function useProviderAuthorization(connected: boolean, models: readonly DesktopMo
 		send: () => Promise<DesktopProviderSetupResult>,
 	): Promise<void> {
 		setCustomState({ status: "saving", source, name, provider });
-		// The Host names a custom provider by its id; this dialog keeps calling it what the user typed.
-		if (name && name !== provider) setTypedNames(previous => new Map(previous).set(provider, name));
 		const outcome = await exclusive(send);
 		if (!outcome) {
 			setCustomState(null);
 			return;
 		}
+		const code = "failure" in outcome ? errorCode(outcome.failure) : undefined;
+		// The Host names a custom provider by its id; this dialog keeps calling it what the user typed.
+		// An add refused because the id is taken says nothing about that provider, so it keeps its name.
+		if (name && name !== provider && code !== "already_exists")
+			setTypedNames(previous => new Map(previous).set(provider, name));
 		if ("failure" in outcome) {
-			const code = errorCode(outcome.failure);
 			setCustomState({
 				status: "error",
 				source,
