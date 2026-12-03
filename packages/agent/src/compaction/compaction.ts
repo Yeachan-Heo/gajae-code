@@ -40,6 +40,7 @@ import {
 	withOpenAiRemoteCompactionPreserveData,
 } from "./openai";
 import autoHandoffThresholdFocusPrompt from "./prompts/auto-handoff-threshold-focus.md" with { type: "text" };
+import compactionAdditionalFocusPrompt from "./prompts/compaction-additional-focus.md" with { type: "text" };
 import compactionNativeInstructionsPrompt from "./prompts/compaction-native-instructions.md" with { type: "text" };
 import compactionSummaryPrompt from "./prompts/compaction-summary.md" with { type: "text" };
 import compactionTurnPrefixPrompt from "./prompts/compaction-turn-prefix.md" with { type: "text" };
@@ -861,16 +862,30 @@ const SUMMARIZATION_PROMPT = prompt.render(compactionSummaryPrompt);
 
 const UPDATE_SUMMARIZATION_PROMPT = prompt.render(compactionUpdateSummaryPrompt);
 
+const ADDITIONAL_FOCUS_SLOT = "\uE000";
+
+const ADDITIONAL_FOCUS_CLAUSE = prompt.render(compactionAdditionalFocusPrompt, {
+	customInstructions: ADDITIONAL_FOCUS_SLOT,
+});
+
 /**
  * Base summary instructions for one compaction request: the caller's prompt
  * override wins; otherwise a previous summary gets the update prompt, which
  * preserves its content (the discarded turns exist only there), and a first
- * compaction gets the plain prompt. Shared by the local and the native path so
- * the two cannot diverge in prompt selection.
+ * compaction gets the plain prompt. The caller's focus follows as the
+ * `Additional focus` clause. Shared by the local and the native path so the two
+ * cannot diverge in prompt selection or in the wording of the clause.
  */
-function baseSummaryPrompt(previousSummary: string | undefined, promptOverride: string | undefined): string {
-	if (promptOverride) return promptOverride;
-	return previousSummary ? UPDATE_SUMMARIZATION_PROMPT : SUMMARIZATION_PROMPT;
+function baseSummaryPrompt(
+	previousSummary: string | undefined,
+	promptOverride: string | undefined,
+	customInstructions: string | undefined,
+): string {
+	const base = promptOverride || (previousSummary ? UPDATE_SUMMARIZATION_PROMPT : SUMMARIZATION_PROMPT);
+	if (!customInstructions) return base;
+	// Template rendering normalizes whitespace and table rows, which would rewrite the caller's
+	// focus, so the template is rendered around a slot and the focus goes in verbatim.
+	return `${base}\n\n${ADDITIONAL_FOCUS_CLAUSE.replace(ADDITIONAL_FOCUS_SLOT, () => customInstructions)}`;
 }
 
 const HANDOFF_DOCUMENT_PROMPT = prompt.render(handoffDocumentPrompt);
@@ -1102,10 +1117,7 @@ export async function generateSummary(
 	assertEndpointConfiguration(options?.endpointConfiguration);
 	const maxTokens = Math.floor(0.8 * reserveTokens);
 
-	let basePrompt = baseSummaryPrompt(previousSummary, options?.promptOverride);
-	if (customInstructions) {
-		basePrompt = `${basePrompt}\n\nAdditional focus: ${customInstructions}`;
-	}
+	const basePrompt = baseSummaryPrompt(previousSummary, options?.promptOverride, customInstructions);
 
 	// Serialize conversation to text so model doesn't try to continue it
 	// Convert to LLM messages first (handles custom app messages when caller provides a transformer).
@@ -1805,10 +1817,7 @@ async function tryAnthropicNativeSummary(
 	if (previousSummaryMessage) nativeMessages.push(previousSummaryMessage, ...previousKeptMessages);
 	nativeMessages.push(...messagesToSummarize, ...turnPrefixMessages);
 
-	let basePrompt = baseSummaryPrompt(previousSummary, options.promptOverride);
-	if (customInstructions) {
-		basePrompt = `${basePrompt}\n\nAdditional focus: ${customInstructions}`;
-	}
+	const basePrompt = baseSummaryPrompt(previousSummary, options.promptOverride, customInstructions);
 	const instructions = prompt.render(compactionNativeInstructionsPrompt, {
 		system: SUMMARIZATION_SYSTEM_PROMPT,
 		splitTurn: isSplitTurn && turnPrefixMessages.length > 0,
