@@ -4004,7 +4004,10 @@ function hasNativeThinkingBlocks(messages: MessageParam[]): boolean {
  * gone. Only the latest assistant message is inspected because that is the turn
  * Anthropic validates against its own output.
  */
-function latestAssistantThinkingIsUnreplayable(messages: Message[], model: Model<"anthropic-messages">): boolean {
+export function latestAssistantThinkingIsUnreplayable(
+	messages: Message[],
+	model: Model<"anthropic-messages">,
+): boolean {
 	const index = messages.findLastIndex(message => message.role === "assistant");
 	if (index < 0) return false;
 

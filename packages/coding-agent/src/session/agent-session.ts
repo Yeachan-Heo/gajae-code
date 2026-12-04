@@ -140,6 +140,7 @@ import {
 import {
 	clearAnthropicFastModeFallback,
 	convertAnthropicMessages,
+	latestAssistantThinkingIsUnreplayable,
 	normalizeAnthropicBaseUrl,
 } from "@gajae-code/ai/providers/anthropic";
 import { isExplicitCodexTerminalVeto } from "@gajae-code/ai/providers/openai-codex-responses";
@@ -1534,6 +1535,22 @@ function replaysThinking(messages: Message[], model: Model): boolean {
 			Array.isArray(message.content) &&
 			message.content.some(block => block.type === "thinking" || block.type === "redacted_thinking"),
 	);
+}
+
+/**
+ * The messages with the native thinking blocks an ordinary request drops. When the latest assistant turn
+ * holds a block no request can replay (signed with emptied text, or unsigned), the ordinary request sends
+ * the whole history without native thinking; this is the same drop, applied to the blocks that would replay
+ * as native thinking: those of the candidate model and the latest assistant turn.
+ */
+function withoutNativeThinking(messages: Message[], model: Model): Message[] {
+	const latest = messages.findLastIndex(message => message.role === "assistant");
+	return messages.map((message, index) => {
+		if (message.role !== "assistant" || message.api !== "anthropic-messages") return message;
+		if (index !== latest && (message.provider !== model.provider || message.model !== model.id)) return message;
+		const content = message.content.filter(block => block.type !== "thinking" && block.type !== "redactedThinking");
+		return content.length === message.content.length ? message : { ...message, content };
+	});
 }
 
 class RemoteCompactionFallbackHealth implements RemoteCompactionFallbackHealthHooks {
@@ -17939,13 +17956,13 @@ export class AgentSession {
 	/**
 	 * The persisted history the native compaction request summarizes, proven to be the
 	 * live conversation minus its request-scoped messages, which are never part of it.
-	 * A thinking signature is bound to everything that preceded it, so when such a
-	 * message sits before signed thinking inside the summarized part, the history the
-	 * server signed cannot be rebuilt without it: this throws, and the caller falls back
-	 * to the local summary with the reason. Messages after the last summarized message
-	 * belong to the kept tail and are not looked at. Also throws when the persisted
-	 * history does not line up with the live messages, since the request could not be
-	 * proven equal to what the turns sent.
+	 * A thinking signature is bound to everything that preceded it, so the types of the
+	 * request-scoped messages that sit before signed thinking inside the summarized part
+	 * are returned: the history the server signed cannot be rebuilt without them, and the
+	 * caller decides whether that thinking still reaches the wire. Messages after the last
+	 * summarized message belong to the kept tail and are not looked at. Throws when the
+	 * persisted history does not line up with the live messages, since the request could
+	 * not be proven equal to what the turns sent.
 	 */
 	#nativeCompactionHistory(history: AgentMessage[]): { history: AgentMessage[]; scopedTypes: string[] } {
 		const result: AgentMessage[] = [];
@@ -29244,7 +29261,9 @@ export class AgentSession {
 	 * none of these may be rebuilt by a separate path. Request-scoped messages (project
 	 * context, MCP instructions, memory recall, peer roster) are never part of the
 	 * history: it is the persisted one, and a summarized part that held them before
-	 * signed thinking is not sent natively at all. The reasoning level is the
+	 * thinking an ordinary request would replay is not sent natively at all. Neither is
+	 * a history an extension context transform changes, since nothing marks what such a
+	 * transform adds by type. The reasoning level is the
 	 * turns' own when the candidate is the session's model: the effort is part of
 	 * the cached prefix, so another level would not read the conversation cache.
 	 */
@@ -29260,23 +29279,31 @@ export class AgentSession {
 			intentTracing: this.agent.intentTracing,
 			requestConvertToLlm: async (messages, signal) => {
 				const { history, scopedTypes } = this.#nativeCompactionHistory(messages);
-				const previous = history.find(message => message.role === "compactionSummary");
-				const converted = await this.convertMessagesToLlm(history, signal, undefined, transformed => {
-					// The update prompt holds no copy of the summary it updates, so a transform that
-					// dropped or rewrote it would let a valid reply overwrite that state.
-					if (previous?.role !== "compactionSummary") return;
-					if (!transformed.some(m => m.role === "compactionSummary" && m.summary === previous.summary)) {
-						throw new Error("The context transform removed or changed the previous compaction summary");
+				let converted = await this.convertMessagesToLlm(history, signal, undefined, transformed => {
+					// An extension context transform may add or rewrite content that exists only in the request,
+					// and nothing marks it by type. The summary is stored, so the request carries the persisted
+					// history exactly as it is; a transform that changes it leaves the summary to the local path.
+					if (!util.isDeepStrictEqual(transformed, history)) {
+						throw new Error(
+							"An extension context transform changed the summarized history, so request-scoped content " +
+								"could reach the stored summary",
+						);
 					}
 				});
-				// A thinking signature is bound to everything before it. The request-scoped messages are not
-				// sent, so thinking signed after them could not be replayed; thinking that never reaches the
-				// wire (emptied text) binds nothing.
-				if (scopedTypes.length > 0 && replaysThinking(converted, candidate)) {
-					throw new Error(
-						`The summarized history holds request-scoped context (${scopedTypes.join(", ")}) before signed thinking; ` +
-							"the thinking is bound to that context, which a native compaction request never carries",
-					);
+				if (scopedTypes.length > 0) {
+					// A thinking signature is bound to everything before it. The request-scoped messages are not
+					// sent, so thinking signed after them could not be replayed. An ordinary request drops all
+					// native thinking when its latest assistant turn holds a block no request can replay, so the
+					// turns bound no signature there and this request drops it the same way; thinking an ordinary
+					// request would replay leaves the summary to the local path.
+					if (latestAssistantThinkingIsUnreplayable(converted, candidate as Model<"anthropic-messages">)) {
+						converted = withoutNativeThinking(converted, candidate);
+					} else if (replaysThinking(converted, candidate)) {
+						throw new Error(
+							`The summarized history holds request-scoped context (${scopedTypes.join(", ")}) before signed thinking; ` +
+								"the thinking is bound to that context, which a native compaction request never carries",
+						);
+					}
 				}
 				return converted;
 			},

@@ -211,7 +211,7 @@ describe("native compaction request equals the ordinary turn of the same session
 	async function openSession(
 		extensions: ExtensionFactory[] = [],
 		keepRecentTokens = 1,
-		thinkingLevel: Effort = Effort.Medium,
+		thinkingLevel: Effort | "off" = Effort.Medium,
 		mcpInstructions?: Map<string, string>,
 	): Promise<AgentSession> {
 		const model = getBundledModel("anthropic", "claude-sonnet-5-5") as Model<"anthropic-messages">;
@@ -499,6 +499,106 @@ describe("native compaction request equals the ordinary turn of the same session
 		expect(result.summary).toContain("native summary");
 	});
 
+	/**
+	 * A turn the model answered with thinking that arrived signed and without text: what a model that thinks
+	 * by default returns when the thinking level is off and the request asks for no thinking display.
+	 */
+	function emptiedSignedToolTurn(signature: string): () => Response {
+		return () =>
+			sse([
+				start,
+				...thinking(0, "", signature),
+				{
+					type: "content_block_start",
+					index: 1,
+					content_block: { type: "tool_use", id: "toolu_1", name: "read", input: {} },
+				},
+				{
+					type: "content_block_delta",
+					index: 1,
+					delta: {
+						type: "input_json_delta",
+						partial_json: JSON.stringify({ _i: "Reading", path: "notes.txt" }),
+					},
+				},
+				{ type: "content_block_stop", index: 1 },
+				...stop("tool_use"),
+			]);
+	}
+
+	function emptiedSignedAnswer(signature: string, answer: string): () => Response {
+		return () => sse([start, ...thinking(0, "", signature), ...text(1, answer), ...stop("end_turn")]);
+	}
+
+	const nativeThinkingBlocks = (messages: WireMessage[]) =>
+		messages.flatMap(message =>
+			Array.isArray(message.content)
+				? message.content.filter(block => block.type === "thinking" || block.type === "redacted_thinking")
+				: [],
+		);
+
+	it("goes native without the request-scoped messages when thinking is off and the model's turns keep only emptied signed blocks", async () => {
+		const session = await openSession([], 1, "off");
+		queue.push(
+			emptiedSignedToolTurn("sig-off-1"),
+			emptiedSignedAnswer("sig-off-2", "alpha, then beta."),
+			emptiedSignedAnswer("sig-off-3", "Done."),
+		);
+		await session.prompt("Read notes.txt");
+		await session.waitForIdle();
+		setSystemTime(new Date(Date.now() + 10 * 60_000));
+		await session.prompt("Thanks");
+		await session.waitForIdle();
+		const turns = calls.filter(call => call.kind === "turn");
+		// The live conversation holds the signed blocks and the project context copies.
+		expect(JSON.stringify(session.agent.state.messages)).toContain("sig-off-2");
+		expect(session.agent.state.messages.some(message => message.role === "custom")).toBe(true);
+		queue.push(compactionReply);
+		const result = await session.compact();
+
+		const ordinary = turns[turns.length - 1].body;
+		const compactions = calls.filter(call => call.kind === "compaction");
+		expect(compactions).toHaveLength(1);
+		const compaction = compactions[0].body;
+		// The ordinary request dropped every native thinking block, and so does the compaction request.
+		expect(nativeThinkingBlocks(ordinary.messages)).toHaveLength(0);
+		expect(nativeThinkingBlocks(compaction.messages)).toHaveLength(0);
+		expect(JSON.stringify(compaction)).not.toContain("sig-off");
+		expect(compaction.messages.filter(isRequestScoped)).toHaveLength(0);
+		const sent = withoutCacheControl(compaction.messages);
+		expect(sent.length).toBeGreaterThanOrEqual(4);
+		expect(sent).toEqual(withoutCacheControl(withoutRequestScoped(ordinary.messages)).slice(0, sent.length));
+		expect(result.summary).toContain("native summary");
+	});
+
+	it("drops the visible thinking of earlier turns too when the latest assistant turn holds a block no request replays", async () => {
+		// The ordinary request drops all native thinking in this state, so the turns bound no signature.
+		const session = await openSession([], 1, Effort.Medium);
+		queue.push(
+			() => toolTurn(true),
+			emptiedSignedAnswer("sig-emptied", "alpha, then beta."),
+			() => answerTurn(undefined, "Done."),
+		);
+		await session.prompt("Read notes.txt");
+		await session.waitForIdle();
+		setSystemTime(new Date(Date.now() + 10 * 60_000));
+		await session.prompt("Thanks");
+		await session.waitForIdle();
+		const turns = calls.filter(call => call.kind === "turn");
+		queue.push(compactionReply);
+		const result = await session.compact();
+
+		// The second turn's request still carried the visible block of the first turn; the third dropped it.
+		expect(nativeThinkingBlocks(turns[1].body.messages).some(block => block.signature === "sig-1")).toBe(true);
+		expect(nativeThinkingBlocks(turns[2].body.messages)).toHaveLength(0);
+		const compactions = calls.filter(call => call.kind === "compaction");
+		expect(compactions).toHaveLength(1);
+		expect(nativeThinkingBlocks(compactions[0].body.messages)).toHaveLength(0);
+		expect(JSON.stringify(compactions[0].body)).not.toContain("sig-1");
+		expect(compactions[0].body.messages.filter(isRequestScoped)).toHaveLength(0);
+		expect(result.summary).toContain("native summary");
+	});
+
 	it("gives each tool the intent field the live ordinary turn of the golden gave it", async () => {
 		const session = await openSession();
 		const { compaction } = await runTurnsThenCompaction(session);
@@ -570,34 +670,101 @@ describe("native compaction request equals the ordinary turn of the same session
 		);
 	});
 
-	it("carries the same extension context transform as the ordinary turn", async () => {
+	/** The reasons the session logged for returning from the native request to the local summary. */
+	function fallbackReasons(warn: { mock: { calls: unknown[][] } }): string[] {
+		return warn.mock.calls
+			.filter(call => call[0] === "Remote compaction failed, falling back to local summarization")
+			.map(call => String((call[1] as { error?: unknown } | undefined)?.error));
+	}
+
+	const INJECTED_MARKER = "EXTENSION-INJECTED-MARKER";
+	const TRANSFORM_REASON =
+		"An extension context transform changed the summarized history, so request-scoped content could reach the stored summary";
+	const localSummaryReply = () => sse([start, ...text(0, "## Goal\nLocal summary."), ...stop("end_turn")]);
+
+	const contextTransforms: Array<[string, ExtensionFactory]> = [
+		[
+			"rewrites a message",
+			pi => {
+				pi.on("context", event => ({
+					messages: event.messages.map(message => {
+						if (message.role !== "user") return message;
+						if (typeof message.content === "string") {
+							return message.content === "Read notes.txt"
+								? { ...message, content: `${message.content} [${INJECTED_MARKER}]` }
+								: message;
+						}
+						return {
+							...message,
+							content: message.content.map(block =>
+								block.type === "text" && block.text === "Read notes.txt"
+									? { ...block, text: `${block.text} [${INJECTED_MARKER}]` }
+									: block,
+							),
+						};
+					}),
+				}));
+			},
+		],
+		[
+			"appends a message",
+			pi => {
+				pi.on("context", event => ({
+					messages: [
+						...event.messages,
+						{ role: "user", content: INJECTED_MARKER, timestamp: Date.now() } as unknown as AgentMessage,
+					],
+				}));
+			},
+		],
+		[
+			"drops a message",
+			pi => {
+				pi.on("context", event => ({
+					messages: event.messages.filter(message => message.role !== "toolResult"),
+				}));
+			},
+		],
+	];
+
+	for (const [label, factory] of contextTransforms) {
+		it(`leaves the summary to the local path when an extension context transform ${label}`, async () => {
+			const warn = vi.spyOn(logger, "warn");
+			const session = await openSession([factory]);
+			await runTurns(session);
+			const before = calls.length;
+			queue.push(localSummaryReply, localSummaryReply);
+			const result = await session.compact();
+
+			// The ordinary turns carried the transform's output; no request after them is native, and none of
+			// the local summary requests holds what the transform put into the turns.
+			expect(calls.filter(call => call.kind === "compaction")).toHaveLength(0);
+			expect(calls.length).toBeGreaterThan(before);
+			if (label !== "drops a message") {
+				expect(JSON.stringify(calls.slice(0, before))).toContain(INJECTED_MARKER);
+				expect(JSON.stringify(calls.slice(before))).not.toContain(INJECTED_MARKER);
+			}
+			expect(result.summary).toContain("Local summary.");
+			expect(fallbackReasons(warn)).toEqual([TRANSFORM_REASON]);
+		});
+	}
+
+	it("sends the native request when an extension context handler only observes the history", async () => {
+		const seen: number[] = [];
 		const factory: ExtensionFactory = pi => {
-			pi.on("context", event => ({
-				messages: event.messages.map(message => {
-					if (message.role !== "user") return message;
-					if (typeof message.content === "string") {
-						return message.content === "Read notes.txt"
-							? { ...message, content: `${message.content} [ctx]` }
-							: message;
-					}
-					return {
-						...message,
-						content: message.content.map(block =>
-							block.type === "text" && block.text === "Read notes.txt"
-								? { ...block, text: `${block.text} [ctx]` }
-								: block,
-						),
-					};
-				}),
-			}));
+			pi.on("context", event => {
+				seen.push(event.messages.length);
+				return { messages: event.messages.map(message => ({ ...message })) };
+			});
 		};
 		const session = await openSession([factory]);
-		const { ordinary, compaction } = await runTurnsThenCompaction(session);
+		const { ordinary, compaction, result } = await runTurnsThenCompaction(session);
 
-		const transformed = (body: WireBody) =>
-			JSON.stringify(withoutCacheControl(body.messages)).includes("Read notes.txt [ctx]");
-		expect(transformed(ordinary)).toBe(true);
-		expect(transformed(compaction)).toBe(true);
+		// The handler saw the native request's history too, and left it as it was.
+		expect(seen.length).toBeGreaterThan(calls.filter(call => call.kind === "turn").length);
+		const sent = withoutCacheControl(compaction.messages);
+		expect(sent).toEqual(withoutCacheControl(withoutRequestScoped(ordinary.messages)).slice(0, sent.length));
+		expect(result.summary).toContain("native summary");
 	});
 
 	it("keeps the field shape of the ordinary turn and adds only the compaction field", async () => {
