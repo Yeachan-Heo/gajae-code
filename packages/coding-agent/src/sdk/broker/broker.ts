@@ -406,7 +406,7 @@ export type BrokerResponse =
 			error: {
 				code: BrokerErrorCode;
 				message: string;
-				details?: ModelProfileErrorDetails | SpawnSubstrateFailure;
+				details?: ModelProfileErrorDetails | SpawnSubstrateFailure | Record<string, unknown>;
 				/** `live_session` from `session.resume` or `session.delete`: the process that holds the session (single-owner). */
 				holder?: SessionOwnerHolderSummary;
 				endpoint?: "unavailable";
