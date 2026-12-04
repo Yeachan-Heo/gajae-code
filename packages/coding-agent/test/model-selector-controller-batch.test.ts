@@ -367,35 +367,35 @@ describe("SelectorController model batch assignments", () => {
 		const setModelCalls: Array<{ model: Model; ownership?: unknown }> = [];
 		const turnEnded = Promise.withResolvers<void>();
 		const originalSetModel = session.setModel.bind(session);
-
+		
 		session.isAwaitingIdle = true;
 		session.setModel = async (nextModel, role, options) => {
 			setModelCalls.push({ model: nextModel, ownership: options?.observedOwnership });
 			await turnEnded.promise;
 			await originalSetModel(nextModel, role, options);
 		};
-
+		
 		const selector = await openReadySelector(ctx);
 
 		// First selection while awaiting idle
 		selectMenuAction(selector, 0);
 		await settleSelectorInput();
-
+		
 		// First setModel is pending; selector should still be tracked
 		// Try to make another selection (simulates user pressing /model again)
 		// The selector should not accept a new selection since it's still tracked
 		expect(ctx.restoreComposer).toHaveBeenCalledTimes(0);
-
+		
 		// Both selections should capture the same ownership state at this point
 		// (if implementation allowed it)
 		expect(setModelCalls).toHaveLength(1);
-
+		
 		// End the turn and let first setModel complete
 		session.isAwaitingIdle = false;
 		turnEnded.resolve();
 		await settleSelectorInput();
 		await settleSelectorInput();
-
+		
 		// First selection should complete successfully
 		expect(session.model).toBe(selectedModel);
 		expect(ctx.restoreComposer).toHaveBeenCalledTimes(1);
