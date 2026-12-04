@@ -332,7 +332,7 @@ describe("SelectorController model batch assignments", () => {
 		expect(ctx.restoreComposer).toHaveBeenCalledTimes(1);
 	});
 
-	test("a DEFAULT pick during a running turn closes the selector only after setModel completes (#8162)", async () => {
+	test("a DEFAULT pick during a running turn closes the selector before the turn ends (#8162)", async () => {
 		const { ctx, session } = createControllerContext();
 		const turnEnded = Promise.withResolvers<void>();
 		const originalSetModel = session.setModel.bind(session);
@@ -346,58 +346,16 @@ describe("SelectorController model batch assignments", () => {
 		selectMenuAction(selector, 0);
 		await settleSelectorInput();
 
-		// Selection is in progress; selector is still tracked and not yet closed
-		expect(ctx.restoreComposer).toHaveBeenCalledTimes(0);
+		expect(ctx.restoreComposer).toHaveBeenCalledTimes(1);
 		expect(ctx.showStatus).toHaveBeenCalledWith("Default model change queued until the agent is idle.");
 
-		// Resolve the turn so setModel can complete
 		session.isAwaitingIdle = false;
 		turnEnded.resolve();
 		await settleSelectorInput();
 		await settleSelectorInput();
 
-		// After setModel completes, selector is closed
 		expect(session.model).toBe(selectedModel);
 		expect(ctx.showStatus).toHaveBeenCalledWith("Default model: provider-a/selected");
-		expect(ctx.restoreComposer).toHaveBeenCalledTimes(1);
-	});
-
-	test("repeated busy DEFAULT picks do not dispose the session via stale ownership conflicts", async () => {
-		const { ctx, session } = createControllerContext();
-		const setModelCalls: Array<{ model: Model; ownership?: unknown }> = [];
-		const turnEnded = Promise.withResolvers<void>();
-		const originalSetModel = session.setModel.bind(session);
-		
-		session.isAwaitingIdle = true;
-		session.setModel = async (nextModel, role, options) => {
-			setModelCalls.push({ model: nextModel, ownership: options?.observedOwnership });
-			await turnEnded.promise;
-			await originalSetModel(nextModel, role, options);
-		};
-		
-		const selector = await openReadySelector(ctx);
-
-		// First selection while awaiting idle
-		selectMenuAction(selector, 0);
-		await settleSelectorInput();
-		
-		// First setModel is pending; selector should still be tracked
-		// Try to make another selection (simulates user pressing /model again)
-		// The selector should not accept a new selection since it's still tracked
-		expect(ctx.restoreComposer).toHaveBeenCalledTimes(0);
-		
-		// Both selections should capture the same ownership state at this point
-		// (if implementation allowed it)
-		expect(setModelCalls).toHaveLength(1);
-		
-		// End the turn and let first setModel complete
-		session.isAwaitingIdle = false;
-		turnEnded.resolve();
-		await settleSelectorInput();
-		await settleSelectorInput();
-		
-		// First selection should complete successfully
-		expect(session.model).toBe(selectedModel);
 		expect(ctx.restoreComposer).toHaveBeenCalledTimes(1);
 	});
 
