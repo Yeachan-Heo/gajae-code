@@ -342,6 +342,8 @@ type SessionRecord = {
 	/** Bounded set of correlations already settled; they stay closed for publication. */
 	settledPromptCorrelations: PromptCorrelation[];
 	authFailure?: string;
+	/** Counts session-state rewrites of `authFailure`; a credential recheck that began before one is stale. */
+	authRevision?: number;
 	/** Replayable startup notice captured before ACP bootstrap; emitted once after the session id is known. */
 	routingInactiveNotice?: string;
 	activePrompt?: PromptWaiter;
@@ -2700,15 +2702,41 @@ export class AcpAgent implements Agent {
 		// A first-turn retry holds the session across its backoff gap. Any prompt that is not the
 		// retry owner is rejected here, before any state mutation or dispatch, so it cannot steal
 		// the first turn while the authorized retry is still pending (review P1, issue #5574).
-		if (record.pendingFirstPromptRetry && record.pendingFirstPromptRetry !== retryReservation)
-			throw new AcpSdkAdapterError("conflict", "ACP session is retrying its first prompt.");
-		if (record.activePrompt) throw new AcpSdkAdapterError("conflict", "ACP session already has an active prompt.");
-		if (record.uncertainAbortOwner)
-			throw new AcpSdkAdapterError(
-				"conflict",
-				"ACP session is still awaiting the uncertainly aborted turn's terminal.",
-			);
-		if (record.authFailure) throw new AcpSdkAdapterError("authentication_failed", record.authFailure);
+		const rejectIfSessionOwned = (): void => {
+			if (record.pendingFirstPromptRetry && record.pendingFirstPromptRetry !== retryReservation)
+				throw new AcpSdkAdapterError("conflict", "ACP session is retrying its first prompt.");
+			if (record.activePrompt) throw new AcpSdkAdapterError("conflict", "ACP session already has an active prompt.");
+			if (record.uncertainAbortOwner)
+				throw new AcpSdkAdapterError(
+					"conflict",
+					"ACP session is still awaiting the uncertainly aborted turn's terminal.",
+				);
+		};
+		rejectIfSessionOwned();
+		if (record.authFailure) {
+			// The recheck awaits the host, so this prompt owns admission for its whole duration: a
+			// concurrent prompt, `/progress` or teardown meets the ordinary reservation instead of a
+			// window. A reservation the caller already holds covers it.
+			let recheckReservation = admissionReservation;
+			if (!recheckReservation) {
+				const { promise: woken, resolve: wake } = Promise.withResolvers<void>();
+				recheckReservation = { wake, woken };
+				record.pendingPromptAdmission = recheckReservation;
+			}
+			try {
+				await this.#revalidateAuthFailure(record);
+				// A close during the recheck removed this record while its adapter can stay live.
+				if (this.#sessions.get(params.sessionId) !== record)
+					throw new AcpSdkAdapterError("not_found", `Unknown session, not found: ${params.sessionId}`);
+				const settlement = recheckReservation.settlement;
+				if (settlement?.kind === "rejected") throw settlement.error;
+				if (settlement?.kind === "cancelled" || recheckReservation.cancelled) return { stopReason: "cancelled" };
+				if (record.authFailure) throw new AcpSdkAdapterError("authentication_failed", record.authFailure);
+			} finally {
+				if (recheckReservation !== admissionReservation && record.pendingPromptAdmission === recheckReservation)
+					record.pendingPromptAdmission = undefined;
+			}
+		}
 		if (this.#retiredPromptAcknowledgements.has(params.sessionId))
 			throw new AcpSdkAdapterError(
 				"conflict",
@@ -6321,6 +6349,53 @@ export class AcpAgent implements Agent {
 		// Budget exhausted: proceed without model. The model option may be missing from the response.
 	}
 
+	/**
+	 * The host reports `available: false` only when the active preset has no usable provider
+	 * credentials; a field the host could not determine is omitted and never rejects.
+	 */
+	#presetAuthFailure(
+		config: unknown,
+		modelCatalog: unknown,
+		modelPreset: string | undefined,
+	): { preset: string; message: string } | undefined {
+		if (modelPreset === undefined) return undefined;
+		const activePreset = configValues(config).get(MODEL_PRESET_CONFIG_KEY);
+		const activeProfile = pageItems(modelCatalog)
+			.map(item => object(item))
+			.find(item => item?.id === activePreset);
+		if (!activePreset || activeProfile?.available !== false) return undefined;
+		return {
+			preset: activePreset,
+			message:
+				`Model preset "${activePreset}" has no usable provider credentials. ` +
+				"Authenticate the required provider in Gajae Code or select an available preset before prompting.",
+		};
+	}
+
+	/**
+	 * Asks the host again before a prompt is refused for credentials: the failure recorded at
+	 * load time can be stale once credentials appear, and the host runs the turn regardless.
+	 * An unanswered query keeps the recorded failure.
+	 */
+	async #revalidateAuthFailure(record: SessionRecord): Promise<void> {
+		const revision = record.authRevision ?? 0;
+		try {
+			const config = await record.adapter.query("config.list/get");
+			const modelPreset = this.#startupOptions?.modelPreset ?? activeModelPresetFromConfig(config);
+			if (modelPreset === undefined) {
+				if ((record.authRevision ?? 0) === revision) record.authFailure = undefined;
+				return;
+			}
+			const profiles = await record.adapter.query("models.profiles.list");
+			// A session-state refresh during the queries (a profile switch) already wrote the
+			// answer for the profile that is active now; this answer describes an older one.
+			if ((record.authRevision ?? 0) !== revision) return;
+			record.authFailure = this.#presetAuthFailure(config, profiles, modelPreset)?.message;
+		} catch {
+			// Keep the failure recorded at load time.
+		}
+	}
+
 	async #sessionState(
 		id: string,
 		rejectUnavailableStartupPreset = false,
@@ -6344,18 +6419,12 @@ export class AcpAgent implements Agent {
 		const modelCatalog = sessionCatalog.modelCatalog;
 		const activeProviders = sessionCatalog.activeProviders;
 		record.authFailure = undefined;
-		if (modelPreset !== undefined) {
-			const activePreset = configValues(config).get(MODEL_PRESET_CONFIG_KEY);
-			const activeProfile = pageItems(modelCatalog)
-				.map(item => object(item))
-				.find(item => item?.id === activePreset);
-			if (activePreset && activeProfile?.available === false) {
-				record.authFailure =
-					`Model preset "${activePreset}" has no usable provider credentials. ` +
-					"Authenticate the required provider in Gajae Code or select an available preset before prompting.";
-				if (rejectUnavailableStartupPreset && activePreset === modelPreset)
-					throw new AcpSdkAdapterError("authentication_failed", record.authFailure);
-			}
+		record.authRevision = (record.authRevision ?? 0) + 1;
+		const failure = this.#presetAuthFailure(config, modelCatalog, modelPreset);
+		if (failure) {
+			record.authFailure = failure.message;
+			if (rejectUnavailableStartupPreset && failure.preset === modelPreset)
+				throw new AcpSdkAdapterError("authentication_failed", failure.message);
 		}
 		return acpSessionStateFromConfig(config, modelCatalog, modelPreset, activeProviders);
 	}
