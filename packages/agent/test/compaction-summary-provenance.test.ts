@@ -434,10 +434,7 @@ describe("a stored pre-#8204 summary reaches no request with its thinking part",
 		expect(prompt).not.toContain(LEGACY_THINKING);
 		expect(prompt).not.toContain("so the second run reads old output");
 		// The prompt's own template also has a "## Next Steps" heading; look at the previous-summary block only.
-		const previousSummary = prompt.slice(
-			prompt.indexOf("<previous-summary>"),
-			prompt.indexOf("</previous-summary>"),
-		);
+		const previousSummary = prompt.slice(prompt.indexOf("<previous-summary>"), prompt.indexOf("</previous-summary>"));
 		expect(previousSummary).toContain("Fix the flaky build.");
 		for (const suffix of LEGACY_SUFFIX_LINES) expect(previousSummary).not.toContain(suffix);
 		expect(prompt).not.toContain("[Assistant thinking]");
