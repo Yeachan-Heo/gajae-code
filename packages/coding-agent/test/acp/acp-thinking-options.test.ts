@@ -38,17 +38,25 @@ type ThinkingFixture = {
 	agent: AcpAgent;
 	sessionId: string;
 	controlOperations: string[];
+	controlRequests: Array<{ operation: string; input: unknown }>;
 	dispose(): void;
 };
 
-async function createThinkingFixture(validLevels: string[], applyThinking: boolean): Promise<ThinkingFixture> {
+async function createThinkingFixture(
+	validLevels: string[],
+	applyThinking: boolean,
+	options?: { model?: string; modelPreset?: string },
+): Promise<ThinkingFixture> {
 	const tempDir = TempDir.createSync("@acp-thinking-options-");
 	const agentDir = path.join(tempDir.path(), "agent");
 	const cwd = path.join(tempDir.path(), "workspace");
 	const token = "acp-thinking-options-token";
 	const sessionId = "thinking-options-session";
 	const controlOperations: string[] = [];
+	const controlRequests: Array<{ operation: string; input: unknown }> = [];
 	let currentThinking = "off";
+	const currentModel = options?.model ?? "test/reasoning-model";
+	const currentPreset = options?.modelPreset;
 	let server!: ReturnType<typeof Bun.serve>;
 
 	server = Bun.serve({
@@ -110,12 +118,24 @@ async function createThinkingFixture(validLevels: string[], applyThinking: boole
 					const query = String(frame.query);
 					const items =
 						query === "config.list/get"
-							? [{ mode: "default", model: "test/reasoning-model", thinking: currentThinking }]
+							? [
+									{
+										mode: "default",
+										model: currentModel,
+										thinking: currentThinking,
+										...(currentPreset === undefined ? {} : { modelPreset: currentPreset }),
+									},
+								]
 							: query === "models.list/current"
 								? [{ provider: "test", id: "reasoning-model", name: "Reasoning", thinking: { validLevels } }]
 								: query === "providers.list/active"
 									? [{ provider: "test", connectionKind: "credential" }]
-									: [];
+									: query === "models.profiles.list"
+										? [
+												{ id: "codex-medium", displayName: "Codex Medium", available: true },
+												{ id: "claude-opus", displayName: "Claude Opus", available: true },
+											]
+										: [];
 					const result =
 						query === "runtime.capabilities"
 							? { promptTerminalOutcomeVersion: 1, primaryControlSurface: "sdk" }
@@ -126,7 +146,10 @@ async function createThinkingFixture(validLevels: string[], applyThinking: boole
 					return;
 				}
 				if (frame.type !== "control_request") return;
-				if (typeof frame.operation === "string") controlOperations.push(frame.operation);
+				if (typeof frame.operation === "string") {
+					controlOperations.push(frame.operation);
+					controlRequests.push({ operation: frame.operation, input: frame.input });
+				}
 				if (frame.operation === "thinking.set" && applyThinking) {
 					currentThinking = String((frame.input as { level?: unknown })?.level ?? "off");
 				}
@@ -166,6 +189,7 @@ async function createThinkingFixture(validLevels: string[], applyThinking: boole
 		agent,
 		sessionId: created.sessionId,
 		controlOperations,
+		controlRequests,
 		dispose: () => {
 			abort.abort();
 			server.stop(true);
@@ -239,6 +263,37 @@ test("resolves a supported thinking level when the host applies it", async () =>
 		expect(result.configOptions).toEqual(
 			expect.arrayContaining([expect.objectContaining({ id: "thinking", currentValue: "high" })]),
 		);
+	} finally {
+		fixture.dispose();
+	}
+});
+
+test("routes provider/id values to model.set and bare preset ids to model.profile.set when a preset is active", async () => {
+	const fixture = await createThinkingFixture(["off"], true, {
+		model: "gajae-code/codex-medium",
+		modelPreset: "codex-medium",
+	});
+	try {
+		fixture.controlRequests.length = 0;
+		await fixture.agent.setSessionConfigOption({
+			sessionId: fixture.sessionId,
+			configId: "model",
+			value: "__custom__",
+		});
+		await fixture.agent.setSessionConfigOption({
+			sessionId: fixture.sessionId,
+			configId: "model",
+			value: "test/other-model",
+		});
+		await fixture.agent.setSessionConfigOption({
+			sessionId: fixture.sessionId,
+			configId: "model",
+			value: "claude-opus",
+		});
+		expect(fixture.controlRequests).toEqual([
+			{ operation: "model.set", input: { id: "test/other-model" } },
+			{ operation: "model.profile.set", input: { id: "claude-opus" } },
+		]);
 	} finally {
 		fixture.dispose();
 	}

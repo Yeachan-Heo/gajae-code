@@ -2375,7 +2375,7 @@ export class AcpAgent implements Agent {
 				{
 					const config = await this.#adapter(params.sessionId).query("config.list/get");
 					const activePreset = this.#startupOptions?.modelPreset ?? activeModelPresetFromConfig(config);
-					if (activePreset === undefined) {
+					if (activePreset === undefined || params.value.includes("/")) {
 						await this.#adapter(params.sessionId).setModel(params.value);
 					} else if (params.value !== ACP_CUSTOM_MODEL_PRESET) {
 						await this.#adapter(params.sessionId).control("model.profile.set", { id: params.value });
