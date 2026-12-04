@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { RequestError } from "@agentclientprotocol/sdk";
 import { TempDir } from "@gajae-code/utils";
 import * as z from "zod/v4";
 import { getCustomApi, registerCustomApi } from "../src/api-registry";
@@ -20,6 +21,7 @@ import {
 	agyAcpBridgeIdentity,
 	agyAcpDefaultContextWindow,
 	agyAcpDisplayToolName,
+	agyAcpErrorMessage,
 	agyAcpExtractDiscoveredModels,
 	agyAcpMapThinkingToOption,
 	agyAcpMessageBlocks,
@@ -31,6 +33,7 @@ import {
 	agyAcpSelectPermissionOption,
 	agyAcpStopReason,
 	agyAcpToolArguments,
+	classifyAgyAcpError,
 	fetchAntigravityAcpModels,
 	streamAntigravityAcp,
 } from "../src/providers/antigravity-acp";
@@ -38,6 +41,7 @@ import { getProviderRuntimeDescriptor } from "../src/providers/register-builtins
 import { stream, streamSimple } from "../src/stream";
 import type { Context, Model, ProviderSessionState, Tool } from "../src/types";
 import { isProviderResolvedToolCall } from "../src/utils/block-symbols";
+import { classifyFallbackTrigger } from "../src/utils/fallback-transport";
 
 const FIXTURE_AGENT = path.resolve(import.meta.dir, "fixtures/agy-acp-agent.ts");
 
@@ -311,6 +315,55 @@ describe("antigravity-acp pure helpers & registration", () => {
 			if (prevMode === undefined) delete process.env.GJC_AGY_MODE;
 			else process.env.GJC_AGY_MODE = prevMode;
 		}
+	});
+});
+
+describe("antigravity-acp error classification", () => {
+	const quota =
+		"Third-party quota reached. Please switch to Gemini models or upgrade your subscription to increase your limits. Resets in 2h5m54s.";
+
+	test("preserves RequestError.data detail and classifies third-party quota with reset delay", () => {
+		const error = new RequestError(-32603, "Internal error", { details: quota });
+		const message = agyAcpErrorMessage(error);
+		expect(message).toContain("Third-party quota reached");
+		expect(message).toContain("Resets in 2h5m54s");
+		const classified = classifyAgyAcpError(error, message);
+		expect(classified.errorStatus).toBe(429);
+		expect(classified.transportFailure).toMatchObject({
+			kind: "transport",
+			status: 429,
+			providerCode: "quota_exhausted",
+			headers: { "retry-after-ms": "7554000" },
+		});
+		expect(classifyFallbackTrigger(classified.transportFailure)).toMatchObject({
+			class: "quota",
+			retryAfterMs: 7_554_000,
+		});
+	});
+
+	test("classifies auth-required as a credential auth failure", () => {
+		const error = RequestError.authRequired();
+		const classified = classifyAgyAcpError(error, agyAcpErrorMessage(error));
+		expect(classified.errorStatus).toBe(401);
+		expect(classifyFallbackTrigger(classified.transportFailure)).toMatchObject({
+			class: "auth",
+			authDisposition: "credential",
+		});
+	});
+
+	test("classifies generic rate limits and upstream 5xx", () => {
+		const rate = classifyAgyAcpError(new Error("429 Too many requests"), "429 Too many requests");
+		expect(rate.transportFailure?.providerCode).toBe("rate_limit_exceeded");
+		expect(classifyFallbackTrigger(rate.transportFailure)).toMatchObject({ class: "rate_limit" });
+		const server = classifyAgyAcpError(new Error("upstream failed: HTTP 503"), "upstream failed: HTTP 503");
+		expect(server.errorStatus).toBe(503);
+		expect(classifyFallbackTrigger(server.transportFailure)).toMatchObject({ class: "server" });
+	});
+
+	test("does not synthesize transport facts for local failures", () => {
+		const classified = classifyAgyAcpError(new Error("spawn agy ENOENT"), "spawn agy ENOENT");
+		expect(classified.errorStatus).toBeUndefined();
+		expect(classified.transportFailure).toBeUndefined();
 	});
 });
 

@@ -58,7 +58,7 @@ import {
 	type StopReason,
 	type ToolCallUpdate,
 } from "@agentclientprotocol/sdk";
-import { $credentialEnv, VERSION } from "@gajae-code/utils";
+import { $credentialEnv, extractRetryHint, VERSION } from "@gajae-code/utils";
 import { projectSafeSpawnEnv } from "@gajae-code/utils/shell-config";
 import { Effort } from "../model-thinking";
 import type {
@@ -78,6 +78,7 @@ import type {
 } from "../types";
 import { kProviderResolvedToolCall, type ProviderResolvedCarrier } from "../utils/block-symbols";
 import { AssistantMessageEventStream } from "../utils/event-stream";
+import type { TransportFailureFacts } from "../utils/fallback-transport";
 import { getStreamFirstEventTimeoutMs, getStreamIdleTimeoutMs } from "../utils/idle-iterator";
 import { normalizeSchemaForMCP, toolWireSchema } from "../utils/schema";
 
@@ -1148,9 +1149,109 @@ function resolveSessionId(value: string | undefined): string | undefined {
 	return trimmed.length > 0 ? trimmed : undefined;
 }
 
+/** Pull a human-readable detail string out of an ACP `RequestError.data` payload (bounded depth). */
+function extractRequestErrorDetail(data: unknown, depth = 0): string | undefined {
+	if (typeof data === "string") {
+		const trimmed = data.trim();
+		return trimmed.length > 0 ? trimmed : undefined;
+	}
+	if (depth >= 3 || data === null || typeof data !== "object" || Array.isArray(data)) return undefined;
+	const record = data as Record<string, unknown>;
+	for (const key of ["details", "detail", "message", "error", "reason"]) {
+		const found = extractRequestErrorDetail(record[key], depth + 1);
+		if (found) return found;
+	}
+	return undefined;
+}
+
 function errorMessage(error: unknown): string {
+	if (error instanceof RequestError) {
+		const detail = extractRequestErrorDetail(error.data);
+		if (detail && !error.message.includes(detail)) {
+			return error.message.length > 0 ? `${error.message}: ${detail}` : detail;
+		}
+	}
 	if (error instanceof Error && error.message.length > 0) return error.message;
 	return String(error);
+}
+
+/** Test seam: format an error including ACP `RequestError.data` detail. */
+export const agyAcpErrorMessage = errorMessage;
+
+const AGY_QUOTA_PATTERN =
+	/\bthird-party\s+quota\s+reached\b|\bquota[\s_-]*(?:reached|exceeded|exhausted)\b|\binsufficient_quota\b|\busage_limit_reached\b|resource_exhausted[^\n]*(?:quota|limit)|resource has been exhausted[^\n]*(?:quota|limit)/i;
+const AGY_RATE_LIMIT_PATTERN =
+	/\b(?:http(?:\s+status)?\s*429|code\s*429|status(?:[\s_-]+code)?[\s:=]+429|too many requests|rate[\s_-]*limit)\b/i;
+const AGY_UPSTREAM_5XX_PATTERN = /\b(?:http(?:\s+status)?|status(?:[\s_-]+code)?|code)[\s:=]+(5\d\d)\b/i;
+const AGY_RESET_DELAY_PATTERN =
+	/\bresets?\s+(?:after|in)\s+((?:\d+(?:\.\d+)?h)?(?:\d+(?:\.\d+)?m(?!s))?(?:\d+(?:\.\d+)?(?:ms|s))?)(?![a-z0-9])/i;
+
+function extractAgyResetDelayMs(message: string): number | undefined {
+	const hinted = extractRetryHint(undefined, message);
+	if (hinted !== undefined) return hinted;
+	const match = AGY_RESET_DELAY_PATTERN.exec(message);
+	if (!match?.[1]) return undefined;
+	let totalMs = 0;
+	for (const part of match[1].matchAll(/(\d+(?:\.\d+)?)(ms|h|m|s)/g)) {
+		const value = Number.parseFloat(part[1]!);
+		const unit = part[2]!;
+		totalMs += unit === "h" ? value * 3_600_000 : unit === "m" ? value * 60_000 : unit === "s" ? value * 1000 : value;
+	}
+	return totalMs > 0 ? Math.floor(totalMs) : undefined;
+}
+
+/**
+ * Derive typed HTTP-ish status and transport facts from an ACP failure so managed
+ * fallback/retry policy can classify quota, rate-limit, and auth failures. Local
+ * failures (spawn errors, validation, aborts) deliberately yield no transport facts.
+ */
+export function classifyAgyAcpError(
+	error: unknown,
+	formattedMessage: string,
+): { errorStatus?: number; transportFailure?: TransportFailureFacts } {
+	if (isAuthRequired(error)) {
+		return {
+			errorStatus: 401,
+			transportFailure: { kind: "transport", status: 401, providerCode: "authentication_error" },
+		};
+	}
+	const retryAfterMs = extractAgyResetDelayMs(formattedMessage);
+	const headers = retryAfterMs !== undefined ? { "retry-after-ms": String(retryAfterMs) } : undefined;
+	if (AGY_QUOTA_PATTERN.test(formattedMessage)) {
+		return {
+			errorStatus: 429,
+			transportFailure: {
+				kind: "transport",
+				status: 429,
+				providerCode: "quota_exhausted",
+				...(headers ? { headers } : {}),
+			},
+		};
+	}
+	if (AGY_RATE_LIMIT_PATTERN.test(formattedMessage)) {
+		return {
+			errorStatus: 429,
+			transportFailure: {
+				kind: "transport",
+				status: 429,
+				providerCode: "rate_limit_exceeded",
+				...(headers ? { headers } : {}),
+			},
+		};
+	}
+	const upstream = AGY_UPSTREAM_5XX_PATTERN.exec(formattedMessage);
+	if (upstream?.[1]) {
+		const status = Number(upstream[1]);
+		return { errorStatus: status, transportFailure: { kind: "transport", status, ...(headers ? { headers } : {}) } };
+	}
+	return {};
+}
+
+function applyTurnError(output: AssistantMessage, error: unknown, formattedMessage: string): void {
+	output.errorMessage = formattedMessage;
+	const classified = classifyAgyAcpError(error, formattedMessage);
+	if (classified.errorStatus !== undefined) output.errorStatus = classified.errorStatus;
+	if (classified.transportFailure) output.transportFailure = classified.transportFailure;
 }
 
 function isAuthRequired(error: unknown): boolean {
@@ -1461,7 +1562,7 @@ class AntigravityAcpBridge implements ProviderSessionState {
 		const turn = this.#turn;
 		if (turn && !turn.settled) {
 			turn.output.stopReason = "error";
-			turn.output.errorMessage = this.#exitError.message;
+			applyTurnError(turn.output, this.#exitError, this.#exitError.message);
 			settleTurn(turn, "error");
 		}
 	}
@@ -1881,7 +1982,7 @@ class AntigravityAcpBridge implements ProviderSessionState {
 			const mapped = (await this.#settledExitFailure()) ?? error;
 			if (!turn.settled) {
 				output.stopReason = options?.signal?.aborted ? "aborted" : "error";
-				output.errorMessage = spawnFailureMessage(mapped);
+				applyTurnError(output, mapped, spawnFailureMessage(mapped));
 				settleTurn(turn, output.stopReason === "aborted" ? "aborted" : "error");
 			}
 		} finally {
@@ -2113,7 +2214,7 @@ class AntigravityAcpBridge implements ProviderSessionState {
 			const mapped = (await this.#settledExitFailure()) ?? error;
 			if (!turn.settled) {
 				output.stopReason = options?.signal?.aborted ? "aborted" : "error";
-				output.errorMessage = spawnFailureMessage(mapped);
+				applyTurnError(output, mapped, spawnFailureMessage(mapped));
 				settleTurn(turn, output.stopReason === "aborted" ? "aborted" : "error");
 			}
 			this.#inFlightPrompt = null;
@@ -2379,7 +2480,7 @@ export const streamAntigravityAcp: (
 	} catch (error) {
 		const turn = createTurn(model);
 		turn.output.stopReason = "error";
-		turn.output.errorMessage = spawnFailureMessage(error);
+		applyTurnError(turn.output, error, spawnFailureMessage(error));
 		settleTurn(turn, "error");
 		return turn.stream;
 	}
