@@ -1,0 +1,4 @@
+### Added
+- Add embedding helpers for applications that share transcripts with the terminal: `readEmbeddedTranscriptTail` reports a session's committed and held transcript tails (a repeat check on an unchanged file costs one `stat`), `isEmbeddedAppendRefused` reports the store's lasting refusal of a stale writer, `readEmbeddedTranscriptHistory` reads a transcript's conversation for display without opening a session or taking a writer, and `isEmbeddedAncestor` decides whether a saved position was the end of the transcript before something was appended.
+- `createEmbeddedAgentSession` now admits a transcript recorded under another spelling of the same project directory (macOS `/var` or `/tmp` for `/private/...`, a symlinked folder) instead of refusing it as a different project.
+- Export `sessionOwnerHolderPhrase`, which names a held session's holder the way the terminal's warning does (for example `another terminal (pid 4242)`).

@@ -32,16 +32,38 @@ export type {
 	SessionAgentModelRole,
 	TrackedSendUserMessageOptions,
 } from "../session/agent-session";
+// Continue here (design §12, §13 L1): take over a session a broker-launched host holds, between turns.
+export {
+	type ResolvedSessionOwnership,
+	resolveSessionOwnership,
+	type SessionOwnershipDecision,
+} from "../session/internal/session-claim-set";
+export { operatorErrorMessage } from "../session/operator-error-message";
+export { findSessionOwnershipError, isTranscriptBusy } from "../session/passing-refusal";
+export {
+	checkSessionHandover,
+	handOverSession,
+	SESSION_HANDOVER_BUSY_MESSAGE,
+	type SessionHandoverCheck,
+	type SessionHandoverOutcome,
+	type SessionHandoverTarget,
+	type SessionHandoverWaitOptions,
+} from "../session/session-handover";
 export { getSessionMessageEntryId } from "../session/session-manager";
 // Session ownership (design §2.6, §3.3): who holds a session for writing, and the refusal enforce raises.
 export {
 	probeSessionOwners,
 	SessionHeldError,
 	type SessionOwnerBaseSurface,
+	type SessionOwnerClaim,
 	type SessionOwnerHolder,
 	type SessionOwnerProbe,
 	type SessionOwnerSurface,
+	SessionOwnershipError,
 	type SessionOwnerUnknownReason,
+	sessionOwnerHolderPhrase,
+	/** Where an embedding shows the once-per-process notice that claims could not lock (design §2.7). */
+	setSessionOwnershipNoticeSink,
 } from "../session/session-ownership";
 export { ACP_BUILTIN_SLASH_COMMANDS, executeAcpBuiltinSlashCommand } from "../slash-commands/acp-builtins";
 export type { SlashCommandResult, SlashCommandRuntime } from "../slash-commands/types";
@@ -54,6 +76,7 @@ export * as bus from "./bus";
 export * from "./composer-observation";
 export * from "./diagnostics/observe-broker";
 export * from "./diff-observation";
+export * from "./embedding";
 export * from "./extension-interaction";
 export * as host from "./host";
 export type {
