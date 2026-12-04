@@ -383,10 +383,16 @@ describe("ACP prompt gate agrees with the host that runs the turn", () => {
 			const original = fixture.registry.getApiKeyForProvider.bind(fixture.registry);
 			let calls = 0;
 			fixture.registry.getApiKeyForProvider = (async (...args: Parameters<typeof original>) => {
-				calls++;
-				if ((failingCall === "first") === (calls === 1)) throw new Error("credential store busy");
+				if (args[0] === "work-provider") {
+					calls++;
+					if ((failingCall === "first") === (calls === 1)) throw new Error("credential store busy");
+				}
 				return await original(...args);
 			}) as typeof original;
+			// The prompt gate asks the host again before refusing, so judge the first answer directly.
+			const profiles = (await fixture.surface.query.getModelProfiles!()) as Array<{ id: string }>;
+			expect(profiles.find(profile => profile.id === PRESET)).not.toHaveProperty("available");
+			calls = 0;
 			const outcome = await fixture.loadAndPrompt();
 			expect(outcome).toMatchObject({ kind: "settled", value: { stopReason: "end_turn" } });
 			expect(fixture.promptInputs).toHaveLength(1);
