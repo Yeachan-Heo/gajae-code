@@ -817,7 +817,12 @@ the attached session. Rows are sorted by exact ID and contain only:
 { "id": "codex-medium", "displayName": "codex-medium", "source": "builtin" }
 ```
 
-`source` is `builtin` or `configured`. Profiles from `<agentDir>/models.yml`
+`source` is `builtin` or `configured`. The attached host also adds a boolean `available`:
+`false` means activating the profile would be refused for credentials or an unknown
+model (a non-default role only has to exist in the catalog; bare role selectors need
+credentials), `true` means it would be accepted. When the host could not read a
+credential state, `available` is omitted: absence is unknown and must not be treated
+as missing credentials. Profiles from `<agentDir>/models.yml`
 override built-ins with the same exact ID, including their display label. Profile
 IDs are not trimmed, case-folded, sanitized, or restricted to safe-token names;
 discover the exact ID and send it unchanged. The retired `codex-standard` alias is
