@@ -192,7 +192,8 @@ function displayUrl(raw: string | undefined): string | undefined {
 	if (!raw) return undefined;
 	try {
 		const url = new URL(raw);
-		if (!url.username && !url.password && !url.search && !url.hash && !raw.includes("@")) return raw;
+		// Empty query and fragment delimiters are not reflected in search/hash either.
+		if (!url.username && !url.password && !url.search && !url.hash && !/[?#@]/.test(raw)) return raw;
 		return `${url.origin}${url.pathname === "/" ? "" : url.pathname}`;
 	} catch {
 		return undefined;
