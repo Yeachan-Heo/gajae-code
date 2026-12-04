@@ -424,6 +424,28 @@ describe("native compaction request equals the ordinary turn of the same session
 		});
 	}
 
+	const localSummary = () => sse([start, ...text(0, "## Goal\nLocal summary."), ...stop("end_turn")]);
+
+	/**
+	 * Compacts the session and expects the local summary: no native request leaves, and the only reason
+	 * recorded is the request-scoped context standing before signed thinking.
+	 */
+	async function expectLocalBecauseOfScopedContext(session: AgentSession, named: string): Promise<void> {
+		const warn = vi.spyOn(logger, "warn");
+		// A split turn summarizes history and turn prefix in two local requests.
+		queue.push(localSummary, localSummary);
+		const result = await session.compact();
+		expect(calls.filter(call => call.kind === "compaction")).toHaveLength(0);
+		expect(result.summary).toContain("Local summary.");
+		const reasons = warn.mock.calls
+			.filter(call => call[0] === "Remote compaction failed, falling back to local summarization")
+			.map(call => String((call[1] as { error?: unknown } | undefined)?.error));
+		expect(reasons).toEqual([
+			`The summarized history holds request-scoped context (${named}) before signed thinking; ` +
+				"the thinking is bound to that context, which a native compaction request never carries",
+		]);
+	}
+
 	it("counts redacted thinking as signed content too", async () => {
 		// The first turn (summarized) carries a redacted thinking block before its tool call.
 		const redactedToolTurn = () =>
@@ -460,8 +482,9 @@ describe("native compaction request equals the ordinary turn of the same session
 		expect(result.summary).toContain("Local summary.");
 	});
 
-	it("goes native when the signed thinking behind request-scoped context never reaches the wire", async () => {
-		// A signed block whose text was emptied is dropped from every replay, so it binds nothing.
+	it("runs the local summary when signed thinking with emptied text stands behind request-scoped context", async () => {
+		// No request replays a signed block whose text was emptied, and the request still does not strip it:
+		// the signature binds context the native request never carries, so the summary stays local.
 		const emptiedToolTurn = () =>
 			sse([
 				start,
@@ -490,13 +513,7 @@ describe("native compaction request equals the ordinary turn of the same session
 		setSystemTime(new Date(Date.now() + 10 * 60_000));
 		await session.prompt("Thanks");
 		await session.waitForIdle();
-		queue.push(compactionReply);
-		const result = await session.compact();
-
-		const compaction = calls.filter(call => call.kind === "compaction");
-		expect(compaction).toHaveLength(1);
-		expect(JSON.stringify(compaction[0])).not.toContain("sig-emptied");
-		expect(result.summary).toContain("native summary");
+		await expectLocalBecauseOfScopedContext(session, "volatile-project-context");
 	});
 
 	/**
@@ -537,7 +554,7 @@ describe("native compaction request equals the ordinary turn of the same session
 				: [],
 		);
 
-	it("goes native without the request-scoped messages when thinking is off and the model's turns keep only emptied signed blocks", async () => {
+	it("runs the local summary when thinking is off and the model's turns keep only emptied signed blocks", async () => {
 		const session = await openSession([], 1, "off");
 		queue.push(
 			emptiedSignedToolTurn("sig-off-1"),
@@ -549,30 +566,15 @@ describe("native compaction request equals the ordinary turn of the same session
 		setSystemTime(new Date(Date.now() + 10 * 60_000));
 		await session.prompt("Thanks");
 		await session.waitForIdle();
-		const turns = calls.filter(call => call.kind === "turn");
 		// The live conversation holds the signed blocks and the project context copies.
 		expect(JSON.stringify(session.agent.state.messages)).toContain("sig-off-2");
 		expect(session.agent.state.messages.some(message => message.role === "custom")).toBe(true);
-		queue.push(compactionReply);
-		const result = await session.compact();
-
-		const ordinary = turns[turns.length - 1].body;
-		const compactions = calls.filter(call => call.kind === "compaction");
-		expect(compactions).toHaveLength(1);
-		const compaction = compactions[0].body;
-		// The ordinary request dropped every native thinking block, and so does the compaction request.
-		expect(nativeThinkingBlocks(ordinary.messages)).toHaveLength(0);
-		expect(nativeThinkingBlocks(compaction.messages)).toHaveLength(0);
-		expect(JSON.stringify(compaction)).not.toContain("sig-off");
-		expect(compaction.messages.filter(isRequestScoped)).toHaveLength(0);
-		const sent = withoutCacheControl(compaction.messages);
-		expect(sent.length).toBeGreaterThanOrEqual(4);
-		expect(sent).toEqual(withoutCacheControl(withoutRequestScoped(ordinary.messages)).slice(0, sent.length));
-		expect(result.summary).toContain("native summary");
+		await expectLocalBecauseOfScopedContext(session, "volatile-project-context");
 	});
 
-	it("drops the visible thinking of earlier turns too when the latest assistant turn holds a block no request replays", async () => {
-		// The ordinary request drops all native thinking in this state, so the turns bound no signature.
+	it("keeps the visible thinking of earlier turns out of a stripped native request when the latest block is unreplayable", async () => {
+		// The ordinary request drops all native thinking in this state, but the compaction request strips
+		// nothing: the earlier signed block stands behind the project context, so the summary stays local.
 		const session = await openSession([], 1, Effort.Medium);
 		queue.push(
 			() => toolTurn(true),
@@ -585,18 +587,23 @@ describe("native compaction request equals the ordinary turn of the same session
 		await session.prompt("Thanks");
 		await session.waitForIdle();
 		const turns = calls.filter(call => call.kind === "turn");
-		queue.push(compactionReply);
-		const result = await session.compact();
-
 		// The second turn's request still carried the visible block of the first turn; the third dropped it.
 		expect(nativeThinkingBlocks(turns[1].body.messages).some(block => block.signature === "sig-1")).toBe(true);
 		expect(nativeThinkingBlocks(turns[2].body.messages)).toHaveLength(0);
-		const compactions = calls.filter(call => call.kind === "compaction");
-		expect(compactions).toHaveLength(1);
-		expect(nativeThinkingBlocks(compactions[0].body.messages)).toHaveLength(0);
-		expect(JSON.stringify(compactions[0].body)).not.toContain("sig-1");
-		expect(compactions[0].body.messages.filter(isRequestScoped)).toHaveLength(0);
-		expect(result.summary).toContain("native summary");
+		await expectLocalBecauseOfScopedContext(session, "volatile-project-context");
+	});
+
+	it("sends every signed thinking block of the summarized part unchanged when it goes native", async () => {
+		const session = await openSession();
+		const { ordinary, compaction } = await runTurnsThenCompaction(session, { signed: true, reopened: true });
+
+		const sent = withoutCacheControl(compaction.messages);
+		const expected = nativeThinkingBlocks(withoutCacheControl(ordinary.messages).slice(0, sent.length));
+		expect(expected.length).toBeGreaterThanOrEqual(1);
+		expect(nativeThinkingBlocks(sent)).toEqual(expected);
+		expect(
+			nativeThinkingBlocks(sent).every(block => typeof block.signature === "string" && block.signature !== ""),
+		).toBe(true);
 	});
 
 	it("gives each tool the intent field the live ordinary turn of the golden gave it", async () => {
