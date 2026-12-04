@@ -1779,6 +1779,14 @@ export function acpProviderRegistrations(
 	];
 }
 
+const ACP_PERMISSION_OPTION_KINDS: ReadonlySet<string> = new Set([
+	"allow_once",
+	"allow_always",
+	"reject_once",
+	"reject_always",
+]);
+const MAX_ACP_PERMISSION_COMMENT_CHARS = 4096;
+
 export function createAcpReverseConnection(connection: AgentSideConnection, sessionId: string): AcpReverseConnection {
 	const methods: Record<string, string> = {
 		request: "session/request_permission",
@@ -1816,8 +1824,27 @@ export function createAcpReverseConnection(connection: AgentSideConnection, sess
 			if (name === "session/request_permission" && response) {
 				const decision = object(response.outcome) ?? response;
 				if (decision.outcome === "cancelled") return { outcome: "cancelled" };
-				if (decision.outcome === "selected" && typeof decision.optionId === "string")
-					return { outcome: "selected", optionId: decision.optionId };
+				if (decision.outcome === "selected" && typeof decision.optionId === "string") {
+					const decisionMeta = object(decision._meta);
+					const responseMeta = object(response._meta);
+					const rawComment =
+						typeof decision.comment === "string"
+							? decision.comment
+							: typeof decisionMeta?.comment === "string"
+								? decisionMeta.comment
+								: typeof responseMeta?.comment === "string"
+									? responseMeta.comment
+									: undefined;
+					const comment = rawComment?.slice(0, MAX_ACP_PERMISSION_COMMENT_CHARS);
+					return {
+						outcome: "selected",
+						optionId: decision.optionId,
+						...(typeof decision.kind === "string" && ACP_PERMISSION_OPTION_KINDS.has(decision.kind)
+							? { kind: decision.kind }
+							: {}),
+						...(comment === undefined ? {} : { comment }),
+					};
+				}
 			}
 			return result;
 		},
