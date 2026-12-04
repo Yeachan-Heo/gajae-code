@@ -198,6 +198,14 @@ export type LoadResult<T> =
 	| { value: T; error?: undefined; status: "ok" }
 	| { value?: null; error?: unknown; status: "not-found" };
 
+/**
+ * Resolve a relative config path against the current working directory, the base
+ * an unlocked read or write of that path would use. Absolute paths are returned unchanged.
+ */
+export function absoluteConfigPath(configPath: string): string {
+	return path.isAbsolute(configPath) ? configPath : path.resolve(configPath);
+}
+
 export class ConfigFile<T> implements IConfigFile<T> {
 	readonly #basePath: string;
 	#cache?: LoadResult<T>;

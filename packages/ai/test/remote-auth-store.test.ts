@@ -4,8 +4,10 @@ import * as os from "node:os";
 import * as path from "node:path";
 import {
 	AuthBrokerClient,
+	AuthBrokerError,
 	type AuthBrokerServerHandle,
 	AuthStorage,
+	CredentialImportUnsupportedError,
 	REMOTE_REFRESH_SENTINEL,
 	RemoteAuthCredentialStore,
 	type SnapshotResponse,
@@ -535,6 +537,65 @@ describe("RemoteAuthCredentialStore + AuthStorage integration", () => {
 		expect(inserted.entries).toHaveLength(1);
 		expect(serverStore!.listAuthCredentials("kagi")).toHaveLength(1);
 		expect(clientStorage.get("kagi")).toEqual({ type: "api_key", key: "new-key" });
+		clientStorage.close();
+	});
+
+	test("importCredentialIfProviderEmpty is decided by the broker and never updates a row another client added", async () => {
+		const brokerClient = new AuthBrokerClient({ url: handle!.url, token });
+		const initialResult = await brokerClient.fetchSnapshot();
+		if (initialResult.status !== 200) throw new Error("expected snapshot");
+		const remoteStore = new RemoteAuthCredentialStore({
+			client: brokerClient,
+			initialSnapshot: initialResult.snapshot,
+		});
+		const clientA = new AuthStorage(remoteStore);
+		await clientA.reload();
+		expect(clientA.listCredentialInventory("openai-codex")).toEqual([]);
+
+		// Client B commits the same account with fresher tokens after A's snapshot.
+		serverStore!.saveOAuth("openai-codex", {
+			access: "b-fresh-access",
+			refresh: "b-fresh-refresh",
+			expires: Date.now() + 7_200_000,
+			email: "same@example.com",
+		});
+		const stale = await clientA.importCredentialIfProviderEmpty("openai-codex", {
+			type: "oauth",
+			access: "a-stale-access",
+			refresh: "a-stale-refresh",
+			expires: Date.now() + 3_600_000,
+			email: "same@example.com",
+		});
+		expect(stale).toMatchObject({ inserted: false, reason: "skipped-existing" });
+		expect(serverStore!.listAuthCredentials("openai-codex").map(entry => entry.credential)).toEqual([
+			expect.objectContaining({ access: "b-fresh-access" }),
+		]);
+
+		const inserted = await clientA.importCredentialIfProviderEmpty("kagi", { type: "api_key", key: "kagi-key" });
+		expect(inserted).toMatchObject({ inserted: true, reason: "inserted" });
+		expect(serverStore!.listAuthCredentials("kagi")).toHaveLength(1);
+		clientA.close();
+	});
+
+	test("importCredentialIfProviderEmpty refuses an older broker instead of using the updating if-absent route", async () => {
+		const brokerClient = new AuthBrokerClient({ url: handle!.url, token });
+		const initialResult = await brokerClient.fetchSnapshot();
+		if (initialResult.status !== 200) throw new Error("expected snapshot");
+		const remoteStore = new RemoteAuthCredentialStore({
+			client: brokerClient,
+			initialSnapshot: initialResult.snapshot,
+		});
+		const clientStorage = new AuthStorage(remoteStore);
+		await clientStorage.reload();
+		vi.spyOn(brokerClient, "uploadCredentialIfProviderEmpty").mockRejectedValue(
+			new AuthBrokerError("Auth broker request failed: 404 Not Found", { status: 404 }),
+		);
+		const ifAbsent = vi.spyOn(brokerClient, "uploadCredentialIfAbsent");
+		await expect(
+			clientStorage.importCredentialIfProviderEmpty("kagi", { type: "api_key", key: "kagi-key" }),
+		).rejects.toBeInstanceOf(CredentialImportUnsupportedError);
+		expect(ifAbsent).not.toHaveBeenCalled();
+		expect(serverStore!.listAuthCredentials("kagi")).toEqual([]);
 		clientStorage.close();
 	});
 

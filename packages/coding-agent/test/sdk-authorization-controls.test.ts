@@ -3,6 +3,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { Agent } from "@gajae-code/agent-core";
+import { getProviderAuthDescriptor, registerOAuthProvider, unregisterOAuthProviders } from "@gajae-code/ai/core";
 import type { OAuthLoginCallbacks, OAuthPrompt } from "@gajae-code/ai/utils/oauth/types";
 import { ModelRegistry } from "@gajae-code/coding-agent/config/model-registry";
 import { Settings } from "@gajae-code/coding-agent/config/settings";
@@ -65,7 +66,7 @@ describe("SDK secure-local authorization controls", () => {
 			settings: Settings.isolated(),
 			modelRegistry: registry,
 		});
-		const refresh = spyOn(registry, "refresh").mockResolvedValue(undefined);
+		const refresh = spyOn(registry, "refreshProvider").mockResolvedValue(undefined);
 		restore.push(() => refresh.mockRestore());
 		controls = new AuthorizationControls(session);
 	});
@@ -278,6 +279,9 @@ describe("SDK secure-local authorization controls", () => {
 		const listed = await controls.execute("auth.providers.status", {});
 		expect(listed).toContainEqual({
 			provider: "anthropic",
+			displayName: "Anthropic",
+			category: "subscription",
+			methods: getProviderAuthDescriptor("anthropic").methods,
 			canEnroll: true,
 			canStoreApiKey: true,
 			stored: true,
@@ -314,7 +318,13 @@ describe("SDK secure-local authorization controls", () => {
 			modelRegistry: registry,
 		});
 		const customControls = new AuthorizationControls(customSession);
-		const refresh = spyOn(registry, "refresh").mockResolvedValue(undefined);
+		const refresh = spyOn(registry, "refreshProvider").mockResolvedValue(undefined);
+		// An unknown id takes a key and has no sign-in.
+		const customDescriptor = {
+			displayName: provider,
+			category: "api-key" as const,
+			methods: { apiKey: { required: true, validates: false, envVars: [] } },
+		};
 		try {
 			expect(registry.getError()).toBeUndefined();
 			expect(registry.getConfiguredProviderIds()).toContain(provider);
@@ -324,6 +334,7 @@ describe("SDK secure-local authorization controls", () => {
 			const initial = await customControls.execute("auth.status", { provider });
 			expect(initial).toEqual({
 				provider,
+				...customDescriptor,
 				canEnroll: false,
 				canStoreApiKey: true,
 				stored: false,
@@ -340,6 +351,7 @@ describe("SDK secure-local authorization controls", () => {
 			const enrolled = await customControls.execute("auth.status", { provider });
 			expect(enrolled).toEqual({
 				provider,
+				...customDescriptor,
 				canEnroll: false,
 				canStoreApiKey: true,
 				stored: true,
@@ -354,7 +366,7 @@ describe("SDK secure-local authorization controls", () => {
 			expect(registry.getAll(customSession.credentialSessionId).some(model => model.provider === provider)).toBe(
 				false,
 			);
-			expect(refresh).toHaveBeenCalledWith("offline", customSession.credentialSessionId);
+			expect(refresh).toHaveBeenCalledWith(provider, "online-if-uncached", customSession.credentialSessionId);
 		} finally {
 			await customControls.close();
 			await customSession.dispose();
@@ -374,7 +386,9 @@ describe("SDK secure-local authorization controls", () => {
 		} finally {
 			set.mockRestore();
 		}
-		const refresh = spyOn(session.modelRegistry, "refresh").mockRejectedValue(new Error("secret catalog text"));
+		const refresh = spyOn(session.modelRegistry, "refreshProvider").mockRejectedValue(
+			new Error("secret catalog text"),
+		);
 		try {
 			expect(await controls.execute("auth.apiKey.store", { provider: "anthropic", key: "secret-two" })).toEqual({
 				provider: "anthropic",
@@ -389,13 +403,19 @@ describe("SDK secure-local authorization controls", () => {
 
 	it("rejects stale prompts, empty/oversized answers and provider exception secrets", async () => {
 		let received = "";
+		await auth.set("xai", { type: "api_key", key: "secret-stored-xai-key" });
 		const login = spyOn(auth, "login").mockImplementation(async (_provider, callbacks) => {
-			received = await callbacks.onPrompt({ message: "secret-before-prompt", placeholder: "secret-placeholder" });
+			received = await callbacks.onPrompt({
+				message: "Paste the key that replaces secret-stored-xai-key",
+				placeholder: "secret-stored-xai-key",
+			});
 			throw new Error(received);
 		});
 		restore.push(() => login.mockRestore());
 		const admitted = flow(await controls.execute("auth.start", { provider: "anthropic" }));
 		const waiting = await observe(controls, admitted.id, state => state.status === "waiting");
+		// Built-in prompt text passes through with every known secret redacted.
+		expect(waiting.prompt).toMatchObject({ message: "Paste the key that replaces [redacted]", kind: "secret" });
 		expect(JSON.stringify(waiting)).not.toContain("secret-");
 		for (const input of [
 			{ flowId: "stale", promptId: promptId(waiting), value: "secret-answer" },
@@ -562,7 +582,7 @@ describe("SDK secure-local authorization controls", () => {
 		restore.push(() => login.mockRestore());
 		const admitted = flow(await controls.execute("auth.start", { provider: "anthropic" }));
 		const failed = await observe(controls, admitted.id, state => state.status === "error");
-		expect(failed.error).toBe("Provider authorization prompt limit exceeded");
+		expect(failed).toMatchObject({ error: "Authorization failed", errorCode: "unknown" });
 		await Bun.sleep(1);
 		login.mockResolvedValue(undefined);
 		const next = flow(await controls.execute("auth.start", { provider: "anthropic" }));
@@ -590,7 +610,7 @@ describe("SDK secure-local authorization controls", () => {
 			await controls.execute("auth.answer", { flowId: admitted.id, promptId: previous, value: "" });
 		}
 		const failed = await observe(controls, admitted.id, state => state.status === "error");
-		expect(failed.error).toBe("Provider authorization prompt limit exceeded");
+		expect(failed).toMatchObject({ error: "Authorization failed", errorCode: "unknown" });
 		expect(failed.prompt).toBeUndefined();
 	});
 
@@ -782,7 +802,7 @@ describe("SDK secure-local authorization controls", () => {
 			modelRegistry: registry,
 		});
 		const customControls = new AuthorizationControls(customSession);
-		const refresh = spyOn(registry, "refresh").mockResolvedValue(undefined);
+		const refresh = spyOn(registry, "refreshProvider").mockResolvedValue(undefined);
 		const login = spyOn(auth, "login");
 		try {
 			expect(registry.getError()).toBeUndefined();
@@ -805,7 +825,9 @@ describe("SDK secure-local authorization controls", () => {
 			expect(auth.get(configured)).toBeUndefined();
 			const inventory = await customControls.execute("auth.providers.status", {});
 			if (!Array.isArray(inventory)) throw new Error("Expected provider status inventory");
-			expect(inventory.map(status => status.provider)).not.toContain(unconfigured);
+			expect((inventory as AuthorizationProviderStatus[]).map(status => status.provider)).not.toContain(
+				unconfigured,
+			);
 		} finally {
 			await customControls.close();
 			await customSession.dispose();
@@ -883,7 +905,8 @@ describe("SDK secure-local authorization controls", () => {
 			expect(custom(customSession.getAvailableModels())).toEqual([]);
 			expect(registry.find(provider, "any-model", scope)).toBeUndefined();
 			expect(customSession.model).toBe(selectedBefore);
-			expect(fetched).toEqual([]);
+			// The post-store refresh is online-if-uncached; with the network down the catalog is unchanged.
+			expect(fetched).toContain("https://selection.example/v1/models");
 
 			// The provider becomes selectable only once its catalog declares a model
 			// backed by the key that enrollment stored.
@@ -902,5 +925,263 @@ describe("SDK secure-local authorization controls", () => {
 			await settings.close();
 			await baselineSettings.close();
 		}
+	});
+
+	async function settled(provider: string): Promise<void> {
+		for (let attempt = 0; attempt < 200; attempt += 1) {
+			if (providerStatus(await controls.execute("auth.status", { provider })).flow?.providerSettled !== false)
+				return;
+			await Bun.sleep(1);
+		}
+		throw new Error("Authorization flow did not settle");
+	}
+
+	it("derives enrollment and key storage from the provider auth catalog", async () => {
+		expect(providerStatus(await controls.execute("auth.status", { provider: "openai-codex" }))).toMatchObject({
+			displayName: "ChatGPT Plus/Pro (Codex)",
+			category: "subscription",
+			canEnroll: true,
+			canStoreApiKey: false,
+		});
+		await expect(
+			controls.execute("auth.apiKey.store", { provider: "openai-codex", key: "sk-codex-unused" }),
+		).rejects.toThrow("Authorization operation failed");
+		expect(auth.get("openai-codex")).toBeUndefined();
+		expect(providerStatus(await controls.execute("auth.status", { provider: "jetbrains-junie" }))).toMatchObject({
+			canEnroll: false,
+			canStoreApiKey: true,
+		});
+		const device = providerStatus(await controls.execute("auth.status", { provider: "openai-codex-device" }));
+		expect(device.desktopHidden).toBe(true);
+		expect(device.methods.apiKey).toBeUndefined();
+	});
+
+	it("passes built-in prompt metadata and progress, labels extension prompts, and marks the code fallback", async () => {
+		registerOAuthProvider({
+			id: "sdk-auth-extension",
+			name: "SDK Extension",
+			sourceId: "sdk-auth-test",
+			login: async () => "unused",
+		});
+		restore.push(() => unregisterOAuthProviders("sdk-auth-test"));
+		const login = spyOn(auth, "login").mockImplementation(async (provider, callbacks) => {
+			if (provider === "anthropic") {
+				callbacks.onProgress?.("Waiting for the browser callback");
+				await callbacks.onManualCodeInput?.();
+				return;
+			}
+			expect(callbacks.onProgress).toBeUndefined();
+			await callbacks.onPrompt({ message: "Extension text", placeholder: "ext-placeholder", kind: "email" });
+		});
+		restore.push(() => login.mockRestore());
+
+		const browser = flow(await controls.execute("auth.start", { provider: "anthropic" }));
+		const awaitingCallback = await observe(controls, browser.id, state => state.status === "waiting");
+		expect(awaitingCallback.progress).toBe("Waiting for the browser callback");
+		expect(awaitingCallback.prompt).toEqual({
+			id: promptId(awaitingCallback),
+			message: "Paste the authorization code (or full redirect URL)",
+			allowEmpty: false,
+			kind: "code",
+			fallback: true,
+		});
+		await controls.execute("auth.cancel", { flowId: browser.id });
+		await settled("anthropic");
+
+		const manual = flow(await controls.execute("auth.start", { provider: "anthropic", manualCode: true }));
+		const pasting = await observe(controls, manual.id, state => state.status === "waiting");
+		expect(pasting.prompt?.fallback).toBeUndefined();
+		await controls.execute("auth.cancel", { flowId: manual.id });
+		await settled("anthropic");
+
+		const extension = flow(await controls.execute("auth.start", { provider: "sdk-auth-extension" }));
+		const extensionPrompt = await observe(controls, extension.id, state => state.status === "waiting");
+		expect(extensionPrompt.prompt).toEqual({
+			id: promptId(extensionPrompt),
+			message: "Enter the authorization answer supplied by the provider",
+			allowEmpty: false,
+			kind: "email",
+		});
+		expect(extensionPrompt.progress).toBeUndefined();
+		await controls.execute("auth.cancel", { flowId: extension.id });
+	});
+
+	it("lists and admits catalog providers that have no models yet", async () => {
+		const listed = (await controls.execute("auth.providers.status", {})) as AuthorizationProviderStatus[];
+		for (const provider of ["devin", "llama.cpp", "omlx", "rapid-mlx"])
+			expect(listed.map(status => status.provider)).toContain(provider);
+		expect(providerStatus(await controls.execute("auth.status", { provider: "omlx" }))).toMatchObject({
+			category: "local",
+			canEnroll: false,
+			canStoreApiKey: true,
+			methods: { keyless: true },
+		});
+		expect(providerStatus(await controls.execute("auth.status", { provider: "devin" }))).toMatchObject({
+			canEnroll: false,
+			canStoreApiKey: false,
+		});
+	});
+
+	it("completes a GitHub Enterprise device flow and passes only the device code as instructions", async () => {
+		const login = spyOn(auth, "login").mockImplementation(async (_provider, callbacks) => {
+			// An unknown kind is treated as a secret; the enterprise domain prompt declares url.
+			await callbacks.onPrompt({ message: "Unknown kind", kind: "mystery" as OAuthPrompt["kind"] });
+			const domain = await callbacks.onPrompt({ message: "GitHub Enterprise URL/domain", kind: "url" });
+			callbacks.onAuth({ url: `https://${domain}/login/device`, instructions: "Enter code: ABCD-1234" });
+			await callbacks.onPrompt({ message: "Hold", kind: "text" });
+		});
+		restore.push(() => login.mockRestore());
+		const started = flow(await controls.execute("auth.start", { provider: "github-copilot" }));
+		const unknownKind = await observe(controls, started.id, state => state.status === "waiting");
+		expect(unknownKind.prompt?.kind).toBe("secret");
+		await controls.execute("auth.answer", { flowId: started.id, promptId: promptId(unknownKind), value: "x" });
+		const enterprise = await observe(
+			controls,
+			started.id,
+			state => state.status === "waiting" && state.prompt?.id !== unknownKind.prompt?.id,
+		);
+		expect(enterprise.prompt?.kind).toBe("url");
+		await controls.execute("auth.answer", {
+			flowId: started.id,
+			promptId: promptId(enterprise),
+			value: "company.ghe.com",
+		});
+		const device = await observe(controls, started.id, state => state.url !== undefined);
+		expect(device).toMatchObject({
+			status: "waiting",
+			url: "https://company.ghe.com/login/device",
+			verificationCode: "ABCD-1234",
+			instructions: "Enter code: ABCD-1234",
+		});
+		expect(device.errorCode).toBeUndefined();
+		await controls.execute("auth.cancel", { flowId: started.id });
+	});
+
+	it("withholds device-flow instruction text that is not just the code", async () => {
+		const login = spyOn(auth, "login").mockImplementation(async (_provider, callbacks) => {
+			callbacks.onAuth({ url: "https://github.com/login/device", instructions: "Visit the page and sign in" });
+			await callbacks.onPrompt({ message: "Hold", kind: "text" });
+		});
+		restore.push(() => login.mockRestore());
+		const started = flow(await controls.execute("auth.start", { provider: "kiro" }));
+		const waiting = await observe(controls, started.id, state => state.status === "waiting");
+		expect(waiting.instructions).toBeUndefined();
+		expect(waiting.verificationCode).toBeUndefined();
+		await controls.execute("auth.cancel", { flowId: started.id });
+	});
+
+	it("keeps enrollment for an extension that signs in under a built-in key-only id", async () => {
+		expect(providerStatus(await controls.execute("auth.status", { provider: "groq" })).canEnroll).toBe(false);
+		registerOAuthProvider({ id: "groq", name: "Groq SSO", sourceId: "sdk-auth-test", login: async () => "unused" });
+		registerOAuthProvider({
+			id: "sdk-auth-named",
+			name: `Line one\nline two ${"x".repeat(300)}`,
+			sourceId: "sdk-auth-test",
+			login: async () => "unused",
+		});
+		restore.push(() => unregisterOAuthProviders("sdk-auth-test"));
+		const named = providerStatus(await controls.execute("auth.status", { provider: "sdk-auth-named" }));
+		expect(named.displayName.startsWith("Line one line two")).toBe(true);
+		expect(named.displayName.length).toBeLessThanOrEqual(120);
+		expect(providerStatus(await controls.execute("auth.status", { provider: "groq" }))).toMatchObject({
+			canEnroll: true,
+			canStoreApiKey: true,
+			methods: { signIn: { kind: "browser", manualCodeFallback: true }, apiKey: { replacesSignIn: true } },
+		});
+	});
+
+	it("keeps a no-loopback provider's own paste prompt instead of the generic fallback", async () => {
+		const login = spyOn(auth, "login").mockImplementation(async (_provider, callbacks) => {
+			expect(callbacks.onManualCodeInput).toBeUndefined();
+			await callbacks.onPrompt({ message: "Paste the full zcode://oauth/callback URL", kind: "code" });
+		});
+		restore.push(() => login.mockRestore());
+		const started = flow(await controls.execute("auth.start", { provider: "glm-zcode" }));
+		const waiting = await observe(controls, started.id, state => state.status === "waiting");
+		expect(waiting.prompt).toEqual({
+			id: promptId(waiting),
+			message: "Paste the full zcode://oauth/callback URL",
+			allowEmpty: false,
+			kind: "code",
+		});
+		await controls.execute("auth.cancel", { flowId: started.id });
+	});
+
+	it("reports failures as fixed error codes and completes keyless providers without a credential", async () => {
+		const failures = [
+			["deepseek API key validation failed: 401 secret-upstream-body", "invalid_key"],
+			["deepseek API key validation failed: request failed (fetch failed secret-host)", "network"],
+			["OAuth authorization was declined by user secret-detail", "cancelled"],
+			["access_denied secret-detail", "provider_rejected"],
+			// A refused token exchange is the provider declining the sign-in, not a bad key.
+			["Token exchange failed: 401 Unauthorized secret-detail", "provider_rejected"],
+		] as const;
+		for (const [message, errorCode] of failures) {
+			const login = spyOn(auth, "login").mockRejectedValue(new Error(message));
+			try {
+				const started = flow(await controls.execute("auth.start", { provider: "anthropic" }));
+				const failed = await observe(controls, started.id, state => state.status === "error");
+				expect(failed.errorCode).toBe(errorCode);
+				expect(JSON.stringify(failed)).not.toContain("secret");
+				await settled("anthropic");
+			} finally {
+				login.mockRestore();
+			}
+		}
+		const login = spyOn(auth, "login").mockResolvedValue(undefined);
+		restore.push(() => login.mockRestore());
+		const keyless = flow(await controls.execute("auth.start", { provider: "ollama" }));
+		expect(await observe(controls, keyless.id, state => state.status !== "authorizing")).toMatchObject({
+			status: "stored",
+			stored: false,
+		});
+	});
+
+	it("validates a key against the provider before replacing stored credentials", async () => {
+		await auth.set("deepseek", { type: "api_key", key: "sk-deepseek-previous" });
+		const surface = { authorizationControl: controls.execute.bind(controls) } as unknown as ControlSurface;
+		const row = findOperation("control", "auth.apiKey.store");
+		{
+			using _fetch = hookFetch(() => new Response("unauthorized sk-deepseek-rejected", { status: 401 }));
+			const response = await dispatchControl(surface, row, {
+				id: "rejected-key",
+				operation: "auth.apiKey.store",
+				input: { provider: "deepseek", key: "sk-deepseek-rejected" },
+			});
+			expect(response).toEqual({
+				id: "rejected-key",
+				ok: false,
+				error: { code: "invalid_key", message: "The provider rejected the API key" },
+			});
+		}
+		{
+			using _fetch = hookFetch(() => {
+				throw new Error("connect ECONNREFUSED");
+			});
+			await expect(
+				controls.execute("auth.apiKey.store", { provider: "deepseek", key: "sk-deepseek-offline" }),
+			).rejects.toMatchObject({ code: "network", message: "Could not reach the provider" });
+		}
+		for (const response of [
+			() => new Response("rate limited sk-deepseek-busy", { status: 429 }),
+			() => new Response("upstream down", { status: 503 }),
+			() => new Response("<html>login portal</html>", { status: 200 }),
+		]) {
+			using _fetch = hookFetch(response);
+			await expect(
+				controls.execute("auth.apiKey.store", { provider: "deepseek", key: "sk-deepseek-busy" }),
+			).rejects.toMatchObject({
+				code: "provider_unavailable",
+				message: "The provider could not check the key right now",
+			});
+		}
+		expect(auth.get("deepseek")).toEqual({ type: "api_key", key: "sk-deepseek-previous" });
+		{
+			using _fetch = hookFetch(() => Response.json({ data: [{ id: "deepseek-chat" }] }));
+			expect(
+				await controls.execute("auth.apiKey.store", { provider: "deepseek", key: "sk-deepseek-accepted" }),
+			).toEqual({ provider: "deepseek", saved: true, catalogRefreshed: true });
+		}
+		expect(auth.get("deepseek")).toEqual({ type: "api_key", key: "sk-deepseek-accepted" });
 	});
 });

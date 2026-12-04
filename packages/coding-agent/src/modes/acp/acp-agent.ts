@@ -82,6 +82,7 @@ import {
 	buildToolCallStartUpdate,
 	mapAgentSessionEventToAcpSessionUpdates,
 	mapAgentWireEventPayloadToAcpSessionUpdates,
+	normalizeReplayToolArguments,
 } from "./acp-event-mapper";
 import { resolveAcpPermissionMode } from "./permission-mode";
 import { AcpPromptImageStaging } from "./prompt-image-staging";
@@ -6681,7 +6682,7 @@ export class AcpAgent implements Agent {
 							typeof block.id === "string" &&
 							typeof block.name === "string"
 						) {
-							const args = block.arguments ?? {};
+							const { args } = normalizeReplayToolArguments(block.arguments);
 							replayTools.set(block.id, { name: block.name, args });
 							await this.#publishSessionUpdate(
 								id,

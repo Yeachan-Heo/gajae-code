@@ -242,21 +242,41 @@ function requireRetainedBrokerPublication(agentDir: string): NativeRetainedBroke
 	}
 }
 
+function isExactPublishedRecord(raw: unknown, discovery: BrokerDiscovery): boolean {
+	if (!raw || typeof raw !== "object") return false;
+	const record = raw as BrokerDiscovery;
+	return (
+		record.ownerId === discovery.ownerId &&
+		record.pid === discovery.pid &&
+		record.incarnation === discovery.incarnation &&
+		record.token === discovery.token &&
+		record.startedAt === discovery.startedAt &&
+		record.heartbeatAt === discovery.heartbeatAt
+	);
+}
+
+/**
+ * Prove the named record is still the one this broker wrote. This is an owner
+ * identity check, not consumer discovery: `readBrokerDiscovery` would also drop
+ * a record whose startup heartbeat aged past the TTL during a slow checkpoint,
+ * and the broker would then roll back its own valid publication.
+ */
+async function requirePublishedDiscovery(agentDir: string, expected: BrokerDiscovery): Promise<void> {
+	let raw: unknown = null;
+	try {
+		raw = JSON.parse(await fs.readFile(brokerDiscoveryPath(agentDir), "utf8"));
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code !== "ENOENT" && !(error instanceof SyntaxError)) throw error;
+	}
+	if (!isExactPublishedRecord(raw, expected))
+		throw new Error("Broker discovery record changed before retained publication.");
+}
+
 async function rollbackPublishedBrokerDiscovery(agentDir: string, discovery: BrokerDiscovery): Promise<void> {
 	const file = brokerDiscoveryPath(agentDir);
 	try {
 		const raw: unknown = JSON.parse(await fs.readFile(file, "utf8"));
-		if (
-			!raw ||
-			typeof raw !== "object" ||
-			(raw as BrokerDiscovery).ownerId !== discovery.ownerId ||
-			(raw as BrokerDiscovery).pid !== discovery.pid ||
-			(raw as BrokerDiscovery).incarnation !== discovery.incarnation ||
-			(raw as BrokerDiscovery).token !== discovery.token ||
-			(raw as BrokerDiscovery).startedAt !== discovery.startedAt ||
-			(raw as BrokerDiscovery).heartbeatAt !== discovery.heartbeatAt
-		)
-			return;
+		if (!isExactPublishedRecord(raw, discovery)) return;
 		await fs.unlink(file);
 		await syncDirectory(path.dirname(file));
 	} catch (error) {
@@ -394,6 +414,13 @@ export interface BrokerDiscovery {
 	diagnosticGeneration?: string;
 	/** Diagnostic protocol the publisher answers; absent means no capability. */
 	diagnosticProtocol?: number;
+	/**
+	 * The broker closes a session whose owner closes it in place (a row with a close marker)
+	 * only through its endpoint and never signals that owner's process. Absent on a broker that
+	 * predates owner-routed close: an owner serving several sessions must not publish endpoints to
+	 * it, since it would signal the whole process for one session.
+	 */
+	ownerSessionClose?: 1;
 	host: "127.0.0.1";
 	port: number;
 	url: string;
@@ -500,6 +527,7 @@ export async function publishBrokerDiscovery(
 			rootDigest: await canonicalServiceRootDigest(agentDir),
 		};
 		if (signal?.aborted) throw new Error("Broker startup was interrupted before retained publication.");
+		await requirePublishedDiscovery(agentDir, published);
 		if (platform === "win32") retained = new LegacyWindowsBrokerDiscovery(agentDir, published);
 		else retained = new NativeRetainedBrokerDiscovery(requireRetainedBrokerPublication(agentDir));
 		if (signal?.aborted) throw new Error("Broker startup was interrupted before retained publication.");

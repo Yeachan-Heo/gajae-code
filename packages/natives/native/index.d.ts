@@ -51,7 +51,6 @@ export declare class ComputerController {
   keypress(expectedEpoch: number | undefined | null, keys: Array<string>): void
   wait(expectedEpoch: number | undefined | null, ms: number): void
 }
-
 /**
  * Incrementally ingests old/new text and computes an exact line diff on a
  * worker thread once both sides finish.
@@ -1461,6 +1460,57 @@ export declare enum FileLockProbeState {
   Unknown = 'unknown'
 }
 
+/** Result of `pruneFileLock`. */
+export interface FileLockPruneResult {
+  status: FileLockPruneStatus
+  /**
+   * Present only for `in_use` (why it may be in use: `open_elsewhere`,
+   * `nested_pid_namespace`, `non_local_filesystem`, `file_server_running`,
+   * `process_list_unreadable`, `process_unreadable`, `descriptor_unreadable`
+   * or `gjc_unreadable`), `unavailable`, `timed_out` and `failed`.
+   */
+  code?: string
+  message?: string
+}
+
+/** Outcome of `pruneFileLock`. */
+export declare enum FileLockPruneStatus {
+  /**
+   * Free, old enough, and marked at least `markGraceMs` ago: removed, after
+   * its companion, under its lock.
+   */
+  Removed = 'removed',
+  /**
+   * Free and old enough, and not yet marked: marked for removal under its
+   * lock, which a later prune finishes once the mark has aged.
+   */
+  Marked = 'marked',
+  /** A lock handle holds it, in this process or another one. */
+  Held = 'held',
+  /** Nothing to prune: the path names no sidecar, or another prune removed it. */
+  Absent = 'absent',
+  /**
+   * Claimed within the minimum age, or marked within the mark grace; it was
+   * not removed. A mark on a sidecar claimed within the minimum age is
+   * cleared.
+   */
+  Recent = 'recent',
+  /**
+   * It records no file, or the recorded file still exists; a mark on it is
+   * cleared.
+   */
+  Kept = 'kept',
+  /**
+   * Ready for removal, but another process of this user may hold it open (a
+   * descriptor was seen, or a process's descriptors could not be read): not
+   * removed, and the mark stays.
+   */
+  InUse = 'in_use',
+  Unavailable = 'unavailable',
+  TimedOut = 'timed_out',
+  Failed = 'failed'
+}
+
 /** Resolved filesystem entry kind for glob filters and match metadata. */
 export declare enum FileType {
   /** Regular file. */
@@ -2720,6 +2770,78 @@ export interface ProcessWaitOptions {
   signal?: unknown
 }
 
+/**
+ * Remove a free lock sidecar whose recorded file is gone, with its companion,
+ * in two calls: the first marks it, a later one removes it.
+ *
+ * The sidecar must hold an absolute path at which nothing exists, and must not
+ * have been claimed within `minAgeMs`; both are checked again under its lock,
+ * with the path still naming the locked file. An unmarked sidecar is then
+ * marked for removal (mode 0640; its mtime is untouched) and the call answers
+ * `marked`. A sidecar marked at least `markGraceMs` ago (default one day:
+ * the wall clock now less its ctime, so a clock stepped forward or a file
+ * server whose clock lags shortens it) has `companionPath` and then itself
+ * removed, answering `removed`; one marked more recently answers `recent`. A
+ * marked sidecar that no longer qualifies (its recorded file is back, or it
+ * was claimed within `minAgeMs`) has its mark cleared under the lock and
+ * answers `kept` or `recent`. A missing sidecar is `absent` and is not
+ * created.
+ *
+ * The mark is on disk, so it outlives the pruning process. Every acquire from
+ * before it (claim protocol 1: releases up to 0.22.3, and the builds with the
+ * post-lock recheck before the mark) refuses a sidecar with a group or other
+ * bit, before it locks, so after the mark none of them can lock the file. An
+ * acquire from this version accepts the mark and clears it under its lock,
+ * which is a real claim that keeps the sidecar. An acquirer that opened and
+ * checked the file before the mark either holds the lock, so the prune sees
+ * it held, or locks the still-linked file, a legitimate holder.
+ *
+ * What is left is an acquirer that opened and checked the file before the
+ * mark and has not locked it yet. So the removal also waits until no other
+ * process of this user holds the sidecar open: it lists every process of this
+ * user (`/proc` on Linux, libproc on macOS) and answers `in_use`, keeping the
+ * mark, when one holds a descriptor on the sidecar or its descriptors cannot
+ * be read, with a fixed `code` saying which. Some processes that hide their
+ * descriptors are skipped: Apple platform binaries, and on Linux zombies and
+ * exiting processes, and non-dumpable processes, ones running with other user
+ * or group ids than the caller and ones holding capabilities the caller lacks,
+ * unless named `gjc` or `bun` (`gjc_unreadable`). The scan runs without the
+ * sidecar's lock (on Linux it reads each descriptor's `fdinfo` before any
+ * `stat` that would reach the file's filesystem); the sidecar is then locked
+ * again and removed only if it is the same, unchanged inode at the path with
+ * its recorded file still gone. Once the
+ * mark is on disk no new descriptor can matter (older acquirers refuse it,
+ * this version's rechecks its path after locking), so a descriptor from
+ * before the mark is either still open, and seen, or closed, and harmless.
+ * gjc's descriptors are close-on-exec and never passed on, so they stay in
+ * the process that opened them. Not covered: an acquirer in another PID
+ * namespace than the prune, one on another host reaching this one's files
+ * through a file server not recognised below, a renamed non-dumpable,
+ * other-id or capability-holding one (Linux), and one that denied debugger
+ * attachment (macOS).
+ *
+ * A prune that cannot trust what it sees neither marks nor removes, and
+ * answers `in_use`:
+ * - on Linux, outside the host's initial PID namespace (a container, told by
+ *   `/proc/self/ns/pid`), where it cannot see every process
+ *   (`nested_pid_namespace`);
+ * - when the sidecar's directory is not on a local filesystem it trusts
+ *   (`non_local_filesystem`): on Linux ext2/3/4, XFS, Btrfs, tmpfs, F2FS, ZFS
+ *   or bcachefs; on macOS APFS or HFS+ mounted local. On a network filesystem
+ *   an opener on another host is invisible and the mark's age comes from the
+ *   server's clock; unknown filesystems are refused too. The sidecar's own
+ *   filesystem is checked again from its descriptor once locked;
+ * - while this host runs a file server that could serve its files to another
+ *   host (`file_server_running`): a process named `nfsd`, `smbd`, `ksmbd` (or
+ *   a `ksmbd:` thread), `afpd`, `ganesha.nfsd` or `AppleFileServer`, or the
+ *   in-kernel NFS server reporting threads. A process list that cannot be
+ *   read, or a `/proc` mounted to hide processes (`hidepid=` other than
+ *   `0`/`off`, or `subset=pid`), answers `process_list_unreadable`.
+ *
+ * `timeoutMs` bounds the caller's wait (default 2000, clamped to 1-60000).
+ */
+export declare function pruneFileLock(path: string, minAgeMs: number, companionPath?: string | undefined | null, timeoutMs?: number | undefined | null, markGraceMs?: number | undefined | null): Promise<FileLockPruneResult>
+
 /** Result of a PTY command run. */
 export interface PtyRunResult {
   /** Exit code when the command completes. */
@@ -3202,10 +3324,14 @@ export declare function truncateToWidth(text: string, maxWidth: number, ellipsis
  *
  * Creates the sidecar (mode 0600) when missing. The sidecar must be a
  * regular file owned by this user, with no group or other permission bits and
- * one link, reached without following a symlink. `timeoutMs` bounds the
- * caller's wait (default 2000, clamped to 1-60000).
+ * one link, reached without following a symlink. A prune's removal mark (see
+ * `pruneFileLock`) is the one group bit accepted, and the acquire clears it
+ * once it holds the lock. `timeoutMs` bounds the
+ * caller's wait (default 2000, clamped to 1-60000). A held lock with no file
+ * at `companionPath` (the record a holder writes once it has the lock) is
+ * retried briefly, as a prune holds the lock just before removing the sidecar.
  */
-export declare function tryAcquireFileLock(path: string, timeoutMs?: number | undefined | null): Promise<FileLockAcquireResult>
+export declare function tryAcquireFileLock(path: string, timeoutMs?: number | undefined | null, companionPath?: string | undefined | null): Promise<FileLockAcquireResult>
 
 /**
  * Verify owner-only security for the exact caller descriptor and retained
