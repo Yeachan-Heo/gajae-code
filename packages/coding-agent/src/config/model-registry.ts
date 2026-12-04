@@ -2541,7 +2541,10 @@ export class ModelRegistry {
 					: undefined
 				: settings;
 		const configuredAgentDir = path.resolve(modelPresetRegistryDependencies.agentDir ?? getAgentDir());
-		this.#modelsConfigFile = internalOptions?.configFile ?? ModelsConfigFile.relocate(modelsPath);
+		// A relative models path is resolved once, here: a later cwd change must not move the file a
+		// reload, a profile write or the model cache reaches.
+		const resolvedModelsPath = modelsPath ? absoluteConfigPath(modelsPath) : undefined;
+		this.#modelsConfigFile = internalOptions?.configFile ?? ModelsConfigFile.relocate(resolvedModelsPath);
 		this.#modelsConfigSource = internalOptions?.configSource;
 		this.#acceptedPresets = internalOptions?.acceptedPresets;
 		this.#stagedReloadCandidate = internalOptions !== undefined;
@@ -2552,7 +2555,7 @@ export class ModelRegistry {
 				: configuredAgentDir;
 		const { agentDir: _agentDir, ...registryDependencies } = modelPresetRegistryDependencies;
 		this.#modelPresetRegistryDependencies = registryDependencies;
-		this.#cacheDbPath = modelsPath ? path.join(path.dirname(modelsPath), "models.db") : undefined;
+		this.#cacheDbPath = resolvedModelsPath ? path.join(path.dirname(resolvedModelsPath), "models.db") : undefined;
 		if (internalOptions) {
 			this.#copyRuntimeStateFrom(internalOptions.runtimeSource);
 			this.#clearOwnedConfigApiKeys();
@@ -4653,12 +4656,12 @@ export class ModelRegistry {
 	/**
 	 * Run a models.yml read-modify-write under the lock provider setup and onboarding write under,
 	 * reading the file afresh inside it, so a concurrent setup write is not overwritten.
-	 * A relative models path is resolved once, against the cwd at save time, and the lock,
-	 * the read and the write all use that one absolute path.
+	 * The registry's models path is absolute (resolved when the registry was created), so the lock,
+	 * the read, the write and the reload after it all reach one file.
 	 */
 	async #withModelsConfigLock<T>(mutate: (configFile: ConfigFile<ModelsConfig>) => Promise<T>): Promise<T> {
-		const configPath = absoluteConfigPath(this.#modelsConfigFile.path());
-		const configFile = this.#modelsConfigFile.relocate(configPath);
+		const configFile = this.#modelsConfigFile;
+		const configPath = configFile.path();
 		await fs.mkdir(path.dirname(configPath), { recursive: true, mode: 0o700 });
 		try {
 			return await withFileLock(configPath, async () => {
