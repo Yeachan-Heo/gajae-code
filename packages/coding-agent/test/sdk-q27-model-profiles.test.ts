@@ -12,7 +12,7 @@ import {
 	UnknownModelProfileError,
 	validateModelProfileName,
 } from "../src/config/model-profile-contract";
-import { mergeModelProfiles } from "../src/config/model-profiles";
+import { type ModelProfileDefinition, mergeModelProfiles } from "../src/config/model-profiles";
 import { kNoAuth, type ModelRegistry } from "../src/config/model-registry";
 import { Settings } from "../src/config/settings";
 import type { ExtensionAPI, ExtensionContext } from "../src/extensibility/extensions";
@@ -204,7 +204,6 @@ describe("Q27 models.profiles.list", () => {
 		const registry = {
 			getModelProfiles: () => new Map([[profile.name, profile]]),
 			getError: () => undefined,
-			getPresetRegistryError: () => undefined,
 			getApiKeyForProvider: async () => "provider-a-key",
 			getConfiguredProviderIds: () => [],
 			getAvailable: () => [defaultModel],
@@ -267,7 +266,6 @@ describe("Q27 models.profiles.list", () => {
 		const registry = {
 			getModelProfiles: () => new Map([[profile.name, profile]]),
 			getError: () => undefined,
-			getPresetRegistryError: () => undefined,
 			getApiKeyForProvider: async (provider: string) => credentials.get(provider),
 			getConfiguredProviderIds: () => [],
 			getAvailable: () => [defaultModel, fallbackModel],
@@ -328,7 +326,6 @@ describe("Q27 models.profiles.list", () => {
 				const registry = {
 					getModelProfiles: () => new Map([[profile.name, profile]]),
 					getError: () => undefined,
-					getPresetRegistryError: () => undefined,
 					getConfiguredProviderIds: () => [],
 					getApiKeyForProvider: async (id: string) => (id === provider ? apiKey : undefined),
 					getAvailable: () => [proxyModel],
@@ -376,7 +373,6 @@ describe("Q27 models.profiles.list", () => {
 		const registry = {
 			getModelProfiles: () => new Map([[profile.name, profile]]),
 			getError: () => undefined,
-			getPresetRegistryError: () => undefined,
 			getApiKeyForProvider: async (provider: string) => (provider === "provider-a" ? "provider-a-key" : undefined),
 			getConfiguredProviderIds: () => ["litellm"],
 			getAvailable: () => [model("provider-a", "default")],
@@ -427,7 +423,6 @@ describe("Q27 models.profiles.list", () => {
 		const registry = {
 			getModelProfiles: () => new Map([[profile.name, profile]]),
 			getError: () => undefined,
-			getPresetRegistryError: () => undefined,
 			getApiKeyForProvider: async (provider: string) => (provider === "provider-a" ? "provider-a-key" : undefined),
 			getConfiguredProviderIds: () => [],
 			getAvailable: () => [model("provider-a", "default")],
@@ -568,8 +563,8 @@ describe("broker model-profile validation", () => {
 		expect(invalid).toMatchObject({
 			ok: false,
 			error: {
-				code: "unknown_model_profile",
-				details: { requestedProfile: "custom/profile !" },
+				code: "model_profile_registry_error",
+				details: { requestedProfile: "custom/profile !", availableProfiles: [] },
 			},
 		});
 		expect(JSON.stringify(invalid)).not.toContain(agentDir);
@@ -617,7 +612,7 @@ describe("broker model-profile validation", () => {
 				),
 			).toMatchObject({
 				ok: false,
-				error: { code: "unknown_model_profile" },
+				error: { code: "model_profile_registry_error", details: { availableProfiles: [] } },
 			});
 			expect(spawnResolverCalls).toBe(0);
 		} finally {

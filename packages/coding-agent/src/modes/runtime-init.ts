@@ -302,7 +302,7 @@ export async function initializeExtensions(session: AgentSession, options: Initi
 							const resolved = resolveSyntheticModelSelection(
 								selector,
 								session.modelRegistry.getModelProfiles(),
-								session.modelRegistry.getPresetRegistryError?.(),
+								session.modelRegistry.getError?.(),
 							);
 							await session.setDefaultModelProfileForControl(resolved.canonicalName, {
 								persistDefault: false,

@@ -97,7 +97,7 @@ export class ModelProfileRegistryError extends Error {
 
 	constructor(requestedProfile?: string) {
 		super(
-			`The model profile registry is unavailable. Query ${MODEL_PROFILE_DISCOVERY_QUERY} after fixing models.yml.`,
+			`The model profile registry is unavailable. Query ${MODEL_PROFILE_DISCOVERY_QUERY} after fixing models.yml or the model preset registry.`,
 		);
 		this.name = "ModelProfileRegistryError";
 		const echoed = requestedProfile === undefined ? undefined : diagnosticProfileEcho(requestedProfile);

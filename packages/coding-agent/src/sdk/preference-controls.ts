@@ -499,11 +499,7 @@ export class SdkPreferenceControls {
 			if (scope === "global") this.#requirePersistence();
 			let canonical: string;
 			try {
-				canonical = validateModelProfileName(
-					name,
-					this.#registry.getModelProfiles(),
-					this.#registry.getPresetRegistryError(),
-				);
+				canonical = validateModelProfileName(name, this.#registry.getModelProfiles(), this.#registry.getError());
 			} catch {
 				return invalid();
 			}

@@ -1,17 +1,18 @@
 import { describe, expect, test } from "bun:test";
 import {
-	type ModelProfileDefinition,
 	ModelProfileRegistryError,
 	projectModelProfileCatalog,
 	UnknownModelProfileError,
 	validateModelProfileName,
 } from "../src/config/model-profile-contract";
+import type { ModelProfileDefinition } from "../src/config/model-profiles";
 
 describe("model profile validation with preset registry errors", () => {
 	const localProfiles = new Map<string, ModelProfileDefinition>([
 		[
 			"local-profile",
 			{
+				name: "local-profile",
 				requiredProviders: [],
 				modelMapping: { default: "openai/gpt-4" },
 				displayName: "Local Profile",
@@ -21,6 +22,7 @@ describe("model profile validation with preset registry errors", () => {
 		[
 			"builtin-profile",
 			{
+				name: "builtin-profile",
 				requiredProviders: [],
 				modelMapping: { default: "openai/gpt-4" },
 				displayName: "Built-in Profile",
@@ -74,6 +76,7 @@ describe("model profile validation with preset registry errors", () => {
 			[
 				"codex-medium",
 				{
+					name: "codex-medium",
 					requiredProviders: [],
 					modelMapping: { default: "anthropic/claude" },
 					displayName: "Codex Medium",

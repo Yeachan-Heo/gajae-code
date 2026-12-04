@@ -1287,11 +1287,14 @@ export function validateBrokerModelPresetSync(agentDir: string, requestedProfile
 	const accepted = loadAcceptedModelPresetRegistry(agentDir);
 	const profiles = mergeModelProfiles(loaded.status === "ok" ? loaded.value.profiles : undefined, accepted.profiles);
 	try {
-		return validateModelProfileName(requestedProfile, profiles, accepted.error);
+		return validateModelProfileName(
+			requestedProfile,
+			profiles,
+			accepted.error ?? (loaded.status === "error" ? loaded.error : undefined),
+		);
 	} catch (error) {
 		if (isModelProfileError(error))
 			return fail(error.code, error.message, undefined, error.details as unknown as Record<string, unknown>);
-		if (loaded.status === "error") throw loaded.error;
 		throw error;
 	}
 }
@@ -1303,11 +1306,14 @@ async function validateBrokerModelPreset(agentDir: string, requestedProfile: str
 	const accepted = await loadAcceptedModelPresetRegistryAsync(agentDir);
 	const profiles = mergeModelProfiles(loaded.status === "ok" ? loaded.value.profiles : undefined, accepted.profiles);
 	try {
-		return validateModelProfileName(requestedProfile, profiles, accepted.error);
+		return validateModelProfileName(
+			requestedProfile,
+			profiles,
+			accepted.error ?? (loaded.status === "error" ? loaded.error : undefined),
+		);
 	} catch (error) {
 		if (isModelProfileError(error))
 			return fail(error.code, error.message, undefined, error.details as unknown as Record<string, unknown>);
-		if (loaded.status === "error") throw loaded.error;
 		throw error;
 	}
 }

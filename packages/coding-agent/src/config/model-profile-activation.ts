@@ -1109,11 +1109,7 @@ export async function resolveModelProfileDefaultChain(options: {
 	skips: Array<{ selector: string; reason: string }>;
 }> {
 	const profiles = options.modelRegistry.getModelProfiles();
-	const profileName = validateModelProfileName(
-		options.profileName,
-		profiles,
-		options.modelRegistry.getPresetRegistryError?.(),
-	);
+	const profileName = validateModelProfileName(options.profileName, profiles, options.modelRegistry.getError?.());
 	const profile = profiles.get(profileName) ?? options.modelRegistry.getModelProfile(profileName)!;
 	const profileLabel = formatModelProfileDisplayLabel(profile);
 	const requiredProviders = aggregateModelProfileRequiredProviders(profile.requiredProviders, profile);
@@ -1682,11 +1678,7 @@ export async function prepareModelProfileActivation(
 ): Promise<PreparedModelProfileActivation> {
 	options.signal?.throwIfAborted();
 	const profiles = options.modelRegistry.getModelProfiles();
-	const profileName = validateModelProfileName(
-		options.profileName,
-		profiles,
-		options.modelRegistry.getPresetRegistryError?.(),
-	);
+	const profileName = validateModelProfileName(options.profileName, profiles, options.modelRegistry.getError?.());
 	const profile = profiles.get(profileName) ?? options.modelRegistry.getModelProfile(profileName)!;
 	const profileLabel = formatModelProfileDisplayLabel(profile);
 
