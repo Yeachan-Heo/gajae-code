@@ -185,6 +185,14 @@ const SPECS: Readonly<Record<string, ProviderAuthSpec>> = {
 		external: "Install the Devin CLI and run `devin auth login`, then restart the app.",
 		docsUrl: "https://docs.devin.ai/cli",
 	},
+	agy: {
+		name: "Antigravity CLI (agy)",
+		category: "subscription",
+		key: "none",
+		external:
+			"Install Google Antigravity CLI (`agy`) and sign in via `agy` or `agy acp --login`, then restart the app.",
+		docsUrl: "https://antigravity.google",
+	},
 	// API keys
 	openai: { name: "OpenAI API", category: "api-key", docsUrl: "https://platform.openai.com/api-keys" },
 	google: { name: "Google Gemini API", category: "api-key", docsUrl: "https://aistudio.google.com/apikey" },

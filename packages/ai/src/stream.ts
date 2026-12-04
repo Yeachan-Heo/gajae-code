@@ -37,6 +37,7 @@ import {
 } from "./model-thinking";
 import type { BedrockOptions } from "./providers/amazon-bedrock";
 import type { AnthropicOptions } from "./providers/anthropic";
+import type { AntigravityAcpOptions } from "./providers/antigravity-acp";
 import {
 	hasAwsInstanceProfileCredentialSource,
 	hasResolvableAwsProfileSource,
@@ -57,6 +58,7 @@ import type { OpenAICompletionsOptions } from "./providers/openai-completions";
 // the dynamically imported inner stream into it.
 import {
 	streamAnthropic,
+	streamAntigravityAcp,
 	streamAzureOpenAIResponses,
 	streamBedrock,
 	streamCursor,
@@ -103,6 +105,7 @@ function isBuiltInApi(api: Api): boolean {
 		case "ollama-chat":
 		case "cursor-agent":
 		case "devin-acp":
+		case "antigravity-acp":
 		case "kiro-codewhisperer-stream":
 			return true;
 		default:
@@ -600,6 +603,14 @@ export function stream<TApi extends Api>(
 	} else if (model.api === "devin-acp") {
 		// Devin authenticates through its own CLI, so there is no GJC API key to resolve.
 		return streamDevinAcp(model as Model<"devin-acp">, context, (options || {}) as DevinAcpOptions, onStreamCreated);
+	} else if (model.api === "antigravity-acp") {
+		// Antigravity CLI authenticates through `agy` / `agy acp --login` (or env), so no GJC key is needed.
+		return streamAntigravityAcp(
+			model as Model<"antigravity-acp">,
+			context,
+			(options || {}) as AntigravityAcpOptions,
+			onStreamCreated,
+		);
 	}
 
 	const apiKey =
@@ -1063,6 +1074,11 @@ function dispatchStreamSimple<TApi extends Api>(
 		const providerOptions = mapOptionsForApi(model, options, undefined);
 		const events = stream(model, context, providerOptions, options?.onStreamCreated);
 		return events;
+	} else if (model.api === "antigravity-acp") {
+		// Antigravity CLI owns its credentials (`agy`); no GJC API key is required.
+		const providerOptions = mapOptionsForApi(model, options, undefined);
+		const events = stream(model, context, providerOptions, options?.onStreamCreated);
+		return events;
 	}
 
 	const apiKey = options?.apiKey || getEnvApiKey(model.provider, options?.endpointConfiguration);
@@ -1288,6 +1304,7 @@ function mapOptionsForApi<TApi extends Api>(
 		providerSessionId: options?.providerSessionId,
 		providerSessionState: options?.providerSessionState,
 		devinAcp: options?.devinAcp,
+		antigravityAcp: options?.antigravityAcp,
 		onPayload: options?.onPayload,
 		onResponse: options?.onResponse,
 		onStreamCreated: options?.onStreamCreated,
@@ -1580,6 +1597,12 @@ function mapOptionsForApi<TApi extends Api>(
 		case "devin-acp":
 			return castApi<"devin-acp">({
 				...base,
+			});
+
+		case "antigravity-acp":
+			return castApi<"antigravity-acp">({
+				...base,
+				reasoning: options?.disableReasoning ? undefined : options?.reasoning,
 			});
 
 		case "kiro-codewhisperer-stream":

@@ -33,6 +33,7 @@ import {
 } from "../utils/idle-iterator";
 import type { BedrockOptions } from "./amazon-bedrock";
 import type { AnthropicOptions } from "./anthropic";
+import type { AntigravityAcpOptions } from "./antigravity-acp";
 import type { AzureOpenAIResponsesOptions } from "./azure-openai-responses";
 import type { CursorOptions } from "./cursor";
 import type { DevinAcpOptions } from "./devin-acp";
@@ -147,6 +148,14 @@ interface DevinAcpProviderModule {
 	) => AssistantMessageEventStream;
 }
 
+interface AntigravityAcpProviderModule {
+	streamAntigravityAcp: (
+		model: Model<"antigravity-acp">,
+		context: Context,
+		options: AntigravityAcpOptions,
+	) => AssistantMessageEventStream;
+}
+
 interface BedrockProviderModule {
 	streamBedrock: (
 		model: Model<"bedrock-converse-stream">,
@@ -177,6 +186,7 @@ let openAIResponsesProviderModulePromise: Promise<LazyProviderModule<"openai-res
 let ollamaProviderModulePromise: Promise<LazyProviderModule<"ollama-chat">> | undefined;
 let cursorProviderModulePromise: Promise<LazyProviderModule<"cursor-agent">> | undefined;
 let devinAcpProviderModulePromise: Promise<LazyProviderModule<"devin-acp">> | undefined;
+let antigravityAcpProviderModulePromise: Promise<LazyProviderModule<"antigravity-acp">> | undefined;
 let bedrockProviderModuleOverride: LazyProviderModule<"bedrock-converse-stream"> | undefined;
 let kiroCodeWhispererProviderModulePromise: Promise<LazyProviderModule<"kiro-codewhisperer-stream">> | undefined;
 let bedrockProviderModulePromise: Promise<LazyProviderModule<"bedrock-converse-stream">> | undefined;
@@ -466,6 +476,14 @@ function loadDevinAcpProviderModule(): Promise<LazyProviderModule<"devin-acp">> 
 	return devinAcpProviderModulePromise;
 }
 
+function loadAntigravityAcpProviderModule(): Promise<LazyProviderModule<"antigravity-acp">> {
+	antigravityAcpProviderModulePromise ||= Promise.resolve().then(() => {
+		const provider = require("./antigravity-acp") as AntigravityAcpProviderModule;
+		return { stream: provider.streamAntigravityAcp };
+	});
+	return antigravityAcpProviderModulePromise;
+}
+
 function loadBedrockProviderModule(): Promise<LazyProviderModule<"bedrock-converse-stream">> {
 	if (bedrockProviderModuleOverride) {
 		return Promise.resolve(bedrockProviderModuleOverride);
@@ -499,6 +517,7 @@ export const PROVIDER_RUNTIME_DESCRIPTORS: readonly ProviderRuntimeDescriptor<Ap
 	{ api: "ollama-chat", load: loadOllamaProviderModule },
 	{ api: "cursor-agent", load: loadCursorProviderModule },
 	{ api: "devin-acp", load: loadDevinAcpProviderModule },
+	{ api: "antigravity-acp", load: loadAntigravityAcpProviderModule },
 	{ api: "kiro-codewhisperer-stream", load: loadKiroCodeWhispererProviderModule },
 	{ api: "bedrock-converse-stream", load: loadBedrockProviderModule },
 ] as readonly ErasedProviderRuntimeDescriptor[];
@@ -543,6 +562,7 @@ export const streamOpenAIResponses = createLazyStream(
 );
 export const streamCursor = createLazyStream(loadCursorProviderModule, PROVIDER_OWNED_STREAM_WATCHDOG);
 export const streamDevinAcp = createLazyStream(loadDevinAcpProviderModule, PROVIDER_OWNED_STREAM_WATCHDOG);
+export const streamAntigravityAcp = createLazyStream(loadAntigravityAcpProviderModule, PROVIDER_OWNED_STREAM_WATCHDOG);
 export const streamOllama = createLazyStream(loadOllamaProviderModule);
 
 export const streamBedrock = createLazyStream(loadBedrockProviderModule);

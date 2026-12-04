@@ -8,7 +8,8 @@
  */
 
 import { createHash } from "node:crypto";
-import { getBundledModels, getBundledProviders, type Model } from "@gajae-code/ai/core";
+import type { Model } from "@gajae-code/ai/core";
+import { getBundledModels, getBundledProviders } from "@gajae-code/ai/models";
 import {
 	AUTOROUTING_SELECTOR_PATTERN,
 	AUTOROUTING_TIERS,
@@ -6863,7 +6864,7 @@ export function collectTierMapValidationIssues(
 	return issues;
 }
 
-/** Validate a curation map at module load or a caller-provided test boundary. */
+/** Validate a curation map explicitly in tests, CI gates, or a caller-provided boundary. */
 export function validateTierMap(
 	input: AutoroutingCuratedTierMap | CuratedTierLabels,
 	catalog?: readonly Model[],
@@ -6878,5 +6879,3 @@ export function validateTierMap(
 
 export const validateCuratedTierMap = validateTierMap;
 export const assertValidTierMap = validateTierMap;
-
-validateTierMap(CURATED_TIER_MAP);

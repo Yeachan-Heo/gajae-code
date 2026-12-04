@@ -151,6 +151,7 @@ modelBindings:
 - `ollama-chat`
 - `cursor-agent`
 - `devin-acp`
+- `antigravity-acp`
 - `kiro-codewhisperer-stream`
 
 
@@ -883,6 +884,10 @@ authentication belongs to the CLI (`devin auth login`).
 See [Devin CLI provider (ACP)](./devin-provider.md) for the full boundary: which
 GJC surfaces apply to a Devin turn, the tool-call permission policy
 (`GJC_DEVIN_PERMISSION_MODE`), and billing.
+
+### Antigravity CLI (`agy`) via Inverted MCP Tool-Yield ACP Bridge
+
+`agy` (Google Antigravity CLI) integrates over `agy acp` using the `antigravity-acp` API and is also credentialless (`allowUnauthenticated: true`, no API key stored in GJC). Unlike pure agent-level providers, `agy` defaults to `"bridge"` mode, which isolates Antigravity's built-in tools and exposes GJC's own tools over a token-authenticated loopback HTTP MCP server that yields tool calls directly back into GJC's agent loop — making `agy` compatible with `/model <role> agy/<model>:<effort>` for every role (`default`, `executor`, `architect`, `planner`, `critic`), GJC hooks/permissions, and maintenance calls. Setting `GJC_AGY_MODE=agent` switches `agy` to native agent-level execution. See [Antigravity CLI provider (ACP)](./antigravity-acp-provider.md).
 
 ## Auth and API key resolution order
 

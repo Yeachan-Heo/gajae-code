@@ -547,6 +547,42 @@ describe("SDK secure-local provider setup controls", () => {
 		});
 	});
 
+	for (const source of ["models.yml", "env"] as const) {
+		it.each(["?", "#", "?#"])(`round-trips empty endpoint delimiters from ${source}: %s`, async suffix => {
+			const provider = "ollama";
+			const initial = (await controls.execute("provider.endpoint.get", { provider })) as ProviderEndpointState;
+			const baseUrl = initial.values.baseUrl!;
+			if (source === "env") process.env.OLLAMA_BASE_URL = baseUrl + suffix;
+			else await Bun.write(modelsPath, YAML.stringify({ providers: { [provider]: { baseUrl: baseUrl + suffix } } }));
+
+			const shown = (await controls.execute("provider.endpoint.get", { provider })) as ProviderEndpointState;
+			expect(shown.source).toEqual({ baseUrl: source });
+			expect(await controls.execute("provider.endpoint.set", { provider, values: shown.values })).toMatchObject({
+				saved: true,
+			});
+			expect(shown.values).toEqual({ baseUrl });
+			expect((await models())[provider]?.baseUrl).toBe(baseUrl);
+		});
+	}
+
+	it.each([
+		"?",
+		"#",
+		"?#",
+		"?tenant=value",
+		"#section",
+	])("refuses endpoint delimiters in setter input: %s", async suffix => {
+		const provider = "ollama";
+		const initial = (await controls.execute("provider.endpoint.get", { provider })) as ProviderEndpointState;
+		await expect(
+			controls.execute("provider.endpoint.set", {
+				provider,
+				values: { baseUrl: initial.values.baseUrl + suffix },
+			}),
+		).rejects.toMatchObject({ code: "invalid_input" });
+		expect(await Bun.file(modelsPath).exists()).toBe(false);
+	});
+
 	it("writes each endpoint shape the registry loader needs", async () => {
 		const set = (provider: string, values: Record<string, string>) =>
 			controls.execute("provider.endpoint.set", { provider, values });
