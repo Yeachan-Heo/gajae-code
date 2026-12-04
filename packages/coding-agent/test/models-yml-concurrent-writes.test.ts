@@ -3,6 +3,7 @@ import * as syncFs from "node:fs";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { parseSetupArgs, runSetupCommand } from "@gajae-code/coding-agent/cli/setup-cli";
 import * as fileLock from "@gajae-code/coding-agent/config/file-lock";
 import { ModelRegistry } from "@gajae-code/coding-agent/config/model-registry";
 import type { ModelProfileConfig } from "@gajae-code/coding-agent/config/models-config-schema";
@@ -154,5 +155,71 @@ describe("concurrent models.yml writers", () => {
 		expect(failure).toBeInstanceOf(Error);
 		expect((failure as Error).message).toBe("Model settings are being saved; try again in a moment.");
 		expect((failure as Error).message).not.toContain(dir);
+	});
+
+	describe("relative models path", () => {
+		const relativePath = path.join("nested", "models.yml");
+		const nestedDocument = async () =>
+			YAML.parse(await Bun.file(path.join(dir, relativePath)).text()) as {
+				providers?: Record<string, { baseUrl?: string }>;
+				profiles?: Record<string, { display_name?: string }>;
+			};
+
+		beforeEach(() => {
+			const cwd = process.cwd();
+			process.chdir(dir);
+			restore.push(() => process.chdir(cwd));
+		});
+
+		it("saves, renames and deletes a custom profile relative to the working directory", async () => {
+			const relative = new ModelRegistry(auth, relativePath, Settings.isolated(), { automaticRefresh: false });
+			try {
+				await relative.saveCustomModelProfile("relative", profile);
+				expect((await nestedDocument()).profiles?.relative?.display_name).toBe("Concurrent");
+				await relative.renameCustomModelProfile("relative", "Renamed");
+				expect((await nestedDocument()).profiles?.relative?.display_name).toBe("Renamed");
+				await relative.deleteCustomModelProfile("relative");
+				expect((await nestedDocument()).profiles).toBeUndefined();
+			} finally {
+				await relative.dispose();
+			}
+		});
+
+		it("configures a provider from `gjc setup provider --models-path <relative>`", async () => {
+			const output: string[] = [];
+			const write = spyOn(process.stdout, "write").mockImplementation(chunk => {
+				output.push(String(chunk));
+				return true;
+			});
+			restore.push(() => write.mockRestore());
+			const exit = spyOn(process, "exit").mockImplementation((code?: string | number | null): never => {
+				throw new Error(`setup exited with ${code}: ${output.join("")}`);
+			});
+			restore.push(() => exit.mockRestore());
+			const parsed = parseSetupArgs([
+				"setup",
+				"provider",
+				"--compat",
+				"openai",
+				"--provider",
+				"relative-provider",
+				"--base-url",
+				"https://relative.example.test/v1",
+				"--api-key-env",
+				"RELATIVE_PROVIDER_KEY",
+				"--model",
+				"relative-model",
+				"--models-path",
+				relativePath,
+				"--json",
+			]);
+			if (!parsed) throw new Error("setup provider arguments did not parse");
+			await runSetupCommand(parsed);
+			expect((await nestedDocument()).providers?.["relative-provider"]?.baseUrl).toBe(
+				"https://relative.example.test/v1",
+			);
+			const result = JSON.parse(output.join("")) as { modelsPath: string };
+			expect(result.modelsPath).toBe(path.join(process.cwd(), relativePath));
+		});
 	});
 });

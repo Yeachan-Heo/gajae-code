@@ -1,4 +1,6 @@
+import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
+import * as fsSync from "node:fs";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -18,7 +20,7 @@ import {
 	ProviderSetupControls,
 } from "@gajae-code/coding-agent/sdk/provider-setup-controls";
 import { AgentSession } from "@gajae-code/coding-agent/session/agent-session";
-import { AuthStorage } from "@gajae-code/coding-agent/session/auth-storage";
+import { AuthStorage, SqliteAuthCredentialStore } from "@gajae-code/coding-agent/session/auth-storage";
 import { SessionManager } from "@gajae-code/coding-agent/session/session-manager";
 import { hookFetch } from "@gajae-code/utils";
 import { YAML } from "bun";
@@ -646,9 +648,14 @@ describe("SDK secure-local provider setup controls", () => {
 			modelBindings: { modelRoles: { default: "my-proxy/m1" } },
 		};
 		await Bun.write(modelsPath, YAML.stringify(original, null, 2));
+		// A header may carry a credential, so moving the entry to another origin needs confirmation.
+		await expect(
+			controls.execute("provider.endpoint.set", { provider: "ollama", values: { baseUrl: "http://127.0.0.1:2" } }),
+		).rejects.toMatchObject({ code: "credential_rebind_required" });
 		await controls.execute("provider.endpoint.set", {
 			provider: "ollama",
 			values: { baseUrl: "http://127.0.0.1:2" },
+			keepStoredKey: true,
 		});
 		const written = YAML.parse(await Bun.file(modelsPath).text()) as typeof original;
 		expect(written.providers["my-proxy"]).toEqual(original.providers["my-proxy"]);
@@ -692,6 +699,154 @@ describe("SDK secure-local provider setup controls", () => {
 		await first;
 		await controls.close();
 		await expect(controls.execute("provider.presets.list", {})).rejects.toMatchObject({ code: "resource_gone" });
+	});
+
+	it("starts no online discovery when retired during the offline reload after a save", async () => {
+		const inside = Promise.withResolvers<void>();
+		const gate = Promise.withResolvers<void>();
+		const offline = spyOn(registry, "refresh").mockImplementation(async mode => {
+			refreshModes.push(mode ?? "default");
+			inside.resolve();
+			await gate.promise;
+		});
+		restore.push(() => offline.mockRestore());
+		const pending = controls
+			.execute("provider.endpoint.set", { provider: "ollama", values: { baseUrl: "http://127.0.0.1:3333" } })
+			.catch((error: unknown) => error);
+		await inside.promise;
+		// Retirement closes the control (it waits for the in-flight save, so release it meanwhile).
+		const closing = controls.close();
+		gate.resolve();
+		await closing;
+		await pending;
+		expect(refreshModes).toEqual(["offline"]);
+	});
+
+	it("asks to confirm any origin change and refuses a pasted key on a broker-backed store", async () => {
+		await Bun.write(modelsPath, "providers:\n  litellm:\n    baseUrl: https://first.litellm.example.test/v1\n");
+		// A snapshot-backed store, like the credential broker client: inventory answers from the last
+		// snapshot until refreshSnapshot is called.
+		const inner = await SqliteAuthCredentialStore.open(path.join(dir, "auth.db"));
+		let snapshot = inner.listCredentialInventory();
+		const snapshotStore = new Proxy(inner, {
+			get(target, key) {
+				if (key === "refreshSnapshot")
+					return async () => {
+						snapshot = target.listCredentialInventory();
+					};
+				if (key === "listCredentialInventory")
+					return (provider?: string) =>
+						snapshot.filter(row => provider === undefined || row.provider === provider);
+				const value = Reflect.get(target, key, target);
+				return typeof value === "function" ? value.bind(target) : value;
+			},
+		});
+		const brokerAuth = new AuthStorage(snapshotStore, { configValueResolver: resolveConfigValue });
+		await brokerAuth.reload();
+		const brokerRegistry = new ModelRegistry(brokerAuth, modelsPath, Settings.isolated(), {
+			automaticRefresh: false,
+		});
+		const refresh = spyOn(brokerRegistry, "refresh").mockResolvedValue(undefined);
+		const refreshProvider = spyOn(brokerRegistry, "refreshProvider").mockResolvedValue(undefined);
+		restore.push(
+			() => refresh.mockRestore(),
+			() => refreshProvider.mockRestore(),
+		);
+		const brokerSession = new AgentSession({
+			agent: new Agent({ initialState: { systemPrompt: ["Test"], tools: [], messages: [] } }),
+			sessionManager: SessionManager.inMemory(),
+			settings: Settings.isolated(),
+			modelRegistry: brokerRegistry,
+		});
+		const brokerControls = new ProviderSetupControls(brokerSession);
+		// Another client may store a key at any time; this client's snapshot catches up only later.
+		const peer = await AuthStorage.create(path.join(dir, "auth.db"));
+		expect(brokerAuth.listCredentialInventory("litellm")).toHaveLength(0);
+		try {
+			const before = await Bun.file(modelsPath).text();
+			const second = { provider: "litellm", values: { baseUrl: "https://second.litellm.example.test/v1" } };
+			// No key is visible, yet an origin change needs confirmation...
+			await expect(brokerControls.execute("provider.endpoint.set", second)).rejects.toMatchObject({
+				code: "credential_rebind_required",
+			});
+			process.env.LITELLM_API_KEY = "env-litellm";
+			await expect(
+				brokerControls.execute("provider.preset.add", {
+					presetId: "litellm",
+					baseUrl: "https://third.litellm.example.test/v1",
+					replace: true,
+				}),
+			).rejects.toMatchObject({ code: "credential_rebind_required" });
+			// ...and a pasted key is refused before anything is written.
+			await expect(
+				brokerControls.execute("provider.preset.add", {
+					presetId: "litellm",
+					baseUrl: "https://first.litellm.example.test/v1",
+					apiKey: "sk-pasted",
+					replace: true,
+				}),
+			).rejects.toMatchObject({ code: "unavailable" });
+			expect(await Bun.file(modelsPath).text()).toBe(before);
+			await peer.set("litellm", { type: "api_key", key: "sk-peer" });
+			// A confirmed change saves; the key stays where the caller said it may be used.
+			expect(
+				await brokerControls.execute("provider.endpoint.set", { ...second, keepStoredKey: true }),
+			).toMatchObject({ saved: true });
+		} finally {
+			await brokerControls.close();
+			await brokerSession.dispose();
+			peer.close();
+			brokerAuth.close();
+		}
+	});
+
+	it("saves a pasted key when the provider's only sign-in is disabled", async () => {
+		await auth.set("minimax-code", {
+			type: "oauth",
+			access: "oauth-access",
+			refresh: "oauth-refresh",
+			expires: Date.now() + 60_000,
+		});
+		const [row] = auth.listCredentialInventory("minimax-code");
+		expect(auth.disableCredentialById(row!.id, "test")).toBe(true);
+		await controls.execute("provider.preset.add", { presetId: "minimax", apiKey: "sk-after-disabled" });
+		expect(auth.get("minimax-code")).toMatchObject({ type: "api_key", key: "sk-after-disabled" });
+	});
+
+	it("writes endpoints and presets for a session whose models path is relative", async () => {
+		const cwd = process.cwd();
+		process.chdir(dir);
+		restore.push(() => process.chdir(cwd));
+		const relativePath = path.join("nested", "models.yml");
+		const relativeRegistry = new ModelRegistry(auth, relativePath, Settings.isolated(), { automaticRefresh: false });
+		const refresh = spyOn(relativeRegistry, "refresh").mockResolvedValue(undefined);
+		const refreshProvider = spyOn(relativeRegistry, "refreshProvider").mockResolvedValue(undefined);
+		restore.push(
+			() => refresh.mockRestore(),
+			() => refreshProvider.mockRestore(),
+		);
+		const relativeSession = new AgentSession({
+			agent: new Agent({ initialState: { systemPrompt: ["Test"], tools: [], messages: [] } }),
+			sessionManager: SessionManager.inMemory(),
+			settings: Settings.isolated(),
+			modelRegistry: relativeRegistry,
+		});
+		const relativeControls = new ProviderSetupControls(relativeSession);
+		try {
+			await relativeControls.execute("provider.endpoint.set", {
+				provider: "ollama",
+				values: { baseUrl: "http://127.0.0.1:3333" },
+			});
+			await relativeControls.execute("provider.preset.add", { presetId: "minimax", apiKey: "sk-relative" });
+			const written = YAML.parse(await Bun.file(path.join(dir, relativePath)).text()) as {
+				providers: Record<string, Record<string, unknown>>;
+			};
+			expect(written.providers.ollama?.baseUrl).toBe("http://127.0.0.1:3333");
+			expect(written.providers["minimax-code"]?.baseUrl).toBe("https://api.minimax.io/v1");
+		} finally {
+			await relativeControls.close();
+			await relativeSession.dispose();
+		}
 	});
 
 	describe("refreshing the changed provider's catalog against its new address", () => {
@@ -810,7 +965,16 @@ describe("SDK secure-local provider setup controls", () => {
 			process.env.LITELLM_API_KEY = "sk-lite";
 			const server = modelsServer(["lite-1"]);
 			try {
-				await controls.execute("provider.preset.add", { presetId: "litellm", baseUrl: server.baseUrl });
+				// The env key would go to this address instead of the default one: confirmed, it does.
+				await expect(
+					controls.execute("provider.preset.add", { presetId: "litellm", baseUrl: server.baseUrl }),
+				).rejects.toMatchObject({ code: "credential_rebind_required" });
+				expect(server.seen).toEqual([]);
+				await controls.execute("provider.preset.add", {
+					presetId: "litellm",
+					baseUrl: server.baseUrl,
+					keepStoredKey: true,
+				});
 				expect(server.seen).toEqual(["/v1/models Bearer sk-lite"]);
 				expect(ids("litellm")).toContain("lite-1");
 				expect(cacheRow("litellm")?.ids).toEqual(["lite-1"]);
@@ -1165,7 +1329,7 @@ describe("SDK secure-local provider setup controls", () => {
 			await expect(replace("https://new.example.test/v1", "sk-new")).rejects.toMatchObject({
 				code: "credential_rebind_required",
 				message:
-					"This provider has a saved key for its current address. Remove the saved key first, then add the provider again.",
+					"This provider has a key for its current address. Confirm that the key should also be used with the new address.",
 			});
 			expect(await currentBaseUrl()).toBe("https://old.example.test/v1");
 			expect(auth.get("my-gw")).toEqual({ type: "api_key", key: "sk-old" });
@@ -1300,15 +1464,19 @@ describe("SDK secure-local provider setup controls", () => {
 				replace: true,
 			}),
 		).rejects.toMatchObject({ code: "credential_rebind_required" });
-		// ...while a replace with a new key stores that key for the new address.
-		expect(
-			await controls.execute("provider.preset.add", {
-				presetId: "litellm",
-				baseUrl: "https://b.litellm.example.test/v1",
-				apiKey: "sk-new-for-b",
-				replace: true,
-			}),
-		).toMatchObject({ saved: true });
+		// ...as does a replace with a new key while that env key is set (the entry resolves it until the
+		// pasted key is stored); without it, the new key is simply stored for the new address.
+		const pasted = {
+			presetId: "litellm",
+			baseUrl: "https://b.litellm.example.test/v1",
+			apiKey: "sk-new-for-b",
+			replace: true,
+		};
+		await expect(controls.execute("provider.preset.add", pasted)).rejects.toMatchObject({
+			code: "credential_rebind_required",
+		});
+		delete process.env.LITELLM_API_KEY;
+		expect(await controls.execute("provider.preset.add", pasted)).toMatchObject({ saved: true });
 	});
 
 	it("compares a stored key's move against the endpoint in effect (Azure: env ahead of models.yml)", async () => {
@@ -1346,6 +1514,156 @@ describe("SDK secure-local provider setup controls", () => {
 		expect(await controls.execute("provider.endpoint.set", remote)).toMatchObject({ saved: true });
 		expect((await models()).vllm).toMatchObject({ baseUrl: "https://gpu.example.test/v1" });
 		expect((await models()).vllm?.auth).toBeUndefined();
+	});
+
+	it("counts the provider's env key when a stored key command yields nothing, as the runtime does", async () => {
+		useRealRefresh();
+		const server = modelsServer(["vllm-env"]);
+		try {
+			await auth.set("vllm", { type: "api_key", key: "!exit 3" });
+			process.env.VLLM_API_KEY = "sk-vllm-env";
+			// A remote address saves...
+			expect(
+				await controls.execute("provider.endpoint.set", {
+					provider: "vllm",
+					values: { baseUrl: "https://gpu.example.test/v1" },
+					keepStoredKey: true,
+				}),
+			).toMatchObject({ saved: true });
+			// ...and a loopback one gets no auth: none, so discovery sends the env key.
+			expect(
+				await controls.execute("provider.endpoint.set", {
+					provider: "vllm",
+					values: { baseUrl: server.baseUrl },
+					keepStoredKey: true,
+				}),
+			).toMatchObject({ saved: true, catalogRefreshed: true });
+			expect((await models()).vllm?.auth).toBeUndefined();
+			expect(server.seen).toContain("/v1/models Bearer sk-vllm-env");
+		} finally {
+			server.server.stop(true);
+		}
+	});
+
+	it("asks to confirm an endpoint move when only the provider's env key or a runtime key would follow it", async () => {
+		const remote = { provider: "vllm", values: { baseUrl: "https://gpu.example.test/v1" } };
+		// No stored row and no models.yml key: the env key alone would go to the new origin.
+		process.env.VLLM_API_KEY = "sk-vllm-env";
+		await expect(controls.execute("provider.endpoint.set", remote)).rejects.toMatchObject({
+			code: "credential_rebind_required",
+		});
+		expect(await Bun.file(modelsPath).exists()).toBe(false);
+		delete process.env.VLLM_API_KEY;
+		// The same for a runtime override.
+		auth.setRuntimeApiKey("vllm", "sk-vllm-runtime");
+		await expect(controls.execute("provider.endpoint.set", remote)).rejects.toMatchObject({
+			code: "credential_rebind_required",
+		});
+		expect(await Bun.file(modelsPath).exists()).toBe(false);
+		// Confirmed, the move saves.
+		expect(await controls.execute("provider.endpoint.set", { ...remote, keepStoredKey: true })).toMatchObject({
+			saved: true,
+		});
+		expect((await models()).vllm).toMatchObject({ baseUrl: "https://gpu.example.test/v1" });
+		// Same origin, another path: not a move, no confirmation.
+		expect(
+			await controls.execute("provider.endpoint.set", {
+				provider: "vllm",
+				values: { baseUrl: "https://gpu.example.test/v2" },
+			}),
+		).toMatchObject({ saved: true });
+	});
+
+	it("asks to confirm a preset add that would send the env key to another origin, first add or replace", async () => {
+		process.env.LITELLM_API_KEY = "sk-litellm-env";
+		const a = "https://a.litellm.example.test/v1";
+		const b = "https://b.litellm.example.test/v1";
+		const rebind = { code: "credential_rebind_required" };
+		// A first add away from the default address would send the env key there.
+		await expect(controls.execute("provider.preset.add", { presetId: "litellm", baseUrl: a })).rejects.toMatchObject(
+			rebind,
+		);
+		expect(await Bun.file(modelsPath).exists()).toBe(false);
+		// At the default address it is not a move; confirmed, the add saves anywhere.
+		expect(
+			await controls.execute("provider.preset.add", { presetId: "litellm", baseUrl: "http://localhost:4000/v1" }),
+		).toMatchObject({ saved: true, credential: "environment" });
+		expect(
+			await controls.execute("provider.preset.add", {
+				presetId: "litellm",
+				baseUrl: a,
+				replace: true,
+				keepStoredKey: true,
+			}),
+		).toMatchObject({ saved: true, credential: "environment" });
+		// A keyless replace at another origin, whatever the replaced entry declared, sends the env key on.
+		const before = await Bun.file(modelsPath).text();
+		await expect(
+			controls.execute("provider.preset.add", { presetId: "litellm", baseUrl: b, replace: true }),
+		).rejects.toMatchObject(rebind);
+		expect(await Bun.file(modelsPath).text()).toBe(before);
+		// With a pasted key too: until that key is stored, after the commit, the entry resolves the env key.
+		const pasted = { presetId: "litellm", baseUrl: b, replace: true, apiKey: "sk-litellm-pasted" };
+		await expect(controls.execute("provider.preset.add", pasted)).rejects.toMatchObject(rebind);
+		expect(await Bun.file(modelsPath).text()).toBe(before);
+		expect(await controls.execute("provider.preset.add", { ...pasted, keepStoredKey: true })).toMatchObject({
+			saved: true,
+			credential: "stored",
+		});
+	});
+
+	it("counts a runtime key where a stored key command yields nothing, and moves it only with confirmation", async () => {
+		await auth.set("vllm", { type: "api_key", key: "!exit 3" });
+		auth.setRuntimeApiKey("vllm", "sk-vllm-runtime");
+		const remote = { provider: "vllm", values: { baseUrl: "https://gpu.example.test/v1" } };
+		// The runtime key outranks the failing stored one, so the remote endpoint has a key, and it moves
+		// there only once confirmed...
+		await expect(controls.execute("provider.endpoint.set", remote)).rejects.toMatchObject({
+			code: "credential_rebind_required",
+		});
+		expect(await controls.execute("provider.endpoint.set", { ...remote, keepStoredKey: true })).toMatchObject({
+			saved: true,
+		});
+		// ...and it follows even a replace with a pasted key, so that needs confirmation too.
+		await controls.execute("provider.custom.add", {
+			id: "rt-gw",
+			compatibility: "openai",
+			baseUrl: "https://old.rt.example.test/v1",
+			apiKey: "sk-rt-old",
+			models: ["m"],
+		});
+		await auth.remove("rt-gw");
+		auth.setRuntimeApiKey("rt-gw", "sk-rt-runtime");
+		await expect(
+			controls.execute("provider.custom.add", {
+				id: "rt-gw",
+				compatibility: "openai",
+				baseUrl: "https://new.rt.example.test/v1",
+				apiKey: "sk-rt-new",
+				models: ["m"],
+				replace: true,
+			}),
+		).rejects.toMatchObject({ code: "credential_rebind_required" });
+	});
+
+	it("asks to confirm an endpoint move for an entry that sends headers or request-transform fields", async () => {
+		const rebind = { code: "credential_rebind_required" };
+		const move = (baseUrl: string) =>
+			controls.execute("provider.endpoint.set", { provider: "litellm", values: { baseUrl } });
+		for (const fields of [
+			{ headers: { Authorization: "Bearer sk-in-header" } },
+			{ requestTransform: { setHeaders: { Authorization: "Bearer sk-in-transform" } } },
+			{ requestTransform: { extraBody: { api_key: "sk-in-body" } } },
+			{ modelOverrides: { m: { requestTransform: { setHeaders: { "X-Key": "sk-in-override" } } } } },
+		]) {
+			await Bun.write(
+				modelsPath,
+				YAML.stringify({ providers: { litellm: { baseUrl: "https://a.litellm.example.test/v1", ...fields } } }),
+			);
+			await expect(move("https://b.litellm.example.test/v1")).rejects.toMatchObject(rebind);
+			// Same origin is not a move.
+			expect(await move("https://a.litellm.example.test/v2")).toMatchObject({ saved: true });
+		}
 	});
 
 	it("runs stored key commands only before the models.yml lock; a row added inside it counts as no key", async () => {
@@ -1432,16 +1750,152 @@ describe("SDK secure-local provider setup controls", () => {
 		}
 
 		it("sees a key stored while an add waits for the lock and refuses the move", async () => {
-			process.env.LITELLM_API_KEY = "env-litellm";
 			const release = await holdLock();
+			// A pasted key: only the stored row that arrives while the add waits counts.
 			const pending = controls
-				.execute("provider.preset.add", { presetId: "litellm", baseUrl: "https://b.example.test/v1" })
+				.execute("provider.preset.add", {
+					presetId: "litellm",
+					baseUrl: "https://b.example.test/v1",
+					apiKey: "sk-litellm-pasted",
+				})
 				.catch((error: unknown) => error);
 			await Bun.sleep(20);
 			await auth.set("litellm", { type: "api_key", key: "sk-arrived-during-wait" });
 			await release();
 			expect(await pending).toMatchObject({ code: "credential_rebind_required" });
 			expect(await Bun.file(modelsPath).exists()).toBe(false);
+		});
+
+		/** Store a key for `provider` once the models.yml temp file is opened: after the in-lock decision, before the rename. */
+		function storeKeyBeforeRename(provider: string): void {
+			const open = fs.open;
+			let stored = false;
+			const openSpy = spyOn(fs, "open").mockImplementation(async (file, ...rest) => {
+				if (!stored && String(file).endsWith(".tmp")) {
+					stored = true;
+					await auth.set(provider, { type: "api_key", key: "sk-arrived-before-rename" });
+				}
+				return open(file, ...rest);
+			});
+			restore.push(() => openSpy.mockRestore());
+		}
+
+		it("refuses an endpoint move when a key is stored after its check and before the rename", async () => {
+			// Without a concurrent key the move saves...
+			const first = "https://first.litellm.example.test/v1";
+			expect(
+				await controls.execute("provider.endpoint.set", { provider: "litellm", values: { baseUrl: first } }),
+			).toMatchObject({ saved: true });
+			const before = await Bun.file(modelsPath).text();
+			// ...but a key landing between the decision and the commit refuses it, leaving models.yml as it was.
+			storeKeyBeforeRename("litellm");
+			await expect(
+				controls.execute("provider.endpoint.set", {
+					provider: "litellm",
+					values: { baseUrl: "https://second.litellm.example.test/v1" },
+				}),
+			).rejects.toMatchObject({ code: "credential_rebind_required" });
+			expect(await Bun.file(modelsPath).text()).toBe(before);
+		});
+
+		it("refuses a preset add when a key is stored after its check and before the rename", async () => {
+			// A pasted key: no env key or entry counts, only the stored row that arrives.
+			storeKeyBeforeRename("litellm");
+			await expect(
+				controls.execute("provider.preset.add", {
+					presetId: "litellm",
+					baseUrl: "https://b.example.test/v1",
+					apiKey: "sk-litellm-pasted",
+				}),
+			).rejects.toMatchObject({ code: "credential_rebind_required" });
+			expect(await Bun.file(modelsPath).exists()).toBe(false);
+		});
+
+		/**
+		 * Record, at each models.yml rename, whether another connection could start a credential write
+		 * then: it can't while the store's write lock is held.
+		 */
+		function probeCredentialLockAtRename(): boolean[] {
+			const lockedAtRename: boolean[] = [];
+			const rename = fsSync.renameSync;
+			const renameSpy = spyOn(fsSync, "renameSync").mockImplementation((from, to) => {
+				if (String(to).endsWith("models.yml") && String(from).endsWith(".tmp")) {
+					const peer = new Database(path.join(dir, "auth.db"));
+					try {
+						peer.run("PRAGMA busy_timeout = 0");
+						peer.run("BEGIN IMMEDIATE");
+						peer.run("ROLLBACK");
+						lockedAtRename.push(false);
+					} catch (error) {
+						// Only "the database is locked" counts; any other failure fails the probe.
+						lockedAtRename.push((error as { code?: unknown }).code === "SQLITE_BUSY");
+					} finally {
+						peer.close();
+					}
+				}
+				return rename(from, to);
+			});
+			restore.push(() => renameSpy.mockRestore());
+			return lockedAtRename;
+		}
+
+		it("renames models.yml while no other process can commit a credential", async () => {
+			const lockedAtRename = probeCredentialLockAtRename();
+			expect(
+				await controls.execute("provider.endpoint.set", {
+					provider: "litellm",
+					values: { baseUrl: "https://first.litellm.example.test/v1" },
+				}),
+			).toMatchObject({ saved: true });
+			expect(
+				await controls.execute("provider.preset.add", {
+					presetId: "litellm",
+					baseUrl: "https://first.litellm.example.test/v1",
+					apiKey: "sk-litellm-new",
+					replace: true,
+				}),
+			).toMatchObject({ saved: true });
+			// Each commit ran under the lock, so a key from another process lands before (and is checked)
+			// or after (a choice made for the committed address).
+			expect(lockedAtRename).toEqual([true, true]);
+		});
+
+		it("sends a key stored right after the commit to the new endpoint, never the previous one", async () => {
+			useRealRefresh();
+			const previous = modelsServer(["previous-model"]);
+			const next = modelsServer(["next-model"]);
+			try {
+				// The live registry still uses the implicit environment address.
+				process.env.OLLAMA_BASE_URL = previous.origin;
+				await registry.refresh("offline");
+				// Right after the commit (the rename and its recheck; here at the directory sync), before the
+				// registry reloads, a key is stored and its provider refresh starts, as `auth.apiKey.store` does.
+				const open = fs.open;
+				const directory = path.dirname(modelsPath);
+				let keyRefresh: Promise<void> | undefined;
+				const openSpy = spyOn(fs, "open").mockImplementation(async (file, ...rest) => {
+					if (!keyRefresh && String(file) === directory) {
+						await auth.set("ollama", { type: "api_key", key: "sk-stored-after-commit" });
+						keyRefresh = registry.refreshProvider("ollama", "online-if-uncached");
+					}
+					return open(file, ...rest);
+				});
+				restore.push(() => openSpy.mockRestore());
+				expect(
+					await controls.execute("provider.endpoint.set", {
+						provider: "ollama",
+						values: { baseUrl: next.origin },
+					}),
+				).toMatchObject({ saved: true });
+				expect(keyRefresh).toBeDefined();
+				await keyRefresh;
+				// Both refreshes ran on the committed entry; the previous address was never contacted.
+				expect(previous.seen).toEqual([]);
+				expect(next.seen.filter(line => line.startsWith("/api/tags"))).toHaveLength(2);
+			} finally {
+				previous.server.stop(true);
+				next.server.stop(true);
+			}
 		});
 
 		const profile: ModelProfileConfig = {

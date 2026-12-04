@@ -72,4 +72,20 @@ describe("AuthStorage.setApiKeyUnlessSignedIn (local store)", () => {
 		// The refusing store now sees the sign-in too.
 		expect(auth.listCredentialInventory("custom").some(row => row.credentialKind === "oauth")).toBe(true);
 	});
+
+	test("refuses, writing nothing, on a store without the atomic write (the broker)", async () => {
+		const inner = new SqliteAuthCredentialStore(new Database(dbPath));
+		stores.push(inner);
+		const brokerLike = new Proxy(inner, {
+			get(target, key) {
+				if (key === "replaceApiKeysIfNoSignIn") return undefined;
+				const value = Reflect.get(target, key, target);
+				return typeof value === "function" ? value.bind(target) : value;
+			},
+		});
+		const auth = new AuthStorage(brokerLike);
+		await auth.set("custom", { type: "api_key", key: "sk-old" });
+		await expect(auth.setApiKeyUnlessSignedIn("custom", "sk-new")).rejects.toThrow();
+		expect(auth.get("custom")).toEqual({ type: "api_key", key: "sk-old" });
+	});
 });

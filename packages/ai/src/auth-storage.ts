@@ -606,6 +606,12 @@ export interface AuthCredentialStore {
 	 * (a sign-in) exists, checked and written atomically. Absent on remote stores.
 	 */
 	replaceApiKeysIfNoSignIn?(provider: string, credential: ApiKeyCredential): ConditionalApiKeyReplaceResult;
+	/**
+	 * Run `fn` synchronously holding the store's write lock (an immediate transaction that writes
+	 * nothing), so no credential write from any process commits while it runs; an exception from
+	 * `fn` propagates. Absent on remote stores.
+	 */
+	withWriteLock?<T>(fn: () => T): T;
 	/** Soft-deletes every active row of `provider`. Throws when the write fails; a remote store always throws. */
 	deleteAuthCredentialsForProvider(provider: string, disabledCause: string): void;
 	getCache(key: string, options?: { includeExpired?: boolean }): string | null;
@@ -3097,6 +3103,32 @@ export class AuthStorage {
 	}
 
 	/**
+	 * Reload credentials after asking a snapshot-backed store (the credential broker) for a fresh
+	 * snapshot, so rows another client already stored are seen. For a local store this is `reload()`.
+	 */
+	async reloadFresh(): Promise<void> {
+		await this.#store.refreshSnapshot?.();
+		await this.reload();
+	}
+
+	/**
+	 * Whether the store answers from a snapshot (the credential broker): a key another client stores
+	 * becomes visible only later, and no read or write here is ordered with that client's writes.
+	 */
+	get snapshotBacked(): boolean {
+		return this.#store.refreshSnapshot !== undefined;
+	}
+
+	/**
+	 * Run `fn` synchronously while no credential write can commit, from this or any other process
+	 * sharing the local store (its write lock). A store without one (a broker) runs `fn` directly.
+	 * `fn` must not await; credential reads inside it see every committed row.
+	 */
+	underCredentialWriteLock<T>(fn: () => T): T {
+		return this.#store.withWriteLock ? this.#store.withWriteLock(fn) : fn();
+	}
+
+	/**
 	 * Acquire a store-owned provider-admission ticket when the backing store
 	 * provides one (for example, a remote broker snapshot store). Local stores
 	 * need no additional ordering and return `undefined`.
@@ -4224,8 +4256,7 @@ export class AuthStorage {
 	 * Store a pasted API key, replacing the provider's API-key rows, unless the provider has an
 	 * active sign-in (non-API-key credential); returns `false` and changes nothing in that case.
 	 * A local store decides and writes in one transaction. A store without that operation (the
-	 * broker) re-reads its credentials immediately before the replace-all write, which leaves a
-	 * small window in which a sign-in committed by another client can still be replaced.
+	 * broker) cannot order the decision with a sign-in another client commits, so it is refused.
 	 */
 	async setApiKeyUnlessSignedIn(provider: string, key: string): Promise<boolean> {
 		const storageProvider = resolveOAuthStorageProvider(provider);
@@ -4243,13 +4274,7 @@ export class AuthStorage {
 			this.#resetProviderAssignments(storageProvider);
 			return true;
 		}
-		await this.#store.refreshSnapshot?.();
-		await this.reload();
-		if (this.#getCredentialsForProvider(storageProvider).some(stored => stored.type !== "api_key")) {
-			return false;
-		}
-		await this.set(provider, credential);
-		return true;
+		throw new Error("This credential store cannot store an API key only when no sign-in exists.");
 	}
 
 	/**
@@ -9225,6 +9250,10 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 	 * credential (a sign-in). The check and the replacement share one immediate transaction, so a
 	 * sign-in another writer commits first turns this into `{ replaced: false }` and nothing changes.
 	 */
+	withWriteLock<T>(fn: () => T): T {
+		return this.#db.transaction(fn).immediate();
+	}
+
 	replaceApiKeysIfNoSignIn(provider: string, credential: ApiKeyCredential): ConditionalApiKeyReplaceResult {
 		const replace = this.#db.transaction((providerName: string, item: ApiKeyCredential) => {
 			const active = this.#listActiveByProviderStmt.all(providerName) as AuthRow[];

@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import * as fsSync from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import {
@@ -15,7 +16,7 @@ import { fetchDiscovery, isDirectLoopbackHost } from "@gajae-code/ai/utils/loopb
 import { getAgentDbPath, getAgentDir, logger } from "@gajae-code/utils";
 import { $rotatingCredentialEnv } from "@gajae-code/utils/env";
 import { YAML } from "bun";
-import type { LoadResult } from "../config/config-file";
+import { absoluteConfigPath, type LoadResult } from "../config/config-file";
 import { withFileLock } from "../config/file-lock";
 import {
 	type ModelsConfig,
@@ -143,7 +144,17 @@ export interface ProviderSetupInput {
 	 * throwing aborts the add. Lets a caller fence a decision with the commit.
 	 */
 	beforeCommit?: (current: ModelsConfig) => void | Promise<void>;
+	/** Performs the models.yml rename inside the caller's fence; see {@link ModelsConfigCommit}. */
+	commit?: ModelsConfigCommit;
 }
+
+/**
+ * The commit of a models.yml write, handed to the caller: it re-asserts its decision and calls
+ * `rename` synchronously, inside its own fence (for example the credential store's write lock), so
+ * nothing it checked can change before the new file is in place. Throwing instead of renaming leaves
+ * models.yml unchanged. The rename must happen before this returns.
+ */
+export type ModelsConfigCommit = (rename: () => void) => void;
 
 export interface ProviderSetupResult {
 	providerId: string;
@@ -732,11 +743,28 @@ async function readModelsConfig(modelsPath: string): Promise<ModelsConfig> {
 	return checked.data;
 }
 
+/** The file's bytes, or undefined when it does not exist. */
+async function readModelsConfigBytes(modelsPath: string): Promise<Uint8Array | undefined> {
+	const file = Bun.file(modelsPath);
+	return (await file.exists()) ? await file.bytes() : undefined;
+}
+
+/** Put `original` back byte for byte (removing the file when there was none), under the caller's lock. */
+async function restoreModelsConfigBytes(modelsPath: string, original: Uint8Array | undefined): Promise<void> {
+	if (!original) {
+		await fs.rm(modelsPath, { force: true });
+		return;
+	}
+	const restorePath = `${modelsPath}.${process.pid}.${randomUUID()}.restore`;
+	await fs.writeFile(restorePath, original, { mode: 0o600, flag: "wx" });
+	await fs.rename(restorePath, modelsPath);
+}
+
 async function writeModelsConfig(
 	modelsPath: string,
 	config: ModelsConfig,
 	signal?: AbortSignal,
-	options: { bypassSemanticValidation?: boolean } = {},
+	options: { bypassSemanticValidation?: boolean; commit?: ModelsConfigCommit } = {},
 ): Promise<void> {
 	const checked = ModelsConfigSchema.safeParse(config);
 	if (!checked.success) {
@@ -769,7 +797,16 @@ async function writeModelsConfig(
 		}
 		// Rename is the commit boundary. Cancellation after it cannot undo the saved provider.
 		if (signal?.aborted) throw new Error("Provider setup was cancelled; setup did not write any config.");
-		await fs.rename(tempPath, modelsPath);
+		if (options.commit) {
+			// The caller re-asserts its decision and renames in one synchronous section inside its own
+			// fence (the credential store's write lock), so nothing it checks can change before the rename.
+			let renamed = false;
+			options.commit(() => {
+				fsSync.renameSync(tempPath, modelsPath);
+				renamed = true;
+			});
+			if (!renamed) throw new Error("Provider setup did not commit the models config.");
+		} else await fs.rename(tempPath, modelsPath);
 		try {
 			const directoryHandle = await fs.open(directory, "r");
 			try {
@@ -787,7 +824,8 @@ async function writeModelsConfig(
 
 export async function addApiCompatibleProvider(input: ProviderSetupInput): Promise<ProviderSetupResult> {
 	const validated = validateSetupInput(input);
-	const modelsPath = input.modelsPath ?? getDefaultModelsPath();
+	// Resolve a relative --models-path once, so the lock, every read and the write reach the same file.
+	const modelsPath = absoluteConfigPath(input.modelsPath ?? getDefaultModelsPath());
 	assertModelsConfigPath(modelsPath);
 	// Evaluate the lazily imported registry module before taking the file lock:
 	// module evaluation has nothing to do with the config transaction and must
@@ -964,6 +1002,7 @@ export async function addApiCompatibleProvider(input: ProviderSetupInput): Promi
 					},
 				},
 				input.discoverySignal,
+				{ commit: input.commit },
 			);
 			configCommitted = true;
 			// Verify the just-written config through the loader before touching the
@@ -1152,14 +1191,18 @@ export async function readModelsConfigProviders(modelsPath: string): Promise<Rec
  * back as parsed. The result must load through the runtime loader, otherwise
  * the previous bytes are restored. Comments are not preserved (see writeModelsConfig).
  * `signal` is checked once the lock is held and again just before the rename; an
- * aborted signal writes nothing.
+ * aborted signal writes nothing. `commit` performs the rename inside the caller's fence (see
+ * {@link ModelsConfigCommit}).
  */
 export async function updateModelsConfigProvider(
-	modelsPath: string,
+	requestedModelsPath: string,
 	providerId: string,
 	update: (current: ProviderConfig | undefined) => ProviderConfig | Promise<ProviderConfig>,
 	signal?: AbortSignal,
+	commit?: ModelsConfigCommit,
 ): Promise<void> {
+	// One absolute path for the lock, the reads and the write, as in addApiCompatibleProvider.
+	const modelsPath = absoluteConfigPath(requestedModelsPath);
 	assertModelsConfigPath(modelsPath);
 	await loadModelRegistryModule();
 	await withFileLock(modelsPath, async () => {
@@ -1168,21 +1211,15 @@ export async function updateModelsConfigProvider(
 		const entry = await update(before.providers?.[providerId]);
 		// The callback awaited: merge this provider into the document as it is now, never the
 		// snapshot read before it (every gjc writer holds this lock; this covers outside edits).
-		const file = Bun.file(modelsPath);
-		const original = (await file.exists()) ? await file.bytes() : undefined;
+		const original = await readModelsConfigBytes(modelsPath);
 		const current = await readModelsConfig(modelsPath);
 		assertProviderEntryUnchanged(before, current, providerId);
 		const providers = { ...(current.providers ?? {}), [providerId]: entry };
-		await writeModelsConfig(modelsPath, { ...current, providers }, signal);
+		await writeModelsConfig(modelsPath, { ...current, providers }, signal, { commit });
 		try {
 			await assertWrittenModelsConfigLoads(modelsPath, providerId);
 		} catch (error) {
-			if (!original) await fs.rm(modelsPath, { force: true });
-			else {
-				const restorePath = `${modelsPath}.${process.pid}.${randomUUID()}.restore`;
-				await fs.writeFile(restorePath, original, { mode: 0o600, flag: "wx" });
-				await fs.rename(restorePath, modelsPath);
-			}
+			await restoreModelsConfigBytes(modelsPath, original);
 			throw error;
 		}
 	});

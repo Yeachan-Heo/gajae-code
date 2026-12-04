@@ -666,8 +666,8 @@ paths, endpoint replies and exception text are not included.
 | Operation | Input | Result |
 | --- | --- | --- |
 | `provider.presets.list` | `{}` | `[{ id, name, description, compatibility, baseUrl, requiresBaseUrl, needsKey, keyStored, provider, configured }]` |
-| `provider.preset.add` | `{ presetId, apiKey?, baseUrl?, replace? }` | `{ provider, saved, credential, catalogRefreshed, catalogStatus? }` |
-| `provider.custom.add` | `{ id, compatibility, api?, baseUrl, apiKey, models?, discover?, replace? }` | `{ provider, saved, credential, catalogRefreshed, catalogStatus? }` |
+| `provider.preset.add` | `{ presetId, apiKey?, baseUrl?, replace?, keepStoredKey? }` | `{ provider, saved, credential, catalogRefreshed, catalogStatus? }` |
+| `provider.custom.add` | `{ id, compatibility, api?, baseUrl, apiKey, models?, discover?, replace?, keepStoredKey? }` | `{ provider, saved, credential, catalogRefreshed, catalogStatus? }` |
 | `provider.endpoint.get` | `{ provider }` | `{ provider, fields, values, source, keyless? }` |
 | `provider.endpoint.set` | `{ provider, values, keepStoredKey? }` | `{ provider, saved, shadowedBy?, catalogRefreshed, catalogStatus? }` |
 
@@ -676,8 +676,12 @@ paths, endpoint replies and exception text are not included.
   is refused with `signed_in_accounts` and they are left alone, with nothing
   written. On the local credential store that check is repeated in the same
   transaction as the key write, so a sign-in committed after the add started is
-  not replaced either; a broker-backed store re-reads its credentials just before
-  the write instead. (`gjc setup provider` and the terminal wizard keep replacing
+  not replaced either. A broker-backed store can't order that check with another
+  client's sign-in, so there a pasted key is refused with `unavailable` before
+  anything is written. A preset's key can be stored with `auth.apiKey.store`
+  first; a custom provider, which needs a key, is added with the CLI. On a broker,
+  any change of a provider's address also counts as moving its key (see
+  `keepStoredKey` below). (`gjc setup provider` and the terminal wizard keep replacing
   the provider's credentials as before.) A preset added (or replaced) without a
   key keeps using the keys already stored for it, untouched (checked again under
   the `models.yml` lock). `keyStored` reports a stored key row that is not already
@@ -718,7 +722,9 @@ paths, endpoint replies and exception text are not included.
   that fails or prints nothing does not, even with `keepStoredKey`; the command
   runs before the `models.yml` lock is taken, and a key row added or changed while
   the lock is held counts as no key), or another credential for the provider
-  (environment key, sign-in); `credential: store` with no stored key does not. An
+  (environment key, sign-in, and the provider's environment key also when a
+  stored key yields nothing, as the runtime falls through to it);
+  `credential: store` with no stored key does not. An
   entry that declares a key that doesn't resolve is refused with
   `credential_required` rather than saved without models. Key presence is read by
   reloading the credential store under the `models.yml` lock as the entry is
@@ -750,20 +756,32 @@ paths, endpoint replies and exception text are not included.
   (no accepted key), `empty` (no models), `stale` (fetch failed, an earlier list
   remains) or `config_error`. Refusal messages are written for people and name
   no request fields.
-- Moving a provider that has a stored API key to another origin is refused
-  with `credential_rebind_required` before any write. A key the `models.yml`
-  entry keeps across the move counts the same: a literal `apiKey` that resolves
-  or an `apiKeyEnv` that is set (for `endpoint.set`, which keeps the entry, and
-  for a keyless preset replace that writes the same `apiKeyEnv` again). The previous origin is
-  the endpoint in effect, with the runtime's precedence: for `endpoint.set`, the
-  `models.yml` URL (Azure: its environment URL first), else the runtime's endpoint for it (bundled
-  default or `<ID>_BASE_URL`), else the endpoint default; when none is known
-  the key was never bound to a host and the save goes ahead (first Azure
-  endpoint, a custom id with no endpoint). For `preset.add`/`custom.add`
-  (fresh or replacing, with or without a new key) remove the key
-  (`auth.accounts.remove`) and add again; `endpoint.set` also accepts
-  `keepStoredKey: true`. The check runs inside the add's or endpoint write's
-  `models.yml` lock just before the commit, after reloading the credential store.
+- `preset.add`, `custom.add` and `endpoint.set` share one rule: saving a
+  provider at another origin than its current one, while anything would send
+  a credential there, is refused with `credential_rebind_required` before any
+  write unless the caller confirms with `keepStoredKey: true`. A credential is:
+  - a runtime key override (it outranks even a key pasted in the request);
+  - any enabled stored row, usable or not, and the provider's environment key
+    (such as `VLLM_API_KEY` or `LITELLM_API_KEY`): a pasted key is stored only
+    after the `models.yml` commit, and until then the entry resolves those;
+  - without a pasted key: the saved entry's own key or headers (a resolving
+    `apiKey` or `apiKeyEnv`, either under `openaiCompat`, any configured header,
+    or any header or body field a `requestTransform` adds, since a field's
+    purpose can't be told from its name; for an add, the preset's environment
+    reference it writes), and the config override.
+
+  So a first LiteLLM preset away from its default address with
+  `LITELLM_API_KEY` set asks once. The previous origin is the endpoint in
+  effect, with the runtime's precedence: the `models.yml` URL (for
+  `endpoint.set` on Azure, its environment URL first), else the runtime's
+  endpoint for it (bundled default or `<ID>_BASE_URL`), else the endpoint
+  default; when none is known nothing was bound to a host and the save goes
+  ahead (first Azure endpoint, a custom id with no endpoint). The check runs
+  inside the write's `models.yml` lock after reloading the credential store,
+  and again at the commit, where the rename runs under the local credential
+  store's write lock, so a key another process stores lands before it (and is
+  checked) or after it. With a credential broker another client's key can't
+  be ordered with the commit, so there any origin change counts as a move.
 - Endpoint URLs can't include a query (`invalid_input`), and `endpoint.set`
   refuses with `unsupported_endpoint` to overwrite a `models.yml` URL that has
   one. An environment URL with a query in effect is shown by `endpoint.get`
@@ -778,12 +796,12 @@ Residuals (known, not handled by these controls):
 
 - Key writers outside these controls (the terminal's `/login`, `auth.apiKey.store`,
   `auth.start`, credential import, other tools writing `agent.db`) do not take
-  the `models.yml` lock. A key such a writer stores while an endpoint change is
-  being committed is indistinguishable from a key deliberately saved for the new
-  address, so it is not fenced: it is used with whichever address is committed.
-- The same holds for another secure-local client (or another session on the same
-  credential database or broker with a different `models.yml`) storing a key
-  between this write's check and its commit. Closing it would need credentials
+  the `models.yml` lock, but on the local credential store their writes are
+  ordered with the commit by the store's write lock: a key committed before the
+  rename refuses the move, and a key committed after it is indistinguishable
+  from one deliberately saved for the new address, so it is used there.
+- On a broker another client's write is not ordered with the commit; there every
+  origin change needs confirmation instead. Closing that would need credentials
   bound to an origin, which these controls do not have.
 - On `custom.add` and a keyed `preset.add` such a key is replaced by the new
   key; on a keyless `preset.add` it outranks the preset's environment reference.
