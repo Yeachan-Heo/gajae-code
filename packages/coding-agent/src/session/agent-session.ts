@@ -137,7 +137,11 @@ import {
 	resolveOAuthStorageProvider,
 	streamSimple,
 } from "@gajae-code/ai/core";
-import { clearAnthropicFastModeFallback, normalizeAnthropicBaseUrl } from "@gajae-code/ai/providers/anthropic";
+import {
+	clearAnthropicFastModeFallback,
+	convertAnthropicMessages,
+	normalizeAnthropicBaseUrl,
+} from "@gajae-code/ai/providers/anthropic";
 import { isExplicitCodexTerminalVeto } from "@gajae-code/ai/providers/openai-codex-responses";
 import type { AssistantMessageEventStream } from "@gajae-code/ai/utils/event-stream";
 import {
@@ -1513,6 +1517,22 @@ function hasSignedThinking(message: AgentMessage): boolean {
 		block.type === "thinking"
 			? !!block.thinkingSignature?.trim()
 			: block.type === "redactedThinking" && block.data.trim().length > 0,
+	);
+}
+
+/**
+ * Whether the Anthropic request built from these messages replays a thinking block. Asked of the
+ * provider's own conversion: a signed block whose text was emptied, or one the request pipeline
+ * dropped, never reaches the wire and so binds nothing.
+ */
+function replaysThinking(messages: Message[], model: Model): boolean {
+	const wire = convertAnthropicMessages(structuredClone(messages), model as Model<"anthropic-messages">, false, {
+		appendTrailingContinue: false,
+	});
+	return wire.some(
+		message =>
+			Array.isArray(message.content) &&
+			message.content.some(block => block.type === "thinking" || block.type === "redacted_thinking"),
 	);
 }
 
@@ -17927,8 +17947,9 @@ export class AgentSession {
 	 * history does not line up with the live messages, since the request could not be
 	 * proven equal to what the turns sent.
 	 */
-	#nativeCompactionHistory(history: AgentMessage[]): AgentMessage[] {
+	#nativeCompactionHistory(history: AgentMessage[]): { history: AgentMessage[]; scopedTypes: string[] } {
 		const result: AgentMessage[] = [];
+		let signedAfterScoped = false;
 		const scopedTypes = new Set<string>();
 		const pendingTypes: string[] = [];
 		let matched = 0;
@@ -17955,18 +17976,13 @@ export class AgentSession {
 				result.push(persisted);
 			}
 			for (const type of pendingTypes.splice(0)) scopedTypes.add(type);
-			if (scopedTypes.size > 0 && hasSignedThinking(persisted)) {
-				throw new Error(
-					`The summarized history holds request-scoped context (${[...scopedTypes].join(", ")}) before signed thinking; ` +
-						"the thinking is bound to that context, which a native compaction request never carries",
-				);
-			}
+			if (scopedTypes.size > 0 && hasSignedThinking(persisted)) signedAfterScoped = true;
 			matched++;
 		}
 		if (matched !== history.length) {
 			throw new Error("Native compaction history does not line up with the live conversation");
 		}
-		return result;
+		return { history: result, scopedTypes: signedAfterScoped ? [...scopedTypes] : [] };
 	}
 
 	#removeEphemeralCustomMessages(): void {
@@ -29242,10 +29258,10 @@ export class AgentSession {
 			systemPrompt: this.agent.state.systemPrompt,
 			tools: this.agent.state.tools,
 			intentTracing: this.agent.intentTracing,
-			requestConvertToLlm: (messages, signal) => {
-				const replay = this.#nativeCompactionHistory(messages);
-				const previous = replay.find(message => message.role === "compactionSummary");
-				return this.convertMessagesToLlm(replay, signal, undefined, transformed => {
+			requestConvertToLlm: async (messages, signal) => {
+				const { history, scopedTypes } = this.#nativeCompactionHistory(messages);
+				const previous = history.find(message => message.role === "compactionSummary");
+				const converted = await this.convertMessagesToLlm(history, signal, undefined, transformed => {
 					// The update prompt holds no copy of the summary it updates, so a transform that
 					// dropped or rewrote it would let a valid reply overwrite that state.
 					if (previous?.role !== "compactionSummary") return;
@@ -29253,6 +29269,16 @@ export class AgentSession {
 						throw new Error("The context transform removed or changed the previous compaction summary");
 					}
 				});
+				// A thinking signature is bound to everything before it. The request-scoped messages are not
+				// sent, so thinking signed after them could not be replayed; thinking that never reaches the
+				// wire (thinking off, emptied text) binds nothing.
+				if (scopedTypes.length > 0 && replaysThinking(converted, candidate)) {
+					throw new Error(
+						`The summarized history holds request-scoped context (${scopedTypes.join(", ")}) before signed thinking; ` +
+							"the thinking is bound to that context, which a native compaction request never carries",
+					);
+				}
+				return converted;
 			},
 		};
 	}

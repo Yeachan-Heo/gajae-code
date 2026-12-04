@@ -460,6 +460,45 @@ describe("native compaction request equals the ordinary turn of the same session
 		expect(result.summary).toContain("Local summary.");
 	});
 
+	it("goes native when the signed thinking behind request-scoped context never reaches the wire", async () => {
+		// A signed block whose text was emptied is dropped from every replay, so it binds nothing.
+		const emptiedToolTurn = () =>
+			sse([
+				start,
+				...thinking(0, "", "sig-emptied"),
+				{
+					type: "content_block_start",
+					index: 1,
+					content_block: { type: "tool_use", id: "toolu_1", name: "read", input: {} },
+				},
+				{
+					type: "content_block_delta",
+					index: 1,
+					delta: { type: "input_json_delta", partial_json: JSON.stringify({ _i: "Reading", path: "notes.txt" }) },
+				},
+				{ type: "content_block_stop", index: 1 },
+				...stop("tool_use"),
+			]);
+		const session = await openSession([], 1, Effort.Medium);
+		queue.push(
+			emptiedToolTurn,
+			() => answerTurn(undefined, "alpha, then beta."),
+			() => answerTurn(undefined, "Done."),
+		);
+		await session.prompt("Read notes.txt");
+		await session.waitForIdle();
+		setSystemTime(new Date(Date.now() + 10 * 60_000));
+		await session.prompt("Thanks");
+		await session.waitForIdle();
+		queue.push(compactionReply);
+		const result = await session.compact();
+
+		const compaction = calls.filter(call => call.kind === "compaction");
+		expect(compaction).toHaveLength(1);
+		expect(JSON.stringify(compaction[0])).not.toContain("sig-emptied");
+		expect(result.summary).toContain("native summary");
+	});
+
 	it("gives each tool the intent field the live ordinary turn of the golden gave it", async () => {
 		const session = await openSession();
 		const { compaction } = await runTurnsThenCompaction(session);
