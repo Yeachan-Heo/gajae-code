@@ -1485,9 +1485,14 @@ function flushCodexEvents(context: CodexStreamProcessingContext, runtime: CodexS
 	runtime.eventsReleased = true;
 }
 
+/**
+ * Flush buffered events cooperatively with optional abort handling.
+ * When suppressAbortError is true, abort clears the buffer and returns without throwing.
+ */
 async function flushCodexEventsCooperatively(
 	context: CodexStreamProcessingContext,
 	runtime: CodexStreamRuntime,
+	options?: { suppressAbortError?: boolean },
 ): Promise<void> {
 	// Flush buffered events cooperatively, yielding periodically to allow timers, abort,
 	// and other work to make progress. Process events in batches to avoid starvation.
@@ -1498,7 +1503,10 @@ async function flushCodexEventsCooperatively(
 		if (context.options?.signal?.aborted) {
 			runtime.bufferedEvents.length = 0;
 			runtime.eventsReleased = true;
-			throw new Error("Request was aborted");
+			if (!options?.suppressAbortError) {
+				throw new Error("Request was aborted");
+			}
+			return;
 		}
 		context.stream.push(runtime.bufferedEvents[i]!);
 		// Yield after each batch to allow other microtasks and abort checks to run
@@ -3104,7 +3112,14 @@ export const streamOpenAICodexResponses: StreamFunction<"openai-codex-responses"
 					},
 					startTime,
 				} satisfies CodexStreamProcessingContext);
-			if (runtime) await flushCodexEventsCooperatively(failureContext, runtime);
+			// Flush buffered events, but don't throw on abort since we still need to emit terminal events
+			if (runtime) {
+				try {
+					await flushCodexEventsCooperatively(failureContext, runtime, { suppressAbortError: true });
+				} catch {
+					// If flush fails for other reasons, still continue to emit terminal events
+				}
+			}
 			const failure = await handleCodexStreamFailure(failureContext, error);
 			stream.push({ type: "error", reason: failure.stopReason as "error" | "aborted", error: failure });
 			stream.end();
