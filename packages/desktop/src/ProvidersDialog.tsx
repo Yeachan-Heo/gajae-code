@@ -98,6 +98,13 @@ function useProviderAuthorization(connected: boolean, models: readonly DesktopMo
 	const [presets, setPresets] = useState<ProviderPresetsState | null>(null);
 	const [customState, setCustomState] = useState<ProviderCustomState | null>(null);
 	const [customDraft, setCustomDraft] = useState<CustomProviderDraft | null>(null);
+	/** The add refused for a key that would follow the provider, until the user answers. */
+	const refusedAdd = useRef<{
+		source: string;
+		name: string;
+		provider: string;
+		send(keepStoredKey: boolean): Promise<DesktopProviderSetupResult>;
+	} | null>(null);
 	const [reload, setReload] = useState(0);
 	const [providersRevision, setProvidersRevision] = useState(0);
 	const [accountsRevision, setAccountsRevision] = useState(0);
@@ -135,6 +142,7 @@ function useProviderAuthorization(connected: boolean, models: readonly DesktopMo
 		setOpening(false);
 		setError("");
 		locked.current = false;
+		refusedAdd.current = null;
 		const alive = () => generation.current === scope;
 		if (connected) {
 			void (async () => {
@@ -185,6 +193,7 @@ function useProviderAuthorization(connected: boolean, models: readonly DesktopMo
 		}
 		return () => {
 			generation.current += 1;
+			refusedAdd.current = null;
 			unsubscribe?.();
 		};
 	}, [connected, reload, apply, own]);
@@ -494,15 +503,22 @@ function useProviderAuthorization(connected: boolean, models: readonly DesktopMo
 		);
 	}
 
-	/** `provider` is the id the add writes: the preset's provider, or the custom short name. */
+	/**
+	 * `provider` is the id the add writes: the preset's provider, or the custom short name. An add
+	 * refused because a key would follow the provider to another address keeps `send` (with the key
+	 * the user pasted) only until it is answered: Continue sends exactly that request again with
+	 * `keepStoredKey`, so a later edit of the form can't take the confirmation with it.
+	 */
 	async function addProvider(
 		source: string,
 		name: string,
 		provider: string,
-		send: () => Promise<DesktopProviderSetupResult>,
+		send: (keepStoredKey: boolean) => Promise<DesktopProviderSetupResult>,
+		keepStoredKey = false,
 	): Promise<void> {
+		refusedAdd.current = null;
 		setCustomState({ status: "saving", source, name, provider });
-		const outcome = await exclusive(send);
+		const outcome = await exclusive(() => send(keepStoredKey));
 		if (!outcome) {
 			setCustomState(null);
 			return;
@@ -513,12 +529,20 @@ function useProviderAuthorization(connected: boolean, models: readonly DesktopMo
 		if (name && name !== provider && code !== "already_exists")
 			setTypedNames(previous => new Map(previous).set(provider, name));
 		if ("failure" in outcome) {
+			if (!keepStoredKey && code === "credential_rebind_required") {
+				refusedAdd.current = { source, name, provider, send };
+				setCustomState({ status: "error", source, name, provider, code, rebind: true });
+				return;
+			}
 			setCustomState({
 				status: "error",
 				source,
 				name,
 				provider,
-				error: failureText(outcome.failure, name, t("providers.requestFailed")),
+				error:
+					code === "broker_key_unsupported" && source === "custom"
+						? t("providers.errorBrokerKeyCustom", { name })
+						: failureText(outcome.failure, name, t("providers.requestFailed")),
 				...(code ? { code } : {}),
 			});
 		} else {
@@ -539,7 +563,19 @@ function useProviderAuthorization(connected: boolean, models: readonly DesktopMo
 		}
 	}
 
-	/** Leaves the add step for one provider's detail, where its stored key can be removed. */
+	/** Continue on a refused add: the same request again, confirmed. */
+	function confirmAddRebind() {
+		const held = refusedAdd.current;
+		if (held) void addProvider(held.source, held.name, held.provider, held.send, true);
+	}
+
+	/** Cancel on a refused add: nothing is sent, and the held request (with its key) is dropped. */
+	function cancelAddRebind() {
+		refusedAdd.current = null;
+		setCustomState(null);
+	}
+
+	/** Leaves the add step for one provider's detail, where its signed-in accounts can be removed. */
 	function openProvider(provider: string) {
 		openTool(null);
 		select(provider);
@@ -576,6 +612,7 @@ function useProviderAuthorization(connected: boolean, models: readonly DesktopMo
 	function openTool(next: ProviderTool | null) {
 		setError("");
 		if (next === "import") setImportState({ status: "idle", candidates: [] });
+		refusedAdd.current = null;
 		if (next === "custom") {
 			setCustomState(null);
 			loadPresets();
@@ -622,18 +659,30 @@ function useProviderAuthorization(connected: boolean, models: readonly DesktopMo
 		retryPresets: () => loadPresets(),
 		addPreset: (input: DesktopPresetAddInput) => {
 			const preset = presets?.presets.find(item => item.id === input.presetId);
-			void addProvider(input.presetId, preset?.name ?? input.presetId, preset?.provider ?? input.presetId, () =>
-				request<DesktopProviderSetupResult>("provider.preset.add", { ...input }),
+			void addProvider(
+				input.presetId,
+				preset?.name ?? input.presetId,
+				preset?.provider ?? input.presetId,
+				keepStoredKey =>
+					request<DesktopProviderSetupResult>("provider.preset.add", {
+						...input,
+						...(keepStoredKey ? { keepStoredKey: true } : {}),
+					}),
 			);
 		},
 		customDraft,
 		addCustom: (input: DesktopCustomProviderInput, name: string) => {
-			// Kept until an add succeeds, so leaving the step (to remove a stored key) loses nothing but the key.
+			// Kept until an add succeeds, so leaving the step (to remove signed-in accounts) loses nothing but the key.
 			setCustomDraft(customProviderDraft(input, name));
-			void addProvider("custom", name || input.id, input.id, () =>
-				request<DesktopProviderSetupResult>("provider.custom.add", { ...input }),
+			void addProvider("custom", name || input.id, input.id, keepStoredKey =>
+				request<DesktopProviderSetupResult>("provider.custom.add", {
+					...input,
+					...(keepStoredKey ? { keepStoredKey: true } : {}),
+				}),
 			);
 		},
+		confirmAddRebind,
+		cancelAddRebind,
 	};
 }
 
@@ -690,6 +739,8 @@ export function ProvidersDialog({ connected, models, onClose, onChooseModel }: P
 				customDraft={authorization.customDraft}
 				onAddPreset={authorization.addPreset}
 				onAddCustom={authorization.addCustom}
+				onConfirmAddRebind={authorization.confirmAddRebind}
+				onCancelAddRebind={authorization.cancelAddRebind}
 				onChooseModel={onChooseModel}
 			/>
 		</Modal>

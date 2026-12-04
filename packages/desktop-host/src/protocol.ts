@@ -486,12 +486,18 @@ export type DesktopAuthErrorCode =
 	| "signed_in_accounts"
 	/** An auth broker holds the account; it is removed on the broker host, not here. */
 	| "broker_managed"
+	/**
+	 * An add with a pasted key while credentials come from an auth broker: the key can't be stored
+	 * with the add there. Nothing was written.
+	 */
+	| "broker_key_unsupported"
 	/** The provider needs a key that resolves before this endpoint can be saved; nothing was written. */
 	| "credential_required"
 	/**
-	 * The provider has a stored key bound to its current endpoint, and this change moves it to another
-	 * origin. `provider.endpoint.set` can be repeated with `keepStoredKey: true`; an add needs the key
-	 * removed (`auth.accounts.remove`) first. Nothing was written.
+	 * The change saves the provider at another origin while a key would follow it there (a stored or
+	 * environment key, a runtime key, or a key or header in its settings). Repeating the same request
+	 * with `keepStoredKey: true` confirms it; this applies to `provider.endpoint.set`,
+	 * `provider.preset.add` and `provider.custom.add`. Nothing was written.
 	 */
 	| "credential_rebind_required"
 	/** The saved endpoint has a form the app can't change (a URL with a query); models.yml is edited by hand. */
@@ -571,6 +577,8 @@ export interface DesktopPresetAddInput {
 	/** Only, and then required, for a preset with `requiresBaseUrl`. */
 	baseUrl?: string;
 	replace?: boolean;
+	/** Send the provider's current key to the new address too, after the user confirmed it. */
+	keepStoredKey?: boolean;
 }
 export interface DesktopCustomProviderInput {
 	/** `^[a-z0-9][a-z0-9._-]{0,63}$`, not a built-in provider id. */
@@ -590,12 +598,14 @@ export interface DesktopCustomProviderInput {
 	discover?: boolean;
 	/** Replace a custom provider with the same id. */
 	replace?: boolean;
+	/** Send the provider's current key to the new address too, after the user confirmed it. */
+	keepStoredKey?: boolean;
 }
 /** `provider.endpoint.set` parameters. */
 export interface DesktopEndpointSetInput {
 	provider: string;
 	values: Record<string, string>;
-	/** Move the provider's stored key to the new endpoint's origin, after the user confirmed it. */
+	/** Send the provider's current key to the new endpoint's origin too, after the user confirmed it. */
 	keepStoredKey?: boolean;
 }
 /**

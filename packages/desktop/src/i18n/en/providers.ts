@@ -98,7 +98,11 @@ export const providers = {
 	"providers.errorCredentialRequired":
 		"{name} needs an API key at this address. Save its API key first, then save the address again.",
 	"providers.errorCredentialRebind":
-		"{name} has a stored API key for its current address. Remove that key first, then add the provider again.",
+		"{name} has a key for its current address, so the new address needs your confirmation. Try again.",
+	"providers.errorBrokerKey":
+		"Keys can't be saved with an add while your credentials come from a credential broker. Save the key under {name}'s API key first, then add it here without a key.",
+	"providers.errorBrokerKeyCustom":
+		"Keys can't be saved from the app while your credentials come from a credential broker. Add {name} with gjc setup provider in a terminal instead.",
 	"providers.errorUnsupportedEndpoint":
 		"The saved address for {name} includes a query (the part after ?), which the app can't change. Edit models.yml in your gjc settings folder instead.",
 	"providers.errorResourceGone":
@@ -136,10 +140,10 @@ export const providers = {
 	"providers.fieldInvalidUrl": "Enter a full address that starts with http:// or https://.",
 	"providers.fieldUrlQuery": "Remove the part from ? on. An address can't include a query.",
 	"providers.fieldUrlFragment": "Remove the part from # on. An address can't include a fragment.",
-	"providers.endpointRebindHeading": "Use your stored key at the new address?",
+	"providers.endpointRebindHeading": "Send the current key to the new address?",
 	"providers.endpointRebindBody":
-		"{name} has an API key stored for its current address. Keep it to send it to the new address too. To use a different key, cancel and remove the stored one under Accounts first.",
-	"providers.endpointRebindKeep": "Keep the stored key for the new endpoint",
+		"{name} has a key for its current address: a saved key, one from your environment, or one in its settings. Continue to send it to the new address too, or cancel to keep the current address.",
+	"providers.endpointRebindKeep": "Use it at the new address",
 	"providers.endpointRebindCancel": "Cancel",
 	"providers.externalHeading": "Set up outside the app",
 	"providers.externalBody":
@@ -237,14 +241,10 @@ export const providers = {
 	"providers.customNameInvalid": "Enter a name with at least one letter or number.",
 	"providers.customCredentialUnverified":
 		"The app couldn't check your stored keys. If {name} already has a stored key, that key is used instead of the one from your environment.",
-	"providers.customRebindHint":
-		"Open its accounts and remove the stored API key, then come back here and add it again. Everything you entered is kept except the key.",
 	"providers.customSignedInHint":
 		"A key would replace those sign-ins. To use a key instead, open its accounts and remove them, then come back here and add it again. Everything you entered is kept except the key.",
 	"providers.customSignedInHintPreset":
 		"A key would replace those sign-ins. To use a key instead, open its accounts and remove them, then come back here and add it again with its key.",
-	"providers.customRebindHintPreset":
-		"Open its accounts and remove the stored API key, then come back here and add it again with its key.",
 	"providers.customRebindOpen": "Open {name} accounts",
 	"providers.otherFlowActive": "A sign-in to {name} is still in progress. Finish or cancel it first.",
 	"providers.goToFlow": "Go to {name}",
@@ -357,7 +357,7 @@ export const providers = {
 	"providers.showcaseStateCustomAdded": "Provider added",
 	"providers.showcaseStateCustomUnavailable": "Add a provider · unavailable",
 	"providers.showcaseStateCustomUnverified": "Provider added · stored keys unchecked",
-	"providers.showcaseStateCustomRebind": "Add a provider · stored key in the way",
+	"providers.showcaseStateCustomRebind": "Add a provider · key at a new address",
 	"providers.showcaseStateCustomSignedIn": "Add a provider · sign-ins in the way",
 	"providers.showcaseStateCustomDraft": "Add a provider · entry kept",
 	"providers.showcaseStateCustomUnlisted": "Provider added · models not listed",

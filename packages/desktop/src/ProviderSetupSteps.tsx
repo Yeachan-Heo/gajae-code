@@ -3,11 +3,11 @@ import type {
 	DesktopPresetAddInput,
 	DesktopProviderPreset,
 } from "@gajae-code/desktop-host/protocol";
-import { CircleCheck, LoaderCircle } from "lucide-react";
+import { CircleCheck, LoaderCircle, TriangleAlert } from "lucide-react";
 import { type ReactNode, type RefObject, useEffect, useId, useRef, useState } from "react";
 import { Button, ErrorBanner } from "./components";
 import { type MessageKey, t } from "./i18n";
-import { catalogStatusText, SecretInput, urlSuffixError } from "./ProviderMethods";
+import { catalogStatusText, SecretInput, showQuestion, urlSuffixError } from "./ProviderMethods";
 import {
 	type CustomProviderDraft,
 	customProviderId,
@@ -571,6 +571,8 @@ export function CustomStep({
 	onAddPreset,
 	onAddCustom,
 	onOpenProvider,
+	onConfirmRebind,
+	onCancelRebind,
 	draft,
 	actions,
 }: {
@@ -583,21 +585,22 @@ export function CustomStep({
 	onRetryPresets(): void;
 	onAddPreset(input: DesktopPresetAddInput): void;
 	onAddCustom(input: DesktopCustomProviderInput, name: string): void;
-	/** Opens one provider's detail, where a stored key that blocks the add can be removed. */
+	/** Opens one provider's detail, where signed-in accounts that block a pasted key can be removed. */
 	onOpenProvider?(provider: string): void;
+	/** Sends the add refused for a key that would follow the provider again, confirmed. */
+	onConfirmRebind?(): void;
+	onCancelRebind?(): void;
 	/** The own-server form's last unfinished entry, restored when the form mounts. */
 	draft?: CustomProviderDraft | null;
 	actions?: ReactNode;
 }) {
 	const headingId = useId();
 	const presetsId = useId();
-	// Refusals whose way out is in the provider's Accounts: a saved key bound to its current address,
-	// or signed-in accounts a pasted key would replace.
-	const accountsFix =
-		state?.status === "error" && (state.code === "credential_rebind_required" || state.code === "signed_in_accounts")
-			? state.provider
-			: undefined;
-	const signedIn = state?.code === "signed_in_accounts";
+	// The refusal whose way out is in the provider's Accounts: signed-in accounts a pasted key would replace.
+	const accountsFix = state?.status === "error" && state.code === "signed_in_accounts" ? state.provider : undefined;
+	// A key would follow the provider to the new address; the same add can be sent again, confirmed.
+	const rebind = state?.status === "error" && state.rebind === true;
+	const rebindId = useId();
 	const result = useRef<HTMLHeadingElement>(null);
 	const ownHeading = useRef<HTMLHeadingElement>(null);
 	const saving = state?.status === "saving";
@@ -608,8 +611,9 @@ export function CustomStep({
 	};
 	// The forms sit below the result card, so a settled add moves focus (and the view) up to it.
 	useEffect(() => {
-		if (state && state.status !== "saving") result.current?.focus();
-	}, [state]);
+		if (state?.status === "error" && state.rebind) showQuestion(rebindId);
+		else if (state && state.status !== "saving") result.current?.focus();
+	}, [state, rebindId]);
 	return (
 		<section className="provider-step" aria-labelledby={headingId}>
 			<h3 id={headingId} ref={heading} tabIndex={-1}>
@@ -637,9 +641,11 @@ export function CustomStep({
 								state.catalogRefreshed === false && !state.catalogStatus
 								? "waiting"
 								: "done"
-							: state.status === "error"
-								? "error"
-								: "running"
+							: rebind
+								? "waiting"
+								: state.status === "error"
+									? "error"
+									: "running"
 					}
 				>
 					<h4 className="provider-flow-heading" ref={result} tabIndex={-1}>
@@ -674,17 +680,28 @@ export function CustomStep({
 						<p className="provider-hint">{t("providers.customCredentialUnverified", { name: state.name })}</p>
 					)}
 					{state.error && <ErrorBanner>{state.error}</ErrorBanner>}
+					{rebind && (
+						<div className="provider-confirm" role="group" aria-labelledby={rebindId}>
+							<h5 id={rebindId} tabIndex={-1}>
+								<TriangleAlert aria-hidden="true" />
+								{t("providers.endpointRebindHeading")}
+							</h5>
+							<p>{t("providers.endpointRebindBody", { name: state.name })}</p>
+							<div className="provider-actions">
+								<Button disabled={locked} onClick={() => onConfirmRebind?.()}>
+									{t("providers.endpointRebindKeep")}
+								</Button>
+								<Button onClick={() => onCancelRebind?.()}>{t("providers.endpointRebindCancel")}</Button>
+							</div>
+						</div>
+					)}
 					{accountsFix && onOpenProvider && (
 						<>
 							<p className="provider-hint">
 								{/* Only the own-server form keeps its entries while the user is away. */}
-								{signedIn
-									? state.source === "custom"
-										? t("providers.customSignedInHint")
-										: t("providers.customSignedInHintPreset")
-									: state.source === "custom"
-										? t("providers.customRebindHint")
-										: t("providers.customRebindHintPreset")}
+								{state.source === "custom"
+									? t("providers.customSignedInHint")
+									: t("providers.customSignedInHintPreset")}
 							</p>
 							<div className="provider-actions">
 								<Button className="primary" disabled={locked} onClick={() => onOpenProvider(accountsFix)}>

@@ -43,10 +43,11 @@ export class ProviderRequestFailure extends Error {
  * A refusal with its own fix keeps a code the renderer words, because several SDK sentences name
  * protocol fields (`keepStoredKey`, `auth.accounts.remove`) rather than what to do in the app.
  * `invalid_input` keeps only its sentence, which names the value to fix. A setup service that is
- * not usable for this registry reads as a plain failure, never as "not in this build". The switch
- * is exhaustive so a new SDK code fails the typecheck instead of falling through as `unknown`.
+ * not usable for this registry reads as a plain failure, never as "not in this build", except for an
+ * add whose pasted key a broker-backed store refuses (`pastedKeyOnBroker`), which the app explains.
+ * The switch is exhaustive so a new SDK code fails the typecheck instead of falling through as `unknown`.
  */
-export function providerRequestFailure(error: unknown): unknown {
+export function providerRequestFailure(error: unknown, pastedKeyOnBroker = false): unknown {
 	if (error instanceof AuthorizationKeyRejectedError) return new ProviderRequestFailure(error.code, error.message);
 	if (error instanceof AuthorizationBrokerManagedError)
 		return new ProviderRequestFailure("broker_managed", error.message);
@@ -66,7 +67,7 @@ export function providerRequestFailure(error: unknown): unknown {
 			case "invalid_input":
 				return new Error(error.message);
 			case "unavailable":
-				return new ProviderRequestFailure("unknown", error.message);
+				return new ProviderRequestFailure(pastedKeyOnBroker ? "broker_key_unsupported" : "unknown", error.message);
 			default: {
 				const unhandled: never = code;
 				return new ProviderRequestFailure("unknown", String(unhandled));

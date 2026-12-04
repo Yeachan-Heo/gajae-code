@@ -30,6 +30,7 @@ const errorWords: Record<DesktopAuthErrorCode, MessageKey> = {
 	provider_unavailable: "providers.errorProviderUnavailable",
 	signed_in_accounts: "providers.errorSignedInAccounts",
 	broker_managed: "providers.errorBrokerManaged",
+	broker_key_unsupported: "providers.errorBrokerKey",
 	credential_required: "providers.errorCredentialRequired",
 	credential_rebind_required: "providers.errorCredentialRebind",
 	unsupported_endpoint: "providers.errorUnsupportedEndpoint",
@@ -69,7 +70,7 @@ function counted(count: number, one: MessageKey, many: MessageKey, params: Recor
  * Its question takes focus (never the button that acts), without the browser's own scroll, and the
  * whole group, answers included, is then scrolled into view.
  */
-function showQuestion(questionId: string): void {
+export function showQuestion(questionId: string): void {
 	const question = document.getElementById(questionId);
 	question?.focus({ preventScroll: true });
 	question?.closest(".provider-confirm")?.scrollIntoView({ block: "nearest" });

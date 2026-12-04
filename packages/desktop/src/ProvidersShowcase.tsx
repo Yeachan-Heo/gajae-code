@@ -686,8 +686,8 @@ function fixtureStates(): FixtureState[] {
 				source: "custom",
 				provider: "design-ready",
 				name: t("providers.showcaseNameReady"),
-				error: providerErrorText("credential_rebind_required", t("providers.showcaseNameReady")),
 				code: "credential_rebind_required",
+				rebind: true,
 			},
 		},
 		{

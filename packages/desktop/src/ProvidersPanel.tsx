@@ -101,6 +101,9 @@ export interface ProvidersPanelProps {
 	onAddPreset?(input: DesktopPresetAddInput): void;
 	/** `name` is the display name the user typed; the Host takes only the id. */
 	onAddCustom?(input: DesktopCustomProviderInput, name: string): void;
+	/** Sends the add refused for a key that would follow the provider again, confirmed. */
+	onConfirmAddRebind?(): void;
+	onCancelAddRebind?(): void;
 	/** Opens the model picker; absent when there is no conversation to choose a model for. */
 	onChooseModel?(): void;
 }
@@ -803,6 +806,8 @@ function ToolStep(props: ProvidersPanelProps & { tool: ProviderTool; heading: Re
 					onAddPreset={input => props.onAddPreset?.(input)}
 					onAddCustom={(input, name) => props.onAddCustom?.(input, name)}
 					onOpenProvider={props.onOpenProvider}
+					onConfirmRebind={props.onConfirmAddRebind}
+					onCancelRebind={props.onCancelAddRebind}
 					draft={props.customDraft}
 					actions={
 						<SetupDoneActions

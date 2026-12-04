@@ -39,6 +39,14 @@ describe("providerRequestFailure", () => {
 		expect(result.message).toBe(`Fixed text for ${code}.`);
 	});
 
+	test("names an add's pasted key refused on a broker-backed store, and only that", () => {
+		const refused = providerRequestFailure(new ProviderSetupError("unavailable", "Fixed broker text."), true);
+		expect(refused).toBeInstanceOf(ProviderRequestFailure);
+		expect((refused as ProviderRequestFailure).code).toBe("broker_key_unsupported");
+		const other = providerRequestFailure(new ProviderSetupError("busy", "Fixed busy text."), true);
+		expect((other as ProviderRequestFailure).code).toBe("busy");
+	});
+
 	test("keeps a key-check refusal's code and the broker refusal's code", () => {
 		expect(projected(new AuthorizationKeyRejectedError("invalid_key")).code).toBe("invalid_key");
 		expect(projected(new AuthorizationKeyRejectedError("provider_unavailable")).code).toBe("provider_unavailable");

@@ -1274,7 +1274,12 @@ export class DesktopHost {
 				}
 			}
 		} catch (error) {
-			throw providerRequestFailure(error);
+			// On a broker-backed store the SDK refuses an add's pasted key with `unavailable`.
+			const pastedKeyOnBroker =
+				(method === "provider.preset.add" || method === "provider.custom.add") &&
+				params.apiKey !== undefined &&
+				this.#auth?.snapshotBacked === true;
+			throw providerRequestFailure(error, pastedKeyOnBroker);
 		}
 	}
 	#publishAuthorization(state: AuthorizationFlowState): DesktopAuthState {

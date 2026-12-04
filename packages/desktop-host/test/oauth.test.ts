@@ -453,7 +453,7 @@ describe("desktop authorization through the public SDK", () => {
 		expect(JSON.stringify(h.frames)).not.toContain("sk-litellm-stored-key");
 	});
 
-	test("an add that would move a stored key is refused until the key is removed, then succeeds", async () => {
+	test("an add that would move a stored key is refused until it is confirmed, then succeeds", async () => {
 		const h = await launch();
 		// The registry must read the new models.yml entry to list the provider; offline keeps it local.
 		const registry = h.owner.session.modelRegistry;
@@ -479,16 +479,12 @@ describe("desktop authorization through the public SDK", () => {
 			ok: false,
 			errorCode: "credential_rebind_required",
 		});
-		// The way out the app offers: the provider is listed, so its stored key can be removed there.
-		const providers = await h.call<DesktopAuthProvider[]>("auth.providers");
-		expect(providers.find(provider => provider.id === "design-gateway")).toMatchObject({ stored: true });
-		const accounts = await h.call<DesktopAuthAccount[]>("auth.accounts.list", { provider: "design-gateway" });
-		expect(accounts).toEqual([expect.objectContaining({ kind: "api_key", removable: true })]);
-		await h.call<DesktopAccountRemoveResult>("auth.accounts.remove", {
-			provider: "design-gateway",
-			accountId: accounts[0]!.id,
-		});
-		expect(await h.call<DesktopProviderSetupResult>("provider.custom.add", moved)).toMatchObject({
+		// Nothing was written: the provider still uses the first key at the first address.
+		expect(h.owner.session.modelRegistry.authStorage.get("design-gateway")).toEqual({ type: "api_key", key: first });
+		// The way out the app offers: the same add, confirmed.
+		expect(
+			await h.call<DesktopProviderSetupResult>("provider.custom.add", { ...moved, keepStoredKey: true }),
+		).toMatchObject({
 			provider: "design-gateway",
 			credential: "stored",
 		});
@@ -499,6 +495,40 @@ describe("desktop authorization through the public SDK", () => {
 		const frames = JSON.stringify(h.frames);
 		expect(frames).not.toContain(first);
 		expect(frames).not.toContain(second);
+	});
+
+	test("a preset add that would move a stored key to another address passes keepStoredKey through", async () => {
+		delete process.env.LITELLM_BASE_URL;
+		const h = await launch();
+		const registry = h.owner.session.modelRegistry;
+		const stored = "sk-private-litellm-stored-0123456789";
+		await registry.authStorage.set("litellm", { type: "api_key", key: stored });
+		const reload = Object.getPrototypeOf(registry).refresh as typeof registry.refresh;
+		const offline = vi
+			.spyOn(registry, "refresh")
+			.mockImplementation((_mode, ...rest) => reload.call(registry, "offline", ...rest));
+		restores.push(() => offline.mockRestore());
+		const input = {
+			presetId: "litellm",
+			apiKey: "sk-private-litellm-pasted-0123456789",
+			baseUrl: "https://litellm.example.invalid/v1",
+		};
+		expect(await respondTo(h, "provider.preset.add", input)).toMatchObject({
+			ok: false,
+			errorCode: "credential_rebind_required",
+		});
+		expect(registry.authStorage.get("litellm")).toEqual({ type: "api_key", key: stored });
+		expect(
+			await h.call<DesktopProviderSetupResult>("provider.preset.add", { ...input, keepStoredKey: true }),
+		).toMatchObject({ provider: "litellm", credential: "stored" });
+		expect(registry.authStorage.get("litellm")).toEqual({ type: "api_key", key: input.apiKey });
+		expect(await h.call<DesktopProviderEndpoint>("provider.endpoint.get", { provider: "litellm" })).toMatchObject({
+			values: { baseUrl: "https://litellm.example.invalid/v1" },
+			source: { baseUrl: "models.yml" },
+		});
+		const frames = JSON.stringify(h.frames);
+		expect(frames).not.toContain("sk-private-litellm-pasted");
+		expect(frames).not.toContain(stored);
 	});
 
 	test("a preset with a saved key is added again without one, and keeps that key", async () => {

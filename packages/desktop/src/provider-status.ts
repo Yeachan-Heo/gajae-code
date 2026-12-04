@@ -116,8 +116,10 @@ export interface ProviderCustomState {
 	/** Where the added provider's key resolves; `unverified` when the store could not be read to tell. */
 	credential?: DesktopProviderSetupResult["credential"];
 	error?: string;
-	/** The failure's code, when the step offers a way out for it (a stored key to remove first). */
+	/** The failure's code, when the step offers a way out for it (signed-in accounts to remove first). */
 	code?: DesktopAuthErrorCode;
+	/** The add was refused because a key would follow the provider to the new address; it waits for an answer. */
+	rebind?: boolean;
 }
 
 /** The two API formats an OpenAI-compatible server may speak; Responses is the default. */
