@@ -1493,6 +1493,54 @@ function openArtifactStaging(destination: string): ArtifactStagingSink {
 	}
 }
 
+const ARTIFACT_BATCH_LIMIT = 64;
+
+/**
+ * Accumulates string chunks in chronological order while keeping retained
+ * fragment references bounded to O(log N) via binary-carry compaction.
+ */
+export class BoundedChunkAccumulator {
+	#batch: string[] = [];
+	#blocks: (string | undefined)[] = [];
+
+	push(chunk: string): void {
+		if (chunk.length === 0) return;
+		this.#batch.push(chunk);
+		if (this.#batch.length < ARTIFACT_BATCH_LIMIT) return;
+		let merged = this.#batch.join("");
+		this.#batch.length = 0;
+		let level = 0;
+		while (this.#blocks[level] !== undefined) {
+			merged = `${this.#blocks[level]}${merged}`;
+			this.#blocks[level] = undefined;
+			level++;
+		}
+		this.#blocks[level] = merged;
+	}
+
+	get retainedChunkCount(): number {
+		let blocks = 0;
+		for (const block of this.#blocks) {
+			if (block !== undefined) blocks++;
+		}
+		return blocks + this.#batch.length;
+	}
+
+	consume(): string {
+		const parts: string[] = [];
+		for (let i = this.#blocks.length - 1; i >= 0; i--) {
+			const block = this.#blocks[i];
+			if (block !== undefined) parts.push(block);
+		}
+		this.#blocks.length = 0;
+		if (this.#batch.length > 0) {
+			parts.push(this.#batch.length === 1 ? this.#batch[0]! : this.#batch.join(""));
+			this.#batch.length = 0;
+		}
+		return parts.length === 0 ? "" : parts.length === 1 ? parts[0]! : parts.join("");
+	}
+}
+
 export class OutputSink {
 	readonly #tail = new TailChunkQueue();
 	#head = "";
@@ -1537,11 +1585,11 @@ export class OutputSink {
 
 	// Raw prefix chunks not yet confirmed written to the file sink. This queue is
 	// the pathname-backed artifact replay source; retained head/tail windows are lossy views.
-	#pendingFileWrites?: string[];
+	#pendingFileWrites?: BoundedChunkAccumulator;
 	#pendingFileWriteBytes = 0;
-	// Raw chunks retained for a terminal publisher. This queue is capped by
-	// `#artifactMaxBytes` and is never used by pathname-backed sinks.
-	#pendingArtifactContent?: string[];
+	// Raw chunks retained for a terminal publisher. Fragment count is bounded via
+	// `BoundedChunkAccumulator` alongside `#artifactMaxBytes`, and never used by pathname-backed sinks.
+	#pendingArtifactContent?: BoundedChunkAccumulator;
 	#artifactPublishAttempted = false;
 	#finalized = false;
 
@@ -2029,9 +2077,8 @@ export class OutputSink {
 	}
 
 	#queuePendingFileWrite(chunk: string, bytes = Buffer.byteLength(chunk, "utf-8")): void {
-		if (!this.#pendingFileWrites) this.#pendingFileWrites = [chunk];
-		else this.#pendingFileWrites.push(chunk);
-
+		this.#pendingFileWrites ??= new BoundedChunkAccumulator();
+		this.#pendingFileWrites.push(chunk);
 		this.#pendingFileWriteBytes += bytes;
 	}
 
@@ -2058,8 +2105,8 @@ export class OutputSink {
 		const capped = this.#capArtifactChunk(chunk, bytes);
 		if (!capped) return;
 		this.#artifactBytes += capped.bytes;
-		if (!this.#pendingArtifactContent) this.#pendingArtifactContent = [capped.chunk];
-		else this.#pendingArtifactContent.push(capped.chunk);
+		this.#pendingArtifactContent ??= new BoundedChunkAccumulator();
+		this.#pendingArtifactContent.push(capped.chunk);
 	}
 
 	#createFileSink(): boolean {
@@ -2079,7 +2126,11 @@ export class OutputSink {
 
 		try {
 			const pending = this.#pendingFileWrites;
-			if (pending && pending.length > 0) sink.write(pending.length === 1 ? pending[0]! : pending.join(""));
+			this.#pendingFileWrites = undefined;
+			if (pending) {
+				const initial = pending.consume();
+				if (initial.length > 0) sink.write(initial);
+			}
 		} catch (error) {
 			this.#failArtifact("write", error, sink);
 			return false;
@@ -2109,7 +2160,8 @@ export class OutputSink {
 		}
 		this.#artifactPublishAttempted = true;
 		const pending = this.#pendingArtifactContent;
-		const content = !pending || pending.length === 0 ? "" : pending.length === 1 ? pending[0]! : pending.join("");
+		this.#pendingArtifactContent = undefined;
+		const content = pending ? pending.consume() : "";
 		const omittedBytes = this.#artifactTruncatedBytes;
 		try {
 			const published = await this.#artifactPublisher!(content, {

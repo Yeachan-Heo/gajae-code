@@ -3,7 +3,13 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { sanitizeText } from "@gajae-code/utils";
-import { OutputSink, runWithOutputRedaction, TailBuffer, truncateTailBytes } from "../src/session/streaming-output";
+import {
+	BoundedChunkAccumulator,
+	OutputSink,
+	runWithOutputRedaction,
+	TailBuffer,
+	truncateTailBytes,
+} from "../src/session/streaming-output";
 
 const tempDirs: string[] = [];
 
@@ -314,5 +320,54 @@ describe("OutputSink amortized sink differential parity", () => {
 		expect(artifactContent).toContain("[artifact truncated after");
 		expect(artifactContent).toContain("\r\n");
 		expect(summary.output).not.toContain("\r");
+	});
+});
+
+describe("BoundedChunkAccumulator", () => {
+	test("caps retained fragment references across 100,000 tiny chunks while preserving exact content", () => {
+		const acc = new BoundedChunkAccumulator();
+		expect(acc.retainedChunkCount).toBe(0);
+		expect(acc.consume()).toBe("");
+
+		const single = new BoundedChunkAccumulator();
+		single.push("solo");
+		expect(single.retainedChunkCount).toBe(1);
+		expect(single.consume()).toBe("solo");
+		expect(single.retainedChunkCount).toBe(0);
+
+		const units = ["a", "b", "c", "가", "😀", "\n"];
+		let expected = "";
+		let maxRetained = 0;
+		for (let i = 0; i < 100_000; i++) {
+			const unit = units[i % units.length]!;
+			acc.push("");
+			acc.push(unit);
+			expected += unit;
+			maxRetained = Math.max(maxRetained, acc.retainedChunkCount);
+		}
+		expect(maxRetained).toBeLessThanOrEqual(80);
+		expect(acc.consume()).toBe(expected);
+		expect(acc.retainedChunkCount).toBe(0);
+	});
+
+	test("OutputSink pathless terminal artifact publisher preserves exact content across 100,000 1-byte chunks", async () => {
+		let publishedContent = "";
+		const sink = new OutputSink({
+			spillThreshold: 128,
+			artifactMaxBytes: 120_000,
+			artifactPublisher: async content => {
+				publishedContent = content;
+				return { status: "published", artifactId: "tiny-chunks" };
+			},
+		});
+		let expected = "";
+		for (let i = 0; i < 100_000; i++) {
+			const ch = String.fromCharCode(97 + (i % 26));
+			sink.push(ch);
+			expected += ch;
+		}
+		const summary = await sink.dump();
+		expect(summary.artifactId).toBe("tiny-chunks");
+		expect(publishedContent).toBe(expected);
 	});
 });
