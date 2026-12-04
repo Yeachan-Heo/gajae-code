@@ -16660,10 +16660,14 @@ export class AgentSession {
 		const preflightSignal = this.#promptPreflightAbortController.signal;
 		await this.#awaitPromptPreflight(generation, preflightSignal, this.#awaitStartupTurnBarrier(preflightSignal));
 		if (this.#sessionAdmissionClosed || this.#isDisposed) throw this.#sessionAdmissionBusyError();
-		await this.#withSessionAdmission("prompt", async () => {
-			const ownershipGate = this.#sessionOwnershipTurnGate();
-			if (ownershipGate) await ownershipGate;
-		}, preflightSignal);
+		await this.#withSessionAdmission(
+			"prompt",
+			async () => {
+				const ownershipGate = this.#sessionOwnershipTurnGate();
+				if (ownershipGate) await ownershipGate;
+			},
+			preflightSignal,
+		);
 		this.#throwIfPromptPreflightCancelled(generation, preflightSignal);
 		const inFlightPrompt = this.#beginInFlight();
 		let hindsightRecall: string | undefined;
