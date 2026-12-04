@@ -1897,17 +1897,16 @@ export class SelectorController {
 								this.ctx.session.credentialSessionId,
 							);
 							if (!apiKey) throw new Error(`No API key for ${model.provider}/${model.id}`);
-							// setModel waits for the running turn before it takes the selection
-							// admission. Close the selector first, as the profile branch does, so a
-							// pick during a turn does not leave an inert menu mounted until it ends.
-							if (this.ctx.session.isAwaitingIdle) {
-								done();
-								this.ctx.showStatus("Default model change queued until the agent is idle.");
-								this.ctx.ui.requestRender();
-							}
+							// setModel waits for the running turn before it takes the selection fence.
+							// Keep the selector tracked until the operation completes to prevent
+							// repeated picks from hitting stale ownership conflicts.
+							const awaitingIdle = this.ctx.session.isAwaitingIdle;
 							let defaultMutationStarted = false;
 							let defaultUsageSequence: number | undefined;
 
+							if (awaitingIdle) {
+								this.ctx.showStatus("Default model change queued until the agent is idle.");
+							}
 							try {
 								await this.ctx.session.setModel(model, role, {
 									observedOwnership,
@@ -1940,6 +1939,11 @@ export class SelectorController {
 							this.ctx.statusLine.invalidate();
 							this.ctx.updateEditorBorderColor();
 							this.ctx.showStatus(`Default model: ${selectedSelector ?? model.id}`);
+							// Close the selector only if awaiting idle, to satisfy #8162.
+							// Otherwise, leave it open for user to cancel manually.
+							if (awaitingIdle) {
+								done();
+							}
 							this.ctx.ui.requestRender();
 						} else {
 							const apiKey = await this.ctx.session.modelRegistry.getApiKey(
