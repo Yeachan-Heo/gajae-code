@@ -7,7 +7,7 @@ import { CircleCheck, LoaderCircle, TriangleAlert } from "lucide-react";
 import { type ReactNode, type RefObject, useEffect, useId, useRef, useState } from "react";
 import { Button, ErrorBanner } from "./components";
 import { type MessageKey, t } from "./i18n";
-import { catalogStatusText, SecretInput, showQuestion, urlSuffixError } from "./ProviderMethods";
+import { catalogStatusText, SecretInput, showQuestion, urlSuffixError, useFocusFallback } from "./ProviderMethods";
 import {
 	type CustomProviderDraft,
 	customProviderId,
@@ -614,6 +614,8 @@ export function CustomStep({
 		if (state?.status === "error" && state.rebind) showQuestion(rebindId);
 		else if (state && state.status !== "saving") result.current?.focus();
 	}, [state, rebindId]);
+	// Cancel removes the button that answered; focus then goes to the step's heading, not the page.
+	useFocusFallback(heading, `${rebind}:${state?.status ?? ""}`);
 	return (
 		<section className="provider-step" aria-labelledby={headingId}>
 			<h3 id={headingId} ref={heading} tabIndex={-1}>
@@ -737,7 +739,7 @@ export function CustomStep({
 								<PresetCard
 									key={preset.id}
 									preset={preset}
-									locked={locked || saving}
+									locked={locked || saving || rebind}
 									onAdd={input => onAddPreset({ presetId: preset.id, ...input })}
 								/>
 							))}
@@ -747,7 +749,8 @@ export function CustomStep({
 			{/* A provider added from the form starts the next one from empty fields. */}
 			<CustomForm
 				key={state?.status === "saved" && state.source === "custom" ? state.provider : "form"}
-				locked={locked || saving}
+				// Locked while the question is open, so its answer covers exactly the request that was refused.
+				locked={locked || saving || rebind}
 				heading={ownHeading}
 				draft={draft}
 				onAdd={onAddCustom}

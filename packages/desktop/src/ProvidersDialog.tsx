@@ -142,7 +142,9 @@ function useProviderAuthorization(connected: boolean, models: readonly DesktopMo
 		setOpening(false);
 		setError("");
 		locked.current = false;
+		// A question about an add from an earlier connection has nothing left to resend.
 		refusedAdd.current = null;
+		setCustomState(previous => (previous?.rebind ? null : previous));
 		const alive = () => generation.current === scope;
 		if (connected) {
 			void (async () => {

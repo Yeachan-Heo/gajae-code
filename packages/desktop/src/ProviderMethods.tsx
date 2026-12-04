@@ -81,7 +81,7 @@ export function showQuestion(questionId: string): void {
  * started it; either drops focus to the page, where Tab restarts at the top of the dialog. When
  * `phase` changes and focus was lost that way, it goes to the section's heading instead.
  */
-function useFocusFallback(heading: RefObject<HTMLElement | null>, phase: string) {
+export function useFocusFallback(heading: RefObject<HTMLElement | null>, phase: string) {
 	const shown = useRef(phase);
 	useEffect(() => {
 		if (shown.current === phase) return;
