@@ -119,22 +119,6 @@ const ROUTES = [
 ] as const;
 
 describe.skipIf(!supported)("the root session write route", () => {
-	it("a shared bar latched by an older code path still wins in the funnel", async () => {
-		const place = await workspace();
-		SessionOwnershipTestHooks.mode = "enforce";
-		const sessionManager = await manager(place.cwd, place.managed, "enforce");
-		const session = await rootSession(sessionManager, place.root);
-		expect(session.usesSharedControlPublication()).toBe(false);
-		// A canonical shared append latches the append and rewrite bars for this manager's lifetime.
-		const outcome = await sessionManager.appendMessageSharingSession({
-			role: "user",
-			content: "published shared",
-			timestamp: Date.now(),
-		});
-		expect(outcome.kind).toBe("committed");
-		expect(session.usesSharedControlPublication()).toBe(true);
-	});
-
 	it("enforce: a session_switch handler that writes during /resume lands on the switched-to session", async () => {
 		const place = await workspace();
 		SessionOwnershipTestHooks.mode = "enforce";
@@ -147,14 +131,14 @@ describe.skipIf(!supported)("the root session write route", () => {
 		await target.close();
 
 		const sessionManager = await manager(place.cwd, place.managed, "enforce");
-		const seen: boolean[] = [];
+		const seen: (string | undefined)[] = [];
 		let session: AgentSession | undefined;
 		const extensionRunner = {
 			hasHandlers: () => false,
 			emit: async (event: { type: string }) => {
 				if (event.type !== "session_switch" || !session) return;
 				await session.appendCustomEntryForSession("switch-hook", { wrote: true });
-				seen.push(session.usesSharedControlPublication());
+				seen.push(sessionManager.getSessionFile());
 			},
 		} as unknown as ExtensionRunner;
 		session = await rootSession(sessionManager, place.root, extensionRunner);
@@ -168,7 +152,7 @@ describe.skipIf(!supported)("the root session write route", () => {
 		expect(notices).toEqual([]);
 		// The rotation's own claim released the cover when it landed, before the hook wrote.
 		expect(admission?.released).toBe(true);
-		expect(seen).toEqual([false]);
+		expect(seen).toEqual([targetFile]);
 		admission?.release();
 		const [row] = (await sessionManager.listForResumePickerReadOnly()).filter(
 			candidate => candidate.path === targetFile,
@@ -187,7 +171,6 @@ describe.skipIf(!supported)("a root session's controls after its first messages"
 			failOpenLocks(failOpen);
 		const sessionManager = await manager(place.cwd, place.managed, mode);
 		const session = await rootSession(sessionManager, place.root);
-		expect(session.usesSharedControlPublication()).toBe(false);
 		await session.prompt("first prompt");
 		await session.prompt("second prompt");
 		await sessionManager.flush();
@@ -198,7 +181,6 @@ describe.skipIf(!supported)("a root session's controls after its first messages"
 
 	it.each(ROUTES)("%s (fail-open: %s): star, rewrite, rewind and /fork all take effect", async (mode, failOpen) => {
 		const { sessionManager, session, users, file } = await prompted(mode, failOpen);
-		expect(sessionManager.requiresSharedMutationAdmission()).toBe(false);
 		const [row] = await sessionManager.listForResumePickerReadOnly();
 		await sessionManager.setSessionStarredForPicker(row!, true);
 		expect(sessionManager.isSessionStarred()).toBe(true);
@@ -217,7 +199,6 @@ describe.skipIf(!supported)("a root session's controls after its first messages"
 		expect(sessionManager.getSessionId()).not.toBe(sourceId);
 		// The direct route names the parent by its transcript path, as dev's legacy branch does.
 		expect(sessionManager.getHeader()?.parentSession).toBe(sourceFile);
-		expect(session.usesSharedControlPublication()).toBe(false);
 	});
 
 	/** A writer the holder cannot see (ownership off, an older binary) appends to the transcript. */
@@ -337,23 +318,27 @@ describe.skipIf(!supported)("a root session's controls after its first messages"
 	);
 
 	// The native write gave up waiting for another writer's hold before writing anything: a
-	// retryable refusal. No operator stop and nothing latched, so the next write goes through.
+	// retryable refusal. No operator stop and nothing latched, so the next write goes through. Linux
+	// spells it `transcript_busy`; elsewhere the exact replacement's bounded lock wait reports
+	// `destination_busy`, which the store wraps.
 	it.each([
-		"appendExpectedSync",
-		"replaceExpectedIdentitySync",
-	] as const)("transcript_busy from %s is retryable, not a stop", async method => {
+		["appendExpectedSync", "transcript_busy"],
+		["replaceExpectedIdentitySync", "transcript_busy"],
+		["appendExpectedSync", "managed_replace_failed:destination_busy"],
+		["replaceExpectedIdentitySync", "managed_replace_failed:destination_busy"],
+	] as const)("%s failing with %s is retryable, not a stop", async (method, busy) => {
 		const { sessionManager, file } = await prompted("observe");
 		vi.spyOn(ManagedSessionDescendantStore.prototype, method).mockImplementationOnce(() => {
-			throw new Error("transcript_busy");
+			throw new Error(busy);
 		});
 		const before = await Bun.file(file).text();
 		if (method === "appendExpectedSync") {
 			expect(() =>
 				sessionManager.appendMessage({ role: "user", content: "busy entry", timestamp: Date.now() }),
-			).toThrow("transcript_busy");
+			).toThrow(busy);
 			// Not committed: the entry was rolled back.
 			expect(JSON.stringify(sessionManager.getEntries())).not.toContain("busy entry");
-		} else await expect(sessionManager.rewriteEntries()).rejects.toThrow("transcript_busy");
+		} else await expect(sessionManager.rewriteEntries()).rejects.toThrow(busy);
 		expect(await Bun.file(file).text()).toBe(before);
 		expect(sessionManager.getAppendIdentityMismatch()).toBeUndefined();
 		sessionManager.appendMessage({ role: "user", content: "after busy", timestamp: Date.now() });

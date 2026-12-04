@@ -36,6 +36,7 @@ export async function loginAlibabaTokenPlan(options: OAuthController): Promise<s
 	const apiKey = await options.onPrompt({
 		message: "Paste your Alibaba Token Plan API key",
 		placeholder: "sk-...",
+		kind: "secret",
 	});
 
 	if (options.signal?.aborted) {

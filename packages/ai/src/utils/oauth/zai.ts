@@ -37,6 +37,7 @@ export async function loginZai(options: OAuthController): Promise<string> {
 	const apiKey = await options.onPrompt({
 		message: "Paste your Z.AI API key",
 		placeholder: "sk-...",
+		kind: "secret",
 	});
 
 	if (options.signal?.aborted) {

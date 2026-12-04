@@ -4351,7 +4351,13 @@ fn lock_managed_transcript(file: &File) -> Result<(), &'static str> {
 			return Ok(());
 		}
 		match std::io::Error::last_os_error().raw_os_error() {
-			Some(libc::EINTR) => {},
+			// An interrupted call (a FUSE filesystem can keep answering EINTR)
+			// counts against the same deadline as a held lock.
+			Some(libc::EINTR) => {
+				if Instant::now() >= deadline {
+					return Err("transcript_busy");
+				}
+			},
 			Some(libc::EWOULDBLOCK) => {
 				#[cfg(test)]
 				if let Ok(metadata) = file.metadata() {
