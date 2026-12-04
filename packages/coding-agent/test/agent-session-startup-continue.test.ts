@@ -310,53 +310,31 @@ describe("AgentSession startup continuation lifecycle", () => {
 		).toHaveLength(1);
 	});
 
-	it("properly handles abort during preflight or active-run phases", async () => {
-		// Regression test for PR #7048 Finding #2:
-		// When continuation is aborted, the cancellation must be detected regardless of
-		// the phase: either during preflight (before run acceptance) or during active run.
-		// - Preflight abort: PromptPreflightCancelledError is thrown, no agent_end emitted
-		// - Active-run abort: cancelled agent_end is emitted after stream processes abort
-		const pending = new AssistantMessageEventStream();
-		await createManagedSession(() => pending);
+	it("rejects without agent_end when startup continuation is aborted during preflight", async () => {
+		let streamCalls = 0;
+		await createManagedSession(() => {
+			streamCalls++;
+			return new AssistantMessageEventStream();
+		});
 		const events: AgentSessionEvent[] = [];
 		session!.subscribe(event => events.push(event));
+		// Hold preflight on the startup turn barrier so the abort provably lands
+		// before the run is accepted; the barrier is never released.
+		const barrier = Promise.withResolvers<void>();
+		session!.extendStartupTurnBarrier(barrier.promise);
 
-		// Start continuation which will reach session admission and begin volatile context building
 		const continuation = session!.continuePersistedHistory();
-
-		// Wait until the agent loop is blocked in next() on the provider stream,
-		// ensuring we're aborting an active run, not preflight.
-		const deadline = Date.now() + 1_000;
-		while (!(pending.hasActiveConsumer && session!.isStreaming)) {
-			if (Date.now() >= deadline) {
-				// If timeout occurs, it may mean abort happened during preflight.
-				// In that case, continuation will reject with PromptPreflightCancelledError.
-				// Abort anyway and let the continuation complete or error.
-				break;
-			}
-			await Bun.sleep(1);
-		}
-
-		// Abort the continuation (may be in preflight or active-run phase)
+		const outcome = continuation.then(
+			() => undefined,
+			(error: unknown) => error,
+		);
+		await scheduler.yield();
 		await session!.abort();
-		let rejectionError: Error | undefined;
-		try {
-			await continuation;
-		} catch (error) {
-			rejectionError = error as Error;
-		}
-		await session!.waitForIdle();
 
-		// Either the continuation rejected with a preflight error, or emitted a cancelled agent_end
-		const agentEnds = events.filter(event => event.type === "agent_end");
-		if (rejectionError) {
-			// Preflight was cancelled before run acceptance
-			expect(rejectionError.message).toContain("PromptPreflightCancelled");
-			expect(agentEnds).toHaveLength(0);
-		} else {
-			// Active run was aborted and emitted cancelled agent_end
-			expect(agentEnds).toHaveLength(1);
-			expect(agentEnds[0]).toMatchObject({ stopReason: "cancelled" });
-		}
+		expect(await outcome).toMatchObject({ name: "PromptPreflightCancelledError" });
+		await session!.waitForIdle();
+		expect(events.filter(event => event.type === "agent_end")).toHaveLength(0);
+		expect(streamCalls).toBe(0);
+		expect(Boolean(session!.isStreaming)).toBe(false);
 	});
 });
