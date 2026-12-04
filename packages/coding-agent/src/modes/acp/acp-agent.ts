@@ -2713,10 +2713,8 @@ export class AcpAgent implements Agent {
 		rejectIfSessionOwned();
 		if (record.authFailure) {
 			await this.#revalidateAuthFailure(record);
-			// The await let another prompt, a retry, or a close take the session; ownership is
-			// decided again so that every request still gets exactly one answer.
-			if (this.#sessions.get(params.sessionId) !== record)
-				throw new AcpSdkAdapterError("not_found", `Unknown session, not found: ${params.sessionId}`);
+			// The await let another prompt or a retry take the session; ownership is decided
+			// again so that every request still gets exactly one answer.
 			rejectIfSessionOwned();
 			if (record.authFailure) throw new AcpSdkAdapterError("authentication_failed", record.authFailure);
 		}

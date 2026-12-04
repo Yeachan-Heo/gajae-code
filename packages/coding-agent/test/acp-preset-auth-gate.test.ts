@@ -519,4 +519,24 @@ describe("ACP prompt gate agrees with the host that runs the turn", () => {
 		expect(outcome).toMatchObject({ kind: "settled", value: { stopReason: "end_turn" } });
 		expect(fixture.promptInputs).toHaveLength(1);
 	});
+
+	test("a session closed while its prompt revalidates credentials is not prompted", async () => {
+		const fixture = await createFixture(modelsYaml({ defaultProviderKey: undefined }));
+		await fixture.load();
+		fixture.authStorage.setRuntimeApiKey("work-provider", "runtime-key");
+		const queriesBefore = fixture.profileQueries();
+		const release = fixture.holdProfileAnswers();
+		const prompt = fixture.agent
+			.prompt({ sessionId: SESSION_ID, prompt: [{ type: "text", text: "late" }] })
+			.then(
+				value => ({ kind: "settled" as const, value }),
+				error => ({ kind: "rejected" as const, error }),
+			);
+		while (fixture.profileQueries() < queriesBefore + 1) await Bun.sleep(5);
+		await bounded(fixture.agent.closeSession({ sessionId: SESSION_ID }), "close session");
+		release();
+		const outcome = await bounded(prompt, "prompt answer");
+		expect(outcome.kind).toBe("rejected");
+		expect(fixture.promptInputs).toHaveLength(0);
+	});
 });
