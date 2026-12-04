@@ -125,6 +125,9 @@ async function createFixture(yaml: string, options: { primaryControlSurface?: "c
 	let profileQueries = 0;
 	let profileGate: Promise<void> | undefined;
 	let brokerCloseGate: Promise<void> | undefined;
+	let profileGateOnce = false;
+	let progressGate: Promise<void> | undefined;
+	let progressQueries = 0;
 	let brokerCloses = 0;
 	let brokerSession: Record<string, unknown> = {};
 	const reply = (socket: { send(message: string): void }, id: unknown, result: unknown) =>
@@ -210,10 +213,17 @@ async function createFixture(yaml: string, options: { primaryControlSurface?: "c
 							});
 						case "models.profiles.list": {
 							profileQueries++;
-							await profileGate;
+							// The host computes its answer first and may deliver it late.
 							const items = await surface.query.getModelProfiles!();
+							const gate = profileGate;
+							if (profileGateOnce) profileGate = undefined;
+							await gate;
 							return reply(socket, frame.id, { page: { items, complete: true } });
 						}
+						case "session.progress":
+							progressQueries++;
+							await progressGate;
+							return reply(socket, frame.id, { page: { items: [], complete: true } });
 						default:
 							return reply(socket, frame.id, { page: { items: [], complete: true } });
 					}
@@ -341,11 +351,21 @@ async function createFixture(yaml: string, options: { primaryControlSurface?: "c
 		return outcome;
 	};
 	/** Holds every `models.profiles.list` answer until the returned release function is called. */
-	const holdProfileAnswers = () => {
+	const holdProfileAnswers = (options: { once?: boolean } = {}) => {
 		const gate = Promise.withResolvers<void>();
 		profileGate = gate.promise;
+		profileGateOnce = options.once === true;
 		return () => {
 			profileGate = undefined;
+			gate.resolve();
+		};
+	};
+	/** Holds every `session.progress` answer until the returned release function is called. */
+	const holdProgressAnswers = () => {
+		const gate = Promise.withResolvers<void>();
+		progressGate = gate.promise;
+		return () => {
+			progressGate = undefined;
 			gate.resolve();
 		};
 	};
@@ -385,6 +405,8 @@ async function createFixture(yaml: string, options: { primaryControlSurface?: "c
 		agent,
 		holdProfileAnswers,
 		holdBrokerClose,
+		holdProgressAnswers,
+		progressQueries: () => progressQueries,
 		brokerCloses: () => brokerCloses,
 		finishTurn,
 		profileQueries: () => profileQueries,
@@ -498,8 +520,9 @@ describe("ACP prompt gate agrees with the host that runs the turn", () => {
 			);
 		const first = settle(fixture.agent.prompt({ sessionId: SESSION_ID, prompt: [{ type: "text", text: "one" }] }));
 		const second = settle(fixture.agent.prompt({ sessionId: SESSION_ID, prompt: [{ type: "text", text: "two" }] }));
-		// Both requests are inside the revalidation when the host answers.
-		while (fixture.profileQueries() < queriesBefore + 2) await Bun.sleep(5);
+		// The first request is inside the revalidation when the host answers; the second meets its reservation.
+		while (fixture.profileQueries() < queriesBefore + 1) await Bun.sleep(5);
+		await Bun.sleep(50);
 		release();
 		const answered = await bounded(
 			Promise.race([
@@ -585,6 +608,122 @@ describe("ACP prompt gate agrees with the host that runs the turn", () => {
 		releaseClose();
 		await bounded(closing, "close session");
 		await Bun.sleep(100);
+		expect(fixture.promptInputs).toHaveLength(0);
+	});
+
+	const settleOutcome = (prompt: Promise<unknown>) =>
+		prompt.then(
+			value => ({ kind: "settled" as const, value }),
+			error => ({ kind: "rejected" as const, error }),
+		);
+
+	test("a prompt does not run beside a /progress command that is rechecking credentials", async () => {
+		const fixture = await createFixture(modelsYaml({ defaultProviderKey: undefined }));
+		await fixture.load();
+		fixture.authStorage.setRuntimeApiKey("work-provider", "runtime-key");
+		const queriesBefore = fixture.profileQueries();
+		const release = fixture.holdProfileAnswers();
+		const progress = settleOutcome(
+			fixture.agent.prompt({ sessionId: SESSION_ID, prompt: [{ type: "text", text: "/progress" }] }),
+		);
+		while (fixture.profileQueries() < queriesBefore + 1) await Bun.sleep(5);
+		const other = settleOutcome(
+			fixture.agent.prompt({ sessionId: SESSION_ID, prompt: [{ type: "text", text: "two" }] }),
+		);
+		await Bun.sleep(50);
+		release();
+		expect(await bounded(other, "second prompt answer")).toMatchObject({
+			kind: "rejected",
+			error: { code: "conflict" },
+		});
+		await bounded(progress, "progress answer");
+		expect(fixture.promptInputs).toHaveLength(0);
+	});
+
+	test("a /progress command keeps its reservation from the credential recheck through its query", async () => {
+		const fixture = await createFixture(modelsYaml({ defaultProviderKey: undefined }));
+		await fixture.load();
+		fixture.authStorage.setRuntimeApiKey("work-provider", "runtime-key");
+		const queriesBefore = fixture.profileQueries();
+		const releaseProfiles = fixture.holdProfileAnswers();
+		const releaseProgress = fixture.holdProgressAnswers();
+		const progress = settleOutcome(
+			fixture.agent.prompt({ sessionId: SESSION_ID, prompt: [{ type: "text", text: "/progress" }] }),
+		);
+		const refusals: Array<{ kind: string; error?: { code?: string } }> = [];
+		const probe = async () =>
+			refusals.push(
+				(await bounded(
+					settleOutcome(
+						fixture.agent.prompt({ sessionId: SESSION_ID, prompt: [{ type: "text", text: "probe" }] }),
+					),
+					"probe answer",
+				)) as { kind: string; error?: { code?: string } },
+			);
+		while (fixture.profileQueries() < queriesBefore + 1) await Bun.sleep(5);
+		await probe();
+		releaseProfiles();
+		while (fixture.progressQueries() < 1) await Bun.sleep(5);
+		await probe();
+		releaseProgress();
+		await bounded(progress, "progress answer");
+		expect(refusals.map(outcome => outcome.error?.code)).toEqual(["conflict", "conflict"]);
+		expect(fixture.promptInputs).toHaveLength(0);
+	});
+
+	test("a credential recheck that finishes after a profile switch does not restore the old failure", async () => {
+		const fixture = await createFixture(modelsYaml({ defaultProviderKey: undefined }));
+		await fixture.load();
+		const release = fixture.holdProfileAnswers({ once: true });
+		const queriesBefore = fixture.profileQueries();
+		const prompt = settleOutcome(
+			fixture.agent.prompt({ sessionId: SESSION_ID, prompt: [{ type: "text", text: "late" }] }),
+		);
+		while (fixture.profileQueries() < queriesBefore + 1) await Bun.sleep(5);
+		// The recheck holds an answer computed without credentials; the session state is then refreshed
+		// for a profile that is usable.
+		fixture.authStorage.setRuntimeApiKey("work-provider", "runtime-key");
+		await bounded(
+			fixture.agent.setSessionConfigOption({ sessionId: SESSION_ID, configId: "thinking", value: "medium" }),
+			"session state refresh",
+		);
+		release();
+		const outcome = await bounded(
+			Promise.race([
+				prompt,
+				(async () => {
+					while (fixture.promptInputs.length === 0) await Bun.sleep(5);
+					await Bun.sleep(50);
+					fixture.finishTurn();
+					return await prompt;
+				})(),
+			]),
+			"prompt answer",
+		);
+		expect(outcome).toMatchObject({ kind: "settled", value: { stopReason: "end_turn" } });
+		expect(fixture.promptInputs).toHaveLength(1);
+	});
+
+	test("a prompt cancelled during its credential recheck ends as cancelled and is not dispatched", async () => {
+		const fixture = await createFixture(modelsYaml({ defaultProviderKey: undefined }));
+		await fixture.load();
+		fixture.authStorage.setRuntimeApiKey("work-provider", "runtime-key");
+		const queriesBefore = fixture.profileQueries();
+		const release = fixture.holdProfileAnswers();
+		const prompt = settleOutcome(
+			fixture.agent.prompt({ sessionId: SESSION_ID, prompt: [{ type: "text", text: "late" }] }),
+		);
+		while (fixture.profileQueries() < queriesBefore + 1) await Bun.sleep(5);
+		// The test host never acknowledges an abort; only the prompt's own answer is under test.
+		await bounded(
+			fixture.agent.cancel({ sessionId: SESSION_ID }).catch(() => undefined),
+			"cancel",
+		);
+		release();
+		expect(await bounded(prompt, "prompt answer")).toMatchObject({
+			kind: "settled",
+			value: { stopReason: "cancelled" },
+		});
 		expect(fixture.promptInputs).toHaveLength(0);
 	});
 });

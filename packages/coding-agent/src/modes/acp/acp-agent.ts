@@ -342,6 +342,8 @@ type SessionRecord = {
 	/** Bounded set of correlations already settled; they stay closed for publication. */
 	settledPromptCorrelations: PromptCorrelation[];
 	authFailure?: string;
+	/** Counts session-state rewrites of `authFailure`; a credential recheck that began before one is stale. */
+	authRevision?: number;
 	/** Replayable startup notice captured before ACP bootstrap; emitted once after the session id is known. */
 	routingInactiveNotice?: string;
 	activePrompt?: PromptWaiter;
@@ -2712,14 +2714,28 @@ export class AcpAgent implements Agent {
 		};
 		rejectIfSessionOwned();
 		if (record.authFailure) {
-			await this.#revalidateAuthFailure(record);
-			// The await let another prompt or a retry take the session; ownership is decided
-			// again so that every request still gets exactly one answer. A close during the await
-			// removed this record while its adapter can stay live, so the same record must still own the id.
-			if (this.#sessions.get(params.sessionId) !== record)
-				throw new AcpSdkAdapterError("not_found", `Unknown session, not found: ${params.sessionId}`);
-			rejectIfSessionOwned();
-			if (record.authFailure) throw new AcpSdkAdapterError("authentication_failed", record.authFailure);
+			// The recheck awaits the host, so this prompt owns admission for its whole duration: a
+			// concurrent prompt, `/progress` or teardown meets the ordinary reservation instead of a
+			// window. A reservation the caller already holds covers it.
+			let recheckReservation = admissionReservation;
+			if (!recheckReservation) {
+				const { promise: woken, resolve: wake } = Promise.withResolvers<void>();
+				recheckReservation = { wake, woken };
+				record.pendingPromptAdmission = recheckReservation;
+			}
+			try {
+				await this.#revalidateAuthFailure(record);
+				// A close during the recheck removed this record while its adapter can stay live.
+				if (this.#sessions.get(params.sessionId) !== record)
+					throw new AcpSdkAdapterError("not_found", `Unknown session, not found: ${params.sessionId}`);
+				const settlement = recheckReservation.settlement;
+				if (settlement?.kind === "rejected") throw settlement.error;
+				if (settlement?.kind === "cancelled" || recheckReservation.cancelled) return { stopReason: "cancelled" };
+				if (record.authFailure) throw new AcpSdkAdapterError("authentication_failed", record.authFailure);
+			} finally {
+				if (recheckReservation !== admissionReservation && record.pendingPromptAdmission === recheckReservation)
+					record.pendingPromptAdmission = undefined;
+			}
 		}
 		if (this.#retiredPromptAcknowledgements.has(params.sessionId))
 			throw new AcpSdkAdapterError(
@@ -6362,14 +6378,18 @@ export class AcpAgent implements Agent {
 	 * An unanswered query keeps the recorded failure.
 	 */
 	async #revalidateAuthFailure(record: SessionRecord): Promise<void> {
+		const revision = record.authRevision ?? 0;
 		try {
 			const config = await record.adapter.query("config.list/get");
 			const modelPreset = this.#startupOptions?.modelPreset ?? activeModelPresetFromConfig(config);
 			if (modelPreset === undefined) {
-				record.authFailure = undefined;
+				if ((record.authRevision ?? 0) === revision) record.authFailure = undefined;
 				return;
 			}
 			const profiles = await record.adapter.query("models.profiles.list");
+			// A session-state refresh during the queries (a profile switch) already wrote the
+			// answer for the profile that is active now; this answer describes an older one.
+			if ((record.authRevision ?? 0) !== revision) return;
 			record.authFailure = this.#presetAuthFailure(config, profiles, modelPreset)?.message;
 		} catch {
 			// Keep the failure recorded at load time.
@@ -6399,6 +6419,7 @@ export class AcpAgent implements Agent {
 		const modelCatalog = sessionCatalog.modelCatalog;
 		const activeProviders = sessionCatalog.activeProviders;
 		record.authFailure = undefined;
+		record.authRevision = (record.authRevision ?? 0) + 1;
 		const failure = this.#presetAuthFailure(config, modelCatalog, modelPreset);
 		if (failure) {
 			record.authFailure = failure.message;

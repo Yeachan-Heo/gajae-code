@@ -818,9 +818,11 @@ the attached session. Rows are sorted by exact ID and contain only:
 ```
 
 `source` is `builtin` or `configured`. The attached host also adds a boolean `available`:
-`false` means activating the profile would be refused for credentials or an unknown
-model (a non-default role only has to exist in the catalog; bare role selectors need
-credentials), `true` means it would be accepted. When the host could not read a
+`false` means activation preflight already knows it would refuse the profile, for any
+reason: missing credentials, an unknown model, or an invalid proxy setting (a non-default
+role only has to exist in the catalog; bare role selectors need credentials). The field
+carries no reason, so `false` is not necessarily an authentication problem. `true`
+means it would be accepted. When the host could not read a
 credential state, `available` is omitted: absence is unknown and must not be treated
 as missing credentials. Profiles from `<agentDir>/models.yml`
 override built-ins with the same exact ID, including their display label. Profile
