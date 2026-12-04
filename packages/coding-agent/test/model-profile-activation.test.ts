@@ -3513,7 +3513,7 @@ describe("model profile activation", () => {
 		expect((error as Error).message).toBe(
 			'Model profile "unknown-bare-only" default selector "typo-model" does not match any catalog model',
 		);
-		expect((error as any).code).toBe("invalid_input");
+		expect(error).toMatchObject({ code: "invalid_input" });
 	});
 
 	test("rejects a fully unresolved qualified executor chain with invalid_input error code", async () => {
@@ -3540,150 +3540,76 @@ describe("model profile activation", () => {
 
 		expect(error).toBeInstanceOf(Error);
 		expect((error as Error).message).toMatch(/executor selectors do not match any catalog model/);
-		expect((error as any).code).toBe("invalid_input");
+		expect(error).toMatchObject({ code: "invalid_input" });
 		expect(settings.get("task.agentModelOverrides")).toEqual({});
 	});
 
-	test("preserves authentication failures when default selector requires credentials", async () => {
-		const profile: ModelProfileDefinition = {
-			name: "needs-auth",
-			requiredProviders: ["provider-b"],
-			modelMapping: { default: "provider-b/model" },
-			source: "user",
+	function credentialFilteredRegistry(profile: ModelProfileDefinition, missingProvider: string) {
+		const registry = fakeRegistry({ profiles: [profile], missingProviders: [missingProvider] });
+		return {
+			...registry,
+			getAvailable: () => registry.getAll().filter(candidate => candidate.provider !== missingProvider),
 		};
-		const baseRegistry = fakeRegistry({ profiles: [profile], missingProviders: ["provider-b"] });
-		// Simulate: model exists in catalog but no credentials available
-		const registry = {
-			...baseRegistry,
-			getAvailable: () => [], // No authenticated models
-			getAll: () => [
-				model("provider-b", "model"),
-				...baseRegistry
-					.getAll()
-					.filter(
-						(m: any) =>
-							m.provider === "provider-a" || m.provider === "provider-c" || m.provider === "openai-codex",
-					),
-			],
-		};
+	}
 
-		let error: unknown;
-		try {
-			await prepareModelProfileActivation({
-				session: fakeSession(),
-				modelRegistry: registry as unknown as ModelRegistry,
-				settings: Settings.isolated(),
-				profileName: profile.name,
-			});
-		} catch (caught) {
-			error = caught;
+	async function prepareDefaultFailure(
+		profile: ModelProfileDefinition,
+		registry: ReturnType<typeof credentialFilteredRegistry>,
+	): Promise<unknown> {
+		return await prepareModelProfileActivation({
+			session: fakeSession(),
+			modelRegistry: registry as unknown as ModelRegistry,
+			settings: Settings.isolated(),
+			profileName: profile.name,
+		}).then(
+			() => undefined,
+			(error: unknown) => error,
+		);
+	}
+
+	test("reports credential-filtered optional defaults with provider ids, not selectors", async () => {
+		for (const defaultSelector of ["provider-b/executor:high", "provider-b/exec*"]) {
+			const profile: ModelProfileDefinition = {
+				name: "optional-credential-filtered",
+				requiredProviders: [],
+				modelMapping: { default: defaultSelector },
+				source: "user",
+			};
+			const error = await prepareDefaultFailure(profile, credentialFilteredRegistry(profile, "provider-b"));
+
+			expect(error).toBeInstanceOf(ModelProfileCredentialError);
+			expect(error).toMatchObject({ code: "authentication_failed", providers: ["provider-b"], role: "default" });
 		}
-
-		expect(error).toBeInstanceOf(ModelProfileCredentialError);
-		expect((error as any).code).toBe("authentication_failed");
 	});
 
-	test("treats auth-filtered selectors in default chain as authentication_failed not invalid_input", async () => {
+	test("classifies a mixed default chain with a catalog-valid credential-filtered entry as an auth failure", async () => {
 		const profile: ModelProfileDefinition = {
-			name: "optional-auth-filtered-chain",
+			name: "mixed-default-chain",
 			requiredProviders: [],
-			modelMapping: { default: ["provider-b/filtered-model", "provider-a/initial"] },
+			modelMapping: { default: ["provider-b/executor", "provider-b/removed-model"] },
 			source: "user",
 		};
-		const baseRegistry = fakeRegistry({ profiles: [profile], missingProviders: ["provider-b"] });
-		// Simulate: first selector exists in catalog but no credentials available
-		// Second selector is available, so resolution should succeed by falling back
-		const registry = {
-			...baseRegistry,
-			getAvailable: () => [
-				model("provider-a", "initial"),
-				...baseRegistry.getAll().filter((m: any) => m.provider === "provider-c" || m.provider === "openai-codex"),
-			], // provider-b not authenticated
-			getAll: () => [
-				model("provider-a", "initial"),
-				model("provider-b", "filtered-model"),
-				...baseRegistry.getAll().filter((m: any) => m.provider === "provider-c" || m.provider === "openai-codex"),
-			], // Full catalog includes provider-b/filtered-model
-		};
+		const error = await prepareDefaultFailure(profile, credentialFilteredRegistry(profile, "provider-b"));
 
-		const session = fakeSession();
-		await prepareModelProfileActivation({
-			session,
-			modelRegistry: registry as unknown as ModelRegistry,
-			settings: Settings.isolated(),
-			profileName: profile.name,
-		});
-
-		// Resolution should succeed by falling back to the available second selector
-		// This validates that auth-filtered selectors don't trigger invalid_input
+		expect(error).toBeInstanceOf(ModelProfileCredentialError);
+		expect(error).toMatchObject({ code: "authentication_failed", providers: ["provider-b"] });
 	});
 
-	test("treats thinking-suffixed auth-filtered selectors as authentication_failed", async () => {
+	test("classifies stale open circuits on selectors removed from the catalog as invalid_input", async () => {
 		const profile: ModelProfileDefinition = {
-			name: "thinking-suffixed-auth-filtered",
+			name: "stale-circuit-chain",
 			requiredProviders: [],
-			modelMapping: { default: "provider-b/filtered-model:high" },
+			modelMapping: { default: ["provider-b/removed-1", "provider-b/removed-2"] },
 			source: "user",
 		};
-		const baseRegistry = fakeRegistry({ profiles: [profile], missingProviders: ["provider-b"] });
-		// Simulate: selector exists in catalog but no credentials available
 		const registry = {
-			...baseRegistry,
-			getAvailable: () => [
-				model("provider-a", "initial"),
-				...baseRegistry.getAll().filter((m: any) => m.provider === "provider-c" || m.provider === "openai-codex"),
-			], // provider-b not authenticated
-			getAll: () => [
-				model("provider-a", "initial"),
-				model("provider-b", "filtered-model"),
-				...baseRegistry.getAll().filter((m: any) => m.provider === "provider-c" || m.provider === "openai-codex"),
-			], // Full catalog includes provider-b/filtered-model (without suffix)
+			...credentialFilteredRegistry(profile, "provider-z"),
+			isSelectorCircuitOpen: () => true,
 		};
+		const error = await prepareDefaultFailure(profile, registry);
 
-		const session = fakeSession();
-		// Should throw authentication_failed, not invalid_input, because the base selector exists in the catalog
-		await expect(
-			activateModelProfile({
-				session,
-				modelRegistry: registry as unknown as ModelRegistry,
-				settings: Settings.isolated(),
-				profileName: profile.name,
-			}),
-		).rejects.toThrow();
-		// The error should be a ModelProfileCredentialError, not a generic invalid_input error
-		const error: any = await activateModelProfile({
-			session,
-			modelRegistry: registry as unknown as ModelRegistry,
-			settings: Settings.isolated(),
-			profileName: profile.name,
-		}).catch(e => e);
-		expect(error).toBeInstanceOf(ModelProfileCredentialError);
-	});
-
-	test("treats all-circuits-open chain as authentication_failed not invalid_input", async () => {
-		const profile: ModelProfileDefinition = {
-			name: "all-circuits-open",
-			requiredProviders: [],
-			modelMapping: { default: ["provider-b/model-1", "provider-b/model-2"] },
-			source: "user",
-		};
-		const baseRegistry = fakeRegistry({ profiles: [profile] });
-		const circuitOpenSelectors = new Set(["provider-b/model-1", "provider-b/model-2"]);
-		// Mock registry with all selectors having open circuits
-		const registry = {
-			...baseRegistry,
-			isSelectorCircuitOpen: (selector: string) => circuitOpenSelectors.has(selector),
-		};
-
-		const session = fakeSession();
-		// Should throw authentication_failed, not invalid_input, because circuit_open is transient
-		const error: any = await activateModelProfile({
-			session,
-			modelRegistry: registry as unknown as ModelRegistry,
-			settings: Settings.isolated(),
-			profileName: profile.name,
-		}).catch(e => e);
-		expect(error).toBeInstanceOf(ModelProfileCredentialError);
+		expect(error).not.toBeInstanceOf(ModelProfileCredentialError);
+		expect(error).toMatchObject({ code: "invalid_input" });
 	});
 
 	test("persists profile ownership when a partial profile has no default mapping", async () => {
