@@ -83,6 +83,7 @@ import {
 	type RemoteCompactionFallbackHealthEvent,
 	type RemoteCompactionFallbackHealthHooks,
 	resolveThresholdTokens,
+	SummarizationProviderError,
 	type SummaryOptions,
 	shouldCompact,
 } from "@gajae-code/agent-core/compaction";
@@ -109,6 +110,7 @@ import type {
 	Message,
 	MessageAttribution,
 	Model,
+	ProviderDiagnosticCategory,
 	ProviderDispatch,
 	ProviderSessionState,
 	ResolvedApiKey,
@@ -228,7 +230,6 @@ import type { PowerAssertion } from "@gajae-code/natives";
 import {
 	$pickCredentialEnv,
 	$pickenv,
-	extractHttpStatusFromError,
 	extractRetryHint,
 	hasFsCode,
 	isEacces,
@@ -3413,28 +3414,24 @@ type CompactionCandidateFailureCategory =
 	| "retry_delay_exceeded"
 	| "provider_error";
 
-/** Provider error-type tokens (`invalid_request_error`, `rate_limit_error`, ...); a closed shape, never free text. */
-const PROVIDER_ERROR_TYPE_PATTERN = /"type"\s*:\s*"([a-z][a-z_]{0,48}_error)"/g;
-
 /**
- * Allowlisted diagnostics for a failed compaction candidate: the HTTP status and
- * the provider's error-type token. Provider messages are free-form and may carry
- * sensitive text, so they are never logged.
+ * Allowlisted diagnostics for a failed compaction candidate, read only from
+ * structured provider facts: the reported HTTP status and the closed-vocabulary
+ * provider diagnostic. Provider message text is free-form and may carry
+ * sensitive content, so it is never read or logged here.
  */
-function compactionFailureDiagnostics(error: unknown): { status?: number; errorType?: string } {
-	if (error === undefined) return {};
-	const message = error instanceof Error ? error.message : String(error);
-	// Provider SDKs (Anthropic, OpenAI) prefix the message with the bare status: `400 {...}`.
-	const leadingStatus = /^([1-5]\d\d)\b/.exec(message);
-	const status = extractHttpStatusFromError(error) ?? (leadingStatus ? Number(leadingStatus[1]) : undefined);
-	let errorType: string | undefined;
-	for (const match of message.slice(0, 8_192).matchAll(PROVIDER_ERROR_TYPE_PATTERN)) {
-		// The envelope's own `"type":"error"` never matches; take the innermost specific type.
-		errorType = match[1];
-	}
+function compactionFailureDiagnostics(error: unknown): {
+	status?: number;
+	providerCategory?: ProviderDiagnosticCategory;
+	providerCode?: string;
+} {
+	if (!(error instanceof SummarizationProviderError)) return {};
+	const diagnostic = error.providerDiagnostic;
+	const status = diagnostic?.httpStatus ?? error.errorStatus;
 	return {
 		...(status !== undefined ? { status } : {}),
-		...(errorType !== undefined ? { errorType } : {}),
+		...(diagnostic !== undefined ? { providerCategory: diagnostic.category } : {}),
+		...(diagnostic?.code !== undefined ? { providerCode: diagnostic.code } : {}),
 	};
 }
 

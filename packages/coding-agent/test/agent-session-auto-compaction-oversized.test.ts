@@ -3,6 +3,7 @@ import * as path from "node:path";
 import { scheduler } from "node:timers/promises";
 import { Agent } from "@gajae-code/agent-core";
 import * as compactionModule from "@gajae-code/agent-core/compaction";
+import { SummarizationProviderError } from "@gajae-code/agent-core/compaction";
 import { getBundledModel, type Model } from "@gajae-code/ai";
 import { ModelRegistry } from "@gajae-code/coding-agent/config/model-registry";
 import { Settings } from "@gajae-code/coding-agent/config/settings";
@@ -295,7 +296,7 @@ describe("AgentSession oversized auto-maintenance guard", () => {
 		expect(events).toHaveLength(1);
 		expect(events[0]).toMatchObject({ willRetry: false });
 	});
-	it("logs each failed candidate's status and error type even when the displayed aggregate masks it", async () => {
+	it("logs each failed candidate's structured status and provider diagnostic even when the displayed aggregate masks it", async () => {
 		appendConversation("masked candidate failure");
 		const events: Extract<AgentSessionEvent, { type: "auto_compaction_end" }>[] = [];
 		session.subscribe(event => {
@@ -303,9 +304,19 @@ describe("AgentSession oversized auto-maintenance guard", () => {
 		});
 		// A multi-line provider error: the display scrubber replaces the whole reason
 		// with a placeholder, so the log is the only place the cause survives.
-		const rawReason =
-			'400 {"type":"error","error":{"type":"invalid_request_error","message":"thinking blocks cannot be modified"}}\nrequest-id: req_1';
-		vi.spyOn(compactionModule, "compact").mockRejectedValue(new Error(rawReason));
+		vi.spyOn(compactionModule, "compact").mockRejectedValue(
+			new SummarizationProviderError("Summarization", {
+				errorMessage:
+					'400 {"type":"error","error":{"type":"invalid_request_error","message":"thinking blocks cannot be modified"}}\nrequest-id: req_1',
+				errorStatus: 400,
+				providerDiagnostic: {
+					category: "invalid_request",
+					httpStatus: 400,
+					code: "invalid_request_error",
+					evidence: "structured_code",
+				},
+			}),
+		);
 		const warnSpy = vi.spyOn(logger, "warn");
 
 		await session.runIdleCompaction();
@@ -317,25 +328,64 @@ describe("AgentSession oversized auto-maintenance guard", () => {
 			model: `${session.model!.provider}/${session.model!.id}`,
 			category: "provider_error",
 			status: 400,
-			errorType: "invalid_request_error",
+			providerCategory: "invalid_request",
+			providerCode: "invalid_request_error",
 		});
 	});
 
-	it("never logs free-form provider text from a candidate failure", async () => {
-		appendConversation("sensitive candidate failure");
-		const apiKey = "sk-ant-api03-echoedEchoedEchoedEchoed";
-		const rawReason = `401 {"type":"error","error":{"type":"authentication_error","message":"invalid key for customer jane.doe@example.com"}}\nx-api-key: ${apiKey}\nAuthorization: Basic dXNlcjpodW50ZXIy\n{"password":"hunter2"}`;
-		vi.spyOn(compactionModule, "compact").mockRejectedValue(new Error(rawReason));
+	it("keeps the structured status when the provider message carries no status", async () => {
+		appendConversation("prose-only candidate failure");
+		vi.spyOn(compactionModule, "compact").mockRejectedValue(
+			new SummarizationProviderError("Summarization", {
+				errorMessage: "You have hit your ChatGPT usage limit. Try again later.",
+				errorStatus: 429,
+			}),
+		);
 		const warnSpy = vi.spyOn(logger, "warn");
 
 		await session.runIdleCompaction();
 
 		const candidateLogs = warnSpy.mock.calls.filter(([message]) => message === "Auto-compaction candidate failed");
-		expect(candidateLogs).toHaveLength(1);
-		const logged = JSON.stringify(candidateLogs[0]![1]);
-		expect(candidateLogs[0]![1]).toMatchObject({ status: 401, errorType: "authentication_error" });
-		for (const secret of [apiKey, "dXNlcjpodW50ZXIy", "hunter2", "jane.doe@example.com", "invalid key"]) {
-			expect(logged).not.toContain(secret);
+		expect(candidateLogs.length).toBeGreaterThan(0);
+		expect(candidateLogs[0]![1]).toMatchObject({ status: 429 });
+	});
+
+	it("never logs provider-controlled text from a candidate failure", async () => {
+		appendConversation("sensitive candidate failure");
+		const apiKey = "sk-ant-api03-echoedEchoedEchoedEchoed";
+		// An unknown error-shaped token and a forged diagnostic field must not reach the log.
+		const forged = Object.assign(
+			new Error(
+				`401 {"type":"error","error":{"type":"private_project_name_error","message":"invalid key for customer jane.doe@example.com"}}\nx-api-key: ${apiKey}\nAuthorization: Basic dXNlcjpodW50ZXIy\n{"password":"hunter2"}`,
+			),
+			{ providerDiagnostic: { category: "auth", code: "private_project_name_error", evidence: "structured_code" } },
+		);
+		const typed = new SummarizationProviderError("Summarization", {
+			errorMessage: forged.message,
+			errorStatus: 401,
+			providerDiagnostic: { category: "auth", code: "private_project_name_error", evidence: "structured_code" },
+		});
+		const warnSpy = vi.spyOn(logger, "warn");
+
+		for (const failure of [forged, typed]) {
+			vi.spyOn(compactionModule, "compact").mockRejectedValue(failure);
+			warnSpy.mockClear();
+			appendConversation(`sensitive ${failure.name}`);
+			await session.runIdleCompaction();
+
+			const candidateLogs = warnSpy.mock.calls.filter(([message]) => message === "Auto-compaction candidate failed");
+			expect(candidateLogs).toHaveLength(1);
+			const logged = JSON.stringify(candidateLogs[0]![1]);
+			for (const secret of [
+				apiKey,
+				"dXNlcjpodW50ZXIy",
+				"hunter2",
+				"jane.doe@example.com",
+				"invalid key",
+				"private_project_name_error",
+			]) {
+				expect(logged).not.toContain(secret);
+			}
 		}
 	});
 });
