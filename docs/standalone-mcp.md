@@ -180,11 +180,14 @@ Sem is a project-scope **stdio** server, so GJC spawns it only when the user
 config opts in. A project settings file cannot grant that flag; set it in the
 user config (`~/.gjc/agent/config.yml`, or the active agent directory). This is
 a global setting that covers every checkout, so restore it after the example.
-First, record whether the setting was previously set:
+First, record whether the setting was previously set. `gjc config get` cannot
+tell you: it prints the schema default `false` when the key is absent, and an
+absent key behaves differently from an explicit `false`. Check the user config
+file itself instead:
 
 ```bash
-# Note the prior value (output is empty if unset, 'true' or 'false' if set).
-gjc config get mcp.enableProjectConfig
+# Record the prior state: no match means the key is unset.
+grep -n 'enableProjectConfig' ~/.gjc/agent/config.yml
 # Enable project stdio servers for this example.
 gjc config set mcp.enableProjectConfig true
 ```
@@ -225,12 +228,13 @@ source, including project HTTP and SSE servers that load by default.
 After the example, restore the setting to its prior state. Do one of the
 following based on what you recorded:
 
-- **If the prior value was unset**:
-  Edit `~/.gjc/agent/config.yml` and remove the line `mcp.enableProjectConfig: true` to restore
-  the unset state. If the section becomes empty, you can also remove the entire
-  `mcp:` section. The setting defaults to `false` (project-scope MCP sources disabled).
+- **If the key was unset**:
+  Edit `~/.gjc/agent/config.yml` and delete the `enableProjectConfig` entry
+  that the example added (remove the `mcp:` section too if it becomes empty).
+  There is no `gjc config unset` command. Unset keeps non-stdio project MCP
+  servers loading but does not approve project stdio servers.
 
-- **If the prior value was set to a specific value** (e.g., 'true' or 'false'):
+- **If the key was set** (`true` or `false`):
   ```bash
   # Restore to that value.
   gjc config set mcp.enableProjectConfig <prior-value>
