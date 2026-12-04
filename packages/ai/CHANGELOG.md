@@ -2,6 +2,50 @@
 
 ## [Unreleased]
 
+## [0.22.4] - 2026-12-04
+
+### Added
+
+- Official `antigravity-acp` provider (`agy`) backed by `agy acp` stdio with a default Inverted MCP Tool-Yield ACP Bridge (`"bridge"` mode) that strips Antigravity's built-in coding tools in an isolated temp agent workspace and exposes GJC's exact normalized `context.tools` over a 256-bit token-authenticated loopback HTTP MCP server (`127.0.0.1`), suspending `tools/call` responses so GJC owns every tool execution, hook, permission check, maintenance call, and KV-cache continuation, plus optional native `"agent"` mode (`GJC_AGY_MODE=agent`), live model/effort discovery via `fetchAntigravityAcpModels`, trusted operator env resolution (`$credentialEnv` / project-dotenv denial), model-specific context windows (including 512K for `gemini-4-neon`), and runtime `usage_update` context-window reporting.
+- ACP `RequestError.data` details are preserved in stream errors, and quota (`Third-party quota reached ... Resets in <duration>`), rate-limit, 5xx, and auth failures now carry typed `errorStatus`/`transportFailure` so retry and model-fallback policy can classify them.
+
+- `AuthStorage.setApiKeyUnlessSignedIn` stores a pasted API key (replacing the provider's API-key rows) unless the provider has an active sign-in. The local SQLite store (`replaceApiKeysIfNoSignIn`) checks and writes in one immediate transaction; a broker-backed store cannot order the check with another client's sign-in, so it refuses.
+- `AuthStorage.resolveStoredApiKeys` resolves every stored `!command` API key of a provider once, so `getStoredApiKeyUsability` is known for each row.
+- `AuthStorage.underCredentialWriteLock` runs a synchronous section while no credential write can commit (the local SQLite store's write lock, `withWriteLock`); a store without one runs it directly.
+- `AuthStorage.reloadFresh` reloads after asking a broker-backed store for a fresh snapshot, and `AuthStorage.snapshotBacked` reports whether the store is one.
+
+- Added `AuthStorage.importCredentialIfProviderEmpty`, which imports a credential only when the provider has no credential row at all, checked in the same store transaction as the insert. Auth brokers serve it as `POST /v1/credential/if-provider-empty`; against an older broker it throws `CredentialImportUnsupportedError` rather than using the identity-updating if-absent route.
+
+- Added a provider authentication catalog (`getProviderAuthDescriptor`, `listProviderAuthDescriptors`) that states for every supported provider its display name, category and registration methods: sign-in kind, whether a stored key is used (and whether it replaces signed-in accounts), key environment variables, endpoint fields, external credential guidance and keyless local servers.
+- Added `validateProviderApiKey`, which checks a key against the same models endpoint the provider's login flow uses and reports a failure as a `ProviderApiKeyCheckError` with a `reason` (`rejected`, `unreachable`, `timeout`, `bad-response`) and the HTTP status, never the provider's response text.
+
+### Changed
+
+- `iterateWithIdleTimeout` now uses a single lazy deadline watchdog timer and a single stream-lifetime `AbortSignal` listener instead of allocating per-item `setTimeout`, `clearTimeout`, `addEventListener`, and `Promise.race` wrappers, preserving first-event, keepalive, slow-consumer, and 32-bit timer ceiling semantics.
+
+- Model discovery requests to a loopback host (Ollama and Ollama Cloud `/api/tags` and `/api/show`, vLLM and SGLang `/v1/models`, and the default transports of `fetchOpenAICompatibleModels` and the Gemini, Antigravity and Codex discovery helpers) connect directly instead of through `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`, so a discovery bearer never reaches a proxy. `fetchDiscovery` from `utils/loopback-transport` is that transport; other hosts keep the proxy-aware `fetch`. Loopback discovery does not follow redirects: a 3xx answer is a discovery failure.
+- The direct loopback transport also takes `*.localhost` hosts (only when their DNS answer and the connected peer are loopback; otherwise the request fails) and decodes gzip, deflate and br response bodies, dropping `Content-Encoding`/`Content-Length`, as `fetch` does.
+
+- Login instructions and prompts no longer name terminal-only commands (`/login anthropic --manual`, `/login`), and the OpenCode key prompt no longer calls an OpenCode Go key an OpenCode Zen key.
+- Added `listEnvApiKeyNames`, which lists every environment variable a provider's key may come from without reading any value.
+- Login prompts now carry a `kind` (`secret`, `email`, `code`, `url` or `text`) so a UI can choose the right field for the answer.
+
+### Removed
+
+- Removed google-antigravity provider support. All google-antigravity models, discovery logic, and provider registration have been removed. Users should migrate to google-gemini-cli for Gemini API access.
+
+### Fixed
+
+- Keep locally malformed API keys distinct from unreachable providers in `validateProviderApiKey`, without echoing the key or changing remote failure reasons.
+
+- `isUsageLimitError` treats `quota reached` messages (e.g. Antigravity `Third-party quota reached`) as persistent usage limits.
+
+- `AuthStorage.getApiKey` now checks a scope's unavailable hard-pin marker before an `apiKeyEnv` config override consults the stored `api_key` pool, matching `peekApiKey`. A provider whose pinned account is unavailable can no longer be answered by a different stored account; runtime and literal config keys still outrank the marker (#8012).
+
+- The Anthropic provider retry loop no longer replays a request whose error carries `x-should-retry: false`. The SDK already stopped on that header, but `isProviderRetryableError` ignored it, so one turn could re-upload the same request several times (#7917).
+
+- An Anthropic `error` event on an HTTP-200 stream now keeps the response headers, so `x-should-retry: false` on that response also stops the provider retry loop. The header now also stops the loop's transient-envelope retries (#7917).
+
 ## [0.22.3] - 2026-11-28
 
 ### Added
