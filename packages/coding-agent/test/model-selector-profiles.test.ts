@@ -1316,10 +1316,10 @@ describe("model selector profiles", () => {
 				// If the selector was still open when this is called, the test would detect a timing issue.
 				await idle.promise;
 				setModelCalls.push({ model, role });
-				this.model = model;
+				session.model = model;
 			},
 			async restoreModelSelectionForRollback(model: Model | undefined) {
-				this.model = model;
+				session.model = model;
 			},
 			sessionManager: {
 				buildSessionContext: () => ({
