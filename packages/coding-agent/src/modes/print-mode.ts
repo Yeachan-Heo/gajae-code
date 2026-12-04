@@ -83,11 +83,16 @@ function assistantText(message: AssistantMessage): string {
 export function resolvePrintTerminalDisposition(
 	messages: readonly AgentMessage[],
 	submittedPrompt: boolean,
-	turnStartIndex?: number,
+	turnStartedAt?: number,
 ): PrintTerminalDisposition | undefined {
 	if (!submittedPrompt) return undefined;
-	const turnMessages = turnStartIndex === undefined ? messages : messages.slice(turnStartIndex);
-	const lastAssistant = turnMessages.findLast((message): message is AssistantMessage => message.role === "assistant");
+	// Identify the turn by assistant timestamps, not by a transcript index: compaction
+	// during the prompt rebuilds the message list (possibly folding the prompt into a
+	// summary), which invalidates any index captured before the prompt started.
+	const lastAssistant = messages.findLast(
+		(message): message is AssistantMessage =>
+			message.role === "assistant" && (turnStartedAt === undefined || message.timestamp >= turnStartedAt),
+	);
 	if (!lastAssistant) return { status: "failure", error: EMPTY_TURN_ERROR };
 	if (
 		(lastAssistant.stopReason === "error" || lastAssistant.stopReason === "aborted") &&
@@ -296,7 +301,7 @@ export async function runPrintMode(session: AgentSession, options: PrintModeOpti
 	let jsonFailureObserved = false;
 	/** Set whenever the run itself failed, independent of `suppressProcessExit`. */
 	let runFailed = false;
-	let lastPromptMessageStart: number | undefined;
+	let lastPromptStartedAt: number | undefined;
 
 	try {
 		for (const warning of new Set(session.configWarnings)) {
@@ -370,7 +375,7 @@ export async function runPrintMode(session: AgentSession, options: PrintModeOpti
 				if (command !== false) text = command.prompt;
 			}
 			submittedPrompt = true;
-			lastPromptMessageStart = session.state.messages.length;
+			lastPromptStartedAt = Date.now();
 			await session.prompt(text, images ? { images } : undefined);
 		};
 
@@ -383,7 +388,7 @@ export async function runPrintMode(session: AgentSession, options: PrintModeOpti
 			await logger.time("print:prompt:next", () => submitInput(message));
 		}
 
-		const terminal = resolvePrintTerminalDisposition(session.state.messages, submittedPrompt, lastPromptMessageStart);
+		const terminal = resolvePrintTerminalDisposition(session.state.messages, submittedPrompt, lastPromptStartedAt);
 		if (terminal?.status === "failure") {
 			runFailed = true;
 			if (!options.suppressProcessExit) process.exitCode = 1;

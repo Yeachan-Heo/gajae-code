@@ -84,7 +84,8 @@ function createMockSession(
 		subscribe: () => () => {},
 		prompt: async () => {
 			messages.push({ role: "user", content: [{ type: "text", text: "prompt" }], timestamp: Date.now() });
-			if (opts?.promptResult) messages.push(opts.promptResult);
+			// Messages produced by the turn carry turn-time timestamps, as provider streams do.
+			if (opts?.promptResult) messages.push({ ...opts.promptResult, timestamp: Date.now() });
 		},
 		dispose: async () => {},
 	} as unknown as AgentSession;
@@ -290,6 +291,53 @@ describe("Print mode", () => {
 			mode: "text",
 			initialMessage: "run the tool",
 		});
+
+		expect(stderrOutput.join("\n")).toContain("Turn completed without assistant text.");
+		expect(process.exitCode).toBe(1);
+	});
+	it("keeps the final assistant when split-turn compaction folds the prompt into a summary (#7841)", async () => {
+		const stdoutOutput: string[] = [];
+		installImmediateStderrMock([]);
+		installImmediateStdoutMock(stdoutOutput);
+		const history: Message[] = Array.from({ length: 6 }, () =>
+			makeAssistantMessage({ content: [{ type: "text", text: "old" }], timestamp: Date.now() - 60_000 }),
+		);
+		const session = createMockSession(history);
+		session.prompt = async () => {
+			// Compaction rebuilds the transcript shorter than the pre-prompt length: the prompt is
+			// folded into the summary and only the turn's final assistant is kept.
+			history.splice(
+				0,
+				history.length,
+				{ role: "compactionSummary", summary: "earlier work", tokensBefore: 1, timestamp: Date.now() } as never,
+				makeAssistantMessage({ content: [{ type: "text", text: "final answer" }] }),
+			);
+		};
+
+		await runPrintMode(session, { mode: "text", initialMessage: "long task" });
+
+		expect(process.exitCode).toBe(0);
+		expect(stdoutOutput.join("")).toContain("final answer");
+	});
+	it("does not treat a retained historical assistant as the turn result after compaction", async () => {
+		const stderrOutput: string[] = [];
+		installImmediateStderrMock(stderrOutput);
+		installImmediateStdoutMock();
+		const history: Message[] = [
+			makeAssistantMessage({ content: [{ type: "text", text: "old" }], timestamp: Date.now() - 60_000 }),
+		];
+		const session = createMockSession(history);
+		session.prompt = async () => {
+			history.unshift({
+				role: "compactionSummary",
+				summary: "earlier work",
+				tokensBefore: 1,
+				timestamp: Date.now(),
+			} as never);
+			history.push(makeToolResultMessage());
+		};
+
+		await runPrintMode(session, { mode: "text", initialMessage: "run the tool" });
 
 		expect(stderrOutput.join("\n")).toContain("Turn completed without assistant text.");
 		expect(process.exitCode).toBe(1);
