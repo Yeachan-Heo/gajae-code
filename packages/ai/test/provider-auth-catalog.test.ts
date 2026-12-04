@@ -159,6 +159,33 @@ describe("provider auth catalog", () => {
 		await expect(validateProviderApiKey("openai", "sk-x", { fetch: fetchImpl })).rejects.toThrow("no API key check");
 	});
 
+	it.each([
+		["NUL", "\0"],
+		["CR", "\r"],
+		["LF", "\n"],
+		["tab", "\t"],
+		["DEL", "\x7f"],
+		["C1 control", "\x85"],
+		["non-ByteString", "한"],
+		["unpaired surrogate", "\ud800"],
+	])("rejects a locally invalid %s key without reporting network failure", async (_label, character) => {
+		let requests = 0;
+		const fetchImpl = (async (_input: string | URL | Request, init?: RequestInit) => {
+			// Match fetch's local header conversion before any simulated request is sent.
+			new Headers(init?.headers);
+			requests++;
+			return Response.json({ data: [{ id: "fixture-model" }] });
+		}) as typeof globalThis.fetch;
+		const error = await validateProviderApiKey("deepseek", `fixture-${character}-key`, { fetch: fetchImpl }).then(
+			() => undefined,
+			(caught: unknown) => caught,
+		);
+		expect(requests).toBe(0);
+		expect(error).toBeInstanceOf(Error);
+		expect(error).not.toBeInstanceOf(ProviderApiKeyCheckError);
+		expect((error as Error).message).toBe("API key contains unsupported header characters");
+	});
+
 	it("reports a failed key check as a typed reason and status without the provider's response text", async () => {
 		type FetchLike = (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
 		const failures: [string, FetchLike, ProviderApiKeyCheckFailure, number | undefined][] = [
@@ -171,6 +198,14 @@ describe("provider auth catalog", () => {
 				"refused",
 				async () => {
 					throw new Error("connect ECONNREFUSED secret-body");
+				},
+				"unreachable",
+				undefined,
+			],
+			[
+				"fetch TypeError",
+				async () => {
+					throw new TypeError("fetch failed secret-body");
 				},
 				"unreachable",
 				undefined,
@@ -206,5 +241,29 @@ describe("provider auth catalog", () => {
 				signal: controller.signal,
 			}),
 		).rejects.toThrow("caller stopped");
+	});
+
+	it("preserves the caller's abort reason after a request starts", async () => {
+		const controller = new AbortController();
+		const reason = new Error("caller stopped in flight");
+		const fetchImpl = (async (_input: string | URL | Request, init?: RequestInit) => {
+			const { promise, reject } = Promise.withResolvers<Response>();
+			init?.signal?.addEventListener("abort", () => reject(init.signal?.reason), { once: true });
+			controller.abort(reason);
+			return promise;
+		}) as typeof globalThis.fetch;
+		await expect(
+			validateProviderApiKey("deepseek", "fixture-key", { fetch: fetchImpl, signal: controller.signal }),
+		).rejects.toBe(reason);
+	});
+
+	it("keeps the deadline active while reading a successful response body", async () => {
+		const fetchImpl: typeof globalThis.fetch = Object.assign(
+			async () => new Response(new ReadableStream(), { status: 200 }),
+			{ preconnect: globalThis.fetch.preconnect },
+		);
+		await expect(
+			validateProviderApiKey("deepseek", "fixture-key", { fetch: fetchImpl, timeoutMs: 20 }),
+		).rejects.toMatchObject({ reason: "timeout", status: 200 });
 	});
 });

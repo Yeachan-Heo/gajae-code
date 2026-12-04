@@ -247,6 +247,12 @@ export function refreshModelThinking<TApi extends Api>(model: ApiModel<TApi>): A
 			? model
 			: { ...model, thinking: undefined };
 	}
+	if (model.api === "antigravity-acp") {
+		const normalizedThinking = normalizeThinkingConfig(model.thinking);
+		if (normalizedThinking) {
+			return normalizedThinking === model.thinking ? model : { ...model, thinking: normalizedThinking };
+		}
+	}
 	return { ...model, thinking: inferModelThinking(model) };
 }
 

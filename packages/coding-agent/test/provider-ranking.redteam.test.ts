@@ -328,6 +328,7 @@ describe("/provider preset CLI surface", () => {
 			"runcrate",
 			"standardcompute",
 			"uberllm",
+			"worldrouter",
 		]);
 	});
 });

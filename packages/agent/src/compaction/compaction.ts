@@ -42,6 +42,7 @@ import {
 	type FileOperations,
 	SUMMARIZATION_SYSTEM_PROMPT,
 	serializeConversation,
+	stripLegacyThinkingParts,
 	upsertFileOperations,
 } from "./utils";
 
@@ -1066,9 +1067,14 @@ export async function generateSummary(
 
 	// Build the prompt with conversation wrapped in tags.
 	// The stored summary stays unchanged; only this outbound copy is converted.
+	// A summary stored before issue #8204 can carry copied thinking parts; they
+	// leave the outbound copy first.
 	let promptText = `<conversation>\n${conversationText}\n</conversation>\n\n`;
 	if (previousSummary) {
-		const outboundPreviousSummary = outboundSummaryText(previousSummary, options?.convertToLlm ?? convertToLlm);
+		const outboundPreviousSummary = outboundSummaryText(
+			stripLegacyThinkingParts(previousSummary),
+			options?.convertToLlm ?? convertToLlm,
+		);
 		const framedPreviousSummary = frameOutboundPreviousSummary(outboundPreviousSummary);
 		promptText += `<previous-summary>\n${framedPreviousSummary}\n</previous-summary>\n\n`;
 	}

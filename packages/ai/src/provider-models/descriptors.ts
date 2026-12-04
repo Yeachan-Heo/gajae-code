@@ -53,6 +53,7 @@ import {
 	zenmuxModelManagerOptions,
 } from "./openai-compat";
 import {
+	agyModelManagerOptions,
 	cursorModelManagerOptions,
 	devinModelManagerOptions,
 	glmZcodeModelManagerOptions,
@@ -373,6 +374,9 @@ export const PROVIDER_DESCRIPTORS: readonly ProviderDescriptor[] = [
 	// Enterprise organizations may disable it; the account's real model list comes from
 	// the ACP session's model config option.
 	descriptor("devin", "adaptive", () => devinModelManagerOptions(), {
+		allowUnauthenticated: true,
+	}),
+	descriptor("agy", "gemini-4-neon", () => agyModelManagerOptions(), {
 		allowUnauthenticated: true,
 	}),
 	descriptor("github-copilot", "gpt-4o", config => githubCopilotModelManagerOptions(config)),

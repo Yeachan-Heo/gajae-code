@@ -699,7 +699,7 @@ export declare function __piNativesPublishOutcomeV1(): void
  * `packages/natives/native/index.js` (which derives the name from
  * `package.json#version`).
  */
-export declare function __piNativesV0_22_2(): void
+export declare function __piNativesV0_22_4(): void
 
 /**
  * Apply conservative pre-execution rewrites to a bash command.
@@ -1466,7 +1466,7 @@ export interface FileLockPruneResult {
   /**
    * Present only for `in_use` (why it may be in use: `open_elsewhere`,
    * `nested_pid_namespace`, `non_local_filesystem`, `file_server_running`,
-   * `process_list_unreadable`, `process_unreadable`, `descriptor_unreadable`
+   * `proc_hides_processes`, `process_list_unreadable`, `process_unreadable`, `descriptor_unreadable`
    * or `gjc_unreadable`), `unavailable`, `timed_out` and `failed`.
    */
   code?: string
@@ -2835,8 +2835,9 @@ export interface ProcessWaitOptions {
  *   host (`file_server_running`): a process named `nfsd`, `smbd`, `ksmbd` (or
  *   a `ksmbd:` thread), `afpd`, `ganesha.nfsd` or `AppleFileServer`, or the
  *   in-kernel NFS server reporting threads. A process list that cannot be
- *   read, or a `/proc` mounted to hide processes (`hidepid=` other than
- *   `0`/`off`, or `subset=pid`), answers `process_list_unreadable`.
+ *   read answers `process_list_unreadable`; a `/proc` mounted to hide
+ *   processes (`hidepid=` other than `0`/`off`, or `subset=pid`) answers
+ *   `proc_hides_processes`.
  *
  * `timeoutMs` bounds the caller's wait (default 2000, clamped to 1-60000).
  */

@@ -12,6 +12,7 @@ import {
 	normalizeReplayToolArguments,
 } from "../src/modes/acp/acp-event-mapper";
 import { toAgentWireEventPayload } from "../src/modes/shared/agent-wire/event-envelope";
+import { resolveAcpFinalText } from "../src/sdk/acp/final-text";
 import type { AgentSessionEvent } from "../src/session/agent-session";
 import { expectAcpStructure, expectAcpStructureRejects } from "./helpers/acp-schema";
 
@@ -419,6 +420,106 @@ describe("ACP event mapper", () => {
 		expect(deltaUpdates).toHaveLength(1);
 		expectAcpNotifications(deltaUpdates);
 		expect(doneUpdates).toEqual([]);
+	});
+
+	it("keeps a non-streamed assistant reply over the preview limit intact so it cannot diverge from the final text", () => {
+		const fullText = "x".repeat(5_500);
+		const assistantMessage = makeAssistantMessage(fullText);
+		const progress = { textEmitted: false, thoughtEmitted: false };
+		const options = {
+			getMessageProgress: (message: unknown) => (message === assistantMessage ? progress : undefined),
+		};
+		const ended = mapAgentSessionEventToAcpSessionUpdates(
+			{ type: "message_end", message: assistantMessage } as AgentSessionEvent,
+			"session-1",
+			options,
+		);
+		const emitted = (ended[0]?.update as { content?: { text?: string } }).content?.text ?? "";
+		expect(emitted).toBe(fullText);
+		expect(resolveAcpFinalText(emitted, fullText).kind).toBe("none");
+
+		const doneMessage = makeAssistantMessage(fullText);
+		const done = mapAgentSessionEventToAcpSessionUpdates(
+			{
+				type: "message_update",
+				message: doneMessage,
+				assistantMessageEvent: { type: "done", reason: "stop", message: doneMessage },
+			} as AgentSessionEvent,
+			"session-1",
+		);
+		expect((done[0]?.update as { content?: { text?: string } }).content?.text).toBe(fullText);
+	});
+
+	it("emits a reasoning summary that only arrives at its end, once", () => {
+		const assistantMessage = makeAssistantMessage("answer");
+		const progress = { textEmitted: false, thoughtEmitted: false };
+		const options = { getMessageProgress: () => progress };
+		const map = (assistantMessageEvent: Record<string, unknown>) =>
+			mapAgentSessionEventToAcpSessionUpdates(
+				{ type: "message_update", message: assistantMessage, assistantMessageEvent } as AgentSessionEvent,
+				"session-1",
+				options,
+			);
+
+		expect(map({ type: "reasoning_summary_end", contentIndex: 0, content: "\n\n" })).toEqual([]);
+		const first = map({ type: "reasoning_summary_end", contentIndex: 0, content: "Checked the config" });
+		expectAcpNotifications(first);
+		expect(first.map(chunk => chunk.update)).toMatchObject([
+			{ sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "Checked the config" } },
+		]);
+		expect(map({ type: "reasoning_summary_end", contentIndex: 1, content: "Another" })).toEqual([]);
+		expect(
+			mapAgentSessionEventToAcpSessionUpdates(
+				{
+					type: "message_update",
+					message: assistantMessage,
+					assistantMessageEvent: {
+						type: "reasoning_summary_end",
+						contentIndex: 0,
+						content: "No progress tracker",
+					},
+				} as AgentSessionEvent,
+				"session-1",
+			),
+		).toEqual([]);
+	});
+
+	it("does not append JSON or base64 fallback text to structured tool result blocks", () => {
+		const endUpdate = (result: unknown) =>
+			mapAgentSessionEventToAcpSessionUpdates(
+				{
+					type: "tool_execution_end",
+					toolCallId: "tc-rich",
+					toolName: "read",
+					isError: false,
+					result,
+				} as AgentSessionEvent,
+				"session-1",
+			)[0]!.update as { content?: unknown[] };
+
+		const image = { type: "image", data: "iVBORw0KGgo".repeat(50), mimeType: "image/png" };
+		expect(endUpdate({ content: [image] }).content).toEqual([{ type: "content", content: image }]);
+
+		const link = { type: "resource_link", uri: "file:///a.txt", name: "a.txt" };
+		expect(endUpdate({ content: [link] }).content).toEqual([{ type: "content", content: link }]);
+
+		const resource = { type: "resource", resource: { uri: "file:///b.txt", text: "body" } };
+		expect(endUpdate({ content: [resource] }).content).toEqual([{ type: "content", content: resource }]);
+
+		expect(
+			endUpdate({
+				content: [
+					{ type: "text", text: "A" },
+					{ type: "text", text: "B" },
+				],
+			}).content,
+		).toEqual([
+			{ type: "content", content: { type: "text", text: "A" } },
+			{ type: "content", content: { type: "text", text: "B" } },
+		]);
+		expect(endUpdate({ content: [{ type: "text", text: "  hello  " }] }).content).toEqual([
+			{ type: "content", content: { type: "text", text: "  hello  " } },
+		]);
 	});
 
 	it("emits a diff ToolCallContent for each per-file edit result", () => {

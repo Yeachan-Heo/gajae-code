@@ -300,7 +300,7 @@ function providerSetupUsage(): string {
 	return [
 		"Provider onboarding",
 		"Presets: /provider add --preset <id> [--force]",
-		"Aliases include minimax, zai, alibaba, cline, command-code, goat, ionet, runcrate, cheaper-inference, standardcompute, uberllm, requesty, and llmtr.",
+		"Aliases include minimax, zai, alibaba, cline, command-code, goat, ionet, runcrate, cheaper-inference, standardcompute, uberllm, requesty, llmtr, and worldrouter.",
 		`API providers: ${MODEL_ONBOARDING_API_PROVIDER_COMMAND} [--force]`,
 		`Available presets:\n${formatProviderPresetList()}`,
 		"Credential status: /provider status",
@@ -671,10 +671,16 @@ async function resolveModelCommandSelection(
 	}
 
 	const providerRef = parseProviderQualifiedSelector(selector);
-	const discoverableProviders = runtime.session.modelRegistry?.getDiscoverableProviders?.() ?? [];
-	if (providerRef && discoverableProviders.includes(providerRef.provider)) {
+	const refreshableProviders =
+		runtime.session.modelRegistry?.getRefreshableProviders?.() ??
+		runtime.session.modelRegistry?.getDiscoverableProviders?.() ??
+		[];
+	const canonicalProvider = providerRef
+		? refreshableProviders.find(candidate => candidate.toLowerCase() === providerRef.provider.toLowerCase())
+		: undefined;
+	if (providerRef && canonicalProvider) {
 		await runtime.session.modelRegistry.refreshProvider?.(
-			providerRef.provider,
+			canonicalProvider,
 			"online",
 			runtime.session.credentialSessionId,
 		);
@@ -690,7 +696,7 @@ async function resolveModelCommandSelection(
 		return {
 			ok: false,
 			failure: {
-				message: formatDiscoverableProviderFailure(selector, providerRef.provider, providerRef.modelId, runtime),
+				message: formatDiscoverableProviderFailure(selector, canonicalProvider, providerRef.modelId, runtime),
 			},
 		};
 	}
