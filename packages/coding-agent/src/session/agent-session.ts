@@ -29271,7 +29271,7 @@ export class AgentSession {
 				});
 				// A thinking signature is bound to everything before it. The request-scoped messages are not
 				// sent, so thinking signed after them could not be replayed; thinking that never reaches the
-				// wire (thinking off, emptied text) binds nothing.
+				// wire (emptied text) binds nothing.
 				if (scopedTypes.length > 0 && replaysThinking(converted, candidate)) {
 					throw new Error(
 						`The summarized history holds request-scoped context (${scopedTypes.join(", ")}) before signed thinking; ` +
