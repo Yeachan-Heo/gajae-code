@@ -80,10 +80,7 @@ describe("ask schema is_approval_option marker validation", () => {
 							{
 								id: "q3",
 								question: "Pick an option?",
-								options: [
-									{ label: "Option A", is_approval_option: true },
-									{ label: "Option B" },
-								],
+								options: [{ label: "Option A", is_approval_option: true }, { label: "Option B" }],
 								workflowGate: { stage: "deep-interview", kind: "question" },
 							},
 						],
@@ -171,10 +168,7 @@ describe("ask schema is_approval_option marker validation", () => {
 							{
 								id: "q6",
 								question: "Pick an option?",
-								options: [
-									{ label: "Option A", is_approval_option: false },
-									{ label: "Option B" },
-								],
+								options: [{ label: "Option A", is_approval_option: false }, { label: "Option B" }],
 								workflowGate: { stage: "deep-interview", kind: "question" },
 							},
 						],
@@ -258,10 +252,7 @@ describe("ask schema is_approval_option marker validation", () => {
 							{
 								id: "q9",
 								question: "Pick an option?",
-								options: [
-									{ label: "Option A", is_approval_option: true },
-									{ label: "Option B" },
-								],
+								options: [{ label: "Option A", is_approval_option: true }, { label: "Option B" }],
 							},
 						],
 					},
