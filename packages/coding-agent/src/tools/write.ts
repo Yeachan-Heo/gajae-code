@@ -842,8 +842,10 @@ interface WriteRenderArgs {
 	content?: string;
 }
 
+// Streaming and final previews share one row budget: a streaming preview taller
+// than the collapsed result shrinks the transcript when the call completes, which
+// the live frontier pads with blank rows.
 const WRITE_PREVIEW_LINES = 6;
-const WRITE_STREAMING_PREVIEW_LINES = 12;
 
 function countLines(text: string): number {
 	if (!text) return 0;
@@ -868,23 +870,21 @@ function formatStreamingContent(content: string, language: string | undefined, u
 	if (!content) return "";
 	const lines = displayWriteContent(content).split("\n");
 	const totalLines = lines.length;
-	const startIndex = Math.max(0, totalLines - WRITE_STREAMING_PREVIEW_LINES);
+	const startIndex = Math.max(0, totalLines - WRITE_PREVIEW_LINES);
 	const visibleLines = lines.slice(startIndex);
 	const hidden = startIndex;
 	const highlighted = highlightCode(visibleLines.join("\n"), language);
 	const lineNumberWidth = String(totalLines).length;
 
 	let text = "\n\n";
-	if (hidden > 0) {
-		text += `${uiTheme.fg("dim", `… (${hidden} earlier line${hidden === 1 ? "" : "s"})`)}\n`;
-	}
 	for (let i = 0; i < highlighted.length; i++) {
 		const lineNum = startIndex + i + 1;
 		const gutter = uiTheme.fg("dim", `${String(lineNum).padStart(lineNumberWidth, " ")}│`);
 		const body = replaceTabs(highlighted[i] ?? "");
 		text += ` ${gutter}${body}\n`;
 	}
-	text += uiTheme.fg("dim", `… (streaming)`);
+	const earlier = hidden > 0 ? `${hidden} earlier line${hidden === 1 ? "" : "s"}, ` : "";
+	text += uiTheme.fg("dim", `… (${earlier}streaming)`);
 	return text;
 }
 
