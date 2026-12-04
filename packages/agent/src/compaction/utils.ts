@@ -233,10 +233,21 @@ const LEGACY_THINKING_PART_LABEL = "[Assistant thinking]:";
 const SERIALIZER_PART_LABEL = /^\[(?:User|Assistant|Assistant reasoning summary|Assistant tool calls|Tool result)\]:/;
 
 /**
- * Structure that compaction itself puts in a stored summary: the headings of the
- * summary templates, the split-turn separator, and the file-operation blocks.
+ * Headings the summary templates ask for (summary, update, turn prefix). Only
+ * these are known to be summary structure; a heading a copied thinking part
+ * brought along is not.
  */
-const SUMMARY_STRUCTURE_LINE = /^(?:#{1,6}\s|---\s*$|<(?:read-files|modified-files)>)/;
+const SUMMARY_TEMPLATE_HEADING =
+	/^#{1,6}\s+(?:Goal|Constraints & Preferences|Progress|Done|In Progress|Blocked|Pending|Key Decisions|Next Steps|Critical Context|Additional Notes|Original Request|Early Progress|Context for Suffix)\s*$/i;
+
+/**
+ * Other structure compaction puts in a stored summary: the split-turn
+ * separator and the file-operation blocks.
+ */
+const SUMMARY_STRUCTURE_LINE = /^(?:---\s*$|<(?:read-files|modified-files)>)/;
+
+/** A list item or numbered step: summary content the model wrote, not a continuation of prose. */
+const LIST_LINE = /^\s*(?:[-*+]|\d+[.)])\s/;
 
 /**
  * Drop thinking parts that a summary stored before issue #8204 copied from the
@@ -247,11 +258,18 @@ const SUMMARY_STRUCTURE_LINE = /^(?:#{1,6}\s|---\s*$|<(?:read-files|modified-fil
  * returned summary was stored as is. A stored summary is re-sent on every later
  * turn and as the previous summary of the next compaction, so a copied part
  * would keep putting reasoning text into requests after the serializer stopped
- * producing it. Only that exact shape is removed: a line starting with the old
- * label, through the line before the next serializer part label or the next line
- * of summary structure (template heading, split-turn separator, file-operation
- * block). The label anywhere else in a line, such as a summary that discusses
- * the serializer, stays. The stored summary itself is not rewritten.
+ * producing it.
+ *
+ * Only the labelled line and its continuation lines are removed, and the part
+ * ends at the first of: a blank line (the old serializer separated parts with
+ * one; that line goes with the part), a serializer part label, a list or numbered line, a heading of the
+ * summary templates, the split-turn separator, a file-operation block. What the
+ * model wrote after the pasted thinking, such as a progress list, stays. Where
+ * the boundary cannot be told, the text stays: a copied thinking that itself
+ * contains a blank line or a list loses only the lines before that point. A
+ * heading that is not a template heading belongs to the part. The label
+ * anywhere but the start of a line, such as a summary that discusses the
+ * serializer, stays. The stored summary itself is not rewritten.
  */
 export function stripLegacyThinkingParts(summary: string): string {
 	if (!summary.includes(LEGACY_THINKING_PART_LABEL)) return summary;
@@ -262,7 +280,18 @@ export function stripLegacyThinkingParts(summary: string): string {
 			inThinkingPart = true;
 			continue;
 		}
-		if (inThinkingPart && (SERIALIZER_PART_LABEL.test(line) || SUMMARY_STRUCTURE_LINE.test(line))) {
+		if (inThinkingPart && line.trim() === "") {
+			// The blank line the old serializer put between parts goes with the part.
+			inThinkingPart = false;
+			continue;
+		}
+		if (
+			inThinkingPart &&
+			(SERIALIZER_PART_LABEL.test(line) ||
+				LIST_LINE.test(line) ||
+				SUMMARY_TEMPLATE_HEADING.test(line) ||
+				SUMMARY_STRUCTURE_LINE.test(line))
+		) {
 			inThinkingPart = false;
 		}
 		if (!inThinkingPart) kept.push(line);

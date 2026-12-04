@@ -317,10 +317,80 @@ describe("stripLegacyThinkingParts", () => {
 		{ label: "a user part", boundary: "[User]: next request" },
 		{ label: "a tool result part", boundary: "[Tool result]: ok" },
 		{ label: "a tool call part", boundary: "[Assistant tool calls]: bash()" },
+		{ label: "a list item", boundary: "- [x] Fixed cache key in foo.ts" },
+		{ label: "an asterisk list item", boundary: "* Fixed cache key" },
+		{ label: "a numbered step", boundary: "1. Run tests" },
+		{ label: "a parenthesis numbered step", boundary: "2) Run tests" },
+		{ label: "an indented list item", boundary: "  - nested item" },
+		{ label: "a plus list item", boundary: "+ added item" },
 	])("ends the dropped part at $label", ({ boundary }) => {
-		const stored = `Before\n\n[Assistant thinking]: ${LEGACY_THINKING}\nmore\n\n${boundary}\nAfter`;
+		const stored = `Before\n\n[Assistant thinking]: ${LEGACY_THINKING}\nmore\n${boundary}\nAfter`;
 
 		expect(stripLegacyThinkingParts(stored)).toBe(`Before\n\n${boundary}\nAfter`);
+	});
+
+	it("keeps the progress list that follows a thinking line, with and without a blank line", () => {
+		const tight = [
+			"## Progress",
+			`[Assistant thinking]: ${LEGACY_THINKING} check the cache key`,
+			"- [x] Fixed cache key in foo.ts",
+			"- [ ] Add test for bar",
+			"",
+			"## Next Steps",
+			"1. Run tests",
+		].join("\n");
+		const spaced = tight.replace("key\n- [x]", "key\n\n- [x]");
+		const expected = [
+			"## Progress",
+			"- [x] Fixed cache key in foo.ts",
+			"- [ ] Add test for bar",
+			"",
+			"## Next Steps",
+			"1. Run tests",
+		].join("\n");
+
+		expect(stripLegacyThinkingParts(tight)).toBe(expected);
+		expect(stripLegacyThinkingParts(spaced)).toBe(expected);
+	});
+
+	it("keeps a numbered list, a prose paragraph and a template section after the thinking", () => {
+		const numbered = `[Assistant thinking]: ${LEGACY_THINKING}\n1. Run tests\n2. Push`;
+		const prose = `[Assistant thinking]: ${LEGACY_THINKING}\n\nThe fix is in utils.ts.\nIt was verified.`;
+		const section = `[Assistant thinking]: ${LEGACY_THINKING}\n## Critical Context\n- path: a.ts`;
+
+		expect(stripLegacyThinkingParts(numbered)).toBe("1. Run tests\n2. Push");
+		expect(stripLegacyThinkingParts(prose)).toBe("The fix is in utils.ts.\nIt was verified.");
+		expect(stripLegacyThinkingParts(section)).toBe("## Critical Context\n- path: a.ts");
+	});
+
+	it("drops a heading that the copied thinking brought along, through the end of the part", () => {
+		const stored = [
+			"## Goal",
+			"Fix it.",
+			"",
+			`[Assistant thinking]: ${LEGACY_THINKING} first`,
+			"## Options I weighed",
+			"the narrow fix is cheaper",
+			"",
+			"## Next Steps",
+			"1. Push",
+		].join("\n");
+
+		expect(stripLegacyThinkingParts(stored)).toBe(["## Goal", "Fix it.", "", "## Next Steps", "1. Push"].join("\n"));
+	});
+
+	it("treats a whitespace-only line as the blank line that ends the part", () => {
+		const stored = `[Assistant thinking]: ${LEGACY_THINKING}\nmore\n  \t\nKept prose`;
+
+		expect(stripLegacyThinkingParts(stored)).toBe("Kept prose");
+	});
+
+	it("ends at the first blank line or list line inside copied thinking and keeps the rest", () => {
+		const withBlank = `[Assistant thinking]: ${LEGACY_THINKING} one\ntwo\n\nthree after a blank line`;
+		const withList = `[Assistant thinking]: ${LEGACY_THINKING} one\n- thought as a list\ntail`;
+
+		expect(stripLegacyThinkingParts(withBlank)).toBe("three after a blank line");
+		expect(stripLegacyThinkingParts(withList)).toBe("- thought as a list\ntail");
 	});
 
 	it("drops a part that runs to the end and consecutive parts", () => {
