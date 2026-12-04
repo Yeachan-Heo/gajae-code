@@ -228,6 +228,7 @@ import type { PowerAssertion } from "@gajae-code/natives";
 import {
 	$pickCredentialEnv,
 	$pickenv,
+	extractHttpStatusFromError,
 	extractRetryHint,
 	hasFsCode,
 	isEacces,
@@ -235,7 +236,6 @@ import {
 	isUnexpectedSocketCloseMessage,
 	logger,
 	prompt,
-	redactCrashSecrets,
 	Snowflake,
 	safeErrorDescription,
 } from "@gajae-code/utils";
@@ -3401,6 +3401,41 @@ interface SendCustomMessageOptions {
 	 *  session transition). Not called when the message starts a turn directly,
 	 *  is admitted as a live steer, or is held as hidden next-turn context. */
 	onQueuedPromoted?: (promotion: { startsOwnRun?: boolean; removed?: boolean }) => void;
+}
+
+type CompactionCandidateFailureCategory =
+	| "auth"
+	| "auth_unavailable"
+	| "context_overflow"
+	| "usage_limit"
+	| "timeout"
+	| "transient"
+	| "retry_delay_exceeded"
+	| "provider_error";
+
+/** Provider error-type tokens (`invalid_request_error`, `rate_limit_error`, ...); a closed shape, never free text. */
+const PROVIDER_ERROR_TYPE_PATTERN = /"type"\s*:\s*"([a-z][a-z_]{0,48}_error)"/g;
+
+/**
+ * Allowlisted diagnostics for a failed compaction candidate: the HTTP status and
+ * the provider's error-type token. Provider messages are free-form and may carry
+ * sensitive text, so they are never logged.
+ */
+function compactionFailureDiagnostics(error: unknown): { status?: number; errorType?: string } {
+	if (error === undefined) return {};
+	const message = error instanceof Error ? error.message : String(error);
+	// Provider SDKs (Anthropic, OpenAI) prefix the message with the bare status: `400 {...}`.
+	const leadingStatus = /^([1-5]\d\d)\b/.exec(message);
+	const status = extractHttpStatusFromError(error) ?? (leadingStatus ? Number(leadingStatus[1]) : undefined);
+	let errorType: string | undefined;
+	for (const match of message.slice(0, 8_192).matchAll(PROVIDER_ERROR_TYPE_PATTERN)) {
+		// The envelope's own `"type":"error"` never matches; take the innermost specific type.
+		errorType = match[1];
+	}
+	return {
+		...(status !== undefined ? { status } : {}),
+		...(errorType !== undefined ? { errorType } : {}),
+	};
 }
 
 export class AgentSession {
@@ -29717,12 +29752,21 @@ export class AgentSession {
 				// The user-facing aggregate is scrubbed and may collapse a reason to a
 				// placeholder, so every candidate failure is also logged; otherwise a
 				// failed chain leaves nothing in the log to recover the cause from. The
-				// log is persisted and provider bodies can echo credentials, so only
-				// credential shapes are masked and the rest of the reason is kept.
-				const recordCandidateFailure = (candidate: Model, message: string, rawError: string): void => {
+				// logger can forward to stdout collectors, so only allowlisted
+				// diagnostics are logged, never free-form provider text.
+				const recordCandidateFailure = (
+					candidate: Model,
+					message: string,
+					error: unknown,
+					category: CompactionCandidateFailureCategory,
+				): void => {
 					const model = `${candidate.provider}/${candidate.id}`;
 					candidateFailures.push({ model, message });
-					logger.warn("Auto-compaction candidate failed", { model, error: redactCrashSecrets(rawError) });
+					logger.warn("Auto-compaction candidate failed", {
+						model,
+						category,
+						...compactionFailureDiagnostics(error),
+					});
 				};
 				let previousCandidate: Model | undefined;
 				let previousFailure: unknown;
@@ -29733,7 +29777,7 @@ export class AgentSession {
 						lastError = resolved.authError;
 						previousCandidate = candidate;
 						previousFailure = resolved.authError;
-						recordCandidateFailure(candidate, resolved.authError.message, resolved.authError.message);
+						recordCandidateFailure(candidate, resolved.authError.message, undefined, "auth_unavailable");
 						continue;
 					}
 					let apiKey = resolved.apiKey;
@@ -29774,7 +29818,7 @@ export class AgentSession {
 								lastError = authError;
 								previousCandidate = candidate;
 								previousFailure = authError;
-								recordCandidateFailure(candidate, authError.message, message);
+								recordCandidateFailure(candidate, authError.message, error, "auth");
 								break;
 							}
 							const retryAfterMs = this.#parseRetryAfterMsFromError(message);
@@ -29809,7 +29853,12 @@ export class AgentSession {
 								lastError = error;
 								previousCandidate = candidate;
 								previousFailure = error;
-								recordCandidateFailure(candidate, message, message);
+								recordCandidateFailure(
+									candidate,
+									message,
+									error,
+									this.#classifyCompactionCandidateFailure(candidate, message),
+								);
 								break;
 							}
 
@@ -29836,7 +29885,7 @@ export class AgentSession {
 									lastError = error;
 									previousCandidate = candidate;
 									previousFailure = error;
-									recordCandidateFailure(candidate, message, message);
+									recordCandidateFailure(candidate, message, error, "retry_delay_exceeded");
 									break; // Exit retry loop, continue to next candidate
 								}
 								// No more candidates - we have to wait
@@ -30235,6 +30284,14 @@ export class AgentSession {
 			classification === "local_snapshot" ||
 			classification === "local_buffer_overflow"
 		);
+	}
+
+	#classifyCompactionCandidateFailure(candidate: Model, message: string): CompactionCandidateFailureCategory {
+		if (this.#isOversizedMaintenanceError(message)) return "context_overflow";
+		if (isUsageLimitError(message)) return "usage_limit";
+		if (this.#isTerminalProviderCompactionTimeout(candidate, message)) return "timeout";
+		if (this.#isTransientErrorMessage(message)) return "transient";
+		return "provider_error";
 	}
 
 	#isTransientErrorMessage(errorMessage: string): boolean {

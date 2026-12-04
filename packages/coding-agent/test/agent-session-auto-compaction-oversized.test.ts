@@ -295,14 +295,14 @@ describe("AgentSession oversized auto-maintenance guard", () => {
 		expect(events).toHaveLength(1);
 		expect(events[0]).toMatchObject({ willRetry: false });
 	});
-	it("logs each failed candidate's reason even when the displayed aggregate masks it", async () => {
+	it("logs each failed candidate's status and error type even when the displayed aggregate masks it", async () => {
 		appendConversation("masked candidate failure");
 		const events: Extract<AgentSessionEvent, { type: "auto_compaction_end" }>[] = [];
 		session.subscribe(event => {
 			if (event.type === "auto_compaction_end") events.push(event);
 		});
-		// A multi-line provider error: the scrubber replaces the whole reason with a
-		// placeholder, so the log is the only place the real cause survives.
+		// A multi-line provider error: the display scrubber replaces the whole reason
+		// with a placeholder, so the log is the only place the cause survives.
 		const rawReason =
 			'400 {"type":"error","error":{"type":"invalid_request_error","message":"thinking blocks cannot be modified"}}\nrequest-id: req_1';
 		vi.spyOn(compactionModule, "compact").mockRejectedValue(new Error(rawReason));
@@ -312,28 +312,30 @@ describe("AgentSession oversized auto-maintenance guard", () => {
 
 		expect(events).toHaveLength(1);
 		const candidateLogs = warnSpy.mock.calls.filter(([message]) => message === "Auto-compaction candidate failed");
-		expect(candidateLogs.length).toBeGreaterThan(0);
-		expect(candidateLogs[0]![1]).toMatchObject({
+		expect(candidateLogs).toHaveLength(1);
+		expect(candidateLogs[0]![1]).toEqual({
 			model: `${session.model!.provider}/${session.model!.id}`,
-			error: rawReason,
+			category: "provider_error",
+			status: 400,
+			errorType: "invalid_request_error",
 		});
 	});
 
-	it("masks echoed credentials in the persisted candidate failure log but keeps the reason", async () => {
-		appendConversation("credential-echoing candidate failure");
+	it("never logs free-form provider text from a candidate failure", async () => {
+		appendConversation("sensitive candidate failure");
 		const apiKey = "sk-ant-api03-echoedEchoedEchoedEchoed";
-		const rawReason = `401 {"type":"error","error":{"type":"authentication_error","message":"invalid x-api-key"}}\nx-api-key: ${apiKey}\nAuthorization: Basic dXNlcjpodW50ZXIy\n{"password":"hunter2"}`;
+		const rawReason = `401 {"type":"error","error":{"type":"authentication_error","message":"invalid key for customer jane.doe@example.com"}}\nx-api-key: ${apiKey}\nAuthorization: Basic dXNlcjpodW50ZXIy\n{"password":"hunter2"}`;
 		vi.spyOn(compactionModule, "compact").mockRejectedValue(new Error(rawReason));
 		const warnSpy = vi.spyOn(logger, "warn");
 
 		await session.runIdleCompaction();
 
 		const candidateLogs = warnSpy.mock.calls.filter(([message]) => message === "Auto-compaction candidate failed");
-		expect(candidateLogs.length).toBeGreaterThan(0);
-		const logged = String((candidateLogs[0]![1] as { error: unknown }).error);
-		expect(logged).toContain("authentication_error");
-		expect(logged).not.toContain(apiKey);
-		expect(logged).not.toContain("dXNlcjpodW50ZXIy");
-		expect(logged).not.toContain("hunter2");
+		expect(candidateLogs).toHaveLength(1);
+		const logged = JSON.stringify(candidateLogs[0]![1]);
+		expect(candidateLogs[0]![1]).toMatchObject({ status: 401, errorType: "authentication_error" });
+		for (const secret of [apiKey, "dXNlcjpodW50ZXIy", "hunter2", "jane.doe@example.com", "invalid key"]) {
+			expect(logged).not.toContain(secret);
+		}
 	});
 });
