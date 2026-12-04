@@ -2708,7 +2708,10 @@ export class AcpAgent implements Agent {
 				"conflict",
 				"ACP session is still awaiting the uncertainly aborted turn's terminal.",
 			);
-		if (record.authFailure) throw new AcpSdkAdapterError("authentication_failed", record.authFailure);
+		if (record.authFailure) {
+			await this.#revalidateAuthFailure(record);
+			if (record.authFailure) throw new AcpSdkAdapterError("authentication_failed", record.authFailure);
+		}
 		if (this.#retiredPromptAcknowledgements.has(params.sessionId))
 			throw new AcpSdkAdapterError(
 				"conflict",
@@ -6321,6 +6324,49 @@ export class AcpAgent implements Agent {
 		// Budget exhausted: proceed without model. The model option may be missing from the response.
 	}
 
+	/**
+	 * The host reports `available: false` only when the active preset has no usable provider
+	 * credentials; a field the host could not determine is omitted and never rejects.
+	 */
+	#presetAuthFailure(
+		config: unknown,
+		modelCatalog: unknown,
+		modelPreset: string | undefined,
+	): { preset: string; message: string } | undefined {
+		if (modelPreset === undefined) return undefined;
+		const activePreset = configValues(config).get(MODEL_PRESET_CONFIG_KEY);
+		const activeProfile = pageItems(modelCatalog)
+			.map(item => object(item))
+			.find(item => item?.id === activePreset);
+		if (!activePreset || activeProfile?.available !== false) return undefined;
+		return {
+			preset: activePreset,
+			message:
+				`Model preset "${activePreset}" has no usable provider credentials. ` +
+				"Authenticate the required provider in Gajae Code or select an available preset before prompting.",
+		};
+	}
+
+	/**
+	 * Asks the host again before a prompt is refused for credentials: the failure recorded at
+	 * load time can be stale once credentials appear, and the host runs the turn regardless.
+	 * An unanswered query keeps the recorded failure.
+	 */
+	async #revalidateAuthFailure(record: SessionRecord): Promise<void> {
+		try {
+			const config = await record.adapter.query("config.list/get");
+			const modelPreset = this.#startupOptions?.modelPreset ?? activeModelPresetFromConfig(config);
+			if (modelPreset === undefined) {
+				record.authFailure = undefined;
+				return;
+			}
+			const profiles = await record.adapter.query("models.profiles.list");
+			record.authFailure = this.#presetAuthFailure(config, profiles, modelPreset)?.message;
+		} catch {
+			// Keep the failure recorded at load time.
+		}
+	}
+
 	async #sessionState(
 		id: string,
 		rejectUnavailableStartupPreset = false,
@@ -6344,18 +6390,11 @@ export class AcpAgent implements Agent {
 		const modelCatalog = sessionCatalog.modelCatalog;
 		const activeProviders = sessionCatalog.activeProviders;
 		record.authFailure = undefined;
-		if (modelPreset !== undefined) {
-			const activePreset = configValues(config).get(MODEL_PRESET_CONFIG_KEY);
-			const activeProfile = pageItems(modelCatalog)
-				.map(item => object(item))
-				.find(item => item?.id === activePreset);
-			if (activePreset && activeProfile?.available === false) {
-				record.authFailure =
-					`Model preset "${activePreset}" has no usable provider credentials. ` +
-					"Authenticate the required provider in Gajae Code or select an available preset before prompting.";
-				if (rejectUnavailableStartupPreset && activePreset === modelPreset)
-					throw new AcpSdkAdapterError("authentication_failed", record.authFailure);
-			}
+		const failure = this.#presetAuthFailure(config, modelCatalog, modelPreset);
+		if (failure) {
+			record.authFailure = failure.message;
+			if (rejectUnavailableStartupPreset && failure.preset === modelPreset)
+				throw new AcpSdkAdapterError("authentication_failed", failure.message);
 		}
 		return acpSessionStateFromConfig(config, modelCatalog, modelPreset, activeProviders);
 	}
