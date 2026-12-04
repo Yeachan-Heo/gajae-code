@@ -229,74 +229,37 @@ export function serializeConversation(messages: Message[]): string {
 /** The label the serializer put in front of assistant thinking before issue #8204. */
 const LEGACY_THINKING_PART_LABEL = "[Assistant thinking]:";
 
-/** Part labels {@link serializeConversation} writes; each one opens the next part. */
-const SERIALIZER_PART_LABEL = /^\[(?:User|Assistant|Assistant reasoning summary|Assistant tool calls|Tool result)\]:/;
-
 /**
- * Headings the summary templates ask for (summary, update, turn prefix). Only
- * these are known to be summary structure; a heading a copied thinking part
- * brought along is not.
- */
-const SUMMARY_TEMPLATE_HEADING =
-	/^#{1,6}\s+(?:Goal|Constraints & Preferences|Progress|Done|In Progress|Blocked|Pending|Key Decisions|Next Steps|Critical Context|Additional Notes|Original Request|Early Progress|Context for Suffix)\s*$/i;
-
-/**
- * Other structure compaction puts in a stored summary: the split-turn
- * separator and the file-operation blocks.
- */
-const SUMMARY_STRUCTURE_LINE = /^(?:---\s*$|<(?:read-files|modified-files)>)/;
-
-/** A list item or numbered step: summary content the model wrote, not a continuation of prose. */
-const LIST_LINE = /^\s*(?:[-*+]|\d+[.)])\s/;
-
-/**
- * Drop thinking parts that a summary stored before issue #8204 copied from the
- * old transcript, for an outbound copy of that summary.
+ * Drop the thinking a summary stored before issue #8204 copied from the old
+ * transcript, for an outbound copy of that summary.
  *
  * The old serializer sent each assistant thinking block to the summarizer as a
- * part starting with `[Assistant thinking]:` at the start of a line, and the
- * returned summary was stored as is. A stored summary is re-sent on every later
- * turn and as the previous summary of the next compaction, so a copied part
- * would keep putting reasoning text into requests after the serializer stopped
- * producing it.
+ * part starting with `[Assistant thinking]:` at the start of a line, with the
+ * raw thinking text after it, and the returned summary was stored as is. A
+ * stored summary is re-sent on every later turn and as the previous summary of
+ * the next compaction, so a copied part would keep putting reasoning text into
+ * requests after the serializer stopped producing it.
  *
- * Only the labelled line and its continuation lines are removed, and the part
- * ends at the first of: a blank line (the old serializer separated parts with
- * one; that line goes with the part), a serializer part label, a list or numbered line, a heading of the
- * summary templates, the split-turn separator, a file-operation block. What the
- * model wrote after the pasted thinking, such as a progress list, stays. Where
- * the boundary cannot be told, the text stays: a copied thinking that itself
- * contains a blank line or a list loses only the lines before that point. A
- * heading that is not a template heading belongs to the part. The label
- * anywhere but the start of a line, such as a summary that discusses the
- * serializer, stays. The stored summary itself is not rewritten.
+ * Nothing in such a summary marks where the copied reasoning ends: it can hold
+ * blank lines, list items, headings and separators of its own. So the label
+ * line and everything after it, to the end of this one summary string, are
+ * removed; a blank line, list item, template heading, separator or file block
+ * does not end the removal. The cost is that notes the model wrote after the
+ * pasted thinking go too. Text before the label stays. A summary without the
+ * label at the start of a line, such as one that only discusses the serializer,
+ * is returned unchanged, and the stored summary itself is not rewritten.
+ *
+ * The end of a summary is the end of the string passed in: the previous summary
+ * of a compaction, or the summary of one compaction or branch summary message
+ * when its context is rendered. Each message is rendered on its own, so removal
+ * never reaches another summary.
  */
 export function stripLegacyThinkingParts(summary: string): string {
 	if (!summary.includes(LEGACY_THINKING_PART_LABEL)) return summary;
-	const kept: string[] = [];
-	let inThinkingPart = false;
-	for (const line of summary.split("\n")) {
-		if (line.startsWith(LEGACY_THINKING_PART_LABEL)) {
-			inThinkingPart = true;
-			continue;
-		}
-		if (inThinkingPart && line.trim() === "") {
-			// The blank line the old serializer put between parts goes with the part.
-			inThinkingPart = false;
-			continue;
-		}
-		if (
-			inThinkingPart &&
-			(SERIALIZER_PART_LABEL.test(line) ||
-				LIST_LINE.test(line) ||
-				SUMMARY_TEMPLATE_HEADING.test(line) ||
-				SUMMARY_STRUCTURE_LINE.test(line))
-		) {
-			inThinkingPart = false;
-		}
-		if (!inThinkingPart) kept.push(line);
-	}
-	return kept.join("\n");
+	const lines = summary.split("\n");
+	const labelIndex = lines.findIndex(line => line.startsWith(LEGACY_THINKING_PART_LABEL));
+	if (labelIndex < 0) return summary;
+	return lines.slice(0, labelIndex).join("\n");
 }
 
 // ============================================================================
