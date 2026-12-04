@@ -179,6 +179,8 @@ describe("native compaction request equals the ordinary turn of the same session
 	const sessions: AgentSession[] = [];
 	let calls: WireCall[];
 	let queue: Array<() => Response>;
+	/** Runs when a provider request arrives, before it is answered. */
+	let onWire: (() => void) | undefined;
 
 	beforeEach(async () => {
 		dir = path.join(os.tmpdir(), `native-parity-${Snowflake.next()}`);
@@ -189,11 +191,13 @@ describe("native compaction request equals the ordinary turn of the same session
 		modelRegistry = new ModelRegistry(authStorage, path.join(dir, "models.yml"));
 		calls = [];
 		queue = [];
+		onWire = undefined;
 		vi.spyOn(globalThis, "fetch").mockImplementation((async (input: string | URL | Request, init?: RequestInit) => {
 			const url = input instanceof Request ? input.url : String(input);
 			if (!url.includes("/v1/messages")) throw new Error(`unexpected request to ${url}`);
 			const body = decodeBody(init?.body);
 			calls.push({ kind: "compaction" in body ? "compaction" : "turn", body });
+			onWire?.();
 			const next = queue.shift();
 			if (!next) throw new Error("unexpected provider request");
 			return next();
@@ -756,6 +760,117 @@ describe("native compaction request equals the ordinary turn of the same session
 		});
 	}
 
+	type Loose = Record<string, unknown>;
+	const IN_PLACE_MARKER = "IN-PLACE-MARKER";
+
+	/** Changes what the handler was given, in place, and returns how many changes it made. */
+	const inPlaceChanges: Array<[string, (messages: Loose[]) => number]> = [
+		[
+			"removes a message from the array",
+			messages => {
+				const at = messages.findIndex(message => message.role === "user");
+				if (at < 0) return 0;
+				messages.splice(at, 1);
+				return 1;
+			},
+		],
+		[
+			"rewrites a message",
+			messages => {
+				const message = messages.find(candidate => candidate.role === "user");
+				if (!message) return 0;
+				const current = typeof message.content === "string" ? message.content : JSON.stringify(message.content);
+				message.content = `${current} [${IN_PLACE_MARKER}]`;
+				return 1;
+			},
+		],
+		[
+			"rewrites a content block inside a message",
+			messages => {
+				for (const message of messages) {
+					if (message.role !== "toolResult" && message.role !== "assistant") continue;
+					const block = (message.content as Loose[]).find(item => item.type === "text");
+					if (!block) continue;
+					block.text = `${String(block.text)} [${IN_PLACE_MARKER}]`;
+					return 1;
+				}
+				return 0;
+			},
+		],
+	];
+
+	for (const [label, change] of inPlaceChanges) {
+		it(`leaves the summary to the local path with the messages unchanged when an extension context handler ${label} in place`, async () => {
+			const warn = vi.spyOn(logger, "warn");
+			let armed = false;
+			let changes = 0;
+			const factory: ExtensionFactory = pi => {
+				pi.on("context", event => {
+					if (armed) changes += change(event.messages as unknown as Loose[]);
+					return undefined;
+				});
+			};
+			const session = await openSession([factory]);
+			await runTurns(session);
+			const entriesBefore = session.sessionManager.getEntries();
+			const liveBefore = JSON.stringify(session.agent.state.messages);
+			let liveAtRequest: string | undefined;
+			onWire = () => {
+				liveAtRequest ??= JSON.stringify(session.agent.state.messages);
+			};
+			const before = calls.length;
+			queue.push(localSummaryReply, localSummaryReply, localSummaryReply);
+			armed = true;
+			const result = await session.compact();
+
+			expect(changes).toBeGreaterThan(0);
+			expect(calls.filter(call => call.kind === "compaction")).toHaveLength(0);
+			expect(fallbackReasons(warn)).toEqual([TRANSFORM_REASON]);
+			// The local summary requests and the live conversation hold the messages as they were.
+			const local = JSON.stringify(calls.slice(before));
+			expect(local).not.toContain(IN_PLACE_MARKER);
+			expect(local).toContain("Read notes.txt");
+			expect(liveAtRequest).toBe(liveBefore);
+			expect(JSON.stringify(session.sessionManager.getEntries().slice(0, entriesBefore.length))).toBe(
+				JSON.stringify(entriesBefore),
+			);
+			expect(JSON.stringify(session.agent.state.messages)).not.toContain(IN_PLACE_MARKER);
+			expect(result.summary).toContain("Local summary.");
+		});
+	}
+
+	const observers: Array<[string, ExtensionFactory]> = [
+		[
+			"returns nothing",
+			pi => {
+				pi.on("context", event => {
+					void JSON.stringify(event.messages);
+					return undefined;
+				});
+			},
+		],
+		[
+			"returns the array it was given",
+			pi => {
+				pi.on("context", event => {
+					void JSON.stringify(event.messages);
+					return { messages: event.messages };
+				});
+			},
+		],
+	];
+
+	for (const [label, factory] of observers) {
+		it(`sends the native request when an extension context handler only observes the history and ${label}`, async () => {
+			const session = await openSession([factory]);
+			const { ordinary, compaction, result } = await runTurnsThenCompaction(session);
+
+			const sent = withoutCacheControl(compaction.messages);
+			expect(sent).toEqual(withoutCacheControl(withoutRequestScoped(ordinary.messages)).slice(0, sent.length));
+			expect(result.summary).toContain("native summary");
+		});
+	}
+
 	it("sends the native request when an extension context handler only observes the history", async () => {
 		const seen: number[] = [];
 		const factory: ExtensionFactory = pi => {
@@ -826,6 +941,7 @@ describe("native compaction request equals the ordinary turn of the same session
 			session: AgentSession,
 			second: () => Response = compactionReply,
 			editLive?: (messages: AgentMessage[]) => AgentMessage[],
+			beforeSecond?: () => void,
 		) {
 			const turns = turnResponses(false);
 			queue.push(turns.tool, turns.second, compactionReply);
@@ -841,7 +957,8 @@ describe("native compaction request equals the ordinary turn of the same session
 			await session.waitForIdle();
 			if (editLive) session.agent.replaceMessages(editLive(session.agent.state.messages));
 			const before = calls.length;
-			queue.push(second, second);
+			queue.push(second, second, second);
+			beforeSecond?.();
 			return { before, result: await session.compact() };
 		}
 
@@ -922,6 +1039,64 @@ describe("native compaction request equals the ordinary turn of the same session
 			expect(calls.slice(before).every(call => call.kind === "turn")).toBe(true);
 			expect(result.summary).toContain("Local summary.");
 		});
+
+		const summaryInPlace: Array<[string, (messages: Seen[]) => number]> = [
+			[
+				"removes the previous summary from the array",
+				messages => {
+					const at = messages.findIndex(message => message.role === "compactionSummary");
+					if (at < 0) return 0;
+					messages.splice(at, 1);
+					return 1;
+				},
+			],
+			[
+				"rewrites the previous summary",
+				messages => {
+					const message = messages.find(candidate => candidate.role === "compactionSummary");
+					if (!message) return 0;
+					message.summary = `${String(message.summary)} (${IN_PLACE_MARKER})`;
+					return 1;
+				},
+			],
+		];
+
+		for (const [label, change] of summaryInPlace) {
+			it(`leaves the second compaction to the local path with the live summary unchanged when an extension ${label} in place`, async () => {
+				const warn = vi.spyOn(logger, "warn");
+				let armed = false;
+				let changes = 0;
+				const factory: ExtensionFactory = pi => {
+					pi.on("context", event => {
+						if (armed) changes += change(event.messages as unknown as Seen[]);
+						return undefined;
+					});
+				};
+				const session = await openSession([factory]);
+				const liveSummary = () =>
+					JSON.stringify(session.agent.state.messages.find(message => message.role === "compactionSummary"));
+				let summaryBefore: string | undefined;
+				let summaryAtRequest: string | undefined;
+				onWire = () => {
+					if (armed) summaryAtRequest ??= liveSummary();
+				};
+				const { before, result } = await compactTwice(session, localReply, undefined, () => {
+					summaryBefore = liveSummary();
+					armed = true;
+				});
+
+				expect(summaryBefore).toContain("native summary");
+				expect(changes).toBeGreaterThan(0);
+				// Only the first compaction went native; the second sent no native request and no wire request
+				// of it holds the in-place change, and the live summary was as the ordinary turns left it.
+				expect(calls.filter(call => call.kind === "compaction")).toHaveLength(1);
+				expect(calls.slice(before).every(call => call.kind === "turn")).toBe(true);
+				expect(JSON.stringify(calls.slice(before))).not.toContain(IN_PLACE_MARKER);
+				expect(summaryAtRequest).toBe(summaryBefore);
+				expect(fallbackReasons(warn)).toEqual([TRANSFORM_REASON]);
+				expect(result.summary).toContain("Local summary.");
+			});
+		}
 	});
 });
 

@@ -29225,10 +29225,11 @@ export class AgentSession {
 	 * context, MCP instructions, memory recall, peer roster) are never part of the
 	 * history: it is the persisted one, and a summarized part that held them before
 	 * signed thinking is not sent natively at all. Neither is
-	 * a history an extension context transform changes, since nothing marks what such a
-	 * transform adds by type. The reasoning level is the
-	 * turns' own when the candidate is the session's model: the effort is part of
-	 * the cached prefix, so another level would not read the conversation cache.
+	 * a history an extension context transform changes, whether it edits its input in place
+	 * or returns another list, since nothing marks what such a transform adds by type: the
+	 * transforms get a copy of the history, so the local path summarizes it unchanged.
+	 * The reasoning level is the turns' own when the candidate is the session's model: the
+	 * effort is part of the cached prefix, so another level would not read the conversation cache.
 	 */
 	#nativeCompactionRequestOptions(
 		candidate: Model,
@@ -29242,11 +29243,17 @@ export class AgentSession {
 			intentTracing: this.agent.intentTracing,
 			requestConvertToLlm: async (messages, signal) => {
 				const { history, scopedTypes } = this.#nativeCompactionHistory(messages);
-				const converted = await this.convertMessagesToLlm(history, signal, undefined, transformed => {
+				// The transforms get a copy and the result is compared with a second, untouched one: a handler
+				// that edits its input in place, instead of returning a new list, would otherwise change the
+				// source too and the comparison would see no difference. The source messages are the ones the
+				// local path summarizes and, for the previous summary, the one the live conversation holds.
+				const untouched = structuredClone(history);
+				const working = structuredClone(history);
+				const converted = await this.convertMessagesToLlm(working, signal, undefined, transformed => {
 					// An extension context transform may add or rewrite content that exists only in the request,
 					// and nothing marks it by type. The summary is stored, so the request carries the persisted
 					// history exactly as it is; a transform that changes it leaves the summary to the local path.
-					if (!util.isDeepStrictEqual(transformed, history)) {
+					if (!util.isDeepStrictEqual(transformed, untouched)) {
 						throw new Error(
 							"An extension context transform changed the summarized history, so request-scoped content " +
 								"could reach the stored summary",
