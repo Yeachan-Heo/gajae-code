@@ -23,13 +23,14 @@ import { logger } from "@gajae-code/utils";
 import { sessionClaimSetOf } from "../../src/session/internal/session-claim-set";
 import type { MemoryGuardSessionManagerCheckpointV1 } from "../../src/session/memory-guard-checkpoint-participant";
 import { type SessionDestination, SessionManager, SessionManagerTestHooks } from "../../src/session/session-manager";
-import {
-	resetSessionOwnershipForTests,
-	SessionOwnershipTestHooks,
-	sessionOwnershipCounters,
-} from "../../src/session/session-ownership";
+import { resetSessionOwnershipForTests, SessionOwnershipTestHooks } from "../../src/session/session-ownership";
 import { isStagedSessionPath } from "../../src/session/session-staging-paths";
-import { expectStrictDetections, outsideStrictSeam, useStrictWriteDetection } from "./strict-write-detection";
+import {
+	detectedWrites,
+	expectStrictDetections,
+	outsideStrictSeam,
+	useStrictWriteDetection,
+} from "./strict-write-detection";
 import { spyOnTranscriptWrites, type TranscriptWriteLedger } from "./transcript-write-ledger";
 
 const supported = process.platform === "linux" || process.platform === "darwin";
@@ -221,7 +222,7 @@ function keep(result: unknown): unknown {
 async function attribute(kind: Kind, run: Run) {
 	const f = await fixture(kind);
 	const before = await transcripts(f.root);
-	const detectedBefore = sessionOwnershipCounters().session_write_without_claim;
+	const detectedBefore = detectedWrites();
 	detectorLogs = [];
 	writes.reset();
 	let error: unknown;
@@ -242,7 +243,7 @@ async function attribute(kind: Kind, run: Run) {
 	return {
 		touched,
 		error,
-		detected: sessionOwnershipCounters().session_write_without_claim - detectedBefore,
+		detected: detectedWrites() - detectedBefore,
 		/** Changed transcripts whose session id the detector reported. */
 		reported: touched.filter(id => reported.has(id)),
 		unclaimed,

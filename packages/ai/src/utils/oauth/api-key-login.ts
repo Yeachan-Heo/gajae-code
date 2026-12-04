@@ -24,6 +24,39 @@ type ModelsEndpointValidation = {
 	modelsUrl: string;
 };
 
+/**
+ * Providers whose pasted key is checked against a models endpoint, keyed by
+ * provider id. The login flows and the provider auth catalog's stored-key
+ * validation read the same entry, so both accept exactly the same keys.
+ */
+export const MODELS_ENDPOINT_KEY_VALIDATIONS = {
+	bizrouter: { kind: "models-endpoint", provider: "BizRouter", modelsUrl: "https://api.bizrouter.ai/v1/models" },
+	deepinfra: {
+		kind: "models-endpoint",
+		provider: "DeepInfra",
+		modelsUrl: "https://api.deepinfra.com/v1/openai/models",
+	},
+	deepseek: { kind: "models-endpoint", provider: "deepseek", modelsUrl: "https://api.deepseek.com/v1/models" },
+	fireworks: {
+		kind: "models-endpoint",
+		provider: "Fireworks",
+		modelsUrl: "https://api.fireworks.ai/inference/v1/models",
+	},
+	fugu: { kind: "models-endpoint", provider: "Sakana Fugu", modelsUrl: "https://api.sakana.ai/v1/models" },
+	nanogpt: { kind: "models-endpoint", provider: "NanoGPT", modelsUrl: "https://nano-gpt.com/api/v1/models" },
+	opengateway: {
+		kind: "models-endpoint",
+		provider: "OpenGateway by Sionic AI",
+		modelsUrl: "https://apis.opengateway.ai/v1/models",
+	},
+	synthetic: {
+		kind: "models-endpoint",
+		provider: "Synthetic",
+		modelsUrl: "https://api.synthetic.new/openai/v1/models",
+	},
+	zenmux: { kind: "models-endpoint", provider: "ZenMux", modelsUrl: "https://zenmux.ai/api/v1/models" },
+} as const satisfies Record<string, ModelsEndpointValidation>;
+
 export type ApiKeyLoginConfig = {
 	/** Display name used in error messages, e.g. "Cerebras", "NanoGPT". */
 	providerLabel: string;
@@ -55,6 +88,7 @@ export function createApiKeyLogin(config: ApiKeyLoginConfig): (options: OAuthCon
 		const apiKey = await options.onPrompt({
 			message: config.promptMessage,
 			placeholder: config.placeholder,
+			kind: "secret",
 		});
 
 		if (options.signal?.aborted) {

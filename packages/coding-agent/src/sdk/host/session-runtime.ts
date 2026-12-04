@@ -2752,6 +2752,8 @@ function createQuerySurface(
 			ctx.sdkControl ? ctx.sdkControl(operation, input) : unavailable(operation)(),
 		getAuthorization: (operation, input) =>
 			ctx.sdkControl ? ctx.sdkControl(operation, input) : unavailable(operation)(),
+		getProviderSetup: (operation, input) =>
+			ctx.sdkControl ? ctx.sdkControl(operation, input) : unavailable(operation)(),
 		readActivity: (operation, input) =>
 			ctx.sdkControl ? ctx.sdkControl(operation, input) : unavailable(operation)(),
 		readDiff: (operation, input) => (ctx.sdkControl ? ctx.sdkControl(operation, input) : unavailable(operation)()),
@@ -4851,22 +4853,38 @@ function createControlSurface(
 		expectedSdkRunToken?: string,
 		expectedPromptHandle?: string | null,
 	) => {
-		const dispatch = () =>
-			sendSdkUserMessage(text, {
+		const requesterConnectionId = sdkControlRequesterContext.getStore();
+		// A steer carries a run capability minted from its own correlation, as a prompt does, so the
+		// session treats it as a remote client's message. Admitted into a running run it joins that
+		// run as before, without taking the run's SDK ownership. When it cannot be admitted (no run is
+		// live) or the run ends before taking it, it becomes a run of its own: that run is the steer's,
+		// owned and terminalized under the steer's correlation like a promoted prompt.
+		const dispatch = (correlation: InvocationCorrelation) => {
+			const sdkRunToken = `${correlation.commandId}:${correlation.turnId}`;
+			return sendSdkUserMessage(text, {
 				deliverAs: "steer",
+				sdkRunCapability: createSdkRunCapability(sdkRunToken),
+				onQueuedPromoted: promotion => {
+					if (promotion?.startsOwnRun !== true || promotion.removed) return;
+					// Bound to its owner only now, as the run it starts begins: an admitted steer's token
+					// never reaches a run, so it is never registered.
+					onAccepted("steer", correlation, requesterConnectionId, false, sdkRunToken);
+					void onPromotedTurn?.("steer", correlation, requesterConnectionId, sdkRunToken, promotion);
+				},
 				...(expectedSdkRunToken === undefined ? {} : { expectedSdkRunToken }),
 				...(expectedPromptHandle === undefined ? {} : { expectedPromptHandle }),
 			});
+		};
 		if (clientRef === undefined) {
 			const correlation = newCorrelation();
-			await dispatch();
+			await dispatch(correlation);
 			return { accepted: true, ...correlation };
 		}
 		const durable = steerReconciliation;
 		const reservation = await durable.reserveSteer(clientRef, text);
 		if (reservation.replay) return { accepted: reservation.result.status === "accepted", ...reservation.result };
 		try {
-			await dispatch();
+			await dispatch({ commandId: reservation.result.commandId, turnId: reservation.result.turnId });
 		} catch (error) {
 			const settled = await durable.settleSteer(clientRef, "rejected", error);
 			if (expectedSdkRunToken !== undefined) throw error;
@@ -5076,6 +5094,7 @@ function createControlSurface(
 		preferenceControl: (operation, input) => typed(operation, input),
 
 		authorizationControl: (operation, input) => typed(operation, input),
+		providerSetupControl: (operation, input) => typed(operation, input),
 		operatorControl: (operation, input) => typed(operation, input),
 		activityControl: (operation, input) => typed(operation, input),
 		sideControl: (operation, input) => typed(operation, input),

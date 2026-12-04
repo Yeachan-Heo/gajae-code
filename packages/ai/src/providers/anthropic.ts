@@ -103,7 +103,7 @@ import { parseGitHubCopilotApiKey } from "../utils/oauth/github-copilot";
 import { GLM_ZCODE_ANTHROPIC_BASE_URL } from "../utils/oauth/glm-zcode";
 import { notifyProviderResponse } from "../utils/provider-response";
 import { isCopilotTransientModelError } from "../utils/retry";
-import { getRetryAfterMsFromHeaders } from "../utils/retry-after";
+import { getHeadersFromError, getRetryAfterMsFromHeaders, getShouldRetryFromHeaders } from "../utils/retry-after";
 import { resolveRetryBudget } from "../utils/retry-budget";
 import {
 	COMBINATOR_KEYS,
@@ -1802,7 +1802,15 @@ async function* iterateAnthropicEvents(
 			// Error message: the structured `error.type` is the only trustworthy
 			// evidence here, and recovering it later from message text would be
 			// provenance laundering. The thrown error itself is unchanged.
-			throw attachProviderDiagnostic(new Error(sse.data), anthropicProviderDiagnosticFromSseErrorData(sse.data));
+			const error = attachProviderDiagnostic(
+				new Error(sse.data),
+				anthropicProviderDiagnosticFromSseErrorData(sse.data),
+			);
+			// This error is built from the event body, so it would lose the HTTP-200
+			// response's headers; keep them so `x-should-retry: false` still stops the
+			// provider retry loop (#7917).
+			(error as { headers?: Headers }).headers = response.headers;
+			throw error;
 		}
 
 		if (sse.event === "ping") {
@@ -2178,6 +2186,9 @@ function isProviderRetryableStreamEnvelopeError(error: unknown): boolean {
 
 export function isProviderRetryableError(error: unknown, provider?: string): boolean {
 	if (!(error instanceof Error)) return false;
+	// An explicit `x-should-retry: false` is the upstream's verdict that replaying
+	// cannot succeed (the SDK already stopped on it); it overrides the heuristics below.
+	if (getShouldRetryFromHeaders(getHeadersFromError(error)) === false) return false;
 	if (provider === "github-copilot" && isCopilotTransientModelError(error)) return true;
 	const msg = error.message.toLowerCase();
 	if (isUsageLimitError(error.message)) return false;
@@ -3489,7 +3500,11 @@ export const streamAnthropic: StreamFunction<"anthropic-messages"> = (
 					}
 					const isTransientEnvelopeFailure =
 						isTransientStreamParseError(streamFailure) || isTransientStreamEnvelopeError(streamFailure);
-					const canRetryTransientEnvelopeFailure = isTransientEnvelopeFailure && !streamedReplayUnsafeContent;
+					// `x-should-retry: false` vetoes this replay too, not only the
+					// provider-failure one that isProviderRetryableError guards (#7917).
+					const upstreamForbidsRetry = getShouldRetryFromHeaders(getHeadersFromError(streamFailure)) === false;
+					const canRetryTransientEnvelopeFailure =
+						isTransientEnvelopeFailure && !streamedReplayUnsafeContent && !upstreamForbidsRetry;
 					const canRetryProviderFailure =
 						firstTokenTime === undefined && isProviderRetryableError(streamFailure, model.provider);
 					if (

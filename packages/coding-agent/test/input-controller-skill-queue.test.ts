@@ -132,6 +132,8 @@ function createStubInputControllerContext(opts: {
 		},
 		sessionManager: {
 			getCwd: () => process.cwd(),
+			getSessionId: () => "test-session-id",
+			getBranchGeneration: () => 0,
 		},
 		showError,
 		updatePendingMessagesDisplay,
@@ -724,6 +726,7 @@ function createStubInteractiveModeContextForUiHelpers(session: AgentSession, deq
 		pendingPythonComponents: [],
 		session,
 		compactionQueuedMessages: [],
+		pendingImages: [],
 		keybindings: {
 			getDisplayString: (_action: string) => dequeueDisplay,
 		},

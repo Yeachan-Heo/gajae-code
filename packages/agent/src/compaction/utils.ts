@@ -138,14 +138,20 @@ export function serializeConversation(messages: Message[]): string {
 			if (content) parts.push(`[User]: ${content}`);
 		} else if (msg.role === "assistant") {
 			const textParts: string[] = [];
-			const thinkingParts: string[] = [];
 			const toolCalls: string[] = [];
 
+			// Thinking blocks never enter the summarization transcript. Sending a
+			// model's reasoning back as plain text is the pattern Anthropic's
+			// reasoning_extraction classifier refuses with "Refusal
+			// (reasoning_extraction)" (issue #8204), and the summary does not need
+			// it: assistant text and tool calls carry the work. Redacted (opaque)
+			// payloads stay out too.
 			for (const block of msg.content) {
+				if (block.type === "thinking" || block.type === "redactedThinking") {
+					continue;
+				}
 				if (block.type === "text") {
 					textParts.push(block.text);
-				} else if (block.type === "thinking") {
-					thinkingParts.push(block.thinking);
 				} else if (block.type === "toolCall") {
 					// `arguments` is typed non-null, but persisted history can carry a
 					// null/non-object payload from an aborted or malformed tool call.
@@ -159,9 +165,6 @@ export function serializeConversation(messages: Message[]): string {
 				}
 			}
 
-			if (thinkingParts.length > 0) {
-				parts.push(`[Assistant thinking]: ${thinkingParts.join("\n")}`);
-			}
 			if (textParts.length > 0) {
 				parts.push(`[Assistant]: ${textParts.join("\n")}`);
 			}
