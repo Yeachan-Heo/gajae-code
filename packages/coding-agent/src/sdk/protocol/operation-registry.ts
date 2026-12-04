@@ -160,6 +160,28 @@ const controls = [
 	["C67", "auth.cancel", "Cancel an exact secure-local authorization flow."],
 	["C68", "auth.apiKey.store", "Store a provider API key through secure-local authority."],
 	["C84", "session.revise", "Broker-authorized same-session revision executor; not a public endpoint control."],
+	["C85", "auth.accounts.remove", "Remove one stored provider account through secure-local authority."],
+	[
+		"C86",
+		"auth.import.discover",
+		"Discover credentials other tools store (Claude Code, Codex, Kiro CLI) through secure-local authority.",
+	],
+	[
+		"C87",
+		"auth.import.apply",
+		"Import discovered credentials where a provider has none, through secure-local authority.",
+	],
+	["C90", "provider.preset.add", "Add a provider preset to models.yml through secure-local authority."],
+	[
+		"C91",
+		"provider.custom.add",
+		"Add a custom OpenAI- or Anthropic-compatible provider through secure-local authority.",
+	],
+	[
+		"C92",
+		"provider.endpoint.set",
+		"Write a provider's endpoint settings to models.yml through secure-local authority.",
+	],
 ] as const;
 
 const globals = [
@@ -246,6 +268,21 @@ const queries = [
 	["Q47", "diff.scopes", "List installed SDK diff observation scopes."],
 	["Q48", "diff.summary", "Capture a bounded working-tree diff snapshot including staged and untracked files."],
 	["Q49", "diff.file", "Read a bounded file patch by its frozen snapshot reference."],
+	[
+		"Q50",
+		"auth.accounts.list",
+		"List one provider's stored accounts without credentials under secure-local authority.",
+	],
+	[
+		"Q55",
+		"provider.presets.list",
+		"List provider presets and their key and configuration state under secure-local authority.",
+	],
+	[
+		"Q56",
+		"provider.endpoint.get",
+		"Read a provider's endpoint settings and their sources under secure-local authority.",
+	],
 ] as const;
 
 const queryAliases: Readonly<Record<string, readonly string[]>> = {
@@ -262,7 +299,7 @@ const reverse = [
 ] as const;
 
 function controlDisposition(id: string): Record<Adapter, AdapterDisposition> {
-	if (["C38", "C65", "C66", "C67", "C68", "C84"].includes(id))
+	if (["C38", "C65", "C66", "C67", "C68", "C84", "C85", "C86", "C87", "C90", "C91", "C92"].includes(id))
 		return dispositions({
 			telegram: "prohibited",
 			discord: "prohibited",
@@ -368,6 +405,20 @@ function controlErrors(id: string): string[] {
 	if (["C80", "C81"].includes(id))
 		return ["invalid_input", "resource_gone", "busy", "unknown_effect", "redaction_failed"];
 	if (["C82", "C83"].includes(id)) return ["invalid_input", "resource_gone", "busy"];
+	if (["C90", "C91", "C92"].includes(id))
+		return [
+			"invalid_input",
+			"busy",
+			"resource_gone",
+			"unavailable",
+			"already_exists",
+			"discovery_failed",
+			"signed_in_accounts",
+			"credential_required",
+			"credential_rebind_required",
+			"unsupported_endpoint",
+			"provider_setup_failed",
+		];
 	if (id === "C84")
 		return [
 			"invalid_input",
@@ -428,6 +479,10 @@ function controlErrors(id: string): string[] {
 		C21: ["invalid_request", "busy", "live_session"],
 		C36: ["revision_conflict", "secret_input_forbidden"],
 		C38: ["authentication_failed", "provider_required"],
+		// A key the provider check rejects, or a check that could not run, is reported by fixed code.
+		C68: ["invalid_request", "busy", "invalid_key", "network", "timeout", "provider_unavailable"],
+		// An account in an auth broker's store is removed on the broker host, not through this control.
+		C85: ["invalid_request", "busy", "broker_managed"],
 		C39: ["provider_required", "registration_failed"],
 		C40: ["provider_required", "registration_failed"],
 		C42: ["unknown_tool", "required_tool", "revision_conflict", "live_session"],
@@ -481,7 +536,7 @@ function queryContinuityClass(id: string): QueryContinuityClass {
 }
 
 function queryDisposition(id: string): Record<Adapter, AdapterDisposition> {
-	if (["Q36", "Q37", "Q38"].includes(id))
+	if (["Q36", "Q37", "Q38", "Q50", "Q55", "Q56"].includes(id))
 		return dispositions({
 			telegram: "prohibited",
 			discord: "prohibited",
@@ -512,7 +567,8 @@ function queryErrors(id: string): string[] {
 		"operation_not_session_owned",
 		"response_too_large",
 	];
-	if (["Q36", "Q37", "Q38"].includes(id)) return [...common, "operation_prohibited", "internal"];
+	if (["Q36", "Q37", "Q38", "Q50"].includes(id)) return [...common, "operation_prohibited", "internal"];
+	if (["Q55", "Q56"].includes(id)) return [...common, "operation_prohibited", "internal", "provider_setup_failed"];
 	if (id === "Q39") return [...common, ...controlErrors("C69")];
 	if (["Q40", "Q41", "Q42"].includes(id)) return [...common, ...controlErrors("C72")];
 	if (id === "Q46") return [...common, "busy"];
@@ -560,12 +616,18 @@ export const OPERATIONS: readonly Operation[] = [
 								"C66",
 								"C67",
 								"C68",
+								"C85",
+								"C86",
+								"C87",
 								"C69",
 								"C70",
 								"C80",
 								"C81",
 								"C82",
 								"C83",
+								"C90",
+								"C91",
+								"C92",
 							] as string[]
 						).includes(id)
 					? ("fast_lane" as const)

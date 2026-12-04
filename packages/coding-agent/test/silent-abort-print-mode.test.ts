@@ -2,7 +2,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import type { AssistantMessage, Message, ToolResultMessage } from "@gajae-code/ai";
 import { CONTEXT_OVERFLOW_EXIT_CODE, runPrintMode } from "../src/modes/print-mode";
-import type { AgentSession } from "../src/session/agent-session";
+import { type AgentSession, SessionDisposalIncompleteError } from "../src/session/agent-session";
 import { ManagedAppendIdentityMismatchError } from "../src/session/internal/managed-session-storage";
 import { SILENT_ABORT_MARKER } from "../src/session/messages";
 
@@ -687,6 +687,88 @@ describe("Print mode", () => {
 		} finally {
 			process.stdout.removeListener("error", externalListener);
 		}
+	});
+
+	describe("teardown deadline after a finished run (#8209)", () => {
+		function slowTeardownSession(options: { completion: Promise<void>; messages?: Message[] }) {
+			const tracking = createPrintModeTrackingSession({
+				messages: options.messages,
+				disposeError: new SessionDisposalIncompleteError("unbarriered coordinator persistence"),
+			});
+			const awaitDisposeCompletion = vi.fn(() => options.completion);
+			Object.assign(tracking.session, { awaitDisposeCompletion });
+			return { tracking, awaitDisposeCompletion };
+		}
+
+		it("warns and keeps a successful run successful once slow persistence lands", async () => {
+			const stderr: string[] = [];
+			installImmediateStderrMock(stderr);
+			installImmediateStdoutMock();
+			const { tracking, awaitDisposeCompletion } = slowTeardownSession({ completion: Bun.sleep(20) });
+
+			await runPrintMode(tracking.session, { mode: "text", disposalGraceMs: 1_000 });
+
+			expect(process.exitCode ?? 0).toBe(0);
+			expect(awaitDisposeCompletion).toHaveBeenCalledTimes(1);
+			expect(stderr.join("")).toContain("waiting for unbarriered coordinator persistence");
+		});
+
+		it("fails a successful run when persistence is still pending after the grace period", async () => {
+			const stderr: string[] = [];
+			installImmediateStderrMock(stderr);
+			installImmediateStdoutMock();
+			const { tracking } = slowTeardownSession({ completion: new Promise<void>(() => {}) });
+
+			await expect(runPrintMode(tracking.session, { mode: "text", disposalGraceMs: 20 })).rejects.toThrow(
+				SessionDisposalIncompleteError,
+			);
+		});
+
+		it("still joins the teardown and finishes cleanup when the warning write fails", async () => {
+			const stderrFailure = new Error("stderr closed");
+			vi.spyOn(process.stderr, "write").mockImplementation((...args: unknown[]) => {
+				invokeWriteCallback(args, stderrFailure);
+				return true;
+			});
+			installImmediateStdoutMock();
+			const { tracking, awaitDisposeCompletion } = slowTeardownSession({ completion: Promise.resolve() });
+			const stdoutErrorListeners = process.stdout.listenerCount("error");
+
+			await expect(runPrintMode(tracking.session, { mode: "text", disposalGraceMs: 1_000 })).rejects.toBe(
+				stderrFailure,
+			);
+			expect(awaitDisposeCompletion).toHaveBeenCalledTimes(1);
+			expect(process.stdout.listenerCount("error")).toBe(stdoutErrorListeners);
+		});
+
+		it("does not let a stalled warning write hold the join past the grace period", async () => {
+			// A stderr callback that never fires, as under pipe backpressure.
+			vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+			installImmediateStdoutMock();
+			const { tracking, awaitDisposeCompletion } = slowTeardownSession({ completion: Promise.resolve() });
+			const stdoutErrorListeners = process.stdout.listenerCount("error");
+
+			await runPrintMode(tracking.session, { mode: "text", disposalGraceMs: 50 });
+
+			expect(process.exitCode ?? 0).toBe(0);
+			expect(awaitDisposeCompletion).toHaveBeenCalledTimes(1);
+			expect(process.stdout.listenerCount("error")).toBe(stdoutErrorListeners);
+		});
+
+		it("still reports the teardown error when the run itself failed under suppressProcessExit", async () => {
+			const stderr: string[] = [];
+			installImmediateStderrMock(stderr);
+			installImmediateStdoutMock();
+			const { tracking, awaitDisposeCompletion } = slowTeardownSession({
+				completion: Promise.resolve(),
+				messages: [makeAssistantMessage({ stopReason: "error", errorMessage: "provider exploded" })],
+			});
+
+			await expect(
+				runPrintMode(tracking.session, { mode: "text", suppressProcessExit: true, disposalGraceMs: 1_000 }),
+			).rejects.toThrow(SessionDisposalIncompleteError);
+			expect(awaitDisposeCompletion).not.toHaveBeenCalled();
+		});
 	});
 });
 

@@ -1830,6 +1830,104 @@ describe("InputController skill command images", () => {
 		expect(stub.ctx.showError).toHaveBeenCalledTimes(1);
 	});
 
+	it("does not make a submission after /clear wait for the pending call the clear discarded", async () => {
+		const release = Promise.withResolvers<void>();
+		const seen: string[] = [];
+		const extensionRunner = {
+			hasHandlers: (event: string) => event === "input",
+			getShortcuts: () => [],
+			emitInput: vi.fn(async (text: string) => {
+				seen.push(text);
+				if (text === "pending answer") await release.promise;
+				return {};
+			}),
+		};
+		const stub = createContext({ skillCommands, pendingImages: [], streaming: true, extensionRunner });
+		const controller = new InputController(stub.ctx);
+		const composer = { ownsComposer: false, editor: stub.ctx.editor };
+		const answer = controller.submitText("pending answer", composer);
+		await controller.submitText("/clear", composer);
+		// The cleared branch can never receive the pending call's result, so the next message on the
+		// new branch must not wait for that call, which may never return.
+		const fresh = controller.submitText("fresh after clear", composer);
+		const outcome = await Promise.race([fresh.then(() => "sent"), Bun.sleep(200).then(() => "waiting")]);
+		release.resolve();
+		await Promise.all([answer, fresh]);
+
+		expect(outcome).toBe("sent");
+		expect(seen).toEqual(["pending answer", "/clear", "fresh after clear"]);
+		expect(stub.prompts.map(prompt => prompt.text)).toEqual(["fresh after clear"]);
+		expect(stub.showWarning).toHaveBeenCalledTimes(1);
+	});
+
+	it("keeps submissions after /clear in order among themselves", async () => {
+		const pending = Promise.withResolvers<void>();
+		const second = Promise.withResolvers<void>();
+		const seen: string[] = [];
+		const extensionRunner = {
+			hasHandlers: (event: string) => event === "input",
+			getShortcuts: () => [],
+			emitInput: vi.fn(async (text: string) => {
+				seen.push(text);
+				if (text === "pending answer") await pending.promise;
+				if (text === "first after clear") await second.promise;
+				return {};
+			}),
+		};
+		const stub = createContext({ skillCommands, pendingImages: [], streaming: true, extensionRunner });
+		const controller = new InputController(stub.ctx);
+		const composer = { ownsComposer: false, editor: stub.ctx.editor };
+		const answer = controller.submitText("pending answer", composer);
+		await controller.submitText("/clear", composer);
+		const first = controller.submitText("first after clear", composer);
+		const next = controller.submitText("second after clear", composer);
+		await Bun.sleep(10);
+		// The second waits for the first, which shares its branch, not for the discarded call.
+		expect(seen).toEqual(["pending answer", "/clear", "first after clear"]);
+		second.resolve();
+		await Promise.all([first, next]);
+		pending.resolve();
+		await answer;
+
+		expect(stub.prompts.map(prompt => prompt.text)).toEqual(["first after clear", "second after clear"]);
+	});
+
+	it("lets the same Alt+Enter draft be sent again after /clear discarded its pending follow-up", async () => {
+		const release = Promise.withResolvers<void>();
+		const extensionRunner = {
+			hasHandlers: (event: string) => event === "input",
+			getShortcuts: () => [],
+			emitInput: vi.fn(async (text: string) => {
+				if (text === "draft") await release.promise;
+				return {};
+			}),
+		};
+		const stub = createContext({
+			skillCommands,
+			pendingImages: [],
+			streaming: true,
+			realEditor: true,
+			extensionRunner,
+		});
+		const controller = new InputController(stub.ctx);
+		const composer = { ownsComposer: false, editor: stub.ctx.editor };
+		stub.ctx.editor.setText("draft");
+		const discarded = controller.handleFollowUp();
+		await controller.submitText("/clear", composer);
+		// The discarded follow-up is refused once its call returns; the draft sent again on the new
+		// branch is the one that can still be delivered.
+		stub.ctx.editor.setText("draft");
+		const retry = controller.handleFollowUp();
+		await Bun.sleep(10);
+
+		expect(stub.ctx.showStatus).not.toHaveBeenCalledWith("A queued follow-up is already being prepared.");
+		release.resolve();
+		await Promise.all([discarded, retry]);
+		// Only the retry is delivered; the discarded follow-up is refused with the branch warning.
+		expect(stub.prompts.map(prompt => prompt.text)).toEqual(["draft"]);
+		expect(stub.showWarning).toHaveBeenCalledTimes(1);
+	});
+
 	it("keeps queue order for a /clear that an extension rewrites into an ordinary prompt", async () => {
 		const release = Promise.withResolvers<void>();
 		const extensionRunner = {

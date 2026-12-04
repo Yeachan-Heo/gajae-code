@@ -12,6 +12,7 @@ const home = process.env.HOME;
 const sessionId = process.env.RACE_SESSION_ID;
 const marker = process.env.RACE_MARKER;
 const iterations = Number(process.env.RACE_ITERATIONS ?? "200");
+const pauseMs = Number(process.env.RACE_PAUSE_MS ?? "0");
 const transcript = process.env.RACE_TRANSCRIPT;
 if (!home || !sessionId || !marker || !transcript) throw new Error("missing HOME or a RACE_ variable");
 // Never claim outside the test's temp home.
@@ -41,5 +42,7 @@ for (let index = 0; index < iterations; index++) {
 	await Bun.sleep(1);
 	if (mine) fs.rmSync(marker);
 	result.claim.release();
+	// Room between claims, so a prune's unlocked scan can finish while neither claimer holds the session.
+	if (pauseMs > 0) await Bun.sleep(pauseMs);
 }
 process.stdout.write(`${JSON.stringify({ claimed, held, violations })}\n`);

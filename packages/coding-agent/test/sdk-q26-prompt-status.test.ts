@@ -645,22 +645,22 @@ describe("turn.result evictedThrough watermark (gajae-way#910)", () => {
 		//
 		// This test captures an actual accepted and evicted prompt, proving it was
 		// accepted but would be misread under clock-based comparison.
-		
+
 		const { query, complete } = served();
-		
+
 		// Accept and complete a prompt
 		await complete(0);
 		const firstResult = await query("ref-0");
 		const terminalAt = firstResult.result.terminalAt as number;
 		expect(firstResult.result.status).not.toBe("unknown");
-		
+
 		// Trim it by filling capacity
 		for (let i = 1; i <= 512; i++) await complete(i);
-		
+
 		// Now ref-0 is evicted and unknown
 		const evictedResult = await query("ref-0");
 		expect(evictedResult.result).toMatchObject({ status: "unknown", receiptState: "unknown" });
-		
+
 		// The evictedThrough watermark is at or after terminalAt of the trimmed record.
 		// In the presence of client-clock skew, this watermark could be earlier than
 		// the client's recorded submission time, even though the prompt was accepted.

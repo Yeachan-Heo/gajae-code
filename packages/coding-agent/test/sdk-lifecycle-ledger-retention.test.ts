@@ -69,7 +69,83 @@ function retirementResponse(createIdentity: string): {
 	};
 }
 
+function lifecycleCleanupResponse(sessionId: string, completed: boolean[]): unknown {
+	return {
+		ok: false,
+		error: {
+			code: "cleanup_pending",
+			message: "Lifecycle cleanup completion was durably reconciled.",
+			cleanup: {
+				phase: "lifecycle",
+				sessionId,
+				lifecycleFiles: completed.map((done, index) => ({
+					path: `/state/sdk/${sessionId}.${index}`,
+					attempt: 1,
+					...(done ? { completed: true } : {}),
+				})),
+			},
+		},
+	};
+}
+
+/** A failed create whose startup cleanup ran, then settled as `spawn_failed` (the broker's real transition order). */
+async function recordFailedCreateAfterCleanup(
+	ledger: LifecycleLedger,
+	identity: string,
+	sessionId: string,
+	completed: boolean[],
+): Promise<void> {
+	await ledger.begin(identity, `${identity}-request`, {
+		operationKey: `session.create\u0000${identity}`,
+		fingerprint: `${identity}-fingerprint`,
+	});
+	await ledger.transition(identity, "effect_started", {
+		response: lifecycleCleanupResponse(sessionId, completed),
+	});
+	await ledger.transition(identity, "terminal_error", {
+		response: { ok: false, error: { code: "spawn_failed", message: "startup failed" } },
+	});
+}
+
 describe("LifecycleLedger retention", () => {
+	it("evicts a failed create whose lifecycle cleanup completed, across reopen", async () => {
+		const agentDir = await temporaryAgentDir("gjc-ledger-retention-cleanup-settled-");
+		try {
+			const ledger = await new LifecycleLedger(agentDir, { maxRows: 6 }).open();
+			for (let index = 1; index <= 2; index += 1)
+				await recordFailedCreateAfterCleanup(ledger, `failed-${index}`, `session-${index}`, [true, true]);
+			expect(ledger.get("failed-1")?.unresolvedCleanupResponse).toBeDefined();
+
+			// Without the fix every row above is pinned and this append throws at the row limit.
+			for (let index = 1; index <= 4; index += 1) await recordTerminalOk(ledger, `traffic-${index}`);
+
+			expect(ledger.get("failed-1")).toBeUndefined();
+			const reopened = await new LifecycleLedger(agentDir, { maxRows: 6 }).open();
+			expect(reopened.get("failed-1")).toBeUndefined();
+			await recordTerminalOk(reopened, "after-reopen");
+			expect(reopened.get("after-reopen")?.state).toBe("terminal_ok");
+		} finally {
+			await fs.rm(agentDir, { recursive: true, force: true });
+		}
+	});
+
+	it("keeps a failed create whose lifecycle cleanup still has an incomplete file", async () => {
+		const agentDir = await temporaryAgentDir("gjc-ledger-retention-cleanup-unsettled-");
+		try {
+			const ledger = await new LifecycleLedger(agentDir, { maxRows: 4 }).open();
+			await recordFailedCreateAfterCleanup(ledger, "unsettled", "session-unsettled", [true, false]);
+			await recordFailedCreateAfterCleanup(ledger, "unsettled-2", "session-unsettled-2", [false]);
+
+			await expect(recordTerminalOk(ledger, "incoming")).rejects.toThrow(
+				"Lifecycle ledger append exceeds configured bounds.",
+			);
+			expect(ledger.get("unsettled")?.state).toBe("terminal_error");
+			expect(ledger.get("unsettled-2")?.state).toBe("terminal_error");
+		} finally {
+			await fs.rm(agentDir, { recursive: true, force: true });
+		}
+	});
+
 	it.each([
 		{
 			name: "cleanup",

@@ -9,7 +9,9 @@ import {
 	FileLockFailure,
 	type FileLockProbeResult,
 	FileLockProbeState,
+	FileLockPruneStatus,
 	probeFileLock,
+	pruneFileLock,
 	tryAcquireFileLock,
 } from "@gajae-code/natives";
 import { logger } from "@gajae-code/utils";
@@ -17,6 +19,7 @@ import * as ownership from "../../src/session/session-ownership";
 // @ts-expect-error -- Bun loads a query-suffixed specifier as a second instance of the module.
 import * as ownershipCopy from "../../src/session/session-ownership.ts?copy=2";
 import { assertRuntimeLockDirectoryUnchanged, prepareRuntimeLockDirectory } from "../../src/session/session-storage";
+import { prunesHere } from "./session-owner-prune-environment";
 
 const {
 	claimSessionOwner,
@@ -381,6 +384,138 @@ describe.if(supported)("the owners directory fails closed like the append lock",
 		delete SessionOwnershipTestHooks.lockBackend;
 		expect(await probeSessionOwner("s11")).toEqual({ state: "free" });
 		expect((await claimed("s11")).shared).toBe(false);
+	});
+
+	it("refuses to claim where a newer claim protocol is required, and says to update", async () => {
+		const shared = await claimed("s20");
+		const required = path.join(sessionOwnersDirectory(), "required-protocol");
+		await fs.writeFile(required, "3\n");
+		const refused = await claimSessionOwner("s21", { surface: "terminal" }).catch((error: unknown) => error);
+		expect(refused).toBeInstanceOf(SessionOwnershipError);
+		expect(refused).toMatchObject({ code: "owners_protocol_newer" });
+		expect((refused as InstanceType<typeof SessionOwnershipError>).operatorMessage).toBe(
+			"A newer version of GJC changed how it records which process has a session open, so this version did not open the session for writing. Update GJC to open it.",
+		);
+		// Nothing was locked or recorded for the refused session.
+		expect(await probeSessionOwner("s21")).toEqual({ state: "free" });
+		expect(await Bun.file(ownersPath("s21", ".owner.json")).exists()).toBe(false);
+		// A session this process already holds is shared as before: its lock is already taken.
+		expect((await claimed("s20")).shared).toBe(true);
+		shared.release();
+
+		// Junk past the first 16 bytes is not ignored: the file is unreadable.
+		for (const text of ["two", "", `${"2".padEnd(16)}3`, `${"2".padEnd(17)}3`]) {
+			await fs.writeFile(required, text);
+			const unreadable = await claimSessionOwner("s21", { surface: "terminal" }).catch((error: unknown) => error);
+			expect(unreadable).toMatchObject({ code: "owners_protocol_unreadable" });
+			expect((unreadable as InstanceType<typeof SessionOwnershipError>).operatorMessage).toContain(
+				".gjc/runtime/session-owners/required-protocol",
+			);
+		}
+		// Exactly 16 bytes still reads.
+		await fs.writeFile(required, `${"2".padEnd(15)}\n`);
+		expect((await claimed("s21")).shared).toBe(false);
+	});
+
+	it("stops pruning for good under a /proc that hides processes, but retries a failed listing or a file server", async () => {
+		const claim = await claimed("s30");
+		claim.release();
+		const sweep = () => ownership.pruneSessionOwnerSidecars({ minAgeMs: 0, markGraceMs: 0 });
+		const answered = (code: string) => {
+			const calls = { count: 0 };
+			SessionOwnershipTestHooks.lockBackend = {
+				tryAcquire: tryAcquireFileLock,
+				probe: probeFileLock,
+				prune: async () => {
+					calls.count += 1;
+					return { status: FileLockPruneStatus.InUse, code };
+				},
+			};
+			return calls;
+		};
+		// A failed listing or a file server (matched by process name) can pass, so each scheduled sweep asks again.
+		for (const code of ["process_list_unreadable", "file_server_running"]) {
+			const transient = answered(code);
+			await sweep();
+			await sweep();
+			expect({ code, calls: transient.count }).toEqual({ code, calls: 2 });
+		}
+		// A mount option does not change while gjc runs: the first refusal ends pruning in this process.
+		const hidden = answered("proc_hides_processes");
+		await sweep();
+		await sweep();
+		expect(hidden.count).toBe(1);
+	});
+
+	it("stops pruning where a newer claim protocol is required", async () => {
+		const sessions = path.join(home, "sessions");
+		await fs.mkdir(sessions);
+		const gone = path.join(sessions, "s24.jsonl");
+		await fs.writeFile(gone, `${JSON.stringify({ type: "session", id: "s24" })}\n`);
+		const deleted = await claimed("s24");
+		ownership.recordSessionTranscript(deleted, gone);
+		deleted.release();
+		await fs.rm(gone);
+		const required = path.join(sessionOwnersDirectory(), "required-protocol");
+		const sidecar = ownersPath("s24", ".session-owner");
+		const mode = async (): Promise<number> => (await fs.stat(sidecar)).mode & 0o777;
+		const sweep = () => ownership.pruneSessionOwnerSidecars({ minAgeMs: 0, markGraceMs: 0 });
+		// A prune marks and removes only where it can trust what it sees (see prunesHere).
+		const prunes = prunesHere;
+		// Stopped before the first pass: not even marked.
+		for (const text of ["3\n", "two"]) {
+			await fs.writeFile(required, text);
+			expect(await sweep()).toBe(0);
+			expect(await mode()).toBe(0o600);
+		}
+		await fs.writeFile(required, "2\n");
+		expect(await sweep()).toBe(0);
+		expect(await mode()).toBe(prunes ? 0o640 : 0o600);
+		// Stopped before the second pass: marked, but not removed.
+		for (const text of ["3\n", "two"]) {
+			await fs.writeFile(required, text);
+			expect(await sweep()).toBe(0);
+			expect(await Bun.file(sidecar).exists()).toBe(true);
+		}
+		// The same sidecar goes once the file no longer requires a newer protocol. Each native answer is
+		// recorded, so a refusal shows its code.
+		await fs.writeFile(required, "2\n");
+		const answers: { status: string; code: string | null }[] = [];
+		SessionOwnershipTestHooks.lockBackend = {
+			tryAcquire: tryAcquireFileLock,
+			probe: probeFileLock,
+			prune: async (...args) => {
+				const result = await pruneFileLock(...args);
+				answers.push({ status: result.status, code: result.code ?? null });
+				return result;
+			},
+		};
+		const removed = await sweep();
+		if (prunes)
+			expect({ removed, answers }).toEqual({
+				removed: 1,
+				answers: [{ status: FileLockPruneStatus.Removed, code: null }],
+			});
+		else expect(removed).toBe(0);
+		expect(await Bun.file(sidecar).exists()).toBe(!prunes);
+	});
+
+	it("reads the required protocol again under the lock, and releases it when a newer one appeared", async () => {
+		const required = path.join(sessionOwnersDirectory(), "required-protocol");
+		await claimed("s22");
+		// A later gjc writes the file while this claim waits on its lock.
+		SessionOwnershipTestHooks.lockBackend = {
+			tryAcquire: async (sidecar, timeoutMs) => {
+				const result = await tryAcquireFileLock(sidecar, timeoutMs);
+				await fs.writeFile(required, "3\n");
+				return result;
+			},
+			probe: probeFileLock,
+		};
+		const refused = await claimSessionOwner("s23", { surface: "terminal" }).catch((error: unknown) => error);
+		expect(refused).toMatchObject({ code: "owners_protocol_newer" });
+		expect(await probeFileLock(ownersPath("s23", ".session-owner"))).toEqual({ state: FileLockProbeState.Free });
+		expect(await Bun.file(ownersPath("s23", ".owner.json")).exists()).toBe(false);
 	});
 
 	it("refuses a home other users can write", async () => {

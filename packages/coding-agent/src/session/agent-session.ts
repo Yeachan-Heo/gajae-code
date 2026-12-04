@@ -3381,6 +3381,27 @@ interface SessionRecapSnapshot extends SessionRecapTurn {
 	language: string;
 }
 
+/** Delivery options of {@link AgentSession.sendCustomMessage}. */
+interface SendCustomMessageOptions {
+	triggerTurn?: boolean;
+	deliverAs?: "steer" | "followUp" | "nextTurn";
+	followUpQueuePolicy?: "respect-mode" | "sequential";
+	steerQueuePolicy?: "respect-mode" | "sequential";
+	/** INTERNAL trusted option: origin of a hidden next-turn message —
+	 *  "turn" (produced by the current turn's continuation machinery,
+	 *  purged by a terminal abort) or "external" (background producers,
+	 *  preserved). Extension sendMessage callers are classified
+	 *  "external" at the trusted bridge and never supply this bit
+	 *  (review thread P2). */
+	origin?: "turn" | "external";
+	/** Observes a message that waits in the follow-up queue: called once when it
+	 *  is taken from the queue for delivery, or with `removed: true` when it
+	 *  leaves the queue unconsumed (queue clear, dequeue, queue edit, purge,
+	 *  session transition). Not called when the message starts a turn directly,
+	 *  is admitted as a live steer, or is held as hidden next-turn context. */
+	onQueuedPromoted?: (promotion: { startsOwnRun?: boolean; removed?: boolean }) => void;
+}
+
 export class AgentSession {
 	#provisionalStreamingToolCallIds = new Set<string>();
 	readonly agent: Agent;
@@ -4273,6 +4294,38 @@ export class AgentSession {
 		this.#steeringMessages = [];
 		this.#followUpMessages = [];
 		this.#pendingNextTurnMessages = [];
+	}
+	/**
+	 * Settle the steers an abort disowned while the event bridge was disconnected. The run's agent_end,
+	 * which normally settles disowned steering, never reaches the session then, and a transition refused
+	 * before its commit keeps the predecessor without dropping its queues. So exactly the steers the agent
+	 * no longer holds are settled as removed here (tracked execution and terminal, removal hooks, their
+	 * display entries), whatever the transition's outcome; follow-ups and next-turn work stay queued.
+	 */
+	#settleSteeringDisownedWhileDisconnected(steeringBeforeAbort: readonly AgentMessage[]): void {
+		const stillHeld = new Set([...this.agent.snapshotSteering(), ...this.agent.snapshotFollowUp()]);
+		const disowned = new Set(steeringBeforeAbort.filter(message => !stillHeld.has(message)));
+		if (disowned.size === 0) return;
+		this.#terminalizeQueuedSdkWorkForSessionTransition(
+			[...disowned],
+			[...this.#trackedQueuedInputs.values()].filter(
+				state => state.message !== undefined && disowned.has(state.message),
+			),
+		);
+		// A skill chip is tag-only until its message is bound, so a disowned custom steer's chip is matched
+		// by its display tag as well as by message, as the run's own disowned-steering settlement does.
+		const disownedTags = new Set(
+			[...disowned].flatMap(message => {
+				const tag = message.role === "custom" ? readPendingDisplayTag(message.details) : undefined;
+				return tag === undefined ? [] : [tag];
+			}),
+		);
+		const isDisowned = (entry: QueuedDisplayEntry) =>
+			entry.message !== undefined
+				? disowned.has(entry.message)
+				: entry.tag !== undefined && disownedTags.has(entry.tag);
+		this.#steeringMessages = this.#steeringMessages.filter(entry => !isDisowned(entry));
+		this.#followUpMessages = this.#followUpMessages.filter(entry => !isDisowned(entry));
 	}
 	#resetActiveSdkRunOwnership(): void {
 		this.#activeSdkRunToken = undefined;
@@ -11911,6 +11964,9 @@ export class AgentSession {
 
 		this.#ttsrAbortPending = true;
 		this.#ensureTtsrResumePromise();
+		// The resume continues the interrupted run, and so its remote input. A run with no SDK token has
+		// no held ownership to carry it; read it before the abort ends the attempt.
+		const interruptedRemoteInput = this.#runInProgressRemote();
 		this.agent.abort();
 		this.#emitSessionEvent({ type: "ttsr_triggered", rules: matches }).catch(() => {});
 		const retryToken = ++this.#ttsrRetryToken;
@@ -12179,6 +12235,7 @@ export class AgentSession {
 					generation,
 					predecessorAgentEndHold: heldTerminal?.hold,
 					sdkOwnership: heldTerminal?.sdkOwnership,
+					remoteInput: interruptedRemoteInput,
 					// Owner-guarded like the outer onSkip: a newer interrupt may own the resume.
 					shouldContinue: () => {
 						if (this.#ttsrRetryToken !== retryToken) return false;
@@ -16803,6 +16860,11 @@ export class AgentSession {
 		return this.#credentialSessionId ?? this.sessionId;
 	}
 
+	/** Identity of the active credential store (`local:<db>` or `broker:<url>`) that numeric `id:` pins are bound to. */
+	get credentialStoreIdentity(): string | undefined {
+		return this.#credentialStoreIdentity;
+	}
+
 	/** Pin one OAuth credential for this session scope and persist the minimal intent. */
 	async setCredentialPin(provider: string, selector: AuthCredentialSelector): Promise<void> {
 		const scopeId = this.credentialSessionId;
@@ -20103,8 +20165,13 @@ export class AgentSession {
 		// see job === undefined and remove a still-live registration (review
 		// thread P1).
 		for (const message of messages) {
-			const details = (message as { details?: { ownedCompletions?: OwnedCompletionEnvelope[] } }).details;
-			for (const envelope of details?.ownedCompletions ?? []) this.#settleOwnedCompletionEnvelope(envelope);
+			// Extension-provided details are untrusted, as in ownedCompletionResumeAction: only structurally
+			// valid internal envelopes are settled, so malformed metadata cannot throw in a transition's cleanup.
+			const envelopes = (message as { details?: { ownedCompletions?: unknown } }).details?.ownedCompletions;
+			if (!Array.isArray(envelopes)) continue;
+			for (const envelope of envelopes) {
+				if (isOwnedCompletionEnvelope(envelope)) this.#settleOwnedCompletionEnvelope(envelope);
+			}
 		}
 	}
 
@@ -20192,25 +20259,30 @@ export class AgentSession {
 	 */
 	async sendCustomMessage<T = unknown>(
 		message: Pick<CustomMessage<T>, "customType" | "content" | "display" | "details" | "attribution">,
-		options?: {
-			triggerTurn?: boolean;
-			deliverAs?: "steer" | "followUp" | "nextTurn";
-			followUpQueuePolicy?: "respect-mode" | "sequential";
-			steerQueuePolicy?: "respect-mode" | "sequential";
-			/** INTERNAL trusted option: origin of a hidden next-turn message —
-			 *  "turn" (produced by the current turn's continuation machinery,
-			 *  purged by a terminal abort) or "external" (background producers,
-			 *  preserved). Extension sendMessage callers are classified
-			 *  "external" at the trusted bridge and never supply this bit
-			 *  (review thread P2). */
-			origin?: "turn" | "external";
-			/** Observes a message that waits in the follow-up queue: called once when it
-			 *  is taken from the queue for delivery, or with `removed: true` when it
-			 *  leaves the queue unconsumed (queue clear, dequeue, queue edit, purge,
-			 *  session transition). Not called when the message starts a turn directly,
-			 *  is admitted as a live steer, or is held as hidden next-turn context. */
-			onQueuedPromoted?: (promotion: { startsOwnRun?: boolean; removed?: boolean }) => void;
-		},
+		options?: SendCustomMessageOptions,
+	): Promise<void> {
+		try {
+			await this.#dispatchCustomMessage(message, options);
+		} catch (error) {
+			// A caller registers a display chip (enqueueCustomMessageDisplay) before it dispatches. A dispatch
+			// that fails before the message is queued leaves that chip with nothing behind it.
+			this.#discardUnboundCustomDisplay(message.details);
+			throw error;
+		}
+	}
+
+	/** Drop the display entries carrying `details`' display tag that no queued message backs. */
+	#discardUnboundCustomDisplay(details: unknown): void {
+		const tag = readPendingDisplayTag(details);
+		if (tag === undefined) return;
+		const unbound = (entry: QueuedDisplayEntry) => entry.tag === tag && entry.message === undefined;
+		this.#steeringMessages = this.#steeringMessages.filter(entry => !unbound(entry));
+		this.#followUpMessages = this.#followUpMessages.filter(entry => !unbound(entry));
+	}
+
+	async #dispatchCustomMessage<T>(
+		message: Pick<CustomMessage<T>, "customType" | "content" | "display" | "details" | "attribution">,
+		options?: SendCustomMessageOptions,
 	): Promise<void> {
 		this.#assertRecoveryHydrationPromoted();
 		this.#assertExternalSessionIngress();
@@ -22527,6 +22599,7 @@ export class AgentSession {
 		}
 
 		if (!lease) {
+			const steeringBeforeAbort = this.agent.snapshotSteering();
 			this.#disconnectFromAgent();
 			await this.abort();
 			if (this.isCompacting) {
@@ -22536,10 +22609,10 @@ export class AgentSession {
 				}
 			}
 			await this.#settlePredecessorForSessionTransition();
+			this.#settleSteeringDisownedWhileDisconnected(steeringBeforeAbort);
 			this.#cancelOwnAsyncJobs();
 			this.#closeAllProviderSessions("new session");
 			this.#rebindProviderSessionState(new Map());
-			this.#dropQueuedWorkForSessionTransition();
 			this.#resetActiveSdkRunOwnership();
 			if (!options?.drop) await this.sessionManager.flushBeforeLeaving();
 			const noLeasePreviousSessionIdentity = this.sessionManager.getSessionId();
@@ -22555,6 +22628,10 @@ export class AgentSession {
 					throw new Error("Exact MCP control retirement changed before session adoption");
 				this.#commitPreparedSessionWithExactMcpBoundary(prepared);
 				this.#commitSessionTransition();
+				// The predecessor's queued work is settled and dropped only now: a /new refused before this
+				// point keeps the predecessor, its todos and its executable queues, and a retry carries them
+				// (#3138). Nothing is reported removed that may still run.
+				this.#dropQueuedWorkForSessionTransition();
 				await exactRetirement?.commit();
 				// Endpoint identity committed to the successor: re-register the
 				// manager so post-transition lineage bindings resolve and owned
@@ -27775,7 +27852,6 @@ export class AgentSession {
 				sessionMemory.metadataResidentBytes,
 			tuiChatChildren: retainedMemory.tuiChatChildren ?? 0,
 			tuiCachedRenderBytes: retainedMemory.tuiCachedRenderBytes ?? 0,
-			transcriptFileBytes: this.sessionManager.getTranscriptFileBytes(),
 		};
 	}
 
@@ -28772,20 +28848,44 @@ export class AgentSession {
 		// as auth fallbacks when the current model has no usable credentials.
 		addCandidate(currentModel);
 		for (const role of MODEL_ROLE_IDS) {
-			addCandidate(this.#resolveRoleModelFull(role, availableModels, currentModel).model);
+			addCandidate(this.#resolveCompactionRoleModel(role, availableModels, currentModel));
 		}
 
 		return candidates;
+	}
+	/**
+	 * A role's compaction candidate. While a profile activated for this session owns the default
+	 * chain, "default" means that profile's default, never the global `modelRoles.default` the
+	 * session did not select (#8215).
+	 */
+	#resolveCompactionRoleModel(role: string, availableModels: Model[], currentModel: Model | undefined) {
+		if (role === "default") {
+			const chain = this.getConfiguredModelChainState("default");
+			if (chain?.origin === "profile-activation") {
+				return chain.entries.length === 0
+					? undefined
+					: resolveModelRoleValue(chain.entries, availableModels, {
+							settings: this.settings,
+							matchPreferences: { usageOrder: this.settings.getStorage()?.getModelUsageOrder() },
+							modelRegistry: this.#modelRegistry,
+							credentialSessionId: this.credentialSessionId,
+							// Same alias intent #resolveRoleModelFull applies, so a profile's preset alias
+							// resolves to the same model here as everywhere else.
+							...(this.#persistedModelProfileAliasIntent(role) ?? {}),
+						}).model;
+			}
+		}
+		return this.#resolveRoleModelFull(role, availableModels, currentModel).model;
 	}
 	#compactionCandidateSource(candidate: Model): string {
 		const currentModel = this.model;
 		if (currentModel && modelsAreEqual(candidate, currentModel)) return "active session model";
 		for (const role of MODEL_ROLE_IDS) {
-			const roleModel = this.#resolveRoleModelFull(
+			const roleModel = this.#resolveCompactionRoleModel(
 				role,
 				this.#modelRegistry.getAvailable(this.credentialSessionId),
 				currentModel,
-			).model;
+			);
 			if (roleModel && modelsAreEqual(candidate, roleModel)) return `modelRoles.${role}`;
 		}
 		return "configured compaction fallback";

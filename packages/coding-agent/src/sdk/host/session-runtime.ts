@@ -16,7 +16,7 @@ import {
 	getProxyRoutableProviders,
 	inspectProxyProviderId,
 	isModelProfileProxyConfigured,
-	requiresQualifiedModelProfileRoleResolution,
+	preflightModelProfileRoleBindings,
 	resolveProxyMode,
 	rewriteSelectorForProxy,
 	tryResolveProxyProviderId,
@@ -28,7 +28,7 @@ import {
 	resolveProfileBindings,
 } from "../../config/model-profiles";
 import { isAuthenticated, kNoAuth } from "../../config/model-registry";
-import { resolveModelChainWithAuth, splitSelectorThinkingSuffix } from "../../config/model-resolver";
+import { resolveModelChainWithAuth } from "../../config/model-resolver";
 import { type ModelSelectorValue, normalizeModelSelectorValue } from "../../config/model-selector-value";
 import {
 	resolveSdkPromptDeadlineMs,
@@ -2438,7 +2438,9 @@ function createQuerySurface(
 	const resolveProfileAvailability = async (
 		profile: ModelProfileDefinition,
 		authenticatedProviders: ReadonlySet<string>,
-	): Promise<{ available: boolean; defaultModel?: Model<Api> }> => {
+	): Promise<{ available: boolean; defaultModel?: Model<Api>; indeterminate?: boolean }> => {
+		// A credential lookup that throws says nothing about whether credentials exist.
+		let credentialLookupFailed = false;
 		if (profile.source !== "user" && inspectProxyProviderId(profileSettings).status === "invalid")
 			return { available: false };
 		const proxyProvider = profile.source === "user" ? undefined : tryResolveProxyProviderId(profileSettings);
@@ -2473,18 +2475,36 @@ function createQuerySurface(
 				if (proxyProvider === undefined || !proxyAuthenticated) return { available: false };
 			}
 			const bindings = resolveProfileBindings(profile);
-			const assignments: Array<{ value: ModelSelectorValue; isDefault: boolean }> = [];
-			if (bindings.defaultSelector !== undefined) {
-				assignments.push({ value: bindings.defaultSelector, isDefault: true });
-			}
-			for (const value of Object.values(bindings.modelRoles)) assignments.push({ value, isDefault: false });
-			for (const value of Object.values(bindings.agentModelOverrides)) assignments.push({ value, isDefault: false });
 			const availableModels = getProfileAvailableModels();
+			// Role preflight reads credentials through the registry itself; a lookup that throws there
+			// is as unknown as one that throws in the default chain.
+			const trackCredentialLookups = (registry: typeof ctx.modelRegistry): typeof ctx.modelRegistry =>
+				new Proxy(registry, {
+					get(target, property) {
+						const member = Reflect.get(target, property, target);
+						if (typeof member !== "function") return member;
+						if (property !== "getApiKeyForProvider") return member.bind(target);
+						return async (...args: unknown[]) => {
+							try {
+								return await member.apply(target, args);
+							} catch (error) {
+								credentialLookupFailed = true;
+								throw error;
+							}
+						};
+					},
+				});
 			const resolutionRegistry = {
 				...ctx.modelRegistry,
 				getAvailable: () => availableModels,
-				getApiKey: (model: Model<Api>, sessionId?: string) =>
-					ctx.modelRegistry.getApiKeyForProvider(model.provider, sessionId, model.baseUrl),
+				getApiKey: async (model: Model<Api>, sessionId?: string) => {
+					try {
+						return await ctx.modelRegistry.getApiKeyForProvider(model.provider, sessionId, model.baseUrl);
+					} catch (error) {
+						credentialLookupFailed = true;
+						throw error;
+					}
+				},
 				resolveCanonicalModel: ctx.modelRegistry.resolveCanonicalModel?.bind(ctx.modelRegistry),
 				getCanonicalVariants: ctx.modelRegistry.getCanonicalVariants?.bind(ctx.modelRegistry),
 				getCanonicalId: ctx.modelRegistry.getCanonicalId?.bind(ctx.modelRegistry),
@@ -2494,30 +2514,26 @@ function createQuerySurface(
 				isSelectorCircuitOpen: (selector: string, probeOwner?: string) =>
 					ctx.modelRegistry.isSelectorCircuitOpen?.call(ctx.modelRegistry, selector, probeOwner) ?? false,
 			};
+			const rewriteSelectors = (value: ModelSelectorValue): string[] => {
+				const selectors = normalizeModelSelectorValue(value).map(rewriteSelectorProvider);
+				if (proxyProvider === undefined || !proxyAuthenticated || profile.source === "user") return selectors;
+				return selectors.map(selector =>
+					rewriteSelectorForProxy(
+						selector,
+						proxyProvider,
+						proxyMode,
+						availableModels,
+						new Set(authenticatedProviders),
+						getProxyRoutableProviders(profile),
+					),
+				);
+			};
+			const rewriteBindings = (values: Record<string, ModelSelectorValue>): Record<string, ModelSelectorValue> =>
+				Object.fromEntries(Object.entries(values).map(([key, value]) => [key, rewriteSelectors(value)]));
 			let defaultModel: Model<Api> | undefined;
-			for (const assignment of assignments) {
-				let selectors = normalizeModelSelectorValue(assignment.value).map(rewriteSelectorProvider);
-				if (proxyProvider !== undefined && proxyAuthenticated && profile.source !== "user") {
-					selectors = selectors.map(selector =>
-						rewriteSelectorForProxy(
-							selector,
-							proxyProvider,
-							proxyMode,
-							availableModels,
-							new Set(authenticatedProviders),
-							getProxyRoutableProviders(profile),
-						),
-					);
-				}
-				const hasBareSelector = selectors.some(selector => {
-					const suffix = splitSelectorThinkingSuffix(selector);
-					const identity = suffix.thinkingLevel ? suffix.selector : selector;
-					return !identity.includes("/");
-				});
-				if (!assignment.isDefault && !requiresQualifiedModelProfileRoleResolution(profile) && !hasBareSelector)
-					continue;
+			if (bindings.defaultSelector !== undefined) {
 				const resolution = await resolveModelChainWithAuth(
-					selectors,
+					rewriteSelectors(bindings.defaultSelector),
 					resolutionRegistry,
 					options.settings,
 					getProfileCredentialSessionId(),
@@ -2529,16 +2545,33 @@ function createQuerySurface(
 					},
 				);
 				if (!resolution.model) return { available: false };
-				if (assignment.isDefault) defaultModel = resolution.model;
+				defaultModel = resolution.model;
+			}
+			// Non-default roles go through the resolution profile activation runs, so a role
+			// that activation accepts is not reported as unavailable here: qualified role
+			// selectors only have to exist in the catalog, bare ones need credentials.
+			const modelRoles = rewriteBindings(bindings.modelRoles);
+			const agentModelOverrides = rewriteBindings(bindings.agentModelOverrides);
+			if (Object.keys(modelRoles).length > 0 || Object.keys(agentModelOverrides).length > 0) {
+				await preflightModelProfileRoleBindings({
+					profile,
+					bindings: { ...bindings, modelRoles, agentModelOverrides },
+					roleCatalogModels: ctx.modelRegistry.getAll(getProfileCredentialSessionId()),
+					settings: options.settings as Settings,
+					modelRegistry: trackCredentialLookups(ctx.modelRegistry),
+					sessionId: "",
+					credentialSessionId: getProfileCredentialSessionId(),
+					profileLabel: profile.displayName ?? profile.name,
+				});
 			}
 			return { available: true, defaultModel };
 		} catch {
-			return { available: false };
+			return credentialLookupFailed ? { available: false, indeterminate: true } : { available: false };
 		}
 	};
 	const collectProfileAuthentication = async (
 		profiles: ReadonlyMap<string, ModelProfileDefinition>,
-	): Promise<Set<string>> => {
+	): Promise<{ authenticated: Set<string>; unreadable: Set<string> }> => {
 		const providers = new Set<string>();
 		for (const profile of profiles.values()) {
 			for (const provider of profile.requiredProviders) providers.add(provider);
@@ -2548,13 +2581,16 @@ function createQuerySurface(
 			for (const provider of deriveModelProfileMappedProviders(profile)) providers.add(provider);
 		}
 		const authenticated = new Set<string>();
+		const unreadable = new Set<string>();
 		await Promise.all(
 			[...providers].map(async provider => {
 				try {
 					const apiKey = await ctx.modelRegistry.getApiKeyForProvider(provider, getProfileCredentialSessionId());
 					if (apiKey === kNoAuth || isAuthenticated(apiKey)) authenticated.add(provider);
 				} catch {
-					// A provider whose credential state cannot be read is not currently configurable.
+					// A provider whose credential state cannot be read is not currently configurable,
+					// but that is not proof it has no credentials.
+					unreadable.add(provider);
 				}
 			}),
 		);
@@ -2571,9 +2607,10 @@ function createQuerySurface(
 			} catch {
 				// Passive availability must degrade to unavailable when proxy credential
 				// refresh/storage fails; explicit activation retains its diagnostics.
+				unreadable.add(proxyProvider);
 			}
 		}
-		return authenticated;
+		return { authenticated, unreadable };
 	};
 	const getDiff = async () => {
 		try {
@@ -2698,7 +2735,7 @@ function createQuerySurface(
 			if (collision) return degraded();
 			let authenticatedProviders: ReadonlySet<string>;
 			try {
-				authenticatedProviders = await collectProfileAuthentication(profiles);
+				authenticatedProviders = (await collectProfileAuthentication(profiles)).authenticated;
 			} catch {
 				// Availability join failed: degrade only the synthetic facade,
 				// retain concrete rows and the active marker readback.
@@ -2768,6 +2805,8 @@ function createQuerySurface(
 			ctx.sdkControl ? ctx.sdkControl(operation, input) : unavailable(operation)(),
 		getAuthorization: (operation, input) =>
 			ctx.sdkControl ? ctx.sdkControl(operation, input) : unavailable(operation)(),
+		getProviderSetup: (operation, input) =>
+			ctx.sdkControl ? ctx.sdkControl(operation, input) : unavailable(operation)(),
 		readActivity: (operation, input) =>
 			ctx.sdkControl ? ctx.sdkControl(operation, input) : unavailable(operation)(),
 		readDiff: (operation, input) => (ctx.sdkControl ? ctx.sdkControl(operation, input) : unavailable(operation)()),
@@ -2836,7 +2875,7 @@ function createQuerySurface(
 			(options.steerStatusLookup ?? (value => reconciliation.lookup("steer", value)))(selector),
 		getModelProfiles: async () => {
 			const profiles = ctx.modelRegistry.getModelProfiles();
-			const authenticatedProviders = await collectProfileAuthentication(profiles);
+			const { authenticated: authenticatedProviders, unreadable } = await collectProfileAuthentication(profiles);
 			return (await Promise.all(
 				projectModelProfileCatalog(profiles, ctx.modelRegistry.getError()).map(async item => {
 					const profile = profiles.get(item.id)!;
@@ -2844,9 +2883,19 @@ function createQuerySurface(
 					const proxyProvider = profile.source === "user" ? undefined : tryResolveProxyProviderId(profileSettings);
 					if (proxyProvider !== undefined && profileAuthenticated.has(proxyProvider))
 						for (const provider of getProxyRoutableProviders(profile)) profileAuthenticated.add(provider);
-					const available =
-						isModelProfileProviderAvailable(profile, profileAuthenticated) &&
-						(await resolveProfileAvailability(profile, authenticatedProviders)).available;
+					const resolved = await resolveProfileAvailability(profile, authenticatedProviders);
+					const available = isModelProfileProviderAvailable(profile, profileAuthenticated) && resolved.available;
+					// A credential state that could not be read is unknown, not absent: omit the field so
+					// clients that reject only on `available === false` do not report missing credentials.
+					const needsUnreadable =
+						unreadable.size > 0 &&
+						[
+							...profile.requiredProviders,
+							...(profile.alternativeProviderGroups ?? []).flat(),
+							...deriveModelProfileMappedProviders(profile),
+							...(proxyProvider === undefined ? [] : [proxyProvider]),
+						].some(provider => unreadable.has(provider));
+					if (!available && (resolved.indeterminate || needsUnreadable)) return item;
 					return { ...item, available };
 				}),
 			)) as unknown[];
@@ -5108,6 +5157,7 @@ function createControlSurface(
 		preferenceControl: (operation, input) => typed(operation, input),
 
 		authorizationControl: (operation, input) => typed(operation, input),
+		providerSetupControl: (operation, input) => typed(operation, input),
 		operatorControl: (operation, input) => typed(operation, input),
 		activityControl: (operation, input) => typed(operation, input),
 		sideControl: (operation, input) => typed(operation, input),

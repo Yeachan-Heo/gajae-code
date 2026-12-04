@@ -988,14 +988,185 @@ export function truncateContent(content: string, options: TruncationOptions = {}
 }
 
 // =============================================================================
-// TailBuffer — ring-style tail buffer with lazy joining
+// TailChunkQueue & TailBuffer — amortized tail buffer with lazy UTF-8 trim/join
 // =============================================================================
 
-const MAX_PENDING = 10;
+/**
+ * Shared chunk queue with 2x high-water mark amortization.
+ *
+ * Dropping stale prefix chunks advances a head cursor in O(1) amortized and
+ * avoids UTF-8 re-encoding or intermediate string joins until the exact tail
+ * window is materialized (or a single oversized head chunk forces a cut).
+ */
+class TailChunkQueue {
+	#chunks: string[] = [];
+	#chunkBytes: number[] = [];
+	#head = 0;
+	#totalBytes = 0;
+	#cachedText: string | undefined;
+
+	get totalBytes(): number {
+		return this.#totalBytes;
+	}
+
+	clear(): void {
+		this.#chunks.length = 0;
+		this.#chunkBytes.length = 0;
+		this.#head = 0;
+		this.#totalBytes = 0;
+		this.#cachedText = undefined;
+	}
+
+	setSingle(text: string, bytes: number): void {
+		if (bytes === 0 || text.length === 0) {
+			this.clear();
+			return;
+		}
+		this.#chunks[0] = text;
+		this.#chunks.length = 1;
+		this.#chunkBytes[0] = bytes;
+		this.#chunkBytes.length = 1;
+		this.#head = 0;
+		this.#totalBytes = bytes;
+		this.#cachedText = undefined;
+	}
+
+	push(text: string, bytes: number, mergeSurrogateBoundary = false): void {
+		if (bytes === 0 || text.length === 0) return;
+		this.#cachedText = undefined;
+
+		if (mergeSurrogateBoundary) {
+			const len = this.#chunks.length;
+			if (len > this.#head) {
+				const firstCode = text.charCodeAt(0);
+				if (firstCode >= 0xdc00 && firstCode <= 0xdfff) {
+					const lastIdx = len - 1;
+					const prev = this.#chunks[lastIdx]!;
+					const lastCode = prev.charCodeAt(prev.length - 1);
+					if (lastCode >= 0xd800 && lastCode <= 0xdbff) {
+						const merged = prev + text;
+						const mergedBytes = Buffer.byteLength(merged, "utf-8");
+						this.#totalBytes += mergedBytes - this.#chunkBytes[lastIdx]!;
+						this.#chunks[lastIdx] = merged;
+						this.#chunkBytes[lastIdx] = mergedBytes;
+						return;
+					}
+				}
+			}
+		}
+
+		this.#chunks.push(text);
+		this.#chunkBytes.push(bytes);
+		this.#totalBytes += bytes;
+	}
+
+	replaceWithDominant(text: string, bytes: number, budget: number): void {
+		if (budget <= 0) {
+			this.clear();
+			return;
+		}
+		if (bytes <= budget * 2) {
+			this.setSingle(text, bytes);
+			return;
+		}
+		const trimmed = truncateTailBytes(text, budget);
+		this.setSingle(trimmed.text, trimmed.bytes);
+	}
+
+	amortizeTo(budget: number): void {
+		if (budget <= 0) {
+			this.clear();
+			return;
+		}
+		if (this.#totalBytes <= budget * 2) return;
+		this.#dropWholeLeadingChunks(budget);
+		if (this.#totalBytes > budget * 2) {
+			this.trimTo(budget);
+		}
+	}
+
+	trimTo(maxBytes: number): void {
+		if (maxBytes <= 0) {
+			this.clear();
+			return;
+		}
+		if (this.#totalBytes <= maxBytes) return;
+
+		this.#dropWholeLeadingChunks(maxBytes);
+
+		const len = this.#chunks.length;
+		if (this.#head < len && this.#totalBytes > maxBytes) {
+			const headBytes = this.#chunkBytes[this.#head]!;
+			const suffixBytes = this.#totalBytes - headBytes;
+			const budget = maxBytes - suffixBytes;
+			const trimmed = truncateTailBytes(this.#chunks[this.#head]!, budget);
+			this.#cachedText = undefined;
+			if (trimmed.bytes === 0) {
+				this.#chunks[this.#head] = "";
+				this.#head++;
+				this.#totalBytes = suffixBytes;
+			} else {
+				this.#chunks[this.#head] = trimmed.text;
+				this.#chunkBytes[this.#head] = trimmed.bytes;
+				this.#totalBytes = suffixBytes + trimmed.bytes;
+			}
+			this.#compact();
+		}
+	}
+
+	join(collapse = false): string {
+		const len = this.#chunks.length;
+		if (this.#head >= len) return "";
+		if (this.#head === len - 1) return this.#chunks[this.#head]!;
+		if (this.#cachedText !== undefined) return this.#cachedText;
+		const joined = this.#head === 0 ? this.#chunks.join("") : this.#chunks.slice(this.#head).join("");
+		if (collapse) {
+			this.setSingle(joined, this.#totalBytes);
+		}
+		this.#cachedText = joined;
+		return joined;
+	}
+
+	#dropWholeLeadingChunks(targetBytes: number): void {
+		const chunks = this.#chunks;
+		const chunkBytes = this.#chunkBytes;
+		const len = chunks.length;
+		let head = this.#head;
+		let total = this.#totalBytes;
+		if (head >= len || total - chunkBytes[head]! < targetBytes) return;
+
+		this.#cachedText = undefined;
+		while (head < len && total - chunkBytes[head]! >= targetBytes) {
+			total -= chunkBytes[head]!;
+			chunks[head] = "";
+			head++;
+		}
+		this.#head = head;
+		this.#totalBytes = total;
+		this.#compact();
+	}
+
+	#compact(): void {
+		const len = this.#chunks.length;
+		if (this.#head >= len) {
+			this.#chunks.length = 0;
+			this.#chunkBytes.length = 0;
+			this.#head = 0;
+			return;
+		}
+		if (this.#head >= 32 && this.#head * 2 >= len) {
+			const remaining = len - this.#head;
+			this.#chunks.copyWithin(0, this.#head);
+			this.#chunks.length = remaining;
+			this.#chunkBytes.copyWithin(0, this.#head);
+			this.#chunkBytes.length = remaining;
+			this.#head = 0;
+		}
+	}
+}
 
 export class TailBuffer {
-	#pending: string[] = [];
-	#pos = 0; // byte count of the currently-held tail (after trims)
+	readonly #tail = new TailChunkQueue();
 
 	constructor(readonly maxBytes: number) {}
 
@@ -1003,9 +1174,8 @@ export class TailBuffer {
 		if (!text) return;
 
 		const max = this.maxBytes;
-		if (max === 0) {
-			this.#pending.length = 0;
-			this.#pos = 0;
+		if (max <= 0) {
+			this.#tail.clear();
 			return;
 		}
 
@@ -1013,65 +1183,24 @@ export class TailBuffer {
 
 		// If the incoming chunk alone is >= budget, it fully dominates the tail.
 		if (n >= max) {
-			const { text: t, bytes } = truncateTailBytes(text, max);
-			this.#pending[0] = t;
-			this.#pending.length = 1;
-			this.#pos = bytes;
+			this.#tail.replaceWithDominant(text, n, max);
 			return;
 		}
 
-		this.#pos += n;
+		this.#tail.push(text, n, true);
 
-		if (this.#pending.length === 0) {
-			this.#pending[0] = text;
-			this.#pending.length = 1;
-		} else {
-			this.#pending.push(text);
-			if (this.#pending.length > MAX_PENDING) this.#compact();
-		}
-
-		// Trim when we exceed 2× budget to amortize cost.
-		if (this.#pos > max * 2) this.#trimTo(max);
+		// Drop stale prefix chunks when we exceed 2× budget to amortize cost.
+		this.#tail.amortizeTo(max);
 	}
 
 	text(): string {
-		const max = this.maxBytes;
-		this.#trimTo(max);
-		return this.#flush();
+		this.#tail.trimTo(this.maxBytes);
+		return this.#tail.join(false);
 	}
 
 	bytes(): number {
-		const max = this.maxBytes;
-		this.#trimTo(max);
-		return this.#pos;
-	}
-
-	// -- private ---------------------------------------------------------------
-
-	#compact(): void {
-		this.#pending[0] = this.#pending.join("");
-		this.#pending.length = 1;
-	}
-
-	#flush(): string {
-		if (this.#pending.length === 0) return "";
-		if (this.#pending.length > 1) this.#compact();
-		return this.#pending[0];
-	}
-
-	#trimTo(max: number): void {
-		if (max === 0) {
-			this.#pending.length = 0;
-			this.#pos = 0;
-			return;
-		}
-		if (this.#pos <= max) return;
-
-		const joined = this.#flush();
-		const { text, bytes } = truncateTailBytes(joined, max);
-		this.#pos = bytes;
-		this.#pending[0] = text;
-		this.#pending.length = 1;
+		this.#tail.trimTo(this.maxBytes);
+		return this.#tail.totalBytes;
 	}
 }
 
@@ -1364,9 +1493,56 @@ function openArtifactStaging(destination: string): ArtifactStagingSink {
 	}
 }
 
+const ARTIFACT_BATCH_LIMIT = 64;
+
+/**
+ * Accumulates string chunks in chronological order while keeping retained
+ * fragment references bounded to O(log N) via binary-carry compaction.
+ */
+export class BoundedChunkAccumulator {
+	#batch: string[] = [];
+	#blocks: (string | undefined)[] = [];
+
+	push(chunk: string): void {
+		if (chunk.length === 0) return;
+		this.#batch.push(chunk);
+		if (this.#batch.length < ARTIFACT_BATCH_LIMIT) return;
+		let merged = this.#batch.join("");
+		this.#batch.length = 0;
+		let level = 0;
+		while (this.#blocks[level] !== undefined) {
+			merged = `${this.#blocks[level]}${merged}`;
+			this.#blocks[level] = undefined;
+			level++;
+		}
+		this.#blocks[level] = merged;
+	}
+
+	get retainedChunkCount(): number {
+		let blocks = 0;
+		for (const block of this.#blocks) {
+			if (block !== undefined) blocks++;
+		}
+		return blocks + this.#batch.length;
+	}
+
+	consume(): string {
+		const parts: string[] = [];
+		for (let i = this.#blocks.length - 1; i >= 0; i--) {
+			const block = this.#blocks[i];
+			if (block !== undefined) parts.push(block);
+		}
+		this.#blocks.length = 0;
+		if (this.#batch.length > 0) {
+			parts.push(this.#batch.length === 1 ? this.#batch[0]! : this.#batch.join(""));
+			this.#batch.length = 0;
+		}
+		return parts.length === 0 ? "" : parts.length === 1 ? parts[0]! : parts.join("");
+	}
+}
+
 export class OutputSink {
-	#buffer = "";
-	#bufferBytes = 0;
+	readonly #tail = new TailChunkQueue();
 	#head = "";
 	#headBytes = 0;
 	#headRetentionDisabled = false;
@@ -1409,11 +1585,11 @@ export class OutputSink {
 
 	// Raw prefix chunks not yet confirmed written to the file sink. This queue is
 	// the pathname-backed artifact replay source; retained head/tail windows are lossy views.
-	#pendingFileWrites?: string[];
+	#pendingFileWrites?: BoundedChunkAccumulator;
 	#pendingFileWriteBytes = 0;
-	// Raw chunks retained for a terminal publisher. This queue is capped by
-	// `#artifactMaxBytes` and is never used by pathname-backed sinks.
-	#pendingArtifactContent?: string[];
+	// Raw chunks retained for a terminal publisher. Fragment count is bounded via
+	// `BoundedChunkAccumulator` alongside `#artifactMaxBytes`, and never used by pathname-backed sinks.
+	#pendingArtifactContent?: BoundedChunkAccumulator;
 	#artifactPublishAttempted = false;
 	#finalized = false;
 
@@ -1468,17 +1644,16 @@ export class OutputSink {
 	}
 
 	#tailText(): string {
-		return this.#buffer;
+		this.#tail.trimTo(this.#spillThreshold);
+		return this.#tail.join(true);
 	}
 
-	#setTail(text: string, bytes = Buffer.byteLength(text, "utf-8")): void {
-		this.#buffer = text;
-		this.#bufferBytes = bytes;
+	#setTail(text: string, bytes = text.length > 0 ? Buffer.byteLength(text, "utf-8") : 0): void {
+		this.#tail.setSingle(text, bytes);
 	}
 
 	#appendTail(text: string, bytes: number): void {
-		this.#buffer += text;
-		this.#bufferBytes += bytes;
+		this.#tail.push(text, bytes);
 	}
 
 	#appendHead(text: string, bytes: number): void {
@@ -1487,10 +1662,7 @@ export class OutputSink {
 	}
 
 	#trimTailTo(maxBytes: number): void {
-		if (this.#bufferBytes <= maxBytes) return;
-		const { text, bytes } = truncateTailBytes(this.#buffer, maxBytes);
-		this.#buffer = text;
-		this.#bufferBytes = bytes;
+		this.#tail.trimTo(maxBytes);
 	}
 
 	/**
@@ -1578,12 +1750,14 @@ export class OutputSink {
 
 		this.#queueChunk(sanitizedChunk);
 
-		const rawBytes = Buffer.byteLength(rawChunk, "utf-8");
+		const rawBytes = rawChunk.length > 0 ? Buffer.byteLength(rawChunk, "utf-8") : 0;
 		this.#totalBytes += rawBytes;
 
+		let rawNewlines = 0;
 		if (rawChunk.length > 0) {
 			this.#sawData = true;
-			this.#totalLines += countNewlines(rawChunk);
+			rawNewlines = countNewlines(rawChunk);
+			this.#totalLines += rawNewlines;
 		}
 
 		// Mirror the original, unsanitized/uncapped bytes. Until the artifact sink is
@@ -1627,17 +1801,22 @@ export class OutputSink {
 					cursor = end;
 				}
 			}
+		} else if (sanitizedChunk === rawChunk) {
+			this.#retainVisible(sanitizedChunk, rawBytes, rawNewlines);
 		} else {
 			this.#retainVisible(sanitizedChunk);
 		}
 		if (this.#columnDroppedBytes > 0) this.#createFileSink();
 	}
 
-	#retainVisible(visibleChunk: string): void {
-		const visibleBytes = Buffer.byteLength(visibleChunk, "utf-8");
+	#retainVisible(
+		visibleChunk: string,
+		visibleBytes = visibleChunk.length > 0 ? Buffer.byteLength(visibleChunk, "utf-8") : 0,
+		visibleNewlines = visibleChunk.length > 0 ? countNewlines(visibleChunk) : 0,
+	): void {
 		if (visibleChunk.length > 0) {
 			this.#processedBytes += visibleBytes;
-			this.#processedLines += countNewlines(visibleChunk);
+			this.#processedLines += visibleNewlines;
 		}
 		if (visibleBytes === 0) return;
 
@@ -1770,12 +1949,14 @@ export class OutputSink {
 	/** Remove a suffix of previously retained output after a secret-aware cut-back. */
 	#retractColumnSuffix(suffix: string): void {
 		if (suffix.length === 0) return;
+		this.#trimTailTo(this.#spillThreshold);
 		const bytes = Buffer.byteLength(suffix, "utf-8");
 		const startByte = Math.max(0, this.#processedBytes - bytes);
-		const tailStartByte = Math.max(0, this.#processedBytes - this.#bufferBytes);
-		const keptTailBytes = Math.max(0, Math.min(this.#bufferBytes, startByte - tailStartByte));
-		if (keptTailBytes < this.#bufferBytes) {
-			const nextTail = truncateHeadBytes(this.#buffer, keptTailBytes);
+		const tailBytes = this.#tail.totalBytes;
+		const tailStartByte = Math.max(0, this.#processedBytes - tailBytes);
+		const keptTailBytes = Math.max(0, Math.min(tailBytes, startByte - tailStartByte));
+		if (keptTailBytes < tailBytes) {
+			const nextTail = truncateHeadBytes(this.#tailText(), keptTailBytes);
 			this.#setTail(nextTail.text, nextTail.bytes);
 		}
 		if (startByte < this.#headBytes) {
@@ -1788,38 +1969,32 @@ export class OutputSink {
 		this.#columnDroppedBytes += bytes;
 	}
 
-	#retainedSummary(text: string): { text: string; bytes: number; lines: number } {
-		return { text, bytes: Buffer.byteLength(text, "utf-8"), lines: text.length > 0 ? countNewlines(text) : 0 };
-	}
-
 	#willOverflow(dataBytes: number): boolean {
 		// Triggers file mirroring as soon as the next chunk would push us over
 		// the tail budget (head retention does not change spill-to-artifact).
-		return this.#bufferBytes + dataBytes > this.#spillThreshold;
+		return this.#tail.totalBytes + dataBytes > this.#spillThreshold;
 	}
 
 	#pushTail(chunk: string, dataBytes: number): void {
 		if (dataBytes === 0) return;
 
 		const threshold = this.#spillThreshold;
-		const willOverflow = this.#bufferBytes + dataBytes > threshold;
+		const willOverflow = this.#tail.totalBytes + dataBytes > threshold;
 
 		if (!willOverflow) {
 			this.#appendTail(chunk, dataBytes);
 			return;
 		}
 
-		// Overflow: keep only a tail window in memory.
+		// Overflow: keep only an amortized tail window in memory; exact
+		// `threshold` trim happens once we exceed 2× `threshold` or materialize.
 		this.#truncated = true;
 
-		// Avoid creating a giant intermediate string when chunk alone dominates.
 		if (dataBytes >= threshold) {
-			const { text, bytes } = truncateTailBytes(chunk, threshold);
-			this.#setTail(text, bytes);
+			this.#tail.replaceWithDominant(chunk, dataBytes, threshold);
 		} else {
-			// Intermediate size is bounded (<= threshold + dataBytes), safe to concat.
 			this.#appendTail(chunk, dataBytes);
-			this.#trimTailTo(threshold);
+			this.#tail.amortizeTo(threshold);
 		}
 	}
 
@@ -1902,9 +2077,8 @@ export class OutputSink {
 	}
 
 	#queuePendingFileWrite(chunk: string, bytes = Buffer.byteLength(chunk, "utf-8")): void {
-		if (!this.#pendingFileWrites) this.#pendingFileWrites = [chunk];
-		else this.#pendingFileWrites.push(chunk);
-
+		this.#pendingFileWrites ??= new BoundedChunkAccumulator();
+		this.#pendingFileWrites.push(chunk);
 		this.#pendingFileWriteBytes += bytes;
 	}
 
@@ -1931,14 +2105,8 @@ export class OutputSink {
 		const capped = this.#capArtifactChunk(chunk, bytes);
 		if (!capped) return;
 		this.#artifactBytes += capped.bytes;
-		if (!this.#pendingArtifactContent) this.#pendingArtifactContent = [capped.chunk];
-		else this.#pendingArtifactContent.push(capped.chunk);
-		const pending = this.#pendingArtifactContent;
-		if (!pending) return;
-		if (pending.length > MAX_PENDING) {
-			pending[0] = pending.join("");
-			pending.length = 1;
-		}
+		this.#pendingArtifactContent ??= new BoundedChunkAccumulator();
+		this.#pendingArtifactContent.push(capped.chunk);
 	}
 
 	#createFileSink(): boolean {
@@ -1958,7 +2126,11 @@ export class OutputSink {
 
 		try {
 			const pending = this.#pendingFileWrites;
-			if (pending && pending.length > 0) sink.write(pending.join(""));
+			this.#pendingFileWrites = undefined;
+			if (pending) {
+				const initial = pending.consume();
+				if (initial.length > 0) sink.write(initial);
+			}
 		} catch (error) {
 			this.#failArtifact("write", error, sink);
 			return false;
@@ -1987,7 +2159,9 @@ export class OutputSink {
 			return this.#publishedArtifactId;
 		}
 		this.#artifactPublishAttempted = true;
-		const content = this.#pendingArtifactContent?.join("") ?? "";
+		const pending = this.#pendingArtifactContent;
+		this.#pendingArtifactContent = undefined;
+		const content = pending ? pending.consume() : "";
 		const omittedBytes = this.#artifactTruncatedBytes;
 		try {
 			const published = await this.#artifactPublisher!(content, {
@@ -2076,7 +2250,7 @@ export class OutputSink {
 		this.#totalLines = countNewlines(text);
 		this.#processedLines = this.#totalLines;
 		this.#sawData = text.length > 0;
-		this.#truncated = replacementBytes > this.#headBytes + this.#bufferBytes;
+		this.#truncated = replacementBytes > this.#headBytes + this.#tail.totalBytes;
 		this.#currentLineBytes = 0;
 		this.#columnEllipsisAdded = false;
 		this.#columnDroppedBytes = 0;
@@ -2086,6 +2260,7 @@ export class OutputSink {
 	async dump(notice?: string): Promise<OutputSummary> {
 		this.#flushCoalesced();
 		this.#flushPendingChunks();
+		this.#trimTailTo(this.#spillThreshold);
 		const noticeLine = notice ? `[${notice}]\n` : "";
 		const totalLines = this.#sawData ? this.#totalLines + 1 : 0;
 
@@ -2127,14 +2302,13 @@ export class OutputSink {
 		// Compose the visible output from already-processed retention windows.
 		const processedTotalLines = this.#sawData ? this.#processedLines + 1 : 0;
 		const headText = this.#headText();
-		const head = this.#retainedSummary(headText);
-
-		const headBytes = head.bytes;
-		const headLines = head.lines + (headBytes > 0 && !headText.endsWith("\n") ? 1 : 0);
+		const headBytes = this.#headBytes;
+		const headNewlines = headText.length > 0 ? countNewlines(headText) : 0;
+		const headLines = headNewlines + (headBytes > 0 && !headText.endsWith("\n") ? 1 : 0);
 		const tailBuf = this.#tailText();
-		const tail = this.#retainedSummary(tailBuf);
-		const tailBytes = tail.bytes;
-		const tailLines = tailBuf.length > 0 ? tail.lines + 1 : 0;
+		const tailBytes = this.#tail.totalBytes;
+		const tailNewlines = tailBuf.length > 0 ? countNewlines(tailBuf) : 0;
+		const tailLines = tailBuf.length > 0 ? tailNewlines + 1 : 0;
 		const effectiveTotalBytes = this.#processedBytes;
 
 		let body: string;
@@ -2160,7 +2334,7 @@ export class OutputSink {
 			// Head + tail combine into the full buffered output (no overlap or elision).
 			body = `${headText}${tailBuf}`;
 			outputBytes = headBytes + tailBytes;
-			outputLines = body.length > 0 ? countNewlines(body) + 1 : 0;
+			outputLines = headNewlines + tailNewlines + 1;
 		} else {
 			body = tailBuf;
 			outputBytes = tailBytes;
