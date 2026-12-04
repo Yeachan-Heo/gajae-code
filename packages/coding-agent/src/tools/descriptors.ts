@@ -411,6 +411,7 @@ const loaders: Record<string, Loader> = {
 				registerSessionCleanup: (cleanup: () => Promise<void> | void) => {
 					return session.registerSessionCleanup?.(cleanup);
 				},
+				getFilesystemRoot: () => session.filesystemRoot,
 				assertEvalExecutionAllowed: () => session.assertEvalExecutionAllowed?.(),
 				trackEvalExecution: <T>(execution: Promise<T>, abortController: AbortController) =>
 					session.trackEvalExecution?.(execution, abortController) ?? execution,

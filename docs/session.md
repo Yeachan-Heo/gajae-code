@@ -405,7 +405,7 @@ Extension-provided message that does participate in LLM context. `content` can b
 
 ## Versioning and Migration
 
-Current session version: `5`.
+Current session version: `5` for ordinary transcripts and `6` for confined (`filesystemScope: "cwd"`) transcripts.
 
 ### v1 -> v2
 
@@ -436,11 +436,19 @@ Applied when header `version < 5`:
 
 - Sets header `version = 5`.
 - Separates MCP (`mcp_tool_selection`) and discovered built-in (`discovered_builtin_tool_selection`) selection authority. The legacy v4 combined built-in field remains readable.
-- Patch records replay for v4 and v5 transcripts. Headers with a version greater than 5 are rejected before replay.
+- Patch records replay for v4 and v5 transcripts. A v5-only reader rejects headers with a version greater than 5 before replay.
+
+### Confined transcripts (v6)
+
+Applied when a confined header (`filesystemScope: "cwd"`) has `version < 6`:
+
+- Sets header `version = 6`. The entry format is the v5 format; the version only marks the confinement boundary.
+- A v5-only reader rejects versions greater than 5, so an older binary refuses a confined transcript instead of resuming it without confinement.
+- A v6 header without `filesystemScope: "cwd"` is rejected. Ordinary transcripts stay v5.
 
 ### Migration Trigger and Persistence
 
-- v1-v4 transcripts remain readable without mutation during read-only inspection and strict resume selection. Patch records replay for v4 and v5 transcripts; headers with a version greater than 5 are rejected before replay.
+- v1-v4 transcripts remain readable without mutation during read-only inspection and strict resume selection. Patch records replay for v4, v5, and v6 transcripts; headers with a version greater than 6 are rejected before replay.
 - Mutable loads migrate v1-v4 entries in memory but do not rewrite on read. Migration and the complete v5 rewrite are deferred until the first authorized persistence.
 - v5 sessions load without a migration rewrite. Once v5 data exists, do not roll back to a v4 writer: v4 writers cannot preserve v5 selection authority.
 
@@ -577,6 +585,22 @@ Defined in `session-manager.ts`:
 - `listAll()` -> sessions across all project scopes under `~/.gjc/agent/sessions`
 
 Metadata extraction reads only a prefix (`readTextPrefix(..., 4096)`) where possible.
+
+## Confined Sessions (`--confine`)
+
+`gjc --confine` writes `filesystemScope: "cwd"` and `version: 6` into the session header, so a binary that predates confinement refuses the transcript. Ordinary `--continue`, `--resume`, and the resume picker skip that transcript, and `--confine` resume skips ordinary ones. `--continue` reads each candidate's scope from its header prefix before opening it, so an opposite-scope transcript that is too large to open never blocks an older matching one. A missing path resumed with `--confine` is rejected instead of creating an ordinary transcript. A direct-path resume reads the header scope read-only before opening, so an opposite-scope path is rejected before hydration can rewrite it. Every open path, including session-memory bounded and sidecar reopens, restores the scope from the header, and startup refuses any opened session whose scope differs from the launch flag before tools are built. Task children open their transcripts with `SessionManager.open(..., "create")`: a missing child transcript is created confined, and an existing unconfined one is rejected.
+
+In a confined session:
+
+- `read`, `write`, `edit`, and `search`/`find` reject a path whose real target is outside the session root.
+- File reads, writes, and patch deletes/directory creation go through `WorkspaceConfinement` (`src/tools/workspace-confine.ts`), one instance per session root, which calls descriptor-pinned native helpers (`confinedOpenRead`, `confinedWriteFileAtomic`, `confinedUnlink`, `confinedMkdirAll`). The root's directory identity (device and inode) is pinned on first use; each helper opens the root, rejects a descriptor whose identity no longer matches, and walks every component with `openat(..., O_NOFOLLOW)`, so a parent swapped for a symlink after the path check fails the operation instead of redirecting it. Writes stage a sibling temp through the pinned parent and publish with `renameat`.
+- The shell runs like a fresh container that shares only the session directory (`src/tools/confine-sandbox.ts`). The command starts under `/usr/bin/env -i` and a closed-by-default macOS `sandbox-exec` profile. It sees a private home and temp directory that live for the gjc process and are removed on exit; no host git configuration (`GIT_CONFIG_NOSYSTEM=1`, empty `HOME`); and none of the gjc process environment except locale and terminal names, `PATH` reduced to directories the sandbox can read, and gjc's per-command variables. It may read the OS, `/Applications`, `/Library` (not its keychains), and Homebrew (not `var` or `etc`, except TLS roots). It may use IP networking and DNS. It cannot read host user files or the shared `/tmp`, inspect or signal processes outside the sandbox, read another process's environment, or reach the keychain, launchd, LaunchServices, the pasteboard, Apple Events, or host Unix sockets such as `ssh-agent`. Toolchains installed under the host home directory are not on its `PATH`. The `!` shortcut in the TUI and SDK operator controls use the same sandbox. The shell snapshot is not created or loaded for a confined command, because it sources the user's rc file in a separate, unsandboxed shell. Other platforms fail closed. `bash` with `pty: true` is refused, because the PTY launcher starts the configured login shell, and its startup files, before the sandbox.
+- LSP document opens, refreshes, symbol lookups, location previews, and text edits read and write through the same pinned walk. A location the server reports outside the root is listed without its text.
+- `eval`, `python`, and the TUI `$` shortcut are refused, because their kernels run outside the shell sandbox.
+- On macOS, `search` and `find` run the native walker in a short-lived worker process (`src/tools/confine-walk.ts`) that applies a Seatbelt profile to itself with `sandbox_init` after loading its code. The kernel then refuses every open outside the root, so a file or directory swapped for an outside symlink after the tool's path check yields nothing. Above the root the worker reads only directory metadata and ignore files (`.gitignore`, `.ignore`, `.rgignore`, `.git`, `.git/info/exclude`); the user's global git excludes are not applied. Other platforms have no confined shell that could race the walk, and walk in process after the path check.
+- Browser and debugger targets are path-checked before use; they are not descriptor-pinned.
+
+The boundary does not close the network and is not a virtual machine.
 
 ## Read-only `/btw` and the provider cache prefix
 

@@ -31,6 +31,7 @@ import { Settings } from "@gajae-code/coding-agent/config/settings";
 import type { ToolSession } from "@gajae-code/coding-agent/tools";
 import { WriteTool } from "@gajae-code/coding-agent/tools/write";
 import { CursorExecHandlers } from "../src/cursor";
+import { getActiveWorkspaceConfinement } from "../src/tools/path-utils";
 
 function makeTool(name: string): AgentTool {
 	return {
@@ -453,6 +454,53 @@ describe("CursorExecHandlers modern Pi writes", () => {
 			args: create(PiReadExecArgsSchema, { path: "src/a.ts", offset: 5, limit: 3 }),
 		});
 		expect(calls).toEqual([{ path: "src/a.ts:raw:5+3" }]);
+	});
+	it("runs piRead inside the confined session root", async () => {
+		const calls: string[] = [];
+		const readTool = {
+			...makeTool("read"),
+			execute: async () => {
+				calls.push(getActiveWorkspaceConfinement()?.root ?? "none");
+				return { content: [{ type: "text" as const, text: "lines" }], details: {} };
+			},
+		} as unknown as AgentTool;
+		const handlers = new CursorExecHandlers({
+			cwd: "/session",
+			tools: new Map([["read", readTool]]),
+			filesystemRoot: () => "/session",
+		} as never);
+		await handlers.piRead({
+			toolCallId: "read-confined",
+			args: create(PiReadExecArgsSchema, { path: "src/a.ts" }),
+		});
+		expect(calls).toEqual(["/session"]);
+	});
+
+	it("checks a Cursor delete against the live confined root, not the bridge cwd", async () => {
+		const cwd = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "gjc-cursor-delete-")));
+		const narrowed = path.join(cwd, "pkg");
+		await fs.mkdir(narrowed);
+		const outside = path.join(cwd, "keep.txt");
+		const inside = path.join(narrowed, "drop.txt");
+		await fs.writeFile(outside, "keep");
+		await fs.writeFile(inside, "drop");
+		try {
+			const handlers = new CursorExecHandlers({
+				cwd,
+				tools: new Map<string, AgentTool>(),
+				filesystemRoot: () => narrowed,
+			} as never);
+
+			const refused = await handlers.delete(create(DeleteArgsSchema, { path: outside, toolCallId: "del-out" }));
+			const removed = await handlers.delete(create(DeleteArgsSchema, { path: inside, toolCallId: "del-in" }));
+
+			expect(refused.isError).toBe(true);
+			expect(await fs.readFile(outside, "utf8")).toBe("keep");
+			expect(removed.isError ?? false).toBe(false);
+			expect(await Bun.file(inside).exists()).toBe(false);
+		} finally {
+			await fs.rm(cwd, { recursive: true, force: true });
+		}
 	});
 
 	it("propagates non-throwing edit failures", async () => {
