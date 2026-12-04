@@ -368,11 +368,16 @@ function settlePending(session: JsSession, msg: Extract<WorkerOutbound, { type: 
 	const pending = session.pending.get(msg.runId);
 	if (!pending || pending.settled) return;
 	pending.settled = true;
-	if (msg.ok) {
-		pending.resolve({ value: undefined });
+	if (!msg.ok) {
+		// The in-worker QuickJS deadline settles the run before the grace-delayed host
+		// timeout fires; cancel host tool calls the cell was still awaiting.
+		const error = errorFromPayload(msg.error);
+		for (const ctrl of pending.toolCalls.values()) ctrl.abort(error);
+		pending.toolCalls.clear();
+		pending.reject(error);
 		return;
 	}
-	pending.reject(errorFromPayload(msg.error));
+	pending.resolve({ value: undefined });
 }
 
 async function killSessionFor(session: JsSession, error: Error): Promise<void> {

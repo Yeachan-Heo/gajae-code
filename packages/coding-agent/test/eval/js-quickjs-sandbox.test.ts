@@ -410,6 +410,31 @@ describe("eval js quickjs sandbox", () => {
 	});
 
 	describe("limits", () => {
+		it("aborts a host tool call still pending when the QuickJS deadline fires", async () => {
+			fresh();
+			const aborted = Promise.withResolvers<number>();
+			tools.set("read", {
+				name: "read",
+				label: "read",
+				description: "read tool",
+				parameters: z.object({}),
+				concurrency: "parallel",
+				execute(_id: string, _args: unknown, signal?: AbortSignal): Promise<AgentToolResult> {
+					return new Promise((_resolve, reject) => {
+						signal?.addEventListener("abort", () => {
+							aborted.resolve(Date.now());
+							reject(signal.reason);
+						});
+					});
+				},
+			} as unknown as AgentTool);
+			const started = Date.now();
+			const result = await run("await tool.read({ path: 'slow' });", 300);
+			expect(result.cancelled).toBe(true);
+			// Aborted by the QuickJS timeout result, not by the grace-delayed host backstop.
+			expect((await aborted.promise) - started).toBeLessThan(1_500);
+		});
+
 		it("stops a synchronous infinite loop at the wall-time limit and keeps the context", async () => {
 			fresh();
 			await run("const survivor = 'kept';");
