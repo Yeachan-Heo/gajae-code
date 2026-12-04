@@ -90,6 +90,8 @@ class SessionList implements Component {
 	readonly #searchInput = new Input();
 	readonly #heldMarkers = new Map<string, string>();
 	#inputFrozen = false;
+	/** Cache of prebuilt search text for each session (never rebuilds per keystroke). */
+	#sessionSearchTextCache = new Map<SessionInfo, string>();
 	onSelect?: (session: SessionInfo) => void;
 	onCancel?: () => void;
 	onExit: () => void = () => {};
@@ -101,6 +103,10 @@ class SessionList implements Component {
 		private readonly showCwd = false,
 	) {
 		this.#filteredSessions = prioritizeStarredSessions(allSessions);
+		// Pre-build search text cache for all sessions (one-time cost)
+		for (const session of allSessions) {
+			this.#buildSessionSearchText(session);
+		}
 		this.#searchInput.onSubmit = () => {
 			const selected = this.#filteredSessions[this.#selectedIndex];
 			if (selected) this.onSelect?.(selected);
@@ -124,21 +130,31 @@ class SessionList implements Component {
 				: Math.max(0, Math.min(this.#selectedIndex, this.#filteredSessions.length - 1));
 	}
 
+	/** Pre-build and cache the search text for a session (called once per session). */
+	#buildSessionSearchText(session: SessionInfo): string {
+		const cached = this.#sessionSearchTextCache.get(session);
+		if (cached !== undefined) return cached;
+
+		const searchText = [
+			session.id,
+			session.title ?? "",
+			session.cwd ?? "",
+			session.firstMessage ?? "",
+			session.recap?.text ?? "",
+			session.allMessagesText,
+			session.path,
+		]
+			.filter(Boolean)
+			.join(" ");
+
+		this.#sessionSearchTextCache.set(session, searchText);
+		return searchText;
+	}
+
 	#filterSessions(query: string): void {
+		// The full fuzzy matcher runs on every candidate; only the search text is cached.
 		this.#filteredSessions = prioritizeStarredSessions(
-			fuzzyFilter(this.allSessions, query, session =>
-				[
-					session.id,
-					session.title ?? "",
-					session.cwd ?? "",
-					session.firstMessage ?? "",
-					session.recap?.text ?? "",
-					session.allMessagesText,
-					session.path,
-				]
-					.filter(Boolean)
-					.join(" "),
-			),
+			fuzzyFilter(this.allSessions, query, session => this.#buildSessionSearchText(session)),
 		);
 		this.#clampSelectedIndex();
 	}
@@ -146,7 +162,9 @@ class SessionList implements Component {
 	removeSession(sessionPath: string): void {
 		const index = this.allSessions.findIndex(session => session.path === sessionPath);
 		if (index === -1) return;
+		const removed = this.allSessions[index];
 		this.allSessions.splice(index, 1);
+		this.#sessionSearchTextCache.delete(removed);
 		this.#filterSessions(this.#searchInput.getValue());
 	}
 
