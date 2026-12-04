@@ -127,8 +127,17 @@ export function resolvePrintTerminalDisposition(
 		} else if (turnStartIndex !== undefined && turnStartIndex < messages.length) {
 			// Fallback: use the provided index if it's still valid
 			startIndex = turnStartIndex;
+		} else {
+			// User message was compacted away and index is stale. Look for a compactionSummary
+			// message as a turn boundary marker. If found, search after it for assistant messages.
+			const compactionIndex = messages.findIndex(msg => msg.role === "compactionSummary");
+			if (compactionIndex !== -1) {
+				startIndex = compactionIndex + 1;
+			} else {
+				// No compaction marker found; fall back to searching the entire array from the end
+				startIndex = 0;
+			}
 		}
-		// If neither condition holds, startIndex defaults to turnStartIndex or 0
 	}
 
 	const turnMessages = messages.slice(startIndex);

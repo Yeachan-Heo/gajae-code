@@ -1,5 +1,7 @@
 /** Regression tests for issue #7841: print mode with compaction shrinking messages */
 import { afterEach, describe, expect, it, vi } from "bun:test";
+import type { AgentMessage } from "@gajae-code/agent-core";
+import { createCompactionSummaryMessage } from "@gajae-code/agent-core/compaction/messages";
 import type { AssistantMessage, Message, UserMessage } from "@gajae-code/ai";
 import { resolvePrintTerminalDisposition, runPrintMode } from "../src/modes/print-mode";
 import type { AgentSession } from "../src/session/agent-session";
@@ -42,6 +44,10 @@ function makeCustomMessage(text: string): CustomMessage {
 		display: true,
 		timestamp: Date.now(),
 	};
+}
+
+function makeCompactionSummaryMessage(summary: string): ReturnType<typeof createCompactionSummaryMessage> {
+	return createCompactionSummaryMessage(summary, 1000, new Date().toISOString());
 }
 
 function installImmediateStderrMock(output: string[]): void {
@@ -495,5 +501,55 @@ describe("Print mode with message compaction", () => {
 		expect(stdoutOutput.join("")).toContain("skill response from custom message");
 		// Should exit with success code (0 or undefined), not error (1)
 		expect(process.exitCode ?? 0).toBe(0);
+	});
+
+	it("survives split-turn compaction that removes the user message but retains the final assistant", () => {
+		// Regression for issue #7841 / snowykr finding: a split-turn compaction can fold the
+		// active prompt into a compactionSummary, leaving the final assistant from that turn.
+		// If the user message is not found by reference, the resolver must still find the
+		// final assistant and report success, not empty_response.
+		const messages: AgentMessage[] = [makeUserMessage("initial user message")];
+
+		const indexBeforeCompaction = messages.length; // 1
+
+		// Simulate split-turn compaction that:
+		// 1. Removes the user message
+		// 2. Adds a compaction summary in its place
+		// 3. Adds an assistant response
+		messages.splice(0, 1); // Remove the user message
+		messages.push(makeCompactionSummaryMessage("Compaction summary of earlier context"));
+		messages.push(
+			makeAssistantMessage({
+				content: [{ type: "text", text: "assistant response after compaction" }],
+			}),
+		);
+
+		// The old index (1) is now out of bounds for a size-2 array
+		// And the user message is not available by reference (it was compacted away)
+		// But the resolver should still find the assistant response
+		const disposition = resolvePrintTerminalDisposition(messages, true, indexBeforeCompaction, undefined);
+
+		// Should report success because the final assistant text exists
+		expect(disposition).toEqual({ status: "success", assistantText: true });
+	});
+
+	it("detects empty response when split-turn compaction removes prompt and assistant", () => {
+		// Even with compaction summary present, if no assistant response exists,
+		// the resolver should still report empty_response
+		const messages: AgentMessage[] = [makeUserMessage("initial user message")];
+
+		const indexBeforeCompaction = messages.length;
+
+		// Simulate compaction that removes the user message but adds no assistant
+		messages.splice(0, 1);
+		messages.push(makeCompactionSummaryMessage("Compaction summary"));
+
+		const disposition = resolvePrintTerminalDisposition(messages, true, indexBeforeCompaction, undefined);
+
+		// Should report failure (no assistant response exists)
+		expect(disposition).toEqual({
+			status: "failure",
+			error: { code: "empty_response", message: "Turn completed without assistant text." },
+		});
 	});
 });
