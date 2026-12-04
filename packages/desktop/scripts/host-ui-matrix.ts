@@ -1,7 +1,8 @@
 // QA matrix driver: keeps the test-only host bridge alive while Ego drives the real
 // UI, and asserts each feature against the real engine. Evidence is written to
 // artifacts/desktop-qa/ (untracked). Set GJC_DESKTOP_QA_LIVE=1 to run a live turn
-// against the shared install; the default run is isolated.
+// against the shared install, with GJC_DESKTOP_QA_MODEL naming the model when the
+// conversation has none; the default run is isolated.
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -81,7 +82,7 @@ const bootstrap = await fsp.readFile(${JSON.stringify(bootstrapPath)}, "utf8");
 const task = await taskSpace(${JSON.stringify(`gjc desktop feature matrix QA ${new Date().toISOString()}`)});
 const page = task.page("p1");
 const LIVE = ${JSON.stringify(process.env.GJC_DESKTOP_QA_LIVE === "1")};
-const LIVE_MODEL = ${JSON.stringify(process.env.GJC_DESKTOP_QA_MODEL ?? "google-antigravity/gemini-3-flash")};
+const LIVE_MODEL = ${JSON.stringify(process.env.GJC_DESKTOP_QA_MODEL ?? "")};
 const report = { stage: "start", features: {} };
 const flush = async () => fsp.writeFile(${JSON.stringify(reportPath)}, JSON.stringify(report)).catch(() => {});
 const setStage = (value) => { report.stage = value; };
