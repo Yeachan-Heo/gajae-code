@@ -3377,14 +3377,21 @@ class CodexWebSocketConnection {
 	}
 
 	close(reason = "done"): void {
-		this.#localCloseReason = reason;
-		if (
-			this.#socket &&
-			(this.#socket.readyState === WebSocket.OPEN || this.#socket.readyState === WebSocket.CONNECTING)
-		) {
-			this.#socket.close(1000, reason);
-		}
+		const socket = this.#socket;
 		this.#socket = null;
+		this.#localCloseReason = reason;
+		if (!socket || (socket.readyState !== WebSocket.OPEN && socket.readyState !== WebSocket.CONNECTING)) {
+			return;
+		}
+		try {
+			socket.close(1000, reason);
+		} catch (error) {
+			CODEX_DEBUG &&
+				logger.debug("[codex] codex websocket close failed", {
+					error: error instanceof Error ? error.message : String(error),
+					reason,
+				});
+		}
 	}
 
 	async connect(signal?: AbortSignal): Promise<void> {
@@ -3402,6 +3409,7 @@ class CodexWebSocketConnection {
 		);
 		socket.binaryType = "nodebuffer";
 		this.#socket = socket;
+		const capturedSocket = socket;
 		let settled = false;
 		let timeout: NodeJS.Timeout | undefined;
 		const clearPending = () => {
@@ -3409,7 +3417,7 @@ class CodexWebSocketConnection {
 			if (signal) signal.removeEventListener("abort", onAbort);
 		};
 		const onAbort = () => {
-			socket.close(1000, "aborted");
+			this.close("aborted");
 			if (!settled) {
 				settled = true;
 				clearPending();
@@ -3425,7 +3433,7 @@ class CodexWebSocketConnection {
 		}
 		if (!settled) {
 			timeout = setTimeout(() => {
-				socket.close(1000, "connect-timeout");
+				this.close("connect-timeout");
 				if (!settled) {
 					settled = true;
 					clearPending();
@@ -3458,7 +3466,9 @@ class CodexWebSocketConnection {
 			this.#push(error);
 		};
 		socket.onclose = event => {
-			this.#socket = null;
+			if (this.#socket === capturedSocket) {
+				this.#socket = null;
+			}
 			if (!settled) {
 				settled = true;
 				clearPending();
@@ -3469,6 +3479,7 @@ class CodexWebSocketConnection {
 			this.#push(null);
 		};
 		socket.onmessage = event => {
+			if (this.#socket !== capturedSocket) return;
 			try {
 				if (!this.#activeRequest) return;
 				const text = typeof event.data === "string" ? event.data : Buffer.from(event.data).toString("utf-8");
