@@ -4,6 +4,7 @@ import type { CustomApiRegistry } from "./api-registry";
 import type { ProviderDiagnostic } from "./provider-diagnostic";
 import type { BedrockOptions } from "./providers/amazon-bedrock";
 import type { AnthropicOptions } from "./providers/anthropic";
+import type { AntigravityAcpConfig, AntigravityAcpOptions } from "./providers/antigravity-acp";
 import type { AzureOpenAIResponsesOptions } from "./providers/azure-openai-responses";
 import type { CursorOptions } from "./providers/cursor";
 import type {
@@ -63,6 +64,7 @@ export type KnownApi =
 	| "ollama-chat"
 	| "cursor-agent"
 	| "devin-acp"
+	| "antigravity-acp"
 	| "kiro-codewhisperer-stream";
 export type Api = KnownApi | (string & {});
 export interface ApiOptionsMap {
@@ -77,6 +79,7 @@ export interface ApiOptionsMap {
 	"ollama-chat": OllamaChatOptions;
 	"cursor-agent": CursorOptions;
 	"devin-acp": DevinAcpOptions;
+	"antigravity-acp": AntigravityAcpOptions;
 	"kiro-codewhisperer-stream": KiroCodeWhispererOptions;
 }
 // Compile-time exhaustiveness check - this will fail if ApiOptionsMap doesn't have all KnownApi keys
@@ -155,6 +158,7 @@ export const KNOWN_PROVIDERS = [
 	"gitlab-duo",
 	"cursor",
 	"devin",
+	"agy",
 	"jetbrains-junie",
 	"deepseek",
 	"deepinfra",
@@ -632,6 +636,12 @@ export interface StreamOptions {
 	 * current working directory and applies the default permission policy.
 	 */
 	devinAcp?: DevinAcpConfig;
+	/**
+	 * Antigravity CLI ACP provider configuration (antigravity-acp only). When absent,
+	 * the provider spawns `agy acp` from PATH (or `GJC_AGY_CLI_PATH`) in `"bridge"`
+	 * mode (or `"agent"` when `GJC_AGY_MODE=agent`).
+	 */
+	antigravityAcp?: AntigravityAcpConfig;
 	/** Per-attempt identity for execution attribution. Threaded into onPayload/onResponse calls. */
 	attemptScope?: AttemptScopeRef;
 }

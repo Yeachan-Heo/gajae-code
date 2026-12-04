@@ -1,4 +1,5 @@
 import { readFileSync } from "node:fs";
+import { $credentialEnv } from "@gajae-code/utils";
 import { registerProviderSafetyStopModel } from "./adapter-internals/provider-safety-stop";
 import { getAnthropicCacheWriteOneHourRate, getAnthropicModelCost, getOpenAIModelCost } from "./model-pricing";
 import { isRetiredModelKey } from "./model-retirements";
@@ -166,5 +167,9 @@ export const AGENT_LEVEL_PROVIDER_APIS: ReadonlySet<Api> = new Set<Api>(["devin-
  * report a guaranteed refusal, so callers should skip rather than surface it.
  */
 export function modelSupportsMaintenanceCalls(model: Model<Api>): boolean {
-	return !AGENT_LEVEL_PROVIDER_APIS.has(model.api);
+	if (AGENT_LEVEL_PROVIDER_APIS.has(model.api)) return false;
+	if (model.api === "antigravity-acp" && $credentialEnv("GJC_AGY_MODE")?.trim().toLowerCase() === "agent") {
+		return false;
+	}
+	return true;
 }
