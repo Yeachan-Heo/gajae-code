@@ -309,4 +309,54 @@ describe("AgentSession startup continuation lifecycle", () => {
 			),
 		).toHaveLength(1);
 	});
+
+	it("properly handles abort during preflight or active-run phases", async () => {
+		// Regression test for PR #7048 Finding #2:
+		// When continuation is aborted, the cancellation must be detected regardless of
+		// the phase: either during preflight (before run acceptance) or during active run.
+		// - Preflight abort: PromptPreflightCancelledError is thrown, no agent_end emitted
+		// - Active-run abort: cancelled agent_end is emitted after stream processes abort
+		const pending = new AssistantMessageEventStream();
+		await createManagedSession(() => pending);
+		const events: AgentSessionEvent[] = [];
+		session!.subscribe(event => events.push(event));
+
+		// Start continuation which will reach session admission and begin volatile context building
+		const continuation = session!.continuePersistedHistory();
+
+		// Wait until the agent loop is blocked in next() on the provider stream,
+		// ensuring we're aborting an active run, not preflight.
+		const deadline = Date.now() + 1_000;
+		while (!(pending.hasActiveConsumer && session!.isStreaming)) {
+			if (Date.now() >= deadline) {
+				// If timeout occurs, it may mean abort happened during preflight.
+				// In that case, continuation will reject with PromptPreflightCancelledError.
+				// Abort anyway and let the continuation complete or error.
+				break;
+			}
+			await Bun.sleep(1);
+		}
+
+		// Abort the continuation (may be in preflight or active-run phase)
+		await session!.abort();
+		let rejectionError: Error | undefined;
+		try {
+			await continuation;
+		} catch (error) {
+			rejectionError = error as Error;
+		}
+		await session!.waitForIdle();
+
+		// Either the continuation rejected with a preflight error, or emitted a cancelled agent_end
+		const agentEnds = events.filter(event => event.type === "agent_end");
+		if (rejectionError) {
+			// Preflight was cancelled before run acceptance
+			expect(rejectionError.message).toContain("PromptPreflightCancelled");
+			expect(agentEnds).toHaveLength(0);
+		} else {
+			// Active run was aborted and emitted cancelled agent_end
+			expect(agentEnds).toHaveLength(1);
+			expect(agentEnds[0]).toMatchObject({ stopReason: "cancelled" });
+		}
+	});
 });
