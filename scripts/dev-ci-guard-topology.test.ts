@@ -1,4 +1,8 @@
-import { describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, test } from "bun:test";
+import * as fs from "node:fs/promises";
+import * as os from "node:os";
+import * as path from "node:path";
+import { $ } from "bun";
 import { parse } from "yaml";
 import { planTargetedTasks } from "./ci-dev-affected";
 
@@ -528,4 +532,129 @@ describe("dev-ci Telegram daemon generation guard topology", () => {
 		expect(meta["continue-on-error"]).toBeUndefined();
 	});
 
+});
+
+
+async function resolverScript(): Promise<string> {
+	const run = namedStep(requiredJob(await workflow(), "resolve-effective-base"), "Resolve effective base").run;
+	if (!run) throw new Error("Missing resolve-effective-base run script");
+	return run;
+}
+
+const tempDirs: string[] = [];
+
+afterEach(async () => {
+	await Promise.all(tempDirs.splice(0).map(dir => fs.rm(dir, { recursive: true, force: true })));
+});
+
+/**
+ * Builds a served repository with dev at D and a lower stack branch whose tip T
+ * advanced past the commit A the upper layer was cut from. `upperWithDev` merges D
+ * into the upper layer but not T; `upperWithBoth` also merges T.
+ */
+async function stackedRepository(): Promise<{ root: string; shas: Record<string, string> }> {
+	const root = await fs.mkdtemp(path.join(os.tmpdir(), "dev-ci-stacked-"));
+	tempDirs.push(root);
+	const work = path.join(root, "work");
+	await fs.mkdir(work);
+	const git = (...args: string[]) =>
+		$`git -c user.name=ci -c user.email=ci@example.invalid -c commit.gpgsign=false ${args}`.cwd(work).quiet();
+	const commit = async (file: string): Promise<string> => {
+		await Bun.write(path.join(work, file), file);
+		await git("add", file);
+		await git("commit", "-q", "-m", file);
+		return (await git("rev-parse", "HEAD")).text().trim();
+	};
+	await git("init", "-q", "-b", "dev");
+	await commit("base");
+	await git("checkout", "-q", "-b", "lower");
+	const lowerStart = await commit("lower-a");
+	await git("checkout", "-q", "-b", "upper");
+	await commit("upper");
+	await git("checkout", "-q", "lower");
+	const lowerTip = await commit("lower-t");
+	await git("checkout", "-q", "dev");
+	const devTip = await commit("dev-d");
+	await git("checkout", "-q", "upper");
+	await git("merge", "-q", "--no-edit", "dev");
+	const upperWithDev = (await git("rev-parse", "HEAD")).text().trim();
+	await git("merge", "-q", "--no-edit", "lower");
+	const upperWithBoth = (await git("rev-parse", "HEAD")).text().trim();
+	await git("checkout", "-q", "-b", "stale", lowerStart);
+	const upperWithoutDev = await commit("stale");
+
+	const served = path.join(root, "repo.git");
+	await $`git clone -q --bare ${work} ${served}`.quiet();
+	await $`git -C ${served} config uploadpack.allowAnySHA1InWant true`.quiet();
+	await $`git -C ${served} config uploadpack.allowFilter true`.quiet();
+	return { root, shas: { lowerTip, devTip, upperWithDev, upperWithBoth, upperWithoutDev } };
+}
+
+async function resolve(
+	root: string,
+	env: { PR_BASE_REF: string; PR_BASE_SHA: string; PR_HEAD_SHA: string },
+): Promise<{ exitCode: number; output: string; log: string }> {
+	const cwd = await fs.mkdtemp(path.join(root, "runner-"));
+	const outputFile = path.join(cwd, "..", `${path.basename(cwd)}.out`);
+	await Bun.write(outputFile, "");
+	const result = await $`bash -c ${await resolverScript()}`
+		.cwd(cwd)
+		.env({
+			...process.env,
+			...env,
+			EVENT_NAME: "pull_request",
+			GITHUB_OUTPUT: outputFile,
+			GITHUB_SERVER_URL: `file://${root}`,
+			GITHUB_REPOSITORY: "repo",
+		})
+		.quiet()
+		.nothrow();
+	return { exitCode: result.exitCode, output: await Bun.file(outputFile).text(), log: `${result.stdout}${result.stderr}` };
+}
+
+describe("dev-ci resolve-effective-base", () => {
+	test("uses dev as the comparison base when the stacked head contains dev and its target tip", async () => {
+		const { root, shas } = await stackedRepository();
+		const result = await resolve(root, {
+			PR_BASE_REF: "lower",
+			PR_BASE_SHA: shas.lowerTip,
+			PR_HEAD_SHA: shas.upperWithBoth,
+		});
+		expect(result.exitCode).toBe(0);
+		expect(result.output).toBe(`effective_base_sha=${shas.devTip}\n`);
+	});
+
+	test("rejects a stacked head that contains dev but not its advanced target", async () => {
+		const { root, shas } = await stackedRepository();
+		const result = await resolve(root, {
+			PR_BASE_REF: "lower",
+			PR_BASE_SHA: shas.lowerTip,
+			PR_HEAD_SHA: shas.upperWithDev,
+		});
+		expect(result.exitCode).toBe(1);
+		expect(result.output).toBe("");
+		expect(result.log).toContain(`does not contain target lower at ${shas.lowerTip}`);
+	});
+
+	test("rejects a stacked head that does not contain current dev", async () => {
+		const { root, shas } = await stackedRepository();
+		const result = await resolve(root, {
+			PR_BASE_REF: "lower",
+			PR_BASE_SHA: shas.lowerTip,
+			PR_HEAD_SHA: shas.upperWithoutDev,
+		});
+		expect(result.exitCode).toBe(1);
+		expect(result.log).toContain(`does not contain current dev ${shas.devTip}`);
+	});
+
+	test("keeps the event base for PRs that target dev", async () => {
+		const { root, shas } = await stackedRepository();
+		const result = await resolve(root, {
+			PR_BASE_REF: "dev",
+			PR_BASE_SHA: shas.devTip,
+			PR_HEAD_SHA: shas.upperWithDev,
+		});
+		expect(result.exitCode).toBe(0);
+		expect(result.output).toBe(`effective_base_sha=${shas.devTip}\n`);
+	});
 });

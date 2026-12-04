@@ -155,7 +155,7 @@ jobs:
           # layer's cumulative diff against the current dev tip, which its head must contain.
           git init -q .
           git remote add origin "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git"
-          git -c protocol.version=2 fetch -q --no-tags --filter=blob:none origin "refs/heads/dev:refs/remotes/origin/dev" "${PR_HEAD_SHA}"
+          git -c protocol.version=2 fetch -q --no-tags --filter=blob:none origin "refs/heads/dev:refs/remotes/origin/dev" "${PR_HEAD_SHA}" "${PR_BASE_SHA}"
           dev_sha="$(git rev-parse --verify refs/remotes/origin/dev^{commit})"
           if git merge-base --is-ancestor "$dev_sha" "$PR_HEAD_SHA"; then
             :
@@ -168,15 +168,17 @@ jobs:
             fi
             exit 1
           fi
-          # Validate that the target branch's commits are included in the head.
+          # dev is only the comparison base; the PR merges into its target branch, so
+          # the head must also contain the target tip or target-only commits would
+          # reach the merge unvalidated.
           if git merge-base --is-ancestor "$PR_BASE_SHA" "$PR_HEAD_SHA"; then
             :
           else
             status=$?
             if [ "$status" -eq 1 ]; then
-              echo "::error::Stacked PR head ${PR_HEAD_SHA} does not contain target base ${PR_BASE_SHA}; ensure the target-plus-head merge is valid."
+              echo "::error::Stacked PR head ${PR_HEAD_SHA} does not contain target ${PR_BASE_REF} at ${PR_BASE_SHA}; rebase this layer onto its target."
             else
-              echo "::error::Could not compare stacked PR head ${PR_HEAD_SHA} with base ${PR_BASE_SHA} (merge-base exit ${status})."
+              echo "::error::Could not compare stacked PR head ${PR_HEAD_SHA} with target ${PR_BASE_SHA} (merge-base exit ${status})."
             fi
             exit 1
           fi
