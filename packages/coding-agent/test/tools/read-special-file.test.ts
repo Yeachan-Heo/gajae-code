@@ -3,6 +3,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { Settings } from "../../src/config/settings";
+import { readLocationContext, resolveSymbolColumn } from "../../src/lsp/utils";
 import type { ToolSession } from "../../src/tools";
 import { ReadTool } from "../../src/tools/read";
 
@@ -50,5 +51,42 @@ describe("read tool special files", () => {
 		}
 		expect(outcome).toBeInstanceOf(Error);
 		expect((outcome as Error).message).toContain("it is a FIFO, not a regular file or directory.");
+	});
+});
+
+/** Settle `work` within 1.5 s, or release the FIFO's blocked reader and report a hang. */
+async function settleOrHang(fifo: string, work: Promise<unknown>): Promise<unknown> {
+	const settled = work.then(
+		() => "READ" as const,
+		(error: unknown) => error,
+	);
+	const outcome = await Promise.race([settled, Bun.sleep(1_500).then(() => "HUNG" as const)]);
+	if (outcome === "HUNG") {
+		try {
+			fs.closeSync(fs.openSync(fifo, fs.constants.O_WRONLY | fs.constants.O_NONBLOCK));
+		} catch {}
+		await settled;
+	}
+	return outcome;
+}
+
+describe.skipIf(process.platform === "win32")("special files on other read routes", () => {
+	test("the :conflicts selector refuses a FIFO instead of blocking", async () => {
+		const fifo = path.join(tempDir, "pipe.ts");
+		expect(Bun.spawnSync(["mkfifo", fifo]).exitCode).toBe(0);
+		const tool = new ReadTool(createSession(tempDir));
+		const outcome = await settleOrHang(fifo, tool.execute("read-fifo-conflicts", { path: `${fifo}:conflicts` }));
+		expect(outcome).toBeInstanceOf(Error);
+		expect((outcome as Error).message).toContain("it is a FIFO, not a regular file or directory.");
+	});
+
+	test("LSP symbol-column and location-context reads refuse a FIFO instead of blocking", async () => {
+		const fifo = path.join(tempDir, "pipe.ts");
+		expect(Bun.spawnSync(["mkfifo", fifo]).exitCode).toBe(0);
+		for (const work of [() => resolveSymbolColumn(fifo, 1, "foo"), () => readLocationContext(fifo, 1)]) {
+			const outcome = await settleOrHang(fifo, work());
+			expect(outcome).toBeInstanceOf(Error);
+			expect((outcome as Error).message).toContain("it is a FIFO, not a regular file or directory.");
+		}
 	});
 });

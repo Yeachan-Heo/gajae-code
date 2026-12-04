@@ -2841,15 +2841,15 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 			return dirResult;
 		}
 
-		if (parsed.kind === "conflicts") {
-			return this.#readFileConflicts(absolutePath, suffixResolution, signal, params.truncation);
-		}
-
-		// Refuse special files (FIFOs, devices, sockets) that can block indefinitely
-		const fileStat = await Bun.file(absolutePath).stat();
-		const kind = specialFileKind(fileStat);
+		// Refuse special files (FIFOs, devices, sockets) before any path-backed reader: their reads
+		// can block indefinitely or never end.
+		const kind = specialFileKind(await Bun.file(absolutePath).stat());
 		if (kind) {
 			throw new ToolError(`Cannot open '${localReadPath}': it is a ${kind}, not a regular file or directory.`);
+		}
+
+		if (parsed.kind === "conflicts") {
+			return this.#readFileConflicts(absolutePath, suffixResolution, signal, params.truncation);
 		}
 
 		const imageMetadata = await readImageMetadata(absolutePath);
