@@ -278,6 +278,10 @@ interface DefaultAssignmentRollbackSnapshot {
 export class SelectorController {
 	#smartRouting: RoutingSettingsService;
 	#modelSelector?: ModelSelectorComponent;
+	/** Bumped per shown selector and on close; a stale `done` from a replaced selector is a no-op. */
+	#selectorGeneration = 0;
+	/** A DEFAULT pick is waiting for the running turn; a second pick would commit against a stale owner. */
+	#defaultModelChangePending = false;
 	#settingsSelector?: SettingsSelectorComponent;
 	#statusLinePreview?: Partial<StatusLineSettings>;
 	#statusLinePreviewActive = false;
@@ -475,7 +479,12 @@ export class SelectorController {
 		this.#settingsSelector = undefined;
 		this.#statusLinePreview = undefined;
 		this.#statusLinePreviewActive = false;
+		// A component may call done after a newer selector replaced it (e.g. a deferred
+		// Escape on a closed /model menu); only the current selector may close itself.
+		const generation = ++this.#selectorGeneration;
 		const done = () => {
+			if (generation !== this.#selectorGeneration) return;
+			this.#selectorGeneration++;
 			this.#modelSelector = undefined;
 			this.#settingsSelector = undefined;
 			this.#statusLinePreview = undefined;
@@ -1889,6 +1898,16 @@ export class SelectorController {
 								this.ctx.session.credentialSessionId,
 							);
 							if (!apiKey) throw new Error(`No API key for ${model.provider}/${model.id}`);
+							// The earlier queued pick captured the same owner snapshot and will replace it,
+							// so this pick would only conflict and roll back the live session.
+							if (this.#defaultModelChangePending) {
+								done();
+								this.ctx.showStatus(
+									"A default model change is already queued until the agent is idle; pick again after it applies.",
+								);
+								this.ctx.ui.requestRender();
+								return;
+							}
 							// setModel waits for the running turn before it takes the selection
 							// admission. Close the selector first, as the profile branch does, so a
 							// pick during a turn does not leave an inert menu mounted until it ends.
@@ -1900,6 +1919,7 @@ export class SelectorController {
 							let defaultMutationStarted = false;
 							let defaultUsageSequence: number | undefined;
 
+							this.#defaultModelChangePending = true;
 							try {
 								await this.ctx.session.setModel(model, role, {
 									observedOwnership,
@@ -1924,6 +1944,8 @@ export class SelectorController {
 									defaultMutationStarted,
 									defaultMutationStarted,
 								);
+							} finally {
+								this.#defaultModelChangePending = false;
 							}
 							refreshRoleAssignments();
 							// setModel awaited: a newer recorded choice keeps the MRU head.

@@ -359,6 +359,55 @@ describe("SelectorController model batch assignments", () => {
 		expect(ctx.restoreComposer).toHaveBeenCalledTimes(1);
 	});
 
+	test("a second DEFAULT pick while one is queued is refused instead of conflicting", async () => {
+		const { ctx, session, setModelCalls } = createControllerContext();
+		const turnEnded = Promise.withResolvers<void>();
+		const originalSetModel = session.setModel.bind(session);
+		session.isAwaitingIdle = true;
+		session.setModel = async (nextModel, role, options) => {
+			await turnEnded.promise;
+			await originalSetModel(nextModel, role, options);
+		};
+		const controller = new SelectorController(ctx as never);
+		controller.showModelSelector();
+		await settleSelectorInput();
+		selectMenuAction(ctx.editorContainer.addChild.mock.calls[0]?.[0] as ModelSelectorComponent, 0);
+		await settleSelectorInput();
+		controller.showModelSelector();
+		await settleSelectorInput();
+		selectMenuAction(ctx.editorContainer.addChild.mock.calls[1]?.[0] as ModelSelectorComponent, 0);
+		await settleSelectorInput();
+
+		expect(ctx.restoreComposer).toHaveBeenCalledTimes(2);
+		session.isAwaitingIdle = false;
+		turnEnded.resolve();
+		for (let attempt = 0; attempt < 10; attempt++) await settleSelectorInput();
+
+		expect(ctx.showStatus).toHaveBeenCalledWith(
+			"A default model change is already queued until the agent is idle; pick again after it applies.",
+		);
+		expect(setModelCalls).toHaveLength(1);
+		expect(ctx.showError).not.toHaveBeenCalled();
+		expect(session.dispose).not.toHaveBeenCalled();
+		expect(session.model).toBe(selectedModel);
+	});
+
+	test("a replaced selector's late done does not close the newer selector", async () => {
+		const { ctx } = createControllerContext();
+		const controller = new SelectorController(ctx as never);
+		let staleDone: (() => void) | undefined;
+		controller.showSelector(done => {
+			staleDone = done;
+			return { component: {} as never, focus: {} as never };
+		});
+		controller.showModelSelector();
+		await settleSelectorInput();
+
+		staleDone?.();
+
+		expect(ctx.restoreComposer).not.toHaveBeenCalled();
+	});
+
 	test("failed default assignment restores profile-installed manual ownership", async () => {
 		const { ctx, session } = createControllerContext();
 		session.setModel = async (nextModel, role, options) => {
