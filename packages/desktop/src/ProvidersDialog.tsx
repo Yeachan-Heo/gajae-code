@@ -59,6 +59,13 @@ function failureText(failure: unknown, name: string, fallback: string): string {
 		: failureMessage(failure, fallback);
 }
 
+/** A read writes nothing: the SDK's unconfirmed-change code there means the settings couldn't be read. */
+function readFailureText(failure: unknown, name: string): string {
+	return errorCode(failure) === "provider_setup_failed"
+		? t("providers.catalogConfigError")
+		: failureText(failure, name, t("providers.requestFailed"));
+}
+
 /** The failure's fixed code, when the Host sent one. */
 function errorCode(failure: unknown): DesktopAuthErrorCode | undefined {
 	return failure instanceof DesktopRequestError ? failure.errorCode : undefined;
@@ -297,7 +304,7 @@ function useProviderAuthorization(connected: boolean, models: readonly DesktopMo
 							? {
 									provider: endpointFor,
 									status: "error",
-									error: failureText(failure, nameOf(endpointFor), t("providers.requestFailed")),
+									error: readFailureText(failure, nameOf(endpointFor)),
 									unavailable: unavailable(failure),
 								}
 							: previous,
@@ -499,7 +506,7 @@ function useProviderAuthorization(connected: boolean, models: readonly DesktopMo
 					setPresets({
 						status: "error",
 						presets: [],
-						error: failureText(failure, "", t("providers.requestFailed")),
+						error: readFailureText(failure, ""),
 						unavailable: unavailable(failure),
 					});
 			},
