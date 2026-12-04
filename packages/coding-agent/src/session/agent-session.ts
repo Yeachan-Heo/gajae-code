@@ -15606,73 +15606,92 @@ export class AgentSession {
 	): Promise<void> {
 		const previousSelectedMCPToolNames = this.getSelectedMCPToolNames();
 		const retiring = options.retiringTools;
-		const existingNames = Array.from(this.#toolRegistry.keys());
-		for (const name of existingNames) {
-			const tool = this.#toolRegistry.get(name);
-			if (this.#discoverableMCPTools.has(name) || (tool && isMCPBridgeTool(tool))) {
-				this.#toolRegistry.delete(name);
+		// Save registry and selection state before modifications to enable rollback on publication failure
+		const savedRegistryEntries = new Map<string, AgentTool>();
+		const savedDiscoverableMCPTools = new Set(this.#discoverableMCPTools);
+		const savedMandatoryMCPToolNames = new Set(this.#mandatoryMCPToolNames);
+		const savedSelectedMCPToolNames = new Set(this.getSelectedMCPToolNames());
+
+		try {
+			const existingNames = Array.from(this.#toolRegistry.keys());
+			for (const name of existingNames) {
+				const tool = this.#toolRegistry.get(name);
+				if (this.#discoverableMCPTools.has(name) || (tool && isMCPBridgeTool(tool))) {
+					if (tool) savedRegistryEntries.set(name, tool);
+					this.#toolRegistry.delete(name);
+				}
 			}
-		}
 
-		const getCustomToolContext = (): CustomToolContext => ({
-			sessionManager: createReadonlySessionManager(this.sessionManager),
-			modelRegistry: this.#modelRegistry,
-			settings: createCustomToolSettings(this.settings),
-			credentialSessionId: this.credentialSessionId,
-			model: this.model,
-			isIdle: () => !this.isStreaming,
-			hasQueuedMessages: () => this.queuedMessageCount > 0,
-			abort: () => {
-				this.agent.abort();
-			},
-		});
+			const getCustomToolContext = (): CustomToolContext => ({
+				sessionManager: createReadonlySessionManager(this.sessionManager),
+				modelRegistry: this.#modelRegistry,
+				settings: createCustomToolSettings(this.settings),
+				credentialSessionId: this.credentialSessionId,
+				model: this.model,
+				isIdle: () => !this.isStreaming,
+				hasQueuedMessages: () => this.queuedMessageCount > 0,
+				abort: () => {
+					this.agent.abort();
+				},
+			});
 
-		for (const customTool of omitPluginMcpNameShadows(mcpTools)) {
-			if (this.#isMcpToolNameHeldByOtherTool(customTool, retiring)) continue;
-			const wrapped = CustomToolAdapter.wrap(customTool, getCustomToolContext) as AgentTool;
-			const finalTool = (
-				this.#extensionRunner ? new ExtensionToolWrapper(wrapped, this.#extensionRunner) : wrapped
-			) as AgentTool;
-			this.#toolRegistry.set(finalTool.name, finalTool);
-		}
+			for (const customTool of omitPluginMcpNameShadows(mcpTools)) {
+				if (this.#isMcpToolNameHeldByOtherTool(customTool, retiring)) continue;
+				const wrapped = CustomToolAdapter.wrap(customTool, getCustomToolContext) as AgentTool;
+				const finalTool = (
+					this.#extensionRunner ? new ExtensionToolWrapper(wrapped, this.#extensionRunner) : wrapped
+				) as AgentTool;
+				this.#toolRegistry.set(finalTool.name, finalTool);
+			}
 
-		this.#setDiscoverableMCPTools(this.#collectDiscoverableMCPToolsFromRegistry());
-		const requestedMandatory = options.mandatoryMCPToolNames ?? [...this.#mandatoryMCPToolNames];
-		const retainedMandatory = retainPluginMcpMandatoryNames(mcpTools, requestedMandatory).map(name =>
-			name.toLowerCase(),
-		);
-		this.#mandatoryMCPToolNames = new Set(
-			options.mandatoryMCPToolNames !== undefined
-				? retainedMandatory.filter(name => this.#isRegisteredMcpTool(name))
-				: retainedMandatory.filter(name => !this.#isNameHeldByNonMcpTool(name)),
-		);
-		this.#pruneSelectedMCPToolNames();
-		const hasPersistedMCPToolSelection = this.buildDisplaySessionContext().hasPersistedMCPToolSelection;
-		const hasLiveMCPToolSelectionAuthority =
-			this.#mcpDiscoveryEnabled &&
-			(this.#constructorMCPToolSelection !== undefined || this.#committedHasExplicitActiveToolSelectionForContext);
-		const authoritativeMCPToolNames = this.#getMCPToolSelectionAuthorityNames();
-		if (options.selectedMCPToolNames) {
-			this.#selectedMCPToolNames = new Set(this.#filterSelectableMCPToolNames(options.selectedMCPToolNames));
-		} else if (hasPersistedMCPToolSelection || hasLiveMCPToolSelectionAuthority) {
-			this.#selectedMCPToolNames = new Set(this.#filterSelectableMCPToolNames(authoritativeMCPToolNames ?? []));
-		} else {
-			this.#selectedMCPToolNames = new Set(
-				this.#resolveConstructorMCPToolSelection() ?? this.#getConfiguredDefaultSelectedMCPToolNames(),
+			this.#setDiscoverableMCPTools(this.#collectDiscoverableMCPToolsFromRegistry());
+			const requestedMandatory = options.mandatoryMCPToolNames ?? [...this.#mandatoryMCPToolNames];
+			const retainedMandatory = retainPluginMcpMandatoryNames(mcpTools, requestedMandatory).map(name =>
+				name.toLowerCase(),
 			);
+			this.#mandatoryMCPToolNames = new Set(
+				options.mandatoryMCPToolNames !== undefined
+					? retainedMandatory.filter(name => this.#isRegisteredMcpTool(name))
+					: retainedMandatory.filter(name => !this.#isNameHeldByNonMcpTool(name)),
+			);
+			this.#pruneSelectedMCPToolNames();
+			const hasPersistedMCPToolSelection = this.buildDisplaySessionContext().hasPersistedMCPToolSelection;
+			const hasLiveMCPToolSelectionAuthority =
+				this.#mcpDiscoveryEnabled &&
+				(this.#constructorMCPToolSelection !== undefined || this.#committedHasExplicitActiveToolSelectionForContext);
+			const authoritativeMCPToolNames = this.#getMCPToolSelectionAuthorityNames();
+			if (options.selectedMCPToolNames) {
+				this.#selectedMCPToolNames = new Set(this.#filterSelectableMCPToolNames(options.selectedMCPToolNames));
+			} else if (hasPersistedMCPToolSelection || hasLiveMCPToolSelectionAuthority) {
+				this.#selectedMCPToolNames = new Set(this.#filterSelectableMCPToolNames(authoritativeMCPToolNames ?? []));
+			} else {
+				this.#selectedMCPToolNames = new Set(
+					this.#resolveConstructorMCPToolSelection() ?? this.#getConfiguredDefaultSelectedMCPToolNames(),
+				);
+			}
+			const nextActive = [
+				...this.#getActiveNonMCPToolNames(),
+				...(options.activeMCPToolNames ?? this.getSelectedMCPToolNames()),
+			];
+			await this.#applyActiveToolsByName(nextActive, {
+				previousSelectedMCPToolNames,
+				persistMCPSelection:
+					options.persistMCPSelection ??
+					(this.#committedHasExplicitActiveToolSelectionForContext
+						? this.#committedExplicitMCPToolSelectionPersistsForContext
+						: hasPersistedMCPToolSelection),
+			});
+		} catch (error) {
+			// Restore registry and selection state on publication failure to maintain consistency
+			for (const [name, tool] of savedRegistryEntries) {
+				this.#toolRegistry.set(name, tool);
+			}
+			this.#discoverableMCPTools = savedDiscoverableMCPTools;
+			this.#mandatoryMCPToolNames = savedMandatoryMCPToolNames;
+			this.#selectedMCPToolNames = savedSelectedMCPToolNames;
+			this.#invalidateDiscoveryCaches();
+			throw error;
 		}
-		const nextActive = [
-			...this.#getActiveNonMCPToolNames(),
-			...(options.activeMCPToolNames ?? this.getSelectedMCPToolNames()),
-		];
-		await this.#applyActiveToolsByName(nextActive, {
-			previousSelectedMCPToolNames,
-			persistMCPSelection:
-				options.persistMCPSelection ??
-				(this.#committedHasExplicitActiveToolSelectionForContext
-					? this.#committedExplicitMCPToolSelectionPersistsForContext
-					: hasPersistedMCPToolSelection),
-		});
 	}
 
 	async #hasActiveGjcSubskillTools(parent: string, sessionId: string | undefined): Promise<boolean> {
@@ -17574,7 +17593,15 @@ export class AgentSession {
 		const cause = describeSharedAppendFailure(outcome);
 		if (outcome.kind === "unknown") {
 			const reconciled = await this.#reconcileRetainedExecutionPublication(outcome.id, outcome.error, origin);
-			if (reconciled.kind === "committed") return;
+			if (reconciled.kind === "committed") {
+				// A deferred result with unknown outcome that reconciles as committed must close the session
+				// to prevent blocking future writes while the current prompt finishes successfully.
+				return this.#failClosedSharedControl(
+					`Shared ${label} append`,
+					outcome,
+					new Error("Deferred result published with unknown outcome, later proven committed"),
+				);
+			}
 			const reason = cause.reason ?? cause.outcome;
 			if (reconciled.kind === "unresolved") {
 				this.#reportBackgroundUncertainty(label, "unreadable-transcript");
