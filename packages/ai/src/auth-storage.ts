@@ -17,7 +17,6 @@ import { getEnvApiKey } from "./stream";
 import type { Provider } from "./types";
 import {
 	type CredentialRankingStrategy,
-	resolveAntigravityQuotaPool,
 	UsageAuthenticationError,
 	type UsageCredential,
 	type UsageFetchContext,
@@ -963,10 +962,6 @@ function supportsOAuthUsage(params: UsageFetchParams): boolean {
 	return params.credential.type === "oauth";
 }
 
-function supportsGoogleGeminiCliUsage(params: UsageFetchParams): boolean {
-	return params.credential.type === "oauth" && Boolean(params.credential.accessToken);
-}
-
 function supportsGithubCopilotUsage(params: UsageFetchParams): boolean {
 	if (params.provider !== "github-copilot") return false;
 	if (params.credential.type === "oauth") {
@@ -1002,23 +997,7 @@ const DEFAULT_USAGE_PROVIDER_DESCRIPTORS: readonly UsageProviderDescriptor[] = [
 			return module.kimiUsageProvider;
 		}),
 	},
-	{
-		id: "google-antigravity",
-		supports: supportsProvider("google-antigravity"),
-		load: memoizeUsageProvider(() => {
-			const module = require("./usage/google-antigravity") as { antigravityUsageProvider: UsageProvider };
-			return module.antigravityUsageProvider;
-		}),
-	},
-	{
-		id: "google-gemini-cli",
-		supports: (params: UsageFetchParams) =>
-			params.provider === "google-gemini-cli" && supportsGoogleGeminiCliUsage(params),
-		load: memoizeUsageProvider(() => {
-			const module = require("./usage/gemini") as { googleGeminiCliUsageProvider: UsageProvider };
-			return module.googleGeminiCliUsageProvider;
-		}),
-	},
+
 	{
 		id: "anthropic",
 		supports: (params: UsageFetchParams) => params.provider === "anthropic" && supportsOAuthUsage(params),
@@ -1127,42 +1106,6 @@ const DEFAULT_RANKING_STRATEGIES = new Map<Provider, CredentialRankingStrategy>(
 			windowDefaults: { primaryMs: 5 * 60 * 60 * 1000, secondaryMs: 30 * 24 * 60 * 60 * 1000 },
 		} satisfies CredentialRankingStrategy,
 	],
-	[
-		"google-antigravity",
-		{
-			findWindowLimits(report) {
-				const isUntouchedFiveHour = (limit: UsageLimit): boolean => {
-					const windowId = (limit.window?.id ?? limit.scope.windowId)?.toLowerCase();
-					const used = limit.amount.usedFraction;
-					return windowId === "5h" && typeof used === "number" && Number.isFinite(used) && used === 0;
-				};
-				const fiveHour = report.limits.find(
-					limit => (limit.window?.id ?? limit.scope.windowId)?.toLowerCase() === "5h",
-				);
-				const weekly = report.limits.find(limit => {
-					const windowId = (limit.window?.id ?? limit.scope.windowId)?.toLowerCase();
-					return windowId === "7d" || windowId === "weekly";
-				});
-				const fallback = report.limits[0];
-				const primary = fiveHour ?? weekly ?? fallback;
-				const secondary = weekly ?? fiveHour ?? fallback;
-				// An untouched 5h window in Antigravity reports a sliding `now + 5h`
-				// horizon rather than an active countdown; strip `resetsAt` from that
-				// unstarted horizon so `earliest-reset` drains accounts with actively
-				// ticking windows before starting a fresh account's 5h timer.
-				const normalizeHorizon = (limit: UsageLimit | undefined): UsageLimit | undefined => {
-					if (!limit || !isUntouchedFiveHour(limit) || !limit.window?.resetsAt) return limit;
-					const { resetsAt: _slidingResetAt, ...restWindow } = limit.window;
-					return { ...limit, window: restWindow };
-				};
-				return {
-					primary: normalizeHorizon(primary),
-					secondary: normalizeHorizon(secondary),
-				};
-			},
-			windowDefaults: { primaryMs: 5 * 60 * 60 * 1000, secondaryMs: 7 * 24 * 60 * 60 * 1000 },
-		} satisfies CredentialRankingStrategy,
-	],
 ]);
 
 const USAGE_CACHE_PREFIX = "usage_cache:";
@@ -1176,7 +1119,7 @@ const USAGE_CACHE_PREFIX = "usage_cache:";
  * per-model labels and pool nothing.
  */
 // openai-codex 2: reports carry the ChatGPT workspace id as `orgId`, so cached reports without it are not reused.
-const USAGE_REPORT_SCHEMA_VERSIONS: Readonly<Record<string, number>> = { "google-antigravity": 2, "openai-codex": 2 };
+const USAGE_REPORT_SCHEMA_VERSIONS: Readonly<Record<string, number>> = { "openai-codex": 2 };
 
 function usageReportSchemaTag(provider: string): string {
 	const version = USAGE_REPORT_SCHEMA_VERSIONS[provider];
@@ -1247,12 +1190,6 @@ const OAUTH_REFRESH_SKEW_MS = 60_000;
  * pathological detach-without-reattach loops can't grow memory unboundedly.
  */
 const MAX_PENDING_DISABLED_EVENTS = 32;
-/**
- * Cap on the buffered OAuth warning backlog held while no handler is attached.
- * OAuth warnings (e.g., account suspension risk) are critical for SDK consumers,
- * so this is bounded to prevent unbounded memory growth in edge cases.
- */
-const MAX_PENDING_OAUTH_WARNING_EVENTS = 16;
 /**
  * Cap on how many times an OAuth resolution may reload the credential store and
  * re-resolve after a failed refresh. Each retry exists to recover from a peer
@@ -3415,10 +3352,6 @@ export class AuthStorage {
 		}
 		let blockedUntil: number | undefined;
 		const wanted = modelId?.trim().toLowerCase();
-		const isAntigravity = providerKey.startsWith("google-antigravity:");
-		const wantedPool = wanted && isAntigravity ? resolveAntigravityQuotaPool(wanted) : undefined;
-		const hasExactEntryForWanted =
-			wanted !== undefined && live.some(entry => entry.modelId?.toLowerCase() === wanted);
 		// A recorded scope may name a model or a model-family tier, so match a tier
 		// against the requested model id the same way limit scoping does.
 		const entryApplies = (entryModel: string): boolean => {
@@ -3426,9 +3359,6 @@ export class AuthStorage {
 			const scope = entryModel.toLowerCase();
 			if (scope === wanted) return true;
 			if (MODEL_FAMILY_TIERS.has(scope) && wanted.includes(scope)) return true;
-			if (wantedPool !== undefined && !hasExactEntryForWanted) {
-				return resolveAntigravityQuotaPool(scope) === wantedPool;
-			}
 			return false;
 		};
 		for (const entry of live) {
@@ -4192,25 +4122,6 @@ export class AuthStorage {
 		}
 	}
 
-	#emitOAuthWarning(event: OAuthWarningEvent): void {
-		if (this.#oauthWarningListeners.size === 0) {
-			// No subscribers — buffer for later replay. Cap the backlog so a process that runs
-			// without subscribers for a long time can't grow memory unboundedly; drop oldest
-			// under pressure.
-			if (this.#pendingOAuthWarningEvents.length >= MAX_PENDING_OAUTH_WARNING_EVENTS) {
-				this.#pendingOAuthWarningEvents.shift();
-			}
-			this.#pendingOAuthWarningEvents.push(event);
-			return;
-		}
-		// Snapshot before iteration so a listener that subscribes/unsubscribes during fan-out
-		// can't observe a partially-mutated set or receive an event it just registered for.
-		const listeners = [...this.#oauthWarningListeners];
-		for (const listener of listeners) {
-			this.#invokeOAuthWarningListener(listener, event);
-		}
-	}
-
 	#invokeOAuthWarningListener(
 		listener: (event: OAuthWarningEvent) => void | Promise<void>,
 		event: OAuthWarningEvent,
@@ -4717,47 +4628,7 @@ export class AuthStorage {
 				});
 				break;
 			}
-			case "google-gemini-cli": {
-				const warningMessage =
-					"⚠️  WARNING: Google may suspend accounts using Gemini subscription OAuth through third-party clients like this one. Consider using the Google provider (google) or Vertex AI (google-vertex) for direct API key authentication instead to avoid account suspension risk.";
-				// Emit warning via both event system (for SDK consumers without callbacks) and onProgress callback (for CLI/UI).
-				// IMPORTANT: Emit BEFORE calling login function to surface warning before OAuth URL is generated.
-				this.#emitOAuthWarning({ provider, message: warningMessage });
-				ctrl.onProgress?.(warningMessage);
-				// Require explicit confirmation before proceeding with OAuth.
-				if (ctrl.onConfirmWarning) {
-					// SDK path: use the dedicated confirmation callback
-					const confirmed = await ctrl.onConfirmWarning({ provider, message: warningMessage });
-					if (!confirmed) {
-						throw new Error("OAuth authorization was declined by user");
-					}
-				} else if (ctrl.onPrompt) {
-					// CLI/TUI path: use onPrompt to get explicit confirmation
-					const answer = await ctrl.onPrompt({
-						message: `${warningMessage}\n\nContinue with Gemini CLI OAuth authorization? (yes/no)`,
-						allowEmpty: false,
-						kind: "text",
-					});
-					const confirmed = /^(yes|y)$/i.test(answer);
-					if (!confirmed) {
-						throw new Error("OAuth authorization was declined by user");
-					}
-				}
-				const { loginGeminiCli } = await import("./utils/oauth/google-gemini-cli");
-				credentials = await loginGeminiCli({
-					...ctrl,
-					onManualCodeInput: ctrl.onManualCodeInput ?? manualCodeInput,
-				});
-				break;
-			}
-			case "google-antigravity": {
-				const { loginAntigravity } = await import("./utils/oauth/google-antigravity");
-				credentials = await loginAntigravity({
-					...ctrl,
-					onManualCodeInput: ctrl.onManualCodeInput ?? manualCodeInput,
-				});
-				break;
-			}
+
 			case "openai-codex": {
 				const { loginOpenAICodex } = await import("./utils/oauth/openai-codex");
 				credentials = await loginOpenAICodex({
@@ -5794,7 +5665,7 @@ export class AuthStorage {
 	 * tiers are treated as model scoping: `scope.tier` also carries plans
 	 * (Codex/Copilot) and quota tiers (Gemini), which apply to every model.
 	 */
-	#limitAppliesToModel(limit: UsageLimit, modelId?: string, allLimits?: readonly UsageLimit[]): boolean {
+	#limitAppliesToModel(limit: UsageLimit, modelId?: string, _allLimits?: readonly UsageLimit[]): boolean {
 		const wanted = modelId?.trim();
 		// Without a requested model, every limit applies: callers that do not know
 		// the model keep today's conservative "any exhausted limit blocks".
@@ -5803,17 +5674,6 @@ export class AuthStorage {
 		const scopedModel = limit.scope?.modelId?.trim();
 		if (scopedModel) {
 			if (wantedLower === scopedModel.toLowerCase()) return true;
-			if (limit.scope?.provider === "google-antigravity") {
-				const hasExactModelInReport = allLimits?.some(
-					entry => entry.scope?.modelId?.trim().toLowerCase() === wantedLower,
-				);
-				if (!hasExactModelInReport) {
-					const wantedPool = resolveAntigravityQuotaPool(wanted);
-					if (wantedPool !== undefined && wantedPool === resolveAntigravityQuotaPool(scopedModel)) {
-						return true;
-					}
-				}
-			}
 			return false;
 		}
 		const tier = limit.scope?.tier?.trim().toLowerCase();

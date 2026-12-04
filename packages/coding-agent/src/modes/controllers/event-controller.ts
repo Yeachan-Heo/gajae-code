@@ -466,7 +466,8 @@ export class EventController {
 			? computeIrcSplitWidths(this.ctx.ui.terminal?.columns ?? 0).rightWidth
 			: 0;
 		const beforeToken = rightWidth > 0 ? getIrcSidebarSemanticToken(this.ctx.ircLedger, rightWidth) : "";
-		const record = this.ctx.ircLedger.observe(parsed, arrival.panelVisible);
+		const anchorEntryId = this.ctx.sessionManager.getLeafId() ?? undefined;
+		const record = this.ctx.ircLedger.observe(parsed, arrival.panelVisible, anchorEntryId);
 		const evictedInlineRemoved = this.#cleanupIrcObservationIds(this.ctx.ircLedger.drainEvictedObservationIds());
 		if (!record) return;
 		const signature = `irc:${record.observationId}`;

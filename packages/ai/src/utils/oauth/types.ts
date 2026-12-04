@@ -34,8 +34,6 @@ export type OAuthProvider =
 	| "firepass"
 	| "fugu"
 	| "github-copilot"
-	| "google-gemini-cli"
-	| "google-antigravity"
 	| "gitlab-duo"
 	| "huggingface"
 	| "kimi-code"

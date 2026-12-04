@@ -31,6 +31,8 @@ function createInitialRenderHarness(): { ctx: InteractiveModeContext; helpers: U
 		sessionManager: {
 			buildSessionContext: () => buildSessionContext([]),
 			getEntries: () => [],
+			getLeafId: () => null,
+			getBranch: () => [],
 		},
 		statusLine: { invalidate: vi.fn() },
 		updateEditorBorderColor: vi.fn(),
@@ -119,6 +121,7 @@ describe("InteractiveMode.showStatus", () => {
 			pendingTools: new Map(),
 			ui: { requestRender: vi.fn() },
 			optimisticUserMessageSignature: "hello\u00001",
+			sessionManager: { getLeafId: () => null, getBranch: () => [] },
 		} as unknown as InteractiveModeContext;
 		const helpers = new UiHelpers(ctx);
 
