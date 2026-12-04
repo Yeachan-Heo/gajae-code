@@ -20,10 +20,11 @@ import {
 	stopInteractiveActivityIndicator,
 } from "../../modes/types";
 import type { AgentSession, AgentSessionEvent, QueuedMessageEditEntry } from "../../session/agent-session";
+import { isUnsentTurnRefusal } from "../../session/internal/prompt-ingress-refusal";
 import { SKILL_PROMPT_MESSAGE_TYPE, type SkillPromptDetails } from "../../session/messages";
 import { operatorErrorMessage } from "../../session/operator-error-message";
 import { getUserMessageViewportAnchorIds } from "../../session/session-manager";
-import { executeBuiltinSlashCommand } from "../../slash-commands/builtin-registry";
+import { executeBuiltinSlashCommand, isSessionResetSlashCommand } from "../../slash-commands/builtin-registry";
 import {
 	copyToClipboard,
 	pasteFromClipboard,
@@ -388,8 +389,24 @@ export class InputController {
 	 */
 	#followUpClaims = new Map<
 		string,
-		{ draft: string; pendingImages: InteractiveModeContext["pendingImages"]; sessionId: string; cancelled: boolean }
+		{
+			draft: string;
+			pendingImages: InteractiveModeContext["pendingImages"];
+			sessionId: string;
+			branchGeneration: number;
+			cancelled: boolean;
+		}
 	>();
+
+	/**
+	 * The session's follow-up claim, if it can still send. A claim made before the branch moved (a
+	 * context clear, tree navigation) is refused when its extension call returns, so it must not
+	 * hold up the same draft sent again on the new branch.
+	 */
+	#liveFollowUpClaim(sessionId: string) {
+		const claim = this.#followUpClaims.get(sessionId);
+		return claim && !claim.cancelled && this.#branchUnchanged(claim.branchGeneration) ? claim : undefined;
+	}
 
 	#resetEscapeGestures(): void {
 		this.ctx.lastEscapeTime = 0;
@@ -1100,8 +1117,8 @@ export class InputController {
 		if (text) this.ctx.promptSuggestion?.clear();
 		// Only this session's claim counts: New Session leaves another session's extension call
 		// running, and the successor must not be refused because of it.
-		const claim = this.#followUpClaims.get(this.ctx.sessionManager.getSessionId());
-		if (claim && !claim.cancelled && text === claim.draft && this.ctx.pendingImages === claim.pendingImages) {
+		const claim = this.#liveFollowUpClaim(this.ctx.sessionManager.getSessionId());
+		if (claim && text === claim.draft && this.ctx.pendingImages === claim.pendingImages) {
 			// The follow-up submission still owns this draft. The editor emptied its buffer before
 			// calling us, so put the text back for the user and let the claim holder send it once.
 			if (this.#canModifyComposer(composer) && this.ctx.editor.getText().trim().length === 0) {
@@ -1179,16 +1196,19 @@ export class InputController {
 			return;
 		}
 		const submittedSessionId = this.ctx.sessionManager.getSessionId();
-		const submittedLeafId = this.#currentLeafId();
+		const submittedBranch = this.#currentBranchGeneration();
 		const extensionResult = await this.#applyInputExtensionsInOrder(
 			text,
 			pendingImages,
 			() => this.ctx.sessionManager.getSessionId() === submittedSessionId,
+			// Matches the built-in dispatch below, which runs in shell mode too.
+			isSessionResetSlashCommand(text),
 		);
 		// New Session reuses this AgentSession and does not cancel a pending extension call. A
 		// submission made in the old session must not be delivered into its successor.
-		if (!extensionResult || this.ctx.sessionManager.getSessionId() !== submittedSessionId) return;
-		if (!this.#leafStillOnBranch(submittedLeafId)) {
+		if (this.ctx.sessionManager.getSessionId() !== submittedSessionId) return;
+		// No result means the pass was skipped because the branch moved while it was queued.
+		if (!extensionResult || !this.#branchUnchanged(submittedBranch)) {
 			this.#refuseAfterBranchChange(text, pendingImages, composer);
 			return;
 		}
@@ -1240,7 +1260,7 @@ export class InputController {
 		// The slash command above may have switched sessions on purpose and handed back text, so
 		// the skill dispatch is bound to the session as it is now.
 		const dispatchSessionId = this.ctx.sessionManager.getSessionId();
-		const dispatchLeafId = this.#currentLeafId();
+		const dispatchBranch = this.#currentBranchGeneration();
 
 		// Handle skill commands (/skill:name [args]). While streaming, Enter
 		// honors `busyPromptMode`: "steer" interrupts the active turn, "queue"
@@ -1250,7 +1270,7 @@ export class InputController {
 		if (
 			await this.#invokeSkillCommand(
 				text,
-				{ sessionId: dispatchSessionId, leafId: dispatchLeafId },
+				{ sessionId: dispatchSessionId, branchGeneration: dispatchBranch },
 				this.#busyStreamingBehavior(),
 				composer,
 				pendingImages,
@@ -1355,9 +1375,11 @@ export class InputController {
 				streamingBehavior === "followUp"
 					? { streamingBehavior, images, followUpQueuePolicy: "sequential" as const }
 					: { streamingBehavior, images, steerQueuePolicy: "sequential" as const };
-			await this.ctx.withLocalSubmission(text, () => this.ctx.session.prompt(text, promptOptions), {
-				imageCount: images?.length ?? 0,
-			});
+			await this.#sendOrHandBack(draftText, pendingImages, composer, () =>
+				this.ctx.withLocalSubmission(text, () => this.ctx.session.prompt(text, promptOptions), {
+					imageCount: images?.length ?? 0,
+				}),
+			);
 			this.ctx.updatePendingMessagesDisplay();
 			this.ctx.ui.requestRender();
 			return;
@@ -1848,7 +1870,7 @@ export class InputController {
 	 */
 	async #invokeSkillCommand(
 		text: string,
-		origin: { sessionId: string; leafId: string | null },
+		origin: { sessionId: string; branchGeneration: number },
 		streamingBehavior: "steer" | "followUp",
 		options?: ComposerSubmissionOptions,
 		pendingImages: InteractiveModeContext["pendingImages"] = this.ctx.pendingImages,
@@ -1873,6 +1895,7 @@ export class InputController {
 			ownsComposer && (options !== undefined || this.#composerStillHolds(draftText ?? text, pendingImages));
 		if (ownsComposer) this.ctx.editor.addToHistory(text);
 		if (clearsComposer) this.ctx.editor.setText("");
+		let dispatched = 0;
 		try {
 			for (let index = 0; index < invocations.length; index += 1) {
 				const invocation = invocations[index];
@@ -1892,7 +1915,7 @@ export class InputController {
 				// Activation and prompt building await. New Session can finish meanwhile, and this
 				// AgentSession accepts the dispatch afterwards, so images would reach the successor.
 				if (this.ctx.sessionManager.getSessionId() !== origin.sessionId) return true;
-				if (!this.#leafStillOnBranch(origin.leafId)) {
+				if (!this.#branchUnchanged(origin.branchGeneration)) {
 					// The composer was cleared before the awaits, so hand the text back for resubmission.
 					this.#refuseAfterBranchChange(draftText ?? text, pendingImages, options);
 					return true;
@@ -1929,6 +1952,7 @@ export class InputController {
 						details,
 						attribution: "user",
 					});
+					dispatched += 1;
 					continue;
 				}
 				await this.ctx.session.promptCustomMessage(
@@ -1943,6 +1967,7 @@ export class InputController {
 						? { streamingBehavior, followUpQueuePolicy: "sequential" }
 						: { streamingBehavior, steerQueuePolicy: "sequential" },
 				);
+				dispatched += 1;
 			}
 			if (clearsComposer && this.ctx.pendingImages === pendingImages) this.ctx.pendingImages = [];
 			if (this.ctx.session.isStreaming) {
@@ -1950,6 +1975,10 @@ export class InputController {
 				this.ctx.ui.requestRender();
 			}
 		} catch (err) {
+			// Refused at prompt ingress or by session ownership before any skill message was sent, so nothing was recorded. Once one
+			// went out the draft stays consumed: resending it would run that skill a second time.
+			if (dispatched === 0 && isUnsentTurnRefusal(err))
+				this.#handBackDraft(draftText ?? text, pendingImages, options);
 			this.ctx.showError(`Failed to load skill: ${operatorErrorMessage(err, String(err))}`);
 		}
 		return true;
@@ -1987,14 +2016,19 @@ export class InputController {
 		// New Session aborts the run but not a pending input extension, and it reuses this
 		// AgentSession, so bind the submission to the session it was made in.
 		const submittedSessionId = this.ctx.sessionManager.getSessionId();
-		const submittedLeafId = this.#currentLeafId();
-		// A cancelled claim only waits for its extension to settle; it must not refuse a retry.
-		const existingClaim = this.#followUpClaims.get(submittedSessionId);
-		if (existingClaim && !existingClaim.cancelled) {
+		const submittedBranch = this.#currentBranchGeneration();
+		// A cancelled or superseded claim only waits for its extension to settle; it must not refuse a retry.
+		if (this.#liveFollowUpClaim(submittedSessionId)) {
 			this.ctx.showStatus("A queued follow-up is already being prepared.");
 			return;
 		}
-		const claim = { draft, pendingImages, sessionId: submittedSessionId, cancelled: false };
+		const claim = {
+			draft,
+			pendingImages,
+			sessionId: submittedSessionId,
+			branchGeneration: submittedBranch,
+			cancelled: false,
+		};
 		this.#followUpClaims.set(submittedSessionId, claim);
 		const interruptsBefore = this.#interruptCountFor(submittedSessionId);
 		let extensionResult: InputExtensionResult | undefined;
@@ -2008,13 +2042,14 @@ export class InputController {
 		} finally {
 			if (this.#followUpClaims.get(submittedSessionId) === claim) this.#followUpClaims.delete(submittedSessionId);
 		}
-		// The extension pass never ran: the claim was cancelled or the session changed while queued.
-		if (!extensionResult) return;
 		// The session changed during the wait. Sending now would deliver this session's text and
 		// images into its successor, and the composer already belongs to the new session.
 		if (this.ctx.sessionManager.getSessionId() !== submittedSessionId) return;
-		// Tree navigation moved the conversation to another branch; the draft is still in the editor.
-		if (!this.#leafStillOnBranch(submittedLeafId)) {
+		// The extension pass never ran because the claim was cancelled while queued.
+		if (!extensionResult && claim.cancelled) return;
+		// Tree navigation or a context clear moved the conversation to another branch, before or
+		// during the extension pass; the draft is still in the editor.
+		if (!extensionResult || !this.#branchUnchanged(submittedBranch)) {
 			this.#refuseAfterBranchChange(draft, pendingImages);
 			return;
 		}
@@ -2074,13 +2109,15 @@ export class InputController {
 			}
 			this.ctx.editor.addToHistory(text);
 			this.#clearFollowUpComposer(draft, pendingImages);
-			await this.ctx.withLocalSubmission(
-				text,
-				() =>
-					this.ctx.session.followUp(text, images, {
-						followUpQueuePolicy: "sequential",
-					}),
-				{ imageCount: images?.length ?? 0 },
+			await this.#sendOrHandBack(draft, pendingImages, undefined, () =>
+				this.ctx.withLocalSubmission(
+					text,
+					() =>
+						this.ctx.session.followUp(text, images, {
+							followUpQueuePolicy: "sequential",
+						}),
+					{ imageCount: images?.length ?? 0 },
+				),
 			);
 			this.maybeGenerateSessionTitle(text);
 			this.ctx.updatePendingMessagesDisplay();
@@ -2093,7 +2130,7 @@ export class InputController {
 		if (
 			await this.#invokeSkillCommand(
 				text,
-				{ sessionId: submittedSessionId, leafId: submittedLeafId },
+				{ sessionId: submittedSessionId, branchGeneration: submittedBranch },
 				"followUp",
 				undefined,
 				pendingImages,
@@ -2108,15 +2145,17 @@ export class InputController {
 		if (this.ctx.session.isStreaming) {
 			this.ctx.editor.addToHistory(text);
 			this.#clearFollowUpComposer(draft, pendingImages);
-			await this.ctx.withLocalSubmission(
-				text,
-				() =>
-					this.ctx.session.prompt(text, {
-						streamingBehavior: "followUp",
-						images,
-						followUpQueuePolicy: "sequential",
-					}),
-				{ imageCount: images?.length ?? 0 },
+			await this.#sendOrHandBack(draft, pendingImages, undefined, () =>
+				this.ctx.withLocalSubmission(
+					text,
+					() =>
+						this.ctx.session.prompt(text, {
+							streamingBehavior: "followUp",
+							images,
+							followUpQueuePolicy: "sequential",
+						}),
+					{ imageCount: images?.length ?? 0 },
+				),
 			);
 			this.ctx.updatePendingMessagesDisplay();
 			this.ctx.ui.requestRender();
@@ -2126,10 +2165,12 @@ export class InputController {
 		// Not streaming — just submit normally
 		this.ctx.editor.addToHistory(text);
 		this.#clearFollowUpComposer(draft, pendingImages);
-		await this.ctx.withLocalSubmission(
-			text,
-			() => (images ? this.ctx.session.prompt(text, { images }) : this.ctx.session.prompt(text)),
-			{ imageCount: images?.length ?? 0 },
+		await this.#sendOrHandBack(draft, pendingImages, undefined, () =>
+			this.ctx.withLocalSubmission(
+				text,
+				() => (images ? this.ctx.session.prompt(text, { images }) : this.ctx.session.prompt(text)),
+				{ imageCount: images?.length ?? 0 },
+			),
 		);
 	}
 
@@ -2457,8 +2498,11 @@ export class InputController {
 		return this.ctx.editor.getText().trim() === draft && this.ctx.pendingImages === pendingImages;
 	}
 
-	/** Tail of the input-extension calls still running, per session, so a session's submissions are preprocessed in order. */
-	#extensionTails = new Map<string, Promise<void>>();
+	/**
+	 * Tail of the input-extension calls still running, per session, so a session's submissions are
+	 * preprocessed in order. Each tail belongs to the branch generation its submissions were made on.
+	 */
+	#extensionTails = new Map<string, { branchGeneration: number; done: Promise<void> }>();
 
 	/**
 	 * Enter and Alt+Enter share this queue. Without it a later submission whose extension call
@@ -2466,27 +2510,53 @@ export class InputController {
 	 * Only the extension phase is serialized, and only within one session: a call left running by
 	 * New Session must not hold up the successor, while returning to a session id (A to B to A) must
 	 * still wait behind that session's earlier call. Dispatch is not held, so a long turn never blocks it.
+	 *
+	 * `isSessionReset` marks input Enter will dispatch as a session-reset built-in. It is not queued:
+	 * nothing ahead of it is still deliverable once it takes effect, and an extension may use it to
+	 * cancel its own pending call (the ooo bridge does), which would otherwise never return. The same
+	 * text on a path that never dispatches the built-in (`/clear note`, Alt+Enter) queues as usual.
+	 * If an extension rewrites the reset into input that is no longer one, that input takes its place
+	 * behind the submissions that were ahead of it, so it cannot overtake them.
+	 *
+	 * Once the branch has moved, nothing in an older tail can still be delivered: queued work skips its
+	 * extensions and a call already running is refused when it returns. A submission on the new branch
+	 * therefore starts a fresh tail instead of waiting for a call the move discarded, which may never
+	 * return.
 	 */
 	#applyInputExtensionsInOrder(
 		text: string,
 		pendingImages: InteractiveModeContext["pendingImages"],
 		shouldRun: () => boolean = () => true,
+		isSessionReset = false,
 	): Promise<InputExtensionResult | undefined> {
 		const sessionId = this.ctx.sessionManager.getSessionId();
-		const previous = this.#extensionTails.get(sessionId);
-		// Work queued behind an earlier call re-checks its own validity when its turn comes, because
-		// extension handlers have side effects of their own even when the prompt is discarded after.
-		const execute = () => (shouldRun() ? this.#applyInputExtensions(text, pendingImages) : undefined);
-		// With nothing ahead it starts now, not on a later tick, so the call begins in the
-		// session and state it was submitted in.
-		const run = previous ? previous.then(execute) : Promise.resolve(execute());
-		const done = run.then(
-			() => undefined,
-			() => undefined,
-		);
-		this.#extensionTails.set(sessionId, done);
+		const branchGeneration = this.#currentBranchGeneration();
+		const tail = this.#extensionTails.get(sessionId);
+		const previous = tail?.branchGeneration === branchGeneration ? tail.done : undefined;
+		let run: Promise<InputExtensionResult | undefined>;
+		if (isSessionReset) {
+			run = this.#applyInputExtensions(text, pendingImages).then(async result => {
+				if (previous && !result.handled && !isSessionResetSlashCommand(result.text)) await previous;
+				return result;
+			});
+		} else {
+			// Work queued behind an earlier call re-checks its own validity when its turn comes, because
+			// extension handlers have side effects of their own even when the prompt is discarded after.
+			// A context clear keeps the session id, so the branch the submission was made on is checked too.
+			const execute = () =>
+				shouldRun() && this.#branchUnchanged(branchGeneration)
+					? this.#applyInputExtensions(text, pendingImages)
+					: undefined;
+			// With nothing ahead it starts now, not on a later tick, so the call begins in the
+			// session and state it was submitted in.
+			run = previous ? previous.then(execute) : Promise.resolve(execute());
+		}
+		// A later submission waits for this one and for everything that was ahead of it.
+		const done = Promise.allSettled([previous, run]).then(() => undefined);
+		const entry = { branchGeneration, done };
+		this.#extensionTails.set(sessionId, entry);
 		void done.then(() => {
-			if (this.#extensionTails.get(sessionId) === done) this.#extensionTails.delete(sessionId);
+			if (this.#extensionTails.get(sessionId) === entry) this.#extensionTails.delete(sessionId);
 		});
 		return run;
 	}
@@ -2544,21 +2614,20 @@ export class InputController {
 	 * before `onSubmit`, so a submission that still owns the composer puts its text back,
 	 * unless the user already typed something new while the submission was pending.
 	 */
-	/** The history leaf a submission was made on, so a later navigation to another branch is detectable. */
-	#currentLeafId(): string | null {
-		return this.ctx.sessionManager.getLeafId();
+	/** The session's branch generation when a submission was made, so a later branch change is detectable. */
+	#currentBranchGeneration(): number {
+		return this.ctx.sessionManager.getBranchGeneration();
 	}
 
 	/**
-	 * The submission's leaf is still on the active branch. The leaf legitimately moves forward while
-	 * the agent keeps writing, so equality is too strict; navigating to another branch is the case
-	 * that must be refused, and there the submission's leaf is no longer an ancestor of the current one.
+	 * The submission would still land on the branch it was made on. The leaf legitimately moves
+	 * forward while the agent keeps writing, and appends leave the generation alone; tree navigation
+	 * and a context clear move it, whoever runs them (this controller, an SDK or remote client). A
+	 * submission taken at the root position (null leaf) needs no special case: the new root appended
+	 * there keeps the generation, while navigating elsewhere or clearing the context moves it.
 	 */
-	#leafStillOnBranch(submittedLeafId: string | null): boolean {
-		if (submittedLeafId === null) return true;
-		const current = this.#currentLeafId();
-		if (current === submittedLeafId) return true;
-		return this.ctx.sessionManager.getBranch().some(entry => entry.id === submittedLeafId);
+	#branchUnchanged(submittedGeneration: number): boolean {
+		return this.#currentBranchGeneration() === submittedGeneration;
 	}
 
 	/** Tree navigation moved the conversation to another branch while the submission was prepared. */
@@ -2567,15 +2636,45 @@ export class InputController {
 		pendingImages: InteractiveModeContext["pendingImages"],
 		composer?: ComposerSubmissionOptions,
 	): void {
-		// The submission cleared the composer before it prepared, and emptying the editor also
-		// dropped its attachments. Give back both, but only into a composer nothing newer has used.
+		this.#handBackDraft(text, pendingImages, composer);
+		this.ctx.showWarning("The conversation branch changed while the message was being prepared. Send it again.");
+	}
+
+	/**
+	 * The submission cleared the composer before it was sent, and emptying the editor also dropped
+	 * its attachments. Give back both, but only into a composer nothing newer has used.
+	 */
+	#handBackDraft(
+		text: string,
+		pendingImages: InteractiveModeContext["pendingImages"],
+		composer?: ComposerSubmissionOptions,
+	): void {
 		const available = !composer || this.#canModifyComposer(composer);
 		const imagesFree = this.ctx.pendingImages.length === 0 || this.ctx.pendingImages === pendingImages;
 		if (available && imagesFree && this.ctx.editor.getText().trim().length === 0) {
 			if (pendingImages.length > 0) this.ctx.pendingImages = pendingImages;
 			this.ctx.editor.setText(text);
 		}
-		this.ctx.showWarning("The conversation branch changed while the message was being prepared. Send it again.");
+	}
+
+	/**
+	 * Sends a submission whose composer is already cleared. A refusal at prompt ingress (the session
+	 * is in a transition, or its admission is busy) or by session ownership (another process holds
+	 * the session) records nothing, so the draft and its attachments go back to the composer before
+	 * the error is reported.
+	 */
+	async #sendOrHandBack(
+		draft: string,
+		pendingImages: InteractiveModeContext["pendingImages"],
+		composer: ComposerSubmissionOptions | undefined,
+		send: () => Promise<unknown>,
+	): Promise<void> {
+		try {
+			await send();
+		} catch (error) {
+			if (isUnsentTurnRefusal(error)) this.#handBackDraft(draft, pendingImages, composer);
+			throw error;
+		}
 	}
 
 	/**
@@ -2957,7 +3056,10 @@ export class InputController {
 						void entry.handler();
 					} else {
 						const command = entry.id.slice("slash:/".length);
-						void this.#dispatchPaletteSlashCommand(command, close);
+						// Nothing awaits the overlay's selection: report a refusal as a typed submission's.
+						void this.#dispatchPaletteSlashCommand(command, close).catch(error =>
+							this.#reportSubmissionError(error),
+						);
 					}
 				},
 				close,
@@ -3023,7 +3125,7 @@ export class InputController {
 				{ dim: false },
 			);
 		} catch (error) {
-			this.ctx.showError(error instanceof Error ? error.message : String(error));
+			this.ctx.showError(operatorErrorMessage(error, String(error)));
 		}
 	}
 
@@ -3076,7 +3178,7 @@ export class InputController {
 			settings.set("hideThinkingBlock", hideThinkingBlock);
 		} catch (error) {
 			if (!settings.canWriteDurableConfig()) {
-				this.ctx.showError(error instanceof Error ? error.message : String(error));
+				this.ctx.showError(operatorErrorMessage(error, String(error)));
 				return;
 			}
 			throw error;

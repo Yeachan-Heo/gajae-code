@@ -41,6 +41,7 @@ describe("Command Code GOAT login", () => {
 				expect(prompt).toEqual({
 					message: "Paste your Command Code API key",
 					placeholder: "cmd-...",
+					kind: "secret",
 				});
 				return "  cmd-test-key  ";
 			},

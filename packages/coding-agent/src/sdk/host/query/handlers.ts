@@ -3,6 +3,7 @@ import type { ProjectProgressSnapshot } from "../../../progress/progress-contrac
 import { PROMPT_CLIENT_REF_MAX_LENGTH } from "../../prompt-status.js";
 import type {
 	ActivityControlQueryOperation,
+	ProviderSetupQueryOperation,
 	SdkComposerObservationOperation,
 	SdkDiffObservationOperation,
 } from "../../protocol/client-control-contracts";
@@ -31,7 +32,11 @@ export interface SessionSurface {
 	): unknown | Promise<unknown>;
 
 	getAuthorization?(
-		operation: "auth.providers.status" | "auth.status" | "auth.read",
+		operation: "auth.providers.status" | "auth.status" | "auth.read" | "auth.accounts.list",
+		input: Record<string, unknown>,
+	): unknown | Promise<unknown>;
+	getProviderSetup?(
+		operation: ProviderSetupQueryOperation,
 		input: Record<string, unknown>,
 	): unknown | Promise<unknown>;
 	readOperator?(input: Record<string, unknown>): unknown | Promise<unknown>;
@@ -310,13 +315,28 @@ export class QueryHandlers {
 				return this.#clientResult(request, await this.surface.readDiff(operation, request.input ?? {}));
 			}
 
-			if (query === "Q36" || query === "Q37" || query === "Q38") {
+			if (query === "Q36" || query === "Q37" || query === "Q38" || query === "Q50") {
 				if (request.cursor !== undefined)
 					return this.#error(request, "invalid_input", false, "Authorization queries do not accept cursors.");
 				if (!this.surface.getAuthorization)
 					return this.#error(request, "unavailable", false, "Authorization observation is unavailable.");
-				const operation = query === "Q36" ? "auth.providers.status" : query === "Q37" ? "auth.status" : "auth.read";
+				const operation =
+					query === "Q36"
+						? "auth.providers.status"
+						: query === "Q37"
+							? "auth.status"
+							: query === "Q38"
+								? "auth.read"
+								: "auth.accounts.list";
 				return this.#clientResult(request, await this.surface.getAuthorization(operation, request.input ?? {}));
+			}
+			if (query === "Q55" || query === "Q56") {
+				if (request.cursor !== undefined)
+					return this.#error(request, "invalid_input", false, "Provider setup queries do not accept cursors.");
+				if (!this.surface.getProviderSetup)
+					return this.#error(request, "unavailable", false, "Provider setup observation is unavailable.");
+				const operation = query === "Q55" ? "provider.presets.list" : "provider.endpoint.get";
+				return this.#clientResult(request, await this.surface.getProviderSetup(operation, request.input ?? {}));
 			}
 			if (query === "Q39") {
 				if (request.cursor !== undefined)

@@ -217,15 +217,7 @@ import type { TranscriptItemRegistry } from "../transcript-item-registry";
 import { resolveExplicitUiLanguage, type UiLanguage } from "../ui-language";
 import { acquireResumeProgressLease, type ResumeProgressLease } from "../utils/ui-helpers";
 
-const CALLBACK_SERVER_PROVIDERS = new Set<string>([
-	"anthropic",
-	"openai-codex",
-	"gitlab-duo",
-	"google-gemini-cli",
-	"google-antigravity",
-	"xai",
-	"grok-build",
-]);
+const CALLBACK_SERVER_PROVIDERS = new Set<string>(["anthropic", "openai-codex", "gitlab-duo", "xai", "grok-build"]);
 
 const MANUAL_LOGIN_TIP = "Tip: You can complete pairing with /login <redirect URL>.";
 
@@ -570,7 +562,7 @@ export class SelectorController {
 					void Promise.resolve()
 						.then(() => entry.handler?.())
 						.catch(error => {
-							this.ctx.showError(error instanceof Error ? error.message : String(error));
+							this.ctx.showError(operatorErrorMessage(error, String(error)));
 						});
 				},
 				done,

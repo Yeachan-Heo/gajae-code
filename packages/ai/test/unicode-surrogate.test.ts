@@ -56,11 +56,10 @@ function expectNoSerializedLoneSurrogate(value: unknown) {
 const oauthTokens = await Promise.all([
 	resolveApiKey("anthropic"),
 	resolveApiKey("github-copilot"),
-	resolveApiKey("google-gemini-cli"),
-	resolveApiKey("google-antigravity"),
+	resolveApiKey("google"),
 	resolveApiKey("openai-codex"),
 ]);
-const [anthropicOAuthToken, githubCopilotToken, geminiCliToken, antigravityToken, openaiCodexToken] = oauthTokens;
+const [anthropicOAuthToken, githubCopilotToken, googleToken, openaiCodexToken] = oauthTokens;
 
 /**
  * Test for Unicode surrogate pair handling in tool results.
@@ -596,113 +595,30 @@ describe("AI Providers Unicode Surrogate Pair Tests", () => {
 		);
 	});
 
-	describe("Google Gemini CLI Provider Unicode Handling", () => {
-		it.skipIf(!geminiCliToken)(
+	describe("Google Provider Unicode Handling", () => {
+		it.skipIf(!googleToken)(
 			"gemini-2.5-flash - should handle emoji in tool results",
 			async () => {
-				const llm = getBundledModel("google-gemini-cli", "gemini-2.5-flash");
-				await testEmojiInToolResults(llm, { apiKey: geminiCliToken });
+				const llm = getBundledModel("google", "gemini-2.5-flash");
+				await testEmojiInToolResults(llm, { apiKey: googleToken });
 			},
 			{ retry: 3, timeout: 30000 },
 		);
 
-		it.skipIf(!geminiCliToken)(
+		it.skipIf(!googleToken)(
 			"gemini-2.5-flash - should handle real-world LinkedIn comment data with emoji",
 			async () => {
-				const llm = getBundledModel("google-gemini-cli", "gemini-2.5-flash");
-				await testRealWorldLinkedInData(llm, { apiKey: geminiCliToken });
+				const llm = getBundledModel("google", "gemini-2.5-flash");
+				await testRealWorldLinkedInData(llm, { apiKey: googleToken });
 			},
 			{ retry: 3, timeout: 30000 },
 		);
 
-		it.skipIf(!geminiCliToken)(
+		it.skipIf(!googleToken)(
 			"gemini-2.5-flash - should handle unpaired high surrogate (0xD83D) in tool results",
 			async () => {
-				const llm = getBundledModel("google-gemini-cli", "gemini-2.5-flash");
-				await testUnpairedHighSurrogate(llm, { apiKey: geminiCliToken });
-			},
-			{ retry: 3, timeout: 30000 },
-		);
-	});
-
-	describe("Google Antigravity Provider Unicode Handling", () => {
-		it.skipIf(!antigravityToken)(
-			"gemini-3-flash - should handle emoji in tool results",
-			async () => {
-				const llm = getBundledModel("google-antigravity", "gemini-3-flash");
-				await testEmojiInToolResults(llm, { apiKey: antigravityToken });
-			},
-			{ retry: 3, timeout: 30000 },
-		);
-
-		it.skipIf(!antigravityToken)(
-			"gemini-3-flash - should handle real-world LinkedIn comment data with emoji",
-			async () => {
-				const llm = getBundledModel("google-antigravity", "gemini-3-flash");
-				await testRealWorldLinkedInData(llm, { apiKey: antigravityToken });
-			},
-			{ retry: 3, timeout: 30000 },
-		);
-
-		it.skipIf(!antigravityToken)(
-			"gemini-3-flash - should handle unpaired high surrogate (0xD83D) in tool results",
-			async () => {
-				const llm = getBundledModel("google-antigravity", "gemini-3-flash");
-				await testUnpairedHighSurrogate(llm, { apiKey: antigravityToken });
-			},
-			{ retry: 3, timeout: 30000 },
-		);
-
-		it.skipIf(!antigravityToken)(
-			"claude-sonnet-4-5 - should handle emoji in tool results",
-			async () => {
-				const llm = getBundledModel("google-antigravity", "claude-sonnet-4-5");
-				await testEmojiInToolResults(llm, { apiKey: antigravityToken });
-			},
-			{ retry: 3, timeout: 30000 },
-		);
-
-		it.skipIf(!antigravityToken)(
-			"claude-sonnet-4-5 - should handle real-world LinkedIn comment data with emoji",
-			async () => {
-				const llm = getBundledModel("google-antigravity", "claude-sonnet-4-5");
-				await testRealWorldLinkedInData(llm, { apiKey: antigravityToken });
-			},
-			{ retry: 3, timeout: 30000 },
-		);
-
-		it.skipIf(!antigravityToken)(
-			"claude-sonnet-4-5 - should handle unpaired high surrogate (0xD83D) in tool results",
-			async () => {
-				const llm = getBundledModel("google-antigravity", "claude-sonnet-4-5");
-				await testUnpairedHighSurrogate(llm, { apiKey: antigravityToken });
-			},
-			{ retry: 3, timeout: 30000 },
-		);
-
-		it.skipIf(!antigravityToken)(
-			"gpt-oss-120b-medium - should handle emoji in tool results",
-			async () => {
-				const llm = getBundledModel("google-antigravity", "gpt-oss-120b-medium");
-				await testEmojiInToolResults(llm, { apiKey: antigravityToken });
-			},
-			{ retry: 3, timeout: 30000 },
-		);
-
-		it.skipIf(!antigravityToken)(
-			"gpt-oss-120b-medium - should handle real-world LinkedIn comment data with emoji",
-			async () => {
-				const llm = getBundledModel("google-antigravity", "gpt-oss-120b-medium");
-				await testRealWorldLinkedInData(llm, { apiKey: antigravityToken });
-			},
-			{ retry: 3, timeout: 30000 },
-		);
-
-		it.skipIf(!antigravityToken)(
-			"gpt-oss-120b-medium - should handle unpaired high surrogate (0xD83D) in tool results",
-			async () => {
-				const llm = getBundledModel("google-antigravity", "gpt-oss-120b-medium");
-				await testUnpairedHighSurrogate(llm, { apiKey: antigravityToken });
+				const llm = getBundledModel("google", "gemini-2.5-flash");
+				await testUnpairedHighSurrogate(llm, { apiKey: googleToken });
 			},
 			{ retry: 3, timeout: 30000 },
 		);

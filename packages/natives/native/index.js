@@ -36,7 +36,7 @@ export const TtyWriter = nativeBindings.TtyWriter;
 // functions
 export const __gjcInstallTokioRuntime = nativeBindings.__gjcInstallTokioRuntime;
 export const __piNativesPublishOutcomeV1 = nativeBindings.__piNativesPublishOutcomeV1;
-export const __piNativesV0_22_2 = nativeBindings.__piNativesV0_22_2;
+export const __piNativesV0_22_4 = nativeBindings.__piNativesV0_22_4;
 export const applyBashFixups = nativeBindings.applyBashFixups;
 export const applyOwnerOnlyFdSecurity = nativeBindings.applyOwnerOnlyFdSecurity;
 export const applyOwnerOnlyPathSecurity = nativeBindings.applyOwnerOnlyPathSecurity;
@@ -102,6 +102,7 @@ export const parseKittySequence = nativeBindings.parseKittySequence;
 export const pdfToMarkdown = nativeBindings.pdfToMarkdown;
 export const probeFileLock = nativeBindings.probeFileLock;
 export const probeWindowsJobMemory = nativeBindings.probeWindowsJobMemory;
+export const pruneFileLock = nativeBindings.pruneFileLock;
 export const ptyTimeoutCount = nativeBindings.ptyTimeoutCount;
 export const rasterizeSvg = nativeBindings.rasterizeSvg;
 export const readImageFromClipboard = nativeBindings.readImageFromClipboard;
@@ -170,6 +171,18 @@ export const FileLockProbeState = {
 	Free: "free",
 	Held: "held",
 	Unknown: "unknown",
+};
+export const FileLockPruneStatus = {
+	Removed: "removed",
+	Marked: "marked",
+	Held: "held",
+	Absent: "absent",
+	Recent: "recent",
+	Kept: "kept",
+	InUse: "in_use",
+	Unavailable: "unavailable",
+	TimedOut: "timed_out",
+	Failed: "failed",
 };
 export const FileType = {
 	File: 1,

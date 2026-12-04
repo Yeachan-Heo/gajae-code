@@ -1,0 +1,256 @@
+import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
+import * as syncFs from "node:fs";
+import * as fs from "node:fs/promises";
+import * as os from "node:os";
+import * as path from "node:path";
+import { parseSetupArgs, runSetupCommand } from "@gajae-code/coding-agent/cli/setup-cli";
+import * as fileLock from "@gajae-code/coding-agent/config/file-lock";
+import { ModelRegistry } from "@gajae-code/coding-agent/config/model-registry";
+import type { ModelProfileConfig } from "@gajae-code/coding-agent/config/models-config-schema";
+import { Settings } from "@gajae-code/coding-agent/config/settings";
+import { AuthStorage } from "@gajae-code/coding-agent/session/auth-storage";
+import { addApiCompatibleProvider, ModelsConfigChangedError } from "@gajae-code/coding-agent/setup/provider-onboarding";
+import { YAML } from "bun";
+
+const profile: ModelProfileConfig = {
+	display_name: "Concurrent",
+	required_providers: ["race-provider"],
+	model_mapping: { default: "race-provider/race-model" },
+};
+
+describe("concurrent models.yml writers", () => {
+	let dir: string;
+	let modelsPath: string;
+	let auth: AuthStorage;
+	let registry: ModelRegistry;
+	const restore: (() => void)[] = [];
+
+	const document = async () =>
+		YAML.parse(await Bun.file(modelsPath).text()) as {
+			providers?: Record<string, { baseUrl?: string }>;
+			profiles?: Record<string, unknown>;
+		};
+	const addProvider = (providerId = "race-provider", extra: Record<string, unknown> = {}) =>
+		addApiCompatibleProvider({
+			compatibility: "openai",
+			providerId,
+			baseUrl: "https://race.example.test/v1",
+			apiKey: "sk-race",
+			models: ["race-model"],
+			modelsPath,
+			authStorage: auth,
+			...extra,
+		});
+
+	beforeEach(async () => {
+		dir = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-models-yml-writers-"));
+		modelsPath = path.join(dir, "models.yml");
+		auth = await AuthStorage.create(path.join(dir, "auth.db"));
+		registry = new ModelRegistry(auth, modelsPath, Settings.isolated(), { automaticRefresh: false });
+	});
+
+	afterEach(async () => {
+		for (const cleanup of restore.splice(0).reverse()) cleanup();
+		await registry.dispose();
+		auth.close();
+		await fs.rm(dir, { recursive: true, force: true });
+	});
+
+	it("keeps a profile saved while provider setup is committing", async () => {
+		// Pause provider setup at its atomic rename, inside the models.yml lock and after its read.
+		const entered = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const rename = fs.rename;
+		const renameSpy = spyOn(fs, "rename").mockImplementation(async (from, to) => {
+			if (to === modelsPath) {
+				entered.resolve();
+				await release.promise;
+			}
+			return rename(from, to);
+		});
+		restore.push(() => renameSpy.mockRestore());
+		const adding = addProvider();
+		await entered.promise;
+		const saving = registry.saveCustomModelProfile("during-setup", profile);
+		await Bun.sleep(100);
+		// The profile save waits for the lock setup holds...
+		expect(await Bun.file(modelsPath).exists()).toBe(false);
+		release.resolve();
+		await adding;
+		await saving;
+		// ...then writes into the document that includes the new provider.
+		const saved = await document();
+		expect(saved.providers?.["race-provider"]).toMatchObject({ baseUrl: "https://race.example.test/v1" });
+		expect(saved.profiles?.["during-setup"]).toMatchObject({ display_name: "Concurrent" });
+	});
+
+	it("keeps a provider added while a profile save is mid-write", async () => {
+		// Pause the profile writer after it read models.yml under the lock (lock acquisition
+		// resolves the directory too, so wait until the lock file exists).
+		const entered = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const realpath = fs.realpath;
+		let paused = false;
+		const realpathSpy = spyOn(fs, "realpath").mockImplementation((async (target, options) => {
+			const locked = await fs.stat(`${modelsPath}.lock`).then(
+				() => true,
+				() => false,
+			);
+			if (!paused && locked && target === dir) {
+				paused = true;
+				entered.resolve();
+				await release.promise;
+			}
+			const encoding = typeof options === "string" ? options : options?.encoding;
+			return encoding === "buffer" ? realpath(target, { encoding: "buffer" }) : realpath(target, { encoding });
+		}) as typeof fs.realpath);
+		restore.push(() => realpathSpy.mockRestore());
+		const saving = registry.saveCustomModelProfile("mid-write", profile);
+		await entered.promise;
+		const adding = addProvider();
+		await Bun.sleep(100);
+		// Provider setup waits for the lock the profile save holds...
+		expect(await Bun.file(modelsPath).exists()).toBe(false);
+		release.resolve();
+		await saving;
+		await adding;
+		// ...then merges its provider into the document that includes the profile.
+		const saved = await document();
+		expect(saved.profiles?.["mid-write"]).toMatchObject({ display_name: "Concurrent" });
+		expect(saved.providers?.["race-provider"]).toMatchObject({ baseUrl: "https://race.example.test/v1" });
+	});
+
+	it("merges setup into the document as it is after its awaited checks", async () => {
+		// An edit made outside gjc (no lock) while setup awaits its credential check.
+		const outsideEdit = (providers: Record<string, unknown>) => {
+			const snapshot = auth.exportSnapshot.bind(auth);
+			const spy = spyOn(auth, "exportSnapshot").mockImplementationOnce(() => {
+				// exportSnapshot is synchronous, so the outside edit is too.
+				syncFs.writeFileSync(modelsPath, YAML.stringify({ providers }));
+				return snapshot();
+			});
+			restore.push(() => spy.mockRestore());
+		};
+		outsideEdit({ other: { baseUrl: "https://other.example.test/v1", api: "openai-responses" } });
+		await addProvider("race-provider", { discoverySignal: new AbortController().signal });
+		expect((await document()).providers).toMatchObject({
+			other: { baseUrl: "https://other.example.test/v1" },
+			"race-provider": { baseUrl: "https://race.example.test/v1" },
+		});
+		// A change to the same provider in that window refuses the write and keeps the edit.
+		const edited = { "race-provider": { baseUrl: "https://hand-edited.example.test/v1", api: "openai-responses" } };
+		outsideEdit(edited);
+		await expect(
+			addProvider("race-provider", { discoverySignal: new AbortController().signal, force: true }),
+		).rejects.toBeInstanceOf(ModelsConfigChangedError);
+		expect((await document()).providers).toEqual(edited);
+	});
+
+	it("reports a held models.yml lock to profile edits without its path", async () => {
+		const lock = spyOn(fileLock, "withFileLock").mockImplementationOnce(async filePath => {
+			throw new fileLock.FileLockAcquireError(filePath, `${filePath}.lock`, 50, "peer");
+		});
+		restore.push(() => lock.mockRestore());
+		const failure = await registry.saveCustomModelProfile("held", profile).catch((error: unknown) => error);
+		expect(failure).toBeInstanceOf(Error);
+		expect((failure as Error).message).toBe("Model settings are being saved; try again in a moment.");
+		expect((failure as Error).message).not.toContain(dir);
+	});
+
+	describe("relative models path", () => {
+		const relativePath = path.join("nested", "models.yml");
+		const nestedDocument = async () =>
+			YAML.parse(await Bun.file(path.join(dir, relativePath)).text()) as {
+				providers?: Record<string, { baseUrl?: string }>;
+				profiles?: Record<string, { display_name?: string }>;
+			};
+
+		beforeEach(() => {
+			const cwd = process.cwd();
+			process.chdir(dir);
+			restore.push(() => process.chdir(cwd));
+		});
+
+		it("saves, renames and deletes a custom profile relative to the working directory", async () => {
+			const relative = new ModelRegistry(auth, relativePath, Settings.isolated(), { automaticRefresh: false });
+			try {
+				await relative.saveCustomModelProfile("relative", profile);
+				expect((await nestedDocument()).profiles?.relative?.display_name).toBe("Concurrent");
+				await relative.renameCustomModelProfile("relative", "Renamed");
+				expect((await nestedDocument()).profiles?.relative?.display_name).toBe("Renamed");
+				await relative.deleteCustomModelProfile("relative");
+				expect((await nestedDocument()).profiles).toBeUndefined();
+			} finally {
+				await relative.dispose();
+			}
+		});
+
+		// An uncached browser launch, for one, changes the cwd while it awaits an import: the reload after
+		// a profile write must read the file the write went to, not the relative path from the new cwd.
+		it("reloads the file a profile write went to after the working directory changed", async () => {
+			const relative = new ModelRegistry(auth, relativePath, Settings.isolated(), { automaticRefresh: false });
+			const elsewhere = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-models-yml-elsewhere-"));
+			const realpath = fs.realpath;
+			let moved = false;
+			// The write resolves the models.yml directory after taking the lock and before writing.
+			const realpathSpy = spyOn(fs, "realpath").mockImplementation((async (target, options) => {
+				if (!moved && target === path.join(dir, "nested")) {
+					moved = true;
+					process.chdir(elsewhere);
+				}
+				const encoding = typeof options === "string" ? options : options?.encoding;
+				return encoding === "buffer" ? realpath(target, { encoding: "buffer" }) : realpath(target, { encoding });
+			}) as typeof fs.realpath);
+			restore.push(() => realpathSpy.mockRestore());
+			try {
+				await relative.saveCustomModelProfile("moved", profile);
+				expect(moved).toBe(true);
+				expect((await nestedDocument()).profiles?.moved?.display_name).toBe("Concurrent");
+				expect(relative.getModelProfile("moved")).toBeDefined();
+				await relative.renameCustomModelProfile("moved", "Renamed");
+				expect((await nestedDocument()).profiles?.moved?.display_name).toBe("Renamed");
+				expect(relative.getModelProfile("moved")).toBeDefined();
+			} finally {
+				await relative.dispose();
+				await fs.rm(elsewhere, { recursive: true, force: true });
+			}
+		});
+
+		it("configures a provider from `gjc setup provider --models-path <relative>`", async () => {
+			const output: string[] = [];
+			const write = spyOn(process.stdout, "write").mockImplementation(chunk => {
+				output.push(String(chunk));
+				return true;
+			});
+			restore.push(() => write.mockRestore());
+			const exit = spyOn(process, "exit").mockImplementation((code?: string | number | null): never => {
+				throw new Error(`setup exited with ${code}: ${output.join("")}`);
+			});
+			restore.push(() => exit.mockRestore());
+			const parsed = parseSetupArgs([
+				"setup",
+				"provider",
+				"--compat",
+				"openai",
+				"--provider",
+				"relative-provider",
+				"--base-url",
+				"https://relative.example.test/v1",
+				"--api-key-env",
+				"RELATIVE_PROVIDER_KEY",
+				"--model",
+				"relative-model",
+				"--models-path",
+				relativePath,
+				"--json",
+			]);
+			if (!parsed) throw new Error("setup provider arguments did not parse");
+			await runSetupCommand(parsed);
+			expect((await nestedDocument()).providers?.["relative-provider"]?.baseUrl).toBe(
+				"https://relative.example.test/v1",
+			);
+			const result = JSON.parse(output.join("")) as { modelsPath: string };
+			expect(result.modelsPath).toBe(path.join(process.cwd(), relativePath));
+		});
+	});
+});

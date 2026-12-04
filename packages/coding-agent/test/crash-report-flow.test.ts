@@ -498,3 +498,53 @@ describe("report body and URL guards", () => {
 		expect(buildPrefillUrl("crash: Error", FINGERPRINT, "nightly")).toBeUndefined();
 	});
 });
+
+describe("report body message class", () => {
+	it("renders the record's full message class, not the 256-byte journal preview", async () => {
+		const message =
+			"Failed to acquire lock after 1 attempts: blocked by retained removal transition; " +
+			"retry the owning process cleanup or inspect the exact orphan manually; " +
+			"unproven transition ownership is never removed; a live owner is never displaced — " +
+			"if this is an SDK broker, it must finish or be stopped before retrying";
+		expect(Buffer.byteLength(message, "utf8")).toBeGreaterThan(256);
+		const stack = `Error: ${message}\n    at acquire (/opt/gjc/packages/coding-agent/src/config/file-lock.ts:88:11)`;
+		const fingerprint = computeCrashFingerprint({ name: "Error", message, stack });
+		expect(fingerprint.messageClass).toBe(message);
+
+		const dir = await tempDirs.mkdtemp(path.join(os.tmpdir(), "gjc-crash-flow-"));
+		const paths: CrashStatePaths = {
+			index: path.join(dir, "gjc-crash-index.json"),
+			events: path.join(dir, "gjc-crash-events.jsonl"),
+			crashLog: path.join(dir, "gjc-crash.log"),
+		};
+		appendCrashEvent(
+			{
+				kind: "occurrence",
+				fingerprint: fingerprint.fingerprint,
+				fpv: 1,
+				recordId: RECORD_ID,
+				at: NOW - 1000,
+				errorName: "Error",
+				messageClass: fingerprint.messageClass,
+			},
+			paths.events,
+		);
+		await fs.writeFile(
+			paths.crashLog,
+			`2026-08-11T11:59:59.000Z pid=4242 [Uncaught Exception] Error: ${message}\n` +
+				`${stack}\n${formatCrashRecordMarker(fingerprint.fingerprint, 1, RECORD_ID)}\n\n`,
+		);
+		const h: Harness = { paths, snapshotDir: dir, output: [], ghCalls: [] };
+		await runCrashReportFlow({
+			io: scriptedIo(h, { selects: [0, 0], confirms: [false], inputs: ["", "", "", "", ""] }),
+			paths,
+			snapshotDir: dir,
+			runGh: gh(h, {}),
+			interactive: true,
+			environment: ENVIRONMENT,
+			now: () => new Date(NOW),
+		});
+		const rendered = /- Normalized message class:\n\n```\n([^`]*)\n```/.exec(h.output.join(""))?.[1];
+		expect(rendered).toBe(message);
+	});
+});

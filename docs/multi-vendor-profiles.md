@@ -34,47 +34,47 @@ No single vendor leads every axis, so these put each role on its axis leader and
 profiles:
 
   daily:                 # everyday balance
-    required_providers: [anthropic, openai-codex, google-antigravity, xai]
+    required_providers: [anthropic, openai-codex, xai]
     model_mapping:
       default:   anthropic/claude-opus-5:medium
       executor:  openai-codex/gpt-5.4:high
-      planner:   google-antigravity/gemini-3.1-pro-low:high
-      architect: google-antigravity/gemini-3.1-pro-low:high
+      planner:   openai-codex/gpt-5.5:high
+      architect: anthropic/claude-opus-5:high
       critic:    xai/grok-4.3:medium
 
   ultimate:              # cost-no-object, best per role
-    required_providers: [anthropic, openai-codex, google-antigravity, xai]
+    required_providers: [anthropic, openai-codex, xai]
     model_mapping:
       default:   anthropic/claude-opus-5:high
       executor:  anthropic/claude-opus-5:max
       planner:   openai-codex/gpt-5.5:xhigh
-      architect: google-antigravity/gemini-3.1-pro-low:high
+      architect: anthropic/claude-opus-5:high
       critic:    xai/grok-4.3:high
 
   eco:                   # cheapest delegated work; main loop stays on Opus
-    required_providers: [anthropic, opencode-go, google-antigravity, xai]
+    required_providers: [anthropic, opencode-go, xai]
     model_mapping:
       default:   anthropic/claude-opus-5:low
       executor:  opencode-go/deepseek-v4-flash
       planner:   xai/grok-4-1-fast:high
-      architect: google-antigravity/gemini-3.1-pro-low
-      critic:    google-antigravity/gemini-3.5-flash
+      architect: xai/grok-4-fast
+      critic:    xai/grok-4-1-fast
 
   monorepo:              # huge codebases (openai-codex excluded: 372k context cap)
-    required_providers: [anthropic, google-antigravity, opencode-go]
+    required_providers: [anthropic, opencode-go]
     model_mapping:
       default:   anthropic/claude-opus-5:medium
       executor:  anthropic/claude-opus-5:high
-      planner:   google-antigravity/gemini-3.1-pro-low:high
+      planner:   opencode-go/deepseek-v4-pro:high
       architect: anthropic/claude-opus-5:high
       critic:    opencode-go/glm-5.2
 
   reviewer:              # review/audit stance — the author-mode role split, inverted
-    required_providers: [anthropic, openai-codex, google-antigravity]
+    required_providers: [anthropic, openai-codex]
     model_mapping:
       default:   anthropic/claude-opus-5:high                 # aggregator restraint: preserve raw reviewer verdicts
       executor:  openai-codex/gpt-5.5:high                      # support — repro PoCs, failing tests, harnesses
-      planner:   google-antigravity/gemini-3.1-pro-low:high     # review checklists / audit scoping
+      planner:   openai-codex/gpt-5.5:high                      # review checklists / audit scoping
       architect: anthropic/claude-opus-5:high                 # lead 1 — primary code-review judge (effective long-context)
       critic:    openai-codex/gpt-5.5:high                      # lead 2 — merge gate, cross-family vs Claude-authored code
 ```
@@ -103,10 +103,10 @@ Current axis leaders and the cheaper second option, with metered price ($/1M in/
 | --- | --- | --- |
 | Router / tool-calling (`default`) | `anthropic/claude-opus-5` (5/25) | `anthropic/claude-sonnet-5` (3/15) |
 | Coding (`executor`) | `anthropic/claude-opus-5` (5/25) — the prior `claude-opus-4-8` scored SWE-bench Verified ~88.6; no Opus 5 measurement yet | `openai-codex/gpt-5.4` (2.5/15) · `opencode-go/deepseek-v4-flash` (0.14/0.28) |
-| Reasoning (`planner`) | `openai-codex/gpt-5.5` (ARC-AGI-2) / `google-antigravity/gemini-3.1-pro-low:high` (GPQA) | `xai/grok-4-1-fast` (0.2/0.5) |
+| Reasoning (`planner`) | `openai-codex/gpt-5.5` (ARC-AGI-2) | `xai/grok-4-1-fast` (0.2/0.5) |
 | Large context (`architect`) | `anthropic/claude-opus-5` (effective long-context) | `xai/grok-4-fast` (2M nominal, 0.2/0.5) |
-| Multimodal review (`architect`) | `google-antigravity/gemini-3.1-pro-low:high` | `google-antigravity/gemini-3.5-flash` |
-| Independent critic | `xai/grok-4.3` (1.25/2.5) | `opencode-go/glm-5.2` · `google-antigravity/gemini-3.5-flash` |
+| Multimodal review (`architect`) | `anthropic/claude-opus-5` | `xai/grok-4-fast` |
+| Independent critic | `xai/grok-4.3` (1.25/2.5) | `opencode-go/glm-5.2` |
 
 On standard tasks, all current frontier models in the catalog are accurate; **pick by cost, latency, and role fit, not by raw accuracy on easy prompts.** As an indicative GJC-routed latency reference (`gjc -p`, identical coding + reasoning prompts, all correct): `grok-4.3` and `glm-5.2` ≈ 2–3s, `deepseek-v4-pro` ≈ 3–4s, `claude-opus-4-8` / `gpt-5.5` ≈ 4–7s, `gemini-3.1-pro-low:high` ≈ 7s. `claude-opus-5` shares Opus 4.8's published context/output envelope but has not been latency-measured here.
 
@@ -114,10 +114,9 @@ On standard tasks, all current frontier models in the catalog are accurate; **pi
 
 Observed via live `gjc -p` calls; useful when wiring the profiles above:
 
-- **Antigravity Gemini, high reasoning** → use `google-antigravity/gemini-3.1-pro-low:high`. The id `gemini-3.1-pro-high` returns HTTP 400 (no matching backend model); `thinkingLevel` is a per-request parameter, so raising it on `gemini-3.1-pro-low` invokes the model's native high-reasoning mode rather than a degraded one.
 - **openai-codex on a ChatGPT account** uses provider-authoritative model availability. GJC does not infer eligibility from ChatGPT account or plan labels and does not pre-reject selected models such as GPT-5.6 Sol; the Codex backend accepts or rejects the request, and its response is surfaced through the ordinary provider error path. Model access can vary by account and backend rollout, so treat live provider responses as authoritative.
-- **Single-message input limit is separate from the context window.** Measured on `claude-opus-4-8` (not yet re-measured on `claude-opus-5`, which publishes the same 1M window): the model runs with a 1M window via multi-turn accumulation, but a single `@file` message above ~400k tokens returns 400 on `anthropic` / `google-antigravity`; `xai` / `opencode-go` accept larger single messages. Chunk very large inputs across turns instead of pasting one block.
-- **Some selectors come from a provider's live catalog, not the bundled snapshot.** `opencode-go/glm-5.2` and `google-antigravity/gemini-3.5-flash` resolved in `gjc -p` tests but are **not** in `packages/ai/src/models.json`; they appear only after the provider's online model discovery has populated the registry. `required_providers` verifies credentials at activation — it does **not** guarantee fresh, non-stale discovery — so activation can still fail with `selector did not resolve` until discovery runs (re-login or retry to refresh). If you hit that, substitute a bundled id: `opencode-go/deepseek-v4-pro` for the critic, or `zai/glm-5.2` (add `zai` to `required_providers`) for GLM 5.2.
+- **Single-message input limit is separate from the context window.** Measured on `claude-opus-4-8` (not yet re-measured on `claude-opus-5`, which publishes the same 1M window): the model runs with a 1M window via multi-turn accumulation, but a single `@file` message above ~400k tokens returns 400 on `anthropic`; `xai` / `opencode-go` accept larger single messages. Chunk very large inputs across turns instead of pasting one block.
+- **Some selectors come from a provider's live catalog, not the bundled snapshot.** `opencode-go/glm-5.2` resolves in `gjc -p` tests but is **not** in `packages/ai/src/models.json`; it appears only after the provider's online model discovery has populated the registry. `required_providers` verifies credentials at activation — it does **not** guarantee fresh, non-stale discovery — so activation can still fail with `selector did not resolve` until discovery runs (re-login or retry to refresh). If you hit that, substitute a bundled id: `opencode-go/deepseek-v4-pro` for the critic, or `zai/glm-5.2` (add `zai` to `required_providers`) for GLM 5.2.
 
 ## Activation
 
@@ -130,7 +129,7 @@ gjc --mpreset ultimate --default  # persist as the startup default (config.yml)
 
 Worker roles only consume the other vendor's quota when the main agent actually delegates, and the strong "delegate by default" directive is gated behind `task.eager`. When `executor` or `planner` is pinned to a provider other than the `default` role's provider, GJC therefore turns eager delegation on for that session unless `task.eager` is set explicitly in config. Setting `task.eager false` by hand stays authoritative and keeps the separated workers idle — `gjc config doctor` reports that combination as an advisory.
 
-Activation hard-blocks when any provider in `required_providers` lacks credentials, so log in first: `/login anthropic`, `/login openai-codex`, `/login google-antigravity`, `/login xai` (and `opencode-go` via `OPENCODE_API_KEY`).
+Activation hard-blocks when any provider in `required_providers` lacks credentials, so log in first: `/login anthropic`, `/login openai-codex`, `/login xai` (and `opencode-go` via `OPENCODE_API_KEY`).
 
 ### Serving cross-vendor profiles through one OpenAI-compatible proxy
 

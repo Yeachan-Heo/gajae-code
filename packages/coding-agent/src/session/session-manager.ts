@@ -16,7 +16,11 @@ import type {
 	TextContent,
 	Usage,
 } from "@gajae-code/ai/core";
-import { hasAdjacentPrivateThinkingBlocks } from "@gajae-code/ai/core";
+import {
+	carryThinkingPrefixInvalidated,
+	hasAdjacentPrivateThinkingBlocks,
+	markThinkingPrefixInvalidated,
+} from "@gajae-code/ai/core";
 import type * as native from "@gajae-code/natives";
 
 function nativeSessionManager(): typeof import("@gajae-code/natives") {
@@ -905,7 +909,21 @@ export function transferSessionMessageIdentity(source: AgentMessage[], target: A
 		if (observationId) associateSessionMessageObservationId(target[index], observationId);
 		const anchorId = getSessionMessageViewportAnchorId(source[index]);
 		if (anchorId) associateSessionMessageViewportAnchorId(target[index], anchorId);
+		carryThinkingPrefixInvalidated(source[index], target[index]);
 	}
+}
+
+/**
+ * Turns kept after a compaction summary were signed over the messages the summary replaced.
+ * The returned copy is marked so a provider that verifies thinking signatures drops that
+ * thinking from the request; the stored entry and the copy's content stay untouched.
+ */
+function markKeptTurnThinking(message: AgentMessage): AgentMessage {
+	if (message.role !== "assistant" || message.api !== "anthropic-messages") return message;
+	if (!message.content.some(block => block.type === "thinking" || block.type === "redactedThinking")) return message;
+	const copy = { ...message };
+	markThinkingPrefixInvalidated(copy);
+	return copy;
 }
 
 export interface ThinkingLevelChangeEntry extends SessionEntryBase {
@@ -1994,10 +2012,15 @@ function isPreWriteIdentityRefusal(error: unknown): boolean {
 
 /**
  * The native write gave up waiting for another writer's hold on the transcript, before writing
- * anything. A retryable refusal: it neither latches a persistence failure nor stops the writer.
+ * anything: `transcript_busy` from the Linux in-place write, or the exact replacement's
+ * `destination_busy` (it renames nothing before its bounded lock wait) elsewhere. A retryable
+ * refusal: it neither latches a persistence failure nor stops the writer.
  */
 function isTranscriptBusy(error: unknown): boolean {
-	return error instanceof Error && error.message === "transcript_busy";
+	return (
+		error instanceof Error &&
+		(error.message === "transcript_busy" || error.message === "managed_replace_failed:destination_busy")
+	);
 }
 
 /**
@@ -3513,10 +3536,11 @@ export function buildSessionContext(
 	// 3. Emit messages after compaction
 	const messages: AgentMessage[] = [];
 
-	const appendMessage = (entry: SessionEntry) => {
+	const appendMessage = (entry: SessionEntry, keptAfterCompaction = false) => {
 		if (entry.type === "message") {
-			associateSessionMessageEntryId(entry.message, entry.id);
-			messages.push(entry.message);
+			const message = keptAfterCompaction ? markKeptTurnThinking(entry.message) : entry.message;
+			associateSessionMessageEntryId(message, entry.id);
+			messages.push(message);
 		} else if (entry.type === "custom_message") {
 			const message = createCustomMessage(
 				entry.customType,
@@ -3581,7 +3605,7 @@ export function buildSessionContext(
 					foundFirstKept = true;
 				}
 				if (foundFirstKept) {
-					appendMessage(entry);
+					appendMessage(entry, true);
 				}
 			}
 		}
@@ -6544,7 +6568,7 @@ async function truncateForPersistence(obj: unknown, blobStore: BlobStore, key?: 
 				// Keep durable JSONL bounded and lossless for large images. Resident
 				// sentinels are materialized before this serializer runs, so persistence
 				// still owns the existing blob-ref-on-disk contract.
-				if (key === TEXT_CONTENT_KEY && isImageBlock(item)) {
+				if (isImageBlock(item)) {
 					if (!isBlobRef(item.data) && item.data.length >= BLOB_EXTERNALIZE_THRESHOLD) {
 						changed = true;
 						const blobRef = await externalizeImageData(blobStore, item.data);
@@ -6666,7 +6690,7 @@ function truncateForPersistenceSync(obj: unknown, blobStore: BlobStore, key?: st
 		const result: unknown[] = new Array(obj.length);
 		for (let i = 0; i < obj.length; i++) {
 			const item = obj[i];
-			if (key === TEXT_CONTENT_KEY && isImageBlock(item)) {
+			if (isImageBlock(item)) {
 				if (!isBlobRef(item.data) && item.data.length >= BLOB_EXTERNALIZE_THRESHOLD) {
 					changed = true;
 					const blobRef = externalizeImageDataSync(blobStore, item.data);
@@ -8036,7 +8060,18 @@ export class SessionManager {
 	#preparedNewSessions = new Set<PreparedNewSessionState>();
 	#sessionName: string | undefined;
 	#titleSource: "auto" | "user" | undefined;
-	#sessionFile: string | undefined;
+	#sessionFileValue: string | undefined;
+	/**
+	 * The transcript path. Every change re-records it in the claimed session's sidecar (design §2.8),
+	 * so no relocation leaves a stale record for a sidecar sweep to act on.
+	 */
+	get #sessionFile(): string | undefined {
+		return this.#sessionFileValue;
+	}
+	set #sessionFile(file: string | undefined) {
+		this.#sessionFileValue = file;
+		if (file !== undefined) this.#ownershipClaims?.recordTranscript();
+	}
 	#flushed: boolean = false;
 	#needsFullRewriteOnNextPersist: boolean = false;
 	#readOnlyResume = false;
@@ -8247,6 +8282,8 @@ export class SessionManager {
 	#memoryGuardCheckpointBlobs: Map<string, Buffer> | undefined;
 	#entryRevision = 0;
 	#leafRevision = 0;
+	/** See {@link getBranchGeneration}. */
+	#branchGeneration = 0;
 	/** Export/header cache invalidation contract; consumers may arrive after the revision field. */
 	#headerExportRevision = 0;
 	/** Label-view cache invalidation contract; consumers may arrive after the revision field. */
@@ -8294,7 +8331,9 @@ export class SessionManager {
 		private destination: SessionDestination = explicitDestination(sessionDir),
 		skipEnsureSessionDir = false,
 	) {
-		this.#ownershipClaims = new SessionClaimSet(persist ? ownership : "exempt");
+		this.#ownershipClaims = new SessionClaimSet(persist ? ownership : "exempt", sessionId =>
+			sessionId === this.#sessionId ? this.#sessionFile : undefined,
+		);
 		this.#storage = new Proxy(storage, {
 			get: (target, property, receiver) => {
 				const value = Reflect.get(target, property, receiver);
@@ -8760,7 +8799,7 @@ export class SessionManager {
 		this.#residentTextBlobStore = successor;
 		this.#byId = prepared.index.byId;
 		this.#labelsById = prepared.index.labelsById;
-		this.#leafId = prepared.index.leafId;
+		this.#moveLeaf(prepared.index.leafId);
 		this.#usageStatistics = prepared.index.usageStatistics;
 		this.#bumpAllRevisions();
 		this.#residentBlobRevision++;
@@ -9141,7 +9180,7 @@ export class SessionManager {
 			this.#installRollbackCandidateResidentStore(candidate);
 			this.#byId = candidate.#byId;
 			this.#labelsById = candidate.#labelsById;
-			this.#leafId = candidate.#leafId;
+			this.#moveLeaf(candidate.#leafId);
 			this.#usageStatistics = candidate.#usageStatistics;
 			this.#sidecarRuntime = candidate.#sidecarRuntime;
 			candidate.#sidecarRuntime = undefined;
@@ -9716,7 +9755,7 @@ export class SessionManager {
 			if (!built) return false;
 			runtime.enabled = true;
 			runtime.nextOrdinal = discovery.recordCount;
-			this.#leafId = discovery.leafId;
+			this.#moveLeaf(discovery.leafId);
 			this.#usageStatistics = discovery.usageStatistics;
 			const commitStarted = startFirstOpenPhase();
 			const published = this.#publishCommitMarkerFromCurrentTranscriptSync(discovery.header.id);
@@ -16446,7 +16485,7 @@ export class SessionManager {
 		);
 		this.#commitResidentTextStoreTransition(transition, false);
 		this.#usageStatistics = aggregateUsageStatistics;
-		this.#leafId = leafId;
+		this.#moveLeaf(leafId);
 		runtime.reducer = reducer;
 		const sortedBranchProvider = [...providerState.values()].sort((left, right) => left.order - right.order);
 		runtime.providerStateOrder = sortedBranchProvider.map(item => providerStateEntryKey(item.entry)!);
@@ -17826,6 +17865,7 @@ export class SessionManager {
 		if (this.#flushed && !this.#needsFullRewriteOnNextPersist) return;
 		await this.#rewriteFile();
 		this.#ensuredOnDisk = true;
+		this.#ownershipClaims.recordTranscript();
 	}
 
 	/** Flush pending writes to disk. Call before switching sessions or on shutdown. */
@@ -17836,6 +17876,8 @@ export class SessionManager {
 				await this.#persistWriter.fsync();
 			}
 		});
+		// The first write created the transcript after its pre-write check could record it.
+		this.#ownershipClaims.recordTranscript();
 		if (this.#persistError) throw this.#persistError;
 	}
 
@@ -17861,6 +17903,7 @@ export class SessionManager {
 	#releaseClosedSessionState(): void {
 		// The terminal step of every close (close, a terminal closeStrict, a rejected open), so the
 		// claims go with the state they protect.
+		this.#ownershipClaims.recordTranscript();
 		this.#ownershipClaims.releaseAll();
 		this.#clearManagedTranscriptRelocationResolver();
 		const runtime = this.#sidecarRuntime;
@@ -20951,6 +20994,9 @@ export class SessionManager {
 			parentId: null,
 			timestamp: new Date().toISOString(),
 		};
+		// Before the append: a near-limit or committed-uncertain append throws but keeps the entry and
+		// the new root, so the clear took effect. A bump for an append that is rolled back only refuses.
+		this.#branchGeneration++;
 		this.#appendEntry(entry);
 		return entry.id;
 	}
@@ -21237,6 +21283,36 @@ export class SessionManager {
 
 	getLeafId(): string | null {
 		return this.#leafId;
+	}
+
+	/**
+	 * Moves whenever the active branch changes other than by appending a child of the current leaf:
+	 * tree navigation (`branch`, `resetLeaf`, `branchWithSummary`), a context clear, whoever runs it,
+	 * and a leaf restored from storage or a snapshot that differs from the current one (session file
+	 * switch or reload, `restoreState`, `restoreRollbackState`). Appends leave it alone, so work taken
+	 * on a branch can tell whether that branch is still the one it would land on. In memory only; it
+	 * is not part of the transcript.
+	 */
+	getBranchGeneration(): number {
+		return this.#branchGeneration;
+	}
+
+	/**
+	 * Moves the branch generation for a transition that will change the branch or session but has
+	 * not done so yet, so work captured before it is refused from the moment it is admitted.
+	 */
+	invalidateBranchGeneration(): void {
+		this.#branchGeneration++;
+	}
+
+	/**
+	 * Every leaf change other than appending a child of the leaf goes through here: navigation and
+	 * whatever restores the leaf from storage or a snapshot (switching to or reloading a session file,
+	 * state restore, rollback). Landing on a different leaf moves the branch generation.
+	 */
+	#moveLeaf(leafId: string | null): void {
+		if (leafId !== this.#leafId) this.#branchGeneration++;
+		this.#leafId = leafId;
 	}
 
 	getLeafEntry(): SessionEntry | undefined {
@@ -22202,7 +22278,7 @@ export class SessionManager {
 		}
 		this.#deactivateColdForBranchMutation();
 		if (!this.#resolveEntry(branchFromId)) throw new Error(`Entry ${branchFromId} not found`);
-		this.#leafId = branchFromId;
+		this.#moveLeaf(branchFromId);
 		this.#leafRevision++;
 	}
 
@@ -22214,7 +22290,7 @@ export class SessionManager {
 	resetLeaf(): void {
 		this.#assertRecoveryHydrationWritable();
 		this.#deactivateColdForBranchMutation();
-		this.#leafId = null;
+		this.#moveLeaf(null);
 		this.#leafRevision++;
 	}
 
@@ -22229,7 +22305,7 @@ export class SessionManager {
 		if (branchFromId !== null && !this.#byId.has(branchFromId)) {
 			throw new Error(`Entry ${branchFromId} not found`);
 		}
-		this.#leafId = branchFromId;
+		this.#moveLeaf(branchFromId);
 		const entry: BranchSummaryEntry = {
 			type: "branch_summary",
 			id: this.#generateEntryId(),
