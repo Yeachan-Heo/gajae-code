@@ -1304,11 +1304,12 @@ export class UiHelpers {
 		let queuedByFlush: ReadonlySet<AgentMessage> | undefined;
 		let restored = false;
 
-		const restoreQueue = (error: unknown) => {
+		const restoreQueue = (error: unknown, upperBound?: ReadonlySet<AgentMessage>) => {
 			// A `rest` delivery and the fire-and-forget first prompt can both fail; restore once.
 			if (restored) return;
 			restored = true;
-			this.ctx.session.dropUserInputQueuedSince(queuedBeforeFlush, queuedByFlush);
+			// Use the provided upperBound if available (for first prompt failure), otherwise use queuedByFlush.
+			this.ctx.session.dropUserInputQueuedSince(queuedBeforeFlush, upperBound ?? queuedByFlush);
 			this.ctx.compactionQueuedMessages = queuedMessages;
 			this.ctx.updatePendingMessagesDisplay();
 			this.ctx.showError(
@@ -1352,7 +1353,10 @@ export class UiHelpers {
 				await this.#deliverQueuedMessage(message);
 			}
 
-			queuedByFlush = this.ctx.session.queuedMessageMark();
+			// queuedByFlush is updated after the first prompt queues its steer (if any)
+			// to represent the mark after all entries owned by the flush have been queued.
+			// This ensures dropUserInputQueuedSince removes only flush-owned entries, not
+			// independent submissions that come after the flush starts.
 
 			// Pass streamingBehavior so that if the session is still streaming when
 			// compaction-end fires (race window between isStreaming flipping false and
@@ -1380,19 +1384,26 @@ export class UiHelpers {
 						};
 			const promptPromise = this.ctx.session.prompt(firstPrompt.text, firstPromptOptions).catch((error: unknown) => {
 				disposeFirstPrompt();
-				restoreQueue(error);
+				// Update the upper bound to include any steer the first prompt may have queued.
+				const queuedAfterFirstPrompt = this.ctx.session.queuedMessageMark();
+				restoreQueue(error, queuedAfterFirstPrompt);
 			});
+
+			// Update queuedByFlush to include the first prompt's queued steer (if any).
+			// We capture it before delivering rest so the mark includes everything the flush owns.
+			queuedByFlush = this.ctx.session.queuedMessageMark();
 
 			for (const message of rest) {
 				await this.#deliverQueuedMessage(message);
 				// The first prompt failed while the rest was still being delivered: the whole batch is
 				// back in the compaction queue, so take back what was delivered since and stop.
 				if (restored) {
-					this.ctx.session.dropUserInputQueuedSince(queuedBeforeFlush);
+					// Use queuedBeforeFlush as lower and queuedByFlush as upper bound to only remove
+					// entries added by the flush, not independent submissions that came after.
+					this.ctx.session.dropUserInputQueuedSince(queuedBeforeFlush, queuedByFlush);
 					return;
 				}
 			}
-			queuedByFlush = this.ctx.session.queuedMessageMark();
 			this.ctx.updatePendingMessagesDisplay();
 			void promptPromise;
 		} catch (error) {
