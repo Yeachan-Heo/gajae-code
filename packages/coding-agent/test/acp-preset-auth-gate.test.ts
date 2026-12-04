@@ -92,7 +92,7 @@ function modelsYaml(options: {
 	].join("\n");
 }
 
-async function createFixture(yaml: string) {
+async function createFixture(yaml: string, options: { primaryControlSurface?: "cli" | "sdk" } = {}) {
 	const directory = await mkdtemp(path.join(os.tmpdir(), "gjc-acp-preset-gate-"));
 	cleanup.push(() => rm(directory, { recursive: true, force: true }));
 	const agentDir = path.join(directory, ".gjc", "agent");
@@ -124,6 +124,8 @@ async function createFixture(yaml: string) {
 	let promptSocket: { send(message: string): void } | undefined;
 	let profileQueries = 0;
 	let profileGate: Promise<void> | undefined;
+	let brokerCloseGate: Promise<void> | undefined;
+	let brokerCloses = 0;
 	let brokerSession: Record<string, unknown> = {};
 	const reply = (socket: { send(message: string): void }, id: unknown, result: unknown) =>
 		socket.send(JSON.stringify({ type: "query_response", id, ok: true, result }));
@@ -149,6 +151,10 @@ async function createFixture(yaml: string) {
 					return;
 				}
 				if (frame.type === "broker_request") {
+					if (frame.operation === "session.close") {
+						brokerCloses++;
+						await brokerCloseGate;
+					}
 					const input = (frame.input ?? {}) as Record<string, unknown>;
 					const result =
 						frame.operation === "session.list"
@@ -182,7 +188,7 @@ async function createFixture(yaml: string) {
 						case "runtime.capabilities":
 							return reply(socket, frame.id, {
 								promptTerminalOutcomeVersion: 1,
-								primaryControlSurface: "cli",
+								primaryControlSurface: options.primaryControlSurface ?? "cli",
 							});
 						case "context.get":
 							return reply(socket, frame.id, {
@@ -343,6 +349,15 @@ async function createFixture(yaml: string) {
 			gate.resolve();
 		};
 	};
+	/** Holds every brokered `session.close` answer until the returned release function is called. */
+	const holdBrokerClose = () => {
+		const gate = Promise.withResolvers<void>();
+		brokerCloseGate = gate.promise;
+		return () => {
+			brokerCloseGate = undefined;
+			gate.resolve();
+		};
+	};
 	/** Lets the host finish the turn it was last given. */
 	const finishTurn = () => {
 		promptSocket!.send(
@@ -369,6 +384,8 @@ async function createFixture(yaml: string) {
 		loadAndPrompt,
 		agent,
 		holdProfileAnswers,
+		holdBrokerClose,
+		brokerCloses: () => brokerCloses,
 		finishTurn,
 		profileQueries: () => profileQueries,
 		updates,
@@ -538,6 +555,36 @@ describe("ACP prompt gate agrees with the host that runs the turn", () => {
 		release();
 		const outcome = await bounded(prompt, "prompt answer");
 		expect(outcome.kind).toBe("rejected");
+		expect(fixture.promptInputs).toHaveLength(0);
+	});
+
+	test("an SDK-owned session whose close awaits the broker is not prompted after revalidation clears", async () => {
+		const fixture = await createFixture(modelsYaml({ defaultProviderKey: undefined }), {
+			primaryControlSurface: "sdk",
+		});
+		await fixture.load();
+		fixture.authStorage.setRuntimeApiKey("work-provider", "runtime-key");
+		const queriesBefore = fixture.profileQueries();
+		const releaseProfiles = fixture.holdProfileAnswers();
+		const prompt = fixture.agent.prompt({ sessionId: SESSION_ID, prompt: [{ type: "text", text: "late" }] }).then(
+			value => ({ kind: "settled" as const, value }),
+			error => ({ kind: "rejected" as const, error }),
+		);
+		while (fixture.profileQueries() < queriesBefore + 1) await Bun.sleep(5);
+		// The close drops the ACP record at once and then waits for the broker before closing the adapter.
+		const releaseClose = fixture.holdBrokerClose();
+		const closing = fixture.agent.closeSession({ sessionId: SESSION_ID });
+		while (fixture.brokerCloses() < 1) await Bun.sleep(5);
+		releaseProfiles();
+		const outcome = await bounded(prompt, "prompt answer while the broker close is pending");
+		// Refused exactly like a prompt for a closed session, not settled later by a watchdog.
+		expect(outcome).toMatchObject({
+			kind: "rejected",
+			error: { code: "not_found", message: expect.stringContaining("Unknown session") },
+		});
+		releaseClose();
+		await bounded(closing, "close session");
+		await Bun.sleep(100);
 		expect(fixture.promptInputs).toHaveLength(0);
 	});
 });
