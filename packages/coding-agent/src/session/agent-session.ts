@@ -24561,7 +24561,7 @@ export class AgentSession {
 						canonical = validateModelProfileName(
 							profileName,
 							this.#modelRegistry.getModelProfiles(),
-							this.#modelRegistry.getError?.(),
+							this.#modelRegistry.getPresetRegistryError?.(),
 						);
 					} catch (error) {
 						if (error instanceof UnknownModelProfileError || error instanceof ModelProfileRegistryError)

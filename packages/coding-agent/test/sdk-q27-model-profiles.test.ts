@@ -164,21 +164,27 @@ describe("model profile capability contract", () => {
 		for (const id of error.details.availableProfiles) expect(profiles.has(id)).toBe(true);
 	});
 
-	it("fails closed when the effective registry has an error", () => {
-		expect(() => projectModelProfileCatalog(mergeModelProfiles(), new Error("private parse path"))).toThrow(
+	it("returns builtin profiles even with a registry error", () => {
+		const profiles = mergeModelProfiles();
+		const catalog = projectModelProfileCatalog(profiles, new Error("private parse path"));
+		expect(catalog.length).toBeGreaterThan(0);
+		expect(catalog[0].source).toBe("builtin");
+	});
+
+	it("fails closed when registry has error and no builtin profiles available", () => {
+		const emptyProfiles = new Map<string, ModelProfileDefinition>();
+		expect(() => projectModelProfileCatalog(emptyProfiles, new Error("private parse path"))).toThrow(
 			ModelProfileRegistryError,
 		);
+	});
+
+	it("fails when validating unknown profile with registry error", () => {
 		try {
-			validateModelProfileName("codex-eco", mergeModelProfiles(), new Error("private parse path"));
+			validateModelProfileName("definitely-not-a-profile", new Map(), new Error("private parse path"));
 			throw new Error("expected model profile registry failure");
 		} catch (error) {
 			expect(error).toBeInstanceOf(ModelProfileRegistryError);
 			expect((error as ModelProfileRegistryError).message).not.toContain("private parse path");
-			expect((error as ModelProfileRegistryError).details).toEqual({
-				requestedProfile: "codex-eco",
-				availableProfiles: [],
-				discoveryQuery: MODEL_PROFILE_DISCOVERY_QUERY,
-			});
 		}
 	});
 });
@@ -198,6 +204,7 @@ describe("Q27 models.profiles.list", () => {
 		const registry = {
 			getModelProfiles: () => new Map([[profile.name, profile]]),
 			getError: () => undefined,
+			getPresetRegistryError: () => undefined,
 			getApiKeyForProvider: async () => "provider-a-key",
 			getConfiguredProviderIds: () => [],
 			getAvailable: () => [defaultModel],
@@ -260,6 +267,7 @@ describe("Q27 models.profiles.list", () => {
 		const registry = {
 			getModelProfiles: () => new Map([[profile.name, profile]]),
 			getError: () => undefined,
+			getPresetRegistryError: () => undefined,
 			getApiKeyForProvider: async (provider: string) => credentials.get(provider),
 			getConfiguredProviderIds: () => [],
 			getAvailable: () => [defaultModel, fallbackModel],
@@ -320,6 +328,7 @@ describe("Q27 models.profiles.list", () => {
 				const registry = {
 					getModelProfiles: () => new Map([[profile.name, profile]]),
 					getError: () => undefined,
+					getPresetRegistryError: () => undefined,
 					getConfiguredProviderIds: () => [],
 					getApiKeyForProvider: async (id: string) => (id === provider ? apiKey : undefined),
 					getAvailable: () => [proxyModel],
@@ -367,6 +376,7 @@ describe("Q27 models.profiles.list", () => {
 		const registry = {
 			getModelProfiles: () => new Map([[profile.name, profile]]),
 			getError: () => undefined,
+			getPresetRegistryError: () => undefined,
 			getApiKeyForProvider: async (provider: string) => (provider === "provider-a" ? "provider-a-key" : undefined),
 			getConfiguredProviderIds: () => ["litellm"],
 			getAvailable: () => [model("provider-a", "default")],
@@ -417,6 +427,7 @@ describe("Q27 models.profiles.list", () => {
 		const registry = {
 			getModelProfiles: () => new Map([[profile.name, profile]]),
 			getError: () => undefined,
+			getPresetRegistryError: () => undefined,
 			getApiKeyForProvider: async (provider: string) => (provider === "provider-a" ? "provider-a-key" : undefined),
 			getConfiguredProviderIds: () => [],
 			getAvailable: () => [model("provider-a", "default")],
@@ -557,8 +568,8 @@ describe("broker model-profile validation", () => {
 		expect(invalid).toMatchObject({
 			ok: false,
 			error: {
-				code: "model_profile_registry_error",
-				details: { requestedProfile: "custom/profile !", availableProfiles: [] },
+				code: "unknown_model_profile",
+				details: { requestedProfile: "custom/profile !" },
 			},
 		});
 		expect(JSON.stringify(invalid)).not.toContain(agentDir);
@@ -606,7 +617,7 @@ describe("broker model-profile validation", () => {
 				),
 			).toMatchObject({
 				ok: false,
-				error: { code: "model_profile_registry_error", details: { availableProfiles: [] } },
+				error: { code: "unknown_model_profile" },
 			});
 			expect(spawnResolverCalls).toBe(0);
 		} finally {

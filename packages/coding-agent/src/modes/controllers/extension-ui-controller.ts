@@ -280,7 +280,7 @@ export class ExtensionUiController {
 					const resolved = resolveSyntheticModelSelection(
 						selector,
 						session.modelRegistry.getModelProfiles(),
-						session.modelRegistry.getError?.(),
+						session.modelRegistry.getPresetRegistryError?.(),
 					);
 					await session.setDefaultModelProfileForControl(resolved.canonicalName, {
 						persistDefault: false,

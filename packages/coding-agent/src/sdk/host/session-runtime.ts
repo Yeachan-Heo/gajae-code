@@ -2824,7 +2824,7 @@ function createQuerySurface(
 			const profiles = ctx.modelRegistry.getModelProfiles();
 			const authenticatedProviders = await collectProfileAuthentication(profiles);
 			return (await Promise.all(
-				projectModelProfileCatalog(profiles, ctx.modelRegistry.getError()).map(async item => {
+				projectModelProfileCatalog(profiles, ctx.modelRegistry.getPresetRegistryError()).map(async item => {
 					const profile = profiles.get(item.id)!;
 					const profileAuthenticated = new Set(authenticatedProviders);
 					const proxyProvider = profile.source === "user" ? undefined : tryResolveProxyProviderId(profileSettings);
@@ -3303,7 +3303,7 @@ function createControlSurface(
 		)
 			throw syntheticModelInputError('model.set thinkingLevel for a synthetic profile must be "off".');
 		const profiles = ctx.modelRegistry.getModelProfiles();
-		const resolved = resolveSyntheticModelSelection(id, profiles, ctx.modelRegistry.getError?.());
+		const resolved = resolveSyntheticModelSelection(id, profiles, ctx.modelRegistry.getPresetRegistryError?.());
 		if (syntheticNamespaceCollision(ctx.modelRegistry.getAll(), ctx.modelRegistry.getConfiguredProviderIds?.() ?? []))
 			throw syntheticModelInputError(
 				`The ${SYNTHETIC_PROVIDER_ID} namespace is reserved; synthetic preset selection is disabled while a provider of the same name is configured.`,

@@ -2465,6 +2465,7 @@ export class ModelRegistry {
 	#modelBindingsApplier = new ModelBindingsApplier();
 	#modelProfiles: Map<string, ModelProfileDefinition> = mergeModelProfiles();
 	#configError: ConfigError | undefined = undefined;
+	#presetRegistryError: ConfigError | undefined = undefined;
 	#modelsConfigFile: ConfigFile<ModelsConfig>;
 	#modelsConfigSource: LoadResult<ModelsConfig> | undefined;
 	#acceptedConfigValue: ModelsConfig | undefined;
@@ -2738,6 +2739,7 @@ export class ModelRegistry {
 		[this.#acceptedPresets, other.#acceptedPresets] = [other.#acceptedPresets, this.#acceptedPresets];
 		[this.#modelProfiles, other.#modelProfiles] = [other.#modelProfiles, this.#modelProfiles];
 		[this.#configError, other.#configError] = [other.#configError, this.#configError];
+		[this.#presetRegistryError, other.#presetRegistryError] = [other.#presetRegistryError, this.#presetRegistryError];
 		[this.#ownedConfigApiKeys, other.#ownedConfigApiKeys] = [other.#ownedConfigApiKeys, this.#ownedConfigApiKeys];
 		[this.#lastStaticLoadMtime, other.#lastStaticLoadMtime] = [other.#lastStaticLoadMtime, this.#lastStaticLoadMtime];
 		[this.#lastStaticLoadEnvironmentFingerprint, other.#lastStaticLoadEnvironmentFingerprint] = [
@@ -3599,6 +3601,15 @@ export class ModelRegistry {
 		return this.#configError;
 	}
 
+	/**
+	 * Get any error from loading the model preset registry (undefined if no error).
+	 * This is separate from getError() so that registry failures don't prevent
+	 * local and built-in profiles from working.
+	 */
+	getPresetRegistryError(): ConfigError | undefined {
+		return this.#presetRegistryError;
+	}
+
 	#loadModels() {
 		// Load custom models from models.json first (to know which providers to override)
 		const {
@@ -3640,7 +3651,8 @@ export class ModelRegistry {
 					stage: "Registry",
 				})
 			: undefined;
-		this.#configError = configError ?? acceptedRegistryError;
+		this.#configError = configError;
+		this.#presetRegistryError = acceptedRegistryError;
 
 		this.#addImplicitDiscoverableProviders(configuredProviders);
 		const builtInModels = this.#applyHardcodedModelPolicies(this.#loadBuiltInModels(overrides));
