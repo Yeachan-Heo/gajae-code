@@ -1872,6 +1872,12 @@ export async function applyAcpStartupOptions(
 	if (options?.thinkingLevel) await adapter.control("thinking.set", { level: options.thinkingLevel });
 }
 
+type SessionStateCatalog = {
+	mode: "preset" | "model";
+	modelCatalog: unknown;
+	activeProviders: ReadonlySet<string> | undefined;
+};
+
 /**
  * ACP is a pure SDK client. Session processes are created and resumed by the
  * broker, while all per-session operations use that session's authenticated SDK
@@ -2396,6 +2402,7 @@ export class AcpAgent implements Agent {
 	async setSessionConfigOption(params: SetSessionConfigOptionRequest): Promise<SetSessionConfigOptionResponse> {
 		if (typeof params.value !== "string")
 			throw new Error(`Unsupported boolean ACP config option: ${params.configId}`);
+		let state: Pick<NewSessionResponse, "configOptions" | "modes"> | undefined;
 		switch (params.configId) {
 			case MODE_CONFIG_ID:
 				await this.setSessionMode({ sessionId: params.sessionId, modeId: params.value });
@@ -2413,20 +2420,23 @@ export class AcpAgent implements Agent {
 				break;
 			case THINKING_CONFIG_ID:
 				{
-					const before = await this.#sessionState(params.sessionId);
-					const thinkingOption = before.configOptions?.find(option => option.id === THINKING_CONFIG_ID);
+					const before = await this.#resolveSessionState(params.sessionId);
+					const thinkingOption = before.state.configOptions?.find(option => option.id === THINKING_CONFIG_ID);
 					if (
 						thinkingOption?.type !== "select" ||
 						!thinkingOption.options.some(option => "value" in option && option.value === params.value)
 					)
 						throw new Error(`Unsupported thinking level: ${params.value}`);
 					await this.#adapter(params.sessionId).control("thinking.set", { level: params.value });
-					const after = await this.#sessionState(params.sessionId);
-					const currentValue = after.configOptions?.find(option => option.id === THINKING_CONFIG_ID)?.currentValue;
+					const after = await this.#resolveSessionState(params.sessionId, false, before.catalog);
+					const currentValue = after.state.configOptions?.find(
+						option => option.id === THINKING_CONFIG_ID,
+					)?.currentValue;
 					if (currentValue !== params.value)
 						throw new Error(
 							`Thinking level was not applied: requested ${params.value}, current ${currentValue ?? "unknown"}`,
 						);
+					state = after.state;
 				}
 				break;
 			default: {
@@ -2435,12 +2445,12 @@ export class AcpAgent implements Agent {
 				await this.#adapter(params.sessionId).control(operation, { mode: params.value });
 			}
 		}
-		const state = await this.#sessionState(params.sessionId);
+		const finalState = state ?? (await this.#sessionState(params.sessionId));
 		await this.#publishSessionUpdate(params.sessionId, {
 			sessionId: params.sessionId,
-			update: { sessionUpdate: "config_option_update", configOptions: state.configOptions ?? [] },
+			update: { sessionUpdate: "config_option_update", configOptions: finalState.configOptions ?? [] },
 		});
-		return { configOptions: state.configOptions ?? [] };
+		return { configOptions: finalState.configOptions ?? [] };
 	}
 
 	async prompt(params: PromptRequest): Promise<PromptResponse> {
@@ -6427,18 +6437,40 @@ export class AcpAgent implements Agent {
 		id: string,
 		rejectUnavailableStartupPreset = false,
 	): Promise<Pick<NewSessionResponse, "configOptions" | "modes">> {
+		const { state } = await this.#resolveSessionState(id, rejectUnavailableStartupPreset);
+		return state;
+	}
+
+	async #resolveSessionState(
+		id: string,
+		rejectUnavailableStartupPreset = false,
+		preloadedCatalog?: SessionStateCatalog,
+	): Promise<{
+		state: Pick<NewSessionResponse, "configOptions" | "modes">;
+		catalog: SessionStateCatalog;
+	}> {
 		const record = this.#sessions.get(id);
 		if (!record) throw new AcpSdkAdapterError("not_found", `Unknown session, not found: ${id}`);
 		const config = await record.adapter.query("config.list/get");
 		const modelPreset = this.#startupOptions?.modelPreset ?? activeModelPresetFromConfig(config);
-		const sessionCatalog = await (modelPreset === undefined
-			? collectModelCatalogAndActiveProviders(record.adapter)
-			: record.adapter
-					.query("models.profiles.list")
-					.then((profiles): { modelCatalog: unknown; activeProviders: undefined } => ({
-						modelCatalog: profiles,
-						activeProviders: undefined,
-					})));
+		const mode: "preset" | "model" = modelPreset === undefined ? "model" : "preset";
+		let sessionCatalog: SessionStateCatalog;
+		if (preloadedCatalog && preloadedCatalog.mode === mode) {
+			sessionCatalog = preloadedCatalog;
+		} else if (modelPreset === undefined) {
+			const catalog = await collectModelCatalogAndActiveProviders(record.adapter);
+			sessionCatalog = {
+				mode: "model",
+				...catalog,
+			};
+		} else {
+			const profiles = await record.adapter.query("models.profiles.list");
+			sessionCatalog = {
+				mode: "preset",
+				modelCatalog: profiles,
+				activeProviders: undefined,
+			};
+		}
 		// Only an older session host that rejects `providers.list/active` with
 		// `operation_not_session_owned` falls back to the full catalog;
 		// operational failures fail closed so the active-provider contract is not
@@ -6453,7 +6485,10 @@ export class AcpAgent implements Agent {
 			if (rejectUnavailableStartupPreset && failure.preset === modelPreset)
 				throw new AcpSdkAdapterError("authentication_failed", failure.message);
 		}
-		return acpSessionStateFromConfig(config, modelCatalog, modelPreset, activeProviders);
+		return {
+			state: acpSessionStateFromConfig(config, modelCatalog, modelPreset, activeProviders),
+			catalog: sessionCatalog,
+		};
 	}
 
 	async #publishAvailableCommands(id: string, adapter: AcpSdkAdapter): Promise<void> {
