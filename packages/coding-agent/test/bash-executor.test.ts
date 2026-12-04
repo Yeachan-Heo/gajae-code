@@ -36,7 +36,11 @@ import * as piNatives from "@gajae-code/natives";
 import { $ } from "bun";
 import { safeRmSync } from "../../../scripts/safe-cleanup";
 import { parseLinuxProcState } from "../src/gjc-runtime/linux-proc";
+import { readBrokerDiscovery } from "../src/sdk/broker/discovery";
 import { processIncarnation } from "../src/sdk/broker/process-incarnation";
+import { resolveSdkInternalSpawnCommand } from "../src/sdk/broker/runtime";
+import { SessionIndex } from "../src/sdk/broker/session-index";
+import { SdkClient } from "../src/sdk/client";
 
 const BACKGROUND_COMPLETION_RACE_MS = 750;
 // Direct executor callers retain the shared 20 KiB head alongside the 50 KiB tail.
@@ -1247,100 +1251,85 @@ describe("executeBash", () => {
 
 	// A normally completed run releases every session it detached into, so the broker
 	// identity rule only decides anything for a run that is cancelled (#7998's
-	// cancelled watcher job).
+	// cancelled watcher job). Sparing requires the genuine broker launch, so this starts
+	// a real broker through ensureBroker inside the guarded command.
 	it("spares the published SDK broker and its session hosts but reaps other detached descendants of a cancelled run (#7998)", async () => {
 		if (process.platform !== "darwin") return;
 		const agentDir = path.join(tempDir, "agent");
-		const brokerFile = path.join(tempDir, "broker.pid");
-		const hostFile = path.join(tempDir, "host.pid");
 		const strayFile = path.join(tempDir, "stray.pid");
-		const discoveryFile = path.join(agentDir, "sdk", "broker.json");
-		fs.mkdirSync(path.dirname(discoveryFile), { recursive: true });
-		// Detaches like the real broker launch (fork, setsid, reparent to launchd) and
-		// forks a long-lived child standing in for a session host.
-		const daemon = (pidFile: string, childFile?: string) =>
-			`import os,time\nif os.fork(): os._exit(0)\nos.setsid()\nos.closerange(3, 256)\n` +
-			(childFile
-				? `if os.fork() == 0:\n  open(${JSON.stringify(childFile)}, "w").write(str(os.getpid())); time.sleep(60); os._exit(0)\n`
-				: "") +
-			`open(${JSON.stringify(pidFile)}, "w").write(str(os.getpid()))\ntime.sleep(60)\n`;
-		const brokerArgs = `sdk broker-internal --agent-dir ${$.escape(agentDir)}`;
+		const readyFile = path.join(tempDir, "ready");
+		const ensurePath = path.join(import.meta.dir, "../src/sdk/broker/ensure.ts");
+		const starter = `import { ensureBroker } from ${JSON.stringify(ensurePath)}; await ensureBroker({ agentDir: ${JSON.stringify(agentDir)} });`;
+		const stray = `import os,time\nif os.fork(): os._exit(0)\nos.setsid()\nos.closerange(3, 256)\nopen(${JSON.stringify(strayFile)}, "w").write(str(os.getpid()))\ntime.sleep(60)\n`;
 		const command = [
-			`python3 -c ${$.escape(daemon(brokerFile, hostFile))} ${brokerArgs} </dev/null >/dev/null 2>&1 &`,
-			`python3 -c ${$.escape(daemon(strayFile))} </dev/null >/dev/null 2>&1 &`,
-			`while [ ! -s ${$.escape(discoveryFile)} ] || [ ! -s ${$.escape(hostFile)} ] || [ ! -s ${$.escape(strayFile)} ]; do sleep 0.01; done`,
-			`touch ${$.escape(path.join(tempDir, "ready"))}`,
+			`python3 -c ${$.escape(stray)} </dev/null >/dev/null 2>&1 &`,
+			`${$.escape(process.execPath)} --no-env-file -e ${$.escape(starter)} </dev/null >/dev/null 2>&1 &`,
+			`while [ ! -s ${$.escape(readyFile)} ]; do sleep 0.01; done`,
 			"sleep 30",
 		].join("\n");
-		const readPid = async (file: string): Promise<number> => {
-			for (let attempt = 0; attempt < 500; attempt++) {
-				const text = fs.existsSync(file) ? fs.readFileSync(file, "utf8") : "";
-				if (text) return Number.parseInt(text, 10);
-				await Bun.sleep(10);
-			}
-			throw new Error(`no pid in ${file}`);
-		};
-		const isAlive = (pid: number): boolean => {
-			try {
-				process.kill(pid, 0);
-				return true;
-			} catch {
-				return false;
-			}
-		};
 		const shell = new IsolatedShell();
-		const survivors: number[] = [];
 		const controller = new AbortController();
+		let client: SdkClient | undefined;
+		let brokerIdentity: { pid: number; incarnation: string } | undefined;
+		let hostIdentity: { pid: number; incarnation: string } | undefined;
+		let sessionId: string | undefined;
 		try {
-			const run = shell.run({ command, cwd: tempDir, timeoutMs: 10_000, signal: controller.signal });
-			const brokerPid = await readPid(brokerFile);
-			survivors.push(brokerPid);
-			const incarnation = processIncarnation(brokerPid);
-			expect(incarnation).toBeDefined();
-			fs.writeFileSync(
-				discoveryFile,
-				JSON.stringify({
-					version: 1,
-					protocolVersion: 3,
-					packageGeneration: "test",
-					host: "127.0.0.1",
-					port: 45_678,
-					url: "ws://127.0.0.1:45678",
-					token: "test-token",
-					pid: brokerPid,
-					incarnation,
-					heartbeatAt: Date.now(),
-				}),
-			);
-			while (!fs.existsSync(path.join(tempDir, "ready"))) await Bun.sleep(10);
+			const run = shell.run({ command, cwd: tempDir, timeoutMs: 50_000, signal: controller.signal });
+			let discovery = await readBrokerDiscovery(agentDir);
+			for (let attempt = 0; attempt < 1_000 && !discovery; attempt++) {
+				await Bun.sleep(20);
+				discovery = await readBrokerDiscovery(agentDir);
+			}
+			if (!discovery) throw new Error("The guarded command did not publish a broker.");
+			brokerIdentity = { pid: discovery.pid, incarnation: discovery.incarnation };
+			const brokerCommand = resolveSdkInternalSpawnCommand("broker-internal");
+			expect(piNatives.Process.fromPid(discovery.pid)?.args()).toEqual([
+				brokerCommand.file,
+				...brokerCommand.args,
+				"--agent-dir",
+				agentDir,
+			]);
+			client = await SdkClient.connect(discovery.url, discovery.token, { timeoutMs: 25_000, reconnectAttempts: 0 });
+			const created = (await client.global(
+				"session.create",
+				{ cwd: tempDir, readinessTimeoutMs: 20_000 },
+				{ idempotencyKey: "guardian-session-create" },
+			)) as { result: { sessionId: string } };
+			sessionId = created.result.sessionId;
+			const index = await new SessionIndex(agentDir).open();
+			const host = index.listSessionIdentities().find(row => row.sessionId === sessionId && row.live);
+			if (!host?.processIncarnation)
+				throw new Error("The genuine session host did not publish its process identity.");
+			hostIdentity = { pid: host.pid, incarnation: host.processIncarnation };
+			expect(piNatives.Process.fromPid(host.pid)?.ppid).toBe(discovery.pid);
+			for (let attempt = 0; attempt < 1_000 && !fs.existsSync(strayFile); attempt++) await Bun.sleep(20);
+			const strayPid = Number.parseInt(fs.readFileSync(strayFile, "utf8"), 10);
+			expect(Number.isSafeInteger(strayPid)).toBe(true);
+			fs.writeFileSync(readyFile, "1");
+			await Bun.sleep(50);
 			controller.abort();
 			expect(await run).toMatchObject({ cancelled: true });
-			const hostPid = await readPid(hostFile);
-			survivors.push(hostPid);
-			const strayPid = await readPid(strayFile);
 			await shell.close();
-			let strayAlive = true;
-			for (let attempt = 0; attempt < 100 && strayAlive; attempt++) {
-				strayAlive = isAlive(strayPid);
-				if (strayAlive) await Bun.sleep(20);
-			}
-			expect(strayAlive).toBe(false);
-			expect(isAlive(brokerPid)).toBe(true);
-			expect(processIncarnation(brokerPid)).toBe(incarnation);
-			expect(isAlive(hostPid)).toBe(true);
+			for (let attempt = 0; attempt < 100 && processIncarnation(strayPid); attempt++) await Bun.sleep(20);
+			expect(processIncarnation(strayPid)).toBeUndefined();
+			expect(processIncarnation(discovery.pid)).toBe(discovery.incarnation);
+			expect(processIncarnation(host.pid)).toBe(host.processIncarnation);
+			expect(await client.global("broker.status")).toMatchObject({ ok: true });
 		} finally {
 			await shell.close();
-			for (const file of [hostFile, strayFile]) {
-				const text = fs.existsSync(file) ? fs.readFileSync(file, "utf8") : "";
-				if (text) survivors.push(Number.parseInt(text, 10));
+			if (client && sessionId) {
+				await client
+					.global("session.close", { sessionId }, { idempotencyKey: "guardian-session-close" })
+					.catch(() => {});
 			}
-			for (const pid of survivors) {
-				try {
-					process.kill(pid, "SIGKILL");
-				} catch {}
+			await client?.close();
+			for (const identity of [hostIdentity, brokerIdentity]) {
+				if (!identity) continue;
+				const reference = piNatives.Process.fromPid(identity.pid);
+				if (reference?.incarnation === identity.incarnation) reference.killTree(9);
 			}
 		}
-	});
+	}, 60_000);
 
 	it("reaps a broker-shaped descendant of a cancelled run that is not the published broker (#7998)", async () => {
 		if (process.platform !== "darwin") return;
