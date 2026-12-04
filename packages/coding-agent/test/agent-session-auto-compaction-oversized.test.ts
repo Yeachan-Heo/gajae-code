@@ -295,7 +295,7 @@ describe("AgentSession oversized auto-maintenance guard", () => {
 		expect(events).toHaveLength(1);
 		expect(events[0]).toMatchObject({ willRetry: false });
 	});
-	it("logs each failed candidate's raw reason even when the displayed aggregate masks it", async () => {
+	it("logs each failed candidate's reason even when the displayed aggregate masks it", async () => {
 		appendConversation("masked candidate failure");
 		const events: Extract<AgentSessionEvent, { type: "auto_compaction_end" }>[] = [];
 		session.subscribe(event => {
@@ -317,5 +317,23 @@ describe("AgentSession oversized auto-maintenance guard", () => {
 			model: `${session.model!.provider}/${session.model!.id}`,
 			error: rawReason,
 		});
+	});
+
+	it("masks echoed credentials in the persisted candidate failure log but keeps the reason", async () => {
+		appendConversation("credential-echoing candidate failure");
+		const apiKey = "sk-ant-api03-echoedEchoedEchoedEchoed";
+		const rawReason = `401 {"type":"error","error":{"type":"authentication_error","message":"invalid x-api-key"}}\nx-api-key: ${apiKey}\nAuthorization: Basic dXNlcjpodW50ZXIy\n{"password":"hunter2"}`;
+		vi.spyOn(compactionModule, "compact").mockRejectedValue(new Error(rawReason));
+		const warnSpy = vi.spyOn(logger, "warn");
+
+		await session.runIdleCompaction();
+
+		const candidateLogs = warnSpy.mock.calls.filter(([message]) => message === "Auto-compaction candidate failed");
+		expect(candidateLogs.length).toBeGreaterThan(0);
+		const logged = String((candidateLogs[0]![1] as { error: unknown }).error);
+		expect(logged).toContain("authentication_error");
+		expect(logged).not.toContain(apiKey);
+		expect(logged).not.toContain("dXNlcjpodW50ZXIy");
+		expect(logged).not.toContain("hunter2");
 	});
 });

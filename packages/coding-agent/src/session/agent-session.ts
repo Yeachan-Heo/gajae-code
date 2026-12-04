@@ -235,6 +235,7 @@ import {
 	isUnexpectedSocketCloseMessage,
 	logger,
 	prompt,
+	redactCrashSecrets,
 	Snowflake,
 	safeErrorDescription,
 } from "@gajae-code/utils";
@@ -29714,12 +29715,14 @@ export class AgentSession {
 				// role fallbacks instead of collapsing the chain to its final error.
 				const candidateFailures: Array<{ model: string; message: string }> = [];
 				// The user-facing aggregate is scrubbed and may collapse a reason to a
-				// placeholder, so the raw failure is logged per candidate; otherwise a
-				// failed chain leaves nothing in the log to recover the cause from.
+				// placeholder, so every candidate failure is also logged; otherwise a
+				// failed chain leaves nothing in the log to recover the cause from. The
+				// log is persisted and provider bodies can echo credentials, so only
+				// credential shapes are masked and the rest of the reason is kept.
 				const recordCandidateFailure = (candidate: Model, message: string, rawError: string): void => {
 					const model = `${candidate.provider}/${candidate.id}`;
 					candidateFailures.push({ model, message });
-					logger.warn("Auto-compaction candidate failed", { model, error: rawError });
+					logger.warn("Auto-compaction candidate failed", { model, error: redactCrashSecrets(rawError) });
 				};
 				let previousCandidate: Model | undefined;
 				let previousFailure: unknown;
