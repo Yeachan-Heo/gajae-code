@@ -966,6 +966,7 @@ function removeTransientBlockIndices(output: AssistantMessage): void {
 		delete (block as { index?: number }).index;
 		if (block.type === "toolCall") {
 			delete (block as { partialJson?: string }).partialJson;
+			delete (block as { jsonValidatorState?: unknown }).jsonValidatorState;
 			delete (block as { doneInput?: string }).doneInput;
 			delete (block as { argumentsComplete?: boolean }).argumentsComplete;
 			delete (block as { argumentsAuthoritative?: boolean }).argumentsAuthoritative;
@@ -1706,6 +1707,7 @@ async function trySalvageCodexFinalizedToolCalls(
 			Object.assign(activeToolCall, toolCall);
 			captureUnicodeEscapeEvidence(activeToolCall, rawPartialJson);
 			delete (activeToolCall as { partialJson?: string }).partialJson;
+			delete (activeToolCall as { jsonValidatorState?: unknown }).jsonValidatorState;
 			delete (activeToolCall as { argumentsComplete?: boolean }).argumentsComplete;
 			delete (activeToolCall as { argumentsAuthoritative?: boolean }).argumentsAuthoritative;
 			delete (activeToolCall as { sourceItemId?: string }).sourceItemId;
@@ -2379,6 +2381,7 @@ function handleOutputItemDone(
 		Object.assign(runtime.currentBlock, toolCall);
 		captureUnicodeEscapeEvidence(runtime.currentBlock, item.arguments);
 		delete (runtime.currentBlock as { partialJson?: string }).partialJson;
+		delete (runtime.currentBlock as { jsonValidatorState?: unknown }).jsonValidatorState;
 		delete (runtime.currentBlock as { argumentsComplete?: boolean }).argumentsComplete;
 		delete (runtime.currentBlock as { argumentsAuthoritative?: boolean }).argumentsAuthoritative;
 		delete (runtime.currentBlock as { doneInput?: string }).doneInput;
@@ -2440,6 +2443,7 @@ function handleOutputItemDone(
 		delete runtime.currentBlock.escapedUnicodeArgumentEvidence;
 		Object.assign(runtime.currentBlock, toolCall);
 		delete (runtime.currentBlock as { partialJson?: string }).partialJson;
+		delete (runtime.currentBlock as { jsonValidatorState?: unknown }).jsonValidatorState;
 		delete (runtime.currentBlock as { doneInput?: string }).doneInput;
 		runtime.canSafelyReplayWebsocketOverSse = false;
 		stream.push({ type: "toolcall_end", contentIndex: blockIndex(), toolCall, partial: output });

@@ -88,7 +88,7 @@ function createToolCallSSE(toolId: string, toolName: string, argumentsJson: stri
 		},
 	];
 
-	return events.map(event => `data: ${JSON.stringify(event)}`).join("\n\n") + "\n\n";
+	return `${events.map(event => `data: ${JSON.stringify(event)}`).join("\n\n")}\n\n`;
 }
 
 describe("incremental JSON validator via production path", () => {
