@@ -46,7 +46,11 @@ async function bounded<T>(promise: Promise<T>, label: string, timeoutMs = 15_000
 	]);
 }
 
-function modelsYaml(options: { defaultProviderKey: string | undefined; extraRole?: string }): string {
+function modelsYaml(options: {
+	defaultProviderKey: string | undefined;
+	extraRole?: string;
+	withOtherProvider?: boolean;
+}): string {
 	return [
 		"providers:",
 		"  work-provider:",
@@ -63,6 +67,22 @@ function modelsYaml(options: { defaultProviderKey: string | undefined; extraRole
 		"        cost: {input: 0, output: 0, cacheRead: 0, cacheWrite: 0}",
 		"        contextWindow: 1000",
 		"        maxTokens: 100",
+		...(options.withOtherProvider
+			? [
+					"  other-provider:",
+					"    baseUrl: https://other.example.invalid/v1",
+					"    api: openai-completions",
+					"    apiKeyEnv: GJC_ACP_GATE_TEST_UNSET_OTHER_KEY",
+					"    models:",
+					"      - id: other-model",
+					"        name: other-model",
+					"        reasoning: false",
+					"        input: [text]",
+					"        cost: {input: 0, output: 0, cacheRead: 0, cacheWrite: 0}",
+					"        contextWindow: 1000",
+					"        maxTokens: 100",
+				]
+			: []),
 		"profiles:",
 		`  ${PRESET}:`,
 		"    required_providers: [work-provider]",
@@ -103,6 +123,7 @@ async function createFixture(yaml: string) {
 	const promptInputs: Array<Record<string, unknown>> = [];
 	let promptSocket: { send(message: string): void } | undefined;
 	let profileQueries = 0;
+	let profileGate: Promise<void> | undefined;
 	let brokerSession: Record<string, unknown> = {};
 	const reply = (socket: { send(message: string): void }, id: unknown, result: unknown) =>
 		socket.send(JSON.stringify({ type: "query_response", id, ok: true, result }));
@@ -183,6 +204,7 @@ async function createFixture(yaml: string) {
 							});
 						case "models.profiles.list": {
 							profileQueries++;
+							await profileGate;
 							const items = await surface.query.getModelProfiles!();
 							return reply(socket, frame.id, { page: { items, complete: true } });
 						}
@@ -312,6 +334,27 @@ async function createFixture(yaml: string) {
 		}
 		return outcome;
 	};
+	/** Holds every `models.profiles.list` answer until the returned release function is called. */
+	const holdProfileAnswers = () => {
+		const gate = Promise.withResolvers<void>();
+		profileGate = gate.promise;
+		return () => {
+			profileGate = undefined;
+			gate.resolve();
+		};
+	};
+	/** Lets the host finish the turn it was last given. */
+	const finishTurn = () => {
+		promptSocket!.send(
+			JSON.stringify({
+				type: "agent_end",
+				sessionId: SESSION_ID,
+				commandId: `command-${promptInputs.length}`,
+				turnId: `turn-${promptInputs.length}`,
+				outcome: { kind: "stopped", reason: "end_turn", provenance: "agent" },
+			}),
+		);
+	};
 	const loadAndPrompt = async () => {
 		await load();
 		return await sendPrompt();
@@ -324,6 +367,9 @@ async function createFixture(yaml: string) {
 		load,
 		sendPrompt,
 		loadAndPrompt,
+		agent,
+		holdProfileAnswers,
+		finishTurn,
 		profileQueries: () => profileQueries,
 		updates,
 		surface,
@@ -419,6 +465,58 @@ describe("ACP prompt gate agrees with the host that runs the turn", () => {
 		const outcome = await fixture.sendPrompt();
 		expect(outcome).toMatchObject({ kind: "settled", value: { stopReason: "end_turn" } });
 		expect(fixture.profileQueries()).toBeGreaterThan(queriesAfterRefusal);
+		expect(fixture.promptInputs).toHaveLength(1);
+	});
+
+	test("two prompts revalidating the same session at once each get an answer and only one runs", async () => {
+		const fixture = await createFixture(modelsYaml({ defaultProviderKey: undefined }));
+		await fixture.load();
+		fixture.authStorage.setRuntimeApiKey("work-provider", "runtime-key");
+		const queriesBefore = fixture.profileQueries();
+		const release = fixture.holdProfileAnswers();
+		const settle = (prompt: Promise<unknown>) =>
+			prompt.then(
+				value => ({ kind: "settled" as const, value }),
+				error => ({ kind: "rejected" as const, error }),
+			);
+		const first = settle(fixture.agent.prompt({ sessionId: SESSION_ID, prompt: [{ type: "text", text: "one" }] }));
+		const second = settle(fixture.agent.prompt({ sessionId: SESSION_ID, prompt: [{ type: "text", text: "two" }] }));
+		// Both requests are inside the revalidation when the host answers.
+		while (fixture.profileQueries() < queriesBefore + 2) await Bun.sleep(5);
+		release();
+		const answered = await bounded(
+			Promise.race([Promise.all([first, second]), (async () => {
+				while (fixture.promptInputs.length === 0) await Bun.sleep(5);
+				await Bun.sleep(100);
+				fixture.finishTurn();
+				return await Promise.all([first, second]);
+			})()]),
+			"both prompt answers",
+			5_000,
+		);
+		expect(answered.filter(outcome => outcome.kind === "settled")).toHaveLength(1);
+		const rejected = answered.filter(outcome => outcome.kind === "rejected") as Array<{
+			error: { code?: string };
+		}>;
+		expect(rejected).toHaveLength(1);
+		expect(rejected[0]!.error.code).toBe("conflict");
+		expect(fixture.promptInputs).toHaveLength(1);
+	});
+
+	test("an unreadable credential state behind a bare role is unknown, not missing credentials", async () => {
+		const fixture = await createFixture(
+			modelsYaml({ defaultProviderKey: "LITERAL", extraRole: "other-model", withOtherProvider: true }),
+		);
+		const original = fixture.registry.getApiKeyForProvider.bind(fixture.registry);
+		fixture.registry.getApiKeyForProvider = (async (...args: Parameters<typeof original>) => {
+			if (args[0] === "other-provider") throw new Error("credential store busy");
+			return await original(...args);
+		}) as typeof original;
+		// The prompt gate asks the host again before refusing, so judge the first answer directly.
+		const profiles = (await fixture.surface.query.getModelProfiles!()) as Array<{ id: string }>;
+		expect(profiles.find(profile => profile.id === PRESET)).not.toHaveProperty("available");
+		const outcome = await fixture.loadAndPrompt();
+		expect(outcome).toMatchObject({ kind: "settled", value: { stopReason: "end_turn" } });
 		expect(fixture.promptInputs).toHaveLength(1);
 	});
 });

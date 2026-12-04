@@ -2700,16 +2700,24 @@ export class AcpAgent implements Agent {
 		// A first-turn retry holds the session across its backoff gap. Any prompt that is not the
 		// retry owner is rejected here, before any state mutation or dispatch, so it cannot steal
 		// the first turn while the authorized retry is still pending (review P1, issue #5574).
-		if (record.pendingFirstPromptRetry && record.pendingFirstPromptRetry !== retryReservation)
-			throw new AcpSdkAdapterError("conflict", "ACP session is retrying its first prompt.");
-		if (record.activePrompt) throw new AcpSdkAdapterError("conflict", "ACP session already has an active prompt.");
-		if (record.uncertainAbortOwner)
-			throw new AcpSdkAdapterError(
-				"conflict",
-				"ACP session is still awaiting the uncertainly aborted turn's terminal.",
-			);
+		const rejectIfSessionOwned = (): void => {
+			if (record.pendingFirstPromptRetry && record.pendingFirstPromptRetry !== retryReservation)
+				throw new AcpSdkAdapterError("conflict", "ACP session is retrying its first prompt.");
+			if (record.activePrompt) throw new AcpSdkAdapterError("conflict", "ACP session already has an active prompt.");
+			if (record.uncertainAbortOwner)
+				throw new AcpSdkAdapterError(
+					"conflict",
+					"ACP session is still awaiting the uncertainly aborted turn's terminal.",
+				);
+		};
+		rejectIfSessionOwned();
 		if (record.authFailure) {
 			await this.#revalidateAuthFailure(record);
+			// The await let another prompt, a retry, or a close take the session; ownership is
+			// decided again so that every request still gets exactly one answer.
+			if (this.#sessions.get(params.sessionId) !== record)
+				throw new AcpSdkAdapterError("not_found", `Unknown session, not found: ${params.sessionId}`);
+			rejectIfSessionOwned();
 			if (record.authFailure) throw new AcpSdkAdapterError("authentication_failed", record.authFailure);
 		}
 		if (this.#retiredPromptAcknowledgements.has(params.sessionId))

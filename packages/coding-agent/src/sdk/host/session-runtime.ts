@@ -2460,6 +2460,24 @@ function createQuerySurface(
 			}
 			const bindings = resolveProfileBindings(profile);
 			const availableModels = getProfileAvailableModels();
+			// Role preflight reads credentials through the registry itself; a lookup that throws there
+			// is as unknown as one that throws in the default chain.
+			const trackCredentialLookups = (registry: typeof ctx.modelRegistry): typeof ctx.modelRegistry =>
+				new Proxy(registry, {
+					get(target, property) {
+						const member = Reflect.get(target, property, target);
+						if (typeof member !== "function") return member;
+						if (property !== "getApiKeyForProvider") return member.bind(target);
+						return async (...args: unknown[]) => {
+							try {
+								return await member.apply(target, args);
+							} catch (error) {
+								credentialLookupFailed = true;
+								throw error;
+							}
+						};
+					},
+				});
 			const resolutionRegistry = {
 				...ctx.modelRegistry,
 				getAvailable: () => availableModels,
@@ -2524,7 +2542,7 @@ function createQuerySurface(
 					bindings: { ...bindings, modelRoles, agentModelOverrides },
 					roleCatalogModels: ctx.modelRegistry.getAll(getProfileCredentialSessionId()),
 					settings: options.settings as Settings,
-					modelRegistry: ctx.modelRegistry,
+					modelRegistry: trackCredentialLookups(ctx.modelRegistry),
 					sessionId: "",
 					credentialSessionId: getProfileCredentialSessionId(),
 					profileLabel: profile.displayName ?? profile.name,
