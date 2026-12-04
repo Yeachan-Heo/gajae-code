@@ -1301,10 +1301,11 @@ function mapOptionsForApi<TApi extends Api>(
 
 	switch (model.api) {
 		case "anthropic-messages": {
+			const anthropicBase = { ...base, compaction: options?.anthropicCompaction };
 			const miniMaxMode = getMiniMaxThinkingMode(model);
 			if (miniMaxMode) {
 				return castApi<"anthropic-messages">({
-					...base,
+					...anthropicBase,
 					thinkingEnabled:
 						miniMaxMode === "toggle" ? !!options?.reasoning && !options?.disableReasoning : undefined,
 					toolChoice: mapAnthropicToolChoice(options?.toolChoice),
@@ -1315,7 +1316,7 @@ function mapOptionsForApi<TApi extends Api>(
 			const reasoning = options?.disableReasoning ? undefined : options?.reasoning;
 			if (!reasoning || !model.reasoning) {
 				return castApi<"anthropic-messages">({
-					...base,
+					...anthropicBase,
 					thinkingEnabled: false,
 					toolChoice: mapAnthropicToolChoice(options?.toolChoice),
 					thinkingDisplay: options?.hideThinkingSummary ? "omitted" : undefined,
@@ -1326,7 +1327,7 @@ function mapOptionsForApi<TApi extends Api>(
 			let thinkingBudget = options?.thinkingBudgets?.[reasoning] ?? ANTHROPIC_THINKING[reasoning];
 			if (thinkingBudget <= 0) {
 				return castApi<"anthropic-messages">({
-					...base,
+					...anthropicBase,
 					thinkingEnabled: false,
 					toolChoice: mapAnthropicToolChoice(options?.toolChoice),
 					thinkingDisplay: options?.hideThinkingSummary ? "omitted" : undefined,
@@ -1358,7 +1359,7 @@ function mapOptionsForApi<TApi extends Api>(
 				}
 
 				return castApi<"anthropic-messages">({
-					...base,
+					...anthropicBase,
 					maxTokens: adaptiveMaxTokens,
 					thinkingEnabled: true,
 					effort,
@@ -1370,7 +1371,7 @@ function mapOptionsForApi<TApi extends Api>(
 
 			if (ANTHROPIC_USE_INTERLEAVED_THINKING) {
 				return castApi<"anthropic-messages">({
-					...base,
+					...anthropicBase,
 					thinkingEnabled: true,
 					thinkingBudgetTokens: thinkingBudget,
 					toolChoice: mapAnthropicToolChoice(options?.toolChoice),
@@ -1395,7 +1396,7 @@ function mapOptionsForApi<TApi extends Api>(
 			// If thinking budget is too low, disable thinking
 			if (thinkingBudget <= 0) {
 				return castApi<"anthropic-messages">({
-					...base,
+					...anthropicBase,
 					thinkingEnabled: false,
 					toolChoice: mapAnthropicToolChoice(options?.toolChoice),
 					thinkingDisplay: options?.hideThinkingSummary ? "omitted" : undefined,
@@ -1403,7 +1404,7 @@ function mapOptionsForApi<TApi extends Api>(
 				});
 			} else {
 				return castApi<"anthropic-messages">({
-					...base,
+					...anthropicBase,
 					maxTokens,
 					thinkingEnabled: true,
 					thinkingBudgetTokens: thinkingBudget,

@@ -1,0 +1,646 @@
+import { describe, expect, it } from "bun:test";
+import { Anthropic } from "@anthropic-ai/sdk";
+import { Effort, supportsAnthropicOnDemandCompaction } from "../src/model-thinking";
+import { ANTHROPIC_COMPACTION_BETA, streamAnthropic } from "../src/providers/anthropic";
+import { completeSimple } from "../src/stream";
+import type {
+	AssistantMessage,
+	Context,
+	FetchImpl,
+	Model,
+	ProviderSessionState,
+	ToolResultMessage,
+} from "../src/types";
+
+// A non-first-party host keeps the request body uncompressed, so it can be inspected directly.
+const model: Model<"anthropic-messages"> = {
+	id: "claude-opus-5-5",
+	name: "Claude Opus 5.5",
+	api: "anthropic-messages",
+	provider: "anthropic",
+	baseUrl: "https://gateway.example.test",
+	reasoning: true,
+	thinking: { mode: "anthropic-adaptive", minLevel: Effort.Minimal, maxLevel: Effort.Max },
+	input: ["text"],
+	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+	contextWindow: 1_000_000,
+	maxTokens: 128_000,
+};
+
+const assistantTurn: AssistantMessage = {
+	role: "assistant",
+	content: [
+		{ type: "thinking", thinking: "Read alpha.cfg first; it is the older file.", thinkingSignature: "sig-alpha" },
+		{ type: "text", text: "Checking." },
+		{ type: "toolCall", id: "toolu_1", name: "read_file", arguments: { path: "alpha.cfg" } },
+	],
+	api: "anthropic-messages",
+	provider: "anthropic",
+	model: "claude-opus-5-5",
+	usage: {
+		input: 0,
+		output: 0,
+		cacheRead: 0,
+		cacheWrite: 0,
+		totalTokens: 0,
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+	},
+	stopReason: "toolUse",
+	timestamp: 1,
+};
+
+const toolResult: ToolResultMessage = {
+	role: "toolResult",
+	toolCallId: "toolu_1",
+	toolName: "read_file",
+	content: [{ type: "text", text: "max_retries = 5" }],
+	isError: false,
+	timestamp: 2,
+};
+
+const context: Context = {
+	systemPrompt: ["Live system prompt."],
+	messages: [{ role: "user", content: "Find the retry policy.", timestamp: 0 }, assistantTurn, toolResult],
+	tools: [
+		{
+			name: "read_file",
+			description: "Read a file.",
+			parameters: { type: "object", properties: { path: { type: "string" } }, required: ["path"] } as never,
+		},
+	],
+};
+
+function sse(events: Array<Record<string, unknown>>): Response {
+	const body = events.map(event => `event: ${String(event.type)}\ndata: ${JSON.stringify(event)}\n\n`).join("");
+	return new Response(body, { status: 200, headers: { "content-type": "text/event-stream" } });
+}
+
+const messageStart = {
+	type: "message_start",
+	message: {
+		id: "msg_compaction",
+		usage: { input_tokens: 0, output_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 },
+	},
+};
+
+function compactionResponse(summary: string): Response {
+	return sse([
+		messageStart,
+		{
+			type: "content_block_start",
+			index: 0,
+			content_block: { type: "compaction", content: summary, signature: "sig" },
+		},
+		{ type: "content_block_stop", index: 0 },
+		{
+			type: "message_delta",
+			delta: { stop_reason: "compaction" },
+			usage: { input_tokens: 0, output_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 },
+		},
+		{ type: "message_stop" },
+	]);
+}
+
+function textResponse(text: string): Response {
+	return sse([
+		messageStart,
+		{ type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
+		{ type: "content_block_delta", index: 0, delta: { type: "text_delta", text } },
+		{ type: "content_block_stop", index: 0 },
+		{ type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: 1 } },
+		{ type: "message_stop" },
+	]);
+}
+
+interface Captured {
+	body: Record<string, unknown>;
+	beta: string;
+}
+
+function capturingFetch(respond: () => Response): { fetch: FetchImpl; calls: Captured[] } {
+	const calls: Captured[] = [];
+	const fetchImpl = (async (_input: string | URL | Request, init?: RequestInit) => {
+		calls.push({
+			body: JSON.parse(String(init?.body)) as Record<string, unknown>,
+			beta: new Headers(init?.headers).get("anthropic-beta") ?? "",
+		});
+		return respond();
+	}) as FetchImpl;
+	return { fetch: fetchImpl, calls };
+}
+function capturingFetchByCall(respond: (call: Captured, index: number) => Response): {
+	fetch: FetchImpl;
+	calls: Captured[];
+} {
+	const calls: Captured[] = [];
+	const fetchImpl = (async (_input: string | URL | Request, init?: RequestInit) => {
+		const call = {
+			body: JSON.parse(String(init?.body)) as Record<string, unknown>,
+			beta: new Headers(init?.headers).get("anthropic-beta") ?? "",
+		};
+		calls.push(call);
+		return respond(call, calls.length - 1);
+	}) as FetchImpl;
+	return { fetch: fetchImpl, calls };
+}
+
+/** 400 shape Anthropic sends when a replayed thinking signature fails the prefix check. */
+function signatureRejection(): Response {
+	return new Response(
+		JSON.stringify({
+			type: "error",
+			error: {
+				type: "invalid_request_error",
+				message: "messages.1.content.0: Invalid `signature` in `thinking` block",
+			},
+		}),
+		{ status: 400, headers: { "content-type": "application/json" } },
+	);
+}
+
+function replayedThinkingTypes(body: Record<string, unknown>): string[] {
+	const messages = (body.messages as Array<{ content?: unknown }> | undefined) ?? [];
+	return messages.flatMap(message =>
+		Array.isArray(message.content)
+			? (message.content as Array<{ type?: string }>)
+					.map(block => block.type ?? "")
+					.filter(type => type === "thinking" || type === "redacted_thinking")
+			: [],
+	);
+}
+/** 400 shape Anthropic sends when the latest assistant turn comes back without a thinking block it produced. */
+function mutationRejection(): Response {
+	return new Response(
+		JSON.stringify({
+			type: "error",
+			error: {
+				type: "invalid_request_error",
+				message:
+					"messages.3.content.0: `thinking` block in the latest assistant message cannot be modified. These blocks must remain as in the original response.",
+			},
+		}),
+		{ status: 400, headers: { "content-type": "application/json" } },
+	);
+}
+
+const assistantTextTurn: AssistantMessage = {
+	...assistantTurn,
+	content: [
+		{ type: "thinking", thinking: "The retry policy lives in alpha.cfg.", thinkingSignature: "sig-final" },
+		{ type: "text", text: "alpha.cfg sets max_retries = 5." },
+	],
+	stopReason: "stop",
+};
+// Latest turn whose thinking arrived as a bare start/stop pair: empty and
+// unsigned in history, so the block cannot go back on the wire.
+const unsignedFinalTurn: AssistantMessage = {
+	...assistantTurn,
+	content: [
+		{ type: "thinking", thinking: "" },
+		{ type: "text", text: "alpha.cfg sets max_retries = 5." },
+	],
+	stopReason: "stop",
+};
+
+// Signed thinking earlier in the history, unreplayable thinking on the last turn.
+const unreplayableFinalContext: Context = {
+	...context,
+	messages: [...context.messages, assistantTextTurn, unsignedFinalTurn],
+};
+
+describe("Anthropic on-demand compaction request", () => {
+	it("sends the compaction parameter and beta header with the native history unchanged", async () => {
+		const { fetch, calls } = capturingFetch(() => compactionResponse("Summary text."));
+
+		await streamAnthropic(model, context, {
+			apiKey: "test-key",
+			fetch,
+			thinkingEnabled: true,
+			toolChoice: "any",
+			stopSequences: ["STOP"],
+			compaction: { type: "summarize", instructions: "Summarize the session." },
+		}).result();
+
+		expect(calls).toHaveLength(1);
+		const [{ body, beta }] = calls;
+		expect(body.compaction).toEqual({ type: "summarize", instructions: "Summarize the session." });
+		expect(beta.split(",")).toContain(ANTHROPIC_COMPACTION_BETA);
+		// Client defaults stay on the wire: the compaction beta is added there
+		// once, and a request-level header must not replace them.
+		expect(beta.split(",").filter(value => value === ANTHROPIC_COMPACTION_BETA)).toHaveLength(1);
+		expect(beta.split(",")).toContain("context-management-2025-06-27");
+		// The API rejects these on a compaction request.
+		expect(body.tool_choice).toBeUndefined();
+		expect(body.stop_sequences).toBeUndefined();
+		const messages = body.messages as Array<{ role: string; content: Array<Record<string, unknown>> }>;
+		expect(messages[1].content[0]).toEqual({
+			type: "thinking",
+			thinking: "Read alpha.cfg first; it is the older file.",
+			signature: "sig-alpha",
+		});
+		expect(messages[1].content.some(block => block.type === "tool_use")).toBe(true);
+		expect(messages[2].content[0]?.type).toBe("tool_result");
+		expect(JSON.stringify(body.system)).toContain("Live system prompt.");
+		expect((body.tools as Array<{ name: string }>).map(tool => tool.name)).toEqual(["read_file"]);
+	});
+
+	it("leaves ordinary requests without the compaction parameter or beta", async () => {
+		const { fetch, calls } = capturingFetch(() => textResponse("hi"));
+
+		await streamAnthropic(model, context, { apiKey: "test-key", fetch }).result();
+
+		expect(calls).toHaveLength(1);
+		expect("compaction" in calls[0].body).toBe(false);
+		expect(calls[0].beta.split(",")).not.toContain(ANTHROPIC_COMPACTION_BETA);
+	});
+
+	it("returns the compaction block text as the response with stop_reason compaction mapped to stop", async () => {
+		const { fetch } = capturingFetch(() => compactionResponse("## Goal\nFind the retry policy."));
+
+		const message = await streamAnthropic(model, context, {
+			apiKey: "test-key",
+			fetch,
+			compaction: { type: "summarize" },
+		}).result();
+
+		expect(message.stopReason).toBe("stop");
+		expect(message.content).toEqual([{ type: "text", text: "## Goal\nFind the retry policy." }]);
+	});
+
+	it("routes anthropicCompaction from completeSimple to the Anthropic request", async () => {
+		const { fetch, calls } = capturingFetch(() => compactionResponse("Routed summary."));
+
+		const message = await completeSimple(model, context, {
+			apiKey: "test-key",
+			fetch,
+			reasoning: Effort.High,
+			anthropicCompaction: { type: "summarize", instructions: "Summarize." },
+		});
+
+		expect(calls[0]?.body.compaction).toEqual({ type: "summarize", instructions: "Summarize." });
+		expect(message.content).toEqual([{ type: "text", text: "Routed summary." }]);
+	});
+
+	it("flags the response as compaction when the compaction block streams", async () => {
+		const { fetch } = capturingFetch(() =>
+			sse([
+				messageStart,
+				{
+					type: "content_block_start",
+					index: 0,
+					content_block: { type: "compaction", content: "Block summary.", signature: "sig" },
+				},
+				{ type: "content_block_stop", index: 0 },
+				{ type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: 1 } },
+				{ type: "message_stop" },
+			]),
+		);
+
+		const message = await streamAnthropic(model, context, {
+			apiKey: "test-key",
+			fetch,
+			compaction: { type: "summarize" },
+		}).result();
+
+		// A streamed compaction block is proof on its own, even when a proxy
+		// echoes a plain end_turn stop reason.
+		expect(message.stopReason).toBe("stop");
+		expect(message.compaction).toBe(true);
+		expect(message.content).toEqual([{ type: "text", text: "Block summary." }]);
+	});
+
+	it("flags the response as compaction on the compaction stop reason alone", async () => {
+		const { fetch } = capturingFetch(() =>
+			sse([
+				messageStart,
+				{ type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
+				{ type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "Stop-reason summary." } },
+				{ type: "content_block_stop", index: 0 },
+				{ type: "message_delta", delta: { stop_reason: "compaction" }, usage: { output_tokens: 1 } },
+				{ type: "message_stop" },
+			]),
+		);
+
+		const message = await streamAnthropic(model, context, {
+			apiKey: "test-key",
+			fetch,
+			compaction: { type: "summarize" },
+		}).result();
+
+		expect(message.stopReason).toBe("stop");
+		expect(message.compaction).toBe(true);
+		expect(message.content).toEqual([{ type: "text", text: "Stop-reason summary." }]);
+	});
+
+	it("does not flag an ordinary response as compaction", async () => {
+		const { fetch } = capturingFetch(() => textResponse("A plain answer."));
+
+		const message = await streamAnthropic(model, context, { apiKey: "test-key", fetch }).result();
+
+		expect(message.stopReason).toBe("stop");
+		expect(message.compaction).toBeUndefined();
+	});
+
+	it("sends the compaction beta header per request for an injected client", async () => {
+		const { fetch, calls } = capturingFetch(() => compactionResponse("Injected summary."));
+		const client = new Anthropic({ apiKey: "test-key", baseURL: model.baseUrl, fetch });
+
+		const message = await streamAnthropic(model, context, {
+			client,
+			compaction: { type: "summarize", instructions: "Summarize." },
+		}).result();
+
+		// The injected-client branch skips the client-level beta setup, so the
+		// beta must ride on the request options of `messages.create`.
+		expect(calls).toHaveLength(1);
+		expect(calls[0].beta.split(",")).toContain(ANTHROPIC_COMPACTION_BETA);
+		expect(calls[0].body.compaction).toEqual({ type: "summarize", instructions: "Summarize." });
+		expect(message.stopReason).toBe("stop");
+		expect(message.compaction).toBe(true);
+	});
+
+	it("leaves an injected-client ordinary request without a beta header", async () => {
+		const { fetch, calls } = capturingFetch(() => textResponse("plain"));
+		const client = new Anthropic({ apiKey: "test-key", baseURL: model.baseUrl, fetch });
+
+		await streamAnthropic(model, context, { client }).result();
+
+		expect(calls).toHaveLength(1);
+		expect(calls[0].beta).toBe("");
+		expect("compaction" in calls[0].body).toBe(false);
+	});
+
+	it("merges the compaction beta with the injected client's own default betas", async () => {
+		const { fetch, calls } = capturingFetch(() => compactionResponse("Merged summary."));
+		const client = new Anthropic({
+			apiKey: "test-key",
+			baseURL: model.baseUrl,
+			fetch,
+			defaultHeaders: { "anthropic-beta": "context-management-2025-06-27" },
+		});
+
+		const message = await streamAnthropic(model, context, {
+			client,
+			compaction: { type: "summarize", instructions: "Summarize." },
+		}).result();
+
+		// The SDK replaces same-name headers between header sources, so the
+		// request-level header must carry the client's default betas too.
+		expect(calls).toHaveLength(1);
+		const betas = calls[0].beta.split(",").map(value => value.trim());
+		expect(betas).toContain(ANTHROPIC_COMPACTION_BETA);
+		expect(betas).toContain("context-management-2025-06-27");
+		expect(betas.filter(value => value === ANTHROPIC_COMPACTION_BETA)).toHaveLength(1);
+		expect(betas.filter(value => value === "context-management-2025-06-27")).toHaveLength(1);
+		expect(calls[0].body.compaction).toEqual({ type: "summarize", instructions: "Summarize." });
+		expect(message.stopReason).toBe("stop");
+		expect(message.compaction).toBe(true);
+	});
+
+	it("merges default betas under a differently cased header name", async () => {
+		const { fetch, calls } = capturingFetch(() => compactionResponse("Case-insensitive summary."));
+		const client = new Anthropic({
+			apiKey: "test-key",
+			baseURL: model.baseUrl,
+			fetch,
+			defaultHeaders: { "Anthropic-Beta": "context-management-2025-06-27" },
+		});
+
+		await streamAnthropic(model, context, {
+			client,
+			compaction: { type: "summarize" },
+		}).result();
+
+		const betas = calls[0].beta.split(",").map(value => value.trim());
+		expect(betas).toContain(ANTHROPIC_COMPACTION_BETA);
+		expect(betas).toContain("context-management-2025-06-27");
+		expect(betas.filter(value => value === ANTHROPIC_COMPACTION_BETA)).toHaveLength(1);
+	});
+
+	it("does not double the compaction beta already present in the client defaults", async () => {
+		const { fetch, calls } = capturingFetch(() => compactionResponse("Default-carried summary."));
+		const client = new Anthropic({
+			apiKey: "test-key",
+			baseURL: model.baseUrl,
+			fetch,
+			defaultHeaders: { "anthropic-beta": `context-management-2025-06-27,${ANTHROPIC_COMPACTION_BETA}` },
+		});
+
+		await streamAnthropic(model, context, {
+			client,
+			compaction: { type: "summarize" },
+		}).result();
+
+		const betas = calls[0].beta.split(",").map(value => value.trim());
+		expect(betas.filter(value => value === ANTHROPIC_COMPACTION_BETA)).toHaveLength(1);
+		expect(betas).toContain("context-management-2025-06-27");
+	});
+
+	it("merges default betas given as a Headers instance", async () => {
+		const { fetch, calls } = capturingFetch(() => compactionResponse("Headers-instance summary."));
+		const client = new Anthropic({
+			apiKey: "test-key",
+			baseURL: model.baseUrl,
+			fetch,
+			defaultHeaders: new Headers({ "anthropic-beta": "context-management-2025-06-27" }),
+		});
+
+		await streamAnthropic(model, context, {
+			client,
+			compaction: { type: "summarize" },
+		}).result();
+
+		const betas = calls[0].beta.split(",").map(value => value.trim());
+		expect(betas).toContain(ANTHROPIC_COMPACTION_BETA);
+		expect(betas).toContain("context-management-2025-06-27");
+		expect(betas.filter(value => value === ANTHROPIC_COMPACTION_BETA)).toHaveLength(1);
+	});
+});
+
+describe("Anthropic compaction request failure isolation", () => {
+	it("surfaces the server rejection instead of stripping all thinking from a compaction request", async () => {
+		// The latest assistant thinking is unreplayable (empty, unsigned) and earlier
+		// turns carry signed thinking. A proactive all-thinking drop would hand the
+		// summarizer a thinking-free conversation and let a compaction proof succeed;
+		// instead the request must carry the surviving thinking and take the server's
+		// rejection to the compaction caller, which falls back locally.
+		const { fetch, calls } = capturingFetchByCall(call =>
+			replayedThinkingTypes(call.body).length > 0
+				? mutationRejection()
+				: compactionResponse("Thinking-free summary."),
+		);
+
+		const message = await streamAnthropic(model, unreplayableFinalContext, {
+			apiKey: "test-key",
+			fetch,
+			thinkingEnabled: true,
+			compaction: { type: "summarize", instructions: "Summarize the session." },
+		}).result();
+
+		expect(message.stopReason).toBe("error");
+		expect(message.errorStatus).toBe(400);
+		expect(message.errorMessage).toContain("cannot be modified");
+		expect(calls).toHaveLength(1);
+		expect(replayedThinkingTypes(calls[0].body)).toHaveLength(2);
+	});
+
+	it("does not inherit the session's thinking replay repair scope on a compaction request", async () => {
+		const providerSessionState = new Map<string, ProviderSessionState>();
+		// An ordinary turn is repaired in place and records the session-wide scope.
+		const ordinary = capturingFetchByCall((_call, index) =>
+			index === 0 ? signatureRejection() : textResponse("repaired"),
+		);
+		const repaired = await streamAnthropic(model, context, {
+			apiKey: "test-key",
+			fetch: ordinary.fetch,
+			thinkingEnabled: true,
+			providerSessionState,
+		}).result();
+		expect(repaired.stopReason).toBe("stop");
+		expect(replayedThinkingTypes(ordinary.calls[1].body)).toHaveLength(0);
+
+		// The compaction request on the same session must still carry its thinking:
+		// the scope exists to keep ordinary turns sendable, not to pre-strip the
+		// one request that exists to read that thinking.
+		const compaction = capturingFetch(() => compactionResponse("Summary with thinking."));
+		const message = await streamAnthropic(model, context, {
+			apiKey: "test-key",
+			fetch: compaction.fetch,
+			thinkingEnabled: true,
+			providerSessionState,
+			compaction: { type: "summarize", instructions: "Summarize the session." },
+		}).result();
+
+		expect(message.stopReason).toBe("stop");
+		expect(compaction.calls).toHaveLength(1);
+		expect(replayedThinkingTypes(compaction.calls[0].body)).toHaveLength(1);
+	});
+
+	it("still repairs an ordinary request whose latest assistant thinking is unreplayable", async () => {
+		const { fetch, calls } = capturingFetch(() => textResponse("ok"));
+
+		const message = await streamAnthropic(model, unreplayableFinalContext, {
+			apiKey: "test-key",
+			fetch,
+			thinkingEnabled: true,
+		}).result();
+
+		// Ordinary requests keep the proactive first-build drop: the round trip it
+		// saves is worth more there than the dropped blocks.
+		expect(message.stopReason).toBe("stop");
+		expect(calls).toHaveLength(1);
+		expect(replayedThinkingTypes(calls[0].body)).toHaveLength(0);
+	});
+
+	it("surfaces a rejected thinking signature instead of silently repairing a compaction request", async () => {
+		const { fetch, calls } = capturingFetchByCall((_call, index) =>
+			index === 0 ? signatureRejection() : textResponse("repaired"),
+		);
+
+		const message = await streamAnthropic(model, context, {
+			apiKey: "test-key",
+			fetch,
+			thinkingEnabled: true,
+			compaction: { type: "summarize", instructions: "Summarize the session." },
+		}).result();
+
+		// The provider must not retry a compaction request without thinking: the
+		// summarizer exists to read that thinking, so the rejection has to reach
+		// the caller and send compaction to the local fallback.
+		expect(message.stopReason).toBe("error");
+		expect(message.errorStatus).toBe(400);
+		expect(message.errorMessage).toContain("Invalid `signature` in `thinking` block");
+		expect(calls).toHaveLength(1);
+		expect(replayedThinkingTypes(calls[0].body)).toHaveLength(1);
+	});
+
+	it("still repairs an ordinary request whose thinking signatures are rejected", async () => {
+		const { fetch, calls } = capturingFetchByCall((_call, index) =>
+			index === 0 ? signatureRejection() : textResponse("recovered"),
+		);
+
+		const message = await streamAnthropic(model, context, {
+			apiKey: "test-key",
+			fetch,
+			thinkingEnabled: true,
+		}).result();
+
+		expect(message.stopReason).toBe("stop");
+		expect(calls).toHaveLength(2);
+		expect(replayedThinkingTypes(calls[1].body)).toHaveLength(0);
+	});
+
+	it("does not append the trailing Continue. user turn to a compaction request", async () => {
+		const assistantFinal: Context = { ...context, messages: [...context.messages, assistantTextTurn] };
+		const { fetch, calls } = capturingFetch(() => compactionResponse("Summary text."));
+
+		await streamAnthropic(model, assistantFinal, {
+			apiKey: "test-key",
+			fetch,
+			compaction: { type: "summarize" },
+		}).result();
+
+		expect(calls).toHaveLength(1);
+		const messages = calls[0].body.messages as Array<{ role: string }>;
+		// The documented request may end on an assistant turn (only an unanswered
+		// trailing tool call is rejected), and the summarizer must not read the
+		// synthetic transport marker as a user reply.
+		expect(messages.at(-1)?.role).toBe("assistant");
+		expect(JSON.stringify(calls[0].body.messages)).not.toContain("Continue.");
+	});
+
+	it("keeps the session thinking replay intact after a managed compaction request is rejected", async () => {
+		const { fetch, calls } = capturingFetchByCall(() => signatureRejection());
+		const providerSessionState = new Map<string, ProviderSessionState>();
+
+		const first = await streamAnthropic(model, context, {
+			apiKey: "test-key",
+			fetch,
+			thinkingEnabled: true,
+			fallbackManaged: true,
+			providerSessionState,
+			compaction: { type: "summarize", instructions: "Summarize the session." },
+		}).result();
+		expect(first.stopReason).toBe("error");
+		expect(calls).toHaveLength(1);
+
+		// The next managed attempt is an ordinary turn: a compaction rejection
+		// must not record the session-wide repair that strips its thinking.
+		const ordinary = capturingFetch(() => textResponse("ok"));
+		const second = await streamAnthropic(model, context, {
+			apiKey: "test-key",
+			fetch: ordinary.fetch,
+			thinkingEnabled: true,
+			fallbackManaged: true,
+			providerSessionState,
+		}).result();
+
+		expect(second.stopReason).toBe("stop");
+		expect(replayedThinkingTypes(ordinary.calls[0].body)).toHaveLength(1);
+	});
+});
+
+describe("supportsAnthropicOnDemandCompaction", () => {
+	it.each([
+		"claude-opus-5-5",
+		"claude-opus-4-6",
+		"claude-sonnet-4-6",
+		"claude-sonnet-5",
+		"claude-haiku-5-5",
+		"claude-fable-5-1",
+		"claude-mythos-preview",
+		"us.anthropic/claude-opus-4-8",
+	])("accepts documented model %s", id => {
+		expect(supportsAnthropicOnDemandCompaction(id)).toBe(true);
+	});
+
+	it.each([
+		"claude-opus-4-5",
+		"claude-sonnet-4-5",
+		"claude-haiku-4-5",
+		"claude-haiku-5",
+		"gpt-5.5",
+	])("rejects undocumented model %s", id => {
+		expect(supportsAnthropicOnDemandCompaction(id)).toBe(false);
+	});
+});

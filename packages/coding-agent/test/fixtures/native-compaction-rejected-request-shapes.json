@@ -1,0 +1,136 @@
+{
+  "source": "Two requests recorded from a live session on default settings (thinking medium, API key); content removed.",
+  "rejectedCompaction": {
+    "fields": [
+      "cache_control",
+      "compaction",
+      "max_tokens",
+      "messages",
+      "metadata",
+      "model",
+      "output_config",
+      "stream",
+      "system",
+      "thinking",
+      "tools"
+    ],
+    "thinking": {
+      "type": "adaptive",
+      "display": "summarized"
+    },
+    "outputConfig": {
+      "effort": "high"
+    },
+    "cacheControl": {
+      "type": "ephemeral",
+      "ttl": "1h"
+    },
+    "compaction": {
+      "type": "summarize"
+    },
+    "system": [
+      {
+        "type": "text",
+        "cacheControl": null
+      },
+      {
+        "type": "text",
+        "cacheControl": {
+          "type": "ephemeral",
+          "ttl": "1h"
+        }
+      }
+    ],
+    "tools": [
+      {
+        "name": "read",
+        "hasIntentField": false
+      },
+      {
+        "name": "search",
+        "hasIntentField": false
+      },
+      {
+        "name": "find",
+        "hasIntentField": false
+      },
+      {
+        "name": "goal",
+        "hasIntentField": false
+      }
+    ],
+    "messageCount": 85,
+    "blockKinds": {
+      "assistant:text": 10,
+      "assistant:thinking": 12,
+      "assistant:tool_use": 65,
+      "user:string": 11,
+      "user:tool_result": 65
+    }
+  },
+  "ordinaryTurn": {
+    "fields": [
+      "cache_control",
+      "max_tokens",
+      "messages",
+      "metadata",
+      "model",
+      "output_config",
+      "stream",
+      "system",
+      "thinking",
+      "tools"
+    ],
+    "thinking": {
+      "type": "adaptive",
+      "display": "summarized"
+    },
+    "outputConfig": {
+      "effort": "medium"
+    },
+    "cacheControl": {
+      "type": "ephemeral",
+      "ttl": "1h"
+    },
+    "compaction": null,
+    "system": [
+      {
+        "type": "text",
+        "cacheControl": null
+      },
+      {
+        "type": "text",
+        "cacheControl": {
+          "type": "ephemeral",
+          "ttl": "1h"
+        }
+      }
+    ],
+    "tools": [
+      {
+        "name": "read",
+        "hasIntentField": true
+      },
+      {
+        "name": "search",
+        "hasIntentField": true
+      },
+      {
+        "name": "find",
+        "hasIntentField": true
+      },
+      {
+        "name": "goal",
+        "hasIntentField": false
+      }
+    ],
+    "messageCount": 14,
+    "blockKinds": {
+      "assistant:text": 2,
+      "assistant:thinking": 3,
+      "assistant:tool_use": 7,
+      "user:string": 4,
+      "user:tool_result": 7
+    }
+  }
+}
