@@ -9,7 +9,7 @@ import { Settings } from "@gajae-code/coding-agent/config/settings";
 import { AgentSession, type AgentSessionEvent } from "@gajae-code/coding-agent/session/agent-session";
 import { AuthStorage } from "@gajae-code/coding-agent/session/auth-storage";
 import { SessionManager } from "@gajae-code/coding-agent/session/session-manager";
-import { TempDir } from "@gajae-code/utils";
+import { logger, TempDir } from "@gajae-code/utils";
 import { assistantMsg, userMsg } from "./utilities";
 
 describe("AgentSession oversized auto-maintenance guard", () => {
@@ -294,5 +294,28 @@ describe("AgentSession oversized auto-maintenance guard", () => {
 		expect(waitSpy).toHaveBeenCalled();
 		expect(events).toHaveLength(1);
 		expect(events[0]).toMatchObject({ willRetry: false });
+	});
+	it("logs each failed candidate's raw reason even when the displayed aggregate masks it", async () => {
+		appendConversation("masked candidate failure");
+		const events: Extract<AgentSessionEvent, { type: "auto_compaction_end" }>[] = [];
+		session.subscribe(event => {
+			if (event.type === "auto_compaction_end") events.push(event);
+		});
+		// A multi-line provider error: the scrubber replaces the whole reason with a
+		// placeholder, so the log is the only place the real cause survives.
+		const rawReason =
+			'400 {"type":"error","error":{"type":"invalid_request_error","message":"thinking blocks cannot be modified"}}\nrequest-id: req_1';
+		vi.spyOn(compactionModule, "compact").mockRejectedValue(new Error(rawReason));
+		const warnSpy = vi.spyOn(logger, "warn");
+
+		await session.runIdleCompaction();
+
+		expect(events).toHaveLength(1);
+		const candidateLogs = warnSpy.mock.calls.filter(([message]) => message === "Auto-compaction candidate failed");
+		expect(candidateLogs.length).toBeGreaterThan(0);
+		expect(candidateLogs[0]![1]).toMatchObject({
+			model: `${session.model!.provider}/${session.model!.id}`,
+			error: rawReason,
+		});
 	});
 });

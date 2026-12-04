@@ -29713,6 +29713,14 @@ export class AgentSession {
 				// failure visible, and retain candidate-specific diagnostics for explicit
 				// role fallbacks instead of collapsing the chain to its final error.
 				const candidateFailures: Array<{ model: string; message: string }> = [];
+				// The user-facing aggregate is scrubbed and may collapse a reason to a
+				// placeholder, so the raw failure is logged per candidate; otherwise a
+				// failed chain leaves nothing in the log to recover the cause from.
+				const recordCandidateFailure = (candidate: Model, message: string, rawError: string): void => {
+					const model = `${candidate.provider}/${candidate.id}`;
+					candidateFailures.push({ model, message });
+					logger.warn("Auto-compaction candidate failed", { model, error: rawError });
+				};
 				let previousCandidate: Model | undefined;
 				let previousFailure: unknown;
 
@@ -29722,10 +29730,7 @@ export class AgentSession {
 						lastError = resolved.authError;
 						previousCandidate = candidate;
 						previousFailure = resolved.authError;
-						candidateFailures.push({
-							model: `${candidate.provider}/${candidate.id}`,
-							message: resolved.authError.message,
-						});
+						recordCandidateFailure(candidate, resolved.authError.message, resolved.authError.message);
 						continue;
 					}
 					let apiKey = resolved.apiKey;
@@ -29766,10 +29771,7 @@ export class AgentSession {
 								lastError = authError;
 								previousCandidate = candidate;
 								previousFailure = authError;
-								candidateFailures.push({
-									model: `${candidate.provider}/${candidate.id}`,
-									message: authError.message,
-								});
+								recordCandidateFailure(candidate, authError.message, message);
 								break;
 							}
 							const retryAfterMs = this.#parseRetryAfterMsFromError(message);
@@ -29804,7 +29806,7 @@ export class AgentSession {
 								lastError = error;
 								previousCandidate = candidate;
 								previousFailure = error;
-								candidateFailures.push({ model: `${candidate.provider}/${candidate.id}`, message });
+								recordCandidateFailure(candidate, message, message);
 								break;
 							}
 
@@ -29831,7 +29833,7 @@ export class AgentSession {
 									lastError = error;
 									previousCandidate = candidate;
 									previousFailure = error;
-									candidateFailures.push({ model: `${candidate.provider}/${candidate.id}`, message });
+									recordCandidateFailure(candidate, message, message);
 									break; // Exit retry loop, continue to next candidate
 								}
 								// No more candidates - we have to wait
