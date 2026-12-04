@@ -22,7 +22,6 @@ const BUILTIN_APIS = new Set<KnownApi>([
 	"anthropic-messages",
 	"bedrock-converse-stream",
 	"google-generative-ai",
-	"google-gemini-cli",
 	"google-vertex",
 	"ollama-chat",
 	"cursor-agent",

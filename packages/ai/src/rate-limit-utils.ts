@@ -1,6 +1,5 @@
 /**
  * Rate limit reason classification and backoff calculation utilities.
- * Ported from opencode-antigravity-auth plugin for consistency.
  */
 
 export type RateLimitReason =

@@ -135,13 +135,6 @@ const SPECS: Readonly<Record<string, ProviderAuthSpec>> = {
 		desktopHidden: true,
 	},
 	"github-copilot": { name: "GitHub Copilot", category: "subscription", signIn: device },
-	"google-gemini-cli": {
-		name: "Gemini CLI (Cloud Code Assist)",
-		category: "subscription",
-		signIn: browser,
-		key: "none",
-	},
-	"google-antigravity": { name: "Antigravity", category: "subscription", signIn: browser, key: "none" },
 	"gitlab-duo": { name: "GitLab Duo", category: "subscription", signIn: browser },
 	"kimi-code": { name: "Kimi Code", category: "subscription", signIn: device },
 	kiro: {
@@ -372,9 +365,9 @@ export function listProviderAuthDescriptors(): readonly ProviderAuthDescriptor[]
 
 /**
  * Check a key against the provider's models endpoint, for providers whose
- * descriptor says `apiKey.validates`. Failures are a {@link ProviderApiKeyCheckError};
- * a provider without a key check throws a plain error, and a caller abort rethrows
- * the signal's reason.
+ * descriptor says `apiKey.validates`. Remote failures are a {@link ProviderApiKeyCheckError};
+ * a locally malformed key or a provider without a key check throws a plain error,
+ * and a caller abort rethrows the signal's reason.
  */
 export async function validateProviderApiKey(
 	provider: string,
@@ -389,7 +382,12 @@ export async function validateProviderApiKey(
 	const deadline = AbortSignal.timeout(options.timeoutMs ?? 15_000);
 	let status: number | undefined;
 	let unreachable = false;
+	let requestStarted = false;
 	const observingFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+		// Use fetch's header conversion before entering the transport error boundary.
+		// The shared validator also rejects control characters before calling us.
+		new Headers(init?.headers);
+		requestStarted = true;
 		try {
 			const response = await fetchImpl(input, init);
 			status = response.status;
@@ -412,6 +410,7 @@ export async function validateProviderApiKey(
 	} catch (error) {
 		if (options.signal?.aborted) throw options.signal.reason ?? error;
 		if (deadline.aborted) throw new ProviderApiKeyCheckError("timeout", status);
+		if (!requestStarted) throw new Error("API key contains unsupported header characters");
 		if (unreachable || status === undefined) throw new ProviderApiKeyCheckError("unreachable");
 		if (status === 401 || status === 403) throw new ProviderApiKeyCheckError("rejected", status);
 		throw new ProviderApiKeyCheckError("bad-response", status);

@@ -375,7 +375,6 @@ const RegistryPresetSchema = z
 			"bedrock-converse-stream",
 			"cursor-agent",
 			"devin-acp",
-			"google-gemini-cli",
 			"google-generative-ai",
 			"google-vertex",
 			"kiro-codewhisperer-stream",

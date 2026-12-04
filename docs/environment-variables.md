@@ -238,7 +238,6 @@ Supported aliases:
 | OpenAI | `OPENAI_BASE_URL` |
 | Anthropic | `ANTHROPIC_BASE_URL` |
 | Google Gemini | `GOOGLE_BASE_URL`, `GEMINI_BASE_URL` |
-| Google Antigravity | `GOOGLE_ANTIGRAVITY_BASE_URL`, then `GOOGLE_BASE_URL`, then `GEMINI_BASE_URL` |
 | Google Gemini CLI | `GOOGLE_GEMINI_CLI_BASE_URL`, then `GOOGLE_BASE_URL`, then `GEMINI_BASE_URL` |
 | Google Vertex | `GOOGLE_VERTEX_BASE_URL`, then `GOOGLE_BASE_URL`, then `GEMINI_BASE_URL` |
 | Any provider id | derived `<PROVIDER_ID>_BASE_URL`, uppercased with non-alphanumerics converted to `_` (for example `my-proxy` → `MY_PROXY_BASE_URL`) |

@@ -68,6 +68,7 @@ function eventContext(setting: { enabled: boolean }) {
 		}),
 		ircLedger: ledger,
 		session: {},
+		sessionManager: { getLeafId: () => null, getBranch: () => [] },
 	} as unknown as InteractiveModeContext;
 	const helpers = new UiHelpers(ctx);
 	ctx.removeRenderedIrcInlineComponents = observationId => helpers.removeRenderedIrcInlineComponents(observationId);

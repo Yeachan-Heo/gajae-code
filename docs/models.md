@@ -148,7 +148,6 @@ modelBindings:
 - `anthropic-messages`
 - `google-generative-ai`
 - `google-vertex`
-- `google-gemini-cli`
 - `ollama-chat`
 - `cursor-agent`
 - `devin-acp`
@@ -352,9 +351,9 @@ Built-in profiles are grouped by provider mix and tier:
 
 GLM-5.3 always enables thinking and accepts only `low`, `high`, and `max`; `max` is the provider default and is recommended for coding. The GLM tiers preserve the former role ordering by collapsing `minimal`/`low` to `low`, `medium`/`high` to `high`, and `xhigh` to `max`. GLM-5.3-Flash keeps the same text contract (per z.ai docs, its text parameters are consistent with GLM-5.3 with a 1M-token context window) and now backs the high-volume lanes of the GLM tiers: `glm-eco` runs default, executor, and planner on `glm-5.3-flash:low` while critic and architect stay on `glm-5.3:high`; `glm-medium` and `glm-pro` keep every role on `glm-5.3` except the executor, which uses `glm-5.3-flash:low` (Medium) and `glm-5.3-flash:high` (Pro).
 
-Gemini 3.7 Flash is bundled wherever Gemini 3.6 Flash already was (`google/gemini-3.7-flash`, `google-gemini-cli/gemini-3.7-flash`, Copilot, Antigravity effort variants, OpenCode Zen, OpenRouter, Vercel AI Gateway, Cursor, and the other 3.6 Flash gateways). First-class Google transports use `google-level` thinking and accept only `low`, `medium`, and `high`; `minimal` is rejected because the official Gemini API returns an error. Provider defaults stay on the existing Pro-class models.
+Gemini 3.7 Flash is bundled wherever Gemini 3.6 Flash already was (`google/gemini-3.7-flash`, Copilot, Antigravity effort variants, OpenCode Zen, OpenRouter, Vercel AI Gateway, Cursor, and the other 3.6 Flash gateways). First-class Google transports use `google-level` thinking and accept only `low`, `medium`, and `high`; `minimal` is rejected because the official Gemini API returns an error. Provider defaults stay on the existing Pro-class models.
 
-Gemini 4 Carbon (`gemini-4-carbon`) is bundled in the `google`, `google-gemini-cli`, and `google-vertex` providers with a 1,048,576-token context window. Maximum output is 32,768 tokens on `google` and 65,536 on `google-gemini-cli` and `google-vertex`, following models.dev. It accepts text and image input and uses `google-level` thinking with `low`, `medium`, and `high` levels. It is not bundled for Antigravity until that transport is confirmed to serve it.
+Gemini 4 Carbon (`gemini-4-carbon`) is bundled in the `google` and `google-vertex` providers with a 1,048,576-token context window. Maximum output is 32,768 tokens on `google`  and `google-vertex`, following models.dev. It accepts text and image input and uses `google-level` thinking with `low`, `medium`, and `high` levels. It is not bundled for Antigravity until that transport is confirmed to serve it.
 
 
 The `eco`, `medium`, and `pro` Codex profile mappings are current product judgments: Eco assigns Luna low/Luna low/Luna high/Luna xhigh/Luna high to default/executor/planner/critic/architect, which is Medium with Sol lowered to Luna at the same effort; Medium assigns Sol low/Sol low/Sol high/Sol xhigh/Sol high; Pro assigns Sol medium/Sol medium/Sol high/Sol max/Sol xhigh; Sol is `openai-codex/gpt-6.2-sol` and Luna is `openai-codex/gpt-6-luna`; and LunaMaxxing assigns Luna medium/Luna xhigh/Luna max/Luna max/Luna max. `opus-codex` retains the Medium Codex executor, critic, and architect roles but uses `anthropic/claude-sonnet-5-5` for planner; `codex-opencodego` retains the Medium Codex default and architect roles; and `fable-opus-codex` uses the Pro Codex executor and architect roles with `anthropic/claude-opus-5-5:medium` for planner.
@@ -809,7 +808,7 @@ vLLM and SGLang answer the same OpenAI `/v1/models` shape on the same loopback p
 
 Built-in OpenAI-compatible inference (`openai-completions` and `openai-responses`) selects its transport by provider identity: the `rapid-mlx` provider uses the direct-transport fetch, and every other provider keeps the ambient proxy-aware `fetch`. The endpoint check then decides whether a direct socket is actually used: only an HTTP(S) loopback endpoint is dialed directly, while a non-loopback endpoint falls back to the ambient proxy-aware `fetch`. A caller-supplied `fetch` for inference wins over that selection and owns its own transport and redirect policy. Bun applies `HTTP_PROXY`, `HTTPS_PROXY`, and `ALL_PROXY` to loopback requests — including a proxy a project `.env` declared — and caches that choice per process, so on the direct path a proxy never receives `RAPID_MLX_API_KEY` or the request body.
 
-Registry discovery is a separate rule. A Rapid-MLX `/models` probe of a loopback endpoint — keyless or credentialed — is issued over a direct socket that does not follow redirects for the `rapid-mlx` provider and for any custom provider whose `discovery.type` is `rapid-mlx`. The registry owns that probe, so an inference `fetch` override does not control it. A custom provider id that selects `discovery.type: rapid-mlx` for a loopback endpoint therefore bypasses the proxy for `/models` while its inference still uses the ambient `fetch`; set `NO_PROXY` for that inference traffic when it must connect directly. A discovery request to a non-loopback endpoint uses the ambient `fetch`.
+Model discovery is a separate rule that follows the destination, not the provider. The registry's discovery requests to a loopback endpoint — keyless or credentialed (Ollama `/api/tags` and `/api/show`, llama.cpp `/models` and `/props`, and the `/models` probes of LM Studio, oMLX, vLLM, SGLang, Rapid-MLX and custom providers, plus the `gjc setup provider` probe) — are issued over a direct socket that does not follow redirects, so the environment proxy does not receive their key or answer them. The registry owns these requests, so an inference `fetch` override does not control them, and neither does a replaced global `fetch`. A loopback catalog cached by an earlier version (possibly through a proxy) generally stays in use until the next successful refresh replaces it. The exception is a vLLM or SGLang catalog cached before upgrade for a `*.localhost` endpoint, which earlier versions did not treat as loopback: it lacks the admission provenance now required for loopback vLLM and SGLang catalogs, so offline startup and offline refresh may refuse it until a successful online discovery replaces it. A `*.localhost` host counts as loopback here too, but its DNS answer and the connected peer must be loopback; otherwise the request fails rather than falling back to the proxy. Compressed (gzip, deflate, br) answers are decoded as `fetch` would. Loopback discovery requests don't follow redirects: a 3xx answer is reported as a discovery failure, so point the configured URL at the server's final address (for example with or without the trailing `/v1` it redirects to). A discovery request to a non-loopback endpoint uses the ambient `fetch`. A loopback provider's discovery therefore bypasses the proxy while its inference still uses the ambient `fetch` (below); set `NO_PROXY` for that inference traffic when it must connect directly.
 
 For inference, transport selection follows the provider, never the destination host. Another provider whose endpoint is also loopback — vLLM, SGLang, Ollama, LM Studio, or a custom OpenAI-compatible entry, including a custom id that selects `discovery.type: rapid-mlx` — keeps the ambient proxy-aware `fetch` for inference, so that provider's proxy variables remain the documented transport control and `NO_PROXY` is how a direct connection is requested.
 
@@ -835,7 +834,7 @@ If `sglang` is not explicitly configured, its bundled provider descriptor discov
 - base URL: trusted `SGLANG_BASE_URL` or `http://127.0.0.1:30000/v1` (a project `.env` cannot redirect authenticated traffic)
 - auth mode: keyless (`auth: none` behavior), `SGLANG_API_KEY` attaches when present
 
-Runtime discovery fetches models (`GET /v1/models`) and synthesizes model entries with local defaults and `max_model_len` support. Credentialless implicit discovery is limited to loopback and needs no `/login`; `/login sglang` stores only an actual API key. For a remote SGLang server (for example, a LAN GPU box), set `SGLANG_BASE_URL` and `SGLANG_API_KEY` in the launching shell or a user-owned GJC environment file, or configure it explicitly under `providers` as shown below. Standard proxy environment variables remain explicit transport configuration, so include local SGLang hosts in `NO_PROXY` when local traffic must connect directly.
+Runtime discovery fetches models (`GET /v1/models`) and synthesizes model entries with local defaults and `max_model_len` support. Credentialless implicit discovery is limited to loopback and needs no `/login`; `/login sglang` stores only an actual API key. For a remote SGLang server (for example, a LAN GPU box), set `SGLANG_BASE_URL` and `SGLANG_API_KEY` in the launching shell or a user-owned GJC environment file, or configure it explicitly under `providers` as shown below. Discovery to a loopback SGLang host always connects directly; for inference, standard proxy environment variables remain explicit transport configuration, so include local SGLang hosts in `NO_PROXY` when that traffic must connect directly.
 
 ### Explicit provider discovery
 
@@ -952,16 +951,6 @@ When `GJC_AUTH_BROKER_URL` (or `auth.broker.url`) is set, the local SQLite crede
 
 `AuthStorage.setConfigApiKey` lets a `models.yml` `apiKey` win over a broker-resolved OAuth token without overriding a runtime `--api-key`. See [`auth-broker-gateway.md`](./auth-broker-gateway.md) for the full broker / gateway design and env surface (`GJC_AUTH_BROKER_URL`, `GJC_AUTH_BROKER_TOKEN`, `auth.broker.url`, `auth.broker.token`).
 
-### Google account suspension risk for Gemini CLI OAuth
-
-⚠️ **Important:** Google reportedly suspends accounts that use Gemini subscription OAuth through third-party clients like this one. If you are using the `google-gemini-cli` provider with OAuth login (`gjc auth-broker login google-gemini-cli` or `/login google-gemini-cli`), consider using one of these alternatives instead:
-
-- **Google Cloud API key** (`google` provider): Direct API authentication without OAuth
-- **Google Vertex AI** (`google-vertex` provider): Use your own Google Cloud project credentials
-
-⚠️ **Note on `--api-key` with `google-gemini-cli`:** The `--api-key` option for `google-gemini-cli` expects JSON credentials (token + projectId), not a plain API key. Use the `google` or `google-vertex` providers instead for API key authentication.
-
-Using these alternatives avoids the risk of account suspension. The OAuth flow for `google-gemini-cli` will show this warning before proceeding.
 
 ## Model availability vs all models
 
