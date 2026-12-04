@@ -2035,7 +2035,12 @@ function buildCustomReferenceMap(): Map<string, Model<Api>> {
 	return references;
 }
 
-const customReferenceMap = buildCustomReferenceMap();
+let customReferenceMap: Map<string, Model<Api>> | undefined;
+
+function getCustomReferenceMap(): Map<string, Model<Api>> {
+	customReferenceMap ??= buildCustomReferenceMap();
+	return customReferenceMap;
+}
 
 function getCustomReferenceCandidateIds(modelId: string): string[] {
 	const candidates = new Set<string>();
@@ -2079,7 +2084,7 @@ function getCustomReferenceCandidateIds(modelId: string): string[] {
 
 function resolveCustomModelReference(modelId: string): Model<Api> | undefined {
 	for (const candidate of getCustomReferenceCandidateIds(modelId)) {
-		const reference = customReferenceMap.get(candidate);
+		const reference = getCustomReferenceMap().get(candidate);
 		if (reference) return reference;
 	}
 	return undefined;
