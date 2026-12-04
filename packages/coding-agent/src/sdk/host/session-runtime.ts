@@ -2752,6 +2752,8 @@ function createQuerySurface(
 			ctx.sdkControl ? ctx.sdkControl(operation, input) : unavailable(operation)(),
 		getAuthorization: (operation, input) =>
 			ctx.sdkControl ? ctx.sdkControl(operation, input) : unavailable(operation)(),
+		getProviderSetup: (operation, input) =>
+			ctx.sdkControl ? ctx.sdkControl(operation, input) : unavailable(operation)(),
 		readActivity: (operation, input) =>
 			ctx.sdkControl ? ctx.sdkControl(operation, input) : unavailable(operation)(),
 		readDiff: (operation, input) => (ctx.sdkControl ? ctx.sdkControl(operation, input) : unavailable(operation)()),
@@ -5092,6 +5094,7 @@ function createControlSurface(
 		preferenceControl: (operation, input) => typed(operation, input),
 
 		authorizationControl: (operation, input) => typed(operation, input),
+		providerSetupControl: (operation, input) => typed(operation, input),
 		operatorControl: (operation, input) => typed(operation, input),
 		activityControl: (operation, input) => typed(operation, input),
 		sideControl: (operation, input) => typed(operation, input),

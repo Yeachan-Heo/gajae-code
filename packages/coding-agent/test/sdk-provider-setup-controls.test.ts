@@ -1,0 +1,2086 @@
+import { Database } from "bun:sqlite";
+import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
+import * as fsSync from "node:fs";
+import * as fs from "node:fs/promises";
+import * as os from "node:os";
+import * as path from "node:path";
+import { Agent } from "@gajae-code/agent-core";
+import { getProviderAuthDescriptor, listProviderAuthDescriptors } from "@gajae-code/ai/core";
+import { readModelCache } from "@gajae-code/ai/model-cache";
+import type { ConfigFile } from "@gajae-code/coding-agent/config/config-file";
+import { withFileLock } from "@gajae-code/coding-agent/config/file-lock";
+import { ModelRegistry, ModelsConfigFile } from "@gajae-code/coding-agent/config/model-registry";
+import type { ModelProfileConfig, ModelsConfig } from "@gajae-code/coding-agent/config/models-config-schema";
+import { resolveConfigValue } from "@gajae-code/coding-agent/config/resolve-config-value";
+import { Settings } from "@gajae-code/coding-agent/config/settings";
+import {
+	PROVIDER_ENDPOINT_PROVIDERS,
+	type ProviderEndpointState,
+	type ProviderPresetSummary,
+	ProviderSetupControls,
+} from "@gajae-code/coding-agent/sdk/provider-setup-controls";
+import { AgentSession } from "@gajae-code/coding-agent/session/agent-session";
+import { AuthStorage, SqliteAuthCredentialStore } from "@gajae-code/coding-agent/session/auth-storage";
+import { SessionManager } from "@gajae-code/coding-agent/session/session-manager";
+import { hookFetch } from "@gajae-code/utils";
+import { YAML } from "bun";
+
+const ENV_NAMES = [
+	"MINIMAX_CODE_API_KEY",
+	"OLLAMA_BASE_URL",
+	"AZURE_OPENAI_BASE_URL",
+	"AZURE_OPENAI_RESOURCE_NAME",
+	"VLLM_API_KEY",
+	"VLLM_BASE_URL",
+	"VLLM_REMOTE_KEY",
+	"STRAY_ENV_BASE_URL",
+	"LITELLM_API_KEY",
+];
+
+/** A local server answering the OpenAI, Ollama and llama.cpp model listings. */
+function modelsServer(ids: string[]) {
+	const seen: string[] = [];
+	const server = Bun.serve({
+		port: 0,
+		hostname: "127.0.0.1",
+		fetch(request) {
+			const url = new URL(request.url);
+			seen.push(`${url.pathname} ${request.headers.get("authorization") ?? "-"}`);
+			if (url.pathname.endsWith("/models"))
+				return Response.json({
+					object: "list",
+					data: ids.map(id => ({ id, object: "model", max_model_len: 4096 })),
+				});
+			if (url.pathname === "/api/tags") return Response.json({ models: ids.map(id => ({ name: id, model: id })) });
+			if (url.pathname === "/api/show") return Response.json({ model_info: {}, capabilities: ["completion"] });
+			if (url.pathname === "/props") return Response.json({});
+			return new Response("{}", { status: 404 });
+		},
+	});
+	return { server, seen, origin: `http://127.0.0.1:${server.port}`, baseUrl: `http://127.0.0.1:${server.port}/v1` };
+}
+
+describe("SDK secure-local provider setup controls", () => {
+	let dir: string;
+	let modelsPath: string;
+	let auth: AuthStorage;
+	let registry: ModelRegistry;
+	let session: AgentSession;
+	let controls: ProviderSetupControls;
+	let refreshModes: string[];
+	const savedEnv = new Map<string, string | undefined>();
+	const restore: (() => void)[] = [];
+
+	async function models(): Promise<Record<string, Record<string, unknown>>> {
+		return (YAML.parse(await Bun.file(modelsPath).text()) as { providers: Record<string, Record<string, unknown>> })
+			.providers;
+	}
+
+	beforeEach(async () => {
+		for (const name of ENV_NAMES) {
+			savedEnv.set(name, process.env[name]);
+			delete process.env[name];
+		}
+		dir = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-sdk-provider-setup-"));
+		modelsPath = path.join(dir, "models.yml");
+		// The SDK session's store resolves `!command` keys the same way.
+		auth = await AuthStorage.create(path.join(dir, "auth.db"), { configValueResolver: resolveConfigValue });
+		registry = new ModelRegistry(auth, modelsPath, Settings.isolated());
+		session = new AgentSession({
+			agent: new Agent({ initialState: { systemPrompt: ["Test"], tools: [], messages: [] } }),
+			sessionManager: SessionManager.inMemory(),
+			settings: Settings.isolated(),
+			modelRegistry: registry,
+		});
+		refreshModes = [];
+		const refresh = spyOn(registry, "refresh").mockImplementation(async mode => {
+			refreshModes.push(mode ?? "default");
+		});
+		const refreshProvider = spyOn(registry, "refreshProvider").mockImplementation(async (provider, mode) => {
+			refreshModes.push(`${provider}:${mode}`);
+		});
+		restore.push(
+			() => refresh.mockRestore(),
+			() => refreshProvider.mockRestore(),
+		);
+		controls = new ProviderSetupControls(session);
+	});
+
+	/** The registry's real refresh; only loopback requests leave the process. */
+	function useRealRefresh(): void {
+		for (const cleanup of restore.splice(0).reverse()) cleanup();
+		const guard = hookFetch((input, init, original) => {
+			const url = new URL(input instanceof Request ? input.url : String(input));
+			return url.hostname === "127.0.0.1" ? original(input, init) : new Response("offline", { status: 503 });
+		});
+		restore.push(() => guard[Symbol.dispose]());
+	}
+
+	afterEach(async () => {
+		await controls.close();
+		await session.dispose();
+		for (const cleanup of restore.splice(0).reverse()) cleanup();
+		auth.close();
+		await fs.rm(dir, { recursive: true, force: true });
+		for (const [name, value] of savedEnv) {
+			if (value === undefined) delete process.env[name];
+			else process.env[name] = value;
+		}
+	});
+
+	it("writes endpoints for exactly the catalog's endpoint providers and reports the catalog fields", async () => {
+		const catalog = listProviderAuthDescriptors()
+			.filter(descriptor => descriptor.methods.endpoint)
+			.map(descriptor => descriptor.id);
+		expect([...PROVIDER_ENDPOINT_PROVIDERS].sort()).toEqual([...catalog].sort());
+		for (const provider of catalog) {
+			const state = (await controls.execute("provider.endpoint.get", { provider })) as ProviderEndpointState;
+			expect(state.fields).toEqual(getProviderAuthDescriptor(provider).methods.endpoint!.fields);
+		}
+	});
+
+	it("lists presets with endpoint, key and configuration state", async () => {
+		const presets = (await controls.execute("provider.presets.list", {})) as ProviderPresetSummary[];
+		expect(presets.find(preset => preset.id === "minimax")).toEqual({
+			id: "minimax",
+			name: "MiniMax Coding Plan",
+			description: "OpenAI-compatible MiniMax Coding Plan endpoint",
+			compatibility: "openai",
+			baseUrl: "https://api.minimax.io/v1",
+			requiresBaseUrl: false,
+			needsKey: true,
+			keyStored: false,
+			provider: "minimax-code",
+			configured: false,
+		});
+		expect(presets.find(preset => preset.id === "litellm")).toMatchObject({ baseUrl: null, requiresBaseUrl: true });
+		process.env.MINIMAX_CODE_API_KEY = "env-key";
+		const withEnv = (await controls.execute("provider.presets.list", {})) as ProviderPresetSummary[];
+		expect(withEnv.find(preset => preset.id === "minimax")?.needsKey).toBe(false);
+	});
+
+	it("adds a preset with a pasted key as a stored credential", async () => {
+		const key = "sk-minimax-pasted-secret";
+		const saved = await controls.execute("provider.preset.add", { presetId: "minimax", apiKey: key });
+		expect(saved).toEqual({ provider: "minimax-code", saved: true, credential: "stored", catalogRefreshed: true });
+		// Config reloaded, then the changed provider fetched now.
+		expect(refreshModes).toEqual(["offline", "minimax-code:online"]);
+		const entry = (await models())["minimax-code"]!;
+		expect(entry).toMatchObject({
+			baseUrl: "https://api.minimax.io/v1",
+			api: "openai-completions",
+			credential: "store",
+			models: [{ id: "MiniMax-M3" }],
+		});
+		expect(entry.apiKeyEnv).toBeUndefined();
+		expect(auth.get("minimax-code")).toEqual({ type: "api_key", key });
+		const presets = (await controls.execute("provider.presets.list", {})) as ProviderPresetSummary[];
+		expect(presets.find(preset => preset.id === "minimax")).toMatchObject({
+			configured: true,
+			needsKey: false,
+			keyStored: true,
+		});
+		await expect(controls.execute("provider.preset.add", { presetId: "minimax", apiKey: key })).rejects.toMatchObject(
+			{
+				code: "already_exists",
+			},
+		);
+		expect(
+			await controls.execute("provider.preset.add", { presetId: "minimax", apiKey: "sk-next", replace: true }),
+		).toMatchObject({ saved: true });
+		expect(auth.get("minimax-code")).toEqual({ type: "api_key", key: "sk-next" });
+		// Replacing without a new key keeps the stored key, whatever the environment says.
+		process.env.MINIMAX_CODE_API_KEY = "env-key";
+		expect(await controls.execute("provider.preset.add", { presetId: "minimax", replace: true })).toMatchObject({
+			saved: true,
+			credential: "stored",
+		});
+		expect((await models())["minimax-code"]).toMatchObject({ credential: "store" });
+		expect(auth.get("minimax-code")).toEqual({ type: "api_key", key: "sk-next" });
+	});
+
+	it("leaves every stored key row untouched when a preset keeps them", async () => {
+		await auth.set("minimax-code", [
+			{ type: "api_key", key: "sk-first" },
+			{ type: "api_key", key: "sk-second" },
+		]);
+		const rows = () =>
+			auth
+				.listCredentialInventory("minimax-code")
+				.map(row => row.id)
+				.sort();
+		const before = rows();
+		expect(before).toHaveLength(2);
+		await controls.execute("provider.preset.add", { presetId: "minimax" });
+		expect(rows()).toEqual(before);
+		expect((await models())["minimax-code"]).toMatchObject({ credential: "store" });
+	});
+
+	it("refuses a pasted key when a sign-in lands after the early check, leaving models.yml and the sign-in", async () => {
+		// Another session (its own models.yml, the same credential database) signs in while this add
+		// is past its signed_in_accounts check; this store's in-memory view never sees the row.
+		const peer = await AuthStorage.create(path.join(dir, "auth.db"));
+		restore.push(() => peer.close());
+		const originalReload = auth.reload.bind(auth);
+		const reload = spyOn(auth, "reload").mockImplementationOnce(async () => {
+			await originalReload();
+			await peer.set("minimax-code", {
+				type: "oauth",
+				access: "peer-access",
+				refresh: "peer-refresh",
+				expires: Date.now() + 3_600_000,
+			});
+		});
+		restore.push(() => reload.mockRestore());
+		await expect(
+			controls.execute("provider.preset.add", { presetId: "minimax", apiKey: "sk-pasted-over-sign-in" }),
+		).rejects.toMatchObject({ code: "signed_in_accounts" });
+		expect(reload).toHaveBeenCalled();
+		expect(await Bun.file(modelsPath).exists()).toBe(false);
+		await originalReload();
+		expect(auth.listCredentialInventory("minimax-code").map(row => row.credentialKind)).toEqual(["oauth"]);
+	});
+
+	it("refuses to keep a stored key that disappeared before the commit", async () => {
+		await auth.set("minimax-code", { type: "api_key", key: "sk-going" });
+		const peer = await AuthStorage.create(path.join(dir, "auth.db"));
+		restore.push(() => peer.close());
+		const originalReload = auth.reload.bind(auth);
+		const reload = spyOn(auth, "reload").mockImplementation(async () => {
+			await peer.remove("minimax-code");
+			await originalReload();
+		});
+		restore.push(() => reload.mockRestore());
+		await expect(controls.execute("provider.preset.add", { presetId: "minimax" })).rejects.toMatchObject({
+			code: "invalid_input",
+			message: "This preset needs an API key.",
+		});
+		expect(await Bun.file(modelsPath).exists()).toBe(false);
+	});
+
+	it("keeps using a stored key when a preset is added without one", async () => {
+		await auth.set("minimax-code", { type: "api_key", key: "sk-stored-earlier" });
+		const presets = (await controls.execute("provider.presets.list", {})) as ProviderPresetSummary[];
+		expect(presets.find(preset => preset.id === "minimax")).toMatchObject({ needsKey: false, keyStored: true });
+		expect(await controls.execute("provider.preset.add", { presetId: "minimax" })).toMatchObject({
+			credential: "stored",
+		});
+		expect((await models())["minimax-code"]).toMatchObject({ credential: "store" });
+		expect((await models())["minimax-code"]?.apiKeyEnv).toBeUndefined();
+		expect(auth.get("minimax-code")).toEqual({ type: "api_key", key: "sk-stored-earlier" });
+	});
+
+	it("counts a stored key command only when it yields a key", async () => {
+		const minimax = async () =>
+			((await controls.execute("provider.presets.list", {})) as ProviderPresetSummary[]).find(
+				preset => preset.id === "minimax",
+			);
+		const resolveAll = auth.resolveStoredApiKeys.bind(auth);
+		let resolutions = 0;
+		const resolveSpy = spyOn(auth, "resolveStoredApiKeys").mockImplementation(async provider => {
+			resolutions++;
+			return resolveAll(provider);
+		});
+		restore.push(() => resolveSpy.mockRestore());
+		for (const key of ["!true", "!exit 3"]) {
+			await auth.set("minimax-code", { type: "api_key", key });
+			// The query runs no command: an unresolved command key still counts as stored.
+			expect(await minimax()).toMatchObject({ needsKey: false, keyStored: true });
+			expect(resolutions).toBe(0);
+			// The add resolves it, finds nothing, and refuses.
+			await expect(controls.execute("provider.preset.add", { presetId: "minimax" })).rejects.toMatchObject({
+				code: "invalid_input",
+				message: "This preset needs an API key.",
+			});
+			expect(resolutions).toBe(1);
+			resolutions = 0;
+			expect(await Bun.file(modelsPath).exists()).toBe(false);
+			// Once known to yield nothing, the query reports it from the cached result.
+			expect(await minimax()).toMatchObject({ needsKey: true, keyStored: false });
+			expect(resolutions).toBe(0);
+		}
+		await auth.set("minimax-code", { type: "api_key", key: "!printf sk-from-command" });
+		expect(await minimax()).toMatchObject({ needsKey: false, keyStored: true });
+		expect(await controls.execute("provider.preset.add", { presetId: "minimax" })).toMatchObject({
+			credential: "stored",
+		});
+		expect(auth.get("minimax-code")).toEqual({ type: "api_key", key: "!printf sk-from-command" });
+	});
+
+	it("requires a key or a resolvable environment variable and a base URL only for parameterized presets", async () => {
+		await expect(controls.execute("provider.preset.add", { presetId: "minimax" })).rejects.toMatchObject({
+			code: "invalid_input",
+			message: "This preset needs an API key.",
+		});
+		process.env.MINIMAX_CODE_API_KEY = "env-key";
+		expect(await controls.execute("provider.preset.add", { presetId: "minimax" })).toMatchObject({
+			credential: "environment",
+		});
+		expect((await models())["minimax-code"]).toMatchObject({ apiKeyEnv: "MINIMAX_CODE_API_KEY" });
+		await expect(controls.execute("provider.preset.add", { presetId: "litellm", apiKey: "k" })).rejects.toMatchObject(
+			{
+				message: "This preset needs your server's address.",
+			},
+		);
+		await expect(
+			controls.execute("provider.preset.add", { presetId: "minimax", baseUrl: "https://x.test/v1", replace: true }),
+		).rejects.toMatchObject({ message: "This preset uses a fixed address." });
+		await controls.execute("provider.preset.add", {
+			presetId: "litellm",
+			apiKey: "k",
+			baseUrl: "https://litellm.example.test/v1",
+		});
+		expect((await models()).litellm).toMatchObject({
+			baseUrl: "https://litellm.example.test/v1",
+			credential: "store",
+			discovery: { type: "openai-models-list" },
+		});
+	});
+
+	it("adds OpenAI- and Anthropic-compatible custom providers", async () => {
+		await controls.execute("provider.custom.add", {
+			id: "my-gateway",
+			compatibility: "openai",
+			baseUrl: "https://gateway.example.test/v1",
+			apiKey: "sk-openai-compat",
+			models: ["gpt-x", "gpt-y"],
+		});
+		await controls.execute("provider.custom.add", {
+			id: "my-claude",
+			compatibility: "anthropic",
+			baseUrl: "https://claude.example.test",
+			apiKey: "sk-anthropic-compat",
+			models: ["claude-x"],
+		});
+		const providers = await models();
+		expect(providers["my-gateway"]).toEqual({
+			baseUrl: "https://gateway.example.test/v1",
+			api: "openai-responses",
+			auth: "apiKey",
+			models: [{ id: "gpt-x" }, { id: "gpt-y" }],
+			credential: "store",
+		});
+		expect(providers["my-claude"]).toMatchObject({ api: "anthropic-messages", models: [{ id: "claude-x" }] });
+		expect(auth.get("my-gateway")).toEqual({ type: "api_key", key: "sk-openai-compat" });
+		expect(auth.get("my-claude")).toEqual({ type: "api_key", key: "sk-anthropic-compat" });
+	});
+
+	it("sends every loopback probe and catalog refresh bearer directly, never through an environment proxy", async () => {
+		const custom = modelsServer(["direct-custom-model"]);
+		const vllm = modelsServer(["direct-vllm-model"]);
+		const proxied: string[] = [];
+		const proxy = Bun.serve({
+			port: 0,
+			hostname: "127.0.0.1",
+			fetch(request) {
+				proxied.push(`${request.url} ${request.headers.get("authorization") ?? "-"}`);
+				return new Response("{}", { status: 502 });
+			},
+		});
+		try {
+			const proxyUrl = `http://127.0.0.1:${proxy.port}`;
+			const proxyEnv: Record<string, string> = { NO_PROXY: "", no_proxy: "" };
+			// Bun's fetch sends loopback requests through these, as a project `.env` could declare.
+			for (const name of ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"]) {
+				proxyEnv[name] = proxyUrl;
+				proxyEnv[name.toLowerCase()] = proxyUrl;
+			}
+			const child = Bun.spawn(
+				[
+					"bun",
+					path.join(import.meta.dir, "fixtures", "provider-setup-proxy-probe.ts"),
+					path.join(dir, "child"),
+					custom.baseUrl,
+					vllm.baseUrl,
+				],
+				{
+					env: { ...process.env, GJC_CODING_AGENT_DIR: path.join(dir, "child-agent"), ...proxyEnv },
+					stdout: "pipe",
+					stderr: "pipe",
+				},
+			);
+			const [output, stderr, exitCode] = await Promise.all([
+				new Response(child.stdout).text(),
+				new Response(child.stderr).text(),
+				child.exited,
+			]);
+			expect({ exitCode, stderr: exitCode === 0 ? "" : stderr }).toEqual({ exitCode: 0, stderr: "" });
+			expect(JSON.parse(output)).toEqual({
+				added: { provider: "proxy-probe-custom", saved: true, credential: "stored", catalogRefreshed: true },
+				moved: { provider: "vllm", saved: true, catalogRefreshed: true },
+				custom: ["direct-custom-model"],
+				vllm: ["direct-vllm-model"],
+			});
+			// The pre-write probe and the post-write refresh both reached the target with the bearer...
+			expect(custom.seen).toEqual(["/v1/models Bearer sk-custom-bearer", "/v1/models Bearer sk-custom-bearer"]);
+			expect(vllm.seen).toEqual(["/v1/models Bearer sk-vllm-bearer"]);
+			// ...and the proxy received nothing.
+			expect(proxied).toEqual([]);
+		} finally {
+			custom.server.stop(true);
+			vllm.server.stop(true);
+			proxy.stop(true);
+		}
+	}, 60_000);
+
+	it("probes discovery before writing and reports a failed probe without endpoint or key text", async () => {
+		const live = modelsServer(["live-a"]);
+		const empty = modelsServer([]);
+		try {
+			await controls.execute("provider.custom.add", {
+				id: "local-live",
+				compatibility: "openai",
+				baseUrl: live.baseUrl,
+				apiKey: "sk-live-secret",
+				discover: true,
+			});
+			expect(live.seen).toEqual(["/v1/models Bearer sk-live-secret"]);
+			expect((await models())["local-live"]).toMatchObject({ discovery: { type: "openai-models-list" } });
+			const secret = "sk-empty-endpoint-secret";
+			const failure = await controls
+				.execute("provider.custom.add", {
+					id: "local-empty",
+					compatibility: "openai",
+					baseUrl: empty.baseUrl,
+					apiKey: secret,
+					discover: true,
+				})
+				.catch((error: unknown) => error);
+			expect(failure).toMatchObject({
+				code: "discovery_failed",
+				message: "The endpoint did not return a usable model list.",
+			});
+			expect(JSON.stringify(failure) + String(failure)).not.toContain(secret);
+			expect(String(failure)).not.toContain(String(empty.server.port));
+			expect((await models())["local-empty"]).toBeUndefined();
+			expect(auth.get("local-empty")).toBeUndefined();
+		} finally {
+			live.server.stop(true);
+			empty.server.stop(true);
+		}
+	});
+
+	it("refuses unsafe custom input before any write", async () => {
+		const base = { id: "custom-one", compatibility: "openai", apiKey: "sk-x", models: ["m"] };
+		for (const [input, message] of [
+			[{ ...base, baseUrl: "http://203.0.113.9/v1" }, "The address must use https unless it is on this computer."],
+			[{ ...base, baseUrl: "https://user:pw@example.test/v1" }, "without a user name or password"],
+			[{ ...base, baseUrl: "https://example.test/v1#" }, "Remove the # part from the address."],
+			[{ ...base, baseUrl: "https://example.test/v1#frag" }, "Remove the # part from the address."],
+			[{ ...base, baseUrl: "https://example.test/v1", apiKey: "!cat ~/.ssh/id_rsa" }, "The API key is malformed."],
+			[
+				{ ...base, baseUrl: "https://example.test/v1", id: "openai" },
+				"Choose an id that is not a built-in provider.",
+			],
+			[
+				{ ...base, baseUrl: "https://example.test/v1", id: "minimax-code" },
+				"Choose an id that is not a built-in provider.",
+			],
+			// Discovery-only local providers are known only to the auth catalog.
+			[{ ...base, baseUrl: "https://example.test/v1", id: "omlx" }, "Choose an id that is not a built-in provider."],
+			[
+				{ ...base, baseUrl: "https://example.test/v1", id: "llama.cpp" },
+				"Choose an id that is not a built-in provider.",
+			],
+			[
+				{ ...base, baseUrl: "https://example.test/v1", models: [] },
+				"Give at least one model id or enable discovery.",
+			],
+			[
+				{ ...base, baseUrl: "https://example.test/v1", compatibility: "anthropic", discover: true },
+				"Model discovery needs an OpenAI-compatible provider.",
+			],
+			[{ ...base, baseUrl: "https://example.test/v1", name: "Label" }, "The request has an unknown field."],
+		] as const) {
+			const failure = await controls.execute("provider.custom.add", input).catch((error: unknown) => error);
+			expect(failure).toMatchObject({ code: "invalid_input" });
+			expect((failure as Error).message).toContain(message);
+		}
+		expect(await Bun.file(modelsPath).exists()).toBe(false);
+	});
+
+	it("reports endpoint values with models.yml, environment and default sources", async () => {
+		expect(await controls.execute("provider.endpoint.get", { provider: "ollama" })).toMatchObject({
+			values: { baseUrl: "http://127.0.0.1:11434" },
+			source: { baseUrl: "default" },
+		});
+		process.env.OLLAMA_BASE_URL = "http://127.0.0.1:22222";
+		expect(await controls.execute("provider.endpoint.get", { provider: "ollama" })).toMatchObject({
+			values: { baseUrl: "http://127.0.0.1:22222" },
+			source: { baseUrl: "env" },
+		});
+		await controls.execute("provider.endpoint.set", {
+			provider: "ollama",
+			values: { baseUrl: "http://localhost:3333" },
+		});
+		const state = (await controls.execute("provider.endpoint.get", { provider: "ollama" })) as ProviderEndpointState;
+		expect(state.values).toEqual({ baseUrl: "http://localhost:3333" });
+		expect(state.source).toEqual({ baseUrl: "models.yml" });
+		expect(state.fields.map(field => field.id)).toEqual(["baseUrl"]);
+		// The Azure runtime reads its environment endpoint ahead of models.yml.
+		expect(
+			await controls.execute("provider.endpoint.set", {
+				provider: "azure-openai",
+				values: { resourceName: "res-one" },
+			}),
+		).toEqual({ provider: "azure-openai", saved: true, catalogRefreshed: true });
+		const azure = (await controls.execute("provider.endpoint.get", {
+			provider: "azure-openai",
+		})) as ProviderEndpointState;
+		expect(azure).toMatchObject({ values: { resourceName: "res-one" }, source: { resourceName: "models.yml" } });
+		// A read value writes back unchanged.
+		await controls.execute("provider.endpoint.set", { provider: "azure-openai", values: azure.values });
+		expect((await models())["azure-openai"]).toEqual({ baseUrl: "https://res-one.openai.azure.com/openai/v1" });
+		process.env.AZURE_OPENAI_RESOURCE_NAME = "res-env";
+		expect(await controls.execute("provider.endpoint.get", { provider: "azure-openai" })).toEqual(
+			expect.objectContaining({ values: { resourceName: "res-env" }, source: { resourceName: "env" } }),
+		);
+		expect(
+			await controls.execute("provider.endpoint.set", {
+				provider: "azure-openai",
+				values: { resourceName: "res-two" },
+			}),
+		).toEqual({ provider: "azure-openai", saved: true, shadowedBy: "env", catalogRefreshed: true });
+		expect(await controls.execute("provider.endpoint.get", { provider: "cloudflare-ai-gateway" })).toMatchObject({
+			values: {},
+			source: {},
+		});
+	});
+
+	it("writes each endpoint shape the registry loader needs", async () => {
+		const set = (provider: string, values: Record<string, string>) =>
+			controls.execute("provider.endpoint.set", { provider, values });
+		await set("azure-openai", { baseUrl: "https://custom.example.test/openai/v1" });
+		await set("cloudflare-ai-gateway", { accountId: "acct_1", gatewayId: "gw-1" });
+		await set("litellm", { baseUrl: "https://litellm.example.test/v1" });
+		await set("lm-studio", { baseUrl: "http://127.0.0.1:4321/v1" });
+		await set("ollama", { baseUrl: "http://127.0.0.1:11434" });
+		await set("llama.cpp", { baseUrl: "http://127.0.0.1:8080" });
+		await set("vllm", { baseUrl: "http://127.0.0.1:8000/v1" });
+		await auth.set("sglang", { type: "api_key", key: "sglang-key" });
+		await controls.execute("provider.endpoint.set", {
+			provider: "sglang",
+			values: { baseUrl: "https://sglang.example.test/v1" },
+			keepStoredKey: true,
+		});
+		await set("omlx", { baseUrl: "http://127.0.0.1:8080/v1" });
+		await set("rapid-mlx", { baseUrl: "http://localhost:8000/v1" });
+		expect(await models()).toEqual({
+			"azure-openai": { baseUrl: "https://custom.example.test/openai/v1" },
+			"cloudflare-ai-gateway": { baseUrl: "https://gateway.ai.cloudflare.com/v1/acct_1/gw-1/anthropic" },
+			litellm: { baseUrl: "https://litellm.example.test/v1" },
+			"lm-studio": { baseUrl: "http://127.0.0.1:4321/v1" },
+			ollama: {
+				api: "openai-responses",
+				discovery: { type: "ollama" },
+				baseUrl: "http://127.0.0.1:11434",
+				auth: "none",
+			},
+			"llama.cpp": {
+				api: "openai-responses",
+				discovery: { type: "llama.cpp" },
+				baseUrl: "http://127.0.0.1:8080",
+				auth: "none",
+			},
+			vllm: {
+				api: "openai-completions",
+				discovery: { type: "vllm" },
+				baseUrl: "http://127.0.0.1:8000/v1",
+				auth: "none",
+			},
+			// A resolvable key keeps credentialed discovery instead of `auth: none`.
+			sglang: {
+				api: "openai-completions",
+				discovery: { type: "sglang" },
+				baseUrl: "https://sglang.example.test/v1",
+			},
+			omlx: { baseUrl: "http://127.0.0.1:8080/v1" },
+			"rapid-mlx": { baseUrl: "http://localhost:8000/v1" },
+		});
+		expect(refreshModes.every(mode => mode === "offline" || mode.endsWith(":online"))).toBe(true);
+	});
+
+	it("refuses malformed and non-loopback endpoint values", async () => {
+		const cases: [string, Record<string, unknown>, string][] = [
+			[
+				"omlx",
+				{ baseUrl: "https://omlx.example.test/v1" },
+				"This provider runs on this computer; use a localhost address.",
+			],
+			[
+				"rapid-mlx",
+				{ baseUrl: "http://192.168.1.10:8000/v1" },
+				"This provider runs on this computer; use a localhost address.",
+			],
+			["azure-openai", { baseUrl: "http://localhost:1/openai/v1" }, "The address must use https."],
+			["azure-openai", { resourceName: "a", baseUrl: "https://a.openai.azure.com/openai/v1" }, "Give either"],
+			["azure-openai", { resourceName: "bad name" }, "The Azure resource name is malformed."],
+			["cloudflare-ai-gateway", { accountId: "a/b", gatewayId: "g" }, "The account or gateway ID is malformed."],
+			["cloudflare-ai-gateway", { accountId: "a" }, "Gateway ID is required."],
+			["lm-studio", { baseUrl: "not a url" }, "Enter a full address"],
+			["lm-studio", { baseUrl: "http://lan.example.test:1234/v1" }, "https unless it is on this computer"],
+			["lm-studio", { apiKey: "x" }, "unknown field"],
+			["lm-studio", {}, "Enter the address."],
+			["openai", { baseUrl: "https://example.test/v1" }, "This provider has no endpoint settings."],
+		];
+		for (const [provider, values, message] of cases) {
+			const failure = await controls
+				.execute("provider.endpoint.set", { provider, values })
+				.catch((error: unknown) => error);
+			expect(failure).toMatchObject({ code: "invalid_input" });
+			expect((failure as Error).message).toContain(message);
+		}
+		expect(await Bun.file(modelsPath).exists()).toBe(false);
+	});
+
+	it("keeps unrelated models.yml content and existing entry fields", async () => {
+		const original = {
+			providers: {
+				"my-proxy": {
+					baseUrl: "https://proxy.example.test/v1",
+					api: "openai-completions",
+					apiKeyEnv: "PROXY_KEY",
+					models: [{ id: "m1", name: "Model One" }],
+				},
+				ollama: { baseUrl: "http://127.0.0.1:1", headers: { "X-Trace": "1" }, api: "openai-completions" },
+			},
+			equivalence: { exclude: ["m1"] },
+			modelBindings: { modelRoles: { default: "my-proxy/m1" } },
+		};
+		await Bun.write(modelsPath, YAML.stringify(original, null, 2));
+		// A header may carry a credential, so moving the entry to another origin needs confirmation.
+		await expect(
+			controls.execute("provider.endpoint.set", { provider: "ollama", values: { baseUrl: "http://127.0.0.1:2" } }),
+		).rejects.toMatchObject({ code: "credential_rebind_required" });
+		await controls.execute("provider.endpoint.set", {
+			provider: "ollama",
+			values: { baseUrl: "http://127.0.0.1:2" },
+			keepStoredKey: true,
+		});
+		const written = YAML.parse(await Bun.file(modelsPath).text()) as typeof original;
+		expect(written.providers["my-proxy"]).toEqual(original.providers["my-proxy"]);
+		expect(written.equivalence).toEqual(original.equivalence);
+		expect(written.modelBindings).toEqual(original.modelBindings);
+		expect((await models()).ollama).toEqual({
+			baseUrl: "http://127.0.0.1:2",
+			headers: { "X-Trace": "1" },
+			api: "openai-completions",
+			discovery: { type: "ollama" },
+			auth: "none",
+		});
+	});
+
+	it("never passes dependency or file text across the boundary", async () => {
+		await Bun.write(modelsPath, "providers:\n  broken: [unexpected-secret-token]\n");
+		for (const [operation, input] of [
+			["provider.endpoint.set", { provider: "lm-studio", values: { baseUrl: "http://127.0.0.1:1/v1" } }],
+			["provider.endpoint.get", { provider: "lm-studio" }],
+			["provider.preset.add", { presetId: "minimax", apiKey: "sk-boundary-secret" }],
+		] as const) {
+			const failure = await controls.execute(operation, input).catch((error: unknown) => error);
+			expect(failure).toMatchObject({
+				code: "provider_setup_failed",
+				message: "Provider setup failed; the provider settings were not confirmed.",
+			});
+			const text = `${String(failure)} ${JSON.stringify(failure)} ${(failure as Error).stack ?? ""}`;
+			for (const leaked of ["unexpected-secret-token", "sk-boundary-secret", dir])
+				expect(text).not.toContain(leaked);
+		}
+	});
+
+	it("serializes mutations and retires with the service", async () => {
+		const first = controls.execute("provider.endpoint.set", {
+			provider: "lm-studio",
+			values: { baseUrl: "http://127.0.0.1:1/v1" },
+		});
+		await expect(
+			controls.execute("provider.endpoint.set", { provider: "vllm", values: { baseUrl: "http://127.0.0.1:2/v1" } }),
+		).rejects.toMatchObject({ code: "busy" });
+		await first;
+		await controls.close();
+		await expect(controls.execute("provider.presets.list", {})).rejects.toMatchObject({ code: "resource_gone" });
+	});
+
+	it("starts no online discovery when retired during the offline reload after a save", async () => {
+		const inside = Promise.withResolvers<void>();
+		const gate = Promise.withResolvers<void>();
+		const offline = spyOn(registry, "refresh").mockImplementation(async mode => {
+			refreshModes.push(mode ?? "default");
+			inside.resolve();
+			await gate.promise;
+		});
+		restore.push(() => offline.mockRestore());
+		const pending = controls
+			.execute("provider.endpoint.set", { provider: "ollama", values: { baseUrl: "http://127.0.0.1:3333" } })
+			.catch((error: unknown) => error);
+		await inside.promise;
+		// Retirement closes the control (it waits for the in-flight save, so release it meanwhile).
+		const closing = controls.close();
+		gate.resolve();
+		await closing;
+		await pending;
+		expect(refreshModes).toEqual(["offline"]);
+	});
+
+	it("asks to confirm any origin change and refuses a pasted key on a broker-backed store", async () => {
+		await Bun.write(modelsPath, "providers:\n  litellm:\n    baseUrl: https://first.litellm.example.test/v1\n");
+		// A snapshot-backed store, like the credential broker client: inventory answers from the last
+		// snapshot until refreshSnapshot is called.
+		const inner = await SqliteAuthCredentialStore.open(path.join(dir, "auth.db"));
+		let snapshot = inner.listCredentialInventory();
+		const snapshotStore = new Proxy(inner, {
+			get(target, key) {
+				if (key === "refreshSnapshot")
+					return async () => {
+						snapshot = target.listCredentialInventory();
+					};
+				if (key === "listCredentialInventory")
+					return (provider?: string) =>
+						snapshot.filter(row => provider === undefined || row.provider === provider);
+				const value = Reflect.get(target, key, target);
+				return typeof value === "function" ? value.bind(target) : value;
+			},
+		});
+		const brokerAuth = new AuthStorage(snapshotStore, { configValueResolver: resolveConfigValue });
+		await brokerAuth.reload();
+		const brokerRegistry = new ModelRegistry(brokerAuth, modelsPath, Settings.isolated(), {
+			automaticRefresh: false,
+		});
+		const refresh = spyOn(brokerRegistry, "refresh").mockResolvedValue(undefined);
+		const refreshProvider = spyOn(brokerRegistry, "refreshProvider").mockResolvedValue(undefined);
+		restore.push(
+			() => refresh.mockRestore(),
+			() => refreshProvider.mockRestore(),
+		);
+		const brokerSession = new AgentSession({
+			agent: new Agent({ initialState: { systemPrompt: ["Test"], tools: [], messages: [] } }),
+			sessionManager: SessionManager.inMemory(),
+			settings: Settings.isolated(),
+			modelRegistry: brokerRegistry,
+		});
+		const brokerControls = new ProviderSetupControls(brokerSession);
+		// Another client may store a key at any time; this client's snapshot catches up only later.
+		const peer = await AuthStorage.create(path.join(dir, "auth.db"));
+		expect(brokerAuth.listCredentialInventory("litellm")).toHaveLength(0);
+		try {
+			const before = await Bun.file(modelsPath).text();
+			const second = { provider: "litellm", values: { baseUrl: "https://second.litellm.example.test/v1" } };
+			// No key is visible, yet an origin change needs confirmation...
+			await expect(brokerControls.execute("provider.endpoint.set", second)).rejects.toMatchObject({
+				code: "credential_rebind_required",
+			});
+			process.env.LITELLM_API_KEY = "env-litellm";
+			await expect(
+				brokerControls.execute("provider.preset.add", {
+					presetId: "litellm",
+					baseUrl: "https://third.litellm.example.test/v1",
+					replace: true,
+				}),
+			).rejects.toMatchObject({ code: "credential_rebind_required" });
+			// ...and a pasted key is refused before anything is written.
+			await expect(
+				brokerControls.execute("provider.preset.add", {
+					presetId: "litellm",
+					baseUrl: "https://first.litellm.example.test/v1",
+					apiKey: "sk-pasted",
+					replace: true,
+				}),
+			).rejects.toMatchObject({ code: "unavailable" });
+			expect(await Bun.file(modelsPath).text()).toBe(before);
+			await peer.set("litellm", { type: "api_key", key: "sk-peer" });
+			// A confirmed change saves; the key stays where the caller said it may be used.
+			expect(
+				await brokerControls.execute("provider.endpoint.set", { ...second, keepStoredKey: true }),
+			).toMatchObject({ saved: true });
+		} finally {
+			await brokerControls.close();
+			await brokerSession.dispose();
+			peer.close();
+			brokerAuth.close();
+		}
+	});
+
+	it("saves a pasted key when the provider's only sign-in is disabled", async () => {
+		await auth.set("minimax-code", {
+			type: "oauth",
+			access: "oauth-access",
+			refresh: "oauth-refresh",
+			expires: Date.now() + 60_000,
+		});
+		const [row] = auth.listCredentialInventory("minimax-code");
+		expect(auth.disableCredentialById(row!.id, "test")).toBe(true);
+		await controls.execute("provider.preset.add", { presetId: "minimax", apiKey: "sk-after-disabled" });
+		expect(auth.get("minimax-code")).toMatchObject({ type: "api_key", key: "sk-after-disabled" });
+	});
+
+	it("writes endpoints and presets for a session whose models path is relative", async () => {
+		const cwd = process.cwd();
+		process.chdir(dir);
+		restore.push(() => process.chdir(cwd));
+		const relativePath = path.join("nested", "models.yml");
+		const relativeRegistry = new ModelRegistry(auth, relativePath, Settings.isolated(), { automaticRefresh: false });
+		const refresh = spyOn(relativeRegistry, "refresh").mockResolvedValue(undefined);
+		const refreshProvider = spyOn(relativeRegistry, "refreshProvider").mockResolvedValue(undefined);
+		restore.push(
+			() => refresh.mockRestore(),
+			() => refreshProvider.mockRestore(),
+		);
+		const relativeSession = new AgentSession({
+			agent: new Agent({ initialState: { systemPrompt: ["Test"], tools: [], messages: [] } }),
+			sessionManager: SessionManager.inMemory(),
+			settings: Settings.isolated(),
+			modelRegistry: relativeRegistry,
+		});
+		const relativeControls = new ProviderSetupControls(relativeSession);
+		try {
+			await relativeControls.execute("provider.endpoint.set", {
+				provider: "ollama",
+				values: { baseUrl: "http://127.0.0.1:3333" },
+			});
+			await relativeControls.execute("provider.preset.add", { presetId: "minimax", apiKey: "sk-relative" });
+			const written = YAML.parse(await Bun.file(path.join(dir, relativePath)).text()) as {
+				providers: Record<string, Record<string, unknown>>;
+			};
+			expect(written.providers.ollama?.baseUrl).toBe("http://127.0.0.1:3333");
+			expect(written.providers["minimax-code"]?.baseUrl).toBe("https://api.minimax.io/v1");
+		} finally {
+			await relativeControls.close();
+			await relativeSession.dispose();
+		}
+	});
+
+	describe("refreshing the changed provider's catalog against its new address", () => {
+		/** The shared model cache row every registry and the terminal read for this provider. */
+		const cacheRow = (provider: string) => {
+			const row = readModelCache(provider, 86_400_000, Date.now, path.join(dir, "models.db"));
+			return row && { ids: row.dynamicModelIds, authoritative: row.authoritative };
+		};
+		const ids = (provider: string) =>
+			registry
+				.getAll()
+				.filter(model => model.provider === provider)
+				.map(model => model.id);
+
+		it("refetches after an earlier failed attempt left an empty cache row", async () => {
+			useRealRefresh();
+			let failing = true;
+			const seen: string[] = [];
+			const server = Bun.serve({
+				port: 0,
+				hostname: "127.0.0.1",
+				fetch(request) {
+					seen.push(new URL(request.url).pathname);
+					if (failing) return new Response("down", { status: 503 });
+					return Response.json({ object: "list", data: [{ id: "late-a", object: "model" }] });
+				},
+			});
+			const baseUrl = `http://127.0.0.1:${server.port}/v1`;
+			try {
+				// First attempt: listed model, the server's catalog fails, so an empty row is cached.
+				await controls.execute("provider.custom.add", {
+					id: "qa-late",
+					compatibility: "openai",
+					baseUrl,
+					apiKey: "sk-late",
+					models: ["listed"],
+				});
+				expect(cacheRow("qa-late")?.ids).toEqual([]);
+				failing = false;
+				seen.length = 0;
+				// The retry with discovery must fetch again rather than trust that row.
+				await controls.execute("provider.custom.add", {
+					id: "qa-late",
+					compatibility: "openai",
+					baseUrl,
+					apiKey: "sk-late",
+					discover: true,
+					replace: true,
+				});
+				expect(seen).toEqual(["/v1/models", "/v1/models"]);
+				expect(ids("qa-late")).toEqual(["late-a"]);
+				expect(cacheRow("qa-late")).toEqual({ ids: ["late-a"], authoritative: true });
+			} finally {
+				server.stop(true);
+			}
+		});
+
+		it("reports why a catalog could not be fetched when the server is down", async () => {
+			useRealRefresh();
+			// Nothing listens on port 9: discovery-state providers and a descriptor-discovered one.
+			for (const [provider, baseUrl] of [
+				["vllm", "http://127.0.0.1:9/v1"],
+				["ollama", "http://127.0.0.1:9"],
+				["lm-studio", "http://127.0.0.1:9/v1"],
+			] as const)
+				expect(await controls.execute("provider.endpoint.set", { provider, values: { baseUrl } })).toMatchObject({
+					saved: true,
+					catalogRefreshed: false,
+					catalogStatus: provider === "lm-studio" ? "empty" : "unreachable",
+				});
+		});
+
+		it("custom.add with discovery", async () => {
+			useRealRefresh();
+			const server = modelsServer(["custom-a", "custom-b"]);
+			try {
+				expect(
+					await controls.execute("provider.custom.add", {
+						id: "qa-custom",
+						compatibility: "openai",
+						api: "openai-completions",
+						baseUrl: server.baseUrl,
+						apiKey: "sk-qa",
+						discover: true,
+					}),
+				).toMatchObject({ catalogRefreshed: true });
+				// The setup probe, then the catalog fetch.
+				expect(server.seen).toEqual(["/v1/models Bearer sk-qa", "/v1/models Bearer sk-qa"]);
+				expect(ids("qa-custom")).toEqual(["custom-a", "custom-b"]);
+				expect(cacheRow("qa-custom")).toEqual({ ids: ["custom-a", "custom-b"], authoritative: true });
+			} finally {
+				server.server.stop(true);
+			}
+		});
+
+		it("endpoint.set for an Ollama-shaped server, replacing an earlier failed probe", async () => {
+			useRealRefresh();
+			// The first address answers nothing, leaving a failed probe behind for the provider.
+			await controls.execute("provider.endpoint.set", {
+				provider: "ollama",
+				values: { baseUrl: "http://127.0.0.1:9" },
+			});
+			const server = modelsServer(["llama-x"]);
+			try {
+				await controls.execute("provider.endpoint.set", { provider: "ollama", values: { baseUrl: server.origin } });
+				expect(server.seen[0]).toBe("/api/tags -");
+				expect(ids("ollama")).toEqual(["llama-x"]);
+				expect(cacheRow("ollama")).toEqual({ ids: ["llama-x"], authoritative: true });
+			} finally {
+				server.server.stop(true);
+			}
+		});
+
+		it("preset.add for LiteLLM fetches the gateway, not only the bundled list", async () => {
+			useRealRefresh();
+			process.env.LITELLM_API_KEY = "sk-lite";
+			const server = modelsServer(["lite-1"]);
+			try {
+				// The env key would go to this address instead of the default one: confirmed, it does.
+				await expect(
+					controls.execute("provider.preset.add", { presetId: "litellm", baseUrl: server.baseUrl }),
+				).rejects.toMatchObject({ code: "credential_rebind_required" });
+				expect(server.seen).toEqual([]);
+				await controls.execute("provider.preset.add", {
+					presetId: "litellm",
+					baseUrl: server.baseUrl,
+					keepStoredKey: true,
+				});
+				expect(server.seen).toEqual(["/v1/models Bearer sk-lite"]);
+				expect(ids("litellm")).toContain("lite-1");
+				expect(cacheRow("litellm")?.ids).toEqual(["lite-1"]);
+			} finally {
+				server.server.stop(true);
+			}
+		});
+	});
+
+	it("keeps a chat-completions custom provider on that API through discovery", async () => {
+		useRealRefresh();
+		const server = modelsServer(["chat-only"]);
+		try {
+			await controls.execute("provider.custom.add", {
+				id: "chat-gw",
+				compatibility: "openai",
+				api: "openai-completions",
+				baseUrl: server.baseUrl,
+				apiKey: "sk-chat",
+				discover: true,
+			});
+			expect((await models())["chat-gw"]).toMatchObject({
+				api: "openai-completions",
+				discovery: { type: "openai-models-list" },
+			});
+			const discovered = registry.getAll().filter(model => model.provider === "chat-gw");
+			expect(discovered.map(model => [model.id, model.api])).toEqual([["chat-only", "openai-completions"]]);
+		} finally {
+			server.server.stop(true);
+		}
+		await expect(
+			controls.execute("provider.custom.add", {
+				id: "bad-api",
+				compatibility: "anthropic",
+				api: "openai-completions",
+				baseUrl: "https://bad.example.test",
+				apiKey: "sk-bad",
+				models: ["m"],
+			}),
+		).rejects.toMatchObject({ code: "invalid_input" });
+	});
+
+	it("discovers a keyless vLLM server through the written entry with the real catalog refresh", async () => {
+		useRealRefresh();
+		const server = modelsServer(["vllm-live"]);
+		try {
+			const saved = await controls.execute("provider.endpoint.set", {
+				provider: "vllm",
+				values: { baseUrl: server.baseUrl },
+			});
+			expect(saved).toEqual({ provider: "vllm", saved: true, catalogRefreshed: true });
+			expect(
+				registry
+					.getAll()
+					.filter(model => model.provider === "vllm")
+					.map(model => model.id),
+			).toEqual(["vllm-live"]);
+			expect(server.seen).toContain("/v1/models -");
+		} finally {
+			server.server.stop(true);
+		}
+	});
+
+	it("keeps credentialed discovery for Ollama and llama.cpp when a key is stored", async () => {
+		useRealRefresh();
+		for (const [provider, id] of [
+			["ollama", "ollama-live"],
+			["llama.cpp", "llamacpp-live"],
+		] as const) {
+			const server = modelsServer([id]);
+			try {
+				await auth.set(provider, { type: "api_key", key: `${provider}-stored-key` });
+				const saved = await controls.execute("provider.endpoint.set", {
+					provider,
+					values: { baseUrl: server.origin },
+					keepStoredKey: true,
+				});
+				expect(saved).toMatchObject({ saved: true, catalogRefreshed: true });
+				expect((await models())[provider]?.auth).toBeUndefined();
+				expect(registry.getAll().some(model => model.provider === provider && model.id === id)).toBe(true);
+				expect(server.seen.some(line => line.endsWith(`Bearer ${provider}-stored-key`))).toBe(true);
+				expect(server.seen.some(line => line.endsWith(" -"))).toBe(false);
+			} finally {
+				server.server.stop(true);
+			}
+		}
+	});
+
+	it("recomputes auth: none on each write and reports it", async () => {
+		const set = () =>
+			controls.execute("provider.endpoint.set", { provider: "ollama", values: { baseUrl: "http://127.0.0.1:4" } });
+		await set();
+		expect((await models()).ollama?.auth).toBe("none");
+		expect(await controls.execute("provider.endpoint.get", { provider: "ollama" })).toMatchObject({ keyless: true });
+		await auth.set("ollama", { type: "api_key", key: "ollama-key-added-later" });
+		await set();
+		expect((await models()).ollama?.auth).toBeUndefined();
+		expect(await controls.execute("provider.endpoint.get", { provider: "ollama" })).toMatchObject({ keyless: false });
+		expect(await controls.execute("provider.endpoint.get", { provider: "litellm" })).not.toHaveProperty("keyless");
+	});
+
+	it("never returns userinfo or query strings from a configured or environment URL", async () => {
+		await Bun.write(
+			modelsPath,
+			YAML.stringify({
+				providers: { litellm: { baseUrl: "https://user:pw@litellm.example.test/v1?key=secret-q" } },
+			}),
+		);
+		const state = await controls.execute("provider.endpoint.get", { provider: "litellm" });
+		expect(state).toMatchObject({ values: { baseUrl: "https://litellm.example.test/v1" } });
+		expect(JSON.stringify(state)).not.toMatch(/pw|secret-q/);
+		process.env.OLLAMA_BASE_URL = "http://127.0.0.1:5/?token=env-secret";
+		expect(await controls.execute("provider.endpoint.get", { provider: "ollama" })).toMatchObject({
+			values: { baseUrl: "http://127.0.0.1:5" },
+			source: { baseUrl: "env" },
+		});
+	});
+
+	it("applies the runtime loopback rule", async () => {
+		for (const baseUrl of ["http://[::1]:8080/v1", "http://localhost.:8080/v1", "http://127.0.0.2:8080/v1"])
+			expect(
+				await controls.execute("provider.endpoint.set", { provider: "omlx", values: { baseUrl } }),
+			).toMatchObject({
+				saved: true,
+			});
+		await expect(
+			controls.execute("provider.endpoint.set", {
+				provider: "rapid-mlx",
+				values: { baseUrl: "http://app.localhost:8000/v1" },
+			}),
+		).rejects.toMatchObject({ code: "invalid_input" });
+		// Shared onboarding validation uses the same rule, so a custom provider accepts the same hosts.
+		await controls.execute("provider.custom.add", {
+			id: "local-dot",
+			compatibility: "openai",
+			baseUrl: "http://localhost.:9/v1",
+			apiKey: "sk-local",
+			models: ["m"],
+		});
+		expect((await models())["local-dot"]).toMatchObject({ baseUrl: "http://localhost.:9/v1" });
+		// Plain http on a `*.localhost` name stays accepted (as `gjc setup provider` accepted it), for
+		// custom providers and endpoint providers other than oMLX/Rapid-MLX (refused above).
+		await controls.execute("provider.custom.add", {
+			id: "local-name",
+			compatibility: "openai",
+			baseUrl: "http://models.localhost:9/v1",
+			apiKey: "sk-local",
+			models: ["m"],
+		});
+		expect((await models())["local-name"]).toMatchObject({ baseUrl: "http://models.localhost:9/v1" });
+		expect(
+			await controls.execute("provider.endpoint.set", {
+				provider: "litellm",
+				values: { baseUrl: "http://proxy.localhost:4000/v1" },
+			}),
+		).toMatchObject({ saved: true });
+		await expect(
+			controls.execute("provider.endpoint.set", {
+				provider: "omlx",
+				values: { baseUrl: "http://models.localhost:8080/v1" },
+			}),
+		).rejects.toMatchObject({ code: "invalid_input" });
+	});
+
+	it("requires a key for a remote vLLM or SGLang endpoint and never writes auth: none there", async () => {
+		for (const provider of ["vllm", "sglang"]) {
+			const values = { baseUrl: `https://${provider}.example.test/v1` };
+			await expect(controls.execute("provider.endpoint.set", { provider, values })).rejects.toMatchObject({
+				code: "credential_required",
+				message: "This address isn't on this computer, so the provider needs an API key. Save one first.",
+			});
+			expect(await Bun.file(modelsPath).exists()).toBe(false);
+		}
+		await auth.set("vllm", { type: "api_key", key: "vllm-remote-key" });
+		// Moving a stored key to another origin needs the caller's explicit consent.
+		await expect(
+			controls.execute("provider.endpoint.set", {
+				provider: "vllm",
+				values: { baseUrl: "https://vllm.example.test/v1" },
+			}),
+		).rejects.toMatchObject({ code: "credential_rebind_required" });
+		// A first endpoint (no default, no models.yml entry) binds a stored key for the first time.
+		for (const [provider, values] of [
+			["azure-openai", { resourceName: "first-res" }],
+			["cloudflare-ai-gateway", { accountId: "acct", gatewayId: "gw" }],
+		] as const) {
+			await auth.set(provider, { type: "api_key", key: `${provider}-key` });
+			expect(await controls.execute("provider.endpoint.set", { provider, values })).toMatchObject({ saved: true });
+		}
+		await controls.execute("provider.endpoint.set", {
+			provider: "vllm",
+			values: { baseUrl: "https://vllm.example.test/v1" },
+			keepStoredKey: true,
+		});
+		expect((await models()).vllm).toEqual({
+			api: "openai-completions",
+			discovery: { type: "vllm" },
+			baseUrl: "https://vllm.example.test/v1",
+		});
+	});
+
+	it("sees a key stored while the endpoint write waits for the models.yml lock", async () => {
+		const entered = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const holder = withFileLock(modelsPath, async () => {
+			entered.resolve();
+			await release.promise;
+		});
+		await entered.promise;
+		const pending = controls.execute("provider.endpoint.set", {
+			provider: "vllm",
+			values: { baseUrl: "http://127.0.0.1:8000/v1" },
+		});
+		await Bun.sleep(20);
+		await auth.set("vllm", { type: "api_key", key: "stored-during-wait" });
+		release.resolve();
+		await holder;
+		expect(await pending).toMatchObject({ saved: true });
+		expect((await models()).vllm?.auth).toBeUndefined();
+	});
+
+	it("writes nothing when the service retires while a write waits for the models.yml lock", async () => {
+		for (const [operation, input] of [
+			["provider.endpoint.set", { provider: "lm-studio", values: { baseUrl: "http://127.0.0.1:1/v1" } }],
+			["provider.preset.add", { presetId: "minimax", apiKey: "sk-after-retirement" }],
+		] as const) {
+			const service = new ProviderSetupControls(session);
+			const entered = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			const holder = withFileLock(modelsPath, async () => {
+				entered.resolve();
+				await release.promise;
+			});
+			await entered.promise;
+			const pending = service.execute(operation, input).catch((error: unknown) => error);
+			await Bun.sleep(20);
+			// Retirement; the lock frees inside close's join window.
+			const closing = service.close();
+			release.resolve();
+			await holder;
+			await closing;
+			expect(await pending).toMatchObject({ code: "resource_gone" });
+			expect(await Bun.file(modelsPath).exists()).toBe(false);
+		}
+		expect(auth.get("minimax-code")).toBeUndefined();
+	});
+
+	it("counts a credential declaration for a remote vLLM endpoint only when a key resolves", async () => {
+		const set = (extra: Record<string, unknown> = {}) =>
+			controls.execute("provider.endpoint.set", {
+				provider: "vllm",
+				values: { baseUrl: "https://vllm.example.test/v1" },
+				...extra,
+			});
+		for (const declaration of [{ credential: "store" }, { apiKeyEnv: "VLLM_REMOTE_KEY" }]) {
+			await Bun.write(
+				modelsPath,
+				YAML.stringify({ providers: { vllm: { baseUrl: "http://127.0.0.1:1/v1", ...declaration } } }),
+			);
+			await expect(set()).rejects.toMatchObject({ code: "credential_required" });
+			expect((await models()).vllm).toEqual({ baseUrl: "http://127.0.0.1:1/v1", ...declaration });
+		}
+		process.env.VLLM_REMOTE_KEY = "remote-key-value";
+		// The entry's key now resolves and would follow it to the remote address: an explicit choice.
+		await expect(set()).rejects.toMatchObject({ code: "credential_rebind_required" });
+		expect(await set({ keepStoredKey: true })).toMatchObject({ saved: true });
+		expect((await models()).vllm).toMatchObject({
+			baseUrl: "https://vllm.example.test/v1",
+			apiKeyEnv: "VLLM_REMOTE_KEY",
+		});
+		delete process.env.VLLM_REMOTE_KEY;
+		// The runtime sends an `apiKey` with no matching env var as the literal key, whatever it looks like.
+		for (const apiKey of ["sk-literal-remote", "MYKEY123"]) {
+			await Bun.write(modelsPath, YAML.stringify({ providers: { vllm: { apiKey } } }));
+			await expect(set()).rejects.toMatchObject({ code: "credential_rebind_required" });
+			expect(await set({ keepStoredKey: true })).toMatchObject({ saved: true });
+		}
+	});
+
+	it("replaces a models.yml-only custom id but never an id an extension owns", async () => {
+		const add = (id: string) =>
+			controls.execute("provider.custom.add", {
+				id,
+				compatibility: "openai",
+				baseUrl: "https://custom.example.test/v1",
+				apiKey: "sk-custom",
+				models: ["m2"],
+				replace: true,
+			});
+		const extensionOwned = {
+			code: "invalid_input",
+			message: "An extension provides this provider; change it in the extension.",
+		};
+		await Bun.write(
+			modelsPath,
+			YAML.stringify({
+				providers: {
+					"yml-only": {
+						baseUrl: "https://old.example.test/v1",
+						api: "openai-completions",
+						apiKey: "k",
+						models: [{ id: "m1" }],
+					},
+					"ext-shared": {
+						baseUrl: "https://old.example.test/v1",
+						api: "openai-completions",
+						apiKey: "k",
+						models: [{ id: "m1" }],
+					},
+				},
+			}),
+		);
+		expect(await add("yml-only")).toMatchObject({ provider: "yml-only", saved: true });
+		expect((await models())["yml-only"]).toMatchObject({
+			baseUrl: "https://custom.example.test/v1",
+			models: [{ id: "m2" }],
+		});
+		// Registered by an extension with no models, alone or alongside a models.yml declaration.
+		registry.registerProvider("ext-endpoint", { baseUrl: "https://ext.example.test/v1" }, "test-extension");
+		registry.registerProvider("ext-shared", { baseUrl: "https://ext.example.test/v1" }, "test-extension");
+		expect(registry.getAll().some(model => model.provider === "ext-endpoint")).toBe(false);
+		for (const id of ["ext-endpoint", "ext-shared"]) await expect(add(id)).rejects.toMatchObject(extensionOwned);
+		expect((await models())["ext-shared"]).toMatchObject({ baseUrl: "https://old.example.test/v1" });
+		expect((await models())["ext-endpoint"]).toBeUndefined();
+		// Every other replace path refuses an extension-owned id too.
+		registry.registerProvider("ollama", { baseUrl: "http://127.0.0.1:7/v1" }, "test-extension");
+		registry.registerProvider("minimax-code", { baseUrl: "https://ext.example.test/v1" }, "test-extension");
+		await expect(
+			controls.execute("provider.endpoint.set", { provider: "ollama", values: { baseUrl: "http://127.0.0.1:8" } }),
+		).rejects.toMatchObject(extensionOwned);
+		await expect(
+			controls.execute("provider.preset.add", { presetId: "minimax", apiKey: "sk-ext-preset" }),
+		).rejects.toMatchObject(extensionOwned);
+		expect((await models()).ollama).toBeUndefined();
+		expect(auth.get("minimax-code")).toBeUndefined();
+	});
+
+	describe("replacing a provider with a stored key", () => {
+		const replace = (baseUrl: string, apiKey: string) =>
+			controls.execute("provider.custom.add", {
+				id: "my-gw",
+				compatibility: "openai",
+				baseUrl,
+				apiKey,
+				models: ["m"],
+				replace: true,
+			});
+		const currentBaseUrl = async () => (await models())["my-gw"]?.baseUrl;
+
+		it("refuses a replacement that would move a stored key to another origin, before any write", async () => {
+			await replace("https://old.example.test/v1", "sk-old");
+			await expect(replace("https://new.example.test/v1", "sk-new")).rejects.toMatchObject({
+				code: "credential_rebind_required",
+				message:
+					"This provider has a key for its current address. Confirm that the key should also be used with the new address.",
+			});
+			expect(await currentBaseUrl()).toBe("https://old.example.test/v1");
+			expect(auth.get("my-gw")).toEqual({ type: "api_key", key: "sk-old" });
+			// Once the key is removed the move is a fresh binding.
+			await auth.remove("my-gw");
+			expect(await replace("https://new.example.test/v1", "sk-new")).toMatchObject({ saved: true });
+			expect(auth.get("my-gw")).toEqual({ type: "api_key", key: "sk-new" });
+		});
+
+		it("sees a key another process stored, through a fresh reload", async () => {
+			await replace("https://old.example.test/v1", "sk-old");
+			await auth.remove("my-gw");
+			// A second store on the same database stands in for another process; this store's snapshot is stale.
+			const peer = await AuthStorage.create(path.join(dir, "auth.db"));
+			restore.push(() => peer.close());
+			await peer.set("my-gw", { type: "api_key", key: "sk-peer" });
+			await expect(replace("https://new.example.test/v1", "sk-new")).rejects.toMatchObject({
+				code: "credential_rebind_required",
+			});
+			expect(await currentBaseUrl()).toBe("https://old.example.test/v1");
+		});
+
+		it("refuses a first add that would move a stored key off the registry's endpoint", async () => {
+			const rebind = { code: "credential_rebind_required" };
+			// litellm's registry endpoint is localhost:4000; a stored key there must not follow to another host.
+			await auth.set("litellm", { type: "api_key", key: "sk-litellm-stored" });
+			for (const input of [
+				{ presetId: "litellm", baseUrl: "https://other.example.test/v1" },
+				{ presetId: "litellm", baseUrl: "https://other.example.test/v1", apiKey: "sk-litellm-new" },
+			])
+				await expect(controls.execute("provider.preset.add", input)).rejects.toMatchObject(rebind);
+			// Same origin as the registry endpoint is not a move.
+			expect(
+				await controls.execute("provider.preset.add", { presetId: "litellm", baseUrl: "http://localhost:4000/v1" }),
+			).toMatchObject({ saved: true, credential: "stored" });
+			// A custom id with a stray stored key and no known endpoint was never bound to a host.
+			await auth.set("stray-gw", { type: "api_key", key: "sk-stray" });
+			expect(
+				await controls.execute("provider.custom.add", {
+					id: "stray-gw",
+					compatibility: "openai",
+					baseUrl: "https://stray.example.test/v1",
+					apiKey: "sk-stray-new",
+					models: ["m"],
+				}),
+			).toMatchObject({ saved: true });
+			// A stray key whose endpoint the runtime knows (here its <ID>_BASE_URL) is refused like a preset.
+			process.env.STRAY_ENV_BASE_URL = "https://known.example.test/v1";
+			await auth.set("stray-env", { type: "api_key", key: "sk-stray-env" });
+			await expect(
+				controls.execute("provider.custom.add", {
+					id: "stray-env",
+					compatibility: "openai",
+					baseUrl: "https://elsewhere.example.test/v1",
+					apiKey: "sk-stray-env-new",
+					models: ["m"],
+				}),
+			).rejects.toMatchObject(rebind);
+			expect(auth.get("stray-env")).toEqual({ type: "api_key", key: "sk-stray-env" });
+		});
+
+		it("keeps a same-origin replacement a plain key replacement", async () => {
+			await replace("https://same.example.test/v1", "sk-old");
+			expect(await replace("https://same.example.test/v2", "sk-new")).toMatchObject({ saved: true });
+			expect(auth.get("my-gw")).toEqual({ type: "api_key", key: "sk-new" });
+		});
+	});
+
+	it("reports an env-backed add as unverified when the credential store cannot be read", async () => {
+		process.env.MINIMAX_CODE_API_KEY = "env-key";
+		// The boundary's rebind check reads the store first; only the writer's later read fails.
+		const originalReload = auth.reload.bind(auth);
+		let reads = 0;
+		const reload = spyOn(auth, "reload").mockImplementation(async () => {
+			if (++reads > 1) throw new Error("store unavailable");
+			await originalReload();
+		});
+		restore.push(() => reload.mockRestore());
+		expect(await controls.execute("provider.preset.add", { presetId: "minimax" })).toMatchObject({
+			saved: true,
+			credential: "unverified",
+		});
+	});
+
+	it("refuses query strings in endpoint input and leaves a query-bearing entry alone", async () => {
+		await expect(
+			controls.execute("provider.endpoint.set", {
+				provider: "litellm",
+				values: { baseUrl: "https://litellm.example.test/v1?tenant=a" },
+			}),
+		).rejects.toMatchObject({ code: "invalid_input", message: "Remove the ? part from the address." });
+		const original = YAML.stringify({ providers: { litellm: { baseUrl: "https://litellm.example.test/v1?key=q" } } });
+		await Bun.write(modelsPath, original);
+		await expect(
+			controls.execute("provider.endpoint.set", {
+				provider: "litellm",
+				values: { baseUrl: "https://litellm.example.test/v2" },
+			}),
+		).rejects.toMatchObject({ code: "unsupported_endpoint" });
+		expect(await Bun.file(modelsPath).text()).toBe(original);
+	});
+
+	it("treats a key kept in the models.yml entry like a stored key when the address moves", async () => {
+		const litellmAt = (entry: Record<string, unknown>) =>
+			Bun.write(
+				modelsPath,
+				YAML.stringify({ providers: { litellm: { baseUrl: "https://a.litellm.example.test/v1", ...entry } } }),
+			);
+		const move = (extra: Record<string, unknown> = {}) =>
+			controls.execute("provider.endpoint.set", {
+				provider: "litellm",
+				values: { baseUrl: "https://b.litellm.example.test/v1" },
+				...extra,
+			});
+		// A literal apiKey kept in the entry would follow it to the new origin.
+		await litellmAt({ apiKey: "sk-in-entry" });
+		await expect(move()).rejects.toMatchObject({ code: "credential_rebind_required" });
+		expect(await move({ keepStoredKey: true })).toMatchObject({ saved: true });
+		// So would an apiKeyEnv that resolves; one that is unset carries nothing.
+		await litellmAt({ apiKeyEnv: "LITELLM_API_KEY" });
+		process.env.LITELLM_API_KEY = "sk-from-env";
+		await expect(move()).rejects.toMatchObject({ code: "credential_rebind_required" });
+		delete process.env.LITELLM_API_KEY;
+		expect(await move()).toMatchObject({ saved: true });
+		// A keyless preset replace writes the same env reference again, so it carries that key too...
+		await litellmAt({ apiKeyEnv: "LITELLM_API_KEY", api: "openai-completions" });
+		process.env.LITELLM_API_KEY = "sk-from-env";
+		await expect(
+			controls.execute("provider.preset.add", {
+				presetId: "litellm",
+				baseUrl: "https://b.litellm.example.test/v1",
+				replace: true,
+			}),
+		).rejects.toMatchObject({ code: "credential_rebind_required" });
+		// ...as does a replace with a new key while that env key is set (the entry resolves it until the
+		// pasted key is stored); without it, the new key is simply stored for the new address.
+		const pasted = {
+			presetId: "litellm",
+			baseUrl: "https://b.litellm.example.test/v1",
+			apiKey: "sk-new-for-b",
+			replace: true,
+		};
+		await expect(controls.execute("provider.preset.add", pasted)).rejects.toMatchObject({
+			code: "credential_rebind_required",
+		});
+		delete process.env.LITELLM_API_KEY;
+		expect(await controls.execute("provider.preset.add", pasted)).toMatchObject({ saved: true });
+	});
+
+	it("compares a stored key's move against the endpoint in effect (Azure: env ahead of models.yml)", async () => {
+		await auth.set("azure-openai", { type: "api_key", key: "sk-azure-stored" });
+		await Bun.write(
+			modelsPath,
+			YAML.stringify({ providers: { "azure-openai": { baseUrl: "https://yml.openai.azure.com/openai/v1" } } }),
+		);
+		process.env.AZURE_OPENAI_BASE_URL = "https://env.openai.azure.com/openai/v1";
+		// The key is in use with the env address, so writing that address down is not a move.
+		expect(
+			await controls.execute("provider.endpoint.set", {
+				provider: "azure-openai",
+				values: { baseUrl: "https://env.openai.azure.com/openai/v1" },
+			}),
+		).toMatchObject({ saved: true, shadowedBy: "env" });
+		await expect(
+			controls.execute("provider.endpoint.set", {
+				provider: "azure-openai",
+				values: { baseUrl: "https://other.openai.azure.com/openai/v1" },
+			}),
+		).rejects.toMatchObject({ code: "credential_rebind_required" });
+	});
+
+	it("does not count a stored key command that yields nothing for a remote vLLM endpoint", async () => {
+		const remote = { provider: "vllm", values: { baseUrl: "https://gpu.example.test/v1" }, keepStoredKey: true };
+		for (const key of ["!true", "!exit 3"]) {
+			await auth.set("vllm", { type: "api_key", key });
+			await expect(controls.execute("provider.endpoint.set", remote)).rejects.toMatchObject({
+				code: "credential_required",
+			});
+			expect(await Bun.file(modelsPath).exists()).toBe(false);
+		}
+		await auth.set("vllm", { type: "api_key", key: "!printf sk-vllm-from-command" });
+		expect(await controls.execute("provider.endpoint.set", remote)).toMatchObject({ saved: true });
+		expect((await models()).vllm).toMatchObject({ baseUrl: "https://gpu.example.test/v1" });
+		expect((await models()).vllm?.auth).toBeUndefined();
+	});
+
+	it("counts the provider's env key when a stored key command yields nothing, as the runtime does", async () => {
+		useRealRefresh();
+		const server = modelsServer(["vllm-env"]);
+		try {
+			await auth.set("vllm", { type: "api_key", key: "!exit 3" });
+			process.env.VLLM_API_KEY = "sk-vllm-env";
+			// A remote address saves...
+			expect(
+				await controls.execute("provider.endpoint.set", {
+					provider: "vllm",
+					values: { baseUrl: "https://gpu.example.test/v1" },
+					keepStoredKey: true,
+				}),
+			).toMatchObject({ saved: true });
+			// ...and a loopback one gets no auth: none, so discovery sends the env key.
+			expect(
+				await controls.execute("provider.endpoint.set", {
+					provider: "vllm",
+					values: { baseUrl: server.baseUrl },
+					keepStoredKey: true,
+				}),
+			).toMatchObject({ saved: true, catalogRefreshed: true });
+			expect((await models()).vllm?.auth).toBeUndefined();
+			expect(server.seen).toContain("/v1/models Bearer sk-vllm-env");
+		} finally {
+			server.server.stop(true);
+		}
+	});
+
+	it("asks to confirm an endpoint move when only the provider's env key or a runtime key would follow it", async () => {
+		const remote = { provider: "vllm", values: { baseUrl: "https://gpu.example.test/v1" } };
+		// No stored row and no models.yml key: the env key alone would go to the new origin.
+		process.env.VLLM_API_KEY = "sk-vllm-env";
+		await expect(controls.execute("provider.endpoint.set", remote)).rejects.toMatchObject({
+			code: "credential_rebind_required",
+		});
+		expect(await Bun.file(modelsPath).exists()).toBe(false);
+		delete process.env.VLLM_API_KEY;
+		// The same for a runtime override.
+		auth.setRuntimeApiKey("vllm", "sk-vllm-runtime");
+		await expect(controls.execute("provider.endpoint.set", remote)).rejects.toMatchObject({
+			code: "credential_rebind_required",
+		});
+		expect(await Bun.file(modelsPath).exists()).toBe(false);
+		// Confirmed, the move saves.
+		expect(await controls.execute("provider.endpoint.set", { ...remote, keepStoredKey: true })).toMatchObject({
+			saved: true,
+		});
+		expect((await models()).vllm).toMatchObject({ baseUrl: "https://gpu.example.test/v1" });
+		// Same origin, another path: not a move, no confirmation.
+		expect(
+			await controls.execute("provider.endpoint.set", {
+				provider: "vllm",
+				values: { baseUrl: "https://gpu.example.test/v2" },
+			}),
+		).toMatchObject({ saved: true });
+	});
+
+	it("asks to confirm a preset add that would send the env key to another origin, first add or replace", async () => {
+		process.env.LITELLM_API_KEY = "sk-litellm-env";
+		const a = "https://a.litellm.example.test/v1";
+		const b = "https://b.litellm.example.test/v1";
+		const rebind = { code: "credential_rebind_required" };
+		// A first add away from the default address would send the env key there.
+		await expect(controls.execute("provider.preset.add", { presetId: "litellm", baseUrl: a })).rejects.toMatchObject(
+			rebind,
+		);
+		expect(await Bun.file(modelsPath).exists()).toBe(false);
+		// At the default address it is not a move; confirmed, the add saves anywhere.
+		expect(
+			await controls.execute("provider.preset.add", { presetId: "litellm", baseUrl: "http://localhost:4000/v1" }),
+		).toMatchObject({ saved: true, credential: "environment" });
+		expect(
+			await controls.execute("provider.preset.add", {
+				presetId: "litellm",
+				baseUrl: a,
+				replace: true,
+				keepStoredKey: true,
+			}),
+		).toMatchObject({ saved: true, credential: "environment" });
+		// A keyless replace at another origin, whatever the replaced entry declared, sends the env key on.
+		const before = await Bun.file(modelsPath).text();
+		await expect(
+			controls.execute("provider.preset.add", { presetId: "litellm", baseUrl: b, replace: true }),
+		).rejects.toMatchObject(rebind);
+		expect(await Bun.file(modelsPath).text()).toBe(before);
+		// With a pasted key too: until that key is stored, after the commit, the entry resolves the env key.
+		const pasted = { presetId: "litellm", baseUrl: b, replace: true, apiKey: "sk-litellm-pasted" };
+		await expect(controls.execute("provider.preset.add", pasted)).rejects.toMatchObject(rebind);
+		expect(await Bun.file(modelsPath).text()).toBe(before);
+		expect(await controls.execute("provider.preset.add", { ...pasted, keepStoredKey: true })).toMatchObject({
+			saved: true,
+			credential: "stored",
+		});
+	});
+
+	it("counts a runtime key where a stored key command yields nothing, and moves it only with confirmation", async () => {
+		await auth.set("vllm", { type: "api_key", key: "!exit 3" });
+		auth.setRuntimeApiKey("vllm", "sk-vllm-runtime");
+		const remote = { provider: "vllm", values: { baseUrl: "https://gpu.example.test/v1" } };
+		// The runtime key outranks the failing stored one, so the remote endpoint has a key, and it moves
+		// there only once confirmed...
+		await expect(controls.execute("provider.endpoint.set", remote)).rejects.toMatchObject({
+			code: "credential_rebind_required",
+		});
+		expect(await controls.execute("provider.endpoint.set", { ...remote, keepStoredKey: true })).toMatchObject({
+			saved: true,
+		});
+		// ...and it follows even a replace with a pasted key, so that needs confirmation too.
+		await controls.execute("provider.custom.add", {
+			id: "rt-gw",
+			compatibility: "openai",
+			baseUrl: "https://old.rt.example.test/v1",
+			apiKey: "sk-rt-old",
+			models: ["m"],
+		});
+		await auth.remove("rt-gw");
+		auth.setRuntimeApiKey("rt-gw", "sk-rt-runtime");
+		await expect(
+			controls.execute("provider.custom.add", {
+				id: "rt-gw",
+				compatibility: "openai",
+				baseUrl: "https://new.rt.example.test/v1",
+				apiKey: "sk-rt-new",
+				models: ["m"],
+				replace: true,
+			}),
+		).rejects.toMatchObject({ code: "credential_rebind_required" });
+	});
+
+	it("asks to confirm an endpoint move for an entry that sends headers or request-transform fields", async () => {
+		const rebind = { code: "credential_rebind_required" };
+		const move = (baseUrl: string) =>
+			controls.execute("provider.endpoint.set", { provider: "litellm", values: { baseUrl } });
+		for (const fields of [
+			{ headers: { Authorization: "Bearer sk-in-header" } },
+			{ requestTransform: { setHeaders: { Authorization: "Bearer sk-in-transform" } } },
+			{ requestTransform: { extraBody: { api_key: "sk-in-body" } } },
+			{ modelOverrides: { m: { requestTransform: { setHeaders: { "X-Key": "sk-in-override" } } } } },
+		]) {
+			await Bun.write(
+				modelsPath,
+				YAML.stringify({ providers: { litellm: { baseUrl: "https://a.litellm.example.test/v1", ...fields } } }),
+			);
+			await expect(move("https://b.litellm.example.test/v1")).rejects.toMatchObject(rebind);
+			// Same origin is not a move.
+			expect(await move("https://a.litellm.example.test/v2")).toMatchObject({ saved: true });
+		}
+	});
+
+	it("runs stored key commands only before the models.yml lock; a row added inside it counts as no key", async () => {
+		const lockHeld = () =>
+			fs.stat(`${modelsPath}.lock`).then(
+				() => true,
+				() => false,
+			);
+		const resolveAll = auth.resolveStoredApiKeys.bind(auth);
+		const resolvedUnderLock: boolean[] = [];
+		const resolveSpy = spyOn(auth, "resolveStoredApiKeys").mockImplementation(async provider => {
+			resolvedUnderLock.push(await lockHeld());
+			return resolveAll(provider);
+		});
+		restore.push(() => resolveSpy.mockRestore());
+		await auth.set("vllm", { type: "api_key", key: "!true" });
+		// A peer replaces it with a working command key just after this call took the lock.
+		const peer = await AuthStorage.create(path.join(dir, "auth.db"), { configValueResolver: resolveConfigValue });
+		restore.push(() => peer.close());
+		const reload = auth.reload.bind(auth);
+		const reloadSpy = spyOn(auth, "reload").mockImplementationOnce(async () => {
+			await peer.set("vllm", { type: "api_key", key: "!printf sk-added-inside-the-lock" });
+			await reload();
+		});
+		restore.push(() => reloadSpy.mockRestore());
+		await expect(
+			controls.execute("provider.endpoint.set", {
+				provider: "vllm",
+				values: { baseUrl: "https://gpu.example.test/v1" },
+				keepStoredKey: true,
+			}),
+		).rejects.toMatchObject({ code: "credential_required" });
+		expect(resolvedUnderLock.length).toBeGreaterThan(0);
+		expect(resolvedUnderLock.every(held => !held)).toBe(true);
+	});
+
+	it("refuses only the redacted write-back of an env address that has a query", async () => {
+		// endpoint.get shows the env URL without its query; saving that back must not drop it silently.
+		process.env.OLLAMA_BASE_URL = "http://127.0.0.1:11434?tenant=a";
+		const shown = (await controls.execute("provider.endpoint.get", { provider: "ollama" })) as ProviderEndpointState;
+		expect(shown).toMatchObject({ values: { baseUrl: "http://127.0.0.1:11434" }, source: { baseUrl: "env" } });
+		await expect(
+			controls.execute("provider.endpoint.set", { provider: "ollama", values: { baseUrl: shown.values.baseUrl } }),
+		).rejects.toMatchObject({ code: "unsupported_endpoint" });
+		expect(await Bun.file(modelsPath).exists()).toBe(false);
+		// A different address is an explicit choice and may override the env one.
+		expect(
+			await controls.execute("provider.endpoint.set", {
+				provider: "ollama",
+				values: { baseUrl: "http://127.0.0.1:11500" },
+			}),
+		).toMatchObject({ provider: "ollama", saved: true });
+		expect((await models()).ollama).toMatchObject({ baseUrl: "http://127.0.0.1:11500" });
+		// Azure reads its env URL ahead of models.yml, so that one is the address in effect.
+		process.env.AZURE_OPENAI_BASE_URL = "https://env.openai.azure.com/openai/v1?api-version=x";
+		const azure = (await controls.execute("provider.endpoint.get", {
+			provider: "azure-openai",
+		})) as ProviderEndpointState;
+		await expect(
+			controls.execute("provider.endpoint.set", { provider: "azure-openai", values: azure.values }),
+		).rejects.toMatchObject({ code: "unsupported_endpoint" });
+		expect(
+			await controls.execute("provider.endpoint.set", {
+				provider: "azure-openai",
+				values: { baseUrl: "https://next.openai.azure.com/openai/v1" },
+			}),
+		).toMatchObject({ provider: "azure-openai", saved: true, shadowedBy: "env" });
+	});
+
+	describe("fencing key writes with endpoint commits on the models.yml lock", () => {
+		/** Hold the models.yml lock until the returned release is called. */
+		async function holdLock(): Promise<() => Promise<void>> {
+			const entered = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			const holder = withFileLock(modelsPath, async () => {
+				entered.resolve();
+				await release.promise;
+			});
+			await entered.promise;
+			return async () => {
+				release.resolve();
+				await holder;
+			};
+		}
+
+		it("sees a key stored while an add waits for the lock and refuses the move", async () => {
+			const release = await holdLock();
+			// A pasted key: only the stored row that arrives while the add waits counts.
+			const pending = controls
+				.execute("provider.preset.add", {
+					presetId: "litellm",
+					baseUrl: "https://b.example.test/v1",
+					apiKey: "sk-litellm-pasted",
+				})
+				.catch((error: unknown) => error);
+			await Bun.sleep(20);
+			await auth.set("litellm", { type: "api_key", key: "sk-arrived-during-wait" });
+			await release();
+			expect(await pending).toMatchObject({ code: "credential_rebind_required" });
+			expect(await Bun.file(modelsPath).exists()).toBe(false);
+		});
+
+		/** Store a key for `provider` once the models.yml temp file is opened: after the in-lock decision, before the rename. */
+		function storeKeyBeforeRename(provider: string): void {
+			const open = fs.open;
+			let stored = false;
+			const openSpy = spyOn(fs, "open").mockImplementation(async (file, ...rest) => {
+				if (!stored && String(file).endsWith(".tmp")) {
+					stored = true;
+					await auth.set(provider, { type: "api_key", key: "sk-arrived-before-rename" });
+				}
+				return open(file, ...rest);
+			});
+			restore.push(() => openSpy.mockRestore());
+		}
+
+		it("refuses an endpoint move when a key is stored after its check and before the rename", async () => {
+			// Without a concurrent key the move saves...
+			const first = "https://first.litellm.example.test/v1";
+			expect(
+				await controls.execute("provider.endpoint.set", { provider: "litellm", values: { baseUrl: first } }),
+			).toMatchObject({ saved: true });
+			const before = await Bun.file(modelsPath).text();
+			// ...but a key landing between the decision and the commit refuses it, leaving models.yml as it was.
+			storeKeyBeforeRename("litellm");
+			await expect(
+				controls.execute("provider.endpoint.set", {
+					provider: "litellm",
+					values: { baseUrl: "https://second.litellm.example.test/v1" },
+				}),
+			).rejects.toMatchObject({ code: "credential_rebind_required" });
+			expect(await Bun.file(modelsPath).text()).toBe(before);
+		});
+
+		it("refuses a preset add when a key is stored after its check and before the rename", async () => {
+			// A pasted key: no env key or entry counts, only the stored row that arrives.
+			storeKeyBeforeRename("litellm");
+			await expect(
+				controls.execute("provider.preset.add", {
+					presetId: "litellm",
+					baseUrl: "https://b.example.test/v1",
+					apiKey: "sk-litellm-pasted",
+				}),
+			).rejects.toMatchObject({ code: "credential_rebind_required" });
+			expect(await Bun.file(modelsPath).exists()).toBe(false);
+		});
+
+		/**
+		 * Record, at each models.yml rename, whether another connection could start a credential write
+		 * then: it can't while the store's write lock is held.
+		 */
+		function probeCredentialLockAtRename(): boolean[] {
+			const lockedAtRename: boolean[] = [];
+			const rename = fsSync.renameSync;
+			const renameSpy = spyOn(fsSync, "renameSync").mockImplementation((from, to) => {
+				if (String(to).endsWith("models.yml") && String(from).endsWith(".tmp")) {
+					const peer = new Database(path.join(dir, "auth.db"));
+					try {
+						peer.run("PRAGMA busy_timeout = 0");
+						peer.run("BEGIN IMMEDIATE");
+						peer.run("ROLLBACK");
+						lockedAtRename.push(false);
+					} catch (error) {
+						// Only "the database is locked" counts; any other failure fails the probe.
+						lockedAtRename.push((error as { code?: unknown }).code === "SQLITE_BUSY");
+					} finally {
+						peer.close();
+					}
+				}
+				return rename(from, to);
+			});
+			restore.push(() => renameSpy.mockRestore());
+			return lockedAtRename;
+		}
+
+		it("renames models.yml while no other process can commit a credential", async () => {
+			const lockedAtRename = probeCredentialLockAtRename();
+			expect(
+				await controls.execute("provider.endpoint.set", {
+					provider: "litellm",
+					values: { baseUrl: "https://first.litellm.example.test/v1" },
+				}),
+			).toMatchObject({ saved: true });
+			expect(
+				await controls.execute("provider.preset.add", {
+					presetId: "litellm",
+					baseUrl: "https://first.litellm.example.test/v1",
+					apiKey: "sk-litellm-new",
+					replace: true,
+				}),
+			).toMatchObject({ saved: true });
+			// Each commit ran under the lock, so a key from another process lands before (and is checked)
+			// or after (a choice made for the committed address).
+			expect(lockedAtRename).toEqual([true, true]);
+		});
+
+		it("sends a key stored right after the commit to the new endpoint, never the previous one", async () => {
+			useRealRefresh();
+			const previous = modelsServer(["previous-model"]);
+			const next = modelsServer(["next-model"]);
+			try {
+				// The live registry still uses the implicit environment address.
+				process.env.OLLAMA_BASE_URL = previous.origin;
+				await registry.refresh("offline");
+				// Right after the commit (the rename and its recheck; here at the directory sync), before the
+				// registry reloads, a key is stored and its provider refresh starts, as `auth.apiKey.store` does.
+				const open = fs.open;
+				const directory = path.dirname(modelsPath);
+				let keyRefresh: Promise<void> | undefined;
+				const openSpy = spyOn(fs, "open").mockImplementation(async (file, ...rest) => {
+					if (!keyRefresh && String(file) === directory) {
+						await auth.set("ollama", { type: "api_key", key: "sk-stored-after-commit" });
+						keyRefresh = registry.refreshProvider("ollama", "online-if-uncached");
+					}
+					return open(file, ...rest);
+				});
+				restore.push(() => openSpy.mockRestore());
+				expect(
+					await controls.execute("provider.endpoint.set", {
+						provider: "ollama",
+						values: { baseUrl: next.origin },
+					}),
+				).toMatchObject({ saved: true });
+				expect(keyRefresh).toBeDefined();
+				await keyRefresh;
+				// Both refreshes ran on the committed entry; the previous address was never contacted.
+				expect(previous.seen).toEqual([]);
+				expect(next.seen.filter(line => line.startsWith("/api/tags"))).toHaveLength(2);
+			} finally {
+				previous.server.stop(true);
+				next.server.stop(true);
+			}
+		});
+
+		const profile: ModelProfileConfig = {
+			display_name: "Fenced",
+			required_providers: ["litellm"],
+			model_mapping: { default: "litellm/some-model" },
+		};
+		const movedLitellm = "https://moved.litellm.example.test/v1";
+		const savedDocument = async () =>
+			YAML.parse(await Bun.file(modelsPath).text()) as {
+				providers?: Record<string, { baseUrl?: string }>;
+				profiles?: Record<string, unknown>;
+			};
+
+		it("keeps a profile saved while endpoint.set awaits inside its models.yml update", async () => {
+			const inside = Promise.withResolvers<void>();
+			const gate = Promise.withResolvers<void>();
+			const reload = auth.reload.bind(auth);
+			const reloadSpy = spyOn(auth, "reload").mockImplementationOnce(async () => {
+				inside.resolve();
+				await gate.promise;
+				await reload();
+			});
+			restore.push(() => reloadSpy.mockRestore());
+			const moved = controls.execute("provider.endpoint.set", {
+				provider: "litellm",
+				values: { baseUrl: movedLitellm },
+			});
+			await inside.promise;
+			const saved = registry.saveCustomModelProfile("during-endpoint", profile);
+			await Bun.sleep(100);
+			// The profile save waits for the lock endpoint.set holds...
+			expect(await Bun.file(modelsPath).exists()).toBe(false);
+			gate.resolve();
+			await moved;
+			await saved;
+			// ...and both changes end up in models.yml.
+			const document = await savedDocument();
+			expect(document.providers?.litellm?.baseUrl).toBe(movedLitellm);
+			expect(document.profiles?.["during-endpoint"]).toMatchObject({ display_name: "Fenced" });
+		});
+
+		it("merges into the document as it is after its awaited check, refusing if the provider moved", async () => {
+			// An outside edit (no lock) during endpoint.set's awaited callback: an unrelated change survives...
+			const outsideEdit = async (providers: Record<string, unknown>) => {
+				const inside = Promise.withResolvers<void>();
+				const gate = Promise.withResolvers<void>();
+				const reload = auth.reload.bind(auth);
+				const reloadSpy = spyOn(auth, "reload").mockImplementationOnce(async () => {
+					inside.resolve();
+					await gate.promise;
+					await reload();
+				});
+				const pending = controls
+					.execute("provider.endpoint.set", { provider: "litellm", values: { baseUrl: movedLitellm } })
+					.catch((error: unknown) => error);
+				await inside.promise;
+				await Bun.write(modelsPath, YAML.stringify({ providers }));
+				gate.resolve();
+				const result = await pending;
+				reloadSpy.mockRestore();
+				return result;
+			};
+			expect(await outsideEdit({ other: { baseUrl: "https://other.example.test/v1" } })).toMatchObject({
+				saved: true,
+			});
+			expect((await savedDocument()).providers).toMatchObject({
+				other: { baseUrl: "https://other.example.test/v1" },
+				litellm: { baseUrl: movedLitellm },
+			});
+			// ...while a change to the same provider refuses the write (busy, retryable) and keeps the edit.
+			const edited = { litellm: { baseUrl: "https://hand-edited.example.test/v1" } };
+			expect(await outsideEdit(edited)).toMatchObject({ code: "busy" });
+			expect((await savedDocument()).providers).toEqual(edited);
+		});
+
+		it("keeps an endpoint change made while a profile save is mid-write", async () => {
+			const entered = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			const realpath = fs.realpath;
+			let paused = false;
+			const realpathSpy = spyOn(fs, "realpath").mockImplementation((async (target, options) => {
+				// The profile writer resolves the models directory right before writing, after reading under
+				// the lock (lock acquisition resolves it too, so wait until the lock file exists).
+				const locked = await fs.stat(`${modelsPath}.lock`).then(
+					() => true,
+					() => false,
+				);
+				if (!paused && locked && target === dir) {
+					paused = true;
+					entered.resolve();
+					await release.promise;
+				}
+				const encoding = typeof options === "string" ? options : options?.encoding;
+				return encoding === "buffer" ? realpath(target, { encoding: "buffer" }) : realpath(target, { encoding });
+			}) as typeof fs.realpath);
+			restore.push(() => realpathSpy.mockRestore());
+			const saving = registry.saveCustomModelProfile("mid-write", profile);
+			await entered.promise;
+			const moved = controls.execute("provider.endpoint.set", {
+				provider: "litellm",
+				values: { baseUrl: movedLitellm },
+			});
+			await Bun.sleep(100);
+			// endpoint.set waits for the lock the profile save holds...
+			expect(await Bun.file(modelsPath).exists()).toBe(false);
+			release.resolve();
+			await saving;
+			await moved;
+			// ...then merges into the document that includes the profile.
+			const document = await savedDocument();
+			expect(document.profiles?.["mid-write"]).toMatchObject({ display_name: "Fenced" });
+			expect(document.providers?.litellm?.baseUrl).toBe(movedLitellm);
+		});
+
+		it("reads a key another process stored before deciding auth: none", async () => {
+			const peer = await AuthStorage.create(path.join(dir, "auth.db"));
+			restore.push(() => peer.close());
+			await peer.set("vllm", { type: "api_key", key: "sk-peer-vllm" });
+			await controls.execute("provider.endpoint.set", {
+				provider: "vllm",
+				values: { baseUrl: "http://127.0.0.1:8000/v1" },
+			});
+			expect((await models()).vllm?.auth).toBeUndefined();
+		});
+	});
+
+	it("refuses a loopback endpoint whose declared key doesn't resolve", async () => {
+		for (const declaration of [{ apiKeyEnv: "VLLM_REMOTE_KEY" }, { credential: "store" }]) {
+			const original = YAML.stringify({ providers: { vllm: { baseUrl: "http://127.0.0.1:1/v1", ...declaration } } });
+			await Bun.write(modelsPath, original);
+			await expect(
+				controls.execute("provider.endpoint.set", {
+					provider: "vllm",
+					values: { baseUrl: "http://127.0.0.1:2/v1" },
+				}),
+			).rejects.toMatchObject({
+				code: "credential_required",
+				message:
+					"This provider's settings name a key that isn't available. Save the key, or remove it from the provider's settings.",
+			});
+			expect(await Bun.file(modelsPath).text()).toBe(original);
+		}
+	});
+
+	it("refuses a pasted key over signed-in accounts and leaves them intact", async () => {
+		const oauth = {
+			type: "oauth" as const,
+			access: "oauth-access",
+			refresh: "oauth-refresh",
+			expires: Date.now() + 60_000,
+		};
+		await auth.set("minimax-code", oauth);
+		await expect(
+			controls.execute("provider.preset.add", { presetId: "minimax", apiKey: "sk-over-oauth" }),
+		).rejects.toMatchObject({
+			code: "signed_in_accounts",
+			message: "This provider has signed-in accounts; remove them before saving a key here.",
+		});
+		expect(auth.get("minimax-code")).toMatchObject({ type: "oauth", access: "oauth-access" });
+		expect(await Bun.file(modelsPath).exists()).toBe(false);
+	});
+
+	it("restores the original bytes when the written file does not load", async () => {
+		const original = "# hand-written\nproviders:\n  litellm:\n    baseUrl: https://litellm.example.test/v1\n";
+		await Bun.write(modelsPath, original);
+		const relocate = spyOn(ModelsConfigFile, "relocate").mockReturnValue({
+			invalidate: () => {},
+			tryLoad: () => ({ status: "error", error: new Error("loader-refused") }),
+		} as unknown as ConfigFile<ModelsConfig>);
+		restore.push(() => relocate.mockRestore());
+		await expect(
+			controls.execute("provider.endpoint.set", {
+				provider: "litellm",
+				values: { baseUrl: "https://other.example.test/v1" },
+			}),
+		).rejects.toMatchObject({ code: "provider_setup_failed" });
+		expect(await Bun.file(modelsPath).text()).toBe(original);
+		await fs.rm(modelsPath);
+		await expect(
+			controls.execute("provider.endpoint.set", {
+				provider: "lm-studio",
+				values: { baseUrl: "http://127.0.0.1:1/v1" },
+			}),
+		).rejects.toMatchObject({ code: "provider_setup_failed" });
+		expect(await Bun.file(modelsPath).exists()).toBe(false);
+	});
+});

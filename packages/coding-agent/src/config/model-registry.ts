@@ -1523,7 +1523,7 @@ type LlamaCppDiscoveredServerMetadata = {
  * Resolve an API key config value to an actual key.
  * Checks environment variable first, then treats as literal.
  */
-function resolveApiKeyConfig(keyConfig: string): string | undefined {
+export function resolveApiKeyConfig(keyConfig: string): string | undefined {
 	const envValue = Bun.env[keyConfig];
 	if (envValue) return envValue;
 	return keyConfig;
@@ -3310,10 +3310,17 @@ export class ModelRegistry {
 
 	/**
 	 * Reload models from disk and refresh runtime provider discovery state.
+	 * With `after`, the reload takes its place in the catalog queue now but starts once `after`
+	 * settles, so a refresh queued in between runs on the config reloaded then.
 	 */
-	async refresh(strategy: ModelRefreshStrategy = "online-if-uncached", credentialSessionId?: string): Promise<void> {
+	async refresh(
+		strategy: ModelRefreshStrategy = "online-if-uncached",
+		credentialSessionId?: string,
+		after?: Promise<unknown>,
+	): Promise<void> {
 		if (this.#disposed) return;
 		await this.#enqueueCatalogMutation(async () => {
+			await after?.catch(() => undefined);
 			if (this.#disposed) return;
 			const refreshGeneration = ++this.#catalogRefreshGeneration;
 			const providerRefreshFence: ProviderRefreshFence = {
@@ -7056,6 +7063,13 @@ export class ModelRegistry {
 		return (
 			isKnownProvider(provider) ||
 			this.#configuredProviderIds.has(provider) ||
+			this.isRuntimeRegisteredProvider(provider)
+		);
+	}
+
+	/** Whether an extension or direct runtime registration currently owns this provider id. */
+	isRuntimeRegisteredProvider(provider: string): boolean {
+		return (
 			this.#runtimeProviderSourceByName.has(provider) ||
 			this.#runtimeModelOverlays.some(model => model.provider === provider) ||
 			this.#runtimeProviderApiKeys.has(provider) ||
