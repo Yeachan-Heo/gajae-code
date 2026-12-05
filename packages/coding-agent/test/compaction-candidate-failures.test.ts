@@ -5,7 +5,11 @@
  * candidate the chain happened to end on.
  */
 import { describe, expect, it } from "bun:test";
-import { describeCompactionCandidateFailures } from "@gajae-code/coding-agent/session/fallback-chain-controller";
+import {
+	CompactionCandidatesFailedError,
+	compactionFailureClassificationText,
+	describeCompactionCandidateFailures,
+} from "@gajae-code/coding-agent/session/fallback-chain-controller";
 
 describe("describeCompactionCandidateFailures", () => {
 	const failures = [
@@ -50,6 +54,211 @@ describe("describeCompactionCandidateFailures", () => {
 		expect(error.message).not.toContain("secret.example");
 		expect(error.message).not.toContain("secret-token");
 		expect(error.message).toContain("[redacted URL]");
-		expect(error.message).toContain("Credential diagnostic unavailable.");
+	});
+
+	// #8216: provider errors are multi-line and carry escaped JSON; the reason must survive.
+	it("keeps a multi-line, escaped-JSON provider reason while scrubbing its secrets", () => {
+		const providerError = [
+			"400 Bad Request",
+			'{\\"type\\":\\"error\\",\\"error\\":{\\"message\\":\\"prompt is too long: 523041 tokens > 500000 maximum\\"}}',
+			"x-api-key: sk-ant-api03-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+			"Authorization: Bearer sk-proj-BBBBBBBBBBBBBBBBBBBBBBBBBBBB",
+			"see https://api.example.test/v1/messages?key=CCCC",
+		].join("\n");
+		const error = describeCompactionCandidateFailures(
+			[{ model: "anthropic/claude-opus-5-5", message: providerError }],
+			new Error("final"),
+		);
+
+		expect(error.message).toContain("prompt is too long: 523041 tokens > 500000 maximum");
+		expect(error.message).not.toContain("Credential diagnostic unavailable.");
+		for (const secret of ["AAAAAAAAAAAAAAAA", "BBBBBBBBBBBBBBBB", "CCCC", "api.example.test"])
+			expect(error.message).not.toContain(secret);
+		// One line per candidate: the provider's own newlines are folded.
+		expect(error.message.split("\n")).toHaveLength(2);
+	});
+
+	it("scrubs credentials a provider echoes without a key=value label", () => {
+		const echoes = [
+			"Incorrect API key provided: sk-proj-abcdefghijklmnopqrstuvwxyz0123456789.",
+			"Invalid API key ABCDEFGHIJKLMNOPQRSTUVWX1234567890abcd for project",
+			"x-goog-api-key AIzaSyA1234567890abcdefghijklmnopqrstu rejected",
+		];
+		const error = describeCompactionCandidateFailures(
+			echoes.map((message, index) => ({ model: `p/m${index}`, message })),
+			new Error("final"),
+		);
+		for (const secret of [
+			"abcdefghijklmnopqrstuvwxyz0123456789",
+			"ABCDEFGHIJKLMNOPQRSTUVWX1234567890abcd",
+			"AIzaSyA1234567890",
+		])
+			expect(error.message).not.toContain(secret);
+		expect(error.message).toContain("Incorrect API key provided: [credential details withheld]");
+	});
+
+	it("scrubs JSON-escaped URLs and all-letter echoed keys", () => {
+		const error = describeCompactionCandidateFailures(
+			[
+				{
+					model: "p/a",
+					message: '{"error":"upstream https:\\/\\/alice:hunter2pass@private.example\\/v1 refused"}',
+				},
+				{ model: "p/b", message: "Invalid API key ABCDEFGHIJKLMNOPQRSTUVWX for project" },
+			],
+			new Error("final"),
+		);
+		for (const secret of ["alice", "hunter2pass", "private.example", "ABCDEFGHIJKLMNOPQRSTUVWX"])
+			expect(error.message).not.toContain(secret);
+		expect(error.message).toContain("refused");
+		expect(error.message).toContain("Invalid API key");
+	});
+
+	it("marks the aggregate so overflow classification reads the raw last failure", () => {
+		const last = new Error("rate limited");
+		const error = describeCompactionCandidateFailures(
+			[
+				{ model: "p/a", message: "proxy says: prompt is too long for this tier" },
+				{ model: "p/b", message: "rate limited" },
+			],
+			last,
+		);
+		expect(error).toBeInstanceOf(CompactionCandidatesFailedError);
+		expect(error.cause).toBe(last);
+		// Every raw failure stays available for classification, including the earlier overflow.
+		expect((error as CompactionCandidatesFailedError).failures.map(failure => failure.message)).toEqual([
+			"proxy says: prompt is too long for this tier",
+			"rate limited",
+		]);
+	});
+
+	it("scrubs short and all-letter labelled keys, unicode-escaped fields and local paths", () => {
+		const error = describeCompactionCandidateFailures(
+			[
+				{ model: "p/a", message: "Invalid API key AbCdEfGh123" },
+				{ model: "p/b", message: "key: ABCDEFGHIJKLMNOPQRSTUVWX" },
+				{ model: "p/c", message: '{"\\u0061pi_key":"\\u0073hortSecret9"}' },
+				{ model: "p/d", message: "TLS file not found: C:\\Users\\alice\\certs\\foundry.pem" },
+				{ model: "p/e", message: "TLS file not found: C:\\temp\\bob\\note\\cert.pem" },
+			],
+			new Error("final"),
+		);
+		for (const secret of [
+			"AbCdEfGh123",
+			"ABCDEFGHIJKLMNOPQRSTUVWX",
+			"hortSecret9",
+			"alice",
+			"foundry.pem",
+			"bob",
+			"cert.pem",
+		])
+			expect(error.message).not.toContain(secret);
+		expect(error.message).toContain("TLS file not found");
+	});
+
+	it("scrubs space-containing Windows paths and colon-bearing Basic credentials", () => {
+		const error = describeCompactionCandidateFailures(
+			[
+				{ model: "p/a", message: "cannot read C:\\Users\\First Last\\workspace\\settings.json" },
+				{ model: "p/b", message: "upstream rejected Authorization: Basic alice:s3cretpw, retry later" },
+			],
+			new Error("final"),
+		);
+		for (const secret of ["First", "Last", "workspace", "settings.json", "alice", "s3cretpw"])
+			expect(error.message).not.toContain(secret);
+		expect(error.message).toContain("cannot read");
+		// The shared redactor owns Authorization headers and fails closed to the end of the value.
+		expect(error.message).toContain("upstream rejected Authorization:");
+	});
+
+	it("scrubs comma-bearing Windows paths and short keys after bare labels", () => {
+		const error = describeCompactionCandidateFailures(
+			[
+				{ model: "p/a", message: "TLS file not found: C:\\Users\\First, Last\\certs\\ca.pem" },
+				{ model: "p/b", message: "Invalid API key foo" },
+				{ model: "p/c", message: "prompt is too long: 523041 tokens > 500000 maximum" },
+			],
+			new Error("final"),
+		);
+		for (const secret of ["First", "Last", "certs", "ca.pem", " foo"]) expect(error.message).not.toContain(secret);
+		expect(error.message).toContain("TLS file not found");
+		expect(error.message).toContain("523041 tokens > 500000 maximum");
+	});
+
+	it("classifies only the bounded prefix of a raw candidate failure", () => {
+		const text = compactionFailureClassificationText(`${"x".repeat(600)} too many tokens`);
+		expect(text).not.toContain("too many tokens");
+	});
+
+	it("redacts nested credential containers before free-form echo rewriting", () => {
+		const error = describeCompactionCandidateFailures(
+			[{ model: "p/a", message: '{"credentials":{"value":"opaque-sensitive-value"},"error":"denied"}' }],
+			new Error("final"),
+		);
+		expect(error.message).not.toContain("opaque-sensitive-value");
+		expect(error.message).toContain("[credential details withheld]");
+	});
+
+	it("redacts quoted Basic and Bearer values", () => {
+		const error = describeCompactionCandidateFailures(
+			[
+				{ model: "p/a", message: 'upstream rejected Basic "alice:s3cretpw"' },
+				{ model: "p/b", message: "upstream rejected Bearer 'opaque-sensitive-token'" },
+			],
+			new Error("final"),
+		);
+		for (const secret of ["alice", "s3cretpw", "opaque-sensitive-token"]) expect(error.message).not.toContain(secret);
+		expect(error.message).toContain("upstream rejected");
+	});
+
+	it("redacts JSON credential values with escaped quotes whatever else the value contains", () => {
+		const prefixes = ["prefix", "Bearer abc", "Basic a:b", "https://x.example/p", "C:\\Users\\alice", "/home/alice"];
+		for (const prefix of prefixes) {
+			const error = describeCompactionCandidateFailures(
+				[{ model: "p/a", message: JSON.stringify({ password: `${prefix}" hunter2`, error: "denied" }) }],
+				new Error("final"),
+			);
+			expect(error.message, prefix).not.toContain("hunter2");
+			expect(error.message, prefix).toContain("[credential details withheld]");
+		}
+	});
+
+	it("withholds everything after the first detected credential", () => {
+		const error = describeCompactionCandidateFailures(
+			[
+				{ model: "p/a", message: "upstream rejected Basic longusername:s3cretpw" },
+				{ model: "p/b", message: String.raw`{"\u0070assword":"prefix\" hunter2","error":"denied"}` },
+			],
+			new Error("final"),
+		);
+		for (const secret of ["longusername", "s3cretpw", "hunter2"]) expect(error.message).not.toContain(secret);
+		expect(error.message).toContain("  p/a: upstream rejected [credential details withheld]");
+		expect(error.message).toContain("[credential details withheld]");
+	});
+
+	it("caps the reason length when a credential is withheld after a long prefix", () => {
+		const error = describeCompactionCandidateFailures(
+			[{ model: "p/a", message: `${"x".repeat(5000)} API key foo` }],
+			new Error("final"),
+		);
+		const line = error.message.split("\n").find(entry => entry.startsWith("  p/a: "));
+		expect(line?.length).toBeLessThanOrEqual("  p/a: ".length + 512);
+		expect(line).toEndWith("... [credential details withheld]");
+		expect(error.message).not.toContain("foo");
+	});
+
+	it("scans a huge hostile provider body in bounded time", () => {
+		const hostile = "ab-".repeat(500_000);
+		const started = performance.now();
+		describeCompactionCandidateFailures([{ model: "p/a", message: hostile }], new Error("final"));
+		expect(performance.now() - started).toBeLessThan(1_000);
+	});
+
+	it("bounds a very long provider reason", () => {
+		const error = describeCompactionCandidateFailures(
+			[{ model: "p/m", message: "x".repeat(5_000) }],
+			new Error("final"),
+		);
+		expect(error.message.split("\n")[1]!.length).toBeLessThan(600);
 	});
 });
