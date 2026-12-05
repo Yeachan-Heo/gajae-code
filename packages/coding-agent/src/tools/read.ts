@@ -71,6 +71,7 @@ import {
 	expandPath,
 	formatPathRelativeToCwd,
 	resolveReadPath,
+	specialFileKind,
 	splitInternalUrlSel,
 	splitPathAndSel,
 } from "./path-utils";
@@ -2734,6 +2735,13 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 				dirResult.details.suffixResolution = suffixResolution;
 			}
 			return dirResult;
+		}
+
+		// Refuse special files (FIFOs, devices, sockets) before any path-backed reader: their reads
+		// can block indefinitely or never end.
+		const kind = specialFileKind(await Bun.file(absolutePath).stat());
+		if (kind) {
+			throw new ToolError(`Cannot open '${localReadPath}': it is a ${kind}, not a regular file or directory.`);
 		}
 
 		if (parsed.kind === "conflicts") {
