@@ -145,14 +145,18 @@ describe("agy provider surface in coding-agent", () => {
 			);
 			expect(await refreshMissingQualifiedModelProviders("agy/gemini-4-neon:high", registry)).toBe(true);
 			expect(registry.find("agy", "gemini-4-neon")).toBeDefined();
+			expect(registry.getActiveProviders().some(provider => provider.provider === "agy")).toBe(true);
+			const canonicalBefore = registry.getCanonicalId(registry.find("agy", "gemini-4-neon")!);
 
 			// createAgentSession clears every active extension source before re-registering it,
-			// which reloads the static catalog of a registry shared with subagents.
+			// on the registry a subagent shares with its parent.
 			registry.clearSourceRegistrations(extensionSource);
 
 			expect(registry.find("runtime-extension-provider", "runtime-model")).toBeUndefined();
 			const neon = registry.getAvailable().find(model => model.provider === "agy" && model.id === "gemini-4-neon");
 			expect(neon?.api).toBe("antigravity-acp");
+			expect(registry.getActiveProviders().some(provider => provider.provider === "agy")).toBe(true);
+			expect(registry.getCanonicalId(neon!)).toBe(canonicalBefore);
 		});
 	});
 

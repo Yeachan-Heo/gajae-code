@@ -8180,40 +8180,48 @@ export class ModelRegistry {
 			return;
 		}
 		this.#runtimeProvidersBySource.delete(sourceId);
+		const clearedProviders = new Set<string>();
 		for (const providerName of sourceProviders) {
 			if (this.#runtimeProviderSourceByName.get(providerName) !== sourceId) {
 				continue;
 			}
 			this.#runtimeProviderSourceByName.delete(providerName);
 			this.#clearRuntimeProviderState(providerName);
+			clearedProviders.add(providerName);
 		}
-		this.#reloadStaticModelsPreservingDiscoveries(sourceProviders);
+		if ([...clearedProviders].some(providerName => this.#hasStaticProviderSource(providerName))) {
+			// The registration may have replaced or rebound catalog models; reload restores them.
+			this.#lastStaticLoadMtime = null;
+			this.#staticModelsLoaded = false;
+			this.#reloadStaticModels();
+		} else {
+			// A purely runtime provider owns every model it contributed. Dropping just those
+			// models keeps other providers' discovered models and discovery evidence, which a
+			// full static reload would reset. `createAgentSession` clears every active source,
+			// so a reload here dropped on-demand discoveries such as `agy` from the registry a
+			// subagent shares with its parent.
+			for (const providerName of clearedProviders) {
+				this.#customProviderApiKeys.delete(providerName);
+				this.#customProviderApiKeyEnvNames.delete(providerName);
+				this.#customProviderAuthHeaders.delete(providerName);
+				this.#providerWebSearchModes.delete(providerName);
+				this.#keylessProviders.delete(providerName);
+				this.#optionalAuthProviders.delete(providerName);
+				this.#credentiallessAuthFallbackProviders.delete(providerName);
+			}
+			this.#models = this.#models.filter(model => !clearedProviders.has(model.provider));
+			this.#rebuildProviderActivity();
+		}
 		this.#rebuildCanonicalIndex();
 	}
 
-	/**
-	 * Rebuild the static catalog after an extension-source change without dropping
-	 * models other providers published through runtime discovery. The reload clears
-	 * descriptor discovery evidence, so on-demand providers whose discovery is not
-	 * replayable from the model cache (such as `agy`) would otherwise vanish from a
-	 * shared registry until something discovers them again.
-	 */
-	#reloadStaticModelsPreservingDiscoveries(changedProviders: ReadonlySet<string>): void {
-		const previousModels = this.#models;
-		this.#lastStaticLoadMtime = null;
-		this.#staticModelsLoaded = false;
-		this.#reloadStaticModels();
-		const reloadedProviders = new Set(this.#models.map(model => model.provider));
-		const refreshableProviders = new Set(this.getRefreshableProviders());
-		const droppedDiscoveries = previousModels.filter(
-			model =>
-				!changedProviders.has(model.provider) &&
-				!reloadedProviders.has(model.provider) &&
-				refreshableProviders.has(model.provider),
+	/** Whether a provider has catalog models outside runtime registrations (bundled, models.yml, or discovery). */
+	#hasStaticProviderSource(provider: string): boolean {
+		return (
+			isKnownProvider(provider) ||
+			this.#configuredProviderIds.has(provider) ||
+			this.#discoveryManager.providerIds().has(provider)
 		);
-		if (droppedDiscoveries.length > 0) {
-			this.#models = this.#resolveDiscoveredModelCatalog(this.#models, droppedDiscoveries);
-		}
 	}
 
 	/**
@@ -8294,7 +8302,9 @@ export class ModelRegistry {
 			this.#runtimeProviderSourceByName.set(providerName, sourceId);
 		}
 		if (sourceHandoff) {
-			this.#reloadStaticModelsPreservingDiscoveries(new Set([providerName]));
+			this.#lastStaticLoadMtime = null;
+			this.#staticModelsLoaded = false;
+			this.#reloadStaticModels();
 			if (config.authHeader !== undefined) this.#runtimeProviderAuthHeaders.set(providerName, config.authHeader);
 		}
 		if (config.authHeader !== undefined) {
