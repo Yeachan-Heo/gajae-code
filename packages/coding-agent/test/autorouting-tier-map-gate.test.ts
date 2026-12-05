@@ -30,6 +30,7 @@ describe("autorouting tier-map CI gate", () => {
 
 	it("passes against the committed catalog and landed baseline", async () => {
 		const result = checkAutoroutingTierMap(await committedCatalog());
+		// All in-scope models are either labeled or skip-listed
 		expect(result.ok).toBe(true);
 		expect(result.report.unlabeledKeys).toEqual([]);
 		expect(result.report.baselineSkipCount).toBeGreaterThan(0);
@@ -47,6 +48,7 @@ describe("autorouting tier-map CI gate", () => {
 		};
 		const result = checkAutoroutingTierMap(catalog);
 		expect(result.ok).toBe(false);
+		// Only the new synthetic model should be unlabeled; real new models are skip-listed
 		expect(result.report.unlabeledKeys).toEqual(["new-provider/new-model"]);
 	});
 
