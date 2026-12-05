@@ -16,6 +16,7 @@
  *     read-only from `auth_kv` key `kirocli:social:token`.
  */
 import { Database } from "bun:sqlite";
+import * as fsSync from "node:fs";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -185,6 +186,70 @@ function sanitizedFailureReason(
 	return detail ? `${base} (${detail})` : base;
 }
 
+/** Largest credential file read; real Claude and Codex files are a few KiB. */
+const MAX_CREDENTIAL_FILE_BYTES = 1024 * 1024;
+
+/** A credential source that exists but is not a regular file (FIFO, socket, device, directory). */
+class NotRegularCredentialFileError extends Error {
+	constructor() {
+		super("credential source is not a regular file");
+		this.name = "NotRegularCredentialFileError";
+	}
+}
+
+/**
+ * Read a JSON credential file without letting a special file stall discovery.
+ *
+ * `O_NONBLOCK` makes opening a FIFO return immediately instead of waiting for a
+ * writer, and the type check runs on the opened descriptor, so a path swapped
+ * after a check cannot reach the read. Symlinks are followed: users link these
+ * files. The read is bounded and takes the discovery signal.
+ */
+async function readCredentialFile(filePath: string, signal: AbortSignal | undefined): Promise<string> {
+	const handle = await fs.open(filePath, fsSync.constants.O_RDONLY | (fsSync.constants.O_NONBLOCK ?? 0));
+	try {
+		const stat = await handle.stat();
+		if (!stat.isFile()) throw new NotRegularCredentialFileError();
+		if (stat.size > MAX_CREDENTIAL_FILE_BYTES) throw new RangeError("credential file is too large");
+		return await handle.readFile({ encoding: "utf-8", signal });
+	} finally {
+		await handle.close();
+	}
+}
+
+function unreadableReason(err: unknown): string {
+	return err instanceof NotRegularCredentialFileError
+		? "credential file is not a regular file"
+		: sanitizedFailureReason("unreadable credential file", err);
+}
+
+/** Shortest run of credential characters that counts as exposing the credential. */
+const CREDENTIAL_LEAK_WINDOW = 8;
+
+/**
+ * Whether a display value (an email, an account id) carries any of `secrets`.
+ *
+ * Identity metadata comes from other tools' files, so a malformed or hostile
+ * file can put a token where an account id belongs. A secret shorter than the
+ * window counts only when it appears whole.
+ */
+export function exposesCredential(value: string, secrets: readonly string[]): boolean {
+	for (const secret of secrets) {
+		if (secret.length === 0) continue;
+		if (value.includes(secret)) return true;
+		if (secret.length < CREDENTIAL_LEAK_WINDOW) continue;
+		for (let start = 0; start + CREDENTIAL_LEAK_WINDOW <= value.length; start++) {
+			if (secret.includes(value.slice(start, start + CREDENTIAL_LEAK_WINDOW))) return true;
+		}
+	}
+	return false;
+}
+
+/** The secret strings a credential holds. */
+export function credentialSecrets(credential: AuthCredential): string[] {
+	return credential.type === "api_key" ? [credential.key] : [credential.access, credential.refresh];
+}
+
 // ─── Claude Code discovery ───────────────────────────────────────────────────
 
 function parseClaudeCredentials(
@@ -250,13 +315,14 @@ async function discoverClaudeCode(
 	const displayPath = `${opts.configDir.display}/.credentials.json`;
 	let fileRaw: string | null = null;
 	try {
-		fileRaw = await fs.readFile(filePath, "utf-8");
+		fileRaw = await readCredentialFile(filePath, opts.signal);
 	} catch (err) {
+		if (opts.signal?.aborted) throw opts.signal.reason ?? err;
 		if (!isEnoent(err)) {
 			result.skipped.push({
 				origin: "claude-code-file",
 				source: `Claude Code (${displayPath})`,
-				reason: sanitizedFailureReason("unreadable credential file", err),
+				reason: unreadableReason(err),
 			});
 		}
 	}
@@ -371,18 +437,23 @@ function parseCodexAuth(raw: string, source: string): ImportableCredential | Ski
 	return { origin: "codex-file", source, reason: "no OAuth tokens or OPENAI_API_KEY present (unsupported shape)" };
 }
 
-async function discoverCodex(home: ResolvedExternalDir, result: CredentialDiscoveryResult): Promise<void> {
+async function discoverCodex(
+	home: ResolvedExternalDir,
+	signal: AbortSignal | undefined,
+	result: CredentialDiscoveryResult,
+): Promise<void> {
 	const filePath = path.join(home.dir, "auth.json");
 	const displayPath = `${home.display}/auth.json`;
 	let raw: string | null = null;
 	try {
-		raw = await fs.readFile(filePath, "utf-8");
+		raw = await readCredentialFile(filePath, signal);
 	} catch (err) {
+		if (signal?.aborted) throw signal.reason ?? err;
 		if (!isEnoent(err)) {
 			result.skipped.push({
 				origin: "codex-file",
 				source: `Codex CLI (${displayPath})`,
-				reason: sanitizedFailureReason("unreadable credential file", err),
+				reason: unreadableReason(err),
 			});
 		}
 		return;
@@ -559,7 +630,21 @@ function discoverEnvironment(env: Record<string, string | undefined>, result: Cr
 
 function pushOutcome(result: CredentialDiscoveryResult, outcome: ImportableCredential | SkippedCredential): void {
 	if ("reason" in outcome) result.skipped.push(outcome);
-	else result.importable.push(outcome);
+	else result.importable.push(withDisplaySafeIdentity(outcome));
+}
+
+/** Drops identity fields that carry the credential's own secrets; they are display-only. */
+function withDisplaySafeIdentity(credential: ImportableCredential): ImportableCredential {
+	if (!credential.identity) return credential;
+	const secrets = credentialSecrets(credential.credential);
+	const email = credential.identity.email;
+	const accountId = credential.identity.accountId;
+	const identity = {
+		...(email && !exposesCredential(email, secrets) ? { email } : {}),
+		...(accountId && !exposesCredential(accountId, secrets) ? { accountId } : {}),
+	};
+	const { identity: _dropped, ...rest } = credential;
+	return Object.keys(identity).length > 0 ? { ...rest, identity } : rest;
 }
 
 /**
@@ -617,7 +702,7 @@ export async function discoverExternalCredentials(options: DiscoveryOptions = {}
 		result,
 	);
 	signal?.throwIfAborted();
-	await discoverCodex(codexHome, result);
+	await discoverCodex(codexHome, signal, result);
 	signal?.throwIfAborted();
 	await discoverKiroCliSocialCredential(homeDir, platform, kiroPathEnv, options.kiroCliDatabasePath, result);
 	signal?.throwIfAborted();

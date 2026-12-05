@@ -13,6 +13,7 @@ import {
 import {
 	type CredentialDiscoveryResult,
 	discoverExternalCredentials,
+	exposesCredential,
 	filterAutoImportOAuthCredentials,
 	formatCredentialSummary,
 	formatDiscoverySummary,
@@ -639,5 +640,23 @@ describe("auto-import OAuth filter and orchestrator", () => {
 		expect(result.discovered).toBe(false);
 		expect(result.imported).toHaveLength(0);
 		expect(result.globalDiscoveryFailure?.failureClass).toBe(CredentialAutoImportFailureClass.DiscoveryUnavailable);
+	});
+});
+
+describe("exposesCredential", () => {
+	const secrets = ["sk-access-0123456789abcdef", "rt-refresh-fedcba9876543210"];
+	test("flags a value holding a whole secret or an eight-character run of one", () => {
+		expect(exposesCredential("sk-access-0123456789abcdef", secrets)).toBe(true);
+		expect(exposesCredential("acct-0123456789ab", secrets)).toBe(true);
+		expect(exposesCredential("id:fedcba98", secrets)).toBe(true);
+	});
+	test("passes ordinary identities and short shared fragments", () => {
+		expect(exposesCredential("person@example.com", secrets)).toBe(false);
+		expect(exposesCredential("acct-0123", secrets)).toBe(false);
+		expect(exposesCredential("anything", [""])).toBe(false);
+	});
+	test("matches a short secret only whole", () => {
+		expect(exposesCredential("user-abc", ["abc"])).toBe(true);
+		expect(exposesCredential("user-ab", ["abc"])).toBe(false);
 	});
 });
