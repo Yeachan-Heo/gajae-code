@@ -597,6 +597,42 @@ describe("SelectorController model batch assignments", () => {
 		selector.handleInput("\x1b");
 		expect(ctx.restoreComposer).toHaveBeenCalledTimes(1);
 	});
+	test("a deferred Escape on a queued DEFAULT pick does not close a reopened selector", async () => {
+		const { ctx, settings, session } = createControllerContext();
+		const credential = Promise.withResolvers<string>();
+		const idle = Promise.withResolvers<void>();
+		Object.assign(session, { isAwaitingIdle: true });
+		session.modelRegistry.getApiKey.mockImplementation(async () => await credential.promise);
+		const setModel = session.setModel.bind(session);
+		session.setModel = async (nextModel, role, options) => {
+			await idle.promise;
+			await setModel(nextModel, role, options);
+		};
+		const controller = new SelectorController(ctx as never);
+		controller.showModelSelector();
+		const first = ctx.editorContainer.addChild.mock.calls[0]?.[0] as ModelSelectorComponent;
+		await settleSelectorInput();
+
+		selectMenuAction(first, 0);
+		first.handleInput("\x1b");
+		credential.resolve("key");
+		await settleSelectorInput();
+		expect(ctx.restoreComposer).toHaveBeenCalledTimes(1);
+		expect(ctx.showStatus).toHaveBeenCalledWith("Default model change queued until the agent is idle.");
+		expect(settings.getModelRole("default")).toBe("provider-a/original-default:medium");
+
+		controller.showModelSelector();
+		const reopened = ctx.editorContainer.addChild.mock.calls.at(-1)?.[0] as ModelSelectorComponent;
+		expect(reopened).not.toBe(first);
+		idle.resolve();
+		await settleSelectorInput();
+		await settleSelectorInput();
+
+		expect(settings.getModelRole("default")).toBe("provider-a/selected");
+		expect(ctx.restoreComposer).toHaveBeenCalledTimes(1);
+		reopened.handleInput("\x1b");
+		expect(ctx.restoreComposer).toHaveBeenCalledTimes(2);
+	});
 	test("serializes consecutive named role assignments on the mounted selector", async () => {
 		const { ctx, settings, session } = createControllerContext();
 		const firstGate = Promise.withResolvers<string>();

@@ -1889,6 +1889,17 @@ export class SelectorController {
 								this.ctx.session.credentialSessionId,
 							);
 							if (!apiKey) throw new Error(`No API key for ${model.provider}/${model.id}`);
+							// setModel waits for the running turn to go idle before it takes the selection
+							// admission. Close the selector first so it does not hold every key, Esc
+							// included, until the turn ends. Cancel any pending deferred close to prevent
+							// a stale Escape callback from closing the selector again after the assignment
+							// completes.
+							if (this.ctx.session.isAwaitingIdle) {
+								modelSelector.cancelDeferredClose();
+								done();
+								this.ctx.showStatus("Default model change queued until the agent is idle.");
+								this.ctx.ui.requestRender();
+							}
 							let defaultMutationStarted = false;
 							let defaultUsageSequence: number | undefined;
 

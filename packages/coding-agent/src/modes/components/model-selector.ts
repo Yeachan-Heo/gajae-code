@@ -3140,6 +3140,15 @@ export class ModelSelectorComponent extends Container {
 	getSearchInput(): Input {
 		return this.#searchInput;
 	}
+
+	/**
+	 * Cancel any pending deferred close scheduled during tracked assignment.
+	 * Called when the selector is closed early (e.g., before setModel settles).
+	 */
+	cancelDeferredClose(): void {
+		this.#closeAfterAssignment = false;
+	}
+
 	async __testSelectProfile(profileName: string, setDefault: boolean): Promise<void> {
 		await this.#onSelectCallback({ kind: "profile", profileName, setDefault });
 	}
