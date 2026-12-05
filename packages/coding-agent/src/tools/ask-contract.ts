@@ -63,6 +63,10 @@ const OptionItem = z.object({
 						"ask option labels must not imitate the reserved custom-input control; omit the pseudo-option and let the Ask UI add Other (type your own)",
 				});
 		}),
+	is_approval_option: z
+		.boolean()
+		.describe("marks this option as an execution approval choice (for ralplan/deep-interview handoffs)")
+		.optional(),
 });
 
 const DEEP_INTERVIEW_INTENT_ID_PATTERN = /^(artifact|surface|integration|constraint):[a-z0-9][a-z0-9._/-]{0,127}$/;
@@ -198,6 +202,19 @@ function createQuestionItemSchema(deepInterviewSchema: z.ZodType<DeepInterviewMe
 					message: `deep-interview question body must ${WORKFLOW_PLACEHOLDER_CORRECTION}`,
 					path: ["question"],
 				});
+			}
+			const approvalOptionCount = value.options.filter(option => option.is_approval_option === true).length;
+			if (approvalOptionCount > 0) {
+				const executionGate =
+					(value.workflowGate?.stage === "ralplan" && value.workflowGate.kind === "approval") ||
+					(value.workflowGate?.stage === "deep-interview" && value.workflowGate.kind === "execution");
+				if (!executionGate || approvalOptionCount > 1 || value.multi === true)
+					context.addIssue({
+						code: "custom",
+						message:
+							"is_approval_option marks exactly one option of a single-select ralplan approval or deep-interview execution gate",
+						path: ["options"],
+					});
 			}
 			const labels = new Set(value.options.map(option => option.label));
 			const contract = intentContract(value.deepInterview);

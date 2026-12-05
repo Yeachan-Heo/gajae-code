@@ -194,8 +194,13 @@ function nonEmptyCustomInput(value: string | undefined): string | undefined {
 	return value !== undefined && value.trim().length > 0 ? value : undefined;
 }
 
-function deepInterviewExecutionTarget(selectedOptions: readonly string[]): "ultragoal" | undefined {
+function deepInterviewExecutionTarget(
+	selectedOptions: readonly string[],
+	options: readonly { label: string; is_approval_option?: boolean }[],
+): "ultragoal" | undefined {
 	if (selectedOptions.length !== 1) return undefined;
+	// The structural marker identifies the approval choice regardless of label language.
+	if (options.find(option => option.label === selectedOptions[0])?.is_approval_option === true) return "ultragoal";
 	const normalized = selectedOptions[0]
 		?.trim()
 		.replace(/\s*\(Recommended\)\s*$/i, "")
@@ -930,7 +935,7 @@ export class AskTool implements AgentTool<AskParametersSchema, AskToolDetails> {
 		const deepInterviewExecution = q.workflowGate?.stage === "deep-interview" && q.workflowGate.kind === "execution";
 		const ralplanApproval = q.workflowGate?.stage === "ralplan" && q.workflowGate.kind === "approval";
 		if (!deepInterviewExecution && !ralplanApproval) return;
-		const target = deepInterviewExecutionTarget(selectedOptions);
+		const target = deepInterviewExecutionTarget(selectedOptions, q.options);
 		const sessionId = this.session.getSessionId?.();
 		if (!target || customInput !== undefined) {
 			if (sessionId) {

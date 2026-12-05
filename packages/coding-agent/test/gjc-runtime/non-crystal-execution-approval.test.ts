@@ -149,8 +149,10 @@ async function ask(
 	stage: ExecutionApprovalStage,
 	id = "approve-report",
 	consumeRalplan = true,
+	approvalOption: { label: string; is_approval_option?: boolean } = { label: "Approve execution via ultragoal" },
+	otherLabel = "Keep planning",
 ) {
-	const label = "Approve execution via ultragoal";
+	const label = approvalOption.label;
 	const toolCallId = `provider-${id}-${++askInvocationCounter}`;
 	const workflowGate =
 		stage === "deep-interview"
@@ -161,7 +163,7 @@ async function ask(
 			{
 				id,
 				question: "Approve this published artifact for execution?",
-				options: [{ label }, { label: "Keep planning" }],
+				options: [approvalOption, { label: otherLabel }],
 				workflowGate,
 			},
 		],
@@ -368,6 +370,47 @@ describe("non-Crystal user-gated execution approval", () => {
 				const result = await handoff(cwd, sessionId, stage);
 				expect(result.status, result.stderr).toBe(0);
 				expect(JSON.parse(await fs.readFile(modeStatePath(cwd, sessionId, "ultragoal"), "utf8")).active).toBe(true);
+			});
+		});
+
+		it(`${stage}: a translated approval label marked is_approval_option approves before handoff (#8145)`, async () => {
+			await withSession(async (cwd, manager, sessionId) => {
+				await publish(cwd, sessionId, stage);
+				await ask(
+					cwd,
+					manager,
+					stage,
+					"approve-report",
+					false,
+					{ label: "ultragoal로 실행 승인 (권장)", is_approval_option: true },
+					"계속 계획하기",
+				);
+				expect((await approval(cwd, sessionId, stage)).status).toBe("pending");
+				if (stage === "deep-interview") {
+					const result = await consume(cwd, sessionId);
+					expect(result.status, result.stderr).toBe(0);
+				}
+				const result = await handoff(cwd, sessionId, stage);
+				expect(result.status, result.stderr).toBe(0);
+				expect(JSON.parse(await fs.readFile(modeStatePath(cwd, sessionId, "ultragoal"), "utf8")).active).toBe(true);
+			});
+		});
+
+		it(`${stage}: a translated approval label without the marker does not approve (#8145)`, async () => {
+			await withSession(async (cwd, manager, sessionId) => {
+				await publish(cwd, sessionId, stage);
+				await ask(
+					cwd,
+					manager,
+					stage,
+					"approve-report",
+					false,
+					{ label: "ultragoal로 실행 승인 (권장)" },
+					"계속 계획하기",
+				);
+				expect(await Bun.file(nonCrystalExecutionApprovalRecordPath(cwd, sessionId, stage)).exists()).toBe(false);
+				expect((await handoff(cwd, sessionId, stage)).status).toBe(2);
+				expect(await Bun.file(modeStatePath(cwd, sessionId, "ultragoal")).exists()).toBe(false);
 			});
 		});
 
