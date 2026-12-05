@@ -81,6 +81,7 @@ import { validateAllocatedTaskId } from "./id";
 import { classifyProviderRetryFromTransport, providerNameFromModel } from "./provider-retry-status";
 import { containSubagentRoleBody } from "./role-body";
 import { subprocessToolRegistry } from "./subprocess-tool-registry";
+import type { SessionTaskPool } from "./task-pool";
 import { persistTaskTokenLog, taskTokenLogFromUsage } from "./token-log";
 import {
 	type AgentDefinition,
@@ -450,6 +451,8 @@ export interface ExecutorOptions {
 	 * always-on MCP tools without the removed process-global singleton.
 	 */
 	parentMcpManager?: import("../runtime-mcp/manager").MCPManager;
+	/** Parent session's task pool for nested sessions; shared to enforce session-tree-wide concurrency limits. */
+	parentTaskPool?: SessionTaskPool;
 }
 
 export class ManagedTaskPersistence {
@@ -2246,6 +2249,7 @@ export async function runSubprocessOnce(options: ExecutorOptions): Promise<Singl
 					telemetry: subagentTelemetry,
 					forkContextSeed,
 					agentRegistry,
+					parentTaskPool: options.parentTaskPool,
 					shouldPause: () => pauseRequested,
 				}),
 			);
