@@ -8215,12 +8215,18 @@ export class ModelRegistry {
 		this.#rebuildCanonicalIndex();
 	}
 
-	/** Whether a provider has catalog models outside runtime registrations (bundled, models.yml, or discovery). */
+	/**
+	 * Whether a provider (or the storage provider its credentials alias to) has catalog
+	 * models or config outside runtime registrations: bundled, models.yml, or discovery.
+	 */
 	#hasStaticProviderSource(provider: string): boolean {
-		return (
-			isKnownProvider(provider) ||
-			this.#configuredProviderIds.has(provider) ||
-			this.#discoveryManager.providerIds().has(provider)
+		const bundledProviders = new Set<string>(getBundledProviders());
+		return [provider, resolveOAuthStorageProvider(provider)].some(
+			candidate =>
+				isKnownProvider(candidate) ||
+				bundledProviders.has(candidate) ||
+				this.#configuredProviderIds.has(candidate) ||
+				this.#discoveryManager.providerIds().has(candidate),
 		);
 	}
 
