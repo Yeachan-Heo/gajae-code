@@ -1,6 +1,8 @@
 import { describe, expect, it } from "bun:test";
 import type { AgentMessage } from "@gajae-code/agent-core";
-import { buildConversationTitleInput } from "../src/utils/title-generator";
+import { SessionManager } from "../src/session/session-manager";
+import { MemorySessionStorage } from "../src/session/session-storage";
+import { buildConversationTitleInput, buildConversationTitleInputWithFallback } from "../src/utils/title-generator";
 
 function user(content: unknown): AgentMessage {
 	return { role: "user", content, timestamp: 0 } as AgentMessage;
@@ -54,5 +56,68 @@ describe("buildConversationTitleInput", () => {
 		expect(
 			buildConversationTitleInput([user("first"), assistant(), user("second"), assistant(), user("third")]),
 		).toBe("first\nsecond\nthird");
+	});
+});
+
+describe("buildConversationTitleInputWithFallback", () => {
+	const summary = (text: string, role = "compactionSummary"): AgentMessage =>
+		({ role, summary: text, tokensBefore: 0, timestamp: 0 }) as unknown as AgentMessage;
+
+	function persisted(...texts: string[]): SessionManager {
+		const session = SessionManager.inMemory("/cwd", new MemorySessionStorage());
+		for (const text of texts) session.appendMessage({ role: "user", content: text, timestamp: Date.now() });
+		return session;
+	}
+
+	it("returns undefined for a truly empty session", () => {
+		expect(buildConversationTitleInputWithFallback([], persisted())).toBeUndefined();
+		expect(buildConversationTitleInputWithFallback([], undefined)).toBeUndefined();
+	});
+
+	it("prefers live user messages, then persisted user text, then the summary", () => {
+		const session = persisted("persisted message");
+		expect(buildConversationTitleInputWithFallback([user("live message")], session)).toBe("live message");
+		expect(buildConversationTitleInputWithFallback([summary("Earlier work")], session)).toBe("persisted message");
+		expect(buildConversationTitleInputWithFallback([summary("Earlier work")], persisted())).toBe("Earlier work");
+	});
+
+	it("uses the newest eligible summary", () => {
+		const messages = [summary("Old context"), summary("Branch context", "branchSummary"), summary("Newest context")];
+		expect(buildConversationTitleInputWithFallback(messages, persisted())).toBe("Newest context");
+		expect(buildConversationTitleInputWithFallback([summary("Older"), summary("  ")], persisted())).toBe("Older");
+	});
+
+	it("skips cold-spilled user entries without resolving branch payloads", () => {
+		const session = SessionManager.inMemory("/cwd", new MemorySessionStorage());
+		session.appendMessage({
+			role: "user",
+			content: [
+				{ type: "text", text: `spilled-${"u".repeat(520_000)}` },
+				{ type: "image", data: "aW1hZ2U=", mimeType: "image/png" },
+			],
+			timestamp: Date.now(),
+		});
+		const firstKeptEntryId = session.appendMessage({ role: "user", content: "kept prompt", timestamp: Date.now() });
+		const compactionEntryId = session.appendCompaction("summary", "short", firstKeptEntryId, 123);
+		session.evictCompactedContent(firstKeptEntryId, compactionEntryId);
+		const before = session.getObservabilityStatsForTests();
+
+		expect(buildConversationTitleInputWithFallback([summary("Refactor auth")], session)).toBe("kept prompt");
+
+		const after = session.getObservabilityStatsForTests();
+		expect(after.getBranchMaterializerCallCount).toBe(before.getBranchMaterializerCallCount);
+		expect(after.publicMaterializerCallCount).toBe(before.publicMaterializerCallCount);
+		expect(after.coldSpillReadCount).toBe(before.coldSpillReadCount);
+	});
+
+	it("obfuscates only the messages kept in the digest", () => {
+		const session = persisted(...Array.from({ length: 20 }, (_, index) => `message ${index + 1}`));
+		const seen: string[] = [];
+		const input = buildConversationTitleInputWithFallback([summary("ignored")], session, text => {
+			seen.push(text);
+			return text;
+		});
+		expect(seen).toEqual(["message 1", "message 16", "message 17", "message 18", "message 19", "message 20"]);
+		expect(input).toBe(seen.join("\n"));
 	});
 });

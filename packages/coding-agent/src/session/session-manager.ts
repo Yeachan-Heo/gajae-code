@@ -21954,6 +21954,34 @@ export class SessionManager {
 	}
 
 	/**
+	 * Non-blank text of the user messages on the active branch, oldest first and untrimmed.
+	 * Unlike {@link getBranch}, this resolves no resident payload: cold-spilled entries (whose
+	 * resident text is a storage notice) are skipped, and only string text blocks are read.
+	 */
+	getActiveBranchUserTexts(): string[] {
+		const texts: string[] = [];
+		const visited = new Set<string>();
+		let current = this.#leafId ? this.#resolveEntry(this.#leafId) : undefined;
+		while (current) {
+			if (visited.has(current.id)) break;
+			visited.add(current.id);
+			if (current.type === "message" && !current.evictedContent && current.message.role === "user") {
+				const content = current.message.content;
+				const text =
+					typeof content === "string"
+						? content
+						: content
+								.filter(block => block.type === "text" && typeof block.text === "string")
+								.map(block => (block as { text: string }).text)
+								.join("\n");
+				if (text.trim()) texts.push(text);
+			}
+			current = current.parentId ? this.#resolveEntry(current.parentId) : undefined;
+		}
+		return texts.reverse();
+	}
+
+	/**
 	 * Build the session context (what gets sent to the LLM).
 	 * Uses tree traversal from current leaf.
 	 */
