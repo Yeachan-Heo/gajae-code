@@ -9,6 +9,7 @@ import * as readline from "node:readline";
 import type { Process as NativeProcess } from "@gajae-code/natives";
 import { isCompiledBinary } from "@gajae-code/utils/env";
 import { projectSafeSpawnEnv } from "@gajae-code/utils/shell-config";
+import { resolveSdkInternalSpawnCommand } from "../sdk/broker/runtime";
 import {
 	openSessionIdReader,
 	type ReleasedProcess,
@@ -413,9 +414,116 @@ export function sdkBrokerAgentDirFromArgs(args: readonly string[]): string | und
 	return args[index + 2] || undefined;
 }
 
+// DYLD variables that can inject code at startup. These are distinct from DYLD_PRINT_LIBRARIES
+// and similar diagnostics, which cannot load code but only control logging/tracing behavior.
+const DYLD_INJECTION_VARIABLES = [
+	"DYLD_INSERT_LIBRARIES",
+	"DYLD_LIBRARY_PATH",
+	"DYLD_FRAMEWORK_PATH",
+	"DYLD_FALLBACK_LIBRARY_PATH",
+	"DYLD_FALLBACK_FRAMEWORK_PATH",
+	"DYLD_VERSIONED_LIBRARY_PATH",
+	"DYLD_VERSIONED_FRAMEWORK_PATH",
+	"DYLD_ROOT_PATH",
+	"DYLD_IMAGE_SUFFIX",
+	"DYLD_SHARED_CACHE_DIR",
+	"DYLD_SHARED_REGION",
+] as const;
+
+// Variables that run attacker-chosen code at broker startup. A genuine broker launch scrubs
+// `BUN_OPTIONS` (see sdk/broker/runtime.ts), so any of these marks a launch gjc did not make.
+const DYLD_INJECTION_PATTERN = DYLD_INJECTION_VARIABLES.join("|");
+const BROKER_STARTUP_INJECTION = new RegExp(
+	`(?:^|[\\s\\0])(?:${DYLD_INJECTION_PATTERN}|LD_PRELOAD|LD_AUDIT|BUN_OPTIONS|NODE_OPTIONS)=`,
+);
+
+/**
+ * Whether a process environment dump carries a startup-code injection variable. Accepts
+ * both `/proc/<pid>/environ` (NUL-separated) and Darwin `ps -E` output (space-separated).
+ * Values cannot be split reliably in `ps -E` output, so any assignment of these names
+ * counts, whatever its value.
+ */
+export function hasBrokerStartupInjection(environment: string): boolean {
+	return BROKER_STARTUP_INJECTION.test(environment);
+}
+
+/**
+ * The environment part of a `ps -E -o command=` line, given the same process's
+ * `ps -o command=` line. Undefined when either is empty or the environment line does
+ * not extend the argv line (the process changed between probes): callers fail closed.
+ */
+export function darwinEnvironmentSuffix(command: string, withEnvironment: string): string | undefined {
+	const argv = command.replace(/\n$/, "");
+	const full = withEnvironment.replace(/\n$/, "");
+	if (!argv.trim() || !full.startsWith(argv)) return undefined;
+	return full.slice(argv.length);
+}
+
+/**
+ * Whether the broker at `pid` started without startup-code injection. Fails closed:
+ * an unreadable environment is treated as injected.
+ */
+export async function brokerEnvironmentMatches(
+	pid: number,
+	deadlineMs = SPARED_SDK_BROKER_LOOKUP_TIMEOUT_MS,
+): Promise<boolean> {
+	let environment: string;
+	try {
+		if (process.platform === "linux") {
+			environment = await fs.readFile(`/proc/${pid}/environ`, "utf8");
+		} else if (process.platform === "darwin") {
+			// `ps -E -o command=` prints argv followed by the environment, so an argv token shaped
+			// like an assignment would read as one. Probe argv alone too and scan only the suffix.
+			const probe = (args: string[]) =>
+				Bun.spawn(["/bin/ps", ...args, "-ww", "-o", "command=", "-p", String(pid)], {
+					stdout: "pipe",
+					stderr: "ignore",
+				});
+			const commandProbe = probe([]);
+			const environmentProbe = probe(["-E"]);
+			let timedOut = false;
+			const timer = setTimeout(
+				() => {
+					timedOut = true;
+					commandProbe.kill("SIGKILL");
+					environmentProbe.kill("SIGKILL");
+				},
+				Math.max(1, deadlineMs),
+			);
+			try {
+				// Drain stdout while waiting: a large environment would otherwise fill the pipe
+				// and stall ps until the deadline.
+				const [command, withEnvironment] = await Promise.all([
+					commandProbe.stdout.text(),
+					environmentProbe.stdout.text(),
+					commandProbe.exited,
+					environmentProbe.exited,
+				]);
+				if (timedOut || commandProbe.exitCode !== 0 || environmentProbe.exitCode !== 0) return false;
+				const suffix = darwinEnvironmentSuffix(command, withEnvironment);
+				if (suffix === undefined) return false;
+				environment = suffix;
+			} finally {
+				clearTimeout(timer);
+			}
+		} else {
+			return false;
+		}
+	} catch {
+		return false;
+	}
+	return !hasBrokerStartupInjection(environment);
+}
+
 export type SparedSdkBrokerDeps = {
 	/** Published broker identity for an agent dir, read fresh; null when none is published. */
 	readDiscovery: (agentDir: string) => Promise<{ pid: number; incarnation: string } | null>;
+	/** Exact executable and arguments that this runtime uses to launch the broker. */
+	expectedBrokerArgv: (agentDir: string) => readonly string[] | undefined;
+	/** Whether the kernel reports this pid and incarnation executing the expected command. */
+	executableMatches: (pid: number, incarnation: string, command: string) => boolean;
+	/** Verify that the broker's environment is safe from startup-code injection. */
+	environMatches: (pid: number) => Promise<boolean>;
 	/** Pids descended from a pid by unique-id ancestry, including the pid itself. */
 	lineage: (pid: number) => Set<number> | undefined;
 	/** Current kernel incarnation of a pid, or undefined when it is gone or unreadable. */
@@ -423,11 +531,11 @@ export type SparedSdkBrokerDeps = {
 };
 
 /**
- * Pids cleanup must not kill: every owned process that is the published shared SDK
- * broker for its agent dir (same pid and incarnation as the discovery record), plus
- * the broker's descendants (its session hosts). The broker is a machine-wide daemon
- * that a guarded command may only have happened to start. A reused pid has a
- * different incarnation, so it does not match and is still killed.
+ * Spare an owned broker and its descendants only when its full launch argv matches this
+ * runtime's broker spawn command, the kernel identifies the expected executable at
+ * that pid and incarnation, discovery publishes the same pid and incarnation, and the
+ * broker's environment is safe from startup-code injection (no preload, no DYLD_INSERT_LIBRARIES).
+ * Discovery and argv alone are writable/spoofable and are not executable authority.
  */
 export async function findSparedSdkBrokerPids(
 	owned: Iterable<Pick<NativeProcess, "pid" | "incarnation" | "args">>,
@@ -443,6 +551,11 @@ export async function findSparedSdkBrokerPids(
 		}
 		const agentDir = sdkBrokerAgentDirFromArgs(args);
 		if (!agentDir) continue;
+		const expected = deps.expectedBrokerArgv(agentDir);
+		if (!expected?.length || args.length !== expected.length || args.some((arg, index) => arg !== expected[index]))
+			continue;
+		if (!deps.executableMatches(processRef.pid, processRef.incarnation, expected[0]!)) continue;
+		if (!(await deps.environMatches(processRef.pid))) continue;
 		const discovery = await Promise.resolve()
 			.then(() => deps.readDiscovery(agentDir))
 			.catch(() => null);
@@ -733,6 +846,15 @@ export async function runBashShellGuardian(): Promise<void> {
 				if (darwinTracker) {
 					const brokers = await findSparedSdkBrokerPidsBounded(ownedProcesses.values(), {
 						readDiscovery: readPublishedSdkBroker,
+						expectedBrokerArgv: agentDir => {
+							const command = resolveSdkInternalSpawnCommand("broker-internal");
+							return [command.file, ...command.args, "--agent-dir", agentDir];
+						},
+						executableMatches: (pid, incarnation, command) =>
+							Process.fromPath(command).some(
+								candidate => candidate.pid === pid && candidate.incarnation === incarnation,
+							),
+						environMatches: brokerEnvironmentMatches,
 						lineage: pid => darwinTracker.lineage(pid),
 						incarnationOf: pid => Process.fromPid(pid)?.incarnation,
 					});
