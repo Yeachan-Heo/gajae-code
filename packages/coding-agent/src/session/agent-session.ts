@@ -16652,12 +16652,22 @@ export class AgentSession {
 		if (!canContinuePersistedHistory(this.agent.state.messages)) {
 			throw new Error("Cannot continue from persisted message history");
 		}
-		await this.#awaitStartupTurnBarrier();
+		// Agent.continue creates its controller synchronously at loop entry. Until
+		// then, abort() must cancel this preparation through the session's existing
+		// preflight signal rather than being lost against an idle agent.
+		const generation = this.#promptGeneration;
+		const preflightSignal = this.#promptPreflightAbortController.signal;
+		await this.#awaitPromptPreflight(generation, preflightSignal, this.#awaitStartupTurnBarrier(preflightSignal));
 		if (this.#sessionAdmissionClosed || this.#isDisposed) throw this.#sessionAdmissionBusyError();
-		await this.#withSessionAdmission("prompt", async () => {
-			const ownershipGate = this.#sessionOwnershipTurnGate();
-			if (ownershipGate) await ownershipGate;
-		});
+		await this.#withSessionAdmission(
+			"prompt",
+			async () => {
+				const ownershipGate = this.#sessionOwnershipTurnGate();
+				if (ownershipGate) await ownershipGate;
+			},
+			preflightSignal,
+		);
+		this.#throwIfPromptPreflightCancelled(generation, preflightSignal);
 		const inFlightPrompt = this.#beginInFlight();
 		let hindsightRecall: string | undefined;
 		let continuationSdkRunToken: string | undefined;
@@ -16716,6 +16726,12 @@ export class AgentSession {
 				},
 			});
 			if (continuationSdkRunToken === undefined) await this.#waitForPostPromptRecovery();
+		} catch (error) {
+			if (isPromptPreflightCancelledError(error)) {
+				const hindsightState = this.getHindsightSessionState();
+				hindsightState?.invalidateOutstandingRecall();
+			}
+			throw error;
 		} finally {
 			await this.#settleEndedInFlight(
 				inFlightPrompt,

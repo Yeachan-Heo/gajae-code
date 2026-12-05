@@ -309,4 +309,32 @@ describe("AgentSession startup continuation lifecycle", () => {
 			),
 		).toHaveLength(1);
 	});
+
+	it("rejects without agent_end when startup continuation is aborted during preflight", async () => {
+		let streamCalls = 0;
+		await createManagedSession(() => {
+			streamCalls++;
+			return new AssistantMessageEventStream();
+		});
+		const events: AgentSessionEvent[] = [];
+		session!.subscribe(event => events.push(event));
+		// Hold preflight on the startup turn barrier so the abort provably lands
+		// before the run is accepted; the barrier is never released.
+		const barrier = Promise.withResolvers<void>();
+		session!.extendStartupTurnBarrier(barrier.promise);
+
+		const continuation = session!.continuePersistedHistory();
+		const outcome = continuation.then(
+			() => undefined,
+			(error: unknown) => error,
+		);
+		await scheduler.yield();
+		await session!.abort();
+
+		expect(await outcome).toMatchObject({ name: "PromptPreflightCancelledError" });
+		await session!.waitForIdle();
+		expect(events.filter(event => event.type === "agent_end")).toHaveLength(0);
+		expect(streamCalls).toBe(0);
+		expect(Boolean(session!.isStreaming)).toBe(false);
+	});
 });
