@@ -601,6 +601,45 @@ test("bounds persistent access-denied retries independently of the session-index
 	expect(await fs.readdir(root)).toEqual([]);
 });
 
+for (const viaSymlink of [false, true]) {
+	test(`grants cloud-synced locks the extra access-denied attempts${viaSymlink ? " through a symlinked path" : ""}`, async () => {
+		const { root } = await makeFixture();
+		const synced = path.join(root, "synced");
+		await fs.mkdir(synced);
+		let lockDir = synced;
+		if (viaSymlink) {
+			// The lexical path is outside the synced root; only its canonical destination is inside.
+			lockDir = path.join(root, "link");
+			await fs.symlink(synced, lockDir, "dir");
+		}
+		const previousOneDrive = process.env.OneDrive;
+		process.env.OneDrive = synced;
+		let attempts = 0;
+		FileLockTestHooks.nativePublicationBindings = () => ({
+			renameNoReplacePathAsync: async () => {
+				attempts++;
+				return accessDeniedPublication();
+			},
+			renameDirectoryNoReplacePathAsync,
+		});
+		try {
+			const failure = await acquireFileLock(path.join(lockDir, "state.json"), { retries: 2, retryDelayMs: 1 }).then(
+				() => undefined,
+				(error: unknown) => error,
+			);
+			expect(failure).toBeInstanceOf(FileLockAcquireError);
+			if (!(failure instanceof FileLockAcquireError)) throw new Error("expected file lock acquisition failure");
+			expect(failure.publicationFailureCode).toBe("access_denied");
+			// Default budget (2) plus the cloud-sync extension (3).
+			expect(failure.attempts).toBe(5);
+			expect(attempts).toBe(expectedBoundedPublicationCalls * 5);
+		} finally {
+			if (previousOneDrive === undefined) delete process.env.OneDrive;
+			else process.env.OneDrive = previousOneDrive;
+		}
+	});
+}
+
 test("recovers when access-denied publication clears within the outer acquisition budget", async () => {
 	const { root, file, lock } = await makeFixture();
 	let attempts = 0;
