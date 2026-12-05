@@ -1307,8 +1307,18 @@ export class UiHelpers {
 		this.ctx.compactionQueuedMessages = [] as CompactionQueuedMessage[];
 		this.ctx.updatePendingMessagesDisplay();
 
+		// Exactly the session queue entries this flush delivers (including a steer the fire-and-forget
+		// first prompt admits before rejecting); input queued by anything else is never taken back.
+		const ownedByFlush = new Set<AgentMessage>();
+		const deliver = (message: CompactionQueuedMessage): Promise<void> =>
+			this.ctx.session.collectQueuedMessages(ownedByFlush, () => this.#deliverQueuedMessage(message));
+		let restored = false;
+
 		const restoreQueue = (error: unknown) => {
-			this.ctx.session.clearQueue();
+			// A `rest` delivery and the fire-and-forget first prompt can both fail; restore once.
+			if (restored) return;
+			restored = true;
+			this.ctx.session.dropQueuedUserInput(ownedByFlush);
 			this.ctx.compactionQueuedMessages = queuedMessages;
 			this.ctx.updatePendingMessagesDisplay();
 			this.ctx.showError(
@@ -1322,7 +1332,7 @@ export class UiHelpers {
 		try {
 			if (options?.willRetry) {
 				for (const message of queuedMessages) {
-					await this.#deliverQueuedMessage(message);
+					await deliver(message);
 				}
 				this.ctx.updatePendingMessagesDisplay();
 				return;
@@ -1337,7 +1347,7 @@ export class UiHelpers {
 			}
 			if (firstPromptIndex === -1) {
 				for (const message of queuedMessages) {
-					await this.#deliverQueuedMessage(message);
+					await deliver(message);
 				}
 				return;
 			}
@@ -1350,7 +1360,7 @@ export class UiHelpers {
 				// preCommands are all slash commands; #deliverQueuedMessage handles
 				// that branch (no local-submission marking needed since slash
 				// commands don't generate a matching user message_start).
-				await this.#deliverQueuedMessage(message);
+				await deliver(message);
 			}
 
 			// Pass streamingBehavior so that if the session is still streaming when
@@ -1377,13 +1387,21 @@ export class UiHelpers {
 							streamingBehavior: "steer" as const,
 							steerQueuePolicy: this.#compactionSteerQueuePolicy(firstPrompt),
 						};
-			const promptPromise = this.ctx.session.prompt(firstPrompt.text, firstPromptOptions).catch((error: unknown) => {
-				disposeFirstPrompt();
-				restoreQueue(error);
-			});
+			const promptPromise = this.ctx.session
+				.collectQueuedMessages(ownedByFlush, () => this.ctx.session.prompt(firstPrompt.text, firstPromptOptions))
+				.catch((error: unknown) => {
+					disposeFirstPrompt();
+					restoreQueue(error);
+				});
 
 			for (const message of rest) {
-				await this.#deliverQueuedMessage(message);
+				await deliver(message);
+				// The first prompt failed while the rest was still being delivered: the whole batch is
+				// back in the compaction queue, so take back what was delivered since and stop.
+				if (restored) {
+					this.ctx.session.dropQueuedUserInput(ownedByFlush);
+					return;
+				}
 			}
 			this.ctx.updatePendingMessagesDisplay();
 			void promptPromise;
