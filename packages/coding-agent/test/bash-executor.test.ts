@@ -1357,67 +1357,39 @@ describe("executeBash", () => {
 		const controller = new AbortController();
 		let impostorPid: number | undefined;
 		try {
-			const runPromise = shell.run({
+			const run = shell.run({
 				command: `python3 -c ${$.escape(code)} sdk broker-internal --agent-dir ${$.escape(agentDir)} </dev/null >/dev/null 2>&1 &\nwhile [ ! -s ${$.escape(brokerFile)} ]; do sleep 0.01; done\nsleep 30`,
 				cwd: tempDir,
 				timeoutMs: 10_000,
 				signal: controller.signal,
 			});
-			// Bound the PID-file wait to a deadline; if the shell.run fails before writing the file,
-			// the test should detect it and fail promptly rather than hang indefinitely.
+			// Bounded: a shell that settles first (the child failed before publishing) fails
+			// the test now instead of leaving it pending.
+			let settled = false;
+			void run.finally(() => {
+				settled = true;
+			});
 			const deadline = Date.now() + 5_000;
-			let shellSettled = false;
-			const pollUntilDeadline = async (): Promise<void> => {
-				while (Date.now() < deadline) {
-					if (fs.existsSync(brokerFile) && fs.statSync(brokerFile).size > 0) return;
-					if (shellSettled) {
-						// Shell has settled but PID file not written; fail promptly.
-						throw new Error("PID file was not written before shell settled");
-					}
-					await Bun.sleep(10);
-				}
-				throw new Error("PID file was not written before deadline");
-			};
-			// Start polling and shell run concurrently; if either deadline is reached, stop waiting.
-			try {
-				await Promise.race([
-					pollUntilDeadline(),
-					runPromise.then(() => {
-						shellSettled = true;
-					}),
-				]);
-			} catch (e) {
-				// If the error is about PID file not being written, that's expected behavior.
-				// Otherwise, re-throw.
-				if (typeof e === "object" && e !== null && "message" in e) {
-					const msg = String(e.message);
-					if (msg.includes("PID file")) {
-						// Expected; fall through to cleanup.
-					} else {
-						throw e;
-					}
-				} else {
-					throw e;
-				}
+			while (!fs.existsSync(brokerFile) || fs.statSync(brokerFile).size === 0) {
+				if (settled)
+					throw new Error(`shell settled before the impostor published its pid: ${JSON.stringify(await run)}`);
+				if (Date.now() > deadline) throw new Error("impostor did not publish its pid within 5s");
+				await Bun.sleep(10);
 			}
 			controller.abort();
-			expect(await runPromise).toMatchObject({ cancelled: true });
-			if (fs.existsSync(brokerFile) && fs.statSync(brokerFile).size > 0) {
-				impostorPid = Number.parseInt(fs.readFileSync(brokerFile, "utf8"), 10);
-			}
+			expect(await run).toMatchObject({ cancelled: true });
+			impostorPid = Number.parseInt(fs.readFileSync(brokerFile, "utf8"), 10);
 			await shell.close();
-			if (impostorPid) {
-				let alive = true;
-				for (let attempt = 0; attempt < 100 && alive; attempt++) {
-					try {
-						process.kill(impostorPid, 0);
-						await Bun.sleep(20);
-					} catch {
-						alive = false;
-					}
+			let alive = true;
+			for (let attempt = 0; attempt < 100 && alive; attempt++) {
+				try {
+					process.kill(impostorPid, 0);
+					await Bun.sleep(20);
+				} catch {
+					alive = false;
 				}
-				expect(alive).toBe(false);
 			}
+			expect(alive).toBe(false);
 		} finally {
 			await shell.close();
 			if (impostorPid) {

@@ -448,6 +448,18 @@ export function hasBrokerStartupInjection(environment: string): boolean {
 }
 
 /**
+ * The environment part of a `ps -E -o command=` line, given the same process's
+ * `ps -o command=` line. Undefined when either is empty or the environment line does
+ * not extend the argv line (the process changed between probes): callers fail closed.
+ */
+export function darwinEnvironmentSuffix(command: string, withEnvironment: string): string | undefined {
+	const argv = command.replace(/\n$/, "");
+	const full = withEnvironment.replace(/\n$/, "");
+	if (!argv.trim() || !full.startsWith(argv)) return undefined;
+	return full.slice(argv.length);
+}
+
+/**
  * Whether the broker at `pid` started without startup-code injection. Fails closed:
  * an unreadable environment is treated as injected.
  */
@@ -460,55 +472,37 @@ export async function brokerEnvironmentMatches(
 		if (process.platform === "linux") {
 			environment = await fs.readFile(`/proc/${pid}/environ`, "utf8");
 		} else if (process.platform === "darwin") {
+			// `ps -E -o command=` prints argv followed by the environment, so an argv token shaped
+			// like an assignment would read as one. Probe argv alone too and scan only the suffix.
+			const probe = (args: string[]) =>
+				Bun.spawn(["/bin/ps", ...args, "-ww", "-o", "command=", "-p", String(pid)], {
+					stdout: "pipe",
+					stderr: "ignore",
+				});
+			const commandProbe = probe([]);
+			const environmentProbe = probe(["-E"]);
 			let timedOut = false;
 			const timer = setTimeout(
 				() => {
 					timedOut = true;
+					commandProbe.kill("SIGKILL");
+					environmentProbe.kill("SIGKILL");
 				},
 				Math.max(1, deadlineMs),
 			);
 			try {
-				// Probe both command and command+environment concurrently to separate them.
-				// The -E ps probe includes both, so we need the bare command to identify where
-				// the environment starts, then scan only that part for injection variables.
-				const procCommand = Bun.spawn(["/bin/ps", "-ww", "-o", "command=", "-p", String(pid)], {
-					stdout: "pipe",
-					stderr: "ignore",
-				});
-				const procEnv = Bun.spawn(["/bin/ps", "-E", "-ww", "-o", "command=", "-p", String(pid)], {
-					stdout: "pipe",
-					stderr: "ignore",
-				});
-				try {
-					// Drain both concurrently: a large environment would otherwise fill the pipe and stall ps.
-					const [commandOutput, envOutput] = await Promise.all([
-						Promise.all([procCommand.stdout.text(), procCommand.exited]).then(([out]) => out),
-						Promise.all([procEnv.stdout.text(), procEnv.exited]).then(([out]) => out),
-					]);
-					if (
-						timedOut ||
-						procCommand.exitCode !== 0 ||
-						procEnv.exitCode !== 0 ||
-						!commandOutput.trim() ||
-						!envOutput.trim()
-					)
-						return false;
-					// Extract environment part: the -E output starts with the command and continues with environment.
-					// Search for where the environment begins by finding the first assignment after the command.
-					const commandTrimmed = commandOutput.trim();
-					const envTrimmed = envOutput.trim();
-					if (!envTrimmed.startsWith(commandTrimmed)) {
-						// Environment doesn't start with the command; treat as injected/suspicious.
-						return false;
-					}
-					// Scan only the environment part (after the command and any space separator)
-					environment = envTrimmed.slice(commandTrimmed.length);
-				} finally {
-					try {
-						procCommand.kill("SIGKILL");
-						procEnv.kill("SIGKILL");
-					} catch {}
-				}
+				// Drain stdout while waiting: a large environment would otherwise fill the pipe
+				// and stall ps until the deadline.
+				const [command, withEnvironment] = await Promise.all([
+					commandProbe.stdout.text(),
+					environmentProbe.stdout.text(),
+					commandProbe.exited,
+					environmentProbe.exited,
+				]);
+				if (timedOut || commandProbe.exitCode !== 0 || environmentProbe.exitCode !== 0) return false;
+				const suffix = darwinEnvironmentSuffix(command, withEnvironment);
+				if (suffix === undefined) return false;
+				environment = suffix;
 			} finally {
 				clearTimeout(timer);
 			}
@@ -522,10 +516,10 @@ export async function brokerEnvironmentMatches(
 }
 
 export type SparedSdkBrokerDeps = {
-	/** Published broker identity and runtime for an agent dir, read fresh; null when none is published. */
-	readDiscovery: (agentDir: string) => Promise<{ pid: number; incarnation: string; runtime?: string } | null>;
-	/** Exact executable and arguments for launching the broker from a given runtime. */
-	expectedBrokerArgv: (agentDir: string, runtime?: string) => readonly string[] | undefined;
+	/** Published broker identity for an agent dir, read fresh; null when none is published. */
+	readDiscovery: (agentDir: string) => Promise<{ pid: number; incarnation: string } | null>;
+	/** Exact executable and arguments that this runtime uses to launch the broker. */
+	expectedBrokerArgv: (agentDir: string) => readonly string[] | undefined;
 	/** Whether the kernel reports this pid and incarnation executing the expected command. */
 	executableMatches: (pid: number, incarnation: string, command: string) => boolean;
 	/** Verify that the broker's environment is safe from startup-code injection. */
@@ -537,11 +531,10 @@ export type SparedSdkBrokerDeps = {
 };
 
 /**
- * Spare an owned broker and its descendants only when its full launch argv matches the
- * expected broker spawn command (using the discovery record's runtime if available),
- * the kernel identifies the expected executable at that pid and incarnation,
- * discovery publishes the same pid and incarnation, and the broker's environment is
- * safe from startup-code injection (no preload, no DYLD_INSERT_LIBRARIES).
+ * Spare an owned broker and its descendants only when its full launch argv matches this
+ * runtime's broker spawn command, the kernel identifies the expected executable at
+ * that pid and incarnation, discovery publishes the same pid and incarnation, and the
+ * broker's environment is safe from startup-code injection (no preload, no DYLD_INSERT_LIBRARIES).
  * Discovery and argv alone are writable/spoofable and are not executable authority.
  */
 export async function findSparedSdkBrokerPids(
@@ -558,31 +551,15 @@ export async function findSparedSdkBrokerPids(
 		}
 		const agentDir = sdkBrokerAgentDirFromArgs(args);
 		if (!agentDir) continue;
-		// Read discovery first to get the runtime the broker was started with.
+		const expected = deps.expectedBrokerArgv(agentDir);
+		if (!expected?.length || args.length !== expected.length || args.some((arg, index) => arg !== expected[index]))
+			continue;
+		if (!deps.executableMatches(processRef.pid, processRef.incarnation, expected[0]!)) continue;
+		if (!(await deps.environMatches(processRef.pid))) continue;
 		const discovery = await Promise.resolve()
 			.then(() => deps.readDiscovery(agentDir))
 			.catch(() => null);
 		if (discovery?.pid !== processRef.pid || discovery.incarnation !== processRef.incarnation) continue;
-		// Use the runtime from discovery if available, to support cross-install broker reuse.
-		const expected = deps.expectedBrokerArgv(agentDir, discovery.runtime);
-		if (!expected?.length) continue;
-		// For same-runtime case, verify exact argv match.
-		// For cross-install case with different runtime, verify at least: [runtime, "sdk", "broker-internal", "--agent-dir", agentDir]
-		const isCrossInstall = discovery.runtime && discovery.runtime !== expected[0];
-		if (!isCrossInstall) {
-			// Same-install case: verify exact argv match.
-			if (args.length !== expected.length || args.some((arg, index) => arg !== expected[index])) continue;
-		} else {
-			// Cross-install: argv structure differs, but should contain the key markers.
-			// Verify: first element matches the discovered runtime, and args contains ["sdk", "broker-internal", "--agent-dir", agentDir] in order.
-			if (args[0] !== discovery.runtime) continue;
-			const brokerMarkerIndex = args.indexOf("broker-internal");
-			if (brokerMarkerIndex < 1 || args[brokerMarkerIndex - 1] !== "sdk") continue;
-			const agentDirIndex = args.lastIndexOf("--agent-dir");
-			if (agentDirIndex < 0 || args[agentDirIndex + 1] !== agentDir) continue;
-		}
-		if (!deps.executableMatches(processRef.pid, processRef.incarnation, expected[0]!)) continue;
-		if (!(await deps.environMatches(processRef.pid))) continue;
 		// The lineage walk reads the root by bare pid, so only trust it if the broker
 		// still holds the same incarnation afterwards.
 		const lineage = deps.lineage(processRef.pid) ?? new Set([processRef.pid]);
@@ -620,17 +597,13 @@ export async function findSparedSdkBrokerPidsBounded(
 	}
 }
 
-async function readPublishedSdkBroker(
-	agentDir: string,
-): Promise<{ pid: number; incarnation: string; runtime?: string } | null> {
+async function readPublishedSdkBroker(agentDir: string): Promise<{ pid: number; incarnation: string } | null> {
 	// Loaded lazily so guardian startup does not pull in the SDK discovery modules; it
 	// only runs at cleanup when an owned process has the broker launch argv.
 	const { readBrokerDiscovery } = await import("../sdk/broker/discovery");
 	// A stale heartbeat does not make the published broker any less shared; liveness
 	// and incarnation are still checked against the kernel.
-	const discovery = await readBrokerDiscovery(agentDir, Number.POSITIVE_INFINITY);
-	if (!discovery) return null;
-	return { pid: discovery.pid, incarnation: discovery.incarnation, runtime: discovery.runtime };
+	return readBrokerDiscovery(agentDir, Number.POSITIVE_INFINITY);
 }
 
 export async function runBashShellGuardian(): Promise<void> {
@@ -871,22 +844,11 @@ export async function runBashShellGuardian(): Promise<void> {
 				trackingOk = (await scanOwnership()) && trackingOk;
 				const spared = releasedPids();
 				if (darwinTracker) {
-					const currentRuntimeCommand = resolveSdkInternalSpawnCommand("broker-internal");
-					const currentRuntime = currentRuntimeCommand.file;
 					const brokers = await findSparedSdkBrokerPidsBounded(ownedProcesses.values(), {
 						readDiscovery: readPublishedSdkBroker,
-						expectedBrokerArgv: (agentDir, discoveredRuntime) => {
-							// If the discovered broker used a different runtime, construct argv from that runtime.
-							// Otherwise use the current installation's spawn command.
-							if (discoveredRuntime && discoveredRuntime !== currentRuntime) {
-								// Cross-install case: broker was started with a different runtime.
-								// We cannot know the exact args (config paths differ), so return a pattern
-								// that matches the basic structure: [runtime, ..., "sdk", "broker-internal", "--agent-dir", agentDir]
-								// The actual argv check in findSparedSdkBrokerPids will verify the structure.
-								return [discoveredRuntime, "sdk", "broker-internal", "--agent-dir", agentDir];
-							}
-							// Same-install or unknown-runtime case: use current installation's spawn command.
-							return [currentRuntime, ...currentRuntimeCommand.args, "--agent-dir", agentDir];
+						expectedBrokerArgv: agentDir => {
+							const command = resolveSdkInternalSpawnCommand("broker-internal");
+							return [command.file, ...command.args, "--agent-dir", agentDir];
 						},
 						executableMatches: (pid, incarnation, command) =>
 							Process.fromPath(command).some(

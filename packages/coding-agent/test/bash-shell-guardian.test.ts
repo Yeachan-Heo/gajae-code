@@ -5,6 +5,7 @@ import {
 	authenticateOwnershipRecord,
 	brokerEnvironmentMatches,
 	createDarwinAncestryTracker,
+	darwinEnvironmentSuffix,
 	extendOwnedDarwinAncestry,
 	findSparedSdkBrokerPids,
 	findSparedSdkBrokerPidsBounded,
@@ -56,6 +57,8 @@ describe("bash-shell-guardian", () => {
 			"DYLD_INSERT_LIBRARIES=/tmp/hook.dylib",
 			"DYLD_LIBRARY_PATH=/tmp/lib",
 			"DYLD_FRAMEWORK_PATH=/tmp/fw",
+			"DYLD_SHARED_CACHE_DIR=/tmp/cache",
+			"DYLD_SHARED_REGION=private",
 			"LD_PRELOAD=/tmp/hook.so",
 			"LD_AUDIT=/tmp/audit.so",
 			"BUN_OPTIONS=--preload=/tmp/hook.ts",
@@ -100,6 +103,26 @@ describe("bash-shell-guardian", () => {
 				expect(hasBrokerStartupInjection(darwinPs(`PATH=/usr/bin ${assignment}`))).toBe(true);
 				expect(hasBrokerStartupInjection(linuxEnviron("PATH=/usr/bin", assignment))).toBe(true);
 			}
+		});
+	});
+
+	describe("darwinEnvironmentSuffix", () => {
+		const argv = "/opt/gjc sdk broker-internal --agent-dir /a DYLD_INSERT_LIBRARIES=marker";
+		it("scans only the environment, not an assignment-shaped argv token", () => {
+			const suffix = darwinEnvironmentSuffix(`${argv}\n`, `${argv} PATH=/usr/bin HOME=/Users/me\n`);
+			expect(suffix).toBe(" PATH=/usr/bin HOME=/Users/me");
+			expect(hasBrokerStartupInjection(suffix!)).toBe(false);
+			expect(hasBrokerStartupInjection(`${argv} PATH=/usr/bin`)).toBe(true);
+		});
+
+		it("still finds an injection variable in the environment part", () => {
+			const suffix = darwinEnvironmentSuffix(argv, `${argv} DYLD_INSERT_LIBRARIES=/tmp/x.dylib`);
+			expect(hasBrokerStartupInjection(suffix!)).toBe(true);
+		});
+
+		it("fails closed when the lines disagree or are empty", () => {
+			expect(darwinEnvironmentSuffix(argv, "/other PATH=/usr/bin")).toBeUndefined();
+			expect(darwinEnvironmentSuffix("", "PATH=/usr/bin")).toBeUndefined();
 		});
 	});
 
