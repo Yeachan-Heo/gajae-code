@@ -1097,11 +1097,12 @@ export const streamOpenAICompletions: StreamFunction<"openai-completions"> = (
 				) {
 					const candidate = remaining.slice(marker.index + marker.tag.length);
 					// A standalone _i example is ambiguous. The observed broken payload
-					// continues with a separate command parameter after the mismatched close.
+					// continues with a separate named parameter (command, path, code,
+					// input, ...) after the mismatched close.
 					const closer = marker.tag.startsWith("<｜") ? "</｜DSML｜ parameter>" : "</|DSML| parameter>";
 					const nextParameter = marker.tag.startsWith("<｜")
-						? '<｜DSML｜ parameter name="command"'
-						: '<|DSML| parameter name="command"';
+						? '<｜DSML｜ parameter name="'
+						: '<|DSML| parameter name="';
 					const closeIndex = candidate.indexOf(closer);
 					const value = closeIndex < 0 ? "" : candidate.slice(0, closeIndex);
 					const suffix = closeIndex < 0 ? "" : candidate.slice(closeIndex + closer.length).trimStart();

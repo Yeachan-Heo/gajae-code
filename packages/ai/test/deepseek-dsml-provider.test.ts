@@ -200,6 +200,26 @@ describe("DeepSeek DSML provider streaming", () => {
 		expect(text(result)).not.toContain("DSML");
 	});
 
+	it.each([
+		"path",
+		"code",
+		"input",
+	])("reports a malformed wrapperless invocation whose next parameter is %s", async parameter => {
+		const result = await response(
+			[
+				{ content: '\n<｜DSML｜ invoke name="_i" string="true">Editing the shot script</｜DSML｜ parameter>\n' },
+				{ content: `<｜DSML｜ parameter name="${parameter}" string="true">/tmp/sample.py\n</｜DSML｜ invoke>` },
+			],
+			{},
+			offeredTools,
+			"venice",
+		);
+		expect(tools(result).filter(call => !call.incompleteArguments)).toHaveLength(0);
+		expect(result.stopReason).toBe("error");
+		expect(result.errorCode).toBe("venice_deepseek_malformed_tool_call");
+		expect(text(result)).not.toContain("DSML");
+	});
+
 	it("strips an orphan parameter closing tag split across Venice chunks", async () => {
 		const result = await response(
 			[
