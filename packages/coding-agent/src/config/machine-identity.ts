@@ -49,14 +49,79 @@ export class ConfigDirectoryError extends Error {
 		super(`Failed to create config directory: ${directory}`);
 		this.name = "ConfigDirectoryError";
 		this.errno = errno;
-		// Provide a path-free operator message that mentions the environment override
+		// Path-free operator message. GJC_CONFIG_DIR is only a directory *name* joined
+		// with the home directory, so it cannot route around a read-only home (#8074).
 		this.operatorMessage =
 			`gjc could not create or write to the configuration directory. ` +
-			`Check that your home directory is writable, or set the GJC_CONFIG_DIR environment variable ` +
-			`to override the default location. ` +
-			`Error: ${errno === "EPERM" || errno === "EACCES" ? "Permission denied" : String(errno ?? originalError)}`;
+			`Check that your home directory (or GJC_CODING_AGENT_DIR, if you set it) is writable by your account. ` +
+			`GJC_CONFIG_DIR only renames the directory inside your home directory, so it does not help when the home directory itself is read-only. ` +
+			`Error: ${errno === "EPERM" || errno === "EACCES" ? "Permission denied" : errno?.startsWith("SQLITE_READONLY") ? "Read-only database" : String(errno ?? originalError)}`;
 		this.cause = originalError;
 	}
+}
+
+const CONFIG_DIRECTORY_PERMISSION_ERRNOS = new Set(["EPERM", "EACCES", "EROFS"]);
+
+/**
+ * Wrap a filesystem permission failure (EPERM, EACCES, EROFS) raised while creating
+ * a config directory in a {@link ConfigDirectoryError}. Any other error is returned
+ * as `undefined` so the caller rethrows it unchanged.
+ */
+export function asConfigDirectoryError(error: unknown, directory: string): ConfigDirectoryError | undefined {
+	if (error instanceof ConfigDirectoryError) return error;
+	const errno = (error as { code?: unknown } | undefined)?.code;
+	if (typeof errno !== "string" || !CONFIG_DIRECTORY_PERMISSION_ERRNOS.has(errno)) return undefined;
+	return new ConfigDirectoryError(directory, errno, error);
+}
+
+// SQLite result codes that a write denial on an existing database surfaces as (#8201).
+const SQLITE_READONLY_CODES = new Set(["SQLITE_READONLY", "SQLITE_READONLY_DIRECTORY"]);
+
+async function probeWriteDenial(probe: () => Promise<void>): Promise<NodeJS.ErrnoException | undefined> {
+	try {
+		await probe();
+		return undefined;
+	} catch (error) {
+		const errno = (error as NodeJS.ErrnoException | undefined)?.code;
+		return typeof errno === "string" && CONFIG_DIRECTORY_PERMISSION_ERRNOS.has(errno)
+			? (error as NodeJS.ErrnoException)
+			: undefined;
+	}
+}
+
+/**
+ * Like {@link asConfigDirectoryError}, for failures opening the SQLite database at
+ * `dbPath`. When the directory and database already exist, SQLite reports a denied
+ * write as a result code rather than an errno:
+ * - `SQLITE_READONLY` means the database could only be opened read-only, so it is
+ *   wrapped as is.
+ * - `SQLITE_CANTOPEN` has other causes too, so it is wrapped only when a write probe on
+ *   the directory or the database file is itself denied with EPERM, EACCES or EROFS.
+ * Any other error is returned as `undefined`.
+ */
+export async function asConfigDatabaseError(error: unknown, dbPath: string): Promise<ConfigDirectoryError | undefined> {
+	const directory = path.dirname(dbPath);
+	const wrapped = asConfigDirectoryError(error, directory);
+	if (wrapped) return wrapped;
+	const code = (error as { code?: unknown } | undefined)?.code;
+	if (typeof code !== "string") return undefined;
+	if (SQLITE_READONLY_CODES.has(code)) return new ConfigDirectoryError(directory, code, error);
+	if (code !== "SQLITE_CANTOPEN") return undefined;
+
+	const denial =
+		(await probeWriteDenial(async () => {
+			const probe = path.join(directory, `.gjc-write-probe-${crypto.randomBytes(8).toString("hex")}`);
+			const handle = await fs.open(probe, "wx", 0o600);
+			await handle.close();
+			await fs.rm(probe, { force: true });
+		})) ??
+		(await probeWriteDenial(async () => {
+			const stat = await fs.stat(dbPath).catch(() => undefined);
+			if (!stat?.isFile()) return;
+			const handle = await fs.open(dbPath, "r+");
+			await handle.close();
+		}));
+	return denial ? new ConfigDirectoryError(directory, denial.code, error) : undefined;
 }
 
 async function loadInstallationSecret(deps: MachineIdentityDeps): Promise<string> {
