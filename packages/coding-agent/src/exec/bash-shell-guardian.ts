@@ -414,9 +414,26 @@ export function sdkBrokerAgentDirFromArgs(args: readonly string[]): string | und
 	return args[index + 2] || undefined;
 }
 
+// DYLD variables that can inject code at startup. These are distinct from DYLD_PRINT_LIBRARIES
+// and similar diagnostics, which cannot load code but only control logging/tracing behavior.
+const DYLD_INJECTION_VARIABLES = [
+	"DYLD_INSERT_LIBRARIES",
+	"DYLD_LIBRARY_PATH",
+	"DYLD_FRAMEWORK_PATH",
+	"DYLD_FALLBACK_LIBRARY_PATH",
+	"DYLD_FALLBACK_FRAMEWORK_PATH",
+	"DYLD_VERSIONED_LIBRARY_PATH",
+	"DYLD_VERSIONED_FRAMEWORK_PATH",
+	"DYLD_ROOT_PATH",
+	"DYLD_IMAGE_SUFFIX",
+] as const;
+
 // Variables that run attacker-chosen code at broker startup. A genuine broker launch scrubs
 // `BUN_OPTIONS` (see sdk/broker/runtime.ts), so any of these marks a launch gjc did not make.
-const BROKER_STARTUP_INJECTION = /(?:^|[\s\0])(?:DYLD_[A-Z_]+|LD_PRELOAD|LD_AUDIT|BUN_OPTIONS|NODE_OPTIONS)=/;
+const DYLD_INJECTION_PATTERN = DYLD_INJECTION_VARIABLES.join("|");
+const BROKER_STARTUP_INJECTION = new RegExp(
+	`(?:^|[\\s\\0])(?:${DYLD_INJECTION_PATTERN}|LD_PRELOAD|LD_AUDIT|BUN_OPTIONS|NODE_OPTIONS)=`,
+);
 
 /**
  * Whether a process environment dump carries a startup-code injection variable. Accepts
@@ -432,17 +449,33 @@ export function hasBrokerStartupInjection(environment: string): boolean {
  * Whether the broker at `pid` started without startup-code injection. Fails closed:
  * an unreadable environment is treated as injected.
  */
-async function brokerEnvironmentMatches(pid: number): Promise<boolean> {
+export async function brokerEnvironmentMatches(
+	pid: number,
+	deadlineMs = SPARED_SDK_BROKER_LOOKUP_TIMEOUT_MS,
+): Promise<boolean> {
 	let environment: string;
+	const startTime = Date.now();
 	try {
 		if (process.platform === "linux") {
 			environment = await fs.readFile(`/proc/${pid}/environ`, "utf8");
 		} else if (process.platform === "darwin") {
-			const ps = childProcess.spawnSync("/bin/ps", ["-E", "-ww", "-o", "command=", "-p", String(pid)], {
-				encoding: "utf8",
+			const timeoutMs = Math.max(1, deadlineMs - (Date.now() - startTime));
+			const proc = Bun.spawn(["/bin/ps", "-E", "-ww", "-o", "command=", "-p", String(pid)], {
+				stdout: "pipe",
 			});
-			if (ps.error || ps.status !== 0 || !ps.stdout.trim()) return false;
-			environment = ps.stdout;
+			let timedOut = false;
+			const timer = setTimeout(() => {
+				timedOut = true;
+				proc.kill("SIGKILL");
+			}, timeoutMs);
+			try {
+				await proc.exited;
+				if (timedOut || proc.exitCode !== 0) return false;
+				environment = await proc.stdout.text();
+				if (!environment.trim()) return false;
+			} finally {
+				clearTimeout(timer);
+			}
 		} else {
 			return false;
 		}

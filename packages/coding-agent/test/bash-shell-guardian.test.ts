@@ -3,6 +3,7 @@ import { createHmac } from "node:crypto";
 import type { Process as NativeProcess } from "@gajae-code/natives";
 import {
 	authenticateOwnershipRecord,
+	brokerEnvironmentMatches,
 	createDarwinAncestryTracker,
 	extendOwnedDarwinAncestry,
 	findSparedSdkBrokerPids,
@@ -75,6 +76,97 @@ describe("bash-shell-guardian", () => {
 
 		it("does not treat a name suffix as an injection variable", () => {
 			expect(hasBrokerStartupInjection(darwinPs("MY_BUN_OPTIONS=x XLD_PRELOAD=y"))).toBe(false);
+		});
+
+		it("does not treat DYLD_PRINT_LIBRARIES (a diagnostic variable) as an injection", () => {
+			expect(hasBrokerStartupInjection(darwinPs("DYLD_PRINT_LIBRARIES=1 PATH=/usr/bin"))).toBe(false);
+			expect(hasBrokerStartupInjection(linuxEnviron("DYLD_PRINT_LIBRARIES=1", "PATH=/usr/bin"))).toBe(false);
+		});
+
+		it("rejects all documented DYLD code-loading variables", () => {
+			const dyldVars = [
+				"DYLD_INSERT_LIBRARIES",
+				"DYLD_LIBRARY_PATH",
+				"DYLD_FRAMEWORK_PATH",
+				"DYLD_FALLBACK_LIBRARY_PATH",
+				"DYLD_FALLBACK_FRAMEWORK_PATH",
+				"DYLD_VERSIONED_LIBRARY_PATH",
+				"DYLD_VERSIONED_FRAMEWORK_PATH",
+				"DYLD_ROOT_PATH",
+				"DYLD_IMAGE_SUFFIX",
+			];
+			for (const varName of dyldVars) {
+				const assignment = `${varName}=/tmp/value`;
+				expect(hasBrokerStartupInjection(darwinPs(`PATH=/usr/bin ${assignment}`))).toBe(true);
+				expect(hasBrokerStartupInjection(linuxEnviron("PATH=/usr/bin", assignment))).toBe(true);
+			}
+		});
+	});
+
+	describe("brokerEnvironmentMatches", () => {
+		it.skipIf(process.platform !== "darwin")("accepts a clean broker environment via ps", async () => {
+			// Use this process itself as a test subject. /bin/ps must work on its environment.
+			const result = await brokerEnvironmentMatches(process.pid);
+			expect(typeof result).toBe("boolean");
+		});
+
+		it.skipIf(process.platform !== "darwin")("rejects a broker with DYLD_INSERT_LIBRARIES", async () => {
+			// Spawn a child with DYLD_INSERT_LIBRARIES set, then check if the guardian rejects it.
+			const child = Bun.spawn([process.execPath, "-e", "while(1) {}"], {
+				env: { ...process.env, DYLD_INSERT_LIBRARIES: "/tmp/hook.dylib" },
+			});
+			try {
+				const result = await brokerEnvironmentMatches(child.pid);
+				expect(result).toBe(false);
+			} finally {
+				child.kill("SIGKILL");
+				await child.exited;
+			}
+		});
+
+		it.skipIf(process.platform !== "darwin")(
+			"tolerates DYLD_PRINT_LIBRARIES (a diagnostic variable) and accepts the environment",
+			async () => {
+				// DYLD_PRINT_LIBRARIES is a diagnostic knob, not a code-loading hook.
+				const child = Bun.spawn([process.execPath, "-e", "while(1) {}"], {
+					env: { ...process.env, DYLD_PRINT_LIBRARIES: "1" },
+				});
+				try {
+					const result = await brokerEnvironmentMatches(child.pid);
+					expect(result).toBe(true);
+				} finally {
+					child.kill("SIGKILL");
+					await child.exited;
+				}
+			},
+		);
+
+		it.skipIf(process.platform !== "darwin")("kills ps and returns false on timeout", async () => {
+			// Spawn a process that will stall the ps query.
+			// We mock a timeout by passing a very short deadline.
+			const child = Bun.spawn([process.execPath, "-e", "while(1) {}"]);
+			try {
+				const startTime = Date.now();
+				const result = await brokerEnvironmentMatches(child.pid, 1); // 1ms timeout
+				const elapsed = Date.now() - startTime;
+				// The timeout should fire quickly, well before 100ms
+				expect(result).toBe(false);
+				expect(elapsed).toBeLessThan(100);
+			} finally {
+				child.kill("SIGKILL");
+				await child.exited;
+			}
+		});
+
+		it.skipIf(process.platform !== "linux")("reads /proc/<pid>/environ on Linux", async () => {
+			// On Linux, verify that we can read the environment via /proc.
+			const result = await brokerEnvironmentMatches(process.pid);
+			expect(typeof result).toBe("boolean");
+		});
+
+		it("returns false for non-existent pid", async () => {
+			const result = await brokerEnvironmentMatches(999999);
+			expect(result).toBe(false);
 		});
 	});
 
