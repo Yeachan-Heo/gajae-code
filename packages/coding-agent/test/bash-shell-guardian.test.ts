@@ -104,69 +104,43 @@ describe("bash-shell-guardian", () => {
 	});
 
 	describe("brokerEnvironmentMatches", () => {
-		it.skipIf(process.platform !== "darwin")("accepts a clean broker environment via ps", async () => {
-			// Use this process itself as a test subject. /bin/ps must work on its environment.
-			const result = await brokerEnvironmentMatches(process.pid);
-			expect(typeof result).toBe("boolean");
-		});
-
-		it.skipIf(process.platform !== "darwin")("rejects a broker with DYLD_INSERT_LIBRARIES", async () => {
-			// Spawn a child with DYLD_INSERT_LIBRARIES set, then check if the guardian rejects it.
-			const child = Bun.spawn([process.execPath, "-e", "while(1) {}"], {
-				env: { ...process.env, DYLD_INSERT_LIBRARIES: "/tmp/hook.dylib" },
-			});
+		const supported = process.platform === "linux" || process.platform === "darwin";
+		async function matchesWithEnv(env: Record<string, string>, deadlineMs?: number): Promise<boolean> {
+			const child = Bun.spawn(["sleep", "30"], { env: { PATH: process.env.PATH ?? "/usr/bin:/bin", ...env } });
 			try {
-				const result = await brokerEnvironmentMatches(child.pid);
-				expect(result).toBe(false);
+				// Give exec a moment so the probe reads sleep's environment, not the pre-exec parent's.
+				await Bun.sleep(50);
+				return await brokerEnvironmentMatches(child.pid, deadlineMs);
 			} finally {
 				child.kill("SIGKILL");
 				await child.exited;
 			}
+		}
+
+		it.skipIf(!supported)("accepts a process started with a clean environment", async () => {
+			expect(await matchesWithEnv({ HOME: "/tmp" })).toBe(true);
+		});
+
+		it.skipIf(!supported)("accepts DYLD_PRINT_LIBRARIES, a diagnostic-only variable", async () => {
+			expect(await matchesWithEnv({ DYLD_PRINT_LIBRARIES: "1" })).toBe(true);
+		});
+
+		it.skipIf(!supported)("rejects a process started with a code-loading variable", async () => {
+			expect(await matchesWithEnv({ DYLD_INSERT_LIBRARIES: "/tmp/hook.dylib" })).toBe(false);
+			expect(await matchesWithEnv({ NODE_OPTIONS: "--require /tmp/hook.js" })).toBe(false);
 		});
 
 		it.skipIf(process.platform !== "darwin")(
-			"tolerates DYLD_PRINT_LIBRARIES (a diagnostic variable) and accepts the environment",
+			"kills ps and fails closed when the probe misses its deadline",
 			async () => {
-				// DYLD_PRINT_LIBRARIES is a diagnostic knob, not a code-loading hook.
-				const child = Bun.spawn([process.execPath, "-e", "while(1) {}"], {
-					env: { ...process.env, DYLD_PRINT_LIBRARIES: "1" },
-				});
-				try {
-					const result = await brokerEnvironmentMatches(child.pid);
-					expect(result).toBe(true);
-				} finally {
-					child.kill("SIGKILL");
-					await child.exited;
-				}
+				const started = Date.now();
+				expect(await matchesWithEnv({ HOME: "/tmp" }, 1)).toBe(false);
+				expect(Date.now() - started).toBeLessThan(1000);
 			},
 		);
 
-		it.skipIf(process.platform !== "darwin")("kills ps and returns false on timeout", async () => {
-			// Spawn a process that will stall the ps query.
-			// We mock a timeout by passing a very short deadline.
-			const child = Bun.spawn([process.execPath, "-e", "while(1) {}"]);
-			try {
-				const startTime = Date.now();
-				const result = await brokerEnvironmentMatches(child.pid, 1); // 1ms timeout
-				const elapsed = Date.now() - startTime;
-				// The timeout should fire quickly, well before 100ms
-				expect(result).toBe(false);
-				expect(elapsed).toBeLessThan(100);
-			} finally {
-				child.kill("SIGKILL");
-				await child.exited;
-			}
-		});
-
-		it.skipIf(process.platform !== "linux")("reads /proc/<pid>/environ on Linux", async () => {
-			// On Linux, verify that we can read the environment via /proc.
-			const result = await brokerEnvironmentMatches(process.pid);
-			expect(typeof result).toBe("boolean");
-		});
-
-		it("returns false for non-existent pid", async () => {
-			const result = await brokerEnvironmentMatches(999999);
-			expect(result).toBe(false);
+		it("fails closed for a pid that does not exist", async () => {
+			expect(await brokerEnvironmentMatches(999999)).toBe(false);
 		});
 	});
 

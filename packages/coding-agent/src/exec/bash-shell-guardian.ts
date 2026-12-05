@@ -454,25 +454,28 @@ export async function brokerEnvironmentMatches(
 	deadlineMs = SPARED_SDK_BROKER_LOOKUP_TIMEOUT_MS,
 ): Promise<boolean> {
 	let environment: string;
-	const startTime = Date.now();
 	try {
 		if (process.platform === "linux") {
 			environment = await fs.readFile(`/proc/${pid}/environ`, "utf8");
 		} else if (process.platform === "darwin") {
-			const timeoutMs = Math.max(1, deadlineMs - (Date.now() - startTime));
 			const proc = Bun.spawn(["/bin/ps", "-E", "-ww", "-o", "command=", "-p", String(pid)], {
 				stdout: "pipe",
+				stderr: "ignore",
 			});
 			let timedOut = false;
-			const timer = setTimeout(() => {
-				timedOut = true;
-				proc.kill("SIGKILL");
-			}, timeoutMs);
+			const timer = setTimeout(
+				() => {
+					timedOut = true;
+					proc.kill("SIGKILL");
+				},
+				Math.max(1, deadlineMs),
+			);
 			try {
-				await proc.exited;
-				if (timedOut || proc.exitCode !== 0) return false;
-				environment = await proc.stdout.text();
-				if (!environment.trim()) return false;
+				// Drain stdout while waiting: a large environment would otherwise fill the pipe
+				// and stall ps until the deadline.
+				const [output] = await Promise.all([proc.stdout.text(), proc.exited]);
+				if (timedOut || proc.exitCode !== 0 || !output.trim()) return false;
+				environment = output;
 			} finally {
 				clearTimeout(timer);
 			}
