@@ -225,6 +225,33 @@ describe("describeCompactionCandidateFailures", () => {
 		expect(error.message).toContain("upstream rejected");
 	});
 
+	it("scrubs POSIX paths containing spaces from a multi-line provider error", () => {
+		const error = describeCompactionCandidateFailures(
+			[
+				{ model: "p/a", message: "tool failed\ncannot read /opt/tooling/Private Workspace/notes.txt\nretry later" },
+				{ model: "p/b", message: "open ~/Secret Plans/q3 draft.md: denied" },
+				{ model: "p/c", message: "expected text/plain and/or 1/2 shards" },
+				{ model: "p/d", message: String.raw`{"error":"cannot read \/srv\/Tooling Secret\/plan.txt"}` },
+			],
+			new Error("final"),
+		);
+		for (const fragment of [
+			"tooling",
+			"Private",
+			"Workspace",
+			"notes.txt",
+			"Secret",
+			"Plans",
+			"q3 draft",
+			"Tooling",
+			"plan.txt",
+		])
+			expect(error.message).not.toContain(fragment);
+		expect(error.message).toContain("tool failed cannot read <path> retry later");
+		expect(error.message).toContain("open <path>");
+		expect(error.message).toContain("expected text/plain and/or 1/2 shards");
+	});
+
 	it("redacts JSON credential values with escaped quotes whatever else the value contains", () => {
 		const prefixes = ["prefix", "Bearer abc", "Basic a:b", "https://x.example/p", "C:\\Users\\alice", "/home/alice"];
 		for (const prefix of prefixes) {

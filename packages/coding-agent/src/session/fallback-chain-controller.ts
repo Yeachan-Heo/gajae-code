@@ -315,14 +315,24 @@ const CREDENTIAL_MARKER_PATTERN = /«redacted[^»]*»|\[redacted\]/;
  * line break is the path.
  */
 const WINDOWS_PATH_PATTERN = /(?:\b[A-Za-z]:|\\\\[^\\\s"'`]+)\\[^"'`\r\n<>|]*/g;
+/**
+ * POSIX absolute and home paths may contain spaces too (`/opt/Private Workspace/notes.txt`). Same fail-closed
+ * rule: a `/` or `~/` that does not continue a word, relative path or URL starts a path that runs to the next
+ * quote or line break. `and/or`, `text/plain` and `1/2` continue a word and are left alone.
+ */
+const POSIX_PATH_PATTERN = /(?<![\w.~/-])~?\/(?=[^\s/"'`])[^"'`\r\n<>|]*/g;
 /** `Basic`/`Bearer` scheme values, quoted or not, including colon-bearing `user:password` pairs. */
 const AUTH_SCHEME_PATTERN = /\b(basic|bearer)\s+(?:"[^"\r\n]*"?|'[^'\r\n]*'?|`[^`\r\n]*`?|[^\s"'`,;]+)/gi;
 
 function scrubUrlsAndPaths(text: string): string {
 	return replaceAbsolutePaths(
 		text
+			// A JSON-escaped `\/` is a plain `/`; unescaping it first lets the URL and path rules see whole
+			// `https://…` and `/dir/with space/…` forms instead of a fragment ending at the backslash.
+			.replace(/\\\//g, "/")
 			.replace(/\b[a-z][a-z0-9+.-]*:\/\/[^\s<>'"\\]+/gi, "[redacted URL]")
 			.replace(WINDOWS_PATH_PATTERN, "<path>")
+			.replace(POSIX_PATH_PATTERN, "<path>")
 			.replace(AUTH_SCHEME_PATTERN, "$1 [redacted]"),
 	);
 }
