@@ -213,6 +213,20 @@ describe("describeCompactionCandidateFailures", () => {
 		expect(error.message).toContain("does not support thinking");
 	});
 
+	it("withholds a 16-character unlabelled key and keeps the reason after punctuation-only key prose", () => {
+		const key = "qwertyuiopasdfgh";
+		const error = describeCompactionCandidateFailures(
+			[
+				{ model: "p/a", message: `Provider failure:\n${key}` },
+				{ model: "p/b", message: "Request rejected for this account key. Check provider policy" },
+			],
+			new Error("final"),
+		);
+		expect(error.message).not.toContain(key);
+		expect(error.message).toContain("  p/a: Provider failure: [credential details withheld]");
+		expect(error.message).toContain("  p/b: Request rejected for this account key. Check provider policy");
+	});
+
 	it("redacts quoted Basic and Bearer values", () => {
 		const error = describeCompactionCandidateFailures(
 			[

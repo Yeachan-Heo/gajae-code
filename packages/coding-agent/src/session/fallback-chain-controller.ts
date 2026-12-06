@@ -305,6 +305,14 @@ const CREDENTIAL_PROSE_WORDS = new Set([
 ]);
 /** Non-overlapping runs of token characters; a single pass, no backtracking across runs. */
 const TOKEN_RUN_PATTERN = /[A-Za-z0-9_+/=-]+/g;
+/**
+ * Shortest unlabelled run treated as a credential. 16 is the shortest body any vendor rule in the shared
+ * redactor accepts (`sk_live_…{16,}`); English words and error codes are split or shorter.
+ */
+const UNLABELLED_CREDENTIAL_MIN_LENGTH = 16;
+const UNLABELLED_CREDENTIAL_PATTERN = new RegExp(
+	`(?=[A-Za-z0-9]*[A-Za-z])[A-Za-z0-9]{${UNLABELLED_CREDENTIAL_MIN_LENGTH},}`,
+);
 /** Markers left by `redactCrashSecrets` («redacted…») and by the echo/token rules above ([redacted]). */
 const CREDENTIAL_WITHHELD = "[credential details withheld]";
 const CREDENTIAL_MARKER_PATTERN = /«redacted[^»]*»|\[redacted\]/;
@@ -367,19 +375,21 @@ export function sanitizeCompactionCandidateFailureMessage(message: string): stri
 			// Fail closed: the word after key, secret, password or credential wording is redacted even
 			// when short ("Invalid API key foo"), unless it is a sentence function word ("credentials
 			// for", "key or"). Bare "token(s)" keeps the shape test so "523041 tokens > 500000" survives.
-			/[:=]/.test(separator) ||
-			/\d/.test(value) ||
-			value.length >= 12 ||
-			(!/^tokens?$/i.test(label) && !CREDENTIAL_PROSE_WORDS.has(value.toLowerCase()))
+			// Punctuation alone ("account key. Check …") is sentence structure, not a value.
+			/[A-Za-z0-9]/.test(value) &&
+			(/[:=]/.test(separator) ||
+				/\d/.test(value) ||
+				value.length >= 12 ||
+				(!/^tokens?$/i.test(label) && !CREDENTIAL_PROSE_WORDS.has(value.toLowerCase())))
 				? `${label}${separator}[redacted]`
 				: match,
 		)
-		// Fail closed on free-form echoes: a run with a 20+ alphanumeric stretch containing a letter is a
-		// credential, whatever label precedes it. Alphabetic-only keys exist, so digits are not required;
-		// identifiers and words are split at `_`/`-`, so ordinary error codes stay below the bound.
-		.replace(TOKEN_RUN_PATTERN, token =>
-			/(?=[A-Za-z0-9]*[A-Za-z])[A-Za-z0-9]{20,}/.test(token) ? "[redacted]" : token,
-		)
+		// Fail closed on free-form echoes: a run with an unbroken alphanumeric stretch of
+		// UNLABELLED_CREDENTIAL_MIN_LENGTH or more containing a letter is a credential, whatever precedes
+		// it. Alphabetic-only keys exist, so digits are not required; identifiers and words are split at
+		// `_`/`-`. Shorter unlabelled values cannot be told apart from words; labelled ones are caught by the
+		// echo rule above at any length.
+		.replace(TOKEN_RUN_PATTERN, token => (UNLABELLED_CREDENTIAL_PATTERN.test(token) ? "[redacted]" : token))
 		.replace(/[\u0000-\u001f\u007f-\u009f\s]+/gu, " ")
 		.trim();
 	if (!reason) return "Compaction candidate failed.";
