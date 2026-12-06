@@ -23,8 +23,6 @@ import {
 	getBundledProviders,
 	getEnvApiKey,
 	getMiniMaxThinkingMode,
-	googleAntigravityModelManagerOptions,
-	googleGeminiCliModelManagerOptions,
 	isCodexGpt56Tier,
 	isKnownProvider,
 	isStoredApiKeyCredentialForProvider,
@@ -47,7 +45,7 @@ import {
 } from "@gajae-code/ai/core";
 import { fetchModelsDevPayload, isRapidMlxCatalogRecord } from "@gajae-code/ai/provider-models/openai-compat";
 import { isDirectXaiReasoningEffortModel } from "@gajae-code/ai/providers/openai-completions-compat";
-import { getAntigravityDiscoveryUserAgent } from "@gajae-code/ai/utils/discovery/antigravity";
+
 import {
 	detectDiscoveredApiFamily,
 	isSafeCatalogModelId,
@@ -172,8 +170,12 @@ function redactDiscoveryUrl(value: string | URL): string {
 
 /**
  * Scrub resolved credential material from a discovery failure before it is
- * published to discovery state, cache provenance, or the logger. Mutates
- * Error messages and stacks in place to preserve class/identity; wraps non-Errors.
+ * published to discovery state, cache provenance, or the logger. An Error that
+ * carries no secret is returned untouched. Otherwise its message, stack and
+ * cause are redacted in place to preserve class/identity; when the error does
+ * not allow that (an `AbortSignal.timeout` DOMException has a read-only
+ * `message`, a frozen Error rejects every write), a redacted plain-Error copy
+ * that keeps `name` and transport codes is returned instead (#8192).
  */
 export function scrubDiscoveryError(error: unknown, secrets: ReadonlyArray<string | undefined>): unknown {
 	const redact = (text: string): string => {
@@ -184,17 +186,38 @@ export function scrubDiscoveryError(error: unknown, secrets: ReadonlyArray<strin
 		return scrubbed;
 	};
 	if (error instanceof Error) {
-		const seen = new Set<Error>();
-		const scrubError = (current: Error): void => {
-			if (seen.has(current)) return;
-			seen.add(current);
-			current.message = redact(current.message);
-			if (typeof current.stack === "string") current.stack = redact(current.stack);
-			if (current.cause instanceof Error) scrubError(current.cause);
-			else if (typeof current.cause === "string") current.cause = redact(current.cause);
+		const scrubbed = new Map<Error, Error>();
+		const scrubError = (current: Error): Error => {
+			const known = scrubbed.get(current);
+			if (known) return known;
+			scrubbed.set(current, current);
+			const message = redact(current.message);
+			const stack = typeof current.stack === "string" ? redact(current.stack) : current.stack;
+			const cause =
+				current.cause instanceof Error
+					? scrubError(current.cause)
+					: typeof current.cause === "string"
+						? redact(current.cause)
+						: current.cause;
+			if (message === current.message && stack === current.stack && cause === current.cause) return current;
+			try {
+				if (message !== current.message) current.message = message;
+				if (stack !== current.stack) current.stack = stack;
+				if (cause !== current.cause) current.cause = cause;
+				return current;
+			} catch {
+				const copy = new Error(message, cause === undefined ? undefined : { cause });
+				copy.name = current.name;
+				copy.stack = stack;
+				for (const field of ["code", "errno", "errorCode", "transportCode"]) {
+					const value: unknown = Reflect.get(current, field);
+					if (value !== undefined) Reflect.set(copy, field, value);
+				}
+				scrubbed.set(current, copy);
+				return copy;
+			}
 		};
-		scrubError(error);
-		return error;
+		return scrubError(error);
 	}
 	if (typeof error === "string") return redact(error);
 	return error;
@@ -1222,8 +1245,6 @@ type SpecialProviderDescriptor = {
 const PROVIDER_BASE_URL_ENV_ALIASES: Record<string, readonly string[]> = {
 	anthropic: ["ANTHROPIC_BASE_URL"],
 	google: ["GOOGLE_BASE_URL", "GEMINI_BASE_URL"],
-	"google-antigravity": ["GOOGLE_ANTIGRAVITY_BASE_URL", "GOOGLE_BASE_URL", "GEMINI_BASE_URL"],
-	"google-gemini-cli": ["GOOGLE_GEMINI_CLI_BASE_URL", "GOOGLE_BASE_URL", "GEMINI_BASE_URL"],
 	"google-vertex": ["GOOGLE_VERTEX_BASE_URL", "GOOGLE_BASE_URL", "GEMINI_BASE_URL"],
 	openai: ["OPENAI_BASE_URL"],
 };
@@ -1458,10 +1479,7 @@ function fingerprintDescriptorDiscoveryProvenance(
 	} catch {
 		return undefined;
 	}
-	const discoveryIdentity =
-		providerId === "google-antigravity" || providerId === "google-gemini-cli"
-			? getAntigravityDiscoveryUserAgent()
-			: undefined;
+	const discoveryIdentity = undefined;
 	const localIdentityGuard = localIdentityGuardVersion(providerId, endpoint);
 	return crypto
 		.createHash("sha256")
@@ -1523,7 +1541,7 @@ type LlamaCppDiscoveredServerMetadata = {
  * Resolve an API key config value to an actual key.
  * Checks environment variable first, then treats as literal.
  */
-function resolveApiKeyConfig(keyConfig: string): string | undefined {
+export function resolveApiKeyConfig(keyConfig: string): string | undefined {
 	const envValue = Bun.env[keyConfig];
 	if (envValue) return envValue;
 	return keyConfig;
@@ -1587,23 +1605,6 @@ function extractLlamaCppInputCapabilities(payload: Record<string, unknown>): ("t
 	return modalities.vision === true ? ["text", "image"] : ["text"];
 }
 
-function extractGoogleOAuthToken(value: string | undefined): string | undefined {
-	if (!isAuthenticated(value)) return undefined;
-	try {
-		const parsed = JSON.parse(value) as { token?: unknown };
-		if (Object.hasOwn(parsed, "token")) {
-			if (typeof parsed.token !== "string") {
-				return undefined;
-			}
-			const token = parsed.token.trim();
-			return token.length > 0 ? token : undefined;
-		}
-	} catch {
-		// OAuth values for Google providers are expected to be JSON, but custom setups may already provide raw token.
-	}
-	return value;
-}
-
 function getOAuthCredentialsForProvider(authStorage: AuthStorage, provider: string): OAuthCredential[] {
 	const providerEntry = authStorage.getAll()[resolveOAuthStorageProvider(provider)];
 	if (!providerEntry) return [];
@@ -1622,35 +1623,6 @@ export function extractGoogleOAuthProjectId(value: string | undefined, accessTok
 	} catch {
 		return undefined;
 	}
-}
-
-function resolveGoogleOAuthProjectId(
-	authStorage: AuthStorage,
-	provider: string,
-	accessToken: string,
-	rawValue?: string,
-	sessionId?: string,
-	owner?: object,
-): string | undefined {
-	const configuredProjectId = extractGoogleOAuthProjectId(rawValue, accessToken);
-	if (authStorage.getEffectiveCredentialType(provider, sessionId, owner ? { owner } : undefined) !== "oauth") {
-		return configuredProjectId;
-	}
-	const selector = authStorage.resolveEffectiveCredentialSelector(provider, sessionId);
-	if (selector) {
-		const selectedCredential = authStorage.getOAuthCredential(provider, sessionId, owner ? { owner } : undefined);
-		if (selectedCredential?.access !== accessToken) return configuredProjectId;
-		return selectedCredential.projectId?.trim() || configuredProjectId;
-	}
-	const matchingCredentials = getOAuthCredentialsForProvider(authStorage, provider).filter(
-		credential => credential.access === accessToken,
-	);
-	if (matchingCredentials.length === 0) return configuredProjectId;
-	const projectId = matchingCredentials[0]?.projectId?.trim();
-	if (matchingCredentials.some(credential => (credential.projectId?.trim() ?? "") !== (projectId ?? ""))) {
-		return configuredProjectId;
-	}
-	return projectId || configuredProjectId;
 }
 
 function resolveOAuthAccountIdForAccessToken(
@@ -2063,7 +2035,12 @@ function buildCustomReferenceMap(): Map<string, Model<Api>> {
 	return references;
 }
 
-const customReferenceMap = buildCustomReferenceMap();
+let customReferenceMap: Map<string, Model<Api>> | undefined;
+
+function getCustomReferenceMap(): Map<string, Model<Api>> {
+	customReferenceMap ??= buildCustomReferenceMap();
+	return customReferenceMap;
+}
 
 function getCustomReferenceCandidateIds(modelId: string): string[] {
 	const candidates = new Set<string>();
@@ -2107,7 +2084,7 @@ function getCustomReferenceCandidateIds(modelId: string): string[] {
 
 function resolveCustomModelReference(modelId: string): Model<Api> | undefined {
 	for (const candidate of getCustomReferenceCandidateIds(modelId)) {
-		const reference = customReferenceMap.get(candidate);
+		const reference = getCustomReferenceMap().get(candidate);
 		if (reference) return reference;
 	}
 	return undefined;
@@ -2569,7 +2546,10 @@ export class ModelRegistry {
 					: undefined
 				: settings;
 		const configuredAgentDir = path.resolve(modelPresetRegistryDependencies.agentDir ?? getAgentDir());
-		this.#modelsConfigFile = internalOptions?.configFile ?? ModelsConfigFile.relocate(modelsPath);
+		// A relative models path is resolved once, here: a later cwd change must not move the file a
+		// reload, a profile write or the model cache reaches.
+		const resolvedModelsPath = modelsPath ? absoluteConfigPath(modelsPath) : undefined;
+		this.#modelsConfigFile = internalOptions?.configFile ?? ModelsConfigFile.relocate(resolvedModelsPath);
 		this.#modelsConfigSource = internalOptions?.configSource;
 		this.#acceptedPresets = internalOptions?.acceptedPresets;
 		this.#stagedReloadCandidate = internalOptions !== undefined;
@@ -2580,7 +2560,7 @@ export class ModelRegistry {
 				: configuredAgentDir;
 		const { agentDir: _agentDir, ...registryDependencies } = modelPresetRegistryDependencies;
 		this.#modelPresetRegistryDependencies = registryDependencies;
-		this.#cacheDbPath = modelsPath ? path.join(path.dirname(modelsPath), "models.db") : undefined;
+		this.#cacheDbPath = resolvedModelsPath ? path.join(path.dirname(resolvedModelsPath), "models.db") : undefined;
 		if (internalOptions) {
 			this.#copyRuntimeStateFrom(internalOptions.runtimeSource);
 			this.#clearOwnedConfigApiKeys();
@@ -3310,10 +3290,17 @@ export class ModelRegistry {
 
 	/**
 	 * Reload models from disk and refresh runtime provider discovery state.
+	 * With `after`, the reload takes its place in the catalog queue now but starts once `after`
+	 * settles, so a refresh queued in between runs on the config reloaded then.
 	 */
-	async refresh(strategy: ModelRefreshStrategy = "online-if-uncached", credentialSessionId?: string): Promise<void> {
+	async refresh(
+		strategy: ModelRefreshStrategy = "online-if-uncached",
+		credentialSessionId?: string,
+		after?: Promise<unknown>,
+	): Promise<void> {
 		if (this.#disposed) return;
 		await this.#enqueueCatalogMutation(async () => {
+			await after?.catch(() => undefined);
 			if (this.#disposed) return;
 			const refreshGeneration = ++this.#catalogRefreshGeneration;
 			const providerRefreshFence: ProviderRefreshFence = {
@@ -4674,12 +4661,12 @@ export class ModelRegistry {
 	/**
 	 * Run a models.yml read-modify-write under the lock provider setup and onboarding write under,
 	 * reading the file afresh inside it, so a concurrent setup write is not overwritten.
-	 * A relative models path is resolved once, against the cwd at save time, and the lock,
-	 * the read and the write all use that one absolute path.
+	 * The registry's models path is absolute (resolved when the registry was created), so the lock,
+	 * the read, the write and the reload after it all reach one file.
 	 */
 	async #withModelsConfigLock<T>(mutate: (configFile: ConfigFile<ModelsConfig>) => Promise<T>): Promise<T> {
-		const configPath = absoluteConfigPath(this.#modelsConfigFile.path());
-		const configFile = this.#modelsConfigFile.relocate(configPath);
+		const configFile = this.#modelsConfigFile;
+		const configPath = configFile.path();
 		await fs.mkdir(path.dirname(configPath), { recursive: true, mode: 0o700 });
 		try {
 			return await withFileLock(configPath, async () => {
@@ -4742,10 +4729,7 @@ export class ModelRegistry {
 	): Promise<void> {
 		const profileAvailabilityEvidenceBefore = this.#profileAvailabilityEvidenceFingerprint();
 		const googleDescriptorGenerationsBefore = new Map(
-			(["google-antigravity", "google-gemini-cli"] as const).map(provider => [
-				provider,
-				this.#descriptorDiscoveryGenerations.get(provider) ?? 0,
-			]),
+			([] as string[]).map(provider => [provider, this.#descriptorDiscoveryGenerations.get(provider) ?? 0]),
 		);
 		const disabledProviders = getDisabledProviderIdsFromSettings(this.#settings);
 		const selectedDiscoverableProviders = (
@@ -4899,7 +4883,7 @@ export class ModelRegistry {
 			}
 		});
 		let sessionCatalogChanged = false;
-		for (const provider of ["google-antigravity", "google-gemini-cli"] as const) {
+		for (const provider of [] as string[]) {
 			if (
 				this.authStorage.getEffectiveCredentialType(provider, credentialSessionId, {
 					owner: this.#authStorageConfigOwner,
@@ -5014,7 +4998,7 @@ export class ModelRegistry {
 	}
 
 	#googleDescriptorContextIdentity(
-		provider: "google-antigravity" | "google-gemini-cli",
+		provider: string,
 		authGeneration: string,
 		endpoint: string,
 		projectId?: string,
@@ -5022,10 +5006,7 @@ export class ModelRegistry {
 		return fingerprintDescriptorDiscoveryProvenance(provider, authGeneration, endpoint, projectId);
 	}
 
-	#googleSessionDescriptorIdentity(
-		provider: "google-antigravity" | "google-gemini-cli",
-		credentialSessionId?: string,
-	): string | undefined {
+	#googleSessionDescriptorIdentity(provider: string, credentialSessionId?: string): string | undefined {
 		if (
 			this.authStorage.getEffectiveCredentialType(provider, credentialSessionId, {
 				owner: this.#authStorageConfigOwner,
@@ -5052,7 +5033,7 @@ export class ModelRegistry {
 
 	#getGoogleSessionDiscoveryModels(credentialSessionId?: string): Model<Api>[] {
 		const models: Model<Api>[] = [];
-		for (const provider of ["google-antigravity", "google-gemini-cli"] as const) {
+		for (const provider of [] as string[]) {
 			const identity = this.#googleSessionDescriptorIdentity(provider, credentialSessionId);
 			if (!identity) continue;
 			models.push(...(this.#googleSessionDiscoveryCatalogs.get(provider)?.get(identity)?.models ?? []));
@@ -5482,44 +5463,6 @@ export class ModelRegistry {
 	#specialProviderDescriptors(credentialSessionId?: string): SpecialProviderDescriptor[] {
 		return [
 			{
-				providerId: "google-antigravity",
-				resolveKey: extractGoogleOAuthToken,
-				resolveProjectId: (oauthToken, rawValue) =>
-					resolveGoogleOAuthProjectId(
-						this.authStorage,
-						"google-antigravity",
-						oauthToken,
-						rawValue,
-						credentialSessionId,
-						this.#authStorageConfigOwner,
-					),
-				createOptions: (oauthToken, projectId) =>
-					googleAntigravityModelManagerOptions({
-						oauthToken,
-						endpoint: this.getProviderBaseUrl("google-antigravity"),
-						project: projectId,
-					}),
-			},
-			{
-				providerId: "google-gemini-cli",
-				resolveKey: extractGoogleOAuthToken,
-				resolveProjectId: (oauthToken, rawValue) =>
-					resolveGoogleOAuthProjectId(
-						this.authStorage,
-						"google-gemini-cli",
-						oauthToken,
-						rawValue,
-						credentialSessionId,
-						this.#authStorageConfigOwner,
-					),
-				createOptions: (oauthToken, projectId) =>
-					googleGeminiCliModelManagerOptions({
-						oauthToken,
-						endpoint: this.getProviderBaseUrl("google-gemini-cli"),
-						project: projectId,
-					}),
-			},
-			{
 				providerId: "openai-codex",
 				resolveKey: value => value,
 				createOptions: accessToken => {
@@ -5684,8 +5627,7 @@ export class ModelRegistry {
 			(previousEvidence.authGeneration !== authGeneration ||
 				previousEvidence.endpoint !== endpoint ||
 				previousEvidence.projectId !== projectId);
-		const isGoogleProjectScopedProvider =
-			options.providerId === "google-antigravity" || options.providerId === "google-gemini-cli";
+		const isGoogleProjectScopedProvider = false;
 		const requiresAdmissionProvenance = localIdentityGuardVersion(options.providerId, endpoint) !== undefined;
 		const canUseCredentialDerivedXiaomiEndpoint =
 			options.providerId === "xiaomi" &&
@@ -7056,6 +6998,13 @@ export class ModelRegistry {
 		return (
 			isKnownProvider(provider) ||
 			this.#configuredProviderIds.has(provider) ||
+			this.isRuntimeRegisteredProvider(provider)
+		);
+	}
+
+	/** Whether an extension or direct runtime registration currently owns this provider id. */
+	isRuntimeRegisteredProvider(provider: string): boolean {
+		return (
 			this.#runtimeProviderSourceByName.has(provider) ||
 			this.#runtimeModelOverlays.some(model => model.provider === provider) ||
 			this.#runtimeProviderApiKeys.has(provider) ||
@@ -7531,7 +7480,7 @@ export class ModelRegistry {
 
 	#getCredentialScopedCatalog(credentialSessionId?: string): Model<Api>[] {
 		const sessionScopedProviders = new Set(
-			(["google-antigravity", "google-gemini-cli"] as const).filter(
+			([] as string[]).filter(
 				provider =>
 					this.authStorage.getEffectiveCredentialType(provider, credentialSessionId, {
 						owner: this.#authStorageConfigOwner,
@@ -7539,9 +7488,6 @@ export class ModelRegistry {
 			),
 		);
 		const commonModels = this.#models.filter(model => {
-			if (model.provider !== "google-antigravity" && model.provider !== "google-gemini-cli") {
-				return true;
-			}
 			if (!sessionScopedProviders.has(model.provider) || this.#discoveryManager.providerIds().has(model.provider))
 				return true;
 			return this.#providerActivity.get(model.provider)?.staticModelIds.has(model.id) === true;
@@ -7744,6 +7690,12 @@ export class ModelRegistry {
 	find(provider: string, modelId: string, credentialSessionId?: string): Model<Api> | undefined {
 		const models = credentialSessionId === undefined ? this.#models : this.getAll(credentialSessionId);
 		return resolveProviderModelReference(provider, modelId, models);
+	}
+
+	/** Whether `models.yml` declares an explicit positive `contextWindow` override for this model. */
+	hasContextWindowOverride(model: Pick<Model<Api>, "provider" | "id">): boolean {
+		const override = this.#modelOverrides.get(model.provider.toLowerCase())?.get(model.id.toLowerCase());
+		return override !== undefined && toPositiveNumberOrUndefined(override.contextWindow) !== undefined;
 	}
 
 	/**

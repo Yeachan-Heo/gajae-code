@@ -516,7 +516,6 @@ import { clampTimeout } from "../tools/tool-timeouts";
 import { guardToolForUltragoalAsk } from "../tools/ultragoal-ask-guard";
 import { parseCommandArgs } from "../utils/command-args";
 import { type EditMode, resolveEditMode } from "../utils/edit-mode";
-import { resolveFileDisplayMode } from "../utils/file-display-mode";
 import { extractFileMentions, generateFileMentionMessages } from "../utils/file-mentions";
 import { generateSessionRecap, selectRecapModel } from "../utils/recap-generator";
 import { invalidateSessionTitleGeneration } from "../utils/session-title-generation";
@@ -18933,7 +18932,6 @@ export class AgentSession {
 						}
 						fileMentionMessages = await generateFileMentionMessages(fileMentions, cwd, {
 							autoResizeImages: this.settings.get("images.autoResize"),
-							useHashLines: resolveFileDisplayMode(this).hashLines,
 							maxInlineBytes: this.settings.get("tools.fileMentionInlineBytes") * 1024,
 							recentlyShownPaths,
 						});
@@ -28848,20 +28846,44 @@ export class AgentSession {
 		// as auth fallbacks when the current model has no usable credentials.
 		addCandidate(currentModel);
 		for (const role of MODEL_ROLE_IDS) {
-			addCandidate(this.#resolveRoleModelFull(role, availableModels, currentModel).model);
+			addCandidate(this.#resolveCompactionRoleModel(role, availableModels, currentModel));
 		}
 
 		return candidates;
+	}
+	/**
+	 * A role's compaction candidate. While a profile activated for this session owns the default
+	 * chain, "default" means that profile's default, never the global `modelRoles.default` the
+	 * session did not select (#8215).
+	 */
+	#resolveCompactionRoleModel(role: string, availableModels: Model[], currentModel: Model | undefined) {
+		if (role === "default") {
+			const chain = this.getConfiguredModelChainState("default");
+			if (chain?.origin === "profile-activation") {
+				return chain.entries.length === 0
+					? undefined
+					: resolveModelRoleValue(chain.entries, availableModels, {
+							settings: this.settings,
+							matchPreferences: { usageOrder: this.settings.getStorage()?.getModelUsageOrder() },
+							modelRegistry: this.#modelRegistry,
+							credentialSessionId: this.credentialSessionId,
+							// Same alias intent #resolveRoleModelFull applies, so a profile's preset alias
+							// resolves to the same model here as everywhere else.
+							...(this.#persistedModelProfileAliasIntent(role) ?? {}),
+						}).model;
+			}
+		}
+		return this.#resolveRoleModelFull(role, availableModels, currentModel).model;
 	}
 	#compactionCandidateSource(candidate: Model): string {
 		const currentModel = this.model;
 		if (currentModel && modelsAreEqual(candidate, currentModel)) return "active session model";
 		for (const role of MODEL_ROLE_IDS) {
-			const roleModel = this.#resolveRoleModelFull(
+			const roleModel = this.#resolveCompactionRoleModel(
 				role,
 				this.#modelRegistry.getAvailable(this.credentialSessionId),
 				currentModel,
-			).model;
+			);
 			if (roleModel && modelsAreEqual(candidate, roleModel)) return `modelRoles.${role}`;
 		}
 		return "configured compaction fallback";
