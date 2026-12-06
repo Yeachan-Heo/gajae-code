@@ -142,6 +142,29 @@ describe("AgentSession oversized auto-maintenance guard", () => {
 		expect(compactSpy).toHaveBeenCalledTimes(4);
 	});
 
+	it("withholds every candidate's configured key from the aggregated compaction failure", async () => {
+		const fallback = getBundledModel("openai-codex", "gpt-5.4-mini");
+		if (!fallback) throw new Error("Expected bundled fallback model to exist");
+		authStorage.setRuntimeApiKey("anthropic", "ABCD-EFGH-IJKL-MNOP");
+		authStorage.setRuntimeApiKey(fallback.provider, "wxyz-plain-letters");
+		session.settings.setModelRole("default", `${fallback.provider}/${fallback.id}`);
+		appendConversation("echoed-keys");
+		const events: Extract<AgentSessionEvent, { type: "auto_compaction_end" }>[] = [];
+		session.subscribe(event => {
+			if (event.type === "auto_compaction_end") events.push(event);
+		});
+		vi.spyOn(compactionModule, "compact").mockImplementation(async (_preparation, _model, apiKey) => {
+			throw new Error(`upstream gateway returned 502\n${apiKey}\nretry later`);
+		});
+
+		await session.runIdleCompaction();
+
+		const errorMessage = events.at(-1)?.errorMessage ?? "";
+		expect(errorMessage).toContain("2 compaction candidates failed");
+		expect(errorMessage).toContain("upstream gateway returned 502 [credential details withheld]");
+		for (const secret of ["ABCD", "MNOP", "wxyz", "plain-letters"]) expect(errorMessage).not.toContain(secret);
+	});
+
 	it("latches the skip when every candidate overflowed", async () => {
 		const fallback = getBundledModel("openai-codex", "gpt-5.4-mini");
 		if (!fallback) throw new Error("Expected bundled fallback model to exist");

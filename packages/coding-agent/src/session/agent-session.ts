@@ -535,6 +535,7 @@ import {
 	type DefaultModelSelectionRollbackStage,
 } from "./default-model-selection";
 import {
+	type CompactionCandidateFailure,
 	CompactionCandidatesFailedError,
 	type ConfiguredFallbackChain,
 	cappedExponentialWithFullJitter,
@@ -29690,7 +29691,7 @@ export class AgentSession {
 				// Every candidate that was tried and failed, in order. Keep the first
 				// failure visible, and retain candidate-specific diagnostics for explicit
 				// role fallbacks instead of collapsing the chain to its final error.
-				const candidateFailures: Array<{ model: string; message: string }> = [];
+				const candidateFailures: CompactionCandidateFailure[] = [];
 				let previousCandidate: Model | undefined;
 				let previousFailure: unknown;
 
@@ -29708,6 +29709,8 @@ export class AgentSession {
 					}
 					let apiKey = resolved.apiKey;
 					let credentialRowId = resolved.credentialRowId;
+					// Every key this candidate was called with, withheld by value from its displayed failure.
+					const triedApiKeys = [apiKey];
 					const usageLimitedRowIds = new Set<number>();
 					// Rows can resolve to the same key (two env references to one secret), so
 					// a rotation is accepted only when it brings a key that has not failed yet.
@@ -29747,6 +29750,7 @@ export class AgentSession {
 								candidateFailures.push({
 									model: `${candidate.provider}/${candidate.id}`,
 									message: authError.message,
+									credentials: triedApiKeys,
 								});
 								break;
 							}
@@ -29764,6 +29768,7 @@ export class AgentSession {
 								if (rotatedCredential !== undefined && !usageLimitedApiKeys.has(rotatedCredential.apiKey)) {
 									apiKey = rotatedCredential.apiKey;
 									credentialRowId = rotatedCredential.credentialRowId;
+									triedApiKeys.push(apiKey);
 									logger.warn("Auto-compaction hit a usage limit, retrying on another credential", {
 										error: message,
 										model: `${candidate.provider}/${candidate.id}`,
@@ -29782,7 +29787,11 @@ export class AgentSession {
 								lastError = error;
 								previousCandidate = candidate;
 								previousFailure = error;
-								candidateFailures.push({ model: `${candidate.provider}/${candidate.id}`, message });
+								candidateFailures.push({
+									model: `${candidate.provider}/${candidate.id}`,
+									message,
+									credentials: triedApiKeys,
+								});
 								break;
 							}
 
@@ -29809,7 +29818,11 @@ export class AgentSession {
 									lastError = error;
 									previousCandidate = candidate;
 									previousFailure = error;
-									candidateFailures.push({ model: `${candidate.provider}/${candidate.id}`, message });
+									candidateFailures.push({
+										model: `${candidate.provider}/${candidate.id}`,
+										message,
+										credentials: triedApiKeys,
+									});
 									break; // Exit retry loop, continue to next candidate
 								}
 								// No more candidates - we have to wait

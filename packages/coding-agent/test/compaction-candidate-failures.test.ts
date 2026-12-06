@@ -199,11 +199,15 @@ describe("describeCompactionCandidateFailures", () => {
 		expect(error.message).toContain("[credential details withheld]");
 	});
 
-	it("withholds an unlabelled alphabetic-only key echoed in a multi-line provider error", () => {
+	it("withholds the candidate's own alphabetic-only key echoed in a multi-line provider error", () => {
 		const key = "qwertyuiopasdfghjklzxcvbnm";
 		const error = describeCompactionCandidateFailures(
 			[
-				{ model: "p/a", message: `upstream rejected the request\nreceived ${key}\nretry later` },
+				{
+					model: "p/a",
+					message: `upstream rejected the request\nreceived ${key}\nretry later`,
+					credentials: [key],
+				},
 				{ model: "p/b", message: "Model p/b does not support thinking" },
 			],
 			new Error("final"),
@@ -214,7 +218,7 @@ describe("describeCompactionCandidateFailures", () => {
 	});
 
 	it("withholds a 16-character unlabelled key and keeps the reason after punctuation-only key prose", () => {
-		const key = "qwertyuiopasdfgh";
+		const key = "qwertyu1opasdfgh";
 		const error = describeCompactionCandidateFailures(
 			[
 				{ model: "p/a", message: `Provider failure:\n${key}` },
@@ -225,6 +229,26 @@ describe("describeCompactionCandidateFailures", () => {
 		expect(error.message).not.toContain(key);
 		expect(error.message).toContain("  p/a: Provider failure: [credential details withheld]");
 		expect(error.message).toContain("  p/b: Request rejected for this account key. Check provider policy");
+	});
+
+	it("withholds any candidate's configured key by value, whatever its shape, and keeps error identifiers", () => {
+		const custom = "ABCD-EFGH-IJKL-MNOP";
+		const error = describeCompactionCandidateFailures(
+			[
+				{ model: "p/a", message: `upstream failed\n${custom}\nretry`, credentials: [custom] },
+				{ model: "p/b", message: `peer echoed ${custom}`, credentials: ["other-candidate-key"] },
+				{ model: "p/c", message: "ServiceUnavailableException: upstream unavailable; retry later" },
+			],
+			new Error("final"),
+		);
+		expect(error.message).not.toContain("ABCD");
+		expect(error.message).not.toContain("MNOP");
+		expect(error.message).toContain("  p/a: upstream failed [credential details withheld]");
+		expect(error.message).toContain("  p/b: peer echoed [credential details withheld]");
+		expect(error.message).toContain("  p/c: ServiceUnavailableException: upstream unavailable; retry later");
+		expect(error).toBeInstanceOf(CompactionCandidatesFailedError);
+		for (const failure of (error as CompactionCandidatesFailedError).failures)
+			expect(Object.keys(failure).sort()).toEqual(["message", "model"]);
 	});
 
 	it("redacts quoted Basic and Bearer values", () => {

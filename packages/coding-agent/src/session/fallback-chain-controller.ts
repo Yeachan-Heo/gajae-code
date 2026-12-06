@@ -268,6 +268,11 @@ export function compactionRetryDelay(
 export interface CompactionCandidateFailure {
 	readonly model: string;
 	readonly message: string;
+	/**
+	 * Credentials this candidate was tried with. Their exact values are withheld from the displayed reason
+	 * whatever their shape; never stored on the resulting error.
+	 */
+	readonly credentials?: readonly string[];
 }
 
 const COMPACTION_FAILURE_REASON_MAX_LENGTH = 512;
@@ -307,12 +312,14 @@ const CREDENTIAL_PROSE_WORDS = new Set([
 const TOKEN_RUN_PATTERN = /[A-Za-z0-9_+/=-]+/g;
 /**
  * Shortest unlabelled run treated as a credential. 16 is the shortest body any vendor rule in the shared
- * redactor accepts (`sk_live_…{16,}`); English words and error codes are split or shorter.
+ * redactor accepts (`sk_live_…{16,}`).
  */
 const UNLABELLED_CREDENTIAL_MIN_LENGTH = 16;
 const UNLABELLED_CREDENTIAL_PATTERN = new RegExp(
-	`(?=[A-Za-z0-9]*[A-Za-z])[A-Za-z0-9]{${UNLABELLED_CREDENTIAL_MIN_LENGTH},}`,
+	`(?=[A-Za-z0-9]*[A-Za-z])(?=[A-Za-z0-9]*\\d)[A-Za-z0-9]{${UNLABELLED_CREDENTIAL_MIN_LENGTH},}`,
 );
+/** Configured credentials shorter than this are test placeholders; matching them would shred ordinary text. */
+const KNOWN_CREDENTIAL_MIN_LENGTH = 8;
 /** Markers left by `redactCrashSecrets` («redacted…») and by the echo/token rules above ([redacted]). */
 const CREDENTIAL_WITHHELD = "[credential details withheld]";
 const CREDENTIAL_MARKER_PATTERN = /«redacted[^»]*»|\[redacted\]/;
@@ -358,16 +365,22 @@ function decodeJsonEscapes(text: string): string {
  * single-lined and bounded. The auth-broker `cleanReason` is not used here: it drops the whole
  * message on any newline or backslash, which hid every real provider failure (#8216).
  */
-export function sanitizeCompactionCandidateFailureMessage(message: string): string {
+export function sanitizeCompactionCandidateFailureMessage(
+	message: string,
+	credentials: readonly string[] = [],
+): string {
+	// The credentials the candidate was actually called with are withheld by exact value first: no shape
+	// heuristic can tell a custom key (`ABCD-EFGH-IJKL-MNOP`, all letters, short) from ordinary text.
+	let scanned = message.slice(0, COMPACTION_FAILURE_SCAN_MAX_LENGTH);
+	for (const credential of credentials)
+		if (credential.length >= KNOWN_CREDENTIAL_MIN_LENGTH) scanned = scanned.replaceAll(credential, "[redacted]");
 	// URLs and paths are scrubbed on the raw text first: decoding `\t`/`\n` inside a raw Windows path
 	// (`C:\temp\alice`) would otherwise split it before the path scrubber sees it. They are scrubbed
 	// again after decoding for forms only the escapes hid (`https:\/\/…`).
 	// Structured credentials are redacted on the untouched input, before any rewrite: unescaping `\"`
 	// or rewriting an auth scheme, URL or path inside a JSON string value would destroy its string
 	// boundary and expose the value's suffix.
-	const decoded = decodeJsonEscapes(
-		scrubUrlsAndPaths(redactCrashSecrets(message.slice(0, COMPACTION_FAILURE_SCAN_MAX_LENGTH))),
-	);
+	const decoded = decodeJsonEscapes(scrubUrlsAndPaths(redactCrashSecrets(scanned)));
 	// Structured credential containers first: the echo rewrite below would otherwise consume their
 	// delimiters and hide them from the shared redactor.
 	const reason = redactCrashSecrets(scrubUrlsAndPaths(decoded))
@@ -384,11 +397,11 @@ export function sanitizeCompactionCandidateFailureMessage(message: string): stri
 				? `${label}${separator}[redacted]`
 				: match,
 		)
-		// Fail closed on free-form echoes: a run with an unbroken alphanumeric stretch of
-		// UNLABELLED_CREDENTIAL_MIN_LENGTH or more containing a letter is a credential, whatever precedes
-		// it. Alphabetic-only keys exist, so digits are not required; identifiers and words are split at
-		// `_`/`-`. Shorter unlabelled values cannot be told apart from words; labelled ones are caught by the
-		// echo rule above at any length.
+		// Fail closed on free-form echoes of credentials that were not configured for this candidate: an
+		// unbroken alphanumeric stretch of UNLABELLED_CREDENTIAL_MIN_LENGTH or more mixing letters and
+		// digits is a credential, whatever precedes it. All-letter runs are left alone so error identifiers
+		// (`ServiceUnavailableException`) survive; the candidate's own keys are withheld above by value and
+		// labelled values by the echo rule, at any shape.
 		.replace(TOKEN_RUN_PATTERN, token => (UNLABELLED_CREDENTIAL_PATTERN.test(token) ? "[redacted]" : token))
 		.replace(/[\u0000-\u001f\u007f-\u009f\s]+/gu, " ")
 		.trim();
@@ -448,13 +461,15 @@ export function describeCompactionCandidateFailures(
 			},
 		);
 	const first = failures[0]!;
-	const firstMessage = sanitizeCompactionCandidateFailureMessage(first.message);
+	// Every candidate's credentials are withheld from every line: a provider may echo another candidate's key.
+	const credentials = failures.flatMap(failure => failure.credentials ?? []);
+	const firstMessage = sanitizeCompactionCandidateFailureMessage(first.message, credentials);
 	const lines = failures.map(
-		failure => `  ${failure.model}: ${sanitizeCompactionCandidateFailureMessage(failure.message)}`,
+		failure => `  ${failure.model}: ${sanitizeCompactionCandidateFailureMessage(failure.message, credentials)}`,
 	);
 	return new CompactionCandidatesFailedError(
 		`${firstMessage} (${first.model}); ${failures.length} compaction candidates failed:\n${lines.join("\n")}`,
-		failures,
+		failures.map(({ model, message }) => ({ model, message })),
 		{ cause: lastError },
 	);
 }
