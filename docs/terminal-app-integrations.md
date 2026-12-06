@@ -1,14 +1,15 @@
-# Terminal app integrations (Paseo · Orca · T3 Code)
+# Terminal app integrations (Paseo · Orca · T3 Code · Herdr)
 
-GJC is a terminal-first coding agent, but it does not have to be the outermost window. Three external
-"agent shells" — desktop/mobile orchestrators that run agents for you — can drive GJC today, at three
-different levels of support.
+GJC is a terminal-first coding agent, but it does not have to be the outermost window. Four external
+"agent shells" — desktop/mobile orchestrators and agent-aware multiplexers that run agents for you —
+can host GJC today, at different levels of support.
 
 | Host | Support | How GJC is driven | Setup |
 | --- | --- | --- | --- |
 | [Paseo](https://paseo.sh) | ★★★★★ | ACP provider (`gjc acp`), managed by GJC's own installer | [`gjc setup paseo`](#paseo) |
 | [Orca](https://onorca.dev) | ★★★☆☆ | Override a built-in agent's command with `gjc`, or run `gjc` directly in the worktree terminal | [manual workaround](#orca) |
 | [T3 Code](https://t3.codes) | ★★★☆☆ (experimental) | No built-in GJC harness upstream yet; drive GJC beside it | [read this first](#t3-code) |
+| [Herdr](https://herdr.dev) | ★★★☆☆ | Run `gjc` in a Herdr pane or terminal; GJC reports its lifecycle state to Herdr automatically | [none required](#herdr) |
 
 Ratings describe how much of GJC's surface the host actually reaches — model/mode pickers, permission
 prompts, cancel semantics, session listing — not how good the host is.
@@ -267,10 +268,87 @@ modes rather than inventing CLI flags — GJC has no permission-bypass flag.
 
 ---
 
+## Herdr
+
+[Herdr](https://herdr.dev) is a terminal multiplexer that knows which panes run coding agents and what
+state each agent is in. It comes in two forms, and GJC integrates with both:
+
+- the **Herdr TUI** (`herdr`), a tmux-style multiplexer that runs inside your terminal;
+- the **Herdr desktop app**, whose terminals are run by **herdr-core** (`hc`).
+
+There is nothing to install or configure on the GJC side. Start `gjc` in a Herdr pane or terminal and
+GJC detects the host from the environment Herdr exports. It then reports its lifecycle so Herdr's
+sidebar, attention notifications, and waits see GJC as an agent instead of a plain shell.
+
+### What is reported
+
+Both integrations derive the same states from the session lifecycle:
+
+| State | When |
+| --- | --- |
+| `idle` | At startup, and whenever a turn ends and GJC waits at the input prompt |
+| `working` | While an agent turn is running |
+| `blocked` | While the `ask` tool waits for your answer (nested `ask` calls stay `blocked` until the last one returns) |
+
+The report is retracted when GJC exits, so the pane does not keep a stale state after it returns to the
+shell.
+
+### Herdr TUI vs. Herdr desktop app
+
+The two hosts use different protocols, and GJC picks the one matching the environment it was started
+in:
+
+| | Herdr TUI | Herdr desktop app (herdr-core) |
+| --- | --- | --- |
+| Detected by | `HERDR_ENV=1` plus a valid `HERDR_PANE_ID` | `HC_TERMINAL_ID` set and stdout is a TTY |
+| How GJC reports | Runs the `herdr` CLI: `herdr pane report-agent <pane> --source custom:gjc --agent gjc --state <state>` | Writes an OSC 7501 status sequence to its own terminal: `ESC ] 7501 ; state=<state>:app=gjc ESC \` |
+| Session title | Also reported as pane metadata (`herdr pane report-metadata --title`), shown on the pane border | Not reported |
+| Release on exit | `herdr pane release-agent` | `state=clear` |
+| Reports from `gjc -p` / `--mode json` | Yes, if the run owns the pane | No — only interactive sessions report, so status bytes never mix into machine-readable stdout |
+| Source | `packages/coding-agent/src/utils/herdr-pane.ts` | `packages/coding-agent/src/utils/herdr-core-status.ts` |
+
+The desktop app integration requires GJC 0.19.3 or newer. The TUI integration shipped in 0.14.0.
+
+All reporting stays on your machine: the TUI path talks to the local Herdr server over its socket
+(`HERDR_SOCKET_PATH`) through the `herdr` CLI, and the desktop app path writes to GJC's own terminal.
+Reporting is best-effort — a missing, slow, or failing Herdr never delays or fails a turn.
+
+### Starting GJC from Herdr's new-agent menu
+
+Running `gjc` in any Herdr terminal is enough for status reporting. To also list GJC in the Herdr
+desktop app's new-agent menu, add a program entry on the Herdr side. Herdr's own configuration format is
+the authority here; at the time of writing, an entry in `~/.config/herdr-app/programs.json` looks like:
+
+```json
+{ "programs": {
+    "gjc": { "name": "Gajae Code", "icon": "path/under/home/gjc.svg", "tint": true,
+             "tile": "#1c1d21", "color": "#ffffff", "run": ["gjc"] } } }
+```
+
+`icon` is resolved relative to your home folder. Keep custom icons outside Herdr's shipped `icons/`
+folder, which Herdr rewrites on start.
+
+### Troubleshooting
+
+- **GJC does not appear in the Herdr TUI sidebar.** GJC runs the `herdr` binary from `HERDR_BIN_PATH`,
+  falling back to `herdr` on `PATH`; if neither resolves, nothing is reported. Check
+  `echo $HERDR_ENV $HERDR_PANE_ID $HERDR_BIN_PATH` inside the pane.
+- **GJC does not appear in the Herdr desktop app's Agents list.** Check that `HC_TERMINAL_ID` is set in
+  that terminal, that you started GJC interactively (not `-p` or `--mode json`), and that `gjc --version`
+  is 0.19.3 or newer.
+- **A `gjc` started by another `gjc` does not report.** This is intentional on the TUI path. The session
+  that claims a pane exports `GJC_HERDR_PANE_OWNER`, and any descendant `gjc` (an agent shelling out to
+  `gjc`, a subagent, a scripted `gjc -p`) stays silent instead of taking the pane away from the session
+  you are looking at.
+
+---
+
 ## Choosing between them
 
 - Want the deepest, best-supported integration with model/mode/thinking pickers and real permission
   prompts → **Paseo**.
 - Want many GJC sessions racing in isolated worktrees with first-class diff review → **Orca**.
+- Want to watch several agents' working/idle/blocked state side by side in one terminal workspace,
+  with no setup → **Herdr**.
 - Want GJC on your phone right now → skip the host apps and use GJC's own
   [Telegram](./telegram-onboarding.md) or [bot](./bot-integration.md) surfaces.
