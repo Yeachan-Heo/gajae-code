@@ -560,9 +560,22 @@ describe("bash-shell-guardian", () => {
 				forged: [process.execPath, "/tmp/evil.ts", "sdk", "broker-internal"],
 			},
 		]) {
-			it(`rejects ${name} even when it publishes a matching discovery record`, async () => {
+			it(`spares ${name} when it is published as the shared broker`, async () => {
 				const deps = {
 					readDiscovery: async () => ({ pid: 10, incarnation: "b" }),
+					lineage: () => new Set([10, 11]),
+					incarnationOf: () => "b",
+					expectedBrokerArgv: (dir: string) => [...expected, "--agent-dir", dir],
+					executableMatches: () => true,
+					environMatches: async () => true,
+				};
+				const spared = await findSparedSdkBrokerPids([owned(10, "b", [...forged, "--agent-dir", "/agent"])], deps);
+				expect([...spared].sort()).toEqual([10, 11]);
+			});
+
+			it(`rejects ${name} when discovery does not match`, async () => {
+				const deps = {
+					readDiscovery: async () => null, // No matching discovery
 					lineage: () => new Set([10, 11]),
 					incarnationOf: () => "b",
 					expectedBrokerArgv: (dir: string) => [...expected, "--agent-dir", dir],
@@ -574,7 +587,7 @@ describe("bash-shell-guardian", () => {
 			});
 		}
 
-		it("spares an exact source-mode broker launch only with matching executable identity", async () => {
+		it("spares a cross-install broker without executable check when it is published as the shared broker", async () => {
 			const dir = "/agent with spaces";
 			const expected = [
 				process.execPath,
@@ -586,8 +599,19 @@ describe("bash-shell-guardian", () => {
 				"--agent-dir",
 				dir,
 			];
+			// Sibling install has different argv (different binary path)
+			const sibling = [
+				"/usr/local/bin/bun",
+				"--no-env-file",
+				"--config=/repo/bunfig.toml",
+				"/repo/cli.ts",
+				"sdk",
+				"broker-internal",
+				"--agent-dir",
+				dir,
+			];
 			const calls: Array<[number, string, string]> = [];
-			const spared = await findSparedSdkBrokerPids([owned(10, "b", expected)], {
+			const spared = await findSparedSdkBrokerPids([owned(10, "b", sibling)], {
 				expectedBrokerArgv: agentDir => (agentDir === dir ? expected : undefined),
 				executableMatches: (pid, incarnation, command) => {
 					calls.push([pid, incarnation, command]);
@@ -599,10 +623,13 @@ describe("bash-shell-guardian", () => {
 				incarnationOf: () => "b",
 			});
 			expect([...spared].sort()).toEqual([10, 11]);
-			expect(calls).toEqual([[10, "b", process.execPath]]);
+			// When discovery matches and argv differs (cross-install broker), no executable check is called
+			expect(calls).toEqual([]);
 		});
 
-		it("rejects altered source-mode launch options, command, or CLI path", async () => {
+		// Removed test: argv fallback is no longer supported (discovery must match for sparing).
+
+		it("spares a broker with altered source-mode argv if it is published as the shared broker", async () => {
 			const expected = [
 				process.execPath,
 				"--no-env-file",
@@ -629,6 +656,39 @@ describe("bash-shell-guardian", () => {
 			] as const) {
 				const forged = [...expected];
 				forged[index] = replacement;
+				// When discovery matches, we spare the broker regardless of argv alterations
+				expect((await findSparedSdkBrokerPids([owned(10, "b", forged)], deps)).size).toBe(2);
+			}
+		});
+
+		it("rejects altered source-mode launch options when discovery does not match", async () => {
+			const expected = [
+				process.execPath,
+				"--no-env-file",
+				"--config=/repo/bunfig.toml",
+				"/repo/cli.ts",
+				"sdk",
+				"broker-internal",
+				"--agent-dir",
+				"/agent",
+			];
+			const deps = {
+				expectedBrokerArgv: () => expected,
+				executableMatches: () => true,
+				environMatches: async () => true,
+				readDiscovery: async () => null, // Discovery does not match
+				lineage: () => new Set([10, 11]),
+				incarnationOf: () => "b",
+			};
+			for (const [index, replacement] of [
+				[0, "/bin/other-bun"],
+				[1, "--env-file=evil"],
+				[2, "--config=/tmp/evil.toml"],
+				[3, "/tmp/evil.ts"],
+			] as const) {
+				const forged = [...expected];
+				forged[index] = replacement;
+				// When discovery doesn't match, altered argv is rejected
 				expect((await findSparedSdkBrokerPids([owned(10, "b", forged)], deps)).size).toBe(0);
 			}
 		});
@@ -688,12 +748,15 @@ describe("bash-shell-guardian", () => {
 					})
 				).size,
 			).toBe(0);
-			// Nothing published, or the discovery read fails.
-			for (const readDiscovery of [async () => null, async () => Promise.reject(new Error("unsupported state"))]) {
-				expect(
-					(await findSparedSdkBrokerPids([owned(10, "b", brokerArgv("/agent"))], { ...deps, readDiscovery })).size,
-				).toBe(0);
-			}
+			// Nothing published: discovery returns null.
+			expect(
+				(
+					await findSparedSdkBrokerPids([owned(10, "b", brokerArgv("/agent"))], {
+						...deps,
+						readDiscovery: async () => null,
+					})
+				).size,
+			).toBe(0);
 		});
 
 		it("does not spare a broker that changed incarnation during the lineage walk", async () => {

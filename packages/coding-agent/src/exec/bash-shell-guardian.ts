@@ -551,20 +551,26 @@ export async function findSparedSdkBrokerPids(
 		}
 		const agentDir = sdkBrokerAgentDirFromArgs(args);
 		if (!agentDir) continue;
+
+		// Only spare brokers that are published in the discovery record.
+		// Allow discovery read failures to propagate so the bounded wrapper fails closed.
+		const discovery = await deps.readDiscovery(agentDir);
+		if (!discovery || discovery.pid !== processRef.pid || discovery.incarnation !== processRef.incarnation) continue;
+		// Fail closed if expected launch cannot be resolved.
 		const expected = deps.expectedBrokerArgv(agentDir);
-		if (!expected?.length || args.length !== expected.length || args.some((arg, index) => arg !== expected[index]))
-			continue;
-		if (!deps.executableMatches(processRef.pid, processRef.incarnation, expected[0]!)) continue;
+		if (!expected?.length) continue;
+		// Verify the published broker has no startup injection (applies to shared brokers from any installation).
 		if (!(await deps.environMatches(processRef.pid))) continue;
-		const discovery = await Promise.resolve()
-			.then(() => deps.readDiscovery(agentDir))
-			.catch(() => null);
-		if (discovery?.pid !== processRef.pid || discovery.incarnation !== processRef.incarnation) continue;
+		// Also verify executable matches if argv also matches (this installation's broker).
+		// Skip executable check for cross-install brokers where argv may differ.
+		const argvMatches = args.length === expected.length && !args.some((arg, index) => arg !== expected[index]);
+		if (argvMatches && !deps.executableMatches(processRef.pid, processRef.incarnation, expected[0]!)) continue;
 		// The lineage walk reads the root by bare pid, so only trust it if the broker
 		// still holds the same incarnation afterwards.
 		const lineage = deps.lineage(processRef.pid) ?? new Set([processRef.pid]);
-		if (deps.incarnationOf(processRef.pid) !== processRef.incarnation) continue;
-		for (const pid of lineage) spared.add(pid);
+		if (deps.incarnationOf(processRef.pid) === processRef.incarnation) {
+			for (const pid of lineage) spared.add(pid);
+		}
 	}
 	return spared;
 }
