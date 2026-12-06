@@ -3,14 +3,15 @@
  * profiles: the managed `models.profiles.list` / `models.list` queries and the in-process
  * `SdkPreferenceControls.readProfiles()` read. A profile is available only when its providers
  * are authenticated (directly, through an alternative, or through a configured proxy) and its
- * mapped models resolve the way activation would resolve them.
+ * mapped models resolve the way activation would resolve them. A credential state that could not
+ * be read is reported as unknown, never as missing.
  */
 import type { Api, Model } from "@gajae-code/ai/core";
 import {
 	getProxyRoutableProviders,
 	inspectProxyProviderId,
 	isModelProfileProxyConfigured,
-	requiresQualifiedModelProfileRoleResolution,
+	preflightModelProfileRoleBindings,
 	resolveProxyMode,
 	rewriteSelectorForProxy,
 	tryResolveProxyProviderId,
@@ -22,7 +23,7 @@ import {
 	resolveProfileBindings,
 } from "./model-profiles";
 import { isAuthenticated, kNoAuth, type ModelRegistry } from "./model-registry";
-import { resolveModelChainWithAuth, splitSelectorThinkingSuffix } from "./model-resolver";
+import { resolveModelChainWithAuth } from "./model-resolver";
 import { type ModelSelectorValue, normalizeModelSelectorValue } from "./model-selector-value";
 import type { Settings } from "./settings";
 
@@ -80,6 +81,15 @@ export interface ModelProfileAvailability {
 	available: boolean;
 	/** The model the profile's default mapping resolves to, when it has one. */
 	defaultModel?: Model<Api>;
+	/** Set when a credential lookup threw: that says nothing about whether credentials exist. */
+	indeterminate?: boolean;
+}
+
+export interface ModelProfileAuthentication {
+	/** Providers with a usable credential, or that need none. */
+	authenticated: Set<string>;
+	/** Providers whose credential state could not be read. */
+	unreadable: Set<string>;
 }
 
 export async function resolveModelProfileAvailability(
@@ -87,6 +97,16 @@ export async function resolveModelProfileAvailability(
 	profile: ModelProfileDefinition,
 	authenticatedProviders: ReadonlySet<string>,
 ): Promise<ModelProfileAvailability> {
+	let credentialLookupFailed = false;
+	const lookup = credentialLookup(context);
+	const trackedLookup: ModelProfileCredentialLookup = async (provider, sessionId, baseUrl) => {
+		try {
+			return await lookup(provider, sessionId, baseUrl);
+		} catch (error) {
+			credentialLookupFailed = true;
+			throw error;
+		}
+	};
 	if (profile.source !== "user" && inspectProxyProviderId(context.settings).status === "invalid")
 		return { available: false };
 	const proxyProvider = profile.source === "user" ? undefined : tryResolveProxyProviderId(context.settings);
@@ -112,7 +132,7 @@ export async function resolveModelProfileAvailability(
 			const credentialless =
 				proxyProvider === "opencodex" &&
 				!configuredProviders?.includes(proxyProvider) &&
-				(await credentialLookup(context)(proxyProvider, context.credentialSessionId)) === kNoAuth;
+				(await lookup(proxyProvider, context.credentialSessionId)) === kNoAuth;
 			if (!isModelProfileProxyConfigured(proxyProvider, configuredProviders, credentialless))
 				return { available: false };
 		}
@@ -120,18 +140,11 @@ export async function resolveModelProfileAvailability(
 			if (proxyProvider === undefined || !proxyAuthenticated) return { available: false };
 		}
 		const bindings = resolveProfileBindings(profile);
-		const assignments: Array<{ value: ModelSelectorValue; isDefault: boolean }> = [];
-		if (bindings.defaultSelector !== undefined) {
-			assignments.push({ value: bindings.defaultSelector, isDefault: true });
-		}
-		for (const value of Object.values(bindings.modelRoles)) assignments.push({ value, isDefault: false });
-		for (const value of Object.values(bindings.agentModelOverrides)) assignments.push({ value, isDefault: false });
 		const availableModels = context.registry.getAvailable(context.credentialSessionId);
 		const resolutionRegistry = {
 			...context.registry,
 			getAvailable: () => availableModels,
-			getApiKey: (model: Model<Api>, sessionId?: string) =>
-				credentialLookup(context)(model.provider, sessionId, model.baseUrl),
+			getApiKey: (model: Model<Api>, sessionId?: string) => trackedLookup(model.provider, sessionId, model.baseUrl),
 			resolveCanonicalModel: context.registry.resolveCanonicalModel?.bind(context.registry),
 			getCanonicalVariants: context.registry.getCanonicalVariants?.bind(context.registry),
 			getCanonicalId: context.registry.getCanonicalId?.bind(context.registry),
@@ -141,30 +154,26 @@ export async function resolveModelProfileAvailability(
 			isSelectorCircuitOpen: (selector: string, probeOwner?: string) =>
 				context.registry.isSelectorCircuitOpen?.call(context.registry, selector, probeOwner) ?? false,
 		};
+		const rewriteSelectors = (value: ModelSelectorValue): string[] => {
+			const selectors = normalizeModelSelectorValue(value).map(rewriteSelectorProvider);
+			if (proxyProvider === undefined || !proxyAuthenticated || profile.source === "user") return selectors;
+			return selectors.map(selector =>
+				rewriteSelectorForProxy(
+					selector,
+					proxyProvider,
+					proxyMode,
+					availableModels,
+					new Set(authenticatedProviders),
+					getProxyRoutableProviders(profile),
+				),
+			);
+		};
+		const rewriteBindings = (values: Record<string, ModelSelectorValue>): Record<string, ModelSelectorValue> =>
+			Object.fromEntries(Object.entries(values).map(([key, value]) => [key, rewriteSelectors(value)]));
 		let defaultModel: Model<Api> | undefined;
-		for (const assignment of assignments) {
-			let selectors = normalizeModelSelectorValue(assignment.value).map(rewriteSelectorProvider);
-			if (proxyProvider !== undefined && proxyAuthenticated && profile.source !== "user") {
-				selectors = selectors.map(selector =>
-					rewriteSelectorForProxy(
-						selector,
-						proxyProvider,
-						proxyMode,
-						availableModels,
-						new Set(authenticatedProviders),
-						getProxyRoutableProviders(profile),
-					),
-				);
-			}
-			const hasBareSelector = selectors.some(selector => {
-				const suffix = splitSelectorThinkingSuffix(selector);
-				const identity = suffix.thinkingLevel ? suffix.selector : selector;
-				return !identity.includes("/");
-			});
-			if (!assignment.isDefault && !requiresQualifiedModelProfileRoleResolution(profile) && !hasBareSelector)
-				continue;
+		if (bindings.defaultSelector !== undefined) {
 			const resolution = await resolveModelChainWithAuth(
-				selectors,
+				rewriteSelectors(bindings.defaultSelector),
 				resolutionRegistry,
 				context.resolutionSettings,
 				context.credentialSessionId,
@@ -176,18 +185,49 @@ export async function resolveModelProfileAvailability(
 				},
 			);
 			if (!resolution.model) return { available: false };
-			if (assignment.isDefault) defaultModel = resolution.model;
+			defaultModel = resolution.model;
+		}
+		// Non-default roles go through the resolution profile activation runs, so a role
+		// that activation accepts is not reported as unavailable here: qualified role
+		// selectors only have to exist in the catalog, bare ones need credentials.
+		const modelRoles = rewriteBindings(bindings.modelRoles);
+		const agentModelOverrides = rewriteBindings(bindings.agentModelOverrides);
+		if (Object.keys(modelRoles).length > 0 || Object.keys(agentModelOverrides).length > 0) {
+			await preflightModelProfileRoleBindings({
+				profile,
+				bindings: { ...bindings, modelRoles, agentModelOverrides },
+				roleCatalogModels: context.registry.getAll(context.credentialSessionId),
+				settings: context.resolutionSettings as Settings,
+				modelRegistry: withCredentialLookup(context.registry, trackedLookup),
+				sessionId: "",
+				credentialSessionId: context.credentialSessionId,
+				profileLabel: profile.displayName ?? profile.name,
+			});
 		}
 		return { available: true, defaultModel };
 	} catch {
-		return { available: false };
+		return credentialLookupFailed ? { available: false, indeterminate: true } : { available: false };
 	}
+}
+
+/**
+ * The registry the role preflight reads credentials through. Its credential lookup is the
+ * context's own, so a passive read stays passive and a lookup that throws is recorded.
+ */
+function withCredentialLookup(registry: ModelRegistry, lookup: ModelProfileCredentialLookup): ModelRegistry {
+	return new Proxy(registry, {
+		get(target, property) {
+			if (property === "getApiKeyForProvider") return lookup;
+			const member = Reflect.get(target, property, target);
+			return typeof member === "function" ? member.bind(target) : member;
+		},
+	});
 }
 
 export async function collectModelProfileAuthentication(
 	context: ModelProfileAvailabilityContext,
 	profiles: ReadonlyMap<string, ModelProfileDefinition>,
-): Promise<Set<string>> {
+): Promise<ModelProfileAuthentication> {
 	const providers = new Set<string>();
 	for (const profile of profiles.values()) {
 		for (const provider of profile.requiredProviders) providers.add(provider);
@@ -197,13 +237,16 @@ export async function collectModelProfileAuthentication(
 		for (const provider of deriveModelProfileMappedProviders(profile)) providers.add(provider);
 	}
 	const authenticated = new Set<string>();
+	const unreadable = new Set<string>();
 	await Promise.all(
 		[...providers].map(async provider => {
 			try {
 				const apiKey = await credentialLookup(context)(provider, context.credentialSessionId);
 				if (apiKey === kNoAuth || isAuthenticated(apiKey)) authenticated.add(provider);
 			} catch {
-				// A provider whose credential state cannot be read is not currently configurable.
+				// A provider whose credential state cannot be read is not currently configurable,
+				// but that is not proof it has no credentials.
+				unreadable.add(provider);
 			}
 		}),
 	);
@@ -220,23 +263,36 @@ export async function collectModelProfileAuthentication(
 		} catch {
 			// Passive availability must degrade to unavailable when proxy credential
 			// refresh/storage fails; explicit activation retains its diagnostics.
+			unreadable.add(proxyProvider);
 		}
 	}
-	return authenticated;
+	return { authenticated, unreadable };
 }
 
-/** The availability a profile catalog reports: provider requirements met and mappings resolvable. */
+/**
+ * The availability a profile catalog reports: provider requirements met and mappings resolvable.
+ * Undefined when the profile looks unavailable but a credential state it depends on could not be
+ * read: that is unknown, not missing credentials.
+ */
 export async function isModelProfileSelectable(
 	context: ModelProfileAvailabilityContext,
 	profile: ModelProfileDefinition,
-	authenticatedProviders: ReadonlySet<string>,
-): Promise<boolean> {
-	const profileAuthenticated = new Set(authenticatedProviders);
+	authentication: ModelProfileAuthentication,
+): Promise<boolean | undefined> {
+	const { authenticated, unreadable } = authentication;
+	const profileAuthenticated = new Set(authenticated);
 	const proxyProvider = profile.source === "user" ? undefined : tryResolveProxyProviderId(context.settings);
 	if (proxyProvider !== undefined && profileAuthenticated.has(proxyProvider))
 		for (const provider of getProxyRoutableProviders(profile)) profileAuthenticated.add(provider);
-	return (
-		isModelProfileProviderAvailable(profile, profileAuthenticated) &&
-		(await resolveModelProfileAvailability(context, profile, authenticatedProviders)).available
-	);
+	const resolved = await resolveModelProfileAvailability(context, profile, authenticated);
+	if (isModelProfileProviderAvailable(profile, profileAuthenticated) && resolved.available) return true;
+	const needsUnreadable =
+		unreadable.size > 0 &&
+		[
+			...profile.requiredProviders,
+			...(profile.alternativeProviderGroups ?? []).flat(),
+			...deriveModelProfileMappedProviders(profile),
+			...(proxyProvider === undefined ? [] : [proxyProvider]),
+		].some(provider => unreadable.has(provider));
+	return resolved.indeterminate || needsUnreadable ? undefined : false;
 }

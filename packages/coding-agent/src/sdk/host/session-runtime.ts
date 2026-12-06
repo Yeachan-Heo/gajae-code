@@ -20,6 +20,7 @@ import {
 import {
 	collectModelProfileAuthentication,
 	isModelProfileSelectable,
+	type ModelProfileAuthentication,
 	type ModelProfileAvailability,
 	type ModelProfileAvailabilityContext,
 	resolveModelProfileAvailability,
@@ -2424,8 +2425,9 @@ function createQuerySurface(
 		authenticatedProviders: ReadonlySet<string>,
 	): Promise<ModelProfileAvailability> =>
 		resolveModelProfileAvailability(profileAvailabilityContext(), profile, authenticatedProviders);
-	const collectProfileAuthentication = (profiles: ReadonlyMap<string, ModelProfileDefinition>): Promise<Set<string>> =>
-		collectModelProfileAuthentication(profileAvailabilityContext(), profiles);
+	const collectProfileAuthentication = (
+		profiles: ReadonlyMap<string, ModelProfileDefinition>,
+	): Promise<ModelProfileAuthentication> => collectModelProfileAuthentication(profileAvailabilityContext(), profiles);
 	const getDiff = async () => {
 		try {
 			const snapshot = await readSdkWorkingTreeDiff(ctx.cwd, {
@@ -2549,7 +2551,7 @@ function createQuerySurface(
 			if (collision) return degraded();
 			let authenticatedProviders: ReadonlySet<string>;
 			try {
-				authenticatedProviders = await collectProfileAuthentication(profiles);
+				authenticatedProviders = (await collectProfileAuthentication(profiles)).authenticated;
 			} catch {
 				// Availability join failed: degrade only the synthetic facade,
 				// retain concrete rows and the active marker readback.
@@ -2689,15 +2691,17 @@ function createQuerySurface(
 			(options.steerStatusLookup ?? (value => reconciliation.lookup("steer", value)))(selector),
 		getModelProfiles: async () => {
 			const profiles = ctx.modelRegistry.getModelProfiles();
-			const authenticatedProviders = await collectProfileAuthentication(profiles);
+			const authentication = await collectProfileAuthentication(profiles);
 			return (await Promise.all(
 				projectModelProfileCatalog(profiles, ctx.modelRegistry.getError()).map(async item => {
 					const available = await isModelProfileSelectable(
 						profileAvailabilityContext(),
 						profiles.get(item.id)!,
-						authenticatedProviders,
+						authentication,
 					);
-					return { ...item, available };
+					// A credential state that could not be read is unknown, not absent: omit the field so
+					// clients that reject only on `available === false` do not report missing credentials.
+					return available === undefined ? item : { ...item, available };
 				}),
 			)) as unknown[];
 		},

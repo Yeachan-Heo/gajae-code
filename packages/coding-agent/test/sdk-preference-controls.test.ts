@@ -292,7 +292,13 @@ describe("SDK preference controls", () => {
 			requiredProviders: ["fixture", "fixture-oauth"],
 			modelMapping: { default: "fixture/first" },
 		};
-		const keyed: ModelProfileDefinition = { ...both, name: "keyed", requiredProviders: ["fixture"] };
+		// A role named without a provider is the one mapping whose check reads a credential.
+		const keyed: ModelProfileDefinition = {
+			...both,
+			name: "keyed",
+			requiredProviders: ["fixture"],
+			modelMapping: { default: "fixture/first", executor: "first" },
+		};
 		const profiles = vi
 			.spyOn(f.registry, "getModelProfiles")
 			.mockReturnValue(new Map([both, keyed].map(definition => [definition.name, definition])));

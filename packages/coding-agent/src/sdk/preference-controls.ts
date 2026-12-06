@@ -346,13 +346,14 @@ export class SdkPreferenceControls {
 			credentialSessionId: this.#session.credentialSessionId,
 			credentials: createPassiveModelProfileCredentials(this.#registry),
 		};
-		const authenticated = await collectModelProfileAuthentication(context, definitions);
+		const authentication = await collectModelProfileAuthentication(context, definitions);
 		const result = await Promise.all(
 			catalog.map(async profile => {
 				const definition = definitions.get(profile.id)!;
 				return {
 					...profile,
-					available: await isModelProfileSelectable(context, definition, authenticated),
+					// A credential state that could not be read lists as unavailable here.
+					available: (await isModelProfileSelectable(context, definition, authentication)) ?? false,
 					roles: (["default", "image", ...ROLES] as const).map(role => {
 						const model = definition.modelMapping[role];
 						return { role, model: Array.isArray(model) ? (model[0] ?? null) : (model ?? null) };
