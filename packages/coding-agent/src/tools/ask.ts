@@ -194,17 +194,75 @@ function nonEmptyCustomInput(value: string | undefined): string | undefined {
 	return value !== undefined && value.trim().length > 0 ? value : undefined;
 }
 
+function normalizedOptionLabel(label: string): string {
+	return label
+		.trim()
+		.replace(/\s*\(Recommended\)\s*$/i, "")
+		.trim()
+		.toLowerCase();
+}
+
+/**
+ * Runtime-owned text for the option carrying `is_approval_option`. The model
+ * chooses which option grants execution, but the user always reads this fixed
+ * statement of the effect and the exact artifact it executes.
+ */
+export function executionApprovalOptionLabel(
+	stage: "ralplan" | "deep-interview",
+	presentation: Pick<ExecutionApprovalPresentation, "artifact_path">,
+): string {
+	const artifact = stage === "ralplan" ? "final plan" : "spec";
+	return `Approve: start ultragoal execution of the ${artifact} ${presentation.artifact_path}`;
+}
+
+/**
+ * Replaces the marked option's label with the runtime-owned approval text.
+ * Selections reach the runtime as labels, so every option label on a marked
+ * gate must stay distinct after the selector's own normalization; otherwise an
+ * unmarked choice could be read back as the approval choice.
+ */
+export function withExecutionApprovalOptionLabel<T extends { label: string; is_approval_option?: boolean }>(
+	options: readonly T[],
+	stage: "ralplan" | "deep-interview",
+	presentation: Pick<ExecutionApprovalPresentation, "artifact_path"> | undefined,
+): T[] {
+	if (!options.some(option => option.is_approval_option === true)) return [...options];
+	if (!presentation)
+		throw new ToolAbortError("Execution approval publication could not be authenticated before consent");
+	const approvalLabel = executionApprovalOptionLabel(stage, presentation);
+	const labeled = options.map(option =>
+		option.is_approval_option === true ? { ...option, label: approvalLabel } : option,
+	);
+	const seen = new Set<string>();
+	for (const option of labeled) {
+		const normalized = normalizedOptionLabel(option.label);
+		if (seen.has(normalized))
+			throw new ToolError(
+				"Invalid approval gate: option labels must be distinct from each other and from the runtime approval option",
+			);
+		seen.add(normalized);
+	}
+	return labeled;
+}
+
+function approvalStageOf(q: { workflowGate?: { stage: string } }): "ralplan" | "deep-interview" {
+	return q.workflowGate?.stage === "ralplan" ? "ralplan" : "deep-interview";
+}
+
 function deepInterviewExecutionTarget(
 	selectedOptions: readonly string[],
 	options: readonly { label: string; is_approval_option?: boolean }[],
+	stage: "ralplan" | "deep-interview",
+	presentation: Pick<ExecutionApprovalPresentation, "artifact_path"> | undefined,
 ): "ultragoal" | undefined {
 	if (selectedOptions.length !== 1) return undefined;
-	// The structural marker identifies the approval choice regardless of label language.
-	if (options.find(option => option.label === selectedOptions[0])?.is_approval_option === true) return "ultragoal";
-	const normalized = selectedOptions[0]
-		?.trim()
-		.replace(/\s*\(Recommended\)\s*$/i, "")
-		.toLowerCase();
+	// On a marked gate only the runtime-labelled option grants execution; the
+	// labels are distinct, so the label identifies exactly that option.
+	if (options.some(option => option.is_approval_option === true))
+		return presentation && selectedOptions[0] === executionApprovalOptionLabel(stage, presentation)
+			? "ultragoal"
+			: undefined;
+	const normalized = normalizedOptionLabel(selectedOptions[0] ?? "");
 	return normalized === "approve execution via ultragoal" ||
 		/^execute with ultragoal(?: \(only when spec is already implementation-ready and really simple\))?$/.test(
 			normalized ?? "",
@@ -935,7 +993,12 @@ export class AskTool implements AgentTool<AskParametersSchema, AskToolDetails> {
 		const deepInterviewExecution = q.workflowGate?.stage === "deep-interview" && q.workflowGate.kind === "execution";
 		const ralplanApproval = q.workflowGate?.stage === "ralplan" && q.workflowGate.kind === "approval";
 		if (!deepInterviewExecution && !ralplanApproval) return;
-		const target = deepInterviewExecutionTarget(selectedOptions, q.options);
+		const target = deepInterviewExecutionTarget(
+			selectedOptions,
+			q.options,
+			ralplanApproval ? "ralplan" : "deep-interview",
+			executionPresentation,
+		);
 		const sessionId = this.session.getSessionId?.();
 		if (!target || customInput !== undefined) {
 			if (sessionId) {
@@ -1578,7 +1641,7 @@ export class AskTool implements AgentTool<AskParametersSchema, AskToolDetails> {
 				emptyCustomAttempt?: number;
 			},
 		) => {
-			const rawOptionLabels = q.options.map(o => o.label);
+			let rawOptionLabels = q.options.map(o => o.label);
 			const recommended = validRecommendedIndex(q.recommended, rawOptionLabels.length);
 			const questionIndex = params.questions.indexOf(q);
 			logicalQuestionId = logicalQuestionIds[questionIndex];
@@ -1589,17 +1652,6 @@ export class AskTool implements AgentTool<AskParametersSchema, AskToolDetails> {
 			// Route headless asks through the SDK workflow-gate emitter; a connected
 			// SDK responder supplies the durable answer instead of an interactive UI.
 			if (gateEmitter && canUseWorkflowGate) {
-				const gateQuestion: AskGateQuestion = {
-					id: q.id,
-					question: q.question,
-					options: q.options,
-					multi: q.multi,
-					recommended,
-					deepInterview: q.deepInterview,
-					workflowGate: q.workflowGate,
-					allowEmpty: q.multi === true && params.questions.length > 1,
-					navigationLabel: questionIndex === params.questions.length - 1 ? "Done" : "Next",
-				};
 				let executionGateId: string | undefined = isExecutionApprovalQuestion
 					? `interactive-${randomUUID()}`
 					: undefined;
@@ -1621,6 +1673,21 @@ export class AskTool implements AgentTool<AskParametersSchema, AskToolDetails> {
 						);
 					}
 				}
+				const gateOptions = isExecutionApprovalQuestion
+					? withExecutionApprovalOptionLabel(q.options, approvalStageOf(q), executionPresentation)
+					: q.options;
+				rawOptionLabels = gateOptions.map(o => o.label);
+				const gateQuestion: AskGateQuestion = {
+					id: q.id,
+					question: q.question,
+					options: gateOptions,
+					multi: q.multi,
+					recommended,
+					deepInterview: q.deepInterview,
+					workflowGate: q.workflowGate,
+					allowEmpty: q.multi === true && params.questions.length > 1,
+					navigationLabel: questionIndex === params.questions.length - 1 ? "Done" : "Next",
+				};
 				// Cancellation can land during an awaited preflight; never publish a gate
 				// that would be revoked as soon as it opens.
 				if (signal?.aborted) throw new ToolAbortError("Ask input was cancelled");
@@ -1685,6 +1752,12 @@ export class AskTool implements AgentTool<AskParametersSchema, AskToolDetails> {
 						);
 					}
 				}
+				if (isExecutionApprovalQuestion)
+					rawOptionLabels = withExecutionApprovalOptionLabel(
+						q.options,
+						approvalStageOf(q),
+						executionPresentation,
+					).map(o => o.label);
 				const executionGateId: string | undefined = isExecutionApprovalQuestion
 					? `interactive-${randomUUID()}`
 					: undefined;

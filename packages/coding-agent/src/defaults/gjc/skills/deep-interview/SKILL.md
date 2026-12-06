@@ -863,7 +863,7 @@ After the spec is written, mark it `pending approval` and present execution opti
 
 **Question:** "Your spec is ready (ambiguity: {score}%). How would you like to proceed?"
 
-The actual Phase 5 `ask` question MUST include `workflowGate: { stage: "deep-interview", kind: "execution" }`. Mark the ultragoal option with `"is_approval_option": true` (and no other option) so an explicit selection creates the user-origin pending approval record; labels may be written in the user's language. Concrete `ask` input:
+The actual Phase 5 `ask` question MUST include `workflowGate: { stage: "deep-interview", kind: "execution" }`. Mark the ultragoal option with `"is_approval_option": true` (and no other option) so an explicit selection creates the user-origin pending approval record. The runtime replaces that option's label with its own fixed approval text naming the spec it executes; other labels may be written in the user's language and every option label must be distinct. Concrete `ask` input:
 
 ```json
 {

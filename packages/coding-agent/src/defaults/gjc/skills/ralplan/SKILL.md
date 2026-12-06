@@ -112,7 +112,7 @@ The consensus workflow:
    - **Approve execution via ultragoal (Recommended)** — goal-tracked autonomous execution
    - **Stop here** — keep the plan as `pending approval` and make no further changes
 
-   Set `"is_approval_option": true` on the approval option, and on no other option. Labels may be written in the user's language; the marker, not the label text, identifies the approval choice.
+   Set `"is_approval_option": true` on the approval option, and on no other option. The other labels may be written in the user's language. The runtime replaces the marked option's label with its own fixed approval text naming the plan it executes, so only that displayed choice records approval; every option label must be distinct.
 
    Always include a free-text option for the ordinary `off` approval flow. Do not stop with plain text and no `ask` in that flow; its terminal action is this `ask`.
 

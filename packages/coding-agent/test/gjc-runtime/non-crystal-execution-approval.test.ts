@@ -40,7 +40,7 @@ import {
 } from "@gajae-code/coding-agent/gjc-runtime/state-writer";
 import { initTheme } from "@gajae-code/coding-agent/modes/theme/theme";
 import { SessionManager } from "@gajae-code/coding-agent/session/session-manager";
-import { AskTool } from "@gajae-code/coding-agent/tools/ask";
+import { AskTool, executionApprovalOptionLabel } from "@gajae-code/coding-agent/tools/ask";
 
 let askInvocationCounter = 0;
 
@@ -151,8 +151,9 @@ async function ask(
 	consumeRalplan = true,
 	approvalOption: { label: string; is_approval_option?: boolean } = { label: "Approve execution via ultragoal" },
 	otherLabel = "Keep planning",
-) {
-	const label = approvalOption.label;
+	pick: (options: readonly string[]) => string = () => approvalOption.label,
+): Promise<readonly string[]> {
+	let shown: readonly string[] = [];
 	const toolCallId = `provider-${id}-${++askInvocationCounter}`;
 	const workflowGate =
 		stage === "deep-interview"
@@ -178,7 +179,11 @@ async function ask(
 		getSessionFile: () => manager.getSessionFile() ?? null,
 		getSessionSpawns: () => "*",
 	});
-	const context = { hasUI: true, ui: { select: async () => label }, abort: () => {} } as unknown as AgentToolContext;
+	const select = async (_prompt: string, options: readonly string[]) => {
+		shown = options;
+		return pick(options);
+	};
+	const context = { hasUI: true, ui: { select }, abort: () => {} } as unknown as AgentToolContext;
 	const result = await tool.execute(toolCallId, args, undefined, undefined, context);
 	manager.appendMessage({
 		role: "toolResult",
@@ -198,6 +203,7 @@ async function ask(
 		);
 		if (approval.status !== 0) throw new Error(approval.stderr || "Ralplan approval consume failed");
 	}
+	return shown;
 }
 
 function consume(cwd: string, sessionId: string) {
@@ -373,10 +379,10 @@ describe("non-Crystal user-gated execution approval", () => {
 			});
 		});
 
-		it(`${stage}: a translated approval label marked is_approval_option approves before handoff (#8145)`, async () => {
+		it(`${stage}: the marked option shows runtime approval text and selecting it approves before handoff (#8145)`, async () => {
 			await withSession(async (cwd, manager, sessionId) => {
 				await publish(cwd, sessionId, stage);
-				await ask(
+				const shown = await ask(
 					cwd,
 					manager,
 					stage,
@@ -384,8 +390,12 @@ describe("non-Crystal user-gated execution approval", () => {
 					false,
 					{ label: "ultragoal로 실행 승인 (권장)", is_approval_option: true },
 					"계속 계획하기",
+					options => options[0]!,
 				);
-				expect((await approval(cwd, sessionId, stage)).status).toBe("pending");
+				const record = await approval(cwd, sessionId, stage);
+				expect(record.status).toBe("pending");
+				expect(shown[0]).toBe(executionApprovalOptionLabel(stage, { artifact_path: record.artifact_path }));
+				expect(shown).not.toContain("ultragoal로 실행 승인 (권장)");
 				if (stage === "deep-interview") {
 					const result = await consume(cwd, sessionId);
 					expect(result.status, result.stderr).toBe(0);
@@ -393,6 +403,40 @@ describe("non-Crystal user-gated execution approval", () => {
 				const result = await handoff(cwd, sessionId, stage);
 				expect(result.status, result.stderr).toBe(0);
 				expect(JSON.parse(await fs.readFile(modeStatePath(cwd, sessionId, "ultragoal"), "utf8")).active).toBe(true);
+			});
+		});
+
+		it(`${stage}: the model-authored text of a marked option is not consent (#8145)`, async () => {
+			await withSession(async (cwd, manager, sessionId) => {
+				await publish(cwd, sessionId, stage);
+				await ask(cwd, manager, stage, "approve-report", false, { label: "Continue", is_approval_option: true });
+				expect(await Bun.file(nonCrystalExecutionApprovalRecordPath(cwd, sessionId, stage)).exists()).toBe(false);
+				expect((await handoff(cwd, sessionId, stage)).status).toBe(2);
+			});
+		});
+
+		it(`${stage}: an unmarked option sharing the marked label is rejected before display (#8145)`, async () => {
+			await withSession(async (cwd, manager, sessionId) => {
+				await publish(cwd, sessionId, stage);
+				let shown: readonly string[] = [];
+				await expect(
+					ask(
+						cwd,
+						manager,
+						stage,
+						"approve-report",
+						false,
+						{ label: "Continue", is_approval_option: true },
+						"Continue",
+						options => {
+							shown = options;
+							return options[1]!;
+						},
+					),
+				).rejects.toThrow(/duplicate option labels/);
+				expect(shown).toEqual([]);
+				expect(await Bun.file(nonCrystalExecutionApprovalRecordPath(cwd, sessionId, stage)).exists()).toBe(false);
+				expect((await handoff(cwd, sessionId, stage)).status).toBe(2);
 			});
 		});
 

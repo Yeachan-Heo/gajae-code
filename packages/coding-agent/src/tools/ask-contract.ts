@@ -215,6 +215,16 @@ function createQuestionItemSchema(deepInterviewSchema: z.ZodType<DeepInterviewMe
 							"is_approval_option marks exactly one option of a single-select ralplan approval or deep-interview execution gate",
 						path: ["options"],
 					});
+				// Reject duplicate labels on marker-bearing approval gates
+				const optionLabels = value.options.map(o => o.label);
+				const uniqueLabels = new Set(optionLabels);
+				if (uniqueLabels.size !== optionLabels.length) {
+					context.addIssue({
+						code: "custom",
+						message: "is_approval_option marker-bearing gates must not have duplicate option labels",
+						path: ["options"],
+					});
+				}
 			}
 			const labels = new Set(value.options.map(option => option.label));
 			const contract = intentContract(value.deepInterview);
@@ -299,14 +309,43 @@ const PostTopologyQuestionItem = createQuestionItemSchema(
 		.describe("required positive-round interview metadata"),
 });
 
-const OrdinaryQuestionItem = z.object({
-	id: z.string().describe("question id"),
-	question: QuestionText,
-	options: z.array(OptionItem).describe("available options"),
-	multi: z.boolean().describe("allow multiple selections").optional(),
-	recommended: z.number().describe("recommended option index").optional(),
-	workflowGate: WorkflowGateMeta.describe("optional workflow gate stage/kind override").optional(),
-});
+const OrdinaryQuestionItem = z
+	.object({
+		id: z.string().describe("question id"),
+		question: QuestionText,
+		options: z.array(OptionItem).describe("available options"),
+		multi: z.boolean().describe("allow multiple selections").optional(),
+		recommended: z.number().describe("recommended option index").optional(),
+		workflowGate: WorkflowGateMeta.describe("optional workflow gate stage/kind override").optional(),
+	})
+	.superRefine((value, context) => {
+		// Apply the same marker validation to ordinary asks as to deep-interview asks
+		const approvalOptionCount = value.options.filter(option => option.is_approval_option === true).length;
+		if (approvalOptionCount > 0) {
+			const executionGate =
+				(value.workflowGate?.stage === "ralplan" && value.workflowGate.kind === "approval") ||
+				(value.workflowGate?.stage === "deep-interview" && value.workflowGate.kind === "execution");
+			if (!executionGate || approvalOptionCount > 1 || value.multi === true)
+				context.addIssue({
+					code: "custom",
+					message:
+						"is_approval_option marks exactly one option of a single-select ralplan approval or deep-interview execution gate",
+					path: ["options"],
+				});
+		}
+		// Reject duplicate labels on marker-bearing approval gates
+		if (approvalOptionCount > 0) {
+			const labels = value.options.map(o => o.label);
+			const uniqueLabels = new Set(labels);
+			if (uniqueLabels.size !== labels.length) {
+				context.addIssue({
+					code: "custom",
+					message: "is_approval_option marker-bearing gates must not have duplicate option labels",
+					path: ["options"],
+				});
+			}
+		}
+	});
 
 export const askSchema = z.object({
 	questions: z.array(QuestionItem).min(1).describe("questions to ask"),
