@@ -251,6 +251,19 @@ describe("describeCompactionCandidateFailures", () => {
 			expect(Object.keys(failure).sort()).toEqual(["message", "model"]);
 	});
 
+	it("withholds a short configured key by value and ignores an empty one", () => {
+		const error = describeCompactionCandidateFailures(
+			[
+				{ model: "p/a", message: "gateway refused\nzq7\nretry", credentials: ["zq7"] },
+				{ model: "p/b", message: "Model p/b does not support thinking", credentials: [""] },
+			],
+			new Error("final"),
+		);
+		expect(error.message).not.toContain("zq7");
+		expect(error.message).toContain("  p/a: gateway refused [credential details withheld]");
+		expect(error.message).toContain("  p/b: Model p/b does not support thinking");
+	});
+
 	it("redacts quoted Basic and Bearer values", () => {
 		const error = describeCompactionCandidateFailures(
 			[

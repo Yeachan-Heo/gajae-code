@@ -318,8 +318,6 @@ const UNLABELLED_CREDENTIAL_MIN_LENGTH = 16;
 const UNLABELLED_CREDENTIAL_PATTERN = new RegExp(
 	`(?=[A-Za-z0-9]*[A-Za-z])(?=[A-Za-z0-9]*\\d)[A-Za-z0-9]{${UNLABELLED_CREDENTIAL_MIN_LENGTH},}`,
 );
-/** Configured credentials shorter than this are test placeholders; matching them would shred ordinary text. */
-const KNOWN_CREDENTIAL_MIN_LENGTH = 8;
 /** Markers left by `redactCrashSecrets` («redacted…») and by the echo/token rules above ([redacted]). */
 const CREDENTIAL_WITHHELD = "[credential details withheld]";
 const CREDENTIAL_MARKER_PATTERN = /«redacted[^»]*»|\[redacted\]/;
@@ -372,8 +370,9 @@ export function sanitizeCompactionCandidateFailureMessage(
 	// The credentials the candidate was actually called with are withheld by exact value first: no shape
 	// heuristic can tell a custom key (`ABCD-EFGH-IJKL-MNOP`, all letters, short) from ordinary text.
 	let scanned = message.slice(0, COMPACTION_FAILURE_SCAN_MAX_LENGTH);
-	for (const credential of credentials)
-		if (credential.length >= KNOWN_CREDENTIAL_MIN_LENGTH) scanned = scanned.replaceAll(credential, "[redacted]");
+	// Any length: a short key is still a key. A key that also occurs as ordinary text withholds more of the
+	// reason than needed (from its first occurrence on), which is the fail-closed direction.
+	for (const credential of credentials) if (credential) scanned = scanned.replaceAll(credential, "[redacted]");
 	// URLs and paths are scrubbed on the raw text first: decoding `\t`/`\n` inside a raw Windows path
 	// (`C:\temp\alice`) would otherwise split it before the path scrubber sees it. They are scrubbed
 	// again after decoding for forms only the escapes hid (`https:\/\/…`).
