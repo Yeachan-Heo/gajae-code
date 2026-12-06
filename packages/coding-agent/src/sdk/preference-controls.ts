@@ -330,10 +330,11 @@ export class SdkPreferenceControls {
 	/**
 	 * Canonical read-only profile presentation. Availability is the managed
 	 * `models.profiles.list` decision (providers authenticated directly, through an alternative or a
-	 * configured proxy, and mapped models resolvable) with one difference: a credential counts when
-	 * a usable one exists. The read resolves no key, refreshes no OAuth token and records no session
-	 * credential choice, so it never changes which credential a later request uses. It never
-	 * refreshes the registry's catalogs either.
+	 * configured proxy, and mapped models resolvable) with two differences. A credential counts when
+	 * a usable one exists: the read resolves no key, refreshes no OAuth token and records no session
+	 * credential choice, so it never changes which credential a later request uses. And a credential
+	 * state that could not be read lists as unavailable, where the managed list leaves the field
+	 * out. The read never refreshes the registry's catalogs either.
 	 */
 	async readProfiles(): Promise<SdkProfileCatalogEntry[]> {
 		this.#assertIdentity();

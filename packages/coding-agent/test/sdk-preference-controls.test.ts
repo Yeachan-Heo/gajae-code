@@ -292,7 +292,7 @@ describe("SDK preference controls", () => {
 			requiredProviders: ["fixture", "fixture-oauth"],
 			modelMapping: { default: "fixture/first" },
 		};
-		// A role named without a provider is the one mapping whose check reads a credential.
+		// A role named without a provider reads a credential through the activation role check.
 		const keyed: ModelProfileDefinition = {
 			...both,
 			name: "keyed",

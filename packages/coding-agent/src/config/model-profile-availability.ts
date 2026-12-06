@@ -4,7 +4,7 @@
  * `SdkPreferenceControls.readProfiles()` read. A profile is available only when its providers
  * are authenticated (directly, through an alternative, or through a configured proxy) and its
  * mapped models resolve the way activation would resolve them. A credential state that could not
- * be read is reported as unknown, never as missing.
+ * be read comes back as unknown; each surface decides how to show that.
  */
 import type { Api, Model } from "@gajae-code/ai/core";
 import {
