@@ -1662,6 +1662,13 @@ function mergeCompat<TBase extends object, TOverride extends object>(
 	return merged as TBase & TOverride;
 }
 
+function hasReasoningEffortMap(
+	compat: Model<Api>["compat"] | undefined,
+): compat is Model<Api>["compat"] & { reasoningEffortMap: Record<string, string> } {
+	if (!isRecord(compat) || !("reasoningEffortMap" in compat) || !isRecord(compat.reasoningEffortMap)) return false;
+	return Object.keys(compat.reasoningEffortMap).length > 0;
+}
+
 function mergeProviderCompat(
 	baseCompat: Model<Api>["compat"],
 	overrideCompat: Model<Api>["compat"],
@@ -3885,6 +3892,7 @@ export class ModelRegistry {
 	/** Merge custom models with built-in, replacing by provider+id match */
 	#mergeCustomModels(builtInModels: Model<Api>[], customModels: CustomModelOverlay[]): Model<Api>[] {
 		const merged = [...builtInModels];
+		const discoveryProviders = new Set(this.#discoveryManager.providers.map(provider => provider.provider));
 		const indexByKey = new Map<string, number>();
 		for (let i = 0; i < merged.length; i += 1) {
 			const m = merged[i];
@@ -3901,7 +3909,17 @@ export class ModelRegistry {
 				const streamIdleTimeoutMs = isRequestTransformApi(customModel.api)
 					? (customModel.streamIdleTimeoutMs ?? existingStreamIdleTimeoutMs)
 					: undefined;
-				merged[existingIndex] = enrichModelThinking({
+				// A seeded id that declares no reasoning metadata keeps the effort levels its
+				// own provider's models-list advertised; #finalizeModels rebuilds thinking
+				// from that map, as it does for discovered models without a static entry.
+				const endpointReasoningEffortMap =
+					customModel.thinking === undefined &&
+					!hasReasoningEffortMap(customModel.compat) &&
+					discoveryProviders.has(customModel.provider) &&
+					hasReasoningEffortMap(existingModel.compat)
+						? existingModel.compat.reasoningEffortMap
+						: undefined;
+				const mergedModel = {
 					...existingModelWithoutStreamIdleTimeout,
 					id: customModel.id,
 					provider: customModel.provider,
@@ -3927,7 +3945,14 @@ export class ModelRegistry {
 					requestTransform: customModel.requestTransform,
 					premiumMultiplier: customModel.premiumMultiplier ?? existingModel.premiumMultiplier,
 					...(streamIdleTimeoutMs !== undefined ? { streamIdleTimeoutMs } : {}),
-				} as Model<Api>);
+				} as Model<Api>;
+				merged[existingIndex] = endpointReasoningEffortMap
+					? ({
+							...mergedModel,
+							thinking: undefined,
+							compat: mergeCompat(mergedModel.compat, { reasoningEffortMap: endpointReasoningEffortMap }),
+						} as Model<Api>)
+					: enrichModelThinking(mergedModel);
 			} else {
 				merged.push(finalizeCustomModel(customModel, { useDefaults: true }));
 				indexByKey.set(key, merged.length - 1);
@@ -6077,6 +6102,13 @@ export class ModelRegistry {
 		let defaultEffort: string | undefined;
 
 		for (const effort of reasoningEfforts) {
+			// Entries are `{ value, default }` records or bare effort strings
+			// (e.g. `["none", "low", "high", "max"]`).
+			if (typeof effort === "string") {
+				const value = effort.toLowerCase();
+				if (value) efforts.push({ value });
+				continue;
+			}
 			if (!isRecord(effort)) continue;
 			const value = typeof effort.value === "string" ? effort.value.toLowerCase() : undefined;
 			if (!value) continue;
@@ -6085,6 +6117,10 @@ export class ModelRegistry {
 				defaultEffort = value;
 			}
 		}
+		// `none` is the endpoint's reasoning-off value, not an effort tier. When the
+		// row has no `minimal` tier, expose it as the lowest level (as the Fireworks
+		// map does with `minimal: "none"`), so disabling reasoning sends `none`.
+		const advertisesMinimal = efforts.some(e => e.value === "minimal" || e.value === "minimal-think");
 
 		if (efforts.length === 0) return undefined;
 
@@ -6100,6 +6136,9 @@ export class ModelRegistry {
 				case "minimal":
 				case "minimal-think":
 					mapped = Effort.Minimal;
+					break;
+				case "none":
+					mapped = advertisesMinimal ? undefined : Effort.Minimal;
 					break;
 				case "low":
 				case "low-think":

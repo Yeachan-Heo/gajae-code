@@ -87,6 +87,7 @@ function assertModelsConfigPath(modelsPath: string): void {
 
 export type ProviderCompatibility = "openai" | "anthropic";
 export type ProviderSetupApi = "openai-responses" | "openai-completions" | "anthropic-messages";
+type ProviderSetupInputModality = "text" | "image";
 
 export interface ProviderSetupInput {
 	compatibility?: ProviderCompatibility;
@@ -223,6 +224,8 @@ interface ProviderPreset {
 	apiKeyEnv: string;
 	models?: readonly string[];
 	modelApi?: Readonly<Record<string, ProviderSetupApi>>;
+	/** Input modalities for seeded models that have no bundled reference (e.g. image-capable ids). */
+	modelInput?: Readonly<Record<string, readonly ProviderSetupInputModality[]>>;
 	compat?: ProviderCompatConfig;
 	discovery?: ProviderDiscovery;
 	/**
@@ -563,6 +566,7 @@ function resolvePresetInput(input: ProviderSetupInput): {
 	apiKeyEnv?: string;
 	models: readonly string[];
 	modelApi?: Readonly<Record<string, ProviderSetupApi>>;
+	modelInput?: Readonly<Record<string, readonly ProviderSetupInputModality[]>>;
 	api: ProviderSetupApi;
 	compat?: ProviderCompatConfig;
 	discovery?: ProviderDiscovery;
@@ -627,11 +631,35 @@ function resolvePresetInput(input: ProviderSetupInput): {
 			input.apiKeyEnv ?? (input.apiKey === undefined && !input.keepStoredKey ? preset?.apiKeyEnv : undefined),
 		models: input.models && input.models.length > 0 ? input.models : (preset?.models ?? []),
 		modelApi: preset?.modelApi,
+		modelInput: preset?.modelInput,
 		api: preset?.api ?? input.api ?? apiForCompatibility(compatibility),
 		compat: preset?.compat,
 		discovery: preset?.discovery,
 		requestedDiscovery: input.discover === true,
 	};
+}
+
+export function validateModelInput(
+	modelInput: Readonly<Record<string, readonly string[]>> | undefined,
+	models: readonly string[],
+	presetId: string,
+): void {
+	if (!modelInput) return;
+	const modelSet = new Set(models);
+	for (const [key, value] of Object.entries(modelInput)) {
+		if (!modelSet.has(key)) {
+			throw new Error(`Provider preset '${presetId}' declares modelInput for unknown model '${key}'.`);
+		}
+		if (
+			!Array.isArray(value) ||
+			!value.includes("text") ||
+			!value.every(modality => modality === "text" || modality === "image")
+		) {
+			throw new Error(
+				`Provider preset '${presetId}' declares invalid modelInput value '${String(value)}' for model '${key}'.`,
+			);
+		}
+	}
 }
 
 export function validateModelApi(
@@ -664,6 +692,7 @@ function validateSetupInput(input: ProviderSetupInput): {
 	api: ProviderSetupApi;
 	compat?: ProviderCompatConfig;
 	modelApi?: Readonly<Record<string, ProviderSetupApi>>;
+	modelInput?: Readonly<Record<string, readonly ProviderSetupInputModality[]>>;
 	discovery?: ProviderDiscovery;
 	preset?: ProviderPreset;
 } {
@@ -708,6 +737,7 @@ function validateSetupInput(input: ProviderSetupInput): {
 	if (models.length === 0 && !discovery)
 		throw new Error("At least one model id or model discovery is required. Use --model <id> or --discover.");
 	validateModelApi(resolved.modelApi, models, resolved.preset?.id ?? resolved.providerId);
+	validateModelInput(resolved.modelInput, models, resolved.preset?.id ?? resolved.providerId);
 
 	return {
 		providerId,
@@ -718,6 +748,7 @@ function validateSetupInput(input: ProviderSetupInput): {
 		compatibility: resolved.compatibility,
 		api: resolved.api,
 		modelApi: resolved.modelApi,
+		modelInput: resolved.modelInput,
 		compat: resolved.compat,
 		discovery,
 		preset: resolved.preset,
@@ -904,7 +935,12 @@ export async function addApiCompatibleProvider(input: ProviderSetupInput): Promi
 			? {
 					models: validated.models.map(id => {
 						const api = validated.modelApi?.[id];
-						return api ? { id, api } : { id };
+						const modelInput = validated.modelInput?.[id];
+						return {
+							id,
+							...(api ? { api } : {}),
+							...(modelInput ? { input: [...modelInput] } : {}),
+						};
 					}),
 				}
 			: {}),
