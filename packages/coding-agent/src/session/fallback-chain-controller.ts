@@ -1,5 +1,6 @@
 import type { FallbackTriggerClass } from "@gajae-code/ai/utils/fallback-transport";
-import { redactCrashSecrets, replaceAbsolutePaths } from "@gajae-code/utils";
+import { replaceAbsolutePaths } from "@gajae-code/utils/crash-fingerprint";
+import { redactCrashSecrets } from "@gajae-code/utils/crash-redaction";
 
 /** Immutable configured fallback intent. Transient attempt state never belongs here. */
 export interface ConfiguredFallbackChain {
@@ -363,10 +364,11 @@ export function sanitizeCompactionCandidateFailureMessage(message: string): stri
 				? `${label}${separator}[redacted]`
 				: match,
 		)
-		// Fail closed on free-form echoes: a run with a 20+ alphanumeric stretch that mixes letters and
-		// digits is a credential, whatever label precedes it.
+		// Fail closed on free-form echoes: a run with a 20+ alphanumeric stretch containing a letter is a
+		// credential, whatever label precedes it. Alphabetic-only keys exist, so digits are not required;
+		// identifiers and words are split at `_`/`-`, so ordinary error codes stay below the bound.
 		.replace(TOKEN_RUN_PATTERN, token =>
-			/[A-Za-z0-9]{20,}/.test(token) && /[a-z]/i.test(token) && /\d/.test(token) ? "[redacted]" : token,
+			/(?=[A-Za-z0-9]*[A-Za-z])[A-Za-z0-9]{20,}/.test(token) ? "[redacted]" : token,
 		)
 		.replace(/[\u0000-\u001f\u007f-\u009f\s]+/gu, " ")
 		.trim();

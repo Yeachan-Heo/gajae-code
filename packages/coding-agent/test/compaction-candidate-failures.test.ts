@@ -199,6 +199,20 @@ describe("describeCompactionCandidateFailures", () => {
 		expect(error.message).toContain("[credential details withheld]");
 	});
 
+	it("withholds an unlabelled alphabetic-only key echoed in a multi-line provider error", () => {
+		const key = "qwertyuiopasdfghjklzxcvbnm";
+		const error = describeCompactionCandidateFailures(
+			[
+				{ model: "p/a", message: `upstream rejected the request\nreceived ${key}\nretry later` },
+				{ model: "p/b", message: "Model p/b does not support thinking" },
+			],
+			new Error("final"),
+		);
+		expect(error.message).not.toContain(key);
+		expect(error.message).toContain("upstream rejected the request received [credential details withheld]");
+		expect(error.message).toContain("does not support thinking");
+	});
+
 	it("redacts quoted Basic and Bearer values", () => {
 		const error = describeCompactionCandidateFailures(
 			[
@@ -238,7 +252,7 @@ describe("describeCompactionCandidateFailures", () => {
 
 	it("caps the reason length when a credential is withheld after a long prefix", () => {
 		const error = describeCompactionCandidateFailures(
-			[{ model: "p/a", message: `${"x".repeat(5000)} API key foo` }],
+			[{ model: "p/a", message: `${"word ".repeat(1000)}API key foo` }],
 			new Error("final"),
 		);
 		const line = error.message.split("\n").find(entry => entry.startsWith("  p/a: "));
