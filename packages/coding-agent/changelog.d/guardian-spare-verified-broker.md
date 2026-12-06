@@ -1,5 +1,4 @@
 ### Fixed
 
-- **Cross-install broker sparing**: Fixed cleanup behavior to spare published shared brokers started by sibling GJC installations with different binary paths. The guardian now only requires discovery record matching and environment verification (no preload injection), skipping strict argv verification for cross-install brokers while still verifying executable identity when argv matches this installation's broker.
 - **Darwin broker cleanup environment filtering**: Fixed false positive that rejected benign `DYLD_PRINT_LIBRARIES` diagnostic variable by replacing wildcard DYLD match with explicit code-loading variables (`DYLD_INSERT_LIBRARIES`, `DYLD_LIBRARY_PATH`, `DYLD_FRAMEWORK_PATH`, `DYLD_FALLBACK_LIBRARY_PATH`, `DYLD_FALLBACK_FRAMEWORK_PATH`, `DYLD_VERSIONED_LIBRARY_PATH`, `DYLD_VERSIONED_FRAMEWORK_PATH`, `DYLD_ROOT_PATH`, `DYLD_IMAGE_SUFFIX`, `DYLD_SHARED_CACHE_DIR`, `DYLD_SHARED_REGION`).
 - **Darwin ps probe false positive**: Fixed environment scan that could mistake broker argv for an injection variable by running separate `ps` probes (with and without `-E` flag) and scanning only the environment part.
