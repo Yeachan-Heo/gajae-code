@@ -338,6 +338,27 @@ describe("signed model preset registry", () => {
 		expect(fetchImpl).not.toHaveBeenCalled();
 	});
 
+	test("accepts signed rows for a retired API and drops them from the loaded presets", async () => {
+		// Signed revision 7 still carries `google-gemini-cli` rows after #8197 removed the
+		// provider; rejecting them failed signature-intact acceptance of the whole revision.
+		const data = await fixture();
+		const registry = signedRegistry(
+			data.privateKey,
+			1,
+			[registryProfile("remote")],
+			[
+				registryPreset("remote-model"),
+				{ ...registryPreset("gemini-retired"), provider: "google-gemini-cli", api: "google-gemini-cli" as never },
+			],
+		);
+		expect(await accept(data, registry)).toMatchObject({ status: "updated", revision: 1 });
+		const accepted = loadAcceptedModelPresetRegistry(data.agentDir, {});
+		expect(accepted.profiles.get("remote")?.source).toBe("registry");
+		expect(accepted.presets.map(preset => preset.id)).toContain("remote-model");
+		expect(accepted.presets.some(preset => preset.api === ("google-gemini-cli" as never))).toBe(false);
+		expect(data.run(() => getModelPresetRegistryStatus({ agentDir: data.agentDir })).cacheHealth).toBe("valid");
+	});
+
 	test("accepts the exact signed manifest/snapshot/content contract and merges embedded < registry < user", async () => {
 		const data = await fixture();
 		const registry = signedRegistry(

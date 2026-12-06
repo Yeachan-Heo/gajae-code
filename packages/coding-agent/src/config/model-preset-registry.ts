@@ -364,6 +364,13 @@ const ThinkingSchema = z
 		}
 	});
 const LongContextPricingSchema = z.object({ threshold: z.number().int().positive(), cost: CostSchema }).strict();
+/**
+ * An API the client no longer implements (removed in #8197) that signed
+ * registry revisions still carry. Signed rows must keep validating so the manifest signature and
+ * content digests stay checkable; the rows are dropped after verification, in
+ * `generationPresets`, because no provider can serve them.
+ */
+const RETIRED_REGISTRY_PRESET_API = "google-gemini-cli";
 const RegistryPresetSchema = z
 	.object({
 		id: z.string().min(1).max(192).regex(PRESET_IDENTIFIER_PATTERN),
@@ -376,6 +383,7 @@ const RegistryPresetSchema = z
 			"bedrock-converse-stream",
 			"cursor-agent",
 			"devin-acp",
+			RETIRED_REGISTRY_PRESET_API,
 			"google-generative-ai",
 			"google-vertex",
 			"kiro-codewhisperer-stream",
@@ -1636,7 +1644,9 @@ function generationProfiles(generation: AcceptedGeneration): Map<string, ModelPr
 	);
 }
 function generationPresets(generation: AcceptedGeneration): Model<Api>[] {
-	return [...generation.retainedPresets, ...generation.presets.presets].map(preset => ({ ...preset }) as Model<Api>);
+	return [...generation.retainedPresets, ...generation.presets.presets]
+		.filter(preset => preset.api !== RETIRED_REGISTRY_PRESET_API)
+		.map(preset => ({ ...preset }) as Model<Api>);
 }
 
 function acceptedRegistryFromState(
