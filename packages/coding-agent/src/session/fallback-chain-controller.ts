@@ -1,6 +1,7 @@
 import type { FallbackTriggerClass } from "@gajae-code/ai/utils/fallback-transport";
 import { replaceAbsolutePaths } from "@gajae-code/utils/crash-fingerprint";
 import { redactCrashSecrets } from "@gajae-code/utils/crash-redaction";
+import { sanitizeDisplayLine } from "@gajae-code/utils/sanitize-text";
 
 /** Immutable configured fallback intent. Transient attempt state never belongs here. */
 export interface ConfiguredFallbackChain {
@@ -401,16 +402,19 @@ export function sanitizeCompactionCandidateFailureMessage(
 		// digits is a credential, whatever precedes it. All-letter runs are left alone so error identifiers
 		// (`ServiceUnavailableException`) survive; the candidate's own keys are withheld above by value and
 		// labelled values by the echo rule, at any shape.
-		.replace(TOKEN_RUN_PATTERN, token => (UNLABELLED_CREDENTIAL_PATTERN.test(token) ? "[redacted]" : token))
+		.replace(TOKEN_RUN_PATTERN, token => (UNLABELLED_CREDENTIAL_PATTERN.test(token) ? "[redacted]" : token));
+	// The reason is rendered as one warning row: drop ANSI, controls and bidi format characters that could
+	// reorder it visually, then fold every whitespace run.
+	const display = sanitizeDisplayLine(reason)
 		.replace(/[\u0000-\u001f\u007f-\u009f\s]+/gu, " ")
 		.trim();
-	if (!reason) return "Compaction candidate failed.";
+	if (!display) return "Compaction candidate failed.";
 	// Fail closed after the first credential: partial in-place redaction has repeatedly let a secret's
 	// remainder through when a rewrite moved its boundary (escaped quotes, escaped keys, scheme pairs).
 	// Text before the first detected credential is kept; everything from it on is withheld.
-	const credentialAt = reason.search(CREDENTIAL_MARKER_PATTERN);
-	const withheld = credentialAt < 0 ? undefined : reason.slice(0, credentialAt).trimEnd();
-	const kept = withheld ?? reason;
+	const credentialAt = display.search(CREDENTIAL_MARKER_PATTERN);
+	const withheld = credentialAt < 0 ? undefined : display.slice(0, credentialAt).trimEnd();
+	const kept = withheld ?? display;
 	const suffix = withheld === undefined ? "" : withheld ? ` ${CREDENTIAL_WITHHELD}` : CREDENTIAL_WITHHELD;
 	// The display cap covers the withheld form too: the first reason is shown twice in the aggregate.
 	const budget = COMPACTION_FAILURE_REASON_MAX_LENGTH - suffix.length;

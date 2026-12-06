@@ -165,6 +165,31 @@ describe("AgentSession oversized auto-maintenance guard", () => {
 		for (const secret of ["ABCD", "MNOP", "wxyz", "plain-letters"]) expect(errorMessage).not.toContain(secret);
 	});
 
+	it("withholds the failed candidate's key from the fallback substitution notice", async () => {
+		const fallback = getBundledModel("openai-codex", "gpt-5.4-mini");
+		if (!fallback) throw new Error("Expected bundled fallback model to exist");
+		authStorage.setRuntimeApiKey("anthropic", "ABCD-EFGH-IJKL-MNOP");
+		authStorage.setRuntimeApiKey(fallback.provider, "fallback-key");
+		session.settings.setModelRole("default", `${fallback.provider}/${fallback.id}`);
+		appendConversation("notice-key");
+		const notices: string[] = [];
+		session.subscribe(event => {
+			if (event.type === "notice" && event.source === "compaction-recovery" && event.message)
+				notices.push(event.message);
+		});
+		vi.spyOn(compactionModule, "compact").mockImplementation(async (_preparation, _model, apiKey) => {
+			throw new Error(`upstream gateway returned 502\n${apiKey}\n\u202Eretry later`);
+		});
+
+		await session.runIdleCompaction();
+
+		expect(notices.length).toBeGreaterThan(0);
+		for (const notice of notices) {
+			for (const secret of ["ABCD", "MNOP"]) expect(notice).not.toContain(secret);
+			expect(notice).toContain("upstream gateway returned 502 [credential details withheld]");
+		}
+	});
+
 	it("latches the skip when every candidate overflowed", async () => {
 		const fallback = getBundledModel("openai-codex", "gpt-5.4-mini");
 		if (!fallback) throw new Error("Expected bundled fallback model to exist");

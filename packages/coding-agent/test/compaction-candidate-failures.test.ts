@@ -264,6 +264,19 @@ describe("describeCompactionCandidateFailures", () => {
 		expect(error.message).toContain("  p/b: Model p/b does not support thinking");
 	});
 
+	it("strips bidi format controls from the displayed reason", () => {
+		const error = describeCompactionCandidateFailures(
+			[
+				{ model: "p/a", message: "upstream\n\u202Edeliaf\u202C request" },
+				{ model: "p/b", message: "\u2066isolated\u2069 failure" },
+			],
+			new Error("final"),
+		);
+		expect(error.message).not.toMatch(/[\u061C\u200E\u200F\u202A-\u202E\u2066-\u2069]/u);
+		expect(error.message).toContain("  p/a: upstream deliaf request");
+		expect(error.message).toContain("  p/b: isolated failure");
+	});
+
 	it("redacts quoted Basic and Bearer values", () => {
 		const error = describeCompactionCandidateFailures(
 			[

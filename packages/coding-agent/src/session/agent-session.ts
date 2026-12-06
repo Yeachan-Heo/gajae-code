@@ -28869,17 +28869,20 @@ export class AgentSession {
 		}
 		return "configured compaction fallback";
 	}
-	#compactionFailureReason(error: unknown): string {
-		const message = sanitizeCompactionCandidateFailureMessage(error instanceof Error ? error.message : String(error));
-		if (/stream stalled while waiting for the next event/i.test(message)) {
+	#compactionFailureReason(error: unknown, credentials: readonly string[]): string {
+		// Classify on the raw text (never displayed); the sanitized form's own withheld marker would
+		// otherwise read as a credential failure.
+		const raw = error instanceof Error ? error.message : String(error);
+		if (/stream stalled while waiting for the next event/i.test(raw)) {
 			return "SSE stream stalled while waiting for the next event";
 		}
-		if (/timed? out while waiting for the first event/i.test(message)) {
+		if (/timed? out while waiting for the first event/i.test(raw)) {
 			return "SSE stream timed out while waiting for the first event";
 		}
-		if (/auth_unavailable|no auth available|credential/i.test(message)) {
+		if (/auth_unavailable|no auth available|credential/i.test(raw)) {
 			return "candidate credentials unavailable";
 		}
+		const message = sanitizeCompactionCandidateFailureMessage(raw, credentials);
 		return message.length > 160 ? `${message.slice(0, 157)}...` : message;
 	}
 	async #emitCompactionModelSubstitution(from: Model, to: Model, reason: string): Promise<void> {
@@ -29002,6 +29005,8 @@ export class AgentSession {
 		candidate: Model,
 		previousCandidate: Model | undefined,
 		previousFailure: unknown,
+		/** Keys the previous candidate was called with; withheld by value from the substitution notice. */
+		previousCredentials: readonly string[] = [],
 	): Promise<
 		| { apiKey: string; credentialRowId: number | undefined; authError?: undefined }
 		| { apiKey: undefined; authError: Error }
@@ -29085,7 +29090,7 @@ export class AgentSession {
 			await this.#emitCompactionModelSubstitution(
 				previousCandidate,
 				candidate,
-				this.#compactionFailureReason(previousFailure),
+				this.#compactionFailureReason(previousFailure, previousCredentials),
 			);
 		}
 		return { apiKey, credentialRowId: resolved.credentialRowId, authError: undefined };
@@ -29696,7 +29701,13 @@ export class AgentSession {
 				let previousFailure: unknown;
 
 				for (const candidate of candidates) {
-					const resolved = await this.#resolveCompactionCandidate(candidate, previousCandidate, previousFailure);
+					const resolved = await this.#resolveCompactionCandidate(
+						candidate,
+						previousCandidate,
+						previousFailure,
+						// Every previousFailure assignment in this loop records the same failure here.
+						candidateFailures.at(-1)?.credentials,
+					);
 					if (resolved.apiKey === undefined) {
 						lastError = resolved.authError;
 						previousCandidate = candidate;
