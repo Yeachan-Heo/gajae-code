@@ -370,20 +370,30 @@ export function sanitizeCompactionCandidateFailureMessage(
 ): string {
 	// The credentials the candidate was actually called with are withheld by exact value first: no shape
 	// heuristic can tell a custom key (`ABCD-EFGH-IJKL-MNOP`, all letters, short) from ordinary text.
-	let scanned = message.slice(0, COMPACTION_FAILURE_SCAN_MAX_LENGTH);
 	// Any length: a short key is still a key. A key that also occurs as ordinary text withholds more of the
 	// reason than needed (from its first occurrence on), which is the fail-closed direction.
-	for (const credential of credentials) if (credential) scanned = scanned.replaceAll(credential, "[redacted]");
+	const withholdKnown = (text: string): string => {
+		for (const credential of credentials) if (credential) text = text.replaceAll(credential, "[redacted]");
+		return text;
+	};
+	const scanned = withholdKnown(message.slice(0, COMPACTION_FAILURE_SCAN_MAX_LENGTH));
 	// URLs and paths are scrubbed on the raw text first: decoding `\t`/`\n` inside a raw Windows path
 	// (`C:\temp\alice`) would otherwise split it before the path scrubber sees it. They are scrubbed
 	// again after decoding for forms only the escapes hid (`https:\/\/…`).
 	// Structured credentials are redacted on the untouched input, before any rewrite: unescaping `\"`
 	// or rewriting an auth scheme, URL or path inside a JSON string value would destroy its string
 	// boundary and expose the value's suffix.
-	const decoded = decodeJsonEscapes(scrubUrlsAndPaths(redactCrashSecrets(scanned)));
+	// Every normalization that can rejoin characters happens here, before the credential checks below run
+	// again: JSON escapes are decoded (`\u006d` -> `m`), and the text is reduced to one display row with
+	// ANSI, controls and every format character (bidi controls, zero-width joiners and spaces) removed, so
+	// an echoed key split by one of them is whole again when it is checked.
+	const decoded = sanitizeDisplayLine(decodeJsonEscapes(scrubUrlsAndPaths(redactCrashSecrets(scanned)))).replace(
+		/\p{Cf}/gu,
+		"",
+	);
 	// Structured credential containers first: the echo rewrite below would otherwise consume their
 	// delimiters and hide them from the shared redactor.
-	const reason = redactCrashSecrets(scrubUrlsAndPaths(decoded))
+	const reason = redactCrashSecrets(scrubUrlsAndPaths(withholdKnown(decoded)))
 		.replace(ECHOED_CREDENTIAL_PATTERN, (match, label: string, separator: string, value: string) =>
 			// Fail closed: the word after key, secret, password or credential wording is redacted even
 			// when short ("Invalid API key foo"), unless it is a sentence function word ("credentials
@@ -403,11 +413,8 @@ export function sanitizeCompactionCandidateFailureMessage(
 		// (`ServiceUnavailableException`) survive; the candidate's own keys are withheld above by value and
 		// labelled values by the echo rule, at any shape.
 		.replace(TOKEN_RUN_PATTERN, token => (UNLABELLED_CREDENTIAL_PATTERN.test(token) ? "[redacted]" : token));
-	// The reason is rendered as one warning row: drop ANSI, controls and bidi format characters that could
-	// reorder it visually, then fold every whitespace run.
-	const display = sanitizeDisplayLine(reason)
-		.replace(/[\u0000-\u001f\u007f-\u009f\s]+/gu, " ")
-		.trim();
+	// The reason is rendered as one warning row; it was display-sanitized above, so only whitespace folds.
+	const display = reason.replace(/[\u0000-\u001f\u007f-\u009f\s]+/gu, " ").trim();
 	if (!display) return "Compaction candidate failed.";
 	// Fail closed after the first credential: partial in-place redaction has repeatedly let a secret's
 	// remainder through when a rewrite moved its boundary (escaped quotes, escaped keys, scheme pairs).

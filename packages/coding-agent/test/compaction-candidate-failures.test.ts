@@ -277,6 +277,25 @@ describe("describeCompactionCandidateFailures", () => {
 		expect(error.message).toContain("  p/b: isolated failure");
 	});
 
+	it("withholds a configured key that only appears once escapes or format characters are removed", () => {
+		const key = "zyxwvutsrqponm";
+		const error = describeCompactionCandidateFailures(
+			[
+				{
+					model: "p/a",
+					message: `upstream failed\\n${key.slice(0, -1)}\\u006d\nretry`,
+					credentials: [key],
+				},
+				{ model: "p/b", message: `upstream failed\nzyxw\u202Evuts\u200Brqponm\nretry`, credentials: [key] },
+				{ model: "p/c", message: "upstream failed\nab12cd34\u200Bef56gh78\nretry" },
+			],
+			new Error("final"),
+		);
+		for (const fragment of ["zyxw", "rqponm", "ab12", "gh78"]) expect(error.message).not.toContain(fragment);
+		for (const model of ["p/a", "p/b", "p/c"])
+			expect(error.message).toContain(`  ${model}: upstream failed [credential details withheld]`);
+	});
+
 	it("redacts quoted Basic and Bearer values", () => {
 		const error = describeCompactionCandidateFailures(
 			[
