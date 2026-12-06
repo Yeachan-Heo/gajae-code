@@ -3,7 +3,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { clampThinkingLevelForModel, Effort, getSupportedEfforts } from "@gajae-code/ai";
-import { getAgentDbPath, getAgentDir, logger, setAgentDir } from "@gajae-code/utils";
+import { getAgentDbPath, getAgentDir, hookFetch, logger, setAgentDir } from "@gajae-code/utils";
 import { YAML } from "bun";
 import { parseSetupArgs } from "../src/cli/setup-cli";
 import { prepareModelProfileActivation } from "../src/config/model-profile-activation";
@@ -644,6 +644,75 @@ describe("provider onboarding setup core", () => {
 		expect(result.modelIds).toEqual([]);
 		expect(formatProviderSetupResult(result)).toContain("Models: discovered automatically");
 		expect(provider?.models).toBeUndefined();
+	});
+
+	it("adds Impact Relay with automatic discovery and Claude ids pinned to Chat Completions", async () => {
+		const modelsPath = await tempModelsPath();
+		const result = await addApiCompatibleProvider({ preset: "impact-relay", modelsPath });
+		const parsed = YAML.parse(await Bun.file(modelsPath).text()) as {
+			providers?: Record<
+				string,
+				{
+					baseUrl?: string;
+					api?: string;
+					apiKeyEnv?: string;
+					discovery?: unknown;
+					compat?: Record<string, unknown>;
+					models?: Array<{ id: string }>;
+				}
+			>;
+		};
+		const provider = parsed.providers?.["impact-relay"];
+
+		expect(result.providerId).toBe("impact-relay");
+		expect(result.presetName).toBe("Impact Relay");
+		expect(provider).toMatchObject({
+			baseUrl: "https://api.impact-relay.com/v1",
+			api: "openai-completions",
+			apiKeyEnv: "IMPACT_API_KEY",
+			discovery: { type: "openai-models-list", apiByModelPrefix: { claude: "openai-completions" } },
+		});
+		expect(provider?.compat).toBeUndefined();
+		expect(result.modelIds).toEqual([]);
+		expect(formatProviderSetupResult(result)).toContain("Models: discovered automatically");
+		expect(provider?.models).toBeUndefined();
+		expect(findProviderPreset("impactrelay")?.id).toBe("impact-relay");
+	});
+
+	it("routes discovered Impact Relay Claude ids through Chat Completions", async () => {
+		const modelsPath = await tempModelsPath();
+		await addApiCompatibleProvider({ preset: "impact-relay", modelsPath });
+		const authStorage = await AuthStorage.create(path.join(tempRoot!, "auth.db"));
+		authStorage.setRuntimeApiKey("impact-relay", "test-key");
+		using _hook = hookFetch(input => {
+			const url = String(input);
+			if (url !== "https://api.impact-relay.com/v1/models") {
+				throw new Error(`Unexpected URL: ${url}`);
+			}
+			// Row shapes copied from the live catalog: Claude rows carry
+			// `owned_by: anthropic`, which auto-detection maps to Anthropic Messages.
+			return new Response(
+				JSON.stringify({
+					object: "list",
+					data: [
+						{ id: "gpt-6.2-sol", object: "model", owned_by: "openai" },
+						{ id: "claude-sonnet-5-5", object: "model", owned_by: "anthropic" },
+						{ id: "deepseek-v4.1-flash-free", object: "model", owned_by: "free" },
+					],
+				}),
+				{ status: 200, headers: { "Content-Type": "application/json" } },
+			);
+		});
+		try {
+			const registry = new ModelRegistry(authStorage, modelsPath);
+			await registry.refreshProvider("impact-relay");
+
+			expect(registry.find("impact-relay", "claude-sonnet-5-5")?.api).toBe("openai-completions");
+			expect(registry.find("impact-relay", "gpt-6.2-sol")?.api).toBe("openai-completions");
+			expect(registry.find("impact-relay", "deepseek-v4.1-flash-free")?.api).toBe("openai-completions");
+		} finally {
+			authStorage.close();
+		}
 	});
 
 	it("loads the generated Alibaba Token Plan config into ModelRegistry with per-model routing and exact profile efforts", async () => {
