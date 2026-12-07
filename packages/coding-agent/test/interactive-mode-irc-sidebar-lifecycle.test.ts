@@ -6,10 +6,12 @@ import { initTheme } from "@gajae-code/coding-agent/modes/theme/theme";
 import { TempDir } from "@gajae-code/utils";
 import { ModelRegistry } from "../src/config/model-registry";
 import { IrcSplitViewComponent } from "../src/modes/components/irc-sidebar";
+import { EventController } from "../src/modes/controllers/event-controller";
 import { InteractiveMode } from "../src/modes/interactive-mode";
 import { AgentSession } from "../src/session/agent-session";
 import { AuthStorage } from "../src/session/auth-storage";
 import { SessionManager } from "../src/session/session-manager";
+import { createAssistantMessage } from "./helpers/agent-session-setup";
 
 function getSplitView(mode: InteractiveMode): IrcSplitViewComponent {
 	const split = mode.ui.children.find(
@@ -110,6 +112,70 @@ describe("InteractiveMode IRC sidebar startup/reset lifecycle", () => {
 		mode.resetIrcSidebarSession();
 		mode.toggleIrcSidebar();
 		expect(split.visible).toBe(true);
+	});
+
+	it("keeps the live IRC pair once in the closed-sidebar chat after /clear", async () => {
+		await session.agent.emitExternalEvent(
+			{ type: "message_end", message: { role: "user", content: "old chat before clear", timestamp: Date.now() } },
+			{ awaitCanonical: true },
+		);
+		mode.settings.set("irc.enabled", true);
+		mode.settings.set("irc.sidebar.enabled", true);
+		await mode.init();
+		mode.renderInitialMessages();
+		expect(mode.captureIrcArrivalSnapshot()).toMatchObject({ panelVisible: false, sidebarAvailable: true });
+		const transcript = () => Bun.stripANSI(mode.chatContainer.render(100).join("\n"));
+		expect(transcript()).toContain("old chat before clear");
+
+		const replyStarted = Promise.withResolvers<void>();
+		const releaseReply = Promise.withResolvers<void>();
+		using _reply = vi.spyOn(session, "runEphemeralTurn").mockImplementationOnce(async () => {
+			replyStarted.resolve();
+			await releaseReply.promise;
+			return { replyText: "retained reply", assistantMessage: createAssistantMessage("retained reply") };
+		});
+		const flushStarted = Promise.withResolvers<void>();
+		const releaseFlush = Promise.withResolvers<void>();
+		const flush = session.sessionManager.flush.bind(session.sessionManager);
+		using _flush = vi.spyOn(session.sessionManager, "flush").mockImplementationOnce(async () => {
+			flushStarted.resolve();
+			await releaseFlush.promise;
+			await flush();
+		});
+		using dispatch = vi.spyOn(EventController.prototype, "handleEvent");
+		const liveReplyPainted = Promise.withResolvers<void>();
+		const paint = mode.addLiveIrcObservationToChat.bind(mode);
+		using _paint = vi.spyOn(mode, "addLiveIrcObservationToChat").mockImplementation((record, arrival) => {
+			const components = paint(record, arrival);
+			if (record.kind === "autoreply") liveReplyPainted.resolve();
+			return components;
+		});
+
+		const exchange = session.respondAsBackground({ from: "peer", message: "retained question" });
+		let clear: Promise<void> | undefined;
+		try {
+			await replyStarted.promise;
+			clear = mode.handleContextClearCommand();
+			await flushStarted.promise;
+			releaseReply.resolve();
+			expect(await exchange).toEqual({ replyText: "retained reply" });
+			await liveReplyPainted.promise;
+			expect(transcript()).toContain("retained question");
+			expect(transcript()).toContain("retained reply");
+			releaseFlush.resolve();
+			await clear;
+			await session.awaitSessionSettlement();
+			await Promise.all(dispatch.mock.results.map(result => result.value));
+
+			const rendered = transcript();
+			expect(rendered.match(/retained question/g) ?? []).toHaveLength(1);
+			expect(rendered.match(/retained reply/g) ?? []).toHaveLength(1);
+			expect(rendered).not.toContain("old chat before clear");
+		} finally {
+			releaseReply.resolve();
+			releaseFlush.resolve();
+			await Promise.allSettled([exchange, clear]);
+		}
 	});
 
 	const disabledCombinations: Array<{ ircEnabled: boolean; sidebarEnabled: boolean }> = [

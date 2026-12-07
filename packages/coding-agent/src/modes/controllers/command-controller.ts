@@ -1299,14 +1299,12 @@ export class CommandController {
 		this.ctx.updateEditorBorderColor();
 		this.ctx.ui.requestRender();
 
-		prepareTranscriptRebuild(this.ctx.ui, "replace-identity");
-		this.ctx.resetAssistantTextPresentation();
-		this.ctx.chatContainer.clear();
 		this.ctx.pendingMessagesContainer.clear();
 		this.ctx.compactionQueuedMessages = [];
 		this.ctx.streamingComponent = undefined;
 		this.ctx.streamingMessage = undefined;
 		this.ctx.pendingTools.clear();
+		this.ctx.rebuildChatFromMessages("replace-identity");
 
 		this.ctx.chatContainer.addChild(
 			new Text(`${theme.fg("accent", `${theme.status.success} Context cleared`)}`, 1, 0),
