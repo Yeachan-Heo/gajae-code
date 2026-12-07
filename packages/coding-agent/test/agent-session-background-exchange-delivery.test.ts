@@ -6,7 +6,7 @@ import { AssistantMessageEventStream } from "@gajae-code/ai/utils/event-stream";
 import { Settings } from "@gajae-code/coding-agent/config/settings";
 import { AgentSession } from "@gajae-code/coding-agent/session/agent-session";
 import { convertToLlm } from "@gajae-code/coding-agent/session/messages";
-import { SessionManager } from "@gajae-code/coding-agent/session/session-manager";
+import { SessionAppendPersistenceError, SessionManager } from "@gajae-code/coding-agent/session/session-manager";
 import { TempDir } from "@gajae-code/utils";
 import { z } from "zod";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
@@ -14,12 +14,11 @@ import { mulberry32 } from "./helpers/seeded-random";
 
 registerMockApi();
 
-type IrcRecord = AgentMessage & { customType: string; content: unknown };
+type IrcRecord = Extract<AgentMessage, { role: "custom" }>;
 
 function ircRecords(messages: readonly AgentMessage[]): IrcRecord[] {
 	return messages.filter(
-		(message): message is IrcRecord =>
-			message.role === "custom" && String((message as { customType?: unknown }).customType).startsWith("irc:"),
+		(message): message is IrcRecord => message.role === "custom" && message.customType.startsWith("irc:"),
 	);
 }
 
@@ -316,6 +315,111 @@ describe("background IRC exchange delivery", () => {
 				releaseAbort.resolve();
 				releaseFlush.resolve();
 				await Promise.allSettled(operations);
+			}
+		});
+	}
+
+	for (const outcome of [
+		"refused once",
+		"committed before error",
+		"unreadable after error",
+		"refused twice",
+	] as const) {
+		it(`reconciles a held IRC reply when its append is ${outcome}`, async () => {
+			const directory = await TempDir.create("@gjc-clear-irc-append-");
+			tempDirs.push(directory);
+			const manager = SessionManager.create(directory.path(), directory.join("sessions"));
+			const sessionFile = manager.getSessionFile()!;
+			const reply = holdBackgroundReply("confirmed pong");
+			const { session } = createHarness({ sessionManager: manager, backgroundReplies: [reply.response] });
+			const flushEntered = Promise.withResolvers<void>();
+			const releaseFlush = Promise.withResolvers<void>();
+			const flush = manager.flush.bind(manager);
+			using _flush = vi.spyOn(manager, "flush").mockImplementationOnce(async () => {
+				flushEntered.resolve();
+				await releaseFlush.promise;
+				await flush();
+			});
+			const append = manager.appendCustomMessageEntry.bind(manager);
+			const uncertain = outcome === "committed before error" || outcome === "unreadable after error";
+			let attempts = 0;
+			using _append = vi.spyOn(manager, "appendCustomMessageEntry").mockImplementation((...args) => {
+				if (args[0] !== "irc:autoreply") return append(...args);
+				attempts++;
+				if (outcome === "refused twice" || (outcome === "refused once" && attempts === 1)) {
+					throw new Error("transcript_busy");
+				}
+				const entryId = append(...args);
+				if (uncertain && attempts === 1) {
+					throw new SessionAppendPersistenceError("current_append", entryId, new Error("append outcome unknown"));
+				}
+				return entryId;
+			});
+			const reconciliationEntered = Promise.withResolvers<void>();
+			const releaseReconciliation = Promise.withResolvers<void>();
+			const capture = manager.captureCommittedSnapshot.bind(manager);
+			using _capture = vi.spyOn(manager, "captureCommittedSnapshot").mockImplementationOnce(async observationId => {
+				reconciliationEntered.resolve();
+				if (outcome === "committed before error") await releaseReconciliation.promise;
+				if (outcome === "unreadable after error") return { kind: "unsupported", reason: "injected read failure" };
+				return capture(observationId);
+			});
+			const observations: string[] = [];
+			const unsubscribe = session.subscribe(event => {
+				if (event.type === "irc_message")
+					observations.push((event.message.details as { observationId: string }).observationId);
+			});
+
+			const exchange = session.respondAsBackground({ from: "0-Main", message: "confirmed ping" });
+			const operations: Promise<unknown>[] = [exchange];
+			try {
+				await reply.started;
+				const clear = session.clearContext();
+				operations.push(clear);
+				await flushEntered.promise;
+				reply.release();
+				expect(await exchange).toEqual({ replyText: "confirmed pong" });
+				releaseFlush.resolve();
+
+				if (outcome === "committed before error") {
+					const first = await Promise.race([
+						reconciliationEntered.promise.then(() => "reconciling"),
+						clear.then(
+							() => "finished",
+							() => "failed",
+						),
+					]);
+					expect(first).toBe("reconciling");
+					expect(() => session.newSession()).toThrow(/clear-context/);
+					releaseReconciliation.resolve();
+				}
+				if (outcome === "refused twice" || outcome === "unreadable after error") {
+					await expect(clear).rejects.toThrow("Could not save 1 IRC exchange");
+				} else {
+					expect(await clear).toBe(true);
+				}
+				expect(await session.newSession()).toBe(true);
+				expect(await session.switchSession(sessionFile)).toBe(true);
+				const records = ircRecords(session.buildDisplaySessionContext().messages);
+				if (outcome === "refused twice") {
+					expect(records).toMatchObject([{ customType: "irc:incoming", details: { message: "confirmed ping" } }]);
+				} else {
+					expect(records).toMatchObject([
+						{ customType: "irc:incoming", details: { message: "confirmed ping" } },
+						{ customType: "irc:autoreply", details: { reply: "confirmed pong" } },
+					]);
+				}
+				expect(observations).toHaveLength(2);
+				expect(records.map(record => (record.details as { observationId: string }).observationId)).toEqual(
+					outcome === "refused twice" ? observations.slice(0, 1) : observations,
+				);
+				expect(attempts).toBe(uncertain ? 1 : 2);
+			} finally {
+				reply.release();
+				releaseFlush.resolve();
+				releaseReconciliation.resolve();
+				await Promise.allSettled(operations);
+				unsubscribe();
 			}
 		});
 	}

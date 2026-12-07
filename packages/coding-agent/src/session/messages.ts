@@ -293,6 +293,22 @@ export interface CustomMessage<T = unknown> {
 	timestamp: number;
 }
 
+export function readIrcExchangeObservationId(
+	message: Pick<CustomMessage, "customType" | "details">,
+): string | undefined {
+	if (message.customType !== "irc:incoming" && message.customType !== "irc:autoreply") return undefined;
+	const { details } = message;
+	if (
+		details &&
+		typeof details === "object" &&
+		"observationId" in details &&
+		typeof details.observationId === "string"
+	) {
+		return details.observationId;
+	}
+	return undefined;
+}
+
 /**
  * Legacy hook message type (pre-extensions). Kept for session migration.
  */
