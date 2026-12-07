@@ -1,27 +1,7 @@
 import { describe, expect, it } from "bun:test";
-import type { AssistantMessage } from "@gajae-code/ai";
 import { SessionManager } from "../../src/session/session-manager";
 import { MemorySessionStorage } from "../../src/session/session-storage";
-
-function makeAssistantMessage(): AssistantMessage {
-	return {
-		role: "assistant" as const,
-		content: [{ type: "text" as const, text: "test response" }],
-		api: "anthropic-messages" as const,
-		provider: "anthropic",
-		model: "test",
-		usage: {
-			input: 1,
-			output: 1,
-			cacheRead: 0,
-			cacheWrite: 0,
-			totalTokens: 2,
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-		},
-		stopReason: "stop" as const,
-		timestamp: 1,
-	};
-}
+import { assistantMsg } from "../utilities";
 
 describe("fork-branch prompts regression (issue #7699)", () => {
 	it("includes prompts added after branching in fork when forking again", async () => {
@@ -39,13 +19,13 @@ describe("fork-branch prompts regression (issue #7699)", () => {
 
 		// Add initial prompts
 		session.appendMessage({ role: "user", content: "original first prompt", timestamp: 1 });
-		session.appendMessage(makeAssistantMessage());
+		session.appendMessage(assistantMsg("test response"));
 
 		const secondPromptId = session.appendMessage({ role: "user", content: "original second prompt", timestamp: 2 });
-		session.appendMessage(makeAssistantMessage());
+		session.appendMessage(assistantMsg("test response"));
 
 		session.appendMessage({ role: "user", content: "original third prompt", timestamp: 3 });
-		session.appendMessage(makeAssistantMessage());
+		session.appendMessage(assistantMsg("test response"));
 
 		// Flush and fork
 		await session.flush();
@@ -60,7 +40,7 @@ describe("fork-branch prompts regression (issue #7699)", () => {
 
 		// Add new prompts in the forked session after branching
 		forked1.appendMessage({ role: "user", content: "forked first after branch", timestamp: 4 });
-		forked1.appendMessage(makeAssistantMessage());
+		forked1.appendMessage(assistantMsg("test response"));
 
 		forked1.appendMessage({ role: "user", content: "forked second after branch", timestamp: 5 });
 
@@ -79,16 +59,16 @@ describe("fork-branch prompts regression (issue #7699)", () => {
 
 		for (const entry of forked2Entries) {
 			if (entry.type !== "message") continue;
-			if ((entry as any).message?.role !== "user") continue;
+			if (entry.message.role !== "user") continue;
 
-			const message = (entry as any).message;
+			const message = entry.message;
 			let text = "";
 			if (typeof message.content === "string") {
 				text = message.content;
 			} else if (Array.isArray(message.content)) {
 				text = message.content
-					.filter((c: any) => c.type === "text")
-					.map((c: any) => c.text)
+					.filter(c => c.type === "text")
+					.map(c => c.text)
 					.join("");
 			}
 
@@ -113,7 +93,7 @@ describe("fork-branch prompts regression (issue #7699)", () => {
 
 		// Add initial prompts
 		session.appendMessage({ role: "user", content: "session 1 prompt", timestamp: 1 });
-		session.appendMessage(makeAssistantMessage());
+		session.appendMessage(assistantMsg("test response"));
 
 		await session.flush();
 		const sessionFile = session.getSessionFile();
@@ -122,7 +102,7 @@ describe("fork-branch prompts regression (issue #7699)", () => {
 		// Fork 1
 		const forked1 = await SessionManager.forkFrom(sessionFile, "/cwd", "/sessions", storage);
 		forked1.appendMessage({ role: "user", content: "session 2 prompt", timestamp: 2 });
-		forked1.appendMessage(makeAssistantMessage());
+		forked1.appendMessage(assistantMsg("test response"));
 
 		await forked1.flush();
 		const forked1File = forked1.getSessionFile();
@@ -131,7 +111,7 @@ describe("fork-branch prompts regression (issue #7699)", () => {
 		// Fork 2
 		const forked2 = await SessionManager.forkFrom(forked1File, "/cwd", "/sessions", storage);
 		forked2.appendMessage({ role: "user", content: "session 3 prompt", timestamp: 3 });
-		forked2.appendMessage(makeAssistantMessage());
+		forked2.appendMessage(assistantMsg("test response"));
 
 		// Get the messages from the second fork
 		const forked2Entries = forked2.getEntries();
@@ -139,16 +119,16 @@ describe("fork-branch prompts regression (issue #7699)", () => {
 
 		for (const entry of forked2Entries) {
 			if (entry.type !== "message") continue;
-			if ((entry as any).message?.role !== "user") continue;
+			if (entry.message.role !== "user") continue;
 
-			const message = (entry as any).message;
+			const message = entry.message;
 			let text = "";
 			if (typeof message.content === "string") {
 				text = message.content;
 			} else if (Array.isArray(message.content)) {
 				text = message.content
-					.filter((c: any) => c.type === "text")
-					.map((c: any) => c.text)
+					.filter(c => c.type === "text")
+					.map(c => c.text)
 					.join("");
 			}
 
