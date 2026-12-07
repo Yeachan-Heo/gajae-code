@@ -38,7 +38,6 @@ import { type ParsedHarnessOutput, parseHarnessOutput } from "../autoresearch/ha
 import { renderAutoresearchIteratePrompt, renderAutoresearchSetupPrompt } from "../autoresearch/prompts";
 import {
 	AutoresearchRunsStore,
-	autoresearchRunsPaths,
 	buildAutoresearchExperimentState,
 	createAutoresearchExperimentConfig,
 	type MetricDirection,

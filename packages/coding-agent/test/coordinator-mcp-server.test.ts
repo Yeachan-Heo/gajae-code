@@ -510,7 +510,7 @@ async function createSdkControlServer(
 			beforeDelegateResponseCommit: serverOptions.beforeDelegateResponseCommit,
 			afterDelegateResponseCommit: serverOptions.afterDelegateResponseCommit,
 			readCoordinatorSessionEntries: serverOptions.readCoordinatorSessionEntries,
-			connectBroker: serverOptions.connectBroker ?? (async (url: string, token: string) =>
+			connectBroker: serverOptions.connectBroker ?? (async (_url: string, _token: string) =>
 				({
 					global: async (
 						operation: string,
@@ -13328,7 +13328,7 @@ describe("Coordinator MCP deep-audit regressions", () => {
 		const root = await tempRoot();
 		const receivedCapabilities: string[][] = [];
 		const server = await createSdkControlServer(root, [], [], undefined, undefined, undefined, undefined, {
-			connectBroker: async (url, token, options) => {
+			connectBroker: async (_url, _token, options) => {
 				if (options?.capabilities) {
 					receivedCapabilities.push(options.capabilities as string[]);
 				}
