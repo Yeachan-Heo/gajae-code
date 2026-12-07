@@ -4,7 +4,7 @@ import * as fsSync from "node:fs";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { getBundledModels, writeModelCache } from "@gajae-code/ai";
+import { closeModelCache, getBundledModels, writeModelCache } from "@gajae-code/ai";
 import { registerOwnedDeletionRoot } from "../../../scripts/safe-cleanup";
 import { withModelPresetRegistryTestTrust } from "../src/config/internal/model-preset-registry-test-support";
 import {
@@ -81,13 +81,14 @@ function sha256(value: string): string {
 function descriptor(pathname: string, body: string, count: number) {
 	return { path: pathname, sha256: sha256(body), bytes: Buffer.byteLength(body), count };
 }
-function registryProfile(id: string, selector = "provider/remote-model") {
+type RegistryRoleBindings = ModelPresetRegistryProfiles["profiles"][number]["roleBindings"];
+function registryProfile(id: string, selector: string | RegistryRoleBindings = "provider/remote-model") {
 	return {
 		id,
 		displayName: id,
 		providerGroup: "TEST",
 		requiredProviders: ["provider"],
-		roleBindings: { default: selector },
+		roleBindings: typeof selector === "string" ? { default: selector } : selector,
 	};
 }
 function registryPreset(id: string, contextWindow = 8192, extras: { contextPromotionTarget?: string } = {}) {
@@ -237,7 +238,10 @@ async function accept(
 }
 
 afterEach(async () => {
-	for (const directory of directories) testTrustRunners.delete(directory);
+	for (const directory of directories) {
+		testTrustRunners.delete(directory);
+		closeModelCache(path.join(directory, "models.db"));
+	}
 	await Promise.all(directories.splice(0).map(directory => fs.rm(directory, { recursive: true, force: true })));
 	for (const dispose of ownedDirectoryDisposers.splice(0)) dispose();
 });
@@ -333,6 +337,85 @@ describe("signed model preset registry", () => {
 			).rejects.toThrow(/credential-free HTTPS/i);
 		}
 		expect(fetchImpl).not.toHaveBeenCalled();
+	});
+
+	test("keeps a cached revision with rows for APIs this build cannot dispatch and drops only those rows", async () => {
+		// #8262: a client release removed `google-gemini-cli`; signed revisions already in
+		// users' caches still carried it, and the whole cache was rejected as unreadable.
+		const data = await fixture();
+		const unsupported = [
+			{ ...registryPreset("retired-model"), api: "google-gemini-cli" },
+			{ ...registryPreset("future-model"), api: "some-future-api" },
+		];
+		const first = signedRegistry(
+			data.privateKey,
+			1,
+			[registryProfile("remote")],
+			[registryPreset("remote-model"), ...unsupported],
+		);
+		expect(await accept(data, first)).toMatchObject({ status: "updated", revision: 1 });
+		const firstLoad = loadAcceptedModelPresetRegistry(data.agentDir, {});
+		expect(firstLoad.error).toBeUndefined();
+		expect(firstLoad.presets.map(preset => preset.id)).toEqual(["remote-model"]);
+
+		expect(await accept(data, signedRegistry(data.privateKey, 2))).toMatchObject({ status: "updated", revision: 2 });
+		const status = data.run(() => getModelPresetRegistryStatus({ agentDir: data.agentDir }));
+		expect(status).toMatchObject({ cacheHealth: "valid", activeRevision: 2, historyRevisions: [2, 1] });
+		const secondLoad = loadAcceptedModelPresetRegistry(data.agentDir, {});
+		expect(secondLoad.error).toBeUndefined();
+		expect(secondLoad.profiles.get("remote")?.source).toBe("registry");
+	});
+
+	test("omits registry profiles that need a dropped preset, matching the runtime registry", async () => {
+		const data = await fixture();
+		const registry = signedRegistry(
+			data.privateKey,
+			1,
+			[
+				registryProfile("remote"),
+				registryProfile("future-only", "provider/future-model"),
+				registryProfile("partly-future", {
+					default: "provider/remote-model",
+					executor: "provider/future-model",
+				}),
+				registryProfile("with-fallback", { default: ["provider/future-model", "provider/remote-model"] }),
+			],
+			[registryPreset("remote-model"), { ...registryPreset("future-model"), api: "some-future-api" }],
+		);
+		expect(await accept(data, registry)).toMatchObject({ status: "updated", revision: 1 });
+		const expected = ["remote", "with-fallback"];
+		const accepted = loadAcceptedModelPresetRegistry(data.agentDir, {});
+		expect([...accepted.profiles.keys()].sort()).toEqual(expected);
+
+		await Bun.write(
+			path.join(data.agentDir, "models.yml"),
+			`providers:
+  provider:
+    baseUrl: https://provider.example/v1
+    api: openai-completions
+    auth: none
+`,
+		);
+		const authStorage = await AuthStorage.create(path.join(data.agentDir, "dropped-preset-auth.db"));
+		const modelRegistry = data.run(
+			() =>
+				new ModelRegistry(authStorage, path.join(data.agentDir, "models.yml"), undefined, {
+					agentDir: data.agentDir,
+					automaticRefresh: false,
+				}),
+		);
+		try {
+			const runtimeRegistryProfiles = data.run(() =>
+				[...modelRegistry.getModelProfiles()]
+					.filter(([, profile]) => profile.source === "registry")
+					.map(([name]) => name)
+					.sort(),
+			);
+			expect(runtimeRegistryProfiles).toEqual(expected);
+		} finally {
+			await modelRegistry.dispose();
+			authStorage.close();
+		}
 	});
 
 	test("accepts the exact signed manifest/snapshot/content contract and merges embedded < registry < user", async () => {
@@ -969,6 +1052,7 @@ describe("signed model preset registry", () => {
 			accept(data, signedRegistry(data.privateKey, 1, [registryProfile("registry-only")])),
 		).resolves.toMatchObject({ status: "updated", revision: 1 });
 		await Bun.write(path.join(data.agentDir, "model-presets", "state.json"), '{"corrupt":true}');
+		await Bun.write(path.join(data.agentDir, "model-presets", "state.backup.json"), '{"corrupt":true}');
 		const authStorage = await AuthStorage.create(path.join(data.agentDir, "auth.db"));
 		try {
 			const modelRegistry = data.run(
@@ -984,6 +1068,75 @@ describe("signed model preset registry", () => {
 		} finally {
 			authStorage.close();
 		}
+	});
+
+	test("serves the verified backup when the primary registry state is unreadable", async () => {
+		const data = await fixture();
+		await accept(data, signedRegistry(data.privateKey, 1, [registryProfile("registry-only")]));
+		await accept(
+			data,
+			signedRegistry(
+				data.privateKey,
+				2,
+				[registryProfile("registry-only", "provider/model-2")],
+				[registryPreset("model-2")],
+			),
+		);
+		await Bun.write(
+			path.join(data.agentDir, "models.yml"),
+			"providers:\n  provider:\n    baseUrl: https://provider.example/v1\n    api: openai-completions\n    auth: none\n",
+		);
+		await Bun.write(path.join(data.agentDir, "model-presets", "state.json"), "\u0000not json");
+		const accepted = loadAcceptedModelPresetRegistry(data.agentDir, {});
+		expect(accepted.error).toBeUndefined();
+		expect(accepted.revision).toBe(2);
+		expect(accepted.profiles.has("registry-only")).toBe(true);
+		expect(getModelPresetRegistryStatus({ agentDir: data.agentDir })).toMatchObject({
+			source: "registry",
+			activeRevision: 2,
+			highestSeenRevision: 2,
+			cacheHealth: "corrupt",
+			lastError: "Registry primary cache state is unreadable.",
+		});
+		const authStorage = await AuthStorage.create(path.join(data.agentDir, "auth.db"));
+		try {
+			const modelRegistry = data.run(
+				() =>
+					new ModelRegistry(authStorage, path.join(data.agentDir, "models.yml"), undefined, {
+						automaticRefresh: false,
+					}),
+			);
+			expect(modelRegistry.getError()).toBeUndefined();
+			expect(modelRegistry.getModelProfile("registry-only")?.modelMapping.default).toBe("provider/model-2");
+		} finally {
+			authStorage.close();
+		}
+		// The backup floor still blocks rollback.
+		await expect(accept(data, signedRegistry(data.privateKey, 1))).rejects.toThrow();
+		expect(loadAcceptedModelPresetRegistry(data.agentDir, {}).revision).toBe(2);
+	});
+
+	test("refresh quarantines registry state copies that cannot be read and starts over", async () => {
+		const data = await fixture();
+		await accept(data, signedRegistry(data.privateKey, 1, [registryProfile("registry-only")]));
+		const root = path.join(data.agentDir, "model-presets");
+		await Bun.write(path.join(root, "state.json"), "garbage-primary");
+		await Bun.write(path.join(root, "state.backup.json"), "garbage-backup");
+		expect(loadAcceptedModelPresetRegistry(data.agentDir, {}).error).toBeDefined();
+		await expect(
+			accept(data, signedRegistry(data.privateKey, 2, [registryProfile("registry-only")])),
+		).resolves.toMatchObject({ status: "updated", revision: 2 });
+		const names = await fs.readdir(root);
+		const quarantinedPrimary = names.find(name => name.startsWith("state.json.unreadable-"));
+		const quarantinedBackup = names.find(name => name.startsWith("state.backup.json.unreadable-"));
+		expect(quarantinedPrimary).toBeDefined();
+		expect(quarantinedBackup).toBeDefined();
+		expect(await Bun.file(path.join(root, quarantinedPrimary!)).text()).toBe("garbage-primary");
+		expect(await Bun.file(path.join(root, quarantinedBackup!)).text()).toBe("garbage-backup");
+		const accepted = loadAcceptedModelPresetRegistry(data.agentDir, {});
+		expect(accepted.error).toBeUndefined();
+		expect(accepted.revision).toBe(2);
+		expect(accepted.profiles.has("registry-only")).toBe(true);
 	});
 
 	test("preserves explicit OAuth shaping when registry metadata overlays an existing model", async () => {
@@ -1559,6 +1712,7 @@ describe("signed model preset registry", () => {
 		expect(unsafeRetained.error).toMatch(/unsafe URL/i);
 		await expect(setModelPresetRegistryPin({ agentDir: data.agentDir, revision: 1 })).rejects.toThrow(/unsafe URL/i);
 		await fs.writeFile(path.join(data.agentDir, "model-presets", "state.json"), '{"secret":"DO-NOT-LOG"}');
+		await fs.writeFile(path.join(data.agentDir, "model-presets", "state.backup.json"), '{"secret":"DO-NOT-LOG"}');
 		const corrupted = loadAcceptedModelPresetRegistry(data.agentDir, {});
 		expect(corrupted.profiles.size).toBe(0);
 		expect(corrupted.error).not.toContain("DO-NOT-LOG");

@@ -33,8 +33,9 @@ jobs:
               return 'not-pr';
             }
 
-            // Match the exact command so similarly prefixed text cannot notify reviewers.
-            if (comment.body.trim() !== '/re-review') {
+            // The first line must be exactly the command, so similarly prefixed text
+            // cannot notify reviewers; notes for the reviewers may follow on later lines.
+            if (comment.body.trim().split(/\r?\n/, 1)[0].trim() !== '/re-review') {
               return 'no-match';
             }
 
@@ -101,7 +102,7 @@ jobs:
               pr.data.requested_reviewers.map(r => r.login)
             );
 
-            // Find reviewers with CHANGES_REQUESTED or COMMENTED (latest review only)
+            // Find each reviewer's latest review
             function latestReviewByUser(reviews, prAuthor) {
               const reviewerMap = new Map();
 
@@ -140,12 +141,15 @@ jobs:
 
             const reviewerMap = latestReviewByUser(reviews, prAuthor);
 
-            // Find reviewers whose latest review is CHANGES_REQUESTED or COMMENTED
-            // and who are not currently requested
+            // Find reviewers whose latest review still awaits a response and who
+            // are not currently requested. A dismissed change request leaves the
+            // reviewer's latest review in DISMISSED, and that reviewer must still be
+            // asked to look at the new head.
+            const pendingReviewStates = new Set(['CHANGES_REQUESTED', 'COMMENTED', 'DISMISSED']);
             const reviewersToRequest = [];
             for (const [reviewer, review] of reviewerMap) {
               if (
-                (review.state === 'CHANGES_REQUESTED' || review.state === 'COMMENTED') &&
+                pendingReviewStates.has(review.state) &&
                 !currentlyRequested.has(reviewer)
               ) {
                 reviewersToRequest.push(reviewer);

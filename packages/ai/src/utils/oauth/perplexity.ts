@@ -92,6 +92,7 @@ async function httpEmailLogin(ctrl: OAuthController): Promise<OAuthCredentials> 
 	const email = await ctrl.onPrompt({
 		message: "Enter your Perplexity email address",
 		placeholder: "user@example.com",
+		kind: "email",
 	});
 	const trimmedEmail = email.trim();
 	if (!trimmedEmail) throw new Error("Email is required for Perplexity login");
@@ -136,6 +137,7 @@ async function httpEmailLogin(ctrl: OAuthController): Promise<OAuthCredentials> 
 	const otp = await ctrl.onPrompt({
 		message: "Enter the code sent to your email",
 		placeholder: "123456",
+		kind: "code",
 	});
 	const trimmedOtp = otp.trim();
 	if (!trimmedOtp) throw new Error("OTP code is required");

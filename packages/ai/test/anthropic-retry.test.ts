@@ -64,3 +64,38 @@ describe("isProviderRetryableError", () => {
 		expect(isProviderRetryableError(err)).toBe(false);
 	});
 });
+
+// Issue #7917: an explicit `x-should-retry: false` response header is the
+// server's verdict and must win over the message/status heuristics above.
+describe("isProviderRetryableError honors x-should-retry: false", () => {
+	function overloaded(headers: unknown, via: "headers" | "response" | "cause" = "headers"): Error {
+		const error = new Error("529 overloaded_error: Overloaded");
+		if (via === "headers") (error as unknown as { headers: unknown }).headers = headers;
+		if (via === "response") (error as unknown as { response: { headers: unknown } }).response = { headers };
+		if (via === "cause") (error as unknown as { cause: unknown }).cause = { headers };
+		return error;
+	}
+
+	it("does not retry an otherwise retryable error carrying x-should-retry: false", () => {
+		expect(isProviderRetryableError(overloaded(new Headers({ "x-should-retry": "false" })))).toBe(false);
+		expect(isProviderRetryableError(overloaded({ "X-Should-Retry": "false" }))).toBe(false);
+		expect(isProviderRetryableError(overloaded(new Headers({ "x-should-retry": "false" }), "response"))).toBe(false);
+		expect(isProviderRetryableError(overloaded(new Headers({ "x-should-retry": "false" }), "cause"))).toBe(false);
+	});
+
+	it("keeps the existing classification when the header is absent, true, or unrecognised", () => {
+		expect(isProviderRetryableError(overloaded(new Headers()))).toBe(true);
+		expect(isProviderRetryableError(overloaded(new Headers({ "x-should-retry": "true" })))).toBe(true);
+		expect(isProviderRetryableError(overloaded(new Headers({ "x-should-retry": "maybe" })))).toBe(true);
+	});
+
+	it("lets x-should-retry: false override the Copilot transient model_not_supported retry", () => {
+		const err = new Error("400 The requested model is not supported.");
+		Object.assign(err, {
+			status: 400,
+			code: "model_not_supported",
+			headers: new Headers({ "x-should-retry": "false" }),
+		});
+		expect(isProviderRetryableError(err, "github-copilot")).toBe(false);
+	});
+});

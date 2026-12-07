@@ -11,6 +11,7 @@ import { prompt } from "@gajae-code/utils";
 import type { AgentMessage } from "../types";
 import branchSummaryContextPrompt from "./prompts/branch-summary-context.md" with { type: "text" };
 import compactionSummaryContextPrompt from "./prompts/compaction-summary-context.md" with { type: "text" };
+import { stripLegacyThinkingParts } from "./utils";
 
 const COMPACTION_SUMMARY_TEMPLATE = compactionSummaryContextPrompt;
 const BRANCH_SUMMARY_TEMPLATE = branchSummaryContextPrompt;
@@ -115,7 +116,9 @@ function escapeSummaryMarkup(value: string): string {
 }
 
 function renderFencedSummary(template: string, summary: string): string {
-	const framed = `<untrusted-content>\n${escapeSummaryMarkup(summary)}\n</untrusted-content>`;
+	// Stored summaries enter every later request through here; one written before
+	// issue #8204 can carry copied thinking parts, which stay out of the request.
+	const framed = `<untrusted-content>\n${escapeSummaryMarkup(stripLegacyThinkingParts(summary))}\n</untrusted-content>`;
 	return prompt.render(template, { summary: framed });
 }
 

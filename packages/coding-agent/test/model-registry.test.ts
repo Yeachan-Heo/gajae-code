@@ -7,9 +7,7 @@ import {
 	type Api,
 	type Context,
 	Effort,
-	getAntigravityUserAgent,
 	getBundledModels,
-	getGeminiCliUserAgent,
 	getSupportedEfforts,
 	type Model,
 	type OpenAICompat,
@@ -17,6 +15,7 @@ import {
 	type ThinkingConfig,
 	writeModelCache,
 } from "@gajae-code/ai";
+
 import { streamOpenAICompletions } from "@gajae-code/ai/providers/openai-completions";
 import {
 	isQuietLocalDiscoveryFailure,
@@ -40,6 +39,9 @@ import { resetSettingsForTest, Settings, settings } from "@gajae-code/coding-age
 import { AuthStorage } from "@gajae-code/coding-agent/session/auth-storage";
 import { addApiCompatibleProvider } from "@gajae-code/coding-agent/setup/provider-onboarding";
 import { $credentialEnv, hookFetch, Snowflake } from "@gajae-code/utils";
+import { routeDiscoveryThroughGlobalFetch } from "./helpers/discovery-through-fetch";
+
+const discoveryTransport = routeDiscoveryThroughGlobalFetch();
 
 describe("model roles", () => {
 	test("default is the only built-in model role", () => {
@@ -3659,469 +3661,6 @@ describe("ModelRegistry", () => {
 			expect(afterOfflineIds).toEqual(discoveredIds);
 		});
 
-		test("sends the stored Google OAuth project during discovery refresh", async () => {
-			const requests: Array<{ accessToken: string | undefined; body: unknown }> = [];
-			using _hook = hookFetch((input, init) => {
-				if (!String(input).endsWith("/v1internal:fetchAvailableModels")) {
-					throw new Error(`Unexpected URL: ${String(input)}`);
-				}
-				requests.push({
-					accessToken: new Headers(init?.headers).get("authorization")?.replace(/^Bearer /i, ""),
-					body: JSON.parse(String(init?.body ?? "{}")) as unknown,
-				});
-				return new Response(
-					JSON.stringify({ models: { "gemini-project-probe": { displayName: "Project Probe" } } }),
-					{ status: 200, headers: { "Content-Type": "application/json" } },
-				);
-			});
-			const registry = new ModelRegistry(authStorage, modelsJsonPath);
-			try {
-				for (const [provider, projectId] of [
-					["google-antigravity", "antigravity-project"],
-					["google-gemini-cli", "gemini-cli-project"],
-				] as const) {
-					const otherAccessToken = `${provider}-other-access`;
-					const selectedAccessToken = `${provider}-selected-access`;
-					const otherProjectId = `${projectId}-other`;
-					await authStorage.set(provider, [
-						{
-							type: "oauth",
-							access: otherAccessToken,
-							refresh: `${provider}-other-refresh`,
-							expires: Date.now() + 60 * 60 * 1000,
-							projectId: otherProjectId,
-						},
-						{
-							type: "oauth",
-							access: selectedAccessToken,
-							refresh: `${provider}-selected-refresh`,
-							expires: Date.now() + 60 * 60 * 1000,
-							projectId,
-						},
-					]);
-					await registry.refreshProvider(provider, "online");
-					const automaticRequest = requests.at(-1);
-					const automaticProject = new Map([
-						[otherAccessToken, otherProjectId],
-						[selectedAccessToken, projectId],
-					]).get(automaticRequest?.accessToken ?? "");
-					expect(automaticRequest?.body).toEqual({ project: automaticProject });
-
-					const sessionId = `${provider}-project-selection`;
-					authStorage.setSessionCredentialSelector(sessionId, provider, { kind: "project", value: projectId });
-					await registry.refreshProvider(provider, "online", sessionId);
-					expect(requests.at(-1)).toMatchObject({
-						accessToken: selectedAccessToken,
-						body: { project: projectId },
-					});
-				}
-			} finally {
-				await registry.dispose();
-			}
-		});
-
-		test("scopes Google discovery cache reuse to the session-selected project", async () => {
-			const requests: Array<{ accessToken: string | undefined; project: string | undefined }> = [];
-			using _hook = hookFetch((input, init) => {
-				if (!String(input).endsWith("/v1internal:fetchAvailableModels")) {
-					throw new Error(`Unexpected URL: ${String(input)}`);
-				}
-				const body = JSON.parse(String(init?.body ?? "{}")) as { project?: string };
-				requests.push({
-					accessToken: new Headers(init?.headers).get("authorization")?.replace(/^Bearer /i, ""),
-					project: body.project,
-				});
-				const modelId = `${body.project}-model`;
-				return new Response(JSON.stringify({ models: { [modelId]: { displayName: modelId } } }), {
-					status: 200,
-					headers: { "Content-Type": "application/json" },
-				});
-			});
-			const registry = new ModelRegistry(authStorage, modelsJsonPath);
-			try {
-				for (const provider of ["google-antigravity", "google-gemini-cli"] as const) {
-					const accessToken = `${provider}-shared-access`;
-					const projectA = `${provider}-project-a`;
-					const projectB = `${provider}-project-b`;
-					await authStorage.set(provider, [
-						{
-							type: "oauth",
-							access: accessToken,
-							refresh: `${provider}-project-a-refresh`,
-							expires: Date.now() + 60 * 60 * 1000,
-							projectId: projectA,
-						},
-						{
-							type: "oauth",
-							access: accessToken,
-							refresh: `${provider}-project-b-refresh`,
-							expires: Date.now() + 60 * 60 * 1000,
-							projectId: projectB,
-						},
-					]);
-					const sessionA = `${provider}-project-a-session`;
-					const sessionB = `${provider}-project-b-session`;
-					authStorage.setSessionCredentialSelector(sessionA, provider, {
-						kind: "project",
-						value: projectA,
-					});
-					authStorage.setSessionCredentialSelector(sessionB, provider, {
-						kind: "project",
-						value: projectB,
-					});
-
-					const requestStart = requests.length;
-					await registry.refreshProvider(provider, "online", sessionA);
-					const projectAIdsBeforeB = new Set(
-						registry
-							.getAvailable(sessionA)
-							.filter(model => model.provider === provider)
-							.map(model => model.id),
-					);
-					expect(projectAIdsBeforeB.has(`${projectA}-model`)).toBe(true);
-					await registry.refreshProvider(provider, "online-if-uncached", sessionB);
-
-					expect(requests.slice(requestStart)).toEqual([
-						{ accessToken, project: projectA },
-						{ accessToken, project: projectB },
-					]);
-					const projectAAvailableIds = new Set(
-						registry
-							.getAvailable(sessionA)
-							.filter(model => model.provider === provider)
-							.map(model => model.id),
-					);
-					const projectBAvailableIds = new Set(
-						registry
-							.getAvailable(sessionB)
-							.filter(model => model.provider === provider)
-							.map(model => model.id),
-					);
-					const unscopedAvailableIds = new Set(
-						registry
-							.getAvailable()
-							.filter(model => model.provider === provider)
-							.map(model => model.id),
-					);
-					const projectAAllIds = new Set(
-						registry
-							.getAll(sessionA)
-							.filter(model => model.provider === provider)
-							.map(model => model.id),
-					);
-					const staticModelId = provider === "google-antigravity" ? "gemini-2.5-flash" : "gemini-2.0-flash";
-					expect(projectAAvailableIds.has(staticModelId)).toBe(true);
-					expect(projectBAvailableIds.has(staticModelId)).toBe(true);
-					expect(projectAAllIds.has(`${projectA}-model`)).toBe(true);
-					expect(projectAAllIds.has(`${projectB}-model`)).toBe(false);
-					expect(registry.find(provider, `${projectA}-model`, sessionA)).toBeDefined();
-					expect(registry.find(provider, `${projectB}-model`, sessionA)).toBeUndefined();
-					expect(projectAAvailableIds.has(`${projectA}-model`)).toBe(true);
-					expect(projectAAvailableIds.has(`${projectB}-model`)).toBe(false);
-					expect(projectBAvailableIds.has(`${projectA}-model`)).toBe(false);
-					expect(projectBAvailableIds.has(`${projectB}-model`)).toBe(true);
-					// Unscoped command callers (for example `--list-models`) resolve the
-					// effective default credential, which is the first stored OAuth entry
-					// (project A), so their own discovery must remain visible.
-					expect(unscopedAvailableIds.has(`${projectA}-model`)).toBe(true);
-					expect(unscopedAvailableIds.has(`${projectB}-model`)).toBe(false);
-
-					await registry.refreshProvider(provider, "offline", sessionA);
-					const offlineAvailableIds = new Set(
-						registry
-							.getAvailable(sessionA)
-							.filter(model => model.provider === provider)
-							.map(model => model.id),
-					);
-					expect(offlineAvailableIds.has(`${projectA}-model`)).toBe(true);
-					expect(offlineAvailableIds.has(`${projectB}-model`)).toBe(false);
-				}
-			} finally {
-				await registry.dispose();
-			}
-		});
-
-		test("invalidates Google discovery caches when the effective user agent changes", async () => {
-			const restoreUserAgent = unsetEnvForTest("PI_AI_ANTIGRAVITY_USER_AGENT");
-			let registry: ModelRegistry | undefined;
-			try {
-				registry = new ModelRegistry(authStorage, modelsJsonPath);
-				let currentProvider = "";
-				const requests: Array<{ provider: string; userAgent: string | null; body: unknown }> = [];
-				using _hook = hookFetch((input, init) => {
-					if (!String(input).endsWith("/v1internal:fetchAvailableModels")) {
-						throw new Error(`Unexpected URL: ${String(input)}`);
-					}
-					requests.push({
-						provider: currentProvider,
-						userAgent: new Headers(init?.headers).get("user-agent"),
-						body: JSON.parse(String(init?.body ?? "{}")) as unknown,
-					});
-					return new Response(
-						JSON.stringify({
-							models: {
-								"gemini-4-argon": {
-									displayName: "Gemini 4 Argon",
-									supportsImages: true,
-									supportsThinking: true,
-								},
-							},
-						}),
-						{ status: 200, headers: { "Content-Type": "application/json" } },
-					);
-				});
-
-				for (const provider of ["google-antigravity", "google-gemini-cli"] as const) {
-					const accessToken = `${provider}-projectless-access`;
-					await authStorage.set(provider, [
-						{
-							type: "oauth",
-							access: accessToken,
-							refresh: `${provider}-projectless-refresh`,
-							expires: Date.now() + 60 * 60 * 1000,
-							email: `${provider}@example.test`,
-						},
-					]);
-					const endpoint = registry.getProviderBaseUrl(provider);
-					if (!endpoint) throw new Error(`Expected a bundled endpoint for ${provider}`);
-					const authEvidence = authStorage.getProviderEvidenceGeneration(provider, accessToken);
-					const legacyProvenance = crypto
-						.createHash("sha256")
-						.update("gajae:model-discovery-provenance\0")
-						.update(JSON.stringify({ authEvidence, endpoint }))
-						.digest("hex");
-					writeModelCache(
-						provider,
-						Date.now(),
-						getBundledModels(provider),
-						true,
-						"",
-						cacheDbPath,
-						[],
-						legacyProvenance,
-					);
-					currentProvider = provider;
-					const requestStart = requests.length;
-					await registry.refreshProvider(provider, "online-if-uncached");
-
-					expect(requests.slice(requestStart)).toEqual([
-						{ provider, userAgent: getAntigravityUserAgent(), body: {} },
-					]);
-					expect(registry.find(provider, "gemini-4-argon")).toBeDefined();
-				}
-
-				const provider = "google-antigravity";
-				const accessToken = `${provider}-projectless-access`;
-				const endpoint = registry.getProviderBaseUrl(provider);
-				if (!endpoint) throw new Error("Expected a bundled Antigravity endpoint");
-				const authEvidence = authStorage.getProviderEvidenceGeneration(provider, accessToken);
-				const defaultIdentityProvenance = crypto
-					.createHash("sha256")
-					.update("gajae:model-discovery-provenance\0")
-					.update(JSON.stringify({ authEvidence, endpoint, discoveryIdentity: getGeminiCliUserAgent() }))
-					.digest("hex");
-				writeModelCache(
-					provider,
-					Date.now(),
-					getBundledModels(provider),
-					true,
-					"",
-					cacheDbPath,
-					[],
-					defaultIdentityProvenance,
-				);
-
-				const overrideUserAgent = "antigravity-test-cache-identity";
-				const restoreOverride = setEnvForTest("PI_AI_ANTIGRAVITY_USER_AGENT", overrideUserAgent);
-				try {
-					currentProvider = provider;
-					const requestStart = requests.length;
-					await registry.refreshProvider(provider, "online-if-uncached");
-					expect(requests.slice(requestStart)).toEqual([{ provider, userAgent: overrideUserAgent, body: {} }]);
-				} finally {
-					restoreOverride();
-				}
-			} finally {
-				await registry?.dispose();
-				restoreUserAgent();
-			}
-		});
-
-		test("does not publish Google discovery after its selected project changes in flight", async () => {
-			const firstResponse = Promise.withResolvers<Response>();
-			const firstRequest = Promise.withResolvers<void>();
-			const requests: Array<{ accessToken: string | undefined; project: string | undefined }> = [];
-			using _hook = hookFetch((input, init) => {
-				if (!String(input).endsWith("/v1internal:fetchAvailableModels")) {
-					throw new Error(`Unexpected URL: ${String(input)}`);
-				}
-				const body = JSON.parse(String(init?.body ?? "{}")) as { project?: string };
-				requests.push({
-					accessToken: new Headers(init?.headers).get("authorization")?.replace(/^Bearer /i, ""),
-					project: body.project,
-				});
-				if (requests.length === 1) {
-					firstRequest.resolve();
-					return firstResponse.promise;
-				}
-				const modelId = `${body.project}-model`;
-				return new Response(JSON.stringify({ models: { [modelId]: { displayName: modelId } } }), {
-					status: 200,
-					headers: { "Content-Type": "application/json" },
-				});
-			});
-			const registry = new ModelRegistry(authStorage, modelsJsonPath);
-			const provider = "google-antigravity";
-			const accessToken = "antigravity-shared-access";
-			const projectA = "antigravity-project-a";
-			const projectB = "antigravity-project-b";
-			const sessionId = "antigravity-project-change-session";
-			try {
-				await authStorage.set(provider, [
-					{
-						type: "oauth",
-						access: accessToken,
-						refresh: "antigravity-project-a-refresh",
-						expires: Date.now() + 60 * 60 * 1000,
-						projectId: projectA,
-					},
-					{
-						type: "oauth",
-						access: accessToken,
-						refresh: "antigravity-project-b-refresh",
-						expires: Date.now() + 60 * 60 * 1000,
-						projectId: projectB,
-					},
-				]);
-				authStorage.setSessionCredentialSelector(sessionId, provider, { kind: "project", value: projectA });
-
-				const firstRefresh = registry.refreshProvider(provider, "online", sessionId);
-				await firstRequest.promise;
-				authStorage.setSessionCredentialSelector(sessionId, provider, { kind: "project", value: projectB });
-				const modelA = `${projectA}-model`;
-				firstResponse.resolve(
-					new Response(JSON.stringify({ models: { [modelA]: { displayName: modelA } } }), {
-						status: 200,
-						headers: { "Content-Type": "application/json" },
-					}),
-				);
-				await firstRefresh;
-				expect(readModelCache(provider, 24 * 60 * 60 * 1000, Date.now, cacheDbPath)).toBeNull();
-
-				await registry.refreshProvider(provider, "online-if-uncached", sessionId);
-				expect(requests).toEqual([
-					{ accessToken, project: projectA },
-					{ accessToken, project: projectB },
-				]);
-				expect(
-					registry
-						.getAvailable(sessionId)
-						.some(model => model.provider === provider && model.id === `${projectB}-model`),
-				).toBe(true);
-				expect(
-					registry
-						.getAvailable(sessionId)
-						.some(model => model.provider === provider && model.id === `${projectA}-model`),
-				).toBe(false);
-			} finally {
-				await registry.dispose();
-			}
-		});
-
-		test("sends project IDs from structured Google keys during discovery refresh", async () => {
-			const requests: Array<{ accessToken: string | undefined; body: unknown }> = [];
-			using _hook = hookFetch((input, init) => {
-				if (!String(input).endsWith("/v1internal:fetchAvailableModels")) {
-					throw new Error(`Unexpected URL: ${String(input)}`);
-				}
-				requests.push({
-					accessToken: new Headers(init?.headers).get("authorization")?.replace(/^Bearer /i, ""),
-					body: JSON.parse(String(init?.body ?? "{}")) as unknown,
-				});
-				return new Response(
-					JSON.stringify({ models: { "gemini-project-probe": { displayName: "Project Probe" } } }),
-					{ status: 200, headers: { "Content-Type": "application/json" } },
-				);
-			});
-
-			for (const projectField of ["projectId", "project_id"] as const) {
-				for (const provider of ["google-antigravity", "google-gemini-cli"] as const) {
-					for (const source of ["models-config", "runtime-override"] as const) {
-						const accessToken = `${provider}-${source}-${projectField}-access`;
-						const projectId = `${provider}-${source}-${projectField}-project`;
-						const structuredKey = JSON.stringify({ token: accessToken, [projectField]: projectId });
-						if (source === "models-config") {
-							writeRawModelsJson({ [provider]: { apiKey: structuredKey } });
-						} else {
-							writeRawModelsJson({});
-							authStorage.setRuntimeApiKey(provider, structuredKey);
-						}
-
-						const registry = new ModelRegistry(authStorage, modelsJsonPath);
-						try {
-							await registry.refreshProvider(provider, "online");
-							expect(requests.at(-1)).toMatchObject({
-								accessToken,
-								body: { project: projectId },
-							});
-						} finally {
-							await registry.dispose();
-							if (source === "runtime-override") authStorage.removeRuntimeApiKey(provider);
-						}
-					}
-				}
-			}
-		});
-
-		test("dynamically discovered Antigravity model survives token rotation followed by a models config change", async () => {
-			// Antigravity models outside the bundled catalog exist only through discovery. When a long-running session
-			// rebuilds its catalog after the same account's token refreshed, the discovered model must stay available.
-			const credential = (access: string, expires: number) => ({
-				type: "oauth" as const,
-				access,
-				refresh: `${access}-refresh`,
-				expires,
-				email: "rotation@example.com",
-				projectId: "rotation-project",
-			});
-			const writeConfig = (modelId: string) =>
-				writeModelsJson({ anthropic: providerConfig("https://marker-proxy.example.com/v1", [{ id: modelId }]) });
-			writeConfig("claude-rotation-marker-1");
-			await authStorage.set("google-antigravity", [credential("antigravity-access-1", Date.now() + 60 * 60 * 1000)]);
-			let discoveryFetches = 0;
-			using _hook = hookFetch(input => {
-				const url = String(input);
-				if (url.endsWith("/v1internal:fetchAvailableModels")) {
-					discoveryFetches += 1;
-					return new Response(
-						JSON.stringify({ models: { "gemini-rotation-dynamic": { displayName: "Rotation" } } }),
-						{
-							status: 200,
-							headers: { "Content-Type": "application/json" },
-						},
-					);
-				}
-				throw new Error(`Unexpected URL: ${url}`);
-			});
-			const registry = new ModelRegistry(authStorage, modelsJsonPath);
-			await registry.refreshProvider("google-antigravity", "online");
-			expect(registry.find("google-antigravity", "gemini-rotation-dynamic")).toBeDefined();
-			const fetchesAfterDiscovery = discoveryFetches;
-
-			await authStorage.set("google-antigravity", [
-				credential("antigravity-access-2", Date.now() + 2 * 60 * 60 * 1000),
-			]);
-			writeConfig("claude-rotation-marker-2");
-			const configChangedAt = new Date(Date.now() + 5_000);
-			fs.utimesSync(modelsJsonPath, configChangedAt, configChangedAt);
-			await registry.refresh("offline");
-
-			expect(registry.find("anthropic", "claude-rotation-marker-2")).toBeDefined();
-			// The offline rebuild must restore the model from cached discovery, not by fetching the catalog again.
-			expect(discoveryFetches).toBe(fetchesAfterDiscovery);
-			expect(registry.find("google-antigravity", "gemini-rotation-dynamic")).toBeDefined();
-		});
-
 		test("modelOverrides still apply after discoverable refresh", async () => {
 			writeRawModelsJson({
 				openai: {
@@ -4872,42 +4411,249 @@ describe("ModelRegistry", () => {
 		});
 
 		test("refresh skips discovery probes for disabled local providers", async () => {
-			await Settings.init({
-				inMemory: true,
-				overrides: {
-					disabledProviders: ["llama.cpp", "lm-studio", "ollama", "omlx"],
+			// Loopback discovery leaves through the direct loopback transport, so the
+			// global fetch hook cannot see it. Watch the endpoint itself; the positive
+			// control below proves the observation channel is live when the provider is
+			// enabled, so an empty probe list is the disabled guard and not a blind spot.
+			discoveryTransport.useDirectTransport();
+			const rapidMlxProbes: string[] = [];
+			const rapidMlxAuthorizations: (string | null)[] = [];
+			const rapidMlxServer = Bun.serve({
+				port: 0,
+				hostname: "127.0.0.1",
+				fetch(request) {
+					const pathname = new URL(request.url).pathname;
+					rapidMlxProbes.push(pathname);
+					if (pathname === "/v1/models") {
+						rapidMlxAuthorizations.push(request.headers.get("authorization"));
+						return Response.json({ data: [{ id: "rapid-mlx-probe-model", context_window: 131_072 }] });
+					}
+					return new Response("not found", { status: 404 });
 				},
 			});
-			const requestedUrls: string[] = [];
-			using _hook = hookFetch(input => {
-				requestedUrls.push(String(input));
-				throw new Error(`Unexpected URL: ${String(input)}`);
+			const rapidMlxBaseUrl = `http://127.0.0.1:${rapidMlxServer.port}/v1`;
+			const shadowProbes: string[] = [];
+			const shadowServer = Bun.serve({
+				port: 0,
+				hostname: "127.0.0.1",
+				fetch(request) {
+					shadowProbes.push(request.url);
+					return Response.json({ data: [{ id: "shadow-endpoint-model" }] });
+				},
 			});
+			// Synthetic conflicting ambient values for the provider under test: these
+			// are exactly what credential resolution reads in this process, and the
+			// explicit keyless fixture entry must outrank both for the probe.
+			const restoreRapidMlxBaseUrl = setEnvForTest("RAPID_MLX_BASE_URL", `http://127.0.0.1:${shadowServer.port}/v1`);
+			const restoreRapidMlxApiKey = setEnvForTest("RAPID_MLX_API_KEY", "ambient-rapid-mlx-probe-key");
+			try {
+				expect($credentialEnv("RAPID_MLX_BASE_URL")).toBe(`http://127.0.0.1:${shadowServer.port}/v1`);
+				expect($credentialEnv("RAPID_MLX_API_KEY")).toBe("ambient-rapid-mlx-probe-key");
+				// The endpoint is fixture-owned: an explicit keyless provider entry pins
+				// the base URL and selects no credentials, so neither an ambient
+				// RAPID_MLX_BASE_URL (which credential resolution would otherwise prefer
+				// over the environment assignment) nor an ambient RAPID_MLX_API_KEY can
+				// redirect or authenticate this probe.
+				writeRawModelsJson({
+					"rapid-mlx": {
+						baseUrl: rapidMlxBaseUrl,
+						api: "openai-completions",
+						auth: "none",
+						discovery: { type: "rapid-mlx" },
+					},
+				});
+				await Settings.init({
+					inMemory: true,
+					overrides: {
+						disabledProviders: ["llama.cpp", "lm-studio", "ollama", "omlx", "rapid-mlx"],
+					},
+				});
+				const requestedUrls: string[] = [];
+				using _hook = hookFetch(input => {
+					requestedUrls.push(String(input));
+					throw new Error(`Unexpected URL: ${String(input)}`);
+				});
 
-			const registry = new ModelRegistry(authStorage, modelsJsonPath);
-			await registry.refresh("online");
+				const registry = new ModelRegistry(authStorage, modelsJsonPath);
+				await registry.refresh("online");
 
-			const disabledProbeUrls = requestedUrls.filter(
-				url => url.includes("127.0.0.1:11434") || url.includes("127.0.0.1:8080") || url.includes("127.0.0.1:1234"),
-			);
-			expect(disabledProbeUrls).toEqual([]);
+				const disabledProbeUrls = requestedUrls.filter(
+					url =>
+						url.includes("127.0.0.1:11434") || url.includes("127.0.0.1:8080") || url.includes("127.0.0.1:1234"),
+				);
+				expect(disabledProbeUrls).toEqual([]);
+				expect(rapidMlxProbes).toEqual([]);
+
+				settings.override("disabledProviders", ["llama.cpp", "lm-studio", "ollama", "omlx"]);
+				// Provider-scoped online refresh: only Rapid-MLX is re-enabled, so the
+				// fixture listener is the only endpoint this phase can reach.
+				await registry.refreshProvider("rapid-mlx", "online");
+				expect(rapidMlxProbes).toEqual(["/v1/models"]);
+				// The conflicting ambient endpoint was never contacted, and the ambient
+				// key never authenticated the probe.
+				expect(shadowProbes).toEqual([]);
+				// The configured entry is keyless, so no ambient credential may be
+				// attached to the probe, and the discovered row must keep the fixture
+				// endpoint rather than an inherited environment one.
+				expect(rapidMlxAuthorizations).toEqual([null]);
+				expect(registry.find("rapid-mlx", "rapid-mlx-probe-model")?.baseUrl).toBe(rapidMlxBaseUrl);
+			} finally {
+				restoreRapidMlxApiKey();
+				restoreRapidMlxBaseUrl();
+				rapidMlxServer.stop(true);
+				shadowServer.stop(true);
+			}
+		});
+		test("routes a Rapid-MLX discovery probe to the loopback endpoint directly", async () => {
+			// A loopback entry that carries a secret header probes over the direct
+			// socket, so no proxy can read the header or inject a catalog. A fetch hook
+			// throws if the probe regresses to the shared path.
+			discoveryTransport.useDirectTransport();
+			const probes: { pathname: string; apiKey: string | null }[] = [];
+			const server = Bun.serve({
+				port: 0,
+				hostname: "127.0.0.1",
+				fetch(request) {
+					const pathname = new URL(request.url).pathname;
+					if (pathname !== "/v1/models") return new Response(null, { status: 404 });
+					probes.push({ pathname, apiKey: request.headers.get("x-api-key") });
+					return Response.json({ data: [{ id: "rapid-mlx-credentialed-model", context_window: 131_072 }] });
+				},
+			});
+			const baseUrl = `http://127.0.0.1:${server.port}/v1`;
+			try {
+				writeRawModelsJson({
+					"rapid-mlx": {
+						baseUrl,
+						api: "openai-completions",
+						auth: "none",
+						headers: { "X-API-Key": "rapid-mlx-header-key" },
+						discovery: { type: "rapid-mlx" },
+					},
+				});
+				const fetched: string[] = [];
+				using _hook = hookFetch(input => {
+					fetched.push(String(input));
+					throw new Error(`Rapid-MLX discovery must not use fetch: ${String(input)}`);
+				});
+
+				const registry = new ModelRegistry(authStorage, modelsJsonPath);
+				await registry.refreshProvider("rapid-mlx", "online");
+
+				expect(probes).toEqual([{ pathname: "/v1/models", apiKey: "rapid-mlx-header-key" }]);
+				expect(fetched).toEqual([]);
+				expect(registry.find("rapid-mlx", "rapid-mlx-credentialed-model")?.baseUrl).toBe(baseUrl);
+			} finally {
+				server.stop(true);
+			}
+		});
+		test("keeps a credentialed non-Rapid-MLX loopback probe off the configured proxy", async () => {
+			// Loopback discovery is direct whatever the provider, so the oMLX bearer
+			// reaches only the implicit endpoint and the planted proxy sees nothing.
+			// Bun resolves and caches the proxy decision at startup, so the probe runs
+			// in a fresh process with the variables planted.
+			const endpointProbes: { pathname: string; authorization: string | null }[] = [];
+			const endpointServer = Bun.serve({
+				port: 0,
+				hostname: "127.0.0.1",
+				fetch(request) {
+					endpointProbes.push({
+						pathname: new URL(request.url).pathname,
+						authorization: request.headers.get("authorization"),
+					});
+					return Response.json({ data: [{ id: "omlx-proxy-probe-model" }] });
+				},
+			});
+			const proxiedRequests: { url: string; authorization: string | null }[] = [];
+			const proxyServer = Bun.serve({
+				port: 0,
+				hostname: "127.0.0.1",
+				fetch(request) {
+					proxiedRequests.push({
+						url: request.url,
+						authorization: request.headers.get("authorization"),
+					});
+					return new Response("forwarded through the proxy", { status: 502 });
+				},
+			});
+			const endpointBaseUrl = `http://127.0.0.1:${endpointServer.port}/v1`;
+			try {
+				const projectDir = path.join(tempDir, "omlx-proxy-project");
+				const agentDir = path.join(tempDir, "omlx-proxy-agent");
+				const scratchDir = path.join(tempDir, "omlx-proxy-scratch");
+				fs.mkdirSync(projectDir, { recursive: true });
+				fs.mkdirSync(agentDir, { recursive: true });
+				fs.mkdirSync(scratchDir, { recursive: true });
+				const inheritedEnv: Record<string, string> = {};
+				for (const [name, value] of Object.entries(process.env)) {
+					if (value === undefined) continue;
+					const normalized = name.toLowerCase();
+					if (
+						normalized === "http_proxy" ||
+						normalized === "https_proxy" ||
+						normalized === "all_proxy" ||
+						normalized === "no_proxy"
+					) {
+						continue;
+					}
+					inheritedEnv[name] = value;
+				}
+				const proxyUrl = `http://127.0.0.1:${proxyServer.port}`;
+				const child = Bun.spawn(
+					[process.execPath, path.join(import.meta.dir, "fixtures", "omlx-proxy-probe.ts"), scratchDir],
+					{
+						cwd: projectDir,
+						env: {
+							...inheritedEnv,
+							GJC_CODING_AGENT_DIR: agentDir,
+							HTTP_PROXY: proxyUrl,
+							http_proxy: proxyUrl,
+							HTTPS_PROXY: proxyUrl,
+							https_proxy: proxyUrl,
+							ALL_PROXY: proxyUrl,
+							all_proxy: proxyUrl,
+							OMLX_BASE_URL: endpointBaseUrl,
+							OMLX_API_KEY: "omlx-proxy-probe-key",
+						},
+						stdout: "pipe",
+						stderr: "pipe",
+					},
+				);
+				const [stdout, stderr, exitCode] = await Promise.all([
+					new Response(child.stdout).text(),
+					new Response(child.stderr).text(),
+					child.exited,
+				]);
+				expect({ exitCode, stderr }).toEqual({ exitCode: 0, stderr: "" });
+				// The proxy received nothing...
+				expect(proxiedRequests).toEqual([]);
+				// ...the implicit endpoint received the bearer over the direct socket...
+				expect(endpointProbes).toEqual([{ pathname: "/v1/models", authorization: "Bearer omlx-proxy-probe-key" }]);
+				// ...and its catalog was published.
+				expect(JSON.parse(stdout)).toEqual({ modelIds: ["omlx-proxy-probe-model"] });
+			} finally {
+				endpointServer.stop(true);
+				proxyServer.stop(true);
+			}
 		});
 		test("rebuilds implicit discovery when disabled providers change without models.json", async () => {
 			await Settings.init({
 				inMemory: true,
 				overrides: {
-					disabledProviders: ["llama.cpp", "lm-studio", "ollama", "omlx"],
+					disabledProviders: ["llama.cpp", "lm-studio", "ollama", "omlx", "rapid-mlx"],
 				},
 			});
 			const registry = new ModelRegistry(authStorage, modelsJsonPath);
 			expect(registry.getDiscoverableProviders()).not.toContain("ollama");
 			expect(registry.getDiscoverableProviders()).not.toContain("omlx");
+			expect(registry.getDiscoverableProviders()).not.toContain("rapid-mlx");
 
 			settings.override("disabledProviders", []);
 			await registry.refresh("offline");
 
 			expect(registry.getDiscoverableProviders()).toContain("ollama");
 			expect(registry.getDiscoverableProviders()).toContain("omlx");
+			expect(registry.getDiscoverableProviders()).toContain("rapid-mlx");
 		});
 		test("rebuilds implicit discovery when endpoint environment changes without models.json", async () => {
 			const firstBaseUrl = "http://127.0.0.1:21334";

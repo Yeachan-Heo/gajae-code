@@ -11,7 +11,10 @@ import {
 	ManagedSessionDescendantStore,
 	managedDirectoryRoot,
 } from "../src/session/internal/managed-session-storage";
-import { SessionManager } from "../src/session/session-manager";
+import { SessionClaimSet } from "../src/session/internal/session-claim-set";
+import { getSessionMessageEntryId, SessionManager } from "../src/session/session-manager";
+import { SessionHeldError } from "../src/session/session-owner-holder";
+import { beginSessionTitleGeneration, isSessionTitleGenerationCurrent } from "../src/utils/session-title-generation";
 
 const roots: string[] = [];
 afterEach(async () => {
@@ -74,6 +77,85 @@ it.each([
 	} finally {
 		await session.dispose();
 		auth.close();
+	}
+});
+
+// A peer replaced the transcript: the expected-identity fence refuses the next append.
+async function replaceTranscript(file: string): Promise<void> {
+	await Bun.write(`${file}.successor`, await Bun.file(file).text());
+	await fs.rename(`${file}.successor`, file);
+}
+
+// The native append gave up waiting for another writer's hold (Linux-only natively).
+async function holdTranscriptBusy(): Promise<void> {
+	vi.spyOn(ManagedSessionDescendantStore.prototype, "appendExpectedIdentitySync").mockImplementationOnce(() => {
+		throw new Error("transcript_busy");
+	});
+}
+
+// Another process holds the session: enforce's write gate refuses before any write.
+async function holdSessionElsewhere(): Promise<void> {
+	vi.spyOn(SessionClaimSet.prototype, "checkWrite").mockImplementationOnce(() => {
+		throw new SessionHeldError("peer-session");
+	});
+}
+
+it.each([
+	{ refusal: "identity mismatch", refuse: replaceTranscript, error: ManagedAppendIdentityMismatchError },
+	{ refusal: "transcript_busy", refuse: holdTranscriptBusy, error: "transcript_busy" },
+	{ refusal: "session held", refuse: holdSessionElsewhere, error: SessionHeldError },
+])("leaves no entry id, title invalidation or revision advance behind a refused append ($refusal)", async ({
+	refuse,
+	error,
+}) => {
+	const root = await makeRoot();
+	const manager = SessionManager.create(root, SessionManager.managedDestination(root, path.join(root, "agent")));
+	try {
+		manager.appendMessage({ role: "user", content: "original", timestamp: 1 });
+		await manager.ensureOnDisk();
+		const file = manager.getSessionFile();
+		if (!file) throw new Error("Missing transcript");
+		await refuse(file);
+		const transcript = await Bun.file(file).text();
+		const entriesBefore = manager.getEntries().map(entry => entry.id);
+		const leafBefore = manager.getLeafId();
+		const revisionsBefore = manager.revisionSnapshot();
+		const titleGeneration = beginSessionTitleGeneration(manager);
+		const loser = { role: "user" as const, content: "loser", timestamp: 2 };
+
+		expect(() => manager.appendMessage(loser)).toThrow(error);
+
+		expect(manager.getEntries().map(entry => entry.id)).toEqual(entriesBefore);
+		expect(manager.getLeafId()).toBe(leafBefore);
+		// Nothing was written, so the message must not claim a transcript entry.
+		expect(getSessionMessageEntryId(loser)).toBeUndefined();
+		// A pending title regeneration is still current: no newer user message landed.
+		expect(isSessionTitleGenerationCurrent(manager, titleGeneration)).toBe(true);
+		expect(manager.revisionSnapshot()).toEqual(revisionsBefore);
+		expect(await Bun.file(file).text()).toBe(transcript);
+	} finally {
+		await manager.closeStrict();
+	}
+});
+
+it("keeps a message's previous entry id when appending it again is refused", async () => {
+	const root = await makeRoot();
+	const manager = SessionManager.create(root, SessionManager.managedDestination(root, path.join(root, "agent")));
+	try {
+		const message = { role: "user" as const, content: "original", timestamp: 1 };
+		const durableId = manager.appendMessage(message);
+		await manager.ensureOnDisk();
+		const file = manager.getSessionFile();
+		if (!file) throw new Error("Missing transcript");
+		await replaceTranscript(file);
+
+		expect(() => manager.appendMessage(message)).toThrow(ManagedAppendIdentityMismatchError);
+
+		// The refused attempt's id is gone; the entry the message already owns is not.
+		expect(getSessionMessageEntryId(message)).toBe(durableId);
+		expect(manager.getEntry(durableId)).toBeDefined();
+	} finally {
+		await manager.closeStrict();
 	}
 });
 

@@ -348,6 +348,20 @@ export class AuthBrokerClient {
 		}) as Promise<CredentialIfAbsentUploadResponse>;
 	}
 
+	/** Insert only if the provider has no row on the broker; checked in the broker's transaction. */
+	async uploadCredentialIfProviderEmpty(
+		provider: string,
+		credential: AuthCredential,
+		signal?: AbortSignal,
+	): Promise<CredentialIfAbsentUploadResponse> {
+		const body: CredentialUploadRequest = { provider, credential };
+		return this.#request("POST", "/v1/credential/if-provider-empty", {
+			body,
+			schema: credentialIfAbsentUploadResponseSchema,
+			signal,
+		}) as Promise<CredentialIfAbsentUploadResponse>;
+	}
+
 	async #request<TSchema extends ZodType>(
 		method: "GET" | "POST",
 		path: string,

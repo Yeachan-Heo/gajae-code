@@ -45,6 +45,7 @@ import type {
 	AgentState,
 	AgentTool,
 	AgentToolContext,
+	GetApiKeyFn,
 	ManagedAttemptContinuation,
 	ManagedAttemptContinuationOwnership,
 	ManagedAttemptDecision,
@@ -353,7 +354,7 @@ export interface AgentOptions {
 	 * Resolves an API key dynamically for each LLM call.
 	 * Useful for expiring tokens (e.g., GitHub Copilot OAuth).
 	 */
-	getApiKey?: (provider: string) => Promise<string | undefined> | string | undefined;
+	getApiKey?: GetApiKeyFn;
 	getAuthCredentialType?: (provider: string) => "api_key" | "oauth" | undefined;
 
 	/**
@@ -534,6 +535,7 @@ export class Agent {
 		error: undefined,
 	};
 	#contextRevision = 0;
+	#historyRevision = 0;
 	#attemptAuthority = createAttemptScopeAuthority();
 	#runHandles = new Map<number | ManagedLogicalRunId, AttemptRunHandle>();
 
@@ -548,7 +550,9 @@ export class Agent {
 	) => Promise<AgentMessage[]>;
 	#steeringQueue: AgentMessage[] = [];
 	#steeringWaiters = new Set<() => void>();
+	#queueChangeWaiters = new Set<() => void>();
 	#followUpQueue: AgentMessage[] = [];
+	#followUpWaiters = new Set<() => void>();
 	#followUpForceOneAtATime = new WeakSet<AgentMessage>();
 	#followUpBatches = new WeakMap<AgentMessage, readonly AgentMessage[]>();
 	#steeringForceOneAtATime = new WeakSet<AgentMessage>();
@@ -600,6 +604,7 @@ export class Agent {
 	#onToolChoiceIncapability?: AgentLoopConfig["onToolChoiceIncapability"];
 	#onHarmonyLeak?: (event: HarmonyAuditEvent) => void | Promise<void>;
 	#onBeforeYield?: () => Promise<void> | void;
+	#stepBoundaryMessageProvider?: () => AgentMessage[];
 	#shouldPause?: AgentLoopConfig["shouldPause"];
 	/** While set and returning true, the run does not DEQUEUE steering (admission is unaffected). */
 	#steeringAdmissionFence?: () => boolean;
@@ -645,7 +650,7 @@ export class Agent {
 	}
 
 	streamFn: StreamFn;
-	getApiKey?: (provider: string) => Promise<string | undefined> | string | undefined;
+	getApiKey?: GetApiKeyFn;
 	getAuthCredentialType?: (provider: string) => "api_key" | "oauth" | undefined;
 	/**
 	 * Hook invoked after tool arguments are validated and before execution.
@@ -957,6 +962,15 @@ export class Agent {
 		return this.#contextRevision;
 	}
 
+	/**
+	 * Revision of the committed message history alone. Unlike `contextRevision`,
+	 * prompt, tool and model publications do not advance it, so callers that need
+	 * to fence message ownership independently can compare only this counter.
+	 */
+	get historyRevision(): number {
+		return this.#historyRevision;
+	}
+
 	get appendOnlyContext(): AppendOnlyContextManager | undefined {
 		return this.#appendOnlyContext;
 	}
@@ -1001,6 +1015,16 @@ export class Agent {
 
 	setOnBeforeYield(fn: (() => Promise<void> | void) | undefined): void {
 		this.#onBeforeYield = fn;
+	}
+
+	/**
+	 * Supplies asynchronous messages to deliver at the next step boundary of the
+	 * active run (see {@link AgentLoopConfig.getStepBoundaryMessages}). The
+	 * provider is not consulted while steering admission is fenced or once the
+	 * run is aborted, so it never drains work the run cannot deliver.
+	 */
+	setStepBoundaryMessageProvider(fn: (() => AgentMessage[]) | undefined): void {
+		this.#stepBoundaryMessageProvider = fn;
 	}
 
 	setShouldPause(fn: AgentLoopConfig["shouldPause"] | undefined): void {
@@ -1305,6 +1329,7 @@ export class Agent {
 		}
 		this.#state.messages = ms.slice();
 		this.#contextRevision++;
+		this.#historyRevision++;
 	}
 
 	appendMessage(m: AgentMessage) {
@@ -1313,6 +1338,7 @@ export class Agent {
 		// via slice() at the API boundary, so no caller relies on per-append array identity.
 		this.#state.messages.push(m);
 		this.#contextRevision++;
+		this.#historyRevision++;
 	}
 
 	popMessage(): AgentMessage | undefined {
@@ -1320,6 +1346,7 @@ export class Agent {
 		const removed = this.#state.messages.at(-1);
 		this.#state.messages = messages;
 		this.#contextRevision++;
+		this.#historyRevision++;
 
 		if (removed && this.#state.streamMessage === removed) {
 			this.#state.streamMessage = null;
@@ -1329,11 +1356,13 @@ export class Agent {
 	}
 
 	/**
-	 * For callers that mutate committed messages or the system prompt in place
-	 * outside Agent-owned mutators.
+	 * For callers that mutate committed messages in place outside Agent-owned
+	 * mutators. Prompt mutations must use `setSystemPrompt` so they stay out of the
+	 * history revision.
 	 */
 	touchContext(): void {
 		this.#contextRevision++;
+		this.#historyRevision++;
 	}
 
 	/**
@@ -1406,6 +1435,55 @@ export class Agent {
 	}
 
 	/**
+	 * Resolves when a follow-up message is queued after the wait starts, or when `signal` aborts, without consuming the message. Used by wait-style tools to interrupt their observation when the user queues a follow-up.
+	 */
+	waitForFollowUpArrival(signal: AbortSignal): Promise<void> {
+		if (signal.aborted) return Promise.resolve();
+		const { promise, resolve } = Promise.withResolvers<void>();
+		let settled = false;
+		const settle = () => {
+			if (settled) return;
+			settled = true;
+			this.#followUpWaiters.delete(settle);
+			signal.removeEventListener("abort", settle);
+			resolve();
+		};
+		this.#followUpWaiters.add(settle);
+		signal.addEventListener("abort", settle, { once: true });
+		return promise;
+	}
+
+	/**
+	 * Notify follow-up waiters without queueing a message. Used by the session
+	 * when a deferred SDK follow-up is admitted, so job poll can interrupt
+	 * immediately without waiting for the message to enter the agent queue.
+	 */
+	notifyFollowUpWaiters(): void {
+		for (const notify of [...this.#followUpWaiters]) notify();
+	}
+
+	/**
+	 * Resolves when the queue state changes (messages removed or reordered), or
+	 * when `signal` aborts. Used by snapshot consumers to observe queue mutations
+	 * without being affected by arrival-only waiter semantics.
+	 */
+	waitForQueueChange(signal: AbortSignal): Promise<void> {
+		if (signal.aborted) return Promise.resolve();
+		const { promise, resolve } = Promise.withResolvers<void>();
+		let settled = false;
+		const settle = () => {
+			if (settled) return;
+			settled = true;
+			this.#queueChangeWaiters.delete(settle);
+			signal.removeEventListener("abort", settle);
+			resolve();
+		};
+		this.#queueChangeWaiters.add(settle);
+		signal.addEventListener("abort", settle, { once: true });
+		return promise;
+	}
+
+	/**
 	 * Queue a follow-up message to be processed after the agent finishes.
 	 * Delivered only when agent has no more tool calls or steering messages.
 	 *
@@ -1419,6 +1497,7 @@ export class Agent {
 			this.#followUpForceOneAtATime.add(m);
 		}
 		this.#followUpQueue.push(m);
+		for (const notify of [...this.#followUpWaiters]) notify();
 	}
 
 	/**
@@ -1457,16 +1536,27 @@ export class Agent {
 	}
 
 	clearSteeringQueue() {
-		this.#steeringQueue = [];
+		if (this.#steeringQueue.length > 0) {
+			this.#steeringQueue = [];
+			for (const notify of [...this.#queueChangeWaiters]) notify();
+		}
 	}
 
 	clearFollowUpQueue() {
-		this.#followUpQueue = [];
+		if (this.#followUpQueue.length > 0) {
+			this.#followUpQueue = [];
+			for (const notify of [...this.#queueChangeWaiters]) notify();
+		}
 	}
 
 	clearAllQueues() {
+		const hadSteering = this.#steeringQueue.length > 0;
+		const hadFollowUp = this.#followUpQueue.length > 0;
 		this.#steeringQueue = [];
 		this.#followUpQueue = [];
+		if (hadSteering || hadFollowUp) {
+			for (const notify of [...this.#queueChangeWaiters]) notify();
+		}
 	}
 
 	hasQueuedMessages(): boolean {
@@ -1492,6 +1582,7 @@ export class Agent {
 	restoreSteering(messages: AgentMessage[]): void {
 		if (messages.length === 0) return;
 		this.#steeringQueue = [...messages, ...this.#steeringQueue];
+		for (const notify of [...this.#queueChangeWaiters]) notify();
 	}
 
 	/** Snapshot the follow-up queue without mutating it. */
@@ -1503,6 +1594,7 @@ export class Agent {
 	restoreFollowUp(messages: AgentMessage[]): void {
 		if (messages.length === 0) return;
 		this.#followUpQueue = [...messages, ...this.#followUpQueue];
+		for (const notify of [...this.#queueChangeWaiters]) notify();
 	}
 
 	/** Snapshot both executable queues as one atomic session-level view. */
@@ -1515,8 +1607,17 @@ export class Agent {
 
 	/** Replace both executable queues with a prior snapshot. */
 	restoreQueues(snapshot: AgentQueueSnapshot): void {
+		const steeringChanged =
+			this.#steeringQueue.length !== snapshot.steering.length ||
+			this.#steeringQueue.some((msg, i) => msg !== snapshot.steering[i]);
+		const followUpChanged =
+			this.#followUpQueue.length !== snapshot.followUp.length ||
+			this.#followUpQueue.some((msg, i) => msg !== snapshot.followUp[i]);
 		this.#steeringQueue = snapshot.steering.slice();
 		this.#followUpQueue = snapshot.followUp.slice();
+		if (steeringChanged || followUpChanged) {
+			for (const notify of [...this.#queueChangeWaiters]) notify();
+		}
 	}
 
 	/**
@@ -1555,6 +1656,7 @@ export class Agent {
 		const taken = takes.flat();
 		if (taken.length === 0) return [];
 		this.#steeringQueue = this.#steeringQueue.slice(taken.length);
+		for (const notify of [...this.#queueChangeWaiters]) notify();
 		return taken;
 	}
 
@@ -1566,16 +1668,19 @@ export class Agent {
 			this.#followUpBatches.delete(first);
 			if (batch.every((message, index) => this.#followUpQueue[index] === message)) {
 				this.#followUpQueue = this.#followUpQueue.slice(batch.length);
+				for (const notify of [...this.#queueChangeWaiters]) notify();
 				return [...batch];
 			}
 		}
 		if (this.#followUpMode === "one-at-a-time") {
 			this.#followUpQueue = this.#followUpQueue.slice(1);
+			for (const notify of [...this.#queueChangeWaiters]) notify();
 			return [first];
 		}
 
 		if (this.#followUpForceOneAtATime.has(first)) {
 			this.#followUpQueue = this.#followUpQueue.slice(1);
+			for (const notify of [...this.#queueChangeWaiters]) notify();
 			return [first];
 		}
 
@@ -1583,6 +1688,7 @@ export class Agent {
 		const takeCount = forcedIndex === -1 ? this.#followUpQueue.length : forcedIndex;
 		const followUp = this.#followUpQueue.slice(0, takeCount);
 		this.#followUpQueue = this.#followUpQueue.slice(takeCount);
+		for (const notify of [...this.#queueChangeWaiters]) notify();
 		return followUp;
 	}
 
@@ -1591,16 +1697,25 @@ export class Agent {
 	 * Used by dequeue keybinding.
 	 */
 	popLastSteer(): AgentMessage | undefined {
-		return this.#steeringQueue.pop();
+		const removed = this.#steeringQueue.pop();
+		if (removed !== undefined) {
+			for (const notify of [...this.#queueChangeWaiters]) notify();
+		}
+		return removed;
 	}
 	removeSteerAt(index: number): AgentMessage | undefined {
 		if (index < 0 || index >= this.#steeringQueue.length) return undefined;
 		const [removed] = this.#steeringQueue.splice(index, 1);
+		for (const notify of [...this.#queueChangeWaiters]) notify();
 		return removed;
 	}
 
 	moveSteer(fromIndex: number, toIndex: number): boolean {
-		return this.#moveQueuedMessage(this.#steeringQueue, fromIndex, toIndex);
+		const success = this.#moveQueuedMessage(this.#steeringQueue, fromIndex, toIndex);
+		if (success && fromIndex !== toIndex) {
+			for (const notify of [...this.#queueChangeWaiters]) notify();
+		}
+		return success;
 	}
 
 	/**
@@ -1608,16 +1723,25 @@ export class Agent {
 	 * Used by dequeue keybinding.
 	 */
 	popLastFollowUp(): AgentMessage | undefined {
-		return this.#followUpQueue.pop();
+		const removed = this.#followUpQueue.pop();
+		if (removed !== undefined) {
+			for (const notify of [...this.#queueChangeWaiters]) notify();
+		}
+		return removed;
 	}
 	removeFollowUpAt(index: number): AgentMessage | undefined {
 		if (index < 0 || index >= this.#followUpQueue.length) return undefined;
 		const [removed] = this.#followUpQueue.splice(index, 1);
+		for (const notify of [...this.#queueChangeWaiters]) notify();
 		return removed;
 	}
 
 	moveFollowUp(fromIndex: number, toIndex: number): boolean {
-		return this.#moveQueuedMessage(this.#followUpQueue, fromIndex, toIndex);
+		const success = this.#moveQueuedMessage(this.#followUpQueue, fromIndex, toIndex);
+		if (success && fromIndex !== toIndex) {
+			for (const notify of [...this.#queueChangeWaiters]) notify();
+		}
+		return success;
 	}
 
 	#moveQueuedMessage<T>(queue: T[], fromIndex: number, toIndex: number): boolean {
@@ -1652,12 +1776,17 @@ export class Agent {
 		}
 		const steering = beforeSteering - this.#steeringQueue.length;
 		const followUp = beforeFollowUp - this.#followUpQueue.length;
+		// Notify queue-change listeners when queue state changes
+		if (steering > 0 || followUp > 0) {
+			for (const notify of [...this.#queueChangeWaiters]) notify();
+		}
 		return { steering, followUp, total: steering + followUp };
 	}
 
 	clearMessages() {
 		this.#state.messages = [];
 		this.#contextRevision++;
+		this.#historyRevision++;
 	}
 
 	abort() {
@@ -1779,13 +1908,19 @@ export class Agent {
 	reset() {
 		this.#state.messages = [];
 		this.#contextRevision++;
+		this.#historyRevision++;
 		this.#state.isStreaming = false;
 		this.#state.streamMessage = null;
 		this.#state.pendingToolCalls = new Set<string>();
 		this.#managedLogicalRunOwner = undefined;
 		this.#state.error = undefined;
+		const hadSteering = this.#steeringQueue.length > 0;
+		const hadFollowUp = this.#followUpQueue.length > 0;
 		this.#steeringQueue = [];
 		this.#followUpQueue = [];
+		if (hadSteering || hadFollowUp) {
+			for (const notify of [...this.#queueChangeWaiters]) notify();
+		}
 		// A reset starts a new provider cache lineage (/new, context clear, handoff):
 		// its first request must report `initial`, not a mutation of the old session.
 		this.#promptPrefixTracker = new PromptPrefixTracker();
@@ -2287,6 +2422,14 @@ export class Agent {
 				if (this.#activeRunId !== runId) return;
 				await this.#onBeforeYield?.();
 			},
+			getStepBoundaryMessages: () => {
+				if (this.#activeRunId !== runId) return [];
+				// Same gates as the steering poll: a fenced (folding) or aborted run
+				// cannot deliver, so the entries stay queued for their existing path.
+				if (this.#steeringAdmissionFence?.() === true) return [];
+				if (abortController.signal.aborted) return [];
+				return this.#stepBoundaryMessageProvider?.() ?? [];
+			},
 			shouldPause: () => {
 				if (this.#activeRunId !== runId) return false;
 				return this.#shouldPause?.() === true;
@@ -2664,6 +2807,7 @@ export class Agent {
 		if (this.#steeringQueue.length > 0) {
 			terminalEvent.disownedSteering = this.#steeringQueue;
 			this.#steeringQueue = [];
+			for (const notify of [...this.#queueChangeWaiters]) notify();
 		}
 		if (domain) {
 			setAgentTerminalOwnerContext(terminalEvent, {
