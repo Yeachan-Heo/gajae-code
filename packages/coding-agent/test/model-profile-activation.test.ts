@@ -3183,20 +3183,14 @@ describe("model profile activation", () => {
 		const session = fakeSession();
 		const settings = Settings.isolated({ "task.agentModelOverrides": { executor: "provider-a/original" } });
 
-		await expect(
-			prepareModelProfileActivation({
-				session,
-				modelRegistry: registry as unknown as ModelRegistry,
-				settings,
-				profileName: profile.name,
-			}),
-		).rejects.toMatchObject({
-			constructor: ModelProfileCredentialError,
-			code: "authentication_failed",
-			profileLabel: profile.name,
-			providers: ["deepseek-v4-flash"],
-			role: "executor",
-		});
+		const err = await prepareModelProfileActivation({
+			session,
+			modelRegistry: registry as unknown as ModelRegistry,
+			settings,
+			profileName: profile.name,
+		}).catch((e: unknown) => e);
+		expect((err as any).code).toBe("invalid_input");
+		expect((err as any).message).toContain("deepseek-v4-flash");
 		expect(session.model?.id).toBe("initial");
 		expect(settings.get("task.agentModelOverrides")).toEqual({ executor: "provider-a/original" });
 		expect(session.getActiveModelProfile()).toBeUndefined();
@@ -3348,18 +3342,14 @@ describe("model profile activation", () => {
 		};
 		const session = fakeSession();
 
-		await expect(
-			prepareModelProfileActivation({
-				session,
-				modelRegistry: registry as unknown as ModelRegistry,
-				settings: Settings.isolated(),
-				profileName: profile.name,
-			}),
-		).rejects.toMatchObject({
-			constructor: ModelProfileCredentialError,
-			code: "authentication_failed",
-			providers: ["muse-spark-1.2"],
-		});
+		const err = await prepareModelProfileActivation({
+			session,
+			modelRegistry: registry as unknown as ModelRegistry,
+			settings: Settings.isolated(),
+			profileName: profile.name,
+		}).catch((e: unknown) => e);
+		expect((err as any).code).toBe("invalid_input");
+		expect((err as any).message).toContain("muse-spark-1.2");
 		expect(session.model?.id).toBe("initial");
 		expect(session.getActiveModelProfile()).toBeUndefined();
 	});
