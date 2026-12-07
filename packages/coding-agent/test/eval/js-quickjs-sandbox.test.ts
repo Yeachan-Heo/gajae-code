@@ -492,6 +492,72 @@ describe("eval js quickjs sandbox", () => {
 			expect(result.exitCode).toBe(1);
 			expect(result.output).toContain("can never settle");
 		});
+
+		it("retains cell bindings when an external deadline signal expires with grace period", async () => {
+			fresh();
+			// Set a binding in the first cell.
+			await executeJs("const externalDeadlineBinding = 'retained';", {
+				sessionId: sessionKey,
+				session: makeSession(),
+				timeoutMs: 10_000,
+			});
+
+			// Execute a cell with an external deadline signal that expires quickly.
+			// The grace period should allow QuickJS to settle before the worker is killed.
+			const externalDeadlineMs = Date.now() + 150;
+			const externalSignal = AbortSignal.timeout(150);
+			const timedOut = await executeJs("await sleep(500);", {
+				sessionId: sessionKey,
+				session: makeSession(),
+				deadlineMs: externalDeadlineMs,
+				signal: externalSignal,
+			});
+			expect(timedOut.cancelled).toBe(true);
+
+			// Verify that the context is still alive and the binding was retained.
+			const after = await executeJs("return externalDeadlineBinding;", {
+				sessionId: sessionKey,
+				session: makeSession(),
+				timeoutMs: 10_000,
+			});
+			expect(after.exitCode).toBe(0);
+			expect(after.output.trim()).toBe("retained");
+			expect(liveVmContextCount()).toBe(1);
+		});
+
+		it("aborts in-flight tool calls before the external deadline grace period expires", async () => {
+			fresh();
+			const aborted = Promise.withResolvers<number>();
+			tools.set("read", {
+				name: "read",
+				label: "read",
+				description: "read tool",
+				parameters: z.object({}),
+				concurrency: "parallel",
+				execute(_id: string, _args: unknown, signal?: AbortSignal): Promise<AgentToolResult> {
+					return new Promise((_resolve, reject) => {
+						signal?.addEventListener("abort", () => {
+							aborted.resolve(Date.now());
+							reject(signal.reason);
+						});
+					});
+				},
+			} as unknown as AgentTool);
+
+			const started = Date.now();
+			const externalDeadlineMs = Date.now() + 100;
+			const externalSignal = AbortSignal.timeout(100);
+			const result = await executeJs("await tool.read({ path: 'slow' });", {
+				sessionId: sessionKey,
+				session: makeSession(),
+				deadlineMs: externalDeadlineMs,
+				signal: externalSignal,
+			});
+			expect(result.cancelled).toBe(true);
+			// Tool should be aborted well before the grace period (2000ms) completes.
+			// It should fire shortly after the external deadline expires.
+			expect((await aborted.promise) - started).toBeLessThan(1_500);
+		});
 	});
 
 	describe("runtime fidelity", () => {

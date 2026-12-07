@@ -56,6 +56,32 @@ function isAbortError(error: unknown): boolean {
 	);
 }
 
+/**
+ * Wraps an AbortSignal with a grace period. The resulting signal will not abort
+ * until the original signal aborts plus the grace delay, allowing background work
+ * (like QuickJS timeout settlement) to complete before the worker is hard-killed.
+ */
+function signalWithGrace(signal: AbortSignal | undefined, graceMs: number): AbortSignal | undefined {
+	if (!signal) return undefined;
+	if (signal.aborted) return signal;
+
+	const controller = new AbortController();
+	let abortTimer: ReturnType<typeof setTimeout> | undefined;
+
+	const abort = (): void => {
+		if (abortTimer !== undefined) return;
+		// Delay the abort to allow QuickJS to settle its timeout result.
+		abortTimer = setTimeout(() => {
+			const reason = signal.reason ?? new Error("Aborted");
+			controller.abort(reason);
+		}, graceMs);
+	};
+
+	signal.addEventListener("abort", abort, { once: true });
+
+	return controller.signal;
+}
+
 export async function executeJs(code: string, options: JsExecutorOptions): Promise<JsResult> {
 	const displayOutputs: JsDisplayOutput[] = [];
 	const outputSink = new OutputSink({
@@ -70,10 +96,12 @@ export async function executeJs(code: string, options: JsExecutorOptions): Promi
 	const hasTimeout = typeof timeoutMs === "number" && Number.isFinite(timeoutMs) && timeoutMs > 0;
 	const deadlineMs = hasTimeout ? Date.now() + timeoutMs : undefined;
 	const timeoutSignal = hasTimeout ? AbortSignal.timeout(timeoutMs + HOST_TIMEOUT_GRACE_MS) : undefined;
+	// Apply grace period to external signal to prevent hard-kill before QuickJS settles.
+	const externalSignalWithGrace = signalWithGrace(options.signal, HOST_TIMEOUT_GRACE_MS);
 	const signal =
-		options.signal && timeoutSignal
-			? AbortSignal.any([options.signal, timeoutSignal])
-			: (options.signal ?? timeoutSignal);
+		externalSignalWithGrace && timeoutSignal
+			? AbortSignal.any([externalSignalWithGrace, timeoutSignal])
+			: (externalSignalWithGrace ?? timeoutSignal);
 
 	try {
 		await executeInVmContext({
