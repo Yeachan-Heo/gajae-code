@@ -65,6 +65,14 @@ describe("Google AI Ultra plan sign-in with a pasted URL", () => {
 		expect(fetchMock).not.toHaveBeenCalled();
 	});
 
+	it("reports a declined consent as a canceled sign-in without exchanging anything", async () => {
+		const fetchMock = mockFetch(async () => new Response(TOKENS));
+		await expect(
+			loginWithPastedUrl((redirectUri, state) => `${redirectUri}?state=${state}&error=access_denied`),
+		).rejects.toThrow("Sign-in was canceled");
+		expect(fetchMock).not.toHaveBeenCalled();
+	});
+
 	it("exchanges the decoded code from a matching URL with the app's client", async () => {
 		let sent = new URLSearchParams();
 		mockFetch(async (_url, init) => {

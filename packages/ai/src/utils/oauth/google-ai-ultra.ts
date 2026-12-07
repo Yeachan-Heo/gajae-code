@@ -133,7 +133,13 @@ class GoogleAiUltraFlow extends OAuthCallbackFlow {
 		private nonce: string,
 		private dpopKey: EcPrivateJwk,
 	) {
-		super(ctrl, { preferredPort: 0, callbackPath: "/oauth2callback", callbackHostname: "127.0.0.1" });
+		// Ten minutes leaves time to finish a plan upgrade checkout in the browser.
+		super(ctrl, {
+			preferredPort: 0,
+			callbackPath: "/oauth2callback",
+			callbackHostname: "127.0.0.1",
+			timeoutMs: 10 * 60_000,
+		});
 	}
 
 	override generateState(): string {
@@ -208,6 +214,7 @@ export async function loginGoogleAiUltra(
 						const url = new URL(input.trim());
 						if (url.searchParams.get("state") !== state) throw new Error("Sign-in state mismatch");
 						const error = url.searchParams.get("error");
+						if (error === "access_denied") throw new Error("Sign-in was canceled");
 						if (error) throw new Error(`Google sign-in failed: ${error}`);
 						if (!url.searchParams.get("code")) throw new Error("Missing authorization code");
 						return input;
