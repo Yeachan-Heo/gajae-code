@@ -65,6 +65,7 @@ function formatUserMessagesForTitle(
 	obfuscateText?: (text: string) => string,
 ): string | undefined {
 	if (userMessages.length === 0) return undefined;
+	// Select retained messages first, then obfuscate only the selected messages.
 	const keptMessages =
 		userMessages.length > MAX_TITLE_CONVERSATION_MESSAGES
 			? [userMessages[0]!, ...userMessages.slice(-(MAX_TITLE_CONVERSATION_MESSAGES - 1))]
@@ -110,20 +111,30 @@ export function buildConversationTitleInputWithFallback(
 	const live = buildConversationTitleInput(messages, obfuscateText);
 	if (live) return live;
 
+	// Read only the bounded eligible active-branch user text, filtering evicted entries
+	// before resolving any payloads, while preserving persisted-user-before-summary precedence.
 	const persisted = sessionManager
 		? formatUserMessagesForTitle(sessionManager.getActiveBranchUserTexts(), obfuscateText)
 		: undefined;
 	if (persisted) return persisted;
 
-	// Active-path summaries are oldest first; the newest one reflects the current context.
+	// Select the latest eligible active-path summary so the generated title reflects
+	// the current context. Active-path summaries are oldest first, so iterate backwards
+	// and select the first (newest) match found.
+	let newestSummary: string | undefined;
 	for (let index = messages.length - 1; index >= 0; index--) {
 		const message = messages[index]!;
 		if (message.role !== "compactionSummary" && message.role !== "branchSummary") continue;
 		const summary = (obfuscateText ? obfuscateText(message.summary) : message.summary).trim();
 		if (!summary) continue;
-		return summary.length > MAX_INPUT_CHARS ? `${summary.slice(0, MAX_INPUT_CHARS)}…` : summary;
+		newestSummary = summary;
+		break;
 	}
-	return undefined;
+	return newestSummary
+		? newestSummary.length > MAX_INPUT_CHARS
+			? `${newestSummary.slice(0, MAX_INPUT_CHARS)}…`
+			: newestSummary
+		: undefined;
 }
 
 const setTitleTool: Tool = {

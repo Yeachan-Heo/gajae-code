@@ -120,4 +120,74 @@ describe("buildConversationTitleInputWithFallback", () => {
 		expect(seen).toEqual(["message 1", "message 16", "message 17", "message 18", "message 19", "message 20"]);
 		expect(input).toBe(seen.join("\n"));
 	});
+
+	it("[Regression: Finding 1] selects the newest summary when multiple eligible summaries exist", () => {
+		// When multiple summaries exist, the fallback must select the newest (latest) one.
+		// If it selected the first (oldest) one, the title would use stale context.
+		const messages = [
+			summary("Old context from earlier work"),
+			summary("Middle context from second compaction"),
+			summary("Newest context from latest compaction"),
+		];
+		const result = buildConversationTitleInputWithFallback(messages, persisted());
+		expect(result).toBe("Newest context from latest compaction");
+	});
+
+	it("[Regression: Finding 1] correctly handles mixed summary types with newest being preferred", () => {
+		// Even with mixed compaction/branch summaries, the newest one (by array order) should be selected.
+		const messages = [
+			summary("Old compaction"),
+			summary("Branch summary in middle", "branchSummary"),
+			summary("Newest compaction"), // This should be selected despite different types
+		];
+		const result = buildConversationTitleInputWithFallback(messages, persisted());
+		expect(result).toBe("Newest compaction");
+	});
+
+	it("[Regression: Finding 2] avoids materializing payload from evicted entries in cold-spill scenario", () => {
+		// When entries are evicted and cold-spilled, getActiveBranchUserTexts() should NOT
+		// materialize image payloads. This test verifies getBranchMaterializerCallCount stays stable.
+		const session = SessionManager.inMemory("/cwd", new MemorySessionStorage());
+		// Add a large evictable entry with an image payload
+		session.appendMessage({
+			role: "user",
+			content: [
+				{ type: "text", text: `large-${"u".repeat(600_000)}` },
+				{ type: "image", data: "aW1hZ2VfZGF0YV90aGF0X3Nob3VsZG5vdF9iZV9sb2FkZWQ=", mimeType: "image/png" },
+			],
+			timestamp: Date.now(),
+		});
+		const secondEntryId = session.appendMessage({ role: "user", content: "kept message", timestamp: Date.now() });
+		const compactionId = session.appendCompaction("summary", "description", secondEntryId, 100);
+		session.evictCompactedContent(secondEntryId, compactionId);
+
+		const before = session.getObservabilityStatsForTests();
+		const result = buildConversationTitleInputWithFallback([summary("Fallback summary")], session);
+		const after = session.getObservabilityStatsForTests();
+
+		// Verify no materialization happened during the fallback
+		expect(result).toBe("kept message");
+		expect(after.getBranchMaterializerCallCount).toBe(before.getBranchMaterializerCallCount);
+	});
+
+	it("[Regression: Finding 3] obfuscates only retained messages, not all branch messages", () => {
+		// If we have 20 persisted messages, obfuscation should ONLY run on the 6 retained ones
+		// (the first + last 5). If obfuscation runs on all 20, it's doing unnecessary work.
+		const session = persisted(...Array.from({ length: 20 }, (_, i) => `msg-${i + 1}`));
+		const obfuscationCalls: string[] = [];
+		const obfuscator = (text: string) => {
+			obfuscationCalls.push(text);
+			return text.replace(/msg/g, "MSG");
+		};
+
+		const result = buildConversationTitleInputWithFallback([summary("fallback")], session, obfuscator);
+
+		// Only 6 messages should be obfuscated (first + last 5)
+		expect(obfuscationCalls.length).toBe(6);
+		expect(obfuscationCalls[0]).toBe("msg-1");
+		expect(obfuscationCalls[obfuscationCalls.length - 1]).toBe("msg-20");
+		// Result should contain the replaced messages
+		expect(result).toContain("MSG-1");
+		expect(result).toContain("MSG-20");
+	});
 });
