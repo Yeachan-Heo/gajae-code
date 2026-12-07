@@ -337,4 +337,37 @@ describe("AgentSession startup continuation lifecycle", () => {
 		expect(streamCalls).toBe(0);
 		expect(Boolean(session!.isStreaming)).toBe(false);
 	});
+
+	it("rejects without agent_end when startup continuation is aborted during post-preflight preparation", async () => {
+		let streamCalls = 0;
+		await createManagedSession(() => {
+			streamCalls++;
+			return new AssistantMessageEventStream();
+		});
+		const events: AgentSessionEvent[] = [];
+		session!.subscribe(event => events.push(event));
+		// Mock hindsight recall to hold during preparation so the abort lands
+		// after the preflight check but during the message preparation.
+		const hindsightPreparing = Promise.withResolvers<void>();
+		const hindsightState = session!.getHindsightSessionState();
+		if (hindsightState) {
+			vi.spyOn(hindsightState, "maybeRecallOnAgentStart").mockImplementation(() => hindsightPreparing.promise);
+		}
+
+		const continuation = session!.continuePersistedHistory();
+		const outcome = continuation.then(
+			() => undefined,
+			(error: unknown) => error,
+		);
+		// Wait for hindsight preparation to start
+		await Bun.sleep(10);
+		await session!.abort();
+		// Don't complete the hindsight preparation
+
+		expect(await outcome).toMatchObject({ name: "PromptPreflightCancelledError" });
+		await session!.waitForIdle();
+		expect(events.filter(event => event.type === "agent_end")).toHaveLength(0);
+		expect(streamCalls).toBe(0);
+		expect(Boolean(session!.isStreaming)).toBe(false);
+	});
 });
