@@ -290,8 +290,10 @@ Both integrations derive the same states from the session lifecycle:
 | `working` | While an agent turn is running |
 | `blocked` | While the `ask` tool waits for your answer (nested `ask` calls stay `blocked` until the last one returns) |
 
-The report is retracted when GJC exits, so the pane does not keep a stale state after it returns to the
-shell.
+On a normal exit GJC retracts the report, so the pane does not keep a stale state after it returns to
+the shell. The retraction runs from GJC's process-exit handler, which a crash or a forced kill
+(`SIGKILL`) skips: Herdr then keeps the last reported state — possibly `blocked` — until the next
+report for that pane or an explicit release.
 
 ### Herdr TUI vs. Herdr desktop app
 
@@ -301,7 +303,7 @@ in:
 | | Herdr TUI | Herdr desktop app (herdr-core) |
 | --- | --- | --- |
 | Detected by | `HERDR_ENV=1` plus a valid `HERDR_PANE_ID` | `HC_TERMINAL_ID` set and stdout is a TTY |
-| How GJC reports | Runs the `herdr` CLI: `herdr pane report-agent <pane> --source custom:gjc --agent gjc --state <state>` | Writes an OSC 7501 status sequence to its own terminal: `ESC ] 7501 ; state=<state>:app=gjc ESC \` |
+| How GJC reports | Runs the `herdr` CLI: `herdr pane report-agent <pane> --source custom:gjc --agent gjc --state <state>` | Writes an OSC 7501 status sequence to its own terminal: `ESC ] 7501 ; state=<state>[:kind=question]:app=gjc ESC \` (`:kind=question` is added only for `blocked`) |
 | Session title | Also reported as pane metadata (`herdr pane report-metadata --title`), shown on the pane border | Not reported |
 | Release on exit | `herdr pane release-agent` | `state=clear` |
 | Reports from `gjc -p` / `--mode json` | Yes, if the run owns the pane | No — only interactive sessions report, so status bytes never mix into machine-readable stdout |
@@ -311,7 +313,10 @@ The desktop app integration requires GJC 0.19.3 or newer. The TUI integration sh
 
 All reporting stays on your machine: the TUI path talks to the local Herdr server over its socket
 (`HERDR_SOCKET_PATH`) through the `herdr` CLI, and the desktop app path writes to GJC's own terminal.
-Reporting is best-effort — a missing, slow, or failing Herdr never delays or fails a turn.
+Reporting is best-effort: a missing, slow, or failing Herdr CLI or OSC write never fails a turn, and
+the `herdr` CLI runs detached with a timeout so it does not hold up a turn. One local step is
+synchronous: before each TUI report GJC persists a small sequence watermark file, so slow or
+contended local storage can briefly delay GJC.
 
 ### Starting GJC from Herdr's new-agent menu
 
