@@ -1308,15 +1308,20 @@ export class UiHelpers {
 		this.ctx.compactionQueuedMessages = [] as CompactionQueuedMessage[];
 		this.ctx.updatePendingMessagesDisplay();
 
-		// Exactly the session queue entries this flush delivers (including a steer the fire-and-forget
-		// first prompt admits before rejecting); input queued by anything else is never taken back.
+		// Track all session queue entries admitted by this flush (including steers admitted by preCommands
+		// and the fire-and-forget first prompt, even if the prompt fails asynchronously). On failure, only
+		// these tracked entries are removed; independent submissions (from other threads, extensions, or
+		// code paths not in the flush pipeline) are preserved via AsyncLocalStorage ownership semantics.
 		const ownedByFlush = new Set<AgentMessage>();
 		const deliver = (message: CompactionQueuedMessage): Promise<void> =>
 			this.ctx.session.collectQueuedMessages(ownedByFlush, () => this.#deliverQueuedMessage(message));
 		let restored = false;
 
 		const restoreQueue = (error: unknown) => {
-			// A `rest` delivery and the fire-and-forget first prompt can both fail; restore once.
+			// A `rest` delivery and the fire-and-forget first prompt can both fail; restore once to avoid
+			// duplicate removals or stale state mutations. The owned set captures all messages admitted
+			// during collectQueuedMessages contexts, including those admitted after synchronous return but
+			// within the same async call chain (e.g., a steer admitted during prompt resolution).
 			if (restored) return;
 			restored = true;
 			this.ctx.session.dropQueuedUserInput(ownedByFlush);
@@ -1398,7 +1403,10 @@ export class UiHelpers {
 			for (const message of rest) {
 				await deliver(message);
 				// The first prompt failed while the rest was still being delivered: the whole batch is
-				// back in the compaction queue, so take back what was delivered since and stop.
+				// back in the compaction queue, so take back all entries owned by the failed flush. At this point,
+				// ownedByFlush contains entries from preCommands, the first prompt (including any steer), and any
+				// rest messages delivered so far. Independent submissions queued outside of collectQueuedMessages
+				// contexts are not in the set and are preserved on the queue.
 				if (restored) {
 					this.ctx.session.dropQueuedUserInput(ownedByFlush);
 					return;
