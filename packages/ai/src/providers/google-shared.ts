@@ -2,7 +2,7 @@
  * Shared utilities for Google Generative AI and Google Cloud Code Assist providers.
  */
 
-import { extractHttpStatusFromError, readJsonl, readSseJson } from "@gajae-code/utils";
+import { extractHttpStatusFromError, logger, readJsonl, readSseJson } from "@gajae-code/utils";
 import type { ProviderSafetyStopAdapterInvocation } from "../adapter-internals/provider-safety-stop";
 import {
 	isProviderSafetyStopAdapterInvocation,
@@ -29,6 +29,7 @@ import { AssistantMessageEventStream } from "../utils/event-stream";
 import { transportFailureFacts } from "../utils/fallback-transport";
 import { finalizeErrorMessage, type RawHttpRequestDump, withHttpStatus } from "../utils/http-inspector";
 import { normalizeSchemaForCCA, normalizeSchemaForGoogle, toolWireSchema } from "../utils/schema";
+import { GeminiHeaderRunawayError, GeminiHeaderRunDetector, isGeminiModel } from "../utils/thinking-loop";
 import {
 	isForcedToolChoiceUnsupportedError,
 	markToolChoiceIncapability,
@@ -57,7 +58,7 @@ export type {
 } from "./google-types";
 export { normalizeSchemaForGoogle };
 
-type GoogleApiType = "google-generative-ai" | "google-gemini-cli" | "google-vertex";
+type GoogleApiType = "google-generative-ai" | "google-vertex";
 export const PROVIDER_SAFETY_STOP = "provider_safety_stop";
 
 export function isGoogleCandidateSafetyStopReason(reason: string): boolean {
@@ -105,7 +106,6 @@ export type GoogleThinkingLevel = "THINKING_LEVEL_UNSPECIFIED" | "MINIMAL" | "LO
 
 /**
  * Sampling/thinking options shared by `streamGoogle` and `streamGoogleVertex`.
- * `google-gemini-cli` uses a different transport and request shape — do not extend this for it.
  */
 export interface GoogleSharedStreamOptions extends StreamOptions {
 	toolChoice?: "auto" | "none" | "any" | "required";
@@ -249,7 +249,7 @@ export function convertMessages<T extends GoogleApiType>(model: Model<T>, contex
 
 			for (const block of msg.content) {
 				if (block.type === "text") {
-					// Skip empty text blocks - they can cause issues with some models (e.g. Anthropic model via Antigravity)
+					// Skip empty text blocks - they can cause issues with some models
 					if (!block.text || block.text.trim() === "") continue;
 					const thoughtSignature = resolveThoughtSignature(isSameProviderAndModel, block.textSignature);
 					parts.push({
@@ -324,8 +324,8 @@ export function convertMessages<T extends GoogleApiType>(model: Model<T>, contex
 			const hasImages = imageContent.length > 0;
 
 			// Gemini 3+ models support multimodal function responses with images nested inside
-			// functionResponse.parts. Anthropic model and other non-Gemini models behind Cloud Code Assist /
-			// Antigravity also accept this shape. Gemini < 3 still needs a separate user image turn.
+			// functionResponse.parts. Anthropic models and other non-Gemini models behind Google APIs accept this shape.
+			// Gemini < 3 still needs a separate user image turn.
 			const modelSupportsMultimodalFunctionResponse = supportsMultimodalFunctionResponse(model.id);
 
 			// Use "output" key for success, "error" key for errors as per SDK documentation
@@ -394,7 +394,7 @@ export function convertMessages<T extends GoogleApiType>(model: Model<T>, contex
  */
 export function convertTools(
 	tools: Tool[],
-	model: Model<"google-generative-ai" | "google-gemini-cli" | "google-vertex">,
+	model: Model<"google-generative-ai" | "google-vertex">,
 ): { functionDeclarations: Record<string, unknown>[] }[] | undefined {
 	if (tools.length === 0) return undefined;
 
@@ -456,6 +456,7 @@ export function mapStopReason(reason: FinishReason): StopReason {
 		case "OTHER":
 		case "LANGUAGE":
 		case "MALFORMED_FUNCTION_CALL":
+		case "MALFORMED_RESPONSE":
 		case "UNEXPECTED_TOOL_CALL":
 		case "NO_IMAGE":
 			return "error";
@@ -492,8 +493,7 @@ export function nextToolCallId(name: string): string {
 
 /**
  * Push the appropriate `text_end` / `thinking_end` event for the given block.
- * Shared between the SDK-backed stream consumer and the gemini-cli SSE consumer so
- * the end-of-block event shape stays in lockstep.
+ * Event shapes stay in lockstep across different stream consumers.
  */
 export function pushBlockEndEvent(
 	block: TextContent | ThinkingContent,
@@ -597,6 +597,10 @@ export async function consumeGoogleStream<T extends GoogleApiType>(args: {
 	let currentBlock: TextContent | ThinkingContent | null = null;
 	let firstTokenSeen = false;
 	let providerSafetyStop = false;
+	// Gate detector to Gemini models only (Google API is Gemini, but gate for consistency).
+	const isGemini = isGeminiModel(model.id);
+	const geminiHeaderRunDetector = isGemini ? new GeminiHeaderRunDetector() : null;
+	let geminiHeaderRunawayError: Error | null = null;
 
 	const flushCurrent = () => {
 		if (!currentBlock) return;
@@ -633,7 +637,21 @@ export async function consumeGoogleStream<T extends GoogleApiType>(args: {
 							delta: part.text,
 							partial: output,
 						});
+						// Feed thinking to Gemini header runaway detector (Gemini models only).
+						if (geminiHeaderRunDetector?.push(part.text)) {
+							logger.debug(
+								`Gemini reasoning-summary header runaway detected at ${geminiHeaderRunDetector.count} consecutive headers. Interrupting stream.`,
+							);
+							// Defer error until after tool calls in this frame are processed.
+							// Error will be caught by caller and classified by error code in retry policy.
+							geminiHeaderRunawayError = new GeminiHeaderRunawayError(
+								`Gemini reasoning-summary header runaway detected at ${geminiHeaderRunDetector.count} consecutive headers. Interrupted to prevent budget exhaustion.`,
+								geminiHeaderRunDetector.count,
+							);
+						}
 					} else {
+						// Reset Gemini header runaway detector when transitioning to visible text.
+						geminiHeaderRunDetector?.reset();
 						currentBlock.text += part.text;
 						if (retainTextSignature) {
 							currentBlock.textSignature = retainThoughtSignature(
@@ -651,6 +669,8 @@ export async function consumeGoogleStream<T extends GoogleApiType>(args: {
 				}
 
 				if (part.functionCall) {
+					// Reset Gemini header runaway detector when transitioning to tool calls.
+					geminiHeaderRunDetector?.reset();
 					if (currentBlock) {
 						flushCurrent();
 						currentBlock = null;
@@ -671,9 +691,14 @@ export async function consumeGoogleStream<T extends GoogleApiType>(args: {
 
 					output.content.push(toolCall);
 					pushToolCallEvents(toolCall, blockIndex(), output, stream);
+					// Throw deferred Gemini runaway error after tool call is processed.
+					if (geminiHeaderRunawayError) throw geminiHeaderRunawayError;
 				}
 			}
 		}
+
+		// Throw deferred Gemini runaway error if no tool calls followed in this chunk.
+		if (geminiHeaderRunawayError) throw geminiHeaderRunawayError;
 
 		if (candidate?.finishReason) {
 			if (isGoogleCandidateSafetyStopReason(candidate.finishReason)) {
@@ -784,10 +809,6 @@ interface GoogleGenerationConfig extends GenerateContentConfig {
  * Build the `GenerateContentParameters` payload for the public Gemini API and Vertex AI.
  * Both surfaces accept the same `GenerateContentConfig` shape — every numeric/string knob,
  * tool-config, thinking-config, and system-instruction conversion is identical.
- *
- * `google-gemini-cli` is NOT routed through here: its `CloudCodeAssistRequest` body has a
- * distinct top-level shape (project/request/requestType) and a different thinking-config
- * placement on `generationConfig`.
  */
 export function buildGoogleGenerateContentParams<T extends "google-generative-ai" | "google-vertex">(
 	model: Model<T>,
@@ -1038,6 +1059,10 @@ export function streamGoogleGenAI<T extends "google-generative-ai" | "google-ver
 				}
 			}
 			output.stopReason = options?.signal?.aborted ? "aborted" : "error";
+			// Detect Gemini header runaway error and set error code for terminal classification.
+			if (error instanceof GeminiHeaderRunawayError) {
+				output.errorCode = error.errorCode;
+			}
 			output.errorStatus = extractHttpStatusFromError(error);
 			output.transportFailure = transportFailureFacts(error) ?? output.transportFailure;
 			output.errorMessage = await finalizeErrorMessage(error, rawRequestDump);

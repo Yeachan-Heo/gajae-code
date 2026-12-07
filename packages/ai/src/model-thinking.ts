@@ -247,6 +247,12 @@ export function refreshModelThinking<TApi extends Api>(model: ApiModel<TApi>): A
 			? model
 			: { ...model, thinking: undefined };
 	}
+	if (model.api === "antigravity-acp") {
+		const normalizedThinking = normalizeThinkingConfig(model.thinking);
+		if (normalizedThinking) {
+			return normalizedThinking === model.thinking ? model : { ...model, thinking: normalizedThinking };
+		}
+	}
 	return { ...model, thinking: inferModelThinking(model) };
 }
 
@@ -1160,7 +1166,6 @@ function inferThinkingControlMode<TApi extends Api>(
 ): ThinkingConfig["mode"] {
 	switch (model.api) {
 		case "google-generative-ai":
-		case "google-gemini-cli":
 		case "google-vertex":
 			return parsedModel.family === "gemini" && semverGte(parsedModel.version, "3.0") ? "google-level" : "budget";
 

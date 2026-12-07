@@ -4,6 +4,7 @@ import type { CustomApiRegistry } from "./api-registry";
 import type { ProviderDiagnostic } from "./provider-diagnostic";
 import type { BedrockOptions } from "./providers/amazon-bedrock";
 import type { AnthropicOptions } from "./providers/anthropic";
+import type { AntigravityAcpConfig, AntigravityAcpOptions } from "./providers/antigravity-acp";
 import type { AzureOpenAIResponsesOptions } from "./providers/azure-openai-responses";
 import type { CursorOptions } from "./providers/cursor";
 import type {
@@ -39,7 +40,6 @@ import type {
 } from "./providers/cursor/gen/agent_pb";
 import type { DevinAcpConfig, DevinAcpOptions } from "./providers/devin-acp";
 import type { GoogleOptions } from "./providers/google";
-import type { GoogleGeminiCliOptions } from "./providers/google-gemini-cli";
 import type { GoogleVertexOptions } from "./providers/google-vertex";
 import type { KiroCodeWhispererOptions } from "./providers/kiro-codewhisperer";
 import type { OllamaChatOptions } from "./providers/ollama";
@@ -60,11 +60,11 @@ export type KnownApi =
 	| "anthropic-messages"
 	| "bedrock-converse-stream"
 	| "google-generative-ai"
-	| "google-gemini-cli"
 	| "google-vertex"
 	| "ollama-chat"
 	| "cursor-agent"
 	| "devin-acp"
+	| "antigravity-acp"
 	| "kiro-codewhisperer-stream";
 export type Api = KnownApi | (string & {});
 export interface ApiOptionsMap {
@@ -75,11 +75,11 @@ export interface ApiOptionsMap {
 	"openai-codex-responses": OpenAICodexResponsesOptions;
 	"azure-openai-responses": AzureOpenAIResponsesOptions;
 	"google-generative-ai": GoogleOptions;
-	"google-gemini-cli": GoogleGeminiCliOptions;
 	"google-vertex": GoogleVertexOptions;
 	"ollama-chat": OllamaChatOptions;
 	"cursor-agent": CursorOptions;
 	"devin-acp": DevinAcpOptions;
+	"antigravity-acp": AntigravityAcpOptions;
 	"kiro-codewhisperer-stream": KiroCodeWhispererOptions;
 }
 // Compile-time exhaustiveness check - this will fail if ApiOptionsMap doesn't have all KnownApi keys
@@ -144,8 +144,6 @@ export const KNOWN_PROVIDERS = [
 	"azure-openai",
 	"anthropic",
 	"google",
-	"google-gemini-cli",
-	"google-antigravity",
 	"google-vertex",
 	"openai",
 	"openai-codex",
@@ -160,6 +158,7 @@ export const KNOWN_PROVIDERS = [
 	"gitlab-duo",
 	"cursor",
 	"devin",
+	"agy",
 	"jetbrains-junie",
 	"deepseek",
 	"deepinfra",
@@ -417,6 +416,17 @@ export interface ProviderDispatch {
 }
 
 /**
+ * API key paired with the stored credential row that supplied it.
+ *
+ * `credentialId` is the opaque, non-secret row id; it is omitted for
+ * external, env, or otherwise unknown keys.
+ */
+export interface ResolvedApiKey {
+	apiKey: string;
+	credentialId?: number;
+}
+
+/**
  * Credential returned by an auth retry resolver.
  *
  * The optional admission callback lets an authority-bearing caller retain a
@@ -424,8 +434,7 @@ export interface ProviderDispatch {
  * admitted. Ordinary callers can continue returning a string from
  * {@link StreamOptions.onAuthError}.
  */
-export interface AuthRetryCredential {
-	apiKey: string;
+export interface AuthRetryCredential extends ResolvedApiKey {
 	onStreamCreated?: () => void;
 }
 
@@ -455,6 +464,12 @@ export interface StreamOptions {
 	endpointConfiguration?: EndpointConfiguration;
 	signal?: AbortSignal;
 	apiKey?: string;
+	/**
+	 * Stored credential row id that supplied `apiKey`. `streamSimple` records it
+	 * as {@link AssistantMessage.credentialId} on every emitted message; leave it
+	 * unset for external, env, or otherwise unknown keys.
+	 */
+	credentialId?: number;
 	/** Disables all transport-level replay; the fallback controller owns retries. */
 	fallbackManaged?: boolean;
 	/** Opaque token returned by beginAttempt for a managed transport invocation. */
@@ -621,6 +636,12 @@ export interface StreamOptions {
 	 * current working directory and applies the default permission policy.
 	 */
 	devinAcp?: DevinAcpConfig;
+	/**
+	 * Antigravity CLI ACP provider configuration (antigravity-acp only). When absent,
+	 * the provider spawns `agy acp` from PATH (or `GJC_AGY_CLI_PATH`) in `"bridge"`
+	 * mode (or `"agent"` when `GJC_AGY_MODE=agent`).
+	 */
+	antigravityAcp?: AntigravityAcpConfig;
 	/** Per-attempt identity for execution attribution. Threaded into onPayload/onResponse calls. */
 	attemptScope?: AttemptScopeRef;
 }
@@ -970,8 +991,6 @@ export interface AssistantMessage {
 	 * supplied no trustworthy structured evidence.
 	 */
 	providerDiagnostic?: ProviderDiagnostic;
-	/** Redacted first-event transport timing and chunk-shape diagnostics for Google Gemini CLI. */
-	googleGeminiCliDiagnostics?: GoogleGeminiCliDiagnostics;
 	/** Typed upstream failure facts retained for retry classification without parsing errorMessage. */
 	transportFailure?: TransportFailureFacts;
 	/**
@@ -989,20 +1008,12 @@ export interface AssistantMessage {
 	ttft?: number; // Time to first token in milliseconds
 	/** Prompt-prefix fingerprint of the request that produced this message. */
 	promptPrefix?: PromptPrefixTelemetry;
-}
-
-export interface GoogleGeminiCliDiagnostics {
-	responseAtMs?: number;
-	firstRawSseAtMs?: number;
-	chunkCounts: {
-		content: number;
-		thinking: number;
-		functionCall: number;
-		usageOnly: number;
-		other: number;
-	};
-	firstEventTimeoutMs?: number;
-	firstEventTimeoutSource?: "stream-option" | "env" | "idle-timeout" | "provider-fallback" | "default";
+	/**
+	 * Stored credential row id that authenticated the request producing this
+	 * message. An opaque, non-secret number only; absent for external, env, or
+	 * unknown keys.
+	 */
+	credentialId?: number;
 }
 
 export interface ToolResultMessage<TDetails = any> {
@@ -1523,7 +1534,6 @@ export interface Model<TApi extends Api = any> {
 			: TApi extends
 						| "bedrock-converse-stream"
 						| "google-generative-ai"
-						| "google-gemini-cli"
 						| "google-vertex"
 						| "ollama-chat"
 						| "azure-openai-responses"

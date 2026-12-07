@@ -84,12 +84,13 @@ Abort is not blocked on extension callbacks.
 
 After the 50ms timeout:
 
-1. `#ttsrAbortPending = false`
-2. read `ttsrManager.getSettings().contextMode`
-3. if `contextMode === "discard"`, drop the targeted partial assistant output with `agent.replaceMessages(...slice(0, targetAssistantIndex))`
-4. build injection content from pending rules using `ttsr-interrupt.md` template
-5. append and persist a hidden `custom_message`/runtime custom message with `customType: "ttsr-injection"` and `details.rules`
-6. mark those rule names injected, persist a `ttsr_injection` entry, and call `agent.continue()` to retry generation
+1. read `ttsrManager.getSettings().contextMode`
+2. build injection content from pending rules and undelivered per-tool reminders using `ttsr-interrupt.md` template; with `contextMode === "discard"`, reminders already delivered in the suffix that will be dropped (settled tool reminders and earlier retry reminders) are carried into this payload as written
+3. publish the hidden `custom_message` with `customType: "ttsr-injection"`, `details.rules` and `details.messageCount` before touching live history (see "Interrupt reminder publication outcomes" in section 7)
+4. only when the retry still owns the resume and the reminder was appended: if `contextMode === "discard"`, drop the targeted assistant message and everything after it with `agent.replaceMessages(...slice(0, targetAssistantIndex))`, then append the same reminder to live history
+5. mark those rule names injected (with a durable `ttsr_injection` marker) and schedule the owner-guarded continue that retries generation
+
+`#ttsrAbortPending` stays true while the reminder is published; it is cleared when the retry continues or is skipped, or when the retry ends early.
 
 Template payload is:
 
@@ -100,7 +101,7 @@ Template payload is:
 </system-interrupt>
 ```
 
-Pending injections are cleared after content generation.
+Pending injections and carried per-tool claims leave their buckets once the publication outcome is known: a retry that runs consumes them, and every other outcome releases them.
 
 ### `contextMode` behavior on partial output
 
@@ -199,14 +200,34 @@ Interactive mode uses `session.isTtsrAbortPending` to suppress showing the abort
 
 In the current runtime path:
 
-- interrupted injections append a hidden `custom_message` with `customType: "ttsr-injection"` and append a `ttsr_injection` entry via `appendTtsrInjection(...)`
+- interrupted injections publish a hidden `custom_message` with `customType: "ttsr-injection"`; the `ttsr_injection` marker is written only when that publication commits (see "Interrupt reminder publication outcomes" below)
 - deferred non-interrupting prose-source injections are marked/persisted when their queued custom message reaches `message_end`
 - non-interrupting tool-source injections are claimed provisionally at match time (the rule's previous injection record is kept), folded into the matched call's result by the `afterToolCall` hook, and persisted via `appendTtsrInjection(...)` only when the loop publishes that reminder-bearing `toolResult` (settled synchronously on its `message_end`, before spill or other async handling)
 - a provisional claim whose reminder is never delivered is released and the previous record restored: the call was aborted, skipped by steering, or replaced by an aborted/skipped result after folding, or its turn ended without publishing it. A TTSR interrupt retry instead carries such reminders into its injection
 - a deferred prose reminder holds its rule names while follow-up admission is in flight and, once admitted, through the queued message itself; dropping the queued message (abort, `clearQueue`) leaves the rule eligible
-- `createAgentSession()` restores `existingSession.injectedTtsrRules` into `ttsrManager`
+- `createAgentSession()` restores `existingSession.ttsrMessageCount` and the injected records (`injectedTtsrRuleRecords`, or legacy `injectedTtsrRules`) into `ttsrManager`
 
-Net effect: injected-rule suppression is persisted/restored across session reload/resume for the current branch path.
+### Interrupt reminder publication outcomes
+
+An interrupt retry appends its hidden `ttsr-injection` custom message to the session before touching live history. Its `details` carry `rules` and `messageCount`, the manager counter the rules are marked at; the durable entry and the live message share one payload. The append has two outcomes:
+
+- **appended**: the retry runs. The reminder is appended to live history, and the rules are marked at `messageCount` and get a durable `ttsr_injection` marker, written as a separate entry.
+- **the append throws**: a failed append does not prove nothing was written, and an entry that is in the transcript does not prove the model saw it. The retry stops, the live manager does not mark the rules and releases any carried provisional claims, no `ttsr_injection` marker is written, and the session is disposed so a later prompt cannot get past the rule through another match path or repeat gap. A `warning` notice says the retry stopped and the session was closed. If the reminder entry did reach the transcript, it is still durable evidence: reopening reconciles consumption from it (see "Reconciliation from persisted reminder messages" below). Nothing is retried in memory.
+
+The fail-closed path applies even when the retry was invalidated while the append was pending, because it describes this session's persistence state. A reminder that committed after its retry was invalidated is still delivered into live history (marked at its checkpoint, with no new marker) if this retry still owns the resume, the session is not disposed, and live history is unchanged. If the session was already disposed, nothing more happens. Otherwise the session is disposed and must be reopened, so the reminder is neither skipped nor published twice.
+
+### Reconciliation from persisted reminder messages
+
+A committed reminder can outlive a missing `ttsr_injection` marker (for example, the session closed before the separate marker write). While it constructs the session, after `createAgentSession()` has restored marker records and the counter, `AgentSession` reconciles consumption from the reminder messages themselves:
+
+- It walks `sessionManager.getBranch()`, the active leaf's ancestors including entries before compaction, and collects `custom_message` entries with `customType: "ttsr-injection"`. Sibling branches are not consulted, so their rules stay eligible.
+- It also reads `ttsr-injection` messages already in the Agent's state at construction (normally the restored branch messages, or messages loaded into an in-memory session). Reconciliation runs only once, at construction.
+- For each rule it keeps the latest published `messageCount` checkpoint. If the newest checkpoint is ahead of the restored counter, the counter moves up to it so `after-gap` intervals count from the checkpoint. A rule is re-marked at its checkpoint only when it has no record or its record is older. Restored marker records are never re-marked at the current count, which would restart the gap.
+- A legacy entry without `messageCount` only proves delivery: it fills a missing record at the current count and never overrides an existing one.
+
+Reconciliation updates only `TtsrManager` state and is skipped when TTSR is disabled. It never re-appends reminder text, so a reminder that compaction removed from Agent context stays out of it. It also does not write the missing `ttsr_injection` marker, so the reminder entry stays the only durable evidence and is reconciled again on every open.
+
+Net effect: injected-rule suppression is persisted/restored across session reload/resume for the current branch path, including reminders whose marker was never written.
 
 ## 8. Race boundaries and ordering guarantees
 

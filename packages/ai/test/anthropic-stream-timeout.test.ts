@@ -1027,6 +1027,37 @@ describe("anthropic first-event timeouts", () => {
 		expect(result.errorMessage).not.toContain("timed out while waiting for the first event");
 	});
 
+	it("surfaces a per-model credits_required 429 without retrying the same account", async () => {
+		let attempts = 0;
+		const fetchMock = (async () => {
+			attempts += 1;
+			return new Response(
+				JSON.stringify({
+					type: "error",
+					error: {
+						type: "rate_limit_error",
+						message: "Usage credits are required for this model.",
+						details: { error_code: "credits_required", disabled_reason: "org_level_disabled" },
+					},
+				}),
+				{ status: 429, headers: { "content-type": "application/json" } },
+			);
+		}) as FetchImpl;
+		const providerRetryWait = vi.fn(async () => {});
+
+		const result = await streamAnthropic(model, context, {
+			apiKey: "test-key",
+			fetch: fetchMock,
+			providerRetryWait,
+		}).result();
+
+		expect(attempts).toBe(1);
+		expect(providerRetryWait).not.toHaveBeenCalled();
+		expect(result.stopReason).toBe("error");
+		expect(result.errorStatus).toBe(429);
+		expect(result.errorMessage).toContain("credits_required");
+	});
+
 	it("disables Anthropic SDK retries for a large custom request with a first-event ceiling", async () => {
 		let attempts = 0;
 		const fetchMock = (async () => {
@@ -1586,9 +1617,9 @@ describe("anthropic SDK request timeout (stalled before headers)", () => {
 		}
 	});
 
-	it("bounds the connect/headers phase at the 600s Anthropic first-event window by default", () => {
+	it("bounds the connect/headers phase at the 900s default first-event window", () => {
 		const options = buildAnthropicClientOptions({ model, apiKey: "sk-ant-test" });
-		expect(options.timeout).toBe(600_000);
+		expect(options.timeout).toBe(900_000);
 	});
 
 	it("floors a short caller first-event override so slow setup is not killed", () => {
@@ -1597,7 +1628,7 @@ describe("anthropic SDK request timeout (stalled before headers)", () => {
 			apiKey: "sk-ant-test",
 			streamFirstEventTimeoutMs: 1,
 		});
-		expect(options.timeout).toBe(600_000);
+		expect(options.timeout).toBe(900_000);
 	});
 
 	it("omits the SDK timeout when the first-event watchdog is explicitly disabled", () => {
@@ -1613,9 +1644,9 @@ describe("anthropic SDK request timeout (stalled before headers)", () => {
 		const options = buildAnthropicClientOptions({
 			model,
 			apiKey: "sk-ant-test",
-			streamIdleTimeoutMs: 500_000,
+			streamIdleTimeoutMs: 1_200_000,
 		});
-		expect(options.timeout).toBe(500_000);
+		expect(options.timeout).toBe(1_200_000);
 	});
 
 	it("uses the configured model idle timeout on Kimi's Anthropic route", async () => {

@@ -259,9 +259,15 @@ export type MouseSelectionPoint = {
 /** Granularity a manual selection extends by: single click, double click, triple click. */
 type MouseSelectionMode = "char" | "word" | "line";
 
+const SGR_MOUSE_EVENT_PATTERN = /^\x1b\[<(\d+);(\d+);(\d+)([Mm])$/;
+const CELL_SIZE_RESPONSE_PATTERN = /^\x1b\[6;(\d+);(\d+)t$/;
+
 /** Parse xterm SGR mouse reports for wheel, left-click, drag, and release events. */
 export function parseSgrMouseEvent(data: string): MouseEvent | undefined {
-	const match = data.match(/^\x1b\[<(\d+);(\d+);(\d+)([Mm])$/);
+	if (data.length < 9 || data.charCodeAt(0) !== 0x1b || data.charCodeAt(1) !== 0x5b || data.charCodeAt(2) !== 0x3c) {
+		return undefined;
+	}
+	const match = SGR_MOUSE_EVENT_PATTERN.exec(data);
 	if (!match) return undefined;
 	const button = Number(match[1]);
 	const x = Number(match[2]);
@@ -3493,100 +3499,110 @@ export class TUI extends Container {
 			data = current;
 		}
 
-		let mouse = parseSgrMouseEvent(data);
-		if (mouse) {
-			// A held selection may leave the window; clamp it to the nearest cell so
-			// the drag keeps extending instead of being discarded.
-			if (this.#mouseButtonDown && (mouse.kind === "drag" || mouse.kind === "release" || mouse.kind === "wheel")) {
-				mouse = {
-					...mouse,
-					x: Math.min(mouse.x, this.terminal.columns),
-					y: Math.min(mouse.y, this.terminal.rows),
-				};
+		if (data.charCodeAt(0) === 0x1b) {
+			let mouse = parseSgrMouseEvent(data);
+			if (mouse) {
+				// A held selection may leave the window; clamp it to the nearest cell so
+				// the drag keeps extending instead of being discarded.
+				if (
+					this.#mouseButtonDown &&
+					(mouse.kind === "drag" || mouse.kind === "release" || mouse.kind === "wheel")
+				) {
+					mouse = {
+						...mouse,
+						x: Math.min(mouse.x, this.terminal.columns),
+						y: Math.min(mouse.y, this.terminal.rows),
+					};
+				}
+				// Coordinates outside the current terminal cannot name a visible cell.
+				if (mouse.x > this.terminal.columns || mouse.y > this.terminal.rows) {
+					this.#clearMouseSelection();
+					this.#resetClickCount();
+					return;
+				}
+				if (mouse.kind === "wheel" && this.#mouseButtonDown && this.#mouseSelectionAnchor !== null) {
+					// Wheel during a held drag scrolls under the pointer and keeps extending.
+					this.scrollViewportBy(mouse.direction! * DEFAULT_WHEEL_LINES, { pin: "stable" });
+					this.#extendMouseSelectionAt(mouse);
+					this.#updateMouseAutoScroll();
+				} else if (mouse.kind === "wheel") {
+					this.#clearMouseSelection();
+					this.#resetClickCount();
+					this.scrollViewportBy(mouse.direction! * DEFAULT_WHEEL_LINES, { pin: "stable" });
+				} else if (mouse.kind === "click") {
+					const focusedOverlay = this.overlayStack.find(o => o.component === this.#focusedComponent);
+					if (focusedOverlay) {
+						if (!this.#isOverlayVisible(focusedOverlay)) {
+							focusedOverlay.mouseBounds = undefined;
+							this.#clearMouseSelection();
+							this.#resetClickCount();
+							return;
+						}
+						const bounds = focusedOverlay.mouseBounds;
+						if (bounds?.termWidth !== this.terminal.columns || bounds.termHeight !== this.terminal.rows) {
+							this.#clearMouseSelection();
+							this.#resetClickCount();
+							return;
+						}
+
+						if (
+							!bounds ||
+							mouse.x < bounds.col + 1 ||
+							mouse.x > bounds.col + bounds.width ||
+							mouse.y < bounds.row + 1 ||
+							mouse.y > bounds.row + bounds.height
+						) {
+							this.#clearMouseSelection();
+							this.#resetClickCount();
+							return;
+						}
+						this.#clearMouseSelection();
+						this.#resetClickCount();
+						this.#focusedComponent?.handleMouse?.({
+							...mouse,
+							localX: mouse.x - bounds.col,
+							localY: mouse.y - bounds.row,
+						});
+					} else {
+						this.#beginMouseSelection(mouse);
+						this.#focusedComponent?.handleMouse?.(mouse);
+					}
+				} else if (mouse.kind === "drag") {
+					this.#updateMouseSelection(mouse);
+				} else {
+					this.#finishMouseSelection(mouse);
+				}
+				this.requestRender(false, "mouse");
+				return;
 			}
-			// Coordinates outside the current terminal cannot name a visible cell.
-			if (mouse.x > this.terminal.columns || mouse.y > this.terminal.rows) {
+			// SGR-looking reports, including malformed reports, are terminal controls.
+			if (data.startsWith("\x1b[<")) {
 				this.#clearMouseSelection();
 				this.#resetClickCount();
 				return;
 			}
-			if (mouse.kind === "wheel" && this.#mouseButtonDown && this.#mouseSelectionAnchor !== null) {
-				// Wheel during a held drag scrolls under the pointer and keeps extending.
-				this.scrollViewportBy(mouse.direction! * DEFAULT_WHEEL_LINES, { pin: "stable" });
-				this.#extendMouseSelectionAt(mouse);
-				this.#updateMouseAutoScroll();
-			} else if (mouse.kind === "wheel") {
-				this.#clearMouseSelection();
-				this.#resetClickCount();
-				this.scrollViewportBy(mouse.direction! * DEFAULT_WHEEL_LINES, { pin: "stable" });
-			} else if (mouse.kind === "click") {
-				const focusedOverlay = this.overlayStack.find(o => o.component === this.#focusedComponent);
-				if (focusedOverlay) {
-					if (!this.#isOverlayVisible(focusedOverlay)) {
-						focusedOverlay.mouseBounds = undefined;
-						this.#clearMouseSelection();
-						this.#resetClickCount();
-						return;
-					}
-					const bounds = focusedOverlay.mouseBounds;
-					if (bounds?.termWidth !== this.terminal.columns || bounds.termHeight !== this.terminal.rows) {
-						this.#clearMouseSelection();
-						this.#resetClickCount();
-						return;
-					}
 
-					if (
-						!bounds ||
-						mouse.x < bounds.col + 1 ||
-						mouse.x > bounds.col + bounds.width ||
-						mouse.y < bounds.row + 1 ||
-						mouse.y > bounds.row + bounds.height
-					) {
-						this.#clearMouseSelection();
-						this.#resetClickCount();
-						return;
-					}
-					this.#clearMouseSelection();
-					this.#resetClickCount();
-					this.#focusedComponent?.handleMouse?.({
-						...mouse,
-						localX: mouse.x - bounds.col,
-						localY: mouse.y - bounds.row,
-					});
-				} else {
-					this.#beginMouseSelection(mouse);
-					this.#focusedComponent?.handleMouse?.(mouse);
-				}
-			} else if (mouse.kind === "drag") {
-				this.#updateMouseSelection(mouse);
-			} else {
-				this.#finishMouseSelection(mouse);
+			// Consume terminal cell size responses without blocking unrelated input.
+			if (this.#consumeCellSizeResponse(data)) {
+				return;
 			}
-			this.requestRender(false, "mouse");
-			return;
-		}
-		// SGR-looking reports, including malformed reports, are terminal controls.
-		if (data.startsWith("\x1b[<")) {
-			this.#clearMouseSelection();
-			this.#resetClickCount();
-			return;
-		}
 
-		// Consume terminal cell size responses without blocking unrelated input.
-		if (this.#consumeCellSizeResponse(data)) {
-			return;
-		}
-
-		// DA1 and XTSMGRAPHICS replies belong to the sixel probe, whose listener runs
-		// above. Reaching this point means the probe already finished, timed out, or
-		// was cleared by a stop()/start() cycle while the terminal still owed the
-		// reply. These are terminal-to-host reports, never user input, so drop them
-		// instead of typing them into the focused component.
-		if (DEVICE_REPORT_PATTERN.test(data)) {
-			return;
+			// DA1 and XTSMGRAPHICS replies belong to the sixel probe, whose listener runs
+			// above. Reaching this point means the probe already finished, timed out, or
+			// was cleared by a stop()/start() cycle while the terminal still owed the
+			// reply. These are terminal-to-host reports, never user input, so drop them
+			// instead of typing them into the focused component.
+			if (
+				data.length >= 4 &&
+				data.charCodeAt(1) === 0x5b &&
+				data.charCodeAt(2) === 0x3f &&
+				DEVICE_REPORT_PATTERN.test(data)
+			) {
+				return;
+			}
 		}
 		// Global debug key handler (registry: tui.global.debug, default Shift+Ctrl+D)
-		if (getKeybindings().matches(data, "tui.global.debug") && this.onDebug) {
+		if (this.onDebug && getKeybindings().matches(data, "tui.global.debug")) {
 			this.onDebug();
 			return;
 		}
@@ -3609,7 +3625,7 @@ export class TUI extends Container {
 		// The focused component can decide how to handle Ctrl+C
 		if (this.#focusedComponent?.handleInput) {
 			// Filter out key release events unless component opts in
-			if (isKeyRelease(data) && !this.#focusedComponent.wantsKeyRelease) {
+			if (!this.#focusedComponent.wantsKeyRelease && isKeyRelease(data)) {
 				return;
 			}
 			this.#focusedComponent.handleInput(data);
@@ -4149,7 +4165,17 @@ export class TUI extends Container {
 
 	#consumeCellSizeResponse(data: string): boolean {
 		// Response format: ESC [ 6 ; height ; width t
-		const match = data.match(/^\x1b\[6;(\d+);(\d+)t$/);
+		if (
+			data.length < 8 ||
+			data.charCodeAt(0) !== 0x1b ||
+			data.charCodeAt(1) !== 0x5b ||
+			data.charCodeAt(2) !== 0x36 ||
+			data.charCodeAt(3) !== 0x3b ||
+			data.charCodeAt(data.length - 1) !== 0x74
+		) {
+			return false;
+		}
+		const match = CELL_SIZE_RESPONSE_PATTERN.exec(data);
 		if (!match) {
 			return false;
 		}

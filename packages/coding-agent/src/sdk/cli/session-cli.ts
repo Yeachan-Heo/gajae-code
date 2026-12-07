@@ -304,12 +304,16 @@ const LIFECYCLE_INPUT_REFUSAL_CODES = new Set(["invalid_input", "invalid_request
 export function lifecyclePublicFailure(outcome: Extract<SessionLifecycleResult, { ok: false }>): PublicCommandFailure {
 	const failure = sdkPublicFailure(outcome.error.code);
 	// The service emits retryable protocol_error only when requestSent is explicitly false.
+	// For close_refused, check if the close was actually dispatched to the endpoint.
+	const closeDispatched = object(outcome.error.details)?.closeDispatched;
 	const proof: PublicEffectProof =
 		outcome.error.code === "busy"
 			? "pre-effect"
-			: outcome.certainty === "retryable" && outcome.error.code === "protocol_error"
+			: outcome.error.code === "close_refused" && closeDispatched === false
 				? "pre-send"
-				: "unknown";
+				: outcome.certainty === "retryable" && outcome.error.code === "protocol_error"
+					? "pre-send"
+					: "unknown";
 	// `operation_failed` cannot distinguish a conflict or an input refusal from any other failed
 	// operation, so each survives as one fixed diagnostic. The broker message itself is never
 	// rendered: it may carry request keys, paths, or credentials, and its cause is not decidable
@@ -321,6 +325,14 @@ export function lifecyclePublicFailure(outcome: Extract<SessionLifecycleResult, 
 		diagnostic = "lifecycle_legacy_history_ambiguous";
 	} else if (LIFECYCLE_INPUT_REFUSAL_CODES.has(outcome.error.code)) {
 		diagnostic = "lifecycle_input_refused";
+	} else if (
+		outcome.operation === "session.resume" &&
+		outcome.error.code === "live_session" &&
+		outcome.error.holder !== undefined
+	) {
+		// Only the single-owner refusal names a holder; a live session whose endpoint authority is
+		// unavailable is a different `live_session` and keeps no diagnostic.
+		diagnostic = "lifecycle_session_held";
 	}
 	const diagnostics: readonly PublicCommandDiagnosticCode[] | undefined =
 		diagnostic === undefined ? undefined : [diagnostic];
@@ -2353,7 +2365,8 @@ async function resolveCloseAuthority(
 		typeof row.endpointIncarnation !== "string" ||
 		!/^[a-f0-9]{64}$/u.test(row.endpointIncarnation)
 	)
-		throw new SdkSessionCliError("session_unavailable", `Session ${sessionId} has no live endpoint authority.`, 1);
+		// Refused while resolving authority: no close request was sent and no key was bound.
+		throw sdkPublicFailure("session_unavailable", { sessionId }, "pre-send");
 	return { endpointGeneration: row.endpointGeneration, endpointIncarnation: row.endpointIncarnation };
 }
 
@@ -2441,10 +2454,15 @@ async function runRawGlobal(
 			throw failure;
 		}
 	} catch (error) {
-		throw normalizeSessionFailure(error, {
+		const failure = normalizeSessionFailure(error, {
 			...args,
 			sessionId: typeof input.sessionId === "string" ? input.sessionId : args.sessionId,
 		});
+		// The raw global command path does not name the operation; carry it so a busy or stale
+		// close gets close guidance (wait and retry the same key) instead of steering advice.
+		throw operation === "session.close"
+			? new PublicCommandFailure({ ...failure.input, sessionClose: true })
+			: failure;
 	}
 	return response;
 }
@@ -2548,6 +2566,8 @@ export async function runSdkSessionCli(
 			const input = await inputFromArgs(args);
 			if (input.sessionId !== undefined && input.sessionId !== sessionId)
 				throw new SdkSessionCliError("invalid_input", "Close sessionId does not match the selected session.", 2);
+			if (args.ifIdle && Object.hasOwn(input, "ifIdle") && input.ifIdle !== true)
+				throw new SdkSessionCliError("invalid_input", "--if-idle conflicts with the JSON input ifIdle value.", 2);
 			const secretError = validateAdapterSecretFields("session.close", input);
 			if (secretError) throw new SdkSessionCliError(secretError.code, secretError.message, 2);
 			const lifecycle = deps.lifecycleService ?? createBrokerSessionLifecycleService(agentDir);

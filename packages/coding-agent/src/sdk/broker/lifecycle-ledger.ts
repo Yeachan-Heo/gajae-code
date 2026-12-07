@@ -151,7 +151,7 @@ function canonicalCleanupSessionId(value: unknown): value is string {
 	return typeof value === "string" && /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(value);
 }
 
-const DEFAULT_LIFECYCLE_LEDGER_LIMITS: Required<LifecycleLedgerLimits> = {
+export const DEFAULT_LIFECYCLE_LEDGER_LIMITS: Readonly<Required<LifecycleLedgerLimits>> = {
 	// Terminal evidence intentionally has no time-based expiry: forgetting a
 	// completed close would allow a delayed duplicate to reach a later host
 	// generation. The row/byte bounds below are storage limits; compaction keeps
@@ -222,6 +222,23 @@ function pendingCleanupSessionId(response: unknown): string | undefined {
 	if (!response || typeof response !== "object") return undefined;
 	const cleanup = (response as { error?: { cleanup?: { sessionId?: unknown } } }).error?.cleanup;
 	return canonicalCleanupSessionId(cleanup?.sessionId) ? cleanup.sessionId : undefined;
+}
+
+/**
+ * Whether `response` still fences its session on unfinished cleanup. A lifecycle
+ * cleanup receipt whose every file is marked `completed` and that carries no
+ * retirement receipt has nothing left to reconcile; the terminal row that
+ * retains it as `unresolvedCleanupResponse` must stay evictable, otherwise each
+ * failed create leaves a row that capacity pressure can never reclaim.
+ * Receipts without `lifecycleFiles` (session delete phases) stay unsettled.
+ */
+function hasUnsettledCleanup(response: unknown): boolean {
+	if (pendingCleanupSessionId(response) === undefined) return false;
+	const cleanup = (response as { error?: { cleanup?: { lifecycleFiles?: unknown; uncertainRetirement?: unknown } } })
+		.error?.cleanup;
+	const files = cleanup?.lifecycleFiles;
+	if (!Array.isArray(files) || files.length === 0 || cleanup?.uncertainRetirement !== undefined) return true;
+	return !files.every(file => (file as { completed?: unknown } | null)?.completed === true);
 }
 
 function retirementCreateIdentity(response: unknown): string | undefined {
@@ -816,8 +833,8 @@ export class LifecycleLedger {
 						latest.fingerprint !== undefined &&
 						(!latest.operationKey.startsWith("session.close\u0000") || latest.closeAuthorityBound === true) &&
 						!protectedCreateIdentities.has(latest.identity) &&
-						pendingCleanupSessionId(latest.response) === undefined &&
-						pendingCleanupSessionId(latest.unresolvedCleanupResponse) === undefined,
+						!hasUnsettledCleanup(latest.response) &&
+						!hasUnsettledCleanup(latest.unresolvedCleanupResponse),
 				)
 				.sort((left, right) => left.ts - right.ts);
 			const rowsByIdentity = new Map<string, number>();
@@ -1065,14 +1082,30 @@ export class LifecycleLedger {
 	 * other listed identity, and every identity of an unreadable file, stays fenced.
 	 * The file is optional and only ever lifts fences, so failing to read it leaves
 	 * the attested set empty instead of failing the ledger open.
+	 *
+	 * The read goes through one descriptor that must be a regular file within the
+	 * ledger byte bound, opened nonblocking and no-follow on POSIX: a FIFO, device,
+	 * symlink or oversized file is ignored instead of stalling or exhausting broker
+	 * startup. Windows has neither flag; a symlink there is followed.
 	 */
 	async #loadAttestedSpawnAnchors(quarantined: ReadonlySet<string>): Promise<void> {
 		let text: string;
 		try {
-			text = await fs.readFile(this.#spawnAnchorAttestationFile, "utf8");
+			const read = await this.#readSpawnAnchorAttestation();
+			if (read === undefined) return;
+			if (read === "oversized") {
+				this.#warnings.push("Oversized spawn-anchor attestation ignored");
+				logger.warn(
+					"sdk broker: spawn-anchor attestation exceeds the ledger byte bound; pre-marker mirrors stay fenced",
+					{
+						maxBytes: this.#limits.maxBytes,
+					},
+				);
+				return;
+			}
+			text = read;
 		} catch (error) {
 			const code = (error as NodeJS.ErrnoException).code;
-			if (code === "ENOENT") return;
 			this.#warnings.push("Unreadable spawn-anchor attestation ignored");
 			logger.warn("sdk broker: spawn-anchor attestation is unreadable; pre-marker mirrors stay fenced", {
 				code: code ?? "unknown",
@@ -1116,6 +1149,47 @@ export class LifecycleLedger {
 		}
 		if (rejected > 0) this.#warnings.push("Spawn-anchor attestation entries that are not spawn-mirror rows ignored");
 		this.#attestedSpawnAnchors = attested;
+	}
+	/**
+	 * Returns the attestation text, `undefined` when the file is absent, or
+	 * `"oversized"` past the ledger byte bound. Throws for anything that is not a
+	 * regular file (on POSIX, also a final-component symlink) and for a file that
+	 * grows while it is read.
+	 */
+	async #readSpawnAnchorAttestation(): Promise<string | "oversized" | undefined> {
+		const flags =
+			fsSync.constants.O_RDONLY |
+			(process.platform === "win32" ? 0 : (fsSync.constants.O_NOFOLLOW ?? 0) | (fsSync.constants.O_NONBLOCK ?? 0));
+		let handle: fs.FileHandle;
+		try {
+			handle = await fs.open(this.#spawnAnchorAttestationFile, flags);
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+			throw error;
+		}
+		try {
+			const stat = await handle.stat();
+			if (!stat.isFile())
+				throw Object.assign(new Error("spawn-anchor attestation is not a regular file"), {
+					code: "not_regular_file",
+				});
+			if (stat.size > this.#limits.maxBytes) return "oversized";
+			// One spare byte detects a file that grew after fstat; reading stops there.
+			const bytes = Buffer.allocUnsafe(stat.size + 1);
+			let length = 0;
+			while (length < bytes.length) {
+				const { bytesRead } = await handle.read(bytes, length, bytes.length - length, length);
+				if (bytesRead === 0) break;
+				length += bytesRead;
+			}
+			if (length > stat.size)
+				throw Object.assign(new Error("spawn-anchor attestation changed while it was read"), {
+					code: "changed_during_read",
+				});
+			return bytes.toString("utf8", 0, length);
+		} finally {
+			await handle.close().catch(() => undefined);
+		}
 	}
 	async begin(
 		identity: string,
@@ -1182,15 +1256,17 @@ export class LifecycleLedger {
 		if (prior.state === "accepted") return { kind: "new", entry: prior };
 		return { kind: "in_progress", entry: prior };
 	}
-	/** A runtime busy refusal proves no close effect; retain key binding, not a terminal result. */
-	async retryCloseRefusal(identity: string): Promise<void> {
+	/**
+	 * A refusal that proves no effect keeps its key binding, not a terminal result: a runtime busy
+	 * close, or a delete refused while its row is still `accepted` (a live or held session, `unavailable`).
+	 */
+	async retryRefusal(identity: string): Promise<void> {
 		await this.#mutate(async () => {
 			const previous = this.#byIdentity.get(identity);
-			if (
-				!previous?.operationKey?.startsWith("session.close\u0000") ||
-				(previous.state !== "accepted" && previous.state !== "effect_started")
-			)
-				throw new Error("Cannot retry a settled or non-close lifecycle operation");
+			const retryable = previous?.operationKey?.startsWith("session.close\u0000")
+				? previous.state === "accepted" || previous.state === "effect_started"
+				: previous?.operationKey?.startsWith("session.delete\u0000") === true && previous.state === "accepted";
+			if (!previous || !retryable) throw new Error("Cannot retry a settled lifecycle operation or one with effects");
 			await this.#compact({
 				version: previous.version,
 				identity,

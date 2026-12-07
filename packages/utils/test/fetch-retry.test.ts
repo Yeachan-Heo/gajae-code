@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import { scheduler } from "node:timers/promises";
-import { type FetchWithRetryOptions, fetchWithRetry } from "../src/fetch-retry";
+import { extractRetryHint, type FetchWithRetryOptions, fetchWithRetry } from "../src/fetch-retry";
 
 afterEach(() => {
 	vi.restoreAllMocks();
@@ -435,5 +435,100 @@ describe("fetchWithRetry", () => {
 		expect(response.status).toBe(200);
 		expect(waitSpy).toHaveBeenCalledTimes(1);
 		expect(waitSpy).toHaveBeenCalledWith(maxTimerDelayMs, { signal: undefined });
+	});
+});
+
+describe("extractRetryHint", () => {
+	it("honors a millisecond quotaResetDelay", () => {
+		// Floor Google's fractional metadata to whole milliseconds.
+		expect(extractRetryHint(undefined, '{"metadata":{"quotaResetDelay":"835.150299ms"}}')).toBe(835);
+	});
+
+	it.each([
+		["30m", 1_800_000],
+		["1h", 3_600_000],
+		["1.5h", 5_400_000],
+		["1h30m", 5_400_000],
+	])("prefers structured quotaResetDelay %s to earlier display text", (quotaResetDelay, expected) => {
+		const body = `Cloud Code Assist API error (429): {"error":{"status":"RESOURCE_EXHAUSTED","message":"Resource exhausted"},"metadata":{"quotaResetDelay":"${quotaResetDelay}"}}`;
+		expect(extractRetryHint(undefined, body)).toBe(expected);
+	});
+});
+
+// Issue #7917: `x-should-retry: false` is the server's explicit "do not replay"
+// verdict and must stop the retry loop even for a normally retryable status.
+describe("fetchWithRetry honors x-should-retry: false", () => {
+	afterEach(() => {
+		vi.restoreAllMocks();
+	});
+
+	it.each([429, 503])("returns a %i carrying x-should-retry: false after one attempt", async status => {
+		const waitSpy = vi.spyOn(scheduler, "wait").mockResolvedValue(undefined);
+		let calls = 0;
+		const response = await fetchWithRetry("https://example.invalid/should-retry-false", {
+			fetch: async () => {
+				calls += 1;
+				return new Response("stop", { status, headers: { "x-should-retry": "false", "retry-after": "0" } });
+			},
+			maxAttempts: 5,
+		});
+		expect(response.status).toBe(status);
+		expect(await response.text()).toBe("stop");
+		expect(calls).toBe(1);
+		expect(waitSpy).not.toHaveBeenCalled();
+	});
+
+	it.each([
+		["absent", undefined],
+		["true", "true"],
+	])("still retries the same 429 when x-should-retry is %s", async (_label, value) => {
+		vi.spyOn(scheduler, "wait").mockResolvedValue(undefined);
+		let calls = 0;
+		const headers: Record<string, string> = { "retry-after": "0" };
+		if (value !== undefined) headers["x-should-retry"] = value;
+		const response = await fetchWithRetry("https://example.invalid/should-retry-default", {
+			fetch: async () => (++calls < 3 ? new Response("busy", { status: 429, headers }) : new Response("done")),
+			maxAttempts: 5,
+		});
+		expect(await response.text()).toBe("done");
+		expect(calls).toBe(3);
+	});
+});
+
+describe("extractRetryHint - 'Resets in' durations", () => {
+	it("parses Antigravity third-party quota message", () => {
+		expect(
+			extractRetryHint(
+				undefined,
+				"Third-party quota reached. Please switch to Gemini models or upgrade your subscription to increase your limits. Resets in 2h5m54s.",
+			),
+		).toBe(7_554_000);
+	});
+
+	it.each([
+		["Resets in 2h5m", 7_500_000],
+		["Resets in 30m", 1_800_000],
+		["reset in 500ms", 500],
+		["Your quota will reset after 18h31m10s", 66_670_000],
+	])("parses %s", (text, expected) => {
+		expect(extractRetryHint(undefined, text)).toBe(expected);
+	});
+
+	it.each(["resets in March", "reset in 5min", "reset in 5 days"])("ignores %s", text => {
+		expect(extractRetryHint(undefined, text)).toBeUndefined();
+	});
+
+	it("returns an over-cap quota 429 without retrying", async () => {
+		let calls = 0;
+		const response = await fetchWithRetry("https://example.invalid/quota", {
+			fetch: async () => {
+				calls += 1;
+				return new Response("Third-party quota reached. Resets in 2h5m54s.", { status: 429 });
+			},
+			maxAttempts: 3,
+			maxDelayMs: 60_000,
+		});
+		expect(response.status).toBe(429);
+		expect(calls).toBe(1);
 	});
 });

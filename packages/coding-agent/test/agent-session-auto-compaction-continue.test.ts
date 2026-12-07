@@ -5,6 +5,7 @@ import { scheduler } from "node:timers/promises";
 import { Agent, AgentBusyError } from "@gajae-code/agent-core";
 import type { AssistantMessage } from "@gajae-code/ai";
 import { getBundledModel } from "@gajae-code/ai/models";
+import { createMockModel, type MockHandler, type MockResponse } from "@gajae-code/ai/providers/mock";
 import { ModelRegistry } from "@gajae-code/coding-agent/config/model-registry";
 import { Settings } from "@gajae-code/coding-agent/config/settings";
 import { loadExtensions } from "@gajae-code/coding-agent/extensibility/extensions/loader";
@@ -15,6 +16,7 @@ import { FallbackChainController } from "@gajae-code/coding-agent/session/fallba
 import { SessionManager } from "@gajae-code/coding-agent/session/session-manager";
 import * as native from "@gajae-code/natives";
 import { getProjectAgentDir, logger, TempDir, withTimeout } from "@gajae-code/utils";
+import { createSdkRunCapability } from "../src/sdk/host/sdk-run-capability";
 
 const runtimeSignalStoreKey = "__gjcAutoContinueSignals";
 type RuntimeSignalGlobal = typeof globalThis & { [runtimeSignalStoreKey]?: string[] };
@@ -171,6 +173,47 @@ describe("AgentSession auto-compaction continuation", () => {
 		const endIndex = events.indexOf("auto_compaction_end");
 		expect(events.slice(endIndex + 1)).not.toContain("agent_end");
 		expect(promptSpy.mock.invocationCallOrder[0]).toBeGreaterThan(0);
+	});
+
+	it("keeps a run with no SDK token that a remote steer joined remote through compaction's auto-continue", async () => {
+		// Each model call records whether the run making it reads as remote.
+		const atCall: boolean[] = [];
+		const record =
+			(response: MockResponse, onCall?: () => Promise<void>): MockHandler =>
+			async () => {
+				atCall.push(session.isSdkRunActive);
+				await onCall?.();
+				return response;
+			};
+		const nearlyFull = { input: 190_000, output: 1_000, totalTokens: 191_000 };
+		const mock = createMockModel({
+			responses: [
+				// The embedding's own run (no SDK token): a remote client steers into it during this call.
+				record({ content: ["first answer"] }, async () => {
+					await session.sendUserMessage("remote steer", {
+						deliverAs: "steer",
+						sdkRunCapability: createSdkRunCapability("remote-compaction-steer"),
+					});
+				}),
+				// The turn the steer opens ends near the window: threshold compaction, then auto-continue.
+				record({ content: ["steered answer"], usage: nearlyFull }),
+				record({ content: ["auto-continued answer"] }),
+				record({ content: ["local answer"] }),
+			],
+		});
+		session.agent.streamFn = mock.stream;
+		await session.prompt("own prompt");
+		await session.waitForIdle();
+		await advancePostPrompt(50);
+		await session.waitForIdle();
+		expect(getRuntimeSignals()).toContain("compaction:start:threshold");
+		// The auto-continued turn continues the run the steer joined: it reads remote.
+		expect(atCall).toEqual([false, true, true]);
+		expect(session.isSdkRunActive).toBe(false);
+		// The embedding's next run is local.
+		await session.prompt("local prompt");
+		await session.waitForIdle();
+		expect(atCall).toEqual([false, true, true, false]);
 	});
 
 	it("uses the 300K default threshold for a 1M model", async () => {
