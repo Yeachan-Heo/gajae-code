@@ -1285,7 +1285,7 @@ function deriveShortSummary(summary: string): string {
 // Compaction Preparation (for hooks)
 // ============================================================================
 
-export interface CompactionPreparation {
+	export interface CompactionPreparation {
 	/** UUID of first entry to keep */
 	firstKeptEntryId: string;
 	/** Messages that will be summarized and discarded */
@@ -1301,6 +1301,8 @@ export interface CompactionPreparation {
 	previousSummary?: string;
 	/** Preserved opaque compaction payload from the previous compaction, if any. */
 	previousPreserveData?: Record<string, unknown>;
+	/** Summary from a trailing compaction being re-expanded; must be carried forward in final result */
+	trailingCompactionSummary?: string;
 	/** File operations extracted from messagesToSummarize */
 	fileOps: FileOperations;
 	/** Compaction settions from settings.jsonl	*/
@@ -1515,10 +1517,20 @@ export function prepareCompaction(
 	// Get previous summary and preserved data for iterative updates
 	let previousSummary: string | undefined;
 	let previousPreserveData: Record<string, unknown> | undefined;
-	// When re-expanding a trailing compaction, preserve its summary to maintain fidelity
+	let trailingCompactionSummary: string | undefined;
+	// When re-expanding a trailing compaction, use the PREVIOUS compaction's summary as the base,
+	// and carry forward the trailing compaction's summary to append to the result.
+	// This ensures the new summary is generated from the actual messages (not cold-spill notices)
+	// while preserving the useful information from the trailing compaction.
 	if (trailingCompactionToPreserve) {
-		previousSummary = trailingCompactionToPreserve.summary;
-		previousPreserveData = trailingCompactionToPreserve.preserveData;
+		// Preserve the trailing compaction's summary to append to the final result
+		trailingCompactionSummary = trailingCompactionToPreserve.summary;
+		// Use the previous compaction's summary (or undefined if none) as the base for update
+		if (prevCompactionIndex >= 0) {
+			const prevCompaction = pathEntries[prevCompactionIndex] as CompactionEntry;
+			previousSummary = prevCompaction.summary;
+			previousPreserveData = prevCompaction.preserveData;
+		}
 	} else if (prevCompactionIndex >= 0) {
 		const prevCompaction = pathEntries[prevCompactionIndex] as CompactionEntry;
 		previousSummary = prevCompaction.summary;
@@ -1544,6 +1556,7 @@ export function prepareCompaction(
 		tokensBefore,
 		previousSummary,
 		previousPreserveData,
+		trailingCompactionSummary,
 		fileOps,
 		settings,
 		tokenCorrection: { ratio: appliedRatio, keepRecentTokensCorrected },
@@ -1596,6 +1609,7 @@ export async function compact(
 		tokensBefore,
 		previousSummary,
 		previousPreserveData,
+		trailingCompactionSummary,
 		fileOps,
 		settings,
 	} = preparation;
@@ -1740,6 +1754,11 @@ export async function compact(
 	// Compute file lists and append to summary
 	const { readFiles, modifiedFiles } = computeFileLists(fileOps);
 	summary = upsertFileOperations(summary, readFiles, modifiedFiles);
+	// When re-expanding a trailing compaction, carry forward its summary to the final result
+	// to preserve the useful information it contained and avoid context loss from cold-spill notices
+	if (trailingCompactionSummary) {
+		summary = `${summary}\n\n---\n\n**Trailing Compaction Summary (preserved during re-expansion):**\n\n${trailingCompactionSummary}`;
+	}
 	const shortSummary = deriveShortSummary(summary);
 
 	if (!firstKeptEntryId) {
