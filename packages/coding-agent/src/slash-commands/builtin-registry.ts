@@ -43,6 +43,7 @@ import { PROGRESS_COMMAND_ACP_DESCRIPTION } from "../progress/render-progress";
 import type { NotificationProvider } from "../sdk/bus/config";
 import type { AgentSession, ExactMcpStatusSnapshot, SessionMcpControlAction } from "../session/agent-session";
 import { computeCacheMissCostSummary, formatCacheMissSummaryLines } from "../session/cache-economics";
+import { findOperatorMessage } from "../session/operator-error-message";
 import { formatProviderSessionImportSummary, runSessionImportCommand } from "../session-import";
 import {
 	formatModelOnboardingGuidance,
@@ -50,6 +51,7 @@ import {
 } from "../setup/model-onboarding-guidance";
 import {
 	addApiCompatibleProvider,
+	assertProviderConfigLoaded,
 	formatProviderPresetList,
 	formatProviderSetupResult,
 	parseProviderCompatibility,
@@ -188,7 +190,7 @@ async function regenerateSessionTitle(runtime: SlashCommandRuntime): Promise<Sla
 			return usage("Could not generate a session title — pass one: /rename <title>", runtime);
 		}
 
-		const stored = await runtime.sessionManager.setSessionName(generated, "user");
+		const stored = await runtime.session.setSessionName(generated, "user");
 		if (!stored) {
 			await runtime.output("Session name not changed (a user-set name takes precedence).");
 			return commandConsumed();
@@ -224,7 +226,7 @@ async function updateSessionStar(
 	return commandConsumed();
 }
 
-function parseProviderSetupSlashArgs(args: string): {
+export function parseProviderSetupSlashArgs(args: string): {
 	preset?: string;
 	compat?: string;
 	provider?: string;
@@ -298,7 +300,7 @@ function providerSetupUsage(): string {
 	return [
 		"Provider onboarding",
 		"Presets: /provider add --preset <id> [--force]",
-		"Aliases include minimax, zai, alibaba, cline, command-code, goat, ionet, runcrate, cheaper-inference, and standardcompute.",
+		"Aliases include minimax, zai, alibaba, cline, command-code, goat, ionet, runcrate, cheaper-inference, standardcompute, uberllm, requesty, llmtr, worldrouter, and teamorouter.",
 		`API providers: ${MODEL_ONBOARDING_API_PROVIDER_COMMAND} [--force]`,
 		`Available presets:\n${formatProviderPresetList()}`,
 		"Credential status: /provider status",
@@ -444,11 +446,20 @@ async function handleSessionMcpTui(
 				break;
 		}
 	} catch (error) {
-		if ((error as { code?: string } | undefined)?.code === "busy")
-			runtime.ctx.showWarning(`MCP ${subcommand} is unavailable while this session is busy.`);
-		else runtime.ctx.showError(`MCP ${subcommand} failed.`);
+		reportMcpControlFailure(runtime, subcommand, error);
 	}
 	return commandConsumed();
+}
+
+/**
+ * A /mcp control that threw: a busy session warns; a refusal with operator text (another process
+ * holds the session) shows that text; any other failure keeps the generic message, since its own
+ * message may carry backend detail.
+ */
+function reportMcpControlFailure(runtime: BuiltinSlashCommandRuntime, subcommand: string, error: unknown): void {
+	if ((error as { code?: string } | undefined)?.code === "busy")
+		runtime.ctx.showWarning(`MCP ${subcommand} is unavailable while this session is busy.`);
+	else runtime.ctx.showError(findOperatorMessage(error) ?? `MCP ${subcommand} failed.`);
 }
 
 /** One status row. Arrays keep the historical comma join; controls never reach the terminal. */
@@ -660,10 +671,16 @@ async function resolveModelCommandSelection(
 	}
 
 	const providerRef = parseProviderQualifiedSelector(selector);
-	const discoverableProviders = runtime.session.modelRegistry?.getDiscoverableProviders?.() ?? [];
-	if (providerRef && discoverableProviders.includes(providerRef.provider)) {
+	const refreshableProviders =
+		runtime.session.modelRegistry?.getRefreshableProviders?.() ??
+		runtime.session.modelRegistry?.getDiscoverableProviders?.() ??
+		[];
+	const canonicalProvider = providerRef
+		? refreshableProviders.find(candidate => candidate.toLowerCase() === providerRef.provider.toLowerCase())
+		: undefined;
+	if (providerRef && canonicalProvider) {
 		await runtime.session.modelRegistry.refreshProvider?.(
-			providerRef.provider,
+			canonicalProvider,
 			"online",
 			runtime.session.credentialSessionId,
 		);
@@ -679,7 +696,7 @@ async function resolveModelCommandSelection(
 		return {
 			ok: false,
 			failure: {
-				message: formatDiscoverableProviderFailure(selector, providerRef.provider, providerRef.modelId, runtime),
+				message: formatDiscoverableProviderFailure(selector, canonicalProvider, providerRef.modelId, runtime),
 			},
 		};
 	}
@@ -771,7 +788,7 @@ async function handleEffortCommand(
 
 	const levelToApply =
 		requestedLevel === ThinkingLevel.Inherit ? runtime.settings.get("defaultThinkingLevel") : requestedLevel;
-	runtime.session.setThinkingLevel(levelToApply, false);
+	await runtime.session.setThinkingLevelForControl(levelToApply, false);
 	const effectiveLevel = runtime.session.thinkingLevel ?? ThinkingLevel.Off;
 	const requestedLabel =
 		requestedLevel === ThinkingLevel.Inherit ? `${requestedLevel} (${levelToApply})` : requestedLevel;
@@ -1280,7 +1297,7 @@ const BUILTIN_SLASH_COMMAND_REGISTRY: ReadonlyArray<SlashCommandSpec> = [
 							cause: "user-selection",
 						});
 						if (existingDefaultThinkingLevel) {
-							runtime.session.setThinkingLevel(existingDefaultThinkingLevel);
+							await runtime.session.setThinkingLevelForSession(existingDefaultThinkingLevel);
 						}
 					}
 					if (!includesDefault) {
@@ -1375,17 +1392,17 @@ const BUILTIN_SLASH_COMMAND_REGISTRY: ReadonlyArray<SlashCommandSpec> = [
 		handle: async (command, runtime) => {
 			const arg = command.args.toLowerCase();
 			if (!arg || arg === "toggle") {
-				const enabled = runtime.session.toggleFastMode();
+				const enabled = await runtime.session.toggleFastMode();
 				await runtime.output(`Fast mode ${enabled ? "enabled" : "disabled"}.`);
 				return commandConsumed();
 			}
 			if (arg === "on") {
-				runtime.session.setFastMode(true);
+				await runtime.session.setFastMode(true);
 				await runtime.output("Fast mode enabled.");
 				return commandConsumed();
 			}
 			if (arg === "off") {
-				runtime.session.setFastMode(false);
+				await runtime.session.setFastMode(false);
 				await runtime.output("Fast mode disabled.");
 				return commandConsumed();
 			}
@@ -1401,24 +1418,24 @@ const BUILTIN_SLASH_COMMAND_REGISTRY: ReadonlyArray<SlashCommandSpec> = [
 			}
 			return usage("Usage: /fast [on|off|status]", runtime);
 		},
-		handleTui: (command, runtime) => {
+		handleTui: async (command, runtime) => {
 			const arg = command.args.trim().toLowerCase();
 			if (!arg || arg === "toggle") {
-				const enabled = runtime.ctx.session.toggleFastMode();
+				const enabled = await runtime.ctx.session.toggleFastMode();
 				refreshStatusLine(runtime.ctx);
 				runtime.ctx.showStatus(`Fast mode ${enabled ? "enabled" : "disabled"}.`);
 				runtime.ctx.editor.setText("");
 				return;
 			}
 			if (arg === "on") {
-				runtime.ctx.session.setFastMode(true);
+				await runtime.ctx.session.setFastMode(true);
 				refreshStatusLine(runtime.ctx);
 				runtime.ctx.showStatus("Fast mode enabled.");
 				runtime.ctx.editor.setText("");
 				return;
 			}
 			if (arg === "off") {
-				runtime.ctx.session.setFastMode(false);
+				await runtime.ctx.session.setFastMode(false);
 				refreshStatusLine(runtime.ctx);
 				runtime.ctx.showStatus("Fast mode disabled.");
 				runtime.ctx.editor.setText("");
@@ -1561,7 +1578,7 @@ const BUILTIN_SLASH_COMMAND_REGISTRY: ReadonlyArray<SlashCommandSpec> = [
 				runtime.ctx.editor.setText("");
 				return;
 			}
-			runtime.ctx.handleCopyCommand(undefined);
+			runtime.ctx.handleCopyCommand();
 			runtime.ctx.editor.setText("");
 		},
 	},
@@ -1923,11 +1940,7 @@ const BUILTIN_SLASH_COMMAND_REGISTRY: ReadonlyArray<SlashCommandSpec> = [
 				try {
 					result = await runtime.ctx.session.controlExactMcpServer(subcommand, name);
 				} catch (error) {
-					if ((error as { code?: string } | undefined)?.code === "busy") {
-						runtime.ctx.showWarning(`MCP ${subcommand} is unavailable while this session is busy.`);
-						return commandConsumed();
-					}
-					runtime.ctx.showError(`MCP ${subcommand} failed.`);
+					reportMcpControlFailure(runtime, subcommand, error);
 					return commandConsumed();
 				}
 				if (!result) {
@@ -2104,6 +2117,12 @@ const BUILTIN_SLASH_COMMAND_REGISTRY: ReadonlyArray<SlashCommandSpec> = [
 				} else {
 					await runtime.session.modelRegistry.refresh("offline", runtime.session.credentialSessionId);
 				}
+				assertProviderConfigLoaded(
+					runtime.session.modelRegistry,
+					result.providerId,
+					result.modelsPath,
+					result.credentialSource,
+				);
 				await runtime.output(
 					recoveryHint
 						? `${formatProviderSetupResult(result)}\n${recoveryHint}`
@@ -2165,6 +2184,12 @@ const BUILTIN_SLASH_COMMAND_REGISTRY: ReadonlyArray<SlashCommandSpec> = [
 					} else {
 						await runtime.ctx.session.modelRegistry.refresh("offline", runtime.ctx.session.credentialSessionId);
 					}
+					assertProviderConfigLoaded(
+						runtime.ctx.session.modelRegistry,
+						result.providerId,
+						result.modelsPath,
+						result.credentialSource,
+					);
 					runtime.ctx.showStatus(
 						recoveryHint
 							? `${formatProviderSetupResult(result)}\n${recoveryHint}`
@@ -2582,7 +2607,7 @@ const BUILTIN_SLASH_COMMAND_REGISTRY: ReadonlyArray<SlashCommandSpec> = [
 		handle: async (command, runtime) => {
 			if (!command.args) return regenerateSessionTitle(runtime);
 			invalidateSessionTitleGeneration(runtime.sessionManager);
-			const ok = await runtime.sessionManager.setSessionName(command.args, "user");
+			const ok = await runtime.session.setSessionName(command.args, "user");
 			if (!ok) {
 				await runtime.output("Session name not changed (a user-set name takes precedence).");
 				return commandConsumed();
@@ -2752,6 +2777,23 @@ export async function executeLocalHeadlessBuiltinSlashCommand(
 	if (parsed.args.length > 0 && !command.allowArgs) return false;
 	return (await command.handle(parsed, runtime)) ?? { consumed: true };
 }
+
+/** Built-ins that end or replace the session's current context. Aliases resolve to these specs, so `quit` is `exit`. */
+const SESSION_RESET_COMMAND_NAMES: ReadonlySet<string> = new Set(["clear", "new", "drop", "exit"]);
+
+/**
+ * Whether {@link executeBuiltinSlashCommand} would consume this input as a session reset. It follows
+ * the same parser (whitespace or `:` separator), alias lookup and argument policy, so `/clear:` is a
+ * reset while `/clear note` is not: the built-in rejects its arguments and the input goes on as a prompt.
+ */
+export function isSessionResetSlashCommand(text: string): boolean {
+	const parsed = parseSlashCommand(text);
+	if (!parsed) return false;
+	const command = BUILTIN_SLASH_COMMAND_LOOKUP.get(parsed.name);
+	if (!command || !SESSION_RESET_COMMAND_NAMES.has(command.name)) return false;
+	return parsed.args.length === 0 || command.allowArgs === true;
+}
+
 /** Look up a unified spec by name or alias. Used by the ACP dispatcher. */
 export function lookupBuiltinSlashCommand(name: string): SlashCommandSpec | undefined {
 	return BUILTIN_SLASH_COMMAND_LOOKUP.get(name);

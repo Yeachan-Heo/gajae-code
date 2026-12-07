@@ -8,7 +8,8 @@
  */
 
 import { createHash } from "node:crypto";
-import { getBundledModels, getBundledProviders, type Model } from "@gajae-code/ai/core";
+import type { Model } from "@gajae-code/ai/core";
+import { getBundledModels, getBundledProviders } from "@gajae-code/ai/models";
 import {
 	AUTOROUTING_SELECTOR_PATTERN,
 	AUTOROUTING_TIERS,
@@ -58,6 +59,7 @@ export const CURATED_TIER_LABELS = {
 	],
 	"openai-codex/gpt-6-sol": [{ tier: "strong", effort: "high", rank: 1 }],
 	"openai-codex/gpt-6.1-sol": [{ tier: "strong", effort: "high", rank: 2 }],
+	"openai-codex/gpt-6.2-sol": [{ tier: "strong", effort: "high", rank: 3 }],
 	"openai-codex/gpt-6.1-terra": [
 		{ tier: "fast", effort: "medium", rank: 1 },
 		{ tier: "balanced", effort: "high", rank: 1 },
@@ -91,12 +93,14 @@ export const TIER_MAP_SKIP_LIST = {
 	"amazon-bedrock/eu.anthropic.claude-haiku-5-5": {
 		rationale: "Haiku 5.5 Bedrock catalog addition; not yet curated",
 	},
+	"amazon-bedrock/global.anthropic.claude-fable-5-2": { rationale: "post-feature catalog addition; not yet curated" },
 	"amazon-bedrock/global.anthropic.claude-haiku-5-5": {
 		rationale: "Haiku 5.5 Bedrock catalog addition; not yet curated",
 	},
 	"amazon-bedrock/jp.anthropic.claude-haiku-5-5": {
 		rationale: "Haiku 5.5 Bedrock catalog addition; not yet curated",
 	},
+	"amazon-bedrock/us.anthropic.claude-fable-5-2": { rationale: "post-feature catalog addition; not yet curated" },
 	"amazon-bedrock/us.anthropic.claude-haiku-5-5": {
 		rationale: "Haiku 5.5 Bedrock catalog addition; not yet curated",
 	},
@@ -118,26 +122,45 @@ export const TIER_MAP_SKIP_LIST = {
 	"amazon-bedrock/us.anthropic.claude-sonnet-5-5": {
 		rationale: "Sonnet 5.5 catalog addition (#6111); not yet curated",
 	},
+	"anthropic/claude-fable-5-2": { rationale: "post-feature catalog addition; not yet curated" },
+	"cloudflare-ai-gateway/anthropic/claude-fable-5.2": { rationale: "post-feature catalog addition; not yet curated" },
+	"github-copilot/claude-fable-5.2": { rationale: "post-feature catalog addition; not yet curated" },
 	"github-copilot/gemini-4-argon": {
 		rationale: "Gemini 4 Argon provider catalog addition (#6731); not yet curated",
 	},
 	"google/gemini-4-argon": {
 		rationale: "Gemini 4 Argon catalog addition (#6731); tier ordering not yet reviewed",
 	},
+	"kilo/anthropic/claude-fable-5.2": { rationale: "post-feature catalog addition; not yet curated" },
 	"kilo/google/gemini-4-argon": {
 		rationale: "Gemini 4 Argon provider catalog addition (#6731); not yet curated",
 	},
+	"opencode-zen/claude-fable-5-2": { rationale: "post-feature catalog addition; not yet curated" },
 	"opencode-zen/gemini-4-argon": {
 		rationale: "Gemini 4 Argon provider catalog addition (#6731); not yet curated",
 	},
+	"openrouter/anthropic/claude-fable-5.2": { rationale: "post-feature catalog addition; not yet curated" },
+	"openrouter/anthropic/claude-fable-5.2:batch": { rationale: "post-feature catalog addition; not yet curated" },
 	"openrouter/google/gemini-4-argon": {
 		rationale: "Gemini 4 Argon provider catalog addition (#6731); not yet curated",
 	},
 	"openrouter/google/gemini-4-argon:batch": {
 		rationale: "Gemini 4 Argon batch provider catalog addition (#6731); not yet curated",
 	},
+	"venice/claude-fable-5-2": { rationale: "post-feature catalog addition; not yet curated" },
+	"vercel-ai-gateway/anthropic/claude-fable-5.2": { rationale: "post-feature catalog addition; not yet curated" },
+	"vercel-ai-gateway/anthropic/claude-fable-5.2-batch": {
+		rationale: "post-feature catalog addition; not yet curated",
+	},
+	"vercel-ai-gateway/anthropic/claude-fable-5.2-fast": { rationale: "post-feature catalog addition; not yet curated" },
 	"vercel-ai-gateway/google/gemini-4-argon": {
 		rationale: "Gemini 4 Argon provider catalog addition (#6731); not yet curated",
+	},
+	"google/gemini-4-carbon": {
+		rationale: "Gemini 4 Carbon catalog addition (#7745); tier ordering not yet reviewed",
+	},
+	"google-vertex/gemini-4-carbon": {
+		rationale: "Gemini 4 Carbon provider catalog addition (#7745); not yet curated",
 	},
 	"kiro/claude-opus-5-5": { rationale: "post-rebase catalog addition from dev; not yet curated" },
 	"kiro/claude-opus-5.5": { rationale: "post-rebase catalog addition from dev; not yet curated" },
@@ -163,9 +186,6 @@ export const TIER_MAP_SKIP_LIST = {
 	"amazon-bedrock/eu.amazon.nova-lite-v1:0": { rationale: "post-rebase catalog addition from dev; not yet curated" },
 	"amazon-bedrock/eu.amazon.nova-micro-v1:0": { rationale: "post-rebase catalog addition from dev; not yet curated" },
 	"amazon-bedrock/eu.amazon.nova-pro-v1:0": { rationale: "post-rebase catalog addition from dev; not yet curated" },
-	"amazon-bedrock/eu.anthropic.claude-fable-5-1": {
-		rationale: "post-rebase catalog addition from dev; not yet curated",
-	},
 	"amazon-bedrock/eu.anthropic.claude-opus-5-5": {
 		rationale: "post-rebase catalog addition from dev; not yet curated",
 	},
@@ -746,10 +766,7 @@ export const TIER_MAP_SKIP_LIST = {
 	"cursor/gemini-3.7-flash-medium": {
 		rationale: "post-rebase catalog addition from dev; not yet curated",
 	},
-	"google-antigravity/gemini-3.7-flash-tiered": {
-		rationale: "post-rebase catalog addition from dev; not yet curated",
-	},
-	"google-gemini-cli/gemini-3.7-flash": { rationale: "post-rebase catalog addition from dev; not yet curated" },
+
 	"alibaba-token-plan/MiniMax-M2.5": { rationale: "post-rebase catalog addition from dev; not yet curated" },
 	"alibaba-token-plan/deepseek-v3.2": { rationale: "post-rebase catalog addition from dev; not yet curated" },
 	"alibaba-token-plan/deepseek-v4-flash": { rationale: "post-rebase catalog addition from dev; not yet curated" },
@@ -871,27 +888,7 @@ export const TIER_MAP_SKIP_LIST = {
 	"github-copilot/grok-4.5": { rationale: "post-rebase catalog addition from dev; not yet curated" },
 	"github-copilot/kimi-k3": { rationale: "post-rebase catalog addition from dev; not yet curated" },
 	"github-copilot/mai-code-1.1-flash": { rationale: "post-rebase catalog addition from dev; not yet curated" },
-	"google-antigravity/gemini-2.5-flash-lite": { rationale: "post-rebase catalog addition from dev; not yet curated" },
-	"google-antigravity/gemini-3-flash-agent": { rationale: "post-rebase catalog addition from dev; not yet curated" },
-	"google-antigravity/gemini-3.1-flash-image": { rationale: "post-rebase catalog addition from dev; not yet curated" },
-	"google-antigravity/gemini-3.1-flash-lite": { rationale: "post-rebase catalog addition from dev; not yet curated" },
-	"google-antigravity/gemini-3.5-flash-extra-low": {
-		rationale: "post-rebase catalog addition from dev; not yet curated",
-	},
-	"google-antigravity/gemini-3.5-flash-low": { rationale: "post-rebase catalog addition from dev; not yet curated" },
-	"google-antigravity/gemini-3.6-flash-high": { rationale: "post-rebase catalog addition from dev; not yet curated" },
-	"google-antigravity/gemini-3.6-flash-low": { rationale: "post-rebase catalog addition from dev; not yet curated" },
-	"google-antigravity/gemini-3.6-flash-medium": {
-		rationale: "post-rebase catalog addition from dev; not yet curated",
-	},
-	"google-antigravity/gemini-3.6-flash-tiered": {
-		rationale: "post-rebase catalog addition from dev; not yet curated",
-	},
-	"google-antigravity/gemini-pro-agent": { rationale: "post-rebase catalog addition from dev; not yet curated" },
-	"google-antigravity/tab_flash_lite_preview": { rationale: "post-rebase catalog addition from dev; not yet curated" },
-	"google-antigravity/tab_jump_flash_lite_preview": {
-		rationale: "post-rebase catalog addition from dev; not yet curated",
-	},
+
 	"google/deep-research-max-preview-04-2026": { rationale: "post-rebase catalog addition from dev; not yet curated" },
 	"google/deep-research-preview-04-2026": { rationale: "post-rebase catalog addition from dev; not yet curated" },
 	"google/gemini-2.5-computer-use-preview-10-2025": {
@@ -1957,46 +1954,6 @@ export const TIER_MAP_SKIP_LIST = {
 	"gitlab-duo/gpt-5-mini-2025-08-07": { baseline: true, rationale: "pre-feature baseline; not yet curated" },
 	"gitlab-duo/gpt-5.1-2025-11-13": { baseline: true, rationale: "pre-feature baseline; not yet curated" },
 	"glm-zcode/glm-5.2": { baseline: true, rationale: "pre-feature baseline; not yet curated" },
-	"google-antigravity/claude-opus-4-5-thinking": {
-		baseline: true,
-		rationale: "pre-feature baseline; not yet curated",
-	},
-	"google-antigravity/claude-opus-4-6-thinking": {
-		baseline: true,
-		rationale: "pre-feature baseline; not yet curated",
-	},
-	"google-antigravity/claude-sonnet-4-5": { baseline: true, rationale: "pre-feature baseline; not yet curated" },
-	"google-antigravity/claude-sonnet-4-5-thinking": {
-		baseline: true,
-		rationale: "pre-feature baseline; not yet curated",
-	},
-	"google-antigravity/claude-sonnet-4-6": { baseline: true, rationale: "pre-feature baseline; not yet curated" },
-	"google-antigravity/claude-sonnet-4-6-thinking": {
-		baseline: true,
-		rationale: "pre-feature baseline; not yet curated",
-	},
-	"google-antigravity/gemini-2.5-flash": { baseline: true, rationale: "pre-feature baseline; not yet curated" },
-	"google-antigravity/gemini-2.5-flash-thinking": {
-		baseline: true,
-		rationale: "pre-feature baseline; not yet curated",
-	},
-	"google-antigravity/gemini-2.5-pro": { baseline: true, rationale: "pre-feature baseline; not yet curated" },
-	"google-antigravity/gemini-3-flash": { baseline: true, rationale: "pre-feature baseline; not yet curated" },
-	"google-antigravity/gemini-3-pro-high": { baseline: true, rationale: "pre-feature baseline; not yet curated" },
-	"google-antigravity/gemini-3-pro-low": { baseline: true, rationale: "pre-feature baseline; not yet curated" },
-	"google-antigravity/gemini-3.1-pro-low": { baseline: true, rationale: "pre-feature baseline; not yet curated" },
-	"google-antigravity/gpt-oss-120b-medium": { baseline: true, rationale: "pre-feature baseline; not yet curated" },
-	"google-gemini-cli/gemini-2.0-flash": { baseline: true, rationale: "pre-feature baseline; not yet curated" },
-	"google-gemini-cli/gemini-2.5-flash": { baseline: true, rationale: "pre-feature baseline; not yet curated" },
-	"google-gemini-cli/gemini-2.5-pro": { baseline: true, rationale: "pre-feature baseline; not yet curated" },
-	"google-gemini-cli/gemini-3-flash-preview": { baseline: true, rationale: "pre-feature baseline; not yet curated" },
-	"google-gemini-cli/gemini-3-pro-preview": { baseline: true, rationale: "pre-feature baseline; not yet curated" },
-	"google-gemini-cli/gemini-3.1-flash-lite-preview": {
-		baseline: true,
-		rationale: "pre-feature baseline; not yet curated",
-	},
-	"google-gemini-cli/gemini-3.1-pro-preview": { baseline: true, rationale: "pre-feature baseline; not yet curated" },
-	"google-gemini-cli/gemini-3.5-flash": { baseline: true, rationale: "pre-feature baseline; not yet curated" },
 	"google-vertex/gemini-1.5-flash": { baseline: true, rationale: "pre-feature baseline; not yet curated" },
 	"google-vertex/gemini-1.5-flash-8b": { baseline: true, rationale: "pre-feature baseline; not yet curated" },
 	"google-vertex/gemini-1.5-pro": { baseline: true, rationale: "pre-feature baseline; not yet curated" },
@@ -6665,6 +6622,52 @@ export const TIER_MAP_SKIP_LIST = {
 	"zenmux/openai/gpt-6-astra": { rationale: "models.dev refresh addition; not yet curated" },
 	"zenmux/openai/gpt-6-sol": { rationale: "models.dev refresh addition; not yet curated" },
 	"zenmux/xiaomi/mimo-v2.6-pro": { rationale: "models.dev refresh addition; not yet curated" },
+	// GPT-6.2 Astra and Sol catalog additions
+	"kilo/openai/gpt-6.2-astra": { rationale: "GPT-6.2 catalog addition (2026-11-17 release); not yet curated" },
+	"kilo/openai/gpt-6.2-astra-fast": { rationale: "GPT-6.2 catalog addition (2026-11-17 release); not yet curated" },
+	"kilo/openai/gpt-6.2-astra-pro": { rationale: "GPT-6.2 catalog addition (2026-11-17 release); not yet curated" },
+	"kilo/openai/gpt-6.2-sol": { rationale: "GPT-6.2 catalog addition (2026-11-17 release); not yet curated" },
+	"kilo/openai/gpt-6.2-sol-fast": { rationale: "GPT-6.2 catalog addition (2026-11-17 release); not yet curated" },
+	"kilo/openai/gpt-6.2-sol-pro": { rationale: "GPT-6.2 catalog addition (2026-11-17 release); not yet curated" },
+	"openai-codex/gpt-6.2-astra": { rationale: "GPT-6.2 catalog addition (2026-11-17 release); not yet curated" },
+	"openai/gpt-6.2-astra": { rationale: "GPT-6.2 catalog addition (2026-11-17 release); not yet curated" },
+	"openai/gpt-6.2-sol": { rationale: "GPT-6.2 catalog addition (2026-11-17 release); not yet curated" },
+	"opencode-zen/gpt-6.2-astra": { rationale: "GPT-6.2 catalog addition (2026-11-17 release); not yet curated" },
+	"opencode-zen/gpt-6.2-sol": { rationale: "GPT-6.2 catalog addition (2026-11-17 release); not yet curated" },
+	"openrouter/openai/gpt-6.2-astra": { rationale: "GPT-6.2 catalog addition (2026-11-17 release); not yet curated" },
+	"openrouter/openai/gpt-6.2-astra-pro": {
+		rationale: "GPT-6.2 catalog addition (2026-11-17 release); not yet curated",
+	},
+	"openrouter/openai/gpt-6.2-astra-pro:batch": {
+		rationale: "GPT-6.2 catalog addition (2026-11-17 release); not yet curated",
+	},
+	"openrouter/openai/gpt-6.2-astra:batch": {
+		rationale: "GPT-6.2 catalog addition (2026-11-17 release); not yet curated",
+	},
+	"openrouter/openai/gpt-6.2-sol": { rationale: "GPT-6.2 catalog addition (2026-11-17 release); not yet curated" },
+	"openrouter/openai/gpt-6.2-sol-pro": { rationale: "GPT-6.2 catalog addition (2026-11-17 release); not yet curated" },
+	"openrouter/openai/gpt-6.2-sol-pro:batch": {
+		rationale: "GPT-6.2 catalog addition (2026-11-17 release); not yet curated",
+	},
+	"openrouter/openai/gpt-6.2-sol:batch": {
+		rationale: "GPT-6.2 catalog addition (2026-11-17 release); not yet curated",
+	},
+	"venice/openai-gpt-62-astra": { rationale: "GPT-6.2 catalog addition (2026-11-17 release); not yet curated" },
+	"venice/openai-gpt-62-astra-pro": { rationale: "GPT-6.2 catalog addition (2026-11-17 release); not yet curated" },
+	"venice/openai-gpt-62-sol": { rationale: "GPT-6.2 catalog addition (2026-11-17 release); not yet curated" },
+	"venice/openai-gpt-62-sol-pro": { rationale: "GPT-6.2 catalog addition (2026-11-17 release); not yet curated" },
+	"vercel-ai-gateway/openai/gpt-6.2-astra": {
+		rationale: "GPT-6.2 catalog addition (2026-11-17 release); not yet curated",
+	},
+	"vercel-ai-gateway/openai/gpt-6.2-astra-fast": {
+		rationale: "GPT-6.2 catalog addition (2026-11-17 release); not yet curated",
+	},
+	"vercel-ai-gateway/openai/gpt-6.2-sol": {
+		rationale: "GPT-6.2 catalog addition (2026-11-17 release); not yet curated",
+	},
+	"vercel-ai-gateway/openai/gpt-6.2-sol-fast": {
+		rationale: "GPT-6.2 catalog addition (2026-11-17 release); not yet curated",
+	},
 } as const satisfies TierMapSkipList;
 
 export const CURATED_TIER_MAP: AutoroutingCuratedTierMap = {
@@ -6674,7 +6677,7 @@ export const CURATED_TIER_MAP: AutoroutingCuratedTierMap = {
 	version: TIER_MAP_VERSION,
 };
 
-/** Canonical JSON uses sorted object keys and preserves array order. */
+/** Canonical JSON uses sorted object keys and preserves array order. `undefined`/function/symbol encode as the literal `undefined`; explicit undefined array entries become null, while sparse holes are skipped and produce invalid JSON. */
 export function canonicalJson(value: unknown): string {
 	if (value === null) return "null";
 	if (value === undefined) return "undefined";
@@ -6861,7 +6864,7 @@ export function collectTierMapValidationIssues(
 	return issues;
 }
 
-/** Validate a curation map at module load or a caller-provided test boundary. */
+/** Validate a curation map explicitly in tests, CI gates, or a caller-provided boundary. */
 export function validateTierMap(
 	input: AutoroutingCuratedTierMap | CuratedTierLabels,
 	catalog?: readonly Model[],
@@ -6876,5 +6879,3 @@ export function validateTierMap(
 
 export const validateCuratedTierMap = validateTierMap;
 export const assertValidTierMap = validateTierMap;
-
-validateTierMap(CURATED_TIER_MAP);

@@ -2,6 +2,65 @@
 
 ## [Unreleased]
 
+## [0.22.5] - 2026-12-07
+
+### Fixed
+
+- The append-only context log keeps the flag that marks turns kept after a compaction when it copies messages, so the provider still leaves their thinking out of the first request after the compaction.
+
+- Compaction and branch summaries keep the provider-published reasoning summary of OpenAI Responses turns (thinking blocks marked with summary or mixed provenance, `summaryText` only), so a tool call whose only rationale was that summary no longer loses it. Raw, unmarked, and redacted reasoning stay out, and so does Anthropic thinking, including its summarized display (#8204).
+- A compaction summary stored before the #8204 fix no longer resends a copied `[Assistant thinking]: ...` part: the labelled line and everything after it, to the end of that summary, are dropped from the outbound copy used as the next compaction's previous summary and from the summary context of later turns, because nothing marks where copied reasoning ends. Notes written after the label in such an old summary go too; summaries without the label are unchanged. The stored summary is not rewritten.
+
+## [0.22.4] - 2026-12-04
+
+### Fixed
+
+- Compaction, turn-prefix, and branch summaries no longer paste assistant thinking blocks (including redacted ones) into the summarization request. The serialized transcript carried every thinking block verbatim as `[Assistant thinking]: ...`, and the resume preamble described the summary as another model's thinking process, so Anthropic rejected post-compaction requests with `Refusal (reasoning_extraction)`. The serializer now omits thinking content, and the preamble frames the summary as the compacted earlier part of this conversation (#8204).
+
+## [0.22.3] - 2026-11-28
+
+### Added
+
+- `getApiKey` may return a `ResolvedApiKey` (`{ apiKey, credentialId }`) instead of a bare string. The agent loop forwards `credentialId` to the stream so the resulting assistant message names the stored credential row that served it. A bare string and the static `apiKey` fallback remain unattributed. A turn aborted after streaming began keeps the partial's `credentialId`. `streamProxy` strips `credentialId` from prior assistant messages before posting the context to the proxy server.
+
+- `AgentLoopConfig.getStepBoundaryMessages` and `Agent.setStepBoundaryMessageProvider()` deliver queued asynchronous messages into the current turn after a completed tool step. The loop polls only after steering, abort, and pause checks and only when it would call the model again anyway, so the hook never interrupts running tools, never bypasses a pause, and never adds a model call. The `Agent` skips the provider while steering admission is fenced or the run is aborted.
+
+## [0.22.2] - 2026-11-25
+
+## [0.22.1] - 2026-11-24
+
+### Fixed
+
+- Emit queue change notifications AFTER steering and follow-up message removal, not before. When messages are dequeued via `popLastSteer`, `removeSteerAt`, `moveSteer`, `popLastFollowUp`, `removeFollowUpAt`, `moveFollowUp`, or `removeQueuedMessages`, queue change listeners are now notified that the queue state has changed. This ensures that observers see the final state of the queue after claim and delivery transitions are complete, preventing exposure of stale message snapshots. (#7920)
+
+- IRC-sourced steering exchanges are now deferred to the next natural tool boundary instead of immediately interrupting tool execution, allowing sibling tools to complete naturally without being skipped.
+- Skip result messages now correctly identify the source of steering: for IRC exchanges, the peer name is included (e.g., "Skipped due to incoming IRC message from <peer>"), and for real user interrupts, "user message" is used.
+
+## [0.22.0] - 2026-11-19
+
+## [0.21.1] - 2026-11-17
+
+### Fixed
+
+- A run aborted by a canonical publication rejection now logs its underlying cause under a distinct aborted-run diagnostic instead of being reported as a run failure or suppressed as a caller cancellation; the session layer logs the failing operation and its unwrapped cause before aborting, and a deliberate cancellation logs neither entry (#7815).
+
+## [0.21.0] - 2026-11-16
+
+### Fixed
+
+- Honor session-owned canonical message acknowledgments before subsequent provider and tool effects, without awaiting ordinary event observers or changing consumers that do not opt in.
+
+- A subscriber abort during the post-acceptance canonical drain no longer rewrites the already-published assistant message to `aborted`, so an accepted turn still ends as completed. Tool dispatch is still fenced by the aborted run signal.
+
+- A managed attempt on an agent-in-a-call provider (Devin ACP) is published live from the first tool call the provider reports as already executed, and a failure after that point is no longer offered for a managed replay. Staging such a run hid side effects that had already happened, a replay would have repeated them, and because the provider re-publishes the whole growing message on every tool update, a long run (30 minutes to hours) overflowed the 16 MiB staging cap and killed the subagent with `local_buffer_overflow`.
+- A `local_buffer_overflow` raised while staging an assistant callback pair reports the pair's real lower bound instead of the constant `maxStagedBytes + 1`. The value was read after `discard()` had zeroed the counters, so every accumulated overflow looked like a single 16 MiB event.
+
+### Performance
+
+- Streaming a multi-line or non-English reply spends less CPU measuring the partial message. A string with a newline or a non-ASCII character was charged one code point at a time on every delta, with a limit check per code point; a well-formed one is now charged its UTF-8 length plus its JSON escapes in two limit checks. The measured size is unchanged.
+
+## [0.20.0] - 2026-11-08
+
 ## [0.19.3] - 2026-11-03
 
 ### Added

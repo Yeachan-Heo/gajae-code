@@ -1,4 +1,6 @@
+import type { AgentMessage } from "@gajae-code/agent-core";
 import { HookEditorComponent, HookInputComponent, HookSelectorComponent } from "./modes/components";
+import type { EntryPatchRecord as StoredEntryPatchRecord } from "./sdk/session-readonly/format";
 
 // Core session management
 
@@ -26,7 +28,6 @@ export * from "./extensibility/extensions";
 export * from "./extensibility/skills";
 // Slash commands
 export { type FileSlashCommand, loadSlashCommands as discoverSlashCommands } from "./extensibility/slash-commands";
-export * from "./hashline";
 export type * from "./lsp";
 // Main entry point
 export * from "./main";
@@ -37,6 +38,10 @@ export * from "./modes/components";
 export * from "./modes/theme/theme";
 // SDK for programmatic usage
 export * from "./sdk";
+export type { HeaderPatchRecord } from "./sdk/session-readonly/format";
+export { CURRENT_SESSION_VERSION } from "./sdk/session-readonly/format";
+export type EntryPatchRecord = StoredEntryPatchRecord<AgentMessage>;
+export type { ResumeSessionIdentity } from "./sdk/session-readonly/storage";
 export * from "./session/agent-session";
 // Auth and model registry
 export * from "./session/auth-storage";

@@ -1,11 +1,12 @@
 import { beforeAll, describe, expect, test } from "bun:test";
 import type { UsageLimit, UsageReport } from "@gajae-code/ai";
 import { renderUsageReports } from "@gajae-code/coding-agent/modes/controllers/command-controller";
-import { getThemeByName, setThemeInstance, theme } from "@gajae-code/coding-agent/modes/theme/theme";
+import { setThemeInstance, theme } from "@gajae-code/coding-agent/modes/theme/theme";
 import {
 	collectCachedUsageReports,
 	formatLimitDetail,
 } from "@gajae-code/coding-agent/slash-commands/helpers/usage-report";
+import { loadTestTheme } from "./helpers/test-theme";
 
 function stripAnsi(text: string): string {
 	return text.replace(/\x1b\[[0-9;]*m/g, "");
@@ -63,7 +64,7 @@ function singleWindowReport(email: string, windowId: "5h" | "7d", usedFraction: 
 
 describe("usage report column ordering", () => {
 	beforeAll(async () => {
-		const loaded = await getThemeByName("red-claw");
+		const loaded = await loadTestTheme();
 		if (loaded) setThemeInstance(loaded);
 	});
 
@@ -148,7 +149,7 @@ describe("usage report column ordering", () => {
 
 describe("usage report reset visibility", () => {
 	beforeAll(async () => {
-		const loaded = await getThemeByName("red-claw");
+		const loaded = await loadTestTheme();
 		if (loaded) setThemeInstance(loaded);
 	});
 
@@ -225,13 +226,13 @@ describe("usage text rows", () => {
 
 	test("collectCachedUsageReports forwards inventory identity when cached report metadata was stripped", () => {
 		const strippedReport: UsageReport = {
-			provider: "google-antigravity",
+			provider: "google",
 			fetchedAt: NOW,
 			limits: [
 				{
 					id: "gemini-3-flash:default:5h",
 					label: "Gemini",
-					scope: { provider: "google-antigravity", modelId: "gemini-3-flash", windowId: "5h" },
+					scope: { provider: "google", modelId: "gemini-3-flash", windowId: "5h" },
 					window: { id: "5h", label: "5 Hour", durationMs: 5 * 3_600_000, resetsAt: NOW + 2 * 3_600_000 },
 					amount: {
 						unit: "percent",
@@ -250,7 +251,7 @@ describe("usage text rows", () => {
 				sessionId: "sess-1",
 				credentialSessionId: "sess-1",
 				modelRegistry: {
-					getAvailable: () => [{ provider: "google-antigravity" }],
+					getAvailable: () => [{ provider: "google" }],
 					getProviderBaseUrl: () => undefined,
 					getAuthStorageOwner: () => undefined,
 					authStorage: {
@@ -259,7 +260,7 @@ describe("usage text rows", () => {
 						listCredentialInventory: () => [
 							{
 								id: 51,
-								provider: "google-antigravity",
+								provider: "google",
 								credentialType: "oauth",
 								disabled: false,
 								disabledCause: null,
@@ -300,7 +301,7 @@ describe("usage text rows", () => {
 
 describe("usage report sibling-window gaps", () => {
 	beforeAll(async () => {
-		const loaded = await getThemeByName("red-claw");
+		const loaded = await loadTestTheme();
 		if (loaded) setThemeInstance(loaded);
 	});
 

@@ -1,3 +1,4 @@
+import * as path from "node:path";
 import * as util from "node:util";
 import { ThinkingLevel } from "@gajae-code/agent-core";
 import {
@@ -8,7 +9,6 @@ import {
 	isSqliteCorruptionError,
 	isSqliteError,
 	type Model,
-	OAuthCredentialSelectorError,
 	resolveOAuthStorageProvider,
 } from "@gajae-code/ai/core";
 import { getOAuthProviders } from "@gajae-code/ai/utils/oauth";
@@ -82,8 +82,17 @@ import type {
 	DefaultFallbackRuntimeState,
 } from "../../session/agent-session";
 import { CREDENTIAL_STORE_UNREADABLE_MESSAGE } from "../../session/credential-store-errors";
+import { probeHeldSessions, resolveSessionOwnership } from "../../session/internal/session-claim-set";
+import { operatorErrorMessage } from "../../session/operator-error-message";
+import { checkSessionHandover, handOverSession, type SessionHandoverCheck } from "../../session/session-handover";
 import { type SessionInfo, SessionManager } from "../../session/session-manager";
 import { getTreeForInternalRead } from "../../session/session-manager-internal";
+import {
+	SessionHeldError,
+	type SessionOwnerClaim,
+	sessionHeldForkCommand,
+	sessionHeldForkedNotice,
+} from "../../session/session-ownership";
 import { FileSessionStorage } from "../../session/session-storage";
 import {
 	CREDENTIAL_AUTO_IMPORT_DISCOVERY_WARNING,
@@ -128,11 +137,12 @@ import {
 } from "../../setup/model-onboarding-guidance";
 import {
 	addApiCompatibleProvider,
+	assertProviderConfigLoaded,
 	formatProviderSetupResult,
 	probeOpenAIModelsList,
 	reloadAndRefreshDiscoveryCatalog,
 } from "../../setup/provider-onboarding";
-import { getThinkingLevelMetadata } from "../../thinking";
+import { getThinkingLevelMetadata, modelSupportsThinkingOff } from "../../thinking";
 import {
 	isConfigurableSearchProviderId,
 	isSearchProviderPreference,
@@ -182,6 +192,11 @@ import {
 } from "../components/provider-onboarding-selector";
 import { ProviderOrderContext } from "../components/provider-order-context";
 import { ProviderOrderEditorComponent } from "../components/provider-order-editor";
+import {
+	heldSessionChoice,
+	heldSessionWarningDialog,
+	SESSION_HOST_WAITING_MESSAGE,
+} from "../components/session-held-warning";
 import { SessionObserverOverlayComponent } from "../components/session-observer-overlay";
 import { SessionSelectorComponent } from "../components/session-selector";
 import { dashboardSessions, SessionsDashboardComponent } from "../components/sessions-dashboard";
@@ -202,15 +217,7 @@ import type { TranscriptItemRegistry } from "../transcript-item-registry";
 import { resolveExplicitUiLanguage, type UiLanguage } from "../ui-language";
 import { acquireResumeProgressLease, type ResumeProgressLease } from "../utils/ui-helpers";
 
-const CALLBACK_SERVER_PROVIDERS = new Set<string>([
-	"anthropic",
-	"openai-codex",
-	"gitlab-duo",
-	"google-gemini-cli",
-	"google-antigravity",
-	"xai",
-	"grok-build",
-]);
+const CALLBACK_SERVER_PROVIDERS = new Set<string>(["anthropic", "openai-codex", "gitlab-duo", "xai", "grok-build"]);
 
 const MANUAL_LOGIN_TIP = "Tip: You can complete pairing with /login <redirect URL>.";
 
@@ -271,6 +278,10 @@ interface DefaultAssignmentRollbackSnapshot {
 export class SelectorController {
 	#smartRouting: RoutingSettingsService;
 	#modelSelector?: ModelSelectorComponent;
+	/** Bumped per shown selector and on close; a stale `done` from a replaced selector is a no-op. */
+	#selectorGeneration = 0;
+	/** A DEFAULT pick is waiting for the running turn; a second pick would commit against a stale owner. */
+	#defaultModelChangePending = false;
 	#settingsSelector?: SettingsSelectorComponent;
 	#statusLinePreview?: Partial<StatusLineSettings>;
 	#statusLinePreviewActive = false;
@@ -324,6 +335,8 @@ export class SelectorController {
 		restoreProfileState: boolean = true,
 	): Promise<never> {
 		if (!restoreLiveModel && !restoreProfileState) throw error;
+		// A closed session is never compensated over.
+		if (this.ctx.session.sessionLifecycle?.disposed) throw error;
 		// Validate the durable owner under the same lock as compensation: the
 		// in-memory settings may not have seen another process's winning commit.
 		try {
@@ -466,7 +479,12 @@ export class SelectorController {
 		this.#settingsSelector = undefined;
 		this.#statusLinePreview = undefined;
 		this.#statusLinePreviewActive = false;
+		// A component may call done after a newer selector replaced it (e.g. a deferred
+		// Escape on a closed /model menu); only the current selector may close itself.
+		const generation = ++this.#selectorGeneration;
 		const done = () => {
+			if (generation !== this.#selectorGeneration) return;
+			this.#selectorGeneration++;
 			this.#modelSelector = undefined;
 			this.#settingsSelector = undefined;
 			this.#statusLinePreview = undefined;
@@ -553,7 +571,7 @@ export class SelectorController {
 					void Promise.resolve()
 						.then(() => entry.handler?.())
 						.catch(error => {
-							this.ctx.showError(error instanceof Error ? error.message : String(error));
+							this.ctx.showError(operatorErrorMessage(error, String(error)));
 						});
 				},
 				done,
@@ -916,6 +934,12 @@ export class SelectorController {
 					} else {
 						await this.ctx.session.modelRegistry.refresh("offline", this.ctx.session.credentialSessionId);
 					}
+					assertProviderConfigLoaded(
+						this.ctx.session.modelRegistry,
+						result.providerId,
+						result.modelsPath,
+						result.credentialSource,
+					);
 					await this.ctx.notifyConfigChanged?.();
 					// A late settle after Esc-cancel or a mid-submit revision
 					// must not drive completion UI: done() restores the
@@ -962,7 +986,7 @@ export class SelectorController {
 		}
 		const availableLevels = [
 			ThinkingLevel.Inherit,
-			ThinkingLevel.Off,
+			...(modelSupportsThinkingOff(model) ? [ThinkingLevel.Off] : []),
 			...this.ctx.session.getAvailableThinkingLevels(),
 		];
 
@@ -1366,7 +1390,7 @@ export class SelectorController {
 	 * Most settings are saved directly via SettingsManager in the definitions.
 	 * This handles side effects and session-specific settings.
 	 */
-	handleSettingChange(id: string, value: unknown): void {
+	handleSettingChange(id: string, value: unknown): void | Promise<void> {
 		// Discovery provider toggles
 		if (id.startsWith("discovery.")) {
 			const providerId = id.replace("discovery.", "");
@@ -1394,11 +1418,15 @@ export class SelectorController {
 				this.ctx.session.setToolInterruptPolicy(value as "abort_tools" | "finish_tools");
 				break;
 			case "thinkingLevel":
-			case "defaultThinkingLevel":
-				this.ctx.session.setThinkingLevel(value as ThinkingLevel, true);
-				this.ctx.statusLine.invalidate();
-				this.ctx.updateEditorBorderColor();
-				break;
+			case "defaultThinkingLevel": {
+				const session = this.ctx.session;
+				return session.setThinkingLevelForControl(value as ThinkingLevel, true).then(() => {
+					if (this.ctx.session !== session || this.ctx.isStopped?.()) return;
+					this.ctx.statusLine.invalidate();
+					this.ctx.updateEditorBorderColor();
+					this.ctx.ui.requestRender();
+				});
+			}
 
 			case "modelProfile.default": {
 				// Applying the default profile live mirrors the /model preset flow so the
@@ -1766,21 +1794,16 @@ export class SelectorController {
 							const targetRoles: readonly GjcModelAssignmentTargetId[] = selection.roles;
 							const includesDefault = targetRoles.includes("default");
 							const includesRoleAgent = targetRoles.some(targetRole => targetRole !== "default");
-							if (includesRoleAgent) {
-								const apiKey = await this.ctx.session.modelRegistry.getApiKey(
-									model,
-									this.ctx.session.credentialSessionId,
-								);
-								if (!apiKey) {
-									throw new Error(`No API key for ${model.provider}/${model.id}`);
+							if (includesDefault) {
+								if (this.#defaultModelChangePending) {
+									done();
+									this.ctx.showStatus(
+										"A default model change is already queued until the agent is idle; pick again after it applies.",
+									);
+									this.ctx.ui.requestRender();
+									return;
 								}
-							}
-							if (includesDefault && !includesRoleAgent) {
-								const apiKey = await this.ctx.session.modelRegistry.getApiKey(
-									model,
-									this.ctx.session.credentialSessionId,
-								);
-								if (!apiKey) throw new Error(`No API key for ${model.provider}/${model.id}`);
+								this.#defaultModelChangePending = true;
 							}
 							const value =
 								selectedSelector ?? formatModelSelectorValue(`${model.provider}/${model.id}`, thinkingLevel);
@@ -1790,53 +1813,74 @@ export class SelectorController {
 								selectedSelector && thinkingLevel && selectedSelector.endsWith(`:${thinkingLevel}`)
 									? selectedSelector.slice(0, -thinkingLevel.length - 1)
 									: selectedSelector;
-							if (includesRoleAgent && !includesDefault) this.ctx.session.markUserModelSelection();
-
 							let defaultMutationStarted = false;
 							let defaultUsageSequence: number | undefined;
 							let assignmentMutationStarted = false;
 							try {
-								if (includesDefault) {
-									await this.ctx.session.setModel(model, "default", {
-										observedOwnership,
-										assignments,
-										selector: defaultSelector,
-										thinkingLevel,
-										cause: "user-selection",
-										// Recorded below once every assignment succeeded; a rollback leaves no usage.
-										recordUsage: false,
-										onMutationStarted: () => {
-											defaultMutationStarted = true;
-											defaultUsageSequence = this.ctx.session.beginModelSelectionUsage();
-										},
-									});
-									if (thinkingLevel && thinkingLevel !== ThinkingLevel.Inherit) {
-										this.ctx.session.setThinkingLevel(thinkingLevel);
+								if (includesRoleAgent) {
+									const apiKey = await this.ctx.session.modelRegistry.getApiKey(
+										model,
+										this.ctx.session.credentialSessionId,
+									);
+									if (!apiKey) {
+										throw new Error(`No API key for ${model.provider}/${model.id}`);
 									}
 								}
-								if (!includesDefault) {
-									assignmentMutationStarted = true;
-									const materialized = await materializeActiveModelProfileAssignments({
-										session: this.ctx.session,
-										settings: this.ctx.settings,
-										observedOwnership,
-										assignments,
-									});
-									if (!materialized) {
-										await commitModelAssignments(this.ctx.settings, assignments, observedOwnership);
-										for (const targetRole of targetRoles) {
-											const target = GJC_MODEL_ASSIGNMENT_TARGETS[targetRole];
-											this.ctx.session.markProfileRoleOverrideManual?.(target.settingsPath, targetRole);
+								if (includesDefault && !includesRoleAgent) {
+									const apiKey = await this.ctx.session.modelRegistry.getApiKey(
+										model,
+										this.ctx.session.credentialSessionId,
+									);
+									if (!apiKey) throw new Error(`No API key for ${model.provider}/${model.id}`);
+								}
+								if (includesRoleAgent && !includesDefault) this.ctx.session.markUserModelSelection();
+								try {
+									if (includesDefault) {
+										await this.ctx.session.setModel(model, "default", {
+											observedOwnership,
+											assignments,
+											selector: defaultSelector,
+											thinkingLevel,
+											cause: "user-selection",
+											// Recorded below once every assignment succeeded; a rollback leaves no usage.
+											recordUsage: false,
+											onMutationStarted: () => {
+												defaultMutationStarted = true;
+												defaultUsageSequence = this.ctx.session.beginModelSelectionUsage();
+											},
+										});
+										if (thinkingLevel && thinkingLevel !== ThinkingLevel.Inherit) {
+											await this.ctx.session.setThinkingLevelForSession(thinkingLevel);
 										}
 									}
+									if (!includesDefault) {
+										assignmentMutationStarted = true;
+										const materialized = await materializeActiveModelProfileAssignments({
+											session: this.ctx.session,
+											settings: this.ctx.settings,
+											observedOwnership,
+											assignments,
+										});
+										if (!materialized) {
+											await commitModelAssignments(this.ctx.settings, assignments, observedOwnership);
+											for (const targetRole of targetRoles) {
+												const target = GJC_MODEL_ASSIGNMENT_TARGETS[targetRole];
+												this.ctx.session.markProfileRoleOverrideManual?.(target.settingsPath, targetRole);
+											}
+										}
+									}
+								} catch (error) {
+									await this.#restoreDefaultAssignmentRollback(
+										rollbackSnapshot,
+										error,
+										defaultMutationStarted,
+										defaultMutationStarted || assignmentMutationStarted,
+									);
 								}
-							} catch (error) {
-								await this.#restoreDefaultAssignmentRollback(
-									rollbackSnapshot,
-									error,
-									defaultMutationStarted,
-									defaultMutationStarted || assignmentMutationStarted,
-								);
+							} finally {
+								if (includesDefault) {
+									this.#defaultModelChangePending = false;
+								}
 							}
 							modelSelector.refreshRoleAssignments({
 								currentModel: this.ctx.session.model,
@@ -1865,15 +1909,33 @@ export class SelectorController {
 						} else if (role === "default") {
 							const rollbackSnapshot = this.#captureDefaultAssignmentRollback();
 							// Default: update agent state and persist as the active default model.
-							const apiKey = await this.ctx.session.modelRegistry.getApiKey(
-								model,
-								this.ctx.session.credentialSessionId,
-							);
-							if (!apiKey) throw new Error(`No API key for ${model.provider}/${model.id}`);
+							// Claim the pending flag synchronously before any await, to prevent concurrent DEFAULT picks.
+							if (this.#defaultModelChangePending) {
+								done();
+								this.ctx.showStatus(
+									"A default model change is already queued until the agent is idle; pick again after it applies.",
+								);
+								this.ctx.ui.requestRender();
+								return;
+							}
+							this.#defaultModelChangePending = true;
 							let defaultMutationStarted = false;
 							let defaultUsageSequence: number | undefined;
-
 							try {
+								const apiKey = await this.ctx.session.modelRegistry.getApiKey(
+									model,
+									this.ctx.session.credentialSessionId,
+								);
+								if (!apiKey) throw new Error(`No API key for ${model.provider}/${model.id}`);
+								// setModel waits for the running turn before it takes the selection
+								// admission. Close the selector first, as the profile branch does, so a
+								// pick during a turn does not leave an inert menu mounted until it ends.
+								if (this.ctx.session.isAwaitingIdle) {
+									done();
+									this.ctx.showStatus("Default model change queued until the agent is idle.");
+									this.ctx.ui.requestRender();
+								}
+
 								await this.ctx.session.setModel(model, role, {
 									observedOwnership,
 									selector: selectedSelector,
@@ -1888,7 +1950,7 @@ export class SelectorController {
 								});
 
 								if (thinkingLevel && thinkingLevel !== ThinkingLevel.Inherit) {
-									this.ctx.session.setThinkingLevel(thinkingLevel);
+									await this.ctx.session.setThinkingLevelForSession(thinkingLevel);
 								}
 							} catch (error) {
 								await this.#restoreDefaultAssignmentRollback(
@@ -1897,6 +1959,8 @@ export class SelectorController {
 									defaultMutationStarted,
 									defaultMutationStarted,
 								);
+							} finally {
+								this.#defaultModelChangePending = false;
 							}
 							refreshRoleAssignments();
 							// setModel awaited: a newer recorded choice keeps the MRU head.
@@ -2336,7 +2400,9 @@ export class SelectorController {
 					this.ctx.ui.requestRender();
 				},
 				(entryId, label) => {
-					this.ctx.sessionManager.appendLabelChange(entryId, label);
+					// The tree navigator's submit callback is synchronous, so the label goes
+					// through the session's background append path.
+					void this.ctx.session.appendLabelChangeInBackground(entryId, label);
 					this.ctx.ui.requestRender();
 				},
 				settings.get("treeFilterMode"),
@@ -2348,6 +2414,13 @@ export class SelectorController {
 	async showSessionSelector(): Promise<void> {
 		const sessions = await this.ctx.sessionManager.listForResumePickerReadOnly();
 		if (this.ctx.isStopped?.()) return;
+		// Under enforce, rows other processes hold are marked; choosing one warns (design §1 row 3).
+		const heldProbe = probeHeldSessions(
+			resolveSessionOwnership(),
+			sessions.map(session => session.id),
+		);
+		const held = heldProbe ? await heldProbe : undefined;
+		if (this.ctx.isStopped?.()) return;
 		this.showSelector(done => {
 			const selector = new SessionSelectorComponent(
 				sessions,
@@ -2358,7 +2431,19 @@ export class SelectorController {
 					// unhandled rejection that can kill the process. Do not auto-retry.
 					done();
 					void this.handleResumeSession(sessionPath).catch(error => {
-						this.ctx.showError(error instanceof Error ? error.message : String(error));
+						// A refusal (a session open in another process, under enforce) carries operator text.
+						// `/fork` here would fork the current session, so name the command that copies this one.
+						const fork =
+							error instanceof SessionHeldError
+								? sessionHeldForkCommand(
+										error.sessionId,
+										this.ctx.sessionManager.isManagedDestination()
+											? {}
+											: { sessionDir: this.ctx.sessionManager.getSessionDir() },
+									)
+								: undefined;
+						const message = operatorErrorMessage(error, String(error));
+						this.ctx.showError(fork ? `${message} To continue it in a copy, quit and run: ${fork}` : message);
 					});
 				},
 				() => {
@@ -2387,6 +2472,7 @@ export class SelectorController {
 				(session, starred) => this.ctx.sessionManager.setSessionStarredForPicker(session, starred),
 			);
 			selector.setOnRequestRender(() => this.ctx.ui.requestRender());
+			if (held) selector.setHeldSessions(held);
 			return { component: selector, focus: selector };
 		});
 	}
@@ -2461,7 +2547,14 @@ export class SelectorController {
 	 */
 	#resumeInFlight = false;
 
-	async handleResumeSession(sessionPath: string): Promise<void> {
+	/**
+	 * `cancelledStatus`: what Cancel on the held-session warning says (default `Resume cancelled`);
+	 * `continueHere: false` offers Fork and Cancel only.
+	 */
+	async handleResumeSession(
+		sessionPath: string,
+		options?: { readonly cancelledStatus?: string; readonly continueHere?: boolean },
+	): Promise<void> {
 		this.ctx.promptSuggestion?.clear();
 		if (this.#resumeInFlight) {
 			this.ctx.showStatus("Resume already in progress");
@@ -2473,7 +2566,31 @@ export class SelectorController {
 		// session-manager accessor, an unavailable status rail) can never strand the
 		// guard and silently disable every later resume.
 		let progressLease: ResumeProgressLease | undefined;
+		let admission: SessionOwnerClaim | undefined;
+		/** Only a copy the Fork branch created; deleted below unless the switch landed on it. */
+		let forkCopy: string | undefined;
+		let resumedStatus = "Resumed session";
 		try {
+			// Under enforce the target is claimed first (design §1 row 3), before the spinner and before
+			// its preparation; the claim covers it until the switch's own claim lands. A session another
+			// process holds gets the warning instead: Cancel stays here, Fork switches to a copy.
+			const admitting = this.ctx.sessionManager.switchTargetAdmission(sessionPath);
+			if (admitting) {
+				try {
+					admission = await admitting;
+				} catch (error) {
+					if (!(error instanceof SessionHeldError)) throw error;
+					const forked = await this.#forkHeldSession(sessionPath, error, options);
+					if (!forked) return;
+					if (forked.kind === "continued") admission = forked.admission;
+					else {
+						({ sessionPath, admission } = forked);
+						forkCopy = forked.discardIfUnused;
+						resumedStatus = sessionHeldForkedNotice(error);
+					}
+				}
+				if (this.ctx.isStopped?.()) return;
+			}
 			const previousSessionId = this.ctx.sessionManager.getSessionId();
 			progressLease = acquireResumeProgressLease(this.ctx);
 			await progressLease.committed;
@@ -2561,12 +2678,135 @@ export class SelectorController {
 			);
 			await this.ctx.reloadTodos();
 			if (this.ctx.isStopped?.()) return;
-			this.ctx.showStatus("Resumed session");
+			this.ctx.showStatus(resumedStatus);
 			this.#maybePromptResumeModelChoice();
 		} finally {
+			// A cancelled, busy, stopped or failed switch leaves the Fork's copy unused: delete it while
+			// its admission claim still holds, so it never becomes the newest session.
+			if (forkCopy) await this.#discardForkCopyIfUnused(forkCopy);
+			admission?.release();
 			progressLease?.clear();
 			this.#resumeInFlight = false;
 			releaseActivityIndicator();
+		}
+	}
+
+	/**
+	 * Delete a copy a Fork created unless the session landed on it, through the picker's delete path.
+	 * Never throws, so the caller's claim release and in-flight reset always run after it.
+	 */
+	async #discardForkCopyIfUnused(sessionPath: string): Promise<void> {
+		try {
+			const current = this.ctx.sessionManager.getSessionFile();
+			if (current !== undefined && path.resolve(current) === path.resolve(sessionPath)) return;
+			await this.#deleteSession(sessionPath);
+		} catch (error) {
+			logger.warn("Could not delete an unused fork of a held session", {
+				error: error instanceof Error ? error.message : String(error),
+			});
+		}
+	}
+
+	/**
+	 * The held-session warning for `/resume` (design §3.1). On Fork, copy the held session into this
+	 * session's store, reading it in place, and return the copy to switch to, with an admission claim
+	 * that covers it once the forking manager closes. On Continue here (a broker-launched holder,
+	 * design §13 L1), close the holder and return the admission claim of the session itself, with no
+	 * copy to delete. `undefined` on Cancel: the current session stays as it was, still claimed.
+	 */
+	async #forkHeldSession(
+		sessionPath: string,
+		probed: SessionHeldError,
+		warning?: { readonly cancelledStatus?: string; readonly continueHere?: boolean },
+	): Promise<
+		| {
+				readonly kind: "forked";
+				readonly sessionPath: string;
+				readonly admission: SessionOwnerClaim | undefined;
+				/** The copy this Fork created, and only that: the one path the caller may delete. */
+				readonly discardIfUnused: string;
+		  }
+		| { readonly kind: "continued"; readonly admission: SessionOwnerClaim | undefined }
+		| undefined
+	> {
+		// The session's own agent dir and claim decision, as the launch and this switch's admission use.
+		const agentDir = this.ctx.settings.getAgentDir();
+		// A refused turn on the current session offers Fork and Cancel only, so it looks up no handover.
+		let check: SessionHandoverCheck = { error: probed, target: undefined };
+		if (warning?.continueHere !== false) {
+			// Waiting for a launched host to publish shows in the status line; quitting ends the wait.
+			const stop = new AbortController();
+			const offStop = this.ctx.onStop?.(() => stop.abort());
+			try {
+				check = await checkSessionHandover(probed, agentDir, {
+					signal: stop.signal,
+					onWaiting: () => this.ctx.showStatus(SESSION_HOST_WAITING_MESSAGE),
+				});
+			} finally {
+				offStop?.();
+			}
+			if (this.ctx.isStopped?.()) return undefined;
+		}
+		// The holder let go while the warning waited: take the switch's admission claim as for an unheld session.
+		if (!check.error)
+			return { kind: "continued", admission: await this.ctx.sessionManager.switchTargetAdmission(sessionPath) };
+		const error = check.error;
+		const handover = check.target;
+		let note: string | undefined;
+		for (;;) {
+			const { title, options } = heldSessionWarningDialog(error, { continueHere: handover !== undefined, note });
+			const choice = heldSessionChoice(await this.ctx.showHookSelector(title, options));
+			switch (choice) {
+				case "fork":
+					break;
+				case "continue": {
+					if (!handover || this.ctx.isStopped?.()) return undefined;
+					// Not cancellable: the selector is closed and the caller waits for the claim.
+					this.ctx.showStatus("Handing the session over…");
+					const outcome = await handOverSession(error, agentDir, this.ctx.sessionManager.ownershipDecision);
+					if (outcome.kind === "closed") return { kind: "continued", admission: outcome.claim };
+					note = outcome.message;
+					continue;
+				}
+				case "cancel":
+					this.ctx.showStatus(warning?.cancelledStatus ?? "Resume cancelled");
+					return undefined;
+				default: {
+					const unknown: never = choice;
+					throw new Error(`Unknown held-session choice: ${String(unknown)}`);
+				}
+			}
+			break;
+		}
+		if (this.ctx.isStopped?.()) return undefined;
+		const migrationPolicy =
+			this.ctx.settings?.get("session.directoryMigration") === "disabled" ? "disabled" : "copy-retain";
+		const forked = await SessionManager.forkFrom(
+			sessionPath,
+			this.ctx.sessionManager.getCwd(),
+			this.ctx.sessionManager.getDestinationForFork(),
+			undefined,
+			migrationPolicy,
+			this.ctx.settings?.get("sessionMemory.mode"),
+			undefined,
+			// The switch moves the breadcrumb once it lands; an abandoned copy is deleted.
+			{ writeBreadcrumb: false },
+		);
+		const forkPath = forked.getSessionFile();
+		let admission: SessionOwnerClaim | undefined;
+		try {
+			if (!forkPath) throw new Error("Fork created no session file");
+			admission = await this.ctx.sessionManager.switchTargetAdmission(forkPath);
+			await forked.close();
+			return { kind: "forked", sessionPath: forkPath, admission, discardIfUnused: forkPath };
+		} catch (failure) {
+			// The copy can't be switched to: close the forking manager, delete the copy (under the
+			// admission claim when one was taken; an unclaimed fresh id is known to no one else), then
+			// release the claim.
+			await forked.close().catch(() => undefined);
+			if (forkPath) await this.#discardForkCopyIfUnused(forkPath);
+			admission?.release();
+			throw failure;
 		}
 	}
 
@@ -2760,6 +3000,28 @@ export class SelectorController {
 				{ manualCode },
 			);
 			await this.ctx.session.modelRegistry.refresh("online-if-uncached", this.ctx.session.credentialSessionId);
+
+			// Remove any disabled credentials after successful login (kept during re-login flow)
+			if (options?.credentialsToRemoveAfterLogin?.length) {
+				const authStorage = this.ctx.session.modelRegistry.authStorage;
+				const removalResult = authStorage.removeAuthCredentialsHard(
+					providerId,
+					options.credentialsToRemoveAfterLogin,
+				);
+				// Treat both "removed" (successfully deleted) and "conflict" (already purged)
+				// as successful cleanup. A conflict result means the disabled credentials were
+				// already removed by upsertAuthCredentialForProvider's purgeSupersededDisabledRows
+				// when re-logging into the same account identity, which is the desired state.
+				if (removalResult.kind === "conflict") {
+					// Already purged during upsert (same-account re-login); this is expected
+				} else if (removalResult.kind !== "removed") {
+					// This should never happen, but log it if it does
+					this.ctx.showError(
+						"Warning: Failed to remove old disabled credential after login. You may see duplicate accounts.",
+					);
+				}
+			}
+
 			this.ctx.chatContainer.addChild(new Spacer(1));
 			const successMessage =
 				providerId === "opencodex"
@@ -2860,12 +3122,15 @@ export class SelectorController {
 							},
 							{
 								accountProviderId: selectedProviderId,
+								// The selector fires these callbacks with `void`, so a rejection here is an
+								// unhandled rejection (a recorded GJC crash). A refused credential write
+								// (#7824) is reported and the selector stays open so the user can retry or
+								// pick another row.
 								onAccountSelect: async (selectorValue: AuthCredentialSelector) => {
 									try {
 										await this.ctx.session.setCredentialPin(selectedProviderId, selectorValue);
 									} catch (error: unknown) {
-										if (!(error instanceof OAuthCredentialSelectorError)) throw error;
-										this.ctx.showError(error.message);
+										this.ctx.showError(error instanceof Error ? error.message : String(error));
 										return;
 									}
 									selector.stopValidation();
@@ -2873,7 +3138,12 @@ export class SelectorController {
 									this.ctx.showStatus(`Pinned OAuth account for ${selectedProviderId} to this session.`);
 								},
 								onAutoSelect: async () => {
-									await this.ctx.session.setCredentialAuto(selectedProviderId);
+									try {
+										await this.ctx.session.setCredentialAuto(selectedProviderId);
+									} catch (error: unknown) {
+										this.ctx.showError(error instanceof Error ? error.message : String(error));
+										return;
+									}
 									selector.stopValidation();
 									done();
 									this.ctx.showStatus(`Using AUTO (ranked) OAuth accounts for ${selectedProviderId}.`);
@@ -2887,18 +3157,14 @@ export class SelectorController {
 									const authStorage = this.ctx.session.modelRegistry.authStorage;
 									const removalTargets = authStorage.listCredentialRemovalTargets(selectedProviderId);
 									const targetToRemove = removalTargets.find(target => target.id === credentialId);
-									if (targetToRemove) {
-										const result = authStorage.removeAuthCredentialsHard(selectedProviderId, [
-											targetToRemove,
-										]);
-										if (result.kind !== "removed") {
-											this.ctx.showError("Failed to clear disabled credential. Retry or re-login manually.");
-											return;
-										}
-									}
+									// Keep the disabled credential until new login succeeds; pass it to handleOAuthLogin
+									const reloginOptions = {
+										...options,
+										credentialsToRemoveAfterLogin: targetToRemove ? [targetToRemove] : undefined,
+									};
 									selector.stopValidation();
 									done();
-									await this.#handleOAuthLogin(selectedProviderId, options);
+									await this.#handleOAuthLogin(selectedProviderId, reloginOptions);
 								},
 								onAccountRemove: async targets => {
 									await this.#handleLogout(selectedProviderId, targets);

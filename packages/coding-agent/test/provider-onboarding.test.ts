@@ -451,6 +451,37 @@ describe("provider onboarding setup core", () => {
 		expect(findProviderPreset("cheaperinference")?.id).toBe("cheaper-inference");
 	});
 
+	it("adds TeamoRouter with automatic discovery", async () => {
+		const modelsPath = await tempModelsPath();
+		const result = await addApiCompatibleProvider({ preset: "teamorouter", modelsPath });
+		const parsed = YAML.parse(await Bun.file(modelsPath).text()) as {
+			providers?: Record<
+				string,
+				{
+					baseUrl?: string;
+					api?: string;
+					apiKeyEnv?: string;
+					discovery?: unknown;
+					models?: Array<{ id: string }>;
+				}
+			>;
+		};
+		const provider = parsed.providers?.teamorouter;
+
+		expect(result.providerId).toBe("teamorouter");
+		expect(result.presetName).toBe("TeamoRouter");
+		expect(provider).toMatchObject({
+			baseUrl: "https://api.teamorouter.com/v1",
+			api: "openai-completions",
+			apiKeyEnv: "TEAMOROUTER_API_KEY",
+			discovery: { type: "openai-models-list" },
+		});
+		expect(result.modelIds).toEqual([]);
+		expect(formatProviderSetupResult(result)).toContain("Models: discovered automatically");
+		expect(provider?.models).toBeUndefined();
+		expect(findProviderPreset("teamo-router")?.id).toBe("teamorouter");
+	});
+
 	it("adds Standard Compute with automatic discovery", async () => {
 		const modelsPath = await tempModelsPath();
 		const result = await addApiCompatibleProvider({ preset: "standardcompute", modelsPath });
@@ -481,6 +512,138 @@ describe("provider onboarding setup core", () => {
 		expect(formatProviderSetupResult(result)).toContain("Models: discovered automatically");
 		expect(provider?.models).toBeUndefined();
 		expect(findProviderPreset("standard-compute")?.id).toBe("standardcompute");
+	});
+
+	it("adds UberLLM with text-only automatic discovery", async () => {
+		const modelsPath = await tempModelsPath();
+		const result = await addApiCompatibleProvider({ preset: "uberllm", modelsPath });
+		const parsed = YAML.parse(await Bun.file(modelsPath).text()) as {
+			providers?: Record<
+				string,
+				{
+					baseUrl?: string;
+					api?: string;
+					apiKeyEnv?: string;
+					discovery?: unknown;
+					compat?: Record<string, unknown>;
+					models?: Array<{ id: string }>;
+				}
+			>;
+		};
+		const provider = parsed.providers?.uberllm;
+
+		expect(result.providerId).toBe("uberllm");
+		expect(result.presetName).toBe("UberLLM");
+		expect(provider).toMatchObject({
+			baseUrl: "https://api.uberllm.dev/v1",
+			api: "openai-completions",
+			apiKeyEnv: "UBERLLM_API_KEY",
+			discovery: { type: "openai-models-list", outputModalities: ["text"] },
+		});
+		expect(result.modelIds).toEqual([]);
+		expect(formatProviderSetupResult(result)).toContain("Models: discovered automatically");
+		expect(provider?.models).toBeUndefined();
+		expect(findProviderPreset("uberllm-dev")?.id).toBe("uberllm");
+	});
+
+	it("adds Requesty with a seeded vendor/model list", async () => {
+		const modelsPath = await tempModelsPath();
+		const result = await addApiCompatibleProvider({ preset: "requesty", modelsPath });
+		const parsed = YAML.parse(await Bun.file(modelsPath).text()) as {
+			providers?: Record<
+				string,
+				{
+					baseUrl?: string;
+					api?: string;
+					apiKeyEnv?: string;
+					discovery?: unknown;
+					models?: Array<{ id: string }>;
+				}
+			>;
+		};
+		const provider = parsed.providers?.requesty;
+		const seeded = [
+			"openai/gpt-5.4",
+			"openai/gpt-5.4-mini",
+			"anthropic/claude-sonnet-5-5",
+			"anthropic/claude-opus-5-5",
+			"google/gemini-3.6-flash",
+		];
+
+		expect(result.providerId).toBe("requesty");
+		expect(result.presetName).toBe("Requesty");
+		expect(provider).toMatchObject({
+			baseUrl: "https://router.requesty.ai/v1",
+			api: "openai-completions",
+			apiKeyEnv: "REQUESTY_API_KEY",
+		});
+		expect(provider?.discovery).toBeUndefined();
+		expect(result.modelIds).toEqual(seeded);
+		expect(provider?.models?.map(model => model.id)).toEqual(seeded);
+		expect(findProviderPreset("requesty-ai")?.id).toBe("requesty");
+	});
+
+	it("adds LLMTR with automatic discovery", async () => {
+		const modelsPath = await tempModelsPath();
+		const result = await addApiCompatibleProvider({ preset: "llmtr", modelsPath });
+		const parsed = YAML.parse(await Bun.file(modelsPath).text()) as {
+			providers?: Record<
+				string,
+				{
+					baseUrl?: string;
+					api?: string;
+					apiKeyEnv?: string;
+					discovery?: unknown;
+					compat?: Record<string, unknown>;
+					models?: Array<{ id: string }>;
+				}
+			>;
+		};
+		const provider = parsed.providers?.llmtr;
+
+		expect(result.providerId).toBe("llmtr");
+		expect(result.presetName).toBe("LLMTR");
+		expect(provider).toMatchObject({
+			baseUrl: "https://llmtr.com/v1",
+			api: "openai-completions",
+			apiKeyEnv: "LLMTR_API_KEY",
+			discovery: { type: "openai-models-list" },
+		});
+		expect(result.modelIds).toEqual([]);
+		expect(formatProviderSetupResult(result)).toContain("Models: discovered automatically");
+		expect(provider?.models).toBeUndefined();
+		expect(findProviderPreset("llmtr-com")?.id).toBe("llmtr");
+	});
+
+	it("adds WorldRouter with automatic discovery", async () => {
+		const modelsPath = await tempModelsPath();
+		const result = await addApiCompatibleProvider({ preset: "worldrouter", modelsPath });
+		const parsed = YAML.parse(await Bun.file(modelsPath).text()) as {
+			providers?: Record<
+				string,
+				{
+					baseUrl?: string;
+					api?: string;
+					apiKeyEnv?: string;
+					discovery?: unknown;
+					compat?: Record<string, unknown>;
+					models?: Array<{ id: string }>;
+				}
+			>;
+		};
+		const provider = parsed.providers?.worldrouter;
+
+		expect(result.providerId).toBe("worldrouter");
+		expect(result.presetName).toBe("WorldRouter");
+		expect(provider).toMatchObject({
+			baseUrl: "https://inference-api.worldrouter.ai/v1",
+			api: "openai-completions",
+			apiKeyEnv: "WORLDROUTER_API_KEY",
+			discovery: { type: "openai-models-list" },
+		});
+		expect(result.modelIds).toEqual([]);
+		expect(formatProviderSetupResult(result)).toContain("Models: discovered automatically");
+		expect(provider?.models).toBeUndefined();
 	});
 
 	it("loads the generated Alibaba Token Plan config into ModelRegistry with per-model routing and exact profile efforts", async () => {

@@ -4,6 +4,7 @@ import * as path from "node:path";
 import { exactUnlink, type NativeExactFileIdentity } from "@gajae-code/natives";
 import {
 	AWAITING_INPUT_CAPABILITY,
+	CLIENT_PING_PONG_CAPABILITY,
 	canDeliverSdkEvent,
 	SESSION_HOST_OBSERVER_CAPABILITY,
 	TOOL_ACTIVITY_CAPABILITY,
@@ -11,6 +12,19 @@ import {
 } from "./host";
 import type { SessionSdkTransport } from "./session-runtime";
 import type { SdkFrame } from "./types";
+
+/** The attachment reader of every endpoint this process serves through this transport, by session id. */
+const servingEndpoints = new Map<string, () => number>();
+
+/**
+ * How many SDK clients are attached to the endpoint this process serves for `sessionId`
+ * through the SDK WebSocket transport: its open sockets, less those that negotiated
+ * observer-only access (an idle chat daemon watching the host). `undefined` when this process
+ * serves no such endpoint.
+ */
+export function sdkEndpointAttachedClients(sessionId: string): number | undefined {
+	return servingEndpoints.get(sessionId)?.();
+}
 
 type SocketData = { connectionId: string };
 type Socket = { readonly data: SocketData; send(message: string): void; close(): void; terminate?(): void };
@@ -81,6 +95,10 @@ export async function createSdkWebSocketTransport(
 	let started = false;
 	let startPromise: Promise<{ url: string }> | undefined;
 	let stopPromise: Promise<void> | undefined;
+	const attachedClients = (): number =>
+		[...sockets.keys()].filter(
+			connectionId => !negotiatedCapabilities.get(connectionId)?.has(SESSION_HOST_OBSERVER_CAPABILITY),
+		).length;
 
 	const stopServer = async (current: SdkServer): Promise<void> => {
 		try {
@@ -95,6 +113,7 @@ export async function createSdkWebSocketTransport(
 		// Detach the server before invoking stop so a reentrant cleanup cannot stop it twice.
 		if (current === server) server = undefined;
 		started = false;
+		if (servingEndpoints.get(input.sessionId) === attachedClients) servingEndpoints.delete(input.sessionId);
 		for (const socket of sockets.values()) {
 			try {
 				socket.terminate?.();
@@ -170,6 +189,11 @@ export async function createSdkWebSocketTransport(
 			if (!socket) throw new Error("SDK connection is no longer available.");
 			socket.send(JSON.stringify(frame));
 		},
+		sendSerializedFrame(connectionId, serialized) {
+			const socket = sockets.get(connectionId);
+			if (!socket) throw new Error("SDK connection is no longer available.");
+			socket.send(serialized);
+		},
 		isConnectionOpen(connectionId) {
 			return sockets.has(connectionId);
 		},
@@ -213,6 +237,7 @@ export async function createSdkWebSocketTransport(
 											TOOL_ACTIVITY_CAPABILITY,
 											TURN_STREAM_CAPABILITY,
 											SESSION_HOST_OBSERVER_CAPABILITY,
+											CLIENT_PING_PONG_CAPABILITY,
 										],
 									}),
 								);
@@ -314,6 +339,7 @@ export async function createSdkWebSocketTransport(
 					}
 					endpointIdentity = publishedEndpointIdentity;
 					started = true;
+					servingEndpoints.set(input.sessionId, attachedClients);
 					return { url };
 				} catch (error) {
 					failures.push(error);

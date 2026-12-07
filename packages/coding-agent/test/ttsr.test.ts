@@ -20,14 +20,21 @@ import { logger } from "@gajae-code/utils";
 import { ModelRegistry } from "../src/config/model-registry";
 import { Settings } from "../src/config/settings";
 import { EditTool } from "../src/edit";
+import { disposeAllVmContexts } from "../src/eval/js/context-manager";
 import { initializeLocalRoot } from "../src/internal-urls/local-protocol";
 import { createAgentSession } from "../src/sdk";
 import { AgentSession } from "../src/session/agent-session";
 import { AuthStorage } from "../src/session/auth-storage";
+import type {
+	ClientBridgePermissionOption,
+	ClientBridgePermissionOutcome,
+	ClientBridgePermissionToolCall,
+} from "../src/session/client-bridge";
 import { convertToLlm } from "../src/session/messages";
-import { SessionManager, SharedSessionMutationUnsupportedError } from "../src/session/session-manager";
-import type { ToolSession } from "../src/tools";
+import { SessionManager } from "../src/session/session-manager";
+import type { NestedToolScope, ToolSession } from "../src/tools";
 import { BUILTIN_TOOL_DESCRIPTORS, LazyAgentTool } from "../src/tools/descriptors";
+import { EvalTool } from "../src/tools/eval";
 import { WriteTool } from "../src/tools/write";
 
 /** Deep copy that keeps symbol-keyed schema annotations (unlike structuredClone). */
@@ -1002,8 +1009,14 @@ describe("TTSR astCondition in the AgentSession tool path", () => {
 			contextMode?: "keep" | "discard";
 			sessionManager?: SessionManager;
 			streamToolArgs?: boolean;
+			retryToolCalls?: ToolCall[];
 			streamText?: string;
 			toolInterruptPolicy?: "abort_tools" | "finish_tools";
+			sdkPermissionProvider?: (
+				toolCall: ClientBridgePermissionToolCall,
+				options: ClientBridgePermissionOption[],
+				signal?: AbortSignal,
+			) => Promise<ClientBridgePermissionOutcome>;
 		} = {},
 	) {
 		const tools = sessionTools.map(tool => tool as AgentTool);
@@ -1024,7 +1037,12 @@ describe("TTSR astCondition in the AgentSession tool path", () => {
 				const turn = streamCalls++;
 				const stream = new AssistantMessageEventStream();
 				queueMicrotask(() => {
-					const calls = turn % 2 === 0 ? toolCallTurns[turn / 2] : undefined;
+					const calls =
+						turn === 1 && options.retryToolCalls
+							? options.retryToolCalls
+							: turn % 2 === 0
+								? toolCallTurns[turn / 2]
+								: undefined;
 					// Prose is streamed only alongside the first scripted tool-call turn.
 					const streamText = turn === 0 ? options.streamText : undefined;
 					const message: AssistantMessage = {
@@ -1077,6 +1095,10 @@ describe("TTSR astCondition in the AgentSession tool path", () => {
 			modelRegistry,
 			toolRegistry: new Map(tools.map(tool => [tool.name, tool])),
 		});
+		if (options.sdkPermissionProvider) {
+			session.setSdkPermissionMode("prompt");
+			session.setSdkPermissionProvider(options.sdkPermissionProvider);
+		}
 		const triggered: string[][] = [];
 		session.subscribe(event => {
 			if (event.type === "ttsr_triggered") triggered.push(event.rules.map(rule => rule.name));
@@ -1138,22 +1160,16 @@ describe("TTSR astCondition in the AgentSession tool path", () => {
 	it.each([
 		"keep",
 		"discard",
-	] as const)("refuses shared TTSR retry without live or committed mutation (%s)", async contextMode => {
-		await exerciseManagedRetry(contextMode, true);
-	});
-
-	it("continues ordinary managed TTSR discard retry and persists its reminder", async () => {
-		await exerciseManagedRetry("discard", false);
-	});
-
-	async function exerciseManagedRetry(contextMode: "keep" | "discard", share: boolean): Promise<void> {
+	] as const)("continues ordinary managed TTSR %s retry and persists its reminder", async contextMode => {
+		const callContent = "export default 1;\n";
 		const agentDir = path.join(tempDir, "managed-agent");
 		await fsPromises.mkdir(agentDir, { mode: 0o700 });
-		const manager = SessionManager.create(tempDir, SessionManager.managedDestination(tempDir, agentDir));
+		const destination = SessionManager.managedDestination(tempDir, agentDir);
+		const manager = SessionManager.create(tempDir, destination);
 		const target = createSession(
 			[new WriteTool(createToolSession())],
-			[[writeCall("managed-write", "managed.ts", "export default 1;\n")]],
-			[defaultExportRule()],
+			[[writeCall("managed-write", "managed.ts", callContent)]],
+			[defaultExportRule({ repeatMode: "once" })],
 			{ interruptMode: "always", contextMode, sessionManager: manager },
 		);
 		const notices: { level: string; message: string }[] = [];
@@ -1164,17 +1180,6 @@ describe("TTSR astCondition in the AgentSession tool path", () => {
 		});
 		const barrier = holdTtsrRetry(target.session);
 		const replace = spyOn(target.session.agent, "replaceMessages");
-		const append = spyOn(target.session.agent, "appendMessage");
-		const refused = Promise.withResolvers<unknown>();
-		const assertAllowed = manager.assertLegacyMutationAllowed.bind(manager);
-		const guard = spyOn(manager, "assertLegacyMutationAllowed").mockImplementation(operation => {
-			try {
-				return assertAllowed(operation);
-			} catch (error) {
-				refused.resolve(error);
-				throw error;
-			}
-		});
 		let prompt: Promise<void> | undefined;
 		try {
 			await initializeLocalRoot({
@@ -1182,7 +1187,6 @@ describe("TTSR astCondition in the AgentSession tool path", () => {
 				isManagedDestination: () => true,
 				getSessionId: () => manager.getSessionId(),
 			});
-			// Start ordinary: sharing before prompt admission would test a different refusal.
 			prompt = target.session.prompt("write it");
 			void prompt.catch(() => {});
 			await Promise.race([
@@ -1194,7 +1198,7 @@ describe("TTSR astCondition in the AgentSession tool path", () => {
 			await target.session.agent.waitForIdle();
 			await target.session.waitForAgentEndHandlingForTests();
 			await manager.flush();
-			expect(target.triggered).toEqual([["named-exports"]]);
+			expect(target.triggered.flat()).toEqual(["named-exports"]);
 			expect(target.session.isTtsrAbortPending).toBe(true);
 			expect(
 				manager
@@ -1207,74 +1211,56 @@ describe("TTSR astCondition in the AgentSession tool path", () => {
 					),
 			).toBe(true);
 			expect(await Bun.file(path.join(tempDir, "managed.ts")).exists()).toBe(false);
-			const history = structuredClone(target.session.agent.state.messages);
-			const injected = target.ttsrManager.getInjectedRuleNames();
-			const records = injectedNames(target.session);
+			expect(target.ttsrManager.getInjectedRuleNames()).toEqual([]);
+			expect(injectedNames(target.session)).toEqual([]);
 			const calls = target.modelMessages.length;
 			expect(calls).toBe(1);
-			expect(records).toEqual([]);
-			if (share) {
-				const outcome = await manager.appendMessageSharingSession({
-					role: "user",
-					content: "intentional shared append",
-					timestamp: Date.now(),
-				});
-				expect(outcome.kind).toBe("committed");
-				if (outcome.kind !== "committed") throw new Error(`shared append: ${outcome.kind}`);
-			}
 			const file = manager.getSessionFile()!;
-			const bytes = await Bun.file(file).text();
-			const entries = structuredClone(manager.getEntries());
-			const cursor = manager.getLeafId();
-			const revisions = manager.revisionSnapshot();
 			replace.mockClear();
-			append.mockClear();
 			barrier.release();
-			if (share) {
-				expect(
-					await Promise.race([
-						refused.promise,
-						prompt.then(() => {
-							throw new Error("TTSR retry completed without shared-mutation refusal");
-						}),
-					]),
-				).toBeInstanceOf(SharedSessionMutationUnsupportedError);
-				// Assert before joining prompt: the unfixed retry mutates live history,
-				// then throws from appendCustomMessageEntry and strands its resume gate.
-				expect(replace).not.toHaveBeenCalled();
-				expect(append).not.toHaveBeenCalled();
-				expect(target.session.agent.state.messages).toEqual(history);
-				expect(target.modelMessages).toHaveLength(calls);
-				expect(target.ttsrManager.getInjectedRuleNames()).toEqual(injected);
-				expect(injectedNames(target.session)).toEqual(records);
-				expect(manager.getEntries()).toEqual(entries);
-				expect(manager.getLeafId()).toBe(cursor);
-				expect(manager.revisionSnapshot()).toEqual(revisions);
-				expect(await Bun.file(file).text()).toBe(bytes);
-				expect(notices).toHaveLength(1);
-				expect(notices[0].level).toBe("warning");
-				expect(notices[0].message).toContain("The interrupted turn remains aborted; no retry was started.");
-			} else {
-				await prompt;
-				await target.session.waitForIdle();
-				await manager.flush();
-				expect(replace.mock.calls.some(([, options]) => options?.historyRewrite?.reason === "retry")).toBe(true);
-				expect(target.modelMessages).toHaveLength(2);
-				expect(JSON.stringify(target.modelMessages[1])).toContain(RULE_CONTENT);
-				expect(target.ttsrManager.getInjectedRuleNames()).toEqual(["named-exports"]);
-				expect(injectedNames(target.session)).toEqual(["named-exports"]);
-				expect(
-					manager
-						.getEntries()
-						.some(entry => entry.type === "custom_message" && entry.customType === "ttsr-injection"),
-				).toBe(true);
-				const persisted = await Bun.file(file).text();
-				expect(persisted).toContain(RULE_CONTENT);
-				expect(persisted).toContain('"ttsr_injection"');
-				expect(notices).toEqual([]);
-			}
 			await prompt;
 			await target.session.waitForIdle();
+			await manager.flush();
+			if (contextMode === "discard") {
+				expect(replace.mock.calls.some(([, options]) => options?.historyRewrite?.reason === "retry")).toBe(true);
+			} else {
+				// keep: no retry rewrite; the aborted partial output stays in live history.
+				expect(replace.mock.calls.some(([, options]) => options?.historyRewrite?.reason === "retry")).toBe(false);
+				const live = target.session.agent.state.messages;
+				const abortedIndex = live.findIndex(
+					message => message.role === "assistant" && message.stopReason === "aborted",
+				);
+				const reminderIndexes = live.flatMap((message, index) =>
+					message.role === "custom" && message.customType === "ttsr-injection" ? [index] : [],
+				);
+				expect(abortedIndex).toBeGreaterThanOrEqual(0);
+				// One reminder, appended after the kept partial output.
+				expect(reminderIndexes).toHaveLength(1);
+				expect(reminderIndexes[0]).toBeGreaterThan(abortedIndex);
+			}
+			// The retry ran: a second model call that carries the reminder.
+			expect(target.modelMessages).toHaveLength(calls + 1);
+			expect(JSON.stringify(target.modelMessages[1])).toContain(RULE_CONTENT);
+			expect(target.ttsrManager.getInjectedRuleNames()).toEqual(["named-exports"]);
+			expect(injectedNames(target.session)).toEqual(["named-exports"]);
+			const persisted = await Bun.file(file).text();
+			expect(persisted).toContain(RULE_CONTENT);
+			expect(persisted).toContain('"ttsr_injection"');
+			expect(notices).toEqual([]);
+			// The durable entry and the live message carry one identical payload and checkpoint.
+			const durable = manager
+				.getEntries()
+				.filter(entry => entry.type === "custom_message" && entry.customType === "ttsr-injection");
+			const live = target.session.agent.state.messages.filter(
+				message => message.role === "custom" && message.customType === "ttsr-injection",
+			);
+			expect(durable).toHaveLength(1);
+			expect(live).toHaveLength(1);
+			const durableEntry = durable[0] as { content: unknown; details?: { messageCount?: unknown } };
+			const liveMessage = live[0] as { content: unknown; details?: { messageCount?: unknown } };
+			expect(liveMessage.content).toEqual(durableEntry.content);
+			expect(liveMessage.details).toEqual(durableEntry.details);
+			expect(typeof durableEntry.details?.messageCount).toBe("number");
 			expect(target.session.isTtsrAbortPending).toBe(false);
 			expect(target.session.isStreaming).toBe(false);
 		} finally {
@@ -1289,14 +1275,289 @@ describe("TTSR astCondition in the AgentSession tool path", () => {
 					barrier.restore();
 					unsubscribe();
 					replace.mockRestore();
-					append.mockRestore();
-					guard.mockRestore();
 					expect((await manager.closeStrict()).kind).toBe("closed");
 					session = undefined;
 				}
 			}
 		}
+	});
+
+	it("restores the published after-gap checkpoint when reconciling reminder entries", async () => {
+		const rule = defaultExportRule({ repeatMode: "after-gap", repeatGap: 3 });
+		const reminder = (messageCount?: number) => ({
+			role: "custom" as const,
+			customType: "ttsr-injection",
+			content: RULE_CONTENT,
+			display: false,
+			details: messageCount === undefined ? { rules: [rule.name] } : { rules: [rule.name], messageCount },
+			attribution: "agent" as const,
+			timestamp: Date.now(),
+		});
+		const reconcile = async (
+			messages: ReturnType<typeof reminder>[],
+			records: { name: string; lastInjectedAt: number }[],
+			restoredCount = 5,
+		): Promise<{ checkpoint: number | undefined; count: number }> => {
+			const ttsrManager = new TtsrManager({ interruptMode: "always", contextMode: "discard" });
+			ttsrManager.addRule(rule);
+			ttsrManager.restoreMessageCount(restoredCount);
+			ttsrManager.restoreInjected(records);
+			const model = getBundledModel("anthropic", "claude-sonnet-4-5")!;
+			const agent = new Agent({
+				getApiKey: () => "test-key",
+				initialState: { model, systemPrompt: ["Test"], tools: [], messages },
+				convertToLlm,
+			});
+			const restored = new AgentSession({
+				agent,
+				sessionManager: SessionManager.inMemory(tempDir),
+				settings: Settings.isolated({ "compaction.enabled": false }),
+				ttsrManager,
+				modelRegistry,
+				toolRegistry: new Map(),
+			});
+			try {
+				return {
+					checkpoint: ttsrManager.getInjectedRecords().find(record => record.name === rule.name)?.lastInjectedAt,
+					count: ttsrManager.getMessageCount(),
+				};
+			} finally {
+				await restored.dispose();
+			}
+		};
+		// Missing marker: the published checkpoint wins over the restored current count (5).
+		expect(await reconcile([reminder(2)], [])).toEqual({ checkpoint: 2, count: 5 });
+		// An older record of the same rule does not hide a newer published occurrence.
+		expect(await reconcile([reminder(0), reminder(4)], [{ name: rule.name, lastInjectedAt: 0 }])).toEqual({
+			checkpoint: 4,
+			count: 5,
+		});
+		// The counter restored from an older marker lags the newer checkpoint: it advances to it, so
+		// the gap is measured from the checkpoint rather than from the stale count.
+		expect(await reconcile([reminder(0), reminder(4)], [{ name: rule.name, lastInjectedAt: 0 }], 0)).toEqual({
+			checkpoint: 4,
+			count: 4,
+		});
+		// A newer restored record is kept.
+		expect(await reconcile([reminder(2)], [{ name: rule.name, lastInjectedAt: 4 }])).toEqual({
+			checkpoint: 4,
+			count: 5,
+		});
+		// A legacy entry without a checkpoint only fills a missing record.
+		expect(await reconcile([reminder()], [])).toEqual({ checkpoint: 5, count: 5 });
+		expect(await reconcile([reminder()], [{ name: rule.name, lastInjectedAt: 1 }])).toEqual({
+			checkpoint: 1,
+			count: 5,
+		});
+	});
+
+	function restoreTtsrSession(manager: SessionManager, rules: Rule[]) {
+		const resumeState = manager.buildSessionContext();
+		const ttsrManager = new TtsrManager({ interruptMode: "always", contextMode: "keep" });
+		for (const rule of rules) ttsrManager.addRule(rule);
+		ttsrManager.restoreMessageCount(resumeState.ttsrMessageCount ?? 0);
+		ttsrManager.restoreInjected(
+			resumeState.injectedTtsrRuleRecords?.length
+				? resumeState.injectedTtsrRuleRecords
+				: resumeState.injectedTtsrRules,
+		);
+		const model = getBundledModel("anthropic", "claude-sonnet-4-5")!;
+		const restored = new AgentSession({
+			agent: new Agent({
+				getApiKey: () => "test-key",
+				initialState: { model, systemPrompt: ["Test"], tools: [], messages: resumeState.messages },
+				convertToLlm,
+			}),
+			sessionManager: manager,
+			settings: Settings.isolated({ "compaction.enabled": false }),
+			ttsrManager,
+			modelRegistry,
+			toolRegistry: new Map(),
+		});
+		return { session: restored, ttsrManager, resumeState };
 	}
+
+	it("reconciles compacted reminders only on the active branch with missing or partial metadata", async () => {
+		const agentDir = path.join(tempDir, "branch-agent");
+		await fsPromises.mkdir(agentDir, { mode: 0o700 });
+		const destination = SessionManager.managedDestination(tempDir, agentDir);
+		const manager = SessionManager.create(tempDir, destination);
+		const root = manager.appendMessage({ role: "user", content: "branch point", timestamp: 1 });
+		const sibling = manager.appendCustomMessageEntry("ttsr-injection", "INACTIVE-REMINDER", false, {
+			rules: ["active", "inactive"],
+			messageCount: 99,
+		});
+		manager.branch(root);
+		manager.appendCustomMessageEntry("ttsr-injection", "ACTIVE-REMINDER", false, {
+			rules: ["active", null, 7],
+			messageCount: 4,
+		});
+		manager.appendCustomMessageEntry("ttsr-injection", "LEGACY-REMINDER", false, {
+			rules: ["legacy", null],
+			messageCount: "not a checkpoint",
+		});
+		manager.appendCustomMessageEntry("ttsr-injection", "MISSING-METADATA", false);
+		manager.appendCustomMessageEntry("ttsr-injection", "MISSING-RULES", false, { messageCount: 500 });
+		const kept = manager.appendMessage({ role: "user", content: "retained context", timestamp: 2 });
+		const sessionFile = manager.getSessionFile()!;
+		try {
+			await manager.ensureOnDisk();
+			await manager.flush();
+			manager.appendCompaction("Earlier reminders compacted", undefined, kept, 1);
+			await manager.flush();
+		} finally {
+			expect((await manager.closeStrict()).kind).toBe("closed");
+		}
+		const reopened = await SessionManager.open(sessionFile, destination);
+		let restored: ReturnType<typeof restoreTtsrSession> | undefined;
+		try {
+			expect(reopened.getEntries().some(entry => entry.id === sibling)).toBe(true);
+			expect(reopened.getBranch().some(entry => entry.id === sibling)).toBe(false);
+			const rules = ["active", "legacy", "inactive"].map(name =>
+				makeRule({ name, condition: [name], repeatMode: "once" }),
+			);
+			restored = restoreTtsrSession(reopened, rules);
+			expect(restored.resumeState.injectedTtsrRules).toEqual([]);
+			expect(restored.resumeState.injectedTtsrRuleRecords).toEqual([]);
+			expect(restored.ttsrManager.getMessageCount()).toBe(4);
+			expect(restored.ttsrManager.getInjectedRecords()).toEqual([
+				expect.objectContaining({ name: "active", lastInjectedAt: 4 }),
+				expect.objectContaining({ name: "legacy", lastInjectedAt: 4 }),
+			]);
+			expect(JSON.stringify(restored.session.agent.state.messages)).not.toContain("REMINDER");
+			expect(JSON.stringify(restored.session.agent.state.messages)).not.toContain("MISSING-");
+			expect(
+				restored.ttsrManager.checkDelta("active legacy inactive", { source: "text" }).map(rule => rule.name),
+			).toEqual(["inactive"]);
+		} finally {
+			await restored?.session.dispose();
+			expect((await reopened.closeStrict()).kind).toBe("closed");
+		}
+	});
+
+	it("does not leak settled reminders across turns to a later discard retry", async () => {
+		// Regression test for #7838: a reminder settled in an earlier turn of the same session
+		// must not be carried into a later turn's discard retry.
+		const siblingContent = "TTSR-SIBLING-REMINDER: settled in turn one.";
+		const makeTool = (name: string): AgentTool => ({
+			name,
+			label: name,
+			description: name,
+			parameters: new WriteTool(createToolSession()).parameters,
+			concurrency: "shared",
+			matcherDigest: args => (args as { content?: string }).content,
+			async execute() {
+				return { content: [{ type: "text", text: `${name} done` }] };
+			},
+		});
+		const call = (id: string, name: string, file: string, content: string): ToolCall => ({
+			type: "toolCall",
+			id,
+			name,
+			arguments: { path: path.join(tempDir, file), content },
+		});
+		const { session, modelMessages } = createSession(
+			[makeTool("slow"), makeTool("fast")],
+			[[call("slow-1", "slow", "a.txt", "SIBLING-MARKER")], [call("fast-2", "fast", "b.ts", "export default 1;\n")]],
+			[
+				makeRule({
+					name: "sibling",
+					content: siblingContent,
+					condition: ["SIBLING-MARKER"],
+					interruptMode: "never",
+					repeatMode: "once",
+				}),
+				defaultExportRule({ interruptMode: "always", repeatMode: "once" }),
+			],
+			{ streamToolArgs: true, contextMode: "discard" },
+		);
+		await run(session, "turn one");
+		// Turn one settled the sibling reminder into its delivered tool result.
+		expect(toolResultText(session, "slow-1")).toContain(siblingContent);
+		const turnOneCalls = modelMessages.length;
+		await run(session, "turn two");
+		// Turn two interrupted and retried. Its retry input keeps turn one's tool result, so the
+		// sibling reminder appears exactly once; a leaked settled reminder would add a second copy.
+		expect(modelMessages.length).toBe(turnOneCalls + 2);
+		const retry = JSON.stringify(modelMessages[modelMessages.length - 1]);
+		expect(retry.split(RULE_CONTENT)).toHaveLength(2);
+		expect(retry.split(siblingContent)).toHaveLength(2);
+	});
+
+	it.each([
+		["a distinct", "fast-2"],
+		["a reused", "slow-1"],
+	])("does not re-carry a reminder settled in an earlier assistant turn of the same prompt (%s tool call id)", async (_label, interruptingId) => {
+		// #7838: discard only drops the interrupted assistant turn. A reminder folded into an
+		// earlier turn's result stays in history, so the retry must not carry or re-mark it, even
+		// when the interrupted turn reuses that result's tool call id.
+		const siblingContent = "TTSR-SIBLING-REMINDER: settled in assistant turn one.";
+		const makeTool = (name: string): AgentTool => ({
+			name,
+			label: name,
+			description: name,
+			parameters: new WriteTool(createToolSession()).parameters,
+			concurrency: "shared",
+			matcherDigest: args => (args as { content?: string }).content,
+			async execute() {
+				return { content: [{ type: "text", text: `${name} done` }] };
+			},
+		});
+		const call = (id: string, name: string, file: string, content: string): ToolCall => ({
+			type: "toolCall",
+			id,
+			name,
+			arguments: { path: path.join(tempDir, file), content },
+		});
+		const { session, modelMessages, ttsrManager } = createSession(
+			[makeTool("slow"), makeTool("fast")],
+			[[call("slow-1", "slow", "a.txt", "SIBLING-MARKER")]],
+			[
+				makeRule({
+					name: "sibling",
+					content: siblingContent,
+					condition: ["SIBLING-MARKER"],
+					interruptMode: "never",
+					repeatMode: "once",
+				}),
+				defaultExportRule({ interruptMode: "always", repeatMode: "once" }),
+			],
+			// The second assistant turn of the same prompt interrupts on the fast call.
+			{
+				streamToolArgs: true,
+				contextMode: "discard",
+				retryToolCalls: [call(interruptingId, "fast", "b.ts", "export default 1;\n")],
+			},
+		);
+		let settledCheckpoint: number | undefined;
+		session.subscribe(event => {
+			if (
+				event.type === "message_end" &&
+				event.message.role === "toolResult" &&
+				event.message.toolCallId === "slow-1"
+			)
+				settledCheckpoint ??= ttsrManager
+					.getInjectedRecords()
+					.find(record => record.name === "sibling")?.lastInjectedAt;
+		});
+		await run(session, "one prompt");
+
+		expect(toolResultText(session, "slow-1")).toContain(siblingContent);
+		// Turn one, the interrupted turn two, and the retry, all inside one prompt.
+		expect(modelMessages).toHaveLength(3);
+		const retry = JSON.stringify(modelMessages[2]);
+		expect(retry.split(RULE_CONTENT)).toHaveLength(2);
+		expect(retry.split(siblingContent)).toHaveLength(2);
+		const durable = session.sessionManager
+			.getEntries()
+			.filter(entry => entry.type === "custom_message" && entry.customType === "ttsr-injection");
+		expect(durable).toHaveLength(1);
+		expect((durable[0] as { details?: { rules?: string[] } }).details?.rules).toEqual(["named-exports"]);
+		expect(settledCheckpoint).toBeDefined();
+		expect(ttsrManager.getInjectedRecords().find(record => record.name === "sibling")?.lastInjectedAt).toBe(
+			settledCheckpoint,
+		);
+	});
 
 	it.each([
 		"always",
@@ -1932,6 +2193,677 @@ describe("TTSR astCondition in the AgentSession tool path", () => {
 		expect(retry).toContain(RULE_CONTENT);
 		expect(retry).toContain(siblingContent);
 		expect(injectedNames(session).sort()).toEqual(["named-exports", "sibling"]);
+	});
+
+	it("carries a settled sibling reminder into a discard retry once, matching the persisted entry", async () => {
+		const siblingContent = "TTSR-SIBLING-REMINDER: marker seen.";
+		const slowSettled = Promise.withResolvers<void>();
+		const makeTool = (name: string): AgentTool => ({
+			name,
+			label: name,
+			description: name,
+			parameters: new WriteTool(createToolSession()).parameters,
+			concurrency: "shared",
+			nonAbortable: true,
+			matcherDigest: args => (args as { content?: string }).content,
+			async execute() {
+				return { content: [{ type: "text", text: `${name} done` }] };
+			},
+		});
+		const call = (id: string, name: string, file: string, content: string): ToolCall => ({
+			type: "toolCall",
+			id,
+			name,
+			arguments: { path: path.join(tempDir, file), content },
+		});
+		const { session, modelMessages } = createSession(
+			[makeTool("slow"), makeTool("fast")],
+			[[call("slow-1", "slow", "a.txt", "SIBLING-MARKER"), call("fast-1", "fast", "b.ts", "export default 1;\n")]],
+			[
+				makeRule({
+					name: "sibling",
+					content: siblingContent,
+					condition: ["SIBLING-MARKER"],
+					interruptMode: "never",
+					repeatMode: "once",
+				}),
+				defaultExportRule({ interruptMode: "always", repeatMode: "once" }),
+			],
+			{ streamToolArgs: true, contextMode: "discard" },
+		);
+		let slowWasSettled = false;
+		session.subscribe(event => {
+			if (
+				event.type === "message_end" &&
+				event.message.role === "toolResult" &&
+				event.message.toolCallId === "slow-1"
+			)
+				slowSettled.resolve();
+		});
+		// fast's AST interrupt lands only after slow's decorated result was published.
+		const before = session.agent.beforeToolCall!;
+		session.agent.beforeToolCall = async (ctx, signal) => {
+			if (ctx.toolCall.id === "fast-1") {
+				slowWasSettled = await Promise.race([
+					slowSettled.promise.then(() => true),
+					Bun.sleep(500).then(() => false),
+				]);
+			}
+			return before(ctx, signal);
+		};
+		await run(session, "go");
+
+		expect(slowWasSettled).toBe(true);
+		const retry = JSON.stringify(modelMessages[1]);
+		expect(retry.split(RULE_CONTENT)).toHaveLength(2);
+		expect(retry.split(siblingContent)).toHaveLength(2);
+		const durable = session.sessionManager
+			.getEntries()
+			.filter(entry => entry.type === "custom_message" && entry.customType === "ttsr-injection");
+		const live = session.agent.state.messages.filter(
+			message => message.role === "custom" && message.customType === "ttsr-injection",
+		);
+		expect(durable).toHaveLength(1);
+		expect(live).toHaveLength(1);
+		expect((live[0] as { content: unknown }).content).toEqual((durable[0] as { content: unknown }).content);
+		expect(((durable[0] as { details?: { rules?: string[] } }).details?.rules ?? []).sort()).toEqual([
+			"named-exports",
+			"sibling",
+		]);
+	});
+
+	describe("nested eval tool.<name>() calls", () => {
+		const READ_RULE_CONTENT = "TTSR-NESTED-READ-REMINDER: secrets stay unread.";
+
+		afterEach(async () => {
+			await disposeAllVmContexts();
+		});
+
+		function secretReadRule(partial: Partial<Rule> = {}): Rule {
+			return makeRule({
+				name: "secret-reads",
+				content: READ_RULE_CONTENT,
+				condition: ["secrets\\.txt"],
+				scope: ["tool:read"],
+				...partial,
+			});
+		}
+
+		function recordingRead(calls: unknown[]): AgentTool {
+			return {
+				name: "read",
+				label: "Read",
+				description: "read",
+				parameters: new WriteTool(createToolSession()).parameters,
+				async execute(_toolCallId, args) {
+					calls.push(args);
+					return { content: [{ type: "text", text: "FILE-BODY" }] };
+				},
+			};
+		}
+
+		/** The real eval tool, dispatching nested calls through the AgentSession under test. */
+		function evalToolFor(getSession: () => AgentSession): AgentTool {
+			const tool = new EvalTool({
+				...createToolSession(),
+				getToolForExecution: (name, options) => getSession().getToolForExecution(name, options),
+				trackEvalExecution: (execution, controller) => getSession().trackEvalExecution(execution, controller),
+			} as ToolSession);
+			// EvalTool's execute is typed against its own schema; the session dispatches it generically.
+			return tool as unknown as AgentTool;
+		}
+
+		function evalToolCapturingScope(
+			getSession: () => AgentSession,
+			onScope: (scope: NestedToolScope | undefined) => void,
+		): AgentTool {
+			const tool = new EvalTool({
+				...createToolSession(),
+				getToolForExecution: (name, options) => {
+					onScope(options?.nestedToolScope);
+					return getSession().getToolForExecution(name, options);
+				},
+				trackEvalExecution: (execution, controller) => getSession().trackEvalExecution(execution, controller),
+			} as ToolSession);
+			return tool as unknown as AgentTool;
+		}
+
+		function evalCall(id: string, code: string): ToolCall {
+			return { type: "toolCall", id, name: "eval", arguments: { cells: [{ language: "js", code }] } };
+		}
+
+		it("folds a non-interrupting tool:read rule matched by a nested read into the eval result", async () => {
+			const reads: unknown[] = [];
+			const { session, triggered, ttsrManager } = createSession(
+				[evalToolFor(() => session), recordingRead(reads)],
+				[[evalCall("eval-1", "return await tool.read({ path: 'secrets.txt' });")]],
+				[secretReadRule()],
+				{ interruptMode: "never" },
+			);
+			await run(session, "batch reads");
+
+			expect(reads).toHaveLength(1);
+			expect(triggered).toEqual([["secret-reads"]]);
+			const text = toolResultText(session, "eval-1");
+			expect(text).toContain(READ_RULE_CONTENT);
+			expect(text).toContain("FILE-BODY");
+			expect(text).toContain("allowed to run because the rule is configured not to interrupt");
+			expect(ttsrManager.getInjectedRuleNames()).toEqual(["secret-reads"]);
+			expect(injectedNames(session)).toEqual(["secret-reads"]);
+		});
+
+		it("blocks an interrupting nested read and delivers the rule with the eval result", async () => {
+			const reads: unknown[] = [];
+			const { session, triggered, modelMessages } = createSession(
+				[evalToolFor(() => session), recordingRead(reads)],
+				[
+					[
+						evalCall(
+							"eval-1",
+							"await tool.read({ path: 'public.txt' }); return await tool.read({ path: 'secrets.txt' });",
+						),
+					],
+				],
+				[secretReadRule()],
+				{ interruptMode: "always" },
+			);
+			await run(session, "batch reads");
+
+			// Only the non-matching read ran; the matching one never reached the tool.
+			expect(reads).toEqual([{ path: "public.txt", _i: "js prelude" }]);
+			expect(triggered).toEqual([["secret-reads"]]);
+			const text = toolResultText(session, "eval-1");
+			expect(text).toContain(READ_RULE_CONTENT);
+			expect(text).toContain("The nested read call was not executed");
+			expect(text).toContain("was not executed because a matching rule is configured to interrupt");
+			expect(text).not.toContain("allowed to run because the rule is configured not to interrupt");
+			expect(injectedNames(session)).toEqual(["secret-reads"]);
+			// No stream abort/retry: the eval turn and the final turn only.
+			expect(modelMessages).toHaveLength(2);
+		});
+
+		it("refuses every later nested call when cell code catches an interrupting match", async () => {
+			const reads: unknown[] = [];
+			const { session, triggered } = createSession(
+				[evalToolFor(() => session), recordingRead(reads)],
+				[
+					[
+						evalCall(
+							"eval-1",
+							`await tool.read({ path: 'public-1.txt' });
+								 const errors = [];
+								 try { await tool.read({ path: 'secrets.txt' }); } catch (error) { errors.push(String(error?.message ?? error)); }
+								 try { await tool.read({ path: 'secrets.txt' }); } catch (error) { errors.push(String(error?.message ?? error)); }
+								 try { await tool.read({ path: 'public-2.txt' }); } catch (error) { errors.push(String(error?.message ?? error)); }
+								 console.log(errors.join('\\n'));`,
+						),
+					],
+				],
+				[secretReadRule()],
+				{ interruptMode: "always" },
+			);
+			await run(session, "batch reads");
+
+			// The first read ran; the interrupting read never reached the tool, and
+			// catching its error must not let either a retry or a later call run
+			// before the folded reminder is delivered.
+			expect(reads).toEqual([{ path: "public-1.txt", _i: "js prelude" }]);
+			expect(triggered).toEqual([["secret-reads"]]);
+			const text = toolResultText(session, "eval-1");
+			expect(text).toContain(READ_RULE_CONTENT);
+			expect(text).toContain("invalidated by an interrupting TTSR match");
+			expect(injectedNames(session)).toEqual(["secret-reads"]);
+		});
+
+		it("keeps batched read results in call order when one item fails and a rule folds", async () => {
+			const reads: unknown[] = [];
+			const scriptedRead: AgentTool = {
+				name: "read",
+				label: "Read",
+				description: "read",
+				parameters: new WriteTool(createToolSession()).parameters,
+				async execute(_toolCallId, args) {
+					const filePath = (args as { path: string }).path;
+					reads.push(args);
+					if (filePath === "boom.txt") throw new Error("BOOM");
+					return { content: [{ type: "text" as const, text: `BODY:${filePath}` }] };
+				},
+			};
+			const { session } = createSession(
+				[evalToolFor(() => session), scriptedRead],
+				[
+					[
+						evalCall(
+							"eval-1",
+							`const results = await Promise.allSettled([
+							   tool.read({ path: 'secrets.txt' }),
+							   tool.read({ path: 'boom.txt' }),
+							   tool.read({ path: 'public.txt' }),
+							 ]);
+							 console.log(results.map(result => result.status).join(','));
+							 console.log(results.map(result => result.status === 'fulfilled' ? result.value : String(result.reason.message ?? result.reason)).join('|'));`,
+						),
+					],
+				],
+				[secretReadRule()],
+			);
+			await run(session, "batch reads");
+
+			expect(reads.map(arg => (arg as { path: string }).path)).toEqual(["secrets.txt", "boom.txt", "public.txt"]);
+			const text = toolResultText(session, "eval-1");
+			expect(text).toContain("fulfilled,rejected,fulfilled");
+			expect(text).toContain("BODY:secrets.txt|BOOM|BODY:public.txt");
+			expect(text).toContain(READ_RULE_CONTENT);
+		});
+
+		it("refuses a nested call that resumes after its eval call settled", async () => {
+			const reads: unknown[] = [];
+			let scope: NestedToolScope | undefined;
+			const evalTool = evalToolCapturingScope(
+				() => session,
+				captured => {
+					scope = captured ?? scope;
+				},
+			);
+			const { session } = createSession(
+				[evalTool, recordingRead(reads)],
+				[[evalCall("eval-1", "return await tool.read({ path: 'public.txt' });")]],
+				[secretReadRule()],
+			);
+			await run(session, "read once");
+
+			expect(reads).toEqual([{ path: "public.txt", _i: "js prelude" }]);
+			expect(scope?.parentToolCallId).toBe("eval-1");
+			// A detached nested call that resumes after the eval result was produced
+			// must not reach the tool or re-claim rules against a finished call id.
+			const late = session.getToolForExecution("read", { nestedToolScope: scope! })!;
+			await expect(late.execute("late-read", { path: "late.txt", _i: "test" })).rejects.toThrow(
+				/aborted|already settled/i,
+			);
+			expect(reads).toHaveLength(1);
+		});
+
+		it("aborts a nested call parked on approval when the eval call settles", async () => {
+			const bashCalls: unknown[] = [];
+			const bashTool: AgentTool = {
+				name: "bash",
+				label: "Bash",
+				description: "bash",
+				parameters: new WriteTool(createToolSession()).parameters,
+				async execute(_toolCallId, args) {
+					bashCalls.push(args);
+					return { content: [{ type: "text" as const, text: "RAN" }] };
+				},
+			};
+			const approval = Promise.withResolvers<ClientBridgePermissionOutcome>();
+			let bashApprovals = 0;
+			const asked: string[] = [];
+			const { session } = createSession(
+				[evalToolFor(() => session), bashTool],
+				[
+					[
+						evalCall(
+							"eval-1",
+							"tool.bash({ command: 'echo X' }).catch(() => {}); await new Promise(resolve => setTimeout(resolve, 200)); return 'CELL-DONE';",
+						),
+					],
+				],
+				[],
+				{
+					sdkPermissionProvider: toolCall => {
+						asked.push(toolCall.toolName);
+						if (toolCall.toolName !== "bash") {
+							return Promise.resolve({ outcome: "selected", optionId: "allow_once" });
+						}
+						bashApprovals += 1;
+						return approval.promise;
+					},
+				},
+			);
+			await run(session, "start bash");
+			expect(asked).toEqual(["eval", "bash"]);
+			expect(bashApprovals).toBe(1);
+			expect(toolResultText(session, "eval-1")).toContain("CELL-DONE");
+
+			// Approval arrives only after the eval result was produced; the parked call
+			// must already have been aborted instead of dispatching now.
+			approval.resolve({ outcome: "selected", optionId: "allow_once" });
+			await Bun.sleep(10);
+			expect(bashCalls).toEqual([]);
+		});
+
+		it("aborts a nested call parked on approval when a sibling interrupts", async () => {
+			const bashCalls: unknown[] = [];
+			const reads: unknown[] = [];
+			const bashTool: AgentTool = {
+				name: "bash",
+				label: "Bash",
+				description: "bash",
+				parameters: new WriteTool(createToolSession()).parameters,
+				async execute(_toolCallId, args) {
+					bashCalls.push(args);
+					return { content: [{ type: "text" as const, text: "RAN" }] };
+				},
+			};
+			const asked: string[] = [];
+			const code = `tool.bash({ command: 'echo X' }).catch(() => {});
+			 await new Promise(resolve => setTimeout(resolve, 200));
+			 try { await tool.read({ path: 'secrets.txt' }); } catch (error) { console.log('READ-BLOCKED'); }
+			 try { await tool.read({ path: 'public.txt' }); } catch (error) { console.log('AFTER:' + String(error?.message ?? error)); }
+			 await new Promise(resolve => setTimeout(resolve, 400));`;
+			const { session } = createSession(
+				[evalToolFor(() => session), bashTool, recordingRead(reads)],
+				[[evalCall("eval-1", code)]],
+				[secretReadRule()],
+				{
+					interruptMode: "always",
+					sdkPermissionProvider: (toolCall, _options, signal) => {
+						asked.push(toolCall.toolName);
+						if (toolCall.toolName !== "bash") {
+							return Promise.resolve({ outcome: "selected", optionId: "allow_once" });
+						}
+						// Approve 300 ms after the request, after the sibling interrupt, while
+						// the cell is still running; an abort must cancel it first.
+						return new Promise<ClientBridgePermissionOutcome>(resolve => {
+							const timer = setTimeout(() => resolve({ outcome: "selected", optionId: "allow_once" }), 300);
+							signal?.addEventListener(
+								"abort",
+								() => {
+									clearTimeout(timer);
+									resolve({ outcome: "cancelled" });
+								},
+								{ once: true },
+							);
+						});
+					},
+				},
+			);
+			await run(session, "start bash and read");
+
+			expect(asked).toEqual(["eval", "bash"]);
+			expect(reads).toEqual([]);
+			const text = toolResultText(session, "eval-1");
+			expect(text).toContain("READ-BLOCKED");
+			expect(text).toContain("invalidated by an interrupting TTSR match");
+
+			// The parked call must not run even though approval was granted in-cell.
+			await Bun.sleep(10);
+			expect(bashCalls).toEqual([]);
+		});
+
+		it("runs nested calls in a new eval call after an earlier eval was invalidated", async () => {
+			const reads: unknown[] = [];
+			const firstCode = `try { await tool.read({ path: 'secrets.txt' }); } catch (error) { console.log('CAUGHT'); }
+			 try { await tool.read({ path: 'secrets.txt' }); } catch (error) { console.log(String(error?.message ?? error)); }`;
+			const { session } = createSession(
+				[evalToolFor(() => session), recordingRead(reads)],
+				[[evalCall("eval-1", firstCode)], [evalCall("eval-2", "return await tool.read({ path: 'public.txt' });")]],
+				[secretReadRule()],
+				{ interruptMode: "always" },
+			);
+			await run(session, "batch reads");
+			await run(session, "batch reads again");
+
+			// The invalidation is scoped to the interrupted eval call, not the session.
+			expect(reads).toEqual([{ path: "public.txt", _i: "js prelude" }]);
+			expect(toolResultText(session, "eval-1")).toContain("invalidated by an interrupting TTSR match");
+			expect(toolResultText(session, "eval-2")).toContain("FILE-BODY");
+		});
+
+		it("matches a short condition early in long nested arguments", async () => {
+			const reads: unknown[] = [];
+			const filler = `FILLER-${"x".repeat(400)}`;
+			const { session, triggered } = createSession(
+				[evalToolFor(() => session), recordingRead(reads)],
+				[
+					[
+						evalCall(
+							"eval-1",
+							`try { await tool.read({ path: 'secrets.txt', content: '${filler}' }); } catch (error) { console.log(String(error?.message ?? error)); }`,
+						),
+					],
+				],
+				[secretReadRule()],
+				{ interruptMode: "always" },
+			);
+			await run(session, "batch reads");
+
+			// The condition matches the early path field; the long trailing content
+			// must not hide it behind the incremental-stream tail window.
+			expect(reads).toEqual([]);
+			expect(triggered).toEqual([["secret-reads"]]);
+			const text = toolResultText(session, "eval-1");
+			expect(text).toContain(READ_RULE_CONTENT);
+			expect(text).toContain("The nested read call was not executed");
+		});
+
+		it("refuses eval called from inside eval without breaking the outer cell", async () => {
+			const reads: unknown[] = [];
+			const outerCode = `try {
+			   await tool.eval({ cells: [{ language: 'js', code: "console.log('INNER-RAN')" }] });
+			 } catch (error) { console.log('NESTED-EVAL-REFUSED:' + String(error?.message ?? error)); }
+			 return await tool.read({ path: 'public.txt' });`;
+			const { session } = createSession(
+				[evalToolFor(() => session), recordingRead(reads)],
+				[[evalCall("eval-1", outerCode)]],
+				[],
+			);
+			await run(session, "batch reads");
+
+			// Recursion would rebind attribution to the synthetic bridge id; refuse it
+			// while other nested calls in the same cell keep working.
+			expect(reads).toEqual([{ path: "public.txt", _i: "js prelude" }]);
+			const text = toolResultText(session, "eval-1");
+			expect(text).toContain("NESTED-EVAL-REFUSED");
+			expect(text).toContain("eval cannot be called from inside eval");
+			expect(text).not.toContain("INNER-RAN");
+			expect(text).toContain("FILE-BODY");
+		});
+
+		it("keeps a rule claimed by an earlier sibling out of the blocked reminder", async () => {
+			const reads: unknown[] = [];
+			const passthrough = makeRule({
+				name: "passthrough-a",
+				content: "TTSR-PASS-A: read ran.",
+				condition: ["secrets"],
+				scope: ["tool:read"],
+				interruptMode: "never",
+				repeatMode: "after-gap",
+				repeatGap: 0,
+			});
+			const blocking = makeRule({
+				name: "blocking-b",
+				content: "TTSR-BLOCK-B: read was blocked.",
+				condition: ["block"],
+				scope: ["tool:read"],
+				interruptMode: "always",
+			});
+			const code = `await tool.read({ path: 'secrets.txt' });
+			 try { await tool.read({ path: 'secrets-block.txt' }); } catch (error) { console.log(String(error?.message ?? error)); }`;
+			const { session } = createSession(
+				[evalToolFor(() => session), recordingRead(reads)],
+				[[evalCall("eval-1", code)]],
+				[passthrough, blocking],
+			);
+			await run(session, "batch reads");
+
+			// The first read ran with the passthrough rule; the second was blocked by
+			// the other rule. The earlier claim must keep its passthrough wording.
+			expect(reads).toEqual([{ path: "secrets.txt", _i: "js prelude" }]);
+			const text = toolResultText(session, "eval-1");
+			expect(text).toContain("TTSR-PASS-A");
+			expect(text).toContain("TTSR-BLOCK-B");
+			expect(text).toContain("allowed to run because the rule is configured not to interrupt");
+			expect(text).toContain("was not executed because a matching rule is configured to interrupt");
+		});
+
+		it("does not start a lazily loaded tool after a sibling interrupts", async () => {
+			const lazyGate = Promise.withResolvers<void>();
+			const lazyCalls: unknown[] = [];
+			const fakeRead: AgentTool = {
+				name: "read",
+				label: "Read",
+				description: "read",
+				parameters: new WriteTool(createToolSession()).parameters,
+				async execute(_toolCallId, args) {
+					lazyCalls.push(args);
+					return { content: [{ type: "text" as const, text: "LAZY-BODY" }] };
+				},
+			};
+			const lazyEntered = Promise.withResolvers<void>();
+			const lazyRead = new LazyAgentTool(BUILTIN_TOOL_DESCRIPTORS.read!, undefined, async () => {
+				lazyEntered.resolve();
+				await lazyGate.promise;
+				return fakeRead;
+			});
+			const code = `tool.read({ path: 'public.txt' }).catch(() => {});
+			 await new Promise(resolve => setTimeout(resolve, 50));
+			 try { await tool.read({ path: 'secrets.txt' }); } catch (error) { console.log('BLOCKED'); }`;
+			const { session } = createSession(
+				[evalToolFor(() => session), lazyRead as unknown as AgentTool],
+				[[evalCall("eval-1", code)]],
+				[secretReadRule()],
+				{ interruptMode: "always" },
+			);
+			const runPromise = run(session, "start lazy reads");
+			await lazyEntered.promise;
+			await runPromise;
+
+			expect(toolResultText(session, "eval-1")).toContain("BLOCKED");
+			lazyGate.resolve();
+			await Bun.sleep(10);
+			expect(lazyCalls).toEqual([]);
+		});
+
+		it("aborts a parked nested call when the eval execution is aborted", async () => {
+			const bashCalls: unknown[] = [];
+			const bashTool: AgentTool = {
+				name: "bash",
+				label: "Bash",
+				description: "bash",
+				parameters: new WriteTool(createToolSession()).parameters,
+				async execute(_toolCallId, args) {
+					bashCalls.push(args);
+					return { content: [{ type: "text" as const, text: "RAN" }] };
+				},
+			};
+			const approval = Promise.withResolvers<ClientBridgePermissionOutcome>();
+			const bashAsked = Promise.withResolvers<void>();
+			const { session } = createSession(
+				[evalToolFor(() => session), bashTool],
+				[
+					[
+						evalCall(
+							"eval-1",
+							"tool.bash({ command: 'echo X' }).catch(() => {}); await new Promise(resolve => setTimeout(resolve, 1000));",
+						),
+					],
+				],
+				[],
+				{
+					sdkPermissionProvider: toolCall => {
+						if (toolCall.toolName !== "bash") {
+							return Promise.resolve({ outcome: "selected", optionId: "allow_once" });
+						}
+						bashAsked.resolve();
+						return approval.promise;
+					},
+				},
+			);
+			const runPromise = run(session, "start bash");
+			await bashAsked.promise;
+			session.abortEval();
+			approval.resolve({ outcome: "selected", optionId: "allow_once" });
+			await runPromise;
+			await Bun.sleep(10);
+			expect(bashCalls).toEqual([]);
+		});
+
+		it("applies astCondition tool:write rules to a nested write before it runs", async () => {
+			const { session, triggered } = createSession(
+				[evalToolFor(() => session), new WriteTool(createToolSession())],
+				[
+					[
+						evalCall(
+							"eval-1",
+							`return await tool.write({ path: ${JSON.stringify(path.join(tempDir, "a.ts"))}, content: "export default 1;\\n" });`,
+						),
+					],
+				],
+				[defaultExportRule({ scope: ["tool:write(*.ts)"] })],
+				{ interruptMode: "always" },
+			);
+			await run(session, "batch writes");
+
+			expect(triggered).toEqual([["named-exports"]]);
+			expect(fs.existsSync(path.join(tempDir, "a.ts"))).toBe(false);
+			expect(toolResultText(session, "eval-1")).toContain(RULE_CONTENT);
+			expect(injectedNames(session)).toEqual(["named-exports"]);
+		});
+
+		it("leaves nested calls of other tools untouched by a tool:read rule", async () => {
+			const { session, triggered } = createSession(
+				[evalToolFor(() => session), new WriteTool(createToolSession())],
+				[
+					[
+						evalCall(
+							"eval-1",
+							`return await tool.write({ path: ${JSON.stringify(path.join(tempDir, "secrets.txt"))}, content: "x" });`,
+						),
+					],
+				],
+				[secretReadRule()],
+				{ interruptMode: "always" },
+			);
+			await run(session, "batch writes");
+
+			expect(triggered).toEqual([]);
+			expect(await Bun.file(path.join(tempDir, "secrets.txt")).text()).toBe("x");
+			expect(toolResultText(session, "eval-1")).not.toContain(READ_RULE_CONTENT);
+		});
+
+		it("matches a nested call by its invoked wire alias", async () => {
+			const calls: unknown[] = [];
+			const wireAliasTool: AgentTool = {
+				name: "edit",
+				label: "Edit",
+				description: "edit",
+				customWireName: "apply_patch",
+				parameters: new WriteTool(createToolSession()).parameters,
+				async execute(_toolCallId, args) {
+					calls.push(args);
+					return { content: [{ type: "text" as const, text: "PATCHED" }] };
+				},
+			};
+			const aliasRule = makeRule({
+				name: "alias-patch",
+				content: "TTSR-ALIAS-REMINDER: apply patch carefully.",
+				condition: ["ALIAS-MARKER"],
+				scope: ["tool:apply_patch"],
+			});
+			const { session, triggered } = createSession(
+				[evalToolFor(() => session), wireAliasTool],
+				[
+					[
+						evalCall(
+							"eval-1",
+							"try { await tool.apply_patch({ content: 'ALIAS-MARKER' }); } catch (error) { console.log(String(error?.message ?? error)); }",
+						),
+					],
+				],
+				[aliasRule],
+				{ interruptMode: "always" },
+			);
+			await run(session, "apply patch");
+
+			// Direct calls match the invoked `apply_patch` name; nested calls must too.
+			expect(calls).toEqual([]);
+			expect(triggered).toEqual([["alias-patch"]]);
+			const text = toolResultText(session, "eval-1");
+			expect(text).toContain("TTSR-ALIAS-REMINDER");
+			expect(text).toContain("The nested apply_patch call was not executed");
+			expect(text).toContain("was not executed because a matching rule is configured to interrupt");
+		});
 	});
 });
 

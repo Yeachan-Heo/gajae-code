@@ -33,11 +33,27 @@ export type {
 	TrackedSendUserMessageOptions,
 } from "../session/agent-session";
 export { getSessionMessageEntryId } from "../session/session-manager";
+// Session ownership (design §2.6, §3.3): who holds a session for writing, and the refusal enforce raises.
+export {
+	probeSessionOwners,
+	SessionHeldError,
+	type SessionOwnerBaseSurface,
+	type SessionOwnerHolder,
+	type SessionOwnerProbe,
+	type SessionOwnerSurface,
+	type SessionOwnerUnknownReason,
+} from "../session/session-ownership";
 export { ACP_BUILTIN_SLASH_COMMANDS, executeAcpBuiltinSlashCommand } from "../slash-commands/acp-builtins";
 export type { SlashCommandResult, SlashCommandRuntime } from "../slash-commands/types";
+export * from "./activity-controls";
+
+export * from "./authorization-controls";
+export { brokerSupportsOwnerSessionClose, setBrokerLaunchEnvironment } from "./broker/ensure";
 export * as btw from "./btw";
 export * as bus from "./bus";
+export * from "./composer-observation";
 export * from "./diagnostics/observe-broker";
+export * from "./diff-observation";
 export * from "./extension-interaction";
 export * as host from "./host";
 export type {
@@ -45,6 +61,7 @@ export type {
 	ExternalPermissionRequest,
 	ExternalPermissionResponseInput,
 } from "./host/external-permissions";
+export { sdkEndpointAttachedClients } from "./host/websocket-transport";
 export * from "./image-input";
 export * from "./job-observation";
 export * as lifecycle from "./lifecycle";
@@ -59,12 +76,19 @@ export type {
 } from "./models";
 export * from "./notification-setup";
 export * from "./notification-setup-contract";
+export * from "./operator-controls";
+export * from "./preference-controls";
 export * from "./prompt-status";
+export * from "./protocol/client-control-contracts";
+export * from "./provider-setup-controls";
+
 export type { ActiveProviderConnectionKind, ActiveProviderDescriptor } from "./providers";
+export * from "./revision-controls";
 export * as router from "./router";
 export * from "./routing-settings";
 export * from "./session";
 export * from "./session-directory";
 export * from "./settings-catalog";
+export * from "./side-conversation";
 export * from "./turn-result";
 export * from "./workflow-gates";

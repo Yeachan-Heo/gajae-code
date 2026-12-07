@@ -15,6 +15,22 @@ import type {
 export const PROMPT_FAILURE_CODE_MAX = 64;
 const LOCAL_FAILURE_LOG_MAX = 16_384;
 
+/** Provider failure codes retained across deadline recovery instead of being cleared. */
+const PRESERVED_PROVIDER_FAILURE_CODES = new Set([
+	"provider_down",
+	"provider_unavailable",
+	"provider_rejected",
+	"upstream_stream_interrupted",
+	"argument_validation",
+	"execution",
+	"upstream_error",
+	"transport_reset",
+]);
+
+export function isPreservedProviderFailure(code: string | undefined): boolean {
+	return code !== undefined && (PRESERVED_PROVIDER_FAILURE_CODES.has(code) || code.startsWith("provider_http_"));
+}
+
 export const PROMPT_FAILURE_MESSAGE_SUBMISSION = "Prompt submission failed.";
 export const PROMPT_FAILURE_MESSAGE_POST_START_PROVIDER = "Provider failure after execution started.";
 export const PROMPT_FAILURE_MESSAGE_POST_START_AGENT = "Agent run failed after execution started.";
@@ -286,6 +302,10 @@ export function sanitizePromptFailure(error: unknown): { code: string; message: 
 	} catch {
 		// Untrusted error records may expose throwing accessors.
 	}
+	// A turn refused because another process holds the session (`SessionHeldError`, code
+	// `session_held`) is published as the broker's `live_session`, the code every remote client
+	// already reads for a held session, so a prompt record never carries a second spelling of it.
+	if (rawCode === "session_held") return { code: "live_session", message: "Prompt submission failed." };
 	const code = rawCode.length <= PROMPT_FAILURE_CODE_MAX && /^[A-Za-z0-9._-]+$/.test(rawCode) ? rawCode : "internal";
 	return { code, message: "Prompt submission failed." };
 }

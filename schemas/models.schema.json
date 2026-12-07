@@ -25,6 +25,10 @@
 						"type": "string",
 						"minLength": 1
 					},
+					"credential": {
+						"type": "string",
+						"const": "store"
+					},
 					"api": {
 						"type": "string",
 						"enum": [
@@ -36,10 +40,10 @@
 							"bedrock-converse-stream",
 							"google-generative-ai",
 							"google-vertex",
-							"google-gemini-cli",
 							"ollama-chat",
 							"cursor-agent",
 							"devin-acp",
+							"antigravity-acp",
 							"kiro-codewhisperer-stream"
 						]
 					},
@@ -269,6 +273,7 @@
 									"llama.cpp",
 									"lm-studio",
 									"omlx",
+									"rapid-mlx",
 									"vllm",
 									"sglang",
 									"openai-models-list",
@@ -381,10 +386,10 @@
 										"bedrock-converse-stream",
 										"google-generative-ai",
 										"google-vertex",
-										"google-gemini-cli",
 										"ollama-chat",
 										"cursor-agent",
 										"devin-acp",
+										"antigravity-acp",
 										"kiro-codewhisperer-stream"
 									]
 								},

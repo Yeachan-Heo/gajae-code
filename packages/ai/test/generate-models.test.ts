@@ -1,47 +1,17 @@
 import { describe, expect, it } from "bun:test";
-import { hookFetch } from "@gajae-code/utils";
 import {
 	applyUltrafastTierModelPolicies,
 	CODEX_GPT6_IDS,
-	fetchAntigravityModels,
 	injectAlibabaTokenPlanModels,
 	injectCodexGpt6Models,
+	injectGemini4CarbonModels,
 	injectImageGenerationModels,
 	injectMuseSparkModels,
 	restoreSeedLimits,
 } from "../scripts/generate-models";
 import modelsJson from "../src/models.json" with { type: "json" };
 import { UNK_CONTEXT_WINDOW, UNK_MAX_TOKENS } from "../src/provider-models/openai-compat";
-import { getGeminiCliUserAgent } from "../src/providers/google-gemini-headers";
 import type { Model } from "../src/types";
-
-describe("fetchAntigravityModels", () => {
-	it("forwards the stored project ID to discovery", async () => {
-		let requestBody: unknown;
-		const requestUserAgents: string[] = [];
-		using _hook = hookFetch((input, init) => {
-			if (!String(input).endsWith("/v1internal:fetchAvailableModels")) {
-				throw new Error(`Unexpected URL: ${String(input)}`);
-			}
-			requestBody = JSON.parse(String(init?.body ?? "{}")) as unknown;
-			const userAgent = new Headers(init?.headers).get("user-agent");
-			if (userAgent) requestUserAgents.push(userAgent);
-			return new Response(JSON.stringify({ models: { "gemini-4-argon": { displayName: "Gemini 4 Argon" } } }), {
-				status: 200,
-				headers: { "Content-Type": "application/json" },
-			});
-		});
-
-		const models = await fetchAntigravityModels({
-			accessToken: "generator-access-token",
-			projectId: "generator-project",
-		});
-
-		expect(requestBody).toEqual({ project: "generator-project" });
-		expect(requestUserAgents).toEqual([getGeminiCliUserAgent()]);
-		expect(models.map(model => model.id)).toEqual(["gemini-4-argon"]);
-	});
-});
 
 describe("injectCodexGpt6Models", () => {
 	it("resets the seed row of every injected Codex GPT-6 model", () => {
@@ -61,6 +31,29 @@ describe("injectCodexGpt6Models", () => {
 
 		expect(models).toEqual([
 			expect.objectContaining({
+				id: "gpt-6.2-astra",
+				name: "GPT-6.2 Astra",
+				api: "openai-codex-responses",
+				provider: "openai-codex",
+				reasoning: true,
+				input: ["text", "image"],
+				contextWindow: UNK_CONTEXT_WINDOW,
+				maxTokens: UNK_MAX_TOKENS,
+				preferWebsockets: true,
+				priority: 1,
+			}),
+			expect.objectContaining({
+				id: "gpt-6.2-sol",
+				name: "GPT-6.2 Sol",
+				api: "openai-codex-responses",
+				provider: "openai-codex",
+				reasoning: true,
+				input: ["text", "image"],
+				contextWindow: UNK_CONTEXT_WINDOW,
+				maxTokens: UNK_MAX_TOKENS,
+				preferWebsockets: true,
+			}),
+			expect.objectContaining({
 				id: "gpt-6-astra",
 				name: "GPT-6 Astra",
 				api: "openai-codex-responses",
@@ -70,7 +63,6 @@ describe("injectCodexGpt6Models", () => {
 				contextWindow: UNK_CONTEXT_WINDOW,
 				maxTokens: UNK_MAX_TOKENS,
 				preferWebsockets: true,
-				priority: 1,
 			}),
 			expect.objectContaining({
 				id: "gpt-6-sol",
@@ -117,6 +109,10 @@ describe("injectCodexGpt6Models", () => {
 				preferWebsockets: true,
 			}),
 		]);
+		expect(models.filter(model => model.id === "gpt-6.2-astra")).toHaveLength(1);
+		expect(models.filter(model => model.id === "gpt-6.2-sol")).toHaveLength(1);
+		expect(models.find(model => model.id === "gpt-6.2-sol")).not.toHaveProperty("priority");
+		expect(models.find(model => model.id === "gpt-6-astra")).not.toHaveProperty("priority");
 		expect(models.filter(model => model.id === "gpt-6-sol")).toHaveLength(1);
 		expect(models.find(model => model.id === "gpt-6-sol")).not.toHaveProperty("priority");
 		expect(models.filter(model => model.id === "gpt-6.1-sol")).toHaveLength(1);
@@ -169,9 +165,14 @@ describe("applyUltrafastTierModelPolicies", () => {
 			model("github-copilot", "gpt-6-astra"),
 			model("opencode-zen", "gpt-6.1-sol"),
 			model("openai-codex", "gpt-6-sol"),
+			model("openai", "gpt-6.2-astra"),
+			model("openai-codex", "gpt-6.2-sol"),
+			model("opencode-zen", "gpt-6.2-astra"),
+			model("openrouter", "openai/gpt-6.2-sol"),
 		];
 		models[2]!.compat = { ...models[2]!.compat, supportsServiceTier: true };
 		models[3]!.compat = { ...models[3]!.compat, supportsServiceTier: true };
+		models[7]!.compat = { ...models[7]!.compat, supportsServiceTier: true };
 
 		applyUltrafastTierModelPolicies(models);
 
@@ -180,6 +181,10 @@ describe("applyUltrafastTierModelPolicies", () => {
 		expect(models[2]?.compat).toEqual({ supportsReasoningEffort: true, supportsUltrafastTier: true });
 		expect(models[3]?.compat).toEqual({ supportsReasoningEffort: true, supportsUltrafastTier: true });
 		expect(models[4]?.compat).toEqual({ supportsReasoningEffort: true });
+		expect(models[5]?.compat).toEqual({ supportsReasoningEffort: true, supportsUltrafastTier: true });
+		expect(models[6]?.compat).toEqual({ supportsReasoningEffort: true, supportsUltrafastTier: true });
+		expect(models[7]?.compat).toEqual({ supportsReasoningEffort: true, supportsUltrafastTier: true });
+		expect(models[8]?.compat).toEqual({ supportsReasoningEffort: true });
 	});
 
 	it("does not infer ultrafast support for GPT-5.6 models", () => {
@@ -585,5 +590,62 @@ describe("pricing normalization", () => {
 			expect(jevRouter.cost.input).toBe(0);
 			expect(jevRouter.cost.output).toBe(0);
 		}
+	});
+});
+
+describe("injectGemini4CarbonModels", () => {
+	it("bundles Carbon models for google and google-vertex providers", () => {
+		const models: Model[] = [];
+		injectGemini4CarbonModels(models);
+
+		expect(models.length).toBe(2);
+		expect(models.map(m => m.provider)).toEqual(["google", "google-vertex"]);
+		expect(models.every(m => m.id === "gemini-4-carbon")).toBe(true);
+	});
+
+	it("commits the Gemini 4 Carbon rows with correct transport specifications", () => {
+		const injected: Model[] = [];
+		injectGemini4CarbonModels(injected);
+		const catalog = modelsJson as unknown as Record<string, Record<string, Model>>;
+
+		const specs = [
+			{ provider: "google", maxTokens: 32768, baseUrl: "https://generativelanguage.googleapis.com/v1beta" },
+			{ provider: "google-vertex", maxTokens: 65536, baseUrl: "https://{location}-aiplatform.googleapis.com" },
+		];
+
+		for (const spec of specs) {
+			const actual = catalog[spec.provider]?.["gemini-4-carbon"];
+
+			expect(actual).toBeDefined();
+			expect(actual?.maxTokens).toBe(spec.maxTokens);
+			expect(actual?.baseUrl).toBe(spec.baseUrl);
+			expect(actual?.contextWindow).toBe(1_048_576);
+			expect(actual?.cost.input).toBe(2);
+			expect(actual?.cost.output).toBe(10);
+			expect(actual?.cost.cacheRead).toBe(0.1);
+			expect(actual?.reasoning).toBe(true);
+			expect(actual?.thinking).toMatchObject({ mode: "google-level", minLevel: "low", maxLevel: "high" });
+			expect(actual?.input).toEqual(["text", "image"]);
+			expect(actual?.output).toEqual(["text"]);
+		}
+	});
+
+	it("is idempotent and preserves discovered cost on re-injection", () => {
+		const models: Model[] = [];
+		injectGemini4CarbonModels(models);
+
+		// Simulate discovery updating the cost
+		const googleCarbon = models.find(m => m.provider === "google");
+		if (googleCarbon) {
+			googleCarbon.cost = { input: 4, output: 20, cacheRead: 0.2, cacheWrite: 0 };
+		}
+
+		// Re-inject should preserve the discovered cost
+		injectGemini4CarbonModels(models);
+
+		expect(googleCarbon?.cost.input).toBe(4);
+		expect(googleCarbon?.cost.output).toBe(20);
+		expect(googleCarbon?.cost.cacheRead).toBe(0.2);
+		expect(models.length).toBe(2); // No duplicates
 	});
 });

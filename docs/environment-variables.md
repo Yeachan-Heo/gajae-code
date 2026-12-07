@@ -72,6 +72,7 @@ These are consumed via `getEnvApiKey()` (`packages/ai/src/stream.ts`) unless not
 | `LITELLM_API_KEY`               | LiteLLM auth                                     | Using `litellm` provider                                       | OpenAI-compatible LiteLLM proxy key                                                                 |
 | `LM_STUDIO_API_KEY`             | LM Studio auth (optional)                        | Using `lm-studio` provider with authenticated hosts            | Local LM Studio usually runs without auth; any non-empty token works when a key is required         |
 | `OMLX_API_KEY`                  | oMLX auth (optional)                             | Using `omlx` provider with authenticated hosts                 | Local oMLX usually runs without auth; any non-empty token works when a key is required              |
+| `RAPID_MLX_API_KEY`             | Rapid-MLX auth (optional)                        | Using `rapid-mlx` provider with authentication enabled        | Not required by default; use the server API key when configured                                  |
 | `OLLAMA_API_KEY`                | Ollama auth (optional)                           | Using `ollama` provider with authenticated hosts               | Local Ollama usually runs without auth; any non-empty token works when a key is required            |
 | `LLAMA_CPP_API_KEY`             | llama.cpp auth (optional)                        | Using `llama.cpp` provider with authenticated hosts            | Local llama.cpp usually runs without auth; any non-empty token works when a key is configured       |
 | `XIAOMI_API_KEY`                | Xiaomi MiMo auth                                 | Using `xiaomi` provider                                        |                                                                                                     |
@@ -109,6 +110,11 @@ These are consumed via `getEnvApiKey()` (`packages/ai/src/stream.ts`) unless not
 | `CLOUDGPU_API_KEY`              | CloudGPU auth                                    | Using the `cloudgpu` provider preset                           | Create at https://cloudgpu.app/api/console                                                          |
 | `CHEAPER_INFERENCE_API_KEY`     | Cheaper Inference auth                           | Using the `cheaper-inference` provider preset                  | Create at https://cheaperinference.com                                                              |
 | `STANDARDCOMPUTE_API_KEY`       | Standard Compute auth                            | Using the `standardcompute` provider preset                    | Create at https://standardcompute.com/dashboard                                                     |
+| `UBERLLM_API_KEY`               | UberLLM auth                                     | Using the `uberllm` provider preset                            | Create at https://uberllm.dev/signup                                                                |
+| `REQUESTY_API_KEY`              | Requesty auth                                    | Using the `requesty` provider preset                           | Create at https://app.requesty.ai/api-keys                                                          |
+| `WORLDROUTER_API_KEY` | WorldRouter auth | Using the `worldrouter` provider preset | Create at the [WorldRouter dashboard](https://www.worldrouter.ai/dashboard/api-keys) |
+| `LLMTR_API_KEY`                 | LLMTR auth                                       | Using the `llmtr` provider preset                              | Create at https://llmtr.com/dashboard/keys                                                          |
+| `TEAMOROUTER_API_KEY`           | TeamoRouter auth                                 | Using the `teamorouter` provider preset                        | Create at https://teamorouter.com/dashboard?tab=api-keys                                            |
 | `KILO_API_KEY`                  | Kilo auth                                        | Using Kilo models                                              |                                                                                                     |
 | `OLLAMA_CLOUD_API_KEY`          | Ollama Cloud auth                                | Using `ollama-cloud` provider                                  |                                                                                                     |
 | `GITLAB_TOKEN`                  | GitLab Duo auth                                  | Using `gitlab-duo` provider                                    |                                                                                                     |
@@ -234,7 +240,6 @@ Supported aliases:
 | OpenAI | `OPENAI_BASE_URL` |
 | Anthropic | `ANTHROPIC_BASE_URL` |
 | Google Gemini | `GOOGLE_BASE_URL`, `GEMINI_BASE_URL` |
-| Google Antigravity | `GOOGLE_ANTIGRAVITY_BASE_URL`, then `GOOGLE_BASE_URL`, then `GEMINI_BASE_URL` |
 | Google Gemini CLI | `GOOGLE_GEMINI_CLI_BASE_URL`, then `GOOGLE_BASE_URL`, then `GEMINI_BASE_URL` |
 | Google Vertex | `GOOGLE_VERTEX_BASE_URL`, then `GOOGLE_BASE_URL`, then `GEMINI_BASE_URL` |
 | Any provider id | derived `<PROVIDER_ID>_BASE_URL`, uppercased with non-alphanumerics converted to `_` (for example `my-proxy` → `MY_PROXY_BASE_URL`) |
@@ -397,6 +402,7 @@ OAuth host chain: `KIMI_CODE_OAUTH_HOST` → `KIMI_OAUTH_HOST` → `https://auth
 | Variable                   | Default / behavior                                              |
 | -------------------------- | --------------------------------------------------------------- |
 | `GJC_AI_GEMINI_CLI_VERSION` | Overrides Gemini CLI user-agent version tag (`0.49.0` if unset). `PI_AI_GEMINI_CLI_VERSION` remains supported as a legacy fallback. |
+| `GJC_DEBUG_ANTIGRAVITY_DISCOVERY` | If `1`, Antigravity model discovery prints a diagnostic dump to stderr: HTTP status, User-Agent, the endpoint origin (credentials, path and query are dropped), and which models were kept or filtered (denylist, retirement, internal, disabled) with their entitlement/quota attributes. |
 
 ### OpenAI code provider responses (feature/debug controls)
 
@@ -444,12 +450,13 @@ OAuth host chain: `KIMI_CODE_OAUTH_HOST` → `KIMI_OAUTH_HOST` → `https://auth
 | `KAGI_API_KEY`                                      | Kagi search provider                                          |
 | `JINA_API_KEY`                                      | Jina search provider                                          |
 | `PARALLEL_API_KEY`                                  | Parallel search provider                                      |
+| `KEENABLE_API_KEY`                                  | Keenable search provider (optional; keyless without it)       |
 | `SEARXNG_ENDPOINT`, `SEARXNG_TOKEN`                 | SearXNG endpoint and optional bearer token                    |
 | `SEARXNG_BASIC_USERNAME`, `SEARXNG_BASIC_PASSWORD`  | SearXNG HTTP Basic Auth credentials                           |
 
-Codex web search prefers `gpt-6.1-sol`, then `gpt-6-luna`, intersected with the current account's subscription model discovery using the existing `fetchCodexModels` helper (`GET /codex/models`, with its supported `/models` alternative). It does not use bundled model presence or a merged discovery cache as evidence of account availability. Legacy GPT-5 defaults are removed. Unavailable discovery or no advertised preferred candidate produces a provider error before search; there is no unadvertised or arbitrary model fallback. Known unsupported-model HTTP 400 errors advance only to the next advertised preferred candidate.
+Codex web search prefers `gpt-6.2-sol`, then `gpt-6.1-sol`, then `gpt-6-luna`, intersected with the current account's subscription model discovery using the existing `fetchCodexModels` helper (`GET /codex/models`, with its supported `/models` alternative). It does not use bundled model presence or a merged discovery cache as evidence of account availability. Legacy GPT-5 defaults are removed. Unavailable discovery or no advertised preferred candidate produces a provider error before search; there is no unadvertised or arbitrary model fallback. Known unsupported-model HTTP 400 errors advance only to the next advertised preferred candidate.
 
-Both preferred models have hosted web-search metadata in the [upstream Codex catalog](https://github.com/openai/codex/blob/091008729d5572712ac08964a9602eb71cf31428/codex-rs/models-manager/models.json). Subscription discovery establishes current model advertisement, not acceptance of GJC's exact `/codex/responses` search payload; account and workspace restrictions still apply. `GJC_OPENAI_CODE_WEB_SEARCH_MODEL` (ahead of legacy `PI_CODEX_WEB_SEARCH_MODEL`) is an explicit override: it bypasses discovery and is sent once without model fallback.
+All preferred models have hosted web-search metadata in the [upstream Codex catalog](https://github.com/openai/codex/blob/6c0cee502d215e5df2dd9a303cf2e252229c9e12/codex-rs/models-manager/models.json). Subscription discovery establishes current model advertisement, not acceptance of GJC's exact `/codex/responses` search payload; account and workspace restrictions still apply. `GJC_OPENAI_CODE_WEB_SEARCH_MODEL` (ahead of legacy `PI_CODEX_WEB_SEARCH_MODEL`) is an explicit override: it bypasses discovery and is sent once without model fallback.
 
 SearXNG also reads the equivalent `searxng.endpoint`, `searxng.token`, `searxng.basicUsername`, and `searxng.basicPassword` settings from `~/.gjc/agent/config.yml`; environment variables are fallbacks.
 
@@ -511,9 +518,9 @@ Extra conditional behavior:
 | `GJC_BLOCKED_AGENT`           | Blocks a specific subagent type in task tool                                                       |
 | `GJC_SUBPROCESS_CMD`          | Overrides subagent spawn command (`gjc` / `gjc.cmd` resolution bypass)                             |
 | `GJC_SDK_BROKER_AUTOSTART` | `0` puts SDK clients in attach-only mode: `gjc sdk session`, `gjc sdk search`, `gjc sdk spawn` and `gjc mcp-serve` attach to a live broker for the agent directory and never start, retire or restart one; with no live broker they fail with `broker_unavailable`. Any other value, or unset, keeps autostart. `--attach-only` is the per-invocation flag form. Set it for every client when a host supervises its own broker (for example a system service); the broker entrypoints ignore it. |
+| `GJC_BROKER_LIVENESS_HARD_EXIT` | Read by the SDK broker process, which inherits the starting client's environment. It controls the off-thread publication liveness watchdog. When armed, a worker thread sends the broker `SIGKILL` once the broker's last discovery publication is older than its liveness grace and its event loop has also stopped ticking, which is the case of a discovery fsync or rename that never returns. Exactly `0` disables the watchdog, so no worker starts and only the in-process publication timer remains; that timer cannot run while the thread is blocked. Exactly `1` arms it even under `BUN_ENV=test` or `NODE_ENV=test`. Any other value, or unset, arms it unless `BUN_ENV` or `NODE_ENV` is `test`. While armed, a watchdog worker that fails to start or a full watchdog slot table fails broker startup instead of running unprotected. |
 | `GJC_SDK_SERVE_PENDING_CEILING_BYTES` | Queued relay bytes per direction for `gjc sdk serve` (default `8388608` = 8 MiB, minimum `262144`). The `--pending-ceiling` flag wins over it. The value must be plain decimal digits; anything else, or a value below the minimum, is a usage error (`usage_invalid_option_value`) rather than a silent fallback. |
 | `GJC_AUTOMATION` | `1`, `true`, `yes`, or `on` (case-insensitive) marks an interactive start as automated, like `CI`: the automatic first-run onboarding selector is not offered, so a scripted launch never stops waiting for a choice. |
-| `GJC_NONINTERACTIVE` | macOS only. Any value other than empty, `0`, `false`, `no`, or `off` skips the community-app offer as an automation environment, like `CI`, `GITHUB_ACTIONS`, and `NONINTERACTIVE`. To suppress the offer on an interactive machine, use `GJC_NO_COMMUNITY_APP` (see [install.md](install.md)). |
 | `GJC_TASK_MAX_OUTPUT_BYTES`   | Max captured output bytes per subagent (default `500000`)                                          |
 | `GJC_TASK_MAX_OUTPUT_LINES`   | Max captured output lines per subagent (default `5000`)                                            |
 | `GJC_FALLBACK_MAX_STAGED_EVENTS` | Positive-integer cap on events staged by the provisional staging transaction before it is rejected as a local overflow (default `10000`, hard ceiling `2000000`). Surrounding whitespace is ignored by the trusted environment resolver. Applies to both managed fallback and ordinary (non-managed lossless) sessions; in non-managed sessions the cap only decides how much reasoning buffers before the batch flushes and streams through. Invalid or non-positive values fall back to the default; values above the ceiling clamp to it with a warning — the staging guard stays bounded. Resolved from trusted environment sources only (process/agent/user config); a project `.env` cannot change these guardrails. |
@@ -528,16 +535,18 @@ Extra conditional behavior:
 | `PUPPETEER_EXECUTABLE_PATH`  | Browser tool Chromium executable override                                                          |
 | `LM_STUDIO_BASE_URL`         | Default implicit LM Studio discovery base URL override (`http://127.0.0.1:1234/v1` if unset)       |
 | `OMLX_BASE_URL`              | Default implicit oMLX discovery base URL override (`http://127.0.0.1:8080/v1` if unset); only HTTP(S) loopback URLs are accepted to prevent credential forwarding to remote hosts |
+| `RAPID_MLX_BASE_URL`         | Default implicit Rapid-MLX discovery base URL override (`http://localhost:8000/v1` if unset); only HTTP(S) loopback URLs are accepted; read from the launching shell or trusted user configuration, never project `.env` |
 | `VLLM_BASE_URL`              | Trusted vLLM discovery base URL override (`http://127.0.0.1:8000/v1` if unset); project `.env` values are ignored, and credentialless remote discovery is rejected |
 | `SGLANG_BASE_URL`            | Trusted SGLang discovery base URL override (`http://127.0.0.1:30000/v1` if unset); project `.env` values are ignored, and credentialless remote discovery is rejected |
 | `OLLAMA_BASE_URL`            | Default implicit Ollama discovery base URL override (`http://127.0.0.1:11434` if unset)            |
 | `LLAMA_CPP_BASE_URL`         | Default implicit Llama.cpp discovery base URL override (`http://127.0.0.1:8080` if unset)          |
-| `GJC_EDIT_VARIANT`            | Forces edit tool variant (`patch`, `replace`, `hashline`, `vim`, `apply_patch`). The force beats `edit.modelVariants`, `edit.mode`, and automatic model-family routing; invalid values fail fast at startup. `PI_EDIT_VARIANT` is the legacy alias. |
+| `GJC_EDIT_VARIANT`            | Forces edit tool variant (`patch`, `replace`, `vim`, `apply_patch`). The force beats `edit.modelVariants`, `edit.mode`, and automatic model-family routing; invalid values fail fast at startup. `PI_EDIT_VARIANT` is the legacy alias. |
 | `GJC_FORCE_IMAGE_PROTOCOL`    | Forces supported image protocol (`kitty`, `iterm2`/`iterm`, `sixel`, `none`) where used            |
 | `GJC_ALLOW_SIXEL_PASSTHROUGH` | Allows SIXEL passthrough when `GJC_FORCE_IMAGE_PROTOCOL=sixel`                                      |
 | `GJC_NO_PTY`                  | If `1`, disables interactive PTY path for bash tool                                                |
 | `GJC_SKIP_NOFILE_CHECK` | macOS only. `1` or `true` (exact spelling) skips the startup check that warns when `ulimit -n` is below `4096`. |
 | `GJC_CLEANUP_DEADLINE_MS` | How long a signal, fatal-error, broken-pipe, or `quit()` exit waits for in-flight shutdown cleanup before it exits anyway (default `5000`). Finite values `>= 0` are honored, and values above `2147483647` are lowered to it. Empty, negative, or non-numeric values fall back to the default. |
+| `GJC_SESSION_OWNERSHIP` | `off` or `observe` lowers the global `session.ownership.mode` (default `enforce`) for this process; it can never raise the mode. Ignored when it comes from a project `.env`. Broker-launched hosts take the broker's environment, not your shell's; use `config.yml` for them. See [Session ownership](session-ownership.md). |
 | `GJC_SESSION_CONTEXT_BUDGET_BYTES` | Overrides the synchronous session-context materialization budget in bytes (default `536870912` = 512 MiB, ceiling `8589934592` = 8 GiB). Only a canonical positive-integer value is honored; anything invalid (empty, non-numeric, negative, zero, overflowing a safe integer, or above the ceiling) fail-closes to the 512 MiB default with a warning. Raise it above your measured session size to suppress the `SessionContextTooLargeError` preflight, or lower it to restore the old tight bound. |
 
 LSP project configuration may control declarative matching, activation, and capabilities, but it cannot define a command, arguments, executable, client factory, initialization options, or opaque server settings. Trusted user-wide configuration outside the project—including the recommended `~/.gjc/agent/lsp.*` files and supported legacy user locations—can override LSP launches and server options; automatic discovery uses trusted external executables and rejects project-owned lexical paths as well as symlink-resolved project binaries.
@@ -683,6 +692,18 @@ Devin authentication lives entirely in the Devin CLI (`devin auth login`, or `WI
 | Variable | Values | Default | Behavior |
 | --- | --- | --- | --- |
 | `GJC_HOST_STATUS` | `terax` | unset | Opts the interactive TUI into per-turn agent status markers (`ESC ] 777 ; notify;Terax;gjc;<working\|attention\|finished> BEL`). Unset, or set to anything else, emits no bytes. `777;notify` is the rxvt notification extension: Ghostty and cmux raise a desktop notification for it, so the marker is opt-in rather than sniffed. A host opts in by exporting this from its shell integration. |
+
+---
+
+## 12c) Antigravity CLI provider (ACP)
+
+| Variable | Values | Default | Behavior |
+| --- | --- | --- | --- |
+| `GJC_AGY_CLI_PATH` | executable path | `agy` on `PATH` | Executable GJC spawns as `<path> acp`. Use it when Google Antigravity CLI (`agy`) is installed outside `PATH`. |
+| `GJC_AGY_MODE` | `bridge`, `agent` | `bridge` | Selects Inverted MCP Tool-Yield ACP Bridge (`bridge`, running GJC's own tools, permissions, system prompt, and maintenance calls) vs native Antigravity agent execution (`agent`, like `devin-acp`). |
+| `GJC_AGY_PERMISSION_MODE` | `allow`, `deny` | `allow` | How GJC answers ACP `session/request_permission` prompts (`allow` grants `allow_once`; `deny` selects `reject_once`/`reject_always`; unknown values fail closed to `deny`). |
+
+Antigravity authentication stays inside `agy` itself; GJC stores no Antigravity credential. All three variables resolve from trusted operator environment sources only (launching shell or user/agent `.env` files); repository `.env` values are intentionally ignored. See [Antigravity CLI provider (ACP)](./antigravity-acp-provider.md) for details on the bridge architecture, `/model` role bindings, and troubleshooting.
 
 ---
 

@@ -229,6 +229,7 @@ export interface PreparedModelProfileActivation {
 		sessionId: string;
 		generation: number | undefined;
 		userSelectionRevision: number | undefined;
+		thinkingRevision?: number;
 		settingsIntent: {
 			modelRoles: unknown;
 			agentOverrides: unknown;
@@ -549,6 +550,7 @@ async function commitMaterializedProfileAssignments(
 		)
 			throw new Error("The active profile does not own durable assignment materialization");
 	}
+	const writesChain = !preserveStartupOverrideChain || previousChain?.origin !== "startup-override";
 	const assertCurrent = () => {
 		options.validateCurrent?.();
 		if (
@@ -568,6 +570,7 @@ async function commitMaterializedProfileAssignments(
 	let committed: DurableModelProfileOwnership | undefined;
 	try {
 		if (!options.session.dispose) throw new Error("Session cannot fail closed after profile materialization");
+		assertCurrent();
 		const nextModelRoles = concretizeMaterializedAssignmentValues(options, modelRoles);
 		const nextAgentModelOverrides = concretizeMaterializedAssignmentValues(options, agentModelOverrides);
 		committed = (
@@ -583,12 +586,13 @@ async function commitMaterializedProfileAssignments(
 			)
 		).ownership;
 		assertCurrent();
-		if (!util.isDeepStrictEqual(readDurableModelProfileOwnership(options.settings), committed))
+		const committedOwnership = committed;
+		if (!util.isDeepStrictEqual(readDurableModelProfileOwnership(options.settings), committedOwnership))
 			throw new Error("Profile materialization was superseded before publication");
 		options.settings.clearOverride("modelProfile.default");
 		options.settings.override("modelRoles", nextModelRoles);
 		options.settings.override("task.agentModelOverrides", nextAgentModelOverrides);
-		if (!preserveStartupOverrideChain || previousChain?.origin !== "startup-override") {
+		if (writesChain) {
 			options.session.setConfiguredModelChain(
 				"default",
 				normalizeModelSelectorValue(nextModelRoles.default),
@@ -1548,7 +1552,7 @@ async function resolveAndClampSelectorValue(
 }
 
 /** Resolve every non-default binding under the profile activation contract without installing it. */
-async function preflightModelProfileRoleBindings(options: {
+export async function preflightModelProfileRoleBindings(options: {
 	profile: ModelProfileDefinition;
 	bindings: ResolvedProfileBinding;
 	roleCatalogModels: Model<Api>[];
@@ -1686,6 +1690,7 @@ export async function prepareModelProfileActivation(
 		sessionId: options.session.sessionId,
 		generation: options.session.sessionLifecycle?.generation,
 		userSelectionRevision: options.session.getUserModelSelectionRevision?.(),
+		thinkingRevision: options.session.getThinkingLevelMutationRevision?.(),
 		settingsIntent: {
 			modelRoles: structuredClone(applySettings.getOverride("modelRoles")),
 			agentOverrides: structuredClone(applySettings.getOverride("task.agentModelOverrides")),
@@ -2400,19 +2405,21 @@ async function persistPreparedModelProfileActivation(
 			options.observedOwnership ?? prepared.observedOwnership,
 		);
 		prepared.committedOwnership = commit.ownership;
-		// No await between the bound check and runtime publication. A durable winner
-		// is never compensated, including an identical, already-committed retry.
-		assertPreparedCurrent();
-		if (
-			!util.isDeepStrictEqual(readDurableModelProfileOwnership(settings), commit.ownership) ||
-			!util.isDeepStrictEqual(settings.getGlobal("modelRoles"), {}) ||
-			!util.isDeepStrictEqual(settings.getGlobal("task.agentModelOverrides"), {}) ||
-			(extraPatches.some(patch => patch.path === "defaultThinkingLevel") &&
-				settings.getGlobal("defaultThinkingLevel") !== effectiveThinking)
-		) {
-			throw new Error("Durable profile application was superseded before runtime publication");
-		}
-		options.validateCurrent?.(true);
+		// Settings win first; the transcript is a separate commit, never a global transaction.
+		// Neither a failed batch nor a superseding request compensates this durable winner.
+		const assertCommittedCurrent = () => {
+			assertPreparedCurrent();
+			if (
+				!util.isDeepStrictEqual(readDurableModelProfileOwnership(settings), commit.ownership) ||
+				!util.isDeepStrictEqual(settings.getGlobal("modelRoles"), {}) ||
+				!util.isDeepStrictEqual(settings.getGlobal("task.agentModelOverrides"), {}) ||
+				(extraPatches.some(patch => patch.path === "defaultThinkingLevel") &&
+					settings.getGlobal("defaultThinkingLevel") !== effectiveThinking)
+			)
+				throw new Error("Durable profile application was superseded before runtime publication");
+			options.validateCurrent?.(true);
+		};
+		assertCommittedCurrent();
 		publishPreparedModelProfileActivation(prepared, options);
 		assertCurrent();
 		recordPublishedModelProfileActivationUsage(prepared);

@@ -11,6 +11,57 @@ The SDK exposes a generic action/reply protocol without requiring integrations t
 
 > Status: the Rust core (`crates/gjc-sdk`) provides the session-local wire protocol and endpoint record. TypeScript SDK core provides Broker lifecycle authority and `SessionRouter` attachment authority. Endpoint records and tokens are internal implementation details, not an external attachment surface.
 
+## Secure-local provider authorization
+
+Trusted local Router attachments use `auth.providers.status`, `auth.status`, `auth.start/read/answer/cancel`, `auth.apiKey.store`, `auth.accounts.list/remove` and `auth.import.discover/apply`, and the provider setup operations `provider.presets.list`, `provider.preset.add`, `provider.custom.add` and `provider.endpoint.get/set` (see [SDK embedding](./sdk-embedding.md#provider-setup-controls)). SDK-owned provider flows retain their slot through actual settlement; cancellation is not credential rollback. Saved credentials and catalog refresh are reported separately. Sensitive replies never enter generic observers or replay retention. An independent user-owned authority signs exact frames for the actual receiving connection with bounded expiry and single-use replay checks; an endpoint token is not an authority grant. Sensitive advertisement requires `secureLocalAuthorityAvailable: true`; omitted or false authority evidence excludes these operations, while ordinary hosting remains available. Invalid and replayed grants remain prohibited; a valid grant refused because the bounded replay fence is full returns `unavailable` and can be retried after live proofs expire. Ordinary native command-result notifications remain observable, but SDK replies, including wrapped and late duplicates, remain private. Managed adapters remain prohibited from these operations.
+
+Authority storage retains POSIX mode/UID checks on POSIX systems. On Windows, identity-fenced native ACL checks require a protected current-process-SID-only DACL with the native trusted-owner policy (current SID or BUILTIN Administrators). A trusted shared SDK directory and each new empty temporary key are secured before secret bytes are written; an existing authority key is verified, never repaired or replaced. Missing ACL or descriptor-identity evidence fails closed without a mode-bit fallback. These local storage guarantees do not authenticate remote adapters or make same-user/privileged filesystem races safe.
+
+After a lost `auth.start` reply, an application granted `auth.status` can recover the requested provider's retained session flow through `flow: {flowId,status,providerSettled}`. This is session-wide operator metadata, not an initiating-client receipt, an ownership token, or a promise that retrying `auth.start` is idempotent. It never includes URLs, challenges, prompts, answers or credentials; `auth.providers.status` remains inventory-only. Reading presentation, answering and cancelling still require their own separately granted operations. `providerSettled:false` can accompany a cancelled or timed-out flow: no new enrollment may take its slot until the actual provider task settles. Superseding the retained flow or retiring its exact-session service invalidates the old recovery selector.
+
+Provider status includes the provider auth catalog entry: `displayName`, `category`, `methods` (`signIn`, `apiKey`, `endpoint`, `external`, `keyless`) and `desktopHidden?`. Status lists every catalog provider, including local servers that are not running. `canEnroll` requires a sign-in method and `canStoreApiKey` a key method, so providers that never read a stored key (for example `openai-codex` or `amazon-bedrock`) refuse `auth.apiKey.store`; an extension that registers sign-in under a built-in key-only id keeps enrollment. A flow prompt is `{id, message, placeholder?, allowEmpty, kind, fallback?}`: `kind` is `secret`, `email`, `code`, `url` or `text` (`secret` when the provider declares none or an unknown kind), and `fallback: true` marks the optional pasted-code alternative to a browser callback still being awaited. Only `secret` and `code` answers are treated as credentials for redaction and URL checks, so an enterprise domain or email can appear in later provider URLs. Built-in providers' prompt text, `instructions` and latest `progress` pass through with every known secret and credential answer redacted, then bounded; device-code flows pass only `Enter code: <code>`. Extension providers' prompts get the fixed label "Enter the authorization answer supplied by the provider" and no progress. A failed flow reports `errorCode` (`invalid_key`, `network`, `timeout`, `provider_rejected`, `cancelled`, `unsafe_url`, `unknown`) with one fixed `error` text per code; provider exception text never crosses. A keyless local server (`methods.keyless`) completes as `stored` even when no credential was saved. `auth.apiKey.store` checks the key against the provider's models endpoint when `methods.apiKey.validates`, and fails before anything is stored with `invalid_key` (HTTP 401/403, or a key the request header cannot carry, such as one with a zero-width space or another character outside Latin-1, refused without a request), `network` (no response), `timeout`, or `provider_unavailable` (any other status, such as 429 or 5xx, or a body that is not a model list). It replaces the provider's credentials, sign-ins included. Stores and completed sign-ins refresh that provider's models `online-if-uncached`.
+
+`auth.accounts.list({provider})` (Q50) returns the provider's stored accounts as `[{id, kind: "api_key" | "oauth", label, active}]`; the label is an email, an organization or `API key …last4`, never a secret, and `active: false` marks a row taken out of use. `auth.accounts.remove({provider, accountId})` (C85) deletes that one row from the local credential store and returns `{provider, accountId, removed: true, catalogRefreshed}`. An account held by an auth broker is refused with `broker_managed` ("This account is managed by the credential broker; remove it on the broker host.") and nothing changes, pins included, as with `gjc accounts logout`. A persistent pin naming the row is cleared first: if that settings write fails the account is left intact and the request can be retried, so no pin is left pointing at a removed row. A numeric `id:` pin is cleared only when it was persisted for the active credential store; a pin bound to another store is kept. `auth.import.discover({})` (C86) is a control, not a query, because it reads other tools' credential stores (Claude Code, Codex, Kiro CLI) and on macOS may read the Claude Code keychain entry: call it only on an explicit user action. It returns `[{id, provider, origin, label, kind, expired?}]` with no credential payload; ids are valid until the next discovery. A discovered key is not offered for a provider that never reads a stored key (a Codex `OPENAI_API_KEY` under `openai-codex`). Discovery runs one at a time, is bounded (30 s by default), and runs outside the authorization slot, so a keychain dialog does not hold other operations busy. On timeout or close the discovery is aborted (the keychain `security` process is killed) and joined; a new discovery returns `busy` until the previous one has actually stopped. `auth.import.apply({ids})` (C87) imports each selected credential only where its provider has none and reports `imported`, `skipped-existing`, `invalid`, `unsupported` or `failed` per id. A provider with any stored credential row, disabled ones included, is `skipped-existing`: an import never updates or replaces an existing credential, even for the same account. The credential store checks for rows in the same transaction as the insert (on a broker, in the broker's transaction), so a row another client adds first is never overwritten. An auth broker too old to make that check reports `unsupported` instead of importing. Account removal and import apply share the authorization slot and return `busy` beside an active flow or another mutation.
+
+## Managed user Bash and Python operators
+
+`operator.execute({text})` accepts `!`/`!!` Bash or `$`/`$$` Python immediately and returns an exact execution ID. Doubled prefixes exclude output from main context. `operator.read({operationId,cursor?})` provides bounded output and streamed cursor deltas; snapshots advertise `controls.cancel` only while that exact operation still owns cancellable admission. `operator.cancel` uses an invocation-owned signal and stays nonterminal until the native executor actually settles; unrelated work is not cancelled. Admitted Python completion survives identity-preserving maintenance while successor/history fences remain intact. No permanently effectless `operator.background` operation is installed. The existing real `bash.background` still folds the current managed foreground tool; direct user operators do not claim that capability.
+
+## Owner-scoped activity and MCP resources
+
+Trusted factory bindings install activity and MCP operations independently only when the corresponding resource exists. `activity.snapshot/detail` return opaque exact-generation targets and supported per-row capabilities for owned jobs, tasks and cron schedules. `activity.cancel/pause/resume/delete` invoke existing resource control paths. `activity.acknowledge` requires a single-use snapshot reference and its captured failure revision; changed or unseen failures cannot be cleared. `mcp.snapshot/suspend/resume/reconnect` use the session's exact manager/configuration generation and existing native admission/cleanup. No raw manager handle or remote configuration is accepted. `cleanup:not_certified` never certifies remote-process cleanup or publication settlement.
+
+## Frozen-context side conversations
+
+`btw.open`, `btw.submit`, `btw.read`, `btw.cancel` and `btw.close` own a frozen native model/context scope and completed private conversation history without adding turns to the main transcript. Public questions, history, final replies and streamed deltas are credential/path-redacted before retention; safe deltas may buffer unfinished sensitive tokens instead of preserving provider chunk boundaries. Before each question admission, a fresh storage-only credential snapshot augments the original and prior-turn protected values, so supported credential rotations do not expose new or previously used keys. Snapshot failure rejects admission before retaining a public question or starting provider work. Opening snapshots storage without resolving a provider key or refreshing OAuth; reads perform neither credential lookups nor provider work. After the native executor's existing key resolution (including OAuth refresh or derived/non-stored keys), a trusted in-process binding adds the exact resolved key and any canonical structured-key token before any provider stream or final text can be retained publicly. This binding is never serialized or exposed as client authority; failed or cancelled binding cannot start a provider, and actual preflight settlement remains owned by the native turn. Retention is bounded to 256 chunks / 32,768 UTF-16 units with opaque cursor recovery. Exact cancellation and retirement retain admission until the actual provider iterator joins. Turns report `cleanup:"pending"|"settled"|"unknown_effect"`; uncertified cleanup reports `status:"unknown_effect"` and poisons same-identity retries across controller recreation. Identity-preserving compaction does not discard admitted completion or clear poison. Existing stateless `btw.ask` remains unchanged.
+
+## Bounded frozen working-tree diffs
+
+NUL-delimited status paths are validated from bounded raw bytes, including both rename endpoints. Invalid UTF-8 rows are withheld with empty bodies and never used as filesystem/Git arguments; valid replacement-character filenames and neighboring rows remain readable with independent frozen UUID refs. The exact case-insensitive `secrets.json` component is sensitive; `secrets.json.txt` is not.
+
+`diff.scopes({})` exposes only the working-tree scope; `diff.summary({scope:"working-tree"})` freezes staged, unstaged and untracked rows and returns opaque references for `diff.file({ref})`. Legacy Q06–Q08 use the same SDK-owned reader. Admission remains owned until the actual Git/read subprocess settles, including cancellation and service retirement. Limits are 100 files, 32,000 UTF-8 bytes per patch, 1 MiB response, 4 MiB command output, 16 MiB raw reads and a 10-second deadline. Stored credentials are redacted before truncation; sensitive files, escaping paths and symlink bodies are withheld, and external drivers/textconv are disabled. Generic secret detection remains best effort. No branch/range scope or submodule-content traversal is advertised; dirty-submodule-only markers may be omitted.
+## Scoped model and configuration preferences
+
+Through the session Router, `model.roles.get` observes configured/effective task roles, `model.role.set` sets or clears a session-owned role, and `model.select` / `model.profile.select` select native session or global defaults. `config.write` supports session, global and project scopes. Project writes report `applied:false, application:"next-session"`; publication is not an engine reload. Session overrides retire only while their exact ownership token remains intact, preserving newer foreign writes. An indeterminate atomic durable write reports redacted `durability:"unknown", application:"recovery-required"`, not a definite failure or successful application. Existing `model.set` and `config.patch` retain their contracts.
+## Session-local control lifetime
+
+Use fresh controls after native transition settlement; previously returned views and opaque references remain retired. SDK invalidation never vetoes native cwd moves or session-transition cleanup. Cached control views renew after context clear, authorized native cwd/transcript moves, or committed native logical-session cleanup, including cold forks. Before-move callbacks retire old views; fresh controls remain retryably unavailable until the native exclusive writer and all callbacks settle. Only actual native commit or restored-predecessor abort evidence authorizes a new relocation checkpoint, never the cwd counter alone. Observed unauthorized owner mismatch remains permanently rejected, even after restoration or later cleanup. Canonical native logical-session cleanup can establish a new binding after native settlement; generation changes alone cannot authorize identity changes. Native precommit reentry remains rejected before nested move/abort callbacks. Existing factory-resource ownership and native executor/unknown-effect cleanup admission barriers remain unchanged; view retirement and relocation grant no new capabilities.
+
+Side open/submit preserve typed native `unknown_effect` and `redaction_failed` errors and explicit safe availability failures. Arbitrary dependency messages, including known-error phrases or forged code fields, remain generic `internal` failures. Cancel/close and Q46/streaming contracts are unchanged.
+The full `diff.scopes`/`diff.summary`/`diff.file` family is prohibited through Telegram/Discord/Slack/MCP/ACP and machine-only through daemon CLI; Q47 metadata is intentionally grouped, not a claimed path leak. Native full-working-tree observations retain explicit truncation. Legacy Q06–Q08 remain generic-safe and use the same engine's tracked-unstaged selection before body reads, reject incomplete snapshots with `diff_too_large`, and contain credential-store failures behind fixed `git_failure` diagnostics.
+
+## Same-session prompt revisions and exact-entry forks
+
+`SessionLifecycleService.revise` uses actor-scoped request keys and Broker lifecycle authority, never direct endpoint control authority. An edit selects a persisted user `entryId` in the active branch and submits replacement `body` and optional validated canonical `images` through the native prompt engine; image-only edits are supported. Sibling history and session identity remain intact. `action:"select"` accepts only `sessionId` and an answered user `entryId`, navigating to that retained revision's remembered continuation without provider work. Selection returns `selected:true, status:"selected", leafEntryId`; completed edits return the accepted replacement/assistant entry IDs. Concurrent identity/history advancement, busy work and cancellation are explicitly fenced. `session.fork` remains a separate new-session operation: omitted `sourceEntryId` copies the current branch, null forks the root, and an exact string copies inclusive ancestry through that entry.
+
+
+
+## Exact local session views
+
+Trusted local hosts can persist `captureSessionView(session)`, exported by the SDK, as `{ sessionId, leafEntryId }`. `leafEntryId` is an exact transcript entry or `null` for the empty root. Transcript flushing does not persist this runtime cursor; cold opening otherwise selects the latest appended entry.
+
+After independently authorizing and opening the existing transcript, call `await restoreSessionView(session, savedView)` before publishing its history. The descriptor grants no file-opening or remote-control authority. Restore preserves the transcript and session identity, bypasses navigation hooks and summarization, and never issues a provider request or selects an inferred replacement branch. Missing entries or mismatched identities fail with `SdkRevisionError("resource_gone")`; unsettled work fails with `"busy"`. Invalid descriptors fail with `"invalid_input"`. Asynchronous context restoration is identity-fenced; failures roll back only operation-owned unchanged state and report `rollbackFailed` when rollback itself fails. Persist updated views at settled mutation boundaries, not during streaming.
+
 ## External attachment policy
 
 External and managed integrations attach through SDK-core surfaces only:
@@ -487,8 +538,12 @@ gjc sdk session raw query <sessionId> --query turn.result \
 The alternate selector uses the same `kind` with
 `{"kind":"prompt","commandId":"command-id","turnId":"turn-id"}` as its JSON input.
 
-The result status is `accepted`, `in_flight`, `terminal_ok`, `failed`, or
-`unknown`. Known records include `acceptedAt`; in-flight and terminal records add
+The result status is `admitted`, `accepted`, `in_flight`, `terminal_ok`, `failed`,
+or `unknown`. `admitted` means the host generated the submission's `commandId`
+and `turnId` but still runs its preflight (for example a pre-prompt compaction)
+and has not acknowledged it yet; a submission whose preflight is rejected or
+cancelled (including by the requester connection closing) then reports `failed`
+with `receiptState: "missing"`, meaning it never ran and was not recorded. Known records include `acceptedAt`; in-flight and terminal records add
 `startedAt` and/or `terminalAt`; finalized records include `outcome`; failed records
 also include a bounded sanitized `error.code` and `error.message`. Cursors, partial
 generated-ID pairs, mixed selectors, and extra selector fields are rejected.
@@ -624,6 +679,16 @@ text-only frame is still bound by the cap: oversized prompt text is rejected bef
 dispatch. A cancel, watchdog expiry or staging failure before dispatch discards every
 staged ID, and a definitive `turn.prompt` rejection discards the IDs it was handed.
 
+A turn an ACP client submits through the generic `_gjc/sdk/control` passthrough
+(`turn.prompt`, `turn.follow_up`, `turn.abort_and_prompt`, `skill.invoke`) is owned by
+that client's SDK connection, so the bus sends the turn's frames to it correlated to the
+control response's `commandId`/`turnId`. No `session/prompt` owns that turn, so the ACP
+agent publishes its output as `session/update` notifications until the turn's terminal.
+The agent holds correlated frames that arrive while the control response is in flight
+and publishes them in order once the response names the turn. A replacement that was
+queued as a steer starts no turn of its own. Correlated output of turns the client did
+not submit, and of prompts it cancelled, stays unpublished.
+
 ### Cancellation outcomes and inactivity limits
 
 `turn.abort` returns a typed disposition. A caller that does not own the target
@@ -752,7 +817,14 @@ the attached session. Rows are sorted by exact ID and contain only:
 { "id": "codex-medium", "displayName": "codex-medium", "source": "builtin" }
 ```
 
-`source` is `builtin` or `configured`. Profiles from `<agentDir>/models.yml`
+`source` is `builtin` or `configured`. The attached host also adds a boolean `available`:
+`false` means activation preflight already knows it would refuse the profile, for any
+reason: missing credentials, an unknown model, or an invalid proxy setting (a non-default
+role only has to exist in the catalog; bare role selectors need credentials). The field
+carries no reason, so `false` is not necessarily an authentication problem. `true`
+means it would be accepted. When the host could not read a
+credential state, `available` is omitted: absence is unknown and must not be treated
+as missing credentials. Profiles from `<agentDir>/models.yml`
 override built-ins with the same exact ID, including their display label. Profile
 IDs are not trimmed, case-folded, sanitized, or restricted to safe-token names;
 discover the exact ID and send it unchanged. The retired `codex-standard` alias is
@@ -1077,7 +1149,8 @@ For idle-only retirement, pass `target: { ...authority, ifIdle: true }` (or
 `ifIdle: true` in the broker `session.close` input). This is independent of the
 endpoint identity fence. The runtime synchronously checks its own turn,
 prompt-queue, continuation, foreground bash, side-question and owned async-job
-state, including side-turn credential preflight, then closes prompt admission
+state, including side-turn credential preflight and an in-flight session recap
+request, then closes prompt admission
 through disposal. New prompts, completion/continuation delivery, `/btw`, and
 IRC/background side turns are refused.
 If work is pending, the host stays running and returns `busy`, with lifecycle
@@ -1504,7 +1577,13 @@ accepted provider request; idle masters collect nothing.
 Snapshot rows mark other master sessions with `role: "master"` and name each
 child's spawning master with `spawnedBy: { masterSessionId, self }`, so two
 masters in one scope can tell their own children (`self: true`) from each
-other's.
+other's. `self` is an advisory display hint and grants no permission; nothing
+checks it before a lifecycle request. A row that does not come from the state
+root the spawned child registered in (an ambiguous session id, or the same id
+opened or resumed elsewhere) carries no `spawnedBy`. The Broker records that
+state root as a canonical (symlink-resolved) path when the child registers, so
+retargeting a symlinked state root later does not move the owner to another
+directory; a spawn recorded without that canonical root names no row.
 
 Master orchestration is broker-routed and best effort: scoped discovery via
 `gjc sdk search` (result-level scope envelopes, exact worktree/cwd identity,
@@ -1786,3 +1865,10 @@ at its readiness cutoff) counts as released once its exact proof reports it
 gone; a live or replaced substrate does not. Editing source or replacing files does not
 update a running Broker; verify a fresh isolated runtime before a separately
 controlled Broker replacement.
+
+## Composer and selected-session observations
+
+`composer.catalog` and `composer.complete` reuse the shared command/autocomplete provider. Completion returns exact replacement text and a UTF-16 cursor; display labels are sanitized separately, never substituted for insertion text. `session.info({})` projects model/profile/thinking selection, context, running/compacting/retrying/settling state, tool counts, branch, token rate and creation/persistence metadata. Recorded, active and live usage remain separate with explicit provenance; provisional live counters are not billed cost. Running non-monitor job counts come only from an exact-owner trusted factory resource; missing or retired resources report unavailable, never process-global counts. Identity changes invalidate the observation service.
+
+`composer.complete` and raw `session.info` are prohibited through Telegram/Discord/Slack/MCP/ACP and machine-only through daemon CLI. Native SDK completion retains exact shared-provider file paths and replacements; captured cwd is not a filesystem sandbox. `composer.catalog` and legacy Q06–Q08 remain generic-safe.
+

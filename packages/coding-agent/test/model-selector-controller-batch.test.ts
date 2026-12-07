@@ -20,16 +20,15 @@ import {
 import { Settings } from "@gajae-code/coding-agent/config/settings";
 import type { ModelSelectorComponent } from "@gajae-code/coding-agent/modes/components/model-selector";
 import { SelectorController } from "@gajae-code/coding-agent/modes/controllers/selector-controller";
-import { getThemeByName, setThemeInstance } from "@gajae-code/coding-agent/modes/theme/theme";
+import { setThemeInstance } from "@gajae-code/coding-agent/modes/theme/theme";
 import { TempDir } from "@gajae-code/utils";
-import type { AgentSessionProfileInstalledOverrideState } from "../src/session/agent-session";
+import type {
+	AgentSessionProfileInstalledOverrideState,
+	ModelSelectionRollbackDurableState,
+} from "../src/session/agent-session";
+import { loadTestTheme } from "./helpers/test-theme";
 
-let testTheme = await getThemeByName("red-claw");
-
-function installTestTheme(): void {
-	if (!testTheme) throw new Error("Failed to load test theme");
-	setThemeInstance(testTheme);
-}
+let testTheme = await loadTestTheme();
 
 const model = (provider: string, id: string): Model =>
 	({ provider, id, name: id, api: "openai-responses", contextWindow: 1000, maxTokens: 1000 }) as Model;
@@ -74,6 +73,7 @@ function createControllerContext() {
 	};
 
 	const session = {
+		isAwaitingIdle: false,
 		model: model("provider-a", "current") as Model | undefined,
 		thinkingLevel: ThinkingLevel.Medium as ThinkingLevel | undefined,
 		sessionId: "session-1",
@@ -130,7 +130,11 @@ function createControllerContext() {
 		recordModelSelectionUsage: vi.fn(),
 		beginModelSelectionUsage: () => 1,
 		setDefaultFallbackRuntimeModel,
-		async restoreModelSelectionForRollback(nextModel: Model | undefined, thinkingLevel: ThinkingLevel | undefined) {
+		async restoreModelSelectionForRollback(
+			nextModel: Model | undefined,
+			thinkingLevel: ThinkingLevel | undefined,
+			_durable?: ModelSelectionRollbackDurableState,
+		) {
 			this.model = nextModel;
 			this.thinkingLevel = thinkingLevel;
 		},
@@ -195,6 +199,9 @@ function createControllerContext() {
 		setThinkingLevel(thinkingLevel: ThinkingLevel) {
 			this.thinkingLevel = thinkingLevel;
 		},
+		async setThinkingLevelForSession(thinkingLevel: ThinkingLevel) {
+			this.thinkingLevel = thinkingLevel;
+		},
 		getActiveModelProfile: () => activeModelProfile,
 		isFastForProvider: () => false,
 		isFastForSubagentProvider: () => false,
@@ -247,8 +254,8 @@ function selectMenuAction(selector: ModelSelectorComponent, actionIndex: number)
 
 describe("SelectorController model batch assignments", () => {
 	beforeAll(async () => {
-		testTheme = await getThemeByName("red-claw");
-		installTestTheme();
+		testTheme = await loadTestTheme();
+		setThemeInstance(testTheme);
 	});
 	test("all role agents selection writes every role-agent override and leaves DEFAULT unchanged", async () => {
 		const { ctx, settings, setModelCalls } = createControllerContext();
@@ -323,6 +330,82 @@ describe("SelectorController model batch assignments", () => {
 			"All model targets set to provider-a/selected for DEFAULT, EXECUTOR, ARCHITECT, PLANNER, CRITIC, IMAGE.",
 		);
 		expect(ctx.restoreComposer).toHaveBeenCalledTimes(1);
+	});
+
+	test("a DEFAULT pick during a running turn closes the selector before the turn ends (#8162)", async () => {
+		const { ctx, session } = createControllerContext();
+		const turnEnded = Promise.withResolvers<void>();
+		const originalSetModel = session.setModel.bind(session);
+		session.isAwaitingIdle = true;
+		session.setModel = async (nextModel, role, options) => {
+			await turnEnded.promise;
+			await originalSetModel(nextModel, role, options);
+		};
+		const selector = await openReadySelector(ctx);
+
+		selectMenuAction(selector, 0);
+		await settleSelectorInput();
+
+		expect(ctx.restoreComposer).toHaveBeenCalledTimes(1);
+		expect(ctx.showStatus).toHaveBeenCalledWith("Default model change queued until the agent is idle.");
+
+		session.isAwaitingIdle = false;
+		turnEnded.resolve();
+		await settleSelectorInput();
+		await settleSelectorInput();
+
+		expect(session.model).toBe(selectedModel);
+		expect(ctx.showStatus).toHaveBeenCalledWith("Default model: provider-a/selected");
+		expect(ctx.restoreComposer).toHaveBeenCalledTimes(1);
+	});
+
+	test("a second DEFAULT pick while one is queued is refused instead of conflicting", async () => {
+		const { ctx, session, setModelCalls } = createControllerContext();
+		const turnEnded = Promise.withResolvers<void>();
+		const originalSetModel = session.setModel.bind(session);
+		session.isAwaitingIdle = true;
+		session.setModel = async (nextModel, role, options) => {
+			await turnEnded.promise;
+			await originalSetModel(nextModel, role, options);
+		};
+		const controller = new SelectorController(ctx as never);
+		controller.showModelSelector();
+		await settleSelectorInput();
+		selectMenuAction(ctx.editorContainer.addChild.mock.calls[0]?.[0] as ModelSelectorComponent, 0);
+		await settleSelectorInput();
+		controller.showModelSelector();
+		await settleSelectorInput();
+		selectMenuAction(ctx.editorContainer.addChild.mock.calls[1]?.[0] as ModelSelectorComponent, 0);
+		await settleSelectorInput();
+
+		expect(ctx.restoreComposer).toHaveBeenCalledTimes(2);
+		session.isAwaitingIdle = false;
+		turnEnded.resolve();
+		for (let attempt = 0; attempt < 10; attempt++) await settleSelectorInput();
+
+		expect(ctx.showStatus).toHaveBeenCalledWith(
+			"A default model change is already queued until the agent is idle; pick again after it applies.",
+		);
+		expect(setModelCalls).toHaveLength(1);
+		expect(ctx.showError).not.toHaveBeenCalled();
+		expect(session.dispose).not.toHaveBeenCalled();
+		expect(session.model).toBe(selectedModel);
+	});
+
+	test("a replaced selector's late done does not close the newer selector", async () => {
+		const { ctx } = createControllerContext();
+		const controller = new SelectorController(ctx as never);
+		let staleDone: (() => void) | undefined;
+		controller.showSelector(done => {
+			staleDone = done;
+			return { component: {} as never, focus: {} as never };
+		});
+		controller.showModelSelector();
+		await settleSelectorInput();
+
+		staleDone?.();
+
+		expect(ctx.restoreComposer).not.toHaveBeenCalled();
 	});
 
 	test("failed default assignment restores profile-installed manual ownership", async () => {
@@ -826,5 +909,80 @@ describe("SelectorController model batch assignments", () => {
 			executor: "provider-a/original-executor:low",
 			architect: "provider-a/selected:high",
 		});
+	});
+
+	test("all-targets pick while a DEFAULT pick is queued is refused", async () => {
+		const { ctx, session, setModelCalls } = createControllerContext();
+		const turnEnded = Promise.withResolvers<void>();
+		const originalSetModel = session.setModel.bind(session);
+		session.isAwaitingIdle = true;
+		session.setModel = async (nextModel, role, options) => {
+			await turnEnded.promise;
+			await originalSetModel(nextModel, role, options);
+		};
+		const controller = new SelectorController(ctx as never);
+		// First pick: single DEFAULT
+		controller.showModelSelector();
+		await settleSelectorInput();
+		selectMenuAction(ctx.editorContainer.addChild.mock.calls[0]?.[0] as ModelSelectorComponent, 0);
+		// Don't await, so the first pick is blocked on setModel waiting for turnEnded
+
+		// Second pick: try to pick all-targets including DEFAULT (should be refused)
+		controller.showModelSelector();
+		await settleSelectorInput();
+		// Select "all targets" (index 7 in the menu)
+		selectMenuAction(ctx.editorContainer.addChild.mock.calls[1]?.[0] as ModelSelectorComponent, 7);
+		await settleSelectorInput();
+
+		// Second pick should be refused with status message
+		expect(ctx.showStatus).toHaveBeenCalledWith(
+			"A default model change is already queued until the agent is idle; pick again after it applies.",
+		);
+		// First pick hasn't completed yet, so setModel should not have been called for the second pick
+		expect(setModelCalls).toHaveLength(0);
+		// Now let the first pick complete
+		session.isAwaitingIdle = false;
+		turnEnded.resolve();
+		for (let attempt = 0; attempt < 10; attempt++) await settleSelectorInput();
+
+		// First pick should complete
+		expect(setModelCalls).toHaveLength(1);
+		expect(ctx.showError).not.toHaveBeenCalled();
+		expect(session.dispose).not.toHaveBeenCalled();
+		expect(session.model).toBe(selectedModel);
+	});
+
+	test("second single DEFAULT pick with slow getApiKey is refused", async () => {
+		const { ctx, session, setModelCalls } = createControllerContext();
+		const getApiKeyGate = Promise.withResolvers<string>();
+		session.modelRegistry.getApiKey.mockImplementation(async () => {
+			return getApiKeyGate.promise;
+		});
+		const controller = new SelectorController(ctx as never);
+		// First pick: starts and blocks on getApiKey
+		controller.showModelSelector();
+		await settleSelectorInput();
+		const firstSelector = ctx.editorContainer.addChild.mock.calls[0]?.[0] as ModelSelectorComponent;
+		selectMenuAction(firstSelector, 0);
+		// Don't await, so it's blocked on getApiKey
+
+		// Second pick: should be refused immediately because guard is already claimed
+		controller.showModelSelector();
+		await settleSelectorInput();
+		selectMenuAction(ctx.editorContainer.addChild.mock.calls[1]?.[0] as ModelSelectorComponent, 0);
+		await settleSelectorInput();
+
+		// Verify second pick was refused
+		expect(ctx.showStatus).toHaveBeenCalledWith(
+			"A default model change is already queued until the agent is idle; pick again after it applies.",
+		);
+		// First pick hasn't completed yet because getApiKey is still pending
+		expect(setModelCalls).toHaveLength(0);
+		// Resolve the first pick's getApiKey
+		getApiKeyGate.resolve("key");
+		for (let attempt = 0; attempt < 10; attempt++) await settleSelectorInput();
+		// First pick should complete now
+		expect(setModelCalls).toHaveLength(1);
+		expect(ctx.showError).not.toHaveBeenCalled();
 	});
 });

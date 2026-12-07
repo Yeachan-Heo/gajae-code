@@ -479,6 +479,20 @@ export const SETTINGS_SCHEMA = {
 		values: ["copy-retain", "disabled"] as const,
 		default: "copy-retain",
 	},
+	// Single-owner session claims. The whole `session.ownership.` namespace is global-only (see
+	// settings.ts), and later sub-flags sit beside `mode`, so the mode is a leaf, not the parent.
+	// Hidden from the settings UI; operators change it with `gjc config set` or the config file.
+	// `off` makes no claim and no lock call; `observe` claims and counts and never refuses; `enforce`,
+	// the default, also refuses to open a session another process holds.
+	"session.ownership.mode": {
+		type: "enum",
+		// Kept equal to SESSION_OWNERSHIP_MODES and DEFAULT_SESSION_OWNERSHIP_MODE (a test checks);
+		// listed here so the schema imports nothing new.
+		values: ["off", "observe", "enforce"] as const,
+		default: "enforce",
+		description:
+			"Single-owner session claims: off makes none, observe claims and counts conflicts without refusing anything, enforce (the default) refuses to open a session another process holds.",
+	},
 	"workspaceTree.mode": {
 		type: "enum",
 		values: ["eager", "lazy"] as const,
@@ -1130,7 +1144,8 @@ export const SETTINGS_SCHEMA = {
 		ui: {
 			tab: "tools",
 			label: "Artifact tail size (KB)",
-			description: "Amount of tail content kept inline when output spills to artifact",
+			description:
+				"Amount of tail content kept inline when a tool result spills to an artifact. The Bash tool uses `tools.bashOutputTailBytes` instead.",
 			options: [
 				{ value: "1", label: "1 KB", description: "~250 tokens" },
 				{ value: "2.5", label: "2.5 KB", description: "~625 tokens" },
@@ -1150,7 +1165,7 @@ export const SETTINGS_SCHEMA = {
 			tab: "tools",
 			label: "Artifact head size (KB)",
 			description:
-				"Amount of head content kept inline alongside the tail when output spills to artifact (middle elision). 0 disables — keep tail only.",
+				"Amount of head content kept inline alongside the tail when a tool result spills to an artifact (middle elision). 0 disables — keep tail only. The Bash tool uses `tools.bashOutputHeadBytes` instead.",
 			options: [
 				{ value: "0", label: "0 KB", description: "Disabled; tail-only truncation" },
 				{ value: "1", label: "1 KB", description: "~250 tokens" },
@@ -1161,6 +1176,45 @@ export const SETTINGS_SCHEMA = {
 				{ value: "50", label: "50 KB", description: "~12.5K tokens" },
 				{ value: "100", label: "100 KB", description: "~25K tokens" },
 				{ value: "200", label: "200 KB", description: "~50K tokens" },
+			],
+		},
+	},
+	"tools.bashOutputTailBytes": {
+		type: "number",
+		default: 1,
+		ui: {
+			tab: "tools",
+			label: "Bash output tail size (KB)",
+			description:
+				"Tail window the Bash tool keeps inline from command output; the full stream is saved as an artifact when storage is available. Deliberately small so callers prefer focused commands and the search/find tools.",
+			options: [
+				{ value: "1", label: "1 KB", description: "Default; ~250 tokens" },
+				{ value: "2.5", label: "2.5 KB", description: "~625 tokens" },
+				{ value: "5", label: "5 KB", description: "~1.25K tokens" },
+				{ value: "10", label: "10 KB", description: "~2.5K tokens" },
+				{ value: "20", label: "20 KB", description: "~5K tokens" },
+				{ value: "50", label: "50 KB", description: "~12.5K tokens" },
+				{ value: "100", label: "100 KB", description: "~25K tokens" },
+				{ value: "200", label: "200 KB", description: "~50K tokens" },
+			],
+		},
+	},
+	"tools.bashOutputHeadBytes": {
+		type: "number",
+		default: 0,
+		ui: {
+			tab: "tools",
+			label: "Bash output head size (KB)",
+			description:
+				"Head window the Bash tool keeps inline alongside the tail (middle elision) so the start of long command output stays visible. 0 keeps the tail only.",
+			options: [
+				{ value: "0", label: "0 KB", description: "Default; tail-only truncation" },
+				{ value: "1", label: "1 KB", description: "~250 tokens" },
+				{ value: "2.5", label: "2.5 KB", description: "~625 tokens" },
+				{ value: "5", label: "5 KB", description: "~1.25K tokens" },
+				{ value: "10", label: "10 KB", description: "~2.5K tokens" },
+				{ value: "20", label: "20 KB", description: "~5K tokens" },
+				{ value: "50", label: "50 KB", description: "~12.5K tokens" },
 			],
 		},
 	},
@@ -1643,6 +1697,16 @@ export const SETTINGS_SCHEMA = {
 	"fallback.circuitMaxCooldownMs": {
 		type: "number",
 		default: 30 * 60 * 1000,
+		validate: (value: number) => Number.isFinite(value) && value >= 0,
+	},
+	// Concurrency saturation (a typed 429 such as `session_limit_reached`: the
+	// account already runs its maximum number of parallel requests) is a wait,
+	// not a failure. A managed chain retries the same entry for up to this long
+	// per request, without spending fallback attempts or opening the circuit,
+	// before treating it as an ordinary rate limit. 0 disables the wait.
+	"fallback.concurrencyWaitMs": {
+		type: "number",
+		default: 5 * 60 * 1000,
 		validate: (value: number) => Number.isFinite(value) && value >= 0,
 	},
 
@@ -2613,8 +2677,7 @@ export const SETTINGS_SCHEMA = {
 		ui: {
 			tab: "editing",
 			label: "Edit Mode",
-			description:
-				"Select the edit tool variant (auto routes by model family; replace, patch, hashline, vim, or apply_patch)",
+			description: "Select the edit tool variant (auto routes by model family; replace, patch, vim, or apply_patch)",
 		},
 	},
 	"edit.modelVariants": {
@@ -2659,15 +2722,6 @@ export const SETTINGS_SCHEMA = {
 		},
 	},
 
-	"edit.hashlineAutoDropPureInsertDuplicates": {
-		type: "boolean",
-		default: false,
-		ui: {
-			tab: "editing",
-			label: "Hashline Duplicate Insert Drop",
-			description: "Drop 2+ pure-insert payload lines that duplicate adjacent file context",
-		},
-	},
 	"edit.blockAutoGenerated": {
 		type: "boolean",
 		default: true,
@@ -2685,16 +2739,6 @@ export const SETTINGS_SCHEMA = {
 			tab: "editing",
 			label: "Line Numbers",
 			description: "Prepend line numbers to read tool output by default",
-		},
-	},
-
-	readHashLines: {
-		type: "boolean",
-		default: true,
-		ui: {
-			tab: "editing",
-			label: "Hash Lines",
-			description: "Include line hashes in read output for hashline edit mode (LINE+ID|content)",
 		},
 	},
 
@@ -4128,6 +4172,7 @@ export const SETTINGS_SCHEMA = {
 			"synthetic",
 			"parallel",
 			"searxng",
+			"keenable",
 		] as const,
 		default: "auto",
 		ui: {
@@ -4177,7 +4222,7 @@ export const SETTINGS_SCHEMA = {
 				{
 					value: "gemini",
 					label: "Gemini",
-					description: "Google Search grounding via Gemini (uses google-gemini-cli or google-antigravity OAuth)",
+					description: "Google Search grounding via Gemini (uses Google API key or OAuth)",
 				},
 				{ value: "zai", label: "Z.AI", description: "Calls Z.AI webSearchPrime MCP" },
 				{ value: "tavily", label: "Tavily", description: "Requires TAVILY_API_KEY" },
@@ -4185,6 +4230,11 @@ export const SETTINGS_SCHEMA = {
 				{ value: "synthetic", label: "Synthetic", description: "Requires SYNTHETIC_API_KEY" },
 				{ value: "parallel", label: "Parallel", description: "Requires PARALLEL_API_KEY" },
 				{ value: "searxng", label: "SearXNG", description: "Requires SEARXNG_ENDPOINT or searxng.endpoint" },
+				{
+					value: "keenable",
+					label: "Keenable",
+					description: "Keyless; optional KEENABLE_API_KEY raises rate limits",
+				},
 			],
 		},
 	},
@@ -4537,6 +4587,14 @@ export function validateSettingPatch(patch: Record<string, unknown>): Array<{ pa
 			});
 			continue;
 		}
+		if (path === "session.ownership" || path.startsWith("session.ownership.")) {
+			issues.push({
+				path,
+				detail:
+					"Session ownership settings need operator consent: use gjc config set or the config file, not config.patch.",
+			});
+			continue;
+		}
 		if (NOTIFICATION_BINDING_PATCH_PATHS.has(path as SettingPath)) {
 			issues.push({
 				path,
@@ -4617,6 +4675,29 @@ export function reconcileSettingsSchema(raw: Record<string, unknown>): {
 		if (value === undefined) continue;
 		const definition = SETTINGS_SCHEMA[path];
 		let next = value;
+		// Migrate retired edit.mode value: hashline -> auto
+		if (path === "edit.mode" && value === "hashline") {
+			next = "auto";
+			issues.push({
+				path,
+				kind: "coerced",
+				detail: "Retired edit mode 'hashline' mapped to 'auto' (routed by model family).",
+			});
+		}
+		// Migrate retired edit.modelVariants values: hashline -> replace
+		if (path === "edit.modelVariants" && typeof next === "object" && next !== null && !Array.isArray(next)) {
+			const modelVariants = next as Record<string, unknown>;
+			for (const [key, val] of Object.entries(modelVariants)) {
+				if (val === "hashline") {
+					modelVariants[key] = "replace";
+					issues.push({
+						path: `edit.modelVariants.${key}`,
+						kind: "coerced",
+						detail: "Retired edit mode 'hashline' mapped to 'replace'.",
+					});
+				}
+			}
+		}
 		if (definition.type === "boolean" && (value === "true" || value === "false")) next = value === "true";
 		if (
 			definition.type === "number" &&

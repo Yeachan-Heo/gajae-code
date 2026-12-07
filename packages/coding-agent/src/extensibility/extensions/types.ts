@@ -93,6 +93,7 @@ import type {
 	SessionCompactEvent,
 	SessionCompactingEvent,
 	SessionCompactingResult,
+	SessionContextClearEvent,
 	SessionEvent,
 	SessionShutdownEvent,
 	SessionStartEvent,
@@ -567,6 +568,8 @@ export interface ExtensionContext {
 
 	/** Typed nonvisual session controls exposed to the SDK host. */
 	sdkControl?(operation: string, input: Record<string, unknown>): unknown | Promise<unknown>;
+	/** Exact SDK-owned client services installed by this live host, not caller-supplied grants. */
+	getSdkClientControlOperations?(): readonly string[];
 	/** Install a permission callback backed by a live SDK reverse provider lease. */
 	setSdkPermissionProvider?(
 		provider:
@@ -732,6 +735,7 @@ export type {
 	SessionBranchEvent,
 	SessionCompactEvent,
 	SessionCompactingEvent,
+	SessionContextClearEvent,
 	SessionEvent,
 	SessionShutdownEvent,
 	SessionStartEvent,
@@ -1209,6 +1213,7 @@ export interface ExtensionAPI {
 		handler: ExtensionHandler<SessionBeforeSwitchEvent, SessionBeforeSwitchResult>,
 	): void;
 	on(event: "session_switch", handler: ExtensionHandler<SessionSwitchEvent>): void;
+	on(event: "session_context_clear", handler: ExtensionHandler<SessionContextClearEvent>): void;
 	on(
 		event: "session_before_branch",
 		handler: ExtensionHandler<SessionBeforeBranchEvent, SessionBeforeBranchResult>,
@@ -1356,7 +1361,14 @@ export interface ExtensionAPI {
 			onQueuedRunStartFailed?: (failure: QueuedRunStartFailure) => void;
 			onDispatchDisposition?: (promotion: { startsOwnRun: boolean }) => void;
 			preflightSignal?: AbortSignal;
-			/** Internal SDK correlation owner for an exact queued follow-up. */
+			/**
+			 * Bind a queued steer or follow-up to one prompt run (`ctx.getActivePromptHandle()`).
+			 * A bound follow-up is consumed by that run before it stops, or removed with
+			 * `onQueuedPromoted({ removed: true })` when the run ends; it never reaches a later
+			 * run. Rejects with `code: "turn_not_active"` when that run is not active.
+			 * Feature probe for follow-ups: `pi.pi.RUN_BOUND_FOLLOW_UP === true`.
+			 */
+			expectedPromptHandle?: string | null;
 		},
 	): Promise<void>;
 
@@ -1592,7 +1604,14 @@ export type SendUserMessageHandler = (
 		 */
 		onDispatchDisposition?: (promotion: { startsOwnRun: boolean }) => void;
 		preflightSignal?: AbortSignal;
-		/** Internal SDK correlation owner for an exact queued follow-up. */
+		/**
+		 * Bind a queued steer or follow-up to one prompt run (`ctx.getActivePromptHandle()`).
+		 * A bound follow-up is consumed by that run before it stops, or removed with
+		 * `onQueuedPromoted({ removed: true })` when the run ends; it never reaches a later
+		 * run. Rejects with `code: "turn_not_active"` when that run is not active.
+		 * Feature probe for follow-ups: `pi.pi.RUN_BOUND_FOLLOW_UP === true`.
+		 */
+		expectedPromptHandle?: string | null;
 	},
 ) => void | Promise<void>;
 
@@ -1754,6 +1773,7 @@ export interface ExtensionContextActions {
 	) => void;
 	setSdkClientBridge?: (bridge: ClientBridge | undefined) => void;
 	sdkControl?: (operation: string, input: Record<string, unknown>) => unknown | Promise<unknown>;
+	getSdkClientControlOperations?: () => readonly string[];
 	invokeSkill?: (
 		name: string,
 		args?: string,

@@ -1,10 +1,17 @@
 import { logger } from "@gajae-code/utils";
 import { AUTOROUTING_INACTIVE_WARNING } from "../../config/autorouting-contract";
 import { isFileLockAcquireTimeout } from "../../config/file-lock";
+import { findOperatorMessage } from "../../session/operator-error-message";
+import {
+	SecureLocalGrantReplayFence,
+	secureLocalFrameOperation,
+	verifySecureLocalFrame,
+} from "../secure-local-controls";
 import { redactBrokerRuntimeCapabilities, redactObservedRequestContent } from "./control/runtime-gate";
 import { type EventFrame, type EventReplayGap, SessionEventStream } from "./events";
 import { isAutoroutingInactive } from "./internal-autorouting-state";
 import { RESPONSE_CEILING_BYTES } from "./query/handlers";
+import { awaitHostRegistrationTestHold } from "./registration-test-hold";
 import { type ProviderLease, ReverseLeaseError, ReverseLeaseRuntime } from "./reverse-leases";
 import type { BrokerIndexWriter, HostEndpointAdapters, SdkFrame } from "./types";
 
@@ -47,6 +54,8 @@ export type SessionActivationOutcome =
 export type SessionActivationGate = (input: { sessionId: string; generation: number }) => boolean | Promise<boolean>;
 
 export interface SessionSdkHostOptions extends HostEndpointAdapters {
+	/** SDK-owned user-local authority, never endpoint discovery credentials or client claims. */
+	secureLocalAuthority?: string;
 	control?: (connectionId: string, frame: SdkFrame) => unknown | Promise<unknown>;
 	query?: (connectionId: string, frame: SdkFrame) => unknown | Promise<unknown>;
 	/** Supplies the durable transcript revision stamped on ordinary emitted events. */
@@ -134,6 +143,7 @@ export const SESSION_HOST_OBSERVER_CAPABILITY = "session_host_observer_v1";
  * of every frame its positioned envelope already reached.
  */
 export const POSITIONED_NOTIFICATION_EFFECTS_CAPABILITY = "positioned_notification_effects_v1";
+export const CLIENT_PING_PONG_CAPABILITY = "client_ping_pong";
 export const CAP_GATED_FRAME_KINDS: ReadonlyMap<string, string> = new Map([
 	["tool_activity", TOOL_ACTIVITY_CAPABILITY],
 	["reasoning_summary", TOOL_ACTIVITY_CAPABILITY],
@@ -225,7 +235,9 @@ function errorFrame(connectionId: string, frame: SdkFrame, error: unknown): SdkF
 			: typeof candidate?.code === "string"
 				? candidate.code
 				: "internal";
-	const message = typeof candidate?.message === "string" ? candidate.message : "SDK host operation failed.";
+	const message =
+		findOperatorMessage(error) ??
+		(typeof candidate?.message === "string" ? candidate.message : "SDK host operation failed.");
 	if (frame.type === "control_request") {
 		return {
 			type: "control_response",
@@ -299,6 +311,7 @@ export class SessionSdkHost {
 	readonly events: SessionEventStream;
 	readonly reverse: ReverseLeaseRuntime;
 	readonly #options: SessionSdkHostOptions;
+	readonly #secureLocalGrants = new SecureLocalGrantReplayFence();
 	#started = false;
 	#stopping = false;
 	#stopPromise?: Promise<"stopped">;
@@ -413,7 +426,7 @@ export class SessionSdkHost {
 				generation: this.events.generation,
 			});
 		const disposer = this.#options.onFrame((connectionId, frame) => {
-			this.#options.onFrameAdmitted?.(connectionId, frame);
+			if (!secureLocalFrameOperation(frame)) this.#options.onFrameAdmitted?.(connectionId, frame);
 			void this.#onFrame(connectionId, frame);
 		});
 		this.#unsubscribe = typeof disposer === "function" ? disposer : undefined;
@@ -596,6 +609,10 @@ export class SessionSdkHost {
 	}
 
 	async registerWithBroker(writer: BrokerIndexWriter): Promise<void> {
+		// Test-only and inert (nothing awaited) unless the operator's environment sets it. A host
+		// stopped during the hold has `#started` false, so it publishes nothing below.
+		const testHold = awaitHostRegistrationTestHold(this.#options.sessionId);
+		if (testHold) await testHold;
 		this.#registration = { writer, generation: this.events.generation };
 		if (this.#started) await this.#publishRegistration(writer);
 		if (this.#started)
@@ -643,7 +660,45 @@ export class SessionSdkHost {
 
 	async #onFrame(connectionId: string, frame: SdkFrame): Promise<void> {
 		try {
-			const admissionRejection = this.#options.onFrameAdmission?.(connectionId, frame);
+			if (frame.type === "query_request" && Object.hasOwn(frame, "operation")) {
+				await this.#send(connectionId, {
+					type: "query_response",
+					id: frame.id,
+					ok: false,
+					error: { code: "invalid_input", message: "Ambiguous query routing fields." },
+				});
+				return;
+			}
+			const sensitive = secureLocalFrameOperation(frame) !== undefined;
+			if (sensitive) {
+				const grant =
+					typeof connectionId === "string" &&
+					connectionId.length > 0 &&
+					frame.connectionId === connectionId &&
+					this.#options.secureLocalAuthority &&
+					verifySecureLocalFrame(this.#options.secureLocalAuthority, this.#options.token, frame)
+						? this.#secureLocalGrants.consume(frame)
+						: "rejected";
+				if (grant !== "accepted") {
+					await this.#send(connectionId, {
+						type: frame.type === "query_request" ? "query_response" : "control_response",
+						id: typeof frame.id === "string" ? frame.id : "",
+						ok: false,
+						error:
+							grant === "capacity"
+								? { code: "unavailable", message: "Too many recent secure-local SDK requests; retry later." }
+								: {
+										code: "operation_prohibited",
+										message: "This operation requires an exact secure-local SDK grant.",
+									},
+					});
+					return;
+				}
+			}
+			const admissionFrame = sensitive
+				? { type: frame.type, id: frame.id, operation: frame.operation, query: frame.query }
+				: frame;
+			const admissionRejection = this.#options.onFrameAdmission?.(connectionId, admissionFrame);
 			if (admissionRejection !== undefined) {
 				await this.#send(connectionId, admissionRejection);
 				return;
@@ -665,7 +720,7 @@ export class SessionSdkHost {
 					break;
 				}
 				case "control_request": {
-					this.#observeRequest("control", connectionId, frame);
+					if (!sensitive) this.#observeRequest("control", connectionId, frame);
 					// Deferred readiness withholds `session_ready`, but the control
 					// dispatcher was still reachable, so the pre-activation interval made
 					// activation optional for input admission. `session_activate` is a
@@ -703,7 +758,8 @@ export class SessionSdkHost {
 							return sendOutcome;
 						};
 						try {
-							await this.#options.beforeControlResponse?.(connectionId, frame, response, sendTerminal);
+							if (!sensitive)
+								await this.#options.beforeControlResponse?.(connectionId, frame, response, sendTerminal);
 							// Fallback: if the before hook did not send early (identity
 							// rotation), the response is always sent here.
 							if (!terminalSent) sendOutcome = await sendTerminal();
@@ -712,7 +768,8 @@ export class SessionSdkHost {
 							// BEFORE the optional post-write hook, so a rejected/dropped
 							// write (or an afterControlResponse throw) never mislabels it.
 							try {
-								await this.#options.onControlResponseDelivery?.(connectionId, frame, response, sendOutcome);
+								if (!sensitive)
+									await this.#options.onControlResponseDelivery?.(connectionId, frame, response, sendOutcome);
 							} catch (error) {
 								// Contain observer persistence failures: the response was already
 								// sent (or classified) and its delivery state recorded; rethrowing
@@ -726,7 +783,7 @@ export class SessionSdkHost {
 							// response nor a failing pre-response hook may strand that host.
 							if (acceptedClose) await this.#options.afterControlResponse?.(connectionId, frame, response);
 						}
-						if (!acceptedClose && sendOutcome === "written") {
+						if (!sensitive && !acceptedClose && sendOutcome === "written") {
 							await this.#options.afterControlResponse?.(connectionId, frame, response);
 						}
 					}
@@ -799,7 +856,7 @@ export class SessionSdkHost {
 					break;
 				}
 				case "query_request": {
-					this.#observeRequest("query", connectionId, frame);
+					if (!sensitive) this.#observeRequest("query", connectionId, frame);
 					const result = await this.#options.query?.(connectionId, frame);
 					if (result !== undefined)
 						await this.#send(connectionId, { type: "query_response", ...(result as SdkFrame) });
@@ -862,6 +919,14 @@ export class SessionSdkHost {
 							message: responseError.message,
 						});
 					}
+					break;
+				}
+				case "ping": {
+					if (typeof frame.nonce !== "string") {
+						this.handleMalformedFrame(connectionId, "ping nonce must be a string.");
+						break;
+					}
+					await this.#sendBestEffort(connectionId, { type: "pong", nonce: frame.nonce });
 					break;
 				}
 				default:

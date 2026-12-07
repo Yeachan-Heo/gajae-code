@@ -4,13 +4,14 @@
  * completion. Sessions without the capability keep the pristine namespace, and
  * exact --mcp-config sessions keep their own `/mcp`.
  */
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, test, vi } from "bun:test";
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { AutocompleteItem } from "@gajae-code/tui";
 import { getBuiltinSlashCommandsForSession } from "../../src/extensibility/slash-commands";
 import { attachExactMcpControls } from "../../src/runtime-mcp/redaction";
 import { issueSessionMcpControlGrant } from "../../src/runtime-mcp/session-controls-grant";
+import { SessionHeldError } from "../../src/session/session-owner-holder";
 import { type BuiltinSlashCommandRuntime, lookupBuiltinSlashCommand } from "../../src/slash-commands/builtin-registry";
 import {
 	type Case,
@@ -143,6 +144,22 @@ describe("/mcp in sessions with session MCP controls", () => {
 			throw new Error("refresh failed");
 		};
 		expect((await runMcp(h, "connect fakeoff")).error).toBe("MCP connect failed.");
+	}, 30_000);
+
+	test("a session another process holds shows the holder sentence, and no server moves", async () => {
+		const { c, h } = await standardSession();
+		const held = new SessionHeldError(h.session.sessionManager.getSessionId(), { surface: "terminal", pid: 4949 });
+		// The session's own gate refuses before the MCP action (covered with a real holder elsewhere).
+		const control = vi.spyOn(h.session, "controlSessionMcpServer").mockRejectedValue(held);
+		try {
+			for (const subcommand of ["connect", "reconnect", "disconnect"]) {
+				const out = await runMcp(h, `${subcommand} fakeoff`);
+				expect([out.error, out.warning, out.status]).toEqual([held.operatorMessage, "", ""]);
+			}
+			expect(spawnCount(c, "fakeoff")).toBe(0);
+		} finally {
+			control.mockRestore();
+		}
 	}, 30_000);
 
 	test("undeclared servers and frozen managers", async () => {

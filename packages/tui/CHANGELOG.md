@@ -2,6 +2,60 @@
 
 ## [Unreleased]
 
+## [0.22.5] - 2026-12-07
+
+## [0.22.4] - 2026-12-04
+
+### Changed
+
+- Added ESC-byte and single-byte printable ASCII fast paths across `@gajae-code/tui` input handling (`StdinBuffer`, `TUI.#handleInput`, `keys.ts`, and `KeybindingsManager`) to eliminate per-keystroke regex scans and redundant native FFI key-matching calls while preserving full parity for Kitty, modifyOtherKeys, base-layout, shifted symbol, and Korean Dubeolsik sequences.
+- Replaced per-keystroke `JSON.stringify`, `structuredClone`, and redundant `.normalize("NFC")` calls on pure-ASCII input in `Editor` with direct scalar layout-cache comparison, shallow state snapshots, and ASCII-guarded NFC normalization.
+
+## [0.22.3] - 2026-11-28
+
+## [0.22.2] - 2026-11-25
+
+## [0.22.1] - 2026-11-24
+
+## [0.22.0] - 2026-11-19
+
+### Fixed
+
+- Korean-layout Ctrl+V (and other modified Hangul-jamo keys) sent as CSI-u now match their bindings when the Kitty keyboard protocol is off, so image paste works with `GJC_TUI_KEYBOARD_PROTOCOL=0` in iTerm2 with "Report modifiers using CSI u" enabled.
+
+## [0.21.1] - 2026-11-17
+
+### Removed
+
+- Removed the `tui.input.copy` keybinding. Nothing dispatched it, so it only advertised a Ctrl+C copy that never happened.
+
+### Fixed
+
+- Inserting a newline closes an open autocomplete list, so the next Enter submits instead of only dismissing the stale list.
+
+- With an autocomplete list open, a bare line feed (Ctrl+J, or a Shift+Enter→LF terminal mapping) inserts a newline instead of applying the highlighted completion.
+
+- A bracketed paste whose end marker never arrives now delivers what arrived after a 1 s inactivity watchdog, or at a 64 MiB cap, instead of leaving input dead.
+- Unbracketed multi-line pastes (for example `tmux paste-buffer` without `-p`) arrive as one paste instead of submitting line by line.
+
+## [0.21.0] - 2026-11-16
+
+### Performance
+
+- Streaming a long paragraph with no blank line (pasted logs, hard-wrapped output) slows the terminal much less as the paragraph grows. The setext-heading rule scanned the whole paragraph on every re-lex before it could fail; the paragraph is now checked for an underline line first, and the rule runs only when one is present.
+
+## [0.20.0] - 2026-11-08
+
+### Added
+
+- `ProcessTerminal.setAppearancePolling(enabled)` turns the 2-second OSC 11 re-query on and off, and `GJC_TUI_DISABLE_OSC11_POLL=1` disables it for the whole session. The startup query and Mode 2031 notifications are unchanged.
+
+### Fixed
+
+- A cursor position report that an outer PTY proxy (for example ghost-complete) leaks into GJC is no longer taken as input, so it stops snapping a scrolled-up transcript back to the bottom. GJC never requests these reports. `CSI 1;<modifier> R` is still delivered as modified F3.
+
+- Image fallback text strips ANSI escapes, newlines, bidi marks, and other non-tab controls from the filename and media type before they are painted. Tab characters stay.
+
 ## [0.19.3] - 2026-11-03
 
 ### Fixed

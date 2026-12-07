@@ -10,6 +10,14 @@ import * as path from "node:path";
 
 const root = path.resolve(import.meta.dir, "..", "..", "..");
 const agentDir = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-acp-conformance-"));
+/**
+ * Under `conformance:run` (its `GJC_ACP_CONFORMANCE_AGENT_DIRS`), the agent directory is recorded there
+ * and left to the run: the session hosts and SDK broker the ACP child launches in it are detached and
+ * outlive this process, which the upstream runner kills 1.5 s after SIGTERM, so the run closes them
+ * through that directory's broker after the suite and then removes it.
+ */
+const agentDirRecords = process.env.GJC_ACP_CONFORMANCE_AGENT_DIRS?.trim();
+if (agentDirRecords) await Bun.write(path.join(agentDirRecords, path.basename(agentDir)), agentDir);
 let child: ReturnType<typeof Bun.spawn> | undefined;
 let server: ReturnType<typeof Bun.serve> | undefined;
 
@@ -61,7 +69,7 @@ function textCompletion(text: string): string {
 async function cleanup(code = 0): Promise<never> {
 	server?.stop(true);
 	if (child && child.exitCode === null) child.kill();
-	await fs.rm(agentDir, { recursive: true, force: true });
+	if (!agentDirRecords) await fs.rm(agentDir, { recursive: true, force: true });
 	process.exit(code);
 }
 

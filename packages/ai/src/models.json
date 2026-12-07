@@ -749,7 +749,14 @@
       "provider": "amazon-bedrock",
       "reasoning": true,
       "thinking": {
-        "maxLevel": "high",
+        "levels": [
+          "minimal",
+          "low",
+          "medium",
+          "high",
+          "max"
+        ],
+        "maxLevel": "max",
         "minLevel": "minimal",
         "mode": "anthropic-adaptive"
       }
@@ -757,6 +764,9 @@
     "anthropic.claude-fable-5-1": {
       "api": "bedrock-converse-stream",
       "baseUrl": "https://bedrock-runtime.us-east-1.amazonaws.com",
+      "compat": {
+        "toolChoiceSupport": "auto"
+      },
       "contextWindow": 1000000,
       "cost": {
         "cacheRead": 0.25,
@@ -774,7 +784,14 @@
       "provider": "amazon-bedrock",
       "reasoning": true,
       "thinking": {
-        "maxLevel": "high",
+        "levels": [
+          "minimal",
+          "low",
+          "medium",
+          "high",
+          "max"
+        ],
+        "maxLevel": "max",
         "minLevel": "minimal",
         "mode": "anthropic-adaptive"
       }
@@ -1802,32 +1819,14 @@
       "provider": "amazon-bedrock",
       "reasoning": true,
       "thinking": {
-        "maxLevel": "high",
-        "minLevel": "minimal",
-        "mode": "anthropic-adaptive"
-      }
-    },
-    "eu.anthropic.claude-fable-5-1": {
-      "api": "bedrock-converse-stream",
-      "baseUrl": "https://bedrock-runtime.us-east-1.amazonaws.com",
-      "contextWindow": 1000000,
-      "cost": {
-        "cacheRead": 0.25,
-        "cacheWrite": 12.5,
-        "input": 10,
-        "output": 50
-      },
-      "id": "eu.anthropic.claude-fable-5-1",
-      "input": [
-        "text",
-        "image"
-      ],
-      "maxTokens": 128000,
-      "name": "Anthropic Fable 5.1 (EU)",
-      "provider": "amazon-bedrock",
-      "reasoning": true,
-      "thinking": {
-        "maxLevel": "high",
+        "levels": [
+          "minimal",
+          "low",
+          "medium",
+          "high",
+          "max"
+        ],
+        "maxLevel": "max",
         "minLevel": "minimal",
         "mode": "anthropic-adaptive"
       }
@@ -2317,7 +2316,14 @@
       "provider": "amazon-bedrock",
       "reasoning": true,
       "thinking": {
-        "maxLevel": "high",
+        "levels": [
+          "minimal",
+          "low",
+          "medium",
+          "high",
+          "max"
+        ],
+        "maxLevel": "max",
         "minLevel": "minimal",
         "mode": "anthropic-adaptive"
       }
@@ -2325,6 +2331,9 @@
     "global.anthropic.claude-fable-5-1": {
       "api": "bedrock-converse-stream",
       "baseUrl": "https://bedrock-runtime.us-east-1.amazonaws.com",
+      "compat": {
+        "toolChoiceSupport": "auto"
+      },
       "contextWindow": 1000000,
       "cost": {
         "cacheRead": 0.25,
@@ -2342,7 +2351,49 @@
       "provider": "amazon-bedrock",
       "reasoning": true,
       "thinking": {
-        "maxLevel": "high",
+        "levels": [
+          "minimal",
+          "low",
+          "medium",
+          "high",
+          "max"
+        ],
+        "maxLevel": "max",
+        "minLevel": "minimal",
+        "mode": "anthropic-adaptive"
+      }
+    },
+    "global.anthropic.claude-fable-5-2": {
+      "api": "bedrock-converse-stream",
+      "baseUrl": "https://bedrock-runtime.us-east-1.amazonaws.com",
+      "compat": {
+        "toolChoiceSupport": "auto"
+      },
+      "contextWindow": 1000000,
+      "cost": {
+        "cacheRead": 0.2,
+        "cacheWrite": 10,
+        "input": 8,
+        "output": 40
+      },
+      "id": "global.anthropic.claude-fable-5-2",
+      "input": [
+        "text",
+        "image"
+      ],
+      "maxTokens": 128000,
+      "name": "Anthropic Fable 5.2 (Global)",
+      "provider": "amazon-bedrock",
+      "reasoning": true,
+      "thinking": {
+        "levels": [
+          "minimal",
+          "low",
+          "medium",
+          "high",
+          "max"
+        ],
+        "maxLevel": "max",
         "minLevel": "minimal",
         "mode": "anthropic-adaptive"
       }
@@ -4693,7 +4744,14 @@
       "provider": "amazon-bedrock",
       "reasoning": true,
       "thinking": {
-        "maxLevel": "high",
+        "levels": [
+          "minimal",
+          "low",
+          "medium",
+          "high",
+          "max"
+        ],
+        "maxLevel": "max",
         "minLevel": "minimal",
         "mode": "anthropic-adaptive"
       }
@@ -4701,6 +4759,9 @@
     "us.anthropic.claude-fable-5-1": {
       "api": "bedrock-converse-stream",
       "baseUrl": "https://bedrock-runtime.us-east-1.amazonaws.com",
+      "compat": {
+        "toolChoiceSupport": "auto"
+      },
       "contextWindow": 1000000,
       "cost": {
         "cacheRead": 0.275,
@@ -4718,7 +4779,49 @@
       "provider": "amazon-bedrock",
       "reasoning": true,
       "thinking": {
-        "maxLevel": "high",
+        "levels": [
+          "minimal",
+          "low",
+          "medium",
+          "high",
+          "max"
+        ],
+        "maxLevel": "max",
+        "minLevel": "minimal",
+        "mode": "anthropic-adaptive"
+      }
+    },
+    "us.anthropic.claude-fable-5-2": {
+      "api": "bedrock-converse-stream",
+      "baseUrl": "https://bedrock-runtime.us-east-1.amazonaws.com",
+      "compat": {
+        "toolChoiceSupport": "auto"
+      },
+      "contextWindow": 1000000,
+      "cost": {
+        "cacheRead": 0.22,
+        "cacheWrite": 11,
+        "input": 8.8,
+        "output": 44
+      },
+      "id": "us.anthropic.claude-fable-5-2",
+      "input": [
+        "text",
+        "image"
+      ],
+      "maxTokens": 128000,
+      "name": "Anthropic Fable 5.2 (US)",
+      "provider": "amazon-bedrock",
+      "reasoning": true,
+      "thinking": {
+        "levels": [
+          "minimal",
+          "low",
+          "medium",
+          "high",
+          "max"
+        ],
+        "maxLevel": "max",
         "minLevel": "minimal",
         "mode": "anthropic-adaptive"
       }
@@ -5920,6 +6023,9 @@
     "claude-fable-5-1": {
       "api": "anthropic-messages",
       "baseUrl": "https://api.anthropic.com",
+      "compat": {
+        "toolChoiceSupport": "auto"
+      },
       "contextWindow": 1000000,
       "cost": {
         "cacheRead": 0.25,
@@ -5938,6 +6044,34 @@
       "reasoning": true,
       "thinking": {
         "maxLevel": "xhigh",
+        "minLevel": "minimal",
+        "mode": "anthropic-adaptive"
+      }
+    },
+    "claude-fable-5-2": {
+      "api": "anthropic-messages",
+      "baseUrl": "https://api.anthropic.com",
+      "compat": {
+        "toolChoiceSupport": "auto"
+      },
+      "contextWindow": 1000000,
+      "cost": {
+        "cacheRead": 0.2,
+        "cacheWrite": 10,
+        "input": 8,
+        "output": 40
+      },
+      "id": "claude-fable-5-2",
+      "input": [
+        "text",
+        "image"
+      ],
+      "maxTokens": 128000,
+      "name": "Anthropic Fable 5.2",
+      "provider": "anthropic",
+      "reasoning": true,
+      "thinking": {
+        "maxLevel": "max",
         "minLevel": "minimal",
         "mode": "anthropic-adaptive"
       }
@@ -7111,6 +7245,9 @@
     "anthropic/claude-fable-5.1": {
       "api": "anthropic-messages",
       "baseUrl": "https://gateway.ai.cloudflare.com/v1/<account>/<gateway>/anthropic",
+      "compat": {
+        "toolChoiceSupport": "auto"
+      },
       "contextWindow": 1000000,
       "cost": {
         "cacheRead": 0.25,
@@ -7125,6 +7262,34 @@
       ],
       "maxTokens": 128000,
       "name": "Anthropic Fable 5.1",
+      "provider": "cloudflare-ai-gateway",
+      "reasoning": true,
+      "thinking": {
+        "maxLevel": "xhigh",
+        "minLevel": "minimal",
+        "mode": "anthropic-adaptive"
+      }
+    },
+    "anthropic/claude-fable-5.2": {
+      "api": "anthropic-messages",
+      "baseUrl": "https://gateway.ai.cloudflare.com/v1/<account>/<gateway>/anthropic",
+      "compat": {
+        "toolChoiceSupport": "auto"
+      },
+      "contextWindow": 1000000,
+      "cost": {
+        "cacheRead": 0.2,
+        "cacheWrite": 10,
+        "input": 8,
+        "output": 40
+      },
+      "id": "anthropic/claude-fable-5.2",
+      "input": [
+        "text",
+        "image"
+      ],
+      "maxTokens": 128000,
+      "name": "Anthropic Fable 5.2",
       "provider": "cloudflare-ai-gateway",
       "reasoning": true,
       "thinking": {
@@ -15872,6 +16037,34 @@
       "provider": "github-copilot",
       "reasoning": true
     },
+    "claude-fable-5.2": {
+      "api": "openai-completions",
+      "baseUrl": "https://api.githubcopilot.com",
+      "compat": {
+        "supportsDeveloperRole": false,
+        "supportsReasoningEffort": false,
+        "supportsStore": false
+      },
+      "contextWindow": 1000000,
+      "cost": {
+        "cacheRead": 0.2,
+        "cacheWrite": 10,
+        "input": 8,
+        "output": 40
+      },
+      "headers": {
+        "User-Agent": "opencode/1.3.15"
+      },
+      "id": "claude-fable-5.2",
+      "input": [
+        "text",
+        "image"
+      ],
+      "maxTokens": 128000,
+      "name": "Anthropic Fable 5.2",
+      "provider": "github-copilot",
+      "reasoning": true
+    },
     "claude-haiku-4.5": {
       "api": "anthropic-messages",
       "baseUrl": "https://api.githubcopilot.com",
@@ -18565,6 +18758,34 @@
         "mode": "google-level"
       }
     },
+    "gemini-4-carbon": {
+      "api": "google-generative-ai",
+      "baseUrl": "https://generativelanguage.googleapis.com/v1beta",
+      "contextWindow": 1048576,
+      "cost": {
+        "cacheRead": 0.1,
+        "cacheWrite": 0,
+        "input": 2,
+        "output": 10
+      },
+      "id": "gemini-4-carbon",
+      "input": [
+        "text",
+        "image"
+      ],
+      "maxTokens": 32768,
+      "name": "Gemini 4 Carbon",
+      "output": [
+        "text"
+      ],
+      "provider": "google",
+      "reasoning": true,
+      "thinking": {
+        "maxLevel": "high",
+        "minLevel": "low",
+        "mode": "google-level"
+      }
+    },
     "gemini-flash-latest": {
       "api": "google-generative-ai",
       "baseUrl": "https://generativelanguage.googleapis.com/v1beta",
@@ -18832,931 +19053,6 @@
         "maxLevel": "high",
         "minLevel": "minimal",
         "mode": "budget"
-      }
-    }
-  },
-  "google-antigravity": {
-    "claude-opus-4-5-thinking": {
-      "api": "google-gemini-cli",
-      "baseUrl": "https://daily-cloudcode-pa.sandbox.googleapis.com",
-      "contextWindow": 200000,
-      "cost": {
-        "cacheRead": 0,
-        "cacheWrite": 0,
-        "input": 0,
-        "output": 0
-      },
-      "id": "claude-opus-4-5-thinking",
-      "input": [
-        "text",
-        "image"
-      ],
-      "maxTokens": 64000,
-      "name": "Anthropic Opus 4.5 Thinking (Antigravity)",
-      "provider": "google-antigravity",
-      "reasoning": true,
-      "thinking": {
-        "maxLevel": "high",
-        "minLevel": "minimal",
-        "mode": "budget"
-      }
-    },
-    "claude-opus-4-6-thinking": {
-      "api": "google-gemini-cli",
-      "baseUrl": "https://daily-cloudcode-pa.sandbox.googleapis.com",
-      "contextWindow": 250000,
-      "cost": {
-        "cacheRead": 0,
-        "cacheWrite": 0,
-        "input": 0,
-        "output": 0
-      },
-      "id": "claude-opus-4-6-thinking",
-      "input": [
-        "text",
-        "image"
-      ],
-      "maxTokens": 64000,
-      "name": "Anthropic Opus 4.6 (Thinking) (Antigravity)",
-      "provider": "google-antigravity",
-      "reasoning": true,
-      "thinking": {
-        "maxLevel": "high",
-        "minLevel": "minimal",
-        "mode": "budget"
-      }
-    },
-    "claude-sonnet-4-5": {
-      "api": "google-gemini-cli",
-      "baseUrl": "https://daily-cloudcode-pa.sandbox.googleapis.com",
-      "contextWindow": 1000000,
-      "cost": {
-        "cacheRead": 0,
-        "cacheWrite": 0,
-        "input": 0,
-        "output": 0
-      },
-      "id": "claude-sonnet-4-5",
-      "input": [
-        "text",
-        "image"
-      ],
-      "maxTokens": 64000,
-      "name": "Anthropic Sonnet 4.5 (latest)",
-      "provider": "google-antigravity",
-      "reasoning": true,
-      "thinking": {
-        "maxLevel": "high",
-        "minLevel": "minimal",
-        "mode": "budget"
-      }
-    },
-    "claude-sonnet-4-5-thinking": {
-      "api": "google-gemini-cli",
-      "baseUrl": "https://daily-cloudcode-pa.sandbox.googleapis.com",
-      "contextWindow": 200000,
-      "cost": {
-        "cacheRead": 0,
-        "cacheWrite": 0,
-        "input": 0,
-        "output": 0
-      },
-      "id": "claude-sonnet-4-5-thinking",
-      "input": [
-        "text",
-        "image"
-      ],
-      "maxTokens": 64000,
-      "name": "Anthropic Sonnet 4.5 Thinking (Antigravity)",
-      "provider": "google-antigravity",
-      "reasoning": true,
-      "thinking": {
-        "maxLevel": "high",
-        "minLevel": "minimal",
-        "mode": "budget"
-      }
-    },
-    "claude-sonnet-4-6": {
-      "api": "google-gemini-cli",
-      "baseUrl": "https://daily-cloudcode-pa.sandbox.googleapis.com",
-      "contextWindow": 250000,
-      "cost": {
-        "cacheRead": 0,
-        "cacheWrite": 0,
-        "input": 0,
-        "output": 0
-      },
-      "id": "claude-sonnet-4-6",
-      "input": [
-        "text",
-        "image"
-      ],
-      "maxTokens": 64000,
-      "name": "Anthropic Sonnet 4.6",
-      "provider": "google-antigravity",
-      "reasoning": true,
-      "thinking": {
-        "maxLevel": "high",
-        "minLevel": "minimal",
-        "mode": "budget"
-      }
-    },
-    "claude-sonnet-4-6-thinking": {
-      "api": "google-gemini-cli",
-      "baseUrl": "https://daily-cloudcode-pa.sandbox.googleapis.com",
-      "contextWindow": 1000000,
-      "cost": {
-        "cacheRead": 0,
-        "cacheWrite": 0,
-        "input": 0,
-        "output": 0
-      },
-      "id": "claude-sonnet-4-6-thinking",
-      "input": [
-        "text",
-        "image"
-      ],
-      "maxTokens": 128000,
-      "name": "Anthropic Sonnet 4.6 Thinking (Antigravity)",
-      "provider": "google-antigravity",
-      "reasoning": true,
-      "thinking": {
-        "maxLevel": "high",
-        "minLevel": "minimal",
-        "mode": "budget"
-      }
-    },
-    "gemini-2.5-flash": {
-      "api": "google-gemini-cli",
-      "baseUrl": "https://daily-cloudcode-pa.sandbox.googleapis.com",
-      "contextWindow": 1048576,
-      "cost": {
-        "cacheRead": 0,
-        "cacheWrite": 0,
-        "input": 0,
-        "output": 0
-      },
-      "id": "gemini-2.5-flash",
-      "input": [
-        "text",
-        "image"
-      ],
-      "maxTokens": 65535,
-      "name": "Gemini 2.5 Flash",
-      "provider": "google-antigravity",
-      "reasoning": true,
-      "thinking": {
-        "maxLevel": "high",
-        "minLevel": "minimal",
-        "mode": "budget"
-      }
-    },
-    "gemini-2.5-flash-lite": {
-      "api": "google-gemini-cli",
-      "baseUrl": "https://daily-cloudcode-pa.sandbox.googleapis.com",
-      "contextWindow": 1048576,
-      "cost": {
-        "cacheRead": 0,
-        "cacheWrite": 0,
-        "input": 0,
-        "output": 0
-      },
-      "id": "gemini-2.5-flash-lite",
-      "input": [
-        "text",
-        "image"
-      ],
-      "maxTokens": 65535,
-      "name": "Gemini 2.5 Flash-Lite",
-      "provider": "google-antigravity",
-      "reasoning": true,
-      "thinking": {
-        "maxLevel": "high",
-        "minLevel": "minimal",
-        "mode": "budget"
-      }
-    },
-    "gemini-2.5-flash-thinking": {
-      "api": "google-gemini-cli",
-      "baseUrl": "https://daily-cloudcode-pa.sandbox.googleapis.com",
-      "contextWindow": 1048576,
-      "cost": {
-        "cacheRead": 0,
-        "cacheWrite": 0,
-        "input": 0,
-        "output": 0
-      },
-      "id": "gemini-2.5-flash-thinking",
-      "input": [
-        "text",
-        "image"
-      ],
-      "maxTokens": 65535,
-      "name": "Gemini 2.5 Flash (Thinking) (Antigravity)",
-      "provider": "google-antigravity",
-      "reasoning": true,
-      "thinking": {
-        "maxLevel": "high",
-        "minLevel": "minimal",
-        "mode": "budget"
-      }
-    },
-    "gemini-2.5-pro": {
-      "api": "google-gemini-cli",
-      "baseUrl": "https://daily-cloudcode-pa.sandbox.googleapis.com",
-      "contextWindow": 1048576,
-      "cost": {
-        "cacheRead": 0,
-        "cacheWrite": 0,
-        "input": 0,
-        "output": 0
-      },
-      "id": "gemini-2.5-pro",
-      "input": [
-        "text",
-        "image"
-      ],
-      "maxTokens": 65536,
-      "name": "Gemini 2.5 Pro",
-      "provider": "google-antigravity",
-      "reasoning": true,
-      "thinking": {
-        "maxLevel": "high",
-        "minLevel": "minimal",
-        "mode": "budget"
-      }
-    },
-    "gemini-3-flash": {
-      "api": "google-gemini-cli",
-      "baseUrl": "https://daily-cloudcode-pa.sandbox.googleapis.com",
-      "contextWindow": 1048576,
-      "cost": {
-        "cacheRead": 0,
-        "cacheWrite": 0,
-        "input": 0,
-        "output": 0
-      },
-      "id": "gemini-3-flash",
-      "input": [
-        "text",
-        "image"
-      ],
-      "maxTokens": 65536,
-      "name": "Gemini 3 Flash",
-      "provider": "google-antigravity",
-      "reasoning": true,
-      "thinking": {
-        "maxLevel": "high",
-        "minLevel": "minimal",
-        "mode": "google-level"
-      }
-    },
-    "gemini-3-flash-agent": {
-      "api": "google-gemini-cli",
-      "baseUrl": "https://daily-cloudcode-pa.sandbox.googleapis.com",
-      "contextWindow": 1048576,
-      "cost": {
-        "cacheRead": 0,
-        "cacheWrite": 0,
-        "input": 0,
-        "output": 0
-      },
-      "id": "gemini-3-flash-agent",
-      "input": [
-        "text",
-        "image"
-      ],
-      "maxTokens": 65536,
-      "name": "Gemini 3.5 Flash (High) (Antigravity)",
-      "provider": "google-antigravity",
-      "reasoning": true,
-      "thinking": {
-        "maxLevel": "high",
-        "minLevel": "minimal",
-        "mode": "google-level"
-      }
-    },
-    "gemini-3-pro-high": {
-      "api": "google-gemini-cli",
-      "baseUrl": "https://daily-cloudcode-pa.sandbox.googleapis.com",
-      "contextWindow": 1048576,
-      "cost": {
-        "cacheRead": 0,
-        "cacheWrite": 0,
-        "input": 0,
-        "output": 0
-      },
-      "id": "gemini-3-pro-high",
-      "input": [
-        "text",
-        "image"
-      ],
-      "maxTokens": 65535,
-      "name": "Gemini 3 Pro (High) (Antigravity)",
-      "provider": "google-antigravity",
-      "reasoning": true,
-      "thinking": {
-        "levels": [
-          "low",
-          "high"
-        ],
-        "maxLevel": "high",
-        "minLevel": "low",
-        "mode": "google-level"
-      }
-    },
-    "gemini-3-pro-low": {
-      "api": "google-gemini-cli",
-      "baseUrl": "https://daily-cloudcode-pa.sandbox.googleapis.com",
-      "contextWindow": 1048576,
-      "cost": {
-        "cacheRead": 0,
-        "cacheWrite": 0,
-        "input": 0,
-        "output": 0
-      },
-      "id": "gemini-3-pro-low",
-      "input": [
-        "text",
-        "image"
-      ],
-      "maxTokens": 65535,
-      "name": "Gemini 3 Pro (Low) (Antigravity)",
-      "provider": "google-antigravity",
-      "reasoning": true,
-      "thinking": {
-        "levels": [
-          "low",
-          "high"
-        ],
-        "maxLevel": "high",
-        "minLevel": "low",
-        "mode": "google-level"
-      }
-    },
-    "gemini-3.1-flash-image": {
-      "api": "google-gemini-cli",
-      "baseUrl": "https://daily-cloudcode-pa.sandbox.googleapis.com",
-      "contextWindow": 200000,
-      "cost": {
-        "cacheRead": 0,
-        "cacheWrite": 0,
-        "input": 0,
-        "output": 0
-      },
-      "id": "gemini-3.1-flash-image",
-      "input": [
-        "text"
-      ],
-      "maxTokens": 64000,
-      "name": "Gemini 3.1 Flash Image (Antigravity)",
-      "provider": "google-antigravity",
-      "reasoning": false
-    },
-    "gemini-3.1-flash-lite": {
-      "api": "google-gemini-cli",
-      "baseUrl": "https://daily-cloudcode-pa.sandbox.googleapis.com",
-      "contextWindow": 1048576,
-      "cost": {
-        "cacheRead": 0,
-        "cacheWrite": 0,
-        "input": 0,
-        "output": 0
-      },
-      "id": "gemini-3.1-flash-lite",
-      "input": [
-        "text",
-        "image"
-      ],
-      "maxTokens": 65535,
-      "name": "Gemini 3.1 Flash Lite",
-      "provider": "google-antigravity",
-      "reasoning": true,
-      "thinking": {
-        "maxLevel": "high",
-        "minLevel": "minimal",
-        "mode": "google-level"
-      }
-    },
-    "gemini-3.1-pro-low": {
-      "api": "google-gemini-cli",
-      "baseUrl": "https://daily-cloudcode-pa.sandbox.googleapis.com",
-      "contextWindow": 1048576,
-      "cost": {
-        "cacheRead": 0,
-        "cacheWrite": 0,
-        "input": 0,
-        "output": 0
-      },
-      "id": "gemini-3.1-pro-low",
-      "input": [
-        "text",
-        "image"
-      ],
-      "maxTokens": 65535,
-      "name": "Gemini 3.1 Pro (Low) (Antigravity)",
-      "provider": "google-antigravity",
-      "reasoning": true,
-      "thinking": {
-        "levels": [
-          "low",
-          "high"
-        ],
-        "maxLevel": "high",
-        "minLevel": "low",
-        "mode": "google-level"
-      }
-    },
-    "gemini-3.5-flash-extra-low": {
-      "api": "google-gemini-cli",
-      "baseUrl": "https://daily-cloudcode-pa.sandbox.googleapis.com",
-      "contextWindow": 1048576,
-      "cost": {
-        "cacheRead": 0,
-        "cacheWrite": 0,
-        "input": 0,
-        "output": 0
-      },
-      "id": "gemini-3.5-flash-extra-low",
-      "input": [
-        "text",
-        "image"
-      ],
-      "maxTokens": 65536,
-      "name": "Gemini 3.5 Flash (Low) (Antigravity)",
-      "provider": "google-antigravity",
-      "reasoning": true,
-      "thinking": {
-        "maxLevel": "high",
-        "minLevel": "minimal",
-        "mode": "google-level"
-      }
-    },
-    "gemini-3.5-flash-low": {
-      "api": "google-gemini-cli",
-      "baseUrl": "https://daily-cloudcode-pa.sandbox.googleapis.com",
-      "contextWindow": 1048576,
-      "cost": {
-        "cacheRead": 0,
-        "cacheWrite": 0,
-        "input": 0,
-        "output": 0
-      },
-      "id": "gemini-3.5-flash-low",
-      "input": [
-        "text",
-        "image"
-      ],
-      "maxTokens": 65536,
-      "name": "Gemini 3.5 Flash (Medium) (Antigravity)",
-      "provider": "google-antigravity",
-      "reasoning": true,
-      "thinking": {
-        "maxLevel": "high",
-        "minLevel": "minimal",
-        "mode": "google-level"
-      }
-    },
-    "gemini-3.6-flash-high": {
-      "api": "google-gemini-cli",
-      "baseUrl": "https://daily-cloudcode-pa.sandbox.googleapis.com",
-      "contextWindow": 1048576,
-      "cost": {
-        "cacheRead": 0,
-        "cacheWrite": 0,
-        "input": 0,
-        "output": 0
-      },
-      "id": "gemini-3.6-flash-high",
-      "input": [
-        "text",
-        "image"
-      ],
-      "maxTokens": 65536,
-      "name": "Gemini 3.6 Flash (High) (Antigravity)",
-      "provider": "google-antigravity",
-      "reasoning": true,
-      "thinking": {
-        "maxLevel": "high",
-        "minLevel": "minimal",
-        "mode": "google-level"
-      }
-    },
-    "gemini-3.6-flash-low": {
-      "api": "google-gemini-cli",
-      "baseUrl": "https://daily-cloudcode-pa.sandbox.googleapis.com",
-      "contextWindow": 1048576,
-      "cost": {
-        "cacheRead": 0,
-        "cacheWrite": 0,
-        "input": 0,
-        "output": 0
-      },
-      "id": "gemini-3.6-flash-low",
-      "input": [
-        "text",
-        "image"
-      ],
-      "maxTokens": 65536,
-      "name": "Gemini 3.6 Flash (Low) (Antigravity)",
-      "provider": "google-antigravity",
-      "reasoning": true,
-      "thinking": {
-        "maxLevel": "high",
-        "minLevel": "minimal",
-        "mode": "google-level"
-      }
-    },
-    "gemini-3.6-flash-medium": {
-      "api": "google-gemini-cli",
-      "baseUrl": "https://daily-cloudcode-pa.sandbox.googleapis.com",
-      "contextWindow": 1048576,
-      "cost": {
-        "cacheRead": 0,
-        "cacheWrite": 0,
-        "input": 0,
-        "output": 0
-      },
-      "id": "gemini-3.6-flash-medium",
-      "input": [
-        "text",
-        "image"
-      ],
-      "maxTokens": 65536,
-      "name": "Gemini 3.6 Flash (Medium) (Antigravity)",
-      "provider": "google-antigravity",
-      "reasoning": true,
-      "thinking": {
-        "maxLevel": "high",
-        "minLevel": "minimal",
-        "mode": "google-level"
-      }
-    },
-    "gemini-3.6-flash-tiered": {
-      "api": "google-gemini-cli",
-      "baseUrl": "https://daily-cloudcode-pa.sandbox.googleapis.com",
-      "contextWindow": 1048576,
-      "cost": {
-        "cacheRead": 0,
-        "cacheWrite": 0,
-        "input": 0,
-        "output": 0
-      },
-      "id": "gemini-3.6-flash-tiered",
-      "input": [
-        "text",
-        "image"
-      ],
-      "maxTokens": 65536,
-      "name": "gemini-3.6-flash-tiered",
-      "provider": "google-antigravity",
-      "reasoning": true,
-      "thinking": {
-        "maxLevel": "high",
-        "minLevel": "minimal",
-        "mode": "google-level"
-      }
-    },
-    "gemini-3.7-flash-tiered": {
-      "api": "google-gemini-cli",
-      "baseUrl": "https://daily-cloudcode-pa.sandbox.googleapis.com",
-      "contextWindow": 1048576,
-      "cost": {
-        "cacheRead": 0,
-        "cacheWrite": 0,
-        "input": 0,
-        "output": 0
-      },
-      "id": "gemini-3.7-flash-tiered",
-      "input": [
-        "text",
-        "image"
-      ],
-      "maxTokens": 65536,
-      "name": "gemini-3.7-flash-tiered",
-      "provider": "google-antigravity",
-      "reasoning": true,
-      "thinking": {
-        "maxLevel": "high",
-        "minLevel": "low",
-        "mode": "google-level"
-      }
-    },
-    "gemini-pro-agent": {
-      "api": "google-gemini-cli",
-      "baseUrl": "https://daily-cloudcode-pa.sandbox.googleapis.com",
-      "contextWindow": 1048576,
-      "cost": {
-        "cacheRead": 0,
-        "cacheWrite": 0,
-        "input": 0,
-        "output": 0
-      },
-      "id": "gemini-pro-agent",
-      "input": [
-        "text",
-        "image"
-      ],
-      "maxTokens": 65535,
-      "name": "Gemini 3.1 Pro (High) (Antigravity)",
-      "provider": "google-antigravity",
-      "reasoning": true,
-      "thinking": {
-        "maxLevel": "high",
-        "minLevel": "minimal",
-        "mode": "budget"
-      }
-    },
-    "gpt-oss-120b-medium": {
-      "api": "google-gemini-cli",
-      "baseUrl": "https://daily-cloudcode-pa.sandbox.googleapis.com",
-      "contextWindow": 131072,
-      "cost": {
-        "cacheRead": 0,
-        "cacheWrite": 0,
-        "input": 0,
-        "output": 0
-      },
-      "id": "gpt-oss-120b-medium",
-      "input": [
-        "text"
-      ],
-      "maxTokens": 32768,
-      "name": "GPT-OSS 120B (Medium) (Antigravity)",
-      "provider": "google-antigravity",
-      "reasoning": true,
-      "thinking": {
-        "maxLevel": "high",
-        "minLevel": "minimal",
-        "mode": "budget"
-      }
-    },
-    "tab_flash_lite_preview": {
-      "api": "google-gemini-cli",
-      "baseUrl": "https://daily-cloudcode-pa.sandbox.googleapis.com",
-      "contextWindow": 16384,
-      "cost": {
-        "cacheRead": 0,
-        "cacheWrite": 0,
-        "input": 0,
-        "output": 0
-      },
-      "id": "tab_flash_lite_preview",
-      "input": [
-        "text"
-      ],
-      "maxTokens": 4096,
-      "name": "tab_flash_lite_preview",
-      "provider": "google-antigravity",
-      "reasoning": false
-    },
-    "tab_jump_flash_lite_preview": {
-      "api": "google-gemini-cli",
-      "baseUrl": "https://daily-cloudcode-pa.sandbox.googleapis.com",
-      "contextWindow": 16384,
-      "cost": {
-        "cacheRead": 0,
-        "cacheWrite": 0,
-        "input": 0,
-        "output": 0
-      },
-      "id": "tab_jump_flash_lite_preview",
-      "input": [
-        "text"
-      ],
-      "maxTokens": 4096,
-      "name": "tab_jump_flash_lite_preview",
-      "provider": "google-antigravity",
-      "reasoning": false
-    }
-  },
-  "google-gemini-cli": {
-    "gemini-2.0-flash": {
-      "api": "google-gemini-cli",
-      "baseUrl": "https://cloudcode-pa.googleapis.com",
-      "contextWindow": 1048576,
-      "cost": {
-        "cacheRead": 0,
-        "cacheWrite": 0,
-        "input": 0,
-        "output": 0
-      },
-      "id": "gemini-2.0-flash",
-      "input": [
-        "text",
-        "image"
-      ],
-      "maxTokens": 8192,
-      "name": "Gemini 2.0 Flash",
-      "provider": "google-gemini-cli",
-      "reasoning": false
-    },
-    "gemini-2.5-flash": {
-      "api": "google-gemini-cli",
-      "baseUrl": "https://cloudcode-pa.googleapis.com",
-      "contextWindow": 1048576,
-      "cost": {
-        "cacheRead": 0,
-        "cacheWrite": 0,
-        "input": 0,
-        "output": 0
-      },
-      "id": "gemini-2.5-flash",
-      "input": [
-        "text",
-        "image"
-      ],
-      "maxTokens": 65536,
-      "name": "Gemini 2.5 Flash",
-      "provider": "google-gemini-cli",
-      "reasoning": true,
-      "thinking": {
-        "maxLevel": "high",
-        "minLevel": "minimal",
-        "mode": "budget"
-      }
-    },
-    "gemini-2.5-pro": {
-      "api": "google-gemini-cli",
-      "baseUrl": "https://cloudcode-pa.googleapis.com",
-      "contextWindow": 1048576,
-      "cost": {
-        "cacheRead": 0,
-        "cacheWrite": 0,
-        "input": 0,
-        "output": 0
-      },
-      "id": "gemini-2.5-pro",
-      "input": [
-        "text",
-        "image"
-      ],
-      "maxTokens": 65536,
-      "name": "Gemini 2.5 Pro",
-      "provider": "google-gemini-cli",
-      "reasoning": true,
-      "thinking": {
-        "maxLevel": "high",
-        "minLevel": "minimal",
-        "mode": "budget"
-      }
-    },
-    "gemini-3-flash-preview": {
-      "api": "google-gemini-cli",
-      "baseUrl": "https://cloudcode-pa.googleapis.com",
-      "contextWindow": 1048576,
-      "cost": {
-        "cacheRead": 0,
-        "cacheWrite": 0,
-        "input": 0,
-        "output": 0
-      },
-      "id": "gemini-3-flash-preview",
-      "input": [
-        "text",
-        "image"
-      ],
-      "maxTokens": 65536,
-      "name": "Gemini 3 Flash Preview",
-      "provider": "google-gemini-cli",
-      "reasoning": true,
-      "thinking": {
-        "maxLevel": "high",
-        "minLevel": "minimal",
-        "mode": "google-level"
-      }
-    },
-    "gemini-3-pro-preview": {
-      "api": "google-gemini-cli",
-      "baseUrl": "https://cloudcode-pa.googleapis.com",
-      "contextWindow": 1000000,
-      "cost": {
-        "cacheRead": 0,
-        "cacheWrite": 0,
-        "input": 0,
-        "output": 0
-      },
-      "id": "gemini-3-pro-preview",
-      "input": [
-        "text",
-        "image"
-      ],
-      "maxTokens": 64000,
-      "name": "Gemini 3 Pro Preview",
-      "provider": "google-gemini-cli",
-      "reasoning": true,
-      "thinking": {
-        "levels": [
-          "low",
-          "high"
-        ],
-        "maxLevel": "high",
-        "minLevel": "low",
-        "mode": "google-level"
-      }
-    },
-    "gemini-3.1-flash-lite-preview": {
-      "api": "google-gemini-cli",
-      "baseUrl": "https://cloudcode-pa.googleapis.com",
-      "contextWindow": 1048576,
-      "cost": {
-        "cacheRead": 0,
-        "cacheWrite": 0,
-        "input": 0,
-        "output": 0
-      },
-      "id": "gemini-3.1-flash-lite-preview",
-      "input": [
-        "text",
-        "image"
-      ],
-      "maxTokens": 65536,
-      "name": "Gemini 3.1 Flash Lite Preview",
-      "provider": "google-gemini-cli",
-      "reasoning": true,
-      "thinking": {
-        "maxLevel": "high",
-        "minLevel": "minimal",
-        "mode": "google-level"
-      }
-    },
-    "gemini-3.1-pro-preview": {
-      "api": "google-gemini-cli",
-      "baseUrl": "https://cloudcode-pa.googleapis.com",
-      "contextWindow": 1048576,
-      "cost": {
-        "cacheRead": 0,
-        "cacheWrite": 0,
-        "input": 0,
-        "output": 0
-      },
-      "id": "gemini-3.1-pro-preview",
-      "input": [
-        "text",
-        "image"
-      ],
-      "maxTokens": 65536,
-      "name": "Gemini 3.1 Pro Preview",
-      "provider": "google-gemini-cli",
-      "reasoning": true,
-      "thinking": {
-        "levels": [
-          "low",
-          "high"
-        ],
-        "maxLevel": "high",
-        "minLevel": "low",
-        "mode": "google-level"
-      }
-    },
-    "gemini-3.5-flash": {
-      "api": "google-gemini-cli",
-      "baseUrl": "https://cloudcode-pa.googleapis.com",
-      "contextWindow": 1048576,
-      "cost": {
-        "cacheRead": 0.15,
-        "cacheWrite": 0,
-        "input": 1.5,
-        "output": 9
-      },
-      "id": "gemini-3.5-flash",
-      "input": [
-        "text",
-        "image"
-      ],
-      "maxTokens": 65536,
-      "name": "Gemini 3.5 Flash",
-      "provider": "google-gemini-cli",
-      "reasoning": true,
-      "thinking": {
-        "maxLevel": "high",
-        "minLevel": "minimal",
-        "mode": "google-level"
-      }
-    },
-    "gemini-3.7-flash": {
-      "api": "google-gemini-cli",
-      "baseUrl": "https://cloudcode-pa.googleapis.com",
-      "contextWindow": 1048576,
-      "cost": {
-        "cacheRead": 0.075,
-        "cacheWrite": 0,
-        "input": 0.75,
-        "output": 3.75
-      },
-      "id": "gemini-3.7-flash",
-      "input": [
-        "text",
-        "image"
-      ],
-      "maxTokens": 65536,
-      "name": "Gemini 3.7 Flash",
-      "provider": "google-gemini-cli",
-      "reasoning": true,
-      "thinking": {
-        "maxLevel": "high",
-        "minLevel": "low",
-        "mode": "google-level"
       }
     }
   },
@@ -20068,6 +19364,34 @@
           "low",
           "high"
         ],
+        "maxLevel": "high",
+        "minLevel": "low",
+        "mode": "google-level"
+      }
+    },
+    "gemini-4-carbon": {
+      "api": "google-vertex",
+      "baseUrl": "https://{location}-aiplatform.googleapis.com",
+      "contextWindow": 1048576,
+      "cost": {
+        "cacheRead": 0.1,
+        "cacheWrite": 0,
+        "input": 2,
+        "output": 10
+      },
+      "id": "gemini-4-carbon",
+      "input": [
+        "text",
+        "image"
+      ],
+      "maxTokens": 65536,
+      "name": "Gemini 4 Carbon",
+      "output": [
+        "text"
+      ],
+      "provider": "google-vertex",
+      "reasoning": true,
+      "thinking": {
         "maxLevel": "high",
         "minLevel": "low",
         "mode": "google-level"
@@ -21694,6 +21018,31 @@
       ],
       "maxTokens": 128000,
       "name": "Anthropic: Anthropic Fable 5.1 ($$$$)",
+      "provider": "kilo",
+      "reasoning": true,
+      "thinking": {
+        "maxLevel": "xhigh",
+        "minLevel": "minimal",
+        "mode": "effort"
+      }
+    },
+    "anthropic/claude-fable-5.2": {
+      "api": "openai-completions",
+      "baseUrl": "https://api.kilo.ai/api/gateway",
+      "contextWindow": 1000000,
+      "cost": {
+        "cacheRead": 0.19999999999999998,
+        "cacheWrite": 10,
+        "input": 8,
+        "output": 40
+      },
+      "id": "anthropic/claude-fable-5.2",
+      "input": [
+        "text",
+        "image"
+      ],
+      "maxTokens": 128000,
+      "name": "Anthropic: Anthropic Fable 5.2",
       "provider": "kilo",
       "reasoning": true,
       "thinking": {
@@ -28839,6 +28188,156 @@
       ],
       "maxTokens": 128000,
       "name": "OpenAI: GPT-6.1 Terra Pro",
+      "provider": "kilo",
+      "reasoning": true,
+      "thinking": {
+        "maxLevel": "xhigh",
+        "minLevel": "minimal",
+        "mode": "effort"
+      }
+    },
+    "openai/gpt-6.2-astra": {
+      "api": "openai-completions",
+      "baseUrl": "https://api.kilo.ai/api/gateway",
+      "contextWindow": 1050000,
+      "cost": {
+        "cacheRead": 0.7999999999999999,
+        "cacheWrite": 20,
+        "input": 16,
+        "output": 60
+      },
+      "id": "openai/gpt-6.2-astra",
+      "input": [
+        "text",
+        "image"
+      ],
+      "maxTokens": 128000,
+      "name": "OpenAI: GPT-6.2 Astra ($$$$)",
+      "provider": "kilo",
+      "reasoning": true,
+      "thinking": {
+        "maxLevel": "max",
+        "minLevel": "low",
+        "mode": "effort"
+      }
+    },
+    "openai/gpt-6.2-astra-fast": {
+      "api": "openai-completions",
+      "baseUrl": "https://api.kilo.ai/api/gateway",
+      "contextWindow": 1050000,
+      "cost": {
+        "cacheRead": 0.39999999999999997,
+        "cacheWrite": 10,
+        "input": 8,
+        "output": 40
+      },
+      "id": "openai/gpt-6.2-astra-fast",
+      "input": [
+        "text",
+        "image"
+      ],
+      "maxTokens": 128000,
+      "name": "OpenAI: GPT-6.2 Astra (Fast)",
+      "provider": "kilo",
+      "reasoning": true,
+      "thinking": {
+        "maxLevel": "xhigh",
+        "minLevel": "minimal",
+        "mode": "effort"
+      }
+    },
+    "openai/gpt-6.2-astra-pro": {
+      "api": "openai-completions",
+      "baseUrl": "https://api.kilo.ai/api/gateway",
+      "contextWindow": 1050000,
+      "cost": {
+        "cacheRead": 0.7999999999999999,
+        "cacheWrite": 20,
+        "input": 16,
+        "output": 60
+      },
+      "id": "openai/gpt-6.2-astra-pro",
+      "input": [
+        "text",
+        "image"
+      ],
+      "maxTokens": 128000,
+      "name": "OpenAI: GPT-6.2 Astra Pro ($$$$)",
+      "provider": "kilo",
+      "reasoning": true,
+      "thinking": {
+        "maxLevel": "xhigh",
+        "minLevel": "minimal",
+        "mode": "effort"
+      }
+    },
+    "openai/gpt-6.2-sol": {
+      "api": "openai-completions",
+      "baseUrl": "https://api.kilo.ai/api/gateway",
+      "contextWindow": 1050000,
+      "cost": {
+        "cacheRead": 0.19999999999999998,
+        "cacheWrite": 5,
+        "input": 4,
+        "output": 15
+      },
+      "id": "openai/gpt-6.2-sol",
+      "input": [
+        "text",
+        "image"
+      ],
+      "maxTokens": 128000,
+      "name": "OpenAI: GPT-6.2 Sol (new)",
+      "provider": "kilo",
+      "reasoning": true,
+      "thinking": {
+        "maxLevel": "max",
+        "minLevel": "low",
+        "mode": "effort"
+      }
+    },
+    "openai/gpt-6.2-sol-fast": {
+      "api": "openai-completions",
+      "baseUrl": "https://api.kilo.ai/api/gateway",
+      "contextWindow": 1050000,
+      "cost": {
+        "cacheRead": 0.09999999999999999,
+        "cacheWrite": 2.5,
+        "input": 2,
+        "output": 10
+      },
+      "id": "openai/gpt-6.2-sol-fast",
+      "input": [
+        "text",
+        "image"
+      ],
+      "maxTokens": 128000,
+      "name": "OpenAI: GPT-6.2 Sol (Fast)",
+      "provider": "kilo",
+      "reasoning": true,
+      "thinking": {
+        "maxLevel": "xhigh",
+        "minLevel": "minimal",
+        "mode": "effort"
+      }
+    },
+    "openai/gpt-6.2-sol-pro": {
+      "api": "openai-completions",
+      "baseUrl": "https://api.kilo.ai/api/gateway",
+      "contextWindow": 1050000,
+      "cost": {
+        "cacheRead": 0.19999999999999998,
+        "cacheWrite": 5,
+        "input": 4,
+        "output": 15
+      },
+      "id": "openai/gpt-6.2-sol-pro",
+      "input": [
+        "text",
+        "image"
+      ],
+      "maxTokens": 128000,
+      "name": "OpenAI: GPT-6.2 Sol Pro",
       "provider": "kilo",
       "reasoning": true,
       "thinking": {
@@ -69883,6 +69382,81 @@
         "mode": "effort"
       }
     },
+    "gpt-6.2-astra": {
+      "api": "openai-responses",
+      "applyPatchToolType": "freeform",
+      "baseUrl": "",
+      "compat": {
+        "supportsUltrafastTier": true
+      },
+      "contextWindow": 1050000,
+      "cost": {
+        "cacheRead": 0.4,
+        "cacheWrite": 10,
+        "input": 8,
+        "output": 40
+      },
+      "id": "gpt-6.2-astra",
+      "input": [
+        "text",
+        "image"
+      ],
+      "longContextPricing": {
+        "cost": {
+          "cacheRead": 0.8,
+          "cacheWrite": 20,
+          "input": 16,
+          "output": 60
+        },
+        "threshold": 272000
+      },
+      "maxTokens": 128000,
+      "name": "GPT-6.2 Astra",
+      "provider": "openai",
+      "reasoning": true,
+      "thinking": {
+        "maxLevel": "max",
+        "minLevel": "low",
+        "mode": "effort"
+      }
+    },
+    "gpt-6.2-sol": {
+      "api": "openai-responses",
+      "baseUrl": "",
+      "compat": {
+        "supportsUltrafastTier": true
+      },
+      "contextWindow": 1050000,
+      "cost": {
+        "cacheRead": 0.1,
+        "cacheWrite": 2.5,
+        "input": 2,
+        "output": 10
+      },
+      "id": "gpt-6.2-sol",
+      "input": [
+        "text",
+        "image"
+      ],
+      "longContextPricing": {
+        "cost": {
+          "cacheRead": 0.2,
+          "cacheWrite": 5,
+          "input": 4,
+          "output": 15
+        },
+        "threshold": 272000
+      },
+      "maxTokens": 128000,
+      "name": "GPT-6.2 Sol",
+      "provider": "openai",
+      "reasoning": true,
+      "thinking": {
+        "maxLevel": "max",
+        "minLevel": "low",
+        "mode": "effort"
+      }
+    },
     "gpt-daybreak-blue-latest": {
       "api": "openai-responses",
       "baseUrl": "",
@@ -70856,7 +70430,6 @@
       "maxTokens": 128000,
       "name": "GPT-6 Astra",
       "preferWebsockets": true,
-      "priority": 1,
       "provider": "openai-codex",
       "reasoning": true,
       "thinking": {
@@ -71002,6 +70575,84 @@
       },
       "maxTokens": 128000,
       "name": "GPT-6.1 Terra",
+      "preferWebsockets": true,
+      "provider": "openai-codex",
+      "reasoning": true,
+      "thinking": {
+        "maxLevel": "max",
+        "minLevel": "low",
+        "mode": "effort"
+      }
+    },
+    "gpt-6.2-astra": {
+      "api": "openai-codex-responses",
+      "applyPatchToolType": "freeform",
+      "baseUrl": "https://chatgpt.com/backend-api",
+      "compat": {
+        "supportsUltrafastTier": true
+      },
+      "contextWindow": 1050000,
+      "cost": {
+        "cacheRead": 0.4,
+        "cacheWrite": 10,
+        "input": 8,
+        "output": 40
+      },
+      "id": "gpt-6.2-astra",
+      "input": [
+        "text",
+        "image"
+      ],
+      "longContextPricing": {
+        "cost": {
+          "cacheRead": 0.8,
+          "cacheWrite": 20,
+          "input": 16,
+          "output": 60
+        },
+        "threshold": 272000
+      },
+      "maxTokens": 128000,
+      "name": "GPT-6.2 Astra",
+      "preferWebsockets": true,
+      "priority": 1,
+      "provider": "openai-codex",
+      "reasoning": true,
+      "thinking": {
+        "maxLevel": "max",
+        "minLevel": "low",
+        "mode": "effort"
+      }
+    },
+    "gpt-6.2-sol": {
+      "api": "openai-codex-responses",
+      "baseUrl": "https://chatgpt.com/backend-api",
+      "compat": {
+        "supportsUltrafastTier": true
+      },
+      "contextWindow": 1050000,
+      "cost": {
+        "cacheRead": 0.1,
+        "cacheWrite": 2.5,
+        "input": 2,
+        "output": 10
+      },
+      "id": "gpt-6.2-sol",
+      "input": [
+        "text",
+        "image"
+      ],
+      "longContextPricing": {
+        "cost": {
+          "cacheRead": 0.2,
+          "cacheWrite": 5,
+          "input": 4,
+          "output": 15
+        },
+        "threshold": 272000
+      },
+      "maxTokens": 128000,
+      "name": "GPT-6.2 Sol",
       "preferWebsockets": true,
       "provider": "openai-codex",
       "reasoning": true,
@@ -72394,6 +72045,9 @@
     "claude-fable-5-1": {
       "api": "anthropic-messages",
       "baseUrl": "https://opencode.ai/zen",
+      "compat": {
+        "toolChoiceSupport": "auto"
+      },
       "contextWindow": 1000000,
       "cost": {
         "cacheRead": 0.25,
@@ -72408,6 +72062,34 @@
       ],
       "maxTokens": 128000,
       "name": "Anthropic Fable 5.1",
+      "provider": "opencode-zen",
+      "reasoning": true,
+      "thinking": {
+        "maxLevel": "xhigh",
+        "minLevel": "minimal",
+        "mode": "anthropic-adaptive"
+      }
+    },
+    "claude-fable-5-2": {
+      "api": "anthropic-messages",
+      "baseUrl": "https://opencode.ai/zen",
+      "compat": {
+        "toolChoiceSupport": "auto"
+      },
+      "contextWindow": 1000000,
+      "cost": {
+        "cacheRead": 0.2,
+        "cacheWrite": 10,
+        "input": 8,
+        "output": 40
+      },
+      "id": "claude-fable-5-2",
+      "input": [
+        "text",
+        "image"
+      ],
+      "maxTokens": 128000,
+      "name": "Anthropic Fable 5.2",
       "provider": "opencode-zen",
       "reasoning": true,
       "thinking": {
@@ -73877,6 +73559,62 @@
       },
       "compat": {
         "supportsUltrafastTier": true
+      }
+    },
+    "gpt-6.2-astra": {
+      "api": "openai-responses",
+      "baseUrl": "https://opencode.ai/zen/v1",
+      "compat": {
+        "supportsUltrafastTier": true
+      },
+      "contextWindow": 1050000,
+      "cost": {
+        "cacheRead": 0.4,
+        "cacheWrite": 10,
+        "input": 8,
+        "output": 40
+      },
+      "id": "gpt-6.2-astra",
+      "input": [
+        "text",
+        "image"
+      ],
+      "maxTokens": 128000,
+      "name": "GPT-6.2 Astra",
+      "provider": "opencode-zen",
+      "reasoning": true,
+      "thinking": {
+        "maxLevel": "max",
+        "minLevel": "low",
+        "mode": "effort"
+      }
+    },
+    "gpt-6.2-sol": {
+      "api": "openai-responses",
+      "baseUrl": "https://opencode.ai/zen/v1",
+      "compat": {
+        "supportsUltrafastTier": true
+      },
+      "contextWindow": 1050000,
+      "cost": {
+        "cacheRead": 0.1,
+        "cacheWrite": 2.5,
+        "input": 2,
+        "output": 10
+      },
+      "id": "gpt-6.2-sol",
+      "input": [
+        "text",
+        "image"
+      ],
+      "maxTokens": 128000,
+      "name": "GPT-6.2 Sol",
+      "provider": "opencode-zen",
+      "reasoning": true,
+      "thinking": {
+        "maxLevel": "max",
+        "minLevel": "low",
+        "mode": "effort"
       }
     },
     "grok-4.5": {
@@ -75492,6 +75230,56 @@
       ],
       "maxTokens": 128000,
       "name": "Anthropic: Anthropic Fable 5.1 (batch)",
+      "provider": "openrouter",
+      "reasoning": true,
+      "thinking": {
+        "maxLevel": "high",
+        "minLevel": "minimal",
+        "mode": "effort"
+      }
+    },
+    "anthropic/claude-fable-5.2": {
+      "api": "openai-completions",
+      "baseUrl": "https://openrouter.ai/api/v1",
+      "contextWindow": 1000000,
+      "cost": {
+        "cacheRead": 0.19999999999999998,
+        "cacheWrite": 10,
+        "input": 8,
+        "output": 40
+      },
+      "id": "anthropic/claude-fable-5.2",
+      "input": [
+        "text",
+        "image"
+      ],
+      "maxTokens": 128000,
+      "name": "Anthropic: Anthropic Fable 5.2",
+      "provider": "openrouter",
+      "reasoning": true,
+      "thinking": {
+        "maxLevel": "high",
+        "minLevel": "minimal",
+        "mode": "effort"
+      }
+    },
+    "anthropic/claude-fable-5.2:batch": {
+      "api": "openai-completions",
+      "baseUrl": "https://openrouter.ai/api/v1",
+      "contextWindow": 1000000,
+      "cost": {
+        "cacheRead": 0.09999999999999999,
+        "cacheWrite": 5,
+        "input": 4,
+        "output": 20
+      },
+      "id": "anthropic/claude-fable-5.2:batch",
+      "input": [
+        "text",
+        "image"
+      ],
+      "maxTokens": 128000,
+      "name": "Anthropic: Anthropic Fable 5.2 (batch)",
       "provider": "openrouter",
       "reasoning": true,
       "thinking": {
@@ -83026,6 +82814,278 @@
         "mode": "effort"
       }
     },
+    "openai/gpt-6.2-astra": {
+      "api": "openai-completions",
+      "baseUrl": "https://openrouter.ai/api/v1",
+      "contextWindow": 1050000,
+      "cost": {
+        "cacheRead": 0.39999999999999997,
+        "cacheWrite": 10,
+        "input": 8,
+        "output": 40
+      },
+      "id": "openai/gpt-6.2-astra",
+      "input": [
+        "text",
+        "image"
+      ],
+      "longContextPricing": {
+        "cost": {
+          "cacheRead": 0.7999999999999999,
+          "cacheWrite": 20,
+          "input": 16,
+          "output": 60
+        },
+        "threshold": 272000
+      },
+      "maxTokens": 128000,
+      "name": "OpenAI: GPT-6.2 Astra",
+      "provider": "openrouter",
+      "reasoning": true,
+      "thinking": {
+        "maxLevel": "max",
+        "minLevel": "low",
+        "mode": "effort"
+      }
+    },
+    "openai/gpt-6.2-astra-pro": {
+      "api": "openai-completions",
+      "baseUrl": "https://openrouter.ai/api/v1",
+      "contextWindow": 1050000,
+      "cost": {
+        "cacheRead": 0.39999999999999997,
+        "cacheWrite": 10,
+        "input": 8,
+        "output": 40
+      },
+      "id": "openai/gpt-6.2-astra-pro",
+      "input": [
+        "text",
+        "image"
+      ],
+      "longContextPricing": {
+        "cost": {
+          "cacheRead": 0.7999999999999999,
+          "cacheWrite": 20,
+          "input": 16,
+          "output": 60
+        },
+        "threshold": 272000
+      },
+      "maxTokens": 128000,
+      "name": "OpenAI: GPT-6.2 Astra Pro",
+      "provider": "openrouter",
+      "reasoning": true,
+      "thinking": {
+        "maxLevel": "high",
+        "minLevel": "minimal",
+        "mode": "effort"
+      }
+    },
+    "openai/gpt-6.2-astra-pro:batch": {
+      "api": "openai-completions",
+      "baseUrl": "https://openrouter.ai/api/v1",
+      "contextWindow": 1050000,
+      "cost": {
+        "cacheRead": 0.19999999999999998,
+        "cacheWrite": 5,
+        "input": 4,
+        "output": 20
+      },
+      "id": "openai/gpt-6.2-astra-pro:batch",
+      "input": [
+        "text",
+        "image"
+      ],
+      "longContextPricing": {
+        "cost": {
+          "cacheRead": 0.39999999999999997,
+          "cacheWrite": 10,
+          "input": 8,
+          "output": 30
+        },
+        "threshold": 272000
+      },
+      "maxTokens": 128000,
+      "name": "OpenAI: GPT-6.2 Astra Pro (batch)",
+      "provider": "openrouter",
+      "reasoning": true,
+      "thinking": {
+        "maxLevel": "high",
+        "minLevel": "minimal",
+        "mode": "effort"
+      }
+    },
+    "openai/gpt-6.2-astra:batch": {
+      "api": "openai-completions",
+      "baseUrl": "https://openrouter.ai/api/v1",
+      "contextWindow": 1050000,
+      "cost": {
+        "cacheRead": 0.19999999999999998,
+        "cacheWrite": 5,
+        "input": 4,
+        "output": 20
+      },
+      "id": "openai/gpt-6.2-astra:batch",
+      "input": [
+        "text",
+        "image"
+      ],
+      "longContextPricing": {
+        "cost": {
+          "cacheRead": 0.39999999999999997,
+          "cacheWrite": 10,
+          "input": 8,
+          "output": 30
+        },
+        "threshold": 272000
+      },
+      "maxTokens": 128000,
+      "name": "OpenAI: GPT-6.2 Astra (batch)",
+      "provider": "openrouter",
+      "reasoning": true,
+      "thinking": {
+        "maxLevel": "high",
+        "minLevel": "minimal",
+        "mode": "effort"
+      }
+    },
+    "openai/gpt-6.2-sol": {
+      "api": "openai-completions",
+      "baseUrl": "https://openrouter.ai/api/v1",
+      "contextWindow": 1050000,
+      "cost": {
+        "cacheRead": 0.09999999999999999,
+        "cacheWrite": 2.5,
+        "input": 2,
+        "output": 10
+      },
+      "id": "openai/gpt-6.2-sol",
+      "input": [
+        "text",
+        "image"
+      ],
+      "longContextPricing": {
+        "cost": {
+          "cacheRead": 0.19999999999999998,
+          "cacheWrite": 5,
+          "input": 4,
+          "output": 15
+        },
+        "threshold": 272000
+      },
+      "maxTokens": 128000,
+      "name": "OpenAI: GPT-6.2 Sol",
+      "provider": "openrouter",
+      "reasoning": true,
+      "thinking": {
+        "maxLevel": "max",
+        "minLevel": "low",
+        "mode": "effort"
+      }
+    },
+    "openai/gpt-6.2-sol-pro": {
+      "api": "openai-completions",
+      "baseUrl": "https://openrouter.ai/api/v1",
+      "contextWindow": 1050000,
+      "cost": {
+        "cacheRead": 0.09999999999999999,
+        "cacheWrite": 2.5,
+        "input": 2,
+        "output": 10
+      },
+      "id": "openai/gpt-6.2-sol-pro",
+      "input": [
+        "text",
+        "image"
+      ],
+      "longContextPricing": {
+        "cost": {
+          "cacheRead": 0.19999999999999998,
+          "cacheWrite": 5,
+          "input": 4,
+          "output": 15
+        },
+        "threshold": 272000
+      },
+      "maxTokens": 128000,
+      "name": "OpenAI: GPT-6.2 Sol Pro",
+      "provider": "openrouter",
+      "reasoning": true,
+      "thinking": {
+        "maxLevel": "high",
+        "minLevel": "minimal",
+        "mode": "effort"
+      }
+    },
+    "openai/gpt-6.2-sol-pro:batch": {
+      "api": "openai-completions",
+      "baseUrl": "https://openrouter.ai/api/v1",
+      "contextWindow": 1050000,
+      "cost": {
+        "cacheRead": 0.049999999999999996,
+        "cacheWrite": 1.25,
+        "input": 1,
+        "output": 5
+      },
+      "id": "openai/gpt-6.2-sol-pro:batch",
+      "input": [
+        "text",
+        "image"
+      ],
+      "longContextPricing": {
+        "cost": {
+          "cacheRead": 0.09999999999999999,
+          "cacheWrite": 2.5,
+          "input": 2,
+          "output": 7.5
+        },
+        "threshold": 272000
+      },
+      "maxTokens": 128000,
+      "name": "OpenAI: GPT-6.2 Sol Pro (batch)",
+      "provider": "openrouter",
+      "reasoning": true,
+      "thinking": {
+        "maxLevel": "high",
+        "minLevel": "minimal",
+        "mode": "effort"
+      }
+    },
+    "openai/gpt-6.2-sol:batch": {
+      "api": "openai-completions",
+      "baseUrl": "https://openrouter.ai/api/v1",
+      "contextWindow": 1050000,
+      "cost": {
+        "cacheRead": 0.049999999999999996,
+        "cacheWrite": 1.25,
+        "input": 1,
+        "output": 5
+      },
+      "id": "openai/gpt-6.2-sol:batch",
+      "input": [
+        "text",
+        "image"
+      ],
+      "longContextPricing": {
+        "cost": {
+          "cacheRead": 0.09999999999999999,
+          "cacheWrite": 2.5,
+          "input": 2,
+          "output": 7.5
+        },
+        "threshold": 272000
+      },
+      "maxTokens": 128000,
+      "name": "OpenAI: GPT-6.2 Sol (batch)",
+      "provider": "openrouter",
+      "reasoning": true,
+      "thinking": {
+        "maxLevel": "high",
+        "minLevel": "minimal",
+        "mode": "effort"
+      }
+    },
     "openai/gpt-audio": {
       "api": "openai-completions",
       "baseUrl": "https://openrouter.ai/api/v1",
@@ -88810,6 +88870,28 @@
         "mode": "effort"
       }
     },
+    "claude-fable-5-2": {
+      "api": "openai-completions",
+      "baseUrl": "https://api.venice.ai/api/v1",
+      "compat": {
+        "supportsUsageInStreaming": false
+      },
+      "contextWindow": 1000000,
+      "cost": {
+        "cacheRead": 0,
+        "cacheWrite": 0,
+        "input": 0,
+        "output": 0
+      },
+      "id": "claude-fable-5-2",
+      "input": [
+        "text"
+      ],
+      "maxTokens": 128000,
+      "name": "anthropic-fable-5-2",
+      "provider": "venice",
+      "reasoning": false
+    },
     "claude-opus-4-5": {
       "api": "openai-completions",
       "baseUrl": "https://api.venice.ai/api/v1",
@@ -91607,6 +91689,94 @@
       "provider": "venice",
       "reasoning": false
     },
+    "openai-gpt-62-astra": {
+      "api": "openai-completions",
+      "baseUrl": "https://api.venice.ai/api/v1",
+      "compat": {
+        "supportsUsageInStreaming": false
+      },
+      "contextWindow": 1050000,
+      "cost": {
+        "cacheRead": 0,
+        "cacheWrite": 0,
+        "input": 0,
+        "output": 0
+      },
+      "id": "openai-gpt-62-astra",
+      "input": [
+        "text"
+      ],
+      "maxTokens": 8888,
+      "name": "openai-gpt-62-astra",
+      "provider": "venice",
+      "reasoning": false
+    },
+    "openai-gpt-62-astra-pro": {
+      "api": "openai-completions",
+      "baseUrl": "https://api.venice.ai/api/v1",
+      "compat": {
+        "supportsUsageInStreaming": false
+      },
+      "contextWindow": 1050000,
+      "cost": {
+        "cacheRead": 0,
+        "cacheWrite": 0,
+        "input": 0,
+        "output": 0
+      },
+      "id": "openai-gpt-62-astra-pro",
+      "input": [
+        "text"
+      ],
+      "maxTokens": 8888,
+      "name": "openai-gpt-62-astra-pro",
+      "provider": "venice",
+      "reasoning": false
+    },
+    "openai-gpt-62-sol": {
+      "api": "openai-completions",
+      "baseUrl": "https://api.venice.ai/api/v1",
+      "compat": {
+        "supportsUsageInStreaming": false
+      },
+      "contextWindow": 1050000,
+      "cost": {
+        "cacheRead": 0,
+        "cacheWrite": 0,
+        "input": 0,
+        "output": 0
+      },
+      "id": "openai-gpt-62-sol",
+      "input": [
+        "text"
+      ],
+      "maxTokens": 8888,
+      "name": "openai-gpt-62-sol",
+      "provider": "venice",
+      "reasoning": false
+    },
+    "openai-gpt-62-sol-pro": {
+      "api": "openai-completions",
+      "baseUrl": "https://api.venice.ai/api/v1",
+      "compat": {
+        "supportsUsageInStreaming": false
+      },
+      "contextWindow": 1050000,
+      "cost": {
+        "cacheRead": 0,
+        "cacheWrite": 0,
+        "input": 0,
+        "output": 0
+      },
+      "id": "openai-gpt-62-sol-pro",
+      "input": [
+        "text"
+      ],
+      "maxTokens": 8888,
+      "name": "openai-gpt-62-sol-pro",
+      "provider": "venice",
+      "reasoning": false
+    },
     "openai-gpt-oss-120b": {
       "api": "openai-completions",
       "baseUrl": "https://api.venice.ai/api/v1",
@@ -93400,6 +93570,9 @@
     "anthropic/claude-fable-5.1": {
       "api": "anthropic-messages",
       "baseUrl": "https://ai-gateway.vercel.sh",
+      "compat": {
+        "toolChoiceSupport": "auto"
+      },
       "contextWindow": 1000000,
       "cost": {
         "cacheRead": 0.25,
@@ -93414,6 +93587,90 @@
       ],
       "maxTokens": 128000,
       "name": "Anthropic Fable 5.1",
+      "provider": "vercel-ai-gateway",
+      "reasoning": true,
+      "thinking": {
+        "maxLevel": "xhigh",
+        "minLevel": "minimal",
+        "mode": "anthropic-adaptive"
+      }
+    },
+    "anthropic/claude-fable-5.2": {
+      "api": "anthropic-messages",
+      "baseUrl": "https://ai-gateway.vercel.sh",
+      "compat": {
+        "toolChoiceSupport": "auto"
+      },
+      "contextWindow": 1000000,
+      "cost": {
+        "cacheRead": 0.19999999999999998,
+        "cacheWrite": 10,
+        "input": 8,
+        "output": 40
+      },
+      "id": "anthropic/claude-fable-5.2",
+      "input": [
+        "text",
+        "image"
+      ],
+      "maxTokens": 128000,
+      "name": "Anthropic Fable 5.2",
+      "provider": "vercel-ai-gateway",
+      "reasoning": true,
+      "thinking": {
+        "maxLevel": "xhigh",
+        "minLevel": "minimal",
+        "mode": "anthropic-adaptive"
+      }
+    },
+    "anthropic/claude-fable-5.2-batch": {
+      "api": "anthropic-messages",
+      "baseUrl": "https://ai-gateway.vercel.sh",
+      "compat": {
+        "toolChoiceSupport": "auto"
+      },
+      "contextWindow": 1000000,
+      "cost": {
+        "cacheRead": 0.09999999999999999,
+        "cacheWrite": 5,
+        "input": 4,
+        "output": 20
+      },
+      "id": "anthropic/claude-fable-5.2-batch",
+      "input": [
+        "text",
+        "image"
+      ],
+      "maxTokens": 128000,
+      "name": "Anthropic Fable 5.2 (Batch)",
+      "provider": "vercel-ai-gateway",
+      "reasoning": true,
+      "thinking": {
+        "maxLevel": "xhigh",
+        "minLevel": "minimal",
+        "mode": "anthropic-adaptive"
+      }
+    },
+    "anthropic/claude-fable-5.2-fast": {
+      "api": "anthropic-messages",
+      "baseUrl": "https://ai-gateway.vercel.sh",
+      "compat": {
+        "toolChoiceSupport": "auto"
+      },
+      "contextWindow": 1000000,
+      "cost": {
+        "cacheRead": 0.39999999999999997,
+        "cacheWrite": 20,
+        "input": 16,
+        "output": 80
+      },
+      "id": "anthropic/claude-fable-5.2-fast",
+      "input": [
+        "text",
+        "image"
+      ],
+      "maxTokens": 128000,
+      "name": "Anthropic Fable 5.2 (Fast)",
       "provider": "vercel-ai-gateway",
       "reasoning": true,
       "thinking": {
@@ -97998,6 +98255,106 @@
         "mode": "budget"
       }
     },
+    "openai/gpt-6.2-astra": {
+      "api": "anthropic-messages",
+      "baseUrl": "https://ai-gateway.vercel.sh",
+      "contextWindow": 1050000,
+      "cost": {
+        "cacheRead": 0.39999999999999997,
+        "cacheWrite": 10,
+        "input": 8,
+        "output": 40
+      },
+      "id": "openai/gpt-6.2-astra",
+      "input": [
+        "text",
+        "image"
+      ],
+      "maxTokens": 128000,
+      "name": "GPT-6.2 Astra",
+      "provider": "vercel-ai-gateway",
+      "reasoning": true,
+      "thinking": {
+        "maxLevel": "max",
+        "minLevel": "low",
+        "mode": "budget"
+      }
+    },
+    "openai/gpt-6.2-astra-fast": {
+      "api": "anthropic-messages",
+      "baseUrl": "https://ai-gateway.vercel.sh",
+      "contextWindow": 1050000,
+      "cost": {
+        "cacheRead": 0.7999999999999999,
+        "cacheWrite": 20,
+        "input": 16,
+        "output": 80
+      },
+      "id": "openai/gpt-6.2-astra-fast",
+      "input": [
+        "text",
+        "image"
+      ],
+      "maxTokens": 128000,
+      "name": "GPT-6.2 Astra (Fast)",
+      "provider": "vercel-ai-gateway",
+      "reasoning": true,
+      "thinking": {
+        "maxLevel": "xhigh",
+        "minLevel": "minimal",
+        "mode": "budget"
+      }
+    },
+    "openai/gpt-6.2-sol": {
+      "api": "anthropic-messages",
+      "baseUrl": "https://ai-gateway.vercel.sh",
+      "contextWindow": 1050000,
+      "cost": {
+        "cacheRead": 0.09999999999999999,
+        "cacheWrite": 2.5,
+        "input": 2,
+        "output": 10
+      },
+      "id": "openai/gpt-6.2-sol",
+      "input": [
+        "text",
+        "image"
+      ],
+      "maxTokens": 128000,
+      "name": "GPT-6.2 Sol",
+      "provider": "vercel-ai-gateway",
+      "reasoning": true,
+      "thinking": {
+        "maxLevel": "max",
+        "minLevel": "low",
+        "mode": "budget"
+      }
+    },
+    "openai/gpt-6.2-sol-fast": {
+      "api": "anthropic-messages",
+      "baseUrl": "https://ai-gateway.vercel.sh",
+      "contextWindow": 1050000,
+      "cost": {
+        "cacheRead": 0.19999999999999998,
+        "cacheWrite": 5,
+        "input": 4,
+        "output": 20
+      },
+      "id": "openai/gpt-6.2-sol-fast",
+      "input": [
+        "text",
+        "image"
+      ],
+      "maxTokens": 128000,
+      "name": "GPT-6.2 Sol (Fast)",
+      "provider": "vercel-ai-gateway",
+      "reasoning": true,
+      "thinking": {
+        "maxLevel": "xhigh",
+        "minLevel": "minimal",
+        "mode": "budget"
+      }
+    },
     "openai/gpt-oss-120b": {
       "api": "anthropic-messages",
       "baseUrl": "https://ai-gateway.vercel.sh",
@@ -102424,6 +102781,9 @@
     "anthropic/claude-fable-5.1": {
       "api": "anthropic-messages",
       "baseUrl": "https://zenmux.ai/api/anthropic",
+      "compat": {
+        "toolChoiceSupport": "auto"
+      },
       "contextWindow": 1000000,
       "cost": {
         "cacheRead": 0.25,

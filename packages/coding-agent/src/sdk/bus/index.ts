@@ -20,7 +20,6 @@
  */
 
 import { AsyncLocalStorage } from "node:async_hooks";
-
 import { execFile } from "node:child_process";
 import * as crypto from "node:crypto";
 import * as fs from "node:fs";
@@ -37,6 +36,9 @@ import {
 import type { AttemptScope } from "@gajae-code/agent-core/attempt-scope";
 import type { ImageContent, TextContent, Tool } from "@gajae-code/ai/core";
 import type { NotificationServer as NativeNotificationServer } from "@gajae-code/natives";
+import { captureConfigOverridesShadow, reconcileConfigOverridesShadow } from "../config-override-shadow";
+import { containsSecretConfigKey } from "../protocol/adapter-validation";
+import { tryGetSecureLocalAuthority } from "../secure-local-authority";
 
 type NativeSdkBusBindings = Pick<typeof import("@gajae-code/natives"), "NotificationServer" | "nativeBuildInfo">;
 let nativeSdkBusBindings: NativeSdkBusBindings | undefined;
@@ -54,7 +56,7 @@ function sdkBusNatives(): NativeSdkBusBindings {
 
 type NotificationServer = NativeNotificationServer;
 
-import { $credentialEnv, logger, postmortem, VERSION } from "@gajae-code/utils";
+import { $credentialEnv, isRecord, logger, postmortem, VERSION } from "@gajae-code/utils";
 
 import { AsyncJobManager } from "../../async";
 import {
@@ -137,7 +139,10 @@ import {
 	type EphemeralQuestionRunner,
 	TypedControlError,
 } from "../host/control";
-import { BROKER_RUNTIME_CLOSE_CAPABILITY_FIELD } from "../host/control/runtime-gate";
+import {
+	BROKER_RUNTIME_CLOSE_CAPABILITY_FIELD,
+	createOperatorTerminalAbortAttribution,
+} from "../host/control/runtime-gate";
 import { ExternalPermissionRuntime } from "../host/external-permissions";
 import { isAutoroutingInactive, markAutoroutingInactive } from "../host/internal-autorouting-state";
 import { PromptImageUploadStore, retirePromptImageReservation } from "../host/prompt-image-upload";
@@ -280,6 +285,19 @@ const PROMPT_SETTLEMENT_DIAGNOSTIC_MAX_AGE_MS = 86_400_000;
  * provider error cannot flood the log file.
  */
 const PROMPT_TERMINAL_FAILURE_REASON_LOG_MAX = 512;
+/**
+ * Native directed-delivery rejection causes that concern one frame rather than
+ * the destination connection: the frame's own encoding, size, or capability
+ * gate, or a momentarily full writer. Every other cause (`connection_unavailable`
+ * or an unclassified native failure) means nothing more can reach that
+ * connection.
+ */
+const FRAME_LOCAL_DIRECTED_DELIVERY_CAUSES: ReadonlySet<string> = new Set([
+	"invalid_frame",
+	"oversized_frame",
+	"unauthorized",
+	"writer_backlog_full",
+]);
 /**
  * #4743: bounded wait for durable reconciliation quiescence during session
  * teardown. Expiry is OBSERVABLE (owner-release failure), never silently
@@ -458,6 +476,7 @@ export type LifecycleErrorReason =
 	| "dependency_preparation_timeout"
 	| "close_refused"
 	| "not_found"
+	| "live_session"
 	| "terminal_uncertain"
 	| "unsupported_platform";
 
@@ -1877,10 +1896,6 @@ interface SafeUsageWindow {
 	resetsAt?: number;
 }
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-	return value !== null && typeof value === "object" && !Array.isArray(value);
-}
-
 function classifyUsageWindow(limit: Record<string, unknown>): "5h" | "7d" | undefined {
 	const window = isRecord(limit.window) ? limit.window : undefined;
 	const scope = isRecord(limit.scope) ? limit.scope : undefined;
@@ -2560,12 +2575,14 @@ function sdkQuerySurface(
 	primaryControlSurface: "cli" | "sdk" = "sdk",
 	imageUploadsAvailable = false,
 	externalPermissions?: ExternalPermissionRuntime,
+	secureLocalAuthorityAvailable = false,
 ): SessionSurface {
 	return createSdkSurfaceFactory({
 		ctx,
 		id,
 		api,
 		imageUploadsAvailable,
+		secureLocalAuthorityAvailable,
 		getInstalledDefinitions,
 		getLiveState,
 		configOverrides,
@@ -2577,61 +2594,6 @@ function sdkQuerySurface(
 		externalPermissions,
 		primaryControlSurface,
 	}).query;
-}
-
-function containsSecretConfigKey(value: unknown, seen = new Set<object>()): boolean {
-	if (!value || typeof value !== "object") return false;
-	if (seen.has(value)) return false;
-	seen.add(value);
-	if (Array.isArray(value)) return value.some(item => containsSecretConfigKey(item, seen));
-	return Object.entries(value as Record<string, unknown>).some(
-		([key, nested]) =>
-			/(?:token|secret|password|api[_-]?key|credential|authorization)/i.test(key) ||
-			containsSecretConfigKey(nested, seen),
-	);
-}
-
-function captureConfigOverridesShadow(settings: Settings, configOverrides: Map<string, unknown>): Map<string, unknown> {
-	const before = new Map<string, unknown>();
-	for (const key of configOverrides.keys()) {
-		try {
-			before.set(key, settings.get(key as never));
-		} catch {
-			before.set(key, undefined);
-		}
-	}
-	return before;
-}
-
-function reconcileConfigOverridesShadow(
-	settings: Settings,
-	configOverrides: Map<string, unknown>,
-	before: ReadonlyMap<string, unknown>,
-): void {
-	for (const [key, prior] of before) {
-		let current: unknown;
-		try {
-			current = settings.get(key as never);
-		} catch {
-			current = undefined;
-		}
-		if (!deepStructuralEqual(current, prior)) configOverrides.delete(key);
-	}
-}
-
-function deepStructuralEqual(left: unknown, right: unknown): boolean {
-	if (Object.is(left, right)) return true;
-	if (Array.isArray(left) && Array.isArray(right))
-		return left.length === right.length && left.every((value, index) => deepStructuralEqual(value, right[index]));
-	if (left === null || right === null || typeof left !== "object" || typeof right !== "object") return false;
-	const leftRecord = left as Record<string, unknown>;
-	const rightRecord = right as Record<string, unknown>;
-	const leftKeys = Object.keys(leftRecord);
-	const rightKeys = Object.keys(rightRecord);
-	return (
-		leftKeys.length === rightKeys.length &&
-		leftKeys.every(key => deepStructuralEqual(leftRecord[key], rightRecord[key]))
-	);
 }
 
 /**
@@ -2757,8 +2719,9 @@ function sdkControlSurface(
 	) => void,
 	acceptGateResolution: () => boolean,
 	trackGateResolution: <T>(resolution: Promise<T>) => Promise<T>,
-	admitPrompt: (clientRef?: string) => void,
-	releasePromptAdmission: (clientRef?: string) => void,
+	/** Reserves the clientRef; the returned binder publishes the generated correlation to `turn.result`. */
+	admitPrompt: (clientRef?: string) => (correlation: { commandId: string; turnId: string }) => void,
+	releasePromptAdmission: (clientRef?: string, rejection?: { cause: unknown }) => void,
 	awaitReconciliationReady: () => Promise<void> = async () => {},
 	settings?: Settings,
 	configOverrides: Map<string, unknown> = new Map(),
@@ -2800,7 +2763,10 @@ function sdkControlSurface(
 					| "uncertain_replay";
 				stored?: { responseState: string; responsePayloadHash: string; terminalPublished: boolean };
 		  }
-		| { ok: false; reason: "worker_unsettled" | "owned_unsettled" | "conflict" | "reservation_failed" }
+		| {
+				ok: false;
+				reason: "worker_unsettled" | "owned_unsettled" | "active_turn_changed" | "conflict" | "reservation_failed";
+		  }
 	> = async () => ({ ok: true, outcome: "no_active_turn" }),
 	skillRecon?: {
 		admit: (clientRef?: string) => void;
@@ -2844,7 +2810,13 @@ function sdkControlSurface(
 	// Whether `connectionId` may replace the active run: true when no run is
 	// active or the run belongs to that connection's accepted prompt. A run the
 	// host started itself (interactive TUI, monitor, cron) has no SDK owner.
-	requesterOwnsActiveRun: (connectionId: string) => boolean = () => true,
+	// `preflightInFlight` reports that the requester has a preflight pending or a
+	// cancelled one still unwinding.
+	requesterOwnsActiveRun: (connectionId: string, preflightInFlight: boolean) => boolean = () => true,
+	secureLocalAuthorityAvailable = false,
+	// Durably claims the client-cancel outcome for `connectionId`'s active prompt
+	// without aborting it; the caller's abort then unwinds the run.
+	claimOwnedPromptCancellation: (connectionId: string | undefined) => Promise<void> = async () => {},
 ): ControlSurface & {
 	cancelPendingPreflights(): Promise<void>;
 	cancelPendingPreflightsForConnection(connectionId: string): Promise<void>;
@@ -2860,6 +2832,7 @@ function sdkControlSurface(
 		api,
 		imageUploadsAvailable,
 		externalPermissions,
+		secureLocalAuthorityAvailable,
 	}).policy;
 	const missingExpectedSessionAudits = new Set<"workflow.gate_answer" | "workflow.plan_approve">();
 	const auditMissingExpectedSessionId = (operation: "workflow.gate_answer" | "workflow.plan_approve") => {
@@ -3029,6 +3002,18 @@ function sdkControlSurface(
 		return ctx.sdkControl(operation, input);
 	};
 	const pendingPreflightCancellations = new Map<string, { connectionId?: string; cancel: () => Promise<void> }>();
+	// A cancelled preflight leaves its pending entry immediately, but the session
+	// stays non-idle until the cancelled submission unwinds. Each one is recorded
+	// by preflightKey with its requester until that submission/execution settles,
+	// so the requester's own replacement is not mistaken for foreign work.
+	const unwindingPreflights = new Map<string, string | undefined>();
+	const recordUnwindingPreflight = (key: string, connectionId: string | undefined, settled: Promise<void>) => {
+		unwindingPreflights.set(key, connectionId);
+		void settled.then(() => unwindingPreflights.delete(key));
+	};
+	const requesterPreflightInFlight = (connectionId: string): boolean =>
+		[...pendingPreflightCancellations.values()].some(entry => entry.connectionId === connectionId) ||
+		[...unwindingPreflights.values()].includes(connectionId);
 	const preflightKey = (connectionId: string | undefined, correlation: { commandId: string; turnId: string }) =>
 		`${connectionId ?? ""}\0${correlation.commandId}\0${correlation.turnId}`;
 	const cancelPendingPreflights = async () => {
@@ -3048,15 +3033,19 @@ function sdkControlSurface(
 	const mayReplaceActiveWork = (connectionId: string | undefined): boolean =>
 		connectionId === undefined ||
 		([...pendingPreflightCancellations.values()].every(entry => entry.connectionId === connectionId) &&
-			requesterOwnsActiveRun(connectionId));
+			requesterOwnsActiveRun(connectionId, requesterPreflightInFlight(connectionId)));
 	const cancelPendingPreflightsForReplacement = async () => {
 		const requesterConnectionId = controlRequesterContext.getStore();
 		if (requesterConnectionId !== undefined && !mayReplaceActiveWork(requesterConnectionId))
 			await cancelPendingPreflightsForConnection(requesterConnectionId);
 		else await cancelPendingPreflights();
 	};
-	const awaitAbortReady = async () => {
+	// The owner's replaced prompt ends as a client cancel, exactly like turn.abort:
+	// the outcome is durably claimed before the session-wide abort, so the aborted
+	// run's agent_end settles it as cancelled instead of as an agent failure.
+	const awaitAbortReady = async (requesterConnectionId: string | undefined) => {
 		await cancelPendingPreflights();
+		await claimOwnedPromptCancellation(requesterConnectionId);
 		await (ctx.abort as () => unknown)();
 		while (isSessionBusy()) {
 			await Bun.sleep(10);
@@ -3094,6 +3083,7 @@ function sdkControlSurface(
 		// that finds the loop busy at dispatch is queued as steering (below), and
 		// one the session itself diverts reports that through onDispatchDisposition.
 		const admission = createAdmissionWorkLease(hostWorkLease, deliverAs !== undefined, promoteWorkLease);
+		let bindAdmission: ((correlation: { commandId: string; turnId: string }) => void) | undefined;
 		if (trackReconciliation) {
 			// Restart recovery must be committed before a tracked prompt reserves capacity,
 			// otherwise it can admit against pre-hydration state or a lost clientRef.
@@ -3106,7 +3096,7 @@ function sdkControlSurface(
 				});
 			}
 			try {
-				admitPrompt(trimmedClientRef);
+				bindAdmission = admitPrompt(trimmedClientRef);
 			} catch (error) {
 				admission.abandon();
 				throw error;
@@ -3161,6 +3151,9 @@ function sdkControlSurface(
 		const submissionSettled = Promise.withResolvers<void>();
 		let cancellation: Promise<void> | undefined;
 		const correlation = { commandId, turnId };
+		// Preflight (a pre-prompt compaction, for example) can outlast the client's
+		// acknowledgement budget; make the admission observable until it settles.
+		bindAdmission?.(correlation);
 		let queuedRunRefused = false;
 		const imageLifecycle = onCorrelation?.(correlation, preflightController.signal, submissionSettled.promise);
 		const key = preflightKey(requesterConnectionId, correlation);
@@ -3177,6 +3170,7 @@ function sdkControlSurface(
 		};
 		const cancelPreflight = () => {
 			cancellation ??= (async () => {
+				recordUnwindingPreflight(key, requesterConnectionId, submissionSettled.promise);
 				preflightController.abort();
 				if (!accepting) settlePreflight({ status: "rejected", error: cancellationError });
 				const ownedCancellation = await abortOwnedPrompt(requesterConnectionId);
@@ -3300,7 +3294,7 @@ function sdkControlSurface(
 			return { commandId, turnId, accepted: true, ...(trimmedClientRef ? { clientRef: trimmedClientRef } : {}) };
 		} catch (error) {
 			admission.abandon();
-			if (trackReconciliation) releasePromptAdmission(trimmedClientRef);
+			if (trackReconciliation) releasePromptAdmission(trimmedClientRef, { cause: error });
 			throw error;
 		} finally {
 			pendingPreflightCancellations.delete(key);
@@ -3579,7 +3573,7 @@ function sdkControlSurface(
 			// above uses only its retained outcome, never a successor's run identity.
 			if (!mayReplaceActiveWork(requesterConnectionId))
 				return await queueAsSteer(ctx.getActivePromptHandle() ?? null);
-			await awaitAbortReady();
+			await awaitAbortReady(requesterConnectionId);
 			return await submitPrompt(text, undefined, true, undefined, false, requesterConnectionId);
 		},
 		// Dispatch cancels pending preflights before the replacement is
@@ -3805,6 +3799,7 @@ function sdkControlSurface(
 			};
 			const cancelPreflight = () => {
 				cancellation ??= (async () => {
+					recordUnwindingPreflight(key, requesterConnectionId, executionSettled.promise);
 					preflightController.abort();
 					if (phase === "pending") {
 						releaseAdmission();
@@ -3955,6 +3950,15 @@ function sdkControlSurface(
 			return ctx.operateGoal(op as "create" | "get" | "resume" | "pause" | "complete" | "drop", objective);
 		},
 		replaceTodo: items => typed("todo.replace", { items }),
+		preferenceControl: (operation, input) => typed(operation, input),
+
+		authorizationControl: (operation, input) => typed(operation, input),
+		providerSetupControl: (operation, input) => typed(operation, input),
+		operatorControl: (operation, input) => typed(operation, input),
+		activityControl: (operation, input) => typed(operation, input),
+		sideControl: (operation, input) => typed(operation, input),
+
+		reviseSession: input => typed("session.revise", input),
 		setModel: async (id, requestedThinkingLevel) => {
 			if (parseSyntheticModelId(id) !== undefined) return setSyntheticModel(id, requestedThinkingLevel);
 			const model = resolveModel(id);
@@ -4683,6 +4687,9 @@ export function createNotificationsExtension(
 	// Failed terminal teardown remains fenced from normal runtime lookup while the
 	// exact runtime object retains authority for an explicit idempotent retry.
 	const cleanupRetries = new Map<string, SessionRuntime>();
+	// The one terminal release in flight for an exact runtime. Concurrent stops
+	// join it instead of running a second release beside it.
+	const terminalReleases = new WeakMap<SessionRuntime, Promise<boolean>>();
 	const sessionStartPromises = new Map<string, Promise<SessionStartResult>>();
 	const forceIsolatedChatSessions = new Set<string>();
 	const branchStartupTasks = new Set<Promise<void>>();
@@ -4977,6 +4984,25 @@ export function createNotificationsExtension(
 			rt.pendingInteractive.clear();
 			return true;
 		}
+		// A shutdown that lands while startup is still pending reaches this release
+		// up to three times for the same runtime: from the shutdown itself, from the
+		// startup that observes its own removal, and from the re-stop deferred behind
+		// the pending start above. Run concurrently, each one published its own
+		// `session_closed` frame and raced the owner releases. Join the release in
+		// flight instead. A settled release clears its entry, so an explicit retry
+		// after a retained owner-release failure still runs a fresh release.
+		const inFlight = terminalReleases.get(rt);
+		if (inFlight) return await inFlight;
+		const release = releaseSessionRuntime(id, rt);
+		terminalReleases.set(rt, release);
+		try {
+			return await release;
+		} finally {
+			if (terminalReleases.get(rt) === release) terminalReleases.delete(rt);
+		}
+	}
+
+	async function releaseSessionRuntime(id: string, rt: SessionRuntime): Promise<boolean> {
 		rt.abortBtwQuestions();
 		// Keep this exact object authoritative for the full terminal release, including
 		// the interval before a failed owner can be recorded for a later retry.
@@ -5622,7 +5648,7 @@ export function createNotificationsExtension(
 			connectionId: string;
 			abandoned: boolean;
 			terminalRetry?: Promise<void>;
-			backlogDropLogged?: boolean;
+			frameDropLogged?: boolean;
 			failed: boolean;
 			terminal: boolean;
 			retainCorrelation: boolean;
@@ -5803,14 +5829,19 @@ export function createNotificationsExtension(
 		// Backward-compatible process-local prompt reconciler kept for unit-test isolation;
 		// production path uses kindReconciliation for prompt+skill.
 		const reconciliation = createPromptReconciliation();
-		const admitPromptSubmission = (clientRef?: string) => kindReconciliation.admit("prompt", clientRef);
+		const admitPromptSubmission = (clientRef?: string) => {
+			kindReconciliation.admit("prompt", clientRef);
+			return (correlation: { commandId: string; turnId: string }) =>
+				kindReconciliation.bindAdmission("prompt", clientRef, correlation);
+		};
 		const notePromptReconciliationAccepted = async (
 			correlation: { commandId: string; turnId: string },
 			clientRef?: string,
 		) => {
 			await kindReconciliation.noteAccepted("prompt", correlation, clientRef);
 		};
-		const releasePromptAdmission = (clientRef?: string) => kindReconciliation.releaseAdmission("prompt", clientRef);
+		const releasePromptAdmission = (clientRef?: string, rejection?: { cause: unknown }) =>
+			kindReconciliation.releaseAdmission("prompt", clientRef, rejection);
 		const removePendingPromptCorrelation = (correlation: { commandId: string; turnId: string }) => {
 			const pendingIndex = pendingPromptCorrelations.findIndex(
 				candidate => candidate.commandId === correlation.commandId && candidate.turnId === correlation.turnId,
@@ -6049,21 +6080,25 @@ export function createNotificationsExtension(
 			if (!activeRuntime) return;
 			const fail = (cause: string, frameBytes: number, failedJson = JSON.stringify(frame)) => {
 				// A non-terminal frame only reports progress from a still-running
-				// prompt. Abandon its delivery on failure instead of publishing a
-				// synthetic terminal that could race the real run and make ACP
-				// settle the prompt while provider/tool execution continues.
+				// prompt, so its failure never publishes a synthetic terminal that
+				// could race the real run and make ACP settle the prompt while
+				// provider/tool execution continues. A frame-local rejection drops
+				// only this frame: the prompt's later frames, including its real
+				// terminal, must still reach the requester instead of leaving it to
+				// time out (#7867). Any other cause means the connection itself is
+				// gone, which ends the prompt's delivery.
 				if (frame.type !== "agent_end" && frame.type !== "agent_failed") {
-					if (cause === "writer_backlog_full") {
-						if (!submission.backlogDropLogged) {
-							submission.backlogDropLogged = true;
-							logger.warn(
-								`sdk: correlated non-terminal delivery dropped: cause=${cause} frameBytes=${frameBytes}`,
-							);
-						}
+					if (!FRAME_LOCAL_DIRECTED_DELIVERY_CAUSES.has(cause)) {
+						logger.warn(
+							`sdk: correlated non-terminal delivery abandoned: cause=${cause} frameBytes=${frameBytes}`,
+						);
+						abandonPrompt(submission);
 						return;
 					}
-					logger.warn(`sdk: correlated non-terminal delivery abandoned: cause=${cause} frameBytes=${frameBytes}`);
-					abandonPrompt(submission);
+					if (!submission.frameDropLogged) {
+						submission.frameDropLogged = true;
+						logger.warn(`sdk: correlated non-terminal delivery dropped: cause=${cause} frameBytes=${frameBytes}`);
+					}
 					return;
 				}
 				if (cause === "writer_backlog_full") {
@@ -7139,6 +7174,63 @@ export function createNotificationsExtension(
 				if (stranded?.terminal) expirePromptDelivery(failedKey, stranded);
 			}
 		};
+		/** The session's active run when no SDK submission owns it (operator abort target, #7566). */
+		const sessionRunWithoutSubmission = (): { handle: string; epoch: number } | undefined => {
+			const handle = ctx.getActivePromptHandle();
+			const epoch = terminalAbortSeams?.getTerminalTurnEpoch?.();
+			if (!handle || epoch === undefined) return undefined;
+			for (const submission of promptSubmissions.values())
+				if (submission.executionHandle === handle) return undefined;
+			return { handle, epoch };
+		};
+		/**
+		 * Fence and stop a session run that no SDK submission owns, through the same
+		 * bus-private abort seam terminalizePrompt uses. There is no prompt
+		 * reconciliation row to claim, and the run publishes its own agent_end through
+		 * the ordinary session lifecycle, so no correlated terminal event is emitted
+		 * here and `capture.published` stays unset. The epoch observed at admission
+		 * travels to the seam, which refuses to fence a successor turn.
+		 *
+		 * The caller awaits the durable pending marker between admission and this
+		 * call, so the run may have ended, or a same-turn continuation may have
+		 * installed a new handle without advancing the epoch, in the meantime. Both
+		 * captured values are revalidated immediately before the abort seam, as on
+		 * the SDK-only host: a mismatch returns `active_turn_changed` with no effect,
+		 * because the seam can return settled proof for the stale handle while the
+		 * current continuation keeps running.
+		 */
+		const terminalizeSessionRun = async (
+			run: { handle: string; epoch: number },
+			terminal: { scope: AbortScope; steeringSnapshotToken?: number },
+			capture: {
+				proof?: RunSettlementProof & {
+					terminalScope?: { scopeId: string; abortedAttemptEpoch: number; lineageIdHash: string };
+				};
+				terminalized?: boolean;
+			},
+		): Promise<"active_turn_changed" | undefined> => {
+			if (typeof terminalAbortSeams?.abortPromptAndWaitWithTerminal !== "function") return;
+			if (ctx.getActivePromptHandle() !== run.handle || terminalAbortSeams.getTerminalTurnEpoch?.() !== run.epoch)
+				return "active_turn_changed";
+			if (terminal.steeringSnapshotToken !== undefined)
+				terminalAbortSeams.rebindTerminalAbortSteeringSnapshot?.(terminal.steeringSnapshotToken);
+			let proof: RunSettlementProof;
+			try {
+				proof = await terminalAbortSeams.abortPromptAndWaitWithTerminal(run.handle, {
+					graceMs: PROMPT_TERMINALIZATION_GRACE_MS,
+					terminal: { ...terminal, expectedEpoch: run.epoch },
+				});
+			} catch (error) {
+				logger.warn(`sdk: session run fencing failed: ${String(error)}`);
+				return;
+			}
+			if (proof?.status !== "settled") {
+				logger.warn(`sdk: session run settlement unfenced: ${formatPromptSettlementDiagnostic(proof)}`);
+				return;
+			}
+			capture.proof = proof;
+			capture.terminalized = true;
+		};
 		const emitPromptFailure = async (correlation: { commandId: string; turnId: string }, error: unknown) => {
 			logger.error("SDK prompt submission failed", {
 				commandId: correlation.commandId,
@@ -7215,6 +7307,7 @@ export function createNotificationsExtension(
 			flushPromptLifecycle(key, submission);
 		};
 
+		const secureLocalAuthority = brokerAgentDir ? await tryGetSecureLocalAuthority(brokerAgentDir) : undefined;
 		const cursors = new CursorRegistry(token, revisions);
 		const queryHandlers = new QueryHandlers(
 			sdkQuerySurface(
@@ -7241,6 +7334,7 @@ export function createNotificationsExtension(
 				options.primaryControlSurface ?? "sdk",
 				imageUploadsAvailable,
 				externalPermissions,
+				Boolean(secureLocalAuthority),
 			),
 			id,
 			revisions,
@@ -7351,7 +7445,9 @@ export function createNotificationsExtension(
 					crypto.createHash("sha256").update(JSON.stringify(value)).digest("hex");
 				// The public uncertain disposition the client receives for an
 				// {ok:false, reason} outcome (single source for finalization hashes).
-				const hashPublicUncertain = (reason: "worker_unsettled" | "owned_unsettled"): string =>
+				const hashPublicUncertain = (
+					reason: "worker_unsettled" | "owned_unsettled" | "active_turn_changed",
+				): string =>
 					hashResult({
 						ok: true,
 						selection: scope,
@@ -7702,7 +7798,29 @@ export function createNotificationsExtension(
 				const addresses = (submission: TerminalAbortSubmissionScope): boolean =>
 					terminalAbortAddressesSubmission({ connectionId, operatorAuthorized, submission });
 				let active = [...promptSubmissions.entries()].find(([, submission]) => addresses(submission));
-				if (!active) {
+				// For operator authority, verify that the found submission actually owns the
+				// currently active run. An unbound queued follow-up must not prevent the
+				// bus-host operator fallback from targeting the active turn (#7566).
+				const activeRunHandle = ctx.getActivePromptHandle();
+				if (operatorAuthorized && active && activeRunHandle) {
+					// Verify exact ownership of active run: executionHandle matches or
+					// lifecycleOwner is bound to this run. Unbound submissions (no
+					// executionHandle, no lifecycleOwner) don't own the active run.
+					const ownsActiveRun =
+						active[1].executionHandle === activeRunHandle ||
+						active[1].lifecycleOwner?.owner.resourceRunId === activeRunHandle;
+					if (!ownsActiveRun) {
+						active = undefined; // Fall through to host fallback
+					}
+				}
+				// Operator authority targets the session's active run, as on the SDK-only
+				// host, even when no SDK submission owns it (a turn typed at the terminal
+				// or started by the host). Only the run observed here, at admission, is
+				// addressed: its epoch travels to the abort seam, which refuses a
+				// successor turn (#7566). A run that an SDK submission owns stays on the
+				// submission path above.
+				const operatorHostRun = active || !operatorAuthorized ? undefined : sessionRunWithoutSubmission();
+				if (!active && !operatorHostRun) {
 					// DURABLY reserve the key even for a no-active-turn abort: the
 					// generic idempotency cache is in-memory only, so after restart
 					// or eviction a same-key retry while a later prompt is active
@@ -7732,6 +7850,16 @@ export function createNotificationsExtension(
 					// stopping it — fall through to the pre-run / active fencing path
 					// when a submission now exists (review thread P1).
 					active = [...promptSubmissions.entries()].find(([, submission]) => addresses(submission));
+					// Verify operator ownership after the async write (same check as above).
+					const rescanActiveRunHandle = ctx.getActivePromptHandle();
+					if (operatorAuthorized && active && rescanActiveRunHandle) {
+						const ownsActiveRun =
+							active[1].executionHandle === rescanActiveRunHandle ||
+							active[1].lifecycleOwner?.owner.resourceRunId === rescanActiveRunHandle;
+						if (!ownsActiveRun) {
+							active = undefined; // Fall through to host fallback
+						}
+					}
 					if (!active) {
 						// Close the remaining acceptance race: cancel the requester's
 						// preflights HERE, in the same synchronous region as the
@@ -7763,8 +7891,8 @@ export function createNotificationsExtension(
 						return no_active_turnResult;
 					}
 				}
-				const [commandId, turnId] = active[0].split(":", 2);
-				if (!commandId || !turnId) {
+				const [commandId, turnId] = active ? active[0].split(":", 2) : [];
+				if (active && (!commandId || !turnId)) {
 					const reservation = await reserveTerminalNoEffect();
 					if (reservation === "conflict") return { ok: false as const, reason: "conflict" as const };
 					if (reservation === "failed") {
@@ -7792,7 +7920,7 @@ export function createNotificationsExtension(
 				// fail-closed path would wrongly fence the SDK connection and leave
 				// reconciliation unfinalized for a prompt that will never run
 				// (review thread P2).
-				if (!active[1].executionHandle) {
+				if (active && !active[1].executionHandle) {
 					// Persist the durable no-effect reservation BEFORE cancelling the
 					// session preflight: a failed reservation must NOT leave the
 					// prompt cancelled with no durable row (a later same-key retry
@@ -8037,16 +8165,20 @@ export function createNotificationsExtension(
 					published?: boolean;
 					terminalized?: boolean;
 				} = {};
-				await terminalizePrompt(
-					{ commandId, turnId },
-					{ kind: "stopped", reason: "cancelled", provenance: "client_cancel" },
-					{
-						fence: true,
-						terminal: { scope, ...(steeringSnapshotToken !== undefined ? { steeringSnapshotToken } : {}) },
-					},
-					undefined,
-					captured,
-				);
+				const terminal = { scope, ...(steeringSnapshotToken !== undefined ? { steeringSnapshotToken } : {}) };
+				let unsettledReason: "worker_unsettled" | "active_turn_changed" = "worker_unsettled";
+				if (commandId && turnId) {
+					await terminalizePrompt(
+						{ commandId, turnId },
+						{ kind: "stopped", reason: "cancelled", provenance: "client_cancel" },
+						{ fence: true, terminal },
+						undefined,
+						captured,
+					);
+				} else if (operatorHostRun) {
+					if ((await terminalizeSessionRun(operatorHostRun, terminal, captured)) === "active_turn_changed")
+						unsettledReason = "active_turn_changed";
+				}
 				// Success is decided by the terminalizePrompt outcome, NOT by the
 				// submission record: an already-acknowledged prompt is finalized
 				// (deleted) during emission, so a lookup here can return undefined
@@ -8068,12 +8200,12 @@ export function createNotificationsExtension(
 										scopeRecord.selection === scope &&
 										scopeRecord.turnDisposition === "pending");
 								if (!isMarker) return scopeRecord;
-								const responsePayloadHash = hashPublicUncertain("worker_unsettled");
+								const responsePayloadHash = hashPublicUncertain(unsettledReason);
 								return {
 									...scopeRecord,
 									turnDisposition: "uncertain" as const,
 									ownedWorkDisposition: "uncertain" as const,
-									// Hash the public worker_unsettled disposition the client
+									// Hash the public uncertain disposition the client
 									// receives, or the response can never advance the row
 									// (review thread P2).
 									responsePayloadHash,
@@ -8106,7 +8238,7 @@ export function createNotificationsExtension(
 					} catch (error) {
 						logger.warn(`sdk: terminal losing-marker settle failed: ${String(error)}`);
 					}
-					return { ok: false as const, reason: "worker_unsettled" as const };
+					return { ok: false as const, reason: unsettledReason };
 				}
 				// For scope:"owned", stop the exact captured owned work and prove
 				// quiescence before claiming stopped. Exactness comes from the
@@ -8339,7 +8471,7 @@ export function createNotificationsExtension(
 						return (await options.runBtwTurn!(question, signal, exchanges)).replyText;
 					},
 			externalPermissions,
-			connectionId => {
+			(connectionId, preflightInFlight) => {
 				const ownedBy = (correlation: { commandId: string; turnId: string }) =>
 					promptSubmissions.get(promptSubmissionKey(correlation))?.connectionId === connectionId;
 				// Another connection's accepted prompt that has not started yet is
@@ -8350,12 +8482,32 @@ export function createNotificationsExtension(
 				)
 					return false;
 				if (runtime?.busy !== true && ctx.isIdle?.() !== false) return true;
+				// Before any run starts, a non-idle session may only be unwinding the
+				// requester's own preflight (pending, or cancelled by this replacement).
+				if (runtime?.busy !== true && preflightInFlight) return true;
 				const active = runtime?.activePromptCorrelation;
 				if (active !== undefined) return ownedBy(active);
 				// An accepted direct prompt makes the session busy before its agent_start
 				// binds the active correlation; that next run is the requester's own
 				// work. Queued (run-token) follow-ups wait behind some other run instead.
 				return pendingPromptCorrelations.length > 0;
+			},
+			Boolean(secureLocalAuthority),
+			// The same submission turn.abort would cancel. A failed claim rejects the
+			// replacement before anything is aborted.
+			async connectionId => {
+				const active = [...promptSubmissions.entries()].find(
+					([, submission]) => submission.connectionId === connectionId && !submission.terminal,
+				);
+				if (!active) return;
+				const [key, submission] = active;
+				const [commandId, turnId] = key.split(":", 2);
+				if (!commandId || !turnId) return;
+				await kindReconciliation.claimPendingOutcome(
+					submission.reconciliationKind,
+					{ commandId, turnId },
+					{ kind: "stopped", reason: "cancelled", provenance: "client_cancel" },
+				);
 			},
 		);
 		cancelPreflightsForConnection = controlSurface.cancelPendingPreflightsForConnection;
@@ -8376,6 +8528,10 @@ export function createNotificationsExtension(
 			if (!submission || submission.acknowledged || submission.connectionId !== connectionId) return;
 			abandonPrompt(submission);
 		};
+		// The person at this terminal did not stop the turn, so say who did.
+		const attributeOperatorTerminalAbort = createOperatorTerminalAbortAttribution(message =>
+			ctx.ui.notify(message, "warning"),
+		);
 
 		const sendSdkFrame = (connectionId: string, frame: Record<string, unknown>): "written" | "dropped" => {
 			if (extensionShuttingDown || runtime?.stopping || runtimes.get(id) !== runtime) {
@@ -8469,6 +8625,7 @@ export function createNotificationsExtension(
 		}
 
 		sdkRuntime = new SessionSdkSessionRuntime({
+			secureLocalAuthority,
 			masterOwnerSessionId: options.masterOwnerSessionId,
 			onBrokerRegistered: options.onBrokerRegistered,
 			...(brokerAgentDir === undefined
@@ -8520,6 +8677,7 @@ export function createNotificationsExtension(
 			onProviderDefinitionsRemoved: removeProviderDefinitions,
 			onRequest: options.onSdkRequest,
 			onControlResponseDelivery: async (_connectionId, request, response, outcome) => {
+				attributeOperatorTerminalAbort(request, response);
 				// Terminal abort: persist the monotonic response-state transition
 				// (AC 18) — pending -> sent on a written response, pending -> failed
 				// on a rejected/dropped write. A same-key retry then replays the

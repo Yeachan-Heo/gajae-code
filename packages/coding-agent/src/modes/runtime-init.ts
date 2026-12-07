@@ -13,34 +13,35 @@ import { getSessionSlashCommands } from "../extensibility/extensions/get-command
 import type { ExtensionError, ExtensionUIContext } from "../extensibility/extensions/types";
 import { buildSessionProjectProgress } from "../progress/collect-project-progress";
 import { toProjectProgressSnapshot } from "../progress/progress-snapshot";
-import { hasBrokerRuntimeCloseCapability } from "../sdk/host/control/runtime-gate";
+import { isActivityControlOperation } from "../sdk/activity-controls";
+import { isAuthorizationControlOperation } from "../sdk/authorization-controls";
+import { registerOwnerRoutedSession } from "../sdk/broker/runtime-close-capability";
+import { isSdkComposerObservationOperation } from "../sdk/composer-observation";
+import { isSdkDiffObservationOperation } from "../sdk/diff-observation";
+import {
+	BROKER_LIFECYCLE_OPERATIONS,
+	BROKER_RUNTIME_REVISE_CAPABILITY_FIELD,
+	hasBrokerLifecycleCloseCapability,
+	hasBrokerRuntimeCloseCapability,
+	hasBrokerRuntimeReviseCapability,
+	prohibitBrokerLifecycleOperation,
+} from "../sdk/host/control/runtime-gate";
 import {
 	parseSyntheticModelId,
 	resolveSyntheticModelSelection,
 	SYNTHETIC_PROVIDER_ID,
 	syntheticNamespaceCollision,
 } from "../sdk/model-profile-model";
+import { isSdkOperatorOperation } from "../sdk/operator-controls";
+import { isSdkPreferenceOperation } from "../sdk/preference-controls";
+import { isProviderSetupOperation } from "../sdk/provider-setup-controls";
+import { reviseSession } from "../sdk/revision-controls";
+import { getSdkClientControlOperations, getSessionClientControls } from "../sdk/session-client-controls";
+import { isSideConversationOperation } from "../sdk/side-conversation";
 import type { AgentSession } from "../session/agent-session";
 import { bashBackgroundControlError } from "../session/fold-coordinator";
 import { parseThinkingLevel } from "../thinking";
 import type { TodoPhase } from "../tools/todo-write";
-
-const BROKER_LIFECYCLE_OPERATIONS = new Set([
-	"session.new",
-	"session.fork",
-	"session.resume",
-	"session.close",
-	"session.switch",
-	"session.branch",
-	"session.handoff",
-	"session.delete",
-]);
-
-function prohibitBrokerLifecycleOperation(operation: string): never {
-	throw Object.assign(new Error(`${operation} is available only through the Broker lifecycle service.`), {
-		code: "operation_prohibited",
-	});
-}
 
 /** Action name for an extension-originated send failure. */
 export type ExtensionSendAction = "extension_send" | "extension_send_user";
@@ -52,6 +53,15 @@ export interface InitializeExtensionsOptions {
 	reportRuntimeError: (error: ExtensionError) => void;
 	/** Optional shutdown hook for caller-specific lifecycle signaling. */
 	onShutdown?: () => void;
+	/**
+	 * The owner answers a Broker `session.close` of this session in place, for a process that
+	 * serves several sessions (an application embedding): the Broker then closes it only through
+	 * its endpoint and never signals the process. Resolve once the close is committed, and let go of
+	 * the session (dispose it) afterwards; throw an error with `code: "busy"` to refuse an `ifIdle`
+	 * close of a session that is not idle. Without it, a Broker close is accepted only by a
+	 * Broker-launched lifecycle host.
+	 */
+	onSessionClose?: (request: { ifIdle: boolean }) => Promise<void>;
 	/** Optional interactive UI context; omitted for headless callers. */
 	uiContext?: ExtensionUIContext;
 }
@@ -66,8 +76,12 @@ export async function initializeExtensions(session: AgentSession, options: Initi
 	const runner = session.extensionRunner;
 	if (!runner) return;
 
-	const { reportSendError, reportRuntimeError, onShutdown, uiContext } = options;
+	const { reportSendError, reportRuntimeError, onShutdown, uiContext, onSessionClose } = options;
 	const shutdown = onShutdown ?? (() => {});
+	// Before session_start registers this session's endpoint, so that registration (and only this
+	// session's) publishes the close marker the Broker routes the close with. Disposal forgets it.
+	if (onSessionClose)
+		session.registerToolSessionCleanup(registerOwnerRoutedSession(() => session.sessionManager.getSessionId()));
 
 	runner.initialize(
 		// ExtensionActions
@@ -89,10 +103,10 @@ export async function initializeExtensions(session: AgentSession, options: Initi
 				return send;
 			},
 			appendEntry: (customType, data) => {
-				session.sessionManager.appendCustomEntry(customType, data);
+				session.appendCustomEntryInBackground(customType, data);
 			},
 			setLabel: (targetId, label) => {
-				session.sessionManager.appendLabelChange(targetId, label);
+				session.appendLabelChangeInBackground(targetId, label);
 			},
 			getActiveTools: () => session.getActiveToolNames(),
 			getAllTools: () => session.getAllToolNames(),
@@ -117,7 +131,7 @@ export async function initializeExtensions(session: AgentSession, options: Initi
 			getThinkingScopeForControl: () => session.getThinkingScopeForControl(),
 			getSessionName: () => session.sessionManager.getSessionName(),
 			setSessionName: async name => {
-				await session.sessionManager.setSessionName(name, "user");
+				await session.setSessionName(name, "user");
 			},
 		},
 		// ExtensionContextActions
@@ -210,10 +224,45 @@ export async function initializeExtensions(session: AgentSession, options: Initi
 			onSessionEvent: listener => session.subscribe(listener, { replayPendingFallbackSwitches: false }),
 			setSdkPermissionProvider: provider => session.setSdkPermissionProvider(provider),
 			setSdkClientBridge: bridge => session.setClientBridge(bridge),
+			getSdkClientControlOperations: () => getSdkClientControlOperations(session),
 			sdkControl: async (operation, input) => {
+				if (isAuthorizationControlOperation(operation))
+					return getSessionClientControls(session).authorization.execute(operation, input);
+				if (operation === "auth.login")
+					return getSessionClientControls(session).authorization.execute("auth.start", input);
+				if (isProviderSetupOperation(operation))
+					return getSessionClientControls(session).providerSetup.execute(operation, input);
+				if (isSdkOperatorOperation(operation))
+					return getSessionClientControls(session).operator.dispatch(operation, input);
+				if (isActivityControlOperation(operation)) {
+					const activity = getSessionClientControls(session).activity;
+					if (!activity)
+						throw Object.assign(new Error("Owned activity resources are unavailable."), { code: "unavailable" });
+					return activity.control(operation, input);
+				}
+				if (isSideConversationOperation(operation))
+					return getSessionClientControls(session).side.control(operation, input);
+				if (isSdkComposerObservationOperation(operation))
+					return getSessionClientControls(session).composer.dispatch(operation, input);
+				if (isSdkDiffObservationOperation(operation))
+					return getSessionClientControls(session).diff.dispatch(operation, input);
+				if (isSdkPreferenceOperation(operation))
+					return getSessionClientControls(session).preferences.handle(operation, input);
+
 				switch (operation) {
+					case "session.revise": {
+						if (!hasBrokerRuntimeReviseCapability(input)) return prohibitBrokerLifecycleOperation(operation);
+						const { [BROKER_RUNTIME_REVISE_CAPABILITY_FIELD]: _authority, ...request } = input;
+						return reviseSession(session, request);
+					}
 					case "session.close":
-						if (input.ifIdle !== true || !hasBrokerRuntimeCloseCapability(input))
+						if (onSessionClose && hasBrokerRuntimeCloseCapability(input)) {
+							await onSessionClose({ ifIdle: input.ifIdle === true });
+							return { closing: true };
+						}
+						// Only a Broker-launched lifecycle host closes itself when idle; an owner's close
+						// marker never reaches this path.
+						if (input.ifIdle !== true || !hasBrokerLifecycleCloseCapability(input))
 							return prohibitBrokerLifecycleOperation(operation);
 						session.prepareCloseIfIdle();
 						return { closing: true };
@@ -343,6 +392,8 @@ export async function initializeExtensions(session: AgentSession, options: Initi
 						return { changed, mode: session.sdkPermissionMode };
 					}
 					case "bash.execute": {
+						if (getSessionClientControls(session).operator.isBusy())
+							throw Object.assign(new Error("An operator execution is active."), { code: "busy" });
 						if (typeof input.cmd !== "string" || input.cmd.trim() === "")
 							throw Object.assign(new Error("bash.execute requires a command."), { code: "invalid_input" });
 						const result = await session.executeBash(input.cmd, undefined, { excludeFromContext: true });
@@ -407,7 +458,7 @@ export async function initializeExtensions(session: AgentSession, options: Initi
 						await session.reload();
 						return { reloaded: true };
 					case "service_tier.set":
-						session.setServiceTier(input.tier as never);
+						await session.setServiceTier(input.tier as never);
 						return { changed: true };
 					case "queue.message.remove": {
 						const removed = session.removeQueuedMessageForEditing(String(input.id));
