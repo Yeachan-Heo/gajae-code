@@ -4,6 +4,7 @@ import * as path from "node:path";
 import { exactUnlink, type NativeExactFileIdentity } from "@gajae-code/natives";
 import {
 	AWAITING_INPUT_CAPABILITY,
+	CLIENT_PING_PONG_CAPABILITY,
 	canDeliverSdkEvent,
 	SESSION_HOST_OBSERVER_CAPABILITY,
 	TOOL_ACTIVITY_CAPABILITY,
@@ -236,6 +237,7 @@ export async function createSdkWebSocketTransport(
 											TOOL_ACTIVITY_CAPABILITY,
 											TURN_STREAM_CAPABILITY,
 											SESSION_HOST_OBSERVER_CAPABILITY,
+											CLIENT_PING_PONG_CAPABILITY,
 										],
 									}),
 								);
