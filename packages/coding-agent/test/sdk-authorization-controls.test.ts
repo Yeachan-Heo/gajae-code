@@ -11,6 +11,7 @@ import {
 	type AuthorizationControlResult,
 	AuthorizationControls,
 	type AuthorizationFlowState,
+	AuthorizationKeyRejectedError,
 	type AuthorizationProviderStatus,
 	isAuthorizationControlOperation,
 } from "@gajae-code/coding-agent/sdk/authorization-controls";
@@ -1183,5 +1184,55 @@ describe("SDK secure-local authorization controls", () => {
 			).toEqual({ provider: "deepseek", saved: true, catalogRefreshed: true });
 		}
 		expect(auth.get("deepseek")).toEqual({ type: "api_key", key: "sk-deepseek-accepted" });
+	});
+
+	it("refuses a key no request header can carry as invalid_key, but not a check cut short by retirement", async () => {
+		await auth.set("deepseek", { type: "api_key", key: "sk-deepseek-previous" });
+		let fetches = 0;
+		{
+			using _fetch = hookFetch(() => {
+				fetches += 1;
+				return Response.json({ data: [{ id: "deepseek-chat" }] });
+			});
+			for (const key of ["sk-deepseek-\u200bbad", "sk-deepseek-한글", "sk-deepseek-\u0085bad"]) {
+				const refused = controls.execute("auth.apiKey.store", { provider: "deepseek", key });
+				await expect(refused).rejects.toBeInstanceOf(AuthorizationKeyRejectedError);
+				await expect(refused).rejects.toMatchObject({
+					code: "invalid_key",
+					message: "The provider rejected the API key",
+				});
+			}
+			const surface = { authorizationControl: controls.execute.bind(controls) } as unknown as ControlSurface;
+			expect(
+				await dispatchControl(surface, findOperation("control", "auth.apiKey.store"), {
+					id: "malformed-key",
+					operation: "auth.apiKey.store",
+					input: { provider: "deepseek", key: "sk-deepseek-\u200bbad" },
+				}),
+			).toEqual({
+				id: "malformed-key",
+				ok: false,
+				error: { code: "invalid_key", message: "The provider rejected the API key" },
+			});
+		}
+		expect(fetches).toBe(0);
+		expect(auth.get("deepseek")).toEqual({ type: "api_key", key: "sk-deepseek-previous" });
+
+		const lifetime = new AbortController();
+		const retiring = new AuthorizationControls(session, { signal: lifetime.signal });
+		try {
+			using _fetch = hookFetch(async () => {
+				fetches += 1;
+				lifetime.abort();
+				throw new Error("connect ECONNREFUSED");
+			});
+			const cut = retiring.execute("auth.apiKey.store", { provider: "deepseek", key: "sk-deepseek-next" });
+			await expect(cut).rejects.toThrow("Authorization operation failed or is no longer available");
+			await expect(cut).rejects.not.toBeInstanceOf(AuthorizationKeyRejectedError);
+		} finally {
+			await retiring.close();
+		}
+		expect(fetches).toBe(1);
+		expect(auth.get("deepseek")).toEqual({ type: "api_key", key: "sk-deepseek-previous" });
 	});
 });
