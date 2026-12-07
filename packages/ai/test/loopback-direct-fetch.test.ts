@@ -1,4 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import * as dns from "node:dns/promises";
+import * as zlib from "node:zlib";
 import type { FetchImpl } from "../src/types";
 import { createLoopbackDirectFetch, fetchLoopbackDirect } from "../src/utils/loopback-transport";
 
@@ -111,6 +113,52 @@ describe("fetchLoopbackDirect", () => {
 				body: JSON.stringify({ prompt: "hello" }),
 			},
 		]);
+	});
+
+	test("decodes gzip, deflate and br bodies like fetch and drops the encoding headers", async () => {
+		const payload = JSON.stringify({ data: [{ id: "compressed-model" }] });
+		const encoders: Record<string, (bytes: Buffer) => Buffer> = {
+			gzip: zlib.gzipSync,
+			deflate: zlib.deflateSync,
+			br: zlib.brotliCompressSync,
+		};
+		for (const [encoding, encode] of Object.entries(encoders)) {
+			const encoded = encode(Buffer.from(payload));
+			const server = serve(
+				() =>
+					new Response(encoded, {
+						headers: {
+							"content-type": "application/json",
+							"content-encoding": encoding,
+							"content-length": String(encoded.byteLength),
+						},
+					}),
+			);
+			const response = await fetchLoopbackDirect(new URL(`http://127.0.0.1:${server.port}/v1/models`));
+			expect({ encoding, body: await response.text() }).toEqual({ encoding, body: payload });
+			expect(response.headers.get("content-encoding")).toBeNull();
+			expect(response.headers.get("content-length")).toBeNull();
+		}
+	});
+
+	test("dials *.localhost directly only when it resolves to loopback", async () => {
+		const server = serve(request => new Response(`direct host=${new URL(request.url).hostname}`));
+		const delegated: string[] = [];
+		const directFetch = createLoopbackDirectFetch((async (input: string | URL | Request) => {
+			delegated.push(String(input instanceof Request ? input.url : input));
+			return new Response("delegated");
+		}) as FetchImpl);
+		const resolvesToLoopback = await dns
+			.lookup("models.localhost", { all: true })
+			.then(records => records.some(record => record.address === "127.0.0.1" || record.address === "::1"))
+			.catch(() => false);
+		for (const host of ["models.localhost", "models.localhost."]) {
+			const attempt = directFetch(`http://${host}:${server.port}/v1/models`);
+			if (resolvesToLoopback) expect(await (await attempt).text()).toBe(`direct host=${host}`);
+			// Without a loopback answer the request fails closed; it never reaches the ambient fetch.
+			else await expect(attempt).rejects.toThrow();
+		}
+		expect(delegated).toEqual([]);
 	});
 
 	test("routes loopback through the direct transport and delegates the rest", async () => {

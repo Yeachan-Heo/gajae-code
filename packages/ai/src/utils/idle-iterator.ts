@@ -1,8 +1,8 @@
 import { $env } from "@gajae-code/utils";
 import { STREAM_FIRST_EVENT_TIMEOUT_PROVIDER_CODE } from "./fallback-transport";
 
-const DEFAULT_STREAM_IDLE_TIMEOUT_MS = 120_000;
-const DEFAULT_STREAM_FIRST_EVENT_TIMEOUT_MS = 100_000;
+const DEFAULT_STREAM_IDLE_TIMEOUT_MS = 900_000;
+const DEFAULT_STREAM_FIRST_EVENT_TIMEOUT_MS = 900_000;
 const ALIBABA_TOKEN_PLAN_FIRST_EVENT_TIMEOUT_MS = 600_000;
 const KIMI_CODE_FIRST_EVENT_TIMEOUT_MS = 300_000;
 // Local LM Studio models can spend several minutes loading weights and filling
@@ -284,6 +284,9 @@ export interface IdleTimeoutIteratorOptions {
 	abortSignal?: AbortSignal;
 }
 
+const IDLE_TIMEOUT_SENTINEL = Symbol("idle-timeout");
+const IDLE_ABORT_SENTINEL = Symbol("idle-abort");
+
 /**
  * Yields items from an async iterable while enforcing a maximum idle gap between items.
  *
@@ -295,7 +298,11 @@ export async function* iterateWithIdleTimeout<T>(
 	options: IdleTimeoutIteratorOptions,
 ): AsyncGenerator<T> {
 	let watchdog = options.watchdog;
-	const firstItemTimeoutMs = options.firstItemTimeoutMs ?? options.idleTimeoutMs;
+	const rawFirstItemTimeoutMs = options.firstItemTimeoutMs ?? options.idleTimeoutMs;
+	const firstItemTimeoutMs =
+		rawFirstItemTimeoutMs !== undefined && rawFirstItemTimeoutMs > 0 ? rawFirstItemTimeoutMs : undefined;
+	const idleTimeoutMs =
+		options.idleTimeoutMs !== undefined && options.idleTimeoutMs > 0 ? options.idleTimeoutMs : undefined;
 	const abortSignal = options.abortSignal;
 	const iterator = iterable[Symbol.asyncIterator]();
 	let naturallyExhausted = false;
@@ -319,141 +326,186 @@ export async function* iterateWithIdleTimeout<T>(
 		throw abortReason(abortSignal);
 	}
 
-	const withRacy = <T>(promise: Promise<T>) =>
-		promise.then(
-			result => ({ kind: "next" as const, result }),
-			error => ({ kind: "error" as const, error }),
-		);
-
 	let awaitingFirstItem = true;
-	const markFirstItemReceived = () => {
+	const markFirstItemReceived = (): void => {
 		watchdog && clearTimeout(watchdog);
 		watchdog = undefined;
 		awaitingFirstItem = false;
 	};
-	const isProgressItem = (item: T): boolean => {
-		if (!options.isProgressItem) return true;
-		try {
-			return options.isProgressItem(item);
-		} catch {
-			return true;
+
+	const initNow = firstItemTimeoutMs !== undefined ? Date.now() : 0;
+	const firstItemDeadlineAt = firstItemTimeoutMs !== undefined ? initNow + firstItemTimeoutMs : undefined;
+	let deadlineAt: number | undefined = firstItemDeadlineAt;
+	let timer: NodeJS.Timeout | undefined;
+	let timerTargetAt = 0;
+
+	let activeResolve: ((result: IteratorResult<T>) => void) | undefined;
+	let activeReject: ((error: unknown) => void) | undefined;
+
+	const clearTimer = (): void => {
+		if (timer !== undefined) {
+			clearTimeout(timer);
+			timer = undefined;
+			timerTargetAt = 0;
 		}
 	};
-	let lastProgressAt = Date.now();
-	const firstItemDeadlineAt =
-		firstItemTimeoutMs !== undefined && firstItemTimeoutMs > 0 ? Date.now() + firstItemTimeoutMs : undefined;
 
-	const noTimeoutEnforced =
-		(firstItemTimeoutMs === undefined || firstItemTimeoutMs <= 0) &&
-		(options.idleTimeoutMs === undefined || options.idleTimeoutMs <= 0);
+	const onNextFulfilled = (result: IteratorResult<T>): void => {
+		const resolve = activeResolve;
+		if (resolve === undefined) return;
+		activeResolve = undefined;
+		activeReject = undefined;
+		resolve(result);
+	};
+
+	const onNextRejected = (error: unknown): void => {
+		const reject = activeReject;
+		if (reject === undefined) return;
+		activeResolve = undefined;
+		activeReject = undefined;
+		reject(error);
+	};
+
+	const onTimer = (): void => {
+		timer = undefined;
+		timerTargetAt = 0;
+		const reject = activeReject;
+		if (reject === undefined || deadlineAt === undefined) return;
+		const now = Date.now();
+		if (now < deadlineAt) {
+			const delay = Math.min(deadlineAt - now, MAX_TIMER_DELAY_MS);
+			timerTargetAt = now + delay;
+			timer = setTimeout(onTimer, delay);
+			return;
+		}
+		activeResolve = undefined;
+		activeReject = undefined;
+		reject(IDLE_TIMEOUT_SENTINEL);
+	};
+
+	const onAbort = (): void => {
+		clearTimer();
+		const reject = activeReject;
+		if (reject === undefined) return;
+		activeResolve = undefined;
+		activeReject = undefined;
+		reject(IDLE_ABORT_SENTINEL);
+	};
+
+	if (abortSignal) {
+		abortSignal.addEventListener("abort", onAbort, { once: true });
+	}
+
+	const progressPredicate = options.isProgressItem;
 
 	try {
 		while (true) {
-			let activeTimeoutMs: number | undefined;
-			if (awaitingFirstItem) {
-				activeTimeoutMs =
-					firstItemDeadlineAt === undefined ? undefined : Math.max(0, firstItemDeadlineAt - Date.now());
-			} else if (options.idleTimeoutMs !== undefined && options.idleTimeoutMs > 0) {
-				activeTimeoutMs = options.idleTimeoutMs - (Date.now() - lastProgressAt);
-				// The idle deadline may already have elapsed because the *consumer*
-				// was slow, not because the provider stalled — and the next item may
-				// already be buffered and ready to deliver. Clamp to 0 instead of
-				// throwing eagerly so the next() race below still gets a chance to
-				// win (it settles on a microtask, ahead of the 0ms timer). Only a
-				// genuinely hung iterator loses that race and surfaces as a stall.
-				if (activeTimeoutMs < 0) {
-					activeTimeoutMs = 0;
-				}
+			if (abortSignal?.aborted) {
+				closeIterator();
+				throw abortReason(abortSignal);
 			}
 
-			const racers: Array<
-				Promise<
-					| { kind: "next"; result: IteratorResult<T> }
-					| { kind: "error"; error: unknown }
-					| { kind: "timeout" }
-					| { kind: "abort" }
-				>
-			> = [];
-
-			let timer: NodeJS.Timeout | undefined;
-			let resolveTimeout: ((value: { kind: "timeout" }) => void) | undefined;
-			const enforceTimeout = !noTimeoutEnforced && activeTimeoutMs !== undefined && activeTimeoutMs >= 0;
-			if (enforceTimeout && activeTimeoutMs !== undefined) {
-				const { promise, resolve } = Promise.withResolvers<{ kind: "timeout" }>();
-				resolveTimeout = resolve;
-				timer = setTimeout(() => resolve({ kind: "timeout" }), Math.min(activeTimeoutMs, MAX_TIMER_DELAY_MS));
-				racers.push(promise);
-			}
-
-			let abortListener: (() => void) | undefined;
-			let resolveAbort: ((value: { kind: "abort" }) => void) | undefined;
-			if (abortSignal) {
-				const { promise, resolve } = Promise.withResolvers<{ kind: "abort" }>();
-				resolveAbort = resolve;
-				abortListener = () => resolve({ kind: "abort" });
-				abortSignal.addEventListener("abort", abortListener, { once: true });
-				racers.push(promise);
-			}
-
-			// Arm timeout/abort races before asking the source for its next item. A
-			// periodic keepalive iterator commonly registers its own timer inside
-			// `next()`; registering that first lets equal-deadline keepalives win every
-			// race and extend the idle window forever. Already-buffered items still
-			// settle as microtasks before a 0ms watchdog.
-			racers.unshift(withRacy(iterator.next()));
-
-			try {
-				const outcome = await Promise.race(racers);
-				if (outcome.kind === "abort") {
-					closeIterator();
-					throw abortReason(abortSignal!);
-				}
-				if (outcome.kind === "timeout") {
-					if (!awaitingFirstItem) {
-						options.onIdle?.();
-					} else {
-						options.onFirstItemTimeout?.();
+			let result: IteratorResult<T>;
+			if (deadlineAt === undefined && !abortSignal) {
+				result = await iterator.next();
+			} else {
+				if (deadlineAt !== undefined) {
+					const now = Date.now();
+					// Arm/reschedule BEFORE calling iterator.next() so equal-deadline
+					// periodic keepalives inside next() cannot register ahead of the watchdog.
+					// Also reschedule when switching from a longer first-item window to a
+					// shorter idle window (`deadlineAt < timerTargetAt`), or when a slow
+					// consumer already overran `deadlineAt` (0ms timer lets buffered
+					// microtask items settle first, matching the slow-consumer contract).
+					if (timer === undefined || deadlineAt < timerTargetAt || now >= deadlineAt) {
+						clearTimer();
+						const delay = Math.min(Math.max(0, deadlineAt - now), MAX_TIMER_DELAY_MS);
+						timerTargetAt = now + delay;
+						timer = setTimeout(onTimer, delay);
 					}
-					closeIterator();
-					throw awaitingFirstItem
-						? new FirstEventTimeoutError(options.firstItemErrorMessage ?? options.errorMessage)
-						: new Error(options.errorMessage);
 				}
-				if (outcome.kind === "error") {
-					throw outcome.error;
+
+				const { promise, resolve, reject } = Promise.withResolvers<IteratorResult<T>>();
+				activeResolve = resolve;
+				activeReject = reject;
+				let nextPromise: Promise<IteratorResult<T>>;
+				try {
+					nextPromise = iterator.next();
+				} catch (err) {
+					activeResolve = undefined;
+					activeReject = undefined;
+					void promise.catch(() => {});
+					if (abortSignal?.aborted) {
+						closeIterator();
+						throw abortReason(abortSignal);
+					}
+					throw err;
 				}
-				if (awaitingFirstItem && firstItemDeadlineAt !== undefined && Date.now() >= firstItemDeadlineAt) {
-					options.onFirstItemTimeout?.();
-					closeIterator();
-					throw new FirstEventTimeoutError(options.firstItemErrorMessage ?? options.errorMessage);
+				nextPromise.then(onNextFulfilled, onNextRejected);
+				try {
+					result = await promise;
+				} catch (err) {
+					if (err === IDLE_ABORT_SENTINEL) {
+						closeIterator();
+						throw abortReason(abortSignal!);
+					}
+					if (err === IDLE_TIMEOUT_SENTINEL) {
+						if (!awaitingFirstItem) {
+							options.onIdle?.();
+						} else {
+							options.onFirstItemTimeout?.();
+						}
+						closeIterator();
+						throw awaitingFirstItem
+							? new FirstEventTimeoutError(options.firstItemErrorMessage ?? options.errorMessage)
+							: new Error(options.errorMessage);
+					}
+					throw err;
 				}
-				if (outcome.result.done) {
-					naturallyExhausted = true;
-					markFirstItemReceived();
-					return;
-				}
-				const item = outcome.result.value;
-				// Non-progress items (e.g. provider keepalives, synthetic `start` events that
-				// arrive before the model has produced any tokens) MUST NOT flip us out of
-				// `awaitingFirstItem`. Otherwise the next iteration switches from the (longer)
-				// first-item watchdog to the (shorter) idle watchdog while we're still waiting
-				// on the model's first real output.
-				if (isProgressItem(item)) {
-					markFirstItemReceived();
-					lastProgressAt = Date.now();
-				}
-				yield item;
-			} finally {
-				if (timer !== undefined) clearTimeout(timer);
-				// Resolve dangling promises so the racers don't leak (Promise.race is one-shot).
-				resolveTimeout?.({ kind: "timeout" });
-				if (abortListener && abortSignal) {
-					abortSignal.removeEventListener("abort", abortListener);
-				}
-				resolveAbort?.({ kind: "abort" });
 			}
+
+			if (awaitingFirstItem && firstItemDeadlineAt !== undefined && Date.now() >= firstItemDeadlineAt) {
+				options.onFirstItemTimeout?.();
+				closeIterator();
+				throw new FirstEventTimeoutError(options.firstItemErrorMessage ?? options.errorMessage);
+			}
+
+			if (result.done) {
+				naturallyExhausted = true;
+				markFirstItemReceived();
+				return;
+			}
+
+			const item = result.value;
+			// Non-progress items (e.g. provider keepalives, synthetic `start` events that
+			// arrive before the model has produced any tokens) MUST NOT flip us out of
+			// `awaitingFirstItem` or extend `deadlineAt`.
+			let progress = true;
+			if (progressPredicate) {
+				try {
+					progress = progressPredicate(item);
+				} catch {
+					progress = true;
+				}
+			}
+			if (progress) {
+				markFirstItemReceived();
+				if (idleTimeoutMs !== undefined) {
+					deadlineAt = Date.now() + idleTimeoutMs;
+				} else {
+					deadlineAt = undefined;
+					clearTimer();
+				}
+			}
+			yield item;
 		}
 	} finally {
+		activeResolve = undefined;
+		activeReject = undefined;
+		clearTimer();
+		if (abortSignal) {
+			abortSignal.removeEventListener("abort", onAbort);
+		}
 		if (!naturallyExhausted) closeIterator();
 	}
 }

@@ -38,17 +38,30 @@ type ThinkingFixture = {
 	agent: AcpAgent;
 	sessionId: string;
 	controlOperations: string[];
+	queryOperations: string[];
+	updates: SessionNotification[];
 	dispose(): void;
 };
 
-async function createThinkingFixture(validLevels: string[], applyThinking: boolean): Promise<ThinkingFixture> {
+async function createThinkingFixture(
+	validLevels: string[],
+	applyThinking: boolean,
+	options?: {
+		model?: string;
+		modelPreset?: string;
+		onThinkingSet?: (setModelState: (model: string, modelPreset?: string) => void) => void;
+	},
+): Promise<ThinkingFixture> {
 	const tempDir = TempDir.createSync("@acp-thinking-options-");
 	const agentDir = path.join(tempDir.path(), "agent");
 	const cwd = path.join(tempDir.path(), "workspace");
 	const token = "acp-thinking-options-token";
 	const sessionId = "thinking-options-session";
 	const controlOperations: string[] = [];
+	const queryOperations: string[] = [];
 	let currentThinking = "off";
+	let currentModel = options?.model ?? "test/reasoning-model";
+	let currentPreset = options?.modelPreset;
 	let server!: ReturnType<typeof Bun.serve>;
 
 	server = Bun.serve({
@@ -108,14 +121,30 @@ async function createThinkingFixture(validLevels: string[], applyThinking: boole
 				}
 				if (frame.type === "query_request") {
 					const query = String(frame.query);
+					queryOperations.push(query);
 					const items =
 						query === "config.list/get"
-							? [{ mode: "default", model: "test/reasoning-model", thinking: currentThinking }]
+							? [
+									{
+										mode: "default",
+										model: currentModel,
+										thinking: currentThinking,
+										...(currentPreset === undefined ? {} : { modelPreset: currentPreset }),
+									},
+								]
 							: query === "models.list/current"
-								? [{ provider: "test", id: "reasoning-model", name: "Reasoning", thinking: { validLevels } }]
+								? [
+										{ provider: "test", id: "reasoning-model", name: "Reasoning", thinking: { validLevels } },
+										{ provider: "test", id: "other-model", name: "Other", thinking: { validLevels } },
+									]
 								: query === "providers.list/active"
 									? [{ provider: "test", connectionKind: "credential" }]
-									: [];
+									: query === "models.profiles.list"
+										? [
+												{ id: "codex-medium", displayName: "Codex Medium", available: true },
+												{ id: "claude-opus", displayName: "Claude Opus", available: true },
+											]
+										: [];
 					const result =
 						query === "runtime.capabilities"
 							? { promptTerminalOutcomeVersion: 1, primaryControlSurface: "sdk" }
@@ -129,6 +158,10 @@ async function createThinkingFixture(validLevels: string[], applyThinking: boole
 				if (typeof frame.operation === "string") controlOperations.push(frame.operation);
 				if (frame.operation === "thinking.set" && applyThinking) {
 					currentThinking = String((frame.input as { level?: unknown })?.level ?? "off");
+					options?.onThinkingSet?.((model, modelPreset) => {
+						currentModel = model;
+						currentPreset = modelPreset;
+					});
 				}
 				socket.send(JSON.stringify({ type: "control_response", id: frame.id, ok: true, result: {} }));
 			},
@@ -166,6 +199,8 @@ async function createThinkingFixture(validLevels: string[], applyThinking: boole
 		agent,
 		sessionId: created.sessionId,
 		controlOperations,
+		queryOperations,
+		updates,
 		dispose: () => {
 			abort.abort();
 			server.stop(true);
@@ -239,6 +274,86 @@ test("resolves a supported thinking level when the host applies it", async () =>
 		expect(result.configOptions).toEqual(
 			expect.arrayContaining([expect.objectContaining({ id: "thinking", currentValue: "high" })]),
 		);
+	} finally {
+		fixture.dispose();
+	}
+});
+
+test("reads the model catalog once when setting a thinking level", async () => {
+	const fixture = await createThinkingFixture(["off", "high"], true);
+	try {
+		fixture.queryOperations.length = 0;
+		const result = await fixture.agent.setSessionConfigOption({
+			sessionId: fixture.sessionId,
+			configId: "thinking",
+			value: "high",
+		});
+		expect(result.configOptions).toEqual(
+			expect.arrayContaining([expect.objectContaining({ id: "thinking", currentValue: "high" })]),
+		);
+		expect(fixture.queryOperations.filter(query => query === "models.list/current")).toHaveLength(1);
+		expect(fixture.queryOperations.filter(query => query === "providers.list/active")).toHaveLength(1);
+	} finally {
+		fixture.dispose();
+	}
+});
+
+test("refetches the concrete model catalog when thinking.set overlaps with a preset-to-model switch", async () => {
+	const fixture = await createThinkingFixture(["off", "high"], true, {
+		model: "gajae-code/codex-medium",
+		modelPreset: "codex-medium",
+		onThinkingSet: setModelState => setModelState("test/reasoning-model", undefined),
+	});
+	try {
+		fixture.queryOperations.length = 0;
+		fixture.updates.length = 0;
+		const result = await fixture.agent.setSessionConfigOption({
+			sessionId: fixture.sessionId,
+			configId: "thinking",
+			value: "high",
+		});
+		expect(fixture.queryOperations.filter(query => query === "models.profiles.list")).toHaveLength(1);
+		expect(fixture.queryOperations.filter(query => query === "models.list/current")).toHaveLength(1);
+		expect(fixture.queryOperations.filter(query => query === "providers.list/active")).toHaveLength(1);
+		const modelOption = result.configOptions.find(option => option.id === "model");
+		expect(modelOption?.type).toBe("select");
+		if (modelOption?.type !== "select") throw new Error("Expected select model config option");
+		expect(modelOption.currentValue).toBe("test/reasoning-model");
+		expect(modelOption.options).toEqual(
+			expect.arrayContaining([
+				expect.objectContaining({ value: "test/reasoning-model", name: "Reasoning" }),
+				expect.objectContaining({ value: "test/other-model", name: "Other" }),
+			]),
+		);
+	} finally {
+		fixture.dispose();
+	}
+});
+
+test("refetches the preset catalog when thinking.set overlaps with a model-to-preset switch", async () => {
+	const fixture = await createThinkingFixture(["off", "high"], true, {
+		model: "test/reasoning-model",
+		onThinkingSet: setModelState => setModelState("gajae-code/codex-medium", "codex-medium"),
+	});
+	try {
+		fixture.queryOperations.length = 0;
+		fixture.updates.length = 0;
+		const result = await fixture.agent.setSessionConfigOption({
+			sessionId: fixture.sessionId,
+			configId: "thinking",
+			value: "high",
+		});
+		expect(fixture.queryOperations.filter(query => query === "models.list/current")).toHaveLength(1);
+		expect(fixture.queryOperations.filter(query => query === "providers.list/active")).toHaveLength(1);
+		expect(fixture.queryOperations.filter(query => query === "models.profiles.list")).toHaveLength(1);
+		const modelOption = result.configOptions.find(option => option.id === "model");
+		expect(modelOption?.type).toBe("select");
+		if (modelOption?.type !== "select") throw new Error("Expected select model config option");
+		expect(modelOption.currentValue).toBe("codex-medium");
+		expect(modelOption.options).toEqual([
+			{ value: "codex-medium", name: "Codex Medium" },
+			{ value: "claude-opus", name: "Claude Opus" },
+		]);
 	} finally {
 		fixture.dispose();
 	}

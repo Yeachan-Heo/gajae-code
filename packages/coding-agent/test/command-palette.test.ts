@@ -50,6 +50,7 @@ function createInputControllerContext(options: {
 			hasForegroundBashBackgroundRequestHandler: () => false,
 		},
 		chatContainer: { children: [] },
+		sessionManager: { getSessionId: () => "command-palette", getBranchGeneration: () => 0 },
 		goalModeController: { enabled: false, paused: false, handleCommand: async () => {} },
 		planModeController: { enabled: false, handleCommand: async () => {} },
 		showError: () => {},
@@ -179,6 +180,7 @@ describe("CommandPalette", () => {
 			{ name: "skill:demo", description: "Demo skill" },
 		];
 		const ctx = {
+			sessionManager: { getSessionId: () => "command-palette", getBranchGeneration: () => 0 },
 			editor: { getText: () => "", setText: () => {}, onSubmit: async () => {} },
 			ui: {
 				showOverlay: (component: CommandPalette) => {
@@ -230,6 +232,7 @@ describe("CommandPalette", () => {
 		let overlay: CommandPalette | undefined;
 		const editor = { getText: () => "", setText: () => {}, onSubmit: async () => {} };
 		const ctx = {
+			sessionManager: { getSessionId: () => "command-palette", getBranchGeneration: () => 0 },
 			editor,
 			ui: {
 				showOverlay(component: CommandPalette) {
@@ -273,6 +276,7 @@ describe("CommandPalette", () => {
 		const order: string[] = [];
 		const editor = { getText: () => "", setText: () => {} };
 		const ctx = {
+			sessionManager: { getSessionId: () => "command-palette", getBranchGeneration: () => 0 },
 			editor,
 			ui: {
 				showOverlay(component: CommandPalette) {

@@ -3,6 +3,12 @@ import {
 	DEFAULT_MODEL_SELECTION_RECOVERY_MESSAGE,
 	parseDefaultModelSelectionRecovery,
 } from "../../../session/default-model-selection";
+import { findOperatorMessage } from "../../../session/operator-error-message";
+import {
+	SessionHeldError,
+	type SessionOwnerHolderSummary,
+	sessionOwnerHolderSummary,
+} from "../../../session/session-owner-holder";
 import { MODEL_NOT_SELECTED_CODE, MODEL_NOT_SELECTED_PUBLIC_MESSAGE } from "../../../setup/model-onboarding-guidance";
 import { validateRequiredPromptText } from "../../protocol/adapter-validation";
 import { isSecureLocalOperation } from "../../protocol/client-control-contracts";
@@ -40,6 +46,8 @@ export interface ControlError {
 	message: string;
 	currentRevision?: string;
 	details?: ControlValue;
+	/** The process that holds the session, on a `live_session` refusal (as the broker reports it). */
+	holder?: SessionOwnerHolderSummary;
 }
 
 export interface ControlResponse {
@@ -415,9 +423,18 @@ function invoke(
 		case "auth.answer":
 		case "auth.cancel":
 		case "auth.apiKey.store":
+		case "auth.accounts.remove":
+		case "auth.import.discover":
+		case "auth.import.apply":
 			if (!surface.authorizationControl)
 				throw new TypedControlError("unavailable", "Authorization controls are unavailable.");
 			return surface.authorizationControl(operation, input);
+		case "provider.preset.add":
+		case "provider.custom.add":
+		case "provider.endpoint.set":
+			if (!surface.providerSetupControl)
+				throw new TypedControlError("unavailable", "Provider setup controls are unavailable.");
+			return surface.providerSetupControl(operation, input);
 		case "host_tools.register":
 			return surface.registerHostTools(input.defs);
 		case "host_uri.register":
@@ -474,6 +491,17 @@ function errorResponse(id: string, row: Operation, error: unknown): ControlRespo
 			? ({ handoffDocument: candidate.handoffDocument } as ControlValue)
 			: undefined;
 	if (error instanceof BusyError) return failure(id, "busy", message, undefined, details);
+	// Under enforce a turn (or a later write) on a session another process now holds is refused
+	// with `SessionHeldError`. Remote clients get the broker's `live_session` outcome for a held
+	// session, with the same holder summary, not an opaque `internal`.
+	if (error instanceof SessionHeldError) {
+		const holder = sessionOwnerHolderSummary(error.holder);
+		return {
+			id,
+			ok: false,
+			error: { code: "live_session", message: error.operatorMessage, ...(holder ? { holder } : {}) },
+		};
+	}
 	if (code === "default_model_selection_recovery" && row.errorCodes.includes(code)) {
 		const recovery = parseDefaultModelSelectionRecovery(candidate.recovery) ?? {
 			message: DEFAULT_MODEL_SELECTION_RECOVERY_MESSAGE,
@@ -492,7 +520,10 @@ function errorResponse(id: string, row: Operation, error: unknown): ControlRespo
 	if (code === "unknown_gate") return failure(id, "resource_gone", message);
 	if (code === "invalid_input" || /invalid input/i.test(message))
 		return failure(id, "invalid_input", message, undefined, details);
-	return failure(id, "internal", "Control operation failed.", undefined, details);
+	// Operator messages are fixed, path-free text that names the recovery (for example a
+	// transcript another process changed), so they replace the opaque fallback text
+	// while the code stays `internal`.
+	return failure(id, "internal", findOperatorMessage(error) ?? "Control operation failed.", undefined, details);
 }
 
 async function execute(surface: ControlSurface, row: Operation, request: ControlRequest): Promise<ControlResponse> {

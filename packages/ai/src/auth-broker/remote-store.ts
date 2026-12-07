@@ -22,6 +22,7 @@ import {
 	type CachedCredentialHealth,
 	type CachedUsagePresentation,
 	type CredentialDispatchTicket,
+	CredentialImportUnsupportedError,
 	type CredentialInventoryRecord,
 	formatOAuthIdentityLabel,
 	type MCPOAuthRefreshClient,
@@ -36,6 +37,7 @@ import type { OAuthCredentials } from "../utils/oauth/types";
 import {
 	type AuthBrokerClient,
 	AuthBrokerCredentialMetadataUnsupportedError,
+	AuthBrokerError,
 	AuthBrokerStreamUnsupportedError,
 } from "./client";
 import { cleanReason } from "./redact";
@@ -992,6 +994,27 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 		const { inserted, reason } = await this.#client.uploadCredentialIfAbsent(provider, credential);
 		await this.refreshSnapshot();
 		return { inserted, reason, provider, entries: this.listAuthCredentials(provider) };
+	}
+
+	async insertAuthCredentialRemoteIfProviderEmpty(
+		provider: string,
+		credential: AuthCredential,
+	): Promise<AuthCredentialIfAbsentResult> {
+		let response: { inserted: boolean; reason: AuthCredentialIfAbsentResult["reason"] };
+		try {
+			response = await this.#client.uploadCredentialIfProviderEmpty(provider, credential);
+		} catch (error) {
+			// An older broker has no such route; never fall back to the identity-updating if-absent path.
+			if (error instanceof AuthBrokerError && error.status === 404) throw new CredentialImportUnsupportedError();
+			throw error;
+		}
+		await this.refreshSnapshot();
+		return {
+			inserted: response.inserted,
+			reason: response.reason,
+			provider,
+			entries: this.listAuthCredentials(provider),
+		};
 	}
 
 	/**

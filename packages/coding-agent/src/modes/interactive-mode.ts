@@ -58,8 +58,10 @@ import {
 	isSessionDisposalIncompleteError,
 } from "../session/agent-session";
 import type { HistoryStorage } from "../session/history-storage";
+import { operatorErrorMessage } from "../session/operator-error-message";
 import type { SessionContext, SessionManager } from "../session/session-manager";
 import { getRecentSessions, getSessionMessageEntryId } from "../session/session-manager";
+import { SessionHeldError } from "../session/session-ownership";
 import { createDefaultPaseoAnnounceDependencies, startPaseoAnnouncement } from "../setup/paseo/announce";
 import type { LspStartupServerInfo } from "../tools";
 import { formatPhaseDisplayName } from "../tools/todo-write";
@@ -868,7 +870,9 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.keybindings.setDisplayContext(this.#keyDisplayContext);
 
 		// Register session manager flush for signal handlers (SIGINT, SIGTERM, SIGHUP)
-		this.#cleanupUnsubscribe = postmortem.register("session-manager-flush", () => this.sessionManager.flush());
+		this.#cleanupUnsubscribe = postmortem.register("session-manager-flush", () =>
+			this.sessionManager.flushBeforeLeaving(),
+		);
 
 		// Tear down subprocess-spawning tools (browser Chrome, Python eval kernel) on a
 		// signal kill (SIGINT/SIGTERM/SIGHUP) so they aren't reparented to PID 1 (#698).
@@ -1970,8 +1974,9 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.promptSuggestion.clear();
 		this.#btwController.dispose();
 
-		// Flush pending session writes before shutdown.
-		await this.sessionManager.flush();
+		// Flush pending session writes before shutdown. A transcript another process
+		// changed has nothing left to flush and must not turn /quit into a crash.
+		await this.sessionManager.flushBeforeLeaving();
 		try {
 			await this.sessionManager.saveDraft(draftText);
 		} catch (err) {
@@ -2776,10 +2781,52 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#selectorController.showSessionSelector();
 	}
 
-	handleResumeSession(sessionPath: string): Promise<void> {
+	handleResumeSession(
+		sessionPath: string,
+		options?: { readonly cancelledStatus?: string; readonly continueHere?: boolean },
+	): Promise<void> {
 		this.#btwController.dispose();
 		this.resetObserverRegistry();
-		return this.#selectorController.handleResumeSession(sessionPath);
+		return this.#selectorController.handleResumeSession(sessionPath, options);
+	}
+
+	/**
+	 * A turn enforce refused before it wrote anything (single-owner design §2.7, §3.1): another
+	 * process now holds this session, or gjc could not check. The optimistic message goes and the draft
+	 * comes back to the editor, after any text typed since. A held session then gets the held-session
+	 * warning, through `/resume`'s flow for this session's own file, with Fork and Cancel only.
+	 */
+	/** A turn refused before it recorded anything: enforce ownership or prompt ingress. The draft goes back. */
+	handleRefusedSessionTurn(error: unknown, input: SubmittedUserInput): void {
+		// Like the controller's hand-back, the draft only returns to a composer nothing newer has used.
+		const restored =
+			!input.customType &&
+			(input.text.length > 0 || (input.images?.length ?? 0) > 0) &&
+			this.editor.getText().trim().length === 0 &&
+			this.pendingImages.length === 0;
+		// The optimistic user message was never sent, whether or not the draft can come back.
+		if (!input.customType) this.rebuildChatFromMessages("reconcile-same-transcript");
+		if (restored) {
+			if (input.text.length > 0) this.editor.setText(input.text);
+			if (input.images?.length) this.pendingImages = [...input.images];
+			this.updateEditorChrome();
+		}
+		this.ui.requestRender();
+		const sessionFile = this.sessionManager.getSessionFile();
+		if (
+			!(error instanceof SessionHeldError) ||
+			error.sessionId !== this.sessionManager.getSessionId() ||
+			!sessionFile
+		) {
+			this.showError(operatorErrorMessage(error));
+			return;
+		}
+		void this.handleResumeSession(sessionFile, {
+			continueHere: false,
+			cancelledStatus: restored
+				? "Not sent: this session is open in another process. Your message is back in the editor."
+				: "Not sent: this session is open in another process.",
+		}).catch(failure => this.showError(operatorErrorMessage(failure)));
 	}
 
 	handleSessionDeleteCommand(): Promise<void> {
