@@ -546,15 +546,26 @@ function redactAccumulatedContentWithState(
 		}
 	}
 
+	// Build reverse maps for O(1) lookup instead of O(n) indexOf (Finding 3)
+	const oldProjectionMap = new Map<number, number>();
+	for (let projIdx = 0; projIdx < oldProjectionIndices.length; projIdx += 1) {
+		oldProjectionMap.set(oldProjectionIndices[projIdx], projIdx);
+	}
+	const newProjectionMap = new Map<number, number>();
+	for (let projIdx = 0; projIdx < newProjectionIndices.length; projIdx += 1) {
+		newProjectionMap.set(newProjectionIndices[projIdx], projIdx);
+	}
+
 	// Join projections with newlines and redact them using line-preserving variant
+	// Distinguish zero lines from one empty line (Finding 5)
 	const oldProjectionOriginal = oldProjectionLines.length === 0 ? "" : oldProjectionLines.join("\n");
 	const newProjectionOriginal = newProjectionLines.length === 0 ? "" : newProjectionLines.join("\n");
 	const oldProjectionRedacted = redactCrashSecretsPreservingLines(oldProjectionOriginal);
 	const newProjectionRedacted = redactCrashSecretsPreservingLines(newProjectionOriginal);
 
-	// Split back to lines by newline, but handle empty projections
-	const oldRedactedLines = oldProjectionRedacted === "" ? [] : oldProjectionRedacted.split("\n");
-	const newRedactedLines = newProjectionRedacted === "" ? [] : newProjectionRedacted.split("\n");
+	// Split back to lines, preserving single-empty-line projections (Finding 5)
+	const oldRedactedLines = oldProjectionOriginal === "" ? [] : oldProjectionRedacted.split("\n");
+	const newRedactedLines = newProjectionOriginal === "" ? [] : newProjectionRedacted.split("\n");
 
 	// Verify line count is preserved (should always be true with line-preserving redaction)
 	if (oldRedactedLines.length !== oldProjectionLines.length) {
@@ -572,7 +583,7 @@ function redactAccumulatedContentWithState(
 	const oldSideChanged = oldProjectionOriginal !== oldProjectionRedacted;
 	const newSideChanged = newProjectionOriginal !== newProjectionRedacted;
 
-	// Map redactions back to individual diff lines by index
+	// Map redactions back to individual diff lines by index using reverse maps (Finding 3)
 	const result: LineInfo[] = [];
 
 	for (let i = 0; i < lineInfos.length; i += 1) {
@@ -583,23 +594,24 @@ function redactAccumulatedContentWithState(
 
 		if (prefix === " ") {
 			// Context line: appears in both projections
-			const oldIdx = oldProjectionIndices.indexOf(i);
-			const newIdx = newProjectionIndices.indexOf(i);
+			const oldIdx = oldProjectionMap.get(i);
+			const newIdx = newProjectionMap.get(i);
 
-			if (oldIdx >= 0 && newIdx >= 0) {
+			if (oldIdx !== undefined && newIdx !== undefined) {
 				if (!oldSideChanged && !newSideChanged) {
 					// Neither side changed: use original
 					redactedContent = info.content;
-				} else {
-					// Use old-side redacted content (should match new-side for context lines)
-					redactedContent = oldRedactedLines[oldIdx];
+				} else if (oldSideChanged || newSideChanged) {
+					// Conservatively merge: if either side changed, use a redacted version (Finding 2)
+					// For context lines, old and new should produce identical redaction, but use new if available
+					redactedContent = newSideChanged ? newRedactedLines[newIdx] : oldRedactedLines[oldIdx];
 				}
 			}
 		} else if (prefix === "-") {
 			// Deleted line: appears in old projection only
-			const oldIdx = oldProjectionIndices.indexOf(i);
+			const oldIdx = oldProjectionMap.get(i);
 
-			if (oldIdx >= 0) {
+			if (oldIdx !== undefined) {
 				if (oldSideChanged) {
 					// Map by index - line count is guaranteed to match
 					redactedContent = oldRedactedLines[oldIdx];
@@ -607,9 +619,9 @@ function redactAccumulatedContentWithState(
 			}
 		} else if (prefix === "+") {
 			// Added line: appears in new projection only
-			const newIdx = newProjectionIndices.indexOf(i);
+			const newIdx = newProjectionMap.get(i);
 
-			if (newIdx >= 0) {
+			if (newIdx !== undefined) {
 				if (newSideChanged) {
 					// Map by index - line count is guaranteed to match
 					redactedContent = newRedactedLines[newIdx];
@@ -631,15 +643,16 @@ function redactAccumulatedContentWithState(
 
 	// Helper to update bracket stack based on a line of text, with quote-awareness.
 	// Brackets inside quoted strings are not counted as container brackets.
-	// Returns [newDepth, inStringAtEnd] to track multi-line strings.
+	// Returns [newDepth, delimiterAtEnd] where delimiter is empty string (not in string) or
+	// the quote character if at end of line while inside a quoted string (Finding 4).
 	const processBracketsQuoteAware = (
 		stack: string[],
 		text: string,
 		depth: number,
-		inStringAtStart: boolean,
-	): [number, boolean] => {
-		let inString = inStringAtStart;
-		let stringDelimiter = "";
+		delimiterAtStart: string,
+	): [number, string] => {
+		let inString = delimiterAtStart !== "";
+		let stringDelimiter = delimiterAtStart;
 		let localDepth = depth;
 
 		for (let i = 0; i < text.length; i += 1) {
@@ -677,7 +690,7 @@ function redactAccumulatedContentWithState(
 			}
 		}
 
-		return [localDepth, inString];
+		return [localDepth, stringDelimiter];
 	};
 
 	// Pre-calculate bracket depths for both projections independently
@@ -691,7 +704,7 @@ function redactAccumulatedContentWithState(
 	let oldProjDepth = inputState.oldSideBracketDepth ?? inputState.bracketDepth;
 	const oldProjStack: string[] = [...(inputState.oldSideBracketStack ?? inputState.bracketStack)];
 
-	let oldInString = false; // Track if we're in a string at line end for multi-line string continuation
+	let oldStringDelimiter = ""; // Track quote delimiter across lines for multi-line strings (Finding 4)
 
 	for (let i = 0; i < lineInfos.length; i += 1) {
 		const originalInfo = lineInfos[i];
@@ -700,14 +713,14 @@ function redactAccumulatedContentWithState(
 		oldProjectionStateAtLine.push(oldProjDepth);
 
 		if (prefix === " " || prefix === "-") {
-			const oldIdx = oldProjectionIndices.indexOf(i);
-			if (oldIdx >= 0) {
+			const oldIdx = oldProjectionMap.get(i);
+			if (oldIdx !== undefined) {
 				const originalContent = oldProjectionLines[oldIdx];
-				[oldProjDepth, oldInString] = processBracketsQuoteAware(
+				[oldProjDepth, oldStringDelimiter] = processBracketsQuoteAware(
 					oldProjStack,
 					originalContent,
 					oldProjDepth,
-					oldInString,
+					oldStringDelimiter,
 				);
 			}
 		}
@@ -717,7 +730,7 @@ function redactAccumulatedContentWithState(
 	const newProjectionStateAtLine: number[] = [];
 	let newProjDepth = inputState.newSideBracketDepth ?? inputState.bracketDepth;
 	const newProjStack: string[] = [...(inputState.newSideBracketStack ?? inputState.bracketStack)];
-	let newInString = false; // Track if we're in a string at line end for multi-line string continuation
+	let newStringDelimiter = ""; // Track quote delimiter across lines for multi-line strings (Finding 4)
 
 	for (let i = 0; i < lineInfos.length; i += 1) {
 		const originalInfo = lineInfos[i];
@@ -726,14 +739,14 @@ function redactAccumulatedContentWithState(
 		newProjectionStateAtLine.push(newProjDepth);
 
 		if (prefix === " " || prefix === "+") {
-			const newIdx = newProjectionIndices.indexOf(i);
-			if (newIdx >= 0) {
+			const newIdx = newProjectionMap.get(i);
+			if (newIdx !== undefined) {
 				const originalContent = newProjectionLines[newIdx];
-				[newProjDepth, newInString] = processBracketsQuoteAware(
+				[newProjDepth, newStringDelimiter] = processBracketsQuoteAware(
 					newProjStack,
 					originalContent,
 					newProjDepth,
-					newInString,
+					newStringDelimiter,
 				);
 			}
 		}
@@ -767,8 +780,8 @@ function redactAccumulatedContentWithState(
 	// (containers opened in previous hunks or opened in this hunk but not closed)
 	// We track bracket depth and stack separately for each projection since they can be asymmetric
 	// Asymmetric containers: if old side is deeper, redact new side too for safety
-	let oldInStringTrack = false; // Track string state across lines in final pass
-	let newInStringTrack = false; // Track string state across lines in final pass
+	let oldStringDelimiterTrack = ""; // Track quote delimiter across lines (Finding 4)
+	let newStringDelimiterTrack = ""; // Track quote delimiter across lines (Finding 4)
 
 	for (let i = 0; i < lineInfos.length; i += 1) {
 		const info = result[i]; // The corresponding redacted line info
@@ -783,8 +796,8 @@ function redactAccumulatedContentWithState(
 		// Only deleted lines (which appear only on the old side) may need redaction
 		// if the opening bracket was on a previous hunk's deleted line.
 		if (prefix === "-") {
-			const oldIdx = oldProjectionIndices.indexOf(i);
-			if (oldIdx >= 0) {
+			const oldIdx = oldProjectionMap.get(i);
+			if (oldIdx !== undefined) {
 				const originalContent = oldProjectionLines[oldIdx];
 
 				// Check if this line is only structural (brackets, whitespace, etc.)
@@ -803,11 +816,11 @@ function redactAccumulatedContentWithState(
 				}
 
 				// Update bracket depth and stack for next line, tracking old-side independently
-				[oldBracketDepth, oldInStringTrack] = processBracketsQuoteAware(
+				[oldBracketDepth, oldStringDelimiterTrack] = processBracketsQuoteAware(
 					oldBracketStack,
 					originalContent,
 					oldBracketDepth,
-					oldInStringTrack,
+					oldStringDelimiterTrack,
 				);
 			}
 		}
@@ -815,44 +828,44 @@ function redactAccumulatedContentWithState(
 		// Handle context lines (old-side projection) - track bracket depth and selectively redact
 		// Redact lines that look like they're part of a data structure (JSON/YAML), but keep plain text
 		if (prefix === " ") {
-			const oldIdx = oldProjectionIndices.indexOf(i);
-			const newIdx = newProjectionIndices.indexOf(i);
-			if (oldIdx >= 0) {
+			const oldIdx = oldProjectionMap.get(i);
+			const newIdx = newProjectionMap.get(i);
+			if (oldIdx !== undefined) {
 				const originalContent = oldProjectionLines[oldIdx];
 				const isOnlyStructure = /^[\s[\]{}:,.]*$/.test(info.content);
 				const isStructureData = looksLikeStructureData(info.content);
 
 				// Redact if:
 				// 1. Inside container at START of line AND looks like structure data, OR
-				// 2. Inside a multi-line string at START of line (oldInStringTrack=true)
+				// 2. Inside a multi-line string at START of line (oldStringDelimiterTrack !== "")
 				// Also skip purely structural lines and already-redacted content
 				if (
 					info.content !== "" &&
 					!isOnlyStructure &&
 					!info.content.includes("«redacted") &&
 					((startDepths.oldDepth > 0 && isStructureData) || // Inside container + looks like structure
-						oldInStringTrack) // Inside a multi-line string continuation
+						oldStringDelimiterTrack !== "") // Inside a multi-line string continuation
 				) {
 					info.content = "«redacted»";
 				}
 
 				// Update bracket depth and stack for old-side
-				[oldBracketDepth, oldInStringTrack] = processBracketsQuoteAware(
+				[oldBracketDepth, oldStringDelimiterTrack] = processBracketsQuoteAware(
 					oldBracketStack,
 					originalContent,
 					oldBracketDepth,
-					oldInStringTrack,
+					oldStringDelimiterTrack,
 				);
 			}
-			if (newIdx >= 0) {
+			if (newIdx !== undefined) {
 				const originalContent = newProjectionLines[newIdx];
 
 				// Also update bracket depth for new-side projection (tracked separately, not carried forward)
-				[newBracketDepth, newInStringTrack] = processBracketsQuoteAware(
+				[newBracketDepth, newStringDelimiterTrack] = processBracketsQuoteAware(
 					newBracketStack,
 					originalContent,
 					newBracketDepth,
-					newInStringTrack,
+					newStringDelimiterTrack,
 				);
 			}
 		}
@@ -863,8 +876,8 @@ function redactAccumulatedContentWithState(
 		// if the opening bracket was on a previous hunk's added line.
 		// Also redact if oldBracketDepth > newBracketDepth (asymmetric container).
 		if (prefix === "+") {
-			const newIdx = newProjectionIndices.indexOf(i);
-			if (newIdx >= 0) {
+			const newIdx = newProjectionMap.get(i);
+			if (newIdx !== undefined) {
 				const originalContent = newProjectionLines[newIdx];
 
 				// Check if this line is only structural (brackets, whitespace, etc.)
@@ -885,11 +898,11 @@ function redactAccumulatedContentWithState(
 				}
 
 				// Update bracket depth for next line (new side only, not carried forward)
-				[newBracketDepth, newInStringTrack] = processBracketsQuoteAware(
+				[newBracketDepth, newStringDelimiterTrack] = processBracketsQuoteAware(
 					newBracketStack,
 					originalContent,
 					newBracketDepth,
-					newInStringTrack,
+					newStringDelimiterTrack,
 				);
 			}
 		}

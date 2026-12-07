@@ -279,6 +279,9 @@ function redactCrashSecretsWithRules(text: string, rules: CredentialRedactionRul
 	let redacted = redactCredentialContainers(text, rules);
 	// Block scalar bodies span lines and must be masked before line-bounded rules handle the header.
 	redacted = redactYamlBlockScalars(redacted, rules);
+	// Redact folded headers (indented continuation lines following credential headers).
+	// This handles Cookie and other credentials that span multiple lines.
+	redacted = redactFoldedHeaders(redacted, rules);
 	redacted = redacted.replace(
 		/(?<![A-Za-z0-9_-])(?:Bearer|Basic|Token)\s+[A-Za-z0-9._~+/=-]{8,}/gi,
 		"«redacted-auth»",
