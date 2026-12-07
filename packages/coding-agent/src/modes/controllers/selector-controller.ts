@@ -217,15 +217,7 @@ import type { TranscriptItemRegistry } from "../transcript-item-registry";
 import { resolveExplicitUiLanguage, type UiLanguage } from "../ui-language";
 import { acquireResumeProgressLease, type ResumeProgressLease } from "../utils/ui-helpers";
 
-const CALLBACK_SERVER_PROVIDERS = new Set<string>([
-	"anthropic",
-	"openai-codex",
-	"gitlab-duo",
-	"google-gemini-cli",
-	"google-antigravity",
-	"xai",
-	"grok-build",
-]);
+const CALLBACK_SERVER_PROVIDERS = new Set<string>(["anthropic", "openai-codex", "gitlab-duo", "xai", "grok-build"]);
 
 const MANUAL_LOGIN_TIP = "Tip: You can complete pairing with /login <redirect URL>.";
 
@@ -286,6 +278,10 @@ interface DefaultAssignmentRollbackSnapshot {
 export class SelectorController {
 	#smartRouting: RoutingSettingsService;
 	#modelSelector?: ModelSelectorComponent;
+	/** Bumped per shown selector and on close; a stale `done` from a replaced selector is a no-op. */
+	#selectorGeneration = 0;
+	/** A DEFAULT pick is waiting for the running turn; a second pick would commit against a stale owner. */
+	#defaultModelChangePending = false;
 	#settingsSelector?: SettingsSelectorComponent;
 	#statusLinePreview?: Partial<StatusLineSettings>;
 	#statusLinePreviewActive = false;
@@ -483,7 +479,12 @@ export class SelectorController {
 		this.#settingsSelector = undefined;
 		this.#statusLinePreview = undefined;
 		this.#statusLinePreviewActive = false;
+		// A component may call done after a newer selector replaced it (e.g. a deferred
+		// Escape on a closed /model menu); only the current selector may close itself.
+		const generation = ++this.#selectorGeneration;
 		const done = () => {
+			if (generation !== this.#selectorGeneration) return;
+			this.#selectorGeneration++;
 			this.#modelSelector = undefined;
 			this.#settingsSelector = undefined;
 			this.#statusLinePreview = undefined;
@@ -1793,21 +1794,16 @@ export class SelectorController {
 							const targetRoles: readonly GjcModelAssignmentTargetId[] = selection.roles;
 							const includesDefault = targetRoles.includes("default");
 							const includesRoleAgent = targetRoles.some(targetRole => targetRole !== "default");
-							if (includesRoleAgent) {
-								const apiKey = await this.ctx.session.modelRegistry.getApiKey(
-									model,
-									this.ctx.session.credentialSessionId,
-								);
-								if (!apiKey) {
-									throw new Error(`No API key for ${model.provider}/${model.id}`);
+							if (includesDefault) {
+								if (this.#defaultModelChangePending) {
+									done();
+									this.ctx.showStatus(
+										"A default model change is already queued until the agent is idle; pick again after it applies.",
+									);
+									this.ctx.ui.requestRender();
+									return;
 								}
-							}
-							if (includesDefault && !includesRoleAgent) {
-								const apiKey = await this.ctx.session.modelRegistry.getApiKey(
-									model,
-									this.ctx.session.credentialSessionId,
-								);
-								if (!apiKey) throw new Error(`No API key for ${model.provider}/${model.id}`);
+								this.#defaultModelChangePending = true;
 							}
 							const value =
 								selectedSelector ?? formatModelSelectorValue(`${model.provider}/${model.id}`, thinkingLevel);
@@ -1817,53 +1813,74 @@ export class SelectorController {
 								selectedSelector && thinkingLevel && selectedSelector.endsWith(`:${thinkingLevel}`)
 									? selectedSelector.slice(0, -thinkingLevel.length - 1)
 									: selectedSelector;
-							if (includesRoleAgent && !includesDefault) this.ctx.session.markUserModelSelection();
-
 							let defaultMutationStarted = false;
 							let defaultUsageSequence: number | undefined;
 							let assignmentMutationStarted = false;
 							try {
-								if (includesDefault) {
-									await this.ctx.session.setModel(model, "default", {
-										observedOwnership,
-										assignments,
-										selector: defaultSelector,
-										thinkingLevel,
-										cause: "user-selection",
-										// Recorded below once every assignment succeeded; a rollback leaves no usage.
-										recordUsage: false,
-										onMutationStarted: () => {
-											defaultMutationStarted = true;
-											defaultUsageSequence = this.ctx.session.beginModelSelectionUsage();
-										},
-									});
-									if (thinkingLevel && thinkingLevel !== ThinkingLevel.Inherit) {
-										await this.ctx.session.setThinkingLevelForSession(thinkingLevel);
+								if (includesRoleAgent) {
+									const apiKey = await this.ctx.session.modelRegistry.getApiKey(
+										model,
+										this.ctx.session.credentialSessionId,
+									);
+									if (!apiKey) {
+										throw new Error(`No API key for ${model.provider}/${model.id}`);
 									}
 								}
-								if (!includesDefault) {
-									assignmentMutationStarted = true;
-									const materialized = await materializeActiveModelProfileAssignments({
-										session: this.ctx.session,
-										settings: this.ctx.settings,
-										observedOwnership,
-										assignments,
-									});
-									if (!materialized) {
-										await commitModelAssignments(this.ctx.settings, assignments, observedOwnership);
-										for (const targetRole of targetRoles) {
-											const target = GJC_MODEL_ASSIGNMENT_TARGETS[targetRole];
-											this.ctx.session.markProfileRoleOverrideManual?.(target.settingsPath, targetRole);
+								if (includesDefault && !includesRoleAgent) {
+									const apiKey = await this.ctx.session.modelRegistry.getApiKey(
+										model,
+										this.ctx.session.credentialSessionId,
+									);
+									if (!apiKey) throw new Error(`No API key for ${model.provider}/${model.id}`);
+								}
+								if (includesRoleAgent && !includesDefault) this.ctx.session.markUserModelSelection();
+								try {
+									if (includesDefault) {
+										await this.ctx.session.setModel(model, "default", {
+											observedOwnership,
+											assignments,
+											selector: defaultSelector,
+											thinkingLevel,
+											cause: "user-selection",
+											// Recorded below once every assignment succeeded; a rollback leaves no usage.
+											recordUsage: false,
+											onMutationStarted: () => {
+												defaultMutationStarted = true;
+												defaultUsageSequence = this.ctx.session.beginModelSelectionUsage();
+											},
+										});
+										if (thinkingLevel && thinkingLevel !== ThinkingLevel.Inherit) {
+											await this.ctx.session.setThinkingLevelForSession(thinkingLevel);
 										}
 									}
+									if (!includesDefault) {
+										assignmentMutationStarted = true;
+										const materialized = await materializeActiveModelProfileAssignments({
+											session: this.ctx.session,
+											settings: this.ctx.settings,
+											observedOwnership,
+											assignments,
+										});
+										if (!materialized) {
+											await commitModelAssignments(this.ctx.settings, assignments, observedOwnership);
+											for (const targetRole of targetRoles) {
+												const target = GJC_MODEL_ASSIGNMENT_TARGETS[targetRole];
+												this.ctx.session.markProfileRoleOverrideManual?.(target.settingsPath, targetRole);
+											}
+										}
+									}
+								} catch (error) {
+									await this.#restoreDefaultAssignmentRollback(
+										rollbackSnapshot,
+										error,
+										defaultMutationStarted,
+										defaultMutationStarted || assignmentMutationStarted,
+									);
 								}
-							} catch (error) {
-								await this.#restoreDefaultAssignmentRollback(
-									rollbackSnapshot,
-									error,
-									defaultMutationStarted,
-									defaultMutationStarted || assignmentMutationStarted,
-								);
+							} finally {
+								if (includesDefault) {
+									this.#defaultModelChangePending = false;
+								}
 							}
 							modelSelector.refreshRoleAssignments({
 								currentModel: this.ctx.session.model,
@@ -1892,15 +1909,33 @@ export class SelectorController {
 						} else if (role === "default") {
 							const rollbackSnapshot = this.#captureDefaultAssignmentRollback();
 							// Default: update agent state and persist as the active default model.
-							const apiKey = await this.ctx.session.modelRegistry.getApiKey(
-								model,
-								this.ctx.session.credentialSessionId,
-							);
-							if (!apiKey) throw new Error(`No API key for ${model.provider}/${model.id}`);
+							// Claim the pending flag synchronously before any await, to prevent concurrent DEFAULT picks.
+							if (this.#defaultModelChangePending) {
+								done();
+								this.ctx.showStatus(
+									"A default model change is already queued until the agent is idle; pick again after it applies.",
+								);
+								this.ctx.ui.requestRender();
+								return;
+							}
+							this.#defaultModelChangePending = true;
 							let defaultMutationStarted = false;
 							let defaultUsageSequence: number | undefined;
-
 							try {
+								const apiKey = await this.ctx.session.modelRegistry.getApiKey(
+									model,
+									this.ctx.session.credentialSessionId,
+								);
+								if (!apiKey) throw new Error(`No API key for ${model.provider}/${model.id}`);
+								// setModel waits for the running turn before it takes the selection
+								// admission. Close the selector first, as the profile branch does, so a
+								// pick during a turn does not leave an inert menu mounted until it ends.
+								if (this.ctx.session.isAwaitingIdle) {
+									done();
+									this.ctx.showStatus("Default model change queued until the agent is idle.");
+									this.ctx.ui.requestRender();
+								}
+
 								await this.ctx.session.setModel(model, role, {
 									observedOwnership,
 									selector: selectedSelector,
@@ -1924,6 +1959,8 @@ export class SelectorController {
 									defaultMutationStarted,
 									defaultMutationStarted,
 								);
+							} finally {
+								this.#defaultModelChangePending = false;
 							}
 							refreshRoleAssignments();
 							// setModel awaited: a newer recorded choice keeps the MRU head.

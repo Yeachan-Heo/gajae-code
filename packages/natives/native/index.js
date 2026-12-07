@@ -36,7 +36,7 @@ export const TtyWriter = nativeBindings.TtyWriter;
 // functions
 export const __gjcInstallTokioRuntime = nativeBindings.__gjcInstallTokioRuntime;
 export const __piNativesPublishOutcomeV1 = nativeBindings.__piNativesPublishOutcomeV1;
-export const __piNativesV0_22_2 = nativeBindings.__piNativesV0_22_2;
+export const __piNativesV0_22_4 = nativeBindings.__piNativesV0_22_4;
 export const applyBashFixups = nativeBindings.applyBashFixups;
 export const applyOwnerOnlyFdSecurity = nativeBindings.applyOwnerOnlyFdSecurity;
 export const applyOwnerOnlyPathSecurity = nativeBindings.applyOwnerOnlyPathSecurity;
@@ -75,7 +75,6 @@ export const getSupportedLanguages = nativeBindings.getSupportedLanguages;
 export const getWorkProfile = nativeBindings.getWorkProfile;
 export const glob = nativeBindings.glob;
 export const grep = nativeBindings.grep;
-export const h06FormatHashLines = nativeBindings.h06FormatHashLines;
 export const hasMatch = nativeBindings.hasMatch;
 export const highlightCode = nativeBindings.highlightCode;
 export const htmlToMarkdown = nativeBindings.htmlToMarkdown;
@@ -174,10 +173,12 @@ export const FileLockProbeState = {
 };
 export const FileLockPruneStatus = {
 	Removed: "removed",
+	Marked: "marked",
 	Held: "held",
 	Absent: "absent",
 	Recent: "recent",
 	Kept: "kept",
+	InUse: "in_use",
 	Unavailable: "unavailable",
 	TimedOut: "timed_out",
 	Failed: "failed",

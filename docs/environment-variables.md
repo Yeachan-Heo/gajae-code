@@ -112,7 +112,9 @@ These are consumed via `getEnvApiKey()` (`packages/ai/src/stream.ts`) unless not
 | `STANDARDCOMPUTE_API_KEY`       | Standard Compute auth                            | Using the `standardcompute` provider preset                    | Create at https://standardcompute.com/dashboard                                                     |
 | `UBERLLM_API_KEY`               | UberLLM auth                                     | Using the `uberllm` provider preset                            | Create at https://uberllm.dev/signup                                                                |
 | `REQUESTY_API_KEY`              | Requesty auth                                    | Using the `requesty` provider preset                           | Create at https://app.requesty.ai/api-keys                                                          |
+| `WORLDROUTER_API_KEY` | WorldRouter auth | Using the `worldrouter` provider preset | Create at the [WorldRouter dashboard](https://www.worldrouter.ai/dashboard/api-keys) |
 | `LLMTR_API_KEY`                 | LLMTR auth                                       | Using the `llmtr` provider preset                              | Create at https://llmtr.com/dashboard/keys                                                          |
+| `TEAMOROUTER_API_KEY`           | TeamoRouter auth                                 | Using the `teamorouter` provider preset                        | Create at https://teamorouter.com/dashboard?tab=api-keys                                            |
 | `KILO_API_KEY`                  | Kilo auth                                        | Using Kilo models                                              |                                                                                                     |
 | `OLLAMA_CLOUD_API_KEY`          | Ollama Cloud auth                                | Using `ollama-cloud` provider                                  |                                                                                                     |
 | `GITLAB_TOKEN`                  | GitLab Duo auth                                  | Using `gitlab-duo` provider                                    |                                                                                                     |
@@ -238,7 +240,6 @@ Supported aliases:
 | OpenAI | `OPENAI_BASE_URL` |
 | Anthropic | `ANTHROPIC_BASE_URL` |
 | Google Gemini | `GOOGLE_BASE_URL`, `GEMINI_BASE_URL` |
-| Google Antigravity | `GOOGLE_ANTIGRAVITY_BASE_URL`, then `GOOGLE_BASE_URL`, then `GEMINI_BASE_URL` |
 | Google Gemini CLI | `GOOGLE_GEMINI_CLI_BASE_URL`, then `GOOGLE_BASE_URL`, then `GEMINI_BASE_URL` |
 | Google Vertex | `GOOGLE_VERTEX_BASE_URL`, then `GOOGLE_BASE_URL`, then `GEMINI_BASE_URL` |
 | Any provider id | derived `<PROVIDER_ID>_BASE_URL`, uppercased with non-alphanumerics converted to `_` (for example `my-proxy` → `MY_PROXY_BASE_URL`) |
@@ -539,7 +540,7 @@ Extra conditional behavior:
 | `SGLANG_BASE_URL`            | Trusted SGLang discovery base URL override (`http://127.0.0.1:30000/v1` if unset); project `.env` values are ignored, and credentialless remote discovery is rejected |
 | `OLLAMA_BASE_URL`            | Default implicit Ollama discovery base URL override (`http://127.0.0.1:11434` if unset)            |
 | `LLAMA_CPP_BASE_URL`         | Default implicit Llama.cpp discovery base URL override (`http://127.0.0.1:8080` if unset)          |
-| `GJC_EDIT_VARIANT`            | Forces edit tool variant (`patch`, `replace`, `hashline`, `vim`, `apply_patch`). The force beats `edit.modelVariants`, `edit.mode`, and automatic model-family routing; invalid values fail fast at startup. `PI_EDIT_VARIANT` is the legacy alias. |
+| `GJC_EDIT_VARIANT`            | Forces edit tool variant (`patch`, `replace`, `vim`, `apply_patch`). The force beats `edit.modelVariants`, `edit.mode`, and automatic model-family routing; invalid values fail fast at startup. `PI_EDIT_VARIANT` is the legacy alias. |
 | `GJC_FORCE_IMAGE_PROTOCOL`    | Forces supported image protocol (`kitty`, `iterm2`/`iterm`, `sixel`, `none`) where used            |
 | `GJC_ALLOW_SIXEL_PASSTHROUGH` | Allows SIXEL passthrough when `GJC_FORCE_IMAGE_PROTOCOL=sixel`                                      |
 | `GJC_NO_PTY`                  | If `1`, disables interactive PTY path for bash tool                                                |
@@ -691,6 +692,18 @@ Devin authentication lives entirely in the Devin CLI (`devin auth login`, or `WI
 | Variable | Values | Default | Behavior |
 | --- | --- | --- | --- |
 | `GJC_HOST_STATUS` | `terax` | unset | Opts the interactive TUI into per-turn agent status markers (`ESC ] 777 ; notify;Terax;gjc;<working\|attention\|finished> BEL`). Unset, or set to anything else, emits no bytes. `777;notify` is the rxvt notification extension: Ghostty and cmux raise a desktop notification for it, so the marker is opt-in rather than sniffed. A host opts in by exporting this from its shell integration. |
+
+---
+
+## 12c) Antigravity CLI provider (ACP)
+
+| Variable | Values | Default | Behavior |
+| --- | --- | --- | --- |
+| `GJC_AGY_CLI_PATH` | executable path | `agy` on `PATH` | Executable GJC spawns as `<path> acp`. Use it when Google Antigravity CLI (`agy`) is installed outside `PATH`. |
+| `GJC_AGY_MODE` | `bridge`, `agent` | `bridge` | Selects Inverted MCP Tool-Yield ACP Bridge (`bridge`, running GJC's own tools, permissions, system prompt, and maintenance calls) vs native Antigravity agent execution (`agent`, like `devin-acp`). |
+| `GJC_AGY_PERMISSION_MODE` | `allow`, `deny` | `allow` | How GJC answers ACP `session/request_permission` prompts (`allow` grants `allow_once`; `deny` selects `reject_once`/`reject_always`; unknown values fail closed to `deny`). |
+
+Antigravity authentication stays inside `agy` itself; GJC stores no Antigravity credential. All three variables resolve from trusted operator environment sources only (launching shell or user/agent `.env` files); repository `.env` values are intentionally ignored. See [Antigravity CLI provider (ACP)](./antigravity-acp-provider.md) for details on the bridge architecture, `/model` role bindings, and troubleshooting.
 
 ---
 

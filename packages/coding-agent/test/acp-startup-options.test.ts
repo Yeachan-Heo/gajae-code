@@ -145,6 +145,32 @@ test("ACP reverse permission aliases normalize nested and flat outcomes into the
 				{ outcome: "selected", optionId: "allow_always" },
 				{ outcome: "selected", optionId: "allow_always" },
 			],
+			[
+				{
+					outcome: {
+						outcome: "selected",
+						optionId: "reject_once",
+						kind: "reject_once",
+						comment: "Use safer flag",
+					},
+				},
+				{ outcome: "selected", optionId: "reject_once", kind: "reject_once", comment: "Use safer flag" },
+			],
+			[
+				{ outcome: { outcome: "selected", optionId: "allow_once" }, _meta: { comment: "Approved via ACP meta" } },
+				{ outcome: "selected", optionId: "allow_once", comment: "Approved via ACP meta" },
+			],
+			[
+				{
+					outcome: {
+						outcome: "selected",
+						optionId: "reject_once",
+						kind: "k".repeat(300 * 1024),
+						comment: "x".repeat(300 * 1024),
+					},
+				},
+				{ outcome: "selected", optionId: "reject_once", comment: "x".repeat(4096) },
+			],
 			[{ outcome: "cancelled" }, { outcome: "cancelled" }],
 		] as const) {
 			const connection = {
