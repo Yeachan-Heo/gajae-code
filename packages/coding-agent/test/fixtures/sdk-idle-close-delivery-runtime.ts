@@ -55,7 +55,7 @@ try {
 		reportRuntimeError: error => {
 			throw error;
 		},
-		onShutdown: () => {
+		onShutdown: async () => {
 			shutdown = true;
 		},
 	});

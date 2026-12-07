@@ -668,7 +668,7 @@ export class ExtensionUiController {
 				return tool ? { safeSummary: tool.safeSummary, safeSummaryFields: tool.safeSummaryFields } : undefined;
 			},
 
-			shutdown: () => {
+			shutdown: async () => {
 				// Defer the actual teardown to the main loop, which calls
 				// `checkShutdownRequested()` at idle boundaries so any queued
 				// steering / follow-up messages drain first (see issue #1020).
@@ -909,7 +909,7 @@ export class ExtensionUiController {
 				return tool ? { safeSummary: tool.safeSummary, safeSummaryFields: tool.safeSummaryFields } : undefined;
 			},
 
-			shutdown: () => {
+			shutdown: async () => {
 				// Defer the actual teardown to the main loop, which calls
 				// `checkShutdownRequested()` at idle boundaries so any queued
 				// steering / follow-up messages drain first (see issue #1020).
@@ -1072,7 +1072,7 @@ export class ExtensionUiController {
 						abort: () => {
 							this.ctx.session.abort();
 						},
-						shutdown: () => {
+						shutdown: async () => {
 							// Signal shutdown request
 						},
 						getSystemPrompt: () => [...this.ctx.session.systemPrompt],

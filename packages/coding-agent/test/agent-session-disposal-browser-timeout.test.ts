@@ -147,10 +147,17 @@ describe("AgentSession disposal with browser tab release timeout", () => {
 			// 1. Call dispose() which will timeout with SessionDisposalIncompleteError
 			// 2. Catch the error without throwing
 			// 3. Call process.exit(0)
-			control.shutdown();
+			// Call shutdown and await it - should return a promise
+			const shutdownPromise = (control.shutdown() as unknown as Promise<void>);
 
-			// Give the shutdown handler time to execute its catch handler
-			await Bun.sleep(100);
+			// Verify that shutdown returns a promise (new behavior with the fix)
+			expect(shutdownPromise).toBeInstanceOf(Promise);
+
+			// Await the shutdown to let it complete
+			await shutdownPromise.catch(() => {
+				// Process.exit may cause the promise to never settle,
+				// so we catch any errors here
+			});
 
 			// Verify process.exit was called with 0 (graceful exit)
 			expect(processExitSpy).toHaveBeenCalledWith(0);
@@ -158,6 +165,63 @@ describe("AgentSession disposal with browser tab release timeout", () => {
 			// Verify no unhandled rejection occurred by checking the promise settled
 			// The dispose should have thrown, but been caught
 			expect(true).toBe(true); // Test completed without unhandled rejection
+			} finally {
+				processExitSpy.mockRestore();
+			}
+	});
+
+	it("SDK shutdown handler awaits disposal before exiting (regression test)", async () => {
+		// This test verifies that the shutdown handler properly awaits the disposal
+		// before calling process.exit. The fix is to make shutdown() return a promise
+		// and await it in the calling code.
+		session = await createDisposableSession();
+		releaseTabs.mockResolvedValue(0);
+
+		const control = session!.getSdkCommandContextForTests();
+
+		// Track the order of events
+		const eventLog: string[] = [];
+
+		// Mock releaseTabsForOwner to log when it's called
+		releaseTabs.mockImplementation(async (ownerId, opts) => {
+			eventLog.push("releaseTabsForOwner called");
+			await Bun.sleep(50); // Simulate some async work
+			eventLog.push("releaseTabsForOwner completed");
+			return 0;
+		});
+
+		// Mock process.exit to log when it's called
+		const processExitSpy = vi.spyOn(process, "exit").mockImplementation((_code?: number) => {
+			eventLog.push("process.exit called");
+			return undefined as never;
+		});
+
+		try {
+			const shutdownPromise = (control.shutdown() as unknown as Promise<void>);
+			eventLog.push("shutdown() called");
+
+			// Await the shutdown to let it complete
+			await shutdownPromise.catch(() => {});
+			eventLog.push("shutdown() completed");
+
+			// Verify the ordering: releaseTabsForOwner should complete BEFORE process.exit
+			// Expected order:
+			// 1. shutdown() called
+			// 2. releaseTabsForOwner called
+			// 3. releaseTabsForOwner completed
+			// 4. process.exit called
+			// 5. shutdown() completed
+
+			const releaseTabsCalledIndex = eventLog.indexOf("releaseTabsForOwner called");
+			const releaseTabsCompletedIndex = eventLog.indexOf("releaseTabsForOwner completed");
+			const processExitCalledIndex = eventLog.indexOf("process.exit called");
+
+			expect(releaseTabsCalledIndex).toBeGreaterThanOrEqual(0);
+			expect(releaseTabsCompletedIndex).toBeGreaterThanOrEqual(0);
+			expect(processExitCalledIndex).toBeGreaterThanOrEqual(0);
+
+			// Verify that releaseTabsForOwner completes BEFORE process.exit
+			expect(releaseTabsCompletedIndex).toBeLessThan(processExitCalledIndex);
 		} finally {
 			processExitSpy.mockRestore();
 		}

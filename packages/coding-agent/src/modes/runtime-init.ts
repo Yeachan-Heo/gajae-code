@@ -66,7 +66,7 @@ export interface InitializeExtensionsOptions {
 	/** Reports a runtime error surfaced through {@link ExtensionRunner.onError}. */
 	reportRuntimeError: (error: ExtensionError) => void;
 	/** Optional shutdown hook for caller-specific lifecycle signaling. */
-	onShutdown?: () => void;
+	onShutdown?: () => Promise<void>;
 	/** Optional interactive UI context; omitted for headless callers. */
 	uiContext?: ExtensionUIContext;
 }
@@ -82,7 +82,7 @@ export async function initializeExtensions(session: AgentSession, options: Initi
 	if (!runner) return;
 
 	const { reportSendError, reportRuntimeError, onShutdown, uiContext } = options;
-	const shutdown = onShutdown ?? (() => {});
+	const shutdown = onShutdown ?? (async () => {});
 
 	runner.initialize(
 		// ExtensionActions
@@ -157,7 +157,7 @@ export async function initializeExtensions(session: AgentSession, options: Initi
 				const tool = session.getToolByName(name);
 				return tool ? { safeSummary: tool.safeSummary, safeSummaryFields: tool.safeSummaryFields } : undefined;
 			},
-			shutdown,
+			shutdown: async () => await shutdown(),
 			getContextUsage: () => session.getContextUsage(),
 			getSystemPrompt: () => session.systemPrompt,
 			getWorkflowGate: () => session.getWorkflowGateEmitter(),

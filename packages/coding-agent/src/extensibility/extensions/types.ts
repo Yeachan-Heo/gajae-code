@@ -1714,7 +1714,7 @@ export interface ExtensionContextActions {
 	getActiveTools?: () => string[];
 	getAllTools?: () => string[];
 	resolveTool?: (name: string) => Pick<Tool, "safeSummary" | "safeSummaryFields"> | undefined;
-	shutdown: () => void;
+	shutdown: () => Promise<void>;
 	getContextUsage: () => ContextUsage | undefined;
 	compact: (instructionsOrOptions?: string | CompactOptions) => Promise<void>;
 	getSystemPrompt: () => string[];

@@ -229,7 +229,7 @@ export type NavigateTreeHandler = (
 
 export type SwitchSessionHandler = (sessionPath: string) => Promise<{ cancelled: boolean }>;
 
-export type ShutdownHandler = () => void;
+export type ShutdownHandler = () => Promise<void>;
 
 /**
  * Helper function to emit session_shutdown event to extensions.
@@ -344,7 +344,7 @@ export class ExtensionRunner {
 	#navigateTreeHandler: NavigateTreeHandler = async () => ({ cancelled: false });
 	#switchSessionHandler: SwitchSessionHandler = async () => ({ cancelled: false });
 	#reloadHandler: () => Promise<void> = async () => {};
-	#shutdownHandler: ShutdownHandler = () => {};
+	#shutdownHandler: ShutdownHandler = async () => {};
 	#commandDiagnostics: Array<{ type: string; message: string; path: string }> = [];
 	#commandAliases = new Map<string, RegisteredCommand>();
 	#commandAliasAssignments = new Map<string, string>();

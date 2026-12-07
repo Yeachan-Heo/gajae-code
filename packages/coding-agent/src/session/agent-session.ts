@@ -19146,7 +19146,7 @@ export class AgentSession {
 			],
 			clearContext: () => this.clearContext(),
 			shutdown: () => {
-				(async () => {
+				return (async () => {
 					try {
 						// Wait for bounded disposal with hard outer cap. The dispose() method itself
 						// enforces a deadline (SIGNAL_TEARDOWN_TIMEOUT_MS = 5s) for internal steps,

@@ -1495,9 +1495,9 @@ export async function runSessionHost(
 		sessionDisposalExit = exitAfterSessionDisposal(reason, exitProcess);
 		return sessionDisposalExit;
 	};
-	const stop = (reason?: "detached_idle") => {
+	const stop = async (reason?: "detached_idle") => {
 		if (startupComplete) {
-			void requestSessionStop(reason);
+			await requestSessionStop(reason);
 			return;
 		}
 		const failure = capability.normalizeFailure("startup", "failed", "SDK lifecycle host terminated.");

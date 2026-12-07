@@ -2435,7 +2435,7 @@ export async function runSubprocessOnce(options: ExecutorOptions): Promise<Singl
 								? { safeSummary: tool.safeSummary, safeSummaryFields: tool.safeSummaryFields }
 								: undefined;
 						},
-						shutdown: () => {},
+						shutdown: async () => {},
 						getContextUsage: () => session.getContextUsage(),
 						getSystemPrompt: () => session.systemPrompt,
 						compact: instructionsOrOptions => runExtensionCompact(session, instructionsOrOptions),
