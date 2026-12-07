@@ -972,6 +972,7 @@ describe("signed model preset registry", () => {
 			accept(data, signedRegistry(data.privateKey, 1, [registryProfile("registry-only")])),
 		).resolves.toMatchObject({ status: "updated", revision: 1 });
 		await Bun.write(path.join(data.agentDir, "model-presets", "state.json"), '{"corrupt":true}');
+		await Bun.write(path.join(data.agentDir, "model-presets", "state.backup.json"), '{"corrupt":true}');
 		const authStorage = await AuthStorage.create(path.join(data.agentDir, "auth.db"));
 		try {
 			const modelRegistry = data.run(
@@ -987,6 +988,75 @@ describe("signed model preset registry", () => {
 		} finally {
 			authStorage.close();
 		}
+	});
+
+	test("serves the verified backup when the primary registry state is unreadable", async () => {
+		const data = await fixture();
+		await accept(data, signedRegistry(data.privateKey, 1, [registryProfile("registry-only")]));
+		await accept(
+			data,
+			signedRegistry(
+				data.privateKey,
+				2,
+				[registryProfile("registry-only", "provider/model-2")],
+				[registryPreset("model-2")],
+			),
+		);
+		await Bun.write(
+			path.join(data.agentDir, "models.yml"),
+			"providers:\n  provider:\n    baseUrl: https://provider.example/v1\n    api: openai-completions\n    auth: none\n",
+		);
+		await Bun.write(path.join(data.agentDir, "model-presets", "state.json"), "\u0000not json");
+		const accepted = loadAcceptedModelPresetRegistry(data.agentDir, {});
+		expect(accepted.error).toBeUndefined();
+		expect(accepted.revision).toBe(2);
+		expect(accepted.profiles.has("registry-only")).toBe(true);
+		expect(getModelPresetRegistryStatus({ agentDir: data.agentDir })).toMatchObject({
+			source: "registry",
+			activeRevision: 2,
+			highestSeenRevision: 2,
+			cacheHealth: "corrupt",
+			lastError: "Registry primary cache state is unreadable.",
+		});
+		const authStorage = await AuthStorage.create(path.join(data.agentDir, "auth.db"));
+		try {
+			const modelRegistry = data.run(
+				() =>
+					new ModelRegistry(authStorage, path.join(data.agentDir, "models.yml"), undefined, {
+						automaticRefresh: false,
+					}),
+			);
+			expect(modelRegistry.getError()).toBeUndefined();
+			expect(modelRegistry.getModelProfile("registry-only")?.modelMapping.default).toBe("provider/model-2");
+		} finally {
+			authStorage.close();
+		}
+		// The backup floor still blocks rollback.
+		await expect(accept(data, signedRegistry(data.privateKey, 1))).rejects.toThrow();
+		expect(loadAcceptedModelPresetRegistry(data.agentDir, {}).revision).toBe(2);
+	});
+
+	test("refresh quarantines registry state copies that cannot be read and starts over", async () => {
+		const data = await fixture();
+		await accept(data, signedRegistry(data.privateKey, 1, [registryProfile("registry-only")]));
+		const root = path.join(data.agentDir, "model-presets");
+		await Bun.write(path.join(root, "state.json"), "garbage-primary");
+		await Bun.write(path.join(root, "state.backup.json"), "garbage-backup");
+		expect(loadAcceptedModelPresetRegistry(data.agentDir, {}).error).toBeDefined();
+		await expect(
+			accept(data, signedRegistry(data.privateKey, 2, [registryProfile("registry-only")])),
+		).resolves.toMatchObject({ status: "updated", revision: 2 });
+		const names = await fs.readdir(root);
+		const quarantinedPrimary = names.find(name => name.startsWith("state.json.unreadable-"));
+		const quarantinedBackup = names.find(name => name.startsWith("state.backup.json.unreadable-"));
+		expect(quarantinedPrimary).toBeDefined();
+		expect(quarantinedBackup).toBeDefined();
+		expect(await Bun.file(path.join(root, quarantinedPrimary!)).text()).toBe("garbage-primary");
+		expect(await Bun.file(path.join(root, quarantinedBackup!)).text()).toBe("garbage-backup");
+		const accepted = loadAcceptedModelPresetRegistry(data.agentDir, {});
+		expect(accepted.error).toBeUndefined();
+		expect(accepted.revision).toBe(2);
+		expect(accepted.profiles.has("registry-only")).toBe(true);
 	});
 
 	test("preserves explicit OAuth shaping when registry metadata overlays an existing model", async () => {
@@ -1562,6 +1632,7 @@ describe("signed model preset registry", () => {
 		expect(unsafeRetained.error).toMatch(/unsafe URL/i);
 		await expect(setModelPresetRegistryPin({ agentDir: data.agentDir, revision: 1 })).rejects.toThrow(/unsafe URL/i);
 		await fs.writeFile(path.join(data.agentDir, "model-presets", "state.json"), '{"secret":"DO-NOT-LOG"}');
+		await fs.writeFile(path.join(data.agentDir, "model-presets", "state.backup.json"), '{"secret":"DO-NOT-LOG"}');
 		const corrupted = loadAcceptedModelPresetRegistry(data.agentDir, {});
 		expect(corrupted.profiles.size).toBe(0);
 		expect(corrupted.error).not.toContain("DO-NOT-LOG");
