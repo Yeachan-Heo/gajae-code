@@ -22,7 +22,7 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { isEnoent } from "@gajae-code/utils";
-import { resolveRalplanAutoHandoff, readRalplanExecutionBoundary } from "./ralplan-runtime";
+import { readRalplanExecutionBoundary, resolveRalplanAutoHandoff } from "./ralplan-runtime";
 import { modeStatePath, sessionPlansDir } from "./session-layout";
 
 /** Stages that open a consensus iteration; a final is only valid after one. */
@@ -57,6 +57,7 @@ export type RalplanCurrentFinalRefusalCode =
 	| "missing_state"
 	| "run_not_final"
 	| "auto_handoff_enabled"
+	| "execution_boundary_plan_only"
 	| "missing_index"
 	| "malformed_index"
 	| "no_iteration_opener"
@@ -179,7 +180,7 @@ export async function resolveRalplanCurrentFinal(
 		return {
 			ok: false,
 			refusal: refusal(
-				"auto_handoff_enabled",
+				"execution_boundary_plan_only",
 				`ralplan execution boundary is plan-only; no approval or handoff is allowed`,
 			),
 		};

@@ -829,12 +829,17 @@ export class SessionSdkSessionRuntime {
 	}
 
 	/**
-	 * Register a listener that is called whenever the set of connected clients or their
+	 * Register a listener that is called immediately and whenever the set of connected clients or their
 	 * capabilities changes. This allows callers to monitor whether a gate-answer channel
 	 * becomes available or unavailable.
 	 */
 	onConnectionStateChanged(listener: () => void): () => void {
 		this.#connectionStateListeners.add(listener);
+		try {
+			listener();
+		} catch (error) {
+			logger.warn("Connection state listener threw", { error });
+		}
 		return () => this.#connectionStateListeners.delete(listener);
 	}
 

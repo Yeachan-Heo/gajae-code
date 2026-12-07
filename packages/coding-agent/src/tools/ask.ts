@@ -1132,6 +1132,7 @@ export class AskTool implements AgentTool<AskParametersSchema, AskToolDetails> {
 		// attended TUI asks would route to emitGate() and hang forever waiting on
 		// a remote responder.
 		const hasInteractiveUi = context?.hasUI === true && !!context.ui;
+		if (signal?.aborted) throw new ToolAbortError("Ask input was cancelled");
 		let initialAnswerSource = this.session.getAskAnswerSource?.();
 		// Human-blocked asks permit only interactive UI answers; disable remote/programmatic
 		// sources to enforce human-origin provenance for the answer.
@@ -1139,7 +1140,10 @@ export class AskTool implements AgentTool<AskParametersSchema, AskToolDetails> {
 			initialAnswerSource = undefined;
 		}
 		const canUseWorkflowGate =
-			!hasInteractiveUi && !initialAnswerSource && gateEmitter?.supportsRemoteGateAnswers() === true;
+			!hasInteractiveUi &&
+			!initialAnswerSource &&
+			gateEmitter?.supportsRemoteGateAnswers() === true &&
+			gateEmitter.hasRemoteGateAnswerChannel?.() === true;
 		// Headless fallback: an SDK answer source or workflow gate is the non-TUI answer path.
 		// Human-blocked asks cannot use headless mode; they require interactive UI.
 		if (!hasInteractiveUi && !initialAnswerSource && !canUseWorkflowGate) {
@@ -1749,7 +1753,7 @@ export class AskTool implements AgentTool<AskParametersSchema, AskToolDetails> {
 					timedOut,
 				} = await askSingleQuestion(ui, displayQuestion, optionLabels, q.multi ?? false, {
 					recommended,
-					timeout: timeout ?? undefined,
+					timeout: q.requireExplicitAnswer === true ? undefined : (timeout ?? undefined),
 					signal,
 					initialSelection,
 					navigation: options?.navigation,
@@ -1796,6 +1800,11 @@ export class AskTool implements AgentTool<AskParametersSchema, AskToolDetails> {
 						};
 					},
 				});
+				if (timedOut && q.requireExplicitAnswer === true) {
+					await settleActiveRemote({ kind: "resolve_without_commit", reason: "timed_out" });
+					context?.abort();
+					throw new ToolAbortError("Ask timed out without an explicit user answer");
+				}
 				const selectedOptions = shouldNumberOptions
 					? displaySelectedOptions.map(selected => {
 							const displayIndex = optionLabels.indexOf(selected);

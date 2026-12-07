@@ -249,8 +249,8 @@ type SdkControlServerOptions = {
 	modelResolver?: NonNullable<
 		NonNullable<Parameters<typeof createCoordinatorMcpServer>[0]>["services"]
 	>["resolveModelPin"];
-	/** Override broker connection factory for testing specific broker capabilities. */
-	connectBroker?: (url: string, token: string, options?: { capabilities?: string[] }) => Promise<SdkClient>;
+	/** Observe negotiated capabilities without replacing the broker protocol fixture. */
+	brokerCapabilities?: string[][];
 };
 function lifecycleControls(controls: SdkControl[]): SdkControl[] {
 	return controls.filter(control => control.operation !== "session.list");
@@ -510,8 +510,9 @@ async function createSdkControlServer(
 			beforeDelegateResponseCommit: serverOptions.beforeDelegateResponseCommit,
 			afterDelegateResponseCommit: serverOptions.afterDelegateResponseCommit,
 			readCoordinatorSessionEntries: serverOptions.readCoordinatorSessionEntries,
-			connectBroker: serverOptions.connectBroker ?? (async (_url: string, _token: string) =>
-				({
+			connectBroker: async (_url, _token, options) => {
+				serverOptions.brokerCapabilities?.push([...(options?.capabilities ?? [])]);
+				return {
 					global: async (
 						operation: string,
 						input: Record<string, unknown>,
@@ -581,10 +582,11 @@ async function createSdkControlServer(
 								},
 							};
 						}
-					return { ok: true, result: { sessionId: String(input.sessionId ?? "visible-session") } };
-				},
-				close: async () => {},
-			}) as unknown as SdkClient),
+						return { ok: true, result: { sessionId: String(input.sessionId ?? "visible-session") } };
+					},
+					close: async () => {},
+				} as unknown as SdkClient;
+			},
 			routerDeps: {
 				createIndex: () => routerIndex,
 				createClient: async endpoint => {
@@ -13328,26 +13330,14 @@ describe("Coordinator MCP deep-audit regressions", () => {
 		const root = await tempRoot();
 		const receivedCapabilities: string[][] = [];
 		const server = await createSdkControlServer(root, [], [], undefined, undefined, undefined, undefined, {
-			connectBroker: async (_url, _token, options) => {
-				if (options?.capabilities) {
-					receivedCapabilities.push(options.capabilities as string[]);
-				}
-				// Return a mock client that accepts workflow.gate_answer
-				return {
-					dispatch: async () => ({
-						ok: true,
-						result: { status: "accepted", resolved_at: "2026-11-27T00:00:00Z" },
-					}),
-					request: async () => ({}),
-					global: async () => ({}),
-					close: async () => {},
-				} as any;
-			},
+			brokerCapabilities: receivedCapabilities,
 		});
 		await registerSdkSession(server, root);
 		const sent = await server.callTool("gjc_coordinator_send_prompt", {
 			session_id: "visible-session",
 			prompt: "test prompt",
+			idempotency_key: "gate-responder-capability-prompt",
+			allow_mutation: true,
 		});
 		expect(sent.ok).toBe(true);
 		// Verify that the coordinator passed the gate_responder_v1 capability when connecting

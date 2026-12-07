@@ -4473,6 +4473,7 @@ describe("AskTool deep-interview recorder persistence", () => {
 	it("fails a workflow-gate ask when its tool signal aborts and quarantines the gate", async () => {
 		const store = new MemoryGateStore();
 		const gateEmitter = new BrokerWorkflowGateEmitter("gate-abort-session", store);
+		gateEmitter.registerRemoteGateAnswerChannel();
 		const controller = new AbortController();
 		const failure = { value: undefined as unknown };
 		const outcome = new AskTool(
@@ -4569,6 +4570,7 @@ describe("AskTool deep-interview recorder persistence", () => {
 			let gateSignal: AbortSignal | undefined;
 			const gateEmitter: WorkflowGateEmitter = {
 				supportsRemoteGateAnswers: () => true,
+				hasRemoteGateAnswerChannel: () => true,
 				emitGate: (_input, options) => {
 					gateSignal = options?.signal;
 					return new Promise(() => {});
@@ -4596,6 +4598,7 @@ describe("AskTool deep-interview recorder persistence", () => {
 	it("quarantines only its own gate when other gates are pending or open during its emission", async () => {
 		const store = new MemoryGateStore();
 		const gateEmitter = new BrokerWorkflowGateEmitter("gate-identity-session", store);
+		gateEmitter.registerRemoteGateAnswerChannel();
 		const plainGate: OpenGateInput = {
 			stage: "deep-interview",
 			kind: "question",
@@ -4642,6 +4645,7 @@ describe("AskTool deep-interview recorder persistence", () => {
 	it("quarantines its gate when a gate listener throws during emission", async () => {
 		const store = new MemoryGateStore();
 		const gateEmitter = new BrokerWorkflowGateEmitter("gate-listener-throw-session", store);
+		gateEmitter.registerRemoteGateAnswerChannel();
 		gateEmitter.onGateEmitted(() => {
 			throw new Error("listener failed");
 		});
@@ -4668,6 +4672,7 @@ describe("AskTool deep-interview recorder persistence", () => {
 			const abort = vi.fn();
 			const store = new MemoryGateStore();
 			const gateEmitter = new BrokerWorkflowGateEmitter("gate-deadline-session", store);
+			gateEmitter.registerRemoteGateAnswerChannel();
 			const abortError = { value: undefined as Error | undefined };
 
 			const outcome = await Promise.race([

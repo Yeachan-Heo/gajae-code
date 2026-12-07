@@ -99,10 +99,8 @@ export function askAnswerChannelAvailable(session: AskDescriptionSession): boole
 	const toolContext = session.getToolUIContext?.();
 	const hasInteractiveUi = toolContext ? toolContext.hasUI === true && Boolean(toolContext.ui) : session.hasUI;
 	if (hasInteractiveUi || session.getAskAnswerSource?.()) return true;
-	// SDK workflow-gate emitter presence indicates a connected responder, even if the
-	// emitter's channel tracking is out of sync with actual responder connections.
 	const gateEmitter = session.getWorkflowGateEmitter?.();
-	return gateEmitter?.supportsRemoteGateAnswers() === true;
+	return gateEmitter?.supportsRemoteGateAnswers() === true && gateEmitter.hasRemoteGateAnswerChannel?.() === true;
 }
 
 export function askToolDescriptionForSession(session: AskDescriptionSession): string {
