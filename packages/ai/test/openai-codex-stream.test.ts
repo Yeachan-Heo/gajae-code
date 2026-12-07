@@ -2138,6 +2138,41 @@ describe("openai-codex streaming", () => {
 		]);
 	});
 
+	it("does not salvage balanced but malformed argument deltas after a transient close", async () => {
+		const sse = createCodexErrorSse([
+			{
+				type: "response.output_item.added",
+				item: {
+					type: "function_call",
+					id: "fc_malformed_delta",
+					call_id: "call_malformed_delta",
+					name: "noop",
+					arguments: "",
+				},
+			},
+			{ type: "response.function_call_arguments.delta", item_id: "fc_malformed_delta", delta: '{"a":1}' },
+			{ type: "response.function_call_arguments.delta", item_id: "fc_malformed_delta", delta: "junk" },
+			{
+				type: "error",
+				code: "request_timeout",
+				message:
+					"stream disconnected before completion: stream closed before response.completed (code=request_timeout)",
+			},
+		]);
+		global.fetch = vi.fn(
+			async () => new Response(sse, { status: 200, headers: { "content-type": "text/event-stream" } }),
+		) as unknown as typeof fetch;
+
+		const result = await streamOpenAICodexResponses(
+			{ ...createCodexTestModel("https://chatgpt.com/backend-api"), preferWebsockets: false },
+			createCodexTestContext(),
+			{ apiKey: createCodexTestToken(), disableProviderRetries: true },
+		).result();
+
+		// Before the fix the balanced-but-invalid text was salvaged as a completed tool call (stopReason "toolUse").
+		expect(result.stopReason).toBe("error");
+	});
+
 	it("rejects an empty object when only the initial snapshot proves it", async () => {
 		const sse = createCodexErrorSse([
 			{
