@@ -20574,6 +20574,19 @@ export class AgentSession {
 			if (this.agent.steer(appMessage, sequential).admitted) {
 				if (sequential) this.#sequentialSteerMessages.add(appMessage);
 				this.#bindCustomDisplayEntry(appMessage, "steer");
+				// Create cancellation owner for admitted steer (review P2 issue #7321)
+				const cancelAdmittedSteer = (): boolean => {
+					const removedQueues = this.agent.removeQueuedMessages(candidate => candidate === appMessage);
+					const removed = removedQueues.steering > 0 || removedQueues.followUp > 0;
+					if (!removed) return false;
+					this.#steeringMessages = this.#steeringMessages.filter(entry => entry.message !== appMessage);
+					this.#followUpMessages = this.#followUpMessages.filter(entry => entry.message !== appMessage);
+					this.#sequentialSteerMessages.delete(appMessage);
+					this.#fireQueuedRemovalHooks([appMessage]);
+					this.#releaseDeferredSdkFollowUps();
+					return true;
+				};
+				this.#bindPreflightAbortCancellation(options?.preflightSignal, { cancel: cancelAdmittedSteer });
 			} else {
 				// No live run to steer, so this becomes next-turn work. Provenance —
 				// never the caller's `triggerTurn` delivery preference — decides what a
@@ -20592,13 +20605,16 @@ export class AgentSession {
 					this.#settleDeliveredOwnedRegistrations([appMessage]);
 					return;
 				}
-				await this.#queueFollowUpAfterReservation(appMessage, this.#getCustomMessageTextContent(appMessage), {
+				const queuedFollowUp = await this.#queueFollowUpAfterReservation(appMessage, this.#getCustomMessageTextContent(appMessage), {
 					forceOneAtATime: sequential !== undefined,
 					createDisplayEntry: false,
 					trackExternalFollowUp: false,
 					sdkRunToken: this.#activeSdkRunToken,
 					onPromoted: options.onQueuedPromoted,
 				});
+				// Bind cancellation signal to queued follow-up so an aborted preflight prevents execution
+				// (review P2 issue #7321)
+				this.#bindPreflightAbortCancellation(options?.preflightSignal, queuedFollowUp);
 				if (this.#abortUnwind && !sequential) this.#abortUnwindSteerFallbacks.push(appMessage);
 				// The chip now describes follow-up work: keep its mode and identity
 				// aligned with where the executable message actually landed.
