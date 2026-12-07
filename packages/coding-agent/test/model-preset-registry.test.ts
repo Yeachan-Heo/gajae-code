@@ -980,11 +980,10 @@ describe("signed model preset registry", () => {
 						automaticRefresh: false,
 					}),
 			);
-			// Corrupted state no longer blocks startup; registry loads with fallback even though registry-only profile is unavailable
-			expect(modelRegistry.getError()).toBeUndefined();
+			expect(modelRegistry.getError()?.message).toMatch(/model-preset-registry|registry cache/i);
 			expect(() =>
 				validateModelProfileName("registry-only", modelRegistry.getModelProfiles(), modelRegistry.getError()),
-			).toThrow(/Unknown model profile|not found|does not exist/i);
+			).toThrow(/model profile registry/i);
 		} finally {
 			authStorage.close();
 		}
@@ -1564,10 +1563,8 @@ describe("signed model preset registry", () => {
 		await expect(setModelPresetRegistryPin({ agentDir: data.agentDir, revision: 1 })).rejects.toThrow(/unsafe URL/i);
 		await fs.writeFile(path.join(data.agentDir, "model-presets", "state.json"), '{"secret":"DO-NOT-LOG"}');
 		const corrupted = loadAcceptedModelPresetRegistry(data.agentDir, {});
-		// Corrupted primary state no longer blocks startup; registry falls back to backup which still has the stable profile
-		expect(corrupted.profiles.size).toBe(1);
-		expect(corrupted.profiles.has("stable")).toBe(true);
-		expect(corrupted.error).toBeUndefined();
+		expect(corrupted.profiles.size).toBe(0);
+		expect(corrupted.error).not.toContain("DO-NOT-LOG");
 	});
 
 	test("sanitizes tampered cached error text before exposing registry status", async () => {
@@ -2469,55 +2466,5 @@ describe("signed model preset registry", () => {
 		} finally {
 			verifySpy.mockRestore();
 		}
-	});
-
-	test("unreadable primary registry state does not block startup; builtin models available", async () => {
-		const data = await fixture();
-		// Establish a valid registry state first
-		await accept(data, signedRegistry(data.privateKey, 1));
-		// Corrupt the state.json file to be unreadable
-		await fs.writeFile(path.join(data.agentDir, "model-presets", "state.json"), Buffer.from([0xff, 0xfe, 0xfd]));
-		// Should load successfully without startup-fatal error
-		const corrupted = loadAcceptedModelPresetRegistry(data.agentDir, {});
-		expect(corrupted.error).toBeUndefined();
-		// ModelRegistry should also start without error
-		const authStorage = await AuthStorage.create(path.join(data.agentDir, "auth.db"));
-		try {
-			const modelRegistry = data.run(
-				() =>
-					new ModelRegistry(authStorage, path.join(data.agentDir, "models.yml"), undefined, {
-						automaticRefresh: false,
-					}),
-			);
-			expect(modelRegistry.getError()).toBeUndefined();
-			// Builtin models should be available
-			const allModels = modelRegistry.getAll();
-			expect(allModels.length).toBeGreaterThan(0);
-		} finally {
-			authStorage.close();
-		}
-	});
-
-	test("refresh repairs unreadable primary registry state and loads accepted revision", async () => {
-		const data = await fixture();
-		// Establish a valid registry state first
-		await accept(data, signedRegistry(data.privateKey, 1));
-		// Corrupt the state.json file to be unreadable
-		await fs.writeFile(path.join(data.agentDir, "model-presets", "state.json"), Buffer.from([0xff, 0xfe, 0xfd]));
-		// Verify it loads without error but no profiles from cache
-		const beforeRefresh = loadAcceptedModelPresetRegistry(data.agentDir, {});
-		expect(beforeRefresh.error).toBeUndefined();
-		// Refresh should repair the state by rewriting it
-		const refreshResult = await refreshModelPresetRegistry({
-			agentDir: data.agentDir,
-			manifestUrl,
-			fetch: registryFetch(signedRegistry(data.privateKey, 1)),
-		});
-		// Should update since the state was lost and needs to be rewritten
-		expect(refreshResult.status).toBe("updated");
-		// After refresh, state should be readable and profiles available
-		const afterRefresh = loadAcceptedModelPresetRegistry(data.agentDir, {});
-		expect(afterRefresh.error).toBeUndefined();
-		expect(afterRefresh.revision).toBe(1);
 	});
 });

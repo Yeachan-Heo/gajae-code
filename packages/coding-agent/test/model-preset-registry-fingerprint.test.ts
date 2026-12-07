@@ -84,8 +84,7 @@ describe("registry fingerprint admission", () => {
 		const statSpy = spyOn(fsSync, "lstatSync").mockReturnValueOnce(staleStat);
 		const readSpy = spyOn(fsSync, "readSync");
 		try {
-			// Oversized files no longer block startup; registry loads with fallback
-			expect(loadAcceptedModelPresetRegistry(root).error).toBeUndefined();
+			expect(loadAcceptedModelPresetRegistry(root).error).toBe("Registry primary cache state is unreadable.");
 			expect(readSpy.mock.results.reduce((total, result) => total + Number(result.value), 0)).toBe(limit + 1);
 			for (const call of readSpy.mock.calls) expect((call as readonly unknown[])[3]).toBeLessThanOrEqual(64 * 1024);
 		} finally {
@@ -108,8 +107,9 @@ describe("registry fingerprint admission", () => {
 			return file;
 		});
 		try {
-			// Oversized files no longer block startup; registry loads with fallback
-			expect((await loadAcceptedModelPresetRegistryAsync(root)).error).toBeUndefined();
+			expect((await loadAcceptedModelPresetRegistryAsync(root)).error).toBe(
+				"Registry primary cache state is unreadable.",
+			);
 			expect(sliceSpy).toBeDefined();
 			expect(sliceSpy!.mock.calls.length).toBeGreaterThan(0);
 			for (const call of sliceSpy!.mock.calls) {
