@@ -860,6 +860,67 @@ describe("#7824 picker star after /new against a live shared predecessor", () =>
 	});
 });
 
+describe("#7837 managed session star with legacy unmarked header", () => {
+	it("uses capability-aware star state for the shared no-op check to avoid false 'already starred'", async () => {
+		const f = await fixture();
+		// Establish a canonical shared session (published)
+		await canonicalMessage(f);
+
+		// Use the main session's manager for this test (which uses the shared write path after canonicalMessage)
+		// Verify initial state
+		expect(f.manager.isSessionStarred()).toBe(false);
+
+		// Star the session through the normal path
+		const firstStar = await f.manager.setSessionStarred(true);
+		expect(firstStar).toBe(true);
+		expect(f.manager.isSessionStarred()).toBe(true);
+
+		// Verify that trying to star again returns false (already starred)
+		const secondStar = await f.manager.setSessionStarred(true);
+		expect(secondStar).toBe(false);
+
+		// Now test the legacy header scenario:
+		// Manually modify the header to remove the patch capability marker and set starred: true
+		const sessionContent = await Bun.file(f.file).text();
+		const firstNewline = sessionContent.indexOf("\n");
+		const currentHeader = JSON.parse(sessionContent.slice(0, firstNewline)) as Record<string, unknown>;
+
+		// Create a legacy version of the header (no starredPatchVersion)
+		const legacyHeader = { ...currentHeader };
+		delete legacyHeader.starredPatchVersion;
+		legacyHeader.starred = true; // Set raw starred to true like a legacy file would have
+
+		// Replace the header with the legacy version
+		const legacyContent = `${JSON.stringify(legacyHeader)}${sessionContent.slice(firstNewline)}`;
+		await Bun.write(f.file, legacyContent);
+
+		// Reopen the manager to read the modified header
+		await f.manager.closeStrict();
+		const reopened = await SessionManager.open(f.file, SessionManager.managedDestination(f.cwd, f.agentDir));
+		managers.push(reopened);
+
+		// Verify the legacy header is not considered starred (capability-aware check)
+		expect(reopened.isSessionStarred()).toBe(false);
+
+		// Before the fix:
+		// The raw header check would see header.starred === true and return changed: false
+		// This would cause the /star command to report "already starred"
+		//
+		// After the fix:
+		// The capability-aware check ensures starredPatchVersion === 1, which fails for legacy headers
+		// So it proceeds through to the upgrade-required check instead of taking the no-op path
+
+		// Try to star it - should not return false (the bug)
+		// It should either return true (if upgrade succeeds) or fail (if upgrade is refused)
+		const changed = await reopened.setSessionStarred(true);
+
+		// The critical assertion: changed should not be false
+		// Before the fix: changed would be false (incorrectly claiming it's already starred)
+		// After the fix: changed should be true (the star was applied/upgraded successfully)
+		expect(changed).not.toBe(false);
+	});
+});
+
 describe("#7823/#7824 interactive TUI command path after a canonical shared message", () => {
 	/** The InteractiveMode surface the builtin TUI dispatcher and CommandController use. */
 	function tuiContext(f: Fixture) {

@@ -19206,7 +19206,8 @@ export class SessionManager {
 							if (snapshot.bytes.at(-1) !== 10) return { kind: "stale", reason: "unsupported_transcript" };
 							predecessorIdentity = snapshot.identity;
 							priorCommittedDigest = this.#managedPersistExpectedIdentity?.sha256 ?? this.#openCommittedDigest;
-							if ((header.starred === true) === starred) return { kind: "committed", changed: false };
+							if ((header.starredPatchVersion === 1 && header.starred === true) === starred)
+								return { kind: "committed", changed: false };
 							// Upgrading the header to carry star patches rewrites the whole transcript,
 							// which would move a live peer's transcript identity. Same append-only rule
 							// as the picker's shared star.
