@@ -84,3 +84,31 @@ test("SHUTUP guidance reaches threads, not channels or DMs", () => {
 	for (const origin of [discordChannel, slackChannel, slackDm, loopback])
 		expect(currentConversationNotice(origin)).not.toContain("[SHUTUP]");
 });
+
+// The Discord adapter uploads MEDIA: files itself (#731) from its configured
+// mediaDirectories; the gateway only learns them from the adapter's hello, so the
+// hint must name them and stay absent until they are reported.
+test("Discord names the adapter's media directories only when they were reported", () => {
+	const discordChannel: OriginRef = { platform: "discord", kind: "channel", conversationId: "C1" };
+	const notice = currentConversationNotice(discordChannel, ["/srv/media", "/tmp/out"]);
+	expect(notice).toContain("File attachments:");
+	expect(notice).toContain("`/srv/media`");
+	expect(notice).toContain("`/tmp/out`");
+	expect(notice).toContain("outside fenced code blocks");
+	expect(notice).toContain("at most 10 per reply");
+	expect(notice).toContain("25 MiB");
+	expect(notice).toContain('"(file not sent: ...)" note');
+	// Not the gateway's own workspace rule: that one does not apply here.
+	expect(notice).not.toContain("only files inside the workspace");
+	expect(currentConversationNotice(discordChannel)).not.toContain("File attachments:");
+	expect(currentConversationNotice(discordChannel, [])).not.toContain("File attachments:");
+});
+
+test("Slack and Telegram keep the gateway's workspace file hint unchanged", () => {
+	for (const platform of ["slack", "telegram"] as const) {
+		const notice = currentConversationNotice({ platform, kind: "channel", conversationId: "C1" }, ["/srv/media"]);
+		expect(notice).toContain("only files inside the workspace (or a configured outbound root) are sent");
+		expect(notice).not.toContain("Discord adapter sends files only from these directories");
+		expect(notice).not.toContain("`/srv/media`");
+	}
+});

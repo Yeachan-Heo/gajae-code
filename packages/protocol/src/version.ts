@@ -48,8 +48,17 @@ export interface HelloPayload {
 	 * evidence, never a credential, and an explicit `ownerTarget` on the gateway
 	 * still supersedes it. Absent, empty, or unknown-platform keeps every gate
 	 * closed.
+	 *
+	 * `mediaDirectories` names the directories the adapter itself uploads
+	 * `MEDIA:` files from (the Discord adapter's config, #731). The gateway only
+	 * uses it to tell `platform`'s sessions where outbound files must live;
+	 * absent or empty means the adapter sends no files.
 	 */
-	readonly adapter?: { readonly platform: string; readonly ownerIds?: readonly string[] };
+	readonly adapter?: {
+		readonly platform: string;
+		readonly ownerIds?: readonly string[];
+		readonly mediaDirectories?: readonly string[];
+	};
 }
 
 export interface NegotiatedPayload {

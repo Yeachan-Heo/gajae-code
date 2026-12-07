@@ -244,6 +244,12 @@ interface Connection {
 	platformOwnerIds?: readonly string[];
 	/** The platform `platformOwnerIds` was reported for; undefined when none. */
 	platformOwnerPlatform?: string;
+	/**
+	 * Directories the adapter uploads `MEDIA:` files from, with the platform they
+	 * belong to (reported on the hello, #731). Used only to describe where
+	 * outbound files may live; the adapter still enforces the list.
+	 */
+	platformMedia?: { readonly platform: string; readonly directories: readonly string[] };
 	write(frame: Frame): void;
 	close(): void;
 	settle(): Promise<void>;
@@ -1554,6 +1560,21 @@ async function handleFrame(
 				connection.platformOwnerIds = [
 					...new Set(ownerIds.filter((id): id is string => typeof id === "string" && id.length > 0)),
 				];
+			// The adapter may also report where it uploads MEDIA: files from (#731).
+			// Only the platform's own directories count, and only non-empty strings
+			// that survived trimming; an empty result is reported as nothing.
+			const mediaDirectories = Array.isArray(reportedAdapter?.mediaDirectories)
+				? [
+						...new Set(
+							reportedAdapter.mediaDirectories
+								.filter((directory): directory is string => typeof directory === "string")
+								.map((directory) => directory.trim())
+								.filter((directory) => directory.length > 0),
+						),
+					]
+				: [];
+			if (reportedAdapter && mediaDirectories.length > 0 && isChatPlatform(reportedAdapter.platform as OriginPlatform))
+				connection.platformMedia = { platform: reportedAdapter.platform, directories: mediaDirectories };
 			connection.client = {
 				name: typeof info?.name === "string" && info.name ? info.name : "unidentified",
 				...(typeof info?.startedAt === "string" && info.startedAt ? { startedAt: info.startedAt } : {}),
@@ -3585,7 +3606,7 @@ async function createInboundTurnLifecycle(
 	const sessionBootstrap = [bootstrap?.text, agentsMdSection].filter(Boolean).join("\n\n");
 	const systemPreamble = [
 		await runtime.persona.systemPreamble(),
-		currentConversationNotice(origin),
+		currentConversationNotice(origin, adapterMediaDirectoriesFor(runtime, origin.platform)),
 		ATTACHMENT_SCOPE_NOTICE,
 		ACTION_GUARD_SYSTEM_NOTICE,
 		SECRET_GUARD_SYSTEM_NOTICE,
@@ -5013,11 +5034,28 @@ export function replyTargetConversation(
 }
 
 /**
+ * Directories the adapter serving `platform` reported it uploads MEDIA: files
+ * from (#731). Only negotiated connections count, so the hint disappears when
+ * that adapter disconnects. Two adapters on one platform is unexpected; the
+ * union keeps every reported directory visible to the session.
+ */
+function adapterMediaDirectoriesFor(runtime: Runtime, platform: string): readonly string[] {
+	const directories = new Set<string>();
+	for (const connection of runtime.connections) {
+		if (!connection.negotiated || connection.platformMedia?.platform !== platform) continue;
+		for (const directory of connection.platformMedia.directories) directories.add(directory);
+	}
+	return [...directories];
+}
+/**
  * Session-context grounding (live finding: without it the persona could not
  * tell which conversation it was in and imported other origins' memory as if
  * it had been said here).
  */
-export function currentConversationNotice(origin: OriginRef): string {
+export function currentConversationNotice(origin: OriginRef, adapterMediaDirectories: readonly string[] = []): string {
+	// The Discord adapter uploads MEDIA: files itself (#731), so its hint names the
+	// adapter's configured directories instead of the gateway's workspace rule.
+	const discordMediaDirectories = origin.platform === "discord" ? adapterMediaDirectories : [];
 	const where =
 		origin.kind === "dm"
 			? `a PRIVATE direct-message conversation (${origin.platform} DM ${origin.conversationId}, peer ${origin.peerId})`
@@ -5074,6 +5112,11 @@ export function currentConversationNotice(origin: OriginRef): string {
 		...(platformSupportsFiles(origin.platform)
 			? [
 					`File attachments: to upload a file into this conversation (same thread as the reply), put MEDIA:<absolute path> on a line of its own. The line is removed from the text; one line per file, at most ${OUTBOUND_FILES_PER_TURN_CAP} per reply and ${Math.floor(OUTBOUND_FILE_MAX_BYTES / (1024 * 1024))} MB each. Write the file into your workspace first: only files inside the workspace (or a configured outbound root) are sent, everything else is refused. A file that cannot be sent shows up as a short "(file not sent: ...)" note.`,
+				]
+			: []),
+		...(discordMediaDirectories.length > 0
+			? [
+					`File attachments: the Discord adapter sends files only from these directories: ${discordMediaDirectories.map((directory) => `\`${directory}\``).join(", ")}. To upload a file, put MEDIA:<absolute path> at the start of a line of its own (outside fenced code blocks); the line is removed from the text. One line per file, at most 10 per reply, with each file and all files together within 25 MiB. The path must be absolute and inside one of those directories after symlinks resolve, so writing elsewhere in the workspace is refused. A file that cannot be sent shows up as a short "(file not sent: ...)" note.`,
 				]
 			: []),
 		// Live 2026-09-25: the persona held turns open for 13 minutes in a

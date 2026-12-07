@@ -45,8 +45,10 @@ export interface GajaewayClientOptions {
 	signal?: AbortSignal;
 	/** Adapter-resolved application owner ids reported on the hello (#862). */
 	adapterOwnerIds?: readonly string[];
-	/** Platform those owner ids belong to; defaults to the discord adapter's. */
+	/** Platform the adapter actually reports those fields for; defaults to the discord adapter's. */
 	adapterOwnerPlatform?: string;
+	/** Directories the adapter uploads `MEDIA:` files from (Discord adapter, #731). */
+	adapterMediaDirectories?: readonly string[];
 }
 
 export interface ConnectSocketWithBackoffOptions extends GajaewayClientOptions {
@@ -259,6 +261,8 @@ export class GajaewayClient {
 	/** Adapter-resolved application owner ids (#862); reported on the hello when set. */
 	#adapterOwnerIds?: readonly string[];
 	#adapterOwnerPlatform: string | undefined;
+	/** Adapter upload roots (#731); reported on the hello when set. */
+	#adapterMediaDirectories?: readonly string[];
 	#id = 0;
 
 	private constructor(transport?: Transport, options?: GajaewayClientOptions) {
@@ -268,6 +272,7 @@ export class GajaewayClient {
 		this.#requiredCapabilities = [...(options?.requiredCapabilities ?? [])];
 		this.#adapterOwnerIds = options?.adapterOwnerIds;
 		this.#adapterOwnerPlatform = options?.adapterOwnerPlatform ?? "discord";
+		this.#adapterMediaDirectories = options?.adapterMediaDirectories;
 	}
 
 	/**
@@ -406,8 +411,16 @@ export class GajaewayClient {
 						supportedVersions: [PROFILE_VERSION],
 						requiredCapabilities: this.#requiredCapabilities,
 						clientInfo: { name: this.#clientName, startedAt: processStartedAt() },
-						...(this.#adapterOwnerIds
-							? { adapter: { platform: this.#adapterOwnerPlatform, ownerIds: this.#adapterOwnerIds } }
+						...(this.#adapterOwnerIds || this.#adapterMediaDirectories
+							? {
+									adapter: {
+										platform: this.#adapterOwnerPlatform,
+										...(this.#adapterOwnerIds ? { ownerIds: this.#adapterOwnerIds } : {}),
+										...(this.#adapterMediaDirectories && this.#adapterMediaDirectories.length > 0
+											? { mediaDirectories: this.#adapterMediaDirectories }
+											: {}),
+									},
+								}
 							: {}),
 					},
 				})
