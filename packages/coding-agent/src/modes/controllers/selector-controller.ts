@@ -475,7 +475,11 @@ export class SelectorController {
 		this.#settingsSelector = undefined;
 		this.#statusLinePreview = undefined;
 		this.#statusLinePreviewActive = false;
+		let selector: Component | undefined;
 		const done = () => {
+			// Prevent a deferred callback from an older selector from closing a newer one.
+			// Check ownership before cleaning up state.
+			if (selector !== this.#modelSelector && selector !== this.#settingsSelector) return;
 			this.#modelSelector = undefined;
 			this.#settingsSelector = undefined;
 			this.#statusLinePreview = undefined;
@@ -492,6 +496,7 @@ export class SelectorController {
 			}
 		};
 		const { component, focus } = create(done);
+		selector = component;
 		// The composer is reusable across overlays; detach it before clearing so
 		// clear() disposes only the transient overlay, not the editor's
 		// tab-width listener / paste state (disposal is terminal).

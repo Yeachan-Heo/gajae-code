@@ -3130,10 +3130,10 @@ export class ModelSelectorComponent extends Container {
 			// The controller reports tracked assignment failures before rethrowing.
 		} finally {
 			this.#assignmentState = "idle";
-			const shouldClose = this.#closeAfterAssignment;
+			const shouldClose = this.#closeAfterAssignment && !this.#disposed;
 			this.#closeAfterAssignment = false;
 			if (shouldClose) this.#onCancelCallback();
-			else this.#requestRender();
+			else if (!this.#disposed) this.#requestRender();
 		}
 	}
 
