@@ -5413,21 +5413,12 @@ export class AgentSession {
 	 * exposes an unowned history rewrite.
 	 */
 	#sessionTransitionKind: string | undefined;
-	/**
-	 * Whether history deliveries are held: during a context clear, from before it disconnects the
-	 * persisting event processor until its transition ends. A background exchange flushed then, or a
-	 * command result recorded then, would reach the agent outside the history the clear settles on, so it
-	 * stays queued and {@link #endSessionTransition} delivers it, persisted, into whichever history the
-	 * clear left. Command results recorded before the clear still drain to the branch they were typed on.
-	 */
-	#holdsHistoryDeliveries(): boolean {
-		return this.#sessionTransitionKind === "clear-context";
-	}
 	/** Counts context clears, so a row holds back only for the clear it arrived during. */
 	#contextClearGeneration = 0;
-	/** The current clear's generation while it holds deliveries, for a row recorded now. */
-	#heldForClearMark(): number | undefined {
-		return this.#holdsHistoryDeliveries() ? this.#contextClearGeneration : undefined;
+	/** Holds new deliveries while a clear settles on a history and reconnects the persisting event processor. */
+	#historyDeliveryHoldGeneration: number | undefined;
+	#holdsHistoryDeliveries(): boolean {
+		return this.#historyDeliveryHoldGeneration !== undefined;
 	}
 	// Detects transitions that commit while an async preflight is staging.
 	#sessionTransitionGeneration = 0;
@@ -5691,7 +5682,6 @@ export class AgentSession {
 	}
 
 	#endSessionTransition(): void {
-		const releasesHeldDeliveries = this.#holdsHistoryDeliveries();
 		const claimTransition = this.#sessionClaimTransition;
 		this.#sessionClaimTransition = undefined;
 		try {
@@ -5714,12 +5704,6 @@ export class AgentSession {
 			if (!this.#isDisposed && !this.#sessionAdmissionClosing && !this.#cancelAndSubmitInProgress) {
 				this.#scheduleQueuedDelivery();
 			}
-		}
-		if (releasesHeldDeliveries && !this.#isDisposed && !this.#sessionAdmissionClosing) {
-			// The normal drain persists each held row through the reconnected processor, in queue order.
-			void this.#flushPendingPromptMessages().catch(error => {
-				logger.warn("Failed to deliver history held during a context clear", { error: String(error) });
-			});
 		}
 	}
 
@@ -22861,7 +22845,8 @@ export class AgentSession {
 		const operation = "clear context";
 		const assertSessionCurrent = this.#controlSessionFence(operation);
 		this.#beginSessionTransition("clear-context");
-		this.#contextClearGeneration++;
+		this.#historyDeliveryHoldGeneration = ++this.#contextClearGeneration;
+		const pendingExchangesBeforeClear = this.#pendingBackgroundExchanges.length;
 		let rootLanded = false;
 		// The live history as the persisting event processor last left it, before it is disconnected, and
 		// the transcript leaf it matches.
@@ -22875,7 +22860,8 @@ export class AgentSession {
 			this.#cancelOwnAsyncJobs();
 			this.#suppressOwnAsyncJobDeliveries();
 			this.yieldQueue.clear();
-			this.#pendingBackgroundExchanges = [];
+			// The delivery hold queues new exchanges behind the ones this clear discards.
+			this.#pendingBackgroundExchanges = this.#pendingBackgroundExchanges.slice(pendingExchangesBeforeClear);
 			this.#admittedBackgroundExchanges = [];
 			this.#closeAllProviderSessions("context clear");
 			this.#dropQueuedWorkForSessionTransition();
@@ -22933,8 +22919,23 @@ export class AgentSession {
 			if (!rootLanded) this.#restoreAgentHistory(messagesBeforeClear, leafBeforeClearStarted);
 			throw error;
 		} finally {
-			if (!this.#isDisposed) this.#reconnectToAgent();
-			this.#endSessionTransition();
+			this.#historyDeliveryHoldGeneration = undefined;
+			try {
+				if (!this.#isDisposed) this.#reconnectToAgent();
+				if (!this.#isDisposed && !this.#sessionAdmissionClosing) {
+					// Finish publishing through the reconnected processor before another transition can detach it.
+					let admissionTail = this.#canonicalMessageAdmissionTail;
+					await this.#flushPendingPromptMessages().catch(error => {
+						logger.warn("Failed to deliver history held during a context clear", { error: String(error) });
+					});
+					while (this.#canonicalMessageAdmissionTail !== admissionTail) {
+						admissionTail = this.#canonicalMessageAdmissionTail;
+						await admissionTail.promise;
+					}
+				}
+			} finally {
+				this.#endSessionTransition();
+			}
 		}
 	}
 
@@ -32686,7 +32687,7 @@ export class AgentSession {
 
 		// If agent is streaming, defer adding to avoid breaking tool_use/tool_result ordering; a
 		// context clear holds it until the clear's history is settled.
-		const heldForClear = this.#heldForClearMark();
+		const heldForClear = this.#historyDeliveryHoldGeneration;
 		if (this.isStreaming || heldForClear !== undefined) {
 			// Queue for later - will be flushed on agent_end
 			this.#pendingBashMessages.push({
@@ -32892,7 +32893,7 @@ export class AgentSession {
 
 		// If agent is streaming, defer adding to avoid breaking tool_use/tool_result ordering; a
 		// context clear holds it until the clear's history is settled.
-		const heldForClear = this.#heldForClearMark();
+		const heldForClear = this.#historyDeliveryHoldGeneration;
 		if (this.isStreaming || heldForClear !== undefined) {
 			this.#pendingPythonMessages.push({
 				message: pythonMessage,
@@ -33032,7 +33033,7 @@ export class AgentSession {
 				if (
 					!agentAppendBlocked &&
 					pending.heldForClear !== undefined &&
-					pending.heldForClear === this.#heldForClearMark()
+					pending.heldForClear === this.#historyDeliveryHoldGeneration
 				)
 					agentAppendBlocked = true;
 				if (agentAppendBlocked) {

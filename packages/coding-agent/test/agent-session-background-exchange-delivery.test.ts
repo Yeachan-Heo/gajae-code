@@ -1,12 +1,13 @@
-import { afterEach, describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it, vi } from "bun:test";
 import { Agent, type AgentMessage, type AgentTool } from "@gajae-code/agent-core";
 import type { ToolCall } from "@gajae-code/ai";
-import { createMockModel, registerMockApi } from "@gajae-code/ai/providers/mock";
+import { createMockModel, type MockHandler, registerMockApi } from "@gajae-code/ai/providers/mock";
 import { AssistantMessageEventStream } from "@gajae-code/ai/utils/event-stream";
 import { Settings } from "@gajae-code/coding-agent/config/settings";
 import { AgentSession } from "@gajae-code/coding-agent/session/agent-session";
 import { convertToLlm } from "@gajae-code/coding-agent/session/messages";
 import { SessionManager } from "@gajae-code/coding-agent/session/session-manager";
+import { TempDir } from "@gajae-code/utils";
 import { z } from "zod";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
 import { mulberry32 } from "./helpers/seeded-random";
@@ -45,6 +46,7 @@ function incomingLabels(messages: readonly AgentMessage[]): string[] {
 }
 
 const sessions: AgentSession[] = [];
+const tempDirs: TempDir[] = [];
 
 async function waitFor(predicate: () => boolean, timeoutMs = 5_000): Promise<void> {
 	const deadline = Date.now() + timeoutMs;
@@ -56,6 +58,7 @@ async function waitFor(predicate: () => boolean, timeoutMs = 5_000): Promise<voi
 
 afterEach(async () => {
 	for (const session of sessions.splice(0)) await session.dispose();
+	for (const directory of tempDirs.splice(0)) await directory.remove();
 });
 
 interface HarnessOptions {
@@ -63,6 +66,8 @@ interface HarnessOptions {
 	readonly steeringMode?: "all" | "one-at-a-time";
 	/** Drives a real tool pause between two provider steps. */
 	readonly pausedTool?: boolean;
+	readonly sessionManager?: SessionManager;
+	readonly backgroundReplies?: readonly MockHandler[];
 }
 
 interface Harness {
@@ -85,7 +90,7 @@ interface Harness {
 function createHarness(options: HarnessOptions = {}): Harness {
 	// The agent loop runs on the scripted stream below; the mock provider answers
 	// the ephemeral `respondAsBackground` reply generation.
-	const model = createMockModel({ handler: () => ({ content: ["pong"] }) });
+	const model = createMockModel({ responses: options.backgroundReplies, handler: () => ({ content: ["pong"] }) });
 	const requests: AgentMessage[][] = [];
 	const firstStream = Promise.withResolvers<void>();
 	const toolStarted = Promise.withResolvers<void>();
@@ -159,10 +164,11 @@ function createHarness(options: HarnessOptions = {}): Harness {
 	});
 	const session = new AgentSession({
 		agent,
-		sessionManager: SessionManager.inMemory(),
+		sessionManager: options.sessionManager ?? SessionManager.inMemory(),
 		settings: Settings.isolated({ "compaction.enabled": false }),
 		modelRegistry: {
 			getApiKey: async () => "test-key",
+			getAll: () => [model],
 			getAvailable: () => [model],
 			withConsumerLease: async <T>(body: () => T | Promise<T>): Promise<T> => await body(),
 		} as never,
@@ -188,7 +194,132 @@ async function queuePair(session: AgentSession, question: string): Promise<void>
 	if (result.replyText === null) throw new Error("Expected the background exchange to produce a reply");
 }
 
+function holdBackgroundReply(reply: string) {
+	const started = Promise.withResolvers<void>();
+	const gate = Promise.withResolvers<void>();
+	return {
+		started: started.promise,
+		release: gate.resolve,
+		response: async () => {
+			started.resolve();
+			await gate.promise;
+			return { content: [reply] };
+		},
+	};
+}
+
 describe("background IRC exchange delivery", () => {
+	for (const outcome of ["succeeds", "fails"] as const) {
+		it(`preserves exchanges accepted during the abort and flush when a clear ${outcome}`, async () => {
+			const directory = await TempDir.create("@gjc-clear-irc-");
+			tempDirs.push(directory);
+			const manager = SessionManager.create(directory.path(), directory.join("sessions"));
+			const abortReply = holdBackgroundReply("abort pong");
+			const flushReply = holdBackgroundReply("flush pong");
+			const { session, agent, firstStream, releaseFirstStream } = createHarness({
+				sessionManager: manager,
+				backgroundReplies: [{ content: ["pong"] }, abortReply.response, flushReply.response],
+			});
+			const { api, provider, id } = agent.state.model!;
+			agent.emitExternalEvent({
+				type: "message_end",
+				message: { ...createAssistantMessage("earlier answer"), api, provider, model: id },
+			});
+			await session.awaitSessionSettlement();
+			const sessionId = session.sessionId;
+			const sessionFile = manager.getSessionFile()!;
+			const expectHistory = (messages: readonly AgentMessage[]) => {
+				expect(JSON.stringify(messages).includes("earlier answer")).toBe(outcome === "fails");
+				expect(ircRecords(messages)).toMatchObject([
+					{ customType: "irc:incoming", details: { message: "abort ping" } },
+					{ customType: "irc:autoreply", details: { reply: "abort pong" } },
+					{ customType: "irc:incoming", details: { message: "flush ping" } },
+					{ customType: "irc:autoreply", details: { reply: "flush pong" } },
+				]);
+			};
+
+			const abortEntered = Promise.withResolvers<void>();
+			const releaseAbort = Promise.withResolvers<void>();
+			const flushEntered = Promise.withResolvers<void>();
+			const releaseFlush = Promise.withResolvers<void>();
+			const turn = session.prompt("interrupted question");
+			const operations: Promise<unknown>[] = [turn];
+			try {
+				await firstStream;
+				// A run that refuses steering leaves the accepted pair in the session's pending queue.
+				using _admission = vi
+					.spyOn(agent, "steerCohort")
+					.mockReturnValueOnce({ admitted: false, reason: "aborting" });
+				await queuePair(session, "pre-clear ping");
+				expect(ircRecords(agent.snapshotSteering())).toEqual([]);
+				expect(ircRecords(agent.state.messages)).toEqual([]);
+
+				// Start both replies before clear closes ingress. Their exchanges are accepted when the replies finish.
+				const duringAbort = queuePair(session, "abort ping");
+				operations.push(duringAbort);
+				await abortReply.started;
+				const duringFlush = queuePair(session, "flush ping");
+				operations.push(duringFlush);
+				await flushReply.started;
+
+				const waitForIdle = agent.waitForIdle.bind(agent);
+				using _abort = vi.spyOn(agent, "waitForIdle").mockImplementationOnce(async () => {
+					abortEntered.resolve();
+					await releaseAbort.promise;
+					await waitForIdle();
+				});
+				const flush = manager.flush.bind(manager);
+				using _flush = vi.spyOn(manager, "flush").mockImplementationOnce(async () => {
+					flushEntered.resolve();
+					await releaseFlush.promise;
+					if (outcome === "fails") throw new Error("fsync failed");
+					await flush();
+				});
+
+				const clear = session.clearContext();
+				operations.push(clear);
+				await abortEntered.promise;
+				abortReply.release();
+				await duringAbort;
+				releaseFirstStream();
+				releaseAbort.resolve();
+				await flushEntered.promise;
+				flushReply.release();
+				await duringFlush;
+				releaseFlush.resolve();
+
+				let clearResult: unknown;
+				try {
+					clearResult = await clear;
+				} catch (error) {
+					clearResult = error;
+				}
+				if (outcome === "fails") expect(clearResult).toMatchObject({ message: "fsync failed" });
+				else expect(clearResult).toBe(true);
+
+				// Start /new without yielding to a separate delivery or persistence drain.
+				const liveAfterClear = agent.state.messages.slice();
+				const transcriptAfterClear = session.buildDisplaySessionContext().messages;
+				expect(await session.newSession()).toBe(true);
+				expect(session.sessionId).not.toBe(sessionId);
+				expect(ircRecords(agent.state.messages)).toEqual([]);
+				expect(await session.switchSession(sessionFile)).toBe(true);
+				expect(session.sessionId).toBe(sessionId);
+				expectHistory(agent.state.messages);
+				expectHistory(liveAfterClear);
+				expectHistory(transcriptAfterClear);
+				await turn;
+			} finally {
+				abortReply.release();
+				flushReply.release();
+				releaseFirstStream();
+				releaseAbort.resolve();
+				releaseFlush.resolve();
+				await Promise.allSettled(operations);
+			}
+		});
+	}
+
 	it("keeps an exchange in one steering unit for the default one-at-a-time mode", async () => {
 		const harness = createHarness();
 		const prompt = harness.session.prompt("hello");
