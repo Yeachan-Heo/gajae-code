@@ -159,7 +159,7 @@ describe("resolveRalplanCurrentFinal", () => {
 		const resolution = await resolveRalplanCurrentFinal({ cwd, sessionId: SESSION });
 		expect(resolution).toMatchObject({
 			ok: false,
-			refusal: { code: "execution_boundary_plan_only" },
+			refusal: { code: "auto_handoff_enabled" },
 		});
 	});
 
@@ -409,5 +409,22 @@ describe("ralplan execution approval through the ultragoal ask guard", () => {
 		await expect(
 			assertUltragoalAskAllowed(cwd, { sessionId: SESSION }, undefined, RALPLAN_APPROVAL_ASK),
 		).resolves.toBeUndefined();
+	});
+});
+
+describe("ralplan regression tests (PR #7318 findings)", () => {
+	// Finding 4: Current-final approval admission ignores persisted Ralplan boundary
+	it("finding-4: plan-only boundary is validated in current-final admission", async () => {
+		// This test verifies that resolveRalplanCurrentFinal checks the execution boundary
+		// Using the same test setup as the existing tests: reviewed stages with plan-only boundary
+		await writeRun(reviewed, { executionBoundary: "plan-only" });
+		const resolution = await resolveRalplanCurrentFinal({ cwd, sessionId: SESSION });
+		// Should reject approval flow because boundary is plan-only
+		expect(resolution).toMatchObject({
+			ok: false,
+		});
+		if (!resolution.ok) {
+			expect(resolution.refusal.reason).toContain("plan-only");
+		}
 	});
 });

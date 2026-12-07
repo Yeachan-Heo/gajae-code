@@ -38,7 +38,6 @@ import { type ParsedHarnessOutput, parseHarnessOutput } from "../autoresearch/ha
 import { renderAutoresearchIteratePrompt, renderAutoresearchSetupPrompt } from "../autoresearch/prompts";
 import {
 	AutoresearchRunsStore,
-	autoresearchRunsPaths,
 	buildAutoresearchExperimentState,
 	createAutoresearchExperimentConfig,
 	type MetricDirection,
@@ -513,7 +512,11 @@ const AUTORESEARCH_RUNS_SUBDIR = "runs";
  * is a complete record that ends with its own clear and the successor's ledger
  * starts empty rather than the clear silently vanishing from the audit trail.
  */
-export async function autoresearchClear(cwd: string, sessionId?: string | null, options?: { expectedMissionSlug?: string }): Promise<AutoresearchClearReceipt> {
+export async function autoresearchClear(
+	cwd: string,
+	sessionId?: string | null,
+	options?: { expectedMissionSlug?: string },
+): Promise<AutoresearchClearReceipt> {
 	const resolvedSessionId =
 		sessionId?.trim() || resolveGjcSessionForWrite(cwd, { envSessionId: process.env.GJC_SESSION_ID }).gjcSessionId;
 	const paths = getAutoresearchPaths(cwd, resolvedSessionId);
@@ -1249,7 +1252,7 @@ export async function runNativeAutoresearchCommand(
 						})
 					: `autoresearch cleared=${receipt.cleared}\nmission_path=${receipt.missionPath}\n${
 							receipt.retiredTo ? `retired_to=${receipt.retiredTo}\n` : ""
-					}`,
+						}`,
 			};
 		}
 		if (verb === "write") {

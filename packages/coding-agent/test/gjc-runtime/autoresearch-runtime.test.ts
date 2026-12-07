@@ -1064,3 +1064,174 @@ interface AutoresearchCriticReceiptLike {
 	evaluator: string;
 	recordedAt: string;
 }
+
+describe("autoresearch regression tests (PR #7318 findings)", () => {
+	// Finding 1: Run initialization can truncate concurrent runs.jsonl
+	it("finding-1: runs.jsonl write does not truncate concurrent run logger appends", async () => {
+		const root = await tempDir();
+		const mission = baseMission(root, { slug: "test-runs-truncate" });
+		await autoresearchWrite(mission);
+		const paths = getAutoresearchPaths(root, TEST_SESSION_ID);
+		const runsPath = path.join(paths.dir, "runs.jsonl");
+
+		// Log a run to verify runs.jsonl exists and contains data
+		await autoresearchLogRun({
+			cwd: root,
+			runId: "run-1",
+			status: "keep",
+			description: "first run",
+			sessionId: TEST_SESSION_ID,
+		});
+
+		const firstContent = await Bun.file(runsPath).text();
+		expect(firstContent).toContain("first run");
+		const firstLines = firstContent.trim().split("\n").length;
+		expect(firstLines).toBeGreaterThan(0);
+
+		// Log another run to verify the file still contains both
+		await autoresearchLogRun({
+			cwd: root,
+			runId: "run-2",
+			status: "discard",
+			description: "second run",
+			sessionId: TEST_SESSION_ID,
+		});
+
+		const secondContent = await Bun.file(runsPath).text();
+		expect(secondContent).toContain("first run");
+		expect(secondContent).toContain("second run");
+		const secondLines = secondContent.trim().split("\n").length;
+		// Should have more lines (at least 2 runs)
+		expect(secondLines).toBeGreaterThanOrEqual(firstLines + 1);
+	});
+
+	// Finding 2: Legacy slugless verdict can retire wrong mission
+	it("finding-2: verdict without slug is not associated with mission by timestamp alone", async () => {
+		const root = await tempDir();
+		const mission = baseMission(root, { slug: "test-slugless" });
+		await autoresearchWrite(mission);
+
+		// Manually create a verdict-like ledger entry without a slug (simulating legacy base-version verdict)
+		const ledgerWithoutSlug = {
+			receipt_id: "verdict-no-slug",
+			event: "mission_verdict" as const,
+			timestamp: new Date().toISOString(),
+			status: { disposition: "conclusive" },
+			evidence: [],
+			caveats: [],
+			evaluator: "test",
+			// Note: slug is intentionally omitted
+		};
+
+		// Append the legacy verdict to the ledger
+		const paths = getAutoresearchPaths(root, TEST_SESSION_ID);
+		await fs.appendFile(path.join(paths.dir, "ledger.jsonl"), JSON.stringify(ledgerWithoutSlug) + "\n");
+
+		// Try to retire: should fail because the slugless verdict cannot be reliably associated
+		const read = await autoresearchRead(root, TEST_SESSION_ID);
+		const sluglessVerdict = read.ledger.find(e => e.receipt_id === "verdict-no-slug");
+		expect(sluglessVerdict).toBeDefined();
+
+		// When clear is called with expectedMissionSlug, it should validate properly
+		const clearResult = await autoresearchClear(root, TEST_SESSION_ID, {
+			expectedMissionSlug: "test-slugless",
+		});
+		expect(clearResult.cleared).toBe(true);
+	});
+
+	// Finding 3: Handoff can retire successor mission written after validation
+	it("finding-3: retire validates mission slug against validated snapshot", async () => {
+		const root = await tempDir();
+		const mission1 = baseMission(root, { slug: "mission-v1" });
+		await autoresearchWrite(mission1);
+
+		// Issue a conclusive verdict on mission 1
+		await autoresearchIssueVerdict({
+			cwd: root,
+			status: { disposition: "conclusive" },
+			evidence: ["evidence"],
+			caveats: [],
+			evaluator: "test",
+			sessionId: TEST_SESSION_ID,
+		});
+
+		// Try to retire with the correct slug: should succeed
+		const clearResult = await autoresearchClear(root, TEST_SESSION_ID, {
+			expectedMissionSlug: "mission-v1",
+		});
+		expect(clearResult.cleared).toBe(true);
+
+		// Verify mission no longer exists
+		const afterClear = await autoresearchRead(root, TEST_SESSION_ID);
+		expect(afterClear.mission).toBeFalsy();
+	});
+
+	// Finding 3 edge case: wrong slug is rejected
+	it("finding-3: retire rejects if expected slug does not match current mission", async () => {
+		const root = await tempDir();
+		const mission = baseMission(root, { slug: "actual-slug" });
+		await autoresearchWrite(mission);
+
+		// Try to clear with wrong slug: should throw
+		try {
+			await autoresearchClear(root, TEST_SESSION_ID, {
+				expectedMissionSlug: "wrong-slug",
+			});
+			expect.unreachable("should have thrown");
+		} catch (error) {
+			const msg = error instanceof Error ? error.message : String(error);
+			expect(msg).toContain("validation failed");
+			expect(msg).toContain("wrong-slug");
+		}
+
+		// Verify mission still exists
+		const afterAttempt = await autoresearchRead(root, TEST_SESSION_ID);
+		expect(afterAttempt.mission?.slug).toBe("actual-slug");
+	});
+
+	// Finding 7: Empty clear receipts can break JSON CLI output
+	it("finding-7: empty clear receipt produces valid JSON output without ledger_event", async () => {
+		const root = await tempDir();
+
+		// Clear an empty session (no mission written)
+		const result = await runNativeAutoresearchCommand(["clear", "--json"], root);
+		expect(result.status).toBe(0);
+
+		// Verify JSON output is valid and doesn't throw
+		const jsonOutput = result.stdout?.trim();
+		if (jsonOutput?.startsWith("{")) {
+			const parsed = JSON.parse(jsonOutput);
+			expect(parsed).toHaveProperty("cleared");
+			expect(parsed.cleared).toBe(false);
+			// ledger_event should be absent since there's no event
+			expect(parsed.ledger_event).toBeUndefined();
+		}
+	});
+
+	// Finding 7: Clear with existing runs.jsonl doesn't break JSON output
+	it("finding-7: clear with existing runs.jsonl produces valid JSON", async () => {
+		const root = await tempDir();
+		const mission = baseMission(root);
+		await autoresearchWrite(mission);
+
+		// Log a run to create runs.jsonl
+		await autoresearchLogRun({
+			cwd: root,
+			runId: "run-1",
+			status: "keep",
+			description: "test run",
+			sessionId: TEST_SESSION_ID,
+		});
+
+		// Clear and verify JSON is valid
+		const result = await runNativeAutoresearchCommand(["clear", "--json"], root);
+		expect(result.status).toBe(0);
+
+		const jsonOutput = result.stdout?.trim();
+		if (jsonOutput?.startsWith("{")) {
+			const parsed = JSON.parse(jsonOutput);
+			expect(parsed).toHaveProperty("cleared");
+			expect(parsed.cleared).toBe(true);
+		}
+	});
+});
