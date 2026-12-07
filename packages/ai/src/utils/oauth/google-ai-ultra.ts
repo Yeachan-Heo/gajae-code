@@ -8,7 +8,7 @@ export interface GoogleAiUltraClient {
 	clientSecret: string;
 }
 
-interface EcPrivateJwk {
+export interface EcPrivateJwk {
 	kty: string;
 	crv: string;
 	x: string;

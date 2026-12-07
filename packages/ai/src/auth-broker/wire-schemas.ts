@@ -58,13 +58,17 @@ export const oauthCredentialSchema = z
 		organizationId: z.string().optional(),
 		organizationName: z.string().optional(),
 		mcpBinding: mcpOAuthBindingSchema.optional(),
-		dpopKey: z.any().optional(), // EcPrivateJwk from google-ai-ultra provider
+		/** P-256 private JWK of a DPoP-bound login (Google AI Ultra); accepted on writes only. */
+		dpopKey: z
+			.object({ kty: z.literal("EC"), crv: z.literal("P-256"), x: z.string(), y: z.string(), d: z.string() })
+			.strict()
+			.optional(),
 		dpopNonce: z.string().optional(),
 	})
 	.strict();
 
-/** OAuth credential as it appears in broker snapshots — refresh replaced with sentinel. */
-export const remoteOauthCredentialSchema = oauthCredentialSchema.extend({
+/** OAuth credential as it appears in broker snapshots — refresh replaced with sentinel, DPoP state withheld. */
+export const remoteOauthCredentialSchema = oauthCredentialSchema.omit({ dpopKey: true, dpopNonce: true }).extend({
 	refresh: z.literal(REMOTE_REFRESH_SENTINEL),
 });
 

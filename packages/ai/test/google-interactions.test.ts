@@ -1,5 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import { streamGoogleInteractions as stream } from "../src/providers/google-interactions";
+import { stream as dispatchStream, streamSimple as dispatchStreamSimple } from "../src/stream";
 import type { Context, FetchImpl, Model } from "../src/types";
 
 const model: Model<"google-interactions"> = {
@@ -158,5 +159,43 @@ describe("google-interactions request timeout", () => {
 		const message = await stream(model, context, { headers, fetch, timeoutMs: 20, maxRetries: 0 }).result();
 		expect(message.stopReason).toBe("error");
 		expect(message.errorMessage).toContain("Google response headers timed out after 20ms");
+	});
+});
+
+describe("google-interactions through the standard dispatchers", () => {
+	const frames = [
+		frame({ event_type: "step.start", index: 0, step: { type: "model_output" } }),
+		frame({ event_type: "step.delta", index: 0, delta: { type: "text", text: "dispatched" } }),
+		frame({ event_type: "step.stop", index: 0 }),
+		frame({ event_type: "interaction.completed", interaction: { status: "completed" } }),
+	];
+
+	it("stream() reaches the Interactions endpoint", async () => {
+		const urls: string[] = [];
+		const fetch: FetchImpl = async url => {
+			urls.push(String(url));
+			return sseResponse(frames);
+		};
+		const message = await dispatchStream(model, context, { apiKey: "token", headers, fetch, maxRetries: 0 }).result();
+		expect(message.stopReason).not.toBe("error");
+		expect(message.content).toEqual([{ type: "text", text: "dispatched" }]);
+		expect(urls).toHaveLength(1);
+	});
+
+	it("streamSimple() maps options and reaches the Interactions endpoint", async () => {
+		const urls: string[] = [];
+		const fetch: FetchImpl = async url => {
+			urls.push(String(url));
+			return sseResponse(frames);
+		};
+		const message = await dispatchStreamSimple(model, context, {
+			apiKey: "token",
+			headers,
+			fetch,
+			toolChoice: "required",
+		}).result();
+		expect(message.stopReason).not.toBe("error");
+		expect(message.content).toEqual([{ type: "text", text: "dispatched" }]);
+		expect(urls).toHaveLength(1);
 	});
 });

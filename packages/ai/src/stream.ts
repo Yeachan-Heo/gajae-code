@@ -48,6 +48,7 @@ import type { CursorOptions } from "./providers/cursor";
 import type { DevinAcpOptions } from "./providers/devin-acp";
 import type { GoogleOptions } from "./providers/google";
 import { getVertexCredentialSource, isValidVertexLocation } from "./providers/google-auth";
+import type { GoogleInteractionsOptions } from "./providers/google-interactions";
 import type { GoogleVertexOptions } from "./providers/google-vertex";
 import type { KiroCodeWhispererOptions } from "./providers/kiro-codewhisperer";
 import type { OllamaChatOptions } from "./providers/ollama";
@@ -675,20 +676,6 @@ export function stream<TApi extends Api>(
 		case "google-generative-ai":
 			return streamGoogle(model as Model<"google-generative-ai">, context, adapterProviderOptions, onStreamCreated);
 
-		case "google-gemini-cli":
-			return streamFromLazyImport(
-				async () => {
-					const { streamGoogleGeminiCli } = await import("./providers/google-gemini-cli");
-					return streamGoogleGeminiCli(
-						model as Model<"google-gemini-cli">,
-						context,
-						adapterProviderOptions as any,
-					);
-				},
-				options?.signal,
-				onStreamCreated,
-			);
-
 		case "google-interactions":
 			return streamFromLazyImport(
 				async () => {
@@ -696,7 +683,7 @@ export function stream<TApi extends Api>(
 					return streamGoogleInteractions(
 						model as Model<"google-interactions">,
 						context,
-						adapterProviderOptions as any,
+						adapterProviderOptions as GoogleInteractionsOptions,
 					);
 				},
 				options?.signal,
@@ -1570,16 +1557,10 @@ function mapOptionsForApi<TApi extends Api>(
 			});
 		}
 
-		case "google-gemini-cli":
-			return castApi<"google-gemini-cli">({
-				...base,
-				toolChoice: mapGoogleToolChoice(options?.toolChoice),
-			});
-
 		case "google-interactions":
 			return castApi<"google-interactions">({
 				...base,
-				toolChoice: mapGoogleToolChoice(options?.toolChoice),
+				toolChoice: mapGoogleToolChoice(options?.toolChoice) as GoogleInteractionsOptions["toolChoice"],
 			});
 
 		case "google-vertex": {
