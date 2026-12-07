@@ -63,14 +63,16 @@ describe("model-presets CLI failure reporting", () => {
 		expect(process.exitCode).toBe(2);
 	});
 
-	test("reports a corrupt cache state when refreshing rather than throwing", async () => {
+	test("reports a corrupt cache state rather than throwing", async () => {
 		const agentDir = await createAgentDir("gjc-presets-cli-");
 		const statePath = path.join(agentDir, "model-presets", "state.json");
 		await Bun.write(statePath, "not-json{");
 		await Bun.write(path.join(agentDir, "model-presets", "state.backup.json"), "not-json{");
 		const captured = captureProcess();
 
-		await expect(runModelPresetsCommand({ action: "refresh", agentDir })).resolves.toBeUndefined();
+		// `refresh` recovers from unreadable state by quarantining it (#8278); `pin` must
+		// act on the accepted history, so it still fails and reports instead of throwing.
+		await expect(runModelPresetsCommand({ action: "pin", revision: "7", agentDir })).resolves.toBeUndefined();
 
 		const message = captured.stderr.join("");
 		expect(message.startsWith("Registry ")).toBe(true);
