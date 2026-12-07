@@ -7318,6 +7318,8 @@ export class AuthStorage {
 				organizationId: result.newCredentials.organizationId ?? selection.credential.organizationId,
 				organizationName: result.newCredentials.organizationName ?? selection.credential.organizationName,
 				mcpBinding: refreshedAuthority.mcpBinding,
+				...(selection.credential.dpopKey !== undefined && { dpopKey: selection.credential.dpopKey }),
+				...(selection.credential.dpopNonce !== undefined && { dpopNonce: selection.credential.dpopNonce }),
 			};
 			const updated = this.#replaceCredentialAt(
 				provider,
@@ -8201,6 +8203,8 @@ export class AuthStorage {
 				organizationId: refreshed.organizationId ?? target.credential.organizationId,
 				organizationName: refreshed.organizationName ?? target.credential.organizationName,
 				mcpBinding: refreshed.mcpBinding,
+				...(target.credential.dpopKey !== undefined && { dpopKey: target.credential.dpopKey }),
+				...(target.credential.dpopNonce !== undefined && { dpopNonce: target.credential.dpopNonce }),
 			};
 			const stored = this.#replaceCredentialAt(provider, index, updated, !refreshed.persistedByLease, id);
 			const persisted = this.#store.listAuthCredentials(provider).find(entry => entry.id === id);

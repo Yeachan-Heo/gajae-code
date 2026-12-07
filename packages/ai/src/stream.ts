@@ -101,6 +101,7 @@ function isBuiltInApi(api: Api): boolean {
 		case "anthropic-messages":
 		case "bedrock-converse-stream":
 		case "google-generative-ai":
+		case "google-interactions":
 		case "google-vertex":
 		case "ollama-chat":
 		case "cursor-agent":
