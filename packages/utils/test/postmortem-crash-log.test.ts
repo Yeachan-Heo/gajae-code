@@ -1449,6 +1449,34 @@ here`;
 				expect(redactCrashSecrets(input)).toBe(redacted);
 			}
 		});
+
+		// Regression tests for review findings
+		it("[Finding 1] redactCrashSecrets now redacts folded Cookie headers", () => {
+			// Finding 1: Cookie headers with no value on the header line, but with indented continuation
+			// lines, must be redacted even in the ordinary (non-line-preserving) API
+			const input = `Cookie:
+  session=the-secret-session-value-here
+other: field`;
+			const redacted = redactCrashSecrets(input);
+
+			// Cookie header stays readable
+			expect(redacted).toContain("Cookie:");
+			// But the indented continuation value must be redacted
+			expect(redacted).not.toContain("the-secret-session-value-here");
+			// Other field untouched
+			expect(redacted).toContain("other: field");
+		});
+
+		it("[Finding 1] redactCrashSecrets redacts folded Authorization headers", () => {
+			// Another variant: Authorization header without value on same line
+			const input = `  Authorization:
+    eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.secret-jwt`;
+			const redacted = redactCrashSecrets(input);
+
+			// Header stays readable but continuation with JWT is redacted
+			expect(redacted).toContain("Authorization:");
+			expect(redacted).not.toContain("eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9");
+		});
 	});
 });
 

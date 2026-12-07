@@ -557,15 +557,19 @@ function redactAccumulatedContentWithState(
 	}
 
 	// Join projections with newlines and redact them using line-preserving variant
-	// Distinguish zero lines from one empty line (Finding 5)
-	const oldProjectionOriginal = oldProjectionLines.length === 0 ? "" : oldProjectionLines.join("\n");
-	const newProjectionOriginal = newProjectionLines.length === 0 ? "" : newProjectionLines.join("\n");
+	// Track whether we started with 0 lines vs 1 empty line to properly handle single-empty-line projections (Finding 5)
+	const oldProjectionHadZeroLines = oldProjectionLines.length === 0;
+	const newProjectionHadZeroLines = newProjectionLines.length === 0;
+	const oldProjectionOriginal = oldProjectionHadZeroLines ? "" : oldProjectionLines.join("\n");
+	const newProjectionOriginal = newProjectionHadZeroLines ? "" : newProjectionLines.join("\n");
 	const oldProjectionRedacted = redactCrashSecretsPreservingLines(oldProjectionOriginal);
 	const newProjectionRedacted = redactCrashSecretsPreservingLines(newProjectionOriginal);
 
-	// Split back to lines, preserving single-empty-line projections (Finding 5)
-	const oldRedactedLines = oldProjectionOriginal === "" ? [] : oldProjectionRedacted.split("\n");
-	const newRedactedLines = newProjectionOriginal === "" ? [] : newProjectionRedacted.split("\n");
+	// Split back to lines, properly handling single-empty-line projections (Finding 5)
+	// When we had zero lines, keep result as []. When we had lines, split the redacted result.
+	// For single empty line case, the redacted result is still "" but we know it came from one line.
+	const oldRedactedLines = oldProjectionHadZeroLines ? [] : oldProjectionRedacted === "" ? [""] : oldProjectionRedacted.split("\n");
+	const newRedactedLines = newProjectionHadZeroLines ? [] : newProjectionRedacted === "" ? [""] : newProjectionRedacted.split("\n");
 
 	// Verify line count is preserved (should always be true with line-preserving redaction)
 	if (oldRedactedLines.length !== oldProjectionLines.length) {

@@ -1077,5 +1077,42 @@ describe("unified diff scrubber", () => {
 			// Line count preserved
 			expect(scrubbed.split("\n")).toHaveLength(diff.split("\n").length);
 		});
+
+		it("[Finding 5] preserves single-empty-line projections", () => {
+			// Finding 5: A diff adding a file with only a blank line should not collapse
+			// the projection to empty - it should preserve the single empty line
+			const diff = [
+				...HEADER,
+				"@@ -0,0 +1 @@",
+				"+", // Adding a single empty line
+			].join("\n");
+
+			const scrubbed = scrubUnifiedDiff(diff);
+			// Should not throw and should preserve the structure
+			expect(scrubbed).toBeDefined();
+			expect(scrubbed.split("\n")).toHaveLength(diff.split("\n").length);
+			expect(scrubbed).toContain("+");
+		});
+
+		it("[Finding 4] carries quote delimiter across lines in bracket tracking", () => {
+			// Finding 4: Multiline quoted strings should not leave bracket depth open
+			// A string spanning lines should properly track the quote delimiter
+			const diff = [
+				...HEADER,
+				'@@ -1,5 +1,6 @@',
+				' field1 = "value',
+				' still_in_string',
+				' and_ending"',
+				' field2: unrelated',
+				' field3 = {',
+				'+  added_in_container: true',
+			].join("\n");
+
+			const scrubbed = scrubUnifiedDiff(diff);
+			// Should not throw on multi-line string handling
+			expect(scrubbed).toBeDefined();
+			// Line count preserved
+			expect(scrubbed.split("\n")).toHaveLength(diff.split("\n").length);
+		});
 	});
 });
