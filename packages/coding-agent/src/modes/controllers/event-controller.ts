@@ -639,7 +639,10 @@ export class EventController {
 		}
 	}
 
-	reconcileIrcExpiryTimers(componentsByObservationId: Map<string, readonly Component[]>): void {
+	reconcileIrcExpiryTimers(
+		componentsByObservationId: Map<string, readonly Component[]>,
+		transcriptOnlyObservationIds: Iterable<string> = [],
+	): void {
 		this.clearIrcExpiryTimers();
 		this.#renderedIrcComponents.clear();
 		const now = Date.now();
@@ -667,6 +670,8 @@ export class EventController {
 				componentsByObservationId.delete(record.observationId);
 			}
 		}
+		for (const observationId of transcriptOnlyObservationIds)
+			this.#renderedCustomMessages.add(`irc:${observationId}`);
 	}
 
 	/**

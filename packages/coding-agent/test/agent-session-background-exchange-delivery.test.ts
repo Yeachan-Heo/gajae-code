@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import { Agent, type AgentMessage, type AgentTool } from "@gajae-code/agent-core";
-import type { ToolCall } from "@gajae-code/ai";
+import type { Message, ToolCall } from "@gajae-code/ai";
 import { createMockModel, type MockHandler, registerMockApi } from "@gajae-code/ai/providers/mock";
 import { AssistantMessageEventStream } from "@gajae-code/ai/utils/event-stream";
 import { Settings } from "@gajae-code/coding-agent/config/settings";
@@ -67,6 +67,7 @@ interface HarnessOptions {
 	readonly pausedTool?: boolean;
 	readonly sessionManager?: SessionManager;
 	readonly backgroundReplies?: readonly MockHandler[];
+	readonly getBackgroundApiKey?: () => Promise<string>;
 }
 
 interface Harness {
@@ -74,6 +75,7 @@ interface Harness {
 	readonly agent: Agent;
 	/** Messages handed to the provider, one snapshot per request. */
 	readonly requests: AgentMessage[][];
+	readonly modelRequests: Message[][];
 	readonly providerCalls: () => number;
 	/** First provider step opened. */
 	readonly firstStream: Promise<void>;
@@ -91,6 +93,7 @@ function createHarness(options: HarnessOptions = {}): Harness {
 	// the ephemeral `respondAsBackground` reply generation.
 	const model = createMockModel({ responses: options.backgroundReplies, handler: () => ({ content: ["pong"] }) });
 	const requests: AgentMessage[][] = [];
+	const modelRequests: Message[][] = [];
 	const firstStream = Promise.withResolvers<void>();
 	const toolStarted = Promise.withResolvers<void>();
 	const secondStream = Promise.withResolvers<void>();
@@ -123,11 +126,13 @@ function createHarness(options: HarnessOptions = {}): Harness {
 			requests.push([...messages]);
 			return convertToLlm(messages);
 		},
-		streamFn: () => {
+		streamFn: (requestModel, context) => {
+			modelRequests.push([...context.messages]);
 			const call = ++providerCalls;
 			const stream = new AssistantMessageEventStream();
 			void (async () => {
-				const partial = createAssistantMessage("");
+				const { api, provider, id } = requestModel;
+				const partial = { ...createAssistantMessage(""), api, provider, model: id };
 				if (call === 1 && options.pausedTool) {
 					partial.content = [toolCall];
 					partial.stopReason = "toolUse";
@@ -166,7 +171,7 @@ function createHarness(options: HarnessOptions = {}): Harness {
 		sessionManager: options.sessionManager ?? SessionManager.inMemory(),
 		settings: Settings.isolated({ "compaction.enabled": false }),
 		modelRegistry: {
-			getApiKey: async () => "test-key",
+			getApiKey: options.getBackgroundApiKey ?? (async () => "test-key"),
 			getAll: () => [model],
 			getAvailable: () => [model],
 			withConsumerLease: async <T>(body: () => T | Promise<T>): Promise<T> => await body(),
@@ -177,6 +182,7 @@ function createHarness(options: HarnessOptions = {}): Harness {
 		session,
 		agent,
 		requests,
+		modelRequests,
 		providerCalls: () => providerCalls,
 		firstStream: firstStream.promise,
 		toolStarted: toolStarted.promise,
@@ -420,6 +426,122 @@ describe("background IRC exchange delivery", () => {
 				releaseReconciliation.resolve();
 				await Promise.allSettled(operations);
 				unsubscribe();
+			}
+		});
+	}
+
+	for (const clearOutcome of ["early reply", "late reply", "rollback"] as const) {
+		it(`uses the actual reply snapshot to isolate IRC after a clear with ${clearOutcome}`, async () => {
+			const directory = await TempDir.create("@gjc-clear-irc-snapshot-");
+			tempDirs.push(directory);
+			const manager = SessionManager.create(directory.path(), directory.join("sessions"));
+			const oldText = "marker from the earlier conversation";
+			const oldQuestion = "question for the first IRC reply";
+			const oldReplyText = `first reply saw ${oldText}`;
+			const freshQuestion = "question for the second IRC reply";
+			const freshReplyText = "second reply had fresh context";
+			const rollBack = clearOutcome === "rollback";
+			const releaseFirstReply = Promise.withResolvers<void>();
+			const firstSnapshot = Promise.withResolvers<boolean>();
+			const secondCredentialEntered = Promise.withResolvers<void>();
+			const releaseSecondCredential = Promise.withResolvers<void>();
+			let credentials = 0;
+			const { session, agent, modelRequests, releaseFirstStream } = createHarness({
+				sessionManager: manager,
+				getBackgroundApiKey: async () => {
+					if (++credentials === 2) {
+						secondCredentialEntered.resolve();
+						await releaseSecondCredential.promise;
+					}
+					return "test-key";
+				},
+				backgroundReplies: [
+					async context => {
+						const sawOldText = JSON.stringify(context.messages).includes(oldText);
+						firstSnapshot.resolve(sawOldText);
+						await releaseFirstReply.promise;
+						return { content: [sawOldText ? oldReplyText : "first reply had fresh context"] };
+					},
+					context => ({
+						content: [
+							JSON.stringify(context.messages).includes(oldText)
+								? "second reply saw old context"
+								: freshReplyText,
+						],
+					}),
+				],
+			});
+			await agent.emitExternalEvent(
+				{ type: "message_end", message: { role: "user", content: oldText, timestamp: Date.now() } },
+				{ awaitCanonical: true },
+			);
+			const sessionFile = manager.getSessionFile()!;
+			const flushEntered = Promise.withResolvers<void>();
+			const releaseFlush = Promise.withResolvers<void>();
+			const flush = manager.flush.bind(manager);
+			using _flush = vi.spyOn(manager, "flush").mockImplementationOnce(async () => {
+				flushEntered.resolve();
+				await releaseFlush.promise;
+				if (rollBack) throw new Error("clear refused before the root");
+				await flush();
+			});
+			const first = session.respondAsBackground({ from: "0-Main", message: oldQuestion });
+			const operations: Promise<unknown>[] = [first];
+			try {
+				expect(await firstSnapshot.promise).toBe(true);
+				const second = session.respondAsBackground({ from: "0-Main", message: freshQuestion });
+				operations.push(second);
+				await secondCredentialEntered.promise;
+				const clear = session.clearContext();
+				operations.push(clear);
+				await flushEntered.promise;
+				if (clearOutcome !== "late reply") {
+					releaseFirstReply.resolve();
+					await first;
+				}
+				releaseFlush.resolve();
+				if (rollBack) await expect(clear).rejects.toThrow("clear refused before the root");
+				else expect(await clear).toBe(true);
+				releaseFirstReply.resolve();
+				expect(await first).toEqual({ replyText: oldReplyText });
+				releaseSecondCredential.resolve();
+				const secondReply = rollBack ? "second reply saw old context" : freshReplyText;
+				expect(await second).toEqual({ replyText: secondReply });
+				if (clearOutcome === "late reply") {
+					expect(await session.newSession()).toBe(true);
+					expect(await session.switchSession(sessionFile)).toBe(true);
+				}
+				await session.awaitSessionSettlement();
+
+				const expectStoredPair = () => {
+					expect(ircRecords(session.buildDisplaySessionContext().messages)).toMatchObject([
+						{ customType: "irc:incoming", details: { message: oldQuestion } },
+						{ customType: "irc:autoreply", details: { reply: oldReplyText } },
+						{ customType: "irc:incoming", details: { message: freshQuestion } },
+						{ customType: "irc:autoreply", details: { reply: secondReply } },
+					]);
+				};
+				const expectModelContext = async (prompt: string) => {
+					await session.prompt(prompt);
+					const input = JSON.stringify(modelRequests.at(-1));
+					expect(input).toContain(prompt);
+					expect(input).toContain(freshQuestion);
+					expect(input).toContain(secondReply);
+					for (const text of [oldText, oldQuestion, oldReplyText]) expect(input.includes(text)).toBe(rollBack);
+				};
+				expectStoredPair();
+				releaseFirstStream();
+				await expectModelContext("prompt after clear");
+				expect(await session.newSession()).toBe(true);
+				expect(await session.switchSession(sessionFile)).toBe(true);
+				expectStoredPair();
+				await expectModelContext("prompt after reload");
+			} finally {
+				releaseFirstReply.resolve();
+				releaseSecondCredential.resolve();
+				releaseFlush.resolve();
+				releaseFirstStream();
+				await Promise.allSettled(operations);
 			}
 		});
 	}

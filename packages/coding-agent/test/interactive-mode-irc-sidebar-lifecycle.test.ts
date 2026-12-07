@@ -178,6 +178,49 @@ describe("InteractiveMode IRC sidebar startup/reset lifecycle", () => {
 		}
 	});
 
+	it("shows transcript-only IRC records after reopening a cleared session", async () => {
+		const manager = session.sessionManager;
+		const file = manager.getSessionFile()!;
+		manager.appendContextClearEntry({ sessionId: session.sessionId });
+		manager.appendCustomMessageEntry(
+			"irc:incoming",
+			"stored question",
+			true,
+			{
+				observationId: "archived-question",
+				from: "peer",
+				message: "stored question",
+				excludeFromContext: true,
+			},
+			"agent",
+			"archived-question",
+		);
+		manager.appendCustomMessageEntry(
+			"irc:autoreply",
+			"stored reply",
+			true,
+			{
+				observationId: "archived-reply",
+				to: "peer",
+				reply: "stored reply",
+				excludeFromContext: true,
+			},
+			"agent",
+			"archived-reply",
+		);
+		await manager.ensureOnDisk();
+		expect(await session.newSession()).toBe(true);
+		expect(await session.switchSession(file)).toBe(true);
+		await mode.init();
+		mode.renderInitialMessages();
+
+		const rendered = Bun.stripANSI(mode.chatContainer.render(100).join("\n"));
+		expect(rendered.match(/stored question/g) ?? []).toHaveLength(1);
+		expect(rendered.match(/stored reply/g) ?? []).toHaveLength(1);
+		expect(mode.ircLedger.getRecord("archived-question")).toBeUndefined();
+		expect(mode.ircLedger.getRecord("archived-reply")).toBeUndefined();
+	});
+
 	const disabledCombinations: Array<{ ircEnabled: boolean; sidebarEnabled: boolean }> = [
 		{ ircEnabled: true, sidebarEnabled: false },
 		{ ircEnabled: false, sidebarEnabled: true },

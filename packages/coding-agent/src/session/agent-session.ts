@@ -576,6 +576,8 @@ import {
 	convertToLlm,
 	createPreAdmissionArtifactSpillPreview,
 	type FileMentionMessage,
+	type IrcExchangeDetails,
+	isTranscriptOnlyIrcMessage,
 	type PythonExecutionMessage,
 	readIrcExchangeObservationId,
 	readPendingDisplayTag,
@@ -1981,6 +1983,7 @@ export type EphemeralTurnArgs =
 interface EphemeralTurnResult {
 	replyText: string;
 	assistantMessage: AssistantMessage;
+	snapshotClearGeneration?: number;
 }
 
 /** Cancellation alone cannot prove that the provider iterator has closed. */
@@ -2570,6 +2573,11 @@ type QueuedDisplayEntry = { text: string; tag?: string; sequence: number; messag
 /** Authority follows the exact delegated callable, including through task option plumbing. */
 const inheritedPermissionEpochs = new WeakMap<NonNullable<ClientBridge["requestPermission"]>, AbortSignal>();
 type IrcRosterClaim = { token: symbol; signature: string; epoch: number; message: CustomMessage };
+
+interface BackgroundIrcExchange {
+	readonly messages: Array<CustomMessage & { details: IrcExchangeDetails }>;
+	readonly snapshotClearGeneration?: number;
+}
 type QueuedFollowUpOwner = { cancel(): boolean };
 type QueueFollowUpOptions = {
 	forceOneAtATime?: boolean;
@@ -4784,13 +4792,13 @@ export class AgentSession {
 	// Background-channel IRC exchanges queued while the recipient was streaming.
 	// Drained into history (via emitExternalEvent) once the recipient becomes idle,
 	// or steered into the live run at its next tool boundary.
-	#pendingBackgroundExchanges: CustomMessage[][] = [];
+	#pendingBackgroundExchanges: BackgroundIrcExchange[] = [];
 	// Exchanges a live run accepted but has not committed yet. Admission is not
 	// persistence: a session switch aborts the outgoing turn with the internal
 	// cause, whose disposition drops unconsumed steering, so a batch only leaves
 	// this list once its records are actually in history. Until then the abort-time
 	// flush can still append them to the outgoing session's transcript.
-	#admittedBackgroundExchanges: CustomMessage[][] = [];
+	#admittedBackgroundExchanges: BackgroundIrcExchange[] = [];
 	// Agent identity + registry for IRC relay forwarding to the main session UI.
 	#agentId: string | undefined;
 	#agentRegistry: AgentRegistry | undefined;
@@ -5417,6 +5425,7 @@ export class AgentSession {
 	#sessionTransitionKind: string | undefined;
 	/** Counts context clears, so a row holds back only for the clear it arrived during. */
 	#contextClearGeneration = 0;
+	#committedContextClearGeneration = 0;
 	/** Holds new deliveries while a clear settles on a history and reconnects the persisting event processor. */
 	#historyDeliveryHoldGeneration: number | undefined;
 	// Detects transitions that commit while an async preflight is staging.
@@ -9609,9 +9618,12 @@ export class AgentSession {
 						if (
 							event.message.role === "custom" &&
 							ircObservationId &&
-							this.#sessionTransitionKind === "clear-context"
+							(this.#sessionTransitionKind === "clear-context" || isTranscriptOnlyIrcMessage(event.message))
 						) {
-							const entryId = await this.sessionManager.appendHeldIrcMessage(event.message, ircObservationId);
+							const entryId = await this.sessionManager.appendIrcObservationDurably(
+								event.message,
+								ircObservationId,
+							);
 							associateSessionMessageEntryId(event.message, entryId);
 						} else {
 							await this.#appendCustomMessageEntry(
@@ -22890,7 +22902,10 @@ export class AgentSession {
 					// append refused before writing rolls the leaf back; a near-limit or committed-uncertain one
 					// throws but keeps the root as the leaf. The live agent follows the same decision.
 					rootLanded = this.sessionManager.getLeafId() !== leafBeforeClear;
-					if (rootLanded) this.agent.reset();
+					if (rootLanded) {
+						this.#committedContextClearGeneration = this.#contextClearGeneration;
+						this.agent.reset();
+					}
 				}
 				this.setTodoPhases([]);
 				this.#syncAgentSessionId(sessionId);
@@ -33154,7 +33169,7 @@ export class AgentSession {
 		const awaitReply = args.awaitReply !== false;
 		const incomingTimestamp = Date.now();
 		const incomingObservationId = crypto.randomUUID();
-		const incomingRecord: CustomMessage = {
+		const incomingRecord = {
 			role: "custom",
 			customType: "irc:incoming",
 			content: frameUntrustedIrcInbound(args.from, args.message),
@@ -33162,7 +33177,7 @@ export class AgentSession {
 			details: { observationId: incomingObservationId, from: args.from, message: args.message },
 			attribution: "agent",
 			timestamp: incomingTimestamp,
-		};
+		} satisfies CustomMessage;
 		const announceIncoming = () => {
 			this.#emitIrcObservation(incomingRecord);
 			this.#forwardIrcRelayToMain({
@@ -33179,7 +33194,7 @@ export class AgentSession {
 			args.signal?.throwIfAborted();
 			// Volatile session acceptance happens before any recipient or main-UI
 			// observation, and before this delivery reports success to its sender.
-			this.#queueBackgroundExchangeInjection([incomingRecord]);
+			this.#queueBackgroundExchangeInjection({ messages: [incomingRecord] });
 			announceIncoming();
 			return { replyText: null };
 		}
@@ -33198,7 +33213,7 @@ export class AgentSession {
 				rosterClaim && this.#isCurrentIrcRosterClaim(rosterClaim.token, rosterClaim.epoch)
 					? rosterClaim.message
 					: undefined;
-			const { replyText: generatedReplyText } = await this.runEphemeralTurn({
+			const { replyText: generatedReplyText, snapshotClearGeneration } = await this.runEphemeralTurn({
 				promptText: incomingPrompt,
 				signal: args.signal,
 				prependMessages: rosterMessage ? [rosterMessage] : undefined,
@@ -33209,7 +33224,7 @@ export class AgentSession {
 			});
 			const replyText = dedupeIrcReply(generatedReplyText);
 			const replyObservationId = crypto.randomUUID();
-			const replyRecord: CustomMessage = {
+			const replyRecord = {
 				role: "custom",
 				customType: "irc:autoreply",
 				content: `[IRC you → \`${args.from}\` (auto)]\n\n${replyText}`,
@@ -33217,11 +33232,14 @@ export class AgentSession {
 				details: { observationId: replyObservationId, to: args.from, reply: replyText },
 				attribution: "agent",
 				timestamp: Date.now(),
-			};
+			} satisfies CustomMessage;
 			// Accept the ordered pair as one volatile batch before committing its
 			// roster claim, notifying either UI, or resolving the sender delivery.
 			args.signal?.throwIfAborted();
-			this.#queueBackgroundExchangeInjection([incomingRecord, replyRecord], { deferFlush: true });
+			this.#queueBackgroundExchangeInjection(
+				{ messages: [incomingRecord, replyRecord], snapshotClearGeneration },
+				{ deferFlush: true },
+			);
 			if (rosterClaim) this.#commitIrcRosterClaim(rosterClaim.token, rosterClaim.epoch);
 			this.#flushOrSchedulePendingBackgroundExchanges();
 			announceIncoming();
@@ -33578,12 +33596,14 @@ export class AgentSession {
 			const prependMessages = prependMessagesValid()
 				? [...(rosterMessage ? [rosterMessage] : []), ...(args.prependMessages ?? [])]
 				: undefined;
+			let snapshotClearGeneration = this.#committedContextClearGeneration;
 			let snapshot = this.#buildEphemeralSnapshot(args.promptText, prependMessages);
 			let llmMessages = await this.convertMessagesToLlm(snapshot, args.signal, sideScope);
 			// An abort releases the roster claim, so the revalidation below would
 			// otherwise rebuild the request for a call that has already settled.
 			args.signal?.throwIfAborted();
 			if (prependMessages && !prependMessagesValid()) {
+				snapshotClearGeneration = this.#committedContextClearGeneration;
 				snapshot = this.#buildEphemeralSnapshot(args.promptText);
 				llmMessages = await this.convertMessagesToLlm(snapshot, args.signal, sideScope);
 			}
@@ -33641,7 +33661,7 @@ export class AgentSession {
 			) {
 				this.#commitIrcRosterClaim(rosterClaim.token, rosterClaim.epoch);
 			}
-			return { replyText: replyText.trim(), assistantMessage };
+			return { replyText: replyText.trim(), assistantMessage, snapshotClearGeneration };
 		} finally {
 			if (sideAttempt) {
 				sideAttempt.dispose();
@@ -34026,10 +34046,20 @@ export class AgentSession {
 		};
 	}
 
-	#queueBackgroundExchangeInjection(messages: CustomMessage[], options?: { deferFlush?: boolean }): void {
+	#queueBackgroundExchangeInjection(exchange: BackgroundIrcExchange, options?: { deferFlush?: boolean }): void {
 		this.#assertSessionAdmissionOpen();
-		this.#pendingBackgroundExchanges.push(messages);
+		this.#pendingBackgroundExchanges.push(exchange);
 		if (!options?.deferFlush) this.#flushOrSchedulePendingBackgroundExchanges();
+	}
+
+	#backgroundExchangeMessages(exchange: BackgroundIrcExchange): CustomMessage[] {
+		if (
+			exchange.snapshotClearGeneration !== undefined &&
+			exchange.snapshotClearGeneration !== this.#committedContextClearGeneration
+		) {
+			for (const record of exchange.messages) record.details.excludeFromContext = true;
+		}
+		return exchange.messages;
 	}
 
 	/**
@@ -34042,7 +34072,7 @@ export class AgentSession {
 		if (this.#admittedBackgroundExchanges.length === 0) return;
 		const committed = new Set<AgentMessage>(this.agent.state.messages);
 		this.#admittedBackgroundExchanges = this.#admittedBackgroundExchanges.filter(
-			batch => !batch.every(record => committed.has(record)),
+			batch => !batch.messages.every(record => committed.has(record)),
 		);
 	}
 
@@ -34051,7 +34081,7 @@ export class AgentSession {
 		if (this.#admittedBackgroundExchanges.length === 0) return;
 		const released = new Set(messages);
 		this.#admittedBackgroundExchanges = this.#admittedBackgroundExchanges.filter(
-			batch => !batch.some(record => released.has(record)),
+			batch => !batch.messages.some(record => released.has(record)),
 		);
 	}
 
@@ -34077,12 +34107,13 @@ export class AgentSession {
 		}
 		// A cohort is admitted only into a live, non-aborted run whose stream is open;
 		// outside that window the batch keeps waiting for the next agent event.
-		const remaining: CustomMessage[][] = [];
+		const remaining: BackgroundIrcExchange[] = [];
 		for (const batch of this.#pendingBackgroundExchanges) {
 			// The exchange travels as one steering cohort: the incoming question and
 			// the reply this session already sent on the model's behalf must reach the
 			// same model step, or the model acts on an answered question.
-			if (this.agent.steerCohort(batch).admitted) this.#admittedBackgroundExchanges.push(batch);
+			if (this.agent.steerCohort(this.#backgroundExchangeMessages(batch)).admitted)
+				this.#admittedBackgroundExchanges.push(batch);
 			else remaining.push(batch);
 		}
 		this.#pendingBackgroundExchanges = remaining;
@@ -34095,13 +34126,19 @@ export class AgentSession {
 		const batches = [...this.#pendingBackgroundExchanges, ...this.#admittedBackgroundExchanges];
 		this.#pendingBackgroundExchanges = [];
 		this.#admittedBackgroundExchanges = [];
-		return batches;
+		return batches.map(batch => this.#backgroundExchangeMessages(batch));
 	}
 
 	#flushPendingBackgroundExchanges(): void {
 		if (this.#sessionTransitionKind === "clear-context") return;
 		for (const batch of this.#takePendingBackgroundExchanges()) {
 			for (const msg of batch) {
+				if (isTranscriptOnlyIrcMessage(msg)) {
+					void this.#trackBackgroundPublication(this.#publishDurableIrcMessage(msg)).catch(error => {
+						this.#reportBackgroundRefusal("IRC message", safeErrorDescription(error));
+					});
+					continue;
+				}
 				// emitExternalEvent on message_end appends to agent state and dispatches
 				// to all session listeners, which in turn handle TUI rendering and
 				// sessionManager persistence via #handleAgentEvent.
@@ -34112,14 +34149,16 @@ export class AgentSession {
 	}
 
 	async #publishHeldIrcExchange(batch: readonly CustomMessage[]): Promise<void> {
-		for (const message of batch) {
-			this.agent.emitExternalEvent({ type: "message_start", message });
-			try {
-				await this.agent.emitExternalEvent({ type: "message_end", message }, { awaitCanonical: true });
-			} catch (error) {
-				this.agent.replaceMessages(this.agent.state.messages.filter(candidate => candidate !== message));
-				throw error;
-			}
+		for (const message of batch) await this.#publishDurableIrcMessage(message);
+	}
+
+	async #publishDurableIrcMessage(message: CustomMessage): Promise<void> {
+		this.agent.emitExternalEvent({ type: "message_start", message });
+		try {
+			await this.agent.emitExternalEvent({ type: "message_end", message }, { awaitCanonical: true });
+		} catch (error) {
+			this.agent.replaceMessages(this.agent.state.messages.filter(candidate => candidate !== message));
+			throw error;
 		}
 	}
 

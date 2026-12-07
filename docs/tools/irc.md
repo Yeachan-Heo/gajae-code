@@ -114,6 +114,7 @@
 - Addressing is by exact agent id from the registry; there is no fuzzy lookup or aliasing.
 - `channels` in `list` is synthetic output: `all` plus visible peer ids. Nothing is persisted across calls as channel membership.
 - Recipient history, not sender history, receives accepted IRC custom messages when the recipient flushes its current-session queue. Acceptance is process-local and volatile: it does not promise durable storage, fsync, recovery, deduplication, or replay across process loss.
+- If `/clear` takes effect, an exchange whose reply used the previous history stays visible in the transcript. Both messages are excluded from subsequent model input, including after resume.
 - The main UI may show IRC relays for conversations it was not part of, but those relay records are explicitly display-only.
 - Because reply generation snapshots in-flight assistant text, a recipient can answer based on partially streamed context.
 - Direct self-messaging is rejected by resolving the target as unavailable.

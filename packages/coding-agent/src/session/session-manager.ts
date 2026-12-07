@@ -21160,8 +21160,8 @@ export class SessionManager {
 		);
 	}
 
-	/** Save a held IRC observation, retrying only after a refusal or confirmed absence. */
-	async appendHeldIrcMessage(message: CustomMessage, observationId: string): Promise<string> {
+	/** Save an IRC observation, retrying only after a refusal or confirmed absence. */
+	async appendIrcObservationDurably(message: CustomMessage, observationId: string): Promise<string> {
 		const parentId = this.#leafId;
 		for (let attempt = 0; ; attempt++) {
 			try {
