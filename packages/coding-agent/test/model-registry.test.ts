@@ -10872,18 +10872,18 @@ describe("ModelRegistry", () => {
 		});
 
 		test("discovers built-in OAuth provider models after refreshing expired token", async () => {
-			// Regression: google-antigravity discovered models vanish once OAuth token expires.
+			// Regression: qwen-portal discovered models vanish once OAuth token expires.
 			// collectBuiltInModelManagerOptions used peekApiKey (no OAuth refresh), so expired
 			// token returned undefined and discovery was skipped. The fix checks if OAuth token
 			// is expired/expiring and refreshes it before discovery.
-			await authStorage.set("google-antigravity", [
+			await authStorage.set("qwen-portal", [
 				{
 					type: "oauth",
 					access: "expired-access",
 					refresh: "refresh-token",
 					// Token is expired right now
 					expires: Date.now() - 1000,
-					email: "antigravity@example.com",
+					email: "qwen@example.com",
 				},
 			]);
 
@@ -10891,14 +10891,14 @@ describe("ModelRegistry", () => {
 			let discoveryAuthHeaders: string | undefined;
 			const getApiKeySpy = vi.spyOn(authStorage, "getApiKey").mockImplementationOnce(async () => {
 				// Simulate OAuth token refresh
-				await authStorage.set("google-antigravity", [
+				await authStorage.set("qwen-portal", [
 					{
 						type: "oauth",
 						access: "refreshed-access",
 						refresh: "refresh-token",
 						// New token is fresh
 						expires: Date.now() + 60 * 60 * 1000,
-						email: "antigravity@example.com",
+						email: "qwen@example.com",
 					},
 				]);
 				return "refreshed-access";
@@ -10906,12 +10906,12 @@ describe("ModelRegistry", () => {
 
 			using _hook = hookFetch((input, init) => {
 				const url = String(input);
-				if (url.endsWith("/v1internal:fetchAvailableModels")) {
+				if (url.endsWith("/v1/models")) {
 					discoveryFetches += 1;
 					discoveryAuthHeaders = new Headers(init?.headers).get("Authorization") ?? undefined;
 					return new Response(
 						JSON.stringify({
-							models: { "gemini-discovery-after-refresh": { displayName: "Discovered After Refresh" } },
+							data: [{ id: "qwen-discovery-after-refresh", name: "Discovered After Refresh" }],
 						}),
 						{
 							status: 200,
@@ -10924,7 +10924,7 @@ describe("ModelRegistry", () => {
 
 			try {
 				const registry = new ModelRegistry(authStorage, modelsJsonPath);
-				await registry.refreshProvider("google-antigravity", "online");
+				await registry.refreshProvider("qwen-portal", "online");
 
 				// Verify that getApiKey was called (meaning OAuth refresh was attempted)
 				expect(getApiKeySpy).toHaveBeenCalled();
@@ -10936,9 +10936,9 @@ describe("ModelRegistry", () => {
 				expect(discoveryAuthHeaders).toBe("Bearer refreshed-access");
 
 				// Verify that the discovered model is in the registry
-				const model = registry.find("google-antigravity", "gemini-discovery-after-refresh");
+				const model = registry.find("qwen-portal", "qwen-discovery-after-refresh");
 				expect(model).toBeDefined();
-				// google-antigravity appends provider suffix to display names
+				// Preserve the model name returned by discovery.
 				expect(model?.name).toContain("Discovered After Refresh");
 			} finally {
 				getApiKeySpy.mockRestore();
@@ -10949,14 +10949,14 @@ describe("ModelRegistry", () => {
 			// Regression: if peekApiKeyForProvider throws during one provider's refresh,
 			// the entire Promise.all batch would abort and other peekKey calls wouldn't complete.
 			// The fix catches errors within peekKey and returns undefined for the failed provider.
-			await authStorage.set("google-antigravity", [
+			await authStorage.set("qwen-portal", [
 				{
 					type: "oauth",
 					access: "expired-access",
 					refresh: "refresh-token",
 					// Token is expired, will trigger refresh attempt
 					expires: Date.now() - 1000,
-					email: "antigravity@example.com",
+					email: "qwen@example.com",
 				},
 			]);
 
@@ -10970,7 +10970,7 @@ describe("ModelRegistry", () => {
 				// Refresh provider with expired token that will fail to refresh.
 				// Key point: this should not throw. Before the fix, peekKey would propagate
 				// the error and abort the entire batch. After the fix, peekKey catches it.
-				await expect(registry.refreshProvider("google-antigravity", "online")).resolves.toBeUndefined();
+				await expect(registry.refreshProvider("qwen-portal", "online")).resolves.toBeUndefined();
 
 				// Verify getApiKey was called (attempting refresh for expired token)
 				expect(getApiKeySpy).toHaveBeenCalled();
@@ -10981,26 +10981,36 @@ describe("ModelRegistry", () => {
 
 		test("does not refresh OAuth tokens in offline strategy", async () => {
 			// Offline strategy must not make network calls, including OAuth refresh.
-			await authStorage.set("google-antigravity", [
+			await authStorage.set("qwen-portal", [
 				{
 					type: "oauth",
 					access: "expired-access",
 					refresh: "refresh-token",
 					// Token is expired; would trigger refresh in online mode
 					expires: Date.now() - 1000,
-					email: "antigravity@example.com",
+					email: "qwen@example.com",
 				},
 			]);
 
-			const getApiKeySpy = vi.spyOn(authStorage, "getApiKey");
+			const getApiKeySpy = vi.spyOn(authStorage, "getApiKey").mockResolvedValue(undefined);
+			let discoveryFetches = 0;
+			using _hook = hookFetch(() => {
+				discoveryFetches += 1;
+				throw new Error("Offline discovery must not fetch");
+			});
 
 			try {
 				const registry = new ModelRegistry(authStorage, modelsJsonPath);
 				// Refresh in offline mode; should not call getApiKey or make network requests
-				await registry.refreshProvider("google-antigravity", "offline");
+				await registry.refreshProvider("qwen-portal", "offline");
 
 				// getApiKey should not have been called for offline refresh
 				expect(getApiKeySpy).not.toHaveBeenCalled();
+				expect(discoveryFetches).toBe(0);
+
+				// Positive control: the same expired credential must trigger refresh online.
+				await registry.refreshProvider("qwen-portal", "online");
+				expect(getApiKeySpy).toHaveBeenCalled();
 			} finally {
 				getApiKeySpy.mockRestore();
 			}
@@ -11012,7 +11022,7 @@ describe("ModelRegistry", () => {
 			// cannot classify it as identity-preserving rotation. The generation comparison was then
 			// discarding the refreshed discovery result. The fix captures generation after refresh
 			// and compares against post-refresh generation instead of comparing to pre-refresh.
-			await authStorage.set("google-antigravity", [
+			await authStorage.set("qwen-portal", [
 				{
 					type: "oauth",
 					access: "expired-access",
@@ -11027,7 +11037,7 @@ describe("ModelRegistry", () => {
 			const getApiKeySpy = vi.spyOn(authStorage, "getApiKey").mockImplementationOnce(async () => {
 				// Simulate OAuth token refresh for identity-less credential.
 				// This will bump the configuration generation because there's no account identity.
-				await authStorage.set("google-antigravity", [
+				await authStorage.set("qwen-portal", [
 					{
 						type: "oauth",
 						access: "refreshed-access",
@@ -11042,11 +11052,11 @@ describe("ModelRegistry", () => {
 
 			using _hook = hookFetch((input, _init) => {
 				const url = String(input);
-				if (url.endsWith("/v1internal:fetchAvailableModels")) {
+				if (url.endsWith("/v1/models")) {
 					discoveryFetches += 1;
 					return new Response(
 						JSON.stringify({
-							models: { "identity-less-discovered": { displayName: "Identity-less Discovery" } },
+							data: [{ id: "identity-less-discovered", name: "Identity-less Discovery" }],
 						}),
 						{
 							status: 200,
@@ -11059,7 +11069,7 @@ describe("ModelRegistry", () => {
 
 			try {
 				const registry = new ModelRegistry(authStorage, modelsJsonPath);
-				await registry.refreshProvider("google-antigravity", "online");
+				await registry.refreshProvider("qwen-portal", "online");
 
 				// Verify that getApiKey was called (meaning OAuth refresh was attempted)
 				expect(getApiKeySpy).toHaveBeenCalled();
@@ -11070,7 +11080,7 @@ describe("ModelRegistry", () => {
 				expect(discoveryFetches).toBe(1);
 
 				// Verify that the discovered model is in the registry
-				const model = registry.find("google-antigravity", "identity-less-discovered");
+				const model = registry.find("qwen-portal", "identity-less-discovered");
 				expect(model).toBeDefined();
 				expect(model?.name).toContain("Identity-less Discovery");
 			} finally {
@@ -11083,43 +11093,43 @@ describe("ModelRegistry", () => {
 			// change during the refresh, including unrelated runtime API-key override changes.
 			// The fix ensures we only accept the generation bump caused by the OAuth token rotation,
 			// and discard if other concurrent changes happened (like a runtime override).
-			await authStorage.set("google-antigravity", [
+			await authStorage.set("qwen-portal", [
 				{
 					type: "oauth",
 					access: "expired-access",
 					refresh: "refresh-token",
 					// Token is expired right now
 					expires: Date.now() - 1000,
-					email: "antigravity@example.com",
+					email: "qwen@example.com",
 				},
 			]);
 
 			let discoveryFetches = 0;
 			const getApiKeySpy = vi.spyOn(authStorage, "getApiKey").mockImplementationOnce(async () => {
 				// Simulate OAuth token refresh
-				await authStorage.set("google-antigravity", [
+				await authStorage.set("qwen-portal", [
 					{
 						type: "oauth",
 						access: "refreshed-access",
 						refresh: "refresh-token",
 						// New token is fresh
 						expires: Date.now() + 60 * 60 * 1000,
-						email: "antigravity@example.com",
+						email: "qwen@example.com",
 					},
 				]);
 				// ALSO change an unrelated runtime override during the same window
 				// This simulates a concurrent config change that's NOT part of the OAuth refresh
-				authStorage.setRuntimeApiKey("google-antigravity", "unrelated-override-key");
+				authStorage.setRuntimeApiKey("qwen-portal", "unrelated-override-key");
 				return "refreshed-access";
 			});
 
 			using _hook = hookFetch((input, _init) => {
 				const url = String(input);
-				if (url.endsWith("/v1internal:fetchAvailableModels")) {
+				if (url.endsWith("/v1/models")) {
 					discoveryFetches += 1;
 					return new Response(
 						JSON.stringify({
-							models: { "unrelated-override-discovered": { displayName: "Should Not Appear" } },
+							data: [{ id: "unrelated-override-discovered", name: "Should Not Appear" }],
 						}),
 						{
 							status: 200,
@@ -11132,7 +11142,7 @@ describe("ModelRegistry", () => {
 
 			try {
 				const registry = new ModelRegistry(authStorage, modelsJsonPath);
-				await registry.refreshProvider("google-antigravity", "online");
+				await registry.refreshProvider("qwen-portal", "online");
 
 				// Verify that getApiKey was called (meaning OAuth refresh was attempted)
 				expect(getApiKeySpy).toHaveBeenCalled();
@@ -11144,11 +11154,11 @@ describe("ModelRegistry", () => {
 				expect(discoveryFetches).toBe(0);
 
 				// Verify that the discovered model is NOT in the registry
-				const model = registry.find("google-antigravity", "unrelated-override-discovered");
+				const model = registry.find("qwen-portal", "unrelated-override-discovered");
 				expect(model).toBeUndefined();
 			} finally {
 				getApiKeySpy.mockRestore();
-				authStorage.removeRuntimeApiKey("google-antigravity");
+				authStorage.removeRuntimeApiKey("qwen-portal");
 			}
 		});
 
@@ -11158,7 +11168,7 @@ describe("ModelRegistry", () => {
 			// account B can pass the check because both are type 'oauth'. This test verifies that the account
 			// identity is now captured and compared, so a switch to a different account causes the discovery to be discarded.
 			const credentialSessionId = "switch-account-test";
-			await authStorage.set("google-antigravity", [
+			await authStorage.set("qwen-portal", [
 				{
 					type: "oauth",
 					access: "account-a-expired-access",
@@ -11180,7 +11190,7 @@ describe("ModelRegistry", () => {
 			]);
 
 			// Pin to account A for this session
-			authStorage.setSessionCredentialSelector(credentialSessionId, "google-antigravity", {
+			authStorage.setSessionCredentialSelector(credentialSessionId, "qwen-portal", {
 				kind: "email",
 				value: "account-a@example.com",
 			});
@@ -11188,7 +11198,7 @@ describe("ModelRegistry", () => {
 			let discoveryFetches = 0;
 			const getApiKeySpy = vi.spyOn(authStorage, "getApiKey").mockImplementationOnce(async () => {
 				// Simulate OAuth token refresh for account A
-				await authStorage.set("google-antigravity", [
+				await authStorage.set("qwen-portal", [
 					{
 						type: "oauth",
 						access: "account-a-refreshed-access",
@@ -11209,7 +11219,7 @@ describe("ModelRegistry", () => {
 				]);
 				// ALSO switch to account B during the refresh window
 				// This simulates a concurrent credential selection change that's NOT part of the OAuth refresh
-				authStorage.setSessionCredentialSelector(credentialSessionId, "google-antigravity", {
+				authStorage.setSessionCredentialSelector(credentialSessionId, "qwen-portal", {
 					kind: "email",
 					value: "account-b@example.com",
 				});
@@ -11218,11 +11228,11 @@ describe("ModelRegistry", () => {
 
 			using _hook = hookFetch((input, _init) => {
 				const url = String(input);
-				if (url.endsWith("/v1internal:fetchAvailableModels")) {
+				if (url.endsWith("/v1/models")) {
 					discoveryFetches += 1;
 					return new Response(
 						JSON.stringify({
-							models: { "account-a-discovered": { displayName: "Should Not Appear" } },
+							data: [{ id: "account-a-discovered", name: "Should Not Appear" }],
 						}),
 						{
 							status: 200,
@@ -11235,7 +11245,7 @@ describe("ModelRegistry", () => {
 
 			try {
 				const registry = new ModelRegistry(authStorage, modelsJsonPath);
-				await registry.refreshProvider("google-antigravity", "online", credentialSessionId);
+				await registry.refreshProvider("qwen-portal", "online", credentialSessionId);
 
 				// Verify that getApiKey was called (meaning OAuth refresh was attempted)
 				expect(getApiKeySpy).toHaveBeenCalled();
@@ -11247,7 +11257,7 @@ describe("ModelRegistry", () => {
 				expect(discoveryFetches).toBe(0);
 
 				// Verify that the discovered model from account A is NOT in the registry
-				const model = registry.find("google-antigravity", "account-a-discovered");
+				const model = registry.find("qwen-portal", "account-a-discovered");
 				expect(model).toBeUndefined();
 			} finally {
 				getApiKeySpy.mockRestore();
@@ -11260,7 +11270,7 @@ describe("ModelRegistry", () => {
 			// a concurrent account switch. The fix now compares email, accountId, and organizationId to
 			// catch account switches even when accountId is absent.
 			const credentialSessionId = "switch-identity-less-account-test";
-			await authStorage.set("google-antigravity", [
+			await authStorage.set("qwen-portal", [
 				{
 					type: "oauth",
 					access: "account-a-expired-access",
@@ -11268,7 +11278,7 @@ describe("ModelRegistry", () => {
 					// Token is expired right now
 					expires: Date.now() - 1000,
 					email: "account-a@example.com",
-					// No accountId, simulating Google OAuth without it
+					// No accountId, simulating OAuth credentials without it
 				},
 				{
 					type: "oauth",
@@ -11282,7 +11292,7 @@ describe("ModelRegistry", () => {
 			]);
 
 			// Pin to account A for this session
-			authStorage.setSessionCredentialSelector(credentialSessionId, "google-antigravity", {
+			authStorage.setSessionCredentialSelector(credentialSessionId, "qwen-portal", {
 				kind: "email",
 				value: "account-a@example.com",
 			});
@@ -11290,7 +11300,7 @@ describe("ModelRegistry", () => {
 			let discoveryFetches = 0;
 			const getApiKeySpy = vi.spyOn(authStorage, "getApiKey").mockImplementationOnce(async () => {
 				// Simulate OAuth token refresh for account A
-				await authStorage.set("google-antigravity", [
+				await authStorage.set("qwen-portal", [
 					{
 						type: "oauth",
 						access: "account-a-refreshed-access",
@@ -11311,7 +11321,7 @@ describe("ModelRegistry", () => {
 				]);
 				// ALSO switch to account B during the refresh window
 				// This simulates a concurrent credential selection change that's NOT part of the OAuth refresh
-				authStorage.setSessionCredentialSelector(credentialSessionId, "google-antigravity", {
+				authStorage.setSessionCredentialSelector(credentialSessionId, "qwen-portal", {
 					kind: "email",
 					value: "account-b@example.com",
 				});
@@ -11320,11 +11330,11 @@ describe("ModelRegistry", () => {
 
 			using _hook = hookFetch((input, _init) => {
 				const url = String(input);
-				if (url.endsWith("/v1internal:fetchAvailableModels")) {
+				if (url.endsWith("/v1/models")) {
 					discoveryFetches += 1;
 					return new Response(
 						JSON.stringify({
-							models: { "account-a-discovered": { displayName: "Should Not Appear" } },
+							data: [{ id: "account-a-discovered", name: "Should Not Appear" }],
 						}),
 						{
 							status: 200,
@@ -11337,7 +11347,7 @@ describe("ModelRegistry", () => {
 
 			try {
 				const registry = new ModelRegistry(authStorage, modelsJsonPath);
-				await registry.refreshProvider("google-antigravity", "online", credentialSessionId);
+				await registry.refreshProvider("qwen-portal", "online", credentialSessionId);
 
 				// Verify that getApiKey was called (meaning OAuth refresh was attempted)
 				expect(getApiKeySpy).toHaveBeenCalled();
@@ -11350,7 +11360,7 @@ describe("ModelRegistry", () => {
 				expect(discoveryFetches).toBe(0);
 
 				// Verify that the discovered model from account A is NOT in the registry
-				const model = registry.find("google-antigravity", "account-a-discovered");
+				const model = registry.find("qwen-portal", "account-a-discovered");
 				expect(model).toBeUndefined();
 			} finally {
 				getApiKeySpy.mockRestore();
@@ -11363,7 +11373,7 @@ describe("ModelRegistry", () => {
 			// Built-in discovery captures the key once and uses it directly without re-resolving,
 			// so it needs to trigger refresh for near-expiry tokens too.
 			const credentialSessionId = "skew-window-test";
-			await authStorage.set("google-antigravity", [
+			await authStorage.set("qwen-portal", [
 				{
 					type: "oauth",
 					access: "near-expiry-access",
@@ -11378,7 +11388,7 @@ describe("ModelRegistry", () => {
 			const getApiKeySpy = vi.spyOn(authStorage, "getApiKey").mockImplementationOnce(async () => {
 				// Simulate OAuth token refresh
 				refreshCalled = true;
-				await authStorage.set("google-antigravity", [
+				await authStorage.set("qwen-portal", [
 					{
 						type: "oauth",
 						access: "refreshed-access",
@@ -11394,9 +11404,9 @@ describe("ModelRegistry", () => {
 			let discoveryFetches = 0;
 			using _hook = hookFetch((input, _init) => {
 				const url = String(input);
-				if (url.endsWith("/v1internal:fetchAvailableModels")) {
+				if (url.endsWith("/v1/models")) {
 					discoveryFetches += 1;
-					return new Response(JSON.stringify({ models: { "near-expiry-discovered": { displayName: "Model" } } }), {
+					return new Response(JSON.stringify({ data: [{ id: "near-expiry-discovered", name: "Model" }] }), {
 						status: 200,
 						headers: { "Content-Type": "application/json" },
 					});
@@ -11406,7 +11416,7 @@ describe("ModelRegistry", () => {
 
 			try {
 				const registry = new ModelRegistry(authStorage, modelsJsonPath);
-				await registry.refreshProvider("google-antigravity", "online", credentialSessionId);
+				await registry.refreshProvider("qwen-portal", "online", credentialSessionId);
 
 				// Verify that getApiKey was called (meaning OAuth refresh was attempted)
 				// Before the fix, this would be false because the token is not yet expired.
@@ -11417,7 +11427,7 @@ describe("ModelRegistry", () => {
 				expect(discoveryFetches).toBe(1);
 
 				// Verify that the discovered model is in the registry
-				const model = registry.find("google-antigravity", "near-expiry-discovered");
+				const model = registry.find("qwen-portal", "near-expiry-discovered");
 				expect(model).toBeDefined();
 			} finally {
 				getApiKeySpy.mockRestore();
@@ -11429,7 +11439,7 @@ describe("ModelRegistry", () => {
 			// which don't uniquely identify a credential row. For example, Kiro Builder ID credentials can lack
 			// all compared fields. The fix compares the actual selected credential row ID before and after refresh.
 			const credentialSessionId = "row-id-test";
-			await authStorage.set("google-antigravity", [
+			await authStorage.set("qwen-portal", [
 				{
 					type: "oauth",
 					access: "account-a-expired-access",
@@ -11447,12 +11457,12 @@ describe("ModelRegistry", () => {
 			]);
 
 			// Get the credential row IDs
-			const credentials = authStorage.exportSnapshot().credentials.filter(e => e.provider === "google-antigravity");
+			const credentials = authStorage.exportSnapshot().credentials.filter(e => e.provider === "qwen-portal");
 			const firstCredentialId = credentials[0]!.id;
 			const secondCredentialId = credentials[1]!.id;
 
 			// Pin to the first credential
-			authStorage.setSessionCredentialSelector(credentialSessionId, "google-antigravity", {
+			authStorage.setSessionCredentialSelector(credentialSessionId, "qwen-portal", {
 				kind: "id",
 				value: String(firstCredentialId),
 			});
@@ -11460,7 +11470,7 @@ describe("ModelRegistry", () => {
 			let discoveryFetches = 0;
 			const getApiKeySpy = vi.spyOn(authStorage, "getApiKey").mockImplementationOnce(async () => {
 				// Simulate OAuth token refresh for the first credential
-				await authStorage.set("google-antigravity", [
+				await authStorage.set("qwen-portal", [
 					{
 						type: "oauth",
 						access: "account-a-refreshed-access",
@@ -11475,7 +11485,7 @@ describe("ModelRegistry", () => {
 					},
 				]);
 				// Switch to the second credential during the refresh
-				authStorage.setSessionCredentialSelector(credentialSessionId, "google-antigravity", {
+				authStorage.setSessionCredentialSelector(credentialSessionId, "qwen-portal", {
 					kind: "id",
 					value: String(secondCredentialId),
 				});
@@ -11484,9 +11494,9 @@ describe("ModelRegistry", () => {
 
 			using _hook = hookFetch((input, _init) => {
 				const url = String(input);
-				if (url.endsWith("/v1internal:fetchAvailableModels")) {
+				if (url.endsWith("/v1/models")) {
 					discoveryFetches += 1;
-					return new Response(JSON.stringify({ models: { "near-expiry-discovered": { displayName: "Model" } } }), {
+					return new Response(JSON.stringify({ data: [{ id: "near-expiry-discovered", name: "Model" }] }), {
 						status: 200,
 						headers: { "Content-Type": "application/json" },
 					});
@@ -11496,7 +11506,7 @@ describe("ModelRegistry", () => {
 
 			try {
 				const registry = new ModelRegistry(authStorage, modelsJsonPath);
-				await registry.refreshProvider("google-antigravity", "online", credentialSessionId);
+				await registry.refreshProvider("qwen-portal", "online", credentialSessionId);
 
 				// Verify that getApiKey was called (meaning OAuth refresh was attempted)
 				expect(getApiKeySpy).toHaveBeenCalled();
@@ -11507,7 +11517,7 @@ describe("ModelRegistry", () => {
 				expect(discoveryFetches).toBe(0);
 
 				// Verify that the discovered model from account A is NOT in the registry
-				const model = registry.find("google-antigravity", "account-a-discovered");
+				const model = registry.find("qwen-portal", "account-a-discovered");
 				expect(model).toBeUndefined();
 			} finally {
 				getApiKeySpy.mockRestore();
