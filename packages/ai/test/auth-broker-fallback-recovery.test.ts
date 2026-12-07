@@ -191,7 +191,7 @@ describe("Auth broker fallback with recovery", () => {
 
 				// Spy on the local store method to simulate crash before persistence
 				const originalUpsert = localStore.upsertAuthCredentialForProvider.bind(localStore);
-				localStore.upsertAuthCredentialForProvider = function (...args) {
+				localStore.upsertAuthCredentialForProvider = (...args) => {
 					throw new Error("Simulated crash before local persistence");
 				};
 
@@ -234,7 +234,7 @@ describe("Auth broker fallback with recovery", () => {
 					refreshSnapshot: async () => {},
 					onSnapshotChanged: (_callback: () => void) => () => {},
 					close: () => {},
-					waitForReady: async function () {}, // Will trigger reconciliation
+					waitForReady: async () => {}, // Will trigger reconciliation
 				} as any as RemoteAuthCredentialStore;
 
 				const hybrid = new HybridAuthCredentialStore({
@@ -266,88 +266,75 @@ describe("Auth broker fallback with recovery", () => {
 		}
 	});
 
-	test("Finding 3: Atomicity - crash during local fallback persists intent, reconciliation restores", async () => {
+	test("Finding 3: a failure inside the local fallback commits nothing and leaves the intent for reconciliation", async () => {
 		const dbPath = path.join(tempDir, "agent.db");
 		const credential: AuthCredential = { type: "api_key", key: "atomic-test-key" };
+		const unservedBroker = (extra: Record<string, unknown> = {}) =>
+			({
+				client: { baseUrl: brokerUrl },
+				listAuthCredentials: () => [],
+				upsertAuthCredentialRemote: async () => {
+					throw new AuthBrokerUnservedProviderError(UNSERVED_PROVIDER, [
+						{
+							id: 999,
+							provider: UNSERVED_PROVIDER,
+							credential: { type: "api_key", key: "x" },
+							identityKey: null,
+						},
+					]);
+				},
+				disableCredentialsById: async () => {},
+				refreshSnapshot: async () => {},
+				onSnapshotChanged: (_callback: () => void) => () => {},
+				close: () => {},
+				...extra,
+			}) as any as RemoteAuthCredentialStore;
 
-		// First run: start upload that hits AuthBrokerUnservedProviderError
+		// First run: the marker and the credential are written, then recording the pending
+		// revocation fails, as a crash between those writes would.
 		{
 			const localStore = await SqliteAuthCredentialStore.open(dbPath);
 			try {
-				const mockBroker = {
-					client: { baseUrl: brokerUrl },
-					listAuthCredentials: () => [],
-					upsertAuthCredentialRemote: async () => {
-						// Broker returns unserved
-						throw new AuthBrokerUnservedProviderError(UNSERVED_PROVIDER, [
-							{
-								id: 999,
-								provider: UNSERVED_PROVIDER,
-								credential: { type: "api_key", key: "test" },
-								identityKey: null,
-							},
-						]);
-					},
-					disableCredentialsById: async () => {},
-					refreshSnapshot: async () => {},
-					onSnapshotChanged: (_callback: () => void) => () => {},
-					close: () => {},
-				} as any as RemoteAuthCredentialStore;
-
 				const hybrid = new HybridAuthCredentialStore({
-					broker: mockBroker,
+					broker: unservedBroker(),
 					local: localStore,
 					brokerAuthority: "test-broker",
 				});
-
-				// Spy to simulate crash during transaction
-				let markLocalCalled = false;
-				const originalMark = localStore.markBrokerLocalProvider.bind(localStore);
-				localStore.markBrokerLocalProvider = function (...args) {
-					markLocalCalled = true;
-					originalMark(...args);
+				localStore.writePendingRevocation = () => {
+					throw new Error("Simulated crash before pending revocation");
 				};
-
-				// Spy on writePendingRevocation to crash after it
-				const originalWritePending = localStore.writePendingRevocation.bind(localStore);
-				localStore.writePendingRevocation = function (...args) {
-					originalWritePending(...args);
-					// Don't crash here - we want the full transaction to succeed for this test
-				};
-
-				// Perform the upload (should hit unserved and apply local fallback)
-				const result = await hybrid.upsertAuthCredentialRemote(UNSERVED_PROVIDER, credential);
-
-				// Verify the fallback was applied
-				expect(result).toHaveLength(1);
-				expect((result[0].credential as ApiKeyCredential).key).toBe("atomic-test-key");
-
-				// Verify intent was deleted after successful fallback
-				const intents = localStore.listFallbackIntents("test-broker");
-				expect(intents).toHaveLength(0);
-
+				await expect(hybrid.upsertAuthCredentialRemote(UNSERVED_PROVIDER, credential)).rejects.toThrow(
+					"Simulated crash before pending revocation",
+				);
 				hybrid.close();
 			} finally {
 				localStore.close();
 			}
 		}
 
-		// Second run: verify stored state
+		// Nothing from the failed fallback is committed; only the intent remains.
 		{
 			const localStore = await SqliteAuthCredentialStore.open(dbPath);
 			try {
-				// Verify provider is marked local
-				const localProviders = localStore.listBrokerLocalProviders("test-broker");
-				expect(localProviders).toContain(UNSERVED_PROVIDER);
+				expect(localStore.listBrokerLocalProviders("test-broker")).not.toContain(UNSERVED_PROVIDER);
+				expect(localStore.listAuthCredentials(`test-broker:${UNSERVED_PROVIDER}`)).toHaveLength(0);
+				expect(localStore.listPendingRevocations("test-broker")).toHaveLength(0);
+				expect(localStore.listFallbackIntents("test-broker").map(intent => intent.provider)).toEqual([
+					UNSERVED_PROVIDER,
+				]);
 
-				// Verify credential was stored
+				// The next start reconciles the intent into a usable local login.
+				const hybrid = new HybridAuthCredentialStore({
+					broker: unservedBroker({ waitForReady: async () => {} }),
+					local: localStore,
+					brokerAuthority: "test-broker",
+				});
+				await hybrid.waitForReady?.();
+				expect(localStore.listBrokerLocalProviders("test-broker")).toContain(UNSERVED_PROVIDER);
 				const rows = localStore.listAuthCredentials(`test-broker:${UNSERVED_PROVIDER}`);
-				expect(rows).toHaveLength(1);
-				expect((rows[0].credential as ApiKeyCredential).key).toBe("atomic-test-key");
-
-				// Verify no intent remains (it was deleted after successful fallback)
-				const intents = localStore.listFallbackIntents("test-broker");
-				expect(intents).toHaveLength(0);
+				expect(rows.map(row => (row.credential as ApiKeyCredential).key)).toEqual(["atomic-test-key"]);
+				expect(localStore.listFallbackIntents("test-broker")).toHaveLength(0);
+				hybrid.close();
 			} finally {
 				localStore.close();
 			}
@@ -389,7 +376,7 @@ describe("Auth broker fallback with recovery", () => {
 				});
 
 				// Simulate crash by throwing before persistence
-				localStore.upsertAuthCredentialForProvider = function (...args) {
+				localStore.upsertAuthCredentialForProvider = (...args) => {
 					throw new Error("Simulated crash");
 				};
 
@@ -420,7 +407,7 @@ describe("Auth broker fallback with recovery", () => {
 					refreshSnapshot: async () => {},
 					onSnapshotChanged: (_callback: () => void) => () => {},
 					close: () => {},
-					waitForReady: async function () {}, // Will trigger reconciliation
+					waitForReady: async () => {}, // Will trigger reconciliation
 					deleteAuthCredentialsRemote: async (provider: string) => {
 						deleteCalled = true;
 						deleteCalledProvider = provider;

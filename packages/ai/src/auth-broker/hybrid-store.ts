@@ -129,21 +129,12 @@ export class HybridAuthCredentialStore implements AuthCredentialStore {
 					continue;
 				}
 
-				// Broker is not serving this provider; apply local fallback
-				// Mark provider as local and persist the credentials
-				this.#keepLocal(provider);
-				if (mode === "replace") {
-					this.#local.replaceAuthCredentialsForProvider(this.#qualifyLocalProvider(provider), credentials);
-				} else {
-					// For upsert, just insert the first credential (recovery is best-effort)
-					if (credentials.length > 0) {
-						this.#local.upsertAuthCredentialForProvider(this.#qualifyLocalProvider(provider), credentials[0]);
-					}
-				}
-
-				// Delete the intent after successful recovery
-				this.#local.deleteFallbackIntent(this.#brokerAuthority, provider);
-
+				// Broker is not serving this provider; apply the local fallback the crashed upload never committed.
+				this.#commitLocalFallback(provider, [], qualified =>
+					mode === "replace"
+						? this.#local.replaceAuthCredentialsForProvider(qualified, credentials)
+						: credentials.map(credential => this.#local.upsertAuthCredentialForProvider(qualified, credential)),
+				);
 				logger.info("Recovered fallback credential from crash intent", { provider });
 			} catch (error) {
 				// If reconciliation fails, leave the intent in place for retry on next startup
@@ -259,17 +250,11 @@ export class HybridAuthCredentialStore implements AuthCredentialStore {
 				return result;
 			} catch (error) {
 				if (error instanceof AuthBrokerUnservedProviderError) {
-					// Broker returned unserved: apply local fallback inside a transaction
-					// P3: Mark local + persist credentials + write pending revocations
-					// All in one transaction so if any step fails, the whole transaction rolls back
-					this.#keepLocal(provider);
-					// Use qualified provider name to isolate credentials by broker authority
-					this.#local.replaceAuthCredentialsForProvider(this.#qualifyLocalProvider(provider), credentials);
-					await this.#disableUnservedEntries(error.unservedEntries, provider);
-					// Fallback succeeded: delete the intent
-					if (this.#brokerAuthority) {
-						this.#local.deleteFallbackIntent(this.#brokerAuthority, provider);
-					}
+					const unservedIds = unservedCredentialIds(error);
+					this.#commitLocalFallback(provider, unservedIds, qualified =>
+						this.#local.replaceAuthCredentialsForProvider(qualified, credentials),
+					);
+					await this.#disableUnservedEntries(unservedIds, provider);
 					return this.listAuthCredentials(provider);
 				}
 				// Any other error: leave the intent in place and rethrow
@@ -299,17 +284,11 @@ export class HybridAuthCredentialStore implements AuthCredentialStore {
 				return result;
 			} catch (error) {
 				if (error instanceof AuthBrokerUnservedProviderError) {
-					// Broker returned unserved: apply local fallback inside a transaction
-					// P3: Mark local + persist credentials + write pending revocations
-					// All in one transaction so if any step fails, the whole transaction rolls back
-					this.#keepLocal(provider);
-					// Use qualified provider name to isolate credentials by broker authority
-					this.#local.upsertAuthCredentialForProvider(this.#qualifyLocalProvider(provider), credential);
-					await this.#disableUnservedEntries(error.unservedEntries, provider);
-					// Fallback succeeded: delete the intent
-					if (this.#brokerAuthority) {
-						this.#local.deleteFallbackIntent(this.#brokerAuthority, provider);
-					}
+					const unservedIds = unservedCredentialIds(error);
+					this.#commitLocalFallback(provider, unservedIds, qualified =>
+						this.#local.upsertAuthCredentialForProvider(qualified, credential),
+					);
+					await this.#disableUnservedEntries(unservedIds, provider);
 					return this.listAuthCredentials(provider);
 				}
 				// Any other error: leave the intent in place and rethrow
@@ -392,19 +371,11 @@ export class HybridAuthCredentialStore implements AuthCredentialStore {
 				return result;
 			} catch (error) {
 				if (error instanceof AuthBrokerUnservedProviderError) {
-					// Broker returned unserved: apply local fallback inside a transaction
-					// P3: Mark local + persist credentials + write pending revocations
-					this.#keepLocal(provider);
-					// Use qualified provider name to isolate credentials by broker authority
-					const result = this.#local.upsertAuthCredentialForProviderIfAbsent(
-						this.#qualifyLocalProvider(provider),
-						credential,
+					const unservedIds = unservedCredentialIds(error);
+					const result = this.#commitLocalFallback(provider, unservedIds, qualified =>
+						this.#local.upsertAuthCredentialForProviderIfAbsent(qualified, credential),
 					);
-					await this.#disableUnservedEntries(error.unservedEntries, provider);
-					// Fallback succeeded: delete the intent
-					if (this.#brokerAuthority) {
-						this.#local.deleteFallbackIntent(this.#brokerAuthority, provider);
-					}
+					await this.#disableUnservedEntries(unservedIds, provider);
 					return {
 						...result,
 						entries: result.entries.map(toHybridRow),
@@ -720,6 +691,33 @@ export class HybridAuthCredentialStore implements AuthCredentialStore {
 		}
 	}
 
+	/**
+	 * Route `provider` to `agent.db` after the broker declined it, in ONE local transaction: the
+	 * local-provider marker, the credentials, a pending revocation for every broker id that was
+	 * accepted but not served, and removal of the upload's fallback intent. An error or crash
+	 * commits none of it, so the intent survives and startup reconciliation retries.
+	 */
+	#commitLocalFallback<T>(
+		provider: string,
+		unservedIds: readonly number[],
+		persist: (qualifiedProvider: string) => T,
+	): T {
+		logger.warn("Auth broker does not serve this provider's logins; keeping them in the local agent.db", {
+			provider,
+		});
+		const authority = this.#brokerAuthority;
+		if (!authority) return persist(this.#qualifyLocalProvider(provider));
+		const result = this.#local.withWriteLock(() => {
+			this.#local.markBrokerLocalProvider(authority, provider);
+			const persisted = persist(this.#qualifyLocalProvider(provider));
+			for (const id of unservedIds) this.#local.writePendingRevocation(authority, provider, id);
+			this.#local.deleteFallbackIntent(authority, provider);
+			return persisted;
+		});
+		this.#refreshLocalProviders();
+		return result;
+	}
+
 	/** After a logout, send `provider`'s next login to the broker once no local login is left. */
 	#returnToBrokerIfEmpty(provider: string): void {
 		if (!this.#brokerAuthority) return;
@@ -733,25 +731,12 @@ export class HybridAuthCredentialStore implements AuthCredentialStore {
 		}
 	}
 
-	/** Disable credentials that were accepted by the broker but not served back (unserved). */
-	async #disableUnservedEntries(
-		entries: readonly import("../auth-storage").AuthCredentialSnapshotEntry[] | undefined,
-		provider: string,
-	): Promise<void> {
-		if (!entries || entries.length === 0) return;
-		// Extract the specific unserved credential IDs and disable them directly.
-		// These IDs were accepted by the broker but are absent from its snapshot,
-		// so they would not be caught by snapshot-based deletion.
-		const unservedIds = entries.map(entry => entry.id);
-
-		// Write pending revocation records BEFORE attempting disable.
-		// This ensures we can retry if the disable fails.
-		if (this.#brokerAuthority) {
-			for (const id of unservedIds) {
-				this.#local.writePendingRevocation(this.#brokerAuthority, provider, id);
-			}
-		}
-
+	/**
+	 * Disable credentials the broker accepted but did not serve back. Their pending revocation rows
+	 * were committed with the local fallback, so a failure here leaves them for the startup retry.
+	 */
+	async #disableUnservedEntries(unservedIds: readonly number[], provider: string): Promise<void> {
+		if (unservedIds.length === 0) return;
 		try {
 			await this.#broker.disableCredentialsById(unservedIds, "auth-broker-no-serve");
 			// Delete pending records on successful disable
@@ -805,4 +790,8 @@ function isLocalId(id: number): boolean {
 
 function toHybridRow<T extends { id: number }>(row: T): T {
 	return { ...row, id: -row.id };
+}
+
+function unservedCredentialIds(error: AuthBrokerUnservedProviderError): number[] {
+	return (error.unservedEntries ?? []).map(entry => entry.id);
 }
