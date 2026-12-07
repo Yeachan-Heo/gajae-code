@@ -568,8 +568,16 @@ function redactAccumulatedContentWithState(
 	// Split back to lines, properly handling single-empty-line projections (Finding 5)
 	// When we had zero lines, keep result as []. When we had lines, split the redacted result.
 	// For single empty line case, the redacted result is still "" but we know it came from one line.
-	const oldRedactedLines = oldProjectionHadZeroLines ? [] : oldProjectionRedacted === "" ? [""] : oldProjectionRedacted.split("\n");
-	const newRedactedLines = newProjectionHadZeroLines ? [] : newProjectionRedacted === "" ? [""] : newProjectionRedacted.split("\n");
+	const oldRedactedLines = oldProjectionHadZeroLines
+		? []
+		: oldProjectionRedacted === ""
+			? [""]
+			: oldProjectionRedacted.split("\n");
+	const newRedactedLines = newProjectionHadZeroLines
+		? []
+		: newProjectionRedacted === ""
+			? [""]
+			: newProjectionRedacted.split("\n");
 
 	// Verify line count is preserved (should always be true with line-preserving redaction)
 	if (oldRedactedLines.length !== oldProjectionLines.length) {
