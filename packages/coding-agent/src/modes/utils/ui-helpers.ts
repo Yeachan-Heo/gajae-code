@@ -870,7 +870,6 @@ export class UiHelpers {
 							showImages: settings.get("terminal.showImages"),
 							editFuzzyThreshold: settings.get("edit.fuzzyThreshold"),
 							editAllowFuzzy: settings.get("edit.fuzzyMatch"),
-							hashlineAutoDropPureInsertDuplicates: settings.get("edit.hashlineAutoDropPureInsertDuplicates"),
 						},
 						tool,
 						this.ctx.ui,
@@ -948,6 +947,9 @@ export class UiHelpers {
 		for (const message of deferredMessages) {
 			this.ctx.addMessageToChat(message, options);
 		}
+
+		const currentBranchEntryIds = new Set<string>(this.ctx.sessionManager.getBranch().map(entry => entry.id));
+
 		for (const record of this.ctx.ircLedger.getInlineProjection(now)) {
 			if (
 				persistedIrcObservationIds.has(record.observationId) ||
@@ -955,6 +957,10 @@ export class UiHelpers {
 			) {
 				continue;
 			}
+			// The ledger spans the whole runtime; an observation made on another branch
+			// stays in the IRC sidebar instead of flooding this branch's transcript.
+			if (record.anchorEntryId !== undefined && !currentBranchEntryIds.has(record.anchorEntryId)) continue;
+
 			this.#renderedIrcInlineComponents.set(record.observationId, this.addRebuiltIrcObservationToChat(record));
 		}
 

@@ -16,7 +16,11 @@ import type {
 	TextContent,
 	Usage,
 } from "@gajae-code/ai/core";
-import { hasAdjacentPrivateThinkingBlocks } from "@gajae-code/ai/core";
+import {
+	carryThinkingPrefixInvalidated,
+	hasAdjacentPrivateThinkingBlocks,
+	markThinkingPrefixInvalidated,
+} from "@gajae-code/ai/core";
 import type * as native from "@gajae-code/natives";
 
 function nativeSessionManager(): typeof import("@gajae-code/natives") {
@@ -905,7 +909,21 @@ export function transferSessionMessageIdentity(source: AgentMessage[], target: A
 		if (observationId) associateSessionMessageObservationId(target[index], observationId);
 		const anchorId = getSessionMessageViewportAnchorId(source[index]);
 		if (anchorId) associateSessionMessageViewportAnchorId(target[index], anchorId);
+		carryThinkingPrefixInvalidated(source[index], target[index]);
 	}
+}
+
+/**
+ * Turns kept after a compaction summary were signed over the messages the summary replaced.
+ * The returned copy is marked so a provider that verifies thinking signatures drops that
+ * thinking from the request; the stored entry and the copy's content stay untouched.
+ */
+function markKeptTurnThinking(message: AgentMessage): AgentMessage {
+	if (message.role !== "assistant" || message.api !== "anthropic-messages") return message;
+	if (!message.content.some(block => block.type === "thinking" || block.type === "redactedThinking")) return message;
+	const copy = { ...message };
+	markThinkingPrefixInvalidated(copy);
+	return copy;
 }
 
 export interface ThinkingLevelChangeEntry extends SessionEntryBase {
@@ -3518,10 +3536,11 @@ export function buildSessionContext(
 	// 3. Emit messages after compaction
 	const messages: AgentMessage[] = [];
 
-	const appendMessage = (entry: SessionEntry) => {
+	const appendMessage = (entry: SessionEntry, keptAfterCompaction = false) => {
 		if (entry.type === "message") {
-			associateSessionMessageEntryId(entry.message, entry.id);
-			messages.push(entry.message);
+			const message = keptAfterCompaction ? markKeptTurnThinking(entry.message) : entry.message;
+			associateSessionMessageEntryId(message, entry.id);
+			messages.push(message);
 		} else if (entry.type === "custom_message") {
 			const message = createCustomMessage(
 				entry.customType,
@@ -3586,7 +3605,7 @@ export function buildSessionContext(
 					foundFirstKept = true;
 				}
 				if (foundFirstKept) {
-					appendMessage(entry);
+					appendMessage(entry, true);
 				}
 			}
 		}
@@ -6549,7 +6568,7 @@ async function truncateForPersistence(obj: unknown, blobStore: BlobStore, key?: 
 				// Keep durable JSONL bounded and lossless for large images. Resident
 				// sentinels are materialized before this serializer runs, so persistence
 				// still owns the existing blob-ref-on-disk contract.
-				if (key === TEXT_CONTENT_KEY && isImageBlock(item)) {
+				if (isImageBlock(item)) {
 					if (!isBlobRef(item.data) && item.data.length >= BLOB_EXTERNALIZE_THRESHOLD) {
 						changed = true;
 						const blobRef = await externalizeImageData(blobStore, item.data);
@@ -6671,7 +6690,7 @@ function truncateForPersistenceSync(obj: unknown, blobStore: BlobStore, key?: st
 		const result: unknown[] = new Array(obj.length);
 		for (let i = 0; i < obj.length; i++) {
 			const item = obj[i];
-			if (key === TEXT_CONTENT_KEY && isImageBlock(item)) {
+			if (isImageBlock(item)) {
 				if (!isBlobRef(item.data) && item.data.length >= BLOB_EXTERNALIZE_THRESHOLD) {
 					changed = true;
 					const blobRef = externalizeImageDataSync(blobStore, item.data);

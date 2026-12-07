@@ -149,8 +149,6 @@ const MODEL_PROVIDER_TO_SEARCH: Record<string, SearchProviderId> = {
 	xai: "xai",
 	anthropic: "anthropic",
 	google: "gemini",
-	"google-gemini-cli": "gemini",
-	"google-antigravity": "gemini",
 	gemini: "gemini",
 	moonshot: "kimi",
 	"kimi-code": "kimi",
@@ -296,8 +294,7 @@ function isGoogleWire(api: string): boolean {
 		api === "google-generative-ai" ||
 		api === "google-generative-language" ||
 		api === "gemini-wire" ||
-		api === "google-vertex" ||
-		api === "google-gemini-cli"
+		api === "google-vertex"
 	);
 }
 
@@ -329,12 +326,7 @@ function looksXaiFamilyModelId(ctx: ActiveSearchModelContext): boolean {
 	return looksXaiModelId(ctx.wireModelId) || looksXaiModelId(ctx.modelId);
 }
 
-const OFFICIAL_GEMINI_HOSTS = new Set([
-	"cloudcode-pa.googleapis.com",
-	"daily-cloudcode-pa.googleapis.com",
-	"daily-cloudcode-pa.sandbox.googleapis.com",
-	"generativelanguage.googleapis.com",
-]);
+const OFFICIAL_GEMINI_HOSTS = new Set(["generativelanguage.googleapis.com"]);
 
 function normalizedHost(baseUrl: string): string | undefined {
 	try {
@@ -355,7 +347,7 @@ function isOfficialXaiBaseUrl(baseUrl: string | undefined): boolean {
 	return normalizedHost(baseUrl) === "api.x.ai";
 }
 
-const CANONICAL_GEMINI_PROVIDERS = new Set(["google", "gemini", "google-gemini-cli", "google-antigravity"]);
+const CANONICAL_GEMINI_PROVIDERS = new Set(["google", "gemini"]);
 
 function hasCustomGeminiSearchContext(ctx: ActiveSearchModelContext): boolean {
 	if (!isGoogleWire(ctx.api)) return false;
