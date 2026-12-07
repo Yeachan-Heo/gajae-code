@@ -1,3 +1,5 @@
+import errno
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -164,6 +166,37 @@ class SafetyTests(unittest.TestCase):
         with self.assertRaisesRegex(reaper.Unverified, 'settlement_clearance_expired'):
             reaper.settlement_clear(inventory(), time.monotonic() - 1)
 
+    def test_running_aside_helper_is_not_a_settlement_job(self):
+        jobs = (b'PID\tStatus\tLabel\n'
+                b'42\t0\tlocal.settlement-integration-v2.aside-cli.41-abc\n'
+                b'-\t0\tcom.neon.migrated.settlement-daily-launch\n')
+        with patch.object(reaper, 'command', return_value=(0, jobs)):
+            reaper.settlement_clear(inventory(), time.monotonic() + 60)
+        with patch.object(reaper, 'command', return_value=(0, jobs + b'43\t0\tcom.neon.aside-cli-closing\n')):
+            with self.assertRaisesRegex(reaper.Unverified, 'settlement_launchd_active'):
+                reaper.settlement_clear(inventory(), time.monotonic() + 60)
+
+    def test_apply_retries_a_contended_lock_without_stealing_it(self):
+        with tempfile.TemporaryDirectory() as directory:
+            lock = Path(directory) / 'reaper.lock'
+            with lock.open('wb') as holder, lock.open('wb') as stream, lock.open('wb') as competitor:
+                fcntl.flock(holder, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                with self.assertRaisesRegex(reaper.Unverified, 'reaper_lock_busy'):
+                    reaper.lock_tick(stream, None)
+                with patch.object(reaper.time, 'sleep', side_effect=lambda _: fcntl.flock(holder, fcntl.LOCK_UN)):
+                    reaper.lock_tick(stream, time.monotonic() + 60)
+                with self.assertRaises(BlockingIOError):
+                    fcntl.flock(competitor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+    def test_apply_gives_up_on_a_contended_lock_when_clearance_expires(self):
+        with tempfile.TemporaryDirectory() as directory:
+            lock = Path(directory) / 'reaper.lock'
+            with lock.open('wb') as holder, lock.open('wb') as stream:
+                fcntl.flock(holder, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                with patch.multiple(reaper.time, monotonic=Mock(side_effect=[0, 1]), sleep=Mock()):
+                    with self.assertRaisesRegex(reaper.Unverified, 'reaper_lock_timeout'):
+                        reaper.lock_tick(stream, 1)
+
     def test_dry_run_never_enters_signal_path(self):
         kernel = Mock()
         proof = reaper.Proof(b'identity', (), ('inode',), (1000, 1000), 1)
@@ -192,6 +225,69 @@ class SafetyTests(unittest.TestCase):
                     with self.assertRaisesRegex(reaper.Unverified, reason):
                         reaper.reap(kernel, call, 42, SESSION, baseline, (1,), None, OMP, 1800, time.monotonic() + 60)
         kernel.terminate.assert_not_called()
+
+    def test_exit_wait_retries_would_block_without_resending_sigterm(self):
+        kernel = Mock()
+        kernel.terminate.return_value = 0
+        baseline = reaper.Proof(b'original', (), ('inode',), (1000, 1000), 1)
+        place = {'orcaSessionId': SESSION, 'state': 'done', 'updatedAt': 1000}
+        queue = Mock()
+        queue.control.side_effect = [[], BlockingIOError(errno.EAGAIN, 'poll would block'),
+                                     BlockingIOError(errno.EAGAIN, 'wait would block'), [object()]]
+        with patch.multiple(reaper, inventory=Mock(return_value=inventory()), settlement_clear=Mock(),
+                            processes=Mock(), applications=Mock(return_value=({42: SESSION}, {})),
+                            transcripts=Mock(return_value={42: ('fd',)}),
+                            inspect=Mock(return_value=(baseline, (1,)))), \
+             patch.object(reaper.select, 'kqueue', return_value=queue), patch.object(reaper.time, 'sleep'):
+            result = reaper.reap(kernel, Mock(return_value={'places': [place]}), 42, SESSION, baseline,
+                                 (1,), None, OMP, 1800, time.monotonic() + 60)
+        self.assertEqual(result, reaper.SignalResult(True))
+        kernel.terminate.assert_called_once_with(baseline.identity)
+
+    def test_exit_wait_bounds_persistent_would_block(self):
+        now = 0
+
+        def sleep(seconds):
+            nonlocal now
+            now += seconds
+
+        queue = Mock()
+        queue.control.side_effect = BlockingIOError(errno.EAGAIN, 'wait would block')
+        with patch.multiple(reaper.time, monotonic=lambda: now, sleep=sleep), \
+             patch.multiple(reaper, EXIT_TIMEOUT=1, RETRY_INTERVAL=0.25):
+            self.assertEqual(reaper.wait_for_exit(queue), 'exit_timeout')
+        self.assertEqual([args[2] for args, _ in queue.control.call_args_list], [1, .75, .5, .25])
+
+    def test_apply_reports_signal_failures_and_continues_to_the_next_candidate(self):
+        apps = {41: SESSION, 42: OTHER, 43: '11111111-1111-1111-1111-111111111111'}
+        files = {pid: (pid,) for pid in apps}
+        proof = reaper.Proof(b'identity', (), ('inode',), (1000, 1000), 1)
+        outcomes = [reaper.SignalResult(False, 'sigterm_failed', errno.EPERM),
+                    reaper.SignalResult(True, 'exit_timeout'), reaper.SignalResult(True)]
+        with patch.multiple(reaper, inventory=Mock(return_value=inventory()), processes=Mock(),
+                            applications=Mock(return_value=(apps, reaper.Counter())),
+                            transcripts=Mock(return_value=files), inspect=Mock(return_value=(proof, (1,))),
+                            reap=Mock(side_effect=outcomes), SAMPLE=0):
+            report = reaper.sweep(Mock(), None, None, OMP, 1800, 2, time.monotonic() + 60)
+        self.assertEqual((report['signaled'], report['exited']), (2, 1))
+        self.assertEqual(report['results'], [
+            {'pid': 41, 'session': SESSION, 'signaled': False, 'status': 'failed',
+             'reason': 'sigterm_failed', 'errno': errno.EPERM},
+            {'pid': 42, 'session': OTHER, 'signaled': True, 'status': 'failed', 'reason': 'exit_timeout'},
+            {'pid': 43, 'session': apps[43], 'signaled': True, 'status': 'exited'},
+        ])
+
+    def test_apply_stops_batch_when_settlement_becomes_active(self):
+        proof = reaper.Proof(b'identity', (), ('inode',), (1000, 1000), 1)
+        reap = Mock(side_effect=reaper.Unverified('settlement_launchd_active'))
+        with patch.multiple(reaper, inventory=Mock(return_value=inventory()), processes=Mock(),
+                            applications=Mock(return_value=({41: SESSION, 42: OTHER}, reaper.Counter())),
+                            transcripts=Mock(return_value={41: ('first',), 42: ('second',)}),
+                            inspect=Mock(return_value=(proof, (1,))), reap=reap, SAMPLE=0):
+            report = reaper.sweep(Mock(), None, None, OMP, 1800, 20, time.monotonic() + 60)
+        self.assertEqual(report['abort'], 'settlement_launchd_active')
+        self.assertEqual(report['signaled'], 0)
+        reap.assert_called_once()
 
     def test_apply_requires_unambiguous_settlement_clearance(self):
         script = Path(reaper.__file__)

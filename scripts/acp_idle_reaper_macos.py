@@ -27,6 +27,8 @@ IDLE = 30 * 60
 SAMPLE = 10
 CPU_NS = 10_000_000
 MAX_TERMS = 20
+EXIT_TIMEOUT = 20
+RETRY_INTERVAL = 0.05
 UUID = re.compile(r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\Z')
 TERMINAL_RUNS = frozenset({
     'completed', 'dispatch_failed', 'failed', 'cancelled', 'canceled', 'skipped',
@@ -34,6 +36,8 @@ TERMINAL_RUNS = frozenset({
 })
 WORKER_STATES = ('active', 'retained', 'reclaimable', 'release_pending', 'release_unknown')
 SETTLEMENT = re.compile(r'정산|마감|settlement|closing', re.I)
+# Only the settlement app's interactive browser helpers are exempt from the launchd gate.
+SETTLEMENT_HELPER = re.compile(r'^local\.settlement-integration-v2\.aside-cli\.', re.I)
 STATE = Path.home() / '.orca/bots/bot/state'
 
 
@@ -466,7 +470,42 @@ def settlement_clear(inv, deadline):
             'settlement_launchd_unverified')
     for line in lines[1:]:
         pid, _, label = line.split(None, 2)
-        require(not (pid.isdecimal() and SETTLEMENT.search(label)), 'settlement_launchd_active')
+        require(not (pid.isdecimal() and SETTLEMENT.search(label) and not SETTLEMENT_HELPER.match(label)),
+                'settlement_launchd_active')
+
+
+def lock_tick(stream, deadline):
+    # A launchd dry run can hold this same lock throughout its idle sample.
+    while True:
+        try:
+            fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return
+        except BlockingIOError:
+            require(deadline is not None, 'reaper_lock_busy')
+        remaining = deadline - time.monotonic()
+        require(remaining > 0, 'reaper_lock_timeout')
+        time.sleep(min(RETRY_INTERVAL, remaining))
+        require(time.monotonic() < deadline, 'reaper_lock_timeout')
+
+
+def wait_for_exit(queue):
+    deadline = time.monotonic() + EXIT_TIMEOUT
+    while (remaining := deadline - time.monotonic()) > 0:
+        try:
+            return None if queue.control(None, 1, remaining) else 'exit_timeout'
+        except BlockingIOError:
+            # Would block: no exit notification yet. Retry the wait, never the signal.
+            time.sleep(min(RETRY_INTERVAL, max(0, deadline - time.monotonic())))
+        except OSError:
+            return 'exit_wait_failed'
+    return 'exit_timeout'
+
+
+@dataclass(frozen=True)
+class SignalResult:
+    signaled: bool
+    reason: str | None = None
+    errno: int | None = None
 
 
 def reap(kernel, call, pid, session, baseline, cpu, root, omp, idle, deadline):
@@ -477,9 +516,16 @@ def reap(kernel, call, pid, session, baseline, cpu, root, omp, idle, deadline):
     apps, _ = applications(kernel, table, omp)
     require(apps.get(pid) == session and list(apps.values()).count(session) == 1,
             'session_identity_changed')
-    with closing(select.kqueue()) as queue:
-        queue.control([select.kevent(pid, filter=select.KQ_FILTER_PROC, flags=select.KQ_EV_ADD,
-                                     fflags=select.KQ_NOTE_EXIT)], 0)
+    try:
+        queue = select.kqueue()
+    except OSError:
+        raise Unverified('exit_watch_unverified') from None
+    with closing(queue):
+        try:
+            queue.control([select.kevent(pid, filter=select.KQ_FILTER_PROC, flags=select.KQ_EV_ADD,
+                                         fflags=select.KQ_NOTE_EXIT)], 0)
+        except OSError:
+            raise Unverified('exit_watch_unverified') from None
         files = transcripts(apps, root)
         open_file = files.get(pid)
         require(open_file is not None and list(files.values()).count(open_file) == 1,
@@ -493,15 +539,18 @@ def reap(kernel, call, pid, session, baseline, cpu, root, omp, idle, deadline):
         # RPC and launchctl occur before the last local proof and token check.
         proof, after = inspect(kernel, inv, processes(), pid, session, open_file, omp, idle)
         require(proof == baseline and quiet(cpu, after), 'revalidation_changed')
-        require(not queue.control(None, 1, 0) and time.monotonic() < deadline,
-                'process_exited_or_clearance_expired')
+        try:
+            gone = queue.control(None, 1, 0)
+        except BlockingIOError:
+            gone = False  # Nonblocking poll found no exit; dispatch still checks the audit token.
+        except OSError:
+            raise Unverified('exit_watch_unverified') from None
+        require(not gone, 'process_already_exited')
+        require(time.monotonic() < deadline, 'settlement_clearance_expired')
         error = kernel.terminate(proof.identity)
         if error:
-            return error, False
-        try:
-            return 0, bool(queue.control(None, 1, 20))
-        except OSError:
-            return 0, False  # Signal accepted; no retry if exit can't be observed.
+            return SignalResult(False, 'sigterm_failed', error)
+        return SignalResult(True, wait_for_exit(queue))
 
 
 def sweep(kernel, call, root, omp, idle, limit, deadline=None):
@@ -550,26 +599,35 @@ def sweep(kernel, call, root, omp, idle, limit, deadline=None):
               'eligible': len(eligible), 'oldestIdleSeconds': eligible[0]['idleSeconds'] if eligible else None,
               'candidates': eligible, 'signaled': 0, 'exited': 0}
     if deadline is not None:
+        results = report['results'] = []
         for pid, session, baseline, cpu in candidates:
             if report['signaled'] >= limit:
                 break
+            item = {'pid': pid, 'session': session, 'signaled': False}
             try:
-                error, gone = reap(kernel, call, pid, session, baseline, cpu, root, omp, idle, deadline)
+                result = reap(kernel, call, pid, session, baseline, cpu, root, omp, idle, deadline)
             except Unverified as exc:
-                report.setdefault('revalidationSkipped', Counter())[str(exc)] += 1
-                if str(exc).startswith('settlement_'):
+                reason = str(exc)
+                report.setdefault('revalidationSkipped', Counter())[reason] += 1
+                results.append({**item, 'status': 'skipped', 'reason': reason})
+                if reason.startswith('settlement_'):
+                    report['abort'] = reason
                     break
                 continue
             except (OSError, ValueError, KeyError, TypeError, AttributeError):
+                results.append({**item, 'status': 'failed', 'reason': 'apply_unverified'})
                 report['abort'] = 'apply_unverified'
                 break
-            if error:
-                report['signalError'] = error
-                break
-            report['signaled'] += 1
-            report['exited'] += int(gone)
-            if not gone:
-                break  # Never retry or escalate when exit is unconfirmed.
+            item['signaled'] = result.signaled
+            report['signaled'] += int(result.signaled)
+            if result.reason is None:
+                item['status'] = 'exited'
+                report['exited'] += 1
+            else:
+                item.update(status='failed', reason=result.reason)
+                if result.errno is not None:
+                    item['errno'] = result.errno
+            results.append(item)
     return report
 
 
@@ -609,7 +667,7 @@ def main():
     try:
         require(sys.platform == 'darwin' and os.getuid() != 0, 'requires_unprivileged_macos')
         with os.fdopen(os.open(lock, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600), 'w') as stream:
-            fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            lock_tick(stream, deadline)
             report = sweep(Darwin(), lambda *args: rpc(orca, *args),
                            (home / '.omp/agent/sessions').resolve(strict=True),
                            (home / '.local/bin/omp').resolve(strict=True),
@@ -618,7 +676,7 @@ def main():
         report = {'mode': 'apply' if args.apply else 'dry-run', 'signaled': 0,
                   'abort': str(exc) if isinstance(exc, Unverified) else type(exc).__name__}
     print(json.dumps(report, sort_keys=True), flush=True)
-    return int('abort' in report or 'signalError' in report or report['signaled'] != report['exited'])
+    return int('abort' in report or any(item['status'] == 'failed' for item in report.get('results', ())))
 
 
 if __name__ == '__main__':
