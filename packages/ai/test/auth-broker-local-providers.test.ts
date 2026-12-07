@@ -18,6 +18,9 @@ const TOKEN = "test-bearer";
 const UNSERVED = "test-unserved-provider";
 const TEST_BROKER_AUTHORITY = "test-broker-authority";
 
+// Helper to qualify provider names for local store access (to isolate by broker authority)
+const qualifyLocalProvider = (provider: string) => `${TEST_BROKER_AUTHORITY}:${provider}`;
+
 describe("HybridAuthCredentialStore and broker-local providers", () => {
 	let tempDir = "";
 	let brokerStore: SqliteAuthCredentialStore;
@@ -280,10 +283,10 @@ describe("HybridAuthCredentialStore and broker-local providers", () => {
 			try {
 				// Store a credential for an unserved provider
 				local.markBrokerLocalProvider(TEST_BROKER_AUTHORITY, UNSERVED);
-				local.upsertAuthCredentialForProvider(UNSERVED, credential);
+				local.upsertAuthCredentialForProvider(qualifyLocalProvider(UNSERVED), credential);
 
 				// Verify the credential is stored locally
-				expect(local.listAuthCredentials(UNSERVED)).toHaveLength(1);
+				expect(local.listAuthCredentials(qualifyLocalProvider(UNSERVED))).toHaveLength(1);
 
 				// Try to delete the credentials - this should fail with the broker error
 				let threwError = false;
@@ -300,7 +303,7 @@ describe("HybridAuthCredentialStore and broker-local providers", () => {
 				try {
 					expect(freshLocal.listBrokerLocalProviders(TEST_BROKER_AUTHORITY)).toContain(UNSERVED);
 					// Credential should still exist locally (not deleted due to error)
-					expect(freshLocal.listAuthCredentials(UNSERVED)).toHaveLength(1);
+					expect(freshLocal.listAuthCredentials(qualifyLocalProvider(UNSERVED))).toHaveLength(1);
 				} finally {
 					freshLocal.close();
 				}
@@ -416,7 +419,7 @@ describe("HybridAuthCredentialStore and broker-local providers", () => {
 			const hybrid = new HybridAuthCredentialStore({ broker, local, brokerAuthority: TEST_BROKER_AUTHORITY });
 			try {
 				// Store an OAuth credential for the local provider
-				local.upsertAuthCredentialForProvider(UNSERVED, oauthCred);
+				local.upsertAuthCredentialForProvider(qualifyLocalProvider(UNSERVED), oauthCred);
 
 				// Get the credential and verify it has a negative hybrid ID
 				const credentials = hybrid.listAuthCredentials(UNSERVED);
