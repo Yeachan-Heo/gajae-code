@@ -22,7 +22,7 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { isEnoent } from "@gajae-code/utils";
-import { resolveRalplanAutoHandoff } from "./ralplan-runtime";
+import { resolveRalplanAutoHandoff, readRalplanExecutionBoundary } from "./ralplan-runtime";
 import { modeStatePath, sessionPlansDir } from "./session-layout";
 
 /** Stages that open a consensus iteration; a final is only valid after one. */
@@ -172,7 +172,19 @@ export async function resolveRalplanCurrentFinal(
 	}
 
 	// A final that would hand off automatically is not waiting for approval.
-	const autoHandoff = await resolveRalplanAutoHandoff(input.cwd, { agentDir: input.agentDir });
+	// But first read the persisted execution boundary to validate against it.
+	const executionBoundary = await readRalplanExecutionBoundary(input.cwd, sessionId, state.runId);
+	// If boundary is plan-only, no approval flow is allowed.
+	if (executionBoundary === "plan-only") {
+		return {
+			ok: false,
+			refusal: refusal(
+				"auto_handoff_enabled",
+				`ralplan execution boundary is plan-only; no approval or handoff is allowed`,
+			),
+		};
+	}
+	const autoHandoff = await resolveRalplanAutoHandoff(input.cwd, { agentDir: input.agentDir, executionBoundary });
 	if (autoHandoff.effectiveTarget !== "off") {
 		return {
 			ok: false,

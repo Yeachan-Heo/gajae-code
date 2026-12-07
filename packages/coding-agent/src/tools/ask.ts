@@ -64,6 +64,7 @@ import {
 
 import { getMarkdownTheme, type Theme, theme } from "../modes/theme/theme";
 import askDescription from "../prompts/tools/ask.md" with { type: "text" };
+import { askToolDescriptionForSession } from "../tools/session-descriptions";
 import { renderStatusLine } from "../tui";
 import type {
 	AskAnswerRequest,
@@ -848,9 +849,12 @@ export class AskTool implements AgentTool<AskParametersSchema, AskToolDetails> {
 	 */
 	readonly displaySafeEscapedArgFields = ["questions.question", "questions.options.label"] as const;
 	readonly loadMode = "discoverable";
-	constructor(private readonly session: ToolSession) {
-		this.description = prompt.render(askDescription);
+	// Use a getter to dynamically render the session-aware description,
+	// preserving answer-channel availability even after tool materialization.
+	get description(): string {
+		return askToolDescriptionForSession(this.session);
 	}
+	constructor(private readonly session: ToolSession) {}
 
 	static createIf(session: ToolSession): AskTool | null {
 		if (!(session.hasUI || session.workflowGateEligible || session.getWorkflowGateEmitter?.())) return null;
@@ -1718,7 +1722,7 @@ export class AskTool implements AgentTool<AskParametersSchema, AskToolDetails> {
 					options: remoteSelectorOptions,
 					interaction: "selector",
 					...(recommended === undefined ? {} : { recommendedIndex: recommended }),
-					...(timeout === undefined || timeout === null ? {} : { timeoutMs: timeout }),
+					...(q.requireExplicitAnswer !== true && timeout !== undefined && timeout !== null ? { timeoutMs: timeout } : {}),
 					...(clarificationOptionLabel ? { transitionCount: 2 } : { transitionCount: 1 }),
 					multi: q.multi === true,
 					selectedOptions: [...(initialSelection?.selectedOptions ?? [])],
@@ -1747,6 +1751,7 @@ export class AskTool implements AgentTool<AskParametersSchema, AskToolDetails> {
 					scrollTitleRows: DEEP_INTERVIEW_SELECTOR_SCROLL_TITLE_ROWS,
 					otherOptionLabel,
 					autoSelectOnTimeout:
+						q.requireExplicitAnswer !== true &&
 						!intentContract(q.deepInterview) &&
 						!intentReview(q.deepInterview) &&
 						(q.workflowGate === undefined || q.workflowGate.kind === "question"),
@@ -1760,7 +1765,7 @@ export class AskTool implements AgentTool<AskParametersSchema, AskToolDetails> {
 							...(state.interaction === "selector" && recommended !== undefined
 								? { recommendedIndex: recommended }
 								: {}),
-							...(state.interaction === "selector" && timeout !== undefined && timeout !== null
+							...(state.interaction === "selector" && q.requireExplicitAnswer !== true && timeout !== undefined && timeout !== null
 								? { timeoutMs: timeout }
 								: {}),
 							...(state.interaction === "selector"

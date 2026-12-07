@@ -473,15 +473,8 @@ export async function autoresearchWrite(input: {
 		...metric,
 	};
 	await persistAutoresearchMission({ cwd: input.cwd, sessionId: resolvedSessionId, mission });
-	// Create the runs.jsonl file if it doesn't exist
-	const runsPaths = autoresearchRunsPaths(input.cwd, resolvedSessionId);
-	try {
-		await fs.stat(runsPaths.runsPath);
-	} catch (error) {
-		if (isEnoent(error)) {
-			await Bun.write(runsPaths.runsPath, "");
-		}
-	}
+	// runs.jsonl is created lazily by autoresearchRunsStore.startRun with no-clobber semantics;
+	// an unnecessary stat-then-write here can truncate concurrent run logger appends
 	let ledgerEvent: AutoresearchLedgerEvent | undefined;
 	if (existing === null) {
 		ledgerEvent = await appendAutoresearchLedger(
@@ -520,11 +513,20 @@ const AUTORESEARCH_RUNS_SUBDIR = "runs";
  * is a complete record that ends with its own clear and the successor's ledger
  * starts empty rather than the clear silently vanishing from the audit trail.
  */
-export async function autoresearchClear(cwd: string, sessionId?: string | null): Promise<AutoresearchClearReceipt> {
+export async function autoresearchClear(cwd: string, sessionId?: string | null, options?: { expectedMissionSlug?: string }): Promise<AutoresearchClearReceipt> {
 	const resolvedSessionId =
 		sessionId?.trim() || resolveGjcSessionForWrite(cwd, { envSessionId: process.env.GJC_SESSION_ID }).gjcSessionId;
 	const paths = getAutoresearchPaths(cwd, resolvedSessionId);
 	const existing = await readAutoresearchMission(cwd, resolvedSessionId);
+
+	// If expectedMissionSlug is provided, verify it matches before retiring.
+	// This prevents retiring a successor mission written between validation and clear.
+	if (options?.expectedMissionSlug !== undefined && existing?.slug !== options.expectedMissionSlug) {
+		throw new AutoresearchCommandError(
+			1,
+			`handoff mission validation failed: expected slug "${options.expectedMissionSlug}" but found "${existing?.slug ?? "(no mission)"}"`,
+		);
+	}
 
 	let retiredTo: string | undefined;
 	let deleted = false;
@@ -567,7 +569,11 @@ export async function autoresearchClear(cwd: string, sessionId?: string | null):
 }
 
 function belongsToAutoresearchMission(event: AutoresearchLedgerEvent, mission: AutoresearchMission): boolean {
-	if (typeof event.slug === "string" && event.slug !== mission.slug) return false;
+	// Without a slug, the event cannot be reliably associated with this mission.
+	// Base-version verdicts could omit slug and retain the previous mission's createdAt,
+	// creating a collision that would retire the wrong mission after upgrade.
+	if (typeof event.slug !== "string") return false;
+	if (event.slug !== mission.slug) return false;
 	const eventTime = Date.parse(event.timestamp);
 	// Rewrites advance updatedAt; createdAt remains the identity boundary for this mission.
 	const missionCreatedAt = Date.parse(mission.createdAt);
@@ -590,7 +596,9 @@ export async function autoresearchRetireConclusiveMissionAfterHandoff(
 		);
 	const verdictReceipt = latestVerdict?.verdictReceipt as AutoresearchVerdictReceipt | undefined;
 	if (verdictReceipt?.status.disposition !== "conclusive") return undefined;
-	const retirement = await autoresearchClear(cwd, state.sessionId);
+	// Pass the validated mission slug to clear so it can verify no successor was written.
+	// This prevents retiring the wrong mission if a successor is created between validation and retirement.
+	const retirement = await autoresearchClear(cwd, state.sessionId, { expectedMissionSlug: mission.slug });
 	if (!retirement.cleared) {
 		throw new AutoresearchCommandError(1, "conclusive autoresearch mission was not retired after handoff");
 	}
@@ -818,15 +826,8 @@ export async function autoresearchIntake(input: {
 		...(parsed.metricDirection === undefined ? {} : { metricDirection: parsed.metricDirection }),
 	};
 	await persistAutoresearchMission({ cwd: input.cwd, sessionId: resolvedSessionId, mission });
-	// Create the runs.jsonl file if it doesn't exist
-	const intakeRunsPaths = autoresearchRunsPaths(input.cwd, resolvedSessionId);
-	try {
-		await fs.stat(intakeRunsPaths.runsPath);
-	} catch (error) {
-		if (isEnoent(error)) {
-			await Bun.write(intakeRunsPaths.runsPath, "");
-		}
-	}
+	// runs.jsonl is created lazily by autoresearchRunsStore.startRun with no-clobber semantics;
+	// an unnecessary stat-then-write here can truncate concurrent run logger appends
 	let ledgerEvent: AutoresearchLedgerEvent | undefined;
 	if (existing === null) {
 		ledgerEvent = await appendAutoresearchLedger(
@@ -1244,11 +1245,11 @@ export async function runNativeAutoresearchCommand(
 							cleared: receipt.cleared,
 							mission_path: receipt.missionPath,
 							...(receipt.retiredTo ? { retired_to: receipt.retiredTo } : {}),
-							ledger_event: receipt.ledgerEvent.event,
+							...(receipt.ledgerEvent ? { ledger_event: receipt.ledgerEvent.event } : {}),
 						})
 					: `autoresearch cleared=${receipt.cleared}\nmission_path=${receipt.missionPath}\n${
 							receipt.retiredTo ? `retired_to=${receipt.retiredTo}\n` : ""
-						}`,
+					}`,
 			};
 		}
 		if (verb === "write") {

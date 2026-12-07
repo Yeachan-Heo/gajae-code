@@ -978,7 +978,7 @@ async function readActiveRunId(cwd: string, sessionId: string): Promise<string |
 	return candidate;
 }
 
-async function readRalplanExecutionBoundary(
+export async function readRalplanExecutionBoundary(
 	cwd: string,
 	sessionId: string,
 	runId: string,

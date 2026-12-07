@@ -482,6 +482,15 @@ describe("autoresearch ledger", () => {
 		await autoresearchWrite(baseMission(root));
 		const paths = getAutoresearchPaths(root, TEST_SESSION_ID);
 
+		// Log a run to create runs.jsonl, simulating a session with run history.
+		await autoresearchLogRun({
+			cwd: root,
+			runId: "run-1",
+			status: "keep",
+			description: "test run",
+			sessionId: TEST_SESSION_ID,
+		});
+
 		// Manually simulate a partial retirement: move mission.json and ledger.jsonl,
 		// but leave runs.jsonl behind (simulating an interrupted move).
 		await fs.mkdir(paths.retiredRoot, { recursive: true });
