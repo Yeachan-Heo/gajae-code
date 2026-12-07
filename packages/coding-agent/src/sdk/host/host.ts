@@ -1,6 +1,7 @@
 import { logger } from "@gajae-code/utils";
 import { AUTOROUTING_INACTIVE_WARNING } from "../../config/autorouting-contract";
 import { isFileLockAcquireTimeout } from "../../config/file-lock";
+import { findOperatorMessage } from "../../session/operator-error-message";
 import {
 	SecureLocalGrantReplayFence,
 	secureLocalFrameOperation,
@@ -10,6 +11,7 @@ import { redactBrokerRuntimeCapabilities, redactObservedRequestContent } from ".
 import { type EventFrame, type EventReplayGap, SessionEventStream } from "./events";
 import { isAutoroutingInactive } from "./internal-autorouting-state";
 import { RESPONSE_CEILING_BYTES } from "./query/handlers";
+import { awaitHostRegistrationTestHold } from "./registration-test-hold";
 import { type ProviderLease, ReverseLeaseError, ReverseLeaseRuntime } from "./reverse-leases";
 import type { BrokerIndexWriter, HostEndpointAdapters, SdkFrame } from "./types";
 
@@ -141,6 +143,7 @@ export const SESSION_HOST_OBSERVER_CAPABILITY = "session_host_observer_v1";
  * of every frame its positioned envelope already reached.
  */
 export const POSITIONED_NOTIFICATION_EFFECTS_CAPABILITY = "positioned_notification_effects_v1";
+export const CLIENT_PING_PONG_CAPABILITY = "client_ping_pong";
 export const CAP_GATED_FRAME_KINDS: ReadonlyMap<string, string> = new Map([
 	["tool_activity", TOOL_ACTIVITY_CAPABILITY],
 	["reasoning_summary", TOOL_ACTIVITY_CAPABILITY],
@@ -232,7 +235,9 @@ function errorFrame(connectionId: string, frame: SdkFrame, error: unknown): SdkF
 			: typeof candidate?.code === "string"
 				? candidate.code
 				: "internal";
-	const message = typeof candidate?.message === "string" ? candidate.message : "SDK host operation failed.";
+	const message =
+		findOperatorMessage(error) ??
+		(typeof candidate?.message === "string" ? candidate.message : "SDK host operation failed.");
 	if (frame.type === "control_request") {
 		return {
 			type: "control_response",
@@ -604,6 +609,10 @@ export class SessionSdkHost {
 	}
 
 	async registerWithBroker(writer: BrokerIndexWriter): Promise<void> {
+		// Test-only and inert (nothing awaited) unless the operator's environment sets it. A host
+		// stopped during the hold has `#started` false, so it publishes nothing below.
+		const testHold = awaitHostRegistrationTestHold(this.#options.sessionId);
+		if (testHold) await testHold;
 		this.#registration = { writer, generation: this.events.generation };
 		if (this.#started) await this.#publishRegistration(writer);
 		if (this.#started)
@@ -910,6 +919,14 @@ export class SessionSdkHost {
 							message: responseError.message,
 						});
 					}
+					break;
+				}
+				case "ping": {
+					if (typeof frame.nonce !== "string") {
+						this.handleMalformedFrame(connectionId, "ping nonce must be a string.");
+						break;
+					}
+					await this.#sendBestEffort(connectionId, { type: "pong", nonce: frame.nonce });
 					break;
 				}
 				default:

@@ -73,6 +73,7 @@ function createHarness(interrupt: KeyId | KeyId[] = "escape", clear: KeyId | Key
 		editorContainer,
 		keybindings,
 		session,
+		sessionManager: { getSessionId: () => "test-session-id" },
 		settings: Settings.isolated(),
 		pendingImages: [],
 		isInitialized: true,

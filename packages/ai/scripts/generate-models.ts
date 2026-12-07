@@ -38,7 +38,6 @@ import { getGitLabDuoModels } from "../src/providers/gitlab-duo";
 import { kiroApiStaticModels } from "../src/providers/kiro-api-key";
 import { JWT_CLAIM_PATH } from "../src/providers/openai-codex/constants";
 import type { Model, OpenAICompat } from "../src/types";
-import { fetchAntigravityDiscoveryModels } from "../src/utils/discovery/antigravity";
 import { fetchCodexModels } from "../src/utils/discovery/codex";
 import type { OAuthProvider } from "../src/utils/oauth/types";
 
@@ -81,11 +80,14 @@ function isRetiredBundledModel(model: Pick<Model, "provider" | "id">): boolean {
  * (https://developers.openai.com/api/docs/pricing). Generated policies apply the
  * public API pricing and freeform tool metadata.
  *
- * Only Astra carries `priority: 1`; Sol and Luna stay in default catalog order
- * so the flagship remains the first Codex suggestion.
+ * Only the current flagship (GPT-6.2 Astra) carries `priority: 1`; every other
+ * row stays in default catalog order so the flagship remains the first Codex
+ * suggestion.
  */
 const CODEX_GPT6_MODELS: readonly { id: string; name: string; priority?: number }[] = [
-	{ id: "gpt-6-astra", name: "GPT-6 Astra", priority: 1 },
+	{ id: "gpt-6.2-astra", name: "GPT-6.2 Astra", priority: 1 },
+	{ id: "gpt-6.2-sol", name: "GPT-6.2 Sol" },
+	{ id: "gpt-6-astra", name: "GPT-6 Astra" },
 	{ id: "gpt-6-sol", name: "GPT-6 Sol" },
 	{ id: "gpt-6.1-sol", name: "GPT-6.1 Sol" },
 	{ id: "gpt-6.1-terra", name: "GPT-6.1 Terra" },
@@ -120,12 +122,18 @@ export function injectCodexGpt6Models(models: Model[]): void {
 const ULTRAFAST_TIER_MODEL_KEYS = new Set([
 	"openai/gpt-6-astra",
 	"openai/gpt-6.1-sol",
+	"openai/gpt-6.2-astra",
+	"openai/gpt-6.2-sol",
 	"openai-codex/gpt-6-astra",
 	"openai-codex/gpt-6.1-sol",
+	"openai-codex/gpt-6.2-astra",
+	"openai-codex/gpt-6.2-sol",
 	"github-copilot/gpt-6-astra",
 	"github-copilot/gpt-6.1-sol",
 	"opencode-zen/gpt-6-astra",
 	"opencode-zen/gpt-6.1-sol",
+	"opencode-zen/gpt-6.2-astra",
+	"opencode-zen/gpt-6.2-sol",
 ]);
 
 const ULTRAFAST_ONLY_PROVIDERS = new Set(["github-copilot", "opencode-zen"]);
@@ -471,13 +479,12 @@ export function injectKiroModels(models: Model[]): void {
 }
 
 /**
- * Bundle Gemini 4 Carbon models for google, google-gemini-cli, and google-vertex
+ * Bundle Gemini 4 Carbon models for google and google-vertex
  * providers with per-transport specifications (context window, maxTokens, baseUrl).
  *
  * All variants support thinking with levels low, medium, and high.
  * Per-transport limits from models.dev:
  * - google (google-generative-ai): maxTokens 32768
- * - google-gemini-cli: maxTokens 65536
  * - google-vertex: maxTokens 65536
  */
 export function injectGemini4CarbonModels(models: Model[]): void {
@@ -509,13 +516,6 @@ export function injectGemini4CarbonModels(models: Model[]): void {
 			baseUrl: "https://generativelanguage.googleapis.com/v1beta",
 			maxTokens: 32_768,
 		} as Model<"google-generative-ai">,
-		{
-			...carbonBase,
-			api: "google-gemini-cli",
-			provider: "google-gemini-cli",
-			baseUrl: "https://cloudcode-pa.googleapis.com",
-			maxTokens: 65_536,
-		} as Model<"google-gemini-cli">,
 		{
 			...carbonBase,
 			api: "google-vertex",
@@ -838,8 +838,6 @@ function applyClaudeOpusVisionCorrections(models: readonly Model[]): Model[] {
 	});
 }
 
-const ANTIGRAVITY_ENDPOINT = "https://daily-cloudcode-pa.sandbox.googleapis.com";
-
 async function getOAuthAccessFromStorage(provider: OAuthProvider): Promise<OAuthAccess | null> {
 	try {
 		const store = await SqliteAuthCredentialStore.open();
@@ -856,39 +854,6 @@ async function getOAuthAccessFromStorage(provider: OAuthProvider): Promise<OAuth
 		}
 	} catch {
 		return null;
-	}
-}
-
-/**
- * Fetch available Antigravity models from the API using the discovery module.
- * Returns empty array if no auth is available (previous models used as fallback).
- */
-export async function fetchAntigravityModels(accessOverride?: OAuthAccess): Promise<Model<"google-gemini-cli">[]> {
-	const access = accessOverride ?? (await getOAuthAccessFromStorage("google-antigravity"));
-	if (!access) {
-		console.log("No Antigravity credentials found, will use previous models");
-		return [];
-	}
-	try {
-		console.log("Fetching models from Antigravity API...");
-		const discovered = await fetchAntigravityDiscoveryModels({
-			token: access.accessToken,
-			endpoint: ANTIGRAVITY_ENDPOINT,
-			project: access.projectId,
-		});
-		if (discovered === null) {
-			console.warn("Antigravity API fetch failed, will use previous models");
-			return [];
-		}
-		if (discovered.length > 0) {
-			console.log(`Fetched ${discovered.length} models from Antigravity API`);
-			return discovered;
-		}
-		console.warn("Antigravity API returned no models, will use previous models");
-		return [];
-	} catch (error) {
-		console.error("Failed to fetch Antigravity models:", error);
-		return [];
 	}
 }
 
@@ -955,10 +920,7 @@ async function generateModels() {
 		allModels.push(CLOUDFLARE_FALLBACK_MODEL);
 	}
 
-	const specialDiscoverySources = [
-		{ label: "Antigravity", fetch: fetchAntigravityModels },
-		{ label: "OpenAI code", fetch: fetchCodexDiscoveryModels },
-	] as const;
+	const specialDiscoverySources = [{ label: "OpenAI code", fetch: fetchCodexDiscoveryModels }] as const;
 	const specialDiscoveries = await Promise.all(
 		specialDiscoverySources.map(async source => ({
 			label: source.label,
@@ -974,7 +936,7 @@ async function generateModels() {
 
 	// Merge previous models.json entries as fallback for any provider/model
 	// not fetched dynamically. This replaces all hardcoded fallback lists —
-	// static-only providers (vertex, gemini-cli), auth-gated providers when
+	// static-only providers (vertex), auth-gated providers when
 	// credentials are unavailable, and ad-hoc model additions all persist
 	// through the existing models.json seed.
 	// Discovery-only providers (local inference servers) — never bundle static models.

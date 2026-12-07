@@ -35,11 +35,11 @@ pub mod doctor_link;
 
 pub mod edit;
 pub mod fd;
+pub mod file_lock;
 pub mod fs_cache;
 pub mod glob;
 pub mod glob_util;
 pub mod grep;
-pub mod hashline;
 pub mod highlight;
 pub mod html;
 pub mod iofs;
@@ -281,7 +281,7 @@ mod runtime_tests {
 /// MUST stay in sync with `VERSION_SENTINEL_EXPORT` in
 /// `packages/natives/native/index.js` (which derives the name from
 /// `package.json#version`).
-#[napi(js_name = "__piNativesV0_21_0")]
+#[napi(js_name = "__piNativesV0_22_4")]
 pub const fn pi_natives_version_sentinel() {}
 
 /// Publish-result wire-contract sentinel.

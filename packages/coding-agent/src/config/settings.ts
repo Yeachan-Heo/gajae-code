@@ -41,6 +41,7 @@ import {
 	parseNotificationSettingsSnapshot,
 } from "../sdk/bus/config";
 import { AgentStorage } from "../session/agent-storage";
+import { setSessionOwnershipSettingSource } from "../session/session-ownership-mode";
 import { type EditMode, type EditVariantMatch, normalizeEditMode } from "../utils/edit-mode";
 import {
 	type AtomicYamlConfigTransaction,
@@ -527,6 +528,16 @@ const GLOBAL_ONLY_SETTINGS = new Set<SettingPath>([
 	// Operator consent for the plan-mode write guard. A project file or runtime override must not flip it.
 	"plan.enabled",
 ]);
+
+/**
+ * Session ownership settings (`session.ownership.*`) are global-only as a namespace, so a sub-flag
+ * added later is covered without a new entry here. A project or runtime layer must not lower
+ * another process's protection.
+ */
+const SESSION_OWNERSHIP_SETTINGS_NAMESPACE = "session.ownership";
+function isSessionOwnershipSettingsPath(path: string): boolean {
+	return path === SESSION_OWNERSHIP_SETTINGS_NAMESPACE || path.startsWith(`${SESSION_OWNERSHIP_SETTINGS_NAMESPACE}.`);
+}
 /**
  * Project-layer values ignored at merge.
  * User config and runtime overrides still apply.
@@ -539,6 +550,47 @@ const PROJECT_LAYER_DENIED_SETTINGS = new Set<SettingPath>([
 	// Operator extension disable list. A project file must not clear or replace it.
 	"disabledExtensions",
 ]);
+/** Global values the project layer must not erase: global-only, project-denied and credential-selection paths. */
+const PROJECT_PROTECTED_SETTING_SEGMENTS: readonly string[][] = [
+	...GLOBAL_ONLY_SETTINGS,
+	SESSION_OWNERSHIP_SETTINGS_NAMESPACE,
+	...PROJECT_LAYER_DENIED_SETTINGS,
+	...[...GLOBAL_ONLY_AUTH_SETTING_KEYS].map(key => `auth.${key}`),
+].map(settingPath => settingPath.split("."));
+/** Global values the runtime layer must not erase. */
+const RUNTIME_PROTECTED_SETTING_SEGMENTS: readonly string[][] = [
+	...GLOBAL_ONLY_SETTINGS,
+	SESSION_OWNERSHIP_SETTINGS_NAMESPACE,
+].map(settingPath => settingPath.split("."));
+
+/**
+ * Put back protected global values that a merged layer erased by replacing an ancestor with a
+ * non-object (null, a scalar or an array). Deleting the protected leaf before the merge covers object
+ * ancestors only. Every other key under that ancestor keeps the layer's replacement, as before.
+ */
+function restoreProtectedGlobalValues(
+	merged: RawSettings,
+	global: RawSettings,
+	protectedPaths: readonly string[][],
+): void {
+	for (const segments of protectedPaths) {
+		const globalValue = getByPath(global, segments);
+		if (globalValue === undefined || getByPath(merged, segments) !== undefined) continue;
+		let current = merged;
+		for (const segment of segments.slice(0, -1)) {
+			// Copy on write: merged objects can share nested objects with the global layer.
+			const next: RawSettings = { ...rawSettingsRecord(current[segment]) };
+			Object.defineProperty(current, segment, { configurable: true, enumerable: true, value: next, writable: true });
+			current = next;
+		}
+		Object.defineProperty(current, segments[segments.length - 1]!, {
+			configurable: true,
+			enumerable: true,
+			value: structuredClone(globalValue),
+			writable: true,
+		});
+	}
+}
 const LEGACY_THEME_NAME_REPLACEMENTS = {
 	dark: "red-claw",
 	light: "blue-crab",
@@ -942,7 +994,10 @@ export class Settings implements NotificationSettingsReader {
 				previous = effective;
 			}
 			const allowedLayers: SettingsLayer[] = ["global"];
-			const globalOnly = GLOBAL_ONLY_SETTINGS.has(settingPath) || isNotificationSettingsPath(settingPath);
+			const globalOnly =
+				GLOBAL_ONLY_SETTINGS.has(settingPath) ||
+				isNotificationSettingsPath(settingPath) ||
+				isSessionOwnershipSettingsPath(settingPath);
 			if (!globalOnly) {
 				if (
 					!PROJECT_LAYER_DENIED_SETTINGS.has(settingPath) &&
@@ -2005,7 +2060,7 @@ export class Settings implements NotificationSettingsReader {
 
 	/**
 	 * Get the edit variant for a specific model.
-	 * Returns "patch", "replace", "hashline", "vim", "apply_patch", or null (use global default).
+	 * Returns "patch", "replace", "vim", "apply_patch", or null (use global default).
 	 * Skips invalid values; prefer `matchEditVariantForModel` when invalid
 	 * matches must fail closed instead of falling through.
 	 */
@@ -2421,6 +2476,12 @@ export class Settings implements NotificationSettingsReader {
 				bypassCache,
 			});
 			let merged: RawSettings = {};
+
+			// Log any warnings from settings discovery (parse failures, unreadable files, etc.)
+			for (const warning of result.warnings) {
+				logger.warn(`Settings: ${warning}`, { cwd: this.#cwd });
+			}
+
 			for (const item of result.items as SettingsCapabilityItem[]) {
 				if (item.level !== "project") continue;
 				// Retained project settings.json remains discoverable for non-workflow
@@ -2443,7 +2504,9 @@ export class Settings implements NotificationSettingsReader {
 				}
 				merged = this.#deepMerge(merged, settings);
 			}
-			return this.#migrateRawSettings(merged);
+			const migrated = this.#migrateRawSettings(merged);
+			const reconciled = reconcileSettingsSchema(migrated);
+			return reconciled.settings;
 		} catch (error) {
 			// A malformed project file is tolerated (its layer is skipped), but a
 			// marker-read failure (EACCES/EISDIR/transient I/O - an fs error with
@@ -2458,6 +2521,11 @@ export class Settings implements NotificationSettingsReader {
 			) {
 				throw error;
 			}
+			// Log the error when project settings loading fails (issue #8034)
+			logger.warn(
+				`Settings: project settings discovery failed but layer is tolerated; some project settings may be unavailable`,
+				{ error: error instanceof Error ? error.message : String(error), cwd: this.#cwd },
+			);
 			return {};
 		}
 	}
@@ -6326,8 +6394,8 @@ export class Settings implements NotificationSettingsReader {
 		}
 
 		// task.isolation.enabled (boolean) -> task.isolation.mode (enum)
-		const taskObj = raw.task as Record<string, unknown> | undefined;
-		const isolationObj = taskObj?.isolation as Record<string, unknown> | undefined;
+		const taskObj = rawSettingsRecord(raw.task);
+		const isolationObj = taskObj ? rawSettingsRecord(taskObj.isolation) : undefined;
 		if (isolationObj && "enabled" in isolationObj) {
 			if (typeof isolationObj.enabled === "boolean") {
 				isolationObj.mode = isolationObj.enabled ? "auto" : "none";
@@ -6352,27 +6420,41 @@ export class Settings implements NotificationSettingsReader {
 			}
 		}
 
-		// edit.mode: removed "atom" variant is now "hashline"
-		const editObj = raw.edit as Record<string, unknown> | undefined;
+		// Ensure taskObj (now potentially modified) is updated back to raw
+		if (taskObj) {
+			if (isolationObj) {
+				taskObj.isolation = isolationObj;
+			}
+			// Drop malformed (non-object) task.isolation before merging so it doesn't
+			// mask the global value (issue #8034)
+			if ("isolation" in taskObj && !rawSettingsRecord(taskObj.isolation)) {
+				delete taskObj.isolation;
+			}
+			raw.task = taskObj;
+		}
+
+		// edit.mode: removed "atom" variant is now "replace"
+		const editObj = rawSettingsRecord(raw.edit);
 		if (editObj) {
 			if (editObj.mode === "atom") {
-				editObj.mode = "hashline";
+				editObj.mode = "replace";
 			}
-			const modelVariants = editObj.modelVariants as Record<string, unknown> | undefined;
-			if (modelVariants && typeof modelVariants === "object" && !Array.isArray(modelVariants)) {
+			const modelVariants = rawSettingsRecord(editObj.modelVariants);
+			if (modelVariants) {
 				for (const [pattern, variant] of Object.entries(modelVariants)) {
 					if (variant === "atom") {
-						modelVariants[pattern] = "hashline";
+						modelVariants[pattern] = "replace";
 					}
 				}
 			}
+			raw.edit = editObj;
 		}
 		if (raw["edit.mode"] === "atom") {
-			raw["edit.mode"] = "hashline";
+			raw["edit.mode"] = "replace";
 		}
 
 		// statusLine: rename "plan_mode" segment to "mode"
-		const statusLineObj = raw.statusLine as Record<string, unknown> | undefined;
+		const statusLineObj = rawSettingsRecord(raw.statusLine);
 		if (statusLineObj) {
 			for (const key of ["leftSegments", "rightSegments"] as const) {
 				const segments = statusLineObj[key];
@@ -6380,22 +6462,23 @@ export class Settings implements NotificationSettingsReader {
 					statusLineObj[key] = segments.map(seg => (seg === "plan_mode" ? "mode" : seg));
 				}
 			}
-			const segmentOptions = statusLineObj.segmentOptions as Record<string, unknown> | undefined;
+			const segmentOptions = rawSettingsRecord(statusLineObj.segmentOptions);
 			if (segmentOptions && "plan_mode" in segmentOptions && !("mode" in segmentOptions)) {
 				segmentOptions.mode = segmentOptions.plan_mode;
 				delete segmentOptions.plan_mode;
 			}
+			raw.statusLine = statusLineObj;
 		}
 
 		// Map legacy `memories.enabled` boolean to the explicit `memory.backend`
 		// enum if the latter hasn't been set yet. Idempotent: subsequent
 		// migrations are no-ops once memory.backend is materialised.
-		const memoryBackendObj = raw.memory as Record<string, unknown> | undefined;
+		const memoryBackendObj = rawSettingsRecord(raw.memory);
 		const memoryBackendSet = memoryBackendObj && typeof memoryBackendObj.backend === "string";
-		const memoriesObj = raw.memories as Record<string, unknown> | undefined;
+		const memoriesObj = rawSettingsRecord(raw.memories);
 		if (!memoryBackendSet && memoriesObj && typeof memoriesObj.enabled === "boolean") {
 			const next = memoriesObj.enabled ? "local" : "off";
-			const memoryRoot = (memoryBackendObj ?? {}) as Record<string, unknown>;
+			const memoryRoot = memoryBackendObj ?? {};
 			memoryRoot.backend = next;
 			raw.memory = memoryRoot;
 		}
@@ -6407,7 +6490,7 @@ export class Settings implements NotificationSettingsReader {
 		// - hindsight.agentName was only used as the agent slot in the legacy
 		//   dynamic tuple; if the user customised it we surface it as the new
 		//   bankId base when no explicit bankId is set.
-		const hindsightObj = raw.hindsight as Record<string, unknown> | undefined;
+		const hindsightObj = rawSettingsRecord(raw.hindsight);
 		if (hindsightObj) {
 			if ("dynamicBankId" in hindsightObj) {
 				if (!("scoping" in hindsightObj) && hindsightObj.dynamicBankId === true) {
@@ -6427,6 +6510,7 @@ export class Settings implements NotificationSettingsReader {
 				}
 				delete hindsightObj.agentName;
 			}
+			raw.hindsight = hindsightObj;
 		}
 
 		// Migrate legacy providers.image* settings into modelRoles.image.
@@ -6939,6 +7023,8 @@ export class Settings implements NotificationSettingsReader {
 		const overrides = structuredClone(overrideLayer);
 		// A non-object project clipboard value would replace the user clipboard
 		// object. Drop that parent; nested objects still lose only the denied leaves.
+		// The restore after each merge stage protects every leaf below. The searxng guard stays because
+		// dropping its parent also keeps non-global searxng keys; the clipboard guard is now redundant.
 		const projectClipboard = project.clipboard;
 		if (
 			projectClipboard !== undefined &&
@@ -6955,16 +7041,40 @@ export class Settings implements NotificationSettingsReader {
 				delete layer.searxng;
 			}
 		}
+		// A non-object hindsight value would replace the global hindsight object and drop
+		// the global-only hindsight.apiUrl. A non-object compaction value would similarly
+		// replace the compaction object and drop the global-only compaction.remoteEndpoint.
+		// A non-object task.isolation value would mask the global task.isolation object.
+		// Drop malformed parents; nested objects still lose only the global-only child paths.
+		// An explicit null is not malformed: it resets the section's non-protected keys to
+		// their defaults while the merge keeps global-only children.
+		for (const layer of [project, overrides]) {
+			for (const section of ["hindsight", "compaction"] as const) {
+				const value = layer[section];
+				if (value !== undefined && value !== null && (typeof value !== "object" || Array.isArray(value))) {
+					delete layer[section];
+				}
+			}
+			// Drop malformed task.isolation (issue #8034)
+			const taskObj = rawSettingsRecord(layer.task);
+			if (taskObj && "isolation" in taskObj && !rawSettingsRecord(taskObj.isolation)) {
+				delete taskObj.isolation;
+			}
+		}
 		for (const settingPath of GLOBAL_ONLY_SETTINGS) {
 			const segments = settingPath.split(".");
 			deleteByPath(project, segments);
 			deleteByPath(overrides, segments);
 		}
+		for (const layer of [project, overrides]) deleteByPath(layer, SESSION_OWNERSHIP_SETTINGS_NAMESPACE.split("."));
 		for (const settingPath of PROJECT_LAYER_DENIED_SETTINGS) {
 			deleteByPath(project, settingPath.split("."));
 		}
 		const merged = this.#deepMerge(this.#deepMerge({}, global), project);
-		return this.#deepMerge(merged, overrides);
+		restoreProtectedGlobalValues(merged, global, PROJECT_PROTECTED_SETTING_SEGMENTS);
+		const result = this.#deepMerge(merged, overrides);
+		restoreProtectedGlobalValues(result, global, RUNTIME_PROTECTED_SETTING_SEGMENTS);
+		return result;
 	}
 
 	#fireAllHooks(): void {
@@ -7117,6 +7227,71 @@ let globalInstance: Settings | null = null;
 let globalInstancePromise: Promise<Settings> | null = null;
 let globalInitOptions: SettingsOptions | null = null;
 
+/**
+ * The operator's `session.ownership.mode` from the agent directory's config.yml, for a process that
+ * never ran `Settings.init` (an SDK embedding with isolated settings), read once per path. Sync,
+ * because sync session factories resolve the mode. A missing or malformed file reads as unset, as the
+ * loader treats it. Any other read error (EACCES, EMFILE, a directory in the file's place) resolves to
+ * `off`: deliberately more conservative than the loader, so a file that cannot be read never lifts an
+ * `off` the operator may have set in it. That answer is not cached, because the error may be
+ * transient: the next read tries the file again. The warning is logged once per path.
+ *
+ * A `fresh` read (a refusal decision's) bypasses the cache and never writes it, so a refusal never
+ * changes the mode later factories read. It must not drop a refusal it cannot justify, so a read error
+ * there reads as unset (the factory's decision stands), with its own warning, once per path.
+ */
+const operatorOwnershipModes = new Map<string, unknown>();
+const operatorOwnershipUnreadableWarned = new Set<string>();
+const operatorOwnershipRereadWarned = new Set<string>();
+function operatorOwnershipMode(configPath: string, fresh = false): unknown {
+	if (!fresh && operatorOwnershipModes.has(configPath)) return operatorOwnershipModes.get(configPath);
+	let mode: unknown;
+	let content: string | undefined;
+	try {
+		content = fs.readFileSync(configPath, "utf8");
+	} catch (error) {
+		if (!isEnoent(error)) {
+			const warned = fresh ? operatorOwnershipRereadWarned : operatorOwnershipUnreadableWarned;
+			if (!warned.has(configPath)) {
+				warned.add(configPath);
+				logger.warn(
+					fresh
+						? "Session ownership kept a refusal: the global config could not be reread"
+						: "Session ownership is off: the global config could not be read",
+					{ configPath, error: error instanceof Error ? error.message : String(error) },
+				);
+			}
+			return fresh ? undefined : "off";
+		}
+	}
+	if (content !== undefined) {
+		try {
+			const parsed: unknown = YAML.parse(content);
+			if (parsed && typeof parsed === "object" && !Array.isArray(parsed))
+				mode = getByPath(parsed as RawSettings, ["session", "ownership", "mode"]);
+		} catch {
+			// Malformed YAML: the default applies, as it does for the loader.
+		}
+	}
+	if (!fresh) operatorOwnershipModes.set(configPath, mode);
+	return mode;
+}
+
+// Session ownership reads its global-only mode from the process settings or, before they exist, from
+// the agent directory's config file, so the operator's `off` holds in an embedding too. Injected,
+// because the session modules sit below config in the import graph.
+// The global layer only: a project or runtime value, including a null or scalar `session` parent
+// that would replace the user's whole `session` object in the merge, never reaches the mode.
+// A `fresh` read (a refusal decision) rereads the file even under process settings, which do not
+// hot-reload on every platform. Only an explicit `off` or `observe` in it lowers the refusal.
+setSessionOwnershipSettingSource(options => {
+	if (options?.fresh)
+		return operatorOwnershipMode(path.join(globalInstance?.getAgentDir() ?? getAgentDir(), "config.yml"), true);
+	return globalInstance
+		? globalInstance.getGlobal("session.ownership.mode")
+		: operatorOwnershipMode(path.join(getAgentDir(), "config.yml"));
+});
+
 export function isSettingsInitialized(): boolean {
 	return globalInstance !== null;
 }
@@ -7130,6 +7305,9 @@ export function resetSettingsForTest(): void {
 	globalInstance = null;
 	globalInstancePromise = null;
 	globalInitOptions = null;
+	operatorOwnershipModes.clear();
+	operatorOwnershipUnreadableWarned.clear();
+	operatorOwnershipRereadWarned.clear();
 }
 
 /**

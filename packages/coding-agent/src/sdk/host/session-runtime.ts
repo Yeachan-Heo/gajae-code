@@ -16,7 +16,7 @@ import {
 	getProxyRoutableProviders,
 	inspectProxyProviderId,
 	isModelProfileProxyConfigured,
-	requiresQualifiedModelProfileRoleResolution,
+	preflightModelProfileRoleBindings,
 	resolveProxyMode,
 	rewriteSelectorForProxy,
 	tryResolveProxyProviderId,
@@ -28,7 +28,7 @@ import {
 	resolveProfileBindings,
 } from "../../config/model-profiles";
 import { isAuthenticated, kNoAuth } from "../../config/model-registry";
-import { resolveModelChainWithAuth, splitSelectorThinkingSuffix } from "../../config/model-resolver";
+import { resolveModelChainWithAuth } from "../../config/model-resolver";
 import { type ModelSelectorValue, normalizeModelSelectorValue } from "../../config/model-selector-value";
 import {
 	resolveSdkPromptDeadlineMs,
@@ -79,6 +79,7 @@ import {
 	syntheticNamespaceCollision,
 } from "../model-profile-model";
 import { projectQ10Models } from "../models.js";
+import { PreflightAdmissionLedger } from "../preflight-admissions";
 import { autosaveWorktreeOnPromptDeadline } from "../prompt-deadline-flush";
 import {
 	PromptDeadlineManager,
@@ -910,6 +911,7 @@ interface AcceptedQueueCancellation {
 	disposition: AcceptedQueueDisposition;
 	dispositionPromise: Promise<AcceptedQueueDisposition>;
 	resolveDisposition: (disposition: AcceptedQueueDisposition) => void;
+	ExecutionStarted: boolean;
 	removalTerminalization?: Promise<boolean>;
 	removalFailure?: unknown;
 }
@@ -1028,8 +1030,13 @@ interface InvocationRecord extends InvocationCorrelation {
 export interface InvocationReconciliation {
 	/** Shared v2 reconciliation owner; present for durable terminal admission. */
 	readonly store?: SdkOnlyReconciliationStore;
-	admit(kind: InvocationKind, clientRef?: string): void;
-	release(kind: InvocationKind, clientRef?: string): void;
+	/**
+	 * Reserves the clientRef. The generated `correlation` stays observable through
+	 * `turn.result` as `admitted` until the submission is accepted or released.
+	 */
+	admit(kind: InvocationKind, clientRef?: string, correlation?: InvocationCorrelation): void;
+	/** Releases an unaccepted admission; a `rejection` is reported by `turn.result` as a definite failure. */
+	release(kind: InvocationKind, clientRef?: string, rejection?: { cause: unknown }): void;
 	noteAccepted(kind: InvocationKind, correlation: InvocationCorrelation, clientRef?: string): Promise<void>;
 	noteTransition(
 		kind: InvocationKind,
@@ -1182,6 +1189,7 @@ export function createInvocationReconciliation(
 	const PENDING_TERMINAL_OUTCOME_RETRY_DELAY_MS = 25;
 	const records = new Map<string, InvocationRecord>();
 	const reservations = new Map<string, InvocationKind>();
+	const admissions = new PreflightAdmissionLedger();
 	const reservationCounts = new Map<InvocationKind, number>([
 		["prompt", 0],
 		["skill", 0],
@@ -1445,7 +1453,7 @@ export function createInvocationReconciliation(
 	};
 	return {
 		store,
-		admit(kind, clientRef) {
+		admit(kind, clientRef, correlation) {
 			cleanup();
 			const active = [...records.values()].filter(
 				record => record.kind === kind && record.terminalAt === undefined,
@@ -1465,12 +1473,16 @@ export function createInvocationReconciliation(
 						{ code: "client_ref_conflict" },
 					);
 				reservations.set(ref(kind, clientRef), kind);
+				if (correlation && kind !== "steer") admissions.admitted(kind, clientRef, correlation);
 			}
 			reservationCounts.set(kind, reservedCount + 1);
 		},
-		release(kind, clientRef) {
+		release(kind, clientRef, rejection) {
 			if (clientRef !== undefined) reservations.delete(ref(kind, clientRef));
 			reservationCounts.set(kind, Math.max(0, (reservationCounts.get(kind) ?? 1) - 1));
+			if (kind === "steer") return;
+			if (rejection) admissions.rejected(kind, clientRef, rejection.cause);
+			else admissions.accepted(kind, clientRef);
 		},
 		async noteAccepted(kind, correlation, clientRef) {
 			const recordKey = key(kind, correlation);
@@ -1494,6 +1506,7 @@ export function createInvocationReconciliation(
 			}
 			if (clientRef !== undefined) reservations.delete(ref(kind, clientRef));
 			reservationCounts.set(kind, Math.max(0, (reservationCounts.get(kind) ?? 1) - 1));
+			if (kind !== "steer") admissions.accepted(kind, clientRef);
 		},
 		async noteTransition(kind, correlation, frame) {
 			if (!correlation) return;
@@ -1976,7 +1989,8 @@ export function createInvocationReconciliation(
 		},
 		lookupResult(kind, selector) {
 			const result = this.lookup(kind, selector) as Record<string, unknown>;
-			return result.status === "unknown" ? result : { kind, ...result };
+			if (result.status !== "unknown") return { kind, ...result };
+			return (kind === "steer" ? undefined : admissions.lookup(kind, selector)) ?? result;
 		},
 		listDeadlineRecoveryPendingPrompts() {
 			return [...records.values()]
@@ -2408,7 +2422,9 @@ function createQuerySurface(
 	const resolveProfileAvailability = async (
 		profile: ModelProfileDefinition,
 		authenticatedProviders: ReadonlySet<string>,
-	): Promise<{ available: boolean; defaultModel?: Model<Api> }> => {
+	): Promise<{ available: boolean; defaultModel?: Model<Api>; indeterminate?: boolean }> => {
+		// A credential lookup that throws says nothing about whether credentials exist.
+		let credentialLookupFailed = false;
 		if (profile.source !== "user" && inspectProxyProviderId(profileSettings).status === "invalid")
 			return { available: false };
 		const proxyProvider = profile.source === "user" ? undefined : tryResolveProxyProviderId(profileSettings);
@@ -2443,18 +2459,36 @@ function createQuerySurface(
 				if (proxyProvider === undefined || !proxyAuthenticated) return { available: false };
 			}
 			const bindings = resolveProfileBindings(profile);
-			const assignments: Array<{ value: ModelSelectorValue; isDefault: boolean }> = [];
-			if (bindings.defaultSelector !== undefined) {
-				assignments.push({ value: bindings.defaultSelector, isDefault: true });
-			}
-			for (const value of Object.values(bindings.modelRoles)) assignments.push({ value, isDefault: false });
-			for (const value of Object.values(bindings.agentModelOverrides)) assignments.push({ value, isDefault: false });
 			const availableModels = getProfileAvailableModels();
+			// Role preflight reads credentials through the registry itself; a lookup that throws there
+			// is as unknown as one that throws in the default chain.
+			const trackCredentialLookups = (registry: typeof ctx.modelRegistry): typeof ctx.modelRegistry =>
+				new Proxy(registry, {
+					get(target, property) {
+						const member = Reflect.get(target, property, target);
+						if (typeof member !== "function") return member;
+						if (property !== "getApiKeyForProvider") return member.bind(target);
+						return async (...args: unknown[]) => {
+							try {
+								return await member.apply(target, args);
+							} catch (error) {
+								credentialLookupFailed = true;
+								throw error;
+							}
+						};
+					},
+				});
 			const resolutionRegistry = {
 				...ctx.modelRegistry,
 				getAvailable: () => availableModels,
-				getApiKey: (model: Model<Api>, sessionId?: string) =>
-					ctx.modelRegistry.getApiKeyForProvider(model.provider, sessionId, model.baseUrl),
+				getApiKey: async (model: Model<Api>, sessionId?: string) => {
+					try {
+						return await ctx.modelRegistry.getApiKeyForProvider(model.provider, sessionId, model.baseUrl);
+					} catch (error) {
+						credentialLookupFailed = true;
+						throw error;
+					}
+				},
 				resolveCanonicalModel: ctx.modelRegistry.resolveCanonicalModel?.bind(ctx.modelRegistry),
 				getCanonicalVariants: ctx.modelRegistry.getCanonicalVariants?.bind(ctx.modelRegistry),
 				getCanonicalId: ctx.modelRegistry.getCanonicalId?.bind(ctx.modelRegistry),
@@ -2464,30 +2498,26 @@ function createQuerySurface(
 				isSelectorCircuitOpen: (selector: string, probeOwner?: string) =>
 					ctx.modelRegistry.isSelectorCircuitOpen?.call(ctx.modelRegistry, selector, probeOwner) ?? false,
 			};
+			const rewriteSelectors = (value: ModelSelectorValue): string[] => {
+				const selectors = normalizeModelSelectorValue(value).map(rewriteSelectorProvider);
+				if (proxyProvider === undefined || !proxyAuthenticated || profile.source === "user") return selectors;
+				return selectors.map(selector =>
+					rewriteSelectorForProxy(
+						selector,
+						proxyProvider,
+						proxyMode,
+						availableModels,
+						new Set(authenticatedProviders),
+						getProxyRoutableProviders(profile),
+					),
+				);
+			};
+			const rewriteBindings = (values: Record<string, ModelSelectorValue>): Record<string, ModelSelectorValue> =>
+				Object.fromEntries(Object.entries(values).map(([key, value]) => [key, rewriteSelectors(value)]));
 			let defaultModel: Model<Api> | undefined;
-			for (const assignment of assignments) {
-				let selectors = normalizeModelSelectorValue(assignment.value).map(rewriteSelectorProvider);
-				if (proxyProvider !== undefined && proxyAuthenticated && profile.source !== "user") {
-					selectors = selectors.map(selector =>
-						rewriteSelectorForProxy(
-							selector,
-							proxyProvider,
-							proxyMode,
-							availableModels,
-							new Set(authenticatedProviders),
-							getProxyRoutableProviders(profile),
-						),
-					);
-				}
-				const hasBareSelector = selectors.some(selector => {
-					const suffix = splitSelectorThinkingSuffix(selector);
-					const identity = suffix.thinkingLevel ? suffix.selector : selector;
-					return !identity.includes("/");
-				});
-				if (!assignment.isDefault && !requiresQualifiedModelProfileRoleResolution(profile) && !hasBareSelector)
-					continue;
+			if (bindings.defaultSelector !== undefined) {
 				const resolution = await resolveModelChainWithAuth(
-					selectors,
+					rewriteSelectors(bindings.defaultSelector),
 					resolutionRegistry,
 					options.settings,
 					getProfileCredentialSessionId(),
@@ -2499,16 +2529,33 @@ function createQuerySurface(
 					},
 				);
 				if (!resolution.model) return { available: false };
-				if (assignment.isDefault) defaultModel = resolution.model;
+				defaultModel = resolution.model;
+			}
+			// Non-default roles go through the resolution profile activation runs, so a role
+			// that activation accepts is not reported as unavailable here: qualified role
+			// selectors only have to exist in the catalog, bare ones need credentials.
+			const modelRoles = rewriteBindings(bindings.modelRoles);
+			const agentModelOverrides = rewriteBindings(bindings.agentModelOverrides);
+			if (Object.keys(modelRoles).length > 0 || Object.keys(agentModelOverrides).length > 0) {
+				await preflightModelProfileRoleBindings({
+					profile,
+					bindings: { ...bindings, modelRoles, agentModelOverrides },
+					roleCatalogModels: ctx.modelRegistry.getAll(getProfileCredentialSessionId()),
+					settings: options.settings as Settings,
+					modelRegistry: trackCredentialLookups(ctx.modelRegistry),
+					sessionId: "",
+					credentialSessionId: getProfileCredentialSessionId(),
+					profileLabel: profile.displayName ?? profile.name,
+				});
 			}
 			return { available: true, defaultModel };
 		} catch {
-			return { available: false };
+			return credentialLookupFailed ? { available: false, indeterminate: true } : { available: false };
 		}
 	};
 	const collectProfileAuthentication = async (
 		profiles: ReadonlyMap<string, ModelProfileDefinition>,
-	): Promise<Set<string>> => {
+	): Promise<{ authenticated: Set<string>; unreadable: Set<string> }> => {
 		const providers = new Set<string>();
 		for (const profile of profiles.values()) {
 			for (const provider of profile.requiredProviders) providers.add(provider);
@@ -2518,13 +2565,16 @@ function createQuerySurface(
 			for (const provider of deriveModelProfileMappedProviders(profile)) providers.add(provider);
 		}
 		const authenticated = new Set<string>();
+		const unreadable = new Set<string>();
 		await Promise.all(
 			[...providers].map(async provider => {
 				try {
 					const apiKey = await ctx.modelRegistry.getApiKeyForProvider(provider, getProfileCredentialSessionId());
 					if (apiKey === kNoAuth || isAuthenticated(apiKey)) authenticated.add(provider);
 				} catch {
-					// A provider whose credential state cannot be read is not currently configurable.
+					// A provider whose credential state cannot be read is not currently configurable,
+					// but that is not proof it has no credentials.
+					unreadable.add(provider);
 				}
 			}),
 		);
@@ -2541,9 +2591,10 @@ function createQuerySurface(
 			} catch {
 				// Passive availability must degrade to unavailable when proxy credential
 				// refresh/storage fails; explicit activation retains its diagnostics.
+				unreadable.add(proxyProvider);
 			}
 		}
-		return authenticated;
+		return { authenticated, unreadable };
 	};
 	const getDiff = async () => {
 		try {
@@ -2668,7 +2719,7 @@ function createQuerySurface(
 			if (collision) return degraded();
 			let authenticatedProviders: ReadonlySet<string>;
 			try {
-				authenticatedProviders = await collectProfileAuthentication(profiles);
+				authenticatedProviders = (await collectProfileAuthentication(profiles)).authenticated;
 			} catch {
 				// Availability join failed: degrade only the synthetic facade,
 				// retain concrete rows and the active marker readback.
@@ -2738,6 +2789,8 @@ function createQuerySurface(
 			ctx.sdkControl ? ctx.sdkControl(operation, input) : unavailable(operation)(),
 		getAuthorization: (operation, input) =>
 			ctx.sdkControl ? ctx.sdkControl(operation, input) : unavailable(operation)(),
+		getProviderSetup: (operation, input) =>
+			ctx.sdkControl ? ctx.sdkControl(operation, input) : unavailable(operation)(),
 		readActivity: (operation, input) =>
 			ctx.sdkControl ? ctx.sdkControl(operation, input) : unavailable(operation)(),
 		readDiff: (operation, input) => (ctx.sdkControl ? ctx.sdkControl(operation, input) : unavailable(operation)()),
@@ -2806,7 +2859,7 @@ function createQuerySurface(
 			(options.steerStatusLookup ?? (value => reconciliation.lookup("steer", value)))(selector),
 		getModelProfiles: async () => {
 			const profiles = ctx.modelRegistry.getModelProfiles();
-			const authenticatedProviders = await collectProfileAuthentication(profiles);
+			const { authenticated: authenticatedProviders, unreadable } = await collectProfileAuthentication(profiles);
 			return (await Promise.all(
 				projectModelProfileCatalog(profiles, ctx.modelRegistry.getError()).map(async item => {
 					const profile = profiles.get(item.id)!;
@@ -2814,9 +2867,19 @@ function createQuerySurface(
 					const proxyProvider = profile.source === "user" ? undefined : tryResolveProxyProviderId(profileSettings);
 					if (proxyProvider !== undefined && profileAuthenticated.has(proxyProvider))
 						for (const provider of getProxyRoutableProviders(profile)) profileAuthenticated.add(provider);
-					const available =
-						isModelProfileProviderAvailable(profile, profileAuthenticated) &&
-						(await resolveProfileAvailability(profile, authenticatedProviders)).available;
+					const resolved = await resolveProfileAvailability(profile, authenticatedProviders);
+					const available = isModelProfileProviderAvailable(profile, profileAuthenticated) && resolved.available;
+					// A credential state that could not be read is unknown, not absent: omit the field so
+					// clients that reject only on `available === false` do not report missing credentials.
+					const needsUnreadable =
+						unreadable.size > 0 &&
+						[
+							...profile.requiredProviders,
+							...(profile.alternativeProviderGroups ?? []).flat(),
+							...deriveModelProfileMappedProviders(profile),
+							...(proxyProvider === undefined ? [] : [proxyProvider]),
+						].some(provider => unreadable.has(provider));
+					if (!available && (resolved.indeterminate || needsUnreadable)) return item;
 					return { ...item, available };
 				}),
 			)) as unknown[];
@@ -3307,7 +3370,7 @@ function createControlSurface(
 			: { changed: true };
 	};
 	const newCorrelation = () => ({ commandId: crypto.randomUUID(), turnId: crypto.randomUUID() });
-	const pendingPreflights = new Map<string, Set<() => void>>();
+	const pendingPreflights = new Map<string, Set<() => undefined | boolean>>();
 	// The SDK connection that accepted the currently active prompt/skill, if
 	// any: terminal aborts are requester-scoped, so another connection must
 	// never stop it, and an agent-initiated turn (monitor/cron follow-up) has
@@ -3413,8 +3476,10 @@ function createControlSurface(
 		// (review thread P1).
 		const requesterConnectionId = sdkControlRequesterContext.getStore();
 		const retainedClientRef = normalizeClientRef(clientRef);
-		reconciliation.admit(kind, retainedClientRef);
 		const correlation = newCorrelation();
+		// Preflight (a pre-prompt compaction, for example) can outlast the client's
+		// acknowledgement budget; the admission stays observable until it settles.
+		reconciliation.admit(kind, retainedClientRef, correlation);
 		onCreated?.(correlation);
 		const sdkRunToken = `${correlation.commandId}:${correlation.turnId}`;
 		const sdkRunCapability = createSdkRunCapability(sdkRunToken);
@@ -3450,17 +3515,39 @@ function createControlSurface(
 			disposition: "preflight",
 			dispositionPromise: queueDisposition.promise,
 			resolveDisposition: queueDisposition.resolve,
+			ExecutionStarted: false,
 		};
 		let accepted = false;
 		let settled = false;
 		let submission: Promise<unknown> | undefined;
-		const cancelPreflight = () => {
+		let unregisteredOnExecutionStart = false;
+		const cancelPreflight = (): boolean => {
 			preflightController.abort();
-			if (settled) return;
+			// Issue #7853: Check if execution has started. Only return true if the submission
+			// is still in the preflight phase (accepted but NOT started). Once execution starts
+			// (at agent_start), we cannot cancel the preflight anymore.
+			const cancellationRecord = acceptedQueueCancellations.get(`${correlation.commandId}:${correlation.turnId}`);
+			if (cancellationRecord?.ExecutionStarted === true) {
+				// Execution has started; cannot cancel preflight after agent_start has fired.
+				// Unregister this callback so it won't be called again.
+				if (!unregisteredOnExecutionStart) {
+					unregisteredOnExecutionStart = true;
+					const requesterPreflights = currentRequesterPreflights();
+					requesterPreflights.delete(cancelPreflight);
+				}
+				return false; // Cannot cancel; execution has already started
+			}
+			if (accepted) {
+				// The preflight was accepted (durable write succeeded) and execution has NOT started yet.
+				// The signal is now aborted, which interrupts the preflight. This is a successful cancellation.
+				return true;
+			}
+			if (settled) return false; // Already settled and not accepted, didn't cancel
 			settled = true;
 			preflight.reject(
 				Object.assign(new Error("Prompt preflight was cancelled before execution."), { code: "busy" }),
 			);
+			return true; // Successfully cancelled
 		};
 		const requesterPreflights = currentRequesterPreflights();
 		requesterPreflights.add(cancelPreflight);
@@ -3510,7 +3597,7 @@ function createControlSurface(
 		const startsOwnTurn = kind === "skill" || (kind === "prompt" && !alwaysQueued && !queuedAtDispatch);
 		queueCancellation.queueCandidate = queuedAtDispatch;
 		if (queuedAtDispatch && queueCancellation.accepted) queueCancellation.disposition = "queued";
-		if (kind === "prompt")
+		if (kind === "prompt" || kind === "skill")
 			acceptedQueueCancellations.set(`${correlation.commandId}:${correlation.turnId}`, queueCancellation);
 		let promotionStartsOwnRun: boolean | undefined;
 		let queuedRunStartRefused = false;
@@ -3809,11 +3896,33 @@ function createControlSurface(
 			if (!submission) settleAcceptedImageSubmission?.(correlation);
 			releaseAcceptedImage?.(correlation);
 			retireAcceptedQueueCancellation(acceptedQueueCancellations, correlation);
-			if (!accepted) reconciliation.release(kind, retainedClientRef);
+			if (!accepted) reconciliation.release(kind, retainedClientRef, { cause: error });
 			throw error;
 		} finally {
-			requesterPreflights.delete(cancelPreflight);
-			if (requesterPreflights.size === 0) pendingPreflights.delete(sdkControlRequesterContext.getStore() ?? "");
+			// Issue #7853: Keep the preflight in the set until the submission completes
+			// or is aborted, so that a terminal abort can still cancel an accepted preflight.
+			// Delete only happens after submission completes or abort successfully cancels it.
+			const connectionId = sdkControlRequesterContext.getStore() ?? "";
+			if (!submission) {
+				// Cleanup synchronously when dispatch throws before submission is assigned:
+				// imageUploads.redeem() throws before submission is created, leaving the
+				// preflight callback in the set indefinitely.
+				requesterPreflights.delete(cancelPreflight);
+				if (requesterPreflights.size === 0 && pendingPreflights.get(connectionId) === requesterPreflights)
+					pendingPreflights.delete(connectionId);
+			}
+			void submission?.then(
+				() => {
+					requesterPreflights.delete(cancelPreflight);
+					if (requesterPreflights.size === 0 && pendingPreflights.get(connectionId) === requesterPreflights)
+						pendingPreflights.delete(connectionId);
+				},
+				() => {
+					requesterPreflights.delete(cancelPreflight);
+					if (requesterPreflights.size === 0 && pendingPreflights.get(connectionId) === requesterPreflights)
+						pendingPreflights.delete(connectionId);
+				},
+			);
 		}
 	};
 	const terminalAbort = async (
@@ -3895,20 +4004,33 @@ function createControlSurface(
 							code: "idempotency_conflict",
 						});
 					const persisted = stored(existing);
-					if (existing.turnDisposition === "stopped")
+					if (existing.turnDisposition === "stopped") {
+						const isPrefCancelled = existing.ownedWorkDisposition === "not_requested";
+						const isPreflightPath =
+							isPrefCancelled || (scope === "turn" && existing.ownedWorkDisposition === "uncertain");
 						return {
 							ok: true,
 							selection: scope,
 							turn: "stopped",
 							...(scope === "owned"
 								? {
-										ownedWork: existing.ownedWorkDisposition === "stopped" ? "stopped" : "uncertain",
+										ownedWork: isPrefCancelled
+											? "stopped"
+											: existing.ownedWorkDisposition === "stopped"
+												? "stopped"
+												: "uncertain",
 										automaticDelivery: "none",
 										resumeOnOwnedCompletion: false,
 									}
 								: { ownedWork: "left_running", automaticDelivery: "enabled", resumeOnOwnedCompletion: true }),
+							...(isPreflightPath
+								? {
+										reason: isPrefCancelled ? "preflight_cancelled" : "worker_unsettled",
+									}
+								: {}),
 							replay: persisted,
 						};
+					}
 					if (existing.turnDisposition === "no_effect")
 						return {
 							ok: true,
@@ -3961,23 +4083,35 @@ function createControlSurface(
 								code: "idempotency_conflict",
 							});
 						return tombstone.turnDisposition === "stopped"
-							? {
-									ok: true,
-									selection: scope,
-									turn: "stopped",
-									...(scope === "owned"
-										? {
-												ownedWork: tombstone.ownedWorkDisposition === "stopped" ? "stopped" : "uncertain",
-												automaticDelivery: "none",
-												resumeOnOwnedCompletion: false,
-											}
-										: {
-												ownedWork: "left_running",
-												automaticDelivery: "enabled",
-												resumeOnOwnedCompletion: true,
-											}),
-									replay: stored(tombstone),
-								}
+							? (() => {
+									const isPrefCancelled = tombstone.ownedWorkDisposition === "not_requested";
+									const isPreflightPath =
+										isPrefCancelled || (scope === "turn" && tombstone.ownedWorkDisposition === "uncertain");
+									return {
+										ok: true,
+										selection: scope,
+										turn: "stopped",
+										...(scope === "owned"
+											? {
+													ownedWork: isPrefCancelled
+														? "stopped"
+														: tombstone.ownedWorkDisposition === "stopped"
+															? "stopped"
+															: "uncertain",
+													automaticDelivery: "none",
+													resumeOnOwnedCompletion: false,
+												}
+											: {
+													ownedWork: "left_running",
+													automaticDelivery: "enabled",
+													resumeOnOwnedCompletion: true,
+												}),
+										...(isPreflightPath
+											? { reason: isPrefCancelled ? "preflight_cancelled" : "worker_unsettled" }
+											: {}),
+										replay: stored(tombstone),
+									};
+								})()
 							: tombstone.turnDisposition === "no_effect"
 								? {
 										ok: true,
@@ -4226,9 +4360,27 @@ function createControlSurface(
 			// of this abort — only the callbacks present when it was admitted are
 			// its to cancel, mirroring the full-bus capture (review thread P1).
 			const admittedRequesterPreflights = new Set(requesterPreflights ?? []);
+			let preflightsCancelledByAbort = false;
 			const cancelRequesterPreflights = () => {
-				for (const cancel of [...admittedRequesterPreflights]) cancel();
-				if (admittedRequesterPreflights.size > 0) {
+				let actualCancellations = 0;
+				for (const cancel of [...admittedRequesterPreflights]) {
+					if (cancel()) {
+						actualCancellations++;
+					}
+				}
+				if (actualCancellations > 0) {
+					// Issue #7853: Check if ANY cancellation record for this requester has
+					// started execution. If so, we can't be certain the specific invocation
+					// being aborted had its preflight cancelled—only mark stopped if the
+					// requester's cancellations are all pre-execution and we have no other
+					// active submissions with started execution on this connection.
+					const requesterCancellations = [...acceptedQueueCancellations.values()].filter(
+						r => r.connectionId === abortingConnectionId,
+					);
+					const hasStartedExecution = requesterCancellations.some(r => r.ExecutionStarted === true);
+					if (!hasStartedExecution) {
+						preflightsCancelledByAbort = true;
+					}
 					// Remove the admitted callbacks from the live set so a preflight
 					// added by a LATER submission is untouched by this abort (and the
 					// bucket cleanup below reflects what actually remains).
@@ -4570,16 +4722,23 @@ function createControlSurface(
 			steeringSnapshotConsumed = proof.status === "settled";
 			if (proof.status !== "settled" || proof.terminalScope === undefined) {
 				removeTerminalPublicationWaiter();
+				// Issue #7853: if preflights were successfully cancelled, the prompt never
+				// actually started execution, so the abort is effective. Settle as stopped
+				// instead of uncertain.
+				const turnValue = preflightsCancelledByAbort ? "stopped" : "uncertain";
+				const reason = preflightsCancelledByAbort ? "preflight_cancelled" : "worker_unsettled";
 				const result = {
 					ok: true,
 					selection: scope,
-					turn: "uncertain",
-					ownedWork: scope === "turn" ? "left_running" : "uncertain",
+					turn: turnValue,
+					ownedWork: scope === "turn" ? "left_running" : preflightsCancelledByAbort ? "stopped" : "uncertain",
 					automaticDelivery: scope === "turn" ? "enabled" : "none",
 					resumeOnOwnedCompletion: scope === "turn",
-					reason: "worker_unsettled",
+					reason,
 				};
-				const workerUnsettledPayloadHash = hashResult(result);
+				const payloadHash = hashResult(result);
+				const turnDisposition = preflightsCancelledByAbort ? "stopped" : "uncertain";
+				const ownedWorkDisposition = preflightsCancelledByAbort ? "not_requested" : "uncertain";
 				await transactBoundedTerminalScopes(scopes =>
 					scopes.map(record =>
 						(keyHash
@@ -4588,10 +4747,10 @@ function createControlSurface(
 						record.turnDisposition === "pending"
 							? {
 									...record,
-									turnDisposition: "uncertain",
-									ownedWorkDisposition: "uncertain",
-									responsePayloadHash: workerUnsettledPayloadHash,
-									replayPayloadHash: replayShapedHash(record, result, workerUnsettledPayloadHash),
+									turnDisposition,
+									ownedWorkDisposition,
+									responsePayloadHash: payloadHash,
+									replayPayloadHash: replayShapedHash(record, result, payloadHash),
 									terminalAt: Date.now(),
 								}
 							: record,
@@ -4741,22 +4900,38 @@ function createControlSurface(
 		expectedSdkRunToken?: string,
 		expectedPromptHandle?: string | null,
 	) => {
-		const dispatch = () =>
-			sendSdkUserMessage(text, {
+		const requesterConnectionId = sdkControlRequesterContext.getStore();
+		// A steer carries a run capability minted from its own correlation, as a prompt does, so the
+		// session treats it as a remote client's message. Admitted into a running run it joins that
+		// run as before, without taking the run's SDK ownership. When it cannot be admitted (no run is
+		// live) or the run ends before taking it, it becomes a run of its own: that run is the steer's,
+		// owned and terminalized under the steer's correlation like a promoted prompt.
+		const dispatch = (correlation: InvocationCorrelation) => {
+			const sdkRunToken = `${correlation.commandId}:${correlation.turnId}`;
+			return sendSdkUserMessage(text, {
 				deliverAs: "steer",
+				sdkRunCapability: createSdkRunCapability(sdkRunToken),
+				onQueuedPromoted: promotion => {
+					if (promotion?.startsOwnRun !== true || promotion.removed) return;
+					// Bound to its owner only now, as the run it starts begins: an admitted steer's token
+					// never reaches a run, so it is never registered.
+					onAccepted("steer", correlation, requesterConnectionId, false, sdkRunToken);
+					void onPromotedTurn?.("steer", correlation, requesterConnectionId, sdkRunToken, promotion);
+				},
 				...(expectedSdkRunToken === undefined ? {} : { expectedSdkRunToken }),
 				...(expectedPromptHandle === undefined ? {} : { expectedPromptHandle }),
 			});
+		};
 		if (clientRef === undefined) {
 			const correlation = newCorrelation();
-			await dispatch();
+			await dispatch(correlation);
 			return { accepted: true, ...correlation };
 		}
 		const durable = steerReconciliation;
 		const reservation = await durable.reserveSteer(clientRef, text);
 		if (reservation.replay) return { accepted: reservation.result.status === "accepted", ...reservation.result };
 		try {
-			await dispatch();
+			await dispatch({ commandId: reservation.result.commandId, turnId: reservation.result.turnId });
 		} catch (error) {
 			const settled = await durable.settleSteer(clientRef, "rejected", error);
 			if (expectedSdkRunToken !== undefined) throw error;
@@ -4858,8 +5033,10 @@ function createControlSurface(
 			const ownedPreflights = connectionId === undefined ? [] : [...(pendingPreflights.get(connectionId) ?? [])];
 			// Capture both phases before cancellation or any awaited terminal work:
 			// acceptance can settle its callback before agent_start owns the run.
-			for (const cancel of ownedPreflights) cancel();
-			let cancelledAdmission = ownedPreflights.length > 0;
+			let cancelledAdmission = false;
+			for (const cancel of ownedPreflights) {
+				if (cancel()) cancelledAdmission = true;
+			}
 			for (const request of ownedAdmissions) {
 				if (request.disposition !== "preflight" || request.controller.signal.aborted) continue;
 				request.controller.abort();
@@ -4964,6 +5141,7 @@ function createControlSurface(
 		preferenceControl: (operation, input) => typed(operation, input),
 
 		authorizationControl: (operation, input) => typed(operation, input),
+		providerSetupControl: (operation, input) => typed(operation, input),
 		operatorControl: (operation, input) => typed(operation, input),
 		activityControl: (operation, input) => typed(operation, input),
 		sideControl: (operation, input) => typed(operation, input),
@@ -6009,6 +6187,14 @@ export function createSdkSessionRuntimeExtension(api: ExtensionAPI, options: Cre
 				else current.deadlineManager.onRunStarted(entry.correlation);
 			}
 			transitions = drained.map(({ kind, correlation }) => ({ kind, correlation }));
+			// Mark submissions as having started execution so cancelPreflight can distinguish
+			// preflight cancellations (which succeed) from aborts after agent_start (which don't).
+			for (const { correlation } of transitions) {
+				const cancellationRecord = acceptedQueueCancellations.get(`${correlation.commandId}:${correlation.turnId}`);
+				if (cancellationRecord) {
+					cancellationRecord.ExecutionStarted = true;
+				}
+			}
 		} else {
 			// Pair this agent_end with the oldest unmatched start. A delayed
 			// aborted-turn end that lands after a successor agent_start must
@@ -8381,7 +8567,6 @@ export function createSdkSessionRuntimeExtension(api: ExtensionAPI, options: Cre
 			// a failed startup attempt holds the backoff like a failed recovery registration.
 			const armBrokerRecovery = (): void => {
 				if (brokerRecoveryStopped) return;
-				if (!brokerRegistered) brokerRecoveryBackoff.recordFailure(options.agentDir);
 				startBrokerRecovery();
 			};
 			if (options.brokerRegistrationRequired) armBrokerRecovery();

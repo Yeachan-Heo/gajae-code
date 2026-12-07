@@ -18,7 +18,7 @@ import {
 	taskParametersForSession,
 } from "./session-descriptions";
 import { TOOL_CATALOG, type ToolCatalogEntry } from "./tool-catalog.generated";
-import { ToolError } from "./tool-errors";
+import { ToolAbortError, ToolError } from "./tool-errors";
 
 export interface ToolDescriptorMetadata {
 	readonly name: string;
@@ -160,6 +160,16 @@ export class LazyAgentTool implements AgentTool<any, any, any> {
 	 */
 	readonly materialize = async (): Promise<AgentTool<any, any, any>> => await this.#get();
 
+	/**
+	 * The implementation a facade dispatches to, loaded if needed; any other value
+	 * is returned unchanged. The private brand decides what a facade is, so a
+	 * look-alike cannot name an implementation it does not run, which the
+	 * overridable `materialize` property could.
+	 */
+	static async implementationOf(tool: unknown): Promise<unknown> {
+		return typeof tool === "object" && tool !== null && #loadGeneration in tool ? await tool.#get() : tool;
+	}
+
 	get name(): string {
 		return this.#tool?.name ?? this.descriptor.metadata.name;
 	}
@@ -262,6 +272,9 @@ export class LazyAgentTool implements AgentTool<any, any, any> {
 
 	readonly execute: AgentTool<any, any, any>["execute"] = async (...args) => {
 		const tool = await this.#get();
+		// Lazy loading can await; a call cancelled meanwhile must not start the tool.
+		const signal = args[2];
+		if (signal?.aborted) throw new ToolAbortError();
 		return tool.execute.call(tool, ...args);
 	};
 }
