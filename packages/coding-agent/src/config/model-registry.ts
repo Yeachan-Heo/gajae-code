@@ -5442,6 +5442,14 @@ export class ModelRegistry {
 		// is fresh. For expired or expiring OAuth credentials, trigger a refresh so
 		// discovery can proceed with valid credentials. The token is only needed if the
 		// dynamic fetch fires (cache miss), and failures there are handled gracefully.
+		// When using online-if-uncached strategy, defer refresh until a cache miss
+		// actually requires dynamic discovery. Refreshing preemptively within the
+		// 60-second skew before cache strategy evaluation can break discovery when:
+		// (1) a fresh cache exists (no network needed), and (2) the refresh endpoint
+		// is unavailable. For other strategies (online, offline, etc), refresh
+		// preemptively so network discovery proceeds with valid credentials.
+		// Keep credential selection tied to the actually-resolved account identity;
+		// use the same credential row throughout peek and postrefresh validation.
 		const peekKey = async (descriptor: { providerId: string }) => {
 			try {
 				const configurationGeneration = this.authStorage.getProviderConfigurationGeneration(
@@ -5466,11 +5474,15 @@ export class ModelRegistry {
 								owner: this.#authStorageConfigOwner,
 							})
 						: undefined;
-				// When OAuth token is expired, refresh it so discovery can proceed with valid
-				// credentials. For fresh tokens, use cheap peek without refresh.
-				// Never refresh for offline strategy, which must not make network calls.
+				// When using online-if-uncached strategy, never refresh preemptively.
+				// For other strategies, trigger refresh for expired or expiring OAuth credentials
+				// so discovery can proceed with valid credentials.
 				let refreshOAuth = false;
-				if (strategy !== "offline" && this.authStorage.hasOAuth(descriptor.providerId)) {
+				if (
+					strategy !== "offline" &&
+					strategy !== "online-if-uncached" &&
+					this.authStorage.hasOAuth(descriptor.providerId)
+				) {
 					const oauthCred = this.authStorage.getOAuthCredential(descriptor.providerId, credentialSessionId, {
 						owner: this.#authStorageConfigOwner,
 					});
