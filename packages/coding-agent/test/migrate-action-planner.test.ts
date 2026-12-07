@@ -6,6 +6,7 @@ import { planMigration } from "../src/migrate/action-planner";
 import { executeActions } from "../src/migrate/executor";
 import type {
 	AdapterResult,
+	AgentCandidate,
 	HookCandidate,
 	McpCandidate,
 	MigrateDestinations,
@@ -68,6 +69,17 @@ async function writeDestSkill(slug: string, frontmatter: string): Promise<void> 
 	const dir = path.join(dest.skillsDir, slug);
 	await fs.mkdir(dir, { recursive: true });
 	await fs.writeFile(path.join(dir, "SKILL.md"), `---\n${frontmatter}\n---\nbody`, "utf-8");
+}
+async function writeDestAgent(name: string, frontmatter: string): Promise<void> {
+	await fs.mkdir(dest.agentsDir, { recursive: true });
+	await fs.writeFile(path.join(dest.agentsDir, `${name}.md`), `---\n${frontmatter}\n---\nbody`, "utf-8");
+}
+function agent(
+	name: string,
+	content = `---\ndescription: d\n---\nbody`,
+	warnings: string[] = [],
+): AgentCandidate {
+	return { source: "claude-code", name, content, warnings };
 }
 
 describe("planMigration — MCP", () => {
@@ -902,5 +914,76 @@ describe("executeActions — hook destination safety", () => {
 		} finally {
 			await fs.rm(outside, { recursive: true, force: true });
 		}
+	});
+});
+
+describe("planMigration — agents", () => {
+	test("fresh import is `imported` with prefixed name when protected-role collision", async () => {
+		const { actions } = await planMigration({
+			results: [result({ agentCandidates: [agent("executor", `---\nname: executor\ndescription: An executor agent\n---\nbody`)] })],
+			destinations: dest,
+			force: false,
+		});
+		expect(actions).toHaveLength(1);
+		// Should create with prefixed name to avoid shadowing bundled executor
+		expect(actions[0]).toMatchObject({
+			type: "agent",
+			name: "claude-code-executor",
+			operation: "create",
+			status: "imported",
+		});
+	});
+
+	test("existing agent with stale protected-role frontmatter is repaired on normal rerun", async () => {
+		// Simulate a base-version migration that created an agent file with protected-role name
+		await writeDestAgent("claude-code-executor", "name: executor\ndescription: Old executor agent\n");
+
+		// Run a normal (non-force) migration
+		const { actions } = await planMigration({
+			results: [result({ agentCandidates: [agent("executor", `---\nname: executor\ndescription: New executor agent\n---\nbody`)] })],
+			destinations: dest,
+			force: false,
+		});
+
+		expect(actions).toHaveLength(1);
+		// Should update the file to fix the protected-role frontmatter
+		expect(actions[0]).toMatchObject({
+			type: "agent",
+			name: "claude-code-executor",
+			operation: "update",
+			status: "updated",
+			reason: "repaired legacy protected-role frontmatter",
+		});
+
+		// Verify that the frontmatter is rewritten
+		const updateAction = actions[0];
+		if (updateAction.type === "agent" && updateAction.agent) {
+			const content = updateAction.agent.content;
+			const fm = content.split("---")[1]; // Extract frontmatter
+			// Should have the new name, not the old protected role name
+			expect(fm).toContain("name: claude-code-executor");
+			expect(fm).not.toContain("name: executor");
+		}
+	});
+
+	test("existing agent without protected-role frontmatter is skipped on normal rerun", async () => {
+		// Write an existing agent file with a non-protected name
+		await writeDestAgent("my-agent", "name: my-agent\ndescription: Custom agent\n");
+
+		// Run a normal migration
+		const { actions } = await planMigration({
+			results: [result({ agentCandidates: [agent("my-agent", `---\nname: my-agent\ndescription: Custom agent\n---\nbody`)] })],
+			destinations: dest,
+			force: false,
+		});
+
+		expect(actions).toHaveLength(1);
+		// Should skip the existing file
+		expect(actions[0]).toMatchObject({
+			type: "agent",
+			name: "my-agent",
+			operation: "skip",
+			status: "skipped_exists",
+		});
 	});
 });

@@ -950,7 +950,36 @@ export async function planMigration(input: PlanInput): Promise<PlanOutput> {
 			}
 
 			if (exists && !input.force) {
-				actions.push({ ...base, operation: "skip", status: "skipped_exists" });
+				// Check if the existing file has stale protected-role frontmatter that needs repair
+				let needsRepair = false;
+				try {
+					const existingContent = await fs.readFile(destination, "utf-8");
+					const { frontmatter: existingFrontmatter } = parseFrontmatter(existingContent, { level: "off" });
+					const existingName = typeof existingFrontmatter.name === "string" ? existingFrontmatter.name : "";
+					// If the existing file declares a protected role name, it's legacy from a base migration
+					// and needs repair to match the new prefixed name
+					if (PROTECTED_AGENT_NAMES.has(existingName)) {
+						needsRepair = true;
+					}
+				} catch (error) {
+					// If we can't read the file, play it safe and skip
+					if (!isEnoent(error)) {
+						// Unexpected error reading the file
+					}
+				}
+
+				if (needsRepair) {
+					// Update the file to fix the protected-role frontmatter
+					actions.push({
+						...base,
+						operation: "update",
+						status: "updated",
+						reason: "repaired legacy protected-role frontmatter",
+						agent: { content: agentContent },
+					});
+				} else {
+					actions.push({ ...base, operation: "skip", status: "skipped_exists" });
+				}
 			} else {
 				actions.push({
 					...base,
