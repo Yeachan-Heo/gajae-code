@@ -18364,8 +18364,8 @@ export class AgentSession {
 				};
 				await this.invokeSkill(invocation.skill.name, invocation.args, skillOptions);
 				// Preserve plan-mode enforcement for inline skill invocations (review P2 #7321).
-				// Only enforce immediately if the skill is not being queued as a follow-up or steer;
-				// if queued, the skill will enforce after it completes.
+				// A queued (followUp/steer) skill has not run yet; the last assistant message belongs to the
+				// active predecessor turn, so enforcing here would judge the wrong turn.
 				if (!options?.synthetic && !options?.streamingBehavior) {
 					await this.#enforcePlanModeToolDecision();
 				}

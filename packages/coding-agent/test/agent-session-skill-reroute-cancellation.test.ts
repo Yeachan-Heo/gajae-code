@@ -901,30 +901,66 @@ test.serial(
 	},
 );
 
-test.serial("F4: plan-mode enforcement does not run when inline skill is queued with streamingBehavior", async () => {
-	tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "gjc-plan-mode-queue-"));
+async function startActiveTurnWithFixtureSkill(options: { planMode: boolean }) {
+	tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "gjc-queued-inline-skill-"));
 	const model = getBundledModel("anthropic", "claude-sonnet-4-5")!;
 	authStorage = await AuthStorage.create(path.join(tempDir, "auth.db"));
 	authStorage.setRuntimeApiKey("anthropic", "test-key");
 	const modelRegistry = new ModelRegistry(authStorage, path.join(tempDir, "models.yml"));
-
-	// Use mock model to avoid hanging on model calls
-	const mockModel = createMockModel({
-		// Skill response - no ask/resolve, so plan-mode would be triggered if not queued
-		responses: [{ content: ["skill handled"] }],
+	const activeTurnStarted = Promise.withResolvers<void>();
+	const activeTurnRelease = Promise.withResolvers<void>();
+	const askTool = makeTool("ask");
+	const resolveTool = makeTool("resolve");
+	const mock = createMockModel({
+		responses: [
+			async () => {
+				activeTurnStarted.resolve();
+				await activeTurnRelease.promise;
+				return { content: ["active turn complete"] };
+			},
+			{ content: ["skill follow-up complete"] },
+			{ content: ["plan reminder complete"] },
+		],
 	});
-
 	const agent = new Agent({
 		getApiKey: () => "test-key",
-		initialState: { model, systemPrompt: ["Test"], tools: [] },
-		streamFn: mockModel.stream,
+		initialState: {
+			model,
+			systemPrompt: ["Test"],
+			tools: [askTool, resolveTool],
+			// A completed predecessor answer that did not call ask/resolve.
+			messages: [
+				{ role: "user", content: [{ type: "text", text: "earlier" }], attribution: "user", timestamp: 1 },
+				{
+					role: "assistant",
+					content: [{ type: "text", text: "earlier answer" }],
+					api: model.api,
+					provider: model.provider,
+					model: model.id,
+					usage: {
+						input: 0,
+						output: 0,
+						cacheRead: 0,
+						cacheWrite: 0,
+						totalTokens: 0,
+						cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+					},
+					stopReason: "stop",
+					timestamp: 2,
+				},
+			] as never,
+		},
+		streamFn: mock.stream,
 	});
-
 	session = new AgentSession({
 		agent,
 		sessionManager: createLifecycleIndependentSessionManager(),
 		settings: Settings.isolated({ "compaction.enabled": false }),
 		modelRegistry,
+		toolRegistry: new Map([
+			[askTool.name, askTool],
+			[resolveTool.name, resolveTool],
+		]),
 		skills: [
 			{
 				name: "fixture-skill",
@@ -936,94 +972,51 @@ test.serial("F4: plan-mode enforcement does not run when inline skill is queued 
 			},
 		],
 	});
+	if (options.planMode) session.setPlanModeState({ enabled: true, planFilePath: path.join(tempDir, "plan.md") });
+	const activePrompt = session.prompt("active turn");
+	await activeTurnStarted.promise;
+	return { session, activePrompt, release: () => activeTurnRelease.resolve() };
+}
 
-	session.setPlanModeState({ enabled: true, planFilePath: path.join(tempDir, "plan.md") });
-
-	// When submitting an inline skill with streamingBehavior,
-	// plan-mode enforcement is skipped (deferred until after the queued skill runs)
-	// The fix ensures that the enforcement condition checks !options?.streamingBehavior
-	await session.prompt("/skill:fixture-skill test", { streamingBehavior: "followUp" });
-
-	// With streamingBehavior, the prompt should be called only once (for the skill)
-	// Without streamingBehavior, it would be called twice (skill + enforcement prompt)
-	// The fact that we complete without hanging confirms the queuing path worked
-	vi.restoreAllMocks();
-});
-
-test.serial("F5: aborting after inline-skill queue admission cancels the queued skill before execution", async () => {
-	tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "gjc-skill-abort-queue-"));
-	const model = getBundledModel("anthropic", "claude-sonnet-4-5")!;
-	authStorage = await AuthStorage.create(path.join(tempDir, "auth.db"));
-	authStorage.setRuntimeApiKey("anthropic", "test-key");
-	const modelRegistry = new ModelRegistry(authStorage, path.join(tempDir, "models.yml"));
-	const agent = new Agent({
-		getApiKey: () => "test-key",
-		initialState: { model, systemPrompt: ["Test"], tools: [] },
-	});
-	session = new AgentSession({
-		agent,
-		sessionManager: createLifecycleIndependentSessionManager(),
-		settings: Settings.isolated(),
-		modelRegistry,
-		skills: [
-			{
-				name: "fixture-skill",
-				description: "Fixture skill",
-				filePath: "/tmp/fixture-skill/SKILL.md",
-				baseDir: "/tmp/fixture-skill",
-				source: "test",
-			},
-		],
-	});
-
-	const controller = new AbortController();
-	const skillCancelled = Promise.withResolvers<void>();
-
-	// Mock invokeSkill to verify it respects preflight cancellation
-	vi.spyOn(session, "invokeSkill").mockImplementation(async (_name, _args, options) => {
-		const signal = options?.preflightSignal;
-		if (!signal) throw new Error("missing preflight signal");
-
-		if (signal.aborted) {
-			throw Object.assign(new Error("Skill cancelled before execution"), { code: "abort" });
-		}
-
-		// Wait for cancellation
-		const cancellationPromise = Promise.withResolvers<never>();
-		signal.addEventListener(
-			"abort",
-			() => {
-				skillCancelled.resolve();
-				cancellationPromise.reject(Object.assign(new Error("Skill cancelled before execution"), { code: "abort" }));
-			},
-			{ once: true },
-		);
-
+test.serial(
+	"F4: queuing an inline skill behind an active turn does not enforce plan mode on the predecessor",
+	async () => {
+		const active = await startActiveTurnWithFixtureSkill({ planMode: true });
 		try {
-			await cancellationPromise.promise;
-		} catch (error) {
-			if ((error as { code?: string }).code === "abort") {
-				throw error;
-			}
+			const prompt = vi.spyOn(active.session, "prompt");
+			await active.session.prompt("Please handle /skill:fixture-skill now", { streamingBehavior: "followUp" });
+
+			expect(prompt).toHaveBeenCalledTimes(1);
+			expect(active.session.agent.snapshotFollowUp()).toHaveLength(1);
+		} finally {
+			active.release();
+			await active.activePrompt;
+			await active.session.waitForIdle();
 		}
+	},
+);
 
-		return { name: _name, path: "/tmp/fixture-skill/SKILL.md", args: _args };
-	});
+test.serial("F5: aborting after inline-skill queue admission removes the queued skill before it runs", async () => {
+	const active = await startActiveTurnWithFixtureSkill({ planMode: false });
+	const controller = new AbortController();
+	try {
+		await active.session.prompt("Please handle /skill:fixture-skill now", {
+			streamingBehavior: "followUp",
+			preflightSignal: controller.signal,
+			onPreflightAcceptCommit: () => {},
+		});
+		expect(active.session.agent.snapshotFollowUp()).toHaveLength(1);
 
-	// Submit inline skill with streamingBehavior and abort signal
-	// The skill will listen to the preflight signal for cancellation
-	const promptPromise = session.prompt("/skill:fixture-skill test", {
-		streamingBehavior: "followUp",
-		preflightSignal: controller.signal,
-	});
-
-	// Give it a moment to queue
-	await Bun.sleep(50);
-
-	// Abort the signal after admission but before execution
-	controller.abort();
-
-	// The skill should be cancelled due to the abort signal
-	await expect(promptPromise).rejects.toThrow("Skill cancelled before execution");
-	vi.restoreAllMocks();
+		controller.abort();
+		await Bun.sleep(0);
+		expect(active.session.agent.snapshotFollowUp()).toHaveLength(0);
+	} finally {
+		active.release();
+		await active.activePrompt;
+		await active.session.waitForIdle();
+	}
+	const ranSkill = active.session.messages.some(
+		message => message.role === "custom" && JSON.stringify(message.content).includes("Fixture skill body"),
+	);
+	expect(ranSkill).toBe(false);
 });
