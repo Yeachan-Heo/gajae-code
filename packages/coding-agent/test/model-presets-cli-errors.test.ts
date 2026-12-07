@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, test, vi } from "bun:test";
 import * as crypto from "node:crypto";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
@@ -63,11 +63,16 @@ describe("model-presets CLI failure reporting", () => {
 		expect(process.exitCode).toBe(2);
 	});
 
-	test("reports a corrupt cache state when refreshing rather than throwing", async () => {
+	test("reports a failed refresh of an unreadable cache as one stderr line rather than throwing", async () => {
 		const agentDir = await createAgentDir("gjc-presets-cli-");
 		const statePath = path.join(agentDir, "model-presets", "state.json");
 		await Bun.write(statePath, "not-json{");
 		await Bun.write(path.join(agentDir, "model-presets", "state.backup.json"), "not-json{");
+		// Refresh quarantines unreadable state and refetches; keep the refetch offline so it fails.
+		const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation((async () => {
+			throw new TypeError("network unreachable");
+		}) as unknown as typeof fetch);
+		disposers.push(() => fetchSpy.mockRestore());
 		const captured = captureProcess();
 
 		await expect(runModelPresetsCommand({ action: "refresh", agentDir })).resolves.toBeUndefined();
