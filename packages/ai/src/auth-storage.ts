@@ -5087,6 +5087,8 @@ export class AuthStorage {
 			organizationId: credential.organizationId,
 			organizationName: credential.organizationName,
 			mcpBinding: credential.mcpBinding,
+			dpopKey: credential.dpopKey,
+			dpopNonce: credential.dpopNonce,
 		};
 	}
 
@@ -5104,6 +5106,8 @@ export class AuthStorage {
 			organizationId: refreshed.organizationId ?? credential.organizationId,
 			organizationName: refreshed.organizationName ?? credential.organizationName,
 			mcpBinding: credential.mcpBinding,
+			dpopKey: credential.dpopKey,
+			dpopNonce: (refreshed as unknown as { dpopNonce?: string }).dpopNonce ?? credential.dpopNonce,
 		};
 	}
 
@@ -6998,6 +7002,8 @@ export class AuthStorage {
 								organizationId: claim.credential.organizationId,
 								organizationName: claim.credential.organizationName,
 								mcpBinding: claim.credential.mcpBinding,
+								dpopKey: claim.credential.dpopKey,
+								dpopNonce: claim.credential.dpopNonce,
 								persistedByLease: true,
 							};
 						}

@@ -674,6 +674,34 @@ export function stream<TApi extends Api>(
 		case "google-generative-ai":
 			return streamGoogle(model as Model<"google-generative-ai">, context, adapterProviderOptions, onStreamCreated);
 
+		case "google-gemini-cli":
+			return streamFromLazyImport(
+				async () => {
+					const { streamGoogleGeminiCli } = await import("./providers/google-gemini-cli");
+					return streamGoogleGeminiCli(
+						model as Model<"google-gemini-cli">,
+						context,
+						adapterProviderOptions as any,
+					);
+				},
+				options?.signal,
+				onStreamCreated,
+			);
+
+		case "google-interactions":
+			return streamFromLazyImport(
+				async () => {
+					const { streamGoogleInteractions } = await import("./providers/google-interactions");
+					return streamGoogleInteractions(
+						model as Model<"google-interactions">,
+						context,
+						adapterProviderOptions as any,
+					);
+				},
+				options?.signal,
+				onStreamCreated,
+			);
+
 		case "ollama-chat":
 			return streamOllama(
 				model as Model<"ollama-chat">,
@@ -1540,6 +1568,18 @@ function mapOptionsForApi<TApi extends Api>(
 				toolChoice: mapGoogleToolChoice(options?.toolChoice),
 			});
 		}
+
+		case "google-gemini-cli":
+			return castApi<"google-gemini-cli">({
+				...base,
+				toolChoice: mapGoogleToolChoice(options?.toolChoice),
+			});
+
+		case "google-interactions":
+			return castApi<"google-interactions">({
+				...base,
+				toolChoice: mapGoogleToolChoice(options?.toolChoice),
+			});
 
 		case "google-vertex": {
 			// Explicitly disable thinking when reasoning is not specified or model doesn't support it

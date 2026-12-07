@@ -98,7 +98,7 @@ export function calculateRateLimitBackoffMs(reason: RateLimitReason): number {
 // required for this model."); retrying the same account never succeeds, another account can.
 // "Third-party quota reached ... Resets in 2h5m" (Antigravity) is a durable account quota, not a throttle.
 const USAGE_LIMIT_PATTERN =
-	/usage.?limit|usage_limit_reached|usage_not_included|limit_reached|model.?limit|model_limit_reached|message.?limit|message_limit_reached|limit for this model|weekly\/monthly\s+limit\s+exhausted|quota.?exceeded|quota.?reached|out_of_credits|credits_required|usage credits are required|request would exceed your account.?s rate limit|resource has been exhausted[^\n]*(?:quota|limit)/i;
+	/usage.?limit|usage_limit_reached|usage_not_included|limit_reached|model.?limit|model_limit_reached|message.?limit|message_limit_reached|limit for this model|daily.?limit|weekly\/monthly\s+limit\s+exhausted|quota.?exceeded|quota.?reached|out_of_credits|credits_required|usage credits are required|request would exceed your account.?s rate limit|resource has been exhausted[^\n]*(?:quota|limit)/i;
 export function isUsageLimitError(errorMessage: string): boolean {
 	return USAGE_LIMIT_PATTERN.test(errorMessage);
 }

@@ -58,6 +58,8 @@ export const oauthCredentialSchema = z
 		organizationId: z.string().optional(),
 		organizationName: z.string().optional(),
 		mcpBinding: mcpOAuthBindingSchema.optional(),
+		dpopKey: z.any().optional(), // EcPrivateJwk from google-ai-ultra provider
+		dpopNonce: z.string().optional(),
 	})
 	.strict();
 
