@@ -498,7 +498,7 @@ function relativeToMigrationTop(relativePath: string, top: string): string {
 
 function legacyContentForTop(manifest: readonly LegacyEntrySnapshot[], top: string): MigrationContentEntry[] {
 	return manifest
-		.filter(entry => entry.relativePath === top || entry.relativePath.startsWith(`${top}${path.sep}`))
+		.filter(entry => entry.relativePath === top || entry.relativePath.startsWith(`${top}/`))
 		.map(entry => ({
 			relativePath: relativeToMigrationTop(entry.relativePath, top),
 			kind: entry.digest === undefined ? "directory" : "file",
@@ -847,14 +847,41 @@ async function writeMigrationMarker(marker: string, value: string): Promise<void
 
 function previousManagedLocalRoot(options: LocalProtocolOptions): string | null {
 	if (options.isManagedDestination?.() === false || !options.getSessionId?.()) return null;
-	let temporaryRoot: string;
+	const sessionId = safeSessionId(options);
+	const possibleRoots: string[] = [];
+
+	// Try current TMPDIR first
 	try {
-		temporaryRoot = fsSync.realpathSync(os.tmpdir());
+		const temporaryRoot = fsSync.realpathSync(os.tmpdir());
+		possibleRoots.push(path.join(temporaryRoot, "gjc-local", sessionId));
 	} catch (error) {
-		if (isEnoent(error)) return null;
-		throw error;
+		if (!isEnoent(error)) throw error;
 	}
-	return path.join(temporaryRoot, "gjc-local", safeSessionId(options));
+
+	// Try common fallback temporary directories on Unix-like systems
+	if (process.platform !== "win32") {
+		for (const dir of ["/tmp", "/var/tmp"]) {
+			try {
+				if (fsSync.lstatSync(dir).isDirectory()) {
+					possibleRoots.push(path.join(dir, "gjc-local", sessionId));
+				}
+			} catch (error) {
+				if (!isEnoent(error)) throw error;
+			}
+		}
+	}
+
+	// Check each possible root and return the first one that exists
+	for (const root of possibleRoots) {
+		try {
+			if (lstatIfPresentSync(root)) return root;
+		} catch (error) {
+			// If we get an error other than ENOENT, skip this root
+			if (!isEnoent(error)) throw error;
+		}
+	}
+
+	return null;
 }
 
 /** The pre-persistence root is kept as an exact-removal authority until its copy is verified. */

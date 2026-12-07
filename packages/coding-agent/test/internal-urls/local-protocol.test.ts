@@ -983,6 +983,109 @@ it("rejects oversized artifact-local files before buffering them", async () => {
 	});
 });
 
+it("migrates nested artifacts with forward-slash path separators in manifest", async () => {
+	// Regression test for issue P1: Windows migration can retire nested artifacts that were never copied.
+	// The fix ensures legacyContentForTop uses '/' instead of path.sep when filtering manifest entries,
+	// since manifest paths are stored with forward slashes.
+	await withTempDir(async sandbox => {
+		const agentDir = path.join(sandbox, "agent");
+		const artifactsDir = path.join(sandbox, "artifacts");
+		const sessionId = `nested-artifacts-${crypto.randomUUID()}`;
+		const localRoot = path.join(agentDir, "local", sessionId);
+
+		// Create artifacts with nested directory structure
+		const artifactsLocalRoot = path.join(artifactsDir, "local");
+		const nestedDir = path.join(artifactsLocalRoot, "handoffs");
+		await fs.mkdir(nestedDir, { recursive: true, mode: 0o700 });
+
+		// Create multiple nested files
+		await fs.writeFile(path.join(nestedDir, "file1.json"), JSON.stringify({ data: 1 }), { mode: 0o600 });
+		await fs.writeFile(path.join(nestedDir, "file2.json"), JSON.stringify({ data: 2 }), { mode: 0o600 });
+
+		// Create deeply nested structure
+		const deepDir = path.join(nestedDir, "deep", "nested", "path");
+		await fs.mkdir(deepDir, { recursive: true, mode: 0o700 });
+		await fs.writeFile(path.join(deepDir, "deep-file.json"), JSON.stringify({ deep: true }), { mode: 0o600 });
+
+		const options = {
+			getAgentDir: () => agentDir,
+			getArtifactsDir: () => artifactsDir,
+			getSessionId: () => sessionId,
+			isManagedDestination: () => true,
+		};
+
+		await initializeLocalRoot(options);
+
+		// Verify all nested files were migrated
+		const migratedHandoffs = path.join(localRoot, "handoffs");
+		const migratedDeep = path.join(migratedHandoffs, "deep", "nested", "path");
+
+		expect(await fs.readFile(path.join(migratedHandoffs, "file1.json"), "utf8")).toBe(JSON.stringify({ data: 1 }));
+		expect(await fs.readFile(path.join(migratedHandoffs, "file2.json"), "utf8")).toBe(JSON.stringify({ data: 2 }));
+		expect(await fs.readFile(path.join(migratedDeep, "deep-file.json"), "utf8")).toBe(JSON.stringify({ deep: true }));
+
+		// Verify source was retired
+		await expect(fs.lstat(artifactsLocalRoot)).rejects.toMatchObject({ code: "ENOENT" });
+
+		// Verify migration marker is set
+		const markerValue = await fs.readFile(path.join(localRoot, ".gjc-local-legacy-migrated-v1"), "utf8");
+		expect(["verified\n", "cleanup_pending\n"]).toContain(markerValue);
+	});
+});
+
+it.skipIf(process.platform === "win32")(
+	"finds legacy managed roots from /tmp or /var/tmp when TMPDIR changes",
+	async () => {
+		// Regression test for issue P2: Legacy managed roots are missed when TMPDIR changes between releases.
+		// The fix ensures previousManagedLocalRoot checks multiple possible temporary directories.
+		// This test verifies that roots created in standard locations (/tmp or /var/tmp) are found
+		// even if the process now uses a different TMPDIR.
+		await withTempDir(async sandbox => {
+			const agentDir = path.join(sandbox, "agent");
+			const sessionId = `tmpdir-fallback-${crypto.randomUUID()}`;
+
+			// Create legacy managed root in /tmp (a standard location)
+			const tmpManagedRoot = path.join("/tmp", "gjc-local", sessionId);
+			await fs.mkdir(tmpManagedRoot, { recursive: true, mode: 0o700 });
+			await fs.writeFile(path.join(tmpManagedRoot, "legacy-data.json"), JSON.stringify({ legacy: true }), {
+				mode: 0o600,
+			});
+
+			try {
+				const options = {
+					getAgentDir: () => agentDir,
+					getSessionId: () => sessionId,
+					isManagedDestination: () => true,
+				};
+
+				// Mock os.tmpdir() to return a different directory
+				// This simulates TMPDIR changing between releases
+				const nonStandardTmpDir = path.join(sandbox, "custom-tmp");
+				const tmpdirMock = vi.spyOn(os, "tmpdir").mockReturnValue(nonStandardTmpDir);
+				try {
+					// Initialize - should find the legacy root in /tmp despite TMPDIR change
+					await initializeLocalRoot(options);
+				} finally {
+					tmpdirMock.mockRestore();
+				}
+
+				const localRoot = resolveLocalRoot(options);
+
+				// Verify the legacy data was found and migrated despite TMPDIR change
+				expect(await fs.readFile(path.join(localRoot, "legacy-data.json"), "utf8")).toBe(
+					JSON.stringify({ legacy: true }),
+				);
+
+				// Verify the old root was retired
+				await expect(fs.lstat(tmpManagedRoot)).rejects.toMatchObject({ code: "ENOENT" });
+			} finally {
+				// Cleanup
+				await fs.rm(tmpManagedRoot, { recursive: true, force: true });
+			}
+		});
+	},
+);
+
 describe("LocalProtocolHandler", () => {
 	beforeEach(() => {
 		LocalProtocolHandler.resetOverrideForTests();
