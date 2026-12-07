@@ -2199,10 +2199,14 @@ function handleToolCallArgumentsDelta(
 	if (!currentBlock.jsonValidatorState) {
 		currentBlock.jsonValidatorState = createIncrementalJsonValidatorState();
 	}
-	currentBlock.argumentsComplete = updateIncrementalJsonValidatorState(
+	const delimiterCheckPassed = updateIncrementalJsonValidatorState(
 		currentBlock.jsonValidatorState,
 		currentBlock.partialJson,
 	);
+	// Delimiter balance is necessary but not sufficient: also validate that accumulated text is valid JSON
+	// to prevent malformed balanced arguments (e.g., {"a":1}junk) from being marked complete.
+	// This ensures transient-close salvage never emits non-object or malformed arguments.
+	currentBlock.argumentsComplete = delimiterCheckPassed && isCompleteJsonObject(currentBlock.partialJson);
 	currentBlock.arguments = parseStreamingJson(currentBlock.partialJson);
 	currentBlock.argumentsAuthoritative =
 		currentBlock.argumentsAuthoritative || (currentBlock.argumentsComplete && delta.trim().length > 0);
