@@ -17,6 +17,7 @@ import {
 	clearAll,
 	getCached,
 	getOrFetchView,
+	MAX_CACHED_PR_DIFF_CHARS,
 	openDb,
 	putCached,
 	resetForTests as resetCacheForTests,
@@ -48,6 +49,17 @@ afterEach(async () => {
 	}
 	vi.restoreAllMocks();
 	await fs.rm(tempDir, { recursive: true, force: true });
+});
+
+it("does not scrub or cache a PR diff above the size bound and drops the stale row", () => {
+	const row = { repo: TEST_REPO, kind: "pr-diff" as const, number: 91, includeComments: false };
+	const small = ["diff --git a/a b/a", "--- a/a", "+++ b/a", "@@ -0,0 +1 @@", "+ok", ""].join("\n");
+	putCached({ ...row, payload: { unified: small, files: [] }, rendered: small });
+	expect(getCached(row.repo, row.kind, row.number, false)?.rendered).toBe(small);
+
+	const oversized = `${small}+${"x".repeat(MAX_CACHED_PR_DIFF_CHARS)}\n`;
+	putCached({ ...row, payload: { unified: oversized, files: [] }, rendered: oversized });
+	expect(getCached(row.repo, row.kind, row.number, false)).toBeNull();
 });
 
 it("coalesces stale background refreshes per row and releases failed refreshes", async () => {

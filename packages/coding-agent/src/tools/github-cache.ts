@@ -445,7 +445,31 @@ function scrubCacheInput<T>(kind: CacheKind, payload: T, rendered: string): { pa
 	return { payload: scrubbedPayload, rendered: scrubbedRendered };
 }
 
+/**
+ * Upper bound on PR diff text the structural scrubber will process before caching.
+ * `gh pr diff` output is PR-controlled and unbounded; larger diffs are served live and never cached.
+ */
+export const MAX_CACHED_PR_DIFF_CHARS = 16 * 1024 * 1024;
+
+function exceedsPrDiffBound(kind: CacheKind, payload: unknown, rendered: string): boolean {
+	if (kind !== "pr-diff") return false;
+	if (rendered.length > MAX_CACHED_PR_DIFF_CHARS) return true;
+	const unified = (payload as { unified?: unknown } | null)?.unified;
+	return typeof unified === "string" && unified.length > MAX_CACHED_PR_DIFF_CHARS;
+}
+
 export function putCached<T = unknown>(input: PutCachedInput<T>): void {
+	if (exceedsPrDiffBound(input.kind, input.payload, input.rendered)) {
+		// Drop any older row so a stale diff is not served in place of the oversized one.
+		invalidate(
+			input.repo,
+			input.kind,
+			input.number,
+			input.includeComments ?? false,
+			input.authKey ?? DEFAULT_CACHE_AUTH_KEY,
+		);
+		return;
+	}
 	const db = openDb();
 	if (!db) return;
 	try {

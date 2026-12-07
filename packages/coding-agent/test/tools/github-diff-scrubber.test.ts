@@ -122,6 +122,34 @@ describe("unified diff scrubber", () => {
 	});
 
 	describe("snowykr findings", () => {
+		it("[Finding 2] does not restore a folded value masked only on the new side", () => {
+			const diff = [
+				...HEADER,
+				"@@ -1,2 +1,2 @@",
+				"-X-Note:",
+				"+Authorization:",
+				"   folded-ctx-value-7f3a9",
+				"",
+			].join("\n");
+			const scrubbed = scrubUnifiedDiff(diff);
+			expect(scrubbed).not.toContain("folded-ctx-value-7f3a9");
+		});
+
+		it("[Finding 4] keeps later additions after a multiline quoted scalar closes", () => {
+			const diff = [
+				...HEADER,
+				"@@ -0,0 +1,4 @@",
+				'+{"note": "multi',
+				'+line ] text"}',
+				"+plain_after_quote = 1",
+				"+another_plain_line = 2",
+				"",
+			].join("\n");
+			const scrubbed = scrubUnifiedDiff(diff);
+			expect(scrubbed).toContain("plain_after_quote = 1");
+			expect(scrubbed).toContain("another_plain_line = 2");
+		});
+
 		it("[P2] preserves quote-aware redaction inside multiline containers", () => {
 			// A multiline credential array containing a quoted bracket should not early-exit credential state
 			const diff = [
@@ -1099,13 +1127,13 @@ describe("unified diff scrubber", () => {
 			// A string spanning lines should properly track the quote delimiter
 			const diff = [
 				...HEADER,
-				'@@ -1,5 +1,6 @@',
+				"@@ -1,5 +1,6 @@",
 				' field1 = "value',
-				' still_in_string',
+				" still_in_string",
 				' and_ending"',
-				' field2: unrelated',
-				' field3 = {',
-				'+  added_in_container: true',
+				" field2: unrelated",
+				" field3 = {",
+				"+  added_in_container: true",
 			].join("\n");
 
 			const scrubbed = scrubUnifiedDiff(diff);
