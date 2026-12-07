@@ -2,6 +2,112 @@
 
 ## [Unreleased]
 
+## [0.22.4] - 2026-12-04
+
+### Added
+
+- Official `antigravity-acp` provider (`agy`) backed by `agy acp` stdio with a default Inverted MCP Tool-Yield ACP Bridge (`"bridge"` mode) that strips Antigravity's built-in coding tools in an isolated temp agent workspace and exposes GJC's exact normalized `context.tools` over a 256-bit token-authenticated loopback HTTP MCP server (`127.0.0.1`), suspending `tools/call` responses so GJC owns every tool execution, hook, permission check, maintenance call, and KV-cache continuation, plus optional native `"agent"` mode (`GJC_AGY_MODE=agent`), live model/effort discovery via `fetchAntigravityAcpModels`, trusted operator env resolution (`$credentialEnv` / project-dotenv denial), model-specific context windows (including 512K for `gemini-4-neon`), and runtime `usage_update` context-window reporting.
+- ACP `RequestError.data` details are preserved in stream errors, and quota (`Third-party quota reached ... Resets in <duration>`), rate-limit, 5xx, and auth failures now carry typed `errorStatus`/`transportFailure` so retry and model-fallback policy can classify them.
+
+- `AuthStorage.setApiKeyUnlessSignedIn` stores a pasted API key (replacing the provider's API-key rows) unless the provider has an active sign-in. The local SQLite store (`replaceApiKeysIfNoSignIn`) checks and writes in one immediate transaction; a broker-backed store cannot order the check with another client's sign-in, so it refuses.
+- `AuthStorage.resolveStoredApiKeys` resolves every stored `!command` API key of a provider once, so `getStoredApiKeyUsability` is known for each row.
+- `AuthStorage.underCredentialWriteLock` runs a synchronous section while no credential write can commit (the local SQLite store's write lock, `withWriteLock`); a store without one runs it directly.
+- `AuthStorage.reloadFresh` reloads after asking a broker-backed store for a fresh snapshot, and `AuthStorage.snapshotBacked` reports whether the store is one.
+
+- Added `AuthStorage.importCredentialIfProviderEmpty`, which imports a credential only when the provider has no credential row at all, checked in the same store transaction as the insert. Auth brokers serve it as `POST /v1/credential/if-provider-empty`; against an older broker it throws `CredentialImportUnsupportedError` rather than using the identity-updating if-absent route.
+
+- Added a provider authentication catalog (`getProviderAuthDescriptor`, `listProviderAuthDescriptors`) that states for every supported provider its display name, category and registration methods: sign-in kind, whether a stored key is used (and whether it replaces signed-in accounts), key environment variables, endpoint fields, external credential guidance and keyless local servers.
+- Added `validateProviderApiKey`, which checks a key against the same models endpoint the provider's login flow uses and reports a failure as a `ProviderApiKeyCheckError` with a `reason` (`rejected`, `unreachable`, `timeout`, `bad-response`) and the HTTP status, never the provider's response text.
+
+### Changed
+
+- `iterateWithIdleTimeout` now uses a single lazy deadline watchdog timer and a single stream-lifetime `AbortSignal` listener instead of allocating per-item `setTimeout`, `clearTimeout`, `addEventListener`, and `Promise.race` wrappers, preserving first-event, keepalive, slow-consumer, and 32-bit timer ceiling semantics.
+
+- Model discovery requests to a loopback host (Ollama and Ollama Cloud `/api/tags` and `/api/show`, vLLM and SGLang `/v1/models`, and the default transports of `fetchOpenAICompatibleModels` and the Gemini, Antigravity and Codex discovery helpers) connect directly instead of through `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`, so a discovery bearer never reaches a proxy. `fetchDiscovery` from `utils/loopback-transport` is that transport; other hosts keep the proxy-aware `fetch`. Loopback discovery does not follow redirects: a 3xx answer is a discovery failure.
+- The direct loopback transport also takes `*.localhost` hosts (only when their DNS answer and the connected peer are loopback; otherwise the request fails) and decodes gzip, deflate and br response bodies, dropping `Content-Encoding`/`Content-Length`, as `fetch` does.
+
+- Login instructions and prompts no longer name terminal-only commands (`/login anthropic --manual`, `/login`), and the OpenCode key prompt no longer calls an OpenCode Go key an OpenCode Zen key.
+- Added `listEnvApiKeyNames`, which lists every environment variable a provider's key may come from without reading any value.
+- Login prompts now carry a `kind` (`secret`, `email`, `code`, `url` or `text`) so a UI can choose the right field for the answer.
+
+### Removed
+
+- Removed google-antigravity provider support. All google-antigravity models, discovery logic, and provider registration have been removed. Users should migrate to google-gemini-cli for Gemini API access.
+
+### Fixed
+
+- Keep locally malformed API keys distinct from unreachable providers in `validateProviderApiKey`, without echoing the key or changing remote failure reasons.
+
+- `isUsageLimitError` treats `quota reached` messages (e.g. Antigravity `Third-party quota reached`) as persistent usage limits.
+
+- `AuthStorage.getApiKey` now checks a scope's unavailable hard-pin marker before an `apiKeyEnv` config override consults the stored `api_key` pool, matching `peekApiKey`. A provider whose pinned account is unavailable can no longer be answered by a different stored account; runtime and literal config keys still outrank the marker (#8012).
+
+- The Anthropic provider retry loop no longer replays a request whose error carries `x-should-retry: false`. The SDK already stopped on that header, but `isProviderRetryableError` ignored it, so one turn could re-upload the same request several times (#7917).
+
+- An Anthropic `error` event on an HTTP-200 stream now keeps the response headers, so `x-should-retry: false` on that response also stops the provider retry loop. The header now also stops the loop's transient-envelope retries (#7917).
+
+## [0.22.3] - 2026-11-28
+
+### Added
+
+- `AssistantMessage.credentialId` records the stored credential row that authenticated the request producing the message. `streamSimple` stamps `StreamOptions.credentialId` on every partial, the `done` or `error` message, and the stream result once the provider has answered (an event after `start`, completion, or an error carrying an HTTP status in `errorStatus` or `transportFailure.status`, or a structured provider diagnostic, currently minted by the Anthropic adapter); a failure before any response, such as a transport exception or an abort before the first event, stays unattributed, and a failed response carrying none of these facts (for example a stream-level failure after HTTP 200 before any content) can stay unattributed too; an auth retry that returns an `AuthRetryCredential` with its own `credentialId` attributes the retried response to that row, while a bare replacement key leaves the field unset. The value is the opaque, non-secret row id only, and it is never set for external, env, or pi-native gateway keys. Attribution is best-effort and never fails a request whose message object rejects the write. An attributed request now aborts its provider request and closes the provider stream (running its `onConsumerClose` cleanup) when the consumer stops iterating early; the auth-retry path and the custom API forwarder used with `onStreamCreated` now close the provider stream the same way. `EventStream.closeConsumers()` stops every iterator of a stream as if its consumer had returned early. `pi-native-client` never sends a `credentialId` to the gateway, neither the request option nor the field on prior assistant messages in the context. `stripCredentialIds(messages)` removes the field from assistant messages before a context leaves the process. The id is recorded for attribution only and does not change what thinking is replayed; the provider decides what a thinking signature is valid for.
+
+### Fixed
+
+- Anthropic `429 credits_required` ("Usage credits are required for this model.") is now treated as account-level usage exhaustion: it is no longer retried on the same account and triggers rotation to another stored credential, including during auto-compaction.
+
+- `SqliteAuthCredentialStore.deleteAuthCredential` and `deleteAuthCredentialsForProvider` now throw when the SQLite write fails instead of swallowing the error, so a credential that is still active on disk is no longer reported as removed. `AuthStorage.disableCredentialById`, `remove()`, and `logout()` change memory, selectors, and `credential_disabled` events only after the write succeeds.
+- `tryDisableAuthCredentialIfMatches` and `tryDisableAuthCredentialIfRevision` return `false` only when no active row matched; a database error now throws instead of looking like a lost compare-and-swap.
+- `deleteAuthCredential` no longer rewrites a row that is already disabled; the row keeps its first disabled cause and revision.
+- When disabling a credential after a definitive OAuth refresh failure cannot be written, the original authentication error is raised, the credential stays in memory, and it is blocked in this process for five minutes so other sessions move to another credential instead of replaying the failed refresh.
+- Deduplication keeps a duplicate credential whose delete failed, per row. A remote auth-broker store is no longer asked to delete duplicates it serves (its synchronous delete can only throw); the client keeps the rows the broker sends.
+- The auth broker answers `POST /v1/credential/:id/disable` with 500 instead of `200 { ok: true }` (or 404 for a revision-checked disable) when its store cannot write, and the background refresher logs a failed disable and retries on the next sweep.
+- `pi-ai logout` exits non-zero without printing a success line when the logout cannot be written.
+
+- A legacy OpenAI Codex credential that learns its ChatGPT workspace on refresh now keeps the workspace name of the duplicate login row it replaces (the same applies to an Anthropic refresh that omits the organization name). Codex refresh does not return the workspace name, so the surviving row used to lose its `email (workspace name)` label and `org:<name>` matching until the next login, and a request that performed that refresh itself could fail to return the refreshed key.
+
+## [0.22.2] - 2026-11-25
+
+### Fixed
+
+- OpenAI Codex logins now keep one credential per ChatGPT workspace. One ChatGPT login can belong to several workspaces (a personal plan and Team or Business workspaces), each with its own usage limits. The workspace id (`chatgpt_account_id`) is recorded as the credential's organization, and the workspace name is looked up once at login as its display name, so logging in to a second workspace no longer replaces the first, and usage is reported per workspace instead of being merged under the shared email. Token refresh does not repeat the name lookup. Rows stored before this change keep working and are deduplicated once their next refresh records the workspace.
+
+## [0.22.1] - 2026-11-24
+
+### Added
+
+- Google Gemini CLI OAuth login now shows an explicit account-suspension risk warning before the OAuth flow starts, recommending the Google API key or Vertex AI as safer alternatives (#7900).
+
+- Gemini reasoning-summary header runaway detection via `GeminiHeaderRunDetector` class with `GEMINI_HEADER_RUNAWAY_THRESHOLD = 64`. This detects when Gemini models emit consecutive reasoning-summary headers without tool calls and can be used to interrupt degenerate reasoning loops (#7915).
+
+### Changed
+
+- Raised stream idle and first-event timeout defaults from 120s/100s to 900s. This gives long-running reasoning chains, model startups, and input processing more time before aborting with a stream timeout. Provider-specific overrides (Anthropic: 600s idle, Alibaba: 600s first-event, Ollama Cloud/LM Studio: 300s first-event, etc.) still take precedence over the new defaults (#7912).
+
+### Fixed
+
+- Anthropic Messages requests (including the Anthropic web search request) keep a query-bearing base URL intact, for example a signed proxy URL like `https://gateway.example.com/anthropic/v1?sig=...`: `/v1/messages` is now added to the path once and the original query is sent unchanged, instead of the route being appended inside the query.
+
+- DeepSeek tool calls leaked into message text as DSML markup are now recovered as tool calls, and the markup is stripped from visible output.
+- Each structured tool call suppresses at most one otherwise-eligible recovered call with identical name and arguments.
+- Recovered DSML calls respect the request's tool choice: none are kept for `none`, and only the named tool is kept for a named choice. This also applies when the host cannot express `tool_choice` and the field is omitted from the request.
+- Recovered DSML calls are limited to tools both registered locally and present in the final submitted payload, including after payload hooks.
+- A distinct recovered DSML call is published before structured calls first seen after it completed, rather than being marked incomplete just because both forms appeared in the same response.
+- Incomplete recovered DSML invocations are discarded before publishing call events or final content, so response encoders cannot expose their partial arguments as executable calls.
+- An unterminated DSML tag no longer hides the rest of the response: text outside a tool call is released after a bounded hold.
+- Venice DeepSeek malformed wrapperless calls are rejected when tools are enabled and no executable call remains. Tool-disabled turns keep wrapperless text unchanged. The agent retries the rejected completion at most once only in unmanaged sessions before publication. Managed fallback sessions surface this error without a same-model retry; it is not a transport failure.
+
+- Codex Responses requests no longer send the legacy `conversation_id` header; the session identifier goes out only as `session_id`, matching the Codex CLI behavior and ensuring compatibility with proxies that reject underscore header names.
+
+- Tool argument validation now correctly handles nullable properties: JSON `null` is preserved when the schema accepts it (instead of applying defaults or deleting); the string sentinel `"null"` is always removed for optional fields (meaning "no value"); and local `$ref` references are resolved correctly during null validation (#7916).
+- Added regression tests for nullable normalization invariants across schema variants (`anyOf`, `oneOf`, `allOf`, nested objects, and local `$ref` definitions).
+
+- Fixed Gemini and Vertex `MALFORMED_RESPONSE` finishes showing as "Unhandled stop reason" and dropping that turn's token usage; RPC prompt errors now report them as retryable (#7919).
+
+- Fixed Codex WebSocket turns sending a delta `input` after a pooled socket reconnected (closed, idle eviction, token refresh, or stale reuse) or when `onPayload` deleted `previous_response_id`, losing accumulated context and causing incomplete or divergent responses (#7921).
+
+- Rate limit errors with HTTP 402 status (payment required) combined with overflow-like prose (e.g., "too many tokens") are no longer misclassified as context overflow. Both 402 and 429 status codes now prevent overflow classification regardless of error message text, keeping these non-overflow failures fail-fast (#7922).
+
 ## [0.22.0] - 2026-11-19
 
 ### Added

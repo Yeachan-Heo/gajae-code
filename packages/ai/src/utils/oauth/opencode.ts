@@ -21,7 +21,7 @@ const AUTH_URL = "https://opencode.ai/auth";
  */
 export async function loginOpenCode(options: OAuthController): Promise<string> {
 	if (!options.onPrompt) {
-		throw new Error("OpenCode Zen login requires onPrompt callback");
+		throw new Error("OpenCode login requires onPrompt callback");
 	}
 
 	// Open browser to auth page
@@ -32,8 +32,10 @@ export async function loginOpenCode(options: OAuthController): Promise<string> {
 
 	// Prompt user to paste their API key
 	const apiKey = await options.onPrompt({
-		message: "Paste your OpenCode Zen API key",
+		// One opencode.ai key serves both OpenCode Zen and OpenCode Go.
+		message: "Paste your OpenCode API key",
 		placeholder: "sk-...",
+		kind: "secret",
 	});
 
 	if (options.signal?.aborted) {

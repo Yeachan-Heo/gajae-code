@@ -2,6 +2,31 @@
 
 ## [Unreleased]
 
+## [0.22.4] - 2026-12-04
+
+### Fixed
+
+- Compaction, turn-prefix, and branch summaries no longer paste assistant thinking blocks (including redacted ones) into the summarization request. The serialized transcript carried every thinking block verbatim as `[Assistant thinking]: ...`, and the resume preamble described the summary as another model's thinking process, so Anthropic rejected post-compaction requests with `Refusal (reasoning_extraction)`. The serializer now omits thinking content, and the preamble frames the summary as the compacted earlier part of this conversation (#8204).
+
+## [0.22.3] - 2026-11-28
+
+### Added
+
+- `getApiKey` may return a `ResolvedApiKey` (`{ apiKey, credentialId }`) instead of a bare string. The agent loop forwards `credentialId` to the stream so the resulting assistant message names the stored credential row that served it. A bare string and the static `apiKey` fallback remain unattributed. A turn aborted after streaming began keeps the partial's `credentialId`. `streamProxy` strips `credentialId` from prior assistant messages before posting the context to the proxy server.
+
+- `AgentLoopConfig.getStepBoundaryMessages` and `Agent.setStepBoundaryMessageProvider()` deliver queued asynchronous messages into the current turn after a completed tool step. The loop polls only after steering, abort, and pause checks and only when it would call the model again anyway, so the hook never interrupts running tools, never bypasses a pause, and never adds a model call. The `Agent` skips the provider while steering admission is fenced or the run is aborted.
+
+## [0.22.2] - 2026-11-25
+
+## [0.22.1] - 2026-11-24
+
+### Fixed
+
+- Emit queue change notifications AFTER steering and follow-up message removal, not before. When messages are dequeued via `popLastSteer`, `removeSteerAt`, `moveSteer`, `popLastFollowUp`, `removeFollowUpAt`, `moveFollowUp`, or `removeQueuedMessages`, queue change listeners are now notified that the queue state has changed. This ensures that observers see the final state of the queue after claim and delivery transitions are complete, preventing exposure of stale message snapshots. (#7920)
+
+- IRC-sourced steering exchanges are now deferred to the next natural tool boundary instead of immediately interrupting tool execution, allowing sibling tools to complete naturally without being skipped.
+- Skip result messages now correctly identify the source of steering: for IRC exchanges, the peer name is included (e.g., "Skipped due to incoming IRC message from <peer>"), and for real user interrupts, "user message" is used.
+
 ## [0.22.0] - 2026-11-19
 
 ## [0.21.1] - 2026-11-17

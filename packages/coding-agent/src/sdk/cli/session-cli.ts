@@ -304,12 +304,16 @@ const LIFECYCLE_INPUT_REFUSAL_CODES = new Set(["invalid_input", "invalid_request
 export function lifecyclePublicFailure(outcome: Extract<SessionLifecycleResult, { ok: false }>): PublicCommandFailure {
 	const failure = sdkPublicFailure(outcome.error.code);
 	// The service emits retryable protocol_error only when requestSent is explicitly false.
+	// For close_refused, check if the close was actually dispatched to the endpoint.
+	const closeDispatched = object(outcome.error.details)?.closeDispatched;
 	const proof: PublicEffectProof =
 		outcome.error.code === "busy"
 			? "pre-effect"
-			: outcome.certainty === "retryable" && outcome.error.code === "protocol_error"
+			: outcome.error.code === "close_refused" && closeDispatched === false
 				? "pre-send"
-				: "unknown";
+				: outcome.certainty === "retryable" && outcome.error.code === "protocol_error"
+					? "pre-send"
+					: "unknown";
 	// `operation_failed` cannot distinguish a conflict or an input refusal from any other failed
 	// operation, so each survives as one fixed diagnostic. The broker message itself is never
 	// rendered: it may carry request keys, paths, or credentials, and its cause is not decidable
@@ -321,6 +325,14 @@ export function lifecyclePublicFailure(outcome: Extract<SessionLifecycleResult, 
 		diagnostic = "lifecycle_legacy_history_ambiguous";
 	} else if (LIFECYCLE_INPUT_REFUSAL_CODES.has(outcome.error.code)) {
 		diagnostic = "lifecycle_input_refused";
+	} else if (
+		outcome.operation === "session.resume" &&
+		outcome.error.code === "live_session" &&
+		outcome.error.holder !== undefined
+	) {
+		// Only the single-owner refusal names a holder; a live session whose endpoint authority is
+		// unavailable is a different `live_session` and keeps no diagnostic.
+		diagnostic = "lifecycle_session_held";
 	}
 	const diagnostics: readonly PublicCommandDiagnosticCode[] | undefined =
 		diagnostic === undefined ? undefined : [diagnostic];

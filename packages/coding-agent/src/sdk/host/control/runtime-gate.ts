@@ -1,5 +1,6 @@
 import { logger } from "@gajae-code/utils";
 import { publishedRuntimeAbortCapability } from "../../broker/runtime-abort-capability";
+import { publishedRuntimeCloseCapability } from "../../broker/runtime-close-capability";
 import { findOperation } from "../../protocol/operation-registry";
 import {
 	MAX_DURABLE_TERMINAL_RESERVATIONS,
@@ -24,6 +25,28 @@ export function hasBrokerRuntimeReviseCapability(input: unknown): boolean {
 		record(input)?.[BROKER_RUNTIME_REVISE_CAPABILITY_FIELD] === expected
 	);
 }
+/**
+ * Session lifecycle operations that only the Broker lifecycle service may run. A
+ * session's own control surfaces (extension runtime and the interactive extension
+ * UI) refuse them with {@link prohibitBrokerLifecycleOperation}.
+ */
+export const BROKER_LIFECYCLE_OPERATIONS: ReadonlySet<string> = new Set([
+	"session.new",
+	"session.fork",
+	"session.resume",
+	"session.close",
+	"session.switch",
+	"session.branch",
+	"session.handoff",
+	"session.delete",
+]);
+
+export function prohibitBrokerLifecycleOperation(operation: string): never {
+	throw Object.assign(new Error(`${operation} is available only through the Broker lifecycle service.`), {
+		code: "operation_prohibited",
+	});
+}
+
 export const BROKER_RUNTIME_CLOSE_CAPABILITY_FIELD = "__gjcBrokerCloseCapability";
 /** Private field carried only on the Broker-authorized terminal-abort request. */
 export const BROKER_RUNTIME_ABORT_CAPABILITY_FIELD = "__gjcBrokerAbortCapability";
@@ -228,14 +251,22 @@ function redactObservedInput(input: Record<string, unknown>): Record<string, unk
 	return redacted;
 }
 
+/** The Broker-launched lifecycle host's own close authority only (its `GJC_LIFECYCLE_REQUEST_ID`). */
+export function hasBrokerLifecycleCloseCapability(input: unknown): boolean {
+	const expected = EXPECTED_BROKER_RUNTIME_CLOSE_CAPABILITY;
+	return typeof expected === "string" && expected.length > 0 && brokerRuntimeCloseCapability(input) === expected;
+}
+
 /**
  * Runtime-local authority check for the Broker-only graceful close executor.
  *
  * A lifecycle child receives GJC_LIFECYCLE_REQUEST_ID from the Broker launch
- * environment. Generic SDK requests never receive that private marker.
+ * environment. A process whose in-process owner closes its sessions in place
+ * expects the marker it published in its own index registrations
+ * (`runtime-close-capability.ts`). Generic SDK requests never receive either.
  */
 export function hasBrokerRuntimeCloseCapability(input: unknown): boolean {
-	const expected = EXPECTED_BROKER_RUNTIME_CLOSE_CAPABILITY;
+	const expected = EXPECTED_BROKER_RUNTIME_CLOSE_CAPABILITY || publishedRuntimeCloseCapability();
 	const actual = brokerRuntimeCloseCapability(input);
 	return typeof expected === "string" && expected.length > 0 && actual === expected;
 }

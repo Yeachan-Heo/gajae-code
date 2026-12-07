@@ -224,6 +224,23 @@ function pendingCleanupSessionId(response: unknown): string | undefined {
 	return canonicalCleanupSessionId(cleanup?.sessionId) ? cleanup.sessionId : undefined;
 }
 
+/**
+ * Whether `response` still fences its session on unfinished cleanup. A lifecycle
+ * cleanup receipt whose every file is marked `completed` and that carries no
+ * retirement receipt has nothing left to reconcile; the terminal row that
+ * retains it as `unresolvedCleanupResponse` must stay evictable, otherwise each
+ * failed create leaves a row that capacity pressure can never reclaim.
+ * Receipts without `lifecycleFiles` (session delete phases) stay unsettled.
+ */
+function hasUnsettledCleanup(response: unknown): boolean {
+	if (pendingCleanupSessionId(response) === undefined) return false;
+	const cleanup = (response as { error?: { cleanup?: { lifecycleFiles?: unknown; uncertainRetirement?: unknown } } })
+		.error?.cleanup;
+	const files = cleanup?.lifecycleFiles;
+	if (!Array.isArray(files) || files.length === 0 || cleanup?.uncertainRetirement !== undefined) return true;
+	return !files.every(file => (file as { completed?: unknown } | null)?.completed === true);
+}
+
 function retirementCreateIdentity(response: unknown): string | undefined {
 	if (!response || typeof response !== "object") return undefined;
 	const error = (response as { error?: unknown }).error;
@@ -816,8 +833,8 @@ export class LifecycleLedger {
 						latest.fingerprint !== undefined &&
 						(!latest.operationKey.startsWith("session.close\u0000") || latest.closeAuthorityBound === true) &&
 						!protectedCreateIdentities.has(latest.identity) &&
-						pendingCleanupSessionId(latest.response) === undefined &&
-						pendingCleanupSessionId(latest.unresolvedCleanupResponse) === undefined,
+						!hasUnsettledCleanup(latest.response) &&
+						!hasUnsettledCleanup(latest.unresolvedCleanupResponse),
 				)
 				.sort((left, right) => left.ts - right.ts);
 			const rowsByIdentity = new Map<string, number>();
@@ -1239,15 +1256,17 @@ export class LifecycleLedger {
 		if (prior.state === "accepted") return { kind: "new", entry: prior };
 		return { kind: "in_progress", entry: prior };
 	}
-	/** A runtime busy refusal proves no close effect; retain key binding, not a terminal result. */
-	async retryCloseRefusal(identity: string): Promise<void> {
+	/**
+	 * A refusal that proves no effect keeps its key binding, not a terminal result: a runtime busy
+	 * close, or a delete refused while its row is still `accepted` (a live or held session, `unavailable`).
+	 */
+	async retryRefusal(identity: string): Promise<void> {
 		await this.#mutate(async () => {
 			const previous = this.#byIdentity.get(identity);
-			if (
-				!previous?.operationKey?.startsWith("session.close\u0000") ||
-				(previous.state !== "accepted" && previous.state !== "effect_started")
-			)
-				throw new Error("Cannot retry a settled or non-close lifecycle operation");
+			const retryable = previous?.operationKey?.startsWith("session.close\u0000")
+				? previous.state === "accepted" || previous.state === "effect_started"
+				: previous?.operationKey?.startsWith("session.delete\u0000") === true && previous.state === "accepted";
+			if (!previous || !retryable) throw new Error("Cannot retry a settled lifecycle operation or one with effects");
 			await this.#compact({
 				version: previous.version,
 				identity,

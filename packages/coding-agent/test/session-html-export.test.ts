@@ -9,6 +9,7 @@ import {
 	type SessionMessageEntry,
 } from "@gajae-code/coding-agent/session/session-manager";
 import { getBlobsDir, Snowflake } from "@gajae-code/utils";
+import { sessionClaimSetOf } from "../src/session/internal/session-claim-set";
 
 function largeMarker(label: string): string {
 	return `${label}-${"x".repeat(520_000)}-end`;
@@ -181,6 +182,10 @@ describe("session HTML export fidelity", () => {
 				session.appendMessage({ role: "user", content: "authoritative", timestamp: 1 });
 				await session.ensureOnDisk();
 				await session.flush();
+				// `create` claims the session in the background, and the landed claim reads the transcript
+				// header to record its path. Settle it first, so the export is the only opener of the
+				// transcript path while the spy below records its flags.
+				await sessionClaimSetOf(session).settled();
 				const sessionFile = session.getSessionFile();
 				if (!sessionFile) throw new Error("Expected persisted session");
 				const outputPath = path.join(tempDir, "export.html");

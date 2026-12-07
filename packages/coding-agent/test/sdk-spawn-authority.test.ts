@@ -13,6 +13,8 @@ import {
 import { canonicalJson } from "../src/sdk/broker/canonical-json";
 import { getBrokerIdentityKey } from "../src/sdk/broker/identity";
 import {
+	hasSessionLifecycleFailureEvidence,
+	readSessionLifecycleFailure,
 	setLifecycleCommandResolverForTest,
 	setProcessIncarnationForTest,
 	writeSessionLifecycleFailure,
@@ -1674,6 +1676,190 @@ describe("Broker spawn flow driver", () => {
 			}
 		}, 40_000);
 	}
+
+	// The recheck's decision probe can validate an exact-launch failure receipt and
+	// then lose it: lifecycle publication removes the staging link before it
+	// promotes the receipt and fences the promotion, so an ordinary read becomes
+	// unavailable while `hasSessionLifecycleFailureEvidence` still sees the
+	// durable artifact and the owner stays live. The evidence already proved an
+	// exact-launch startup failure, so the refusal must report that receipt
+	// instead of re-deriving a timeout from the now-fenced read.
+	it("reports the failure receipt that decided the recheck after the receipt becomes unreadable", async () => {
+		const agentDir = await temp();
+		const incarnation = processIncarnation(process.pid);
+		if (!incarnation) throw new Error("test process incarnation is unavailable");
+		const owner = { pid: process.pid, incarnation };
+		const failure = {
+			phase: "startup" as const,
+			reason: "failed" as const,
+			message: "host failed after readiness",
+		};
+		const rollback = {
+			endpointGeneration: 1,
+			fenced: true,
+			runtimeRemoved: true,
+			hostStopped: true,
+			brokerRegistrationReleased: true,
+		};
+		let calls = 0;
+		let firstDeadlineAt = 0;
+		let recheckDeadlineAt = 0;
+		let recheckSeamUsed = false;
+		let dispatches = 0;
+		let verifies = 0;
+		let closes = 0;
+		let closedProof: SpawnSubstrateProof | undefined;
+		const broker = new Broker({
+			agentDir,
+			masterCapabilityVerifier: verifier,
+			spawnSubstrateProvider: {
+				launch: async () => ({
+					ok: true as const,
+					proof: {
+						substrateKind: "headless" as const,
+						providerIdentity: "receipt-decides-provider",
+						pid: process.pid,
+						processIncarnation: incarnation,
+					},
+				}),
+				verify: async () => {
+					verifies += 1;
+					return "verified" as const;
+				},
+				resolveLifecycleOwner: resolveFakeLifecycleOwner,
+				close: async proof => {
+					closes += 1;
+					closedProof = proof;
+					return { ok: true };
+				},
+			},
+			spawnPromptLayer: {
+				awaitRegistration: async (input: SpawnRegistrationRequest) => {
+					calls += 1;
+					if (calls === 1) {
+						firstDeadlineAt = input.deadlineAt;
+						// No registration row is observed before the deadline, but the host is
+						// live and published readiness, so the broker takes the single
+						// post-deadline recheck.
+						await writeSessionLifecycleReady(input.stateRoot, input.childId, input.effectMarker);
+						return { ok: false as const, reason: "inconclusive" as const };
+					}
+					const recheck = input.recheck;
+					if (!recheck) throw new Error("post-deadline recheck seam was not supplied");
+					recheckSeamUsed = true;
+					recheckDeadlineAt = input.deadlineAt;
+					const { stateRoot, childId, effectMarker } = input;
+					const expected = { pid: owner.pid, incarnation: owner.incarnation, effectMarker };
+					const failurePath = path.join(stateRoot, "sdk", `${childId}.lifecycle.failure.${effectMarker}.json`);
+
+					// Evidence from another host (same request, different pid/incarnation) and
+					// from a previous launch (different effect marker) must not decide this
+					// refusal, even though the bytes sit at the exact launch's receipt path.
+					await writeSessionLifecycleFailure(
+						stateRoot,
+						childId,
+						effectMarker,
+						failure,
+						rollback,
+						undefined,
+						`${incarnation}-other`,
+						owner.pid + 1,
+					);
+					expect(await recheck.decided()).toBe(false);
+					expect(await readSessionLifecycleFailure(stateRoot, childId, expected)).toBeUndefined();
+					await fs.rm(failurePath);
+
+					const staleMarker = "previous-launch-marker";
+					await writeSessionLifecycleFailure(
+						stateRoot,
+						childId,
+						staleMarker,
+						failure,
+						rollback,
+						undefined,
+						incarnation,
+						owner.pid,
+					);
+					await fs.copyFile(
+						path.join(stateRoot, "sdk", `${childId}.lifecycle.failure.${staleMarker}.json`),
+						failurePath,
+					);
+					expect(await recheck.decided()).toBe(false);
+					expect(await readSessionLifecycleFailure(stateRoot, childId, expected)).toBeUndefined();
+					await fs.rm(failurePath);
+
+					// The exact launch's real receipt decides the recheck while it is readable.
+					await writeSessionLifecycleFailure(
+						stateRoot,
+						childId,
+						effectMarker,
+						failure,
+						rollback,
+						undefined,
+						incarnation,
+						owner.pid,
+					);
+					expect(await readSessionLifecycleFailure(stateRoot, childId, expected)).toMatchObject({
+						phase: "startup",
+						reason: "failed",
+					});
+					expect(await recheck.decided()).toBe(true);
+
+					// Publication then fences the same receipt: the evidence is durable and
+					// the owner is still alive, but an ordinary read no longer sees it.
+					const receipt = await Bun.file(failurePath).text();
+					await fs.writeFile(
+						`${failurePath}.promoting`,
+						canonicalJson({
+							pid: owner.pid,
+							effectMarker,
+							incarnation: owner.incarnation,
+							artifactDigest: createHash("sha256").update(receipt).digest("hex"),
+						}),
+					);
+					expect(await readSessionLifecycleFailure(stateRoot, childId, expected)).toBeUndefined();
+					expect(hasSessionLifecycleFailureEvidence(stateRoot, childId, expected)).toBe(true);
+					expect(processIncarnation(owner.pid)).toBe(incarnation);
+					return { ok: false as const, reason: "inconclusive" as const };
+				},
+				dispatch: async () => {
+					dispatches += 1;
+					return {
+						kind: "accepted" as const,
+						commandId: "cmd-receipt",
+						turnId: "turn-receipt",
+						acceptedAt: Date.now(),
+					};
+				},
+				reconcile: async () => ({ status: "unknown" as const }),
+			},
+		});
+		await broker.start();
+		try {
+			const response = await broker.handleRequest(
+				"session.spawn",
+				{ ...spawnInput(), cwd: agentDir },
+				"receipt-decides-recheck",
+			);
+			expect(calls).toBe(2);
+			expect(recheckSeamUsed).toBe(true);
+			expect(recheckDeadlineAt).toBeGreaterThan(firstDeadlineAt);
+			expect(response).toMatchObject({
+				ok: false,
+				error: { code: "spawn_failed", details: { code: "child_registration_failed" } },
+			});
+			expect(dispatches).toBe(0);
+			expect(verifies).toBe(1);
+			expect(closes).toBe(1);
+			expect(closedProof).toMatchObject({ pid: process.pid, processIncarnation: incarnation });
+			const claim = await latestClaim(agentDir);
+			expect(claim?.state).toBe("pre_send_rejected");
+			expect(claim?.failure?.code).toBe("child_registration_failed");
+			expect(claim?.seed).toBeUndefined();
+		} finally {
+			await broker.stop();
+		}
+	}, 15_000);
 
 	// An unreadable incarnation is uncertain, not death: probes that cannot read
 	// the owner while the lock is held must not end the recheck, and the host is

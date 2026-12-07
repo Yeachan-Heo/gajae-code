@@ -4,6 +4,7 @@ import {
 	MCPServerControlError,
 	type MCPServerControlTarget,
 } from "../runtime-mcp/manager";
+import { SessionHeldError } from "../session/session-owner-holder";
 import { collectSdkStoredSecrets, maskStoredSecrets } from "./credential-secrets";
 import {
 	JobObservationError,
@@ -179,6 +180,17 @@ function failure(error: unknown): ActivityControlError {
 	if (code === "resource_gone") return new ActivityControlError("stale_session");
 	if (code === "busy" || code === "MCP_MANAGER_LIFECYCLE_CLOSED") return new ActivityControlError("busy");
 	return new ActivityControlError("backend_failure");
+}
+
+/** The MCP server controls (C77-C79): the only activity controls that declare `live_session`. */
+const MCP_SERVER_CONTROLS: ReadonlySet<string> = new Set(["mcp.suspend", "mcp.resume", "mcp.reconnect"]);
+
+/**
+ * An MCP server control's failure: a session another process holds keeps its refusal, holder
+ * included, so the control answers `live_session`; anything else is {@link failure}'s.
+ */
+function heldOrFailure(error: unknown): ActivityControlError | SessionHeldError {
+	return error instanceof SessionHeldError ? error : failure(error);
 }
 
 /** Upstream producers (for example bash job labels) cut long values and append one of these. */
@@ -556,7 +568,7 @@ export class ActivityControls {
 			this.#assertCurrent();
 			return { status: result.status, cleanup: result.cleanup };
 		} catch (error) {
-			throw failure(error);
+			throw heldOrFailure(error);
 		}
 	}
 
@@ -591,7 +603,7 @@ export class ActivityControls {
 					return this.operateMcp(input, "reconnect");
 			}
 		} catch (error) {
-			throw failure(error);
+			throw MCP_SERVER_CONTROLS.has(operation) ? heldOrFailure(error) : failure(error);
 		}
 	}
 

@@ -86,9 +86,24 @@ ${model("fake-model")}${model("fake-model-b")}`,
 	);
 }
 
-type Tui = { pty: PtySession; done: Promise<PtyRunResult>; screen: () => string; mark: () => number };
+type Tui = {
+	pty: PtySession;
+	done: Promise<PtyRunResult>;
+	screen: () => string;
+	mark: () => number;
+	/** Raw bytes received so far; grows on every render. */
+	received: () => number;
+};
 
-function startTui(options: { cli: string; cwd: string; root: string; agent: string; extra?: string[] }): Tui {
+function startTui(options: {
+	cli: string;
+	cwd: string;
+	root: string;
+	agent: string;
+	extra?: string[];
+	/** Lowers session ownership for this process (the env override can only lower it). */
+	ownership?: "observe" | "off";
+}): Tui {
 	const env: Record<string, string> = {
 		PATH: process.env.PATH ?? "/usr/bin:/bin",
 		LANG: process.env.LANG ?? "en_US.UTF-8",
@@ -98,6 +113,7 @@ function startTui(options: { cli: string; cwd: string; root: string; agent: stri
 		GJC_CODING_AGENT_DIR: options.agent,
 		GJC_AUTOMATION: "1",
 		GJC_NOTIFY: "off",
+		...(options.ownership ? { GJC_SESSION_OWNERSHIP: options.ownership } : {}),
 	};
 	const pty = new PtySession();
 	let raw = "";
@@ -127,16 +143,21 @@ function startTui(options: { cli: string; cwd: string; root: string; agent: stri
 		},
 	);
 	live.push({ pty, done });
-	return { pty, done, screen: () => strip(raw), mark: () => strip(raw).length };
+	return { pty, done, screen: () => strip(raw), mark: () => strip(raw).length, received: () => raw.length };
 }
 
-async function waitFor(check: () => boolean | Promise<boolean>, timeoutMs: number, label: string) {
+async function waitFor(
+	check: () => boolean | Promise<boolean>,
+	timeoutMs: number,
+	label: string,
+	evidence?: () => string | Promise<string>,
+) {
 	const deadline = Date.now() + timeoutMs;
 	while (Date.now() < deadline) {
 		if (await check()) return;
 		await Bun.sleep(100);
 	}
-	throw new Error(`timed out waiting for ${label}`);
+	throw new Error(`timed out waiting for ${label}${evidence ? `\n${await evidence()}` : ""}`);
 }
 
 type Entry = { type?: string; id?: string; parentId?: string | null; customType?: string; message?: unknown };
@@ -189,30 +210,108 @@ const REFUSAL = /requires transaction admission|Fork failed|Error:/;
 
 /** Screen output produced after `mark`, so earlier text cannot satisfy a check. */
 const since = (tui: Tui, mark: number) => tui.screen().slice(mark);
+const screenSince = (tui: Tui, mark: number) => `--- screen since the input ---\n${since(tui, mark).slice(-3_000)}`;
 
-async function sendCommand(tui: Tui, command: string, expected: RegExp) {
+/**
+ * Best effort: return once the TUI has written nothing for `quietMs`, so a render or
+ * status from the previous step is not still pending when the next input arrives.
+ */
+async function quiet(tui: Tui, quietMs = 400, maxMs = 5_000) {
+	const deadline = Date.now() + maxMs;
+	let seen = tui.received();
+	let stillSince = Date.now();
+	while (Date.now() < deadline) {
+		await Bun.sleep(50);
+		const now = tui.received();
+		if (now !== seen) {
+			seen = now;
+			stillSince = Date.now();
+		} else if (Date.now() - stillSince >= quietMs) return;
+	}
+}
+
+type Added = Entry & Record<string, unknown>;
+
+/** Entries appended to `file` after its first `count` entries. */
+async function addedSince(file: string, count: number): Promise<Added[]> {
+	return (await readTranscript(file)).entries.slice(count) as Added[];
+}
+
+/**
+ * Submit one slash command and wait until its effect is in the transcript.
+ *
+ * Status lines are no completion signal: `showStatus` rewrites the previous status in
+ * place, and on Linux the config hot-reload watcher reports "Configuration reloaded"
+ * after `/model` writes the config. That can replace a later command's status before
+ * any frame shows it.
+ */
+async function sendCommand(tui: Tui, file: string, command: string, applied: (added: Added[]) => boolean) {
+	await quiet(tui);
+	const count = (await readTranscript(file)).entries.length;
 	const mark = tui.mark();
 	tui.pty.write(`${command}\r`);
-	await waitFor(() => expected.test(since(tui, mark)), 30_000, `${command} output`);
+	await waitFor(
+		async () => applied(await addedSince(file, count)),
+		30_000,
+		`${command} in the transcript`,
+		async () =>
+			`${screenSince(tui, mark)}\n--- transcript entries added ---\n${(await addedSince(file, count))
+				.map(entry => JSON.stringify(entry).slice(0, 240))
+				.join("\n")}`,
+	);
+	await quiet(tui);
 	expect(since(tui, mark)).not.toMatch(REFUSAL);
+	return addedSince(file, count);
 }
+
+const modelChange = (model: string) => (added: Added[]) =>
+	added.some(entry => entry.type === "model_change" && entry.model === model);
+const tierChange = (serviceTier: string | null) => (added: Added[]) =>
+	added.some(entry => entry.type === "service_tier_change" && entry.serviceTier === serviceTier);
+const operatorEffort = (added: Added[]) =>
+	added.some(entry => entry.type === "thinking_level_change" && entry.operatorIntent === true);
 
 /**
  * Drive `/fork`, pick the user message `upPresses` above the newest one, and return the
  * successor's transcript once it is on disk. The selected prompt is restored into the
  * editor and must not be submitted.
  */
+/**
+ * `parentSession` is an opaque lineage string (docs/session.md): a fork records the source's
+ * transcript path, and one written by the removed shared route recorded the source id. Either
+ * names the source.
+ */
+function namesParent(parentSession: string | undefined, sourceId: string, sourceFile: string): boolean {
+	return (
+		parentSession === sourceId ||
+		(parentSession !== undefined && path.resolve(parentSession) === path.resolve(sourceFile))
+	);
+}
+
 async function forkFrom(tui: Tui, sessions: string, source: string, upPresses: number, selected: string) {
 	const sourceBytes = Buffer.from(await Bun.file(source).arrayBuffer());
 	const sourceHeader = (await readTranscript(source)).header;
 	const before = new Set(await transcriptFiles(sessions));
 	const mark = tui.mark();
 	tui.pty.write("/fork\r");
-	await waitFor(() => since(tui, mark).includes(selected), 30_000, "fork selector");
+	// The picker's cursor row, not the prompt text that the chat history also shows.
+	await waitFor(
+		() => /›\s*fork-/.test(since(tui, mark)),
+		30_000,
+		"fork selector",
+		() => screenSince(tui, mark),
+	);
 	for (let index = 0; index < upPresses; index++) {
 		tui.pty.write(UP);
 		await Bun.sleep(150);
 	}
+	const cursorOn = new RegExp(`›\\s*${selected}\\b`);
+	await waitFor(
+		() => cursorOn.test(since(tui, mark)),
+		30_000,
+		`fork selector on ${selected}`,
+		() => screenSince(tui, mark),
+	);
 	tui.pty.write("\r");
 	let successor: string | undefined;
 	await waitFor(
@@ -223,19 +322,21 @@ async function forkFrom(tui: Tui, sessions: string, source: string, upPresses: n
 				);
 			for (const file of await transcriptFiles(sessions)) {
 				if (before.has(file)) continue;
-				if ((await readTranscript(file)).header.parentSession === sourceHeader.id) successor = file;
+				if (namesParent((await readTranscript(file)).header.parentSession, sourceHeader.id, source))
+					successor = file;
 			}
 			return successor !== undefined;
 		},
 		30_000,
 		"fork successor transcript",
+		async () => `${screenSince(tui, mark)}\n--- transcripts ---\n${(await transcriptFiles(sessions)).join("\n")}`,
 	);
 	await waitFor(() => /Forked to a new session/.test(since(tui, mark)), 30_000, "fork confirmation");
 	expect(since(tui, mark)).not.toMatch(REFUSAL);
 	const fork = await readTranscript(successor!);
 	expect(fork.header.id).not.toBe(sourceHeader.id);
 	expect(path.basename(successor!)).not.toBe(path.basename(source));
-	expect(fork.header.parentSession).toBe(sourceHeader.id);
+	expect(namesParent(fork.header.parentSession, sourceHeader.id, source)).toBe(true);
 	// The selected prompt is restored for editing, not submitted: still absent once the
 	// post-fork redraw has settled and the editor shows it.
 	await waitFor(() => new RegExp(`>\\s*${selected}\\b`).test(since(tui, mark)), 30_000, "restored prompt in editor");
@@ -269,15 +370,20 @@ async function runControls(
 	tag: string,
 ) {
 	const before = (await readTranscript(file)).entries.length;
-	await sendCommand(tui, "/model fake/fake-model", /fake-model/);
-	await sendCommand(tui, "/model fake/fake-model-b", /fake-model-b/);
-	await sendCommand(tui, "/fast off", /Fast mode/i);
-	await sendCommand(tui, "/fast on", /Fast mode/i);
-	await sendCommand(tui, "/effort low", /effort/i);
-	const effortMark = tui.mark();
-	await sendCommand(tui, "/effort high", /Effective effort: \w+/);
-	const effort = /Effective effort: \w+/.exec(since(tui, effortMark))![0];
-	await sendCommand(tui, `/rename renamed-${tag}`, new RegExp(`renamed-${tag}`));
+	await sendCommand(tui, file, "/model fake/fake-model", modelChange("fake/fake-model"));
+	await sendCommand(tui, file, "/model fake/fake-model-b", modelChange("fake/fake-model-b"));
+	// On, then off: whatever tier the session starts with, both are changes.
+	await sendCommand(tui, file, "/fast on", tierChange("priority"));
+	await sendCommand(tui, file, "/fast off", tierChange(null));
+	await sendCommand(tui, file, "/effort low", operatorEffort);
+	const high = await sendCommand(tui, file, "/effort high", operatorEffort);
+	// The effective level the control recorded after clamping to the model.
+	const effortEntry = high.findLast(entry => entry.type === "thinking_level_change" && entry.operatorIntent === true);
+	expect(effortEntry).toBeDefined();
+	const effort = effortEntry!.thinkingLevel;
+	await sendCommand(tui, file, `/rename renamed-${tag}`, added =>
+		added.some(entry => JSON.stringify(entry).includes(`"title":"renamed-${tag}"`)),
+	);
 	const prompt = `fork-${tag}-after`;
 	tui.pty.write(`${prompt}\r`);
 	await replied(file, prompt);
@@ -329,7 +435,12 @@ async function settledSnapshot(dir: string): Promise<Record<string, string> | nu
 	throw new Error(`${dir} did not settle`);
 }
 
-async function fixture() {
+/**
+ * An isolated root with the fake model. `ownership` writes `session.ownership.mode` into the
+ * operator's config (the setting is global-only; the env override can only lower it), and
+ * `branchSummaries` makes `/tree` ask whether to summarize the branch it leaves.
+ */
+async function fixture(options: { ownership?: "observe" | "enforce"; branchSummaries?: boolean } = {}) {
 	const root = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-fork-single-tui-"));
 	roots.push(root);
 	const cwd = path.join(root, "workspace");
@@ -341,7 +452,12 @@ async function fixture() {
 	const model = startFakeModel();
 	await writeModelsConfig(agent, model.port);
 	// Keep almost nothing recent so a manual /compact of this short session has work to do.
-	await Bun.write(path.join(agent, "config.yml"), "compaction:\n  keepRecentTokens: 1\n");
+	await Bun.write(
+		path.join(agent, "config.yml"),
+		`compaction:\n  keepRecentTokens: 1\n${options.branchSummaries ? "branchSummary:\n  enabled: true\n" : ""}${
+			options.ownership ? `session:\n  ownership:\n    mode: ${options.ownership}\n` : ""
+		}`,
+	);
 	return { root, cwd, agent, sessions, cli, model };
 }
 
@@ -359,131 +475,274 @@ async function only(sessions: string): Promise<string> {
 	return file!;
 }
 
-/**
- * Known failing until the /fork fix lands: the test passes under it.failing only when the
- * run stops on exactly the reported refusal, so a harness break or timeout is not
- * mistaken for the reproduction. Flip to a plain it() with the fix.
- */
-function reproducesRefusal(refusal: RegExp, run: () => Promise<void>): () => Promise<void> {
-	return async () => {
-		try {
-			await run();
-		} catch (error) {
-			if (refusal.test(error instanceof Error ? error.message : String(error))) throw error;
-		}
-	};
-}
-
 describe.skipIf(process.platform === "win32")("/fork in a single interactive TUI", () => {
-	it.failing(
-		"forks from the newest and the first prompt after shared-append messages",
-		reproducesRefusal(/requires transaction admission: prepare branched session/, async () => {
-			const { root, cwd, agent, sessions, cli, model } = await fixture();
-			try {
-				const tui = startTui({ cli, cwd, root, agent });
-				await ready(tui);
-				tui.pty.write("fork-p1\r");
-				const source = await only(sessions);
-				await replied(source, "fork-p1");
-				tui.pty.write("fork-p2\r");
-				await replied(source, "fork-p2");
-				const sourceId = (await readTranscript(source)).header.id;
-
-				// Fork 1: the newest prompt. Model selection survives the fork.
-				await sendCommand(tui, "/model fake/fake-model-b", /fake-model-b/);
-				// The fork never writes the source's workflow state directory.
-				const sourceWorkflow = sessionRoot(cwd, sourceId);
-				const sourceWorkflowBefore = await settledSnapshot(sourceWorkflow);
-				const first = await forkFrom(tui, sessions, source, 0, "fork-p2");
-				expect(first.header.parentSession).toBe(sourceId);
-				expect(messagesWith(first.entries, "fork-p1")).toHaveLength(1);
-				expect(messagesWith(first.entries, "fork-p1-reply")).toHaveLength(1);
-				expect(first.entries.some(entry => entry.type === "model_change")).toBe(true);
-				// Submitting the restored prompt lands it in the fork, on the selected model.
-				await submitRestored(tui, first.file, "fork-p2");
-				await replied(first.file, "fork-p2");
-				expect(model.turns.at(-1)).toEqual({ model: "fake-model-b", prompt: "fork-p2" });
-				expect(Buffer.from(await Bun.file(source).arrayBuffer())).toEqual(first.sourceBytes);
-				const fork1Controls = await runControls(tui, first.file, model, "fork1");
-
-				// Fork 2: the first prompt, from the fork the TUI is now on.
-				const second = await forkFrom(tui, sessions, first.file, 2, "fork-p1");
-				expect(messagesWith(second.entries, "fork-p1")).toHaveLength(0);
-				expect(messagesWith(second.entries, "fork-p2")).toHaveLength(0);
-				await submitRestored(tui, second.file, "fork-p1");
-				await replied(second.file, "fork-p1");
-				expect(Buffer.from(await Bun.file(first.file).arrayBuffer())).toEqual(second.sourceBytes);
-				expect(await runControls(tui, second.file, model, "fork2")).toEqual(fork1Controls);
-				expect(Buffer.from(await Bun.file(source).arrayBuffer())).toEqual(first.sourceBytes);
-				expect(await treeSnapshot(sourceWorkflow)).toEqual(sourceWorkflowBefore);
-
-				// The source stays fully usable after being forked, and forks again once resumed.
-				tui.pty.kill();
-				await tui.done.catch(() => undefined);
-				const resumed = startTui({ cli, cwd, root, agent, extra: ["--resume", sourceId] });
-				await ready(resumed);
-				expect(await runControls(resumed, source, model, "source")).toEqual(fork1Controls);
-				expect(await transcriptById(sessions, sourceId)).toBe(source);
-				// A real /compact, then a fork whose branch path carries the compaction.
-				resumed.pty.write("/compact\r");
-				await waitFor(
-					async () => (await readTranscript(source)).entries.some(entry => entry.type === "compaction"),
-					60_000,
-					"compaction entry",
-				);
-				resumed.pty.write("fork-after-compact\r");
-				await replied(source, "fork-after-compact");
-				const resumedWorkflow = await settledSnapshot(sourceWorkflow);
-				const third = await forkFrom(resumed, sessions, source, 0, "fork-after-compact");
-				expect(third.entries.some(entry => entry.type === "compaction")).toBe(true);
-				expect(messagesWith(third.entries, "fork-source-after")).toHaveLength(1);
-				await submitRestored(resumed, third.file, "fork-after-compact");
-				await replied(third.file, "fork-after-compact");
-				expect(model.turns.at(-1)).toEqual({ model: "fake-model-b", prompt: "fork-after-compact" });
-				expect(Buffer.from(await Bun.file(source).arrayBuffer())).toEqual(third.sourceBytes);
-				expect(await treeSnapshot(sourceWorkflow)).toEqual(resumedWorkflow);
-			} finally {
-				await model.server.stop(true);
-			}
-		}),
-		240_000,
-	);
-
-	it("never writes the shared transcript when /fork runs beside a peer TUI", async () => {
+	it("forks from the newest and the first prompt after shared-append messages", async () => {
 		const { root, cwd, agent, sessions, cli, model } = await fixture();
 		try {
-			const a = startTui({ cli, cwd, root, agent });
+			const tui = startTui({ cli, cwd, root, agent });
+			await ready(tui);
+			tui.pty.write("fork-p1\r");
+			const source = await only(sessions);
+			await replied(source, "fork-p1");
+			tui.pty.write("fork-p2\r");
+			await replied(source, "fork-p2");
+			const sourceId = (await readTranscript(source)).header.id;
+
+			// Fork 1: the newest prompt. Model selection survives the fork.
+			await sendCommand(tui, source, "/model fake/fake-model-b", modelChange("fake/fake-model-b"));
+			// The fork never writes the source's workflow state directory.
+			const sourceWorkflow = sessionRoot(cwd, sourceId);
+			const sourceWorkflowBefore = await settledSnapshot(sourceWorkflow);
+			const first = await forkFrom(tui, sessions, source, 0, "fork-p2");
+			expect(namesParent(first.header.parentSession, sourceId, source)).toBe(true);
+			expect(messagesWith(first.entries, "fork-p1")).toHaveLength(1);
+			expect(messagesWith(first.entries, "fork-p1-reply")).toHaveLength(1);
+			expect(first.entries.some(entry => entry.type === "model_change")).toBe(true);
+			// Submitting the restored prompt lands it in the fork, on the selected model.
+			await submitRestored(tui, first.file, "fork-p2");
+			await replied(first.file, "fork-p2");
+			expect(model.turns.at(-1)).toEqual({ model: "fake-model-b", prompt: "fork-p2" });
+			expect(Buffer.from(await Bun.file(source).arrayBuffer())).toEqual(first.sourceBytes);
+			const fork1Controls = await runControls(tui, first.file, model, "fork1");
+
+			// Fork 2: the first prompt, from the fork the TUI is now on.
+			const second = await forkFrom(tui, sessions, first.file, 2, "fork-p1");
+			expect(messagesWith(second.entries, "fork-p1")).toHaveLength(0);
+			expect(messagesWith(second.entries, "fork-p2")).toHaveLength(0);
+			await submitRestored(tui, second.file, "fork-p1");
+			await replied(second.file, "fork-p1");
+			expect(Buffer.from(await Bun.file(first.file).arrayBuffer())).toEqual(second.sourceBytes);
+			expect(await runControls(tui, second.file, model, "fork2")).toEqual(fork1Controls);
+			expect(Buffer.from(await Bun.file(source).arrayBuffer())).toEqual(first.sourceBytes);
+			expect(await treeSnapshot(sourceWorkflow)).toEqual(sourceWorkflowBefore);
+
+			// The source stays fully usable after being forked, and forks again once resumed.
+			tui.pty.kill();
+			await tui.done.catch(() => undefined);
+			const resumed = startTui({ cli, cwd, root, agent, extra: ["--resume", sourceId] });
+			await ready(resumed);
+			expect(await runControls(resumed, source, model, "source")).toEqual(fork1Controls);
+			expect(await transcriptById(sessions, sourceId)).toBe(source);
+			// A real /compact, then a fork whose branch path carries the compaction.
+			resumed.pty.write("/compact\r");
+			await waitFor(
+				async () => (await readTranscript(source)).entries.some(entry => entry.type === "compaction"),
+				60_000,
+				"compaction entry",
+			);
+			resumed.pty.write("fork-after-compact\r");
+			await replied(source, "fork-after-compact");
+			const resumedWorkflow = await settledSnapshot(sourceWorkflow);
+			const third = await forkFrom(resumed, sessions, source, 0, "fork-after-compact");
+			expect(third.entries.some(entry => entry.type === "compaction")).toBe(true);
+			expect(messagesWith(third.entries, "fork-source-after")).toHaveLength(1);
+			await submitRestored(resumed, third.file, "fork-after-compact");
+			await replied(third.file, "fork-after-compact");
+			expect(model.turns.at(-1)).toEqual({ model: "fake-model-b", prompt: "fork-after-compact" });
+			expect(Buffer.from(await Bun.file(source).arrayBuffer())).toEqual(third.sourceBytes);
+			expect(await treeSnapshot(sourceWorkflow)).toEqual(resumedWorkflow);
+		} finally {
+			await model.server.stop(true);
+		}
+	}, 240_000);
+
+	it("never writes the original when /fork runs in a TUI a peer's write stopped", async () => {
+		const { root, cwd, agent, sessions, cli, model } = await fixture();
+		try {
+			// Two writers on one session exist only below the default `enforce`, which gives the
+			// second TUI the held-session warning instead. Below it, both write the session directly.
+			const a = startTui({ cli, cwd, root, agent, ownership: "observe" });
 			await ready(a);
 			a.pty.write("fork-a1\r");
-			const shared = await only(sessions);
-			await replied(shared, "fork-a1");
-			const sessionId = (await readTranscript(shared)).header.id;
-			const b = startTui({ cli, cwd, root, agent, extra: ["--resume", sessionId] });
+			const original = await only(sessions);
+			await replied(original, "fork-a1");
+			const sessionId = (await readTranscript(original)).header.id;
+			const b = startTui({ cli, cwd, root, agent, extra: ["--resume", sessionId], ownership: "observe" });
 			await ready(b);
 			b.pty.write("fork-b1\r");
-			await replied(shared, "fork-b1");
+			await replied(original, "fork-b1");
+			// A's view predates B's turn: its next write stops with the identity-mismatch message.
+			const stop = a.mark();
 			a.pty.write("fork-a2\r");
-			await replied(shared, "fork-a2");
-
-			for (const tui of [a, b]) {
-				const bytes = Buffer.from(await Bun.file(shared).arrayBuffer());
-				const mark = tui.mark();
-				tui.pty.write("/fork\r");
-				// The peer's sibling branch is foreign to this opener: the fork is refused,
-				// before the picker opens or, at the latest, when a prompt is selected.
-				await waitFor(() => /Fork failed|›\s*fork-[ab]\d/.test(since(tui, mark)), 30_000, "fork refusal or picker");
-				if (!/Fork failed/.test(since(tui, mark))) tui.pty.write("\r");
-				await waitFor(() => /Fork failed/.test(since(tui, mark)), 30_000, "fork refusal");
-				expect(since(tui, mark)).toMatch(/requires transaction admission: prepare branched session/);
-				expect(await transcriptFiles(sessions)).toEqual([shared]);
-				expect(Buffer.from(await Bun.file(shared).arrayBuffer())).toEqual(bytes);
-			}
-			// Both openers keep working on the shared session.
-			a.pty.write("fork-a3\r");
-			await replied(shared, "fork-a3");
+			await waitFor(
+				() => since(a, stop).includes("Another process changed this session's transcript"),
+				60_000,
+				"the identity-mismatch stop",
+				() => screenSince(a, stop),
+			);
+			await quiet(a);
+			expect(messagesWith((await readTranscript(original)).entries, "fork-a2")).toHaveLength(0);
+			const bytes = Buffer.from(await Bun.file(original).arrayBuffer());
+			// The stopped process's /fork is refused, before the picker opens or, at the latest, when a
+			// prompt is selected; nothing is written and no copy appears.
+			const mark = a.mark();
+			a.pty.write("/fork\r");
+			await waitFor(
+				() => /Error:|›\s*fork-a\d/.test(since(a, mark)),
+				30_000,
+				"fork refusal or picker",
+				() => screenSince(a, mark),
+			);
+			if (!/Error:/.test(since(a, mark))) a.pty.write("\r");
+			await waitFor(
+				() => since(a, mark).includes("Another process changed this session's transcript"),
+				30_000,
+				"fork refusal",
+				() => screenSince(a, mark),
+			);
+			await quiet(a);
+			expect(await transcriptFiles(sessions)).toEqual([original]);
+			expect(Buffer.from(await Bun.file(original).arrayBuffer())).toEqual(bytes);
+			// B keeps writing the original.
 			b.pty.write("fork-b2\r");
-			await replied(shared, "fork-b2");
-			expect(await transcriptFiles(sessions)).toEqual([shared]);
+			await replied(original, "fork-b2");
+		} finally {
+			await model.server.stop(true);
+		}
+	}, 240_000);
+});
+
+const DOWN = "\x1b[B";
+
+/**
+ * Drive `/tree`: move the cursor with `keys` until `cursorOn` shows it on the target, select it,
+ * and answer "Summarize branch?" (the fixture enables branch summaries). Returns the added entries.
+ */
+async function navigateTree(tui: Tui, file: string, keys: string[], cursorOn: RegExp, summarize: boolean) {
+	await quiet(tui);
+	const count = (await readTranscript(file)).entries.length;
+	const mark = tui.mark();
+	tui.pty.write("/tree\r");
+	await waitFor(
+		() => /Session Tree/.test(since(tui, mark)),
+		30_000,
+		"tree selector",
+		() => screenSince(tui, mark),
+	);
+	for (const key of keys) {
+		tui.pty.write(key);
+		await Bun.sleep(150);
+	}
+	await waitFor(
+		() => cursorOn.test(since(tui, mark)),
+		30_000,
+		"tree cursor on the target",
+		() => screenSince(tui, mark),
+	);
+	tui.pty.write("\r");
+	await waitFor(
+		() => /Summarize branch\?/.test(since(tui, mark)),
+		30_000,
+		"summary choice",
+		() => screenSince(tui, mark),
+	);
+	if (summarize) {
+		tui.pty.write(DOWN);
+		await Bun.sleep(150);
+	}
+	tui.pty.write("\r");
+	return { mark, count };
+}
+
+// Single-owner design §7.2 #7: one TUI, no peer. It writes its session directly in every
+// ownership mode, so after its first messages every control takes effect, claimed or not.
+describe.skipIf(process.platform === "win32")("single-TUI control matrix", () => {
+	it.each([
+		"enforce",
+		"observe",
+	] as const)("%s: star, rename, rewind, tree summary, compaction, move, /fork and /drop all take effect", async ownership => {
+		const { root, cwd, agent, sessions, cli, model } = await fixture({ ownership, branchSummaries: true });
+		try {
+			const tui = startTui({ cli, cwd, root, agent });
+			await ready(tui);
+			tui.pty.write("fork-m1\r");
+			const source = await only(sessions);
+			await replied(source, "fork-m1");
+			tui.pty.write("fork-m2\r");
+			await replied(source, "fork-m2");
+			const sourceId = (await readTranscript(source)).header.id;
+
+			await sendCommand(tui, source, "/star", added =>
+				added.some(entry => entry.type === "header_patch" && JSON.stringify(entry).includes('"starred":true')),
+			);
+			await sendCommand(tui, source, "/rename matrix-renamed", added =>
+				added.some(entry => JSON.stringify(entry).includes('"title":"matrix-renamed"')),
+			);
+
+			// Rewind: back to the first reply without a summary, then a new prompt branches there.
+			const rewind = await navigateTree(tui, source, [UP, UP], /›\s*▸\s*assistant: fork-m1-reply/, false);
+			await waitFor(() => /Navigated to selected point/.test(since(tui, rewind.mark)), 30_000, "rewind");
+			expect(since(tui, rewind.mark)).not.toMatch(REFUSAL);
+			tui.pty.write("fork-m3\r");
+			await replied(source, "fork-m3");
+			const branched = (await readTranscript(source)).entries;
+			const m1Reply = messagesWith(branched, "fork-m1-reply")[0]!;
+			const m2 = messagesWith(branched, "fork-m2")[0]!;
+			const byId = new Map(branched.map(entry => [entry.id, entry]));
+			const ancestors: (string | undefined)[] = [];
+			for (let at = messagesWith(branched, "fork-m3")[0]?.parentId; at; at = byId.get(at)?.parentId)
+				ancestors.push(at);
+			expect(ancestors).toContain(m1Reply.id);
+			expect(ancestors).not.toContain(m2.id);
+
+			// Tree summary: back to the second reply, summarizing the branch it leaves.
+			const summary = await navigateTree(tui, source, [DOWN, DOWN], /›[\s│]*▸?\s*assistant: fork-m2-reply/, true);
+			await waitFor(
+				async () => (await addedSince(source, summary.count)).some(entry => entry.type === "branch_summary"),
+				60_000,
+				"branch summary entry",
+				() => screenSince(tui, summary.mark),
+			);
+			expect(since(tui, summary.mark)).not.toMatch(REFUSAL);
+
+			tui.pty.write("/compact\r");
+			await waitFor(
+				async () => (await readTranscript(source)).entries.some(entry => entry.type === "compaction"),
+				60_000,
+				"compaction entry",
+			);
+
+			// Move Session: the transcript leaves this workspace's session directory.
+			const movedCwd = path.join(root, "moved");
+			await fs.mkdir(movedCwd, { recursive: true });
+			const movedSessions = SessionManager.getDefaultSessionDirReadOnly(movedCwd, agent);
+			const moveMark = tui.mark();
+			tui.pty.write(`/move ${movedCwd}\r`);
+			let moved: string | undefined;
+			await waitFor(
+				async () => {
+					moved = await transcriptById(movedSessions, sourceId);
+					return moved !== undefined && !(await Bun.file(source).exists());
+				},
+				30_000,
+				"the moved transcript",
+				() => screenSince(tui, moveMark),
+			);
+			expect(since(tui, moveMark)).not.toMatch(REFUSAL);
+			tui.pty.write("fork-m4\r");
+			await replied(moved!, "fork-m4");
+			// The move kept the star and the title.
+			expect(await Bun.file(moved!).text()).toContain('"starred":true');
+			expect(await Bun.file(moved!).text()).toContain('"title":"matrix-renamed"');
+
+			// /fork from the second prompt, then /drop the fork: the source stays.
+			// The selector lists every user message, the rewound-from branch's fork-m3 included.
+			const fork = await forkFrom(tui, movedSessions, moved!, 2, "fork-m2");
+			expect(namesParent(fork.header.parentSession, sourceId, moved!)).toBe(true);
+			await submitRestored(tui, fork.file, "fork-m2");
+			await replied(fork.file, "fork-m2");
+			await quiet(tui);
+			const dropMark = tui.mark();
+			tui.pty.write("/drop\r");
+			await waitFor(
+				async () => !(await Bun.file(fork.file).exists()),
+				30_000,
+				"the dropped fork",
+				() => screenSince(tui, dropMark),
+			);
+			await waitFor(() => /Session dropped/.test(since(tui, dropMark)), 30_000, "drop confirmation");
+			expect(since(tui, dropMark)).not.toMatch(REFUSAL);
+			expect(Buffer.from(await Bun.file(moved!).arrayBuffer())).toEqual(fork.sourceBytes);
 		} finally {
 			await model.server.stop(true);
 		}

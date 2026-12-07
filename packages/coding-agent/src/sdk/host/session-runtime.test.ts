@@ -40,6 +40,7 @@ import type {
 	ClientBridgePermissionToolCall,
 } from "../../session/client-bridge";
 import { SessionManager } from "../../session/session-manager";
+import { SessionHeldError } from "../../session/session-owner-holder";
 import {
 	registerOwnedRegistration,
 	resetTerminalAbortRegistriesForTests,
@@ -62,8 +63,10 @@ import { PromptDeadlineManager } from "../prompt-deadline-manager";
 import {
 	AUTHORIZATION_QUERY_OPERATIONS,
 	isSecureLocalOperation,
+	PROVIDER_SETUP_QUERY_OPERATIONS,
 	SECURE_LOCAL_OPERATIONS,
 } from "../protocol/client-control-contracts";
+import { ProviderSetupError } from "../provider-setup-controls";
 import { getSecureLocalAuthority, tryGetSecureLocalAuthority } from "../secure-local-authority";
 import { SECURE_LOCAL_PROOF_FIELD, signSecureLocalFrame } from "../secure-local-controls";
 import { abortAndPromptSteerClientRef } from "./control";
@@ -175,6 +178,9 @@ test("public factory advertises authorization only with affirmative installed au
 		if (authority === true) {
 			expect(capabilities.secureLocalOperations).toContain("auth.apiKey.store");
 			expect(capabilities.secureLocalOperations).toContain("auth.status");
+			expect(capabilities.secureLocalOperations).toEqual(
+				expect.arrayContaining(["provider.presets.list", "provider.endpoint.get", "provider.endpoint.set"]),
+			);
 		} else {
 			expect(capabilities.secureLocalOperations).toBeUndefined();
 		}
@@ -4808,7 +4814,7 @@ describe("SessionSdkSessionRuntime", () => {
 					ok: false,
 					error: { code: "operation_prohibited" },
 				});
-			for (const query of AUTHORIZATION_QUERY_OPERATIONS)
+			for (const query of [...AUTHORIZATION_QUERY_OPERATIONS, ...PROVIDER_SETUP_QUERY_OPERATIONS])
 				expect(await request({ type: "query_request", query, input: {} })).toMatchObject({
 					ok: false,
 					error: { code: "operation_prohibited" },
@@ -4821,6 +4827,71 @@ describe("SessionSdkSessionRuntime", () => {
 			} else if (mode === "symlink-key") {
 				expect(await fsPromises.readlink(keyPath)).toBe(preservedPath);
 			}
+		} finally {
+			await handlers.get("session_shutdown")?.({}, context);
+			await rm(cwd, { recursive: true, force: true });
+		}
+	});
+
+	test("granted provider setup operations reach the session controls with their inputs and fixed error codes", async () => {
+		const cwd = await mkdtemp(path.join(os.tmpdir(), "gjc-sdk-provider-setup-route-"));
+		const agentDir = path.join(cwd, "agent");
+		const handlers = new Map<string, (event: unknown, ctx: ExtensionContext) => Promise<void> | void>();
+		const waiters = new Map<string, (frame: SdkFrame) => void>();
+		const transport = memoryTransport(frame => {
+			if (typeof frame.id === "string") waiters.get(frame.id)?.(frame);
+		});
+		const api = {
+			on(event: string, handler: (event: unknown, ctx: ExtensionContext) => Promise<void> | void) {
+				handlers.set(event, handler);
+			},
+		} as unknown as ExtensionAPI;
+		const calls: [string, unknown][] = [];
+		const context: ExtensionContext = {
+			...extensionContext(transport.sessionId, cwd),
+			sdkBindings: () => ["sdkControl"],
+			getSdkClientControlOperations: () => [...SECURE_LOCAL_OPERATIONS],
+			sdkControl: async (operation, input) => {
+				calls.push([operation, input]);
+				if (operation === "provider.endpoint.set")
+					throw new ProviderSetupError(
+						"invalid_input",
+						"This provider accepts only a localhost or loopback address.",
+					);
+				return { provider: "omlx", fields: [], values: {}, source: {} };
+			},
+		};
+		try {
+			const authority = await getSecureLocalAuthority(agentDir);
+			const request = async (frame: SdkFrame): Promise<SdkFrame> => {
+				const id = `provider-setup-${waiters.size}`;
+				const response = Promise.withResolvers<SdkFrame>();
+				waiters.set(id, response.resolve);
+				const wireFrame: SdkFrame = { ...frame, id, connectionId: "client" };
+				wireFrame[SECURE_LOCAL_PROOF_FIELD] = signSecureLocalFrame(authority, transport.token, wireFrame);
+				transport.feed("client", wireFrame);
+				return await response.promise;
+			};
+			createTestRuntimeExtension(api, { agentDir, createTransport: async () => transport });
+			await handlers.get("session_start")?.({}, context);
+			expect(
+				await request({ type: "query_request", query: "provider.endpoint.get", input: { provider: "omlx" } }),
+			).toMatchObject({ ok: true, result: { provider: "omlx" } });
+			const values = { baseUrl: "https://omlx.example.test/v1" };
+			expect(
+				await request({
+					type: "control_request",
+					operation: "provider.endpoint.set",
+					input: { provider: "omlx", values },
+				}),
+			).toMatchObject({
+				ok: false,
+				error: { code: "invalid_input", message: "This provider accepts only a localhost or loopback address." },
+			});
+			expect(calls).toEqual([
+				["provider.endpoint.get", { provider: "omlx" }],
+				["provider.endpoint.set", { provider: "omlx", values }],
+			]);
 		} finally {
 			await handlers.get("session_shutdown")?.({}, context);
 			await rm(cwd, { recursive: true, force: true });
@@ -5224,7 +5295,7 @@ function makeTestPng(): Buffer {
 }
 
 interface InvocationHarness {
-	control(operation: string, input: Record<string, unknown>): Promise<ResponseFrame>;
+	control(operation: string, input: Record<string, unknown>, confirm?: boolean): Promise<ResponseFrame>;
 	controlAs(
 		connectionId: string,
 		operation: string,
@@ -5274,6 +5345,10 @@ async function invocationHarness(
 				| undefined,
 		) => void;
 		sdkControl?: (operation: string, input: Record<string, unknown>) => Promise<unknown>;
+		/** The session's compaction, context clear and active-tool selection, as the control surface calls them. */
+		compact?: () => Promise<void>;
+		clearContext?: () => Promise<boolean>;
+		setActiveTools?: (names: string[]) => Promise<void>;
 		/** Install the authoritative test transport liveness and disconnect callbacks. */
 		connectionLiveness?: boolean;
 		/** Throw to inject a durable-write failure for matching transitions. */
@@ -5322,6 +5397,7 @@ async function invocationHarness(
 			const result = await hooks.sendUserMessage?.(content, options);
 			return result === undefined ? "completed" : result;
 		},
+		...(hooks.setActiveTools ? { setActiveTools: hooks.setActiveTools } : {}),
 	} as unknown as ExtensionAPI;
 	const interceptorStore = hooks.persistInterceptor
 		? createInterceptorReconciliationStore(
@@ -5409,6 +5485,8 @@ async function invocationHarness(
 		],
 		...(hooks.setSdkPermissionProvider ? { setSdkPermissionProvider: hooks.setSdkPermissionProvider } : {}),
 		...(hooks.sdkControl ? { sdkControl: hooks.sdkControl } : {}),
+		...(hooks.compact ? { compact: hooks.compact } : {}),
+		...(hooks.clearContext ? { clearContext: hooks.clearContext } : {}),
 		isIdle: hooks.isIdle ?? (() => true),
 		abort: hooks.abort ?? (() => {}),
 		getActivePromptHandle: hooks.activePromptHandle ?? (() => undefined),
@@ -5430,7 +5508,8 @@ async function invocationHarness(
 		return promise;
 	};
 	return {
-		control: (operation, input) => request({ type: "control_request", operation, input }),
+		control: (operation, input, confirm) =>
+			request({ type: "control_request", operation, input, ...(confirm ? { confirm } : {}) }),
 		controlAs: (connectionId, operation, input, idempotencyKey) =>
 			request(
 				{
@@ -10574,6 +10653,82 @@ describe("post-acceptance invocation terminalization", () => {
 		}
 	});
 
+	test("a turn refused because another process holds the session answers live_session with the holder", async () => {
+		const cwd = await mkdtemp(path.join(os.tmpdir(), "gjc-terminalize-held-"));
+		try {
+			const refusal = new SessionHeldError("held-session-1", {
+				surface: "terminal",
+				pid: 4242,
+				host: "build-box",
+				gjcVersion: "0.0.0",
+			});
+			const harness = await invocationHarness("terminalize-held", cwd, {
+				sendUserMessage: async () => {
+					throw refusal;
+				},
+			});
+			// The response a remote client (ACP, `gjc sdk`) reads: the broker's held-session code and
+			// holder summary (surface and pid only), never `internal`.
+			expect(await harness.control("turn.prompt", { text: "hello", clientRef: "held-ref" })).toMatchObject({
+				ok: false,
+				error: {
+					code: "live_session",
+					message: refusal.operatorMessage,
+					holder: { surface: "terminal", pid: 4242 },
+				},
+			});
+			const rejected = await harness.control("turn.prompt", { text: "again", clientRef: "held-ref-2" });
+			expect(Object.keys(rejected.error as object).sort()).toEqual(["code", "holder", "message"]);
+			expect((rejected.error as { holder?: object }).holder).toEqual({ surface: "terminal", pid: 4242 });
+			// The submission status agrees with the response.
+			const status = await harness.query("turn.prompt_status", { clientRef: "held-ref" });
+			expect(status.result as Record<string, unknown>).toMatchObject({
+				status: "failed",
+				receiptState: "missing",
+				error: { code: "live_session" },
+			});
+			await harness.stop();
+		} finally {
+			await Bun.sleep(50);
+			await rm(cwd, { recursive: true, force: true });
+		}
+	});
+
+	test("a compaction, a context clear or an active-tool change on a held session answers live_session with the holder", async () => {
+		const cwd = await mkdtemp(path.join(os.tmpdir(), "gjc-control-held-"));
+		try {
+			const refusal = new SessionHeldError("held-session-2", {
+				surface: "terminal",
+				pid: 4343,
+				host: "build-box",
+				gjcVersion: "0.0.0",
+			});
+			const refuse = async (): Promise<never> => {
+				throw refusal;
+			};
+			const harness = await invocationHarness("control-held", cwd, {
+				compact: refuse,
+				clearContext: refuse,
+				setActiveTools: refuse,
+			});
+			const refused = {
+				ok: false,
+				error: {
+					code: "live_session",
+					message: refusal.operatorMessage,
+					holder: { surface: "terminal", pid: 4343 },
+				},
+			};
+			expect(await harness.control("compaction.run", {})).toMatchObject(refused);
+			expect(await harness.control("context.clear", {}, true)).toMatchObject(refused);
+			expect(await harness.control("tools.active.set", { names: ["read"] })).toMatchObject(refused);
+			await harness.stop();
+		} finally {
+			await Bun.sleep(50);
+			await rm(cwd, { recursive: true, force: true });
+		}
+	});
+
 	test("a later provider error never changes or re-opens an already terminal prompt", async () => {
 		const cwd = await mkdtemp(path.join(os.tmpdir(), "gjc-terminalize-once-"));
 		try {
@@ -11335,6 +11490,9 @@ describe("accepted-control zero-execution bound (#4668)", () => {
 		let abortCalls = 0;
 		let publicationFailed = false;
 		let correlation: { commandId?: string; turnId?: string } = {};
+		const recoveryCheckpoints: SdkOnlyDeadlineRecoveryCheckpoint[] = [];
+		const publicationAttempted = Promise.withResolvers<void>();
+		const recoveryRetired = Promise.withResolvers<void>();
 		try {
 			harness = await invocationHarness("deadline-stop-publication-loss", cwd, {
 				settings: {
@@ -11346,6 +11504,11 @@ describe("accepted-control zero-execution bound (#4668)", () => {
 					await neverSettlingPromise();
 				},
 				terminalAbortSeams: {
+					onDeadlineRecoveryCheckpointForTests: checkpoint => {
+						recoveryCheckpoints.push(checkpoint);
+						if (checkpoint.stage === "publication-result") publicationAttempted.resolve();
+						if (checkpoint.stage === "deadline-recovery-retired") recoveryRetired.resolve();
+					},
 					getTerminalTurnEpoch: () => epoch,
 					getActivePromptHandle: () => "deadline-publication-loss-run",
 					pendingToolExecutions: () => [],
@@ -11377,15 +11540,21 @@ describe("accepted-control zero-execution bound (#4668)", () => {
 			expect(accepted.ok).toBe(true);
 			correlation = { commandId: accepted.result?.commandId, turnId: accepted.result?.turnId };
 			await harness.emit("agent_start");
-			const abortDeadline = Date.now() + 2_000;
-			while (abortCalls === 0 && Date.now() < abortDeadline) await Bun.sleep(10);
-			expect(abortCalls).toBe(1);
-			const publicationDeadline = Date.now() + 2_000;
-			while (!publicationFailed && Date.now() < publicationDeadline) await Bun.sleep(10);
+			await publicationAttempted.promise;
+			expect(abortCalls, JSON.stringify(recoveryCheckpoints)).toBe(1);
 			expect(publicationFailed).toBe(true);
+			expect(recoveryCheckpoints.map(checkpoint => checkpoint.stage)).toEqual([
+				"terminalization-start",
+				"terminalization-result",
+				"publication-start",
+				"note-transition-start",
+				"note-transition-before-persist",
+				"note-transition-persisted",
+				"publication-result",
+			]);
 			// The ring append is authoritative even when this immediate broadcast
 			// fails; the deadline must reconcile it once without appending a duplicate.
-			await Bun.sleep(150);
+			await recoveryRetired.promise;
 			expect(await settledStatus(harness, "turn.prompt_status", correlation)).toMatchObject({
 				status: "failed",
 				error: { code: "prompt_deadline_exceeded" },

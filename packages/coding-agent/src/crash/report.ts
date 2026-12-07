@@ -99,7 +99,9 @@ export function buildCrashReportBody(input: BuildCrashReportBodyInput): Sanitize
 	if (!headline.ok) return headline;
 	const stack = sanitizeExternalCrashV1(record.body, 16 * 1024);
 	if (!stack.ok) return stack;
-	const messageClass = sanitizeExternalCrashV1(signature.messageClass, 1024);
+	// The signature's message class is the crash journal's preview, capped at
+	// CRASH_EVENT_MESSAGE_MAX_BYTES (256); the bound record re-derives the full one.
+	const messageClass = sanitizeExternalCrashV1(record.messageClass || signature.messageClass, 1024);
 	if (!messageClass.ok) return messageClass;
 	const errorName = sanitizeExternalCrashV1(signature.errorName, 128);
 	if (!errorName.ok) return errorName;
