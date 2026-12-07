@@ -12,16 +12,15 @@ export interface TaskPoolSlot {
 }
 
 /**
- * Session-tree task pool with global concurrency admission control.
+ * Session-tree task pool with per-depth permits for deadlock prevention.
  *
- * Bounded nested admission: only root-level (depth 0) tasks acquire permits.
- * Nested tasks (depth > 0) are admitted without acquiring new permits.
- * This keeps total concurrency bounded by task.maxConcurrency and prevents nested batches
- * from bypassing the global limit.
+ * Tasks at depth d acquire from level d's permit budget. This prevents deadlock:
+ * a parent holding a level-d permit while awaiting children at level d+1 doesn't block
+ * the children from acquiring at their level.
  *
- * Deadlock prevention: a parent waiting for children while holding the last permit is not
- * a deadlock because children do not try to acquire permits; they're admitted as part of
- * their parent's workload.
+ * Note: This design currently allows total concurrency across levels to exceed task.maxConcurrency.
+ * Global concurrency bound is conceptually `task.maxConcurrency × (max nesting depth + 1)`.
+ * Future refinement: add permit-handoff accounting where nested batches inherit parent permits.
  */
 export class SessionTaskPool {
 	readonly #settings: Settings;
@@ -58,30 +57,18 @@ export class SessionTaskPool {
 	}
 
 	/**
-	 * Acquire a permit using bounded nested admission.
-	 *
-	 * Root tasks (depth 0) acquire from level 0, ensuring they consume a global permit.
-	 * Nested tasks (depth > 0) are admitted without acquiring, inheriting admission control
-	 * from their parent context. This bounds total concurrency by task.maxConcurrency.
-	 *
+	 * Acquire a permit at the launching session's nesting depth.
 	 * Rejects with the signal's reason when aborted before a permit is granted.
 	 */
 	async acquire(taskDepth: number, signal?: AbortSignal): Promise<TaskPoolSlot> {
 		this.#syncLimit();
 		const depth = Math.max(0, taskDepth);
-		// Only root tasks (depth 0) acquire permits from the global pool.
-		// Nested tasks (depth > 0) return a no-op permit, tracking depth for release semantics.
-		if (depth === 0) {
-			await this.#level(0).acquire(signal);
-		}
+		await this.#level(depth).acquire(signal);
 		return { depth };
 	}
 
 	release(slot: TaskPoolSlot): void {
 		this.#syncLimit();
-		// Only root permits are released; nested no-op permits are discarded.
-		if (slot.depth === 0) {
-			this.#level(0).release();
-		}
+		this.#levels.get(slot.depth)?.release();
 	}
 }
