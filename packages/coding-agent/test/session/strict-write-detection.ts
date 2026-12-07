@@ -1,6 +1,6 @@
 /**
  * The strict seam for suites that gate on the write-path detector (single-owner design §7.4 G1:
- * zero `session_write_without_claim` in the strict-seam tests).
+ * zero detected writes, `write_while_held` or `write_without_claim`, in the strict-seam tests).
  *
  * The strict throw is not enough on its own: where the check sits inside a `try` that turns errors
  * into outcomes, the throw becomes a failed outcome and the test can still pass. The counter cannot
@@ -11,11 +11,17 @@
 import { afterEach, beforeEach, expect, vi } from "bun:test";
 import { SessionOwnershipTestHooks, sessionOwnershipCounters } from "../../src/session/session-ownership";
 
+/** Every write the detector caught: `write_while_held` plus `write_without_claim`. */
+export function detectedWrites(): number {
+	const counters = sessionOwnershipCounters();
+	return counters.write_while_held + counters.write_without_claim;
+}
+
 let baseline = 0;
 let declared = 0;
 
 function detections(): number {
-	return sessionOwnershipCounters().session_write_without_claim - baseline;
+	return detectedWrites() - baseline;
 }
 
 /** Declare detections this test causes on purpose; the `afterEach` check then expects exactly that many. */
@@ -32,11 +38,11 @@ export function undeclaredStrictDetections(): number {
 export async function outsideStrictSeam<T>(setup: () => Promise<T>): Promise<T> {
 	const strict = SessionOwnershipTestHooks.strictWriteDetection;
 	delete SessionOwnershipTestHooks.strictWriteDetection;
-	const before = sessionOwnershipCounters().session_write_without_claim;
+	const before = detectedWrites();
 	try {
 		return await setup();
 	} finally {
-		baseline += sessionOwnershipCounters().session_write_without_claim - before;
+		baseline += detectedWrites() - before;
 		if (strict === undefined) delete SessionOwnershipTestHooks.strictWriteDetection;
 		else SessionOwnershipTestHooks.strictWriteDetection = strict;
 	}
@@ -49,7 +55,7 @@ export async function outsideStrictSeam<T>(setup: () => Promise<T>): Promise<T> 
 export function useStrictWriteDetection(settle?: () => Promise<void>): void {
 	beforeEach(() => {
 		SessionOwnershipTestHooks.strictWriteDetection = true;
-		baseline = sessionOwnershipCounters().session_write_without_claim;
+		baseline = detectedWrites();
 		declared = 0;
 	});
 	afterEach(async () => {

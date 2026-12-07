@@ -34,8 +34,6 @@ export type OAuthProvider =
 	| "firepass"
 	| "fugu"
 	| "github-copilot"
-	| "google-gemini-cli"
-	| "google-antigravity"
 	| "gitlab-duo"
 	| "huggingface"
 	| "kimi-code"
@@ -80,10 +78,17 @@ export type OAuthProvider =
 
 export type OAuthProviderId = OAuthProvider | (string & {});
 
+/**
+ * What a prompt asks for, so a UI can pick a masked field, an email keyboard
+ * or a URL field. A prompt without a kind is treated as a secret.
+ */
+export type OAuthPromptKind = "secret" | "email" | "code" | "url" | "text";
+
 export type OAuthPrompt = {
 	message: string;
 	placeholder?: string;
 	allowEmpty?: boolean;
+	kind?: OAuthPromptKind;
 };
 
 export type OAuthAuthInfo = {

@@ -1,9 +1,19 @@
-export const AUTHORIZATION_QUERY_OPERATIONS = ["auth.providers.status", "auth.status", "auth.read"] as const;
+export const AUTHORIZATION_QUERY_OPERATIONS = [
+	"auth.providers.status",
+	"auth.status",
+	"auth.read",
+	"auth.accounts.list",
+] as const;
 export const AUTHORIZATION_MUTATION_OPERATIONS = [
 	"auth.start",
 	"auth.answer",
 	"auth.cancel",
 	"auth.apiKey.store",
+	"auth.accounts.remove",
+	// A control, not a query: it reads other tools' credential stores and the macOS keychain,
+	// so it runs only on an explicit request, never on a poll.
+	"auth.import.discover",
+	"auth.import.apply",
 ] as const;
 export const AUTHORIZATION_CONTROL_OPERATIONS = [
 	...AUTHORIZATION_QUERY_OPERATIONS,
@@ -13,6 +23,24 @@ export type AuthorizationControlOperation = (typeof AUTHORIZATION_CONTROL_OPERAT
 
 export function isAuthorizationControlOperation(operation: string): operation is AuthorizationControlOperation {
 	return AUTHORIZATION_CONTROL_OPERATIONS.some(candidate => candidate === operation);
+}
+
+export const PROVIDER_SETUP_QUERY_OPERATIONS = ["provider.presets.list", "provider.endpoint.get"] as const;
+export const PROVIDER_SETUP_MUTATION_OPERATIONS = [
+	"provider.preset.add",
+	"provider.custom.add",
+	"provider.endpoint.set",
+] as const;
+export const PROVIDER_SETUP_OPERATIONS = [
+	...PROVIDER_SETUP_QUERY_OPERATIONS,
+	...PROVIDER_SETUP_MUTATION_OPERATIONS,
+] as const;
+export type ProviderSetupOperation = (typeof PROVIDER_SETUP_OPERATIONS)[number];
+export type ProviderSetupQueryOperation = (typeof PROVIDER_SETUP_QUERY_OPERATIONS)[number];
+export type ProviderSetupMutationOperation = (typeof PROVIDER_SETUP_MUTATION_OPERATIONS)[number];
+
+export function isProviderSetupOperation(operation: string): operation is ProviderSetupOperation {
+	return PROVIDER_SETUP_OPERATIONS.some(candidate => candidate === operation);
 }
 
 /** Installed by a trusted local application in SessionRouter, never accepted from a wire request. */
@@ -25,6 +53,11 @@ export const SECURE_LOCAL_OPERATIONS = [
 	"auth.answer",
 	"auth.cancel",
 	"auth.apiKey.store",
+	"auth.accounts.list",
+	"auth.accounts.remove",
+	"auth.import.discover",
+	"auth.import.apply",
+	...PROVIDER_SETUP_OPERATIONS,
 ] as const;
 export type SecureLocalOperation = (typeof SECURE_LOCAL_OPERATIONS)[number];
 export function isSecureLocalOperation(value: unknown): value is SecureLocalOperation {

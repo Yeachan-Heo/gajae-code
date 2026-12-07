@@ -5,7 +5,6 @@
  * createAgentSession() options. The SDK does the heavy lifting.
  */
 
-import { existsSync } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -24,7 +23,7 @@ import {
 import { startupProjectEnvSnapshot } from "@gajae-code/utils/env";
 import { canonicalEnvKey } from "@gajae-code/utils/env-file";
 import chalk from "chalk";
-import { selectAppendSystemPromptFile } from "./cli/append-system-prompt";
+import { discoverAppendSystemPromptFile } from "./cli/append-system-prompt";
 import { type Args, resolvePlanModelOverride } from "./cli/args";
 import { processFileArguments } from "./cli/file-processor";
 import { fetchGithubChannelRelease } from "./cli/github-release";
@@ -32,7 +31,6 @@ import { buildInitialMessage } from "./cli/initial-message";
 import { resolveLaunchDisposition } from "./cli/launch-disposition";
 import { runListModelsCommand } from "./cli/list-models";
 import { promptHeldSession, selectSession } from "./cli/session-picker";
-import { getConfigDirs } from "./config";
 import { FileLockAcquireError, FileLockStagingCleanupError } from "./config/file-lock";
 import {
 	activateModelProfile,
@@ -55,13 +53,18 @@ import { getDefault, type SettingPath, Settings, settings } from "./config/setti
 import { resolveMachineLocalUpdateChannel, type UpdateChannel } from "./config/update-channel";
 import { BUNDLED_GROK_BUILD_EXTENSION_ID, getBundledGrokBuildExtensionFactory } from "./defaults/gjc-grok-cli";
 import { initializeWithSettings } from "./discovery";
+import { findExactMCPConfigPathSymlink, formatExactMCPConfigSymlinkWarning } from "./discovery/mcp-json";
 import { exportFromFile } from "./export/html";
 import type { ExtensionUIContext } from "./extensibility/extensions/types";
 import { releaseLaunchWorktreeReservationAfterRegistration } from "./gjc-runtime/launch-worktree-reservation";
 import { persistCoordinatorRuntimeInputReady } from "./gjc-runtime/session-state-sidecar";
 import { assertMasterLaunchArgs, assertMasterLaunchDisposition, createMasterModeContext } from "./master-mode/context";
 import type { AcpStartupOptions } from "./modes/acp/startup-options";
-import type { HeldSessionChoice, HeldSessionWarningOptions } from "./modes/components/session-held-warning";
+import {
+	type HeldSessionChoice,
+	type HeldSessionWarningOptions,
+	SESSION_HOST_WAITING_MESSAGE,
+} from "./modes/components/session-held-warning";
 import type { HeldSession, SessionSelectionResult } from "./modes/components/session-selector";
 import type { InteractiveMode } from "./modes/interactive-mode";
 import type { PrintModeOptions } from "./modes/print-mode";
@@ -95,11 +98,12 @@ import {
 	ManagedAppendIdentityMismatchError,
 	RESUME_REJECTED_OPERATOR_MESSAGE,
 } from "./session/internal/managed-session-storage";
+import { isUnsentTurnRefusal } from "./session/internal/prompt-ingress-refusal";
 import { probeHeldSessions, resolveSessionOwnership } from "./session/internal/session-claim-set";
 import { SessionMigrationBusyError } from "./session/internal/session-open-errors";
 import { composeOperatorMessage, operatorErrorMessage } from "./session/operator-error-message";
 import { setPrimaryControlSurface } from "./session/primary-control-surface";
-import { findSessionHandoverTarget, handOverSession } from "./session/session-handover";
+import { checkSessionHandover, handOverSession, type SessionHandoverWaitOptions } from "./session/session-handover";
 import {
 	resolveResumableSession,
 	SESSION_OVERSIZED_RECOVERY_MESSAGE,
@@ -121,6 +125,7 @@ import {
 	sessionOwnerHolderPhrase,
 	sessionOwnerSurface,
 	setSessionOwnerSurface,
+	setSessionOwnershipNoticeSink,
 } from "./session/session-ownership";
 import { dropProjectSuppliedSessionOwnershipOverride, sessionOwnershipModeFor } from "./session/session-ownership-mode";
 import { resolveStartupAuthConfig } from "./session/startup-auth-config";
@@ -399,7 +404,8 @@ export async function submitInteractiveInput(
 		| "showError"
 		| "checkShutdownRequested"
 		| "waitForAgentEnd"
-	>,
+	> &
+		Partial<Pick<InteractiveMode, "handleRefusedSessionTurn">>,
 	session: Pick<AgentSession, "prompt" | "promptCustomMessage"> & {
 		continuePersistedHistory?: AgentSession["continuePersistedHistory"];
 	},
@@ -408,6 +414,14 @@ export async function submitInteractiveInput(
 	if (input.cancelled) {
 		return;
 	}
+	// A turn enforce refused (another process holds the session, or gjc could not check), or one
+	// refused at prompt ingress (a session transition or busy admission), restores the draft; a held
+	// session gets the held warning.
+	const reportFailure = (error: unknown): void => {
+		const refused = isUnsentTurnRefusal(error);
+		if (refused && mode.handleRefusedSessionTurn) mode.handleRefusedSessionTurn(error, input);
+		else mode.showError(operatorErrorMessage(error));
+	};
 
 	try {
 		if (input.started) {
@@ -438,20 +452,15 @@ export async function submitInteractiveInput(
 				agentEnd.promise.then(() => ({ type: "agent_end" as const })),
 			]);
 			if (result.type === "error") {
-				const errorMessage = operatorErrorMessage(result.error);
-				mode.showError(errorMessage);
+				reportFailure(result.error);
 			} else if (result.type === "agent_end") {
-				void prompt.catch((error: unknown) => {
-					const errorMessage = operatorErrorMessage(error);
-					mode.showError(errorMessage);
-				});
+				void prompt.catch(reportFailure);
 			}
 		} finally {
 			agentEnd.dispose();
 		}
 	} catch (error: unknown) {
-		const errorMessage = operatorErrorMessage(error);
-		mode.showError(errorMessage);
+		reportFailure(error);
 	} finally {
 		mode.finishPendingSubmission(input);
 		await mode.checkShutdownRequested();
@@ -1171,6 +1180,8 @@ export async function runInteractiveMode(
 			mode.showStatus(notify.message);
 		}
 	}
+	// A session claim that could not lock under enforce (design §2.7): shown once, as startup notices are.
+	setSessionOwnershipNoticeSink(message => mode.showWarning(message));
 
 	// Open model selector on startup if session has no model and a fallback message.
 	if (options?.openModelSelectorWithFallback) {
@@ -1231,14 +1242,20 @@ export async function runInteractiveMode(
 	let deferredInitialImages: ImageContent[] | undefined;
 	const deferredInitialMessages: string[] = [];
 
+	// A startup turn enforce refused goes the way a typed one does (`submitInteractiveInput`).
+	const reportStartupFailure = (error: unknown, text = "", images?: ImageContent[]): void => {
+		if (error instanceof SessionHeldError || error instanceof SessionOwnershipError)
+			mode.handleRefusedSessionTurn(error, { text, images, cancelled: false, started: true });
+		else mode.showError(operatorErrorMessage(error));
+	};
+
 	const runStartupInputAndPromptLoop = async (): Promise<never> => {
 		const hasStartupInput = initialMessage !== undefined || initialMessages.length > 0;
 		if (!hasStartupInput && resumeAction === "continue-tail") {
 			try {
 				await session.continuePersistedHistory();
 			} catch (error: unknown) {
-				const errorMessage = operatorErrorMessage(error);
-				mode.showError(errorMessage);
+				reportStartupFailure(error);
 			}
 		}
 
@@ -1255,8 +1272,7 @@ export async function runInteractiveMode(
 					maybeGenerateStartupTitle(initialMessage, initialImages);
 					await session.prompt(initialMessage, { images: initialImages });
 				} catch (error: unknown) {
-					const errorMessage = operatorErrorMessage(error);
-					mode.showError(errorMessage);
+					reportStartupFailure(error, initialMessage, initialImages);
 				}
 			}
 		}
@@ -1465,6 +1481,8 @@ export interface SessionStartupNotices {
 	readonly held?: {
 		readonly choose: (error: SessionHeldError, options: HeldSessionWarningOptions) => Promise<HeldSessionChoice>;
 		readonly forked: (message: string) => void;
+		/** The warning is waiting for a launched session host to publish before it shows. */
+		readonly waiting?: () => void;
 	};
 }
 
@@ -1561,10 +1579,16 @@ export async function createSessionManager(
 			probe: Promise<SessionHeldError | undefined>,
 			continueHere: boolean,
 		): Promise<HeldStartupResolution | undefined> => {
-			const refusal = await probe;
-			if (!refusal) return undefined;
+			const probed = await probe;
+			if (!probed) return undefined;
 			const agentDir = activeSettings.getAgentDir();
-			const handover = continueHere ? await findSessionHandoverTarget(refusal, agentDir) : undefined;
+			const check = continueHere
+				? await checkSessionHandover(probed, agentDir, { onWaiting: held.waiting })
+				: { error: probed, target: undefined };
+			// The holder let go while the warning waited: open the session as unheld.
+			const refusal = check.error;
+			if (!refusal) return undefined;
+			const handover = check.target;
 			let note: string | undefined;
 			for (;;) {
 				const choice = await held.choose(refusal, { continueHere: handover !== undefined, note });
@@ -1770,15 +1794,6 @@ async function maybeAutoChdir(parsed: Args): Promise<void> {
 	}
 }
 
-/** User APPEND_SYSTEM.md only. Repository copies are not appended. */
-function discoverAppendSystemPromptFile(): string | undefined {
-	const candidates = getConfigDirs("", { existingOnly: false }).flatMap(entry => {
-		const filePath = path.join(entry.path, "APPEND_SYSTEM.md");
-		return existsSync(filePath) ? [{ level: entry.level, path: filePath }] : [];
-	});
-	return selectAppendSystemPromptFile(candidates);
-}
-
 async function buildSessionOptions(
 	parsed: Args,
 	scopedModels: ScopedModel[],
@@ -1789,12 +1804,21 @@ async function buildSessionOptions(
 	const options: CreateAgentSessionOptions = {
 		cwd: parsed.cwd ?? getProjectDir(),
 	};
-	if (parsed.mcpConfig !== undefined) options.mcpConfigPath = parsed.mcpConfig;
+	if (parsed.mcpConfig !== undefined) {
+		options.mcpConfigPath = parsed.mcpConfig;
+		// The exact-file reader rejects linked paths with a generic warning (#8140);
+		// name the link here, where the path is the operator's own argument. ACP
+		// rejects the option itself, so link advice could not help there.
+		const symlink = parsed.mode === "acp" ? undefined : await findExactMCPConfigPathSymlink(parsed.mcpConfig);
+		if (symlink) {
+			process.stderr.write(`${chalk.yellow(`Warning: ${formatExactMCPConfigSymlinkWarning(symlink)}`)}\n`);
+		}
+	}
 	if (parsed.noMcp === true) options.enableMcpAutoload = false;
 
 	const systemPromptSource = parsed.systemPrompt;
 	const resolvedSystemPrompt = await resolvePromptInput(systemPromptSource, "system prompt");
-	const appendPromptSource = parsed.appendSystemPrompt ?? discoverAppendSystemPromptFile();
+	const appendPromptSource = parsed.appendSystemPrompt ?? (await discoverAppendSystemPromptFile());
 	const resolvedAppendPrompt = await resolvePromptInput(appendPromptSource, "append system prompt");
 
 	if (sessionManager) {
@@ -2353,10 +2377,13 @@ export async function runRootCommand(
 		const handoverAgentDir = deps.settings?.getAgentDir() ?? getAgentDir();
 		const held = heldProbe && {
 			sessions: await heldProbe,
-			check: async (session: SessionInfo): Promise<HeldSession | undefined> => {
-				const error = await SessionManager.probeHeldTranscript(session.path, heldOwnership);
+			check: async (session: SessionInfo, wait?: SessionHandoverWaitOptions): Promise<HeldSession | undefined> => {
+				const probed = await SessionManager.probeHeldTranscript(session.path, heldOwnership);
+				if (!probed) return undefined;
+				// `error` is `undefined` when the holder let go while the warning waited: resume as unheld.
+				const { error, target } = await checkSessionHandover(probed, handoverAgentDir, wait);
 				if (!error) return undefined;
-				if (!(await findSessionHandoverTarget(error, handoverAgentDir))) return { error };
+				if (!target) return { error };
 				return { error, handOver: () => handOverSession(error, handoverAgentDir, heldOwnership) };
 			},
 		};
@@ -2725,6 +2752,8 @@ export async function runRootCommand(
 										held: {
 											choose: promptHeldSession,
 											forked: (message: string) => notifs.push({ kind: "info", message }),
+											// Before the TUI starts: a line on the terminal, above the warning.
+											waiting: () => process.stderr.write(`${SESSION_HOST_WAITING_MESSAGE}\n`),
 										},
 									}
 								: {}),

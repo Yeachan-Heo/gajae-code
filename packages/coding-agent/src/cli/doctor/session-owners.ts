@@ -13,11 +13,12 @@ import { collectDoctorProbe, type DoctorProbeResult } from "./probe-client";
 import type { DoctorCheck } from "./types";
 
 /**
- * Above this many sidecars the doctor warns. Sidecar pruning is not implemented yet, so one empty
- * `.session-owner` file per session ever opened accumulates; they are harmless, and must not be
- * deleted by hand while gjc runs (a deleted sidecar lets a second process lock a new one). 100,000
- * is years of heavy use (about 50 sessions a day for five years), so the warning means an outlier
- * worth reporting, not ordinary use; 10,000 fired within a year for heavy users.
+ * Above this many sidecars the doctor warns. One small `.session-owner` file stays per session until
+ * its recorded transcript is deleted and a claiming process prunes it (design §2.8); one that records
+ * no transcript stays. They are harmless, and must not be deleted by hand while gjc runs (a deleted
+ * sidecar lets a second process lock a new one). 100,000 is years of heavy use (about 50 sessions a
+ * day for five years), so the warning means an outlier worth reporting, not ordinary use; 10,000
+ * fired within a year for heavy users.
  */
 export const SESSION_OWNER_SIDECAR_LIMIT = 100_000;
 
