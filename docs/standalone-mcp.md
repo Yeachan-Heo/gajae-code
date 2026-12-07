@@ -187,7 +187,9 @@ file itself instead:
 
 ```bash
 # Record the prior state: no match means the key is unset.
-grep -n 'enableProjectConfig' ~/.gjc/agent/config.yml
+# Note: GJC_CODING_AGENT_DIR may select a non-default agent directory.
+AGENT_DIR=$(gjc config path)
+grep -n 'enableProjectConfig' "$AGENT_DIR/config.yml"
 # Enable project stdio servers for this example.
 gjc config set mcp.enableProjectConfig true
 ```
@@ -229,7 +231,8 @@ After the example, restore the setting to its prior state. Do one of the
 following based on what you recorded:
 
 - **If the key was unset**:
-  Edit `~/.gjc/agent/config.yml` and delete the `enableProjectConfig` entry
+  Get the active agent directory with `AGENT_DIR=$(gjc config path)`, then
+  edit `$AGENT_DIR/config.yml` and delete the `enableProjectConfig` entry
   that the example added (remove the `mcp:` section too if it becomes empty).
   There is no `gjc config unset` command. Unset keeps non-stdio project MCP
   servers loading but does not approve project stdio servers.
