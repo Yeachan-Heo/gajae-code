@@ -48,6 +48,7 @@ async function loginMiniMaxCodeWithBaseUrl(
 	const apiKey = await options.onPrompt({
 		message: "Paste your MiniMax Coding Plan API key",
 		placeholder: "sk-...",
+		kind: "secret",
 	});
 	if (options.signal?.aborted) {
 		throw new Error("Login cancelled");

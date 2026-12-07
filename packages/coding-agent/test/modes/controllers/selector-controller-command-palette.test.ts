@@ -3,6 +3,7 @@ import type { CommandPaletteComponent } from "@gajae-code/coding-agent/modes/com
 import { SelectorController } from "@gajae-code/coding-agent/modes/controllers/selector-controller";
 import type { InteractiveModeContext } from "@gajae-code/coding-agent/modes/types";
 import type { SlashCommand } from "@gajae-code/tui";
+import { SessionHeldError } from "../../../src/session/session-owner-holder";
 
 describe("SelectorController command palette", () => {
 	it("surfaces rejected handlers without an unhandled rejection", async () => {
@@ -35,6 +36,31 @@ describe("SelectorController command palette", () => {
 		} finally {
 			process.off("unhandledRejection", unhandled);
 		}
+	});
+	it("shows a held session's operator sentence, not its machine code", async () => {
+		const component = { clear: vi.fn(), detachChild: vi.fn(), addChild: vi.fn() };
+		const errorShown = Promise.withResolvers<void>();
+		const showError = vi.fn(() => errorShown.resolve());
+		const ctx = {
+			editorContainer: component,
+			editor: {},
+			restoreComposer: vi.fn(),
+			keybindings: { getKeys: () => [] },
+			ui: { setFocus: vi.fn(), requestRender: vi.fn() },
+			showError,
+		} as unknown as InteractiveModeContext;
+		const refusal = new SessionHeldError("held-session-5", { surface: "terminal", pid: 4646 });
+		new SelectorController(ctx).showCommandPalette(
+			[{ name: "drop", description: "Drop" }] as SlashCommand[],
+			[],
+			async () => {
+				throw refusal;
+			},
+		);
+		(component.addChild.mock.calls[0]?.[0] as CommandPaletteComponent).handleInput("\r");
+		await errorShown.promise;
+
+		expect(showError).toHaveBeenCalledWith(refusal.operatorMessage);
 	});
 	it("surfaces rejected action handlers", async () => {
 		const component = { clear: vi.fn(), detachChild: vi.fn(), addChild: vi.fn() };

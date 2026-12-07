@@ -595,12 +595,22 @@ function selectorMatchesRemovedRow(
 	);
 }
 
-/** Clear a global persistent pin only after its selected credential was removed. */
+/**
+ * Clear a global persistent pin whose selector names any of `removedIds` (rows being or
+ * already removed). SDK account removal calls this before deleting, so a failed settings
+ * write leaves the credential intact instead of a pin to a deleted row; `/logout` and
+ * `gjc accounts logout` still call it after their removal.
+ *
+ * With `activeStoreIdentity`, a numeric `id:` pin is cleared only when it was persisted
+ * for that same credential store: row numbers are store-local, so a pin bound to another
+ * store (an undefined identity never matches) is kept.
+ */
 export async function clearPersistentPinForRemovedRows(
 	settings: Pick<Settings, "commitAtomicBatchWithCurrent">,
 	provider: string,
 	inventory: readonly CredentialInventoryRecord[],
 	removedIds: readonly number[],
+	options?: { activeStoreIdentity: string | undefined },
 ): Promise<boolean> {
 	const removed = new Set(removedIds);
 	if (removed.size === 0) return false;
@@ -610,6 +620,11 @@ export async function clearPersistentPinForRemovedRows(
 		const pins = asRecord(auth?.credentialPins);
 		const selector = pins?.[provider];
 		if (typeof selector !== "string" || !selectorMatchesRemovedRow(selector, provider, inventory, removed)) return [];
+		if (options && parsePersistedCredentialSelector(selector)?.kind === "id") {
+			const pinStore =
+				typeof auth?.credentialPinStoreIdentity === "string" ? auth.credentialPinStoreIdentity.trim() : "";
+			if (!options.activeStoreIdentity || pinStore !== options.activeStoreIdentity) return [];
+		}
 		const nextPins = { ...pins };
 		delete nextPins[provider];
 		cleared = true;

@@ -154,7 +154,7 @@ export class AnthropicOAuthFlow extends OAuthCallbackFlow {
 			url,
 			instructions: this.#manualCode
 				? "Complete login in your browser. Anthropic will show an authorization code — paste it here."
-				: "Complete login in your browser. If the browser cannot reach this machine, paste the final redirect URL or authorization code when prompted. To pair by code instead, cancel this login and run /login anthropic --manual.",
+				: "Complete login in your browser. If the browser cannot reach this machine, paste the final redirect URL or authorization code when prompted. To pair by code instead, cancel this login and start it again in manual-code mode.",
 		};
 	}
 

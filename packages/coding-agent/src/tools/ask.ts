@@ -597,7 +597,7 @@ async function askSingleQuestion(
 				opts.push(`${checkbox} ${opt}`);
 			}
 
-			if (!navigation?.allowForward && selected.size > 0) {
+			if (selected.size > 0) {
 				opts.push(doneLabel);
 			}
 			opts.push(otherOptionLabel);

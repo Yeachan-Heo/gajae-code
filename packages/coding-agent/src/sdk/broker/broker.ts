@@ -406,8 +406,8 @@ export type BrokerResponse =
 			error: {
 				code: BrokerErrorCode;
 				message: string;
-				details?: ModelProfileErrorDetails | SpawnSubstrateFailure;
-				/** `live_session` from `session.resume`: the process that holds the session (single-owner). */
+				details?: ModelProfileErrorDetails | SpawnSubstrateFailure | Record<string, unknown>;
+				/** `live_session` from `session.resume` or `session.delete`: the process that holds the session (single-owner). */
 				holder?: SessionOwnerHolderSummary;
 				endpoint?: "unavailable";
 				cleanup?: BrokerCleanupEvidence;
@@ -478,6 +478,21 @@ function publicLifecycleLookupInput(
 	const target = objectRecord(input.target);
 	if (!target) return error("invalid_input", "session.lookup target must be an object");
 	return { operation: "session.create", target };
+}
+/**
+ * A `session.delete` refusal that leaves its key retryable, when the caller has also seen that the
+ * attempt left the ledger row as it found it (every delete effect is preceded by an `effect_started`
+ * transition). Before that transition the delete path emits these codes only for a live or held
+ * session (`live_session`) and a claim that could not be checked (`unavailable`); its other
+ * `unavailable` refusals follow an effect. A fresh request keeps its `accepted` binding. A cleanup
+ * replay keeps its pending or uncertain receipt, which resumes once the holder is gone.
+ */
+function isRetryableDeleteRefusal(operation: string, response: BrokerResponse): boolean {
+	return (
+		operation === "session.delete" &&
+		!response.ok &&
+		(response.error.code === "live_session" || response.error.code === "unavailable")
+	);
 }
 function lifecycleResponseState(response: BrokerResponse): LifecycleState {
 	if (response.ok) return "terminal_ok";
@@ -3199,31 +3214,42 @@ export class Broker {
 				// commit); admission below still needs the exact predicate on that fresh
 				// read and the late verdict, which requires the host's startup commit.
 				let firstMiss: SpawnRegistrationMiss | undefined;
+				// Retain exact-launch validated evidence for refusal diagnostics only, not
+				// cleanup authority: promotion may fence the receipt before the next read.
+				let observedStartupFailure: LifecycleFailureArtifact | undefined;
 				const ownerAlive = (): boolean => processIncarnationForBroker(this, pid) === incarnation;
 				if (
 					!registration.ok &&
 					registration.reason !== "mismatch" &&
 					ownerAlive() &&
-					(await hasSessionLifecycleReadiness(prep.stateRoot, prep.childId, marker)) &&
-					(await readSessionLifecycleFailure(prep.stateRoot, prep.childId, marker)) === undefined
+					(await hasSessionLifecycleReadiness(prep.stateRoot, prep.childId, marker))
 				) {
-					firstMiss = registration.reason ?? "inconclusive";
-					registration = await this.#spawnPromptLayer.awaitRegistration({
-						...registrationRequest,
-						deadlineAt: Date.now() + SPAWN_LATE_REGISTRATION_RECHECK_MS,
-						// An owner that provably exited or a readable failure receipt already
-						// decides the refusal; do not hold the spawn (or keep polling a
-						// contended index) for the bound. Only the tri-state observer decides
-						// exit: an owner it cannot query (a Windows PID that fails to open is
-						// one) is uncertain, not death, and a receipt still being promoted is
-						// not yet readable (ending on it would misreport the failure as a
-						// timeout); both keep waiting.
-						recheck: {
-							decided: async () =>
-								spawnOwnerProvablyExited(pid, incarnation) ||
-								(await readSessionLifecycleFailure(prep.stateRoot, prep.childId, marker)) !== undefined,
-						},
-					});
+					observedStartupFailure = await readSessionLifecycleFailure(prep.stateRoot, prep.childId, marker);
+					if (observedStartupFailure === undefined) {
+						firstMiss = registration.reason ?? "inconclusive";
+						registration = await this.#spawnPromptLayer.awaitRegistration({
+							...registrationRequest,
+							deadlineAt: Date.now() + SPAWN_LATE_REGISTRATION_RECHECK_MS,
+							// An owner that provably exited or a readable failure receipt already
+							// decides the refusal; do not hold the spawn (or keep polling a
+							// contended index) for the bound. Only the tri-state observer decides
+							// exit: an owner it cannot query (a Windows PID that fails to open is
+							// one) is uncertain, not death, and a receipt still being promoted is
+							// not yet readable (ending on it would misreport the failure as a
+							// timeout); both keep waiting.
+							recheck: {
+								decided: async () => {
+									if (spawnOwnerProvablyExited(pid, incarnation)) return true;
+									observedStartupFailure ??= await readSessionLifecycleFailure(
+										prep.stateRoot,
+										prep.childId,
+										marker,
+									);
+									return observedStartupFailure !== undefined;
+								},
+							},
+						});
+					}
 				}
 				const registrationMatches =
 					registration.ok &&
@@ -3255,7 +3281,8 @@ export class Broker {
 					const startupFailure =
 						lateVerdict.kind === "failed"
 							? lateVerdict.failure
-							: await readSessionLifecycleFailure(prep.stateRoot, prep.childId, marker);
+							: (observedStartupFailure ??
+								(await readSessionLifecycleFailure(prep.stateRoot, prep.childId, marker)));
 					const miss: SpawnRegistrationMiss | undefined = !registration.ok
 						? registration.reason
 						: registrationMatches
@@ -4878,6 +4905,9 @@ export class Broker {
 				// broker answers. An old broker simply omits both.
 				diagnosticGeneration: this.#diagnosticGeneration,
 				diagnosticProtocol: 1,
+				// Owner-routed close (`runtime-close-capability.ts`). A test seam publishes a broker
+				// without it, standing in for one that predates it.
+				...(process.env.GJC_SDK_TEST_BROKER_WITHOUT_OWNER_CLOSE === "1" ? {} : { ownerSessionClose: 1 as const }),
 				host: "127.0.0.1",
 				port,
 				url: `ws://127.0.0.1:${port}`,
@@ -5785,6 +5815,7 @@ export class Broker {
 			const {
 				lifecycleRequestId: _lifecycleRequestId,
 				abortCapability: _abortCapability,
+				closeCapability: _closeCapability,
 				...publicSession
 			} = session;
 			const incarnation = endpointIncarnation(session, session.sessionId);
@@ -6314,8 +6345,10 @@ export class Broker {
 					}
 					return replay;
 				}
+				const anchor = this.ledger.get(identity);
 				const outcome = await executeLifecycle(this, operation, input, identity, cleanup);
 				const response = outcome.response;
+				if (isRetryableDeleteRefusal(operation, response) && this.ledger.get(identity) === anchor) return response;
 				const storedResponse = credentialFreeLifecycleResponse(response) as BrokerResponse;
 				const recorded = await this.ledger.transition(identity, lifecycleResponseState(response), {
 					...(operation === "session.delete" &&
@@ -6342,8 +6375,10 @@ export class Broker {
 				const cleanup = (replay ? cleanupFromResponse(replay) : undefined) ?? reconstructedDeleteCleanup;
 				if (!cleanup)
 					return replay ?? error("terminal_uncertain", "prior lifecycle operation outcome is uncertain");
+				const anchor = this.ledger.get(identity);
 				const outcome = await executeLifecycle(this, operation, input, identity, cleanup);
 				const response = outcome.response;
+				if (isRetryableDeleteRefusal(operation, response) && this.ledger.get(identity) === anchor) return response;
 				const storedResponse = credentialFreeLifecycleResponse(response) as BrokerResponse;
 				const recorded = await this.ledger.transition(identity, lifecycleResponseState(response), {
 					...(pendingCleanupSessionId(response) ? { intendedSessionId: pendingCleanupSessionId(response) } : {}),
@@ -6365,8 +6400,11 @@ export class Broker {
 			if (begun.kind === "in_progress") return error("broker_restarting", "lifecycle operation is in progress");
 			const outcome = await executeLifecycle(this, operation, input, identity);
 			let response = outcome.response;
-			if (operation === "session.close" && !response.ok && response.error.code === "busy") {
-				await this.ledger.retryCloseRefusal(identity);
+			if (
+				(operation === "session.close" && !response.ok && response.error.code === "busy") ||
+				(isRetryableDeleteRefusal(operation, response) && this.ledger.get(identity)?.state === "accepted")
+			) {
+				await this.ledger.retryRefusal(identity);
 				return response;
 			}
 			if (operation === "session.close" && input.ifIdle === true && response.ok) {
