@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, spyOn } from "bun:test";
 import {
 	createGoogleAiUltraOAuth,
+	loginGoogleAiUltra,
 	type GoogleAiUltraCredentials as UltraCredentials,
 } from "../src/utils/oauth/google-ai-ultra";
 
@@ -39,18 +40,26 @@ afterEach(() => {
 	for (const restore of restorers.splice(0)) restore();
 });
 
-async function loginWithPastedUrl(buildUrl: (redirectUri: string, state: string) => string) {
+async function loginWithPastedUrl(
+	buildUrl: (redirectUri: string, state: string) => string,
+	options?: { reauthorize?: boolean },
+) {
 	let authUrl = "";
-	return googleAiUltraOAuth.login({
-		signal,
-		onAuth: event => {
-			authUrl = event.url;
+	const client = { clientId: "app-client", clientSecret: "app-secret" };
+	return loginGoogleAiUltra(
+		{
+			signal,
+			onAuth: event => {
+				authUrl = event.url;
+			},
+			onPrompt: async () => {
+				const params = new URL(authUrl).searchParams;
+				return buildUrl(params.get("redirect_uri")!, params.get("state")!);
+			},
 		},
-		onPrompt: async () => {
-			const params = new URL(authUrl).searchParams;
-			return buildUrl(params.get("redirect_uri")!, params.get("state")!);
-		},
-	});
+		client,
+		options,
+	);
 }
 
 describe("Google AI Ultra plan sign-in with a pasted URL", () => {
@@ -144,5 +153,103 @@ describe("Google AI Ultra plan token refresh", () => {
 			"Google token refresh failed: 400 invalid_dpop_proof",
 		);
 		expect(calls).toBe(2);
+	});
+});
+
+describe("Google AI Ultra plan reauthorization with new DPoP key", () => {
+	it("includes prompt=consent when reauthorize option is set", async () => {
+		let capturedNonce = "";
+		const client = { clientId: "app-client", clientSecret: "app-secret" };
+
+		mockFetch(async () => {
+			const idTokenData = {
+				iss: "https://accounts.google.com",
+				aud: "app-client",
+				exp: Math.floor(Date.now() / 1000) + 3600,
+				nonce: capturedNonce,
+				sub: "user-123",
+				email: "user@example.com",
+			};
+			const idToken = Buffer.from(JSON.stringify(idTokenData)).toString("base64url");
+			const fullIdToken = `header.${idToken}.sig`;
+
+			return new Response(
+				JSON.stringify({
+					access_token: "new-access",
+					refresh_token: "new-refresh",
+					expires_in: 3599,
+					scope: "openid email profile https://www.googleapis.com/auth/generative-language.peruserquota",
+					id_token: fullIdToken,
+				}),
+			);
+		});
+
+		let authUrl = "";
+		let hasConsent = false;
+
+		await loginGoogleAiUltra(
+			{
+				signal,
+				onAuth: event => {
+					authUrl = event.url;
+					capturedNonce = new URL(authUrl).searchParams.get("nonce") || "";
+					hasConsent = new URL(authUrl).searchParams.get("prompt") === "consent";
+				},
+				onPrompt: async () => {
+					const params = new URL(authUrl).searchParams;
+					return `${params.get("redirect_uri")}?state=${params.get("state")}&code=4%2F0Aabc`;
+				},
+			},
+			client,
+			{ reauthorize: true },
+		);
+
+		expect(hasConsent).toBe(true);
+	});
+});
+
+describe("Google AI Ultra plan identity from ID token", () => {
+	it("returns email and accountId from validated ID token claims", async () => {
+		let capturedNonce = "";
+
+		mockFetch(async (_url, _init) => {
+			// Return token response with the nonce that will be captured from onAuth
+			const idTokenData = {
+				iss: "https://accounts.google.com",
+				aud: "app-client",
+				exp: Math.floor(Date.now() / 1000) + 3600,
+				nonce: capturedNonce,
+				sub: "google-user-id-123",
+				email: "testuser@gmail.com",
+			};
+			const idToken = Buffer.from(JSON.stringify(idTokenData)).toString("base64url");
+			const fullIdToken = `header.${idToken}.sig`;
+
+			return new Response(
+				JSON.stringify({
+					access_token: "new-access",
+					refresh_token: "new-refresh",
+					expires_in: 3599,
+					scope: "openid email profile https://www.googleapis.com/auth/generative-language.peruserquota",
+					id_token: fullIdToken,
+				}),
+			);
+		});
+
+		let authUrl = "";
+		const credentials = (await googleAiUltraOAuth.login({
+			signal,
+			onAuth: event => {
+				authUrl = event.url;
+				capturedNonce = new URL(authUrl).searchParams.get("nonce") || "";
+			},
+			onPrompt: async () => {
+				const params = new URL(authUrl).searchParams;
+				return `${params.get("redirect_uri")}?state=${params.get("state")}&code=4%2F0Aabc`;
+			},
+		})) as UltraCredentials;
+
+		expect(credentials.email).toBe("testuser@gmail.com");
+		expect(credentials.accountId).toBe("google-user-id-123");
 	});
 });

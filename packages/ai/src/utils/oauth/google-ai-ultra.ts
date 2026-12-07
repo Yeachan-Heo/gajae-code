@@ -31,6 +31,15 @@ interface TokenResponse {
 	error_description?: string;
 }
 
+interface IdTokenClaims {
+	iss?: string;
+	aud?: string;
+	exp?: number;
+	nonce?: string;
+	sub?: string;
+	email?: string;
+}
+
 const TOKEN_URL = "https://oauth2.googleapis.com/token";
 const QUOTA_SCOPE = "https://www.googleapis.com/auth/generative-language.peruserquota";
 const SIGN_IN_AGAIN = "Your Google AI Ultra plan sign-in is no longer valid. Run /login to sign in again.";
@@ -99,15 +108,10 @@ function tokenError(prefix: string, status: number, body: TokenResponse): Error 
 	return new Error(`${prefix}: ${status} ${body.error ?? ""} ${body.error_description ?? ""}`.trim());
 }
 
-function checkIdToken(idToken: string | undefined, nonce: string, clientId: string): void {
+function checkIdToken(idToken: string | undefined, nonce: string, clientId: string): IdTokenClaims {
 	if (!idToken) throw new Error("Google sign-in returned no ID token");
 	// Received directly from Google's TLS token endpoint (OpenID Connect Core 3.1.3.7).
-	const claims = JSON.parse(Buffer.from(idToken.split(".")[1] ?? "", "base64url").toString("utf8")) as {
-		iss?: string;
-		aud?: string;
-		exp?: number;
-		nonce?: string;
-	};
+	const claims = JSON.parse(Buffer.from(idToken.split(".")[1] ?? "", "base64url").toString("utf8")) as IdTokenClaims;
 	const issuerOk = claims.iss === "https://accounts.google.com" || claims.iss === "accounts.google.com";
 	if (
 		!issuerOk ||
@@ -117,6 +121,7 @@ function checkIdToken(idToken: string | undefined, nonce: string, clientId: stri
 	) {
 		throw new Error("Google sign-in returned an ID token that failed validation");
 	}
+	return claims;
 }
 
 // GJC refreshes at the credential expiry, so include Google's requested five-minute buffer here.
@@ -132,6 +137,7 @@ class GoogleAiUltraFlow extends OAuthCallbackFlow {
 		private challenge: string,
 		private nonce: string,
 		private dpopKey: EcPrivateJwk,
+		private reauthorize: boolean = false,
 	) {
 		super(ctrl, { preferredPort: 0, callbackPath: "/oauth2callback", callbackHostname: "127.0.0.1" });
 	}
@@ -151,6 +157,10 @@ class GoogleAiUltraFlow extends OAuthCallbackFlow {
 			state,
 			nonce: this.nonce,
 		});
+		// When reauthorizing with a new DPoP key, request consent to ensure Google issues a new refresh token
+		if (this.reauthorize) {
+			params.set("prompt", "consent");
+		}
 		return { url: `https://accounts.google.com/o/oauth2/v2/auth?${params.toString()}` };
 	}
 
@@ -172,12 +182,14 @@ class GoogleAiUltraFlow extends OAuthCallbackFlow {
 		if (!(body.scope ?? "").split(" ").includes(QUOTA_SCOPE)) {
 			throw new Error("Google did not grant access to the Google AI Ultra plan. Try signing in again.");
 		}
-		checkIdToken(body.id_token, this.nonce, this.client.clientId);
+		const idTokenClaims = checkIdToken(body.id_token, this.nonce, this.client.clientId);
 		return {
 			access: body.access_token,
 			refresh: body.refresh_token,
 			expires: accessExpiry(body),
 			dpopKey: this.dpopKey,
+			...(idTokenClaims.sub && { accountId: idTokenClaims.sub }),
+			...(idTokenClaims.email && { email: idTokenClaims.email }),
 		};
 	}
 }
@@ -185,6 +197,7 @@ class GoogleAiUltraFlow extends OAuthCallbackFlow {
 export async function loginGoogleAiUltra(
 	ctrl: OAuthController,
 	client: GoogleAiUltraClient = getGoogleAiUltraClient(),
+	options?: { reauthorize?: boolean },
 ): Promise<OAuthCredentials> {
 	ctrl.signal?.throwIfAborted();
 	const { verifier, challenge } = await generatePKCE();
@@ -214,7 +227,15 @@ export async function loginGoogleAiUltra(
 					}
 				: undefined,
 	};
-	return new GoogleAiUltraFlow(controller, client, verifier, challenge, randomToken(32), dpopKey).login();
+	return new GoogleAiUltraFlow(
+		controller,
+		client,
+		verifier,
+		challenge,
+		randomToken(32),
+		dpopKey,
+		options?.reauthorize ?? false,
+	).login();
 }
 
 export async function refreshGoogleAiUltraToken(
