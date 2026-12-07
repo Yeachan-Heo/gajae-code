@@ -3,7 +3,7 @@ import * as fsSync from "node:fs";
 import type { FileHandle } from "node:fs/promises";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import type { Api, Model } from "@gajae-code/ai/core";
+import type { Api, KnownApi, Model } from "@gajae-code/ai/core";
 import type { NativeExactFileIdentity, NativeExactUnlinkResult } from "@gajae-code/natives";
 import { $credentialEnv, getAgentDir, isEnoent } from "@gajae-code/utils";
 import * as z from "zod/v4";
@@ -364,26 +364,36 @@ const ThinkingSchema = z
 		}
 	});
 const LongContextPricingSchema = z.object({ threshold: z.number().int().positive(), cost: CostSchema }).strict();
+/**
+ * APIs this build can dispatch. The signed schema must not use this list: signed
+ * revisions outlive client releases, so a row naming an API this build removed or
+ * does not know yet would otherwise fail validation and discard the whole cached
+ * registry. Such rows stay inside the verified documents and are dropped only when
+ * presets are projected for the runtime (`generationPresets`).
+ */
+const SUPPORTED_PRESET_APIS: ReadonlySet<string> = new Set(
+	Object.keys({
+		"anthropic-messages": true,
+		"antigravity-acp": true,
+		"azure-openai-responses": true,
+		"bedrock-converse-stream": true,
+		"cursor-agent": true,
+		"devin-acp": true,
+		"google-generative-ai": true,
+		"google-vertex": true,
+		"kiro-codewhisperer-stream": true,
+		"ollama-chat": true,
+		"openai-codex-responses": true,
+		"openai-completions": true,
+		"openai-responses": true,
+	} satisfies Record<KnownApi, true>),
+);
 const RegistryPresetSchema = z
 	.object({
 		id: z.string().min(1).max(192).regex(PRESET_IDENTIFIER_PATTERN),
 		provider: z.string().min(1).max(192).regex(PROFILE_ID_PATTERN),
 		name: z.string().min(1).max(256).regex(SAFE_TEXT_PATTERN),
-		api: z.enum([
-			"anthropic-messages",
-			"antigravity-acp",
-			"azure-openai-responses",
-			"bedrock-converse-stream",
-			"cursor-agent",
-			"devin-acp",
-			"google-generative-ai",
-			"google-vertex",
-			"kiro-codewhisperer-stream",
-			"ollama-chat",
-			"openai-codex-responses",
-			"openai-completions",
-			"openai-responses",
-		]),
+		api: z.string().min(1).max(128).regex(PROFILE_ID_PATTERN),
 		reasoning: z.boolean(),
 		input: z
 			.array(z.enum(["text", "image"]))
@@ -1636,7 +1646,9 @@ function generationProfiles(generation: AcceptedGeneration): Map<string, ModelPr
 	);
 }
 function generationPresets(generation: AcceptedGeneration): Model<Api>[] {
-	return [...generation.retainedPresets, ...generation.presets.presets].map(preset => ({ ...preset }) as Model<Api>);
+	return [...generation.retainedPresets, ...generation.presets.presets]
+		.filter(preset => SUPPORTED_PRESET_APIS.has(preset.api))
+		.map(preset => ({ ...preset }) as Model<Api>);
 }
 
 function acceptedRegistryFromState(

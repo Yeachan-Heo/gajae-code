@@ -338,6 +338,33 @@ describe("signed model preset registry", () => {
 		expect(fetchImpl).not.toHaveBeenCalled();
 	});
 
+	test("keeps a cached revision with rows for APIs this build cannot dispatch and drops only those rows", async () => {
+		// #8262: a client release removed `google-gemini-cli`; signed revisions already in
+		// users' caches still carried it, and the whole cache was rejected as unreadable.
+		const data = await fixture();
+		const unsupported = [
+			{ ...registryPreset("retired-model"), api: "google-gemini-cli" },
+			{ ...registryPreset("future-model"), api: "some-future-api" },
+		];
+		const first = signedRegistry(
+			data.privateKey,
+			1,
+			[registryProfile("remote")],
+			[registryPreset("remote-model"), ...unsupported],
+		);
+		expect(await accept(data, first)).toMatchObject({ status: "updated", revision: 1 });
+		const firstLoad = loadAcceptedModelPresetRegistry(data.agentDir, {});
+		expect(firstLoad.error).toBeUndefined();
+		expect(firstLoad.presets.map(preset => preset.id)).toEqual(["remote-model"]);
+
+		expect(await accept(data, signedRegistry(data.privateKey, 2))).toMatchObject({ status: "updated", revision: 2 });
+		const status = data.run(() => getModelPresetRegistryStatus({ agentDir: data.agentDir }));
+		expect(status).toMatchObject({ cacheHealth: "valid", activeRevision: 2, historyRevisions: [2, 1] });
+		const secondLoad = loadAcceptedModelPresetRegistry(data.agentDir, {});
+		expect(secondLoad.error).toBeUndefined();
+		expect(secondLoad.profiles.get("remote")?.source).toBe("registry");
+	});
+
 	test("accepts the exact signed manifest/snapshot/content contract and merges embedded < registry < user", async () => {
 		const data = await fixture();
 		const registry = signedRegistry(
