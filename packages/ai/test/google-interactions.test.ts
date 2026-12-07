@@ -1,4 +1,6 @@
 import { describe, expect, it } from "bun:test";
+import { Effort } from "../src/model-thinking";
+import { getBundledModels } from "../src/models";
 import { streamGoogleInteractions as stream } from "../src/providers/google-interactions";
 import { stream as dispatchStream, streamSimple as dispatchStreamSimple } from "../src/stream";
 import type { Context, FetchImpl, Model } from "../src/types";
@@ -197,5 +199,40 @@ describe("google-interactions through the standard dispatchers", () => {
 		expect(message.stopReason).not.toBe("error");
 		expect(message.content).toEqual([{ type: "text", text: "dispatched" }]);
 		expect(urls).toHaveLength(1);
+	});
+
+	it("ships the plan's fixed catalog and sends the selected effort as thinking_level", async () => {
+		const bundled = getBundledModels("google-ai-ultra");
+		expect(bundled.map(entry => entry.id).sort()).toEqual([
+			"gemini-3.5-flash-lite",
+			"gemini-4-carbon",
+			"gemini-4-hydrogen",
+			"gemini-4-neon",
+		]);
+		const neon = bundled.find(entry => entry.id === "gemini-4-neon") as Model<"google-interactions">;
+		const bodies: Record<string, unknown>[] = [];
+		const fetch: FetchImpl = async (_url, init) => {
+			bodies.push(JSON.parse(String(init?.body)));
+			return sseResponse(frames);
+		};
+		const message = await dispatchStreamSimple(neon, context, {
+			apiKey: "token",
+			headers,
+			fetch,
+			reasoning: Effort.XHigh,
+		}).result();
+		expect(message.stopReason).not.toBe("error");
+		expect(bodies[0]?.generation_config).toMatchObject({ thinking_level: "xhigh", thinking_summaries: "auto" });
+
+		const carbon = bundled.find(entry => entry.id === "gemini-4-carbon") as Model<"google-interactions">;
+		await expect(async () => {
+			await dispatchStreamSimple(carbon, context, {
+				apiKey: "token",
+				headers,
+				fetch,
+				reasoning: Effort.XHigh,
+			}).result();
+		}).toThrow("Thinking effort xhigh is not supported by google-ai-ultra/gemini-4-carbon");
+		expect(bodies).toHaveLength(1);
 	});
 });

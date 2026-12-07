@@ -1557,11 +1557,19 @@ function mapOptionsForApi<TApi extends Api>(
 			});
 		}
 
-		case "google-interactions":
+		case "google-interactions": {
+			// The Interactions API takes the effort name itself as `thinking_level`; omitting it keeps the
+			// model's default level.
+			const reasoning = options?.reasoning;
 			return castApi<"google-interactions">({
 				...base,
+				...(reasoning &&
+					model.reasoning && {
+						thinkingLevel: requireSupportedEffort(model, reasoning) as GoogleInteractionsOptions["thinkingLevel"],
+					}),
 				toolChoice: mapGoogleToolChoice(options?.toolChoice) as GoogleInteractionsOptions["toolChoice"],
 			});
+		}
 
 		case "google-vertex": {
 			// Explicitly disable thinking when reasoning is not specified or model doesn't support it

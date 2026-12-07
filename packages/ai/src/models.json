@@ -19057,7 +19057,7 @@
     }
   },
   "google-ai-ultra": {
-    "gemini-2.0-flash": {
+    "gemini-3.5-flash-lite": {
       "api": "google-interactions",
       "baseUrl": "https://generativelanguage.googleapis.com/v1beta",
       "contextWindow": 1048576,
@@ -19067,19 +19067,22 @@
         "input": 0,
         "output": 0
       },
-      "id": "gemini-2.0-flash",
+      "id": "gemini-3.5-flash-lite",
       "input": [
-        "text"
+        "text",
+        "image"
       ],
-      "maxTokens": 8192,
-      "name": "Gemini 2.0 Flash",
-      "output": [
-        "text"
-      ],
+      "maxTokens": 65536,
+      "name": "Gemini 3.5 Flash-Lite",
       "provider": "google-ai-ultra",
-      "reasoning": false
+      "reasoning": true,
+      "thinking": {
+        "maxLevel": "high",
+        "minLevel": "minimal",
+        "mode": "effort"
+      }
     },
-    "gemini-2.0-flash-thinking": {
+    "gemini-4-carbon": {
       "api": "google-interactions",
       "baseUrl": "https://generativelanguage.googleapis.com/v1beta",
       "contextWindow": 1048576,
@@ -19089,17 +19092,70 @@
         "input": 0,
         "output": 0
       },
-      "id": "gemini-2.0-flash-thinking",
+      "id": "gemini-4-carbon",
       "input": [
-        "text"
+        "text",
+        "image"
       ],
-      "maxTokens": 8192,
-      "name": "Gemini 2.0 Flash Thinking",
-      "output": [
-        "text"
-      ],
+      "maxTokens": 65536,
+      "name": "Gemini 4 Carbon",
       "provider": "google-ai-ultra",
-      "reasoning": true
+      "reasoning": true,
+      "thinking": {
+        "maxLevel": "high",
+        "minLevel": "low",
+        "mode": "effort"
+      }
+    },
+    "gemini-4-hydrogen": {
+      "api": "google-interactions",
+      "baseUrl": "https://generativelanguage.googleapis.com/v1beta",
+      "contextWindow": 1048576,
+      "cost": {
+        "cacheRead": 0,
+        "cacheWrite": 0,
+        "input": 0,
+        "output": 0
+      },
+      "id": "gemini-4-hydrogen",
+      "input": [
+        "text",
+        "image"
+      ],
+      "maxTokens": 65536,
+      "name": "Gemini 4 Hydrogen",
+      "provider": "google-ai-ultra",
+      "reasoning": true,
+      "thinking": {
+        "maxLevel": "xhigh",
+        "minLevel": "low",
+        "mode": "effort"
+      }
+    },
+    "gemini-4-neon": {
+      "api": "google-interactions",
+      "baseUrl": "https://generativelanguage.googleapis.com/v1beta",
+      "contextWindow": 1048576,
+      "cost": {
+        "cacheRead": 0,
+        "cacheWrite": 0,
+        "input": 0,
+        "output": 0
+      },
+      "id": "gemini-4-neon",
+      "input": [
+        "text",
+        "image"
+      ],
+      "maxTokens": 65536,
+      "name": "Gemini 4 Neon",
+      "provider": "google-ai-ultra",
+      "reasoning": true,
+      "thinking": {
+        "maxLevel": "xhigh",
+        "minLevel": "low",
+        "mode": "effort"
+      }
     }
   },
   "google-vertex": {
