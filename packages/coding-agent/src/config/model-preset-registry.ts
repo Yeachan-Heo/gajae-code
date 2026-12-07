@@ -1415,19 +1415,22 @@ function recoverStateCopiesSync(
 	const hadInvalidCopy =
 		(primary.present && (primary.error !== undefined || primaryEvidence?.fullyVerified !== true)) ||
 		(backup.present && (backup.error !== undefined || backupEvidence?.fullyVerified !== true));
-	const firstRun =
-		!hadInvalidCopy &&
-		evidences.length > 0 &&
-		evidences.every(evidence => evidence.resetShaped) &&
-		floor === undefined;
-	if (floor === undefined && !firstRun)
+	const firstRun: boolean =
+		(!hadInvalidCopy &&
+			evidences.length > 0 &&
+			evidences.every(evidence => evidence.resetShaped) &&
+			floor === undefined) ||
+		!!(options.allowUnreadablePrimaryFallback && primary.error !== undefined && floor === undefined);
+	if (floor === undefined && !firstRun && (!options.allowUnreadablePrimaryFallback || primary.error === undefined))
 		throw new Error("Registry cache anti-rollback checkpoint cannot be reconstructed.");
 	const recovered: RegistryState = {
 		...(preferred?.state ?? {}),
 		version: 1,
 		activeRevision,
-		highestSeenRevision: floor?.revision,
-		highestSeenManifestSha256: floor?.manifestSha256,
+		highestSeenRevision:
+			options.allowUnreadablePrimaryFallback && primary.error !== undefined ? undefined : floor?.revision,
+		highestSeenManifestSha256:
+			options.allowUnreadablePrimaryFallback && primary.error !== undefined ? undefined : floor?.manifestSha256,
 		history,
 		lastCheckedAt: preferred?.state.lastCheckedAt,
 		lastError: preferred?.state.lastError,
@@ -1809,7 +1812,9 @@ function loadAcceptedModelPresetRegistryUncached(
 			pinnedRevision: control.pinnedRevision,
 		};
 	try {
-		const recovery = recoverStateCopiesSync(agentDir, effectiveTrustedKeys(dependencies, agentDir));
+		const recovery = recoverStateCopiesSync(agentDir, effectiveTrustedKeys(dependencies, agentDir), {
+			allowUnreadablePrimaryFallback: true,
+		});
 		return acceptedRegistryFromState(agentDir, dependencies, control, recovery.state);
 	} catch (error) {
 		return {
@@ -1887,7 +1892,9 @@ async function loadAcceptedModelPresetRegistryAsyncUncached(
 			pinnedRevision: control.pinnedRevision,
 		};
 	try {
-		const recovery = recoverStateCopiesSync(agentDir, effectiveTrustedKeys(dependencies, agentDir));
+		const recovery = recoverStateCopiesSync(agentDir, effectiveTrustedKeys(dependencies, agentDir), {
+			allowUnreadablePrimaryFallback: true,
+		});
 		return acceptedRegistryFromState(agentDir, dependencies, control, recovery.state);
 	} catch (error) {
 		return {
