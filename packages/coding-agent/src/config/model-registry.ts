@@ -2201,6 +2201,7 @@ interface ModelManagerDiscoveryOptions {
 	endpointContainsUserinfo: boolean;
 	projectId?: string;
 	isCurrentContext?: () => boolean;
+	credentialRowId?: number;
 }
 
 interface GoogleSessionDiscoveryCatalog {
@@ -5528,10 +5529,19 @@ export class ModelRegistry {
 		// online-if-uncached strategy, defer refresh until a cache miss actually requires
 		// dynamic discovery: with a still-valid but near-expiry token and fresh cache,
 		// preemptive refresh can break discovery when the refresh endpoint is unavailable.
+		// Pin the credential row identity used for key resolution so expiry check and refresh
+		// use the same row, and detect selector changes during async refresh.
 		const peekKey = async (descriptor: { providerId: string }) => {
 			const configurationGeneration = this.authStorage.getProviderConfigurationGeneration(
 				descriptor.providerId,
 				this.#authStorageConfigOwner,
+			);
+			// Capture the credential row identity before any async operations so we can detect
+			// selector changes during refresh.
+			const effectiveRowId = this.authStorage.getSelectedOAuthCredentialRowId(
+				descriptor.providerId,
+				credentialSessionId,
+				{ owner: this.#authStorageConfigOwner },
 			);
 			// For online-if-uncached strategy, never trigger preemptive OAuth refresh.
 			// For other strategies, refresh near-expiry tokens so network discovery proceeds with valid credentials.
@@ -5541,6 +5551,8 @@ export class ModelRegistry {
 				strategy !== "online-if-uncached" &&
 				this.authStorage.hasOAuth(descriptor.providerId)
 			) {
+				// Use the same row resolution logic as #peekApiKeyForProvider for expiry check.
+				// This ensures the same row is checked for expiry as will be used for key retrieval.
 				const oauthCred = this.authStorage.getOAuthCredential(descriptor.providerId, credentialSessionId, {
 					owner: this.#authStorageConfigOwner,
 				});
@@ -5555,15 +5567,27 @@ export class ModelRegistry {
 					credentialSessionId,
 					refreshOAuth,
 				}));
+			// After the async peekApiKeyForProvider completes, check if the credential selector changed.
+			// If it did, the discovery result is stale and must be discarded.
+			const currentRowId = this.authStorage.getSelectedOAuthCredentialRowId(
+				descriptor.providerId,
+				credentialSessionId,
+				{ owner: this.#authStorageConfigOwner },
+			);
 			if (
 				configurationGeneration !==
 				this.authStorage.getProviderConfigurationGeneration(descriptor.providerId, this.#authStorageConfigOwner)
 			) {
-				return { apiKey: undefined, authGeneration: undefined };
+				return { apiKey: undefined, authGeneration: undefined, credentialRowId: undefined };
+			}
+			// Discard if the effective credential row changed during the refresh await.
+			if (effectiveRowId !== currentRowId) {
+				return { apiKey: undefined, authGeneration: undefined, credentialRowId: undefined };
 			}
 			return {
 				apiKey,
 				authGeneration: this.#getProviderEvidenceGeneration(descriptor.providerId, apiKey),
+				credentialRowId: currentRowId,
 			};
 		};
 		const [standardProviderCredentials, specialProviderCredentials] = await Promise.all([
@@ -5573,7 +5597,7 @@ export class ModelRegistry {
 		const options: ModelManagerDiscoveryOptions[] = [];
 		for (let i = 0; i < standardProviderDescriptors.length; i++) {
 			const descriptor = standardProviderDescriptors[i];
-			const { apiKey, authGeneration } = standardProviderCredentials[i];
+			const { apiKey, authGeneration, credentialRowId } = standardProviderCredentials[i];
 			const requestApiKey = isVllmNoAuthToken(descriptor.providerId, apiKey) ? undefined : apiKey;
 			const baseUrl = this.#getProviderBaseUrlForDiscovery(descriptor.providerId);
 			const allowsKeylessDiscovery =
@@ -5595,13 +5619,14 @@ export class ModelRegistry {
 					apiKey,
 					endpoint: this.#normalizeDiscoveryEvidenceEndpoint(baseUrl ?? ""),
 					endpointContainsUserinfo: this.#urlContainsUserinfo(baseUrl ?? ""),
+					credentialRowId,
 				});
 			}
 		}
 
 		for (let i = 0; i < enabledSpecialProviderDescriptors.length; i++) {
 			const descriptor = enabledSpecialProviderDescriptors[i];
-			const { apiKey: apiKeyValue, authGeneration } = specialProviderCredentials[i];
+			const { apiKey: apiKeyValue, authGeneration, credentialRowId } = specialProviderCredentials[i];
 			const key = descriptor.resolveKey(apiKeyValue);
 			if (
 				authGeneration !== undefined &&
@@ -5621,6 +5646,7 @@ export class ModelRegistry {
 					endpoint: this.#normalizeDiscoveryEvidenceEndpoint(baseUrl),
 					endpointContainsUserinfo: this.#urlContainsUserinfo(baseUrl),
 					projectId,
+					credentialRowId,
 					...(isCurrentContext ? { isCurrentContext } : {}),
 				});
 			}
