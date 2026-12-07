@@ -5,7 +5,7 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type { Api, Model } from "@gajae-code/ai/core";
 import type { NativeExactFileIdentity, NativeExactUnlinkResult } from "@gajae-code/natives";
-import { $credentialEnv, getAgentDir, isEnoent } from "@gajae-code/utils";
+import { $credentialEnv, getAgentDir, isEnoent, logger } from "@gajae-code/utils";
 import * as z from "zod/v4";
 import { splitSelectorThinkingSuffix } from "../thinking";
 import { withFileLock } from "./file-lock";
@@ -546,6 +546,24 @@ function registryPaths(agentDir: string) {
 }
 
 type RegistryStatePaths = { state: string; backup: string };
+
+/**
+ * Move registry state copies that cannot be read at all out of the way so a refresh
+ * can start over like a first run. Only applies when no copy parses: a parseable copy
+ * may carry an anti-rollback floor, so its presence keeps recovery fail-closed. The
+ * unreadable files are renamed, never deleted.
+ */
+async function quarantineUnreadableStateCopies(paths: RegistryStatePaths, now: Date): Promise<boolean> {
+	const copies = [paths.state, paths.backup].map(file => ({ file, parsed: readParsedStateSync(file) }));
+	const present = copies.filter(copy => copy.parsed.present);
+	if (present.length === 0 || present.some(copy => copy.parsed.error === undefined)) return false;
+	const suffix = `.unreadable-${now.toISOString().replace(/[:.]/g, "-")}`;
+	for (const copy of present) {
+		await fs.rename(copy.file, `${copy.file}${suffix}`);
+		logger.warn("Quarantined unreadable model preset registry state", { file: `${copy.file}${suffix}` });
+	}
+	return true;
+}
 
 async function writeRegistryState(
 	paths: RegistryStatePaths,
@@ -1343,7 +1361,12 @@ function inspectStateEvidence(
 function recoverStateCopiesSync(
 	agentDir: string,
 	trustedKeys: ReadonlyMap<string, ModelPresetRegistryTrustedKey>,
-	options: { allowInvalidPrimaryFallback?: boolean; allowUnreadablePrimaryFallback?: boolean } = {},
+	options: {
+		allowInvalidPrimaryFallback?: boolean;
+		allowUnreadablePrimaryFallback?: boolean;
+		/** Read-only loads may serve a fully verified backup (and its floor) when the primary cannot be read. */
+		allowVerifiedBackupForUnreadablePrimary?: boolean;
+	} = {},
 ): RegistryStateRecovery {
 	const paths = registryPaths(agentDir);
 	const primary = readParsedStateSync(paths.state);
@@ -1352,7 +1375,11 @@ function recoverStateCopiesSync(
 		return { state: { version: 1, history: [] }, stateIsVerified: true, hadInvalidCopy: false, firstRun: true };
 	const primaryEvidence = inspectStateEvidence(primary, trustedKeys);
 	const backupEvidence = inspectStateEvidence(backup, trustedKeys);
-	if (primary.error !== undefined && !options.allowUnreadablePrimaryFallback)
+	if (
+		primary.error !== undefined &&
+		!options.allowUnreadablePrimaryFallback &&
+		!(options.allowVerifiedBackupForUnreadablePrimary && backupEvidence?.fullyVerified)
+	)
 		throw new Error("Registry primary cache state is unreadable.");
 	if (
 		primaryEvidence &&
@@ -1809,7 +1836,9 @@ function loadAcceptedModelPresetRegistryUncached(
 			pinnedRevision: control.pinnedRevision,
 		};
 	try {
-		const recovery = recoverStateCopiesSync(agentDir, effectiveTrustedKeys(dependencies, agentDir));
+		const recovery = recoverStateCopiesSync(agentDir, effectiveTrustedKeys(dependencies, agentDir), {
+			allowVerifiedBackupForUnreadablePrimary: true,
+		});
 		return acceptedRegistryFromState(agentDir, dependencies, control, recovery.state);
 	} catch (error) {
 		return {
@@ -1887,7 +1916,9 @@ async function loadAcceptedModelPresetRegistryAsyncUncached(
 			pinnedRevision: control.pinnedRevision,
 		};
 	try {
-		const recovery = recoverStateCopiesSync(agentDir, effectiveTrustedKeys(dependencies, agentDir));
+		const recovery = recoverStateCopiesSync(agentDir, effectiveTrustedKeys(dependencies, agentDir), {
+			allowVerifiedBackupForUnreadablePrimary: true,
+		});
 		return acceptedRegistryFromState(agentDir, dependencies, control, recovery.state);
 	} catch (error) {
 		return {
@@ -2546,10 +2577,22 @@ async function refreshModelPresetRegistryInner(
 				if (control.disabled || environmentDisabled())
 					return { status: "disabled", revision: control.pinnedRevision };
 				const trustedKeys = effectiveTrustedKeys(dependencies);
-				const stateRecovery = recoverStateCopiesSync(agentDir, trustedKeys, {
-					allowInvalidPrimaryFallback: true,
-					allowUnreadablePrimaryFallback: true,
-				});
+				let stateRecovery: RegistryStateRecovery;
+				try {
+					stateRecovery = recoverStateCopiesSync(agentDir, trustedKeys, {
+						allowInvalidPrimaryFallback: true,
+						allowUnreadablePrimaryFallback: true,
+					});
+				} catch (error) {
+					ensureWritable();
+					if (!(await quarantineUnreadableStateCopies(paths, now))) throw error;
+					stateRecovery = {
+						state: { version: 1, history: [] },
+						stateIsVerified: true,
+						hadInvalidCopy: false,
+						firstRun: true,
+					};
+				}
 				const state = stateRecovery.state;
 				const stateIsVerified = stateRecovery.stateIsVerified;
 				const usableState: RegistryState = state;
