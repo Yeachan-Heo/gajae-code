@@ -81,13 +81,14 @@ function sha256(value: string): string {
 function descriptor(pathname: string, body: string, count: number) {
 	return { path: pathname, sha256: sha256(body), bytes: Buffer.byteLength(body), count };
 }
-function registryProfile(id: string, selector = "provider/remote-model") {
+type RegistryRoleBindings = ModelPresetRegistryProfiles["profiles"][number]["roleBindings"];
+function registryProfile(id: string, selector: string | RegistryRoleBindings = "provider/remote-model") {
 	return {
 		id,
 		displayName: id,
 		providerGroup: "TEST",
 		requiredProviders: ["provider"],
-		roleBindings: { default: selector },
+		roleBindings: typeof selector === "string" ? { default: selector } : selector,
 	};
 }
 function registryPreset(id: string, contextWindow = 8192, extras: { contextPromotionTarget?: string } = {}) {
@@ -363,6 +364,58 @@ describe("signed model preset registry", () => {
 		const secondLoad = loadAcceptedModelPresetRegistry(data.agentDir, {});
 		expect(secondLoad.error).toBeUndefined();
 		expect(secondLoad.profiles.get("remote")?.source).toBe("registry");
+	});
+
+	test("omits registry profiles that need a dropped preset, matching the runtime registry", async () => {
+		const data = await fixture();
+		const registry = signedRegistry(
+			data.privateKey,
+			1,
+			[
+				registryProfile("remote"),
+				registryProfile("future-only", "provider/future-model"),
+				registryProfile("partly-future", {
+					default: "provider/remote-model",
+					executor: "provider/future-model",
+				}),
+				registryProfile("with-fallback", { default: ["provider/future-model", "provider/remote-model"] }),
+			],
+			[registryPreset("remote-model"), { ...registryPreset("future-model"), api: "some-future-api" }],
+		);
+		expect(await accept(data, registry)).toMatchObject({ status: "updated", revision: 1 });
+		const expected = ["remote", "with-fallback"];
+		const accepted = loadAcceptedModelPresetRegistry(data.agentDir, {});
+		expect([...accepted.profiles.keys()].sort()).toEqual(expected);
+
+		await Bun.write(
+			path.join(data.agentDir, "models.yml"),
+			`providers:
+  provider:
+    baseUrl: https://provider.example/v1
+    api: openai-completions
+    auth: none
+`,
+		);
+		const authStorage = await AuthStorage.create(path.join(data.agentDir, "dropped-preset-auth.db"));
+		const modelRegistry = data.run(
+			() =>
+				new ModelRegistry(authStorage, path.join(data.agentDir, "models.yml"), undefined, {
+					agentDir: data.agentDir,
+					automaticRefresh: false,
+				}),
+		);
+		try {
+			const runtimeRegistryProfiles = data.run(() =>
+				[...modelRegistry.getModelProfiles()]
+					.filter(([, profile]) => profile.source === "registry")
+					.map(([name]) => name)
+					.sort(),
+			);
+			expect(runtimeRegistryProfiles).toEqual(expected);
+		} finally {
+			await modelRegistry.dispose();
+			authStorage.close();
+		}
 	});
 
 	test("accepts the exact signed manifest/snapshot/content contract and merges embedded < registry < user", async () => {

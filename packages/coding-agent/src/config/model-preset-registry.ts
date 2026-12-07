@@ -841,25 +841,40 @@ function selectorIdentityCandidates(selector: string): string[] {
 	return suffix.thinkingLevel === undefined ? [selector] : [selector, suffix.selector];
 }
 
+type PresetReferenceIndex = { exact: Set<string>; bare: Set<string>; dynamic: Set<string> };
+
+function presetReferenceIndex(
+	presets: readonly { provider: string; id: string }[],
+	dynamicProviders: Iterable<string>,
+): PresetReferenceIndex {
+	return {
+		exact: new Set(presets.map(preset => `${preset.provider}/${preset.id}`)),
+		bare: new Set(presets.map(preset => preset.id)),
+		dynamic: new Set(dynamicProviders),
+	};
+}
+
+function selectorReferencesPreset(selector: string, index: PresetReferenceIndex): boolean {
+	return selectorIdentityCandidates(selector).some(identity => {
+		if (index.exact.has(identity) || index.bare.has(identity)) return true;
+		const slash = identity.indexOf("/");
+		return slash >= 0 && index.dynamic.has(identity.slice(0, slash));
+	});
+}
+
+function bindingSelectors(binding: string | string[]): string[] {
+	return Array.isArray(binding) ? binding : [binding];
+}
+
 function assertProfilePresetReferences(
 	profiles: ModelPresetRegistryProfiles,
 	presets: ModelPresetRegistryPresets,
 ): void {
-	const exact = new Set(presets.presets.map(preset => `${preset.provider}/${preset.id}`));
-	const bare = new Set(presets.presets.map(preset => preset.id));
-	const dynamic = new Set(profiles.dynamicProviders);
+	const index = presetReferenceIndex(presets.presets, profiles.dynamicProviders);
 	for (const profile of profiles.profiles) {
 		for (const binding of Object.values(profile.roleBindings)) {
-			for (const selector of Array.isArray(binding) ? binding : [binding]) {
-				const identities = selectorIdentityCandidates(selector);
-				const exactMatch = identities.find(identity => exact.has(identity));
-				if (exactMatch) continue;
-				const dynamicMatch = identities.find(identity => {
-					const slash = identity.indexOf("/");
-					return slash >= 0 && dynamic.has(identity.slice(0, slash));
-				});
-				if (dynamicMatch) continue;
-				if (!identities.some(identity => bare.has(identity)))
+			for (const selector of bindingSelectors(binding)) {
+				if (!selectorReferencesPreset(selector, index))
 					throw new Error(`Registry profile ${profile.id} references an unknown model alias.`);
 			}
 		}
@@ -1628,8 +1643,25 @@ function descriptorUrl(descriptor: z.infer<typeof DescriptorSchema>, manifestUrl
 	return url;
 }
 
-function generationProfiles(generation: AcceptedGeneration): Map<string, ModelProfileDefinition> {
-	const definitions = [...generation.retainedProfiles, ...generation.profiles.profiles];
+/**
+ * Projects registry profiles against the presets this build loads. A profile with a
+ * role whose every selector targets a dropped preset (unsupported API) is omitted,
+ * matching the runtime registry, so profile preflight never admits a profile that
+ * activation would reject.
+ */
+function generationProfiles(
+	generation: AcceptedGeneration,
+	presets: readonly Model<Api>[],
+): Map<string, ModelProfileDefinition> {
+	const index = presetReferenceIndex(presets, [
+		...generation.retainedDynamicProviders,
+		...generation.profiles.dynamicProviders,
+	]);
+	const definitions = [...generation.retainedProfiles, ...generation.profiles.profiles].filter(profile =>
+		Object.values(profile.roleBindings).every(binding =>
+			bindingSelectors(binding).some(selector => selectorReferencesPreset(selector, index)),
+		),
+	);
 	return new Map(
 		definitions.map(profile => [
 			profile.id,
@@ -1679,9 +1711,10 @@ function acceptedRegistryFromState(
 			pinnedRevision: staleControlPin ? undefined : control.pinnedRevision,
 		};
 	const valid = validateGeneration(generation, effectiveTrustedKeys(dependencies, agentDir));
+	const presets = generationPresets(valid);
 	return {
-		profiles: generationProfiles(valid),
-		presets: generationPresets(valid),
+		profiles: generationProfiles(valid, presets),
+		presets,
 		dynamicProviders: [...new Set([...valid.retainedDynamicProviders, ...valid.profiles.dynamicProviders])],
 		revision: valid.manifest.signed.registryRevision,
 		revisionId: valid.manifest.signed.revision,
