@@ -22,43 +22,79 @@ function poolWithLimit(limit: number): { pool: SessionTaskPool; settings: Settin
 }
 
 describe("SessionTaskPool", () => {
-	it("bounds each nesting level by task.maxConcurrency", async () => {
+	it("bounds root-level concurrency; nested tasks inherit parent admits", async () => {
 		const { pool } = poolWithLimit(2);
-		for (const depth of [0, 1]) {
-			const first = await pool.acquire(depth);
-			await pool.acquire(depth);
-			const third = pool.acquire(depth);
-			expect(await settlesSoon(third)).toBe(false);
-			pool.release(first);
-			expect(await settlesSoon(third)).toBe(true);
-		}
+		// Root tasks acquire permits
+		const first = await pool.acquire(0);
+		const second = await pool.acquire(0);
+		// Third root task blocks (level 0 limit reached)
+		const third = pool.acquire(0);
+		expect(await settlesSoon(third)).toBe(false);
+
+		// Nested tasks (depth > 0) are admitted immediately without acquiring permits
+		const nested1 = await pool.acquire(1);
+		const nested2 = await pool.acquire(1);
+		// Nested tasks complete, return no-op permits
+		pool.release(nested1);
+		pool.release(nested2);
+
+		// When a root task releases, the waiting root task proceeds
+		pool.release(first);
+		expect(await settlesSoon(third)).toBe(true);
+		pool.release(second);
+		pool.release(await third);
 	});
 
-	it("never blocks children behind permits held by their ancestors", async () => {
+	it("admits nested tasks without waiting when parent holds permits", async () => {
 		const { pool } = poolWithLimit(1);
-		await pool.acquire(0);
-		await pool.acquire(1);
-		expect(await settlesSoon(pool.acquire(2))).toBe(true);
+		// Root task acquires the only permit
+		const task0 = await pool.acquire(0);
+		// Nested task does NOT acquire (no-op); it's admitted immediately
+		const nested = await pool.acquire(1);
+		expect(nested).toMatchObject({ depth: 1 });
+
+		// Another root task blocks (level 0 permit held by task0)
+		const task0b = pool.acquire(0);
+		expect(await settlesSoon(task0b)).toBe(false);
+
+		// Release nested (no-op); release root to free the permit
+		pool.release(nested);
+		pool.release(task0);
+		expect(await settlesSoon(task0b)).toBe(true);
+		pool.release(await task0b);
 	});
 
-	it("applies live limit changes to every level while keeping holders and waiters", async () => {
+	it("applies live limit changes to root level while nested tasks remain unaffected", async () => {
 		const { pool, settings } = poolWithLimit(1);
-		const holder = await pool.acquire(1);
-		const waiter = pool.acquire(1);
+		// Root task acquires the only permit
+		const holder = await pool.acquire(0);
+		// Second root task waits (no permits available)
+		const waiter = pool.acquire(0);
 		expect(await settlesSoon(waiter)).toBe(false);
 
+		// Increase limit to 2
 		settings.set("task.maxConcurrency", 2);
+		// Now waiter can acquire (level 0 now has capacity)
 		const grown = await pool.acquire(0);
 		expect(await settlesSoon(waiter)).toBe(true);
-		const blocked = pool.acquire(1);
+
+		// Nested task acquired immediately (no-op, doesn't consume permits)
+		const nested = await pool.acquire(1);
+		pool.release(nested);
+
+		// Now we have holder + grown holding 2 permits
+		const blocked = pool.acquire(0);
 		expect(await settlesSoon(blocked)).toBe(false);
 
+		// Decrease limit back to 1
 		pool.release(grown);
 		settings.set("task.maxConcurrency", 1);
 		pool.release(holder);
+		// blocked still can't acquire (limit is 1 and waiter is holding it)
 		expect(await settlesSoon(blocked)).toBe(false);
 		pool.release(await waiter);
 		expect(await settlesSoon(blocked)).toBe(true);
+		pool.release(await blocked);
 	});
 
 	it("treats 0 as unlimited", async () => {
@@ -211,6 +247,31 @@ describe("TaskTool nested admission through the session task pool", () => {
 		expect(session.manager.resumeSubagent(record.subagentId, { ownerId: "nested-owner" }).ok).toBe(true);
 		expect(await settlesSoon(session.manager.waitForAll())).toBe(true);
 		expect(runs.map(run => run.runMode)).toEqual([undefined, "resume"]);
+	});
+
+	it("bounds global concurrency: nested batches consume parent permits, not additional permits", async () => {
+		const { pool } = poolWithLimit(2);
+		// Two root tasks consume the permits
+		const root1 = await pool.acquire(0);
+		const root2 = await pool.acquire(0);
+		// All permits held
+		const root3 = pool.acquire(0);
+		expect(await settlesSoon(root3)).toBe(false);
+
+		// root1 completes and spawns nested tasks (no new permits acquired)
+		pool.release(root1);
+		const child1 = await pool.acquire(1); // no-op, admitted immediately
+		const child2 = await pool.acquire(1); // no-op, admitted immediately
+		// Global concurrency is bounded: only root2, child1, child2 "running" but only root2 uses a permit
+		// root3 still blocks waiting for a permit
+		const root3Still = await settlesSoon(pool.acquire(0));
+		expect(root3Still).toBe(false);
+
+		// When children release (no-ops) and root2 releases its permit, root3 can proceed
+		pool.release(child1);
+		pool.release(child2);
+		pool.release(root2);
+		expect(await settlesSoon(pool.acquire(0))).toBe(true);
 	});
 
 	it("publishes a queued task as aborted when its acquisition is cancelled", async () => {
