@@ -1643,6 +1643,11 @@ function generationProfiles(generation: AcceptedGeneration): Map<string, ModelPr
 		]),
 	);
 }
+function generationCarriesRetiredApi(generation: AcceptedGeneration): boolean {
+	return [...generation.retainedPresets, ...generation.presets.presets].some(
+		preset => preset.api === RETIRED_REGISTRY_PRESET_API,
+	);
+}
 function generationPresets(generation: AcceptedGeneration): Model<Api>[] {
 	return [...generation.retainedPresets, ...generation.presets.presets]
 		.filter(preset => preset.api !== RETIRED_REGISTRY_PRESET_API)
@@ -2778,20 +2783,39 @@ async function refreshModelPresetRegistryInner(
 							pendingProtectedRevisions.push(protectedGeneration.retainedFromRevision);
 						}
 					}
+					const nextActiveRevision =
+						effectivePinnedRevision ??
+						(usableState.activeRevision !== undefined &&
+						trustedHighestSeenRevision !== undefined &&
+						usableState.activeRevision < trustedHighestSeenRevision
+							? usableState.activeRevision
+							: manifest.signed.registryRevision);
+					// Drop superseded generations carrying a retired API so an older client
+					// sharing this agent directory (a nightly-to-stable switch-back) can
+					// still parse the cache. Generations still referenced by the active
+					// revision, a pin, or a retention chain stay.
+					const requiredRevisions = new Set<number>([nextActiveRevision]);
+					if (effectivePinnedRevision !== undefined) requiredRevisions.add(effectivePinnedRevision);
+					for (
+						let retainedFrom = generation.retainedFromRevision;
+						retainedFrom !== undefined && !requiredRevisions.has(retainedFrom);
+						retainedFrom = historyCandidates.find(
+							item => item.manifest.signed.registryRevision === retainedFrom,
+						)?.retainedFromRevision
+					)
+						requiredRevisions.add(retainedFrom);
+					const persistedHistory = history.filter(
+						item =>
+							requiredRevisions.has(item.manifest.signed.registryRevision) || !generationCarriesRetiredApi(item),
+					);
 					return {
 						retained,
 						nextState: {
 							version: 1,
-							activeRevision:
-								effectivePinnedRevision ??
-								(usableState.activeRevision !== undefined &&
-								trustedHighestSeenRevision !== undefined &&
-								usableState.activeRevision < trustedHighestSeenRevision
-									? usableState.activeRevision
-									: manifest.signed.registryRevision),
+							activeRevision: nextActiveRevision,
 							highestSeenRevision: Math.max(trustedHighestSeenRevision ?? 0, manifest.signed.registryRevision),
 							highestSeenManifestSha256: manifestSha256,
-							history,
+							history: persistedHistory,
 							lastCheckedAt: now.toISOString(),
 							lastError: undefined,
 						},

@@ -359,6 +359,44 @@ describe("signed model preset registry", () => {
 		expect(data.run(() => getModelPresetRegistryStatus({ agentDir: data.agentDir })).cacheHealth).toBe("valid");
 	});
 
+	test("drops a superseded retired-API generation from the persisted cache once a clean revision is accepted", async () => {
+		// A stable client without the retired API in its schema shares this cache; leaving the
+		// superseded revision in history would make that client read the whole cache as corrupt.
+		const data = await fixture();
+		const retired = { ...registryPreset("gemini-retired"), provider: "provider", api: "google-gemini-cli" as never };
+		await accept(
+			data,
+			signedRegistry(data.privateKey, 1, [registryProfile("remote")], [registryPreset("remote-model"), retired]),
+		);
+		await accept(
+			data,
+			signedRegistry(data.privateKey, 2, [registryProfile("remote")], [registryPreset("remote-model")]),
+		);
+		const state = await Bun.file(path.join(data.agentDir, "model-presets", "state.json")).text();
+		expect(state).not.toContain("google-gemini-cli");
+		const accepted = loadAcceptedModelPresetRegistry(data.agentDir, {});
+		expect(accepted.profiles.get("remote")?.source).toBe("registry");
+		expect(data.run(() => getModelPresetRegistryStatus({ agentDir: data.agentDir })).activeRevision).toBe(2);
+	});
+
+	test("keeps a pinned retired-API generation in the persisted cache", async () => {
+		const data = await fixture();
+		const retired = { ...registryPreset("gemini-retired"), provider: "provider", api: "google-gemini-cli" as never };
+		await accept(
+			data,
+			signedRegistry(data.privateKey, 1, [registryProfile("remote")], [registryPreset("remote-model"), retired]),
+		);
+		await setModelPresetRegistryPin({ agentDir: data.agentDir, revision: 1 });
+		await accept(
+			data,
+			signedRegistry(data.privateKey, 2, [registryProfile("remote")], [registryPreset("remote-model")]),
+		);
+		const status = data.run(() => getModelPresetRegistryStatus({ agentDir: data.agentDir }));
+		expect(status.cacheHealth).toBe("valid");
+		expect(status.activeRevision).toBe(1);
+		expect(loadAcceptedModelPresetRegistry(data.agentDir, {}).profiles.get("remote")?.source).toBe("registry");
+	});
+
 	test("accepts the exact signed manifest/snapshot/content contract and merges embedded < registry < user", async () => {
 		const data = await fixture();
 		const registry = signedRegistry(
