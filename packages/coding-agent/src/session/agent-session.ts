@@ -16642,12 +16642,20 @@ export class AgentSession {
 		}
 	}
 
-	/** Prepare volatile context and hindsight for continuation. */
-	async #prepareContinuationMessages(): Promise<{
+	/**
+	 * Prepare volatile context and hindsight for continuation. Re-checks preflight
+	 * cancellation after every await so a preparation abandoned by the preflight race
+	 * never mutates the transcript after the abort.
+	 */
+	async #prepareContinuationMessages(
+		generation: number,
+		preflightSignal: AbortSignal,
+	): Promise<{
 		hindsightRecall: string | undefined;
 		hindsightState: HindsightSessionState | undefined;
 	}> {
 		const volatileProjectContextMessage = await this.#buildVolatileProjectContextMessage();
+		this.#throwIfPromptPreflightCancelled(generation, preflightSignal);
 		if (!this.#isLatestRetainedEphemeralCopy(volatileProjectContextMessage)) {
 			this.agent.appendMessage(volatileProjectContextMessage);
 		}
@@ -16660,6 +16668,7 @@ export class AgentSession {
 		}
 		const hindsightState = this.getHindsightSessionState();
 		await hindsightState?.maybeRecallOnAgentStart();
+		this.#throwIfPromptPreflightCancelled(generation, preflightSignal);
 		let hindsightRecall = hindsightState?.getRecallSnippetForInjection();
 		if (hindsightRecall) {
 			const messages = this.agent.state.messages;
@@ -16719,7 +16728,7 @@ export class AgentSession {
 			const preparedState = await this.#awaitPromptPreflight(
 				generation,
 				preflightSignal,
-				this.#prepareContinuationMessages(),
+				this.#prepareContinuationMessages(generation, preflightSignal),
 			);
 			hindsightRecall = preparedState.hindsightRecall;
 			const hindsightState = preparedState.hindsightState;

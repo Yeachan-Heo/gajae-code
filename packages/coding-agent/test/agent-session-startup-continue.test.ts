@@ -8,6 +8,7 @@ import { createMockModel } from "@gajae-code/ai/providers/mock";
 import { AssistantMessageEventStream } from "@gajae-code/ai/utils/event-stream";
 import { ModelRegistry } from "@gajae-code/coding-agent/config/model-registry";
 import { Settings } from "@gajae-code/coding-agent/config/settings";
+import type { HindsightSessionState } from "@gajae-code/coding-agent/hindsight/state";
 import { AgentSession, type AgentSessionEvent } from "@gajae-code/coding-agent/session/agent-session";
 import { AuthStorage } from "@gajae-code/coding-agent/session/auth-storage";
 import { SessionManager } from "@gajae-code/coding-agent/session/session-manager";
@@ -349,18 +350,25 @@ describe("AgentSession startup continuation lifecycle", () => {
 		// Mock hindsight recall to hold during preparation so the abort lands
 		// after the preflight check but during the message preparation.
 		const hindsightPreparing = Promise.withResolvers<void>();
-		const hindsightState = session!.getHindsightSessionState();
-		if (hindsightState) {
-			vi.spyOn(hindsightState, "maybeRecallOnAgentStart").mockImplementation(() => hindsightPreparing.promise);
-		}
+		const preparationStarted = Promise.withResolvers<void>();
+		vi.spyOn(session!, "getHindsightSessionState").mockReturnValue({
+			maybeRecallOnAgentStart: () => {
+				preparationStarted.resolve();
+				return hindsightPreparing.promise;
+			},
+			getRecallSnippetForInjection: () => undefined,
+			markRecallSnippetInjected: () => {},
+			setSessionId: () => {},
+			invalidateOutstandingRecall: () => {},
+			dispose: async () => {},
+		} as unknown as HindsightSessionState);
 
 		const continuation = session!.continuePersistedHistory();
 		const outcome = continuation.then(
 			() => undefined,
 			(error: unknown) => error,
 		);
-		// Wait for hindsight preparation to start
-		await Bun.sleep(10);
+		await preparationStarted.promise;
 		await session!.abort();
 		// Don't complete the hindsight preparation
 
@@ -369,5 +377,48 @@ describe("AgentSession startup continuation lifecycle", () => {
 		expect(events.filter(event => event.type === "agent_end")).toHaveLength(0);
 		expect(streamCalls).toBe(0);
 		expect(Boolean(session!.isStreaming)).toBe(false);
+	});
+
+	it("does not mutate the transcript when abandoned continuation preparation settles after abort", async () => {
+		let streamCalls = 0;
+		await createManagedSession(() => {
+			streamCalls++;
+			return new AssistantMessageEventStream();
+		});
+		const hindsightPreparing = Promise.withResolvers<void>();
+		const preparationStarted = Promise.withResolvers<void>();
+		vi.spyOn(session!, "getHindsightSessionState").mockReturnValue({
+			maybeRecallOnAgentStart: () => {
+				preparationStarted.resolve();
+				return hindsightPreparing.promise;
+			},
+			getRecallSnippetForInjection: () => "stale recall",
+			markRecallSnippetInjected: () => {},
+			setSessionId: () => {},
+			invalidateOutstandingRecall: () => {},
+			dispose: async () => {},
+		} as unknown as HindsightSessionState);
+
+		const outcome = session!.continuePersistedHistory().then(
+			() => undefined,
+			(error: unknown) => error,
+		);
+		await preparationStarted.promise;
+		await session!.abort();
+		expect(await outcome).toMatchObject({ name: "PromptPreflightCancelledError" });
+
+		const messagesAtAbort = session!.agent.state.messages.length;
+		hindsightPreparing.resolve();
+		await Bun.sleep(10);
+		await session!.waitForIdle();
+
+		expect(session!.agent.state.messages).toHaveLength(messagesAtAbort);
+		expect(
+			session!.agent.state.messages.some(
+				message =>
+					message.role === "custom" && (message as { customType?: string }).customType === "hindsight-recall",
+			),
+		).toBe(false);
+		expect(streamCalls).toBe(0);
 	});
 });
