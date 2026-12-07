@@ -394,7 +394,14 @@ describe("non-Crystal user-gated execution approval", () => {
 				);
 				const record = await approval(cwd, sessionId, stage);
 				expect(record.status).toBe("pending");
-				expect(shown[0]).toBe(executionApprovalOptionLabel(stage, { artifact_path: record.artifact_path }));
+				expect(shown[0]).toBe(
+					executionApprovalOptionLabel(stage, {
+						artifact_path: record.artifact_path,
+						run_id: record.run_id,
+						state_path: record.state_path,
+						state_revision: 0,
+					}),
+				);
 				expect(shown).not.toContain("ultragoal로 실행 승인 (권장)");
 				if (stage === "deep-interview") {
 					const result = await consume(cwd, sessionId);

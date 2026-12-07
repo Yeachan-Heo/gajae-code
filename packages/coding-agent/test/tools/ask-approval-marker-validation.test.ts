@@ -348,7 +348,13 @@ describe("ask schema is_approval_option marker validation", () => {
 });
 
 describe("runtime approval option label", () => {
-	const presentation = { artifact_path: "/repo/.gjc/plans/ralplan/run/final.md" };
+	const presentation = {
+		artifact_path: "/repo/.gjc/plans/ralplan/run/final.md",
+		state_path: "/repo/.gjc/plans/ralplan/state.json",
+		state_revision: 1,
+		run_id: "run",
+		artifact_sha256: "abc123",
+	};
 
 	it("replaces only the marked option label with the runtime approval text", () => {
 		const options = withExecutionApprovalOptionLabel(
@@ -360,7 +366,7 @@ describe("runtime approval option label", () => {
 			executionApprovalOptionLabel("ralplan", presentation),
 			"Keep planning",
 		]);
-		expect(options[0]!.label).toContain(presentation.artifact_path);
+		expect(options[0]!.label).toContain("final.md");
 	});
 
 	it("rejects an unmarked option that collides with the approval text after normalization", () => {
@@ -372,6 +378,21 @@ describe("runtime approval option label", () => {
 				presentation,
 			),
 		).toThrow(/distinct/);
+		});
+
+		it("rejects unmarked options that collide with each other after normalization", () => {
+			expect(() =>
+				withExecutionApprovalOptionLabel(
+					[{ label: "Go", is_approval_option: true }, { label: "Stop" }, { label: "stop (Recommended)" }],
+					"ralplan",
+					presentation,
+				),
+			).toThrow(/distinct/);
+		});
+
+		it("leaves unmarked gates unchanged", () => {
+			const options = [{ label: "Approve execution via ultragoal" }, { label: "Keep planning" }];
+			expect(withExecutionApprovalOptionLabel(options, "ralplan", undefined)).toEqual(options);
 	});
 
 	it("rejects unmarked options that collide with each other after normalization", () => {

@@ -205,11 +205,55 @@ function normalizedOptionLabel(label: string): string {
 
 /**
  * Generate a compact artifact identifier that fits within downstream workflow-gate
- * option label bounds (256 bytes). Uses the artifact's basename to avoid path
- * length issues while still identifying the artifact clearly to the user.
+ * option label bounds (256 bytes). Uses run-id directory + basename to identify
+ * the artifact clearly, with middle-ellipsis truncation if needed to stay under 256 bytes.
  */
-function compactArtifactIdentifier(artifactPath: string): string {
-	return path.basename(artifactPath);
+function compactArtifactIdentifier(artifactPath: string, runId?: string | null): string {
+	const basename = path.basename(artifactPath);
+	// If we have a run-id, prefer showing run-id/basename for better identification
+	if (runId && typeof runId === "string" && runId.trim()) {
+		const compact = `${runId}/${basename}`;
+		const maxBytes = 256;
+		const bytes = Buffer.byteLength(compact, "utf8");
+		if (bytes <= maxBytes) return compact;
+		// Truncate with middle ellipsis to fit in 256 bytes
+		const maxId = Math.max(1, Math.floor((maxBytes - 10) / 2));
+		const truncatedId = truncateWithMiddleEllipsis(runId, maxId);
+		return `${truncatedId}/${basename}`;
+	}
+	return basename;
+}
+
+/**
+ * Truncate a string to fit within a byte limit using middle-ellipsis (...)
+ * to preserve both prefix and suffix for path identification.
+ */
+function truncateWithMiddleEllipsis(str: string, maxBytes: number): string {
+	const bytes = Buffer.byteLength(str, "utf8");
+	if (bytes <= maxBytes) return str;
+	const ellipsis = "...";
+	const ellipsisBytes = Buffer.byteLength(ellipsis, "utf8");
+	const availableBytes = maxBytes - ellipsisBytes;
+	const prefixBytes = Math.ceil(availableBytes / 2);
+	const suffixBytes = availableBytes - prefixBytes;
+	let prefix = "";
+	let prefixByteLength = 0;
+	for (const char of str) {
+		const charBytes = Buffer.byteLength(char, "utf8");
+		if (prefixByteLength + charBytes > prefixBytes) break;
+		prefix += char;
+		prefixByteLength += charBytes;
+	}
+	let suffix = "";
+	let suffixByteLength = 0;
+	for (let i = str.length - 1; i >= 0; i--) {
+		const char = str[i];
+		const charBytes = Buffer.byteLength(char, "utf8");
+		if (suffixByteLength + charBytes > suffixBytes) break;
+		suffix = char + suffix;
+		suffixByteLength += charBytes;
+	}
+	return `${prefix}${ellipsis}${suffix}`;
 }
 
 /**
@@ -217,16 +261,17 @@ function compactArtifactIdentifier(artifactPath: string): string {
  * chooses which option grants execution, but the user always reads this fixed
  * statement of the effect and the exact artifact it executes.
  *
- * Uses a compact artifact identifier (basename only) to stay within downstream
- * workflow-gate option label bounds (256 bytes maximum). The full artifact path
- * can be referenced in the question text if needed.
+ * Uses a compact artifact identifier to stay within downstream workflow-gate
+ * option label bounds (256 bytes maximum). The full artifact path is displayed
+ * separately in the question text.
  */
 export function executionApprovalOptionLabel(
 	stage: "ralplan" | "deep-interview",
-	presentation: Pick<ExecutionApprovalPresentation, "artifact_path">,
+	presentation: Pick<ExecutionApprovalPresentation, "artifact_path" | "run_id" | "state_path" | "state_revision">,
+	_languageInstruction?: string,
 ): string {
 	const artifact = stage === "ralplan" ? "final plan" : "spec";
-	const compactId = compactArtifactIdentifier(presentation.artifact_path);
+	const compactId = compactArtifactIdentifier(presentation.artifact_path, presentation.run_id);
 	return `Approve: start ultragoal execution of the ${artifact} (${compactId})`;
 }
 
@@ -239,7 +284,10 @@ export function executionApprovalOptionLabel(
 export function withExecutionApprovalOptionLabel<T extends { label: string; is_approval_option?: boolean }>(
 	options: readonly T[],
 	stage: "ralplan" | "deep-interview",
-	presentation: Pick<ExecutionApprovalPresentation, "artifact_path"> | undefined,
+	presentation:
+		| Pick<ExecutionApprovalPresentation, "artifact_path" | "run_id" | "state_path" | "state_revision">
+		| undefined,
+	_languageInstruction?: string,
 ): T[] {
 	if (!options.some(option => option.is_approval_option === true)) return [...options];
 	if (!presentation)
@@ -268,7 +316,7 @@ function deepInterviewExecutionTarget(
 	selectedOptions: readonly string[],
 	options: readonly { label: string; is_approval_option?: boolean }[],
 	stage: "ralplan" | "deep-interview",
-	presentation: Pick<ExecutionApprovalPresentation, "artifact_path"> | undefined,
+	presentation: ExecutionApprovalPresentation | undefined,
 ): "ultragoal" | undefined {
 	if (selectedOptions.length !== 1) return undefined;
 	// On a marked gate only the runtime-labelled option grants execution; the
