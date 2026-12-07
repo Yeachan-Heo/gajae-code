@@ -11523,6 +11523,293 @@ describe("ModelRegistry", () => {
 				getApiKeySpy.mockRestore();
 			}
 		});
+
+		test("uses correct OAuth row ID for expiry check and refresh with session sticky row", async () => {
+			// Regression: Finding 1 - two OAuth rows for one provider, no explicit selector.
+			// Session sticky row = row B; discovery refresh/scope must use row B.
+			const credentialSessionId = "sticky-row-test";
+			await authStorage.set("google-antigravity", [
+				{
+					type: "oauth",
+					access: "row-a-expired-access",
+					refresh: "row-a-refresh-token",
+					// Row A is expired
+					expires: Date.now() - 1000,
+					email: "row-a@example.com",
+				},
+				{
+					type: "oauth",
+					access: "row-b-fresh-access",
+					refresh: "row-b-refresh-token",
+					// Row B is fresh
+					expires: Date.now() + 60 * 60 * 1000,
+					email: "row-b@example.com",
+				},
+			]);
+
+			// Get the credential row IDs
+			const credentials = authStorage.exportSnapshot().credentials.filter(e => e.provider === "google-antigravity");
+			const secondCredentialId = credentials[1]!.id;
+
+			// Pin the session to row B (the second credential)
+			authStorage.setSessionCredentialSelector(credentialSessionId, "google-antigravity", {
+				kind: "id",
+				value: String(secondCredentialId),
+			});
+
+			let discoveryAuthHeaders: string | undefined;
+			const getApiKeySpy = vi.spyOn(authStorage, "getApiKey").mockImplementation(async () => {
+				// Simulate OAuth token refresh
+				return "row-b-fresh-access";
+			});
+
+			using _hook = hookFetch((input, init) => {
+				const url = String(input);
+				if (url.endsWith("/v1internal:fetchAvailableModels")) {
+					discoveryAuthHeaders = new Headers(init?.headers).get("Authorization") ?? undefined;
+					return new Response(
+						JSON.stringify({
+							models: { "row-b-discovered-model": { displayName: "Row B Model" } },
+						}),
+						{
+							status: 200,
+							headers: { "Content-Type": "application/json" },
+						},
+					);
+				}
+				throw new Error(`Unexpected URL: ${url}`);
+			});
+
+			try {
+				const registry = new ModelRegistry(authStorage, modelsJsonPath);
+				await registry.refreshProvider("google-antigravity", "online", credentialSessionId);
+
+				// Verify that the discovery used row B's access token
+				expect(discoveryAuthHeaders).toBe("Bearer row-b-fresh-access");
+
+				// Verify that the discovered model from row B is in the registry
+				const model = registry.find("google-antigravity", "row-b-discovered-model");
+				expect(model).toBeDefined();
+			} finally {
+				getApiKeySpy.mockRestore();
+			}
+		});
+
+		test("discards discovery result when sticky row changes during refresh await", async () => {
+			// Regression: Finding 1 - sticky row changes while refresh await is pending.
+			// No pinned row initially, but selector changes during refresh should discard result.
+			const credentialSessionId = "row-change-during-refresh-test";
+			await authStorage.set("google-antigravity", [
+				{
+					type: "oauth",
+					access: "row-a-expired-access",
+					refresh: "row-a-refresh-token",
+					// Row A is expired
+					expires: Date.now() - 1000,
+				},
+				{
+					type: "oauth",
+					access: "row-b-fresh-access",
+					refresh: "row-b-refresh-token",
+					// Row B is fresh
+					expires: Date.now() + 60 * 60 * 1000,
+				},
+			]);
+
+			// Get the credential row IDs
+			const credentials = authStorage.exportSnapshot().credentials.filter(e => e.provider === "google-antigravity");
+			const secondCredentialId = credentials[1]!.id;
+
+			// Don't pin initially; let the session-sticky row be row A (first)
+			let discoveryFetches = 0;
+			const getApiKeySpy = vi.spyOn(authStorage, "getApiKey").mockImplementationOnce(async () => {
+				// During the refresh await, switch to row B
+				await authStorage.set("google-antigravity", [
+					{
+						type: "oauth",
+						access: "row-a-refreshed-access",
+						refresh: "row-a-refresh-token",
+						expires: Date.now() + 60 * 60 * 1000,
+					},
+					{
+						type: "oauth",
+						access: "row-b-fresh-access",
+						refresh: "row-b-refresh-token",
+						expires: Date.now() + 60 * 60 * 1000,
+					},
+				]);
+				// Switch the session's sticky row to row B
+				authStorage.setSessionCredentialSelector(credentialSessionId, "google-antigravity", {
+					kind: "id",
+					value: String(secondCredentialId),
+				});
+				return "row-a-refreshed-access";
+			});
+
+			using _hook = hookFetch((input, _init) => {
+				const url = String(input);
+				if (url.endsWith("/v1internal:fetchAvailableModels")) {
+					discoveryFetches += 1;
+					return new Response(JSON.stringify({ models: { "stale-discovered": { displayName: "Model" } } }), {
+						status: 200,
+						headers: { "Content-Type": "application/json" },
+					});
+				}
+				throw new Error(`Unexpected URL: ${url}`);
+			});
+
+			try {
+				const registry = new ModelRegistry(authStorage, modelsJsonPath);
+				await registry.refreshProvider("google-antigravity", "online", credentialSessionId);
+
+				// Verify that getApiKey was called (refresh was attempted)
+				expect(getApiKeySpy).toHaveBeenCalled();
+
+				// Verify that the discovery endpoint was NOT called because the row changed during refresh
+				expect(discoveryFetches).toBe(0);
+
+				// Verify that the stale model is NOT in the registry
+				const model = registry.find("google-antigravity", "stale-discovered");
+				expect(model).toBeUndefined();
+			} finally {
+				getApiKeySpy.mockRestore();
+			}
+		});
+
+		test("keeps cached models for online-if-uncached when refresh fails and cache is fresh", async () => {
+			// Regression: Finding 2 - near-expiry token + fresh cache + refresh throwing.
+			// Strategy online-if-uncached: cached models still available, refresh NOT called.
+			const credentialSessionId = "online-if-uncached-cached-test";
+
+			// First, populate the cache with an online refresh
+			const cachedData = {
+				models: { "cached-model": { displayName: "Cached Model" } },
+			};
+
+			const getApiKeySpy = vi.spyOn(authStorage, "getApiKey");
+
+			using _hook = hookFetch((input, _init) => {
+				const url = String(input);
+				if (url.endsWith("/v1internal:fetchAvailableModels")) {
+					return new Response(JSON.stringify(cachedData), {
+						status: 200,
+						headers: { "Content-Type": "application/json" },
+					});
+				}
+				throw new Error(`Unexpected URL: ${url}`);
+			});
+
+			try {
+				// First, do an online refresh to populate the cache
+				await authStorage.set("google-antigravity", [
+					{
+						type: "oauth",
+						access: "fresh-access",
+						refresh: "refresh-token",
+						expires: Date.now() + 60 * 60 * 1000,
+					},
+				]);
+
+				let registry = new ModelRegistry(authStorage, modelsJsonPath);
+				await registry.refreshProvider("google-antigravity", "online", credentialSessionId);
+				expect(registry.find("google-antigravity", "cached-model")).toBeDefined();
+				await registry.dispose();
+
+				// Now set near-expiry token
+				await authStorage.set("google-antigravity", [
+					{
+						type: "oauth",
+						access: "near-expiry-access",
+						refresh: "refresh-token",
+						// Token expires in 30 seconds (within skew window)
+						expires: Date.now() + 30 * 1000,
+					},
+				]);
+
+				// Make getApiKey throw to simulate refresh unavailability
+				getApiKeySpy.mockRejectedValue(new Error("OAuth refresh unavailable"));
+
+				// Refresh with online-if-uncached should use fresh cache, NOT call refresh
+				registry = new ModelRegistry(authStorage, modelsJsonPath);
+				await registry.refreshProvider("google-antigravity", "online-if-uncached", credentialSessionId);
+
+				// Verify that the cached model is still available even though refresh would have failed
+				expect(registry.find("google-antigravity", "cached-model")).toBeDefined();
+				await registry.dispose();
+			} finally {
+				getApiKeySpy.mockRestore();
+			}
+		});
+
+		test("calls OAuth refresh for online-if-uncached strategy when cache miss requires network discovery", async () => {
+			// Regression: Finding 2 - near-expiry token + cache miss with online-if-uncached.
+			// Refresh IS called before the network request (must FAIL with 3501af43e8's src, pass after).
+			const credentialSessionId = "online-if-uncached-miss-test";
+
+			await authStorage.set("google-antigravity", [
+				{
+					type: "oauth",
+					access: "near-expiry-access",
+					refresh: "refresh-token",
+					// Token expires in 30 seconds (within skew window)
+					expires: Date.now() + 30 * 1000,
+				},
+			]);
+
+			let refreshCalled = false;
+			let discoveryFetches = 0;
+			let discoveryAuthHeaders: string | undefined;
+
+			const getApiKeySpy = vi.spyOn(authStorage, "getApiKey").mockImplementationOnce(async () => {
+				// Simulate OAuth token refresh
+				refreshCalled = true;
+				await authStorage.set("google-antigravity", [
+					{
+						type: "oauth",
+						access: "refreshed-access",
+						refresh: "refresh-token",
+						expires: Date.now() + 60 * 60 * 1000,
+					},
+				]);
+				return "refreshed-access";
+			});
+
+			using _hook = hookFetch((input, init) => {
+				const url = String(input);
+				if (url.endsWith("/v1internal:fetchAvailableModels")) {
+					discoveryFetches += 1;
+					discoveryAuthHeaders = new Headers(init?.headers).get("Authorization") ?? undefined;
+					return new Response(
+						JSON.stringify({ models: { "discovered-after-refresh": { displayName: "Model" } } }),
+						{
+							status: 200,
+							headers: { "Content-Type": "application/json" },
+						},
+					);
+				}
+				throw new Error(`Unexpected URL: ${url}`);
+			});
+
+			try {
+				const registry = new ModelRegistry(authStorage, modelsJsonPath);
+				await registry.refreshProvider("google-antigravity", "online-if-uncached", credentialSessionId);
+
+				// Verify that getApiKey (OAuth refresh) was called
+				expect(refreshCalled).toBe(true);
+
+				// Verify that the discovery endpoint was called
+				expect(discoveryFetches).toBe(1);
+
+				// Verify that the discovered model used the refreshed token
+				expect(discoveryAuthHeaders).toBe("Bearer refreshed-access");
+
+				// Verify that the discovered model is in the registry
+				const model = registry.find("google-antigravity", "discovered-after-refresh");
+				expect(model).toBeDefined();
+			} finally {
+				getApiKeySpy.mockRestore();
+			}
+		});
 	});
 });
 
