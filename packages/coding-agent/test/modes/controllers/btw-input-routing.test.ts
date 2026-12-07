@@ -49,7 +49,12 @@ function createHarness(options: { btwOpen?: boolean; accepted?: boolean; streami
 			prompt,
 			abort,
 		},
-		sessionManager: { getSessionName: () => "existing", getCwd: () => process.cwd() },
+		sessionManager: {
+			getSessionName: () => "existing",
+			getSessionId: () => "existing",
+			getBranchGeneration: () => 0,
+			getCwd: () => process.cwd(),
+		},
 		keybindings: { getKeys: () => [] },
 		pendingImages: [],
 		lastEscapeTime: 0,

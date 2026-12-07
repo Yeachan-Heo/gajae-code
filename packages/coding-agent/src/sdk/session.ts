@@ -12,6 +12,7 @@ import {
 	ThinkingLevel,
 } from "@gajae-code/agent-core";
 import {
+	type Api,
 	type AssistantMessage,
 	type AttemptScopeRef,
 	type AuthCredentialSelector,
@@ -22,11 +23,13 @@ import {
 	type Message,
 	type Model,
 	type ProviderSessionState,
+	type ResolvedApiKey,
 	resolveOAuthStorageProvider,
 	type SimpleStreamOptions,
 	streamSimple,
 	type ToolResultMessage,
 } from "@gajae-code/ai/core";
+import { registerFinalizedModelClone } from "@gajae-code/ai/utils/trusted-model-clone";
 import type { Component } from "@gajae-code/tui";
 import {
 	$flag,
@@ -2333,7 +2336,20 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 					});
 					continue;
 				}
-				applyCredentialSelector(credentialSessionId, provider, selector);
+				// A configured pin outlives the account it names: the row may since have
+				// been removed or disabled (for example after a failed OAuth refresh).
+				// Like durable replay above, that must block only this provider, never
+				// abort startup for a session whose model authenticates elsewhere.
+				try {
+					applyCredentialSelector(credentialSessionId, provider, selector);
+				} catch {
+					authStorage.clearSessionCredentialSelector(provider, credentialSessionId);
+					authStorage.markSessionCredentialUnavailable(credentialSessionId, provider, selector);
+					// The selector may carry an email or account id; log the provider only.
+					logger.warn("Configured credential pin is unavailable; re-pin a credential or select AUTO explicitly", {
+						provider: sanitizeProviderForLog(provider),
+					});
+				}
 			}
 		}
 		if (options.credentialSelector?.provider) {
@@ -3246,8 +3262,6 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 										"Cannot rescope a session with caller-owned MCP authority; recreate the session at the target cwd.",
 									);
 								}
-								// Refuse before the cwd, capability and plugin rebinding below, not from moveTo.
-								sessionManager.assertLegacyMutationAllowed("move session");
 								return sessionManager.runExclusiveCwdMoveTransition(async () => {
 									if (moveConsumed) {
 										throw new Error(
@@ -5631,7 +5645,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		}
 
 		const resolvedCredentialScopes = new Map<string, string | undefined>();
-		const resolveAgentApiKey = async (provider: string, signal?: AbortSignal): Promise<string> => {
+		const resolveAgentApiKey = async (provider: string, signal?: AbortSignal): Promise<ResolvedApiKey> => {
 			const liveModel = resolveLiveSessionApiKeyModel(sessionAgent?.state.model, model, provider);
 			const hasExplicitScopePolicy =
 				modelRegistry.authStorage.hasSessionCredentialSelector(provider, credentialSessionId) ||
@@ -5645,7 +5659,9 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				signal,
 			);
 			resolvedCredentialScopes.set(provider, resolution.credentialSessionId);
-			return resolution.apiKey;
+			return resolution.credentialRowId === undefined
+				? { apiKey: resolution.apiKey }
+				: { apiKey: resolution.apiKey, credentialId: resolution.credentialRowId };
 		};
 		const resolvedCredentialType = (provider: string): "api_key" | "oauth" | undefined => {
 			const scope = resolvedCredentialScopes.has(provider)
@@ -5704,9 +5720,63 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			streamFn: async (streamModel, context, streamOptions) => {
 				const requestStartedAt = performance.now();
 				let stream: Awaited<ReturnType<typeof streamSimple>>;
-				const startProviderStream = (providerOptions: SimpleStreamOptions) =>
-					streamSimple(streamModel, context, {
+				// Detach the shared model before any deferred work. A registry lookup renders
+				// its generated `Authorization` into the model object it resolves against, so a
+				// concurrent lookup on this session's model must not rewrite the header of a
+				// request that already resolved its own credential. Models without a generated
+				// header are dispatched as-is: cloning them would strip the prototype and
+				// identity that stateful handles (MockModel) and custom stream functions rely on.
+				// Catalog trust is preserved across the detach so first-party adapters keep their
+				// safety-stop authority; an untrusted model stays on the plain clone.
+				const detachRequestModel = (source: Model<Api>, apiKey: string | undefined): Model<Api> => {
+					if (!modelRegistry.rendersAuthHeader(source)) return source;
+					const clone = { ...source, headers: modelRegistry.getRequestHeaders(source, apiKey) };
+					return registerFinalizedModelClone(source, clone) ?? clone;
+				};
+				const requestModel = detachRequestModel(streamModel, streamOptions?.apiKey);
+				const startProviderStream = (providerOptions: SimpleStreamOptions) => {
+					// An observer or gateway can supply the key actually dispatched, so the final
+					// provider-local model materializes its headers from that key. `streamSimple`'s
+					// internal 401 retry reuses this exact object, which is what lets `onAuthError`
+					// refresh its headers in place before handing back the replacement credential.
+					const providerModel = detachRequestModel(requestModel, providerOptions.apiKey);
+					const antigravityAcpOptions =
+						providerModel.api === "antigravity-acp"
+							? (() => {
+									const existingContextUpdate = providerOptions.antigravityAcp?.onContextWindowUpdate;
+									return {
+										antigravityAcp: {
+											...providerOptions.antigravityAcp,
+											cwd: providerOptions.antigravityAcp?.cwd ?? sessionManager.getCwd(),
+											onContextWindowUpdate: (contextWindow: number, modelId: string) => {
+												if (
+													streamModel.api === "antigravity-acp" &&
+													streamModel.id === modelId &&
+													modelRegistry.hasContextWindowOverride?.(streamModel) !== true
+												) {
+													if (
+														!Object.isFrozen(streamModel) &&
+														streamModel.contextWindow !== contextWindow
+													) {
+														streamModel.contextWindow = contextWindow;
+													}
+													if (
+														providerModel !== streamModel &&
+														!Object.isFrozen(providerModel) &&
+														providerModel.contextWindow !== contextWindow
+													) {
+														providerModel.contextWindow = contextWindow;
+													}
+												}
+												existingContextUpdate?.(contextWindow, modelId);
+											},
+										},
+									};
+								})()
+							: {};
+					return streamSimple(providerModel, context, {
 						...providerOptions,
+						...antigravityAcpOptions,
 						onAuthError: async (provider, oldKey, error) => {
 							const resolvedScope = resolvedCredentialScopes.has(provider)
 								? resolvedCredentialScopes.get(provider)
@@ -5720,7 +5790,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 								provider,
 								error: error instanceof Error ? error.message : String(error),
 							});
-							const replacementApiKey = await resolveAgentApiKey(provider, streamOptions?.signal);
+							const replacement = await resolveAgentApiKey(provider, streamOptions?.signal);
 							if (
 								!isStableSessionApiKeyCredentialType(
 									streamOptions?.authCredentialType,
@@ -5729,14 +5799,22 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 							) {
 								return undefined;
 							}
-							return replacementApiKey;
+							// The retry re-dispatches this same model object, so its generated header must
+							// follow the replacement row. streamSimple permits one auth replacement on
+							// this object; an outer backoff re-enters streamFn with fresh request models.
+							// A model that was not detached is the shared session model; never mutate it.
+							if (providerModel !== streamModel) {
+								providerModel.headers = modelRegistry.getRequestHeaders(providerModel, replacement.apiKey);
+							}
+							return replacement;
 						},
 					});
+				};
 				try {
 					// The session captures the exact dispatched request and the terminal result so /btw can
 					// extend the main provider prefix; the returned stream is the provider's own stream.
 					stream = session
-						? await session.observeMainProviderStream(streamModel, context, streamOptions, startProviderStream)
+						? await session.observeMainProviderStream(requestModel, context, streamOptions, startProviderStream)
 						: await startProviderStream(streamOptions ?? {});
 				} catch (error) {
 					const prewarm = await runtimeServices.networkPrewarm.get("first-request");
@@ -5961,8 +6039,6 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 
 		session = new AgentSession({
 			agent,
-			rootInteractiveSharedAppend:
-				primaryControlSurface === "cli" && options.hasUI === true && !isCanonicalSubSession,
 			thinkingLevel,
 			sessionManager,
 			settings,

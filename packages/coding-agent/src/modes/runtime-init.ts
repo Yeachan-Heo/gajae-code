@@ -15,12 +15,13 @@ import { buildSessionProjectProgress } from "../progress/collect-project-progres
 import { toProjectProgressSnapshot } from "../progress/progress-snapshot";
 import { isActivityControlOperation } from "../sdk/activity-controls";
 import { isAuthorizationControlOperation } from "../sdk/authorization-controls";
+import { registerOwnerRoutedSession } from "../sdk/broker/runtime-close-capability";
 import { isSdkComposerObservationOperation } from "../sdk/composer-observation";
-
 import { isSdkDiffObservationOperation } from "../sdk/diff-observation";
 import {
 	BROKER_LIFECYCLE_OPERATIONS,
 	BROKER_RUNTIME_REVISE_CAPABILITY_FIELD,
+	hasBrokerLifecycleCloseCapability,
 	hasBrokerRuntimeCloseCapability,
 	hasBrokerRuntimeReviseCapability,
 	prohibitBrokerLifecycleOperation,
@@ -32,8 +33,8 @@ import {
 	syntheticNamespaceCollision,
 } from "../sdk/model-profile-model";
 import { isSdkOperatorOperation } from "../sdk/operator-controls";
-
 import { isSdkPreferenceOperation } from "../sdk/preference-controls";
+import { isProviderSetupOperation } from "../sdk/provider-setup-controls";
 import { reviseSession } from "../sdk/revision-controls";
 import { getSdkClientControlOperations, getSessionClientControls } from "../sdk/session-client-controls";
 import { isSideConversationOperation } from "../sdk/side-conversation";
@@ -52,6 +53,15 @@ export interface InitializeExtensionsOptions {
 	reportRuntimeError: (error: ExtensionError) => void;
 	/** Optional shutdown hook for caller-specific lifecycle signaling. */
 	onShutdown?: () => void;
+	/**
+	 * The owner answers a Broker `session.close` of this session in place, for a process that
+	 * serves several sessions (an application embedding): the Broker then closes it only through
+	 * its endpoint and never signals the process. Resolve once the close is committed, and let go of
+	 * the session (dispose it) afterwards; throw an error with `code: "busy"` to refuse an `ifIdle`
+	 * close of a session that is not idle. Without it, a Broker close is accepted only by a
+	 * Broker-launched lifecycle host.
+	 */
+	onSessionClose?: (request: { ifIdle: boolean }) => Promise<void>;
 	/** Optional interactive UI context; omitted for headless callers. */
 	uiContext?: ExtensionUIContext;
 }
@@ -66,8 +76,12 @@ export async function initializeExtensions(session: AgentSession, options: Initi
 	const runner = session.extensionRunner;
 	if (!runner) return;
 
-	const { reportSendError, reportRuntimeError, onShutdown, uiContext } = options;
+	const { reportSendError, reportRuntimeError, onShutdown, uiContext, onSessionClose } = options;
 	const shutdown = onShutdown ?? (() => {});
+	// Before session_start registers this session's endpoint, so that registration (and only this
+	// session's) publishes the close marker the Broker routes the close with. Disposal forgets it.
+	if (onSessionClose)
+		session.registerToolSessionCleanup(registerOwnerRoutedSession(() => session.sessionManager.getSessionId()));
 
 	runner.initialize(
 		// ExtensionActions
@@ -216,6 +230,8 @@ export async function initializeExtensions(session: AgentSession, options: Initi
 					return getSessionClientControls(session).authorization.execute(operation, input);
 				if (operation === "auth.login")
 					return getSessionClientControls(session).authorization.execute("auth.start", input);
+				if (isProviderSetupOperation(operation))
+					return getSessionClientControls(session).providerSetup.execute(operation, input);
 				if (isSdkOperatorOperation(operation))
 					return getSessionClientControls(session).operator.dispatch(operation, input);
 				if (isActivityControlOperation(operation)) {
@@ -240,7 +256,13 @@ export async function initializeExtensions(session: AgentSession, options: Initi
 						return reviseSession(session, request);
 					}
 					case "session.close":
-						if (input.ifIdle !== true || !hasBrokerRuntimeCloseCapability(input))
+						if (onSessionClose && hasBrokerRuntimeCloseCapability(input)) {
+							await onSessionClose({ ifIdle: input.ifIdle === true });
+							return { closing: true };
+						}
+						// Only a Broker-launched lifecycle host closes itself when idle; an owner's close
+						// marker never reaches this path.
+						if (input.ifIdle !== true || !hasBrokerLifecycleCloseCapability(input))
 							return prohibitBrokerLifecycleOperation(operation);
 						session.prepareCloseIfIdle();
 						return { closing: true };

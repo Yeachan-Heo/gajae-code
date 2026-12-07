@@ -6,7 +6,7 @@
  * implementation issued a chat-completion against `deepseek-v4-pro`, which
  * 404s for accounts without that preview model even when the key is valid.
  */
-import { createApiKeyLogin } from "./api-key-login";
+import { createApiKeyLogin, MODELS_ENDPOINT_KEY_VALIDATIONS } from "./api-key-login";
 import type { OAuthController, OAuthPrompt } from "./types";
 
 const innerLogin = createApiKeyLogin({
@@ -15,11 +15,7 @@ const innerLogin = createApiKeyLogin({
 	instructions: "Create or copy your API key from the DeepSeek dashboard",
 	promptMessage: "Paste your DeepSeek API key",
 	placeholder: "sk-...",
-	validation: {
-		kind: "models-endpoint",
-		provider: "deepseek",
-		modelsUrl: "https://api.deepseek.com/v1/models",
-	},
+	validation: MODELS_ENDPOINT_KEY_VALIDATIONS.deepseek,
 });
 
 /**
