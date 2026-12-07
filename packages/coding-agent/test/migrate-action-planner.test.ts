@@ -74,11 +74,7 @@ async function writeDestAgent(name: string, frontmatter: string): Promise<void> 
 	await fs.mkdir(dest.agentsDir, { recursive: true });
 	await fs.writeFile(path.join(dest.agentsDir, `${name}.md`), `---\n${frontmatter}\n---\nbody`, "utf-8");
 }
-function agent(
-	name: string,
-	content = `---\ndescription: d\n---\nbody`,
-	warnings: string[] = [],
-): AgentCandidate {
+function agent(name: string, content = `---\ndescription: d\n---\nbody`, warnings: string[] = []): AgentCandidate {
 	return { source: "claude-code", name, content, warnings };
 }
 
@@ -920,7 +916,11 @@ describe("executeActions — hook destination safety", () => {
 describe("planMigration — agents", () => {
 	test("fresh import is `imported` with prefixed name when protected-role collision", async () => {
 		const { actions } = await planMigration({
-			results: [result({ agentCandidates: [agent("executor", `---\nname: executor\ndescription: An executor agent\n---\nbody`)] })],
+			results: [
+				result({
+					agentCandidates: [agent("executor", `---\nname: executor\ndescription: An executor agent\n---\nbody`)],
+				}),
+			],
 			destinations: dest,
 			force: false,
 		});
@@ -940,7 +940,11 @@ describe("planMigration — agents", () => {
 
 		// Run a normal (non-force) migration
 		const { actions } = await planMigration({
-			results: [result({ agentCandidates: [agent("executor", `---\nname: executor\ndescription: New executor agent\n---\nbody`)] })],
+			results: [
+				result({
+					agentCandidates: [agent("executor", `---\nname: executor\ndescription: New executor agent\n---\nbody`)],
+				}),
+			],
 			destinations: dest,
 			force: false,
 		});
@@ -972,7 +976,11 @@ describe("planMigration — agents", () => {
 
 		// Run a normal migration
 		const { actions } = await planMigration({
-			results: [result({ agentCandidates: [agent("my-agent", `---\nname: my-agent\ndescription: Custom agent\n---\nbody`)] })],
+			results: [
+				result({
+					agentCandidates: [agent("my-agent", `---\nname: my-agent\ndescription: Custom agent\n---\nbody`)],
+				}),
+			],
 			destinations: dest,
 			force: false,
 		});
