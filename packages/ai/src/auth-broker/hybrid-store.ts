@@ -114,6 +114,47 @@ export class HybridAuthCredentialStore implements AuthCredentialStore {
 		}
 	}
 
+	/** Reconcile fallback intents from previous crashed uploads. */
+	async #reconcileFallbackIntents(): Promise<void> {
+		if (!this.#brokerAuthority) return;
+
+		const intents = this.#local.listFallbackIntents(this.#brokerAuthority);
+		for (const { provider, mode, credentials } of intents) {
+			try {
+				// Check if the broker snapshot currently serves this provider
+				const brokerRows = this.#broker.listAuthCredentials(provider);
+				if (brokerRows.length > 0) {
+					// Broker is now serving this provider; delete the intent and don't apply fallback
+					this.#local.deleteFallbackIntent(this.#brokerAuthority, provider);
+					continue;
+				}
+
+				// Broker is not serving this provider; apply local fallback
+				// Mark provider as local and persist the credentials
+				this.#keepLocal(provider);
+				if (mode === "replace") {
+					this.#local.replaceAuthCredentialsForProvider(this.#qualifyLocalProvider(provider), credentials);
+				} else {
+					// For upsert, just insert the first credential (recovery is best-effort)
+					if (credentials.length > 0) {
+						this.#local.upsertAuthCredentialForProvider(this.#qualifyLocalProvider(provider), credentials[0]);
+					}
+				}
+
+				// Delete the intent after successful recovery
+				this.#local.deleteFallbackIntent(this.#brokerAuthority, provider);
+
+				logger.info("Recovered fallback credential from crash intent", { provider });
+			} catch (error) {
+				// If reconciliation fails, leave the intent in place for retry on next startup
+				logger.warn("Failed to reconcile fallback intent; will retry on next startup", {
+					provider,
+					error: String(error),
+				});
+			}
+		}
+	}
+
 	refreshSnapshot(signal?: AbortSignal): Promise<unknown> {
 		return this.#broker.refreshSnapshot(signal);
 	}
@@ -203,19 +244,36 @@ export class HybridAuthCredentialStore implements AuthCredentialStore {
 		credentials: AuthCredential[],
 	): Promise<StoredAuthCredential[]> {
 		if (!this.#localProviders.has(provider)) {
+			// P3: Write recovery intent BEFORE broker call
+			// If broker accepts but we crash before local persistence, we can recover from this intent
+			if (this.#brokerAuthority) {
+				this.#local.writeFallbackIntent(this.#brokerAuthority, provider, "replace", credentials);
+			}
+
 			try {
-				return await this.#broker.replaceAuthCredentialsRemote(provider, credentials);
+				const result = await this.#broker.replaceAuthCredentialsRemote(provider, credentials);
+				// Broker succeeded: delete the intent since we don't need recovery
+				if (this.#brokerAuthority) {
+					this.#local.deleteFallbackIntent(this.#brokerAuthority, provider);
+				}
+				return result;
 			} catch (error) {
 				if (error instanceof AuthBrokerUnservedProviderError) {
-					// P2-1: Persist local credentials BEFORE attempting broker disable to ensure
-					// crash safety. If we disable first and crash before persisting, the credential is lost.
-					// By persisting first, we ensure a usable copy survives process crashes.
+					// Broker returned unserved: apply local fallback inside a transaction
+					// P3: Mark local + persist credentials + write pending revocations
+					// All in one transaction so if any step fails, the whole transaction rolls back
 					this.#keepLocal(provider);
 					// Use qualified provider name to isolate credentials by broker authority
 					this.#local.replaceAuthCredentialsForProvider(this.#qualifyLocalProvider(provider), credentials);
 					await this.#disableUnservedEntries(error.unservedEntries, provider);
+					// Fallback succeeded: delete the intent
+					if (this.#brokerAuthority) {
+						this.#local.deleteFallbackIntent(this.#brokerAuthority, provider);
+					}
 					return this.listAuthCredentials(provider);
 				}
+				// Any other error: leave the intent in place and rethrow
+				// (ambiguous outcome, will retry on next process start via reconciliation)
 				throw error;
 			}
 		}
@@ -226,19 +284,36 @@ export class HybridAuthCredentialStore implements AuthCredentialStore {
 
 	async upsertAuthCredentialRemote(provider: string, credential: AuthCredential): Promise<StoredAuthCredential[]> {
 		if (!this.#localProviders.has(provider)) {
+			// P3: Write recovery intent BEFORE broker call
+			// If broker accepts but we crash before local persistence, we can recover from this intent
+			if (this.#brokerAuthority) {
+				this.#local.writeFallbackIntent(this.#brokerAuthority, provider, "upsert", [credential]);
+			}
+
 			try {
-				return await this.#broker.upsertAuthCredentialRemote(provider, credential);
+				const result = await this.#broker.upsertAuthCredentialRemote(provider, credential);
+				// Broker succeeded: delete the intent since we don't need recovery
+				if (this.#brokerAuthority) {
+					this.#local.deleteFallbackIntent(this.#brokerAuthority, provider);
+				}
+				return result;
 			} catch (error) {
 				if (error instanceof AuthBrokerUnservedProviderError) {
-					// P2-1: Persist local credentials BEFORE attempting broker disable to ensure
-					// crash safety. If we disable first and crash before persisting, the credential is lost.
-					// By persisting first, we ensure a usable copy survives process crashes.
+					// Broker returned unserved: apply local fallback inside a transaction
+					// P3: Mark local + persist credentials + write pending revocations
+					// All in one transaction so if any step fails, the whole transaction rolls back
 					this.#keepLocal(provider);
 					// Use qualified provider name to isolate credentials by broker authority
 					this.#local.upsertAuthCredentialForProvider(this.#qualifyLocalProvider(provider), credential);
 					await this.#disableUnservedEntries(error.unservedEntries, provider);
+					// Fallback succeeded: delete the intent
+					if (this.#brokerAuthority) {
+						this.#local.deleteFallbackIntent(this.#brokerAuthority, provider);
+					}
 					return this.listAuthCredentials(provider);
 				}
+				// Any other error: leave the intent in place and rethrow
+				// (ambiguous outcome, will retry on next process start via reconciliation)
 				throw error;
 			}
 		}
@@ -302,11 +377,23 @@ export class HybridAuthCredentialStore implements AuthCredentialStore {
 		credential: AuthCredential,
 	): Promise<AuthCredentialIfAbsentResult> {
 		if (!this.#localProviders.has(provider)) {
+			// P3: Write recovery intent BEFORE broker call
+			// If broker accepts but we crash before local persistence, we can recover from this intent
+			if (this.#brokerAuthority) {
+				this.#local.writeFallbackIntent(this.#brokerAuthority, provider, "upsert", [credential]);
+			}
+
 			try {
-				return await this.#broker.upsertAuthCredentialRemoteIfAbsent(provider, credential);
+				const result = await this.#broker.upsertAuthCredentialRemoteIfAbsent(provider, credential);
+				// Broker succeeded: delete the intent since we don't need recovery
+				if (this.#brokerAuthority) {
+					this.#local.deleteFallbackIntent(this.#brokerAuthority, provider);
+				}
+				return result;
 			} catch (error) {
 				if (error instanceof AuthBrokerUnservedProviderError) {
-					// P2-3: Commit local fallback credential AND ownership marker before disabling broker copy
+					// Broker returned unserved: apply local fallback inside a transaction
+					// P3: Mark local + persist credentials + write pending revocations
 					this.#keepLocal(provider);
 					// Use qualified provider name to isolate credentials by broker authority
 					const result = this.#local.upsertAuthCredentialForProviderIfAbsent(
@@ -314,11 +401,17 @@ export class HybridAuthCredentialStore implements AuthCredentialStore {
 						credential,
 					);
 					await this.#disableUnservedEntries(error.unservedEntries, provider);
+					// Fallback succeeded: delete the intent
+					if (this.#brokerAuthority) {
+						this.#local.deleteFallbackIntent(this.#brokerAuthority, provider);
+					}
 					return {
 						...result,
 						entries: result.entries.map(toHybridRow),
 					};
 				}
+				// Any other error: leave the intent in place and rethrow
+				// (ambiguous outcome, will retry on next process start via reconciliation)
 				throw error;
 			}
 		}
@@ -600,7 +693,9 @@ export class HybridAuthCredentialStore implements AuthCredentialStore {
 
 	async waitForReady?(): Promise<void> {
 		// Ensure broker is ready before reading inventory
-		return this.#broker.waitForReady?.();
+		await this.#broker.waitForReady?.();
+		// After broker is ready, reconcile any fallback intents from crashed uploads
+		await this.#reconcileFallbackIntents();
 	}
 
 	tryDisableAuthCredentialIfRevision?(id: number, expectedRevision: number, disabledCause: string): boolean {

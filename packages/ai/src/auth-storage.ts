@@ -8350,7 +8350,7 @@ type SerializedCredentialRecord = {
 	identityKey: string | null;
 };
 
-const AUTH_SCHEMA_VERSION = 6;
+const AUTH_SCHEMA_VERSION = 7;
 const SQLITE_NOW_EPOCH = "CAST(strftime('%s','now') AS INTEGER)";
 
 function normalizeStoredAccountId(accountId: string | null | undefined): string | null {
@@ -8717,6 +8717,15 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 				PRIMARY KEY (broker_authority, provider, broker_credential_id)
 			);
 			CREATE INDEX IF NOT EXISTS idx_auth_broker_pending_revocations_authority ON auth_broker_pending_revocations(broker_authority);
+			CREATE TABLE IF NOT EXISTS auth_broker_fallback_intents (
+				broker_authority TEXT NOT NULL,
+				provider TEXT NOT NULL,
+				mode TEXT NOT NULL CHECK (mode IN ('upsert', 'replace')),
+				credentials_json TEXT NOT NULL,
+				created_at INTEGER NOT NULL,
+				PRIMARY KEY (broker_authority, provider)
+			);
+			CREATE INDEX IF NOT EXISTS idx_auth_broker_fallback_intents_authority ON auth_broker_fallback_intents(broker_authority);
 		`);
 
 		if (!this.#authCredentialsTableExists()) {
@@ -8819,6 +8828,9 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 		}
 		if (fromVersion < 6) {
 			this.#migrateAuthSchemaV5ToV6();
+		}
+		if (fromVersion < 7) {
+			this.#migrateAuthSchemaV6ToV7();
 		}
 	}
 
@@ -8985,6 +8997,39 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 			migrate.immediate();
 		} catch (error) {
 			logger.error("Failed to migrate auth schema v5 to v6", { error: String(error) });
+			throw error;
+		}
+	}
+
+	#migrateAuthSchemaV6ToV7(): void {
+		try {
+			const migrate = this.#db.transaction(() => {
+				// Check if auth_broker_fallback_intents already exists
+				const tableExists = this.#withStatement(
+					"SELECT 1 FROM sqlite_master WHERE type='table' AND name='auth_broker_fallback_intents'",
+					statement => statement.get() as { [key: string]: number } | undefined,
+				);
+
+				if (!tableExists) {
+					// Create the fallback intents table
+					this.#db.run(`
+						CREATE TABLE auth_broker_fallback_intents (
+							broker_authority TEXT NOT NULL,
+							provider TEXT NOT NULL,
+							mode TEXT NOT NULL CHECK (mode IN ('upsert', 'replace')),
+							credentials_json TEXT NOT NULL,
+							created_at INTEGER NOT NULL,
+							PRIMARY KEY (broker_authority, provider)
+						)
+					`);
+					this.#db.run(
+						"CREATE INDEX IF NOT EXISTS idx_auth_broker_fallback_intents_authority ON auth_broker_fallback_intents(broker_authority)",
+					);
+				}
+			});
+			migrate.immediate();
+		} catch (error) {
+			logger.error("Failed to migrate auth schema v6 to v7", { error: String(error) });
 			throw error;
 		}
 	}
@@ -9689,6 +9734,45 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 		return rows.map(row => ({
 			provider: row.provider,
 			brokerCredentialId: row.broker_credential_id,
+		}));
+	}
+
+	/** Record a fallback intent for broker-to-local recovery. */
+	writeFallbackIntent(
+		brokerAuthority: string,
+		provider: string,
+		mode: "upsert" | "replace",
+		credentials: AuthCredential[],
+	): void {
+		const now = Math.floor(Date.now() / 1000);
+		const credentialsJson = JSON.stringify(credentials);
+		this.#db
+			.query(
+				"INSERT OR REPLACE INTO auth_broker_fallback_intents (broker_authority, provider, mode, credentials_json, created_at) VALUES (?, ?, ?, ?, ?)",
+			)
+			.run(brokerAuthority, provider, mode, credentialsJson, now);
+	}
+
+	/** Remove a fallback intent after successful recovery or broker serving. */
+	deleteFallbackIntent(brokerAuthority: string, provider: string): void {
+		this.#db
+			.query("DELETE FROM auth_broker_fallback_intents WHERE broker_authority = ? AND provider = ?")
+			.run(brokerAuthority, provider);
+	}
+
+	/** List all fallback intents for a broker authority. */
+	listFallbackIntents(
+		brokerAuthority: string,
+	): Array<{ provider: string; mode: "upsert" | "replace"; credentials: AuthCredential[] }> {
+		const rows = this.#db
+			.query<{ provider: string; mode: string; credentials_json: string }, [string]>(
+				"SELECT provider, mode, credentials_json FROM auth_broker_fallback_intents WHERE broker_authority = ?",
+			)
+			.all(brokerAuthority);
+		return rows.map(row => ({
+			provider: row.provider,
+			mode: row.mode as "upsert" | "replace",
+			credentials: JSON.parse(row.credentials_json) as AuthCredential[],
 		}));
 	}
 
