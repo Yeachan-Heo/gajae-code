@@ -3,6 +3,7 @@ import type {
 	ActivityControlOperation,
 	ActivityControlQueryOperation,
 	AuthorizationControlOperation,
+	ProviderSetupMutationOperation,
 	SdkOperatorOperation,
 	SdkPreferenceControlOperation,
 	SideConversationOperation,
@@ -71,6 +72,10 @@ export interface ControlSurface {
 
 	authorizationControl?(
 		operation: AuthorizationControlOperation,
+		input: ControlInput,
+	): Promise<ControlValue> | ControlValue;
+	providerSetupControl?(
+		operation: ProviderSetupMutationOperation,
 		input: ControlInput,
 	): Promise<ControlValue> | ControlValue;
 	operatorControl?(

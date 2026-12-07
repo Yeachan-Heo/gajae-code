@@ -141,10 +141,10 @@ const ModelDefinitionSchema = z
 				"bedrock-converse-stream",
 				"google-generative-ai",
 				"google-vertex",
-				"google-gemini-cli",
 				"ollama-chat",
 				"cursor-agent",
 				"devin-acp",
+				"antigravity-acp",
 				"kiro-codewhisperer-stream",
 			])
 			.optional(),
@@ -277,10 +277,10 @@ const ProviderConfigSchema = z
 				"bedrock-converse-stream",
 				"google-generative-ai",
 				"google-vertex",
-				"google-gemini-cli",
 				"ollama-chat",
 				"cursor-agent",
 				"devin-acp",
+				"antigravity-acp",
 				"kiro-codewhisperer-stream",
 			])
 			.optional(),

@@ -77,16 +77,15 @@ import {
 	type RoutingSettingsService,
 } from "../../sdk/routing-settings";
 import { clearPersistentPinForRemovedRows } from "../../session/account-inventory";
-import {
-	type AgentSessionProfileInstalledOverrideState,
-	type DefaultFallbackRuntimeState,
-	SharedControlPublicationError,
+import type {
+	AgentSessionProfileInstalledOverrideState,
+	DefaultFallbackRuntimeState,
 } from "../../session/agent-session";
 import { CREDENTIAL_STORE_UNREADABLE_MESSAGE } from "../../session/credential-store-errors";
 import { probeHeldSessions, resolveSessionOwnership } from "../../session/internal/session-claim-set";
 import { operatorErrorMessage } from "../../session/operator-error-message";
-import { findSessionHandoverTarget, handOverSession } from "../../session/session-handover";
-import { GraphSuccessorUnavailableError, type SessionInfo, SessionManager } from "../../session/session-manager";
+import { checkSessionHandover, handOverSession, type SessionHandoverCheck } from "../../session/session-handover";
+import { type SessionInfo, SessionManager } from "../../session/session-manager";
 import { getTreeForInternalRead } from "../../session/session-manager-internal";
 import {
 	SessionHeldError,
@@ -193,7 +192,11 @@ import {
 } from "../components/provider-onboarding-selector";
 import { ProviderOrderContext } from "../components/provider-order-context";
 import { ProviderOrderEditorComponent } from "../components/provider-order-editor";
-import { heldSessionChoice, heldSessionWarningDialog } from "../components/session-held-warning";
+import {
+	heldSessionChoice,
+	heldSessionWarningDialog,
+	SESSION_HOST_WAITING_MESSAGE,
+} from "../components/session-held-warning";
 import { SessionObserverOverlayComponent } from "../components/session-observer-overlay";
 import { SessionSelectorComponent } from "../components/session-selector";
 import { dashboardSessions, SessionsDashboardComponent } from "../components/sessions-dashboard";
@@ -214,15 +217,7 @@ import type { TranscriptItemRegistry } from "../transcript-item-registry";
 import { resolveExplicitUiLanguage, type UiLanguage } from "../ui-language";
 import { acquireResumeProgressLease, type ResumeProgressLease } from "../utils/ui-helpers";
 
-const CALLBACK_SERVER_PROVIDERS = new Set<string>([
-	"anthropic",
-	"openai-codex",
-	"gitlab-duo",
-	"google-gemini-cli",
-	"google-antigravity",
-	"xai",
-	"grok-build",
-]);
+const CALLBACK_SERVER_PROVIDERS = new Set<string>(["anthropic", "openai-codex", "gitlab-duo", "xai", "grok-build"]);
 
 const MANUAL_LOGIN_TIP = "Tip: You can complete pairing with /login <redirect URL>.";
 
@@ -283,6 +278,10 @@ interface DefaultAssignmentRollbackSnapshot {
 export class SelectorController {
 	#smartRouting: RoutingSettingsService;
 	#modelSelector?: ModelSelectorComponent;
+	/** Bumped per shown selector and on close; a stale `done` from a replaced selector is a no-op. */
+	#selectorGeneration = 0;
+	/** A DEFAULT pick is waiting for the running turn; a second pick would commit against a stale owner. */
+	#defaultModelChangePending = false;
 	#settingsSelector?: SettingsSelectorComponent;
 	#statusLinePreview?: Partial<StatusLineSettings>;
 	#statusLinePreviewActive = false;
@@ -336,18 +335,8 @@ export class SelectorController {
 		restoreProfileState: boolean = true,
 	): Promise<never> {
 		if (!restoreLiveModel && !restoreProfileState) throw error;
-		// An unknown or committed-but-unapplied shared outcome already closed the session:
-		// its transcript may hold the forward write, so nothing is compensated over it (#7824).
-		if (
-			this.ctx.session.sessionLifecycle?.disposed ||
-			(error instanceof SharedControlPublicationError &&
-				(error.code === "unknown" || error.code === "committed_not_applied"))
-		)
-			throw error;
-		// A shared session restores the chain, resume default and live model as one admitted
-		// publication of only what actually differs, so a forward write known not to have
-		// happened leaves nothing to compensate.
-		const sharedCompensation = this.ctx.session.usesSharedControlPublication?.() === true;
+		// A closed session is never compensated over.
+		if (this.ctx.session.sessionLifecycle?.disposed) throw error;
 		// Validate the durable owner under the same lock as compensation: the
 		// in-memory settings may not have seen another process's winning commit.
 		try {
@@ -408,32 +397,16 @@ export class SelectorController {
 				? this.ctx.settings.clearOverride("modelProfile.default")
 				: this.ctx.settings.override("modelProfile.default", snapshot.profileOverride),
 		);
-		if (sharedCompensation) {
-			try {
-				await this.ctx.session.restoreModelSelectionForRollback(
-					restoreLiveModel ? snapshot.model : this.ctx.session.model,
-					restoreLiveModel ? snapshot.thinkingLevel : this.ctx.session.thinkingLevel,
-					{
-						defaultChain: restoreProfileState ? { state: snapshot.chain } : undefined,
-						resumeDefault: restoreLiveModel ? { selector: snapshot.resumeDefaultSelector } : undefined,
-					},
-				);
-			} catch (rollbackError) {
-				rollbackErrors.push(rollbackError);
-			}
-		}
 		if (restoreProfileState) {
-			if (!sharedCompensation) {
-				restore(() =>
-					this.ctx.session.setConfiguredModelChain(
-						"default",
-						snapshot.chain?.entries ?? [],
-						snapshot.chain?.origin ?? "rollback",
-						snapshot.chain?.identity,
-						snapshot.chain?.explicitHead ?? true,
-					),
-				);
-			}
+			restore(() =>
+				this.ctx.session.setConfiguredModelChain(
+					"default",
+					snapshot.chain?.entries ?? [],
+					snapshot.chain?.origin ?? "rollback",
+					snapshot.chain?.identity,
+					snapshot.chain?.explicitHead ?? true,
+				),
+			);
 			restore(() => this.ctx.session.restoreDefaultFallbackRuntimeState(snapshot.fallbackRuntimeState));
 			restore(() => {
 				if (snapshot.canonicalVariant) {
@@ -446,7 +419,7 @@ export class SelectorController {
 				}
 			});
 		}
-		if (restoreLiveModel && !sharedCompensation) {
+		if (restoreLiveModel) {
 			restore(() => this.ctx.session.recordResumeDefaultModel(snapshot.resumeDefaultSelector));
 		}
 		restore(() => this.ctx.session.setActiveModelProfile?.(snapshot.activeProfile));
@@ -460,7 +433,7 @@ export class SelectorController {
 		} catch (rollbackError) {
 			rollbackErrors.push(rollbackError);
 		}
-		if (restoreLiveModel && !sharedCompensation) {
+		if (restoreLiveModel) {
 			try {
 				await this.ctx.session.restoreModelSelectionForRollback(snapshot.model, snapshot.thinkingLevel);
 			} catch (rollbackError) {
@@ -506,7 +479,12 @@ export class SelectorController {
 		this.#settingsSelector = undefined;
 		this.#statusLinePreview = undefined;
 		this.#statusLinePreviewActive = false;
+		// A component may call done after a newer selector replaced it (e.g. a deferred
+		// Escape on a closed /model menu); only the current selector may close itself.
+		const generation = ++this.#selectorGeneration;
 		const done = () => {
+			if (generation !== this.#selectorGeneration) return;
+			this.#selectorGeneration++;
 			this.#modelSelector = undefined;
 			this.#settingsSelector = undefined;
 			this.#statusLinePreview = undefined;
@@ -593,7 +571,7 @@ export class SelectorController {
 					void Promise.resolve()
 						.then(() => entry.handler?.())
 						.catch(error => {
-							this.ctx.showError(error instanceof Error ? error.message : String(error));
+							this.ctx.showError(operatorErrorMessage(error, String(error)));
 						});
 				},
 				done,
@@ -1816,21 +1794,16 @@ export class SelectorController {
 							const targetRoles: readonly GjcModelAssignmentTargetId[] = selection.roles;
 							const includesDefault = targetRoles.includes("default");
 							const includesRoleAgent = targetRoles.some(targetRole => targetRole !== "default");
-							if (includesRoleAgent) {
-								const apiKey = await this.ctx.session.modelRegistry.getApiKey(
-									model,
-									this.ctx.session.credentialSessionId,
-								);
-								if (!apiKey) {
-									throw new Error(`No API key for ${model.provider}/${model.id}`);
+							if (includesDefault) {
+								if (this.#defaultModelChangePending) {
+									done();
+									this.ctx.showStatus(
+										"A default model change is already queued until the agent is idle; pick again after it applies.",
+									);
+									this.ctx.ui.requestRender();
+									return;
 								}
-							}
-							if (includesDefault && !includesRoleAgent) {
-								const apiKey = await this.ctx.session.modelRegistry.getApiKey(
-									model,
-									this.ctx.session.credentialSessionId,
-								);
-								if (!apiKey) throw new Error(`No API key for ${model.provider}/${model.id}`);
+								this.#defaultModelChangePending = true;
 							}
 							const value =
 								selectedSelector ?? formatModelSelectorValue(`${model.provider}/${model.id}`, thinkingLevel);
@@ -1840,53 +1813,74 @@ export class SelectorController {
 								selectedSelector && thinkingLevel && selectedSelector.endsWith(`:${thinkingLevel}`)
 									? selectedSelector.slice(0, -thinkingLevel.length - 1)
 									: selectedSelector;
-							if (includesRoleAgent && !includesDefault) this.ctx.session.markUserModelSelection();
-
 							let defaultMutationStarted = false;
 							let defaultUsageSequence: number | undefined;
 							let assignmentMutationStarted = false;
 							try {
-								if (includesDefault) {
-									await this.ctx.session.setModel(model, "default", {
-										observedOwnership,
-										assignments,
-										selector: defaultSelector,
-										thinkingLevel,
-										cause: "user-selection",
-										// Recorded below once every assignment succeeded; a rollback leaves no usage.
-										recordUsage: false,
-										onMutationStarted: () => {
-											defaultMutationStarted = true;
-											defaultUsageSequence = this.ctx.session.beginModelSelectionUsage();
-										},
-									});
-									if (thinkingLevel && thinkingLevel !== ThinkingLevel.Inherit) {
-										await this.ctx.session.setThinkingLevelForSession(thinkingLevel);
+								if (includesRoleAgent) {
+									const apiKey = await this.ctx.session.modelRegistry.getApiKey(
+										model,
+										this.ctx.session.credentialSessionId,
+									);
+									if (!apiKey) {
+										throw new Error(`No API key for ${model.provider}/${model.id}`);
 									}
 								}
-								if (!includesDefault) {
-									assignmentMutationStarted = true;
-									const materialized = await materializeActiveModelProfileAssignments({
-										session: this.ctx.session,
-										settings: this.ctx.settings,
-										observedOwnership,
-										assignments,
-									});
-									if (!materialized) {
-										await commitModelAssignments(this.ctx.settings, assignments, observedOwnership);
-										for (const targetRole of targetRoles) {
-											const target = GJC_MODEL_ASSIGNMENT_TARGETS[targetRole];
-											this.ctx.session.markProfileRoleOverrideManual?.(target.settingsPath, targetRole);
+								if (includesDefault && !includesRoleAgent) {
+									const apiKey = await this.ctx.session.modelRegistry.getApiKey(
+										model,
+										this.ctx.session.credentialSessionId,
+									);
+									if (!apiKey) throw new Error(`No API key for ${model.provider}/${model.id}`);
+								}
+								if (includesRoleAgent && !includesDefault) this.ctx.session.markUserModelSelection();
+								try {
+									if (includesDefault) {
+										await this.ctx.session.setModel(model, "default", {
+											observedOwnership,
+											assignments,
+											selector: defaultSelector,
+											thinkingLevel,
+											cause: "user-selection",
+											// Recorded below once every assignment succeeded; a rollback leaves no usage.
+											recordUsage: false,
+											onMutationStarted: () => {
+												defaultMutationStarted = true;
+												defaultUsageSequence = this.ctx.session.beginModelSelectionUsage();
+											},
+										});
+										if (thinkingLevel && thinkingLevel !== ThinkingLevel.Inherit) {
+											await this.ctx.session.setThinkingLevelForSession(thinkingLevel);
 										}
 									}
+									if (!includesDefault) {
+										assignmentMutationStarted = true;
+										const materialized = await materializeActiveModelProfileAssignments({
+											session: this.ctx.session,
+											settings: this.ctx.settings,
+											observedOwnership,
+											assignments,
+										});
+										if (!materialized) {
+											await commitModelAssignments(this.ctx.settings, assignments, observedOwnership);
+											for (const targetRole of targetRoles) {
+												const target = GJC_MODEL_ASSIGNMENT_TARGETS[targetRole];
+												this.ctx.session.markProfileRoleOverrideManual?.(target.settingsPath, targetRole);
+											}
+										}
+									}
+								} catch (error) {
+									await this.#restoreDefaultAssignmentRollback(
+										rollbackSnapshot,
+										error,
+										defaultMutationStarted,
+										defaultMutationStarted || assignmentMutationStarted,
+									);
 								}
-							} catch (error) {
-								await this.#restoreDefaultAssignmentRollback(
-									rollbackSnapshot,
-									error,
-									defaultMutationStarted,
-									defaultMutationStarted || assignmentMutationStarted,
-								);
+							} finally {
+								if (includesDefault) {
+									this.#defaultModelChangePending = false;
+								}
 							}
 							modelSelector.refreshRoleAssignments({
 								currentModel: this.ctx.session.model,
@@ -1915,15 +1909,33 @@ export class SelectorController {
 						} else if (role === "default") {
 							const rollbackSnapshot = this.#captureDefaultAssignmentRollback();
 							// Default: update agent state and persist as the active default model.
-							const apiKey = await this.ctx.session.modelRegistry.getApiKey(
-								model,
-								this.ctx.session.credentialSessionId,
-							);
-							if (!apiKey) throw new Error(`No API key for ${model.provider}/${model.id}`);
+							// Claim the pending flag synchronously before any await, to prevent concurrent DEFAULT picks.
+							if (this.#defaultModelChangePending) {
+								done();
+								this.ctx.showStatus(
+									"A default model change is already queued until the agent is idle; pick again after it applies.",
+								);
+								this.ctx.ui.requestRender();
+								return;
+							}
+							this.#defaultModelChangePending = true;
 							let defaultMutationStarted = false;
 							let defaultUsageSequence: number | undefined;
-
 							try {
+								const apiKey = await this.ctx.session.modelRegistry.getApiKey(
+									model,
+									this.ctx.session.credentialSessionId,
+								);
+								if (!apiKey) throw new Error(`No API key for ${model.provider}/${model.id}`);
+								// setModel waits for the running turn before it takes the selection
+								// admission. Close the selector first, as the profile branch does, so a
+								// pick during a turn does not leave an inert menu mounted until it ends.
+								if (this.ctx.session.isAwaitingIdle) {
+									done();
+									this.ctx.showStatus("Default model change queued until the agent is idle.");
+									this.ctx.ui.requestRender();
+								}
+
 								await this.ctx.session.setModel(model, role, {
 									observedOwnership,
 									selector: selectedSelector,
@@ -1947,6 +1959,8 @@ export class SelectorController {
 									defaultMutationStarted,
 									defaultMutationStarted,
 								);
+							} finally {
+								this.#defaultModelChangePending = false;
 							}
 							refreshRoleAssignments();
 							// setModel awaited: a newer recorded choice keeps the MRU head.
@@ -2147,19 +2161,6 @@ export class SelectorController {
 		const userMessages = this.ctx.session.getUserMessagesForBranching();
 		if (userMessages.length === 0) {
 			this.ctx.showStatus("No messages to branch from");
-			return;
-		}
-		// Refuse before goal continuation and the side chat are touched, unless some
-		// prompt starts a fresh session (no parent) and needs no graph successor.
-		// This picker-time probe checks ownership only; branch() proves the selected path.
-		const refusal = this.ctx.sessionManager.graphSuccessorRefusal();
-		if (
-			refusal &&
-			userMessages.every(message => this.ctx.sessionManager.getEntryForFidelity(message.entryId)?.parentId)
-		) {
-			this.ctx.showError(
-				`Fork failed: ${new GraphSuccessorUnavailableError("prepare branched session", refusal).message}`,
-			);
 			return;
 		}
 
@@ -2400,8 +2401,7 @@ export class SelectorController {
 				},
 				(entryId, label) => {
 					// The tree navigator's submit callback is synchronous, so the label goes
-					// through the session's admitted background path: after a canonical shared
-					// append the legacy append is refused and the label would be lost on reload.
+					// through the session's background append path.
 					void this.ctx.session.appendLabelChangeInBackground(entryId, label);
 					this.ctx.ui.requestRender();
 				},
@@ -2547,7 +2547,14 @@ export class SelectorController {
 	 */
 	#resumeInFlight = false;
 
-	async handleResumeSession(sessionPath: string): Promise<void> {
+	/**
+	 * `cancelledStatus`: what Cancel on the held-session warning says (default `Resume cancelled`);
+	 * `continueHere: false` offers Fork and Cancel only.
+	 */
+	async handleResumeSession(
+		sessionPath: string,
+		options?: { readonly cancelledStatus?: string; readonly continueHere?: boolean },
+	): Promise<void> {
 		this.ctx.promptSuggestion?.clear();
 		if (this.#resumeInFlight) {
 			this.ctx.showStatus("Resume already in progress");
@@ -2573,7 +2580,7 @@ export class SelectorController {
 					admission = await admitting;
 				} catch (error) {
 					if (!(error instanceof SessionHeldError)) throw error;
-					const forked = await this.#forkHeldSession(sessionPath, error);
+					const forked = await this.#forkHeldSession(sessionPath, error, options);
 					if (!forked) return;
 					if (forked.kind === "continued") admission = forked.admission;
 					else {
@@ -2709,7 +2716,8 @@ export class SelectorController {
 	 */
 	async #forkHeldSession(
 		sessionPath: string,
-		error: SessionHeldError,
+		probed: SessionHeldError,
+		warning?: { readonly cancelledStatus?: string; readonly continueHere?: boolean },
 	): Promise<
 		| {
 				readonly kind: "forked";
@@ -2723,7 +2731,27 @@ export class SelectorController {
 	> {
 		// The session's own agent dir and claim decision, as the launch and this switch's admission use.
 		const agentDir = this.ctx.settings.getAgentDir();
-		const handover = await findSessionHandoverTarget(error, agentDir);
+		// A refused turn on the current session offers Fork and Cancel only, so it looks up no handover.
+		let check: SessionHandoverCheck = { error: probed, target: undefined };
+		if (warning?.continueHere !== false) {
+			// Waiting for a launched host to publish shows in the status line; quitting ends the wait.
+			const stop = new AbortController();
+			const offStop = this.ctx.onStop?.(() => stop.abort());
+			try {
+				check = await checkSessionHandover(probed, agentDir, {
+					signal: stop.signal,
+					onWaiting: () => this.ctx.showStatus(SESSION_HOST_WAITING_MESSAGE),
+				});
+			} finally {
+				offStop?.();
+			}
+			if (this.ctx.isStopped?.()) return undefined;
+		}
+		// The holder let go while the warning waited: take the switch's admission claim as for an unheld session.
+		if (!check.error)
+			return { kind: "continued", admission: await this.ctx.sessionManager.switchTargetAdmission(sessionPath) };
+		const error = check.error;
+		const handover = check.target;
 		let note: string | undefined;
 		for (;;) {
 			const { title, options } = heldSessionWarningDialog(error, { continueHere: handover !== undefined, note });
@@ -2741,7 +2769,7 @@ export class SelectorController {
 					continue;
 				}
 				case "cancel":
-					this.ctx.showStatus("Resume cancelled");
+					this.ctx.showStatus(warning?.cancelledStatus ?? "Resume cancelled");
 					return undefined;
 				default: {
 					const unknown: never = choice;
@@ -3095,9 +3123,9 @@ export class SelectorController {
 							{
 								accountProviderId: selectedProviderId,
 								// The selector fires these callbacks with `void`, so a rejection here is an
-								// unhandled rejection (a recorded GJC crash). Shared sessions refuse a
-								// credential write with SharedControlPublicationError (#7824); report every
-								// failure and keep the selector open so the user can retry or pick another row.
+								// unhandled rejection (a recorded GJC crash). A refused credential write
+								// (#7824) is reported and the selector stays open so the user can retry or
+								// pick another row.
 								onAccountSelect: async (selectorValue: AuthCredentialSelector) => {
 									try {
 										await this.ctx.session.setCredentialPin(selectedProviderId, selectorValue);
