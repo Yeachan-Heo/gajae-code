@@ -2202,6 +2202,7 @@ interface ModelManagerDiscoveryOptions {
 	projectId?: string;
 	isCurrentContext?: () => boolean;
 	credentialRowId?: number;
+	credentialSessionId?: string;
 }
 
 interface GoogleSessionDiscoveryCatalog {
@@ -5532,6 +5533,7 @@ export class ModelRegistry {
 		// Pin the credential row identity used for key resolution so expiry check and refresh
 		// use the same row, and detect selector changes during async refresh.
 		const peekKey = async (descriptor: { providerId: string }) => {
+			const oauthRefreshGeneration = this.authStorage.getProviderOAuthRefreshGeneration(descriptor.providerId);
 			const configurationGeneration = this.authStorage.getProviderConfigurationGeneration(
 				descriptor.providerId,
 				this.#authStorageConfigOwner,
@@ -5561,12 +5563,21 @@ export class ModelRegistry {
 					refreshOAuth = true;
 				}
 			}
-			const apiKey =
-				(strategy === "offline" ? this.#offlineDiscoveryEvidenceKey(descriptor.providerId) : undefined) ??
-				(await this.#peekApiKeyForProvider(descriptor.providerId, {
-					credentialSessionId,
-					refreshOAuth,
-				}));
+			let apiKey: string | undefined;
+			try {
+				apiKey =
+					(strategy === "offline" ? this.#offlineDiscoveryEvidenceKey(descriptor.providerId) : undefined) ??
+					(await this.#peekApiKeyForProvider(descriptor.providerId, {
+						credentialSessionId,
+						refreshOAuth,
+					}));
+			} catch (error) {
+				logger.warn("model discovery credential preflight failed", {
+					provider: descriptor.providerId,
+					error: error instanceof Error ? error.message : String(error),
+				});
+				return { apiKey: undefined, authGeneration: undefined, credentialRowId: undefined };
+			}
 			// After the async peekApiKeyForProvider completes, check if the credential selector changed.
 			// If it did, the discovery result is stale and must be discarded.
 			const currentRowId = this.authStorage.getSelectedOAuthCredentialRowId(
@@ -5574,10 +5585,12 @@ export class ModelRegistry {
 				credentialSessionId,
 				{ owner: this.#authStorageConfigOwner },
 			);
-			if (
-				configurationGeneration !==
-				this.authStorage.getProviderConfigurationGeneration(descriptor.providerId, this.#authStorageConfigOwner)
-			) {
+			const configurationDelta =
+				this.authStorage.getProviderConfigurationGeneration(descriptor.providerId, this.#authStorageConfigOwner) -
+				configurationGeneration;
+			const refreshDelta =
+				this.authStorage.getProviderOAuthRefreshGeneration(descriptor.providerId) - oauthRefreshGeneration;
+			if (configurationDelta !== 0 && (!refreshOAuth || configurationDelta !== refreshDelta)) {
 				return { apiKey: undefined, authGeneration: undefined, credentialRowId: undefined };
 			}
 			// Discard if the effective credential row changed during the refresh await.
@@ -5620,6 +5633,7 @@ export class ModelRegistry {
 					endpoint: this.#normalizeDiscoveryEvidenceEndpoint(baseUrl ?? ""),
 					endpointContainsUserinfo: this.#urlContainsUserinfo(baseUrl ?? ""),
 					credentialRowId,
+					credentialSessionId,
 				});
 			}
 		}
@@ -5647,6 +5661,7 @@ export class ModelRegistry {
 					endpointContainsUserinfo: this.#urlContainsUserinfo(baseUrl),
 					projectId,
 					credentialRowId,
+					credentialSessionId,
 					...(isCurrentContext ? { isCurrentContext } : {}),
 				});
 			}
@@ -5663,6 +5678,8 @@ export class ModelRegistry {
 			endpointContainsUserinfo,
 			projectId,
 			isCurrentContext,
+			credentialRowId,
+			credentialSessionId,
 		}: ModelManagerDiscoveryOptions,
 		strategy: ModelRefreshStrategy,
 		providerRefresh?: ProviderRefreshFence,
@@ -5760,12 +5777,37 @@ export class ModelRegistry {
 			const manager = createModelManager({
 				...options,
 				cacheDbPath: this.#cacheDbPath,
-				cacheDynamicModelProvenance,
+				get cacheDynamicModelProvenance() {
+					return reusableCacheProvenance === undefined
+						? cacheDynamicModelProvenance
+						: fingerprintDescriptorDiscoveryProvenance(options.providerId, authGeneration, endpoint, projectId);
+				},
 				canPublishCache,
 				...(options.fetchDynamicModels
 					? {
 							fetchDynamicModels: async () => {
-								const models = await options.fetchDynamicModels?.();
+								let fetchDynamicModels = options.fetchDynamicModels;
+								if (strategy === "online-if-uncached" && this.authStorage.hasOAuth(options.providerId)) {
+									if (!isCurrentDiscovery()) return null;
+									// The manager calls this only after cache admission requires network discovery.
+									const [refreshed] = await this.#collectBuiltInModelManagerOptions(
+										new Set(),
+										new Set([options.providerId]),
+										credentialSessionId,
+										"online",
+									);
+									if (
+										!refreshed ||
+										refreshed.credentialRowId !== credentialRowId ||
+										refreshed.endpoint !== endpoint
+									)
+										return null;
+									apiKey = refreshed.apiKey;
+									authGeneration = refreshed.authGeneration;
+									if (!isCurrentDiscovery()) return null;
+									fetchDynamicModels = refreshed.options.fetchDynamicModels;
+								}
+								const models = await fetchDynamicModels?.();
 								if (models === null || models === undefined) return null;
 								const sanitizedModels = this.#stripModelBaseUrlQueries(models ?? []);
 								if (canUseCredentialDerivedXiaomiEndpoint) {
@@ -5788,7 +5830,8 @@ export class ModelRegistry {
 			const evidence = this.#descriptorDiscoveryEvidence.get(options.providerId);
 			const refreshStrategy =
 				strategy === "online-if-uncached" &&
-				(evidence?.authGeneration !== authGeneration ||
+				evidence !== undefined &&
+				(evidence.authGeneration !== authGeneration ||
 					evidence.endpoint !== endpoint ||
 					evidence.projectId !== projectId)
 					? "online"
