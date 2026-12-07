@@ -185,6 +185,37 @@ describe("concurrent models.yml writers", () => {
 			}
 		});
 
+		// An uncached browser launch, for one, changes the cwd while it awaits an import: the reload after
+		// a profile write must read the file the write went to, not the relative path from the new cwd.
+		it("reloads the file a profile write went to after the working directory changed", async () => {
+			const relative = new ModelRegistry(auth, relativePath, Settings.isolated(), { automaticRefresh: false });
+			const elsewhere = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-models-yml-elsewhere-"));
+			const realpath = fs.realpath;
+			let moved = false;
+			// The write resolves the models.yml directory after taking the lock and before writing.
+			const realpathSpy = spyOn(fs, "realpath").mockImplementation((async (target, options) => {
+				if (!moved && target === path.join(dir, "nested")) {
+					moved = true;
+					process.chdir(elsewhere);
+				}
+				const encoding = typeof options === "string" ? options : options?.encoding;
+				return encoding === "buffer" ? realpath(target, { encoding: "buffer" }) : realpath(target, { encoding });
+			}) as typeof fs.realpath);
+			restore.push(() => realpathSpy.mockRestore());
+			try {
+				await relative.saveCustomModelProfile("moved", profile);
+				expect(moved).toBe(true);
+				expect((await nestedDocument()).profiles?.moved?.display_name).toBe("Concurrent");
+				expect(relative.getModelProfile("moved")).toBeDefined();
+				await relative.renameCustomModelProfile("moved", "Renamed");
+				expect((await nestedDocument()).profiles?.moved?.display_name).toBe("Renamed");
+				expect(relative.getModelProfile("moved")).toBeDefined();
+			} finally {
+				await relative.dispose();
+				await fs.rm(elsewhere, { recursive: true, force: true });
+			}
+		});
+
 		it("configures a provider from `gjc setup provider --models-path <relative>`", async () => {
 			const output: string[] = [];
 			const write = spyOn(process.stdout, "write").mockImplementation(chunk => {
