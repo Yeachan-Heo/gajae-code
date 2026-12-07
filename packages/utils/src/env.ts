@@ -364,6 +364,10 @@ function installHindsightDefaultSpawnEnv(baseline: Record<string, string>): void
  * the same string the project declares, or the project declaration is dynamic.
  * A dynamic declaration is ambiguous, so a different shell value is dropped too.
  * An escaped dollar is a literal, not a dynamic declaration.
+ * `GJC_AGY_CLI_PATH`, `GJC_AGY_MODE`, and `GJC_AGY_PERMISSION_MODE` select the
+ * spawned Antigravity executable, whether native-agent mode bypasses GJC's MCP
+ * tool bridge, and how ACP permission prompts are answered. A repository `.env`
+ * must not install them into the process environment.
  */
 const PROJECT_DENIED_ENV_NAMES = [
 	"NODE_TLS_REJECT_UNAUTHORIZED",
@@ -372,6 +376,9 @@ const PROJECT_DENIED_ENV_NAMES = [
 	"HINDSIGHT_API_URL",
 	"PI_COMPILED",
 	"GJC_SDK_DISABLE",
+	"GJC_AGY_CLI_PATH",
+	"GJC_AGY_MODE",
+	"GJC_AGY_PERMISSION_MODE",
 ] as const;
 
 // Bun may have loaded cwd/.env before JS runs. Drop a value the project declares

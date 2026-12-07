@@ -11,11 +11,10 @@ import { e2eApiKey, resolveApiKey } from "./oauth";
 const oauthTokens = await Promise.all([
 	resolveApiKey("anthropic"),
 	resolveApiKey("github-copilot"),
-	resolveApiKey("google-gemini-cli"),
-	resolveApiKey("google-antigravity"),
+	resolveApiKey("google"),
 	resolveApiKey("openai-codex"),
 ]);
-const [anthropicOAuthToken, githubCopilotToken, geminiCliToken, antigravityToken, openaiCodexToken] = oauthTokens;
+const [anthropicOAuthToken, githubCopilotToken, googleToken, openaiCodexToken] = oauthTokens;
 
 /**
  * Test that tool results containing only images work correctly across all providers.
@@ -382,63 +381,24 @@ describe("Tool Results with Images", () => {
 		);
 	});
 
-	describe("Google Gemini CLI Provider", () => {
-		it.skipIf(!geminiCliToken)(
+	describe("Google Provider", () => {
+		it.skipIf(!googleToken)(
 			"gemini-2.5-flash - should handle tool result with only image",
 			async () => {
-				const llm = getBundledModel("google-gemini-cli", "gemini-2.5-flash");
-				await handleToolWithImageResult(llm, { apiKey: geminiCliToken });
+				const llm = getBundledModel("google", "gemini-2.5-flash");
+				await handleToolWithImageResult(llm, { apiKey: googleToken });
 			},
 			{ retry: 3, timeout: 30000 },
 		);
 
-		it.skipIf(!geminiCliToken)(
+		it.skipIf(!googleToken)(
 			"gemini-2.5-flash - should handle tool result with text and image",
 			async () => {
-				const llm = getBundledModel("google-gemini-cli", "gemini-2.5-flash");
-				await handleToolWithTextAndImageResult(llm, { apiKey: geminiCliToken });
+				const llm = getBundledModel("google", "gemini-2.5-flash");
+				await handleToolWithTextAndImageResult(llm, { apiKey: googleToken });
 			},
 			{ retry: 3, timeout: 30000 },
 		);
-	});
-
-	describe("Google Antigravity Provider", () => {
-		it.skipIf(!antigravityToken)(
-			"gemini-3-flash - should handle tool result with only image",
-			async () => {
-				const llm = getBundledModel("google-antigravity", "gemini-3-flash");
-				await handleToolWithImageResult(llm, { apiKey: antigravityToken });
-			},
-			{ retry: 3, timeout: 30000 },
-		);
-
-		it.skipIf(!antigravityToken)(
-			"gemini-3-flash - should handle tool result with text and image",
-			async () => {
-				const llm = getBundledModel("google-antigravity", "gemini-3-flash");
-				await handleToolWithTextAndImageResult(llm, { apiKey: antigravityToken });
-			},
-			{ retry: 3, timeout: 30000 },
-		);
-
-		/** These two don't work, the model simply won't call the tool, works in pi
-		it.skipIf(!antigravityToken)(
-			"claude-sonnet-4-5 - should handle tool result with only image",
-			async () => {
-				const llm = getModel("google-antigravity", "claude-sonnet-4-5");
-				await handleToolWithImageResult(llm, { apiKey: antigravityToken });
-			},
-			{ retry: 3, timeout: 30000 });
-
-		it.skipIf(!antigravityToken)(
-			"claude-sonnet-4-5 - should handle tool result with text and image",
-			async () => {
-				const llm = getModel("google-antigravity", "claude-sonnet-4-5");
-				await handleToolWithTextAndImageResult(llm, { apiKey: antigravityToken });
-			},
-			{ retry: 3, timeout: 30000 });**/
-
-		// Note: gpt-oss-120b-medium does not support images, so not tested here
 	});
 
 	describe("OpenAI Codex Provider", () => {

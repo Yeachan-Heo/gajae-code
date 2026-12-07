@@ -772,6 +772,34 @@ export function startAuthBroker(opts: AuthBrokerServerOptions): AuthBrokerServer
 						return json(500, { error: message });
 					}
 				}
+				if (req.method === "POST" && pathname === "/v1/credential/if-provider-empty") {
+					const parsed = await parseBody(req, credentialUploadRequestSchema);
+					if (!parsed.ok) return parsed.response;
+					const { provider, credential } = parsed.data;
+					try {
+						// Checked and inserted in the broker store's transaction: a row another client
+						// committed first makes this skipped-existing, never an update of that row.
+						const result = await opts.storage.importCredentialIfProviderEmpty(provider, credential);
+						logger.info("auth-broker credential import-if-provider-empty", {
+							provider,
+							type: credential.type,
+							inserted: result.inserted,
+							reason: result.reason,
+							providerTotal: result.entries.length,
+							peer,
+						});
+						const response: CredentialIfAbsentUploadResponse = {
+							inserted: result.inserted,
+							reason: result.reason,
+							entries: result.entries,
+						};
+						return json(200, response);
+					} catch (error) {
+						const message = cleanReason(error) ?? "Credential import failed";
+						logger.warn("auth-broker upload-if-provider-empty failed", { provider, type: credential.type, peer });
+						return json(500, { error: message });
+					}
+				}
 				if (req.method === "POST" && pathname === "/v1/credential") {
 					const parsed = await parseBody(req, credentialUploadRequestSchema);
 					if (!parsed.ok) return parsed.response;

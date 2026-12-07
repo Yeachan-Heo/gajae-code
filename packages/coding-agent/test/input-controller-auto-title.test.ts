@@ -101,6 +101,7 @@ function createContext(opts: {
 			getCwd: () => process.cwd(),
 			getSessionName: () => sessionName,
 			getSessionId: () => sessionId,
+			getBranchGeneration: () => 0,
 		},
 		showError: vi.fn(),
 		showStatus: vi.fn(),

@@ -48,6 +48,7 @@ export type { SlashCommandResult, SlashCommandRuntime } from "../slash-commands/
 export * from "./activity-controls";
 
 export * from "./authorization-controls";
+export { brokerSupportsOwnerSessionClose, setBrokerLaunchEnvironment } from "./broker/ensure";
 export * as btw from "./btw";
 export * as bus from "./bus";
 export * from "./composer-observation";
@@ -60,6 +61,7 @@ export type {
 	ExternalPermissionRequest,
 	ExternalPermissionResponseInput,
 } from "./host/external-permissions";
+export { sdkEndpointAttachedClients } from "./host/websocket-transport";
 export * from "./image-input";
 export * from "./job-observation";
 export * as lifecycle from "./lifecycle";
@@ -75,10 +77,10 @@ export type {
 export * from "./notification-setup";
 export * from "./notification-setup-contract";
 export * from "./operator-controls";
-
 export * from "./preference-controls";
 export * from "./prompt-status";
 export * from "./protocol/client-control-contracts";
+export * from "./provider-setup-controls";
 
 export type { ActiveProviderConnectionKind, ActiveProviderDescriptor } from "./providers";
 export * from "./revision-controls";

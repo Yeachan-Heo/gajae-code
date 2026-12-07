@@ -6,6 +6,9 @@ import { ModelRegistry } from "@gajae-code/coding-agent/config/model-registry";
 import { resetSettingsForTest } from "@gajae-code/coding-agent/config/settings";
 import { AuthStorage } from "@gajae-code/coding-agent/session/auth-storage";
 import { hookFetch, logger, Snowflake } from "@gajae-code/utils";
+import { routeDiscoveryThroughGlobalFetch } from "./helpers/discovery-through-fetch";
+
+routeDiscoveryThroughGlobalFetch();
 
 /**
  * These tests drive the real configured-discovery logging callsite. They stay separate

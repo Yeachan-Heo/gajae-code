@@ -5,31 +5,52 @@
  * file pins the rules they cannot see: sync factories, refusal-free outcomes, a fork's legacy
  * source, the successor claim before the artifact copy, and subagent and staged children.
  */
-import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "bun:test";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, setSystemTime, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { Agent } from "@gajae-code/agent-core";
+import * as compactionModule from "@gajae-code/agent-core/compaction";
+import { getBundledModel } from "@gajae-code/ai";
+import { AssistantMessageEventStream } from "@gajae-code/ai/utils/event-stream";
 import { FileLockAcquireStatus, FileLockProbeState, probeFileLock, tryAcquireFileLock } from "@gajae-code/natives";
 import { Container, getTerminalId, TUI } from "@gajae-code/tui";
 import { getAgentDir, getTerminalSessionsDir } from "@gajae-code/utils";
 import type { Subprocess } from "bun";
+import * as z from "zod/v4";
 import { VirtualTerminal } from "../../../tui/test/virtual-terminal";
 import type { Args } from "../../src/cli/args";
+import { deleteSessionPickerCandidate } from "../../src/cli/session-picker";
+import { ModelRegistry } from "../../src/config/model-registry";
 import { resetSettingsForTest, Settings } from "../../src/config/settings";
-import { createSessionManager, operatorFacingSessionOpenMessage, SessionResumeCancelledError } from "../../src/main";
+import {
+	createSessionManager,
+	operatorFacingSessionOpenMessage,
+	SessionResumeCancelledError,
+	submitInteractiveInput,
+} from "../../src/main";
 import { type HeldSessionChoice, heldSessionWarningDialog } from "../../src/modes/components/session-held-warning";
 import { SelectorController } from "../../src/modes/controllers/selector-controller";
 import { initTheme } from "../../src/modes/theme/theme";
 import type { InteractiveModeContext } from "../../src/modes/types";
 import { createAgentSession, probeSessionOwners } from "../../src/sdk";
+import { AgentSession, type AgentSessionConfig, type AgentSessionEvent } from "../../src/session/agent-session";
+import { AuthStorage } from "../../src/session/auth-storage";
 import { ManagedSessionDescendantStore } from "../../src/session/internal/managed-session-storage";
-import { probeHeldSessions, sessionClaimSetOf } from "../../src/session/internal/session-claim-set";
-import { SessionManager, SessionManagerTestHooks } from "../../src/session/session-manager";
 import {
+	probeHeldSessions,
+	RECLAIM_BACKOFF_BASE_MS,
+	RECLAIM_HELD_FLOOR_MS,
+	sessionClaimSetOf,
+} from "../../src/session/internal/session-claim-set";
+import { type SessionDestination, SessionManager, SessionManagerTestHooks } from "../../src/session/session-manager";
+import {
+	claimSessionOwner,
 	inspectSessionOwners,
 	probeSessionOwner,
 	resetSessionOwnershipForTests,
 	SessionHeldError,
+	type SessionOwnerClaim,
 	type SessionOwnerLockBackend,
 	SessionOwnershipError,
 	SessionOwnershipTestHooks,
@@ -38,6 +59,7 @@ import {
 } from "../../src/session/session-ownership";
 import { liveSessionOwnershipMode, sessionOwnershipMode } from "../../src/session/session-ownership-mode";
 import { FileSessionStorage } from "../../src/session/session-storage";
+import { createAssistantMessage } from "../helpers/agent-session-setup";
 
 const supported = process.platform === "linux" || process.platform === "darwin";
 const roots: string[] = [];
@@ -51,6 +73,9 @@ beforeEach(() => {
 
 afterEach(async () => {
 	try {
+		setSystemTime();
+		for (const session of turnSessions.splice(0)) await session.dispose();
+		for (const auth of authStores.splice(0)) auth.close();
 		for (const manager of managers.splice(0)) await manager.close().catch(() => undefined);
 		for (const root of roots.splice(0)) await fs.rm(root, { recursive: true, force: true });
 	} finally {
@@ -143,10 +168,54 @@ describe.if(supported)("factory claims", () => {
 		manager.appendMessage(user("same tick"));
 		await manager.ensureOnDisk();
 		expect(await sessionClaimSetOf(manager).settled()).toBe("claimed");
-		expect(sessionOwnershipCounters().session_write_without_claim).toBe(0);
+		expect(sessionOwnershipCounters()).toMatchObject({ write_while_held: 0, write_without_claim: 0 });
 		const owners = await inspectSessionOwners();
 		expect(owners.held.map(sidecar => [sidecar.sessionId, sidecar.self])).toEqual([[manager.getSessionId(), true]]);
 		await manager.close();
+		expect(await state(manager.getSessionId())).toBe("free");
+	});
+
+	it("a strict close that throws after its writer closed releases the claims: nothing more is written", async () => {
+		const place = await workspace();
+		const manager = keep(SessionManager.create(place.cwd, place.destination));
+		manager.appendMessage(user("before the close"));
+		await manager.ensureOnDisk();
+		expect(await sessionClaimSetOf(manager).settled()).toBe("claimed");
+		// Once the close has begun, the first read of whether the session persists fails. The close
+		// reads it only after the writer is closed, in its last steps.
+		const persists = Object.getOwnPropertyDescriptor(manager, "persist");
+		let closing = false;
+		const readers = vi.spyOn(manager, "joinCwdReaders").mockImplementation(async () => {
+			closing = true;
+		});
+		Object.defineProperty(manager, "persist", {
+			configurable: true,
+			get: () => {
+				if (closing) throw new Error("late close step failed");
+				return persists?.value;
+			},
+		});
+		await expect(manager.closeStrict()).rejects.toThrow("late close step failed");
+		if (persists) Object.defineProperty(manager, "persist", persists);
+		readers.mockRestore();
+		expect(await state(manager.getSessionId())).toBe("free");
+	});
+
+	it("a strict close that throws before its writer closed keeps the claims for its retry", async () => {
+		const place = await workspace();
+		const manager = keep(SessionManager.create(place.cwd, place.destination));
+		manager.appendMessage(user("before the close"));
+		await manager.ensureOnDisk();
+		expect(await sessionClaimSetOf(manager).settled()).toBe("claimed");
+		const readers = vi.spyOn(manager, "joinCwdReaders").mockImplementation(async () => {
+			throw new Error("cwd readers failed");
+		});
+		await expect(manager.closeStrict()).rejects.toThrow("cwd readers failed");
+		readers.mockRestore();
+		// The writer is still open and could still write, so no other process may take the session.
+		expect(await state(manager.getSessionId())).toBe("held");
+		// The retry closes it, and then lets the claims go.
+		expect((await manager.closeStrict()).kind).toBe("closed");
 		expect(await state(manager.getSessionId())).toBe("free");
 	});
 
@@ -319,7 +388,7 @@ describe.if(supported)("factory claims", () => {
 		nested.appendMessage(user("nested"));
 		await nested.flush();
 		expect((await inspectSessionOwners()).held).toEqual([]);
-		expect(sessionOwnershipCounters().session_write_without_claim).toBe(0);
+		expect(sessionOwnershipCounters()).toMatchObject({ write_while_held: 0, write_without_claim: 0 });
 	});
 
 	it("a background claim that lands after the manager rotated away is released at once", async () => {
@@ -553,6 +622,66 @@ describe.if(supported)("enforce refusals (5a)", () => {
 		expect((await probeSessionOwners([freeTarget.id])).get(freeTarget.id)).toEqual({ state: "free" });
 	});
 
+	it("picker star and delete of a session another process holds are refused; observe writes as before (design §1 row 17)", async () => {
+		const place = await workspace();
+		const { file, id } = await committed(place);
+		const agentDir = path.join(place.root, "agent");
+		const row = async () => {
+			const found = (await SessionManager.listManagedForResumePickerReadOnly(place.cwd, agentDir)).find(
+				session => session.id === id,
+			);
+			if (!found) throw new Error("the session is not listed");
+			return found;
+		};
+		const starred = async () => (await row()).starred === true;
+		SessionOwnershipTestHooks.mode = "enforce";
+		const tui = keep(SessionManager.create(place.cwd, place.destination));
+		const pid = await holdInAnotherProcess(id);
+		const before = await tree(place.root);
+		const held = `it is open in another terminal (pid ${pid}).`;
+		// The bare `--resume` picker and the in-TUI `/resume` picker.
+		await expect(
+			SessionManager.setSessionStarredForPicker(await row(), true, undefined, { surface: "terminal" }),
+		).rejects.toThrow(`Can't star this session: ${held}`);
+		await expect(deleteSessionPickerCandidate(file)).rejects.toThrow(`Can't delete this session: ${held}`);
+		// The `--session-dir` delete claims the id its header names.
+		await expect(SessionManager.deleteExplicitCandidate(file, { surface: "terminal" })).rejects.toThrow(
+			`Can't delete this session: ${held}`,
+		);
+		await expect(tui.setSessionStarredForPicker(await row(), true)).rejects.toThrow(
+			`Can't star this session: ${held}`,
+		);
+		await expect(tui.dropSession(file)).rejects.toThrow(`Can't delete this session: ${held}`);
+		// An in-memory TUI's manager claims nothing itself, but its picker still writes other sessions' files.
+		const memory = keep(SessionManager.inMemory(place.cwd));
+		await expect(memory.setSessionStarredForPicker(await row(), true)).rejects.toThrow(
+			`Can't star this session: ${held}`,
+		);
+		expect(await tree(place.root)).toEqual(before);
+		expect((await inspectSessionOwners()).held.filter(sidecar => sidecar.self && sidecar.sessionId === id)).toEqual(
+			[],
+		);
+		// Observe: the write goes ahead as on dev, and the conflict is counted.
+		SessionOwnershipTestHooks.mode = "observe";
+		const conflicts = sessionOwnershipCounters().claim_conflict;
+		await SessionManager.setSessionStarredForPicker(await row(), true, undefined, { surface: "terminal" });
+		expect(await starred()).toBe(true);
+		expect(sessionOwnershipCounters().claim_conflict).toBe(conflicts + 1);
+		// The holder quits: a session this process holds is its own, so its picker writes go ahead.
+		for (const child of holders.splice(0)) {
+			child.kill("SIGKILL");
+			await child.exited;
+		}
+		SessionOwnershipTestHooks.mode = "enforce";
+		const own = keep(await SessionManager.open(file, place.destination));
+		await own.setSessionStarredForPicker(await row(), false);
+		expect(await starred()).toBe(false);
+		await own.dropSession(file);
+		expect(await Bun.file(file).exists()).toBe(false);
+		expect(own.getSessionId()).not.toBe(id);
+		expect(await state(id)).toBe("free");
+	});
+
 	it("observe adds no await: the switch admission and the held probes return undefined at once, even for a held session", async () => {
 		const place = await workspace();
 		const target = await committed(place);
@@ -636,7 +765,7 @@ describe.if(supported)("enforce refusals (5a)", () => {
 				pendingTools: new Map(),
 				session,
 				sessionManager: session.sessionManager,
-				settings: { get: () => undefined },
+				settings: { get: () => undefined, getAgentDir },
 				showHookSelector: async () => fork,
 				showStatus: (message: string) => statuses.push(message),
 				resetIrcSidebarSession: () => {},
@@ -877,10 +1006,11 @@ describe.if(supported)("enforce refusals (5a)", () => {
 			throw new Error("expected no config.yml in the isolated agent directory");
 		// A refusal's reread never changes the mode later factories read once.
 		resetSettingsForTest();
-		expect(sessionOwnershipMode()).toBe("observe");
+		// No config.yml: the default mode, which the factory then keeps.
+		expect(sessionOwnershipMode()).toBe("enforce");
 		await Bun.write(processConfig, "session:\n  ownership:\n    mode: off\n");
 		expect(liveSessionOwnershipMode()).toBe("off");
-		expect(sessionOwnershipMode()).toBe("observe");
+		expect(sessionOwnershipMode()).toBe("enforce");
 		expect(await decisions(processConfig)).toEqual(expected);
 		// With process settings (the TUI, -p): their agent directory's file, read again past their cache.
 		const agentDir = path.join(place.root, "agent");
@@ -958,3 +1088,909 @@ describe.if(supported)("enforce refusals (5a)", () => {
 		}
 	});
 });
+
+const turnSessions: AgentSession[] = [];
+const authStores: AuthStorage[] = [];
+
+/** An AgentSession on `manager` whose model answers every turn, counting the turns that reach it. */
+async function turnSession(
+	manager: SessionManager,
+	settings: Record<string, unknown> = {},
+	config: Partial<AgentSessionConfig> = {},
+) {
+	const auth = await AuthStorage.create(path.join(roots.at(-1)!, `auth-${authStores.length}.db`));
+	authStores.push(auth);
+	auth.setRuntimeApiKey("anthropic", "test-key");
+	const model = getBundledModel("anthropic", "claude-sonnet-4-5");
+	if (!model) throw new Error("expected a bundled model");
+	let turns = 0;
+	const agent = new Agent({
+		getApiKey: () => "test-key",
+		initialState: { model, systemPrompt: ["Test"], tools: [] },
+		streamFn: () => {
+			turns += 1;
+			const stream = new AssistantMessageEventStream();
+			queueMicrotask(() => {
+				const message = { ...createAssistantMessage("ok"), timestamp: Date.now() };
+				stream.push({ type: "start", partial: message });
+				stream.push({ type: "done", reason: "stop", message });
+			});
+			return stream;
+		},
+	});
+	const session = new AgentSession({
+		agent,
+		sessionManager: manager,
+		settings: Settings.isolated({ "compaction.enabled": false, ...settings }),
+		modelRegistry: new ModelRegistry(auth, path.join(roots.at(-1)!, "models.yml")),
+		...config,
+	});
+	turnSessions.push(session);
+	const notices: string[] = [];
+	session.subscribe((event: AgentSessionEvent) => {
+		if (event.type === "notice" && event.source === "session-ownership") notices.push(event.message);
+	});
+	return { session, notices, turns: () => turns };
+}
+
+/** The native locks, except that every claim times out while `stall.on` is set. */
+function stallingLocks(stall: { on: boolean }): SessionOwnerLockBackend {
+	return {
+		tryAcquire: (sidecar, timeoutMs) =>
+			stall.on
+				? Promise.resolve({ status: FileLockAcquireStatus.TimedOut, code: "timed_out" })
+				: tryAcquireFileLock(sidecar, timeoutMs),
+		probe: probeFileLock,
+	};
+}
+
+async function stopHolder(): Promise<void> {
+	const child = holders.at(-1);
+	if (!child) throw new Error("no holder to stop");
+	child.kill("SIGKILL");
+	await child.exited;
+}
+
+const ownedHere = async (sessionId: string) =>
+	(await inspectSessionOwners()).held.some(sidecar => sidecar.sessionId === sessionId && sidecar.self);
+
+// Design §2.7 and §13.1 (timeout-latch policy): turn start re-attempts a claim the open did not take.
+describe.if(supported)("turn start re-attempts the current session's claim", () => {
+	it("observe: a session held at open runs unclaimed; once the holder exits, the next turn after the backoff claims it", async () => {
+		const place = await workspace();
+		const { file, id } = await committed(place);
+		await holdInAnotherProcess(id);
+		const manager = keep(await SessionManager.open(file, place.destination));
+		const claims = sessionClaimSetOf(manager);
+		expect(await claims.settled()).toBe("held");
+		const conflicts = sessionOwnershipCounters().claim_conflict;
+		const { session, turns } = await turnSession(manager);
+
+		// Past the open's backoff the turn re-attempts in the background; the same outcome again is not
+		// counted again, so the counters count the open, not the turns.
+		setSystemTime(Date.now() + RECLAIM_HELD_FLOOR_MS + 1);
+		await session.prompt("while held");
+		expect([turns(), await claims.settled(), await ownedHere(id)]).toEqual([1, "held", false]);
+		expect(sessionOwnershipCounters().claim_conflict).toBe(conflicts);
+		await stopHolder();
+		// Within the backoff no lock call is made: the turn runs unclaimed, as observe never refuses.
+		await session.prompt("inside the backoff");
+		expect([turns(), await claims.settled(), await ownedHere(id)]).toEqual([2, "held", false]);
+		setSystemTime(Date.now() + RECLAIM_HELD_FLOOR_MS + 1);
+		await session.prompt("after the holder exited");
+		expect([turns(), await claims.settled(), await ownedHere(id)]).toEqual([3, "claimed", true]);
+		expect(await fs.readFile(file, "utf8")).toContain("after the holder exited");
+	});
+
+	it("observe: a turn never waits on a stalled lock; the re-attempt runs beside it and claims once the lock recovers", async () => {
+		const place = await workspace();
+		const { id, file } = await committed(place);
+		const STALL_MS = 1_500;
+		const stall = { on: true };
+		SessionOwnershipTestHooks.lockBackend = {
+			tryAcquire: async (sidecar, timeoutMs) => {
+				if (!stall.on) return tryAcquireFileLock(sidecar, timeoutMs);
+				await Bun.sleep(STALL_MS);
+				return { status: FileLockAcquireStatus.TimedOut, code: "timed_out" };
+			},
+			probe: probeFileLock,
+		};
+		const manager = keep(await SessionManager.open(file, place.destination));
+		const claims = sessionClaimSetOf(manager);
+		expect(await claims.settled()).toBe("none");
+		const failOpen = sessionOwnershipCounters().fail_open;
+		const { session, turns } = await turnSession(manager);
+
+		setSystemTime(Date.now() + RECLAIM_BACKOFF_BASE_MS + 1);
+		const started = performance.now();
+		await session.prompt("beside a stall");
+		expect(performance.now() - started).toBeLessThan(STALL_MS - 500);
+		expect(turns()).toBe(1);
+		expect(await claims.settled()).toBe("none");
+		expect(sessionOwnershipCounters().fail_open).toBe(failOpen);
+		stall.on = false;
+		setSystemTime(Date.now() + 2 * RECLAIM_BACKOFF_BASE_MS + 1);
+		await session.prompt("after the stall");
+		expect([turns(), await claims.settled(), await ownedHere(id)]).toEqual([2, "claimed", true]);
+	});
+
+	it("enforce: a claim that timed out at open leaves claims on; the turn runs with a notice, and a later turn claims", async () => {
+		const place = await workspace();
+		const { file, id } = await committed(place);
+		SessionOwnershipTestHooks.mode = "enforce";
+		const stall = { on: true };
+		SessionOwnershipTestHooks.lockBackend = stallingLocks(stall);
+		const manager = keep(await SessionManager.open(file, place.destination));
+		expect(await sessionClaimSetOf(manager).settled()).toBe("none");
+		const { session, notices, turns } = await turnSession(manager);
+
+		const failOpen = sessionOwnershipCounters().fail_open;
+
+		// The open's own timeout seeds the backoff: the first turn does not stall on the lock again.
+		await session.prompt("right after the open");
+		expect([turns(), notices.length, await ownedHere(id)]).toEqual([1, 0, false]);
+		setSystemTime(Date.now() + RECLAIM_BACKOFF_BASE_MS + 1);
+		await session.prompt("while stalled");
+		expect([turns(), notices.length, await ownedHere(id)]).toEqual([2, 1, false]);
+		expect(sessionOwnershipCounters().fail_open).toBe(failOpen);
+		stall.on = false;
+		await session.prompt("inside the backoff");
+		expect([turns(), notices.length, await ownedHere(id)]).toEqual([3, 1, false]);
+		// A re-attempt that fails is refused as at open, at every turn: no backoff lets a turn through.
+		SessionOwnershipTestHooks.lockBackend = failingFor(id);
+		setSystemTime(Date.now() + 2 * RECLAIM_BACKOFF_BASE_MS + 1);
+		await expect(session.prompt("failed")).rejects.toBeInstanceOf(SessionOwnershipError);
+		await expect(session.prompt("failed again")).rejects.toBeInstanceOf(SessionOwnershipError);
+		expect(turns()).toBe(3);
+		SessionOwnershipTestHooks.lockBackend = stallingLocks(stall);
+		await session.prompt("after the stall");
+		expect([turns(), notices.length, await ownedHere(id)]).toEqual([4, 1, true]);
+	});
+
+	it("enforce: a turn that starts while a re-attempt is in flight waits for it, then refuses the held outcome", async () => {
+		const place = await workspace();
+		const { file } = await committed(place);
+		SessionOwnershipTestHooks.mode = "enforce";
+		SessionOwnershipTestHooks.lockBackend = stallingLocks({ on: true });
+		const manager = keep(await SessionManager.open(file, place.destination));
+		const { session, turns } = await turnSession(manager);
+		const entered = Promise.withResolvers<void>();
+		const gate = Promise.withResolvers<void>();
+		let attempts = 0;
+		SessionOwnershipTestHooks.lockBackend = {
+			tryAcquire: async () => {
+				attempts += 1;
+				entered.resolve();
+				await gate.promise;
+				return { status: FileLockAcquireStatus.Held };
+			},
+			probe: probeFileLock,
+		};
+		try {
+			// Another re-attempt, started before the turn: the turn must join it, not start its own.
+			setSystemTime(Date.now() + RECLAIM_BACKOFF_BASE_MS + 1);
+			const inFlight = sessionClaimSetOf(manager).reclaimCurrent();
+			await entered.promise;
+			let settled = false;
+			const turn = session.prompt("joins the re-attempt").finally(() => {
+				settled = true;
+			});
+			turn.catch(() => undefined);
+			await Bun.sleep(50);
+			expect([settled, turns(), attempts]).toEqual([false, 0, 1]);
+			gate.resolve();
+			await expect(turn).rejects.toBeInstanceOf(SessionHeldError);
+			expect((await inFlight)?.refusal).toBeInstanceOf(SessionHeldError);
+			expect([turns(), attempts]).toEqual([0, 1]);
+		} finally {
+			gate.resolve();
+		}
+	});
+
+	it("enforce: a turn on a session another process now holds is refused before it writes, and the TUI shows the held warning", async () => {
+		const place = await workspace();
+		const { file, id } = await committed(place);
+		SessionOwnershipTestHooks.mode = "enforce";
+		const stall = { on: true };
+		SessionOwnershipTestHooks.lockBackend = stallingLocks(stall);
+		const manager = keep(await SessionManager.open(file, place.destination));
+		const { session, turns } = await turnSession(manager);
+		stall.on = false;
+		// Unclaimed after the stall, so another process could claim it.
+		const pid = await holdInAnotherProcess(id);
+		const before = await fs.readFile(file);
+
+		setSystemTime(Date.now() + RECLAIM_BACKOFF_BASE_MS + 1);
+		await expect(session.prompt("refused")).rejects.toMatchObject({
+			code: "session_held",
+			holder: { surface: "terminal", pid },
+		});
+		expect(turns()).toBe(0);
+		expect(await fs.readFile(file)).toEqual(before);
+		// The turn gate found the holder; the write path enforces it for writers outside a turn.
+		let written: unknown;
+		try {
+			manager.appendCustomEntry("reclaim-test", { note: "outside a turn" });
+		} catch (error) {
+			written = error;
+		}
+		expect(written).toBeInstanceOf(SessionHeldError);
+		// A refused header patch (a rename, an auto-title) is undone in memory too, so no later rewrite
+		// writes it.
+		const name = manager.getSessionName();
+		await expect(manager.setSessionName("renamed while held", "user")).rejects.toBeInstanceOf(SessionHeldError);
+		expect([manager.getSessionName(), manager.getHeader()?.title]).toEqual([name, name]);
+		expect(await fs.readFile(file)).toEqual(before);
+		// A held session is checked at every turn (no backoff), and the TUI routes the refusal.
+		const refused: unknown[] = [];
+		const errors: string[] = [];
+		await submitInteractiveInput(
+			{
+				markPendingSubmissionStarted: () => true,
+				finishPendingSubmission: () => {},
+				showError: message => errors.push(message),
+				checkShutdownRequested: async () => {},
+				waitForAgentEnd: () => ({ promise: Promise.withResolvers<void>().promise, dispose: () => {} }),
+				handleRefusedSessionTurn: error => refused.push(error),
+			},
+			session,
+			{ text: "refused again", cancelled: false, started: false },
+		);
+		expect([refused.length, refused[0] instanceof SessionHeldError, errors, turns()]).toEqual([1, true, [], 0]);
+
+		// The TUI's warning is /resume's flow for the session's own file, Fork and Cancel only; Cancel
+		// keeps the session here, unsent.
+		const heldWarning = await resumeOwnFile(session, manager, file, "cancel");
+		expect([heldWarning.offered, heldWarning.status, manager.getSessionId()]).toEqual([2, "Not sent", id]);
+		expect(await fs.readFile(file)).toEqual(before);
+
+		// The holder gone, the next enforce turn claims (no backoff), and the write gate lifts.
+		await stopHolder();
+		await session.prompt("after the holder exited");
+		expect([turns(), await ownedHere(id)]).toEqual([1, true]);
+		manager.appendCustomEntry("reclaim-test", { note: "claimed now" });
+		await manager.flush();
+		expect(await fs.readFile(file, "utf8")).toContain("claimed now");
+	});
+
+	it("enforce: header patches queued together leave memory matching the transcript in every order, refused or with the gate lifting between them", async () => {
+		/** The header as the transcript records it: the header line with its patches applied. */
+		const diskHeader = async (file: string) => {
+			const records = (await fs.readFile(file, "utf8"))
+				.split("\n")
+				.filter(Boolean)
+				.map(line => JSON.parse(line) as Record<string, unknown>);
+			const header = { ...records[0] } as { title?: string; titleSource?: string; starred?: boolean };
+			for (const record of records)
+				if (record.type === "header_patch") Object.assign(header, record.patch as object);
+			return { title: header.title, titleSource: header.titleSource, starred: header.starred === true };
+		};
+		const memoryHeader = (manager: SessionManager) => {
+			const header = manager.getHeader();
+			expect(manager.getSessionName()).toBe(header?.title);
+			return { title: header?.title, titleSource: header?.titleSource, starred: manager.isSessionStarred() };
+		};
+		const settle = () => Bun.sleep(10);
+		// Each order queues its patches while the first waits (a title waits on its hook; star-first patches
+		// are queued back to back), and with `liftAt` the gate lifts at that write.
+		const orders: {
+			readonly name: string;
+			readonly liftAt: number;
+			readonly run: (manager: SessionManager, releaseTitle: () => void) => Promise<unknown>[];
+		}[] = [
+			{
+				name: "title then star",
+				liftAt: 2,
+				run: (manager, release) => {
+					const title = manager.setSessionName("queued title", "user");
+					return [
+						title,
+						settle().then(() => manager.setSessionStarred(true)),
+						settle().then(settle).then(release),
+					];
+				},
+			},
+			{
+				name: "star then title",
+				liftAt: 2,
+				run: (manager, release) => {
+					release();
+					return [manager.setSessionStarred(true), manager.setSessionName("queued title", "user")];
+				},
+			},
+			{
+				name: "star, star, star (true, false, true) behind a held title",
+				liftAt: 3,
+				run: (manager, release) => {
+					const blocker = manager.setSessionName("queued title", "user");
+					const stars = (async () => {
+						const outcomes: unknown[] = [];
+						for (const starred of [true, false, true]) {
+							await settle();
+							outcomes.push(manager.setSessionStarred(starred).catch(error => error));
+						}
+						await settle();
+						release();
+						return Promise.all(outcomes);
+					})();
+					return [blocker, stars];
+				},
+			},
+		];
+		try {
+			for (const order of orders) {
+				for (const lift of [false, true]) {
+					const place = await workspace();
+					const { file, id } = await committed(place);
+					SessionOwnershipTestHooks.mode = "enforce";
+					const stall = { on: true };
+					SessionOwnershipTestHooks.lockBackend = stallingLocks(stall);
+					const manager = keep(await SessionManager.open(file, place.destination));
+					const { session } = await turnSession(manager);
+					stall.on = false;
+					await holdInAnotherProcess(id);
+					setSystemTime(Date.now() + RECLAIM_BACKOFF_BASE_MS + 1);
+					await expect(session.prompt("refused")).rejects.toBeInstanceOf(SessionHeldError);
+					const before = memoryHeader(manager);
+					expect(await diskHeader(file)).toEqual(before);
+					let lifted: SessionOwnerClaim | undefined;
+					if (lift) {
+						await stopHolder();
+						const taken = await claimSessionOwner(id, { surface: "terminal" });
+						if (taken.status !== "claimed") throw new Error(`expected a claim, got ${taken.status}`);
+						lifted = taken.claim;
+					}
+					const titleWaits = Promise.withResolvers<void>();
+					SessionManagerTestHooks.beforeTitlePatchPersistence = () => titleWaits.promise;
+					let fences = 0;
+					SessionManagerTestHooks.beforePersistPatchFence = () => {
+						fences += 1;
+						if (fences === order.liftAt && lifted) sessionClaimSetOf(manager).add(lifted);
+					};
+					await Promise.allSettled(order.run(manager, () => titleWaits.resolve()));
+					const memory = memoryHeader(manager);
+					expect({ order: order.name, lift, disk: await diskHeader(file) }).toEqual({
+						order: order.name,
+						lift,
+						disk: memory,
+					});
+					if (!lift) expect({ order: order.name, memory }).toEqual({ order: order.name, memory: before });
+					lifted?.release();
+					delete SessionManagerTestHooks.beforeTitlePatchPersistence;
+					delete SessionManagerTestHooks.beforePersistPatchFence;
+				}
+			}
+		} finally {
+			delete SessionManagerTestHooks.beforeTitlePatchPersistence;
+			delete SessionManagerTestHooks.beforePersistPatchFence;
+		}
+	});
+
+	it("enforce: a legacy-starred header upgraded for a star that is then refused stays unstarred, and a later title writes no star", async () => {
+		const place = await workspace();
+		const directory = path.join(place.root, "explicit");
+		const destination = SessionManager.explicitDestination(directory);
+		SessionOwnershipTestHooks.mode = "off";
+		const seed = SessionManager.create(place.cwd, destination);
+		seed.appendMessage(user("question"));
+		await seed.ensureOnDisk();
+		await seed.flush();
+		const file = seed.getSessionFile()!;
+		const id = seed.getSessionId();
+		await seed.close();
+		// A legacy header: `starred` in the header line, no star patch version.
+		const lines = (await fs.readFile(file, "utf8")).split("\n");
+		const legacy = JSON.parse(lines[0]) as Record<string, unknown>;
+		delete legacy.starredPatchVersion;
+		legacy.starred = true;
+		lines[0] = JSON.stringify(legacy);
+		await Bun.write(file, lines.join("\n"));
+		SessionOwnershipTestHooks.mode = "enforce";
+		SessionOwnershipTestHooks.lockBackend = stallingLocks({ on: true });
+		const manager = keep(await SessionManager.open(file, destination));
+		const claims = sessionClaimSetOf(manager);
+		await manager.setSessionName("first title", "user");
+		try {
+			// The star's upgrade rewrites the file without the legacy `starred`; then the star patch itself
+			// meets a held session.
+			SessionManagerTestHooks.beforePersistPatchFence = () => claims.noteOutcome(id, { status: "held" });
+			await expect(manager.setSessionStarred(true)).rejects.toBeInstanceOf(SessionHeldError);
+		} finally {
+			delete SessionManagerTestHooks.beforePersistPatchFence;
+		}
+		expect([manager.isSessionStarred(), manager.getHeader()?.starred]).toEqual([false, undefined]);
+		expect((await transcriptHeader(file)).starred).toBe(false);
+		// The gate lifts; the next title's star companion comes from what the transcript holds.
+		claims.noteOutcome(id, { status: "none", skipped: "timed_out" });
+		await manager.setSessionName("second title", "user");
+		await manager.flush();
+		expect(await transcriptHeader(file)).toMatchObject({ title: "second title", starred: false });
+		expect(manager.isSessionStarred()).toBe(false);
+	});
+
+	it("a write failure on the first of queued star toggles leaves the last one's value, then the transcript's", async () => {
+		// No ownership here: the latched write failure keeps close() from releasing a claim.
+		for (const sequence of [
+			[true, false, true],
+			[true, false],
+		]) {
+			const place = await workspace();
+			const { file } = await committed(place);
+			SessionOwnershipTestHooks.mode = "off";
+			const manager = keep(await SessionManager.open(file, place.destination));
+			const titleWaits = Promise.withResolvers<void>();
+			let fences = 0;
+			let atFirstFailure: boolean | undefined;
+			SessionManagerTestHooks.beforeTitlePatchPersistence = () => titleWaits.promise;
+			SessionManagerTestHooks.beforePersistPatchFence = () => {
+				fences += 1;
+				if (fences === 2) throw new Error("injected write failure");
+			};
+			try {
+				const blocker = manager.setSessionName("blocker", "user");
+				const toggles: Promise<unknown>[] = [];
+				for (const starred of sequence) {
+					await Bun.sleep(10);
+					const toggle = manager.setSessionStarred(starred);
+					if (toggles.length === 0)
+						toggle.catch(() => {
+							atFirstFailure = manager.isSessionStarred();
+						});
+					toggles.push(toggle);
+				}
+				await Bun.sleep(10);
+				titleWaits.resolve();
+				const outcomes = await Promise.allSettled([blocker, ...toggles]);
+				const expected: string[] = ["fulfilled", ...sequence.map(() => "rejected")];
+				expect(outcomes.map(outcome => outcome.status as string)).toEqual(expected);
+			} finally {
+				delete SessionManagerTestHooks.beforeTitlePatchPersistence;
+				delete SessionManagerTestHooks.beforePersistPatchFence;
+			}
+			// The first's failure left the last toggle's value; every toggle failed, so memory ends where
+			// the transcript is.
+			expect({ sequence, atFirstFailure }).toEqual({ sequence, atFirstFailure: sequence.at(-1) });
+			expect({ sequence, starred: manager.isSessionStarred() }).toEqual({
+				sequence,
+				starred: (await transcriptHeader(file)).starred,
+			});
+		}
+	});
+
+	it("enforce: Fork from a refused turn continues in a copy and leaves the original to its holder", async () => {
+		const place = await workspace();
+		const { file, id } = await committed(place);
+		SessionOwnershipTestHooks.mode = "enforce";
+		const stall = { on: true };
+		SessionOwnershipTestHooks.lockBackend = stallingLocks(stall);
+		const manager = keep(await SessionManager.open(file, place.destination));
+		const { session, turns } = await turnSession(manager);
+		stall.on = false;
+		await holdInAnotherProcess(id);
+		const before = await fs.readFile(file);
+		setSystemTime(Date.now() + RECLAIM_BACKOFF_BASE_MS + 1);
+		await expect(session.prompt("refused")).rejects.toBeInstanceOf(SessionHeldError);
+
+		expect((await resumeOwnFile(session, manager, file, "fork")).offered).toBe(2);
+		const forkId = manager.getSessionId();
+		expect(forkId).not.toBe(id);
+		await session.prompt("in the fork");
+		expect([turns(), await ownedHere(forkId), await ownedHere(id)]).toEqual([1, true, false]);
+		expect(await fs.readFile(file)).toEqual(before);
+	});
+
+	it("enforce: an append through an already-open transcript writer is refused once another process holds the session", async () => {
+		const place = await workspace();
+		const directory = path.join(place.root, "explicit");
+		const destination = SessionManager.explicitDestination(directory);
+		SessionOwnershipTestHooks.mode = "off";
+		const seed = SessionManager.create(place.cwd, destination);
+		seed.appendMessage(user("question"));
+		await seed.ensureOnDisk();
+		await seed.flush();
+		const file = seed.getSessionFile()!;
+		const id = seed.getSessionId();
+		await seed.close();
+		SessionOwnershipTestHooks.mode = "enforce";
+		const stall = { on: true };
+		SessionOwnershipTestHooks.lockBackend = stallingLocks(stall);
+		const manager = keep(await SessionManager.open(file, destination));
+		const { session, turns } = await turnSession(manager);
+		// The unclaimed turn after the stalled open opens the transcript writer.
+		await session.prompt("opens the writer");
+		await manager.flush();
+		expect(turns()).toBe(1);
+		stall.on = false;
+		const pid = await holdInAnotherProcess(id);
+		setSystemTime(Date.now() + RECLAIM_BACKOFF_BASE_MS + 1);
+		await expect(session.prompt("refused")).rejects.toMatchObject({ code: "session_held", holder: { pid } });
+		const before = await fs.readFile(file);
+		let written: unknown;
+		try {
+			manager.appendCustomEntry("reclaim-test", { note: "through the open writer" });
+		} catch (error) {
+			written = error;
+		}
+		expect(written).toBeInstanceOf(SessionHeldError);
+		await manager.flush();
+		expect(await fs.readFile(file)).toEqual(before);
+
+		// A refused write re-attempts in the background, so once the holder exits the gate lifts
+		// without a turn.
+		await stopHolder();
+		setSystemTime(Date.now() + RECLAIM_HELD_FLOOR_MS + 1);
+		expect(() => manager.appendCustomEntry("reclaim-test", { note: "stale held" })).toThrow();
+		await Bun.sleep(0);
+		expect(await sessionClaimSetOf(manager).settled()).toBe("claimed");
+		manager.appendCustomEntry("reclaim-test", { note: "after the gate lifted" });
+		await manager.flush();
+		expect(await fs.readFile(file, "utf8")).toContain("after the gate lifted");
+	});
+});
+
+/** Compaction settings that leave the seeded conversation something to summarize. */
+const compactable = {
+	"compaction.keepRecentTokens": 1,
+	"contextPromotion.enabled": false,
+	"retry.enabled": false,
+	"todo.reminders": false,
+};
+
+/** A conversation long enough to compact, committed in `off` so its own writes claim nothing. */
+async function compactableConversation(cwd: string, destination: SessionDestination) {
+	SessionOwnershipTestHooks.mode = "off";
+	const seed = SessionManager.create(cwd, destination);
+	for (let turn = 0; turn < 4; turn++) {
+		seed.appendMessage(user(`question ${turn}`));
+		seed.appendMessage({ ...createAssistantMessage(`answer ${turn}`), timestamp: Date.now() });
+	}
+	await seed.ensureOnDisk();
+	await seed.flush();
+	const file = seed.getSessionFile()!;
+	const id = seed.getSessionId();
+	await seed.close();
+	return { file, id };
+}
+
+/**
+ * Process A's session after a turn-start re-attempt found process B holding it: A's recorded
+ * outcome is `held`. `kind` picks gjc's managed store or a `--session-dir` transcript, which has no
+ * identity fence underneath, so only the claim keeps A from appending beside B.
+ */
+async function heldAfterRefusedTurn(
+	kind: "managed" | "explicit",
+	config: Partial<AgentSessionConfig> = {},
+	beforeHolder?: (session: AgentSession) => Promise<void>,
+) {
+	const place = await workspace();
+	const destination =
+		kind === "managed" ? place.destination : SessionManager.explicitDestination(path.join(place.root, "explicit"));
+	const { file, id } = await compactableConversation(place.cwd, destination);
+	SessionOwnershipTestHooks.mode = "enforce";
+	const stall = { on: true };
+	SessionOwnershipTestHooks.lockBackend = stallingLocks(stall);
+	const manager = keep(await SessionManager.open(file, destination));
+	const turn = await turnSession(manager, compactable, config);
+	// The conversation in memory too, as a resumed session has it, so a clear has history to drop.
+	turn.session.agent.replaceMessages(manager.buildSessionContext().messages);
+	stall.on = false;
+	await beforeHolder?.(turn.session);
+	const pid = await holdInAnotherProcess(id);
+	setSystemTime(Date.now() + RECLAIM_BACKOFF_BASE_MS + 1);
+	await expect(turn.session.prompt("refused")).rejects.toMatchObject({ code: "session_held", holder: { pid } });
+	expect(await sessionClaimSetOf(manager).settled()).toBe("held");
+	return { ...turn, place, destination, manager, file, id, pid, before: await fs.readFile(file) };
+}
+
+/** The summarization model, answering without a provider call. */
+function stubSummarizer() {
+	return vi.spyOn(compactionModule, "compact").mockImplementation(async preparation => ({
+		summary: "summary of the earlier turns",
+		firstKeptEntryId: preparation.firstKeptEntryId,
+		tokensBefore: preparation.tokensBefore,
+	}));
+}
+
+// A history transition writes to the session it runs in: under enforce one that another process now
+// holds is refused before the summarizer and before any reset, exactly as a turn is.
+describe.if(supported)("history transitions on a session another process now holds", () => {
+	for (const kind of ["managed", "explicit"] as const) {
+		it(`${kind}: /compact and /clear are refused with the holder, and the transcript is unchanged`, async () => {
+			const { session, manager, file, id, pid, before } = await heldAfterRefusedTurn(kind);
+			const summarize = stubSummarizer();
+			const messages = session.messages.length;
+			expect(messages).toBeGreaterThan(0);
+
+			// A write the transition makes to the session it began in reaches the claim set's own
+			// gate, even with the early checks below out of the way.
+			{
+				using _transition = sessionClaimSetOf(manager).transition();
+				expect(() => manager.appendCustomEntry("inside-transition", { note: "over the holder" })).toThrow(
+					SessionHeldError,
+				);
+			}
+			await expect(session.compact()).rejects.toMatchObject({
+				code: "session_held",
+				holder: { surface: "terminal", pid },
+			});
+			await expect(session.clearContext()).rejects.toMatchObject({ code: "session_held", holder: { pid } });
+			expect([summarize.mock.calls.length, session.messages.length, manager.getSessionId()]).toEqual([
+				0,
+				messages,
+				id,
+			]);
+			await manager.flush();
+			expect(await fs.readFile(file)).toEqual(before);
+
+			// Once the holder exits, the next turn claims the session and compaction writes again.
+			await stopHolder();
+			await session.prompt("after the holder exited");
+			await session.compact();
+			await manager.flush();
+			expect([summarize.mock.calls.length, await ownedHere(id)]).toEqual([1, true]);
+			expect(await fs.readFile(file, "utf8")).toContain("summary of the earlier turns");
+		});
+	}
+
+	it("auto-compaction does not run: a session-ownership notice, no summarizer call, transcript unchanged", async () => {
+		const { session, manager, file, notices, before } = await heldAfterRefusedTurn("explicit");
+		const summarize = stubSummarizer();
+		const started: string[] = [];
+		session.subscribe(event => {
+			if (event.type === "auto_compaction_start") started.push(event.reason);
+		});
+
+		await session.runIdleCompaction();
+		expect([summarize.mock.calls.length, started]).toEqual([0, []]);
+		expect(notices).toEqual([expect.stringContaining("Auto-compaction did not run")]);
+		await manager.flush();
+		expect(await fs.readFile(file)).toEqual(before);
+	});
+
+	it("a tree move with a branch summary is refused before the summarizer, and the leaf stays", async () => {
+		const { session, manager, file, pid, before } = await heldAfterRefusedTurn("explicit");
+		const summarize = vi
+			.spyOn(compactionModule, "generateBranchSummary")
+			.mockResolvedValue({ summary: "summary of the abandoned branch" });
+		const leaf = manager.getLeafId();
+		const target = manager
+			.getBranch()
+			.find(entry => entry.type === "message" && entry.message.role === "user" && entry.parentId !== null);
+		if (!target) throw new Error("expected a user entry to move to");
+
+		await expect(session.navigateTree(target.id, { summarize: true })).rejects.toMatchObject({
+			code: "session_held",
+			holder: { pid },
+		});
+		expect([summarize.mock.calls.length, manager.getLeafId()]).toEqual([0, leaf]);
+		await manager.flush();
+		expect(await fs.readFile(file)).toEqual(before);
+	});
+
+	/** An MCP tool whose selection the session records. */
+	const mcpTool = (tool: string) => ({
+		name: `mcp__held_${tool}`,
+		label: tool,
+		description: "An MCP tool whose selection the session records",
+		parameters: z.object({}),
+		mcpServerName: "held",
+		mcpToolName: tool,
+		async execute(): Promise<never> {
+			throw new Error("not called");
+		},
+	});
+
+	it("a selection change that only reorders the MCP tools is refused before it applies", async () => {
+		const [first, second] = [mcpTool("first"), mcpTool("second")];
+		const { session, manager, file, pid, before } = await heldAfterRefusedTurn(
+			"explicit",
+			{
+				mcpDiscoveryEnabled: true,
+				toolRegistry: new Map([
+					[first.name, first],
+					[second.name, second],
+				]),
+				rebuildSystemPrompt: async names => ({ systemPrompt: [`tools:${names.join(",")}`] }),
+			},
+			// Recorded while the claim is unknown (the open timed out), before the holder claims.
+			async session => session.setActiveToolsByName([first.name, second.name]),
+		);
+		const tools = session.getActiveToolNames();
+		expect(tools).toEqual([first.name, second.name]);
+		// The save compares in order, so a reorder is a selection it records: refused before it applies.
+		await expect(session.setActiveToolsByName([second.name, first.name])).rejects.toMatchObject({
+			code: "session_held",
+			holder: { pid },
+		});
+		expect([session.getActiveToolNames(), session.getSelectedMCPToolNames()]).toEqual([tools, tools]);
+		await manager.flush();
+		expect(await fs.readFile(file)).toEqual(before);
+	});
+
+	it("an active-tool change that records an MCP selection, or an MCP server control, is refused before it applies", async () => {
+		const lookup = mcpTool("lookup");
+		const { session, manager, file, pid, before } = await heldAfterRefusedTurn("explicit", {
+			mcpDiscoveryEnabled: true,
+			toolRegistry: new Map([[lookup.name, lookup]]),
+			rebuildSystemPrompt: async names => ({ systemPrompt: [`tools:${names.join(",")}`] }),
+		});
+		const tools = session.getActiveToolNames();
+		await expect(session.setActiveToolsByName([lookup.name])).rejects.toMatchObject({
+			code: "session_held",
+			holder: { pid },
+		});
+		// Refused before the tool set changed: the session keeps the tools its transcript records.
+		expect([session.getActiveToolNames(), session.getSelectedMCPToolNames()]).toEqual([tools, []]);
+		await manager.flush();
+		expect(await fs.readFile(file)).toEqual(before);
+
+		// An MCP server control (suspend, resume, reconnect) is refused before it moves the server.
+		const control = vi.fn(async () => "moved");
+		await expect(session.withMcpControlAdmission(session.sessionLifecycle.generation, control)).rejects.toMatchObject(
+			{ code: "session_held", holder: { pid } },
+		);
+		expect([control.mock.calls.length, session.sessionLifecycle.transitioning]).toEqual([0, false]);
+	});
+
+	it("/new, fork, branch and handoff still leave a held session for a writable successor; the original stays its holder's", async () => {
+		vi.spyOn(compactionModule, "generateHandoff").mockResolvedValue("## Goal\nContinue");
+		const leave = {
+			new: async (session: AgentSession) => expect(await session.newSession()).toBe(true),
+			fork: async (session: AgentSession) => expect(await session.fork()).toBe(true),
+			branch: async (session: AgentSession, manager: SessionManager) => {
+				const entry = manager
+					.getBranch()
+					.find(item => item.type === "message" && item.message.role === "user" && item.parentId !== null);
+				if (!entry) throw new Error("expected a user entry to branch from");
+				expect((await session.branch(entry.id)).cancelled).toBe(false);
+			},
+			handoff: async (session: AgentSession) => expect(await session.handoff()).toBeDefined(),
+		};
+		for (const [kind, way] of ["managed", "explicit"].flatMap(kind =>
+			Object.keys(leave).map(way => [kind, way] as ["managed" | "explicit", keyof typeof leave]),
+		)) {
+			const { session, manager, file, id, turns, before } = await heldAfterRefusedTurn(kind);
+			await leave[way](session, manager);
+			const successor = manager.getSessionId();
+			expect(successor).not.toBe(id);
+			await session.prompt(`in the ${way} session (${kind})`);
+			expect([turns(), await ownedHere(successor), await ownedHere(id)]).toEqual([1, true, false]);
+			expect(await fs.readFile(file)).toEqual(before);
+			await stopHolder();
+		}
+		// Eight held fixtures, each with its own holder process: past the default per-test budget.
+	}, 60_000);
+
+	it("/resume away from a held session opens the other one, claimed and writable", async () => {
+		const { session, manager, place, destination, file, id, turns, before } = await heldAfterRefusedTurn("managed");
+		// Another session here, written in `off`: a user turn only, so no model is restored on the switch.
+		SessionOwnershipTestHooks.mode = "off";
+		const seed = SessionManager.create(place.cwd, destination);
+		seed.appendMessage(user("another question"));
+		await seed.ensureOnDisk();
+		await seed.flush();
+		const other = { file: seed.getSessionFile()!, id: seed.getSessionId() };
+		await seed.close();
+		SessionOwnershipTestHooks.mode = "enforce";
+		expect(await session.switchSession(other.file)).toBe(true);
+		expect(manager.getSessionId()).toBe(other.id);
+		await session.prompt("in the resumed session");
+		expect([turns(), await ownedHere(other.id), await ownedHere(id)]).toEqual([1, true, false]);
+		expect(await fs.readFile(file)).toEqual(before);
+	});
+
+	it("a tree move without a summary writes nothing, so it is not refused", async () => {
+		const { session, manager, file, before } = await heldAfterRefusedTurn("explicit");
+		const target = manager
+			.getBranch()
+			.find(entry => entry.type === "message" && entry.message.role === "user" && entry.parentId !== null);
+		if (!target) throw new Error("expected a user entry to move to");
+		expect((await session.navigateTree(target.id)).cancelled).toBe(false);
+		expect(manager.getLeafId()).toBe(target.parentId);
+		await manager.flush();
+		expect(await fs.readFile(file)).toEqual(before);
+	});
+
+	it("/drop of a held session is refused before it switches; the holder keeps its transcript", async () => {
+		const { session, manager, file, id, pid, before } = await heldAfterRefusedTurn("managed");
+		await expect(session.newSession({ drop: true })).rejects.toMatchObject({ code: "session_held", holder: { pid } });
+		expect(manager.getSessionId()).toBe(id);
+		expect(await fs.readFile(file)).toEqual(before);
+	});
+
+	it("deferred command results for a held session are dropped with a notice when /new leaves it", async () => {
+		const { session, manager, file, before } = await heldAfterRefusedTurn("explicit");
+		const unsaved: string[] = [];
+		session.subscribe(event => {
+			if (event.type === "notice" && event.source === "session-publication") unsaved.push(event.message);
+		});
+		const output = "queued deferred output";
+		// Recorded while a turn streams, so it waits for the transition's settle to save it.
+		Object.defineProperty(session, "isStreaming", { configurable: true, value: true });
+		session.recordBashResult("queued", {
+			output,
+			exitCode: 0,
+			cancelled: false,
+			truncated: false,
+			totalLines: 1,
+			totalBytes: output.length,
+			outputLines: 1,
+			outputBytes: output.length,
+		});
+		Reflect.deleteProperty(session, "isStreaming");
+		expect(session.hasPendingBashMessages).toBe(true);
+
+		expect(await session.newSession()).toBe(true);
+		expect(session.hasPendingBashMessages).toBe(false);
+		expect(unsaved).toEqual([expect.stringContaining("deferred command result")]);
+		await manager.flush();
+		expect(await fs.readFile(file)).toEqual(before);
+		expect(JSON.stringify(session.messages)).not.toContain(output);
+	});
+
+	it("observe counts a compaction and a clear of a session held elsewhere, and refuses neither", async () => {
+		const place = await workspace();
+		const { file, id } = await compactableConversation(place.cwd, place.destination);
+		SessionOwnershipTestHooks.mode = "observe";
+		await holdInAnotherProcess(id);
+		const manager = keep(await SessionManager.open(file, place.destination));
+		expect(await sessionClaimSetOf(manager).settled()).toBe("held");
+		const { session } = await turnSession(manager, compactable);
+		const summarize = stubSummarizer();
+		// A held outcome counts its writes as write_while_held.
+		const whileHeld = sessionOwnershipCounters().write_while_held;
+
+		await session.compact();
+		expect(await session.clearContext()).toBe(true);
+		await manager.flush();
+		expect(summarize).toHaveBeenCalledTimes(1);
+		expect(await fs.readFile(file, "utf8")).toContain("summary of the earlier turns");
+		expect(sessionOwnershipCounters().write_while_held).toBeGreaterThan(whileHeld);
+	});
+});
+
+/** The header as a transcript records it: the header line with its header patches applied. */
+async function transcriptHeader(file: string) {
+	const records = (await fs.readFile(file, "utf8"))
+		.split("\n")
+		.filter(Boolean)
+		.map(line => JSON.parse(line) as Record<string, unknown>);
+	const header = { ...records[0] } as { title?: string; titleSource?: string; starred?: boolean };
+	for (const record of records) if (record.type === "header_patch") Object.assign(header, record.patch as object);
+	return { title: header.title, titleSource: header.titleSource, starred: header.starred === true };
+}
+
+/** `/resume`'s flow for the session's own file, choosing Fork or Cancel on the held-session warning. */
+async function resumeOwnFile(session: AgentSession, manager: SessionManager, file: string, choice: "fork" | "cancel") {
+	let offered = 0;
+	let status: string | undefined;
+	const ui = new TUI(new VirtualTerminal(80, 12));
+	try {
+		const controller = new SelectorController({
+			ui,
+			statusContainer: new Container(),
+			pendingMessagesContainer: new Container(),
+			compactionQueuedMessages: [],
+			pendingTools: new Map(),
+			session,
+			sessionManager: manager,
+			settings: { get: () => undefined, getAgentDir },
+			showHookSelector: async (_title: string, options: string[]) => {
+				offered = options.length;
+				return choice === "fork" ? options[0] : options.at(-1);
+			},
+			showStatus: (message: string) => {
+				status = message;
+			},
+			resetIrcSidebarSession: () => {},
+			resetAssistantTextPresentation: () => {},
+			updateEditorBorderColor: () => {},
+			rebuildInitialMessages: () => {},
+			reloadTodos: async () => undefined,
+		} as unknown as InteractiveModeContext);
+		await controller.handleResumeSession(file, { cancelledStatus: "Not sent", continueHere: false });
+	} finally {
+		ui.stop();
+	}
+	return { offered, status };
+}

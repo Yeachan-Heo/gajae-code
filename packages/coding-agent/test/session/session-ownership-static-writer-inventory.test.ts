@@ -23,13 +23,14 @@ import { logger } from "@gajae-code/utils";
 import { sessionClaimSetOf } from "../../src/session/internal/session-claim-set";
 import type { MemoryGuardSessionManagerCheckpointV1 } from "../../src/session/memory-guard-checkpoint-participant";
 import { type SessionDestination, SessionManager, SessionManagerTestHooks } from "../../src/session/session-manager";
-import {
-	resetSessionOwnershipForTests,
-	SessionOwnershipTestHooks,
-	sessionOwnershipCounters,
-} from "../../src/session/session-ownership";
+import { resetSessionOwnershipForTests, SessionOwnershipTestHooks } from "../../src/session/session-ownership";
 import { isStagedSessionPath } from "../../src/session/session-staging-paths";
-import { expectStrictDetections, outsideStrictSeam, useStrictWriteDetection } from "./strict-write-detection";
+import {
+	detectedWrites,
+	expectStrictDetections,
+	outsideStrictSeam,
+	useStrictWriteDetection,
+} from "./strict-write-detection";
 import { spyOnTranscriptWrites, type TranscriptWriteLedger } from "./transcript-write-ledger";
 
 const supported = process.platform === "linux" || process.platform === "darwin";
@@ -221,7 +222,7 @@ function keep(result: unknown): unknown {
 async function attribute(kind: Kind, run: Run) {
 	const f = await fixture(kind);
 	const before = await transcripts(f.root);
-	const detectedBefore = sessionOwnershipCounters().session_write_without_claim;
+	const detectedBefore = detectedWrites();
 	detectorLogs = [];
 	writes.reset();
 	let error: unknown;
@@ -242,7 +243,7 @@ async function attribute(kind: Kind, run: Run) {
 	return {
 		touched,
 		error,
-		detected: sessionOwnershipCounters().session_write_without_claim - detectedBefore,
+		detected: detectedWrites() - detectedBefore,
 		/** Changed transcripts whose session id the detector reported. */
 		reported: touched.filter(id => reported.has(id)),
 		unclaimed,
@@ -396,8 +397,11 @@ const NOT_TRANSCRIPT_WRITERS: Record<string, Run> = {
 
 /** Writers not run here: a later step covers them, or the test named in the reason does. */
 const DEFERRED_WRITERS: Record<string, string> = {
-	setSessionStarredForPicker: "picker write of any session; scoped claims cover picker writes (4d)",
-	deleteManagedCandidate: "deletes a session; delete ownership is the scoped-claim step (4d)",
+	setSessionStarredForPicker:
+		"picker write of any session, under a scoped claim of its id (4d; session-factory-claims.test.ts)",
+	deleteManagedCandidate: "deletes a session under a scoped claim of its id (4d; session-factory-claims.test.ts)",
+	deleteExplicitCandidate:
+		"deletes a --session-dir session under a scoped claim of its header's id (4d; session-factory-claims.test.ts)",
 	prepareManagedCandidateForWrite:
 		"migration of a legacy-directory candidate under a scoped claim, read in place for a held fork source (session-factory-claims.test.ts)",
 	openNestedManaged: "a subagent child: exempt until per-child claims (design §13 L2; session-factory-claims.test.ts)",

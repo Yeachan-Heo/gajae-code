@@ -3,6 +3,7 @@ import * as fsSync from "node:fs";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { AgentBusyError } from "@gajae-code/agent-core";
 import { runInteractiveMode, StartupUpdateOrchestrator, submitInteractiveInput } from "@gajae-code/coding-agent/main";
 import { InteractiveMode } from "@gajae-code/coding-agent/modes/interactive-mode";
 import type { SubmittedUserInput } from "@gajae-code/coding-agent/modes/types";
@@ -257,6 +258,34 @@ describe("submitInteractiveInput", () => {
 		expect(mode.showError).not.toHaveBeenCalledWith(mismatch.message);
 		expect(mode.finishPendingSubmission).toHaveBeenCalledWith(input);
 		expect(mode.checkShutdownRequested).toHaveBeenCalledTimes(1);
+	});
+
+	it("hands a submission refused at prompt ingress back through the refused-turn path", async () => {
+		const waiter = createAgentEndWaiter();
+		const mode = {
+			markPendingSubmissionStarted: vi.fn(() => true),
+			finishPendingSubmission: vi.fn(),
+			showError: vi.fn(),
+			checkShutdownRequested: vi.fn(async () => {}),
+			waitForAgentEnd: waiter.waitForAgentEnd,
+			handleRefusedSessionTurn: vi.fn(),
+		};
+		const busy = Object.assign(new AgentBusyError("Cannot start a turn while clear-context is in progress."), {
+			code: "busy",
+		});
+		const session = {
+			prompt: vi.fn(async () => {
+				throw busy;
+			}),
+			promptCustomMessage: vi.fn(async () => {}),
+		};
+		const input = createInput({ text: "draft before the clear" });
+
+		await submitInteractiveInput(mode, session, input);
+
+		expect(mode.handleRefusedSessionTurn).toHaveBeenCalledWith(busy, input);
+		expect(mode.showError).not.toHaveBeenCalled();
+		expect(mode.finishPendingSubmission).toHaveBeenCalledWith(input);
 	});
 });
 

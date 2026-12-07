@@ -4,7 +4,7 @@ import type { FileHandle } from "node:fs/promises";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import path from "node:path";
-import { type ProjectEnvSnapshot, projectEnvSnapshot } from "@gajae-code/utils/env-file";
+import { canonicalEnvKey, type ProjectEnvSnapshot, projectEnvSnapshot } from "@gajae-code/utils/env-file";
 import { nativeProcessBindings } from "@gajae-code/utils/native-process";
 import packageJson from "../../../package.json" with { type: "json" };
 import {
@@ -1348,9 +1348,39 @@ function registerBrokerOwner(
 	owners.set(agentDir, owner);
 	return owner;
 }
+/** The environment a broker this process launches starts from, when the caller passes none. */
+let defaultBrokerLaunchEnvironment: NodeJS.ProcessEnv | undefined;
+
+/**
+ * Sets the environment a broker this process launches starts from, for a process whose own
+ * `process.env` is not the user's: an application that sanitizes its environment for itself. The
+ * broker outlives that process and launches hosts for other sessions, which must see the user's
+ * environment (provider keys, PATH) as a terminal-launched broker's hosts do. The usual broker
+ * scrubbing (session identity, `BUN_OPTIONS`) still applies.
+ */
+export function setBrokerLaunchEnvironment(environment: NodeJS.ProcessEnv | undefined): void {
+	defaultBrokerLaunchEnvironment = environment === undefined ? undefined : { ...environment };
+}
+
+/**
+ * Whether the broker for `agentDir` (started on demand) closes a session whose owner closes it in
+ * place only through that session's endpoint, never by signalling the owner's process. An owner
+ * that serves several sessions from one process publishes endpoints only to such a broker.
+ */
+export async function brokerSupportsOwnerSessionClose(agentDir: string): Promise<boolean> {
+	return (await ensureBroker({ agentDir })).ownerSessionClose === 1;
+}
+
 function brokerSpawnEnvironment(command: SdkInternalSpawnCommand, override?: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
-	const environment = { ...(override ?? command.env) };
-	delete environment.BUN_OPTIONS;
+	const environment = { ...(override ?? defaultBrokerLaunchEnvironment ?? command.env) };
+	// Bun's own flags, and the compiled-binary markers a source-mode broker must not see, are
+	// matched by name as the platform reads it: in any case on Windows, whose environment names are
+	// case-insensitive, so an embedding's `bun_options` is removed like `BUN_OPTIONS`.
+	const scrubbedRuntimeNames = new Set(
+		["BUN_OPTIONS", ...(command.kind === "bun-source" ? ["PI_COMPILED", "GJC_COMPILED"] : [])].map(canonicalEnvKey),
+	);
+	for (const name of Object.keys(environment))
+		if (scrubbedRuntimeNames.has(canonicalEnvKey(name))) delete environment[name];
 	// Master capability and owner-session markers are matched by the normalized
 	// identity-name set below, including differently-cased Windows environment keys.
 	// The broker outlives the TUI session that happened to start it. Never let
@@ -1366,10 +1396,6 @@ function brokerSpawnEnvironment(command: SdkInternalSpawnCommand, override?: Nod
 			BROKER_SESSION_ENV_PREFIXES.some(prefix => normalizedName.startsWith(prefix))
 		)
 			delete environment[name];
-	}
-	if (command.kind === "bun-source") {
-		delete environment.PI_COMPILED;
-		delete environment.GJC_COMPILED;
 	}
 	scrubUntrustedBrokerTestSignalDirectory(environment);
 	return environment;

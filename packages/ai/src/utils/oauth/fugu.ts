@@ -1,5 +1,5 @@
 /** Sakana Fugu login flow (API key paste against https://api.sakana.ai/v1). */
-import { createApiKeyLogin } from "./api-key-login";
+import { createApiKeyLogin, MODELS_ENDPOINT_KEY_VALIDATIONS } from "./api-key-login";
 
 export const loginFugu = createApiKeyLogin({
 	providerLabel: "Sakana Fugu",
@@ -7,9 +7,5 @@ export const loginFugu = createApiKeyLogin({
 	instructions: "Create or copy your Sakana Fugu API key",
 	promptMessage: "Paste your Sakana Fugu API key",
 	placeholder: "fish_...",
-	validation: {
-		kind: "models-endpoint",
-		provider: "Sakana Fugu",
-		modelsUrl: "https://api.sakana.ai/v1/models",
-	},
+	validation: MODELS_ENDPOINT_KEY_VALIDATIONS.fugu,
 });
