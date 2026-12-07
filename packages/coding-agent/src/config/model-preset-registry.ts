@@ -2969,8 +2969,15 @@ export function getModelPresetRegistryStatus(
 	let failureDiagnostic: string | undefined;
 	try {
 		control = loadControlSync(agentDir);
-		state = recoverStateCopiesSync(agentDir, effectiveTrustedKeys(dependencies, agentDir)).state;
+		state = recoverStateCopiesSync(agentDir, effectiveTrustedKeys(dependencies, agentDir), {
+			allowVerifiedBackupForUnreadablePrimary: true,
+		}).state;
 		cacheHealth = state.history.length > 0 ? "valid" : "empty";
+		if (readParsedStateSync(registryPaths(agentDir).state).error !== undefined) {
+			// Serving the verified backup; keep the corrupt-primary diagnostic visible.
+			cacheHealth = "corrupt";
+			loadError = "Registry primary cache state is unreadable.";
+		}
 		if (state.history.length === 0 && state.lastError === undefined)
 			failureDiagnostic = readFailureDiagnostic(agentDir);
 	} catch (error) {

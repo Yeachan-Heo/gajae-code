@@ -1011,6 +1011,13 @@ describe("signed model preset registry", () => {
 		expect(accepted.error).toBeUndefined();
 		expect(accepted.revision).toBe(2);
 		expect(accepted.profiles.has("registry-only")).toBe(true);
+		expect(getModelPresetRegistryStatus({ agentDir: data.agentDir })).toMatchObject({
+			source: "registry",
+			activeRevision: 2,
+			highestSeenRevision: 2,
+			cacheHealth: "corrupt",
+			lastError: "Registry primary cache state is unreadable.",
+		});
 		const authStorage = await AuthStorage.create(path.join(data.agentDir, "auth.db"));
 		try {
 			const modelRegistry = data.run(
