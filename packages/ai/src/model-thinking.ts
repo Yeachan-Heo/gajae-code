@@ -82,11 +82,13 @@ const ALIBABA_DEEPSEEK_V4_PINNED_IDS = new Set([
 	"deepseek-v4-flash-0731",
 	"deepseek-v4-pro-0813",
 	"deepseek-v4.1-flash",
+	"deepseek-v4.1-flash-1017",
 ]);
 const ALIBABA_DEEPSEEK_V4_PINNED_NAMES: Record<string, string> = {
 	"deepseek-v4-flash-0731": "DeepSeek V4 Flash 0731",
 	"deepseek-v4-pro-0813": "DeepSeek V4 Pro 0813",
 	"deepseek-v4.1-flash": "DeepSeek V4.1 Flash",
+	"deepseek-v4.1-flash-1017": "DeepSeek V4.1 Flash 1017",
 };
 const GROK_4_5_EFFORTS: readonly Effort[] = [Effort.Low, Effort.Medium, Effort.High];
 const GROK_4_6_PLUS_EFFORTS: readonly Effort[] = [Effort.Low, Effort.Medium, Effort.High, Effort.XHigh];

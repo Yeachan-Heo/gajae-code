@@ -1,6 +1,7 @@
 import { getEnvApiKey } from "../stream";
 import type { Context, Model, StreamFunction } from "../types";
 import type { AssistantMessageEventStream } from "../utils/event-stream";
+import { applyOpenCodeGoSessionHeader, resolveOpenCodeGoSessionId } from "./opencode-go-session";
 import {
 	buildGoogleGenerateContentParams,
 	type GoogleGenAIRequestPlan,
@@ -31,11 +32,15 @@ export const streamGoogle: StreamFunction<"google-generative-ai"> = (
 			// `apiVersion: ""` reset that the SDK relied on for custom base URLs).
 			const base = model.baseUrl?.trim() || DEFAULT_GENERATIVE_LANGUAGE_BASE;
 			const url = `${base}/models/${model.id}:streamGenerateContent?alt=sse`;
-			const headers: Record<string, string> = {
+			let headers: Record<string, string> = {
 				"x-goog-api-key": apiKey,
 				...(model.headers ?? {}),
 				...(options?.headers ?? {}),
 			};
+			// Apply OpenCode Go session header when using the OpenCode Go endpoint.
+			// Google models at OpenCode Go use the same base path as OpenAI: /zen/go/v1
+			const openCodeGoSessionId = resolveOpenCodeGoSessionId(model, base, options?.providerSessionId, "openai");
+			headers = applyOpenCodeGoSessionHeader(headers, openCodeGoSessionId);
 			return { params, url, headers, fetch: options?.fetch };
 		},
 	});
