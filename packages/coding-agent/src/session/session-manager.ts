@@ -8286,6 +8286,7 @@ export class SessionManager {
 	#leafRevision = 0;
 	/** See {@link getBranchGeneration}. */
 	#branchGeneration = 0;
+	#contextClearRootCache: { branchGeneration: number; rootId: string | null } | undefined;
 	/** Export/header cache invalidation contract; consumers may arrive after the revision field. */
 	#headerExportRevision = 0;
 	/** Label-view cache invalidation contract; consumers may arrive after the revision field. */
@@ -20947,7 +20948,7 @@ export class SessionManager {
 	 * happen in one synchronous step, so no turn can interleave.
 	 */
 	appendSessionRecap(input: SessionRecapInput): SessionRecapAppendResult {
-		const plan = planSessionRecapAppend(this.#walkActiveBranchNewestFirst(), input);
+		const plan = planSessionRecapAppend(this.#walkActiveBranchNewestFirst(toRecapLineageEntry), input);
 		if (!plan.ok) return { status: "rejected", reason: plan.reason };
 		return { status: "appended", entryId: this.appendCustomEntry(SESSION_RECAP_ENTRY, plan.data) };
 	}
@@ -20959,17 +20960,16 @@ export class SessionManager {
 	 * falls back to an older recap and never generates one.
 	 */
 	getSessionRecap(): SessionRecapRecord | undefined {
-		return findCurrentSessionRecap(this.#walkActiveBranchNewestFirst());
+		return findCurrentSessionRecap(this.#walkActiveBranchNewestFirst(toRecapLineageEntry));
 	}
 
-	/** Leaf-to-root walk reduced to the facts recap freshness depends on; yields fresh objects. */
-	*#walkActiveBranchNewestFirst(): Generator<RecapLineageEntry, void, undefined> {
+	*#walkActiveBranchNewestFirst<T>(project: (entry: SessionEntry) => T): Generator<T, void, undefined> {
 		const visited = new Set<string>();
 		let current = this.#leafId ? this.#resolveEntry(this.#leafId) : undefined;
 		while (current) {
 			if (visited.has(current.id)) return;
 			visited.add(current.id);
-			yield toRecapLineageEntry(current);
+			yield project(current);
 			current = current.parentId ? this.#resolveEntry(current.parentId) : undefined;
 		}
 	}
@@ -21333,6 +21333,23 @@ export class SessionManager {
 
 	getLeafId(): string | null {
 		return this.#leafId;
+	}
+
+	/** The active `/clear` root ID, or null for history without a clear root. */
+	getContextClearRootId(): string | null {
+		const branchGeneration = this.#branchGeneration;
+		if (this.#contextClearRootCache?.branchGeneration === branchGeneration) {
+			return this.#contextClearRootCache.rootId;
+		}
+		let rootId: string | null = null;
+		for (const entry of this.#walkActiveBranchNewestFirst(entry => entry)) {
+			if (entry.parentId === null && entry.type === "custom" && entry.customType === "context_clear") {
+				rootId = entry.id;
+				break;
+			}
+		}
+		this.#contextClearRootCache = { branchGeneration, rootId };
+		return rootId;
 	}
 
 	/**

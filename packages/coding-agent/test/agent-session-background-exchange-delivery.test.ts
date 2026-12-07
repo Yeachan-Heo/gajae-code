@@ -546,6 +546,89 @@ describe("background IRC exchange delivery", () => {
 		});
 	}
 
+	for (const destination of ["original", "cleared"] as const) {
+		it(`uses the ${destination} history root when an IRC reply lands after /tree`, async () => {
+			const directory = await TempDir.create("@gjc-tree-irc-snapshot-");
+			tempDirs.push(directory);
+			const manager = SessionManager.create(directory.path(), directory.join("sessions"));
+			const originalText = "the original branch topic";
+			const clearedText = "the cleared branch topic";
+			const question = "question from the peer";
+			const replyText = "answer based on the original context";
+			const crossesClear = destination === "cleared";
+			const snapshot = Promise.withResolvers<readonly Message[]>();
+			const releaseReply = Promise.withResolvers<void>();
+			const { session, agent, modelRequests, releaseFirstStream } = createHarness({
+				sessionManager: manager,
+				backgroundReplies: [
+					async context => {
+						snapshot.resolve(context.messages);
+						await releaseReply.promise;
+						return { content: [replyText] };
+					},
+				],
+			});
+			const { api, provider, id } = agent.state.model!;
+			const seedBranch = async (text: string) => {
+				await agent.emitExternalEvent(
+					{ type: "message_end", message: { role: "user", content: text, timestamp: Date.now() } },
+					{ awaitCanonical: true },
+				);
+				await agent.emitExternalEvent(
+					{
+						type: "message_end",
+						message: { ...createAssistantMessage(`answer to ${text}`), api, provider, model: id },
+					},
+					{ awaitCanonical: true },
+				);
+				return manager.getLeafId()!;
+			};
+			if (crossesClear) expect(await session.clearContext()).toBe(true);
+			const originalLeaf = await seedBranch(originalText);
+			const sessionFile = manager.getSessionFile()!;
+			const clear = async () => {
+				expect(await session.clearContext()).toBe(true);
+				expect(JSON.stringify(session.messages)).not.toContain(originalText);
+				return await seedBranch(clearedText);
+			};
+			const clearedLeaf = crossesClear ? await clear() : undefined;
+			if (crossesClear) expect((await session.navigateTree(originalLeaf)).cancelled).toBe(false);
+
+			const exchange = session.respondAsBackground({ from: "0-Main", message: question });
+			try {
+				const replyInput = JSON.stringify(await snapshot.promise);
+				expect(replyInput).toContain(originalText);
+				expect(replyInput).not.toContain(clearedText);
+				if (!crossesClear) await clear();
+				expect((await session.navigateTree(clearedLeaf ?? originalLeaf)).cancelled).toBe(false);
+				releaseReply.resolve();
+				expect(await exchange).toEqual({ replyText });
+				await session.awaitSessionSettlement();
+
+				const expectDelivery = async (prompt: string) => {
+					expect(ircRecords(session.buildDisplaySessionContext().messages)).toMatchObject([
+						{ customType: "irc:incoming", display: true, details: { message: question } },
+						{ customType: "irc:autoreply", display: true, details: { reply: replyText } },
+					]);
+					await session.prompt(prompt);
+					const input = JSON.stringify(modelRequests.at(-1));
+					expect(input).toContain(prompt);
+					expect(input.includes(clearedText)).toBe(crossesClear);
+					for (const text of [originalText, question, replyText]) expect(input.includes(text)).toBe(!crossesClear);
+				};
+				releaseFirstStream();
+				await expectDelivery("prompt after navigation");
+				expect(await session.newSession()).toBe(true);
+				expect(await session.switchSession(sessionFile)).toBe(true);
+				await expectDelivery("prompt after reopening");
+			} finally {
+				releaseReply.resolve();
+				releaseFirstStream();
+				await Promise.allSettled([exchange]);
+			}
+		});
+	}
+
 	it("keeps an exchange in one steering unit for the default one-at-a-time mode", async () => {
 		const harness = createHarness();
 		const prompt = harness.session.prompt("hello");

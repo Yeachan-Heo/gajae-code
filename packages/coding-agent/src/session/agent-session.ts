@@ -1983,7 +1983,7 @@ export type EphemeralTurnArgs =
 interface EphemeralTurnResult {
 	replyText: string;
 	assistantMessage: AssistantMessage;
-	snapshotClearGeneration?: number;
+	snapshotClearRootId?: string | null;
 }
 
 /** Cancellation alone cannot prove that the provider iterator has closed. */
@@ -2576,7 +2576,7 @@ type IrcRosterClaim = { token: symbol; signature: string; epoch: number; message
 
 interface BackgroundIrcExchange {
 	readonly messages: Array<CustomMessage & { details: IrcExchangeDetails }>;
-	readonly snapshotClearGeneration?: number;
+	readonly snapshotClearRootId?: string | null;
 }
 type QueuedFollowUpOwner = { cancel(): boolean };
 type QueueFollowUpOptions = {
@@ -5425,7 +5425,6 @@ export class AgentSession {
 	#sessionTransitionKind: string | undefined;
 	/** Counts context clears, so a row holds back only for the clear it arrived during. */
 	#contextClearGeneration = 0;
-	#committedContextClearGeneration = 0;
 	/** Holds new deliveries while a clear settles on a history and reconnects the persisting event processor. */
 	#historyDeliveryHoldGeneration: number | undefined;
 	// Detects transitions that commit while an async preflight is staging.
@@ -22902,10 +22901,7 @@ export class AgentSession {
 					// append refused before writing rolls the leaf back; a near-limit or committed-uncertain one
 					// throws but keeps the root as the leaf. The live agent follows the same decision.
 					rootLanded = this.sessionManager.getLeafId() !== leafBeforeClear;
-					if (rootLanded) {
-						this.#committedContextClearGeneration = this.#contextClearGeneration;
-						this.agent.reset();
-					}
+					if (rootLanded) this.agent.reset();
 				}
 				this.setTodoPhases([]);
 				this.#syncAgentSessionId(sessionId);
@@ -33213,7 +33209,7 @@ export class AgentSession {
 				rosterClaim && this.#isCurrentIrcRosterClaim(rosterClaim.token, rosterClaim.epoch)
 					? rosterClaim.message
 					: undefined;
-			const { replyText: generatedReplyText, snapshotClearGeneration } = await this.runEphemeralTurn({
+			const { replyText: generatedReplyText, snapshotClearRootId } = await this.runEphemeralTurn({
 				promptText: incomingPrompt,
 				signal: args.signal,
 				prependMessages: rosterMessage ? [rosterMessage] : undefined,
@@ -33237,7 +33233,7 @@ export class AgentSession {
 			// roster claim, notifying either UI, or resolving the sender delivery.
 			args.signal?.throwIfAborted();
 			this.#queueBackgroundExchangeInjection(
-				{ messages: [incomingRecord, replyRecord], snapshotClearGeneration },
+				{ messages: [incomingRecord, replyRecord], snapshotClearRootId },
 				{ deferFlush: true },
 			);
 			if (rosterClaim) this.#commitIrcRosterClaim(rosterClaim.token, rosterClaim.epoch);
@@ -33596,16 +33592,14 @@ export class AgentSession {
 			const prependMessages = prependMessagesValid()
 				? [...(rosterMessage ? [rosterMessage] : []), ...(args.prependMessages ?? [])]
 				: undefined;
-			let snapshotClearGeneration = this.#committedContextClearGeneration;
 			let snapshot = this.#buildEphemeralSnapshot(args.promptText, prependMessages);
-			let llmMessages = await this.convertMessagesToLlm(snapshot, args.signal, sideScope);
+			let llmMessages = await this.convertMessagesToLlm(snapshot.messages, args.signal, sideScope);
 			// An abort releases the roster claim, so the revalidation below would
 			// otherwise rebuild the request for a call that has already settled.
 			args.signal?.throwIfAborted();
 			if (prependMessages && !prependMessagesValid()) {
-				snapshotClearGeneration = this.#committedContextClearGeneration;
 				snapshot = this.#buildEphemeralSnapshot(args.promptText);
-				llmMessages = await this.convertMessagesToLlm(snapshot, args.signal, sideScope);
+				llmMessages = await this.convertMessagesToLlm(snapshot.messages, args.signal, sideScope);
 			}
 			const context: Context = {
 				systemPrompt: this.systemPrompt,
@@ -33661,7 +33655,7 @@ export class AgentSession {
 			) {
 				this.#commitIrcRosterClaim(rosterClaim.token, rosterClaim.epoch);
 			}
-			return { replyText: replyText.trim(), assistantMessage, snapshotClearGeneration };
+			return { replyText: replyText.trim(), assistantMessage, snapshotClearRootId: snapshot.clearRootId };
 		} finally {
 			if (sideAttempt) {
 				sideAttempt.dispose();
@@ -34011,7 +34005,10 @@ export class AgentSession {
 	}
 
 	/** Build a background snapshot with in-flight assistant and optional context. */
-	#buildEphemeralSnapshot(promptText: string, prependMessages?: AgentMessage[]): AgentMessage[] {
+	#buildEphemeralSnapshot(
+		promptText: string,
+		prependMessages?: AgentMessage[],
+	): { messages: AgentMessage[]; clearRootId: string | null } {
 		// Side requests run in a fresh provider session with no prefix to preserve.
 		const messages = this.#withoutEphemeralCustomMessages(this.messages);
 		const streaming = this.agent.state.streamMessage;
@@ -34034,7 +34031,10 @@ export class AgentSession {
 		}
 		if (prependMessages) messages.push(...prependMessages);
 		messages.push(this.#buildEphemeralPromptMessage(promptText));
-		return cloneJsonValueForForkSeed(messages);
+		return {
+			messages: cloneJsonValueForForkSeed(messages),
+			clearRootId: this.sessionManager.getContextClearRootId(),
+		};
 	}
 
 	#buildEphemeralPromptMessage(promptText: string): AgentMessage {
@@ -34053,11 +34053,12 @@ export class AgentSession {
 	}
 
 	#backgroundExchangeMessages(exchange: BackgroundIrcExchange): CustomMessage[] {
-		if (
-			exchange.snapshotClearGeneration !== undefined &&
-			exchange.snapshotClearGeneration !== this.#committedContextClearGeneration
-		) {
-			for (const record of exchange.messages) record.details.excludeFromContext = true;
+		if (exchange.snapshotClearRootId !== undefined) {
+			const crossesClear = exchange.snapshotClearRootId !== this.sessionManager.getContextClearRootId();
+			for (const record of exchange.messages) {
+				if (crossesClear) record.details.excludeFromContext = true;
+				else delete record.details.excludeFromContext;
+			}
 		}
 		return exchange.messages;
 	}
@@ -35560,13 +35561,12 @@ export class AgentSession {
 			this.#steeringMessages = [];
 			this.#followUpMessages = [];
 
-			// Update agent state through the canonical filtered display context so legacy
-			// request-scoped entries cannot re-enter live history after tree navigation.
+			// Switch the live snapshot with its history root before restoring tools can yield.
 			const displayContext = this.buildDisplaySessionContext();
-			await this.#restoreMCPSelectionsForSessionContext(displayContext);
 			this.agent.replaceMessages(displayContext.messages, {
 				historyRewrite: { reason: "tree-navigation", preserveSeededPrefix: true },
 			});
+			await this.#restoreMCPSelectionsForSessionContext(displayContext);
 			this.#resetInjectedContextSignatures();
 			this.#syncTodoPhasesFromBranch();
 			this.#closeCodexProviderSessionsForHistoryRewrite();
