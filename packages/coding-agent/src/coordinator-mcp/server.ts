@@ -5659,10 +5659,10 @@ export function createCoordinatorMcpServer(options: CoordinatorMcpServerOptions 
 
 		let client: SdkClient;
 		try {
-			client = await (services.connectBroker ?? ((url, token) => SdkClient.connect(url, token, { capabilities: ["gate_responder_v1"] })))(
-				discovery.url,
-				discovery.token,
-			);
+			client = await (
+				services.connectBroker ??
+				((url, token) => SdkClient.connect(url, token, { capabilities: ["gate_responder_v1"] }))
+			)(discovery.url, discovery.token);
 		} catch (error) {
 			throw toCoordinatorBrokerError("connect", error);
 		}

@@ -307,7 +307,8 @@ describe("autoresearch ledger", () => {
 		await autoresearchWrite(baseMission(root));
 		const clear = await autoresearchClear(root);
 		expect(clear.cleared).toBe(true);
-		expect(clear.ledgerEvent.event).toBe("mission_cleared");
+		expect(clear.ledgerEvent?.event).toBe("mission_cleared");
+		expect(clear.ledgerEvent).toBeDefined();
 		const readBack = await autoresearchRead(root, TEST_SESSION_ID);
 		expect(readBack.exists).toBe(false);
 		// The outgoing ledger is retired with the mission, so a successor starts

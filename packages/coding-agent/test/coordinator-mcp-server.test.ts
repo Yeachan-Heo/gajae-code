@@ -249,6 +249,8 @@ type SdkControlServerOptions = {
 	modelResolver?: NonNullable<
 		NonNullable<Parameters<typeof createCoordinatorMcpServer>[0]>["services"]
 	>["resolveModelPin"];
+	/** Override broker connection factory for testing specific broker capabilities. */
+	connectBroker?: (url: string, token: string, options?: { capabilities?: string[] }) => Promise<SdkClient>;
 };
 function lifecycleControls(controls: SdkControl[]): SdkControl[] {
 	return controls.filter(control => control.operation !== "session.list");
@@ -508,7 +510,7 @@ async function createSdkControlServer(
 			beforeDelegateResponseCommit: serverOptions.beforeDelegateResponseCommit,
 			afterDelegateResponseCommit: serverOptions.afterDelegateResponseCommit,
 			readCoordinatorSessionEntries: serverOptions.readCoordinatorSessionEntries,
-			connectBroker: async () =>
+			connectBroker: serverOptions.connectBroker ?? (async (url: string, token: string) =>
 				({
 					global: async (
 						operation: string,
@@ -579,10 +581,10 @@ async function createSdkControlServer(
 								},
 							};
 						}
-						return { ok: true, result: { sessionId: String(input.sessionId ?? "visible-session") } };
-					},
-					close: async () => {},
-				}) as unknown as SdkClient,
+					return { ok: true, result: { sessionId: String(input.sessionId ?? "visible-session") } };
+				},
+				close: async () => {},
+			}) as unknown as SdkClient),
 			routerDeps: {
 				createIndex: () => routerIndex,
 				createClient: async endpoint => {
@@ -13332,7 +13334,10 @@ describe("Coordinator MCP deep-audit regressions", () => {
 				}
 				// Return a mock client that accepts workflow.gate_answer
 				return {
-					dispatch: async () => ({ ok: true, result: { status: "accepted", resolved_at: "2026-11-27T00:00:00Z" } }),
+					dispatch: async () => ({
+						ok: true,
+						result: { status: "accepted", resolved_at: "2026-11-27T00:00:00Z" },
+					}),
 					request: async () => ({}),
 					global: async () => ({}),
 					close: async () => {},

@@ -29,7 +29,7 @@ import {
 	visibleWidth,
 	wrapTextWithAnsi,
 } from "@gajae-code/tui";
-import { logger, prompt, untilAborted } from "@gajae-code/utils";
+import { logger, untilAborted } from "@gajae-code/utils";
 import {
 	formatDeepInterviewSelectorPrompt,
 	isDeepInterviewAskQuestion,
@@ -63,7 +63,6 @@ import {
 } from "../modes/shared/agent-wire/deep-interview-gate";
 
 import { getMarkdownTheme, type Theme, theme } from "../modes/theme/theme";
-import askDescription from "../prompts/tools/ask.md" with { type: "text" };
 import { askToolDescriptionForSession } from "../tools/session-descriptions";
 import { renderStatusLine } from "../tui";
 import type {
@@ -833,7 +832,6 @@ export class AskTool implements AgentTool<AskParametersSchema, AskToolDetails> {
 	readonly name = "ask";
 	readonly label = "Ask";
 	readonly summary = "Ask the user a clarifying question";
-	readonly description: string;
 	get parameters(): AskParametersSchema {
 		return selectAskParameters(this.session.getDeepInterviewAskStage?.());
 	}
@@ -1639,6 +1637,11 @@ export class AskTool implements AgentTool<AskParametersSchema, AskToolDetails> {
 				// answer cannot advance it. The answer deadline aborts it too.
 				const revokeGate = new AbortController();
 				try {
+					// Recheck immediately before opening the gate: the channel might have been closed
+					// between the initial workflow-gate availability check and this point.
+					if (!gateEmitter.hasRemoteGateAnswerChannel?.()) {
+						throw new ToolAbortError("Ask could not open: no active workflow-gate answer channel");
+					}
 					const gateAnswer = gateEmitter.emitGate(questionToGate(gateQuestion), {
 						signal: signal ? AbortSignal.any([signal, revokeGate.signal]) : revokeGate.signal,
 					});
@@ -1722,7 +1725,9 @@ export class AskTool implements AgentTool<AskParametersSchema, AskToolDetails> {
 					options: remoteSelectorOptions,
 					interaction: "selector",
 					...(recommended === undefined ? {} : { recommendedIndex: recommended }),
-					...(q.requireExplicitAnswer !== true && timeout !== undefined && timeout !== null ? { timeoutMs: timeout } : {}),
+					...(q.requireExplicitAnswer !== true && timeout !== undefined && timeout !== null
+						? { timeoutMs: timeout }
+						: {}),
 					...(clarificationOptionLabel ? { transitionCount: 2 } : { transitionCount: 1 }),
 					multi: q.multi === true,
 					selectedOptions: [...(initialSelection?.selectedOptions ?? [])],
@@ -1765,7 +1770,10 @@ export class AskTool implements AgentTool<AskParametersSchema, AskToolDetails> {
 							...(state.interaction === "selector" && recommended !== undefined
 								? { recommendedIndex: recommended }
 								: {}),
-							...(state.interaction === "selector" && q.requireExplicitAnswer !== true && timeout !== undefined && timeout !== null
+							...(state.interaction === "selector" &&
+							q.requireExplicitAnswer !== true &&
+							timeout !== undefined &&
+							timeout !== null
 								? { timeoutMs: timeout }
 								: {}),
 							...(state.interaction === "selector"
