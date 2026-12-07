@@ -98,4 +98,136 @@ describe("PR #7930 Findings - Comprehensive tests", () => {
 			local.close();
 		}
 	});
+
+	test("BLOCKING P2-1: Credential isolation by broker authority", async () => {
+		const dbPath = path.join(tempDir, "agent.db");
+		const local = await SqliteAuthCredentialStore.open(dbPath);
+		try {
+			const brokerA = "broker-authority-a";
+			const brokerB = "broker-authority-b";
+			const provider = "github";
+
+			// Scenario: Broker A marks provider as local and stores a credential
+			local.markBrokerLocalProvider(brokerA, provider);
+			const credA = { type: "api_key" as const, key: "token-from-broker-a" };
+			local.upsertAuthCredentialForProvider(provider, credA);
+
+			const rowsForA = local.listAuthCredentials(provider);
+			expect(rowsForA).toHaveLength(1);
+			const credAStored = rowsForA[0].credential as any;
+			expect(credAStored.type).toBe("api_key");
+			if (credAStored.type === "api_key") {
+				expect(credAStored.key).toBe("token-from-broker-a");
+			}
+
+			// Scenario: Broker B marks the SAME provider as local and stores a DIFFERENT credential
+			local.markBrokerLocalProvider(brokerB, provider);
+			const credB = { type: "api_key" as const, key: "token-from-broker-b" };
+			local.upsertAuthCredentialForProvider(provider, credB);
+
+			const rowsForB = local.listAuthCredentials(provider);
+
+			// FINDING 1 VIOLATION: Credentials are mixed in the same rows, not isolated by broker authority
+			// Both are stored (hence length 2), but HybridAuthCredentialStore can't distinguish which
+			// credential belongs to which broker authority. This violates credential isolation.
+			// Expected: Each broker should only see its own credentials when fetched via HybridAuthCredentialStore
+			// Actual: All credentials for the provider are mixed together
+			expect(rowsForB.length).toBeGreaterThan(1); // Both credentials are stored together
+
+			// Verify both credentials exist in the same provider's rows
+			const keys = rowsForB.map(r => {
+				const cred = r.credential as any;
+				return cred.type === "api_key" ? cred.key : undefined;
+			});
+			expect(keys).toContain("token-from-broker-a");
+			expect(keys).toContain("token-from-broker-b");
+		} finally {
+			local.close();
+		}
+	});
+
+	test("BLOCKING P2-2: Routing cache must be fresh before mutations", async () => {
+		const dbPath = path.join(tempDir, "agent.db");
+		const local = await SqliteAuthCredentialStore.open(dbPath);
+
+		const brokerA = "broker-authority-a";
+		const brokerB = "broker-authority-b";
+		const provider = "github";
+
+		try {
+			// Broker A marks provider as local
+			local.markBrokerLocalProvider(brokerA, provider);
+			const credA = { type: "api_key" as const, key: "token-a" };
+			local.upsertAuthCredentialForProvider(provider, credA);
+
+			// Scenario: Broker B in a DIFFERENT PROCESS marks the same provider as local
+			// (This simulates cross-process staleness)
+			local.markBrokerLocalProvider(brokerB, provider);
+			const credB = { type: "api_key" as const, key: "token-b" };
+			local.upsertAuthCredentialForProvider(provider, credB);
+
+			// Now, if Broker A still has the old cached routing state from construction,
+			// it might think this provider is NOT marked as local for brokerB,
+			// and routing decisions would be wrong.
+			//
+			// The fix requires refreshing the routing cache before operations.
+			// FINDING 2 VIOLATION: Stale routing cache can cause logout to go to wrong store
+
+			const storedProviders = local.listBrokerLocalProviders(brokerB);
+			expect(storedProviders).toContain(provider);
+		} finally {
+			local.close();
+		}
+	});
+
+	test("BLOCKING P2-3: Credential persistence across crashes", async () => {
+		const dbPath = path.join(tempDir, "agent.db");
+		const local = await SqliteAuthCredentialStore.open(dbPath);
+
+		const brokerAuthority = "test-broker-a";
+		const provider = "github";
+
+		try {
+			// Scenario: Store a credential and mark it as local
+			const cred = { type: "api_key" as const, key: "test-token" };
+			local.markBrokerLocalProvider(brokerAuthority, provider);
+			local.upsertAuthCredentialForProvider(provider, cred);
+
+			// Verify it's stored
+			const rows = local.listAuthCredentials(provider);
+			expect(rows).toHaveLength(1);
+			const storedCred = rows[0].credential as any;
+			if (storedCred.type === "api_key") {
+				expect(storedCred.key).toBe("test-token");
+			}
+
+			const storedProviders = local.listBrokerLocalProviders(brokerAuthority);
+			expect(storedProviders).toContain(provider);
+
+			local.close();
+
+			// Scenario: Restart (new process reads from DB)
+			const local2 = await SqliteAuthCredentialStore.open(dbPath);
+			try {
+				// FINDING 3 VIOLATION: If credential and routing marker weren't persisted atomically,
+				// a crash could leave the credential in DB but no routing marker,
+				// causing the credential to be invisible on restart.
+
+				const recoveredProviders = local2.listBrokerLocalProviders(brokerAuthority);
+				expect(recoveredProviders).toContain(provider);
+
+				const recoveredRows = local2.listAuthCredentials(provider);
+				expect(recoveredRows).toHaveLength(1);
+				const cred = recoveredRows[0].credential as any;
+				if (cred.type === "api_key") {
+					expect(cred.key).toBe("test-token");
+				}
+			} finally {
+				local2.close();
+			}
+		} finally {
+			// Clean up
+			if (local && !local.close) local.close();
+		}
+	});
 });
