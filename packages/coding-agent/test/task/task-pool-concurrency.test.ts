@@ -213,8 +213,6 @@ describe("TaskTool nested admission through the session task pool", () => {
 		expect(runs.map(run => run.runMode)).toEqual([undefined, "resume"]);
 	});
 
-
-
 	it("publishes a queued task as aborted when its acquisition is cancelled", async () => {
 		const session = await nestedSessionUnderBusyParent();
 		const release = Promise.withResolvers<void>();
