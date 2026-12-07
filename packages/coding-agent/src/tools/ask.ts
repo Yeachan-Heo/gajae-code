@@ -16,6 +16,7 @@
  */
 
 import { randomUUID } from "node:crypto";
+import * as path from "node:path";
 import type { AgentTool, AgentToolContext, AgentToolResult, AgentToolUpdateCallback } from "@gajae-code/agent-core";
 import type { RawArgumentValidationResult } from "@gajae-code/ai/types";
 import { validateToolArguments } from "@gajae-code/ai/utils/validation";
@@ -203,16 +204,30 @@ function normalizedOptionLabel(label: string): string {
 }
 
 /**
+ * Generate a compact artifact identifier that fits within downstream workflow-gate
+ * option label bounds (256 bytes). Uses the artifact's basename to avoid path
+ * length issues while still identifying the artifact clearly to the user.
+ */
+function compactArtifactIdentifier(artifactPath: string): string {
+	return path.basename(artifactPath);
+}
+
+/**
  * Runtime-owned text for the option carrying `is_approval_option`. The model
  * chooses which option grants execution, but the user always reads this fixed
  * statement of the effect and the exact artifact it executes.
+ *
+ * Uses a compact artifact identifier (basename only) to stay within downstream
+ * workflow-gate option label bounds (256 bytes maximum). The full artifact path
+ * can be referenced in the question text if needed.
  */
 export function executionApprovalOptionLabel(
 	stage: "ralplan" | "deep-interview",
 	presentation: Pick<ExecutionApprovalPresentation, "artifact_path">,
 ): string {
 	const artifact = stage === "ralplan" ? "final plan" : "spec";
-	return `Approve: start ultragoal execution of the ${artifact} ${presentation.artifact_path}`;
+	const compactId = compactArtifactIdentifier(presentation.artifact_path);
+	return `Approve: start ultragoal execution of the ${artifact} (${compactId})`;
 }
 
 /**
