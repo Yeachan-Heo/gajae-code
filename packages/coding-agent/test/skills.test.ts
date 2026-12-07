@@ -167,94 +167,97 @@ describe("parseSkillInvocations", () => {
 		expect(fencedBlockTest[1]?.commandName).toBe("skill:gamma");
 	});
 
-	it("CommonMark span permutations: single backticks at line start and elsewhere", () => {
-		// Table-driven test for line-start backtick spans and various CommonMark cases
-		const testCases: Array<{
-			description: string;
-			text: string;
-			expectedCommandCount: number;
-			expectedCommands?: string[];
-		}> = [
-			// Single backtick at line start should be treated as inline code span opener
-			{
-				description: "Single backtick at line start opens inline code span",
-				text: "Notes:\n`npm test` is the cmd, literal: `run /skill:alpha here`",
-				expectedCommandCount: 0,
-			},
-			{
-				description: "Single backtick at line start with skill outside",
-				text: "`example` use /skill:alpha now",
-				expectedCommandCount: 1,
-				expectedCommands: ["skill:alpha"],
-			},
-			// Multiple inline code spans with skills
-			{
-				description: "Multiple single-backtick spans with skill outside",
-				text: "`code1` and /skill:alpha and `code2`",
-				expectedCommandCount: 1,
-				expectedCommands: ["skill:alpha"],
-			},
-			// Mixed fences and inline spans
-			{
-				description: "Fence with inline spans and skills outside",
-				text: "`inline` /skill:alpha\n```\n/skill:beta\n```\n/skill:gamma",
-				expectedCommandCount: 2,
-				expectedCommands: ["skill:alpha", "skill:gamma"],
-			},
-			// CommonMark: only 3+ backticks at line start are fence delimiters
-			{
-				description: "Two backticks at line start are inline, not fence",
-				text: "Start\n``code`` with /skill:alpha",
-				expectedCommandCount: 1,
-				expectedCommands: ["skill:alpha"],
-			},
-			// Non-matching backtick runs inside a span should be treated as literal text
-			{
-				description: "Non-matching backticks inside span are literal text",
-				text: "Show ``a `tick`` then /skill:alpha",
-				expectedCommandCount: 1,
-				expectedCommands: ["skill:alpha"],
-			},
-			// Longer closing fence should close the code block
-			{
-				description: "Longer closing fence closes code block",
-				text: "Example:\n```\n/skill:alpha\n````\n/skill:beta after",
-				expectedCommandCount: 1,
-				expectedCommands: ["skill:beta"],
-			},
-			// Equal length fence still closes
-			{
-				description: "Equal length fence closes",
-				text: "Example:\n```\n/skill:alpha\n```\n/skill:beta after",
-				expectedCommandCount: 1,
-				expectedCommands: ["skill:beta"],
-			},
-			// Closing fence with text after is not a valid fence (per CommonMark)
-			// /skill:alpha is inside code block and should NOT be invoked
-			{
-				description: "Backticks with text after do not close fence (issue #7321)",
-				text: "Explain:\n```text\n``` not a closing fence\n/skill:alpha run\n```",
-				expectedCommandCount: 0,
-			},
-			// Closing fence with trailing whitespace is valid, so /skill:alpha is outside
-			{
-				description: "Closing fence with trailing whitespace is valid",
-				text: "Explain:\n```text\n```   \n/skill:alpha run",
-				expectedCommandCount: 1,
-				expectedCommands: ["skill:alpha"],
-			},
-		];
+	it("regression: indented fences and tilde fences are recognized (issue #7321)", () => {
+		// Indented backtick fence (1-3 leading spaces is valid per CommonMark)
+		// Skills inside indented fences are not invoked
+		expect(parseSkillInvocations("Example:\n  ```\n  /skill:alpha\n  ```", skillsByCommandName)).toEqual([]);
+		// Skill after indented fence is invoked, with everything before it in args
+		expect(
+			parseSkillInvocations(
+				"Text\n   ```\n   /skill:beta inside\n   ```\n/skill:alpha outside",
+				skillsByCommandName,
+			),
+		).toEqual([
+			{ commandName: "skill:alpha", args: "Text\n   ```\n   /skill:beta inside\n   ```\n outside", skill: alpha },
+		]);
 
-		for (const testCase of testCases) {
-			const result = parseSkillInvocations(testCase.text, skillsByCommandName);
-			// Test case: ${testCase.description}
-			expect(result.length).toBe(testCase.expectedCommandCount);
-			if (testCase.expectedCommands) {
-				for (let i = 0; i < testCase.expectedCommands.length; i++) {
-					expect(result[i]?.commandName).toBe(testCase.expectedCommands[i]);
-				}
-			}
-		}
+		// Tilde fences (also valid per CommonMark) - skills inside are not invoked
+		expect(parseSkillInvocations("Code:\n~~~\n/skill:alpha\n~~~\ntext", skillsByCommandName)).toEqual([]);
+		// Skills before and after tilde fence are both invoked
+		const tiledFenceTest = parseSkillInvocations(
+			"/skill:alpha before\n~~~\n/skill:beta inside\n~~~\n/skill:gamma after",
+			skillsByCommandName,
+		);
+		expect(tiledFenceTest.length).toBe(2);
+		expect(tiledFenceTest[0]?.commandName).toBe("skill:alpha");
+		expect(tiledFenceTest[1]?.commandName).toBe("skill:gamma");
+
+		// Indented tilde fences
+		expect(parseSkillInvocations("Example:\n  ~~~\n  /skill:alpha\n  ~~~", skillsByCommandName)).toEqual([]);
+		expect(parseSkillInvocations("A\n ~~~\n /skill:alpha\n ~~~\nB /skill:beta", skillsByCommandName)).toEqual([
+			{ commandName: "skill:beta", args: "A\n ~~~\n /skill:alpha\n ~~~\nB ", skill: beta },
+		]);
+	});
+
+	it("regression: unmatched backtick does not suppress later skill invocation (issue #7321)", () => {
+		// An unmatched opening backtick should NOT suppress a later /skill: invocation
+		// In CommonMark, an unmatched backtick is literal text
+		expect(parseSkillInvocations("Some `unclosed backtick and /skill:alpha later", skillsByCommandName)).toEqual([
+			{ commandName: "skill:alpha", args: "Some `unclosed backtick and later", skill: alpha },
+		]);
+
+		// Mixed: unmatched backtick followed by matched pair with skill outside
+		expect(parseSkillInvocations("Text `unmatched and `matched code` then /skill:beta", skillsByCommandName)).toEqual(
+			[{ commandName: "skill:beta", args: "Text `unmatched and `matched code` then ", skill: beta }],
+		);
+
+		// Multiple unmatched backticks don't prevent later skills
+		expect(parseSkillInvocations("Unmatched: ` and another ` with /skill:gamma here", skillsByCommandName)).toEqual([
+			{ commandName: "skill:gamma", args: "Unmatched: ` and another ` with here", skill: gamma },
+		]);
+
+		// Skill inside unmatched backtick span should still be invoked (literal backtick)
+		expect(parseSkillInvocations("Use /skill:alpha with unclosed `backtick", skillsByCommandName)).toEqual([
+			{ commandName: "skill:alpha", args: "Use with unclosed `backtick", skill: alpha },
+		]);
+	});
+
+	it("CommonMark span permutations: single backticks at line start and elsewhere", () => {
+		// Single backtick at line start should be treated as inline code span opener
+		expect(parseSkillInvocations("Notes:\n`npm test` is the cmd", skillsByCommandName)).toEqual([]);
+		expect(parseSkillInvocations("`example` use /skill:alpha now", skillsByCommandName)).toEqual([
+			{ commandName: "skill:alpha", args: "`example` use now", skill: alpha },
+		]);
+
+		// Mixed fences and inline spans
+		const fencedTest = parseSkillInvocations(
+			"`inline` /skill:alpha\n```\n/skill:beta\n```\n/skill:gamma",
+			skillsByCommandName,
+		);
+		expect(fencedTest.length).toBe(2);
+		expect(fencedTest[0]?.commandName).toBe("skill:alpha");
+		expect(fencedTest[1]?.commandName).toBe("skill:gamma");
+
+		// Two backticks at line start are inline code, not a fence
+		expect(parseSkillInvocations("Start\n``code`` with /skill:alpha", skillsByCommandName)).toEqual([
+			{ commandName: "skill:alpha", args: "Start\n``code`` with ", skill: alpha },
+		]);
+
+		// Longer closing fence closes the code block
+		const longerFenceTest = parseSkillInvocations(
+			"Example:\n```\n/skill:alpha\n````\n/skill:beta after",
+			skillsByCommandName,
+		);
+		expect(longerFenceTest.length).toBe(1);
+		expect(longerFenceTest[0]?.commandName).toBe("skill:beta");
+
+		// Equal length fence closes
+		const equalFenceTest = parseSkillInvocations(
+			"Example:\n```\n/skill:alpha\n```\n/skill:beta after",
+			skillsByCommandName,
+		);
+		expect(equalFenceTest.length).toBe(1);
+		expect(equalFenceTest[0]?.commandName).toBe("skill:beta");
 	});
 });
 

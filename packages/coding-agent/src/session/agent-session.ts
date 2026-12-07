@@ -18427,6 +18427,11 @@ export class AgentSession {
 		const expandPromptTemplates = options?.expandPromptTemplates ?? true;
 		const claimsGenuineUserIntent = !options?.synthetic && options?.attribution !== "agent";
 
+		// Restore recovery-promotion check at prompt ingress before skill resolution or preflight can write workflow state (review P2 #7321).
+		if (expandPromptTemplates && claimsGenuineUserIntent) {
+			this.#assertRecoveryHydrationPromoted();
+		}
+
 		if (expandPromptTemplates) {
 			const invocation = claimsGenuineUserIntent
 				? this.resolvePromptSkillInvocation(text, options?.images)
@@ -18488,7 +18493,9 @@ export class AgentSession {
 				};
 				await this.invokeSkill(invocation.skill.name, invocation.args, skillOptions);
 				// Preserve plan-mode enforcement for inline skill invocations (review P2 #7321).
-				if (!options?.synthetic) {
+				// Only enforce immediately if the skill is not being queued as a follow-up or steer;
+				// if queued, the skill will enforce after it completes.
+				if (!options?.synthetic && !options?.streamingBehavior) {
 					await this.#enforcePlanModeToolDecision();
 				}
 				return;
@@ -20629,13 +20636,19 @@ export class AgentSession {
 			}
 
 			const independentOfTurn = appMessage.attribution === "user" || options?.origin === "external";
-			await this.#queueFollowUpAfterReservation(appMessage, this.#getCustomMessageTextContent(appMessage), {
-				forceOneAtATime: options?.followUpQueuePolicy === "sequential",
-				createDisplayEntry: false,
-				trackExternalFollowUp: false,
-				sdkRunToken: this.#activeSdkRunToken,
-				onPromoted: options?.onQueuedPromoted,
-			});
+			const queuedFollowUp = await this.#queueFollowUpAfterReservation(
+				appMessage,
+				this.#getCustomMessageTextContent(appMessage),
+				{
+					forceOneAtATime: options?.followUpQueuePolicy === "sequential",
+					createDisplayEntry: false,
+					trackExternalFollowUp: false,
+					sdkRunToken: this.#activeSdkRunToken,
+					onPromoted: options?.onQueuedPromoted,
+				},
+			);
+			// Bind abort signal to the queued custom-message follow-up (review P2 #7321).
+			this.#bindPreflightAbortCancellation(options?.preflightSignal, queuedFollowUp);
 			this.#bindCustomDisplayEntry(appMessage, "followUp");
 			if (independentOfTurn) {
 				this.#externalFollowUps.add(appMessage);

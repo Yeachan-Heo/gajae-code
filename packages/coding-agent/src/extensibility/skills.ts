@@ -467,29 +467,32 @@ function buildInlineSkillInvocationArgs<TSkill extends Pick<Skill, "name">>(
  * Build a single-pass span tracking for all code blocks and inline spans.
  * Returns a function that checks if a position is inside a code span or fence.
  * Per CommonMark:
- * - An inline code span opens with a backtick run and closes with a backtick run of equal length
- * - A fenced code block starts with a backtick run (3+) at the start of a line
- * - A closing fence may be longer than the opener (counts as valid close)
- * - Non-matching backtick runs inside a span are treated as literal text, not delimiters
+ * - Inline code spans open/close with a backtick run of equal length; unmatched backticks are literal
+ * - Fenced code blocks (backticks or tildes, 3+ length) can be indented 0-3 spaces
+ * - A closing fence must be >= opener length, same delimiter type, with only whitespace after
+ * - Non-matching backtick runs inside a matched span are treated as literal text, not delimiters
  */
 function buildCodeSpanChecker(text: string): (position: number) => boolean {
-	// Stack to track code spans/blocks: [openLength, isAtLineStart, startPosition]
-	const delimiterStack: Array<[length: number, isAtLineStart: boolean, startPos: number]> = [];
-	// Set of all positions that are inside code spans/blocks
+	// Track open code spans: [delim type (`) or ~), length, isAtLineStart, lineIndent, startPosition]
+	const delimiterStack: Array<
+		[delimType: string, length: number, isAtLineStart: boolean, lineIndent: number, startPos: number]
+	> = [];
+	// Map of positions that are inside code spans/blocks (only matched pairs)
 	const insideCodePositions = new Set<number>();
 
 	for (let i = 0; i < text.length; ) {
-		if (text[i] !== "`") {
+		const ch = text[i];
+		if (ch !== "`" && ch !== "~") {
 			i += 1;
 			continue;
 		}
 
-		// Count the backtick run
+		// Count the delimiter run
 		let runEnd = i + 1;
-		while (text[runEnd] === "`") runEnd += 1;
+		while (text[runEnd] === ch) runEnd += 1;
 		const runLength = runEnd - i;
 
-		// Check if this backtick run is escaped
+		// Check if this run is escaped
 		let backslashCount = 0;
 		for (let j = i - 1; j >= 0 && text[j] === "\\"; j -= 1) backslashCount += 1;
 		const isEscaped = backslashCount % 2 === 1;
@@ -499,15 +502,36 @@ function buildCodeSpanChecker(text: string): (position: number) => boolean {
 			continue;
 		}
 
-		// Check if this backtick run is at the start of a line
-		const isAtLineStart = i === 0 || text[i - 1] === "\n";
+		// Check if this run is at the start of a line and get indent
+		let isAtLineStart = false;
+		let lineIndent = 0;
+		if (i === 0) {
+			isAtLineStart = true;
+			lineIndent = 0;
+		} else {
+			// Find the start of the current line
+			let j = i - 1;
+			while (j >= 0 && text[j] !== "\n") j--;
+			const lineStart = j + 1;
+			// Check if everything from lineStart to i is spaces (0-3 spaces allowed for indentation)
+			let allSpaces = true;
+			for (let k = lineStart; k < i; k++) {
+				if (text[k] !== " " && text[k] !== "\t") {
+					allSpaces = false;
+					break;
+				}
+			}
+			if (allSpaces) {
+				isAtLineStart = true;
+				lineIndent = i - lineStart;
+			}
+		}
 
-		// Handle fenced code blocks (3+ backticks at line start)
-		if (isAtLineStart && runLength >= 3) {
+		// Handle fenced code blocks (3+ delimiters, at line start, 0-3 space indent)
+		if (isAtLineStart && runLength >= 3 && lineIndent <= 3) {
 			const top = delimiterStack[delimiterStack.length - 1];
-			if (top && top[1] && runLength >= top[0]) {
-				// Closing fence: length must be >= opener (per CommonMark)
-				// and only whitespace may follow on the line
+			if (top && top[2] && top[0] === ch && runLength >= top[1]) {
+				// Closing fence: same delimiter type, length >= opener, only whitespace after on line
 				let closingFenceValid = true;
 				for (let j = runEnd; j < text.length && text[j] !== "\n"; j++) {
 					if (text[j] !== " " && text[j] !== "\t") {
@@ -516,24 +540,29 @@ function buildCodeSpanChecker(text: string): (position: number) => boolean {
 					}
 				}
 				if (closingFenceValid) {
-					const [, , openPos] = top;
+					const [, , , , openPos] = top;
 					// Mark all positions from opener to closer as inside code
 					for (let pos = openPos; pos < runEnd; pos++) {
 						insideCodePositions.add(pos);
 					}
 					delimiterStack.pop();
 				}
-			} else if (delimiterStack.length === 0 || !delimiterStack[delimiterStack.length - 1]?.[1]) {
+			} else if (delimiterStack.length === 0 || !delimiterStack[delimiterStack.length - 1]?.[2]) {
 				// Opening fence (only if not already inside another fence)
-				delimiterStack.push([runLength, true, i]);
+				delimiterStack.push([ch, runLength, true, lineIndent, i]);
 			}
 			i = runEnd;
 			continue;
 		}
 
-		// Handle inline code spans (all backticks except 3+ at line start)
+		// Handle inline code spans (backticks only, not at line start or with indent)
+		if (ch !== "`" || isAtLineStart) {
+			i = runEnd;
+			continue;
+		}
+
 		// Don't open new inline spans inside fenced blocks
-		const insideFence = delimiterStack.length > 0 && delimiterStack[delimiterStack.length - 1]?.[1];
+		const insideFence = delimiterStack.length > 0 && delimiterStack[delimiterStack.length - 1]?.[2];
 		if (insideFence) {
 			// Inside a fenced block, skip non-fence backticks
 			i = runEnd;
@@ -542,10 +571,11 @@ function buildCodeSpanChecker(text: string): (position: number) => boolean {
 
 		// Check for closing inline code span with matching length
 		if (delimiterStack.length > 0) {
-			const [openLength, openIsAtLineStart] = delimiterStack[delimiterStack.length - 1]!;
-			if (!openIsAtLineStart && openLength === runLength) {
-				// Closing inline code span with matching length
-				const [, , openPos] = delimiterStack.pop()!;
+			const top = delimiterStack[delimiterStack.length - 1]!;
+			const [topDelim, topLen, topIsAtLineStart] = top;
+			if (!topIsAtLineStart && topDelim === ch && topLen === runLength) {
+				// Closing inline code span with matching length and delimiter
+				const [, , , , openPos] = delimiterStack.pop()!;
 				// Mark all positions from opener to closer as inside code
 				for (let pos = openPos; pos < runEnd; pos++) {
 					insideCodePositions.add(pos);
@@ -556,19 +586,14 @@ function buildCodeSpanChecker(text: string): (position: number) => boolean {
 			// Non-matching run inside a span: treat as literal text, not a delimiter
 		} else {
 			// Opening inline code span (not a fence opener, not inside another span)
-			delimiterStack.push([runLength, false, i]);
+			delimiterStack.push([ch, runLength, false, 0, i]);
 		}
 
 		i = runEnd;
 	}
 
-	// For any unclosed spans, mark them as code to preserve parity
-	while (delimiterStack.length > 0) {
-		const [, , openPos] = delimiterStack.pop()!;
-		for (let pos = openPos; pos < text.length; pos++) {
-			insideCodePositions.add(pos);
-		}
-	}
+	// Do NOT mark unclosed spans as code; only matched pairs should be marked.
+	// Unclosed backticks are treated as literal text per CommonMark.
 
 	return (position: number) => insideCodePositions.has(position);
 }
