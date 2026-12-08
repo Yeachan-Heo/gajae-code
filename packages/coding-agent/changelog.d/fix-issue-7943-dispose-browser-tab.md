@@ -1,3 +1,3 @@
 ### Bug Fixes
 
-- **Session disposal**: handle browser tab release timeout gracefully in SDK shutdown handler. When browser tab closure exceeded the dispose deadline on Windows (slow Puppeteer shutdown), `SessionDisposalIncompleteError` escaped as an unhandled rejection and crashed the process. Now the error is caught in the SDK shutdown handler with proper logging, and the process exits gracefully. Additionally, the dispose deadline is now passed to `releaseTabsForOwner` so browser cleanup respects the overall disposal deadline (#7943).
+- **Session disposal**: wait for browser cleanup before exiting SDK shutdown, with a five-second outer deadline even when disposal admission stalls. Disposal timeouts and unexpected failures are handled before exit, and the timer is cleared when cleanup finishes. Pass the disposal deadline to `releaseTabsForOwner` so slow browser-tab closure respects the overall cleanup budget (#7943).

@@ -8231,7 +8231,7 @@ export function createSdkSessionRuntimeExtension(api: ExtensionAPI, options: Cre
 			installProviderDefinitions,
 			onProviderDefinitionsRemoved: removeProviderDefinitions,
 			afterControlResponse: async (_connectionId, request, response) => {
-				if (request.operation === "session.close" && response.ok === true) await ctx.shutdown();
+				if (request.operation === "session.close" && response.ok === true) ctx.shutdown();
 			},
 		});
 		if (isAutoroutingInactive(api)) markAutoroutingInactive(runtime.host);
