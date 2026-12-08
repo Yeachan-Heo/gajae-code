@@ -29,16 +29,19 @@ let shutdownGeneration = 0;
 const transportClosedErrors = new WeakMap<LspClient, Error>();
 const LSP_TRANSPORT_CLOSED_MESSAGE = "LSP transport closed";
 let lspCleanupOwner: (() => void) | undefined;
-let signalExitOwnedByPostmortem = false;
 
-/** Leave process exit status to shared postmortem for broker-internal commands. */
-export function usePostmortemSignalExitAuthority(): void {
-	signalExitOwnedByPostmortem = true;
-}
+/**
+ * Signal exit status is owned by shared postmortem cleanup for all commands.
+ * Retained as a compatibility no-op for callers that previously opted in explicitly.
+ */
+export function usePostmortemSignalExitAuthority(): void {}
 
 function ensureLspCleanup(): void {
 	if (lspCleanupOwner) return;
-	lspCleanupOwner = registerResourceOwner("lsp:clients", shutdownAll);
+	lspCleanupOwner = registerResourceOwner("lsp:clients", () => {
+		lspCleanupOwner = undefined;
+		return shutdownAll();
+	});
 }
 
 // Idle timeout configuration (disabled by default)
@@ -580,6 +583,7 @@ export async function getOrCreateClient(config: ServerConfig, cwd: string, initT
 			killedClients.add(client);
 			return originalKill(...args);
 		};
+		ensureLspCleanup();
 		initializingClients.add(client);
 		if (creationGeneration !== shutdownGeneration) {
 			initializingClients.delete(client);
@@ -1125,28 +1129,21 @@ export function getActiveClients(): LspServerStatus[] {
 // Process Cleanup
 // =============================================================================
 
-// Register cleanup on module unload. Broker-internal commands delegate signal
-// exit status to shared postmortem; ordinary LSP hosts retain their graceful zero exit.
+// Register non-signal cleanup on module unload. Termination signals (SIGINT,
+// SIGTERM, SIGHUP) are owned by shared postmortem, which runs the registered
+// `lsp:clients` resource owner before exiting with the standard signal code.
 if (typeof process !== "undefined") {
 	process.on("beforeExit", () => {
 		void shutdownAll();
 	});
 	process.on("exit", () => {
 		lspCleanupOwner?.();
+		lspCleanupOwner = undefined;
 		for (const client of clients.values()) {
 			client.proc.kill();
 		}
-	});
-	process.on("SIGINT", () => {
-		void (async () => {
-			await shutdownAll();
-			if (!signalExitOwnedByPostmortem) process.exit(0);
-		})();
-	});
-	process.on("SIGTERM", () => {
-		void (async () => {
-			await shutdownAll();
-			if (!signalExitOwnedByPostmortem) process.exit(0);
-		})();
+		for (const client of initializingClients) {
+			client.proc.kill();
+		}
 	});
 }

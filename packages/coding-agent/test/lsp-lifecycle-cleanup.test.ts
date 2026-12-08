@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
+import * as fs from "node:fs";
 import * as path from "node:path";
 import { type ptree, TempDir } from "@gajae-code/utils";
 import { createLspWritethrough } from "../src/lsp";
@@ -76,5 +77,53 @@ describe("LSP lifecycle cleanup", () => {
 	});
 	it("gives rust-analyzer a longer startup warmup window than the generic LSP default", () => {
 		expect(DEFAULT_LSP_SERVERS["rust-analyzer"].warmupTimeoutMs).toBeGreaterThan(5000);
+	});
+
+	it.each([
+		["SIGTERM", 143],
+		["SIGINT", 130],
+	] as const)("delegates %s exit status and cleanup completion to shared postmortem", async (signal, expectedExitCode) => {
+		if (process.platform === "win32") return;
+		const tempDir = TempDir.createSync("@gjc-lsp-signal-exit-");
+		try {
+			const markerPath = path.join(tempDir.path(), "postmortem-ran.txt");
+			const lspClientPath = path.resolve(import.meta.dir, "../src/lsp/client.ts");
+			const script = `
+					import * as fs from "node:fs";
+					import { postmortem } from "@gajae-code/utils";
+					import ${JSON.stringify(lspClientPath)};
+
+					postmortem.register("test:signal-flush", async () => {
+						await Bun.sleep(25);
+						fs.writeFileSync(${JSON.stringify(markerPath)}, "flushed");
+					});
+
+					process.stdout.write("READY\\n");
+					setInterval(() => {}, 10_000);
+				`;
+			const child = Bun.spawn([process.execPath, "-e", script], {
+				cwd: path.resolve(import.meta.dir, "../../.."),
+				stdout: "pipe",
+				stderr: "pipe",
+			});
+			const reader = child.stdout.getReader();
+			const decoder = new TextDecoder();
+			let stdout = "";
+			while (!stdout.includes("READY\n")) {
+				const { value, done } = await reader.read();
+				if (done) break;
+				stdout += decoder.decode(value, { stream: true });
+			}
+			reader.releaseLock();
+
+			child.kill(signal);
+			const exitCode = await child.exited;
+
+			expect(exitCode).toBe(expectedExitCode);
+			expect(fs.existsSync(markerPath)).toBe(true);
+			expect(fs.readFileSync(markerPath, "utf8")).toBe("flushed");
+		} finally {
+			tempDir.removeSync();
+		}
 	});
 });
