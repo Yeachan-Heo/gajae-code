@@ -1,7 +1,8 @@
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import type { AssistantMessage } from "@gajae-code/ai/core";
 import {
 	type CriticRunner,
+	FRESH_AUDIT_BASH_PREFIXES,
 	FRESH_AUDIT_OUTPUT_SCHEMA,
 	type FreshAuditVerdict,
 	isolateCriticForPremiseAudit,
@@ -9,16 +10,20 @@ import {
 	parseFreshAuditArgs,
 	runFreshAudit,
 } from "../../src/fresh-audit/audit";
-import { FRESH_AUDIT_ENTRY_TYPE, type FreshAuditEntryData } from "../../src/fresh-audit/evidence";
 import {
+	FRESH_AUDIT_ENTRY_TYPE,
 	FRESH_AUDIT_RESTART_MESSAGE_TYPE,
-	restartFromAudit,
-	restartFromAuditArtifact,
-} from "../../src/fresh-audit/restart";
+	type FreshAuditEntryData,
+} from "../../src/fresh-audit/evidence";
+import { restartFromAudit, restartFromAuditArtifact } from "../../src/fresh-audit/restart";
 import { modeStatePath } from "../../src/gjc-runtime/session-layout";
 import { runNativeStateCommand } from "../../src/gjc-runtime/state-runtime";
 import { ArtifactProtocolHandler } from "../../src/internal-urls/artifact-protocol";
 import type { InternalUrl } from "../../src/internal-urls/types";
+import { AgentRegistry } from "../../src/registry/agent-registry";
+import type { CreateAgentSessionOptions, CreateAgentSessionResult } from "../../src/sdk";
+import * as sdkModule from "../../src/sdk";
+import type { AgentSession, AgentSessionEvent } from "../../src/session/agent-session";
 import type { CustomMessage } from "../../src/session/messages";
 import { listActiveSkills, readVisibleSkillActiveState } from "../../src/skill-state/active-state";
 import {
@@ -28,7 +33,10 @@ import {
 } from "../../src/slash-commands/builtin-registry";
 import { getBundledAgent } from "../../src/task/agents";
 import type { ExecutorOptions } from "../../src/task/executor";
+import * as executorModule from "../../src/task/executor";
 import type { AgentDefinition, SingleResult } from "../../src/task/types";
+import { checkBashAllowedPrefixes } from "../../src/tools/bash-allowed-prefixes";
+import { EventBus } from "../../src/utils/event-bus";
 import { createTestSession, type TestSessionContext, userMsg } from "../utilities";
 
 const VERDICT: FreshAuditVerdict = {
@@ -48,7 +56,12 @@ function assistantWithTool(): AssistantMessage {
 		content: [
 			{ type: "thinking", thinking: "ANCHORED_THOUGHT just one more gate" },
 			{ type: "text", text: "ANCHORED_PROSE almost there" },
-			{ type: "toolCall", id: "call-1", name: "bash", arguments: { command: "bun test export" } },
+			{
+				type: "toolCall",
+				id: "call-1",
+				name: "bash",
+				arguments: { _i: "ANCHORED_INTENT one more gate", command: "bun test export" },
+			},
 		],
 		api: "anthropic-messages",
 		provider: "anthropic",
@@ -134,7 +147,16 @@ describe("parseFreshAuditArgs", () => {
 		expect(parseFreshAuditArgs("--fast").kind).toBe("error");
 		expect(parseFreshAuditArgs("--model").kind).toBe("error");
 		expect(parseFreshAuditArgs("--model a --model b").kind).toBe("error");
-		expect(parseFreshAuditArgs("restart local://x").kind).toBe("error");
+		expect(parseFreshAuditArgs("--model --foo").kind).toBe("error");
+		expect(parseFreshAuditArgs("restart artifact://x").kind).toBe("error");
+	});
+
+	it("treats focus text that merely starts with restart as focus", () => {
+		expect(parseFreshAuditArgs("restart everything from scratch?")).toEqual({
+			kind: "audit",
+			focus: "restart everything from scratch?",
+		});
+		expect(parseFreshAuditArgs("restarting")).toEqual({ kind: "audit", focus: "restarting" });
 	});
 });
 
@@ -147,8 +169,30 @@ describe("isolateCriticForPremiseAudit", () => {
 		expect(isolated.tools).not.toContain("irc");
 		expect(isolated.tools).not.toContain("task");
 		expect(isolated.tools).toContain("read");
-		expect(isolated.bashAllowedPrefixes?.length).toBeGreaterThan(0);
-		expect(isolated.bashAllowedPrefixes?.every(prefix => prefix.startsWith("git "))).toBe(true);
+		expect(isolated.tools).toContain("yield");
+		expect(isolated.tools).not.toContain("lsp");
+		expect(isolated.bashAllowedPrefixes).toEqual([...FRESH_AUDIT_BASH_PREFIXES]);
+	});
+
+	it("never falls back to the default tool set or unrestricted bash for an overriding critic", () => {
+		const override: AgentDefinition = {
+			name: "critic",
+			description: "project critic",
+			systemPrompt: "x",
+			source: "project",
+		};
+		const isolated = isolateCriticForPremiseAudit(override);
+		expect(isolated.tools).toEqual(["read", "search", "find", "ast_grep", "web_search", "bash", "yield"]);
+		expect(isolated.bashAllowedPrefixes).toEqual([...FRESH_AUDIT_BASH_PREFIXES]);
+
+		const writer = isolateCriticForPremiseAudit({
+			...override,
+			tools: ["read", "write", "edit", "lsp", "irc", "task"],
+		});
+		expect(writer.tools).toEqual(["read", "yield"]);
+		expect(() => isolateCriticForPremiseAudit({ ...override, tools: ["write", "irc"] })).toThrow(
+			"no read-only tools",
+		);
 	});
 });
 
@@ -198,6 +242,8 @@ describe("/fresh-audit runtime", () => {
 		expect(call.contextFile).toBeUndefined();
 		expect(call.resumeMessage).toBeUndefined();
 		expect(call.ircAvailable).toBe(false);
+		expect(call.agentRegistry).toBeInstanceOf(AgentRegistry);
+		expect(call.agentRegistry).not.toBe(AgentRegistry.global());
 		expect(call.sessionFile).toBeNull();
 		expect(call.modelOverride).toEqual(["openai/gpt-5"]);
 		expect(call.outputSchema).toBe(FRESH_AUDIT_OUTPUT_SCHEMA);
@@ -206,6 +252,7 @@ describe("/fresh-audit runtime", () => {
 		expect(call.task).toContain("<user_focus>\nis the premise wrong?\n</user_focus>");
 		expect(call.task).not.toContain("ANCHORED_THOUGHT");
 		expect(call.task).not.toContain("ANCHORED_PROSE");
+		expect(call.task).not.toContain("ANCHORED_INTENT");
 
 		// The parent session's model and model context are untouched.
 		expect(ctx.session.model).toBe(modelBefore);
@@ -220,6 +267,7 @@ describe("/fresh-audit runtime", () => {
 			sourceSessionId: ctx.session.sessionId,
 			model: { requested: ["openai/gpt-5"] },
 			bundleHash: result.record.bundleHash,
+			evidenceHash: result.record.evidenceHash,
 			verdict: VERDICT,
 			criticOutput: JSON.stringify(VERDICT),
 		});
@@ -302,6 +350,7 @@ describe("/fresh-audit runtime", () => {
 		expect(ctx.session.sessionId).not.toBe(previousSessionId);
 		expect(restarted.sessionId).toBe(ctx.session.sessionId);
 		expect(restarted.superseded).toEqual([]);
+		expect(restarted.failed).toEqual([]);
 
 		// The old transcript is gone; only the seed message is in model context.
 		const messages = ctx.session.agent.state.messages;
@@ -326,10 +375,21 @@ describe("/fresh-audit runtime", () => {
 				copiedFrom: { sessionId: previousSessionId, artifact: audit.artifact },
 			}),
 		]);
+
+		// The next audit in the restarted session still sees the original goal, carried verbatim.
+		const next = await runFreshAudit(ctx.session, {
+			runCritic: recordingRunner().runner,
+			resolveCritic: async () => forkAllowedCritic(),
+		});
+		expect(next.record.bundle.userRequests.entries).toEqual([
+			{ index: 1, carried: true, text: "Make the export render the chart correctly" },
+		]);
+		expect(next.record.bundle.priorAudit?.artifact).toBe(restarted.artifact);
+		expect(next.record.evidenceHash).not.toBe(audit.record.evidenceHash);
 	});
 
 	for (const mode of ["ralplan", "ultragoal"] as const) {
-		it(`closes a live ${mode} run before restarting so no plan or ledger is stacked`, async () => {
+		it(`closes the previous session's live ${mode} run so no plan or ledger is stacked`, async () => {
 			const audit = await runFreshAudit(ctx.session, {
 				runCritic: recordingRunner().runner,
 				resolveCritic: async () => forkAllowedCritic(),
@@ -359,7 +419,7 @@ describe("/fresh-audit runtime", () => {
 		});
 	}
 
-	it("fails closed without switching sessions when a live run cannot be closed", async () => {
+	it("reports a live run that cannot be closed after switching, without claiming it closed", async () => {
 		const audit = await runFreshAudit(ctx.session, {
 			runCritic: recordingRunner().runner,
 			resolveCritic: async () => forkAllowedCritic(),
@@ -374,11 +434,36 @@ describe("/fresh-audit runtime", () => {
 		// A corrupt mode-state file makes `gjc state ralplan clear` refuse without --force.
 		await Bun.write(modeStatePath(cwd, sessionId, "ralplan"), "{not json");
 
-		await expect(restartFromAuditArtifact(ctx.session, audit.artifact)).rejects.toThrow(
-			"Could not close the live ralplan run",
+		const restarted = await restartFromAuditArtifact(ctx.session, audit.artifact);
+		expect(ctx.session.sessionId).not.toBe(sessionId);
+		expect(restarted?.superseded).toEqual([]);
+		expect(restarted?.failed).toEqual([expect.objectContaining({ skill: "ralplan", sessionId })]);
+		const seed = ctx.session.agent.state.messages[0] as CustomMessage;
+		expect(seed.content as string).toContain("could not close the previous session's live ralplan run");
+	});
+
+	it("leaves the session and live workflow state untouched when the session switch is cancelled", async () => {
+		const audit = await runFreshAudit(ctx.session, {
+			runCritic: recordingRunner().runner,
+			resolveCritic: async () => forkAllowedCritic(),
+		});
+		const cwd = ctx.sessionManager.getCwd();
+		const sessionId = ctx.session.sessionId;
+		const write = await runNativeStateCommand(
+			["write", "--mode", "ralplan", "--session-id", sessionId, "--input", JSON.stringify({ active: true })],
+			cwd,
 		);
+		expect(write.status).toBe(0);
+		const newSession = vi.spyOn(ctx.session, "newSession").mockResolvedValue(false);
+		try {
+			expect(await restartFromAuditArtifact(ctx.session, audit.artifact)).toBeUndefined();
+		} finally {
+			newSession.mockRestore();
+		}
 		expect(ctx.session.sessionId).toBe(sessionId);
-		expect(ctx.session.agent.state.messages.some(message => message.role === "custom")).toBe(false);
+		expect(listActiveSkills(await readVisibleSkillActiveState(cwd, sessionId)).map(entry => entry.skill)).toEqual([
+			"ralplan",
+		]);
 	});
 
 	it("restarts from the latest recorded audit when no artifact is given, and refuses without one", async () => {
@@ -404,6 +489,124 @@ describe("/fresh-audit runtime", () => {
 		const previousSessionId = ctx.session.sessionId;
 		await expect(restartFromAuditArtifact(ctx.session, audit.artifact)).rejects.toThrow("hash check");
 		expect(ctx.session.sessionId).toBe(previousSessionId);
+
+		// A forged evidence hash is rejected even when the bundle itself is intact.
+		const forged = JSON.parse(await Bun.file(artifactPath).text());
+		forged.bundle.userRequests.entries[0].text = audit.record.bundle.userRequests.entries[0].text;
+		forged.evidenceHash = "0".repeat(64);
+		await Bun.write(artifactPath, JSON.stringify(forged));
+		await expect(restartFromAuditArtifact(ctx.session, audit.artifact)).rejects.toThrow("hash check");
+	});
+});
+
+function yieldingChildSession(data: unknown): AgentSession {
+	const listeners: Array<(event: AgentSessionEvent) => void> = [];
+	return {
+		state: { messages: [] },
+		agent: { state: { systemPrompt: ["test"] } },
+		model: undefined,
+		extensionRunner: undefined,
+		sessionManager: { appendSessionInit: () => {} },
+		getActiveToolNames: () => ["read", "yield"],
+		setActiveToolsByName: async () => {},
+		setConfiguredModelChain: () => {},
+		getConfiguredModelChain: () => undefined,
+		seedDefaultFallbackResolution: () => {},
+		subscribe: (listener: (event: AgentSessionEvent) => void) => {
+			listeners.push(listener);
+			return () => {
+				const index = listeners.indexOf(listener);
+				if (index >= 0) listeners.splice(index, 1);
+			};
+		},
+		prompt: async () => {
+			for (const listener of listeners) {
+				listener({
+					type: "tool_execution_end",
+					toolCallId: "yield-1",
+					toolName: "yield",
+					result: { content: [{ type: "text", text: "Result submitted." }], details: { status: "success", data } },
+					isError: false,
+				} as AgentSessionEvent);
+			}
+		},
+		sendCustomMessage: async () => {},
+		waitForIdle: async () => {},
+		getLastAssistantMessage: () => undefined,
+		abort: async () => {},
+		dispose: async () => {},
+	} as unknown as AgentSession;
+}
+
+describe("/fresh-audit through the real task executor", () => {
+	let ctx: TestSessionContext;
+
+	beforeEach(async () => {
+		ctx = await createTestSession();
+		ctx.sessionManager.appendMessage(userMsg("Make the export render the chart correctly"));
+	});
+
+	afterEach(async () => {
+		vi.restoreAllMocks();
+		await ctx.cleanup();
+	});
+
+	it("creates the critic child session with no parent context, a private registry, and read-only tools", async () => {
+		const captured: CreateAgentSessionOptions[] = [];
+		vi.spyOn(sdkModule, "createAgentSession").mockImplementation(async (options?: CreateAgentSessionOptions) => {
+			if (options) captured.push(options);
+			const result: CreateAgentSessionResult = {
+				session: yieldingChildSession(VERDICT),
+				extensionsResult: {} as CreateAgentSessionResult["extensionsResult"],
+				setToolUIContext: () => {},
+				eventBus: new EventBus(),
+			};
+			return result;
+		});
+		const runSubprocess = vi.spyOn(executorModule, "runSubprocess");
+
+		const result = await runFreshAudit(ctx.session, {
+			model: "anthropic/claude-sonnet-4-5",
+			resolveCritic: async () => forkAllowedCritic(),
+			// The test registry has no authenticated models; model routing is covered above, this test is
+			// about what the real executor hands the child session.
+			runCritic: options =>
+				executorModule.runSubprocess({
+					...options,
+					modelOverride: undefined,
+					agent: { ...options.agent, model: undefined },
+				}),
+		});
+
+		expect(runSubprocess).toHaveBeenCalledTimes(1);
+		expect(captured).toHaveLength(1);
+		const child = captured[0];
+		expect(child.forkContextSeed).toBeUndefined();
+		expect(child.parentHindsightSessionState).toBeUndefined();
+		expect(child.agentRegistry).toBeInstanceOf(AgentRegistry);
+		expect(child.agentRegistry).not.toBe(AgentRegistry.global());
+		expect(child.toolNames).toBeDefined();
+		for (const tool of child.toolNames ?? []) {
+			expect(["read", "search", "find", "ast_grep", "web_search", "bash", "yield"]).toContain(tool);
+		}
+		expect(child.toolNames).not.toContain("irc");
+		expect(child.toolNames).not.toContain("task");
+		expect(child.alwaysActiveToolNames).toBeUndefined();
+		expect(child.toolNames).toContain("yield");
+		expect(child.toolNames).toContain("bash");
+		expect(child.bashAllowedPrefixes).toEqual([...FRESH_AUDIT_BASH_PREFIXES]);
+		// The child's bash gate admits git inspection and nothing that writes.
+		const gate = (command: string) =>
+			checkBashAllowedPrefixes(command, child.bashAllowedPrefixes, {
+				profile: child.bashRestrictionProfile,
+			}).allowed;
+		expect(gate("git diff HEAD")).toBe(true);
+		expect(gate("git log --oneline")).toBe(true);
+		expect(gate("git commit -m x")).toBe(false);
+		expect(gate("git checkout -- .")).toBe(false);
+		expect(gate("rm -rf src")).toBe(false);
+		expect(gate("gjc state clear --mode ralplan")).toBe(false);
+		expect(result.record.verdict).toEqual(VERDICT);
 	});
 });
 

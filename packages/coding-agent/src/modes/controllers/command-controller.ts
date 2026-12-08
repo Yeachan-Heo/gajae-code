@@ -1803,13 +1803,16 @@ export class CommandController {
 	async #restartFromAudit(start: () => Promise<RestartFromAuditResult | undefined>): Promise<void> {
 		let result: RestartFromAuditResult | undefined;
 		const switched = await this.#runNewSessionFlow(undefined, "Restarted from audit", async () => {
+			const previousSessionId = this.ctx.session.sessionId;
 			try {
 				result = await start();
 			} catch (error) {
 				const message = error instanceof Error ? error.message : String(error);
 				this.ctx.showError(`Restart from audit failed: ${operatorErrorMessage(error, message)}`);
-				return false;
+				// A failure after the switch still leaves the user in the new session; reset the UI for it.
+				return this.ctx.session.sessionId !== previousSessionId;
 			}
+			if (result === undefined) this.ctx.showStatus("Restart from audit cancelled; current session is unchanged.");
 			return result !== undefined;
 		});
 		if (!switched || !result) return;
@@ -1819,6 +1822,11 @@ export class CommandController {
 		this.ctx.chatContainer.addChild(
 			new Text(theme.fg("accent", `${theme.status.success} ${renderRestartReport(result)}`), 1, 1),
 		);
+		if (result.failed.length > 0) {
+			this.ctx.showWarning(
+				`Could not close the previous session's live ${result.failed.map(item => item.skill).join(", ")} run(s); see the restart report.`,
+			);
+		}
 		this.ctx.ui.requestRender();
 	}
 

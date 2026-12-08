@@ -12,7 +12,7 @@ import { createHash } from "node:crypto";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import type { AgentMessage } from "@gajae-code/agent-core";
+import { type AgentMessage, INTENT_FIELD } from "@gajae-code/agent-core";
 import type { ImageContent, TextContent } from "@gajae-code/ai/core";
 import { canonicalJson } from "../sdk/broker/canonical-json";
 import type { SessionEntry } from "../session/session-manager";
@@ -21,6 +21,8 @@ import * as git from "../utils/git";
 export const FRESH_AUDIT_BUNDLE_SCHEMA = "gjc.fresh_audit.evidence.v1";
 /** Session custom-entry type recording each persisted audit (never sent to the model). */
 export const FRESH_AUDIT_ENTRY_TYPE = "fresh-audit";
+/** Custom message that seeds a session restarted from an audit. */
+export const FRESH_AUDIT_RESTART_MESSAGE_TYPE = "fresh-audit-restart";
 
 const MAX_USER_REQUEST_CHARS = 16_000;
 const MAX_USER_REQUESTS_TOTAL_CHARS = 64_000;
@@ -87,14 +89,18 @@ const NON_CODE_EXTENSIONS = new Set([
 	"log",
 ]);
 
-const PATH_IN_TEXT_PATTERN = new RegExp(
-	String.raw`(?:~|\.{1,2}|[A-Za-z0-9_@+-]+)?(?:/[A-Za-z0-9_.@+-]+)*/?[A-Za-z0-9_.@+-]+\.(${[...NON_CODE_EXTENSIONS].join("|")})(?![A-Za-z0-9])`,
-	"gi",
-);
+/** Longest whitespace-delimited token considered as a path when scanning tool output. */
+const MAX_PATH_TOKEN_CHARS = 1024;
+/** A whole token that is a relative, home, or absolute path ending in a non-code extension. */
+const PATH_TOKEN_PATTERN = /^(?:~\/|\.{1,2}\/|\/)?(?:[A-Za-z0-9_.@+-]+\/)*[A-Za-z0-9_.@+-]+\.([A-Za-z0-9]+)$/;
+/** Punctuation that commonly wraps a path in prose or markdown. */
+const TOKEN_WRAPPER_PATTERN = /^[`'"([{<]+|[`'")\]}>.,;:!?]+$/g;
 
 export interface FreshAuditUserRequest {
 	/** 1-based ordinal among user requests in the session branch. */
 	index: number;
+	/** Carried verbatim from the session this one was restarted from. */
+	carried?: true;
 	text: string;
 	/** Characters omitted from the end of an oversized request. */
 	truncatedChars?: number;
@@ -200,9 +206,22 @@ export function sha256Hex(text: string): string {
 	return createHash("sha256").update(text).digest("hex");
 }
 
-/** Deterministic SHA-256 of the canonicalized bundle payload. */
+/**
+ * Hash of the evidence sections only. Unlike the bundle hash it excludes
+ * session identity, user focus, and prior-audit metadata, so it is equal
+ * across retries, models, and sessions that saw the same evidence.
+ */
+export function evidenceHashFromSections(sectionHashes: FreshAuditSectionHashes): string {
+	return sha256Hex(canonicalJson(sectionHashes));
+}
+
+/**
+ * Deterministic SHA-256 of the canonicalized bundle payload. The bundle is
+ * first normalized through JSON so the hash of a freshly built bundle equals
+ * the hash of the same bundle reloaded from its persisted artifact.
+ */
 export function hashEvidenceBundle(bundle: FreshAuditEvidenceBundle): string {
-	return sha256Hex(canonicalJson(bundle));
+	return sha256Hex(canonicalJson(JSON.parse(JSON.stringify(bundle))));
 }
 
 function truncateChars(text: string, max: number): { text: string; truncatedChars?: number } {
@@ -237,6 +256,16 @@ function boundValue(value: unknown, depth = 0): unknown {
 		return bounded;
 	}
 	return value;
+}
+
+/**
+ * Drop the model-authored intent narration (`_i`) that tool calls persist
+ * alongside their real arguments; it is assistant prose, not evidence.
+ */
+function stripIntent(args: unknown): unknown {
+	if (!args || typeof args !== "object" || Array.isArray(args) || !(INTENT_FIELD in args)) return args;
+	const { [INTENT_FIELD]: _intent, ...rest } = args as Record<string, unknown>;
+	return rest;
 }
 
 function boundArguments(args: unknown): { arguments: unknown; argumentsTruncated?: true } {
@@ -277,14 +306,52 @@ function messageEntries(entries: readonly SessionEntry[]): MessageEntryView[] {
 	return views;
 }
 
+/** Verbatim requests a restart seed carried over, read from its runtime-written details. */
+function carriedRequests(details: unknown): Array<{ text: string; images?: number; truncatedChars?: number }> {
+	const requests = (details as { userRequests?: unknown } | undefined)?.userRequests;
+	if (!Array.isArray(requests)) return [];
+	return requests.flatMap(request => {
+		if (!request || typeof request !== "object") return [];
+		const { text, images, truncatedChars } = request as Record<string, unknown>;
+		if (typeof text !== "string") return [];
+		return [
+			{
+				text,
+				...(typeof images === "number" ? { images } : {}),
+				...(typeof truncatedChars === "number" ? { truncatedChars } : {}),
+			},
+		];
+	});
+}
+
 /**
  * Extract verbatim, non-synthetic user requests. Developer, custom (including
  * handoff documents), compaction, and branch summaries are model- or
- * system-authored and never count as user requests.
+ * system-authored and never count as user requests. The one exception is a
+ * restart seed, whose runtime-written details carry the original verbatim
+ * requests of the session it replaced.
  */
 export function extractUserRequests(entries: readonly SessionEntry[]): FreshAuditEvidenceBundle["userRequests"] {
 	const all: FreshAuditUserRequest[] = [];
-	for (const { message } of messageEntries(entries)) {
+	for (const entry of entries) {
+		// Custom messages persist as `custom_message` entries, not message entries.
+		if (entry.type === "custom_message") {
+			if (entry.customType !== FRESH_AUDIT_RESTART_MESSAGE_TYPE) continue;
+			for (const request of carriedRequests(entry.details)) {
+				const bounded = truncateChars(request.text, MAX_USER_REQUEST_CHARS);
+				const truncatedChars = (request.truncatedChars ?? 0) + (bounded.truncatedChars ?? 0);
+				all.push({
+					index: all.length + 1,
+					carried: true,
+					text: bounded.text,
+					...(truncatedChars > 0 ? { truncatedChars } : {}),
+					...(request.images ? { images: request.images } : {}),
+				});
+			}
+			continue;
+		}
+		if (entry.type !== "message") continue;
+		const message = entry.message;
 		if (message.role !== "user" || message.synthetic) continue;
 		const { text, images } = splitContent(message.content);
 		if (!text.trim() && images === 0) continue;
@@ -339,7 +406,7 @@ export function extractTrace(entries: readonly SessionEntry[]): FreshAuditEviden
 					kind: "tool_call",
 					tool: block.name,
 					toolCallId: block.id,
-					...boundArguments(block.arguments),
+					...boundArguments(stripIntent(block.arguments)),
 					result: results.get(block.id) ?? null,
 				});
 			}
@@ -371,6 +438,23 @@ export function extractTrace(entries: readonly SessionEntry[]): FreshAuditEviden
 function nonCodeExtension(candidate: string): boolean {
 	const ext = path.extname(candidate).slice(1).toLowerCase();
 	return ext.length > 0 && NON_CODE_EXTENSIONS.has(ext);
+}
+
+/**
+ * Whole whitespace-delimited tokens that look like non-code paths. Tokens are
+ * length-capped and matched with an anchored linear pattern, so arbitrarily
+ * large tool output cannot trigger regex backtracking; URLs never match
+ * because `:` is not a path character here.
+ */
+function pathTokens(text: string): string[] {
+	const tokens: string[] = [];
+	for (const raw of text.split(/\s+/)) {
+		if (raw.length === 0 || raw.length > MAX_PATH_TOKEN_CHARS) continue;
+		const token = raw.replace(TOKEN_WRAPPER_PATTERN, "");
+		const match = PATH_TOKEN_PATTERN.exec(token);
+		if (match && NON_CODE_EXTENSIONS.has(match[1].toLowerCase())) tokens.push(token);
+	}
+	return tokens;
 }
 
 function looksLikePath(value: string): boolean {
@@ -420,15 +504,14 @@ export function extractArtifactPaths(entries: readonly SessionEntry[]): FreshAud
 			for (let blockIndex = message.content.length - 1; blockIndex >= 0; blockIndex--) {
 				const block = message.content[blockIndex];
 				if (block.type !== "toolCall") continue;
-				collectArgumentPaths(block.arguments, candidate => add(candidate, "tool_argument", block.name));
+				collectArgumentPaths(stripIntent(block.arguments), candidate =>
+					add(candidate, "tool_argument", block.name),
+				);
 			}
 		} else if (message.role === "toolResult") {
 			const { text } = splitContent(message.content);
-			for (const match of text.matchAll(PATH_IN_TEXT_PATTERN)) {
-				// Skip URL tails and fragments of longer tokens (`https://host/a.png`, `x:/a.png`).
-				const before = match.index > 0 ? text[match.index - 1] : "";
-				if (before && /[/:\w]/.test(before)) continue;
-				add(match[0], "tool_result", toolNames.get(message.toolCallId) ?? message.toolName);
+			for (const candidate of pathTokens(text)) {
+				add(candidate, "tool_result", toolNames.get(message.toolCallId) ?? message.toolName);
 			}
 		} else if (message.role === "fileMention") {
 			for (const file of message.files) if (nonCodeExtension(file.path)) add(file.path, "file_mention");
@@ -531,6 +614,7 @@ export interface BuildEvidenceBundleInput {
 export function buildEvidenceBundle(input: BuildEvidenceBundleInput): {
 	bundle: FreshAuditEvidenceBundle;
 	bundleHash: string;
+	evidenceHash: string;
 } {
 	const userRequests = extractUserRequests(input.entries);
 	const trace = extractTrace(input.entries);
@@ -571,7 +655,7 @@ export function buildEvidenceBundle(input: BuildEvidenceBundleInput): {
 		sectionHashes,
 		...(priorAudit ? { priorAudit } : {}),
 	};
-	return { bundle, bundleHash: hashEvidenceBundle(bundle) };
+	return { bundle, bundleHash: hashEvidenceBundle(bundle), evidenceHash: evidenceHashFromSections(sectionHashes) };
 }
 
 /** Collect workspace inputs and build the bundle for a session branch. */
@@ -581,7 +665,7 @@ export async function collectEvidenceBundle(options: {
 	entries: readonly SessionEntry[];
 	userFocus?: string;
 	signal?: AbortSignal;
-}): Promise<{ bundle: FreshAuditEvidenceBundle; bundleHash: string }> {
+}): Promise<{ bundle: FreshAuditEvidenceBundle; bundleHash: string; evidenceHash: string }> {
 	const [workspace, artifactPaths] = await Promise.all([
 		collectWorkspaceState(options.cwd, options.signal),
 		annotateArtifactPathExistence(extractArtifactPaths(options.entries), options.cwd),

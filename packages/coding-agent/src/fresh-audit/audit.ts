@@ -6,9 +6,10 @@
  * critic runs as a fresh, non-resumed subagent with no forked parent context,
  * no parent context file, no IRC, and a read-only bash allowlist.
  */
-import { prompt } from "@gajae-code/utils";
+import { prompt, Snowflake } from "@gajae-code/utils";
 import { formatModelString, resolveAgentModelPatterns } from "../config/model-resolver";
 import premiseAuditTemplate from "../prompts/system/fresh-audit-premise-audit.md" with { type: "text" };
+import { AgentRegistry } from "../registry/agent-registry";
 import type { AgentSession } from "../session/agent-session";
 import { getBundledAgent } from "../task/agents";
 import { discoverAgents, getAgent } from "../task/discovery";
@@ -16,6 +17,7 @@ import { type ExecutorOptions, runSubprocess } from "../task/executor";
 import type { AgentDefinition, ModelSubstitutionWarning, SingleResult } from "../task/types";
 import {
 	collectEvidenceBundle,
+	evidenceHashFromSections,
 	FRESH_AUDIT_ENTRY_TYPE,
 	type FreshAuditEntryData,
 	type FreshAuditEvidenceBundle,
@@ -54,8 +56,11 @@ export const FRESH_AUDIT_OUTPUT_SCHEMA = {
 	},
 } as const;
 
-/** Bash prefixes the premise audit may run; a strict subset of critic's read-only allowlist. */
-const READ_ONLY_GIT_PREFIXES = new Set([
+/**
+ * The only bash prefixes the premise audit may run (git inspection). The
+ * `read-only` bash profile is not used: it admits no git subcommands at all.
+ */
+export const FRESH_AUDIT_BASH_PREFIXES: readonly string[] = [
 	"git status",
 	"git log",
 	"git show",
@@ -63,9 +68,21 @@ const READ_ONLY_GIT_PREFIXES = new Set([
 	"git blame",
 	"git rev-parse",
 	"git ls-files",
-]);
-/** Tools that would reach back into the parent session or spawn further agents. */
-const ISOLATION_BLOCKED_TOOLS = new Set(["irc", "task", "job"]);
+];
+/**
+ * Tools the isolated audit may use. Allowlist, not denylist: an overriding
+ * critic definition can never re-enable write tools, IRC, or spawning.
+ * `lsp` is excluded because its rename and code actions apply edits.
+ */
+export const FRESH_AUDIT_TOOLS: readonly string[] = [
+	"read",
+	"search",
+	"find",
+	"ast_grep",
+	"web_search",
+	"bash",
+	"yield",
+];
 
 export interface FreshAuditRecord {
 	schema: typeof FRESH_AUDIT_RECORD_SCHEMA;
@@ -73,8 +90,12 @@ export interface FreshAuditRecord {
 	sourceSessionId: string;
 	role: typeof FRESH_AUDIT_ROLE;
 	mode: typeof FRESH_AUDIT_MODE;
+	/** Model selector chain handed to the critic, plus any auth substitution the executor reported. */
 	model: { requested: string[]; substitution?: ModelSubstitutionWarning };
+	/** Integrity hash of the full canonical bundle (includes session, focus, and prior-audit metadata). */
 	bundleHash: string;
+	/** Hash of the evidence sections only; equal across retries, models, and sessions for the same evidence. */
+	evidenceHash: string;
 	bundle: FreshAuditEvidenceBundle;
 	verdict: FreshAuditVerdict;
 	/** Exact structured output returned by the critic. */
@@ -98,7 +119,8 @@ export const FRESH_AUDIT_USAGE =
 /** Parse `/fresh-audit` arguments. Leading flags are options; the rest is verbatim user focus. */
 export function parseFreshAuditArgs(raw: string): FreshAuditCommand {
 	let rest = raw.trim();
-	const restartMatch = /^restart(?:\s+(\S+))?\s*$/.exec(rest);
+	// Only `restart` alone or `restart artifact://…` is the restart verb; anything else is focus text.
+	const restartMatch = /^restart(?:\s+(artifact:\/\/\S*))?$/.exec(rest);
 	if (restartMatch) {
 		const artifact = restartMatch[1];
 		if (artifact !== undefined && !/^artifact:\/\/\d+$/.test(artifact)) {
@@ -115,7 +137,9 @@ export function parseFreshAuditArgs(raw: string): FreshAuditCommand {
 		}
 		if (model !== undefined) return { kind: "error", message: `--model given more than once. ${FRESH_AUDIT_USAGE}` };
 		const value = match[2] ?? match[3];
-		if (!value) return { kind: "error", message: `--model requires a model pattern. ${FRESH_AUDIT_USAGE}` };
+		if (!value || value.startsWith("--")) {
+			return { kind: "error", message: `--model requires a model pattern. ${FRESH_AUDIT_USAGE}` };
+		}
 		model = value;
 		rest = rest.slice(match[0].length).trimStart();
 	}
@@ -125,15 +149,23 @@ export function parseFreshAuditArgs(raw: string): FreshAuditCommand {
 
 /**
  * Clone the critic definition with runtime-enforced isolation: no fork
- * context, no parent-reaching tools, no spawning, and read-only git bash only.
+ * context, no spawning, an allowlisted read-only tool set, and a fixed
+ * read-only git bash allowlist, whatever the (possibly overridden) critic
+ * definition declares. A definition without `tools` gets the full allowlist.
  */
 export function isolateCriticForPremiseAudit(critic: AgentDefinition): AgentDefinition {
+	const tools = (critic.tools ?? FRESH_AUDIT_TOOLS).filter(tool => FRESH_AUDIT_TOOLS.includes(tool));
+	// The structured verdict is returned through `yield`; keep it even if a definition omits it.
+	if (!tools.includes("yield")) tools.push("yield");
+	if (tools.length === 1) {
+		throw new Error("The critic agent exposes no read-only tools; the premise audit cannot run.");
+	}
 	return {
 		...critic,
-		tools: critic.tools?.filter(tool => !ISOLATION_BLOCKED_TOOLS.has(tool)),
+		tools,
 		spawns: undefined,
 		forkContext: "forbidden",
-		bashAllowedPrefixes: (critic.bashAllowedPrefixes ?? []).filter(prefix => READ_ONLY_GIT_PREFIXES.has(prefix)),
+		bashAllowedPrefixes: [...FRESH_AUDIT_BASH_PREFIXES],
 	};
 }
 
@@ -229,7 +261,7 @@ export async function runFreshAudit(
 	const sessionManager = session.sessionManager;
 	const cwd = sessionManager.getCwd();
 	const sessionId = session.sessionId;
-	const { bundle, bundleHash } = await collectEvidenceBundle({
+	const { bundle, bundleHash, evidenceHash } = await collectEvidenceBundle({
 		sessionId,
 		cwd,
 		entries: sessionManager.getBranch(),
@@ -246,6 +278,7 @@ export async function runFreshAudit(
 	const modelPatterns = criticModelPatterns(session, critic, options.model);
 	const assignment = renderPremiseAuditAssignment(bundle, bundleHash, bundle.userFocus);
 	const runCritic = options.runCritic ?? runSubprocess;
+	const planModeState = session.getPlanModeState();
 	const result = await runCritic({
 		cwd,
 		agent: critic,
@@ -253,7 +286,7 @@ export async function runFreshAudit(
 		assignment,
 		description: "Fresh audit (premise-audit)",
 		index: 0,
-		id: `FreshAudit-${bundleHash.slice(0, 12)}`,
+		id: `FreshAudit-${Snowflake.next()}`,
 		runMode: "initial",
 		modelOverride: modelPatterns,
 		parentActiveModelPattern: session.model ? formatModelString(session.model) : undefined,
@@ -264,6 +297,13 @@ export async function runFreshAudit(
 		taskDepth: session.taskDepth,
 		sessionFile: null,
 		ircAvailable: false,
+		// A private registry keeps the critic out of the process-wide IRC roster, so no
+		// live agent (including the audited one) can message or list it.
+		agentRegistry: new AgentRegistry(),
+		sdkPermissionMode: session.sdkPermissionMode,
+		sdkPermissionProvider: session.getSdkPermissionProvider(),
+		clientBridge: session.clientBridge,
+		...(planModeState?.enabled && planModeState.planFilePath ? { planModeState } : {}),
 		signal: options.signal,
 		settings: session.settings,
 		modelRegistry: session.modelRegistry,
@@ -287,6 +327,7 @@ export async function runFreshAudit(
 			...(result.modelSubstitutionWarning ? { substitution: result.modelSubstitutionWarning } : {}),
 		},
 		bundleHash,
+		evidenceHash,
 		bundle,
 		verdict,
 		criticOutput: result.output,
@@ -345,7 +386,10 @@ export async function loadFreshAuditRecord(session: AgentSession, artifact: stri
 	if (record?.schema !== FRESH_AUDIT_RECORD_SCHEMA || !record.bundle || typeof record.bundleHash !== "string") {
 		throw new Error(`${artifact} is not a fresh-audit record.`);
 	}
-	if (hashEvidenceBundle(record.bundle) !== record.bundleHash) {
+	if (
+		hashEvidenceBundle(record.bundle) !== record.bundleHash ||
+		evidenceHashFromSections(record.bundle.sectionHashes) !== record.evidenceHash
+	) {
 		throw new Error(`${artifact} failed its evidence hash check.`);
 	}
 	return record;
@@ -360,7 +404,9 @@ export function renderFreshAuditMarkdown(result: FreshAuditResult): string {
 		`**Verdict: ${verdict.verdict}** (isolated critic, premise-audit)`,
 		"",
 		`Artifact: \`${artifact}\` (evidence sha256 \`${record.bundleHash.slice(0, 16)}\`)`,
-		`Model: ${record.model.substitution ? `${record.model.substitution.effective} (substituted for ${record.model.substitution.requested})` : record.model.requested.join(", ")}`,
+		record.model.substitution
+			? `Model: ${record.model.substitution.effective} (substituted for ${record.model.substitution.requested})`
+			: `Model chain: ${record.model.requested.join(" > ")}`,
 	];
 	if (record.bundle.priorAudit) {
 		const prior = record.bundle.priorAudit;

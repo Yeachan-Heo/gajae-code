@@ -11,6 +11,7 @@ import {
 	extractTrace,
 	extractUserRequests,
 	FRESH_AUDIT_ENTRY_TYPE,
+	FRESH_AUDIT_RESTART_MESSAGE_TYPE,
 	type FreshAuditEntryData,
 	type FreshAuditWorkspaceState,
 	hashEvidenceBundle,
@@ -72,8 +73,18 @@ function sampleEntries(): SessionEntry[] {
 				{ type: "thinking", thinking: "SECRET_REASONING one more gate, almost there" },
 				{ type: "redactedThinking", data: "REDACTED_BLOB" },
 				{ type: "text", text: "NARRATIVE_PROSE I am confident this is nearly done" },
-				{ type: "toolCall", id: "call-1", name: "read", arguments: { path: "charts/summary.png" } },
-				{ type: "toolCall", id: "call-2", name: "bash", arguments: { command: "bun test export" } },
+				{
+					type: "toolCall",
+					id: "call-1",
+					name: "read",
+					arguments: { _i: "ANCHORED_INTENT reading chart", path: "charts/summary.png" },
+				},
+				{
+					type: "toolCall",
+					id: "call-2",
+					name: "bash",
+					arguments: { _i: "ANCHORED_INTENT one more gate", command: "bun test export" },
+				},
 			]),
 		),
 		entry(toolResult("call-1", "read", "image bytes")),
@@ -130,6 +141,38 @@ describe("fresh-audit evidence bundle", () => {
 		expect(serialized).not.toContain("NARRATIVE_PROSE");
 		expect(serialized).not.toContain("HANDOFF_PROSE");
 		expect(serialized).not.toContain("auto continue");
+		expect(serialized).not.toContain("ANCHORED_INTENT");
+		expect(serialized).not.toContain('"_i"');
+	});
+
+	it("carries the original verbatim requests from a restart seed, never its prose", () => {
+		const customMessage = (customType: string, details: unknown): SessionEntry =>
+			({
+				type: "custom_message",
+				id: `cm-${customType}`,
+				parentId: null,
+				timestamp: new Date(0).toISOString(),
+				customType,
+				content: "SEED_PROSE Restarted from a fresh audit",
+				display: true,
+				details,
+			}) as SessionEntry;
+		const requests = extractUserRequests([
+			customMessage(FRESH_AUDIT_RESTART_MESSAGE_TYPE, {
+				userRequests: [
+					{ text: "Original goal", truncatedChars: 5 },
+					{ text: "Original follow-up", images: 1 },
+					{ bad: 1 },
+				],
+			}),
+			customMessage("handoff", { userRequests: [{ text: "NOT_A_REQUEST" }] }),
+			entry(user("New request after restart")),
+		]);
+		expect(requests.entries).toEqual([
+			{ index: 1, carried: true, text: "Original goal", truncatedChars: 5 },
+			{ index: 2, carried: true, text: "Original follow-up", images: 1 },
+			{ index: 3, text: "New request after restart" },
+		]);
 	});
 
 	it("preserves tool call names, arguments, and paired outcomes plus user commands", () => {
@@ -193,7 +236,7 @@ describe("fresh-audit evidence bundle", () => {
 	it("extracts non-code artifact paths newest first from arguments, results, and file mentions", () => {
 		const paths = extractArtifactPaths([
 			...sampleEntries(),
-			entry(toolResult("other", "fetch", "see https://example.com/remote.png and ./notes/plan.md")),
+			entry(toolResult("other", "fetch", "see https://example.com/remote.png and (`./notes/plan.md`).")),
 			entry({ role: "fileMention", files: [{ path: "docs/brief.pdf", content: "" }], timestamp: 6 } as AgentMessage),
 		]);
 		expect(paths).toEqual([
@@ -202,6 +245,16 @@ describe("fresh-audit evidence bundle", () => {
 			{ path: "out/report.pdf", source: "tool_result", tool: "bash" },
 			{ path: "charts/summary.png", source: "tool_argument", tool: "read" },
 		]);
+	});
+
+	it("scans huge tool output linearly and ignores oversized tokens", () => {
+		const blob = "a".repeat(200_000);
+		const started = performance.now();
+		const paths = extractArtifactPaths([
+			entry(toolResult("big", "bash", `${blob} ${"b".repeat(50_000)}.png out/real.png`)),
+		]);
+		expect(performance.now() - started).toBeLessThan(1_000);
+		expect(paths).toEqual([{ path: "out/real.png", source: "tool_result", tool: "bash" }]);
 	});
 
 	it("annotates whether referenced artifact paths exist", async () => {
@@ -233,6 +286,29 @@ describe("fresh-audit evidence bundle", () => {
 		expect(hashEvidenceBundle(first.bundle)).toBe(first.bundleHash);
 		const changed = buildEvidenceBundle({ ...input, workspace: { kind: "git_error", message: "boom" } });
 		expect(changed.bundleHash).not.toBe(first.bundleHash);
+		expect(changed.evidenceHash).not.toBe(first.evidenceHash);
+	});
+
+	it("keeps the evidence hash stable across sessions and focus while the bundle hash changes", () => {
+		const input = { cwd: "/work", entries: sampleEntries(), workspace: NOT_GIT, artifactPaths: [] };
+		const a = buildEvidenceBundle({ ...input, sessionId: "s1" });
+		const b = buildEvidenceBundle({ ...input, sessionId: "s2", userFocus: "check the premise" });
+		expect(b.evidenceHash).toBe(a.evidenceHash);
+		expect(b.bundleHash).not.toBe(a.bundleHash);
+	});
+
+	it("hashes a bundle identically after a JSON round-trip, even with undefined array items", () => {
+		const { bundle, bundleHash } = buildEvidenceBundle({
+			sessionId: "s1",
+			cwd: "/work",
+			entries: [
+				entry(user("go")),
+				entry(assistant([{ type: "toolCall", id: "u", name: "edit", arguments: { edits: [undefined, 1] } }])),
+			],
+			workspace: NOT_GIT,
+			artifactPaths: [],
+		});
+		expect(hashEvidenceBundle(JSON.parse(JSON.stringify(bundle)))).toBe(bundleHash);
 	});
 
 	it("records prior audit delta metadata for audit-on-audit loop detection", () => {
