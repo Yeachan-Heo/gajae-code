@@ -436,6 +436,7 @@ import { resolveMemoryBackendId } from "../memory-backend/resolve";
 import { createMemoryBackendService } from "../memory-backend/service";
 import type { MemoryBackend } from "../memory-backend/types";
 import { applyGpt62OverlayToSystemPrompt } from "../model-overlays/gpt-6-2-astra-sol";
+import { isGpt62Model } from "../model-overlays/gpt-6-2-astra-sol/model-matchers";
 import {
 	BrokerWorkflowGateEmitter,
 	FileGateStore,
@@ -18913,21 +18914,24 @@ export class AgentSession {
 					} else {
 						this.agent.setSystemPrompt(beforeAgentStartSystemPrompt);
 					}
-					// Apply GPT-6.2 Astra/Sol overlay if model matches (temporary 6.2-only feature)
-					const currentPrompt = this.agent.state.systemPrompt;
-					// Both extension metadata and registry kind use the SDK's canonical
-					// taskDepth/parentTaskPrefix/currentAgentType classification.
-					const sessionKind =
-						this.#extensionRunner?.createContext().sessionMetadata?.kind ??
-						this.#agentRegistry?.get(this.#agentId ?? "")?.kind;
-					const withOverlay = applyGpt62OverlayToSystemPrompt(
-						currentPrompt,
-						this.agent.state.model,
-						sessionKind ? sessionKind === "sub" : this.taskDepth > 0,
-						this.getActiveToolNames(),
-					);
-					if (withOverlay !== currentPrompt) {
-						this.agent.setSystemPrompt(withOverlay);
+					// Non-target sessions must not read overlay context or tool metadata.
+					const overlayModel = this.agent.state.model;
+					if (overlayModel && isGpt62Model(overlayModel)) {
+						const currentPrompt = this.agent.state.systemPrompt;
+						// Both extension metadata and registry kind use the SDK's canonical
+						// taskDepth/parentTaskPrefix/currentAgentType classification.
+						const sessionKind =
+							this.#extensionRunner?.createContext().sessionMetadata?.kind ??
+							this.#agentRegistry?.get(this.#agentId ?? "")?.kind;
+						const withOverlay = applyGpt62OverlayToSystemPrompt(
+							currentPrompt,
+							overlayModel,
+							sessionKind ? sessionKind === "sub" : this.taskDepth > 0,
+							this.getActiveToolNames(),
+						);
+						if (withOverlay !== currentPrompt) {
+							this.agent.setSystemPrompt(withOverlay);
+						}
 					}
 					const fileMentions = extractFileMentions(effectivePrompt);
 					if (fileMentions.length > 0) {
