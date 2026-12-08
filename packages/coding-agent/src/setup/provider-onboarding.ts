@@ -44,6 +44,7 @@ interface ModelRegistryModule {
 
 interface ConfigValueResolverModule {
 	resolveConfigValue(config: string, cacheScope?: string): Promise<string | undefined>;
+	resolveApiKeyConfigValue(config: string, cacheScope?: string): Promise<string | undefined>;
 }
 
 // The models-config validator and loader live in model-registry, which is
@@ -442,13 +443,34 @@ async function countStoredApiKeyCredentials(store: ProviderSetupCredentialStore,
 }
 
 /**
- * A credential value may reach the network only when the runtime resolver has
- * produced it: empty values and values that are still `!` references are
- * unresolved and must be treated as absent.
+ * Whether an HTTP `Authorization: Bearer` header can carry the API key: no C0/C1 control
+ * characters and accepted by the runtime `Headers` constructor.
  */
-function sanitizeResolvedCredentialValue(value: string | undefined): string | undefined {
-	const trimmed = value?.trim();
-	if (!trimmed || trimmed.startsWith("!")) return undefined;
+function isHeaderCompatibleApiKey(key: string): boolean {
+	if (/[\u0000-\u001f\u007f-\u009f]/.test(key)) return false;
+	try {
+		new Headers({ authorization: `Bearer ${key}` });
+		return true;
+	} catch {
+		return false;
+	}
+}
+
+/**
+ * A credential value may reach the network only when the runtime resolver has
+ * produced a header-compatible value: empty values, header-incompatible strings
+ * (C0/C1 controls or non-Latin-1), and raw `!` command references returned
+ * unchanged by a passthrough resolver (`unresolvedCommandReferences`) are
+ * treated as absent, while validly resolved credentials beginning with `!`
+ * remain accepted.
+ */
+function sanitizeResolvedCredentialValue(
+	value: string | undefined,
+	unresolvedCommandReferences?: ReadonlySet<string>,
+): string | undefined {
+	if (value === undefined) return undefined;
+	const trimmed = value.trim();
+	if (!trimmed || !isHeaderCompatibleApiKey(value) || unresolvedCommandReferences?.has(trimmed)) return undefined;
 	return trimmed;
 }
 
@@ -485,10 +507,12 @@ async function resolveStoredApiKeyValue(
 		// have; the remaining shape is the runtime's env-name-or-literal rule.
 		resolved = raw.startsWith("!") ? undefined : process.env[raw] || raw;
 	}
-	const value = resolved?.trim();
+	const unresolvedCommandReferences = new Set(
+		rows.map(entry => entry.credential.key.trim()).filter(key => key.startsWith("!")),
+	);
 	// Defense in depth for every store provenance: a resolver that returns the
-	// reference unchanged has not resolved it.
-	return sanitizeResolvedCredentialValue(value);
+	// reference unchanged or yields a header-incompatible value is treated as absent.
+	return sanitizeResolvedCredentialValue(resolved, unresolvedCommandReferences);
 }
 
 /**
@@ -497,8 +521,8 @@ async function resolveStoredApiKeyValue(
  * request time (the default resolver treats a `!<command>` value as a literal).
  */
 async function createOwnedCredentialStore(): Promise<AuthStorageImpl> {
-	const { resolveConfigValue } = await loadConfigValueResolverModule();
-	return AuthStorageImpl.create(getAgentDbPath(), { configValueResolver: resolveConfigValue });
+	const { resolveApiKeyConfigValue } = await loadConfigValueResolverModule();
+	return AuthStorageImpl.create(getAgentDbPath(), { configValueResolver: resolveApiKeyConfigValue });
 }
 
 /**
@@ -511,7 +535,9 @@ async function createOwnedCredentialStore(): Promise<AuthStorageImpl> {
 async function resolveLiteralApiKeyForProbe(value: string): Promise<string | undefined> {
 	const { resolveConfigValue } = await loadConfigValueResolverModule();
 	try {
-		return sanitizeResolvedCredentialValue(await resolveConfigValue(value));
+		const trimmedRef = value.trim();
+		const unresolvedCommandReferences = trimmedRef.startsWith("!") ? new Set([trimmedRef]) : undefined;
+		return sanitizeResolvedCredentialValue(await resolveConfigValue(value), unresolvedCommandReferences);
 	} catch {
 		return undefined;
 	}
@@ -1285,13 +1311,17 @@ export async function probeOpenAIModelsList(input: ProviderDiscoveryProbeInput):
 	// Rotating reader (same as the model registry): an agent-.env credential
 	// rotated or removed after startup must be honored live, not served from
 	// the import-time snapshot.
-	const apiKey = input.apiKeyEnv ? $rotatingCredentialEnv(input.apiKeyEnv)?.trim() : input.apiKey?.trim();
+	const rawApiKey = input.apiKeyEnv ? $rotatingCredentialEnv(input.apiKeyEnv) : input.apiKey;
+	const apiKey = rawApiKey?.trim();
 	if (!apiKey) {
 		throw new Error(
 			input.apiKeyEnv
 				? `Discovery needs ${input.apiKeyEnv} set in the trusted environment before ${endpoint} can be probed.`
 				: `Discovery needs an API key before ${endpoint} can be probed.`,
 		);
+	}
+	if (!isHeaderCompatibleApiKey(rawApiKey!)) {
+		throw new Error(`Model discovery failed for ${endpoint}: the API key is not a valid HTTP header value.`);
 	}
 	const headers: Record<string, string> = {};
 	let response: Response;

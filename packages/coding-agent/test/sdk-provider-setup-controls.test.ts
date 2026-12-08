@@ -11,7 +11,7 @@ import type { ConfigFile } from "@gajae-code/coding-agent/config/config-file";
 import * as fileLock from "@gajae-code/coding-agent/config/file-lock";
 import { ModelRegistry, ModelsConfigFile } from "@gajae-code/coding-agent/config/model-registry";
 import type { ModelProfileConfig, ModelsConfig } from "@gajae-code/coding-agent/config/models-config-schema";
-import { resolveConfigValue } from "@gajae-code/coding-agent/config/resolve-config-value";
+import { resolveApiKeyConfigValue } from "@gajae-code/coding-agent/config/resolve-config-value";
 import { Settings } from "@gajae-code/coding-agent/config/settings";
 import {
 	PROVIDER_ENDPOINT_PROVIDERS,
@@ -86,7 +86,7 @@ describe("SDK secure-local provider setup controls", () => {
 		dir = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-sdk-provider-setup-"));
 		modelsPath = path.join(dir, "models.yml");
 		// The SDK session's store resolves `!command` keys the same way.
-		auth = await AuthStorage.create(path.join(dir, "auth.db"), { configValueResolver: resolveConfigValue });
+		auth = await AuthStorage.create(path.join(dir, "auth.db"), { configValueResolver: resolveApiKeyConfigValue });
 		registry = new ModelRegistry(auth, modelsPath, Settings.isolated());
 		session = new AgentSession({
 			agent: new Agent({ initialState: { systemPrompt: ["Test"], tools: [], messages: [] } }),
@@ -779,7 +779,7 @@ describe("SDK secure-local provider setup controls", () => {
 				return typeof value === "function" ? value.bind(target) : value;
 			},
 		});
-		const brokerAuth = new AuthStorage(snapshotStore, { configValueResolver: resolveConfigValue });
+		const brokerAuth = new AuthStorage(snapshotStore, { configValueResolver: resolveApiKeyConfigValue });
 		await brokerAuth.reload();
 		const brokerRegistry = new ModelRegistry(brokerAuth, modelsPath, Settings.isolated(), {
 			automaticRefresh: false,
@@ -1783,7 +1783,9 @@ describe("SDK secure-local provider setup controls", () => {
 		restore.push(() => resolveSpy.mockRestore());
 		await auth.set("vllm", { type: "api_key", key: "!true" });
 		// A peer replaces it with a working command key just after this call took the lock.
-		const peer = await AuthStorage.create(path.join(dir, "auth.db"), { configValueResolver: resolveConfigValue });
+		const peer = await AuthStorage.create(path.join(dir, "auth.db"), {
+			configValueResolver: resolveApiKeyConfigValue,
+		});
 		restore.push(() => peer.close());
 		const reload = auth.reload.bind(auth);
 		const reloadSpy = spyOn(auth, "reload").mockImplementationOnce(async () => {
@@ -2289,6 +2291,208 @@ describe("SDK secure-local provider setup controls", () => {
 			for (const leaked of [dir, ".lock", "test-key-lock-distinction"]) {
 				expect(contentionText).not.toContain(leaked);
 			}
+		}
+	});
+
+	it("refuses header-incompatible API keys before any network probe or write", async () => {
+		const live = modelsServer(["local-model"]);
+		try {
+			for (const apiKey of ["sk-bad-\u200bzwsp", "sk-bad-한글", "sk-bad-\u0085c1", "sk-bad-\u0100non-latin1"]) {
+				await expect(
+					controls.execute("provider.preset.add", { presetId: "minimax", apiKey }),
+				).rejects.toMatchObject({
+					code: "invalid_input",
+					message: "The API key is malformed.",
+				});
+				await expect(
+					controls.execute("provider.custom.add", {
+						id: "custom-static",
+						compatibility: "openai",
+						baseUrl: "https://example.test/v1",
+						apiKey,
+						models: ["m"],
+					}),
+				).rejects.toMatchObject({
+					code: "invalid_input",
+					message: "The API key is malformed.",
+				});
+				await expect(
+					controls.execute("provider.custom.add", {
+						id: "custom-discover",
+						compatibility: "openai",
+						baseUrl: live.baseUrl,
+						apiKey,
+						discover: true,
+					}),
+				).rejects.toMatchObject({
+					code: "invalid_input",
+					message: "The API key is malformed.",
+				});
+			}
+			expect(live.seen).toEqual([]);
+			expect(auth.get("minimax-code")).toBeUndefined();
+			expect(auth.get("custom-static")).toBeUndefined();
+			expect(auth.get("custom-discover")).toBeUndefined();
+			expect(await Bun.file(modelsPath).exists()).toBe(false);
+
+			// Valid printable Latin-1 keys remain accepted, matching auth.apiKey.store.
+			expect(
+				await controls.execute("provider.preset.add", { presetId: "minimax", apiKey: "sk-latin1-\u00e9" }),
+			).toMatchObject({ provider: "minimax-code", saved: true, credential: "stored" });
+			expect(
+				await controls.execute("provider.custom.add", {
+					id: "custom-latin1",
+					compatibility: "openai",
+					baseUrl: live.baseUrl,
+					apiKey: "sk-latin1-\u00ff",
+					discover: true,
+				}),
+			).toMatchObject({ provider: "custom-latin1", saved: true, credential: "stored" });
+		} finally {
+			live.server.stop(true);
+		}
+	});
+
+	it("refuses environment-name references that resolve to header-incompatible or malformed keys", async () => {
+		const live = modelsServer(["local-model"]);
+		const badEnvName = "GJC_TEST_BAD_HEADER_API_KEY";
+		const goodEnvName = "GJC_TEST_GOOD_HEADER_API_KEY";
+		const prevBad = process.env[badEnvName];
+		const prevGood = process.env[goodEnvName];
+		try {
+			for (const badValue of [
+				"sk-env-\u200bzwsp",
+				"sk-env-한글",
+				"sk-env-\u0085c1",
+				"sk-env-\u0100non-latin1",
+				"sk-env-\nnewline",
+				"   ",
+			]) {
+				process.env[badEnvName] = badValue;
+				await expect(
+					controls.execute("provider.preset.add", { presetId: "minimax", apiKey: badEnvName }),
+				).rejects.toMatchObject({
+					code: "invalid_input",
+					message: "The API key is malformed.",
+				});
+				await expect(
+					controls.execute("provider.custom.add", {
+						id: "custom-env-static",
+						compatibility: "openai",
+						baseUrl: "https://example.test/v1",
+						apiKey: badEnvName,
+						models: ["m"],
+					}),
+				).rejects.toMatchObject({
+					code: "invalid_input",
+					message: "The API key is malformed.",
+				});
+				await expect(
+					controls.execute("provider.custom.add", {
+						id: "custom-env-discover",
+						compatibility: "openai",
+						baseUrl: live.baseUrl,
+						apiKey: badEnvName,
+						discover: true,
+					}),
+				).rejects.toMatchObject({
+					code: "invalid_input",
+					message: "The API key is malformed.",
+				});
+			}
+
+			// Env-backed preset add without an explicit apiKey also rejects a header-incompatible preset env value.
+			process.env.MINIMAX_CODE_API_KEY = "sk-env-\u200bzwsp";
+			await expect(controls.execute("provider.preset.add", { presetId: "minimax" })).rejects.toMatchObject({
+				code: "invalid_input",
+				message: "The API key is malformed.",
+			});
+			delete process.env.MINIMAX_CODE_API_KEY;
+
+			expect(live.seen).toEqual([]);
+			expect(auth.get("minimax-code")).toBeUndefined();
+			expect(auth.get("custom-env-static")).toBeUndefined();
+			expect(auth.get("custom-env-discover")).toBeUndefined();
+			expect(await Bun.file(modelsPath).exists()).toBe(false);
+
+			// Valid environment-name reference succeeds, and if that env var later changes to a
+			// header-incompatible value, saved-credential resolution refuses to return it.
+			process.env[goodEnvName] = "sk-env-valid";
+			expect(
+				await controls.execute("provider.custom.add", {
+					id: "custom-env-valid",
+					compatibility: "openai",
+					baseUrl: live.baseUrl,
+					apiKey: goodEnvName,
+					discover: true,
+				}),
+			).toMatchObject({ provider: "custom-env-valid", saved: true, credential: "stored" });
+			expect(live.seen).toEqual(["/v1/models Bearer sk-env-valid"]);
+			expect(await auth.peekApiKey("custom-env-valid")).toBe("sk-env-valid");
+			expect(await auth.getApiKey("custom-env-valid")).toBe("sk-env-valid");
+
+			process.env[goodEnvName] = "sk-env-\u200bmutated";
+			expect(await auth.peekApiKey("custom-env-valid")).toBeUndefined();
+			expect(await auth.getApiKey("custom-env-valid")).toBeUndefined();
+
+			// Valid header-compatible keys beginning with `!` resolved from an env-name reference or
+			// an existing stored `!command` credential remain accepted across setup and resolution.
+			process.env[goodEnvName] = "!token-env-valid";
+			expect(
+				await controls.execute("provider.preset.add", { presetId: "minimax", apiKey: goodEnvName }),
+			).toMatchObject({ provider: "minimax-code", saved: true, credential: "stored" });
+			expect(
+				await controls.execute("provider.custom.add", {
+					id: "custom-env-bang-static",
+					compatibility: "openai",
+					baseUrl: "https://example.test/v1",
+					apiKey: goodEnvName,
+					models: ["m"],
+				}),
+			).toMatchObject({ provider: "custom-env-bang-static", saved: true, credential: "stored" });
+			expect(
+				await controls.execute("provider.custom.add", {
+					id: "custom-env-bang-discover",
+					compatibility: "openai",
+					baseUrl: live.baseUrl,
+					apiKey: goodEnvName,
+					discover: true,
+				}),
+			).toMatchObject({ provider: "custom-env-bang-discover", saved: true, credential: "stored" });
+			expect(live.seen).toContain("/v1/models Bearer !token-env-valid");
+			expect(await auth.peekApiKey("custom-env-bang-discover")).toBe("!token-env-valid");
+			expect(await auth.getApiKey("custom-env-bang-discover")).toBe("!token-env-valid");
+
+			await auth.set("minimax-code", { type: "api_key", key: "!printf %s '!token-cmd-valid'" });
+			expect(await auth.peekApiKey("minimax-code")).toBe("!token-cmd-valid");
+			expect(await auth.getApiKey("minimax-code")).toBe("!token-cmd-valid");
+			expect(
+				await controls.execute("provider.preset.add", {
+					presetId: "minimax",
+					replace: true,
+				}),
+			).toMatchObject({ provider: "minimax-code", saved: true, credential: "stored" });
+
+			// After a stored env-name key rotates to a malformed value, a keyless preset add
+			// must not treat the unusable stored row as a valid kept key.
+			await auth.set("minimax-code", { type: "api_key", key: goodEnvName });
+			process.env[goodEnvName] = "sk-env-\u200brotated-bad";
+			delete process.env.MINIMAX_CODE_API_KEY;
+			await expect(
+				controls.execute("provider.preset.add", {
+					presetId: "minimax",
+					replace: true,
+				}),
+			).rejects.toMatchObject({
+				code: "invalid_input",
+				message: "This preset needs an API key.",
+			});
+		} finally {
+			live.server.stop(true);
+			if (prevBad === undefined) delete process.env[badEnvName];
+			else process.env[badEnvName] = prevBad;
+			if (prevGood === undefined) delete process.env[goodEnvName];
+			else process.env[goodEnvName] = prevGood;
 		}
 	});
 });

@@ -35,6 +35,37 @@ export async function resolveConfigValue(config: string, cacheScope?: string): P
 	return envValue || config;
 }
 
+/**
+ * Whether an HTTP `Authorization: Bearer` header can carry the API key: no C0/C1 control
+ * characters and accepted by the runtime `Headers` constructor.
+ */
+export function isHeaderCompatibleApiKey(key: string): boolean {
+	if (/[\u0000-\u001f\u007f-\u009f]/.test(key)) return false;
+	try {
+		new Headers({ authorization: `Bearer ${key}` });
+		return true;
+	} catch {
+		return false;
+	}
+}
+
+/**
+ * Resolve a stored API key config value (`!command`, environment variable name, or literal)
+ * while enforcing header compatibility. Command syntax is determined from the raw stored
+ * reference in `resolveConfigValue`; resolved values that begin with `!` are accepted as long
+ * as they are non-empty and header-compatible. Returns `undefined` when resolution fails, or
+ * when the effective value is empty or cannot be carried in an HTTP Authorization header.
+ */
+export async function resolveApiKeyConfigValue(config: string, cacheScope?: string): Promise<string | undefined> {
+	const resolved = await resolveConfigValue(config, cacheScope);
+	if (resolved === undefined) return undefined;
+	const trimmed = resolved.trim();
+	if (!trimmed || !isHeaderCompatibleApiKey(resolved)) {
+		return undefined;
+	}
+	return resolved;
+}
+
 async function executeCommand(commandConfig: string, cacheScope?: string): Promise<string | undefined> {
 	const cacheKey = cacheScope === undefined ? commandConfig : `${cacheScope}\u0000${commandConfig}`;
 	const cached = commandResultCache.get(cacheKey);
