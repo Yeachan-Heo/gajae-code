@@ -215,7 +215,7 @@ describe("Semaphore respects lowered limits on release", () => {
 	});
 });
 
-describe.skip("Semaphore unlimited transition accounting", () => {
+describe("Semaphore unlimited transition accounting", () => {
 	it("should preserve accounting when switching from limited to unlimited to limited", async () => {
 		const sem = new Semaphore(2);
 
@@ -252,20 +252,20 @@ describe.skip("Semaphore unlimited transition accounting", () => {
 		await new Promise(resolve => setTimeout(resolve, 50));
 		expect(newAcquired).toBe(false);
 
-		// Release to bring active count down
+		// Release to bring active count down (need 3 releases: 2 initial holders + 1 waiter)
+		sem.release();
 		sem.release();
 		sem.release();
 
-		// Now one slot should be available
+		// Now new should be able to acquire
 		await newPromise;
 		expect(newAcquired).toBe(true);
 
 		// Cleanup
 		sem.release();
-		sem.release();
 	});
 
-	it.skip("should not leave stale accounting when switching unlimited modes", async () => {
+	it("should not leave stale accounting when switching unlimited modes", async () => {
 		const sem = new Semaphore(2);
 
 		// Acquire both slots
