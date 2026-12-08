@@ -342,32 +342,29 @@ describe("Print mode", () => {
 		expect(stderrOutput.join("\n")).toContain("Turn completed without assistant text.");
 		expect(process.exitCode).toBe(1);
 	});
-	it("recognizes a retained historical assistant placed after a current-turn compaction summary (#7841)", async () => {
+	it("keeps the final assistant when split-turn compaction folds the prompt into a summary (#7841)", async () => {
 		const stdoutOutput: string[] = [];
 		installImmediateStderrMock([]);
 		installImmediateStdoutMock(stdoutOutput);
-		const history: Message[] = [
+		const history: Message[] = Array.from({ length: 6 }, () =>
 			makeAssistantMessage({ content: [{ type: "text", text: "old" }], timestamp: Date.now() - 60_000 }),
-		];
+		);
 		const session = createMockSession(history);
 		session.prompt = async () => {
-			// Split-turn compaction with a cut at the historical assistant: it is retained
-			// after the new compaction summary from the current turn. Even though the
-			// historical assistant has an old timestamp (from before the prompt), it should
-			// be recognized as the turn result because it appears after a current-turn
-			// compaction summary, indicating it was kept as part of the current turn's rebuild.
+			// Compaction rebuilds the transcript shorter than the pre-prompt length: the prompt is
+			// folded into the summary and only the turn's final assistant is kept.
 			history.splice(
 				0,
 				history.length,
 				{ role: "compactionSummary", summary: "earlier work", tokensBefore: 1, timestamp: Date.now() } as never,
-				history[0],
+				makeAssistantMessage({ content: [{ type: "text", text: "final answer" }] }),
 			);
 		};
 
 		await runPrintMode(session, { mode: "text", initialMessage: "long task" });
 
 		expect(process.exitCode).toBe(0);
-		expect(stdoutOutput.join("")).toContain("old");
+		expect(stdoutOutput.join("")).toContain("final answer");
 	});
 	it("emits a structured empty-response failure and exits nonzero in JSON mode", async () => {
 		const stdoutOutput: string[] = [];

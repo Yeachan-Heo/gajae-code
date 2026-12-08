@@ -86,47 +86,13 @@ export function resolvePrintTerminalDisposition(
 	turnStartedAt?: number,
 ): PrintTerminalDisposition | undefined {
 	if (!submittedPrompt) return undefined;
-	// Identify the turn by assistant timestamps and compaction boundaries: compaction
+	// Identify the turn by assistant timestamps, not by a transcript index: compaction
 	// during the prompt rebuilds the message list (possibly folding the prompt into a
 	// summary), which invalidates any index captured before the prompt started.
-	// A compactionSummary at or after turnStartedAt marks the boundary of the current
-	// turn's rebuild, so only consider assistants created after such a summary (or if
-	// no current-turn summary exists, use timestamp comparison).
-	// Find the last compactionSummary that was created during or after the turn started.
-	// If found, only consider assistants after it; this ensures we don't mistake
-	// historical assistants retained during compaction for current-turn results.
-	let lastCurrentTurnSummaryIndex: number | undefined;
-	if (turnStartedAt !== undefined) {
-		for (let i = messages.length - 1; i >= 0; i--) {
-			const message = messages[i];
-			if (
-				message.role === "compactionSummary" &&
-				(message as unknown as { timestamp?: number }).timestamp >= turnStartedAt
-			) {
-				lastCurrentTurnSummaryIndex = i;
-				break;
-			}
-		}
-	}
-	// Find the last assistant in the range after any current-turn compaction summary,
-	// or matching the timestamp criteria if no current-turn summary exists.
-	let lastAssistant: AssistantMessage | undefined;
-	for (let i = messages.length - 1; i >= 0; i--) {
-		const message = messages[i];
-		if (message.role !== "assistant") continue;
-		// If we found a current-turn compaction summary, only consider assistants after it.
-		if (lastCurrentTurnSummaryIndex !== undefined && i <= lastCurrentTurnSummaryIndex) continue;
-		// If no current-turn summary, use timestamp comparison.
-		if (
-			lastCurrentTurnSummaryIndex === undefined &&
-			turnStartedAt !== undefined &&
-			message.timestamp < turnStartedAt
-		) {
-			continue;
-		}
-		lastAssistant = message as AssistantMessage;
-		break;
-	}
+	const lastAssistant = messages.findLast(
+		(message): message is AssistantMessage =>
+			message.role === "assistant" && (turnStartedAt === undefined || message.timestamp >= turnStartedAt),
+	);
 	if (!lastAssistant) return { status: "failure", error: EMPTY_TURN_ERROR };
 	if (
 		(lastAssistant.stopReason === "error" || lastAssistant.stopReason === "aborted") &&
