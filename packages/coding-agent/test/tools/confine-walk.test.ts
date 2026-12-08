@@ -9,6 +9,7 @@ import * as pathUtils from "@gajae-code/coding-agent/tools/path-utils";
 import { SearchTool } from "@gajae-code/coding-agent/tools/search";
 import { WorkspaceConfinement } from "@gajae-code/coding-agent/tools/workspace-confine";
 import { confinedGlob, confinedGrep } from "../../src/tools/confine-walk";
+import { swapAfterCheck } from "../helpers/confine-swap";
 
 function text(result: { content: Array<{ type: string; text?: string }> }): string {
 	return result.content.map(part => (part.type === "text" ? (part.text ?? "") : "")).join("\n");
@@ -24,21 +25,6 @@ async function fixture() {
 	await fs.writeFile(path.join(inside, "inside-file.txt"), "needle inside\n");
 	await fs.writeFile(path.join(outside, "secret-file.txt"), "needle secret\n");
 	return { parent, root, inside, outside };
-}
-
-/** Let the tool's path check pass, then swap `inside` for a symlink to `outside`, as a racing shell would. */
-function swapAfterCheck(inside: string, outside: string): void {
-	const real = pathUtils.assertRealpathInsideActiveWorkspace;
-	let swapped = false;
-	vi.spyOn(pathUtils, "assertRealpathInsideActiveWorkspace").mockImplementation(async candidate => {
-		if (swapped) return;
-		await real(candidate);
-		if (path.resolve(candidate) === inside) {
-			swapped = true;
-			await fs.rename(inside, `${inside}-old`);
-			await fs.symlink(outside, inside);
-		}
-	});
 }
 
 function session(root: string): ToolSession {

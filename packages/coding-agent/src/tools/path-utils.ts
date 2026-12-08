@@ -4,6 +4,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import * as url from "node:url";
 import { isEnoent } from "@gajae-code/utils/fs-error";
+import { peekFile } from "@gajae-code/utils/peek-file";
 import { InternalUrlRouter } from "../internal-urls";
 import type { MCPManager } from "../runtime-mcp/manager";
 import { ToolError } from "./tool-errors";
@@ -51,6 +52,31 @@ export async function readFileTextInsideActiveWorkspace(absolutePath: string): P
 	const confinement = activeConfinement.getStore();
 	if (!confinement) return Bun.file(absolutePath).text();
 	return (await confinement.readFile(absolutePath)).toString("utf8");
+}
+
+/** Open an existing file for reading; confined sessions open it through the pinned walk. */
+export async function openFileInsideActiveWorkspace(absolutePath: string): Promise<fs.promises.FileHandle> {
+	const confinement = activeConfinement.getStore();
+	if (!confinement) return fs.promises.open(absolutePath, "r");
+	return confinement.openFile(absolutePath);
+}
+
+/** Return `op` of up to `maxBytes` from the start of a file; confined sessions read through the pinned walk. */
+export async function peekFileInsideActiveWorkspace<T>(
+	absolutePath: string,
+	maxBytes: number,
+	op: (header: Uint8Array) => T,
+): Promise<T> {
+	const confinement = activeConfinement.getStore();
+	if (!confinement) return peekFile(absolutePath, maxBytes, op);
+	const handle = await confinement.openFile(absolutePath);
+	try {
+		const buffer = Buffer.allocUnsafe(maxBytes);
+		const { bytesRead } = await handle.read(buffer, 0, maxBytes, 0);
+		return op(buffer.subarray(0, bytesRead));
+	} finally {
+		await handle.close();
+	}
 }
 
 /** Read a file's bytes; confined sessions read through the pinned walk. */

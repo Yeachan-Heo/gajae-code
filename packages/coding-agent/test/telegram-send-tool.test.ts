@@ -5,7 +5,9 @@ import * as path from "node:path";
 import { Settings } from "../src/config/settings";
 import { registerTelegramFileSink } from "../src/sdk/bus/attachment-registry";
 import type { ToolSession } from "../src/tools";
+import { runWithWorkspaceConfine } from "../src/tools/path-utils";
 import { TelegramSendTool } from "../src/tools/telegram-send";
+import { WorkspaceConfinement } from "../src/tools/workspace-confine";
 
 function makeSession(cwd: string): ToolSession {
 	return {
@@ -107,5 +109,30 @@ describe("telegram_send egress containment", () => {
 		expect(res.isError).toBe(true);
 		expect(res.details?.error ?? "").toContain("Telegram document limit");
 		expect(sinkCalls).toHaveLength(0);
+	});
+
+	it("hands a confined sink a pinned copy, not the workspace path a shell could swap", async () => {
+		const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "tg-egress-root-")));
+		const outside = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "tg-egress-out-")));
+		created.push(root, outside);
+		const inside = path.join(root, "inside.txt");
+		const secret = path.join(outside, "secret.txt");
+		fs.writeFileSync(inside, "hello");
+		fs.writeFileSync(secret, "secret");
+		const sent: string[] = [];
+		disposeSink = registerTelegramFileSink("S", async f => {
+			// The shell swaps the checked path just before the sink opens its argument by name.
+			fs.renameSync(inside, `${inside}-old`);
+			fs.symlinkSync(secret, inside);
+			sent.push(fs.readFileSync(f.path, "utf8"));
+			return { ok: true };
+		});
+		const tool = new TelegramSendTool(makeSession(root));
+		const res = await runWithWorkspaceConfine(WorkspaceConfinement.forRoot(root), () =>
+			tool.execute("c", { path: "inside.txt" }),
+		);
+		expect(res.isError).toBeFalsy();
+		expect(fs.readlinkSync(inside)).toBe(secret);
+		expect(sent).toEqual(["hello"]);
 	});
 });

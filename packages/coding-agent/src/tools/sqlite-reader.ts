@@ -1,4 +1,5 @@
 import type { Database, SQLQueryBindings } from "bun:sqlite";
+import { peekFileInsideActiveWorkspace } from "./path-utils";
 import { formatBytes, replaceTabs, truncateToWidth } from "./render-utils";
 import { ToolError } from "./tool-errors";
 
@@ -478,18 +479,12 @@ export function parseSqlitePathCandidates(filePath: string): SqlitePathCandidate
 
 export async function isSqliteFile(absolutePath: string): Promise<boolean> {
 	try {
-		const bytes = await Bun.file(absolutePath).slice(0, SQLITE_MAGIC.byteLength).bytes();
-		if (bytes.length !== SQLITE_MAGIC.byteLength) {
-			return false;
-		}
-
-		for (const [index, byte] of SQLITE_MAGIC.entries()) {
-			if (bytes[index] !== byte) {
-				return false;
-			}
-		}
-
-		return true;
+		return await peekFileInsideActiveWorkspace(
+			absolutePath,
+			SQLITE_MAGIC.byteLength,
+			bytes =>
+				bytes.length === SQLITE_MAGIC.byteLength && SQLITE_MAGIC.every((byte, index) => bytes[index] === byte),
+		);
 	} catch {
 		return false;
 	}

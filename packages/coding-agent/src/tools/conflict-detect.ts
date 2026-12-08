@@ -19,6 +19,7 @@
  */
 
 import type { ToolSession } from "./index";
+import { openFileInsideActiveWorkspace } from "./path-utils";
 import { ToolError } from "./tool-errors";
 
 const OURS_PREFIX = "<<<<<<<";
@@ -150,10 +151,24 @@ export async function scanFileForConflicts(
 	options: { maxBytes?: number } = {},
 ): Promise<{ blocks: ConflictBlock[]; scanTruncated: boolean }> {
 	const maxBytes = options.maxBytes ?? SCAN_FILE_DEFAULT_MAX_BYTES;
-	const file = Bun.file(absolutePath);
-	const size = file.size;
-	const truncated = size > maxBytes;
-	const bytes = truncated ? new Uint8Array(await file.slice(0, maxBytes).arrayBuffer()) : await file.bytes();
+	// One descriptor for size and bytes; a confined session opens it through the pinned walk.
+	const handle = await openFileInsideActiveWorkspace(absolutePath);
+	let bytes: Uint8Array;
+	let truncated: boolean;
+	try {
+		const { size } = await handle.stat();
+		truncated = size > maxBytes;
+		const buffer = Buffer.allocUnsafe(Math.min(size, maxBytes));
+		let filled = 0;
+		while (filled < buffer.byteLength) {
+			const { bytesRead } = await handle.read(buffer, filled, buffer.byteLength - filled, filled);
+			if (bytesRead === 0) break;
+			filled += bytesRead;
+		}
+		bytes = buffer.subarray(0, filled);
+	} finally {
+		await handle.close();
+	}
 	const text = new TextDecoder("utf-8", { fatal: false }).decode(bytes);
 	// `split("\n")` over a truncated read may leave a partial last line; the
 	// scanner already tolerates an unclosed opener, so no extra trimming.

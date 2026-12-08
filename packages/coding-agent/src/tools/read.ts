@@ -1,12 +1,19 @@
 import { Database } from "bun:sqlite";
-import * as fs from "node:fs/promises";
+import type * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type { AgentTool, AgentToolContext, AgentToolResult, AgentToolUpdateCallback } from "@gajae-code/agent-core";
 import type { ImageContent, TextContent } from "@gajae-code/ai/core";
 import type { SummaryResult } from "@gajae-code/natives";
 import type { Component } from "@gajae-code/tui";
 import { Text } from "@gajae-code/tui";
-import { getRemoteDir, logger, prompt, readImageMetadata, untilAborted } from "@gajae-code/utils";
+import {
+	DEFAULT_IMAGE_METADATA_HEADER_BYTES,
+	getRemoteDir,
+	logger,
+	parseImageMetadata,
+	prompt,
+	untilAborted,
+} from "@gajae-code/utils";
 import * as z from "zod/v4";
 import { isNotebookPath, readEditableNotebookText } from "../edit/notebook";
 import type { RenderResultOptions } from "../extensibility/custom-tools/types";
@@ -34,7 +41,7 @@ import { CachedOutputBlock } from "../tui/output-block";
 import { resolveFileDisplayMode } from "../utils/file-display-mode";
 import { MAX_IMAGE_INPUT_BYTES } from "../utils/image-limits";
 import { ImageInputTooLargeError, loadImageInput } from "../utils/image-loading";
-import { convertFileWithMarkit } from "../utils/markit";
+import { convertBufferWithMarkit, convertFileWithMarkit } from "../utils/markit";
 import { buildDirectoryTree, type DirectoryTree } from "../workspace-tree";
 import { type ArchiveReader, openArchive, parseArchivePathCandidates } from "./archive-reader";
 import {
@@ -72,6 +79,10 @@ import {
 	expandPath,
 	formatPathRelativeToCwd,
 	getActiveWorkspaceConfinement,
+	openFileInsideActiveWorkspace,
+	peekFileInsideActiveWorkspace,
+	readFileBytesInsideActiveWorkspace,
+	readFileTextInsideActiveWorkspace,
 	resolveReadPath,
 	splitInternalUrlSel,
 	splitPathAndSel,
@@ -485,18 +496,6 @@ function expandRangeWithContext(
 	};
 }
 
-async function readConfinedText(filePath: string): Promise<string> {
-	const confinement = getActiveWorkspaceConfinement();
-	if (!confinement) return Bun.file(filePath).text();
-	return (await confinement.readFile(filePath)).toString("utf8");
-}
-
-async function openReadHandle(filePath: string): Promise<fs.FileHandle> {
-	const confinement = getActiveWorkspaceConfinement();
-	if (!confinement) return fs.open(filePath, "r");
-	return confinement.openFile(filePath);
-}
-
 export async function streamLinesFromFile(
 	filePath: string,
 	startLine: number,
@@ -826,7 +825,7 @@ export async function streamLinesFromFile(
 	setupLineState();
 
 	try {
-		fileHandle = await openReadHandle(filePath);
+		fileHandle = await openFileInsideActiveWorkspace(filePath);
 		while (true) {
 			throwIfAborted(signal);
 			const { bytesRead } = await fileHandle.read(bufferChunk, 0, bufferChunk.length, null);
@@ -1973,7 +1972,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 		// Directional multi-range reads use the same materialized window oracle as
 		// ACP so each block has identical bytes, anchors, and cache entries.
 		if (direction !== "head") {
-			const diskText = await readConfinedText(absolutePath);
+			const diskText = await readFileTextInsideActiveWorkspace(absolutePath);
 			const result = this.#buildInMemoryMultiRangeResult(diskText, ranges, {
 				details: { resolvedPath: absolutePath, suffixResolution },
 				sourcePath: absolutePath,
@@ -2393,10 +2392,10 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 					code = await bridgePromise;
 				} catch (error) {
 					if (isClientAuthorityDenial(error)) throw error;
-					code = await readConfinedText(absolutePath);
+					code = await readFileTextInsideActiveWorkspace(absolutePath);
 				}
 			} else {
-				code = await readConfinedText(absolutePath);
+				code = await readFileTextInsideActiveWorkspace(absolutePath);
 			}
 			throwIfAborted(signal);
 			if (countTextLines(code) > MAX_SUMMARY_LINES) return null;
@@ -2760,7 +2759,11 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 			return this.#readFileConflicts(absolutePath, suffixResolution, signal, params.truncation);
 		}
 
-		const imageMetadata = await readImageMetadata(absolutePath);
+		const imageMetadata = await peekFileInsideActiveWorkspace(
+			absolutePath,
+			DEFAULT_IMAGE_METADATA_HEADER_BYTES,
+			parseImageMetadata,
+		);
 		const ext = path.extname(absolutePath).toLowerCase();
 		const mimeType = imageMetadata?.mimeType ?? (ext === ".svg" ? "image/svg+xml" : undefined);
 		const shouldConvertWithMarkit = CONVERTIBLE_EXTENSIONS.has(ext);
@@ -2846,7 +2849,10 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 				truncationDirection: direction,
 			});
 		} else if (shouldConvertWithMarkit) {
-			const result = await convertFileWithMarkit(absolutePath, signal);
+			// markit opens the path itself; a confined read hands it bytes from the pinned walk.
+			const result = getActiveWorkspaceConfinement()
+				? await convertBufferWithMarkit(await readFileBytesInsideActiveWorkspace(absolutePath), ext, signal)
+				: await convertFileWithMarkit(absolutePath, signal);
 			if (result.ok) {
 				const direction = resolveEffectiveDirection(params.truncation, "converted", this.session.settings);
 				const { offset, limit } = selToOffsetLimit(parsed);

@@ -20,7 +20,10 @@ import {
 	imageGenTool,
 	UnsupportedImageProviderError,
 } from "@gajae-code/coding-agent/tools/image-gen";
+import { runWithWorkspaceConfine } from "@gajae-code/coding-agent/tools/path-utils";
+import { WorkspaceConfinement } from "@gajae-code/coding-agent/tools/workspace-confine";
 import * as piUtils from "@gajae-code/utils";
+import { swapAfterCheck } from "../helpers/confine-swap";
 
 const originalFetch = global.fetch;
 const originalOpenRouterKey = Bun.env.OPENROUTER_API_KEY;
@@ -454,6 +457,37 @@ describe("imageGenTool", () => {
 			background: "opaque",
 			size: "1024x1024",
 		});
+	});
+	it("does not send a confined input image swapped for an outside symlink after its path check", async () => {
+		const parent = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "confine-image-gen-")));
+		const root = path.join(parent, "root");
+		const inside = path.join(root, "input.png");
+		const outside = path.join(parent, "secret.png");
+		await fs.mkdir(root);
+		await fs.writeFile(inside, Buffer.from("\x89PNG\r\n\x1a\ninside", "latin1"));
+		await fs.writeFile(outside, Buffer.from("\x89PNG\r\n\x1a\nsecret", "latin1"));
+		swapAfterCheck(inside, outside);
+		const { captured, run } = setupCodexImageGen(
+			"gpt-image-2",
+			["image"],
+			"",
+			() =>
+				new Response(JSON.stringify({ data: [{ b64_json: Buffer.from("fake").toString("base64") }] }), {
+					status: 200,
+					headers: { "content-type": "application/json" },
+				}),
+		);
+		try {
+			await expect(
+				runWithWorkspaceConfine(WorkspaceConfinement.forRoot(root), () =>
+					run({ subject: "edit this image", input: [{ path: inside }] }),
+				),
+			).rejects.toThrow(/outside the confined session root/);
+			expect(await fs.readlink(inside)).toBe(outside);
+			expect(captured.fetchCalls).toBe(0);
+		} finally {
+			await fs.rm(parent, { recursive: true, force: true });
+		}
 	});
 	it("sends GIF timing on a Codex image edit", async () => {
 		const gif = Buffer.from("GIF89a");

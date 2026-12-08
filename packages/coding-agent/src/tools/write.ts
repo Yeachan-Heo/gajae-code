@@ -29,6 +29,8 @@ import { type OutputMeta, outputMeta } from "./output-meta";
 import {
 	assertRealpathInsideActiveWorkspace,
 	formatPathRelativeToCwd,
+	getActiveWorkspaceConfinement,
+	readFileBytesInsideActiveWorkspace,
 	readFileTextInsideActiveWorkspace,
 } from "./path-utils";
 import { enforcePlanModeWrite, resolvePlanPath } from "./plan-mode-guard";
@@ -165,6 +167,17 @@ function parseSqliteWriteTarget(subPath: string, queryString: string): { table: 
 }
 
 /**
+ * Publish a rewritten archive. A confined session writes through the pinned walk, so a
+ * path a shell swapped for an outside symlink after the check fails instead of being
+ * followed; the pathname-based atomic writer would follow it.
+ */
+async function publishArchiveBytes(absolutePath: string, bytes: Uint8Array): Promise<void> {
+	const confinement = getActiveWorkspaceConfinement();
+	if (confinement) await confinement.writeFile(absolutePath, bytes);
+	else await writeFileAtomically(absolutePath, bytes);
+}
+
+/**
  * `new Database` follows symlinks. A lexical path inside the workspace can
  * still name a file outside it, so open only the real path that stays inside
  * the same session workspace an ordinary write resolves against.
@@ -275,7 +288,7 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 
 			if (resolvedArchivePath.exists) {
 				try {
-					const bytes = await Bun.file(resolvedArchivePath.absolutePath).bytes();
+					const bytes = await readFileBytesInsideActiveWorkspace(resolvedArchivePath.absolutePath);
 					const { unzipSync } = await loadFflate();
 					const existing = unzipSync(new Uint8Array(bytes));
 					for (const [entryPath, data] of Object.entries(existing)) {
@@ -291,7 +304,7 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 			try {
 				const { zipSync } = await loadFflate();
 				const zipBuffer = zipSync(zipEntries);
-				await writeFileAtomically(resolvedArchivePath.absolutePath, zipBuffer);
+				await publishArchiveBytes(resolvedArchivePath.absolutePath, zipBuffer);
 			} catch (error) {
 				throw new ToolError(formatFileWriteError(error, resolvedArchivePath.absolutePath, { destUnchanged: true }));
 			}
@@ -300,7 +313,7 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 			if (resolvedArchivePath.exists) {
 				let archive: Bun.Archive;
 				try {
-					archive = new Bun.Archive(await Bun.file(resolvedArchivePath.absolutePath).bytes());
+					archive = new Bun.Archive(await readFileBytesInsideActiveWorkspace(resolvedArchivePath.absolutePath));
 				} catch (error) {
 					throw new ToolError(error instanceof Error ? error.message : String(error));
 				}
@@ -322,7 +335,7 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 			try {
 				const archive = new Bun.Archive(archiveEntries);
 				const archiveBytes = await archive.bytes();
-				await writeFileAtomically(resolvedArchivePath.absolutePath, archiveBytes);
+				await publishArchiveBytes(resolvedArchivePath.absolutePath, archiveBytes);
 			} catch (error) {
 				throw new ToolError(formatFileWriteError(error, resolvedArchivePath.absolutePath, { destUnchanged: true }));
 			}
