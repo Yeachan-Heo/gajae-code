@@ -18,6 +18,7 @@ import { isSupportedHookEvent, renderHookModule } from "./hook-module";
 import { mapMcpEntry } from "./mcp-mapper";
 import { slugify } from "./skill-normalizer";
 import type { AdapterResult, ManualAction, MigrateAction, MigrateDestinations, MigrateWarning } from "./types";
+import { MIGRATE_SOURCES } from "./types";
 
 export interface PlanInput {
 	results: AdapterResult[];
@@ -951,34 +952,48 @@ export async function planMigration(input: PlanInput): Promise<PlanOutput> {
 					plannedAgents.set(collisionKey, { name, destination });
 					continue;
 				}
-
-				// Check for legacy protected-name file when protecting a name
-				if (protectedNameBefore && !exists) {
-					const legacyPath = path.join(input.destinations.agentsDir, `${protectedNameBefore}.md`);
-					try {
-						const legacyStat = await fs.lstat(legacyPath);
-						if (legacyStat.isFile() && !legacyStat.isSymbolicLink()) {
-							existingContent = await fs.readFile(legacyPath, "utf-8");
-							exists = true;
-						}
-					} catch {
-						// Legacy file doesn't exist, that's fine
-					}
-				}
 			}
 
 			if (exists && !input.force) {
-				// For non-force repairs of protected-name files, preserve the existing content
-				// and only update the name in the frontmatter.
-				if (protectedNameBefore && existingContent) {
-					const { frontmatter: existingFrontmatter, body } = parseFrontmatter(existingContent);
-					existingFrontmatter.name = name;
-					const preservedContent = `---\n${YAML.stringify(existingFrontmatter, null, 2).trimEnd()}\n---\n${body}`;
+				const { frontmatter: existingFrontmatter } = parseFrontmatter(existingContent ?? "", {
+					level: "off",
+				});
+				const existingName = typeof existingFrontmatter.name === "string" ? existingFrontmatter.name : "";
+				if (protectedNameBefore && PROTECTED_AGENT_NAMES.has(existingName.toLowerCase())) {
+					// Parse metadata strictly, but retain the body verbatim (including comments and whitespace).
+					const document = existingContent?.match(
+						/^(\uFEFF?---[ \t]*\r?\n)([\s\S]*?)(\r?\n---[ \t]*(?:\r?\n|$))([\s\S]*)$/,
+					);
+					let preservedContent: string;
+					try {
+						if (!document) throw new Error("missing frontmatter delimiters");
+						const metadata = YAML.parse(document[2]);
+						metadata.name = name;
+						preservedContent = `${document[1]}${YAML.stringify(metadata, null, 2).trimEnd()}${document[3]}${document[4]}`;
+					} catch {
+						actions.push({
+							...base,
+							operation: "fail",
+							status: "failed_invalid_destination",
+							reason: "agent destination has invalid frontmatter; restore the existing document or use --force",
+						});
+						plannedAgents.set(collisionKey, { name, destination });
+						continue;
+					}
 					actions.push({
 						...base,
 						operation: "update",
 						status: "updated",
+						reason: "repaired legacy protected-role frontmatter",
 						agent: { content: preservedContent },
+					});
+				} else if (protectedNameBefore && !existingName) {
+					actions.push({
+						...base,
+						operation: "fail",
+						status: "failed_invalid_destination",
+						reason:
+							"agent destination has missing or invalid identity; restore the existing document or use --force",
 					});
 				} else {
 					actions.push({ ...base, operation: "skip", status: "skipped_exists" });
@@ -995,13 +1010,13 @@ export async function planMigration(input: PlanInput): Promise<PlanOutput> {
 		}
 	}
 
-	// Issue #2: Scan for persisted protected-role files that weren't processed
-	// (e.g., from rejected unsupported-only sources or legacy protected names).
-	// These can shadow bundled roles at runtime.
+	// Rejected source candidates must not hide persisted legacy role overrides.
 	try {
-		const agentEntries = await fs
-			.readdir(input.destinations.agentsDir, { withFileTypes: true })
-			.catch(() => undefined);
+		const root = await fs.lstat(input.destinations.agentsDir);
+		const agentEntries =
+			root.isDirectory() && !root.isSymbolicLink()
+				? await fs.readdir(input.destinations.agentsDir, { withFileTypes: true })
+				: undefined;
 		if (agentEntries) {
 			for (const entry of agentEntries) {
 				if (!entry.isFile() || entry.isSymbolicLink() || !entry.name.endsWith(".md")) continue;
@@ -1017,32 +1032,17 @@ export async function planMigration(input: PlanInput): Promise<PlanOutput> {
 					const { frontmatter } = parseFrontmatter(content, { level: "off" });
 					const frontmatterName = typeof frontmatter.name === "string" ? frontmatter.name.trim() : "";
 
-					// Check if the frontmatter name is a protected role
+					// Only source-prefixed migration destinations are in scope, not user roles.
 					if (PROTECTED_AGENT_NAMES.has(frontmatterName.toLowerCase())) {
-						// Extract potential source from filename (e.g., "claude-code-executor" -> "claude-code")
 						const baseNameNoExt = entry.name.slice(0, -3);
-						let detectedSource: string | undefined;
-
-						// Try to find which source this came from by looking for the source prefix
-						for (const result of input.results) {
-							for (const candidate of result.agentCandidates) {
-								if (PROTECTED_AGENT_NAMES.has(candidate.name.toLowerCase())) {
-									const expectedName = `${candidate.source}-${candidate.name}`;
-									if (baseNameNoExt.toLowerCase() === expectedName.toLowerCase()) {
-										detectedSource = candidate.source;
-										break;
-									}
-								}
-							}
-						}
-
-						// If we found a source that claims this, it was already handled.
-						// Otherwise, it's a stale persisted protected override - report it.
-						if (!detectedSource) {
+						const source = MIGRATE_SOURCES.find(
+							source => baseNameNoExt.toLowerCase() === `${source}-${frontmatterName}`.toLowerCase(),
+						);
+						if (source) {
 							warnings.push({
-								source: "claude-code",
+								source,
 								type: "agent",
-								message: `Persisted protected-role agent "${baseNameNoExt}" (frontmatter name: "${frontmatterName}") may shadow the bundled ${frontmatterName} role; consider deleting ${entry.name}`,
+								message: `Persisted protected-role agent "${baseNameNoExt}" shadows the bundled ${frontmatterName} role; change its frontmatter name to "${baseNameNoExt}" while preserving its existing content`,
 							});
 						}
 					}

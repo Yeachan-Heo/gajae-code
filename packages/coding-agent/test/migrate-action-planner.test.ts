@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -80,9 +80,13 @@ async function writeDestSkill(slug: string, frontmatter: string): Promise<void> 
 	await fs.mkdir(dir, { recursive: true });
 	await fs.writeFile(path.join(dir, "SKILL.md"), `---\n${frontmatter}\n---\nbody`, "utf-8");
 }
-async function writeDestAgent(name: string, content: string): Promise<void> {
+async function writeDestAgentContent(name: string, content: string): Promise<void> {
 	await fs.mkdir(dest.agentsDir, { recursive: true });
 	await fs.writeFile(path.join(dest.agentsDir, `${name}.md`), content, "utf-8");
+}
+async function writeDestAgent(name: string, frontmatter: string): Promise<void> {
+	await fs.mkdir(dest.agentsDir, { recursive: true });
+	await fs.writeFile(path.join(dest.agentsDir, `${name}.md`), `---\n${frontmatter}\n---\nbody`, "utf-8");
 }
 
 describe("planMigration — MCP", () => {
@@ -671,7 +675,7 @@ describe("planMigration — agents", () => {
 	});
 
 	test("existing agent: skip without force, update with force", async () => {
-		await writeDestAgent("custom-executor", "---\nname: custom-executor\n---\nOld content");
+		await writeDestAgentContent("custom-executor", "---\nname: custom-executor\n---\nOld content");
 		const candidate = result({
 			agentCandidates: [agent("custom-executor", "---\nname: custom-executor\n---\nNew content")],
 		});
@@ -689,7 +693,7 @@ name: executor
 description: Original executor
 ---
 Customized prompt body with user edits`;
-		await writeDestAgent("executor", existingContent);
+		await writeDestAgentContent("claude-code-executor", existingContent);
 
 		// New import with same protected name but different content
 		const newContent = `---
@@ -749,6 +753,223 @@ New default prompt`;
 			});
 			expect(actions[0].warnings?.some(w => w.includes("renamed agent"))).toBe(true);
 		}
+	});
+});
+
+describe("planMigration — agents", () => {
+	test("fresh import is `imported` with prefixed name when protected-role collision", async () => {
+		const { actions } = await planMigration({
+			results: [
+				result({
+					agentCandidates: [agent("executor", `---\nname: executor\ndescription: An executor agent\n---\nbody`)],
+				}),
+			],
+			destinations: dest,
+			force: false,
+		});
+		expect(actions).toHaveLength(1);
+		// Should create with prefixed name to avoid shadowing bundled executor
+		expect(actions[0]).toMatchObject({
+			type: "agent",
+			name: "claude-code-executor",
+			operation: "create",
+			status: "imported",
+		});
+	});
+
+	test("existing agent with stale protected-role frontmatter is repaired on normal rerun", async () => {
+		// Simulate a base-version migration that created an agent file with protected-role name
+		await writeDestAgent("claude-code-executor", "name: executor\ndescription: Old executor agent\n");
+
+		// Run a normal (non-force) migration
+		const { actions } = await planMigration({
+			results: [
+				result({
+					agentCandidates: [agent("executor", `---\nname: executor\ndescription: New executor agent\n---\nbody`)],
+				}),
+			],
+			destinations: dest,
+			force: false,
+		});
+
+		expect(actions).toHaveLength(1);
+		// Should update the file to fix the protected-role frontmatter
+		expect(actions[0]).toMatchObject({
+			type: "agent",
+			name: "claude-code-executor",
+			operation: "update",
+			status: "updated",
+			reason: "repaired legacy protected-role frontmatter",
+		});
+
+		// Verify that the frontmatter is rewritten
+		const updateAction = actions[0];
+		if (updateAction.type === "agent" && updateAction.agent) {
+			const content = updateAction.agent.content;
+			const fm = content.split("---")[1]; // Extract frontmatter
+			// Should have the new name, not the old protected role name
+			expect(fm).toContain("name: claude-code-executor");
+			expect(fm).not.toContain("name: executor");
+		}
+	});
+
+	test("existing agent without protected-role frontmatter is skipped on normal rerun", async () => {
+		// Write an existing agent file with a non-protected name
+		await writeDestAgent("my-agent", "name: my-agent\ndescription: Custom agent\n");
+
+		// Run a normal migration
+		const { actions } = await planMigration({
+			results: [
+				result({
+					agentCandidates: [agent("my-agent", `---\nname: my-agent\ndescription: Custom agent\n---\nbody`)],
+				}),
+			],
+			destinations: dest,
+			force: false,
+		});
+
+		expect(actions).toHaveLength(1);
+		// Should skip the existing file
+		expect(actions[0]).toMatchObject({
+			type: "agent",
+			name: "my-agent",
+			operation: "skip",
+			status: "skipped_exists",
+		});
+	});
+});
+
+describe("legacy agent repair regressions", () => {
+	test("identity repair preserves CRLF body whitespace and comments", async () => {
+		const body = "\r\n  Customized prompt  \r\n<!-- keep this -->\r\n\r\n";
+		await writeDestAgentContent(
+			"claude-code-executor",
+			`\uFEFF---\r\nname: executor\r\ndescription: custom\r\n---\r\n${body}`,
+		);
+		const planned = await planMigration({
+			results: [result({ agentCandidates: [agent("executor")] })],
+			destinations: dest,
+			force: false,
+		});
+		expect(planned.actions[0]).toMatchObject({ operation: "update" });
+		expect(planned.actions[0].agent?.content.endsWith(`---\r\n${body}`)).toBe(true);
+		expect(planned.actions[0].agent?.content).toContain("description: custom");
+	});
+
+	test("repair refuses destination symlinks introduced after planning", async () => {
+		await writeDestAgentContent("claude-code-executor", "---\nname: executor\n---\nOriginal");
+		const destination = path.join(dest.agentsDir, "claude-code-executor.md");
+		const outside = path.join(tmp, "outside.md");
+		await fs.writeFile(outside, "Outside content");
+		const planned = await planMigration({
+			results: [result({ agentCandidates: [agent("executor")] })],
+			destinations: dest,
+			force: false,
+		});
+		await fs.unlink(destination);
+		await fs.symlink(outside, destination);
+		expect((await executeActions(planned.actions, { project: true }))[0].status).toBe("failed_io");
+		expect((await fs.lstat(destination)).isSymbolicLink()).toBe(true);
+		expect(await fs.readFile(outside, "utf-8")).toBe("Outside content");
+	});
+
+	test("reports persisted overrides even when unsupported-only source produces no candidate", async () => {
+		const content = "---\nname: executor\ntools: [unsupported]\n---\nUser edits";
+		await writeDestAgentContent("codex-executor", content);
+		const planned = await planMigration({
+			results: [
+				result({
+					diagnostics: [
+						{
+							source: "codex",
+							type: "agent",
+							status: "failed_invalid_source",
+							message: "unsupported-only tools",
+						},
+					],
+				}),
+			],
+			destinations: dest,
+			force: false,
+		});
+		expect(planned.warnings).toContainEqual(
+			expect.objectContaining({
+				source: "codex",
+				type: "agent",
+				message: expect.stringContaining('change its frontmatter name to "codex-executor"'),
+			}),
+		);
+		expect(await fs.readFile(path.join(dest.agentsDir, "codex-executor.md"), "utf-8")).toBe(content);
+	});
+
+	test("already repaired destination is untouched on rerun", async () => {
+		const content = "---\nname: claude-code-executor\n---\nCustomized";
+		await writeDestAgentContent("claude-code-executor", content);
+		const destination = path.join(dest.agentsDir, "claude-code-executor.md");
+		const before = await fs.stat(destination);
+		const planned = await planMigration({
+			results: [result({ agentCandidates: [agent("executor")] })],
+			destinations: dest,
+			force: false,
+		});
+		expect(planned.actions[0]).toMatchObject({ operation: "skip", status: "skipped_exists" });
+		await executeActions(planned.actions, { project: true });
+		expect(await fs.readFile(destination, "utf-8")).toBe(content);
+		expect((await fs.stat(destination)).mtimeMs).toBe(before.mtimeMs);
+	});
+
+	test("unprefixed user roles are not copied or reported as migration leftovers", async () => {
+		await writeDestAgentContent("executor", "---\nname: executor\n---\nUser role");
+		const planned = await planMigration({
+			results: [result({ agentCandidates: [agent("executor")] })],
+			destinations: dest,
+			force: false,
+		});
+		expect(planned.actions[0]).toMatchObject({ operation: "create" });
+		expect(planned.actions[0].agent?.content).not.toContain("User role");
+		expect(planned.warnings).toEqual([]);
+	});
+
+	test("invalid partial repair destination is reported instead of silently skipped", async () => {
+		await writeDestAgentContent("claude-code-executor", "---\nname:");
+		const planned = await planMigration({
+			results: [result({ agentCandidates: [agent("executor")] })],
+			destinations: dest,
+			force: false,
+		});
+		expect(planned.actions[0]).toMatchObject({ operation: "fail", status: "failed_invalid_destination" });
+		expect(planned.actions[0].reason).toContain("restore");
+	});
+
+	test("failed repair write preserves original contents and can be retried", async () => {
+		const content = "---\nname: executor\ndescription: customized\n---\nUser body";
+		await writeDestAgentContent("claude-code-executor", content);
+		const destination = path.join(dest.agentsDir, "claude-code-executor.md");
+		const input = { results: [result({ agentCandidates: [agent("executor")] })], destinations: dest, force: false };
+		const planned = await planMigration(input);
+		const open = fs.open;
+		const injected = spyOn(fs, "open").mockImplementation(async (...args: Parameters<typeof fs.open>) => {
+			const handle = await open(...args);
+			if (String(args[0]).startsWith(destination)) {
+				const write = handle.writeFile.bind(handle);
+				handle.writeFile = async () => {
+					await write("partial");
+					throw new Error("injected write failure");
+				};
+			}
+			return handle;
+		});
+		try {
+			const executed = await executeActions(planned.actions, { project: true });
+			expect(executed[0].status).toBe("failed_io");
+		} finally {
+			injected.mockRestore();
+		}
+		expect(await fs.readFile(destination, "utf-8")).toBe(content);
+		expect(await fs.readdir(dest.agentsDir)).toEqual(["claude-code-executor.md"]);
+		const retried = await planMigration(input);
+		expect((await executeActions(retried.actions, { project: true }))[0].status).toBe("updated");
+		expect(await fs.readFile(destination, "utf-8")).toContain("User body");
 	});
 });
 
