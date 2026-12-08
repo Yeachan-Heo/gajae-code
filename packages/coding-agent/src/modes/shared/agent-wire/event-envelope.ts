@@ -138,9 +138,28 @@ export function toAgentWireEventFrame(
 	});
 }
 
+/**
+ * Omit the duplicate `partial` message snapshot from `message_update` wire payloads.
+ *
+ * Streaming `AssistantMessageEvent` variants carry the accumulated `AssistantMessage`
+ * in `assistantMessageEvent.partial`, while the enclosing `message_update` event
+ * already carries the same accumulated message in `event.message`. Serializing both
+ * doubles JSON work and wire bytes on every provider delta without adding information.
+ */
+function omitDuplicateMessageUpdatePartial(event: AgentSessionEvent): AgentSessionEvent {
+	if (event.type !== "message_update" || !recordObject(event.message)) return event;
+	const assistantEvent = recordObject(event.assistantMessageEvent);
+	if (!assistantEvent || !Object.hasOwn(assistantEvent, "partial")) return event;
+	const { partial: _partial, ...rest } = assistantEvent;
+	return {
+		...event,
+		assistantMessageEvent: rest as Extract<AgentSessionEvent, { type: "message_update" }>["assistantMessageEvent"],
+	};
+}
+
 /** Build the rich event payload (renderer-facing) for an `AgentSessionEvent`. */
 export function toAgentWireEventPayload(event: AgentSessionEvent): AgentWireEventPayload {
-	return { event_type: agentSessionEventType(event), event };
+	return { event_type: agentSessionEventType(event), event: omitDuplicateMessageUpdatePartial(event) };
 }
 export function sanitizeAssistantMessageEventForCompact(
 	assistantMessageEvent: Extract<AgentSessionEvent, { type: "message_update" }>["assistantMessageEvent"],
