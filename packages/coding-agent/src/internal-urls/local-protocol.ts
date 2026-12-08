@@ -845,16 +845,83 @@ async function writeMigrationMarker(marker: string, value: string): Promise<void
 	}
 }
 
+/** Retained path of the managed temp root from the previous session's initialization, persisted in the managed parent. */
+const MANAGED_LOCAL_TMPDIR_RECORD = ".gjc-local-tmpdir-record";
+
+function recordManagedLocalTmpdir(scratchParent: string, recordedPath: string | null): void {
+	const record = path.join(scratchParent, MANAGED_LOCAL_TMPDIR_RECORD);
+	if (recordedPath === null) {
+		// Don't update if already recorded; a later process observes the first location.
+		if (fsSync.existsSync(record)) return;
+	}
+	try {
+		fsSync.writeFileSync(record, recordedPath ?? "", { mode: 0o600, flag: recordedPath === null ? "wx" : "w" });
+	} catch {
+		// Ignore write errors; the record is best-effort and not critical to migration.
+	}
+}
+
+function readManagedLocalTmpdirRecord(scratchParent: string): string | null | undefined {
+	const record = path.join(scratchParent, MANAGED_LOCAL_TMPDIR_RECORD);
+	try {
+		const recorded = fsSync.readFileSync(record, "utf8");
+		// Empty string means "no TMPDIR was recorded"; non-empty means a previous location
+		return recorded || null;
+	} catch (error) {
+		if (isEnoent(error)) return undefined;
+		// Ignore other errors; the record is best-effort.
+		return undefined;
+	}
+}
+
 function previousManagedLocalRoot(options: LocalProtocolOptions): string | null {
 	if (options.isManagedDestination?.() === false || !options.getSessionId?.()) return null;
-	let temporaryRoot: string;
+	const sessionId = safeSessionId(options);
+	const possibleRoots: string[] = [];
+
+	// Try current TMPDIR first
 	try {
-		temporaryRoot = fsSync.realpathSync(os.tmpdir());
+		const temporaryRoot = fsSync.realpathSync(os.tmpdir());
+		possibleRoots.push(path.join(temporaryRoot, "gjc-local", sessionId));
 	} catch (error) {
-		if (isEnoent(error)) return null;
-		throw error;
+		if (!isEnoent(error)) throw error;
 	}
-	return path.join(temporaryRoot, "gjc-local", safeSessionId(options));
+
+	// If a previous location was recorded, try it
+	try {
+		const scratchParent = path.dirname(path.join(getLocalRootsDir(options.getAgentDir?.()), sessionId));
+		const recorded = readManagedLocalTmpdirRecord(scratchParent);
+		if (recorded !== undefined && recorded !== null) {
+			possibleRoots.push(recorded);
+		}
+	} catch {
+		// Ignore errors reading the record; we still have fallback locations to try.
+	}
+
+	// Try common standard temporary directories on Unix-like systems as fallback
+	if (process.platform !== "win32") {
+		for (const dir of ["/tmp", "/var/tmp"]) {
+			try {
+				if (fsSync.lstatSync(dir).isDirectory()) {
+					possibleRoots.push(path.join(dir, "gjc-local", sessionId));
+				}
+			} catch (error) {
+				if (!isEnoent(error)) throw error;
+			}
+		}
+	}
+
+	// Check each possible root and return the first one that exists
+	for (const root of possibleRoots) {
+		try {
+			if (lstatIfPresentSync(root)) return root;
+		} catch (error) {
+			// If we get an error other than ENOENT, skip this root
+			if (!isEnoent(error)) throw error;
+		}
+	}
+
+	return null;
 }
 
 /** The pre-persistence root is kept as an exact-removal authority until its copy is verified. */
@@ -1016,6 +1083,14 @@ async function migrateManagedLegacyLocal(
 				path.join(localRoot, entry),
 				managedContentForTop(captured.entries, entry),
 			);
+		}
+		// Verify all entries were successfully published to the destination before retiring the source.
+		// Check each top-level entry to ensure it reached the destination with expected content.
+		for (const entry of topLevelMigrationNames(captured.entries.map(value => value.relativePath))) {
+			const expectedContent = managedContentForTop(captured.entries, entry);
+			if (!(await destinationContentMatches(path.join(localRoot, entry), expectedContent))) {
+				throw new Error("Legacy local:// migration destination verification failed");
+			}
 		}
 		try {
 			source.retire(captured.snapshot);
@@ -1230,6 +1305,16 @@ async function initializeManagedLocalRoot(options: LocalProtocolOptions, localRo
 	await fs.mkdir(scratchParent, { recursive: true, mode: 0o700 });
 	await assertDirectoryNotSymlink(scratchParent);
 	assertAdoptedManagedRoot(await fs.lstat(scratchParent));
+	// Record the current TMPDIR location for legacy root discovery if TMPDIR changes later.
+	// Only record on first initialization; subsequent processes observe the recorded location.
+	try {
+		recordManagedLocalTmpdir(
+			scratchParent,
+			path.join(fsSync.realpathSync(os.tmpdir()), "gjc-local", safeSessionId(options)),
+		);
+	} catch {
+		// Recording is best-effort; ignore errors if TMPDIR is inaccessible.
+	}
 	let adoptedExisting = false;
 	try {
 		await fs.mkdir(localRoot, { mode: 0o700 });
@@ -1326,14 +1411,30 @@ function initializeLocalRootSyncWhenLegacyAbsent(options: LocalProtocolOptions, 
 	if (previousRoot && lstatIfPresentSync(previousRoot)) {
 		throw new Error("local:// legacy migration must complete before path resolution");
 	}
+	// If we cannot find the root and have no record of its location,
+	// do not mark as absent; leave it retryable in case the TMPDIR changes later.
+	// If a record exists, we've checked that location, so we can mark as absent.
+	let shouldWriteAbsentMarker = true;
 	try {
-		fsSync.writeFileSync(marker, "absent\n", { mode: 0o600, flag: "wx" });
-	} catch (error) {
-		if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-		// A concurrent initializer won the exclusive create. Any settled marker state
-		// it wrote is authoritative; only an unrecognized value is unsafe.
-		if (!isSettledMigrationMarkerValue(fsSync.readFileSync(marker, "utf8")))
-			throw new Error("Unsafe local:// migration marker");
+		const recorded = readManagedLocalTmpdirRecord(scratchParent);
+		if (recorded === undefined && !previousRoot) {
+			// No record exists and cannot find under current TMPDIR:
+			// This is uncertain; TMPDIR might change in a future release.
+			shouldWriteAbsentMarker = false;
+		}
+	} catch {
+		// Ignore errors reading the record; proceed with marking absent.
+	}
+	if (shouldWriteAbsentMarker) {
+		try {
+			fsSync.writeFileSync(marker, "absent\n", { mode: 0o600, flag: "wx" });
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+			// A concurrent initializer won the exclusive create. Any settled marker state
+			// it wrote is authoritative; only an unrecognized value is unsafe.
+			if (!isSettledMigrationMarkerValue(fsSync.readFileSync(marker, "utf8")))
+				throw new Error("Unsafe local:// migration marker");
+		}
 	}
 	rememberManagedRoot(localRoot, managedRootIdentity(rootStat));
 }

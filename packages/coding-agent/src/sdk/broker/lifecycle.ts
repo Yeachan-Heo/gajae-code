@@ -160,6 +160,14 @@ export {
 
 const POLL_MS = 50;
 const CLOSE_TIMEOUT_MS = 2_000;
+/**
+ * How long an owner that closes a session in place may take to let go of it, in one wait with no
+ * escalation (it may stop a turn first). The budgets nest: an owner answers the close at once and
+ * should let go within 5 s (the desktop Host: at most 3 s to stop a turn, 1 s to settle); the
+ * Broker waits 7 s; the client's default request timeout is 10 s, which leaves 3 s for the
+ * endpoint lookup, the close round trip and the answer.
+ */
+const OWNER_CLOSE_TIMEOUT_MS = 7_000;
 const MAX_RECEIVED_AT_SKEW_MS = 5_000;
 const MAX_LIFECYCLE_METADATA_BYTES = 4096;
 const MAX_EFFECT_MARKER_LENGTH = 128;
@@ -1263,7 +1271,7 @@ const fail = (
 	code: string,
 	message: string,
 	cleanup?: CleanupEvidence,
-	details?: ModelProfileErrorDetails,
+	details?: Record<string, unknown>,
 ): BrokerResponse => ({
 	ok: false,
 	error: { code: code as never, message, ...(details ? { details } : {}), ...(cleanup ? { cleanup } : {}) },
@@ -1285,7 +1293,8 @@ export function validateBrokerModelPresetSync(agentDir: string, requestedProfile
 			accepted.error ?? (loaded.status === "error" ? loaded.error : undefined),
 		);
 	} catch (error) {
-		if (isModelProfileError(error)) return fail(error.code, error.message, undefined, error.details);
+		if (isModelProfileError(error))
+			return fail(error.code, error.message, undefined, error.details as unknown as Record<string, unknown>);
 		throw error;
 	}
 }
@@ -1303,7 +1312,8 @@ async function validateBrokerModelPreset(agentDir: string, requestedProfile: str
 			accepted.error ?? (loaded.status === "error" ? loaded.error : undefined),
 		);
 	} catch (error) {
-		if (isModelProfileError(error)) return fail(error.code, error.message, undefined, error.details);
+		if (isModelProfileError(error))
+			return fail(error.code, error.message, undefined, error.details as unknown as Record<string, unknown>);
 		throw error;
 	}
 }
@@ -1489,7 +1499,7 @@ function hasResumableEndpoint(authority: LiveResumeAuthority, sessionId: string)
  */
 const ENFORCE_HELD_ENDPOINT_WAIT_MS = 8_000;
 /**
- * Longest a resume under the default `observe` waits. `observe` never refuses: after the wait it goes
+ * Longest a resume under `observe` waits. `observe` never refuses: after the wait it goes
  * on as before ownership, so for a holder that never publishes an endpoint (an embedding such as the
  * desktop app) the wait is pure latency added to every resume, and it shortens a later launch's
  * admission window. 2 s covers the measured TUI startup gap several times over and keeps both small.
@@ -6035,6 +6045,23 @@ async function hasOwnedEndpointPayload(
 	}
 	return false;
 }
+/**
+ * A row whose in-process owner closes the session in place (it published a close marker
+ * and has no lifecycle request): its process serves other sessions too, so the Broker closes
+ * it only through its endpoint, never signals it, and does not wait for it to exit.
+ */
+function ownerClosesInPlace(record: CloseRecord): boolean {
+	return record.lifecycleRequestId === undefined && typeof closeMarker(record) === "string";
+}
+
+/**
+ * The close marker this Broker honours on a row. The test seam that hides the discovery
+ * advertisement also makes the Broker ignore the marker, so it behaves as one that predates it.
+ */
+function closeMarker(record: CloseRecord): string | undefined {
+	return process.env.GJC_SDK_TEST_BROKER_WITHOUT_OWNER_CLOSE === "1" ? undefined : record.closeCapability;
+}
+
 async function waitForClose(
 	broker: Broker,
 	id: string,
@@ -6057,7 +6084,8 @@ async function waitForClose(
 			registration &&
 			broker.index.hostUnregisteredAfter(registration) &&
 			(await endpointRemoved(record.locator.stateRoot, id)) &&
-			observedProcessExited(record.pid, record.processIncarnation, processExitObserver) &&
+			(ownerClosesInPlace(record) ||
+				observedProcessExited(record.pid, record.processIncarnation, processExitObserver)) &&
 			(!record.lifecycleRequestId ||
 				!(await hasOwnedEndpointPayload(
 					record.locator.stateRoot,
@@ -7127,6 +7155,7 @@ type CloseRecord = {
 	pid: number;
 	endpointMtimeMs?: number;
 	lifecycleRequestId?: string;
+	closeCapability?: string;
 	processIncarnation?: string;
 };
 
@@ -7884,7 +7913,7 @@ async function executeLifecycleResponse(
 							`${sanitizeSdkStartupMessage(readiness.failure.message, knownSecrets)} ${diagnostic ?? "stage=startup waiting_for=startup completion child=uncertain exit=not_observed signal=not_observed stderr=none"}`,
 							undefined,
 							// Only a model-profile failure carries details here; a held one returned above.
-							readiness.failure.details as ModelProfileErrorDetails | undefined,
+							readiness.failure.details as unknown as Record<string, unknown> | undefined,
 						)
 					: readiness.kind === "ready_then_exited"
 						? readyThenExitedResponse(launch.id, child)
@@ -8050,6 +8079,9 @@ async function executeLifecycleResponse(
 		let processExitObserver = stableProcessExitObserver(record);
 
 		let usedSignalFallback = false;
+		// Set immediately before the endpoint `session.close` dispatch: a refusal raised while this is
+		// still false provably sent nothing, so its public outcome is definite (#8207).
+		let closeDispatched = false;
 		let note: string | undefined;
 		let endpointResult = await broker.handleRequest("session.get_endpoint", {
 			sessionId: id,
@@ -8092,7 +8124,8 @@ async function executeLifecycleResponse(
 			usedSignalFallback = true;
 		} else {
 			const endpoint = closeEndpoint(endpointResult.result);
-			if (!endpoint) return fail("close_refused", "Session endpoint is malformed.");
+			if (!endpoint)
+				return fail("close_refused", "Session endpoint is malformed.", undefined, { closeDispatched: false });
 			let client: SdkClient | undefined;
 			try {
 				client = await SdkClient.connect(endpoint.url, endpoint.token, {
@@ -8137,25 +8170,32 @@ async function executeLifecycleResponse(
 					return fail("endpoint_stale", "session endpoint is stale");
 				const stale = await revalidateCloseGeneration(broker, id, record, requestedAuthority.authority);
 				if (stale) return stale;
-				if (record.lifecycleRequestId === undefined) {
+				// A launched host proves the close with its lifecycle request; a host whose owner
+				// closes the session in place, with the close marker it published.
+				const closeAuthority = record.lifecycleRequestId ?? closeMarker(record);
+				if (closeAuthority === undefined) {
 					usedSignalFallback = true;
 				} else {
 					processExitObserver ??= stableProcessExitObserver(record);
+					closeDispatched = true;
 					const response = await client.control("session.close", {
-						[BROKER_RUNTIME_CLOSE_CAPABILITY_FIELD]: record.lifecycleRequestId,
+						[BROKER_RUNTIME_CLOSE_CAPABILITY_FIELD]: closeAuthority,
 						...(input.ifIdle === true ? { ifIdle: true } : {}),
 					});
 					if ((response as { ok?: unknown }).ok !== true) {
 						const closeError = (response as { error?: { code?: unknown } }).error;
 						if (closeError?.code === "busy") return fail("busy", "Session is not idle.");
 						if (closeError?.code === "operation_prohibited") usedSignalFallback = true;
-						else return fail("close_refused", "Session endpoint rejected session.close.");
+						else
+							return fail("close_refused", "Session endpoint rejected session.close.", undefined, {
+								closeDispatched: true,
+							});
 					}
 				}
 			} catch (error) {
 				if (isTransportFailure(error)) usedSignalFallback = true;
 				else if (error instanceof SdkClientError && error.code === "operation_prohibited" && input.ifIdle === true)
-					return fail("close_refused", error.message);
+					return fail("close_refused", error.message, undefined, { closeDispatched });
 				else if (error instanceof SdkClientError && error.code === "operation_prohibited")
 					usedSignalFallback = true;
 				else if (error instanceof SdkClientError) return fail(error.code, error.message);
@@ -8163,6 +8203,8 @@ async function executeLifecycleResponse(
 					return fail(
 						"close_refused",
 						`Session endpoint close failed: ${error instanceof Error ? error.message : String(error)}`,
+						undefined,
+						{ closeDispatched },
 					);
 			} finally {
 				await client
@@ -8175,9 +8217,20 @@ async function executeLifecycleResponse(
 			}
 		}
 
+		// The process of a session its owner closes in place serves other sessions too: it is never
+		// signalled, so a close its endpoint cannot take is refused.
+		if (usedSignalFallback && ownerClosesInPlace(record))
+			return fail(
+				"close_refused",
+				"The session's owner could not take the close; its process is never signalled.",
+				undefined,
+				{ closeDispatched },
+			);
 		if (usedSignalFallback) {
 			if (input.ifIdle === true)
-				return fail("close_refused", "Session endpoint could not accept an idle-fenced close.");
+				return fail("close_refused", "Session endpoint could not accept an idle-fenced close.", undefined, {
+					closeDispatched,
+				});
 			const stale = await revalidateCloseGeneration(broker, id, record, requestedAuthority.authority);
 			if (stale) return stale;
 			processExitObserver ??= stableProcessExitObserver(record);
@@ -8191,12 +8244,25 @@ async function executeLifecycleResponse(
 					return fail(
 						"close_refused",
 						"Session endpoint is unavailable and its durable process identity could not be verified.",
+						undefined,
+						{ closeDispatched },
 					);
 				note = "Endpoint close was unreachable; sent SIGTERM to the durably identified session process.";
 			}
 		}
 
-		let closed = await waitForClose(broker, id, record, CLOSE_TIMEOUT_MS, processExitObserver);
+		let closed = await waitForClose(
+			broker,
+			id,
+			record,
+			ownerClosesInPlace(record) ? OWNER_CLOSE_TIMEOUT_MS : CLOSE_TIMEOUT_MS,
+			processExitObserver,
+		);
+		if (!closed && ownerClosesInPlace(record))
+			return fail(
+				"close_refused",
+				"The session's owner accepted the close but did not let go of the session in time; its process is never signalled.",
+			);
 		if (!closed && !usedSignalFallback) {
 			const stale = await revalidateCloseGeneration(broker, id, record, requestedAuthority.authority);
 			if (stale) return stale;

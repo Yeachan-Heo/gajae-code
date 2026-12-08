@@ -7570,6 +7570,8 @@ test("broker never signals a PID reused after its lifecycle marker was written",
 			error: {
 				code: "close_refused",
 				message: "Session endpoint is unavailable and its durable process identity could not be verified.",
+				// The stale endpoint never accepted a connection, so no close was sent (#8207).
+				details: { closeDispatched: false },
 			},
 		});
 		expect(await fs.readFile(endpoint, "utf8")).toContain("stale");

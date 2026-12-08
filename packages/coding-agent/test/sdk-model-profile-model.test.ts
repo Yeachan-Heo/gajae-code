@@ -77,7 +77,7 @@ describe("synthetic model selection resolution", () => {
 		expect(error?.code).toBe("invalid_input");
 	});
 
-	it("converts an empty suffix and a registry error to invalid_input", () => {
+	it("converts an empty suffix to invalid_input", () => {
 		const empty = (() => {
 			try {
 				resolveSyntheticModelSelection(`${SYNTHETIC_PROVIDER_ID}/`, profiles);
@@ -86,10 +86,21 @@ describe("synthetic model selection resolution", () => {
 			}
 		})();
 		expect(empty?.code).toBe("invalid_input");
+	});
 
+	it("succeeds when profile exists even with a registry error", () => {
+		const resolved = resolveSyntheticModelSelection(
+			`${SYNTHETIC_PROVIDER_ID}/codex-eco`,
+			profiles,
+			new Error("broken"),
+		);
+		expect(resolved).toEqual({ profileName: "codex-eco", canonicalName: "codex-eco" });
+	});
+
+	it("converts an unknown profile with registry error to invalid_input", () => {
 		const broken = (() => {
 			try {
-				resolveSyntheticModelSelection(`${SYNTHETIC_PROVIDER_ID}/codex-eco`, profiles, new Error("broken"));
+				resolveSyntheticModelSelection(`${SYNTHETIC_PROVIDER_ID}/unknown`, profiles, new Error("broken"));
 			} catch (caught) {
 				return caught as { code?: string };
 			}
