@@ -127,7 +127,6 @@ describe("buildFastStatusReport", () => {
 			isFastForSubagentProvider: provider => provider !== undefined && subagentFastProviders.includes(provider),
 			isFastModeActive:
 				args.currentEffectiveFast === undefined ? undefined : () => args.currentEffectiveFast === true,
-			isUltrafastActive: () => false,
 			resolveRoleModelWithThinking: role => ({ model: args.roles[role] }),
 			getDefaultFallbackRuntimeState: args.activeDefaultFallback
 				? () => ({
