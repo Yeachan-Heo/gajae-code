@@ -1,5 +1,132 @@
-import { describe, expect, it } from "bun:test";
-import type { AssistantMessage, AssistantMessageEvent } from "../src/types";
+import { afterEach, describe, expect, it, vi } from "bun:test";
+import { streamOpenAICodexResponses } from "../src/providers/openai-codex-responses";
+import type { AssistantMessage, AssistantMessageEvent, Model } from "../src/types";
+
+afterEach(() => vi.restoreAllMocks());
+
+const model: Model<"openai-codex-responses"> = {
+	id: "gpt-5.3-codex-spark",
+	name: "Codex",
+	api: "openai-codex-responses",
+	provider: "openai-codex",
+	baseUrl: "",
+	reasoning: true,
+	input: ["text"],
+	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+	contextWindow: 128000,
+	maxTokens: 128000,
+};
+const toolItem = { type: "function_call", id: "fc_live", call_id: "call_live", name: "test", arguments: "" };
+const toolStart = { type: "response.output_item.added", item: toolItem };
+const toolDelta = { type: "response.function_call_arguments.delta", item_id: toolItem.id, delta: '{"value":' };
+const toolDone = { type: "response.output_item.done", item: { ...toolItem, arguments: '{"value":1}' } };
+const completed = { type: "response.completed", response: { status: "completed" } };
+
+function sse(events: Record<string, unknown>[]): string {
+	return events.map(event => `data: ${JSON.stringify(event)}\n\n`).join("");
+}
+
+function startProvider(signal?: AbortSignal) {
+	const payload = Buffer.from(
+		JSON.stringify({ "https://api.openai.com/auth": { chatgpt_account_id: "test" } }),
+	).toBase64();
+	return streamOpenAICodexResponses(
+		model,
+		{ messages: [{ role: "user", content: "test", timestamp: 0 }] },
+		{
+			apiKey: `aaa.${payload}.bbb`,
+			preferWebsockets: false,
+			signal,
+		},
+	);
+}
+
+describe("Codex provider publication commit", () => {
+	it("delivers tool deltas while the server is still withholding output_item.done", async () => {
+		const transport = new TransformStream<Uint8Array, Uint8Array>();
+		const writer = transport.writable.getWriter();
+		const encoder = new TextEncoder();
+		vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response(transport.readable));
+		const stream = startProvider();
+		const events: AssistantMessageEvent[] = [];
+		const delivered = Promise.withResolvers<void>();
+		const consumer = (async () => {
+			for await (const event of stream) {
+				events.push(event);
+				if (event.type === "toolcall_delta") delivered.resolve();
+			}
+		})();
+		await writer.write(encoder.encode(sse([toolStart, toolDelta])));
+		let timer: Timer | undefined;
+		try {
+			const deadline = Promise.withResolvers<boolean>();
+			timer = setTimeout(() => deadline.resolve(false), 300);
+			expect(await Promise.race([delivered.promise.then(() => true), deadline.promise])).toBe(true);
+			expect(events.map(event => event.type)).toEqual(["start", "toolcall_start", "toolcall_delta"]);
+		} finally {
+			clearTimeout(timer);
+			await writer.write(encoder.encode(sse([toolDone, completed])));
+			await writer.close();
+			await consumer;
+		}
+		expect((await stream.result()).stopReason).toBe("toolUse");
+	});
+
+	it("does not replay published tool deltas after a transient socket close", async () => {
+		const fetchSpy = vi
+			.spyOn(globalThis, "fetch")
+			.mockResolvedValueOnce(
+				new Response(
+					sse([
+						toolStart,
+						toolDelta,
+						{
+							type: "error",
+							code: "request_timeout",
+							message: "The socket connection was closed unexpectedly",
+						},
+					]),
+				),
+			)
+			.mockResolvedValueOnce(new Response(sse([toolStart, toolDone, completed])));
+		const stream = startProvider();
+		const events: AssistantMessageEvent[] = [];
+		for await (const event of stream) events.push(event);
+		expect(fetchSpy).toHaveBeenCalledTimes(1);
+		expect(events.map(event => event.type)).toEqual(["start", "toolcall_start", "toolcall_delta", "error"]);
+		expect((await stream.result()).stopReason).toBe("error");
+	});
+
+	it("does not publish queued toolcall_end when abort occurs at the final flush boundary", async () => {
+		const controller = new AbortController();
+		// One thinking start + 98 thinking deltas + one tool start = exactly 100 buffered events.
+		const input = [
+			{ type: "response.output_item.added", item: { type: "reasoning", id: "rs", summary: [] } },
+			...Array.from({ length: 98 }, () => ({ type: "response.reasoning_text.delta", delta: "x" })),
+			toolStart,
+			toolDone,
+			completed,
+		];
+		vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response(sse(input)));
+		const sleep = Bun.sleep;
+		const yields: number[] = [];
+		vi.spyOn(Bun, "sleep").mockImplementation(async ms => {
+			await sleep(ms);
+			if (ms === 0) {
+				yields.push(ms);
+				controller.abort();
+			}
+		});
+		const stream = startProvider(controller.signal);
+		const events: AssistantMessageEvent[] = [];
+		for await (const event of stream) events.push(event);
+		expect(yields).toEqual([0]);
+		expect(events.filter(event => event.type === "thinking_delta")).toHaveLength(98);
+		expect(events.some(event => event.type === "toolcall_end")).toBe(false);
+		expect(events.at(-1)?.type).toBe("error");
+		expect((await stream.result()).stopReason).toBe("aborted");
+	});
+});
 
 function createMockAssistantMessage(): AssistantMessage {
 	return {
@@ -408,193 +535,5 @@ describe("codex: cooperative event flushing and replay contract (issue #8127)", 
 		expect(streamEnded).toBe(true);
 		// Verify that some events may have been flushed before abort
 		expect(emittedEvents.length).toBeGreaterThan(0);
-	});
-
-	it("(regression) tool-call deltas are delivered immediately without waiting for finalization (issue #8127 P2)", () => {
-		// Verify that toolcall_delta events flow immediately to provide incremental feedback
-		// during streaming, while structural events (starts) are buffered for retry safety.
-
-		const emittedToConsumer: AssistantMessageEvent[] = [];
-		const buffered: AssistantMessageEvent[] = [];
-
-		// Mock replay-eligible state with retry budget
-		const isReplayEligible = true;
-		const eventsReleased = false;
-		const providerRetryAttempt = 0;
-		const maxRetries = 5;
-
-		interface Context {
-			stream: { push: (e: AssistantMessageEvent) => void };
-		}
-
-		const context: Context = {
-			stream: {
-				push: (event: AssistantMessageEvent) => {
-					emittedToConsumer.push(event);
-				},
-			},
-		};
-
-		// Simulate emitCodexEvent logic with delta events flowing immediately
-		function simulateEmit(event: AssistantMessageEvent): void {
-			const isDeltaEvent = event.type === "text_delta" || event.type === "toolcall_delta";
-
-			if (isDeltaEvent) {
-				// Flush buffered structural events first
-				for (const e of buffered) {
-					context.stream.push(e);
-				}
-				buffered.length = 0;
-				// Emit delta immediately
-				context.stream.push(event);
-				return;
-			}
-
-			// Buffer non-delta events during replay-eligible attempts
-			if (!eventsReleased && providerRetryAttempt < maxRetries && isReplayEligible) {
-				buffered.push(event);
-				return;
-			}
-
-			// Publish immediately
-			context.stream.push(event);
-		}
-
-		const mockMessage = createMockAssistantMessage();
-
-		// Emit events like a real tool call: start is buffered, deltas flow immediately
-		simulateEmit({
-			type: "toolcall_start",
-			contentIndex: 0,
-			partial: mockMessage,
-		});
-
-		// Verify start is buffered, not emitted
-		expect(emittedToConsumer).toHaveLength(0);
-		expect(buffered).toHaveLength(1);
-
-		// Emit first delta - should flush start, then emit delta
-		simulateEmit({
-			type: "toolcall_delta",
-			contentIndex: 0,
-			delta: '"arg0":0,',
-			partial: mockMessage,
-		});
-
-		// Now both start and first delta should be emitted
-		expect(emittedToConsumer).toHaveLength(2);
-		expect(emittedToConsumer[0]?.type).toBe("toolcall_start");
-		expect(emittedToConsumer[1]?.type).toBe("toolcall_delta");
-		expect(buffered).toHaveLength(0);
-
-		// Emit many more deltas to verify they all go through immediately
-		for (let i = 1; i < 100; i++) {
-			simulateEmit({
-				type: "toolcall_delta",
-				contentIndex: 0,
-				delta: `"arg${i}":${i},`,
-				partial: mockMessage,
-			});
-		}
-
-		// All deltas should be emitted immediately (1 start + 100 deltas total: 1 before loop + 99 in loop)
-		expect(emittedToConsumer).toHaveLength(101);
-		for (let i = 0; i < 101; i++) {
-			if (i === 0) {
-				expect(emittedToConsumer[i]?.type).toBe("toolcall_start");
-			} else {
-				expect(emittedToConsumer[i]?.type).toBe("toolcall_delta");
-			}
-		}
-		expect(buffered).toHaveLength(0);
-	});
-
-	it("(regression) abort after final flush does not publish queued event (issue #8127 P3)", async () => {
-		// Verify that after flushCodexEventsCooperatively completes, we check abort
-		// before pushing the queued event. This prevents publishing a stale intermediate
-		// completion event after cancellation, which can expose incomplete tool calls.
-
-		const controller = new AbortController();
-		const emittedEvents: AssistantMessageEvent[] = [];
-		const mockMessage = createMockAssistantMessage();
-
-		// Simulate the scenario: flush completes right at a batch boundary,
-		// then abort happens, but queuedEventAfterFlush is still published.
-
-		const context = {
-			options: {
-				signal: controller.signal,
-			},
-			stream: {
-				push: (event: unknown) => {
-					emittedEvents.push(event as AssistantMessageEvent);
-				},
-			},
-		};
-
-		const runtime: { bufferedEvents: AssistantMessageEvent[]; queuedEventAfterFlush: AssistantMessageEvent | null; eventsReleased: boolean } = {
-			bufferedEvents: [] as AssistantMessageEvent[],
-			queuedEventAfterFlush: {
-				type: "toolcall_end" as const,
-				contentIndex: 0,
-				toolCall: {
-					type: "toolCall" as const,
-					id: "call_stale",
-					name: "test",
-					arguments: { incomplete: true },
-				},
-				partial: mockMessage,
-			} as AssistantMessageEvent,
-			eventsReleased: false,
-		};
-
-		// Create 100 buffered events (exactly a batch boundary)
-		for (let i = 0; i < 100; i++) {
-			runtime.bufferedEvents.push({
-				type: "toolcall_delta",
-				contentIndex: 0,
-				delta: `"arg${i}":${i},`,
-				partial: mockMessage,
-			});
-		}
-
-		// Simulate the flush process with the abort check logic
-		const batchSize = 100;
-		let flushedCount = 0;
-
-		for (let i = 0; i < runtime.bufferedEvents.length; i++) {
-			if (context.options?.signal?.aborted) {
-				runtime.bufferedEvents.length = 0;
-				runtime.eventsReleased = true;
-				return;
-			}
-			context.stream.push(runtime.bufferedEvents[i]!);
-			flushedCount++;
-			if ((i + 1) % batchSize === 0) {
-				// Yield point - abort happens here
-			}
-		}
-		runtime.bufferedEvents.length = 0;
-		runtime.eventsReleased = true;
-
-		// Abort happens after flush completes
-		controller.abort();
-
-		// Now check the abort before publishing queued event (the fix)
-		if (!context.options?.signal?.aborted) {
-			context.stream.push(runtime.queuedEventAfterFlush);
-		}
-		runtime.queuedEventAfterFlush = null;
-
-		// Verify that the buffered events were flushed
-		expect(flushedCount).toBe(100);
-
-		// Verify that the queued event was NOT published (because abort happened)
-		expect(emittedEvents).toHaveLength(100);
-		for (let i = 0; i < 100; i++) {
-			expect(emittedEvents[i]?.type).toBe("toolcall_delta");
-		}
-		// The toolcall_end should NOT be in the emitted events
-		expect(emittedEvents.some(e => e.type === "toolcall_end")).toBe(false);
 	});
 });

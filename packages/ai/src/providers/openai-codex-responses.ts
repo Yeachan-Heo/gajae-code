@@ -1474,6 +1474,7 @@ async function processCodexResponseStream(
 
 function isCodexPartialOutputReplayEligible(output: AssistantMessage, runtime: CodexStreamRuntime): boolean {
 	return (
+		!runtime.eventsReleased &&
 		runtime.finalizedToolCallIds.size === 0 &&
 		output.content.every(
 			block =>
@@ -1541,16 +1542,15 @@ function emitCodexEvent(
 		context.stream.push(event);
 		return;
 	}
-	// Delta events (text_delta, toolcall_delta) flow immediately to provide incremental feedback
-	// during streaming. Buffer other events (starts, structural) for retry safety during
-	// replay-eligible attempts.
+	// Consumers have no retraction event. Publishing a delta commits this attempt:
+	// flush its preceding events in order and disable all recovery/replay thereafter.
 	const isDeltaEvent = event.type === "text_delta" || event.type === "toolcall_delta";
 	if (isDeltaEvent) {
-		// Flush any buffered structural events before emitting this delta, so they arrive
-		// in the correct order
 		if (runtime.bufferedEvents.length > 0) {
-			flushCodexEvents(context, runtime);
+			runtime.queuedEventAfterFlush = event;
+			return;
 		}
+		flushCodexEvents(context, runtime);
 		context.stream.push(event);
 		return;
 	}
@@ -2551,6 +2551,8 @@ async function recoverCodexStreamError(
 	error: unknown,
 ): Promise<boolean> {
 	if (isCodexFirstEventTimeout(error)) return false;
+	// Neither provider retries nor websocket recovery may replace published output.
+	if (runtime.eventsReleased) return false;
 	// A post-progress idle timeout has already consumed the stream's silence budget.
 	// Replaying it over another transport can leave the turn silent for another full window.
 	// A tool-call start is progress even without reasoning, usage, or output_item.done.
@@ -2720,9 +2722,8 @@ function codexSerializedToolNames(tools: RequestBody["tools"]): string[] {
 
 /**
  * Handles `websocket_connection_limit_reached` errors by closing the stale connection
- * and opening a fresh websocket. If content has already been emitted to the caller,
- * falls back to SSE replay (same as other WS failures) since we cannot safely
- * continue a partial response on a new connection.
+ * and opening a fresh websocket. Unpublished buffered content can be replayed over
+ * SSE; recoverCodexStreamError rejects recovery once output has been published.
  */
 async function tryReconnectCodexWebSocketOnConnectionLimit(
 	context: CodexStreamProcessingContext,
@@ -2754,8 +2755,7 @@ async function tryReconnectCodexWebSocketOnConnectionLimit(
 	});
 
 	if (context.output.content.length > 0) {
-		// Content already emitted to the caller — cannot safely continue on a new WS.
-		// Reset and replay the full request over SSE.
+		// Buffered content has not reached the caller. Reset and replay over SSE.
 		runtime.canSafelyReplayWebsocketOverSse = true;
 		runtime.currentItem = null;
 		runtime.currentBlock = null;
@@ -2887,8 +2887,8 @@ async function tryReplayWebsocketFailureOverSse(
 		runtime.nativeOutputItemOutputIndexes.length = 0;
 		runtime.finalizedToolCallIds.clear();
 		runtime.toolArgumentCorrelationFailed = false;
-		// The visible websocket output was already released, but the new SSE
-		// attempt is still replayable until it commits or becomes unreplayable.
+		// Discard unpublished websocket output; the new SSE attempt remains
+		// replayable until it commits or becomes unreplayable.
 		discardCodexEvents(runtime, true);
 		resetOutputState(context.output);
 		context.firstTokenTime = undefined;
