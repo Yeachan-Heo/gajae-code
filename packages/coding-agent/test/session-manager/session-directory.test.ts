@@ -21,6 +21,7 @@ import {
 	type ManagedScopeResolution,
 	ManagedSessionScopeTestHooks,
 	resolveManagedScope,
+	scopeDigest,
 } from "../../src/sdk/session-readonly/scope";
 import {
 	artifactTreeReplayCompatible,
@@ -1590,6 +1591,141 @@ describe("managed session write protocol", () => {
 		expect(listed.owned.filter(candidate => candidate.sessionId === "oversized-receipts")).toEqual([
 			expect.objectContaining({ provenance: "v2", path: opened.path }),
 		]);
+	});
+
+	it("validates aggregate receipts-directory bytes before opening any entry when files only exceed the cap together", async () => {
+		const { cwd, sessionsRoot, scope } = await fixture();
+		const legacy = legacyDirectory(sessionsRoot, cwd);
+		const source = path.join(legacy, "aggregate-oversized-receipts.jsonl");
+		await fs.mkdir(legacy, { recursive: true });
+		await fs.writeFile(source, transcript("aggregate-oversized-receipts", cwd));
+		const initial = listManagedCandidates(scope);
+		if (initial.kind !== "complete") throw new Error(initial.message);
+		const legacyCandidate = initial.owned.find(candidate => candidate.path === source);
+		if (!legacyCandidate) throw new Error("Missing aggregate-oversized-receipts legacy candidate");
+		const opened = await openManagedCandidateForWrite(scope, legacyCandidate);
+		if (opened.kind !== "opened") throw new Error(opened.message);
+
+		const receipts = path.join(scope.directoryPath, ".gjc-managed-session-internal", "receipts");
+		const partA = path.join(receipts, "part-a.bin");
+		const partB = path.join(receipts, "part-b.bin");
+		// Each file individually fits well under the 16 MiB cap (9 MiB each), but
+		// together (18 MiB) they exceed the cap. Neither may be opened by the index.
+		await fs.writeFile(partA, "");
+		await fs.truncate(partA, 9 * 1024 * 1024);
+		await fs.writeFile(partB, "");
+		await fs.truncate(partB, 9 * 1024 * 1024);
+		const openedPaths: string[] = [];
+		const openSync = syncFs.openSync;
+		const open = vi.spyOn(syncFs, "openSync").mockImplementation(((file, flags, mode) => {
+			openedPaths.push(path.resolve(String(file)));
+			return openSync(file, flags, mode);
+		}) as typeof syncFs.openSync);
+		const listed = (() => {
+			try {
+				return listManagedCandidates(scope);
+			} finally {
+				open.mockRestore();
+			}
+		})();
+		expect(openedPaths).toContain(source);
+		expect(openedPaths).not.toContain(partA);
+		expect(openedPaths).not.toContain(partB);
+		expect(listed).toMatchObject({ kind: "complete" });
+		if (listed.kind !== "complete") return;
+		expect(listed.owned.filter(candidate => candidate.sessionId === "aggregate-oversized-receipts")).toEqual([
+			expect.objectContaining({ provenance: "v2", path: opened.path }),
+		]);
+	});
+
+	it("skips non-committed or foreign-scope receipts when building the digest index", async () => {
+		const { cwd, sessionsRoot, scope } = await fixture();
+		const legacy = legacyDirectory(sessionsRoot, cwd);
+		const stagedSource = path.join(legacy, "staged-residue.jsonl");
+		const foreignScopeSource = path.join(legacy, "foreign-scope-receipt.jsonl");
+		const stagedDest = path.join(scope.directoryPath, "staged-residue.jsonl");
+		const foreignScopeDest = path.join(scope.directoryPath, "foreign-scope-receipt.jsonl");
+		const stagedBody = transcript("staged-residue", cwd, "x".repeat(64 * 1024));
+		const foreignScopeBody = transcript("foreign-scope-receipt", cwd, "y".repeat(64 * 1024));
+		const prepared = await prepareManagedSessionScopeForWrite(scope);
+		expect(prepared.kind).toBe("resolved");
+		await fs.mkdir(legacy, { recursive: true });
+		await fs.writeFile(stagedSource, stagedBody);
+		await fs.writeFile(foreignScopeSource, foreignScopeBody);
+		// Simulate an interrupted migration where both source and v2 destination remain visible.
+		await fs.writeFile(stagedDest, stagedBody);
+		await fs.writeFile(foreignScopeDest, foreignScopeBody);
+
+		const initial = listManagedCandidates(scope);
+		if (initial.kind !== "complete") throw new Error(initial.message);
+		const stagedCandidate = initial.owned.find(candidate => candidate.path === stagedSource);
+		const foreignScopeCandidate = initial.owned.find(candidate => candidate.path === foreignScopeSource);
+		if (!stagedCandidate || !foreignScopeCandidate) throw new Error("Missing legacy candidates");
+
+		const receipts = path.join(scope.directoryPath, ".gjc-managed-session-internal", "receipts");
+		await fs.mkdir(receipts, { recursive: true });
+		// A staged/published residue receipt matches source identity & scope but is not committed.
+		await fs.writeFile(
+			path.join(receipts, "staged-residue.published.json"),
+			JSON.stringify({
+				schemaVersion: 2,
+				state: "published",
+				policy: "copy-retain",
+				scope: scopeDigest(scope.platform, scope.canonicalCwd),
+				source: {
+					path: stagedCandidate.path,
+					identity: {
+						dev: String(stagedCandidate.identity.dev),
+						ino: String(stagedCandidate.identity.ino),
+						size: stagedCandidate.identity.size,
+						mtimeNs: String(stagedCandidate.identity.mtimeNs),
+					},
+				},
+			}),
+		);
+		// A committed receipt from a different scope cannot match this scope.
+		await fs.writeFile(
+			path.join(receipts, "foreign-scope.json"),
+			JSON.stringify({
+				schemaVersion: 2,
+				state: "committed",
+				policy: "copy-retain",
+				scope: "0".repeat(64),
+				source: {
+					path: foreignScopeCandidate.path,
+					identity: {
+						dev: String(foreignScopeCandidate.identity.dev),
+						ino: String(foreignScopeCandidate.identity.ino),
+						size: foreignScopeCandidate.identity.size,
+						mtimeNs: String(foreignScopeCandidate.identity.mtimeNs),
+					},
+				},
+			}),
+		);
+
+		const openedPaths: string[] = [];
+		const openSync = syncFs.openSync;
+		const open = vi.spyOn(syncFs, "openSync").mockImplementation(((file, flags, mode) => {
+			openedPaths.push(path.resolve(String(file)));
+			return openSync(file, flags, mode);
+		}) as typeof syncFs.openSync);
+		const listed = (() => {
+			try {
+				return listManagedCandidates(scope);
+			} finally {
+				open.mockRestore();
+			}
+		})();
+
+		expect(listed).toMatchObject({ kind: "complete" });
+		if (listed.kind !== "complete") return;
+		expect(listed.owned.filter(candidate => candidate.path === stagedSource)).toHaveLength(1);
+		expect(listed.owned.filter(candidate => candidate.path === stagedDest)).toHaveLength(1);
+		expect(listed.owned.filter(candidate => candidate.path === foreignScopeSource)).toHaveLength(1);
+		expect(listed.owned.filter(candidate => candidate.path === foreignScopeDest)).toHaveLength(1);
+		// Each legacy file is opened only once (header read), never a second time to hash the full transcript.
+		expect(openedPaths.filter(file => file === stagedSource)).toHaveLength(1);
+		expect(openedPaths.filter(file => file === foreignScopeSource)).toHaveLength(1);
 	});
 
 	it("does not open receipts-directory entries past the index cap and looks receipts up by name", async () => {

@@ -962,17 +962,20 @@ const RECEIPT_INDEX_MAX_ENTRIES = 4096;
 const RECEIPT_INDEX_MAX_BYTES = 16 * 1024 * 1024;
 
 /**
- * Source path and stat identity named by each committed receipt, keyed as
- * {@link receiptSourceKey} keys a candidate. `receiptMatches` requires both to be
- * equal, so a legacy candidate whose key is absent has no matching receipt and
- * needs no digest to find its receipt path. Every entry is read whatever its name,
- * because the filesystem may resolve a computed receipt name to an entry spelled
- * differently. Returns `undefined` when the receipts directory exists but cannot be
- * enumerated, or when it holds more than {@link RECEIPT_INDEX_MAX_ENTRIES} entries or
- * {@link RECEIPT_INDEX_MAX_BYTES} of regular files; every legacy candidate then looks
- * up its receipt by name. The names are listed in full first: Bun's `opendirSync`
- * reads the whole directory on its first `readSync`, so a partial listing would cost
- * the same.
+ * Source path and stat identity named by each validated committed receipt for
+ * the current schema, policy, and scope, keyed as {@link receiptSourceKey} keys
+ * a candidate. `receiptMatches` requires those fields plus path and stat
+ * identity to match, so a legacy candidate whose key is absent has no matching
+ * receipt and needs no digest to find its receipt path. Every regular file is
+ * stat-budgeted before any entry is opened, and every entry is read whatever
+ * its name because the filesystem may resolve a computed receipt name to an
+ * entry spelled differently. Returns `undefined` when the receipts directory
+ * exists but cannot be enumerated, or when it holds more than
+ * {@link RECEIPT_INDEX_MAX_ENTRIES} entries or {@link RECEIPT_INDEX_MAX_BYTES}
+ * of regular files; every legacy candidate then looks up its receipt by name
+ * without the index having opened any receipt file first. The names are listed
+ * in full first: Bun's `opendirSync` reads the whole directory on its first
+ * `readSync`, so a partial listing would cost the same.
  */
 function committedReceiptSources(scope: ManagedScope): ReadonlySet<string> | undefined {
 	const keys = new Set<string>();
@@ -984,7 +987,8 @@ function committedReceiptSources(scope: ManagedScope): ReadonlySet<string> | und
 		return (error as NodeJS.ErrnoException).code === "ENOENT" ? keys : undefined;
 	}
 	if (names.length > RECEIPT_INDEX_MAX_ENTRIES) return undefined;
-	let indexedBytes = 0;
+	const files: Array<{ entry: string; size: number }> = [];
+	let totalBytes = 0;
 	for (const name of names) {
 		const entry = path.join(directory, name);
 		let size: number;
@@ -995,19 +999,34 @@ function committedReceiptSources(scope: ManagedScope): ReadonlySet<string> | und
 		} catch {
 			continue;
 		}
-		indexedBytes += size;
-		if (indexedBytes > RECEIPT_INDEX_MAX_BYTES) return undefined;
+		totalBytes += size;
+		if (totalBytes > RECEIPT_INDEX_MAX_BYTES) return undefined;
+		files.push({ entry, size });
+	}
+	const expectedScope = scopeDigest(scope.platform, scope.canonicalCwd);
+	for (const { entry, size } of files) {
 		try {
 			const value: unknown = JSON.parse(captureManagedFileNoFollowBounded(entry, size).bytes.toString("utf8"));
 			if (!value || typeof value !== "object") continue;
-			const source = (
-				value as {
-					source?: {
-						path?: unknown;
-						identity?: { dev?: unknown; ino?: unknown; size?: unknown; mtimeNs?: unknown };
-					};
-				}
-			).source;
+			const record = value as {
+				schemaVersion?: unknown;
+				state?: unknown;
+				policy?: unknown;
+				scope?: unknown;
+				source?: {
+					path?: unknown;
+					identity?: { dev?: unknown; ino?: unknown; size?: unknown; mtimeNs?: unknown };
+				};
+			};
+			if (
+				record.schemaVersion !== 2 ||
+				record.state !== "committed" ||
+				record.policy !== "copy-retain" ||
+				record.scope !== expectedScope
+			) {
+				continue;
+			}
+			const source = record.source;
 			const recorded = source?.identity;
 			keys.add(JSON.stringify([source?.path, recorded?.dev, recorded?.ino, recorded?.size, recorded?.mtimeNs]));
 		} catch (error) {
