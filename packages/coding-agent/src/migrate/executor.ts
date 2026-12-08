@@ -33,6 +33,7 @@ async function atomicWriteFileNoFollow(destination: string, content: string): Pr
 		);
 		try {
 			await handle.writeFile(content, "utf-8");
+			await handle.chmod(original.mode & 0o777);
 			await handle.sync();
 		} finally {
 			await handle.close();
@@ -47,11 +48,14 @@ async function atomicWriteFileNoFollow(destination: string, content: string): Pr
 			throw new Error("agent destination changed during repair");
 		}
 		await fs.rename(tempFile, destination);
-		const directory = await fs.open(path.dirname(destination), fsSync.constants.O_RDONLY);
-		try {
-			await directory.sync();
-		} finally {
-			await directory.close();
+		// Windows does not support opening directories for fsync through this API.
+		if (process.platform !== "win32") {
+			const directory = await fs.open(path.dirname(destination), fsSync.constants.O_RDONLY);
+			try {
+				await directory.sync();
+			} finally {
+				await directory.close();
+			}
 		}
 	} finally {
 		await fs.rm(tempFile, { force: true });

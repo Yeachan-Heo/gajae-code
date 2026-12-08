@@ -968,8 +968,10 @@ export async function planMigration(input: PlanInput): Promise<PlanOutput> {
 					try {
 						if (!document) throw new Error("missing frontmatter delimiters");
 						const metadata = YAML.parse(document[2]);
-						metadata.name = name;
-						preservedContent = `${document[1]}${YAML.stringify(metadata, null, 2).trimEnd()}${document[3]}${document[4]}`;
+						if (!metadata || typeof metadata !== "object" || Array.isArray(metadata)) {
+							throw new Error("frontmatter must be a mapping");
+						}
+						preservedContent = `${document[1]}${YAML.stringify({ ...metadata, name }, null, 2).trimEnd()}${document[3]}${document[4]}`;
 					} catch {
 						actions.push({
 							...base,
