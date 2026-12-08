@@ -4,4 +4,4 @@
 
 ### Internal
 
-- Added `BeforeAgentStartContributor` integration point for first-party internal prompt modifications at the before_agent_start phase (separate from user extensions).
+- Vendored the terminal Astra/Sol source text and preserved upstream host adaptations verbatim. Session integration uses the SDK's canonical main/subagent classification, runs after extension prompt changes, and prevents duplicate additions across turns.

@@ -1,13 +1,51 @@
-import { describe, it, expect } from "bun:test";
-import { ADDITION_MARKER } from "./behavior";
+import { describe, expect, it } from "bun:test";
+import { ADDITION_MARKER, buildBehavior } from "./behavior";
 import {
 	applyGpt62OverlayToSystemPrompt,
-	selectBehaviorOverlay,
 	type BeforeAgentStartEvent,
 	type OverlayContext,
+	selectBehaviorOverlay,
 } from "./index";
 
 describe("GPT-6.2 Astra/Sol overlay", () => {
+	it("preserves upstream text and only adapts host routing and tools", () => {
+		const text = buildBehavior(false, ["ask", "todo_write", "task", "subagent"]);
+		expect(text).toContain(
+			"Answer information, comparison, and review questions without editing. Follow the host's actual routing for a request phrased as a question: an informational question permits an answer, not an edit; only an explicit request for a concrete change or command execution authorizes implementation.",
+		);
+		expect(text).toContain("Run independent reads, searches, and lookups in parallel. Inspect every tool result.");
+		expect(text).toContain("Once it works, move on without waiting for “continue”; deliver after the last item.");
+		expect(text).toContain("Use `todo_write` to track the separate outcomes of multi-step work as they change.");
+		expect(text).not.toContain("curl");
+		expect(text).not.toContain("The `ask` tool blocks until answered.");
+		expect(buildBehavior(false, ["todo"])).not.toContain("Track the separate outcomes");
+		expect(buildBehavior(false, ["todo"])).not.toContain("todo_write");
+		const sub = buildBehavior(true, ["ask", "todo_write", "task", "subagent"]);
+		expect(sub).toContain(
+			"## Specialist Reply\n\nReturn the assigned result, evidence and blockers to the parent through the host's completion protocol. Leave user-facing updates and progress tracking to the parent.",
+		);
+		expect(sub).toContain(
+			"Run only checks assigned to you and permitted by your specialist role. Leave parent-owned builds, tests and real-surface checks to the parent.",
+		);
+		expect(sub).toContain("Read affected code and callers before changing behavior.");
+		expect(sub).not.toContain("todo_write");
+		expect(sub).not.toContain("A `task` is for an independent track");
+		expect(sub).not.toContain("curl");
+	});
+
+	it("preserves extension blocks and never accumulates additions across turns", () => {
+		const base = ["Base", "Extension override"];
+		const model = { id: "gpt-6.2-sol" };
+		const first = applyGpt62OverlayToSystemPrompt(base, model, false, []);
+		expect(first.slice(0, 2)).toEqual(base);
+		expect(applyGpt62OverlayToSystemPrompt(first, model, false, [])).toBe(first);
+		expect(applyGpt62OverlayToSystemPrompt(base, model, false, [])).toEqual(first);
+	});
+
+	it("requires a nonempty model ID even when the display name matches", () => {
+		const base = ["Base"];
+		expect(applyGpt62OverlayToSystemPrompt(base, { id: " ", name: "GPT 6.2 Astra" }, false, [])).toBe(base);
+	});
 	describe("model matching", () => {
 		it("matches gpt-6.2-astra by ID", () => {
 			const event: BeforeAgentStartEvent = {
@@ -258,7 +296,8 @@ describe("GPT-6.2 Astra/Sol overlay", () => {
 			expect(mainOverlay.length).toBe(2);
 			expect(subOverlay.length).toBe(2);
 			// Subagent should have different core behavior than main
-			expect(subOverlay[1]).toContain("Specialist role");
+			expect(subOverlay[1]).toContain("Stay within the parent's assignment, permitted tools and output contract.");
+			expect(subOverlay[1]).toContain("## Specialist Reply");
 			expect(mainOverlay[1]).toContain("Deliver the outcome requested");
 		});
 	});
@@ -298,7 +337,7 @@ describe("GPT-6.2 Astra/Sol overlay", () => {
 	describe("error handling", () => {
 		it("refuses invalid prompt blocks", () => {
 			const event: BeforeAgentStartEvent = {
-				systemPrompt: [] as any,
+				systemPrompt: [],
 			};
 			const ctx: OverlayContext = {
 				model: { id: "gpt-6.2-astra" },

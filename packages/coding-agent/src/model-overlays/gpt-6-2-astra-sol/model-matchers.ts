@@ -12,8 +12,7 @@ function normalizeModelId(modelId: string): string {
 }
 
 function hasGpt62Signal(value: string): boolean {
-	// Match gpt[._-]?6[._-]2 (not gpt62) followed by -astra or -sol
-	return /(?:^|[/@:._-])gpt[._-]?6[._-]2[._-](?:astra|sol)(?:$|[/@:._-])/.test(normalizeModelId(value));
+	return /(?:^|[/@:._-])gpt[._-]?6(?:[._-]2|2)[._-](?:astra|sol)(?:$|[/@:._-])/.test(normalizeModelId(value));
 }
 
 export function isGpt62Model(model: Model): boolean {

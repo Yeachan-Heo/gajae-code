@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Yeongyu Kim and senpi contributors
 
-import { isGpt62Model, type Model } from "./model-matchers";
 import { ADDITION_MARKER, buildBehavior } from "./behavior";
+import { isGpt62Model, type Model } from "./model-matchers";
 
 /**
  * Overlay context from the before_agent_start hook.
@@ -116,7 +116,13 @@ export function applyGpt62OverlayToSystemPrompt(
 	isSubagent: boolean,
 	toolNames: string[],
 ): string[] {
-	if (!model || !isGpt62Model(model)) {
+	if (
+		!model ||
+		typeof model.id !== "string" ||
+		!model.id.trim() ||
+		(model.name !== undefined && typeof model.name !== "string") ||
+		!isGpt62Model(model)
+	) {
 		return systemPrompt;
 	}
 

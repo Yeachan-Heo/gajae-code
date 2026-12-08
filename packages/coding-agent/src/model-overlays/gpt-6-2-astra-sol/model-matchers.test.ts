@@ -1,4 +1,4 @@
-import { describe, it, expect } from "bun:test";
+import { describe, expect, it } from "bun:test";
 import { isGpt62Model } from "./model-matchers";
 
 describe("GPT-6.2 model matcher", () => {
@@ -84,7 +84,9 @@ describe("GPT-6.2 model matcher", () => {
 
 		it("requires exact version match", () => {
 			expect(isGpt62Model({ id: "gpt-6.20-astra" })).toBe(false);
-			expect(isGpt62Model({ id: "gpt-62-astra" })).toBe(false);
+			expect(isGpt62Model({ id: "gpt-62-astra" })).toBe(true);
+			expect(isGpt62Model({ id: "gpt62-sol" })).toBe(true);
+			expect(isGpt62Model({ id: "gpt-620-astra" })).toBe(false);
 		});
 
 		it("requires variant after version", () => {

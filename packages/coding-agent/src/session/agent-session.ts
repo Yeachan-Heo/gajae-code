@@ -435,6 +435,7 @@ import { shutdownAll as shutdownAllLspClients } from "../lsp/client";
 import { resolveMemoryBackendId } from "../memory-backend/resolve";
 import { createMemoryBackendService } from "../memory-backend/service";
 import type { MemoryBackend } from "../memory-backend/types";
+import { applyGpt62OverlayToSystemPrompt } from "../model-overlays/gpt-6-2-astra-sol";
 import {
 	BrokerWorkflowGateEmitter,
 	FileGateStore,
@@ -459,7 +460,6 @@ import { type AgentRegistry, MAIN_AGENT_ID } from "../registry/agent-registry";
 import type { LazyService } from "../runtime/lazy-service";
 import type { NetworkPrewarmRuntime } from "../runtime/network-prewarm-service";
 import type { WorkspaceTreeRuntime } from "../runtime/workspace-tree-service";
-type ModelForOverlay = { id: string; name?: string };
 import { type ExactMcpServerControlResult, MCPManager, type PreparedExactMcpCatalog } from "../runtime-mcp/manager";
 import { omitPluginMcpNameShadows, retainPluginMcpMandatoryNames } from "../runtime-mcp/plugin-mcp-name-filter";
 import { type ExactMcpControls, getExactMcpControls, revokeExactMcpControls } from "../runtime-mcp/redaction";
@@ -484,7 +484,6 @@ import {
 } from "../skill-state/workflow-mutation-guard";
 import { invalidateHostMetadata } from "../ssh/connection-manager";
 import { buildVolatileProjectContext } from "../system-prompt";
-import { applyGpt62OverlayToSystemPrompt } from "../model-overlays/gpt-6-2-astra-sol";
 import { DelegationHintController } from "../task/delegation-hint";
 import { modelSupportsThinkingOff, resolveThinkingLevelForModel, toReasoningEffort } from "../thinking";
 import {
@@ -529,7 +528,6 @@ import {
 	type WorkflowIntentDiff,
 } from "../workflow/workflow-intent-diff";
 import { buildWorkspaceTree, type WorkspaceTree } from "../workspace-tree";
-import type { Model as Gpt62Model } from "../model-overlays/gpt-6-2-astra-sol/model-matchers";
 import type { AuthStorage } from "./auth-storage";
 import {
 	DefaultModelSelectionRecoveryError,
@@ -2676,20 +2674,6 @@ function sanitizePostPublicationError(error: string | undefined): string | undef
 		.replace(/\s+/gu, " ")
 		.trim();
 	return truncateHeadBytes(normalized || "unknown worker integration error", POST_PUBLICATION_ERROR_MAX_BYTES).text;
-}
-
-// GPT-6.2 overlay context from agent state
-function buildOverlayContextFromSession(session: AgentSession): {
-	model?: ModelForOverlay;
-	isSubagent: boolean;
-	toolNames: string[];
-} {
-	const agent = session.agent;
-	return {
-		model: agent.state.model,
-		isSubagent: false, // TODO: determine from session context if needed
-		toolNames: session.getActiveToolNames(),
-	};
 }
 
 export class WorkerIntegrationRequestScheduler {
@@ -18931,12 +18915,16 @@ export class AgentSession {
 					}
 					// Apply GPT-6.2 Astra/Sol overlay if model matches (temporary 6.2-only feature)
 					const currentPrompt = this.agent.state.systemPrompt;
-					const overlayCtx = buildOverlayContextFromSession(this);
+					// Both extension metadata and registry kind use the SDK's canonical
+					// taskDepth/parentTaskPrefix/currentAgentType classification.
+					const sessionKind =
+						this.#extensionRunner?.createContext().sessionMetadata?.kind ??
+						this.#agentRegistry?.get(this.#agentId ?? "")?.kind;
 					const withOverlay = applyGpt62OverlayToSystemPrompt(
 						currentPrompt,
-						overlayCtx.model,
-						overlayCtx.isSubagent,
-						overlayCtx.toolNames,
+						this.agent.state.model,
+						sessionKind ? sessionKind === "sub" : this.taskDepth > 0,
+						this.getActiveToolNames(),
 					);
 					if (withOverlay !== currentPrompt) {
 						this.agent.setSystemPrompt(withOverlay);
