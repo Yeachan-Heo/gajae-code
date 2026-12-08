@@ -1,4 +1,4 @@
-import { Editor, type KeyId, matchesKey, parseKittySequence } from "@gajae-code/tui";
+import { Editor, type EditorTopBorder, type KeyId, matchesKey, parseKittySequence } from "@gajae-code/tui";
 import { BracketedPasteHandler } from "@gajae-code/tui/bracketed-paste";
 import { type AppKeybinding, KEYBINDINGS } from "../../config/keybindings";
 import { macosOptionChordForComposedText } from "../utils/macos-option-forwarding";
@@ -140,6 +140,25 @@ export class CustomEditor extends Editor {
 	#pendingPasteDecision: PendingPasteDecision | undefined;
 	#pendingPasteInput: string[] = [];
 	#pendingPasteInputBytes = 0;
+	#topBorderContent: EditorTopBorder | undefined = undefined;
+
+	getTopBorder(): EditorTopBorder | undefined {
+		return this.#topBorderContent;
+	}
+
+	override setTopBorder(content: EditorTopBorder | undefined): void {
+		if (
+			this.#topBorderContent === content ||
+			(this.#topBorderContent !== undefined &&
+				content !== undefined &&
+				this.#topBorderContent.content === content.content &&
+				this.#topBorderContent.width === content.width)
+		) {
+			return;
+		}
+		this.#topBorderContent = content;
+		super.setTopBorder(content);
+	}
 
 	setActionKeys(action: ConfigurableEditorAction, keys: KeyId[]): void {
 		this.#actionKeys.set(action, [...keys]);

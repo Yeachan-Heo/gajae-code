@@ -196,6 +196,7 @@ const SPECS: Readonly<Record<string, ProviderAuthSpec>> = {
 	// API keys
 	openai: { name: "OpenAI API", category: "api-key", docsUrl: "https://platform.openai.com/api-keys" },
 	google: { name: "Google Gemini API", category: "api-key", docsUrl: "https://aistudio.google.com/apikey" },
+	"google-ai-ultra": { name: "Google AI Ultra", category: "subscription", signIn: browser, key: "none" },
 	groq: { name: "Groq", category: "api-key", docsUrl: "https://console.groq.com/keys" },
 	mistral: { name: "Mistral", category: "api-key", docsUrl: "https://console.mistral.ai/api-keys" },
 	minimax: { name: "MiniMax API", category: "api-key" },

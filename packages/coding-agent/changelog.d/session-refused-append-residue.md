@@ -1,3 +1,0 @@
-### Fixed
-
-- A session append that fails without writing no longer leaves side effects behind. This covers a refusal by the managed transcript's expected-identity fence, a refusal because another process owns the session, and any other failure that rolls the entry back. After such a failure, `getSessionMessageEntryId` returns the message's previous id, or none, instead of an id that never reached the transcript, and a pending session-title regeneration is no longer cancelled. When the append was refused before writing, the session's entry, leaf and label revision counters also return to their values before the attempt. An append whose write may have landed still keeps its entry, entry id and side effects.

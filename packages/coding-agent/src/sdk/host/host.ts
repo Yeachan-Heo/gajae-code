@@ -143,6 +143,7 @@ export const SESSION_HOST_OBSERVER_CAPABILITY = "session_host_observer_v1";
  * of every frame its positioned envelope already reached.
  */
 export const POSITIONED_NOTIFICATION_EFFECTS_CAPABILITY = "positioned_notification_effects_v1";
+export const CLIENT_PING_PONG_CAPABILITY = "client_ping_pong";
 export const CAP_GATED_FRAME_KINDS: ReadonlyMap<string, string> = new Map([
 	["tool_activity", TOOL_ACTIVITY_CAPABILITY],
 	["reasoning_summary", TOOL_ACTIVITY_CAPABILITY],
@@ -918,6 +919,14 @@ export class SessionSdkHost {
 							message: responseError.message,
 						});
 					}
+					break;
+				}
+				case "ping": {
+					if (typeof frame.nonce !== "string") {
+						this.handleMalformedFrame(connectionId, "ping nonce must be a string.");
+						break;
+					}
+					await this.#sendBestEffort(connectionId, { type: "pong", nonce: frame.nonce });
 					break;
 				}
 				default:

@@ -51,6 +51,7 @@ export declare class ComputerController {
   keypress(expectedEpoch: number | undefined | null, keys: Array<string>): void
   wait(expectedEpoch: number | undefined | null, ms: number): void
 }
+
 /**
  * Incrementally ingests old/new text and computes an exact line diff on a
  * worker thread once both sides finish.
@@ -699,7 +700,7 @@ export declare function __piNativesPublishOutcomeV1(): void
  * `packages/natives/native/index.js` (which derives the name from
  * `package.json#version`).
  */
-export declare function __piNativesV0_22_2(): void
+export declare function __piNativesV0_22_5(): void
 
 /**
  * Apply conservative pre-execution rewrites to a bash command.
@@ -1102,7 +1103,7 @@ export interface DiffChange {
  * `diffArrays` semantics (exact code-unit equality, empty lines preserved),
  * returning only run lengths.
  *
- * Callers that map line numbers — like hashline recovery — need the counts,
+ * Callers that map line numbers need the counts,
  * not another copy of the text.
  */
 export declare function diffLineRuns(oldText: string, newText: string): Array<DiffRun>
@@ -1466,8 +1467,9 @@ export interface FileLockPruneResult {
   /**
    * Present only for `in_use` (why it may be in use: `open_elsewhere`,
    * `nested_pid_namespace`, `non_local_filesystem`, `file_server_running`,
-   * `process_list_unreadable`, `process_unreadable`, `descriptor_unreadable`
-   * or `gjc_unreadable`), `unavailable`, `timed_out` and `failed`.
+   * `proc_hides_processes`, `process_list_unreadable`, `process_unreadable`,
+   * `descriptor_unreadable` or `gjc_unreadable`), `unavailable`, `timed_out`
+   * and `failed`.
    */
   code?: string
   message?: string
@@ -1754,8 +1756,6 @@ export interface GrepResult {
   /** Whether the limit/offset stopped the search early. */
   limitReached?: boolean
 }
-
-export declare function h06FormatHashLines(text: string, startLine?: number | undefined | null): string
 
 /**
  * Quick check if content matches a pattern.
@@ -2834,9 +2834,10 @@ export interface ProcessWaitOptions {
  * - while this host runs a file server that could serve its files to another
  *   host (`file_server_running`): a process named `nfsd`, `smbd`, `ksmbd` (or
  *   a `ksmbd:` thread), `afpd`, `ganesha.nfsd` or `AppleFileServer`, or the
- *   in-kernel NFS server reporting threads. A process list that cannot be
- *   read, or a `/proc` mounted to hide processes (`hidepid=` other than
- *   `0`/`off`, or `subset=pid`), answers `process_list_unreadable`.
+ *   in-kernel NFS server reporting threads. A process list that cannot be read
+ *   answers `process_list_unreadable`; a `/proc` mounted to hide processes
+ *   (`hidepid=` other than `0`/`off`, or `subset=pid`) answers
+ *   `proc_hides_processes`.
  *
  * `timeoutMs` bounds the caller's wait (default 2000, clamped to 1-60000).
  */

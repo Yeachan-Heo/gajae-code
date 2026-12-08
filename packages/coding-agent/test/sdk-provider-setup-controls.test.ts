@@ -8,7 +8,7 @@ import { Agent } from "@gajae-code/agent-core";
 import { getProviderAuthDescriptor, listProviderAuthDescriptors } from "@gajae-code/ai/core";
 import { readModelCache } from "@gajae-code/ai/model-cache";
 import type { ConfigFile } from "@gajae-code/coding-agent/config/config-file";
-import { withFileLock } from "@gajae-code/coding-agent/config/file-lock";
+import * as fileLock from "@gajae-code/coding-agent/config/file-lock";
 import { ModelRegistry, ModelsConfigFile } from "@gajae-code/coding-agent/config/model-registry";
 import type { ModelProfileConfig, ModelsConfig } from "@gajae-code/coding-agent/config/models-config-schema";
 import { resolveConfigValue } from "@gajae-code/coding-agent/config/resolve-config-value";
@@ -33,6 +33,8 @@ const ENV_NAMES = [
 	"VLLM_API_KEY",
 	"VLLM_BASE_URL",
 	"VLLM_REMOTE_KEY",
+	"OMLX_BASE_URL",
+	"RAPID_MLX_BASE_URL",
 	"STRAY_ENV_BASE_URL",
 	"LITELLM_API_KEY",
 ];
@@ -1175,6 +1177,33 @@ describe("SDK secure-local provider setup controls", () => {
 		).rejects.toMatchObject({ code: "invalid_input" });
 	});
 
+	it.each([
+		["omlx", "OMLX_BASE_URL", "http://127.0.0.1:8080/v1"],
+		["rapid-mlx", "RAPID_MLX_BASE_URL", "http://localhost:8000/v1"],
+	] as const)("ignores non-loopback %s env endpoints and falls back to the default while keeping loopback env values", async (provider, envVar, defaultBaseUrl) => {
+		process.env[envVar] = "http://127.0.0.1:9000/v1";
+		expect(await controls.execute("provider.endpoint.get", { provider })).toMatchObject({
+			values: { baseUrl: "http://127.0.0.1:9000/v1" },
+			source: { baseUrl: "env" },
+		});
+
+		for (const ignored of ["http://app.localhost:9000/v1", "https://remote.example.com/v1"]) {
+			process.env[envVar] = ignored;
+			const fallback = (await controls.execute("provider.endpoint.get", { provider })) as ProviderEndpointState;
+			expect(fallback).toMatchObject({
+				values: { baseUrl: defaultBaseUrl },
+				source: { baseUrl: "default" },
+			});
+		}
+
+		// Writing the reported default back succeeds even while the ignored non-loopback env var stays set.
+		const reported = (await controls.execute("provider.endpoint.get", { provider })) as ProviderEndpointState;
+		expect(await controls.execute("provider.endpoint.set", { provider, values: reported.values })).toMatchObject({
+			saved: true,
+		});
+		expect((await models())[provider]).toEqual({ baseUrl: defaultBaseUrl });
+	});
+
 	it("requires a key for a remote vLLM or SGLang endpoint and never writes auth: none there", async () => {
 		for (const provider of ["vllm", "sglang"]) {
 			const values = { baseUrl: `https://${provider}.example.test/v1` };
@@ -1215,7 +1244,7 @@ describe("SDK secure-local provider setup controls", () => {
 	it("sees a key stored while the endpoint write waits for the models.yml lock", async () => {
 		const entered = Promise.withResolvers<void>();
 		const release = Promise.withResolvers<void>();
-		const holder = withFileLock(modelsPath, async () => {
+		const holder = fileLock.withFileLock(modelsPath, async () => {
 			entered.resolve();
 			await release.promise;
 		});
@@ -1240,7 +1269,7 @@ describe("SDK secure-local provider setup controls", () => {
 			const service = new ProviderSetupControls(session);
 			const entered = Promise.withResolvers<void>();
 			const release = Promise.withResolvers<void>();
-			const holder = withFileLock(modelsPath, async () => {
+			const holder = fileLock.withFileLock(modelsPath, async () => {
 				entered.resolve();
 				await release.promise;
 			});
@@ -1441,6 +1470,43 @@ describe("SDK secure-local provider setup controls", () => {
 		let reads = 0;
 		const reload = spyOn(auth, "reload").mockImplementation(async () => {
 			if (++reads > 1) throw new Error("store unavailable");
+			await originalReload();
+		});
+		restore.push(() => reload.mockRestore());
+		expect(await controls.execute("provider.preset.add", { presetId: "minimax" })).toMatchObject({
+			saved: true,
+			credential: "unverified",
+		});
+	});
+
+	it("reports environment when a stored key command yields nothing, and stored when it yields a key", async () => {
+		process.env.MINIMAX_CODE_API_KEY = "env-key";
+		for (const [index, key] of ["!true", "!exit 3"].entries()) {
+			await auth.set("minimax-code", { type: "api_key", key });
+			expect(
+				await controls.execute("provider.preset.add", {
+					presetId: "minimax",
+					...(index > 0 ? { replace: true } : {}),
+				}),
+			).toMatchObject({ saved: true, credential: "environment" });
+			expect((await models())["minimax-code"]).toMatchObject({ apiKeyEnv: "MINIMAX_CODE_API_KEY" });
+		}
+		await auth.set("minimax-code", { type: "api_key", key: "!printf minimax-key-from-command" });
+		expect(await controls.execute("provider.preset.add", { presetId: "minimax", replace: true })).toMatchObject({
+			saved: true,
+			credential: "stored",
+		});
+		expect((await models())["minimax-code"]).toMatchObject({ credential: "store" });
+	});
+
+	it("reports unverified when an unresolved stored key command appears during an env-backed add", async () => {
+		process.env.MINIMAX_CODE_API_KEY = "env-key";
+		const peer = await AuthStorage.create(path.join(dir, "auth.db"));
+		restore.push(() => peer.close());
+		const originalReload = auth.reload.bind(auth);
+		let reads = 0;
+		const reload = spyOn(auth, "reload").mockImplementation(async () => {
+			if (++reads === 2) await peer.set("minimax-code", { type: "api_key", key: "!printf peer-command-key" });
 			await originalReload();
 		});
 		restore.push(() => reload.mockRestore());
@@ -1774,7 +1840,7 @@ describe("SDK secure-local provider setup controls", () => {
 		async function holdLock(): Promise<() => Promise<void>> {
 			const entered = Promise.withResolvers<void>();
 			const release = Promise.withResolvers<void>();
-			const holder = withFileLock(modelsPath, async () => {
+			const holder = fileLock.withFileLock(modelsPath, async () => {
 				entered.resolve();
 				await release.promise;
 			});
@@ -1802,14 +1868,15 @@ describe("SDK secure-local provider setup controls", () => {
 			expect(await Bun.file(modelsPath).exists()).toBe(false);
 		});
 
-		/** Store a key for `provider` once the models.yml temp file is opened: after the in-lock decision, before the rename. */
-		function storeKeyBeforeRename(provider: string): void {
+		/** Change credentials after the models.yml decision, while preparing the replacement file. */
+		function changeCredentialsBeforeRename(change: () => void | Promise<void>): void {
 			const open = fs.open;
-			let stored = false;
+			const tempPrefix = path.join(dir, ".models.yml.");
+			let changed = false;
 			const openSpy = spyOn(fs, "open").mockImplementation(async (file, ...rest) => {
-				if (!stored && String(file).endsWith(".tmp")) {
-					stored = true;
-					await auth.set(provider, { type: "api_key", key: "sk-arrived-before-rename" });
+				if (!changed && String(file).startsWith(tempPrefix) && String(file).endsWith(".tmp")) {
+					changed = true;
+					await change();
 				}
 				return open(file, ...rest);
 			});
@@ -1824,7 +1891,7 @@ describe("SDK secure-local provider setup controls", () => {
 			).toMatchObject({ saved: true });
 			const before = await Bun.file(modelsPath).text();
 			// ...but a key landing between the decision and the commit refuses it, leaving models.yml as it was.
-			storeKeyBeforeRename("litellm");
+			changeCredentialsBeforeRename(() => auth.set("litellm", { type: "api_key", key: "sk-arrived-before-rename" }));
 			await expect(
 				controls.execute("provider.endpoint.set", {
 					provider: "litellm",
@@ -1834,9 +1901,46 @@ describe("SDK secure-local provider setup controls", () => {
 			expect(await Bun.file(modelsPath).text()).toBe(before);
 		});
 
+		it.each([
+			"stored",
+			"runtime",
+		] as const)("refuses stale auth: none when a %s key arrives before a same-origin commit", async source => {
+			const original = "# Local inference\nproviders:\n  vllm:\n    baseUrl: http://127.0.0.1:8000/v1\n";
+			await Bun.write(modelsPath, original);
+			const key = "test-vllm-key";
+			if (source === "stored") {
+				const peer = await AuthStorage.create(path.join(dir, "auth.db"));
+				restore.push(() => peer.close());
+				changeCredentialsBeforeRename(() => peer.set("vllm", { type: "api_key", key }));
+			} else {
+				changeCredentialsBeforeRename(() => auth.setRuntimeApiKey("vllm", key));
+			}
+			const baseUrl = "http://127.0.0.1:8000/other/v1";
+			const input = { provider: "vllm", values: { baseUrl } };
+			await expect(controls.execute("provider.endpoint.set", input)).rejects.toMatchObject({ code: "busy" });
+			expect(await Bun.file(modelsPath).text()).toBe(original);
+			await expect(controls.execute("provider.endpoint.set", input)).resolves.toMatchObject({ saved: true });
+			const { vllm } = await models();
+			expect(vllm?.baseUrl).toBe(baseUrl);
+			expect(vllm?.auth).toBeUndefined();
+		});
+
+		it("preserves explicit auth: none on a LiteLLM endpoint edit", async () => {
+			await Bun.write(
+				modelsPath,
+				YAML.stringify({ providers: { litellm: { baseUrl: "http://localhost:4000/v1", auth: "none" } } }),
+			);
+			changeCredentialsBeforeRename(() => auth.set("litellm", { type: "api_key", key: "test-litellm-key" }));
+			const baseUrl = "http://localhost:4000/v2";
+			await expect(
+				controls.execute("provider.endpoint.set", { provider: "litellm", values: { baseUrl } }),
+			).resolves.toMatchObject({ saved: true });
+			expect((await models()).litellm).toMatchObject({ baseUrl, auth: "none" });
+		});
+
 		it("refuses a preset add when a key is stored after its check and before the rename", async () => {
 			// A pasted key: no env key or entry counts, only the stored row that arrives.
-			storeKeyBeforeRename("litellm");
+			changeCredentialsBeforeRename(() => auth.set("litellm", { type: "api_key", key: "sk-arrived-before-rename" }));
 			await expect(
 				controls.execute("provider.preset.add", {
 					presetId: "litellm",
@@ -2118,5 +2222,73 @@ describe("SDK secure-local provider setup controls", () => {
 			}),
 		).rejects.toMatchObject({ code: "provider_setup_failed" });
 		expect(await Bun.file(modelsPath).exists()).toBe(false);
+	});
+
+	it("reports persistent models.yml lock failures as unavailable and contention as busy without leaking paths", async () => {
+		const operations = [
+			["provider.endpoint.set", { provider: "lm-studio", values: { baseUrl: "http://127.0.0.1:1/v1" } }],
+			["provider.preset.add", { presetId: "minimax", apiKey: "test-key-lock-distinction" }],
+		] as const;
+
+		for (const [operation, input] of operations) {
+			const orphanSpy = spyOn(fileLock, "withFileLock").mockImplementationOnce(async filePath => {
+				throw new fileLock.FileLockAcquireError(
+					filePath,
+					`${filePath}.lock`,
+					50,
+					`orphan transition retained at ${filePath}.lock.removing`,
+					"orphan_transition",
+					`${filePath}.lock.removing`,
+				);
+			});
+			restore.push(() => orphanSpy.mockRestore());
+			const orphanFailure = await controls.execute(operation, input).catch((error: unknown) => error);
+			expect(orphanFailure).toMatchObject({
+				code: "unavailable",
+				message:
+					"Model settings are locked by a process that didn't finish; retrying won't help until that lock is cleaned up.",
+			});
+			const orphanText = `${String(orphanFailure)} ${JSON.stringify(orphanFailure)}`;
+			for (const leaked of [dir, ".lock", "orphan_transition", "test-key-lock-distinction"]) {
+				expect(orphanText).not.toContain(leaked);
+			}
+
+			const removalSpy = spyOn(fileLock, "withFileLock").mockImplementationOnce(async filePath => {
+				throw new fileLock.FileLockAcquireError(
+					filePath,
+					`${filePath}.lock`,
+					50,
+					"dead owner",
+					"acquire_timeout",
+					undefined,
+					{
+						outcome: "cleanup_failed",
+						message: "refused by host",
+						manualCleanupCommand: `rm -rf -- '${filePath}.lock'`,
+					},
+				);
+			});
+			restore.push(() => removalSpy.mockRestore());
+			const removalFailure = await controls.execute(operation, input).catch((error: unknown) => error);
+			expect(removalFailure).toMatchObject({
+				code: "unavailable",
+				message:
+					"Model settings are locked by a process that didn't finish; retrying won't help until that lock is cleaned up.",
+			});
+
+			const contentionSpy = spyOn(fileLock, "withFileLock").mockImplementationOnce(async filePath => {
+				throw new fileLock.FileLockAcquireError(filePath, `${filePath}.lock`, 50, "peer");
+			});
+			restore.push(() => contentionSpy.mockRestore());
+			const contentionFailure = await controls.execute(operation, input).catch((error: unknown) => error);
+			expect(contentionFailure).toMatchObject({
+				code: "busy",
+				message: "Model settings are being saved; try again in a moment.",
+			});
+			const contentionText = `${String(contentionFailure)} ${JSON.stringify(contentionFailure)}`;
+			for (const leaked of [dir, ".lock", "test-key-lock-distinction"]) {
+				expect(contentionText).not.toContain(leaked);
+			}
+		}
 	});
 });
