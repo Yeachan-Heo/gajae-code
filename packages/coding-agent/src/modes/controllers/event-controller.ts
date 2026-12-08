@@ -422,7 +422,12 @@ export class EventController {
 		this.#visibleTranscriptChanged = false;
 		this.#handlingEvent = true;
 		try {
-			this.ctx.statusLine.invalidate();
+			// Streaming deltas cannot switch git branches; preserve StatusLine's 1s TTL
+			// branch cache across message_update / tool_execution_update deltas while
+			// invalidating on lifecycle and tool-completion boundaries.
+			if (event.type !== "message_update" && event.type !== "tool_execution_update") {
+				this.ctx.statusLine.invalidate();
+			}
 			this.ctx.updateEditorTopBorder();
 			const run = this.#handlers[event.type] as (e: AgentSessionEvent) => Promise<void>;
 			await run(event);

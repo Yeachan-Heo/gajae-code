@@ -2,6 +2,51 @@
 
 ## [Unreleased]
 
+## [0.22.5] - 2026-12-07
+
+### Added
+
+- `gjc setup provider --preset teamorouter` (alias: `teamo-router`): OpenAI-compatible custom provider for TeamoRouter (`TEAMOROUTER_API_KEY`, models discovered live from the authenticated `/v1/models` route).
+
+- `gjc setup provider --preset worldrouter`: OpenAI-compatible WorldRouter preset with authenticated model discovery.
+
+### Changed
+
+- Reused the queried model catalog across validation, confirmation, and notification within ACP `thinking` config option updates in `packages/coding-agent`
+
+- Deferred `buildCustomReferenceMap()` in `model-registry.ts` from module evaluation until the first custom-model reference lookup, avoiding eager `models.json` parsing and bundled provider hydration when importing `model-registry.ts`.
+
+### Removed
+
+- **Edit mode: Hashline**. The hashline edit mode and all associated infrastructure have been removed. The model-family-based edit mode routing now maps MiniMax, GLM, and Kimi/Moonshot models to `replace` mode instead of the retired `hashline` mode. Persisted settings with `edit.mode: hashline` or `edit.modelVariants` values set to `hashline` are automatically migrated to `auto` and `replace` respectively on session start. The `readHashLines` setting has been removed; read output now displays optional line numbers based on the `readLineNumbers` setting instead of hashline anchors.
+
+### Fixed
+
+- A model preset registry or `models.yml` load failure no longer blocks profiles that are still available locally or built in. `model_profile_registry_error` is now returned only when the requested profile is missing while the registry is degraded, and its message no longer blames `models.yml` alone. (#8262)
+
+- A prompt sent over ACP is no longer refused with "Model preset has no usable provider credentials" while the host would run it. The profile list now judges non-default roles the way preset activation does (a qualified role only has to exist in the catalog), reports a credential state it could not read as unknown instead of unavailable, and the ACP gate asks the host again before refusing a prompt instead of replaying the answer recorded at load time. A preset with no usable credentials is still refused. Overlapping prompts on one session while the gate asks the host again each get an answer, and a credential state that cannot be read for a role named without a provider is also reported as unknown. The credential recheck runs under the prompt's own admission reservation, so a `/progress` command, a second prompt, a cancel or a close meets the ordinary guards during it; a recheck answer that arrives after a profile switch is discarded, and a prompt whose session was closed meanwhile is refused like a prompt for a closed session.
+
+- Preserved bounded optional `comment` (up to 4096 characters) and validated `kind` fields on `"selected"` permission outcomes returned by ACP reverse permission requests in `packages/coding-agent`
+
+- The first request after a compaction no longer draws an HTTP 400 `Invalid signature in thinking block` on Anthropic models. The turns kept after the summary carry thinking signed over the messages the summary replaced, and the provider always rejected it; the request was then retried without that thinking. Kept turns are now flagged when the session context is built, so the provider leaves their thinking out of the first request. The stored transcript and the in-memory messages are unchanged, and the signature retry stays as the fallback.
+
+- `gjc models presets refresh`, `pin`, `rollback`, `unpin`, `disable`, and `enable` now report an actionable one-line failure and a non-zero exit code instead of reaching the process-level uncaught handler with a stack trace and a crash record. A corrupt cache state, an unaccepted revision, and an offline refresh are the cases an operator hits precisely while trying to repair the registry, so the recovery commands themselves must not crash.
+
+- Choosing a DEFAULT model (with or without a reasoning level) in `/model` while a turn is running no longer leaves the selector frozen until the turn ends. The selector closes with a "queued until the agent is idle" status, and the change applies when the turn finishes, matching model-profile changes. The pending flag is now claimed synchronously before any credential check, so a second DEFAULT pick or an all-targets pick that includes DEFAULT while one is already queued is refused with a status instead of conflicting with the first and rolling back the session. The guard is released in finally blocks on all exit paths, including credential failures. A closed selector's late Escape no longer closes a newly opened one ([#8162](https://github.com/Yeachan-Heo/gajae-code/issues/8162)).
+
+- A model registry opened with a relative models path now resolves it once, when it is created, so the reload after a custom profile save, rename or delete (and the model cache beside it) reads the file the write went to even if the process changed its working directory meanwhile (#8228).
+
+- A cached model preset registry no longer becomes unreadable when a signed revision names a model API this build does not support. Removing `google-gemini-cli` in 0.22.4 made every cache holding an older revision fail with "Registry primary cache state is unreadable.", and `gjc models presets refresh` could not recover it. Such rows are still covered by signature and digest verification and are skipped when presets load. (#8262)
+
+- An unreadable model preset registry state file no longer blocks startup with "Registry primary cache state is unreadable." GJC serves the signed, fully verified backup copy (keeping its anti-rollback floor) when the primary copy cannot be read, and the next registry refresh moves copies that cannot be read at all aside as `*.unreadable-<timestamp>` and downloads the latest signed revision, so no manual cleanup of `~/.gjc/agent/model-presets` is needed.
+
+- Session owner sidecar pruning now stops for the rest of the process under a `/proc` mounted to hide processes, as documented, instead of retrying on every scheduled sweep. A process list that merely failed to read is still retried, since that can be transient (#8200).
+- A running file server (`file_server_running`, matched by process name) now refuses only the current sidecar prune sweep instead of disabling pruning until the process exits, so a briefly running `smbd`-named process no longer turns cleanup off in every live gjc (#8200).
+
+- `auth.apiKey.store` now refuses a key that the provider check's request header cannot carry (for example one containing a zero-width space or Hangul) with `invalid_key` instead of the generic authorization failure; a check cut short by retirement still reports the generic failure.
+
+- Advertised `client_ping_pong` in SDK WebSocket `hello.capabilities` and handled client `ping` frames with matching `pong` replies in `packages/coding-agent`
+
 ## [0.22.4] - 2026-12-04
 
 ### Added
