@@ -16,7 +16,11 @@ import type {
 	TextContent,
 	Usage,
 } from "@gajae-code/ai/core";
-import { hasAdjacentPrivateThinkingBlocks } from "@gajae-code/ai/core";
+import {
+	carryThinkingPrefixInvalidated,
+	hasAdjacentPrivateThinkingBlocks,
+	markThinkingPrefixInvalidated,
+} from "@gajae-code/ai/core";
 import type * as native from "@gajae-code/natives";
 
 function nativeSessionManager(): typeof import("@gajae-code/natives") {
@@ -892,6 +896,16 @@ export function getUserMessageViewportAnchorIds(messages: readonly AgentMessage[
 	});
 }
 
+function transferSingleSessionMessageIdentity(source: AgentMessage, target: AgentMessage): void {
+	const entryId = getSessionMessageEntryId(source);
+	if (entryId) associateSessionMessageEntryId(target, entryId);
+	const observationId = getSessionMessageObservationId(source);
+	if (observationId) associateSessionMessageObservationId(target, observationId);
+	const anchorId = getSessionMessageViewportAnchorId(source);
+	if (anchorId) associateSessionMessageViewportAnchorId(target, anchorId);
+	carryThinkingPrefixInvalidated(source, target);
+}
+
 export function transferSessionMessageIdentity(source: AgentMessage[], target: AgentMessage[]): void {
 	if (source.length !== target.length) {
 		throw new Error(
@@ -899,13 +913,21 @@ export function transferSessionMessageIdentity(source: AgentMessage[], target: A
 		);
 	}
 	for (let index = 0; index < source.length; index++) {
-		const entryId = getSessionMessageEntryId(source[index]);
-		if (entryId) associateSessionMessageEntryId(target[index], entryId);
-		const observationId = getSessionMessageObservationId(source[index]);
-		if (observationId) associateSessionMessageObservationId(target[index], observationId);
-		const anchorId = getSessionMessageViewportAnchorId(source[index]);
-		if (anchorId) associateSessionMessageViewportAnchorId(target[index], anchorId);
+		transferSingleSessionMessageIdentity(source[index], target[index]);
 	}
+}
+
+/**
+ * Turns kept after a compaction summary were signed over the messages the summary replaced.
+ * The returned copy is marked so a provider that verifies thinking signatures drops that
+ * thinking from the request; the stored entry and the copy's content stay untouched.
+ */
+function markKeptTurnThinking(message: AgentMessage): AgentMessage {
+	if (message.role !== "assistant" || message.api !== "anthropic-messages") return message;
+	if (!message.content.some(block => block.type === "thinking" || block.type === "redactedThinking")) return message;
+	const copy = { ...message };
+	markThinkingPrefixInvalidated(copy);
+	return copy;
 }
 
 export interface ThinkingLevelChangeEntry extends SessionEntryBase {
@@ -3042,9 +3064,16 @@ export interface ReadonlySessionManager {
 function cloneAndFreezeSnapshot<T>(value: T): T {
 	const cloned = cloneJsonSemantic(value);
 	const freeze = (candidate: unknown, seen = new WeakSet<object>()): void => {
-		if (candidate === null || typeof candidate !== "object" || seen.has(candidate)) return;
+		if (typeof candidate !== "object" || candidate === null || seen.has(candidate)) return;
 		seen.add(candidate);
-		for (const child of Object.values(candidate)) freeze(child, seen);
+		if (Array.isArray(candidate)) {
+			for (let i = 0; i < candidate.length; i++) freeze(candidate[i], seen);
+		} else {
+			const record = candidate as Record<string, unknown>;
+			for (const key in record) {
+				if (Object.hasOwn(record, key)) freeze(record[key], seen);
+			}
+		}
 		Object.freeze(candidate);
 	};
 	freeze(cloned);
@@ -3299,21 +3328,24 @@ export function getLatestCompactionEntry(entries: SessionEntry[]): CompactionEnt
  * not an unbounded expansion.
  */
 function measureJsonLikeBytes(value: unknown, visited = new Set<object>()): number {
-	if (value === null || value === undefined) return 0;
-	if (typeof value === "string") return 2 * value.length + 16;
-	if (typeof value === "number" || typeof value === "boolean" || typeof value === "bigint") return 8;
-	if (typeof value !== "object") return 0;
+	if (typeof value !== "object" || value === null) {
+		if (typeof value === "string") return 2 * value.length + 16;
+		if (typeof value === "number" || typeof value === "boolean" || typeof value === "bigint") return 8;
+		return 0;
+	}
 	if (visited.has(value)) return 0;
 	visited.add(value);
 	if (Array.isArray(value)) {
 		let bytes = value.length * 8;
-		for (const item of value) bytes += measureJsonLikeBytes(item, visited);
+		for (let i = 0; i < value.length; i++) bytes += measureJsonLikeBytes(value[i], visited);
 		return bytes;
 	}
 	let bytes = 48;
-	for (const key of Object.keys(value)) {
+	const record = value as Record<string, unknown>;
+	for (const key in record) {
+		if (!Object.hasOwn(record, key)) continue;
 		bytes += 2 * key.length + 16;
-		bytes += measureJsonLikeBytes((value as Record<string, unknown>)[key], visited);
+		bytes += measureJsonLikeBytes(record[key], visited);
 	}
 	return bytes;
 }
@@ -3499,11 +3531,11 @@ export function buildSessionContext(
 	}
 
 	const injectedTtsrRules = Array.from(injectedTtsrRulesSet);
-	for (const [role, model] of Object.entries(models)) {
-		if (role in configuredModelChains) continue;
+	for (const role in models) {
+		if (!Object.hasOwn(models, role) || role in configuredModelChains) continue;
 		configuredModelChains[role] = {
 			role,
-			entries: [model],
+			entries: [models[role]],
 			origin: "legacy_session",
 			explicitHead: true,
 		};
@@ -3518,10 +3550,11 @@ export function buildSessionContext(
 	// 3. Emit messages after compaction
 	const messages: AgentMessage[] = [];
 
-	const appendMessage = (entry: SessionEntry) => {
+	const appendMessage = (entry: SessionEntry, keptAfterCompaction = false) => {
 		if (entry.type === "message") {
-			associateSessionMessageEntryId(entry.message, entry.id);
-			messages.push(entry.message);
+			const message = keptAfterCompaction ? markKeptTurnThinking(entry.message) : entry.message;
+			associateSessionMessageEntryId(message, entry.id);
+			messages.push(message);
 		} else if (entry.type === "custom_message") {
 			const message = createCustomMessage(
 				entry.customType,
@@ -3586,7 +3619,7 @@ export function buildSessionContext(
 					foundFirstKept = true;
 				}
 				if (foundFirstKept) {
-					appendMessage(entry);
+					appendMessage(entry, true);
 				}
 			}
 		}
@@ -3624,6 +3657,28 @@ export function buildSessionContext(
 	});
 }
 
+function cloneConfiguredModelChains(
+	chains: Record<string, ConfiguredModelChain> | undefined,
+): Record<string, ConfiguredModelChain> {
+	const cloned: Record<string, ConfiguredModelChain> = {};
+	if (!chains) return cloned;
+	for (const role in chains) {
+		if (!Object.hasOwn(chains, role)) continue;
+		const chain = chains[role];
+		cloned[role] = { ...chain, entries: [...chain.entries] };
+	}
+	return cloned;
+}
+
+function cloneTtsrRuleRecords(records: readonly TtsrInjectionRecord[] | undefined): TtsrInjectionRecord[] | undefined {
+	if (!records) return undefined;
+	const cloned = new Array<TtsrInjectionRecord>(records.length);
+	for (let i = 0; i < records.length; i++) {
+		cloned[i] = { ...records[i] };
+	}
+	return cloned;
+}
+
 function cloneSessionContext(context: SessionContext): SessionContext {
 	const messages = cloneJsonSemantic(context.messages);
 	transferSessionMessageIdentity(context.messages, messages);
@@ -3634,15 +3689,10 @@ function cloneSessionContext(context: SessionContext): SessionContext {
 		modelProfileOwnershipMarker: context.modelProfileOwnershipMarker
 			? { ...context.modelProfileOwnershipMarker }
 			: undefined,
-		configuredModelChains: Object.fromEntries(
-			Object.entries(context.configuredModelChains ?? {}).map(([role, chain]) => [
-				role,
-				{ ...chain, entries: [...chain.entries] },
-			]),
-		),
+		configuredModelChains: cloneConfiguredModelChains(context.configuredModelChains),
 
 		injectedTtsrRules: [...context.injectedTtsrRules],
-		injectedTtsrRuleRecords: context.injectedTtsrRuleRecords?.map(record => ({ ...record })),
+		injectedTtsrRuleRecords: cloneTtsrRuleRecords(context.injectedTtsrRuleRecords),
 		ttsrMessageCount: context.ttsrMessageCount,
 
 		selectedMCPToolNames: [...context.selectedMCPToolNames],
@@ -3657,8 +3707,15 @@ function freezeInternalReadSnapshot<T>(value: T): T {
 	if (process.env.NODE_ENV !== "test" && process.env.NODE_ENV !== "development") return value;
 	const copy = cloneJsonSemantic(value);
 	const freeze = (item: unknown): void => {
-		if (!item || typeof item !== "object" || Object.isFrozen(item)) return;
-		for (const child of Object.values(item as Record<string, unknown>)) freeze(child);
+		if (typeof item !== "object" || item === null || Object.isFrozen(item)) return;
+		if (Array.isArray(item)) {
+			for (let i = 0; i < item.length; i++) freeze(item[i]);
+		} else {
+			const record = item as Record<string, unknown>;
+			for (const key in record) {
+				if (Object.hasOwn(record, key)) freeze(record[key]);
+			}
+		}
 		Object.freeze(item);
 	};
 	freeze(copy);
@@ -5413,31 +5470,43 @@ function isResidentBlobSentinel(value: unknown): value is ResidentBlobSentinel {
 	);
 }
 function containsResidentSentinel(value: unknown, seen = new WeakSet<object>()): boolean {
-	if (value === null || value === undefined || typeof value !== "object") return false;
+	if (typeof value !== "object" || value === null) return false;
 	if ((value as { [RESIDENT_BLOB_SENTINEL_KEY]?: unknown })[RESIDENT_BLOB_SENTINEL_KEY] === true) return true;
 	if (seen.has(value)) return false;
 	seen.add(value);
-	if (Array.isArray(value)) return value.some(item => containsResidentSentinel(item, seen));
-	for (const child of Object.values(value)) {
-		if (containsResidentSentinel(child, seen)) return true;
+	if (Array.isArray(value)) {
+		for (let i = 0; i < value.length; i++) {
+			if (containsResidentSentinel(value[i], seen)) return true;
+		}
+		return false;
+	}
+	const record = value as Record<string, unknown>;
+	for (const key in record) {
+		if (Object.hasOwn(record, key) && containsResidentSentinel(record[key], seen)) return true;
 	}
 	return false;
 }
 
 function containsResidentImageSentinel(value: unknown, seen = new WeakSet<object>()): boolean {
-	if (value === null || value === undefined || typeof value !== "object") return false;
+	if (typeof value !== "object" || value === null) return false;
 	if (isResidentBlobSentinel(value)) return value.kind === "imageUrl" || value.kind === "imageData";
 	if (seen.has(value)) return false;
 	seen.add(value);
-	if (Array.isArray(value)) return value.some(item => containsResidentImageSentinel(item, seen));
-	for (const child of Object.values(value)) {
-		if (containsResidentImageSentinel(child, seen)) return true;
+	if (Array.isArray(value)) {
+		for (let i = 0; i < value.length; i++) {
+			if (containsResidentImageSentinel(value[i], seen)) return true;
+		}
+		return false;
+	}
+	const record = value as Record<string, unknown>;
+	for (const key in record) {
+		if (Object.hasOwn(record, key) && containsResidentImageSentinel(record[key], seen)) return true;
 	}
 	return false;
 }
 
 function collectResidentImageRefs(value: unknown, refs: Set<string>, seen = new WeakSet<object>()): void {
-	if (value === null || value === undefined || typeof value !== "object") return;
+	if (typeof value !== "object" || value === null) return;
 	if (isResidentBlobSentinel(value)) {
 		if (value.kind === "imageUrl" || value.kind === "imageData") refs.add(value.ref);
 		return;
@@ -5445,14 +5514,17 @@ function collectResidentImageRefs(value: unknown, refs: Set<string>, seen = new 
 	if (seen.has(value)) return;
 	seen.add(value);
 	if (Array.isArray(value)) {
-		for (const item of value) collectResidentImageRefs(item, refs, seen);
+		for (let i = 0; i < value.length; i++) collectResidentImageRefs(value[i], refs, seen);
 		return;
 	}
-	for (const child of Object.values(value)) collectResidentImageRefs(child, refs, seen);
+	const record = value as Record<string, unknown>;
+	for (const key in record) {
+		if (Object.hasOwn(record, key)) collectResidentImageRefs(record[key], refs, seen);
+	}
 }
 
 function collectResidentTextBlobHashes(value: unknown, hashes: Set<string>, seen = new WeakSet<object>()): void {
-	if (value === null || value === undefined || typeof value !== "object") return;
+	if (typeof value !== "object" || value === null) return;
 	if (isResidentBlobSentinel(value)) {
 		if (value.kind === "text") {
 			const hash = parseBlobRef(value.ref);
@@ -5463,10 +5535,13 @@ function collectResidentTextBlobHashes(value: unknown, hashes: Set<string>, seen
 	if (seen.has(value)) return;
 	seen.add(value);
 	if (Array.isArray(value)) {
-		for (const item of value) collectResidentTextBlobHashes(item, hashes, seen);
+		for (let i = 0; i < value.length; i++) collectResidentTextBlobHashes(value[i], hashes, seen);
 		return;
 	}
-	for (const child of Object.values(value)) collectResidentTextBlobHashes(child, hashes, seen);
+	const record = value as Record<string, unknown>;
+	for (const key in record) {
+		if (Object.hasOwn(record, key)) collectResidentTextBlobHashes(record[key], hashes, seen);
+	}
 }
 
 function recoverPersistedResidentTextBuffers(
@@ -5482,14 +5557,18 @@ function recoverPersistedResidentTextBuffers(
 		if (requested.has(hash)) recovered.set(hash, Buffer.from(value, "utf8"));
 		return;
 	}
-	if (value === null || value === undefined || typeof value !== "object" || seen.has(value)) return;
+	if (typeof value !== "object" || value === null || seen.has(value)) return;
 	seen.add(value);
 	if (Array.isArray(value)) {
-		for (const item of value) recoverPersistedResidentTextBuffers(item, requested, recovered, key, seen);
+		for (let i = 0; i < value.length; i++)
+			recoverPersistedResidentTextBuffers(value[i], requested, recovered, key, seen);
 		return;
 	}
-	for (const [childKey, child] of Object.entries(value)) {
-		recoverPersistedResidentTextBuffers(child, requested, recovered, childKey, seen);
+	const record = value as Record<string, unknown>;
+	for (const childKey in record) {
+		if (Object.hasOwn(record, childKey)) {
+			recoverPersistedResidentTextBuffers(record[childKey], requested, recovered, childKey, seen);
+		}
 	}
 }
 
@@ -5594,39 +5673,119 @@ function isImageBlock(value: unknown): value is { type: "image"; data: string; m
 	);
 }
 
-function stripUndefinedPlainObjectFields(value: unknown, path = "entry"): unknown {
-	if (value === undefined) return undefined;
-	if (value === null || typeof value !== "object") return value;
+function setOwnPlainProperty(target: Record<string, unknown>, key: string, value: unknown): void {
+	if (key === "__proto__") {
+		Object.defineProperty(target, key, {
+			value,
+			enumerable: true,
+			writable: true,
+			configurable: true,
+		});
+	} else {
+		target[key] = value;
+	}
+}
+
+function clonePlainObjectPrefixBeforeKey(source: Record<string, unknown>, stopKey: string): Record<string, unknown> {
+	const result: Record<string, unknown> = {};
+	for (const prevKey in source) {
+		if (prevKey === stopKey) break;
+		if (Object.hasOwn(source, prevKey)) {
+			setOwnPlainProperty(result, prevKey, source[prevKey]);
+		}
+	}
+	return result;
+}
+
+function cloneArrayPrefix(source: readonly unknown[], stopIndex: number): unknown[] {
+	const result = new Array<unknown>(source.length);
+	for (let j = 0; j < stopIndex; j++) {
+		result[j] = source[j];
+	}
+	return result;
+}
+
+class UndefinedArrayItemSignal extends Error {}
+
+function findUndefinedArrayItemPath(value: unknown, path: string): string | undefined {
+	if (typeof value !== "object" || value === null) return undefined;
 	if (Array.isArray(value)) {
-		let changed = false;
-		const result: unknown[] = new Array(value.length);
+		for (let index = 0; index < value.length; index++) {
+			const item = value[index];
+			if (item === undefined) return `${path}[${index}]`;
+			const found = findUndefinedArrayItemPath(item, `${path}[${index}]`);
+			if (found !== undefined) return found;
+		}
+		return undefined;
+	}
+	const prototype = Object.getPrototypeOf(value);
+	if (prototype !== Object.prototype && prototype !== null) return undefined;
+	const record = value as Record<string, unknown>;
+	for (const key in record) {
+		if (!Object.hasOwn(record, key)) continue;
+		const item = record[key];
+		if (item === undefined) continue;
+		const found = findUndefinedArrayItemPath(item, `${path}.${key}`);
+		if (found !== undefined) return found;
+	}
+	return undefined;
+}
+
+function stripUndefinedPlainObjectFieldsFast(value: unknown): unknown {
+	if (typeof value !== "object" || value === null) return value;
+	if (Array.isArray(value)) {
+		let result: unknown[] | undefined;
 		for (let index = 0; index < value.length; index++) {
 			const item = value[index];
 			if (item === undefined) {
-				throw new Error(`Session entry contains undefined array item at ${path}[${index}]`);
+				throw new UndefinedArrayItemSignal();
 			}
-			const next = stripUndefinedPlainObjectFields(item, `${path}[${index}]`);
-			if (next !== item) changed = true;
-			result[index] = next;
+			const next = stripUndefinedPlainObjectFieldsFast(item);
+			if (next !== item && result === undefined) {
+				result = cloneArrayPrefix(value, index);
+			}
+			if (result !== undefined) {
+				result[index] = next;
+			}
 		}
-		return changed ? result : value;
+		return result ?? value;
 	}
 
 	const prototype = Object.getPrototypeOf(value);
 	if (prototype !== Object.prototype && prototype !== null) return value;
 
-	let changed = false;
-	const entries: Array<readonly [string, unknown]> = [];
-	for (const [key, item] of Object.entries(value)) {
+	const record = value as Record<string, unknown>;
+	let result: Record<string, unknown> | undefined;
+	for (const key in record) {
+		if (!Object.hasOwn(record, key)) continue;
+		const item = record[key];
 		if (item === undefined) {
-			changed = true;
+			if (result === undefined) {
+				result = clonePlainObjectPrefixBeforeKey(record, key);
+			}
 			continue;
 		}
-		const next = stripUndefinedPlainObjectFields(item, `${path}.${key}`);
-		if (next !== item) changed = true;
-		entries.push([key, next]);
+		const next = stripUndefinedPlainObjectFieldsFast(item);
+		if (next !== item && result === undefined) {
+			result = clonePlainObjectPrefixBeforeKey(record, key);
+		}
+		if (result !== undefined) {
+			setOwnPlainProperty(result, key, next);
+		}
 	}
-	return changed ? Object.fromEntries(entries) : value;
+	return result ?? value;
+}
+
+function stripUndefinedPlainObjectFields(value: unknown, path = "entry"): unknown {
+	try {
+		return stripUndefinedPlainObjectFieldsFast(value);
+	} catch (error) {
+		if (error instanceof UndefinedArrayItemSignal) {
+			const badPath = findUndefinedArrayItemPath(value, path) ?? path;
+			throw new Error(`Session entry contains undefined array item at ${badPath}`);
+		}
+		throw error;
+	}
 }
 
 function normalizeSessionEntryForStorage(entry: SessionEntry): SessionEntry {
@@ -5733,49 +5892,56 @@ function residentBlobMissingPlaceholder(error: ResidentBlobMissingError): string
 }
 
 function externalizeResidentValueSync(obj: unknown, stores: ResidentBlobStores, key?: string): unknown {
-	if (obj === null || obj === undefined) return obj;
-	if (typeof obj === "string") {
-		if (key === "image_url" && isImageDataUrl(obj) && obj.length >= BLOB_EXTERNALIZE_THRESHOLD)
-			return residentBlobSentinel("imageUrl", externalizeImageDataUrlSync(stores.imageStore, obj));
-		if (shouldExternalizeResidentString(key) && obj.length >= BLOB_EXTERNALIZE_THRESHOLD)
-			return residentBlobSentinel("text", stores.textStore.putOwnedSync(Buffer.from(obj, "utf8")).ref);
+	if (typeof obj !== "object" || obj === null) {
+		if (typeof obj === "string" && obj.length >= BLOB_EXTERNALIZE_THRESHOLD) {
+			if (key === "image_url" && isImageDataUrl(obj))
+				return residentBlobSentinel("imageUrl", externalizeImageDataUrlSync(stores.imageStore, obj));
+			if (shouldExternalizeResidentString(key))
+				return residentBlobSentinel("text", stores.textStore.putOwnedSync(Buffer.from(obj, "utf8")).ref);
+		}
 		return obj;
 	}
 	if (Array.isArray(obj)) {
-		let changed = false;
-		const result: unknown[] = new Array(obj.length);
+		let result: unknown[] | undefined;
 		for (let i = 0; i < obj.length; i++) {
 			const item = obj[i];
+			let newItem: unknown;
 			if (
 				key === TEXT_CONTENT_KEY &&
 				isImageBlock(item) &&
 				!isBlobRef(item.data) &&
 				item.data.length >= BLOB_EXTERNALIZE_THRESHOLD
 			) {
-				changed = true;
-				result[i] = {
+				newItem = {
 					...item,
 					data: residentBlobSentinel("imageData", externalizeImageDataSync(stores.imageStore, item.data)),
 				};
-				continue;
+			} else {
+				newItem = externalizeResidentValueSync(item, stores, key);
 			}
-			const newItem = externalizeResidentValueSync(item, stores, key);
-			if (newItem !== item) changed = true;
-			result[i] = newItem;
+			if (newItem !== item && result === undefined) {
+				result = cloneArrayPrefix(obj, i);
+			}
+			if (result !== undefined) {
+				result[i] = newItem;
+			}
 		}
-		return changed ? result : obj;
+		return result ?? obj;
 	}
-	if (typeof obj === "object") {
-		let changed = false;
-		const entries: Array<readonly [string, unknown]> = [];
-		for (const [childKey, value] of Object.entries(obj)) {
-			const newValue = externalizeResidentValueSync(value, stores, childKey);
-			if (newValue !== value) changed = true;
-			entries.push([childKey, newValue]);
+	const record = obj as Record<string, unknown>;
+	let result: Record<string, unknown> | undefined;
+	for (const childKey in record) {
+		if (!Object.hasOwn(record, childKey)) continue;
+		const value = record[childKey];
+		const newValue = externalizeResidentValueSync(value, stores, childKey);
+		if (newValue !== value && result === undefined) {
+			result = clonePlainObjectPrefixBeforeKey(record, childKey);
 		}
-		return changed ? Object.fromEntries(entries) : obj;
+		if (result !== undefined) {
+			setOwnPlainProperty(result, childKey, newValue);
+		}
 	}
-	return obj;
+	return result ?? obj;
 }
 
 function prepareEntryForResidentSync(entry: FileEntry, stores: ResidentBlobStores): FileEntry {
@@ -5789,8 +5955,21 @@ function materializeResidentValueSync(
 	cache = new Map<string, string>(),
 	missingPolicy: ResidentBlobMissingPolicy = "throw",
 ): unknown {
-	if (obj === null || obj === undefined) return obj;
-	if (typeof obj === "string") return obj;
+	if (typeof obj !== "object" || obj === null) return obj;
+	if (Array.isArray(obj)) {
+		let result: unknown[] | undefined;
+		for (let i = 0; i < obj.length; i++) {
+			const item = obj[i];
+			const newItem = materializeResidentValueSync(item, stores, key, cache, missingPolicy);
+			if (newItem !== item && result === undefined) {
+				result = cloneArrayPrefix(obj, i);
+			}
+			if (result !== undefined) {
+				result[i] = newItem;
+			}
+		}
+		return result ?? obj;
+	}
 	if (isResidentBlobSentinel(obj)) {
 		const cacheKey = `${obj.kind}:${obj.ref}`;
 		const cached = cache.get(cacheKey);
@@ -5821,25 +6000,20 @@ function materializeResidentValueSync(
 		stores.onResidentBlobRead?.(obj.kind);
 		return resolved;
 	}
-	if (Array.isArray(obj)) {
-		let changed = false;
-		const result = obj.map(item => {
-			const newItem = materializeResidentValueSync(item, stores, key, cache, missingPolicy);
-			if (newItem !== item) changed = true;
-			return newItem;
-		});
-		return changed ? result : obj;
+	const record = obj as Record<string, unknown>;
+	let result: Record<string, unknown> | undefined;
+	for (const childKey in record) {
+		if (!Object.hasOwn(record, childKey)) continue;
+		const value = record[childKey];
+		const newValue = materializeResidentValueSync(value, stores, childKey, cache, missingPolicy);
+		if (newValue !== value && result === undefined) {
+			result = clonePlainObjectPrefixBeforeKey(record, childKey);
+		}
+		if (result !== undefined) {
+			setOwnPlainProperty(result, childKey, newValue);
+		}
 	}
-	if (typeof obj === "object") {
-		let changed = false;
-		const entries = Object.entries(obj).map(([childKey, value]) => {
-			const newValue = materializeResidentValueSync(value, stores, childKey, cache, missingPolicy);
-			if (newValue !== value) changed = true;
-			return [childKey, newValue] as const;
-		});
-		return changed ? Object.fromEntries(entries) : obj;
-	}
-	return obj;
+	return result ?? obj;
 }
 
 function materializeResidentEntrySync<T extends FileEntry | SessionEntry>(
@@ -5857,7 +6031,11 @@ function materializeResidentEntriesSync<T extends FileEntry | SessionEntry>(
 	missingPolicy: ResidentBlobMissingPolicy = "throw",
 ): T[] {
 	const cache = new Map<string, string>();
-	return entries.map(entry => materializeResidentEntrySync(entry, stores, cache, missingPolicy));
+	const result = new Array<T>(entries.length);
+	for (let i = 0; i < entries.length; i++) {
+		result[i] = materializeResidentEntrySync(entries[i], stores, cache, missingPolicy);
+	}
+	return result;
 }
 
 /** Verify staged references without materializing their full strings before commit. */
@@ -5865,7 +6043,7 @@ function assertResidentReferencesResolvableSync(entries: readonly FileEntry[], s
 	const seen = new WeakSet<object>();
 	const resolved = new Set<string>();
 	const visit = (value: unknown): void => {
-		if (value === null || value === undefined || typeof value !== "object") return;
+		if (typeof value !== "object" || value === null) return;
 		if (isResidentBlobSentinel(value)) {
 			const key = `${value.kind}:${value.ref}`;
 			if (resolved.has(key)) return;
@@ -5897,12 +6075,15 @@ function assertResidentReferencesResolvableSync(entries: readonly FileEntry[], s
 		if (ArrayBuffer.isView(value) || seen.has(value)) return;
 		seen.add(value);
 		if (Array.isArray(value)) {
-			for (const item of value) visit(item);
+			for (let i = 0; i < value.length; i++) visit(value[i]);
 			return;
 		}
-		for (const item of Object.values(value)) visit(item);
+		const record = value as Record<string, unknown>;
+		for (const key in record) {
+			if (Object.hasOwn(record, key)) visit(record[key]);
+		}
 	};
-	for (const entry of entries) visit(entry);
+	for (let i = 0; i < entries.length; i++) visit(entries[i]);
 }
 
 function materializeResidentEntryForReadSync<T extends FileEntry | SessionEntry>(
@@ -5913,53 +6094,108 @@ function materializeResidentEntryForReadSync<T extends FileEntry | SessionEntry>
 	return materializeResidentEntrySync(entry, stores, cache, "placeholder");
 }
 
+function jsonLikeValueExceedsCacheLimitExact(value: unknown, limit: number): boolean {
+	let bytes = 0;
+	const seen = new WeakSet<object>();
+	const visit = (node: unknown): boolean => {
+		if (typeof node !== "object" || node === null) {
+			if (typeof node === "string") {
+				if (bytes + node.length > limit) {
+					bytes += node.length;
+					return true;
+				}
+				bytes += Buffer.byteLength(node, "utf8");
+			} else if (typeof node === "number" || typeof node === "bigint") {
+				bytes += 8;
+			} else if (typeof node === "boolean") {
+				bytes += 4;
+			}
+			return bytes > limit;
+		}
+		if (seen.has(node)) return false;
+		seen.add(node);
+		if (ArrayBuffer.isView(node) || node instanceof ArrayBuffer) {
+			bytes += node.byteLength;
+			return bytes > limit;
+		}
+		if (Array.isArray(node)) {
+			bytes += 8;
+			if (bytes > limit) return true;
+			for (let i = 0; i < node.length; i++) {
+				if (visit(node[i])) return true;
+			}
+			return false;
+		}
+		bytes += 16;
+		if (bytes > limit) return true;
+		const record = node as Record<string, unknown>;
+		for (const key in record) {
+			if (!Object.hasOwn(record, key)) continue;
+			if (bytes + key.length > limit) return true;
+			bytes += Buffer.byteLength(key, "utf8");
+			if (bytes > limit || visit(record[key])) return true;
+		}
+		return false;
+	};
+	return visit(value);
+}
+
 /**
  * Approximate the UTF-8 footprint of a JSON-like snapshot without allocating a
  * serialized copy. The cap check can stop as soon as it is known to exceed it.
  */
 function jsonLikeValueExceedsCacheLimit(value: unknown, limit: number): boolean {
-	let bytes = 0;
+	let minBytes = 0;
+	let maxBytes = 0;
 	const seen = new WeakSet<object>();
-	const add = (amount: number): void => {
-		bytes += amount;
+	const visit = (node: unknown): boolean => {
+		if (typeof node !== "object" || node === null) {
+			if (typeof node === "string") {
+				const len = node.length;
+				minBytes += len;
+				maxBytes += len * 3;
+			} else if (typeof node === "number" || typeof node === "bigint") {
+				minBytes += 8;
+				maxBytes += 8;
+			} else if (typeof node === "boolean") {
+				minBytes += 4;
+				maxBytes += 4;
+			}
+			return minBytes > limit;
+		}
+		if (seen.has(node)) return false;
+		seen.add(node);
+		if (ArrayBuffer.isView(node) || node instanceof ArrayBuffer) {
+			const len = node.byteLength;
+			minBytes += len;
+			maxBytes += len;
+			return minBytes > limit;
+		}
+		if (Array.isArray(node)) {
+			minBytes += 8;
+			maxBytes += 8;
+			if (minBytes > limit) return true;
+			for (let i = 0; i < node.length; i++) {
+				if (visit(node[i])) return true;
+			}
+			return false;
+		}
+		minBytes += 16;
+		maxBytes += 16;
+		if (minBytes > limit) return true;
+		const record = node as Record<string, unknown>;
+		for (const key in record) {
+			if (!Object.hasOwn(record, key)) continue;
+			const keyLen = key.length;
+			minBytes += keyLen;
+			maxBytes += keyLen * 3;
+			if (minBytes > limit || visit(record[key])) return true;
+		}
+		return false;
 	};
-	const visit = (value: unknown): void => {
-		if (bytes > limit || value === null || value === undefined) return;
-		if (typeof value === "string") {
-			add(Buffer.byteLength(value, "utf8"));
-			return;
-		}
-		if (typeof value === "number" || typeof value === "bigint") {
-			add(8);
-			return;
-		}
-		if (typeof value === "boolean") {
-			add(4);
-			return;
-		}
-		if (typeof value !== "object" || seen.has(value)) return;
-		seen.add(value);
-		if (ArrayBuffer.isView(value)) {
-			add(value.byteLength);
-			return;
-		}
-		if (value instanceof ArrayBuffer) {
-			add(value.byteLength);
-			return;
-		}
-		if (Array.isArray(value)) {
-			add(8);
-			for (const item of value) visit(item);
-			return;
-		}
-		add(16);
-		for (const [key, child] of Object.entries(value)) {
-			add(Buffer.byteLength(key, "utf8"));
-			visit(child);
-		}
-	};
-	visit(value);
-	return bytes > limit;
+	if (visit(value)) return true;
+	if (maxBytes <= limit) return false;
+	return jsonLikeValueExceedsCacheLimitExact(value, limit);
 }
 
 type MaterializedCacheReference<T extends object> = T | WeakRef<T>;
@@ -5990,7 +6226,11 @@ function materializeResidentEntriesForPersistenceSync<T extends FileEntry | Sess
 	stores: ResidentBlobStores,
 ): T[] {
 	const cache = new Map<string, string>();
-	return entries.map(entry => materializeResidentEntryForPersistenceSync(entry, stores, cache));
+	const result = new Array<T>(entries.length);
+	for (let i = 0; i < entries.length; i++) {
+		result[i] = materializeResidentEntryForPersistenceSync(entries[i], stores, cache);
+	}
+	return result;
 }
 
 export function residentBlobSentinelForTests(kind: ResidentBlobKind, ref: string): ResidentBlobSentinel {
@@ -6030,24 +6270,36 @@ export function materializeResidentEntriesForPersistenceForTests<T>(
 	}) as T[];
 }
 function cloneJsonSemantic<T>(value: T): T {
-	if (value === null || value === undefined || typeof value !== "object") return value;
-	if (Array.isArray(value)) return value.map(item => cloneJsonSemantic(item)) as T;
+	if (typeof value !== "object" || value === null) return value;
+	if (Array.isArray(value)) {
+		const len = value.length;
+		const cloned = new Array(len);
+		for (let i = 0; i < len; i++) cloned[i] = cloneJsonSemantic(value[i]);
+		return cloned as T;
+	}
 	const cloned: Record<string, unknown> = {};
-	for (const [key, child] of Object.entries(value)) cloned[key] = cloneJsonSemantic(child);
+	const record = value as Record<string, unknown>;
+	for (const key in record) {
+		if (!Object.hasOwn(record, key)) continue;
+		setOwnPlainProperty(cloned, key, cloneJsonSemantic(record[key]));
+	}
 	return cloned as T;
 }
 
 function cloneSessionEntry(entry: SessionEntry): SessionEntry {
 	const cloned = cloneJsonSemantic(entry);
 	if (entry.type === "message" && cloned.type === "message") {
-		transferSessionMessageIdentity([entry.message], [cloned.message]);
+		transferSingleSessionMessageIdentity(entry.message, cloned.message);
 	}
 	return cloned;
 }
 
-function materializeProviderVisibleEntrySync(entry: SessionEntry, stores: ResidentBlobStores): SessionEntry {
+function materializeProviderVisibleEntrySync(
+	entry: SessionEntry,
+	stores: ResidentBlobStores,
+	cache = new Map<string, string>(),
+): SessionEntry {
 	if (entry.type === "compaction") {
-		const cache = new Map<string, string>();
 		const summary = materializeResidentValueSync(entry.summary, stores, "summary", cache, "placeholder");
 		const shortSummary = materializeResidentValueSync(
 			entry.shortSummary,
@@ -6077,24 +6329,30 @@ function materializeProviderVisibleEntrySync(entry: SessionEntry, stores: Reside
 						},
 					}
 				: entry.preserveData;
+		const nextSummary = typeof summary === "string" ? summary : entry.summary;
+		const nextShortSummary = typeof shortSummary === "string" ? shortSummary : entry.shortSummary;
+		if (
+			nextSummary === entry.summary &&
+			nextShortSummary === entry.shortSummary &&
+			preserveData === entry.preserveData
+		) {
+			return entry;
+		}
 		return {
 			...entry,
-			summary: typeof summary === "string" ? summary : entry.summary,
-			shortSummary: typeof shortSummary === "string" ? shortSummary : entry.shortSummary,
+			summary: nextSummary,
+			shortSummary: nextShortSummary,
 			preserveData,
 		};
 	}
 	if (entry.type === "branch_summary") {
-		const summary = materializeResidentValueSync(
-			entry.summary,
-			stores,
-			"summary",
-			new Map<string, string>(),
-			"placeholder",
-		);
-		return typeof summary === "string" ? { ...entry, summary } : { ...entry };
+		const summary = materializeResidentValueSync(entry.summary, stores, "summary", cache, "placeholder");
+		if (typeof summary === "string" && summary !== entry.summary) {
+			return { ...entry, summary };
+		}
+		return entry;
 	}
-	return cloneSessionEntry(entry);
+	return entry;
 }
 
 const COLD_SPILL_NOTICE = "[Compacted history content evicted to durable cold storage]";
@@ -6437,16 +6695,36 @@ function rehydrateColdSpillValue(
 	// Markers written before path escaping (v0.19.2 and earlier) carry no pathEncoding and
 	// were keyed by a raw dot-join, so walk them with the same join they were written with.
 	const join = marker?.pathEncoding === "v1" ? coldSpillPathJoin : coldSpillLegacyPathJoin;
-	if (Array.isArray(value))
-		return value.map((item, index) =>
-			rehydrateColdSpillValue(item, marker, blobStore, join(basePath, index), residentStores),
-		);
+	if (Array.isArray(value)) {
+		let result: unknown[] | undefined;
+		for (let index = 0; index < value.length; index++) {
+			const item = value[index];
+			const next = rehydrateColdSpillValue(item, marker, blobStore, join(basePath, index), residentStores);
+			if (next !== item && result === undefined) {
+				result = cloneArrayPrefix(value, index);
+			}
+			if (result !== undefined) result[index] = next;
+		}
+		return result ?? value;
+	}
 	if (!isRecord(value)) return value;
-	const entries = Object.entries(value).map(([key, child]) => {
-		if (key === "evictedContent") return [key, child] as const;
-		return [key, rehydrateColdSpillValue(child, marker, blobStore, join(basePath, key), residentStores)] as const;
-	});
-	return Object.fromEntries(entries);
+	const record = value as Record<string, unknown>;
+	let result: Record<string, unknown> | undefined;
+	for (const key in record) {
+		if (!Object.hasOwn(record, key)) continue;
+		const child = record[key];
+		const next =
+			key === "evictedContent"
+				? child
+				: rehydrateColdSpillValue(child, marker, blobStore, join(basePath, key), residentStores);
+		if (next !== child && result === undefined) {
+			result = clonePlainObjectPrefixBeforeKey(record, key);
+		}
+		if (result !== undefined) {
+			setOwnPlainProperty(result, key, next);
+		}
+	}
+	return result ?? value;
 }
 
 /**
@@ -6469,12 +6747,17 @@ function rehydrateColdSpillValue(
  */
 function enforceToolCallArgumentObjects(message: AgentMessage): AgentMessage {
 	if (message.role !== "assistant" || !Array.isArray(message.content)) return message;
-	let changed = false;
-	const content = message.content.map(block => {
-		if (block.type !== "toolCall" || isRecord(block.arguments)) return block;
-		changed = true;
+	const rawContent = message.content;
+	let nextContent: unknown[] | undefined;
+	for (let i = 0; i < rawContent.length; i++) {
+		const block = rawContent[i];
+		if (block.type !== "toolCall" || isRecord(block.arguments)) {
+			if (nextContent !== undefined) nextContent[i] = block;
+			continue;
+		}
+		nextContent ??= cloneArrayPrefix(rawContent, i);
 		const recovered = block.arguments;
-		return {
+		nextContent[i] = {
 			...block,
 			arguments: {
 				recoveryNotice:
@@ -6487,8 +6770,8 @@ function enforceToolCallArgumentObjects(message: AgentMessage): AgentMessage {
 			incompleteArguments: true,
 			incompleteArgumentsReason: "malformed" as const,
 		};
-	});
-	return changed ? ({ ...message, content } as AgentMessage) : message;
+	}
+	return nextContent !== undefined ? ({ ...message, content: nextContent } as AgentMessage) : message;
 }
 
 function rehydrateColdSpillEntry(
@@ -6498,6 +6781,10 @@ function rehydrateColdSpillEntry(
 ): SessionEntry {
 	if (entry.type === "message") {
 		const marker = entry.evictedContent;
+		if (marker === undefined) {
+			const message = enforceToolCallArgumentObjects(entry.message);
+			return message === entry.message ? entry : { ...entry, message };
+		}
 		const message = enforceToolCallArgumentObjects(
 			rehydrateColdSpillValue(entry.message, marker, blobStore, "message", residentStores) as AgentMessage,
 		);
@@ -6505,6 +6792,7 @@ function rehydrateColdSpillEntry(
 	}
 	if (entry.type === "custom_message") {
 		const marker = entry.evictedContent;
+		if (marker === undefined) return entry;
 		return rehydrateColdSpillValue(entry, marker, blobStore, "custom_message", residentStores) as CustomMessageEntry;
 	}
 	return cloneSessionEntry(entry);
@@ -8277,6 +8565,7 @@ export class SessionManager {
 	#sessionContextCache: MaterializedCacheReference<SessionContext> | undefined;
 	#sessionContextCacheOversized = false;
 	#materializedCachesWeaklyHeld = false;
+	#hasResidentSentinel: boolean | undefined = false;
 	#sessionContextEntryRevision = -1;
 	#sessionContextLeafRevision = -1;
 	#sessionContextReplayMetadataRevision = -1;
@@ -8777,6 +9066,7 @@ export class SessionManager {
 		const predecessor = this.#residentTextBlobStore;
 		const successor = prepared.store;
 		this.#fileEntries = prepared.entries;
+		this.#hasResidentSentinel = undefined;
 		this.#residentTextBlobStore = successor;
 		this.#byId = prepared.index.byId;
 		this.#labelsById = prepared.index.labelsById;
@@ -9158,6 +9448,7 @@ export class SessionManager {
 			this.#titleSource = issued.titleSource;
 			this.#sessionFile = issued.coldRestoreFile;
 			this.#fileEntries = candidate.#fileEntries;
+			this.#hasResidentSentinel = undefined;
 			this.#installRollbackCandidateResidentStore(candidate);
 			this.#byId = candidate.#byId;
 			this.#labelsById = candidate.#labelsById;
@@ -15707,13 +15998,12 @@ export class SessionManager {
 				runtime.coldEntries.set(record.childId, record.index);
 		}
 		const cache = new Map<string, string>();
+		const stores = this.#residentBlobStores();
 		const children: SessionEntry[] = [];
 		for (const record of records) {
 			const entry = this.#resolveColdChild(record.childId, record.index, parentId);
 			if (!entry) return fail();
-			children.push(
-				cloneSessionEntry(materializeResidentEntryForReadSync(entry, this.#residentBlobStores(), cache)),
-			);
+			children.push(cloneSessionEntry(materializeResidentEntryForReadSync(entry, stores, cache)));
 		}
 		const cacheBytes =
 			residentStringBytes(parentId) +
@@ -15863,6 +16153,7 @@ export class SessionManager {
 		runtime.transcriptGeneration++;
 		runtime.sidecarRebuildCount++;
 		this.#fileEntries = this.#fileEntries.filter(entry => entry.type === "session" || activeHotIds.has(entry.id));
+		this.#hasResidentSentinel = undefined;
 		this.#byId = new Map(
 			this.#fileEntries
 				.filter((entry): entry is SessionEntry => entry.type !== "session")
@@ -17900,6 +18191,7 @@ export class SessionManager {
 			this.#sidecarRuntime = undefined;
 		}
 		this.#fileEntries = [];
+		this.#hasResidentSentinel = false;
 		this.#byId.clear();
 		this.#labelsById.clear();
 		this.#resetMaterializedCaches();
@@ -20164,8 +20456,12 @@ export class SessionManager {
 			label: this.#labelRevision,
 		};
 		const priorPersistenceError = this.#persistError;
+		const previousHasResidentSentinel = this.#hasResidentSentinel;
 		this.#fileEntries.push(residentEntry);
 		this.#byId.set(residentEntry.id, residentEntry);
+		if (this.#hasResidentSentinel === false && containsResidentSentinel(residentEntry)) {
+			this.#hasResidentSentinel = true;
+		}
 		this.#leafId = residentEntry.id;
 		this.#bumpEntryRevision();
 		this.#leafRevision++;
@@ -20193,6 +20489,7 @@ export class SessionManager {
 			if (removed !== residentEntry)
 				throw new Error("Session append rollback lost resident ordering.", { cause: error });
 			this.#byId.delete(residentEntry.id);
+			this.#hasResidentSentinel = previousHasResidentSentinel;
 			this.#leafId = previousLeafId;
 			// A refusal before writing leaves the resident state exactly as it was, so its
 			// revisions are too, unless persistence moved them itself (a recovery rewrite
@@ -21003,6 +21300,7 @@ export class SessionManager {
 			canonical.message = residentEntry.message;
 		}
 		this.#needsFullRewriteOnNextPersist = true;
+		this.#hasResidentSentinel = undefined;
 		this.#bumpEntryRevision();
 		this.#replayMetadataRevision++;
 	}
@@ -21028,6 +21326,7 @@ export class SessionManager {
 			}
 		}
 		this.#needsFullRewriteOnNextPersist = true;
+		this.#hasResidentSentinel = undefined;
 		this.#bumpEntryRevision();
 		this.#replayMetadataRevision++;
 	}
@@ -21096,6 +21395,7 @@ export class SessionManager {
 		const staged = this.#stagedPublication;
 		if (!staged || staged.committed || staged.discarded) throw new Error("Staged session is unavailable");
 		remapAttemptReferencesInEntries(this.#fileEntries, idMap);
+		this.#hasResidentSentinel = undefined;
 		this.#needsFullRewriteOnNextPersist = true;
 		await this.#rewriteFileContents();
 	}
@@ -21493,6 +21793,7 @@ export class SessionManager {
 		this.#byId.set(entry.id, entry);
 		const index = this.#fileEntries.findIndex(candidate => candidate.type !== "session" && candidate.id === entry.id);
 		if (index >= 0) this.#fileEntries[index] = entry;
+		this.#hasResidentSentinel = undefined;
 	}
 
 	getObservabilityStatsForTests(): SessionManagerObservabilityStats {
@@ -21572,21 +21873,25 @@ export class SessionManager {
 
 	getBranchForFidelity(fromId?: string): SessionEntry[] {
 		const cache = new Map<string, string>();
+		const stores = this.#residentBlobStores();
+		const coldSpillStore = this.#coldSpillReadStore();
+		let coldRehydrateStores: ResidentBlobStores | undefined;
 		const path: SessionEntry[] = [];
 		const visited = new Set<string>();
 		let current = (fromId ?? this.#leafId) ? this.#resolveEntry(fromId ?? this.#leafId ?? "") : undefined;
 		while (current) {
 			if (visited.has(current.id)) break;
 			visited.add(current.id);
-			path.push(
-				cloneSessionEntry(
-					rehydrateColdSpillEntry(
-						materializeResidentEntryForReadSync(current, this.#residentBlobStores(), cache),
-						this.#coldSpillReadStore(),
-						this.#residentBlobStoresForColdRehydrate(),
-					),
-				),
-			);
+			const materialized = materializeResidentEntryForReadSync(current, stores, cache);
+			let rehydrateStores: ResidentBlobStores | undefined;
+			if (
+				(materialized.type === "message" || materialized.type === "custom_message") &&
+				materialized.evictedContent !== undefined
+			) {
+				coldRehydrateStores ??= this.#residentBlobStoresForColdRehydrate();
+				rehydrateStores = coldRehydrateStores;
+			}
+			path.push(cloneSessionEntry(rehydrateColdSpillEntry(materialized, coldSpillStore, rehydrateStores)));
 			current = current.parentId ? this.#resolveEntry(current.parentId) : undefined;
 		}
 		path.reverse();
@@ -21617,6 +21922,16 @@ export class SessionManager {
 	}
 
 	visitEntriesForExport(visitor: (entry: SessionEntry) => void): void {
+		const stores = this.#residentBlobStores();
+		const coldSpillStore = this.#coldSpillReadStore();
+		let coldRehydrateStores: ResidentBlobStores | undefined;
+		const getColdRehydrateStores = (entry: SessionEntry): ResidentBlobStores | undefined => {
+			if ((entry.type !== "message" && entry.type !== "custom_message") || entry.evictedContent === undefined) {
+				return undefined;
+			}
+			coldRehydrateStores ??= this.#residentBlobStoresForColdRehydrate();
+			return coldRehydrateStores;
+		};
 		if (this.#coldSidecarActive() && this.#sessionFile) {
 			// A bounded snapshot exports exactly the bytes validated at open.
 			const size = this.#snapshotScanIdentity
@@ -21634,15 +21949,9 @@ export class SessionManager {
 						if (typeof record.id !== "string") return false;
 						const coldEntry = sanitizeLoadedSessionEntryReplayMetadata(record);
 						residentizePersistedBlobRefs(coldEntry);
-						const entry = materializeResidentEntryForReadSync(coldEntry, this.#residentBlobStores(), new Map());
+						const entry = materializeResidentEntryForReadSync(coldEntry, stores, new Map());
 						visitor(
-							cloneSessionEntry(
-								rehydrateColdSpillEntry(
-									entry,
-									this.#coldSpillReadStore(),
-									this.#residentBlobStoresForColdRehydrate(),
-								),
-							),
+							cloneSessionEntry(rehydrateColdSpillEntry(entry, coldSpillStore, getColdRehydrateStores(entry))),
 						);
 					} catch {
 						return false;
@@ -21656,13 +21965,10 @@ export class SessionManager {
 		const cache = new Map<string, string>();
 		for (const entry of this.#fileEntries) {
 			if (entry.type === "session") continue;
+			const materialized = materializeResidentEntryForReadSync(entry, stores, cache);
 			visitor(
 				cloneSessionEntry(
-					rehydrateColdSpillEntry(
-						materializeResidentEntryForReadSync(entry, this.#residentBlobStores(), cache),
-						this.#coldSpillReadStore(),
-						this.#residentBlobStoresForColdRehydrate(),
-					),
+					rehydrateColdSpillEntry(materialized, coldSpillStore, getColdRehydrateStores(materialized)),
 				),
 			);
 		}
@@ -21678,17 +21984,24 @@ export class SessionManager {
 	getEntriesForExport(): SessionEntry[] {
 		this.#ensureFullHotView();
 		const cache = new Map<string, string>();
-		return this.#fileEntries
-			.filter((entry): entry is SessionEntry => entry.type !== "session")
-			.map(entry =>
-				cloneSessionEntry(
-					rehydrateColdSpillEntry(
-						materializeResidentEntryForReadSync(entry, this.#residentBlobStores(), cache),
-						this.#coldSpillReadStore(),
-						this.#residentBlobStoresForColdRehydrate(),
-					),
-				),
-			);
+		const stores = this.#residentBlobStores();
+		const coldSpillStore = this.#coldSpillReadStore();
+		let coldRehydrateStores: ResidentBlobStores | undefined;
+		const result: SessionEntry[] = [];
+		for (const entry of this.#fileEntries) {
+			if (entry.type === "session") continue;
+			const materialized = materializeResidentEntryForReadSync(entry, stores, cache);
+			let rehydrateStores: ResidentBlobStores | undefined;
+			if (
+				(materialized.type === "message" || materialized.type === "custom_message") &&
+				materialized.evictedContent !== undefined
+			) {
+				coldRehydrateStores ??= this.#residentBlobStoresForColdRehydrate();
+				rehydrateStores = coldRehydrateStores;
+			}
+			result.push(cloneSessionEntry(rehydrateColdSpillEntry(materialized, coldSpillStore, rehydrateStores)));
+		}
+		return result;
 	}
 
 	getEntry(id: string): SessionEntry | undefined {
@@ -21721,13 +22034,12 @@ export class SessionManager {
 				this.#parentBucketDescriptorMatches(cached.bucketDescriptor, cached.bucketIndex))
 		) {
 			const cache = new Map<string, string>();
+			const stores = this.#residentBlobStores();
 			const children: SessionEntry[] = [];
 			for (const id of cached.ids) {
 				const entry = this.#resolveEntry(id);
 				if (!entry || entry.parentId !== parentId) return undefined;
-				children.push(
-					cloneSessionEntry(materializeResidentEntryForReadSync(entry, this.#residentBlobStores(), cache)),
-				);
+				children.push(cloneSessionEntry(materializeResidentEntryForReadSync(entry, stores, cache)));
 			}
 			return children;
 		}
@@ -21808,13 +22120,12 @@ export class SessionManager {
 		});
 		if (failure || malformed) return undefined;
 		const cache = new Map<string, string>();
+		const stores = this.#residentBlobStores();
 		const children: SessionEntry[] = [];
 		for (const id of childIds) {
 			const entry = this.#resolveEntry(id);
 			if (!entry || entry.parentId !== parentId) return undefined;
-			children.push(
-				cloneSessionEntry(materializeResidentEntryForReadSync(entry, this.#residentBlobStores(), cache)),
-			);
+			children.push(cloneSessionEntry(materializeResidentEntryForReadSync(entry, stores, cache)));
 		}
 		const cacheBytes =
 			residentStringBytes(parentId) + 48 + childIds.reduce((total, id) => total + residentStringBytes(id) + 8, 0);
@@ -21852,13 +22163,12 @@ export class SessionManager {
 			if (coldChildren) return coldChildren;
 		}
 		const cache = new Map<string, string>();
+		const stores = this.#residentBlobStores();
 		this.#ensureFullHotView();
 		const children: SessionEntry[] = [];
 		for (const entry of this.#byId.values()) {
 			if (entry.parentId === parentId) {
-				children.push(
-					cloneSessionEntry(materializeResidentEntryForReadSync(entry, this.#residentBlobStores(), cache)),
-				);
+				children.push(cloneSessionEntry(materializeResidentEntryForReadSync(entry, stores, cache)));
 			}
 		}
 		return children;
@@ -21920,6 +22230,7 @@ export class SessionManager {
 		this.#publicMaterializerCallCount++;
 		this.#getBranchMaterializerCallCount++;
 		const cache = new Map<string, string>();
+		const stores = this.#residentBlobStores();
 		const path: SessionEntry[] = [];
 		const visited = new Set<string>();
 		const startId = fromId ?? this.#leafId;
@@ -21927,7 +22238,7 @@ export class SessionManager {
 		while (current) {
 			if (visited.has(current.id)) break;
 			visited.add(current.id);
-			path.push(cloneSessionEntry(materializeResidentEntryForReadSync(current, this.#residentBlobStores(), cache)));
+			path.push(cloneSessionEntry(materializeResidentEntryForReadSync(current, stores, cache)));
 			current = current.parentId ? this.#resolveEntry(current.parentId) : undefined;
 		}
 		path.reverse();
@@ -21942,20 +22253,54 @@ export class SessionManager {
 	 * Return a defensive context snapshot for public consumers.
 	 */
 	buildSessionContext(): SessionContext {
-		const context = this.#getSessionContextForRead();
-		if (!this.#sessionContextCacheOversized) return cloneSessionContext(context);
-		// Large contexts are built from detached entry clones below. Transfer the
-		// one-shot snapshot to the caller instead of retaining and deep-cloning a
-		// second full graph; invalidate the cache so caller mutation cannot affect
-		// a later read.
-		this.#sessionContextCache = undefined;
+		const cached = dereferenceMaterializedCache(this.#sessionContextCache);
+		if (
+			cached &&
+			this.#sessionContextEntryRevision === this.#entryRevision &&
+			this.#sessionContextLeafRevision === this.#leafRevision &&
+			this.#sessionContextReplayMetadataRevision === this.#replayMetadataRevision
+		) {
+			if (!this.#sessionContextCacheOversized) return cloneSessionContext(cached);
+			// Large contexts are built from detached entry clones below. Transfer the
+			// one-shot snapshot to the caller instead of retaining and deep-cloning a
+			// second full graph; invalidate the cache so caller mutation cannot affect
+			// a later read.
+			this.#sessionContextCache = undefined;
+			this.#sessionContextCacheOversized = false;
+			this.#sessionContextEntryRevision = -1;
+			this.#sessionContextLeafRevision = -1;
+			this.#sessionContextReplayMetadataRevision = -1;
+			return cloneSessionContext(cached);
+		}
+		const built = this.#buildFreshSessionContext();
+		if (!built) {
+			return this.buildSessionContext();
+		}
+		const { builtContext, hasResidentSentinel, oversized } = built;
+		if (hasResidentSentinel || oversized) {
+			this.#sessionContextCache = undefined;
+			this.#sessionContextCacheOversized = false;
+			if (oversized) {
+				this.#sessionContextEntryRevision = -1;
+				this.#sessionContextLeafRevision = -1;
+				this.#sessionContextReplayMetadataRevision = -1;
+			} else {
+				this.#sessionContextEntryRevision = this.#entryRevision;
+				this.#sessionContextLeafRevision = this.#leafRevision;
+				this.#sessionContextReplayMetadataRevision = this.#replayMetadataRevision;
+			}
+			return cloneSessionContext(builtContext);
+		}
 		this.#sessionContextCacheOversized = false;
-		this.#sessionContextEntryRevision = -1;
-		this.#sessionContextLeafRevision = -1;
-		this.#sessionContextReplayMetadataRevision = -1;
-		return process.env.NODE_ENV === "test" || process.env.NODE_ENV === "development"
-			? cloneSessionContext(context)
-			: (context as SessionContext);
+		const context = freezeInternalReadSnapshot(builtContext);
+		this.#sessionContextCache = this.#materializedCachesWeaklyHeld ? new WeakRef(context) : context;
+		if (context !== builtContext) {
+			transferSessionMessageIdentity(builtContext.messages, context.messages);
+		}
+		this.#sessionContextEntryRevision = this.#entryRevision;
+		this.#sessionContextLeafRevision = this.#leafRevision;
+		this.#sessionContextReplayMetadataRevision = this.#replayMetadataRevision;
+		return cloneSessionContext(builtContext);
 	}
 
 	/**
@@ -21973,55 +22318,79 @@ export class SessionManager {
 		) {
 			return cached;
 		}
-		// Only sentinel-free contexts are cached; revisions guard warm reads.
-		const hasResidentSentinel = this.#fileEntries.some(entry => containsResidentSentinel(entry));
-		this.#pathOnlyContextBuildCount++;
-		let resolvedProviderState: SessionEntry[] = [];
-		if (this.#coldSidecarActive() && this.#sidecarRuntime) {
-			const resolved = this.#resolvedProviderStateEntries();
-			if (!resolved) {
-				this.#ensureFullHotView();
-				return this.#getSessionContextForRead();
-			}
-			resolvedProviderState = resolved;
+		const built = this.#buildFreshSessionContext();
+		if (!built) {
+			return this.#getSessionContextForRead();
 		}
-		const providerEntries = this.#getActivePathEntriesForProviderContext().map(cloneSessionEntry);
-		const providerStateEntries = resolvedProviderState.map(cloneSessionEntry);
-		let syntheticParentId: string | null = null;
-		for (const entry of providerStateEntries) {
-			entry.parentId = syntheticParentId;
-			syntheticParentId = entry.id;
-		}
-		if (providerEntries[0] && syntheticParentId) providerEntries[0].parentId = syntheticParentId;
-		const detachedEntries = [...providerStateEntries, ...providerEntries];
-		const builtContext = buildSessionContext(detachedEntries, this.#leafId, undefined, this.#sessionId);
-		this.#sessionContextCacheOversized = jsonLikeValueExceedsCacheLimit(builtContext, materializedCacheMaxBytes());
-		if (this.#sessionContextCacheOversized) {
-			this.#holdMaterializedCachesWeakly();
-		}
+		const { builtContext, hasResidentSentinel, oversized } = built;
+		this.#sessionContextCacheOversized = oversized;
 		const context = freezeInternalReadSnapshot(builtContext);
 		this.#sessionContextCache = hasResidentSentinel
 			? undefined
 			: this.#materializedCachesWeaklyHeld
 				? new WeakRef(context)
 				: context;
-		transferSessionMessageIdentity(builtContext.messages, context.messages);
+		if (context !== builtContext) {
+			transferSessionMessageIdentity(builtContext.messages, context.messages);
+		}
 		this.#sessionContextEntryRevision = this.#entryRevision;
 		this.#sessionContextLeafRevision = this.#leafRevision;
 		this.#sessionContextReplayMetadataRevision = this.#replayMetadataRevision;
 		return context;
 	}
 
+	#buildFreshSessionContext():
+		| { builtContext: SessionContext; hasResidentSentinel: boolean; oversized: boolean }
+		| undefined {
+		// Only sentinel-free contexts are cached; revisions guard warm reads.
+		this.#hasResidentSentinel ??= this.#fileEntries.some(entry => containsResidentSentinel(entry));
+		const hasResidentSentinel = this.#hasResidentSentinel;
+		this.#pathOnlyContextBuildCount++;
+		let resolvedProviderState: SessionEntry[] = [];
+		if (this.#coldSidecarActive() && this.#sidecarRuntime) {
+			const resolved = this.#resolvedProviderStateEntries();
+			if (!resolved) {
+				this.#ensureFullHotView();
+				return undefined;
+			}
+			resolvedProviderState = resolved;
+		}
+		const providerEntries = this.#getActivePathEntriesForProviderContext();
+		let detachedEntries: SessionEntry[];
+		if (resolvedProviderState.length === 0) {
+			detachedEntries = providerEntries;
+		} else {
+			const providerStateEntries = new Array<SessionEntry>(resolvedProviderState.length);
+			let syntheticParentId: string | null = null;
+			for (let i = 0; i < resolvedProviderState.length; i++) {
+				const stateEntry = resolvedProviderState[i];
+				const clonedStateEntry: SessionEntry = { ...stateEntry, parentId: syntheticParentId };
+				providerStateEntries[i] = clonedStateEntry;
+				syntheticParentId = stateEntry.id;
+			}
+			if (providerEntries[0] && syntheticParentId) {
+				providerEntries[0] = { ...providerEntries[0], parentId: syntheticParentId };
+			}
+			detachedEntries = [...providerStateEntries, ...providerEntries];
+		}
+		const builtContext = buildSessionContext(detachedEntries, this.#leafId, undefined, this.#sessionId);
+		const oversized = jsonLikeValueExceedsCacheLimit(builtContext, materializedCacheMaxBytes());
+		if (oversized) {
+			this.#holdMaterializedCachesWeakly();
+		}
+		return { builtContext, hasResidentSentinel, oversized };
+	}
+
 	#getActivePathEntriesForProviderContext(fromId?: string | null, forceColdSidecar = false): SessionEntry[] {
 		if (fromId === null || (fromId === undefined && this.#leafId === null)) return [];
-		const ids: string[] = [];
+		const pathEntries: SessionEntry[] = [];
 		const visited = new Set<string>();
 		let current = this.#resolveEntry(fromId ?? this.#leafId ?? "");
 		let activeCompaction: CompactionEntry | undefined;
 		while (current) {
 			if (visited.has(current.id)) break;
 			visited.add(current.id);
-			ids.push(current.id);
+			pathEntries.push(current);
 			if (!activeCompaction && current.type === "compaction") activeCompaction = current;
 			if (
 				(forceColdSidecar || this.#coldSidecarActive()) &&
@@ -22031,39 +22400,90 @@ export class SessionManager {
 				break;
 			current = current.parentId ? this.#resolveEntry(current.parentId) : undefined;
 		}
-		ids.reverse();
-		const pathEntries = ids
-			.map(id => this.#resolveEntry(id))
-			.filter((entry): entry is SessionEntry => entry !== undefined);
-		let compaction: CompactionEntry | undefined;
-		for (const entry of pathEntries) if (entry.type === "compaction") compaction = entry;
-		if (!compaction) return pathEntries.map(entry => this.#entryForProviderContext(entry, undefined));
-		const compactionIndex = pathEntries.findIndex(entry => entry.id === compaction.id);
-		const firstKeptIndex = pathEntries.findIndex(entry => entry.id === compaction.firstKeptEntryId);
-		const remote = compaction.preserveData?.openaiRemoteCompaction;
+		pathEntries.reverse();
+
+		const stores = this.#residentBlobStores();
+		const resolvedTextBlobCache = new Map<string, string>();
+		const coldSpillStore = this.#coldSpillReadStore();
+		let coldRehydrateStores: ResidentBlobStores | undefined;
+		const getColdRehydrateStores = (): ResidentBlobStores => {
+			coldRehydrateStores ??= {
+				...stores,
+				onResidentBlobRead: kind => {
+					if (kind === "text") {
+						this.#residentTextReadCount++;
+					} else {
+						this.#residentImageReadCount++;
+					}
+				},
+			};
+			return coldRehydrateStores;
+		};
+
+		if (!activeCompaction) {
+			for (let i = 0; i < pathEntries.length; i++) {
+				pathEntries[i] = this.#entryForProviderContext(
+					pathEntries[i],
+					undefined,
+					stores,
+					resolvedTextBlobCache,
+					coldSpillStore,
+					getColdRehydrateStores,
+				);
+			}
+			return pathEntries;
+		}
+
+		let compactionIndex = -1;
+		let firstKeptIndex = -1;
+		for (let i = 0; i < pathEntries.length; i++) {
+			const entry = pathEntries[i];
+			if (compactionIndex < 0 && entry.id === activeCompaction.id) compactionIndex = i;
+			if (firstKeptIndex < 0 && entry.id === activeCompaction.firstKeptEntryId) firstKeptIndex = i;
+			if (compactionIndex >= 0 && firstKeptIndex >= 0) break;
+		}
+		const remote = activeCompaction.preserveData?.openaiRemoteCompaction;
 		const hasRemoteReplacement = isRecord(remote) && Array.isArray(remote.replacementHistory);
-		return pathEntries.map((entry, index) => {
-			const covered =
-				index < compactionIndex && (hasRemoteReplacement || (firstKeptIndex >= 0 && index < firstKeptIndex));
-			return this.#entryForProviderContext(entry, covered ? "covered" : undefined);
-		});
+		for (let i = 0; i < pathEntries.length; i++) {
+			const covered = i < compactionIndex && (hasRemoteReplacement || (firstKeptIndex >= 0 && i < firstKeptIndex));
+			pathEntries[i] = this.#entryForProviderContext(
+				pathEntries[i],
+				covered ? "covered" : undefined,
+				stores,
+				resolvedTextBlobCache,
+				coldSpillStore,
+				getColdRehydrateStores,
+			);
+		}
+		return pathEntries;
 	}
 
-	#entryForProviderContext(entry: SessionEntry, coldSpillPolicy: "covered" | undefined): SessionEntry {
+	#entryForProviderContext(
+		entry: SessionEntry,
+		coldSpillPolicy: "covered" | undefined,
+		stores: ResidentBlobStores,
+		resolvedTextBlobCache: Map<string, string>,
+		coldSpillStore: BlobStore,
+		getColdRehydrateStores: () => ResidentBlobStores,
+	): SessionEntry {
 		if (coldSpillPolicy === "covered" && (entry.type === "message" || entry.type === "custom_message")) {
-			return cloneSessionEntry(entry);
+			return { ...entry };
 		}
-		if (entry.type !== "message" && entry.type !== "custom_message")
-			return materializeProviderVisibleEntrySync(entry, this.#residentBlobStores());
-		const materialized = materializeResidentEntryForReadSync(entry, this.#residentBlobStores(), new Map());
-		const rehydrated = rehydrateColdSpillEntry(
-			materialized,
-			this.#coldSpillReadStore(),
-			this.#residentBlobStoresForColdRehydrate(),
-		);
+		if (entry.type !== "message" && entry.type !== "custom_message") {
+			return materializeProviderVisibleEntrySync(entry, stores, resolvedTextBlobCache);
+		}
+		const materialized = materializeResidentEntryForReadSync(entry, stores, resolvedTextBlobCache);
+		const rehydrated =
+			materialized.evictedContent === undefined && materialized.type === "custom_message"
+				? materialized
+				: rehydrateColdSpillEntry(
+						materialized,
+						coldSpillStore,
+						materialized.evictedContent !== undefined ? getColdRehydrateStores() : undefined,
+					);
 		if (rehydrated !== materialized) this.#coldSpillReadCount += this.#countColdSpillPayloads(entry);
-		if (entry.type === "message" && rehydrated.type === "message") {
-			transferSessionMessageIdentity([entry.message], [rehydrated.message]);
+		if (entry.type === "message" && rehydrated.type === "message" && rehydrated.message !== entry.message) {
+			transferSingleSessionMessageIdentity(entry.message, rehydrated.message);
 		}
 		return rehydrated;
 	}
@@ -22096,6 +22516,7 @@ export class SessionManager {
 			patches.push({ type: "entry_patch", entryId: entry.id, patch: { message: sanitizedMessage } });
 		}
 		if (patches.length > 0) {
+			this.#hasResidentSentinel = undefined;
 			this.#bumpEntryRevision();
 			this.#replayMetadataRevision++;
 		}
@@ -22119,14 +22540,19 @@ export class SessionManager {
 		if (this.#materializedEntriesRevision === this.#entryRevision && cached) return cached;
 		this.#materializedEntriesCachePopulateCount++;
 		const resolvedTextBlobCache = new Map<string, string>();
-		const sourceEntries = this.#fileEntries.filter((e): e is SessionEntry => e.type !== "session");
-		const materializedEntries = sourceEntries.map(entry =>
-			materializeResidentEntryForReadSync(entry, this.#residentBlobStores(), resolvedTextBlobCache),
-		);
+		const stores = this.#residentBlobStores();
+		const materializedEntries: SessionEntry[] = [];
+		let hasImageSentinel = false;
+		for (let i = 0; i < this.#fileEntries.length; i++) {
+			const entry = this.#fileEntries[i];
+			if (entry.type === "session") continue;
+			if (!hasImageSentinel && containsResidentImageSentinel(entry)) hasImageSentinel = true;
+			materializedEntries.push(materializeResidentEntryForReadSync(entry, stores, resolvedTextBlobCache));
+		}
 		if (jsonLikeValueExceedsCacheLimit(materializedEntries, materializedCacheMaxBytes())) {
 			this.#holdMaterializedCachesWeakly();
 		}
-		if (!sourceEntries.some(entry => containsResidentImageSentinel(entry))) {
+		if (!hasImageSentinel) {
 			this.#materializedEntriesCache = this.#materializedCachesWeaklyHeld
 				? new WeakRef(materializedEntries)
 				: materializedEntries;
@@ -22143,7 +22569,11 @@ export class SessionManager {
 	getEntries(): SessionEntry[] {
 		this.#publicMaterializerCallCount++;
 		this.#getEntriesMaterializerCallCount++;
-		return this.#getMaterializedEntriesInternal().map(entry => cloneSessionEntry(entry));
+		const internal = this.#getMaterializedEntriesInternal();
+		const len = internal.length;
+		const cloned = new Array<SessionEntry>(len);
+		for (let i = 0; i < len; i++) cloned[i] = cloneSessionEntry(internal[i]);
+		return cloned;
 	}
 
 	/**

@@ -37,6 +37,72 @@ const CREDENTIAL_AUTHORIZATION_VALUE_PATTERN = new RegExp(
 	String.raw`${AUTHORIZATION_HEADER_PREFIX}(?!\s*(?:["'«\x60]|\\+["'\x60]))(?:(?!\\+n|\\+r\\+n)[^\r\n])+`,
 	"gi",
 );
+const CREDENTIAL_KEY_WORD_PATTERN = /key|token|secret|pass|pw|auth|bearer|credential|cookie|signature/i;
+const AUTH_SCHEME_CANDIDATE_PATTERN = /(?:bearer|basic|token)\s/i;
+const AUTH_HEADER_SCHEME_PATTERN = /(?<![A-Za-z0-9_-])(?:Bearer|Basic|Token)\s+[A-Za-z0-9._~+/=-]{8,}/gi;
+const JWT_PATTERN = /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g;
+const OPENAI_STYLE_API_KEY_PATTERN = /\bsk-[A-Za-z0-9_-]{8,}\b/g;
+const GITHUB_CLASSIC_TOKEN_PATTERN = /\bgh[opsur]_[A-Za-z0-9]{16,}\b/g;
+const GITHUB_FINE_GRAINED_TOKEN_PATTERN = /\bgithub_pat_[A-Za-z0-9_]{20,}\b/g;
+const SLACK_TOKEN_PATTERN = /\bxox[baprs]-[A-Za-z0-9-]{8,}\b/g;
+const NPM_TOKEN_PATTERN = /\bnpm_[A-Za-z0-9]{20,}\b/g;
+const GITLAB_TOKEN_PATTERN = /\bglpat-[A-Za-z0-9_-]{20,}\b/g;
+const STRIPE_KEY_PATTERN = /\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}\b/g;
+const HUGGINGFACE_TOKEN_PATTERN = /\bhf_[A-Za-z0-9]{20,}\b/g;
+const PEM_PRIVATE_KEY_PATTERN = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g;
+const GOOGLE_API_KEY_PATTERN = /(?<![A-Za-z0-9_-])AIza[0-9A-Za-z_-]{35}(?![A-Za-z0-9_-])/g;
+const URL_CREDENTIAL_PATTERN = /(^|[^A-Za-z0-9+.-])([a-z][a-z0-9+.-]*:\/\/)[^/\s?#]*@/gi;
+const AWS_ACCESS_KEY_ID_PATTERN = /\b(?:AKIA|ASIA|ABIA|ACCA)[0-9A-Z]{16}\b/g;
+const COOKIE_CANDIDATE_PATTERN = /cookie/i;
+const AUTH_LABEL_CANDIDATE_PATTERN = /auth/i;
+const SESSION_ID_CANDIDATE_PATTERN = /session[_-]?id/i;
+const SESSION_ID_ASSIGNMENT_PATTERN =
+	/(?<![A-Za-z0-9_])(["']?session(?:id|[_-]id)["']?\s*[=:]\s*["']?)[^\s"',;}\]]{8,}/gi;
+const SESSION_ID_ENCODED_PATTERN = /(?<![A-Za-z0-9_%])(session(?:id|[_-]id)%3[Dd])[A-Za-z0-9._~%-]{8,}/gi;
+
+const AWS_SECRET_KEY_CHAR_TABLE = new Uint8Array(128);
+for (let code = 48; code <= 57; code++) AWS_SECRET_KEY_CHAR_TABLE[code] = 1; // 0-9
+for (let code = 65; code <= 90; code++) AWS_SECRET_KEY_CHAR_TABLE[code] = 1; // A-Z
+for (let code = 97; code <= 122; code++) AWS_SECRET_KEY_CHAR_TABLE[code] = 1; // a-z
+AWS_SECRET_KEY_CHAR_TABLE[43] = 1; // +
+AWS_SECRET_KEY_CHAR_TABLE[47] = 1; // /
+
+function isAwsSecretKeyChar(code: number): boolean {
+	return code < 128 && AWS_SECRET_KEY_CHAR_TABLE[code] === 1;
+}
+
+/**
+ * Exact equivalent of
+ * `/(?<![A-Za-z0-9/+])(?=[A-Za-z0-9/+]{0,39}[/+])[A-Za-z0-9/+]{40}(?![A-Za-z0-9/+])/g`:
+ * jump directly to `/` or `+` characters and check whether the enclosing maximal
+ * `[A-Za-z0-9/+]` run has length 40.
+ */
+function redactBareAwsSecretKeys(text: string): string {
+	const len = text.length;
+	if (len < 40) return text;
+	let slash = text.indexOf("/");
+	let plus = text.indexOf("+");
+	if (slash === -1 && plus === -1) return text;
+
+	let output = "";
+	let copiedUntil = 0;
+	let cursor = 0;
+	while (slash !== -1 || plus !== -1) {
+		const hit = slash === -1 ? plus : plus === -1 ? slash : slash < plus ? slash : plus;
+		let start = hit;
+		while (start > cursor && isAwsSecretKeyChar(text.charCodeAt(start - 1))) start--;
+		let end = hit + 1;
+		while (end < len && isAwsSecretKeyChar(text.charCodeAt(end))) end++;
+		if (end - start === 40) {
+			output += `${text.slice(copiedUntil, start)}«redacted-aws-key»`;
+			copiedUntil = end;
+		}
+		cursor = end;
+		if (slash !== -1 && slash < cursor) slash = text.indexOf("/", cursor);
+		if (plus !== -1 && plus < cursor) plus = text.indexOf("+", cursor);
+	}
+	return copiedUntil === 0 ? text : output + text.slice(copiedUntil);
+}
 
 interface CredentialRedactionRules {
 	readonly keySuffix: RegExp;
@@ -45,6 +111,8 @@ interface CredentialRedactionRules {
 	readonly camelAssignmentPrefix: string;
 	readonly assignmentCandidatePattern: RegExp;
 	readonly containerCandidatePattern: RegExp;
+	readonly containerAssignmentPattern: RegExp;
+	readonly camelContainerAssignmentPattern: RegExp;
 	readonly camelAssignmentCandidatePattern: RegExp;
 	readonly authValuePattern: RegExp;
 	readonly valuePattern: RegExp;
@@ -71,6 +139,8 @@ function createCredentialRedactionRules(keyLabels: string, camelSimpleSuffixes: 
 		camelAssignmentPrefix,
 		assignmentCandidatePattern: new RegExp(String.raw`(?:${keyLabels})(?:\\*["'\x60]?\s*[=:]\s*)`, "i"),
 		containerCandidatePattern: new RegExp(String.raw`(?:${keyLabels})(?:\\*["'\x60]?\s*[=:]\s*[\[{])`, "i"),
+		containerAssignmentPattern: new RegExp(String.raw`${assignmentPrefix}(?=[\[{])`, "gi"),
+		camelContainerAssignmentPattern: new RegExp(String.raw`${camelAssignmentPrefix}(?=[\[{])`, "g"),
 		camelAssignmentCandidatePattern: new RegExp(
 			String.raw`(?:${CREDENTIAL_CAMEL_COMPOUND_SUFFIXES}|${camelSimpleSuffixes})(?:\\*["'\x60]?\s*[=:]\s*)`,
 		),
@@ -271,54 +341,91 @@ export function redactCrashSecretsV1(text: string): string {
 }
 
 function redactCrashSecretsWithRules(text: string, rules: CredentialRedactionRules): string {
-	let redacted = redactCredentialContainers(text, rules);
+	// Every rule requires at least 4 characters (shortest: `pw:x` / `pw:[`).
+	if (text.length < 4) return text;
+	const hasColon = text.indexOf(":") !== -1;
+	const hasKeyValueSeparator = hasColon || text.indexOf("=") !== -1;
+	// Every rule that can match without `:` or `=` requires at least 11 characters (`sk-` + 8).
+	if (!hasKeyValueSeparator && text.length < 11) return text;
+
+	const hasCredentialKeyWord = hasKeyValueSeparator && CREDENTIAL_KEY_WORD_PATTERN.test(text);
+	let redacted =
+		hasCredentialKeyWord && (text.indexOf("[") !== -1 || text.indexOf("{") !== -1)
+			? redactCredentialContainers(text, rules)
+			: text;
 	// Block scalar bodies span lines and must be masked before line-bounded rules handle the header.
-	redacted = redactYamlBlockScalars(redacted, rules);
-	redacted = redacted.replace(
-		/(?<![A-Za-z0-9_-])(?:Bearer|Basic|Token)\s+[A-Za-z0-9._~+/=-]{8,}/gi,
-		"«redacted-auth»",
-	);
-	redacted = redacted.replace(/\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g, "«redacted-jwt»");
-	redacted = redacted.replace(/\bsk-[A-Za-z0-9_-]{8,}\b/g, "«redacted-api-key»");
+	if (
+		hasCredentialKeyWord &&
+		hasColon &&
+		redacted.length >= 7 &&
+		redacted.indexOf("\n") !== -1 &&
+		(redacted.indexOf("|") !== -1 || redacted.indexOf(">") !== -1)
+	) {
+		redacted = redactYamlBlockScalars(redacted, rules);
+	}
+	if (redacted.length >= 14 && AUTH_SCHEME_CANDIDATE_PATTERN.test(redacted)) {
+		redacted = redacted.replace(AUTH_HEADER_SCHEME_PATTERN, "«redacted-auth»");
+	}
+	if (redacted.length >= 29 && redacted.indexOf("eyJ") !== -1) {
+		redacted = redacted.replace(JWT_PATTERN, "«redacted-jwt»");
+	}
+	if (redacted.length >= 11 && redacted.indexOf("sk-") !== -1) {
+		redacted = redacted.replace(OPENAI_STYLE_API_KEY_PATTERN, "«redacted-api-key»");
+	}
 	// `gh[opsur]_` covers the classic PAT/OAuth/server/user/refresh prefixes;
 	// fine-grained PATs use an entirely different `github_pat_` prefix and would
 	// otherwise survive into a log the module keeps indefinitely.
-	redacted = redacted.replace(/\bgh[opsur]_[A-Za-z0-9]{16,}\b/g, "«redacted-github-token»");
-	redacted = redacted.replace(/\bgithub_pat_[A-Za-z0-9_]{20,}\b/g, "«redacted-github-token»");
-	redacted = redacted.replace(/\bxox[baprs]-[A-Za-z0-9-]{8,}\b/g, "«redacted-slack-token»");
+	if (redacted.length >= 20 && redacted.indexOf("_") !== -1) {
+		if (redacted.indexOf("gh") !== -1) {
+			redacted = redacted.replace(GITHUB_CLASSIC_TOKEN_PATTERN, "«redacted-github-token»");
+		}
+		if (redacted.length >= 31 && redacted.indexOf("github_pat_") !== -1) {
+			redacted = redacted.replace(GITHUB_FINE_GRAINED_TOKEN_PATTERN, "«redacted-github-token»");
+		}
+	}
+	if (redacted.length >= 13 && redacted.indexOf("xox") !== -1) {
+		redacted = redacted.replace(SLACK_TOKEN_PATTERN, "«redacted-slack-token»");
+	}
 	// The five shapes below are the ones `crash/upstream/envelope.ts` already
 	// classifies as credential-like and refuses to transmit. That refusal only
 	// guards the Sentry frame fields; the persisted crash log and the
 	// `gjc crash report` body — which the user files as a public issue — reach
 	// egress through this function alone, so the same shapes have to be named here.
-	redacted = redacted.replace(/\bnpm_[A-Za-z0-9]{20,}\b/g, "«redacted-npm-token»");
-	redacted = redacted.replace(/\bglpat-[A-Za-z0-9_-]{20,}\b/g, "«redacted-gitlab-token»");
-	// Stripe separates with `_`, so the `sk-` rule above never matched one.
-	redacted = redacted.replace(/\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}\b/g, "«redacted-api-key»");
-	redacted = redacted.replace(/\bhf_[A-Za-z0-9]{20,}\b/g, "«redacted-api-key»");
+	if (redacted.length >= 23 && redacted.indexOf("_") !== -1) {
+		if (redacted.length >= 24 && redacted.indexOf("npm_") !== -1) {
+			redacted = redacted.replace(NPM_TOKEN_PATTERN, "«redacted-npm-token»");
+		}
+		// Stripe separates with `_`, so the `sk-` rule above never matched one.
+		if (redacted.length >= 24 && (redacted.indexOf("sk_") !== -1 || redacted.indexOf("rk_") !== -1)) {
+			redacted = redacted.replace(STRIPE_KEY_PATTERN, "«redacted-api-key»");
+		}
+		if (redacted.indexOf("hf_") !== -1) {
+			redacted = redacted.replace(HUGGINGFACE_TOKEN_PATTERN, "«redacted-api-key»");
+		}
+	}
+	if (redacted.length >= 26 && redacted.indexOf("glpat-") !== -1) {
+		redacted = redacted.replace(GITLAB_TOKEN_PATTERN, "«redacted-gitlab-token»");
+	}
 	// A PEM block carries the key material itself, so it is redacted whole rather
 	// than line by line. It runs before the narrower rules because they would
 	// otherwise chew on the base64 body and leave a truncated key behind.
-	redacted = redacted.replace(
-		/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g,
-		"«redacted-private-key»",
-	);
+	if (redacted.length >= 52 && redacted.indexOf("-----BEGIN ") !== -1) {
+		redacted = redacted.replace(PEM_PRIVATE_KEY_PATTERN, "«redacted-private-key»");
+	}
 	// Google API keys are a fixed 39-character shape that carries no label of its
 	// own, so the labeled-value rule below never sees one.
-	redacted = redacted.replace(
-		/(?<![A-Za-z0-9_-])AIza[0-9A-Za-z_-]{35}(?![A-Za-z0-9_-])/g,
-		"«redacted-google-api-key»",
-	);
+	if (redacted.length >= 39 && redacted.indexOf("AIza") !== -1) {
+		redacted = redacted.replace(GOOGLE_API_KEY_PATTERN, "«redacted-google-api-key»");
+	}
 	// Basic-auth credentials embedded in a URL. Scheme and host stay readable
 	// because they are the diagnostic value; only the userinfo is dropped. The
 	// boundary is consumed so the unbounded scheme scan starts only at the start
 	// of a scheme-character run, avoiding quadratic retries while accepting long
 	// standards-compliant schemes. The greedy authority scan consumes raw `@`
 	// characters in userinfo through its delimiter.
-	redacted = redacted.replace(
-		/(^|[^A-Za-z0-9+.-])([a-z][a-z0-9+.-]*:\/\/)[^/\s?#]*@/gi,
-		"$1$2«redacted-url-credential»@",
-	);
+	if (hasColon && redacted.indexOf("@") !== -1 && redacted.indexOf("://") !== -1) {
+		redacted = redacted.replace(URL_CREDENTIAL_PATTERN, "$1$2«redacted-url-credential»@");
+	}
 	// AKIA is the long-term access key id; ASIA is the temporary/STS one, which is
 	// the shape that actually shows up in a crashed request. ABIA (bearer) and
 	// ACCA (context) complete the set the session-import scrubber already lists.
@@ -327,62 +434,83 @@ function redactCrashSecretsWithRules(text: string, rules: CredentialRedactionRul
 	// alongside it, so the labeled-value rule below must name both. `secret_key`
 	// does not match `SecretAccessKey` (the canonical field has `Access` in the
 	// middle), and `access_token` does not match `SessionToken`.
-	redacted = redacted.replace(/\b(?:AKIA|ASIA|ABIA|ACCA)[0-9A-Z]{16}\b/g, "«redacted-aws-key»");
-	// Cookie values may contain semicolon- or comma-separated pairs. Preserve a later,
-	// whitespace-separated diagnostic assignment so the narrower rules can scrub
-	// it independently without losing useful context after the cookie.
-	redacted = redacted.replace(COOKIE_VALUE_PATTERN, (_match: string, prefix: string, value: string) =>
-		parseCredentialYamlBlockScalarHeader(_match) === undefined
-			? `${prefix}«redacted»${cookieDiagnosticSuffix(value)}`
-			: _match,
-	);
-	redacted = redacted.replace(rules.authValuePattern, (_match, prefix: string) => `${prefix}«redacted»`);
-	redacted = redacted.replace(CREDENTIAL_AUTHORIZATION_VALUE_PATTERN, (_match: string, prefix: string) =>
-		parseCredentialYamlBlockScalarHeader(_match) === undefined ? `${prefix}«redacted»` : _match,
-	);
-	// Escaped delimiters support JSON nested in diagnostic strings. Quoted scalar
-	// values stay within one physical line; closed values also require a field
-	// boundary after the closing delimiter, while unterminated values redact
-	// through the end of their line. Capture each complete key once and inspect
-	// its suffix; repeated compound-prefix groups backtrack quadratically on long
-	// attacker-controlled identifiers.
-	if (rules.assignmentCandidatePattern.test(redacted)) {
-		redacted = redacted.replace(
-			rules.escapedBacktickValuePattern,
-			(_match: string, prefix: string, open: string, _value: string, close: string) =>
-				`${prefix}${open}«redacted»${close}`,
-		);
-		redacted = redacted.replace(
-			rules.escapedBacktickUnclosedPattern,
-			(_match: string, prefix: string, open: string) => `${prefix}${open}«redacted»`,
-		);
-		redacted = redacted.replace(rules.valuePattern, redactCredentialValue);
+	if (
+		redacted.length >= 20 &&
+		(redacted.indexOf("AKIA") !== -1 ||
+			redacted.indexOf("ASIA") !== -1 ||
+			redacted.indexOf("ABIA") !== -1 ||
+			redacted.indexOf("ACCA") !== -1)
+	) {
+		redacted = redacted.replace(AWS_ACCESS_KEY_ID_PATTERN, "«redacted-aws-key»");
 	}
-	if (rules.camelAssignmentCandidatePattern.test(redacted)) {
-		redacted = redacted.replace(
-			rules.camelEscapedBacktickValuePattern,
-			(_match: string, prefix: string, open: string, _value: string, close: string) =>
-				`${prefix}${open}«redacted»${close}`,
-		);
-		redacted = redacted.replace(
-			rules.camelEscapedBacktickUnclosedPattern,
-			(_match: string, prefix: string, open: string) => `${prefix}${open}«redacted»`,
-		);
-		redacted = redacted.replace(rules.camelValuePattern, redactCredentialValue);
+	if (hasCredentialKeyWord) {
+		// Cookie values may contain semicolon- or comma-separated pairs. Preserve a later,
+		// whitespace-separated diagnostic assignment so the narrower rules can scrub
+		// it independently without losing useful context after the cookie.
+		if (redacted.length >= 7 && COOKIE_CANDIDATE_PATTERN.test(redacted)) {
+			redacted = redacted.replace(COOKIE_VALUE_PATTERN, (_match: string, prefix: string, value: string) =>
+				parseCredentialYamlBlockScalarHeader(_match) === undefined
+					? `${prefix}«redacted»${cookieDiagnosticSuffix(value)}`
+					: _match,
+			);
+		}
+		if (
+			redacted.length >= 10 &&
+			AUTH_SCHEME_CANDIDATE_PATTERN.test(redacted) &&
+			rules.assignmentCandidatePattern.test(redacted)
+		) {
+			redacted = redacted.replace(rules.authValuePattern, (_match, prefix: string) => `${prefix}«redacted»`);
+		}
+		if (hasColon && redacted.length >= 6 && AUTH_LABEL_CANDIDATE_PATTERN.test(redacted)) {
+			redacted = redacted.replace(CREDENTIAL_AUTHORIZATION_VALUE_PATTERN, (_match: string, prefix: string) =>
+				parseCredentialYamlBlockScalarHeader(_match) === undefined ? `${prefix}«redacted»` : _match,
+			);
+		}
+		// Escaped delimiters support JSON nested in diagnostic strings. Quoted scalar
+		// values stay within one physical line; closed values also require a field
+		// boundary after the closing delimiter, while unterminated values redact
+		// through the end of their line. Capture each complete key once and inspect
+		// its suffix; repeated compound-prefix groups backtrack quadratically on long
+		// attacker-controlled identifiers.
+		if (rules.assignmentCandidatePattern.test(redacted)) {
+			if (redacted.indexOf("\\`") !== -1) {
+				redacted = redacted.replace(
+					rules.escapedBacktickValuePattern,
+					(_match: string, prefix: string, open: string, _value: string, close: string) =>
+						`${prefix}${open}«redacted»${close}`,
+				);
+				redacted = redacted.replace(
+					rules.escapedBacktickUnclosedPattern,
+					(_match: string, prefix: string, open: string) => `${prefix}${open}«redacted»`,
+				);
+			}
+			redacted = redacted.replace(rules.valuePattern, redactCredentialValue);
+		}
+		if (rules.camelAssignmentCandidatePattern.test(redacted)) {
+			if (redacted.indexOf("\\`") !== -1) {
+				redacted = redacted.replace(
+					rules.camelEscapedBacktickValuePattern,
+					(_match: string, prefix: string, open: string, _value: string, close: string) =>
+						`${prefix}${open}«redacted»${close}`,
+				);
+				redacted = redacted.replace(
+					rules.camelEscapedBacktickUnclosedPattern,
+					(_match: string, prefix: string, open: string) => `${prefix}${open}«redacted»`,
+				);
+			}
+			redacted = redacted.replace(rules.camelValuePattern, redactCredentialValue);
+		}
 	}
 	// Keep dev's literal session-id cookie variants, which are not credential labels.
-	redacted = redacted.replace(
-		/(?<![A-Za-z0-9_])(["']?session(?:id|[_-]id)["']?\s*[=:]\s*["']?)[^\s"',;}\]]{8,}/gi,
-		"$1«redacted»",
-	);
-	redacted = redacted.replace(/(?<![A-Za-z0-9_%])(session(?:id|[_-]id)%3[Dd])[A-Za-z0-9._~%-]{8,}/gi, "$1«redacted»");
+	if (hasKeyValueSeparator && redacted.length >= 18 && SESSION_ID_CANDIDATE_PATTERN.test(redacted)) {
+		redacted = redacted.replace(SESSION_ID_ASSIGNMENT_PATTERN, "$1«redacted»");
+	}
+	if (redacted.length >= 20 && redacted.indexOf("%3") !== -1) {
+		redacted = redacted.replace(SESSION_ID_ENCODED_PATTERN, "$1«redacted»");
+	}
 	// Bare AWS secret access keys have no label; require `/` or `+` to avoid
 	// masking a 40-character alphanumeric diagnostic token.
-	redacted = redacted.replace(
-		/(?<![A-Za-z0-9/+])(?=[A-Za-z0-9/+]{0,39}[/+])[A-Za-z0-9/+]{40}(?![A-Za-z0-9/+])/g,
-		"«redacted-aws-key»",
-	);
-	return redacted;
+	return redactBareAwsSecretKeys(redacted);
 }
 
 function redactCredentialValue(
@@ -480,37 +608,40 @@ function redactCredentialValue(
 
 function redactCredentialContainers(text: string, rules: CredentialRedactionRules): string {
 	if (!rules.containerCandidatePattern.test(text)) return text;
-	const assignment = new RegExp(String.raw`${rules.assignmentPrefix}(?=[\[{])`, "gi");
-	const camelAssignment = new RegExp(String.raw`${rules.camelAssignmentPrefix}(?=[\[{])`, "g");
 	return redactCredentialContainersWithPattern(
-		redactCredentialContainersWithPattern(text, assignment),
-		camelAssignment,
+		redactCredentialContainersWithPattern(text, rules.containerAssignmentPattern),
+		rules.camelContainerAssignmentPattern,
 	);
 }
 
 function redactCredentialContainersWithPattern(text: string, assignment: RegExp): string {
 	let output = "";
 	let copiedUntil = 0;
-	for (let match = assignment.exec(text); match !== null; match = assignment.exec(text)) {
-		const containerStart = assignment.lastIndex;
-		if (containerStart < copiedUntil) continue;
-		const containerEnd = findCredentialContainerEnd(text, containerStart);
-		// `[REDACTED_TOKEN]` from an earlier pass is bracketed but is a placeholder, not a
-		// container — only when a field boundary follows, so nothing can trail it unscrubbed.
-		const container = text.slice(containerStart, containerEnd);
-		if (
-			container.endsWith("]") &&
-			REDACTION_PLACEHOLDER_PATTERN.test(container) &&
-			REDACTION_PLACEHOLDER_BOUNDARY_PATTERN.test(text.slice(containerEnd))
-		) {
+	assignment.lastIndex = 0;
+	try {
+		for (let match = assignment.exec(text); match !== null; match = assignment.exec(text)) {
+			const containerStart = assignment.lastIndex;
+			if (containerStart < copiedUntil) continue;
+			const containerEnd = findCredentialContainerEnd(text, containerStart);
+			// `[REDACTED_TOKEN]` from an earlier pass is bracketed but is a placeholder, not a
+			// container — only when a field boundary follows, so nothing can trail it unscrubbed.
+			const container = text.slice(containerStart, containerEnd);
+			if (
+				container.endsWith("]") &&
+				REDACTION_PLACEHOLDER_PATTERN.test(container) &&
+				REDACTION_PLACEHOLDER_BOUNDARY_PATTERN.test(text.slice(containerEnd))
+			) {
+				assignment.lastIndex = containerEnd;
+				continue;
+			}
+			output += `${text.slice(copiedUntil, containerStart)}«redacted»`;
+			copiedUntil = containerEnd;
 			assignment.lastIndex = containerEnd;
-			continue;
 		}
-		output += `${text.slice(copiedUntil, containerStart)}«redacted»`;
-		copiedUntil = containerEnd;
-		assignment.lastIndex = containerEnd;
+		return copiedUntil === 0 ? text : output + text.slice(copiedUntil);
+	} finally {
+		assignment.lastIndex = 0;
 	}
-	return copiedUntil === 0 ? text : output + text.slice(copiedUntil);
 }
 
 type EscapedQuoteDelimiter = { delimiter: "'" | '"' | "`"; backslashCount: number };

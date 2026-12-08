@@ -62,8 +62,6 @@ export function resolveSyntheticModelSelection(
 	const parsed = parseSyntheticModelId(modelId);
 	if (!parsed) throw syntheticModelInputError(`Model ${modelId} is not a valid synthetic profile selection.`);
 	const { profileName } = parsed;
-	if (registryError !== undefined)
-		throw syntheticModelInputError("The model profile registry is unavailable; fix models.yml before retrying.");
 	let canonicalName: string;
 	try {
 		canonicalName = validateModelProfileName(profileName, profiles, registryError);

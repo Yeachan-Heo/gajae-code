@@ -180,11 +180,16 @@ Sem is a project-scope **stdio** server, so GJC spawns it only when the user
 config opts in. A project settings file cannot grant that flag; set it in the
 user config (`~/.gjc/agent/config.yml`, or the active agent directory). This is
 a global setting that covers every checkout, so restore it after the example.
-First, record whether the setting was previously set:
+First, record whether the setting was previously set. `gjc config get` cannot
+tell you: it prints the schema default `false` when the key is absent, and an
+absent key behaves differently from an explicit `false`. Check the user config
+file itself instead:
 
 ```bash
-# Note the prior value (output is empty if unset, 'true' or 'false' if set).
-gjc config get mcp.enableProjectConfig
+# Record the prior state: no match means the key is unset.
+# Note: GJC_CODING_AGENT_DIR may select a non-default agent directory.
+AGENT_DIR=$(gjc config path)
+grep -n 'enableProjectConfig' "$AGENT_DIR/config.yml"
 # Enable project stdio servers for this example.
 gjc config set mcp.enableProjectConfig true
 ```
@@ -222,21 +227,28 @@ checkout you open, not just this repository or Sem. Setting it to `false` is not
 the equivalent of leaving it alone — `false` disables *every* project-scope MCP
 source, including project HTTP and SSE servers that load by default.
 
-After the example, restore the setting to its prior state. If you recorded that
-it was unset (empty output), you can simply leave it unset by not setting it
-again in future sessions. If you recorded a prior value, restore it:
+After the example, restore the setting to its prior state. Do one of the
+following based on what you recorded:
 
-```bash
-# Restore to the prior value you recorded (e.g., 'true' or 'false').
-gjc config set mcp.enableProjectConfig <prior-value>
-```
+- **If the key was unset**:
+  Get the active agent directory with `AGENT_DIR=$(gjc config path)`, then
+  edit `$AGENT_DIR/config.yml` and delete the `enableProjectConfig` entry
+  that the example added (remove the `mcp:` section too if it becomes empty).
+  There is no `gjc config unset` command. Unset keeps non-stdio project MCP
+  servers loading but does not approve project stdio servers.
+
+- **If the key was set** (`true` or `false`):
+  ```bash
+  # Restore to that value.
+  gjc config set mcp.enableProjectConfig <prior-value>
+  ```
 
 **Important:** The `gjc config reset` command is not the correct cleanup. The
 setting has a schema default of `false`, so `reset` writes an explicit `false`
 value, which disables every project-scope MCP source everywhere (including
 project HTTP and SSE servers that load by default), not the desired unset
-behavior. Always restore to the prior value you recorded, or leave it unset
-if it was previously unset.
+behavior. Always explicitly restore to the prior value you recorded, or remove
+the key if it was previously unset.
 
 ### Optional: preview overlapping branch changes with Weave
 
