@@ -71,4 +71,11 @@ describe("OAuthCallbackFlow manual input retries", () => {
 		expect(promptCount).toBe(2);
 		expect(credentials.access).toBe("access-second-code");
 	});
+
+	it("gives up waiting after the flow's own timeout", async () => {
+		const flow = new TestCallbackFlow({ onAuth: () => {} }, { preferredPort: 0, timeoutMs: 50 });
+		const started = Date.now();
+		await expect(flow.login()).rejects.toThrow("OAuth callback cancelled");
+		expect(Date.now() - started).toBeLessThan(5_000);
+	});
 });

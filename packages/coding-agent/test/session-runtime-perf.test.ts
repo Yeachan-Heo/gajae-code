@@ -404,13 +404,16 @@ describe("session runtime cache hot paths", () => {
 		const manager = SessionManager.inMemory();
 		manager.appendMessage({ role: "user", content: "hello", timestamp: 1 });
 		const expected = manager.buildSessionContext();
+		const initialBuilds = manager.getObservabilityStatsForTests().pathOnlyContextBuildCount;
 		const valuesSpy = spyOn(Object, "values");
 		try {
 			expect(manager.buildSessionContext()).toEqual(expected);
+			expect(manager.getObservabilityStatsForTests().pathOnlyContextBuildCount).toBe(initialBuilds);
 			expect(valuesSpy).not.toHaveBeenCalled();
 			manager.appendMessage({ role: "user", content: "new revision", timestamp: 2 });
 			expect(manager.buildSessionContext().messages).toHaveLength(2);
-			expect(valuesSpy.mock.calls.length).toBeGreaterThan(0);
+			expect(manager.getObservabilityStatsForTests().pathOnlyContextBuildCount).toBe(initialBuilds + 1);
+			expect(valuesSpy).not.toHaveBeenCalled();
 		} finally {
 			valuesSpy.mockRestore();
 		}

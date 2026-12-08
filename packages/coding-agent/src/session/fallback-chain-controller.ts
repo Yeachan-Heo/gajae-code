@@ -1,5 +1,7 @@
-import { cleanReason } from "@gajae-code/ai/auth-broker/redact";
 import type { FallbackTriggerClass } from "@gajae-code/ai/utils/fallback-transport";
+import { replaceAbsolutePaths } from "@gajae-code/utils/crash-fingerprint";
+import { redactCrashSecrets } from "@gajae-code/utils/crash-redaction";
+import { sanitizeDisplayLine } from "@gajae-code/utils/sanitize-text";
 
 /** Immutable configured fallback intent. Transient attempt state never belongs here. */
 export interface ConfiguredFallbackChain {
@@ -267,11 +269,163 @@ export function compactionRetryDelay(
 export interface CompactionCandidateFailure {
 	readonly model: string;
 	readonly message: string;
+	/**
+	 * Credentials this candidate was tried with. Their exact values are withheld from the displayed reason
+	 * whatever their shape; never stored on the resulting error.
+	 */
+	readonly credentials?: readonly string[];
 }
 
-export function sanitizeCompactionCandidateFailureMessage(message: string): string {
-	const cleaned = cleanReason(message) ?? "Compaction candidate failed.";
-	return cleaned.replace(/\b[a-z][a-z0-9+.-]*:\/\/[^\s<>'"]+/gi, "[redacted URL]");
+const COMPACTION_FAILURE_REASON_MAX_LENGTH = 512;
+/** Provider bodies are unbounded; every scan below runs on at most this much input. */
+const COMPACTION_FAILURE_SCAN_MAX_LENGTH = 8_192;
+/** Credential wording a provider echoes a value after, with or without a delimiter. */
+const ECHOED_CREDENTIAL_PATTERN =
+	/\b((?:api[\s_-]?key|access[\s_-]?token|refresh[\s_-]?token|token|secret|password|credential|key)s?(?:\s+(?:provided|is|was))?)(["'`]?\s*[:=]?\s*["'`]?)([^\s"'`,;]+)/gi;
+/** Function words that follow credential wording in ordinary sentences, never a key value. */
+const CREDENTIAL_PROSE_WORDS = new Set([
+	"a",
+	"an",
+	"and",
+	"are",
+	"at",
+	"by",
+	"for",
+	"from",
+	"has",
+	"have",
+	"in",
+	"into",
+	"is",
+	"missing",
+	"not",
+	"of",
+	"on",
+	"or",
+	"the",
+	"to",
+	"via",
+	"was",
+	"were",
+	"with",
+]);
+/** Non-overlapping runs of token characters; a single pass, no backtracking across runs. */
+const TOKEN_RUN_PATTERN = /[A-Za-z0-9_+/=-]+/g;
+/**
+ * Shortest unlabelled run treated as a credential. 16 is the shortest body any vendor rule in the shared
+ * redactor accepts (`sk_live_…{16,}`).
+ */
+const UNLABELLED_CREDENTIAL_MIN_LENGTH = 16;
+const UNLABELLED_CREDENTIAL_PATTERN = new RegExp(
+	`(?=[A-Za-z0-9]*[A-Za-z])(?=[A-Za-z0-9]*\\d)[A-Za-z0-9]{${UNLABELLED_CREDENTIAL_MIN_LENGTH},}`,
+);
+/** Markers left by `redactCrashSecrets` («redacted…») and by the echo/token rules above ([redacted]). */
+const CREDENTIAL_WITHHELD = "[credential details withheld]";
+const CREDENTIAL_MARKER_PATTERN = /«redacted[^»]*»|\[redacted\]/;
+
+/**
+ * A Windows drive or UNC path may contain spaces (`C:\\Users\\First Last\\…`), so no word boundary
+ * marks its end, and spaces and commas are valid in it. Fail closed: everything up to the next quote or
+ * line break is the path.
+ */
+const WINDOWS_PATH_PATTERN = /(?:\b[A-Za-z]:|\\\\[^\\\s"'`]+)\\[^"'`\r\n<>|]*/g;
+/**
+ * POSIX absolute and home paths may contain spaces too (`/opt/Private Workspace/notes.txt`). Same fail-closed
+ * rule: a `/` or `~/` that does not continue a word, relative path or URL starts a path that runs to the next
+ * quote or line break. `and/or`, `text/plain` and `1/2` continue a word and are left alone.
+ */
+const POSIX_PATH_PATTERN = /(?<![\w.~/-])~?\/(?=[^\s/"'`])[^"'`\r\n<>|]*/g;
+/** `Basic`/`Bearer` scheme values, quoted or not, including colon-bearing `user:password` pairs. */
+const AUTH_SCHEME_PATTERN = /\b(basic|bearer)\s+(?:"[^"\r\n]*"?|'[^'\r\n]*'?|`[^`\r\n]*`?|[^\s"'`,;]+)/gi;
+
+function scrubUrlsAndPaths(text: string): string {
+	return replaceAbsolutePaths(
+		text
+			// A JSON-escaped `\/` is a plain `/`; unescaping it first lets the URL and path rules see whole
+			// `https://…` and `/dir/with space/…` forms instead of a fragment ending at the backslash.
+			.replace(/\\\//g, "/")
+			.replace(/\b[a-z][a-z0-9+.-]*:\/\/[^\s<>'"\\]+/gi, "[redacted URL]")
+			.replace(WINDOWS_PATH_PATTERN, "<path>")
+			.replace(POSIX_PATH_PATTERN, "<path>")
+			.replace(AUTH_SCHEME_PATTERN, "$1 [redacted]"),
+	);
+}
+
+function decodeJsonEscapes(text: string): string {
+	return text
+		.replace(/\\u([0-9a-fA-F]{4})/g, (_match, hex: string) => String.fromCharCode(Number.parseInt(hex, 16)))
+		.replace(/\\[nrt]/g, " ")
+		.replace(/\\(["/])/g, "$1");
+}
+
+/**
+ * A candidate failure is an ordinary provider error, usually multi-line or carrying escaped JSON.
+ * Scrub credentials, provider URLs and local paths in place and keep the rest of the reason,
+ * single-lined and bounded. The auth-broker `cleanReason` is not used here: it drops the whole
+ * message on any newline or backslash, which hid every real provider failure (#8216).
+ */
+export function sanitizeCompactionCandidateFailureMessage(
+	message: string,
+	credentials: readonly string[] = [],
+): string {
+	// The credentials the candidate was actually called with are withheld by exact value first: no shape
+	// heuristic can tell a custom key (`ABCD-EFGH-IJKL-MNOP`, all letters, short) from ordinary text.
+	// Any length: a short key is still a key. A key that also occurs as ordinary text withholds more of the
+	// reason than needed (from its first occurrence on), which is the fail-closed direction.
+	const withholdKnown = (text: string): string => {
+		for (const credential of credentials) if (credential) text = text.replaceAll(credential, "[redacted]");
+		return text;
+	};
+	const scanned = withholdKnown(message.slice(0, COMPACTION_FAILURE_SCAN_MAX_LENGTH));
+	// URLs and paths are scrubbed on the raw text first: decoding `\t`/`\n` inside a raw Windows path
+	// (`C:\temp\alice`) would otherwise split it before the path scrubber sees it. They are scrubbed
+	// again after decoding for forms only the escapes hid (`https:\/\/…`).
+	// Structured credentials are redacted on the untouched input, before any rewrite: unescaping `\"`
+	// or rewriting an auth scheme, URL or path inside a JSON string value would destroy its string
+	// boundary and expose the value's suffix.
+	// Every normalization that can rejoin characters happens here, before the credential checks below run
+	// again: JSON escapes are decoded (`\u006d` -> `m`), and the text is reduced to one display row with
+	// ANSI, controls and every format character (bidi controls, zero-width joiners and spaces) removed, so
+	// an echoed key split by one of them is whole again when it is checked.
+	const decoded = sanitizeDisplayLine(decodeJsonEscapes(scrubUrlsAndPaths(redactCrashSecrets(scanned)))).replace(
+		/\p{Cf}/gu,
+		"",
+	);
+	// Structured credential containers first: the echo rewrite below would otherwise consume their
+	// delimiters and hide them from the shared redactor.
+	const reason = redactCrashSecrets(scrubUrlsAndPaths(withholdKnown(decoded)))
+		.replace(ECHOED_CREDENTIAL_PATTERN, (match, label: string, separator: string, value: string) =>
+			// Fail closed: the word after key, secret, password or credential wording is redacted even
+			// when short ("Invalid API key foo"), unless it is a sentence function word ("credentials
+			// for", "key or"). Bare "token(s)" keeps the shape test so "523041 tokens > 500000" survives.
+			// Punctuation alone ("account key. Check …") is sentence structure, not a value.
+			/[A-Za-z0-9]/.test(value) &&
+			(/[:=]/.test(separator) ||
+				/\d/.test(value) ||
+				value.length >= 12 ||
+				(!/^tokens?$/i.test(label) && !CREDENTIAL_PROSE_WORDS.has(value.toLowerCase())))
+				? `${label}${separator}[redacted]`
+				: match,
+		)
+		// Fail closed on free-form echoes of credentials that were not configured for this candidate: an
+		// unbroken alphanumeric stretch of UNLABELLED_CREDENTIAL_MIN_LENGTH or more mixing letters and
+		// digits is a credential, whatever precedes it. All-letter runs are left alone so error identifiers
+		// (`ServiceUnavailableException`) survive; the candidate's own keys are withheld above by value and
+		// labelled values by the echo rule, at any shape.
+		.replace(TOKEN_RUN_PATTERN, token => (UNLABELLED_CREDENTIAL_PATTERN.test(token) ? "[redacted]" : token));
+	// The reason is rendered as one warning row; it was display-sanitized above, so only whitespace folds.
+	const display = reason.replace(/[\u0000-\u001f\u007f-\u009f\s]+/gu, " ").trim();
+	if (!display) return "Compaction candidate failed.";
+	// Fail closed after the first credential: partial in-place redaction has repeatedly let a secret's
+	// remainder through when a rewrite moved its boundary (escaped quotes, escaped keys, scheme pairs).
+	// Text before the first detected credential is kept; everything from it on is withheld.
+	const credentialAt = display.search(CREDENTIAL_MARKER_PATTERN);
+	const withheld = credentialAt < 0 ? undefined : display.slice(0, credentialAt).trimEnd();
+	const kept = withheld ?? display;
+	const suffix = withheld === undefined ? "" : withheld ? ` ${CREDENTIAL_WITHHELD}` : CREDENTIAL_WITHHELD;
+	// The display cap covers the withheld form too: the first reason is shown twice in the aggregate.
+	const budget = COMPACTION_FAILURE_REASON_MAX_LENGTH - suffix.length;
+	return kept.length > budget ? `${kept.slice(0, budget - 3)}...${suffix}` : `${kept}${suffix}`;
 }
 
 /**
@@ -283,19 +437,49 @@ export function sanitizeCompactionCandidateFailureMessage(message: string): stri
  * own error. `cause` is the final error so callers that classify by type keep
  * the same object.
  */
+/** The display aggregate of every failed compaction candidate; `cause` is the last raw failure. */
+/**
+ * The part of a raw candidate failure that overflow classification may read: the same bounded
+ * prefix the display keeps, so an incidental phrase deep in an unbounded proxy body cannot arm the
+ * unchanged-request skip.
+ */
+export function compactionFailureClassificationText(message: string): string {
+	return message.slice(0, COMPACTION_FAILURE_REASON_MAX_LENGTH);
+}
+
+export class CompactionCandidatesFailedError extends Error {
+	override readonly name = "CompactionCandidatesFailedError";
+	/** The raw, unsanitized failure of every candidate, for classification only; never display these. */
+	readonly failures: readonly CompactionCandidateFailure[];
+
+	constructor(message: string, failures: readonly CompactionCandidateFailure[], options?: ErrorOptions) {
+		super(message, options);
+		this.failures = failures;
+	}
+}
+
 export function describeCompactionCandidateFailures(
 	failures: readonly CompactionCandidateFailure[],
 	lastError: unknown,
 ): Error {
 	if (failures.length === 0)
-		return new Error("Compaction failed: no candidate failure details available.", { cause: lastError });
+		return new CompactionCandidatesFailedError(
+			"Compaction failed: no candidate failure details available.",
+			failures,
+			{
+				cause: lastError,
+			},
+		);
 	const first = failures[0]!;
-	const firstMessage = sanitizeCompactionCandidateFailureMessage(first.message);
+	// Every candidate's credentials are withheld from every line: a provider may echo another candidate's key.
+	const credentials = failures.flatMap(failure => failure.credentials ?? []);
+	const firstMessage = sanitizeCompactionCandidateFailureMessage(first.message, credentials);
 	const lines = failures.map(
-		failure => `  ${failure.model}: ${sanitizeCompactionCandidateFailureMessage(failure.message)}`,
+		failure => `  ${failure.model}: ${sanitizeCompactionCandidateFailureMessage(failure.message, credentials)}`,
 	);
-	return new Error(
+	return new CompactionCandidatesFailedError(
 		`${firstMessage} (${first.model}); ${failures.length} compaction candidates failed:\n${lines.join("\n")}`,
+		failures.map(({ model, message }) => ({ model, message })),
 		{ cause: lastError },
 	);
 }
