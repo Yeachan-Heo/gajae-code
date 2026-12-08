@@ -20,6 +20,41 @@ function trustedSkillDestinationBase(destination: string): string {
 	return path.basename(scopeRoot) === ".gjc" ? path.dirname(scopeRoot) : scopeRoot;
 }
 
+/**
+ * Atomically write content to a destination using a temporary file + rename.
+ * This ensures we never leave a truncated file if the write is interrupted.
+ * - Writes to a temporary file first (crash-safe).
+ * - Atomically renames temp file to destination.
+ * - If interrupted during rename, temp file is left behind but destination is untouched.
+ * - No-follow flag prevents following symlinks.
+ * - File mode is 0o666 (user permissions minus umask).
+ *
+ * Caller must ensure the destination directory exists and is a real directory (not a symlink).
+ */
+async function atomicWriteFileNoFollow(destination: string, content: string): Promise<void> {
+	const tempFile = `${destination}.tmp-${Math.random().toString(36).slice(2, 11)}`;
+	const handle = await fs.open(
+		tempFile,
+		fsSync.constants.O_WRONLY | fsSync.constants.O_CREAT | fsSync.constants.O_EXCL | fsSync.constants.O_NOFOLLOW,
+		0o666,
+	);
+	try {
+		await handle.writeFile(content, "utf-8");
+	} finally {
+		await handle.close();
+	}
+
+	// Atomic rename: if interrupted here, temp file is left behind but destination is untouched.
+	// On next run, the planner can detect damaged files and recover/repair them.
+	try {
+		await fs.rename(tempFile, destination);
+	} catch (error) {
+		// If rename fails, clean up temp file
+		await fs.rm(tempFile, { force: true });
+		throw error;
+	}
+}
+
 async function ensureRealDirectoryPathNoFollow(
 	directory: string,
 	trustedBase: string,
@@ -64,16 +99,7 @@ async function ensureRealDirectoryPathNoFollow(
 async function writeSkillFileNoFollow(destination: string, content: string): Promise<void> {
 	const skillDir = path.dirname(destination);
 	await ensureRealDirectoryPathNoFollow(skillDir, trustedSkillDestinationBase(destination));
-	const handle = await fs.open(
-		destination,
-		fsSync.constants.O_WRONLY | fsSync.constants.O_CREAT | fsSync.constants.O_TRUNC | fsSync.constants.O_NOFOLLOW,
-		0o666,
-	);
-	try {
-		await handle.writeFile(content, "utf-8");
-	} finally {
-		await handle.close();
-	}
+	await atomicWriteFileNoFollow(destination, content);
 }
 
 async function ensureInstructionDirectory(
@@ -114,16 +140,7 @@ async function ensureInstructionDirectory(
 
 async function writeInstructionFileNoFollow(destination: string, content: string, project: boolean): Promise<void> {
 	await ensureInstructionDirectory(path.dirname(destination), project);
-	const handle = await fs.open(
-		destination,
-		fsSync.constants.O_WRONLY | fsSync.constants.O_CREAT | fsSync.constants.O_TRUNC | fsSync.constants.O_NOFOLLOW,
-		0o666,
-	);
-	try {
-		await handle.writeFile(content, "utf-8");
-	} finally {
-		await handle.close();
-	}
+	await atomicWriteFileNoFollow(destination, content);
 }
 
 async function writeAgentFileNoFollow(
@@ -142,40 +159,40 @@ async function writeAgentFileNoFollow(
 	} else {
 		await ensureInstructionDirectory(destinationDirectory, false, "agent destination");
 	}
-	const handle = await fs.open(
-		destination,
-		createOnly
-			? fsSync.constants.O_WRONLY | fsSync.constants.O_CREAT | fsSync.constants.O_EXCL | fsSync.constants.O_NOFOLLOW
-			: fsSync.constants.O_WRONLY |
-					fsSync.constants.O_CREAT |
-					fsSync.constants.O_TRUNC |
-					fsSync.constants.O_NOFOLLOW,
-		0o666,
-	);
-	try {
-		await handle.writeFile(content, "utf-8");
-	} finally {
-		await handle.close();
+	if (createOnly) {
+		// createOnly: file must not exist, use O_EXCL
+		const handle = await fs.open(
+			destination,
+			fsSync.constants.O_WRONLY | fsSync.constants.O_CREAT | fsSync.constants.O_EXCL | fsSync.constants.O_NOFOLLOW,
+			0o666,
+		);
+		try {
+			await handle.writeFile(content, "utf-8");
+		} finally {
+			await handle.close();
+		}
+	} else {
+		// Update existing: use atomic rename for crash-safety
+		await atomicWriteFileNoFollow(destination, content);
 	}
 }
 
 /** Generated hook modules live beside the agent's own hooks, so they use the same no-follow rules. */
 async function writeHookModuleNoFollow(destination: string, content: string, createOnly: boolean): Promise<void> {
 	await ensureInstructionDirectory(path.dirname(destination), false, "hook destination");
-	const handle = await fs.open(
-		destination,
-		createOnly
-			? fsSync.constants.O_WRONLY | fsSync.constants.O_CREAT | fsSync.constants.O_EXCL | fsSync.constants.O_NOFOLLOW
-			: fsSync.constants.O_WRONLY |
-					fsSync.constants.O_CREAT |
-					fsSync.constants.O_TRUNC |
-					fsSync.constants.O_NOFOLLOW,
-		0o666,
-	);
-	try {
-		await handle.writeFile(content, "utf-8");
-	} finally {
-		await handle.close();
+	if (createOnly) {
+		const handle = await fs.open(
+			destination,
+			fsSync.constants.O_WRONLY | fsSync.constants.O_CREAT | fsSync.constants.O_EXCL | fsSync.constants.O_NOFOLLOW,
+			0o666,
+		);
+		try {
+			await handle.writeFile(content, "utf-8");
+		} finally {
+			await handle.close();
+		}
+	} else {
+		await atomicWriteFileNoFollow(destination, content);
 	}
 }
 
@@ -211,19 +228,19 @@ async function writeCommandFileNoFollow(
 		await ensureInstructionDirectory(destinationDirectory, false, "slash command destination");
 	}
 
-	const handle = await fs.open(
-		destination,
-		fsSync.constants.O_WRONLY |
-			fsSync.constants.O_CREAT |
-			fsSync.constants.O_TRUNC |
-			fsSync.constants.O_NOFOLLOW |
-			(createOnly ? fsSync.constants.O_EXCL : 0),
-		0o666,
-	);
-	try {
-		await handle.writeFile(content, "utf-8");
-	} finally {
-		await handle.close();
+	if (createOnly) {
+		const handle = await fs.open(
+			destination,
+			fsSync.constants.O_WRONLY | fsSync.constants.O_CREAT | fsSync.constants.O_EXCL | fsSync.constants.O_NOFOLLOW,
+			0o666,
+		);
+		try {
+			await handle.writeFile(content, "utf-8");
+		} finally {
+			await handle.close();
+		}
+	} else {
+		await atomicWriteFileNoFollow(destination, content);
 	}
 }
 

@@ -6,6 +6,7 @@ import { planMigration } from "../src/migrate/action-planner";
 import { executeActions } from "../src/migrate/executor";
 import type {
 	AdapterResult,
+	AgentCandidate,
 	HookCandidate,
 	McpCandidate,
 	MigrateDestinations,
@@ -41,6 +42,16 @@ function skill(slug: string, content = `---\ndescription: d\n---\nbody`): SkillC
 function slashCommand(name: string, content = "Review $ARGUMENTS."): SlashCommandCandidate {
 	return { source: "claude-code", name, content };
 }
+function agent(
+	name: string,
+	content = `---
+name: ${name}
+description: Test agent
+---
+Test prompt`,
+): AgentCandidate {
+	return { source: "claude-code", name, content, warnings: [] };
+}
 function hook(event: string, command: string, matcher?: string): HookCandidate {
 	return { source: "claude-code", event, command, matcher };
 }
@@ -68,6 +79,10 @@ async function writeDestSkill(slug: string, frontmatter: string): Promise<void> 
 	const dir = path.join(dest.skillsDir, slug);
 	await fs.mkdir(dir, { recursive: true });
 	await fs.writeFile(path.join(dir, "SKILL.md"), `---\n${frontmatter}\n---\nbody`, "utf-8");
+}
+async function writeDestAgent(name: string, content: string): Promise<void> {
+	await fs.mkdir(dest.agentsDir, { recursive: true });
+	await fs.writeFile(path.join(dest.agentsDir, `${name}.md`), content, "utf-8");
 }
 
 describe("planMigration — MCP", () => {
@@ -636,6 +651,104 @@ describe("planMigration — hooks", () => {
 			operation: "skip",
 			status: "skipped_unmappable",
 		});
+	});
+});
+
+describe("planMigration — agents", () => {
+	test("fresh agent import is `imported`", async () => {
+		const { actions } = await planMigration({
+			results: [result({ agentCandidates: [agent("custom-executor")] })],
+			destinations: dest,
+			force: false,
+		});
+		expect(actions).toHaveLength(1);
+		expect(actions[0]).toMatchObject({
+			type: "agent",
+			name: "custom-executor",
+			operation: "create",
+			status: "imported",
+		});
+	});
+
+	test("existing agent: skip without force, update with force", async () => {
+		await writeDestAgent("custom-executor", "---\nname: custom-executor\n---\nOld content");
+		const candidate = result({
+			agentCandidates: [agent("custom-executor", "---\nname: custom-executor\n---\nNew content")],
+		});
+		const skipped = await planMigration({ results: [candidate], destinations: dest, force: false });
+		expect(skipped.actions[0]).toMatchObject({ operation: "skip", status: "skipped_exists" });
+		const forced = await planMigration({ results: [candidate], destinations: dest, force: true });
+		expect(forced.actions[0]).toMatchObject({ operation: "update", status: "updated" });
+	});
+
+	test("[P2] protected agent name is renamed; non-force repair preserves existing content", async () => {
+		// Issue 1: When an existing file has a protected name (e.g., 'executor'),
+		// non-force repair should preserve its body and only update the name.
+		const existingContent = `---
+name: executor
+description: Original executor
+---
+Customized prompt body with user edits`;
+		await writeDestAgent("executor", existingContent);
+
+		// New import with same protected name but different content
+		const newContent = `---
+name: executor
+description: New executor
+---
+New default prompt`;
+		const candidate = result({ agentCandidates: [agent("executor", newContent)] });
+
+		// Without force: should rename to claude-code-executor, preserve existing body
+		const planned = await planMigration({ results: [candidate], destinations: dest, force: false });
+		expect(planned.actions).toHaveLength(1);
+		const action = planned.actions[0];
+		expect(action).toMatchObject({
+			type: "agent",
+			name: "claude-code-executor",
+			operation: "update",
+			status: "updated",
+		});
+		// The agent content should have:
+		// - new name (claude-code-executor)
+		// - original description (from existing file)
+		// - original body (from existing file, NOT the new content)
+		expect(action.agent?.content).toContain("claude-code-executor");
+		expect(action.agent?.content).toContain("Original executor");
+		expect(action.agent?.content).toContain("Customized prompt body with user edits");
+		expect(action.agent?.content).not.toContain("New default prompt");
+
+		// Execute the action
+		const executed = await executeActions(planned.actions, { project: true });
+		expect(executed[0].status).toBe("updated");
+
+		// Verify the destination file was written correctly
+		const destination = action.destination as string;
+		const written = await fs.readFile(destination, "utf-8");
+		expect(written).toContain("claude-code-executor");
+		expect(written).toContain("Original executor");
+		expect(written).toContain("Customized prompt body with user edits");
+		expect(written).not.toContain("New default prompt");
+	});
+
+	test("[P2] protected agent names are renamed with source prefix", async () => {
+		// Verify that protected names (executor, architect, planner, critic) are renamed
+		for (const protectedName of ["executor", "architect", "planner", "critic"]) {
+			const { actions } = await planMigration({
+				results: [
+					result({
+						agentCandidates: [agent(protectedName, `---\nname: ${protectedName}\n---\nContent`)],
+					}),
+				],
+				destinations: dest,
+				force: false,
+			});
+			expect(actions[0]).toMatchObject({
+				name: `claude-code-${protectedName}`,
+				operation: "create",
+			});
+			expect(actions[0].warnings?.some(w => w.includes("renamed agent"))).toBe(true);
+		}
 	});
 });
 
