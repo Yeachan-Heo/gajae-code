@@ -1105,6 +1105,19 @@ export class WorkLaneManager {
 			if (mode === "run") parent = null;
 			else if (!context.checksRetry && context.wakeReportId === undefined) parent = linked.parent;
 			context = { ...context, parent, authorizationOwner: owner };
+		} else if (job && mode === "start" && job.attempts.length > 0) {
+			// Log if the parent changes when re-starting an existing lane
+			const lastAttempt = job.attempts[job.attempts.length - 1];
+			if (lastAttempt) {
+				const previous = this.#db.work.workAttemptGet(lastAttempt.opRef);
+				if (previous?.parent && context.parent) {
+					const prevOriginKey = previous.parent.kind === "persona" ? previous.parent.originKey : previous.parent.kind === "lane" ? `lane:${previous.parent.name}` : "none";
+					const currOriginKey = context.parent.kind === "persona" ? context.parent.originKey : context.parent.kind === "lane" ? `lane:${context.parent.name}` : "none";
+					if (prevOriginKey !== currOriginKey) {
+						console.error(`lane_parent_changed name=${input.name} previous=${prevOriginKey} current=${currOriginKey}`);
+					}
+				}
+			}
 		}
 		// A supplied repository identifies a repo-backed lane; otherwise an explicit
 		// cwd must match the durable worktree path. Omitting both resumes by lane name.
@@ -2651,7 +2664,7 @@ export class WorkLaneManager {
 		const settled = settleAwaitingChecks(job, at, outcome);
 		const last = job.attempts.at(-1);
 		const runtime = last ? this.#attemptByOpRef(last.opRef) : undefined;
-		const parent = runtime?.output.knownSilence === null ? runtime.parent : null;
+		const parent = runtime?.parent ?? null;
 		const text = checksReportText(name, cycle, outcome, facts);
 		const reportRef = newOpRef(`checks-${name.toLowerCase().replace(/[^a-z0-9]+/g, "-")}`);
 		const reportId = workAttemptReportId(this.#db.instanceId, job.jobId, reportRef);
