@@ -11,11 +11,32 @@
  * No canary value present in input may appear in persisted payload or cache.
  */
 import { describe, expect, it } from "bun:test";
-import { scrubUnifiedDiff } from "@gajae-code/coding-agent/tools/github-diff-parser";
+import { isCredentialShapedPathComponent, scrubUnifiedDiff } from "@gajae-code/coding-agent/tools/github-diff-parser";
 
 const HEADER = ["diff --git a/a b/a", "index 1111111..2222222 100644", "--- a/a", "+++ b/a"];
 
 describe("unified diff scrubber", () => {
+	it("preserves ordinary partial-hunk content and keeps the opaque-scalar fallback scoped to partial hunks", () => {
+		const partial = [
+			...HEADER,
+			"@@ -20,0 +20,5 @@",
+			"+  short",
+			"+  12345",
+			"+  doSomething();",
+			"+  // comment",
+			"+  field: value",
+		].join("\n");
+		expect(scrubUnifiedDiff(partial)).toBe(partial);
+		const complete = [...HEADER, "@@ -0,0 +1 @@", "+  ordinary-long-hyphenated-line"].join("\n");
+		expect(scrubUnifiedDiff(complete)).toBe(complete);
+	});
+
+	it("distinguishes long ordinary filenames from uppercase hexadecimal credentials", () => {
+		expect(isCredentialShapedPathComponent("VeryLongGeneratedClassNameForMyAwesomeProject.ts")).toBe(false);
+		expect(isCredentialShapedPathComponent("ABCDEF0123456789ABCDEF0123456789.txt")).toBe(true);
+		expect(isCredentialShapedPathComponent("abcdefabcdefabcdefabcdef.ts")).toBe(false);
+	});
+
 	it("redacts a plain Cookie header", () => {
 		const body = "Cookie: sid=plain-cookie-secret; theme=dark";
 		const scrubbed = scrubUnifiedDiff(body);

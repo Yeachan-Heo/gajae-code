@@ -298,15 +298,15 @@ export function isCredentialShapedPathComponent(component: string): boolean {
 	// - Hex tokens: [a-f0-9]{20,} (confirmed encoding, not english words)
 	// - Do NOT match purely alphabetic sequences, which are legitimate identifiers/class names
 	// - Do NOT match sequences with common separators (- _ .) which are naming conventions
-	const hexTokenMatch = component.match(/[a-f0-9]{20,}/);
-	if (hexTokenMatch) {
+	const hexTokenMatch = component.match(/[a-f0-9]{20,}/i);
+	if (hexTokenMatch && /[0-9]/.test(hexTokenMatch[0])) {
 		// This looks like a hex token in the filename
 		return true;
 	}
 	// Base64 tokens must have specific punctuation (+ / =) which is rare in filenames
 	// but NOT just hyphens or underscores which are common in service/file names
 	const base64TokenMatch = component.match(/[a-zA-Z0-9+/=]{20,}/);
-	if (base64TokenMatch && /[+/=]/.test(component)) {
+	if (base64TokenMatch && /[+/=]/.test(base64TokenMatch[0])) {
 		// Has base64-specific punctuation, so it's token-like
 		return true;
 	}
@@ -370,6 +370,7 @@ interface LineInfo {
 	prefix: string;
 	content: string;
 	index: number;
+	partialContext?: boolean;
 	noNewlineMarker?: boolean; // True if this line is immediately followed by a no-newline marker
 }
 
@@ -479,6 +480,8 @@ function redactAllHunksInFile(
 			}
 		}
 
+		const partialContext = Number(coreMatch[1]) > 1 || Number(coreMatch[3]) > 1;
+		for (const info of lineInfos) info.partialContext = partialContext;
 		hunks.push({ headerIndex, header: scrubbedHeaderLine, lineInfos });
 	}
 
@@ -653,7 +656,10 @@ function redactAccumulatedContentWithState(
 	// A partial hunk may omit a credential's key and opening delimiter entirely.
 	// Fail closed for indented opaque scalar values, not statements, short words, or numbers.
 	for (const info of result) {
-		if (/^[ \t]+(?=[A-Za-z0-9+/_=-]{20,},?$)(?=.*[A-Za-z])(?=.*[0-9+/_=-])[A-Za-z0-9+/_=-]+,?$/.test(info.content)) {
+		if (
+			info.partialContext &&
+			/^[ \t]+(?=[A-Za-z0-9+/_=-]{20,},?$)(?=.*[A-Za-z])(?=.*[0-9+/_=-])[A-Za-z0-9+/_=-]+,?$/.test(info.content)
+		) {
 			info.content = "«redacted»";
 		}
 	}
