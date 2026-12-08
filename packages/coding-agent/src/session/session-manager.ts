@@ -86,7 +86,7 @@ import {
 	isEntryPatchRecord,
 	isHeaderPatchRecord,
 	isSessionTranscriptFileName,
-	isSupportedSessionVersion,
+	isSupportedSessionHeader,
 	type MutableSessionHeaderFields,
 	parseStoredSessionEntries,
 	type EntryPatchRecord as StoredEntryPatchRecord,
@@ -5274,11 +5274,7 @@ async function getSortedSessions(
 						const entries = parseJsonlLenient<Record<string, unknown>>(content);
 						if (entries.length === 0) return undefined;
 						const header = entries[0] as Record<string, unknown>;
-						if (
-							header.type !== "session" ||
-							typeof header.id !== "string" ||
-							!isSupportedSessionVersion(header.version)
-						)
+						if (header.type !== "session" || typeof header.id !== "string" || !isSupportedSessionHeader(header))
 							return undefined;
 						if (typeof header.version === "number" && header.version >= 4) {
 							for (const patch of await readSessionListTrailingPatches(candidate.path, storage, false)) {

@@ -73,6 +73,14 @@ export function isSupportedSessionVersion(version: unknown): boolean {
 	);
 }
 
+/** True when a header is readable: a supported version, and v6 only with the confined scope it marks. */
+export function isSupportedSessionHeader(
+	header: { version?: unknown; filesystemScope?: unknown } | undefined,
+): boolean {
+	if (!isSupportedSessionVersion(header?.version)) return false;
+	return header?.version !== CONFINED_SESSION_VERSION || isCurrentSessionHeaderVersion(header);
+}
+
 export function isHeaderPatchRecord(
 	record: StoredSessionRecord | StoredSessionPatchRecord,
 ): record is HeaderPatchRecord {
@@ -121,10 +129,7 @@ export function buildStoredSessionEntries<T extends StoredSessionRecord>(
 	records: Array<T | StoredSessionPatchRecord>,
 ): T[] {
 	const rawHeader = records.find((record): record is T => record.type === "session");
-	if (
-		!isSupportedSessionVersion(rawHeader?.version) ||
-		(rawHeader?.version === CONFINED_SESSION_VERSION && !isCurrentSessionHeaderVersion(rawHeader))
-	) {
+	if (!isSupportedSessionHeader(rawHeader)) {
 		throw new Error(`Unsupported session version: ${String(rawHeader?.version)}`);
 	}
 	const entries: T[] = [];

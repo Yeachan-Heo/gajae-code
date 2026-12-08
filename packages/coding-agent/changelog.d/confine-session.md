@@ -8,6 +8,7 @@
 - Confined file reads, writes, and patch deletes now go through a descriptor-pinned walk beneath the session root, so a parent directory swapped for a symlink after the path check cannot redirect them outside it.
 - Confined task children no longer fail to start when their managed transcript was already persisted, and an explicit child transcript path is created confined instead of being rejected.
 - Confined `--continue` no longer stops at a newer, oversized opposite-scope transcript before reaching an older matching one.
+- The welcome screen's recent sessions skip a v6 transcript whose header lacks the confined scope, as listing and resume already do.
 - Resolving a write conflict in a confined session, one at a time or all at once with `conflict://*`, re-checks and reads the target through the confined path.
 - Confined LSP document opens, symbol lookups, location previews, and text edits no longer follow an in-root symlink to an outside file.
 - `--confine --resume <id>` keeps the session confined when session memory is enabled or auto.
