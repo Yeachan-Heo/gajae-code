@@ -62,6 +62,8 @@ export interface FastStatusSessionLike {
 	 * Optional so lightweight fakes can omit it; falls back to `isFastForProvider`.
 	 */
 	isFastModeActive?(): boolean;
+	/** Ultrafast mode predicate for the current model. */
+	isUltrafastActive?(): boolean;
 	/** Fast predicate against the effective subagent tier (`task.agentModelOverrides` roles). */
 	isFastForSubagentProvider(provider?: string, supportsServiceTier?: boolean): boolean;
 	resolveRoleModelWithThinking(role: string): { model?: Model };
