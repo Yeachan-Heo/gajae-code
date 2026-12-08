@@ -803,7 +803,16 @@ describe("Credential scrubbing in cached data", () => {
 		["F3 physical Cookie", ["+Cookie:", "+opaque-session-secret", "+X-Other: safe"], "opaque-session-secret"],
 	] as const) {
 		it(`${name}: removes credentials from both persisted fields`, () => {
-			const diff = ["diff --git a/a b/a", "--- a/a", "+++ b/a", "@@ -20,3 +20,4 @@", ...lines, ""].join("\n");
+			const oldCount = lines.filter(line => !line.startsWith("+")).length;
+			const newCount = lines.filter(line => !line.startsWith("-")).length;
+			const diff = [
+				"diff --git a/a b/a",
+				"--- a/a",
+				"+++ b/a",
+				`@@ -20,${oldCount} +20,${newCount} @@`,
+				...lines,
+				"",
+			].join("\n");
 			putCached({
 				repo: TEST_REPO,
 				kind: "pr-diff",
