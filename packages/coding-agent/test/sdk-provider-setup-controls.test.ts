@@ -1802,14 +1802,15 @@ describe("SDK secure-local provider setup controls", () => {
 			expect(await Bun.file(modelsPath).exists()).toBe(false);
 		});
 
-		/** Store a key for `provider` once the models.yml temp file is opened: after the in-lock decision, before the rename. */
-		function storeKeyBeforeRename(provider: string): void {
+		/** Change credentials after the models.yml decision, while preparing the replacement file. */
+		function changeCredentialsBeforeRename(change: () => void | Promise<void>): void {
 			const open = fs.open;
-			let stored = false;
+			const tempPrefix = path.join(dir, ".models.yml.");
+			let changed = false;
 			const openSpy = spyOn(fs, "open").mockImplementation(async (file, ...rest) => {
-				if (!stored && String(file).endsWith(".tmp")) {
-					stored = true;
-					await auth.set(provider, { type: "api_key", key: "sk-arrived-before-rename" });
+				if (!changed && String(file).startsWith(tempPrefix) && String(file).endsWith(".tmp")) {
+					changed = true;
+					await change();
 				}
 				return open(file, ...rest);
 			});
@@ -1824,7 +1825,7 @@ describe("SDK secure-local provider setup controls", () => {
 			).toMatchObject({ saved: true });
 			const before = await Bun.file(modelsPath).text();
 			// ...but a key landing between the decision and the commit refuses it, leaving models.yml as it was.
-			storeKeyBeforeRename("litellm");
+			changeCredentialsBeforeRename(() => auth.set("litellm", { type: "api_key", key: "sk-arrived-before-rename" }));
 			await expect(
 				controls.execute("provider.endpoint.set", {
 					provider: "litellm",
@@ -1834,9 +1835,46 @@ describe("SDK secure-local provider setup controls", () => {
 			expect(await Bun.file(modelsPath).text()).toBe(before);
 		});
 
+		it.each([
+			"stored",
+			"runtime",
+		] as const)("refuses stale auth: none when a %s key arrives before a same-origin commit", async source => {
+			const original = "# Local inference\nproviders:\n  vllm:\n    baseUrl: http://127.0.0.1:8000/v1\n";
+			await Bun.write(modelsPath, original);
+			const key = "test-vllm-key";
+			if (source === "stored") {
+				const peer = await AuthStorage.create(path.join(dir, "auth.db"));
+				restore.push(() => peer.close());
+				changeCredentialsBeforeRename(() => peer.set("vllm", { type: "api_key", key }));
+			} else {
+				changeCredentialsBeforeRename(() => auth.setRuntimeApiKey("vllm", key));
+			}
+			const baseUrl = "http://127.0.0.1:8000/other/v1";
+			const input = { provider: "vllm", values: { baseUrl } };
+			await expect(controls.execute("provider.endpoint.set", input)).rejects.toMatchObject({ code: "busy" });
+			expect(await Bun.file(modelsPath).text()).toBe(original);
+			await expect(controls.execute("provider.endpoint.set", input)).resolves.toMatchObject({ saved: true });
+			const { vllm } = await models();
+			expect(vllm?.baseUrl).toBe(baseUrl);
+			expect(vllm?.auth).toBeUndefined();
+		});
+
+		it("preserves explicit auth: none on a LiteLLM endpoint edit", async () => {
+			await Bun.write(
+				modelsPath,
+				YAML.stringify({ providers: { litellm: { baseUrl: "http://localhost:4000/v1", auth: "none" } } }),
+			);
+			changeCredentialsBeforeRename(() => auth.set("litellm", { type: "api_key", key: "test-litellm-key" }));
+			const baseUrl = "http://localhost:4000/v2";
+			await expect(
+				controls.execute("provider.endpoint.set", { provider: "litellm", values: { baseUrl } }),
+			).resolves.toMatchObject({ saved: true });
+			expect((await models()).litellm).toMatchObject({ baseUrl, auth: "none" });
+		});
+
 		it("refuses a preset add when a key is stored after its check and before the rename", async () => {
 			// A pasted key: no env key or entry counts, only the stored row that arrives.
-			storeKeyBeforeRename("litellm");
+			changeCredentialsBeforeRename(() => auth.set("litellm", { type: "api_key", key: "sk-arrived-before-rename" }));
 			await expect(
 				controls.execute("provider.preset.add", {
 					presetId: "litellm",

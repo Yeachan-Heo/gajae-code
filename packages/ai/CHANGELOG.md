@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [0.22.5] - 2026-12-07
+
+### Added
+
+- `markThinkingPrefixInvalidated`, `isThinkingPrefixInvalidated` and `carryThinkingPrefixInvalidated` let a caller flag an assistant message whose thinking was signed over a conversation prefix that was replaced. The Anthropic provider drops native thinking and redacted thinking from flagged messages when building the request, unless the endpoint never signs thinking (DeepSeek, Z.AI). Other providers and unflagged messages are converted exactly as before.
+
 ## [0.22.4] - 2026-12-04
 
 ### Added
