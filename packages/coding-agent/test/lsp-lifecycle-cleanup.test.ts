@@ -128,4 +128,102 @@ describe("LSP lifecycle cleanup", () => {
 			tempDir.removeSync();
 		}
 	});
+
+	it.each([
+		["SIGTERM", 143],
+		["SIGINT", 130],
+	] as const)(
+		"aborts client startup before spawning the LSP server when %s arrives during lspmux preflight",
+		async (signal, expectedExitCode) => {
+			if (process.platform === "win32") return;
+			const workspaceDir = TempDir.createSync("@gjc-lsp-preflight-ws-");
+			const binDir = TempDir.createSync("@gjc-lsp-preflight-bin-");
+			const probePidPath = path.join(binDir.path(), "probe.pid");
+			const probePidTmpPath = path.join(binDir.path(), "probe.pid.tmp");
+			const serverSpawnedPath = path.join(binDir.path(), "server-spawned.pid");
+			const killPidIfAlive = (pidFile: string) => {
+				if (!fs.existsSync(pidFile)) return;
+				const pid = Number(fs.readFileSync(pidFile, "utf8").trim());
+				if (!Number.isInteger(pid) || pid <= 0) return;
+				try {
+					process.kill(-pid, "SIGKILL");
+				} catch {}
+				try {
+					process.kill(pid, "SIGKILL");
+				} catch {}
+			};
+			try {
+				fs.mkdirSync(path.join(workspaceDir.path(), ".git"));
+				const fakeLspmuxPath = path.join(binDir.path(), "lspmux");
+				const fakeServerPath = path.join(binDir.path(), "rust-analyzer");
+				fs.writeFileSync(
+					fakeLspmuxPath,
+					`#!/bin/sh\nif [ "$1" = "status" ]; then\n  printf '%s\\n' "$$" > ${JSON.stringify(probePidTmpPath)}\n  mv ${JSON.stringify(probePidTmpPath)} ${JSON.stringify(probePidPath)}\n  exec sleep 30\nfi\nexit 1\n`,
+					{ mode: 0o755 },
+				);
+				fs.writeFileSync(
+					fakeServerPath,
+					`#!/bin/sh\nprintf '%s\\n' "$$" > ${JSON.stringify(serverSpawnedPath)}\nexec sleep 30\n`,
+					{ mode: 0o755 },
+				);
+
+				const lspClientPath = path.resolve(import.meta.dir, "../src/lsp/client.ts");
+				const script = `
+					import { postmortem } from "@gajae-code/utils";
+					import { getOrCreateClient } from ${JSON.stringify(lspClientPath)};
+
+					postmortem.register("test:peer-cleanup", async () => {
+						await Bun.sleep(50);
+					});
+
+					void getOrCreateClient(
+						{
+							command: "rust-analyzer",
+							resolvedCommand: ${JSON.stringify(fakeServerPath)},
+							fileTypes: ["rs"],
+							rootMarkers: [],
+						},
+						${JSON.stringify(workspaceDir.path())},
+					).catch(() => {});
+
+					setInterval(() => {}, 10_000);
+				`;
+
+				const childEnv: Record<string, string | undefined> = {
+					...process.env,
+					PATH: `${binDir.path()}${path.delimiter}${process.env.PATH ?? ""}`,
+				};
+				delete childEnv.GJC_DISABLE_LSPMUX;
+				delete childEnv.PI_DISABLE_LSPMUX;
+
+				const child = Bun.spawn([process.execPath, "-e", script], {
+					cwd: path.resolve(import.meta.dir, "../../.."),
+					env: childEnv,
+					stdout: "pipe",
+					stderr: "pipe",
+				});
+
+				const deadline = Date.now() + 5_000;
+				while (!fs.existsSync(probePidPath) && Date.now() < deadline) {
+					await Bun.sleep(10);
+				}
+				expect(fs.existsSync(probePidPath)).toBe(true);
+				const probePid = Number(fs.readFileSync(probePidPath, "utf8").trim());
+				expect(Number.isInteger(probePid) && probePid > 0).toBe(true);
+
+				child.kill(signal);
+				const exitCode = await child.exited;
+
+				expect(exitCode).toBe(expectedExitCode);
+				expect(fs.existsSync(serverSpawnedPath)).toBe(false);
+				expect(() => process.kill(probePid, 0)).toThrow();
+			} finally {
+				killPidIfAlive(probePidPath);
+				killPidIfAlive(serverSpawnedPath);
+				workspaceDir.removeSync();
+				binDir.removeSync();
+			}
+		},
+		15_000,
+	);
 });

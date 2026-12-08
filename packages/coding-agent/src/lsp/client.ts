@@ -1,4 +1,4 @@
-import { isEnoent, isKnownSinkPeerClosedError, logger, untilAborted } from "@gajae-code/utils";
+import { isEnoent, isKnownSinkPeerClosedError, logger, postmortem, untilAborted } from "@gajae-code/utils";
 import { projectSafeSpawnEnv } from "@gajae-code/utils/shell-config";
 import { formatCrashDiagnosticNotice, writeCrashReport } from "../debug/crash-diagnostics";
 import { registerResourceOwner, spawnOwnedProcess } from "../runtime/process-lifecycle";
@@ -524,122 +524,133 @@ export async function getOrCreateClient(config: ServerConfig, cwd: string, initT
 		return existingLock;
 	}
 
+	if (postmortem.cleanupStarted()) {
+		throw new Error("LSP client shutdown");
+	}
+
 	// Create new client with lock
 	let clientPromise!: Promise<LspClient>;
+	let settled = false;
 	clientPromise = (async () => {
 		const creationGeneration = shutdownGeneration;
-		const baseCommand = config.resolvedCommand ?? config.command;
-		const baseArgs = config.args ?? [];
-
-		// Wrap with lspmux if available and supported
-		const { command, args, env } = isLspmuxSupported(baseCommand)
-			? await getLspmuxCommand(baseCommand, baseArgs, cwd)
-			: { command: baseCommand, args: baseArgs };
-		if (creationGeneration !== shutdownGeneration) {
-			throw new Error("LSP client shutdown");
-		}
-
-		const owner = spawnOwnedProcess([command, ...args], {
-			cwd,
-			stdin: "pipe",
-			env: { ...projectSafeSpawnEnv(), ...env },
-			name: `lsp:${config.command}`,
-		});
-		const proc = owner.child;
-
-		let resolveProjectLoaded!: () => void;
-		const projectLoaded = new Promise<void>(resolve => {
-			resolveProjectLoaded = resolve;
-		});
-		// Auto-resolve after timeout in case server doesn't use progress tokens
-		const projectLoadTimeout = setTimeout(resolveProjectLoaded, PROJECT_LOAD_TIMEOUT_MS);
-		const originalResolve = resolveProjectLoaded;
-		resolveProjectLoaded = () => {
-			clearTimeout(projectLoadTimeout);
-			originalResolve();
-		};
-
-		const client: LspClient = {
-			name: key,
-			cwd,
-			proc,
-			owner,
-			config,
-			requestId: 0,
-			diagnostics: new Map(),
-			diagnosticsVersion: 0,
-			openFiles: new Map(),
-			pendingRequests: new Map(),
-			messageBuffer: new Uint8Array(0),
-			isReading: false,
-			lastActivity: Date.now(),
-			writeQueue: Promise.resolve(),
-			activeProgressTokens: new Set(),
-			projectLoaded,
-			resolveProjectLoaded,
-		};
-		const originalKill = proc.kill.bind(proc);
-		proc.kill = (...args: Parameters<typeof proc.kill>) => {
-			killedClients.add(client);
-			return originalKill(...args);
-		};
-		ensureLspCleanup();
-		initializingClients.add(client);
-		if (creationGeneration !== shutdownGeneration) {
-			initializingClients.delete(client);
-			await shutdownClientInstance(client);
-			throw new Error("LSP client shutdown");
-		}
-
-		// Register crash recovery - remove client on process exit
-		proc.exited.then(async () => {
-			deleteCachedClient(key, client);
-			deleteClientLock(key, clientPromise);
-			client.resolveProjectLoaded();
-
-			// Reject any pending requests — the server is gone, they will never complete.
-			if (client.pendingRequests.size > 0) {
-				// Strip informational log lines (e.g. marksman's [INF]/[DBG] prefix)
-				// — they are startup noise, not actionable errors.
-				const rawStderr = proc.peekStderr().trim();
-				const stderr = rawStderr
-					.split("\n")
-					.filter(line => !/^\[\d{2}:\d{2}:\d{2} (?:INF|DBG|VRB)\]/.test(line))
-					.join("\n")
-					.trim();
-				const crashNotice = formatCrashDiagnosticNotice(
-					await writeCrashReport(
-						{
-							kind: "lsp",
-							command: [command, ...args],
-							exitCode: proc.exitCode,
-							stderr,
-							protocol: "lsp",
-						},
-						{ cwd },
-					),
-				);
-				const diagnosticSuffix = crashNotice ? `\n${crashNotice}` : "";
-				const code = proc.exitCode;
-				const err = new Error(
-					stderr
-						? `LSP server exited (code ${code}): ${stderr}${diagnosticSuffix}`
-						: `LSP server exited unexpectedly (code ${code})${diagnosticSuffix}`,
-				);
-				for (const pending of client.pendingRequests.values()) {
-					pending.reject(err);
-				}
-				client.pendingRequests.clear();
-			}
-		});
-
-		// Start background message reader
-		startMessageReader(client);
-
+		let client: LspClient | undefined;
 		try {
+			// Register postmortem cleanup before any async preflight (e.g. lspmux probe)
+			// so a termination signal arriving mid-preflight always bumps shutdownGeneration
+			// and blocks spawning a new LSP server after owned-process teardown has started.
+			ensureLspCleanup();
+			if (creationGeneration !== shutdownGeneration || postmortem.cleanupStarted()) {
+				throw new Error("LSP client shutdown");
+			}
+			const baseCommand = config.resolvedCommand ?? config.command;
+			const baseArgs = config.args ?? [];
+
+			// Wrap with lspmux if available and supported
+			const { command, args, env } = isLspmuxSupported(baseCommand)
+				? await getLspmuxCommand(baseCommand, baseArgs, cwd)
+				: { command: baseCommand, args: baseArgs };
+			if (creationGeneration !== shutdownGeneration || postmortem.cleanupStarted()) {
+				throw new Error("LSP client shutdown");
+			}
+
+			const owner = spawnOwnedProcess([command, ...args], {
+				cwd,
+				stdin: "pipe",
+				env: { ...projectSafeSpawnEnv(), ...env },
+				name: `lsp:${config.command}`,
+			});
+			const proc = owner.child;
+
+			let resolveProjectLoaded!: () => void;
+			const projectLoaded = new Promise<void>(resolve => {
+				resolveProjectLoaded = resolve;
+			});
+			// Auto-resolve after timeout in case server doesn't use progress tokens
+			const projectLoadTimeout = setTimeout(resolveProjectLoaded, PROJECT_LOAD_TIMEOUT_MS);
+			const originalResolve = resolveProjectLoaded;
+			resolveProjectLoaded = () => {
+				clearTimeout(projectLoadTimeout);
+				originalResolve();
+			};
+
+			client = {
+				name: key,
+				cwd,
+				proc,
+				owner,
+				config,
+				requestId: 0,
+				diagnostics: new Map(),
+				diagnosticsVersion: 0,
+				openFiles: new Map(),
+				pendingRequests: new Map(),
+				messageBuffer: new Uint8Array(0),
+				isReading: false,
+				lastActivity: Date.now(),
+				writeQueue: Promise.resolve(),
+				activeProgressTokens: new Set(),
+				projectLoaded,
+				resolveProjectLoaded,
+			};
+			const activeClient = client;
+			const originalKill = proc.kill.bind(proc);
+			proc.kill = (...args: Parameters<typeof proc.kill>) => {
+				killedClients.add(activeClient);
+				return originalKill(...args);
+			};
+			initializingClients.add(activeClient);
+			if (creationGeneration !== shutdownGeneration || postmortem.cleanupStarted()) {
+				throw new Error("LSP client shutdown");
+			}
+
+			// Register crash recovery - remove client on process exit
+			proc.exited.then(async () => {
+				deleteCachedClient(key, activeClient);
+				deleteClientLock(key, clientPromise);
+				activeClient.resolveProjectLoaded();
+
+				// Reject any pending requests — the server is gone, they will never complete.
+				if (activeClient.pendingRequests.size > 0) {
+					// Strip informational log lines (e.g. marksman's [INF]/[DBG] prefix)
+					// — they are startup noise, not actionable errors.
+					const rawStderr = proc.peekStderr().trim();
+					const stderr = rawStderr
+						.split("\n")
+						.filter(line => !/^\[\d{2}:\d{2}:\d{2} (?:INF|DBG|VRB)\]/.test(line))
+						.join("\n")
+						.trim();
+					const crashNotice = formatCrashDiagnosticNotice(
+						await writeCrashReport(
+							{
+								kind: "lsp",
+								command: [command, ...args],
+								exitCode: proc.exitCode,
+								stderr,
+								protocol: "lsp",
+							},
+							{ cwd },
+						),
+					);
+					const diagnosticSuffix = crashNotice ? `\n${crashNotice}` : "";
+					const code = proc.exitCode;
+					const err = new Error(
+						stderr
+							? `LSP server exited (code ${code}): ${stderr}${diagnosticSuffix}`
+							: `LSP server exited unexpectedly (code ${code})${diagnosticSuffix}`,
+					);
+					for (const pending of activeClient.pendingRequests.values()) {
+						pending.reject(err);
+					}
+					activeClient.pendingRequests.clear();
+				}
+			});
+
+			// Start background message reader
+			startMessageReader(activeClient);
+
 			// Send initialize request
 			const initResult = (await sendRequest(
-				client,
+				activeClient,
 				"initialize",
 				{
 					processId: process.pid,
@@ -657,16 +668,16 @@ export async function getOrCreateClient(config: ServerConfig, cwd: string, initT
 				throw new Error("Failed to initialize LSP: no response");
 			}
 
-			client.serverCapabilities = initResult.capabilities as LspClient["serverCapabilities"];
+			activeClient.serverCapabilities = initResult.capabilities as LspClient["serverCapabilities"];
 
 			// Send initialized notification
-			await sendNotification(client, "initialized", {});
-			ensureLspCleanup();
-			const terminalError = transportClosedErrors.get(client);
+			await sendNotification(activeClient, "initialized", {});
+			const terminalError = transportClosedErrors.get(activeClient);
 			if (terminalError) throw terminalError;
-			if (creationGeneration !== shutdownGeneration) {
+			if (creationGeneration !== shutdownGeneration || postmortem.cleanupStarted()) {
 				throw new Error("LSP client shutdown");
 			}
+			ensureLspCleanup();
 
 			// Publish to the cache only after the handshake completes: callers that
 			// hit the `clients` map must never observe a client whose initialize is
@@ -674,21 +685,28 @@ export async function getOrCreateClient(config: ServerConfig, cwd: string, initT
 			// wait for initialization, so a server that dies mid-handshake rejects
 			// every waiter instead of handing them a transport that is about to
 			// break underneath them.
-			clients.set(key, client);
+			clients.set(key, activeClient);
 
-			return client;
+			return activeClient;
 		} catch (err) {
 			// Clean up on initialization failure
 			deleteClientLock(key, clientPromise);
-			await shutdownClientInstance(client);
+			if (client) {
+				await shutdownClientInstance(client);
+			}
 			throw err;
 		} finally {
-			initializingClients.delete(client);
+			settled = true;
+			if (client) {
+				initializingClients.delete(client);
+			}
 			deleteClientLock(key, clientPromise);
 		}
 	})();
 
-	clientLocks.set(key, clientPromise);
+	if (!settled) {
+		clientLocks.set(key, clientPromise);
+	}
 	return clientPromise;
 }
 
