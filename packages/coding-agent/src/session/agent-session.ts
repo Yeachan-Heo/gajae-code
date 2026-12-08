@@ -435,6 +435,8 @@ import { shutdownAll as shutdownAllLspClients } from "../lsp/client";
 import { resolveMemoryBackendId } from "../memory-backend/resolve";
 import { createMemoryBackendService } from "../memory-backend/service";
 import type { MemoryBackend } from "../memory-backend/types";
+import { applyGpt62OverlayToSystemPrompt } from "../model-overlays/gpt-6-2-astra-sol";
+import { isGpt62Model } from "../model-overlays/gpt-6-2-astra-sol/model-matchers";
 import {
 	BrokerWorkflowGateEmitter,
 	FileGateStore,
@@ -516,7 +518,6 @@ import { clampTimeout } from "../tools/tool-timeouts";
 import { guardToolForUltragoalAsk } from "../tools/ultragoal-ask-guard";
 import { parseCommandArgs } from "../utils/command-args";
 import { type EditMode, resolveEditMode } from "../utils/edit-mode";
-import { resolveFileDisplayMode } from "../utils/file-display-mode";
 import { extractFileMentions, generateFileMentionMessages } from "../utils/file-mentions";
 import { generateSessionRecap, selectRecapModel } from "../utils/recap-generator";
 import { invalidateSessionTitleGeneration } from "../utils/session-title-generation";
@@ -535,8 +536,11 @@ import {
 	type DefaultModelSelectionRollbackStage,
 } from "./default-model-selection";
 import {
+	type CompactionCandidateFailure,
+	CompactionCandidatesFailedError,
 	type ConfiguredFallbackChain,
 	cappedExponentialWithFullJitter,
+	compactionFailureClassificationText,
 	compactionRetryDelay,
 	describeCompactionCandidateFailures,
 	effectiveFallbackDelay,
@@ -18929,6 +18933,25 @@ export class AgentSession {
 					} else {
 						this.agent.setSystemPrompt(beforeAgentStartSystemPrompt);
 					}
+					// Non-target sessions must not read overlay context or tool metadata.
+					const overlayModel = this.agent.state.model;
+					if (overlayModel && isGpt62Model(overlayModel)) {
+						const currentPrompt = this.agent.state.systemPrompt;
+						// Both extension metadata and registry kind use the SDK's canonical
+						// taskDepth/parentTaskPrefix/currentAgentType classification.
+						const sessionKind =
+							this.#extensionRunner?.createContext().sessionMetadata?.kind ??
+							this.#agentRegistry?.get(this.#agentId ?? "")?.kind;
+						const withOverlay = applyGpt62OverlayToSystemPrompt(
+							currentPrompt,
+							overlayModel,
+							sessionKind ? sessionKind === "sub" : this.taskDepth > 0,
+							this.getActiveToolNames(),
+						);
+						if (withOverlay !== currentPrompt) {
+							this.agent.setSystemPrompt(withOverlay);
+						}
+					}
 					const fileMentions = extractFileMentions(effectivePrompt);
 					if (fileMentions.length > 0) {
 						const cwd = this.sessionManager.getCwd();
@@ -18952,7 +18975,6 @@ export class AgentSession {
 						}
 						fileMentionMessages = await generateFileMentionMessages(fileMentions, cwd, {
 							autoResizeImages: this.settings.get("images.autoResize"),
-							useHashLines: resolveFileDisplayMode(this).hashLines,
 							maxInlineBytes: this.settings.get("tools.fileMentionInlineBytes") * 1024,
 							recentlyShownPaths,
 						});
@@ -28909,17 +28931,20 @@ export class AgentSession {
 		}
 		return "configured compaction fallback";
 	}
-	#compactionFailureReason(error: unknown): string {
-		const message = sanitizeCompactionCandidateFailureMessage(error instanceof Error ? error.message : String(error));
-		if (/stream stalled while waiting for the next event/i.test(message)) {
+	#compactionFailureReason(error: unknown, credentials: readonly string[]): string {
+		// Classify on the raw text (never displayed); the sanitized form's own withheld marker would
+		// otherwise read as a credential failure.
+		const raw = error instanceof Error ? error.message : String(error);
+		if (/stream stalled while waiting for the next event/i.test(raw)) {
 			return "SSE stream stalled while waiting for the next event";
 		}
-		if (/timed? out while waiting for the first event/i.test(message)) {
+		if (/timed? out while waiting for the first event/i.test(raw)) {
 			return "SSE stream timed out while waiting for the first event";
 		}
-		if (/auth_unavailable|no auth available|credential/i.test(message)) {
+		if (/auth_unavailable|no auth available|credential/i.test(raw)) {
 			return "candidate credentials unavailable";
 		}
+		const message = sanitizeCompactionCandidateFailureMessage(raw, credentials);
 		return message.length > 160 ? `${message.slice(0, 157)}...` : message;
 	}
 	async #emitCompactionModelSubstitution(from: Model, to: Model, reason: string): Promise<void> {
@@ -29042,6 +29067,8 @@ export class AgentSession {
 		candidate: Model,
 		previousCandidate: Model | undefined,
 		previousFailure: unknown,
+		/** Keys the previous candidate was called with; withheld by value from the substitution notice. */
+		previousCredentials: readonly string[] = [],
 	): Promise<
 		| { apiKey: string; credentialRowId: number | undefined; authError?: undefined }
 		| { apiKey: undefined; authError: Error }
@@ -29125,7 +29152,7 @@ export class AgentSession {
 			await this.#emitCompactionModelSubstitution(
 				previousCandidate,
 				candidate,
-				this.#compactionFailureReason(previousFailure),
+				this.#compactionFailureReason(previousFailure, previousCredentials),
 			);
 		}
 		return { apiKey, credentialRowId: resolved.credentialRowId, authError: undefined };
@@ -29731,12 +29758,18 @@ export class AgentSession {
 				// Every candidate that was tried and failed, in order. Keep the first
 				// failure visible, and retain candidate-specific diagnostics for explicit
 				// role fallbacks instead of collapsing the chain to its final error.
-				const candidateFailures: Array<{ model: string; message: string }> = [];
+				const candidateFailures: CompactionCandidateFailure[] = [];
 				let previousCandidate: Model | undefined;
 				let previousFailure: unknown;
 
 				for (const candidate of candidates) {
-					const resolved = await this.#resolveCompactionCandidate(candidate, previousCandidate, previousFailure);
+					const resolved = await this.#resolveCompactionCandidate(
+						candidate,
+						previousCandidate,
+						previousFailure,
+						// Every previousFailure assignment in this loop records the same failure here.
+						candidateFailures.at(-1)?.credentials,
+					);
 					if (resolved.apiKey === undefined) {
 						lastError = resolved.authError;
 						previousCandidate = candidate;
@@ -29749,6 +29782,8 @@ export class AgentSession {
 					}
 					let apiKey = resolved.apiKey;
 					let credentialRowId = resolved.credentialRowId;
+					// Every key this candidate was called with, withheld by value from its displayed failure.
+					const triedApiKeys = [apiKey];
 					const usageLimitedRowIds = new Set<number>();
 					// Rows can resolve to the same key (two env references to one secret), so
 					// a rotation is accepted only when it brings a key that has not failed yet.
@@ -29788,6 +29823,7 @@ export class AgentSession {
 								candidateFailures.push({
 									model: `${candidate.provider}/${candidate.id}`,
 									message: authError.message,
+									credentials: triedApiKeys,
 								});
 								break;
 							}
@@ -29805,6 +29841,7 @@ export class AgentSession {
 								if (rotatedCredential !== undefined && !usageLimitedApiKeys.has(rotatedCredential.apiKey)) {
 									apiKey = rotatedCredential.apiKey;
 									credentialRowId = rotatedCredential.credentialRowId;
+									triedApiKeys.push(apiKey);
 									logger.warn("Auto-compaction hit a usage limit, retrying on another credential", {
 										error: message,
 										model: `${candidate.provider}/${candidate.id}`,
@@ -29823,7 +29860,11 @@ export class AgentSession {
 								lastError = error;
 								previousCandidate = candidate;
 								previousFailure = error;
-								candidateFailures.push({ model: `${candidate.provider}/${candidate.id}`, message });
+								candidateFailures.push({
+									model: `${candidate.provider}/${candidate.id}`,
+									message,
+									credentials: triedApiKeys,
+								});
 								break;
 							}
 
@@ -29850,7 +29891,11 @@ export class AgentSession {
 									lastError = error;
 									previousCandidate = candidate;
 									previousFailure = error;
-									candidateFailures.push({ model: `${candidate.provider}/${candidate.id}`, message });
+									candidateFailures.push({
+										model: `${candidate.provider}/${candidate.id}`,
+										message,
+										credentials: triedApiKeys,
+									});
 									break; // Exit retry loop, continue to next candidate
 								}
 								// No more candidates - we have to wait
@@ -29994,7 +30039,19 @@ export class AgentSession {
 				return { kind: "aborted", source: "signal" };
 			}
 			const errorMessage = error instanceof Error ? error.message : "compaction failed";
-			if (maintenanceAttemptSignature && this.#isOversizedMaintenanceError(errorMessage)) {
+			// The candidate aggregate is display text built from scrubbed provider reasons; only the
+			// last candidate's raw failure may arm the unchanged-request skip.
+			// The skip latches only when every candidate overflowed: if any candidate failed for another
+			// reason (auth, transport), restoring it could let the unchanged request succeed. The sanitized
+			// display aggregate is never classified.
+			const overflowEvidence =
+				error instanceof CompactionCandidatesFailedError
+					? error.failures.map(failure => compactionFailureClassificationText(failure.message))
+					: [errorMessage];
+			if (
+				maintenanceAttemptSignature &&
+				overflowEvidence.every(message => this.#isOversizedMaintenanceError(message))
+			) {
 				this.#lastOversizedAutoMaintenanceAttemptSignature = maintenanceAttemptSignature;
 			}
 			await this.#emitSessionEvent({
