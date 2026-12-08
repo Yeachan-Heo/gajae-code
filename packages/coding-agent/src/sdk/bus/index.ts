@@ -6373,6 +6373,7 @@ export function createNotificationsExtension(
 			)
 				correlations.unshift(root);
 			const owners = new Set<string>();
+			let payload: ReturnType<typeof toAgentWireEventPayload> | undefined;
 			for (const correlation of correlations) {
 				// Renewal is attributed exactly like the correlated delivery below.
 				renewPromptDeadline(correlation, event);
@@ -6380,10 +6381,11 @@ export function createNotificationsExtension(
 				const submission = promptSubmissions.get(promptSubmissionKey(correlation));
 				if (!submission || submission.abandoned) continue;
 				owners.add(submission.connectionId);
+				payload ??= toAgentWireEventPayload(event);
 				const frame = {
 					type: "event",
 					kind: event.type,
-					payload: toAgentWireEventPayload(event),
+					payload,
 					...correlation,
 				};
 				if (!submission.acknowledged) {
@@ -6396,14 +6398,23 @@ export function createNotificationsExtension(
 			// connections opt into turn_stream and receive no other client's correlation.
 			// Keep cumulative partialResult snapshots and authoritative final result
 			// intact, and off the durable lifecycle replay ring, like owner content.
-			for (const connectionId of sdkRuntime?.connectionIdsWithCapabilities([TURN_STREAM_CAPABILITY]) ?? []) {
-				if (owners.has(connectionId)) continue;
+			if (sdkRuntime) {
 				try {
-					sdkRuntime?.sendFrameTo(connectionId, {
-						type: "event",
-						kind: event.type,
-						payload: toAgentWireEventPayload(event),
-					});
+					const hasObserver = sdkRuntime
+						.connectionIdsWithCapabilities([TURN_STREAM_CAPABILITY])
+						.some(connectionId => !owners.has(connectionId));
+					if (hasObserver) {
+						payload ??= toAgentWireEventPayload(event);
+						sdkRuntime.sendFrameToCapabilities(
+							[TURN_STREAM_CAPABILITY],
+							{
+								type: "event",
+								kind: event.type,
+								payload,
+							},
+							owners,
+						);
+					}
 				} catch {
 					// Content delivery is best-effort and must not interrupt execution.
 				}
@@ -8533,13 +8544,7 @@ export function createNotificationsExtension(
 			ctx.ui.notify(message, "warning"),
 		);
 
-		const sendSdkFrame = (connectionId: string, frame: Record<string, unknown>): "written" | "dropped" => {
-			if (extensionShuttingDown || runtime?.stopping || runtimes.get(id) !== runtime) {
-				// Deliberate drop (AC 17/20): no write, no post-write hook, no fallback.
-				abandonPromptResponse(connectionId, frame);
-				return "dropped";
-			}
-			const json = JSON.stringify(frame);
+		const writeSerializedSdkFrame = (connectionId: string, json: string): void => {
 			if (connectionId.startsWith("seam:")) {
 				try {
 					pushSessionFrame(runtime!, {
@@ -8551,19 +8556,37 @@ export function createNotificationsExtension(
 					});
 				} catch (error) {
 					logger.warn(`sdk: seam response delivery failed for ${connectionId}: ${String(error)}`);
-					abandonPromptResponse(connectionId, frame);
 					throw error;
 				}
-				return "written";
+				return;
 			}
 			try {
 				server.sendTo(connectionId, json);
 			} catch (error) {
 				logger.warn(`sdk: directed response delivery failed for ${connectionId}: ${String(error)}`);
+				throw error;
+			}
+		};
+
+		const sendSdkFrame = (connectionId: string, frame: Record<string, unknown>): "written" | "dropped" => {
+			if (extensionShuttingDown || runtime?.stopping || runtimes.get(id) !== runtime) {
+				// Deliberate drop (AC 17/20): no write, no post-write hook, no fallback.
+				abandonPromptResponse(connectionId, frame);
+				return "dropped";
+			}
+			const json = JSON.stringify(frame);
+			try {
+				writeSerializedSdkFrame(connectionId, json);
+			} catch (error) {
 				abandonPromptResponse(connectionId, frame);
 				throw error;
 			}
 			return "written";
+		};
+
+		const sendSerializedSdkFrame = (connectionId: string, serialized: string): void => {
+			if (extensionShuttingDown || runtime?.stopping || runtimes.get(id) !== runtime) return;
+			writeSerializedSdkFrame(connectionId, serialized);
 		};
 
 		/**
@@ -8639,6 +8662,7 @@ export function createNotificationsExtension(
 				stateRoot,
 				token,
 				sendFrame: (connectionId, frame) => sendSdkFrame(connectionId, frame),
+				sendSerializedFrame: (connectionId, serialized) => sendSerializedSdkFrame(connectionId, serialized),
 				onFrame: handler => {
 					inboundSdkFrame = handler as (connectionId: string, frame: SdkFrame) => void;
 					return () => {

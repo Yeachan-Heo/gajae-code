@@ -479,6 +479,48 @@ export function injectKiroModels(models: Model[]): void {
 }
 
 /**
+ * Bundle the Google AI Ultra plan catalog (port of pi#12614). The plan's Interactions API has no
+ * model-list endpoint, so the partner docs require this fixed list. Usage is covered by the plan,
+ * so the cost is zero. Thinking levels per the partner docs: Hydrogen and Neon low..xhigh, Carbon
+ * low..high, Flash-Lite minimal..high; the selected effort is sent verbatim as `thinking_level`.
+ */
+export function injectGoogleAiUltraModels(models: Model[]): void {
+	const ultra = (id: string, name: string, minLevel: Effort, maxLevel: Effort): Model<"google-interactions"> => ({
+		id,
+		name,
+		api: "google-interactions",
+		provider: "google-ai-ultra",
+		baseUrl: "https://generativelanguage.googleapis.com/v1beta",
+		reasoning: true,
+		thinking: { mode: "effort", minLevel, maxLevel },
+		input: ["text", "image"],
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+		contextWindow: 1_048_576,
+		maxTokens: 65_536,
+	});
+	const metadata: Model[] = [
+		ultra("gemini-4-hydrogen", "Gemini 4 Hydrogen", Effort.Low, Effort.XHigh),
+		ultra("gemini-4-neon", "Gemini 4 Neon", Effort.Low, Effort.XHigh),
+		ultra("gemini-4-carbon", "Gemini 4 Carbon", Effort.Low, Effort.High),
+		ultra("gemini-3.5-flash-lite", "Gemini 3.5 Flash-Lite", Effort.Minimal, Effort.High),
+	];
+	for (let index = models.length - 1; index >= 0; index--) {
+		const model = models[index]!;
+		if (model.provider === "google-ai-ultra" && !metadata.some(entry => entry.id === model.id)) {
+			models.splice(index, 1);
+		}
+	}
+	for (const entry of metadata) {
+		const existing = models.find(model => model.provider === "google-ai-ultra" && model.id === entry.id);
+		if (existing) {
+			Object.assign(existing, entry);
+		} else {
+			models.push(entry);
+		}
+	}
+}
+
+/**
  * Bundle Gemini 4 Carbon models for google and google-vertex
  * providers with per-transport specifications (context window, maxTokens, baseUrl).
  *
@@ -970,6 +1012,7 @@ async function generateModels() {
 	injectAlibabaTokenPlanModels(allModels);
 	injectJetBrainsJunieModels(allModels);
 	injectKiroModels(allModels);
+	injectGoogleAiUltraModels(allModels);
 	injectGemini4CarbonModels(allModels);
 	// Re-apply models.dev fallback after injections to inherit context/token limits
 	// from models.dev for injected models that use UNK_CONTEXT_WINDOW and UNK_MAX_TOKENS.
