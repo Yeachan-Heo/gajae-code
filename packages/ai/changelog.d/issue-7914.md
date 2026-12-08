@@ -1,3 +1,4 @@
 ### Fixed
 
 - Preserved broker-unserved provider credentials in local agent.db. Added `HybridAuthCredentialStore` to wrap the broker store and keep logins for providers the broker stores but does not serve in the local `agent.db`, recorded in a new `auth_broker_local_providers` table. Made `RemoteAuthCredentialStore` re-read the snapshot after each upload and throw `AuthBrokerUnservedProviderError` when none of the uploaded rows come back. (#7914)
+- Kept fallback provider names canonical across reloads and inventory, retained routing after partial removal, restored atomic provider-empty imports, and retained failed revocations unless a typed HTTP 404 confirms absence. Fixed the legacy marker schema migration; legacy records without a broker identity now stop startup with recovery guidance instead of being silently attributed to a broker.

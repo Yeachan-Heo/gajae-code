@@ -42,6 +42,10 @@ The broker is the only writer of OAuth refresh tokens. Clients (including the ga
 
 **Local-fallback exception:** When a broker accepts a credential upload but does not serve the provider back (e.g., a broker version that pauses the provider), the client's `HybridAuthCredentialStore` stores the full OAuth credential including the refresh token in the local SQLite `agent.db` to prevent credential loss. This local fallback is temporary: the credential moves back to broker storage when the next login succeeds after that provider is served again. Users should treat this as a temporary preservation mechanism, not a persistent local store; the broker remains the security boundary for refresh tokens at startup.
 
+Fallback rows are scoped to the broker's authority internally; credential lists, account inventory, and removal targets expose ordinary provider names. Partial removal keeps the provider local until its last credential is removed. Pending revocations block logout until the broker confirms disabling the credential or returns HTTP 404; a transport failure or another status never clears the guard.
+
+Legacy provider-only fallback records have no trustworthy broker identity. Startup fails closed rather than assigning them to whichever broker is configured first, and leaves both markers and credentials untouched. Preserve the original `agent.db` for recovery. Restore the original broker identity with operator assistance, or select a fresh `GJC_CONFIG_DIR`, configure the intended broker there, and run `gjc auth-broker login <provider>` for each provider named in the startup error. Relogin alone does not erase the ambiguous records in the old database.
+
 ## auth-broker
 
 ### CLI

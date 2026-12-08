@@ -8987,6 +8987,7 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 				this.#db.run(`
 				INSERT INTO auth_broker_local_providers (broker_authority, provider, created_at)
 				SELECT '${legacyAuthority}', provider, created_at FROM auth_broker_local_providers_v5
+				WHERE TRUE
 				ON CONFLICT DO NOTHING
 			`);
 
@@ -9705,7 +9706,7 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 	}
 
 	/** Drop `provider` marker only if it has no remaining credentials, atomically in one transaction. Returns false if marker was deleted, true if rows remain. */
-	unmarkBrokerLocalProviderIfEmpty(brokerAuthority: string, provider: string): boolean {
+	unmarkBrokerLocalProviderIfEmpty(brokerAuthority: string, provider: string, credentialProvider: string): boolean {
 		// P2-5: Check and delete in one atomic transaction to prevent race condition where
 		// a concurrent upsert could commit after the check but before the delete, leaving
 		// an orphaned marker without any credentials.
@@ -9715,7 +9716,7 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 					.query<{ count: number }, [string]>(
 						"SELECT COUNT(*) as count FROM auth_credentials WHERE provider = ? AND disabled_cause IS NULL",
 					)
-					.get(provider)?.count ?? 0;
+					.get(credentialProvider)?.count ?? 0;
 			if (stillHasRows > 0) return false;
 			this.#db
 				.query("DELETE FROM auth_broker_local_providers WHERE broker_authority = ? AND provider = ?")

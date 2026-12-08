@@ -25,6 +25,7 @@ import type {
 	SqliteAuthCredentialStore,
 	StoredAuthCredential,
 } from "../auth-storage";
+import { AuthBrokerError } from "./client";
 import type { RemoteAuthCredentialStore } from "./remote-store";
 import { AuthBrokerUnservedProviderError } from "./remote-store";
 
@@ -66,6 +67,12 @@ export class HybridAuthCredentialStore implements AuthCredentialStore {
 		this.#brokerAuthority =
 			opts.brokerAuthority ??
 			(opts.broker.client ? createHash("sha256").update(opts.broker.client.baseUrl).digest("hex") : undefined);
+		const legacyProviders = opts.local.listBrokerLocalProviders("legacy-default");
+		if (legacyProviders.length > 0) {
+			throw new Error(
+				`Legacy local credentials have no recorded broker identity; refusing to assign them to the configured broker. Preserve agent.db and restore its original broker identity, or use a fresh configuration directory and relogin with: ${legacyProviders.map(provider => `gjc auth-broker login ${JSON.stringify(provider)}`).join("; ")}`,
+			);
+		}
 		// Read authoritative routing from database; this will propagate errors if the database is inaccessible
 		this.#localProviders = new Set(opts.local.listBrokerLocalProviders(this.#brokerAuthority));
 	}
@@ -100,7 +107,7 @@ export class HybridAuthCredentialStore implements AuthCredentialStore {
 			} catch (error) {
 				// P2-2: Treat broker 404 (confirmed absent) as completed (idempotent),
 				// while retrying transport/5xx failures.
-				if (error instanceof Error && error.message?.includes("404")) {
+				if (error instanceof AuthBrokerError && error.status === 404) {
 					// Credential already disabled on broker side; delete pending record
 					this.#local.deletePendingRevocation(this.#brokerAuthority, provider, brokerCredentialId);
 				} else {
@@ -160,7 +167,7 @@ export class HybridAuthCredentialStore implements AuthCredentialStore {
 			if (this.#localProviders.has(provider)) {
 				// Use qualified provider name to isolate credentials by broker authority
 				const rows = this.#local.listAuthCredentials(this.#qualifyLocalProvider(provider));
-				return rows.map(toHybridRow);
+				return rows.map(row => toHybridRow(row, provider));
 			}
 			return this.#broker.listAuthCredentials(provider);
 		}
@@ -168,7 +175,7 @@ export class HybridAuthCredentialStore implements AuthCredentialStore {
 		for (const local of this.#localProviders) {
 			// Use qualified provider name to isolate credentials by broker authority
 			const localRows = this.#local.listAuthCredentials(this.#qualifyLocalProvider(local));
-			for (const row of localRows) rows.push(toHybridRow(row));
+			for (const row of localRows) rows.push(toHybridRow(row, local));
 		}
 		return rows;
 	}
@@ -334,7 +341,8 @@ export class HybridAuthCredentialStore implements AuthCredentialStore {
 					);
 					return {
 						...result,
-						entries: result.entries.map(toHybridRow),
+						provider,
+						entries: result.entries.map(row => toHybridRow(row, provider)),
 					};
 				}
 				throw error;
@@ -347,7 +355,8 @@ export class HybridAuthCredentialStore implements AuthCredentialStore {
 		);
 		return {
 			...result,
-			entries: result.entries.map(toHybridRow),
+			provider,
+			entries: result.entries.map(row => toHybridRow(row, provider)),
 		};
 	}
 
@@ -378,7 +387,8 @@ export class HybridAuthCredentialStore implements AuthCredentialStore {
 					await this.#disableUnservedEntries(unservedIds, provider);
 					return {
 						...result,
-						entries: result.entries.map(toHybridRow),
+						provider,
+						entries: result.entries.map(row => toHybridRow(row, provider)),
 					};
 				}
 				// Any other error: leave the intent in place and rethrow
@@ -393,8 +403,21 @@ export class HybridAuthCredentialStore implements AuthCredentialStore {
 		);
 		return {
 			...result,
-			entries: result.entries.map(toHybridRow),
+			provider,
+			entries: result.entries.map(row => toHybridRow(row, provider)),
 		};
+	}
+
+	async insertAuthCredentialRemoteIfProviderEmpty(
+		provider: string,
+		credential: AuthCredential,
+	): Promise<AuthCredentialIfAbsentResult> {
+		this.#refreshLocalProviders();
+		if (!this.#localProviders.has(provider)) {
+			return this.#broker.insertAuthCredentialRemoteIfProviderEmpty(provider, credential);
+		}
+		const result = this.#local.insertAuthCredentialIfProviderEmpty(this.#qualifyLocalProvider(provider), credential);
+		return { ...result, provider, entries: result.entries.map(row => toHybridRow(row, provider)) };
 	}
 
 	deleteAuthCredentialsForProvider(provider: string, disabledCause: string): void {
@@ -440,6 +463,7 @@ export class HybridAuthCredentialStore implements AuthCredentialStore {
 				return records.map(record => ({
 					...record,
 					id: -record.id,
+					provider,
 				}));
 			}
 			return this.#broker.listCredentialInventory(provider);
@@ -451,7 +475,7 @@ export class HybridAuthCredentialStore implements AuthCredentialStore {
 			// Use qualified provider name to isolate credentials by broker authority
 			const localRecords = this.#local.listCredentialInventory(this.#qualifyLocalProvider(local));
 			for (const record of localRecords) {
-				records.push({ ...record, id: -record.id });
+				records.push({ ...record, id: -record.id, provider: local });
 			}
 		}
 		return records;
@@ -466,6 +490,7 @@ export class HybridAuthCredentialStore implements AuthCredentialStore {
 				return targets.map(target => ({
 					...target,
 					id: -target.id,
+					provider,
 				}));
 			}
 			return [];
@@ -475,7 +500,7 @@ export class HybridAuthCredentialStore implements AuthCredentialStore {
 			// Use qualified provider name to isolate credentials by broker authority
 			const localTargets = this.#local.listCredentialRemovalTargets(this.#qualifyLocalProvider(local));
 			for (const target of localTargets) {
-				targets.push({ ...target, id: -target.id });
+				targets.push({ ...target, id: -target.id, provider: local });
 			}
 		}
 		return targets;
@@ -493,6 +518,7 @@ export class HybridAuthCredentialStore implements AuthCredentialStore {
 		const localTargets: import("../auth-storage").CredentialRemovalTarget[] = targets.map(target => ({
 			...target,
 			id: -target.id,
+			provider: this.#qualifyLocalProvider(provider),
 		}));
 		// Use qualified provider name to isolate credentials by broker authority
 		const result = this.#local.removeAuthCredentialsHard(this.#qualifyLocalProvider(provider), localTargets);
@@ -724,7 +750,11 @@ export class HybridAuthCredentialStore implements AuthCredentialStore {
 		// P3: Check if rows remain and unmark provider atomically in one transaction.
 		// This prevents a race where another instance writes a credential after we check
 		// but before we delete the marker, leaving fresh instances routing to broker instead of local.
-		const stillHasRows = this.#local.unmarkBrokerLocalProviderIfEmpty?.(this.#brokerAuthority, provider);
+		const stillHasRows = this.#local.unmarkBrokerLocalProviderIfEmpty?.(
+			this.#brokerAuthority,
+			provider,
+			this.#qualifyLocalProvider(provider),
+		);
 		if (stillHasRows === false) {
 			// Marker was deleted successfully; refresh the cache
 			this.#refreshLocalProviders();
@@ -788,8 +818,8 @@ function isLocalId(id: number): boolean {
 	return id < 0;
 }
 
-function toHybridRow<T extends { id: number }>(row: T): T {
-	return { ...row, id: -row.id };
+function toHybridRow<T extends { id: number; provider: string }>(row: T, provider: string): T {
+	return { ...row, id: -row.id, provider };
 }
 
 function unservedCredentialIds(error: AuthBrokerUnservedProviderError): number[] {
