@@ -8,7 +8,7 @@ import { Agent } from "@gajae-code/agent-core";
 import { getProviderAuthDescriptor, listProviderAuthDescriptors } from "@gajae-code/ai/core";
 import { readModelCache } from "@gajae-code/ai/model-cache";
 import type { ConfigFile } from "@gajae-code/coding-agent/config/config-file";
-import { withFileLock } from "@gajae-code/coding-agent/config/file-lock";
+import * as fileLock from "@gajae-code/coding-agent/config/file-lock";
 import { ModelRegistry, ModelsConfigFile } from "@gajae-code/coding-agent/config/model-registry";
 import type { ModelProfileConfig, ModelsConfig } from "@gajae-code/coding-agent/config/models-config-schema";
 import { resolveConfigValue } from "@gajae-code/coding-agent/config/resolve-config-value";
@@ -1215,7 +1215,7 @@ describe("SDK secure-local provider setup controls", () => {
 	it("sees a key stored while the endpoint write waits for the models.yml lock", async () => {
 		const entered = Promise.withResolvers<void>();
 		const release = Promise.withResolvers<void>();
-		const holder = withFileLock(modelsPath, async () => {
+		const holder = fileLock.withFileLock(modelsPath, async () => {
 			entered.resolve();
 			await release.promise;
 		});
@@ -1240,7 +1240,7 @@ describe("SDK secure-local provider setup controls", () => {
 			const service = new ProviderSetupControls(session);
 			const entered = Promise.withResolvers<void>();
 			const release = Promise.withResolvers<void>();
-			const holder = withFileLock(modelsPath, async () => {
+			const holder = fileLock.withFileLock(modelsPath, async () => {
 				entered.resolve();
 				await release.promise;
 			});
@@ -1774,7 +1774,7 @@ describe("SDK secure-local provider setup controls", () => {
 		async function holdLock(): Promise<() => Promise<void>> {
 			const entered = Promise.withResolvers<void>();
 			const release = Promise.withResolvers<void>();
-			const holder = withFileLock(modelsPath, async () => {
+			const holder = fileLock.withFileLock(modelsPath, async () => {
 				entered.resolve();
 				await release.promise;
 			});
@@ -2156,5 +2156,73 @@ describe("SDK secure-local provider setup controls", () => {
 			}),
 		).rejects.toMatchObject({ code: "provider_setup_failed" });
 		expect(await Bun.file(modelsPath).exists()).toBe(false);
+	});
+
+	it("reports persistent models.yml lock failures as unavailable and contention as busy without leaking paths", async () => {
+		const operations = [
+			["provider.endpoint.set", { provider: "lm-studio", values: { baseUrl: "http://127.0.0.1:1/v1" } }],
+			["provider.preset.add", { presetId: "minimax", apiKey: "test-key-lock-distinction" }],
+		] as const;
+
+		for (const [operation, input] of operations) {
+			const orphanSpy = spyOn(fileLock, "withFileLock").mockImplementationOnce(async filePath => {
+				throw new fileLock.FileLockAcquireError(
+					filePath,
+					`${filePath}.lock`,
+					50,
+					`orphan transition retained at ${filePath}.lock.removing`,
+					"orphan_transition",
+					`${filePath}.lock.removing`,
+				);
+			});
+			restore.push(() => orphanSpy.mockRestore());
+			const orphanFailure = await controls.execute(operation, input).catch((error: unknown) => error);
+			expect(orphanFailure).toMatchObject({
+				code: "unavailable",
+				message:
+					"Model settings are locked by a process that didn't finish; retrying won't help until that lock is cleaned up.",
+			});
+			const orphanText = `${String(orphanFailure)} ${JSON.stringify(orphanFailure)}`;
+			for (const leaked of [dir, ".lock", "orphan_transition", "test-key-lock-distinction"]) {
+				expect(orphanText).not.toContain(leaked);
+			}
+
+			const removalSpy = spyOn(fileLock, "withFileLock").mockImplementationOnce(async filePath => {
+				throw new fileLock.FileLockAcquireError(
+					filePath,
+					`${filePath}.lock`,
+					50,
+					"dead owner",
+					"acquire_timeout",
+					undefined,
+					{
+						outcome: "cleanup_failed",
+						message: "refused by host",
+						manualCleanupCommand: `rm -rf -- '${filePath}.lock'`,
+					},
+				);
+			});
+			restore.push(() => removalSpy.mockRestore());
+			const removalFailure = await controls.execute(operation, input).catch((error: unknown) => error);
+			expect(removalFailure).toMatchObject({
+				code: "unavailable",
+				message:
+					"Model settings are locked by a process that didn't finish; retrying won't help until that lock is cleaned up.",
+			});
+
+			const contentionSpy = spyOn(fileLock, "withFileLock").mockImplementationOnce(async filePath => {
+				throw new fileLock.FileLockAcquireError(filePath, `${filePath}.lock`, 50, "peer");
+			});
+			restore.push(() => contentionSpy.mockRestore());
+			const contentionFailure = await controls.execute(operation, input).catch((error: unknown) => error);
+			expect(contentionFailure).toMatchObject({
+				code: "busy",
+				message: "Model settings are being saved; try again in a moment.",
+			});
+			const contentionText = `${String(contentionFailure)} ${JSON.stringify(contentionFailure)}`;
+			for (const leaked of [dir, ".lock", "test-key-lock-distinction"]) {
+				expect(contentionText).not.toContain(leaked);
+			}
+		}
 	});
 });
