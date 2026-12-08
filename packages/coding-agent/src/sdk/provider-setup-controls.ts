@@ -521,15 +521,14 @@ export class ProviderSetupControls {
 
 	/**
 	 * Commit a models.yml write: under the credential store's write lock, so no key from any process
-	 * commits between the final rebind check and the rename, re-assert the move decision, take the
-	 * registry reload's place in its queue, then rename. A broker store has no such lock; there every
-	 * origin change already needs confirmation.
+	 * commits between the final validation and the rename. Recheck the credential decisions, take
+	 * the registry reload's place in its queue, then rename. A broker store has no such lock.
 	 */
-	#commitUnderCredentialLock(refuseMove: () => void, commit: CommitReload): ModelsConfigCommit {
+	#commitUnderCredentialLock(validate: () => void, commit: CommitReload): ModelsConfigCommit {
 		return rename => {
 			try {
 				this.#session.modelRegistry.authStorage.underCredentialWriteLock(() => {
-					refuseMove();
+					validate();
 					commit.hold();
 					rename();
 				});
@@ -856,6 +855,8 @@ export class ProviderSetupControls {
 			if (field.required && values[field.id] === undefined) invalid(`${field.label} is required.`);
 		const baseUrl = endpointUrl(spec.compose(values), spec.rule);
 		const registry = this.#session.modelRegistry;
+		const auth = registry.authStorage;
+		const storageProvider = resolveOAuthStorageProvider(provider);
 		const remote = !isDirectLoopbackHost(new URL(baseUrl).hostname);
 		const keepStoredKey = optionalBoolean(input.keepStoredKey);
 		// Resolve every stored key command before taking the lock; inside it nothing runs and a row
@@ -863,16 +864,19 @@ export class ProviderSetupControls {
 		if (spec.keyless) await this.#storedKeyResolves(provider);
 		this.#assertCurrent();
 		let refuseMove: (() => void) | undefined;
+		let recheckKeyless: (() => void) | undefined;
 		const commit = this.#reloadAtCommit();
 		// The service signal aborts on retirement: nothing is written once the lock is held after that.
 		await updateModelsConfigProvider(
 			this.#modelsPath(),
 			provider,
 			async current => {
+				// Capture persisted row revisions before loading the credentials used for the auth decision.
+				const credentialRows = spec.keyless ? auth.listCredentialRemovalTargets(storageProvider) : undefined;
 				// Persisted credential state, re-read inside this write's models.yml lock: a stale cache
 				// must not write `auth: none` over a key another process already stored.
 				// A broker store answers from a fresh snapshot, so a key another client already stored is seen.
-				await registry.authStorage.reloadFresh();
+				await auth.reloadFresh();
 				this.#assertCurrent();
 				// A saved address with a query is never overwritten. An env address with one is shown by
 				// endpoint.get without it, so only writing that redacted value back is refused (it would
@@ -906,16 +910,16 @@ export class ProviderSetupControls {
 					// here. Other credentials (env, sign-ins) still count; the runtime passes over a stored key
 					// that yields nothing to a runtime key, the config override or the provider's env key,
 					// unless a credential pin holds it.
-					const resolves =
+					const keyResolves = () =>
 						literalKeyResolves(next.apiKey) ||
 						Boolean(next.apiKeyEnv && $rotatingCredentialEnv(next.apiKeyEnv)?.trim()) ||
 						(this.#hasStoredKey(provider)
 							? this.#storedKeyResolvedBeforeLock(provider) ||
-								(!registry.authStorage.hasAnyCredentialPin(provider) && this.#ambientKey(provider))
-							: registry.authStorage.hasAuth(provider, this.#credentialSessionId, {
+								(!auth.hasAnyCredentialPin(provider) && this.#ambientKey(provider))
+							: auth.hasAuth(provider, this.#credentialSessionId, {
 									owner: registry.getAuthStorageOwner(),
 								}));
-					if (resolves) {
+					if (keyResolves()) {
 						if (next.auth === "none") delete next.auth;
 					} else if (next.apiKeyEnv || next.credential) {
 						// `auth: none` cannot sit beside a declaration, and without it no models load.
@@ -929,13 +933,26 @@ export class ProviderSetupControls {
 							"This address isn't on this computer, so the provider needs an API key. Save one first.",
 						);
 					} else next.auth ??= "none";
+					if (next.auth === "none") {
+						recheckKeyless = () => {
+							if (
+								!Bun.deepEquals(credentialRows, auth.listCredentialRemovalTargets(storageProvider)) ||
+								keyResolves()
+							)
+								throw new ProviderSetupError(
+									"busy",
+									"This provider's credentials changed while saving. Try again.",
+								);
+						};
+					}
 				}
 				return next;
 			},
 			this.#abort.signal,
-			// Again at the rename, under the credential store's write lock (its rows are read directly), so
-			// no key stored after the decision above can move with the provider.
-			this.#commitUnderCredentialLock(() => refuseMove?.(), commit),
+			this.#commitUnderCredentialLock(() => {
+				refuseMove?.();
+				recheckKeyless?.();
+			}, commit),
 		)
 			.catch((error: unknown) => {
 				throw settingsChangedAsBusy(error);
