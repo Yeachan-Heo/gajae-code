@@ -24,3 +24,5 @@
 - SQLite reads and writes are refused in a confined session, because SQLite reopens the database by path outside the sandbox; `sqlite3` in the confined shell still works.
 - `--confine` is refused on Windows at launch instead of failing at the first shell command.
 - A confined transcript whose long cwd pushes its scope past the session-list prefix is still listed as confined, so confined `--continue` and `--resume` find it.
+- Confined `search` streams matches from the sandboxed worker as they are found instead of after the walk ends.
+- A rejected sandbox profile in the confined walk worker reports the reason `sandbox_init` gave.

@@ -91,6 +91,34 @@ describe("--confine search/find walk worker", () => {
 		expect(streamed).toEqual(["dir/inside-file.txt"]);
 	});
 
+	it("streams grep matches from the worker when a callback is given", async () => {
+		if (process.platform !== "darwin") return;
+		const { parent, root, inside } = await fixture();
+		cleanup.push(parent);
+		await fs.writeFile(path.join(inside, "second.txt"), "needle second\n");
+		const streamed: string[] = [];
+		const grep = await confinedGrep(root)(
+			{ pattern: "needle", path: root, hidden: true, cache: false },
+			(_error, match) => streamed.push(match.path),
+		);
+		expect(streamed.sort()).toEqual(grep.matches.map(match => match.path).sort());
+		expect(streamed.sort()).toEqual(["dir/inside-file.txt", "dir/second.txt"]);
+		// A match arrives while the walk runs: aborting from the first one cancels the walk,
+		// which a replay after the worker exits could not do.
+		const controller = new AbortController();
+		const early: string[] = [];
+		await expect(
+			confinedGrep(root)(
+				{ pattern: "needle", path: root, hidden: true, cache: false, signal: controller.signal },
+				(_error, match) => {
+					early.push(match.path);
+					controller.abort();
+				},
+			),
+		).rejects.toThrow();
+		expect(early.length).toBeGreaterThan(0);
+	});
+
 	it("reports a native walk error and honors an aborted signal", async () => {
 		if (process.platform !== "darwin") return;
 		const { parent, root } = await fixture();

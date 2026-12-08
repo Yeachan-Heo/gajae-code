@@ -1,9 +1,15 @@
 import * as path from "node:path";
-import type { GlobMatch, GlobOptions, GlobResult, GrepResult, grep } from "@gajae-code/natives";
+import type { GlobMatch, GlobOptions, GlobResult, GrepMatch, GrepResult, grep } from "@gajae-code/natives";
 import { isCompiledBinary } from "@gajae-code/utils/env";
 import { projectSafeSpawnEnv } from "@gajae-code/utils/shell-config";
 import { sandboxExecAvailable } from "./confine-sandbox";
-import { CONFINE_WALK_WORKER_ARG, type ConfineWalkRequest, type ConfineWalkResponse } from "./confine-walk-protocol";
+import {
+	CONFINE_WALK_WORKER_ARG,
+	type ConfineWalkMatch,
+	type ConfineWalkRequest,
+	type ConfineWalkResponse,
+	type ConfineWalkResult,
+} from "./confine-walk-protocol";
 
 const STDERR_LIMIT = 8 * 1024;
 
@@ -33,8 +39,8 @@ export function confinedWalkAvailable(): boolean {
 async function runWalk(
 	request: ConfineWalkRequest,
 	signal: AbortSignal | undefined,
-	onMatch?: (match: GlobMatch) => void,
-): Promise<GrepResult | GlobResult> {
+	onMatch?: (match: ConfineWalkMatch) => void,
+): Promise<ConfineWalkResult> {
 	if (signal?.aborted) throw abortError(signal);
 	const proc = Bun.spawn(workerArgv(), {
 		stdin: new Blob([JSON.stringify(request)]),
@@ -91,12 +97,11 @@ async function runWalk(
 export function confinedGrep(root: string): typeof grep {
 	return async (options, onMatch) => {
 		const { signal, ...rest } = options;
-		const result = (await runWalk(
-			{ op: "grep", root, options: rest },
+		return (await runWalk(
+			{ op: "grep", root, stream: Boolean(onMatch), options: rest },
 			signal as AbortSignal | undefined,
+			match => onMatch?.(null, match as GrepMatch),
 		)) as GrepResult;
-		for (const match of result.matches) onMatch?.(null, match);
-		return result;
 	};
 }
 
@@ -108,6 +113,6 @@ export async function confinedGlob(
 ): Promise<GlobResult> {
 	const { signal, ...rest } = options;
 	return (await runWalk({ op: "glob", root, options: rest }, signal as AbortSignal | undefined, match =>
-		onMatch?.(null, match),
+		onMatch?.(null, match as GlobMatch),
 	)) as GlobResult;
 }
