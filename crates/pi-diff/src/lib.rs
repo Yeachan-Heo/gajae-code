@@ -1370,4 +1370,706 @@ mod tests {
 			(format!("{long_ws}beta"), false, false),
 		]);
 	}
+
+	// --- Reference (pre-arena / SipHash / Vec-per-token) oracle implementations
+	// ---
+
+	struct RefComponent {
+		count:   usize,
+		added:   bool,
+		removed: bool,
+		prev:    Option<std::rc::Rc<Self>>,
+	}
+
+	struct RefPathState {
+		old_pos: isize,
+		last:    Option<std::rc::Rc<RefComponent>>,
+	}
+
+	fn ref_extract_common(
+		path: &mut RefPathState,
+		new: &[u32],
+		old: &[u32],
+		diagonal: isize,
+	) -> isize {
+		let new_len = new.len() as isize;
+		let old_len = old.len() as isize;
+		let mut old_pos = path.old_pos;
+		let mut new_pos = old_pos - diagonal;
+		let mut common = 0usize;
+		while new_pos + 1 < new_len
+			&& old_pos + 1 < old_len
+			&& old[(old_pos + 1) as usize] == new[(new_pos + 1) as usize]
+		{
+			new_pos += 1;
+			old_pos += 1;
+			common += 1;
+		}
+		if common > 0 {
+			path.last = Some(std::rc::Rc::new(RefComponent {
+				count:   common,
+				added:   false,
+				removed: false,
+				prev:    path.last.take(),
+			}));
+		}
+		path.old_pos = old_pos;
+		new_pos
+	}
+
+	fn ref_add_to_path(
+		path: &RefPathState,
+		added: bool,
+		removed: bool,
+		old_pos_inc: isize,
+	) -> RefPathState {
+		match &path.last {
+			Some(last) if last.added == added && last.removed == removed => RefPathState {
+				old_pos: path.old_pos + old_pos_inc,
+				last:    Some(std::rc::Rc::new(RefComponent {
+					count: last.count + 1,
+					added,
+					removed,
+					prev: last.prev.clone(),
+				})),
+			},
+			_ => RefPathState {
+				old_pos: path.old_pos + old_pos_inc,
+				last:    Some(std::rc::Rc::new(RefComponent {
+					count: 1,
+					added,
+					removed,
+					prev: path.last.clone(),
+				})),
+			},
+		}
+	}
+
+	fn ref_build_runs(last: Option<std::rc::Rc<RefComponent>>) -> Vec<Run> {
+		let mut runs = Vec::new();
+		let mut cursor = last.as_deref();
+		while let Some(component) = cursor {
+			runs.push(Run {
+				count:   component.count as u32,
+				added:   component.added,
+				removed: component.removed,
+			});
+			cursor = component.prev.as_deref();
+		}
+		runs.reverse();
+		runs
+	}
+
+	/// Verbatim reference `Rc<Component>` Myers O(ND) diff used before the flat
+	/// arena rewrite.
+	fn ref_myers_diff(old: &[u32], new: &[u32]) -> Vec<Run> {
+		let old_len = old.len() as isize;
+		let new_len = new.len() as isize;
+		let max_edit = old_len + new_len;
+		let offset = max_edit + 1;
+		let mut best: Vec<Option<RefPathState>> = Vec::new();
+		best.resize_with((2 * max_edit + 3) as usize, || None);
+
+		let mut seed = RefPathState { old_pos: -1, last: None };
+		let seed_new_pos = ref_extract_common(&mut seed, new, old, 0);
+		if seed.old_pos + 1 >= old_len && seed_new_pos + 1 >= new_len {
+			return ref_build_runs(seed.last);
+		}
+		best[offset as usize] = Some(seed);
+
+		let mut min_diagonal = isize::MIN;
+		let mut max_diagonal = isize::MAX;
+		let mut edit_length: isize = 1;
+		while edit_length <= max_edit {
+			let mut diagonal = min_diagonal.max(-edit_length);
+			while diagonal <= max_diagonal.min(edit_length) {
+				let idx = (diagonal + offset) as usize;
+				let remove_path = best[idx - 1].take();
+				let add_path_old_pos = best[idx + 1].as_ref().map(|path| path.old_pos);
+				let can_add = add_path_old_pos.is_some_and(|old_pos| {
+					let add_new_pos = old_pos - diagonal;
+					add_new_pos >= 0 && add_new_pos < new_len
+				});
+				let can_remove = remove_path
+					.as_ref()
+					.is_some_and(|path| path.old_pos + 1 < old_len);
+				if !can_add && !can_remove {
+					best[idx] = None;
+					diagonal += 2;
+					continue;
+				}
+				let mut base_path = if !can_remove
+					|| (can_add
+						&& remove_path.as_ref().is_some_and(|path| {
+							add_path_old_pos.is_some_and(|add_old| path.old_pos < add_old)
+						})) {
+					ref_add_to_path(best[idx + 1].as_ref().expect("live add path"), true, false, 0)
+				} else {
+					ref_add_to_path(remove_path.as_ref().expect("live remove path"), false, true, 1)
+				};
+				let new_pos = ref_extract_common(&mut base_path, new, old, diagonal);
+				if base_path.old_pos + 1 >= old_len && new_pos + 1 >= new_len {
+					return ref_build_runs(base_path.last);
+				}
+				if base_path.old_pos + 1 >= old_len {
+					max_diagonal = max_diagonal.min(diagonal - 1);
+				}
+				if new_pos + 1 >= new_len {
+					min_diagonal = min_diagonal.max(diagonal + 1);
+				}
+				best[idx] = Some(base_path);
+				diagonal += 2;
+			}
+			edit_length += 1;
+		}
+		unreachable!("Myers diff terminates within oldLen + newLen edits")
+	}
+
+	/// Verbatim reference `SipHash` token interner used before `FxHasher`.
+	fn ref_intern<T: Eq + Hash + Copy>(old: &[T], new: &[T]) -> (Vec<u32>, Vec<u32>) {
+		fn assign<T: Eq + Hash + Copy>(ids: &mut HashMap<T, u32>, token: T) -> u32 {
+			let next = ids.len() as u32;
+			*ids.entry(token).or_insert(next)
+		}
+		let mut ids = HashMap::with_capacity(old.len() + new.len());
+		let old_ids = old
+			.iter()
+			.copied()
+			.map(|token| assign(&mut ids, token))
+			.collect();
+		let new_ids = new
+			.iter()
+			.copied()
+			.map(|token| assign(&mut ids, token))
+			.collect();
+		(old_ids, new_ids)
+	}
+
+	/// Verbatim reference `Vec<u16>` word tokenizer used before zero-copy
+	/// slices.
+	fn ref_word_tokens(text: &[u16]) -> Vec<Vec<u16>> {
+		let mut parts: Vec<&[u16]> = Vec::new();
+		let mut iter = code_points(text).peekable();
+		while let Some((start, cp, len)) = iter.next() {
+			let class = if is_word_char(cp) {
+				1u8
+			} else if is_js_whitespace(cp) {
+				2u8
+			} else {
+				0u8
+			};
+			let mut end = start + len;
+			if class != 0 {
+				while let Some(&(_, next_cp, next_len)) = iter.peek() {
+					let same = if class == 1 {
+						is_word_char(next_cp)
+					} else {
+						is_js_whitespace(next_cp)
+					};
+					if !same {
+						break;
+					}
+					end += next_len;
+					iter.next();
+				}
+			}
+			parts.push(&text[start..end]);
+		}
+		let mut tokens: Vec<Vec<u16>> = Vec::with_capacity(parts.len());
+		let mut prev_part: Option<&[u16]> = None;
+		for part in parts {
+			let part_is_ws = part.first().is_some_and(|&unit| is_ws_unit(unit));
+			if part_is_ws {
+				if prev_part.is_none() {
+					tokens.push(part.to_vec());
+				} else {
+					tokens
+						.last_mut()
+						.expect("tokens non-empty after first part")
+						.extend_from_slice(part);
+				}
+			} else if let Some(prev) =
+				prev_part.filter(|p| p.first().is_some_and(|&unit| is_ws_unit(unit)))
+			{
+				if tokens.last().is_some_and(|last| last.as_slice() == prev) {
+					tokens
+						.last_mut()
+						.expect("checked non-empty")
+						.extend_from_slice(part);
+				} else {
+					let mut token = Vec::with_capacity(prev.len() + part.len());
+					token.extend_from_slice(prev);
+					token.extend_from_slice(part);
+					tokens.push(token);
+				}
+			} else {
+				tokens.push(part.to_vec());
+			}
+			prev_part = Some(part);
+		}
+		tokens
+	}
+
+	fn ref_remove_prefix(s: &[u16], prefix: &[u16]) -> Vec<u16> {
+		s.strip_prefix(prefix)
+			.expect("value must start with recorded prefix")
+			.to_vec()
+	}
+
+	fn ref_remove_suffix(s: &[u16], suffix: &[u16]) -> Vec<u16> {
+		s.strip_suffix(suffix)
+			.expect("value must end with recorded suffix")
+			.to_vec()
+	}
+
+	fn ref_replace_prefix(s: &[u16], old_prefix: &[u16], new_prefix: &[u16]) -> Vec<u16> {
+		let rest = s
+			.strip_prefix(old_prefix)
+			.expect("value must start with recorded prefix");
+		let mut out = Vec::with_capacity(new_prefix.len() + rest.len());
+		out.extend_from_slice(new_prefix);
+		out.extend_from_slice(rest);
+		out
+	}
+
+	fn ref_replace_suffix(s: &[u16], old_suffix: &[u16], new_suffix: &[u16]) -> Vec<u16> {
+		let rest = s
+			.strip_suffix(old_suffix)
+			.expect("value must end with recorded suffix");
+		let mut out = Vec::with_capacity(rest.len() + new_suffix.len());
+		out.extend_from_slice(rest);
+		out.extend_from_slice(new_suffix);
+		out
+	}
+
+	fn ref_dedupe_whitespace(
+		changes: &mut [Change<Vec<u16>>],
+		start_keep: Option<usize>,
+		deletion: Option<usize>,
+		insertion: Option<usize>,
+		end_keep: Option<usize>,
+	) {
+		match (deletion, insertion) {
+			(Some(del), Some(ins)) => {
+				let old_ws_prefix = leading_ws(&changes[del].value).to_vec();
+				let old_ws_suffix = trailing_ws(&changes[del].value).to_vec();
+				let new_ws_prefix = leading_ws(&changes[ins].value).to_vec();
+				let new_ws_suffix = trailing_ws(&changes[ins].value).to_vec();
+				if let Some(start) = start_keep {
+					let common_ws_prefix =
+						longest_common_prefix(&old_ws_prefix, &new_ws_prefix).to_vec();
+					changes[start].value =
+						ref_replace_suffix(&changes[start].value, &new_ws_prefix, &common_ws_prefix);
+					changes[del].value = ref_remove_prefix(&changes[del].value, &common_ws_prefix);
+					changes[ins].value = ref_remove_prefix(&changes[ins].value, &common_ws_prefix);
+				}
+				if let Some(end) = end_keep {
+					let common_ws_suffix =
+						longest_common_suffix(&old_ws_suffix, &new_ws_suffix).to_vec();
+					changes[end].value =
+						ref_replace_prefix(&changes[end].value, &new_ws_suffix, &common_ws_suffix);
+					changes[del].value = ref_remove_suffix(&changes[del].value, &common_ws_suffix);
+					changes[ins].value = ref_remove_suffix(&changes[ins].value, &common_ws_suffix);
+				}
+			},
+			(None, Some(ins)) => {
+				if start_keep.is_some() {
+					let ws_len = leading_ws(&changes[ins].value).len();
+					changes[ins].value = changes[ins].value[ws_len..].to_vec();
+				}
+				if let Some(end) = end_keep {
+					let ws_len = leading_ws(&changes[end].value).len();
+					changes[end].value = changes[end].value[ws_len..].to_vec();
+				}
+			},
+			(Some(del), None) => match (start_keep, end_keep) {
+				(Some(start), Some(end)) => {
+					let new_ws_full = leading_ws(&changes[end].value).to_vec();
+					let del_ws_start = leading_ws(&changes[del].value).to_vec();
+					let del_ws_end = trailing_ws(&changes[del].value).to_vec();
+					let new_ws_start = longest_common_prefix(&new_ws_full, &del_ws_start).to_vec();
+					changes[del].value = ref_remove_prefix(&changes[del].value, &new_ws_start);
+					let new_ws_end =
+						longest_common_suffix(&new_ws_full[new_ws_start.len()..], &del_ws_end).to_vec();
+					changes[del].value = ref_remove_suffix(&changes[del].value, &new_ws_end);
+					changes[end].value =
+						ref_replace_prefix(&changes[end].value, &new_ws_full, &new_ws_end);
+					let start_ws = &new_ws_full[..new_ws_full.len() - new_ws_end.len()];
+					changes[start].value =
+						ref_replace_suffix(&changes[start].value, &new_ws_full, start_ws);
+				},
+				(None, Some(end)) => {
+					let end_keep_ws_prefix = leading_ws(&changes[end].value).to_vec();
+					let deletion_ws_suffix = trailing_ws(&changes[del].value).to_vec();
+					let overlap = maximum_overlap(&deletion_ws_suffix, &end_keep_ws_prefix).to_vec();
+					changes[del].value = ref_remove_suffix(&changes[del].value, &overlap);
+				},
+				(Some(start), None) => {
+					let start_keep_ws_suffix = trailing_ws(&changes[start].value).to_vec();
+					let deletion_ws_prefix = leading_ws(&changes[del].value).to_vec();
+					let overlap = maximum_overlap(&start_keep_ws_suffix, &deletion_ws_prefix).to_vec();
+					changes[del].value = ref_remove_prefix(&changes[del].value, &overlap);
+				},
+				(None, None) => {},
+			},
+			(None, None) => {},
+		}
+	}
+
+	/// Verbatim reference word diff using `ref_word_tokens`, `ref_intern`,
+	/// `ref_myers_diff`, and copying whitespace deduplication.
+	fn ref_diff_words_u16(old_text: &[u16], new_text: &[u16]) -> Vec<Change<Vec<u16>>> {
+		let old_tokens = ref_word_tokens(old_text);
+		let new_tokens = ref_word_tokens(new_text);
+		let old_refs: Vec<&[u16]> = old_tokens.iter().map(Vec::as_slice).collect();
+		let new_refs: Vec<&[u16]> = new_tokens.iter().map(Vec::as_slice).collect();
+		let old_keys: Vec<&[u16]> = old_refs.iter().map(|token| js_trim(token)).collect();
+		let new_keys: Vec<&[u16]> = new_refs.iter().map(|token| js_trim(token)).collect();
+		let (old_ids, new_ids) = ref_intern(&old_keys, &new_keys);
+		let runs = ref_myers_diff(&old_ids, &new_ids);
+		let mut changes = build_changes(&runs, &old_refs, &new_refs, word_join);
+		let mut last_keep: Option<usize> = None;
+		let mut insertion: Option<usize> = None;
+		let mut deletion: Option<usize> = None;
+		for i in 0..changes.len() {
+			if changes[i].added {
+				insertion = Some(i);
+			} else if changes[i].removed {
+				deletion = Some(i);
+			} else {
+				if insertion.is_some() || deletion.is_some() {
+					ref_dedupe_whitespace(&mut changes, last_keep, deletion, insertion, Some(i));
+				}
+				last_keep = Some(i);
+				insertion = None;
+				deletion = None;
+			}
+		}
+		if insertion.is_some() || deletion.is_some() {
+			ref_dedupe_whitespace(&mut changes, last_keep, deletion, insertion, None);
+		}
+		changes
+	}
+
+	/// Deterministic xorshift64 PRNG for repeatable property tests.
+	struct Rng(u64);
+
+	impl Rng {
+		const fn new(seed: u64) -> Self {
+			Self(seed)
+		}
+
+		fn next_u64(&mut self) -> u64 {
+			let mut x = self.0;
+			x ^= x << 13;
+			x ^= x >> 7;
+			x ^= x << 17;
+			self.0 = x;
+			x
+		}
+
+		fn usize(&mut self, bound: usize) -> usize {
+			(self.next_u64() as usize) % bound
+		}
+	}
+
+	fn assert_runs_reconstruct<T: Eq + std::fmt::Debug>(old: &[T], new: &[T], runs: &[Run]) {
+		let mut oi = 0usize;
+		let mut ni = 0usize;
+		for run in runs {
+			let n = run.count as usize;
+			assert!(n > 0, "runs must be non-empty");
+			assert!(!(run.added && run.removed), "run cannot be both added and removed");
+			if run.removed {
+				oi += n;
+			} else if run.added {
+				ni += n;
+			} else {
+				assert_eq!(&old[oi..oi + n], &new[ni..ni + n]);
+				oi += n;
+				ni += n;
+			}
+		}
+		assert_eq!(oi, old.len());
+		assert_eq!(ni, new.len());
+	}
+
+	fn assert_word_changes_reconstruct(old: &[u16], new: &[u16], changes: &[Change<Vec<u16>>]) {
+		let mut recon_new = Vec::new();
+		for change in changes {
+			if !change.removed {
+				recon_new.extend_from_slice(&change.value);
+			}
+		}
+		// `diffWords` ignores whitespace differences on common runs (keeping
+		// `new`'s whitespace), so `new` reconstructs byte-for-byte, and `old`
+		// reconstructs identically up to whitespace normalization per token.
+		assert_eq!(recon_new, new);
+		let old_trimmed: Vec<Vec<u16>> = word_tokens(old)
+			.into_iter()
+			.map(js_trim)
+			.filter(|tok| !tok.is_empty())
+			.map(<[u16]>::to_vec)
+			.collect();
+		let recon_old_trimmed: Vec<Vec<u16>> = changes
+			.iter()
+			.filter(|change| !change.added)
+			.flat_map(|change| {
+				word_tokens(&change.value)
+					.into_iter()
+					.map(js_trim)
+					.filter(|tok| !tok.is_empty())
+					.map(<[u16]>::to_vec)
+					.collect::<Vec<_>>()
+			})
+			.collect();
+		assert_eq!(recon_old_trimmed, old_trimmed);
+	}
+
+	#[test]
+	fn parity_myers_and_intern_edge_cases() {
+		let cases: Vec<(Vec<u32>, Vec<u32>)> = vec![
+			(vec![], vec![]),
+			(vec![], vec![1, 2, 3]),
+			(vec![1, 2, 3], vec![]),
+			(vec![7], vec![7]),
+			(vec![7], vec![8]),
+			(vec![1, 2, 3, 4], vec![1, 2, 3, 4]),
+			(vec![1, 2, 3, 4], vec![0, 1, 2, 3, 4]),
+			(vec![1, 2, 3, 4], vec![1, 2, 3, 4, 5]),
+			(vec![1, 2, 3, 4], vec![1, 9, 3, 4]),
+			(vec![0, 1, 0, 1, 0, 1], vec![1, 0, 1, 0, 1, 0]),
+			(vec![1, 1, 1, 2, 2, 3], vec![2, 1, 1, 3, 2, 2]),
+			// Heavy duplication stressing shared diagonal prefixes & tie-breaking.
+			(vec![0, 1, 2, 0, 1, 2, 0, 1], vec![0, 2, 1, 0, 2, 1, 0]),
+			// Disjoint runs forcing `best` frontier growth past initial half_cap=256.
+			((0..320).collect(), (320..640).collect()),
+			// Common prefix + disjoint tail past half_cap=256.
+			((0..400).collect(), (0..80).chain(1000..1320).collect()),
+		];
+		for (old, new) in &cases {
+			assert_eq!(intern(old, new), ref_intern(old, new));
+			let actual = myers_diff(old, new);
+			let expected = ref_myers_diff(old, new);
+			assert_eq!(actual, expected, "myers mismatch on len ({}, {})", old.len(), new.len());
+			assert_runs_reconstruct(old, new, &actual);
+		}
+	}
+
+	#[test]
+	fn parity_line_diff_and_structured_patch_seeded_property() {
+		let vocab = [
+			"fn alpha() {}\n",
+			"fn beta(x: usize) -> usize { x + 1 }\n",
+			"let 한글 = \"テスト\";\n",
+			"let emoji = \"🚀✨\";\n",
+			"\n",
+			"   // indented comment\r\n",
+			"return Ok(value);\n",
+			"duplicate line\n",
+		];
+		let mut rng = Rng::new(0x517c_c1b7_2722_0a95);
+		for case_idx in 0..300 {
+			let old_n = rng.usize(48);
+			let new_n = rng.usize(48);
+			let prefix_n = rng.usize(12);
+			let mut old_s = String::new();
+			let mut new_s = String::new();
+			for _ in 0..prefix_n {
+				let line = vocab[rng.usize(vocab.len())];
+				old_s.push_str(line);
+				new_s.push_str(line);
+			}
+			for _ in 0..old_n {
+				old_s.push_str(vocab[rng.usize(vocab.len())]);
+			}
+			for _ in 0..new_n {
+				new_s.push_str(vocab[rng.usize(vocab.len())]);
+			}
+			// Randomly strip trailing newline on either side.
+			if rng.usize(3) == 0 && old_s.ends_with('\n') {
+				old_s.pop();
+			}
+			if rng.usize(3) == 0 && new_s.ends_with('\n') {
+				new_s.pop();
+			}
+
+			let old_tokens_s = line_tokens_str(&old_s);
+			let new_tokens_s = line_tokens_str(&new_s);
+			assert_eq!(
+				intern(&old_tokens_s, &new_tokens_s),
+				ref_intern(&old_tokens_s, &new_tokens_s),
+				"intern str mismatch at case {case_idx}"
+			);
+			let (ref_old_ids, ref_new_ids) = ref_intern(&old_tokens_s, &new_tokens_s);
+			let ref_runs = ref_myers_diff(&ref_old_ids, &ref_new_ids);
+			let actual_runs_s = line_runs_str(&old_s, &new_s);
+			assert_eq!(actual_runs_s, ref_runs, "line_runs_str mismatch at case {case_idx}");
+			assert_runs_reconstruct(&old_tokens_s, &new_tokens_s, &actual_runs_s);
+
+			let old_u16 = u16s(&old_s);
+			let new_u16 = u16s(&new_s);
+			let actual_runs_u16 = line_runs_u16(&old_u16, &new_u16);
+			assert_eq!(actual_runs_u16, ref_runs, "line_runs_u16 mismatch at case {case_idx}");
+
+			let changes_s = line_changes_str(&old_s, &new_s);
+			let changes_u16 = diff_lines_u16(&old_u16, &new_u16);
+			let ref_changes_s =
+				build_changes(&ref_runs, &old_tokens_s, &new_tokens_s, concat_tokens_str);
+			assert_eq!(changes_s, ref_changes_s, "line_changes_str mismatch at case {case_idx}");
+			let u16_as_str: Vec<Change<String>> = changes_u16
+				.into_iter()
+				.map(|c| Change {
+					value:   String::from_utf16(&c.value).unwrap(),
+					count:   c.count,
+					added:   c.added,
+					removed: c.removed,
+				})
+				.collect();
+			assert_eq!(u16_as_str, ref_changes_s, "diff_lines_u16 mismatch at case {case_idx}");
+
+			let old_tokens_u16 = line_tokens_u16(&old_u16);
+			let new_tokens_u16 = line_tokens_u16(&new_u16);
+			for ctx in [None, Some(0), Some(3)] {
+				let expected_hunks = structured_patch_hunks_from_runs_u16(
+					ctx,
+					&old_tokens_u16,
+					&new_tokens_u16,
+					&ref_runs,
+				);
+				let actual_hunks = structured_patch_hunks_u16(&old_u16, &new_u16, ctx);
+				assert_eq!(
+					actual_hunks, expected_hunks,
+					"structured_patch_hunks_u16 mismatch at case {case_idx}, ctx={ctx:?}"
+				);
+			}
+		}
+	}
+
+	#[test]
+	fn parity_word_tokens_and_diff_words_edge_cases() {
+		let long_ws = " \t".repeat(45);
+		let edge_pairs: Vec<(Vec<u16>, Vec<u16>)> = vec![
+			(u16s(""), u16s("")),
+			(u16s(""), u16s("   ")),
+			(u16s("   "), u16s("")),
+			(u16s("   \t\u{00a0}\u{3000}\u{feff}"), u16s("  ")),
+			(u16s("foo  bar  baz"), u16s("foo\t bar\n baz")),
+			(u16s("foo bar baz"), u16s("foo  baz")),
+			(u16s("foo  baz"), u16s("foo bar baz")),
+			(u16s("  alpha  beta  gamma "), u16s("  alpha  delta  gamma ")),
+			(u16s("a,b.c;d(e)"), u16s("a,x.c;d(y)")),
+			(u16s("café résumé naïve Ḁḁ"), u16s("café naïve Ḃḃ")),
+			(u16s("한글 단어 테스트"), u16s("한글 변경 테스트")),
+			(u16s("🚀 alpha ✨ beta"), u16s("🚀 gamma ✨")),
+			(u16s(&format!("alpha{long_ws}beta")), u16s(&format!("{long_ws}beta"))),
+			(u16s(&format!("alpha{long_ws}beta")), u16s(&format!("alpha{long_ws}"))),
+			// Lone surrogates adjacent to ASCII, whitespace, and valid astral pairs.
+			(vec![0xd800, 0x0020, 0xd83d, 0xde80, 0x0020, 0xdc00], vec![
+				0xd800, 0x0020, 0x0078, 0x0020, 0xdc00,
+			]),
+			(vec![0x0061, 0xd800, 0x0062], vec![0x0061, 0xd801, 0x0062]),
+		];
+		for (idx, (old, new)) in edge_pairs.iter().enumerate() {
+			let actual_old_toks: Vec<Vec<u16>> =
+				word_tokens(old).into_iter().map(<[u16]>::to_vec).collect();
+			let actual_new_toks: Vec<Vec<u16>> =
+				word_tokens(new).into_iter().map(<[u16]>::to_vec).collect();
+			assert_eq!(actual_old_toks, ref_word_tokens(old), "old word_tokens edge {idx}");
+			assert_eq!(actual_new_toks, ref_word_tokens(new), "new word_tokens edge {idx}");
+
+			let actual = diff_words_u16(old, new);
+			let expected = ref_diff_words_u16(old, new);
+			assert_eq!(actual, expected, "diff_words_u16 edge {idx}");
+			assert_word_changes_reconstruct(old, new, &actual);
+		}
+	}
+
+	#[test]
+	fn parity_diff_words_seeded_property() {
+		let pieces: Vec<Vec<u16>> = vec![
+			u16s("alpha"),
+			u16s("beta"),
+			u16s("gamma"),
+			u16s("café"),
+			u16s("한글"),
+			u16s("🚀"),
+			u16s(","),
+			u16s("::"),
+			u16s("("),
+			u16s(")"),
+			u16s(" "),
+			u16s("  "),
+			u16s("\t "),
+			u16s(" \n "),
+			u16s("\u{00a0}"),
+			u16s("\u{3000}"),
+			vec![0xd800],
+			vec![0xdc00],
+		];
+		let mut rng = Rng::new(0x9e37_79b9_7f4a_7c15);
+		for case_idx in 0..400 {
+			let build_seq = |rng: &mut Rng| -> Vec<u16> {
+				let count = rng.usize(24);
+				let mut out = Vec::new();
+				for _ in 0..count {
+					out.extend_from_slice(&pieces[rng.usize(pieces.len())]);
+				}
+				out
+			};
+			let old = build_seq(&mut rng);
+			let new = if rng.usize(5) == 0 {
+				// Mutate a copy of `old` to heavily exercise common prefixes + mixed edits.
+				let mut mutated = old.clone();
+				if !mutated.is_empty() {
+					let pos = rng.usize(mutated.len());
+					let end = (pos + rng.usize(6)).min(mutated.len());
+					let repl = &pieces[rng.usize(pieces.len())];
+					mutated.splice(pos..end, repl.iter().copied());
+				}
+				mutated
+			} else {
+				build_seq(&mut rng)
+			};
+
+			let actual_old_toks: Vec<Vec<u16>> =
+				word_tokens(&old).into_iter().map(<[u16]>::to_vec).collect();
+			let actual_new_toks: Vec<Vec<u16>> =
+				word_tokens(&new).into_iter().map(<[u16]>::to_vec).collect();
+			assert_eq!(actual_old_toks, ref_word_tokens(&old), "old word_tokens seed {case_idx}");
+			assert_eq!(actual_new_toks, ref_word_tokens(&new), "new word_tokens seed {case_idx}");
+
+			let actual = diff_words_u16(&old, &new);
+			let expected = ref_diff_words_u16(&old, &new);
+			assert_eq!(actual, expected, "diff_words_u16 mismatch at seed {case_idx}");
+			assert_word_changes_reconstruct(&old, &new, &actual);
+		}
+	}
+
+	#[test]
+	fn parity_large_diff_frontier_growth_and_reconstruction() {
+		let mut rng = Rng::new(0x243f_6a88_85a3_08d3);
+		// 650 tokens with ~350 edits pushes Myers edit_length past initial
+		// half_cap=256.
+		let old: Vec<u32> = (0..650)
+			.map(|i| if i % 7 == 0 { i % 19 } else { i })
+			.collect();
+		let mut new = Vec::with_capacity(680);
+		for (i, &tok) in old.iter().enumerate() {
+			match rng.usize(5) {
+				0 => {},                          // delete
+				1 => new.push(10_000 + i as u32), // replace
+				2 => {
+					new.push(tok);
+					new.push(20_000 + i as u32); // insert
+				},
+				_ => new.push(tok), // keep
+			}
+		}
+		assert_eq!(intern(&old, &new), ref_intern(&old, &new));
+		let actual = myers_diff(&old, &new);
+		let expected = ref_myers_diff(&old, &new);
+		assert_eq!(actual, expected);
+		assert_runs_reconstruct(&old, &new, &actual);
+	}
 }
