@@ -2,17 +2,21 @@
  * `/fresh-audit`: one-shot, isolated `critic` premise audit over a
  * runtime-built evidence bundle, persisted as a session artifact.
  *
- * Isolation is enforced here rather than trusted to the agent definition: the
- * critic runs as a fresh, non-resumed subagent with no forked parent context,
- * no parent context file, no IRC, and a read-only bash allowlist.
+ * Isolation is enforced here rather than trusted to any agent definition: the
+ * critic is the bundled role with a trusted premise-audit system prompt, run
+ * as a fresh, non-resumed subagent with no forked parent context, no context
+ * files, no IRC, no network tools, file tools confined to the workspace, and
+ * a read-only git bash allowlist.
  */
 import { prompt, Snowflake } from "@gajae-code/utils";
 import { formatModelString, resolveAgentModelPatterns } from "../config/model-resolver";
 import premiseAuditTemplate from "../prompts/system/fresh-audit-premise-audit.md" with { type: "text" };
+import premiseAuditSystemPrompt from "../prompts/system/fresh-audit-premise-audit-system.md" with { type: "text" };
 import { AgentRegistry } from "../registry/agent-registry";
 import type { AgentSession } from "../session/agent-session";
+import type { SessionEntry } from "../session/session-manager";
+import { DEFAULT_ARTIFACT_MAX_BYTES } from "../session/streaming-output";
 import { getBundledAgent } from "../task/agents";
-import { discoverAgents, getAgent } from "../task/discovery";
 import { type ExecutorOptions, runSubprocess } from "../task/executor";
 import type { AgentDefinition, ModelSubstitutionWarning, SingleResult } from "../task/types";
 import {
@@ -21,11 +25,17 @@ import {
 	FRESH_AUDIT_ENTRY_TYPE,
 	type FreshAuditEntryData,
 	type FreshAuditEvidenceBundle,
+	type FreshAuditImageRef,
+	type FreshAuditImageStore,
+	findPriorAuditEntry,
 	hashEvidenceBundle,
 } from "./evidence";
+import { freshAuditWorkspaceGuard } from "./workspace-guard";
 
 export const FRESH_AUDIT_RECORD_SCHEMA = "gjc.fresh_audit.v1";
 export const FRESH_AUDIT_ARTIFACT_TYPE = "fresh-audit";
+/** Artifact type of a persisted inline request image (base64 payload). */
+export const FRESH_AUDIT_IMAGE_ARTIFACT_TYPE = "fresh-audit-image";
 export const FRESH_AUDIT_ROLE = "critic";
 export const FRESH_AUDIT_MODE = "premise-audit";
 
@@ -70,19 +80,12 @@ export const FRESH_AUDIT_BASH_PREFIXES: readonly string[] = [
 	"git ls-files",
 ];
 /**
- * Tools the isolated audit may use. Allowlist, not denylist: an overriding
- * critic definition can never re-enable write tools, IRC, or spawning.
- * `lsp` is excluded because its rename and code actions apply edits.
+ * Tools the isolated audit may use. Allowlist, not denylist: a critic
+ * definition can never re-enable write tools, IRC, or spawning. `lsp` is
+ * excluded because its rename and code actions apply edits; `web_search`
+ * because the audit verifies local evidence and must not reach the network.
  */
-export const FRESH_AUDIT_TOOLS: readonly string[] = [
-	"read",
-	"search",
-	"find",
-	"ast_grep",
-	"web_search",
-	"bash",
-	"yield",
-];
+export const FRESH_AUDIT_TOOLS: readonly string[] = ["read", "search", "find", "ast_grep", "bash", "yield"];
 
 export interface FreshAuditRecord {
 	schema: typeof FRESH_AUDIT_RECORD_SCHEMA;
@@ -148,10 +151,11 @@ export function parseFreshAuditArgs(raw: string): FreshAuditCommand {
 }
 
 /**
- * Clone the critic definition with runtime-enforced isolation: no fork
- * context, no spawning, an allowlisted read-only tool set, and a fixed
- * read-only git bash allowlist, whatever the (possibly overridden) critic
- * definition declares. A definition without `tools` gets the full allowlist.
+ * Clone the critic definition with runtime-enforced isolation: the trusted
+ * premise-audit system prompt in place of the role's plan-review prompt, no
+ * fork context, no spawning, an allowlisted read-only tool set, and a fixed
+ * read-only git bash allowlist, whatever the definition declares. A
+ * definition without `tools` gets the full allowlist.
  */
 export function isolateCriticForPremiseAudit(critic: AgentDefinition): AgentDefinition {
 	const tools = (critic.tools ?? FRESH_AUDIT_TOOLS).filter(tool => FRESH_AUDIT_TOOLS.includes(tool));
@@ -162,6 +166,7 @@ export function isolateCriticForPremiseAudit(critic: AgentDefinition): AgentDefi
 	}
 	return {
 		...critic,
+		systemPrompt: premiseAuditSystemPrompt,
 		tools,
 		spawns: undefined,
 		forkContext: "forbidden",
@@ -173,11 +178,13 @@ export function renderPremiseAuditAssignment(
 	bundle: FreshAuditEvidenceBundle,
 	bundleHash: string,
 	userFocus?: string,
+	imageCount = 0,
 ): string {
 	return prompt.render(premiseAuditTemplate, {
 		bundle: JSON.stringify(bundle, null, 2),
 		bundleHash,
 		userFocus: userFocus ?? "",
+		imageCount,
 	});
 }
 
@@ -219,16 +226,97 @@ export interface RunFreshAuditOptions {
 	signal?: AbortSignal;
 	/** Test seam; defaults to the task executor. */
 	runCritic?: CriticRunner;
-	/** Test seam; defaults to project/user/bundled agent discovery. */
-	resolveCritic?: (cwd: string) => Promise<AgentDefinition>;
+	/** Test seam; defaults to the bundled critic. */
+	resolveCritic?: () => Promise<AgentDefinition>;
 	now?: () => Date;
 }
 
-async function resolveCriticDefinition(session: AgentSession, cwd: string): Promise<AgentDefinition> {
-	const { agents } = await discoverAgents(cwd, undefined, session.settings);
-	const critic = getAgent(agents, FRESH_AUDIT_ROLE) ?? getBundledAgent(FRESH_AUDIT_ROLE);
+/**
+ * The trusted bundled critic. Project and user `critic.md` overrides are not
+ * consulted: their instructions would steer the audit of the project's own work.
+ */
+async function bundledCritic(): Promise<AgentDefinition> {
+	const critic = getBundledAgent(FRESH_AUDIT_ROLE);
 	if (!critic) throw new Error("The critic agent is unavailable.");
 	return critic;
+}
+
+/**
+ * The session and branch an audit or restart started on; persistence is
+ * refused once the session changes or the branch no longer contains `leafId`.
+ */
+export interface FreshAuditSessionIdentity {
+	sessionId: string;
+	sessionFile: string | undefined;
+	leafId: string | undefined;
+}
+
+export function captureFreshAuditSessionIdentity(session: AgentSession): FreshAuditSessionIdentity {
+	return {
+		sessionId: session.sessionId,
+		sessionFile: session.sessionFile,
+		leafId: session.sessionManager.getLeafEntry()?.id,
+	};
+}
+
+export function assertFreshAuditSessionIdentity(session: AgentSession, identity: FreshAuditSessionIdentity): void {
+	if (session.sessionId !== identity.sessionId || session.sessionFile !== identity.sessionFile) {
+		throw new Error(
+			`The session changed from ${identity.sessionId} to ${session.sessionId} during the fresh audit; nothing was persisted.`,
+		);
+	}
+	// Later entries on the same branch are fine; navigating to another branch is not.
+	const { leafId } = identity;
+	if (leafId !== undefined && !session.sessionManager.getBranch().some(entry => entry.id === leafId)) {
+		throw new Error(
+			`The session moved to another branch during the fresh audit (entry ${leafId} is no longer on it); nothing was persisted.`,
+		);
+	}
+}
+
+/**
+ * Request-image storage in `session`'s artifact store. Writes go through a
+ * publication captured now, so they fail instead of landing in another
+ * session after a switch.
+ */
+export function freshAuditImageStore(session: AgentSession): FreshAuditImageStore {
+	const publish = session.sessionManager.captureArtifactPublication();
+	return {
+		async save(data) {
+			const size = Buffer.byteLength(data, "utf8");
+			if (size > DEFAULT_ARTIFACT_MAX_BYTES) {
+				throw new Error(
+					`An inline request image is too large to persist (${size} base64 bytes, limit ${DEFAULT_ARTIFACT_MAX_BYTES}).`,
+				);
+			}
+			const id = await publish(data, FRESH_AUDIT_IMAGE_ARTIFACT_TYPE);
+			if (id === undefined)
+				throw new Error("Session artifacts are unavailable; request images cannot be persisted.");
+			return `artifact://${id}`;
+		},
+		async load(artifact) {
+			const match = /^artifact:\/\/(\d+)$/.exec(artifact);
+			if (!match) return undefined;
+			const artifactPath = await session.sessionManager.getArtifactPath(match[1]);
+			return artifactPath ? await Bun.file(artifactPath).text() : undefined;
+		},
+	};
+}
+
+/** Image refs of the branch's latest audit, so a repeat audit does not store the same images again. */
+async function priorAuditImages(
+	session: AgentSession,
+	entries: readonly SessionEntry[],
+): Promise<FreshAuditImageRef[]> {
+	const prior = findPriorAuditEntry(entries);
+	if (!prior) return [];
+	try {
+		const record = await loadFreshAuditRecord(session, prior.artifact);
+		return record.bundle.userRequests.entries.flatMap(request => request.images ?? []);
+	} catch {
+		// An unreadable prior record only means the images are stored again.
+		return [];
+	}
 }
 
 function criticModelPatterns(session: AgentSession, critic: AgentDefinition, explicit?: string): string[] {
@@ -260,11 +348,15 @@ export async function runFreshAudit(
 	}
 	const sessionManager = session.sessionManager;
 	const cwd = sessionManager.getCwd();
-	const sessionId = session.sessionId;
-	const { bundle, bundleHash, evidenceHash } = await collectEvidenceBundle({
+	const identity = captureFreshAuditSessionIdentity(session);
+	const sessionId = identity.sessionId;
+	const entries = sessionManager.getBranch();
+	const { bundle, bundleHash, evidenceHash, attachments } = await collectEvidenceBundle({
 		sessionId,
 		cwd,
-		entries: sessionManager.getBranch(),
+		entries,
+		images: freshAuditImageStore(session),
+		knownImages: await priorAuditImages(session, entries),
 		userFocus: options.focus,
 		signal: options.signal,
 	});
@@ -272,11 +364,9 @@ export async function runFreshAudit(
 		throw new Error("Nothing to audit yet (no user request in this session).");
 	}
 
-	const critic = isolateCriticForPremiseAudit(
-		await (options.resolveCritic ?? (dir => resolveCriticDefinition(session, dir)))(cwd),
-	);
+	const critic = isolateCriticForPremiseAudit(await (options.resolveCritic ?? bundledCritic)());
 	const modelPatterns = criticModelPatterns(session, critic, options.model);
-	const assignment = renderPremiseAuditAssignment(bundle, bundleHash, bundle.userFocus);
+	const assignment = renderPremiseAuditAssignment(bundle, bundleHash, bundle.userFocus, attachments.length);
 	const runCritic = options.runCritic ?? runSubprocess;
 	const planModeState = session.getPlanModeState();
 	const result = await runCritic({
@@ -297,6 +387,15 @@ export async function runFreshAudit(
 		taskDepth: session.taskDepth,
 		sessionFile: null,
 		ircAvailable: false,
+		// Project instruction files, skills, prompt templates, rules, extensions, and plugin role
+		// additions are workspace-controlled; the trusted premise-audit prompt and the evidence
+		// bundle are the whole context.
+		contextFiles: [],
+		skills: [],
+		promptTemplates: [],
+		trustedPromptOnly: true,
+		extensions: [freshAuditWorkspaceGuard(cwd)],
+		...(attachments.length > 0 ? { taskImages: attachments } : {}),
 		// A private registry keeps the critic out of the process-wide IRC roster, so no
 		// live agent (including the audited one) can message or list it.
 		agentRegistry: new AgentRegistry(),
@@ -335,7 +434,7 @@ export async function runFreshAudit(
 			? { priorAudit: { artifact: bundle.priorAudit.artifact, bundleHash: bundle.priorAudit.bundleHash } }
 			: {}),
 	};
-	const artifact = await persistFreshAuditRecord(session, record);
+	const artifact = await persistFreshAuditRecord(session, record, { identity });
 	return { artifact, record };
 }
 
@@ -344,16 +443,20 @@ export function serializeFreshAuditRecord(record: FreshAuditRecord): string {
 }
 
 /**
- * Save the record in the current session's artifact store and append the
- * `fresh-audit` custom entry used for audit-on-audit detection.
+ * Save the record in `identity`'s session artifact store and append the
+ * `fresh-audit` custom entry used for audit-on-audit detection. Refuses when
+ * the live session is no longer `identity`.
  */
 export async function persistFreshAuditRecord(
 	session: AgentSession,
 	record: FreshAuditRecord,
-	copiedFrom?: FreshAuditEntryData["copiedFrom"],
+	options: { identity: FreshAuditSessionIdentity; copiedFrom?: FreshAuditEntryData["copiedFrom"] },
 ): Promise<string> {
+	const { identity, copiedFrom } = options;
+	assertFreshAuditSessionIdentity(session, identity);
 	const id = await session.sessionManager.saveArtifact(serializeFreshAuditRecord(record), FRESH_AUDIT_ARTIFACT_TYPE);
 	if (id === undefined) throw new Error("Session artifacts are unavailable; the fresh audit was not persisted.");
+	assertFreshAuditSessionIdentity(session, identity);
 	const artifact = `artifact://${id}`;
 	const entry: FreshAuditEntryData = {
 		artifact,

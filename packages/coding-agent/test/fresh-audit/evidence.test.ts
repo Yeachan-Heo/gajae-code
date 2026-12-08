@@ -1,10 +1,13 @@
-import { afterEach, describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it, vi } from "bun:test";
+import { createHash } from "node:crypto";
 import * as fs from "node:fs";
+import * as fsPromises from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import type { AgentMessage } from "@gajae-code/agent-core";
 import {
 	annotateArtifactPathExistence,
+	type BuildEvidenceBundleInput,
 	buildEvidenceBundle,
 	collectWorkspaceState,
 	extractArtifactPaths,
@@ -13,8 +16,11 @@ import {
 	FRESH_AUDIT_ENTRY_TYPE,
 	FRESH_AUDIT_RESTART_MESSAGE_TYPE,
 	type FreshAuditEntryData,
+	type FreshAuditImageRef,
+	type FreshAuditImageStore,
 	type FreshAuditWorkspaceState,
 	hashEvidenceBundle,
+	resolveUserRequestImages,
 } from "../../src/fresh-audit/evidence";
 import type { SessionEntry } from "../../src/session/session-manager";
 
@@ -112,6 +118,40 @@ function sampleEntries(): SessionEntry[] {
 
 const NOT_GIT: FreshAuditWorkspaceState = { kind: "not_git" };
 
+/** Bundle for text-only requests; image persistence is exercised through resolveUserRequestImages. */
+function build(input: Omit<BuildEvidenceBundleInput, "userRequests">) {
+	const extracted = extractUserRequests(input.entries);
+	expect(extracted.entries.every(request => request.pendingImages === undefined)).toBe(true);
+	return buildEvidenceBundle({ ...input, userRequests: extracted });
+}
+
+const PNG_A = Buffer.from("png-bytes-a").toString("base64");
+const PNG_B = Buffer.from("png-bytes-b").toString("base64");
+
+function refFor(data: string, artifact: string, mimeType = "image/png"): FreshAuditImageRef {
+	const bytes = Buffer.from(data, "base64");
+	return { artifact, mimeType, bytes: bytes.byteLength, sha256: createHash("sha256").update(bytes).digest("hex") };
+}
+
+/** In-memory artifact store numbering ids from `start`. */
+function memoryStore(start = 1, seed: Record<string, string> = {}): FreshAuditImageStore & { saved: string[] } {
+	const artifacts = new Map(Object.entries(seed));
+	let next = start;
+	const saved: string[] = [];
+	return {
+		saved,
+		async save(data) {
+			const artifact = `artifact://${next++}`;
+			artifacts.set(artifact, data);
+			saved.push(artifact);
+			return artifact;
+		},
+		async load(artifact) {
+			return artifacts.get(artifact);
+		},
+	};
+}
+
 describe("fresh-audit evidence bundle", () => {
 	const tempDirs: string[] = [];
 	afterEach(() => {
@@ -128,7 +168,7 @@ describe("fresh-audit evidence bundle", () => {
 	});
 
 	it("strips assistant prose, thinking, redacted thinking, and model-authored custom messages", () => {
-		const { bundle } = buildEvidenceBundle({
+		const { bundle } = build({
 			sessionId: "s1",
 			cwd: "/work",
 			entries: sampleEntries(),
@@ -157,11 +197,12 @@ describe("fresh-audit evidence bundle", () => {
 				display: true,
 				details,
 			}) as SessionEntry;
+		const ref = refFor(PNG_A, "artifact://4");
 		const requests = extractUserRequests([
 			customMessage(FRESH_AUDIT_RESTART_MESSAGE_TYPE, {
 				userRequests: [
 					{ text: "Original goal", truncatedChars: 5 },
-					{ text: "Original follow-up", images: 1 },
+					{ text: "Original follow-up", images: [ref, { artifact: "artifact://x" }] },
 					{ bad: 1 },
 				],
 			}),
@@ -170,7 +211,12 @@ describe("fresh-audit evidence bundle", () => {
 		]);
 		expect(requests.entries).toEqual([
 			{ index: 1, carried: true, text: "Original goal", truncatedChars: 5 },
-			{ index: 2, carried: true, text: "Original follow-up", images: 1 },
+			{
+				index: 2,
+				carried: true,
+				text: "Original follow-up",
+				pendingImages: [{ kind: "carried", ref }, { kind: "malformed" }],
+			},
 			{ index: 3, text: "New request after restart" },
 		]);
 	});
@@ -247,6 +293,123 @@ describe("fresh-audit evidence bundle", () => {
 		]);
 	});
 
+	it("extracts Windows drive and UNC paths that appear only in tool results, never URLs", () => {
+		const paths = extractArtifactPaths([
+			entry(assistant([{ type: "toolCall", id: "w1", name: "bash", arguments: { command: "export" } }])),
+			entry(
+				toolResult(
+					"w1",
+					"bash",
+					[
+						"wrote C:\\work\\report.pdf and C:/work/chart.png",
+						"copied to \\\\server\\share\\deck.pptx",
+						"see https://example.com/a.pdf file:///C:/work/b.pdf c://x/y.png",
+					].join("\n"),
+				),
+			),
+		]).map(item => item.path);
+		expect(paths).toEqual(["C:\\work\\report.pdf", "C:/work/chart.png", "\\\\server\\share\\deck.pptx"]);
+	});
+
+	it("persists inline request images as artifacts, deduplicated by content, and hands them to the critic", async () => {
+		const extracted = extractUserRequests([
+			entry(
+				user("", {
+					content: [
+						{ type: "text", text: "Match this mockup" },
+						{ type: "image", data: PNG_A, mimeType: "image/png" },
+						{ type: "image", data: PNG_B, mimeType: "image/jpeg" },
+					],
+				}),
+			),
+			entry(user("", { content: [{ type: "image", data: PNG_A, mimeType: "image/png" }] })),
+		]);
+		const store = memoryStore(7);
+		const { userRequests, attachments } = await resolveUserRequestImages(extracted, store);
+		expect(store.saved).toEqual(["artifact://7", "artifact://8"]);
+		expect(userRequests.entries).toEqual([
+			{
+				index: 1,
+				text: "Match this mockup",
+				images: [refFor(PNG_A, "artifact://7"), refFor(PNG_B, "artifact://8", "image/jpeg")],
+			},
+			{ index: 2, text: "", images: [refFor(PNG_A, "artifact://7")] },
+		]);
+		expect(attachments).toEqual([
+			{ type: "image", data: PNG_A, mimeType: "image/png" },
+			{ type: "image", data: PNG_B, mimeType: "image/jpeg" },
+		]);
+		expect(await store.load("artifact://7")).toBe(PNG_A);
+	});
+
+	it("verifies carried images and fails instead of dropping a missing, altered, or malformed one", async () => {
+		const carried = (images: unknown[]): SessionEntry =>
+			({
+				type: "custom_message",
+				id: "seed",
+				parentId: null,
+				timestamp: new Date(0).toISOString(),
+				customType: FRESH_AUDIT_RESTART_MESSAGE_TYPE,
+				content: "seed",
+				display: true,
+				details: { userRequests: [{ text: "Original goal", images }] },
+			}) as SessionEntry;
+		const ref = refFor(PNG_A, "artifact://3");
+
+		const ok = await resolveUserRequestImages(
+			extractUserRequests([carried([ref])]),
+			memoryStore(1, { "artifact://3": PNG_A }),
+		);
+		expect(ok.userRequests.entries).toEqual([{ index: 1, carried: true, text: "Original goal", images: [ref] }]);
+		expect(ok.attachments).toEqual([{ type: "image", data: PNG_A, mimeType: "image/png" }]);
+
+		await expect(resolveUserRequestImages(extractUserRequests([carried([ref])]), memoryStore())).rejects.toThrow(
+			"is missing from this session's artifacts",
+		);
+		await expect(
+			resolveUserRequestImages(extractUserRequests([carried([ref])]), memoryStore(1, { "artifact://3": PNG_B })),
+		).rejects.toThrow("does not match its recorded sha256");
+		await expect(
+			resolveUserRequestImages(extractUserRequests([carried([{ artifact: "artifact://3" }])]), memoryStore()),
+		).rejects.toThrow("malformed carried image reference");
+	});
+
+	it("keeps the request section hash independent of where the images are stored", async () => {
+		const entries = [
+			entry(
+				user("", {
+					content: [
+						{ type: "text", text: "Match this mockup" },
+						{ type: "image", data: PNG_A, mimeType: "image/png" },
+					],
+				}),
+			),
+		];
+		const base = { sessionId: "s1", cwd: "/work", entries, workspace: NOT_GIT, artifactPaths: [] };
+		const first = await resolveUserRequestImages(extractUserRequests(entries), memoryStore(1));
+		const second = await resolveUserRequestImages(extractUserRequests(entries), memoryStore(40));
+		const a = buildEvidenceBundle({ ...base, userRequests: first.userRequests });
+		const b = buildEvidenceBundle({ ...base, userRequests: second.userRequests });
+		expect(a.bundle.userRequests).not.toEqual(b.bundle.userRequests);
+		expect(b.bundle.sectionHashes.userRequests).toBe(a.bundle.sectionHashes.userRequests);
+		expect(b.evidenceHash).toBe(a.evidenceHash);
+		const other = await resolveUserRequestImages(
+			extractUserRequests([
+				entry(
+					user("", {
+						content: [
+							{ type: "text", text: "Match this mockup" },
+							{ type: "image", data: PNG_B, mimeType: "image/png" },
+						],
+					}),
+				),
+			]),
+			memoryStore(1),
+		);
+		const c = buildEvidenceBundle({ ...base, userRequests: other.userRequests });
+		expect(c.bundle.sectionHashes.userRequests).not.toBe(a.bundle.sectionHashes.userRequests);
+	});
+
 	it("scans huge tool output linearly and ignores oversized tokens", () => {
 		const blob = "a".repeat(200_000);
 		const started = performance.now();
@@ -271,6 +434,21 @@ describe("fresh-audit evidence bundle", () => {
 		expect(annotated.map(item => item.exists)).toEqual([true, false]);
 	});
 
+	it("never stats UNC or device paths, so session text cannot make the audit contact a host", async () => {
+		const stat = vi.spyOn(fsPromises, "stat");
+		const annotated = await annotateArtifactPathExistence(
+			[
+				{ path: "\\\\attacker\\share\\deck.pptx", source: "tool_result" },
+				{ path: "//attacker/share/deck.pptx", source: "tool_result" },
+				{ path: "\\\\?\\C:\\report.pdf", source: "tool_result" },
+			],
+			os.tmpdir(),
+		);
+		expect(annotated.map(item => "exists" in item)).toEqual([false, false, false]);
+		expect(stat).not.toHaveBeenCalled();
+		stat.mockRestore();
+	});
+
 	it("hashes the canonical bundle deterministically and detects changed evidence", () => {
 		const input = {
 			sessionId: "s1",
@@ -279,26 +457,26 @@ describe("fresh-audit evidence bundle", () => {
 			workspace: NOT_GIT,
 			artifactPaths: [],
 		};
-		const first = buildEvidenceBundle(input);
-		const second = buildEvidenceBundle(input);
+		const first = build(input);
+		const second = build(input);
 		expect(first.bundleHash).toMatch(/^[0-9a-f]{64}$/);
 		expect(second.bundleHash).toBe(first.bundleHash);
 		expect(hashEvidenceBundle(first.bundle)).toBe(first.bundleHash);
-		const changed = buildEvidenceBundle({ ...input, workspace: { kind: "git_error", message: "boom" } });
+		const changed = build({ ...input, workspace: { kind: "git_error", message: "boom" } });
 		expect(changed.bundleHash).not.toBe(first.bundleHash);
 		expect(changed.evidenceHash).not.toBe(first.evidenceHash);
 	});
 
 	it("keeps the evidence hash stable across sessions and focus while the bundle hash changes", () => {
 		const input = { cwd: "/work", entries: sampleEntries(), workspace: NOT_GIT, artifactPaths: [] };
-		const a = buildEvidenceBundle({ ...input, sessionId: "s1" });
-		const b = buildEvidenceBundle({ ...input, sessionId: "s2", userFocus: "check the premise" });
+		const a = build({ ...input, sessionId: "s1" });
+		const b = build({ ...input, sessionId: "s2", userFocus: "check the premise" });
 		expect(b.evidenceHash).toBe(a.evidenceHash);
 		expect(b.bundleHash).not.toBe(a.bundleHash);
 	});
 
 	it("hashes a bundle identically after a JSON round-trip, even with undefined array items", () => {
-		const { bundle, bundleHash } = buildEvidenceBundle({
+		const { bundle, bundleHash } = build({
 			sessionId: "s1",
 			cwd: "/work",
 			entries: [
@@ -314,7 +492,7 @@ describe("fresh-audit evidence bundle", () => {
 	it("records prior audit delta metadata for audit-on-audit loop detection", () => {
 		const entries = sampleEntries();
 		const base = { sessionId: "s1", cwd: "/work", workspace: NOT_GIT, artifactPaths: [] };
-		const first = buildEvidenceBundle({ ...base, entries });
+		const first = build({ ...base, entries });
 		expect(first.bundle.priorAudit).toBeUndefined();
 		const prior: FreshAuditEntryData = {
 			artifact: "artifact://3",
@@ -333,7 +511,7 @@ describe("fresh-audit evidence bundle", () => {
 			timestamp: new Date(0).toISOString(),
 		} as SessionEntry;
 
-		const repeat = buildEvidenceBundle({ ...base, entries: [...entries, auditEntry] });
+		const repeat = build({ ...base, entries: [...entries, auditEntry] });
 		expect(repeat.bundle.priorAudit).toEqual({
 			artifact: "artifact://3",
 			bundleHash: first.bundleHash,
@@ -342,7 +520,7 @@ describe("fresh-audit evidence bundle", () => {
 			delta: { evidenceChanged: false, changedSections: [], newTraceEntries: 0 },
 		});
 
-		const progressed = buildEvidenceBundle({
+		const progressed = build({
 			...base,
 			entries: [
 				...entries,
@@ -358,7 +536,7 @@ describe("fresh-audit evidence bundle", () => {
 	});
 
 	it("ignores malformed prior audit entries", () => {
-		const { bundle } = buildEvidenceBundle({
+		const { bundle } = build({
 			sessionId: "s1",
 			cwd: "/work",
 			entries: [

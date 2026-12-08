@@ -91,10 +91,27 @@ const NON_CODE_EXTENSIONS = new Set([
 
 /** Longest whitespace-delimited token considered as a path when scanning tool output. */
 const MAX_PATH_TOKEN_CHARS = 1024;
-/** A whole token that is a relative, home, or absolute path ending in a non-code extension. */
-const PATH_TOKEN_PATTERN = /^(?:~\/|\.{1,2}\/|\/)?(?:[A-Za-z0-9_.@+-]+\/)*[A-Za-z0-9_.@+-]+\.([A-Za-z0-9]+)$/;
+/**
+ * A whole token that is a relative, home, or absolute path ending in a non-code
+ * extension: POSIX (`/a/b.png`, `./b.png`, `~/b.png`), Windows drive
+ * (`C:\a\b.pdf`, `C:/a/b.pdf`), or UNC (`\\server\share\b.pdf`). A URL never
+ * matches: its scheme is longer than one drive letter and `:` is not a segment character.
+ */
+const PATH_TOKEN_PATTERN =
+	/^(?:[A-Za-z]:[\\/]|\\\\|~[\\/]|\.{1,2}[\\/]|[\\/])?(?:[A-Za-z0-9_.@+$-]+[\\/])*[A-Za-z0-9_.@+$-]+\.([A-Za-z0-9]+)$/;
 /** Punctuation that commonly wraps a path in prose or markdown. */
 const TOKEN_WRAPPER_PATTERN = /^[`'"([{<]+|[`'")\]}>.,;:!?]+$/g;
+
+/**
+ * An inline image of a user request, persisted as a session artifact holding
+ * the base64 payload. `sha256` and `bytes` describe the decoded image bytes.
+ */
+export interface FreshAuditImageRef {
+	artifact: string;
+	mimeType: string;
+	bytes: number;
+	sha256: string;
+}
 
 export interface FreshAuditUserRequest {
 	/** 1-based ordinal among user requests in the session branch. */
@@ -104,8 +121,27 @@ export interface FreshAuditUserRequest {
 	text: string;
 	/** Characters omitted from the end of an oversized request. */
 	truncatedChars?: number;
-	/** Inline images attached to the request. */
-	images?: number;
+	/** Inline images attached to the request, in order. */
+	images?: FreshAuditImageRef[];
+}
+
+/** An inline image found in the transcript, before it is persisted or verified. */
+export type FreshAuditPendingImage =
+	| { kind: "inline"; data: string; mimeType: string }
+	| { kind: "carried"; ref: FreshAuditImageRef }
+	| { kind: "malformed" };
+
+/** A user request as read from the transcript; its images are resolved by {@link resolveUserRequestImages}. */
+export interface FreshAuditUserRequestDraft extends Omit<FreshAuditUserRequest, "images"> {
+	pendingImages?: FreshAuditPendingImage[];
+}
+
+/** Session artifact access used to persist and re-read request images. */
+export interface FreshAuditImageStore {
+	/** Persist a base64 image payload; returns its `artifact://<id>`. */
+	save(data: string): Promise<string>;
+	/** Read a persisted base64 image payload; undefined when it does not exist. */
+	load(artifact: string): Promise<string | undefined>;
 }
 
 export interface FreshAuditToolOutcome {
@@ -281,13 +317,13 @@ function boundArguments(args: unknown): { arguments: unknown; argumentsTruncated
 	};
 }
 
-function splitContent(content: string | (TextContent | ImageContent)[]): { text: string; images: number } {
-	if (typeof content === "string") return { text: content, images: 0 };
-	let images = 0;
+function splitContent(content: string | (TextContent | ImageContent)[]): { text: string; images: ImageContent[] } {
+	if (typeof content === "string") return { text: content, images: [] };
+	const images: ImageContent[] = [];
 	const parts: string[] = [];
 	for (const block of content) {
 		if (block.type === "text") parts.push(block.text);
-		else if (block.type === "image") images++;
+		else if (block.type === "image") images.push(block);
 	}
 	return { text: parts.join("\n"), images };
 }
@@ -306,18 +342,44 @@ function messageEntries(entries: readonly SessionEntry[]): MessageEntryView[] {
 	return views;
 }
 
+function isImageRef(value: unknown): value is FreshAuditImageRef {
+	if (!value || typeof value !== "object") return false;
+	const { artifact, mimeType, bytes, sha256 } = value as Record<string, unknown>;
+	return (
+		typeof artifact === "string" &&
+		/^artifact:\/\/\d+$/.test(artifact) &&
+		typeof mimeType === "string" &&
+		typeof bytes === "number" &&
+		Number.isSafeInteger(bytes) &&
+		bytes >= 0 &&
+		typeof sha256 === "string" &&
+		/^[0-9a-f]{64}$/.test(sha256)
+	);
+}
+
 /** Verbatim requests a restart seed carried over, read from its runtime-written details. */
-function carriedRequests(details: unknown): Array<{ text: string; images?: number; truncatedChars?: number }> {
+function carriedRequests(
+	details: unknown,
+): Array<{ text: string; images: FreshAuditPendingImage[]; truncatedChars?: number }> {
 	const requests = (details as { userRequests?: unknown } | undefined)?.userRequests;
 	if (!Array.isArray(requests)) return [];
 	return requests.flatMap(request => {
 		if (!request || typeof request !== "object") return [];
 		const { text, images, truncatedChars } = request as Record<string, unknown>;
 		if (typeof text !== "string") return [];
+		// A reference that does not parse stays visible as malformed instead of silently dropping the image.
+		const pending: FreshAuditPendingImage[] =
+			images === undefined
+				? []
+				: Array.isArray(images)
+					? images.map(ref =>
+							isImageRef(ref) ? { kind: "carried" as const, ref } : { kind: "malformed" as const },
+						)
+					: [{ kind: "malformed" }];
 		return [
 			{
 				text,
-				...(typeof images === "number" ? { images } : {}),
+				images: pending,
 				...(typeof truncatedChars === "number" ? { truncatedChars } : {}),
 			},
 		];
@@ -331,8 +393,11 @@ function carriedRequests(details: unknown): Array<{ text: string; images?: numbe
  * restart seed, whose runtime-written details carry the original verbatim
  * requests of the session it replaced.
  */
-export function extractUserRequests(entries: readonly SessionEntry[]): FreshAuditEvidenceBundle["userRequests"] {
-	const all: FreshAuditUserRequest[] = [];
+export function extractUserRequests(entries: readonly SessionEntry[]): {
+	entries: FreshAuditUserRequestDraft[];
+	omitted: number;
+} {
+	const all: FreshAuditUserRequestDraft[] = [];
 	for (const entry of entries) {
 		// Custom messages persist as `custom_message` entries, not message entries.
 		if (entry.type === "custom_message") {
@@ -345,7 +410,7 @@ export function extractUserRequests(entries: readonly SessionEntry[]): FreshAudi
 					carried: true,
 					text: bounded.text,
 					...(truncatedChars > 0 ? { truncatedChars } : {}),
-					...(request.images ? { images: request.images } : {}),
+					...(request.images.length > 0 ? { pendingImages: request.images } : {}),
 				});
 			}
 			continue;
@@ -354,13 +419,21 @@ export function extractUserRequests(entries: readonly SessionEntry[]): FreshAudi
 		const message = entry.message;
 		if (message.role !== "user" || message.synthetic) continue;
 		const { text, images } = splitContent(message.content);
-		if (!text.trim() && images === 0) continue;
+		if (!text.trim() && images.length === 0) continue;
 		const bounded = truncateChars(text, MAX_USER_REQUEST_CHARS);
 		all.push({
 			index: all.length + 1,
 			text: bounded.text,
 			...(bounded.truncatedChars ? { truncatedChars: bounded.truncatedChars } : {}),
-			...(images > 0 ? { images } : {}),
+			...(images.length > 0
+				? {
+						pendingImages: images.map(image => ({
+							kind: "inline" as const,
+							data: image.data,
+							mimeType: image.mimeType,
+						})),
+					}
+				: {}),
 		});
 	}
 	let total = all.reduce((sum, request) => sum + request.text.length, 0);
@@ -392,7 +465,7 @@ export function extractTrace(entries: readonly SessionEntry[]): FreshAuditEviden
 			isError: message.isError,
 			text: bounded.text,
 			...(bounded.truncatedChars ? { truncatedChars: bounded.truncatedChars } : {}),
-			...(images > 0 ? { images } : {}),
+			...(images.length > 0 ? { images: images.length } : {}),
 			...(evicted ? { evicted: true as const } : {}),
 		});
 	}
@@ -526,13 +599,25 @@ function resolveUserPath(candidate: string, cwd: string): string {
 	return path.resolve(cwd, candidate);
 }
 
-/** Annotate each path with whether it currently exists on disk. */
+/**
+ * UNC and device paths (`\\host\share`, `//host/share`, `\\?\`): on Windows a
+ * stat opens a network connection to a host named by session text.
+ */
+function isNetworkPath(candidate: string): boolean {
+	return /^[\\/]{2}/.test(candidate);
+}
+
+/**
+ * Annotate each path with whether it currently exists on disk. UNC and device
+ * paths are left unchecked (`exists` absent) rather than contacting a host.
+ */
 export async function annotateArtifactPathExistence(
 	paths: readonly FreshAuditArtifactPath[],
 	cwd: string,
 ): Promise<FreshAuditArtifactPath[]> {
 	return Promise.all(
 		paths.map(async entry => {
+			if (isNetworkPath(entry.path)) return { ...entry };
 			try {
 				await fs.stat(resolveUserPath(entry.path, cwd));
 				return { ...entry, exists: true };
@@ -601,10 +686,107 @@ export function findPriorAuditEntry(entries: readonly SessionEntry[]): FreshAudi
 	return undefined;
 }
 
+/** Decoded byte length and SHA-256 of a base64 image payload. */
+function describeImagePayload(data: string): { bytes: number; sha256: string } {
+	const decoded = Buffer.from(data, "base64");
+	return { bytes: decoded.byteLength, sha256: createHash("sha256").update(decoded).digest("hex") };
+}
+
+/** Whether a base64 payload is exactly the image `ref` describes. */
+export function verifyImagePayload(ref: FreshAuditImageRef, data: string): boolean {
+	const payload = describeImagePayload(data);
+	return payload.sha256 === ref.sha256 && payload.bytes === ref.bytes;
+}
+
+/**
+ * Persist the inline images of the extracted requests as session artifacts
+ * and verify the ones a restart seed carried. Returns the bundle's request
+ * section plus the image payloads, in reference order and deduplicated by
+ * content, for the critic to see directly. An image that cannot be persisted
+ * or verified fails the audit instead of being dropped. An inline image that
+ * one of `knownImages` (a prior audit's refs) still stores verbatim reuses
+ * that artifact instead of saving another copy.
+ */
+export async function resolveUserRequestImages(
+	extracted: { entries: readonly FreshAuditUserRequestDraft[]; omitted: number },
+	store: FreshAuditImageStore,
+	knownImages: readonly FreshAuditImageRef[] = [],
+): Promise<{ userRequests: FreshAuditEvidenceBundle["userRequests"]; attachments: ImageContent[] }> {
+	const attachments: ImageContent[] = [];
+	const bySha = new Map<string, FreshAuditImageRef>();
+	const storedCopy = async (mimeType: string, payload: { bytes: number; sha256: string }, data: string) => {
+		for (const known of knownImages) {
+			if (known.sha256 !== payload.sha256 || known.bytes !== payload.bytes || known.mimeType !== mimeType) continue;
+			if ((await store.load(known.artifact)) === data) return known;
+		}
+		return undefined;
+	};
+	const entries: FreshAuditUserRequest[] = [];
+	for (const draft of extracted.entries) {
+		const { pendingImages, ...request } = draft;
+		const images: FreshAuditImageRef[] = [];
+		for (const [position, pending] of (pendingImages ?? []).entries()) {
+			const label = `Image ${position + 1} of user request ${draft.index}`;
+			let ref: FreshAuditImageRef;
+			let data: string;
+			if (pending.kind === "malformed") {
+				throw new Error(`${label} has a malformed carried image reference; the restart seed is corrupt.`);
+			}
+			if (pending.kind === "inline") {
+				data = pending.data;
+				const payload = describeImagePayload(data);
+				ref = bySha.get(payload.sha256) ??
+					(await storedCopy(pending.mimeType, payload, data)) ?? {
+						artifact: await store.save(data),
+						mimeType: pending.mimeType,
+						...payload,
+					};
+			} else {
+				ref = pending.ref;
+				const loaded = await store.load(ref.artifact);
+				if (loaded === undefined) {
+					throw new Error(`${label} (${ref.artifact}) is missing from this session's artifacts.`);
+				}
+				if (!verifyImagePayload(ref, loaded)) {
+					throw new Error(`${label} (${ref.artifact}) does not match its recorded sha256.`);
+				}
+				data = loaded;
+			}
+			if (!bySha.has(ref.sha256)) {
+				bySha.set(ref.sha256, ref);
+				attachments.push({ type: "image", data, mimeType: ref.mimeType });
+			}
+			images.push(ref);
+		}
+		entries.push({ ...request, ...(images.length > 0 ? { images } : {}) });
+	}
+	return { userRequests: { entries, omitted: extracted.omitted }, attachments };
+}
+
+/**
+ * Request section as hashed for `sectionHashes`: image artifact ids are
+ * per-session storage locations, so only the image content identity counts.
+ */
+function userRequestsHashView(userRequests: FreshAuditEvidenceBundle["userRequests"]): unknown {
+	return {
+		omitted: userRequests.omitted,
+		entries: userRequests.entries.map(request =>
+			request.images
+				? {
+						...request,
+						images: request.images.map(({ mimeType, bytes, sha256 }) => ({ mimeType, bytes, sha256 })),
+					}
+				: request,
+		),
+	};
+}
+
 export interface BuildEvidenceBundleInput {
 	sessionId: string;
 	cwd: string;
 	entries: readonly SessionEntry[];
+	/** Request section with images already persisted ({@link resolveUserRequestImages}). */
+	userRequests: FreshAuditEvidenceBundle["userRequests"];
 	workspace: FreshAuditWorkspaceState;
 	artifactPaths: FreshAuditArtifactPath[];
 	userFocus?: string;
@@ -616,10 +798,10 @@ export function buildEvidenceBundle(input: BuildEvidenceBundleInput): {
 	bundleHash: string;
 	evidenceHash: string;
 } {
-	const userRequests = extractUserRequests(input.entries);
+	const userRequests = input.userRequests;
 	const trace = extractTrace(input.entries);
 	const sectionHashes: FreshAuditSectionHashes = {
-		userRequests: sha256Hex(canonicalJson(userRequests)),
+		userRequests: sha256Hex(canonicalJson(userRequestsHashView(userRequests))),
 		trace: sha256Hex(canonicalJson(trace)),
 		workspace: sha256Hex(canonicalJson(input.workspace)),
 		artifactPaths: sha256Hex(canonicalJson(input.artifactPaths)),
@@ -658,24 +840,45 @@ export function buildEvidenceBundle(input: BuildEvidenceBundleInput): {
 	return { bundle, bundleHash: hashEvidenceBundle(bundle), evidenceHash: evidenceHashFromSections(sectionHashes) };
 }
 
-/** Collect workspace inputs and build the bundle for a session branch. */
+/**
+ * Collect workspace inputs, persist request images, and build the bundle for
+ * a session branch. `attachments` are the request images for the critic.
+ */
 export async function collectEvidenceBundle(options: {
 	sessionId: string;
 	cwd: string;
 	entries: readonly SessionEntry[];
+	images: FreshAuditImageStore;
+	/** Image refs of a prior audit, reused when their artifact still holds the same payload. */
+	knownImages?: readonly FreshAuditImageRef[];
 	userFocus?: string;
 	signal?: AbortSignal;
-}): Promise<{ bundle: FreshAuditEvidenceBundle; bundleHash: string; evidenceHash: string }> {
+}): Promise<{
+	bundle: FreshAuditEvidenceBundle;
+	bundleHash: string;
+	evidenceHash: string;
+	attachments: ImageContent[];
+}> {
 	const [workspace, artifactPaths] = await Promise.all([
 		collectWorkspaceState(options.cwd, options.signal),
 		annotateArtifactPathExistence(extractArtifactPaths(options.entries), options.cwd),
 	]);
-	return buildEvidenceBundle({
-		sessionId: options.sessionId,
-		cwd: options.cwd,
-		entries: options.entries,
-		workspace,
-		artifactPaths,
-		userFocus: options.userFocus,
-	});
+	options.signal?.throwIfAborted();
+	const { userRequests, attachments } = await resolveUserRequestImages(
+		extractUserRequests(options.entries),
+		options.images,
+		options.knownImages,
+	);
+	return {
+		...buildEvidenceBundle({
+			sessionId: options.sessionId,
+			cwd: options.cwd,
+			entries: options.entries,
+			userRequests,
+			workspace,
+			artifactPaths,
+			userFocus: options.userFocus,
+		}),
+		attachments,
+	};
 }

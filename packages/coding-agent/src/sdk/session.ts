@@ -567,6 +567,11 @@ export interface CreateAgentSessionOptions {
 	/** Disable extension discovery (explicit paths still load). */
 	disableExtensionDiscovery?: boolean;
 	/**
+	 * Load always-on GJC plugin bundle surfaces (tools, constrained hooks, and
+	 * system appendices) for this session. Default: true
+	 */
+	loadGjcPlugins?: boolean;
+	/**
 	 * Pre-loaded extensions (skips file discovery). A COMPLETE result is required:
 	 * the session reuses its live `runtime`, so a partial result dereferences a
 	 * missing runtime instead of degrading.
@@ -2989,26 +2994,28 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			const nextCwdCapturing: string[] = [];
 			const nextPluginToolNames: string[] = [];
 			const nextCustomTools: CustomTool[] = [];
-			try {
-				const declarations = await getGjcPluginToolDeclarations(to);
-				const pluginToolResult = await loadAlwaysOnPluginTools({
-					cwd: to,
-					// A captured name is free only while the outgoing cwd still owns its registry entry:
-					// its MCP tool or the exact plugin object. Any other owner keeps the name reserved.
-					reservedToolNames: session.getAllToolNames().filter(name => {
-						if (!previousCwdCapturing.includes(name)) return true;
-						const tool = session?.getToolByName(name);
-						return tool !== undefined && !isMCPBridgeTool(tool) && cwdPluginToolEntries.get(name) !== tool;
-					}),
-					declarations,
-				});
-				nextCustomTools.push(...pluginToolResult.tools);
-				nextCwdCapturing.push(...pluginToolResult.tools.map(tool => tool.name));
-				nextPluginToolNames.push(...pluginToolResult.tools.map(tool => tool.name));
-			} catch (error) {
-				logger.warn("Failed to reload always-on plugin tools after session rescope", {
-					error: error instanceof Error ? error.message : String(error),
-				});
+			if (options.loadGjcPlugins !== false) {
+				try {
+					const declarations = await getGjcPluginToolDeclarations(to);
+					const pluginToolResult = await loadAlwaysOnPluginTools({
+						cwd: to,
+						// A captured name is free only while the outgoing cwd still owns its registry entry:
+						// its MCP tool or the exact plugin object. Any other owner keeps the name reserved.
+						reservedToolNames: session.getAllToolNames().filter(name => {
+							if (!previousCwdCapturing.includes(name)) return true;
+							const tool = session?.getToolByName(name);
+							return tool !== undefined && !isMCPBridgeTool(tool) && cwdPluginToolEntries.get(name) !== tool;
+						}),
+						declarations,
+					});
+					nextCustomTools.push(...pluginToolResult.tools);
+					nextCwdCapturing.push(...pluginToolResult.tools.map(tool => tool.name));
+					nextPluginToolNames.push(...pluginToolResult.tools.map(tool => tool.name));
+				} catch (error) {
+					logger.warn("Failed to reload always-on plugin tools after session rescope", {
+						error: error instanceof Error ? error.message : String(error),
+					});
+				}
 			}
 			if (!options.mcpManager && explicitMcpConfigPath === undefined) {
 				const previousManager = mcpManager;
@@ -3825,31 +3832,33 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		// Always-on GJC plugin bundle tools (validated registry surfaces). This is
 		// additive and a no-op when no plugins are installed for the cwd. Surfaces
 		// are hash-verified and collision-checked; declared names are authoritative.
-		try {
-			const pluginToolResult = await loadAlwaysOnPluginTools({
-				cwd,
-				reservedToolNames: [...getReservedSubskillToolNames(), ...customTools.map(tool => tool.name)],
-				declarations: gjcToolDeclarations,
-			});
-			if (pluginToolResult.tools.length > 0) {
-				customTools.push(...pluginToolResult.tools);
-				cwdCapturingToolNames.push(...pluginToolResult.tools.map(tool => tool.name));
-				cwdPluginToolNames.push(...pluginToolResult.tools.map(tool => tool.name));
-			}
-			for (const q of pluginToolResult.quarantine) {
-				gjcFindings.add({
-					identity: q.identity,
-					surfaceId: q.surfaceId,
-					code: q.code,
-					message: q.message,
-					decision: "quarantined",
-					provenance: { source: "plugin-bundle", plugin: q.plugin },
+		if (options.loadGjcPlugins !== false) {
+			try {
+				const pluginToolResult = await loadAlwaysOnPluginTools({
+					cwd,
+					reservedToolNames: [...getReservedSubskillToolNames(), ...customTools.map(tool => tool.name)],
+					declarations: gjcToolDeclarations,
 				});
-				logger.warn("Quarantined GJC plugin surface", { plugin: q.plugin, surface: q.surfaceId, code: q.code });
+				if (pluginToolResult.tools.length > 0) {
+					customTools.push(...pluginToolResult.tools);
+					cwdCapturingToolNames.push(...pluginToolResult.tools.map(tool => tool.name));
+					cwdPluginToolNames.push(...pluginToolResult.tools.map(tool => tool.name));
+				}
+				for (const q of pluginToolResult.quarantine) {
+					gjcFindings.add({
+						identity: q.identity,
+						surfaceId: q.surfaceId,
+						code: q.code,
+						message: q.message,
+						decision: "quarantined",
+						provenance: { source: "plugin-bundle", plugin: q.plugin },
+					});
+					logger.warn("Quarantined GJC plugin surface", { plugin: q.plugin, surface: q.surfaceId, code: q.code });
+				}
+			} catch (error) {
+				gjcProducersComplete = false;
+				logger.warn("Failed to load always-on GJC plugin tools", { error: safeErrorForLog(error) });
 			}
-		} catch (error) {
-			gjcProducersComplete = false;
-			logger.warn("Failed to load always-on GJC plugin tools", { error: safeErrorForLog(error) });
 		}
 
 		const preExactCustomToolNames = customTools.map(tool => tool.name);
@@ -4306,28 +4315,30 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 
 		// Always-on constrained plugin hooks (validated registry surfaces). Additive
 		// and a no-op without installed plugins; the loader denies all dangerous APIs.
-		try {
-			const pluginHookResult = await loadConstrainedPluginHooks({
-				cwd,
-				activationGeneration: gjcActivationGeneration,
-			});
-			if (pluginHookResult.hooks.length > 0) {
-				inlineExtensions.push(createPluginHooksExtension(pluginHookResult.hooks));
-			}
-			for (const q of pluginHookResult.quarantine) {
-				gjcFindings.add({
-					identity: q.identity,
-					surfaceId: q.surfaceId,
-					code: q.code,
-					message: q.message,
-					decision: "quarantined",
-					provenance: { source: "plugin-bundle", plugin: q.plugin },
+		if (options.loadGjcPlugins !== false) {
+			try {
+				const pluginHookResult = await loadConstrainedPluginHooks({
+					cwd,
+					activationGeneration: gjcActivationGeneration,
 				});
-				logger.warn("Quarantined GJC plugin hook", { plugin: q.plugin, surface: q.surfaceId, code: q.code });
+				if (pluginHookResult.hooks.length > 0) {
+					inlineExtensions.push(createPluginHooksExtension(pluginHookResult.hooks));
+				}
+				for (const q of pluginHookResult.quarantine) {
+					gjcFindings.add({
+						identity: q.identity,
+						surfaceId: q.surfaceId,
+						code: q.code,
+						message: q.message,
+						decision: "quarantined",
+						provenance: { source: "plugin-bundle", plugin: q.plugin },
+					});
+					logger.warn("Quarantined GJC plugin hook", { plugin: q.plugin, surface: q.surfaceId, code: q.code });
+				}
+			} catch (error) {
+				gjcProducersComplete = false;
+				logger.warn("Failed to load constrained GJC plugin hooks", { error: safeErrorForLog(error) });
 			}
-		} catch (error) {
-			gjcProducersComplete = false;
-			logger.warn("Failed to load constrained GJC plugin hooks", { error: safeErrorForLog(error) });
 		}
 
 		let notificationCfg: NotificationConfig | undefined;
@@ -5257,11 +5268,13 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			const appendPrompt =
 				[memoryInstructions, browserBackend.developerInstructions].filter(Boolean).join("\n\n") || undefined;
 			let pluginSystemAppendices = "";
-			try {
-				pluginSystemAppendices = await renderAlwaysOnSystemAppendices({ cwd: getLiveCwd() });
-			} catch (error) {
-				gjcProducersComplete = false;
-				logger.warn("Failed to render GJC plugin system appendices", { error: safeErrorForLog(error) });
+			if (options.loadGjcPlugins !== false) {
+				try {
+					pluginSystemAppendices = await renderAlwaysOnSystemAppendices({ cwd: getLiveCwd() });
+				} catch (error) {
+					gjcProducersComplete = false;
+					logger.warn("Failed to render GJC plugin system appendices", { error: safeErrorForLog(error) });
+				}
 			}
 
 			// Publication point for GJC bundle runtime evidence. Appendix rendering

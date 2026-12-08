@@ -17,6 +17,7 @@ import { recordHandoff, resolveTelemetry } from "@gajae-code/agent-core";
 import { estimateMessageTokensHeuristic } from "@gajae-code/agent-core/compaction";
 import {
 	type AssistantMessage,
+	type ImageContent,
 	isFastModeEffectiveForProvider,
 	type Message,
 	type Model,
@@ -46,6 +47,7 @@ import { Settings } from "../config/settings";
 import { SETTINGS_SCHEMA, type SettingPath } from "../config/settings-schema";
 import { runExtensionCompact, runExtensionSetModel } from "../extensibility/extensions/compact-handler";
 import { getSessionSlashCommands } from "../extensibility/extensions/get-commands-handler";
+import type { ExtensionFactory } from "../extensibility/extensions/types";
 import { buildAgentSubskillInjection, renderAgentPromptAdditions } from "../extensibility/gjc-plugins";
 import { buildSkillPromptMessage, type Skill } from "../extensibility/skills";
 import { sessionRoot } from "../gjc-runtime/session-layout";
@@ -445,6 +447,18 @@ export interface ExecutorOptions {
 	/** Skills to autoload via sendCustomMessage before the first prompt */
 	autoloadSkills?: Skill[];
 	forkContextSeed?: ForkContextSeed;
+	/** Inline extensions registered on the child session (e.g. caller-owned `tool_call` guards). */
+	extensions?: ExtensionFactory[];
+	/** Images attached to the initial task prompt. Ignored for resume and message runs. */
+	taskImages?: ImageContent[];
+	/**
+	 * Keep workspace-controlled instructions and tools out of the child: no discovered
+	 * rules or extensions, no GJC plugin tools, hooks, or system appendix, no agent
+	 * appendix, sub-skill tools, advertisement, or active sub-skill injection, no URL
+	 * reads, and no active tool outside the agent's own tool list. The role prompt and
+	 * `extensions` stay.
+	 */
+	trustedPromptOnly?: boolean;
 	/**
 	 * W6b: the parent's scope-held MCP facade, forwarded so the subagent inherits
 	 * always-on MCP tools without the removed process-global singleton.
@@ -1208,6 +1222,8 @@ export async function runSubprocessOnce(options: ExecutorOptions): Promise<Singl
 
 	const settings = options.settings ?? Settings.isolated();
 	const subagentSettings = createSubagentSettings(settings, options.inheritedServiceTier);
+	// A trusted-prompt child reads only local evidence: no URL reads through `read`.
+	if (options.trustedPromptOnly) subagentSettings.set("fetch.enabled", false);
 	const configuredSubagentServiceTier = subagentSettings.get("serviceTier");
 	const subagentServiceTier = configuredSubagentServiceTier === "none" ? undefined : configuredSubagentServiceTier;
 	const isFastForModel = (candidate: Model | undefined): boolean =>
@@ -2147,17 +2163,21 @@ export async function runSubprocessOnce(options: ExecutorOptions): Promise<Singl
 					? `This subagent was started with a forked snapshot of the parent conversation. Included ${forkContextSeed.metadata.includedMessages} message(s), skipped ${forkContextSeed.metadata.skippedMessages}, approximately ${forkContextSeed.metadata.approximateTokens} tokens. The snapshot is not live.${ircEnabled ? " Use IRC for live coordination." : " Rely on the explicit assignment and supplied context for coordination."}`
 					: "";
 
-			const agentSubskillBlock = await buildAgentSubskillInjection({
-				cwd,
-				sessionId: options.parentSessionId,
-				agentName: agent.name,
-			});
+			const agentSubskillBlock = options.trustedPromptOnly
+				? ""
+				: await buildAgentSubskillInjection({
+						cwd,
+						sessionId: options.parentSessionId,
+						agentName: agent.name,
+					});
 
 			let agentPromptAdditions = { appendix: "", advertisement: "" };
-			try {
-				agentPromptAdditions = await renderAgentPromptAdditions({ cwd, agentName: agent.name });
-			} catch (error) {
-				logger.warn("Failed to render GJC plugin agent prompt additions", { error });
+			if (!options.trustedPromptOnly) {
+				try {
+					agentPromptAdditions = await renderAgentPromptAdditions({ cwd, agentName: agent.name });
+				} catch (error) {
+					logger.warn("Failed to render GJC plugin agent prompt additions", { error });
+				}
 			}
 
 			if (options.preflightProbe || options.preflightDurable) preflightOperation = "tool_bootstrap";
@@ -2225,12 +2245,15 @@ export async function runSubprocessOnce(options: ExecutorOptions): Promise<Singl
 					spawns: spawnsEnv,
 					taskDepth: childDepth,
 					currentAgentType: agent.name,
-					gjcSubskillToolContext: {
-						cwd,
-						sessionId: options.parentSessionId,
-						parent: agent.name,
-						phase: "prompt",
-					},
+					// A trusted-prompt child loads no workspace sub-skill tools.
+					gjcSubskillToolContext: options.trustedPromptOnly
+						? undefined
+						: {
+								cwd,
+								sessionId: options.parentSessionId,
+								parent: agent.name,
+								phase: "prompt",
+							},
 					parentHindsightSessionState: options.parentHindsightSessionState,
 					parentTaskPrefix: id,
 					inheritedAsyncJobManager: options.asyncJobManager,
@@ -2247,11 +2270,19 @@ export async function runSubprocessOnce(options: ExecutorOptions): Promise<Singl
 					telemetry: subagentTelemetry,
 					forkContextSeed,
 					agentRegistry,
+					...(options.extensions ? { extensions: options.extensions } : {}),
+					...(options.trustedPromptOnly
+						? { rules: [], disableExtensionDiscovery: true, loadGjcPlugins: false }
+						: {}),
 					shouldPause: () => pauseRequested,
 				}),
 			);
 
 			activeSession = session;
+			if (options.trustedPromptOnly && toolNames) {
+				// Plugin, sub-skill, and extension tools are always added on top of `toolNames`.
+				await session.setActiveToolsByName(toolNames, { persistMCPSelection: false });
+			}
 			// Plan mode is session state, not a tool-list filter. Copy it before the
 			// first prompt so product writes hit the same read-only guard as the parent.
 			if (options.planModeState?.enabled) {
@@ -2611,7 +2642,18 @@ export async function runSubprocessOnce(options: ExecutorOptions): Promise<Singl
 				await awaitAbortable(session.prompt("Continue from the paused subagent session state.", promptOptions));
 				await awaitAbortable(session.waitForIdle());
 			} else {
-				await awaitAbortable(session.prompt(task, promptOptions));
+				if (options.taskImages?.length && !session.model?.input.includes("image")) {
+					// Providers drop images a model cannot read; the task would run without evidence it names.
+					throw new Error(
+						`${session.model ? formatModelString(session.model) : "The resolved model"} does not accept image input, so the ${options.taskImages.length} attached image(s) cannot be read; choose a vision-capable model.`,
+					);
+				}
+				await awaitAbortable(
+					session.prompt(
+						task,
+						options.taskImages?.length ? { ...promptOptions, images: options.taskImages } : promptOptions,
+					),
+				);
 				await awaitAbortable(session.waitForIdle());
 			}
 
