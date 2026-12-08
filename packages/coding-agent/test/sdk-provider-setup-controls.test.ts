@@ -1450,6 +1450,43 @@ describe("SDK secure-local provider setup controls", () => {
 		});
 	});
 
+	it("reports environment when a stored key command yields nothing, and stored when it yields a key", async () => {
+		process.env.MINIMAX_CODE_API_KEY = "env-key";
+		for (const [index, key] of ["!true", "!exit 3"].entries()) {
+			await auth.set("minimax-code", { type: "api_key", key });
+			expect(
+				await controls.execute("provider.preset.add", {
+					presetId: "minimax",
+					...(index > 0 ? { replace: true } : {}),
+				}),
+			).toMatchObject({ saved: true, credential: "environment" });
+			expect((await models())["minimax-code"]).toMatchObject({ apiKeyEnv: "MINIMAX_CODE_API_KEY" });
+		}
+		await auth.set("minimax-code", { type: "api_key", key: "!printf minimax-key-from-command" });
+		expect(await controls.execute("provider.preset.add", { presetId: "minimax", replace: true })).toMatchObject({
+			saved: true,
+			credential: "stored",
+		});
+		expect((await models())["minimax-code"]).toMatchObject({ credential: "store" });
+	});
+
+	it("reports unverified when an unresolved stored key command appears during an env-backed add", async () => {
+		process.env.MINIMAX_CODE_API_KEY = "env-key";
+		const peer = await AuthStorage.create(path.join(dir, "auth.db"));
+		restore.push(() => peer.close());
+		const originalReload = auth.reload.bind(auth);
+		let reads = 0;
+		const reload = spyOn(auth, "reload").mockImplementation(async () => {
+			if (++reads === 2) await peer.set("minimax-code", { type: "api_key", key: "!printf peer-command-key" });
+			await originalReload();
+		});
+		restore.push(() => reload.mockRestore());
+		expect(await controls.execute("provider.preset.add", { presetId: "minimax" })).toMatchObject({
+			saved: true,
+			credential: "unverified",
+		});
+	});
+
 	it("refuses query strings in endpoint input and leaves a query-bearing entry alone", async () => {
 		await expect(
 			controls.execute("provider.endpoint.set", {
