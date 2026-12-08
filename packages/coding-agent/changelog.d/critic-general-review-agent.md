@@ -1,0 +1,3 @@
+### Changed
+
+- Critic is now a general-purpose review agent capable of reviewing plans, code diffs/PRs, test suites, docs, and configs, rather than being plan-only. The re_review_ratchet rules remain scoped explicitly to consensus planning in ralplan, while critic's read-only review discipline applies across artifact types. Architect handles analysis/design; Critic is the adversarial verdict role.
