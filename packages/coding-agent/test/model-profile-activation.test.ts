@@ -15,6 +15,7 @@ import {
 	ModelProfileUnknownProviderError,
 	materializeActiveModelProfileAssignment,
 	materializeActiveModelProfileAssignments,
+	type PrepareModelProfileActivationOptions,
 	prepareModelProfileActivation,
 	publishPreparedModelProfileActivation,
 	resolveMaterializationProfileIdentity,
@@ -3554,11 +3555,11 @@ describe("model profile activation", () => {
 
 	async function prepareDefaultFailure(
 		profile: ModelProfileDefinition,
-		registry: ReturnType<typeof credentialFilteredRegistry>,
+		registry: PrepareModelProfileActivationOptions["modelRegistry"],
 	): Promise<unknown> {
 		return await prepareModelProfileActivation({
 			session: fakeSession(),
-			modelRegistry: registry as unknown as ModelRegistry,
+			modelRegistry: registry,
 			settings: Settings.isolated(),
 			profileName: profile.name,
 		}).then(
@@ -3566,6 +3567,35 @@ describe("model profile activation", () => {
 			(error: unknown) => error,
 		);
 	}
+
+	test("preserves authentication failures when a required default provider lacks credentials", async () => {
+		const profile: ModelProfileDefinition = {
+			name: "required-default-credentials",
+			requiredProviders: ["provider-b"],
+			modelMapping: { default: "provider-b/executor" },
+			source: "user",
+		};
+		const error = await prepareDefaultFailure(profile, credentialFilteredRegistry(profile, "provider-b"));
+		expect(error).toBeInstanceOf(ModelProfileCredentialError);
+		expect(error).toMatchObject({ code: "authentication_failed", providers: ["provider-b"] });
+	});
+
+	test("falls back from a credential-filtered default to an authenticated selector", async () => {
+		const profile: ModelProfileDefinition = {
+			name: "credential-filtered-fallback",
+			requiredProviders: [],
+			modelMapping: { default: ["provider-b/executor", "provider-a/default"] },
+			source: "user",
+		};
+		const session = fakeSession();
+		await activateModelProfile({
+			session,
+			modelRegistry: credentialFilteredRegistry(profile, "provider-b"),
+			settings: Settings.isolated(),
+			profileName: profile.name,
+		});
+		expect(session.model).toMatchObject({ provider: "provider-a", id: "default" });
+	});
 
 	test("reports credential-filtered optional defaults with provider ids, not selectors", async () => {
 		for (const defaultSelector of ["provider-b/executor:high", "provider-b/exec*"]) {
