@@ -21,3 +21,4 @@
 - Confined `search` and `find` on macOS walk in a worker sandboxed to the session root, so a path swapped for an outside symlink after the check is not followed.
 - Confined `read` of images, converted documents, archives, and `:conflicts`, `vim` buffer loads, archive rewrites through `write`, `generate_image` input images, and `telegram_send` read and write through the pinned walk instead of reopening the checked path by name.
 - SQLite reads and writes are refused in a confined session, because SQLite reopens the database by path outside the sandbox; `sqlite3` in the confined shell still works.
+- `--confine` is refused on Windows at launch instead of failing at the first shell command.

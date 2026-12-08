@@ -948,6 +948,8 @@ type OpenExistingSessionStrict = (
 export const BARE_RESUME_CONFLICT_ERROR =
 	"--resume without a session cannot be combined with --continue, --fork, or --no-session.";
 export const BARE_RESUME_INTERACTIVE_ERROR = "--resume requires an interactive terminal; use --resume <id>.";
+export const CONFINE_UNSUPPORTED_PLATFORM_ERROR =
+	"--confine is not supported on Windows: confined file access needs descriptor-pinned Unix file operations.";
 
 /** Resolves only the managed agent root needed for pre-consent picker inventory. */
 export function resolveManagedAgentDirForScope(_cwd: string): string {
@@ -2379,6 +2381,12 @@ export async function runRootCommand(
 	dropProjectSuppliedSessionOwnershipOverride(process.env, startupProjectEnvSnapshot());
 	const parsedArgs = parsed;
 	assertMasterLaunchArgs(parsedArgs);
+	// Refuse before any session exists: every confined file tool would fail on this platform.
+	if (parsedArgs.confine && process.platform === "win32") {
+		process.stderr.write(`${CONFINE_UNSUPPORTED_PLATFORM_ERROR}\n`);
+		if (!deps.suppressProcessExit) process.exitCode = 1;
+		return;
+	}
 	let initialThemeInitialized = false;
 	let autoChdirApplied = false;
 	let bareResumeSessionManager: SessionManager | undefined;
