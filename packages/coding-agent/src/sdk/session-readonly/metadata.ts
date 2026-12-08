@@ -350,18 +350,32 @@ function parseSessionListHeader(
 	if (extractStringProperty(firstLine, "type") !== "session") return undefined;
 	const id = extractStringProperty(firstLine, "id");
 	if (!id) return undefined;
+	const version = extractTopLevelIntegerProperty(firstLine, "version");
 	return {
 		type: "session",
 		id,
-		version: extractTopLevelIntegerProperty(firstLine, "version"),
+		version,
 		cwd: extractStringProperty(firstLine, "cwd"),
 		title: extractStringProperty(firstLine, "title"),
 		starred: inlineStarred,
 		starredPatchVersion,
 		parentSession: extractStringProperty(firstLine, "parentSession"),
 		timestamp: extractStringProperty(firstLine, "timestamp"),
-		filesystemScope: parseFilesystemScope(extractStringProperty(firstLine, "filesystemScope")),
+		filesystemScope: truncatedHeaderScope(version, extractStringProperty(firstLine, "filesystemScope"), firstLineEnd),
 	};
+}
+
+/**
+ * Scope of a header line cut off by the bounded list prefix. Only a confined transcript is
+ * written as v6, and `version` precedes `cwd` in every header, so a long cwd can push
+ * `filesystemScope` past the prefix of a v6 header; that header still lists as confined,
+ * never as an ordinary session. A complete v6 line without the scope stays unscoped, so
+ * the version check rejects it.
+ */
+function truncatedHeaderScope(version: unknown, scope: unknown, firstLineEnd: number): FilesystemScope | undefined {
+	const parsed = parseFilesystemScope(scope);
+	if (parsed || firstLineEnd !== -1) return parsed;
+	return version === CONFINED_SESSION_VERSION ? "cwd" : undefined;
 }
 
 function getSessionListWorkerCount(fileCount: number): number {

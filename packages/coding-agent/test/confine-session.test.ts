@@ -13,6 +13,7 @@ import {
 	CURRENT_SESSION_VERSION,
 	isSupportedSessionVersion,
 } from "../src/sdk/session-readonly/format";
+import { SESSION_LIST_PREFIX_BYTES } from "../src/sdk/session-readonly/metadata";
 import { sessionMatchesConfinement } from "../src/session/session-confinement";
 import { SessionManager, SessionManagerTestHooks } from "../src/session/session-manager";
 
@@ -324,6 +325,41 @@ describe("--confine session selection", () => {
 			}
 		} finally {
 			SessionManagerTestHooks.sessionContextBudgetBytesOverride = undefined;
+			await fs.rm(dir, { recursive: true, force: true });
+		}
+	});
+	it("lists a v6 transcript as confined when its long cwd pushes the scope past the list prefix", async () => {
+		const dir = await fs.mkdtemp(path.join(os.tmpdir(), "confine-long-header-"));
+		const file = path.join(dir, "long.jsonl");
+		const header = {
+			type: "session",
+			version: CONFINED_SESSION_VERSION,
+			id: "long-confined",
+			timestamp: "2025-01-01T00:00:00Z",
+			cwd: "",
+			filesystemScope: "cwd",
+		};
+		const fixedBytes = JSON.stringify(header).indexOf('"filesystemScope"');
+		// The scope key starts a few bytes before the 4 KiB list prefix ends, so its value is cut.
+		header.cwd = `/${"c".repeat(SESSION_LIST_PREFIX_BYTES - fixedBytes - 4)}`;
+		const headerLine = JSON.stringify(header);
+		const scopeAt = headerLine.indexOf('"filesystemScope"');
+		expect(scopeAt).toBeLessThan(SESSION_LIST_PREFIX_BYTES);
+		expect(scopeAt + '"filesystemScope":"cwd"'.length).toBeGreaterThan(SESSION_LIST_PREFIX_BYTES);
+		const message = {
+			type: "message",
+			id: "1",
+			parentId: null,
+			timestamp: "2025-01-01T00:00:01Z",
+			message: { role: "user", content: "hello", timestamp: 1 },
+		};
+		await fs.writeFile(file, `${headerLine}\n${JSON.stringify(message)}\n`);
+		try {
+			const [listed] = await SessionManager.list(header.cwd, dir);
+			expect(listed).toMatchObject({ id: "long-confined", filesystemScope: "cwd" });
+			expect(sessionMatchesConfinement(listed!, true)).toBe(true);
+			expect(sessionMatchesConfinement(listed!, false)).toBe(false);
+		} finally {
 			await fs.rm(dir, { recursive: true, force: true });
 		}
 	});
