@@ -469,6 +469,17 @@ export type RemoteOAuthCredential = Omit<OAuthCredential, "refresh"> & {
 	refresh: RemoteRefreshSentinel;
 };
 
+/**
+ * Wire projection of a stored credential for broker clients. The broker keeps the secrets it
+ * refreshes with: the refresh token becomes {@link REMOTE_REFRESH_SENTINEL}, and a DPoP-bound
+ * login's private key and nonce are not sent.
+ */
+function toSnapshotCredential(credential: AuthCredential): SnapshotCredential {
+	if (credential.type === "api_key") return credential;
+	const { dpopKey: _dpopKey, dpopNonce: _dpopNonce, ...rest } = credential;
+	return { ...rest, refresh: REMOTE_REFRESH_SENTINEL };
+}
+
 /** Discriminated credential payload as published by the broker. */
 export type SnapshotCredential = ApiKeyCredential | RemoteOAuthCredential;
 
@@ -4211,8 +4222,7 @@ export class AuthStorage {
 	#toSnapshotEntries(provider: string, stored: StoredAuthCredential[]): AuthCredentialSnapshotEntry[] {
 		return stored.map(entry => {
 			const persisted = entry.credential;
-			const redacted: SnapshotCredential =
-				persisted.type === "api_key" ? persisted : { ...persisted, refresh: REMOTE_REFRESH_SENTINEL };
+			const redacted = toSnapshotCredential(persisted);
 			return {
 				id: entry.id,
 				provider: entry.provider,
@@ -5095,6 +5105,8 @@ export class AuthStorage {
 			organizationId: credential.organizationId,
 			organizationName: credential.organizationName,
 			mcpBinding: credential.mcpBinding,
+			dpopKey: credential.dpopKey,
+			dpopNonce: credential.dpopNonce,
 		};
 	}
 
@@ -5112,6 +5124,8 @@ export class AuthStorage {
 			organizationId: refreshed.organizationId ?? credential.organizationId,
 			organizationName: refreshed.organizationName ?? credential.organizationName,
 			mcpBinding: credential.mcpBinding,
+			dpopKey: credential.dpopKey,
+			dpopNonce: refreshed.dpopNonce ?? credential.dpopNonce,
 		};
 	}
 
@@ -5175,6 +5189,8 @@ export class AuthStorage {
 				organizationId: next.organizationId ?? existing.organizationId,
 				organizationName: next.organizationName ?? existing.organizationName,
 				mcpBinding: next.mcpBinding ?? existing.mcpBinding,
+				dpopKey: next.dpopKey ?? existing.dpopKey,
+				dpopNonce: next.dpopNonce ?? existing.dpopNonce,
 			},
 			persist,
 		);
@@ -7009,6 +7025,8 @@ export class AuthStorage {
 								organizationId: claim.credential.organizationId,
 								organizationName: claim.credential.organizationName,
 								mcpBinding: claim.credential.mcpBinding,
+								dpopKey: claim.credential.dpopKey,
+								dpopNonce: claim.credential.dpopNonce,
 								persistedByLease: true,
 							};
 						}
@@ -7323,6 +7341,8 @@ export class AuthStorage {
 				organizationId: result.newCredentials.organizationId ?? selection.credential.organizationId,
 				organizationName: result.newCredentials.organizationName ?? selection.credential.organizationName,
 				mcpBinding: refreshedAuthority.mcpBinding,
+				dpopKey: refreshedAuthority.dpopKey ?? selection.credential.dpopKey,
+				dpopNonce: refreshedAuthority.dpopNonce ?? selection.credential.dpopNonce,
 			};
 			const updated = this.#replaceCredentialAt(
 				provider,
@@ -8049,8 +8069,7 @@ export class AuthStorage {
 		for (const [provider, stored] of this.#data) {
 			for (const entry of stored) {
 				const credential = entry.credential;
-				const redacted: SnapshotCredential =
-					credential.type === "api_key" ? credential : { ...credential, refresh: REMOTE_REFRESH_SENTINEL };
+				const redacted = toSnapshotCredential(credential);
 				entries.push({
 					id: entry.id,
 					provider,
@@ -8210,13 +8229,15 @@ export class AuthStorage {
 				organizationId: refreshed.organizationId ?? target.credential.organizationId,
 				organizationName: refreshed.organizationName ?? target.credential.organizationName,
 				mcpBinding: refreshed.mcpBinding,
+				dpopKey: refreshed.dpopKey ?? target.credential.dpopKey,
+				dpopNonce: refreshed.dpopNonce ?? target.credential.dpopNonce,
 			};
 			const stored = this.#replaceCredentialAt(provider, index, updated, !refreshed.persistedByLease, id);
 			const persisted = this.#store.listAuthCredentials(provider).find(entry => entry.id === id);
 			return {
 				id,
 				provider,
-				credential: { ...stored, refresh: REMOTE_REFRESH_SENTINEL },
+				credential: toSnapshotCredential(stored),
 				identityKey: resolveCredentialIdentityKey(provider, stored),
 				...(persisted?.revision === undefined ? {} : { revision: persisted.revision }),
 			};

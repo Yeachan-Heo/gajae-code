@@ -182,44 +182,56 @@ function csiEnd(bytes: string, start: number): number | undefined {
  * and keeps later frames renderable.
  */
 function stripTerminalEraseControls(bytes: string): string {
+	let nextEsc = bytes.indexOf("\x1b");
+	let nextCsi8 = bytes.indexOf("\x9b");
+	if (nextEsc === -1 && nextCsi8 === -1) return bytes;
+
 	let sanitized = "";
 	let spanStart = 0;
-	for (let index = 0; index < bytes.length; index += 1) {
-		const value = bytes.charCodeAt(index);
-		const isEscapeCsi = value === 0x1b && bytes.charCodeAt(index + 1) === 0x5b;
-		const isEightBitCsi = value === 0x9b;
-		if (value === 0x1b && index === bytes.length - 1) {
+	const length = bytes.length;
+	while (nextEsc !== -1 || nextCsi8 !== -1) {
+		const isEightBitCsi = nextCsi8 !== -1 && (nextEsc === -1 || nextCsi8 < nextEsc);
+		const index = isEightBitCsi ? nextCsi8 : nextEsc;
+		let resumeAt: number;
+		if (!isEightBitCsi && index === length - 1) {
 			sanitized += bytes.slice(spanStart, index);
-			spanStart = bytes.length;
+			spanStart = length;
 			break;
 		}
-		if (!isEscapeCsi && !isEightBitCsi) continue;
-
-		const start = isEightBitCsi ? index + 1 : index + 2;
-		const end = csiEnd(bytes, start);
-		if (end === undefined) {
-			// Drop the CSI introducer and its complete parameter/intermediate prefix.
-			// If an invalid delimiter follows, revisit it as ordinary text.
-			let next = start;
-			while (next < bytes.length) {
-				const nextValue = bytes.charCodeAt(next);
-				if (!CSI_PARAMETER(nextValue) && !CSI_INTERMEDIATE(nextValue)) break;
-				next += 1;
+		if (!isEightBitCsi && bytes.charCodeAt(index + 1) !== 0x5b) {
+			resumeAt = index + 1;
+		} else {
+			const start = isEightBitCsi ? index + 1 : index + 2;
+			const end = csiEnd(bytes, start);
+			if (end === undefined) {
+				// Drop the CSI introducer and its complete parameter/intermediate prefix.
+				// If an invalid delimiter follows, revisit it as ordinary text.
+				let next = start;
+				while (next < length) {
+					const nextValue = bytes.charCodeAt(next);
+					if (!CSI_PARAMETER(nextValue) && !CSI_INTERMEDIATE(nextValue)) break;
+					next += 1;
+				}
+				sanitized += bytes.slice(spanStart, index);
+				spanStart = next;
+				resumeAt = next;
+			} else {
+				const final = bytes.charCodeAt(end);
+				if (final === 0x4a || final === 0x4b) {
+					sanitized += bytes.slice(spanStart, index);
+					spanStart = end + 1;
+				}
+				resumeAt = end + 1;
 			}
-			sanitized += bytes.slice(spanStart, index);
-			spanStart = next;
-			index = next - 1;
-			continue;
 		}
-		const final = bytes.charCodeAt(end);
-		if (final === 0x4a || final === 0x4b) {
-			sanitized += bytes.slice(spanStart, index);
-			spanStart = end + 1;
-		}
-		index = end;
+		if (nextEsc !== -1 && nextEsc < resumeAt) nextEsc = bytes.indexOf("\x1b", resumeAt);
+		if (nextCsi8 !== -1 && nextCsi8 < resumeAt) nextCsi8 = bytes.indexOf("\x9b", resumeAt);
 	}
 	return spanStart === 0 ? bytes : sanitized + bytes.slice(spanStart);
 }
+
+/** @internal Exposed for differential unit tests and benchmarks. */
+export const __stripTerminalEraseControlsForTest = stripTerminalEraseControls;
 type InputListenerResult = { consume?: boolean; data?: string } | undefined;
 type InputListener = (data: string) => InputListenerResult;
 type PostRenderEmission = {
@@ -864,6 +876,7 @@ type TuiRenderCounterSnapshot = {
 	widthReflowVisibleWidthCalls: number;
 	kittyPlacementScanRows: number;
 	kittyPlacementReferenceRows: number;
+	eraseControlScanRows: number;
 	/** Rows copied into the frame while the render scope is layout-only. */
 	layoutAssemblyRows: number;
 	/** Off-screen prefix comparisons performed by a layout-only frame. */
@@ -1102,6 +1115,7 @@ export class TUI extends Container {
 				kittyPlacements: KittyPlacementReference[][];
 		  }
 		| undefined;
+	#childSafeLinesCache = new WeakMap<Component, { raw: string[]; safe: string[] }>();
 
 	/** Global callback for debug key (Shift+Ctrl+D). Called before input is forwarded to focused component. */
 	onDebug?: () => void;
@@ -1280,6 +1294,7 @@ export class TUI extends Container {
 		widthReflowVisibleWidthCalls: 0,
 		kittyPlacementScanRows: 0,
 		kittyPlacementReferenceRows: 0,
+		eraseControlScanRows: 0,
 		layoutAssemblyRows: 0,
 		layoutOffscreenPrefixCompares: 0,
 		layoutPrefixLineCopies: 0,
@@ -1294,6 +1309,7 @@ export class TUI extends Container {
 			widthReflowVisibleWidthCalls: 0,
 			kittyPlacementScanRows: 0,
 			kittyPlacementReferenceRows: 0,
+			eraseControlScanRows: 0,
 			layoutAssemblyRows: 0,
 			layoutOffscreenPrefixCompares: 0,
 			layoutPrefixLineCopies: 0,
@@ -1596,12 +1612,14 @@ export class TUI extends Container {
 	override removeChild(component: Component): void {
 		this.#invalidateFocusForRemovedTree(component);
 		super.removeChild(component);
+		this.#childSafeLinesCache.delete(component);
 		if (component === this.#viewportAnchorComponent) this.#viewportAnchorRenderCache = undefined;
 	}
 
 	override clear(): void {
 		for (const child of this.children) this.#invalidateFocusForRemovedTree(child);
 		super.clear();
+		this.#childSafeLinesCache = new WeakMap();
 		this.#viewportAnchorRenderCache = undefined;
 	}
 
@@ -5186,6 +5204,61 @@ export class TUI extends Container {
 		return { newLines: nextRendered, rawLines: nextRaw, diffStart: winTop, cursorPos };
 	}
 
+	/**
+	 * Memoize `stripTerminalEraseControls` per top-level child by immutable string
+	 * reference identity. Snapshotting `raw` ensures an in-place mutation to a
+	 * component's returned `string[]` array cannot bypass erase-control stripping,
+	 * while containers that rebuild `string[]` every frame still hit O(1) for
+	 * every unchanged prefix row.
+	 */
+	#sanitizeChildLines(child: Component, lines: string[]): string[] {
+		const prev = this.#childSafeLinesCache.get(child);
+		const count = lines.length;
+		if (prev !== undefined && prev.raw.length === count) {
+			let allUnchanged = true;
+			for (let i = 0; i < count; i += 1) {
+				if (lines[i] !== prev.raw[i]) {
+					allUnchanged = false;
+					break;
+				}
+			}
+			if (allUnchanged) return prev.safe;
+		}
+
+		const safe = new Array<string>(count);
+		const rawSnapshot = new Array<string>(count);
+		if (prev !== undefined) {
+			const prevRaw = prev.raw;
+			const prevSafe = prev.safe;
+			const shared = Math.min(count, prevRaw.length);
+			for (let i = 0; i < shared; i += 1) {
+				const line = lines[i]!;
+				rawSnapshot[i] = line;
+				if (line === prevRaw[i]) {
+					safe[i] = prevSafe[i]!;
+				} else {
+					TUI.#renderCounters.eraseControlScanRows += 1;
+					safe[i] = stripTerminalEraseControls(line);
+				}
+			}
+			for (let i = shared; i < count; i += 1) {
+				const line = lines[i]!;
+				rawSnapshot[i] = line;
+				TUI.#renderCounters.eraseControlScanRows += 1;
+				safe[i] = stripTerminalEraseControls(line);
+			}
+		} else {
+			for (let i = 0; i < count; i += 1) {
+				const line = lines[i]!;
+				rawSnapshot[i] = line;
+				TUI.#renderCounters.eraseControlScanRows += 1;
+				safe[i] = stripTerminalEraseControls(line);
+			}
+		}
+		this.#childSafeLinesCache.set(child, { raw: rawSnapshot, safe });
+		return safe;
+	}
+
 	#doRender(): void {
 		if (this.#stopped || !this.terminalAvailable) return;
 		const layoutSpareValid = this.#layoutSpareValid;
@@ -5261,7 +5334,7 @@ export class TUI extends Container {
 			const rendered = reuseCached
 				? cached.rendered
 				: safeRenderComponentWithViewportAnchors(child, width, "tui-child");
-			const safeLines = reuseCached ? cached.safeLines : rendered.lines.map(stripTerminalEraseControls);
+			const safeLines = reuseCached ? cached.safeLines : this.#sanitizeChildLines(child, rendered.lines);
 			const kittyPlacements = reuseCached
 				? cached.kittyPlacements
 				: TERMINAL.imageProtocol === ImageProtocol.Kitty

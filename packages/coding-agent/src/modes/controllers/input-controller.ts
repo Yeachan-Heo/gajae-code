@@ -1464,6 +1464,7 @@ export class InputController {
 	handleCtrlZ(): void {
 		// Set up handler to restore TUI when resumed
 		process.once("SIGCONT", () => {
+			this.ctx.statusLine?.invalidate?.();
 			this.ctx.ui.start();
 			this.ctx.ui.requestRender(true);
 		});
