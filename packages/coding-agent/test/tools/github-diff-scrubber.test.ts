@@ -1153,12 +1153,12 @@ describe("unified diff scrubber", () => {
 				...HEADER,
 				"@@ -1,5 +1,5 @@",
 				" line-before",
-				"-Authorization:",  // Old has header
+				"-Authorization:", // Old has header
 				"-  folded-secret", // Old has value (can be recognized as credential due to header above)
-				"+Authorization:",  // New also has it (should be same)
+				"+Authorization:", // New also has it (should be same)
 				"+  folded-secret",
 				" line-after",
-				"+unrelated",       // Unrelated addition makes newSideChanged=true
+				"+unrelated", // Unrelated addition makes newSideChanged=true
 				"",
 			].join("\n");
 
