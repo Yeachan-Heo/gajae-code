@@ -278,6 +278,27 @@ describe("compactCrashIndex", () => {
 		});
 	});
 
+	it("recovers a persisted multiline v1 Cookie record without a journal", async () => {
+		const paths = await tempPaths();
+		const message = "Cookie:\n  «redacted»\n  legacy-continuation";
+		const headline = `Error: ${message}`;
+		const stack = `${headline}\n    at recovered (packages/coding-agent/src/crash/recovery.ts:1:1)`;
+		// Frozen pre-folded-header normalizer output, not computed by the validator under test.
+		const fingerprint = "34f8a52849b75f53d848f038fc9bc2c8";
+		const id = recordId(203);
+		await fs.writeFile(
+			paths.crashLog,
+			`2026-08-11T12:00:00.000Z pid=1 [Uncaught Exception] ${headline}\n${stack}\n${formatCrashRecordMarker(fingerprint, 1, id)}\n\n`,
+		);
+		const index = await compactCrashIndex({ paths, now: NOW });
+		expect(index.signatures[fingerprint]).toMatchObject({
+			fpv: 1,
+			lifetimeCount: 1,
+			retainedCount: 1,
+			lastRecordId: id,
+		});
+	});
+
 	it("recovers lastAppendRecordId from log order rather than display-time lastSeen", async () => {
 		const paths = await tempPaths();
 		const newer = recoverableRecord(200, "same recovered class", "2026-08-11T12:00:00.000Z");

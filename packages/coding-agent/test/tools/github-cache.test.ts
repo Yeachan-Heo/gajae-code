@@ -788,6 +788,77 @@ describe("getOrFetchPr (gh-wired wrapper)", () => {
 });
 
 describe("Credential scrubbing in cached data", () => {
+	for (const [name, lines, secret] of [
+		[
+			"F1 shared context",
+			["-Authorization:", "+X-Note:", "   opaque-context-secret", "+token=other-secret"],
+			"opaque-context-secret",
+		],
+		["F2 omitted close", [" token: [", "   opaque-container-secret", "+other: safe"], "opaque-container-secret"],
+		[
+			"F2 omitted opener",
+			["   opaque-credential-value-123456789", "+other: safe"],
+			"opaque-credential-value-123456789",
+		],
+		["F3 physical Cookie", ["+Cookie:", "+opaque-session-secret", "+X-Other: safe"], "opaque-session-secret"],
+	] as const) {
+		it(`${name}: removes credentials from both persisted fields`, () => {
+			const diff = ["diff --git a/a b/a", "--- a/a", "+++ b/a", "@@ -20,3 +20,4 @@", ...lines, ""].join("\n");
+			putCached({
+				repo: TEST_REPO,
+				kind: "pr-diff",
+				number: 78,
+				includeComments: false,
+				payload: { unified: diff, files: [] },
+				rendered: diff,
+			});
+			const cached = getCached(TEST_REPO, "pr-diff", 78, false);
+			expect(cached).not.toBeNull();
+			expect(JSON.stringify(cached?.payload)).not.toContain(secret);
+			expect(cached?.rendered).not.toContain(secret);
+		});
+	}
+
+	it("F5 preserves ordinary long filenames in cache metadata and headers", () => {
+		const filename = "VeryLongGeneratedClassNameForMyAwesomeProject.ts";
+		const diff = `diff --git a/${filename} b/${filename}\n--- a/${filename}\n+++ b/${filename}\n@@ -1 +1 @@\n-old\n+new\n`;
+		putCached({
+			repo: TEST_REPO,
+			kind: "pr-diff",
+			number: 79,
+			includeComments: false,
+			payload: { unified: diff, files: [{ path: filename, oldPath: filename }] },
+			rendered: diff,
+		});
+		const cached = getCached(TEST_REPO, "pr-diff", 79, false);
+		expect(cached?.rendered).toContain(filename);
+		expect(cached?.payload).toMatchObject({ files: [{ path: filename, oldPath: filename }] });
+	});
+
+	it("F6 cache miss and hit preserve Authorization source labels and ordinary partial-hunk code", async () => {
+		const diff =
+			"diff --git a/source.ts b/source.ts\n--- a/source.ts\n+++ b/source.ts\n@@ -20,0 +20,6 @@\n+Authorization:\n+  doSomething();\n+  return result;\n+  short\n+  12345\n+  // ordinary comment\n";
+		const fetchFresh = vi.fn(async () => ({
+			payload: { unified: diff, files: [] },
+			rendered: diff,
+			sourceUrl: "url",
+		}));
+		const options = {
+			repo: TEST_REPO,
+			kind: "pr-diff" as const,
+			number: 80,
+			includeComments: false,
+			settings: Settings.isolated({}),
+			fetchFresh,
+		};
+		const miss = await getOrFetchView(options);
+		const hit = await getOrFetchView(options);
+		expect(fetchFresh).toHaveBeenCalledTimes(1);
+		expect(miss.rendered).toBe(diff);
+		expect(hit.rendered).toBe(diff);
+		expect(hit.payload).toEqual(miss.payload);
+	});
+
 	it("[P2] scrubs path fields in cached diff metadata", () => {
 		// Sensitive filenames should be scrubbed from cached file metadata
 		const credentialPath = "src/secret-api-key.json";

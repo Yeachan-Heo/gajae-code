@@ -621,14 +621,9 @@ function redactAccumulatedContentWithState(
 			const newIdx = newProjectionMap.get(i);
 
 			if (oldIdx !== undefined && newIdx !== undefined) {
-				if (!oldSideChanged && !newSideChanged) {
-					// Neither side changed: use original
-					redactedContent = info.content;
-				} else if (oldSideChanged || newSideChanged) {
-					// Conservatively merge: if either side changed, use a redacted version (Finding 2)
-					// For context lines, old and new should produce identical redaction, but use new if available
-					redactedContent = newSideChanged ? newRedactedLines[newIdx] : oldRedactedLines[oldIdx];
-				}
+				// A change elsewhere in a projection says nothing about this shared line.
+				redactedContent =
+					oldRedactedLines[oldIdx] !== info.content ? oldRedactedLines[oldIdx] : newRedactedLines[newIdx];
 			}
 		} else if (prefix === "-") {
 			// Deleted line: appears in old projection only
@@ -653,6 +648,14 @@ function redactAccumulatedContentWithState(
 		}
 
 		result.push({ ...info, content: redactedContent });
+	}
+
+	// A partial hunk may omit a credential's key and opening delimiter entirely.
+	// Fail closed for indented opaque scalar values, not statements, short words, or numbers.
+	for (const info of result) {
+		if (/^[ \t]+(?=[A-Za-z0-9+/_=-]{20,},?$)(?=.*[A-Za-z])(?=.*[0-9+/_=-])[A-Za-z0-9+/_=-]+,?$/.test(info.content)) {
+			info.content = "«redacted»";
+		}
 	}
 
 	// Update state based on bracket tracking and post-process redacted lines for incomplete containers
@@ -796,6 +799,8 @@ function redactAccumulatedContentWithState(
 		if (/^\s*["']/.test(content)) return true;
 		// Check if line contains a colon followed by whitespace or bracket (YAML/JSON key-value)
 		if (/:(?:\s|$|\{|\[)/.test(content)) return true;
+		// Bare scalar members in an incomplete container have no quote or key.
+		if (/^\s+[A-Za-z0-9+/_=-]+,?\s*$/.test(content)) return true;
 		return false;
 	};
 

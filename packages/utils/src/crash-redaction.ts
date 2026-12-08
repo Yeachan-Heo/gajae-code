@@ -179,7 +179,9 @@ const V1_CREDENTIAL_REDACTION_RULES = createCredentialRedactionRules(
 	CREDENTIAL_CAMEL_SIMPLE_SUFFIXES_V1,
 );
 // Match Cookie headers preceded by non-credential-char OR literal escaped newline (serialized form).
-// This pattern is byte-identical to dev for crash fingerprints.
+// Historical whitespace behavior is immutable for v1 crash fingerprints.
+const COOKIE_VALUE_PATTERN_V1 =
+	/(?:(?<![A-Za-z0-9_-])|(?<=\\n))((?:[A-Za-z0-9][A-Za-z0-9_-]*[_-])?cookies?\s*[:=]\s*)((?:(?!\\+n|\\+r\\+n)[^\r\n])*)/gi;
 const COOKIE_VALUE_PATTERN =
 	/(?:(?<![A-Za-z0-9_-])|(?<=\\n))((?:[A-Za-z0-9][A-Za-z0-9_-]*[_-])?cookies?[ \t]*[:=][ \t]*)((?:(?!\\+n|\\+r\\+n)[^\r\n])*)/gi;
 // Also match physical newlines for line-preserving mode (where text has actual newline chars)
@@ -456,10 +458,12 @@ function redactCrashSecretsWithRules(text: string, rules: CredentialRedactionRul
 		// whitespace-separated diagnostic assignment so the narrower rules can scrub
 		// it independently without losing useful context after the cookie.
 		if (redacted.length >= 7 && COOKIE_CANDIDATE_PATTERN.test(redacted)) {
-			redacted = redacted.replace(COOKIE_VALUE_PATTERN, (_match: string, prefix: string, value: string) =>
-				parseCredentialYamlBlockScalarHeader(_match) === undefined
-					? `${prefix}«redacted»${cookieDiagnosticSuffix(value)}`
-					: _match,
+			redacted = redacted.replace(
+				rules === V1_CREDENTIAL_REDACTION_RULES ? COOKIE_VALUE_PATTERN_V1 : COOKIE_VALUE_PATTERN,
+				(_match: string, prefix: string, value: string) =>
+					parseCredentialYamlBlockScalarHeader(_match) === undefined
+						? `${prefix}«redacted»${cookieDiagnosticSuffix(value)}`
+						: _match,
 			);
 		}
 		if (
@@ -471,7 +475,10 @@ function redactCrashSecretsWithRules(text: string, rules: CredentialRedactionRul
 		}
 		if (hasColon && redacted.length >= 6 && AUTH_LABEL_CANDIDATE_PATTERN.test(redacted)) {
 			redacted = redacted.replace(CREDENTIAL_AUTHORIZATION_VALUE_PATTERN, (_match: string, prefix: string) =>
-				parseCredentialYamlBlockScalarHeader(_match) === undefined ? `${prefix}«redacted»` : _match,
+				parseCredentialYamlBlockScalarHeader(_match) !== undefined ||
+				(rules !== V1_CREDENTIAL_REDACTION_RULES && isSourceLabelValue(_match, prefix))
+					? _match
+					: `${prefix}«redacted»`,
 			);
 		}
 		// Escaped delimiters support JSON nested in diagnostic strings. Quoted scalar
@@ -492,7 +499,10 @@ function redactCrashSecretsWithRules(text: string, rules: CredentialRedactionRul
 					(_match: string, prefix: string, open: string) => `${prefix}${open}«redacted»`,
 				);
 			}
-			redacted = redacted.replace(rules.valuePattern, redactCredentialValue);
+			redacted = redacted.replace(
+				rules.valuePattern,
+				rules === V1_CREDENTIAL_REDACTION_RULES ? redactCredentialValue : redactCredentialValuePreservingSource,
+			);
 		}
 		if (rules.camelAssignmentCandidatePattern.test(redacted)) {
 			if (redacted.indexOf("\\`") !== -1) {
@@ -506,7 +516,10 @@ function redactCrashSecretsWithRules(text: string, rules: CredentialRedactionRul
 					(_match: string, prefix: string, open: string) => `${prefix}${open}«redacted»`,
 				);
 			}
-			redacted = redacted.replace(rules.camelValuePattern, redactCredentialValue);
+			redacted = redacted.replace(
+				rules.camelValuePattern,
+				rules === V1_CREDENTIAL_REDACTION_RULES ? redactCredentialValue : redactCredentialValuePreservingSource,
+			);
 		}
 	}
 	// Keep dev's literal session-id cookie variants, which are not credential labels.
@@ -519,6 +532,21 @@ function redactCrashSecretsWithRules(text: string, rules: CredentialRedactionRul
 	// Bare AWS secret access keys have no label; require `/` or `+` to avoid
 	// masking a 40-character alphanumeric diagnostic token.
 	return redactBareAwsSecretKeys(redacted);
+}
+
+function isSourceStatement(content: string): boolean {
+	return /^(?:const|let|var|return|throw|if|for|while|import|export)\s|^[\w.$]+\s*\(/.test(content.trim());
+}
+
+function isSourceLabelValue(match: string, prefix: string): boolean {
+	return /^\s*Authorization:[ \t]*\n/i.test(prefix) && isSourceStatement(match.slice(prefix.length));
+}
+
+function redactCredentialValuePreservingSource(...args: Parameters<typeof redactCredentialValue>): string {
+	const [match, prefix] = args;
+	if (isSourceLabelValue(match, prefix)) return match;
+	if (/^[[{]\s*$/.test(match.slice(prefix.length))) return match;
+	return redactCredentialValue(...args);
 }
 
 function redactCredentialValue(
@@ -610,11 +638,6 @@ function redactCredentialValue(
 	}
 	if (unclosedBacktickQuoted !== undefined && unclosedBacktickOpen !== undefined) {
 		return `${prefix}${unclosedBacktickOpen}«redacted»`;
-	}
-	// Skip bare opening brackets at end of line (structural, not a credential value).
-	// This can occur in preserving-line mode where container brackets are preserved on separate lines.
-	if (/^[[{]\s*$/.test(value)) {
-		return _match;
 	}
 	return `${prefix}«redacted»`;
 }
@@ -956,7 +979,9 @@ function redactCrashSecretsWithRulesPreservingLines(text: string, rules: Credent
 		redacted,
 		CREDENTIAL_AUTHORIZATION_VALUE_PATTERN,
 		(_match: string, prefix: string) =>
-			parseCredentialYamlBlockScalarHeader(_match) === undefined ? `${prefix}«redacted»` : _match,
+			parseCredentialYamlBlockScalarHeader(_match) !== undefined || isSourceLabelValue(_match, prefix)
+				? _match
+				: `${prefix}«redacted»`,
 	);
 
 	if (rules.assignmentCandidatePattern.test(redacted)) {
@@ -971,7 +996,7 @@ function redactCrashSecretsWithRulesPreservingLines(text: string, rules: Credent
 			rules.escapedBacktickUnclosedPattern,
 			(_match: string, prefix: string, open: string) => `${prefix}${open}«redacted»`,
 		);
-		redacted = replacePreservingLines(redacted, rules.valuePattern, redactCredentialValue);
+		redacted = replacePreservingLines(redacted, rules.valuePattern, redactCredentialValuePreservingSource);
 	}
 	if (rules.camelAssignmentCandidatePattern.test(redacted)) {
 		redacted = replacePreservingLines(
@@ -985,7 +1010,7 @@ function redactCrashSecretsWithRulesPreservingLines(text: string, rules: Credent
 			rules.camelEscapedBacktickUnclosedPattern,
 			(_match: string, prefix: string, open: string) => `${prefix}${open}«redacted»`,
 		);
-		redacted = replacePreservingLines(redacted, rules.camelValuePattern, redactCredentialValue);
+		redacted = replacePreservingLines(redacted, rules.camelValuePattern, redactCredentialValuePreservingSource);
 	}
 	redacted = replacePreservingLines(
 		redacted,
@@ -1051,6 +1076,11 @@ function redactFoldedHeaders(text: string, rules: CredentialRedactionRules): str
 					const continuationMatch = continuationLine.match(/^([+-]?)(\s+)(.*)$/);
 					if (continuationMatch) {
 						const [, diffPrefix, indent, content] = continuationMatch;
+						// A JavaScript/TypeScript label is not a serialized credential header.
+						// Preserve recognizable statements while retaining opaque folded values.
+						if (/^authorization$/i.test(trimmedHeader) && isSourceStatement(content)) {
+							break;
+						}
 						// Check if this line opens a container (bracket)
 						if (content.trim() === "[" || content.trim() === "{") {
 							// This line opens a container; preserve the line and redact contents
