@@ -8,11 +8,31 @@ import {
 	confinedShellContainer,
 	confinedShellEnv,
 	confineSandboxProfile,
+	removeStaleConfinedShellContainers,
 	sandboxedShellCommand,
 } from "../src/tools/confine-sandbox";
 import { createSteerHarness, ptyTurnContext } from "./helpers/steer-fold-harness";
 
 describe("--confine shell sandbox", () => {
+	it("removes container parents of dead processes only", async () => {
+		const tmpdir = await fs.mkdtemp(path.join(os.tmpdir(), "confine-containers-"));
+		try {
+			const exited = Bun.spawn(["true"]);
+			await exited.exited;
+			const dead = path.join(tmpdir, `gjc-confine-${exited.pid}-dead`);
+			const own = path.join(tmpdir, `gjc-confine-${process.pid}-own`);
+			const live = path.join(tmpdir, `gjc-confine-${process.ppid}-live`);
+			const unrelated = path.join(tmpdir, "gjc-confine-unrelated");
+			for (const dir of [dead, own, live, unrelated])
+				await fs.mkdir(path.join(dir, "c-1", "home"), { recursive: true });
+			removeStaleConfinedShellContainers(tmpdir);
+			expect((await fs.readdir(tmpdir)).sort()).toEqual(
+				[own, live, unrelated].map(dir => path.basename(dir)).sort(),
+			);
+		} finally {
+			await fs.rm(tmpdir, { recursive: true, force: true });
+		}
+	});
 	it("quotes a root containing spaces in the sandbox profile", () => {
 		const root = path.join(os.tmpdir(), "My Project");
 		expect(confineSandboxProfile(root, confinedShellContainer(root))).toContain("My Project");

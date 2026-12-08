@@ -26,4 +26,5 @@
 - `--confine` is refused on Windows at launch instead of failing at the first shell command.
 - A confined transcript whose long cwd pushes its scope past the session-list prefix is still listed as confined, so confined `--continue` and `--resume` find it.
 - Confined `search` streams matches from the sandboxed worker as they are found instead of after the walk ends.
+- Shell container directories a killed gjc process left in the temp directory are removed when the next process creates its own.
 - A rejected sandbox profile in the confined walk worker reports the reason `sandbox_init` gave.

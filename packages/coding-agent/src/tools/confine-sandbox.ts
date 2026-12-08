@@ -23,16 +23,58 @@ postmortem.register("confine-sandbox:containers", () => {
 	containers.clear();
 });
 
+/** `gjc-confine-<pid>-<random>`: the container parent of the gjc process `<pid>`. */
+const CONTAINER_PARENT_PATTERN = /^gjc-confine-(\d+)-[^/]+$/;
+
+function pidAlive(pid: number): boolean {
+	try {
+		process.kill(pid, 0);
+		return true;
+	} catch (error) {
+		return (error as NodeJS.ErrnoException).code === "EPERM";
+	}
+}
+
+/**
+ * Remove container parents left by gjc processes that died without running their
+ * postmortem (a hard kill). A parent whose pid is alive, including a reused pid, stays.
+ */
+export function removeStaleConfinedShellContainers(tmpdir: string): void {
+	let names: string[];
+	try {
+		names = fs.readdirSync(tmpdir);
+	} catch {
+		return;
+	}
+	for (const name of names) {
+		const pid = Number(CONTAINER_PARENT_PATTERN.exec(name)?.[1]);
+		if (!Number.isSafeInteger(pid) || pid <= 0 || pid === process.pid || pidAlive(pid)) continue;
+		const stale = path.join(tmpdir, name);
+		try {
+			const stat = fs.lstatSync(stale);
+			if (!stat.isDirectory() || stat.uid !== process.getuid?.()) continue;
+			fs.rmSync(stale, { recursive: true, force: true });
+		} catch {
+			// Another process removed it first, or it is not ours to remove.
+		}
+	}
+}
+
 /**
  * The container directories for `root`, created on first use and removed when the
  * process exits. Every command of a session shares them, the way commands in one
- * container share its filesystem.
+ * container share its filesystem. Parents a killed process left behind are removed
+ * when the next process creates its own.
  */
 export function confinedShellContainer(root: string): ConfinedShellContainer {
 	const key = path.resolve(root);
 	let container = containers.get(key);
 	if (container) return container;
-	containerParent ??= fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), "gjc-confine-"));
+	if (!containerParent) {
+		const tmpdir = fs.realpathSync(os.tmpdir());
+		removeStaleConfinedShellContainers(tmpdir);
+		containerParent = fs.mkdtempSync(path.join(tmpdir, `gjc-confine-${process.pid}-`));
+	}
 	const dir = fs.mkdtempSync(path.join(containerParent, "c-"));
 	container = { home: path.join(dir, "home"), tmp: path.join(dir, "tmp") };
 	fs.mkdirSync(container.home, { mode: 0o700 });
