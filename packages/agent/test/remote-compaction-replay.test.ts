@@ -273,8 +273,50 @@ describe("re-expand trailing remote compaction", () => {
 			contextWindow: 100000,
 		});
 		expect(prep).toBeDefined();
-		// The critical fix: the trailing compaction's summary must be preserved as previousSummary
 		expect(prep?.previousSummary).toBe(trailingCompactionSummary);
+	});
+
+	test("prepares re-expansion with trailing summary and preserved provider data", () => {
+		const claude = getBundledModel("anthropic", "claude-sonnet-4-5");
+		if (!claude) throw new Error("Expected Claude model to exist");
+
+		// Build entries with a message history
+		const messages = buildEntries();
+		const trailingCompactionSummary =
+			"Important context from previous summarization: User discussed project architecture and implementation details.";
+
+		// Create a trailing OpenAI remote compaction
+		const trailing: SessionEntry[] = [
+			...messages,
+			{
+				type: "compaction",
+				id: "comp1",
+				parentId: messages[messages.length - 1].id ?? null,
+				timestamp,
+				summary: trailingCompactionSummary,
+				firstKeptEntryId: "u0",
+				tokensBefore: 10000,
+				preserveData: withOpenAiRemoteCompactionPreserveData(undefined, {
+					provider: "openai",
+					replacementHistory: [],
+					compactionItem: {
+						type: "compaction",
+						encrypted_content: "encrypted_data",
+					},
+				}),
+			} as CompactionEntry,
+		];
+
+		// Claude cannot replay the OpenAI compaction, so it triggers re-expansion
+		const prep = prepareCompaction(trailing, DEFAULT_COMPACTION_SETTINGS, {
+			activeModel: claude,
+			contextWindow: 100000,
+		});
+		expect(prep).toBeDefined();
+
+		expect(prep?.previousSummary).toBe(trailingCompactionSummary);
+		expect(prep?.previousPreserveData).toEqual((trailing.at(-1) as CompactionEntry).preserveData);
+		expect(prep?.messagesToSummarize.length).toBeGreaterThan(0); // Has messages to summarize
 	});
 
 	test("prepares re-expansion with the trailing summary instead of an older summary", () => {
