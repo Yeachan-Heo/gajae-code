@@ -585,7 +585,7 @@ export interface ExtensionContext {
 	sdkBindings?(): readonly string[];
 
 	/** Gracefully shutdown and exit. */
-	shutdown(): void;
+	shutdown(): Promise<void>;
 	/** Get the current effective system prompt. */
 	getSystemPrompt(): string[];
 	/** @deprecated Use hasPendingMessages() instead */
@@ -1714,7 +1714,7 @@ export interface ExtensionContextActions {
 	getActiveTools?: () => string[];
 	getAllTools?: () => string[];
 	resolveTool?: (name: string) => Pick<Tool, "safeSummary" | "safeSummaryFields"> | undefined;
-	shutdown: () => void;
+	shutdown: () => Promise<void>;
 	getContextUsage: () => ContextUsage | undefined;
 	compact: (instructionsOrOptions?: string | CompactOptions) => Promise<void>;
 	getSystemPrompt: () => string[];
