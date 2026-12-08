@@ -1,5 +1,7 @@
 // Vendored from oh-my-pi (MIT) crates/pi-diff/src/lib.rs @
-// a85bd5228d9f0f619deade1db78fa49420a721e1 Local modifications: none.
+// a85bd5228d9f0f619deade1db78fa49420a721e1 Local modifications: flat
+// `ComponentNode` arena in Myers diff, inline `FxHasher` for token interning,
+// and zero-copy slice word tokenization.
 
 //! jsdiff-compatible diff primitives without an FFI dependency.
 //!
@@ -8,10 +10,16 @@
 //! operate on JavaScript code units, while UTF-8 line helpers serve native Rust
 //! callers with the same token and run semantics.
 
-use std::{collections::HashMap, hash::Hash, rc::Rc};
+use std::{
+	collections::HashMap,
+	hash::{BuildHasherDefault, Hash, Hasher},
+};
 
 /// UTF-16 code unit for `\n`.
 const LF: u16 = 0x000a;
+
+/// Sentinel index for the empty component chain head in [`ComponentNode`].
+const NONE_NODE: u32 = u32::MAX;
 
 /// A run of tokens sharing one edit classification, in forward order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -24,43 +32,75 @@ pub struct Run {
 	pub removed: bool,
 }
 
-struct Component {
-	count:   usize,
+#[derive(Clone, Copy)]
+struct ComponentNode {
+	count:   u32,
+	prev:    u32,
 	added:   bool,
 	removed: bool,
-	prev:    Option<Rc<Self>>,
 }
 
 /// Frontier state for one diagonal: furthest old-position reached plus the
-/// component chain that got there.
+/// component chain head index in the Myers arena.
+#[derive(Clone, Copy)]
 struct PathState {
 	old_pos: isize,
-	last:    Option<Rc<Component>>,
+	last:    u32,
+}
+
+impl PathState {
+	const EMPTY: Self = Self { old_pos: isize::MIN, last: NONE_NODE };
+
+	#[inline]
+	const fn is_present(self) -> bool {
+		self.old_pos != isize::MIN
+	}
+}
+
+#[inline]
+fn push_node(arena: &mut Vec<ComponentNode>, node: ComponentNode) -> u32 {
+	assert!(arena.len() < NONE_NODE as usize, "Myers diff arena exceeded u32::MAX nodes");
+	let idx = arena.len() as u32;
+	arena.push(node);
+	idx
 }
 
 /// Extend `path` along its diagonal while tokens match, recording the common
 /// run. Returns the new-token position (mirrors jsdiff `extractCommon`).
-fn extract_common(path: &mut PathState, new: &[u32], old: &[u32], diagonal: isize) -> isize {
-	let new_len = new.len() as isize;
-	let old_len = old.len() as isize;
+#[inline]
+fn extract_common(
+	path: &mut PathState,
+	new: &[u32],
+	old: &[u32],
+	diagonal: isize,
+	arena: &mut Vec<ComponentNode>,
+) -> isize {
 	let mut old_pos = path.old_pos;
 	let mut new_pos = old_pos - diagonal;
-	let mut common = 0usize;
-	while new_pos + 1 < new_len
-		&& old_pos + 1 < old_len
-		&& old[(old_pos + 1) as usize] == new[(new_pos + 1) as usize]
-	{
-		new_pos += 1;
-		old_pos += 1;
-		common += 1;
-	}
-	if common > 0 {
-		path.last = Some(Rc::new(Component {
-			count:   common,
-			added:   false,
-			removed: false,
-			prev:    path.last.take(),
-		}));
+	let old_start = (old_pos + 1) as usize;
+	let new_start = (new_pos + 1) as usize;
+	let limit = old
+		.len()
+		.saturating_sub(old_start)
+		.min(new.len().saturating_sub(new_start));
+	if limit > 0 {
+		let old_tail = &old[old_start..old_start + limit];
+		let new_tail = &new[new_start..new_start + limit];
+		let mut common = 0usize;
+		while common < limit && old_tail[common] == new_tail[common] {
+			common += 1;
+		}
+		if common > 0 {
+			old_pos += common as isize;
+			new_pos += common as isize;
+			let count = u32::try_from(common).expect("common run length exceeded u32::MAX");
+			path.last = push_node(arena, ComponentNode {
+				count,
+				prev: path.last,
+				added: false,
+				removed: false,
+			});
+		}
 	}
 	path.old_pos = old_pos;
 	new_pos
@@ -68,36 +108,36 @@ fn extract_common(path: &mut PathState, new: &[u32], old: &[u32], diagonal: isiz
 
 /// Branch from `path` with one added or removed token (mirrors jsdiff
 /// `addToPath`, which merges into the previous component when the edit kind
-/// repeats).
-fn add_to_path(path: &PathState, added: bool, removed: bool, old_pos_inc: isize) -> PathState {
-	match &path.last {
-		Some(last) if last.added == added && last.removed == removed => PathState {
-			old_pos: path.old_pos + old_pos_inc,
-			last:    Some(Rc::new(Component {
-				count: last.count + 1,
-				added,
-				removed,
-				prev: last.prev.clone(),
-			})),
-		},
-		_ => PathState {
-			old_pos: path.old_pos + old_pos_inc,
-			last:    Some(Rc::new(Component { count: 1, added, removed, prev: path.last.clone() })),
-		},
-	}
+/// repeats). Always pushes a fresh arena node so shared diagonal prefixes stay
+/// immutable.
+#[inline]
+fn add_to_path(
+	path: PathState,
+	added: bool,
+	removed: bool,
+	old_pos_inc: isize,
+	arena: &mut Vec<ComponentNode>,
+) -> PathState {
+	let node = if path.last == NONE_NODE {
+		ComponentNode { count: 1, prev: NONE_NODE, added, removed }
+	} else {
+		let last = arena[path.last as usize];
+		if last.added == added && last.removed == removed {
+			ComponentNode { count: last.count + 1, prev: last.prev, added, removed }
+		} else {
+			ComponentNode { count: 1, prev: path.last, added, removed }
+		}
+	};
+	PathState { old_pos: path.old_pos + old_pos_inc, last: push_node(arena, node) }
 }
 
 /// Convert the winning component chain into forward-ordered runs.
-fn build_runs(last: Option<Rc<Component>>) -> Vec<Run> {
+fn build_runs(arena: &[ComponentNode], mut cursor: u32) -> Vec<Run> {
 	let mut runs = Vec::new();
-	let mut cursor = last.as_deref();
-	while let Some(component) = cursor {
-		runs.push(Run {
-			count:   component.count as u32,
-			added:   component.added,
-			removed: component.removed,
-		});
-		cursor = component.prev.as_deref();
+	while cursor != NONE_NODE {
+		let node = arena[cursor as usize];
+		runs.push(Run { count: node.count, added: node.added, removed: node.removed });
+		cursor = node.prev;
 	}
 	runs.reverse();
 	runs
@@ -109,69 +149,90 @@ fn build_runs(last: Option<Rc<Component>>) -> Vec<Run> {
 pub fn myers_diff(old: &[u32], new: &[u32]) -> Vec<Run> {
 	let old_len = old.len() as isize;
 	let new_len = new.len() as isize;
-	let max_edit = old_len + new_len;
-	let offset = max_edit + 1;
-	let mut best: Vec<Option<PathState>> = Vec::new();
-	best.resize_with((2 * max_edit + 3) as usize, || None);
 
-	// Seed edit length 0: the content may start with common tokens.
-	let mut seed = PathState { old_pos: -1, last: None };
-	let seed_new_pos = extract_common(&mut seed, new, old, 0);
-	if seed.old_pos + 1 >= old_len && seed_new_pos + 1 >= new_len {
-		return build_runs(seed.last);
+	// Seed edit length 0: the content may start (or finish) with common tokens.
+	let seed_limit = old.len().min(new.len());
+	let mut seed_common = 0usize;
+	while seed_common < seed_limit && old[seed_common] == new[seed_common] {
+		seed_common += 1;
 	}
-	best[offset as usize] = Some(seed);
+	if seed_common == old.len() && seed_common == new.len() {
+		return if seed_common == 0 {
+			Vec::new()
+		} else {
+			let count = u32::try_from(seed_common).expect("common run length exceeded u32::MAX");
+			vec![Run { count, added: false, removed: false }]
+		};
+	}
+
+	let max_edit = old_len + new_len;
+	let mut arena = Vec::with_capacity((old.len() + new.len()).min(4096));
+	let mut seed = PathState { old_pos: seed_common as isize - 1, last: NONE_NODE };
+	if seed_common > 0 {
+		let count = u32::try_from(seed_common).expect("common run length exceeded u32::MAX");
+		seed.last = push_node(&mut arena, ComponentNode {
+			count,
+			prev: NONE_NODE,
+			added: false,
+			removed: false,
+		});
+	}
+
+	let mut half_cap = (max_edit + 1).min(256) as usize;
+	let mut best = vec![PathState::EMPTY; 2 * half_cap + 1];
+	let mut offset = half_cap as isize;
+	best[offset as usize] = seed;
 
 	let mut min_diagonal = isize::MIN;
 	let mut max_diagonal = isize::MAX;
 	let mut edit_length: isize = 1;
 	while edit_length <= max_edit {
-		let mut diagonal = min_diagonal.max(-edit_length);
+		let lo_diag = min_diagonal.max(-edit_length);
+		let hi_diag = max_diagonal.min(edit_length);
+		if lo_diag <= hi_diag {
+			let needed_half = ((-lo_diag + 1).max(hi_diag + 1)) as usize;
+			if needed_half > half_cap {
+				let mut new_half = half_cap * 2;
+				while new_half < needed_half {
+					new_half *= 2;
+				}
+				new_half = new_half.min((max_edit + 1) as usize);
+				let shift = new_half - half_cap;
+				let mut grown = vec![PathState::EMPTY; 2 * new_half + 1];
+				grown[shift..shift + best.len()].copy_from_slice(&best);
+				best = grown;
+				half_cap = new_half;
+				offset = new_half as isize;
+			}
+		}
+
+		let mut diagonal = lo_diag;
 		while diagonal <= max_diagonal.min(edit_length) {
 			let idx = (diagonal + offset) as usize;
-			let remove_path = best[idx - 1].take();
-			let add_path_old_pos = best[idx + 1].as_ref().map(|path| path.old_pos);
-			let can_add = add_path_old_pos.is_some_and(|old_pos| {
-				let add_new_pos = old_pos - diagonal;
+			let remove_path = best[idx - 1];
+			best[idx - 1] = PathState::EMPTY;
+			let add_path = best[idx + 1];
+			let can_add = add_path.is_present() && {
+				let add_new_pos = add_path.old_pos - diagonal;
 				add_new_pos >= 0 && add_new_pos < new_len
-			});
-			let can_remove = remove_path
-				.as_ref()
-				.is_some_and(|path| path.old_pos + 1 < old_len);
+			};
+			let can_remove = remove_path.is_present() && remove_path.old_pos + 1 < old_len;
 			if !can_add && !can_remove {
-				best[idx] = None;
+				best[idx] = PathState::EMPTY;
 				diagonal += 2;
 				continue;
 			}
 
 			// Branch from the prior path whose old-text position is furthest
 			// along, preferring the insertion path on ties (jsdiff order).
-			let mut base_path = if !can_remove
-				|| (can_add
-					&& remove_path.as_ref().is_some_and(|path| {
-						add_path_old_pos.is_some_and(|add_old| path.old_pos < add_old)
-					})) {
-				add_to_path(
-					best[idx + 1]
-						.as_ref()
-						.expect("canAdd implies a live addPath"),
-					true,
-					false,
-					0,
-				)
+			let mut base_path = if !can_remove || (can_add && remove_path.old_pos < add_path.old_pos) {
+				add_to_path(add_path, true, false, 0, &mut arena)
 			} else {
-				add_to_path(
-					remove_path
-						.as_ref()
-						.expect("canRemove implies a live removePath"),
-					false,
-					true,
-					1,
-				)
+				add_to_path(remove_path, false, true, 1, &mut arena)
 			};
-			let new_pos = extract_common(&mut base_path, new, old, diagonal);
+			let new_pos = extract_common(&mut base_path, new, old, diagonal, &mut arena);
 			if base_path.old_pos + 1 >= old_len && new_pos + 1 >= new_len {
-				return build_runs(base_path.last);
+				return build_runs(&arena, base_path.last);
 			}
 			if base_path.old_pos + 1 >= old_len {
 				max_diagonal = max_diagonal.min(diagonal - 1);
@@ -179,7 +240,7 @@ pub fn myers_diff(old: &[u32], new: &[u32]) -> Vec<Run> {
 			if new_pos + 1 >= new_len {
 				min_diagonal = min_diagonal.max(diagonal + 1);
 			}
-			best[idx] = Some(base_path);
+			best[idx] = base_path;
 			diagonal += 2;
 		}
 		edit_length += 1;
@@ -187,24 +248,112 @@ pub fn myers_diff(old: &[u32], new: &[u32]) -> Vec<Run> {
 	unreachable!("Myers diff terminates within oldLen + newLen edits")
 }
 
-/// Intern tokens as dense ids under exact equality.
-pub fn intern<T: Eq + Hash + Copy>(old: &[T], new: &[T]) -> (Vec<u32>, Vec<u32>) {
-	fn assign<T: Eq + Hash + Copy>(ids: &mut HashMap<T, u32>, token: T) -> u32 {
+/// Fast non-cryptographic 64-bit `FxHash` for interning trusted line/word
+/// slices.
+#[derive(Default)]
+struct FxHasher {
+	hash: u64,
+}
+
+impl FxHasher {
+	const K: u64 = 0x517cc1b727220a95;
+
+	#[inline]
+	const fn add_to_hash(&mut self, word: u64) {
+		self.hash = (self.hash.rotate_left(5) ^ word).wrapping_mul(Self::K);
+	}
+}
+
+impl Hasher for FxHasher {
+	#[inline]
+	fn write(&mut self, bytes: &[u8]) {
+		let (chunks, mut rem) = bytes.as_chunks::<8>();
+		for &chunk in chunks {
+			self.add_to_hash(u64::from_le_bytes(chunk));
+		}
+		if rem.len() >= 4 {
+			let (head, tail) = rem.split_at(4);
+			self.add_to_hash(u64::from(u32::from_le_bytes(head.try_into().expect("4-byte chunk"))));
+			rem = tail;
+		}
+		if rem.len() >= 2 {
+			let (head, tail) = rem.split_at(2);
+			self.add_to_hash(u64::from(u16::from_le_bytes(head.try_into().expect("2-byte chunk"))));
+			rem = tail;
+		}
+		if let Some(&byte) = rem.first() {
+			self.add_to_hash(u64::from(byte));
+		}
+	}
+
+	#[inline]
+	fn write_u8(&mut self, i: u8) {
+		self.add_to_hash(u64::from(i));
+	}
+
+	#[inline]
+	fn write_u16(&mut self, i: u16) {
+		self.add_to_hash(u64::from(i));
+	}
+
+	#[inline]
+	fn write_u32(&mut self, i: u32) {
+		self.add_to_hash(u64::from(i));
+	}
+
+	#[inline]
+	fn write_u64(&mut self, i: u64) {
+		self.add_to_hash(i);
+	}
+
+	#[inline]
+	fn write_usize(&mut self, i: usize) {
+		self.add_to_hash(i as u64);
+	}
+
+	#[inline]
+	fn finish(&self) -> u64 {
+		self.hash
+	}
+}
+
+fn intern_iter<T: Eq + Hash + Copy>(
+	old: impl ExactSizeIterator<Item = T>,
+	new: impl ExactSizeIterator<Item = T>,
+) -> (Vec<u32>, Vec<u32>) {
+	type FxHashMap<K, V> = HashMap<K, V, BuildHasherDefault<FxHasher>>;
+	#[inline]
+	fn assign<T: Eq + Hash + Copy>(ids: &mut FxHashMap<T, u32>, token: T) -> u32 {
 		let next = ids.len() as u32;
 		*ids.entry(token).or_insert(next)
 	}
-	let mut ids = HashMap::with_capacity(old.len() + new.len());
-	let old_ids = old
-		.iter()
-		.copied()
-		.map(|token| assign(&mut ids, token))
-		.collect();
-	let new_ids = new
-		.iter()
-		.copied()
-		.map(|token| assign(&mut ids, token))
-		.collect();
+	let cap = old.len().max(new.len()) + old.len().min(new.len()) / 4;
+	let mut ids: FxHashMap<T, u32> =
+		HashMap::with_capacity_and_hasher(cap, BuildHasherDefault::default());
+	let old_ids = old.map(|token| assign(&mut ids, token)).collect();
+	let new_ids = new.map(|token| assign(&mut ids, token)).collect();
 	(old_ids, new_ids)
+}
+
+/// Intern tokens as dense ids under exact equality.
+pub fn intern<T: Eq + Hash + Copy>(old: &[T], new: &[T]) -> (Vec<u32>, Vec<u32>) {
+	intern_iter(old.iter().copied(), new.iter().copied())
+}
+
+fn prepend_common_run(mut runs: Vec<Run>, prefix_common: usize) -> Vec<Run> {
+	if prefix_common == 0 {
+		return runs;
+	}
+	let prefix_count = u32::try_from(prefix_common).expect("common run length exceeded u32::MAX");
+	if let Some(first) = runs.first_mut()
+		&& !first.added
+		&& !first.removed
+	{
+		first.count += prefix_count;
+	} else {
+		runs.insert(0, Run { count: prefix_count, added: false, removed: false });
+	}
+	runs
 }
 
 /// A joined change value and its edit classification.
@@ -260,13 +409,48 @@ pub fn line_tokens_str(text: &str) -> Vec<&str> {
 	text.split_inclusive('\n').collect()
 }
 
+fn count_line_tokens_u16(text: &[u16]) -> u32 {
+	if text.is_empty() {
+		return 0;
+	}
+	let count =
+		text.iter().filter(|&&unit| unit == LF).count() + usize::from(text.last() != Some(&LF));
+	u32::try_from(count).expect("line count exceeded u32::MAX")
+}
+
+fn count_line_tokens_str(text: &str) -> u32 {
+	let count = text.split_inclusive('\n').count();
+	u32::try_from(count).expect("line count exceeded u32::MAX")
+}
+
 fn diff_line_tokens<T: Eq + Hash + Copy>(old_tokens: &[T], new_tokens: &[T]) -> Vec<Run> {
-	let (old_ids, new_ids) = intern(old_tokens, new_tokens);
-	myers_diff(&old_ids, &new_ids)
+	let prefix = old_tokens
+		.iter()
+		.zip(new_tokens.iter())
+		.take_while(|(a, b)| a == b)
+		.count();
+	if prefix == old_tokens.len() && prefix == new_tokens.len() {
+		return if prefix == 0 {
+			Vec::new()
+		} else {
+			let count = u32::try_from(prefix).expect("common run length exceeded u32::MAX");
+			vec![Run { count, added: false, removed: false }]
+		};
+	}
+	let (old_ids, new_ids) = intern(&old_tokens[prefix..], &new_tokens[prefix..]);
+	prepend_common_run(myers_diff(&old_ids, &new_ids), prefix)
 }
 
 /// Myers runs for jsdiff line tokens over UTF-16 code units.
 pub fn line_runs_u16(old: &[u16], new: &[u16]) -> Vec<Run> {
+	if old == new {
+		let count = count_line_tokens_u16(new);
+		return if count == 0 {
+			Vec::new()
+		} else {
+			vec![Run { count, added: false, removed: false }]
+		};
+	}
 	let old_tokens = line_tokens_u16(old);
 	let new_tokens = line_tokens_u16(new);
 	diff_line_tokens(&old_tokens, &new_tokens)
@@ -274,6 +458,14 @@ pub fn line_runs_u16(old: &[u16], new: &[u16]) -> Vec<Run> {
 
 /// Myers runs for jsdiff line tokens over UTF-8 text.
 pub fn line_runs_str(old: &str, new: &str) -> Vec<Run> {
+	if old == new {
+		let count = count_line_tokens_str(new);
+		return if count == 0 {
+			Vec::new()
+		} else {
+			vec![Run { count, added: false, removed: false }]
+		};
+	}
 	let old_tokens = line_tokens_str(old);
 	let new_tokens = line_tokens_str(new);
 	diff_line_tokens(&old_tokens, &new_tokens)
@@ -298,6 +490,14 @@ fn concat_tokens_str(tokens: &[&str]) -> String {
 
 /// Line changes with jsdiff `diffLines` semantics over UTF-16 code units.
 pub fn diff_lines_u16(old: &[u16], new: &[u16]) -> Vec<Change<Vec<u16>>> {
+	if old == new {
+		let count = count_line_tokens_u16(new);
+		return if count == 0 {
+			Vec::new()
+		} else {
+			vec![Change { value: new.to_vec(), count, added: false, removed: false }]
+		};
+	}
 	let old_tokens = line_tokens_u16(old);
 	let new_tokens = line_tokens_u16(new);
 	let runs = diff_line_tokens(&old_tokens, &new_tokens);
@@ -306,6 +506,14 @@ pub fn diff_lines_u16(old: &[u16], new: &[u16]) -> Vec<Change<Vec<u16>>> {
 
 /// Line changes with jsdiff `diffLines` semantics over UTF-8 text.
 pub fn line_changes_str(old: &str, new: &str) -> Vec<Change<String>> {
+	if old == new {
+		let count = count_line_tokens_str(new);
+		return if count == 0 {
+			Vec::new()
+		} else {
+			vec![Change { value: new.to_owned(), count, added: false, removed: false }]
+		};
+	}
 	let old_tokens = line_tokens_str(old);
 	let new_tokens = line_tokens_str(new);
 	let runs = diff_line_tokens(&old_tokens, &new_tokens);
@@ -346,6 +554,9 @@ pub fn structured_patch_hunks_u16(
 	new_text: &[u16],
 	context: Option<u32>,
 ) -> Vec<Hunk> {
+	if old_text == new_text {
+		return Vec::new();
+	}
 	let old_tokens = line_tokens_u16(old_text);
 	let new_tokens = line_tokens_u16(new_text);
 	let runs = diff_line_tokens(&old_tokens, &new_tokens);
@@ -575,10 +786,16 @@ const fn code_points(text: &[u16]) -> CodePoints<'_> {
 	CodePoints { text, pos: 0 }
 }
 
-/// Raw regex-equivalent scan: word runs, whitespace runs, or single other
-/// code points (jsdiff `tokenizeIncludingWhitespace` with the `u` flag).
-fn word_parts(text: &[u16]) -> Vec<&[u16]> {
-	let mut parts = Vec::new();
+/// jsdiff `WordDiff.tokenize`: stitch whitespace runs onto adjacent word or
+/// punctuation parts, duplicating interior whitespace into both neighbors.
+/// Every returned token is a contiguous subslice of `text`.
+fn word_tokens(text: &[u16]) -> Vec<&[u16]> {
+	if text.is_empty() {
+		return Vec::new();
+	}
+	let mut tokens: Vec<&[u16]> = Vec::with_capacity((text.len() / 4).clamp(4, 128));
+	let mut prev_part: Option<(usize, usize, bool)> = None;
+	let mut last_start = 0usize;
 	let mut iter = code_points(text).peekable();
 	while let Some((start, cp, len)) = iter.next() {
 		let class = if is_word_char(cp) {
@@ -603,44 +820,31 @@ fn word_parts(text: &[u16]) -> Vec<&[u16]> {
 				iter.next();
 			}
 		}
-		parts.push(&text[start..end]);
-	}
-	parts
-}
-
-/// jsdiff `WordDiff.tokenize`: stitch whitespace runs onto adjacent word or
-/// punctuation parts, duplicating interior whitespace into both neighbors.
-fn word_tokens(text: &[u16]) -> Vec<Vec<u16>> {
-	let parts = word_parts(text);
-	let mut tokens: Vec<Vec<u16>> = Vec::with_capacity(parts.len());
-	let mut prev_part: Option<&[u16]> = None;
-	for part in parts {
-		let part_is_ws = part.first().is_some_and(|&unit| is_ws_unit(unit));
+		let part_is_ws = class == 2;
 		if part_is_ws {
 			if prev_part.is_none() {
-				tokens.push(part.to_vec());
+				tokens.push(&text[start..end]);
+				last_start = start;
 			} else {
-				let last = tokens
+				*tokens
 					.last_mut()
-					.expect("tokens non-empty after first part");
-				last.extend_from_slice(part);
+					.expect("tokens non-empty after first part") = &text[last_start..end];
 			}
-		} else if let Some(prev) =
-			prev_part.filter(|p| p.first().is_some_and(|&unit| is_ws_unit(unit)))
-		{
-			if tokens.last().is_some_and(|last| last.as_slice() == prev) {
-				let last = tokens.last_mut().expect("checked non-empty");
-				last.extend_from_slice(part);
+		} else if let Some((prev_start, prev_end, true)) = prev_part {
+			let last = tokens
+				.last_mut()
+				.expect("tokens non-empty after whitespace part");
+			if last.len() == prev_end - prev_start {
+				*last = &text[last_start..end];
 			} else {
-				let mut token = Vec::with_capacity(prev.len() + part.len());
-				token.extend_from_slice(prev);
-				token.extend_from_slice(part);
-				tokens.push(token);
+				tokens.push(&text[prev_start..end]);
+				last_start = prev_start;
 			}
 		} else {
-			tokens.push(part.to_vec());
+			tokens.push(&text[start..end]);
+			last_start = start;
 		}
-		prev_part = Some(part);
+		prev_part = Some((start, end, part_is_ws));
 	}
 	tokens
 }
@@ -648,13 +852,18 @@ fn word_tokens(text: &[u16]) -> Vec<Vec<u16>> {
 /// jsdiff `WordDiff.join`: concatenate, stripping leading whitespace from
 /// every token after the first.
 fn word_join(tokens: &[&[u16]]) -> Vec<u16> {
-	let mut out = Vec::new();
-	for (i, token) in tokens.iter().enumerate() {
-		if i == 0 {
-			out.extend_from_slice(token);
-		} else {
-			out.extend_from_slice(trim_leading_ws(token));
-		}
+	let Some((&first, rest)) = tokens.split_first() else {
+		return Vec::new();
+	};
+	let cap = first.len()
+		+ rest
+			.iter()
+			.map(|token| trim_leading_ws(token).len())
+			.sum::<usize>();
+	let mut out = Vec::with_capacity(cap);
+	out.extend_from_slice(first);
+	for token in rest {
+		out.extend_from_slice(trim_leading_ws(token));
 	}
 	out
 }
@@ -674,38 +883,6 @@ fn longest_common_suffix<'a>(a: &'a [u16], b: &[u16]) -> &'a [u16] {
 	&a[a.len() - len..]
 }
 
-fn remove_prefix(s: &[u16], prefix: &[u16]) -> Vec<u16> {
-	s.strip_prefix(prefix)
-		.expect("value must start with recorded prefix")
-		.to_vec()
-}
-
-fn remove_suffix(s: &[u16], suffix: &[u16]) -> Vec<u16> {
-	s.strip_suffix(suffix)
-		.expect("value must end with recorded suffix")
-		.to_vec()
-}
-
-fn replace_prefix(s: &[u16], old_prefix: &[u16], new_prefix: &[u16]) -> Vec<u16> {
-	let rest = s
-		.strip_prefix(old_prefix)
-		.expect("value must start with recorded prefix");
-	let mut out = Vec::with_capacity(new_prefix.len() + rest.len());
-	out.extend_from_slice(new_prefix);
-	out.extend_from_slice(rest);
-	out
-}
-
-fn replace_suffix(s: &[u16], old_suffix: &[u16], new_suffix: &[u16]) -> Vec<u16> {
-	let rest = s
-		.strip_suffix(old_suffix)
-		.expect("value must end with recorded suffix");
-	let mut out = Vec::with_capacity(rest.len() + new_suffix.len());
-	out.extend_from_slice(rest);
-	out.extend_from_slice(new_suffix);
-	out
-}
-
 /// jsdiff `maximumOverlap`: the longest prefix of `b` that is also a suffix
 /// of `a`, via the KMP failure function over code units.
 fn maximum_overlap<'a>(a: &[u16], b: &'a [u16]) -> &'a [u16] {
@@ -714,7 +891,17 @@ fn maximum_overlap<'a>(a: &[u16], b: &'a [u16]) -> &'a [u16] {
 	if end_b == 0 {
 		return &[];
 	}
-	let mut map = vec![0usize; end_b];
+	if end_b == 1 {
+		return if a.last() == b.first() { &b[..1] } else { &[] };
+	}
+	let mut stack_map = [0usize; 64];
+	let mut heap_map;
+	let map = if end_b <= stack_map.len() {
+		&mut stack_map[..end_b]
+	} else {
+		heap_map = vec![0usize; end_b];
+		heap_map.as_mut_slice()
+	};
 	let mut k = 0usize;
 	for j in 1..end_b {
 		if b[j] == b[k] {
@@ -752,60 +939,125 @@ fn dedupe_whitespace(
 ) {
 	match (deletion, insertion) {
 		(Some(del), Some(ins)) => {
-			let old_ws_prefix = leading_ws(&changes[del].value).to_vec();
-			let old_ws_suffix = trailing_ws(&changes[del].value).to_vec();
-			let new_ws_prefix = leading_ws(&changes[ins].value).to_vec();
-			let new_ws_suffix = trailing_ws(&changes[ins].value).to_vec();
+			let old_ws_prefix_len = leading_ws(&changes[del].value).len();
+			let old_ws_suffix_len = trailing_ws(&changes[del].value).len();
+			let new_ws_prefix_len = leading_ws(&changes[ins].value).len();
+			let new_ws_suffix_len = trailing_ws(&changes[ins].value).len();
+			let (common_ws_suffix_len, end_has_prefix) = if let Some(end) = end_keep {
+				let del_v = &changes[del].value;
+				let ins_v = &changes[ins].value;
+				let new_ws_suffix = &ins_v[ins_v.len() - new_ws_suffix_len..];
+				let has_prefix = changes[end].value.starts_with(new_ws_suffix);
+				let common =
+					longest_common_suffix(&del_v[del_v.len() - old_ws_suffix_len..], new_ws_suffix)
+						.len();
+				(common, has_prefix)
+			} else {
+				(0, true)
+			};
 			if let Some(start) = start_keep {
-				let common_ws_prefix = longest_common_prefix(&old_ws_prefix, &new_ws_prefix).to_vec();
-				changes[start].value =
-					replace_suffix(&changes[start].value, &new_ws_prefix, &common_ws_prefix);
-				changes[del].value = remove_prefix(&changes[del].value, &common_ws_prefix);
-				changes[ins].value = remove_prefix(&changes[ins].value, &common_ws_prefix);
+				let common_ws_prefix_len = longest_common_prefix(
+					&changes[del].value[..old_ws_prefix_len],
+					&changes[ins].value[..new_ws_prefix_len],
+				)
+				.len();
+				assert!(
+					changes[start]
+						.value
+						.ends_with(&changes[ins].value[..new_ws_prefix_len]),
+					"value must end with recorded suffix"
+				);
+				let trim_start = new_ws_prefix_len - common_ws_prefix_len;
+				let start_len = changes[start].value.len();
+				changes[start].value.truncate(start_len - trim_start);
+				if common_ws_prefix_len > 0 {
+					changes[del].value.drain(..common_ws_prefix_len);
+					changes[ins].value.drain(..common_ws_prefix_len);
+				}
 			}
 			if let Some(end) = end_keep {
-				let common_ws_suffix = longest_common_suffix(&old_ws_suffix, &new_ws_suffix).to_vec();
-				changes[end].value =
-					replace_prefix(&changes[end].value, &new_ws_suffix, &common_ws_suffix);
-				changes[del].value = remove_suffix(&changes[del].value, &common_ws_suffix);
-				changes[ins].value = remove_suffix(&changes[ins].value, &common_ws_suffix);
+				assert!(end_has_prefix, "value must start with recorded prefix");
+				let trim_end = new_ws_suffix_len - common_ws_suffix_len;
+				if trim_end > 0 {
+					changes[end].value.drain(..trim_end);
+				}
+				let del_len = changes[del].value.len();
+				assert!(del_len >= common_ws_suffix_len, "value must end with recorded suffix");
+				changes[del].value.truncate(del_len - common_ws_suffix_len);
+				let ins_len = changes[ins].value.len();
+				assert!(ins_len >= common_ws_suffix_len, "value must end with recorded suffix");
+				changes[ins].value.truncate(ins_len - common_ws_suffix_len);
 			}
 		},
 		(None, Some(ins)) => {
 			if start_keep.is_some() {
 				let ws_len = leading_ws(&changes[ins].value).len();
-				changes[ins].value = changes[ins].value[ws_len..].to_vec();
+				if ws_len > 0 {
+					changes[ins].value.drain(..ws_len);
+				}
 			}
 			if let Some(end) = end_keep {
 				let ws_len = leading_ws(&changes[end].value).len();
-				changes[end].value = changes[end].value[ws_len..].to_vec();
+				if ws_len > 0 {
+					changes[end].value.drain(..ws_len);
+				}
 			}
 		},
 		(Some(del), None) => match (start_keep, end_keep) {
 			(Some(start), Some(end)) => {
-				let new_ws_full = leading_ws(&changes[end].value).to_vec();
-				let del_ws_start = leading_ws(&changes[del].value).to_vec();
-				let del_ws_end = trailing_ws(&changes[del].value).to_vec();
-				let new_ws_start = longest_common_prefix(&new_ws_full, &del_ws_start).to_vec();
-				changes[del].value = remove_prefix(&changes[del].value, &new_ws_start);
-				let new_ws_end =
-					longest_common_suffix(&new_ws_full[new_ws_start.len()..], &del_ws_end).to_vec();
-				changes[del].value = remove_suffix(&changes[del].value, &new_ws_end);
-				changes[end].value = replace_prefix(&changes[end].value, &new_ws_full, &new_ws_end);
-				let start_ws = &new_ws_full[..new_ws_full.len() - new_ws_end.len()];
-				changes[start].value = replace_suffix(&changes[start].value, &new_ws_full, start_ws);
+				let new_ws_full_len = leading_ws(&changes[end].value).len();
+				let del_ws_start_len = leading_ws(&changes[del].value).len();
+				let del_ws_end_len = trailing_ws(&changes[del].value).len();
+				let new_ws_start_len = longest_common_prefix(
+					&changes[end].value[..new_ws_full_len],
+					&changes[del].value[..del_ws_start_len],
+				)
+				.len();
+				let new_ws_end_len = {
+					let del_v = &changes[del].value;
+					longest_common_suffix(
+						&changes[end].value[new_ws_start_len..new_ws_full_len],
+						&del_v[del_v.len() - del_ws_end_len..],
+					)
+					.len()
+				};
+				assert!(
+					changes[start]
+						.value
+						.ends_with(&changes[end].value[..new_ws_full_len]),
+					"value must end with recorded suffix"
+				);
+				if new_ws_start_len > 0 {
+					changes[del].value.drain(..new_ws_start_len);
+				}
+				let del_len = changes[del].value.len();
+				assert!(del_len >= new_ws_end_len, "value must end with recorded suffix");
+				changes[del].value.truncate(del_len - new_ws_end_len);
+				let trim_end = new_ws_full_len - new_ws_end_len;
+				if trim_end > 0 {
+					changes[end].value.drain(..trim_end);
+				}
+				let start_len = changes[start].value.len();
+				changes[start].value.truncate(start_len - new_ws_end_len);
 			},
 			(None, Some(end)) => {
-				let end_keep_ws_prefix = leading_ws(&changes[end].value).to_vec();
-				let deletion_ws_suffix = trailing_ws(&changes[del].value).to_vec();
-				let overlap = maximum_overlap(&deletion_ws_suffix, &end_keep_ws_prefix).to_vec();
-				changes[del].value = remove_suffix(&changes[del].value, &overlap);
+				let overlap_len = {
+					let end_keep_ws_prefix = leading_ws(&changes[end].value);
+					let deletion_ws_suffix = trailing_ws(&changes[del].value);
+					maximum_overlap(deletion_ws_suffix, end_keep_ws_prefix).len()
+				};
+				let del_len = changes[del].value.len();
+				changes[del].value.truncate(del_len - overlap_len);
 			},
 			(Some(start), None) => {
-				let start_keep_ws_suffix = trailing_ws(&changes[start].value).to_vec();
-				let deletion_ws_prefix = leading_ws(&changes[del].value).to_vec();
-				let overlap = maximum_overlap(&start_keep_ws_suffix, &deletion_ws_prefix).to_vec();
-				changes[del].value = remove_prefix(&changes[del].value, &overlap);
+				let overlap_len = {
+					let start_keep_ws_suffix = trailing_ws(&changes[start].value);
+					let deletion_ws_prefix = leading_ws(&changes[del].value);
+					maximum_overlap(start_keep_ws_suffix, deletion_ws_prefix).len()
+				};
+				if overlap_len > 0 {
+					changes[del].value.drain(..overlap_len);
+				}
 			},
 			(None, None) => {},
 		},
@@ -839,16 +1091,37 @@ fn word_post_process(changes: &mut [Change<Vec<u16>>]) {
 
 /// Word diff with jsdiff `diffWords` semantics over UTF-16 code units.
 pub fn diff_words_u16(old_text: &[u16], new_text: &[u16]) -> Vec<Change<Vec<u16>>> {
+	if old_text == new_text {
+		let tokens = word_tokens(new_text);
+		return if tokens.is_empty() {
+			Vec::new()
+		} else {
+			let count = u32::try_from(tokens.len()).expect("token count exceeded u32::MAX");
+			vec![Change { value: new_text.to_vec(), count, added: false, removed: false }]
+		};
+	}
 	let old_tokens = word_tokens(old_text);
 	let new_tokens = word_tokens(new_text);
-	let old_refs: Vec<&[u16]> = old_tokens.iter().map(Vec::as_slice).collect();
-	let new_refs: Vec<&[u16]> = new_tokens.iter().map(Vec::as_slice).collect();
 	// Equality is whitespace-insensitive: intern by trimmed text.
-	let old_keys: Vec<&[u16]> = old_refs.iter().map(|token| js_trim(token)).collect();
-	let new_keys: Vec<&[u16]> = new_refs.iter().map(|token| js_trim(token)).collect();
-	let (old_ids, new_ids) = intern(&old_keys, &new_keys);
-	let runs = myers_diff(&old_ids, &new_ids);
-	let mut changes = build_changes(&runs, &old_refs, &new_refs, word_join);
+	let prefix = old_tokens
+		.iter()
+		.zip(new_tokens.iter())
+		.take_while(|&(&a, &b)| js_trim(a) == js_trim(b))
+		.count();
+	if prefix == old_tokens.len() && prefix == new_tokens.len() {
+		let count = u32::try_from(prefix).expect("token count exceeded u32::MAX");
+		return if count == 0 {
+			Vec::new()
+		} else {
+			vec![Change { value: new_text.to_vec(), count, added: false, removed: false }]
+		};
+	}
+	let (old_ids, new_ids) = intern_iter(
+		old_tokens[prefix..].iter().map(|&token| js_trim(token)),
+		new_tokens[prefix..].iter().map(|&token| js_trim(token)),
+	);
+	let runs = prepend_common_run(myers_diff(&old_ids, &new_ids), prefix);
+	let mut changes = build_changes(&runs, &old_tokens, &new_tokens, word_join);
 	word_post_process(&mut changes);
 	changes
 }
@@ -990,6 +1263,111 @@ mod tests {
 			(vec![0xd800], false, false),
 			(vec![0xd83d, 0xde80], false, true),
 			(vec![0x78], true, false),
+		]);
+	}
+
+	#[test]
+	fn fx_hasher_and_intern_produce_dense_deterministic_ids() {
+		let mut a = FxHasher::default();
+		let mut b = FxHasher::default();
+		a.write(b"alpha beta gamma delta");
+		b.write(b"alpha beta gamma delta");
+		assert_eq!(a.finish(), b.finish());
+
+		let mut c = FxHasher::default();
+		c.write_usize(3);
+		c.write_u32(42);
+		c.write_u16(7);
+		c.write_u8(1);
+		let mut d = FxHasher::default();
+		d.write_usize(3);
+		d.write_u32(42);
+		d.write_u16(7);
+		d.write_u8(1);
+		assert_eq!(c.finish(), d.finish());
+
+		let old = ["foo", "bar", "foo", "baz"];
+		let new = ["baz", "qux", "bar", "quux", "foo"];
+		let (old_ids, new_ids) = intern(&old, &new);
+		assert_eq!(old_ids, vec![0, 1, 0, 2]);
+		assert_eq!(new_ids, vec![2, 3, 1, 4, 0]);
+
+		let (empty_old, empty_new) = intern::<&str>(&[], &[]);
+		assert!(empty_old.is_empty());
+		assert!(empty_new.is_empty());
+
+		let u16_old = [u16s("a"), u16s("b"), u16s("a")];
+		let u16_new = [u16s("c"), u16s("b"), u16s("d")];
+		let u16_old_refs: Vec<&[u16]> = u16_old.iter().map(Vec::as_slice).collect();
+		let u16_new_refs: Vec<&[u16]> = u16_new.iter().map(Vec::as_slice).collect();
+		let (u_old_ids, u_new_ids) = intern(&u16_old_refs, &u16_new_refs);
+		assert_eq!(u_old_ids, vec![0, 1, 0]);
+		assert_eq!(u_new_ids, vec![2, 1, 3]);
+	}
+
+	#[test]
+	fn myers_arena_grows_best_and_preserves_shared_prefixes() {
+		let old: Vec<u32> = (0..600).collect();
+		let new: Vec<u32> = (600..1200).collect();
+		let runs = myers_diff(&old, &new);
+		assert_eq!(runs, vec![Run { count: 600, added: false, removed: true }, Run {
+			count:   600,
+			added:   true,
+			removed: false,
+		},]);
+
+		let identical = myers_diff(&old, &old);
+		assert_eq!(identical, vec![Run { count: 600, added: false, removed: false }]);
+
+		let empty: Vec<u32> = Vec::new();
+		assert!(myers_diff(&empty, &empty).is_empty());
+	}
+
+	#[test]
+	fn word_tokens_zero_copy_preserves_leading_and_trailing_whitespace() {
+		assert!(word_tokens(&[]).is_empty());
+		assert_eq!(word_tokens(&u16s("   ")), vec![u16s("   ").as_slice()]);
+		assert_eq!(word_tokens(&u16s("  alpha  beta ")), vec![
+			u16s("  alpha  ").as_slice(),
+			u16s("  beta ").as_slice(),
+		]);
+		assert_eq!(word_tokens(&u16s("a,b")), vec![
+			u16s("a").as_slice(),
+			u16s(",").as_slice(),
+			u16s("b").as_slice(),
+		]);
+	}
+
+	#[test]
+	fn word_diff_handles_whitespace_only_changes_and_long_overlaps() {
+		let ws_only = diff_words_u16(&u16s("foo  bar"), &u16s("foo\t bar"));
+		assert_eq!(ws_only.len(), 1);
+		assert_eq!(String::from_utf16(&ws_only[0].value).unwrap(), "foo\t bar");
+		assert_eq!((ws_only[0].count, ws_only[0].added, ws_only[0].removed), (2, false, false));
+
+		// Deletion between two kept runs exercises (Some(del), None) => (Some, Some).
+		let mid_del: Vec<(String, bool, bool)> = diff_words_u16(&u16s("a  b  c"), &u16s("a  c"))
+			.into_iter()
+			.map(|c| (String::from_utf16(&c.value).unwrap(), c.added, c.removed))
+			.collect();
+		assert_eq!(mid_del, vec![
+			("a  ".into(), false, false),
+			("b  ".into(), false, true),
+			("c".into(), false, false),
+		]);
+
+		// Long whitespace (>64 code units) exercises the heap fallback in
+		// maximum_overlap.
+		let long_ws = " ".repeat(80);
+		let old = format!("alpha{long_ws}beta");
+		let new = format!("{long_ws}beta");
+		let leading_del: Vec<(String, bool, bool)> = diff_words_u16(&u16s(&old), &u16s(&new))
+			.into_iter()
+			.map(|c| (String::from_utf16(&c.value).unwrap(), c.added, c.removed))
+			.collect();
+		assert_eq!(leading_del, vec![
+			("alpha".into(), false, true),
+			(format!("{long_ws}beta"), false, false),
 		]);
 	}
 }
