@@ -2409,7 +2409,7 @@ export class AcpAgent implements Agent {
 
 	async setSessionConfigOption(params: SetSessionConfigOptionRequest): Promise<SetSessionConfigOptionResponse> {
 		if (typeof params.value !== "string")
-			throw new Error(`Unsupported boolean ACP config option: ${params.configId}`);
+			throw new AcpSdkAdapterError("invalid_input", `Unsupported boolean ACP config option: ${params.configId}`);
 		let state: Pick<NewSessionResponse, "configOptions" | "modes"> | undefined;
 		switch (params.configId) {
 			case MODE_CONFIG_ID:
@@ -2446,14 +2446,15 @@ export class AcpAgent implements Agent {
 						thinkingOption?.type !== "select" ||
 						!thinkingOption.options.some(option => "value" in option && option.value === params.value)
 					)
-						throw new Error(`Unsupported thinking level: ${params.value}`);
+						throw new AcpSdkAdapterError("invalid_input", `Unsupported thinking level: ${params.value}`);
 					await this.#adapter(params.sessionId).control("thinking.set", { level: params.value });
 					const after = await this.#resolveSessionState(params.sessionId, false, before.catalog);
 					const currentValue = after.state.configOptions?.find(
 						option => option.id === THINKING_CONFIG_ID,
 					)?.currentValue;
 					if (currentValue !== params.value)
-						throw new Error(
+						throw new AcpSdkAdapterError(
+							"unavailable",
 							`Thinking level was not applied: requested ${params.value}, current ${currentValue ?? "unknown"}`,
 						);
 					state = after.state;
@@ -2461,7 +2462,8 @@ export class AcpAgent implements Agent {
 				break;
 			default: {
 				const operation = ACP_CONFIG_CONTROL_OPERATIONS[params.configId];
-				if (!operation) throw new Error(`Unknown ACP config option: ${params.configId}`);
+				if (!operation)
+					throw new AcpSdkAdapterError("invalid_input", `Unknown ACP config option: ${params.configId}`);
 				await this.#adapter(params.sessionId).control(operation, { mode: params.value });
 			}
 		}
@@ -3657,15 +3659,19 @@ export class AcpAgent implements Agent {
 			method !== "_gjc/sdk/query"
 		)
 			throw RequestError.methodNotFound(method);
+		// Standard ACP request: failures must reject so the connection boundary maps
+		// them to JSON-RPC errors rather than resolving to the `_gjc/sdk/*` `{ ok: false }` envelope.
+		if (method === "session/set_model") {
+			const input = object(params);
+			if (!input) throw new AcpSdkAdapterError("invalid_input", "params must be an object.");
+			const sessionId = typeof input.sessionId === "string" ? input.sessionId : undefined;
+			const modelId = typeof input.modelId === "string" ? input.modelId : undefined;
+			if (!sessionId) throw new AcpSdkAdapterError("invalid_input", "sessionId is required.");
+			if (!modelId) throw new AcpSdkAdapterError("invalid_input", "modelId is required.");
+			await this.setSessionConfigOption({ sessionId, configId: MODEL_CONFIG_ID, value: modelId });
+			return {};
+		}
 		try {
-			if (method === "session/set_model") {
-				const sessionId = typeof params.sessionId === "string" ? params.sessionId : undefined;
-				const modelId = typeof params.modelId === "string" ? params.modelId : undefined;
-				if (!sessionId) throw new AcpSdkAdapterError("invalid_input", "sessionId is required.");
-				if (!modelId) throw new AcpSdkAdapterError("invalid_input", "modelId is required.");
-				await this.setSessionConfigOption({ sessionId, configId: MODEL_CONFIG_ID, value: modelId });
-				return {};
-			}
 			if (method === "_gjc/sdk/global") {
 				const result = await (await this.#brokerAdapter()).handle(method, params);
 				return object(result) ?? {};

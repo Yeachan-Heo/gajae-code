@@ -1,10 +1,10 @@
 import { expect, test } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import type { AgentSideConnection, SessionNotification } from "@agentclientprotocol/sdk";
+import { type AgentSideConnection, RequestError, type SessionNotification } from "@agentclientprotocol/sdk";
 import { TempDir } from "@gajae-code/utils";
 import packageJson from "../../package.json" with { type: "json" };
-import { AcpAgent, acpSessionStateFromConfig } from "../../src/modes/acp/acp-agent";
+import { AcpAgent, acpRequestFailure, acpSessionStateFromConfig } from "../../src/modes/acp/acp-agent";
 import { writeBrokerDiscovery } from "../../src/sdk/broker/discovery";
 import { SessionIndex } from "../../src/sdk/broker/session-index";
 
@@ -51,6 +51,7 @@ async function createThinkingFixture(
 		model?: string;
 		modelPreset?: string;
 		profiles?: Array<{ id: string; displayName?: string; available?: boolean }>;
+		rejectModelSet?: { code: string; message: string };
 		onThinkingSet?: (setModelState: (model: string, modelPreset?: string) => void) => void;
 	},
 ): Promise<ThinkingFixture> {
@@ -162,6 +163,17 @@ async function createThinkingFixture(
 				if (typeof frame.operation === "string") {
 					controlOperations.push(frame.operation);
 					controlRequests.push({ operation: frame.operation, input: frame.input });
+				}
+				if (frame.operation === "model.set" && options?.rejectModelSet) {
+					socket.send(
+						JSON.stringify({
+							type: "control_response",
+							id: frame.id,
+							ok: false,
+							error: options.rejectModelSet,
+						}),
+					);
+					return;
 				}
 				if (frame.operation === "thinking.set" && applyThinking) {
 					currentThinking = String((frame.input as { level?: unknown })?.level ?? "off");
@@ -411,6 +423,124 @@ test("routes concrete provider/id values to model.set while preserving bare and 
 			{ operation: "model.profile.set", input: { id: "team/custom-profile" } },
 			{ operation: "model.profile.set", input: { id: "team/unavailable-profile" } },
 		]);
+	} finally {
+		fixture.dispose();
+	}
+});
+
+test("rejects invalid and failed session/set_model calls instead of resolving to { ok: false }", async () => {
+	const fixture = await createThinkingFixture(["off"], true, {
+		rejectModelSet: { code: "authentication_failed", message: "No credentials for provider" },
+	});
+	try {
+		const captureError = async (work: Promise<unknown>): Promise<unknown> => {
+			try {
+				await work;
+				return undefined;
+			} catch (error) {
+				return error;
+			}
+		};
+
+		const omittedParams = await captureError(
+			fixture.agent.extMethod("session/set_model", undefined as unknown as Record<string, unknown>),
+		);
+		expect(omittedParams).toMatchObject({ code: "invalid_input" });
+		expect((acpRequestFailure(omittedParams) as RequestError).code).toBe(-32602);
+
+		const nullParams = await captureError(
+			fixture.agent.extMethod("session/set_model", null as unknown as Record<string, unknown>),
+		);
+		expect(nullParams).toMatchObject({ code: "invalid_input" });
+		expect((acpRequestFailure(nullParams) as RequestError).code).toBe(-32602);
+
+		const missingSession = await captureError(fixture.agent.extMethod("session/set_model", { modelId: "test/m" }));
+		expect(missingSession).toMatchObject({ code: "invalid_input" });
+		expect(acpRequestFailure(missingSession)).toBeInstanceOf(RequestError);
+
+		const missingModel = await captureError(
+			fixture.agent.extMethod("session/set_model", { sessionId: fixture.sessionId }),
+		);
+		expect(missingModel).toMatchObject({ code: "invalid_input" });
+
+		const unknownSession = await captureError(
+			fixture.agent.extMethod("session/set_model", { sessionId: "unknown-session", modelId: "test/m" }),
+		);
+		expect(unknownSession).toMatchObject({ code: "not_found" });
+
+		const hostRejected = await captureError(
+			fixture.agent.extMethod("session/set_model", {
+				sessionId: fixture.sessionId,
+				modelId: "test/other-model",
+			}),
+		);
+		expect(hostRejected).toMatchObject({ code: "authentication_failed" });
+		const mapped = acpRequestFailure(hostRejected);
+		expect(mapped).toBeInstanceOf(RequestError);
+		expect((mapped as RequestError).code).toBe(-32000);
+
+		// Custom `_gjc/sdk/*` extensions preserve their `{ ok: false, error }` contract.
+		expect(await fixture.agent.extMethod("_gjc/sdk/query", {})).toEqual({
+			ok: false,
+			error: { code: "invalid_input", message: "sessionId is required." },
+		});
+	} finally {
+		fixture.dispose();
+	}
+});
+
+test("throws typed AcpSdkAdapterError from setSessionConfigOption validation and apply failures", async () => {
+	const fixture = await createThinkingFixture(["off", "high"], false);
+	try {
+		const captureError = async (work: Promise<unknown>): Promise<unknown> => {
+			try {
+				await work;
+				return undefined;
+			} catch (error) {
+				return error;
+			}
+		};
+
+		const booleanValue = await captureError(
+			fixture.agent.setSessionConfigOption({
+				sessionId: fixture.sessionId,
+				configId: "thinking",
+				type: "boolean",
+				value: true,
+			}),
+		);
+		expect(booleanValue).toMatchObject({ code: "invalid_input" });
+		expect(acpRequestFailure(booleanValue)).toBeInstanceOf(RequestError);
+
+		const unsupportedLevel = await captureError(
+			fixture.agent.setSessionConfigOption({
+				sessionId: fixture.sessionId,
+				configId: "thinking",
+				value: "xhigh",
+			}),
+		);
+		expect(unsupportedLevel).toMatchObject({ code: "invalid_input" });
+		expect((acpRequestFailure(unsupportedLevel) as RequestError).code).toBe(-32602);
+
+		const notApplied = await captureError(
+			fixture.agent.setSessionConfigOption({
+				sessionId: fixture.sessionId,
+				configId: "thinking",
+				value: "high",
+			}),
+		);
+		expect(notApplied).toMatchObject({ code: "unavailable" });
+		expect(acpRequestFailure(notApplied)).toBeInstanceOf(RequestError);
+
+		const unknownConfig = await captureError(
+			fixture.agent.setSessionConfigOption({
+				sessionId: fixture.sessionId,
+				configId: "unknownOption",
+				value: "x",
+			}),
+		);
+		expect(unknownConfig).toMatchObject({ code: "invalid_input" });
+		expect((acpRequestFailure(unknownConfig) as RequestError).code).toBe(-32602);
 	} finally {
 		fixture.dispose();
 	}
