@@ -40,7 +40,7 @@ import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "..
 import { tagSdkLifecycleObserver } from "../../extensibility/extensions/function-hooks-internal";
 import type { AgentEndEvent } from "../../extensibility/shared-events";
 import { normalizeGoal } from "../../goals/state";
-import { toAgentWireEventPayload } from "../../modes/shared/agent-wire/event-envelope";
+import { toAgentWireEventPayload, toCompactTurnStreamEventPayload } from "../../modes/shared/agent-wire/event-envelope";
 import type { AgentSessionEvent, QueuedRunStartFailure } from "../../session/agent-session";
 import type { SdkRunCapability } from "../../session/sdk-run-capability";
 import {
@@ -138,7 +138,12 @@ import {
 	hasBrokerRuntimeAbortCapability,
 } from "./control/runtime-gate";
 import { ExternalPermissionRuntime } from "./external-permissions";
-import { SessionSdkHost, type SessionSdkHostOptions, TURN_STREAM_CAPABILITY } from "./host";
+import {
+	SessionSdkHost,
+	type SessionSdkHostOptions,
+	TURN_STREAM_CAPABILITY,
+	TURN_STREAM_COMPACT_CAPABILITY,
+} from "./host";
 import { clearAutoroutingInactive, isAutoroutingInactive, markAutoroutingInactive } from "./internal-autorouting-state";
 import { PromptImageUploadStore, retirePromptImageReservation } from "./prompt-image-upload";
 import { CursorRegistry, QueryHandlers, RevisionStore, type SessionSurface } from "./query";
@@ -691,6 +696,11 @@ export class SessionSdkSessionRuntime {
 		}
 	}
 
+	/** Whether a connection negotiated a specific capability. */
+	hasConnectionCapability(connectionId: string, capability: string): boolean {
+		return this.#connectionCapabilitiesProvider(connectionId)?.has(capability) === true;
+	}
+
 	/** Snapshot connections that negotiated every capability in the requirement set. */
 	connectionIdsWithCapabilities(required: readonly string[]): string[] {
 		return [...this.#connectionIds].flatMap(connectionId => {
@@ -700,15 +710,9 @@ export class SessionSdkSessionRuntime {
 				: [];
 		});
 	}
-	/** Deliver a non-replayable frame to connections with an explicit capability intersection. */
-	sendFrameToCapabilities(
-		required: readonly string[],
-		frame: SdkFrame,
-		excluding: ReadonlySet<string> = new Set(),
-	): void {
-		const recipients = this.connectionIdsWithCapabilities(required).filter(
-			connectionId => !excluding.has(connectionId),
-		);
+
+	/** Deliver a non-replayable frame to specific connections, serializing once across 2+ recipients. */
+	sendFrameToConnections(recipients: readonly string[], frame: SdkFrame): void {
 		if (recipients.length < 2 || !this.transport.sendSerializedFrame) {
 			for (const connectionId of recipients) this.sendFrameTo(connectionId, frame);
 			return;
@@ -727,6 +731,18 @@ export class SessionSdkSessionRuntime {
 				// A dead connection is reaped by the transport's own close handling.
 			}
 		}
+	}
+
+	/** Deliver a non-replayable frame to connections with an explicit capability intersection. */
+	sendFrameToCapabilities(
+		required: readonly string[],
+		frame: SdkFrame,
+		excluding: ReadonlySet<string> = new Set(),
+	): void {
+		const recipients = this.connectionIdsWithCapabilities(required).filter(
+			connectionId => !excluding.has(connectionId),
+		);
+		this.sendFrameToConnections(recipients, frame);
 	}
 
 	publish(frame: SdkFrame): void {
@@ -5994,15 +6010,28 @@ export function createSdkSessionRuntimeExtension(api: ExtensionAPI, options: Cre
 		invocations: ReadonlyArray<{ correlation: InvocationCorrelation; connectionId: string | undefined }>,
 	): void => {
 		try {
-			const payload = toAgentWireEventPayload(event);
+			const isMessageUpdate = event.type === "message_update";
+			let fullPayload: ReturnType<typeof toAgentWireEventPayload> | undefined;
+			let compactPayload: ReturnType<typeof toCompactTurnStreamEventPayload> | undefined;
+			const getFullPayload = (): ReturnType<typeof toAgentWireEventPayload> => {
+				if (fullPayload === undefined) fullPayload = toAgentWireEventPayload(event);
+				return fullPayload;
+			};
+			const getCompactPayload = (): ReturnType<typeof toCompactTurnStreamEventPayload> => {
+				if (compactPayload === undefined) compactPayload = toCompactTurnStreamEventPayload(event);
+				return compactPayload;
+			};
 			const delivered = new Set<string>();
 			for (const invocation of invocations) {
 				if (invocation.connectionId === undefined) continue;
 				delivered.add(invocation.connectionId);
+				const wantsCompact =
+					isMessageUpdate &&
+					current.runtime.hasConnectionCapability(invocation.connectionId, TURN_STREAM_COMPACT_CAPABILITY);
 				current.runtime.sendFrameTo(invocation.connectionId, {
 					type: "event",
 					kind: event.type,
-					payload,
+					payload: wantsCompact ? getCompactPayload() : getFullPayload(),
 					...invocation.correlation,
 				});
 			}
@@ -6011,11 +6040,41 @@ export function createSdkSessionRuntimeExtension(api: ExtensionAPI, options: Cre
 			// so give it the same live content frames without inventing a submitter
 			// correlation. Whether it also counts as demand is the observer capability's
 			// concern, not delivery's.
-			current.runtime.sendFrameToCapabilities(
-				[TURN_STREAM_CAPABILITY],
-				{ type: "event", kind: event.type, payload },
-				delivered,
-			);
+			const observers = current.runtime
+				.connectionIdsWithCapabilities([TURN_STREAM_CAPABILITY])
+				.filter(connectionId => !delivered.has(connectionId));
+			if (observers.length === 0) return;
+			if (!isMessageUpdate) {
+				current.runtime.sendFrameToConnections(observers, {
+					type: "event",
+					kind: event.type,
+					payload: getFullPayload(),
+				});
+				return;
+			}
+			const compactObservers: string[] = [];
+			const legacyObservers: string[] = [];
+			for (const connectionId of observers) {
+				if (current.runtime.hasConnectionCapability(connectionId, TURN_STREAM_COMPACT_CAPABILITY)) {
+					compactObservers.push(connectionId);
+				} else {
+					legacyObservers.push(connectionId);
+				}
+			}
+			if (compactObservers.length > 0) {
+				current.runtime.sendFrameToConnections(compactObservers, {
+					type: "event",
+					kind: event.type,
+					payload: getCompactPayload(),
+				});
+			}
+			if (legacyObservers.length > 0) {
+				current.runtime.sendFrameToConnections(legacyObservers, {
+					type: "event",
+					kind: event.type,
+					payload: getFullPayload(),
+				});
+			}
 		} catch {
 			// Streamed content is best-effort; the turn producing it is authoritative.
 		}

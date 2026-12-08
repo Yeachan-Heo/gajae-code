@@ -133,6 +133,13 @@ export const AWAITING_INPUT_CAPABILITY = "awaiting_input_v1";
  */
 export const TURN_STREAM_CAPABILITY = "turn_stream";
 /**
+ * Opt-in capability for delta-oriented streaming clients (such as ACP): intermediate
+ * `message_update` frames carry a minimal message shell (`{ role, content: [], id?, timestamp? }`)
+ * without cumulative `message.content` or `assistantMessageEvent.partial` snapshots, while
+ * terminal `done`/`error` payloads, `message_end`, and tool events remain intact.
+ */
+export const TURN_STREAM_COMPACT_CAPABILITY = "turn_stream_compact_v1";
+/**
  * Capability used by notification adapters that observe a host without owning its
  * work: the connection does not count as demand for the host's lifetime.
  */
