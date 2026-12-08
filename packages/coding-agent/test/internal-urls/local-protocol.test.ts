@@ -1034,12 +1034,9 @@ it("migrates nested artifacts with forward-slash path separators in manifest", a
 });
 
 it.skipIf(process.platform === "win32")(
-	"finds legacy managed roots from /tmp or /var/tmp when TMPDIR changes",
+	"leaves unrelated temporary roots untouched when TMPDIR changes without writing a global locator",
 	async () => {
-		// Regression test for issue P2: Legacy managed roots are missed when TMPDIR changes between releases.
-		// The fix ensures previousManagedLocalRoot checks multiple possible temporary directories.
-		// This test verifies that roots created in standard locations (/tmp or /var/tmp) are found
-		// even if the process now uses a different TMPDIR.
+		// An unknown previous TMPDIR is not migration authority: never guess standard locations.
 		await withTempDir(async sandbox => {
 			const agentDir = path.join(sandbox, "agent");
 			const sessionId = `tmpdir-fallback-${crypto.randomUUID()}`;
@@ -1061,9 +1058,10 @@ it.skipIf(process.platform === "win32")(
 				// Mock os.tmpdir() to return a different directory
 				// This simulates TMPDIR changing between releases
 				const nonStandardTmpDir = path.join(sandbox, "custom-tmp");
+				await fs.mkdir(nonStandardTmpDir, { mode: 0o700 });
 				const tmpdirMock = vi.spyOn(os, "tmpdir").mockReturnValue(nonStandardTmpDir);
 				try {
-					// Initialize - should find the legacy root in /tmp despite TMPDIR change
+					// Initialize only from the configured temporary location.
 					await initializeLocalRoot(options);
 				} finally {
 					tmpdirMock.mockRestore();
@@ -1071,13 +1069,14 @@ it.skipIf(process.platform === "win32")(
 
 				const localRoot = resolveLocalRoot(options);
 
-				// Verify the legacy data was found and migrated despite TMPDIR change
-				expect(await fs.readFile(path.join(localRoot, "legacy-data.json"), "utf8")).toBe(
+				// Preserve unknown legacy data instead of claiming and retiring it.
+				expect(await fs.readFile(path.join(tmpManagedRoot, "legacy-data.json"), "utf8")).toBe(
 					JSON.stringify({ legacy: true }),
 				);
-
-				// Verify the old root was retired
-				await expect(fs.lstat(tmpManagedRoot)).rejects.toMatchObject({ code: "ENOENT" });
+				await expect(fs.lstat(path.join(localRoot, "legacy-data.json"))).rejects.toMatchObject({ code: "ENOENT" });
+				await expect(fs.lstat(path.join(agentDir, "local", ".gjc-local-tmpdir-record"))).rejects.toMatchObject({
+					code: "ENOENT",
+				});
 			} finally {
 				// Cleanup
 				await fs.rm(tmpManagedRoot, { recursive: true, force: true });
@@ -1994,6 +1993,7 @@ describe("LocalProtocolHandler", () => {
 
 const PARENT_REMOVED_SCRIPT = `
 import { initializeLocalRoot, resolveLocalUrlToPath } from "./src/internal-urls/local-protocol.ts";
+import { getLocalRootsDir } from "@gajae-code/utils";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -2003,11 +2003,20 @@ const options = {
 	isManagedDestination: () => true,
 	getManagedLegacyLocalMigrationSource: () => ({ hasLegacySourceSync: () => true, capture: async () => null, retire: () => {} }),
 };
-const root = path.join(os.tmpdir(), "gjc-local", "parent-removed");
+const root = path.join(getLocalRootsDir(), "parent-removed");
+const sentinel = path.join(os.tmpdir(), "unrelated.txt");
+await fs.writeFile(sentinel, "preserve temporary storage");
 await initializeLocalRoot(options);
 await fs.rm(path.dirname(root), { recursive: true, force: true });
+try {
+	await fs.lstat(root);
+	throw new Error("managed root was not removed");
+} catch (error) {
+	if (error.code !== "ENOENT") throw error;
+}
 const resolved = resolveLocalUrlToPath("local://note.txt", options);
 if (resolved !== path.join(root, "note.txt")) throw new Error("unexpected path " + resolved);
+if (await fs.readFile(sentinel, "utf8") !== "preserve temporary storage") throw new Error("temporary storage changed");
 const parentMode = (await fs.lstat(path.dirname(root))).mode & 0o777;
 if (parentMode !== 0o700) throw new Error("parent mode " + parentMode.toString(8));
 const marker = await fs.readFile(path.join(root, ".gjc-local-legacy-migrated-v1"), "utf8");
