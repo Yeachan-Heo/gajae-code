@@ -95,6 +95,7 @@ import {
 } from "./read-internals";
 import { formatBytes, replaceTabs, shortenPath, wrapBrackets } from "./render-utils";
 import {
+	assertSqliteAvailableInActiveWorkspace,
 	enforceSqliteQueryOnly,
 	executeReadQuery,
 	getRowByKey,
@@ -2187,6 +2188,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 		truncationParam?: TruncationDirection,
 	): Promise<AgentToolResult<ReadToolDetails>> {
 		throwIfAborted(signal);
+		assertSqliteAvailableInActiveWorkspace();
 
 		const selectorInput = {
 			subPath: resolvedSqlitePath.sqliteSubPath,

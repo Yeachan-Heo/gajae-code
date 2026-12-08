@@ -1,3 +1,4 @@
+import { Database } from "bun:sqlite";
 import { afterEach, beforeAll, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
@@ -176,5 +177,24 @@ describe("--confine specialized file routes read and write through the pinned wa
 		const files = await new Bun.Archive(await fs.readFile(archivePath)).files();
 		expect(await files.get("keep.txt")?.text()).toBe("kept");
 		expect(await files.get("added.txt")?.text()).toBe("new");
+	});
+
+	it("refuses SQLite reads and writes in a confined session and leaves the database unchanged", async () => {
+		await fixture();
+		const dbPath = path.join(root, "data.db");
+		const db = new Database(dbPath);
+		db.run("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)");
+		db.run("INSERT INTO t (id, v) VALUES (1, 'kept')");
+		db.close();
+		const read = await tool(root, "read");
+		const write = await tool(root, "write");
+		const readOutput = await confined(root, () => read.execute("r", { path: "data.db:t:1" }));
+		const writeOutput = await confined(root, () => write.execute("w", { path: "data.db:t:1", content: '{"v":"x"}' }));
+		expect(readOutput).toContain("unavailable to read and write in a confined session");
+		expect(writeOutput).toContain("unavailable to read and write in a confined session");
+		const check = new Database(dbPath, { readonly: true });
+		expect(check.query("SELECT v FROM t WHERE id = 1").get()).toEqual({ v: "kept" });
+		check.close();
+		expect(text(await read.execute("r", { path: "data.db:t:1" }))).toContain("kept");
 	});
 });

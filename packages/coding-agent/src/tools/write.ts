@@ -45,6 +45,7 @@ import {
 	shortenPath,
 } from "./render-utils";
 import {
+	assertSqliteAvailableInActiveWorkspace,
 	deleteRowByKey,
 	deleteRowByRowId,
 	insertRow,
@@ -412,6 +413,7 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 	): Promise<AgentToolResult<WriteToolDetails>> {
 		let db: Database | null = null;
 		try {
+			assertSqliteAvailableInActiveWorkspace();
 			if (!resolvedSqlitePath.exists) {
 				throw new ToolError(`SQLite database '${displayPath}' not found`);
 			}
