@@ -298,7 +298,7 @@ describe("createAgentSession session storage isolation", () => {
 		SessionManager.prototype.setSessionFile = async function (this: SessionManager, ...args) {
 			const result = await originalSetSessionFile.apply(this, args);
 			// The manager now reports the successor, but the switch has not run its migration gate.
-			successorRoot = resolveLocalRoot({ getSessionId: () => this.getSessionId() });
+			successorRoot = resolveLocalRoot({ getSessionId: () => this.getSessionId(), getAgentDir: () => agentDir });
 			windowLink = tryResolveInternalUrlSync("local://notes.md");
 			return result;
 		};
