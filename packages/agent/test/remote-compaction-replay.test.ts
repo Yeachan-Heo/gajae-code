@@ -1,4 +1,4 @@
-import { beforeAll, describe, expect, test } from "bun:test";
+import { describe, expect, test } from "bun:test";
 import { DEFAULT_COMPACTION_SETTINGS, prepareCompaction } from "@gajae-code/agent-core/compaction/compaction";
 import type { CompactionEntry, SessionEntry, SessionMessageEntry } from "@gajae-code/agent-core/compaction/entries";
 import {
@@ -7,12 +7,6 @@ import {
 } from "@gajae-code/agent-core/compaction/openai";
 import { getBundledModel } from "@gajae-code/ai/models";
 import type { AssistantMessage, Usage } from "@gajae-code/ai/types";
-
-beforeAll(() => {
-	if (Bun.env.DEBUG) {
-		// Debug logging enabled
-	}
-});
 
 const timestamp = "2026-11-20T00:00:00.000Z";
 const ts = Date.parse(timestamp);
@@ -162,11 +156,6 @@ describe("re-expand trailing remote compaction", () => {
 			activeModel: claude,
 			contextWindow: 100000,
 		});
-		if (!withClaude) {
-			console.log("withClaude is undefined");
-			console.log("trailing length:", trailing.length);
-			console.log("last entry type:", trailing[trailing.length - 1]?.type);
-		}
 		expect(withClaude).toBeDefined();
 		expect(withClaude?.messagesToSummarize.length).toBeGreaterThan(0);
 	});
@@ -286,5 +275,39 @@ describe("re-expand trailing remote compaction", () => {
 		expect(prep).toBeDefined();
 		// The critical fix: the trailing compaction's summary must be preserved as previousSummary
 		expect(prep?.previousSummary).toBe(trailingCompactionSummary);
+	});
+
+	test("prepares re-expansion with the trailing summary instead of an older summary", () => {
+		const model = getBundledModel("anthropic", "claude-sonnet-4-5")!;
+		const messages = buildEntries();
+		const prior: CompactionEntry = {
+			type: "compaction",
+			id: "older",
+			parentId: null,
+			timestamp,
+			summary: "Obsolete summary",
+			firstKeptEntryId: "u0",
+			tokensBefore: 10000,
+		};
+		const trailing: CompactionEntry = {
+			...prior,
+			id: "newer",
+			parentId: messages.at(-1)!.id,
+			summary: "Latest decisions supersede the older summary",
+			preserveData: withOpenAiRemoteCompactionPreserveData(undefined, {
+				provider: "openai",
+				replacementHistory: [],
+				compactionItem: { type: "compaction", encrypted_content: "encrypted" },
+			}),
+		};
+		const preparation = prepareCompaction([prior, ...messages, trailing], DEFAULT_COMPACTION_SETTINGS, {
+			activeModel: model,
+			contextWindow: 100000,
+		});
+		expect(preparation?.previousSummary).toBe(trailing.summary);
+		expect(preparation?.previousPreserveData).toEqual(trailing.preserveData);
+		expect(preparation?.messagesToSummarize).toContainEqual(
+			messages[0].type === "message" ? messages[0].message : undefined,
+		);
 	});
 });

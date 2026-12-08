@@ -17880,6 +17880,15 @@ export class AgentSession {
 		);
 	}
 
+	#getCompactionBranch(): SessionEntry[] {
+		const entries = this.#withoutEphemeralCustomMessageEntries(this.sessionManager.getBranch());
+		// Re-expansion crosses the previous eviction boundary. Ordinary branch reads
+		// deliberately leave cold-spill notices in place; summaries need the bodies.
+		return entries.at(-1)?.type === "compaction"
+			? this.#withoutEphemeralCustomMessageEntries(this.sessionManager.getBranchForFidelity())
+			: entries;
+	}
+
 	/**
 	 * Sent ephemeral copies stay in live state so the provider prefix is stable. A new
 	 * copy is only worth appending when its provider-visible content changed; an
@@ -26792,7 +26801,7 @@ export class AgentSession {
 				}
 
 				const compactionSettings = this.settings.getGroup("compaction");
-				const pathEntries = this.#withoutEphemeralCustomMessageEntries(this.sessionManager.getBranch());
+				const pathEntries = this.#getCompactionBranch();
 
 				const preparation = prepareCompaction(
 					pathEntries,
@@ -29535,7 +29544,7 @@ export class AgentSession {
 
 			if (autoCompactionSignal.aborted) return await emitAborted();
 
-			const pathEntries = this.#withoutEphemeralCustomMessageEntries(this.sessionManager.getBranch());
+			const pathEntries = this.#getCompactionBranch();
 			const compactionManager = this.sessionManager;
 
 			// Emergency/overflow-recovery compaction is conservative: apply the token
