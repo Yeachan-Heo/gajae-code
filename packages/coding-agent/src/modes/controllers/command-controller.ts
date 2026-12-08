@@ -14,6 +14,18 @@ import type { KeybindingsManager } from "../../config/keybindings";
 import { clearClaudePluginRootsCache } from "../../discovery/helpers";
 import { loadCustomShare } from "../../export/custom-share";
 import type { CompactOptions } from "../../extensibility/extensions/types";
+import {
+	type FreshAuditResult,
+	parseFreshAuditArgs,
+	renderFreshAuditMarkdown,
+	runFreshAudit,
+} from "../../fresh-audit/audit";
+import {
+	type RestartFromAuditResult,
+	renderRestartReport,
+	restartFromAudit,
+	restartFromAuditArtifact,
+} from "../../fresh-audit/restart";
 import type { HindsightApi, HindsightSessionState } from "../../hindsight";
 import { BashExecutionComponent } from "../../modes/components/bash-execution";
 import { BorderedLoader } from "../../modes/components/bordered-loader";
@@ -1242,8 +1254,12 @@ export class CommandController {
 		}
 	}
 
-	async #runNewSessionFlow(options?: NewSessionOptions, label: string = "New session started"): Promise<boolean> {
-		if (!(await this.ctx.session.newSession(options))) return false;
+	async #runNewSessionFlow(
+		options?: NewSessionOptions,
+		label: string = "New session started",
+		start: () => Promise<boolean> = () => this.ctx.session.newSession(options),
+	): Promise<boolean> {
+		if (!(await start())) return false;
 		if (this.ctx.isStopped?.()) return false;
 		clearInteractiveActivityLoaders(this.ctx);
 
@@ -1708,6 +1724,102 @@ export class CommandController {
 			}
 			releaseActivityIndicator();
 		}
+	}
+
+	async handleFreshAuditCommand(args: string): Promise<void> {
+		const parsed = parseFreshAuditArgs(args);
+		if (parsed.kind === "error") {
+			this.ctx.showError(parsed.message);
+			return;
+		}
+		if (this.ctx.session.isStreaming) {
+			this.ctx.showWarning("Wait for the current response to finish or abort it before running /fresh-audit.");
+			return;
+		}
+		if (parsed.kind === "restart") {
+			await this.#restartFromAudit(() => restartFromAuditArtifact(this.ctx.session, parsed.artifact));
+			return;
+		}
+
+		const releaseActivityIndicator = suspendInteractiveActivityIndicator(this.ctx);
+		const abortController = new AbortController();
+		const originalOnEscape = this.ctx.editor.onEscape;
+		this.ctx.editor.onEscape = () => {
+			abortController.abort();
+		};
+		const auditLoader = new Loader(
+			this.ctx.ui,
+			spinner => theme.fg("accent", spinner),
+			text => theme.fg("muted", text),
+			"Running fresh audit with an isolated critic… (esc to cancel)",
+			getSymbolTheme().spinnerFrames,
+		);
+		this.ctx.statusContainer.addChild(auditLoader);
+		this.ctx.ui.requestRender();
+
+		let audit: FreshAuditResult;
+		try {
+			audit = await runFreshAudit(this.ctx.session, {
+				model: parsed.model,
+				focus: parsed.focus,
+				signal: abortController.signal,
+			});
+		} catch (error) {
+			if (this.ctx.isStopped?.()) return;
+			if (abortController.signal.aborted) {
+				this.ctx.showError("Fresh audit cancelled");
+			} else {
+				const message = error instanceof Error ? error.message : String(error);
+				this.ctx.showError(`Fresh audit failed: ${operatorErrorMessage(error, message)}`);
+			}
+			return;
+		} finally {
+			auditLoader.stop();
+			if (!this.ctx.isStopped?.()) {
+				this.ctx.statusContainer.clear();
+				this.ctx.editor.onEscape = originalOnEscape;
+			}
+			releaseActivityIndicator();
+		}
+		if (this.ctx.isStopped?.()) return;
+
+		// The verdict goes to the user; it is never injected into the audited session's context.
+		showMarkdownPanel(this.ctx, "Fresh audit", renderFreshAuditMarkdown(audit));
+		const restartOption = "Restart from audit (new clean session)";
+		const choice = await this.ctx.showHookSelector(`Fresh audit verdict: ${audit.record.verdict.verdict}`, [
+			"Continue in this session",
+			restartOption,
+		]);
+		if (this.ctx.isStopped?.()) return;
+		if (choice !== restartOption) {
+			this.ctx.showStatus(
+				`Fresh audit saved to ${audit.artifact}. Run /fresh-audit restart ${audit.artifact} to restart from it later.`,
+			);
+			return;
+		}
+		await this.#restartFromAudit(() => restartFromAudit(this.ctx.session, audit.record, audit.artifact));
+	}
+
+	async #restartFromAudit(start: () => Promise<RestartFromAuditResult | undefined>): Promise<void> {
+		let result: RestartFromAuditResult | undefined;
+		const switched = await this.#runNewSessionFlow(undefined, "Restarted from audit", async () => {
+			try {
+				result = await start();
+			} catch (error) {
+				const message = error instanceof Error ? error.message : String(error);
+				this.ctx.showError(`Restart from audit failed: ${operatorErrorMessage(error, message)}`);
+				return false;
+			}
+			return result !== undefined;
+		});
+		if (!switched || !result) return;
+		// Show the seeded goal and audit reference that the new session starts from.
+		this.ctx.rebuildChatFromMessages("replace-identity");
+		this.ctx.chatContainer.addChild(new Spacer(1));
+		this.ctx.chatContainer.addChild(
+			new Text(theme.fg("accent", `${theme.status.success} ${renderRestartReport(result)}`), 1, 1),
+		);
+		this.ctx.ui.requestRender();
 	}
 
 	async handleContributionPrepCommand(customInstructions?: string): Promise<void> {

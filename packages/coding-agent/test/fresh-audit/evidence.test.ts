@@ -1,0 +1,347 @@
+import { afterEach, describe, expect, it } from "bun:test";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import type { AgentMessage } from "@gajae-code/agent-core";
+import {
+	annotateArtifactPathExistence,
+	buildEvidenceBundle,
+	collectWorkspaceState,
+	extractArtifactPaths,
+	extractTrace,
+	extractUserRequests,
+	FRESH_AUDIT_ENTRY_TYPE,
+	type FreshAuditEntryData,
+	type FreshAuditWorkspaceState,
+	hashEvidenceBundle,
+} from "../../src/fresh-audit/evidence";
+import type { SessionEntry } from "../../src/session/session-manager";
+
+let counter = 0;
+function entry(message: AgentMessage): SessionEntry {
+	counter++;
+	return {
+		type: "message",
+		id: `e${counter}`,
+		parentId: counter > 1 ? `e${counter - 1}` : null,
+		timestamp: new Date(0).toISOString(),
+		message,
+	} as SessionEntry;
+}
+
+function user(text: string, extra: Record<string, unknown> = {}): AgentMessage {
+	return { role: "user", content: text, timestamp: 1, ...extra } as AgentMessage;
+}
+
+function assistant(content: unknown[]): AgentMessage {
+	return {
+		role: "assistant",
+		content,
+		api: "anthropic-messages",
+		provider: "anthropic",
+		model: "test",
+		usage: {
+			input: 0,
+			output: 0,
+			cacheRead: 0,
+			cacheWrite: 0,
+			totalTokens: 0,
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+		},
+		stopReason: "toolUse",
+		timestamp: 2,
+	} as AgentMessage;
+}
+
+function toolResult(toolCallId: string, toolName: string, text: string, isError = false): AgentMessage {
+	return {
+		role: "toolResult",
+		toolCallId,
+		toolName,
+		content: [{ type: "text", text }],
+		isError,
+		timestamp: 3,
+	} as AgentMessage;
+}
+
+function sampleEntries(): SessionEntry[] {
+	return [
+		entry(user("Make the export render charts/summary.png correctly")),
+		entry(
+			assistant([
+				{ type: "thinking", thinking: "SECRET_REASONING one more gate, almost there" },
+				{ type: "redactedThinking", data: "REDACTED_BLOB" },
+				{ type: "text", text: "NARRATIVE_PROSE I am confident this is nearly done" },
+				{ type: "toolCall", id: "call-1", name: "read", arguments: { path: "charts/summary.png" } },
+				{ type: "toolCall", id: "call-2", name: "bash", arguments: { command: "bun test export" } },
+			]),
+		),
+		entry(toolResult("call-1", "read", "image bytes")),
+		entry(toolResult("call-2", "bash", "1 fail: wrote output to out/report.pdf", true)),
+		entry(user("auto continue", { synthetic: true })),
+		entry({
+			role: "custom",
+			customType: "handoff",
+			content: "HANDOFF_PROSE summary written by the model",
+			display: true,
+			timestamp: 4,
+		} as AgentMessage),
+		entry({
+			role: "bashExecution",
+			command: "ls out",
+			output: "report.pdf",
+			exitCode: 0,
+			cancelled: false,
+			truncated: false,
+			timestamp: 5,
+		} as AgentMessage),
+		entry(user("Still broken, the chart is blank")),
+	];
+}
+
+const NOT_GIT: FreshAuditWorkspaceState = { kind: "not_git" };
+
+describe("fresh-audit evidence bundle", () => {
+	const tempDirs: string[] = [];
+	afterEach(() => {
+		for (const dir of tempDirs.splice(0)) fs.rmSync(dir, { recursive: true, force: true });
+	});
+
+	it("keeps verbatim non-synthetic user requests only", () => {
+		const requests = extractUserRequests(sampleEntries());
+		expect(requests.omitted).toBe(0);
+		expect(requests.entries.map(request => request.text)).toEqual([
+			"Make the export render charts/summary.png correctly",
+			"Still broken, the chart is blank",
+		]);
+	});
+
+	it("strips assistant prose, thinking, redacted thinking, and model-authored custom messages", () => {
+		const { bundle } = buildEvidenceBundle({
+			sessionId: "s1",
+			cwd: "/work",
+			entries: sampleEntries(),
+			workspace: NOT_GIT,
+			artifactPaths: [],
+		});
+		const serialized = JSON.stringify(bundle);
+		expect(serialized).not.toContain("SECRET_REASONING");
+		expect(serialized).not.toContain("REDACTED_BLOB");
+		expect(serialized).not.toContain("NARRATIVE_PROSE");
+		expect(serialized).not.toContain("HANDOFF_PROSE");
+		expect(serialized).not.toContain("auto continue");
+	});
+
+	it("preserves tool call names, arguments, and paired outcomes plus user commands", () => {
+		const trace = extractTrace(sampleEntries());
+		expect(trace.total).toBe(3);
+		expect(trace.entries).toEqual([
+			{
+				kind: "tool_call",
+				tool: "read",
+				toolCallId: "call-1",
+				arguments: { path: "charts/summary.png" },
+				result: { isError: false, text: "image bytes" },
+			},
+			{
+				kind: "tool_call",
+				tool: "bash",
+				toolCallId: "call-2",
+				arguments: { command: "bun test export" },
+				result: { isError: true, text: "1 fail: wrote output to out/report.pdf" },
+			},
+			{ kind: "user_bash", command: "ls out", exitCode: 0, output: "report.pdf" },
+		]);
+	});
+
+	it("bounds huge arguments and results and records a call that never returned", () => {
+		const big = "x".repeat(50_000);
+		const trace = extractTrace([
+			entry(
+				assistant([
+					{ type: "toolCall", id: "w", name: "write", arguments: { path: "a.ts", content: big } },
+					{ type: "toolCall", id: "pending", name: "bash", arguments: { command: "sleep 100" } },
+				]),
+			),
+			entry(toolResult("w", "write", big)),
+		]);
+		const write = trace.entries[0];
+		expect(write.kind).toBe("tool_call");
+		if (write.kind !== "tool_call") throw new Error("unreachable");
+		expect(write.argumentsTruncated).toBe(true);
+		expect(JSON.stringify(write.arguments).length).toBeLessThan(2_100);
+		expect(write.result?.truncatedChars).toBeGreaterThan(40_000);
+		expect(write.result?.text.length).toBeLessThan(1_600);
+		const pending = trace.entries[1];
+		expect(pending.kind === "tool_call" && pending.result).toBeNull();
+	});
+
+	it("keeps only the most recent trace entries when the session is long", () => {
+		const entries: SessionEntry[] = [];
+		for (let index = 0; index < 400; index++) {
+			entries.push(
+				entry(assistant([{ type: "toolCall", id: `c${index}`, name: "read", arguments: { path: `f${index}` } }])),
+			);
+		}
+		const trace = extractTrace(entries);
+		expect(trace.total).toBe(400);
+		expect(trace.omitted).toBe(400 - trace.entries.length);
+		const last = trace.entries[trace.entries.length - 1];
+		expect(last.kind === "tool_call" && last.toolCallId).toBe("c399");
+	});
+
+	it("extracts non-code artifact paths newest first from arguments, results, and file mentions", () => {
+		const paths = extractArtifactPaths([
+			...sampleEntries(),
+			entry(toolResult("other", "fetch", "see https://example.com/remote.png and ./notes/plan.md")),
+			entry({ role: "fileMention", files: [{ path: "docs/brief.pdf", content: "" }], timestamp: 6 } as AgentMessage),
+		]);
+		expect(paths).toEqual([
+			{ path: "docs/brief.pdf", source: "file_mention" },
+			{ path: "./notes/plan.md", source: "tool_result", tool: "fetch" },
+			{ path: "out/report.pdf", source: "tool_result", tool: "bash" },
+			{ path: "charts/summary.png", source: "tool_argument", tool: "read" },
+		]);
+	});
+
+	it("annotates whether referenced artifact paths exist", async () => {
+		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "fresh-audit-paths-"));
+		tempDirs.push(dir);
+		fs.writeFileSync(path.join(dir, "present.png"), "x");
+		const annotated = await annotateArtifactPathExistence(
+			[
+				{ path: "present.png", source: "tool_argument" },
+				{ path: "missing.pdf", source: "tool_result" },
+			],
+			dir,
+		);
+		expect(annotated.map(item => item.exists)).toEqual([true, false]);
+	});
+
+	it("hashes the canonical bundle deterministically and detects changed evidence", () => {
+		const input = {
+			sessionId: "s1",
+			cwd: "/work",
+			entries: sampleEntries(),
+			workspace: NOT_GIT,
+			artifactPaths: [],
+		};
+		const first = buildEvidenceBundle(input);
+		const second = buildEvidenceBundle(input);
+		expect(first.bundleHash).toMatch(/^[0-9a-f]{64}$/);
+		expect(second.bundleHash).toBe(first.bundleHash);
+		expect(hashEvidenceBundle(first.bundle)).toBe(first.bundleHash);
+		const changed = buildEvidenceBundle({ ...input, workspace: { kind: "git_error", message: "boom" } });
+		expect(changed.bundleHash).not.toBe(first.bundleHash);
+	});
+
+	it("records prior audit delta metadata for audit-on-audit loop detection", () => {
+		const entries = sampleEntries();
+		const base = { sessionId: "s1", cwd: "/work", workspace: NOT_GIT, artifactPaths: [] };
+		const first = buildEvidenceBundle({ ...base, entries });
+		expect(first.bundle.priorAudit).toBeUndefined();
+		const prior: FreshAuditEntryData = {
+			artifact: "artifact://3",
+			bundleHash: first.bundleHash,
+			verdict: "ITERATE",
+			createdAt: "2026-01-01T00:00:00.000Z",
+			sectionHashes: first.bundle.sectionHashes,
+			traceTotal: first.bundle.trace.total,
+		};
+		const auditEntry = {
+			type: "custom",
+			customType: FRESH_AUDIT_ENTRY_TYPE,
+			data: prior,
+			id: "audit",
+			parentId: null,
+			timestamp: new Date(0).toISOString(),
+		} as SessionEntry;
+
+		const repeat = buildEvidenceBundle({ ...base, entries: [...entries, auditEntry] });
+		expect(repeat.bundle.priorAudit).toEqual({
+			artifact: "artifact://3",
+			bundleHash: first.bundleHash,
+			verdict: "ITERATE",
+			createdAt: "2026-01-01T00:00:00.000Z",
+			delta: { evidenceChanged: false, changedSections: [], newTraceEntries: 0 },
+		});
+
+		const progressed = buildEvidenceBundle({
+			...base,
+			entries: [
+				...entries,
+				auditEntry,
+				entry(assistant([{ type: "toolCall", id: "n1", name: "edit", arguments: { path: "src/chart.ts" } }])),
+			],
+		});
+		expect(progressed.bundle.priorAudit?.delta).toEqual({
+			evidenceChanged: true,
+			changedSections: ["trace"],
+			newTraceEntries: 1,
+		});
+	});
+
+	it("ignores malformed prior audit entries", () => {
+		const { bundle } = buildEvidenceBundle({
+			sessionId: "s1",
+			cwd: "/work",
+			entries: [
+				...sampleEntries(),
+				{
+					type: "custom",
+					customType: FRESH_AUDIT_ENTRY_TYPE,
+					data: { artifact: "artifact://1" },
+					id: "bad",
+					parentId: null,
+					timestamp: new Date(0).toISOString(),
+				} as SessionEntry,
+			],
+			workspace: NOT_GIT,
+			artifactPaths: [],
+		});
+		expect(bundle.priorAudit).toBeUndefined();
+	});
+
+	it("captures git status and diff, and degrades outside a repository", async () => {
+		const plain = fs.mkdtempSync(path.join(os.tmpdir(), "fresh-audit-plain-"));
+		tempDirs.push(plain);
+		expect(await collectWorkspaceState(plain)).toEqual({ kind: "not_git" });
+
+		const repo = fs.mkdtempSync(path.join(os.tmpdir(), "fresh-audit-git-"));
+		tempDirs.push(repo);
+		const run = (...args: string[]) => {
+			const result = Bun.spawnSync(["git", ...args], { cwd: repo });
+			if (result.exitCode !== 0) throw new Error(result.stderr.toString());
+		};
+		run("init", "-q");
+		run("config", "user.email", "t@example.com");
+		run("config", "user.name", "t");
+		fs.writeFileSync(path.join(repo, "a.txt"), "one\n");
+		run("add", "a.txt");
+		run("commit", "-q", "-m", "init");
+		fs.writeFileSync(path.join(repo, "a.txt"), "two\n");
+		fs.writeFileSync(path.join(repo, "new.txt"), "fresh\n");
+
+		const state = await collectWorkspaceState(repo);
+		expect(state.kind).toBe("git");
+		if (state.kind !== "git") throw new Error("unreachable");
+		expect(state.head).toMatch(/^[0-9a-f]{40}$/);
+		expect(state.status).toContain(" M a.txt");
+		expect(state.status).toContain("?? new.txt");
+		expect(state.diff).toContain("-one");
+		expect(state.diff).toContain("+two");
+	});
+
+	it("captures staged changes in a repository without commits", async () => {
+		const repo = fs.mkdtempSync(path.join(os.tmpdir(), "fresh-audit-nohead-"));
+		tempDirs.push(repo);
+		Bun.spawnSync(["git", "init", "-q"], { cwd: repo });
+		fs.writeFileSync(path.join(repo, "staged.txt"), "staged\n");
+		Bun.spawnSync(["git", "add", "staged.txt"], { cwd: repo });
+		const state = await collectWorkspaceState(repo);
+		expect(state.kind).toBe("git");
+		if (state.kind !== "git") throw new Error("unreachable");
+		expect(state.head).toBeNull();
+		expect(state.diff).toContain("+staged");
+	});
+});

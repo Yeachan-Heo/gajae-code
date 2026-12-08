@@ -2415,6 +2415,46 @@ const BUILTIN_SLASH_COMMAND_REGISTRY: ReadonlyArray<SlashCommandSpec> = [
 		},
 	},
 	{
+		name: "fresh-audit",
+		priority: 70,
+		description: "Audit this session's premise with an isolated critic, then optionally restart from the audit",
+		inlineHint: "[--model <pattern>] [focus] | restart [artifact://<id>]",
+		acpInputHint: "[--model <pattern>] [focus] | restart [artifact://<id>]",
+		allowArgs: true,
+		handle: async (command, runtime) => {
+			// Lazy: the audit runtime pulls in the task executor, which imports this registry.
+			const { parseFreshAuditArgs, renderFreshAuditMarkdown, runFreshAudit } = await import("../fresh-audit/audit");
+			const { renderRestartReport, restartFromAuditArtifact } = await import("../fresh-audit/restart");
+			const parsed = parseFreshAuditArgs(command.args);
+			if (parsed.kind === "error") return usage(parsed.message, runtime);
+			if (parsed.kind === "restart") {
+				let restarted: Awaited<ReturnType<typeof restartFromAuditArtifact>>;
+				try {
+					restarted = await restartFromAuditArtifact(runtime.session, parsed.artifact);
+				} catch (err) {
+					return usage(`Restart from audit failed: ${errorMessage(err)}`, runtime);
+				}
+				if (!restarted) return usage("Restart from audit cancelled; current session is unchanged.", runtime);
+				await runtime.output(renderRestartReport(restarted));
+				return commandConsumed();
+			}
+			let audit: Awaited<ReturnType<typeof runFreshAudit>>;
+			try {
+				audit = await runFreshAudit(runtime.session, { model: parsed.model, focus: parsed.focus });
+			} catch (err) {
+				return usage(`Fresh audit failed: ${errorMessage(err)}`, runtime);
+			}
+			await runtime.output(
+				`${renderFreshAuditMarkdown(audit)}\n\nRestart from this audit in a new clean session: /fresh-audit restart ${audit.artifact}`,
+			);
+			return commandConsumed();
+		},
+		handleTui: async (command, runtime) => {
+			runtime.ctx.editor.setText("");
+			await runtime.ctx.handleFreshAuditCommand(command.args);
+		},
+	},
+	{
 		name: "contribute-pr",
 		aliases: ["contribution-prep"],
 		description: "Dump redacted session context and write a worker prompt for a separate terminal",

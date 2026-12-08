@@ -1,0 +1,597 @@
+/**
+ * Runtime-built evidence bundle for `/fresh-audit`.
+ *
+ * The bundle is assembled mechanically from the session transcript and the
+ * workspace. It never asks the (possibly anchored) orchestrator model to
+ * summarize what happened: assistant prose and every thinking/reasoning block
+ * are dropped, and only verbatim user requests, tool-call names/arguments,
+ * bounded tool outcomes, the git working-tree state, and referenced
+ * non-code artifact paths survive.
+ */
+import { createHash } from "node:crypto";
+import * as fs from "node:fs/promises";
+import * as os from "node:os";
+import * as path from "node:path";
+import type { AgentMessage } from "@gajae-code/agent-core";
+import type { ImageContent, TextContent } from "@gajae-code/ai/core";
+import { canonicalJson } from "../sdk/broker/canonical-json";
+import type { SessionEntry } from "../session/session-manager";
+import * as git from "../utils/git";
+
+export const FRESH_AUDIT_BUNDLE_SCHEMA = "gjc.fresh_audit.evidence.v1";
+/** Session custom-entry type recording each persisted audit (never sent to the model). */
+export const FRESH_AUDIT_ENTRY_TYPE = "fresh-audit";
+
+const MAX_USER_REQUEST_CHARS = 16_000;
+const MAX_USER_REQUESTS_TOTAL_CHARS = 64_000;
+const MAX_TRACE_ENTRIES = 160;
+const MAX_TRACE_TOTAL_CHARS = 120_000;
+const MAX_ARGUMENT_STRING_CHARS = 600;
+const MAX_ARGUMENT_JSON_CHARS = 2_000;
+const MAX_RESULT_CHARS = 1_500;
+const MAX_GIT_STATUS_CHARS = 20_000;
+const MAX_GIT_DIFF_CHARS = 60_000;
+const MAX_ARTIFACT_PATHS = 40;
+
+/**
+ * Extensions treated as non-code / multimodal inputs and outputs (images,
+ * media, documents, data exports). Source files are covered by the git diff.
+ */
+const NON_CODE_EXTENSIONS = new Set([
+	"png",
+	"jpg",
+	"jpeg",
+	"gif",
+	"webp",
+	"bmp",
+	"tif",
+	"tiff",
+	"svg",
+	"heic",
+	"heif",
+	"avif",
+	"ico",
+	"psd",
+	"mp3",
+	"wav",
+	"m4a",
+	"aac",
+	"flac",
+	"ogg",
+	"opus",
+	"mp4",
+	"mov",
+	"webm",
+	"mkv",
+	"avi",
+	"m4v",
+	"pdf",
+	"doc",
+	"docx",
+	"ppt",
+	"pptx",
+	"xls",
+	"xlsx",
+	"odt",
+	"ods",
+	"odp",
+	"rtf",
+	"epub",
+	"csv",
+	"tsv",
+	"ipynb",
+	"html",
+	"htm",
+	"md",
+	"txt",
+	"log",
+]);
+
+const PATH_IN_TEXT_PATTERN = new RegExp(
+	String.raw`(?:~|\.{1,2}|[A-Za-z0-9_@+-]+)?(?:/[A-Za-z0-9_.@+-]+)*/?[A-Za-z0-9_.@+-]+\.(${[...NON_CODE_EXTENSIONS].join("|")})(?![A-Za-z0-9])`,
+	"gi",
+);
+
+export interface FreshAuditUserRequest {
+	/** 1-based ordinal among user requests in the session branch. */
+	index: number;
+	text: string;
+	/** Characters omitted from the end of an oversized request. */
+	truncatedChars?: number;
+	/** Inline images attached to the request. */
+	images?: number;
+}
+
+export interface FreshAuditToolOutcome {
+	isError: boolean;
+	text: string;
+	truncatedChars?: number;
+	images?: number;
+	/** Heavy content was spilled out of the transcript after compaction. */
+	evicted?: true;
+}
+
+export interface FreshAuditToolCallEntry {
+	kind: "tool_call";
+	tool: string;
+	toolCallId: string;
+	arguments: unknown;
+	argumentsTruncated?: true;
+	/** Absent result means the call never produced a recorded outcome. */
+	result: FreshAuditToolOutcome | null;
+}
+
+export interface FreshAuditUserCommandEntry {
+	kind: "user_bash" | "user_python";
+	command: string;
+	exitCode: number | null;
+	output: string;
+	truncatedChars?: number;
+}
+
+export type FreshAuditTraceEntry = FreshAuditToolCallEntry | FreshAuditUserCommandEntry;
+
+export type FreshAuditWorkspaceState =
+	| {
+			kind: "git";
+			root: string;
+			head: string | null;
+			status: string;
+			statusTruncatedChars?: number;
+			diff: string;
+			diffTruncatedChars?: number;
+	  }
+	| { kind: "not_git" }
+	| { kind: "git_error"; message: string };
+
+export interface FreshAuditArtifactPath {
+	path: string;
+	source: "tool_argument" | "tool_result" | "file_mention";
+	tool?: string;
+	exists?: boolean;
+}
+
+export interface FreshAuditSectionHashes {
+	userRequests: string;
+	trace: string;
+	workspace: string;
+	artifactPaths: string;
+}
+
+/** Payload recorded in the session's `fresh-audit` custom entry. */
+export interface FreshAuditEntryData {
+	artifact: string;
+	bundleHash: string;
+	verdict: string;
+	createdAt: string;
+	sectionHashes: FreshAuditSectionHashes;
+	traceTotal: number;
+	/** Present when the artifact was copied into a restarted session. */
+	copiedFrom?: { sessionId: string; artifact: string };
+}
+
+export interface FreshAuditPriorAudit {
+	artifact: string;
+	bundleHash: string;
+	verdict: string;
+	createdAt: string;
+	delta: {
+		evidenceChanged: boolean;
+		changedSections: Array<keyof FreshAuditSectionHashes>;
+		newTraceEntries: number;
+	};
+}
+
+export interface FreshAuditEvidenceBundle {
+	schema: typeof FRESH_AUDIT_BUNDLE_SCHEMA;
+	sessionId: string;
+	cwd: string;
+	/** Optional user-provided focus hint; never orchestrator framing. */
+	userFocus?: string;
+	userRequests: { entries: FreshAuditUserRequest[]; omitted: number };
+	trace: { entries: FreshAuditTraceEntry[]; total: number; omitted: number };
+	workspace: FreshAuditWorkspaceState;
+	artifactPaths: FreshAuditArtifactPath[];
+	sectionHashes: FreshAuditSectionHashes;
+	priorAudit?: FreshAuditPriorAudit;
+}
+
+export function sha256Hex(text: string): string {
+	return createHash("sha256").update(text).digest("hex");
+}
+
+/** Deterministic SHA-256 of the canonicalized bundle payload. */
+export function hashEvidenceBundle(bundle: FreshAuditEvidenceBundle): string {
+	return sha256Hex(canonicalJson(bundle));
+}
+
+function truncateChars(text: string, max: number): { text: string; truncatedChars?: number } {
+	if (text.length <= max) return { text };
+	return { text: text.slice(0, max), truncatedChars: text.length - max };
+}
+
+/** Keep the head and tail of oversized tool output; the end of a result usually carries its outcome. */
+function truncateHeadTail(text: string, max: number): { text: string; truncatedChars?: number } {
+	if (text.length <= max) return { text };
+	const tailChars = Math.floor(max / 3);
+	const headChars = max - tailChars;
+	const omitted = text.length - max;
+	return {
+		text: `${text.slice(0, headChars)}\n[… ${omitted} chars omitted …]\n${text.slice(text.length - tailChars)}`,
+		truncatedChars: omitted,
+	};
+}
+
+function boundValue(value: unknown, depth = 0): unknown {
+	if (typeof value === "string") {
+		if (value.length <= MAX_ARGUMENT_STRING_CHARS) return value;
+		return `${value.slice(0, MAX_ARGUMENT_STRING_CHARS)}[… ${value.length - MAX_ARGUMENT_STRING_CHARS} chars omitted]`;
+	}
+	if (depth >= 6) return value === null || typeof value !== "object" ? value : "[nested value omitted]";
+	if (Array.isArray(value)) return value.map(item => boundValue(item, depth + 1));
+	if (value && typeof value === "object") {
+		const bounded: Record<string, unknown> = {};
+		for (const [key, item] of Object.entries(value as Record<string, unknown>)) {
+			bounded[key] = boundValue(item, depth + 1);
+		}
+		return bounded;
+	}
+	return value;
+}
+
+function boundArguments(args: unknown): { arguments: unknown; argumentsTruncated?: true } {
+	const bounded = boundValue(args ?? {});
+	const serialized = canonicalJson(bounded);
+	const changed = serialized !== canonicalJson(args ?? {});
+	if (serialized.length <= MAX_ARGUMENT_JSON_CHARS) {
+		return changed ? { arguments: bounded, argumentsTruncated: true } : { arguments: bounded };
+	}
+	return {
+		arguments: `${serialized.slice(0, MAX_ARGUMENT_JSON_CHARS)}[… ${serialized.length - MAX_ARGUMENT_JSON_CHARS} chars omitted]`,
+		argumentsTruncated: true,
+	};
+}
+
+function splitContent(content: string | (TextContent | ImageContent)[]): { text: string; images: number } {
+	if (typeof content === "string") return { text: content, images: 0 };
+	let images = 0;
+	const parts: string[] = [];
+	for (const block of content) {
+		if (block.type === "text") parts.push(block.text);
+		else if (block.type === "image") images++;
+	}
+	return { text: parts.join("\n"), images };
+}
+
+interface MessageEntryView {
+	message: AgentMessage;
+	evicted: boolean;
+}
+
+function messageEntries(entries: readonly SessionEntry[]): MessageEntryView[] {
+	const views: MessageEntryView[] = [];
+	for (const entry of entries) {
+		if (entry.type !== "message") continue;
+		views.push({ message: entry.message, evicted: entry.evictedContent !== undefined });
+	}
+	return views;
+}
+
+/**
+ * Extract verbatim, non-synthetic user requests. Developer, custom (including
+ * handoff documents), compaction, and branch summaries are model- or
+ * system-authored and never count as user requests.
+ */
+export function extractUserRequests(entries: readonly SessionEntry[]): FreshAuditEvidenceBundle["userRequests"] {
+	const all: FreshAuditUserRequest[] = [];
+	for (const { message } of messageEntries(entries)) {
+		if (message.role !== "user" || message.synthetic) continue;
+		const { text, images } = splitContent(message.content);
+		if (!text.trim() && images === 0) continue;
+		const bounded = truncateChars(text, MAX_USER_REQUEST_CHARS);
+		all.push({
+			index: all.length + 1,
+			text: bounded.text,
+			...(bounded.truncatedChars ? { truncatedChars: bounded.truncatedChars } : {}),
+			...(images > 0 ? { images } : {}),
+		});
+	}
+	let total = all.reduce((sum, request) => sum + request.text.length, 0);
+	if (total <= MAX_USER_REQUESTS_TOTAL_CHARS) return { entries: all, omitted: 0 };
+	// Keep the original request and the most recent ones; drop from the middle.
+	const kept = [...all];
+	let omitted = 0;
+	while (total > MAX_USER_REQUESTS_TOTAL_CHARS && kept.length > 2) {
+		const [removed] = kept.splice(1, 1);
+		total -= removed.text.length;
+		omitted++;
+	}
+	return { entries: kept, omitted };
+}
+
+/**
+ * Build the observable execution trace: tool calls (name + bounded arguments)
+ * paired with bounded outcomes, plus user-run `!`/`$` commands. Assistant text
+ * and thinking blocks are never read.
+ */
+export function extractTrace(entries: readonly SessionEntry[]): FreshAuditEvidenceBundle["trace"] {
+	const views = messageEntries(entries);
+	const results = new Map<string, FreshAuditToolOutcome>();
+	for (const { message, evicted } of views) {
+		if (message.role !== "toolResult") continue;
+		const { text, images } = splitContent(message.content);
+		const bounded = truncateHeadTail(text, MAX_RESULT_CHARS);
+		results.set(message.toolCallId, {
+			isError: message.isError,
+			text: bounded.text,
+			...(bounded.truncatedChars ? { truncatedChars: bounded.truncatedChars } : {}),
+			...(images > 0 ? { images } : {}),
+			...(evicted ? { evicted: true as const } : {}),
+		});
+	}
+
+	const all: FreshAuditTraceEntry[] = [];
+	for (const { message } of views) {
+		if (message.role === "assistant") {
+			for (const block of message.content) {
+				if (block.type !== "toolCall") continue;
+				all.push({
+					kind: "tool_call",
+					tool: block.name,
+					toolCallId: block.id,
+					...boundArguments(block.arguments),
+					result: results.get(block.id) ?? null,
+				});
+			}
+		} else if (message.role === "bashExecution" || message.role === "pythonExecution") {
+			const bounded = truncateHeadTail(message.output, MAX_RESULT_CHARS);
+			all.push({
+				kind: message.role === "bashExecution" ? "user_bash" : "user_python",
+				command: message.role === "bashExecution" ? message.command : message.code,
+				exitCode: message.exitCode ?? null,
+				output: bounded.text,
+				...(bounded.truncatedChars ? { truncatedChars: bounded.truncatedChars } : {}),
+			});
+		}
+	}
+
+	// Keep the most recent entries within both the count and size budgets.
+	const kept: FreshAuditTraceEntry[] = [];
+	let size = 0;
+	for (let index = all.length - 1; index >= 0 && kept.length < MAX_TRACE_ENTRIES; index--) {
+		const entrySize = canonicalJson(all[index]).length;
+		if (kept.length > 0 && size + entrySize > MAX_TRACE_TOTAL_CHARS) break;
+		kept.push(all[index]);
+		size += entrySize;
+	}
+	kept.reverse();
+	return { entries: kept, total: all.length, omitted: all.length - kept.length };
+}
+
+function nonCodeExtension(candidate: string): boolean {
+	const ext = path.extname(candidate).slice(1).toLowerCase();
+	return ext.length > 0 && NON_CODE_EXTENSIONS.has(ext);
+}
+
+function looksLikePath(value: string): boolean {
+	return (
+		value.length > 0 && value.length <= 1024 && !/[\r\n\t]/.test(value) && !/^[a-z][a-z0-9+.-]*:\/\//i.test(value)
+	);
+}
+
+function collectArgumentPaths(value: unknown, sink: (candidate: string) => void, depth = 0): void {
+	if (depth > 4) return;
+	if (typeof value === "string") {
+		if (looksLikePath(value) && nonCodeExtension(value)) sink(value);
+		return;
+	}
+	if (Array.isArray(value)) {
+		for (const item of value) collectArgumentPaths(item, sink, depth + 1);
+		return;
+	}
+	if (value && typeof value === "object") {
+		for (const item of Object.values(value as Record<string, unknown>)) collectArgumentPaths(item, sink, depth + 1);
+	}
+}
+
+/**
+ * Collect recently referenced non-code / multimodal paths, newest first, from
+ * tool arguments, tool results, and user `@file` mentions. Arguments are read
+ * unbounded (paths can sit inside large payloads); results are scanned as text.
+ */
+export function extractArtifactPaths(entries: readonly SessionEntry[]): FreshAuditArtifactPath[] {
+	const found: FreshAuditArtifactPath[] = [];
+	const seen = new Set<string>();
+	const add = (candidate: string, source: FreshAuditArtifactPath["source"], tool?: string) => {
+		const trimmed = candidate.trim();
+		if (!trimmed || seen.has(trimmed) || found.length >= MAX_ARTIFACT_PATHS) return;
+		seen.add(trimmed);
+		found.push({ path: trimmed, source, ...(tool ? { tool } : {}) });
+	};
+	const toolNames = new Map<string, string>();
+	const views = messageEntries(entries);
+	for (const { message } of views) {
+		if (message.role !== "assistant") continue;
+		for (const block of message.content) if (block.type === "toolCall") toolNames.set(block.id, block.name);
+	}
+	for (let index = views.length - 1; index >= 0 && found.length < MAX_ARTIFACT_PATHS; index--) {
+		const { message } = views[index];
+		if (message.role === "assistant") {
+			for (let blockIndex = message.content.length - 1; blockIndex >= 0; blockIndex--) {
+				const block = message.content[blockIndex];
+				if (block.type !== "toolCall") continue;
+				collectArgumentPaths(block.arguments, candidate => add(candidate, "tool_argument", block.name));
+			}
+		} else if (message.role === "toolResult") {
+			const { text } = splitContent(message.content);
+			for (const match of text.matchAll(PATH_IN_TEXT_PATTERN)) {
+				// Skip URL tails and fragments of longer tokens (`https://host/a.png`, `x:/a.png`).
+				const before = match.index > 0 ? text[match.index - 1] : "";
+				if (before && /[/:\w]/.test(before)) continue;
+				add(match[0], "tool_result", toolNames.get(message.toolCallId) ?? message.toolName);
+			}
+		} else if (message.role === "fileMention") {
+			for (const file of message.files) if (nonCodeExtension(file.path)) add(file.path, "file_mention");
+		}
+	}
+	return found;
+}
+
+function resolveUserPath(candidate: string, cwd: string): string {
+	if (candidate === "~") return os.homedir();
+	if (candidate.startsWith("~/")) return path.join(os.homedir(), candidate.slice(2));
+	return path.resolve(cwd, candidate);
+}
+
+/** Annotate each path with whether it currently exists on disk. */
+export async function annotateArtifactPathExistence(
+	paths: readonly FreshAuditArtifactPath[],
+	cwd: string,
+): Promise<FreshAuditArtifactPath[]> {
+	return Promise.all(
+		paths.map(async entry => {
+			try {
+				await fs.stat(resolveUserPath(entry.path, cwd));
+				return { ...entry, exists: true };
+			} catch {
+				return { ...entry, exists: false };
+			}
+		}),
+	);
+}
+
+/**
+ * Capture the git working tree (status + diff against HEAD, including staged
+ * changes). Outside a repository this degrades to `not_git` instead of failing.
+ */
+export async function collectWorkspaceState(cwd: string, signal?: AbortSignal): Promise<FreshAuditWorkspaceState> {
+	let root: string | null;
+	try {
+		root = await git.repo.root(cwd, signal);
+	} catch {
+		root = null;
+	}
+	if (!root) return { kind: "not_git" };
+	try {
+		const head = await git.head.sha(cwd, signal);
+		const status = truncateChars(
+			await git.status(cwd, { porcelainV1: true, untrackedFiles: "all", signal }),
+			MAX_GIT_STATUS_CHARS,
+		);
+		// Without a HEAD commit there is nothing to diff against; report staged and unstaged changes.
+		const diffText = head
+			? await git.diff(cwd, { base: "HEAD", signal })
+			: `${await git.diff(cwd, { cached: true, signal })}${await git.diff(cwd, { signal })}`;
+		const diff = truncateChars(diffText, MAX_GIT_DIFF_CHARS);
+		return {
+			kind: "git",
+			root,
+			head,
+			status: status.text,
+			...(status.truncatedChars ? { statusTruncatedChars: status.truncatedChars } : {}),
+			diff: diff.text,
+			...(diff.truncatedChars ? { diffTruncatedChars: diff.truncatedChars } : {}),
+		};
+	} catch (error) {
+		return { kind: "git_error", message: error instanceof Error ? error.message : String(error) };
+	}
+}
+
+/** Latest `fresh-audit` custom entry on the current branch, if any. */
+export function findPriorAuditEntry(entries: readonly SessionEntry[]): FreshAuditEntryData | undefined {
+	for (let index = entries.length - 1; index >= 0; index--) {
+		const entry = entries[index];
+		if (entry.type !== "custom" || entry.customType !== FRESH_AUDIT_ENTRY_TYPE) continue;
+		const data = entry.data as Partial<FreshAuditEntryData> | undefined;
+		if (
+			data &&
+			typeof data.artifact === "string" &&
+			typeof data.bundleHash === "string" &&
+			typeof data.verdict === "string" &&
+			typeof data.createdAt === "string" &&
+			data.sectionHashes &&
+			typeof data.traceTotal === "number"
+		) {
+			return data as FreshAuditEntryData;
+		}
+	}
+	return undefined;
+}
+
+export interface BuildEvidenceBundleInput {
+	sessionId: string;
+	cwd: string;
+	entries: readonly SessionEntry[];
+	workspace: FreshAuditWorkspaceState;
+	artifactPaths: FreshAuditArtifactPath[];
+	userFocus?: string;
+}
+
+/** Assemble the bundle from already-collected inputs. Pure and deterministic. */
+export function buildEvidenceBundle(input: BuildEvidenceBundleInput): {
+	bundle: FreshAuditEvidenceBundle;
+	bundleHash: string;
+} {
+	const userRequests = extractUserRequests(input.entries);
+	const trace = extractTrace(input.entries);
+	const sectionHashes: FreshAuditSectionHashes = {
+		userRequests: sha256Hex(canonicalJson(userRequests)),
+		trace: sha256Hex(canonicalJson(trace)),
+		workspace: sha256Hex(canonicalJson(input.workspace)),
+		artifactPaths: sha256Hex(canonicalJson(input.artifactPaths)),
+	};
+	const prior = findPriorAuditEntry(input.entries);
+	let priorAudit: FreshAuditPriorAudit | undefined;
+	if (prior) {
+		const changedSections = (Object.keys(sectionHashes) as Array<keyof FreshAuditSectionHashes>).filter(
+			key => prior.sectionHashes[key] !== sectionHashes[key],
+		);
+		priorAudit = {
+			artifact: prior.artifact,
+			bundleHash: prior.bundleHash,
+			verdict: prior.verdict,
+			createdAt: prior.createdAt,
+			delta: {
+				evidenceChanged: changedSections.length > 0,
+				changedSections,
+				newTraceEntries: Math.max(0, trace.total - prior.traceTotal),
+			},
+		};
+	}
+	const focus = input.userFocus?.trim();
+	const bundle: FreshAuditEvidenceBundle = {
+		schema: FRESH_AUDIT_BUNDLE_SCHEMA,
+		sessionId: input.sessionId,
+		cwd: input.cwd,
+		...(focus ? { userFocus: focus } : {}),
+		userRequests,
+		trace,
+		workspace: input.workspace,
+		artifactPaths: input.artifactPaths,
+		sectionHashes,
+		...(priorAudit ? { priorAudit } : {}),
+	};
+	return { bundle, bundleHash: hashEvidenceBundle(bundle) };
+}
+
+/** Collect workspace inputs and build the bundle for a session branch. */
+export async function collectEvidenceBundle(options: {
+	sessionId: string;
+	cwd: string;
+	entries: readonly SessionEntry[];
+	userFocus?: string;
+	signal?: AbortSignal;
+}): Promise<{ bundle: FreshAuditEvidenceBundle; bundleHash: string }> {
+	const [workspace, artifactPaths] = await Promise.all([
+		collectWorkspaceState(options.cwd, options.signal),
+		annotateArtifactPathExistence(extractArtifactPaths(options.entries), options.cwd),
+	]);
+	return buildEvidenceBundle({
+		sessionId: options.sessionId,
+		cwd: options.cwd,
+		entries: options.entries,
+		workspace,
+		artifactPaths,
+		userFocus: options.userFocus,
+	});
+}
