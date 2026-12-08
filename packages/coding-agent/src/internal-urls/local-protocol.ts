@@ -498,7 +498,7 @@ function relativeToMigrationTop(relativePath: string, top: string): string {
 
 function legacyContentForTop(manifest: readonly LegacyEntrySnapshot[], top: string): MigrationContentEntry[] {
 	return manifest
-		.filter(entry => entry.relativePath === top || entry.relativePath.startsWith(`${top}${path.sep}`))
+		.filter(entry => entry.relativePath === top || entry.relativePath.startsWith(`${top}/`))
 		.map(entry => ({
 			relativePath: relativeToMigrationTop(entry.relativePath, top),
 			kind: entry.digest === undefined ? "directory" : "file",
