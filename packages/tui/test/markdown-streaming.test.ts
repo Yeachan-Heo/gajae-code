@@ -5,6 +5,7 @@ import {
 	clearRenderCache,
 	getMarkdownCacheStats,
 	Markdown,
+	type MarkdownTheme,
 } from "../src/components/markdown.js";
 import { replaceCopyAnnotationSourceId, retainCopyAnnotations } from "../src/utils.js";
 import { defaultMarkdownTheme } from "./test-themes.js";
@@ -532,6 +533,75 @@ describe("Markdown incremental streaming prefix cache", () => {
 		const afterReplace = md.render(40);
 		clearRenderCache();
 		expect(afterReplace).toEqual(new Markdown(replaced, 0, 0, defaultMarkdownTheme).render(40));
+		md.dispose();
+	});
+
+	it("invalidates a frozen streaming prefix when resolveSvgFigure becomes available mid-stream", () => {
+		const prefixDoc = "Intro paragraph.\n\n```svg\n<svg></svg>\n```\n\nParagraph 1.\n";
+		const finalDoc = `${prefixDoc}\nTail paragraph.\n`;
+		const theme: MarkdownTheme = { ...defaultMarkdownTheme, resolveSvgFigure: undefined };
+
+		// Warm L2 renderCache under the same mutable theme before resolveSvgFigure exists.
+		const warmup = new Markdown(finalDoc, 0, 0, theme);
+		expect(renderPlain(warmup, 80)).toContain("<svg></svg>");
+		warmup.dispose();
+
+		const md = new Markdown("", 0, 0, theme);
+		md.setStreaming(true);
+		md.setText(prefixDoc);
+		expect(renderPlain(md, 80)).toContain("<svg></svg>");
+
+		// Enable resolveSvgFigure mid-stream while the closed svg fence sits in #streamPrefix.
+		theme.resolveSvgFigure = () => ({
+			render: () => ["RESOLVED_SVG_FIGURE"],
+			invalidate() {},
+		});
+
+		now += 64;
+		md.setText(finalDoc);
+		const streamingOut = renderPlain(md, 80);
+		expect(streamingOut).toContain("RESOLVED_SVG_FIGURE");
+		expect(streamingOut).not.toContain("<svg></svg>");
+
+		// Completion must also resolve the SVG figure rather than returning the stale L2 entry.
+		md.setStreaming(false);
+		const finalOut = renderPlain(md, 80);
+		expect(finalOut).toContain("RESOLVED_SVG_FIGURE");
+		expect(finalOut).not.toContain("<svg></svg>");
+		md.dispose();
+	});
+
+	it("keeps incremental streaming linear when resolveSvgFigure is present on non-SVG documents", () => {
+		const theme: MarkdownTheme = {
+			...defaultMarkdownTheme,
+			resolveSvgFigure: () => ({
+				render: () => ["RESOLVED_SVG_FIGURE"],
+				invalidate() {},
+			}),
+		};
+		const sections: string[] = [];
+		for (let i = 0; i < 24; i += 1) {
+			sections.push(
+				`## Section ${i}\n\nParagraph ${i} with **bold** and \`code_${i}\`.\n\n` +
+					`- item ${i}a\n- item ${i}b\n\n` +
+					"```ts\n" +
+					`const n${i} = ${i};\n` +
+					"```\n\n",
+			);
+		}
+		const full = sections.join("");
+		const md = new Markdown("", 0, 0, theme);
+		md.setStreaming(true);
+
+		const ticks = 64;
+		const step = Math.ceil(full.length / ticks);
+		for (let k = 1; k <= ticks; k += 1) {
+			now += 64;
+			md.setText(full.slice(0, Math.min(full.length, k * step)));
+			md.render(80);
+		}
+
+		expect(__markdownPerfCounters.lexedBytes).toBeLessThan(full.length * 3);
 		md.dispose();
 	});
 });

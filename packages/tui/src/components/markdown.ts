@@ -734,6 +734,9 @@ export class Markdown implements Component {
 		const svgResolverAvailable = this.#theme.resolveSvgFigure !== undefined;
 		const svgResolverChanged = svgResolverAvailable !== this.#svgResolverAvailable;
 		this.#svgResolverAvailable = svgResolverAvailable;
+		if (svgResolverChanged) {
+			this.#streamPrefix = undefined;
+		}
 		if (!svgResolverAvailable) {
 			this.#mayHaveDynamicSvgFigures = false;
 			this.#svgFenceDetectionPending = false;
@@ -996,7 +999,8 @@ export class Markdown implements Component {
 		const linkContextSuffix = linkContextKey ? `\x00${linkContextKey}` : "";
 		const envKey = `${width}\x00${this.#paddingX}\x00${this.#paddingY}\x00${this.#codeBlockIndent}\x00${objectId(this.#theme)}\x00${this.#defaultTextStyle ? objectId(this.#defaultTextStyle) : -1}\x00${TERMINAL.imageProtocol ?? ""}\x00${TERMINAL.hyperlinks ? 1 : 0}${linkContextSuffix}\x00${bgColorProbe}\x00${headingProbe}`;
 		const cacheKey = `${renderContentKey}\x00${envKey}`;
-		const streamEnvKey = `${envKey}\x00${copyEnabled ? 1 : 0}\x00${includeAnchors ? 1 : 0}`;
+		const hasSvgResolver = this.#theme.resolveSvgFigure !== undefined;
+		const streamEnvKey = `${envKey}\x00${copyEnabled ? 1 : 0}\x00${includeAnchors ? 1 : 0}\x00${hasSvgResolver ? 1 : 0}`;
 		const cached = renderCache.get(cacheKey);
 		if (
 			!this.#mayHaveDynamicSvgFigures &&
@@ -1055,7 +1059,7 @@ export class Markdown implements Component {
 			__markdownPerfCounters.lexerInvocations += 1;
 			__markdownPerfCounters.lexedBytes += tailText.length;
 			const tailTokens = markdownParser.lexer(tailText);
-			const tailHasSvg = this.#theme.resolveSvgFigure !== undefined && hasSvgCodeToken(tailTokens);
+			const tailHasSvg = hasSvgResolver && hasSvgCodeToken(tailTokens);
 			if (
 				tailTokens.length > 0 &&
 				tailTokens[0]!.type !== "space" &&
