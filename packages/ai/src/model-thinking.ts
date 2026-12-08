@@ -247,7 +247,9 @@ export function refreshModelThinking<TApi extends Api>(model: ApiModel<TApi>): A
 			? model
 			: { ...model, thinking: undefined };
 	}
-	if (model.api === "antigravity-acp") {
+	// Fixed partner-doc catalogs: their declared levels are authoritative, and id-based inference
+	// (e.g. Gemini 4 Neon/Hydrogen on the Interactions API reaching xhigh) would narrow them.
+	if (model.api === "antigravity-acp" || model.api === "google-interactions") {
 		const normalizedThinking = normalizeThinkingConfig(model.thinking);
 		if (normalizedThinking) {
 			return normalizedThinking === model.thinking ? model : { ...model, thinking: normalizedThinking };
