@@ -380,6 +380,7 @@ const SUPPORTED_PRESET_APIS: ReadonlySet<string> = new Set(
 		"cursor-agent": true,
 		"devin-acp": true,
 		"google-generative-ai": true,
+		"google-interactions": true,
 		"google-vertex": true,
 		"kiro-codewhisperer-stream": true,
 		"ollama-chat": true,
