@@ -1560,7 +1560,7 @@ async function resolveAndClampSelectorValue(
 }
 
 /** Resolve every non-default binding under the profile activation contract without installing it. */
-async function preflightModelProfileRoleBindings(options: {
+export async function preflightModelProfileRoleBindings(options: {
 	profile: ModelProfileDefinition;
 	bindings: ResolvedProfileBinding;
 	roleCatalogModels: Model<Api>[];
