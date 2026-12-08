@@ -6,6 +6,7 @@ import {
 	getMarkdownCacheStats,
 	Markdown,
 } from "../src/components/markdown.js";
+import { replaceCopyAnnotationSourceId, retainCopyAnnotations } from "../src/utils.js";
 import { defaultMarkdownTheme } from "./test-themes.js";
 
 function renderPlain(markdown: Markdown, width = 80): string {
@@ -388,5 +389,149 @@ describe("Markdown streaming cache ownership", () => {
 			expect(actual).toEqual(expected);
 			md.dispose();
 		}
+	});
+});
+
+describe("Markdown incremental streaming prefix cache", () => {
+	let now = 2_000_000;
+	beforeEach(() => {
+		now = 2_000_000;
+		clearRenderCache();
+		__markdownPerfCounters.reset();
+		__setMarkdownNowForTest(() => now);
+	});
+	afterEach(() => {
+		__setMarkdownNowForTest(undefined);
+		clearRenderCache();
+	});
+
+	it("keeps streaming lexedBytes linear in document length while keeping L2 caches empty", () => {
+		const sections: string[] = [];
+		for (let i = 0; i < 24; i += 1) {
+			sections.push(
+				`## Section ${i}\n\nParagraph ${i} with **bold** and \`code_${i}\`.\n\n` +
+					`- item ${i}a\n- item ${i}b\n\n` +
+					"```ts\n" +
+					`const n${i} = ${i};\n` +
+					"```\n\n" +
+					`| K | V |\n| --- | ---: |\n| s${i} | ${i} |\n\n`,
+			);
+		}
+		const full = sections.join("");
+		const md = new Markdown("", 1, 0, defaultMarkdownTheme);
+		md.setStreaming(true);
+
+		const ticks = 96;
+		const step = Math.ceil(full.length / ticks);
+		for (let k = 1; k <= ticks; k += 1) {
+			now += 64;
+			md.setText(full.slice(0, Math.min(full.length, k * step)));
+			md.render(100);
+			const stats = getMarkdownCacheStats();
+			expect(stats.render.count).toBe(0);
+			expect(stats.parse.count).toBe(0);
+		}
+
+		// Incremental lexing re-lexes only the mutable tail instead of O(ticks * full.length).
+		expect(__markdownPerfCounters.lexedBytes).toBeLessThan(full.length * 3);
+
+		md.setStreaming(false);
+		const actual = md.renderWithViewportAnchorSource(100, { id: "doc" });
+		clearRenderCache();
+		const expected = new Markdown(full, 1, 0, defaultMarkdownTheme).renderWithViewportAnchorSource(100, {
+			id: "doc",
+		});
+		expect(actual).toEqual(expected);
+		md.dispose();
+	});
+
+	it("matches cold oracle lines and viewport anchors on every streaming tick across tricky block boundaries", () => {
+		const documents = [
+			// Loose list continuation across blank line (`- a\n\n-` -> `- a\n\n- b`) followed by paragraph.
+			"- first item\n\n- second item\n\nAfter list paragraph.\n\n## Done\n",
+			// Indented code block across blank line followed by paragraph and setext heading.
+			"    code line 1\n\n    code line 2\n\nParagraph text.\n\nSetext Title\n---\n",
+			// Fenced code block containing internal blank lines + blockquote + table + hr.
+			"Intro paragraph.\n\n```ts\nconst a = 1;\n\nconst b = 2;\n```\n\n> quoted line\n> second line\n\n| A | B |\n|---|---|\n| 1 | 2 |\n\n---\n\nTail.\n",
+			// Retroactive reference link definition arriving multiple blocks after the link usage.
+			"Read [the guide][ref] carefully.\n\n## Middle\n\nAnother paragraph.\n\n[ref]: https://example.com/guide\n",
+		];
+
+		for (const doc of documents) {
+			clearRenderCache();
+			const md = new Markdown("", 1, 0, defaultMarkdownTheme);
+			md.setStreaming(true);
+
+			// Stream in small 7-char steps so chunk boundaries land mid-marker, mid-blank-line, and mid-fence.
+			for (let end = 7; end <= doc.length + 6; end += 7) {
+				const slice = doc.slice(0, Math.min(doc.length, end));
+				now += 64;
+				md.setText(slice);
+				const streamed = md.renderWithViewportAnchorSource(60, { id: "msg" });
+				clearRenderCache();
+				const oracle = new Markdown(slice, 1, 0, defaultMarkdownTheme).renderWithViewportAnchorSource(60, {
+					id: "msg",
+				});
+				expect(streamed).toEqual(oracle);
+			}
+
+			md.setStreaming(false);
+			const finalized = md.renderWithViewportAnchorSource(60, { id: "msg" });
+			clearRenderCache();
+			const finalOracle = new Markdown(doc, 1, 0, defaultMarkdownTheme).renderWithViewportAnchorSource(60, {
+				id: "msg",
+			});
+			expect(finalized).toEqual(finalOracle);
+			md.dispose();
+		}
+	});
+
+	it("preserves exact copy-row annotations across incremental streaming updates", () => {
+		const release = retainCopyAnnotations();
+		try {
+			const doc =
+				"# Title\n\nFirst paragraph with **bold**.\n\n```ts\nconst x = 1;\nconst y = 2;\n```\n\n| H1 | H2 |\n| --- | --- |\n| a | b |\n\nClosing line.\n";
+			const md = new Markdown("", 1, 0, defaultMarkdownTheme);
+			md.setStreaming(true);
+			const normalize = (lines: string[]) => lines.map(line => replaceCopyAnnotationSourceId(line, "FIXED"));
+
+			for (let end = 12; end <= doc.length + 11; end += 12) {
+				const slice = doc.slice(0, Math.min(doc.length, end));
+				now += 64;
+				md.setText(slice);
+				const streamed = normalize(md.render(72));
+				clearRenderCache();
+				const oracle = normalize(new Markdown(slice, 1, 0, defaultMarkdownTheme).render(72));
+				expect(streamed).toEqual(oracle);
+			}
+			md.dispose();
+		} finally {
+			release();
+		}
+	});
+
+	it("invalidates the streaming prefix cleanly on non-append edits and width reflow", () => {
+		const initial = "## One\n\nAlpha paragraph.\n\n## Two\n\nBeta paragraph.\n";
+		const md = new Markdown("", 0, 0, defaultMarkdownTheme);
+		md.setStreaming(true);
+		md.setText(initial);
+		md.render(80);
+
+		// Width reflow invalidates the cached 80-col prefix and matches cold 40-col oracle.
+		now += 64;
+		const grown = `${initial}\n## Three\n\nGamma paragraph.\n`;
+		md.setText(grown);
+		const reflowed = md.render(40);
+		clearRenderCache();
+		expect(reflowed).toEqual(new Markdown(grown, 0, 0, defaultMarkdownTheme).render(40));
+
+		// Non-append replacement discards prefix completely.
+		now += 64;
+		const replaced = "## Replaced\n\nFresh content only.\n";
+		md.setText(replaced);
+		const afterReplace = md.render(40);
+		clearRenderCache();
+		expect(afterReplace).toEqual(new Markdown(replaced, 0, 0, defaultMarkdownTheme).render(40));
+		md.dispose();
 	});
 });
