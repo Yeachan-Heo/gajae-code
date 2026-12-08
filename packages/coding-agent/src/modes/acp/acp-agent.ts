@@ -1367,9 +1367,10 @@ function configValues(query: unknown): Map<string, string> {
 	return values;
 }
 
-/** Inline skill conversion follows the host session's `enableSkillCommands` config item; anything but `"true"` disables it. */
+/** Older reusable hosts omit this default-enabled setting; explicit false still disables it. */
 function isInlineSkillDiscoveryEnabled(configQuery: unknown): boolean {
-	return configValues(configQuery).get("enableSkillCommands") === "true";
+	const setting = configValues(configQuery).get("enableSkillCommands");
+	return setting === undefined || setting === "true";
 }
 
 /** Cheap pre-check so prompts without a `/skill:` token never pay for config or skill queries. */

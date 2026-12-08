@@ -231,6 +231,21 @@ test.serial("loads a skill referenced inline in ordinary prompt text", async () 
 		]),
 	);
 	expect(session.resolvePromptSkillInvocation("preserve /skill:unknown literally")).toBeUndefined();
+	for (const delimiter of ["`", "``"]) {
+		const literal = `Example:\n${delimiter} /skill:fixture-skill review${delimiter}`;
+		agentPrompt.mockClear();
+		promptCustomMessage.mockClear();
+		await session.prompt(literal);
+		expect(promptCustomMessage).not.toHaveBeenCalled();
+		expect(agentPrompt.mock.calls[0]?.[0]).toEqual(
+			expect.arrayContaining([
+				expect.objectContaining({
+					role: "user",
+					content: expect.arrayContaining([{ type: "text", text: literal }]),
+				}),
+			]),
+		);
+	}
 });
 
 test.serial("keeps synthetic and agent-attributed inline skill text on the ordinary prompt path", async () => {

@@ -152,7 +152,7 @@ async function createFixture(
 		deferSkillDiscovery?: boolean;
 		paginateSkillDiscovery?: boolean;
 		skillCatalogNames?: string[];
-		enableSkillCommands?: boolean;
+		enableSkillCommands?: boolean | "omitted";
 	} = {},
 ): Promise<Fixture> {
 	const tempDir = trackedTemp.tempDirSync("@sdk-acp-prompt-terminal-");
@@ -369,7 +369,9 @@ async function createFixture(
 									{ id: "queue.mode", value: "default" },
 									{ id: "models.current", value: "openai/gpt" },
 									{ id: "queue.thinking_level", value: "medium" },
-									{ id: "enableSkillCommands", value: String(options.enableSkillCommands !== false) },
+									...(options.enableSkillCommands === "omitted"
+										? []
+										: [{ id: "enableSkillCommands", value: String(options.enableSkillCommands !== false) }]),
 								]
 							: frame.query === "models.list/current"
 								? [{ provider: "openai", id: "gpt", name: "GPT" }]
@@ -886,6 +888,19 @@ test("ACP inline skill dispatch refreshes names after a catalog change", async (
 		expect(fixture.queryCalls.filter(query => query === "skill.list/state")).toHaveLength(2);
 	} finally {
 		fixture.dispose();
+	}
+});
+
+test("ACP inline skill dispatch supports reusable hosts omitting the default setting", async () => {
+	const fixture = await createFixture({ enableSkillCommands: "omitted", skillCatalogNames: ["fixture-skill"] });
+	try {
+		const pending = prompt(fixture, "Explain /skill:fixture-skill using an older host");
+		await bounded(fixture.promptDelivered, "older host inline skill dispatch");
+		expect(fixture.mutationInputs[0]).toMatchObject({ name: "fixture-skill" });
+		fixture.sendStopped("end_turn");
+		expect(await bounded(pending, "older host completion")).toEqual({ stopReason: "end_turn" });
+	} finally {
+		await fixture.dispose();
 	}
 });
 

@@ -479,9 +479,20 @@ function buildCodeSpanChecker(text: string): (position: number) => boolean {
 	> = [];
 	// Map of positions that are inside code spans/blocks (only matched pairs)
 	const insideCodePositions = new Set<number>();
+	let lineIndent = 0;
+	let indentationOnly = true;
 
 	for (let i = 0; i < text.length; ) {
 		const ch = text[i];
+		const isAtLineStart = indentationOnly;
+		if (ch === "\n") {
+			lineIndent = 0;
+			indentationOnly = true;
+		} else if (ch === " " && indentationOnly) {
+			lineIndent += 1;
+		} else {
+			indentationOnly = false;
+		}
 		if (ch !== "`" && ch !== "~") {
 			i += 1;
 			continue;
@@ -502,35 +513,10 @@ function buildCodeSpanChecker(text: string): (position: number) => boolean {
 			continue;
 		}
 
-		// Check if this run is at the start of a line and get indent
-		let isAtLineStart = false;
-		let lineIndent = 0;
-		if (i === 0) {
-			isAtLineStart = true;
-			lineIndent = 0;
-		} else {
-			// Find the start of the current line
-			let j = i - 1;
-			while (j >= 0 && text[j] !== "\n") j--;
-			const lineStart = j + 1;
-			// Check if everything from lineStart to i is spaces (0-3 spaces allowed for indentation)
-			let allSpaces = true;
-			for (let k = lineStart; k < i; k++) {
-				if (text[k] !== " " && text[k] !== "\t") {
-					allSpaces = false;
-					break;
-				}
-			}
-			if (allSpaces) {
-				isAtLineStart = true;
-				lineIndent = i - lineStart;
-			}
-		}
-
 		// Handle fenced code blocks (3+ delimiters, at line start, 0-3 space indent)
 		if (isAtLineStart && runLength >= 3 && lineIndent <= 3) {
 			const top = delimiterStack[delimiterStack.length - 1];
-			if (top && top[2] && top[0] === ch && runLength >= top[1]) {
+			if (top?.[2] && top[0] === ch && runLength >= top[1]) {
 				// Closing fence: same delimiter type, length >= opener, only whitespace after on line
 				let closingFenceValid = true;
 				for (let j = runEnd; j < text.length && text[j] !== "\n"; j++) {
@@ -555,8 +541,8 @@ function buildCodeSpanChecker(text: string): (position: number) => boolean {
 			continue;
 		}
 
-		// Handle inline code spans (backticks only, not at line start or with indent)
-		if (ch !== "`" || isAtLineStart) {
+		// One- and two-backtick spans can also begin at line boundaries.
+		if (ch !== "`") {
 			i = runEnd;
 			continue;
 		}

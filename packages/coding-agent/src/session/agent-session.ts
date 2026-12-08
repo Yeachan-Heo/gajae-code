@@ -3410,6 +3410,8 @@ interface SessionRecapSnapshot extends SessionRecapTurn {
 /** Delivery options of {@link AgentSession.sendCustomMessage}. */
 interface SendCustomMessageOptions {
 	triggerTurn?: boolean;
+	/** Cancels queued delivery before the message is consumed. */
+	preflightSignal?: AbortSignal;
 	deliverAs?: "steer" | "followUp" | "nextTurn";
 	followUpQueuePolicy?: "respect-mode" | "sequential";
 	steerQueuePolicy?: "respect-mode" | "sequential";
@@ -17096,7 +17098,7 @@ export class AgentSession {
 			this.#sessionAdmissionQueue.some(e => e.kind === "prompt");
 		if (willBeQueued) {
 			pendingDisplayTag = this.enqueueCustomMessageDisplay(
-				`/skill:${skill.name}${activation.cleanedArgs ? " " + activation.cleanedArgs : ""}`,
+				`/skill:${skill.name}${activation.cleanedArgs ? ` ${activation.cleanedArgs}` : ""}`,
 				"followUp",
 			);
 			skillPromptMessage.details.__pendingDisplayTag = pendingDisplayTag;
@@ -20437,28 +20439,7 @@ export class AgentSession {
 	 */
 	async sendCustomMessage<T = unknown>(
 		message: Pick<CustomMessage<T>, "customType" | "content" | "display" | "details" | "attribution">,
-		options?: {
-			triggerTurn?: boolean;
-			deliverAs?: "steer" | "followUp" | "nextTurn";
-			followUpQueuePolicy?: "respect-mode" | "sequential";
-			steerQueuePolicy?: "respect-mode" | "sequential";
-			/** Cancellation signal for queued prompts. When aborted, prevents queued
-			 *  prompts from executing (review blocker P2 issue #7321). */
-			preflightSignal?: AbortSignal;
-			/** INTERNAL trusted option: origin of a hidden next-turn message —
-			 *  "turn" (produced by the current turn's continuation machinery,
-			 *  purged by a terminal abort) or "external" (background producers,
-			 *  preserved). Extension sendMessage callers are classified
-			 *  "external" at the trusted bridge and never supply this bit
-			 *  (review thread P2). */
-			origin?: "turn" | "external";
-			/** Observes a message that waits in the follow-up queue: called once when it
-			 *  is taken from the queue for delivery, or with `removed: true` when it
-			 *  leaves the queue unconsumed (queue clear, dequeue, queue edit, purge,
-			 *  session transition). Not called when the message starts a turn directly,
-			 *  is admitted as a live steer, or is held as hidden next-turn context. */
-			onQueuedPromoted?: (promotion: { startsOwnRun?: boolean; removed?: boolean }) => void;
-		},
+		options?: SendCustomMessageOptions,
 	): Promise<void> {
 		this.#assertRecoveryHydrationPromoted();
 		this.#assertExternalSessionIngress();
@@ -20521,14 +20502,18 @@ export class AgentSession {
 					this.#settleDeliveredOwnedRegistrations([appMessage]);
 					return;
 				}
-				const queuedFollowUp = await this.#queueFollowUpAfterReservation(appMessage, this.#getCustomMessageTextContent(appMessage), {
-					forceOneAtATime: sequential !== undefined,
-					createDisplayEntry: false,
-					trackExternalFollowUp: false,
-					sdkRunToken: this.#activeSdkRunToken,
-					sdkRunTokenInherited: true,
-					onPromoted: options.onQueuedPromoted,
-				});
+				const queuedFollowUp = await this.#queueFollowUpAfterReservation(
+					appMessage,
+					this.#getCustomMessageTextContent(appMessage),
+					{
+						forceOneAtATime: sequential !== undefined,
+						createDisplayEntry: false,
+						trackExternalFollowUp: false,
+						sdkRunToken: this.#activeSdkRunToken,
+						sdkRunTokenInherited: true,
+						onPromoted: options.onQueuedPromoted,
+					},
+				);
 				// Bind cancellation signal to queued follow-up so an aborted preflight prevents execution
 				// (review P2 issue #7321)
 				this.#bindPreflightAbortCancellation(options?.preflightSignal, queuedFollowUp);

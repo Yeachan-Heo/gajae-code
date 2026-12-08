@@ -167,6 +167,27 @@ describe("parseSkillInvocations", () => {
 		expect(fencedBlockTest[1]?.commandName).toBe("skill:gamma");
 	});
 
+	it("keeps line-boundary inline spans literal", () => {
+		for (const delimiter of ["`", "``"]) {
+			expect(
+				parseSkillInvocations(`Example:\n${delimiter} /skill:alpha code${delimiter}`, skillsByCommandName),
+			).toEqual([]);
+		}
+	});
+
+	it("does not treat tab-indented tildes as fences", () => {
+		expect(parseSkillInvocations("Example:\n\t~~~\n/skill:alpha run\n\t~~~", skillsByCommandName)).toEqual([
+			{ commandName: "skill:alpha", args: "Example:\n\t~~~\n run\n\t~~~", skill: alpha },
+		]);
+	});
+
+	it("parses delimiter-dense lines without repeated prefix scans", () => {
+		const prefix = "~ ".repeat(150_000);
+		expect(parseSkillInvocations(`${prefix}/skill:alpha run`, skillsByCommandName)).toEqual([
+			{ commandName: "skill:alpha", args: `${prefix}run`, skill: alpha },
+		]);
+	});
+
 	it("regression: indented fences and tilde fences are recognized (issue #7321)", () => {
 		// Indented backtick fence (1-3 leading spaces is valid per CommonMark)
 		// Skills inside indented fences are not invoked

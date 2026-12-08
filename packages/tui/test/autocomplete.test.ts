@@ -534,6 +534,22 @@ describe("slash command suggestion position", () => {
 		expect(extractSlashCommandTokenPrefix("https://example.test/skill:de")).toBeNull();
 	});
 
+	it("suppresses skill suggestions inside tilde fences but not tab-indented tildes", async () => {
+		const provider = new CombinedAutocompleteProvider(
+			[{ name: "skill:demo", description: "Demo skill", value: "skill:demo" }],
+			"/tmp",
+		);
+		for (const indent of ["", " ", "   "]) {
+			const lines = ["Example:", `${indent}~~~`, "/skill:de", `${indent}~~~`];
+			const result = await provider.getSuggestions(lines, 2, lines[2]!.length);
+			expect(result?.items.map(item => item.value) ?? []).not.toContain("skill:demo");
+		}
+		const lines = ["Example:", "\t~~~", "/skill:de", "\t~~~"];
+		expect((await provider.getSuggestions(lines, 2, lines[2]!.length))?.items.map(item => item.value)).toContain(
+			"skill:demo",
+		);
+	});
+
 	it("preserves inline file-path suggestions after prompt text", async () => {
 		const baseDir = fs.mkdtempSync(path.join(os.tmpdir(), "autocomplete-inline-path-test-"));
 		try {
