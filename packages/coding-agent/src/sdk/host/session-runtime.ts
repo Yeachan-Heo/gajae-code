@@ -2931,6 +2931,35 @@ export function createSdkSurfaceFactory(
 	};
 }
 
+const workflowGateTransactions = new WeakMap<object, Map<string, Promise<void>>>();
+
+async function withWorkflowGateTransaction<T>(
+	workflowGate: object,
+	gateId: string,
+	work: () => Promise<T>,
+): Promise<T> {
+	let chains = workflowGateTransactions.get(workflowGate);
+	if (!chains) {
+		chains = new Map();
+		workflowGateTransactions.set(workflowGate, chains);
+	}
+	const previous = chains.get(gateId) ?? Promise.resolve();
+	const run = previous.then(work, work);
+	const tail = run.then(
+		() => undefined,
+		() => undefined,
+	);
+	chains.set(gateId, tail);
+	try {
+		return await run;
+	} finally {
+		if (chains.get(gateId) === tail) {
+			chains.delete(gateId);
+			if (chains.size === 0) workflowGateTransactions.delete(workflowGate);
+		}
+	}
+}
+
 async function resolveSdkWorkflowGate(
 	ctx: ExtensionContext,
 	operation: "workflow.gate_answer" | "workflow.plan_approve",
@@ -2946,57 +2975,71 @@ async function resolveSdkWorkflowGate(
 		throw Object.assign(new Error("Workflow gate session does not match this endpoint."), { code: "resource_gone" });
 	if (expectedSessionId === undefined) logger.warn("workflow_control_missing_expected_session_id", { operation });
 	const workflowGate = ctx.workflowGate;
+	const resolveGate = workflowGate?.resolveGate;
+	const recoverAcceptedGates = workflowGate?.recoverAcceptedGates;
+	const lookupCompletedResolution = workflowGate?.lookupCompletedResolution;
+	const prepareTerminalization = workflowGate?.prepareTerminalization;
+	const clearPreparedTerminalization = workflowGate?.clearPreparedTerminalization;
 	if (
-		typeof workflowGate?.resolveGate !== "function" ||
-		typeof workflowGate.recoverAcceptedGates !== "function" ||
-		typeof workflowGate.lookupCompletedResolution !== "function" ||
-		typeof workflowGate.prepareTerminalization !== "function" ||
-		typeof workflowGate.clearPreparedTerminalization !== "function"
+		!workflowGate ||
+		typeof resolveGate !== "function" ||
+		typeof recoverAcceptedGates !== "function" ||
+		typeof lookupCompletedResolution !== "function" ||
+		typeof prepareTerminalization !== "function" ||
+		typeof clearPreparedTerminalization !== "function"
 	)
 		throw Object.assign(new Error("Workflow gates are unavailable for this session."), { code: "resource_gone" });
 	const response = { gate_id: id, answer, idempotency_key: idempotencyKey };
-	const completed = workflowGate.lookupCompletedResolution(response);
-	if (completed.kind === "completed") return completed.resolution;
-	if (completed.kind === "accepted_incomplete") {
-		try {
-			await workflowGate.recoverAcceptedGates();
-		} catch {
-			throw Object.assign(new Error("Workflow gate resolution outcome is uncertain."), {
-				code: "terminal_uncertain",
-			});
-		}
-		const recovered = workflowGate.lookupCompletedResolution(response);
-		if (recovered.kind === "completed") return recovered.resolution;
-		throw Object.assign(new Error("Workflow gate resolution outcome is uncertain."), { code: "terminal_uncertain" });
-	}
-	if (!workflowGate.prepareTerminalization(id, "not_published"))
-		throw Object.assign(new Error("Workflow gate is no longer answerable."), { code: "resource_gone" });
-	try {
-		const resolution = await workflowGate.resolveGate(response);
-		if ((resolution as { status?: unknown }).status === "rejected") workflowGate.clearPreparedTerminalization(id);
-		return resolution;
-	} catch (error) {
-		const completedAfterFailure = workflowGate.lookupCompletedResolution(response);
-		if (completedAfterFailure.kind === "completed") return completedAfterFailure.resolution;
-		if (completedAfterFailure.kind === "accepted_incomplete") {
+	return await withWorkflowGateTransaction(workflowGate, id, async () => {
+		if (!canResolve())
+			throw Object.assign(new Error("Workflow gate is no longer answerable."), { code: "resource_gone" });
+		const completed = lookupCompletedResolution.call(workflowGate, response);
+		if (completed.kind === "completed") return completed.resolution;
+		if (completed.kind === "accepted_incomplete") {
 			try {
-				await workflowGate.recoverAcceptedGates();
+				await recoverAcceptedGates.call(workflowGate);
 			} catch {
 				throw Object.assign(new Error("Workflow gate resolution outcome is uncertain."), {
 					code: "terminal_uncertain",
 				});
 			}
-			const recovered = workflowGate.lookupCompletedResolution(response);
+			const recovered = lookupCompletedResolution.call(workflowGate, response);
 			if (recovered.kind === "completed") return recovered.resolution;
 			throw Object.assign(new Error("Workflow gate resolution outcome is uncertain."), {
 				code: "terminal_uncertain",
 			});
 		}
-		const stillPending = workflowGate.listPendingGates?.().some(gate => gate.gate_id === id) === true;
-		if (stillPending) workflowGate.clearPreparedTerminalization(id);
-		else workflowGate.quarantineGate?.(id);
-		throw error;
-	}
+		const proofOwner = {};
+		if (!prepareTerminalization.call(workflowGate, id, "not_published", proofOwner))
+			throw Object.assign(new Error("Workflow gate is no longer answerable."), { code: "resource_gone" });
+		try {
+			const resolution = await resolveGate.call(workflowGate, response);
+			if ((resolution as { status?: unknown }).status === "rejected")
+				clearPreparedTerminalization.call(workflowGate, id, proofOwner);
+			return resolution;
+		} catch (error) {
+			const completedAfterFailure = lookupCompletedResolution.call(workflowGate, response);
+			if (completedAfterFailure.kind === "completed") return completedAfterFailure.resolution;
+			if (completedAfterFailure.kind === "accepted_incomplete") {
+				try {
+					await recoverAcceptedGates.call(workflowGate);
+				} catch {
+					throw Object.assign(new Error("Workflow gate resolution outcome is uncertain."), {
+						code: "terminal_uncertain",
+					});
+				}
+				const recovered = lookupCompletedResolution.call(workflowGate, response);
+				if (recovered.kind === "completed") return recovered.resolution;
+				throw Object.assign(new Error("Workflow gate resolution outcome is uncertain."), {
+					code: "terminal_uncertain",
+				});
+			}
+			const stillPending = workflowGate.listPendingGates?.().some(gate => gate.gate_id === id) === true;
+			if (stillPending) clearPreparedTerminalization.call(workflowGate, id, proofOwner);
+			else workflowGate.quarantineGate?.(id);
+			throw error;
+		}
+	});
 }
 
 /** Compound failure-plus-terminal recovery intent for a rejected submission:
