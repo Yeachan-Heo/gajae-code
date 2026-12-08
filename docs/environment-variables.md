@@ -693,6 +693,17 @@ Devin authentication lives entirely in the Devin CLI (`devin auth login`, or `WI
 | --- | --- | --- | --- |
 | `GJC_HOST_STATUS` | `terax` | unset | Opts the interactive TUI into per-turn agent status markers (`ESC ] 777 ; notify;Terax;gjc;<working\|attention\|finished> BEL`). Unset, or set to anything else, emits no bytes. `777;notify` is the rxvt notification extension: Ghostty and cmux raise a desktop notification for it, so the marker is opt-in rather than sniffed. A host opts in by exporting this from its shell integration. |
 
+Herdr exports the following into its panes and terminals; GJC reads them to report its lifecycle (`idle`, `working`, `blocked`) without any opt-in. See [Terminal app integrations → Herdr](./terminal-app-integrations.md#herdr).
+
+| Variable | Set by | Behavior |
+| --- | --- | --- |
+| `HERDR_ENV` | Herdr TUI | `1` marks a Herdr TUI pane and enables `herdr pane report-agent` reporting (with `HERDR_PANE_ID`). |
+| `HERDR_PANE_ID` | Herdr TUI | Pane id passed to the `herdr` CLI. Must be an opaque identifier (`[A-Za-z0-9][A-Za-z0-9._:-]{0,127}`); anything else disables reporting. |
+| `HERDR_BIN_PATH` | Herdr TUI | `herdr` binary to run. When unset, GJC resolves `herdr` from `PATH`; when neither resolves, nothing is reported. |
+| `HERDR_SOCKET_PATH` | Herdr TUI | Herdr server socket, passed through to the `herdr` CLI. |
+| `HC_TERMINAL_ID` | Herdr desktop app (herdr-core) | When set and stdout is a TTY, interactive sessions write OSC 7501 status reports (`state=<idle\|working\|blocked>:app=gjc`) and retract them with `state=clear` on exit. |
+| `GJC_HERDR_PANE_OWNER` | GJC | Written by the session that claims a Herdr TUI pane and inherited by its children, so a nested `gjc` stays silent. Internal; do not set it by hand. |
+
 ---
 
 ## 12c) Antigravity CLI provider (ACP)
