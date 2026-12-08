@@ -11,6 +11,7 @@ Gajae-Code builds on lessons from a small family of agent harnesses and keeps at
 - `tty_writer.rs` is vendored from `can1357/oh-my-pi` commit `a85bd5228d9f0f619deade1db78fa49420a721e1` (MIT); native terminal writes run on a dedicated Unix thread.
 - [`oh-my-codex`](https://github.com/Yeachan-Heo/oh-my-codex) — Codex-focused orchestration experiments.
 - [`oh-my-claudecode`](https://github.com/Yeachan-Heo/oh-my-claudecode) — Claude Code workflow exploration.
+- [`gjc-superkit`](https://github.com/snowykr/gjc-superkit) — GPT-6.2 Astra/Sol prompt behavior temporarily ported to `packages/coding-agent/src/model-overlays/gpt-6-2-astra-sol/` for 6.2-only use; long-term: per-model overlay system. Source at `710f1d6726d1199f727734cc3db67fff3d6b06e0` (MIT) under the copyright of Mario Zechner, Yeongyu Kim, and senpi contributors.
 - [`insane-search`](https://github.com/fivetaku/insane-search) — MIT-licensed public-route fetch engine by @fivetaku, vendored as the safe `insane` fallback/search provider lineage.
 - [`Markit`](https://github.com/Michaelliv/markit) — MIT-licensed document converter, pinned to `markit-ai` 0.5.3 under `packages/coding-agent/vendor/markit-ai`. Its license, upstream package metadata, integrity/hash inventory and reproducible patch are retained alongside the vendored code.
 - [`pdf-inspector`](https://crates.io/crates/pdf-inspector) — MIT-licensed PDF inspector maintained by Firecrawl, used with its default Rust features for native PDF-to-Markdown conversion.
@@ -53,4 +54,5 @@ Copyright (c) 2025 Mario Zechner, 2025–2026 Can Bölük, and 2026 Stencil Labs
 
 ## Notice history
 
-MuPDF.js under AGPL-3.0-or-later was removed from the PDF conversion path; version 0.17.6 was the last release that shipped it.
+- GPT-6.2 Astra/Sol overlay (packages/coding-agent/src/model-overlays/gpt-6-2-astra-sol/) is temporary (6.2 only). Long-term: per-model overlay system.
+- MuPDF.js under AGPL-3.0-or-later was removed from the PDF conversion path; version 0.17.6 was the last release that shipped it.
