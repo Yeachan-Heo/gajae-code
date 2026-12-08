@@ -31,6 +31,7 @@
 import * as crypto from "node:crypto";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { type AutoresearchDashboardInput, renderExpandedDashboard } from "../autoresearch/dashboard";
 import { loadAutoresearchDataContext, type RlmDataContext } from "../autoresearch/data-context";
 import { type EnsureAutoresearchBranchResult, ensureAutoresearchBranch } from "../autoresearch/git";
@@ -56,6 +57,7 @@ import {
 	appendJsonl,
 	persistedStateRevision,
 	readExistingStateForMutation,
+	withWorkflowStateLock,
 	writeGuardedJsonAtomic,
 } from "./state-writer";
 import { assertSafePathComponent, CommandError, flagValue, hasFlag } from "./workflow-cli-common";
@@ -472,8 +474,6 @@ export async function autoresearchWrite(input: {
 		...metric,
 	};
 	await persistAutoresearchMission({ cwd: input.cwd, sessionId: resolvedSessionId, mission });
-	// runs.jsonl is created lazily by autoresearchRunsStore.startRun with no-clobber semantics;
-	// an unnecessary stat-then-write here can truncate concurrent run logger appends
 	let ledgerEvent: AutoresearchLedgerEvent | undefined;
 	if (existing === null) {
 		ledgerEvent = await appendAutoresearchLedger(
@@ -515,66 +515,73 @@ const AUTORESEARCH_RUNS_SUBDIR = "runs";
 export async function autoresearchClear(
 	cwd: string,
 	sessionId?: string | null,
-	options?: { expectedMissionSlug?: string },
+	expectedMission?: AutoresearchMission,
 ): Promise<AutoresearchClearReceipt> {
 	const resolvedSessionId =
 		sessionId?.trim() || resolveGjcSessionForWrite(cwd, { envSessionId: process.env.GJC_SESSION_ID }).gjcSessionId;
 	const paths = getAutoresearchPaths(cwd, resolvedSessionId);
-	const existing = await readAutoresearchMission(cwd, resolvedSessionId);
+	return withWorkflowStateLock(
+		paths.missionPath,
+		async () => {
+			const existing = await readAutoresearchMission(cwd, resolvedSessionId);
 
-	// If expectedMissionSlug is provided, verify it matches before retiring.
-	// This prevents retiring a successor mission written between validation and clear.
-	if (options?.expectedMissionSlug !== undefined && existing?.slug !== options.expectedMissionSlug) {
-		throw new AutoresearchCommandError(
-			1,
-			`handoff mission validation failed: expected slug "${options.expectedMissionSlug}" but found "${existing?.slug ?? "(no mission)"}"`,
-		);
-	}
+			// If expectedMission is provided, verify the mission hasn't changed since validation.
+			// Abort the clear if the mission was rewritten by a concurrent operation.
+			if (expectedMission !== undefined) {
+				if (!existing || !isDeepStrictEqual(existing, expectedMission)) {
+					throw new AutoresearchCommandError(
+						1,
+						"autoresearch mission was modified during handoff; clear aborted to prevent retiring a successor mission",
+					);
+				}
+			}
 
-	let retiredTo: string | undefined;
-	let deleted = false;
-	let ledgerEvent: AutoresearchLedgerEvent | undefined;
+			let retiredTo: string | undefined;
+			let deleted = false;
+			let ledgerEvent: AutoresearchLedgerEvent | undefined;
 
-	if (existing) {
-		// Close out the outgoing ledger BEFORE retiring so the retired copy ends with its clear.
-		ledgerEvent = await appendAutoresearchLedger(
-			cwd,
-			{ event: "mission_cleared", slug: existing.slug },
-			resolvedSessionId,
-		);
-		// Mission exists, retire it
-		retiredTo = await retireAutoresearchMissionArtifacts(paths, existing.slug);
-		deleted = true;
-	} else {
-		// If mission.json is missing but other artifacts remain, it means a prior clear
-		// was interrupted mid-move. Retry moving any remaining artifacts to recovery.
-		// Use a generic slug for the recovery directory since mission metadata is unavailable.
-		const hasArtifacts = await checkHasAnyArtifacts(paths);
-		if (hasArtifacts) {
-			// Append the ledger event for recovery BEFORE retiring
-			ledgerEvent = await appendAutoresearchLedger(
-				cwd,
-				{ event: "mission_cleared", slug: "recovered" },
-				resolvedSessionId,
-			);
-			retiredTo = await retireAutoresearchMissionArtifacts(paths, "recovered");
-			deleted = true;
-		}
-	}
-	await reconcileAutoresearchState(cwd, existing, resolvedSessionId, { active: false, phase: "complete" });
-	return {
-		ok: true,
-		cleared: deleted,
-		missionPath: paths.missionPath,
-		...(ledgerEvent ? { ledgerEvent } : {}),
-		...(retiredTo ? { retiredTo } : {}),
-	};
+			if (existing) {
+				// Close out the outgoing ledger BEFORE retiring so the retired copy ends with its clear.
+				ledgerEvent = await appendAutoresearchLedger(
+					cwd,
+					{ event: "mission_cleared", slug: existing.slug },
+					resolvedSessionId,
+				);
+				// Mission exists, retire it
+				retiredTo = await retireAutoresearchMissionArtifacts(paths, existing.slug);
+				deleted = true;
+			} else {
+				// If mission.json is missing but other artifacts remain, it means a prior clear
+				// was interrupted mid-move. Retry moving any remaining artifacts to recovery.
+				// Use a generic slug for the recovery directory since mission metadata is unavailable.
+				const hasArtifacts = await checkHasAnyArtifacts(paths);
+				if (hasArtifacts) {
+					// Append the ledger event for recovery BEFORE retiring
+					ledgerEvent = await appendAutoresearchLedger(
+						cwd,
+						{ event: "mission_cleared", slug: "recovered" },
+						resolvedSessionId,
+					);
+					retiredTo = await retireAutoresearchMissionArtifacts(paths, "recovered");
+					deleted = true;
+				}
+			}
+			await reconcileAutoresearchState(cwd, existing, resolvedSessionId, { active: false, phase: "complete" });
+			return {
+				ok: true,
+				cleared: deleted,
+				missionPath: paths.missionPath,
+				...(ledgerEvent ? { ledgerEvent } : {}),
+				...(retiredTo ? { retiredTo } : {}),
+			};
+		},
+		{ cwd },
+	);
 }
 
 function belongsToAutoresearchMission(event: AutoresearchLedgerEvent, mission: AutoresearchMission): boolean {
-	// Without a slug, the event cannot be reliably associated with this mission.
-	// Base-version verdicts could omit slug and retain the previous mission's createdAt,
-	// creating a collision that would retire the wrong mission after upgrade.
+	// Legacy verdicts without slug cannot be reliably matched to a rewritten mission.
+	// Fail closed: verdicts must carry an explicit slug to be associated with a mission.
 	if (typeof event.slug !== "string") return false;
 	if (event.slug !== mission.slug) return false;
 	const eventTime = Date.parse(event.timestamp);
@@ -599,9 +606,8 @@ export async function autoresearchRetireConclusiveMissionAfterHandoff(
 		);
 	const verdictReceipt = latestVerdict?.verdictReceipt as AutoresearchVerdictReceipt | undefined;
 	if (verdictReceipt?.status.disposition !== "conclusive") return undefined;
-	// Pass the validated mission slug to clear so it can verify no successor was written.
-	// This prevents retiring the wrong mission if a successor is created between validation and retirement.
-	const retirement = await autoresearchClear(cwd, state.sessionId, { expectedMissionSlug: mission.slug });
+	// Pass the validated mission to ensure we retire the same mission, not a concurrent successor
+	const retirement = await autoresearchClear(cwd, state.sessionId, mission);
 	if (!retirement.cleared) {
 		throw new AutoresearchCommandError(1, "conclusive autoresearch mission was not retired after handoff");
 	}
@@ -829,8 +835,6 @@ export async function autoresearchIntake(input: {
 		...(parsed.metricDirection === undefined ? {} : { metricDirection: parsed.metricDirection }),
 	};
 	await persistAutoresearchMission({ cwd: input.cwd, sessionId: resolvedSessionId, mission });
-	// runs.jsonl is created lazily by autoresearchRunsStore.startRun with no-clobber semantics;
-	// an unnecessary stat-then-write here can truncate concurrent run logger appends
 	let ledgerEvent: AutoresearchLedgerEvent | undefined;
 	if (existing === null) {
 		ledgerEvent = await appendAutoresearchLedger(

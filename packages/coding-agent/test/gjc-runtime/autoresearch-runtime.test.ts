@@ -1,4 +1,4 @@
-import { afterAll, afterEach, beforeAll, describe, expect, it } from "bun:test";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -24,6 +24,8 @@ import {
 	sessionAutoresearchDir,
 	sessionAutoresearchRunsDir,
 } from "@gajae-code/coding-agent/gjc-runtime/session-layout";
+import { FileLockAcquireError } from "../../src/config/file-lock";
+import { withWorkflowStateLock } from "../../src/gjc-runtime/state-writer";
 
 const TEST_SESSION_ID = "test-session";
 const tempRoots: string[] = [];
@@ -462,6 +464,50 @@ describe("autoresearch ledger", () => {
 		expect(clear.cleared).toBe(false);
 		expect(clear.retiredTo).toBeUndefined();
 		expect(await Bun.file(getAutoresearchPaths(root, TEST_SESSION_ID).retiredRoot).exists()).toBe(false);
+	});
+
+	it("refuses a changed mission snapshot before appending or retiring any artifacts", async () => {
+		const root = await tempDir();
+		const { mission } = await autoresearchWrite(baseMission(root));
+		const paths = getAutoresearchPaths(root, TEST_SESSION_ID);
+		const changedMission = { ...mission, objective: "A different objective in the same millisecond" };
+		await Bun.write(paths.missionPath, JSON.stringify(changedMission));
+		const ledgerBefore = await Bun.file(paths.ledgerPath).text();
+		await expect(autoresearchClear(root, TEST_SESSION_ID, mission)).rejects.toThrow("modified during handoff");
+		expect((await autoresearchRead(root)).mission).toEqual(changedMission);
+		expect(await Bun.file(paths.ledgerPath).text()).toBe(ledgerBefore);
+		expect(await fs.readdir(paths.dir)).not.toContain("retired");
+	});
+
+	it("keeps the mission writer excluded throughout artifact retirement", async () => {
+		const root = await tempDir();
+		await autoresearchWrite(baseMission(root));
+		const paths = getAutoresearchPaths(root, TEST_SESSION_ID);
+		const rename = fs.rename;
+		let checked = false;
+		const probe = vi.spyOn(fs, "rename").mockImplementation(async (from, to) => {
+			if (String(from) === paths.missionPath) {
+				checked = true;
+				await expect(
+					withWorkflowStateLock(
+						paths.missionPath,
+						async () => {
+							throw new Error("successor writer entered during retirement");
+						},
+						{ cwd: root, lock: { retries: 1 } },
+					),
+				).rejects.toBeInstanceOf(FileLockAcquireError);
+			}
+			await rename(from, to);
+		});
+		try {
+			expect((await autoresearchClear(root)).cleared).toBe(true);
+			expect(checked).toBe(true);
+		} finally {
+			probe.mockRestore();
+		}
+		await autoresearchWrite(baseMission(root, { slug: "successor" }));
+		expect((await autoresearchRead(root)).mission?.slug).toBe("successor");
 	});
 
 	it("two clears in one session retire to distinct directories", async () => {
