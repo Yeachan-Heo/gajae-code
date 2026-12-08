@@ -83,16 +83,11 @@ function assistantText(message: AssistantMessage): string {
 export function resolvePrintTerminalDisposition(
 	messages: readonly AgentMessage[],
 	submittedPrompt: boolean,
-	turnStartedAt?: number,
+	turnStartIndex?: number,
 ): PrintTerminalDisposition | undefined {
 	if (!submittedPrompt) return undefined;
-	// Identify the turn by assistant timestamps, not by a transcript index: compaction
-	// during the prompt rebuilds the message list (possibly folding the prompt into a
-	// summary), which invalidates any index captured before the prompt started.
-	const lastAssistant = messages.findLast(
-		(message): message is AssistantMessage =>
-			message.role === "assistant" && (turnStartedAt === undefined || message.timestamp >= turnStartedAt),
-	);
+	const turnMessages = turnStartIndex === undefined ? messages : messages.slice(turnStartIndex);
+	const lastAssistant = turnMessages.findLast((message): message is AssistantMessage => message.role === "assistant");
 	if (!lastAssistant) return { status: "failure", error: EMPTY_TURN_ERROR };
 	if (
 		(lastAssistant.stopReason === "error" || lastAssistant.stopReason === "aborted") &&
@@ -301,7 +296,7 @@ export async function runPrintMode(session: AgentSession, options: PrintModeOpti
 	let jsonFailureObserved = false;
 	/** Set whenever the run itself failed, independent of `suppressProcessExit`. */
 	let runFailed = false;
-	let lastPromptStartedAt: number | undefined;
+	let lastPromptLeafId: string | null = null;
 
 	try {
 		for (const warning of new Set(session.configWarnings)) {
@@ -375,7 +370,7 @@ export async function runPrintMode(session: AgentSession, options: PrintModeOpti
 				if (command !== false) text = command.prompt;
 			}
 			submittedPrompt = true;
-			lastPromptStartedAt = Date.now();
+			lastPromptLeafId = session.sessionManager.getLeafId();
 			await session.prompt(text, images ? { images } : undefined);
 		};
 
@@ -388,7 +383,20 @@ export async function runPrintMode(session: AgentSession, options: PrintModeOpti
 			await logger.time("print:prompt:next", () => submitInput(message));
 		}
 
-		const terminal = resolvePrintTerminalDisposition(session.state.messages, submittedPrompt, lastPromptStartedAt);
+		// Compaction rebuilds the provider transcript, but preserves the session branch's
+		// entry IDs. Resolve only entries appended after the last submitted prompt began;
+		// neither a stale array index nor wall-clock timestamps identify a turn reliably.
+		let turnMessages: AgentMessage[] = [];
+		if (submittedPrompt) {
+			const branch = session.sessionManager.getBranch();
+			const anchorIndex = lastPromptLeafId === null ? -1 : branch.findIndex(entry => entry.id === lastPromptLeafId);
+			if (lastPromptLeafId === null || anchorIndex !== -1) {
+				turnMessages = branch
+					.slice(anchorIndex + 1)
+					.flatMap(entry => (entry.type === "message" ? [entry.message] : []));
+			}
+		}
+		const terminal = resolvePrintTerminalDisposition(turnMessages, submittedPrompt);
 		if (terminal?.status === "failure") {
 			runFailed = true;
 			if (!options.suppressProcessExit) process.exitCode = 1;
@@ -401,7 +409,9 @@ export async function runPrintMode(session: AgentSession, options: PrintModeOpti
 
 		// In text mode, output final response.
 		if (mode === "text" && (!consumedCommand || submittedPrompt)) {
-			const lastMessage = session.state.messages.findLast(message => message.role === "assistant");
+			const lastMessage = (submittedPrompt ? turnMessages : session.state.messages).findLast(
+				message => message.role === "assistant",
+			);
 			if (lastMessage?.role === "assistant") {
 				const assistantMsg = lastMessage as AssistantMessage;
 				let printContent = true;
