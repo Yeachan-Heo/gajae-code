@@ -8,6 +8,7 @@ export { filterProcessEnv, isSafeEnvName, isSafeEnvValue } from "./spawn-env";
 
 import {
 	decodeEscapedProjectLiteral,
+	type ProjectEnvSnapshot,
 	parseEnvFile,
 	parseEnvFileContent,
 	parseShellEnvFile,
@@ -83,6 +84,7 @@ function loadProjectEnv(): {
 	values: Record<string, string>;
 	loadedValues: Record<string, string>;
 	dynamic: Set<string>;
+	incomplete?: boolean;
 } {
 	const cwd = process.cwd();
 	const nodeEnv = process.env.NODE_ENV || Bun.env.NODE_ENV;
@@ -108,7 +110,8 @@ function loadProjectEnv(): {
 	// shape. Union those keys. Do not copy its values: an unparsed declaration
 	// is stored there as "" and must not overlay this layer. File selection
 	// stays above, so a higher static layer still clears a lower dynamic one.
-	for (const key of projectEnvSnapshot(cwd).dynamic) dynamic.add(key);
+	const snapshot = projectEnvSnapshot(cwd);
+	for (const key of snapshot.dynamic) dynamic.add(key);
 
 	const resolved = new Map<string, string>();
 	const resolving = new Set<string>();
@@ -136,7 +139,9 @@ function loadProjectEnv(): {
 	for (const key of Object.keys(values)) {
 		if (!dynamic.has(key)) values[key] = decodeEscapedProjectLiteral(values[key] ?? "");
 	}
-	return { values, loadedValues: Object.fromEntries(resolved), dynamic };
+	return snapshot.incomplete
+		? { values, loadedValues: Object.fromEntries(resolved), dynamic, incomplete: true }
+		: { values, loadedValues: Object.fromEntries(resolved), dynamic };
 }
 
 function resolveFileEnvValue(file: Record<string, string>, name: string): string | undefined {
@@ -204,8 +209,10 @@ const projectSnapshot = loadProjectEnv();
 const projectEnv = projectSnapshot.values;
 
 /** Project dotenv as it was when this module loaded, before a later `chdir` or file delete. */
-export function startupProjectEnvSnapshot(): { values: Record<string, string>; dynamic: Set<string> } {
-	return { values: projectSnapshot.values, dynamic: projectSnapshot.dynamic };
+export function startupProjectEnvSnapshot(): ProjectEnvSnapshot {
+	return projectSnapshot.incomplete
+		? { values: projectSnapshot.values, dynamic: projectSnapshot.dynamic, incomplete: true }
+		: { values: projectSnapshot.values, dynamic: projectSnapshot.dynamic };
 }
 const authoritativeHomeKey = process.platform === "win32" ? "USERPROFILE" : "HOME";
 const declaredHomeKey = canonicalEnvKey(authoritativeHomeKey);
