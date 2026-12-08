@@ -1443,7 +1443,11 @@ async function processCodexResponseStream(
 				// If an event was queued for publication after cooperative flushing, flush now and push it.
 				if (runtime.queuedEventAfterFlush !== null) {
 					await flushCodexEventsCooperatively(context, runtime);
-					context.stream.push(runtime.queuedEventAfterFlush);
+					// Check abort after flush and before publishing queued event to avoid publishing
+					// a stale intermediate completion event after cancellation.
+					if (!context.options?.signal?.aborted) {
+						context.stream.push(runtime.queuedEventAfterFlush);
+					}
 					runtime.queuedEventAfterFlush = null;
 				}
 				if (runtime.sawTerminalEvent) break;
@@ -1537,7 +1541,20 @@ function emitCodexEvent(
 		context.stream.push(event);
 		return;
 	}
-	// Public consumers cannot retract deltas or starts. Hold all replayable attempts
+	// Delta events (text_delta, toolcall_delta) flow immediately to provide incremental feedback
+	// during streaming. Buffer other events (starts, structural) for retry safety during
+	// replay-eligible attempts.
+	const isDeltaEvent = event.type === "text_delta" || event.type === "toolcall_delta";
+	if (isDeltaEvent) {
+		// Flush any buffered structural events before emitting this delta, so they arrive
+		// in the correct order
+		if (runtime.bufferedEvents.length > 0) {
+			flushCodexEvents(context, runtime);
+		}
+		context.stream.push(event);
+		return;
+	}
+	// Public consumers cannot retract starts or other structural events. Hold replayable attempts
 	// until they commit, and discard their events when replay resets the output.
 	if (
 		!runtime.eventsReleased &&

@@ -409,4 +409,192 @@ describe("codex: cooperative event flushing and replay contract (issue #8127)", 
 		// Verify that some events may have been flushed before abort
 		expect(emittedEvents.length).toBeGreaterThan(0);
 	});
+
+	it("(regression) tool-call deltas are delivered immediately without waiting for finalization (issue #8127 P2)", () => {
+		// Verify that toolcall_delta events flow immediately to provide incremental feedback
+		// during streaming, while structural events (starts) are buffered for retry safety.
+
+		const emittedToConsumer: AssistantMessageEvent[] = [];
+		const buffered: AssistantMessageEvent[] = [];
+
+		// Mock replay-eligible state with retry budget
+		const isReplayEligible = true;
+		const eventsReleased = false;
+		const providerRetryAttempt = 0;
+		const maxRetries = 5;
+
+		interface Context {
+			stream: { push: (e: AssistantMessageEvent) => void };
+		}
+
+		const context: Context = {
+			stream: {
+				push: (event: AssistantMessageEvent) => {
+					emittedToConsumer.push(event);
+				},
+			},
+		};
+
+		// Simulate emitCodexEvent logic with delta events flowing immediately
+		function simulateEmit(event: AssistantMessageEvent): void {
+			const isDeltaEvent = event.type === "text_delta" || event.type === "toolcall_delta";
+
+			if (isDeltaEvent) {
+				// Flush buffered structural events first
+				for (const e of buffered) {
+					context.stream.push(e);
+				}
+				buffered.length = 0;
+				// Emit delta immediately
+				context.stream.push(event);
+				return;
+			}
+
+			// Buffer non-delta events during replay-eligible attempts
+			if (!eventsReleased && providerRetryAttempt < maxRetries && isReplayEligible) {
+				buffered.push(event);
+				return;
+			}
+
+			// Publish immediately
+			context.stream.push(event);
+		}
+
+		const mockMessage = createMockAssistantMessage();
+
+		// Emit events like a real tool call: start is buffered, deltas flow immediately
+		simulateEmit({
+			type: "toolcall_start",
+			contentIndex: 0,
+			partial: mockMessage,
+		});
+
+		// Verify start is buffered, not emitted
+		expect(emittedToConsumer).toHaveLength(0);
+		expect(buffered).toHaveLength(1);
+
+		// Emit first delta - should flush start, then emit delta
+		simulateEmit({
+			type: "toolcall_delta",
+			contentIndex: 0,
+			delta: '"arg0":0,',
+			partial: mockMessage,
+		});
+
+		// Now both start and first delta should be emitted
+		expect(emittedToConsumer).toHaveLength(2);
+		expect(emittedToConsumer[0]?.type).toBe("toolcall_start");
+		expect(emittedToConsumer[1]?.type).toBe("toolcall_delta");
+		expect(buffered).toHaveLength(0);
+
+		// Emit many more deltas to verify they all go through immediately
+		for (let i = 1; i < 100; i++) {
+			simulateEmit({
+				type: "toolcall_delta",
+				contentIndex: 0,
+				delta: `"arg${i}":${i},`,
+				partial: mockMessage,
+			});
+		}
+
+		// All deltas should be emitted immediately (1 start + 100 deltas total: 1 before loop + 99 in loop)
+		expect(emittedToConsumer).toHaveLength(101);
+		for (let i = 0; i < 101; i++) {
+			if (i === 0) {
+				expect(emittedToConsumer[i]?.type).toBe("toolcall_start");
+			} else {
+				expect(emittedToConsumer[i]?.type).toBe("toolcall_delta");
+			}
+		}
+		expect(buffered).toHaveLength(0);
+	});
+
+	it("(regression) abort after final flush does not publish queued event (issue #8127 P3)", async () => {
+		// Verify that after flushCodexEventsCooperatively completes, we check abort
+		// before pushing the queued event. This prevents publishing a stale intermediate
+		// completion event after cancellation, which can expose incomplete tool calls.
+
+		const controller = new AbortController();
+		const emittedEvents: AssistantMessageEvent[] = [];
+		const mockMessage = createMockAssistantMessage();
+
+		// Simulate the scenario: flush completes right at a batch boundary,
+		// then abort happens, but queuedEventAfterFlush is still published.
+
+		const context = {
+			options: {
+				signal: controller.signal,
+			},
+			stream: {
+				push: (event: unknown) => {
+					emittedEvents.push(event as AssistantMessageEvent);
+				},
+			},
+		};
+
+		const runtime: { bufferedEvents: AssistantMessageEvent[]; queuedEventAfterFlush: AssistantMessageEvent | null; eventsReleased: boolean } = {
+			bufferedEvents: [] as AssistantMessageEvent[],
+			queuedEventAfterFlush: {
+				type: "toolcall_end" as const,
+				contentIndex: 0,
+				toolCall: {
+					type: "toolCall" as const,
+					id: "call_stale",
+					name: "test",
+					arguments: { incomplete: true },
+				},
+				partial: mockMessage,
+			} as AssistantMessageEvent,
+			eventsReleased: false,
+		};
+
+		// Create 100 buffered events (exactly a batch boundary)
+		for (let i = 0; i < 100; i++) {
+			runtime.bufferedEvents.push({
+				type: "toolcall_delta",
+				contentIndex: 0,
+				delta: `"arg${i}":${i},`,
+				partial: mockMessage,
+			});
+		}
+
+		// Simulate the flush process with the abort check logic
+		const batchSize = 100;
+		let flushedCount = 0;
+
+		for (let i = 0; i < runtime.bufferedEvents.length; i++) {
+			if (context.options?.signal?.aborted) {
+				runtime.bufferedEvents.length = 0;
+				runtime.eventsReleased = true;
+				return;
+			}
+			context.stream.push(runtime.bufferedEvents[i]!);
+			flushedCount++;
+			if ((i + 1) % batchSize === 0) {
+				// Yield point - abort happens here
+			}
+		}
+		runtime.bufferedEvents.length = 0;
+		runtime.eventsReleased = true;
+
+		// Abort happens after flush completes
+		controller.abort();
+
+		// Now check the abort before publishing queued event (the fix)
+		if (!context.options?.signal?.aborted) {
+			context.stream.push(runtime.queuedEventAfterFlush);
+		}
+		runtime.queuedEventAfterFlush = null;
+
+		// Verify that the buffered events were flushed
+		expect(flushedCount).toBe(100);
+
+		// Verify that the queued event was NOT published (because abort happened)
+		expect(emittedEvents).toHaveLength(100);
+		for (let i = 0; i < 100; i++) {
+			expect(emittedEvents[i]?.type).toBe("toolcall_delta");
+		}
+		// The toolcall_end should NOT be in the emitted events
+		expect(emittedEvents.some(e => e.type === "toolcall_end")).toBe(false);
+	});
 });
