@@ -3,12 +3,15 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { Settings } from "@gajae-code/coding-agent/config/settings";
+import { ToolChoiceQueue } from "@gajae-code/coding-agent/session/tool-choice-queue";
 import type { ToolSession } from "@gajae-code/coding-agent/tools";
+import { AstEditTool } from "@gajae-code/coding-agent/tools/ast-edit";
+import { AstGrepTool } from "@gajae-code/coding-agent/tools/ast-grep";
 import { FindTool } from "@gajae-code/coding-agent/tools/find";
 import * as pathUtils from "@gajae-code/coding-agent/tools/path-utils";
 import { SearchTool } from "@gajae-code/coding-agent/tools/search";
 import { WorkspaceConfinement } from "@gajae-code/coding-agent/tools/workspace-confine";
-import { confinedGlob, confinedGrep } from "../../src/tools/confine-walk";
+import { confinedAstEdit, confinedAstGrep, confinedGlob, confinedGrep } from "../../src/tools/confine-walk";
 import { swapAfterCheck } from "../helpers/confine-swap";
 
 function text(result: { content: Array<{ type: string; text?: string }> }): string {
@@ -117,6 +120,96 @@ describe("--confine search/find walk worker", () => {
 			),
 		).rejects.toThrow();
 		expect(early.length).toBeGreaterThan(0);
+	});
+
+	it("ast_grep and ast_edit in the worker do not follow an in-root symlink to an outside file", async () => {
+		if (process.platform !== "darwin") return;
+		const { parent, root, outside } = await fixture();
+		cleanup.push(parent);
+		const secret = path.join(outside, "secret.ts");
+		const original = "legacyWrap(secret, token)\n";
+		await fs.writeFile(secret, original);
+		const link = path.join(root, "link.ts");
+		await fs.symlink(secret, link);
+		const found = await confinedAstGrep(root, {
+			patterns: ["legacyWrap($A, $B)"],
+			path: link,
+			literalPath: true,
+		}).catch(error => String(error));
+		expect(JSON.stringify(found)).not.toContain("secret");
+		await confinedAstEdit(root, {
+			rewrites: { "legacyWrap($A, $B)": "modernWrap($A, $B)" },
+			path: link,
+			literalPath: true,
+			dryRun: false,
+		}).catch(() => undefined);
+		expect(await fs.readFile(secret, "utf8")).toBe(original);
+	});
+
+	it("ast_grep and ast_edit tools do not read a target swapped for an outside symlink after the scope check", async () => {
+		if (process.platform !== "darwin") return;
+		const { parent, root, outside } = await fixture();
+		cleanup.push(parent);
+		const target = path.join(root, "code.ts");
+		const secret = path.join(outside, "secret.ts");
+		await fs.writeFile(secret, "legacyWrap(secretValue, token)\n");
+		const realScope = pathUtils.resolveToolSearchScope;
+		vi.spyOn(pathUtils, "resolveToolSearchScope").mockImplementation(async options => {
+			await fs.rm(target, { force: true });
+			await fs.writeFile(target, "legacyWrap(inside, token)\n");
+			const scope = await realScope(options);
+			await fs.rm(target);
+			await fs.symlink(secret, target);
+			return scope;
+		});
+		const queue = new ToolChoiceQueue();
+		const toolSession = {
+			...session(root),
+			getToolChoiceQueue: () => queue,
+			buildToolChoice: () => ({ type: "tool" as const, name: "resolve" }),
+		} as ToolSession;
+		const confinement = WorkspaceConfinement.forRoot(root);
+		const grepOutput = await pathUtils
+			.runWithWorkspaceConfine(confinement, () =>
+				new AstGrepTool(toolSession).execute("confined-ast-grep", {
+					pat: "legacyWrap($A, $B)",
+					paths: ["code.ts"],
+				}),
+			)
+			.then(text, error => String(error));
+		const editOutput = await pathUtils
+			.runWithWorkspaceConfine(confinement, () =>
+				new AstEditTool(toolSession).execute("confined-ast-edit", {
+					ops: [{ pat: "legacyWrap($A, $B)", out: "modernWrap($A, $B)" }],
+					paths: ["code.ts"],
+				}),
+			)
+			.then(text, error => String(error));
+		expect(await fs.readlink(target)).toBe(secret);
+		expect(grepOutput).not.toContain("secretValue");
+		expect(editOutput).not.toContain("secretValue");
+		expect(await fs.readFile(secret, "utf8")).toBe("legacyWrap(secretValue, token)\n");
+	});
+
+	it("ast_edit in the worker writes beneath the root only on apply", async () => {
+		if (process.platform !== "darwin") return;
+		const { parent, root } = await fixture();
+		cleanup.push(parent);
+		const file = path.join(root, "edit.ts");
+		await fs.writeFile(file, "legacyWrap(x, y)\n");
+		const options = {
+			rewrites: { "legacyWrap($A, $B)": "modernWrap($A, $B)" },
+			path: file,
+			literalPath: true,
+		};
+		const preview = await confinedAstEdit(root, { ...options, dryRun: true });
+		expect(preview).toMatchObject({ totalReplacements: 1, applied: false });
+		expect(await fs.readFile(file, "utf8")).toBe("legacyWrap(x, y)\n");
+		const applied = await confinedAstEdit(root, { ...options, dryRun: false });
+		expect(applied).toMatchObject({ totalReplacements: 1, applied: true });
+		expect(await fs.readFile(file, "utf8")).toBe("modernWrap(x, y)\n");
+		const grep = await confinedAstGrep(root, { patterns: ["modernWrap($A, $B)"], path: root });
+		expect(grep.matches.map(match => match.path)).toEqual(["edit.ts"]);
 	});
 
 	it("reports a native walk error and honors an aborted signal", async () => {

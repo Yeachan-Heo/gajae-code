@@ -20,6 +20,7 @@
 - Cursor deletes in a confined session are checked against the live root after `move_session` and go through the pinned walk.
 - A confined task child no longer migrates or rewrites an unconfined legacy transcript it refuses to adopt.
 - Confined `search` and `find` on macOS walk in a worker sandboxed to the session root, so a path swapped for an outside symlink after the check is not followed.
+- Confined `ast_grep` and `ast_edit` on macOS run in the same sandboxed worker, so they neither read nor rewrite a file outside the session root through an in-root symlink.
 - Confined `read` of images, converted documents, archives, and `:conflicts`, `vim` buffer loads, archive rewrites through `write`, `generate_image` input images, and `telegram_send` read and write through the pinned walk instead of reopening the checked path by name.
 - SQLite reads and writes are refused in a confined session, because SQLite reopens the database by path outside the sandbox; `sqlite3` in the confined shell still works.
 - `--confine` is refused on Windows at launch instead of failing at the first shell command.

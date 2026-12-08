@@ -1,5 +1,16 @@
 import * as path from "node:path";
-import type { GlobMatch, GlobOptions, GlobResult, GrepMatch, GrepResult, grep } from "@gajae-code/natives";
+import type {
+	AstFindOptions,
+	AstFindResult,
+	AstReplaceOptions,
+	AstReplaceResult,
+	GlobMatch,
+	GlobOptions,
+	GlobResult,
+	GrepMatch,
+	GrepResult,
+	grep,
+} from "@gajae-code/natives";
 import { isCompiledBinary } from "@gajae-code/utils/env";
 import { projectSafeSpawnEnv } from "@gajae-code/utils/shell-config";
 import { sandboxExecAvailable } from "./confine-sandbox";
@@ -28,9 +39,9 @@ function abortError(signal: AbortSignal): Error {
 }
 
 /**
- * Whether `search`/`find` of a confined session walk in the sandboxed worker. Only macOS
- * has the process sandbox; elsewhere a confined session has no shell that could race the
- * walk, and the walk runs in process after the path check.
+ * Whether `search`/`find`/`ast_grep`/`ast_edit` of a confined session walk in the
+ * sandboxed worker. Only macOS has the process sandbox; elsewhere a confined session has
+ * no shell that could race the walk, and the walk runs in process after the path check.
  */
 export function confinedWalkAvailable(): boolean {
 	return sandboxExecAvailable();
@@ -115,4 +126,22 @@ export async function confinedGlob(
 	return (await runWalk({ op: "glob", root, options: rest }, signal as AbortSignal | undefined, match =>
 		onMatch?.(null, match as GlobMatch),
 	)) as GlobResult;
+}
+
+/** Native `astGrep` in the sandboxed worker: reads beneath `root` only. */
+export async function confinedAstGrep(root: string, options: AstFindOptions): Promise<AstFindResult> {
+	const { signal, ...rest } = options;
+	return (await runWalk({ op: "astGrep", root, options: rest }, signal as AbortSignal | undefined)) as AstFindResult;
+}
+
+/**
+ * Native `astEdit` in the sandboxed worker. A preview only reads; an apply may also write,
+ * and only beneath `root`, so a file swapped for an outside symlink is not rewritten.
+ */
+export async function confinedAstEdit(root: string, options: AstReplaceOptions): Promise<AstReplaceResult> {
+	const { signal, ...rest } = options;
+	return (await runWalk(
+		{ op: "astEdit", root, options: rest },
+		signal as AbortSignal | undefined,
+	)) as AstReplaceResult;
 }

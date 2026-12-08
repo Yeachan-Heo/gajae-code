@@ -138,9 +138,10 @@ const ANCESTOR_IGNORE_FILES = [".gitignore", ".ignore", ".rgignore", ".git", ".g
  * the session root, so a directory swapped for a symlink between the tool's path check
  * and the walk cannot lead it outside. Above the root only metadata and ignore files
  * are readable, which keeps parent `.gitignore` rules in effect. The user's global git
- * excludes are not read, as in the confined shell.
+ * excludes are not read, as in the confined shell. With `writable`, files beneath the
+ * root may also be written, for an `ast_edit` apply.
  */
-export function confineWalkProfile(root: string): string {
+export function confineWalkProfile(root: string, writable = false): string {
 	const confinedRoot = seatbeltPath(root);
 	const ancestors = ancestorsOf(confinedRoot);
 	return [
@@ -155,6 +156,7 @@ export function confineWalkProfile(root: string): string {
 			ANCESTOR_IGNORE_FILES.map(name => `(allow file-read* (literal ${quote(path.join(dir, name))}))`),
 		),
 		'(allow file-read* file-write* (literal "/dev/null"))',
+		...(writable ? [`(allow file-write* (subpath ${quote(confinedRoot)}))`] : []),
 	].join("\n");
 }
 

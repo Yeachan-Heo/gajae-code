@@ -33,15 +33,17 @@ function write(response: ConfineWalkResponse): void {
 }
 
 /**
- * The confined `search`/`find` walk worker: load the native walker, sandbox this
- * process to the session root, run the one request on stdin, and exit.
+ * The confined walk worker (`search`, `find`, `ast_grep`, `ast_edit`): load the native
+ * walker, sandbox this process to the session root, run the one request on stdin, and
+ * exit. Only an `ast_edit` apply may write, and only beneath the root.
  */
 export async function runConfineWalkWorker(): Promise<void> {
 	try {
 		const request = JSON.parse(await Bun.stdin.text()) as ConfineWalkRequest;
 		// Everything the walk needs is loaded before the sandbox closes the filesystem.
 		const natives = await import("@gajae-code/natives");
-		enterSandbox(confineWalkProfile(request.root));
+		const writable = request.op === "astEdit" && request.options.dryRun === false;
+		enterSandbox(confineWalkProfile(request.root, writable));
 		const stream = (error: Error | null, match: ConfineWalkMatch | null | undefined) => {
 			if (!error && match) write({ type: "match", match });
 		};
@@ -54,6 +56,12 @@ export async function runConfineWalkWorker(): Promise<void> {
 				break;
 			case "glob":
 				write({ type: "result", result: await natives.glob(request.options, stream) });
+				break;
+			case "astGrep":
+				write({ type: "result", result: await natives.astGrep(request.options) });
+				break;
+			case "astEdit":
+				write({ type: "result", result: await natives.astEdit(request.options) });
 				break;
 		}
 	} catch (error) {
