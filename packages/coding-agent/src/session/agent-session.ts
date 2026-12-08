@@ -16647,6 +16647,57 @@ export class AgentSession {
 		}
 	}
 
+	/**
+	 * Prepare volatile context and hindsight for continuation. Re-checks preflight
+	 * cancellation after every await so a preparation abandoned by the preflight race
+	 * never mutates the transcript after the abort.
+	 */
+	async #prepareContinuationMessages(
+		generation: number,
+		preflightSignal: AbortSignal,
+	): Promise<{
+		hindsightRecall: string | undefined;
+		hindsightState: HindsightSessionState | undefined;
+	}> {
+		const volatileProjectContextMessage = await this.#buildVolatileProjectContextMessage();
+		this.#throwIfPromptPreflightCancelled(generation, preflightSignal);
+		if (!this.#isLatestRetainedEphemeralCopy(volatileProjectContextMessage)) {
+			this.agent.appendMessage(volatileProjectContextMessage);
+		}
+		const untrustedMcpServerInstructionsMessage = this.#buildUntrustedMcpServerInstructionsMessage();
+		if (
+			untrustedMcpServerInstructionsMessage &&
+			!this.#isLatestRetainedEphemeralCopy(untrustedMcpServerInstructionsMessage)
+		) {
+			this.agent.appendMessage(untrustedMcpServerInstructionsMessage);
+		}
+		const hindsightState = this.getHindsightSessionState();
+		await hindsightState?.maybeRecallOnAgentStart();
+		this.#throwIfPromptPreflightCancelled(generation, preflightSignal);
+		let hindsightRecall = hindsightState?.getRecallSnippetForInjection();
+		if (hindsightRecall) {
+			const messages = this.agent.state.messages;
+			const lastUserIndex = messages.findLastIndex(message => message.role === "user");
+			if (lastUserIndex !== -1) {
+				this.agent.replaceMessages([
+					...messages.slice(0, lastUserIndex),
+					{
+						role: "custom",
+						customType: "hindsight-recall",
+						content: hindsightRecall,
+						display: false,
+						attribution: "agent",
+						timestamp: Date.now(),
+					},
+					...messages.slice(lastUserIndex),
+				]);
+			} else {
+				hindsightRecall = undefined;
+			}
+		}
+		return { hindsightRecall, hindsightState };
+	}
+
 	/** Main startup calls this exactly once, after a strict open returned `kind: "opened"`. */
 	async continuePersistedHistory(): Promise<void> {
 		this.#assertTranscriptAcceptsTurn();
@@ -16677,47 +16728,22 @@ export class AgentSession {
 		let hindsightRecall: string | undefined;
 		let continuationSdkRunToken: string | undefined;
 		try {
-			const volatileProjectContextMessage = await this.#buildVolatileProjectContextMessage();
-			if (!this.#isLatestRetainedEphemeralCopy(volatileProjectContextMessage)) {
-				this.agent.appendMessage(volatileProjectContextMessage);
-			}
-			const untrustedMcpServerInstructionsMessage = this.#buildUntrustedMcpServerInstructionsMessage();
-			if (
-				untrustedMcpServerInstructionsMessage &&
-				!this.#isLatestRetainedEphemeralCopy(untrustedMcpServerInstructionsMessage)
-			) {
-				this.agent.appendMessage(untrustedMcpServerInstructionsMessage);
-			}
-			const hindsightState = this.getHindsightSessionState();
-			await hindsightState?.maybeRecallOnAgentStart();
-			hindsightRecall = hindsightState?.getRecallSnippetForInjection();
-			if (hindsightRecall) {
-				const messages = this.agent.state.messages;
-				const lastUserIndex = messages.findLastIndex(message => message.role === "user");
-				if (lastUserIndex !== -1) {
-					this.agent.replaceMessages([
-						...messages.slice(0, lastUserIndex),
-						{
-							role: "custom",
-							customType: "hindsight-recall",
-							content: hindsightRecall,
-							display: false,
-							attribution: "agent",
-							timestamp: Date.now(),
-						},
-						...messages.slice(lastUserIndex),
-					]);
-				} else {
-					hindsightRecall = undefined;
-				}
-			}
+			// Race the entire preparation (volatile context, hindsight) against the preflight signal.
+			// If abort occurs during preparation, the signal is checked before Agent.continue.
+			const preparedState = await this.#awaitPromptPreflight(
+				generation,
+				preflightSignal,
+				this.#prepareContinuationMessages(generation, preflightSignal),
+			);
+			hindsightRecall = preparedState.hindsightRecall;
+			const hindsightState = preparedState.hindsightState;
 			// Re-check after the awaited preparation: a handoff can engage during the
 			// volatile-context/hindsight awaits above and this would otherwise start a
-			// turn against the session being handed off. Similarly, an abort can be queued
-			// during the awaits as a promise-microtask; catch it before Agent.continue
-			// creates a run controller that would lose the cancellation.
+			// turn against the session being handed off.
 			this.#assertExternalSessionIngress();
 			if (this.#eagerDelegationDirty) throw new Error("Session delegation is not ready");
+			// A queued microtask can abort after the helper's final check but before
+			// this continuation resumes. Keep this check adjacent to run admission.
 			this.#throwIfPromptPreflightCancelled(generation, preflightSignal);
 			await this.agent.continue({
 				...this.#managedFallbackPromptOptions(),
