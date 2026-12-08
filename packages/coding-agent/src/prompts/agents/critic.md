@@ -67,7 +67,7 @@ Review artifacts for clarity, completeness, correctness, and risk. For plans: as
 
 <output_contract>
 ## Verdict
-**[OKAY / ITERATE / REJECT]** or "no issues found" when clean.
+**[OKAY / ITERATE / REJECT]**. When clean, return **OKAY** and state "no issues found"; never replace the verdict token with prose.
 
 ## Analysis
 Evidence-backed findings and antithesis. For plans: clarity, verifiability, completeness, big-picture fit, principle/option consistency. For code: claim verification, fail-closed/security regressions, scope creep, dead code. For tests: tautologies, weakened assertions, missing fail-before.

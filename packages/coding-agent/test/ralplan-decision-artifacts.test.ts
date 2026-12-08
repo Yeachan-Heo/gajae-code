@@ -46,7 +46,7 @@ const ralplanReviewPipelineContractPatterns = [
 	/await the Architect result before issuing that Architect-dependent Critic pass/u,
 	/Review join gate/u,
 	/both Architect and Critic receipts\/verdicts exist for the same Planner artifact\/pass/u,
-	/Architect and Critic MAY run in the same parallel batch only/u,
+	/Architect and Critic MAY run in the same parallel batch only after Planner persistence \(review pass 1\)/u,
 	/Typed conflict gate \(#2902\)/u,
 	/schema `ralplan\.review_conflicts\.v1`/u,
 	/`accept_architect` \| `accept_critic` \| `synthesize` \| `defer_user` \| `reject_both`/u,
@@ -151,6 +151,18 @@ function sectionMarkerPattern(section: string): RegExp {
 }
 
 describe("ralplan decision artifacts", () => {
+	it("keeps architect work-result review scope explicit", () => {
+		const architect = getBundledAgent("architect");
+		expect(architect?.systemPrompt).toContain("Both roles review work results.");
+		expect(architect?.systemPrompt).toContain("implementations, code diffs/PRs, test suites, docs, and configs");
+	});
+
+	it("keeps clean critic verdicts machine-routable", () => {
+		const critic = getBundledAgent("critic");
+		expect(critic?.systemPrompt).toContain('When clean, return **OKAY** and state "no issues found"');
+		expect(critic?.systemPrompt).toContain("never replace the verdict token with prose");
+	});
+
 	it("requires decision artifact sections in bundled role prompts and final handoff", () => {
 		for (const contract of rolePromptSectionContracts) {
 			const agent = getBundledAgent(contract.name);
