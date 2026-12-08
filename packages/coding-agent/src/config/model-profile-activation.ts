@@ -1511,11 +1511,6 @@ async function resolveAndClampSelectorValue(
 				const bareSelector = selectorSuffix.thinkingLevel ? selectorSuffix.selector : selector;
 				const aliasKnown =
 					options.modelRegistry.lookupAliasExists?.(bareSelector.toLowerCase()) ?? providers.length > 0;
-				// When no providers found in credential-filtered list, check full catalog for provider IDs
-				const fullCatalogProviders =
-					providers.length > 0
-						? providers
-						: getBareSelectorCredentialProviders(selector, options.modelRegistry); // No credentialSessionId = full catalog
 				if (selectors.length === 1) {
 					if (!aliasKnown) {
 						throw Object.assign(
@@ -1525,29 +1520,15 @@ async function resolveAndClampSelectorValue(
 							{ code: "invalid_input" },
 						);
 					}
-					if (fullCatalogProviders.length > 0) {
-						throw new ModelProfileCredentialError(
-							profileLabel,
-							fullCatalogProviders,
-							role,
-						);
-					}
-					// Alias is known but not in any provider - unclear issue
-					throw Object.assign(
-						new Error(
-							`Model profile "${profileLabel}" ${role} alias "${bareSelector}" is not provided by any configured provider`,
-						),
-						{ code: "invalid_input" },
+					throw new ModelProfileCredentialError(
+						profileLabel,
+						providers.length > 0 ? providers : [bareSelector],
+						role,
 					);
 				}
 				if (aliasKnown) {
-					// Only add to credentials error if providers actually have this model
-					for (const provider of fullCatalogProviders) {
+					for (const provider of providers.length > 0 ? providers : [bareSelector]) {
 						unresolvedKnownBareProviders.add(provider);
-					}
-					if (fullCatalogProviders.length === 0) {
-						// Alias known but not in any provider - not a credential issue
-						everySelectorIsKnownBare = false;
 					}
 				} else {
 					everySelectorIsKnownBare = false;
@@ -1952,8 +1933,8 @@ export async function prepareModelProfileActivation(
 							aliasIntent: "preset-equivalent",
 						}).model;
 						return resolved ? [resolved.provider] : [];
-				}),
-			),
+					}),
+				),
 			].sort();
 			const errorCode = credentialErrorProviders.length > 0 ? "authentication_failed" : "invalid_input";
 			if (configuredDefaults.length === 1) {
