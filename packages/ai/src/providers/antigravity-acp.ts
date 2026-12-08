@@ -911,7 +911,7 @@ interface ActiveTurn {
 	cancelReason: Error | undefined;
 	cancellation: Promise<void>;
 	requestCancellation: () => void;
-	/** Resolved when `bridge` suspends this GJC turn with `stopReason: "toolUse"`. */
+	/** Resolved when bridge mode suspends this GJC turn with `stopReason: "toolUse"`. */
 	yielded: Promise<void>;
 	resolveYielded: () => void;
 	rearmIdle: (() => void) | undefined;

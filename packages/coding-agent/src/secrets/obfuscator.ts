@@ -7,6 +7,7 @@ import type {
 	ThinkingContent,
 	ToolCall,
 } from "@gajae-code/ai/core";
+import { carryThinkingPrefixInvalidated } from "@gajae-code/ai/core";
 import { type SessionContext, transferSessionMessageIdentity } from "../session/session-manager";
 import { compileSecretRegex } from "./regex";
 
@@ -389,7 +390,10 @@ export function obfuscateMessages(obfuscator: SecretObfuscator, messages: Messag
 
 function obfuscateOutboundMessage(obfuscator: SecretObfuscator, msg: Message): Message {
 	const content = obfuscateMessageContent(obfuscator, msg);
-	return content === msg.content ? msg : ({ ...msg, content } as typeof msg);
+	if (content === msg.content) return msg;
+	const copy = { ...msg, content } as typeof msg;
+	carryThinkingPrefixInvalidated(msg, copy);
+	return copy;
 }
 
 function obfuscateMessageContent(obfuscator: SecretObfuscator, msg: Message): Message["content"] {
