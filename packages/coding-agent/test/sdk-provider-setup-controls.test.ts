@@ -33,6 +33,8 @@ const ENV_NAMES = [
 	"VLLM_API_KEY",
 	"VLLM_BASE_URL",
 	"VLLM_REMOTE_KEY",
+	"OMLX_BASE_URL",
+	"RAPID_MLX_BASE_URL",
 	"STRAY_ENV_BASE_URL",
 	"LITELLM_API_KEY",
 ];
@@ -1173,6 +1175,33 @@ describe("SDK secure-local provider setup controls", () => {
 				values: { baseUrl: "http://models.localhost:8080/v1" },
 			}),
 		).rejects.toMatchObject({ code: "invalid_input" });
+	});
+
+	it.each([
+		["omlx", "OMLX_BASE_URL", "http://127.0.0.1:8080/v1"],
+		["rapid-mlx", "RAPID_MLX_BASE_URL", "http://localhost:8000/v1"],
+	] as const)("ignores non-loopback %s env endpoints and falls back to the default while keeping loopback env values", async (provider, envVar, defaultBaseUrl) => {
+		process.env[envVar] = "http://127.0.0.1:9000/v1";
+		expect(await controls.execute("provider.endpoint.get", { provider })).toMatchObject({
+			values: { baseUrl: "http://127.0.0.1:9000/v1" },
+			source: { baseUrl: "env" },
+		});
+
+		for (const ignored of ["http://app.localhost:9000/v1", "https://remote.example.com/v1"]) {
+			process.env[envVar] = ignored;
+			const fallback = (await controls.execute("provider.endpoint.get", { provider })) as ProviderEndpointState;
+			expect(fallback).toMatchObject({
+				values: { baseUrl: defaultBaseUrl },
+				source: { baseUrl: "default" },
+			});
+		}
+
+		// Writing the reported default back succeeds even while the ignored non-loopback env var stays set.
+		const reported = (await controls.execute("provider.endpoint.get", { provider })) as ProviderEndpointState;
+		expect(await controls.execute("provider.endpoint.set", { provider, values: reported.values })).toMatchObject({
+			saved: true,
+		});
+		expect((await models())[provider]).toEqual({ baseUrl: defaultBaseUrl });
 	});
 
 	it("requires a key for a remote vLLM or SGLang endpoint and never writes auth: none there", async () => {

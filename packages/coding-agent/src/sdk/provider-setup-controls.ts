@@ -7,6 +7,7 @@ import {
 	type ProviderEndpointField,
 	resolveOAuthStorageProvider,
 } from "@gajae-code/ai/core";
+import { resolveLoopbackOpenAIBaseUrl } from "@gajae-code/ai/utils/discovery/openai-compatible";
 import { isDirectLoopbackHost, isLoopbackHost } from "@gajae-code/ai/utils/loopback-transport";
 import { $pickCredentialEnv, $rotatingCredentialEnv } from "@gajae-code/utils/env";
 import type { ProviderDiscoveryStatus } from "../config/model-discovery-manager";
@@ -237,10 +238,15 @@ function baseUrlSpec(
 	defaultBaseUrl: string | undefined,
 	extra: Partial<EndpointSpec> = {},
 ): EndpointSpec {
+	const rule = extra.rule ?? "https-or-loopback";
 	return {
 		defaultBaseUrl,
-		env: () => $pickCredentialEnv(envVar),
-		rule: "https-or-loopback",
+		env: () => {
+			const url = $pickCredentialEnv(envVar);
+			// The runtime ignores non-loopback env overrides for loopback-only providers and uses the default.
+			return rule === "loopback" ? resolveLoopbackOpenAIBaseUrl(url, "") || undefined : url;
+		},
+		rule,
 		compose: values => values.baseUrl ?? invalid("Enter the address."),
 		decompose: baseUrl => ({ baseUrl }),
 		...extra,
