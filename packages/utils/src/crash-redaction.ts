@@ -971,7 +971,20 @@ function redactFoldedHeaders(text: string, rules: CredentialRedactionRules): str
 							break;
 						}
 					} else {
-						// Not indented or end of input: stop folded header processing
+						// Not indented: check if it's an unindented continuation value or a new header
+						const nonIndentedMatch = continuationLine.match(/^([+-]?)(.*)$/);
+						if (nonIndentedMatch) {
+							const [, diffPrefix, content] = nonIndentedMatch;
+							// Check if this looks like a header (contains ':' after some non-whitespace)
+							// or if it's empty. If not, it might be a continuation value - redact it.
+							if (content.trim() && !/^[A-Za-z0-9][A-Za-z0-9_-]*(?:\s|:)/.test(content)) {
+								// Looks like a continuation value, not a header: redact it
+								output.push(`${diffPrefix}«redacted»`);
+								i += 1;
+								continue;
+							}
+						}
+						// Either empty, a header, or end of input: stop folded header processing
 						break;
 					}
 				}

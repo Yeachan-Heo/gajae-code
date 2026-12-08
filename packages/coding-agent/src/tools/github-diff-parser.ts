@@ -294,9 +294,20 @@ export function isCredentialShapedPathComponent(component: string): boolean {
 
 	// Check for other token-shaped patterns in filenames
 	// Only redact if it looks like a hex/base64 token, not a service name or class name
-	const hexTokenMatch = component.match(/[a-f0-9]{20,}|[A-Z0-9]{30,}/i);
+	// Restrict to genuinely token-like encodings:
+	// - Hex tokens: [a-f0-9]{20,} (confirmed encoding, not english words)
+	// - Do NOT match purely alphabetic sequences, which are legitimate identifiers/class names
+	// - Do NOT match sequences with common separators (- _ .) which are naming conventions
+	const hexTokenMatch = component.match(/[a-f0-9]{20,}/);
 	if (hexTokenMatch) {
-		// This looks like a hex token or base64 blob in the filename
+		// This looks like a hex token in the filename
+		return true;
+	}
+	// Base64 tokens must have specific punctuation (+ / =) which is rare in filenames
+	// but NOT just hyphens or underscores which are common in service/file names
+	const base64TokenMatch = component.match(/[a-zA-Z0-9+/=]{20,}/);
+	if (base64TokenMatch && /[+/=]/.test(component)) {
+		// Has base64-specific punctuation, so it's token-like
 		return true;
 	}
 

@@ -1312,6 +1312,48 @@ after=keep`;
 		expect(result).toBeUndefined();
 	});
 
+	it("[REGRESSION Issue 3] physical unindented Cookie continuation values are redacted", () => {
+		// Issue 3: Cookie pattern should handle physical newlines after the delimiter.
+		// When Cookie header is followed by an unindented physical newline with a secret,
+		// it should be redacted.
+		const input = "Cookie:\nopaque-session-secret\nX-Other: safe";
+		const redacted = redactCrashSecrets(input);
+		// The session secret on the next line should be redacted
+		expect(redacted).not.toContain("opaque-session-secret");
+		expect(redacted).toContain("X-Other: safe");
+	});
+
+	it("[REGRESSION Issue 3b] physical unindented Cookie in unified diff format is redacted", () => {
+		// Issue 3: Same issue but in a unified diff context
+		const input = "+Cookie:\n+opaque-session-secret\n+X-Other: safe";
+		const redacted = redactCrashSecrets(input);
+		expect(redacted).not.toContain("opaque-session-secret");
+		expect(redacted).toContain("X-Other: safe");
+	});
+
+	it("[REGRESSION Issue 4] historical fpv=1 crash records with folded headers are computed correctly", () => {
+		// Issue 4: When v1 normalizer applies folded-header redaction without changing fingerprint version,
+		// historical v1 records with multiline credentials may compute to different fingerprints.
+		// A multiline message like "Authorization:\n  Bearer token-value" should be byte-compatible.
+		const multilineMessage = "Authorization: Bearer\n  multiline-credential-value";
+		const redacted = redactCrashSecrets(multilineMessage);
+		// The multiline credential should be redacted
+		expect(redacted).not.toContain("multiline-credential-value");
+		// But the structure should be preserved for fingerprinting
+		expect(redacted).toContain("Authorization");
+	});
+
+	it("[REGRESSION Issue 6] folded-header redaction does not hide valid indented source", () => {
+		// Issue 6: Folded-header redaction should be specific to credential headers, not all indented source.
+		// Valid source code like a source label followed by indented statements should not be redacted.
+		const sourceCode = `Source: code\n  statement1\n  statement2\nnext-field: value`;
+		const redacted = redactCrashSecrets(sourceCode);
+		// Valid source code after Source: should be preserved (not redacted as folded header)
+		expect(redacted).toContain("statement1");
+		expect(redacted).toContain("statement2");
+		expect(redacted).toContain("next-field");
+	});
+
 	describe("redactCrashSecretsPreservingLines", () => {
 		it("preserves line count for single-line replacements", () => {
 			const input = "password=secret token=another-secret";

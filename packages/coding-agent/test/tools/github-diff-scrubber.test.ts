@@ -1142,5 +1142,80 @@ describe("unified diff scrubber", () => {
 			// Line count preserved
 			expect(scrubbed.split("\n")).toHaveLength(diff.split("\n").length);
 		});
+
+		it("[REGRESSION Issue 1] shared context can be restored from unredacted diff projection", () => {
+			// Issue 1: When old projection has a credential header+value pair but new
+			// projection only has the value line without the header context, the new
+			// projection won't redact the value. If newSideChanged (due to unrelated
+			// changes), code picks newRedactedLines which never redacted the credential.
+			// Fix: Merge redaction - use redacted version from whichever side has it.
+			const diff = [
+				...HEADER,
+				"@@ -1,5 +1,5 @@",
+				" line-before",
+				"-Authorization:",  // Old has header
+				"-  folded-secret", // Old has value (can be recognized as credential due to header above)
+				"+Authorization:",  // New also has it (should be same)
+				"+  folded-secret",
+				" line-after",
+				"+unrelated",       // Unrelated addition makes newSideChanged=true
+				"",
+			].join("\n");
+
+			const scrubbed = scrubUnifiedDiff(diff);
+
+			// The folded secret must be redacted (both old and new have it)
+			expect(scrubbed).not.toContain("folded-secret");
+			// Line count preserved
+			expect(scrubbed.split("\n")).toHaveLength(diff.split("\n").length);
+		});
+
+		it("[REGRESSION Issue 2] unquoted values escape scrubbing when credential-container context is incomplete", () => {
+			// Issue 2: When a container is opened with an opening bracket on a context line,
+			// but the closing bracket is outside the hunk, unquoted scalar values inside are
+			// sometimes not redacted if the fallback structural-content check doesn't catch them.
+			// The issue occurs when we have incomplete container redaction.
+			const diff = [
+				...HEADER,
+				"@@ -1,5 +1,6 @@",
+				" line-before",
+				" credentials: [", // Context opens a container
+				"+  unquoted-secret-inside-container", // Added line inside container - should be redacted
+				" other-line",
+				" more-data",
+				" ]", // Closing bracket visible
+				"",
+			].join("\n");
+
+			const scrubbed = scrubUnifiedDiff(diff);
+
+			// Unquoted value inside container must be redacted
+			expect(scrubbed).not.toContain("unquoted-secret-inside-container");
+			// Line count preserved
+			expect(scrubbed.split("\n")).toHaveLength(diff.split("\n").length);
+		});
+
+		it("[REGRESSION Issue 5] long ordinary path components are classified as credential tokens", () => {
+			// Issue 5: Path detector's /[A-Z0-9]{30,}/i matches long alphabetic identifiers, not just tokens.
+			// A legitimate 30+ char identifier gets replaced with file-N, losing the original path.
+			const longFilename = "VeryLongGeneratedClassNameForMyAwesomeProject"; // 44 chars, all alphabetic
+			const diff = [
+				`diff --git a/${longFilename} b/${longFilename}`,
+				"index 1111111..2222222 100644",
+				`--- a/${longFilename}`,
+				`+++ b/${longFilename}`,
+				"@@ -1,2 +1,2 @@",
+				" line1",
+				" line2",
+				"",
+			].join("\n");
+
+			const scrubbed = scrubUnifiedDiff(diff);
+
+			// Original long filename should be preserved (not replaced with generic file-N)
+			expect(scrubbed).toContain(longFilename);
+			// Line count preserved
+			expect(scrubbed.split("\n")).toHaveLength(diff.split("\n").length);
+		});
 	});
 });
