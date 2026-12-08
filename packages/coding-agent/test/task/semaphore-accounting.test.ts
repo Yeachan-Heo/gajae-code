@@ -296,7 +296,11 @@ describe("Semaphore unlimited transition accounting", () => {
 		// Release all existing holders
 		sem.release();
 		sem.release();
+		await Bun.sleep(10);
+		expect(blocked).toBe(false);
 		sem.release();
+		await Bun.sleep(10);
+		expect(blocked).toBe(false);
 		sem.release();
 
 		// Now new acquire should work
