@@ -10,6 +10,7 @@ import {
 import { resolveLoopbackOpenAIBaseUrl } from "@gajae-code/ai/utils/discovery/openai-compatible";
 import { isDirectLoopbackHost, isLoopbackHost } from "@gajae-code/ai/utils/loopback-transport";
 import { $pickCredentialEnv, $rotatingCredentialEnv } from "@gajae-code/utils/env";
+import { FileLockAcquireError, isPersistentLockFailure } from "../config/file-lock";
 import type { ProviderDiscoveryStatus } from "../config/model-discovery-manager";
 import { resolveApiKeyConfig } from "../config/model-registry";
 import type { AgentSession } from "../session/agent-session";
@@ -414,6 +415,15 @@ export class ProviderSetupControls {
 			// A write the retirement signal stopped (at the lock or before the rename) is not a setup failure.
 			if (!this.#current())
 				throw new ProviderSetupError("resource_gone", "Provider setup is no longer active for this session.");
+			if (error instanceof FileLockAcquireError) {
+				if (isPersistentLockFailure(error)) {
+					throw new ProviderSetupError(
+						"unavailable",
+						"Model settings are locked by a process that didn't finish; retrying won't help until that lock is cleaned up.",
+					);
+				}
+				throw new ProviderSetupError("busy", "Model settings are being saved; try again in a moment.");
+			}
 			throw new ProviderSetupError(
 				"provider_setup_failed",
 				"Provider setup failed; the provider settings were not confirmed.",
