@@ -222,3 +222,19 @@ describe("footer model name", () => {
 		expect(text).not.toContain(MODEL_ID);
 	});
 });
+
+describe("fixture completeness (regression: ultrafast indicator)", () => {
+	it("ensures fixture has isUltrafastActive method required by status-line rendering", () => {
+		const session = createSession();
+		expect(typeof session.isUltrafastActive).toBe("function");
+		expect(session.isUltrafastActive()).toBe(false);
+	});
+
+	it("renders status-line without error when fixture has isUltrafastActive", () => {
+		const component = buildRail();
+		const rendered = component.render(120);
+		expect(rendered.length).toBeGreaterThan(0);
+		const text = strip(rendered.join(" "));
+		expect(text.length).toBeGreaterThan(0);
+	});
+});
