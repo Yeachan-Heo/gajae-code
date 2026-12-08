@@ -16709,9 +16709,12 @@ export class AgentSession {
 			}
 			// Re-check after the awaited preparation: a handoff can engage during the
 			// volatile-context/hindsight awaits above and this would otherwise start a
-			// turn against the session being handed off.
+			// turn against the session being handed off. Similarly, an abort can be queued
+			// during the awaits as a promise-microtask; catch it before Agent.continue
+			// creates a run controller that would lose the cancellation.
 			this.#assertExternalSessionIngress();
 			if (this.#eagerDelegationDirty) throw new Error("Session delegation is not ready");
+			this.#throwIfPromptPreflightCancelled(generation, preflightSignal);
 			await this.agent.continue({
 				...this.#managedFallbackPromptOptions(),
 				onRunAccepted: (handle: AttemptRunHandle) => {

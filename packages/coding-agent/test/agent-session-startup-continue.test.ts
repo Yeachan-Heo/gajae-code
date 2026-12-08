@@ -337,4 +337,33 @@ describe("AgentSession startup continuation lifecycle", () => {
 		expect(streamCalls).toBe(0);
 		expect(Boolean(session!.isStreaming)).toBe(false);
 	});
+
+	it("rejects without agent_end when startup continuation is aborted after preflight during volatile preparation", async () => {
+		let streamCalls = 0;
+		await createManagedSession(() => {
+			streamCalls++;
+			return new AssistantMessageEventStream();
+		});
+		const events: AgentSessionEvent[] = [];
+		session!.subscribe(event => events.push(event));
+
+		const continuation = session!.continuePersistedHistory();
+		const outcome = continuation.then(
+			() => undefined,
+			(error: unknown) => error,
+		);
+		// Queue a microtask to abort after the preflight has passed but before
+		// Agent.continue can start. This covers the post-helper window where an abort
+		// can be queued during volatile context / hindsight preparation.
+		queueMicrotask(() => {
+			void session!.abort();
+		});
+		await scheduler.yield();
+
+		expect(await outcome).toMatchObject({ name: "PromptPreflightCancelledError" });
+		await session!.waitForIdle();
+		expect(events.filter(event => event.type === "agent_end")).toHaveLength(0);
+		expect(streamCalls).toBe(0);
+		expect(Boolean(session!.isStreaming)).toBe(false);
+	});
 });
