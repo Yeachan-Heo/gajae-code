@@ -6,12 +6,10 @@ import type { GrepMatch, GrepResult, grep as grepFn } from "@gajae-code/natives"
 import type { Component } from "@gajae-code/tui";
 import { Text } from "@gajae-code/tui";
 import * as z from "zod/v4";
-import { getFileReadCache } from "../edit/file-read-cache";
 import type { RenderResultOptions } from "../extensibility/custom-tools/types";
 import type { Theme } from "../modes/theme/theme";
 import { DEFAULT_MAX_COLUMN, type TruncationResult, truncateHead } from "../session/streaming-output";
 import { Ellipsis, renderStatusLine, renderTreeList, truncateToWidth } from "../tui";
-import { resolveFileDisplayMode } from "../utils/file-display-mode";
 import type { ToolSession } from ".";
 import {
 	type ArchiveReader,
@@ -232,7 +230,7 @@ export interface SearchToolDetails {
 	error?: string;
 	/** Pre-formatted text for the user-visible TUI render. Mirrors the model-facing
 	 * `result.text` lines but uses a `│` gutter and `*` to mark match lines (vs space for
-	 * context). The TUI uses this directly so it never parses model-facing hashline anchors. */
+	 * context). The TUI uses this directly so it never parses model-facing text. */
 	displayContent?: string;
 	/** Absolute base directory used during search. Used by the renderer to resolve
 	 * display-relative paths to absolute paths for OSC 8 hyperlinks. */
@@ -286,6 +284,7 @@ export class SearchTool implements AgentTool<typeof searchSchema, SearchToolDeta
 		const deadlineAt = Date.now() + timeoutMs;
 		const timeoutSignal = AbortSignal.timeout(timeoutMs);
 		const combinedSignal = signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;
+		let targetTimedOut = false;
 		const throwIfSearchCancelled = (): void => {
 			signal?.throwIfAborted();
 			if (Date.now() >= deadlineAt) throw new Error("Aborted: Timeout");
@@ -345,13 +344,12 @@ export class SearchTool implements AgentTool<typeof searchSchema, SearchToolDeta
 					mcpManager: this.session.getMcpManager?.(),
 					getAuthorizedArtifactsDirs: this.session.getAuthorizedArtifactsDirs,
 					internalUrlAction: "search",
-					trackImmutableSources: true,
 					surfaceExactFilePaths: true,
 					multipathStatHint: " (`paths` entries must each exist relative to cwd)",
 					signal: combinedSignal,
 				});
 				throwIfSearchCancelled();
-				const { searchPath, isDirectory, multiTargets, exactFilePaths, missingPaths, immutableSourcePaths } = scope;
+				const { searchPath, isDirectory, multiTargets, exactFilePaths, missingPaths } = scope;
 				// When the only input was an archive selector, surface that selector instead
 				// of the temp scratch path the resolver substituted in.
 				const scopePath =
@@ -368,8 +366,6 @@ export class SearchTool implements AgentTool<typeof searchSchema, SearchToolDeta
 					);
 				}
 				const { globFilter } = scope;
-				const baseDisplayMode = resolveFileDisplayMode(this.session);
-				const immutableDisplayMode = resolveFileDisplayMode(this.session, { immutable: true });
 
 				const { GrepOutputMode, grep: nativeGrep } = await searchNatives();
 				const grep = this.options.grep ?? nativeGrep;
@@ -407,6 +403,13 @@ export class SearchTool implements AgentTool<typeof searchSchema, SearchToolDeta
 							// This avoids potential deadlocks when the same signal is shared across
 							// multiple native grep invocations in SDK session host mode.
 							const targetTimeoutSignal = AbortSignal.timeout(remainingMs);
+							targetTimeoutSignal.addEventListener(
+								"abort",
+								() => {
+									targetTimedOut = true;
+								},
+								{ once: true },
+							);
 							const targetSignal = signal ? AbortSignal.any([signal, targetTimeoutSignal]) : targetTimeoutSignal;
 							const targetResult = await grep(
 								{
@@ -587,10 +590,6 @@ export class SearchTool implements AgentTool<typeof searchSchema, SearchToolDeta
 					const modelOut: string[] = [];
 					const displayOut: string[] = [];
 					const fileMatches = matchesByFile.get(relativePath) ?? [];
-					const absoluteFilePath = path.resolve(this.session.cwd, relativePath);
-					const useHashLines = immutableSourcePaths.has(absoluteFilePath)
-						? immutableDisplayMode.hashLines
-						: baseDisplayMode.hashLines;
 					const lineNumberWidth = fileMatches.reduce((width, match) => {
 						let nextWidth = Math.max(width, String(match.lineNumber).length);
 						for (const ctx of match.contextBefore ?? []) {
@@ -601,18 +600,16 @@ export class SearchTool implements AgentTool<typeof searchSchema, SearchToolDeta
 						}
 						return nextWidth;
 					}, 0);
-					const cacheEntries: Array<readonly [number, string]> = [];
 					let lastEmittedLine: number | undefined;
 					const gutterPad = " ".repeat(lineNumberWidth + 1);
 					for (const match of fileMatches) {
-						const pushLine = (lineNumber: number, line: string, isMatch: boolean, recordable: boolean) => {
+						const pushLine = (lineNumber: number, line: string, isMatch: boolean, _recordable: boolean) => {
 							if (lastEmittedLine !== undefined && lineNumber > lastEmittedLine + 1) {
 								modelOut.push("...");
 								displayOut.push(`${gutterPad}│...`);
 							}
-							modelOut.push(formatMatchLine(lineNumber, line, isMatch, { useHashLines }));
+							modelOut.push(formatMatchLine(lineNumber, line, isMatch));
 							displayOut.push(formatCodeFrameLine(isMatch ? "*" : " ", lineNumber, line, lineNumberWidth));
-							if (recordable) cacheEntries.push([lineNumber, line] as const);
 							lastEmittedLine = lineNumber;
 						};
 						if (match.contextBefore) {
@@ -630,9 +627,6 @@ export class SearchTool implements AgentTool<typeof searchSchema, SearchToolDeta
 							}
 						}
 						fileMatchCounts.set(relativePath, (fileMatchCounts.get(relativePath) ?? 0) + 1);
-					}
-					if (cacheEntries.length > 0 && !archiveDisplaySet.has(relativePath)) {
-						getFileReadCache(this.session).recordSparse(path.resolve(searchPath, relativePath), cacheEntries);
 					}
 					return { model: modelOut, display: displayOut };
 				};
@@ -705,7 +699,7 @@ export class SearchTool implements AgentTool<typeof searchSchema, SearchToolDeta
 			return completedResult;
 		} catch (error) {
 			const nativeTimedOut = error instanceof Error && error.message === "Aborted: Timeout";
-			if ((timeoutSignal.aborted || nativeTimedOut) && !signal?.aborted) {
+			if ((timeoutSignal.aborted || targetTimedOut || nativeTimedOut) && !signal?.aborted) {
 				const seconds = timeoutMs % 1000 === 0 ? `${timeoutMs / 1000}` : (timeoutMs / 1000).toFixed(1);
 				throw new ToolError(`Search timed out after ${seconds}s; increase timeout or narrow paths/pattern`);
 			}

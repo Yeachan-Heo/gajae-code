@@ -1,5 +1,5 @@
 /** Fireworks login flow (API key paste against https://api.fireworks.ai/inference/v1). */
-import { createApiKeyLogin } from "./api-key-login";
+import { createApiKeyLogin, MODELS_ENDPOINT_KEY_VALIDATIONS } from "./api-key-login";
 
 export const loginFireworks = createApiKeyLogin({
 	providerLabel: "Fireworks",
@@ -7,9 +7,5 @@ export const loginFireworks = createApiKeyLogin({
 	instructions: "Create or copy your Fireworks API key",
 	promptMessage: "Paste your Fireworks API key",
 	placeholder: "fw_...",
-	validation: {
-		kind: "models-endpoint",
-		provider: "Fireworks",
-		modelsUrl: "https://api.fireworks.ai/inference/v1/models",
-	},
+	validation: MODELS_ENDPOINT_KEY_VALIDATIONS.fireworks,
 });

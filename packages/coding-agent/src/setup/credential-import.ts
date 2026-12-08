@@ -100,11 +100,14 @@ export interface DiscoveryOptions {
 	/**
 	 * Reader for the macOS Keychain `Claude Code-credentials` entry. Defaults to
 	 * shelling out to `security`; injected in tests. Returns the raw JSON string,
-	 * or `null` when no entry exists.
+	 * or `null` when no entry exists. It receives the discovery signal and must
+	 * stop (the default kills `security`) when it aborts.
 	 */
-	readClaudeKeychain?: () => Promise<string | null>;
+	readClaudeKeychain?: (signal?: AbortSignal) => Promise<string | null>;
 	/** Absolute Kiro CLI data.sqlite3 override, primarily for tests and embedders. */
 	kiroCliDatabasePath?: string;
+	/** Stops discovery, including a pending keychain read; discovery then rejects with the abort reason. */
+	signal?: AbortSignal;
 }
 
 export type CredentialUpserter = (provider: string, credential: AuthCredential) => unknown | Promise<unknown>;
@@ -240,7 +243,7 @@ interface ResolvedExternalDir {
 
 async function discoverClaudeCode(
 	opts: Required<Pick<DiscoveryOptions, "platform">> &
-		Pick<DiscoveryOptions, "readClaudeKeychain"> & { configDir: ResolvedExternalDir },
+		Pick<DiscoveryOptions, "readClaudeKeychain" | "signal"> & { configDir: ResolvedExternalDir },
 	result: CredentialDiscoveryResult,
 ): Promise<void> {
 	const filePath = path.join(opts.configDir.dir, ".credentials.json");
@@ -264,8 +267,9 @@ async function discoverClaudeCode(
 		const reader = opts.readClaudeKeychain ?? defaultClaudeKeychainReader;
 		let keychainRaw: string | null = null;
 		try {
-			keychainRaw = await reader();
+			keychainRaw = await reader(opts.signal);
 		} catch (err) {
+			if (opts.signal?.aborted) throw opts.signal.reason ?? err;
 			result.skipped.push({
 				origin: "claude-code-keychain",
 				source: "Claude Code (macOS Keychain)",
@@ -279,12 +283,21 @@ async function discoverClaudeCode(
 	}
 }
 
-async function defaultClaudeKeychainReader(): Promise<string | null> {
-	const { $ } = await import("bun");
-	const proc = await $`security find-generic-password -s ${"Claude Code-credentials"} -w`.quiet().nothrow();
-	if (proc.exitCode !== 0) return null;
-	const out = proc.stdout.toString().trim();
-	return out.length > 0 ? out : null;
+async function defaultClaudeKeychainReader(signal?: AbortSignal): Promise<string | null> {
+	signal?.throwIfAborted();
+	// Bun.spawn rather than Bun Shell: the abort signal must kill `security`, which can sit
+	// behind a keychain access dialog indefinitely.
+	const proc = Bun.spawn(["security", "find-generic-password", "-s", "Claude Code-credentials", "-w"], {
+		stdin: "ignore",
+		stdout: "pipe",
+		stderr: "ignore",
+		signal,
+	});
+	const [out, exitCode] = await Promise.all([new Response(proc.stdout).text(), proc.exited]);
+	signal?.throwIfAborted();
+	if (exitCode !== 0) return null;
+	const trimmed = out.trim();
+	return trimmed.length > 0 ? trimmed : null;
 }
 
 // ─── Codex discovery ─────────────────────────────────────────────────────────
@@ -320,7 +333,8 @@ function parseCodexAuth(raw: string, source: string): ImportableCredential | Ski
 			access,
 			refresh,
 			expires: expiresAt ?? Date.now(),
-			...(accountId ? { accountId } : {}),
+			// The ChatGPT workspace id is also the credential's organization: one login holds a row per workspace.
+			...(accountId ? { accountId, organizationId: accountId } : {}),
 			...(email ? { email } : {}),
 		};
 		const identity =
@@ -596,12 +610,17 @@ export async function discoverExternalCredentials(options: DiscoveryOptions = {}
 		LOCALAPPDATA: $credentialEnv("LOCALAPPDATA"),
 		XDG_DATA_HOME: $credentialEnv("XDG_DATA_HOME"),
 	};
+	const signal = options.signal;
+	signal?.throwIfAborted();
 	await discoverClaudeCode(
-		{ configDir: claudeConfigDir, platform, readClaudeKeychain: options.readClaudeKeychain },
+		{ configDir: claudeConfigDir, platform, readClaudeKeychain: options.readClaudeKeychain, signal },
 		result,
 	);
+	signal?.throwIfAborted();
 	await discoverCodex(codexHome, result);
+	signal?.throwIfAborted();
 	await discoverKiroCliSocialCredential(homeDir, platform, kiroPathEnv, options.kiroCliDatabasePath, result);
+	signal?.throwIfAborted();
 	discoverEnvironment(env, result);
 	return result;
 }

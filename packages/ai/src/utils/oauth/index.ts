@@ -105,16 +105,7 @@ const builtInOAuthProviders: OAuthProviderInfo[] = [
 		name: "GitHub Copilot",
 		available: true,
 	},
-	{
-		id: "google-gemini-cli",
-		name: "Google Cloud Code Assist (Gemini CLI)",
-		available: true,
-	},
-	{
-		id: "google-antigravity",
-		name: "Antigravity (Gemini 3, Claude, GPT-OSS)",
-		available: true,
-	},
+
 	{
 		id: "cursor",
 		name: "Cursor (Claude, GPT, etc.)",
@@ -358,22 +349,7 @@ export async function refreshOAuthToken(
 			newCredentials = await refreshGitHubCopilotToken(credentials.refresh, credentials.enterpriseUrl);
 			break;
 		}
-		case "google-gemini-cli": {
-			const { refreshGoogleCloudToken } = await import("./google-gemini-cli");
-			if (!credentials.projectId) {
-				throw new Error("Google Cloud credentials missing projectId");
-			}
-			newCredentials = await refreshGoogleCloudToken(credentials.refresh, credentials.projectId);
-			break;
-		}
-		case "google-antigravity": {
-			const { refreshAntigravityToken } = await import("./google-antigravity");
-			if (!credentials.projectId) {
-				throw new Error("Antigravity credentials missing projectId");
-			}
-			newCredentials = await refreshAntigravityToken(credentials.refresh, credentials.projectId);
-			break;
-		}
+
 		case "openai-codex":
 		case "openai-codex-device": {
 			const { refreshOpenAICodexToken } = await import("./openai-codex");
@@ -524,11 +500,7 @@ export async function getOAuthApiKey(
 		);
 	}
 	// For providers that need request-time credential metadata, return JSON.
-	const needsStructuredApiKey =
-		provider === "github-copilot" ||
-		provider === "google-gemini-cli" ||
-		provider === "google-antigravity" ||
-		provider === "kiro";
+	const needsStructuredApiKey = provider === "github-copilot" || provider === "kiro";
 	const apiKey = needsStructuredApiKey
 		? JSON.stringify({
 				token: creds.access,

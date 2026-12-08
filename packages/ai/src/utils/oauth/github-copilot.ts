@@ -3,7 +3,7 @@
  */
 import { scheduler } from "node:timers/promises";
 import { getBundledModels } from "../../models";
-import type { OAuthCredentials } from "./types";
+import type { OAuthCredentials, OAuthPrompt } from "./types";
 
 const CLIENT_ID = "Ov23li8tweQw6odWQebz";
 
@@ -309,7 +309,7 @@ async function enableAllGitHubCopilotModels(
  */
 export async function loginGitHubCopilot(options: {
 	onAuth: (url: string, instructions?: string) => void;
-	onPrompt: (prompt: { message: string; placeholder?: string; allowEmpty?: boolean }) => Promise<string>;
+	onPrompt: (prompt: OAuthPrompt) => Promise<string>;
 	onProgress?: (message: string) => void;
 	signal?: AbortSignal;
 	pollIntervalFloorMs?: number;
@@ -319,6 +319,7 @@ export async function loginGitHubCopilot(options: {
 		message: "GitHub Enterprise URL/domain (blank for github.com)",
 		placeholder: "company.ghe.com",
 		allowEmpty: true,
+		kind: "url",
 	});
 
 	if (options.signal?.aborted) {

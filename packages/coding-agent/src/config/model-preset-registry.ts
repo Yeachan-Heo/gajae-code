@@ -3,9 +3,9 @@ import * as fsSync from "node:fs";
 import type { FileHandle } from "node:fs/promises";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import type { Api, Model } from "@gajae-code/ai/core";
+import type { Api, KnownApi, Model } from "@gajae-code/ai/core";
 import type { NativeExactFileIdentity, NativeExactUnlinkResult } from "@gajae-code/natives";
-import { $credentialEnv, getAgentDir, isEnoent } from "@gajae-code/utils";
+import { $credentialEnv, getAgentDir, isEnoent, logger } from "@gajae-code/utils";
 import * as z from "zod/v4";
 import { splitSelectorThinkingSuffix } from "../thinking";
 import { withFileLock } from "./file-lock";
@@ -364,26 +364,36 @@ const ThinkingSchema = z
 		}
 	});
 const LongContextPricingSchema = z.object({ threshold: z.number().int().positive(), cost: CostSchema }).strict();
+/**
+ * APIs this build can dispatch. The signed schema must not use this list: signed
+ * revisions outlive client releases, so a row naming an API this build removed or
+ * does not know yet would otherwise fail validation and discard the whole cached
+ * registry. Such rows stay inside the verified documents and are dropped only when
+ * presets are projected for the runtime (`generationPresets`).
+ */
+const SUPPORTED_PRESET_APIS: ReadonlySet<string> = new Set(
+	Object.keys({
+		"anthropic-messages": true,
+		"antigravity-acp": true,
+		"azure-openai-responses": true,
+		"bedrock-converse-stream": true,
+		"cursor-agent": true,
+		"devin-acp": true,
+		"google-generative-ai": true,
+		"google-vertex": true,
+		"kiro-codewhisperer-stream": true,
+		"ollama-chat": true,
+		"openai-codex-responses": true,
+		"openai-completions": true,
+		"openai-responses": true,
+	} satisfies Record<KnownApi, true>),
+);
 const RegistryPresetSchema = z
 	.object({
 		id: z.string().min(1).max(192).regex(PRESET_IDENTIFIER_PATTERN),
 		provider: z.string().min(1).max(192).regex(PROFILE_ID_PATTERN),
 		name: z.string().min(1).max(256).regex(SAFE_TEXT_PATTERN),
-		api: z.enum([
-			"anthropic-messages",
-			"azure-openai-responses",
-			"bedrock-converse-stream",
-			"cursor-agent",
-			"devin-acp",
-			"google-gemini-cli",
-			"google-generative-ai",
-			"google-vertex",
-			"kiro-codewhisperer-stream",
-			"ollama-chat",
-			"openai-codex-responses",
-			"openai-completions",
-			"openai-responses",
-		]),
+		api: z.string().min(1).max(128).regex(PROFILE_ID_PATTERN),
 		reasoning: z.boolean(),
 		input: z
 			.array(z.enum(["text", "image"]))
@@ -546,6 +556,24 @@ function registryPaths(agentDir: string) {
 }
 
 type RegistryStatePaths = { state: string; backup: string };
+
+/**
+ * Move registry state copies that cannot be read at all out of the way so a refresh
+ * can start over like a first run. Only applies when no copy parses: a parseable copy
+ * may carry an anti-rollback floor, so its presence keeps recovery fail-closed. The
+ * unreadable files are renamed, never deleted.
+ */
+async function quarantineUnreadableStateCopies(paths: RegistryStatePaths, now: Date): Promise<boolean> {
+	const copies = [paths.state, paths.backup].map(file => ({ file, parsed: readParsedStateSync(file) }));
+	const present = copies.filter(copy => copy.parsed.present);
+	if (present.length === 0 || present.some(copy => copy.parsed.error === undefined)) return false;
+	const suffix = `.unreadable-${now.toISOString().replace(/[:.]/g, "-")}`;
+	for (const copy of present) {
+		await fs.rename(copy.file, `${copy.file}${suffix}`);
+		logger.warn("Quarantined unreadable model preset registry state", { file: `${copy.file}${suffix}` });
+	}
+	return true;
+}
 
 async function writeRegistryState(
 	paths: RegistryStatePaths,
@@ -831,25 +859,40 @@ function selectorIdentityCandidates(selector: string): string[] {
 	return suffix.thinkingLevel === undefined ? [selector] : [selector, suffix.selector];
 }
 
+type PresetReferenceIndex = { exact: Set<string>; bare: Set<string>; dynamic: Set<string> };
+
+function presetReferenceIndex(
+	presets: readonly { provider: string; id: string }[],
+	dynamicProviders: Iterable<string>,
+): PresetReferenceIndex {
+	return {
+		exact: new Set(presets.map(preset => `${preset.provider}/${preset.id}`)),
+		bare: new Set(presets.map(preset => preset.id)),
+		dynamic: new Set(dynamicProviders),
+	};
+}
+
+function selectorReferencesPreset(selector: string, index: PresetReferenceIndex): boolean {
+	return selectorIdentityCandidates(selector).some(identity => {
+		if (index.exact.has(identity) || index.bare.has(identity)) return true;
+		const slash = identity.indexOf("/");
+		return slash >= 0 && index.dynamic.has(identity.slice(0, slash));
+	});
+}
+
+function bindingSelectors(binding: string | string[]): string[] {
+	return Array.isArray(binding) ? binding : [binding];
+}
+
 function assertProfilePresetReferences(
 	profiles: ModelPresetRegistryProfiles,
 	presets: ModelPresetRegistryPresets,
 ): void {
-	const exact = new Set(presets.presets.map(preset => `${preset.provider}/${preset.id}`));
-	const bare = new Set(presets.presets.map(preset => preset.id));
-	const dynamic = new Set(profiles.dynamicProviders);
+	const index = presetReferenceIndex(presets.presets, profiles.dynamicProviders);
 	for (const profile of profiles.profiles) {
 		for (const binding of Object.values(profile.roleBindings)) {
-			for (const selector of Array.isArray(binding) ? binding : [binding]) {
-				const identities = selectorIdentityCandidates(selector);
-				const exactMatch = identities.find(identity => exact.has(identity));
-				if (exactMatch) continue;
-				const dynamicMatch = identities.find(identity => {
-					const slash = identity.indexOf("/");
-					return slash >= 0 && dynamic.has(identity.slice(0, slash));
-				});
-				if (dynamicMatch) continue;
-				if (!identities.some(identity => bare.has(identity)))
+			for (const selector of bindingSelectors(binding)) {
+				if (!selectorReferencesPreset(selector, index))
 					throw new Error(`Registry profile ${profile.id} references an unknown model alias.`);
 			}
 		}
@@ -1343,7 +1386,12 @@ function inspectStateEvidence(
 function recoverStateCopiesSync(
 	agentDir: string,
 	trustedKeys: ReadonlyMap<string, ModelPresetRegistryTrustedKey>,
-	options: { allowInvalidPrimaryFallback?: boolean; allowUnreadablePrimaryFallback?: boolean } = {},
+	options: {
+		allowInvalidPrimaryFallback?: boolean;
+		allowUnreadablePrimaryFallback?: boolean;
+		/** Read-only loads may serve a fully verified backup (and its floor) when the primary cannot be read. */
+		allowVerifiedBackupForUnreadablePrimary?: boolean;
+	} = {},
 ): RegistryStateRecovery {
 	const paths = registryPaths(agentDir);
 	const primary = readParsedStateSync(paths.state);
@@ -1352,7 +1400,11 @@ function recoverStateCopiesSync(
 		return { state: { version: 1, history: [] }, stateIsVerified: true, hadInvalidCopy: false, firstRun: true };
 	const primaryEvidence = inspectStateEvidence(primary, trustedKeys);
 	const backupEvidence = inspectStateEvidence(backup, trustedKeys);
-	if (primary.error !== undefined && !options.allowUnreadablePrimaryFallback)
+	if (
+		primary.error !== undefined &&
+		!options.allowUnreadablePrimaryFallback &&
+		!(options.allowVerifiedBackupForUnreadablePrimary && backupEvidence?.fullyVerified)
+	)
 		throw new Error("Registry primary cache state is unreadable.");
 	if (
 		primaryEvidence &&
@@ -1618,8 +1670,25 @@ function descriptorUrl(descriptor: z.infer<typeof DescriptorSchema>, manifestUrl
 	return url;
 }
 
-function generationProfiles(generation: AcceptedGeneration): Map<string, ModelProfileDefinition> {
-	const definitions = [...generation.retainedProfiles, ...generation.profiles.profiles];
+/**
+ * Projects registry profiles against the presets this build loads. A profile with a
+ * role whose every selector targets a dropped preset (unsupported API) is omitted,
+ * matching the runtime registry, so profile preflight never admits a profile that
+ * activation would reject.
+ */
+function generationProfiles(
+	generation: AcceptedGeneration,
+	presets: readonly Model<Api>[],
+): Map<string, ModelProfileDefinition> {
+	const index = presetReferenceIndex(presets, [
+		...generation.retainedDynamicProviders,
+		...generation.profiles.dynamicProviders,
+	]);
+	const definitions = [...generation.retainedProfiles, ...generation.profiles.profiles].filter(profile =>
+		Object.values(profile.roleBindings).every(binding =>
+			bindingSelectors(binding).some(selector => selectorReferencesPreset(selector, index)),
+		),
+	);
 	return new Map(
 		definitions.map(profile => [
 			profile.id,
@@ -1636,7 +1705,9 @@ function generationProfiles(generation: AcceptedGeneration): Map<string, ModelPr
 	);
 }
 function generationPresets(generation: AcceptedGeneration): Model<Api>[] {
-	return [...generation.retainedPresets, ...generation.presets.presets].map(preset => ({ ...preset }) as Model<Api>);
+	return [...generation.retainedPresets, ...generation.presets.presets]
+		.filter(preset => SUPPORTED_PRESET_APIS.has(preset.api))
+		.map(preset => ({ ...preset }) as Model<Api>);
 }
 
 function acceptedRegistryFromState(
@@ -1667,9 +1738,10 @@ function acceptedRegistryFromState(
 			pinnedRevision: staleControlPin ? undefined : control.pinnedRevision,
 		};
 	const valid = validateGeneration(generation, effectiveTrustedKeys(dependencies, agentDir));
+	const presets = generationPresets(valid);
 	return {
-		profiles: generationProfiles(valid),
-		presets: generationPresets(valid),
+		profiles: generationProfiles(valid, presets),
+		presets,
 		dynamicProviders: [...new Set([...valid.retainedDynamicProviders, ...valid.profiles.dynamicProviders])],
 		revision: valid.manifest.signed.registryRevision,
 		revisionId: valid.manifest.signed.revision,
@@ -1809,7 +1881,9 @@ function loadAcceptedModelPresetRegistryUncached(
 			pinnedRevision: control.pinnedRevision,
 		};
 	try {
-		const recovery = recoverStateCopiesSync(agentDir, effectiveTrustedKeys(dependencies, agentDir));
+		const recovery = recoverStateCopiesSync(agentDir, effectiveTrustedKeys(dependencies, agentDir), {
+			allowVerifiedBackupForUnreadablePrimary: true,
+		});
 		return acceptedRegistryFromState(agentDir, dependencies, control, recovery.state);
 	} catch (error) {
 		return {
@@ -1887,7 +1961,9 @@ async function loadAcceptedModelPresetRegistryAsyncUncached(
 			pinnedRevision: control.pinnedRevision,
 		};
 	try {
-		const recovery = recoverStateCopiesSync(agentDir, effectiveTrustedKeys(dependencies, agentDir));
+		const recovery = recoverStateCopiesSync(agentDir, effectiveTrustedKeys(dependencies, agentDir), {
+			allowVerifiedBackupForUnreadablePrimary: true,
+		});
 		return acceptedRegistryFromState(agentDir, dependencies, control, recovery.state);
 	} catch (error) {
 		return {
@@ -2546,10 +2622,22 @@ async function refreshModelPresetRegistryInner(
 				if (control.disabled || environmentDisabled())
 					return { status: "disabled", revision: control.pinnedRevision };
 				const trustedKeys = effectiveTrustedKeys(dependencies);
-				const stateRecovery = recoverStateCopiesSync(agentDir, trustedKeys, {
-					allowInvalidPrimaryFallback: true,
-					allowUnreadablePrimaryFallback: true,
-				});
+				let stateRecovery: RegistryStateRecovery;
+				try {
+					stateRecovery = recoverStateCopiesSync(agentDir, trustedKeys, {
+						allowInvalidPrimaryFallback: true,
+						allowUnreadablePrimaryFallback: true,
+					});
+				} catch (error) {
+					ensureWritable();
+					if (!(await quarantineUnreadableStateCopies(paths, now))) throw error;
+					stateRecovery = {
+						state: { version: 1, history: [] },
+						stateIsVerified: true,
+						hadInvalidCopy: false,
+						firstRun: true,
+					};
+				}
 				const state = stateRecovery.state;
 				const stateIsVerified = stateRecovery.stateIsVerified;
 				const usableState: RegistryState = state;
@@ -2926,8 +3014,15 @@ export function getModelPresetRegistryStatus(
 	let failureDiagnostic: string | undefined;
 	try {
 		control = loadControlSync(agentDir);
-		state = recoverStateCopiesSync(agentDir, effectiveTrustedKeys(dependencies, agentDir)).state;
+		state = recoverStateCopiesSync(agentDir, effectiveTrustedKeys(dependencies, agentDir), {
+			allowVerifiedBackupForUnreadablePrimary: true,
+		}).state;
 		cacheHealth = state.history.length > 0 ? "valid" : "empty";
+		if (readParsedStateSync(registryPaths(agentDir).state).error !== undefined) {
+			// Serving the verified backup; keep the corrupt-primary diagnostic visible.
+			cacheHealth = "corrupt";
+			loadError = "Registry primary cache state is unreadable.";
+		}
 		if (state.history.length === 0 && state.lastError === undefined)
 			failureDiagnostic = readFailureDiagnostic(agentDir);
 	} catch (error) {

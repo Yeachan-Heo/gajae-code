@@ -37,6 +37,7 @@ import {
 } from "./model-thinking";
 import type { BedrockOptions } from "./providers/amazon-bedrock";
 import type { AnthropicOptions } from "./providers/anthropic";
+import type { AntigravityAcpOptions } from "./providers/antigravity-acp";
 import {
 	hasAwsInstanceProfileCredentialSource,
 	hasResolvableAwsProfileSource,
@@ -47,7 +48,6 @@ import type { CursorOptions } from "./providers/cursor";
 import type { DevinAcpOptions } from "./providers/devin-acp";
 import type { GoogleOptions } from "./providers/google";
 import { getVertexCredentialSource, isValidVertexLocation } from "./providers/google-auth";
-import type { GoogleGeminiCliOptions } from "./providers/google-gemini-cli";
 import type { GoogleVertexOptions } from "./providers/google-vertex";
 import type { KiroCodeWhispererOptions } from "./providers/kiro-codewhisperer";
 import type { OllamaChatOptions } from "./providers/ollama";
@@ -58,12 +58,12 @@ import type { OpenAICompletionsOptions } from "./providers/openai-completions";
 // the dynamically imported inner stream into it.
 import {
 	streamAnthropic,
+	streamAntigravityAcp,
 	streamAzureOpenAIResponses,
 	streamBedrock,
 	streamCursor,
 	streamDevinAcp,
 	streamGoogle,
-	streamGoogleGeminiCli,
 	streamGoogleVertex,
 	streamKiroCodeWhisperer,
 	streamOllama,
@@ -101,11 +101,11 @@ function isBuiltInApi(api: Api): boolean {
 		case "anthropic-messages":
 		case "bedrock-converse-stream":
 		case "google-generative-ai":
-		case "google-gemini-cli":
 		case "google-vertex":
 		case "ollama-chat":
 		case "cursor-agent":
 		case "devin-acp":
+		case "antigravity-acp":
 		case "kiro-codewhisperer-stream":
 			return true;
 		default:
@@ -239,15 +239,29 @@ const functionResolverEnvNames: Record<string, readonly string[]> = {
 	"qwen-portal": ["QWEN_OAUTH_TOKEN", "QWEN_PORTAL_API_KEY"],
 };
 
+function anthropicEnvApiKeyNames(foundry: boolean): readonly string[] {
+	return foundry
+		? ["ANTHROPIC_FOUNDRY_API_KEY", "ANTHROPIC_OAUTH_TOKEN", "ANTHROPIC_API_KEY"]
+		: ["ANTHROPIC_OAUTH_TOKEN", "ANTHROPIC_API_KEY"];
+}
+
 function getFunctionResolverEnvNames(
 	provider: string,
 	endpointConfiguration?: EndpointConfiguration,
 ): readonly string[] {
-	if (provider === "anthropic") {
-		return isFoundryEnabled(endpointConfiguration)
-			? ["ANTHROPIC_FOUNDRY_API_KEY", "ANTHROPIC_OAUTH_TOKEN", "ANTHROPIC_API_KEY"]
-			: ["ANTHROPIC_OAUTH_TOKEN", "ANTHROPIC_API_KEY"];
-	}
+	if (provider === "anthropic") return anthropicEnvApiKeyNames(isFoundryEnabled(endpointConfiguration));
+	return functionResolverEnvNames[provider] ?? [];
+}
+
+/**
+ * Every environment variable name {@link getEnvApiKey} may read for a provider,
+ * whether set or not, in precedence order. Static: no environment value is read,
+ * and Anthropic lists its default (non-Foundry) names.
+ */
+export function listEnvApiKeyNames(provider: string): readonly string[] {
+	const resolver = serviceProviderMap[provider];
+	if (typeof resolver === "string") return [resolver];
+	if (provider === "anthropic") return anthropicEnvApiKeyNames(false);
 	return functionResolverEnvNames[provider] ?? [];
 }
 
@@ -417,7 +431,8 @@ function pipeAssistantStream(
 	inner: AssistantMessageEventStream,
 	signal?: AbortSignal,
 	onStreamCreated?: () => void,
-): void {
+): () => void {
+	const iteration = closableIteration(inner);
 	void (async () => {
 		try {
 			let admitted = false;
@@ -426,7 +441,8 @@ function pipeAssistantStream(
 				admitted = true;
 				onStreamCreated?.();
 			};
-			for await (const event of inner) {
+			for await (const event of iteration.events) {
+				if (iteration.isClosed()) break;
 				if (event.type !== "start") markAdmission();
 				outer.push(event);
 				// The inner provider stream owns abort semantics (it receives the
@@ -438,11 +454,42 @@ function pipeAssistantStream(
 					return;
 				}
 			}
+			// A closed consumer still gets a settled result: the provider ends
+			// its stream once its cleanup runs, exactly as without the close.
+			if (iteration.isClosed()) markAdmission();
 			if (!outer.done) outer.end(await inner.result());
 		} catch (error) {
 			outer.fail(error);
 		}
 	})();
+	return iteration.close;
+}
+
+interface ClosableIteration {
+	events: AssistantMessageEventStream;
+	isClosed(): boolean;
+	close(): void;
+}
+
+/**
+ * Iterate a provider stream on behalf of an outer stream's consumer.
+ *
+ * `close()` stops the iteration even while it is parked waiting for the next
+ * event and runs the inner stream's own `onConsumerClose` cleanup. Aborting the
+ * request signal alone never reaches a provider that cleans up only through
+ * that hook.
+ */
+function closableIteration(inner: AssistantMessageEventStream): ClosableIteration {
+	let closed = false;
+	return {
+		events: inner,
+		isClosed: () => closed,
+		close: () => {
+			if (closed) return;
+			closed = true;
+			inner.closeConsumers();
+		},
+	};
 }
 
 export function streamFromLazyImport(
@@ -556,6 +603,14 @@ export function stream<TApi extends Api>(
 	} else if (model.api === "devin-acp") {
 		// Devin authenticates through its own CLI, so there is no GJC API key to resolve.
 		return streamDevinAcp(model as Model<"devin-acp">, context, (options || {}) as DevinAcpOptions, onStreamCreated);
+	} else if (model.api === "antigravity-acp") {
+		// Antigravity CLI authenticates through `agy` / `agy acp --login` (or env), so no GJC key is needed.
+		return streamAntigravityAcp(
+			model as Model<"antigravity-acp">,
+			context,
+			(options || {}) as AntigravityAcpOptions,
+			onStreamCreated,
+		);
 	}
 
 	const apiKey =
@@ -618,14 +673,6 @@ export function stream<TApi extends Api>(
 
 		case "google-generative-ai":
 			return streamGoogle(model as Model<"google-generative-ai">, context, adapterProviderOptions, onStreamCreated);
-
-		case "google-gemini-cli":
-			return streamGoogleGeminiCli(
-				model as Model<"google-gemini-cli">,
-				context,
-				adapterProviderOptions as GoogleGeminiCliOptions,
-				onStreamCreated,
-			);
 
 		case "ollama-chat":
 			return streamOllama(
@@ -755,13 +802,18 @@ export function streamSimple<TApi extends Api>(
 		: undefined;
 	if (retryApiKey) {
 		const consumerAbortController = new AbortController();
-		const outer = new AssistantMessageEventStream(() => consumerAbortController.abort());
+		let closeActiveAttempt: (() => void) | undefined;
+		const outer = new AssistantMessageEventStream(() => {
+			consumerAbortController.abort();
+			closeActiveAttempt?.();
+		});
 		const requestSignal = options?.signal
 			? AbortSignal.any([options.signal, consumerAbortController.signal])
 			: consumerAbortController.signal;
 		const onAuthError = options!.onAuthError!;
 		const runAttempt = async (
 			apiKey: string,
+			credentialId: number | undefined,
 			captureAuthFailure: boolean,
 			onStreamCreated?: () => void,
 		): Promise<AuthRetryFailure | undefined> => {
@@ -782,11 +834,15 @@ export function streamSimple<TApi extends Api>(
 				const inner = streamSimple(model, context, {
 					...options,
 					apiKey,
+					credentialId,
 					onAuthError: undefined,
 					onStreamCreated: markAdmission,
 					signal: requestSignal,
 				});
-				for await (const event of inner) {
+				const iteration = closableIteration(inner);
+				closeActiveAttempt = iteration.close;
+				for await (const event of iteration.events) {
+					if (iteration.isClosed()) break;
 					if (!emittedReplayUnsafeEvent && event.type === "start") {
 						bufferedEvents.push(event);
 						continue;
@@ -838,7 +894,10 @@ export function streamSimple<TApi extends Api>(
 		};
 
 		void (async () => {
-			const failure = await runAttempt(retryApiKey, true, options?.onStreamCreated);
+			// The caller's credential id describes `options.apiKey` only; an env
+			// fallback key is never a stored row.
+			const initialCredentialId = options?.apiKey === retryApiKey ? options?.credentialId : undefined;
+			const failure = await runAttempt(retryApiKey, initialCredentialId, true, options?.onStreamCreated);
 			if (!failure) return;
 			let nextCredential: string | AuthRetryCredential | undefined;
 			try {
@@ -853,11 +912,121 @@ export function streamSimple<TApi extends Api>(
 				emitFailure(failure);
 				return;
 			}
-			await runAttempt(retryCredential.apiKey, false, retryCredential.onStreamCreated);
+			await runAttempt(retryCredential.apiKey, retryCredential.credentialId, false, retryCredential.onStreamCreated);
 		})();
 		return outer;
 	}
 
+	const credentialId = attributableCredentialId(model, options);
+	if (credentialId === undefined) return dispatchStreamSimple(model, context, options);
+	return streamWithCredentialAttribution(model, context, options ?? {}, credentialId);
+}
+
+/**
+ * Stored credential row to record on this request's messages, if any.
+ *
+ * The id only describes `options.apiKey`: without that key the request falls
+ * back to env/ADC credentials, and a pi-native gateway bearer authenticates to
+ * the gateway rather than to the upstream account that serves the turn.
+ */
+function attributableCredentialId(model: Model<Api>, options: SimpleStreamOptions | undefined): number | undefined {
+	const credentialId = options?.credentialId;
+	if (credentialId === undefined || !options?.apiKey || model.transport === "pi-native") return undefined;
+	return Number.isSafeInteger(credentialId) ? credentialId : undefined;
+}
+
+/** Best-effort: attribution must never fail a request whose message object rejects writes. */
+function setCredentialId(message: AssistantMessage, credentialId: number): void {
+	try {
+		Reflect.set(message, "credentialId", credentialId);
+	} catch {
+		// Frozen or hostile provider object; leave it unattributed.
+	}
+}
+
+function stampCredentialId(event: AssistantMessageEvent, credentialId: number): void {
+	if (event.type === "done") setCredentialId(event.message, credentialId);
+	else if (event.type === "error") {
+		setCredentialId(event.error, credentialId);
+		if (event.partial && event.partial !== event.error) setCredentialId(event.partial, credentialId);
+	} else if ("partial" in event) setCredentialId(event.partial, credentialId);
+}
+
+/**
+ * Whether a terminal message carries facts only a provider response can supply:
+ * an HTTP status, or a diagnostic minted from structured provider metadata. A
+ * transport exception, a local timeout, or an abort before any response has
+ * none of these.
+ */
+function carriesProviderResponse(message: AssistantMessage): boolean {
+	if (message.stopReason !== "error" && message.stopReason !== "aborted") return true;
+	return (
+		message.errorStatus !== undefined ||
+		message.transportFailure?.status !== undefined ||
+		message.providerDiagnostic !== undefined
+	);
+}
+
+/**
+ * Whether this event proves the provider answered the request. `start` does
+ * not: providers emit it before the request is sent.
+ */
+function isProviderResponseEvidence(event: AssistantMessageEvent): boolean {
+	if (event.type === "start") return false;
+	if (event.type === "error") return carriesProviderResponse(event.error);
+	return true;
+}
+
+/**
+ * Dispatch one request and record its stored credential row on every message
+ * the provider's response produced (partials, the terminal message, and the
+ * result), so the persisted turn names the account that served it. Until the
+ * provider has answered, nothing is stamped: a failure before any response
+ * stays unattributed, while a response-backed error (401, 429) and anything
+ * after the first streamed event keep the row.
+ */
+function streamWithCredentialAttribution<TApi extends Api>(
+	model: Model<TApi>,
+	context: Context,
+	options: SimpleStreamOptions,
+	credentialId: number,
+): AssistantMessageEventStream {
+	const consumerAbortController = new AbortController();
+	const signal = options.signal
+		? AbortSignal.any([options.signal, consumerAbortController.signal])
+		: consumerAbortController.signal;
+	const inner = dispatchStreamSimple(model, context, { ...options, signal });
+	const iteration = closableIteration(inner);
+	const outer = new AssistantMessageEventStream(() => {
+		consumerAbortController.abort();
+		iteration.close();
+	});
+	void (async () => {
+		let responded = false;
+		try {
+			for await (const event of iteration.events) {
+				if (iteration.isClosed()) break;
+				responded ||= isProviderResponseEvidence(event);
+				if (responded) stampCredentialId(event, credentialId);
+				outer.push(event);
+				if (outer.done) return;
+			}
+			if (outer.done) return;
+			const result = await inner.result();
+			if (responded || carriesProviderResponse(result)) setCredentialId(result, credentialId);
+			outer.end(result);
+		} catch (error) {
+			outer.fail(error);
+		}
+	})();
+	return outer;
+}
+
+function dispatchStreamSimple<TApi extends Api>(
+	model: Model<TApi>,
+	context: Context,
+	options?: SimpleStreamOptions,
+): AssistantMessageEventStream {
 	// Pi-native transport short-circuits the per-provider dispatch entirely:
 	// the gateway resolves provider + credential server-side, so we don't
 	// need an `apiKey` from `getEnvApiKey` here — `options.apiKey` carries
@@ -884,8 +1053,11 @@ export function streamSimple<TApi extends Api>(
 			maxTokens: resolvedRequestMaxTokens,
 		});
 		if (!options?.onStreamCreated) return events;
-		const forwarded = new AssistantMessageEventStream();
-		pipeAssistantStream(forwarded, events, options.signal, options.onStreamCreated);
+		// The provider stream may clean up only through its own consumer-close
+		// hook, so the forwarder hands an early close through to it.
+		let closeEvents: (() => void) | undefined;
+		const forwarded = new AssistantMessageEventStream(() => closeEvents?.());
+		closeEvents = pipeAssistantStream(forwarded, events, options.signal, options.onStreamCreated);
 		return forwarded;
 	}
 	if (options?.customApiRegistry !== undefined && !isBuiltInApi(model.api)) {
@@ -899,6 +1071,11 @@ export function streamSimple<TApi extends Api>(
 		return events;
 	} else if (model.api === "bedrock-converse-stream") {
 		// Bedrock doesn't have any API keys instead it sources credentials from standard AWS env variables or from given AWS profile.
+		const providerOptions = mapOptionsForApi(model, options, undefined);
+		const events = stream(model, context, providerOptions, options?.onStreamCreated);
+		return events;
+	} else if (model.api === "antigravity-acp") {
+		// Antigravity CLI owns its credentials (`agy`); no GJC API key is required.
 		const providerOptions = mapOptionsForApi(model, options, undefined);
 		const events = stream(model, context, providerOptions, options?.onStreamCreated);
 		return events;
@@ -1008,15 +1185,6 @@ export const ANTHROPIC_THINKING: Record<Effort, number> = {
 	max: 65536,
 };
 
-const GOOGLE_THINKING: Record<Effort, number> = {
-	minimal: 1024,
-	low: 4096,
-	medium: 8192,
-	high: 16384,
-	xhigh: 24575,
-	max: 24575,
-};
-
 const BEDROCK_CLAUDE_THINKING: Record<Effort, number> = {
 	minimal: 1024,
 	low: 2048,
@@ -1053,9 +1221,7 @@ export function mapAnthropicToolChoice(choice?: ToolChoice): AnthropicOptions["t
 	return undefined;
 }
 
-function mapGoogleToolChoice(
-	choice?: ToolChoice,
-): GoogleOptions["toolChoice"] | GoogleGeminiCliOptions["toolChoice"] | GoogleVertexOptions["toolChoice"] {
+function mapGoogleToolChoice(choice?: ToolChoice): GoogleOptions["toolChoice"] | GoogleVertexOptions["toolChoice"] {
 	if (!choice) return undefined;
 	if (typeof choice === "string") {
 		if (choice === "required") return "any";
@@ -1138,6 +1304,7 @@ function mapOptionsForApi<TApi extends Api>(
 		providerSessionId: options?.providerSessionId,
 		providerSessionState: options?.providerSessionState,
 		devinAcp: options?.devinAcp,
+		antigravityAcp: options?.antigravityAcp,
 		onPayload: options?.onPayload,
 		onResponse: options?.onResponse,
 		onStreamCreated: options?.onStreamCreated,
@@ -1364,7 +1531,7 @@ function mapOptionsForApi<TApi extends Api>(
 				});
 			}
 
-			return castApi<"google-gemini-cli">({
+			return castApi<"google-generative-ai">({
 				...base,
 				thinking: {
 					enabled: true,
@@ -1372,62 +1539,6 @@ function mapOptionsForApi<TApi extends Api>(
 				},
 				toolChoice: mapGoogleToolChoice(options?.toolChoice),
 			});
-		}
-
-		case "google-gemini-cli": {
-			const reasoning = options?.reasoning;
-			if (!reasoning || !model.reasoning) {
-				return castApi<"google-gemini-cli">({
-					...base,
-					thinking: { enabled: false },
-					toolChoice: mapGoogleToolChoice(options?.toolChoice),
-				});
-			}
-
-			const effort = requireSupportedEffort(model, reasoning);
-
-			// Gemini 3+ models use thinkingLevel instead of thinkingBudget
-			if (model.thinking?.mode === "google-level") {
-				return castApi<"google-gemini-cli">({
-					...base,
-					thinking: {
-						enabled: true,
-						level: mapEffortToGoogleThinkingLevel(model, effort),
-					},
-					toolChoice: mapGoogleToolChoice(options?.toolChoice),
-				});
-			}
-
-			let thinkingBudget = options.thinkingBudgets?.[effort] ?? GOOGLE_THINKING[effort];
-
-			// Caller's maxTokens is the desired output; add thinking budget on top,
-			// capped at the model limit. `base.maxTokens` is already resolver-sanitized,
-			// so only a finite positive model cap participates (malformed metadata
-			// cannot reintroduce NaN into the wire budget).
-			const modelCap =
-				Number.isSafeInteger(model.maxTokens) && model.maxTokens > 0 ? model.maxTokens : base.maxTokens;
-			const maxTokens = Math.min((base.maxTokens || 0) + thinkingBudget, modelCap);
-
-			// If not enough room for thinking + output, reduce thinking budget
-			if (maxTokens <= thinkingBudget) {
-				thinkingBudget = Math.max(0, maxTokens - MIN_OUTPUT_TOKENS);
-			}
-
-			// If thinking budget is too low, disable thinking
-			if (thinkingBudget <= 0) {
-				return castApi<"google-gemini-cli">({
-					...base,
-					thinking: { enabled: false },
-					toolChoice: mapGoogleToolChoice(options?.toolChoice),
-				});
-			} else {
-				return castApi<"google-gemini-cli">({
-					...base,
-					maxTokens,
-					thinking: { enabled: true, budgetTokens: thinkingBudget },
-					toolChoice: mapGoogleToolChoice(options?.toolChoice),
-				});
-			}
 		}
 
 		case "google-vertex": {
@@ -1486,6 +1597,12 @@ function mapOptionsForApi<TApi extends Api>(
 		case "devin-acp":
 			return castApi<"devin-acp">({
 				...base,
+			});
+
+		case "antigravity-acp":
+			return castApi<"antigravity-acp">({
+				...base,
+				reasoning: options?.disableReasoning ? undefined : options?.reasoning,
 			});
 
 		case "kiro-codewhisperer-stream":

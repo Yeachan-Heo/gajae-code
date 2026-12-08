@@ -6,7 +6,6 @@ import * as path from "node:path";
 import * as native from "@gajae-code/natives";
 import { logger, VERSION } from "@gajae-code/utils";
 import { lcgUnit } from "../../utils/test/helpers/prng";
-import { runCli } from "../src/cli";
 import * as installActivation from "../src/cli/install-activation";
 import {
 	buildActivationRecord,
@@ -15,8 +14,8 @@ import {
 	snapshotDirectory,
 	snapshotRegularFile,
 } from "../src/cli/install-activation";
-import { offerMacosCommunityApp } from "../src/cli/macos-community-app";
-import type { BinaryReplacementOptions, BinaryUpdateFlow, UpdateCommandDependencies } from "../src/cli/update-cli";
+
+import type { BinaryReplacementOptions, BinaryUpdateFlow } from "../src/cli/update-cli";
 import {
 	ActivationRetryCandidateRepointError,
 	assertSupportedLinuxLibcForTest,
@@ -107,225 +106,6 @@ describe("verified binary invocation formatting", () => {
 		expect(formatVerifiedBinaryInvocation("/my bin/O'Brien/‘’‚‛;$HOME`id`/gjc", platform)).toBe(
 			"'/my bin/O'\\''Brien/‘’‚‛;$HOME`id`/gjc'",
 		);
-	});
-});
-
-describe("macOS community app integration", () => {
-	const release = { tag: "v999.0.0", version: "999.0.0", registry: DEFAULT_NPM_REGISTRY, warnings: [] };
-
-	it.each(["binary", "migrate"] as const)("offers once after successful %s recovery and defaults", async method => {
-		await initTheme();
-		const root = await makeTempDir();
-		const calls: string[] = [];
-		await runUpdateCommand(
-			{ force: false, check: false },
-			{
-				platform: "darwin",
-				getLatestRelease: async () => release,
-				resolveUpdateTarget: async () => ({ method, path: path.join(root, "gjc") }),
-				verifyMigrationTarget: async () => ({ ok: false }),
-				performUpdate: async () => {
-					calls.push("install");
-					return { ok: true, path: path.join(root, "gjc") };
-				},
-				runPostUpdateRecovery: async () => {
-					calls.push("recovery");
-				},
-				refreshInstalledDefaultSkills: async () => {
-					calls.push("defaults");
-				},
-				offerMacosCommunityApp: async deps => {
-					expect(deps?.platform).toBe("darwin");
-					expect(fsNode.existsSync(path.join(root, ".gjc-install.lock"))).toBe(false);
-					calls.push("offer");
-					return { status: "skipped", reason: "declined" };
-				},
-				recordTelemetryEvent: () => {},
-			},
-		);
-		expect(calls).toEqual(["install", "recovery", "defaults", "offer"]);
-	});
-
-	it.each([false, true])("reused migration releases its lock before offering; check=%s", async check => {
-		await initTheme();
-		const root = await makeTempDir();
-		const lock = path.join(root, ".gjc-install.lock");
-		const calls: string[] = [];
-		await runUpdateCommand(
-			{ force: false, check },
-			{
-				platform: "darwin",
-				getLatestRelease: async () => release,
-				resolveUpdateTarget: async () => ({ method: "migrate", path: path.join(root, "gjc") }),
-				verifyMigrationTarget: async () => {
-					expect(fsNode.existsSync(lock)).toBe(!check);
-					calls.push("verify");
-					return { ok: true };
-				},
-				performUpdate: async () => {
-					throw new Error("unexpected install");
-				},
-				runPostUpdateRecovery: async () => {
-					throw new Error("unexpected recovery");
-				},
-				refreshInstalledDefaultSkills: async () => {
-					throw new Error("unexpected defaults");
-				},
-				offerMacosCommunityApp: async () => {
-					expect(fsNode.existsSync(lock)).toBe(false);
-					calls.push("offer");
-					return { status: "skipped", reason: "declined" };
-				},
-				recordTelemetryEvent: () => {},
-			},
-		);
-		expect(calls).toEqual(check ? ["verify"] : ["verify", "offer"]);
-		expect(fsNode.existsSync(lock)).toBe(false);
-	});
-
-	it("writes the shared disclosure to stderr before prompting", async () => {
-		await initTheme();
-		const root = await makeTempDir();
-		const stderr: string[] = [];
-		let prompts = 0;
-		let disclosureAtPrompt = "";
-		const write = vi.spyOn(process.stderr, "write").mockImplementation(chunk => {
-			stderr.push(String(chunk));
-			return true;
-		});
-		try {
-			await runUpdateCommand(
-				{ force: false, check: false },
-				{
-					platform: "darwin",
-					getLatestRelease: async () => release,
-					resolveUpdateTarget: async () => ({ method: "binary", path: path.join(root, "gjc") }),
-					performUpdate: async () => ({ ok: true, path: path.join(root, "gjc") }),
-					runPostUpdateRecovery: async () => {},
-					refreshInstalledDefaultSkills: async () => {},
-					offerMacosCommunityApp: options =>
-						offerMacosCommunityApp({
-							...options,
-							env: {},
-							arch: "arm64",
-							homeDir: root,
-							stdinIsTTY: true,
-							stdoutIsTTY: true,
-							command: async () => ({ exitCode: 0, stdout: "", stderr: "" }),
-							prompt: async () => {
-								prompts++;
-								disclosureAtPrompt = stderr.join("");
-								return false;
-							},
-						}),
-					recordTelemetryEvent: () => {},
-				},
-			);
-			expect(prompts).toBe(1);
-			expect(disclosureAtPrompt).toContain("experimental, community-built THIRD-PARTY software");
-			expect(disclosureAtPrompt).toContain("separately licensed, with no first-party support");
-			expect(disclosureAtPrompt).toContain("https://github.com/devswha/gajae-code-app\n");
-		} finally {
-			write.mockRestore();
-		}
-	});
-	it.each([
-		"linux",
-		"check",
-		"up-to-date",
-		"failed",
-		"throw",
-		"suppressed",
-	] as const)("preserves update behavior for %s", async scenario => {
-		await initTheme();
-		let offers = 0;
-		const events: string[] = [];
-		const warnings: string[] = [];
-		const warning = vi.spyOn(process.stderr, "write").mockImplementation(chunk => {
-			warnings.push(String(chunk));
-			return true;
-		});
-		const exit = new Error("exit");
-		const deps: UpdateCommandDependencies = {
-			platform: scenario === "linux" ? "linux" : "darwin",
-			getLatestRelease: async () => (scenario === "up-to-date" ? { ...release, version: "0.0.1" } : release),
-			resolveUpdateTarget: async () => ({ method: "binary", path: "/verified/gjc" }),
-			performUpdate: async () => {
-				if (scenario === "failed") throw new Error("core update failed");
-				return { ok: true, path: "/verified/gjc" };
-			},
-			runPostUpdateRecovery: async () => {},
-			refreshInstalledDefaultSkills: async () => {},
-			offerMacosCommunityApp: async options => {
-				offers++;
-				if (scenario === "throw") throw new Error(`\x1b[31moptional failure\x1b[0m\n${"x".repeat(1_000)}`);
-				const result = await offerMacosCommunityApp({
-					...options,
-					env: { GJC_NO_COMMUNITY_APP: "1" },
-					prompt: async () => {
-						throw new Error("must not prompt");
-					},
-					fetchImpl: async () => {
-						throw new Error("must not fetch");
-					},
-				});
-				expect(result).toEqual({ status: "skipped", reason: "suppressed by environment" });
-				return result;
-			},
-			recordTelemetryEvent: event => {
-				events.push(event);
-			},
-			exit: () => {
-				throw exit;
-			},
-		};
-		try {
-			const result = runUpdateCommand({ force: false, check: scenario === "check" }, deps);
-			if (scenario === "failed") await expect(result).rejects.toBe(exit);
-			else await result;
-			expect(offers).toBe(scenario === "throw" || scenario === "suppressed" ? 1 : 0);
-			if (scenario === "throw") {
-				expect(events).toContain("update_install_completed");
-				expect(events).not.toContain("update_install_failed");
-				expect(warnings.join("\n")).toContain("optional failure");
-				expect(warnings.join("\n")).toContain("https://github.com/devswha/gajae-code-app");
-				expect(warnings.join("")).not.toContain("\x1b");
-				expect(warnings.join("")).not.toContain("x".repeat(513));
-				expect(warnings.join("")).toContain("GJC remains installed.");
-			}
-		} finally {
-			warning.mockRestore();
-		}
-	});
-
-	it("dispatches only exact single-argument capability and internal offer flags", async () => {
-		const stdout: string[] = [];
-		const write = vi.spyOn(process.stdout, "write").mockImplementation(chunk => {
-			stdout.push(String(chunk));
-			return true;
-		});
-		try {
-			await runCli(["--supports-macos-community-app"]);
-			expect(stdout.join("")).toBe("macos-community-app-offer\n");
-		} finally {
-			write.mockRestore();
-		}
-		for (const args of [
-			["--supports-macos-community-app", "--help"],
-			["--supports-macos-community-app=yes", "--help"],
-			["--internal-macos-community-app-offer", "--help"],
-			["--internal-macos-community-app-offer"],
-		]) {
-			const result = Bun.spawnSync([process.execPath, "src/cli.ts", ...args], {
-				cwd: path.join(repoRoot, "packages/coding-agent"),
-				env: { ...process.env, GJC_NO_COMMUNITY_APP: "1" },
-				stdout: "pipe",
-				stderr: "pipe",
-			});
-			expect(result.exitCode).toBe(0);
-			expect(result.stdout.toString()).not.toContain("macos-community-app-offer\n");
-			if (args.length > 1) expect(result.stdout.toString()).toContain("USAGE");
-		}
 	});
 });
 
@@ -503,6 +283,152 @@ describe("update-cli release lookup", () => {
 				fetchImpl: async () => new Response("limited", { status: 403 }),
 			}),
 		).rejects.toThrow("GITHUB_TOKEN");
+	});
+
+	it("skips stable releases without the binary asset for the current platform", async () => {
+		const requested: string[] = [];
+		const skipped: Array<{ tag: string; version: string }> = [];
+
+		const release = await getLatestReleaseForTest({
+			...isolated,
+			channel: "stable",
+			requiredBinaryAsset: "gjc-linux-x64",
+			onSkippedRelease: (tag, version) => skipped.push({ tag, version }),
+			fetchImpl: async url => {
+				requested.push(String(url));
+				// Return multiple releases: v9.9.9 without the asset, v9.9.8 with it
+				return new Response(
+					JSON.stringify([
+						{
+							tag_name: "v9.9.9",
+							draft: false,
+							prerelease: false,
+							assets: [{ name: "gjc-darwin-arm64" }, { name: "gjc-windows-x64.exe" }],
+						},
+						{
+							tag_name: "v9.9.8",
+							draft: false,
+							prerelease: false,
+							assets: [{ name: "gjc-linux-x64" }, { name: "gjc-darwin-arm64" }],
+						},
+					]),
+					{ status: 200, headers: new Headers() },
+				);
+			},
+		});
+
+		expect(requested).toContain("https://api.github.com/repos/Yeachan-Heo/gajae-code/releases?per_page=50&page=1");
+		expect(skipped).toEqual([{ tag: "v9.9.9", version: "9.9.9" }]);
+		expect(release.tag).toBe("v9.9.8");
+		expect(release.version).toBe("9.9.8");
+		expect(release.warnings).toEqual(["release v9.9.9 has no asset for gjc-linux-x64 yet"]);
+	});
+
+	it("throws when no stable releases have the required binary asset", async () => {
+		await expect(
+			getLatestReleaseForTest({
+				...isolated,
+				channel: "stable",
+				requiredBinaryAsset: "gjc-linux-x64",
+				fetchImpl: async () =>
+					new Response(
+						JSON.stringify([
+							{
+								tag_name: "v9.9.9",
+								draft: false,
+								prerelease: false,
+								assets: [{ name: "gjc-darwin-arm64" }],
+							},
+							{
+								tag_name: "v9.9.8",
+								draft: false,
+								prerelease: false,
+								assets: [{ name: "gjc-windows-x64.exe" }],
+							},
+						]),
+						{ status: 200 },
+					),
+			}),
+		).rejects.toThrow("no published release with the gjc-linux-x64 asset yet");
+	});
+
+	it("paginates through releases to find stable release with required asset", async () => {
+		const requested: string[] = [];
+		const skipped: Array<{ tag: string; version: string }> = [];
+
+		const release = await getLatestReleaseForTest({
+			...isolated,
+			channel: "stable",
+			requiredBinaryAsset: "gjc-linux-x64",
+			onSkippedRelease: (tag, version) => skipped.push({ tag, version }),
+			fetchImpl: async url => {
+				requested.push(String(url));
+				const urlStr = String(url);
+				// First page: only nightly releases
+				if (urlStr.includes("page=1")) {
+					return new Response(
+						JSON.stringify([
+							{
+								tag_name: "v9.9.10-nightly.1.0.g123abc",
+								draft: false,
+								prerelease: true,
+								assets: [],
+							},
+							{
+								tag_name: "v9.9.9-nightly.2.0.g456def",
+								draft: false,
+								prerelease: true,
+								assets: [],
+							},
+						]),
+						{
+							status: 200,
+							headers: new Headers({
+								link: '<https://api.github.com/repos/Yeachan-Heo/gajae-code/releases?page=2&per_page=50>; rel="next"',
+							}),
+						},
+					);
+				}
+				// Second page: stable releases, v9.9.8 without asset, v9.9.7 with it
+				if (urlStr.includes("page=2")) {
+					return new Response(
+						JSON.stringify([
+							{
+								tag_name: "v9.9.8",
+								draft: false,
+								prerelease: false,
+								assets: [{ name: "gjc-darwin-arm64" }],
+							},
+							{
+								tag_name: "v9.9.7",
+								draft: false,
+								prerelease: false,
+								assets: [{ name: "gjc-linux-x64" }, { name: "gjc-darwin-arm64" }],
+							},
+						]),
+						{ status: 200, headers: new Headers() },
+					);
+				}
+				return new Response("Unexpected URL", { status: 404 });
+			},
+		});
+
+		expect(requested).toContain("https://api.github.com/repos/Yeachan-Heo/gajae-code/releases?per_page=50&page=1");
+		expect(requested).toContain("https://api.github.com/repos/Yeachan-Heo/gajae-code/releases?per_page=50&page=2");
+		expect(skipped).toEqual([{ tag: "v9.9.8", version: "9.9.8" }]);
+		expect(release.tag).toBe("v9.9.7");
+		expect(release.version).toBe("9.9.7");
+	});
+
+	it("throws explicit error when rate limited during asset-aware release lookup", async () => {
+		await expect(
+			getLatestReleaseForTest({
+				...isolated,
+				channel: "stable",
+				requiredBinaryAsset: "gjc-linux-x64",
+				fetchImpl: async () => new Response("Rate limited", { status: 429 }),
+			}),
+		).rejects.toThrow(/responded 429.*binary asset verification.*GITHUB_TOKEN.*bun install -g gajae-code@latest/);
 	});
 });
 
