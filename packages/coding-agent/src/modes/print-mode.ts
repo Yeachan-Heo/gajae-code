@@ -15,6 +15,7 @@ import { ManagedAppendIdentityMismatchError } from "../session/internal/managed-
 import { isSilentAbort } from "../session/messages";
 import { operatorErrorMessage } from "../session/operator-error-message";
 import { resolveProviderSafetyStopHint } from "../session/provider-safety-stop-hint";
+import { getSessionMessageEntryId } from "../session/session-manager";
 import { executeLocalHeadlessBuiltinSlashCommand } from "../slash-commands/builtin-registry";
 import { initializeExtensions } from "./runtime-init";
 
@@ -391,9 +392,15 @@ export async function runPrintMode(session: AgentSession, options: PrintModeOpti
 			const branch = session.sessionManager.getBranch();
 			const anchorIndex = lastPromptLeafId === null ? -1 : branch.findIndex(entry => entry.id === lastPromptLeafId);
 			if (lastPromptLeafId === null || anchorIndex !== -1) {
-				turnMessages = branch
-					.slice(anchorIndex + 1)
-					.flatMap(entry => (entry.type === "message" ? [entry.message] : []));
+				const turnEntryIds = new Set(
+					branch.slice(anchorIndex + 1).flatMap(entry => (entry.type === "message" ? [entry.id] : [])),
+				);
+				// Keep the live display payload: branch entries may be obfuscated or no
+				// longer retained after compaction. Identity survives transcript cloning.
+				turnMessages = session.state.messages.filter(message => {
+					const entryId = getSessionMessageEntryId(message);
+					return entryId !== undefined && turnEntryIds.has(entryId);
+				});
 			}
 		}
 		const terminal = resolvePrintTerminalDisposition(turnMessages, submittedPrompt);

@@ -5,7 +5,7 @@ import { CONTEXT_OVERFLOW_EXIT_CODE, runPrintMode } from "../src/modes/print-mod
 import { type AgentSession, SessionDisposalIncompleteError } from "../src/session/agent-session";
 import { ManagedAppendIdentityMismatchError } from "../src/session/internal/managed-session-storage";
 import { SILENT_ABORT_MARKER } from "../src/session/messages";
-import { SessionManager } from "../src/session/session-manager";
+import { SessionManager, transferSessionMessageIdentity } from "../src/session/session-manager";
 
 function makeAssistantMessage(overrides: Partial<AssistantMessage> = {}): AssistantMessage {
 	return {
@@ -340,6 +340,46 @@ describe("Print mode", () => {
 		expect(process.exitCode).toBe(0);
 		expect(stdoutOutput.join("")).toContain("final answer");
 		expect(stdoutOutput.join("")).not.toContain("old");
+	});
+	it("prints the cloned display payload rather than the persisted placeholder after split-turn compaction", async () => {
+		const stdoutOutput: string[] = [];
+		installImmediateStdoutMock(stdoutOutput);
+		installImmediateStderrMock([]);
+		const session = createMockSession(Array.from({ length: 6 }, () => makeAssistantMessage()));
+		session.prompt = async () => {
+			const keptId = session.sessionManager.appendMessage(
+				makeAssistantMessage({ content: [{ type: "text", text: "persisted-placeholder" }] }),
+			);
+			session.sessionManager.appendCompaction("earlier work", undefined, keptId, 1);
+			const retained = session.sessionManager.buildSessionContext().messages;
+			const display = retained.map(message =>
+				message.role === "assistant"
+					? { ...message, content: [{ type: "text" as const, text: "display answer" }] }
+					: message,
+			);
+			transferSessionMessageIdentity(retained, display);
+			session.state.messages = display;
+		};
+
+		await runPrintMode(session, { mode: "text", initialMessage: "task" });
+
+		expect(process.exitCode).toBe(0);
+		expect(stdoutOutput.join("")).toBe("display answer\n");
+	});
+	it("does not resurrect an assistant removed from the live transcript", async () => {
+		const stdoutOutput: string[] = [];
+		installImmediateStdoutMock(stdoutOutput);
+		installImmediateStderrMock([]);
+		const session = createMockSession([]);
+		session.prompt = async () => {
+			session.sessionManager.appendMessage(makeAssistantMessage());
+			session.state.messages = [];
+		};
+
+		await runPrintMode(session, { mode: "text", initialMessage: "task" });
+
+		expect(process.exitCode).toBe(1);
+		expect(stdoutOutput.join("")).toBe("");
 	});
 	it("does not treat a retained historical assistant as the turn result after compaction", async () => {
 		vi.spyOn(Date, "now").mockReturnValue(1000);
