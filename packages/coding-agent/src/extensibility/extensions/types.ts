@@ -93,6 +93,7 @@ import type {
 	SessionCompactEvent,
 	SessionCompactingEvent,
 	SessionCompactingResult,
+	SessionContextClearEvent,
 	SessionEvent,
 	SessionShutdownEvent,
 	SessionStartEvent,
@@ -734,6 +735,7 @@ export type {
 	SessionBranchEvent,
 	SessionCompactEvent,
 	SessionCompactingEvent,
+	SessionContextClearEvent,
 	SessionEvent,
 	SessionShutdownEvent,
 	SessionStartEvent,
@@ -1211,6 +1213,7 @@ export interface ExtensionAPI {
 		handler: ExtensionHandler<SessionBeforeSwitchEvent, SessionBeforeSwitchResult>,
 	): void;
 	on(event: "session_switch", handler: ExtensionHandler<SessionSwitchEvent>): void;
+	on(event: "session_context_clear", handler: ExtensionHandler<SessionContextClearEvent>): void;
 	on(
 		event: "session_before_branch",
 		handler: ExtensionHandler<SessionBeforeBranchEvent, SessionBeforeBranchResult>,

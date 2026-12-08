@@ -37,6 +37,7 @@ export async function loginOllama(options: OAuthController): Promise<string> {
 		message: "Paste your Ollama API key/token (optional)",
 		placeholder: "ollama-local",
 		allowEmpty: true,
+		kind: "secret",
 	});
 
 	if (options.signal?.aborted) {

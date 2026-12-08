@@ -9,6 +9,12 @@ import * as readline from "node:readline";
 import type { Process as NativeProcess } from "@gajae-code/natives";
 import { isCompiledBinary } from "@gajae-code/utils/env";
 import { projectSafeSpawnEnv } from "@gajae-code/utils/shell-config";
+import {
+	openSessionIdReader,
+	type ReleasedProcess,
+	selectReleasedPids,
+	signalOwnedProcessAlone,
+} from "./bash-shell-release";
 import { BASH_SHELL_SUPERVISOR_ARG, type BashShellWorkerRequest } from "./bash-shell-worker-protocol";
 
 type NativeProcessBindings = { Process: typeof NativeProcess };
@@ -178,6 +184,12 @@ export type DarwinAncestryTracker = {
 	track(processRef: NativeProcess, uniqueId?: bigint): boolean;
 	trackGuardian(processRef: NativeProcess, uniqueId?: bigint): boolean;
 	poll(): boolean;
+	/**
+	 * Pids currently descended from `rootPid` by unique-id ancestry, including
+	 * `rootPid` itself. Reparenting does not break the chain. Returns undefined
+	 * when the root or the process table cannot be read.
+	 */
+	lineage(rootPid: number): Set<number> | undefined;
 	close(): void;
 };
 
@@ -314,6 +326,20 @@ export function createDarwinAncestryTracker(
 			retainOwnedProcess(owned, processRef);
 			return true;
 		};
+		const listIdentities = (): Map<number, DarwinIdentity> | undefined => {
+			const capacity = proc.symbols.proc_listallpids(null, 0);
+			if (capacity <= 0) return undefined;
+			const pids = new Int32Array(capacity + 64);
+			const count = proc.symbols.proc_listallpids(ptr(pids), pids.byteLength);
+			if (count <= 0) return undefined;
+			const identities = new Map<number, DarwinIdentity>();
+			for (let index = 0; index < count; index++) {
+				const pid = pids[index]!;
+				const identity = uniqueIdentity(pid);
+				if (identity) identities.set(pid, identity);
+			}
+			return identities;
+		};
 		return {
 			seed(uniqueId) {
 				knownUniqueIds.add(uniqueId);
@@ -332,18 +358,9 @@ export function createDarwinAncestryTracker(
 						anchorKeys.delete(`${anchor.pid}:${anchor.incarnation}`);
 					}
 				}
-				const capacity = proc.symbols.proc_listallpids(null, 0);
-				if (capacity <= 0) return false;
-				const pids = new Int32Array(capacity + 64);
-				const count = proc.symbols.proc_listallpids(ptr(pids), pids.byteLength);
-				if (count <= 0) return false;
 				// First pass: collect identities for all pids, avoiding Process.fromPid calls.
-				const identities = new Map<number, { uniqueId: bigint; parentUniqueId: bigint }>();
-				for (let index = 0; index < count; index++) {
-					const pid = pids[index]!;
-					const identity = uniqueIdentity(pid);
-					if (identity) identities.set(pid, identity);
-				}
+				const identities = listIdentities();
+				if (!identities) return false;
 				// Extend ancestry evidence, then validate every listed pid that is known but
 				// not yet retained: new descendants plus earlier ones whose Process.fromPid
 				// check failed (it can return null for a live pid it could not query). A pid
@@ -362,6 +379,13 @@ export function createDarwinAncestryTracker(
 				}
 				return true;
 			},
+			lineage(rootPid) {
+				const root = uniqueIdentity(rootPid);
+				if (!root) return undefined;
+				const identities = listIdentities();
+				if (!identities) return undefined;
+				return new Set([rootPid, ...extendOwnedDarwinAncestry(new Set([root.uniqueId]), identities)]);
+			},
 			close() {
 				proc.close();
 			},
@@ -375,6 +399,98 @@ function supervisorArgv(): string[] {
 	return isCompiledBinary()
 		? [process.execPath, BASH_SHELL_SUPERVISOR_ARG]
 		: [process.execPath, path.join(import.meta.dir, "bash-shell-supervisor-entry.ts")];
+}
+
+/**
+ * Agent dir of a shared SDK broker launch argv (`... sdk broker-internal --agent-dir <dir>`),
+ * the only shape `ensure.ts` spawns. The argv only says where to look; the published
+ * discovery record decides whether the process is that broker.
+ */
+export function sdkBrokerAgentDirFromArgs(args: readonly string[]): string | undefined {
+	const index = args.lastIndexOf("broker-internal");
+	if (index < 1 || args[index - 1] !== "sdk" || args[index + 1] !== "--agent-dir") return undefined;
+	if (args.length !== index + 3) return undefined;
+	return args[index + 2] || undefined;
+}
+
+export type SparedSdkBrokerDeps = {
+	/** Published broker identity for an agent dir, read fresh; null when none is published. */
+	readDiscovery: (agentDir: string) => Promise<{ pid: number; incarnation: string } | null>;
+	/** Pids descended from a pid by unique-id ancestry, including the pid itself. */
+	lineage: (pid: number) => Set<number> | undefined;
+	/** Current kernel incarnation of a pid, or undefined when it is gone or unreadable. */
+	incarnationOf: (pid: number) => string | undefined;
+};
+
+/**
+ * Pids cleanup must not kill: every owned process that is the published shared SDK
+ * broker for its agent dir (same pid and incarnation as the discovery record), plus
+ * the broker's descendants (its session hosts). The broker is a machine-wide daemon
+ * that a guarded command may only have happened to start. A reused pid has a
+ * different incarnation, so it does not match and is still killed.
+ */
+export async function findSparedSdkBrokerPids(
+	owned: Iterable<Pick<NativeProcess, "pid" | "incarnation" | "args">>,
+	deps: SparedSdkBrokerDeps,
+): Promise<Set<number>> {
+	const spared = new Set<number>();
+	for (const processRef of owned) {
+		let args: string[];
+		try {
+			args = processRef.args();
+		} catch {
+			continue;
+		}
+		const agentDir = sdkBrokerAgentDirFromArgs(args);
+		if (!agentDir) continue;
+		const discovery = await Promise.resolve()
+			.then(() => deps.readDiscovery(agentDir))
+			.catch(() => null);
+		if (discovery?.pid !== processRef.pid || discovery.incarnation !== processRef.incarnation) continue;
+		// The lineage walk reads the root by bare pid, so only trust it if the broker
+		// still holds the same incarnation afterwards.
+		const lineage = deps.lineage(processRef.pid) ?? new Set([processRef.pid]);
+		if (deps.incarnationOf(processRef.pid) !== processRef.incarnation) continue;
+		for (const pid of lineage) spared.add(pid);
+	}
+	return spared;
+}
+
+/** Upper bound on the broker lookup so a stalled discovery read cannot stall cleanup. */
+export const SPARED_SDK_BROKER_LOOKUP_TIMEOUT_MS = 1_000;
+
+/**
+ * {@link findSparedSdkBrokerPids} that cannot weaken cleanup: any throw, or a lookup
+ * that outlives `timeoutMs`, spares nothing, so every owned process is killed as before.
+ */
+export async function findSparedSdkBrokerPidsBounded(
+	owned: Iterable<Pick<NativeProcess, "pid" | "incarnation" | "args">>,
+	deps: SparedSdkBrokerDeps,
+	timeoutMs = SPARED_SDK_BROKER_LOOKUP_TIMEOUT_MS,
+): Promise<Set<number>> {
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	const timeout = new Promise<Set<number>>(resolve => {
+		timer = setTimeout(() => resolve(new Set()), timeoutMs);
+	});
+	try {
+		return await Promise.race([
+			Promise.resolve()
+				.then(() => findSparedSdkBrokerPids(owned, deps))
+				.catch(() => new Set<number>()),
+			timeout,
+		]);
+	} finally {
+		clearTimeout(timer);
+	}
+}
+
+async function readPublishedSdkBroker(agentDir: string): Promise<{ pid: number; incarnation: string } | null> {
+	// Loaded lazily so guardian startup does not pull in the SDK discovery modules; it
+	// only runs at cleanup when an owned process has the broker launch argv.
+	const { readBrokerDiscovery } = await import("../sdk/broker/discovery");
+	// A stale heartbeat does not make the published broker any less shared; liveness
+	// and incarnation are still checked against the kernel.
+	return readBrokerDiscovery(agentDir, Number.POSITIVE_INFINITY);
 }
 
 export async function runBashShellGuardian(): Promise<void> {
@@ -408,6 +524,13 @@ export async function runBashShellGuardian(): Promise<void> {
 			throw new Error("Darwin guardian ancestry registration failed.");
 		}
 	}
+	const sessionReader = openSessionIdReader();
+	if (!sessionReader) {
+		darwinTracker?.close();
+		await ledger.close();
+		await fs.rm(ownershipFilePath, { force: true });
+		throw new Error("Process session lookup is unavailable.");
+	}
 	const [executable, ...args] = supervisorArgv();
 	const supervisor = childProcess.spawn(executable!, args, {
 		detached: process.platform !== "win32",
@@ -417,21 +540,44 @@ export async function runBashShellGuardian(): Promise<void> {
 		stdio: ["pipe", "inherit", "inherit"],
 		windowsHide: true,
 	});
+	const releasedProcesses = new Map<string, ReleasedProcess>();
+	let protocolToken: string | undefined;
+	const forwardRequest = async (line: string): Promise<void> => {
+		let request: BashShellWorkerRequest | undefined;
+		try {
+			request = JSON.parse(line) as BashShellWorkerRequest;
+		} catch {}
+		let forwarded = line;
+		if (request?.type === "init") {
+			protocolToken ??= request.token;
+			forwarded = JSON.stringify({
+				...request,
+				ownershipLedger: { path: ownershipFilePath, token: ledgerToken },
+			});
+		} else if (request?.type === "release") {
+			if (!protocolToken || request.token !== protocolToken) return;
+			if (!(await releaseRunProcesses())) {
+				retireSupervisor();
+				return;
+			}
+			forwarded = JSON.stringify({
+				type: "release",
+				token: request.token,
+				processes: [...releasedProcesses.values()],
+			});
+		}
+		if (supervisor.stdin.writable) supervisor.stdin.write(`${forwarded}\n`);
+	};
+	// Requests are forwarded strictly in order: a release must resolve against the
+	// processes of the run that just completed, before any later run can start.
+	let forwarding = Promise.resolve();
 	const input = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
 	input.on("line", line => {
-		let forwarded = line;
-		try {
-			const request = JSON.parse(line) as BashShellWorkerRequest;
-			if (request.type === "init") {
-				forwarded = JSON.stringify({
-					...request,
-					ownershipLedger: { path: ownershipFilePath, token: ledgerToken },
-				});
-			}
-		} catch {}
-		if (supervisor.stdin.writable) supervisor.stdin.write(`${forwarded}\n`);
+		// A failed forward would otherwise skip every later line; the protocol cannot
+		// continue past a lost request, so retire the supervisor instead.
+		forwarding = forwarding.then(() => forwardRequest(line)).catch(() => retireSupervisor());
 	});
-	input.once("close", () => supervisor.stdin.end());
+	input.once("close", () => void forwarding.then(() => supervisor.stdin.end()));
 	let cleaning: Promise<void> | undefined;
 	let ledgerBuffer = "";
 	let pendingLedgerLines: string[] = [];
@@ -476,6 +622,61 @@ export async function runBashShellGuardian(): Promise<void> {
 		});
 		return ownershipScan;
 	};
+	const retireSupervisor = (): void => {
+		if (supervisor.exitCode !== null || supervisor.signalCode !== null) return;
+		if (supervisor.pid) {
+			try {
+				process.kill(-supervisor.pid, "SIGKILL");
+			} catch {}
+		}
+		supervisor.kill("SIGKILL");
+	};
+	const retainGuardianDescendants = (): void => {
+		const { Process } = require("@gajae-code/natives") as NativeProcessBindings;
+		const pending = Process.fromPid(process.pid)?.children() ?? [];
+		while (pending.length > 0) {
+			const processRef = pending.pop()!;
+			retainOwnedProcess(ownedProcesses, processRef);
+			pending.push(...processRef.children());
+		}
+	};
+	const incarnationOf = (pid: number): string | undefined => {
+		const { Process } = require("@gajae-code/natives") as NativeProcessBindings;
+		return Process.fromPid(pid)?.incarnation;
+	};
+	/** Owned pids in a session that a live released process is a member of. */
+	const releasedPids = (): Set<number> =>
+		// The detached supervisor leads the shell's session; without its pid nothing can be told apart from it.
+		releasedProcesses.size === 0 || !supervisor.pid
+			? new Set()
+			: selectReleasedPids(ownedProcesses.values(), releasedProcesses.values(), supervisor.pid, {
+					sessionIdOf: pid => sessionReader.sessionIdOf(pid),
+					incarnationOf,
+				});
+	/**
+	 * Release every live owned process after a run completed normally, pinned to its
+	 * incarnation. Cleanup then spares the members of any session one of them is alive
+	 * in when it runs (see `selectReleasedPids`), whether the process detached before
+	 * the run completed or afterwards; a process still in the shell's session then is
+	 * killed. Released processes that have since exited are dropped.
+	 */
+	const releaseRunProcesses = async (): Promise<boolean> => {
+		if (cleaning) return true;
+		try {
+			retainGuardianDescendants();
+			if (!(await scanOwnership())) return false;
+			for (const [key, released] of releasedProcesses) {
+				if (incarnationOf(released.pid) !== released.incarnation) releasedProcesses.delete(key);
+			}
+			for (const [key, owned] of ownedProcesses) {
+				if (owned.pid === supervisor.pid || incarnationOf(owned.pid) !== owned.incarnation) continue;
+				releasedProcesses.set(key, { pid: owned.pid, incarnation: owned.incarnation });
+			}
+			return true;
+		} catch {
+			return false;
+		}
+	};
 	let periodicScanActive = false;
 	let periodicScanRequested = false;
 	const runPeriodicScan = (): void => {
@@ -486,13 +687,7 @@ export async function runBashShellGuardian(): Promise<void> {
 		periodicScanActive = true;
 		void scanOwnership()
 			.then(ok => {
-				if (ok || supervisor.exitCode !== null || supervisor.signalCode !== null) return;
-				if (supervisor.pid) {
-					try {
-						process.kill(-supervisor.pid, "SIGKILL");
-					} catch {}
-				}
-				supervisor.kill("SIGKILL");
+				if (!ok) retireSupervisor();
 			})
 			.finally(() => {
 				periodicScanActive = false;
@@ -532,17 +727,35 @@ export async function runBashShellGuardian(): Promise<void> {
 			for (let wave = 0; wave < 3; wave++) {
 				await Bun.sleep(wave === 0 ? 5 : 25);
 				const { Process } = require("@gajae-code/natives") as NativeProcessBindings;
-				const guardian = Process.fromPid(process.pid);
-				const pending = guardian?.children() ?? [];
-				while (pending.length > 0) {
-					const processRef = pending.pop()!;
-					retainOwnedProcess(ownedProcesses, processRef);
-					pending.push(...processRef.children());
-				}
+				retainGuardianDescendants();
 				trackingOk = (await scanOwnership()) && trackingOk;
-				for (const owned of ownedProcesses.values()) owned.killTree(9);
+				const spared = releasedPids();
+				if (darwinTracker) {
+					const brokers = await findSparedSdkBrokerPidsBounded(ownedProcesses.values(), {
+						readDiscovery: readPublishedSdkBroker,
+						lineage: pid => darwinTracker.lineage(pid),
+						incarnationOf: pid => Process.fromPid(pid)?.incarnation,
+					});
+					for (const pid of brokers) spared.add(pid);
+				}
+				for (const owned of ownedProcesses.values()) {
+					if (spared.has(owned.pid)) continue;
+					if (spared.size === 0) {
+						owned.killTree(9);
+						continue;
+					}
+					// killTree walks ppid descendants, so on a non-spared ancestor (for example
+					// the darwin launch trampoline) it would still reach a spared process.
+					// Ownership already lists every descendant (darwin unique-id ancestry, the
+					// Linux subreaper walk above), so signal each one alone.
+					signalOwnedProcessAlone(owned, {
+						incarnationOf: pid => Process.fromPid(pid)?.incarnation,
+						killPid: (pid, signal) => process.kill(pid, signal),
+					});
+				}
 			}
 			darwinTracker?.close();
+			sessionReader.close();
 			await ledger.close();
 			await fs.rm(ownershipFilePath, { force: true });
 			if (!trackingOk) throw new Error("Shell ownership tracking failed.");

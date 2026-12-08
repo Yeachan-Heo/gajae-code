@@ -38,7 +38,6 @@ import { getGitLabDuoModels } from "../src/providers/gitlab-duo";
 import { kiroApiStaticModels } from "../src/providers/kiro-api-key";
 import { JWT_CLAIM_PATH } from "../src/providers/openai-codex/constants";
 import type { Model, OpenAICompat } from "../src/types";
-import { fetchAntigravityDiscoveryModels } from "../src/utils/discovery/antigravity";
 import { fetchCodexModels } from "../src/utils/discovery/codex";
 import type { OAuthProvider } from "../src/utils/oauth/types";
 
@@ -480,13 +479,54 @@ export function injectKiroModels(models: Model[]): void {
 }
 
 /**
- * Bundle Gemini 4 Carbon models for google, google-gemini-cli, and google-vertex
+ * Bundle the Google AI Ultra plan catalog (port of pi#12614). The plan's Interactions API has no
+ * model-list endpoint, so the partner docs require this fixed list. Usage is covered by the plan,
+ * so the cost is zero. Thinking levels per the partner docs: Hydrogen and Neon low..xhigh, Carbon
+ * low..high, Flash-Lite minimal..high; the selected effort is sent verbatim as `thinking_level`.
+ */
+export function injectGoogleAiUltraModels(models: Model[]): void {
+	const ultra = (id: string, name: string, minLevel: Effort, maxLevel: Effort): Model<"google-interactions"> => ({
+		id,
+		name,
+		api: "google-interactions",
+		provider: "google-ai-ultra",
+		baseUrl: "https://generativelanguage.googleapis.com/v1beta",
+		reasoning: true,
+		thinking: { mode: "effort", minLevel, maxLevel },
+		input: ["text", "image"],
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+		contextWindow: 1_048_576,
+		maxTokens: 65_536,
+	});
+	const metadata: Model[] = [
+		ultra("gemini-4-hydrogen", "Gemini 4 Hydrogen", Effort.Low, Effort.XHigh),
+		ultra("gemini-4-neon", "Gemini 4 Neon", Effort.Low, Effort.XHigh),
+		ultra("gemini-4-carbon", "Gemini 4 Carbon", Effort.Low, Effort.High),
+		ultra("gemini-3.5-flash-lite", "Gemini 3.5 Flash-Lite", Effort.Minimal, Effort.High),
+	];
+	for (let index = models.length - 1; index >= 0; index--) {
+		const model = models[index]!;
+		if (model.provider === "google-ai-ultra" && !metadata.some(entry => entry.id === model.id)) {
+			models.splice(index, 1);
+		}
+	}
+	for (const entry of metadata) {
+		const existing = models.find(model => model.provider === "google-ai-ultra" && model.id === entry.id);
+		if (existing) {
+			Object.assign(existing, entry);
+		} else {
+			models.push(entry);
+		}
+	}
+}
+
+/**
+ * Bundle Gemini 4 Carbon models for google and google-vertex
  * providers with per-transport specifications (context window, maxTokens, baseUrl).
  *
  * All variants support thinking with levels low, medium, and high.
  * Per-transport limits from models.dev:
  * - google (google-generative-ai): maxTokens 32768
- * - google-gemini-cli: maxTokens 65536
  * - google-vertex: maxTokens 65536
  */
 export function injectGemini4CarbonModels(models: Model[]): void {
@@ -518,13 +558,6 @@ export function injectGemini4CarbonModels(models: Model[]): void {
 			baseUrl: "https://generativelanguage.googleapis.com/v1beta",
 			maxTokens: 32_768,
 		} as Model<"google-generative-ai">,
-		{
-			...carbonBase,
-			api: "google-gemini-cli",
-			provider: "google-gemini-cli",
-			baseUrl: "https://cloudcode-pa.googleapis.com",
-			maxTokens: 65_536,
-		} as Model<"google-gemini-cli">,
 		{
 			...carbonBase,
 			api: "google-vertex",
@@ -847,8 +880,6 @@ function applyClaudeOpusVisionCorrections(models: readonly Model[]): Model[] {
 	});
 }
 
-const ANTIGRAVITY_ENDPOINT = "https://daily-cloudcode-pa.sandbox.googleapis.com";
-
 async function getOAuthAccessFromStorage(provider: OAuthProvider): Promise<OAuthAccess | null> {
 	try {
 		const store = await SqliteAuthCredentialStore.open();
@@ -865,39 +896,6 @@ async function getOAuthAccessFromStorage(provider: OAuthProvider): Promise<OAuth
 		}
 	} catch {
 		return null;
-	}
-}
-
-/**
- * Fetch available Antigravity models from the API using the discovery module.
- * Returns empty array if no auth is available (previous models used as fallback).
- */
-export async function fetchAntigravityModels(accessOverride?: OAuthAccess): Promise<Model<"google-gemini-cli">[]> {
-	const access = accessOverride ?? (await getOAuthAccessFromStorage("google-antigravity"));
-	if (!access) {
-		console.log("No Antigravity credentials found, will use previous models");
-		return [];
-	}
-	try {
-		console.log("Fetching models from Antigravity API...");
-		const discovered = await fetchAntigravityDiscoveryModels({
-			token: access.accessToken,
-			endpoint: ANTIGRAVITY_ENDPOINT,
-			project: access.projectId,
-		});
-		if (discovered === null) {
-			console.warn("Antigravity API fetch failed, will use previous models");
-			return [];
-		}
-		if (discovered.length > 0) {
-			console.log(`Fetched ${discovered.length} models from Antigravity API`);
-			return discovered;
-		}
-		console.warn("Antigravity API returned no models, will use previous models");
-		return [];
-	} catch (error) {
-		console.error("Failed to fetch Antigravity models:", error);
-		return [];
 	}
 }
 
@@ -964,10 +962,7 @@ async function generateModels() {
 		allModels.push(CLOUDFLARE_FALLBACK_MODEL);
 	}
 
-	const specialDiscoverySources = [
-		{ label: "Antigravity", fetch: fetchAntigravityModels },
-		{ label: "OpenAI code", fetch: fetchCodexDiscoveryModels },
-	] as const;
+	const specialDiscoverySources = [{ label: "OpenAI code", fetch: fetchCodexDiscoveryModels }] as const;
 	const specialDiscoveries = await Promise.all(
 		specialDiscoverySources.map(async source => ({
 			label: source.label,
@@ -983,7 +978,7 @@ async function generateModels() {
 
 	// Merge previous models.json entries as fallback for any provider/model
 	// not fetched dynamically. This replaces all hardcoded fallback lists —
-	// static-only providers (vertex, gemini-cli), auth-gated providers when
+	// static-only providers (vertex), auth-gated providers when
 	// credentials are unavailable, and ad-hoc model additions all persist
 	// through the existing models.json seed.
 	// Discovery-only providers (local inference servers) — never bundle static models.
@@ -1017,6 +1012,7 @@ async function generateModels() {
 	injectAlibabaTokenPlanModels(allModels);
 	injectJetBrainsJunieModels(allModels);
 	injectKiroModels(allModels);
+	injectGoogleAiUltraModels(allModels);
 	injectGemini4CarbonModels(allModels);
 	// Re-apply models.dev fallback after injections to inherit context/token limits
 	// from models.dev for injected models that use UNK_CONTEXT_WINDOW and UNK_MAX_TOKENS.

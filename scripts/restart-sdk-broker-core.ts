@@ -106,6 +106,29 @@ function reasonFrom(error: unknown): string {
 	return typeof code === "string" && code.length > 0 ? `${code}: ${message}` : message;
 }
 
+/**
+ * Stop the broker `discovery` names and wait, at most `gracefulTimeoutMs`, until it no longer
+ * publishes that identity. Throws when it still does.
+ */
+export async function stopSdkBroker(
+	agentDir: string,
+	discovery: BrokerDiscoveryLike,
+	deps: RestartSdkBrokerDeps,
+	gracefulTimeoutMs = DEFAULT_GRACEFUL_TIMEOUT_MS,
+): Promise<void> {
+	await stopPreviousBroker(agentDir, discovery, deps);
+	const deadline = Date.now() + gracefulTimeoutMs;
+	while (Date.now() < deadline) {
+		const current = await deps.readDiscovery(agentDir, Number.POSITIVE_INFINITY);
+		if (!current || current.pid !== discovery.pid || current.incarnation !== discovery.incarnation) break;
+		await deps.sleep(SHUTDOWN_POLL_INTERVAL_MS);
+	}
+	const current = await deps.readDiscovery(agentDir, Number.POSITIVE_INFINITY);
+	if (current?.pid === discovery.pid && current.incarnation === discovery.incarnation) {
+		throw new Error(`SDK broker pid ${discovery.pid} did not complete its authenticated shutdown.`);
+	}
+}
+
 export async function restartSdkBroker(
 	options: RestartSdkBrokerOptions,
 	deps: RestartSdkBrokerDeps,
@@ -135,17 +158,7 @@ export async function restartSdkBroker(
 				sessionHostDiscoveryError = reasonFrom(error);
 			}
 		}
-		await stopPreviousBroker(options.agentDir, previous, deps);
-		const deadline = Date.now() + gracefulTimeoutMs;
-		while (Date.now() < deadline) {
-			const current = await deps.readDiscovery(options.agentDir, Number.POSITIVE_INFINITY);
-			if (!current || current.pid !== previous.pid || current.incarnation !== previous.incarnation) break;
-			await deps.sleep(SHUTDOWN_POLL_INTERVAL_MS);
-		}
-		const current = await deps.readDiscovery(options.agentDir, Number.POSITIVE_INFINITY);
-		if (current?.pid === previous.pid && current.incarnation === previous.incarnation) {
-			throw new Error(`SDK broker pid ${previous.pid} did not complete its authenticated shutdown.`);
-		}
+		await stopSdkBroker(options.agentDir, previous, deps, gracefulTimeoutMs);
 	}
 
 	const replacement = await deps.ensure(options.agentDir);

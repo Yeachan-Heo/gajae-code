@@ -1,4 +1,5 @@
 import { readFileSync } from "node:fs";
+import { $credentialEnv } from "@gajae-code/utils";
 import { registerProviderSafetyStopModel } from "./adapter-internals/provider-safety-stop";
 import { getAnthropicCacheWriteOneHourRate, getAnthropicModelCost, getOpenAIModelCost } from "./model-pricing";
 import { isRetiredModelKey } from "./model-retirements";
@@ -10,7 +11,6 @@ import { applyGeneratedModelPolicies, enrichModelThinking } from "./model-thinki
 // the process runs inside a repo checkout — see PR body for the minimal repro.
 import modelsJsonPath from "./models.json" with { type: "file" };
 import type { Api, KnownProvider, Model, ModelCost, Usage } from "./types";
-import { isClaudeForcedToolChoiceIncapableModelId } from "./utils/tool-choice-capability";
 
 /**
  * Static bundled model registry loaded lazily from `models.json`.
@@ -68,16 +68,6 @@ function applyBundledCompatDefaults(model: Model<Api>): Model<Api> {
 	let normalized = model;
 	if (normalized.id === "minimax-m3" && normalized.name === "MiniMax M3") {
 		normalized = { ...normalized, name: "MiniMax-M3" };
-	}
-	if (
-		(normalized.api === "anthropic-messages" || normalized.api === "bedrock-converse-stream") &&
-		isClaudeForcedToolChoiceIncapableModelId(normalized.id) &&
-		(normalized.compat as { toolChoiceSupport?: string } | undefined)?.toolChoiceSupport === undefined
-	) {
-		return {
-			...normalized,
-			compat: { ...(normalized.compat ?? {}), toolChoiceSupport: "auto" } as Model<Api>["compat"],
-		};
 	}
 	const policyModels = [normalized];
 	applyGeneratedModelPolicies(policyModels);
@@ -166,5 +156,9 @@ export const AGENT_LEVEL_PROVIDER_APIS: ReadonlySet<Api> = new Set<Api>(["devin-
  * report a guaranteed refusal, so callers should skip rather than surface it.
  */
 export function modelSupportsMaintenanceCalls(model: Model<Api>): boolean {
-	return !AGENT_LEVEL_PROVIDER_APIS.has(model.api);
+	if (AGENT_LEVEL_PROVIDER_APIS.has(model.api)) return false;
+	if (model.api === "antigravity-acp" && $credentialEnv("GJC_AGY_MODE")?.trim().toLowerCase() === "agent") {
+		return false;
+	}
+	return true;
 }

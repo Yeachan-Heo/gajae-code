@@ -73,7 +73,8 @@ function isSessionHostProcess(pid: number): boolean {
 	return result.success && result.stdout.toString().includes("session-host-internal");
 }
 
-const defaultDeps: RestartSdkBrokerDeps = {
+/** The live broker calls, shared with the ACP conformance runner's teardown. */
+export const defaultDeps: RestartSdkBrokerDeps = {
 	readDiscovery: async (agentDir, heartbeatTtlMs) => await readBrokerDiscovery(agentDir, heartbeatTtlMs),
 	listSessionHosts: async discovery =>
 		await withClient(discovery, async client => {

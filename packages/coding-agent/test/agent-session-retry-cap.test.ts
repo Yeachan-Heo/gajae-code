@@ -3,10 +3,12 @@ import * as path from "node:path";
 import { scheduler } from "node:timers/promises";
 import { Agent } from "@gajae-code/agent-core";
 import { type AssistantMessage, getBundledModel, type Model } from "@gajae-code/ai";
+import { classifyGoogleInteractionsError } from "@gajae-code/ai/providers/google-interactions-errors";
 import { createMockModel } from "@gajae-code/ai/providers/mock";
 import { AssistantMessageEventStream } from "@gajae-code/ai/utils/event-stream";
 import { PROVIDER_PROTOCOL_MISMATCH_ERROR_CODE } from "@gajae-code/ai/utils/fallback-transport";
 import { REPETITION_GUARD_ERROR_CODE } from "@gajae-code/ai/utils/stream-repetition-guard";
+import { GEMINI_HEADER_RUNAWAY_ERROR_CODE } from "@gajae-code/ai/utils/thinking-loop";
 import { ModelRegistry } from "@gajae-code/coding-agent/config/model-registry";
 import { Settings } from "@gajae-code/coding-agent/config/settings";
 import { AgentSession, type AgentSessionEvent } from "@gajae-code/coding-agent/session/agent-session";
@@ -227,6 +229,67 @@ describe("AgentSession retry delay cap", () => {
 		expect(session.isRetrying).toBe(false);
 	});
 
+	it.each([
+		[
+			"daily quota",
+			JSON.stringify({
+				error: {
+					code: 429,
+					message: "You have reached today's request limit for this model.",
+					status: "RESOURCE_EXHAUSTED",
+				},
+			}),
+		],
+		[
+			"model not on the plan",
+			JSON.stringify({
+				error: {
+					code: 429,
+					message: "Rate limit exceeded for model gemini-x (limit: 0 requests per day)",
+					status: "RESOURCE_EXHAUSTED",
+				},
+			}),
+		],
+	] as const)("does not retry a Google AI Ultra %s error despite its 429 status", async (_label, body) => {
+		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
+		if (!model) throw new Error("Expected bundled Anthropic test model to exist");
+		const { message } = classifyGoogleInteractionsError({
+			status: 429,
+			headers: new Headers(),
+			body,
+			modelId: "gemini-x",
+		});
+		const mock = createMockModel({ responses: [{ throw: message }, { content: ["unexpected retry"] }] });
+		let attempts = 0;
+		const agent = new Agent({
+			getApiKey: provider => `${provider}-test-key`,
+			initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] },
+			streamFn: (requestedModel, context, options) => {
+				attempts++;
+				return mock.stream(requestedModel, context, options);
+			},
+		});
+		const settings = Settings.isolated({
+			"compaction.enabled": false,
+			"retry.baseDelayMs": 5,
+			"retry.maxDelayMs": 100,
+		});
+		settings.setModelRole("default", `${model.provider}/${model.id}`);
+		session = new AgentSession({ agent, sessionManager: SessionManager.inMemory(), settings, modelRegistry });
+		vi.spyOn(scheduler, "wait").mockResolvedValue(undefined);
+		const retryStarts: AutoRetryStartEvent[] = [];
+		session.subscribe(event => {
+			if (event.type === "auto_retry_start") retryStarts.push(event);
+		});
+
+		await session.prompt("Trigger the quota error");
+		await session.waitForIdle();
+
+		expect(attempts).toBe(1);
+		expect(retryStarts).toHaveLength(0);
+		expect(lastAssistant(session).stopReason).toBe("error");
+	});
+
 	it("still retries normally when the delay is under retry.maxDelayMs", async () => {
 		// Sanity check: a small retry-after MUST still go through the retry
 		// loop so we don't regress the existing transient-error recovery.
@@ -407,6 +470,17 @@ describe("AgentSession retry admission: repetition guard", () => {
 		const last = lastAssistant(session!);
 		expect(last.stopReason).toBe("error");
 		expect(last.errorCode).toBe(REPETITION_GUARD_ERROR_CODE);
+	});
+
+	// Finding 2: Gemini header runaway should be classified as terminal
+	it("does not retry a turn the Gemini header runaway detector stopped", async () => {
+		const runawayMessage = `Gemini reasoning-summary header runaway detected at 64 consecutive headers. Interrupted to prevent budget exhaustion.`;
+		const retryStartEvents = await runTurn(GEMINI_HEADER_RUNAWAY_ERROR_CODE, runawayMessage);
+
+		expect(retryStartEvents).toEqual([]);
+		const last = lastAssistant(session!);
+		expect(last.stopReason).toBe("error");
+		expect(last.errorCode).toBe(GEMINI_HEADER_RUNAWAY_ERROR_CODE);
 	});
 
 	// Pins the delta rather than just the new branch: the identical message

@@ -33,6 +33,7 @@ import {
 	classifyLateAdmissionSpawnFailure,
 	deriveLifecycleDeadlines,
 	executeLifecycle,
+	hasSessionLifecycleStartupCommit,
 	hasValidLifecycleDeadlines,
 	LifecycleFailurePublicationCleanupError,
 	LifecycleReadinessCleanupError,
@@ -49,6 +50,7 @@ import {
 	setProcessIncarnationForTest,
 	writeSessionLifecycleFailure,
 	writeSessionLifecycleReady,
+	writeSessionLifecycleStartupCommit,
 } from "../src/sdk/broker/lifecycle";
 import { parseLifecycleJson } from "../src/sdk/broker/lifecycle-codec";
 import { LifecycleLedger } from "../src/sdk/broker/lifecycle-ledger";
@@ -1231,6 +1233,160 @@ test("session host publishes SIGTERM failure without waiting for hung readiness 
 		await expect(fs.stat(readyPath)).rejects.toMatchObject({ code: "ENOENT" });
 	} finally {
 		releaseLateReadiness.resolve();
+		await startup?.catch(() => {});
+		await fixture.restore();
+	}
+}, 10_000);
+
+/** A minimal lifecycle session over the host's opened session manager. */
+function startupCommitHostSession(sessionId: string, openedSessionManager: SessionManager | undefined): AgentSession {
+	if (!openedSessionManager) throw new Error("Expected an opened lifecycle session manager.");
+	const sessionManager = {
+		getSessionId: () => sessionId,
+		ensureOnDisk: async () => await openedSessionManager.ensureOnDisk(),
+		getSessionFile: () => openedSessionManager.getSessionFile(),
+	} as unknown as SessionManager;
+	return {
+		sessionManager,
+		settings: {},
+		modelRegistry: {},
+		registerToolSessionTransitionCleanup: (_cleanup: () => Promise<void>) => {},
+		dispose: async () => await openedSessionManager.close(),
+		awaitDisposeCompletion: async () => {},
+	} as unknown as AgentSession;
+}
+
+for (const race of ["post-publication check", "post-stage check"] as const) {
+	test(`session host never publishes its startup commit when it loses the cutoff race after readiness was visible (${race})`, async () => {
+		const fixture = await createSessionHostFixture(`commit-cutoff-${race.split(" ")[0]}`, "commit-cutoff-marker");
+		const { root, sessionId, failurePath, readyPath } = fixture;
+		const deadlines = deriveLifecycleDeadlines(1_000, 10_000);
+		let nowMs = 1_000;
+		const commits: string[] = [];
+		let readyVisible = false;
+		let startup: Promise<void> | undefined;
+		try {
+			startup = runSessionHost({
+				cwd: root,
+				now: () => nowMs,
+				sleep: async () => await new Promise<void>(() => {}),
+				processIncarnation: () => "test-incarnation",
+				applyStartupModelProfiles: async () => {},
+				createLifecycleAgentSession: async (options, owner) => {
+					if (!owner) throw new Error("Expected lifecycle startup owner.");
+					const session = startupCommitHostSession(sessionId, options?.sessionManager);
+					owner.capability.settleStarted();
+					return {
+						session,
+						capability: owner.capability,
+						rollback: owner.rollback,
+						startDeferredMemoryBackend: async () => {},
+					};
+				},
+				writeSessionLifecycleReady: async (_root, _id, effectMarker, canPublish, onPublishing, onPublished) => {
+					if (!canPublish) throw new Error("Readiness publication has no owner-bound cutoff guard.");
+					await fs.writeFile(readyPath, JSON.stringify({ pid: process.pid, effectMarker }));
+					readyVisible = true;
+					onPublishing?.(async () => {
+						await fs.rm(readyPath, { force: true });
+						return true;
+					});
+					// The host stalls with readiness visible until past its deadline.
+					nowMs = deadlines.semanticReadyDeadlineAt + 1;
+					if (race === "post-publication check" && !canPublish())
+						throw new Error("Lifecycle readiness cutoff passed during publication.");
+					onPublished?.();
+				},
+				writeSessionLifecycleStartupCommit: async (_root, _id, effectMarker) => {
+					commits.push(effectMarker);
+				},
+			});
+			const outcome = await Promise.race([
+				startup.then(
+					() => ({ kind: "resolved" as const }),
+					error => ({ kind: "rejected" as const, error }),
+				),
+				Bun.sleep(3_000).then(() => ({ kind: "timed_out" as const })),
+			]);
+			expect(readyVisible).toBe(true);
+			expect(outcome.kind).toBe("rejected");
+			if (outcome.kind !== "rejected") return;
+			expect(outcome.error).toMatchObject({ phase: "startup", reason: "pending" });
+			expect(commits).toEqual([]);
+			expect(await Bun.file(failurePath).exists()).toBe(true);
+			await expect(fs.stat(readyPath)).rejects.toMatchObject({ code: "ENOENT" });
+		} finally {
+			await startup?.catch(() => {});
+			await fixture.restore();
+		}
+	}, 10_000);
+}
+
+test("session host publishes its startup commit only after startup completed", async () => {
+	const fixture = await createSessionHostFixture("commit-after-startup", "commit-after-startup-marker");
+	const { root, sessionId, effectMarker, failurePath } = fixture;
+	const stateRoot = path.join(root, ".gjc", "state");
+	const previousSigtermListeners = process.listeners("SIGTERM");
+	const originalSleep = Bun.sleep.bind(Bun);
+	// The post-startup watchers poll every 15 s or more; stop the host there.
+	const sleepSpy = vi.spyOn(Bun, "sleep").mockImplementation(async (ms: number | Date) => {
+		const delay = typeof ms === "number" ? ms : ms.getTime() - Date.now();
+		if (delay >= 15_000) throw new Error("stop-watchers");
+		return originalSleep(ms);
+	});
+	const exitSpy = vi.spyOn(process, "exit").mockImplementation(((code?: number) => {
+		throw new Error(`process.exit:${code ?? ""}`);
+	}) as typeof process.exit);
+	let startupSignalArmedAtCommit: boolean | undefined;
+	let startup: Promise<void> | undefined;
+	try {
+		startup = runSessionHost({
+			cwd: root,
+			now: () => 1_000,
+			sleep: async () => await new Promise<void>(() => {}),
+			processIncarnation: () => "test-incarnation",
+			applyStartupModelProfiles: async () => {},
+			createLifecycleAgentSession: async (options, owner) => {
+				if (!owner) throw new Error("Expected lifecycle startup owner.");
+				const session = startupCommitHostSession(sessionId, options?.sessionManager);
+				owner.capability.settleStarted();
+				return {
+					session,
+					capability: owner.capability,
+					rollback: owner.rollback,
+					startDeferredMemoryBackend: async () => {},
+				};
+			},
+			writeSessionLifecycleReady: async (_root, _id, _effectMarker, canPublish, onPublishing, onPublished) => {
+				if (canPublish && !canPublish()) throw new Error("cannot-publish");
+				onPublishing?.(async () => true);
+				onPublished?.();
+			},
+			writeSessionLifecycleStartupCommit: async (commitRoot, id, marker) => {
+				// Startup rollback is armed through the owner-bound SIGTERM handler;
+				// it must already be gone when the commit is written.
+				startupSignalArmedAtCommit = process
+					.listeners("SIGTERM")
+					.some(listener => !previousSigtermListeners.includes(listener));
+				await writeSessionLifecycleStartupCommit(commitRoot, id, marker);
+			},
+		});
+		const outcome = await startup.then(
+			() => ({ error: undefined as unknown }),
+			(error: unknown) => ({ error }),
+		);
+		expect((outcome.error as Error).message).toBe("stop-watchers");
+		expect(startupSignalArmedAtCommit).toBe(false);
+		const incarnation = processIncarnation(process.pid);
+		if (!incarnation) throw new Error("test process incarnation is unavailable");
+		expect(
+			hasSessionLifecycleStartupCommit(stateRoot, sessionId, { pid: process.pid, incarnation, effectMarker }),
+		).toBe(true);
+		expect(await Bun.file(failurePath).exists()).toBe(false);
+		expect(exitSpy).not.toHaveBeenCalled();
+	} finally {
+		sleepSpy.mockRestore();
+		exitSpy.mockRestore();
 		await startup?.catch(() => {});
 		await fixture.restore();
 	}
@@ -3925,10 +4081,10 @@ test("session host fails closed when its lifecycle effect marker is corrupt", as
 	}
 });
 
-test("session host orphan watchdog resolves only after its own broker stays unobservable for the full grace window", async () => {
+test("session host orphan watchdog resolves only after no broker is observable for the full grace window", async () => {
 	let nowMs = 0;
 	const observations: (Record<string, unknown> | null | Error)[] = [
-		{ ownerId: "owner", pid: 1, incarnation: "a" }, // own broker: pins identity
+		{ ownerId: "owner", pid: 1, incarnation: "a" }, // live broker
 		null, // broker vanishes: absence window opens
 		new Error("EACCES"), // unreadable publication accrues against the same bound
 		{ ownerId: "owner", pid: 1, incarnation: "a" }, // the same broker returns: window resets
@@ -3949,27 +4105,33 @@ test("session host orphan watchdog resolves only after its own broker stays unob
 			if (observation instanceof Error) throw observation;
 			return observation ?? null;
 		},
+		readWorkLease: () => false,
 		graceMs: 20,
 		pollMs: 10,
 	});
-	// One live read, then two accruing polls, then the pinned broker's return at
+	// One live read, then two accruing polls, then the broker's return at
 	// read 4 resets the window, then three consecutive absent polls whose third
 	// crosses the 20ms grace: 7 reads total, never fewer.
 	expect(reads).toBe(7);
 	expect(nowMs).toBe(60);
 });
 
-test("session host orphan watchdog treats a replacement broker as absence because no replacement adopts an existing host", async () => {
+test("session host orphan watchdog lets a replacement broker reset the absence window (#7998)", async () => {
 	let nowMs = 0;
-	// A crashed broker is succeeded by a live replacement that republishes
-	// discovery immediately. Routing for this host died with the original, and
-	// the successor never adopts it, so the successor's publication must not be
-	// read as proof that this host is still reachable.
-	const observations: Record<string, unknown>[] = [
-		{ ownerId: "owner", pid: 1, incarnation: "a" }, // own broker: pins identity
-		{ ownerId: "owner", pid: 2, incarnation: "b" }, // replacement: absence window opens
+	// A killed broker is succeeded by a replacement, including one that reuses the
+	// pid with a new incarnation. The replacement routes through the shared session
+	// index, so it keeps the host alive just like the original.
+	const observations: (Record<string, unknown> | null)[] = [
+		{ ownerId: "owner", pid: 1, incarnation: "a" },
+		null, // original killed: window opens
+		null,
+		{ ownerId: "owner", pid: 2, incarnation: "b" }, // replacement: window resets
 		{ ownerId: "owner", pid: 2, incarnation: "b" },
-		{ ownerId: "owner", pid: 2, incarnation: "b" }, // grace elapses here
+		null, // replacement killed
+		{ ownerId: "owner", pid: 2, incarnation: "c" }, // pid-reusing successor: resets again
+		null,
+		null,
+		null, // grace elapses here
 	];
 	let reads = 0;
 	await watchSessionHostBrokerLiveness({
@@ -3983,23 +4145,41 @@ test("session host orphan watchdog treats a replacement broker as absence becaus
 			reads += 1;
 			return observation ?? null;
 		},
+		readWorkLease: () => false,
 		graceMs: 20,
 		pollMs: 10,
 	});
-	expect(reads).toBe(4);
-	expect(nowMs).toBe(30);
+	expect(reads).toBe(10);
+	expect(nowMs).toBe(90);
 });
 
-test("session host orphan watchdog rejects a pid-reusing successor as its own broker", async () => {
+test("session host orphan watchdog does not exit while a turn holds the work lease (#7998)", async () => {
 	let nowMs = 0;
-	// Same pid, different start time: `incarnation` is what separates a survivor
-	// from a successor that merely landed on the recycled pid.
-	const observations: Record<string, unknown>[] = [
-		{ ownerId: "owner", pid: 7, incarnation: "a" },
-		{ ownerId: "owner", pid: 7, incarnation: "b" },
-		{ ownerId: "owner", pid: 7, incarnation: "b" },
-		{ ownerId: "owner", pid: 7, incarnation: "b" },
-	];
+	let reads = 0;
+	// The broker is gone for good from the first read. The lease is held for the
+	// first 6 polls (a long turn), so the 20ms grace is crossed mid-turn but the
+	// host only exits on the first poll after the lease is released.
+	const leaseHeldUntilRead = 6;
+	await watchSessionHostBrokerLiveness({
+		agentDir: "/unused",
+		now: () => nowMs,
+		sleep: async ms => {
+			nowMs += ms;
+		},
+		readDiscovery: async () => {
+			reads += 1;
+			return null;
+		},
+		readWorkLease: () => reads <= leaseHeldUntilRead,
+		graceMs: 20,
+		pollMs: 10,
+	});
+	expect(reads).toBe(7);
+	expect(nowMs).toBe(60);
+});
+
+test("session host orphan watchdog exits at the grace bound when no work lease is held", async () => {
+	let nowMs = 0;
 	let reads = 0;
 	await watchSessionHostBrokerLiveness({
 		agentDir: "/unused",
@@ -4008,15 +4188,16 @@ test("session host orphan watchdog rejects a pid-reusing successor as its own br
 			nowMs += ms;
 		},
 		readDiscovery: async () => {
-			const observation = observations[reads];
 			reads += 1;
-			return observation ?? null;
+			return null;
 		},
+		readWorkLease: () => false,
 		graceMs: 20,
 		pollMs: 10,
 	});
-	expect(reads).toBe(4);
-	expect(nowMs).toBe(30);
+	// Absent from read 1 (t=0); the grace is crossed at read 3 (t=20).
+	expect(reads).toBe(3);
+	expect(nowMs).toBe(20);
 });
 
 test("startup failure artifacts reject symlink and oversize collisions while accepting byte-identical owner evidence", async () => {
@@ -7389,6 +7570,8 @@ test("broker never signals a PID reused after its lifecycle marker was written",
 			error: {
 				code: "close_refused",
 				message: "Session endpoint is unavailable and its durable process identity could not be verified.",
+				// The stale endpoint never accepted a connection, so no close was sent (#8207).
+				details: { closeDispatched: false },
 			},
 		});
 		expect(await fs.readFile(endpoint, "utf8")).toContain("stale");
