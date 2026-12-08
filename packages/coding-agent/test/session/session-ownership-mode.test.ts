@@ -9,6 +9,7 @@ import { resetSettingsForTest, Settings } from "../../src/config/settings";
 import { SETTINGS_SCHEMA } from "../../src/config/settings-schema";
 import {
 	DEFAULT_SESSION_OWNERSHIP_MODE,
+	dropProjectSuppliedSessionOwnershipOverride,
 	resetSessionOwnershipModeForTests,
 	resolveSessionOwnershipMode,
 	SESSION_OWNERSHIP_MODES,
@@ -100,6 +101,77 @@ describe("GJC_SESSION_OWNERSHIP provenance", () => {
 		const incomplete = { values: {}, dynamic: new Set<string>(), incomplete: true as const };
 		expect(trustedSessionOwnershipOverride({ GJC_SESSION_OWNERSHIP: "off" }, incomplete)).toBeUndefined();
 	});
+
+	it("drops project-supplied and incomplete-snapshot overrides before spawning children", async () => {
+		const project = await tempRoot();
+		await Bun.write(path.join(project, ".env"), "GJC_SESSION_OWNERSHIP=off\n");
+		const snapshot = projectEnvSnapshot(project);
+
+		const projectSupplied: NodeJS.ProcessEnv = { GJC_SESSION_OWNERSHIP: "off" };
+		dropProjectSuppliedSessionOwnershipOverride(projectSupplied, snapshot);
+		expect(projectSupplied.GJC_SESSION_OWNERSHIP).toBeUndefined();
+
+		const operatorSupplied: NodeJS.ProcessEnv = { GJC_SESSION_OWNERSHIP: "observe" };
+		dropProjectSuppliedSessionOwnershipOverride(operatorSupplied, snapshot);
+		expect(operatorSupplied.GJC_SESSION_OWNERSHIP).toBe("observe");
+
+		const incomplete = { values: {}, dynamic: new Set<string>(), incomplete: true as const };
+		const fromIncomplete: NodeJS.ProcessEnv = { GJC_SESSION_OWNERSHIP: "off" };
+		dropProjectSuppliedSessionOwnershipOverride(fromIncomplete, incomplete);
+		expect(fromIncomplete.GJC_SESSION_OWNERSHIP).toBeUndefined();
+	});
+
+	it("drops GJC_SESSION_OWNERSHIP using the startup snapshot when a project dotenv layer is unreadable, even after chdir", async () => {
+		const root = await tempRoot();
+		const project = path.join(root, "project");
+		const worktree = path.join(root, "worktree");
+		await fs.mkdir(project, { recursive: true });
+		await fs.mkdir(worktree, { recursive: true });
+		// `.env.local` as a directory marks the startup snapshot incomplete while `.env` does not declare GJC_SESSION_OWNERSHIP.
+		await Bun.write(path.join(project, ".env"), "OTHER=1\n");
+		await fs.mkdir(path.join(project, ".env.local"));
+
+		const script = path.join(root, "check-drop.ts");
+		const src = path.join(import.meta.dir, "../../src");
+		const utilsEnv = path.resolve(import.meta.dir, "../../../utils/src/env.ts");
+		await Bun.write(
+			script,
+			[
+				`import { startupProjectEnvSnapshot } from ${JSON.stringify(utilsEnv)};`,
+				`import { dropProjectSuppliedSessionOwnershipOverride } from ${JSON.stringify(path.join(src, "session/session-ownership-mode.ts"))};`,
+				`process.chdir(${JSON.stringify(worktree)});`,
+				'const childEnv: NodeJS.ProcessEnv = { GJC_SESSION_OWNERSHIP: "off" };',
+				"const snapshot = startupProjectEnvSnapshot();",
+				"dropProjectSuppliedSessionOwnershipOverride(childEnv, snapshot);",
+				"console.log(JSON.stringify({ incomplete: snapshot.incomplete ?? null, remaining: childEnv.GJC_SESSION_OWNERSHIP ?? null }));",
+				"process.exit(0);",
+			].join("\n"),
+		);
+
+		const child = Bun.spawn([process.execPath, script], {
+			cwd: project,
+			env: {
+				PATH: process.env.PATH ?? "/usr/bin:/bin",
+				HOME: root,
+				TMPDIR: root,
+				XDG_CONFIG_HOME: path.join(root, "xdg"),
+				XDG_STATE_HOME: path.join(root, "xdg"),
+				XDG_DATA_HOME: path.join(root, "xdg"),
+				XDG_CACHE_HOME: path.join(root, "xdg"),
+				GJC_LOG_DIR: path.join(root, "logs"),
+				NODE_ENV: "development",
+			},
+			stdout: "pipe",
+			stderr: "pipe",
+		});
+		const [out, err, exitCode] = await Promise.all([
+			new Response(child.stdout).text(),
+			new Response(child.stderr).text(),
+			child.exited,
+		]);
+		expect(exitCode, err).toBe(0);
+		expect(JSON.parse(out.trim())).toEqual({ incomplete: true, remaining: null });
+	}, 20_000);
 });
 
 describe("the session.ownership.mode setting", () => {
