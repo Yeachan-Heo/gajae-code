@@ -88,6 +88,7 @@ describe("LSP lifecycle cleanup", () => {
 		try {
 			const markerPath = path.join(tempDir.path(), "postmortem-ran.txt");
 			const lspClientPath = path.resolve(import.meta.dir, "../src/lsp/client.ts");
+			const readyLine = "READY\n";
 			const script = `
 					import * as fs from "node:fs";
 					import { postmortem } from "@gajae-code/utils";
@@ -98,7 +99,7 @@ describe("LSP lifecycle cleanup", () => {
 						fs.writeFileSync(${JSON.stringify(markerPath)}, "flushed");
 					});
 
-					process.stdout.write("READY\\n");
+					process.stdout.write(${JSON.stringify(readyLine)});
 					setInterval(() => {}, 10_000);
 				`;
 			const child = Bun.spawn([process.execPath, "-e", script], {
@@ -109,12 +110,13 @@ describe("LSP lifecycle cleanup", () => {
 			const reader = child.stdout.getReader();
 			const decoder = new TextDecoder();
 			let stdout = "";
-			while (!stdout.includes("READY\n")) {
+			while (!stdout.includes(readyLine)) {
 				const { value, done } = await reader.read();
 				if (done) break;
 				stdout += decoder.decode(value, { stream: true });
 			}
 			reader.releaseLock();
+			expect(stdout).toContain(readyLine);
 
 			child.kill(signal);
 			const exitCode = await child.exited;
