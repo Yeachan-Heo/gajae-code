@@ -400,6 +400,9 @@ export async function runFreshAudit(
 		promptTemplates: [],
 		trustedPromptOnly: true,
 		extensions: [freshAuditWorkspaceGuard(cwd)],
+		// The guard checks each path the critic names, not every entry a recursive find walks; a
+		// workspace symlink to a network share must not be stat'ed through.
+		findSkipsSymlinks: true,
 		...(attachments.length > 0 ? { taskImages: attachments } : {}),
 		// A private registry keeps the critic out of the process-wide IRC roster, so no
 		// live agent (including the audited one) can message or list it.
@@ -517,7 +520,7 @@ export function renderFreshAuditMarkdown(result: FreshAuditResult): string {
 	const lines = [
 		`**Verdict: ${verdict.verdict}** (isolated critic, premise-audit)`,
 		"",
-		`Artifact: \`${artifact}\` (evidence sha256 \`${record.bundleHash.slice(0, 16)}\`)`,
+		`Artifact: \`${artifact}\` (evidence sha256 \`${record.evidenceHash.slice(0, 16)}\`)`,
 		record.model.substitution
 			? `Model: ${record.model.substitution.effective} (substituted for ${record.model.substitution.requested})`
 			: `Model chain: ${record.model.requested.join(" > ")}`,

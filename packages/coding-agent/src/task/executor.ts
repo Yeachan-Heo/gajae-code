@@ -449,6 +449,8 @@ export interface ExecutorOptions {
 	forkContextSeed?: ForkContextSeed;
 	/** Inline extensions registered on the child session (e.g. caller-owned `tool_call` guards). */
 	extensions?: ExtensionFactory[];
+	/** The child's `find` leaves symlinks out of its results instead of classifying them by their targets' metadata. */
+	findSkipsSymlinks?: boolean;
 	/** Images attached to the initial task prompt. Ignored for resume and message runs. */
 	taskImages?: ImageContent[];
 	/**
@@ -2271,6 +2273,7 @@ export async function runSubprocessOnce(options: ExecutorOptions): Promise<Singl
 					forkContextSeed,
 					agentRegistry,
 					...(options.extensions ? { extensions: options.extensions } : {}),
+					...(options.findSkipsSymlinks ? { findSkipsSymlinks: true } : {}),
 					...(options.trustedPromptOnly
 						? { rules: [], disableExtensionDiscovery: true, loadGjcPlugins: false }
 						: {}),

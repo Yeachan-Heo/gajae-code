@@ -36,6 +36,7 @@ import {
 } from "./evidence";
 import {
 	abandonRestartCleanup,
+	captureRestartTargets,
 	completeRestartCleanup,
 	type FreshAuditRestartCleanupIntent,
 	prepareRestartCleanup,
@@ -305,6 +306,8 @@ async function restartFromAuditExclusive(
 	assertFreshAuditSessionIdentity(session, identity);
 	assertAuditRecordedHere(session, record, sourceArtifact);
 
+	// Captured before the switch: a run started in the previous session from here on is never closed.
+	const targets = await captureRestartTargets(cwd, previousSessionId);
 	const switched = await session.newSession(previousSessionFile ? { parentSession: previousSessionFile } : undefined);
 	if (!switched) return undefined;
 
@@ -315,13 +318,17 @@ async function restartFromAuditExclusive(
 	try {
 		const identity = captureFreshAuditSessionIdentity(session);
 		// Recorded before the seed: it commits with the seed, so a crash from here on cannot strand the old runs.
-		intent = await prepareRestartCleanup({
-			cwd,
-			sourceSessionId: previousSessionId,
-			sourceArtifact,
-			successorSessionId: identity.sessionId,
-			successorSessionFile: identity.sessionFile,
-		});
+		intent =
+			targets === undefined
+				? undefined
+				: await prepareRestartCleanup({
+						cwd,
+						sourceSessionId: previousSessionId,
+						sourceArtifact,
+						successorSessionId: identity.sessionId,
+						successorSessionFile: identity.sessionFile,
+						runs: targets,
+					});
 		// Same bytes, so the record and its bundle hash stay verifiable in the new session.
 		artifact = await persistFreshAuditRecord(session, record, {
 			identity,

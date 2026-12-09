@@ -316,6 +316,11 @@ export interface ToolSession {
 	bashAllowedPrefixes?: string[];
 	/** Restriction policy for sessions that deliberately expose a narrow bash surface. */
 	bashRestrictionProfile?: BashRestrictionProfile;
+	/**
+	 * `find` leaves symlinks out of its results instead of classifying each one
+	 * by its target's metadata.
+	 */
+	findSkipsSymlinks?: boolean;
 	/** Process-local master capability injected into direct Bash children only. */
 	getMasterBashCapability?: () => string | undefined;
 	/** Stable master lineage identity used across session switches and branches. */

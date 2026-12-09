@@ -326,6 +326,29 @@ describe("fresh-audit evidence bundle", () => {
 		expect(JSON.stringify(trace)).not.toContain("PRIVATE_OUTPUT");
 	});
 
+	it("bounds a huge user command and keeps the trace within its size budget", () => {
+		const command = `echo ${"c".repeat(400_000)}`;
+		const trace = extractTrace([
+			...sampleEntries(),
+			entry({
+				role: "bashExecution",
+				command,
+				output: "done",
+				exitCode: 0,
+				cancelled: false,
+				truncated: false,
+				timestamp: 7,
+			} as AgentMessage),
+		]);
+		const last = trace.entries.at(-1);
+		if (last?.kind !== "user_bash") throw new Error("expected the command last");
+		expect(last.command.length).toBeLessThan(2_100);
+		expect(last.command.startsWith("echo ")).toBe(true);
+		expect(last.commandTruncatedChars).toBeGreaterThan(390_000);
+		expect(trace.entries).toHaveLength(4);
+		expect(JSON.stringify(trace.entries).length).toBeLessThan(120_000);
+	});
+
 	it("bounds huge arguments and results and records a call that never returned", () => {
 		const big = "x".repeat(50_000);
 		const trace = extractTrace([
@@ -599,6 +622,16 @@ describe("fresh-audit evidence bundle", () => {
 		const b = build({ ...input, sessionId: "s2", userFocus: "check the premise" });
 		expect(b.evidenceHash).toBe(a.evidenceHash);
 		expect(b.bundleHash).not.toBe(a.bundleHash);
+	});
+
+	it("bounds the user focus and records how much was cut", () => {
+		const input = { cwd: "/work", entries: sampleEntries(), workspace: NOT_GIT, artifactPaths: [] };
+		const { bundle } = build({ ...input, sessionId: "s1", userFocus: `  ${"f".repeat(10_000)}  ` });
+		expect(bundle.userFocus).toBe("f".repeat(4_000));
+		expect(bundle.userFocusTruncatedChars).toBe(6_000);
+		expect(build({ ...input, sessionId: "s1", userFocus: "short" }).bundle).not.toHaveProperty(
+			"userFocusTruncatedChars",
+		);
 	});
 
 	it("hashes a bundle identically after a JSON round-trip, even with undefined array items", () => {

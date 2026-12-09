@@ -16,6 +16,7 @@ import {
 	isolateCriticForPremiseAudit,
 	loadFreshAuditRecord,
 	parseFreshAuditArgs,
+	renderFreshAuditMarkdown,
 	runFreshAudit,
 } from "../../src/fresh-audit/audit";
 import {
@@ -373,6 +374,18 @@ describe("/fresh-audit runtime", () => {
 		expect(auditEntries(ctx.session).map(entry => entry.artifact)).toEqual([result.artifact]);
 		const loaded = await loadFreshAuditRecord(ctx.session, result.artifact);
 		expect(loaded.bundleHash).toBe(result.record.bundleHash);
+	});
+
+	it("labels the evidence hash, not the full bundle hash, as the evidence sha256", async () => {
+		const result = await runFreshAudit(ctx.session, {
+			focus: "check the premise",
+			runCritic: recordingRunner().runner,
+			resolveCritic: async () => forkAllowedCritic(),
+		});
+		expect(result.record.evidenceHash).not.toBe(result.record.bundleHash);
+		const rendered = renderFreshAuditMarkdown(result);
+		expect(rendered).toContain(`evidence sha256 \`${result.record.evidenceHash.slice(0, 16)}\``);
+		expect(rendered).not.toContain(result.record.bundleHash.slice(0, 16));
 	});
 
 	it("keeps delimiter-bearing evidence and focus inside their blocks", async () => {
@@ -1357,6 +1370,86 @@ describe("restart cleanup interrupted by a crash", () => {
 		]);
 	}, 30_000);
 
+	it("never closes a run started while the restart switches sessions", async () => {
+		const newSession = own.session.newSession.bind(own.session);
+		let started = false;
+		vi.spyOn(own.session, "newSession").mockImplementation(async options => {
+			// The superseded run is closed by hand and a new one starts before the switch completes.
+			expect(
+				(await runNativeStateCommand(["clear", "--mode", "ralplan", "--session-id", sourceId], cwd)).status,
+			).toBe(0);
+			await Bun.sleep(5);
+			expect(
+				(
+					await runNativeStateCommand(
+						[
+							"write",
+							"--mode",
+							"ralplan",
+							"--session-id",
+							sourceId,
+							"--input",
+							JSON.stringify({ active: true, current_phase: "planner" }),
+						],
+						cwd,
+					)
+				).status,
+			).toBe(0);
+			started = true;
+			return newSession(options);
+		});
+		const restarted = await restartFromAuditArtifact(own.session, artifact);
+		vi.restoreAllMocks();
+		expect(started).toBe(true);
+		expect(restarted?.superseded).toEqual([]);
+		expect(restarted?.failed).toEqual([
+			expect.objectContaining({
+				skill: "ralplan",
+				kind: "unconfirmed",
+				error: expect.stringContaining("written after"),
+			}),
+		]);
+		expect(await liveSkills(sourceId)).toEqual(["ralplan"]);
+	}, 30_000);
+
+	for (const projection of ["inactive", "absent"] as const) {
+		it(`reports an active ralplan mode state whose projection is ${projection} instead of skipping it`, async () => {
+			const statePath = modeStatePath(cwd, sourceId, "ralplan");
+			expect(
+				(await runNativeStateCommand(["clear", "--mode", "ralplan", "--session-id", sourceId], cwd)).status,
+			).toBe(0);
+			// `gjc ralplan` persists its mode state; its best-effort projection never lands.
+			const sync = vi.spyOn(activeStateModule, "syncSkillActiveState").mockResolvedValue(undefined);
+			try {
+				expect((await runNativeRalplanCommand(["--session-id", sourceId, "a plan"], cwd)).status).toBe(0);
+			} finally {
+				sync.mockRestore();
+			}
+			if (projection === "absent") {
+				const stateDir = path.dirname(statePath);
+				fs.rmSync(path.join(stateDir, "active"), { recursive: true, force: true });
+				fs.rmSync(getSkillActiveStatePaths(cwd, sourceId).sessionPath, { force: true });
+				expect((await activeStateModule.readVisibleSkillActiveStateWithStatus(cwd, sourceId)).status).toBe(
+					"absent",
+				);
+			}
+			expect(await liveSkills(sourceId)).toEqual([]);
+			const active = await Bun.file(statePath).text();
+			expect(JSON.parse(active).active).toBe(true);
+
+			const restarted = await restartFromAuditArtifact(own.session, artifact);
+			expect(restarted?.superseded).toEqual([]);
+			expect(restarted?.failed).toEqual([
+				expect.objectContaining({
+					skill: "ralplan",
+					kind: "unconfirmed",
+					error: expect.stringContaining("has no active-state entry"),
+				}),
+			]);
+			expect(await Bun.file(statePath).text()).toBe(active);
+		}, 30_000);
+	}
+
 	it("leaves a run started between the target check and the clear open", async () => {
 		const runNative = stateRuntimeModule.runNativeStateCommand;
 		let raced = false;
@@ -1866,6 +1959,7 @@ describe("/fresh-audit through the real task executor", () => {
 		expect(child.parentHindsightSessionState).toBeUndefined();
 		expect(child.agentRegistry).toBeInstanceOf(AgentRegistry);
 		expect(child.agentRegistry).not.toBe(AgentRegistry.global());
+		expect(child.findSkipsSymlinks).toBe(true);
 		expect(child.toolNames).toBeDefined();
 		for (const tool of child.toolNames ?? []) {
 			expect(["read", "search", "find", "ast_grep", "yield"]).toContain(tool);

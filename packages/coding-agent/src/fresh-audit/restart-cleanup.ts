@@ -71,6 +71,12 @@ export interface SupersedeTarget {
 	activatedAt?: string;
 	/** `modeStateDigest` of the run's mode state when the restart began. */
 	stateSha256?: string;
+	/**
+	 * The mode state is active but no active-state entry projects it (the
+	 * workflow's best-effort projection was never written). Such a run cannot be
+	 * bound to a generation, so it is reported while it stays active, never closed.
+	 */
+	unprojected?: true;
 }
 
 /**
@@ -344,7 +350,30 @@ export async function supersedeActiveWorkflows(
 			reason: `superseded by restart from audit ${sourceArtifact}`,
 		});
 	}
+	if (targets === "unknown") return outcome;
+	for (const target of targets) {
+		if (!target.unprojected || live.some(entry => entry.skill === target.skill)) continue;
+		// Already reported as a run the snapshot could not rule out.
+		if (outcome.failed.some(failure => failure.skill === target.skill)) continue;
+		if (!(await modeStateMayBeActive(cwd, sessionId, target.skill))) continue;
+		outcome.failed.push({
+			skill: target.skill,
+			sessionId,
+			error: "its mode state is active but has no active-state entry, so the run cannot be identified and was left open; close it if it is the superseded run",
+			kind: "unconfirmed",
+		});
+	}
 	return outcome;
+}
+
+/** True when the mode state of `skill` is active, or cannot be read and so may be. */
+async function modeStateMayBeActive(cwd: string, sessionId: string, skill: SupersededSkill): Promise<boolean> {
+	try {
+		const read = await readExistingStateForMutation(modeStatePath(cwd, sessionId, skill));
+		return read.kind === "corrupt" || (read.kind === "valid" && read.value.active === true);
+	} catch {
+		return true;
+	}
 }
 
 /**
@@ -402,9 +431,38 @@ async function clearAlreadyRecorded(cwd: string, sessionId: string, skill: Super
 }
 
 /**
+ * The runs a restart supersedes, captured before it switches sessions so a run
+ * started after that is never among them. Returns undefined when the session
+ * holds no workflow state, so there is nothing a crash could leave open, and
+ * `unknown` when the state cannot be read: it may hold runs, but none can be
+ * identified, so nothing is closed (never "all").
+ */
+export async function captureRestartTargets(
+	cwd: string,
+	sessionId: string,
+): Promise<SupersedeTarget[] | "unknown" | undefined> {
+	try {
+		const digests = await modeStateDigests(cwd, sessionId);
+		const read = await readVisibleSkillActiveStateWithStatus(cwd, sessionId);
+		if (read.status === "failed") return "unknown";
+		const targets = read.status === "absent" ? [] : supersedeTargets(listActiveSkills(read.state), digests);
+		// A workflow may persist its mode state and lose the best-effort projection that names the run.
+		for (const skill of SUPERSEDED_ON_RESTART) {
+			if (targets.some(target => target.skill === skill)) continue;
+			if (!(await modeStateMayBeActive(cwd, sessionId, skill))) continue;
+			const stateSha256 = digests.get(skill);
+			targets.push({ skill, ...(stateSha256 ? { stateSha256 } : {}), unprojected: true });
+		}
+		if (read.status === "absent" && targets.length === 0) return undefined;
+		return targets;
+	} catch {
+		return "unknown";
+	}
+}
+
+/**
  * Record, before the successor's seed is committed, the cleanup the restart
- * owes `sourceSessionId`. Returns undefined when that session holds no
- * workflow state, so there is nothing a crash could leave open.
+ * owes `sourceSessionId` for the runs {@link captureRestartTargets} found.
  */
 export async function prepareRestartCleanup(input: {
 	cwd: string;
@@ -412,16 +470,9 @@ export async function prepareRestartCleanup(input: {
 	sourceArtifact: string;
 	successorSessionId: string;
 	successorSessionFile: string | undefined;
-}): Promise<FreshAuditRestartCleanupIntent | undefined> {
-	const { cwd, sourceSessionId, successorSessionId } = input;
-	// State that cannot be read may hold runs, but none can be identified: record that, never "all".
-	let runs: SupersedeTarget[] | "unknown" = "unknown";
-	try {
-		const digests = await modeStateDigests(cwd, sourceSessionId);
-		const read = await readVisibleSkillActiveStateWithStatus(cwd, sourceSessionId);
-		if (read.status === "absent") return undefined;
-		if (read.status !== "failed") runs = supersedeTargets(listActiveSkills(read.state), digests);
-	} catch {}
+	runs: SupersedeTarget[] | "unknown";
+}): Promise<FreshAuditRestartCleanupIntent> {
+	const { cwd, sourceSessionId, successorSessionId, runs } = input;
 	const intent: FreshAuditRestartCleanupIntent = {
 		version: 1,
 		kind: "fresh_audit_restart_cleanup",

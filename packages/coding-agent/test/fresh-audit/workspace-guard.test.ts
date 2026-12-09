@@ -9,6 +9,8 @@ import { ExtensionToolWrapper } from "../../src/extensibility/extensions/wrapper
 import { Type } from "../../src/extensibility/typebox";
 import { checkFreshAuditToolCall, freshAuditWorkspaceGuard } from "../../src/fresh-audit/workspace-guard";
 import { SessionManager } from "../../src/session/session-manager";
+import { FindTool } from "../../src/tools/find";
+import type { ToolSession } from "../../src/tools/index";
 import { EventBus } from "../../src/utils/event-bus";
 
 const canSymlink = (() => {
@@ -48,6 +50,28 @@ beforeEach(() => {
 
 afterEach(() => {
 	fs.rmSync(base, { recursive: true, force: true });
+});
+
+async function findPaths(cwd: string, skipSymlinks: boolean, limit?: number): Promise<string[]> {
+	const tool = new FindTool({ cwd, findSkipsSymlinks: skipSymlinks } as unknown as ToolSession);
+	const result = await tool.execute("find", { paths: ["**/*"], ...(limit ? { limit } : {}) });
+	return (result.details?.files ?? []).map(file => file.replaceAll("\\", "/"));
+}
+
+describe("the audit's find", () => {
+	it.skipIf(!canSymlink)("leaves symlinks out instead of classifying them by their target", async () => {
+		// Classified by its target, a link to an outside file is listed as a file.
+		expect(await findPaths(root, false)).toContain("secret-link.txt");
+		expect(await findPaths(root, true)).toEqual(["src/a.ts"]);
+	});
+
+	it("does not let directories use up the limit", async () => {
+		fs.mkdirSync(path.join(root, "newer-a"));
+		fs.mkdirSync(path.join(root, "newer-b"));
+		const old = new Date(Date.now() - 60_000);
+		fs.utimesSync(path.join(root, "src", "a.ts"), old, old);
+		expect(await findPaths(root, true, 1)).toEqual(["src/a.ts"]);
+	});
 });
 
 describe("checkFreshAuditToolCall", () => {

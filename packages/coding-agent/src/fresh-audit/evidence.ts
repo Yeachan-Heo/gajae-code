@@ -32,6 +32,8 @@ const MAX_TRACE_TOTAL_CHARS = 120_000;
 const MAX_ARGUMENT_STRING_CHARS = 600;
 const MAX_ARGUMENT_JSON_CHARS = 2_000;
 const MAX_RESULT_CHARS = 1_500;
+const MAX_COMMAND_CHARS = 2_000;
+const MAX_FOCUS_CHARS = 4_000;
 const MAX_GIT_STATUS_CHARS = 20_000;
 const MAX_GIT_DIFF_CHARS = 60_000;
 const MAX_ARTIFACT_PATHS = 40;
@@ -167,6 +169,7 @@ export interface FreshAuditToolCallEntry {
 export interface FreshAuditUserCommandEntry {
 	kind: "user_bash" | "user_python";
 	command: string;
+	commandTruncatedChars?: number;
 	exitCode: number | null;
 	output: string;
 	truncatedChars?: number;
@@ -231,6 +234,7 @@ export interface FreshAuditEvidenceBundle {
 	cwd: string;
 	/** Optional user-provided focus hint; never orchestrator framing. */
 	userFocus?: string;
+	userFocusTruncatedChars?: number;
 	userRequests: { entries: FreshAuditUserRequest[]; omitted: number };
 	trace: { entries: FreshAuditTraceEntry[]; total: number; omitted: number };
 	workspace: FreshAuditWorkspaceState;
@@ -564,9 +568,14 @@ export function extractTrace(entries: readonly SessionEntry[]): FreshAuditEviden
 			// `!!` / `$$` commands are kept out of every model's context; the critic is no exception.
 			if (message.excludeFromContext) continue;
 			const bounded = truncateHeadTail(message.output, MAX_RESULT_CHARS);
+			const command = truncateHeadTail(
+				message.role === "bashExecution" ? message.command : message.code,
+				MAX_COMMAND_CHARS,
+			);
 			all.push({
 				kind: message.role === "bashExecution" ? "user_bash" : "user_python",
-				command: message.role === "bashExecution" ? message.command : message.code,
+				command: command.text,
+				...(command.truncatedChars ? { commandTruncatedChars: command.truncatedChars } : {}),
 				exitCode: message.exitCode ?? null,
 				output: bounded.text,
 				...(bounded.truncatedChars ? { truncatedChars: bounded.truncatedChars } : {}),
@@ -579,7 +588,7 @@ export function extractTrace(entries: readonly SessionEntry[]): FreshAuditEviden
 	let size = 0;
 	for (let index = all.length - 1; index >= 0 && kept.length < MAX_TRACE_ENTRIES; index--) {
 		const entrySize = canonicalJson(all[index]).length;
-		if (kept.length > 0 && size + entrySize > MAX_TRACE_TOTAL_CHARS) break;
+		if (size + entrySize > MAX_TRACE_TOTAL_CHARS) break;
 		kept.push(all[index]);
 		size += entrySize;
 	}
@@ -978,12 +987,14 @@ export function buildEvidenceBundle(input: BuildEvidenceBundleInput): {
 			},
 		};
 	}
-	const focus = input.userFocus?.trim();
+	const trimmedFocus = input.userFocus?.trim();
+	const focus = trimmedFocus ? truncateChars(trimmedFocus, MAX_FOCUS_CHARS) : undefined;
 	const bundle: FreshAuditEvidenceBundle = {
 		schema: FRESH_AUDIT_BUNDLE_SCHEMA,
 		sessionId: input.sessionId,
 		cwd: input.cwd,
-		...(focus ? { userFocus: focus } : {}),
+		...(focus ? { userFocus: focus.text } : {}),
+		...(focus?.truncatedChars ? { userFocusTruncatedChars: focus.truncatedChars } : {}),
 		userRequests,
 		trace,
 		workspace: input.workspace,
