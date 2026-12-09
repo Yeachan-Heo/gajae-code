@@ -476,10 +476,15 @@ export function extractUserRequests(entries: readonly SessionEntry[]): {
  */
 export function extractEveryUserRequest(entries: readonly SessionEntry[]): FreshAuditUserRequestDraft[] {
 	const all: FreshAuditUserRequestDraft[] = [];
+	let seenMessage = false;
 	for (const entry of entries) {
 		// Custom messages persist as `custom_message` entries, not message entries.
 		if (entry.type === "custom_message") {
-			if (entry.customType !== FRESH_AUDIT_RESTART_MESSAGE_TYPE) continue;
+			// A restart writes its seed as the new session's first message, and extensions cannot send
+			// this type at all; a seed anywhere else did not come from a restart and carries nothing.
+			const isSeed = entry.customType === FRESH_AUDIT_RESTART_MESSAGE_TYPE && !seenMessage;
+			seenMessage = true;
+			if (!isSeed) continue;
 			for (const request of carriedRequests(entry.details)) {
 				const bounded = truncateChars(request.text, MAX_USER_REQUEST_CHARS);
 				const truncatedChars = (request.truncatedChars ?? 0) + (bounded.truncatedChars ?? 0);
@@ -494,6 +499,7 @@ export function extractEveryUserRequest(entries: readonly SessionEntry[]): Fresh
 			continue;
 		}
 		if (entry.type !== "message") continue;
+		seenMessage = true;
 		const message = entry.message;
 		if (message.role !== "user" || message.synthetic) continue;
 		const { text, images } = splitContent(message.content);

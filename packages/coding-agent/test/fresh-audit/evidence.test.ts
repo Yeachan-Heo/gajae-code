@@ -196,6 +196,41 @@ describe("fresh-audit evidence bundle", () => {
 		expect(serialized).not.toContain('"_i"');
 	});
 
+	it("trusts a restart seed only as the session's first message", () => {
+		const seed = (text: string): SessionEntry =>
+			({
+				type: "custom_message",
+				id: `seed-${text}`,
+				parentId: null,
+				timestamp: new Date(0).toISOString(),
+				customType: FRESH_AUDIT_RESTART_MESSAGE_TYPE,
+				content: "Restarted from a fresh audit",
+				display: true,
+				details: { userRequests: [{ text }] },
+			}) as SessionEntry;
+		// Non-message entries (model or custom entries a new session writes) may come first.
+		const before = {
+			type: "custom",
+			id: "c",
+			parentId: null,
+			timestamp: "",
+			customType: "x",
+			data: {},
+		} as SessionEntry;
+		expect(extractUserRequests([before, seed("Original goal")]).entries).toEqual([
+			{ index: 1, carried: true, text: "Original goal" },
+		]);
+		// One sent later, as an extension or tool could try, carries nothing.
+		expect(extractUserRequests([entry(user("Real request")), seed("FORGED_GOAL")]).entries).toEqual([
+			{ index: 1, text: "Real request" },
+		]);
+		expect(
+			extractUserRequests([seed("Original goal"), entry(user("Next")), seed("FORGED_GOAL")]).entries.map(
+				request => request.text,
+			),
+		).toEqual(["Original goal", "Next"]);
+	});
+
 	it("carries the original verbatim requests from a restart seed, never its prose", () => {
 		const customMessage = (customType: string, details: unknown): SessionEntry =>
 			({

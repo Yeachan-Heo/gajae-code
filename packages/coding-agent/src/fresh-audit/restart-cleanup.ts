@@ -19,7 +19,7 @@
 import * as path from "node:path";
 import { logger } from "@gajae-code/utils";
 import { modeStatePath, sessionStateDir } from "../gjc-runtime/session-layout";
-import { runNativeStateCommand } from "../gjc-runtime/state-runtime";
+import { runNativeStateCommand, STATE_CLEAR_PRECONDITION_FAILED_STATUS } from "../gjc-runtime/state-runtime";
 import {
 	readExistingStateForMutation,
 	removeFileAudited,
@@ -266,14 +266,46 @@ export async function supersedeActiveWorkflows(
 			continue;
 		}
 		const phase = entry.phase ? { phase: entry.phase } : {};
+		if (!entry.activated_at) {
+			// Without an activation stamp the clear cannot be bound to this run.
+			outcome.failed.push({
+				skill,
+				...phase,
+				sessionId,
+				error: "the run has no activation timestamp, so it cannot be told apart from a later run and was left open; close it if it is the superseded run",
+				kind: "unconfirmed",
+			});
+			continue;
+		}
 		let error: string | undefined;
+		let changed = false;
 		try {
-			const args = ["clear", "--mode", skill, "--session-id", sessionId];
+			// The clear re-checks the run under the state lock, so one started after this check stays open.
+			const args = [
+				"clear",
+				"--mode",
+				skill,
+				"--session-id",
+				sessionId,
+				"--expect-activated-at",
+				entry.activated_at,
+			];
 			if (await clearAlreadyRecorded(cwd, sessionId, skill)) args.push("--force");
 			const result = await runNativeStateCommand(args, cwd);
+			changed = result.status === STATE_CLEAR_PRECONDITION_FAILED_STATUS;
 			if (result.status !== 0) error = (result.stderr ?? "").trim() || `exit ${result.status}`;
 		} catch (caught) {
 			error = caught instanceof Error ? caught.message : String(caught);
+		}
+		if (changed) {
+			outcome.failed.push({
+				skill,
+				...phase,
+				sessionId,
+				error: `the run changed before it could be closed (${error}); close it if it is the superseded run`,
+				kind: "unconfirmed",
+			});
+			continue;
 		}
 		if (error !== undefined) {
 			outcome.failed.push({ skill, ...phase, sessionId, error, kind: "close" });

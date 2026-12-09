@@ -380,6 +380,7 @@ import {
 	type SkillWarning,
 } from "../extensibility/skills";
 import { expandSlashCommand, type FileSlashCommand } from "../extensibility/slash-commands";
+import { FRESH_AUDIT_RESTART_MESSAGE_TYPE } from "../fresh-audit/evidence";
 import {
 	FRESH_AUDIT_RESTART_INTERRUPTED_MESSAGE_TYPE,
 	type FreshAuditRestartCleanupIntent,
@@ -20442,6 +20443,10 @@ export class AgentSession {
 	): Promise<void> {
 		this.#assertRecoveryHydrationPromoted();
 		this.#assertExternalSessionIngress();
+		// Its details are read back as the user's own requests by later audits.
+		if (options?.origin === "external" && message.customType === FRESH_AUDIT_RESTART_MESSAGE_TYPE) {
+			throw new Error(`Custom message type ${FRESH_AUDIT_RESTART_MESSAGE_TYPE} is reserved for restart from audit.`);
+		}
 		const appMessage: CustomMessage<T> = {
 			role: "custom",
 			customType: message.customType,

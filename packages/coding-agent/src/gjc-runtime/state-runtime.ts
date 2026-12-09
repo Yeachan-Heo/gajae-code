@@ -123,6 +123,12 @@ export interface StateCommandResult {
 const SKILL_ACTIVE_STATE_FILE = "skill-active-state.json";
 const KNOWN_MODES: readonly string[] = CANONICAL_GJC_WORKFLOW_SKILLS;
 
+/**
+ * Exit status of `gjc state clear --expect-activated-at` when the live run is
+ * not the expected one; nothing was changed.
+ */
+export const STATE_CLEAR_PRECONDITION_FAILED_STATUS = 3;
+
 class StateCommandError extends CommandError {
 	constructor(exitStatus: number, message: string) {
 		super(exitStatus, message);
@@ -1763,9 +1769,29 @@ async function handleClear(args: readonly string[], cwd: string): Promise<StateC
 
 	const filePath = modeStateFile(cwd, mode, sessionId);
 	const forced = hasFlag(args, "--force");
+	const expectedActivatedAt = hasFlag(args, "--expect-activated-at")
+		? flagValue(args, "--expect-activated-at")?.trim()
+		: undefined;
+	if (hasFlag(args, "--expect-activated-at") && !expectedActivatedAt)
+		throw new StateCommandError(2, "--expect-activated-at requires the activation timestamp of the run to clear");
 	return await withWorkflowStateLock(
 		filePath,
 		async () => {
+			// Compared under the lock every write of this mode takes, so a run started after the
+			// caller looked cannot be cleared in its place.
+			if (expectedActivatedAt) {
+				const live = listActiveSkills(await readVisibleSkillActiveState(cwd, sessionId)).find(
+					entry => entry.skill === mode,
+				);
+				if (live?.activated_at !== expectedActivatedAt) {
+					throw new StateCommandError(
+						STATE_CLEAR_PRECONDITION_FAILED_STATUS,
+						live
+							? `the live ${mode} run was activated at ${live.activated_at || "an unknown time"}, not ${expectedActivatedAt}; left unchanged`
+							: `no live ${mode} run; nothing was cleared`,
+					);
+				}
+			}
 			const existingRead = await readExistingStateForMutation(filePath);
 			if (existingRead.kind === "corrupt" && !forced) {
 				throw new StateCommandError(
