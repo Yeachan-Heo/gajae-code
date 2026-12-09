@@ -26,7 +26,7 @@ import { formatFullOutputReference, type OutputMeta } from "./output-meta";
 import {
 	formatPathRelativeToCwd,
 	hasGlobPathChars,
-	normalizePathLikeInput,
+	normalizeFindPathInput,
 	parseFindPattern,
 	partitionExistingPaths,
 	resolveExplicitFindPatterns,
@@ -171,7 +171,7 @@ export class FindTool implements AgentTool<typeof findSchema, FindToolDetails> {
 		return untilAborted(signal, async () => {
 			const formatScopePath = (targetPath: string): string => formatPathRelativeToCwd(targetPath, this.session.cwd);
 			validateFindPathInputs(paths);
-			const rawPatterns = paths.map(input => normalizePathLikeInput(input).replace(/\\/g, "/"));
+			const rawPatterns = paths.map(normalizeFindPathInput);
 			const internalRouter = InternalUrlRouter.instance();
 			const normalizedPatterns: string[] = [];
 			for (const rawPattern of rawPatterns) {

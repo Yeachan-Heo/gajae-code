@@ -2419,8 +2419,8 @@ const BUILTIN_SLASH_COMMAND_REGISTRY: ReadonlyArray<SlashCommandSpec> = [
 		priority: 70,
 		description: "Audit this session's premise with an isolated critic, then optionally restart from the audit",
 		inlineHint: "[--model <pattern>] [focus] | restart [artifact://<id>]",
-		acpInputHint: "[--model <pattern>] [focus] | restart [artifact://<id>]",
 		allowArgs: true,
+		acp: false,
 		handle: async (command, runtime) => {
 			// Lazy: the audit runtime pulls in the task executor, which imports this registry.
 			const { parseFreshAuditArgs, renderFreshAuditMarkdown, runFreshAudit } = await import("../fresh-audit/audit");

@@ -5,10 +5,8 @@
  * absolute paths, `~`, `file://` URLs, web URLs, and internal resources. The
  * premise audit only needs the audited workspace, so every path-bearing
  * argument must resolve inside it, after symlinks, or be a session-scoped
- * `artifact://` reference. Bash is already limited to read-only git
- * subcommands; the guard also refuses the git options that read or write files
- * outside the repository. The guard runs as a `tool_call` hook in the critic's
- * own session, before the tool executes.
+ * `artifact://` reference. The guard runs as a `tool_call` hook in the
+ * critic's own session, before the tool executes.
  */
 import * as fs from "node:fs";
 import * as path from "node:path";
@@ -16,10 +14,12 @@ import type { ExtensionFactory } from "../extensibility/extensions/types";
 import { isReadableUrlPath } from "../tools/fetch";
 import {
 	expandPath,
+	normalizeFindPathInput,
 	normalizePathLikeInput,
 	parseFindPattern,
 	parseSearchPath,
 	resolveReadPath,
+	resolveToCwd,
 } from "../tools/path-utils";
 
 /** Path-bearing argument of each confined tool, and how the tool splits globs. */
@@ -30,96 +30,6 @@ const CONFINED_TOOLS: Record<string, { argument: "path" | "paths"; globs: "none"
 	find: { argument: "paths", globs: "find" },
 };
 
-/**
- * git options that read or write a file named by their value: `--no-index`
- * diffs arbitrary paths, `--contents` blames an arbitrary file, `--output`
- * writes the result to a file, `--ignore-revs-file` / `-S` (blame) and
- * `--exclude-from` / `--exclude-per-directory` / `-X` (ls-files) parse a file,
- * and `-O` reads a diff order file. Long options are matched by prefix because
- * git accepts unambiguous abbreviations; short letters are matched anywhere in a
- * clustered word (`-wS<file>`) because git splits clusters.
- */
-const FORBIDDEN_GIT_LONG_OPTIONS = [
-	"--no-index",
-	"--contents",
-	"--output",
-	"--ignore-revs-file",
-	"--exclude-from",
-	"--exclude-per-directory",
-	"--orderfile",
-];
-const FORBIDDEN_GIT_SHORT_LETTERS = ["O", "X"];
-const FORBIDDEN_BLAME_SHORT_LETTERS = ["S"];
-
-/** Whether `word` names a filesystem location outside `root` (absolute, home, or climbing out). */
-function leavesRoot(word: string, root: string, realRoot: string): boolean {
-	if (word.startsWith("~") || path.isAbsolute(word) || /^[a-z]:/i.test(word) || word.startsWith("\\\\")) return true;
-	// `<rev>:<path>` still resolves inside the root; git decides `--no-index` lexically, so a
-	// `:`-named component that climbs out (`ab:/../../etc/passwd`) must not be exempt.
-	const absolute = path.resolve(root, word);
-	return !isWithin(root, absolute) || !isWithin(realRoot, physicalPath(absolute));
-}
-
-/**
- * Refusal reason for a bash command that reaches outside the repository. The
- * prefix allowlist already limits bash to single read-only git subcommands;
- * this also refuses file-reading git options and any operand that names a
- * path outside the workspace (git falls back to `--no-index` for those).
- */
-function checkBashCommand(input: Record<string, unknown>, root: string, realRoot: string): string | undefined {
-	const command = input.command;
-	if (typeof command !== "string") return "bash requires a command string";
-	// The bash tool expands `scheme://` internal URLs (memory://, rule://, local://, ...) and `local:/` to host paths.
-	if (command.includes("://") || /local:\//i.test(command)) {
-		return "bash commands may not contain URLs or internal resources (`://`, `local:/`)";
-	}
-	// Operands are checked against the root; git would resolve them against another cwd.
-	if (input.cwd !== undefined && (typeof input.cwd !== "string" || path.resolve(root, input.cwd) !== root)) {
-		return `bash must run in the audited workspace root ${root}`;
-	}
-	const words = command
-		.trim()
-		.split(/\s+/)
-		.map(word => word.replace(/['"\\]/g, ""))
-		.filter(word => word.length > 0);
-	const subcommand = words[1];
-	let operandsOnly = false;
-	for (const word of words.slice(2)) {
-		if (word === "--") {
-			operandsOnly = true;
-			continue;
-		}
-		if (operandsOnly) {
-			if (leavesRoot(word, root, realRoot)) return `${word} names a path outside the audited workspace ${root}`;
-			continue;
-		}
-		if (word.startsWith("--") && word.length > 2) {
-			const [name, value] = word.split(/=(.*)/s, 2);
-			if (FORBIDDEN_GIT_LONG_OPTIONS.some(option => option.startsWith(name))) {
-				return `git ${name} reads or writes files outside the audited repository`;
-			}
-			if (value !== undefined && leavesRoot(value, root, realRoot)) {
-				return `${word} names a path outside the audited workspace ${root}`;
-			}
-			continue;
-		}
-		if (word.startsWith("-") && word.length > 1) {
-			// The cluster's tail may be an attached value; refusing a letter inside a value only costs a retry.
-			const forbidden = [
-				...FORBIDDEN_GIT_SHORT_LETTERS,
-				...(subcommand === "blame" ? FORBIDDEN_BLAME_SHORT_LETTERS : []),
-			];
-			const letter = forbidden.find(option => word.slice(1).includes(option));
-			if (letter) {
-				return `git -${letter} (in ${word}) reads files outside the audited repository; pass search values as separate words`;
-			}
-			continue;
-		}
-		if (leavesRoot(word, root, realRoot)) return `${word} names a path outside the audited workspace ${root}`;
-	}
-	return undefined;
-}
-
 /** `scheme:` of a URL or internal resource; a single letter is a Windows drive, not a scheme. */
 const SCHEME_PATTERN = /^[a-z][a-z0-9+.-]+:/i;
 
@@ -128,30 +38,87 @@ function isWithin(root: string, target: string): boolean {
 	return relative === "" || (relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative));
 }
 
-/** Real path of `target`, resolving symlinks through its nearest existing ancestor. */
-function physicalPath(target: string): string {
-	const tail: string[] = [];
-	let current = target;
-	for (;;) {
+/** Detect UNC and device paths before path normalization can collapse their prefix. */
+function isNetworkPath(target: string): boolean {
+	return /^[\\/]{2}/.test(target);
+}
+
+const MAX_SYMLINK_HOPS = 40;
+
+function splitComponents(target: string): string[] {
+	return target.split(process.platform === "win32" ? /[\\/]+/ : /\/+/).filter(Boolean);
+}
+
+/** Preserve `..` after each component: a symlink must be checked before its parent is applied. */
+function componentsBelow(root: string, target: string): string[] | undefined {
+	if (isNetworkPath(target) || !path.isAbsolute(target) || !isWithin(root, target)) return undefined;
+	const prefix = splitComponents(root);
+	const components = splitComponents(target);
+	for (let i = 0; i < prefix.length; i++) {
+		const component = components[i];
+		const matches =
+			process.platform === "win32" ? component?.toLowerCase() === prefix[i].toLowerCase() : component === prefix[i];
+		if (!matches) return undefined;
+	}
+	return components.slice(prefix.length);
+}
+
+/**
+ * Resolve an absolute path without following unchecked links. Keep any
+ * nonexistent tail. A `..` written in the path itself is refused: Windows
+ * drops `dir\\..` lexically before following `dir`, POSIX follows `dir` first,
+ * so no single walk matches both. `..` inside a link target is followed the way
+ * the link resolves.
+ */
+function physicalPath(target: string, root = path.parse(target).root, realRoot = root): string | undefined {
+	let components = componentsBelow(root, target);
+	if (!components || components.includes("..")) return undefined;
+	let current = realRoot;
+	let hops = 0;
+	while (components.length > 0) {
+		const component = components.shift() as string;
+		if (component === ".") continue;
+		if (component === "..") {
+			if (current === realRoot) return undefined;
+			current = path.dirname(current);
+			continue;
+		}
+		const next = path.join(current, component);
+		let stats: fs.Stats;
 		try {
-			return path.join(fs.realpathSync(current), ...tail);
+			stats = fs.lstatSync(next);
 		} catch (error) {
 			const code = (error as NodeJS.ErrnoException).code;
 			if (code !== "ENOENT" && code !== "ENOTDIR") throw error;
-			const parent = path.dirname(current);
-			if (parent === current) return target;
-			tail.unshift(path.basename(current));
-			current = parent;
+			// Below a missing component nothing can be walked, so a `..` there would only resolve lexically.
+			if (components.includes("..")) return undefined;
+			const unresolved = path.join(next, ...components);
+			return isWithin(realRoot, unresolved) ? unresolved : undefined;
+		}
+		if (!stats.isSymbolicLink()) {
+			current = next;
+			continue;
+		}
+		if (++hops > MAX_SYMLINK_HOPS) return undefined;
+		const link = fs.readlinkSync(next);
+		if (isNetworkPath(link)) return undefined;
+		if (path.isAbsolute(link)) {
+			const destination = componentsBelow(realRoot, link) ?? componentsBelow(root, link);
+			if (!destination) return undefined;
+			current = realRoot;
+			components = [...destination, ...components];
+		} else {
+			if (!isWithin(realRoot, path.resolve(current, link))) return undefined;
+			components = [...splitComponents(link), ...components];
 		}
 	}
+	return current;
 }
 
 function realRootOf(root: string): string {
-	try {
-		return fs.realpathSync(root);
-	} catch {
-		return root;
-	}
+	const resolved = isNetworkPath(root) ? undefined : physicalPath(path.resolve(root));
+	if (resolved === undefined) throw new Error(`Could not safely resolve the audited workspace ${root}`);
+	return resolved;
 }
 
 /** Directory a tool actually walks for `candidate`, plus the glob applied under it. */
@@ -168,7 +135,7 @@ function scopeOf(candidate: string, globs: "none" | "search" | "find"): { base: 
 }
 
 function checkPath(raw: string, globs: "none" | "search" | "find", root: string, realRoot: string): string | undefined {
-	const value = normalizePathLikeInput(raw);
+	const value = globs === "find" ? normalizeFindPathInput(raw) : normalizePathLikeInput(raw);
 	if (value.length === 0) return undefined;
 	const expanded = expandPath(value);
 	// Artifact ids resolve only against this audit session's own artifact store.
@@ -178,21 +145,21 @@ function checkPath(raw: string, globs: "none" | "search" | "find", root: string,
 		return `${refusal} (URLs and internal resources other than artifact:// are not readable)`;
 	// Every `:`-delimited prefix is a candidate: read selectors (`a.ts:10-20`) and archive or
 	// SQLite members (`a.zip:inner`) are opened through that prefix.
-	const candidates = [expanded];
-	for (let colon = expanded.indexOf(":"); colon > 0; colon = expanded.indexOf(":", colon + 1)) {
-		candidates.push(expanded.slice(0, colon));
+	const candidates = [value];
+	for (let colon = value.indexOf(":"); colon > 0; colon = value.indexOf(":", colon + 1)) {
+		candidates.push(value.slice(0, colon));
 	}
 	let found = false;
 	for (const candidate of candidates) {
 		const { base, glob } = scopeOf(candidate, globs);
 		if (glob?.includes("..")) return `${refusal} (glob climbs out of its base directory)`;
-		const absolute = path.resolve(root, base);
-		if (!isWithin(root, absolute) || !isWithin(realRoot, physicalPath(absolute))) return refusal;
+		const absolute = resolveToCwd(base, root);
+		if (physicalPath(absolute, root, realRoot) === undefined) return refusal;
 		if (globs !== "none") continue;
 		// `read` retries a missing literal as shell-unescaped, NFD, and curly-quote variants;
 		// check the path it will actually open.
 		const opened = resolveReadPath(candidate, root);
-		if (!isWithin(root, opened) || !isWithin(realRoot, physicalPath(opened))) return refusal;
+		if (physicalPath(opened, root, realRoot) === undefined) return refusal;
 		if (fs.existsSync(opened)) found = true;
 	}
 	// A missing path would send `read` to its fuzzy suffix-match fallback; refuse it instead.
@@ -201,33 +168,26 @@ function checkPath(raw: string, globs: "none" | "search" | "find", root: string,
 }
 
 /**
- * Refusal reason for a critic tool call whose path arguments leave `root`,
- * or undefined when the call stays inside it. Malformed path arguments are
- * refused rather than passed through.
+ * Refuse bash and file tool calls with malformed or out-of-workspace paths.
+ * Return undefined for calls this guard does not block.
  */
 export function checkFreshAuditToolCall(toolName: string, input: unknown, root: string): string | undefined {
+	if (toolName === "bash") return "bash is not available to the premise audit";
 	const args = input && typeof input === "object" ? (input as Record<string, unknown>) : {};
 	const lexicalRoot = path.resolve(root);
-	if (toolName === "bash") {
-		try {
-			return checkBashCommand(args, lexicalRoot, realRootOf(lexicalRoot));
-		} catch (error) {
-			return `bash command could not be verified inside the audited workspace: ${error instanceof Error ? error.message : String(error)}`;
-		}
-	}
 	const confined = CONFINED_TOOLS[toolName];
 	if (!confined) return undefined;
-	const realRoot = realRootOf(lexicalRoot);
 	const value = args[confined.argument];
-	if (value === undefined) {
-		// `read` requires a path; the others default to the workspace root.
-		return confined.argument === "path" ? `${toolName} requires a workspace path` : undefined;
+	if (value === undefined && confined.argument === "path") {
+		return `${toolName} requires a workspace path`;
 	}
-	const paths = confined.argument === "path" ? [value] : value;
+	// Omitted `paths` default to the workspace root, which still needs verification.
+	const paths = value === undefined ? [] : confined.argument === "path" ? [value] : value;
 	if (!Array.isArray(paths) || paths.some(item => typeof item !== "string")) {
 		return `${toolName} path arguments must be strings inside the audited workspace`;
 	}
 	try {
+		const realRoot = realRootOf(root);
 		for (const item of paths as string[]) {
 			const refusal = checkPath(item, confined.globs, lexicalRoot, realRoot);
 			if (refusal) return refusal;

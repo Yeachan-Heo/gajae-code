@@ -1255,6 +1255,17 @@ describe("ACP builtin slash commands", () => {
 	it("does not advertise /extensions to ACP clients", () => {
 		expect(ACP_BUILTIN_SLASH_COMMANDS.some(command => command.name === "extensions")).toBe(false);
 	});
+	it("does not advertise or dispatch /fresh-audit over ACP", async () => {
+		expect(ACP_BUILTIN_SLASH_COMMANDS.some(command => command.name === "fresh-audit")).toBe(false);
+		const { output, runtime } = createRuntime();
+		await expect(executeAcpBuiltinSlashCommand("/fresh-audit", runtime)).resolves.toEqual({ consumed: true });
+		expect(output).toEqual(["Slash command /fresh-audit is unavailable over ACP."]);
+		output.length = 0;
+		await expect(
+			executeAcpBuiltinSlashCommand("/fresh-audit restart", runtime, { disabledOnly: true }),
+		).resolves.toEqual({ consumed: true });
+		expect(output).toEqual(["Slash command /fresh-audit is unavailable over ACP."]);
+	});
 	// TUI-only and dropped commands fall through as false
 	it("TUI-only and dropped commands return false (fall through to model)", async () => {
 		const fallthroughCommands = [

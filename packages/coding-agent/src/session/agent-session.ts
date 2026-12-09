@@ -380,7 +380,12 @@ import {
 	type SkillWarning,
 } from "../extensibility/skills";
 import { expandSlashCommand, type FileSlashCommand } from "../extensibility/slash-commands";
-import { recoverRestartCleanup } from "../fresh-audit/restart-cleanup";
+import {
+	FRESH_AUDIT_RESTART_INTERRUPTED_MESSAGE_TYPE,
+	type FreshAuditRestartCleanupIntent,
+	recoverRestartCleanup,
+	renderInterruptedRestartNotice,
+} from "../fresh-audit/restart-cleanup";
 import { assertDeepInterviewIntentManifest } from "../gjc-runtime/deep-interview-state";
 import { buildGjcRuntimeSessionEnv, consumePendingGoalModeRequest } from "../gjc-runtime/goal-mode-request";
 import {
@@ -14524,6 +14529,11 @@ export class AgentSession {
 		return this.#sdkPermissionMode;
 	}
 
+	/** The configured secret obfuscator this session applies at the model boundary, if any secrets are loaded. */
+	get secretObfuscator(): SecretObfuscator | undefined {
+		return this.#obfuscator;
+	}
+
 	/** Permission-only provider for descendants, fenced by the parent's current policy epoch. */
 	getSdkPermissionProvider(): ClientBridge["requestPermission"] {
 		const provider = this.#sdkPermissionProvider;
@@ -17371,17 +17381,54 @@ export class AgentSession {
 	/**
 	 * Finish a `restart from audit` cleanup a crash left pending for this
 	 * session, as the session the restart replaced or as its successor, before
-	 * its workflow state is hydrated. Checked once per opened session, and not
-	 * before a recovery-hydrated session is promoted to own its writes.
+	 * its workflow state is hydrated. A successor reopened without its seed is
+	 * told where the previous session is. Checked once per opened session, and
+	 * not before a recovery-hydrated session is promoted to own its writes.
 	 */
 	async #recoverRestartCleanupOnce(): Promise<void> {
 		if (this.#recoveryHydrationContext) return;
 		const sessionId = this.sessionManager.getSessionId();
 		if (this.#restartCleanupCheckedSessionId === sessionId) return;
 		this.#restartCleanupCheckedSessionId = sessionId;
+		const notifyInterrupted = async (intent: FreshAuditRestartCleanupIntent): Promise<void> => {
+			const content = renderInterruptedRestartNotice(intent);
+			const details = { sourceSessionId: intent.sourceSessionId, sourceArtifact: intent.sourceArtifact };
+			if (this.#sessionTransitionKind !== undefined) {
+				// Mid-switch: no work may be submitted, and the switch builds its view from the transcript
+				// after this point, so a durable entry is what shows.
+				this.sessionManager.appendCustomMessageEntry(
+					FRESH_AUDIT_RESTART_INTERRUPTED_MESSAGE_TYPE,
+					content,
+					true,
+					details,
+					"agent",
+				);
+				return;
+			}
+			await this.sendCustomMessage(
+				{
+					customType: FRESH_AUDIT_RESTART_INTERRUPTED_MESSAGE_TYPE,
+					content,
+					display: true,
+					details,
+					attribution: "agent",
+				},
+				{ deliverAs: "nextTurn" },
+			);
+		};
 		try {
-			for (const recovery of await recoverRestartCleanup(this.sessionManager.getCwd(), sessionId)) {
+			const recoveries = await recoverRestartCleanup(this.sessionManager.getCwd(), sessionId, {
+				onAbandon: notifyInterrupted,
+			});
+			for (const recovery of recoveries) {
 				if (recovery.status === "uncommitted") continue;
+				if (recovery.status === "abandoned") {
+					logger.warn("Reopened a session whose restart from audit was interrupted before its seed", {
+						sessionId,
+						sourceSessionId: recovery.intent.sourceSessionId,
+					});
+					continue;
+				}
 				logger.info(
 					recovery.status === "completed"
 						? "Finished restart-from-audit cleanup left pending by an interrupted restart"
@@ -34467,6 +34514,8 @@ export class AgentSession {
 				this.#syncAgentSessionId();
 				this.#rekeyHindsightMemoryForCurrentSessionId();
 
+				// Before the view is built: a successor reopened without its restart seed gets its notice in it.
+				await this.#recoverRestartCleanupOnce();
 				const sessionContext = this.buildDisplaySessionContext();
 				const didReloadConversationChange =
 					!switchingToDifferentSession &&

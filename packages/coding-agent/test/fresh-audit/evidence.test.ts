@@ -20,6 +20,7 @@ import {
 	type FreshAuditImageStore,
 	type FreshAuditWorkspaceState,
 	hashEvidenceBundle,
+	resolveUserPath,
 	resolveUserRequestImages,
 } from "../../src/fresh-audit/evidence";
 import type { SessionEntry } from "../../src/session/session-manager";
@@ -471,6 +472,22 @@ describe("fresh-audit evidence bundle", () => {
 		stat.mockRestore();
 	});
 
+	it("expands both home-directory separators the way the file tools do", () => {
+		// Windows: `~\\` is the platform separator form of `~/`.
+		expect(resolveUserPath("~\\docs\\deck.pdf", "C:\\repo", "C:\\Users\\u", path.win32)).toBe(
+			"C:\\Users\\u\\docs\\deck.pdf",
+		);
+		expect(resolveUserPath("~/docs/deck.pdf", "C:\\repo", "C:\\Users\\u", path.win32)).toBe(
+			"C:\\Users\\u\\docs\\deck.pdf",
+		);
+		expect(resolveUserPath("docs\\deck.pdf", "C:\\repo", "C:\\Users\\u", path.win32)).toBe(
+			"C:\\repo\\docs\\deck.pdf",
+		);
+		expect(resolveUserPath("~", "/repo", "/home/u", path.posix)).toBe("/home/u");
+		expect(resolveUserPath("~/deck.pdf", "/repo", "/home/u", path.posix)).toBe("/home/u/deck.pdf");
+		expect(resolveUserPath("deck.pdf", "/repo", "/home/u", path.posix)).toBe("/repo/deck.pdf");
+	});
+
 	it("never stats UNC or device paths, so session text cannot make the audit contact a host", async () => {
 		const stat = vi.spyOn(fsPromises, "stat");
 		const annotated = await annotateArtifactPathExistence(
@@ -621,6 +638,26 @@ describe("fresh-audit evidence bundle", () => {
 		expect(state.status).toContain("?? new.txt");
 		expect(state.diff).toContain("-one");
 		expect(state.diff).toContain("+two");
+	});
+
+	it("masks secrets in git status and diff before bounding them", async () => {
+		const repo = fs.mkdtempSync(path.join(os.tmpdir(), "fresh-audit-redact-"));
+		tempDirs.push(repo);
+		Bun.spawnSync(["git", "init", "-q"], { cwd: repo });
+		// 600 chars starting just before the 60k diff bound, so bounding first would keep a prefix.
+		const secret = `SeCrEtTok${"k".repeat(591)}`;
+		fs.writeFileSync(
+			path.join(repo, "leak-SeCrEtTokName.txt"),
+			`${"a".repeat(59_700)}${secret}\n${"b".repeat(1_000)}\n`,
+		);
+		Bun.spawnSync(["git", "add", "."], { cwd: repo });
+		const redact = (text: string) => text.replaceAll(secret, "[MASKED]").replaceAll("SeCrEtTokName", "[NAME]");
+		const state = await collectWorkspaceState(repo, undefined, redact);
+		if (state.kind !== "git") throw new Error(`expected a git state, got ${state.kind}`);
+		expect(state.diffTruncatedChars).toBeGreaterThan(0);
+		expect(state.diff).not.toContain("SeCrEtTok");
+		expect(state.status).not.toContain("SeCrEtTok");
+		expect(state.status).toContain("leak-[NAME].txt");
 	});
 
 	it("captures staged changes in a repository without commits", async () => {

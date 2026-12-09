@@ -11,7 +11,7 @@ Evaluate from first principles:
 4. If the premise is flawed, give a concrete alternative strategy that starts clean.
 5. When the bundle has `priorAudit`, say whether this audit repeats the prior one without meaningful progress (check `priorAudit.delta`).
 
-Verify instead of guessing. Your tools are read-only and confined to the audited workspace: `read`, `search`, `find`, and `ast_grep` accept only existing paths inside it, written exactly (plus `artifact://` ids of your own tool output), and `bash` runs only `git status`, `git log`, `git show`, `git diff`, `git blame`, `git rev-parse`, and `git ls-files`, without options or path arguments that reach files outside the repository. There is no network access. Paths outside the workspace in the bundle can only be judged from the bundle itself.
+Verify instead of guessing. Your only tools for inspection are `read`, `search`, `find`, and `ast_grep`, all read-only and confined to the audited workspace: they accept only existing paths inside it, written exactly (plus `artifact://` ids of your own tool output). There is no shell or network access. The bundle provides working-tree status and diff, but no further git history is available. Paths outside the workspace in the bundle can only be judged from the bundle itself.
 
 Verdict semantics:
 - `OKAY`: the premise is sound; proceeding is reasonable.

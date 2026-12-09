@@ -16,6 +16,7 @@ import { type AgentMessage, INTENT_FIELD } from "@gajae-code/agent-core";
 import type { ImageContent, TextContent } from "@gajae-code/ai/core";
 import { canonicalJson } from "../sdk/broker/canonical-json";
 import type { SessionEntry } from "../session/session-manager";
+import { expandTilde } from "../tools/path-utils";
 import * as git from "../utils/git";
 
 export const FRESH_AUDIT_BUNDLE_SCHEMA = "gjc.fresh_audit.evidence.v1";
@@ -260,19 +261,44 @@ export function hashEvidenceBundle(bundle: FreshAuditEvidenceBundle): string {
 	return sha256Hex(canonicalJson(JSON.parse(JSON.stringify(bundle))));
 }
 
+/**
+ * A masked secret (see `SecretObfuscator`): bounding never splits one, so a
+ * kept placeholder can always be unmasked and a cut one never reaches a model
+ * half-masked.
+ */
+const SECRET_PLACEHOLDER = /#GJC1_[A-Za-z0-9_-]{22}#/g;
+
+/** Move a cut at `at` outside any placeholder: back to its start, or forward past its end. */
+function cutOutsidePlaceholder(text: string, at: number, direction: "back" | "forward"): number {
+	for (const match of text.matchAll(SECRET_PLACEHOLDER)) {
+		const start = match.index;
+		const end = start + match[0].length;
+		if (start >= at) break;
+		if (at < end) return direction === "back" ? start : end;
+	}
+	return at;
+}
+
+/** First `max` characters, never ending inside a masked secret. */
+function head(text: string, max: number): string {
+	return text.slice(0, cutOutsidePlaceholder(text, max, "back"));
+}
+
 function truncateChars(text: string, max: number): { text: string; truncatedChars?: number } {
 	if (text.length <= max) return { text };
-	return { text: text.slice(0, max), truncatedChars: text.length - max };
+	const kept = head(text, max);
+	return { text: kept, truncatedChars: text.length - kept.length };
 }
 
 /** Keep the head and tail of oversized tool output; the end of a result usually carries its outcome. */
 function truncateHeadTail(text: string, max: number): { text: string; truncatedChars?: number } {
 	if (text.length <= max) return { text };
 	const tailChars = Math.floor(max / 3);
-	const headChars = max - tailChars;
-	const omitted = text.length - max;
+	const kept = head(text, max - tailChars);
+	const tail = text.slice(cutOutsidePlaceholder(text, text.length - tailChars, "forward"));
+	const omitted = text.length - kept.length - tail.length;
 	return {
-		text: `${text.slice(0, headChars)}\n[… ${omitted} chars omitted …]\n${text.slice(text.length - tailChars)}`,
+		text: `${kept}\n[… ${omitted} chars omitted …]\n${tail}`,
 		truncatedChars: omitted,
 	};
 }
@@ -280,7 +306,8 @@ function truncateHeadTail(text: string, max: number): { text: string; truncatedC
 function boundValue(value: unknown, depth = 0): unknown {
 	if (typeof value === "string") {
 		if (value.length <= MAX_ARGUMENT_STRING_CHARS) return value;
-		return `${value.slice(0, MAX_ARGUMENT_STRING_CHARS)}[… ${value.length - MAX_ARGUMENT_STRING_CHARS} chars omitted]`;
+		const kept = head(value, MAX_ARGUMENT_STRING_CHARS);
+		return `${kept}[… ${value.length - kept.length} chars omitted]`;
 	}
 	if (depth >= 6) return value === null || typeof value !== "object" ? value : "[nested value omitted]";
 	if (Array.isArray(value)) return value.map(item => boundValue(item, depth + 1));
@@ -311,8 +338,9 @@ function boundArguments(args: unknown): { arguments: unknown; argumentsTruncated
 	if (serialized.length <= MAX_ARGUMENT_JSON_CHARS) {
 		return changed ? { arguments: bounded, argumentsTruncated: true } : { arguments: bounded };
 	}
+	const kept = head(serialized, MAX_ARGUMENT_JSON_CHARS);
 	return {
-		arguments: `${serialized.slice(0, MAX_ARGUMENT_JSON_CHARS)}[… ${serialized.length - MAX_ARGUMENT_JSON_CHARS} chars omitted]`,
+		arguments: `${kept}[… ${serialized.length - kept.length} chars omitted]`,
 		argumentsTruncated: true,
 	};
 }
@@ -331,6 +359,37 @@ function splitContent(content: string | (TextContent | ImageContent)[]): { text:
 interface MessageEntryView {
 	message: AgentMessage;
 	evicted: boolean;
+}
+
+/** Masks configured secrets in session text; see {@link redactSessionEntries}. */
+export type FreshAuditRedactor = (text: string) => string;
+
+/**
+ * Copy of `value` with `redact` applied to every string. Image payloads and
+ * image references are binary references, not text, and stay as they are.
+ */
+export function redactStrings<T>(value: T, redact: FreshAuditRedactor): T {
+	if (typeof value === "string") return redact(value) as T;
+	if (Array.isArray(value)) return value.map(item => redactStrings(item, redact)) as T;
+	if (!value || typeof value !== "object") return value;
+	const record = value as Record<string, unknown>;
+	if ((record.type === "image" && typeof record.data === "string") || isImageRef(value)) return value;
+	const copy: Record<string, unknown> = {};
+	for (const [key, item] of Object.entries(record)) copy[key] = redactStrings(item, redact);
+	return copy as T;
+}
+
+/**
+ * Mask configured secrets in every session entry before anything is
+ * extracted. Redaction has to happen on the raw text: once the evidence is
+ * truncated or JSON-encoded, a secret cut at a boundary or containing `"`,
+ * `\`, or a newline no longer matches the obfuscator's literal values.
+ * `fresh-audit` entries hold only hashes and references and stay untouched.
+ */
+export function redactSessionEntries(entries: readonly SessionEntry[], redact: FreshAuditRedactor): SessionEntry[] {
+	return entries.map(entry =>
+		entry.type === "custom" && entry.customType === FRESH_AUDIT_ENTRY_TYPE ? entry : redactStrings(entry, redact),
+	);
 }
 
 function messageEntries(entries: readonly SessionEntry[]): MessageEntryView[] {
@@ -397,6 +456,25 @@ export function extractUserRequests(entries: readonly SessionEntry[]): {
 	entries: FreshAuditUserRequestDraft[];
 	omitted: number;
 } {
+	const all = extractEveryUserRequest(entries);
+	let total = all.reduce((sum, request) => sum + request.text.length, 0);
+	if (total <= MAX_USER_REQUESTS_TOTAL_CHARS) return { entries: all, omitted: 0 };
+	// Keep the original request and the most recent ones; drop from the middle.
+	const kept = [...all];
+	let omitted = 0;
+	while (total > MAX_USER_REQUESTS_TOTAL_CHARS && kept.length > 2) {
+		const [removed] = kept.splice(1, 1);
+		total -= removed.text.length;
+		omitted++;
+	}
+	return { entries: kept, omitted };
+}
+
+/**
+ * Every request {@link extractUserRequests} would consider, each bounded, with
+ * its stable `index`, before any middle request is omitted for size.
+ */
+export function extractEveryUserRequest(entries: readonly SessionEntry[]): FreshAuditUserRequestDraft[] {
 	const all: FreshAuditUserRequestDraft[] = [];
 	for (const entry of entries) {
 		// Custom messages persist as `custom_message` entries, not message entries.
@@ -436,17 +514,7 @@ export function extractUserRequests(entries: readonly SessionEntry[]): {
 				: {}),
 		});
 	}
-	let total = all.reduce((sum, request) => sum + request.text.length, 0);
-	if (total <= MAX_USER_REQUESTS_TOTAL_CHARS) return { entries: all, omitted: 0 };
-	// Keep the original request and the most recent ones; drop from the middle.
-	const kept = [...all];
-	let omitted = 0;
-	while (total > MAX_USER_REQUESTS_TOTAL_CHARS && kept.length > 2) {
-		const [removed] = kept.splice(1, 1);
-		total -= removed.text.length;
-		omitted++;
-	}
-	return { entries: kept, omitted };
+	return all;
 }
 
 /**
@@ -593,10 +661,17 @@ export function extractArtifactPaths(entries: readonly SessionEntry[]): FreshAud
 	return found;
 }
 
-function resolveUserPath(candidate: string, cwd: string): string {
-	if (candidate === "~") return os.homedir();
-	if (candidate.startsWith("~/")) return path.join(os.homedir(), candidate.slice(2));
-	return path.resolve(cwd, candidate);
+/**
+ * Absolute path of a referenced artifact, with `~`, `~/`, and `~\\` home
+ * prefixes expanded the way the file tools expand them.
+ */
+export function resolveUserPath(
+	candidate: string,
+	cwd: string,
+	home = os.homedir(),
+	pathApi: typeof path.posix = path,
+): string {
+	return pathApi.resolve(cwd, expandTilde(candidate, home));
 }
 
 /**
@@ -683,9 +758,13 @@ export async function annotateArtifactPathExistence(
  * Capture the git working tree (status + diff against HEAD, including staged
  * changes). Outside a repository this degrades to `not_git` instead of failing.
  * Git never lazily fetches partial-clone objects here: a missing object is a
- * `git_error`, not a network request.
+ * `git_error`, not a network request. `redact` masks secrets before truncation.
  */
-export async function collectWorkspaceState(cwd: string, signal?: AbortSignal): Promise<FreshAuditWorkspaceState> {
+export async function collectWorkspaceState(
+	cwd: string,
+	signal?: AbortSignal,
+	redact: FreshAuditRedactor = text => text,
+): Promise<FreshAuditWorkspaceState> {
 	let root: string | null;
 	try {
 		root = await git.repo.root(cwd, signal);
@@ -696,7 +775,7 @@ export async function collectWorkspaceState(cwd: string, signal?: AbortSignal): 
 	try {
 		const head = await git.head.sha(cwd, signal);
 		const status = truncateChars(
-			await git.status(cwd, { noLazyFetch: true, porcelainV1: true, untrackedFiles: "all", signal }),
+			redact(await git.status(cwd, { noLazyFetch: true, porcelainV1: true, untrackedFiles: "all", signal })),
 			MAX_GIT_STATUS_CHARS,
 		);
 		// Without a HEAD commit there is nothing to diff against; report staged and unstaged changes.
@@ -705,7 +784,7 @@ export async function collectWorkspaceState(cwd: string, signal?: AbortSignal): 
 		const diffText = head
 			? await git.diff(cwd, { ...inert, base: "HEAD" })
 			: `${await git.diff(cwd, { ...inert, cached: true })}${await git.diff(cwd, inert)}`;
-		const diff = truncateChars(diffText, MAX_GIT_DIFF_CHARS);
+		const diff = truncateChars(redact(diffText), MAX_GIT_DIFF_CHARS);
 		return {
 			kind: "git",
 			root,
@@ -716,7 +795,7 @@ export async function collectWorkspaceState(cwd: string, signal?: AbortSignal): 
 			...(diff.truncatedChars ? { diffTruncatedChars: diff.truncatedChars } : {}),
 		};
 	} catch (error) {
-		return { kind: "git_error", message: error instanceof Error ? error.message : String(error) };
+		return { kind: "git_error", message: redact(error instanceof Error ? error.message : String(error)) };
 	}
 }
 
@@ -847,6 +926,15 @@ export interface BuildEvidenceBundleInput {
 	userFocus?: string;
 }
 
+/**
+ * Hash input for a section: masked secrets count as one stable token, so the
+ * audit delta does not report a change only because a later process masked
+ * the same secret with a different placeholder.
+ */
+function sectionHashInput(value: unknown): string {
+	return canonicalJson(value).replace(SECRET_PLACEHOLDER, "#GJC1_secret#");
+}
+
 /** Assemble the bundle from already-collected inputs. Pure and deterministic. */
 export function buildEvidenceBundle(input: BuildEvidenceBundleInput): {
 	bundle: FreshAuditEvidenceBundle;
@@ -856,10 +944,10 @@ export function buildEvidenceBundle(input: BuildEvidenceBundleInput): {
 	const userRequests = input.userRequests;
 	const trace = extractTrace(input.entries);
 	const sectionHashes: FreshAuditSectionHashes = {
-		userRequests: sha256Hex(canonicalJson(userRequestsHashView(userRequests))),
-		trace: sha256Hex(canonicalJson(trace)),
-		workspace: sha256Hex(canonicalJson(input.workspace)),
-		artifactPaths: sha256Hex(canonicalJson(input.artifactPaths)),
+		userRequests: sha256Hex(sectionHashInput(userRequestsHashView(userRequests))),
+		trace: sha256Hex(sectionHashInput(trace)),
+		workspace: sha256Hex(sectionHashInput(input.workspace)),
+		artifactPaths: sha256Hex(sectionHashInput(input.artifactPaths)),
 	};
 	const prior = findPriorAuditEntry(input.entries);
 	let priorAudit: FreshAuditPriorAudit | undefined;
@@ -907,6 +995,8 @@ export async function collectEvidenceBundle(options: {
 	/** Image refs of a prior audit, reused when their artifact still holds the same payload. */
 	knownImages?: readonly FreshAuditImageRef[];
 	userFocus?: string;
+	/** Masks configured secrets in session text, the workspace state, and the focus before anything is bounded or encoded. */
+	redact?: FreshAuditRedactor;
 	signal?: AbortSignal;
 }): Promise<{
 	bundle: FreshAuditEvidenceBundle;
@@ -914,13 +1004,15 @@ export async function collectEvidenceBundle(options: {
 	evidenceHash: string;
 	attachments: ImageContent[];
 }> {
+	const { redact } = options;
+	const entries = redact ? redactSessionEntries(options.entries, redact) : options.entries;
 	const [workspace, artifactPaths] = await Promise.all([
-		collectWorkspaceState(options.cwd, options.signal),
-		annotateArtifactPathExistence(extractArtifactPaths(options.entries), options.cwd),
+		collectWorkspaceState(options.cwd, options.signal, redact),
+		annotateArtifactPathExistence(extractArtifactPaths(entries), options.cwd),
 	]);
 	options.signal?.throwIfAborted();
 	const { userRequests, attachments } = await resolveUserRequestImages(
-		extractUserRequests(options.entries),
+		extractUserRequests(entries),
 		options.images,
 		options.knownImages,
 	);
@@ -928,11 +1020,11 @@ export async function collectEvidenceBundle(options: {
 		...buildEvidenceBundle({
 			sessionId: options.sessionId,
 			cwd: options.cwd,
-			entries: options.entries,
+			entries,
 			userRequests,
 			workspace,
 			artifactPaths,
-			userFocus: options.userFocus,
+			userFocus: options.userFocus === undefined || !redact ? options.userFocus : redact(options.userFocus),
 		}),
 		attachments,
 	};

@@ -409,6 +409,10 @@ export function parseSearchPath(filePath: string): ParsedSearchPath {
 	};
 }
 
+export function normalizeFindPathInput(input: string): string {
+	return normalizePathLikeInput(input).replace(/\\/g, "/");
+}
+
 // Parse a find pattern into a base directory path and a glob pattern.
 // Examples:
 //   src/app/**/\*.tsx -> { basePath: "src/app", globPattern: "**/*.tsx", hasGlob: true }

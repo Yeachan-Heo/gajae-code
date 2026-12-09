@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -74,6 +74,73 @@ describe("checkFreshAuditToolCall", () => {
 		);
 	});
 
+	it.skipIf(process.platform === "win32")("refuses a network symlink before following its target", () => {
+		const link = "network-link";
+		fs.symlinkSync("//attacker/share", path.join(root, link));
+		const realpath = spyOn(fs, "realpathSync");
+		const lstat = spyOn(fs, "lstatSync");
+		try {
+			const refusal = checkFreshAuditToolCall("find", { paths: [`${link}/subdir/*.txt`] }, root);
+			const realpathTargets = realpath.mock.calls.map(([arg]) => String(arg));
+			const lstatTargets = lstat.mock.calls.map(([arg]) => String(arg));
+			expect(realpathTargets.filter(target => target.includes(link) || target.includes("attacker"))).toEqual([]);
+			expect(
+				lstatTargets.filter(target => target.includes(`${link}${path.sep}`) || target.includes("attacker")),
+			).toEqual([]);
+			expect(refusal).toContain("outside the audited workspace");
+		} finally {
+			lstat.mockRestore();
+			realpath.mockRestore();
+		}
+	});
+
+	it("allows in-workspace symlinks and confines nonexistent tails", () => {
+		fs.symlinkSync("src", path.join(root, "src-link"));
+		fs.symlinkSync(path.join(root, "src-link"), path.join(root, "src-link-chain"));
+		fs.symlinkSync("src/missing", path.join(root, "dangling-link"));
+		fs.symlinkSync(path.join(outside, "missing"), path.join(root, "dangling-escape"));
+		expect(checkFreshAuditToolCall("read", { path: "src-link-chain/a.ts" }, root)).toBeUndefined();
+		expect(checkFreshAuditToolCall("find", { paths: ["src-link/not-yet/*.ts"] }, root)).toBeUndefined();
+		expect(checkFreshAuditToolCall("find", { paths: ["dangling-link/not-yet/*.ts"] }, root)).toBeUndefined();
+		expect(checkFreshAuditToolCall("find", { paths: ["dangling-escape/not-yet/*.ts"] }, root)).toContain(
+			"outside the audited workspace",
+		);
+	});
+
+	it("refuses parent components written in an absolute path, which Windows resolves before following links", () => {
+		// On Windows `missing\\..\\escape` and `src\\..\\escape` both open through the junction `escape`.
+		for (const input of [`${root}/missing/../escape/secret.txt`, `${root}/src/../escape/secret.txt`]) {
+			expect(checkFreshAuditToolCall("read", { path: input }, root)).toContain("outside the audited workspace");
+		}
+		expect(checkFreshAuditToolCall("find", { paths: [`${root}/missing/../escape/*.txt`] }, root)).toContain(
+			"outside the audited workspace",
+		);
+		// The same through a link: nothing below a missing component can be walked.
+		fs.symlinkSync([root, "missing", "..", "escape"].join(path.sep), path.join(root, "missing-then-up"));
+		expect(checkFreshAuditToolCall("find", { paths: ["missing-then-up/*.txt"] }, root)).toContain(
+			"outside the audited workspace",
+		);
+		// A relative path is normalized before the walk, so its parent components stay allowed.
+		expect(checkFreshAuditToolCall("read", { path: "src/../src/a.ts" }, root)).toBeUndefined();
+	});
+
+	it("checks symlinks before handling parent components", () => {
+		fs.symlinkSync(["escape", "..", "src"].join(path.sep), path.join(root, "indirect-escape"));
+		for (const pattern of ["indirect-escape/*.ts", `${root}/escape/../src/*.ts`]) {
+			expect(checkFreshAuditToolCall("find", { paths: [pattern] }, root)).toContain("outside the audited workspace");
+		}
+	});
+
+	it("allows symlinks inside a workspace opened through an alias", () => {
+		const alias = path.join(base, "workspace-alias");
+		fs.symlinkSync(root, alias);
+		fs.symlinkSync(path.join(alias, "src"), path.join(root, "src-link"));
+		expect(checkFreshAuditToolCall("read", { path: "src-link/a.ts" }, alias)).toBeUndefined();
+		expect(checkFreshAuditToolCall("find", { paths: ["escape/*.txt"] }, alias)).toContain(
+			"outside the audited workspace",
+		);
+	});
+
 	it("checks the path read actually opens, and refuses missing paths instead of fuzzy-matching them", () => {
 		// `read` retries a missing literal shell-unescaped; the unescaped name is a symlink out.
 		expect(checkFreshAuditToolCall("read", { path: "docs\\ \\(old\\)/secret.txt" }, root)).toContain(
@@ -81,6 +148,20 @@ describe("checkFreshAuditToolCall", () => {
 		);
 		expect(checkFreshAuditToolCall("read", { path: "src/missing-yet.ts" }, root)).toContain("does not exist");
 		expect(checkFreshAuditToolCall("read", { path: "secret.txt" }, root)).toContain("does not exist");
+	});
+
+	it("normalizes find separators before confining glob roots", () => {
+		for (const pattern of ["escape\\*.txt", "..\\outside\\*.txt"]) {
+			expect(checkFreshAuditToolCall("find", { paths: [pattern] }, root)).toContain("outside the audited workspace");
+		}
+		expect(checkFreshAuditToolCall("find", { paths: ['  "src\\**\\*.ts"  '] }, root)).toBeUndefined();
+	});
+
+	it("confines search glob roots with backslash separators", () => {
+		expect(checkFreshAuditToolCall("search", { pattern: "a", paths: ["src\\**\\*.ts"] }, root)).toBeUndefined();
+		expect(checkFreshAuditToolCall("search", { pattern: "a", paths: ["escape\\*.txt"] }, root)).toContain(
+			"outside the audited workspace",
+		);
 	});
 
 	it("refuses globs and selectors that climb out, and malformed path arguments", () => {
@@ -92,71 +173,10 @@ describe("checkFreshAuditToolCall", () => {
 		expect(checkFreshAuditToolCall("search", { pattern: "x", paths: [1] }, root)).toContain("must be strings");
 	});
 
-	it("refuses git options that read or write files outside the repository", () => {
-		expect(checkFreshAuditToolCall("bash", { command: "git diff HEAD~1 -- src" }, root)).toBeUndefined();
-		expect(checkFreshAuditToolCall("bash", { command: "git log --oneline -5" }, root)).toBeUndefined();
-		for (const command of [
-			"git log -S needle --oneline",
-			"git show HEAD:src/a.ts",
-			"git diff HEAD~1..HEAD -- src",
-			"git log --format=%H:%s -- .",
-		]) {
-			expect(checkFreshAuditToolCall("bash", { command }, root)).toBeUndefined();
+	it("refuses bash regardless of arguments", () => {
+		for (const input of [{ command: "git status" }, {}]) {
+			expect(checkFreshAuditToolCall("bash", input, root)).toBe("bash is not available to the premise audit");
 		}
-		for (const command of [
-			"git diff /etc/passwd /dev/null",
-			"git diff -- ../outside/secret.txt src/a.ts",
-			"git diff -- escape/secret.txt",
-			"git log -- ~/.ssh",
-			// After `--` every word is a path, even one that starts with `-`.
-			"git diff -- -/../../outside/secret.txt",
-			// A `:` in a word does not exempt it: git sees `ab:/../..` as climbing out of the repository.
-			"git diff ab:/../../../etc/passwd README.md",
-		]) {
-			expect(checkFreshAuditToolCall("bash", { command }, root)).toContain("outside the audited workspace");
-		}
-		for (const command of [
-			"git diff --no-index /etc/passwd /dev/null",
-			"git blame --ignore-revs-file=/etc/passwd README.md",
-			"git blame -S /etc/passwd README.md",
-			"git ls-files -o -X /etc/passwd",
-			"git diff -O/etc/passwd",
-			"git diff '--no-index' /etc/passwd /dev/null",
-			"git diff --no-ind /etc/passwd /dev/null",
-			"git blame --contents /etc/passwd README.md",
-			"git log -p --output=/tmp/leak",
-			"git show HEAD --output /tmp/leak",
-			"git ls-files --exclude-from=/etc/passwd -o",
-			// git splits clustered short options, so a forbidden letter anywhere in the cluster counts.
-			"git blame -wS/etc/passwd README.md",
-			"git diff -RO/etc/passwd",
-			"git ls-files -oX/etc/passwd",
-		]) {
-			expect(checkFreshAuditToolCall("bash", { command }, root)).toContain("outside the audited repository");
-		}
-	});
-
-	it("refuses bash words the bash tool would expand from internal URLs to host paths", () => {
-		for (const command of [
-			"git diff memory://root README.md",
-			"git diff rule://some-rule README.md",
-			"git log --grep=local://notes.md",
-			"git show skill://ralplan/SKILL.md",
-			"git diff local:/notes.md README.md",
-		]) {
-			expect(checkFreshAuditToolCall("bash", { command }, root)).toContain("internal resources");
-		}
-	});
-
-	it("runs bash only in the workspace root, where operands were checked", () => {
-		expect(checkFreshAuditToolCall("bash", { command: "git status", cwd: "." }, root)).toBeUndefined();
-		expect(checkFreshAuditToolCall("bash", { command: "git status", cwd: root }, root)).toBeUndefined();
-		expect(checkFreshAuditToolCall("bash", { command: "git diff ../../x", cwd: "src" }, root)).toContain(
-			"must run in the audited workspace root",
-		);
-		expect(checkFreshAuditToolCall("bash", { command: "git status", cwd: 1 }, root)).toContain(
-			"must run in the audited workspace root",
-		);
 	});
 
 	it("leaves tools without path arguments alone", () => {

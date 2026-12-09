@@ -22,6 +22,7 @@ import {
 	persistFreshAuditRecord,
 } from "./audit";
 import {
+	extractEveryUserRequest,
 	extractUserRequests,
 	FRESH_AUDIT_ENTRY_TYPE,
 	FRESH_AUDIT_RESTART_MESSAGE_TYPE,
@@ -29,6 +30,7 @@ import {
 	type FreshAuditImageRef,
 	type FreshAuditUserRequest,
 	findPriorAuditEntry,
+	redactSessionEntries,
 	verifyImagePayload,
 } from "./evidence";
 import {
@@ -82,11 +84,13 @@ export function renderRestartSeed(
 	const requests = record.bundle.userRequests.entries
 		.map((request, position) => {
 			const carried = userRequests[position];
-			const note = request.truncatedChars ? `\n[${request.truncatedChars} chars truncated]` : "";
+			const text = carried?.text ?? request.text;
+			const truncated = carried ? carried.truncatedChars : request.truncatedChars;
+			const note = truncated ? `\n[${truncated} chars truncated]` : "";
 			const images = carried?.images?.length
 				? `\n[${carried.images.length} inline image(s), attached below: ${carried.images.map(image => image.artifact).join(", ")}]`
 				: "";
-			return `<user_request index="${request.index}">\n${request.text}${note}${images}\n</user_request>`;
+			return `<user_request index="${request.index}">\n${text}${note}${images}\n</user_request>`;
 		})
 		.join("\n");
 	return [
@@ -169,11 +173,36 @@ async function preloadRequestImages(session: AgentSession, record: FreshAuditRec
 	return payloads;
 }
 
+/**
+ * The user's own words for each audited request, by index, from the branch the
+ * audit was recorded on. The record holds them masked under the key of the
+ * process that ran the audit, which a later process cannot unmask, so they are
+ * re-extracted here exactly as the audit did (masked, then bounded) and then
+ * unmasked with this process's key. Bounding the raw text instead could cut a
+ * secret, and a cut secret is no longer masked at the model boundary.
+ */
+function verbatimRequests(session: AgentSession): Map<number, { text: string; truncatedChars?: number }> {
+	const obfuscator = session.secretObfuscator;
+	const branch = session.sessionManager.getBranch();
+	const redact = obfuscator?.hasSecrets() ? (text: string) => obfuscator.obfuscate(text) : undefined;
+	const requests = extractEveryUserRequest(redact ? redactSessionEntries(branch, redact) : branch);
+	return new Map(
+		requests.map(request => [
+			request.index,
+			{
+				text: obfuscator ? obfuscator.deobfuscate(request.text) : request.text,
+				...(request.truncatedChars ? { truncatedChars: request.truncatedChars } : {}),
+			},
+		]),
+	);
+}
+
 /** Copy the preloaded request images into the current (new) session and remap their references. */
 async function copyRequestImages(
 	session: AgentSession,
 	record: FreshAuditRecord,
 	payloads: ReadonlyMap<string, string>,
+	verbatim: ReadonlyMap<number, { text: string; truncatedChars?: number }>,
 ): Promise<{ userRequests: FreshAuditCarriedRequest[]; attachments: ImageContent[] }> {
 	const store = freshAuditImageStore(session);
 	const copied = new Map<string, FreshAuditImageRef>();
@@ -192,10 +221,13 @@ async function copyRequestImages(
 			}
 			images.push(target);
 		}
+		// The new session gets the user's own words, like any user message, and masks them at the model boundary.
+		const own = verbatim.get(request.index);
+		const truncatedChars = own ? own.truncatedChars : request.truncatedChars;
 		userRequests.push({
-			text: request.text,
+			text: own?.text ?? request.text,
 			...(images.length > 0 ? { images } : {}),
-			...(request.truncatedChars ? { truncatedChars: request.truncatedChars } : {}),
+			...(truncatedChars ? { truncatedChars } : {}),
 		});
 	}
 	return { userRequests, attachments };
@@ -238,6 +270,7 @@ export async function restartFromAudit(
 	const previousSessionId = identity.sessionId;
 	const previousSessionFile = identity.sessionFile;
 	const payloads = await preloadRequestImages(session, record);
+	const verbatim = verbatimRequests(session);
 	// The previous session must be reopenable if seeding the new one fails.
 	await session.sessionManager.ensureOnDisk();
 	await session.sessionManager.flush();
@@ -265,7 +298,7 @@ export async function restartFromAudit(
 			identity,
 			copiedFrom: { sessionId: previousSessionId, artifact: sourceArtifact },
 		});
-		const { userRequests, attachments } = await copyRequestImages(session, record, payloads);
+		const { userRequests, attachments } = await copyRequestImages(session, record, payloads, verbatim);
 		const details: FreshAuditRestartDetails = {
 			sourceSessionId: previousSessionId,
 			sourceArtifact,

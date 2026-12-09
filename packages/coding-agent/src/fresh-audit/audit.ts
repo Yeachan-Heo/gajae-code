@@ -5,8 +5,9 @@
  * Isolation is enforced here rather than trusted to any agent definition: the
  * critic is the bundled role with a trusted premise-audit system prompt, run
  * as a fresh, non-resumed subagent with no forked parent context, no context
- * files, no IRC, no network tools, file tools confined to the workspace, and
- * a read-only git bash allowlist.
+ * files, no IRC, no network tools, no shell, and file tools confined to the
+ * workspace. The git working-tree state reaches it only through the bundle,
+ * collected with repository helpers and lazy fetching disabled.
  */
 import { prompt, Snowflake } from "@gajae-code/utils";
 import { formatModelString, resolveAgentModelPatterns } from "../config/model-resolver";
@@ -29,6 +30,7 @@ import {
 	type FreshAuditImageStore,
 	findPriorAuditEntry,
 	hashEvidenceBundle,
+	redactStrings,
 } from "./evidence";
 import { freshAuditWorkspaceGuard } from "./workspace-guard";
 
@@ -67,25 +69,14 @@ export const FRESH_AUDIT_OUTPUT_SCHEMA = {
 } as const;
 
 /**
- * The only bash prefixes the premise audit may run (git inspection). The
- * `read-only` bash profile is not used: it admits no git subcommands at all.
- */
-export const FRESH_AUDIT_BASH_PREFIXES: readonly string[] = [
-	"git status",
-	"git log",
-	"git show",
-	"git diff",
-	"git blame",
-	"git rev-parse",
-	"git ls-files",
-];
-/**
  * Tools the isolated audit may use. Allowlist, not denylist: a critic
  * definition can never re-enable write tools, IRC, or spawning. `lsp` is
  * excluded because its rename and code actions apply edits; `web_search`
- * because the audit verifies local evidence and must not reach the network.
+ * because the audit verifies local evidence and must not reach the network;
+ * `bash` because even read-only git commands run repository-configured
+ * helpers (fsmonitor, diff drivers) and can lazily fetch from a remote.
  */
-export const FRESH_AUDIT_TOOLS: readonly string[] = ["read", "search", "find", "ast_grep", "bash", "yield"];
+export const FRESH_AUDIT_TOOLS: readonly string[] = ["read", "search", "find", "ast_grep", "yield"];
 
 export interface FreshAuditRecord {
 	schema: typeof FRESH_AUDIT_RECORD_SCHEMA;
@@ -153,9 +144,9 @@ export function parseFreshAuditArgs(raw: string): FreshAuditCommand {
 /**
  * Clone the critic definition with runtime-enforced isolation: the trusted
  * premise-audit system prompt in place of the role's plan-review prompt, no
- * fork context, no spawning, an allowlisted read-only tool set, and a fixed
- * read-only git bash allowlist, whatever the definition declares. A
- * definition without `tools` gets the full allowlist.
+ * fork context, no spawning, and an allowlisted read-only tool set without a
+ * shell, whatever the definition declares. A definition without `tools` gets
+ * the full allowlist.
  */
 export function isolateCriticForPremiseAudit(critic: AgentDefinition): AgentDefinition {
 	const tools = (critic.tools ?? FRESH_AUDIT_TOOLS).filter(tool => FRESH_AUDIT_TOOLS.includes(tool));
@@ -170,8 +161,17 @@ export function isolateCriticForPremiseAudit(critic: AgentDefinition): AgentDefi
 		tools,
 		spawns: undefined,
 		forkContext: "forbidden",
-		bashAllowedPrefixes: [...FRESH_AUDIT_BASH_PREFIXES],
+		bashAllowedPrefixes: undefined,
 	};
+}
+
+/**
+ * JSON for a tagged prompt block. `<` and `>` only occur inside JSON strings,
+ * so writing them as `\u003c` / `\u003e` keeps the value identical while no
+ * workspace or session text can spell a closing tag and leave its block.
+ */
+function encodeForTaggedBlock(value: unknown, indent?: number): string {
+	return JSON.stringify(value, null, indent).replace(/</g, "\\u003c").replace(/>/g, "\\u003e");
 }
 
 export function renderPremiseAuditAssignment(
@@ -181,9 +181,9 @@ export function renderPremiseAuditAssignment(
 	imageCount = 0,
 ): string {
 	return prompt.render(premiseAuditTemplate, {
-		bundle: JSON.stringify(bundle, null, 2),
+		bundle: encodeForTaggedBlock(bundle, 2),
 		bundleHash,
-		userFocus: userFocus ?? "",
+		userFocus: userFocus ? encodeForTaggedBlock(userFocus) : "",
 		imageCount,
 	});
 }
@@ -351,6 +351,10 @@ export async function runFreshAudit(
 	const identity = captureFreshAuditSessionIdentity(session);
 	const sessionId = identity.sessionId;
 	const entries = sessionManager.getBranch();
+	// Mask configured secrets before the evidence is bounded or JSON-encoded; the model-boundary
+	// obfuscation only matches literal values, so it misses a secret once it is escaped or cut.
+	const obfuscator = session.secretObfuscator;
+	const redact = obfuscator?.hasSecrets() ? (text: string) => obfuscator.obfuscate(text) : undefined;
 	const { bundle, bundleHash, evidenceHash, attachments } = await collectEvidenceBundle({
 		sessionId,
 		cwd,
@@ -358,6 +362,7 @@ export async function runFreshAudit(
 		images: freshAuditImageStore(session),
 		knownImages: await priorAuditImages(session, entries),
 		userFocus: options.focus,
+		...(redact ? { redact } : {}),
 		signal: options.signal,
 	});
 	if (bundle.userRequests.entries.length === 0) {
@@ -413,7 +418,13 @@ export async function runFreshAudit(
 	if (result.exitCode !== 0) {
 		throw new Error(`Fresh audit critic failed: ${result.error ?? result.stderr ?? `exit ${result.exitCode}`}`);
 	}
-	const verdict = parseFreshAuditVerdict(result.output);
+	// The critic's own session unmasks what its tools read, so its output is masked again before it is
+	// stored, string by string: in the raw JSON an escaped or multiline secret no longer matches.
+	const parsed = parseFreshAuditVerdict(result.output);
+	const verdict = redact ? redactStrings(parsed, redact) : parsed;
+	const criticOutput = redact
+		? JSON.stringify(redactStrings(JSON.parse(result.output) as unknown, redact))
+		: result.output;
 
 	const record: FreshAuditRecord = {
 		schema: FRESH_AUDIT_RECORD_SCHEMA,
@@ -429,7 +440,7 @@ export async function runFreshAudit(
 		evidenceHash,
 		bundle,
 		verdict,
-		criticOutput: result.output,
+		criticOutput,
 		...(bundle.priorAudit
 			? { priorAudit: { artifact: bundle.priorAudit.artifact, bundleHash: bundle.priorAudit.bundleHash } }
 			: {}),

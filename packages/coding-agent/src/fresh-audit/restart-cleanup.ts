@@ -9,6 +9,12 @@
  * whichever of the two sessions is opened next finishes the clears and records
  * completion in the intent; clearing is idempotent, so a crash between or
  * inside clears is finished the same way.
+ *
+ * A successor transcript is written to disk only together with its seed, so a
+ * crash before the seed normally leaves no successor to reopen. If one was
+ * persisted anyway and is reopened without the seed, the restart can no longer
+ * commit: recovery withdraws the intent and tells that session where the
+ * previous one is.
  */
 import * as path from "node:path";
 import { logger } from "@gajae-code/utils";
@@ -60,10 +66,20 @@ export interface SupersedeTarget {
 	activatedAt?: string;
 }
 
+/**
+ * Runs a restart supersedes. `unknown` when the workflow state could not be
+ * read as the restart began: nothing is closed then, because a run seen later
+ * cannot be told apart from one started after the restart.
+ */
+export type SupersedeTargets = readonly SupersedeTarget[] | "unknown";
+
 export interface SupersedeOutcome {
 	superseded: SupersededWorkflow[];
 	failed: SupersedeFailure[];
 }
+
+/** Notice shown in a successor reopened without its seed. */
+export const FRESH_AUDIT_RESTART_INTERRUPTED_MESSAGE_TYPE = "fresh-audit-restart-interrupted";
 
 const INTENT_FILE = "fresh-audit-restart-cleanup.json";
 const POINTER_FILE = "fresh-audit-restart-source.json";
@@ -78,8 +94,8 @@ export interface FreshAuditRestartCleanupIntent {
 	/** Transcript whose durable seed commits the intent; without one the intent never commits. */
 	successorSessionFile?: string;
 	createdAt: string;
-	/** Runs live when the restart began; recovery closes only these. Absent when the state could not be read. */
-	runs?: SupersedeTarget[];
+	/** Runs live when the restart began; recovery closes only these. */
+	runs: SupersedeTarget[] | "unknown";
 	status: "pending" | "complete";
 	completedAt?: string;
 	/** Session that finished the cleanup: the successor during the restart, or whichever reopened first. */
@@ -99,7 +115,10 @@ interface FreshAuditRestartSourcePointer {
 
 export type FreshAuditRestartCleanupRecovery =
 	| { status: "completed" | "retry_pending"; intent: FreshAuditRestartCleanupIntent; outcome: SupersedeOutcome }
-	| { status: "uncommitted"; intent: FreshAuditRestartCleanupIntent };
+	/** The seed is not on disk yet; the intent stays pending and closes nothing. */
+	| { status: "uncommitted"; intent: FreshAuditRestartCleanupIntent }
+	/** The successor was reopened without its seed, so the restart can never commit; the intent was withdrawn. */
+	| { status: "abandoned"; intent: FreshAuditRestartCleanupIntent };
 
 export function restartCleanupIntentPath(cwd: string, sessionId: string): string {
 	return path.join(sessionStateDir(path.resolve(cwd), sessionId), INTENT_FILE);
@@ -138,6 +157,7 @@ export async function readRestartCleanupIntent(
 		typeof raw.sourceArtifact !== "string" ||
 		typeof raw.successorSessionId !== "string" ||
 		(raw.successorSessionFile !== undefined && typeof raw.successorSessionFile !== "string") ||
+		(raw.runs !== "unknown" && !Array.isArray(raw.runs)) ||
 		(raw.status !== "pending" && raw.status !== "complete")
 	) {
 		throw new Error(`restart cleanup intent at ${filePath} is malformed`);
@@ -174,19 +194,20 @@ async function removeIfPresent(cwd: string, filePath: string, sessionId: string)
 }
 
 /**
- * Close every live `ralplan` / `ultragoal` run of `sessionId` through the
- * workflow state runtime (`gjc state <skill> clear`). Every run is attempted;
- * runs that cannot be closed are reported instead of aborting the rest. State
- * that cannot be read is reported as a failure, never treated as absent. A run
- * whose mode state already records the clear but whose active entry was never
- * retired (an interrupted clear) is finished with `--force`. With `targets`,
- * only those runs are closed; a run activated later is left alone.
+ * Close the `targets` runs of `sessionId` that are still live through the
+ * workflow state runtime (`gjc state <skill> clear`). Every target is
+ * attempted; runs that cannot be closed are reported instead of aborting the
+ * rest. State that cannot be read is reported as a failure, never treated as
+ * absent. A run whose mode state already records the clear but whose active
+ * entry was never retired (an interrupted clear) is finished with `--force`.
+ * A live run that is not a target is left open and reported, and with
+ * `unknown` targets nothing is closed.
  */
 export async function supersedeActiveWorkflows(
 	cwd: string,
 	sessionId: string,
 	sourceArtifact: string,
-	targets?: readonly SupersedeTarget[],
+	targets: SupersedeTargets,
 ): Promise<SupersedeOutcome> {
 	const outcome: SupersedeOutcome = { superseded: [], failed: [] };
 	const reportUnconfirmed = (skills: readonly SupersededSkill[], error: string) => {
@@ -222,7 +243,17 @@ export async function supersedeActiveWorkflows(
 	for (const entry of live) {
 		if (!(SUPERSEDED_ON_RESTART as readonly string[]).includes(entry.skill)) continue;
 		const skill = entry.skill as SupersededSkill;
-		if (targets && !targets.some(target => target.skill === skill && target.activatedAt === entry.activated_at)) {
+		if (targets === "unknown") {
+			outcome.failed.push({
+				skill,
+				...(entry.phase ? { phase: entry.phase } : {}),
+				sessionId,
+				error: "the workflow state was unreadable when the restart began, so its runs could not be identified and this run was left open; close it if it is the superseded run",
+				kind: "unconfirmed",
+			});
+			continue;
+		}
+		if (!targets.some(target => target.skill === skill && target.activatedAt === entry.activated_at)) {
 			if (targets.some(target => target.skill === skill)) {
 				outcome.failed.push({
 					skill,
@@ -291,14 +322,13 @@ export async function prepareRestartCleanup(input: {
 	successorSessionFile: string | undefined;
 }): Promise<FreshAuditRestartCleanupIntent | undefined> {
 	const { cwd, sourceSessionId, successorSessionId } = input;
-	let runs: SupersedeTarget[] | undefined;
+	// State that cannot be read may hold runs, but none can be identified: record that, never "all".
+	let runs: SupersedeTarget[] | "unknown" = "unknown";
 	try {
 		const read = await readVisibleSkillActiveStateWithStatus(cwd, sourceSessionId);
 		if (read.status === "absent") return undefined;
 		if (read.status !== "failed") runs = supersedeTargets(listActiveSkills(read.state));
-	} catch {
-		// State that cannot be read may hold runs; the cleanup reports what it cannot close.
-	}
+	} catch {}
 	const intent: FreshAuditRestartCleanupIntent = {
 		version: 1,
 		kind: "fresh_audit_restart_cleanup",
@@ -307,7 +337,7 @@ export async function prepareRestartCleanup(input: {
 		successorSessionId,
 		...(input.successorSessionFile ? { successorSessionFile: input.successorSessionFile } : {}),
 		createdAt: new Date().toISOString(),
-		...(runs ? { runs } : {}),
+		runs,
 		status: "pending",
 	};
 	try {
@@ -354,7 +384,7 @@ export async function completeRestartCleanup(
 ): Promise<{ outcome: SupersedeOutcome; settled: boolean }> {
 	const outcome = await supersedeActiveWorkflows(cwd, intent.sourceSessionId, intent.sourceArtifact, intent.runs);
 	const at = new Date().toISOString();
-	const settled = intent.runs === undefined || outcome.failed.every(failure => failure.kind !== "close");
+	const settled = outcome.failed.every(failure => failure.kind !== "close");
 	const record: FreshAuditRestartCleanupIntent = settled
 		? { ...intent, status: "complete", completedAt: at, completedBy, outcome, lastAttempt: undefined }
 		: { ...intent, status: "pending", lastAttempt: { at, by: completedBy, outcome } };
@@ -394,15 +424,28 @@ async function seedIsDurable(intent: FreshAuditRestartCleanupIntent): Promise<bo
 	});
 }
 
+/** Notice for a successor reopened without its seed. */
+export function renderInterruptedRestartNotice(intent: FreshAuditRestartCleanupIntent): string {
+	return [
+		`This session was started by a restart from fresh audit ${intent.sourceArtifact}, which was interrupted before the restart seed was written, so it carries no context from that restart.`,
+		`The previous session ${intent.sourceSessionId} was left unchanged, including its workflow runs. Resume it, or run the restart from its audit again.`,
+	].join("\n");
+}
+
 /**
  * Finish any restart cleanup left pending for `sessionId`, as the session the
  * restart replaced or as its successor. Run when a session is opened or
- * resumed. An intent whose seed never became durable is left in place and
- * closes nothing.
+ * resumed. An intent whose seed is not durable closes nothing: it stays
+ * pending while the successor may still be written, and is withdrawn once the
+ * successor itself is reopened without it.
  */
 export async function recoverRestartCleanup(
 	cwd: string,
 	sessionId: string,
+	options: {
+		/** Tell the reopened successor; the intent is withdrawn only after this succeeds. */
+		onAbandon?: (intent: FreshAuditRestartCleanupIntent) => Promise<void> | void;
+	} = {},
 ): Promise<FreshAuditRestartCleanupRecovery[]> {
 	const pending: FreshAuditRestartCleanupIntent[] = [];
 	const own = await readRestartCleanupIntent(cwd, sessionId);
@@ -416,7 +459,14 @@ export async function recoverRestartCleanup(
 	const results: FreshAuditRestartCleanupRecovery[] = [];
 	for (const intent of pending) {
 		if (!(await seedIsDurable(intent))) {
-			results.push({ status: "uncommitted", intent });
+			// Reopening the successor means no process is still writing it; its seed will never land.
+			if (intent.successorSessionId === sessionId) {
+				await options.onAbandon?.(intent);
+				await abandonRestartCleanup(cwd, intent);
+				results.push({ status: "abandoned", intent });
+			} else {
+				results.push({ status: "uncommitted", intent });
+			}
 			continue;
 		}
 		const { outcome, settled } = await completeRestartCleanup(cwd, intent, sessionId);
