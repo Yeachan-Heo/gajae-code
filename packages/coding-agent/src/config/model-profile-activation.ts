@@ -1513,8 +1513,11 @@ async function resolveAndClampSelectorValue(
 					options.modelRegistry.lookupAliasExists?.(bareSelector.toLowerCase()) ?? providers.length > 0;
 				if (selectors.length === 1) {
 					if (!aliasKnown) {
-						throw new Error(
-							`Model profile "${profileLabel}" ${role} selector "${bareSelector}" does not match any catalog model`,
+						throw Object.assign(
+							new Error(
+								`Model profile "${profileLabel}" ${role} selector "${bareSelector}" does not match any catalog model`,
+							),
+							{ code: "invalid_input" },
 						);
 					}
 					throw new ModelProfileCredentialError(
@@ -1544,8 +1547,13 @@ async function resolveAndClampSelectorValue(
 		throw new ModelProfileCredentialError(profileLabel, [...unresolvedKnownBareProviders].sort(), role);
 	}
 	if (options.requireQualifiedResolution && !resolvedAny && unresolvedQualifiedSelectors.length > 0) {
-		throw new Error(
-			`Model profile "${profileLabel}" ${role} selectors do not match any catalog model: ${unresolvedQualifiedSelectors.join(", ")}`,
+		throw Object.assign(
+			new Error(
+				`Model profile "${profileLabel}" ${role} selectors do not match any catalog model: ${unresolvedQualifiedSelectors.join(", ")}`,
+			),
+			{
+				code: "invalid_input",
+			},
 		);
 	}
 	return clamped.length === 1 && typeof selectorValue === "string" ? clamped[0] : clamped;
@@ -1909,12 +1917,45 @@ export async function prepareModelProfileActivation(
 		const defaultResolutionSkips = defaultResolution.skips;
 		if (bindings.defaultSelector && !defaultModel) {
 			const configuredDefaults = normalizeModelSelectorValue(bindings.defaultSelector);
+			// A default chain is an authentication failure only when some configured
+			// selector resolves against the full catalog (credential-filtered); a chain
+			// whose selectors are all absent from the catalog is invalid input, whatever
+			// skip reason (including a stale open circuit) the resolver recorded.
+			const fullCatalog = options.modelRegistry.getAll(credentialSessionId);
+			const credentialErrorProviders = [
+				...new Set(
+					configuredDefaults.flatMap(selector => {
+						const resolved = resolveModelRoleValue(selector, fullCatalog, {
+							settings: options.settings as Settings,
+							modelRegistry: options.modelRegistry as ModelRegistry,
+							sessionId: options.session.sessionId,
+							credentialSessionId,
+							aliasIntent: "preset-equivalent",
+						}).model;
+						return resolved ? [resolved.provider] : [];
+					}),
+				),
+			].sort();
+			const errorCode = credentialErrorProviders.length > 0 ? "authentication_failed" : "invalid_input";
 			if (configuredDefaults.length === 1) {
-				throw new Error(
-					`Model profile "${profileLabel}" default selector did not resolve: ${configuredDefaults[0]}`,
+				if (errorCode === "authentication_failed") {
+					// Preserve credential errors through proper class rather than a typed plain Error
+					throw new ModelProfileCredentialError(profileLabel, credentialErrorProviders, "default");
+				}
+				throw Object.assign(
+					new Error(`Model profile "${profileLabel}" default selector did not resolve: ${configuredDefaults[0]}`),
+					{ code: "invalid_input" },
 				);
 			}
-			throw new Error(`Model profile "${profileLabel}" default selectors did not resolve to an authenticated model`);
+			if (errorCode === "authentication_failed") {
+				throw new ModelProfileCredentialError(profileLabel, credentialErrorProviders, "default");
+			}
+			throw Object.assign(
+				new Error(`Model profile "${profileLabel}" default selectors did not resolve to an authenticated model`),
+				{
+					code: "invalid_input",
+				},
+			);
 		}
 
 		const { modelRoles, agentModelOverrides } = await preflightModelProfileRoleBindings({
