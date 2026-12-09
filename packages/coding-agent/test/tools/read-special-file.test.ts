@@ -18,7 +18,7 @@ function createSession(cwd: string): ToolSession {
 			id: `special-${toolType}`,
 			path: path.join(cwd, `special-${toolType}.log`),
 		}),
-		settings: Settings.isolated({ "read.summarize.enabled": false, readHashLines: false }),
+		settings: Settings.isolated({ "read.summarize.enabled": false }),
 	} as unknown as ToolSession;
 }
 
