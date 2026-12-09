@@ -293,7 +293,9 @@ function configureDefaultComposerChrome(editor: CustomEditor): void {
 	editor.setPlaceholder(getDefaultComposerPlaceholder());
 	editor.setPaddingX(1);
 	editor.setRightGutterWidth(COMPOSER_RIGHT_GUTTER_WIDTH);
-	editor.setTopBorder(undefined);
+	if (typeof editor.getTopBorder !== "function" || editor.getTopBorder() !== undefined) {
+		editor.setTopBorder(undefined);
+	}
 }
 
 interface WorkingMessageAccent {
@@ -602,6 +604,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	#ircSplitView: IrcSplitViewComponent;
 	#ircSidebarAvailable = false;
 	#ircSidebarRequestedVisible = false;
+	#topBorderClearedEditors = new WeakSet<object>();
 
 	constructor(
 		session: AgentSession,
@@ -1584,7 +1587,15 @@ export class InteractiveMode implements InteractiveModeContext {
 
 	#setComposerTopBorder(): void {
 		// Keep the composer as a plain closed input rectangle; status-line
-		// rendering stays outside the input area.
+		// rendering stays outside the input area. Guard against redundant calls
+		// so Editor.#layoutCache is not invalidated when top border is already unset.
+		if (typeof this.editor.getTopBorder === "function") {
+			if (this.editor.getTopBorder() === undefined) return;
+			this.editor.setTopBorder(undefined);
+			return;
+		}
+		if (this.#topBorderClearedEditors.has(this.editor)) return;
+		this.#topBorderClearedEditors.add(this.editor);
 		this.editor.setTopBorder(undefined);
 	}
 
