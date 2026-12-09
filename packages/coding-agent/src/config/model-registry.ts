@@ -8172,6 +8172,10 @@ export class ModelRegistry {
 		this.#runtimeModelOverlays = this.#runtimeModelOverlays.filter(overlay => overlay.provider !== providerName);
 		this.#removeOwnedConfigApiKey(providerName);
 		this.#clearDescriptorDiscoveryEvidence(providerName);
+		const circuitPrefix = `${providerName}/`;
+		for (const key of this.#selectorCircuits.keys()) {
+			if (key.startsWith(circuitPrefix)) this.#selectorCircuits.delete(key);
+		}
 	}
 
 	/**
