@@ -2172,7 +2172,10 @@ export async function executionApprovalLineage(
 			assertNoFutureWorkflowEnvelope(ultragoalRead.value, "ultragoal", "execution approval upstream");
 			if (await warnAndAuditOutOfBandIfNeeded(cwd, sessionId, ultragoalPath, "ultragoal"))
 				throw new StateCommandError(2, "execution approval refuses tampered upstream state");
-			const expectedHandoffAt = current.value.upstream_handoff_at ?? current.value.handoff_at;
+			// For Ultragoal return validation, authenticate against the DIRECT ultragoal handoff_at,
+			// not a stale ancestor upstream_handoff_at preserved from earlier in the lineage chain
+			// (e.g., from DI->RP->UG->RP flow, use UG->RP handoff_at, not DI->RP upstream_handoff_at)
+			const expectedHandoffAt = current.value.handoff_at;
 			if (
 				ultragoalRead.value.active !== false ||
 				ultragoalRead.value.current_phase !== "handoff" ||
@@ -4859,6 +4862,9 @@ async function handleHandoffUnlocked(
 					unknown
 				>)
 			: migrateWorkflowState(existingCallee, workflowCallee).state;
+	// When a workflow that was previously a caller (had handoff_from) is handed off to again,
+	// clear the old reverse edge so cycle detection works for re-entry. This handles both
+	// backward handoff and same-run re-entry scenarios (e.g., RP->UG->RP->UG).
 	const mergedCalleeState: Record<string, unknown> = {
 		...normalizedCallee,
 		skill: workflowCallee,
@@ -4870,6 +4876,9 @@ async function handleHandoffUnlocked(
 		updated_at: handoffAt,
 		receipt: calleeReceipt,
 	};
+	// Explicitly clear handoff_from and upstream_handoff_at from previous caller state
+	// to prevent cycle detection errors on same-run re-entry
+	delete mergedCalleeState.upstream_handoff_at;
 	if (sessionId && typeof mergedCalleeState.session_id !== "string") {
 		mergedCalleeState.session_id = sessionId;
 	}
@@ -4899,6 +4908,11 @@ async function handleHandoffUnlocked(
 		updated_at: handoffAt,
 		receipt: callerReceipt,
 	};
+	// When a workflow that was previously a callee (had handoff_from) hands off back,
+	// clear the reverse edge to prevent cycle detection errors on subsequent re-entry
+	if (typeof normalizedCaller.handoff_from === "string") {
+		delete mergedCallerState.handoff_from;
+	}
 
 	await beginWorkflowTransactionJournal({
 		cwd,
