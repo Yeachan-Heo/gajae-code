@@ -840,6 +840,77 @@ describe("planMigration — agents", () => {
 });
 
 describe("legacy agent repair regressions", () => {
+	test("complete legacy header with an empty prompt is rejected", async () => {
+		for (const body of ["", " \n\t"]) {
+			const content = `---\nname: executor\ndescription: interrupted\n---\n${body}`;
+			await writeDestAgentContent("claude-code-executor", content);
+			const planned = await planMigration({
+				results: [result({ agentCandidates: [agent("executor")] })],
+				destinations: dest,
+				force: false,
+			});
+			expect(planned.actions[0].status).toBe("failed_invalid_destination");
+			expect(planned.actions[0].reason).toContain("restore");
+			await executeActions(planned.actions, { project: true });
+			expect(await fs.readFile(path.join(dest.agentsDir, "claude-code-executor.md"), "utf-8")).toBe(content);
+		}
+	});
+
+	test("repair refuses in-place edits made after planning", async () => {
+		await writeDestAgentContent("claude-code-executor", "---\nname: executor\n---\nOriginal");
+		const planned = await planMigration({
+			results: [result({ agentCandidates: [agent("executor")] })],
+			destinations: dest,
+			force: false,
+		});
+		const destination = path.join(dest.agentsDir, "claude-code-executor.md");
+		const before = await fs.stat(destination);
+		const edited = "---\nname: executor\n---\nUser edit";
+		await fs.writeFile(destination, edited);
+		expect((await fs.stat(destination)).ino).toBe(before.ino);
+		expect((await executeActions(planned.actions, { project: true }))[0].status).toBe("failed_io");
+		expect(await fs.readFile(destination, "utf-8")).toBe(edited);
+	});
+
+	test("repair opens its directory before publication and retries durability on skip", async () => {
+		const content = "---\nname: executor\n---\nOriginal";
+		await writeDestAgentContent("claude-code-executor", content);
+		const input = { results: [result({ agentCandidates: [agent("executor")] })], destinations: dest, force: false };
+		const destination = path.join(dest.agentsDir, "claude-code-executor.md");
+		const planned = await planMigration(input);
+		const open = fs.open;
+		let failOpen = true;
+		let syncs = 0;
+		const injected = spyOn(fs, "open").mockImplementation(async (...args: Parameters<typeof fs.open>) => {
+			if (String(args[0]) === dest.agentsDir && failOpen) throw new Error("directory inaccessible");
+			const handle = await open(...args);
+			if (String(args[0]) === dest.agentsDir) {
+				const sync = handle.sync.bind(handle);
+				handle.sync = async () => {
+					syncs++;
+					if (syncs <= 2) throw new Error("directory sync failure");
+					await sync();
+				};
+			}
+			return handle;
+		});
+		try {
+			expect((await executeActions(planned.actions, { project: true }))[0].status).toBe("failed_io");
+			expect(await fs.readFile(destination, "utf-8")).toBe(content);
+			failOpen = false;
+			expect((await executeActions(planned.actions, { project: true }))[0].status).toBe("failed_io");
+			expect(await fs.readFile(destination, "utf-8")).toContain("name: claude-code-executor");
+			const retry = await planMigration(input);
+			expect((await executeActions(retry.actions, { project: true }))[0].status).toBe("failed_io");
+			expect((await executeActions((await planMigration(input)).actions, { project: true }))[0].status).toBe(
+				"skipped_exists",
+			);
+			expect(syncs).toBe(3);
+		} finally {
+			injected.mockRestore();
+		}
+	});
+
 	test("identity repair preserves CRLF body whitespace and comments", async () => {
 		const body = "\r\n  Customized prompt  \r\n<!-- keep this -->\r\n\r\n";
 		await writeDestAgentContent(

@@ -967,6 +967,7 @@ export async function planMigration(input: PlanInput): Promise<PlanOutput> {
 					let preservedContent: string;
 					try {
 						if (!document) throw new Error("missing frontmatter delimiters");
+						if (!document[4].trim()) throw new Error("empty prompt in partial destination");
 						const metadata = YAML.parse(document[2]);
 						if (!metadata || typeof metadata !== "object" || Array.isArray(metadata)) {
 							throw new Error("frontmatter must be a mapping");
@@ -977,7 +978,8 @@ export async function planMigration(input: PlanInput): Promise<PlanOutput> {
 							...base,
 							operation: "fail",
 							status: "failed_invalid_destination",
-							reason: "agent destination has invalid frontmatter; restore the existing document or use --force",
+							reason:
+								"agent destination has invalid frontmatter or an empty prompt; restore the existing document or use --force",
 						});
 						plannedAgents.set(collisionKey, { name, destination });
 						continue;
@@ -987,7 +989,7 @@ export async function planMigration(input: PlanInput): Promise<PlanOutput> {
 						operation: "update",
 						status: "updated",
 						reason: "repaired legacy protected-role frontmatter",
-						agent: { content: preservedContent },
+						agent: { content: preservedContent, expectedContent: existingContent },
 					});
 				} else if (protectedNameBefore && !existingName) {
 					actions.push({
@@ -998,7 +1000,14 @@ export async function planMigration(input: PlanInput): Promise<PlanOutput> {
 							"agent destination has missing or invalid identity; restore the existing document or use --force",
 					});
 				} else {
-					actions.push({ ...base, operation: "skip", status: "skipped_exists" });
+					actions.push({
+						...base,
+						operation: "skip",
+						status: "skipped_exists",
+						...(protectedNameBefore && existingName === name
+							? { agent: { content: existingContent ?? "", syncDirectory: true } }
+							: {}),
+					});
 				}
 			} else {
 				actions.push({
