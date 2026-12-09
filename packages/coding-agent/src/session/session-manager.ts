@@ -21935,31 +21935,56 @@ export class SessionManager {
 	}
 
 	/**
-	 * Non-blank text of the user messages on the active branch, oldest first and untrimmed.
-	 * Unlike {@link getBranch}, this resolves no resident payload: cold-spilled entries (whose
-	 * resident text is a storage notice) are skipped, and only string text blocks are read.
+	 * First and latest five non-blank user texts on the active branch, oldest first and untrimmed.
+	 * Cold-spilled entries are skipped; only text sentinels are resolved, never images.
+	 * The exact first message requires a full parent walk, but retained text and cycle state
+	 * are constant-size rather than proportional to branch length.
 	 */
 	getActiveBranchUserTexts(): string[] {
 		const texts: string[] = [];
-		const visited = new Set<string>();
+		let first: string | undefined;
+		const readText = (value: unknown): string => {
+			if (typeof value === "string") return value;
+			if (!isResidentBlobSentinel(value) || value.kind !== "text") return "";
+			return materializeResidentValueSync(
+				value,
+				this.#residentBlobStores(),
+				undefined,
+				new Map(),
+				"placeholder",
+			) as string;
+		};
 		let current = this.#leafId ? this.#resolveEntry(this.#leafId) : undefined;
+		// Brent's cycle detection needs one checkpoint, not a branch-sized visited set.
+		let checkpoint = current?.id;
+		let power = 1;
+		let distance = 0;
 		while (current) {
-			if (visited.has(current.id)) break;
-			visited.add(current.id);
 			if (current.type === "message" && !current.evictedContent && current.message.role === "user") {
 				const content = current.message.content;
-				const text =
-					typeof content === "string"
-						? content
-						: content
-								.filter(block => block.type === "text" && typeof block.text === "string")
-								.map(block => (block as { text: string }).text)
-								.join("\n");
-				if (text.trim()) texts.push(text);
+				const text = Array.isArray(content)
+					? content
+							.filter(block => block.type === "text")
+							.map(block => readText(block.text))
+							.join("\n")
+					: readText(content);
+				if (text.trim()) {
+					if (texts.length < 5) texts.push(text);
+					else first = text;
+				}
 			}
 			current = current.parentId ? this.#resolveEntry(current.parentId) : undefined;
+			distance++;
+			if (current && current.id === checkpoint) return [];
+			if (distance === power) {
+				checkpoint = current?.id;
+				power *= 2;
+				distance = 0;
+			}
 		}
-		return texts.reverse();
+		texts.reverse();
+		if (first !== undefined) texts.unshift(first);
+		return texts;
 	}
 
 	/**

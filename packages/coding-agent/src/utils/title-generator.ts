@@ -100,7 +100,7 @@ export function buildConversationTitleInput(
 /**
  * Title input for `/rename` without an argument. After compaction the live context may hold no
  * user message, so this falls back, in order, to the user text persisted on the active branch
- * (cold-spilled entries skipped, no payload resolved) and then to the newest compaction or branch
+ * (cold-spilled entries skipped, only text payloads resolved) and then to the newest compaction or branch
  * summary in the live context.
  */
 export function buildConversationTitleInputWithFallback(

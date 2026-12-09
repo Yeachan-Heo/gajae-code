@@ -3,6 +3,7 @@ import type { AgentMessage } from "@gajae-code/agent-core";
 import { SessionManager } from "../src/session/session-manager";
 import { MemorySessionStorage } from "../src/session/session-storage";
 import { buildConversationTitleInput, buildConversationTitleInputWithFallback } from "../src/utils/title-generator";
+import { makeAssistantMessage } from "./session-manager/helpers";
 
 function user(content: unknown): AgentMessage {
 	return { role: "user", content, timestamp: 0 } as AgentMessage;
@@ -85,6 +86,83 @@ describe("buildConversationTitleInputWithFallback", () => {
 		const messages = [summary("Old context"), summary("Branch context", "branchSummary"), summary("Newest context")];
 		expect(buildConversationTitleInputWithFallback(messages, persisted())).toBe("Newest context");
 		expect(buildConversationTitleInputWithFallback([summary("Older"), summary("  ")], persisted())).toBe("Older");
+	});
+
+	for (const shape of ["string", "blocks"] as const) {
+		it(`reads resumed resident ${shape} text after compaction without image reads`, async () => {
+			const storage = new MemorySessionStorage();
+			const session = SessionManager.create("/cwd", "/sessions", storage);
+			const text = "resident prompt ".repeat(4000);
+			const id = session.appendMessage({
+				role: "user",
+				content:
+					shape === "string"
+						? text
+						: [
+								{ type: "text", text },
+								{ type: "image", data: "a".repeat(60000), mimeType: "image/png" },
+							],
+				timestamp: 0,
+			});
+			session.appendMessage(makeAssistantMessage());
+			session.appendCompaction("summary", "short", id, 123);
+			await session.flush();
+			const file = session.getSessionFile()!;
+			await session.close();
+			const resumed = await SessionManager.open(file, "/sessions", storage);
+			try {
+				const before = resumed.getObservabilityStatsForTests();
+				expect(buildConversationTitleInputWithFallback([summary("summary")], resumed)).toBe(
+					`${text.slice(0, 400)}…`,
+				);
+				const after = resumed.getObservabilityStatsForTests();
+				expect(after.residentImageReadCount).toBe(before.residentImageReadCount);
+				expect(after.coldSpillReadCount).toBe(before.coldSpillReadCount);
+			} finally {
+				await resumed.close();
+			}
+		});
+	}
+
+	it("bounds the query to first and latest five eligible messages on the active branch", () => {
+		const session = persisted(...Array.from({ length: 100 }, (_, index) => `message ${index}`));
+		const leaf = session.getLeafId()!;
+		session.appendMessage({ role: "user", content: "abandoned branch", timestamp: 0 });
+		session.branch(leaf);
+		session.appendMessage({ role: "user", content: "  ", timestamp: 0 });
+		expect(session.getActiveBranchUserTexts()).toEqual([
+			"message 0",
+			"message 95",
+			"message 96",
+			"message 97",
+			"message 98",
+			"message 99",
+		]);
+	});
+
+	it("uses summary fallback for a cyclic persisted branch", async () => {
+		const storage = new MemorySessionStorage();
+		const session = SessionManager.create("/cwd", "/sessions", storage);
+		const id = session.appendMessage({ role: "user", content: "cyclic prompt", timestamp: 0 });
+		session.appendMessage(makeAssistantMessage());
+		await session.flush();
+		const file = session.getSessionFile()!;
+		await session.close();
+		const entries = storage
+			.readTextSync(file)
+			.trim()
+			.split("\n")
+			.map(line => JSON.parse(line) as { id?: string; parentId?: string });
+		for (const entry of entries) {
+			if (entry.id === id) entry.parentId = id;
+		}
+		storage.writeTextSync(file, `${entries.map(entry => JSON.stringify(entry)).join("\n")}\n`);
+		const resumed = await SessionManager.open(file, "/sessions", storage);
+		try {
+			expect(buildConversationTitleInputWithFallback([summary("safe summary")], resumed)).toBe("safe summary");
+		} finally {
+			await resumed.close();
+		}
 	});
 
 	it("skips cold-spilled user entries without resolving branch payloads", () => {
