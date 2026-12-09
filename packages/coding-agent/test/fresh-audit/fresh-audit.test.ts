@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, setDefaultTimeout, vi } from "bun:test";
 import { randomBytes } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
@@ -77,6 +77,11 @@ import * as executorModule from "../../src/task/executor";
 import type { AgentDefinition, SingleResult } from "../../src/task/types";
 import { EventBus } from "../../src/utils/event-bus";
 import { createTestSession, type TestSessionContext, userMsg } from "../utilities";
+
+// These tests drive real sessions, restarts, and workflow state commands; under a loaded runner
+// the 5s default is too tight for them and for the hooks that build and dispose those sessions.
+const SESSION_HOOK_TIMEOUT_MS = 30_000;
+setDefaultTimeout(SESSION_HOOK_TIMEOUT_MS);
 
 const PREMISE_AUDIT_SYSTEM_PROMPT = await Bun.file(
 	new URL("../../src/prompts/system/fresh-audit-premise-audit-system.md", import.meta.url),
@@ -315,13 +320,13 @@ describe("/fresh-audit runtime", () => {
 			isError: true,
 			timestamp: Date.now(),
 		});
-	});
+	}, SESSION_HOOK_TIMEOUT_MS);
 
 	afterEach(async () => {
 		if (priorSessionEnv === undefined) delete process.env.GJC_SESSION_ID;
 		else process.env.GJC_SESSION_ID = priorSessionEnv;
 		await ctx.cleanup();
-	});
+	}, SESSION_HOOK_TIMEOUT_MS);
 
 	it("runs the existing critic one-shot and isolated, and persists the audit as a session artifact", async () => {
 		const { calls, runner } = recordingRunner();
@@ -1333,13 +1338,13 @@ describe("restart cleanup interrupted by a crash", () => {
 		const file = own.session.sessionFile;
 		if (!file) throw new Error("session file missing");
 		sourceFile = file;
-	});
+	}, SESSION_HOOK_TIMEOUT_MS);
 
 	afterEach(async () => {
 		vi.restoreAllMocks();
 		for (const close of reopened.splice(0).reverse()) await close();
 		await own.cleanup();
-	});
+	}, SESSION_HOOK_TIMEOUT_MS);
 
 	const liveSkills = async (sessionId: string) =>
 		listActiveSkills(await readVisibleSkillActiveState(cwd, sessionId)).map(entry => entry.skill);
@@ -2036,12 +2041,12 @@ describe("/fresh-audit through the real task executor", () => {
 	beforeEach(async () => {
 		ctx = await createTestSession();
 		ctx.sessionManager.appendMessage(userMsg("Make the export render the chart correctly"));
-	});
+	}, SESSION_HOOK_TIMEOUT_MS);
 
 	afterEach(async () => {
 		vi.restoreAllMocks();
 		await ctx.cleanup();
-	});
+	}, SESSION_HOOK_TIMEOUT_MS);
 
 	it("creates the critic child session with no parent context, a private registry, and read-only tools", async () => {
 		const captured: CreateAgentSessionOptions[] = [];

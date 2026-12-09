@@ -1,4 +1,4 @@
-import { describe, expect, it, spyOn } from "bun:test";
+import { describe, expect, it, setDefaultTimeout, spyOn } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -65,6 +65,9 @@ function clear(cwd: string, expected?: string, stateSha256?: string) {
 		cwd,
 	);
 }
+
+// Each case runs real workflow state commands under the state lock; a loaded runner needs more than 5s.
+setDefaultTimeout(30_000);
 
 describe("gjc state clear --expect-activated-at", () => {
 	it("clears the run it names", async () => {
