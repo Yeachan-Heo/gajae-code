@@ -2759,6 +2759,10 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 
 		const archivePath = await this.#resolveArchiveReadPath(readPath, signal);
 		if (archivePath) {
+			const kind = specialFileKind(await Bun.file(archivePath.absolutePath).stat());
+			if (kind) {
+				throw new ToolError(`Cannot open '${readPath}': it is a ${kind}, not a regular file or directory.`);
+			}
 			const archiveSubPath = splitPathAndSel(archivePath.archiveSubPath);
 			const archiveParsed = parseSel(archiveSubPath.sel);
 			return this.#readArchive(

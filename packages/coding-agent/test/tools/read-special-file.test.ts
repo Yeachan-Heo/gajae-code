@@ -71,6 +71,19 @@ async function settleOrHang(fifo: string, work: Promise<unknown>): Promise<unkno
 }
 
 describe.skipIf(process.platform === "win32")("special files on other read routes", () => {
+	for (const extension of ["tar", "tar.gz", "tgz", "zip"]) {
+		for (const selector of ["", ":member.txt:1-2"]) {
+			test(`refuses an archive FIFO via .${extension}${selector}`, async () => {
+				const fifo = path.join(tempDir, `pipe.${extension}`);
+				expect(Bun.spawnSync(["mkfifo", fifo]).exitCode).toBe(0);
+				const tool = new ReadTool(createSession(tempDir));
+				const outcome = await settleOrHang(fifo, tool.execute("read-archive-fifo", { path: `${fifo}${selector}` }));
+				expect(outcome).toBeInstanceOf(Error);
+				expect((outcome as Error).message).toContain("it is a FIFO, not a regular file or directory.");
+			});
+		}
+	}
+
 	test("the :conflicts selector refuses a FIFO instead of blocking", async () => {
 		const fifo = path.join(tempDir, "pipe.ts");
 		expect(Bun.spawnSync(["mkfifo", fifo]).exitCode).toBe(0);
