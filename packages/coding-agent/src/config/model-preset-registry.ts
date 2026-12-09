@@ -380,6 +380,7 @@ const SUPPORTED_PRESET_APIS: ReadonlySet<string> = new Set(
 		"cursor-agent": true,
 		"devin-acp": true,
 		"google-generative-ai": true,
+		"google-interactions": true,
 		"google-vertex": true,
 		"kiro-codewhisperer-stream": true,
 		"ollama-chat": true,
@@ -1007,45 +1008,200 @@ function quoteCanonicalString(value: string): string {
 	return JSON_STRING_ESCAPES.test(value) ? JSON.stringify(value) : `"${value}"`;
 }
 
-function serializeCanonicalJson(value: unknown, stack: Set<object>): string {
+class CanonicalOrderedObject {
+	constructor(
+		readonly keys: string[],
+		readonly values: unknown[],
+	) {}
+}
+
+interface CanonicalNormalizeState {
+	needsManualEmit: boolean;
+}
+
+function sortKeysInPlace(keys: string[]): void {
+	const len = keys.length;
+	if (len <= 1) return;
+	if (len <= 24) {
+		for (let i = 1; i < len; i++) {
+			const current = keys[i]!;
+			let j = i - 1;
+			if (keys[j]! <= current) continue;
+			while (j >= 0 && keys[j]! > current) {
+				keys[j + 1] = keys[j]!;
+				j--;
+			}
+			keys[j + 1] = current;
+		}
+		return;
+	}
+	keys.sort();
+}
+
+function normalizeForNativeCanonicalJson(value: unknown, stack: Set<object>, state: CanonicalNormalizeState): unknown {
+	if (value === null) return null;
+	switch (typeof value) {
+		case "string":
+			if (!value.isWellFormed()) assertCanonicalUnicode(value);
+			return value;
+		case "number":
+			if (!Number.isFinite(value)) throw new TypeError("Canonical JSON rejects non-finite numbers.");
+			return value;
+		case "boolean":
+			return value;
+		case "object":
+			break;
+		default:
+			throw new TypeError(`Canonical JSON rejects ${typeof value}.`);
+	}
+	const obj = value as object;
+	if (stack.size > 0 && stack.has(obj)) throw new TypeError("Canonical JSON rejects cycles.");
+	let pushed = false;
+	if (Array.isArray(obj)) {
+		const out: unknown[] = [];
+		for (let index = 0; index < obj.length; index++) {
+			if (!Object.hasOwn(obj, index)) throw new TypeError("Canonical JSON rejects sparse arrays.");
+			const elem = obj[index];
+			if (elem === null) {
+				out.push(null);
+			} else if (typeof elem === "string") {
+				if (!elem.isWellFormed()) assertCanonicalUnicode(elem);
+				out.push(elem);
+			} else if (typeof elem === "number") {
+				if (!Number.isFinite(elem)) throw new TypeError("Canonical JSON rejects non-finite numbers.");
+				out.push(elem);
+			} else if (typeof elem === "boolean") {
+				out.push(elem);
+			} else if (typeof elem === "object") {
+				if (!pushed) {
+					stack.add(obj);
+					pushed = true;
+				}
+				out.push(normalizeForNativeCanonicalJson(elem, stack, state));
+			} else {
+				throw new TypeError(`Canonical JSON rejects ${typeof elem}.`);
+			}
+		}
+		if (pushed) stack.delete(obj);
+		return out;
+	}
+	const proto = Object.getPrototypeOf(obj);
+	if (proto !== Object.prototype && proto !== null) throw new TypeError("Canonical JSON accepts plain objects only.");
+	const record = obj as Record<string, unknown>;
+	const keys = Object.keys(record);
+	const len = keys.length;
+	let sorted = true;
+	let needsOrderedObject = false;
+	for (let i = 0; i < len; i++) {
+		const key = keys[i]!;
+		if (key === "__proto__" || key === "toJSON") {
+			needsOrderedObject = true;
+		} else if (len > 1 && key.length > 0) {
+			const firstCode = key.charCodeAt(0);
+			if (firstCode >= 0x30 && firstCode <= 0x39) needsOrderedObject = true;
+		}
+		if (i > 0 && keys[i - 1]! > key) sorted = false;
+	}
+	if (!sorted) sortKeysInPlace(keys);
+	// ES2015 OwnPropertyKeys orders array-index keys numerically ahead of other keys,
+	// and plain `{}` treats `__proto__` as a prototype setter while JSON.stringify inspects `toJSON`.
+	// Preserve exact sorted key/value pairs without ever re-evaluating getters via a root fallback.
+	if (needsOrderedObject) {
+		state.needsManualEmit = true;
+		const values = new Array<unknown>(len);
+		for (let i = 0; i < len; i++) {
+			const key = keys[i]!;
+			if (!key.isWellFormed()) assertCanonicalUnicode(key);
+			const entry = record[key];
+			if (entry === null) {
+				values[i] = null;
+			} else if (typeof entry === "string") {
+				if (!entry.isWellFormed()) assertCanonicalUnicode(entry);
+				values[i] = entry;
+			} else if (typeof entry === "number") {
+				if (!Number.isFinite(entry)) throw new TypeError("Canonical JSON rejects non-finite numbers.");
+				values[i] = entry;
+			} else if (typeof entry === "boolean") {
+				values[i] = entry;
+			} else if (typeof entry === "object") {
+				if (!pushed) {
+					stack.add(obj);
+					pushed = true;
+				}
+				values[i] = normalizeForNativeCanonicalJson(entry, stack, state);
+			} else {
+				throw new TypeError(`Canonical JSON rejects ${typeof entry}.`);
+			}
+		}
+		if (pushed) stack.delete(obj);
+		return new CanonicalOrderedObject(keys, values);
+	}
+	const out: Record<string, unknown> = {};
+	for (let i = 0; i < len; i++) {
+		const key = keys[i]!;
+		if (!key.isWellFormed()) assertCanonicalUnicode(key);
+		const entry = record[key];
+		if (entry === null) {
+			out[key] = null;
+		} else if (typeof entry === "string") {
+			if (!entry.isWellFormed()) assertCanonicalUnicode(entry);
+			out[key] = entry;
+		} else if (typeof entry === "number") {
+			if (!Number.isFinite(entry)) throw new TypeError("Canonical JSON rejects non-finite numbers.");
+			out[key] = entry;
+		} else if (typeof entry === "boolean") {
+			out[key] = entry;
+		} else if (typeof entry === "object") {
+			if (!pushed) {
+				stack.add(obj);
+				pushed = true;
+			}
+			out[key] = normalizeForNativeCanonicalJson(entry, stack, state);
+		} else {
+			throw new TypeError(`Canonical JSON rejects ${typeof entry}.`);
+		}
+	}
+	if (pushed) stack.delete(obj);
+	return out;
+}
+
+function emitNormalizedCanonicalJson(value: unknown): string {
 	if (value === null) return "null";
 	if (typeof value === "boolean") return value ? "true" : "false";
-	if (typeof value === "number") {
-		if (!Number.isFinite(value)) throw new TypeError("Canonical JSON rejects non-finite numbers.");
-		return JSON.stringify(Object.is(value, -0) ? 0 : value);
-	}
-	if (typeof value === "string") {
-		assertCanonicalUnicode(value);
-		return quoteCanonicalString(value);
-	}
-	if (typeof value !== "object") throw new TypeError(`Canonical JSON rejects ${typeof value}.`);
-	if (stack.has(value)) throw new TypeError("Canonical JSON rejects cycles.");
-	stack.add(value);
-	try {
-		if (Array.isArray(value)) {
-			const entries: string[] = [];
-			for (let index = 0; index < value.length; index++) {
-				if (!Object.hasOwn(value, index)) throw new TypeError("Canonical JSON rejects sparse arrays.");
-				entries.push(serializeCanonicalJson(value[index], stack));
-			}
-			return `[${entries.join(",")}]`;
+	if (typeof value === "number") return JSON.stringify(Object.is(value, -0) ? 0 : value);
+	if (typeof value === "string") return quoteCanonicalString(value);
+	if (Array.isArray(value)) {
+		const entries = new Array<string>(value.length);
+		for (let i = 0; i < value.length; i++) {
+			entries[i] = emitNormalizedCanonicalJson(value[i]);
 		}
-		if (Object.getPrototypeOf(value) !== Object.prototype && Object.getPrototypeOf(value) !== null)
-			throw new TypeError("Canonical JSON accepts plain objects only.");
-		const record = value as Record<string, unknown>;
-		const entries: string[] = [];
-		for (const key of Object.keys(record).sort()) {
-			assertCanonicalUnicode(key);
-			entries.push(`${quoteCanonicalString(key)}:${serializeCanonicalJson(record[key], stack)}`);
+		return `[${entries.join(",")}]`;
+	}
+	if (value instanceof CanonicalOrderedObject) {
+		const { keys, values } = value;
+		const entries = new Array<string>(keys.length);
+		for (let i = 0; i < keys.length; i++) {
+			entries[i] = `${quoteCanonicalString(keys[i]!)}:${emitNormalizedCanonicalJson(values[i])}`;
 		}
 		return `{${entries.join(",")}}`;
-	} finally {
-		stack.delete(value);
 	}
+	const record = value as Record<string, unknown>;
+	const keys = Object.keys(record);
+	const entries = new Array<string>(keys.length);
+	for (let i = 0; i < keys.length; i++) {
+		const key = keys[i]!;
+		entries[i] = `${quoteCanonicalString(key)}:${emitNormalizedCanonicalJson(record[key])}`;
+	}
+	return `{${entries.join(",")}}`;
 }
 
 export function canonicalModelPresetRegistryJson(value: unknown): string {
-	return serializeCanonicalJson(value, new Set());
+	const state: CanonicalNormalizeState = { needsManualEmit: false };
+	const normalized = normalizeForNativeCanonicalJson(value, new Set(), state);
+	if (!state.needsManualEmit && !("toJSON" in Object.prototype) && !("toJSON" in Array.prototype)) {
+		return JSON.stringify(normalized);
+	}
+	return emitNormalizedCanonicalJson(normalized);
 }
 
 function sha256(bytes: Uint8Array | string): string {
