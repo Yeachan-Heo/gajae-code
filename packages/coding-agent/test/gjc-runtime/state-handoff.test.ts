@@ -3093,4 +3093,75 @@ describe("gjc state handoff", () => {
 			expect((await readJson(modeStatePath(cwd, TEST_SESSION_ID, "deep-interview")))?.active).toBe(false);
 		});
 	});
+
+	it("preserves Crystal lineage through forward handoff DI->RP", async () => {
+		await withTempCwd(async cwd => {
+			const diPath = modeStatePath(cwd, TEST_SESSION_ID, "deep-interview");
+			const rpPath = modeStatePath(cwd, TEST_SESSION_ID, "ralplan");
+			await writePublishedReadyCrystal(cwd);
+			await recordExecutionApproval(cwd);
+			await runNativeDeepInterviewCommand(["approve-execution", "--json"], cwd);
+
+			// DI -> RP forward handoff preserves DI lineage on RP
+			const rpHandoff = await runNativeStateCommand(
+				["handoff", "--mode", "deep-interview", "--to", "ralplan", "--json"],
+				cwd,
+			);
+			expect(rpHandoff.status, rpHandoff.stderr).toBe(0);
+
+			// Verify that DI lineage is preserved on RP
+			const diAfterRp = (await readJson(diPath))!;
+			expect(diAfterRp.handoff_from).toBeUndefined();
+			expect(diAfterRp.upstream_handoff_at).toBeUndefined();
+
+			const rpAfterHandoff = (await readJson(rpPath))!;
+			expect(rpAfterHandoff.handoff_from).toBe("deep-interview");
+			expect(rpAfterHandoff.upstream_handoff_at).toBeUndefined();
+		});
+	});
+
+	it("clears lineage on backward handoff UG->RP to allow re-entry", async () => {
+		await withTempCwd(async cwd => {
+			const ugPath = modeStatePath(cwd, TEST_SESSION_ID, "ultragoal");
+			const rpPath = modeStatePath(cwd, TEST_SESSION_ID, "ralplan");
+
+			// Initialize UG with handoff_from (as if it came from RP)
+			const diUgHandoffAt = "2026-01-01T12:00:00.000Z";
+			await writeJson(ugPath, {
+				skill: "ultragoal",
+				version: WORKFLOW_STATE_VERSION,
+				active: true,
+				current_phase: "executing",
+				handoff_from: "ralplan",
+				handoff_at: diUgHandoffAt,
+			});
+
+			// Initialize RP to be ready for return handoff
+			await writeJson(rpPath, {
+				skill: "ralplan",
+				version: WORKFLOW_STATE_VERSION,
+				active: true,
+				current_phase: "planning",
+			});
+
+			// UG -> RP backward handoff
+			const rpReturn = await runNativeStateCommand(
+				["handoff", "--mode", "ultragoal", "--to", "ralplan", "--json"],
+				cwd,
+			);
+			expect(rpReturn.status, rpReturn.stderr).toBe(0);
+
+			// UG should clear its reverse edge on backward handoff
+			const ugAfterReturn = (await readJson(ugPath))!;
+			expect(ugAfterReturn.active).toBe(false);
+			expect(ugAfterReturn.handoff_to).toBe("ralplan");
+			expect(ugAfterReturn.handoff_from).toBeUndefined();
+			expect(ugAfterReturn.upstream_handoff_at).toBeUndefined();
+
+			// RP comes back active with UG lineage
+			const rpAfterReturn = (await readJson(rpPath))!;
+			expect(rpAfterReturn.active).toBe(true);
+			expect(rpAfterReturn.handoff_from).toBe("ultragoal");
+		});
+	});
 });

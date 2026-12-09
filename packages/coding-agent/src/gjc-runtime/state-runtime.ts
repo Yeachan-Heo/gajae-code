@@ -4769,6 +4769,12 @@ async function handleHandoffUnlocked(
 			updated_at: handoffAt,
 			receipt: callerReceipt,
 		};
+		// Apply return cleanup for backward handoff (UG->RP) to clear reverse edge,
+		// matching the main path logic to prevent cycle detection errors on re-entry.
+		if (caller === "ultragoal" && workflowCallee === "ralplan") {
+			delete recoveryCallerState.handoff_from;
+			delete recoveryCallerState.upstream_handoff_at;
+		}
 		const callerWrite = await writeJsonAtomic(cwd, callerPath, recoveryCallerState, "handoff", {
 			sessionId,
 			skill: caller,
@@ -4908,12 +4914,10 @@ async function handleHandoffUnlocked(
 		updated_at: handoffAt,
 		receipt: callerReceipt,
 	};
-	// When a workflow that was previously a callee (had handoff_from) hands off back,
-	// clear the reverse edge to prevent cycle detection errors on subsequent re-entry.
-	// Also clear upstream_handoff_at which may contain a stale timestamp from an earlier
-	// ancestor (e.g., from a DI->RP->UG->RP transition), so it doesn't confuse Deep Interview
-	// lineage checks on the next forward handoff.
-	if (typeof normalizedCaller.handoff_from === "string") {
+	// Only during backward handoff (ultragoal->ralplan) do we clear the reverse edge.
+	// For forward handoffs (e.g., DI->RP->UG), preserve lineage so that subsequent
+	// approval retry can validate ancestry through the Crystal handoff_at timestamp.
+	if (caller === "ultragoal" && workflowCallee === "ralplan") {
 		delete mergedCallerState.handoff_from;
 		delete mergedCallerState.upstream_handoff_at;
 	}
