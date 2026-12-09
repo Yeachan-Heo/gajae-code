@@ -5459,7 +5459,9 @@ export class ModelRegistry {
 		const discoveries = await Promise.all(
 			managerOptions.map(entry => this.#discoverWithModelManager(entry, strategy, providerRefresh)),
 		);
-		return discoveries.flat();
+		return discoveries.flatMap((models, index) =>
+			(managerOptions[index].isCurrentContext?.() ?? true) ? models : [],
+		);
 	}
 
 	#specialProviderDescriptors(credentialSessionId?: string): SpecialProviderDescriptor[] {
@@ -5533,6 +5535,16 @@ export class ModelRegistry {
 		// Pin the credential row identity used for key resolution so expiry check and refresh
 		// use the same row, and detect selector changes during async refresh.
 		const peekKey = async (descriptor: { providerId: string }) => {
+			const switchGeneration = this.authStorage.getSessionCredentialSwitchGeneration(
+				descriptor.providerId,
+				credentialSessionId,
+			);
+			const isCurrentSelection = () =>
+				this.authStorage.getSessionCredentialSwitchGeneration(descriptor.providerId, credentialSessionId) ===
+					switchGeneration &&
+				this.authStorage.getSelectedOAuthCredentialRowId(descriptor.providerId, credentialSessionId, {
+					owner: this.#authStorageConfigOwner,
+				}) === effectiveRowId;
 			const oauthRefreshGeneration = this.authStorage.getProviderOAuthRefreshGeneration(descriptor.providerId);
 			const configurationGeneration = this.authStorage.getProviderConfigurationGeneration(
 				descriptor.providerId,
@@ -5594,13 +5606,14 @@ export class ModelRegistry {
 				return { apiKey: undefined, authGeneration: undefined, credentialRowId: undefined };
 			}
 			// Discard if the effective credential row changed during the refresh await.
-			if (effectiveRowId !== currentRowId) {
+			if (effectiveRowId !== currentRowId || !isCurrentSelection()) {
 				return { apiKey: undefined, authGeneration: undefined, credentialRowId: undefined };
 			}
 			return {
 				apiKey,
 				authGeneration: this.#getProviderEvidenceGeneration(descriptor.providerId, apiKey),
 				credentialRowId: currentRowId,
+				isCurrentSelection,
 			};
 		};
 		const [standardProviderCredentials, specialProviderCredentials] = await Promise.all([
@@ -5610,7 +5623,7 @@ export class ModelRegistry {
 		const options: ModelManagerDiscoveryOptions[] = [];
 		for (let i = 0; i < standardProviderDescriptors.length; i++) {
 			const descriptor = standardProviderDescriptors[i];
-			const { apiKey, authGeneration, credentialRowId } = standardProviderCredentials[i];
+			const { apiKey, authGeneration, credentialRowId, isCurrentSelection } = standardProviderCredentials[i];
 			const requestApiKey = isVllmNoAuthToken(descriptor.providerId, apiKey) ? undefined : apiKey;
 			const baseUrl = this.#getProviderBaseUrlForDiscovery(descriptor.providerId);
 			const allowsKeylessDiscovery =
@@ -5634,13 +5647,19 @@ export class ModelRegistry {
 					endpointContainsUserinfo: this.#urlContainsUserinfo(baseUrl ?? ""),
 					credentialRowId,
 					credentialSessionId,
+					isCurrentContext: isCurrentSelection,
 				});
 			}
 		}
 
 		for (let i = 0; i < enabledSpecialProviderDescriptors.length; i++) {
 			const descriptor = enabledSpecialProviderDescriptors[i];
-			const { apiKey: apiKeyValue, authGeneration, credentialRowId } = specialProviderCredentials[i];
+			const {
+				apiKey: apiKeyValue,
+				authGeneration,
+				credentialRowId,
+				isCurrentSelection,
+			} = specialProviderCredentials[i];
 			const key = descriptor.resolveKey(apiKeyValue);
 			if (
 				authGeneration !== undefined &&
@@ -5648,9 +5667,9 @@ export class ModelRegistry {
 				isAuthenticated(key)
 			) {
 				const projectId = descriptor.resolveProjectId?.(key, apiKeyValue);
-				const isCurrentContext = descriptor.resolveProjectId
-					? () => descriptor.resolveProjectId?.(key, apiKeyValue) === projectId
-					: undefined;
+				const isCurrentContext = () =>
+					(isCurrentSelection?.() ?? true) &&
+					(!descriptor.resolveProjectId || descriptor.resolveProjectId(key, apiKeyValue) === projectId);
 				const managerOptions = descriptor.createOptions(key, projectId);
 				const baseUrl = this.#getProviderBaseUrlForDiscovery(descriptor.providerId) ?? "";
 				options.push({
@@ -5662,7 +5681,7 @@ export class ModelRegistry {
 					projectId,
 					credentialRowId,
 					credentialSessionId,
-					...(isCurrentContext ? { isCurrentContext } : {}),
+					isCurrentContext,
 				});
 			}
 		}
@@ -5786,6 +5805,7 @@ export class ModelRegistry {
 				...(options.fetchDynamicModels
 					? {
 							fetchDynamicModels: async () => {
+								if (!isCurrentDiscovery()) return null;
 								let fetchDynamicModels = options.fetchDynamicModels;
 								if (strategy === "online-if-uncached" && this.authStorage.hasOAuth(options.providerId)) {
 									if (!isCurrentDiscovery()) return null;

@@ -11678,6 +11678,55 @@ describe("ModelRegistry", () => {
 			}
 		});
 
+		for (const switchAt of ["refresh", "fetch"] as const) {
+			test(`fences soft credential switches during ${switchAt}`, async () => {
+				const entered = Promise.withResolvers<void>();
+				const resume = Promise.withResolvers<void>();
+				authStorage.close();
+				authStorage = await AuthStorage.create(path.join(tempDir, "testauth.db"), {
+					refreshOAuthCredential: async (_provider, _id, credential) => {
+						if (switchAt === "refresh") {
+							entered.resolve();
+							await resume.promise;
+						}
+						return { ...credential, access: "refreshed-b", expires: Date.now() + 3_600_000 };
+					},
+				});
+				await authStorage.set("qwen-portal", [
+					{ type: "oauth", access: "b", refresh: "refresh-b", expires: Date.now() - 1000 },
+					{ type: "oauth", access: "c", refresh: "refresh-c", expires: Date.now() + 3_600_000 },
+				]);
+				const rows = authStorage.exportSnapshot().credentials.filter(row => row.provider === "qwen-portal");
+				const session = "soft-switch";
+				authStorage.switchSessionCredential("qwen-portal", session, { kind: "id", value: String(rows[0]!.id) });
+				let fetches = 0;
+				using _hook = hookFetch(async input => {
+					if (!String(input).endsWith("/v1/models")) throw new Error(`Unexpected URL: ${input}`);
+					fetches++;
+					if (switchAt === "fetch") {
+						entered.resolve();
+						await resume.promise;
+					}
+					return Response.json({ data: [{ id: "stale-soft-account-model" }] });
+				});
+				const registry = new ModelRegistry(authStorage, modelsJsonPath);
+				const pending = registry.refreshProvider("qwen-portal", "online", session);
+				await entered.promise;
+				authStorage.switchSessionCredential("qwen-portal", session, { kind: "id", value: String(rows[1]!.id) });
+				resume.resolve();
+				await pending;
+				expect(authStorage.getSessionCredentialRowId("qwen-portal", session)).toBe(rows[1]!.id);
+				expect(fetches).toBe(switchAt === "refresh" ? 0 : 1);
+				expect(readModelCache("qwen-portal", 86_400_000, Date.now, cacheDbPath)).toBeNull();
+				expect(registry.find("qwen-portal", "stale-soft-account-model")).toBeUndefined();
+				await registry.dispose();
+				const reloaded = new ModelRegistry(authStorage, modelsJsonPath);
+				await reloaded.refreshProvider("qwen-portal", "offline", session);
+				expect(reloaded.find("qwen-portal", "stale-soft-account-model")).toBeUndefined();
+				await reloaded.dispose();
+			});
+		}
+
 		test("keeps cached models for online-if-uncached when refresh fails and cache is fresh", async () => {
 			// Regression: Finding 2 - near-expiry token + fresh cache + refresh throwing.
 			// Strategy online-if-uncached: cached models still available, refresh NOT called.
