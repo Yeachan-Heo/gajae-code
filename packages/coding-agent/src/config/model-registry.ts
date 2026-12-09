@@ -86,7 +86,7 @@ import { writeExplicitOwnerOnlyTextSync } from "../session/session-storage";
 import type { ActiveSearchModelContext, WebSearchMode } from "../web/search/types";
 import { type BillingPath, deriveBillingPath } from "./billing-path";
 import { absoluteConfigPath, ConfigError, ConfigFile, type LoadResult } from "./config-file";
-import { FileLockAcquireError, withFileLock } from "./file-lock";
+import { FileLockAcquireError, isPersistentLockFailure, withFileLock } from "./file-lock";
 import { isAuthenticated, kNoAuth } from "./model-auth";
 import { type ConfiguredModelBindings, ModelBindingsApplier } from "./model-bindings-applier";
 import { ModelDiscoveryManager, type ProviderDiscoveryState } from "./model-discovery-manager";
@@ -2035,7 +2035,12 @@ function buildCustomReferenceMap(): Map<string, Model<Api>> {
 	return references;
 }
 
-const customReferenceMap = buildCustomReferenceMap();
+let customReferenceMap: Map<string, Model<Api>> | undefined;
+
+function getCustomReferenceMap(): Map<string, Model<Api>> {
+	customReferenceMap ??= buildCustomReferenceMap();
+	return customReferenceMap;
+}
 
 function getCustomReferenceCandidateIds(modelId: string): string[] {
 	const candidates = new Set<string>();
@@ -2079,7 +2084,7 @@ function getCustomReferenceCandidateIds(modelId: string): string[] {
 
 function resolveCustomModelReference(modelId: string): Model<Api> | undefined {
 	for (const candidate of getCustomReferenceCandidateIds(modelId)) {
-		const reference = customReferenceMap.get(candidate);
+		const reference = getCustomReferenceMap().get(candidate);
 		if (reference) return reference;
 	}
 	return undefined;
@@ -2541,7 +2546,10 @@ export class ModelRegistry {
 					: undefined
 				: settings;
 		const configuredAgentDir = path.resolve(modelPresetRegistryDependencies.agentDir ?? getAgentDir());
-		this.#modelsConfigFile = internalOptions?.configFile ?? ModelsConfigFile.relocate(modelsPath);
+		// A relative models path is resolved once, here: a later cwd change must not move the file a
+		// reload, a profile write or the model cache reaches.
+		const resolvedModelsPath = modelsPath ? absoluteConfigPath(modelsPath) : undefined;
+		this.#modelsConfigFile = internalOptions?.configFile ?? ModelsConfigFile.relocate(resolvedModelsPath);
 		this.#modelsConfigSource = internalOptions?.configSource;
 		this.#acceptedPresets = internalOptions?.acceptedPresets;
 		this.#stagedReloadCandidate = internalOptions !== undefined;
@@ -2552,7 +2560,7 @@ export class ModelRegistry {
 				: configuredAgentDir;
 		const { agentDir: _agentDir, ...registryDependencies } = modelPresetRegistryDependencies;
 		this.#modelPresetRegistryDependencies = registryDependencies;
-		this.#cacheDbPath = modelsPath ? path.join(path.dirname(modelsPath), "models.db") : undefined;
+		this.#cacheDbPath = resolvedModelsPath ? path.join(path.dirname(resolvedModelsPath), "models.db") : undefined;
 		if (internalOptions) {
 			this.#copyRuntimeStateFrom(internalOptions.runtimeSource);
 			this.#clearOwnedConfigApiKeys();
@@ -4653,12 +4661,12 @@ export class ModelRegistry {
 	/**
 	 * Run a models.yml read-modify-write under the lock provider setup and onboarding write under,
 	 * reading the file afresh inside it, so a concurrent setup write is not overwritten.
-	 * A relative models path is resolved once, against the cwd at save time, and the lock,
-	 * the read and the write all use that one absolute path.
+	 * The registry's models path is absolute (resolved when the registry was created), so the lock,
+	 * the read, the write and the reload after it all reach one file.
 	 */
 	async #withModelsConfigLock<T>(mutate: (configFile: ConfigFile<ModelsConfig>) => Promise<T>): Promise<T> {
-		const configPath = absoluteConfigPath(this.#modelsConfigFile.path());
-		const configFile = this.#modelsConfigFile.relocate(configPath);
+		const configFile = this.#modelsConfigFile;
+		const configPath = configFile.path();
 		await fs.mkdir(path.dirname(configPath), { recursive: true, mode: 0o700 });
 		try {
 			return await withFileLock(configPath, async () => {
@@ -4666,9 +4674,15 @@ export class ModelRegistry {
 				return mutate(configFile);
 			});
 		} catch (error) {
-			// The lock stayed held (another save in progress): a retryable message without the lock path.
-			if (error instanceof FileLockAcquireError)
+			if (error instanceof FileLockAcquireError) {
+				if (isPersistentLockFailure(error)) {
+					throw new Error(
+						"Model settings are locked by a process that didn't finish; retrying won't help until that lock is cleaned up.",
+					);
+				}
+				// The lock stayed held (another save in progress): a retryable message without the lock path.
 				throw new Error("Model settings are being saved; try again in a moment.");
+			}
 			throw error;
 		}
 	}
@@ -8158,6 +8172,10 @@ export class ModelRegistry {
 		this.#runtimeModelOverlays = this.#runtimeModelOverlays.filter(overlay => overlay.provider !== providerName);
 		this.#removeOwnedConfigApiKey(providerName);
 		this.#clearDescriptorDiscoveryEvidence(providerName);
+		const circuitPrefix = `${providerName}/`;
+		for (const key of this.#selectorCircuits.keys()) {
+			if (key.startsWith(circuitPrefix)) this.#selectorCircuits.delete(key);
+		}
 	}
 
 	/**
