@@ -44,6 +44,7 @@ import {
 import { cleanReason } from "./redact";
 
 import {
+	type CredentialIfAbsentUploadResponse,
 	type CredentialMetadataRecord,
 	DEFAULT_REFRESH_SKEW_MS,
 	type RefresherSchedule,
@@ -1039,7 +1040,7 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 		provider: string,
 		credential: AuthCredential,
 	): Promise<AuthCredentialIfAbsentResult> {
-		let response: { inserted: boolean; reason: AuthCredentialIfAbsentResult["reason"] };
+		let response: CredentialIfAbsentUploadResponse;
 		try {
 			response = await this.#client.uploadCredentialIfProviderEmpty(provider, credential);
 		} catch (error) {
@@ -1048,6 +1049,13 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 			throw error;
 		}
 		await this.refreshSnapshot();
+		// An occupied provider must remain untouched. Only this operation's insertion can fall back.
+		if (response.inserted && response.entries.length === 0) {
+			throw new Error(
+				`The auth broker accepted the ${provider} import without credential IDs; re-sync with the broker administrator before relogin.`,
+			);
+		}
+		if (response.inserted) await this.#confirmServed(provider, response.entries);
 		return {
 			inserted: response.inserted,
 			reason: response.reason,

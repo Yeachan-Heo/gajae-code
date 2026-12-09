@@ -55,6 +55,8 @@ export interface HybridAuthCredentialStoreOptions {
  * providers report no usage.
  */
 export class HybridAuthCredentialStore implements AuthCredentialStore {
+	static readonly #imports = new WeakMap<SqliteAuthCredentialStore, Promise<void>>();
+	static readonly #uploads = new WeakMap<SqliteAuthCredentialStore, Set<string>>();
 	readonly #broker: RemoteAuthCredentialStore;
 	readonly #local: SqliteAuthCredentialStore;
 	readonly #brokerAuthority: string | undefined;
@@ -67,6 +69,11 @@ export class HybridAuthCredentialStore implements AuthCredentialStore {
 		this.#brokerAuthority =
 			opts.brokerAuthority ??
 			(opts.broker.client ? createHash("sha256").update(opts.broker.client.baseUrl).digest("hex") : undefined);
+		if (!this.#brokerAuthority) {
+			throw new Error(
+				"Missing broker identity; configure the original broker URL and relogin with gjc auth-broker login <provider>. Preserve agent.db; credentials cannot be assigned to an unknown broker.",
+			);
+		}
 		const legacyProviders = opts.local.listBrokerLocalProviders("legacy-default");
 		if (legacyProviders.length > 0) {
 			throw new Error(
@@ -121,35 +128,37 @@ export class HybridAuthCredentialStore implements AuthCredentialStore {
 		}
 	}
 
-	/** Reconcile fallback intents from previous crashed uploads. */
-	async #reconcileFallbackIntents(): Promise<void> {
+	/** A snapshot cannot prove an interrupted upload did not create hidden broker rows. */
+	#assertNoUnresolvedIntent(provider?: string, allowInFlight = false): void {
 		if (!this.#brokerAuthority) return;
+		const intent = this.#local
+			.listFallbackIntents(this.#brokerAuthority)
+			.find(
+				intent =>
+					(provider === undefined || intent.provider === provider) &&
+					!(
+						allowInFlight &&
+						HybridAuthCredentialStore.#uploads.get(this.#local)?.has(this.#qualifyLocalProvider(intent.provider))
+					),
+			);
+		if (!intent) return;
+		throw new Error(
+			`Cannot use or logout of ${intent.provider}: an interrupted broker upload has an unverified outcome. Preserve agent.db and re-sync with the broker administrator to revoke all credentials from that upload, including hidden rows. After confirmed revocation, use a fresh configuration directory and relogin with: gjc auth-broker login ${JSON.stringify(intent.provider)}. Retrying the upload cannot safely resolve this intent.`,
+		);
+	}
 
-		const intents = this.#local.listFallbackIntents(this.#brokerAuthority);
-		for (const { provider, mode, credentials } of intents) {
-			try {
-				// Check if the broker snapshot currently serves this provider
-				const brokerRows = this.#broker.listAuthCredentials(provider);
-				if (brokerRows.length > 0) {
-					// Broker is now serving this provider; delete the intent and don't apply fallback
-					this.#local.deleteFallbackIntent(this.#brokerAuthority, provider);
-					continue;
-				}
-
-				// Broker is not serving this provider; apply the local fallback the crashed upload never committed.
-				this.#commitLocalFallback(provider, [], qualified =>
-					mode === "replace"
-						? this.#local.replaceAuthCredentialsForProvider(qualified, credentials)
-						: credentials.map(credential => this.#local.upsertAuthCredentialForProvider(qualified, credential)),
-				);
-				logger.info("Recovered fallback credential from crash intent", { provider });
-			} catch (error) {
-				// If reconciliation fails, leave the intent in place for retry on next startup
-				logger.warn("Failed to reconcile fallback intent; will retry on next startup", {
-					provider,
-					error: String(error),
-				});
-			}
+	async #upload<T>(provider: string, operation: () => Promise<T>): Promise<T> {
+		let active = HybridAuthCredentialStore.#uploads.get(this.#local);
+		if (!active) {
+			active = new Set();
+			HybridAuthCredentialStore.#uploads.set(this.#local, active);
+		}
+		const key = this.#qualifyLocalProvider(provider);
+		active.add(key);
+		try {
+			return await operation();
+		} finally {
+			active.delete(key);
 		}
 	}
 
@@ -163,6 +172,7 @@ export class HybridAuthCredentialStore implements AuthCredentialStore {
 	}
 
 	listAuthCredentials(provider?: string): StoredAuthCredential[] {
+		this.#assertNoUnresolvedIntent(provider, true);
 		if (provider !== undefined) {
 			if (this.#localProviders.has(provider)) {
 				// Use qualified provider name to isolate credentials by broker authority
@@ -186,6 +196,7 @@ export class HybridAuthCredentialStore implements AuthCredentialStore {
 	}
 
 	deleteAuthCredential(id: number, disabledCause: string): void {
+		this.#assertNoUnresolvedIntent();
 		if (!isLocalId(id)) {
 			this.#broker.deleteAuthCredential(id, disabledCause);
 		} else {
@@ -199,6 +210,7 @@ export class HybridAuthCredentialStore implements AuthCredentialStore {
 					break;
 				}
 			}
+			if (provider !== undefined) this.#assertNoPendingRevocations(provider);
 			this.#local.deleteAuthCredential(-id, disabledCause);
 			if (provider !== undefined) this.#returnToBrokerIfEmpty(provider);
 		}
@@ -211,6 +223,8 @@ export class HybridAuthCredentialStore implements AuthCredentialStore {
 	}
 
 	replaceAuthCredentialsForProvider(provider: string, credentials: AuthCredential[]): StoredAuthCredential[] {
+		this.#assertNoUnresolvedIntent(provider);
+		if (credentials.length === 0) this.#assertNoPendingRevocations(provider);
 		if (!this.#localProviders.has(provider))
 			return this.#broker.replaceAuthCredentialsForProvider(provider, credentials);
 		// Use qualified provider name to isolate credentials by broker authority
@@ -219,6 +233,7 @@ export class HybridAuthCredentialStore implements AuthCredentialStore {
 	}
 
 	upsertAuthCredentialForProvider(provider: string, credential: AuthCredential): StoredAuthCredential[] {
+		this.#assertNoUnresolvedIntent(provider);
 		if (!this.#localProviders.has(provider)) {
 			try {
 				return this.#broker.upsertAuthCredentialForProvider(provider, credential);
@@ -241,15 +256,18 @@ export class HybridAuthCredentialStore implements AuthCredentialStore {
 		provider: string,
 		credentials: AuthCredential[],
 	): Promise<StoredAuthCredential[]> {
+		this.#assertNoUnresolvedIntent(provider);
 		if (!this.#localProviders.has(provider)) {
 			// P3: Write recovery intent BEFORE broker call
-			// If broker accepts but we crash before local persistence, we can recover from this intent
+			// Preserve the credential and block unsafe retries if the broker outcome becomes ambiguous.
 			if (this.#brokerAuthority) {
 				this.#local.writeFallbackIntent(this.#brokerAuthority, provider, "replace", credentials);
 			}
 
 			try {
-				const result = await this.#broker.replaceAuthCredentialsRemote(provider, credentials);
+				const result = await this.#upload(provider, () =>
+					this.#broker.replaceAuthCredentialsRemote(provider, credentials),
+				);
 				// Broker succeeded: delete the intent since we don't need recovery
 				if (this.#brokerAuthority) {
 					this.#local.deleteFallbackIntent(this.#brokerAuthority, provider);
@@ -265,7 +283,7 @@ export class HybridAuthCredentialStore implements AuthCredentialStore {
 					return this.listAuthCredentials(provider);
 				}
 				// Any other error: leave the intent in place and rethrow
-				// (ambiguous outcome, will retry on next process start via reconciliation)
+				// Ambiguous outcomes require explicit broker-side recovery, never an automatic retry.
 				throw error;
 			}
 		}
@@ -275,15 +293,18 @@ export class HybridAuthCredentialStore implements AuthCredentialStore {
 	}
 
 	async upsertAuthCredentialRemote(provider: string, credential: AuthCredential): Promise<StoredAuthCredential[]> {
+		this.#assertNoUnresolvedIntent(provider);
 		if (!this.#localProviders.has(provider)) {
 			// P3: Write recovery intent BEFORE broker call
-			// If broker accepts but we crash before local persistence, we can recover from this intent
+			// Preserve the credential and block unsafe retries if the broker outcome becomes ambiguous.
 			if (this.#brokerAuthority) {
 				this.#local.writeFallbackIntent(this.#brokerAuthority, provider, "upsert", [credential]);
 			}
 
 			try {
-				const result = await this.#broker.upsertAuthCredentialRemote(provider, credential);
+				const result = await this.#upload(provider, () =>
+					this.#broker.upsertAuthCredentialRemote(provider, credential),
+				);
 				// Broker succeeded: delete the intent since we don't need recovery
 				if (this.#brokerAuthority) {
 					this.#local.deleteFallbackIntent(this.#brokerAuthority, provider);
@@ -299,7 +320,7 @@ export class HybridAuthCredentialStore implements AuthCredentialStore {
 					return this.listAuthCredentials(provider);
 				}
 				// Any other error: leave the intent in place and rethrow
-				// (ambiguous outcome, will retry on next process start via reconciliation)
+				// Ambiguous outcomes require explicit broker-side recovery, never an automatic retry.
 				throw error;
 			}
 		}
@@ -309,6 +330,7 @@ export class HybridAuthCredentialStore implements AuthCredentialStore {
 	}
 
 	async deleteAuthCredentialsRemote(provider: string, disabledCause: string): Promise<void> {
+		this.#assertNoUnresolvedIntent(provider);
 		// P2-2: Refresh routing state before mutations to ensure we're not using stale cache.
 		// If another process marked this provider as local after we were constructed, we need to know.
 		this.#refreshLocalProviders();
@@ -328,6 +350,7 @@ export class HybridAuthCredentialStore implements AuthCredentialStore {
 	}
 
 	upsertAuthCredentialForProviderIfAbsent(provider: string, credential: AuthCredential): AuthCredentialIfAbsentResult {
+		this.#assertNoUnresolvedIntent(provider);
 		if (!this.#localProviders.has(provider)) {
 			try {
 				return this.#broker.upsertAuthCredentialForProviderIfAbsent(provider, credential);
@@ -364,15 +387,18 @@ export class HybridAuthCredentialStore implements AuthCredentialStore {
 		provider: string,
 		credential: AuthCredential,
 	): Promise<AuthCredentialIfAbsentResult> {
+		this.#assertNoUnresolvedIntent(provider);
 		if (!this.#localProviders.has(provider)) {
 			// P3: Write recovery intent BEFORE broker call
-			// If broker accepts but we crash before local persistence, we can recover from this intent
+			// Preserve the credential and block unsafe retries if the broker outcome becomes ambiguous.
 			if (this.#brokerAuthority) {
 				this.#local.writeFallbackIntent(this.#brokerAuthority, provider, "upsert", [credential]);
 			}
 
 			try {
-				const result = await this.#broker.upsertAuthCredentialRemoteIfAbsent(provider, credential);
+				const result = await this.#upload(provider, () =>
+					this.#broker.upsertAuthCredentialRemoteIfAbsent(provider, credential),
+				);
 				// Broker succeeded: delete the intent since we don't need recovery
 				if (this.#brokerAuthority) {
 					this.#local.deleteFallbackIntent(this.#brokerAuthority, provider);
@@ -392,7 +418,7 @@ export class HybridAuthCredentialStore implements AuthCredentialStore {
 					};
 				}
 				// Any other error: leave the intent in place and rethrow
-				// (ambiguous outcome, will retry on next process start via reconciliation)
+				// Ambiguous outcomes require explicit broker-side recovery, never an automatic retry.
 				throw error;
 			}
 		}
@@ -412,15 +438,54 @@ export class HybridAuthCredentialStore implements AuthCredentialStore {
 		provider: string,
 		credential: AuthCredential,
 	): Promise<AuthCredentialIfAbsentResult> {
+		// Stores sharing a connection must not overwrite each other's durable upload intent.
+		const previous = HybridAuthCredentialStore.#imports.get(this.#local);
+		const completion = Promise.withResolvers<void>();
+		HybridAuthCredentialStore.#imports.set(this.#local, completion.promise);
+		try {
+			await previous;
+			return await this.#insertAuthCredentialRemoteIfProviderEmpty(provider, credential);
+		} finally {
+			completion.resolve();
+			if (HybridAuthCredentialStore.#imports.get(this.#local) === completion.promise) {
+				HybridAuthCredentialStore.#imports.delete(this.#local);
+			}
+		}
+	}
+
+	async #insertAuthCredentialRemoteIfProviderEmpty(
+		provider: string,
+		credential: AuthCredential,
+	): Promise<AuthCredentialIfAbsentResult> {
+		this.#assertNoUnresolvedIntent(provider);
 		this.#refreshLocalProviders();
 		if (!this.#localProviders.has(provider)) {
-			return this.#broker.insertAuthCredentialRemoteIfProviderEmpty(provider, credential);
+			if (this.#brokerAuthority) {
+				this.#local.writeFallbackIntent(this.#brokerAuthority, provider, "upsert", [credential]);
+			}
+			try {
+				const result = await this.#upload(provider, () =>
+					this.#broker.insertAuthCredentialRemoteIfProviderEmpty(provider, credential),
+				);
+				if (this.#brokerAuthority) this.#local.deleteFallbackIntent(this.#brokerAuthority, provider);
+				return result;
+			} catch (error) {
+				if (!(error instanceof AuthBrokerUnservedProviderError)) throw error;
+				const unservedIds = unservedCredentialIds(error);
+				const result = this.#commitLocalFallback(provider, unservedIds, qualified =>
+					this.#local.insertAuthCredentialIfProviderEmpty(qualified, credential),
+				);
+				await this.#disableUnservedEntries(unservedIds, provider);
+				return { ...result, provider, entries: result.entries.map(row => toHybridRow(row, provider)) };
+			}
 		}
 		const result = this.#local.insertAuthCredentialIfProviderEmpty(this.#qualifyLocalProvider(provider), credential);
 		return { ...result, provider, entries: result.entries.map(row => toHybridRow(row, provider)) };
 	}
 
 	deleteAuthCredentialsForProvider(provider: string, disabledCause: string): void {
+		this.#assertNoUnresolvedIntent(provider);
+		this.#assertNoPendingRevocations(provider);
 		// P2-2: Refresh routing state before mutations to ensure we're not using stale cache.
 		this.#refreshLocalProviders();
 
@@ -510,6 +575,9 @@ export class HybridAuthCredentialStore implements AuthCredentialStore {
 		provider: string,
 		targets: readonly import("../auth-storage").CredentialRemovalTarget[],
 	): import("../auth-storage").AuthCredentialHardRemovalResult {
+		this.#assertNoUnresolvedIntent(provider);
+		this.#assertNoPendingRevocations(provider);
+		this.#refreshLocalProviders();
 		// Hard removal only applies to local providers; broker rows can only be soft-disabled
 		if (!this.#localProviders.has(provider)) {
 			// Return conflict for broker providers: they cannot be hard-removed
@@ -691,8 +759,8 @@ export class HybridAuthCredentialStore implements AuthCredentialStore {
 	async waitForReady?(): Promise<void> {
 		// Ensure broker is ready before reading inventory
 		await this.#broker.waitForReady?.();
-		// After broker is ready, reconcile any fallback intents from crashed uploads
-		await this.#reconcileFallbackIntents();
+		// Neither an absent row nor an unrelated visible row proves the upload's outcome.
+		this.#assertNoUnresolvedIntent(undefined, true);
 	}
 
 	tryDisableAuthCredentialIfRevision?(id: number, expectedRevision: number, disabledCause: string): boolean {
@@ -721,7 +789,7 @@ export class HybridAuthCredentialStore implements AuthCredentialStore {
 	 * Route `provider` to `agent.db` after the broker declined it, in ONE local transaction: the
 	 * local-provider marker, the credentials, a pending revocation for every broker id that was
 	 * accepted but not served, and removal of the upload's fallback intent. An error or crash
-	 * commits none of it, so the intent survives and startup reconciliation retries.
+	 * commits none of it, so the intent survives and startup requires explicit broker-side recovery.
 	 */
 	#commitLocalFallback<T>(
 		provider: string,
@@ -746,6 +814,8 @@ export class HybridAuthCredentialStore implements AuthCredentialStore {
 
 	/** After a logout, send `provider`'s next login to the broker once no local login is left. */
 	#returnToBrokerIfEmpty(provider: string): void {
+		this.#assertNoUnresolvedIntent(provider);
+		this.#assertNoPendingRevocations(provider);
 		if (!this.#brokerAuthority) return;
 		// P3: Check if rows remain and unmark provider atomically in one transaction.
 		// This prevents a race where another instance writes a credential after we check
@@ -789,10 +859,7 @@ export class HybridAuthCredentialStore implements AuthCredentialStore {
 		}
 	}
 
-	/** Disable any broker-side credentials for a local provider before logging out. */
-	async #disableBrokerCredentialsForProvider(provider: string, disabledCause: string): Promise<void> {
-		// P1-blocking: Check for pending revocations and fail if any exist.
-		// This ensures logout doesn't proceed while revocations are still pending.
+	#assertNoPendingRevocations(provider: string): void {
 		if (this.#brokerAuthority) {
 			const pending = this.#local.listPendingRevocations(this.#brokerAuthority);
 			const pendingForProvider = pending.filter(p => p.provider === provider);
@@ -802,6 +869,12 @@ export class HybridAuthCredentialStore implements AuthCredentialStore {
 				);
 			}
 		}
+	}
+
+	/** Disable any broker-side credentials for a local provider before logging out. */
+	async #disableBrokerCredentialsForProvider(provider: string, disabledCause: string): Promise<void> {
+		this.#assertNoUnresolvedIntent(provider);
+		this.#assertNoPendingRevocations(provider);
 		// Try to find and disable any credentials for this provider that may still exist on the broker
 		// but are not visible to us (they might be unserved from before).
 		// If this fails, the error propagates and prevents us from deleting local credentials,

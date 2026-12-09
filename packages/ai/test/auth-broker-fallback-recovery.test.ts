@@ -190,8 +190,7 @@ describe("Auth broker fallback with recovery", () => {
 				});
 
 				// Spy on the local store method to simulate crash before persistence
-				const originalUpsert = localStore.upsertAuthCredentialForProvider.bind(localStore);
-				localStore.upsertAuthCredentialForProvider = (...args) => {
+				localStore.upsertAuthCredentialForProvider = () => {
 					throw new Error("Simulated crash before local persistence");
 				};
 
@@ -226,7 +225,7 @@ describe("Auth broker fallback with recovery", () => {
 				// Create a broker that doesn't serve the provider
 				const mockBroker = {
 					client: { baseUrl: brokerUrl },
-					listAuthCredentials: (provider?: string) => {
+					listAuthCredentials: () => {
 						// Return empty list to simulate provider not served by broker
 						return [];
 					},
@@ -243,21 +242,21 @@ describe("Auth broker fallback with recovery", () => {
 					brokerAuthority: "test-broker",
 				});
 
-				// Calling waitForReady should trigger reconciliation
-				await hybrid.waitForReady?.();
+				// The interrupted transaction lost the broker IDs; an empty snapshot is not proof of revocation.
+				await expect(hybrid.waitForReady?.()).rejects.toThrow("re-sync");
 
-				// After reconciliation, verify intent was deleted
+				// Preserve the only durable copy rather than silently forgetting the hidden broker row.
 				const intentsAfter = localStore.listFallbackIntents("test-broker");
-				expect(intentsAfter).toHaveLength(0);
+				expect(intentsAfter).toHaveLength(1);
+				expect(intentsAfter[0].credentials).toEqual([credential]);
 
-				// Verify credential was recovered locally
+				// No usable fallback may be created with unknown remote revocation identity.
 				const rows = localStore.listAuthCredentials(`test-broker:${UNSERVED_PROVIDER}`);
-				expect(rows).toHaveLength(1);
-				expect((rows[0].credential as ApiKeyCredential).key).toBe("test-credential");
+				expect(rows).toHaveLength(0);
 
-				// Verify provider is marked as local
+				// Startup remains blocked rather than enabling local logout of an untracked broker copy.
 				const localProviders = localStore.listBrokerLocalProviders("test-broker");
-				expect(localProviders).toContain(UNSERVED_PROVIDER);
+				expect(localProviders).not.toContain(UNSERVED_PROVIDER);
 
 				hybrid.close();
 			} finally {
@@ -323,17 +322,18 @@ describe("Auth broker fallback with recovery", () => {
 					UNSERVED_PROVIDER,
 				]);
 
-				// The next start reconciles the intent into a usable local login.
+				// The next start preserves the uncertain operation and requires broker-side recovery.
 				const hybrid = new HybridAuthCredentialStore({
 					broker: unservedBroker({ waitForReady: async () => {} }),
 					local: localStore,
 					brokerAuthority: "test-broker",
 				});
-				await hybrid.waitForReady?.();
-				expect(localStore.listBrokerLocalProviders("test-broker")).toContain(UNSERVED_PROVIDER);
+				await expect(hybrid.waitForReady?.()).rejects.toThrow("re-sync");
+				expect(localStore.listBrokerLocalProviders("test-broker")).not.toContain(UNSERVED_PROVIDER);
 				const rows = localStore.listAuthCredentials(`test-broker:${UNSERVED_PROVIDER}`);
-				expect(rows.map(row => (row.credential as ApiKeyCredential).key)).toEqual(["atomic-test-key"]);
-				expect(localStore.listFallbackIntents("test-broker")).toHaveLength(0);
+				expect(rows).toHaveLength(0);
+				expect(localStore.listFallbackIntents("test-broker")).toHaveLength(1);
+				expect(localStore.listFallbackIntents("test-broker")[0].credentials).toEqual([credential]);
 				hybrid.close();
 			} finally {
 				localStore.close();
@@ -341,7 +341,7 @@ describe("Auth broker fallback with recovery", () => {
 		}
 	});
 
-	test("Finding 3: After reconciliation, local logout revokes hidden broker copy", async () => {
+	test("Finding 3: Interrupted fallback blocks logout without pretending a snapshot revoked hidden copies", async () => {
 		const dbPath = path.join(tempDir, "agent.db");
 		const credential: AuthCredential = { type: "api_key", key: "logout-test-key" };
 
@@ -376,15 +376,13 @@ describe("Auth broker fallback with recovery", () => {
 				});
 
 				// Simulate crash by throwing before persistence
-				localStore.upsertAuthCredentialForProvider = (...args) => {
+				localStore.upsertAuthCredentialForProvider = () => {
 					throw new Error("Simulated crash");
 				};
 
-				try {
-					await hybrid.upsertAuthCredentialRemote(UNSERVED_PROVIDER, credential);
-				} catch (error) {
-					// Expected crash
-				}
+				await expect(hybrid.upsertAuthCredentialRemote(UNSERVED_PROVIDER, credential)).rejects.toThrow(
+					"Simulated crash",
+				);
 
 				hybrid.close();
 			} finally {
@@ -402,7 +400,7 @@ describe("Auth broker fallback with recovery", () => {
 
 				const mockBroker = {
 					client: { baseUrl: brokerUrl },
-					listAuthCredentials: (provider?: string) => [], // Broker doesn't serve
+					listAuthCredentials: () => [], // Broker doesn't serve
 					disableCredentialsById: async () => {},
 					refreshSnapshot: async () => {},
 					onSnapshotChanged: (_callback: () => void) => () => {},
@@ -420,22 +418,24 @@ describe("Auth broker fallback with recovery", () => {
 					brokerAuthority: "test-broker",
 				});
 
-				// Reconciliation should recover the credential
-				await hybrid.waitForReady?.();
+				await expect(hybrid.waitForReady?.()).rejects.toThrow("re-sync");
 
-				// Verify reconciliation worked
+				// Preserve the uncertain operation and its credential.
 				const intents = localStore.listFallbackIntents("test-broker");
-				expect(intents).toHaveLength(0);
+				expect(intents).toHaveLength(1);
+				expect(intents[0].credentials).toEqual([credential]);
 
 				const rows = localStore.listAuthCredentials(`test-broker:${UNSERVED_PROVIDER}`);
-				expect(rows).toHaveLength(1);
+				expect(rows).toHaveLength(0);
 
-				// Now logout - should call broker.deleteAuthCredentialsRemote to revoke hidden copy
-				await hybrid.deleteAuthCredentialsRemote(UNSERVED_PROVIDER, "user logout");
+				// Snapshot-based logout cannot revoke IDs which are absent from the snapshot.
+				await expect(hybrid.deleteAuthCredentialsRemote(UNSERVED_PROVIDER, "user logout")).rejects.toThrow(
+					"re-sync",
+				);
 
-				// Verify logout called the broker to delete
-				expect(deleteCalled).toBe(true);
-				expect(deleteCalledProvider).toBe(UNSERVED_PROVIDER);
+				expect(deleteCalled).toBe(false);
+				expect(deleteCalledProvider).toBe("");
+				expect(localStore.listFallbackIntents("test-broker")[0].credentials).toEqual([credential]);
 
 				// After logout, credential should be gone
 				const rowsAfter = localStore.listAuthCredentials(`test-broker:${UNSERVED_PROVIDER}`);
