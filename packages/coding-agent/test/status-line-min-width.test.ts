@@ -1,4 +1,4 @@
-import { beforeAll, describe, expect, it } from "bun:test";
+import { afterEach, beforeAll, describe, expect, it } from "bun:test";
 import { visibleWidth } from "@gajae-code/tui";
 import { resetSettingsForTest, Settings } from "../src/config/settings";
 import { FooterComponent } from "../src/modes/components/footer";
@@ -9,6 +9,7 @@ import type { AgentSession } from "../src/session/agent-session";
 
 const CONTEXT_WINDOW = 200_000;
 const MODEL_ID = "anthropic/claude-sonnet-4-5-20250929";
+const rails: StatusLineComponent[] = [];
 
 const strip = (value: string): string => Bun.stripANSI(value);
 
@@ -52,6 +53,7 @@ function createSession(overrides: SessionOverrides = {}) {
 /** Default-preset-shaped rail: context % rides inside `model`, goal rides in `mode`. */
 function buildRail(overrides: SessionOverrides = {}, goalActive = true): StatusLineComponent {
 	const component = new StatusLineComponent(createSession(overrides), { version: "9.9.9" });
+	rails.push(component);
 	component.updateSettings({
 		preset: "custom",
 		leftSegments: ["model", "mode", "git", "path"],
@@ -67,6 +69,11 @@ function buildRail(overrides: SessionOverrides = {}, goalActive = true): StatusL
 }
 
 const CONTEXT_TOKEN = /\d+(?:\.\d+)?%/;
+
+afterEach(() => {
+	for (const rail of rails) rail.dispose();
+	rails.length = 0;
+});
 
 beforeAll(async () => {
 	resetSettingsForTest();
@@ -107,8 +114,9 @@ describe("shortenModelId", () => {
 
 describe("status rail survives very small widths", () => {
 	it("keeps a context percentage at every width from 4 to 120", () => {
+		const rail = buildRail();
 		for (let width = 4; width <= 120; width += 1) {
-			const rendered = buildRail().render(width);
+			const rendered = rail.render(width);
 			const text = strip(rendered.join(" "));
 
 			expect({ width, text }).toMatchObject({ text: expect.stringMatching(CONTEXT_TOKEN) });
@@ -119,9 +127,10 @@ describe("status rail survives very small widths", () => {
 	it("never drops the model before the goal, nor the goal before the context", () => {
 		const goalGlyph = theme.icon.goal || "G";
 		const modelName = shortenModelId(MODEL_ID);
+		const rail = buildRail();
 
 		for (let width = 4; width <= 120; width += 1) {
-			const text = strip(buildRail().render(width).join(" "));
+			const text = strip(rail.render(width).join(" "));
 			const hasContext = CONTEXT_TOKEN.test(text);
 			const hasGoal = text.includes(goalGlyph) || text.includes("Goal");
 			const hasModel = text.includes(modelName);
@@ -133,8 +142,9 @@ describe("status rail survives very small widths", () => {
 	});
 
 	it("suppresses the overflow marker once the rail is narrow", () => {
+		const rail = buildRail();
 		for (let width = 4; width <= 30; width += 1) {
-			expect(strip(buildRail().render(width).join(" "))).not.toContain("…+");
+			expect(strip(rail.render(width).join(" "))).not.toContain("…+");
 		}
 	});
 
@@ -209,6 +219,7 @@ describe("status rail survives very small widths", () => {
 			maxRows: 1,
 		});
 
+		rails.push(component);
 		expect(strip(component.render(3)[0])).toContain("…");
 	});
 });
