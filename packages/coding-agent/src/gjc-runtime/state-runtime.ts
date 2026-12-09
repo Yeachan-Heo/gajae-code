@@ -4909,9 +4909,13 @@ async function handleHandoffUnlocked(
 		receipt: callerReceipt,
 	};
 	// When a workflow that was previously a callee (had handoff_from) hands off back,
-	// clear the reverse edge to prevent cycle detection errors on subsequent re-entry
+	// clear the reverse edge to prevent cycle detection errors on subsequent re-entry.
+	// Also clear upstream_handoff_at which may contain a stale timestamp from an earlier
+	// ancestor (e.g., from a DI->RP->UG->RP transition), so it doesn't confuse Deep Interview
+	// lineage checks on the next forward handoff.
 	if (typeof normalizedCaller.handoff_from === "string") {
 		delete mergedCallerState.handoff_from;
+		delete mergedCallerState.upstream_handoff_at;
 	}
 
 	await beginWorkflowTransactionJournal({
