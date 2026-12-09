@@ -9,6 +9,7 @@ import {
 	TERMINAL,
 } from "@gajae-code/tui/terminal-capabilities";
 import { visibleWidth } from "@gajae-code/tui/utils";
+import { __stripTerminalEraseControlsForTest } from "../src/tui";
 import { defaultEditorTheme } from "./test-themes";
 import { settle, VirtualTerminal, visible } from "./virtual-terminal";
 
@@ -528,6 +529,152 @@ describe("TUI render helper counters", () => {
 			} finally {
 				setTerminalImageProtocol(previousProtocol);
 			}
+		}
+	});
+
+	it("matches char-by-char erase-control stripping across edge cases and randomized inputs", () => {
+		const isParam = (c: number) => c >= 0x30 && c <= 0x3f;
+		const isInter = (c: number) => c >= 0x20 && c <= 0x2f;
+		const isFinal = (c: number) => c >= 0x40 && c <= 0x7e;
+		const referenceStrip = (bytes: string): string => {
+			let sanitized = "";
+			let spanStart = 0;
+			for (let index = 0; index < bytes.length; index += 1) {
+				const value = bytes.charCodeAt(index);
+				const isEscapeCsi = value === 0x1b && bytes.charCodeAt(index + 1) === 0x5b;
+				const isEightBitCsi = value === 0x9b;
+				if (value === 0x1b && index === bytes.length - 1) {
+					sanitized += bytes.slice(spanStart, index);
+					spanStart = bytes.length;
+					break;
+				}
+				if (!isEscapeCsi && !isEightBitCsi) continue;
+				const start = isEightBitCsi ? index + 1 : index + 2;
+				let end: number | undefined;
+				for (let j = start; j < bytes.length; j += 1) {
+					const ch = bytes.charCodeAt(j);
+					if (isFinal(ch)) {
+						end = j;
+						break;
+					}
+					if (!isParam(ch) && !isInter(ch)) break;
+				}
+				if (end === undefined) {
+					let next = start;
+					while (next < bytes.length && (isParam(bytes.charCodeAt(next)) || isInter(bytes.charCodeAt(next)))) {
+						next += 1;
+					}
+					sanitized += bytes.slice(spanStart, index);
+					spanStart = next;
+					index = next - 1;
+					continue;
+				}
+				const final = bytes.charCodeAt(end);
+				if (final === 0x4a || final === 0x4b) {
+					sanitized += bytes.slice(spanStart, index);
+					spanStart = end + 1;
+				}
+				index = end;
+			}
+			return spanStart === 0 ? bytes : sanitized + bytes.slice(spanStart);
+		};
+
+		const cases = [
+			"",
+			"plain ascii line with no escapes",
+			"\x1b[38;2;255;128;0mstyled text\x1b[0m",
+			"before\x1b[2Jmiddle\x1b[0Kafter\x1b[K",
+			"eight-bit \x9b2J and \x9bK and \x9b31mred\x9b0m",
+			"trailing bare esc\x1b",
+			"\x1b\x1b[2Jdouble-esc",
+			"\x1b[1;2\x1b[2Jincomplete-then-erase",
+			"\x9b1;2\x1b[31mok\x1b[0m",
+			"\x1b]8;;https://example.com\x1b\\link\x1b]8;;\x1b\\\x1b[3J",
+			"\x1b[1;2!",
+			"\x9b",
+			"\x1b[",
+			"\x1b[2J\x9bK\x1b[3J\x1b",
+		];
+		for (const sample of cases) {
+			expect(__stripTerminalEraseControlsForTest(sample)).toBe(referenceStrip(sample));
+		}
+
+		// Deterministic seeded fuzz over mixed fragments.
+		const fragments = [
+			"hello ",
+			"한글",
+			"\x1b[31m",
+			"\x1b[0m",
+			"\x1b[2J",
+			"\x1b[K",
+			"\x1b[1;2",
+			"\x1b",
+			"\x9b2J",
+			"\x9bK",
+			"\x9b32m",
+			"\x9b1;",
+			"\x1b]0;title\x07",
+			"!",
+		];
+		let state = 0x12345678;
+		const nextRand = () => {
+			state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
+			return state;
+		};
+		for (let trial = 0; trial < 200; trial += 1) {
+			const parts = 1 + (nextRand() % 12);
+			let input = "";
+			for (let p = 0; p < parts; p += 1) {
+				input += fragments[nextRand() % fragments.length]!;
+			}
+			expect(__stripTerminalEraseControlsForTest(input)).toBe(referenceStrip(input));
+		}
+	});
+
+	it("memoizes erase-control stripping across unchanged prefix rows and detects in-place array mutation", async () => {
+		const sharedArray = Array.from({ length: 400 }, (_, i) => `\x1b[36mrow-${i}\x1b[0m`);
+		const mutatingComponent: Component = {
+			invalidate() {},
+			render() {
+				// Deliberately returns the SAME mutable array reference on every render.
+				return sharedArray;
+			},
+		};
+		const footer = new MutableLinesComponent(["footer-0"]);
+		const term = new VirtualTerminal(60, 20);
+		const tui = new TUI(term, false, { widthSettleMs: 0 });
+		try {
+			tui.addChild(mutatingComponent);
+			tui.addChild(footer);
+			tui.start();
+			TUI.resetRenderCountersForTest();
+			await committedFrame(tui, term, "initial");
+			expect(TUI.getRenderCountersForTest().eraseControlScanRows).toBe(401);
+
+			// Changing only a sibling child performs zero erase-control scans on the unchanged 400-row child.
+			TUI.resetRenderCountersForTest();
+			footer.setLines(["footer-1"]);
+			await committedFrame(tui, term, "steady-sibling");
+			expect(TUI.getRenderCountersForTest().eraseControlScanRows).toBe(1);
+
+			// Appending 2 streaming tail rows scans ONLY those 2 new rows.
+			TUI.resetRenderCountersForTest();
+			sharedArray.push("stream-400", "stream-401");
+			await committedFrame(tui, term, "append");
+			expect(TUI.getRenderCountersForTest().eraseControlScanRows).toBe(2);
+
+			// Mutating an existing slot in-place with an erase control MUST be caught and stripped.
+			TUI.resetRenderCountersForTest();
+			sharedArray[399] = "danger\x1b[2Jclean";
+			await committedFrame(tui, term, "mutate-in-place");
+			expect(TUI.getRenderCountersForTest().eraseControlScanRows).toBe(1);
+			const mutatedLine = tui.getRenderedLineForTest(399) ?? "";
+			expect(mutatedLine).not.toContain("\x1b[2J");
+			expect(Bun.stripANSI(mutatedLine)).toBe("dangerclean");
+		} finally {
+			tui.stop();
+			tui.dispose();
+			term.reset();
 		}
 	});
 });

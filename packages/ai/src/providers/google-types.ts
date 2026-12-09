@@ -7,7 +7,6 @@
  *
  * Keep this file in sync with the actual request/response surface of:
  *   - `POST {generativelanguage,aiplatform}.googleapis.com/.../models/{model}:streamGenerateContent?alt=sse`
- *   - The Cloud Code Assist endpoint used by `google-gemini-cli.ts`
  */
 
 /** Mirror of `@google/genai`'s `FinishReason` string enum. */
@@ -23,6 +22,8 @@ export type FinishReason =
 	| "PROHIBITED_CONTENT"
 	| "SPII"
 	| "MALFORMED_FUNCTION_CALL"
+	// Not in `@google/genai`'s enum, though the Gemini API sends it ("finished due to malformed response").
+	| "MALFORMED_RESPONSE"
 	| "IMAGE_SAFETY"
 	| "IMAGE_PROHIBITED_CONTENT"
 	| "IMAGE_RECITATION"

@@ -36,6 +36,7 @@ export async function loginQwenPortal(options: OAuthController): Promise<string>
 	const token = await options.onPrompt({
 		message: "Paste your Qwen OAuth token or API key",
 		placeholder: "sk-...",
+		kind: "secret",
 	});
 
 	if (options.signal?.aborted) {

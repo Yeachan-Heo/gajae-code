@@ -16,6 +16,7 @@ import { endpointIncarnation } from "./endpoint-authority";
 import { brokerLockHostIdentity } from "./lock-host-identity";
 import { processIncarnation } from "./process-incarnation";
 import { publishableRuntimeAbortCapability } from "./runtime-abort-capability";
+import { publishableRuntimeCloseCapability } from "./runtime-close-capability";
 import {
 	assertSupportedSessionIndexEventVersion,
 	assertSupportedSnapshotVersion,
@@ -163,6 +164,12 @@ export interface SessionIndexEvent {
 	 * returned by session list or any SDK response.
 	 */
 	abortCapability?: string;
+	/**
+	 * Close marker of a host whose in-process owner answers a Broker close of this
+	 * session itself (`runtime-close-capability.ts`). The Broker closes such a row
+	 * only through its endpoint and never signals its process. Broker-private.
+	 */
+	closeCapability?: string;
 	hostUnregisteredReason?: HostUnregisteredReason;
 	terminalUncertain?: boolean;
 	/**
@@ -197,6 +204,8 @@ export interface IndexedSession {
 	lifecycleRequestId?: string;
 	/** Broker-private operator-abort marker of a host without a lifecycle request. */
 	abortCapability?: string;
+	/** Broker-private close marker of a host whose in-process owner closes this session itself. */
+	closeCapability?: string;
 	hostUnregisteredReason?: HostUnregisteredReason;
 	terminalUncertain?: boolean;
 	/** True only for a terminal-uncertain claim written by a forced stale-worktree release. */
@@ -646,6 +655,7 @@ function projectIdentity(
 		endpointFileId: latest.endpointFileId,
 		lifecycleRequestId: latest.lifecycleRequestId,
 		...(latest.abortCapability === undefined ? {} : { abortCapability: latest.abortCapability }),
+		...(latest.closeCapability === undefined ? {} : { closeCapability: latest.closeCapability }),
 		...(hostUnregisteredReason === undefined ? {} : { hostUnregisteredReason }),
 		terminalUncertain,
 		...(latest.forcedStaleRelease === true ? { forcedStaleRelease: true } : {}),
@@ -816,6 +826,30 @@ const SESSION_INDEX_LOCK_OPTIONS = {
 // ownerless transition can be reclaimed during ordinary startup.
 const SESSION_INDEX_STARTUP_LOCK_WAIT_MS =
 	FILE_LOCK_ORPHAN_TRANSITION_ADOPTION_AGE_MS + SESSION_INDEX_LOCK_OPTIONS.retryDelayMs * 2;
+
+/**
+ * Appends allowed for one direct-session registration, or its withdrawal, before giving up.
+ * `SessionIndex.append` takes the shared index lock independently per append, so a peer holding
+ * it is a transient failure.
+ */
+export const DIRECT_SESSION_REGISTRATION_ATTEMPTS = 3;
+
+/**
+ * An index append that failed on lock contention, which a short retry heals. A refused lock
+ * release is an identity verdict, not contention, and is never retried.
+ */
+export function isTransientSessionIndexLockError(error: unknown): boolean {
+	const code = (error as NodeJS.ErrnoException | undefined)?.code;
+	return (
+		code === "sharing_violation" ||
+		code === "access_denied" ||
+		code === "EBUSY" ||
+		code === "EPERM" ||
+		code === "EACCES" ||
+		code === "ENOTEMPTY" ||
+		code === "removal_record_busy"
+	);
+}
 
 /** Bound ordinary bootstrap waits; authorized doctor successors may use the full prepared window. */
 export function sessionIndexStartupLockOptions(
@@ -1878,11 +1912,69 @@ export class SessionIndex {
 		if (!this.#warnings.includes(message)) this.#warnings.push(message);
 	}
 
-	async refresh(): Promise<void> {
+	/**
+	 * Locked re-read of the index. `readStartDeadlineAt` (wall clock, `Date.now()`)
+	 * bounds only the wait before the read: queueing behind other operations on
+	 * this index and acquiring the machine-global lock. If the read has not begun
+	 * by then, the call rejects without reading. A read that began in time always
+	 * runs to completion (a lock holder is never interrupted), so a resolved call
+	 * proves the projection reflects a read started before the deadline, even when
+	 * it finished after it.
+	 * `signal` (only with `readStartDeadlineAt`) ends that wait early the same way;
+	 * it never interrupts a read that already began.
+	 */
+	async refresh(options: { readStartDeadlineAt?: number; signal?: AbortSignal } = {}): Promise<void> {
 		const indexPath = path.resolve(logFor(this.#agentDir));
-		await SessionIndex.#enqueue(indexPath, () =>
-			withSessionIndexLock("refresh", this.#agentDir, () => this.#refreshUnderLock()),
-		);
+		const deadlineAt = options.readStartDeadlineAt;
+		if (deadlineAt === undefined) {
+			await SessionIndex.#enqueue(indexPath, () =>
+				withSessionIndexLock("refresh", this.#agentDir, () => this.#refreshUnderLock()),
+			);
+			return;
+		}
+		await this.#refreshStartedBy(indexPath, deadlineAt, options.signal);
+	}
+	async #refreshStartedBy(indexPath: string, deadlineAt: number, signal: AbortSignal | undefined): Promise<void> {
+		const expired = (): Error => new Error("Session index read did not start before its deadline");
+		if (!Number.isFinite(deadlineAt) || Date.now() >= deadlineAt) throw expired();
+		signal?.throwIfAborted();
+		const budget = new AbortController();
+		const abandoned = Promise.withResolvers<never>();
+		let reading = false;
+		const abandon = (reason: unknown): void => {
+			budget.abort(reason);
+			// A read already under the lock is awaited to completion; only a caller
+			// still waiting in the queue or on the lock is released here.
+			if (!reading) abandoned.reject(budget.signal.reason);
+		};
+		const onCallerAbort = (): void => abandon(signal?.reason);
+		signal?.addEventListener("abort", onCallerAbort, { once: true });
+		// The delay is clamped: setTimeout overflows above 2^31-1 ms and fires at once.
+		const timer = setTimeout(() => abandon(expired()), Math.min(deadlineAt - Date.now(), 2 ** 31 - 1));
+		timer.unref?.();
+		const queued = SessionIndex.#enqueue(indexPath, async () => {
+			budget.signal.throwIfAborted();
+			await withSessionIndexLock(
+				"refresh",
+				this.#agentDir,
+				async () => {
+					// The timer can lag a blocked event loop; the wall clock decides
+					// whether this read started within budget.
+					if (Date.now() >= deadlineAt) throw expired();
+					reading = true;
+					await this.#refreshUnderLock();
+				},
+				{ ...SESSION_INDEX_LOCK_OPTIONS, signal: budget.signal },
+			);
+		});
+		// An abandoned operation still settles later; never leave it unhandled.
+		queued.catch(() => {});
+		try {
+			await Promise.race([queued, abandoned.promise]);
+		} finally {
+			clearTimeout(timer);
+			signal?.removeEventListener("abort", onCallerAbort);
+		}
 	}
 	async #refreshUnderLock(): Promise<void> {
 		// A newly constructed reader has no replay cursor. Refresh must still load
@@ -1965,6 +2057,25 @@ export class SessionIndex {
 				) {
 					const abortCapability = publishableRuntimeAbortCapability();
 					if (abortCapability !== undefined) unsigned.abortCapability = abortCapability;
+				}
+				// The same registration publishes the close marker when this session's owner
+				// answers a Broker close of it in place (an application embedding). Such a row
+				// carries no process incarnation (its own liveness reads `hostIncarnation`): no
+				// broker, of any version, can then verify the process to signal it, so a broker
+				// that predates the marker refuses the close instead of ending every session
+				// the process serves.
+				if (
+					unsigned.type === "host_registered" &&
+					unsigned.pid === process.pid &&
+					unsigned.endpointGeneration > 0 &&
+					unsigned.lifecycleRequestId === undefined &&
+					unsigned.closeCapability === undefined
+				) {
+					const closeCapability = publishableRuntimeCloseCapability(unsigned.sessionId);
+					if (closeCapability !== undefined) {
+						unsigned.closeCapability = closeCapability;
+						delete unsigned.processIncarnation;
+					}
 				}
 				const event: SessionIndexEvent = { ...unsigned, checksum: sessionIndexChecksum(unsigned) };
 				const serialized = JSON.stringify(event);
@@ -2444,9 +2555,15 @@ export class SessionIndex {
 	 * Broker-internal current composite-identity rows. Unlike {@link listSessions},
 	 * this retains losing roots so an exact dead registration can be retired without
 	 * disturbing the surviving authority.
+	 * `sessionIds` scopes the projection (and its OS liveness probes) to those
+	 * sessions; projection is keyed by session id, so their rows are unchanged.
 	 */
-	listSessionIdentities(probedIncarnations?: ReadonlyMap<string, string | undefined>): IndexedSession[] {
-		return reduceEvents(this.#events, this.#policy.clock(), this.#agentDir, probedIncarnations).identities;
+	listSessionIdentities(
+		probedIncarnations?: ReadonlyMap<string, string | undefined>,
+		sessionIds?: ReadonlySet<string>,
+	): IndexedSession[] {
+		return reduceEvents(this.#events, this.#policy.clock(), this.#agentDir, probedIncarnations, sessionIds)
+			.identities;
 	}
 
 	/** Reconstructs a receipt-bound identity even when admission superseded it. */

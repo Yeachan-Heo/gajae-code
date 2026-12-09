@@ -24,12 +24,13 @@ export async function loginSglang(options: OAuthController): Promise<string> {
 	}
 	options.onAuth?.({
 		url: AUTH_URL,
-		instructions: `Paste the API key configured with SGLang's --api-key option. Local no-auth servers at ${DEFAULT_LOCAL_BASE_URL} are discovered automatically and do not need /login.`,
+		instructions: `Paste the API key configured with SGLang's --api-key option. Local no-auth servers at ${DEFAULT_LOCAL_BASE_URL} are discovered automatically and do not need a key.`,
 	});
 	const apiKey = await options.onPrompt({
 		message: "Paste your SGLang API key",
 		placeholder: "SGLang API key",
 		allowEmpty: false,
+		kind: "secret",
 	});
 	if (options.signal?.aborted) {
 		throw new Error("Login cancelled");

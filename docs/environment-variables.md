@@ -72,6 +72,7 @@ These are consumed via `getEnvApiKey()` (`packages/ai/src/stream.ts`) unless not
 | `LITELLM_API_KEY`               | LiteLLM auth                                     | Using `litellm` provider                                       | OpenAI-compatible LiteLLM proxy key                                                                 |
 | `LM_STUDIO_API_KEY`             | LM Studio auth (optional)                        | Using `lm-studio` provider with authenticated hosts            | Local LM Studio usually runs without auth; any non-empty token works when a key is required         |
 | `OMLX_API_KEY`                  | oMLX auth (optional)                             | Using `omlx` provider with authenticated hosts                 | Local oMLX usually runs without auth; any non-empty token works when a key is required              |
+| `RAPID_MLX_API_KEY`             | Rapid-MLX auth (optional)                        | Using `rapid-mlx` provider with authentication enabled        | Not required by default; use the server API key when configured                                  |
 | `OLLAMA_API_KEY`                | Ollama auth (optional)                           | Using `ollama` provider with authenticated hosts               | Local Ollama usually runs without auth; any non-empty token works when a key is required            |
 | `LLAMA_CPP_API_KEY`             | llama.cpp auth (optional)                        | Using `llama.cpp` provider with authenticated hosts            | Local llama.cpp usually runs without auth; any non-empty token works when a key is configured       |
 | `XIAOMI_API_KEY`                | Xiaomi MiMo auth                                 | Using `xiaomi` provider                                        |                                                                                                     |
@@ -111,6 +112,9 @@ These are consumed via `getEnvApiKey()` (`packages/ai/src/stream.ts`) unless not
 | `STANDARDCOMPUTE_API_KEY`       | Standard Compute auth                            | Using the `standardcompute` provider preset                    | Create at https://standardcompute.com/dashboard                                                     |
 | `UBERLLM_API_KEY`               | UberLLM auth                                     | Using the `uberllm` provider preset                            | Create at https://uberllm.dev/signup                                                                |
 | `REQUESTY_API_KEY`              | Requesty auth                                    | Using the `requesty` provider preset                           | Create at https://app.requesty.ai/api-keys                                                          |
+| `WORLDROUTER_API_KEY` | WorldRouter auth | Using the `worldrouter` provider preset | Create at the [WorldRouter dashboard](https://www.worldrouter.ai/dashboard/api-keys) |
+| `LLMTR_API_KEY`                 | LLMTR auth                                       | Using the `llmtr` provider preset                              | Create at https://llmtr.com/dashboard/keys                                                          |
+| `TEAMOROUTER_API_KEY`           | TeamoRouter auth                                 | Using the `teamorouter` provider preset                        | Create at https://teamorouter.com/dashboard?tab=api-keys                                            |
 | `KILO_API_KEY`                  | Kilo auth                                        | Using Kilo models                                              |                                                                                                     |
 | `OLLAMA_CLOUD_API_KEY`          | Ollama Cloud auth                                | Using `ollama-cloud` provider                                  |                                                                                                     |
 | `GITLAB_TOKEN`                  | GitLab Duo auth                                  | Using `gitlab-duo` provider                                    |                                                                                                     |
@@ -236,7 +240,6 @@ Supported aliases:
 | OpenAI | `OPENAI_BASE_URL` |
 | Anthropic | `ANTHROPIC_BASE_URL` |
 | Google Gemini | `GOOGLE_BASE_URL`, `GEMINI_BASE_URL` |
-| Google Antigravity | `GOOGLE_ANTIGRAVITY_BASE_URL`, then `GOOGLE_BASE_URL`, then `GEMINI_BASE_URL` |
 | Google Gemini CLI | `GOOGLE_GEMINI_CLI_BASE_URL`, then `GOOGLE_BASE_URL`, then `GEMINI_BASE_URL` |
 | Google Vertex | `GOOGLE_VERTEX_BASE_URL`, then `GOOGLE_BASE_URL`, then `GEMINI_BASE_URL` |
 | Any provider id | derived `<PROVIDER_ID>_BASE_URL`, uppercased with non-alphanumerics converted to `_` (for example `my-proxy` → `MY_PROXY_BASE_URL`) |
@@ -515,9 +518,9 @@ Extra conditional behavior:
 | `GJC_BLOCKED_AGENT`           | Blocks a specific subagent type in task tool                                                       |
 | `GJC_SUBPROCESS_CMD`          | Overrides subagent spawn command (`gjc` / `gjc.cmd` resolution bypass)                             |
 | `GJC_SDK_BROKER_AUTOSTART` | `0` puts SDK clients in attach-only mode: `gjc sdk session`, `gjc sdk search`, `gjc sdk spawn` and `gjc mcp-serve` attach to a live broker for the agent directory and never start, retire or restart one; with no live broker they fail with `broker_unavailable`. Any other value, or unset, keeps autostart. `--attach-only` is the per-invocation flag form. Set it for every client when a host supervises its own broker (for example a system service); the broker entrypoints ignore it. |
+| `GJC_BROKER_LIVENESS_HARD_EXIT` | Read by the SDK broker process, which inherits the starting client's environment. It controls the off-thread publication liveness watchdog. When armed, a worker thread sends the broker `SIGKILL` once the broker's last discovery publication is older than its liveness grace and its event loop has also stopped ticking, which is the case of a discovery fsync or rename that never returns. Exactly `0` disables the watchdog, so no worker starts and only the in-process publication timer remains; that timer cannot run while the thread is blocked. Exactly `1` arms it even under `BUN_ENV=test` or `NODE_ENV=test`. Any other value, or unset, arms it unless `BUN_ENV` or `NODE_ENV` is `test`. While armed, a watchdog worker that fails to start or a full watchdog slot table fails broker startup instead of running unprotected. |
 | `GJC_SDK_SERVE_PENDING_CEILING_BYTES` | Queued relay bytes per direction for `gjc sdk serve` (default `8388608` = 8 MiB, minimum `262144`). The `--pending-ceiling` flag wins over it. The value must be plain decimal digits; anything else, or a value below the minimum, is a usage error (`usage_invalid_option_value`) rather than a silent fallback. |
 | `GJC_AUTOMATION` | `1`, `true`, `yes`, or `on` (case-insensitive) marks an interactive start as automated, like `CI`: the automatic first-run onboarding selector is not offered, so a scripted launch never stops waiting for a choice. |
-| `GJC_NONINTERACTIVE` | macOS only. Any value other than empty, `0`, `false`, `no`, or `off` skips the community-app offer as an automation environment, like `CI`, `GITHUB_ACTIONS`, and `NONINTERACTIVE`. To suppress the offer on an interactive machine, use `GJC_NO_COMMUNITY_APP` (see [install.md](install.md)). |
 | `GJC_TASK_MAX_OUTPUT_BYTES`   | Max captured output bytes per subagent (default `500000`)                                          |
 | `GJC_TASK_MAX_OUTPUT_LINES`   | Max captured output lines per subagent (default `5000`)                                            |
 | `GJC_FALLBACK_MAX_STAGED_EVENTS` | Positive-integer cap on events staged by the provisional staging transaction before it is rejected as a local overflow (default `10000`, hard ceiling `2000000`). Surrounding whitespace is ignored by the trusted environment resolver. Applies to both managed fallback and ordinary (non-managed lossless) sessions; in non-managed sessions the cap only decides how much reasoning buffers before the batch flushes and streams through. Invalid or non-positive values fall back to the default; values above the ceiling clamp to it with a warning — the staging guard stays bounded. Resolved from trusted environment sources only (process/agent/user config); a project `.env` cannot change these guardrails. |
@@ -532,16 +535,18 @@ Extra conditional behavior:
 | `PUPPETEER_EXECUTABLE_PATH`  | Browser tool Chromium executable override                                                          |
 | `LM_STUDIO_BASE_URL`         | Default implicit LM Studio discovery base URL override (`http://127.0.0.1:1234/v1` if unset)       |
 | `OMLX_BASE_URL`              | Default implicit oMLX discovery base URL override (`http://127.0.0.1:8080/v1` if unset); only HTTP(S) loopback URLs are accepted to prevent credential forwarding to remote hosts |
+| `RAPID_MLX_BASE_URL`         | Default implicit Rapid-MLX discovery base URL override (`http://localhost:8000/v1` if unset); only HTTP(S) loopback URLs are accepted; read from the launching shell or trusted user configuration, never project `.env` |
 | `VLLM_BASE_URL`              | Trusted vLLM discovery base URL override (`http://127.0.0.1:8000/v1` if unset); project `.env` values are ignored, and credentialless remote discovery is rejected |
 | `SGLANG_BASE_URL`            | Trusted SGLang discovery base URL override (`http://127.0.0.1:30000/v1` if unset); project `.env` values are ignored, and credentialless remote discovery is rejected |
 | `OLLAMA_BASE_URL`            | Default implicit Ollama discovery base URL override (`http://127.0.0.1:11434` if unset)            |
 | `LLAMA_CPP_BASE_URL`         | Default implicit Llama.cpp discovery base URL override (`http://127.0.0.1:8080` if unset)          |
-| `GJC_EDIT_VARIANT`            | Forces edit tool variant (`patch`, `replace`, `hashline`, `vim`, `apply_patch`). The force beats `edit.modelVariants`, `edit.mode`, and automatic model-family routing; invalid values fail fast at startup. `PI_EDIT_VARIANT` is the legacy alias. |
+| `GJC_EDIT_VARIANT`            | Forces edit tool variant (`patch`, `replace`, `vim`, `apply_patch`). The force beats `edit.modelVariants`, `edit.mode`, and automatic model-family routing; invalid values fail fast at startup. `PI_EDIT_VARIANT` is the legacy alias. |
 | `GJC_FORCE_IMAGE_PROTOCOL`    | Forces supported image protocol (`kitty`, `iterm2`/`iterm`, `sixel`, `none`) where used            |
 | `GJC_ALLOW_SIXEL_PASSTHROUGH` | Allows SIXEL passthrough when `GJC_FORCE_IMAGE_PROTOCOL=sixel`                                      |
 | `GJC_NO_PTY`                  | If `1`, disables interactive PTY path for bash tool                                                |
 | `GJC_SKIP_NOFILE_CHECK` | macOS only. `1` or `true` (exact spelling) skips the startup check that warns when `ulimit -n` is below `4096`. |
 | `GJC_CLEANUP_DEADLINE_MS` | How long a signal, fatal-error, broken-pipe, or `quit()` exit waits for in-flight shutdown cleanup before it exits anyway (default `5000`). Finite values `>= 0` are honored, and values above `2147483647` are lowered to it. Empty, negative, or non-numeric values fall back to the default. |
+| `GJC_SESSION_OWNERSHIP` | `off` or `observe` lowers the global `session.ownership.mode` (default `enforce`) for this process; it can never raise the mode. Ignored when it comes from a project `.env`. Broker-launched hosts take the broker's environment, not your shell's; use `config.yml` for them. See [Session ownership](session-ownership.md). |
 | `GJC_SESSION_CONTEXT_BUDGET_BYTES` | Overrides the synchronous session-context materialization budget in bytes (default `536870912` = 512 MiB, ceiling `8589934592` = 8 GiB). Only a canonical positive-integer value is honored; anything invalid (empty, non-numeric, negative, zero, overflowing a safe integer, or above the ceiling) fail-closes to the 512 MiB default with a warning. Raise it above your measured session size to suppress the `SessionContextTooLargeError` preflight, or lower it to restore the old tight bound. |
 
 LSP project configuration may control declarative matching, activation, and capabilities, but it cannot define a command, arguments, executable, client factory, initialization options, or opaque server settings. Trusted user-wide configuration outside the project—including the recommended `~/.gjc/agent/lsp.*` files and supported legacy user locations—can override LSP launches and server options; automatic discovery uses trusted external executables and rejects project-owned lexical paths as well as symlink-resolved project binaries.
@@ -687,6 +692,29 @@ Devin authentication lives entirely in the Devin CLI (`devin auth login`, or `WI
 | Variable | Values | Default | Behavior |
 | --- | --- | --- | --- |
 | `GJC_HOST_STATUS` | `terax` | unset | Opts the interactive TUI into per-turn agent status markers (`ESC ] 777 ; notify;Terax;gjc;<working\|attention\|finished> BEL`). Unset, or set to anything else, emits no bytes. `777;notify` is the rxvt notification extension: Ghostty and cmux raise a desktop notification for it, so the marker is opt-in rather than sniffed. A host opts in by exporting this from its shell integration. |
+
+Herdr exports the following into its panes and terminals; GJC reads them to report its lifecycle (`idle`, `working`, `blocked`) without any opt-in. See [Terminal app integrations → Herdr](./terminal-app-integrations.md#herdr).
+
+| Variable | Set by | Behavior |
+| --- | --- | --- |
+| `HERDR_ENV` | Herdr TUI | `1` marks a Herdr TUI pane and enables `herdr pane report-agent` reporting (with `HERDR_PANE_ID`). |
+| `HERDR_PANE_ID` | Herdr TUI | Pane id passed to the `herdr` CLI. Must be an opaque identifier (`[A-Za-z0-9][A-Za-z0-9._:-]{0,127}`); anything else disables reporting. |
+| `HERDR_BIN_PATH` | Herdr TUI | `herdr` binary to run. When unset, GJC resolves `herdr` from `PATH`; when neither resolves, nothing is reported. |
+| `HERDR_SOCKET_PATH` | Herdr TUI | Herdr server socket, passed through to the `herdr` CLI. |
+| `HC_TERMINAL_ID` | Herdr desktop app (herdr-core) | When set and stdout is a TTY, interactive sessions write OSC 7501 status reports (`state=<idle\|working\|blocked>:app=gjc`) and retract them with `state=clear` on exit. |
+| `GJC_HERDR_PANE_OWNER` | GJC | Written by the session that claims a Herdr TUI pane and inherited by its children, so a nested `gjc` stays silent. Internal; do not set it by hand. |
+
+---
+
+## 12c) Antigravity CLI provider (ACP)
+
+| Variable | Values | Default | Behavior |
+| --- | --- | --- | --- |
+| `GJC_AGY_CLI_PATH` | executable path | `agy` on `PATH` | Executable GJC spawns as `<path> acp`. Use it when Google Antigravity CLI (`agy`) is installed outside `PATH`. |
+| `GJC_AGY_MODE` | `bridge`, `agent` | `bridge` | Selects Inverted MCP Tool-Yield ACP Bridge (`bridge`, running GJC's own tools, permissions, system prompt, and maintenance calls) vs native Antigravity agent execution (`agent`, like `devin-acp`). |
+| `GJC_AGY_PERMISSION_MODE` | `allow`, `deny` | `allow` | How GJC answers ACP `session/request_permission` prompts (`allow` grants `allow_once`; `deny` selects `reject_once`/`reject_always`; unknown values fail closed to `deny`). |
+
+Antigravity authentication stays inside `agy` itself; GJC stores no Antigravity credential. All three variables resolve from trusted operator environment sources only (launching shell or user/agent `.env` files); repository `.env` values are intentionally ignored. See [Antigravity CLI provider (ACP)](./antigravity-acp-provider.md) for details on the bridge architecture, `/model` role bindings, and troubleshooting.
 
 ---
 

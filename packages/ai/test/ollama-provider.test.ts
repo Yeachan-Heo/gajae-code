@@ -1,11 +1,18 @@
-import { afterEach, describe, expect, test, vi } from "bun:test";
+import { afterEach, beforeEach, describe, expect, spyOn, test, vi } from "bun:test";
 import { Effort } from "../src/model-thinking";
 import { ollamaModelManagerOptions } from "../src/provider-models/openai-compat";
 import { streamOllama } from "../src/providers/ollama";
 import { NON_VISION_IMAGE_PLACEHOLDER } from "../src/providers/vision-guard";
 import type { Context, Model, Tool } from "../src/types";
+import * as loopbackTransport from "../src/utils/loopback-transport";
 
 const originalFetch = global.fetch;
+
+// The stubs answer through the global fetch; the direct loopback socket that discovery
+// dials in production is covered by the child-process proxy tests.
+beforeEach(() => {
+	spyOn(loopbackTransport, "fetchDiscovery").mockImplementation((input, init) => global.fetch(input, init));
+});
 
 afterEach(() => {
 	global.fetch = originalFetch;

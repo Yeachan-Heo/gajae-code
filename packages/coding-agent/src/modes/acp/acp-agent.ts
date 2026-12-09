@@ -51,7 +51,9 @@ import { hasAcpFinalTextContent, resolveAcpFinalText } from "../../sdk/acp/final
 import type { SessionLifecycleMcpServer } from "../../sdk/acp/mcp";
 import { readBrokerDiscovery } from "../../sdk/broker/discovery";
 import { ensureBroker } from "../../sdk/broker/ensure";
+import { brokerLockRefusalApiMessage, normalizeBrokerLockRefusalError } from "../../sdk/broker/lock-refusal";
 import { canonicalSessionCwd } from "../../sdk/broker/session-index";
+import { BrokerStartupError } from "../../sdk/broker/startup-failure";
 import { readSdkBrokerDiscovery, SdkClient, SdkClientError } from "../../sdk/client";
 import type { AbortScope } from "../../sdk/host/control/operations";
 import { SYNTHETIC_PROVIDER_ID } from "../../sdk/model-profile-namespace";
@@ -71,6 +73,8 @@ import { PromptActivity, type PromptWatchdogClock, systemPromptWatchdogClock } f
 import { validateRequiredPromptText } from "../../sdk/protocol/adapter-validation";
 import { type SessionAttachment, SessionRouter, type SessionRouterFrame } from "../../sdk/router";
 import { SessionListTraversalError, sessionListPageFromResponse, traverseSessionList } from "../../sdk/session-list";
+import { findOperatorMessage } from "../../session/operator-error-message";
+import { sessionOwnerHolderSummary } from "../../session/session-owner-holder";
 import { MAX_STAGED_PROMPT_IMAGES } from "../../utils/image-limits";
 import { resolveAcpAbortScope } from "./abort-scope";
 import {
@@ -78,6 +82,7 @@ import {
 	buildToolCallStartUpdate,
 	mapAgentSessionEventToAcpSessionUpdates,
 	mapAgentWireEventPayloadToAcpSessionUpdates,
+	normalizeReplayToolArguments,
 } from "./acp-event-mapper";
 import { resolveAcpPermissionMode } from "./permission-mode";
 import { AcpPromptImageStaging } from "./prompt-image-staging";
@@ -201,6 +206,12 @@ interface PromptWaiter {
 	dispatched: boolean;
 	/** True only while the dispatched control request can still reveal its correlation. */
 	acknowledgementPending: boolean;
+	/**
+	 * Recovery learned the correlation from an `admitted` turn.result: the host still runs
+	 * the submission's preflight and may yet reject it. Its first correlated frame proves
+	 * acceptance; until then an inactivity expiry re-reads turn.result instead of abandoning.
+	 */
+	awaitingAdmission?: boolean;
 
 	/** Highest inbound frame sequence already observed when the prompt was acknowledged. */
 	boundary: number;
@@ -331,6 +342,8 @@ type SessionRecord = {
 	/** Bounded set of correlations already settled; they stay closed for publication. */
 	settledPromptCorrelations: PromptCorrelation[];
 	authFailure?: string;
+	/** Counts session-state rewrites of `authFailure`; a credential recheck that began before one is stale. */
+	authRevision?: number;
 	/** Replayable startup notice captured before ACP bootstrap; emitted once after the session id is known. */
 	routingInactiveNotice?: string;
 	activePrompt?: PromptWaiter;
@@ -460,6 +473,30 @@ function object(value: unknown): JsonObject | undefined {
 
 function isAcpUnavailableSlashCommand(text: string): boolean {
 	return /^\/import-session(?:\s|:|$)/u.test(text);
+}
+
+/**
+ * The broker returned no saved session for an exact lookup. The code stays `not_found`, which
+ * session/load callers retry on; `omissionReason` is the broker's `savedSessionOmission.reason`.
+ * Only `candidate_not_found` (or no reason) means the transcript is gone: a busy migration, a
+ * changed source or an unavailable scope clears up on its own.
+ */
+class SavedSessionUnavailableError extends AcpSdkAdapterError {
+	readonly omissionReason: string | undefined;
+	constructor(sessionId: string, omissionReason: string | undefined) {
+		super("not_found", `Saved ACP session does not exist: ${sessionId}`);
+		this.omissionReason = omissionReason;
+	}
+	get gone(): boolean {
+		return this.omissionReason === undefined || this.omissionReason === "candidate_not_found";
+	}
+}
+
+/** This connection's own cwd or scope authority disagrees with the broker's: a retry cannot fix it. */
+class AcpSessionScopeConflictError extends AcpSdkAdapterError {
+	constructor(message: string) {
+		super("conflict", message);
+	}
 }
 
 async function collectAcpSessionList(
@@ -599,6 +636,29 @@ function clearPromptWatchdog(waiter: PromptWaiter): void {
 
 function describeCorrelation(correlation: PromptCorrelation): string {
 	return `commandId=${correlation.commandId ?? "none"} turnId=${correlation.turnId ?? "none"}`;
+}
+
+/**
+ * Names the selector that can still resolve an uncertain submission. Before the host
+ * acknowledges a submission the ACP-generated clientRef is the only identity it shares
+ * with the host, so the guidance must not point at correlation ids nobody knows.
+ */
+function uncertainPromptMessage(sessionId: string, detail: string, waiter: PromptWaiter): string {
+	const { commandId, turnId } = waiter.correlation;
+	const selector = JSON.stringify(
+		commandId !== undefined && turnId !== undefined
+			? { kind: waiter.invocationKind, commandId, turnId }
+			: { kind: waiter.invocationKind, clientRef: waiter.clientRef },
+	);
+	const identity =
+		commandId !== undefined && turnId !== undefined
+			? `commandId=${commandId}, turnId=${turnId}`
+			: "the host never acknowledged it, so it has no commandId/turnId yet";
+	return (
+		`ACP prompt outcome remains uncertain: ${detail}. No mutation was replayed (${identity}). ` +
+		`Run \`gjc sdk session raw query ${sessionId} --query turn.result --json-input '${selector}'\` to learn whether it ran ` +
+		"before submitting it again; the session reattaches to its host automatically."
+	);
 }
 
 function correlationsExactlyMatch(expected: PromptCorrelation, actual: PromptCorrelation): boolean {
@@ -1292,6 +1352,14 @@ function modelPresetConfigOptions(query: unknown, current: string): { value: str
 	return [...options].map(([value, name]) => ({ value, name }));
 }
 
+function hasCatalogModelProfile(query: unknown, profileId: string): boolean {
+	for (const item of pageItems(query)) {
+		const profile = object(item);
+		if (profile && typeof profile.id === "string" && profile.id === profileId) return true;
+	}
+	return false;
+}
+
 function modelConfigOptions(
 	query: unknown,
 	current: string | undefined,
@@ -1654,6 +1722,18 @@ export function acpRequestFailure(error: unknown): unknown {
 	// Same rule as above: `code`/`details` and the JSON-RPC code are untouched, and an abandon
 	// that observed no plan adds no keys, so its payload stays byte-identical to before.
 	if (error instanceof AcpPromptAbandonedError) Object.assign(data, promptAbandonWireData(error.plan));
+	// A session refusal that carries operator text (for example a transcript another
+	// process changed) publishes it under the same `data.operatorMessage` key prompt
+	// terminals use (#5615). `code`/`details` and the JSON-RPC message are untouched.
+	const operatorMessage = findOperatorMessage(error);
+	if (operatorMessage !== undefined) Object.assign(data, { operatorMessage });
+	// A resume the broker refused because another process holds the session names that process
+	// (surface and pid) beside the code, as the broker reported it.
+	const holder =
+		code === "live_session" && error instanceof SdkClientError
+			? sessionOwnerHolderSummary(object(error.details)?.holder)
+			: undefined;
+	if (holder !== undefined) Object.assign(data, { holder });
 	switch (code) {
 		case "authentication_failed":
 			return RequestError.authRequired(data, message);
@@ -1709,6 +1789,14 @@ export function acpProviderRegistrations(
 	];
 }
 
+const ACP_PERMISSION_OPTION_KINDS: ReadonlySet<string> = new Set([
+	"allow_once",
+	"allow_always",
+	"reject_once",
+	"reject_always",
+]);
+const MAX_ACP_PERMISSION_COMMENT_CHARS = 4096;
+
 export function createAcpReverseConnection(connection: AgentSideConnection, sessionId: string): AcpReverseConnection {
 	const methods: Record<string, string> = {
 		request: "session/request_permission",
@@ -1746,8 +1834,27 @@ export function createAcpReverseConnection(connection: AgentSideConnection, sess
 			if (name === "session/request_permission" && response) {
 				const decision = object(response.outcome) ?? response;
 				if (decision.outcome === "cancelled") return { outcome: "cancelled" };
-				if (decision.outcome === "selected" && typeof decision.optionId === "string")
-					return { outcome: "selected", optionId: decision.optionId };
+				if (decision.outcome === "selected" && typeof decision.optionId === "string") {
+					const decisionMeta = object(decision._meta);
+					const responseMeta = object(response._meta);
+					const rawComment =
+						typeof decision.comment === "string"
+							? decision.comment
+							: typeof decisionMeta?.comment === "string"
+								? decisionMeta.comment
+								: typeof responseMeta?.comment === "string"
+									? responseMeta.comment
+									: undefined;
+					const comment = rawComment?.slice(0, MAX_ACP_PERMISSION_COMMENT_CHARS);
+					return {
+						outcome: "selected",
+						optionId: decision.optionId,
+						...(typeof decision.kind === "string" && ACP_PERMISSION_OPTION_KINDS.has(decision.kind)
+							? { kind: decision.kind }
+							: {}),
+						...(comment === undefined ? {} : { comment }),
+					};
+				}
 			}
 			return result;
 		},
@@ -1772,6 +1879,12 @@ export async function applyAcpStartupOptions(
 	if (options?.modelId) await adapter.setModel(options.modelId);
 	if (options?.thinkingLevel) await adapter.control("thinking.set", { level: options.thinkingLevel });
 }
+
+type SessionStateCatalog = {
+	mode: "preset" | "model";
+	modelCatalog: unknown;
+	activeProviders: ReadonlySet<string> | undefined;
+};
 
 /**
  * ACP is a pure SDK client. Session processes are created and resumed by the
@@ -1816,8 +1929,14 @@ export class AcpAgent implements Agent {
 	readonly #ownedSessionIds = new Set<string>();
 	/** Temporary intent survives attachment replacement and uncertain lifecycle cleanup. */
 	readonly #ephemeralSessionIds = new Set<string>();
-	/** Track ephemeral sessions that failed with unrecoverable transport errors. Maps to the error delivered. */
-	readonly #failedEphemeralSessions = new Map<string, AcpSdkAdapterError>();
+	/**
+	 * Sessions whose host attachment failed and could not be restored, mapped to the typed error
+	 * every later request receives instead of `not_found`. Cleared once the session attaches
+	 * again (session/load, session/resume) or is closed.
+	 */
+	readonly #unrecoverableSessions = new Map<string, AcpSdkAdapterError>();
+	/** Reattachments in progress; requests for the session wait for them instead of racing `not_found`. */
+	readonly #reattachingSessions = new Map<string, Promise<void>>();
 	readonly #knownSessionMcpServers = new Map<string, SessionLifecycleMcpServer[]>();
 	readonly #knownSessionMetadata = new Map<string, { title?: string; updatedAt?: string }>();
 	readonly #sessionListCursors = new AcpSessionListCursors();
@@ -1862,6 +1981,14 @@ export class AcpAgent implements Agent {
 			deps: {
 				onAttachment: attachment => {
 					const record = this.#sessions.get(attachment.sessionId);
+					if (record && this.#ownerEndpointChanged(record, attachment)) {
+						// A new endpoint generation can be another process: a terminal that took the
+						// session over with Continue here (session single-owner design §13 H1). The
+						// record's provenance (lifecycle ownership, reverse providers) belongs to the
+						// old host, so re-establish the session through the broker instead of rebinding.
+						void this.#reattachInPlace(attachment.sessionId, record);
+						return;
+					}
 					const adapter = record?.adapter ?? this.#pendingRouterAdapters.get(attachment.sessionId);
 					if (!adapter) return;
 					if (record) record.attachment = attachment;
@@ -1869,6 +1996,7 @@ export class AcpAgent implements Agent {
 				},
 				onAttachmentReady: async attachment => {
 					const record = this.#sessions.get(attachment.sessionId);
+					if (record && this.#ownerEndpointChanged(record, attachment)) return;
 					const adapter = record?.adapter ?? this.#pendingRouterAdapters.get(attachment.sessionId);
 					if (!adapter) return;
 					if (record) record.attachment = attachment;
@@ -2154,13 +2282,19 @@ export class AcpAgent implements Agent {
 
 	closeSession(params: CloseSessionRequest): Promise<CloseSessionResponse> {
 		const record = this.#sessions.get(params.sessionId);
+		// A session re-attaching in place is still this connection's: the close wins. Advancing the
+		// epoch makes the re-attach fail without restoring its record; the close then runs after it.
+		const reattaching = this.#reattachingSessions.get(params.sessionId);
+		if (reattaching) this.#advanceSessionEpoch(params.sessionId);
 		// ACP close has no cwd. Broker lifecycle control stays owner-only, but a live
 		// local attachment is always released: a CLI-primary session the client closed
 		// must not keep its adapter, lease heartbeat, subscriptions and pending prompt.
-		if (!this.#ownedSessionIds.has(params.sessionId) && record === undefined) return Promise.resolve({});
+		if (!this.#ownedSessionIds.has(params.sessionId) && record === undefined && !reattaching)
+			return Promise.resolve({});
 		const cwd = record?.cwd ?? this.#knownSessionCwds.get(params.sessionId);
 		if (!cwd) return Promise.resolve({});
 		return this.#enqueueLifecycleOperation(params.sessionId, async () => {
+			await reattaching;
 			// A preceding delete in the same lifecycle chain already completed the terminal operation.
 			if (!this.#ownedSessionIds.has(params.sessionId) && !this.#sessions.has(params.sessionId)) return {};
 			return this.#closeOwnedSession(params.sessionId);
@@ -2195,7 +2329,7 @@ export class AcpAgent implements Agent {
 				);
 				this.#uncertainAbortOwners.delete(params.sessionId);
 				this.#ephemeralSessionIds.delete(params.sessionId);
-				this.#failedEphemeralSessions.delete(params.sessionId);
+				this.#unrecoverableSessions.delete(params.sessionId);
 				return {};
 			}
 			this.#beginTeardown(params.sessionId);
@@ -2224,7 +2358,7 @@ export class AcpAgent implements Agent {
 							this.#knownSessionCwds.delete(params.sessionId);
 							this.#ownedSessionIds.delete(params.sessionId);
 							this.#ephemeralSessionIds.delete(params.sessionId);
-							this.#failedEphemeralSessions.delete(params.sessionId);
+							this.#unrecoverableSessions.delete(params.sessionId);
 							this.#knownSessionMcpServers.delete(params.sessionId);
 							this.#knownSessionMetadata.delete(params.sessionId);
 							this.#retiredPromptCorrelations.delete(params.sessionId);
@@ -2245,7 +2379,7 @@ export class AcpAgent implements Agent {
 				this.#knownSessionCwds.delete(params.sessionId);
 				this.#ownedSessionIds.delete(params.sessionId);
 				this.#ephemeralSessionIds.delete(params.sessionId);
-				this.#failedEphemeralSessions.delete(params.sessionId);
+				this.#unrecoverableSessions.delete(params.sessionId);
 				this.#knownSessionMcpServers.delete(params.sessionId);
 				this.#knownSessionMetadata.delete(params.sessionId);
 				this.#pendingDeleteLocators.delete(params.sessionId);
@@ -2276,37 +2410,53 @@ export class AcpAgent implements Agent {
 	async setSessionConfigOption(params: SetSessionConfigOptionRequest): Promise<SetSessionConfigOptionResponse> {
 		if (typeof params.value !== "string")
 			throw new Error(`Unsupported boolean ACP config option: ${params.configId}`);
+		let state: Pick<NewSessionResponse, "configOptions" | "modes"> | undefined;
 		switch (params.configId) {
 			case MODE_CONFIG_ID:
 				await this.setSessionMode({ sessionId: params.sessionId, modeId: params.value });
 				break;
 			case MODEL_CONFIG_ID:
 				{
-					const config = await this.#adapter(params.sessionId).query("config.list/get");
+					const adapter = this.#adapter(params.sessionId);
+					const config = await adapter.query("config.list/get");
 					const activePreset = this.#startupOptions?.modelPreset ?? activeModelPresetFromConfig(config);
 					if (activePreset === undefined) {
-						await this.#adapter(params.sessionId).setModel(params.value);
+						await adapter.setModel(params.value);
 					} else if (params.value !== ACP_CUSTOM_MODEL_PRESET) {
-						await this.#adapter(params.sessionId).control("model.profile.set", { id: params.value });
+						// Custom profile IDs may contain `/`, so check the host profile catalog
+						// before routing a slash-bearing selector away from `model.profile.set`.
+						let routeToConcreteModel = false;
+						if (params.value.includes("/") && params.value !== activePreset) {
+							const profiles = await adapter.query("models.profiles.list");
+							routeToConcreteModel = !hasCatalogModelProfile(profiles, params.value);
+						}
+						if (routeToConcreteModel) {
+							await adapter.setModel(params.value);
+						} else {
+							await adapter.control("model.profile.set", { id: params.value });
+						}
 					}
 				}
 				break;
 			case THINKING_CONFIG_ID:
 				{
-					const before = await this.#sessionState(params.sessionId);
-					const thinkingOption = before.configOptions?.find(option => option.id === THINKING_CONFIG_ID);
+					const before = await this.#resolveSessionState(params.sessionId);
+					const thinkingOption = before.state.configOptions?.find(option => option.id === THINKING_CONFIG_ID);
 					if (
 						thinkingOption?.type !== "select" ||
 						!thinkingOption.options.some(option => "value" in option && option.value === params.value)
 					)
 						throw new Error(`Unsupported thinking level: ${params.value}`);
 					await this.#adapter(params.sessionId).control("thinking.set", { level: params.value });
-					const after = await this.#sessionState(params.sessionId);
-					const currentValue = after.configOptions?.find(option => option.id === THINKING_CONFIG_ID)?.currentValue;
+					const after = await this.#resolveSessionState(params.sessionId, false, before.catalog);
+					const currentValue = after.state.configOptions?.find(
+						option => option.id === THINKING_CONFIG_ID,
+					)?.currentValue;
 					if (currentValue !== params.value)
 						throw new Error(
 							`Thinking level was not applied: requested ${params.value}, current ${currentValue ?? "unknown"}`,
 						);
+					state = after.state;
 				}
 				break;
 			default: {
@@ -2315,23 +2465,47 @@ export class AcpAgent implements Agent {
 				await this.#adapter(params.sessionId).control(operation, { mode: params.value });
 			}
 		}
-		const state = await this.#sessionState(params.sessionId);
+		const finalState = state ?? (await this.#sessionState(params.sessionId));
 		await this.#publishSessionUpdate(params.sessionId, {
 			sessionId: params.sessionId,
-			update: { sessionUpdate: "config_option_update", configOptions: state.configOptions ?? [] },
+			update: { sessionUpdate: "config_option_update", configOptions: finalState.configOptions ?? [] },
 		});
-		return { configOptions: state.configOptions ?? [] };
+		return { configOptions: finalState.configOptions ?? [] };
 	}
 
 	async prompt(params: PromptRequest): Promise<PromptResponse> {
+		return await this.#prompt(params, false);
+	}
+
+	/** `rebound`: this prompt already re-attached its session once and is not re-attached again. */
+	async #prompt(params: PromptRequest, rebound: boolean): Promise<PromptResponse> {
 		const record = this.#sessions.get(params.sessionId);
 		// An unknown session must still report not_found; the retry loop only guards a
 		// live session's first turn against a startup readiness race (issue #5574).
 		if (!record) {
-			// Deliver the typed error for ephemeral sessions that failed with transport loss
-			const failedEphemeralError = this.#failedEphemeralSessions.get(params.sessionId);
-			if (failedEphemeralError) throw failedEphemeralError;
+			const reattaching = this.#reattachingSessions.get(params.sessionId);
+			if (reattaching) {
+				await reattaching;
+				return await this.#prompt(params, rebound);
+			}
+			// A session whose host attachment could not be restored reports its typed failure.
+			const unrecoverable = this.#unrecoverableSessions.get(params.sessionId);
+			if (unrecoverable) throw unrecoverable;
 			return await this.#submitPrompt(params, true);
+		}
+		// The host may have closed between turns, as Continue here closes a broker-launched host for
+		// the terminal taking the session over (session single-owner design §13 H1). Reconcile first,
+		// so the Router learns of it before anything is dispatched; with no successor attached yet,
+		// re-attach the session to its current owner through the broker, which waits for that owner's
+		// endpoint, then submit there. If that fails the session keeps its record, and this prompt
+		// fails as it did before; a later prompt or attachment recovers it.
+		if (!rebound && this.#idleForReattach(params.sessionId, record)) {
+			await this.#router.reconcile({ waitForReplay: false }).catch(() => undefined);
+			if (this.#sessions.get(params.sessionId) !== record) return await this.#prompt(params, true);
+			if (this.#idleForReattach(params.sessionId, record) && !record.attachment.isCurrent()) {
+				await this.#reattachInPlace(params.sessionId, record);
+				return await this.#prompt(params, true);
+			}
 		}
 		// Identity of THIS caller's first-turn retry. Held on the record across the backoff so a
 		// concurrent prompt racing the gap is rejected as a conflict rather than admitted (review P1).
@@ -2585,15 +2759,41 @@ export class AcpAgent implements Agent {
 		// A first-turn retry holds the session across its backoff gap. Any prompt that is not the
 		// retry owner is rejected here, before any state mutation or dispatch, so it cannot steal
 		// the first turn while the authorized retry is still pending (review P1, issue #5574).
-		if (record.pendingFirstPromptRetry && record.pendingFirstPromptRetry !== retryReservation)
-			throw new AcpSdkAdapterError("conflict", "ACP session is retrying its first prompt.");
-		if (record.activePrompt) throw new AcpSdkAdapterError("conflict", "ACP session already has an active prompt.");
-		if (record.uncertainAbortOwner)
-			throw new AcpSdkAdapterError(
-				"conflict",
-				"ACP session is still awaiting the uncertainly aborted turn's terminal.",
-			);
-		if (record.authFailure) throw new AcpSdkAdapterError("authentication_failed", record.authFailure);
+		const rejectIfSessionOwned = (): void => {
+			if (record.pendingFirstPromptRetry && record.pendingFirstPromptRetry !== retryReservation)
+				throw new AcpSdkAdapterError("conflict", "ACP session is retrying its first prompt.");
+			if (record.activePrompt) throw new AcpSdkAdapterError("conflict", "ACP session already has an active prompt.");
+			if (record.uncertainAbortOwner)
+				throw new AcpSdkAdapterError(
+					"conflict",
+					"ACP session is still awaiting the uncertainly aborted turn's terminal.",
+				);
+		};
+		rejectIfSessionOwned();
+		if (record.authFailure) {
+			// The recheck awaits the host, so this prompt owns admission for its whole duration: a
+			// concurrent prompt, `/progress` or teardown meets the ordinary reservation instead of a
+			// window. A reservation the caller already holds covers it.
+			let recheckReservation = admissionReservation;
+			if (!recheckReservation) {
+				const { promise: woken, resolve: wake } = Promise.withResolvers<void>();
+				recheckReservation = { wake, woken };
+				record.pendingPromptAdmission = recheckReservation;
+			}
+			try {
+				await this.#revalidateAuthFailure(record);
+				// A close during the recheck removed this record while its adapter can stay live.
+				if (this.#sessions.get(params.sessionId) !== record)
+					throw new AcpSdkAdapterError("not_found", `Unknown session, not found: ${params.sessionId}`);
+				const settlement = recheckReservation.settlement;
+				if (settlement?.kind === "rejected") throw settlement.error;
+				if (settlement?.kind === "cancelled" || recheckReservation.cancelled) return { stopReason: "cancelled" };
+				if (record.authFailure) throw new AcpSdkAdapterError("authentication_failed", record.authFailure);
+			} finally {
+				if (recheckReservation !== admissionReservation && record.pendingPromptAdmission === recheckReservation)
+					record.pendingPromptAdmission = undefined;
+			}
+		}
 		if (this.#retiredPromptAcknowledgements.has(params.sessionId))
 			throw new AcpSdkAdapterError(
 				"conflict",
@@ -3169,6 +3369,12 @@ export class AcpAgent implements Agent {
 
 	async cancel(params: CancelNotification): Promise<void> {
 		const record = this.#sessions.get(params.sessionId);
+		// A session re-attaching in place is still there: cancel whatever prompt it carries once it settles.
+		const reattaching = record ? undefined : this.#reattachingSessions.get(params.sessionId);
+		if (reattaching) {
+			await reattaching;
+			if (this.#sessions.has(params.sessionId)) return await this.cancel(params);
+		}
 		if (!record) throw new AcpSdkAdapterError("not_found", `Unknown session, not found: ${params.sessionId}`);
 		// Record the client's intent before awaiting the SDK so a prompt that rejects
 		// mid-cancel (e.g. preflight `busy`) can still settle as `cancelled`.
@@ -3485,8 +3691,27 @@ export class AcpAgent implements Agent {
 			}
 			return object(result) ?? {};
 		} catch (error) {
-			const code = typeof error === "object" && error !== null && "code" in error ? String(error.code) : "internal";
-			const message = error instanceof Error ? error.message : String(error);
+			let code = typeof error === "object" && error !== null && "code" in error ? String(error.code) : "internal";
+			let message = error instanceof Error ? error.message : String(error);
+
+			// Redact lock paths from broker startup refusal errors to prevent exposing local paths in ACP responses.
+			// Unwrap AggregateError to handle cleanup failures alongside primary refusal.
+			const normalized = normalizeBrokerLockRefusalError(error);
+			if (normalized.refusalCode !== undefined) {
+				code = "broker_unavailable";
+				message = normalized.cleanupUnverified
+					? `${brokerLockRefusalApiMessage(normalized.refusalCode)} Spawned broker cleanup was not verified.`
+					: brokerLockRefusalApiMessage(normalized.refusalCode);
+			} else if (normalized.primaryError instanceof BrokerStartupError && normalized.primaryError.lockRefused) {
+				code = "broker_unavailable";
+				const refusalMsg = normalized.primaryError.refusalCode
+					? brokerLockRefusalApiMessage(normalized.primaryError.refusalCode)
+					: "SDK broker startup refused existing lock (held by an owner whose liveness cannot be verified).";
+				message = normalized.cleanupUnverified
+					? `${refusalMsg} Spawned broker cleanup was not verified.`
+					: refusalMsg;
+			}
+
 			return { ok: false, error: { code, message } };
 		}
 	}
@@ -3626,7 +3851,7 @@ export class AcpAgent implements Agent {
 		const attached = this.#sessions.get(id);
 		if (attached) {
 			if (path.resolve(attached.cwd) !== path.resolve(cwd))
-				throw new AcpSdkAdapterError("conflict", `ACP session ${id} has conflicting cwd authority.`);
+				throw new AcpSessionScopeConflictError(`ACP session ${id} has conflicting cwd authority.`);
 			// ACP clients replay their declared MCP servers when reconnecting. The live
 			// session host remains authoritative for its immutable configuration, so
 			// attachment must not reinterpret the replay as a mutation request.
@@ -3636,7 +3861,7 @@ export class AcpAgent implements Agent {
 		}
 		const knownCwd = this.#knownSessionCwds.get(id);
 		if (knownCwd && path.resolve(knownCwd) !== path.resolve(cwd))
-			throw new AcpSdkAdapterError("conflict", `ACP session ${id} has conflicting cwd authority.`);
+			throw new AcpSessionScopeConflictError(`ACP session ${id} has conflicting cwd authority.`);
 		const resolving = this.#resolvingExisting.get(id);
 		if (resolving?.epoch === epoch) {
 			await resolving.task;
@@ -3644,7 +3869,7 @@ export class AcpAgent implements Agent {
 			const resolved = this.#sessions.get(id);
 			if (!resolved) throw new AcpSdkAdapterError("unavailable", `ACP session ${id} did not attach.`);
 			if (path.resolve(resolved.cwd) !== path.resolve(cwd))
-				throw new AcpSdkAdapterError("conflict", `ACP session ${id} has conflicting cwd authority.`);
+				throw new AcpSessionScopeConflictError(`ACP session ${id} has conflicting cwd authority.`);
 			return;
 		}
 
@@ -3715,10 +3940,10 @@ export class AcpAgent implements Agent {
 			const session = object(item) as BrokerSession | undefined;
 			if (session?.sessionId !== id) continue;
 			if (typeof session.locator?.cwd !== "string" || session.locator.cwd !== canonicalCwd)
-				throw new AcpSdkAdapterError("conflict", `Broker returned conflicting session scope for ${id}.`);
+				throw new AcpSessionScopeConflictError(`Broker returned conflicting session scope for ${id}.`);
 			matches.push(session);
 		}
-		if (matches.length > 1) throw new AcpSdkAdapterError("conflict", `Broker returned duplicate session id: ${id}`);
+		if (matches.length > 1) throw new AcpSessionScopeConflictError(`Broker returned duplicate session id: ${id}`);
 		return matches[0];
 	}
 
@@ -3727,7 +3952,7 @@ export class AcpAgent implements Agent {
 		const existing = this.#sessions.get(id);
 		if (existing) {
 			if (path.resolve(existing.cwd) !== path.resolve(cwd))
-				throw new AcpSdkAdapterError("conflict", `ACP session ${id} has conflicting cwd authority.`);
+				throw new AcpSessionScopeConflictError(`ACP session ${id} has conflicting cwd authority.`);
 			if (existing.primaryControlSurface === "sdk") await existing.adapter.ensureProviders();
 			return;
 		}
@@ -3738,7 +3963,7 @@ export class AcpAgent implements Agent {
 			const attached = this.#sessions.get(id);
 			if (!attached) throw new AcpSdkAdapterError("unavailable", `ACP session ${id} did not attach.`);
 			if (path.resolve(attached.cwd) !== path.resolve(cwd))
-				throw new AcpSdkAdapterError("conflict", `ACP session ${id} has conflicting cwd authority.`);
+				throw new AcpSessionScopeConflictError(`ACP session ${id} has conflicting cwd authority.`);
 			return;
 		}
 
@@ -3847,6 +4072,7 @@ export class AcpAgent implements Agent {
 				this.#recoverSessionAfterTransportFailure(id, adapter!, error),
 			);
 			this.#sessions.set(id, record);
+			this.#unrecoverableSessions.delete(id);
 			unsubscribePendingFrames();
 			for (const frame of bufferedFrames) adapter.acceptFrame(frame);
 			for (const frame of pendingAdapterFrames) this.#enqueueSdkFrame(id, adapter, frame);
@@ -4228,7 +4454,7 @@ export class AcpAgent implements Agent {
 				return;
 			record.attachment = attachment;
 			record.connectionId = attachment.connectionId;
-			this.#failedEphemeralSessions.delete(id);
+			this.#unrecoverableSessions.delete(id);
 			void this.#publishPromptPhase(id, adapter, this.#promptPhaseOwner(record));
 		} catch {
 			if (this.#sessions.get(id) === record && record.adapter === adapter)
@@ -4433,7 +4659,7 @@ export class AcpAgent implements Agent {
 					waiter.correlation = correlation;
 					waiter.acknowledged = true;
 					this.#bindUncertainAbortOwner(id, waiter, correlation);
-					const deferred = waiter.deferredFrames.find(({ frame }) => {
+					const terminalIndex = waiter.deferredFrames.findIndex(({ frame }) => {
 						const candidate = receivedSdkEvent(frame)?.event;
 						if (!candidate) return false;
 						const candidateOutcome = terminalOutcome(candidate);
@@ -4448,8 +4674,9 @@ export class AcpAgent implements Agent {
 							correlationsExactlyMatch(candidateCorrelation, correlation)
 						);
 					});
-					if (deferred) {
-						waiter.deferredFrames.length = 0;
+					if (terminalIndex !== -1) {
+						const bufferedFrames = waiter.deferredFrames.splice(0, terminalIndex + 1);
+						const terminalFrame = bufferedFrames[terminalIndex]!;
 						waiter.terminalReserved = true;
 						clearPromptWatchdog(waiter);
 						await record.frameTail;
@@ -4460,13 +4687,36 @@ export class AcpAgent implements Agent {
 							waiter.settled
 						)
 							return { kind: "ownership_lost" };
-						await this.#handleSdkFrame(id, adapter, deferred.frame, record.publicationGeneration);
+						// Replay non-terminal frames before the terminal to preserve buffered progress.
+						// Only replay frames that match the current prompt's correlation.
+						for (let i = 0; i < terminalIndex; i++) {
+							const { frame: bufferedFrame, publicationGeneration: bufferedGeneration } = bufferedFrames[i]!;
+							const bufferedEvent = receivedSdkEvent(bufferedFrame)?.event;
+							if (!bufferedEvent) continue;
+							const bufferedCorrelation = sdkFrameCorrelation(bufferedFrame, bufferedEvent);
+							// Only replay frames that match the current prompt's correlation.
+							if (bufferedCorrelation && correlationsExactlyMatch(bufferedCorrelation, correlation)) {
+								await this.#handleSdkFrame(id, adapter, bufferedFrame, bufferedGeneration);
+							}
+						}
+						// Replay the terminal frame with its original generation.
+						await this.#handleSdkFrame(id, adapter, terminalFrame.frame, terminalFrame.publicationGeneration);
 						return { kind: "terminal" };
 					}
 				}
-				if (this.#ephemeralSessionIds.has(id) && (status.status === "accepted" || status.status === "in_flight")) {
-					// The exact Router host proved the accepted turn is still running.
-					// Keep its waiter and correlation; only terminal evidence may settle it.
+				if (
+					(status.status === "admitted" || status.status === "accepted" || status.status === "in_flight") &&
+					(this.#ephemeralSessionIds.has(id) ||
+						// An uncertain abort keeps its own fenced settlement below; the session is
+						// retained as background-busy either way.
+						((!acknowledgedAtLookup || waiter.awaitingAdmission) && !this.#ownsUncertainAbort(record, waiter)))
+				) {
+					// The exact Router host proved it still owns the submission. Keep its
+					// waiter, correlation, and connection: only terminal evidence may settle
+					// it. Tearing the session down here closed the requester connection,
+					// which cancels an admitted preflight (a long pre-prompt compaction, for
+					// example) so the prompt was never run or recorded (#7867).
+					waiter.awaitingAdmission = status.status === "admitted";
 					return { kind: "in_flight" };
 				}
 				detail = "status has no usable retained terminal outcome and receipt";
@@ -4477,10 +4727,7 @@ export class AcpAgent implements Agent {
 			if (timer !== undefined) clearTimeout(timer);
 		}
 		if (!ownsRecovery()) return { kind: "ownership_lost" };
-		const uncertain = new AcpSdkAdapterError(
-			"terminal_uncertain",
-			`ACP prompt outcome remains uncertain: ${detail}. No mutation was replayed. Inspect turn.result for kind=${waiter.invocationKind}, clientRef=${waiter.clientRef}, commandId=${waiter.correlation.commandId ?? "unknown"}, turnId=${waiter.correlation.turnId ?? "unknown"} before submitting more work.`,
-		);
+		const uncertain = new AcpSdkAdapterError("terminal_uncertain", uncertainPromptMessage(id, detail, waiter));
 		if (this.#ephemeralSessionIds.has(id)) {
 			const unrecoverable = new AcpSdkAdapterError(
 				"ephemeral_session_unrecoverable",
@@ -4506,7 +4753,10 @@ export class AcpAgent implements Agent {
 			await this.#rejectPrompt(record, id, waiter, uncertain);
 			return { kind: "uncertain", error: uncertain };
 		}
-		await this.#failSession(id, adapter, uncertain);
+		// The prompt's own attachment cannot be trusted any more, but the session can: reattach
+		// the same session id to its live host (or report it closed) instead of forgetting it,
+		// which turned every later request into `not_found` (#7867).
+		await this.#failAndReattachSession(id, adapter, record.cwd, uncertain);
 		return { kind: "uncertain", error: uncertain };
 	}
 
@@ -4516,26 +4766,82 @@ export class AcpAgent implements Agent {
 		cwd: string,
 		error: AcpSdkAdapterError,
 	): Promise<void> {
-		await this.#failSession(id, adapter, error);
+		await this.#failAndReattachSession(id, adapter, cwd, error);
+	}
+
+	/**
+	 * Fails the session's current attachment, then re-establishes it under the same session id.
+	 * Resolves once the attachment has failed; reattachment continues in the background. The
+	 * reattachment is registered before the failure is published, so a request the client sends
+	 * in reaction to that failure waits for the outcome instead of racing into `not_found`; when
+	 * reattachment is impossible the request receives a typed `session_closed` error.
+	 */
+	async #failAndReattachSession(
+		id: string,
+		adapter: AcpSdkAdapter,
+		cwd: string,
+		error: AcpSdkAdapterError,
+	): Promise<void> {
+		const record = this.#sessions.get(id);
+		if (!record || record.adapter !== adapter) return;
+		if (this.#disposed || this.#knownSessionCwds.get(id) !== cwd || this.#reattachingSessions.has(id)) {
+			await this.#failSession(id, adapter, error);
+			return;
+		}
+		const reattached = Promise.withResolvers<void>();
+		this.#reattachingSessions.set(id, reattached.promise);
+		const failed = this.#failSession(id, adapter, error);
+		void failed
+			.then(() => this.#reattachSession(id, cwd))
+			.catch(() => undefined)
+			.finally(() => {
+				if (this.#reattachingSessions.get(id) === reattached.promise) this.#reattachingSessions.delete(id);
+				reattached.resolve();
+			});
+		await failed;
+	}
+
+	async #reattachSession(id: string, cwd: string): Promise<void> {
 		if (this.#disposed || this.#knownSessionCwds.get(id) !== cwd) return;
+		const epoch = this.#sessionEpoch(id);
 		const mcpServers = this.#knownSessionMcpServers.get(id) ?? [];
 		try {
 			await this.#attachExisting(id, cwd, mcpServers);
 			const current = this.#sessions.get(id);
 			if (current) void this.#publishPromptPhase(id, current.adapter, this.#promptPhaseOwner(current));
 		} catch (attachError) {
-			const detail = attachError instanceof Error ? attachError.message : String(attachError);
-			logger.warn(`ACP session ${id} auto-reattach after transport loss failed: ${detail}`);
-			try {
-				await this.#connection.sessionUpdate({
-					sessionId: id,
-					update: {
-						sessionUpdate: "session_info_update",
-						_meta: { gjcRecoverFailed: true, gjcRecoverError: detail },
-					},
-				});
-			} catch {}
+			logger.warn(`ACP session ${id} auto-reattach after transport loss failed: ${String(attachError)}`);
+			// A close, delete or disposal that started meanwhile now owns the session: it is not a
+			// recovery failure. Same predicate as the in-place re-attach's `closing`.
+			if (this.#disposed || this.#tearingDown.has(id) || this.#sessionEpoch(id) !== epoch) return;
+			await this.#reportReattachFailed(id, cwd, attachError);
 		}
+	}
+
+	/**
+	 * The session lost its host and cannot be re-established: later prompts report `session_closed`
+	 * with the session/load guidance, and the client is told through `gjcRecoverFailed`.
+	 */
+	async #reportReattachFailed(id: string, cwd: string, attachError: unknown): Promise<void> {
+		const detail = attachError instanceof Error ? attachError.message : String(attachError);
+		if (!this.#sessions.has(id) && this.#knownSessionCwds.get(id) === cwd)
+			this.#unrecoverableSessions.set(
+				id,
+				new AcpSdkAdapterError(
+					"session_closed",
+					`ACP session ${id} lost its SDK session host and could not be reattached (${detail}). ` +
+						"Load it again with session/load or start a new session.",
+				),
+			);
+		try {
+			await this.#connection.sessionUpdate({
+				sessionId: id,
+				update: {
+					sessionUpdate: "session_info_update",
+					_meta: { gjcRecoverFailed: true, gjcRecoverError: detail },
+				},
+			});
+		} catch {}
 	}
 
 	async #discardNewSession(id: string): Promise<void> {
@@ -4543,7 +4849,7 @@ export class AcpAgent implements Agent {
 		this.#knownSessionCwds.delete(id);
 		this.#ownedSessionIds.delete(id);
 		this.#ephemeralSessionIds.delete(id);
-		this.#failedEphemeralSessions.delete(id);
+		this.#unrecoverableSessions.delete(id);
 		this.#knownSessionMcpServers.delete(id);
 		this.#knownSessionMetadata.delete(id);
 		this.#retiredPromptCorrelations.delete(id);
@@ -4564,7 +4870,7 @@ export class AcpAgent implements Agent {
 			this.#knownSessionCwds.delete(id);
 			this.#ownedSessionIds.delete(id);
 			this.#ephemeralSessionIds.delete(id);
-			this.#failedEphemeralSessions.delete(id);
+			this.#unrecoverableSessions.delete(id);
 			this.#knownSessionMcpServers.delete(id);
 			this.#knownSessionMetadata.delete(id);
 			this.#retiredPromptCorrelations.delete(id);
@@ -4686,7 +4992,7 @@ export class AcpAgent implements Agent {
 		record.reconnectUnsubscribe();
 		// Track failed ephemeral sessions so idle prompts get the correct error
 		if (this.#ephemeralSessionIds.has(id) && error.code === "ephemeral_session_unrecoverable") {
-			this.#failedEphemeralSessions.set(id, error);
+			this.#unrecoverableSessions.set(id, error);
 		}
 		const waiter = record.activePrompt;
 		record.activePrompt = undefined;
@@ -4711,6 +5017,104 @@ export class AcpAgent implements Agent {
 		try {
 			await record.attachment.retire?.();
 		} catch {}
+	}
+
+	/**
+	 * The Router attached a new endpoint generation for an idle session: possibly another process,
+	 * whose lifecycle ownership and provider rules the record does not know. A prompt in flight keeps
+	 * the old rebind, so its own settlement and recovery paths stay as they are.
+	 */
+	#ownerEndpointChanged(record: SessionRecord, attachment: SessionAttachment): boolean {
+		return (
+			attachment.generation !== record.attachment.generation && this.#idleForReattach(attachment.sessionId, record)
+		);
+	}
+
+	/**
+	 * Whether an idle session may be re-attached in place. Temporary sessions keep their own
+	 * recovery (`ephemeral_session_unrecoverable`); a prompt in flight, an admission waiting for one,
+	 * or a first-turn retry in its backoff (#5574) keep the session busy.
+	 */
+	#idleForReattach(id: string, record: SessionRecord): boolean {
+		return (
+			!this.#ephemeralSessionIds.has(id) &&
+			!record.activePrompt &&
+			!record.pendingPromptAdmission &&
+			!record.pendingFirstPromptRetry &&
+			!this.#reattachingSessions.has(id)
+		);
+	}
+
+	/**
+	 * Re-attach an idle session to its current owner through the broker without giving it up first
+	 * (session single-owner design §13 H1). The record leaves the session table only while the new
+	 * attachment is built, and comes back unchanged when that fails (the owner is still starting, for
+	 * example), so the next prompt or attachment can recover it. `true` once the session runs on the
+	 * new attachment. A prompt arriving meanwhile waits for the outcome.
+	 */
+	async #reattachInPlace(id: string, record: SessionRecord): Promise<boolean> {
+		if (this.#disposed || this.#sessions.get(id) !== record || !this.#idleForReattach(id, record)) return false;
+		const cwd = record.cwd;
+		const mcpServers = this.#knownSessionMcpServers.get(id);
+		const owned = this.#ownedSessionIds.has(id);
+		const epoch = this.#sessionEpoch(id);
+		const done = Promise.withResolvers<void>();
+		this.#reattachingSessions.set(id, done.promise);
+		this.#sessions.delete(id);
+		try {
+			await this.#attachExisting(id, cwd, mcpServers ?? []);
+			const current = this.#sessions.get(id);
+			if (!current) throw new AcpSdkAdapterError("unavailable", `ACP session ${id} did not attach.`);
+			if (record.firstPromptDone) current.firstPromptDone = true;
+			await this.#retireReplacedRecord(record, current);
+			return true;
+		} catch (error) {
+			logger.warn(`ACP session ${id} could not re-attach to its new owner yet: ${String(error)}`);
+			const current = this.#sessions.get(id);
+			if (current) {
+				await this.#retireReplacedRecord(record, current);
+				return true;
+			}
+			// A close, delete or disposal that ran meanwhile owns the session now: never resurrect it.
+			const closing = this.#disposed || this.#tearingDown.has(id) || this.#sessionEpoch(id) !== epoch;
+			// The saved session is gone (the broker found no candidate) or this connection's own cwd or
+			// scope authority conflicts: retrying would only fail again, so it is reported closed with
+			// the session/load guidance, as after a lost transport. A migration in progress, a changed
+			// source, an unavailable scope or a host's own conflict answer is transient.
+			const permanent =
+				(error instanceof SavedSessionUnavailableError && error.gone) ||
+				error instanceof AcpSessionScopeConflictError;
+			if (closing || permanent) {
+				record.unsubscribe();
+				record.reconnectUnsubscribe();
+				await record.adapter.close().catch(() => undefined);
+				// A close queued behind this re-attach still needs the session's cwd and ownership.
+				if (!this.#disposed && !this.#tearingDown.has(id)) {
+					this.#knownSessionCwds.set(id, cwd);
+					if (owned) this.#ownedSessionIds.add(id);
+				}
+				if (permanent && !closing) await this.#reportReattachFailed(id, cwd, error);
+				return false;
+			}
+			// Anything else (the new owner still starting, a busy index) is transient: keep the session.
+			this.#sessions.set(id, record);
+			this.#knownSessionCwds.set(id, cwd);
+			if (mcpServers) this.#knownSessionMcpServers.set(id, mcpServers);
+			if (owned) this.#ownedSessionIds.add(id);
+			return false;
+		} finally {
+			if (this.#reattachingSessions.get(id) === done.promise) this.#reattachingSessions.delete(id);
+			done.resolve();
+		}
+	}
+
+	/** Releases an idle record that a re-attachment replaced; its prompts are already settled. */
+	async #retireReplacedRecord(record: SessionRecord, replacement: SessionRecord): Promise<void> {
+		record.unsubscribe();
+		record.reconnectUnsubscribe();
+		if (record.adapter !== replacement.adapter) await record.adapter.close().catch(() => undefined);
+		if (record.attachment !== replacement.attachment)
+			await Promise.resolve(record.attachment.retire?.()).catch(() => undefined);
 	}
 
 	async #brokerAdapter(): Promise<AcpSdkAdapter> {
@@ -4774,7 +5178,11 @@ export class AcpAgent implements Agent {
 
 	#adapter(id: string): AcpSdkAdapter {
 		const record = this.#sessions.get(id);
-		if (!record) throw new AcpSdkAdapterError("not_found", `Unknown session, not found: ${id}`);
+		if (!record)
+			throw (
+				this.#unrecoverableSessions.get(id) ??
+				new AcpSdkAdapterError("not_found", `Unknown session, not found: ${id}`)
+			);
 		return record.adapter;
 	}
 
@@ -4785,8 +5193,10 @@ export class AcpAgent implements Agent {
 			cwd,
 		});
 		const saved = object(result?.savedSession);
-		if (saved?.id !== id || typeof saved.path !== "string")
-			throw new AcpSdkAdapterError("not_found", `Saved ACP session does not exist: ${id}`);
+		if (saved?.id !== id || typeof saved.path !== "string") {
+			const reason = object(result?.savedSessionOmission)?.reason;
+			throw new SavedSessionUnavailableError(id, typeof reason === "string" ? reason : undefined);
+		}
 		return saved.path;
 	}
 
@@ -4910,6 +5320,7 @@ export class AcpAgent implements Agent {
 			return;
 		}
 		if (!correlationsExactlyMatch(waiter.correlation, correlation)) return;
+		waiter.awaitingAdmission = false;
 		this.#observePromptActivity(waiter, frame);
 		if (waiter.observedTurnActivity) record.promptObservedActivity = true;
 		if (waiter.observedToolExecution) record.promptObservedToolExecution = true;
@@ -4995,6 +5406,14 @@ export class AcpAgent implements Agent {
 			waiter.settled ||
 			waiter.terminalReserved ||
 			record.statusRecovery === waiter
+		)
+			return;
+		// An admitted submission produces no frames while its preflight (e.g. a pre-prompt
+		// compaction) runs; the host's turn.result, not frame silence, decides its fate.
+		if (
+			waiter.awaitingAdmission &&
+			!this.#promptTransportGone(id, record) &&
+			this.#startUncertainPromptRecovery(id, record, waiter)
 		)
 			return;
 		const silenceMs = Math.max(0, this.#promptWatchdogClock.now() - waiter.lastFrameAt);
@@ -5131,12 +5550,17 @@ export class AcpAgent implements Agent {
 						return;
 					}
 					if (record.statusRecovery === waiter || (waiter.dispatched && !waiter.acknowledged)) {
-						await this.#failSession(
+						await this.#failAndReattachSession(
 							id,
 							adapter,
+							record.cwd,
 							new AcpSdkAdapterError(
 								"terminal_uncertain",
-								`Prompt owner connection changed before retained evidence was resolved. No mutation was replayed. Inspect turn.result for kind=${waiter.invocationKind}, clientRef=${waiter.clientRef}.`,
+								uncertainPromptMessage(
+									id,
+									"the prompt owner connection changed before retained evidence was resolved",
+									waiter,
+								),
 							),
 						);
 						return;
@@ -5982,22 +6406,91 @@ export class AcpAgent implements Agent {
 		// Budget exhausted: proceed without model. The model option may be missing from the response.
 	}
 
+	/**
+	 * The host reports `available: false` only when the active preset has no usable provider
+	 * credentials; a field the host could not determine is omitted and never rejects.
+	 */
+	#presetAuthFailure(
+		config: unknown,
+		modelCatalog: unknown,
+		modelPreset: string | undefined,
+	): { preset: string; message: string } | undefined {
+		if (modelPreset === undefined) return undefined;
+		const activePreset = configValues(config).get(MODEL_PRESET_CONFIG_KEY);
+		const activeProfile = pageItems(modelCatalog)
+			.map(item => object(item))
+			.find(item => item?.id === activePreset);
+		if (!activePreset || activeProfile?.available !== false) return undefined;
+		return {
+			preset: activePreset,
+			message:
+				`Model preset "${activePreset}" has no usable provider credentials. ` +
+				"Authenticate the required provider in Gajae Code or select an available preset before prompting.",
+		};
+	}
+
+	/**
+	 * Asks the host again before a prompt is refused for credentials: the failure recorded at
+	 * load time can be stale once credentials appear, and the host runs the turn regardless.
+	 * An unanswered query keeps the recorded failure.
+	 */
+	async #revalidateAuthFailure(record: SessionRecord): Promise<void> {
+		const revision = record.authRevision ?? 0;
+		try {
+			const config = await record.adapter.query("config.list/get");
+			const modelPreset = this.#startupOptions?.modelPreset ?? activeModelPresetFromConfig(config);
+			if (modelPreset === undefined) {
+				if ((record.authRevision ?? 0) === revision) record.authFailure = undefined;
+				return;
+			}
+			const profiles = await record.adapter.query("models.profiles.list");
+			// A session-state refresh during the queries (a profile switch) already wrote the
+			// answer for the profile that is active now; this answer describes an older one.
+			if ((record.authRevision ?? 0) !== revision) return;
+			record.authFailure = this.#presetAuthFailure(config, profiles, modelPreset)?.message;
+		} catch {
+			// Keep the failure recorded at load time.
+		}
+	}
+
 	async #sessionState(
 		id: string,
 		rejectUnavailableStartupPreset = false,
 	): Promise<Pick<NewSessionResponse, "configOptions" | "modes">> {
+		const { state } = await this.#resolveSessionState(id, rejectUnavailableStartupPreset);
+		return state;
+	}
+
+	async #resolveSessionState(
+		id: string,
+		rejectUnavailableStartupPreset = false,
+		preloadedCatalog?: SessionStateCatalog,
+	): Promise<{
+		state: Pick<NewSessionResponse, "configOptions" | "modes">;
+		catalog: SessionStateCatalog;
+	}> {
 		const record = this.#sessions.get(id);
 		if (!record) throw new AcpSdkAdapterError("not_found", `Unknown session, not found: ${id}`);
 		const config = await record.adapter.query("config.list/get");
 		const modelPreset = this.#startupOptions?.modelPreset ?? activeModelPresetFromConfig(config);
-		const sessionCatalog = await (modelPreset === undefined
-			? collectModelCatalogAndActiveProviders(record.adapter)
-			: record.adapter
-					.query("models.profiles.list")
-					.then((profiles): { modelCatalog: unknown; activeProviders: undefined } => ({
-						modelCatalog: profiles,
-						activeProviders: undefined,
-					})));
+		const mode: "preset" | "model" = modelPreset === undefined ? "model" : "preset";
+		let sessionCatalog: SessionStateCatalog;
+		if (preloadedCatalog && preloadedCatalog.mode === mode) {
+			sessionCatalog = preloadedCatalog;
+		} else if (modelPreset === undefined) {
+			const catalog = await collectModelCatalogAndActiveProviders(record.adapter);
+			sessionCatalog = {
+				mode: "model",
+				...catalog,
+			};
+		} else {
+			const profiles = await record.adapter.query("models.profiles.list");
+			sessionCatalog = {
+				mode: "preset",
+				modelCatalog: profiles,
+				activeProviders: undefined,
+			};
+		}
 		// Only an older session host that rejects `providers.list/active` with
 		// `operation_not_session_owned` falls back to the full catalog;
 		// operational failures fail closed so the active-provider contract is not
@@ -6005,20 +6498,17 @@ export class AcpAgent implements Agent {
 		const modelCatalog = sessionCatalog.modelCatalog;
 		const activeProviders = sessionCatalog.activeProviders;
 		record.authFailure = undefined;
-		if (modelPreset !== undefined) {
-			const activePreset = configValues(config).get(MODEL_PRESET_CONFIG_KEY);
-			const activeProfile = pageItems(modelCatalog)
-				.map(item => object(item))
-				.find(item => item?.id === activePreset);
-			if (activePreset && activeProfile?.available === false) {
-				record.authFailure =
-					`Model preset "${activePreset}" has no usable provider credentials. ` +
-					"Authenticate the required provider in Gajae Code or select an available preset before prompting.";
-				if (rejectUnavailableStartupPreset && activePreset === modelPreset)
-					throw new AcpSdkAdapterError("authentication_failed", record.authFailure);
-			}
+		record.authRevision = (record.authRevision ?? 0) + 1;
+		const failure = this.#presetAuthFailure(config, modelCatalog, modelPreset);
+		if (failure) {
+			record.authFailure = failure.message;
+			if (rejectUnavailableStartupPreset && failure.preset === modelPreset)
+				throw new AcpSdkAdapterError("authentication_failed", failure.message);
 		}
-		return acpSessionStateFromConfig(config, modelCatalog, modelPreset, activeProviders);
+		return {
+			state: acpSessionStateFromConfig(config, modelCatalog, modelPreset, activeProviders),
+			catalog: sessionCatalog,
+		};
 	}
 
 	async #publishAvailableCommands(id: string, adapter: AcpSdkAdapter): Promise<void> {
@@ -6343,7 +6833,7 @@ export class AcpAgent implements Agent {
 							typeof block.id === "string" &&
 							typeof block.name === "string"
 						) {
-							const args = block.arguments ?? {};
+							const { args } = normalizeReplayToolArguments(block.arguments);
 							replayTools.set(block.id, { name: block.name, args });
 							await this.#publishSessionUpdate(
 								id,
@@ -6670,7 +7160,8 @@ export class AcpAgent implements Agent {
 		this.#knownSessionCwds.clear();
 		this.#ownedSessionIds.clear();
 		this.#ephemeralSessionIds.clear();
-		this.#failedEphemeralSessions.clear();
+		this.#unrecoverableSessions.clear();
+		this.#reattachingSessions.clear();
 		this.#knownSessionMcpServers.clear();
 		this.#knownSessionMetadata.clear();
 		this.#sessionListCursors.clear();

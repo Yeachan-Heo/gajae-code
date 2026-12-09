@@ -99,6 +99,17 @@ describe("isUsageLimitError", () => {
 		expect(isUsageLimitError("429 rate limit exceeded retry-after-ms=5000")).toBe(false);
 	});
 
+	it("detects Anthropic per-model usage-credit gating so another account can be tried", () => {
+		// Observed on an OAuth account whose org disabled paid usage for Fable: the
+		// same account never succeeds, but other accounts in the pool can.
+		expect(
+			isUsageLimitError(
+				'429 {"type":"error","error":{"type":"rate_limit_error","message":"Usage credits are required for this model.","details":{"error_code":"credits_required","disabled_reason":"org_level_disabled","model":"claude-fable-5-2"}}}',
+			),
+		).toBe(true);
+		expect(isUsageLimitError("Usage credits are required for this model.")).toBe(true);
+	});
+
 	it("detects ZAI weekly/monthly limit exhaustion as persistent usage exhaustion", () => {
 		expect(
 			isUsageLimitError(
@@ -112,5 +123,17 @@ describe("isUsageLimitError", () => {
 		expect(isUsageLimitError("Requests per minute limit reached")).toBe(false);
 		expect(isUsageLimitError("429 rate limit exhausted, retry after 5s")).toBe(false);
 		expect(isUsageLimitError("rate limit exhausted, retry after 5 seconds")).toBe(false);
+	});
+});
+
+describe("third-party quota reached", () => {
+	const message =
+		"Third-party quota reached. Please switch to Gemini models or upgrade your subscription to increase your limits. Resets in 2h5m54s.";
+	it("is a persistent usage limit", () => {
+		expect(isUsageLimitError(message)).toBe(true);
+		expect(isUsageLimitError("quota_reached")).toBe(true);
+	});
+	it("is QUOTA_EXHAUSTED", () => {
+		expect(parseRateLimitReason(message)).toBe("QUOTA_EXHAUSTED");
 	});
 });

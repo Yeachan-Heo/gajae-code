@@ -31,6 +31,7 @@ export async function loginParallel(options: OAuthController): Promise<string> {
 	const apiKey = await options.onPrompt({
 		message: "Paste your Parallel API key",
 		placeholder: "sk_...",
+		kind: "secret",
 	});
 
 	if (options.signal?.aborted) {

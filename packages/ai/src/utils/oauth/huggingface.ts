@@ -38,6 +38,7 @@ export async function loginHuggingface(options: OAuthController): Promise<string
 	const apiKey = await options.onPrompt({
 		message: "Paste your Hugging Face token (HUGGINGFACE_HUB_TOKEN / HF_TOKEN)",
 		placeholder: "hf_...",
+		kind: "secret",
 	});
 
 	if (options.signal?.aborted) {

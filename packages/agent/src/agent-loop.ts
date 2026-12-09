@@ -2071,6 +2071,7 @@ const LOSSLESS_SNAPSHOT_KEYS = [
 	"model",
 	"responseId",
 	"serviceTier",
+	"credentialId",
 	"usage",
 	"stopReason",
 	"errorMessage",
@@ -3964,6 +3965,7 @@ async function runLoopBody(
 	// Fires at most one repaired resend per run for the reasoning-content replay
 	// breaker below (DeepSeek "reasoning_content ... must be passed back").
 	let reasoningContentRepairAttempted = false;
+	let retriedMalformedVeniceCall = false;
 	// Consecutive resamples spent on the current turn because its tool arguments
 	// arrived `\uXXXX`-escaped. Reset once a turn gets past the check, so every
 	// turn is judged on its own wire bytes.
@@ -4146,9 +4148,14 @@ async function runLoopBody(
 			const wasEscapedNonAsciiRecoveryAttempt = recoveryAttempt?.kind === "escaped-nonascii";
 			try {
 				const getLogicalTurnToolChoice = (): ToolChoice | undefined => {
-					if (escapedNonAsciiToolChoiceCaptured) return escapedNonAsciiToolChoice;
-					escapedNonAsciiToolChoice = config.getToolChoice?.();
-					escapedNonAsciiToolChoiceCaptured = true;
+					if (!escapedNonAsciiToolChoiceCaptured) {
+						escapedNonAsciiToolChoice = config.getToolChoice?.();
+						escapedNonAsciiToolChoiceCaptured = true;
+					}
+					const effectiveChoice = escapedNonAsciiToolChoice ?? config.toolChoice;
+					if (retriedMalformedVeniceCall && (!effectiveChoice || effectiveChoice === "auto")) {
+						return "required";
+					}
 					return escapedNonAsciiToolChoice;
 				};
 				const attemptConfig = attemptTransaction
@@ -4290,6 +4297,28 @@ async function runLoopBody(
 					continue;
 				}
 			}
+			// Retry only the rejected completion, never a turn that offered a call
+			// for dispatch. Remove the rejected assistant tail before sending again.
+			if (
+				!retriedMalformedVeniceCall &&
+				!config.fallbackManaged &&
+				escapedToolTransaction &&
+				!escapedToolTransaction.committed &&
+				!escapedToolTransaction.rejected &&
+				(escapedNonAsciiToolChoice ?? config.toolChoice) !== "none" &&
+				!loopSignal.aborted &&
+				message.provider === "venice" &&
+				message.stopReason === "error" &&
+				message.errorCode === "venice_deepseek_malformed_tool_call" &&
+				!message.content.some(block => block.type === "toolCall") &&
+				currentContext.messages.at(-1) === message
+			) {
+				retriedMalformedVeniceCall = true;
+				escapedToolTransaction.discard();
+				currentContext.messages.pop();
+				continue;
+			}
+			retriedMalformedVeniceCall = false;
 			// Session-level invalid_prompt circuit breaker (bounded, neutralize-only).
 			// A poisoned-history rejection (`Request blocked (code=invalid_prompt)`) is
 			// a deterministic content fault: re-sending the same history re-triggers it,
@@ -4530,6 +4559,8 @@ async function runLoopBody(
 			}
 
 			// One provider invocation is committed before any tool can run.
+			// The provider outcome decides fallback acceptance; a later consumer abort does not.
+			const providerAccepted = message.stopReason !== "error" && message.stopReason !== "aborted";
 			if (escapedToolTransaction) {
 				const acceptedMessage = escapedToolTransaction.acceptedAssistantSnapshot(message);
 				const contextIndex = currentContext.messages.lastIndexOf(message);
@@ -4556,6 +4587,29 @@ async function runLoopBody(
 				}
 				escapedToolTransaction.replacePendingAssistantMessage(message);
 				escapedToolTransaction.flush();
+			} else if (attemptTransaction) {
+				// A managed attempt stages every update until it is accepted, so stream
+				// guards (TTSR, streaming edit guards) first see the updates here, after
+				// the provider already finished. Publish and drain them before the
+				// terminal message so an abort they raise still marks this message
+				// aborted and keeps its tool calls from executing, as an unmanaged
+				// stream would.
+				attemptTransaction.flushNonTerminal();
+				if (providerAccepted) {
+					// Only an acknowledging consumer is awaited, and the wait ends on abort.
+					await drainPublishedEvents();
+					if (loopSignal.aborted) {
+						message.stopReason = "aborted";
+						// The staged terminal snapshots still say the provider outcome; publish a
+						// detached aborted copy so the dispatched message stays private to the loop,
+						// keeping the markers of calls the provider already executed.
+						attemptTransaction.replacePendingAssistantMessage({
+							...structuredClone({ ...message, content: [] }),
+							content: cloneContentPreservingProviderResolved(message.content),
+						});
+					}
+				}
+				attemptTransaction.flush();
 			} else {
 				transaction?.flush();
 			}
@@ -4564,7 +4618,7 @@ async function runLoopBody(
 			if (config.canonicalEventAcknowledgment) {
 				await drainPublishedEvents();
 			}
-			if (config.fallbackManaged && message.stopReason !== "error" && message.stopReason !== "aborted") {
+			if (config.fallbackManaged && providerAccepted) {
 				await config.onManagedAttemptAccepted?.();
 			}
 			if (message.stopReason === "error" || message.stopReason === "aborted") {
@@ -4762,6 +4816,13 @@ async function runLoopBody(
 				stream.end(newMessages);
 				return;
 			}
+			// Step boundary: the loop is about to call the model again for this turn,
+			// so asynchronous results queued meanwhile ride along now instead of
+			// forcing an extra iteration after the final answer.
+			if (hasMoreToolCalls && config.getStepBoundaryMessages) {
+				const boundaryMessages = config.getStepBoundaryMessages();
+				if (boundaryMessages.length > 0) pendingMessages = boundaryMessages;
+			}
 		}
 
 		// Agent would stop here. Check for follow-up messages.
@@ -4934,8 +4995,13 @@ async function streamAssistantResponse(
 	// Resolve API key (important for expiring tokens) — do this before resolving
 	// metadata so that the session-sticky credential recorded by getApiKey is
 	// visible to metadataResolver (e.g. for the correct account_uuid in metadata.user_id).
-	const resolvedApiKey =
-		(config.getApiKey ? await config.getApiKey(config.model.provider) : undefined) || config.apiKey;
+	const apiKeyResolution = config.getApiKey ? await config.getApiKey(config.model.provider) : undefined;
+	const resolvedKey = typeof apiKeyResolution === "string" ? apiKeyResolution : apiKeyResolution?.apiKey;
+	// The stored row id only describes the resolved key; a static `config.apiKey`
+	// fallback is an external key and carries no attribution.
+	const resolvedApiKey = resolvedKey || config.apiKey;
+	const resolvedCredentialId =
+		resolvedKey && typeof apiKeyResolution === "object" ? apiKeyResolution.credentialId : undefined;
 
 	// Re-resolve metadata after credential selection so the per-request value
 	// reflects the credential actually used, not the snapshot from AgentLoopConfig construction.
@@ -5055,6 +5121,7 @@ async function streamAssistantResponse(
 						attemptScope: scope,
 						fallbackAttempt,
 						apiKey: resolvedApiKey,
+						credentialId: resolvedCredentialId,
 						authCredentialType,
 						metadata: resolvedMetadata,
 						sessionId: config.providerSessionId ?? config.sessionId,
@@ -5302,7 +5369,11 @@ async function streamAssistantResponse(
 								// tool arguments. Publication does not accept or execute tools:
 								// terminal validation and the consumer drain still precede dispatch.
 								// A published escaped call is rejected rather than silently resampled.
-								provisionalToolTransaction?.commitCallbacksAndUpdates();
+								// Venice DeepSeek can reject a text-bearing attempt at EOF. Keep it
+								// staged until that decision; the transaction's size cap still applies.
+								if (!(config.model.provider === "venice" && /deepseek/i.test(config.model.id))) {
+									provisionalToolTransaction?.commitCallbacksAndUpdates();
+								}
 							}
 							break;
 
@@ -5388,6 +5459,9 @@ function emitAbortedAssistantMessage(
 		errorMessage,
 		timestamp: now,
 	};
+	// A partial proves the request reached the provider with that credential;
+	// without one the request may never have been sent, so stay unattributed.
+	if (partialMessage?.credentialId !== undefined) abortedMessage.credentialId = partialMessage.credentialId;
 	if (addedPartial) {
 		context.messages.pop();
 	} else {
@@ -5517,9 +5591,24 @@ async function executeToolCalls(
 		steeringCheck = (async () => {
 			const steering = await getSteeringMessages();
 			if (steering.length > 0) {
-				steeringMessages = steering;
-				interruptState.triggered = true;
-				steeringAbortController.abort();
+				// Check if all steering messages are IRC-sourced.
+				// If so, defer them to the next tool boundary instead of interrupting immediately.
+				const allIrcSourced = steering.every(msg => {
+					const ircPeer = extractIrcSourceIfPresent(msg);
+					return ircPeer !== undefined;
+				});
+
+				if (allIrcSourced && config.requeueSteeringMessages) {
+					// IRC-sourced steering: defer to next tool boundary
+					// Requeue the messages so they're processed after current tools complete
+					config.requeueSteeringMessages(steering);
+					// Don't interrupt: let tools continue and finish naturally
+				} else {
+					// Real user steering or mixed: interrupt immediately
+					steeringMessages = steering;
+					interruptState.triggered = true;
+					steeringAbortController.abort();
+				}
 			}
 		})().finally(() => {
 			steeringCheck = null;
@@ -5914,7 +6003,8 @@ async function executeToolCalls(
 		const interrupted = interruptState.triggered;
 		if (interrupted) {
 			record.skipped = true;
-			emitToolResult(record, createSkippedToolResult(), true);
+			const steeringSource = steeringMessages ? determineSteeringSource(steeringMessages) : "user";
+			emitToolResult(record, createSkippedToolResult(steeringSource), true);
 		} else {
 			emitToolResult(record, result, isError);
 		}
@@ -5999,7 +6089,9 @@ async function executeToolCalls(
 						toolName: record.toolCall.name,
 						status: "skipped",
 					});
-					emitToolResult(record, createSkippedToolResult(), true);
+					const skipSource =
+						interruptState.triggered && steeringMessages ? determineSteeringSource(steeringMessages) : undefined;
+					emitToolResult(record, createSkippedToolResult(skipSource), true);
 				}
 			});
 		if (reservation?.ok) {
@@ -6052,7 +6144,9 @@ async function executeToolCalls(
 				toolName: record.toolCall.name,
 				status: "skipped",
 			});
-			emitToolResult(record, createSkippedToolResult(), true);
+			const skipSource =
+				interruptState.triggered && steeringMessages ? determineSteeringSource(steeringMessages) : undefined;
+			emitToolResult(record, createSkippedToolResult(skipSource), true);
 		}
 	}
 
@@ -6122,9 +6216,43 @@ function createAbortedToolResult(
 	return toolResultMessage;
 }
 
-function createSkippedToolResult(): AgentToolResult<any> {
+/**
+ * Detect if a message is an IRC-sourced custom message and extract the peer name.
+ * Returns the peer name if IRC-sourced, or undefined for user messages.
+ */
+function extractIrcSourceIfPresent(message: AgentMessage): string | undefined {
+	if (message.role !== "custom") return undefined;
+	const customMsg = message as any; // CustomMessage
+	const customType = customMsg.customType;
+	// IRC custom messages have customType starting with "irc:"
+	if (typeof customType === "string" && (customType === "irc:incoming" || customType === "irc:autoreply")) {
+		const details = customMsg.details as any;
+		if (details && typeof details.from === "string") {
+			return details.from;
+		}
+	}
+	return undefined;
+}
+
+/**
+ * Determine the source of steering messages (IRC peer name or "user").
+ * If any message in the batch is IRC-sourced, returns the peer name.
+ * Otherwise returns "user" indicating genuine user steering.
+ */
+function determineSteeringSource(messages: AgentMessage[]): string {
+	for (const msg of messages) {
+		const ircPeer = extractIrcSourceIfPresent(msg);
+		if (ircPeer) {
+			return ircPeer;
+		}
+	}
+	return "user";
+}
+
+function createSkippedToolResult(source?: string): AgentToolResult<any> {
+	const sourceLabel = source === "user" ? "user message" : `incoming IRC message from ${source}`;
 	return {
-		content: [{ type: "text", text: "Skipped due to queued user message." }],
+		content: [{ type: "text", text: `Skipped due to queued ${sourceLabel}.` }],
 		details: {},
 	};
 }

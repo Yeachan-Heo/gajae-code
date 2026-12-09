@@ -1,5 +1,5 @@
 /** DeepInfra login flow (API key paste against https://api.deepinfra.com/v1/openai). */
-import { createApiKeyLogin } from "./api-key-login";
+import { createApiKeyLogin, MODELS_ENDPOINT_KEY_VALIDATIONS } from "./api-key-login";
 
 export const loginDeepInfra = createApiKeyLogin({
 	providerLabel: "DeepInfra",
@@ -7,9 +7,5 @@ export const loginDeepInfra = createApiKeyLogin({
 	instructions: "Create or copy your DeepInfra API key from the DeepInfra dashboard",
 	promptMessage: "Paste your DeepInfra API key",
 	placeholder: "sk-...",
-	validation: {
-		kind: "models-endpoint",
-		provider: "DeepInfra",
-		modelsUrl: "https://api.deepinfra.com/v1/openai/models",
-	},
+	validation: MODELS_ENDPOINT_KEY_VALIDATIONS.deepinfra,
 });

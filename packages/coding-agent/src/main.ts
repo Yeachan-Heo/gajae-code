@@ -5,7 +5,6 @@
  * createAgentSession() options. The SDK does the heavy lifting.
  */
 
-import { existsSync } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -24,15 +23,14 @@ import {
 import { startupProjectEnvSnapshot } from "@gajae-code/utils/env";
 import { canonicalEnvKey } from "@gajae-code/utils/env-file";
 import chalk from "chalk";
-import { selectAppendSystemPromptFile } from "./cli/append-system-prompt";
+import { discoverAppendSystemPromptFile } from "./cli/append-system-prompt";
 import { type Args, resolvePlanModelOverride } from "./cli/args";
 import { processFileArguments } from "./cli/file-processor";
 import { fetchGithubChannelRelease } from "./cli/github-release";
 import { buildInitialMessage } from "./cli/initial-message";
 import { resolveLaunchDisposition } from "./cli/launch-disposition";
 import { runListModelsCommand } from "./cli/list-models";
-import { selectSession } from "./cli/session-picker";
-import { getConfigDirs } from "./config";
+import { promptHeldSession, selectSession } from "./cli/session-picker";
 import { FileLockAcquireError, FileLockStagingCleanupError } from "./config/file-lock";
 import {
 	activateModelProfile,
@@ -55,13 +53,19 @@ import { getDefault, type SettingPath, Settings, settings } from "./config/setti
 import { resolveMachineLocalUpdateChannel, type UpdateChannel } from "./config/update-channel";
 import { BUNDLED_GROK_BUILD_EXTENSION_ID, getBundledGrokBuildExtensionFactory } from "./defaults/gjc-grok-cli";
 import { initializeWithSettings } from "./discovery";
+import { findExactMCPConfigPathSymlink, formatExactMCPConfigSymlinkWarning } from "./discovery/mcp-json";
 import { exportFromFile } from "./export/html";
 import type { ExtensionUIContext } from "./extensibility/extensions/types";
 import { releaseLaunchWorktreeReservationAfterRegistration } from "./gjc-runtime/launch-worktree-reservation";
 import { persistCoordinatorRuntimeInputReady } from "./gjc-runtime/session-state-sidecar";
 import { assertMasterLaunchArgs, assertMasterLaunchDisposition, createMasterModeContext } from "./master-mode/context";
 import type { AcpStartupOptions } from "./modes/acp/startup-options";
-import type { SessionSelectionResult } from "./modes/components/session-selector";
+import {
+	type HeldSessionChoice,
+	type HeldSessionWarningOptions,
+	SESSION_HOST_WAITING_MESSAGE,
+} from "./modes/components/session-held-warning";
+import type { HeldSession, SessionSelectionResult } from "./modes/components/session-selector";
 import type { InteractiveMode } from "./modes/interactive-mode";
 import type { PrintModeOptions } from "./modes/print-mode";
 import { initTheme, stopThemeWatcher } from "./modes/theme/theme";
@@ -81,6 +85,8 @@ import {
 } from "./sdk";
 import { processIncarnation } from "./sdk/broker/process-incarnation";
 import {
+	DIRECT_SESSION_REGISTRATION_ATTEMPTS,
+	isTransientSessionIndexLockError,
 	newMasterAttestationEpoch,
 	resolveSessionLocator,
 	SessionIndex,
@@ -88,9 +94,16 @@ import {
 } from "./sdk/broker/session-index";
 import type { ResumeSessionIdentity } from "./sdk/session-readonly/storage";
 import type { AgentSession } from "./session/agent-session";
-import { ManagedAppendIdentityMismatchError } from "./session/internal/managed-session-storage";
+import {
+	ManagedAppendIdentityMismatchError,
+	RESUME_REJECTED_OPERATOR_MESSAGE,
+} from "./session/internal/managed-session-storage";
+import { isUnsentTurnRefusal } from "./session/internal/prompt-ingress-refusal";
+import { probeHeldSessions, resolveSessionOwnership } from "./session/internal/session-claim-set";
 import { SessionMigrationBusyError } from "./session/internal/session-open-errors";
+import { composeOperatorMessage, operatorErrorMessage } from "./session/operator-error-message";
 import { setPrimaryControlSurface } from "./session/primary-control-surface";
+import { checkSessionHandover, handOverSession, type SessionHandoverWaitOptions } from "./session/session-handover";
 import {
 	resolveResumableSession,
 	SESSION_OVERSIZED_RECOVERY_MESSAGE,
@@ -102,6 +115,19 @@ import {
 	SessionTranscriptOversizedError,
 	type StrictSessionOpenResult,
 } from "./session/session-manager";
+import {
+	SessionHeldError,
+	type SessionOwnerClaim,
+	type SessionOwnerSurface,
+	SessionOwnershipError,
+	sessionHeldForkCommand,
+	sessionHeldForkedNotice,
+	sessionOwnerHolderPhrase,
+	sessionOwnerSurface,
+	setSessionOwnerSurface,
+	setSessionOwnershipNoticeSink,
+} from "./session/session-ownership";
+import { dropProjectSuppliedSessionOwnershipOverride, sessionOwnershipModeFor } from "./session/session-ownership-mode";
 import { resolveStartupAuthConfig } from "./session/startup-auth-config";
 import { runStartupCredentialAutoImportIfNeeded } from "./setup/credential-auto-import";
 import {
@@ -378,7 +404,8 @@ export async function submitInteractiveInput(
 		| "showError"
 		| "checkShutdownRequested"
 		| "waitForAgentEnd"
-	>,
+	> &
+		Partial<Pick<InteractiveMode, "handleRefusedSessionTurn">>,
 	session: Pick<AgentSession, "prompt" | "promptCustomMessage"> & {
 		continuePersistedHistory?: AgentSession["continuePersistedHistory"];
 	},
@@ -387,6 +414,14 @@ export async function submitInteractiveInput(
 	if (input.cancelled) {
 		return;
 	}
+	// A turn enforce refused (another process holds the session, or gjc could not check), or one
+	// refused at prompt ingress (a session transition or busy admission), restores the draft; a held
+	// session gets the held warning.
+	const reportFailure = (error: unknown): void => {
+		const refused = isUnsentTurnRefusal(error);
+		if (refused && mode.handleRefusedSessionTurn) mode.handleRefusedSessionTurn(error, input);
+		else mode.showError(operatorErrorMessage(error));
+	};
 
 	try {
 		if (input.started) {
@@ -417,20 +452,15 @@ export async function submitInteractiveInput(
 				agentEnd.promise.then(() => ({ type: "agent_end" as const })),
 			]);
 			if (result.type === "error") {
-				const errorMessage = result.error instanceof Error ? result.error.message : "Unknown error occurred";
-				mode.showError(errorMessage);
+				reportFailure(result.error);
 			} else if (result.type === "agent_end") {
-				void prompt.catch((error: unknown) => {
-					const errorMessage = error instanceof Error ? error.message : "Unknown error occurred";
-					mode.showError(errorMessage);
-				});
+				void prompt.catch(reportFailure);
 			}
 		} finally {
 			agentEnd.dispose();
 		}
 	} catch (error: unknown) {
-		const errorMessage = error instanceof Error ? error.message : "Unknown error occurred";
-		mode.showError(errorMessage);
+		reportFailure(error);
 	} finally {
 		mode.finishPendingSubmission(input);
 		await mode.checkShutdownRequested();
@@ -773,11 +803,13 @@ export async function applyStartupModelProfiles(args: StartupModelProfileArgs): 
 
 async function exitForStartupModelProfileError(args: StartupModelProfileArgs, error: unknown): Promise<never> {
 	const message = error instanceof Error ? error.message : String(error);
-	process.stderr.write(
+	// Startup model profiles are applied before anything ran in the resumed session, so
+	// a fence rejection here means this resume itself did not happen.
+	const operatorMessage =
 		error instanceof ManagedAppendIdentityMismatchError
-			? `${error.operatorMessage}\n`
-			: `${chalk.red(`Error: ${message}`)}\n`,
-	);
+			? RESUME_REJECTED_OPERATOR_MESSAGE
+			: composeOperatorMessage(error);
+	process.stderr.write(operatorMessage ? `${operatorMessage}\n` : `${chalk.red(`Error: ${message}`)}\n`);
 	await args.session.dispose();
 	process.exit(1);
 }
@@ -960,7 +992,58 @@ export class SessionNotFoundError extends Error {
 	}
 }
 
-export function operatorFacingSessionOpenMessage(value: unknown): string | undefined {
+/** Cancel chosen in the held-session warning at launch: gjc exits 0 without opening anything (design §3.1). */
+export class SessionResumeCancelledError extends Error {
+	constructor() {
+		super("Resume cancelled");
+		this.name = "SessionResumeCancelledError";
+	}
+}
+
+/**
+ * Where a printed `gjc --fork` must look for the session it copies: the transcript path the launch
+ * named, and the `--session-dir` it searched, both absolute. An id alone resolves only in the
+ * default store.
+ */
+export interface SessionHeldForkSource {
+	readonly source?: string;
+	readonly sessionDir?: string;
+}
+
+export function sessionHeldForkSourceFor(parsed: Args, cwd: string): SessionHeldForkSource {
+	const resume = typeof parsed.resume === "string" ? parsed.resume : undefined;
+	const pathForm =
+		resume !== undefined && (resume.includes("/") || resume.includes("\\") || resume.endsWith(".jsonl"));
+	return {
+		...(pathForm ? { source: path.resolve(cwd, resume) } : {}),
+		...(parsed.sessionDir ? { sessionDir: path.resolve(cwd, parsed.sessionDir) } : {}),
+	};
+}
+
+/**
+ * The CLI refusal for a session another process holds (design §3.3), with the command that
+ * continues it in a copy. Only a safe id, and a path quoted for the shell, is printed.
+ */
+function sessionHeldCliMessage(error: SessionHeldError, print: boolean, fork: SessionHeldForkSource): string {
+	const holder = sessionOwnerHolderPhrase(error.holder);
+	const command = sessionHeldForkCommand(error.sessionId, { print, ...fork });
+	if (!command)
+		return `error: this session is open for writing in ${holder}.\nOnly one process can write a session at a time. Close it there, or fork it to continue in a copy.`;
+	return `error: session ${error.sessionId.slice(0, 8)} is open for writing in ${holder}.\nOnly one process can write a session at a time. Close it there, or continue in a copy:\n  ${command}`;
+}
+
+/** Why `--continue` or `autoResume` started a new session (design §3.3). */
+function heldContinueNotice(error: SessionHeldError): string {
+	return `Your most recent session is open in ${sessionOwnerHolderPhrase(error.holder)}, so a new session was started. Run gjc --resume to pick a session.`;
+}
+
+export function operatorFacingSessionOpenMessage(
+	value: unknown,
+	options: { readonly print?: boolean; readonly fork?: SessionHeldForkSource } = {},
+): string | undefined {
+	if (value instanceof SessionHeldError)
+		return sessionHeldCliMessage(value, options.print === true, options.fork ?? {});
+	if (value instanceof SessionOwnershipError) return value.operatorMessage;
 	const code =
 		value instanceof SessionForkDeclinedError
 			? value.code
@@ -1097,6 +1180,8 @@ export async function runInteractiveMode(
 			mode.showStatus(notify.message);
 		}
 	}
+	// A session claim that could not lock under enforce (design §2.7): shown once, as startup notices are.
+	setSessionOwnershipNoticeSink(message => mode.showWarning(message));
 
 	// Open model selector on startup if session has no model and a fallback message.
 	if (options?.openModelSelectorWithFallback) {
@@ -1157,14 +1242,20 @@ export async function runInteractiveMode(
 	let deferredInitialImages: ImageContent[] | undefined;
 	const deferredInitialMessages: string[] = [];
 
+	// A startup turn enforce refused goes the way a typed one does (`submitInteractiveInput`).
+	const reportStartupFailure = (error: unknown, text = "", images?: ImageContent[]): void => {
+		if (error instanceof SessionHeldError || error instanceof SessionOwnershipError)
+			mode.handleRefusedSessionTurn(error, { text, images, cancelled: false, started: true });
+		else mode.showError(operatorErrorMessage(error));
+	};
+
 	const runStartupInputAndPromptLoop = async (): Promise<never> => {
 		const hasStartupInput = initialMessage !== undefined || initialMessages.length > 0;
 		if (!hasStartupInput && resumeAction === "continue-tail") {
 			try {
 				await session.continuePersistedHistory();
 			} catch (error: unknown) {
-				const errorMessage = error instanceof Error ? error.message : "Unknown error occurred";
-				mode.showError(errorMessage);
+				reportStartupFailure(error);
 			}
 		}
 
@@ -1181,8 +1272,7 @@ export async function runInteractiveMode(
 					maybeGenerateStartupTitle(initialMessage, initialImages);
 					await session.prompt(initialMessage, { images: initialImages });
 				} catch (error: unknown) {
-					const errorMessage = error instanceof Error ? error.message : "Unknown error occurred";
-					mode.showError(errorMessage);
+					reportStartupFailure(error, initialMessage, initialImages);
 				}
 			}
 		}
@@ -1218,7 +1308,7 @@ export async function runInteractiveMode(
 					await session.prompt(text);
 				}
 			} catch (error: unknown) {
-				const errorMessage = error instanceof Error ? error.message : "Unknown error occurred";
+				const errorMessage = operatorErrorMessage(error);
 				mode.showError(errorMessage);
 			}
 		}
@@ -1254,7 +1344,7 @@ export async function runInteractiveMode(
 					maybeGenerateStartupTitle(messageToSend, imagesToSend);
 					await session.prompt(messageToSend, { images: imagesToSend });
 				} catch (error: unknown) {
-					const errorMessage = error instanceof Error ? error.message : "Unknown error occurred";
+					const errorMessage = operatorErrorMessage(error);
 					mode.showError(errorMessage);
 				}
 			}
@@ -1273,7 +1363,7 @@ export async function runInteractiveMode(
 					maybeGenerateStartupTitle(text);
 					await session.prompt(text);
 				} catch (error: unknown) {
-					const errorMessage = error instanceof Error ? error.message : "Unknown error occurred";
+					const errorMessage = operatorErrorMessage(error);
 					mode.showError(errorMessage);
 				}
 			}
@@ -1308,7 +1398,7 @@ export async function runInteractiveMode(
 				maybeGenerateStartupTitle(text);
 				await session.prompt(text);
 			} catch (promptError: unknown) {
-				const errorMessage = promptError instanceof Error ? promptError.message : "Unknown error occurred";
+				const errorMessage = operatorErrorMessage(promptError);
 				mode.showError(errorMessage);
 			}
 		}
@@ -1377,11 +1467,47 @@ async function flushChangelogVersion(): Promise<void> {
 	}
 }
 
+/**
+ * How a launch reports that `--continue` or `autoResume` started fresh because the session it would
+ * continue is held: `-p --continue` refuses instead, unless `interactive`.
+ */
+export interface SessionStartupNotices {
+	readonly interactive: boolean;
+	readonly notice: (message: string) => void;
+	/**
+	 * Only for a launch that can show the TUI (a TTY): under enforce, `--resume` of a session another
+	 * process holds asks here whether to fork it (design §3.1); without it the open refuses.
+	 */
+	readonly held?: {
+		readonly choose: (error: SessionHeldError, options: HeldSessionWarningOptions) => Promise<HeldSessionChoice>;
+		readonly forked: (message: string) => void;
+		/** The warning is waiting for a launched session host to publish before it shows. */
+		readonly waiting?: () => void;
+	};
+}
+
+/** What the held-session warning at launch resolved to, when it did not cancel. */
+type HeldStartupResolution =
+	| { readonly kind: "forked"; readonly manager: SessionManager }
+	| { readonly kind: "continued"; readonly admission: SessionOwnerClaim | undefined };
+
+const STDERR_STARTUP_NOTICES: SessionStartupNotices = {
+	interactive: false,
+	notice: message => process.stderr.write(`${message}\n`),
+};
+
 export async function createSessionManager(
 	parsed: Args,
 	cwd: string,
 	activeSettings: Settings = settings,
+	surface: SessionOwnerSurface = sessionOwnerSurface(),
+	startup: SessionStartupNotices = STDERR_STARTUP_NOTICES,
 ): Promise<SessionManager | undefined> {
+	// `gjc acp` never builds an agent here: its sessions run in broker-launched hosts, or in the
+	// process that owns them. A persisting manager would open, and claim, a session it never uses.
+	if (parsed.mode === "acp") return SessionManager.inMemory(cwd);
+	// Read once, from the settings this launch uses, for whichever factory runs below.
+	const ownership = { surface, mode: sessionOwnershipModeFor(activeSettings.getGlobal("session.ownership.mode")) };
 	const migrationPolicy = activeSettings.get("session.directoryMigration") === "disabled" ? "disabled" : "copy-retain";
 	const sessionMemoryMode = activeSettings.get("sessionMemory.mode");
 	const sessionDestination = () =>
@@ -1404,6 +1530,7 @@ export async function createSessionManager(
 				undefined,
 				migrationPolicy,
 				sessionMemoryMode,
+				ownership,
 			);
 		}
 		const match = await resolveResumableSession(
@@ -1423,6 +1550,7 @@ export async function createSessionManager(
 			undefined,
 			migrationPolicy,
 			sessionMemoryMode,
+			ownership,
 		);
 	}
 
@@ -1431,11 +1559,90 @@ export async function createSessionManager(
 	}
 	if (typeof parsed.resume === "string") {
 		const sessionArg = parsed.resume;
+		// Under enforce, a session another process holds is never opened: the launch warns and offers
+		// Fork, which copies it here and also answers the different-folder question below (design §1
+		// row 1). A race past this probe still meets the open's own refusal.
+		// `undefined`, with nothing awaited, outside enforce or without a terminal to ask on.
+		// Continue here (design §13 L1) closes a broker-launched holder and resolves to the claim
+		// that covers the open below, released once the open has claimed or failed.
+		const forkIfHeld = (
+			sourcePath: string,
+			continueHere: boolean,
+		): Promise<HeldStartupResolution | undefined> | undefined => {
+			const held = startup.held;
+			const probe = held && SessionManager.probeHeldTranscript(sourcePath, ownership);
+			return held && probe ? forkWhenHeld(sourcePath, held, probe, continueHere) : undefined;
+		};
+		const forkWhenHeld = async (
+			sourcePath: string,
+			held: NonNullable<SessionStartupNotices["held"]>,
+			probe: Promise<SessionHeldError | undefined>,
+			continueHere: boolean,
+		): Promise<HeldStartupResolution | undefined> => {
+			const probed = await probe;
+			if (!probed) return undefined;
+			const agentDir = activeSettings.getAgentDir();
+			const check = continueHere
+				? await checkSessionHandover(probed, agentDir, { onWaiting: held.waiting })
+				: { error: probed, target: undefined };
+			// The holder let go while the warning waited: open the session as unheld.
+			const refusal = check.error;
+			if (!refusal) return undefined;
+			const handover = check.target;
+			let note: string | undefined;
+			for (;;) {
+				const choice = await held.choose(refusal, { continueHere: handover !== undefined, note });
+				switch (choice) {
+					case "fork":
+						break;
+					case "continue": {
+						if (!handover) continue;
+						const outcome = await handOverSession(refusal, agentDir, resolveSessionOwnership(ownership));
+						if (outcome.kind === "closed") return { kind: "continued", admission: outcome.claim };
+						note = outcome.message;
+						continue;
+					}
+					case "cancel":
+						throw new SessionResumeCancelledError();
+					default: {
+						const unknown: never = choice;
+						throw new Error(`Unknown held-session choice: ${String(unknown)}`);
+					}
+				}
+				break;
+			}
+			const forked = await SessionManager.forkFrom(
+				sourcePath,
+				cwd,
+				sessionDestination(),
+				undefined,
+				migrationPolicy,
+				sessionMemoryMode,
+				ownership,
+			);
+			held.forked(sessionHeldForkedNotice(refusal));
+			return { kind: "forked", manager: forked };
+		};
+		const openAfterHandover = async (
+			held: HeldStartupResolution | undefined,
+			open: () => Promise<SessionManager>,
+		): Promise<SessionManager> => {
+			try {
+				return await open();
+			} finally {
+				if (held?.kind === "continued") held.admission?.release();
+			}
+		};
 		if (sessionArg.includes("/") || sessionArg.includes("\\") || sessionArg.endsWith(".jsonl")) {
+			const forking = forkIfHeld(sessionArg, true);
+			const held = forking && (await forking);
+			if (held?.kind === "forked") return held.manager;
 			const destination = parsed.sessionDir
 				? SessionManager.explicitDestination(parsed.sessionDir)
 				: SessionManager.explicitDestination(path.dirname(sessionArg));
-			return await SessionManager.open(sessionArg, destination, undefined, migrationPolicy, sessionMemoryMode);
+			return await openAfterHandover(held, () =>
+				SessionManager.open(sessionArg, destination, undefined, migrationPolicy, sessionMemoryMode, ownership),
+			);
 		}
 		const match = await resolveResumableSession(
 			sessionArg,
@@ -1447,10 +1654,16 @@ export async function createSessionManager(
 		if (!match) {
 			throw new SessionNotFoundError(sessionArg);
 		}
-		if (match.scope === "global") {
-			const normalizedCwd = normalizePathForComparison(cwd);
-			const normalizedMatchCwd = normalizePathForComparison(match.session.cwd || cwd);
-			if (normalizedCwd !== normalizedMatchCwd) {
+		// A session from another folder is only ever forked here, so the held warning offers Fork
+		// (which answers this question too), not Continue here.
+		const otherFolder =
+			match.scope === "global" &&
+			normalizePathForComparison(cwd) !== normalizePathForComparison(match.session.cwd || cwd);
+		const forking = forkIfHeld(match.session.path, !otherFolder);
+		const held = forking && (await forking);
+		if (held?.kind === "forked") return held.manager;
+		return await openAfterHandover(held, async () => {
+			if (otherFolder) {
 				const shouldFork = await promptForkSession(match.session);
 				if (!shouldFork) {
 					throw new SessionForkDeclinedError(sessionArg, match.session.cwd);
@@ -1462,30 +1675,43 @@ export async function createSessionManager(
 					undefined,
 					migrationPolicy,
 					sessionMemoryMode,
+					ownership,
 				);
 			}
+			return await SessionManager.open(
+				match.session.path,
+				sessionDestination(),
+				undefined,
+				migrationPolicy,
+				sessionMemoryMode,
+				ownership,
+			);
+		});
+	}
+	// Enforce ends `continueRecent`'s search at a held session it would continue (design §1 row 4):
+	// gjc then starts fresh with a notice, except `-p --continue`, which asked for that session and
+	// refuses (row 10).
+	const continueOrStartFresh = async (refuseWhenHeld: boolean): Promise<SessionManager> => {
+		try {
+			return await SessionManager.continueRecent(
+				cwd,
+				sessionDestination(),
+				undefined,
+				migrationPolicy,
+				sessionMemoryMode,
+				ownership,
+			);
+		} catch (error) {
+			if (!(error instanceof SessionHeldError) || refuseWhenHeld) throw error;
+			startup.notice(heldContinueNotice(error));
+			return SessionManager.create(cwd, sessionDestination(), undefined, ownership);
 		}
-		return await SessionManager.open(
-			match.session.path,
-			sessionDestination(),
-			undefined,
-			migrationPolicy,
-			sessionMemoryMode,
-		);
-	}
-	if (parsed.continue) {
-		return await SessionManager.continueRecent(
-			cwd,
-			sessionDestination(),
-			undefined,
-			migrationPolicy,
-			sessionMemoryMode,
-		);
-	}
+	};
+	if (parsed.continue) return await continueOrStartFresh(!startup.interactive);
 	// --resume without value is handled separately (needs picker UI)
 	// If --session-dir provided without --continue/--resume, create new session there
 	if (parsed.sessionDir) {
-		return SessionManager.create(cwd, SessionManager.explicitDestination(parsed.sessionDir));
+		return SessionManager.create(cwd, SessionManager.explicitDestination(parsed.sessionDir), undefined, ownership);
 	}
 	// A lifecycle `/session_create` child must start a FRESH session that adopts
 	// the pre-allocated id (GJC_SESSION_ID), never auto-resume existing history in
@@ -1503,19 +1729,19 @@ export async function createSessionManager(
 	// buildSessionOptions restores the session's model/thinking instead of
 	// overriding them with CLI defaults.
 	if (activeSettings.get("autoResume")) {
-		const manager = await SessionManager.continueRecent(
-			cwd,
-			sessionDestination(),
-			undefined,
-			migrationPolicy,
-			sessionMemoryMode,
-		);
+		// The user did not ask to continue, so even `-p` starts fresh, with the notice on stderr (D7).
+		const manager = await continueOrStartFresh(false);
 		if (manager.hasHistoryEntries()) {
 			parsed.continue = true;
 		}
 		return manager;
 	}
-	return SessionManager.create(cwd, SessionManager.managedDestination(cwd, activeSettings.getAgentDir()));
+	return SessionManager.create(
+		cwd,
+		SessionManager.managedDestination(cwd, activeSettings.getAgentDir()),
+		undefined,
+		ownership,
+	);
 }
 
 async function maybeAutoChdir(parsed: Args): Promise<void> {
@@ -1568,15 +1794,6 @@ async function maybeAutoChdir(parsed: Args): Promise<void> {
 	}
 }
 
-/** User APPEND_SYSTEM.md only. Repository copies are not appended. */
-function discoverAppendSystemPromptFile(): string | undefined {
-	const candidates = getConfigDirs("", { existingOnly: false }).flatMap(entry => {
-		const filePath = path.join(entry.path, "APPEND_SYSTEM.md");
-		return existsSync(filePath) ? [{ level: entry.level, path: filePath }] : [];
-	});
-	return selectAppendSystemPromptFile(candidates);
-}
-
 async function buildSessionOptions(
 	parsed: Args,
 	scopedModels: ScopedModel[],
@@ -1587,12 +1804,21 @@ async function buildSessionOptions(
 	const options: CreateAgentSessionOptions = {
 		cwd: parsed.cwd ?? getProjectDir(),
 	};
-	if (parsed.mcpConfig !== undefined) options.mcpConfigPath = parsed.mcpConfig;
+	if (parsed.mcpConfig !== undefined) {
+		options.mcpConfigPath = parsed.mcpConfig;
+		// The exact-file reader rejects linked paths with a generic warning (#8140);
+		// name the link here, where the path is the operator's own argument. ACP
+		// rejects the option itself, so link advice could not help there.
+		const symlink = parsed.mode === "acp" ? undefined : await findExactMCPConfigPathSymlink(parsed.mcpConfig);
+		if (symlink) {
+			process.stderr.write(`${chalk.yellow(`Warning: ${formatExactMCPConfigSymlinkWarning(symlink)}`)}\n`);
+		}
+	}
 	if (parsed.noMcp === true) options.enableMcpAutoload = false;
 
 	const systemPromptSource = parsed.systemPrompt;
 	const resolvedSystemPrompt = await resolvePromptInput(systemPromptSource, "system prompt");
-	const appendPromptSource = parsed.appendSystemPrompt ?? discoverAppendSystemPromptFile();
+	const appendPromptSource = parsed.appendSystemPrompt ?? (await discoverAppendSystemPromptFile());
 	const resolvedAppendPrompt = await resolvePromptInput(appendPromptSource, "append system prompt");
 
 	if (sessionManager) {
@@ -1806,13 +2032,6 @@ export interface DirectSessionRegistration {
 
 const NOOP_DIRECT_SESSION_REGISTRATION: DirectSessionRegistration = { syncIdentity: async () => {} };
 
-/**
- * Appends allowed for one successor registration before the switch gives up and
- * keeps the predecessor registered. `SessionIndex.append` takes the shared index
- * lock independently per append, so a peer holding it is a transient failure.
- */
-const DIRECT_SESSION_REGISTRATION_ATTEMPTS = 3;
-
 /** Register a durable direct CLI session while leaving ephemeral sessions lock-free. */
 export async function registerDirectSession(
 	sessionManager: DirectSessionManager | undefined,
@@ -1945,16 +2164,8 @@ export async function registerDirectSession(
 				// Only lock contention self-heals. A refused release is an identity
 				// verdict; retrying it would mask a committed registration whose lock
 				// generation no longer matches.
-				const code = (error as NodeJS.ErrnoException | undefined)?.code;
-				const transient =
-					code === "sharing_violation" ||
-					code === "access_denied" ||
-					code === "EBUSY" ||
-					code === "EPERM" ||
-					code === "EACCES" ||
-					code === "ENOTEMPTY" ||
-					code === "removal_record_busy";
-				if (!transient || attempt >= DIRECT_SESSION_REGISTRATION_ATTEMPTS) throw error;
+				if (!isTransientSessionIndexLockError(error) || attempt >= DIRECT_SESSION_REGISTRATION_ATTEMPTS)
+					throw error;
 				await Bun.sleep(50 * attempt);
 			}
 		}
@@ -2111,12 +2322,14 @@ export async function runRootCommand(
 	deps: RunRootCommandDependencies = {},
 ): Promise<void> {
 	dropProjectSuppliedHerdrBinPath(process.env);
+	dropProjectSuppliedSessionOwnershipOverride(process.env, startupProjectEnvSnapshot());
 	const parsedArgs = parsed;
 	assertMasterLaunchArgs(parsedArgs);
 	let initialThemeInitialized = false;
 	let autoChdirApplied = false;
 	let bareResumeSessionManager: SessionManager | undefined;
 	let bareResumeAction: "continue-tail" | "open-idle" | undefined;
+	let bareResumeForkedNotice: string | undefined;
 	let bareResumeCleanupFailed = false;
 
 	if (isBareResume(parsedArgs)) {
@@ -2154,28 +2367,80 @@ export async function runRootCommand(
 			process.stdout.write(`${chalk.dim("No sessions found")}\n`);
 			return;
 		}
+		// Under enforce, rows other processes hold are marked, and choosing one warns (design §1 row 2).
+		// The mode comes from the operator's config: picker consent comes before the scoped settings load.
+		const heldOwnership = resolveSessionOwnership({ surface: "terminal" });
+		const heldProbe = probeHeldSessions(
+			heldOwnership,
+			sessions.map(session => session.id),
+		);
+		const handoverAgentDir = deps.settings?.getAgentDir() ?? getAgentDir();
+		const held = heldProbe && {
+			sessions: await heldProbe,
+			check: async (session: SessionInfo, wait?: SessionHandoverWaitOptions): Promise<HeldSession | undefined> => {
+				const probed = await SessionManager.probeHeldTranscript(session.path, heldOwnership);
+				if (!probed) return undefined;
+				// `error` is `undefined` when the holder let go while the warning waited: resume as unheld.
+				const { error, target } = await checkSessionHandover(probed, handoverAgentDir, wait);
+				if (!error) return undefined;
+				if (!target) return { error };
+				return { error, handOver: () => handOverSession(error, handoverAgentDir, heldOwnership) };
+			},
+		};
 		const selection = deps.selectResumeSession
 			? await deps.selectResumeSession(sessions)
-			: await selectSession(sessions, parsedArgs.sessionDir);
+			: await selectSession(sessions, parsedArgs.sessionDir, held);
 		if (selection.kind === "cancelled") {
 			return;
 		}
-		const scopedSettings = await (deps.loadSettingsForScope ?? Settings.loadForScope)({ cwd: resumeCwd });
+		// Continue here's claim (design §13 L1) covers the open below until the open's own claim lands.
+		const handoverAdmission = selection.kind === "selected" ? selection.admission : undefined;
+		// Released in the `finally` below once loaded; a failed load must release it here.
+		const scopedSettings = await (deps.loadSettingsForScope ?? Settings.loadForScope)({ cwd: resumeCwd }).catch(
+			(error: unknown) => {
+				handoverAdmission?.release();
+				throw error;
+			},
+		);
 		try {
 			const resumeMigrationPolicy =
 				scopedSettings.get("session.directoryMigration") === "disabled" ? "disabled" : "copy-retain";
 			let opened: StrictSessionOpenResult;
+			const destination = parsedArgs.sessionDir
+				? SessionManager.explicitDestination(parsedArgs.sessionDir)
+				: SessionManager.managedDestination(resumeCwd, scopedSettings.getAgentDir());
+			// Opened before Settings.init, so the mode comes from the scoped settings.
+			const ownership = {
+				surface: "terminal" as const,
+				mode: sessionOwnershipModeFor(scopedSettings.getGlobal("session.ownership.mode")),
+			};
 			try {
-				opened = await (deps.openExistingSessionStrict ?? SessionManager.openExistingStrict)(
-					selection.identity,
-					parsedArgs.sessionDir
-						? SessionManager.explicitDestination(parsedArgs.sessionDir)
-						: SessionManager.managedDestination(resumeCwd, scopedSettings.getAgentDir()),
-					undefined,
-					resumeMigrationPolicy,
-				);
+				// Fork from the held-session warning: the copy opens idle; the held source is read in place.
+				opened =
+					selection.kind === "fork"
+						? {
+								kind: "opened",
+								manager: await SessionManager.forkFrom(
+									selection.path,
+									resumeCwd,
+									destination,
+									undefined,
+									resumeMigrationPolicy,
+									undefined,
+									ownership,
+								),
+							}
+						: await (deps.openExistingSessionStrict ?? SessionManager.openExistingStrict)(
+								selection.identity,
+								destination,
+								undefined,
+								resumeMigrationPolicy,
+								undefined,
+								ownership,
+							);
 			} catch (error) {
-				process.stderr.write(`${operatorFacingSessionOpenMessage(error) ?? BARE_RESUME_OPEN_ERROR}\n`);
+				const fork = sessionHeldForkSourceFor(parsedArgs, resumeCwd);
+				process.stderr.write(`${operatorFacingSessionOpenMessage(error, { fork }) ?? BARE_RESUME_OPEN_ERROR}\n`);
 				if (!deps.suppressProcessExit) process.exitCode = 1;
 				return;
 			}
@@ -2185,12 +2450,14 @@ export async function runRootCommand(
 				return;
 			}
 			bareResumeSessionManager = opened.manager;
-			bareResumeAction = selection.action;
+			bareResumeAction = selection.kind === "fork" ? "open-idle" : selection.action;
+			if (selection.kind === "fork") bareResumeForkedNotice = sessionHeldForkedNotice(selection.error);
 		} catch (error) {
 			process.stderr.write(`${operatorFacingSessionOpenMessage(error) ?? BARE_RESUME_OPEN_ERROR}\n`);
 			if (!deps.suppressProcessExit) process.exitCode = 1;
 			return;
 		} finally {
+			handoverAdmission?.release();
 			try {
 				await scopedSettings.close?.();
 			} catch (error) {
@@ -2220,6 +2487,7 @@ export async function runRootCommand(
 	}
 
 	const notifs: (InteractiveModeNotify | null)[] = [];
+	if (bareResumeForkedNotice) notifs.push({ kind: "info", message: bareResumeForkedNotice });
 
 	// Keep store authority and persistent pin intent in the same startup snapshot.
 	// Injected discoverers own their auth unless they also supply a config resolver.
@@ -2337,6 +2605,7 @@ export async function runRootCommand(
 	);
 	const isInteractive = disposition.isInteractive;
 	const mode = parsedArgs.mode || "text";
+	if (mode !== "acp") setSessionOwnerSurface(isInteractive ? "terminal" : "print");
 	// One-shot print runs (`gjc -p`, auto-print) never display provider usage, so
 	// credential selection must not probe usage endpoints from every short-lived
 	// process; it reuses reports that long-lived hosts already cached (#5939).
@@ -2473,12 +2742,35 @@ export async function runRootCommand(
 				parsedArgs,
 				cwd,
 				settingsInstance,
+				sessionOwnerSurface(),
+				isInteractive
+					? {
+							interactive: true,
+							notice: message => notifs.push({ kind: "warn", message }),
+							...(hasResumePickerTerminal()
+								? {
+										held: {
+											choose: promptHeldSession,
+											forked: (message: string) => notifs.push({ kind: "info", message }),
+											// Before the TUI starts: a line on the terminal, above the warning.
+											waiting: () => process.stderr.write(`${SESSION_HOST_WAITING_MESSAGE}\n`),
+										},
+									}
+								: {}),
+						}
+					: STDERR_STARTUP_NOTICES,
 			);
 		} catch (error) {
-			const message = operatorFacingSessionOpenMessage(error);
-			if (!message) throw error;
-			process.stderr.write(`${message}\n`);
-			if (!deps.suppressProcessExit) process.exitCode = 1;
+			// Cancel in the held-session warning exits 0, through the same cleanup, printing nothing.
+			if (!(error instanceof SessionResumeCancelledError)) {
+				const message = operatorFacingSessionOpenMessage(error, {
+					print: !isInteractive,
+					fork: sessionHeldForkSourceFor(parsedArgs, cwd),
+				});
+				if (!message) throw error;
+				process.stderr.write(`${message}\n`);
+				if (!deps.suppressProcessExit) process.exitCode = 1;
+			}
 			authStorage.close();
 			stopThemeWatcher();
 			await postmortem.cleanup();

@@ -1,14 +1,15 @@
-# Terminal app integrations (Paseo · Orca · T3 Code)
+# Terminal app integrations (Paseo · Orca · T3 Code · Herdr)
 
-GJC is a terminal-first coding agent, but it does not have to be the outermost window. Three external
-"agent shells" — desktop/mobile orchestrators that run agents for you — can drive GJC today, at three
-different levels of support.
+GJC is a terminal-first coding agent, but it does not have to be the outermost window. Four external
+"agent shells" — desktop/mobile orchestrators and agent-aware multiplexers that run agents for you —
+can host GJC today, at different levels of support.
 
 | Host | Support | How GJC is driven | Setup |
 | --- | --- | --- | --- |
 | [Paseo](https://paseo.sh) | ★★★★★ | ACP provider (`gjc acp`), managed by GJC's own installer | [`gjc setup paseo`](#paseo) |
-| [Orca](https://onorca.dev) | ★★★★☆ | Custom CLI agent — Orca launches `gjc` in a worktree terminal | [manual, one field](#orca) |
+| [Orca](https://onorca.dev) | ★★★☆☆ | Override a built-in agent's command with `gjc`, or run `gjc` directly in the worktree terminal | [manual workaround](#orca) |
 | [T3 Code](https://t3.codes) | ★★★☆☆ (experimental) | No built-in GJC harness upstream yet; drive GJC beside it | [read this first](#t3-code) |
+| [Herdr](https://herdr.dev) | ★★★☆☆ | Run `gjc` in a Herdr pane or terminal; GJC reports its lifecycle state to Herdr automatically | [none required](#herdr) |
 
 Ratings describe how much of GJC's surface the host actually reaches — model/mode pickers, permission
 prompts, cancel semantics, session listing — not how good the host is.
@@ -178,11 +179,9 @@ Deeper reading: [ACP local development loop](./acp-local-development.md) ·
 each in its own git worktree, with diff review, a mobile companion, and SSH/remote worktrees. Its agent
 picker "just launches a process in a terminal", so **any** CLI agent works — including `gjc`.
 
-GJC is not (yet) in Orca's preconfigured agent list, so you add it once as a custom agent. The
-upstream registry entry is proposed in [stablyai/orca#15025](https://github.com/stablyai/orca/pull/15025); until it lands, use the custom
-agent below.
+GJC is not (yet) in Orca's preconfigured agent list. Custom agent registration — adding a new agent from **Settings → Agents** — is not yet supported upstream ([stablyai/orca#36718](https://github.com/stablyai/orca/issues/36718)); however, you can still use GJC in Orca today by overriding a built-in agent's command.
 
-### Setup
+### Setup (workaround)
 
 1. Install and authenticate GJC on the machine Orca runs agents on:
 
@@ -194,28 +193,29 @@ agent below.
 
    To pick a newer installer, change `v0.15.3` to the release tag you want (see [docs/install.md](install.md)).
 
-2. In Orca, open **Settings → Agents** and add a custom agent:
+2. In Orca, open **Settings → Agents** and select a built-in agent (e.g., "Claude"):
 
-   | Field | Value |
-   | --- | --- |
-   | Name | `Gajae Code` |
-   | Command | `gjc` |
-   | Arguments | *(empty — bare `gjc` starts the TUI in the worktree cwd)* |
+   - Click the override **Command** field
+   - Replace the default command with `gjc`
+   - Leave arguments empty
+   - **Save**
 
-3. Create a worktree, pick **Gajae Code** in the agent combobox, and start prompting.
+   Orca will now launch `gjc` instead of that built-in agent when you create a worktree.
+
+3. Create a worktree and pick the overridden agent in the agent combobox — GJC will start in the worktree terminal.
+
+**Alternative:** If you prefer not to override a built-in agent, open a worktree terminal and run `gjc` directly (or in a nested tmux/zsh session for escape handling).
 
 Orca pre-fills a permission-bypass flag for agents that expose one. **GJC has none by design** — leave
 the argument list empty. GJC's own approval gates (`bash`, `eval`, destructive file operations, workflow
 approvals) stay in force inside the worktree, which is the point: the worktree is disposable, the
 approval record is not.
 
-### What you get, and what you do not
+### Status and limitations
 
-- **You get:** true parallelism across worktrees, Orca's diff viewer and AI-diff annotation, terminal
-  splits, the mobile companion, and SSH worktrees — all with GJC running as the agent.
-- **You do not get (yet):** Orca's deep-integration features that require per-agent adapters — usage /
-  rate-limit tracking, account hot-swap, agent hooks, and native status. Those need Gajae Code in Orca's
-  built-in registry ([PR](https://github.com/stablyai/orca/pull/15025)).
+- **You get:** GJC in a worktree terminal with Orca's diff viewer, terminal splits, and mobile companion.
+- **You do not get:** Deep integration features that require a built-in registry entry — usage / rate-limit tracking, account hot-swap, agent lifecycle hooks, and native status display. Those features need GJC in Orca's built-in agent catalog ([stablyai/orca#15025](https://github.com/stablyai/orca/pull/15025), still pending upstream).
+- **Current limitation:** Custom agent registration ([stablyai/orca#36718](https://github.com/stablyai/orca/issues/36718)) is not yet supported, so the workaround above reuses an existing built-in agent's config entry with an overridden command. This will change once custom agents are supported.
 
 ### Driving several GJC worktrees at once
 
@@ -268,10 +268,92 @@ modes rather than inventing CLI flags — GJC has no permission-bypass flag.
 
 ---
 
+## Herdr
+
+[Herdr](https://herdr.dev) is a terminal multiplexer that knows which panes run coding agents and what
+state each agent is in. It comes in two forms, and GJC integrates with both:
+
+- the **Herdr TUI** (`herdr`), a tmux-style multiplexer that runs inside your terminal;
+- the **Herdr desktop app**, whose terminals are run by **herdr-core** (`hc`).
+
+There is nothing to install or configure on the GJC side. Start `gjc` in a Herdr pane or terminal and
+GJC detects the host from the environment Herdr exports. It then reports its lifecycle so Herdr's
+sidebar, attention notifications, and waits see GJC as an agent instead of a plain shell.
+
+### What is reported
+
+Both integrations derive the same states from the session lifecycle:
+
+| State | When |
+| --- | --- |
+| `idle` | At startup, and whenever a turn ends and GJC waits at the input prompt |
+| `working` | While an agent turn is running |
+| `blocked` | While the `ask` tool waits for your answer (nested `ask` calls stay `blocked` until the last one returns) |
+
+On a normal exit GJC retracts the report, so the pane does not keep a stale state after it returns to
+the shell. The retraction runs from GJC's process-exit handler, which a crash or a forced kill
+(`SIGKILL`) skips: Herdr then keeps the last reported state — possibly `blocked` — until the next
+report for that pane or an explicit release.
+
+### Herdr TUI vs. Herdr desktop app
+
+The two hosts use different protocols, and GJC picks the one matching the environment it was started
+in:
+
+| | Herdr TUI | Herdr desktop app (herdr-core) |
+| --- | --- | --- |
+| Detected by | `HERDR_ENV=1` plus a valid `HERDR_PANE_ID` | `HC_TERMINAL_ID` set and stdout is a TTY |
+| How GJC reports | Runs the `herdr` CLI: `herdr pane report-agent <pane> --source custom:gjc --agent gjc --state <state>` | Writes an OSC 7501 status sequence to its own terminal: `ESC ] 7501 ; state=<state>[:kind=question]:app=gjc ESC \` (`:kind=question` is added only for `blocked`) |
+| Session title | Also reported as pane metadata (`herdr pane report-metadata --title`), shown on the pane border | Not reported |
+| Release on exit | `herdr pane release-agent` | `state=clear` |
+| Reports from `gjc -p` / `--mode json` | Yes, if the run owns the pane | No — only interactive sessions report, so status bytes never mix into machine-readable stdout |
+| Source | `packages/coding-agent/src/utils/herdr-pane.ts` | `packages/coding-agent/src/utils/herdr-core-status.ts` |
+
+The desktop app integration requires GJC 0.19.3 or newer. The TUI integration shipped in 0.14.0.
+
+All reporting stays on your machine: the TUI path talks to the local Herdr server over its socket
+(`HERDR_SOCKET_PATH`) through the `herdr` CLI, and the desktop app path writes to GJC's own terminal.
+Reporting is best-effort: a missing, slow, or failing Herdr CLI or OSC write never fails a turn, and
+the `herdr` CLI runs detached with a timeout so it does not hold up a turn. One local step is
+synchronous: before each TUI report GJC persists a small sequence watermark file, so slow or
+contended local storage can briefly delay GJC.
+
+### Starting GJC from Herdr's new-agent menu
+
+Running `gjc` in any Herdr terminal is enough for status reporting. To also list GJC in the Herdr
+desktop app's new-agent menu, add a program entry on the Herdr side. Herdr's own configuration format is
+the authority here; at the time of writing, an entry in `~/.config/herdr-app/programs.json` looks like:
+
+```json
+{ "programs": {
+    "gjc": { "name": "Gajae Code", "icon": "path/under/home/gjc.svg", "tint": true,
+             "tile": "#1c1d21", "color": "#ffffff", "run": ["gjc"] } } }
+```
+
+`icon` is resolved relative to your home folder. Keep custom icons outside Herdr's shipped `icons/`
+folder, which Herdr rewrites on start.
+
+### Troubleshooting
+
+- **GJC does not appear in the Herdr TUI sidebar.** GJC runs the `herdr` binary from `HERDR_BIN_PATH`,
+  falling back to `herdr` on `PATH`; if neither resolves, nothing is reported. Check
+  `echo $HERDR_ENV $HERDR_PANE_ID $HERDR_BIN_PATH` inside the pane.
+- **GJC does not appear in the Herdr desktop app's Agents list.** Check that `HC_TERMINAL_ID` is set in
+  that terminal, that you started GJC interactively (not `-p` or `--mode json`), and that `gjc --version`
+  is 0.19.3 or newer.
+- **A `gjc` started by another `gjc` does not report.** This is intentional on the TUI path. The session
+  that claims a pane exports `GJC_HERDR_PANE_OWNER`, and any descendant `gjc` (an agent shelling out to
+  `gjc`, a subagent, a scripted `gjc -p`) stays silent instead of taking the pane away from the session
+  you are looking at.
+
+---
+
 ## Choosing between them
 
 - Want the deepest, best-supported integration with model/mode/thinking pickers and real permission
   prompts → **Paseo**.
 - Want many GJC sessions racing in isolated worktrees with first-class diff review → **Orca**.
+- Want to watch several agents' working/idle/blocked state side by side in one terminal workspace,
+  with no setup → **Herdr**.
 - Want GJC on your phone right now → skip the host apps and use GJC's own
   [Telegram](./telegram-onboarding.md) or [bot](./bot-integration.md) surfaces.
