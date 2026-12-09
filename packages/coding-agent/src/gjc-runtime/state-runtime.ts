@@ -2161,8 +2161,10 @@ export async function executionApprovalLineage(
 	let interview = current.value;
 	if (stage === "ralplan") {
 		const upstream = current.value.handoff_from;
-		if (upstream && upstream !== "deep-interview")
+		if (upstream && upstream !== "deep-interview" && upstream !== "ultragoal")
 			throw new StateCommandError(2, "execution approval has unsupported upstream lineage");
+		// Backward handoff from ultragoal: return ordinary lineage (no crystal through ultragoal)
+		if (upstream === "ultragoal") return "ordinary";
 		if (!(await hasCurrentDeepInterviewHandoff(cwd, sessionId, "ralplan", current.value))) return "ordinary";
 		const read = await readExistingStateForMutation(modeStateFile(cwd, "deep-interview", sessionId));
 		if (read.kind !== "valid") throw new StateCommandError(2, "execution approval upstream state is unavailable");
