@@ -189,6 +189,16 @@ The Planner, Architect, and Critic are **same-session persisted subagents**. Lau
 
 **Persistence boundary:** same-parent, active-session continuity only. Resumability requires retained subagent resume metadata and a persistent parent session (in-memory parent yields `resumable:false`), not just `.gjc` run-state. A terminal subagent can still resume when its retained descriptor points at a saved subagent session; after process restart, missing metadata, or failed/unavailable resume, use the fresh role/lane fallback.
 
+**Pre-spawn receipt recovery (mandatory):** Before any fresh Architect or Critic spawn after interruption, inspect the interrupted lane's exact stage identity under the owner session/run and bound worktree: `.gjc/_session-<owner-session-id>/plans/ralplan/<run-id>/stage-<NN>-<lane>.md`. Use the interrupted assignment's stage number (zero-padded to at least two digits), not a new pass number. Check both the index receipt and this deterministic on-disk path; a missing index row does not mean the artifact is absent.
+
+- If the artifact exists, recover its receipt before generating any new review output:
+
+  `gjc ralplan --write --worktree-root <repository_binding.worktreeRoot> --session-id <owner-session-id> --run-id <run-id> --stage <architect|critic> --stage_n <N> --artifact <existing-stage-path> --json`
+
+  Replay the existing file, including older-format sections, rather than asking a reviewer to reproduce its bytes. Do not regenerate, reformat, or increment stage_n during recovery. The identical write repairs a missing index row or returns the existing deduplicated receipt and does not consume a new review pass. Do not record fresh-spawn fallback metadata for this recovery.
+- Read the recovered review's original verdict and establish that it reviews the same Planner path, sha256, and stage_n as the interrupted assignment. Return the recovered receipt/verdict to the unchanged review join gate; both review lanes are still required. Recovery is not approval and must not substitute a clean verdict for an unclear or blocking one.
+- Only a confirmed absent artifact permits the fresh-spawn fallback. On unreadable/conflicting bytes, failed receipt repair, or unverifiable Planner/pass provenance, stop and report the recovery blocker; never bypass the join gate or spend another lane pass to hide it.
+
 **Resume routing table (for every persisted role: Planner, Architect, and Critic)** (per re-review pass, when resuming that role's persisted id):
 
 | Resume outcome | Action |

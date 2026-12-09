@@ -64,6 +64,7 @@ function toFrontmatter(agent: AgentDefinition): Record<string, unknown> {
 	if (agent.thinkingLevel) frontmatter.thinkingLevel = agent.thinkingLevel;
 	if (agent.output !== undefined) frontmatter.output = agent.output;
 	if (agent.blocking) frontmatter.blocking = true;
+	if (agent.forkContext !== undefined) frontmatter.forkContext = agent.forkContext;
 	if (agent.bashAllowedPrefixes && agent.bashAllowedPrefixes.length > 0) {
 		frontmatter.bashAllowedPrefixes = agent.bashAllowedPrefixes;
 	}

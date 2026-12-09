@@ -151,6 +151,18 @@ function sectionMarkerPattern(section: string): RegExp {
 }
 
 describe("ralplan decision artifacts", () => {
+	it("recovers persisted review bytes before a fresh reviewer can regenerate output", () => {
+		const content =
+			getDefaultGjcDefinitions().find(definition => definition.kind === "skill" && definition.name === "ralplan")
+				?.content ?? "";
+		expect(content).toContain("Before any fresh Architect or Critic spawn after interruption");
+		expect(content).toContain("--artifact <existing-stage-path> --json");
+		expect(content).toContain("Do not regenerate, reformat, or increment stage_n during recovery");
+		expect(content).toContain("Only a confirmed absent artifact permits the fresh-spawn fallback");
+		expect(content).toContain("same Planner path, sha256, and stage_n");
+		expect(content).toContain("does not consume a new review pass");
+	});
+
 	it("keeps architect work-result review scope explicit", () => {
 		const architect = getBundledAgent("architect");
 		expect(architect?.systemPrompt).toContain("Both roles review work results.");

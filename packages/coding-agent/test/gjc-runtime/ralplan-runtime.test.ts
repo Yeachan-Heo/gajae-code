@@ -13,6 +13,7 @@ import {
 	resolveRalplanMaxIterations,
 	resolveRalplanMaxReviewPassesPerLane,
 	runNativeRalplanCommand,
+	scrubRalplanPersistedBody,
 } from "@gajae-code/coding-agent/gjc-runtime/ralplan-runtime";
 import {
 	GJC_RALPLAN_ARTIFACT_ENV,
@@ -2528,6 +2529,75 @@ describe("ralplan review lane budget", () => {
 });
 
 describe("ralplan crash-gap dedupe repair", () => {
+	it("replays an older-format Critic file before fresh-lane generation at the default budget", async () => {
+		const root = await tempDir();
+		const init = Bun.spawn(["git", "init", "--quiet", root], { stdout: "pipe", stderr: "pipe" });
+		expect(await init.exited).toBe(0);
+		const commit = Bun.spawn(
+			[
+				"git",
+				"-c",
+				"user.email=test@gjc.local",
+				"-c",
+				"user.name=gjc-test",
+				"commit",
+				"--allow-empty",
+				"-m",
+				"init",
+			],
+			{ cwd: root, stdout: "pipe", stderr: "pipe" },
+		);
+		expect(await commit.exited).toBe(0);
+		const runId = "older-critic-recovery";
+		const seed = await runNativeRalplanCommand(
+			["--worktree-root", root, "--session-id", TEST_SESSION_ID, "--run-id", runId, "--json", "review recovery"],
+			root,
+		);
+		expect(seed).toMatchObject({ status: 0 });
+		const planner = await writeRalplanArtifact(root, runId, "planner", 1, "# Plan");
+		expect(planner.status).toBe(0);
+		const plannerReceipt = JSON.parse(planner.stdout ?? "{}");
+		const artifactPath = ralplanPlanPath(root, runId, "stage-02-critic.md");
+		const original = scrubRalplanPersistedBody(
+			"critic",
+			`# Verdict\nOKAY\n\n# Claim Checks\nReviewed ${plannerReceipt.path} (${plannerReceipt.sha256}), stage_n 1.\n\n# Required Changes\nNone.\n`,
+		);
+		await Bun.write(artifactPath, original);
+		const args = [
+			"--write",
+			"--worktree-root",
+			root,
+			"--session-id",
+			TEST_SESSION_ID,
+			"--run-id",
+			runId,
+			"--stage",
+			"critic",
+			"--stage_n",
+			"2",
+			"--artifact",
+			artifactPath,
+			"--json",
+		];
+		for (let attempt = 0; attempt < 2; attempt++) {
+			const recovery = await runNativeRalplanCommand(args, root);
+			expect(recovery).toMatchObject({ status: 0 });
+			expect(JSON.parse(recovery.stdout ?? "{}")).toMatchObject({
+				stage: "critic",
+				stage_n: 2,
+				path: artifactPath,
+				sha256: createHash("sha256").update(original).digest("hex"),
+				deduplicated: true,
+			});
+		}
+		expect(await Bun.file(artifactPath).text()).toBe(original);
+		const rows = Bun.JSONL.parse(await Bun.file(ralplanPlanPath(root, runId, "index.jsonl")).text());
+		expect(rows).toHaveLength(2);
+		const extraPass = await writeRalplanArtifact(root, runId, "critic", 3, "# Verdict\nOKAY\n# Analysis\nClean");
+		expect(extraPass.status).toBe(3);
+		expect(extraPass.stdout).toContain(PLANNING_STUCK_MARKER);
+	});
+
 	it("repairs an identical on-disk retry without consuming a second lane pass", async () => {
 		const root = await tempDir();
 		const runId = "repair-identical";
