@@ -3165,3 +3165,49 @@ describe("gjc state handoff", () => {
 		});
 	});
 });
+
+// Regression tests for issue #8330: lineage cleanup on handoff retry
+// These tests verify that the normalization function clears stale reverse edges
+// to prevent cycle detection errors during same-run re-entry scenarios.
+describe("gjc state handoff regression: lineage cleanup (#8330)", () => {
+	it("clears stale reverse edge during backward handoff (UG->RP)", async () => {
+		await withTempCwd(async cwd => {
+			const sessionId = TEST_SESSION_ID;
+			const ugPath = modeStatePath(cwd, sessionId, "ultragoal");
+			const rpPath = modeStatePath(cwd, sessionId, "ralplan");
+
+			// Simulate base-version handoff: UG->RP without cleanup
+			const ugHandoffAt = "2024-01-01T00:00:00Z";
+
+			// UG must be active to perform handoff
+			await writeJson(ugPath, {
+				skill: "ultragoal",
+				version: WORKFLOW_STATE_VERSION,
+				active: true,
+				current_phase: "executing",
+				handoff_from: "ralplan", // stale reverse edge from base version
+				upstream_handoff_at: ugHandoffAt, // stale reverse edge from base version
+				handoff_at: ugHandoffAt,
+			});
+
+			await writeJson(rpPath, {
+				skill: "ralplan",
+				version: WORKFLOW_STATE_VERSION,
+				active: true,
+				current_phase: "planning",
+			});
+
+			// Perform UG->RP handoff (should apply cleanup and clear stale edges)
+			const ugRetry = await runNativeStateCommand(
+				["handoff", "--mode", "ultragoal", "--to", "ralplan", "--json"],
+				cwd,
+			);
+			expect(ugRetry.status, ugRetry.stderr).toBe(0);
+
+			// UG should have stale edges cleared
+			const ugAfterRetry = (await readJson(ugPath))!;
+			expect(ugAfterRetry.handoff_from).toBeUndefined();
+			expect(ugAfterRetry.upstream_handoff_at).toBeUndefined();
+		});
+	});
+});

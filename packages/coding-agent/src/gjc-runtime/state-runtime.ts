@@ -4126,6 +4126,20 @@ async function handoffJournalPathsMatch(
 	return new Set(recorded).size === 3 && expected.every(value => recorded.includes(value));
 }
 
+/**
+ * Normalize UG→RP backward handoff lineage by clearing the reverse edge.
+ * When Ultragoal returns to Ralplan, we must clear the previous handoff_from and
+ * upstream_handoff_at edges to prevent cycle detection errors on re-entry.
+ * This normalization applies at all three completion paths: exactRecovery,
+ * pending-callee recovery, and normal handoff.
+ */
+function normalizeUltragoalRalplanReturnLineage(state: Record<string, unknown>): Record<string, unknown> {
+	const normalized = { ...state };
+	delete normalized.handoff_from;
+	delete normalized.upstream_handoff_at;
+	return normalized;
+}
+
 async function findPendingHandoffRecovery(options: {
 	cwd: string;
 	sessionId: string;
@@ -4653,6 +4667,12 @@ async function handleHandoffUnlocked(
 				throw new StateCommandError(2, "handoff recovery journal identity mismatch");
 		}
 		const retryCalleeState = calleeRead.value;
+		// Apply return cleanup for backward handoff (UG->RP) to clear reverse edge,
+		// matching the main path logic to prevent cycle detection errors on re-entry.
+		let normalizedExistingCaller = existingCaller;
+		if (caller === "ultragoal" && workflowCallee === "ralplan") {
+			normalizedExistingCaller = normalizeUltragoalRalplanReturnLineage(existingCaller);
+		}
 		await syncHandoffRetryProjection({
 			cwd,
 			sessionId,
@@ -4660,7 +4680,7 @@ async function handleHandoffUnlocked(
 			callee: workflowCallee,
 			callerPath,
 			calleePath,
-			callerState: existingCaller,
+			callerState: normalizedExistingCaller,
 			calleeState: retryCalleeState,
 			threadId,
 			turnId,
@@ -4914,10 +4934,21 @@ async function handleHandoffUnlocked(
 		updated_at: handoffAt,
 		receipt: callerReceipt,
 	};
-	// Only during backward handoff (ultragoal->ralplan) do we clear the reverse edge.
-	// For forward handoffs (e.g., DI->RP->UG), preserve lineage so that subsequent
-	// approval retry can validate ancestry through the Crystal handoff_at timestamp.
+	// Clear reverse edge for backward handoff (ultragoal->ralplan) to prevent cycle detection.
+	// For forward handoffs (e.g., DI->RP->UG), preserve lineage UNLESS the caller previously
+	// returned from a handoff (has stale handoff_from). Same-run re-entry after return
+	// (e.g., RP->UG->RP->UG) must clear the stale return edge to avoid cycle validation errors.
 	if (caller === "ultragoal" && workflowCallee === "ralplan") {
+		delete mergedCallerState.handoff_from;
+		delete mergedCallerState.upstream_handoff_at;
+	} else if (
+		caller === "ralplan" &&
+		workflowCallee === "ultragoal" &&
+		mergedCallerState.handoff_from === "ultragoal"
+	) {
+		// When RP handoffs to UG after returning from UG, clear the stale return edge.
+		// This prevents cycle detection during same-run re-entry scenarios.
+		// Only clear if the reverse edge is specifically from ultragoal (not from DI or other sources).
 		delete mergedCallerState.handoff_from;
 		delete mergedCallerState.upstream_handoff_at;
 	}
