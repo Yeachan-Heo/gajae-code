@@ -1,3 +1,4 @@
+import * as childProcess from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -65,6 +66,7 @@ type SpawnedChromeProfileKind = Extract<BrowserKind, { kind: "chrome-profile" }>
 
 const browsers = new Map<string, BrowserHandle>();
 const browserOpenPromises = new Map<string, Promise<BrowserHandle>>();
+const deadlineTerminatedBrowsers = new WeakSet<BrowserHandle>();
 
 /**
  * Chrome profile warm-up dirs this module created, keyed by the handle that owns one.
@@ -529,6 +531,31 @@ export async function releaseBrowser(handle: BrowserHandle, opts: { kill: boolea
 	if (handle.refCount === 0) {
 		if (browsers.get(handle.key) === handle) browsers.delete(handle.key);
 		await disposeBrowserHandle(handle, opts);
+	}
+}
+
+/** Deadline fallback: signal only the final-reference Chrome process Puppeteer launched. */
+export function terminateReleasedHeadlessBrowser(handle: BrowserHandle): void {
+	if (handle.kind.kind !== "headless" || handle.refCount !== 0 || deadlineTerminatedBrowsers.has(handle)) return;
+	const proc = handle.browser.process();
+	const pid = proc?.pid;
+	if (!proc || pid === undefined || !Number.isInteger(pid) || pid <= 0 || proc.exitCode != null) return;
+	try {
+		if (process.platform === "win32") {
+			const result = childProcess.spawnSync("taskkill", ["/pid", String(pid), "/T", "/F"], { stdio: "ignore" });
+			if (result.error) throw result.error;
+			if (result.status !== 0) throw new Error(`taskkill exited with status ${result.status}`);
+		} else {
+			// Puppeteer's detached POSIX launch owns a process group rooted at this pid.
+			try {
+				process.kill(-pid, "SIGKILL");
+			} catch {
+				if (!proc.kill("SIGKILL")) return;
+			}
+		}
+		deadlineTerminatedBrowsers.add(handle);
+	} catch (error) {
+		logger.warn("Failed to terminate owned headless browser at disposal deadline", { error: String(error) });
 	}
 }
 

@@ -12,7 +12,13 @@ import {
 	peekDeadTabRecovery,
 	registerDeadTabRecovery,
 } from "./dead-tab-recovery";
-import { type BrowserHandle, type BrowserKindTag, holdBrowser, releaseBrowser } from "./registry";
+import {
+	type BrowserHandle,
+	type BrowserKindTag,
+	holdBrowser,
+	releaseBrowser,
+	terminateReleasedHeadlessBrowser,
+} from "./registry";
 import type {
 	ReadyInfo,
 	RunErrorPayload,
@@ -112,6 +118,33 @@ export interface ReleaseTabOptions {
 }
 
 const tabs = new Map<string, TabSession>();
+const browserReleases = new WeakMap<TabSession, Promise<void>>();
+const pendingBrowserReleases = new Set<TabSession>();
+
+function releaseTabBrowser(tab: TabSession, kill: boolean): Promise<void> {
+	const existing = browserReleases.get(tab);
+	if (existing) return existing;
+	const releasing = releaseBrowser(tab.browser, { kill });
+	browserReleases.set(tab, releasing);
+	if (tab.ownerId) pendingBrowserReleases.add(tab);
+	void releasing.finally(() => pendingBrowserReleases.delete(tab)).catch(() => {});
+	return releasing;
+}
+
+/** Runs synchronously before the session disposal deadline is published. */
+export function expireBrowserReleaseForOwner(ownerId: string | null | undefined): void {
+	if (!ownerId) return;
+	const owned = new Set([...tabs.values(), ...pendingBrowserReleases]);
+	const releasedBrowsers = new Set<BrowserHandle>();
+	for (const tab of owned) {
+		if (tab.ownerId !== ownerId) continue;
+		// Claim the reference even if worker teardown has not reached browser release yet.
+		void releaseTabBrowser(tab, false).catch(() => {});
+		pendingBrowserReleases.delete(tab);
+		releasedBrowsers.add(tab.browser);
+	}
+	for (const browser of releasedBrowsers) terminateReleasedHeadlessBrowser(browser);
+}
 const recoveringTabs = new Map<string, { ownerId: string | undefined; promise: Promise<TabSession> }>();
 let afterWorkerInitializationForTest: ((name: string) => void) | undefined;
 let workerFactoryForTest: (() => Promise<WorkerHandle>) | undefined;
@@ -610,7 +643,7 @@ async function releaseClaimedTab(
 		}
 	} finally {
 		await awaitWithinBudget(
-			Promise.resolve().then(() => releaseBrowser(tab.browser, { kill: opts.kill ?? false })),
+			Promise.resolve().then(() => releaseTabBrowser(tab, opts.kill ?? false)),
 			remainingBudget(deadlineAt),
 			"releaseBrowser",
 		);

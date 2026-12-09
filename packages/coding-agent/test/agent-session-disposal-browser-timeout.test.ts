@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, type Mock, vi } from "bun:test";
+import * as childProcess from "node:child_process";
 import * as path from "node:path";
 import { Agent } from "@gajae-code/agent-core";
 import { getBundledModel } from "@gajae-code/ai";
@@ -9,6 +10,8 @@ import { AuthStorage } from "@gajae-code/coding-agent/session/auth-storage";
 import { SessionManager } from "@gajae-code/coding-agent/session/session-manager";
 import * as tabSupervisor from "@gajae-code/coding-agent/tools/browser/tab-supervisor";
 import { logger, TempDir } from "@gajae-code/utils";
+import type { Browser } from "puppeteer-core";
+import type { BrowserHandle } from "../src/tools/browser/registry";
 
 describe("AgentSession disposal with browser tab release timeout", () => {
 	let tempDir: TempDir;
@@ -35,11 +38,161 @@ describe("AgentSession disposal with browser tab release timeout", () => {
 	});
 
 	afterEach(async () => {
+		vi.useRealTimers();
 		vi.restoreAllMocks();
 		await session.dispose().catch(() => {});
+		tabSupervisor.clearTabsForTest();
 		authStorage.close();
 		tempDir.removeSync();
 	});
+
+	for (const scenario of [
+		"wedged close",
+		"wedged worker",
+		"sdk outer",
+		"already expired",
+		"attached",
+		"connected",
+		"shared",
+		"missing pid",
+	] as const) {
+		it(`expires browser ownership before publishing disposal timeout: ${scenario}`, async () => {
+			releaseTabs.mockRestore();
+			const budget = scenario === "sdk outer" ? 5_000 : scenario === "already expired" ? 0 : 50;
+			const shouldKill = ["wedged close", "wedged worker", "sdk outer", "already expired"].includes(scenario);
+			session.setDisposeTimeoutForTests(budget);
+			const workerDone = Promise.withResolvers<void>();
+			const closeDone = Promise.withResolvers<void>();
+			const started = Promise.withResolvers<void>();
+			const events: string[] = [];
+			const exited = Promise.withResolvers<void>();
+			const exit = vi.spyOn(process, "exit").mockImplementation(() => {
+				events.push("exit");
+				exited.resolve();
+				return undefined as never;
+			});
+			const signal = vi.spyOn(process, "kill").mockImplementation(() => {
+				events.push("kill");
+				return true;
+			});
+			const taskkill = vi.spyOn(childProcess, "spawnSync").mockReturnValue({
+				pid: 1,
+				output: [],
+				stdout: Buffer.alloc(0),
+				stderr: Buffer.alloc(0),
+				status: 0,
+				signal: null,
+			});
+			const childKill = vi.fn(() => true);
+			const disconnect = vi.fn();
+			const close = vi.fn(() => {
+				if (scenario === "wedged close") started.resolve();
+				return closeDone.promise;
+			});
+			const browser = {
+				connected: true,
+				process: () => (scenario === "missing pid" ? null : { pid: 424242, exitCode: null, kill: childKill }),
+				close,
+				disconnect,
+			} as unknown as Browser;
+			const handle: BrowserHandle = {
+				key: `disposal:${scenario}`,
+				kind:
+					scenario === "attached"
+						? { kind: "spawned", path: "/external/browser" }
+						: scenario === "connected"
+							? { kind: "connected", cdpUrl: "http://localhost:9222" }
+							: { kind: "headless", headless: true },
+				browser,
+				pid: 424242,
+				refCount: scenario === "shared" ? 2 : 1,
+				stealth: { browserSession: null, override: null },
+			};
+			const handlers = new Set<(message: { type: string }) => void>();
+			const tab = {
+				name: `disposal:${scenario}`,
+				ownerId: session.sessionManager.getSessionId(),
+				browser: handle,
+				state: "alive",
+				kindTag: handle.kind.kind,
+				pending: new Map(),
+				worker: {
+					send: () =>
+						queueMicrotask(() => {
+							for (const handler of handlers) handler({ type: "closed" });
+						}),
+					onMessage: (handler: (message: { type: string }) => void) => {
+						handlers.add(handler);
+						return () => handlers.delete(handler);
+					},
+					terminate: () => {
+						if (scenario === "wedged close") return Promise.resolve();
+						started.resolve();
+						return workerDone.promise;
+					},
+				},
+			} as unknown as tabSupervisor.TabSession;
+			tabSupervisor.setTabForTest(tab);
+			if (scenario === "shared") {
+				tabSupervisor.setTabForTest({ ...tab, name: "other-owner", ownerId: "other-session" });
+			}
+			vi.useFakeTimers();
+			try {
+				let disposing: Promise<unknown>;
+				if (scenario === "sdk outer") {
+					session.getSdkCommandContextForTests().shutdown();
+					disposing = exited.promise;
+				} else {
+					disposing = session.dispose().catch(error => {
+						events.push("timeout");
+						return error;
+					});
+				}
+				if (scenario !== "already expired") await started.promise;
+				vi.advanceTimersByTime(budget);
+				// These effects must already be synchronous, before the timeout promise publishes.
+				expect(handle.refCount).toBe(scenario === "shared" ? 1 : 0);
+				if (shouldKill) {
+					if (process.platform === "win32") {
+						expect(taskkill).toHaveBeenCalledTimes(1);
+						expect(taskkill).toHaveBeenCalledWith("taskkill", ["/pid", "424242", "/T", "/F"], {
+							stdio: "ignore",
+						});
+					} else {
+						expect(signal).toHaveBeenCalledTimes(1);
+						expect(signal).toHaveBeenCalledWith(-424242, "SIGKILL");
+					}
+					expect(events).toEqual(process.platform === "win32" ? [] : ["kill"]);
+				} else {
+					expect(signal).not.toHaveBeenCalled();
+					expect(taskkill).not.toHaveBeenCalled();
+					expect(childKill).not.toHaveBeenCalled();
+				}
+				if (scenario === "attached" || scenario === "connected") {
+					expect(disconnect).toHaveBeenCalledTimes(1);
+					expect(close).not.toHaveBeenCalled();
+				}
+				const result = await disposing;
+				if (scenario === "sdk outer") expect(exit).toHaveBeenCalledWith(0);
+				else expect(isSessionDisposalIncompleteError(result)).toBe(true);
+				if (shouldKill) {
+					const published = scenario === "sdk outer" ? "exit" : "timeout";
+					expect(events).toEqual(process.platform === "win32" ? [published] : ["kill", published]);
+				}
+			} finally {
+				workerDone.resolve();
+				closeDone.resolve();
+				vi.useRealTimers();
+				await session.awaitDisposeCompletion();
+			}
+			// Normal async release must reuse the emergency claim, not consume another owner's ref.
+			expect(handle.refCount).toBe(scenario === "shared" ? 1 : 0);
+			expect(close).toHaveBeenCalledTimes(
+				scenario === "attached" || scenario === "connected" || scenario === "shared" ? 0 : 1,
+			);
+			if (scenario === "shared") expect(tabSupervisor.getTab("other-owner")).toBeDefined();
+		});
+	}
 
 	it("handles browser tab release timeout gracefully during session dispose", async () => {
 		session.setDisposeTimeoutForTests(50);

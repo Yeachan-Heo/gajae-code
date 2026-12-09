@@ -505,7 +505,7 @@ import {
 	notifyWorkflowGateEmitterChanged,
 } from "../tools/ask-answer-registry";
 import { assertEditableFile } from "../tools/auto-generated-guard";
-import { releaseTabsForOwner } from "../tools/browser/tab-supervisor";
+import { expireBrowserReleaseForOwner, releaseTabsForOwner } from "../tools/browser/tab-supervisor";
 import type { CheckpointState } from "../tools/checkpoint";
 import { githubPermissionIntent } from "../tools/github-side-effect";
 import { outputMeta, wrapToolWithMetaNotice } from "../tools/output-meta";
@@ -13458,7 +13458,10 @@ export class AgentSession {
 			this.#sessionShutdownReason = options.sessionShutdownReason;
 			this.#disposeDeadline = Date.now() + this.#disposeTimeoutMs;
 			this.#disposeDeadlineExpired = Promise.withResolvers<void>();
-			this.#disposeDeadlineTimer = setTimeout(() => this.#disposeDeadlineExpired?.resolve(), this.#disposeTimeoutMs);
+			this.#disposeDeadlineTimer = setTimeout(() => {
+				expireBrowserReleaseForOwner(this.sessionManager.getSessionId());
+				this.#disposeDeadlineExpired?.resolve();
+			}, this.#disposeTimeoutMs);
 			this.#disposeDeadlineTimer.unref?.();
 			this.#abortAdmissionEpoch++;
 			this.#isDisposed = true;
@@ -13515,6 +13518,7 @@ export class AgentSession {
 		const teardown = this.#disposeRunPromise;
 		const deadlineExpired = this.#disposeDeadlineExpired;
 		if (!deadlineExpired || Date.now() >= this.#disposeDeadline) {
+			expireBrowserReleaseForOwner(this.sessionManager.getSessionId());
 			return Promise.reject(new SessionDisposalIncompleteError(this.#disposeActiveStepLabel));
 		}
 		const boundedTeardown = Promise.race([
@@ -13756,7 +13760,9 @@ export class AgentSession {
 		}
 		await awaitDisposeStep("LSP shutdown", shutdownAllLspClients());
 		// F13: release only THIS session's browser tabs on dispose (kill:false → remote
-		// browsers disconnect, headless close gracefully). Scoped by the session id the
+		// browsers disconnect, headless close gracefully until the disposal deadline).
+		// The deadline callback synchronously terminates final-reference owned headless
+		// processes before publishing the timeout. Scoped by the session id the
 		// browser tool tagged tabs with, so other live sessions' tabs are untouched.
 		// No-op when this session opened no tabs. Failure is logged, not thrown.
 		this.#unregisterResourceGc?.();
@@ -19348,10 +19354,10 @@ export class AgentSession {
 			clearContext: () => this.clearContext(),
 			shutdown: async () => {
 				const deadline = Promise.withResolvers<never>();
-				const timer = setTimeout(
-					() => deadline.reject(new Error("SDK shutdown deadline exceeded")),
-					SIGNAL_TEARDOWN_TIMEOUT_MS,
-				);
+				const timer = setTimeout(() => {
+					expireBrowserReleaseForOwner(this.sessionManager.getSessionId());
+					deadline.reject(new Error("SDK shutdown deadline exceeded"));
+				}, SIGNAL_TEARDOWN_TIMEOUT_MS);
 				try {
 					// Bound even admission work that runs before dispose's internal deadline.
 					await Promise.race([this.dispose(), deadline.promise]);
