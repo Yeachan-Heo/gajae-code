@@ -251,6 +251,11 @@ async function returnToPreviousSession(
 	}
 }
 
+function restartTargetsLabel(intent: FreshAuditRestartCleanupIntent): string {
+	const skills = intent.runs === "unknown" ? [] : [...new Set(intent.runs.map(run => run.skill))];
+	return skills.length > 0 ? `live ${skills.join(" and ")} runs` : "superseded runs";
+}
+
 /** Sessions with a restart in flight: a second call would join the same switch and seed it twice. */
 const restartsInFlight = new WeakSet<AgentSession>();
 
@@ -354,12 +359,15 @@ async function restartFromAuditExclusive(
 			const where = await returnToPreviousSession(session, previousSessionFile);
 			// The intent is withdrawn only when the seed can no longer commit: it was never handed to the
 			// session, or the new session is closed and its transcript does not hold it.
+			let pending = "";
 			if (intent) {
 				const closed = session.sessionId === previousSessionId;
 				const neverCommits = !seedSubmitted || (closed && !(await seedIsDurable(intent).catch(() => true)));
 				if (neverCommits) await abandonRestartCleanup(cwd, intent).catch(() => {});
+				else
+					pending = ` The seed may still have reached session ${intent.successorSessionId}; if it did, the previous session's ${restartTargetsLabel(intent)} are closed when either session is next opened, or reported if they changed.`;
 			}
-			throw new Error(`Restart from audit could not seed the new session (${message}). ${where}`);
+			throw new Error(`Restart from audit could not seed the new session (${message}). ${where}${pending}`);
 		}
 		// The seed is on disk despite the error: the restart committed, so finish it.
 		logger.warn("Restart from audit seed persisted despite an error; finishing the restart", { error: message });
@@ -412,8 +420,10 @@ export function renderRestartReport(result: RestartFromAuditResult): string {
 		);
 	}
 	for (const failure of result.failed) {
+		// An unconfirmed run may be a newer one, so only a failed close of the superseded run suggests `--force`.
+		const clear = `gjc state clear --mode ${failure.skill} --session-id ${failure.sessionId}${failure.kind === "close" ? " --force" : ""}`;
 		lines.push(
-			`Could not close live ${failure.skill} run of session ${failure.sessionId}: ${failure.error}. Close it with \`gjc state clear --mode ${failure.skill} --session-id ${failure.sessionId} --force\` if it is stale.`,
+			`Could not close live ${failure.skill} run of session ${failure.sessionId}: ${failure.error}. ${failure.kind === "close" ? `Close it with \`${clear}\` if it is stale.` : `Check it first, and close it with \`${clear}\` only if it is the superseded run.`}`,
 		);
 	}
 	return lines.join("\n");

@@ -19,7 +19,11 @@
 import * as path from "node:path";
 import { logger } from "@gajae-code/utils";
 import { modeStatePath, sessionStateDir } from "../gjc-runtime/session-layout";
-import { runNativeStateCommand, STATE_CLEAR_PRECONDITION_FAILED_STATUS } from "../gjc-runtime/state-runtime";
+import {
+	modeStateDigest,
+	runNativeStateCommand,
+	STATE_CLEAR_PRECONDITION_FAILED_STATUS,
+} from "../gjc-runtime/state-runtime";
 import {
 	readExistingStateForMutation,
 	removeFileAudited,
@@ -58,12 +62,15 @@ export interface SupersedeFailure {
 
 /**
  * A run a restart supersedes, identified by its active entry's `activated_at`
- * stamp. Every state write re-stamps it, so a run written after the restart
- * (a new run, or the old one resumed) no longer matches and is never closed.
+ * stamp and the digest of its mode state file. Every state write re-stamps the
+ * entry and rewrites the mode state, so a run written after the restart (a new
+ * run, or the old one resumed) no longer matches and is never closed.
  */
 export interface SupersedeTarget {
 	skill: SupersededSkill;
 	activatedAt?: string;
+	/** `modeStateDigest` of the run's mode state when the restart began. */
+	stateSha256?: string;
 }
 
 /**
@@ -253,7 +260,8 @@ export async function supersedeActiveWorkflows(
 			});
 			continue;
 		}
-		if (!targets.some(target => target.skill === skill && target.activatedAt === entry.activated_at)) {
+		const target = targets.find(target => target.skill === skill && target.activatedAt === entry.activated_at);
+		if (!target) {
 			if (targets.some(target => target.skill === skill)) {
 				outcome.failed.push({
 					skill,
@@ -266,13 +274,15 @@ export async function supersedeActiveWorkflows(
 			continue;
 		}
 		const phase = entry.phase ? { phase: entry.phase } : {};
-		if (!entry.activated_at) {
-			// Without an activation stamp the clear cannot be bound to this run.
+		if (!entry.activated_at || !target.stateSha256) {
+			// Without both the clear cannot be bound to this run.
 			outcome.failed.push({
 				skill,
 				...phase,
 				sessionId,
-				error: "the run has no activation timestamp, so it cannot be told apart from a later run and was left open; close it if it is the superseded run",
+				error: entry.activated_at
+					? "the run's mode state could not be read when the restart began, so it cannot be told apart from a later run and was left open; close it if it is the superseded run"
+					: "the run has no activation timestamp, so it cannot be told apart from a later run and was left open; close it if it is the superseded run",
 				kind: "unconfirmed",
 			});
 			continue;
@@ -280,7 +290,11 @@ export async function supersedeActiveWorkflows(
 		let error: string | undefined;
 		let changed = false;
 		try {
-			// The clear re-checks the run under the state lock, so one started after this check stays open.
+			// Read before the recorded-clear check, so a write landing in between changes the digest.
+			const current = await modeStateDigest(modeStatePath(cwd, sessionId, skill));
+			const recorded = await clearAlreadyRecorded(cwd, sessionId, skill);
+			// The clear re-checks both under the state lock, so a run started after this check stays
+			// open. An interrupted clear already rewrote the mode state; it is bound to that state.
 			const args = [
 				"clear",
 				"--mode",
@@ -289,8 +303,10 @@ export async function supersedeActiveWorkflows(
 				sessionId,
 				"--expect-activated-at",
 				entry.activated_at,
+				"--expect-state-sha256",
+				recorded ? current : target.stateSha256,
 			];
-			if (await clearAlreadyRecorded(cwd, sessionId, skill)) args.push("--force");
+			if (recorded) args.push("--force");
 			const result = await runNativeStateCommand(args, cwd);
 			changed = result.status === STATE_CLEAR_PRECONDITION_FAILED_STATUS;
 			if (result.status !== 0) error = (result.stderr ?? "").trim() || `exit ${result.status}`;
@@ -298,6 +314,16 @@ export async function supersedeActiveWorkflows(
 			error = caught instanceof Error ? caught.message : String(caught);
 		}
 		if (changed) {
+			if (!(await stillLive(cwd, sessionId, skill))) {
+				// Closed by someone else between the check and the clear.
+				outcome.superseded.push({
+					skill,
+					...phase,
+					sessionId,
+					reason: `already closed before restart from audit ${sourceArtifact} reached it`,
+				});
+				continue;
+			}
 			outcome.failed.push({
 				skill,
 				...phase,
@@ -321,13 +347,47 @@ export async function supersedeActiveWorkflows(
 	return outcome;
 }
 
-function supersedeTargets(live: readonly SkillActiveEntry[]): SupersedeTarget[] {
-	return live
-		.filter(entry => (SUPERSEDED_ON_RESTART as readonly string[]).includes(entry.skill))
-		.map(entry => ({
-			skill: entry.skill as SupersededSkill,
+/**
+ * Mode state digests, taken before the active entries are read: a run written in between then
+ * pairs an old activation stamp with a newer digest only if its own stamp was lost, and otherwise
+ * fails the activation check. A digest that cannot be read is left out, so that run is reported,
+ * never cleared.
+ */
+async function modeStateDigests(cwd: string, sessionId: string): Promise<Map<SupersededSkill, string>> {
+	const digests = new Map<SupersededSkill, string>();
+	for (const skill of SUPERSEDED_ON_RESTART) {
+		const digest = await modeStateDigest(modeStatePath(cwd, sessionId, skill)).catch(() => undefined);
+		if (digest) digests.set(skill, digest);
+	}
+	return digests;
+}
+
+function supersedeTargets(
+	live: readonly SkillActiveEntry[],
+	digests: ReadonlyMap<SupersededSkill, string>,
+): SupersedeTarget[] {
+	const targets: SupersedeTarget[] = [];
+	for (const entry of live) {
+		if (!(SUPERSEDED_ON_RESTART as readonly string[]).includes(entry.skill)) continue;
+		const skill = entry.skill as SupersededSkill;
+		const stateSha256 = digests.get(skill);
+		targets.push({
+			skill,
 			...(entry.activated_at ? { activatedAt: entry.activated_at } : {}),
-		}));
+			...(stateSha256 ? { stateSha256 } : {}),
+		});
+	}
+	return targets;
+}
+
+/** True when the workflow state still shows a live run of `skill`; unreadable state counts as live. */
+async function stillLive(cwd: string, sessionId: string, skill: SupersededSkill): Promise<boolean> {
+	try {
+		const read = await readVisibleSkillActiveStateWithStatus(cwd, sessionId);
+		return read.status === "failed" || listActiveSkills(read.state).some(entry => entry.skill === skill);
+	} catch {
+		return true;
+	}
 }
 
 /** True when the mode state is exactly what `gjc state clear` writes before it retires the active entry. */
@@ -357,9 +417,10 @@ export async function prepareRestartCleanup(input: {
 	// State that cannot be read may hold runs, but none can be identified: record that, never "all".
 	let runs: SupersedeTarget[] | "unknown" = "unknown";
 	try {
+		const digests = await modeStateDigests(cwd, sourceSessionId);
 		const read = await readVisibleSkillActiveStateWithStatus(cwd, sourceSessionId);
 		if (read.status === "absent") return undefined;
-		if (read.status !== "failed") runs = supersedeTargets(listActiveSkills(read.state));
+		if (read.status !== "failed") runs = supersedeTargets(listActiveSkills(read.state), digests);
 	} catch {}
 	const intent: FreshAuditRestartCleanupIntent = {
 		version: 1,

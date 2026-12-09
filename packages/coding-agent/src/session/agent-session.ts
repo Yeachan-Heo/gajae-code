@@ -36422,6 +36422,13 @@ export class AgentSession {
 		messageRole: string,
 	): void {
 		for (const msg of returned) {
+			// Reserved for the runtime's restart seed, whose details later audits read as user requests.
+			if (msg.customType === FRESH_AUDIT_RESTART_MESSAGE_TYPE) {
+				logger.warn("Dropped a before_agent_start message of a type reserved for restart from audit", {
+					customType: msg.customType,
+				});
+				continue;
+			}
 			target.push({
 				role: "custom",
 				customType: msg.customType,

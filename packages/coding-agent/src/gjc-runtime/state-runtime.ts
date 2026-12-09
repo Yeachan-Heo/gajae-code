@@ -12,6 +12,7 @@ import {
 	type CanonicalGjcWorkflowSkill,
 	listActiveSkills,
 	readVisibleSkillActiveState,
+	readVisibleSkillActiveStateWithStatus,
 	syncSkillActiveState,
 } from "../skill-state/active-state";
 import { initialPhaseForSkill } from "../skill-state/initial-phase";
@@ -474,6 +475,28 @@ function stateDirFor(cwd: string, sessionId: string): string {
 function modeStateFile(cwd: string, mode: string, sessionId: string): string {
 	return modeStatePath(cwd, sessionId, mode);
 }
+
+/** `modeStateDigest` of a mode state file that does not exist. */
+export const ABSENT_MODE_STATE_DIGEST = "absent";
+
+/**
+ * SHA-256 of a mode state file's bytes, for `gjc state clear --expect-state-sha256`.
+ * Every write of a mode state changes its bytes, including the workflow runtimes'
+ * own writes that do not stamp a state revision.
+ */
+export async function modeStateDigest(filePath: string): Promise<string> {
+	try {
+		return createHash("sha256")
+			.update(await fs.readFile(filePath))
+			.digest("hex");
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code === "ENOENT") return ABSENT_MODE_STATE_DIGEST;
+		throw error;
+	}
+}
+
+/** Flags that bind `gjc state clear` to the run the caller saw. */
+const CLEAR_PRECONDITION_FLAGS = ["--expect-activated-at", "--expect-state-sha256"] as const;
 
 function activeStateFile(cwd: string, sessionId: string): string {
 	return activeSnapshotPath(cwd, sessionId);
@@ -1774,15 +1797,45 @@ async function handleClear(args: readonly string[], cwd: string): Promise<StateC
 		: undefined;
 	if (hasFlag(args, "--expect-activated-at") && !expectedActivatedAt)
 		throw new StateCommandError(2, "--expect-activated-at requires the activation timestamp of the run to clear");
+	const expectedStateSha256 = hasFlag(args, "--expect-state-sha256")
+		? flagValue(args, "--expect-state-sha256")?.trim()
+		: undefined;
+	if (hasFlag(args, "--expect-state-sha256") && !expectedStateSha256)
+		throw new StateCommandError(
+			2,
+			`--expect-state-sha256 requires the SHA-256 of the mode state to clear, or ${ABSENT_MODE_STATE_DIGEST}`,
+		);
 	return await withWorkflowStateLock(
 		filePath,
 		async () => {
-			// Compared under the lock every write of this mode takes, so a run started after the
-			// caller looked cannot be cleared in its place.
-			if (expectedActivatedAt) {
-				const live = listActiveSkills(await readVisibleSkillActiveState(cwd, sessionId)).find(
-					entry => entry.skill === mode,
+			const existingRead = await readExistingStateForMutation(filePath);
+			if (existingRead.kind === "corrupt" && !forced) {
+				throw new StateCommandError(
+					2,
+					`existing state for ${mode} is corrupt or tampered (${existingRead.error}); use --force to overwrite`,
 				);
+			}
+			// Compared under the lock every write of this mode state takes, so a run started after
+			// the caller looked cannot be cleared in its place. The mode state digest catches a
+			// write whose active entry is stamped only after the lock is released.
+			if (expectedStateSha256) {
+				const actual = await modeStateDigest(filePath);
+				if (actual !== expectedStateSha256) {
+					throw new StateCommandError(
+						STATE_CLEAR_PRECONDITION_FAILED_STATUS,
+						`the ${mode} mode state changed since it was read (sha256 ${actual}, expected ${expectedStateSha256}); left unchanged`,
+					);
+				}
+			}
+			if (expectedActivatedAt) {
+				const read = await readVisibleSkillActiveStateWithStatus(cwd, sessionId);
+				if (read.status === "failed") {
+					throw new StateCommandError(
+						STATE_CLEAR_PRECONDITION_FAILED_STATUS,
+						`the workflow state is unreadable, so the live ${mode} run cannot be confirmed; left unchanged`,
+					);
+				}
+				const live = listActiveSkills(read.state).find(entry => entry.skill === mode);
 				if (live?.activated_at !== expectedActivatedAt) {
 					throw new StateCommandError(
 						STATE_CLEAR_PRECONDITION_FAILED_STATUS,
@@ -1791,13 +1844,6 @@ async function handleClear(args: readonly string[], cwd: string): Promise<StateC
 							: `no live ${mode} run; nothing was cleared`,
 					);
 				}
-			}
-			const existingRead = await readExistingStateForMutation(filePath);
-			if (existingRead.kind === "corrupt" && !forced) {
-				throw new StateCommandError(
-					2,
-					`existing state for ${mode} is corrupt or tampered (${existingRead.error}); use --force to overwrite`,
-				);
 			}
 			if (existingRead.kind === "valid") assertNoFutureWorkflowEnvelope(existingRead.value, mode, `clear ${mode}`);
 			const existing = existingRead.kind === "valid" ? existingRead.value : {};
@@ -5957,6 +6003,10 @@ export async function runNativeStateCommand(args: string[], cwd = process.cwd())
 		cwd = await physicalPathIdentity(cwd);
 		const parsed = classifyStateArgv(args);
 		assertKnownFlags(parsed);
+		if (parsed.effectiveAction !== "clear") {
+			const misplaced = CLEAR_PRECONDITION_FLAGS.find(flag => hasFlag(args, flag));
+			if (misplaced) throw new StateCommandError(2, `${misplaced} applies only to gjc state clear`);
+		}
 		switch (parsed.effectiveAction) {
 			case "read":
 				return await handleRead(args, cwd);

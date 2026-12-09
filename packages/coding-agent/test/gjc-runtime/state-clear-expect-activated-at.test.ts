@@ -2,8 +2,16 @@ import { describe, expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { runNativeStateCommand, STATE_CLEAR_PRECONDITION_FAILED_STATUS } from "../../src/gjc-runtime/state-runtime";
+import { runNativeRalplanCommand } from "../../src/gjc-runtime/ralplan-runtime";
+import { modeStatePath } from "../../src/gjc-runtime/session-layout";
+import {
+	ABSENT_MODE_STATE_DIGEST,
+	modeStateDigest,
+	runNativeStateCommand,
+	STATE_CLEAR_PRECONDITION_FAILED_STATUS,
+} from "../../src/gjc-runtime/state-runtime";
 import * as stateWriter from "../../src/gjc-runtime/state-writer";
+import * as activeStateModule from "../../src/skill-state/active-state";
 import { listActiveSkills, readVisibleSkillActiveState } from "../../src/skill-state/active-state";
 
 const SESSION_ID = "expect-activated-at-session";
@@ -43,7 +51,7 @@ async function liveActivatedAt(cwd: string): Promise<string | undefined> {
 	return entry?.activated_at;
 }
 
-function clear(cwd: string, expected?: string) {
+function clear(cwd: string, expected?: string, stateSha256?: string) {
 	return runNativeStateCommand(
 		[
 			"clear",
@@ -52,6 +60,7 @@ function clear(cwd: string, expected?: string) {
 			"--session-id",
 			SESSION_ID,
 			...(expected === undefined ? [] : ["--expect-activated-at", expected]),
+			...(stateSha256 === undefined ? [] : ["--expect-state-sha256", stateSha256]),
 		],
 		cwd,
 	);
@@ -108,6 +117,74 @@ describe("gjc state clear --expect-activated-at", () => {
 			} finally {
 				spy.mockRestore();
 			}
+		});
+	});
+
+	it("leaves a run whose mode state was rewritten before its active entry was stamped", async () => {
+		await withTempCwd(async cwd => {
+			const first = await startRalplan(cwd);
+			const statePath = modeStatePath(cwd, SESSION_ID, "ralplan");
+			const firstDigest = await modeStateDigest(statePath);
+			// `gjc ralplan` writes its mode state under the lock and stamps the active entry only after
+			// releasing it; hold the stamp back so the clear runs in between.
+			const sync = spyOn(activeStateModule, "syncSkillActiveState").mockResolvedValue(undefined);
+			try {
+				const seeded = await runNativeRalplanCommand(["--session-id", SESSION_ID, "a newer plan"], cwd);
+				expect(seeded.status).toBe(0);
+			} finally {
+				sync.mockRestore();
+			}
+			const newer = await fs.readFile(statePath, "utf-8");
+			expect(await modeStateDigest(statePath)).not.toBe(firstDigest);
+			expect(await liveActivatedAt(cwd)).toBe(first);
+
+			const result = await clear(cwd, first, firstDigest);
+			expect(result.status).toBe(STATE_CLEAR_PRECONDITION_FAILED_STATUS);
+			expect(result.stderr).toContain("mode state changed since it was read");
+			expect(await fs.readFile(statePath, "utf-8")).toBe(newer);
+			expect(await liveActivatedAt(cwd)).toBe(first);
+		});
+	});
+
+	it("clears when the mode state is the one the caller read", async () => {
+		await withTempCwd(async cwd => {
+			const activatedAt = await startRalplan(cwd);
+			const digest = await modeStateDigest(modeStatePath(cwd, SESSION_ID, "ralplan"));
+			expect((await clear(cwd, activatedAt, digest)).status).toBe(0);
+			expect(await liveActivatedAt(cwd)).toBeUndefined();
+		});
+	});
+
+	it("binds an absent mode state too", async () => {
+		await withTempCwd(async cwd => {
+			const activatedAt = await startRalplan(cwd);
+			const result = await clear(cwd, activatedAt, ABSENT_MODE_STATE_DIGEST);
+			expect(result.status).toBe(STATE_CLEAR_PRECONDITION_FAILED_STATUS);
+			expect(await liveActivatedAt(cwd)).toBe(activatedAt);
+		});
+	});
+
+	it("accepts the expectations only on clear", async () => {
+		await withTempCwd(async cwd => {
+			for (const flag of ["--expect-activated-at", "--expect-state-sha256"]) {
+				const result = await runNativeStateCommand(
+					[
+						"write",
+						"--mode",
+						"ralplan",
+						"--session-id",
+						SESSION_ID,
+						flag,
+						"x",
+						"--input",
+						JSON.stringify({ active: true, current_phase: "planner" }),
+					],
+					cwd,
+				);
+				expect(result.status).toBe(2);
+				expect(result.stderr).toContain(`${flag} applies only to gjc state clear`);
+			}
+			expect(await liveActivatedAt(cwd)).toBeUndefined();
 		});
 	});
 

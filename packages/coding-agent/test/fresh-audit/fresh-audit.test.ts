@@ -28,6 +28,7 @@ import {
 	FRESH_AUDIT_RESTART_CLEANUP_ENTRY_TYPE,
 	FRESH_AUDIT_RESTART_WARNING_MESSAGE_TYPE,
 	type FreshAuditRestartCleanup,
+	renderRestartReport,
 	restartFromAudit,
 	restartFromAuditArtifact,
 } from "../../src/fresh-audit/restart";
@@ -38,9 +39,10 @@ import {
 	restartCleanupIntentPath,
 	supersedeActiveWorkflows,
 } from "../../src/fresh-audit/restart-cleanup";
+import { runNativeRalplanCommand } from "../../src/gjc-runtime/ralplan-runtime";
 import { modeStatePath } from "../../src/gjc-runtime/session-layout";
 import * as stateRuntimeModule from "../../src/gjc-runtime/state-runtime";
-import { runNativeStateCommand } from "../../src/gjc-runtime/state-runtime";
+import { modeStateDigest, runNativeStateCommand } from "../../src/gjc-runtime/state-runtime";
 import { ArtifactProtocolHandler } from "../../src/internal-urls/artifact-protocol";
 import type { InternalUrl } from "../../src/internal-urls/types";
 import { AgentRegistry } from "../../src/registry/agent-registry";
@@ -1396,6 +1398,67 @@ describe("restart cleanup interrupted by a crash", () => {
 		expect(await liveSkills(sourceId)).toEqual(["ralplan"]);
 	}, 30_000);
 
+	it("leaves a run open whose mode state a workflow rewrote before stamping its active entry", async () => {
+		const runNative = stateRuntimeModule.runNativeStateCommand;
+		const statePath = modeStatePath(cwd, sourceId, "ralplan");
+		const activatedAt = async () =>
+			listActiveSkills(await readVisibleSkillActiveState(cwd, sourceId)).find(entry => entry.skill === "ralplan")
+				?.activated_at;
+		const before = await activatedAt();
+		expect(before).toBeDefined();
+		let newer: string | undefined;
+		vi.spyOn(stateRuntimeModule, "runNativeStateCommand").mockImplementation(async (args, commandCwd) => {
+			if (newer === undefined && args[0] === "clear") {
+				// `gjc ralplan` starts a newer run: its mode state lands, its active entry stamp not yet.
+				const sync = vi.spyOn(activeStateModule, "syncSkillActiveState").mockResolvedValue(undefined);
+				try {
+					expect((await runNativeRalplanCommand(["--session-id", sourceId, "a newer plan"], cwd)).status).toBe(0);
+				} finally {
+					sync.mockRestore();
+				}
+				newer = await Bun.file(statePath).text();
+				// The newer run's stamp has not landed: only the mode state digest can tell them apart.
+				expect(await activatedAt()).toBe(before);
+			}
+			return runNative(args, commandCwd);
+		});
+		const restarted = await restartFromAuditArtifact(own.session, artifact);
+		vi.restoreAllMocks();
+		expect(newer).toBeDefined();
+		expect(restarted?.superseded).toEqual([]);
+		expect(restarted?.failed).toEqual([
+			expect.objectContaining({
+				skill: "ralplan",
+				kind: "unconfirmed",
+				error: expect.stringContaining("mode state changed since it was read"),
+			}),
+		]);
+		expect(await Bun.file(statePath).text()).toBe(newer!);
+		const report = renderRestartReport(restarted!);
+		expect(report).toContain("only if it is the superseded run");
+		expect(report).not.toContain("--force");
+	}, 30_000);
+
+	it("reports a run closed elsewhere between the target check and the clear as closed", async () => {
+		const runNative = stateRuntimeModule.runNativeStateCommand;
+		let closed = false;
+		vi.spyOn(stateRuntimeModule, "runNativeStateCommand").mockImplementation(async (args, commandCwd) => {
+			if (!closed && args[0] === "clear") {
+				closed = true;
+				expect((await runNative(["clear", "--mode", "ralplan", "--session-id", sourceId], cwd)).status).toBe(0);
+			}
+			return runNative(args, commandCwd);
+		});
+		const restarted = await restartFromAuditArtifact(own.session, artifact);
+		vi.restoreAllMocks();
+		expect(closed).toBe(true);
+		expect(restarted?.failed).toEqual([]);
+		expect(restarted?.superseded).toEqual([
+			expect.objectContaining({ skill: "ralplan", reason: expect.stringContaining("already closed") }),
+		]);
+		expect(await liveSkills(sourceId)).toEqual([]);
+	}, 30_000);
+
 	it("does not clear newly created runs when the cleanup intent could not capture original targets", async () => {
 		// The state cannot be read when the restart records its targets.
 		vi.spyOn(activeStateModule, "readVisibleSkillActiveStateWithStatus").mockRejectedValueOnce(
@@ -1735,9 +1798,11 @@ describe("supersedeActiveWorkflows", () => {
 			const state = (await Bun.file(file).json()) as Record<string, unknown>;
 			// Looks cleared, but its stamped checksum covers the active envelope.
 			await Bun.write(file, JSON.stringify({ ...state, active: false, current_phase: "complete" }));
+			const stateSha256 = await modeStateDigest(file);
 			const targets = listActiveSkills(await readVisibleSkillActiveState(cwd, sessionId)).map(entry => ({
 				skill: entry.skill as "ralplan",
 				activatedAt: entry.activated_at,
+				stateSha256,
 			}));
 			expect(targets.map(target => target.skill)).toEqual(["ralplan"]);
 			const clears = vi.spyOn(stateRuntimeModule, "runNativeStateCommand");

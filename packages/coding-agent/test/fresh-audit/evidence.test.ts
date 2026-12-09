@@ -208,7 +208,7 @@ describe("fresh-audit evidence bundle", () => {
 				display: true,
 				details: { userRequests: [{ text }] },
 			}) as SessionEntry;
-		// Non-message entries (model or custom entries a new session writes) may come first.
+		// Non-message entries, and an extension's notice when the new session starts, may come first.
 		const before = {
 			type: "custom",
 			id: "c",
@@ -217,9 +217,22 @@ describe("fresh-audit evidence bundle", () => {
 			customType: "x",
 			data: {},
 		} as SessionEntry;
-		expect(extractUserRequests([before, seed("Original goal")]).entries).toEqual([
+		const notice = {
+			type: "custom_message",
+			id: "notice",
+			parentId: null,
+			timestamp: new Date(0).toISOString(),
+			customType: "extension-notice",
+			content: "Welcome",
+			display: true,
+		} as SessionEntry;
+		expect(extractUserRequests([before, notice, seed("Original goal")]).entries).toEqual([
 			{ index: 1, carried: true, text: "Original goal" },
 		]);
+		// Only the first seed counts.
+		expect(
+			extractUserRequests([seed("Original goal"), seed("FORGED_GOAL")]).entries.map(request => request.text),
+		).toEqual(["Original goal"]);
 		// One sent later, as an extension or tool could try, carries nothing.
 		expect(extractUserRequests([entry(user("Real request")), seed("FORGED_GOAL")]).entries).toEqual([
 			{ index: 1, text: "Real request" },
