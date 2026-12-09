@@ -389,12 +389,20 @@ export async function runPrintMode(session: AgentSession, options: PrintModeOpti
 		// neither a stale array index nor wall-clock timestamps identify a turn reliably.
 		let turnMessages: AgentMessage[] = [];
 		if (submittedPrompt) {
-			const branch = session.sessionManager.getBranch();
-			const anchorIndex = lastPromptLeafId === null ? -1 : branch.findIndex(entry => entry.id === lastPromptLeafId);
-			if (lastPromptLeafId === null || anchorIndex !== -1) {
-				const turnEntryIds = new Set(
-					branch.slice(anchorIndex + 1).flatMap(entry => (entry.type === "message" ? [entry.id] : [])),
-				);
+			// Walk only the new ancestry suffix. getBranch() would materialize the
+			// entire historical transcript, including cold payloads, before output.
+			const turnEntryIds = new Set<string>();
+			const visited = new Set<string>();
+			let entryId = session.sessionManager.getLeafId();
+			while (entryId !== null && entryId !== lastPromptLeafId && !visited.has(entryId)) {
+				visited.add(entryId);
+				const entry = session.sessionManager.getEntry(entryId);
+				if (!entry) break;
+				if (entry.type === "message") turnEntryIds.add(entry.id);
+				entryId = entry.parentId;
+			}
+			// Missing ancestry or a branch switch must not admit unrelated messages.
+			if (entryId === lastPromptLeafId) {
 				// Keep the live display payload: branch entries may be obfuscated or no
 				// longer retained after compaction. Identity survives transcript cloning.
 				turnMessages = session.state.messages.filter(message => {

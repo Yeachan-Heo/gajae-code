@@ -83,6 +83,7 @@ function createMockSession(
 			getCwd: () => import.meta.dir,
 			getLeafId: () => manager.getLeafId(),
 			getBranch: () => manager.getBranch(),
+			getEntry: (id: string) => manager.getEntry(id),
 			appendMessage: manager.appendMessage.bind(manager),
 			appendCompaction: manager.appendCompaction.bind(manager),
 			buildSessionContext: () => manager.buildSessionContext(),
@@ -162,6 +163,7 @@ function createPrintModeTrackingSession(
 			getCwd: () => import.meta.dir,
 			getLeafId: () => manager.getLeafId(),
 			getBranch: () => manager.getBranch(),
+			getEntry: (id: string) => manager.getEntry(id),
 		},
 		extensionRunner: undefined,
 		setSlashCommands,
@@ -402,6 +404,30 @@ describe("Print mode", () => {
 		expect(process.exitCode).toBe(1);
 		expect(stdoutOutput.join("")).toBe("");
 	});
+	it("selects the completed turn without materializing pre-prompt history", async () => {
+		const stdoutOutput: string[] = [];
+		installImmediateStdoutMock(stdoutOutput);
+		installImmediateStderrMock([]);
+		const session = createMockSession(Array.from({ length: 1000 }, () => makeAssistantMessage()));
+		const anchorId = session.sessionManager.getLeafId();
+		const turnIds: string[] = [];
+		session.prompt = async () => {
+			const answer = makeAssistantMessage({ content: [{ type: "text", text: "current answer" }] });
+			turnIds.push(session.sessionManager.appendMessage(answer));
+			turnIds.push(session.sessionManager.appendCompaction("history", undefined, turnIds[0], 1));
+			session.state.messages = session.sessionManager.buildSessionContext().messages;
+		};
+		const branchSpy = vi.spyOn(session.sessionManager, "getBranch");
+		const entrySpy = vi.spyOn(session.sessionManager, "getEntry");
+
+		await runPrintMode(session, { mode: "text", initialMessage: "task" });
+
+		expect(stdoutOutput.join("")).toBe("current answer\n");
+		expect(process.exitCode).toBe(0);
+		expect(branchSpy).not.toHaveBeenCalled();
+		expect(entrySpy.mock.calls.map(([id]) => id)).toEqual([...turnIds].reverse());
+		expect(entrySpy).not.toHaveBeenCalledWith(anchorId);
+	});
 	it("keeps the current assistant when the wall clock moves backwards during compaction", async () => {
 		const clock = vi.spyOn(Date, "now").mockReturnValue(1000);
 		const stdoutOutput: string[] = [];
@@ -434,6 +460,7 @@ describe("Print mode", () => {
 		session.prompt = async () => {
 			session.state.messages.push(makeAssistantMessage({ content: [{ type: "text", text: "unrelated branch" }] }));
 			vi.spyOn(session.sessionManager, "getBranch").mockReturnValue([]);
+			vi.spyOn(session.sessionManager, "getLeafId").mockReturnValue("missing-entry");
 		};
 
 		await runPrintMode(session, { mode: "text", initialMessage: "task" });
