@@ -19,6 +19,7 @@ export * from "./providers/claude-code-version";
 export type * from "./providers/cursor";
 export * from "./providers/gitlab-duo";
 export type * from "./providers/google";
+export * from "./providers/google-interactions";
 export type * from "./providers/google-vertex";
 export * from "./providers/kimi";
 export * from "./providers/mock";
@@ -45,6 +46,7 @@ export * from "./utils/discovery";
 export * from "./utils/event-stream";
 export * from "./utils/fallback-transport";
 export * from "./utils/oauth";
+export type { GoogleAiUltraClient } from "./utils/oauth/google-ai-ultra";
 export type {
 	OAuthCredentials,
 	OAuthLoginOptions,

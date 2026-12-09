@@ -435,6 +435,8 @@ import { shutdownAll as shutdownAllLspClients } from "../lsp/client";
 import { resolveMemoryBackendId } from "../memory-backend/resolve";
 import { createMemoryBackendService } from "../memory-backend/service";
 import type { MemoryBackend } from "../memory-backend/types";
+import { applyGpt62OverlayToSystemPrompt } from "../model-overlays/gpt-6-2-astra-sol";
+import { isGpt62Model } from "../model-overlays/gpt-6-2-astra-sol/model-matchers";
 import {
 	BrokerWorkflowGateEmitter,
 	FileGateStore,
@@ -1740,7 +1742,7 @@ function isStatuslessTypedOverloadFacts(facts: TransportFailureFacts | undefined
 // Deterministic auth/request/model diagnostics must surface even when a provider
 // labels the failure with a transient code.
 const TERMINAL_ERROR_MESSAGE =
-	/unauthorized|forbidden|authentication_error|permission_error|permission denied|invalid api key|invalid_request_error|invalid request|bad request|bad_request|validation_error|unprocessable|payload too large|payment required|insufficient_quota|insufficient credits|missing required (parameter|field)|invalid schema|invalid tool_choice|unsupported (parameter|value|model)|model_not_found|no such model|unknown model|does not (exist|support)|request was aborted|request aborted|the user aborted/i;
+	/unauthorized|forbidden|authentication_error|permission_error|permission denied|invalid api key|invalid_request_error|invalid request|bad request|bad_request|validation_error|unprocessable|payload too large|payment required|insufficient_quota|insufficient credits|missing required (parameter|field)|invalid schema|invalid tool_choice|unsupported (parameter|value|model)|model_not_found|no such model|unknown model|does not (exist|support)|request was aborted|request aborted|the user aborted|daily limit reached for|is not available on the google ai ultra plan/i;
 
 function isTerminalCodexProviderFailure(message: AssistantMessage): boolean {
 	if (message.api !== "openai-codex-responses") return false;
@@ -16645,6 +16647,57 @@ export class AgentSession {
 		}
 	}
 
+	/**
+	 * Prepare volatile context and hindsight for continuation. Re-checks preflight
+	 * cancellation after every await so a preparation abandoned by the preflight race
+	 * never mutates the transcript after the abort.
+	 */
+	async #prepareContinuationMessages(
+		generation: number,
+		preflightSignal: AbortSignal,
+	): Promise<{
+		hindsightRecall: string | undefined;
+		hindsightState: HindsightSessionState | undefined;
+	}> {
+		const volatileProjectContextMessage = await this.#buildVolatileProjectContextMessage();
+		this.#throwIfPromptPreflightCancelled(generation, preflightSignal);
+		if (!this.#isLatestRetainedEphemeralCopy(volatileProjectContextMessage)) {
+			this.agent.appendMessage(volatileProjectContextMessage);
+		}
+		const untrustedMcpServerInstructionsMessage = this.#buildUntrustedMcpServerInstructionsMessage();
+		if (
+			untrustedMcpServerInstructionsMessage &&
+			!this.#isLatestRetainedEphemeralCopy(untrustedMcpServerInstructionsMessage)
+		) {
+			this.agent.appendMessage(untrustedMcpServerInstructionsMessage);
+		}
+		const hindsightState = this.getHindsightSessionState();
+		await hindsightState?.maybeRecallOnAgentStart();
+		this.#throwIfPromptPreflightCancelled(generation, preflightSignal);
+		let hindsightRecall = hindsightState?.getRecallSnippetForInjection();
+		if (hindsightRecall) {
+			const messages = this.agent.state.messages;
+			const lastUserIndex = messages.findLastIndex(message => message.role === "user");
+			if (lastUserIndex !== -1) {
+				this.agent.replaceMessages([
+					...messages.slice(0, lastUserIndex),
+					{
+						role: "custom",
+						customType: "hindsight-recall",
+						content: hindsightRecall,
+						display: false,
+						attribution: "agent",
+						timestamp: Date.now(),
+					},
+					...messages.slice(lastUserIndex),
+				]);
+			} else {
+				hindsightRecall = undefined;
+			}
+		}
+		return { hindsightRecall, hindsightState };
+	}
+
 	/** Main startup calls this exactly once, after a strict open returned `kind: "opened"`. */
 	async continuePersistedHistory(): Promise<void> {
 		this.#assertTranscriptAcceptsTurn();
@@ -16655,55 +16708,43 @@ export class AgentSession {
 		if (!canContinuePersistedHistory(this.agent.state.messages)) {
 			throw new Error("Cannot continue from persisted message history");
 		}
-		await this.#awaitStartupTurnBarrier();
+		// Agent.continue creates its controller synchronously at loop entry. Until
+		// then, abort() must cancel this preparation through the session's existing
+		// preflight signal rather than being lost against an idle agent.
+		const generation = this.#promptGeneration;
+		const preflightSignal = this.#promptPreflightAbortController.signal;
+		await this.#awaitPromptPreflight(generation, preflightSignal, this.#awaitStartupTurnBarrier(preflightSignal));
 		if (this.#sessionAdmissionClosed || this.#isDisposed) throw this.#sessionAdmissionBusyError();
-		await this.#withSessionAdmission("prompt", async () => {
-			const ownershipGate = this.#sessionOwnershipTurnGate();
-			if (ownershipGate) await ownershipGate;
-		});
+		await this.#withSessionAdmission(
+			"prompt",
+			async () => {
+				const ownershipGate = this.#sessionOwnershipTurnGate();
+				if (ownershipGate) await ownershipGate;
+			},
+			preflightSignal,
+		);
+		this.#throwIfPromptPreflightCancelled(generation, preflightSignal);
 		const inFlightPrompt = this.#beginInFlight();
 		let hindsightRecall: string | undefined;
 		let continuationSdkRunToken: string | undefined;
 		try {
-			const volatileProjectContextMessage = await this.#buildVolatileProjectContextMessage();
-			if (!this.#isLatestRetainedEphemeralCopy(volatileProjectContextMessage)) {
-				this.agent.appendMessage(volatileProjectContextMessage);
-			}
-			const untrustedMcpServerInstructionsMessage = this.#buildUntrustedMcpServerInstructionsMessage();
-			if (
-				untrustedMcpServerInstructionsMessage &&
-				!this.#isLatestRetainedEphemeralCopy(untrustedMcpServerInstructionsMessage)
-			) {
-				this.agent.appendMessage(untrustedMcpServerInstructionsMessage);
-			}
-			const hindsightState = this.getHindsightSessionState();
-			await hindsightState?.maybeRecallOnAgentStart();
-			hindsightRecall = hindsightState?.getRecallSnippetForInjection();
-			if (hindsightRecall) {
-				const messages = this.agent.state.messages;
-				const lastUserIndex = messages.findLastIndex(message => message.role === "user");
-				if (lastUserIndex !== -1) {
-					this.agent.replaceMessages([
-						...messages.slice(0, lastUserIndex),
-						{
-							role: "custom",
-							customType: "hindsight-recall",
-							content: hindsightRecall,
-							display: false,
-							attribution: "agent",
-							timestamp: Date.now(),
-						},
-						...messages.slice(lastUserIndex),
-					]);
-				} else {
-					hindsightRecall = undefined;
-				}
-			}
+			// Race the entire preparation (volatile context, hindsight) against the preflight signal.
+			// If abort occurs during preparation, the signal is checked before Agent.continue.
+			const preparedState = await this.#awaitPromptPreflight(
+				generation,
+				preflightSignal,
+				this.#prepareContinuationMessages(generation, preflightSignal),
+			);
+			hindsightRecall = preparedState.hindsightRecall;
+			const hindsightState = preparedState.hindsightState;
 			// Re-check after the awaited preparation: a handoff can engage during the
 			// volatile-context/hindsight awaits above and this would otherwise start a
 			// turn against the session being handed off.
 			this.#assertExternalSessionIngress();
 			if (this.#eagerDelegationDirty) throw new Error("Session delegation is not ready");
+			// A queued microtask can abort after the helper's final check but before
+			// this continuation resumes. Keep this check adjacent to run admission.
+			this.#throwIfPromptPreflightCancelled(generation, preflightSignal);
 			await this.agent.continue({
 				...this.#managedFallbackPromptOptions(),
 				onRunAccepted: (handle: AttemptRunHandle) => {
@@ -16719,6 +16760,12 @@ export class AgentSession {
 				},
 			});
 			if (continuationSdkRunToken === undefined) await this.#waitForPostPromptRecovery();
+		} catch (error) {
+			if (isPromptPreflightCancelledError(error)) {
+				const hindsightState = this.getHindsightSessionState();
+				hindsightState?.invalidateOutstandingRecall();
+			}
+			throw error;
 		} finally {
 			await this.#settleEndedInFlight(
 				inFlightPrompt,
@@ -18911,6 +18958,25 @@ export class AgentSession {
 						}
 					} else {
 						this.agent.setSystemPrompt(beforeAgentStartSystemPrompt);
+					}
+					// Non-target sessions must not read overlay context or tool metadata.
+					const overlayModel = this.agent.state.model;
+					if (overlayModel && isGpt62Model(overlayModel)) {
+						const currentPrompt = this.agent.state.systemPrompt;
+						// Both extension metadata and registry kind use the SDK's canonical
+						// taskDepth/parentTaskPrefix/currentAgentType classification.
+						const sessionKind =
+							this.#extensionRunner?.createContext().sessionMetadata?.kind ??
+							this.#agentRegistry?.get(this.#agentId ?? "")?.kind;
+						const withOverlay = applyGpt62OverlayToSystemPrompt(
+							currentPrompt,
+							overlayModel,
+							sessionKind ? sessionKind === "sub" : this.taskDepth > 0,
+							this.getActiveToolNames(),
+						);
+						if (withOverlay !== currentPrompt) {
+							this.agent.setSystemPrompt(withOverlay);
+						}
 					}
 					const fileMentions = extractFileMentions(effectivePrompt);
 					if (fileMentions.length > 0) {
