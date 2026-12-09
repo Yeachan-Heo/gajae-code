@@ -3210,4 +3210,114 @@ describe("gjc state handoff regression: lineage cleanup (#8330)", () => {
 			expect(ugAfterRetry.upstream_handoff_at).toBeUndefined();
 		});
 	});
+
+	it("defect 1: writes normalized caller state during UG->RP handoff", async () => {
+		await withTempCwd(async cwd => {
+			const sessionId = TEST_SESSION_ID;
+			const ugPath = modeStatePath(cwd, sessionId, "ultragoal");
+			const rpPath = modeStatePath(cwd, sessionId, "ralplan");
+
+			// Simulate state where UG has stale reverse edge from earlier RP->UG handoff
+			const ugHandoffAt = "2024-01-01T00:00:00Z";
+			await writeJson(ugPath, {
+				skill: "ultragoal",
+				version: WORKFLOW_STATE_VERSION,
+				active: true,
+				current_phase: "executing",
+				handoff_from: "ralplan", // stale reverse edge
+				upstream_handoff_at: ugHandoffAt,
+			});
+
+			await writeJson(rpPath, {
+				skill: "ralplan",
+				version: WORKFLOW_STATE_VERSION,
+				active: true,
+				current_phase: "planning",
+			});
+
+			// Perform UG->RP handoff
+			const handoffResult = await runNativeStateCommand(
+				["handoff", "--mode", "ultragoal", "--to", "ralplan", "--json"],
+				cwd,
+			);
+			expect(handoffResult.status, handoffResult.stderr).toBe(0);
+
+			// Verify the on-disk UG state has stale reverse edges cleared
+			const ugAfterHandoff = (await readJson(ugPath))!;
+			expect(ugAfterHandoff.active).toBe(false);
+			expect(ugAfterHandoff.current_phase).toBe("handoff");
+			expect(ugAfterHandoff.handoff_to).toBe("ralplan");
+			expect(ugAfterHandoff.handoff_from).toBeUndefined();
+			expect(ugAfterHandoff.upstream_handoff_at).toBeUndefined();
+		});
+	});
+
+	it("defect 2: skips lineage validation for authenticated RP->UG retry", async () => {
+		await withTempCwd(async cwd => {
+			const sessionId = TEST_SESSION_ID;
+			const diPath = modeStatePath(cwd, sessionId, "deep-interview");
+			const rpPath = modeStatePath(cwd, sessionId, "ralplan");
+			const ugPath = modeStatePath(cwd, sessionId, "ultragoal");
+
+			// Initialize DI -> RP -> UG handoff sequence
+			const rpUgHandoffAt = "2024-01-01T00:00:00Z";
+
+			// DI: published and approved
+			await writeJson(diPath, {
+				skill: "deep-interview",
+				version: WORKFLOW_STATE_VERSION,
+				active: false,
+				current_phase: "handoff",
+				handoff_to: "ralplan",
+				handoff_at: "2024-01-01T00:00:00Z",
+			});
+
+			// RP: active, with handoff_from ultragoal (from earlier return)
+			await writeJson(rpPath, {
+				skill: "ralplan",
+				version: WORKFLOW_STATE_VERSION,
+				active: true,
+				current_phase: "final",
+				handoff_from: "ultragoal",
+				handoff_at: rpUgHandoffAt,
+				upstream_handoff_at: "2024-01-01T00:00:00Z",
+			});
+
+			// UG: active (after callee write), with new handoff_at matching RP
+			await writeJson(ugPath, {
+				skill: "ultragoal",
+				version: WORKFLOW_STATE_VERSION,
+				active: true,
+				current_phase: "executing",
+				handoff_from: "ralplan",
+				handoff_at: rpUgHandoffAt,
+			});
+
+			// Create pending RP->UG journal to signal authenticated retry
+			const journalsDir = path.join(sessionStateDir(cwd, sessionId), "transactions");
+			await fs.mkdir(journalsDir, { recursive: true });
+			const rpUgMutationId = `ralplan:handoff:ultragoal:${rpUgHandoffAt}`;
+			const journalPath = path.join(journalsDir, `${rpUgMutationId}.json`);
+			await writeJson(journalPath, {
+				mutation_id: rpUgMutationId,
+				caller: "ralplan",
+				callee: "ultragoal",
+				status: "pending",
+				steps: ["callee-mode-state", "active-state"],
+				caller_path: rpPath,
+				callee_path: ugPath,
+				active_path: activeSnapshotPath(cwd, sessionId),
+				handoff_at: rpUgHandoffAt,
+			});
+
+			// Verify that approve-execution works despite UG being active
+			// (it should recognize the pending journal and not fail lineage validation)
+			const approvalResult = await runNativeRalplanCommand(
+				["approve-execution", "--session-id", sessionId, "--json"],
+				cwd,
+			);
+			// Should succeed because the pending journal authenticates the retry
+			expect(approvalResult.status, approvalResult.stderr).toBe(0);
+		});
+	});
 });

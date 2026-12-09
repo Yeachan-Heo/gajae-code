@@ -2176,13 +2176,66 @@ export async function executionApprovalLineage(
 			// not a stale ancestor upstream_handoff_at preserved from earlier in the lineage chain
 			// (e.g., from DI->RP->UG->RP flow, use UG->RP handoff_at, not DI->RP upstream_handoff_at)
 			const expectedHandoffAt = current.value.handoff_at;
-			if (
-				ultragoalRead.value.active !== false ||
-				ultragoalRead.value.current_phase !== "handoff" ||
-				ultragoalRead.value.handoff_to !== stage ||
-				ultragoalRead.value.handoff_at !== expectedHandoffAt
-			)
-				throw new StateCommandError(2, "execution approval cannot authenticate Ultragoal approval lineage");
+
+			// Detect and authenticate pending RP->UG handoff journal for same-run retry.
+			// When a retry occurs after the callee write (UG becomes active with new handoff_at),
+			// skip return-lineage validation for authenticated journals.
+			let isAuthenticatedRetry = false;
+			if (ultragoalRead.value.active !== false && ultragoalRead.value.handoff_at === expectedHandoffAt) {
+				// UG is active - this indicates a possible same-run retry after callee write.
+				// Check for pending RP->UG handoff journal that authenticates this retry.
+				const ralplanPath = modeStateFile(cwd, "ralplan", sessionId);
+				const activePath = activeStateFile(cwd, sessionId);
+				const transactionsDir = path.join(sessionStateDir(cwd, sessionId), "transactions");
+				let names: string[] = [];
+				try {
+					names = await fs.readdir(transactionsDir);
+				} catch (error) {
+					if (!((error as NodeJS.ErrnoException).code === "ENOENT")) throw error;
+				}
+				for (const name of names.filter(entry => entry.endsWith(".json")).sort()) {
+					const journalPath = path.join(transactionsDir, name);
+					let parsed: unknown;
+					try {
+						parsed = JSON.parse(await fs.readFile(journalPath, "utf-8"));
+					} catch {
+						continue;
+					}
+					if (!isPlainObject(parsed) || parsed.status !== "pending") continue;
+					if (parsed.caller !== "ralplan" || parsed.callee !== "ultragoal") continue;
+					// Verify journal paths match (handling alias-era journal paths #7562)
+					if (
+						!(await handoffJournalPathsMatch(
+							parsed as Record<string, unknown>,
+							ralplanPath,
+							ultragoalPath,
+							activePath,
+						))
+					)
+						continue;
+					const journalHandoffAt = typeof parsed.handoff_at === "string" ? parsed.handoff_at : "";
+					const mutationIdPattern = `ralplan:handoff:ultragoal:${expectedHandoffAt}`;
+					if (
+						typeof parsed.mutation_id === "string" &&
+						parsed.mutation_id === mutationIdPattern &&
+						journalHandoffAt === expectedHandoffAt
+					) {
+						isAuthenticatedRetry = true;
+						break;
+					}
+				}
+			}
+
+			// Skip return-lineage validation only for authenticated retries
+			if (!isAuthenticatedRetry) {
+				if (
+					ultragoalRead.value.active !== false ||
+					ultragoalRead.value.current_phase !== "handoff" ||
+					ultragoalRead.value.handoff_to !== stage ||
+					ultragoalRead.value.handoff_at !== expectedHandoffAt
+				)
+					throw new StateCommandError(2, "execution approval cannot authenticate Ultragoal approval lineage");
+			}
 			return "ordinary";
 		}
 		if (!(await hasCurrentDeepInterviewHandoff(cwd, sessionId, "ralplan", current.value))) return "ordinary";
@@ -4686,6 +4739,46 @@ async function handleHandoffUnlocked(
 			turnId,
 			handoffAt: retryAt,
 		});
+		// Persist the normalized caller state to the canonical mode-state file.
+		// This ensures the stale reverse edge (handoff_from: ralplan for UG->RP) is cleared
+		// in the on-disk ultragoal state, preventing cycle detection errors on re-entry.
+		if (caller === "ultragoal" && workflowCallee === "ralplan") {
+			const callerReceiptForWrite = isPlainObject(normalizedExistingCaller.receipt)
+				? normalizedExistingCaller.receipt
+				: undefined;
+			const mergedNormalizedCaller: Record<string, unknown> = {
+				...normalizedExistingCaller,
+				skill: caller,
+				version: WORKFLOW_STATE_VERSION,
+				active: normalizedExistingCaller.active,
+				current_phase: normalizedExistingCaller.current_phase,
+				handoff_to: normalizedExistingCaller.handoff_to,
+				handoff_at: retryAt,
+				updated_at: retryAt,
+				...(callerReceiptForWrite ? { receipt: callerReceiptForWrite } : {}),
+			};
+			await writeJsonAtomic(cwd, callerPath, mergedNormalizedCaller, "handoff", {
+				sessionId,
+				skill: caller,
+				mutationId: retryMutationId,
+				force: callerReceiptForRetry?.forced === true,
+				fromPhase: typeof existingCaller.current_phase === "string" ? existingCaller.current_phase : undefined,
+				toPhase:
+					typeof normalizedExistingCaller.current_phase === "string"
+						? normalizedExistingCaller.current_phase
+						: undefined,
+				lockHeld: options.callerLockHeld,
+			});
+			if (retryJournal && retryJournal.status === "pending") {
+				const journalSteps = new Set(
+					(retryJournal.steps ?? []).filter((step): step is string => typeof step === "string"),
+				);
+				if (!journalSteps.has("caller-mode-state")) {
+					journalSteps.add("caller-mode-state");
+					await updateWorkflowTransactionJournal(cwd, sessionId, retryMutationId, { steps: [...journalSteps] });
+				}
+			}
+		}
 		if (retryJournal?.status === "pending") {
 			const steps = new Set((retryJournal.steps ?? []).filter((step): step is string => typeof step === "string"));
 			steps.add("callee-mode-state");
