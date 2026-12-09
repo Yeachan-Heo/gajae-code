@@ -2,6 +2,57 @@
 
 ## [Unreleased]
 
+## [0.22.5] - 2026-12-07
+
+### Changed
+
+- `pruneFileLock` answers `in_use` with the new code `proc_hides_processes` for a `/proc` mounted with `hidepid=`/`subset=pid`, which it previously reported as `process_list_unreadable`. `process_list_unreadable` now means only that the process list could not be read.
+
+### Removed
+
+- Removed hashline-related test fixtures and native binding declarations for hashline edit mode.
+
+## [0.22.4] - 2026-12-04
+
+### Added
+
+- `pruneFileLock(path, minAgeMs, companionPath?, timeoutMs?, markGraceMs?)` removes a lock sidecar in two calls, after a companion file such as its holder record. A sidecar qualifies only when it records an absolute path at which nothing exists, no lock handle holds it, and it was last claimed at least `minAgeMs` ago. Both are checked again while holding the sidecar's lock, after rechecking under it that the path still names the locked file.
+  - The first call on a qualifying sidecar marks it for removal (mode 0640, modification time untouched) and reports `marked`.
+  - A later call removes the companion and then the sidecar once the mark is at least `markGraceMs` old (default one day: the wall clock now less the sidecar's change time, so a clock stepped forward or a file server whose clock lags shortens it), and reports `removed`. Within the grace it reports `recent`.
+  - A marked sidecar that no longer qualifies (its recorded file is back, or it was claimed within `minAgeMs`) has its mark cleared under the lock and reports `kept` or `recent`.
+  - It also reports `held`, `absent`, `kept` or `in_use` (below), or the usual `unavailable`, `timed_out` and `failed`. `timeoutMs` bounds the caller's wait.
+  - Before removing, it lists the open descriptors of every other process of this user (`/proc` on Linux, matching each descriptor's `fdinfo` inode number against the one its own `fdinfo` shows for the sidecar before any `stat` that would reach the file's filesystem; libproc on macOS). It does so without holding the sidecar's lock but with its descriptor still open, then locks that descriptor again and removes the sidecar only if the path still names it, it is unchanged, and its recorded file is still gone; otherwise it reports `held`, `absent`, `recent` or `kept`. If one holds the sidecar, or one cannot be read, it reports `in_use` and keeps the sidecar and its mark, with a `code` saying why: `open_elsewhere`, `process_list_unreadable`, `process_unreadable`, `descriptor_unreadable` or `gjc_unreadable`. Processes of other users, Apple platform binaries, and on Linux zombies and exiting processes are skipped, and so are non-dumpable processes, ones running with other user or group ids than the caller and ones holding capabilities the caller lacks, unless named `gjc` or `bun` (or `gjc-…`, `bun-…`).
+  - Every acquire from before the mark refuses a sidecar with group or other permission bits before it locks, so none of them can lock a marked sidecar, whatever happens to the pruning process. One that opened the path before the mark and has not locked yet still holds its descriptor, which the scan sees. Not covered: such an acquire in another PID namespace than the prune or on another host reaching this one's files through a file server not recognised by name, a renamed non-dumpable, other-id or capability-holding one (Linux), or one that denied debugger attachment (macOS); only one without the post-lock recheck below keeps a lock on a removed file.
+  - A prune that cannot trust what it sees neither marks nor removes and reports `in_use`: on Linux outside the host's initial PID namespace (a container, told by `/proc/self/ns/pid`; `nested_pid_namespace`), and wherever the sidecar's directory is not on a local filesystem it trusts (`non_local_filesystem`): on Linux ext2/3/4, XFS, Btrfs, tmpfs, F2FS, ZFS or bcachefs, on macOS APFS or HFS+ mounted local. Network, FUSE, 9p, overlay, FAT/exFAT and unknown filesystems are refused, since an opener on another host is invisible to the scan and a file server's clock sets the mark's age. The sidecar's own filesystem is checked again from its descriptor once locked. It also refuses while this host runs a file server (`file_server_running`): a process named `nfsd`, `smbd`, `ksmbd` (or a `ksmbd:` thread), `afpd`, `ganesha.nfsd` or `AppleFileServer`, or the in-kernel NFS server reporting threads; an unreadable process list, or a `/proc` mounted to hide processes (`hidepid=` other than `0`/`off`, or `subset=pid`), answers `process_list_unreadable`.
+
+### Changed
+
+- `tryAcquireFileLock` checks after locking that the path still names the file it locked, and opens the path again when a prune removed the file in between. With every acquirer making that check, a removal cannot split one lock between two holders; an acquirer from before this change does not make it. Given a `companionPath` (the record a holder writes once locked), it retries a held lock with no such file for about 30 ms, the moment a prune holds the lock before removing the sidecar. A successful acquire refreshes the sidecar's modification time, which a prune reads as its last claim.
+- `tryAcquireFileLock` and `probeFileLock` accept a sidecar a prune marked for removal (mode 0640) and refuse every other group or other permission bit as before. An acquire clears the mark once it holds the lock, and fails if it cannot.
+
+### Fixed
+
+- The exact file replacement (`exactReplacePath`, `exactReplaceRetained`) no longer waits without limit for the destination's lock. A holder that keeps it, such as a peer stopped inside a locked transcript append, makes the replacement wait at most about 2 s, after which it fails with the retryable `destination_busy` before renaming anything; a lock call that keeps being interrupted (EINTR, as a FUSE filesystem can answer) counts against the same 2 s, and so does one in the managed transcript lock behind `transcript_busy`. On macOS a session transcript write that hits it is a busy transcript, as `transcript_busy` is on Linux: it does not stop the session from saving, and the next write tries again. Each refused write removes its staged copy of the transcript and its cleanup receipt, so repeated contention does not leave transcript-sized copies behind.
+
+## [0.22.3] - 2026-11-28
+
+### Fixed
+
+- Windows exact-replace-retained binary update now requests READ_CONTROL access on both file handles, enabling GetSecurityInfo() to verify ownership-only ACL enforcement. Without READ_CONTROL, GetSecurityInfo() returned acl_unavailable on every real Windows update, blocking all retained installations with "acl_unavailable" status. (#6096)
+
+- ast_edit and ast_grep trim surrounding whitespace on a raw path, and a literalPath value is kept so a resolved directory name that ends in a space is not rewritten onto a sibling.
+
+- On Linux, a full rewrite of a managed session transcript (for example a compaction) and another process's append to the same transcript no longer overlap. Previously an append that landed while the rewrite was being swapped in could be reported saved and yet be missing from the transcript; its bytes survived only in a `.gjc-managed-replace-*` recovery file. Both now hold an exclusive lock on the transcript across their check and their write or swap. A writer that keeps holding the transcript makes the other wait at most about 2 s, after which it fails with the retryable `transcript_busy`. An append whose file changed after it wrote, and a rewrite whose result no longer checks out after the swap, report `identity_changed_after_write`, distinct from the `identity_mismatch` refusal before writing; a failed check of the names after the swap reports `io_error`.
+- This covers local filesystems with `flock` and atomic rename exchange (ext4, xfs, btrfs, tmpfs). It does not cover mounts without rename flags or usable `flock` (NFS, 9p such as WSL `/mnt/c`, some FUSE filesystems), which keep the previous unserialized behaviour, or an older gjc that takes no lock.
+
+- PTY cancel and timeout now reap setsid descendants that double-fork out of the process group, including descendants adopted by a Linux init or child subreaper.
+
+## [0.22.2] - 2026-11-25
+
+### Added
+
+- `tryAcquireFileLock(path, timeoutMs?)`, `probeFileLock(path, timeoutMs?)` and the `FileLock` handle: a non-blocking, kernel-backed exclusive lock on a sidecar file, using an open-file-description lock on Linux and `flock` on macOS. The kernel releases the lock when its holder exits or is killed, and the descriptor is close-on-exec, so spawned children never keep it. The probe reports `free`, `held` or `unknown` with a read-lock query and never takes the lock. Acquire and probe run off the JS thread, and a time budget (default 2 s, clamped to 1-60000 ms) bounds how long the caller waits; past it they answer `timed_out`, while a call stuck in a stalled filesystem keeps its thread until the filesystem answers. `release()` and garbage collection close the descriptor synchronously, with no budget. Only `ENOLCK`, `ENOTSUP`/`EOPNOTSUPP` and an unsupported platform report `unavailable`. A symlinked, non-regular, foreign-owned, group- or other-accessible or multiply-linked sidecar, and every other error, reports `failed`. Every target other than Linux and macOS, Windows included, reports `unavailable` for now. Nothing uses the lock yet.
+
 ## [0.22.1] - 2026-11-24
 
 ### Fixed

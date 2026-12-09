@@ -2,12 +2,15 @@
  * The per-manager claim set and the release table of the single-owner design (§2.5), driven through
  * real SessionManager rotations and real claims in the test preload's isolated home.
  */
-import { afterEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fsSync from "node:fs";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { FileLockAcquireStatus, FileLockProbeState, probeFileLock, tryAcquireFileLock } from "@gajae-code/natives";
+import { logger } from "@gajae-code/utils";
 import {
+	attemptSessionClaim,
 	SessionClaimSet,
 	SessionWriteWithoutClaimError,
 	sessionClaimSetOf,
@@ -16,12 +19,16 @@ import { type SessionDestination, SessionManager } from "../../src/session/sessi
 import {
 	claimSessionOwner,
 	probeSessionOwner,
+	recordSessionTranscript,
 	resetSessionOwnershipForTests,
 	SESSION_OWNERSHIP_COUNTERS,
+	SessionHeldError,
 	type SessionOwnerClaim,
 	SessionOwnershipTestHooks,
 	sessionOwnersDirectory,
 	sessionOwnershipCounters,
+	sessionOwnershipFailOpenNotice,
+	setSessionOwnershipNoticeSink,
 } from "../../src/session/session-ownership";
 import {
 	FileSessionStorage,
@@ -190,44 +197,6 @@ describe.if(supported)("the claim set's release table (design §2.5)", () => {
 		expect(await held(id)).toBe(false);
 	});
 
-	it("cold-sidecar manager swap of one session: the claim moves, and the old manager's close unlocks nothing", async () => {
-		const previous = await persisted();
-		const id = previous.manager.getSessionId();
-		previous.claims.add(await claim(id));
-		const successor = await SessionManager.open(previous.manager.getSessionFile()!, previous.destination);
-		managers.push(successor);
-		const successorClaims = sessionClaimSetOf(successor);
-		previous.claims.moveTo(successorClaims);
-		expect(previous.claims.sessionIds).toEqual([]);
-		await previous.manager.close();
-		expect(await held(id)).toBe(true);
-		expect(successorClaims.sessionIds).toEqual([id]);
-		await successor.close();
-		expect(await held(id)).toBe(false);
-	});
-
-	it("swap to a fork's manager: the predecessor is released once moved, unless a deferred hold keeps it", async () => {
-		const previous = await persisted();
-		const predecessor = previous.manager.getSessionId();
-		previous.claims.add(await claim(predecessor));
-		const fork = await persisted("managed", previous);
-		fork.claims.add(await claim(fork.manager.getSessionId()));
-		previous.claims.moveTo(fork.claims);
-		expect(await held(predecessor)).toBe(false);
-		expect(fork.claims.sessionIds).toEqual([fork.manager.getSessionId()]);
-
-		const held2 = await persisted("managed", previous);
-		const heldId = held2.manager.getSessionId();
-		held2.claims.add(await claim(heldId));
-		const finalization = Promise.withResolvers<void>();
-		held2.claims.holdUntil(heldId, finalization.promise);
-		held2.claims.moveTo(fork.claims);
-		expect(await held(heldId)).toBe(true);
-		finalization.resolve();
-		await finalization.promise;
-		expect(await held(heldId)).toBe(false);
-	});
-
 	it("deferred owner shutdown: the predecessor waits for finalization, at most the cap", async () => {
 		const { manager, claims } = await persisted();
 		const predecessor = manager.getSessionId();
@@ -314,6 +283,16 @@ async function explicitWithFault(fault: CloseFault) {
 }
 
 describe.if(supported)("the claim set on every close path", () => {
+	it("a manager dropped after a retryable close failure keeps its claim until its retry owner closes it", async () => {
+		const { manager, id } = await explicitWithFault("retryable_once");
+		await expect(manager.close()).rejects.toThrow();
+		expect(await held(id)).toBe(true);
+		manager.retryCloseInBackground();
+		const deadline = Date.now() + 10_000;
+		while ((await held(id)) && Date.now() < deadline) await Bun.sleep(20);
+		expect(await held(id)).toBe(false);
+	});
+
 	for (const method of ["closeStrict", "flushAndCloseStrict"] as const) {
 		it(`${method}: closed and close_unknown release the claims`, async () => {
 			const closed = await explicitWithFault("none");
@@ -390,6 +369,36 @@ describe.if(supported)("claim-set guards and the rotating methods' settle", () =
 		expect(claims.sessionIds).toEqual([]);
 	});
 
+	it("a re-attempt that lands after the manager left its session releases it and records no claim", async () => {
+		SessionOwnershipTestHooks.mode = "enforce";
+		const gate = Promise.withResolvers<void>();
+		SessionOwnershipTestHooks.lockBackend = {
+			tryAcquire: async (sidecar, timeoutMs) => {
+				await gate.promise;
+				return tryAcquireFileLock(sidecar, timeoutMs);
+			},
+			probe: probeFileLock,
+		};
+		const set = new SessionClaimSet();
+		try {
+			set.bind("left-a");
+			// Enforce re-attempts a held session at every turn, with no backoff.
+			set.noteOutcome("left-a", { status: "held" });
+			const reclaim = set.reclaimCurrent();
+			set.bind("current-b");
+			gate.resolve();
+			expect(await reclaim).toEqual({ status: "none" });
+			expect(await held("left-a")).toBe(false);
+			set.bind("left-a");
+			expect(await set.settled()).toBeUndefined();
+		} finally {
+			gate.resolve();
+			set.releaseAll();
+			delete SessionOwnershipTestHooks.mode;
+			delete SessionOwnershipTestHooks.lockBackend;
+		}
+	});
+
 	it("setSessionFile settles on its own: the predecessor is released once the switch returns", async () => {
 		const other = await persisted();
 		const otherFile = other.manager.getSessionFile()!;
@@ -414,6 +423,7 @@ describe.if(supported)("claim-set guards and the rotating methods' settle", () =
 describe("missed-release signals", () => {
 	it("counts an id change outside any transition, only when ownership is on", () => {
 		const count = () => sessionOwnershipCounters().bind_outside_transition;
+		SessionOwnershipTestHooks.mode = "off";
 		const off = new SessionClaimSet();
 		off.bind("a");
 		off.bind("b");
@@ -437,6 +447,7 @@ describe("missed-release signals", () => {
 
 	it.if(supported)("counts a target staged outside any transition, only when ownership is on", async () => {
 		const count = () => sessionOwnershipCounters().target_staged_outside_transition;
+		SessionOwnershipTestHooks.mode = "off";
 		const off = new SessionClaimSet();
 		off.bind("staged-current");
 		off.add(await claim("staged-off"));
@@ -483,15 +494,18 @@ describe("missed-release signals", () => {
 	});
 });
 
-describe("the detector before the first bind", () => {
-	it("checks a named id against the mode read now, and stays silent with no id to check", () => {
-		const count = () => sessionOwnershipCounters().session_write_without_claim;
-		const set = new SessionClaimSet();
-		// Ownership off (the default): nothing is counted, bound or not.
-		set.checkWrite("pre-bind", "fork-id");
-		expect(count()).toBe(0);
+describe("the detector uses the mode its factory read", () => {
+	it("checks a named id before the first bind and the bound id after it, under one mode", () => {
+		// No claim was attempted for these ids, so nothing explains the writes.
+		const count = () => sessionOwnershipCounters().write_without_claim;
+		// Ownership off: nothing is counted, bound or not, whatever the mode is later.
+		SessionOwnershipTestHooks.mode = "off";
+		const off = new SessionClaimSet();
 		SessionOwnershipTestHooks.mode = "observe";
 		try {
+			off.checkWrite("pre-bind", "fork-id");
+			expect(count()).toBe(0);
+			const set = new SessionClaimSet();
 			set.checkWrite("no id");
 			expect(count()).toBe(0);
 			set.checkWrite("pre-bind", "fork-id");
@@ -499,7 +513,7 @@ describe("the detector before the first bind", () => {
 			SessionOwnershipTestHooks.strictWriteDetection = true;
 			expect(() => set.checkWrite("pre-bind", "fork-id")).toThrow(SessionWriteWithoutClaimError);
 			delete SessionOwnershipTestHooks.strictWriteDetection;
-			// Once bound, the mode the bind read applies, as before.
+			// A settings change after the factory does not change the manager's mode.
 			set.bind("fork-id");
 			SessionOwnershipTestHooks.mode = "off";
 			set.checkWrite("bound");
@@ -508,6 +522,171 @@ describe("the detector before the first bind", () => {
 			delete SessionOwnershipTestHooks.mode;
 			delete SessionOwnershipTestHooks.strictWriteDetection;
 		}
+	});
+});
+
+describe("enforce's write gate inside a transition", () => {
+	const enforce = { surface: "terminal", mode: "enforce" } as const;
+
+	it("refuses the id that was current when the outermost transition opened; the rotation's target passes", () => {
+		SessionOwnershipTestHooks.mode = "enforce";
+		const set = new SessionClaimSet(enforce);
+		try {
+			set.bind("entry");
+			set.noteOutcome("entry", { status: "held" });
+			{
+				using _outer = set.transition();
+				using _inner = set.transition();
+				expect(() => set.refuseWriteIfRefused()).toThrow(SessionHeldError);
+				expect(() => set.checkWrite("compaction")).toThrow(SessionHeldError);
+				// The target's claim lands held inside the transition: the transition's own, as before.
+				set.noteOutcome("target", { status: "held" });
+				expect(set.refuseWriteIfRefused("target")).toBeUndefined();
+				set.bind("target");
+				expect(set.refuseWriteIfRefused()).toBeUndefined();
+				expect(() => set.refuseWriteIfRefused("entry")).toThrow(SessionHeldError);
+			}
+			// Once the transition ends the target's outcome is refused like any other.
+			expect(() => set.refuseWriteIfRefused()).toThrow(SessionHeldError);
+		} finally {
+			// Synchronously, so the refusals' queued re-attempts find the set closed and claim nothing.
+			set.releaseAll();
+			delete SessionOwnershipTestHooks.mode;
+		}
+	});
+
+	it("refuses the entry id when its outcome turns held after the transition opened", () => {
+		SessionOwnershipTestHooks.mode = "enforce";
+		const set = new SessionClaimSet(enforce);
+		try {
+			set.bind("entry");
+			set.noteOutcome("entry", { status: "none", skipped: "timed_out" });
+			using _transition = set.transition();
+			expect(set.refuseWriteIfRefused()).toBeUndefined();
+			// A re-attempt already in flight when the transition opened lands held.
+			set.noteOutcome("entry", { status: "held" });
+			expect(() => set.refuseWriteIfRefused()).toThrow(SessionHeldError);
+		} finally {
+			set.releaseAll();
+			delete SessionOwnershipTestHooks.mode;
+		}
+	});
+
+	it("observe refuses nothing, inside a transition or outside it", () => {
+		SessionOwnershipTestHooks.mode = "observe";
+		const set = new SessionClaimSet({ surface: "terminal", mode: "observe" });
+		try {
+			set.bind("entry");
+			set.noteOutcome("entry", { status: "held" });
+			expect(set.refuseWriteIfRefused()).toBeUndefined();
+			using _transition = set.transition();
+			expect(set.refuseWriteIfRefused()).toBeUndefined();
+		} finally {
+			set.releaseAll();
+			delete SessionOwnershipTestHooks.mode;
+		}
+	});
+});
+
+describe.if(supported)("the detector after a claim that did not lock", () => {
+	it("is quiet for a fail-open or failed claim, and still counts a session held elsewhere", async () => {
+		const count = () => sessionOwnershipCounters().write_while_held + sessionOwnershipCounters().write_without_claim;
+		// A failed claim first: an `unavailable` answer latches, and later claims would not ask again.
+		const answers = [FileLockAcquireStatus.Failed, FileLockAcquireStatus.Unavailable];
+		SessionOwnershipTestHooks.mode = "observe";
+		SessionOwnershipTestHooks.lockBackend = {
+			tryAcquire: async () => ({ status: answers.shift() ?? FileLockAcquireStatus.Held, code: "ENOLCK" }),
+			probe: async () => ({ state: FileLockProbeState.Free }),
+		};
+		try {
+			const outcomes: string[] = [];
+			for (const id of ["failed", "fail-open"]) {
+				const set = new SessionClaimSet();
+				outcomes.push(await set.claim(id));
+				set.bind(id);
+				set.checkWrite("managed append");
+				set.checkWrite("rewrite", id);
+			}
+			expect(outcomes).toEqual(["failed", "none"]);
+			expect(count()).toBe(0);
+			// A session another process holds is the case the detector exists for: still counted.
+			resetSessionOwnershipForTests();
+			answers.splice(0, answers.length, FileLockAcquireStatus.Held);
+			const held = new SessionClaimSet();
+			expect(await held.claim("held")).toBe("held");
+			held.bind("held");
+			held.checkWrite("managed append");
+			expect(sessionOwnershipCounters()).toMatchObject({ write_while_held: 1, write_without_claim: 0 });
+		} finally {
+			delete SessionOwnershipTestHooks.mode;
+			delete SessionOwnershipTestHooks.lockBackend;
+		}
+	});
+});
+
+describe.if(supported)("the sidecar's transcript record", () => {
+	it("names the transcript a claimed write goes to, so a prune can tell when it is gone", async () => {
+		const { manager } = await persisted();
+		const sidecar = path.join(sessionOwnersDirectory(), `${manager.getSessionId()}.session-owner`);
+		expect(await sessionClaimSetOf(manager).settled()).toBe("claimed");
+		manager.appendMessage(user("third"));
+		await manager.flush();
+		expect(await fs.readFile(sidecar, "utf8")).toBe(manager.getSessionFile()!);
+	});
+
+	// The first write creates the transcript after its own pre-write check, which can only record a
+	// file that already names the session: the record must land once that write is on disk.
+	it.each(["managed", "explicit"] as const)("is written after a %s session's one and only write", async kind => {
+		const { cwd, destination } = await workspace(kind);
+		const manager = SessionManager.create(cwd, destination);
+		managers.push(manager);
+		expect(await sessionClaimSetOf(manager).settled()).toBe("claimed");
+		const sidecar = path.join(sessionOwnersDirectory(), `${manager.getSessionId()}.session-owner`);
+		manager.appendMessage(user("only"));
+		await manager.ensureOnDisk();
+		expect(await fs.readFile(sidecar, "utf8")).toBe(manager.getSessionFile()!);
+	});
+
+	it("follows a move at once, with no write after it", async () => {
+		const { manager, cwd } = await persisted();
+		const sidecar = path.join(sessionOwnersDirectory(), `${manager.getSessionId()}.session-owner`);
+		expect(await sessionClaimSetOf(manager).settled()).toBe("claimed");
+		manager.appendMessage(user("recorded"));
+		await manager.flush();
+		const before = manager.getSessionFile()!;
+		expect(await fs.readFile(sidecar, "utf8")).toBe(before);
+		await fs.mkdir(path.join(cwd, "moved"));
+		await manager.moveTo(path.join(cwd, "moved"));
+		expect(manager.getSessionFile()).not.toBe(before);
+		expect(await fs.readFile(sidecar, "utf8")).toBe(manager.getSessionFile()!);
+	});
+
+	it("records only a file whose header names the session, and tries a failing path once", async () => {
+		const { manager, root } = await persisted();
+		const id = manager.getSessionId();
+		const sidecar = path.join(sessionOwnersDirectory(), `${id}.session-owner`);
+		const claim = await claimSessionOwner(id, { surface: "terminal" });
+		if (claim.status !== "claimed") throw new Error("expected a shared claim");
+		const header = (sessionId: string) => `${JSON.stringify({ type: "session", id: sessionId })}\n`;
+		const other = path.join(root, "other.jsonl");
+		await fs.writeFile(other, header("another-session"));
+		const before = await fs.readFile(sidecar, "utf8");
+		recordSessionTranscript(claim.claim, other);
+		expect(await fs.readFile(sidecar, "utf8")).toBe(before);
+
+		const warn = vi.spyOn(logger, "warn").mockImplementation(() => {});
+		const elsewhere = path.join(root, "elsewhere.jsonl");
+		await fs.writeFile(elsewhere, header(id));
+		await fs.chmod(sidecar, 0o400);
+		try {
+			recordSessionTranscript(claim.claim, elsewhere);
+			recordSessionTranscript(claim.claim, elsewhere);
+		} finally {
+			await fs.chmod(sidecar, 0o600);
+			claim.claim.release();
+		}
+		expect(warn.mock.calls.filter(([message]) => String(message).includes("record its transcript"))).toHaveLength(1);
+		warn.mockRestore();
 	});
 });
 
@@ -562,7 +741,7 @@ describe("the identity helper", () => {
 	});
 });
 
-describe("with ownership off (the default)", () => {
+describe("with ownership off", () => {
 	it("a full session lifecycle makes no claim, no lock call and no owners directory", async () => {
 		const home = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "gjc-claim-set-off-")));
 		roots.push(home);
@@ -570,6 +749,7 @@ describe("with ownership off (the default)", () => {
 		const lockCalls: string[] = [];
 		const exitListeners = process.listenerCount("exit");
 		SessionOwnershipTestHooks.homeOverride = home;
+		SessionOwnershipTestHooks.mode = "off";
 		SessionOwnershipTestHooks.lockBackend = {
 			tryAcquire: async sidecar => {
 				lockCalls.push(`acquire ${sidecar}`);
@@ -607,7 +787,82 @@ describe("with ownership off (the default)", () => {
 			expect(process.listenerCount("exit")).toBe(exitListeners);
 		} finally {
 			SessionOwnershipTestHooks.homeOverride = preloadHome;
+			delete SessionOwnershipTestHooks.mode;
 			delete SessionOwnershipTestHooks.lockBackend;
 		}
+	});
+});
+
+describe("the fail-open notice", () => {
+	const failing = (code: string, status = FileLockAcquireStatus.Unavailable) => ({
+		tryAcquire: async () => ({ status, code }),
+		probe: async () => ({ state: FileLockProbeState.Free }),
+	});
+	const enforce = { surface: "terminal", mode: "enforce" } as const;
+	let preloadHome: string | undefined;
+	let written: string[];
+
+	beforeEach(async () => {
+		const home = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "gjc-fail-open-notice-")));
+		roots.push(home);
+		preloadHome = SessionOwnershipTestHooks.homeOverride;
+		SessionOwnershipTestHooks.homeOverride = home;
+		written = [];
+		vi.spyOn(process.stderr, "write").mockImplementation(chunk => {
+			written.push(String(chunk));
+			return true;
+		});
+	});
+
+	afterEach(() => {
+		SessionOwnershipTestHooks.homeOverride = preloadHome;
+		delete SessionOwnershipTestHooks.lockBackend;
+		delete SessionOwnershipTestHooks.mode;
+		vi.restoreAllMocks();
+	});
+
+	it("is shown once per process under enforce, through the TUI's sink once it registers", async () => {
+		SessionOwnershipTestHooks.lockBackend = failing("ENOLCK");
+		const shown: string[] = [];
+		expect(await attemptSessionClaim(enforce, "first")).toEqual({ status: "none", skipped: "unavailable" });
+		await attemptSessionClaim(enforce, "second");
+		// A terminal claim holds the notice for the TUI instead of writing over its screen.
+		expect(written).toEqual([]);
+		setSessionOwnershipNoticeSink(message => shown.push(message));
+		await attemptSessionClaim(enforce, "third");
+		expect(shown).toEqual([sessionOwnershipFailOpenNotice("unavailable", "ENOLCK")]);
+		expect(shown[0]).toContain("Sessions open as before.");
+	});
+
+	it("goes to stderr on other surfaces, and is quiet in observe and off", async () => {
+		SessionOwnershipTestHooks.lockBackend = failing("ENOLCK");
+		await attemptSessionClaim({ surface: "print", mode: "observe" }, "observed");
+		await attemptSessionClaim({ surface: "print", mode: "off" }, "off");
+		expect(written).toEqual([]);
+		await attemptSessionClaim({ surface: "print", mode: "enforce" }, "enforced");
+		expect(written).toEqual([`warning: ${sessionOwnershipFailOpenNotice("unavailable", "ENOLCK")}\n`]);
+	});
+
+	it("is shown once per install on an unsupported platform", async () => {
+		SessionOwnershipTestHooks.lockBackend = failing("unsupported_platform");
+		const notice = `warning: ${sessionOwnershipFailOpenNotice("unavailable", "unsupported_platform")}\n`;
+		await attemptSessionClaim({ surface: "print", mode: "enforce" }, "first-process");
+		expect(written).toEqual([notice]);
+		// A later process of the same install: its registry starts over, the marker stays.
+		resetSessionOwnershipForTests();
+		SessionOwnershipTestHooks.lockBackend = failing("unsupported_platform");
+		await attemptSessionClaim({ surface: "print", mode: "enforce" }, "second-process");
+		expect(written).toEqual([notice]);
+	});
+
+	it("leaves a turn start's timed-out re-attempt to the turn's own notice", async () => {
+		SessionOwnershipTestHooks.lockBackend = failing("timed_out", FileLockAcquireStatus.TimedOut);
+		const shown: string[] = [];
+		setSessionOwnershipNoticeSink(message => shown.push(message));
+		const again = await attemptSessionClaim(enforce, "stalled", { status: "none", skipped: "timed_out" });
+		expect(again).toEqual({ status: "none", skipped: "timed_out" });
+		expect(shown).toEqual([]);
+		await attemptSessionClaim(enforce, "stalled-open");
+		expect(shown).toEqual([sessionOwnershipFailOpenNotice("timed_out", "timed_out")]);
 	});
 });

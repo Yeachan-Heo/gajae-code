@@ -15,6 +15,7 @@
  */
 
 import type { Context, Message, Tool } from "@gajae-code/ai";
+import { carryThinkingPrefixInvalidated } from "@gajae-code/ai/core";
 import { normalizeTools } from "./agent-loop";
 import type { AgentContext } from "./types";
 
@@ -307,7 +308,7 @@ export class AppendOnlyContextManager {
 
 		const newMsgs = messagesToSync.slice(this.#lastSyncCount);
 		for (const msg of newMsgs) {
-			this.log.append(cloneJson(msg));
+			this.log.append(cloneMessage(msg));
 		}
 
 		this.#lastSyncCount = messagesToSync.length;
@@ -318,7 +319,7 @@ export class AppendOnlyContextManager {
 		if (this.log.length > 0 && options?.reset !== true) {
 			throw new Error("AppendOnlyContextManager.seedNormalizedMessages() cannot seed a non-empty log without reset");
 		}
-		const clonedMessages = cloneJson([...messages]);
+		const clonedMessages = messages.map(message => cloneMessage(message));
 		this.log.clear();
 		this.log.extend(clonedMessages);
 		this.#lastSyncCount = clonedMessages.length;
@@ -405,7 +406,7 @@ export class AppendOnlyContextManager {
 	/** F9: reset the log to a new provider-visible baseline after seeded compaction/rebase. */
 	#rebaseToBaseline(messages: readonly unknown[], hashes: (number | bigint)[], seededPrefixCount: number): void {
 		this.log.clear();
-		this.log.extend(messages.map(message => cloneJson(message)));
+		this.log.extend(messages.map(message => cloneMessage(message)));
 		this.#lastSyncCount = messages.length;
 		this.#seededPrefixCount = seededPrefixCount;
 		this.#syncedHashes = hashes;
@@ -436,6 +437,15 @@ function takeSnapshot(context: AgentContext, options: BuildOptions): StablePrefi
 		tools,
 		fingerprint: computeFingerprint(systemPrompt, tools, options),
 	};
+}
+
+/** JSON-clone a message while keeping its identity-based thinking mark, which a plain clone drops. */
+function cloneMessage<T>(message: T): T {
+	const cloned = cloneJson(message);
+	if (message !== null && typeof message === "object" && cloned !== null && typeof cloned === "object") {
+		carryThinkingPrefixInvalidated(message, cloned);
+	}
+	return cloned;
 }
 
 export function cloneJson<T>(value: T): T {

@@ -32,6 +32,7 @@ export async function loginVercelAiGateway(options: OAuthController): Promise<st
 	const apiKey = await options.onPrompt({
 		message: "Paste your Vercel AI Gateway API key",
 		placeholder: "vck_...",
+		kind: "secret",
 	});
 
 	if (options.signal?.aborted) {

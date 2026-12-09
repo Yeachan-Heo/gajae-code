@@ -23,7 +23,9 @@ plan to that read-only report without performing it.
 Check groups: `runtime`, `config`, `permissions`, `installation`, `link`,
 `credentials`, `mcp`, `service`, `plugin`, plus the internal diagnostic probes
 `native`, `projection` and `session` (session ownership: held claims whose holder
-is gone, and the sidecar count), which report state but have no repair action. A
+is gone, and the sidecar count, a warning only above 100,000 because the sidecars are harmless
+and, on Linux and macOS, gjc removes on its own those whose recorded transcript was deleted;
+on Windows it does not prune existing sidecars), which report state but have no repair action. A
 specific check id from the report also works as a selector
 (`--check config.user.skills.enabled`); an id that does not exist is a usage
 error.

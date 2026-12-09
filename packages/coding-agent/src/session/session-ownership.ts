@@ -5,8 +5,9 @@
  * (the native `FileLock`), so it ends when its holder exits, however it exits. A holder record
  * beside it names the holder for warnings; the lock is the truth and the record only a label.
  *
- * Dormant: no caller outside this module and its tests yet. The claim set, the mode setting and
- * the factory wiring arrive in later steps of the single-owner programme.
+ * The session factories claim through the claim set (`internal/session-claim-set.ts`). A held
+ * session is logged and counted; only under mode `enforce` does a factory refuse it, with
+ * {@link SessionHeldError} (`claimRefusal`).
  */
 import { createHash, randomUUID } from "node:crypto";
 import * as fs from "node:fs";
@@ -19,13 +20,24 @@ import {
 	FileLockFailure,
 	type FileLockProbeResult,
 	FileLockProbeState,
+	type FileLockPruneResult,
+	FileLockPruneStatus,
 	probeFileLock,
+	pruneFileLock,
 	tryAcquireFileLock,
 } from "@gajae-code/natives";
 import { recordSessionOwnershipCounts } from "@gajae-code/stats/session-ownership";
-import { getStatsDbPath, getTrustedHomeDir, isEnoent, logger } from "@gajae-code/utils";
+import { getStatsDbPath, getTrustedHomeDir, isEnoent, logger, postmortem } from "@gajae-code/utils";
 import { VERSION } from "@gajae-code/utils/cli-metadata";
 import { observeProcess, processIncarnation } from "../sdk/broker/process-incarnation";
+import {
+	isSessionOwnerSurface as isSurface,
+	SAFE_SESSION_HOST as SAFE_HOST,
+	SAFE_SESSION_ID as SAFE_ID,
+	type SessionOwnerBaseSurface,
+	type SessionOwnerHolder,
+	type SessionOwnerSurface,
+} from "./session-owner-holder";
 import {
 	classifySessionOwnerEntry,
 	SESSION_OWNER_RECORD_SUFFIX,
@@ -42,6 +54,21 @@ import {
 	type RuntimeLockDirectory,
 } from "./session-storage";
 
+export {
+	SESSION_OWNER_SURFACES,
+	SessionHeldError,
+	type SessionOwnerBaseSurface,
+	type SessionOwnerHolder,
+	type SessionOwnerHolderSummary,
+	type SessionOwnerSurface,
+	sessionHeldForkCommand,
+	sessionHeldForkedNotice,
+	sessionHeldWarning,
+	sessionOwnerHolderMarker,
+	sessionOwnerHolderPhrase,
+	sessionOwnerHolderSummary,
+} from "./session-owner-holder";
+
 const SIDECAR_SUFFIX = SESSION_OWNER_SIDECAR_SUFFIX;
 const RECORD_SUFFIX = SESSION_OWNER_RECORD_SUFFIX;
 const RECORD_VERSION = 1;
@@ -49,28 +76,57 @@ const RECORD_MAX_BYTES = 4096;
 /** Every native call answers within this budget, or reports `timed_out`. */
 const NATIVE_BUDGET_MS = 2_000;
 const PROBE_CONCURRENCY = 16;
-const SAFE_ID = /^[A-Za-z0-9_-]{1,128}$/;
+/**
+ * The claim protocol this gjc speaks. 2: a claim checks after locking that the sidecar it locked is
+ * still the one on disk. gjc up to 0.22.3 (protocol 1) does not.
+ */
+const OWNER_PROTOCOL = 2;
+/**
+ * A file in the owners directory naming the lowest claim protocol allowed to claim there. A later
+ * gjc that changes how claims work writes it, so this one refuses to claim (and stops pruning)
+ * instead of acting in a way that later gjc cannot see. Absent means protocol 1. Nothing writes it
+ * yet; a writer must publish it whole (a temp file renamed into place), since a partial file reads as
+ * unreadable and refuses every claim. It binds gjc from this change on, not earlier protocol 2 builds.
+ */
+const REQUIRED_PROTOCOL_FILE = "required-protocol";
+/** A free sidecar whose transcript is gone is pruned only once no claim has touched it for this long. */
+const PRUNE_MIN_AGE_MS = 7 * 24 * 60 * 60 * 1000;
+/**
+ * How long a sidecar stays marked for removal before a sweep removes it (see `pruneFileLock`): an
+ * acquirer from before the mark that opened the sidecar just before it was marked would have to stall
+ * this long between its open and its lock to lock a removed file.
+ */
+const PRUNE_MARK_GRACE_MS = 24 * 60 * 60 * 1000;
+/**
+ * The `in_use` codes of a prune that cannot trust what it sees, so it neither marks nor removes: it
+ * cannot see every process (a Linux container), the sidecars are not on a trusted local filesystem
+ * (a network home, or one it does not know), or this host runs a file server, whose remote openers
+ * it cannot see.
+ */
+const PRUNE_BLIND = new Set<string>([
+	"nested_pid_namespace",
+	"non_local_filesystem",
+	// A `/proc` mount option. A failed listing (`process_list_unreadable`) and a running file server
+	// (`file_server_running`, matched by process name) can pass, so the next scheduled sweep asks again.
+	"proc_hides_processes",
+]);
+/** Sidecars one sweep prunes together. */
+const PRUNE_BATCH = 16;
+/** A claiming process first prunes this long after its first claim, then daily (design §2.8). */
+const PRUNE_START_DELAY_MS = 60_000;
+const PRUNE_INTERVAL_MS = 24 * 60 * 60 * 1000;
+/** Sidecars one sweep looks at, from a random place in the listing, so each is reached in time. */
+const PRUNE_SWEEP_LIMIT = 64;
+const PRUNE_FAILURES = new Set<string>([
+	FileLockPruneStatus.Unavailable,
+	FileLockPruneStatus.TimedOut,
+	FileLockPruneStatus.Failed,
+]);
 /** Keys must not differ only in case: macOS volumes are case-insensitive by default. */
 const PLAIN_KEY = /^[a-z0-9_-]{1,128}$/;
-const SAFE_HOST = /^[A-Za-z0-9][A-Za-z0-9.-]{0,252}$/;
 const SAFE_VERSION = /^[0-9A-Za-z.+-]{1,64}$/;
 /** A UTC instant as `Date#toISOString` writes it; anything else in a record is not shown. */
 const ISO_INSTANT = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?Z$/;
-
-export const SESSION_OWNER_SURFACES = ["app", "terminal", "print", "sdk-host", "acp-host", "sdk"] as const;
-export type SessionOwnerBaseSurface = (typeof SESSION_OWNER_SURFACES)[number];
-/** Where the holder runs; a subagent child carries its parent's surface plus ` (subagent)`. */
-export type SessionOwnerSurface = SessionOwnerBaseSurface | `${SessionOwnerBaseSurface} (subagent)`;
-
-/** A verified holder: its lock is held, and (on this host) its pid and incarnation match its record. */
-export interface SessionOwnerHolder {
-	readonly surface: SessionOwnerSurface;
-	readonly pid: number;
-	/** Present only when the holder runs on another host, whose pid cannot be checked here. */
-	readonly host?: string;
-	readonly gjcVersion?: string;
-	readonly claimedAt?: string;
-}
 
 export type SessionOwnerUnknownReason = "unavailable" | "timed_out" | "failed";
 
@@ -97,8 +153,17 @@ export type SessionOwnerClaimResult =
 
 /** Lock calls, replaceable by tests to reach the fail-open paths. */
 export interface SessionOwnerLockBackend {
-	tryAcquire(sidecar: string, timeoutMs: number): Promise<FileLockAcquireResult>;
+	/** `record`: the holder record, whose absence makes a held answer worth a brief retry. */
+	tryAcquire(sidecar: string, timeoutMs: number, record?: string): Promise<FileLockAcquireResult>;
 	probe(sidecar: string, timeoutMs: number): Promise<FileLockProbeResult>;
+	/** Absent in a test backend: nothing is pruned. */
+	prune?(
+		sidecar: string,
+		minAgeMs: number,
+		record: string,
+		timeoutMs: number,
+		markGraceMs: number,
+	): Promise<FileLockPruneResult>;
 }
 
 /**
@@ -109,11 +174,18 @@ export const SessionOwnershipTestHooks: SessionOwnershipTestHookSlot & {
 	lockBackend?: SessionOwnerLockBackend;
 	/** Runs after a record's temp file is written and before it is renamed into place. */
 	beforeRecordPublish?: () => void;
+	/**
+	 * When a claiming process first prunes. Under `homeOverride` (tests) a claim schedules no
+	 * pruning unless this is set.
+	 */
+	pruneDelayMs?: number;
 } = sessionOwnershipTestHookSlot();
 
 const nativeBackend: SessionOwnerLockBackend = {
-	tryAcquire: (sidecar, timeoutMs) => tryAcquireFileLock(sidecar, timeoutMs),
+	tryAcquire: (sidecar, timeoutMs, record) => tryAcquireFileLock(sidecar, timeoutMs, record),
 	probe: (sidecar, timeoutMs) => probeFileLock(sidecar, timeoutMs),
+	prune: (sidecar, minAgeMs, record, timeoutMs, markGraceMs) =>
+		pruneFileLock(sidecar, minAgeMs, record, timeoutMs, markGraceMs),
 };
 
 function backend(): SessionOwnerLockBackend {
@@ -129,14 +201,19 @@ function backend(): SessionOwnerLockBackend {
 export class SessionOwnershipError extends Error {
 	readonly code: string;
 	readonly errno: string | undefined;
-	readonly operatorMessage =
-		"gjc could not check safely whether another process has this session open, so it was not opened for writing. Check that .gjc/runtime in your home directory belongs to you and is writable.";
+	readonly operatorMessage: string;
 
 	constructor(code: string, options?: { cause?: unknown; errno?: string }) {
 		super(`session_ownership_failed: ${code}`, options);
 		this.name = "SessionOwnershipError";
 		this.code = code;
 		this.errno = options?.errno;
+		this.operatorMessage =
+			code === "owners_protocol_newer"
+				? "A newer version of GJC changed how it records which process has a session open, so this version did not open the session for writing. Update GJC to open it."
+				: code === "owners_protocol_unreadable"
+					? "GJC could not read .gjc/runtime/session-owners/required-protocol in your home directory, so the session was not opened for writing. Only a newer version of GJC writes that file: update GJC, or remove the file if no version of GJC wrote it."
+					: "gjc could not check safely whether another process has this session open, so it was not opened for writing. Check that .gjc/runtime in your home directory belongs to you and is writable.";
 	}
 }
 
@@ -146,6 +223,24 @@ function directoryFailure(error: unknown): SessionOwnershipError {
 	if (typeof errno === "string" && /^E[A-Z0-9]+$/.test(errno))
 		return new SessionOwnershipError("owners_directory_io", { cause: error, errno });
 	return new SessionOwnershipError("owners_directory_unsafe", { cause: error });
+}
+
+// =============================================================================
+// Process surface
+// =============================================================================
+
+let processSurface: SessionOwnerBaseSurface = "sdk";
+
+/**
+ * The surface this process claims sessions as when a factory is not told one (design §1): the CLI
+ * sets it once at startup (`terminal`, `print`, `sdk-host`); an embedding keeps `sdk`.
+ */
+export function setSessionOwnerSurface(surface: SessionOwnerBaseSurface): void {
+	processSurface = surface;
+}
+
+export function sessionOwnerSurface(): SessionOwnerBaseSurface {
+	return processSurface;
 }
 
 // =============================================================================
@@ -209,12 +304,6 @@ interface OwnerRecord {
 	readonly host: string;
 	readonly gjcVersion: string;
 	readonly claimedAt: string;
-}
-
-function isSurface(value: unknown): value is SessionOwnerSurface {
-	if (typeof value !== "string") return false;
-	const base = value.endsWith(" (subagent)") ? value.slice(0, -" (subagent)".length) : value;
-	return (SESSION_OWNER_SURFACES as readonly string[]).includes(base);
 }
 
 function parseRecord(text: string): OwnerRecord | undefined {
@@ -319,6 +408,13 @@ interface RegistryEntry {
 	readonly recordPath: string;
 	readonly lock: FileLock;
 	holders: number;
+	/**
+	 * Admission claims among the holders: an open's or a switch's cover, kept only until the opener's
+	 * own claim lands ({@link releaseSessionAdmissions}). Absent in a registry an older copy created.
+	 */
+	admissions?: Set<Claim>;
+	/** The transcript path this lock's sidecar records, once written. */
+	transcript?: string;
 }
 
 interface SessionOwnerRegistry {
@@ -326,12 +422,30 @@ interface SessionOwnerRegistry {
 	readonly entries: Map<string, RegistryEntry>;
 	/** Acquires in flight, so a second claim in this process waits instead of contending. */
 	readonly pending: Map<string, Promise<void>>;
-	/** Set once a lock call reports `unavailable`: claims are off for this process. */
+	/**
+	 * Set once a lock call reports `unavailable` (no usable lock on this platform): claims are off for
+	 * this process. A timeout never sets it (design §2.7): it skips that one call.
+	 */
 	unavailable: string | undefined;
+	/** Why the latch above was set; an older copy of this module may still latch `timed_out` here. */
+	latchReason?: "unavailable" | "timed_out";
 	/** In-process event counts (design §2.9); added after v1 shipped, so a v1 registry may lack it. */
 	counters?: Map<SessionOwnershipCounter, number>;
 	/** Counts already written to the stats database, and whether the exit write is armed. */
 	persisted?: { readonly counts: Map<SessionOwnershipCounter, number>; armed: boolean };
+	/** Why the process is exiting, from its shutdown cleanup (`postmortem`); the first reason wins. */
+	exitReason?: string;
+	/** This process's fail-open notice, once raised ({@link noteSessionOwnershipFailOpen}). */
+	failOpenNotice?: { readonly message: string; readonly terminal: boolean; delivered: boolean; exitArmed?: boolean };
+	/** Where the TUI shows the notice ({@link setSessionOwnershipNoticeSink}). */
+	noticeSink?: (message: string) => void;
+	/** The next sidecar prune ({@link schedulePrune}), once a claim scheduled it. */
+	prune?: NodeJS.Timeout;
+	/**
+	 * Set once a prune reported it cannot trust what it sees ({@link PRUNE_BLIND}: a container, or a
+	 * network or unknown filesystem): this process never prunes again, not even a mark.
+	 */
+	pruneBlind?: boolean;
 }
 
 /** Versioned, so two copies of this module in one realm share one registry (design §2.5). */
@@ -354,6 +468,13 @@ function registry(): SessionOwnerRegistry {
 export function resetSessionOwnershipForTests(): void {
 	const current = registry();
 	current.unavailable = undefined;
+	current.latchReason = undefined;
+	current.exitReason = undefined;
+	current.failOpenNotice = undefined;
+	current.noticeSink = undefined;
+	clearTimeout(current.prune);
+	current.prune = undefined;
+	current.pruneBlind = undefined;
 	current.counters?.clear();
 	current.persisted?.counts.clear();
 	const leaked = [...current.entries.values()];
@@ -364,20 +485,34 @@ export function resetSessionOwnershipForTests(): void {
 
 /**
  * Events counted for the observe phase (design §2.9). Lock-level: `claim_taken` and
- * `claim_released` count locks, not shared references, so a clean process ends with
- * taken - released - held_at_exit = 0.
+ * `claim_released` count locks, not shared references, so a process ends with
+ * taken - released - held_at_exit - held_at_signal_exit = 0.
  */
 export const SESSION_OWNERSHIP_COUNTERS = [
 	"claim_taken",
 	"claim_released",
 	/** A claim refused because another process holds the session. */
 	"claim_conflict",
-	/** A claim skipped by the narrow fail-open policy (design §2.7). */
+	/** A claim skipped by the narrow fail-open policy (design §2.7); each is also counted by reason below. */
 	"fail_open",
-	/** Locks this process still held when it exited: a missed release. */
+	"fail_open_unsupported_platform",
+	"fail_open_enolck",
+	/** ENOTSUP or EOPNOTSUPP from the lock call. */
+	"fail_open_enotsup",
+	"fail_open_timed_out",
+	/** Any other `unavailable` code (an older native build, for example). */
+	"fail_open_other",
+	/** A claim that would refuse the session in enforce (an owners-directory failure), only logged before then. */
+	"claim_failed",
+	/** Locks this process still held when it exited on its own: a missed release. */
 	"held_at_exit",
+	/** Locks still held when SIGINT, SIGTERM or SIGHUP ended the process: no release was due. */
+	"held_at_signal_exit",
 	"release_after_deferred_timeout",
-	"session_write_without_claim",
+	/** A write to a session whose claim found it held by another process: a refusal under enforce. */
+	"write_while_held",
+	/** A write with no claim and no claim outcome that explains it: a funnel bug. */
+	"write_without_claim",
 	/** Claims still in the claim set of a manager that was garbage-collected: a missed release. */
 	"claims_abandoned",
 	/** A manager's session id changed outside any transition, so no settle followed it. */
@@ -398,6 +533,10 @@ export function countSessionOwnershipEvent(name: SessionOwnershipCounter, by = 1
 	current.persisted ??= { counts: new Map(), armed: false };
 	if (current.persisted.armed) return;
 	current.persisted.armed = true;
+	// A signal runs the shutdown cleanup and then exits; the cleanup names the signal before `exit`.
+	postmortem.register("session-ownership-exit-reason", reason => {
+		registry().exitReason ??= reason;
+	});
 	process.once("exit", () => persistSessionOwnershipCounters({ atExit: true }));
 }
 
@@ -409,6 +548,12 @@ export function sessionOwnershipCounters(): Readonly<Record<SessionOwnershipCoun
 	return snapshot;
 }
 
+const SIGNAL_EXIT_REASONS = new Set<string>([
+	postmortem.Reason.SIGINT,
+	postmortem.Reason.SIGTERM,
+	postmortem.Reason.SIGHUP,
+]);
+
 /** Where counts go: the stats database, or under a test home only the path a test names. */
 function countersDbPath(): string | undefined {
 	if (SessionOwnershipTestHooks.homeOverride !== undefined) return SessionOwnershipTestHooks.statsDbPath;
@@ -418,12 +563,18 @@ function countersDbPath(): string | undefined {
 /**
  * Write the counts not yet written to the local stats database (design §2.9). Synchronous, as it
  * runs from the `exit` handler, which also counts the locks still held as `held_at_exit`; it runs
- * after the shutdown cleanup that releases them. Any failure drops the counts: they are local
- * diagnostics, and never leave the machine.
+ * after the shutdown cleanup that releases them. A signal's cleanup does not release them (the
+ * kernel does, at exit), so after SIGINT, SIGTERM or SIGHUP they count as `held_at_signal_exit`
+ * instead, and `held_at_exit` keeps meaning a missed release. Any failure drops the counts: they
+ * are local diagnostics, and never leave the machine.
  */
 export function persistSessionOwnershipCounters(options: { readonly atExit?: boolean } = {}): void {
 	const current = registry();
-	if (options.atExit && current.entries.size > 0) countSessionOwnershipEvent("held_at_exit", current.entries.size);
+	if (options.atExit && current.entries.size > 0)
+		countSessionOwnershipEvent(
+			SIGNAL_EXIT_REASONS.has(current.exitReason ?? "") ? "held_at_signal_exit" : "held_at_exit",
+			current.entries.size,
+		);
 	const counters = current.counters;
 	if (!counters) return;
 	current.persisted ??= { counts: new Map(), armed: false };
@@ -449,9 +600,15 @@ function markUnavailable(code: string | undefined): string {
 	const latched = code ?? "unavailable";
 	if (current.unavailable === undefined) {
 		current.unavailable = latched;
+		current.latchReason = "unavailable";
 		logger.warn("Session ownership is unavailable; claims are off for this process", { code: latched });
 	}
 	return current.unavailable;
+}
+
+/** The fail-open a latched process returns for every later claim (`timed_out` only from an older copy). */
+function latchedFailOpen(current: SessionOwnerRegistry): SessionOwnerClaimResult {
+	return failOpen(current.latchReason ?? "unavailable", current.unavailable);
 }
 
 class Claim implements SessionOwnerClaim {
@@ -460,10 +617,38 @@ class Claim implements SessionOwnerClaim {
 	readonly shared: boolean;
 	#released = false;
 
-	constructor(sidecar: string, entry: RegistryEntry, shared: boolean) {
+	constructor(sidecar: string, entry: RegistryEntry, shared: boolean, admission: boolean) {
 		this.#sidecar = sidecar;
 		this.#entry = entry;
 		this.shared = shared;
+		if (admission) {
+			entry.admissions ??= new Set();
+			entry.admissions.add(this);
+		}
+	}
+
+	/**
+	 * Record the session's transcript path in the sidecar ({@link recordSessionTranscript}), once the
+	 * file there is this session's transcript (its header names the session): a path set before the
+	 * session id moves, or a transcript not yet written, is left for a later call. One attempt per
+	 * path: a failed write is not retried until the path changes.
+	 */
+	recordTranscript(transcript: string): void {
+		const entry = this.#entry;
+		if (this.#released || entry.transcript === transcript || registry().entries.get(this.#sidecar) !== entry) return;
+		if (!transcriptNamesSession(transcript, entry.sessionId)) return;
+		entry.transcript = transcript;
+		try {
+			writeSidecarTranscript(this.#sidecar, transcript);
+		} catch (error) {
+			logger.warn("Session owner sidecar did not record its transcript", { error: String(error) });
+		}
+	}
+
+	/** Release every admission claim of this session except this claim, which keeps the lock. */
+	releaseAdmissions(): void {
+		if (this.#released) return;
+		for (const admission of [...(this.#entry.admissions ?? [])]) if (admission !== this) admission.release();
 	}
 
 	get sessionId(): string {
@@ -482,6 +667,7 @@ class Claim implements SessionOwnerClaim {
 		if (this.#released) return;
 		this.#released = true;
 		const entry = this.#entry;
+		entry.admissions?.delete(this);
 		entry.holders -= 1;
 		if (entry.holders > 0) return;
 		const entries = registry().entries;
@@ -503,6 +689,14 @@ class Claim implements SessionOwnerClaim {
 	}
 }
 
+/**
+ * `claim`, an opener's own claim of its session, has landed: release the admission claims that
+ * covered the open. `claim` is held, so the lock never lapses between them (design §2.5).
+ */
+export function releaseSessionAdmissions(claim: SessionOwnerClaim): void {
+	if (claim instanceof Claim) claim.releaseAdmissions();
+}
+
 function selfHolder(entry: RegistryEntry): SessionOwnerHolder {
 	return { surface: entry.surface, pid: process.pid, gjcVersion: VERSION, claimedAt: entry.claimedAt };
 }
@@ -511,23 +705,128 @@ function selfHolder(entry: RegistryEntry): SessionOwnerHolder {
 // Claim and probe
 // =============================================================================
 
-function failOpen(reason: "unavailable" | "timed_out", code: string | undefined): SessionOwnerClaimResult {
-	countSessionOwnershipEvent("fail_open");
+/** The by-reason counter of a fail-open claim. */
+function failOpenCounter(reason: "unavailable" | "timed_out", code: string | undefined): SessionOwnershipCounter {
+	if (reason === "timed_out") return "fail_open_timed_out";
+	if (code === "unsupported_platform") return "fail_open_unsupported_platform";
+	if (code === "ENOLCK") return "fail_open_enolck";
+	if (code === "ENOTSUP" || code === "EOPNOTSUPP") return "fail_open_enotsup";
+	return "fail_open_other";
+}
+
+function failOpen(
+	reason: "unavailable" | "timed_out",
+	code: string | undefined,
+	counted = true,
+): SessionOwnerClaimResult {
+	if (counted) {
+		countSessionOwnershipEvent("fail_open");
+		countSessionOwnershipEvent(failOpenCounter(reason, code));
+	}
 	return { status: "skipped", reason, code };
+}
+
+/** The fail-open notice of design §3.3, naming why the claim could not lock. */
+export function sessionOwnershipFailOpenNotice(reason: "unavailable" | "timed_out", code: string | undefined): string {
+	const why =
+		reason === "timed_out"
+			? "the lock timed out"
+			: code === "unsupported_platform"
+				? `session locks are not supported on ${process.platform}`
+				: `the filesystem offers no usable lock${code ? `: ${code}` : ""}`;
+	return `GJC can't check whether other processes have sessions open on this system (${why}). Sessions open as before.`;
+}
+
+/**
+ * A claim failed open: under `enforce` (`enforced`, read only until the notice is raised), say so
+ * once per process (design §2.7). The TUI shows it as a warning through its sink; every other
+ * surface writes it to stderr, never stdout, which ACP and `-p --mode json` use for data. A claim
+ * made as `terminal` (the TUI, and its `--resume` picker before the process surface is set) is held
+ * until the TUI registers its sink, or goes to stderr at exit if none ever does. An unsupported
+ * platform (Windows) never changes, so its notice is shown once per install, not per process.
+ */
+export function noteSessionOwnershipFailOpen(
+	reason: "unavailable" | "timed_out",
+	code: string | undefined,
+	surface: SessionOwnerSurface,
+	enforced: () => boolean,
+): void {
+	const current = registry();
+	if (current.failOpenNotice || !enforced()) return;
+	const message = sessionOwnershipFailOpenNotice(reason, code);
+	const shown = code === "unsupported_platform" && !firstUnsupportedPlatformNotice();
+	current.failOpenNotice = { message, terminal: surface === "terminal", delivered: shown };
+	deliverFailOpenNotice(current);
+}
+
+/**
+ * Whether this install has not shown the unsupported-platform notice yet, claiming it if so: an empty
+ * marker, created exclusively and without following a link, beside the owners directory the claim
+ * just prepared. A marker that cannot be created lets the notice show (once per process).
+ */
+function firstUnsupportedPlatformNotice(): boolean {
+	const marker = path.join(path.dirname(sessionOwnersDirectory()), "session-ownership-unsupported.notice");
+	const flags = fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | (fs.constants.O_NOFOLLOW ?? 0);
+	try {
+		fs.closeSync(fs.openSync(marker, flags, 0o600));
+		return true;
+	} catch (error) {
+		return (error as { code?: unknown }).code !== "EEXIST";
+	}
+}
+
+/** Where the TUI shows the fail-open notice; a notice raised before this is shown now. */
+export function setSessionOwnershipNoticeSink(sink: ((message: string) => void) | undefined): void {
+	const current = registry();
+	current.noticeSink = sink;
+	deliverFailOpenNotice(current);
+}
+
+function deliverFailOpenNotice(current: SessionOwnerRegistry): void {
+	const notice = current.failOpenNotice;
+	if (!notice || notice.delivered) return;
+	if (current.noticeSink) {
+		notice.delivered = true;
+		current.noticeSink(notice.message);
+	} else if (!notice.terminal) {
+		notice.delivered = true;
+		process.stderr.write(`warning: ${notice.message}\n`);
+	} else if (!notice.exitArmed) {
+		// A terminal claim whose TUI never started (a cancelled picker, an early failure).
+		notice.exitArmed = true;
+		process.once("exit", () => {
+			if (notice.delivered) return;
+			notice.delivered = true;
+			process.stderr.write(`warning: ${notice.message}\n`);
+		});
+	}
 }
 
 /**
  * Claim `sessionId` for this process. A session this process already holds is shared (design D10).
  * Throws `SessionOwnershipError` when the owners directory or the lock fails in a way that must
  * refuse the session; only `unavailable` and `timed_out` fail open (design §2.7).
+ *
+ * `repeat` names the outcome the caller's previous attempt of this id had (a turn-start
+ * re-attempt): the same outcome again is neither counted nor logged again, so the counters count
+ * episodes, not turns.
+ *
+ * `admission` marks a cover an open or a switch takes before it reads the session: the opener's own
+ * claim releases it when it lands ({@link releaseSessionAdmissions}), so it is never a second holder
+ * once the session is open.
  */
 export async function claimSessionOwner(
 	sessionId: string,
-	request: { readonly surface: SessionOwnerSurface },
+	request: {
+		readonly surface: SessionOwnerSurface;
+		readonly repeat?: "held" | "timed_out";
+		readonly admission?: boolean;
+	},
 ): Promise<SessionOwnerClaimResult> {
+	const admission = request.admission === true;
 	const key = sessionOwnerKey(sessionId);
 	const current = registry();
-	if (current.unavailable !== undefined) return failOpen("unavailable", current.unavailable);
+	if (current.unavailable !== undefined) return latchedFailOpen(current);
 	let directory: RuntimeLockDirectory;
 	try {
 		directory = prepareRuntimeLockDirectory("session-owners", trustedHome());
@@ -540,26 +839,32 @@ export async function claimSessionOwner(
 		const held = current.entries.get(sidecar);
 		if (held) {
 			held.holders += 1;
-			return { status: "claimed", claim: new Claim(sidecar, held, true) };
+			return { status: "claimed", claim: new Claim(sidecar, held, true, admission) };
 		}
 		const pending = current.pending.get(sidecar);
 		if (!pending) break;
 		await pending;
 	}
 	// The acquire waited on may have found the platform unavailable.
-	if (current.unavailable !== undefined) return failOpen("unavailable", current.unavailable);
+	if (current.unavailable !== undefined) return latchedFailOpen(current);
 	const { promise, resolve } = Promise.withResolvers<void>();
 	current.pending.set(sidecar, promise);
 	try {
 		assertOwnersDirectoryUnchanged(directory);
-		const result = await backend().tryAcquire(sidecar, NATIVE_BUDGET_MS);
+		assertOwnerProtocolAllowed(owners);
+		const recordPath = path.join(owners, `${key}${RECORD_SUFFIX}`);
+		const result = await backend().tryAcquire(sidecar, NATIVE_BUDGET_MS, recordPath);
 		switch (result.status) {
 			case FileLockAcquireStatus.Acquired: {
 				if (!result.lock) throw new SessionOwnershipError("acquired_without_lock");
 				// A swap during the acquire would leave this lock in a directory other processes no
-				// longer see; release it and refuse, as the append lock does.
+				// longer see; release it and refuse, as the append lock does. The protocol is read
+				// again under the lock: a later gjc that requires a newer one writes the file before it
+				// looks at held locks, so a lock taken after the file appeared refuses here, and one
+				// taken before it is one that later gjc sees.
 				try {
 					assertOwnersDirectoryUnchanged(directory);
+					assertOwnerProtocolAllowed(owners);
 				} catch (error) {
 					result.lock.release();
 					throw error;
@@ -569,7 +874,7 @@ export async function claimSessionOwner(
 					surface: request.surface,
 					nonce: randomUUID(),
 					claimedAt: new Date().toISOString(),
-					recordPath: path.join(owners, `${key}${RECORD_SUFFIX}`),
+					recordPath,
 					lock: result.lock,
 					holders: 1,
 				};
@@ -599,26 +904,70 @@ export async function claimSessionOwner(
 				}
 				current.entries.set(sidecar, entry);
 				countSessionOwnershipEvent("claim_taken");
-				return { status: "claimed", claim: new Claim(sidecar, entry, false) };
+				schedulePrune();
+				return { status: "claimed", claim: new Claim(sidecar, entry, false, admission) };
 			}
 			case FileLockAcquireStatus.Held:
-				countSessionOwnershipEvent("claim_conflict");
+				if (request.repeat !== "held") countSessionOwnershipEvent("claim_conflict");
 				return {
 					status: "held",
-					holder: verifiedHolder(readRecord(path.join(owners, `${key}${RECORD_SUFFIX}`)), sessionId),
+					holder: verifiedHolder(readRecord(recordPath), sessionId),
 				};
 			case FileLockAcquireStatus.Unavailable:
 				return failOpen("unavailable", markUnavailable(result.code));
 			case FileLockAcquireStatus.TimedOut:
-				// A stall is not a platform property: skip this claim only, and try again next time.
-				logger.warn("Session ownership claim timed out; this claim is skipped", { code: result.code });
-				return failOpen("timed_out", result.code);
+				// A stall skips this call only (design §2.7): latching it would leave a long-lived writer
+				// unclaimed, and so invisible to other processes, for the rest of its life. Turn start
+				// re-attempts the current session, with backoff (`SessionClaimSet.reclaimCurrent`).
+				if (request.repeat !== "timed_out")
+					logger.warn("Session ownership claim timed out; this claim was skipped", { code: result.code });
+				return failOpen("timed_out", result.code ?? "timed_out", request.repeat !== "timed_out");
 			default:
 				throw new SessionOwnershipError(result.code ?? "lock_failed");
 		}
 	} finally {
 		current.pending.delete(sidecar);
 		resolve();
+	}
+}
+
+/**
+ * Refuse a claim in `owners` when a later gjc that changed how claims work requires a newer protocol
+ * there ({@link REQUIRED_PROTOCOL_FILE}): a claim made the old way would be invisible to it. A file
+ * that does not hold a protocol number is refused too, as any unsafe directory is.
+ */
+function assertOwnerProtocolAllowed(owners: string): void {
+	const required = requiredOwnerProtocol(owners);
+	if (required === undefined) throw new SessionOwnershipError("owners_protocol_unreadable");
+	if (required > OWNER_PROTOCOL) throw new SessionOwnershipError("owners_protocol_newer");
+}
+
+/**
+ * The lowest claim protocol `owners` allows ({@link REQUIRED_PROTOCOL_FILE}): 1 when the file is
+ * absent, `undefined` when it cannot be read as a protocol number.
+ */
+function requiredOwnerProtocol(owners: string): number | undefined {
+	let fd: number;
+	try {
+		fd = fs.openSync(
+			path.join(owners, REQUIRED_PROTOCOL_FILE),
+			fs.constants.O_RDONLY | fs.constants.O_NONBLOCK | (fs.constants.O_NOFOLLOW ?? 0),
+		);
+	} catch (error) {
+		return isEnoent(error) ? 1 : undefined;
+	}
+	try {
+		if (!fs.fstatSync(fd).isFile()) return undefined;
+		// At most 16 bytes: one more is read so that anything past them makes the file unreadable.
+		const buffer = Buffer.alloc(17);
+		const read = fs.readSync(fd, buffer, 0, buffer.byteLength, 0);
+		if (read > 16) return undefined;
+		const text = buffer.subarray(0, read).toString("utf8");
+		return /^[1-9][0-9]{0,8}\s*$/.test(text) ? Number.parseInt(text, 10) : undefined;
+	} catch {
+		return undefined;
+	} finally {
+		fs.closeSync(fd);
 	}
 }
 
@@ -682,6 +1031,176 @@ export async function probeSessionOwner(sessionId: string): Promise<SessionOwner
 	const probe = (await probeSessionOwners([sessionId])).get(sessionId);
 	if (!probe) throw new Error("probe returned no result");
 	return probe;
+}
+
+// =============================================================================
+// Sidecar pruning (design §2.8)
+// =============================================================================
+
+/**
+ * Record `transcript`, the session's transcript path, in the sidecar `claim` holds, so a sweep can
+ * tell when the transcript is gone. Only a holder writes it, and only while it holds the lock.
+ * Best effort: a sidecar without the record is never pruned.
+ */
+export function recordSessionTranscript(claim: SessionOwnerClaim, transcript: string): void {
+	if (claim instanceof Claim) claim.recordTranscript(transcript);
+}
+
+/**
+ * Whether `file`'s first line is a session header naming `sessionId`; any failure reads as no. A
+ * symlink at `file` is not followed (ELOOP), so only the transcript itself is ever recorded.
+ */
+function transcriptNamesSession(file: string, sessionId: string): boolean {
+	let fd: number;
+	try {
+		fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK | (fs.constants.O_NOFOLLOW ?? 0));
+	} catch {
+		return false;
+	}
+	try {
+		const buffer = Buffer.alloc(64 * 1024);
+		const text = buffer.subarray(0, fs.readSync(fd, buffer, 0, buffer.byteLength, 0)).toString("utf8");
+		const header = JSON.parse(text.slice(0, text.indexOf("\n") >>> 0)) as { type?: unknown; id?: unknown };
+		return header.type === "session" && header.id === sessionId;
+	} catch {
+		return false;
+	} finally {
+		fs.closeSync(fd);
+	}
+}
+
+function writeSidecarTranscript(sidecar: string, transcript: string): void {
+	const bytes = Buffer.from(transcript, "utf8");
+	if (!path.isAbsolute(transcript) || bytes.byteLength > RECORD_MAX_BYTES || bytes.includes(0)) return;
+	const fd = fs.openSync(sidecar, fs.constants.O_WRONLY | fs.constants.O_NONBLOCK | (fs.constants.O_NOFOLLOW ?? 0));
+	try {
+		const stat = fs.fstatSync(fd);
+		const uid = process.getuid?.();
+		if (!stat.isFile() || (uid !== undefined && stat.uid !== uid)) return;
+		fs.ftruncateSync(fd, 0);
+		fs.writeSync(fd, bytes, 0, bytes.byteLength, 0);
+	} finally {
+		fs.closeSync(fd);
+	}
+}
+
+/**
+ * Remove the sidecars, with their records, of sessions whose transcript is gone (design §2.8), at
+ * most `limit` from a random place in the listing. Only a sidecar that records its transcript's path
+ * ({@link recordSessionTranscript}) can qualify; the native prune checks the path is gone and no
+ * claim came within `minAgeMs`, before locking and again under the lock. This process's own claims
+ * are skipped, and a claim of a sidecar being pruned here waits for it. Returns how many went.
+ *
+ * Removal takes two sweeps. The first marks a qualifying sidecar on disk; a later one removes it once
+ * the mark is `markGraceMs` old (a day), unless a claim cleared it in between; a sweep that finds a
+ * marked sidecar no longer qualifying (its transcript is back) clears the mark. A gjc from before the
+ * mark (up to 0.22.3, and dev builds before this change) refuses a marked sidecar before it locks, so
+ * none of them can lock it once marked, whatever happens to this process. One that opened it before
+ * the mark still holds that descriptor, so the removal also waits while any other process of this
+ * user holds the sidecar open (`in_use`). `marked`, `recent` and `in_use` answers are progress, not
+ * failures, except an `in_use` code in {@link PRUNE_BLIND}: a prune that cannot see every process (a
+ * Linux container), whose sidecars are not on a trusted local filesystem (a network home), or under
+ * a `/proc` that hides processes neither marks nor removes, and this process stops pruning for good.
+ * A running file server and a process list that failed to read refuse only that sweep.
+ * A claiming process runs this on its own ({@link schedulePrune}).
+ */
+export async function pruneSessionOwnerSidecars(
+	options: { readonly minAgeMs?: number; readonly limit?: number; readonly markGraceMs?: number } = {},
+): Promise<number> {
+	const current = registry();
+	const prune = backend().prune;
+	if (!prune || current.unavailable !== undefined || current.pruneBlind) return 0;
+	let owners: string | undefined;
+	let keys: string[];
+	try {
+		owners = inspectOwnersDirectory();
+		if (!owners) return 0;
+		keys = [];
+		for (const entry of await fs.promises.readdir(owners, { withFileTypes: true })) {
+			const kind = classifySessionOwnerEntry(entry.name, entry.isFile());
+			if (kind.kind === "sidecar") keys.push(kind.key);
+		}
+	} catch (error) {
+		logger.debug("Session owner sidecars were not pruned", { error: String(error) });
+		return 0;
+	}
+	const count = Math.min(options.limit ?? PRUNE_SWEEP_LIMIT, keys.length);
+	const start = Math.floor(Math.random() * keys.length);
+	const minAgeMs = options.minAgeMs ?? PRUNE_MIN_AGE_MS;
+	const markGraceMs = options.markGraceMs ?? PRUNE_MARK_GRACE_MS;
+	// A later gjc that requires a newer protocol may not allow pruning this way: once it says so (or
+	// the file cannot be read), start no new pass over a sidecar (a mark or a removal). The file is read
+	// before each native call, not under the sidecar's lock, so a pass already started still finishes;
+	// whoever writes the file must allow for such in-flight passes.
+	const allowed = (): boolean => {
+		const required = requiredOwnerProtocol(owners);
+		return required !== undefined && required <= OWNER_PROTOCOL;
+	};
+	if (!allowed()) return 0;
+	const pruneOne = async (key: string): Promise<FileLockPruneResult | undefined> => {
+		const sidecar = path.join(owners, `${key}${SIDECAR_SUFFIX}`);
+		if (current.entries.has(sidecar) || current.pending.has(sidecar) || !allowed()) return undefined;
+		const { promise, resolve } = Promise.withResolvers<void>();
+		current.pending.set(sidecar, promise);
+		try {
+			const record = path.join(owners, `${key}${RECORD_SUFFIX}`);
+			return await prune(sidecar, minAgeMs, record, NATIVE_BUDGET_MS, markGraceMs);
+		} finally {
+			current.pending.delete(sidecar);
+			resolve();
+		}
+	};
+	let removed = 0;
+	for (let first = 0; first < count; first += PRUNE_BATCH) {
+		const batch: string[] = [];
+		for (let index = first; index < Math.min(count, first + PRUNE_BATCH); index++)
+			batch.push(keys[(start + index) % keys.length]);
+		const results = await Promise.all(batch.map(pruneOne));
+		removed += results.filter(result => result?.status === FileLockPruneStatus.Removed).length;
+		const inUse = results.find(result => result?.status === FileLockPruneStatus.InUse);
+		if (inUse) logger.debug("Session owner sidecar kept while it may be open", { code: inUse.code });
+		const blind = results.find(result => result?.code && PRUNE_BLIND.has(result.code));
+		if (blind) {
+			// A container, a network home or a file server: nothing here can be pruned, and a mark could never
+			// be finished.
+			logger.debug("Session owner sidecars are not pruned here", { code: blind.code });
+			current.pruneBlind = true;
+			break;
+		}
+		const failure = results.find(result => result !== undefined && PRUNE_FAILURES.has(result.status));
+		if (failure) {
+			logger.debug("Session owner sidecar sweep stopped", { status: failure.status, code: failure.code });
+			break;
+		}
+	}
+	return removed;
+}
+
+/**
+ * Arm this process's sidecar pruning, once: {@link PRUNE_START_DELAY_MS} after its first claim, then
+ * every {@link PRUNE_INTERVAL_MS}. The timer never keeps a process alive, so a short run exits before
+ * it fires and only a process that stays up prunes.
+ */
+function schedulePrune(): void {
+	const current = registry();
+	if (current.prune !== undefined) return;
+	const delay =
+		SessionOwnershipTestHooks.pruneDelayMs ??
+		(SessionOwnershipTestHooks.homeOverride === undefined ? PRUNE_START_DELAY_MS : undefined);
+	if (delay === undefined) return;
+	const arm = (ms: number): void => {
+		const timer = setTimeout(() => {
+			void pruneSessionOwnerSidecars()
+				.catch(error => logger.debug("Session owner sidecars were not pruned", { error: String(error) }))
+				.finally(() => {
+					// A test reset cleared it: stop.
+					if (registry().prune === timer) arm(PRUNE_INTERVAL_MS);
+				});
+		}, ms);
+		timer.unref();
+		current.prune = timer;
+	};
+	arm(delay);
 }
 
 // =============================================================================
@@ -797,55 +1316,4 @@ export async function inspectSessionOwners(
 	}
 	held.sort((a, b) => a.key.localeCompare(b.key));
 	return { directory: "present", ...counts, held };
-}
-
-// =============================================================================
-// Refusal
-// =============================================================================
-
-const SURFACE_NOUNS: Record<SessionOwnerBaseSurface, string> = {
-	app: "the Gajae Code app",
-	terminal: "another terminal",
-	print: "a gjc -p run",
-	"sdk-host": "an SDK session host",
-	"acp-host": "an ACP session host",
-	sdk: "an application using the gjc SDK",
-};
-
-/**
- * How a holder is named to a person (design §3.4). The holder is checked again here, because a
- * caller may build one: anything malformed reads as "another gjc process", never as raw text.
- */
-export function sessionOwnerHolderPhrase(holder: SessionOwnerHolder | undefined): string {
-	if (!holder || !Number.isSafeInteger(holder.pid) || holder.pid <= 0 || !isSurface(holder.surface))
-		return "another gjc process";
-	if (holder.host !== undefined)
-		return SAFE_HOST.test(holder.host)
-			? `a gjc process on ${holder.host} (pid ${holder.pid})`
-			: "another gjc process";
-	const subagent = holder.surface.endsWith(" (subagent)");
-	const base = (subagent ? holder.surface.slice(0, -" (subagent)".length) : holder.surface) as SessionOwnerBaseSurface;
-	const noun = SURFACE_NOUNS[base];
-	return subagent ? `a subagent of ${noun} (pid ${holder.pid})` : `${noun} (pid ${holder.pid})`;
-}
-
-/**
- * A session another live process holds for writing. `message` is the stable machine code; the
- * fixed, path-free `operatorMessage` is what a person sees.
- */
-export class SessionHeldError extends Error {
-	readonly code = "session_held";
-	readonly sessionId: string;
-	readonly holder: SessionOwnerHolder | undefined;
-	readonly operatorMessage: string;
-
-	constructor(sessionId: string, holder?: SessionOwnerHolder) {
-		super("session_held");
-		this.name = "SessionHeldError";
-		this.sessionId = sessionId;
-		this.holder = holder;
-		// Only a safe id is quoted, shortened as the CLI shows it; any other id may hold any text.
-		const subject = SAFE_ID.test(sessionId) ? `Session ${sessionId.slice(0, 8)}` : "This session";
-		this.operatorMessage = `${subject} is open for writing in ${sessionOwnerHolderPhrase(holder)}. Only one process can write a session at a time. Close it there, or fork it to continue in a copy.`;
-	}
 }

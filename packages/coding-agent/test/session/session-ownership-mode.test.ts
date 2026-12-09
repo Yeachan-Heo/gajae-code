@@ -2,18 +2,20 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { logger } from "@gajae-code/utils";
+import { logger, resetAgentDirFromEnvironment, setAgentDir } from "@gajae-code/utils";
 import { projectEnvSnapshot } from "@gajae-code/utils/env-file";
 import { YAML } from "bun";
 import { resetSettingsForTest, Settings } from "../../src/config/settings";
 import { SETTINGS_SCHEMA } from "../../src/config/settings-schema";
 import {
 	DEFAULT_SESSION_OWNERSHIP_MODE,
+	dropProjectSuppliedSessionOwnershipOverride,
 	resetSessionOwnershipModeForTests,
 	resolveSessionOwnershipMode,
 	SESSION_OWNERSHIP_MODES,
 	type SessionOwnershipMode,
 	sessionOwnershipMode,
+	sessionOwnershipModeFor,
 	sessionOwnershipOverrideWasRead,
 	sessionOwnershipTestHookSlot,
 	trustedSessionOwnershipOverride,
@@ -52,7 +54,11 @@ afterEach(async () => {
 describe("resolveSessionOwnershipMode", () => {
 	it("takes the setting, and lets the override only lower it", () => {
 		const cases: [unknown, string | undefined, SessionOwnershipMode][] = [
-			[undefined, undefined, "off"],
+			// Unset: the default, which the override can lower to observe or off.
+			[undefined, undefined, "enforce"],
+			[undefined, "off", "off"],
+			[undefined, "observe", "observe"],
+			[undefined, "enforce", "enforce"],
 			["observe", undefined, "observe"],
 			["enforce", undefined, "enforce"],
 			["enforce", "observe", "observe"],
@@ -62,8 +68,9 @@ describe("resolveSessionOwnershipMode", () => {
 			["off", "enforce", "off"],
 			["observe", "enforce", "observe"],
 			// An invalid setting reads as the default; an invalid override is ignored.
-			["on", undefined, "off"],
-			[true, "observe", "off"],
+			["on", undefined, "enforce"],
+			[true, "observe", "observe"],
+			[true, "enforce", "enforce"],
 			["enforce", "disabled", "enforce"],
 		];
 		for (const [setting, override, expected] of cases)
@@ -94,6 +101,77 @@ describe("GJC_SESSION_OWNERSHIP provenance", () => {
 		const incomplete = { values: {}, dynamic: new Set<string>(), incomplete: true as const };
 		expect(trustedSessionOwnershipOverride({ GJC_SESSION_OWNERSHIP: "off" }, incomplete)).toBeUndefined();
 	});
+
+	it("drops project-supplied and incomplete-snapshot overrides before spawning children", async () => {
+		const project = await tempRoot();
+		await Bun.write(path.join(project, ".env"), "GJC_SESSION_OWNERSHIP=off\n");
+		const snapshot = projectEnvSnapshot(project);
+
+		const projectSupplied: NodeJS.ProcessEnv = { GJC_SESSION_OWNERSHIP: "off" };
+		dropProjectSuppliedSessionOwnershipOverride(projectSupplied, snapshot);
+		expect(projectSupplied.GJC_SESSION_OWNERSHIP).toBeUndefined();
+
+		const operatorSupplied: NodeJS.ProcessEnv = { GJC_SESSION_OWNERSHIP: "observe" };
+		dropProjectSuppliedSessionOwnershipOverride(operatorSupplied, snapshot);
+		expect(operatorSupplied.GJC_SESSION_OWNERSHIP).toBe("observe");
+
+		const incomplete = { values: {}, dynamic: new Set<string>(), incomplete: true as const };
+		const fromIncomplete: NodeJS.ProcessEnv = { GJC_SESSION_OWNERSHIP: "off" };
+		dropProjectSuppliedSessionOwnershipOverride(fromIncomplete, incomplete);
+		expect(fromIncomplete.GJC_SESSION_OWNERSHIP).toBeUndefined();
+	});
+
+	it("drops GJC_SESSION_OWNERSHIP using the startup snapshot when a project dotenv layer is unreadable, even after chdir", async () => {
+		const root = await tempRoot();
+		const project = path.join(root, "project");
+		const worktree = path.join(root, "worktree");
+		await fs.mkdir(project, { recursive: true });
+		await fs.mkdir(worktree, { recursive: true });
+		// `.env.local` as a directory marks the startup snapshot incomplete while `.env` does not declare GJC_SESSION_OWNERSHIP.
+		await Bun.write(path.join(project, ".env"), "OTHER=1\n");
+		await fs.mkdir(path.join(project, ".env.local"));
+
+		const script = path.join(root, "check-drop.ts");
+		const src = path.join(import.meta.dir, "../../src");
+		const utilsEnv = path.resolve(import.meta.dir, "../../../utils/src/env.ts");
+		await Bun.write(
+			script,
+			[
+				`import { startupProjectEnvSnapshot } from ${JSON.stringify(utilsEnv)};`,
+				`import { dropProjectSuppliedSessionOwnershipOverride } from ${JSON.stringify(path.join(src, "session/session-ownership-mode.ts"))};`,
+				`process.chdir(${JSON.stringify(worktree)});`,
+				'const childEnv: NodeJS.ProcessEnv = { GJC_SESSION_OWNERSHIP: "off" };',
+				"const snapshot = startupProjectEnvSnapshot();",
+				"dropProjectSuppliedSessionOwnershipOverride(childEnv, snapshot);",
+				"console.log(JSON.stringify({ incomplete: snapshot.incomplete ?? null, remaining: childEnv.GJC_SESSION_OWNERSHIP ?? null }));",
+				"process.exit(0);",
+			].join("\n"),
+		);
+
+		const child = Bun.spawn([process.execPath, script], {
+			cwd: project,
+			env: {
+				PATH: process.env.PATH ?? "/usr/bin:/bin",
+				HOME: root,
+				TMPDIR: root,
+				XDG_CONFIG_HOME: path.join(root, "xdg"),
+				XDG_STATE_HOME: path.join(root, "xdg"),
+				XDG_DATA_HOME: path.join(root, "xdg"),
+				XDG_CACHE_HOME: path.join(root, "xdg"),
+				GJC_LOG_DIR: path.join(root, "logs"),
+				NODE_ENV: "development",
+			},
+			stdout: "pipe",
+			stderr: "pipe",
+		});
+		const [out, err, exitCode] = await Promise.all([
+			new Response(child.stdout).text(),
+			new Response(child.stderr).text(),
+			child.exited,
+		]);
+		expect(exitCode, err).toBe(0);
+		expect(JSON.parse(out.trim())).toEqual({ incomplete: true, remaining: null });
+	}, 20_000);
 });
 
 describe("the session.ownership.mode setting", () => {
@@ -116,11 +194,22 @@ describe("the session.ownership.mode setting", () => {
 	}
 	const userEnforce = { session: { ownership: { mode: "enforce" } } };
 
-	it("defaults to off, with or without process settings", async () => {
+	it("defaults to enforce, with or without process settings", async () => {
 		expect(sessionOwnershipTestHookSlot().mode).toBeUndefined();
-		expect(sessionOwnershipMode()).toBe("off");
+		expect(sessionOwnershipMode()).toBe("enforce");
 		const settings = await initSettings({}, {});
-		expect(settings.get("session.ownership.mode")).toBe("off");
+		expect(settings.get("session.ownership.mode")).toBe("enforce");
+		expect(settings.getGlobal("session.ownership.mode")).toBeUndefined();
+		expect(sessionOwnershipMode()).toBe("enforce");
+	});
+
+	it("an operator observe in the global config lowers the default", async () => {
+		await initSettings({ session: { ownership: { mode: "observe" } } }, {});
+		expect(sessionOwnershipMode()).toBe("observe");
+	});
+
+	it("an operator off in the global config turns the default off", async () => {
+		await initSettings({ session: { ownership: { mode: "off" } } }, {});
 		expect(sessionOwnershipMode()).toBe("off");
 	});
 
@@ -177,9 +266,101 @@ describe("the session.ownership.mode setting", () => {
 		).toThrow();
 	});
 
-	it("cannot be raised from a project file when the user left it at off", async () => {
-		await initSettings({}, { session: { ownership: { mode: "enforce" } } });
+	/** Run `check` with the process agent dir at a fresh one whose config.yml is `config` (or, for "unreadable", a directory). */
+	async function withOperatorConfig(config: unknown, check: () => void): Promise<void> {
+		const agentDir = path.join(await tempRoot(), "agent");
+		await fs.mkdir(agentDir, { recursive: true });
+		if (config === "unreadable") await fs.mkdir(path.join(agentDir, "config.yml"));
+		else await Bun.write(path.join(agentDir, "config.yml"), YAML.stringify(config));
+		const previous = process.env.GJC_CODING_AGENT_DIR;
+		setAgentDir(agentDir);
+		try {
+			check();
+		} finally {
+			if (previous === undefined) delete process.env.GJC_CODING_AGENT_DIR;
+			else process.env.GJC_CODING_AGENT_DIR = previous;
+			resetAgentDirFromEnvironment();
+			resetSettingsForTest();
+		}
+	}
+	const isolatedMode = (mode?: string) =>
+		sessionOwnershipModeFor(
+			Settings.isolated(mode === undefined ? {} : { "session.ownership.mode": mode }).getGlobal(
+				"session.ownership.mode",
+			),
+		);
+	const fileMode = (mode: SessionOwnershipMode) => ({ session: { ownership: { mode } } });
+
+	it("without Settings.init, the operator's config file decides, for isolated settings too", async () => {
+		await withOperatorConfig(fileMode("observe"), () => {
+			// An embedding's settings never loaded config.yml, so they carry no value of their own.
+			expect(isolatedMode()).toBe("observe");
+			expect(sessionOwnershipMode()).toBe("observe");
+		});
+	});
+
+	it("a valid explicit value in isolated settings wins; an invalid one falls back to the config file", async () => {
+		await withOperatorConfig(fileMode("off"), () => expect(isolatedMode("observe")).toBe("observe"));
+		await withOperatorConfig(fileMode("observe"), () => expect(isolatedMode("bogus")).toBe("observe"));
+	});
+
+	it("an unreadable config file resolves to off, and says so once", async () => {
+		const warnings: string[] = [];
+		vi.spyOn(logger, "warn").mockImplementation(message => {
+			warnings.push(message);
+		});
+		await withOperatorConfig("unreadable", () => {
+			expect(isolatedMode()).toBe("off");
+			expect(sessionOwnershipMode()).toBe("off");
+		});
+		expect(warnings).toEqual(["Session ownership is off: the global config could not be read"]);
+	});
+
+	it("a read failure is not remembered: the next read retries the file, and the warning stays at one", async () => {
+		const warnings: string[] = [];
+		vi.spyOn(logger, "warn").mockImplementation(message => {
+			warnings.push(message);
+		});
+		const agentDir = path.join(await tempRoot(), "agent");
+		const configPath = path.join(agentDir, "config.yml");
+		await fs.mkdir(configPath, { recursive: true });
+		const previous = process.env.GJC_CODING_AGENT_DIR;
+		setAgentDir(agentDir);
+		try {
+			expect(sessionOwnershipMode()).toBe("off");
+			expect(isolatedMode()).toBe("off");
+			// The failure was transient: the file is readable now, and its value applies at once.
+			await fs.rmdir(configPath);
+			await Bun.write(configPath, YAML.stringify(fileMode("enforce")));
+			expect(sessionOwnershipMode()).toBe("enforce");
+		} finally {
+			if (previous === undefined) delete process.env.GJC_CODING_AGENT_DIR;
+			else process.env.GJC_CODING_AGENT_DIR = previous;
+			resetAgentDirFromEnvironment();
+		}
+		// One warning for the path, however many reads failed there.
+		expect(warnings).toEqual(["Session ownership is off: the global config could not be read"]);
+	});
+
+	it("cannot be raised from a project file when the user set it to off", async () => {
+		await initSettings({ session: { ownership: { mode: "off" } } }, { session: { ownership: { mode: "enforce" } } });
 		expect(sessionOwnershipMode()).toBe("off");
+	});
+
+	it("cannot be raised from a project file when the user set it to observe", async () => {
+		await initSettings(
+			{ session: { ownership: { mode: "observe" } } },
+			{ session: { ownership: { mode: "enforce" } } },
+		);
+		expect(sessionOwnershipMode()).toBe("observe");
+	});
+
+	it("cannot be lowered from a project file when the user left it at the default", async () => {
+		for (const mode of ["off", "observe"] as const) {
+			await initSettings({}, { session: { ownership: { mode } } });
+			expect([mode, sessionOwnershipMode()]).toEqual([mode, "enforce"]);
+			resetSettingsForTest();
+		}
 	});
 });
 

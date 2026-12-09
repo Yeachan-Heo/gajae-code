@@ -16,6 +16,7 @@ import { endpointIncarnation } from "./endpoint-authority";
 import { brokerLockHostIdentity } from "./lock-host-identity";
 import { processIncarnation } from "./process-incarnation";
 import { publishableRuntimeAbortCapability } from "./runtime-abort-capability";
+import { publishableRuntimeCloseCapability } from "./runtime-close-capability";
 import {
 	assertSupportedSessionIndexEventVersion,
 	assertSupportedSnapshotVersion,
@@ -163,6 +164,12 @@ export interface SessionIndexEvent {
 	 * returned by session list or any SDK response.
 	 */
 	abortCapability?: string;
+	/**
+	 * Close marker of a host whose in-process owner answers a Broker close of this
+	 * session itself (`runtime-close-capability.ts`). The Broker closes such a row
+	 * only through its endpoint and never signals its process. Broker-private.
+	 */
+	closeCapability?: string;
 	hostUnregisteredReason?: HostUnregisteredReason;
 	terminalUncertain?: boolean;
 	/**
@@ -197,6 +204,8 @@ export interface IndexedSession {
 	lifecycleRequestId?: string;
 	/** Broker-private operator-abort marker of a host without a lifecycle request. */
 	abortCapability?: string;
+	/** Broker-private close marker of a host whose in-process owner closes this session itself. */
+	closeCapability?: string;
 	hostUnregisteredReason?: HostUnregisteredReason;
 	terminalUncertain?: boolean;
 	/** True only for a terminal-uncertain claim written by a forced stale-worktree release. */
@@ -646,6 +655,7 @@ function projectIdentity(
 		endpointFileId: latest.endpointFileId,
 		lifecycleRequestId: latest.lifecycleRequestId,
 		...(latest.abortCapability === undefined ? {} : { abortCapability: latest.abortCapability }),
+		...(latest.closeCapability === undefined ? {} : { closeCapability: latest.closeCapability }),
 		...(hostUnregisteredReason === undefined ? {} : { hostUnregisteredReason }),
 		terminalUncertain,
 		...(latest.forcedStaleRelease === true ? { forcedStaleRelease: true } : {}),
@@ -816,6 +826,30 @@ const SESSION_INDEX_LOCK_OPTIONS = {
 // ownerless transition can be reclaimed during ordinary startup.
 const SESSION_INDEX_STARTUP_LOCK_WAIT_MS =
 	FILE_LOCK_ORPHAN_TRANSITION_ADOPTION_AGE_MS + SESSION_INDEX_LOCK_OPTIONS.retryDelayMs * 2;
+
+/**
+ * Appends allowed for one direct-session registration, or its withdrawal, before giving up.
+ * `SessionIndex.append` takes the shared index lock independently per append, so a peer holding
+ * it is a transient failure.
+ */
+export const DIRECT_SESSION_REGISTRATION_ATTEMPTS = 3;
+
+/**
+ * An index append that failed on lock contention, which a short retry heals. A refused lock
+ * release is an identity verdict, not contention, and is never retried.
+ */
+export function isTransientSessionIndexLockError(error: unknown): boolean {
+	const code = (error as NodeJS.ErrnoException | undefined)?.code;
+	return (
+		code === "sharing_violation" ||
+		code === "access_denied" ||
+		code === "EBUSY" ||
+		code === "EPERM" ||
+		code === "EACCES" ||
+		code === "ENOTEMPTY" ||
+		code === "removal_record_busy"
+	);
+}
 
 /** Bound ordinary bootstrap waits; authorized doctor successors may use the full prepared window. */
 export function sessionIndexStartupLockOptions(
@@ -2023,6 +2057,25 @@ export class SessionIndex {
 				) {
 					const abortCapability = publishableRuntimeAbortCapability();
 					if (abortCapability !== undefined) unsigned.abortCapability = abortCapability;
+				}
+				// The same registration publishes the close marker when this session's owner
+				// answers a Broker close of it in place (an application embedding). Such a row
+				// carries no process incarnation (its own liveness reads `hostIncarnation`): no
+				// broker, of any version, can then verify the process to signal it, so a broker
+				// that predates the marker refuses the close instead of ending every session
+				// the process serves.
+				if (
+					unsigned.type === "host_registered" &&
+					unsigned.pid === process.pid &&
+					unsigned.endpointGeneration > 0 &&
+					unsigned.lifecycleRequestId === undefined &&
+					unsigned.closeCapability === undefined
+				) {
+					const closeCapability = publishableRuntimeCloseCapability(unsigned.sessionId);
+					if (closeCapability !== undefined) {
+						unsigned.closeCapability = closeCapability;
+						delete unsigned.processIncarnation;
+					}
 				}
 				const event: SessionIndexEvent = { ...unsigned, checksum: sessionIndexChecksum(unsigned) };
 				const serialized = JSON.stringify(event);

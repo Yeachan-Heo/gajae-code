@@ -2,6 +2,28 @@
 
 ## [Unreleased]
 
+## [0.22.5] - 2026-12-07
+
+## [0.22.4] - 2026-12-04
+
+### Changed
+
+- `readSseEvents` now reads directly via `stream.getReader()` with a single `AbortSignal` cancel listener instead of piping through a `TransformStream`, and `SseLineBuffer` scans with native `Uint8Array.prototype.indexOf` using zero-copy chunk subarrays when no partial line is buffered, preserving exact CR, LF, CRLF, byte-budget, and EOF semantics.
+
+### Fixed
+
+- `fetchWithRetry` returns a retryable-status response at once when it carries `x-should-retry: false`, instead of retrying it until `maxAttempts` (#7917).
+
+- `extractRetryHint` now parses `Resets in 2h5m54s` style quota reset durations (and Go-style compound durations after `reset after`).
+
+### Security
+
+- Denied `GJC_AGY_CLI_PATH`, `GJC_AGY_MODE`, and `GJC_AGY_PERMISSION_MODE` from project dotenv overlays so repository `.env` files cannot select the spawned Antigravity executable, force native agent mode, or alter ACP permission policy.
+
+## [0.22.3] - 2026-11-28
+
+## [0.22.2] - 2026-11-25
+
 ## [0.22.1] - 2026-11-24
 
 ## [0.22.0] - 2026-11-19

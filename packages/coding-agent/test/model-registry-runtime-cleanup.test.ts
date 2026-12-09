@@ -64,6 +64,28 @@ describe("ModelRegistry runtime source cleanup", () => {
 		expect(getCustomApi("custom-runtime-cleanup-api")).toBeUndefined();
 	});
 
+	test("clearSourceRegistrations drops selector circuits for the removed provider only", () => {
+		const registry = new ModelRegistry(authStorage, modelsJsonPath);
+		registry.registerProvider(
+			"runtime-provider",
+			{
+				baseUrl: "https://runtime.example.com/v1",
+				apiKey: "RUNTIME_KEY",
+				api: "custom-runtime-cleanup-api",
+				streamSimple,
+				models: [baseModel],
+			},
+			sourceId,
+		);
+		registry.openSelectorCircuit("runtime-provider/runtime-model", 60_000, 60_000);
+		registry.openSelectorCircuit("other-provider/model", 60_000, 60_000);
+
+		registry.clearSourceRegistrations(sourceId);
+
+		expect(registry.isSelectorCircuitOpen("runtime-provider/runtime-model")).toBe(false);
+		expect(registry.isSelectorCircuitOpen("other-provider/model")).toBe(true);
+	});
+
 	test("shared AuthStorage keeps registry config and fallback ownership isolated", async () => {
 		const secondModelsJsonPath = path.join(tempDir, "models-second.json");
 		await Bun.write(
