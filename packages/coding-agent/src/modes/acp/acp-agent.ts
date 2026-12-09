@@ -1670,10 +1670,13 @@ export function acpSkillInvocation(
 	blocks: PromptRequest["prompt"],
 	inlineSkills?: ReadonlyMap<string, { name: string }>,
 ): { name: string; args: string } | undefined {
-	if (blocks.length !== 1 || blocks[0]?.type !== "text") return undefined;
-	const text = blocks[0].text.trim();
+	if (!blocks.every(block => block.type === "text")) return undefined;
+	const text = blocks
+		.map(block => block.text)
+		.join("\n")
+		.trim();
 	const match = /^\/skill:([^\s]+)(?:\s+([\s\S]*))?$/.exec(text);
-	if (match?.[1]) return { name: match[1], args: match[2]?.trim() ?? "" };
+	if (blocks.length === 1 && match?.[1]) return { name: match[1], args: match[2]?.trim() ?? "" };
 	if (text.startsWith("/") || !inlineSkills) return undefined;
 	const invocations = parseSkillInvocations(text, inlineSkills);
 	if (invocations.length !== 1) return undefined;
@@ -2724,9 +2727,11 @@ export class AcpAgent implements Agent {
 	): Promise<PromptResponse> {
 		const record = this.#sessions.get(params.sessionId);
 		if (!record) throw new AcpSdkAdapterError("not_found", `Unknown session, not found: ${params.sessionId}`);
-		const textBlock = params.prompt.length === 1 && params.prompt[0]?.type === "text" ? params.prompt[0] : undefined;
+		const text = params.prompt.every(block => block.type === "text")
+			? params.prompt.map(block => block.text).join("\n")
+			: undefined;
 		// The host's enableSkillCommands setting is read under admission ownership below (review P2).
-		const needsInlineSkillDiscovery = textBlock !== undefined && hasInlineSkillTokenCandidate(textBlock.text);
+		const needsInlineSkillDiscovery = text !== undefined && hasInlineSkillTokenCandidate(text);
 		const discoveryAdapter = record.adapter;
 		let inlineSkillCommands: Map<string, { name: string }> | undefined;
 		let admissionReservation: PromptAdmissionReservation | undefined;

@@ -578,8 +578,11 @@ function buildCodeSpanChecker(text: string): (position: number) => boolean {
 		i = runEnd;
 	}
 
-	// Do NOT mark unclosed spans as code; only matched pairs should be marked.
-	// Unclosed backticks are treated as literal text per CommonMark.
+	// Fences extend through EOF; unmatched inline backticks remain literal.
+	for (const [, , isFence, , openPos] of delimiterStack) {
+		if (!isFence) continue;
+		for (let pos = openPos; pos < text.length; pos++) insideCodePositions.add(pos);
+	}
 
 	return (position: number) => insideCodePositions.has(position);
 }

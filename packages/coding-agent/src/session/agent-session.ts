@@ -1388,6 +1388,7 @@ type PromptAdmissionFence = {
 	generation: number;
 	signal: AbortSignal;
 	sessionId: string | undefined;
+	predecessorCancellationGeneration?: number;
 };
 type EagerTodoPrelude = { message: AgentMessage; toolChoice?: ToolChoice };
 type SkillPromptPrelude = {
@@ -17031,13 +17032,39 @@ export class AgentSession {
 			sdkRunToken: readSdkRunCapability(options?.sdkRunCapability),
 		};
 		const assertPromptAdmission = (): void => {
+			refreshPredecessorFence();
 			if (promptAdmissionFence) this.#assertPromptAdmissionFence(promptAdmissionFence);
 		};
-		const preparationSignal = promptAdmissionFence
-			? promptOptions.preflightSignal
-				? AbortSignal.any([promptAdmissionFence.signal, promptOptions.preflightSignal])
-				: promptAdmissionFence.signal
-			: promptOptions.preflightSignal;
+		const refreshPredecessorFence = (): boolean => {
+			if (
+				!promptAdmissionFence ||
+				promptAdmissionFence.predecessorCancellationGeneration === undefined ||
+				promptAdmissionFence.predecessorCancellationGeneration !== this.#promptPreflightCancellationGeneration ||
+				promptAdmissionFence.generation === this.#promptGeneration ||
+				promptOptions.preflightSignal?.aborted ||
+				promptAdmissionFence.sessionId !== this.sessionManager.getSessionId()
+			)
+				return false;
+			promptAdmissionFence.generation = this.#promptGeneration;
+			promptAdmissionFence.signal = promptOptions.preflightSignal
+				? AbortSignal.any([this.#promptPreflightAbortController.signal, promptOptions.preflightSignal])
+				: this.#promptPreflightAbortController.signal;
+			return true;
+		};
+		const awaitPreparation = async <T>(work: Promise<T>): Promise<T> => {
+			for (;;) {
+				try {
+					return await awaitPromptInvocationPreflight(
+						work,
+						promptAdmissionFence?.signal ?? promptOptions.preflightSignal,
+					);
+				} catch (error) {
+					// A predecessor starting its turn is not cancellation. Keep the same preparation
+					// promise (and its side effects), but follow the new generation's cancellation.
+					if (!refreshPredecessorFence()) throw error;
+				}
+			}
+		};
 		assertPromptAdmission();
 		if (promptOptions.preflightSignal?.aborted) throw promptPreflightCancelledError();
 		const skillName = name.trim();
@@ -17051,25 +17078,23 @@ export class AgentSession {
 			throw Object.assign(new Error(`Skill ${skillName} was not found.${availableHint}`), { code: "invalid_input" });
 		}
 		const deepInterviewUserIntentEpoch = this.#claimDeepInterviewUserIntent();
-		const activation = await awaitPromptInvocationPreflight(
+		const activation = await awaitPreparation(
 			resolveSubskillActivationForSkillInvocation({
 				cwd: this.sessionManager.getCwd(),
 				sessionId: this.sessionId,
 				skillName: skill.name,
 				args,
 			}),
-			preparationSignal,
 		);
 		assertPromptAdmission();
 		const internalOptions = promptOptions;
-		const built = await awaitPromptInvocationPreflight(
+		const built = await awaitPreparation(
 			buildSkillPromptMessage(skill, activation.cleanedArgs, {
 				subskillActivation: activation.activation,
 				subskillActivationSet: activation.activeSubskillsToPersist,
 				cwd: this.sessionManager.getCwd(),
 				sessionId: this.sessionId,
 			}),
-			preparationSignal,
 		);
 		assertPromptAdmission();
 		// Register a display entry for queued skill messages so the queue system can properly
@@ -18340,6 +18365,8 @@ export class AgentSession {
 					options?.streamingBehavior !== undefined &&
 					(this.#activeSessionAdmission?.kind === "prompt" ||
 						this.#sessionAdmissionQueue.some(entry => entry.kind === "prompt"));
+				if (promptAdmissionContended)
+					promptAdmissionFence.predecessorCancellationGeneration = this.#promptPreflightCancellationGeneration;
 				const busySubmission = this.#isLiveTurnBusy() || promptAdmissionContended;
 				if (busySubmission && !options?.streamingBehavior) throw new AgentBusyError();
 				const hasPendingUserDirective = this.#toolChoiceQueue.inspect().includes("user-force");

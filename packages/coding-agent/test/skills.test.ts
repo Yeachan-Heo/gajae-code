@@ -167,6 +167,12 @@ describe("parseSkillInvocations", () => {
 		expect(fencedBlockTest[1]?.commandName).toBe("skill:gamma");
 	});
 
+	it("keeps unclosed fenced code literal through EOF", () => {
+		for (const fence of ["```", "~~~", "   ````"]) {
+			expect(parseSkillInvocations(`Example:\n${fence}\n/skill:alpha code`, skillsByCommandName)).toEqual([]);
+		}
+	});
+
 	it("keeps line-boundary inline spans literal", () => {
 		for (const delimiter of ["`", "``"]) {
 			expect(

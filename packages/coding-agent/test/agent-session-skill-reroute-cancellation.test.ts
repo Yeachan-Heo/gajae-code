@@ -231,8 +231,12 @@ test.serial("loads a skill referenced inline in ordinary prompt text", async () 
 		]),
 	);
 	expect(session.resolvePromptSkillInvocation("preserve /skill:unknown literally")).toBeUndefined();
-	for (const delimiter of ["`", "``"]) {
-		const literal = `Example:\n${delimiter} /skill:fixture-skill review${delimiter}`;
+	for (const literal of [
+		"Example:\n` /skill:fixture-skill review`",
+		"Example:\n`` /skill:fixture-skill review``",
+		"Example:\n```\n/skill:fixture-skill review",
+		"Example:\n~~~\n/skill:fixture-skill review",
+	]) {
 		agentPrompt.mockClear();
 		promptCustomMessage.mockClear();
 		await session.prompt(literal);
@@ -1010,6 +1014,97 @@ test.serial(
 		}
 	},
 );
+
+for (const cancel of [false, true]) {
+	test.serial(
+		`inline skill preparation survives predecessor admission but respects cancellation: ${cancel}`,
+		async () => {
+			tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "gjc-skill-contention-"));
+			const model = getBundledModel("anthropic", "claude-sonnet-4-5")!;
+			authStorage = await AuthStorage.create(path.join(tempDir, "auth.db"));
+			authStorage.setRuntimeApiKey("anthropic", "test-key");
+			const refreshEntered = Promise.withResolvers<void>();
+			const refreshRelease = Promise.withResolvers<void>();
+			const loadEntered = Promise.withResolvers<void>();
+			const loadRelease = Promise.withResolvers<void>();
+			const turnEntered = Promise.withResolvers<void>();
+			const turnRelease = Promise.withResolvers<void>();
+			const mock = createMockModel({
+				responses: [
+					async () => {
+						turnEntered.resolve();
+						await turnRelease.promise;
+						return { content: ["predecessor complete"] };
+					},
+					{ content: ["skill complete"] },
+				],
+			});
+			const agent = new Agent({
+				getApiKey: () => "test-key",
+				initialState: { model, systemPrompt: ["Test"], tools: [] },
+				streamFn: mock.stream,
+			});
+			session = new AgentSession({
+				agent,
+				sessionManager: createLifecycleIndependentSessionManager(),
+				settings: Settings.isolated({ "compaction.enabled": false }),
+				modelRegistry: new ModelRegistry(authStorage, path.join(tempDir, "models.yml")),
+				skills: [
+					{
+						name: "fixture-skill",
+						description: "Fixture skill",
+						source: "test",
+						filePath: "/tmp/fixture-skill/SKILL.md",
+						baseDir: "/tmp/fixture-skill",
+						loadContent: async () => {
+							loadEntered.resolve();
+							await loadRelease.promise;
+							return "Contended skill body";
+						},
+					},
+				],
+			});
+			const refresh = vi.spyOn(session, "refreshGjcSubskillTools").mockImplementationOnce(async () => {
+				refreshEntered.resolve();
+				await refreshRelease.promise;
+			});
+			const first = session.prompt("predecessor");
+			await refreshEntered.promise;
+			const pending = session.prompt("Please /skill:fixture-skill continue", { streamingBehavior: "followUp" });
+			const outcome = pending.then(
+				() => "queued",
+				(error: unknown) => error,
+			);
+			try {
+				await loadEntered.promise;
+				refreshRelease.resolve();
+				await turnEntered.promise;
+				if (cancel) session.cancelPendingPreflightForTerminalAbort();
+				loadRelease.resolve();
+				if (cancel) {
+					expect(await outcome).toMatchObject({ code: "busy" });
+					expect(agent.snapshotFollowUp()).toHaveLength(0);
+				} else {
+					expect(await outcome).toBe("queued");
+					expect(agent.snapshotFollowUp()).toHaveLength(1);
+				}
+			} finally {
+				refreshRelease.resolve();
+				loadRelease.resolve();
+				turnRelease.resolve();
+				await first;
+				await outcome;
+				await session.waitForIdle();
+				refresh.mockRestore();
+			}
+			expect(
+				session.messages.some(
+					message => message.role === "custom" && JSON.stringify(message.content).includes("Contended skill body"),
+				),
+			).toBe(!cancel);
+		},
+	);
+}
 
 test.serial("F5: aborting after inline-skill queue admission removes the queued skill before it runs", async () => {
 	const active = await startActiveTurnWithFixtureSkill({ planMode: false });

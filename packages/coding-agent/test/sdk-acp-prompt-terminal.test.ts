@@ -850,6 +850,25 @@ test("ACP inline skill discovery reserves prompt ownership and honors cancellati
 	}
 });
 
+test("ACP inline skill dispatch joins all text blocks in protocol order", async () => {
+	const fixture = await createFixture({ skillCatalogNames: ["fixture-skill"] });
+	try {
+		const pending = fixture.agent.prompt({
+			sessionId: fixture.sessionId,
+			prompt: [
+				{ type: "text", text: "Explain" },
+				{ type: "text", text: "/skill:fixture-skill this" },
+			],
+		});
+		await bounded(fixture.promptDelivered, "split text skill dispatch");
+		expect(fixture.mutationInputs[0]).toMatchObject({ name: "fixture-skill", args: "Explain\n this" });
+		fixture.sendStopped("end_turn");
+		expect(await bounded(pending, "split text completion")).toEqual({ stopReason: "end_turn" });
+	} finally {
+		fixture.dispose();
+	}
+});
+
 test("ACP inline skill dispatch uses every page of a fresh catalog", async () => {
 	const fixture = await createFixture({ paginateSkillDiscovery: true });
 	try {
