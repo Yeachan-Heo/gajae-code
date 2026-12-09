@@ -2789,7 +2789,7 @@ const SESSION_RESET_COMMAND_NAMES: ReadonlySet<string> = new Set(["clear", "new"
 export function isSessionResetSlashCommand(text: string): boolean {
 	const parsed = parseSlashCommand(text);
 	if (!parsed) return false;
-	const command = BUILTIN_SLASH_COMMAND_LOOKUP.get(parsed.name);
+	const command = lookupBuiltinSlashCommand(parsed.name);
 	if (!command || !SESSION_RESET_COMMAND_NAMES.has(command.name)) return false;
 	return parsed.args.length === 0 || command.allowArgs === true;
 }
