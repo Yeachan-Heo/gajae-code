@@ -152,6 +152,16 @@ function memoryStore(start = 1, seed: Record<string, string> = {}): FreshAuditIm
 	};
 }
 
+/**
+ * The `stat` calls a spy saw on the given paths. The spy is process-wide, so
+ * unrelated async work still settling from another test file must not count.
+ */
+function statCallsUnder(stat: { mock: { calls: unknown[][] } }, needles: string[]): string[] {
+	return stat.mock.calls
+		.map(call => String(call[0]))
+		.filter(target => needles.some(needle => target.includes(needle)));
+}
+
 describe("fresh-audit evidence bundle", () => {
 	const tempDirs: string[] = [];
 	afterEach(() => {
@@ -457,7 +467,7 @@ describe("fresh-audit evidence bundle", () => {
 		);
 		expect(annotated.map(item => item.exists)).toEqual([undefined, undefined, true, true, false]);
 		expect(annotated.slice(0, 2).every(item => !("exists" in item))).toBe(true);
-		expect(stat).not.toHaveBeenCalled();
+		expect(statCallsUnder(stat, [path.basename(dir), "attacker"])).toEqual([]);
 		stat.mockRestore();
 	});
 
@@ -472,7 +482,7 @@ describe("fresh-audit evidence bundle", () => {
 			os.tmpdir(),
 		);
 		expect(annotated.map(item => "exists" in item)).toEqual([false, false, false]);
-		expect(stat).not.toHaveBeenCalled();
+		expect(statCallsUnder(stat, ["attacker", "\\\\?"])).toEqual([]);
 		stat.mockRestore();
 	});
 

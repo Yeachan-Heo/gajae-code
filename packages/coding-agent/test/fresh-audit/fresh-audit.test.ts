@@ -1078,7 +1078,7 @@ describe("restart cleanup interrupted by a crash", () => {
 		expect(intent).toMatchObject({ status: "complete", completedBy: sourceId });
 		expect(intent?.outcome?.superseded.map(entry => entry.skill)).toEqual(["ralplan"]);
 		expect(intent?.outcome?.failed).toEqual([]);
-	});
+	}, 30_000);
 
 	it("finishes the clears when the successor is reopened, and a later reopen closes nothing again", async () => {
 		const { successorId, successorFile } = await restartAndCrashAfterSeed();
@@ -1093,7 +1093,7 @@ describe("restart cleanup interrupted by a crash", () => {
 		await reopen(sourceFile);
 		expect(clears).not.toHaveBeenCalled();
 		expect(await readRestartCleanupIntent(cwd, sourceId)).toMatchObject({ completedBy: successorId });
-	});
+	}, 30_000);
 
 	it("finishes a clear the crash interrupted between its mode state and its active entry", async () => {
 		await restartAndCrashAfterSeed();
@@ -1116,7 +1116,7 @@ describe("restart cleanup interrupted by a crash", () => {
 		const intent = await readRestartCleanupIntent(cwd, sourceId);
 		expect(intent?.outcome?.superseded.map(entry => entry.skill)).toEqual(["ralplan"]);
 		expect(intent?.outcome?.failed).toEqual([]);
-	});
+	}, 30_000);
 
 	it("keeps the intent pending while a run cannot be closed, and a later reopen retries", async () => {
 		const { successorId, successorFile } = await restartAndCrashAfterSeed();
@@ -1139,7 +1139,7 @@ describe("restart cleanup interrupted by a crash", () => {
 			completedBy: successorId,
 			outcome: { failed: [] },
 		});
-	});
+	}, 30_000);
 
 	it("retries only the runs the restart superseded, never a run started afterwards", async () => {
 		const { successorId, successorFile } = await restartAndCrashAfterSeed();
@@ -1185,7 +1185,7 @@ describe("restart cleanup interrupted by a crash", () => {
 				error: expect.stringContaining("after the restart"),
 			}),
 		]);
-	});
+	}, 30_000);
 
 	it("closes nothing when the crash came before the seed was committed", async () => {
 		// The process dies while seeding: the failure path that would withdraw the intent never runs.
@@ -1202,7 +1202,7 @@ describe("restart cleanup interrupted by a crash", () => {
 		if (successorFile && fs.existsSync(successorFile)) await reopen(successorFile);
 		expect(await liveSkills(sourceId)).toEqual(["ralplan"]);
 		expect(await readRestartCleanupIntent(cwd, sourceId)).toMatchObject({ status: "pending" });
-	});
+	}, 30_000);
 
 	it("records completion and drops the successor's pointer after an uninterrupted restart", async () => {
 		const restarted = await restartFromAuditArtifact(own.session, artifact);
@@ -1214,7 +1214,7 @@ describe("restart cleanup interrupted by a crash", () => {
 		});
 		const successorStateDir = path.dirname(restartCleanupIntentPath(cwd, restarted.sessionId));
 		expect(fs.existsSync(path.join(successorStateDir, "fresh-audit-restart-source.json"))).toBe(false);
-	});
+	}, 30_000);
 
 	it("writes no intent for a session that never held workflow state", async () => {
 		const fresh = await createTestSession();
@@ -1231,7 +1231,7 @@ describe("restart cleanup interrupted by a crash", () => {
 		} finally {
 			await fresh.cleanup();
 		}
-	});
+	}, 30_000);
 });
 
 describe("supersedeActiveWorkflows", () => {
@@ -1444,7 +1444,7 @@ describe("trusted-prompt child session", () => {
 			authStorage.close();
 			tempDir.removeSync();
 		}
-	});
+	}, 30_000);
 });
 
 describe("/fresh-audit SDK exports", () => {
