@@ -1,6 +1,6 @@
 // Vendored from oh-my-pi (MIT) crates/pi-diff/src/lib.rs @
-// a85bd5228d9f0f619deade1db78fa49420a721e1. Local modifications: flat
-// `ComponentNode` arena in Myers diff, identical/common-prefix fast paths,
+// a85bd5228d9f0f619deade1db78fa49420a721e1. Local modifications: compacting
+// flat `ComponentNode` arena in Myers diff, identical/common-prefix fast paths,
 // and zero-copy slice word tokenization.
 
 //! jsdiff-compatible diff primitives without an FFI dependency.
@@ -17,6 +17,25 @@ const LF: u16 = 0x000a;
 
 /// Sentinel index for the empty component chain head in [`ComponentNode`].
 const NONE_NODE: u32 = u32::MAX;
+
+/// Minimum arena node count before running a mark-and-compact reclamation pass.
+const ARENA_GC_MIN_THRESHOLD: usize = 16_384;
+
+/// Observer hook for Myers arena telemetry (zero-sized no-op in production).
+trait ArenaObserver {
+	fn on_round_end(&mut self, arena_len: usize, arena_cap: usize);
+	fn on_compact(&mut self, live_nodes: usize);
+}
+
+struct NoopObserver;
+
+impl ArenaObserver for NoopObserver {
+	#[inline]
+	fn on_round_end(&mut self, _arena_len: usize, _arena_cap: usize) {}
+
+	#[inline]
+	fn on_compact(&mut self, _live_nodes: usize) {}
+}
 
 /// A run of tokens sharing one edit classification, in forward order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -128,6 +147,79 @@ fn add_to_path(
 	PathState { old_pos: path.old_pos + old_pos_inc, last: push_node(arena, node) }
 }
 
+/// Reclaim unreachable arena nodes by marking chains reachable from the live
+/// frontier (`active_lo..=active_hi`, step 2) and compacting live nodes in
+/// ascending index order. Because every node's `prev` index is strictly less
+/// than its own index, the forward compaction pass remaps `prev` in place and
+/// preserves topological order across repeated compactions.
+#[cold]
+#[inline(never)]
+fn compact_arena(
+	arena: &mut Vec<ComponentNode>,
+	best: &mut [PathState],
+	offset: isize,
+	active_lo: isize,
+	active_hi: isize,
+	remap: &mut Vec<u32>,
+) -> usize {
+	// Clear every slot outside the just-written frontier so retired diagonals
+	// from earlier rounds neither keep dead chains live nor retain stale
+	// pre-compaction arena indices.
+	for (idx, slot) in best.iter_mut().enumerate() {
+		let diag = idx as isize - offset;
+		if diag < active_lo || diag > active_hi || ((diag ^ active_lo) & 1) != 0 {
+			*slot = PathState::EMPTY;
+		}
+	}
+
+	let len = arena.len();
+	remap.clear();
+	remap.resize(len, NONE_NODE);
+
+	// Mark all nodes reachable from the live frontier.
+	let mut diag = active_lo;
+	while diag <= active_hi {
+		let mut cursor = best[(diag + offset) as usize].last;
+		while cursor != NONE_NODE && remap[cursor as usize] == NONE_NODE {
+			remap[cursor as usize] = 0;
+			cursor = arena[cursor as usize].prev;
+		}
+		diag += 2;
+	}
+
+	// Compact live nodes in ascending order (`node.prev < read` guarantees
+	// `remap[node.prev]` already holds its compacted index).
+	let mut write = 0u32;
+	for read in 0..len {
+		if remap[read] != NONE_NODE {
+			let mut node = arena[read];
+			if node.prev != NONE_NODE {
+				let new_prev = remap[node.prev as usize];
+				debug_assert!(new_prev < write, "arena must stay topologically ordered");
+				node.prev = new_prev;
+			}
+			arena[write as usize] = node;
+			remap[read] = write;
+			write += 1;
+		}
+	}
+	arena.truncate(write as usize);
+
+	// Rewrite live frontier heads to compacted indices.
+	let mut diag = active_lo;
+	while diag <= active_hi {
+		let slot = &mut best[(diag + offset) as usize];
+		if slot.last != NONE_NODE {
+			let new_last = remap[slot.last as usize];
+			debug_assert!(new_last < write, "remapped frontier head out of bounds");
+			slot.last = new_last;
+		}
+		diag += 2;
+	}
+
+	write as usize
+}
+
 /// Convert the winning component chain into forward-ordered runs.
 fn build_runs(arena: &[ComponentNode], mut cursor: u32) -> Vec<Run> {
 	let mut runs = Vec::new();
@@ -144,6 +236,15 @@ fn build_runs(arena: &[ComponentNode], mut cursor: u32) -> Vec<Run> {
 /// (non-`oneChangePerToken`, no timeout / `maxEditLength`) execution path so
 /// the resulting run structure is identical.
 pub fn myers_diff(old: &[u32], new: &[u32]) -> Vec<Run> {
+	myers_diff_observed(old, new, ARENA_GC_MIN_THRESHOLD, &mut NoopObserver)
+}
+
+fn myers_diff_observed(
+	old: &[u32],
+	new: &[u32],
+	min_gc_threshold: usize,
+	observer: &mut impl ArenaObserver,
+) -> Vec<Run> {
 	let old_len = old.len() as isize;
 	let new_len = new.len() as isize;
 
@@ -153,17 +254,33 @@ pub fn myers_diff(old: &[u32], new: &[u32]) -> Vec<Run> {
 	while seed_common < seed_limit && old[seed_common] == new[seed_common] {
 		seed_common += 1;
 	}
-	if seed_common == old.len() && seed_common == new.len() {
-		return if seed_common == 0 {
-			Vec::new()
-		} else {
+	if seed_common == old.len() || seed_common == new.len() {
+		if old.is_empty() && new.is_empty() {
+			return Vec::new();
+		}
+		let mut runs = Vec::with_capacity(2);
+		if seed_common > 0 {
 			let count = u32::try_from(seed_common).expect("common run length exceeded u32::MAX");
-			vec![Run { count, added: false, removed: false }]
-		};
+			runs.push(Run { count, added: false, removed: false });
+		}
+		if old.len() > seed_common {
+			let count =
+				u32::try_from(old.len() - seed_common).expect("removed run length exceeded u32::MAX");
+			runs.push(Run { count, added: false, removed: true });
+		} else if new.len() > seed_common {
+			let count =
+				u32::try_from(new.len() - seed_common).expect("added run length exceeded u32::MAX");
+			runs.push(Run { count, added: true, removed: false });
+		}
+		return runs;
 	}
 
+	let min_gc_threshold = min_gc_threshold.clamp(1, (NONE_NODE as usize) - 1);
 	let max_edit = old_len + new_len;
 	let mut arena = Vec::with_capacity((old.len() + new.len()).min(4096));
+	let mut remap: Vec<u32> = Vec::new();
+	let mut gc_threshold = min_gc_threshold;
+
 	let mut seed = PathState { old_pos: seed_common as isize - 1, last: NONE_NODE };
 	if seed_common > 0 {
 		let count = u32::try_from(seed_common).expect("common run length exceeded u32::MAX");
@@ -193,7 +310,7 @@ pub fn myers_diff(old: &[u32], new: &[u32]) -> Vec<Run> {
 				while new_half < needed_half {
 					new_half *= 2;
 				}
-				new_half = new_half.min((max_edit + 1) as usize);
+				new_half = new_half.min(old.len().max(new.len()).saturating_add(1).max(needed_half));
 				let shift = new_half - half_cap;
 				let mut grown = vec![PathState::EMPTY; 2 * new_half + 1];
 				grown[shift..shift + best.len()].copy_from_slice(&best);
@@ -229,6 +346,7 @@ pub fn myers_diff(old: &[u32], new: &[u32]) -> Vec<Run> {
 			};
 			let new_pos = extract_common(&mut base_path, new, old, diagonal, &mut arena);
 			if base_path.old_pos + 1 >= old_len && new_pos + 1 >= new_len {
+				observer.on_round_end(arena.len(), arena.capacity());
 				return build_runs(&arena, base_path.last);
 			}
 			if base_path.old_pos + 1 >= old_len {
@@ -239,6 +357,15 @@ pub fn myers_diff(old: &[u32], new: &[u32]) -> Vec<Run> {
 			}
 			best[idx] = base_path;
 			diagonal += 2;
+		}
+		observer.on_round_end(arena.len(), arena.capacity());
+		let trigger = gc_threshold.max(best.len()).min((NONE_NODE as usize) - 1);
+		if arena.len() >= trigger && diagonal > lo_diag {
+			let live = compact_arena(&mut arena, &mut best, offset, lo_diag, diagonal - 2, &mut remap);
+			observer.on_compact(live);
+			gc_threshold = live
+				.saturating_mul(2)
+				.clamp(min_gc_threshold, (NONE_NODE as usize) - 1);
 		}
 		edit_length += 1;
 	}
@@ -2038,5 +2165,223 @@ mod tests {
 		let expected = ref_myers_diff(&old, &new);
 		assert_eq!(actual, expected);
 		assert_runs_reconstruct(&old, &new, &actual);
+	}
+
+	#[derive(Default)]
+	struct PeakArenaObserver {
+		peak_len:    usize,
+		peak_cap:    usize,
+		peak_live:   usize,
+		compactions: usize,
+	}
+
+	impl ArenaObserver for PeakArenaObserver {
+		fn on_round_end(&mut self, arena_len: usize, arena_cap: usize) {
+			self.peak_len = self.peak_len.max(arena_len);
+			self.peak_cap = self.peak_cap.max(arena_cap);
+		}
+
+		fn on_compact(&mut self, live_nodes: usize) {
+			self.compactions += 1;
+			self.peak_live = self.peak_live.max(live_nodes);
+		}
+	}
+
+	#[test]
+	fn myers_arena_reclaims_nodes_for_disjoint_inputs() {
+		// Equal-length fully disjoint inputs explore ~n^2 states without common
+		// prefixes, but live frontier paths contain at most two components each.
+		// With compaction, peak retained arena nodes stay O(n) rather than O(n^2).
+		const N: u32 = 2_000;
+		let old: Vec<u32> = (0..N).collect();
+		let new: Vec<u32> = (N..2 * N).collect();
+		let mut obs = PeakArenaObserver::default();
+		let runs = myers_diff_observed(&old, &new, ARENA_GC_MIN_THRESHOLD, &mut obs);
+		assert_eq!(runs, vec![Run { count: N, added: false, removed: true }, Run {
+			count:   N,
+			added:   true,
+			removed: false,
+		},]);
+		assert!(obs.compactions > 0, "expected arena compaction to trigger on disjoint inputs");
+		assert!(
+			obs.peak_live <= (2 * N as usize) + 2,
+			"live nodes {} exceeded 2*N+2 frontier bound",
+			obs.peak_live
+		);
+		// Without reclamation, N=2,000 retains ~4,000,000 nodes (~46 MiB).
+		assert!(
+			obs.peak_len < ARENA_GC_MIN_THRESHOLD + 2 * (N as usize) + 256,
+			"peak arena len {} grew beyond linear bound",
+			obs.peak_len
+		);
+		assert!(obs.peak_cap <= 65_536, "peak arena capacity {} grew unexpectedly", obs.peak_cap);
+
+		// Asymmetric disjoint inputs (both orientations) also reclaim dead nodes.
+		let long_old: Vec<u32> = (0..2_000).collect();
+		let short_new: Vec<u32> = (10_000..10_300).collect();
+		let mut asym_obs = PeakArenaObserver::default();
+		let asym_runs =
+			myers_diff_observed(&long_old, &short_new, ARENA_GC_MIN_THRESHOLD, &mut asym_obs);
+		assert_eq!(asym_runs, vec![Run { count: 2_000, added: false, removed: true }, Run {
+			count:   300,
+			added:   true,
+			removed: false,
+		},]);
+		assert!(asym_obs.compactions > 0);
+		assert!(
+			asym_obs.peak_live <= 602,
+			"asymmetric peak live {} exceeded bound",
+			asym_obs.peak_live
+		);
+		assert!(
+			asym_obs.peak_len < 30_000,
+			"asymmetric peak len {} exceeded bound",
+			asym_obs.peak_len
+		);
+
+		let mut rev_asym_obs = PeakArenaObserver::default();
+		let rev_asym_runs =
+			myers_diff_observed(&short_new, &long_old, ARENA_GC_MIN_THRESHOLD, &mut rev_asym_obs);
+		assert_eq!(rev_asym_runs, vec![Run { count: 300, added: false, removed: true }, Run {
+			count:   2_000,
+			added:   true,
+			removed: false,
+		},]);
+		assert!(rev_asym_obs.compactions > 0);
+		assert!(
+			rev_asym_obs.peak_live <= 602,
+			"reverse asymmetric peak live {} exceeded bound",
+			rev_asym_obs.peak_live
+		);
+
+		// Pure prefix / pure append / pure truncate paths allocate zero arena nodes.
+		for (p_old, p_new) in [
+			(vec![], vec![1, 2, 3, 4]),
+			(vec![1, 2, 3, 4], vec![]),
+			(vec![1, 2], vec![1, 2, 3, 4, 5]),
+			(vec![1, 2, 3, 4, 5], vec![1, 2]),
+		] {
+			let mut prefix_obs = PeakArenaObserver::default();
+			let actual = myers_diff_observed(&p_old, &p_new, ARENA_GC_MIN_THRESHOLD, &mut prefix_obs);
+			assert_eq!(actual, ref_myers_diff(&p_old, &p_new));
+			assert_eq!(prefix_obs.peak_len, 0);
+		}
+	}
+
+	#[test]
+	fn myers_compaction_preserves_parity_across_forced_gc_cycles() {
+		// Force aggressive compaction (min_gc_threshold = 16) across complex
+		// shared-prefix DAGs, boundary clamping (`min_diagonal`/`max_diagonal`),
+		// and frontier growth, asserting exact parity with the reference Rc oracle.
+		let mut total_compactions = 0usize;
+
+		let structured_cases: Vec<(Vec<u32>, Vec<u32>)> = vec![
+			// Reversed sequence (single shared diagonal match per pair, many ties).
+			((0..250).collect(), (0..250).rev().collect()),
+			// Interleaved matches and mismatches stressing long live component chains.
+			(
+				(0..300)
+					.map(|i| if i % 2 == 0 { 0 } else { 10_000 + i })
+					.collect(),
+				(0..300)
+					.map(|i| if i % 2 == 0 { 0 } else { 20_000 + i })
+					.collect(),
+			),
+			// Frontier growth past half_cap=256 combined with repeated compaction.
+			((0..320).collect(), (320..640).collect()),
+			((0..400).collect(), (0..80).chain(1_000..1_320).collect()),
+		];
+		for (old, new) in &structured_cases {
+			let mut obs = PeakArenaObserver::default();
+			let actual = myers_diff_observed(old, new, 16, &mut obs);
+			let expected = ref_myers_diff(old, new);
+			assert_eq!(actual, expected);
+			assert_runs_reconstruct(old, new, &actual);
+			assert!(obs.compactions > 0);
+			total_compactions += obs.compactions;
+		}
+
+		// 120 seeded random sequences over small alphabets (heavy shared prefixes).
+		let mut rng = Rng::new(0x736f_6d65_7073_6575);
+		for case_idx in 0..120 {
+			let alpha = match case_idx % 4 {
+				0 => 2,
+				1 => 4,
+				2 => 8,
+				_ => 16,
+			};
+			let old_n = 30 + rng.usize(70);
+			let new_n = 30 + rng.usize(70);
+			let old: Vec<u32> = (0..old_n).map(|_| rng.usize(alpha) as u32).collect();
+			let new: Vec<u32> = (0..new_n).map(|_| rng.usize(alpha) as u32).collect();
+			let mut obs = PeakArenaObserver::default();
+			let actual = myers_diff_observed(&old, &new, 16, &mut obs);
+			let expected = ref_myers_diff(&old, &new);
+			assert_eq!(actual, expected, "forced-GC parity mismatch at seed {case_idx}");
+			assert_runs_reconstruct(&old, &new, &actual);
+			total_compactions += obs.compactions;
+		}
+		assert!(total_compactions > 100, "expected >100 forced compactions, got {total_compactions}");
+	}
+
+	#[test]
+	fn compaction_parity_through_line_and_word_entry_points() {
+		use std::fmt::Write as _;
+
+		// 450 disjoint lines (~200k explored Myers states) triggers multiple
+		// production-threshold compactions through all public line/patch/word APIs.
+		let mut old_lines_str = String::new();
+		let mut new_lines_str = String::new();
+		for i in 0..450 {
+			let _ = writeln!(old_lines_str, "old_line_{i:04}");
+			let _ = writeln!(new_lines_str, "new_line_{i:04}");
+		}
+		let old_u16 = u16s(&old_lines_str);
+		let new_u16 = u16s(&new_lines_str);
+
+		let runs_str = line_runs_str(&old_lines_str, &new_lines_str);
+		let runs_u16 = line_runs_u16(&old_u16, &new_u16);
+		let expected_runs = vec![Run { count: 450, added: false, removed: true }, Run {
+			count:   450,
+			added:   true,
+			removed: false,
+		}];
+		assert_eq!(runs_str, expected_runs);
+		assert_eq!(runs_u16, expected_runs);
+
+		let changes_u16 = diff_lines_u16(&old_u16, &new_u16);
+		assert_eq!(changes_u16.len(), 2);
+		assert_eq!(changes_u16[0], Change {
+			value:   old_u16.clone(),
+			count:   450,
+			added:   false,
+			removed: true,
+		});
+		assert_eq!(changes_u16[1], Change {
+			value:   new_u16.clone(),
+			count:   450,
+			added:   true,
+			removed: false,
+		});
+
+		let hunks = structured_patch_hunks_u16(&old_u16, &new_u16, Some(3));
+		assert_eq!(hunks.len(), 1);
+		assert_eq!(
+			(hunks[0].old_start, hunks[0].old_lines, hunks[0].new_start, hunks[0].new_lines),
+			(1, 450, 1, 450)
+		);
+
+		let mut old_words = String::new();
+		let mut new_words = String::new();
+		for i in 0..350 {
+			let _ = write!(old_words, "alpha{i} ");
+			let _ = write!(new_words, "omega{i} ");
+		}
+		let old_words_u16 = u16s(&old_words);
+		let new_words_u16 = u16s(&new_words);
+		let actual_words = diff_words_u16(&old_words_u16, &new_words_u16);
+		let expected_words = ref_diff_words_u16(&old_words_u16, &new_words_u16);
+		assert_eq!(actual_words, expected_words);
+		assert_word_changes_reconstruct(&old_words_u16, &new_words_u16, &actual_words);
 	}
 }
