@@ -1,3 +1,5 @@
+import { terminalWriterPendingBytes } from "./terminal-writer";
+
 export type AnimationCadence = 16 | 80;
 
 type TimerHandle = ReturnType<typeof setInterval>;
@@ -11,9 +13,9 @@ interface CadenceBucket {
 
 // Animation ticks are decorative. When the output sink cannot keep up — a
 // remote terminal over SSH, a multiplexer, a slow pipe — those frames are not
-// merely wasted, they queue. Bun buffers whatever `write()` could not hand to
-// the OS, so the renderer runs ahead of the wire and the user watches a backlog
-// drain instead of the current frame.
+// merely wasted, they queue. Bun (or the Unix native TtyWriter pump) buffers
+// whatever `write()` could not hand to the OS, so the renderer runs ahead of
+// the wire and the user watches a backlog drain instead of the current frame.
 //
 // Dropping a decorative tick loses nothing: the next one redraws from live state.
 // Skipping is therefore always safe here, and must never be extended to renders
@@ -24,8 +26,10 @@ let bufferedOutputBytesProbe: (() => number | undefined) | undefined;
 let skippedTicks = 0;
 
 function outputIsCongested(): boolean {
-	const stdout = globalThis.process?.stdout as { writableLength?: number } | undefined;
-	const buffered = bufferedOutputBytesProbe ? bufferedOutputBytesProbe() : stdout?.writableLength;
+	const buffered = bufferedOutputBytesProbe
+		? bufferedOutputBytesProbe()
+		: (terminalWriterPendingBytes() ??
+			(globalThis.process?.stdout as { writableLength?: number } | undefined)?.writableLength);
 	// A healthy TTY drains synchronously and reports 0 here, so this is a no-op
 	// locally and only engages once bytes are genuinely stuck.
 	return typeof buffered === "number" && buffered > DEFAULT_CONGESTION_THRESHOLD_BYTES;

@@ -123,6 +123,90 @@ describe("AgentSession oversized auto-maintenance guard", () => {
 		});
 	});
 
+	it("does not latch the skip when one candidate overflowed but another failed differently", async () => {
+		const fallback = getBundledModel("openai-codex", "gpt-5.4-mini");
+		if (!fallback) throw new Error("Expected bundled fallback model to exist");
+		authStorage.setRuntimeApiKey(fallback.provider, "test-key");
+		session.settings.setModelRole("default", `${fallback.provider}/${fallback.id}`);
+		appendConversation("multi-candidate");
+		const compactSpy = vi
+			.spyOn(compactionModule, "compact")
+			.mockRejectedValueOnce(new Error("prompt is too long: 213462 tokens > 200000 maximum"))
+			.mockRejectedValue(new Error("upstream gateway returned 502"));
+
+		await session.runIdleCompaction();
+		const callsAfterFirstRun = compactSpy.mock.calls.length;
+		await session.runIdleCompaction();
+
+		// The 502 fallback could recover, so the unchanged request is tried again on both candidates.
+		expect(callsAfterFirstRun).toBe(2);
+		expect(compactSpy).toHaveBeenCalledTimes(4);
+	});
+
+	it("withholds every candidate's configured key from the aggregated compaction failure", async () => {
+		const fallback = getBundledModel("openai-codex", "gpt-5.4-mini");
+		if (!fallback) throw new Error("Expected bundled fallback model to exist");
+		authStorage.setRuntimeApiKey("anthropic", "ABCD-EFGH-IJKL-MNOP");
+		authStorage.setRuntimeApiKey(fallback.provider, "wxyz-plain-letters");
+		session.settings.setModelRole("default", `${fallback.provider}/${fallback.id}`);
+		appendConversation("echoed-keys");
+		const events: Extract<AgentSessionEvent, { type: "auto_compaction_end" }>[] = [];
+		session.subscribe(event => {
+			if (event.type === "auto_compaction_end") events.push(event);
+		});
+		vi.spyOn(compactionModule, "compact").mockImplementation(async (_preparation, _model, apiKey) => {
+			throw new Error(`upstream gateway returned 502\n${apiKey}\nretry later`);
+		});
+
+		await session.runIdleCompaction();
+
+		const errorMessage = events.at(-1)?.errorMessage ?? "";
+		expect(errorMessage).toContain("2 compaction candidates failed");
+		expect(errorMessage).toContain("upstream gateway returned 502 [credential details withheld]");
+		for (const secret of ["ABCD", "MNOP", "wxyz", "plain-letters"]) expect(errorMessage).not.toContain(secret);
+	});
+
+	it("withholds the failed candidate's key from the fallback substitution notice", async () => {
+		const fallback = getBundledModel("openai-codex", "gpt-5.4-mini");
+		if (!fallback) throw new Error("Expected bundled fallback model to exist");
+		authStorage.setRuntimeApiKey("anthropic", "ABCD-EFGH-IJKL-MNOP");
+		authStorage.setRuntimeApiKey(fallback.provider, "fallback-key");
+		session.settings.setModelRole("default", `${fallback.provider}/${fallback.id}`);
+		appendConversation("notice-key");
+		const notices: string[] = [];
+		session.subscribe(event => {
+			if (event.type === "notice" && event.source === "compaction-recovery" && event.message)
+				notices.push(event.message);
+		});
+		vi.spyOn(compactionModule, "compact").mockImplementation(async (_preparation, _model, apiKey) => {
+			throw new Error(`upstream gateway returned 502\n${apiKey}\n\u202Eretry later`);
+		});
+
+		await session.runIdleCompaction();
+
+		expect(notices.length).toBeGreaterThan(0);
+		for (const notice of notices) {
+			for (const secret of ["ABCD", "MNOP"]) expect(notice).not.toContain(secret);
+			expect(notice).toContain("upstream gateway returned 502 [credential details withheld]");
+		}
+	});
+
+	it("latches the skip when every candidate overflowed", async () => {
+		const fallback = getBundledModel("openai-codex", "gpt-5.4-mini");
+		if (!fallback) throw new Error("Expected bundled fallback model to exist");
+		authStorage.setRuntimeApiKey(fallback.provider, "test-key");
+		session.settings.setModelRole("default", `${fallback.provider}/${fallback.id}`);
+		appendConversation("all-overflow");
+		const compactSpy = vi
+			.spyOn(compactionModule, "compact")
+			.mockRejectedValue(new Error("prompt is too long: 213462 tokens > 200000 maximum"));
+
+		await session.runIdleCompaction();
+		await session.runIdleCompaction();
+
+		expect(compactSpy).toHaveBeenCalledTimes(2);
+	});
+
 	it("allows a new oversized maintenance attempt after the conversation changes", async () => {
 		appendConversation("initial");
 		const compactSpy = vi.spyOn(compactionModule, "compact").mockRejectedValue(new Error("request_too_large"));

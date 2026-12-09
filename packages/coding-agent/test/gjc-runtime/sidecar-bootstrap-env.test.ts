@@ -33,4 +33,14 @@ describe("coordinator sidecar bootstrap provenance", () => {
 		const url = "https://operator.example/key";
 		expect(trustedCoordinatorEnv(URL_ENV, { [URL_ENV]: url }, emptySnapshot)).toBe(url);
 	});
+
+	it("rejects bootstrap values when the project dotenv snapshot is incomplete", () => {
+		const incompleteSnapshot = { values: {}, dynamic: new Set<string>(), incomplete: true as const };
+		const env = {
+			[URL_ENV]: "https://operator.example/key",
+			[KEY_ENV]: "b3BlcmF0b3Ita2V5",
+		};
+		expect(trustedCoordinatorEnv(URL_ENV, env, incompleteSnapshot)).toBeUndefined();
+		expect(trustedCoordinatorEnv(KEY_ENV, env, incompleteSnapshot)).toBeUndefined();
+	});
 });
