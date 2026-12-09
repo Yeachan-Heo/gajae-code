@@ -2163,8 +2163,25 @@ export async function executionApprovalLineage(
 		const upstream = current.value.handoff_from;
 		if (upstream && upstream !== "deep-interview" && upstream !== "ultragoal")
 			throw new StateCommandError(2, "execution approval has unsupported upstream lineage");
-		// Backward handoff from ultragoal: return ordinary lineage (no crystal through ultragoal)
-		if (upstream === "ultragoal") return "ordinary";
+		// Backward handoff from ultragoal: validate ultragoal state and return ordinary lineage
+		if (upstream === "ultragoal") {
+			const ultragoalPath = modeStateFile(cwd, "ultragoal", sessionId);
+			const ultragoalRead = await readExistingStateForMutation(ultragoalPath);
+			if (ultragoalRead.kind !== "valid")
+				throw new StateCommandError(2, "execution approval cannot authenticate Ultragoal approval lineage");
+			assertNoFutureWorkflowEnvelope(ultragoalRead.value, "ultragoal", "execution approval upstream");
+			if (await warnAndAuditOutOfBandIfNeeded(cwd, sessionId, ultragoalPath, "ultragoal"))
+				throw new StateCommandError(2, "execution approval refuses tampered upstream state");
+			const expectedHandoffAt = current.value.upstream_handoff_at ?? current.value.handoff_at;
+			if (
+				ultragoalRead.value.active !== false ||
+				ultragoalRead.value.current_phase !== "handoff" ||
+				ultragoalRead.value.handoff_to !== stage ||
+				ultragoalRead.value.handoff_at !== expectedHandoffAt
+			)
+				throw new StateCommandError(2, "execution approval cannot authenticate Ultragoal approval lineage");
+			return "ordinary";
+		}
 		if (!(await hasCurrentDeepInterviewHandoff(cwd, sessionId, "ralplan", current.value))) return "ordinary";
 		const read = await readExistingStateForMutation(modeStateFile(cwd, "deep-interview", sessionId));
 		if (read.kind !== "valid") throw new StateCommandError(2, "execution approval upstream state is unavailable");

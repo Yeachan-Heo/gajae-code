@@ -187,14 +187,12 @@ describe("Ultragoal backward handoff to ralplan execution approval", () => {
 		});
 	});
 
-	it("accepts ultragoal as valid upstream lineage", async () => {
+	it("rejects forged ultragoal handoff without matching ultragoal state", async () => {
 		await withSession(async (cwd, _manager, sessionId) => {
 			// Publish a ralplan final without any upstream
 			await publishRalplanFinal(cwd, sessionId, 1);
-			const lineage1 = await executionApprovalLineage(cwd, sessionId, "ralplan");
-			expect(lineage1).toBe("ordinary");
 
-			// Simulate backward handoff from ultragoal
+			// Forge a handoff_from: ultragoal in ralplan state WITHOUT creating matching ultragoal state
 			const ralplanPath = modeStatePath(cwd, sessionId, "ralplan");
 			const ralplanStateModified = await readJson(ralplanPath);
 			if (ralplanStateModified) {
@@ -204,9 +202,16 @@ describe("Ultragoal backward handoff to ralplan execution approval", () => {
 			// Properly update checksum when modifying state
 			await writeJson(ralplanPath, stampWorkflowEnvelopeChecksum(ralplanStateModified, ralplanPath));
 
-			// Should accept ultragoal as valid upstream and return "ordinary"
-			const lineageAfter = await executionApprovalLineage(cwd, sessionId, "ralplan");
-			expect(lineageAfter).toBe("ordinary");
+			// Should throw error because ultragoal state doesn't exist
+			let errorThrown = false;
+			try {
+				await executionApprovalLineage(cwd, sessionId, "ralplan");
+			} catch (e) {
+				if (e instanceof Error && e.message.includes("cannot authenticate Ultragoal")) {
+					errorThrown = true;
+				}
+			}
+			expect(errorThrown).toBe(true);
 		});
 	});
 
