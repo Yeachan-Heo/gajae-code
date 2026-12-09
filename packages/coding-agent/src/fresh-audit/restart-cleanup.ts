@@ -106,6 +106,8 @@ export interface FreshAuditRestartCleanupIntent {
 	successorSessionId: string;
 	/** Transcript whose durable seed commits the intent; without one the intent never commits. */
 	successorSessionFile?: string;
+	/** `seedId` of the restart's seed; only a seed carrying it commits the intent. */
+	seedId: string;
 	createdAt: string;
 	/** Runs live when the restart began; recovery closes only these. */
 	runs: SupersedeTarget[] | "unknown";
@@ -170,6 +172,7 @@ export async function readRestartCleanupIntent(
 		typeof raw.sourceArtifact !== "string" ||
 		typeof raw.successorSessionId !== "string" ||
 		(raw.successorSessionFile !== undefined && typeof raw.successorSessionFile !== "string") ||
+		typeof raw.seedId !== "string" ||
 		(raw.runs !== "unknown" && !Array.isArray(raw.runs)) ||
 		(raw.status !== "pending" && raw.status !== "complete")
 	) {
@@ -470,6 +473,7 @@ export async function prepareRestartCleanup(input: {
 	sourceArtifact: string;
 	successorSessionId: string;
 	successorSessionFile: string | undefined;
+	seedId: string;
 	runs: SupersedeTarget[] | "unknown";
 }): Promise<FreshAuditRestartCleanupIntent> {
 	const { cwd, sourceSessionId, successorSessionId, runs } = input;
@@ -480,6 +484,7 @@ export async function prepareRestartCleanup(input: {
 		sourceArtifact: input.sourceArtifact,
 		successorSessionId,
 		...(input.successorSessionFile ? { successorSessionFile: input.successorSessionFile } : {}),
+		seedId: input.seedId,
 		createdAt: new Date().toISOString(),
 		runs,
 		status: "pending",
@@ -563,8 +568,14 @@ export async function seedIsDurable(intent: FreshAuditRestartCleanupIntent): Pro
 	if (header?.type !== "session" || header.id !== intent.successorSessionId) return false;
 	return entries.some(entry => {
 		if (entry.type !== "custom_message" || entry.customType !== FRESH_AUDIT_RESTART_MESSAGE_TYPE) return false;
-		const details = entry.details as { sourceSessionId?: unknown; sourceArtifact?: unknown } | undefined;
-		return details?.sourceSessionId === intent.sourceSessionId && details.sourceArtifact === intent.sourceArtifact;
+		const details = entry.details as
+			| { seedId?: unknown; sourceSessionId?: unknown; sourceArtifact?: unknown }
+			| undefined;
+		return (
+			details?.seedId === intent.seedId &&
+			details.sourceSessionId === intent.sourceSessionId &&
+			details.sourceArtifact === intent.sourceArtifact
+		);
 	});
 }
 

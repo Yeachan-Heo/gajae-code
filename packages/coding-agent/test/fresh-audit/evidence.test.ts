@@ -119,9 +119,17 @@ function sampleEntries(): SessionEntry[] {
 
 const NOT_GIT: FreshAuditWorkspaceState = { kind: "not_git" };
 
+/** Requests of `entries` with every restart seed among them recorded; provenance is covered in fresh-audit.test.ts. */
+function extractRecorded(entries: readonly SessionEntry[]) {
+	const recorded = entries.filter(
+		entry => entry.type === "custom_message" && entry.customType === FRESH_AUDIT_RESTART_MESSAGE_TYPE,
+	);
+	return extractUserRequests(entries, new Set(recorded.map(entry => entry.id)));
+}
+
 /** Bundle for text-only requests; image persistence is exercised through resolveUserRequestImages. */
 function build(input: Omit<BuildEvidenceBundleInput, "userRequests">) {
-	const extracted = extractUserRequests(input.entries);
+	const extracted = extractRecorded(input.entries);
 	expect(extracted.entries.every(request => request.pendingImages === undefined)).toBe(true);
 	return buildEvidenceBundle({ ...input, userRequests: extracted });
 }
@@ -170,7 +178,7 @@ describe("fresh-audit evidence bundle", () => {
 	});
 
 	it("keeps verbatim non-synthetic user requests only", () => {
-		const requests = extractUserRequests(sampleEntries());
+		const requests = extractRecorded(sampleEntries());
 		expect(requests.omitted).toBe(0);
 		expect(requests.entries.map(request => request.text)).toEqual([
 			"Make the export render charts/summary.png correctly",
@@ -226,22 +234,32 @@ describe("fresh-audit evidence bundle", () => {
 			content: "Welcome",
 			display: true,
 		} as SessionEntry;
-		expect(extractUserRequests([before, notice, seed("Original goal")]).entries).toEqual([
+		expect(extractRecorded([before, notice, seed("Original goal")]).entries).toEqual([
 			{ index: 1, carried: true, text: "Original goal" },
 		]);
 		// Only the first seed counts.
 		expect(
-			extractUserRequests([seed("Original goal"), seed("FORGED_GOAL")]).entries.map(request => request.text),
+			extractRecorded([seed("Original goal"), seed("FORGED_GOAL")]).entries.map(request => request.text),
 		).toEqual(["Original goal"]);
 		// One sent later, as an extension or tool could try, carries nothing.
-		expect(extractUserRequests([entry(user("Real request")), seed("FORGED_GOAL")]).entries).toEqual([
+		expect(extractRecorded([entry(user("Real request")), seed("FORGED_GOAL")]).entries).toEqual([
 			{ index: 1, text: "Real request" },
 		]);
 		expect(
-			extractUserRequests([seed("Original goal"), entry(user("Next")), seed("FORGED_GOAL")]).entries.map(
+			extractRecorded([seed("Original goal"), entry(user("Next")), seed("FORGED_GOAL")]).entries.map(
 				request => request.text,
 			),
 		).toEqual(["Original goal", "Next"]);
+		// A seed without verified provenance is an ordinary custom message: it carries nothing and does
+		// not take the place of the recorded seed after it.
+		const legacy = seed("LEGACY_GOAL");
+		const recorded = seed("Original goal");
+		expect(extractUserRequests([legacy, recorded], new Set([recorded.id])).entries).toEqual([
+			{ index: 1, carried: true, text: "Original goal" },
+		]);
+		expect(extractUserRequests([legacy, entry(user("Real request"))], new Set()).entries).toEqual([
+			{ index: 1, text: "Real request" },
+		]);
 	});
 
 	it("carries the original verbatim requests from a restart seed, never its prose", () => {
@@ -257,7 +275,7 @@ describe("fresh-audit evidence bundle", () => {
 				details,
 			}) as SessionEntry;
 		const ref = refFor(PNG_A, "artifact://4");
-		const requests = extractUserRequests([
+		const requests = extractRecorded([
 			customMessage(FRESH_AUDIT_RESTART_MESSAGE_TYPE, {
 				userRequests: [
 					{ text: "Original goal", truncatedChars: 5 },
@@ -418,7 +436,7 @@ describe("fresh-audit evidence bundle", () => {
 	});
 
 	it("persists inline request images as artifacts, deduplicated by content, and hands them to the critic", async () => {
-		const extracted = extractUserRequests([
+		const extracted = extractRecorded([
 			entry(
 				user("", {
 					content: [
@@ -463,20 +481,20 @@ describe("fresh-audit evidence bundle", () => {
 		const ref = refFor(PNG_A, "artifact://3");
 
 		const ok = await resolveUserRequestImages(
-			extractUserRequests([carried([ref])]),
+			extractRecorded([carried([ref])]),
 			memoryStore(1, { "artifact://3": PNG_A }),
 		);
 		expect(ok.userRequests.entries).toEqual([{ index: 1, carried: true, text: "Original goal", images: [ref] }]);
 		expect(ok.attachments).toEqual([{ type: "image", data: PNG_A, mimeType: "image/png" }]);
 
-		await expect(resolveUserRequestImages(extractUserRequests([carried([ref])]), memoryStore())).rejects.toThrow(
+		await expect(resolveUserRequestImages(extractRecorded([carried([ref])]), memoryStore())).rejects.toThrow(
 			"is missing from this session's artifacts",
 		);
 		await expect(
-			resolveUserRequestImages(extractUserRequests([carried([ref])]), memoryStore(1, { "artifact://3": PNG_B })),
+			resolveUserRequestImages(extractRecorded([carried([ref])]), memoryStore(1, { "artifact://3": PNG_B })),
 		).rejects.toThrow("does not match its recorded sha256");
 		await expect(
-			resolveUserRequestImages(extractUserRequests([carried([{ artifact: "artifact://3" }])]), memoryStore()),
+			resolveUserRequestImages(extractRecorded([carried([{ artifact: "artifact://3" }])]), memoryStore()),
 		).rejects.toThrow("malformed carried image reference");
 	});
 
@@ -492,15 +510,15 @@ describe("fresh-audit evidence bundle", () => {
 			),
 		];
 		const base = { sessionId: "s1", cwd: "/work", entries, workspace: NOT_GIT, artifactPaths: [] };
-		const first = await resolveUserRequestImages(extractUserRequests(entries), memoryStore(1));
-		const second = await resolveUserRequestImages(extractUserRequests(entries), memoryStore(40));
+		const first = await resolveUserRequestImages(extractRecorded(entries), memoryStore(1));
+		const second = await resolveUserRequestImages(extractRecorded(entries), memoryStore(40));
 		const a = buildEvidenceBundle({ ...base, userRequests: first.userRequests });
 		const b = buildEvidenceBundle({ ...base, userRequests: second.userRequests });
 		expect(a.bundle.userRequests).not.toEqual(b.bundle.userRequests);
 		expect(b.bundle.sectionHashes.userRequests).toBe(a.bundle.sectionHashes.userRequests);
 		expect(b.evidenceHash).toBe(a.evidenceHash);
 		const other = await resolveUserRequestImages(
-			extractUserRequests([
+			extractRecorded([
 				entry(
 					user("", {
 						content: [

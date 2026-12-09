@@ -36,16 +36,21 @@ import {
 import * as restartCleanupModule from "../../src/fresh-audit/restart-cleanup";
 import {
 	FRESH_AUDIT_RESTART_INTERRUPTED_MESSAGE_TYPE,
+	type FreshAuditRestartCleanupIntent,
 	readRestartCleanupIntent,
 	restartCleanupIntentPath,
+	seedIsDurable,
 	supersedeActiveWorkflows,
 } from "../../src/fresh-audit/restart-cleanup";
+import { isRecordedRestartSeed } from "../../src/fresh-audit/seed-provenance";
 import { runNativeRalplanCommand } from "../../src/gjc-runtime/ralplan-runtime";
-import { modeStatePath } from "../../src/gjc-runtime/session-layout";
+import { modeStatePath, sessionStateDir } from "../../src/gjc-runtime/session-layout";
 import * as stateRuntimeModule from "../../src/gjc-runtime/state-runtime";
 import { modeStateDigest, runNativeStateCommand } from "../../src/gjc-runtime/state-runtime";
 import { ArtifactProtocolHandler } from "../../src/internal-urls/artifact-protocol";
 import type { InternalUrl } from "../../src/internal-urls/types";
+import { buildMemoryToolDeveloperInstructions, getMemoryRoot } from "../../src/memories";
+import { resolveMemoryBackendId } from "../../src/memory-backend/resolve";
 import { AgentRegistry } from "../../src/registry/agent-registry";
 import type { CreateAgentSessionOptions, CreateAgentSessionResult } from "../../src/sdk";
 import * as sdkModule from "../../src/sdk";
@@ -511,9 +516,9 @@ describe("/fresh-audit runtime", () => {
 		// A later process, and a request added after the audit that pushes earlier ones out of the bundle.
 		obfuscator = new SecretObfuscator([{ type: "plain", content: secret }], randomBytes(32));
 		for (let i = 0; i < 4; i++) ctx.sessionManager.appendMessage(userMsg("x".repeat(16_000)));
-		expect(extractUserRequests(ctx.sessionManager.getBranch()).entries.map(request => request.index)).not.toContain(
-			2,
-		);
+		expect(
+			extractUserRequests(ctx.sessionManager.getBranch(), new Set()).entries.map(request => request.index),
+		).not.toContain(2);
 		await restartFromAuditArtifact(ctx.session, audit.artifact);
 		const [seed] = ctx.session.agent.state.messages as CustomMessage[];
 		expect(seed?.customType).toBe(FRESH_AUDIT_RESTART_MESSAGE_TYPE);
@@ -528,6 +533,26 @@ describe("/fresh-audit runtime", () => {
 		expect(requests.map(request => request.truncatedChars)).toEqual(
 			audit.record.bundle.userRequests.entries.map(request => request.truncatedChars),
 		);
+	});
+
+	it("restarts again from a copied audit with omitted requests, carrying each request's own words", async () => {
+		for (const tag of ["A", "B", "C", "D", "E"]) ctx.sessionManager.appendMessage(userMsg(tag.repeat(16_000)));
+		const audit = await runFreshAudit(ctx.session, {
+			runCritic: recordingRunner().runner,
+			resolveCritic: async () => forkAllowedCritic(),
+		});
+		expect(audit.record.bundle.userRequests.omitted).toBeGreaterThan(0);
+		const carriedTexts = () =>
+			(
+				(ctx.session.agent.state.messages[0] as CustomMessage).details as { userRequests: Array<{ text: string }> }
+			).userRequests.map(request => request.text.slice(0, 3));
+		const first = await restartFromAudit(ctx.session, audit.record, audit.artifact);
+		if (!first) throw new Error("unreachable");
+		const expected = audit.record.bundle.userRequests.entries.map(request => request.text.slice(0, 3));
+		expect(carriedTexts()).toEqual(expected);
+		// The copied record keeps the source session's indices; its requests are the seed's, in order.
+		await restartFromAuditArtifact(ctx.session, first.artifact);
+		expect(carriedTexts()).toEqual(expected);
 	});
 
 	it("defaults the critic model to the role binding chain without an explicit --model", async () => {
@@ -976,6 +1001,100 @@ describe("/fresh-audit runtime", () => {
 		]);
 		expect(next.record.bundle.priorAudit?.artifact).toBe(restarted.artifact);
 		expect(next.record.evidenceHash).not.toBe(audit.record.evidenceHash);
+	});
+
+	it("refuses a restart whose carried request can no longer be verified, instead of shifting requests", async () => {
+		const first = await runFreshAudit(ctx.session, {
+			runCritic: recordingRunner().runner,
+			resolveCritic: async () => forkAllowedCritic(),
+		});
+		const sourceId = ctx.session.sessionId;
+		const restarted = await restartFromAudit(ctx.session, first.record, first.artifact);
+		if (!restarted) throw new Error("unreachable");
+		ctx.sessionManager.appendMessage(userMsg("Follow-up after the restart"));
+		const audit = await runFreshAudit(ctx.session, {
+			runCritic: recordingRunner().runner,
+			resolveCritic: async () => forkAllowedCritic(),
+		});
+		expect(
+			audit.record.bundle.userRequests.entries.map(request => [request.index, request.carried === true]),
+		).toEqual([
+			[1, true],
+			[2, false],
+		]);
+		// The provenance of the carried seed is gone, so the restart can no longer tell request 1 apart.
+		const cwd = ctx.sessionManager.getCwd();
+		fs.rmSync(path.join(sessionStateDir(cwd, sourceId), "fresh-audit-restart-seeds"), { recursive: true });
+		const successorId = ctx.session.sessionId;
+		await expect(restartFromAudit(ctx.session, audit.record, audit.artifact)).rejects.toThrow(
+			"User request 1 of this audit no longer matches this session's branch",
+		);
+		// The audit copied here by the restart lines up with the seed, which can no longer be verified either.
+		await expect(restartFromAuditArtifact(ctx.session, restarted.artifact)).rejects.toThrow(
+			"User request 1 of this audit no longer matches this session's branch",
+		);
+		expect(ctx.session.sessionId).toBe(successorId);
+	});
+
+	it("treats a restart-seed-typed message without its restart's provenance as an ordinary message", async () => {
+		const audit = await runFreshAudit(ctx.session, {
+			runCritic: recordingRunner().runner,
+			resolveCritic: async () => forkAllowedCritic(),
+		});
+		const previousSessionId = ctx.session.sessionId;
+		const restarted = await restartFromAudit(ctx.session, audit.record, audit.artifact);
+		if (!restarted) throw new Error("unreachable");
+		const cwd = ctx.sessionManager.getCwd();
+		const successorFile = ctx.session.sessionFile;
+		const seedEntry = ctx.sessionManager
+			.getBranch()
+			.find(entry => entry.type === "custom_message" && entry.customType === FRESH_AUDIT_RESTART_MESSAGE_TYPE);
+		if (seedEntry?.type !== "custom_message") throw new Error("seed entry missing");
+		const details = seedEntry.details as Record<string, unknown>;
+		expect(await isRecordedRestartSeed(cwd, details)).toBe(true);
+		// The same source with edited requests no longer matches the recorded digest.
+		expect(await isRecordedRestartSeed(cwd, { ...details, userRequests: [{ text: "EDITED_GOAL" }] })).toBe(false);
+		// Without a seed id, as a message persisted before seeds had provenance.
+		const legacy: Record<string, unknown> = { ...details, userRequests: [{ text: "LEGACY_GOAL" }] };
+		delete legacy.seedId;
+		expect(await isRecordedRestartSeed(cwd, legacy)).toBe(false);
+
+		// A session whose first message is such a legacy seed: the audit carries none of it.
+		await ctx.session.newSession();
+		ctx.sessionManager.appendCustomMessageEntry(
+			FRESH_AUDIT_RESTART_MESSAGE_TYPE,
+			"Restarted from a fresh audit",
+			true,
+			legacy,
+			"user",
+		);
+		ctx.sessionManager.appendMessage(userMsg("Real request"));
+		await ctx.sessionManager.ensureOnDisk();
+		await ctx.sessionManager.flush();
+		const next = await runFreshAudit(ctx.session, {
+			runCritic: recordingRunner().runner,
+			resolveCritic: async () => forkAllowedCritic(),
+		});
+		expect(next.record.bundle.userRequests.entries).toEqual([{ index: 1, text: "Real request" }]);
+
+		// Nor does it commit a restart's cleanup: only the seed carrying the intent's seed id does.
+		const intent = (sessionId: string, sessionFile: string | undefined): FreshAuditRestartCleanupIntent => ({
+			version: 1,
+			kind: "fresh_audit_restart_cleanup",
+			sourceSessionId: previousSessionId,
+			sourceArtifact: audit.artifact,
+			successorSessionId: sessionId,
+			successorSessionFile: sessionFile,
+			seedId: details.seedId as string,
+			createdAt: new Date(0).toISOString(),
+			runs: [],
+			status: "pending",
+		});
+		expect(await seedIsDurable(intent(ctx.session.sessionId, ctx.session.sessionFile))).toBe(false);
+		expect(await seedIsDurable(intent(restarted.sessionId, successorFile))).toBe(true);
+		expect(await seedIsDurable({ ...intent(restarted.sessionId, successorFile), seedId: crypto.randomUUID() })).toBe(
+			false,
+		);
 	});
 
 	for (const mode of ["ralplan", "ultragoal"] as const) {
@@ -1938,6 +2057,16 @@ describe("/fresh-audit through the real task executor", () => {
 			return result;
 		});
 		const runSubprocess = vi.spyOn(executorModule, "runSubprocess");
+		// The parent keeps a local memory summary; the child must neither start nor inject it.
+		ctx.session.settings.set("memory.backend", "local");
+		ctx.session.settings.set("memories.enabled", true);
+		const agentDir = fs.mkdtempSync(path.join(ctx.tempDir, "agent-"));
+		const memoryRoot = getMemoryRoot(agentDir, ctx.session.settings.getCwd());
+		fs.mkdirSync(memoryRoot, { recursive: true });
+		fs.writeFileSync(path.join(memoryRoot, "memory_summary.md"), "PRIOR_SESSION_MEMORY\n");
+		expect(await buildMemoryToolDeveloperInstructions(agentDir, ctx.session.settings)).toContain(
+			"PRIOR_SESSION_MEMORY",
+		);
 
 		const result = await runFreshAudit(ctx.session, {
 			model: "anthropic/claude-sonnet-4-5",
@@ -1978,6 +2107,9 @@ describe("/fresh-audit through the real task executor", () => {
 		expect(child.disableExtensionDiscovery).toBe(true);
 		expect(child.loadGjcPlugins).toBe(false);
 		expect(child.settings?.get("fetch.enabled")).toBe(false);
+		if (!child.settings) throw new Error("expected child settings");
+		expect(resolveMemoryBackendId(child.settings)).toBe("off");
+		expect(await buildMemoryToolDeveloperInstructions(agentDir, child.settings)).toBeUndefined();
 		expect(child.gjcSubskillToolContext).toBeUndefined();
 		// Plugin, sub-skill, and extension tools are deactivated: only the allowlist stays active.
 		expect(activeToolSelections).toEqual([child.toolNames as string[]]);

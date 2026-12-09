@@ -32,6 +32,7 @@ import {
 	hashEvidenceBundle,
 	redactStrings,
 } from "./evidence";
+import { recordedRestartSeeds } from "./seed-provenance";
 import { freshAuditWorkspaceGuard } from "./workspace-guard";
 
 export const FRESH_AUDIT_RECORD_SCHEMA = "gjc.fresh_audit.v1";
@@ -362,6 +363,7 @@ export async function runFreshAudit(
 		images: freshAuditImageStore(session),
 		knownImages: await priorAuditImages(session, entries),
 		userFocus: options.focus,
+		recordedSeeds: await recordedRestartSeeds(cwd, entries),
 		...(redact ? { redact } : {}),
 		signal: options.signal,
 	});

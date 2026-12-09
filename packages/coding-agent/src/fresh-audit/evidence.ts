@@ -454,13 +454,18 @@ function carriedRequests(
  * handoff documents), compaction, and branch summaries are model- or
  * system-authored and never count as user requests. The one exception is a
  * restart seed, whose runtime-written details carry the original verbatim
- * requests of the session it replaced.
+ * requests of the session it replaced. `recordedSeeds` holds the ids of the
+ * entries whose seed provenance was verified (`recordedRestartSeeds`); any
+ * other message of the seed type is an ordinary custom message.
  */
-export function extractUserRequests(entries: readonly SessionEntry[]): {
+export function extractUserRequests(
+	entries: readonly SessionEntry[],
+	recordedSeeds: ReadonlySet<string>,
+): {
 	entries: FreshAuditUserRequestDraft[];
 	omitted: number;
 } {
-	const all = extractEveryUserRequest(entries);
+	const all = extractEveryUserRequest(entries, recordedSeeds);
 	let total = all.reduce((sum, request) => sum + request.text.length, 0);
 	if (total <= MAX_USER_REQUESTS_TOTAL_CHARS) return { entries: all, omitted: 0 };
 	// Keep the original request and the most recent ones; drop from the middle.
@@ -478,17 +483,20 @@ export function extractUserRequests(entries: readonly SessionEntry[]): {
  * Every request {@link extractUserRequests} would consider, each bounded, with
  * its stable `index`, before any middle request is omitted for size.
  */
-export function extractEveryUserRequest(entries: readonly SessionEntry[]): FreshAuditUserRequestDraft[] {
+export function extractEveryUserRequest(
+	entries: readonly SessionEntry[],
+	recordedSeeds: ReadonlySet<string>,
+): FreshAuditUserRequestDraft[] {
 	const all: FreshAuditUserRequestDraft[] = [];
 	// A restart writes its seed before the new session's first turn, and extensions cannot send
-	// this type; a seed after a conversation message or after another seed did not come from a
-	// restart and carries nothing. Other custom messages (an extension's notice when the new
-	// session starts) may precede it.
+	// this type; a recorded seed after a conversation message or after another seed was not
+	// delivered by its restart and carries nothing. Other custom messages (an extension's notice
+	// when the new session starts) may precede it.
 	let seedAllowed = true;
 	for (const entry of entries) {
 		// Custom messages persist as `custom_message` entries, not message entries.
 		if (entry.type === "custom_message") {
-			if (entry.customType !== FRESH_AUDIT_RESTART_MESSAGE_TYPE) continue;
+			if (entry.customType !== FRESH_AUDIT_RESTART_MESSAGE_TYPE || !recordedSeeds.has(entry.id)) continue;
 			const isSeed = seedAllowed;
 			seedAllowed = false;
 			if (!isSeed) continue;
@@ -1017,6 +1025,8 @@ export async function collectEvidenceBundle(options: {
 	/** Image refs of a prior audit, reused when their artifact still holds the same payload. */
 	knownImages?: readonly FreshAuditImageRef[];
 	userFocus?: string;
+	/** Ids of the `entries` that are recorded restart seeds (`recordedRestartSeeds`). */
+	recordedSeeds: ReadonlySet<string>;
 	/** Masks configured secrets in session text, the workspace state, and the focus before anything is bounded or encoded. */
 	redact?: FreshAuditRedactor;
 	signal?: AbortSignal;
@@ -1034,7 +1044,7 @@ export async function collectEvidenceBundle(options: {
 	]);
 	options.signal?.throwIfAborted();
 	const { userRequests, attachments } = await resolveUserRequestImages(
-		extractUserRequests(entries),
+		extractUserRequests(entries, options.recordedSeeds),
 		options.images,
 		options.knownImages,
 	);

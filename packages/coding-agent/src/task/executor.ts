@@ -457,8 +457,8 @@ export interface ExecutorOptions {
 	 * Keep workspace-controlled instructions and tools out of the child: no discovered
 	 * rules or extensions, no GJC plugin tools, hooks, or system appendix, no agent
 	 * appendix, sub-skill tools, advertisement, or active sub-skill injection, no URL
-	 * reads, and no active tool outside the agent's own tool list. The role prompt and
-	 * `extensions` stay.
+	 * reads, no memory backend or memory injection, and no active tool outside the
+	 * agent's own tool list. The role prompt and `extensions` stay.
 	 */
 	trustedPromptOnly?: boolean;
 	/**
@@ -1224,8 +1224,13 @@ export async function runSubprocessOnce(options: ExecutorOptions): Promise<Singl
 
 	const settings = options.settings ?? Settings.isolated();
 	const subagentSettings = createSubagentSettings(settings, options.inheritedServiceTier);
-	// A trusted-prompt child reads only local evidence: no URL reads through `read`.
-	if (options.trustedPromptOnly) subagentSettings.set("fetch.enabled", false);
+	if (options.trustedPromptOnly) {
+		// A trusted-prompt child reads only local evidence: no URL reads through `read`.
+		subagentSettings.set("fetch.enabled", false);
+		// Its context is the trusted prompt alone: no memory backend starts or injects prior-session memory.
+		subagentSettings.set("memory.backend", "off");
+		subagentSettings.set("memories.enabled", false);
+	}
 	const configuredSubagentServiceTier = subagentSettings.get("serviceTier");
 	const subagentServiceTier = configuredSubagentServiceTier === "none" ? undefined : configuredSubagentServiceTier;
 	const isFastForModel = (candidate: Model | undefined): boolean =>

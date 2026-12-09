@@ -44,6 +44,7 @@ import {
 	type SupersedeOutcome,
 	seedIsDurable,
 } from "./restart-cleanup";
+import { newRestartSeedId, recordedRestartSeeds, recordRestartSeedProvenance } from "./seed-provenance";
 
 /** Custom entry recording which previous-session workflows a restart closed or could not close. */
 export const FRESH_AUDIT_RESTART_CLEANUP_ENTRY_TYPE = "fresh-audit-restart-cleanup";
@@ -62,6 +63,8 @@ export interface RestartFromAuditResult extends SupersedeOutcome {
 export type FreshAuditCarriedRequest = Pick<FreshAuditUserRequest, "text" | "images" | "truncatedChars">;
 
 export interface FreshAuditRestartDetails {
+	/** Names this seed's provenance record (`recordRestartSeedProvenance`); a message without one is no seed. */
+	seedId: string;
 	sourceSessionId: string;
 	sourceArtifact: string;
 	artifact: string;
@@ -118,17 +121,19 @@ export function renderRestartWarning(failed: readonly SupersedeFailure[]): strin
  * record and its artifact id are only meaningful in the session whose branch
  * holds the matching `fresh-audit` entry.
  */
-function assertAuditRecordedHere(session: AgentSession, record: FreshAuditRecord, sourceArtifact: string): void {
-	const recorded = session.sessionManager.getBranch().some(entry => {
-		if (entry.type !== "custom" || entry.customType !== FRESH_AUDIT_ENTRY_TYPE) return false;
+function assertAuditRecordedHere(
+	session: AgentSession,
+	record: FreshAuditRecord,
+	sourceArtifact: string,
+): Partial<FreshAuditEntryData> {
+	for (const entry of session.sessionManager.getBranch()) {
+		if (entry.type !== "custom" || entry.customType !== FRESH_AUDIT_ENTRY_TYPE) continue;
 		const data = entry.data as Partial<FreshAuditEntryData> | undefined;
-		return data?.artifact === sourceArtifact && data.bundleHash === record.bundleHash;
-	});
-	if (!recorded) {
-		throw new Error(
-			`${sourceArtifact} is not an audit recorded on this session's current branch (session ${session.sessionId}); nothing was changed.`,
-		);
+		if (data?.artifact === sourceArtifact && data.bundleHash === record.bundleHash) return data;
 	}
+	throw new Error(
+		`${sourceArtifact} is not an audit recorded on this session's current branch (session ${session.sessionId}); nothing was changed.`,
+	);
 }
 
 /**
@@ -136,9 +141,9 @@ function assertAuditRecordedHere(session: AgentSession, record: FreshAuditRecord
  * record copied by an earlier restart keeps its source session's ids, while
  * that restart's seed names the copies in this session.
  */
-function carriedImageLocations(session: AgentSession): Map<string, string[]> {
+function carriedImageLocations(session: AgentSession, recordedSeeds: ReadonlySet<string>): Map<string, string[]> {
 	const locations = new Map<string, string[]>();
-	for (const request of extractUserRequests(session.sessionManager.getBranch()).entries) {
+	for (const request of extractUserRequests(session.sessionManager.getBranch(), recordedSeeds).entries) {
 		for (const pending of request.pendingImages ?? []) {
 			if (pending.kind !== "carried") continue;
 			const known = locations.get(pending.ref.sha256) ?? [];
@@ -150,9 +155,13 @@ function carriedImageLocations(session: AgentSession): Map<string, string[]> {
 }
 
 /** Read and verify every request image of `record` from the current session before switching away. */
-async function preloadRequestImages(session: AgentSession, record: FreshAuditRecord): Promise<Map<string, string>> {
+async function preloadRequestImages(
+	session: AgentSession,
+	record: FreshAuditRecord,
+	recordedSeeds: ReadonlySet<string>,
+): Promise<Map<string, string>> {
 	const store = freshAuditImageStore(session);
-	const carried = carriedImageLocations(session);
+	const carried = carriedImageLocations(session, recordedSeeds);
 	const payloads = new Map<string, string>();
 	for (const request of record.bundle.userRequests.entries) {
 		for (const ref of request.images ?? []) {
@@ -176,27 +185,59 @@ async function preloadRequestImages(session: AgentSession, record: FreshAuditRec
 	return payloads;
 }
 
+interface VerbatimRequest {
+	index: number;
+	text: string;
+	carried: boolean;
+	truncatedChars?: number;
+}
+
 /**
- * The user's own words for each audited request, by index, from the branch the
- * audit was recorded on. The record holds them masked under the key of the
+ * The user's own words for every request on the branch the audit was
+ * recorded on, with their indices (aligned by {@link alignVerbatimRequests}). The record holds them masked under the key of the
  * process that ran the audit, which a later process cannot unmask, so they are
  * re-extracted here exactly as the audit did (masked, then bounded) and then
  * unmasked with this process's key. Bounding the raw text instead could cut a
  * secret, and a cut secret is no longer masked at the model boundary.
  */
-function verbatimRequests(session: AgentSession): Map<number, { text: string; truncatedChars?: number }> {
+function verbatimRequests(session: AgentSession, recordedSeeds: ReadonlySet<string>): VerbatimRequest[] {
 	const obfuscator = session.secretObfuscator;
 	const branch = session.sessionManager.getBranch();
 	const redact = obfuscator?.hasSecrets() ? (text: string) => obfuscator.obfuscate(text) : undefined;
-	const requests = extractEveryUserRequest(redact ? redactSessionEntries(branch, redact) : branch);
-	return new Map(
-		requests.map(request => [
-			request.index,
-			{
-				text: obfuscator ? obfuscator.deobfuscate(request.text) : request.text,
-				...(request.truncatedChars ? { truncatedChars: request.truncatedChars } : {}),
-			},
-		]),
+	const requests = extractEveryUserRequest(redact ? redactSessionEntries(branch, redact) : branch, recordedSeeds);
+	return requests.map(request => ({
+		index: request.index,
+		text: obfuscator ? obfuscator.deobfuscate(request.text) : request.text,
+		carried: request.carried === true,
+		...(request.truncatedChars ? { truncatedChars: request.truncatedChars } : {}),
+	}));
+}
+
+/**
+ * The verbatim request for each audited one, in record order. An audit run in
+ * this session lines up by index. An audit copied here by the restart that
+ * started this session is what its seed carried, so its requests are this
+ * session's carried ones, in order. Refuses a restart when they do not line
+ * up: a carried request whose seed can no longer be verified (its provenance
+ * was removed or cannot be read) drops out and shifts every later request, and
+ * the restart would then carry another request's words.
+ */
+function alignVerbatimRequests(
+	record: FreshAuditRecord,
+	requests: readonly VerbatimRequest[],
+	copied: boolean,
+): VerbatimRequest[] {
+	const audited = record.bundle.userRequests.entries;
+	const carried = requests.filter(request => request.carried);
+	const aligned = audited.map((request, position) =>
+		copied
+			? carried[position]
+			: requests.find(own => own.index === request.index && own.carried === (request.carried === true)),
+	);
+	const missing = aligned.findIndex(own => !own);
+	if (missing < 0) return aligned as VerbatimRequest[];
+	throw new Error(
+		`User request ${audited[missing].index} of this audit no longer matches this session's branch (a restart seed it carried could not be verified again); nothing was changed. Run /fresh-audit again before restarting.`,
 	);
 }
 
@@ -205,13 +246,13 @@ async function copyRequestImages(
 	session: AgentSession,
 	record: FreshAuditRecord,
 	payloads: ReadonlyMap<string, string>,
-	verbatim: ReadonlyMap<number, { text: string; truncatedChars?: number }>,
+	verbatim: readonly VerbatimRequest[],
 ): Promise<{ userRequests: FreshAuditCarriedRequest[]; attachments: ImageContent[] }> {
 	const store = freshAuditImageStore(session);
 	const copied = new Map<string, FreshAuditImageRef>();
 	const attachments: ImageContent[] = [];
 	const userRequests: FreshAuditCarriedRequest[] = [];
-	for (const request of record.bundle.userRequests.entries) {
+	for (const [position, request] of record.bundle.userRequests.entries.entries()) {
 		const images: FreshAuditImageRef[] = [];
 		for (const ref of request.images ?? []) {
 			let target = copied.get(ref.sha256);
@@ -225,10 +266,10 @@ async function copyRequestImages(
 			images.push(target);
 		}
 		// The new session gets the user's own words, like any user message, and masks them at the model boundary.
-		const own = verbatim.get(request.index);
-		const truncatedChars = own ? own.truncatedChars : request.truncatedChars;
+		const own = verbatim[position];
+		const truncatedChars = own.truncatedChars;
 		userRequests.push({
-			text: own?.text ?? request.text,
+			text: own.text,
 			...(images.length > 0 ? { images } : {}),
 			...(truncatedChars ? { truncatedChars } : {}),
 		});
@@ -292,13 +333,19 @@ async function restartFromAuditExclusive(
 	if (session.isStreaming) {
 		throw new Error("Cannot restart while a response is streaming; wait for it to finish or abort it first.");
 	}
-	assertAuditRecordedHere(session, record, sourceArtifact);
+	const recorded = assertAuditRecordedHere(session, record, sourceArtifact);
 	const cwd = session.sessionManager.getCwd();
 	const identity = captureFreshAuditSessionIdentity(session);
 	const previousSessionId = identity.sessionId;
 	const previousSessionFile = identity.sessionFile;
-	const payloads = await preloadRequestImages(session, record);
-	const verbatim = verbatimRequests(session);
+	// Seeds are verified on the branch as the audit read it, before anything is redacted.
+	const recordedSeeds = await recordedRestartSeeds(cwd, session.sessionManager.getBranch());
+	const verbatim = alignVerbatimRequests(
+		record,
+		verbatimRequests(session, recordedSeeds),
+		recorded.copiedFrom !== undefined,
+	);
+	const payloads = await preloadRequestImages(session, record, recordedSeeds);
 	// The previous session must be reopenable if seeding the new one fails.
 	await session.sessionManager.ensureOnDisk();
 	await session.sessionManager.flush();
@@ -312,6 +359,7 @@ async function restartFromAuditExclusive(
 	if (!switched) return undefined;
 
 	let artifact = "";
+	const seedId = newRestartSeedId();
 	let intent: FreshAuditRestartCleanupIntent | undefined;
 	// Once the seed is handed to the session it may reach disk even if a later step throws.
 	let seedSubmitted = false;
@@ -327,6 +375,7 @@ async function restartFromAuditExclusive(
 						sourceArtifact,
 						successorSessionId: identity.sessionId,
 						successorSessionFile: identity.sessionFile,
+						seedId,
 						runs: targets,
 					});
 		// Same bytes, so the record and its bundle hash stay verifiable in the new session.
@@ -336,6 +385,7 @@ async function restartFromAuditExclusive(
 		});
 		const { userRequests, attachments } = await copyRequestImages(session, record, payloads, verbatim);
 		const details: FreshAuditRestartDetails = {
+			seedId,
 			sourceSessionId: previousSessionId,
 			sourceArtifact,
 			artifact,
@@ -345,6 +395,7 @@ async function restartFromAuditExclusive(
 			userRequests,
 		};
 		const text = renderRestartSeed(record, artifact, userRequests);
+		await recordRestartSeedProvenance(cwd, details, identity.sessionId);
 		seedSubmitted = true;
 		await session.sendCustomMessage(
 			{
