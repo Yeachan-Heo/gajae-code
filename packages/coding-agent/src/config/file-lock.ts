@@ -95,10 +95,12 @@ export class FileLockAcquireError extends Error {
 				: "; a live owner is never displaced — if this is an SDK broker (gjc sdk session list), it must finish or be stopped before retrying";
 		const syncHint =
 			publicationFailureCode === "access_denied" && !holderIsLive
-				? "; if this directory is inside a cloud-synced folder (OneDrive, Dropbox, Google Drive, iCloud Drive), the sync client may be holding the lock — move it out of the synced folder or exclude it from sync"
+				? "If this directory is inside a cloud-synced folder (OneDrive, Dropbox, Google Drive, iCloud Drive), the sync client may be holding the lock — move it out of the synced folder or exclude it from sync. "
 				: "";
+		// Startup failure markers retain only the first 512 characters. Keep the
+		// actionable hint ahead of unbounded paths so it survives that boundary.
 		super(
-			`Failed to acquire lock for ${filePath} after ${attempts} attempts: ${detail}${removalDetail}${publicationDetail} (${lockPath})${contentionGuidance}${syncHint}${cleanupDetail}`,
+			`${syncHint}Failed to acquire lock for ${filePath} after ${attempts} attempts: ${detail}${removalDetail}${publicationDetail} (${lockPath})${contentionGuidance}${cleanupDetail}`,
 		);
 		this.code = reason;
 		this.name = "FileLockAcquireError";
@@ -3899,7 +3901,9 @@ export async function acquireFileLock(filePath: string, options: FileLockOptions
 		(cloudSyncService ? CLOUD_SYNC_EXTRA_ACCESS_DENIED_ATTEMPTS : 0);
 	if (cloudSyncService) emitCloudSyncWarningOnce(lockPath, cloudSyncService);
 	let attemptsMade = 0;
-	let attemptBudget = opts.retries + (cloudSyncService ? CLOUD_SYNC_EXTRA_ACCESS_DENIED_ATTEMPTS : 0);
+	let attemptBudget = cloudSyncService
+		? Math.max(opts.retries + CLOUD_SYNC_EXTRA_ACCESS_DENIED_ATTEMPTS, maxAccessDeniedPublicationAttempts)
+		: opts.retries;
 	let recoveryExtensions = 0;
 	const extendAttemptBudgetAfterCleanup = (): void => {
 		// Reaping is progress, but it still needs a fresh publication attempt. Bound
