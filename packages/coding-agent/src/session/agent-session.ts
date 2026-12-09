@@ -77,6 +77,7 @@ import {
 	estimateTextTokensHeuristic,
 	generateBranchSummary,
 	generateHandoff,
+	getRemoteCompactionToReExpand,
 	IMAGE_TOKEN_ESTIMATE,
 	isDefaultAutoThresholdCeilingApplied,
 	prepareCompaction,
@@ -17884,7 +17885,7 @@ export class AgentSession {
 		const entries = this.#withoutEphemeralCustomMessageEntries(this.sessionManager.getBranch());
 		// Re-expansion crosses the previous eviction boundary. Ordinary branch reads
 		// deliberately leave cold-spill notices in place; summaries need the bodies.
-		return entries.at(-1)?.type === "compaction"
+		return getRemoteCompactionToReExpand(entries, this.model) >= 0
 			? this.#withoutEphemeralCustomMessageEntries(this.sessionManager.getBranchForFidelity())
 			: entries;
 	}

@@ -1353,7 +1353,19 @@ function canReplayRemoteCompactionPreserveData(
 
 	// OpenAI remote compaction data exists, check if this model can replay it
 	// Only OpenAI and openai-codex models can replay OpenAI remote compaction
-	return shouldUseOpenAiRemoteCompaction(model);
+	return openAiData.provider === model.provider && shouldUseOpenAiRemoteCompaction(model);
+}
+
+/** Inspect metadata only; callers must not hydrate cold history unless replay is incompatible. */
+export function getRemoteCompactionToReExpand(entries: SessionEntry[], model: Model | undefined): number {
+	if (!model) return -1;
+	for (let i = entries.length - 1; i >= 0; i--) {
+		const entry = entries[i];
+		if (entry.type === "compaction") {
+			return canReplayRemoteCompactionPreserveData(entry.preserveData, model) ? -1 : i;
+		}
+	}
+	return -1;
 }
 
 /**
@@ -1381,22 +1393,15 @@ export function prepareCompaction(
 	let trailingCompactionIndex = -1;
 	let trailingCompactionToPreserve: CompactionEntry | undefined;
 
-	if (pathEntries.length > 0 && pathEntries[pathEntries.length - 1].type === "compaction") {
-		const lastEntry = pathEntries[pathEntries.length - 1] as CompactionEntry;
-		const activeModel = options.activeModel;
-
-		// Return undefined (no re-expansion) only if:
-		// - no active model OR
-		// - active model can replay the compaction
-		const canReplay = activeModel ? canReplayRemoteCompactionPreserveData(lastEntry.preserveData, activeModel) : true;
-		if (!activeModel || canReplay) {
-			return undefined;
-		}
-		// Otherwise, continue with re-expansion (the compaction becomes live again)
+	const reExpansionIndex = getRemoteCompactionToReExpand(pathEntries, options.activeModel);
+	if (reExpansionIndex >= 0) {
 		shouldReExpandTrailingCompaction = true;
-		trailingCompactionIndex = pathEntries.length - 1;
-		// Preserve the trailing compaction's summary to maintain fidelity during re-expansion
-		trailingCompactionToPreserve = lastEntry;
+		trailingCompactionIndex = reExpansionIndex;
+		trailingCompactionToPreserve = pathEntries[reExpansionIndex] as CompactionEntry;
+		// Keep messages after model-change metadata, but do not summarize the opaque compaction entry.
+		pathEntries = pathEntries.filter((_, index) => index !== reExpansionIndex);
+	} else if (pathEntries.length > 0 && pathEntries[pathEntries.length - 1].type === "compaction") {
+		return undefined;
 	}
 
 	let prevCompactionIndex = -1;
@@ -1409,8 +1414,7 @@ export function prepareCompaction(
 		}
 	}
 	const boundaryStart = prevCompactionIndex + 1;
-	// When re-expanding a trailing compaction, exclude it from boundaryEnd
-	const boundaryEnd = shouldReExpandTrailingCompaction ? trailingCompactionIndex : pathEntries.length;
+	const boundaryEnd = pathEntries.length;
 
 	const lastUsage = getLastAssistantUsage(pathEntries);
 	const tokensBefore = lastUsage ? calculateContextTokens(lastUsage) : 0;

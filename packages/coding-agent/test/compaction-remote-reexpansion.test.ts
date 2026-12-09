@@ -12,11 +12,20 @@ import { SessionManager } from "@gajae-code/coding-agent/session/session-manager
 import { TempDir } from "@gajae-code/utils";
 import { assistantMsg, userMsg } from "./utilities";
 
-test("manual re-expansion summarizes cold-spilled source bodies and the trailing summary", async () => {
+test.each([
+	"leaf",
+	"model-change",
+	"model-change-with-messages",
+	"replayable",
+	"local",
+])("manual compaction handles cold-spilled history: %s", async scenario => {
 	const dir = TempDir.createSync("@gjc-remote-reexpand-");
 	const auth = await AuthStorage.create(path.join(dir.path(), "auth.db"));
 	const registry = new ModelRegistry(auth, path.join(dir.path(), "models.yml"));
-	const model = getBundledModel("anthropic", "claude-sonnet-4-5")!;
+	const model =
+		scenario === "replayable"
+			? getBundledModel("openai", "gpt-5.4")!
+			: getBundledModel("anthropic", "claude-sonnet-4-5")!;
 	auth.setRuntimeApiKey(model.provider, "test-key");
 	const manager = SessionManager.create(dir.path(), dir.path());
 	const source = "Original architectural decision: use SQLite transactions. ".repeat(400);
@@ -32,14 +41,22 @@ test("manual re-expansion summarizes cold-spilled source bodies and the trailing
 		50000,
 		undefined,
 		false,
-		withOpenAiRemoteCompactionPreserveData(undefined, {
-			provider: "openai",
-			replacementHistory: [],
-			compactionItem: { type: "compaction", encrypted_content: "encrypted" },
-		}),
+		scenario === "local"
+			? undefined
+			: withOpenAiRemoteCompactionPreserveData(undefined, {
+					provider: "openai",
+					replacementHistory: [],
+					compactionItem: { type: "compaction", encrypted_content: "encrypted" },
+				}),
 	);
 	manager.evictCompactedContent(kept, compaction);
 	expect(JSON.stringify(manager.getBranch())).not.toContain(source);
+	if (scenario.startsWith("model-change")) manager.appendModelChange(`${model.provider}/${model.id}`);
+	const laterSource = "Later architectural follow-up. ".repeat(400);
+	if (scenario === "model-change-with-messages") {
+		manager.appendMessage(userMsg(laterSource));
+		manager.appendMessage(assistantMsg("Later answer"));
+	}
 	const session = new AgentSession({
 		agent: new Agent({ initialState: { model, tools: [], messages: [], systemPrompt: ["Test"] } }),
 		sessionManager: manager,
@@ -51,14 +68,31 @@ test("manual re-expansion summarizes cold-spilled source bodies and the trailing
 		firstKeptEntryId: preparation.firstKeptEntryId,
 		tokensBefore: 50000,
 	}));
+	const fidelitySpy = vi.spyOn(manager, "getBranchForFidelity");
 	try {
+		if (scenario === "replayable" || scenario === "local") {
+			await expect(session.compact()).rejects.toThrow();
+			expect(spy).not.toHaveBeenCalled();
+			expect(fidelitySpy).not.toHaveBeenCalled();
+			return;
+		}
 		await session.compact();
 		expect(spy).toHaveBeenCalledTimes(1);
 		const preparation = spy.mock.calls[0]![0];
 		expect(preparation.previousSummary).toBe(summary);
 		expect(JSON.stringify(preparation.messagesToSummarize)).toContain(source);
 		expect(JSON.stringify(preparation.messagesToSummarize)).not.toContain("Compacted history content evicted");
+		if (scenario === "model-change-with-messages") {
+			expect(
+				JSON.stringify([
+					...preparation.messagesToSummarize,
+					...preparation.turnPrefixMessages,
+					...preparation.recentMessages,
+				]),
+			).toContain(laterSource);
+		}
 	} finally {
+		fidelitySpy.mockRestore();
 		spy.mockRestore();
 		await session.dispose();
 		await registry.dispose();

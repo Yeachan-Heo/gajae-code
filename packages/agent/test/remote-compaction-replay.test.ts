@@ -144,12 +144,36 @@ describe("re-expand trailing remote compaction", () => {
 		];
 		expect(trailing.length).toBe(messages.length + 1);
 
-		// The OpenAI model (codex) that wrote the compaction can read it: nothing to re-expand
+		// Codex cannot replay history persisted by the OpenAI provider.
 		const withOpenAi = prepareCompaction(trailing, DEFAULT_COMPACTION_SETTINGS, {
 			activeModel: codex,
 			contextWindow: 100000,
 		});
-		expect(withOpenAi).toBeUndefined();
+		expect(withOpenAi?.messagesToSummarize.length).toBeGreaterThan(0);
+		const reverse = trailing.map(entry =>
+			entry.type === "compaction"
+				? {
+						...entry,
+						preserveData: withOpenAiRemoteCompactionPreserveData(undefined, {
+							provider: "openai-codex",
+							replacementHistory: [],
+							compactionItem: { type: "compaction", encrypted_content: "encrypted_data" },
+						}),
+					}
+				: entry,
+		);
+		expect(
+			prepareCompaction(reverse, DEFAULT_COMPACTION_SETTINGS, {
+				activeModel: getBundledModel("openai", "gpt-5.4")!,
+				contextWindow: 100000,
+			})?.messagesToSummarize.length,
+		).toBeGreaterThan(0);
+		expect(
+			prepareCompaction(reverse, DEFAULT_COMPACTION_SETTINGS, {
+				activeModel: codex,
+				contextWindow: 100000,
+			}),
+		).toBeUndefined();
 
 		// A different provider (Claude) cannot read the compaction: should re-expand
 		const withClaude = prepareCompaction(trailing, DEFAULT_COMPACTION_SETTINGS, {
