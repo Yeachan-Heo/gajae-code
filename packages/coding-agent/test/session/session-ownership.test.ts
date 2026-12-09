@@ -417,6 +417,36 @@ describe.if(supported)("the owners directory fails closed like the append lock",
 		expect((await claimed("s21")).shared).toBe(false);
 	});
 
+	it("stops pruning for good under a /proc that hides processes, but retries a failed listing or a file server", async () => {
+		const claim = await claimed("s30");
+		claim.release();
+		const sweep = () => ownership.pruneSessionOwnerSidecars({ minAgeMs: 0, markGraceMs: 0 });
+		const answered = (code: string) => {
+			const calls = { count: 0 };
+			SessionOwnershipTestHooks.lockBackend = {
+				tryAcquire: tryAcquireFileLock,
+				probe: probeFileLock,
+				prune: async () => {
+					calls.count += 1;
+					return { status: FileLockPruneStatus.InUse, code };
+				},
+			};
+			return calls;
+		};
+		// A failed listing or a file server (matched by process name) can pass, so each scheduled sweep asks again.
+		for (const code of ["process_list_unreadable", "file_server_running"]) {
+			const transient = answered(code);
+			await sweep();
+			await sweep();
+			expect({ code, calls: transient.count }).toEqual({ code, calls: 2 });
+		}
+		// A mount option does not change while gjc runs: the first refusal ends pruning in this process.
+		const hidden = answered("proc_hides_processes");
+		await sweep();
+		await sweep();
+		expect(hidden.count).toBe(1);
+	});
+
 	it("stops pruning where a newer claim protocol is required", async () => {
 		const sessions = path.join(home, "sessions");
 		await fs.mkdir(sessions);
