@@ -788,6 +788,29 @@ describe("getOrFetchPr (gh-wired wrapper)", () => {
 });
 
 describe("Credential scrubbing in cached data", () => {
+	for (const [lines, secret] of [
+		[['+token: "prefix', "+  continuation-cache-canary", '+end"'], "continuation-cache-canary"],
+		[["+Authorization:", '+  return "GHIJKLMNOPQRSTUVWXYZGHIJKLMNOPGH";'], "GHIJKLMNOPQRSTUVWXYZGHIJKLMNOPGH"],
+	] as const) {
+		it(`scrubs complete-hunk ${secret} before storing either field`, () => {
+			const diff = ["diff --git a/a b/a", "--- a/a", "+++ b/a", `@@ -0,0 +1,${lines.length} @@`, ...lines].join(
+				"\n",
+			);
+			putCached({
+				repo: TEST_REPO,
+				kind: "pr-diff",
+				number: 7878,
+				includeComments: false,
+				payload: { unified: diff, files: [] },
+				rendered: diff,
+			});
+			const cached = getCached(TEST_REPO, "pr-diff", 7878, false);
+			expect(cached).not.toBeNull();
+			expect(cached?.rendered).not.toContain(secret);
+			expect(JSON.stringify(cached?.payload)).not.toContain(secret);
+		});
+	}
+
 	for (const [name, lines, secret] of [
 		[
 			"F1 shared context",

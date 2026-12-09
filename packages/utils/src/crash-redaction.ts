@@ -201,6 +201,7 @@ function parseCredentialYamlBlockScalarHeader(
 	line: string,
 	rules: CredentialRedactionRules = CURRENT_CREDENTIAL_REDACTION_RULES,
 ): YamlBlockScalarHeader | undefined {
+	if ((!line.includes("|") && !line.includes(">")) || !CREDENTIAL_KEY_WORD_PATTERN.test(line)) return undefined;
 	const match = YAML_BLOCK_SCALAR_HEADER_PATTERN.exec(line);
 	const key = (match?.[2] ?? match?.[3] ?? match?.[4] ?? "").trim();
 	if (match === null || !isCredentialKeyWithRules(key, rules)) return undefined;
@@ -371,7 +372,7 @@ function redactCrashSecretsWithRules(text: string, rules: CredentialRedactionRul
 		redacted = redactYamlBlockScalars(redacted, rules);
 	}
 	if (rules !== V1_CREDENTIAL_REDACTION_RULES && hasCredentialKeyWord && hasColon && redacted.includes("\n")) {
-		redacted = redactFoldedHeaders(redacted, rules);
+		redacted = redactFoldedHeaders(redactMultilineQuotedCredentials(redacted, rules), rules);
 	}
 	if (redacted.length >= 14 && AUTH_SCHEME_CANDIDATE_PATTERN.test(redacted)) {
 		redacted = redacted.replace(AUTH_HEADER_SCHEME_PATTERN, "«redacted-auth»");
@@ -534,8 +535,47 @@ function redactCrashSecretsWithRules(text: string, rules: CredentialRedactionRul
 	return redactBareAwsSecretKeys(redacted);
 }
 
+function redactSourceCredentials(content: string): string {
+	// Source syntax is not a trust boundary: opaque literals can be credentials.
+	return content.replace(/[A-Za-z0-9+/_=-]{24,}/g, "«redacted»");
+}
+
+/** Scan credential values independently in each projected side before line-bounded rules. */
+function redactMultilineQuotedCredentials(text: string, rules: CredentialRedactionRules): string {
+	for (const prefix of [rules.assignmentPrefix, rules.camelAssignmentPrefix]) {
+		const pattern = new RegExp(`${prefix}(["'\x60])`, prefix === rules.assignmentPrefix ? "gi" : "g");
+		let output = "";
+		let copied = 0;
+		for (let match = pattern.exec(text); match; match = pattern.exec(text)) {
+			const start = pattern.lastIndex;
+			const quote = match[2];
+			let end = start;
+			for (; end < text.length; end++) {
+				if (text[end] === "\\") {
+					end++;
+					continue;
+				}
+				if (text[end] === quote) break;
+			}
+			const value = text.slice(start, end);
+			if (value.includes("\n")) {
+				output +=
+					text.slice(copied, start) +
+					value
+						.split("\n")
+						.map(() => "«redacted»")
+						.join("\n");
+				copied = end;
+			}
+			pattern.lastIndex = Math.min(end + 1, text.length);
+		}
+		if (copied > 0) text = output + text.slice(copied);
+	}
+	return text;
+}
+
 function isSourceStatement(content: string): boolean {
-	return /^(?:const|let|var|return|throw|if|for|while|import|export)\s|^[\w.$]+\s*\(/.test(content.trim());
+	return /^(?:const|let|var|return|throw|if|for|while|import|export)(?:\s|$)|^[\w.$]+\s*\(/.test(content.trim());
 }
 
 function isSourceLabelValue(match: string, prefix: string): boolean {
@@ -915,7 +955,7 @@ export function redactCrashSecretsPreservingLines(text: string): string {
  */
 function redactCrashSecretsWithRulesPreservingLines(text: string, rules: CredentialRedactionRules): string {
 	// Redact folded headers first (already works line-by-line)
-	let redacted = redactFoldedHeaders(text, rules);
+	let redacted = redactFoldedHeaders(redactMultilineQuotedCredentials(text, rules), rules);
 	// Then container redaction with line-preserving hook
 	redacted = redactCredentialContainers(redacted, rules, linePreservingPlaceholderHook);
 	// Block scalar bodies (already works line-by-line, preserving structure)
@@ -1051,10 +1091,11 @@ function redactFoldedHeaders(text: string, rules: CredentialRedactionRules): str
 		// Check if this line is a credential header with no value on the same line
 		// Pattern: optional whitespace + credential key + optional whitespace + colon + optional whitespace + end of line
 		// Or with leading diff marker: +/- + optional whitespace + credential key + colon + optional whitespace + end
-		const prefixMatch = line.match(/^([+-]?\s*)(.+?)\s*:\s*$/);
-		if (prefixMatch) {
-			const [, , headerContent] = prefixMatch;
-			const trimmedHeader = headerContent.trim();
+		// Trim once and inspect the terminal delimiter: overlapping whitespace
+		// regex groups backtrack quadratically on `x: <many spaces> z`.
+		const headerLine = line.trimEnd();
+		if (headerLine.endsWith(":")) {
+			const trimmedHeader = headerLine.slice(/^[+-]/.test(headerLine) ? 1 : 0, -1).trim();
 
 			// Check if header content ends with a credential keyword
 			if (
@@ -1069,6 +1110,7 @@ function redactFoldedHeaders(text: string, rules: CredentialRedactionRules): str
 				i += 1;
 
 				// Redact all following indented lines until we hit a non-indented line
+				let sourceLabel = false;
 				while (i < lines.length) {
 					const continuationLine = lines[i];
 
@@ -1078,8 +1120,11 @@ function redactFoldedHeaders(text: string, rules: CredentialRedactionRules): str
 						const [, diffPrefix, indent, content] = continuationMatch;
 						// A JavaScript/TypeScript label is not a serialized credential header.
 						// Preserve recognizable statements while retaining opaque folded values.
-						if (/^authorization$/i.test(trimmedHeader) && isSourceStatement(content)) {
-							break;
+						if (/^authorization$/i.test(trimmedHeader) && (sourceLabel || isSourceStatement(content))) {
+							sourceLabel = true;
+							output.push(`${diffPrefix}${indent}${redactSourceCredentials(content)}`);
+							i += 1;
+							continue;
 						}
 						// Check if this line opens a container (bracket)
 						if (content.trim() === "[" || content.trim() === "{") {

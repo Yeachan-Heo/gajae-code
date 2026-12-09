@@ -5,6 +5,14 @@ const REFERENCE_BARE_AWS_SECRET_KEY_PATTERN =
 	/(?<![A-Za-z0-9/+])(?=[A-Za-z0-9/+]{0,39}[/+])[A-Za-z0-9/+]{40}(?![A-Za-z0-9/+])/g;
 
 describe("redactCrashSecrets precheck boundaries and parity", () => {
+	it("retains source statements but removes opaque Authorization literals", () => {
+		const secret = "GHIJKLMNOPQRSTUVWXYZGHIJKLMNOPGH";
+		expect(redactCrashSecrets(`Authorization:\n  return "${secret}";`)).toBe(
+			'Authorization:\n  return "«redacted»";',
+		);
+		expect(redactCrashSecrets("Authorization:\n  return value;")).toBe("Authorization:\n  return value;");
+	});
+
 	it("preserves exact minimum-length redaction boundaries across all rules", () => {
 		// Global minimum 4-char labeled assignments and containers
 		expect(redactCrashSecrets("")).toBe("");

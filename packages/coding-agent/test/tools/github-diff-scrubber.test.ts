@@ -16,6 +16,40 @@ import { isCredentialShapedPathComponent, scrubUnifiedDiff } from "@gajae-code/c
 const HEADER = ["diff --git a/a b/a", "index 1111111..2222222 100644", "--- a/a", "+++ b/a"];
 
 describe("unified diff scrubber", () => {
+	it("bounds synchronous work for a large non-header line", () => {
+		const diff = [...HEADER, "@@ -0,0 +1 @@", `+x:${" ".repeat(100_000)}z`].join("\n");
+		const start = performance.now();
+		expect(scrubUnifiedDiff(diff)).toBe(diff);
+		expect(performance.now() - start).toBeLessThan(500);
+	});
+
+	it("redacts quoted credential continuations on both sides without masking ordinary strings", () => {
+		const diff = [
+			...HEADER,
+			"@@ -1,4 +1,4 @@",
+			'-token: "prefix',
+			"-  old-continuation-canary",
+			'-  end"',
+			'+token: "prefix',
+			"+  new-continuation-canary",
+			'+  end"',
+			' title: "safe"',
+		].join("\n");
+		const scrubbed = scrubUnifiedDiff(diff);
+		expect(scrubbed).not.toContain("old-continuation-canary");
+		expect(scrubbed).not.toContain("new-continuation-canary");
+		expect(scrubbed).toContain(' title: "safe"');
+		expect(scrubbed.split("\n").map(line => line[0])).toEqual(diff.split("\n").map(line => line[0]));
+	});
+
+	it("redacts opaque credentials in source-like Authorization continuations", () => {
+		const secret = "GHIJKLMNOPQRSTUVWXYZGHIJKLMNOPGH";
+		const diff = [...HEADER, "@@ -0,0 +1,2 @@", "+Authorization:", `+  return "${secret}";`].join("\n");
+		const scrubbed = scrubUnifiedDiff(diff);
+		expect(scrubbed).not.toContain(secret);
+		expect(scrubbed).toContain('return "«redacted»";');
+	});
+
 	it("preserves ordinary partial-hunk content and keeps the opaque-scalar fallback scoped to partial hunks", () => {
 		const partial = [
 			...HEADER,

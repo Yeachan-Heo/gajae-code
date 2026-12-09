@@ -3,6 +3,7 @@ import {
 	CRASH_FINGERPRINT_VERSION,
 	computeCrashFingerprint,
 	computeCrashFingerprintV1,
+	computeCrashFingerprintV2,
 	formatCrashRecordMarker,
 	NO_APP_FRAME,
 	normalizeCrashFrames,
@@ -17,6 +18,17 @@ function fingerprint(input: { name: string; message: string; stack: string }): s
 }
 
 describe("normalizeCrashMessage", () => {
+	it("versions changed normalization while retaining the base v2 identity", () => {
+		const input = { name: "Error", message: "token:\n  base-first-canary\n  base-second-canary", stack: "" };
+		const historical = computeCrashFingerprintV2(input);
+		expect(historical.fingerprint).toBe("97ad19b3ab35bf4219043f8e229f99a7");
+		expect(historical.version).toBe(2);
+		expect(historical.messageClass).not.toContain("base-second-canary");
+		const current = computeCrashFingerprint(input);
+		expect(current.version).toBe(3);
+		expect(current.fingerprint).not.toBe(historical.fingerprint);
+	});
+
 	it("collapses absolute paths, home prefixes and high-entropy ids", () => {
 		const normalized = normalizeCrashMessage(
 			"ENOSPC writing /var/lib/gjc/state.db for 550e8400-e29b-41d4-a716-446655440000 (pid 2557873, sha deadbeefcafe)",

@@ -79,6 +79,21 @@ function recoverableRecord(
 }
 
 describe("compactCrashIndex", () => {
+	it("recovers a base-produced v2 folded-header record without a journal event", async () => {
+		const paths = await tempPaths();
+		// Produced by 8efbdc6523ef4d602ba72fad5555bb6dfabef146, not the current normalizer.
+		const fingerprint = "97ad19b3ab35bf4219043f8e229f99a7";
+		await Bun.write(
+			paths.crashLog,
+			"2026-08-11T12:00:00.000Z pid=1 [Uncaught Exception] Error: token:\n  «redacted»\n  base-second-canary\ngjc-crash-record.v1 fp:97ad19b3ab35bf4219043f8e229f99a7 fpv:2 id:0000000000000787\n\n",
+		);
+		const recovered = await compactCrashIndex({ paths, now: NOW });
+		expect(recovered.signatures[fingerprint]?.lifetimeCount).toBe(1);
+		expect(recovered.signatures[fingerprint]?.fpv).toBe(2);
+		expect(recovered.signatures[fingerprint]?.messageClass).not.toContain("base-second-canary");
+		expect((await compactCrashIndex({ paths, now: NOW })).signatures[fingerprint]?.lifetimeCount).toBe(1);
+	});
+
 	it("counts every journaled occurrence exactly once, including across repeated compactions", async () => {
 		const paths = await tempPaths();
 		for (let index = 0; index < 5; index++)
