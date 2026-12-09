@@ -13,12 +13,15 @@
 
 use std::{
 	cell::RefCell,
+	ops::Range,
 	sync::atomic::{AtomicU8, Ordering},
 };
 
 use napi::{JsString, bindgen_prelude::*};
 use napi_derive::napi;
 use smallvec::{SmallVec, smallvec};
+
+use crate::js;
 
 const MIN_TAB_WIDTH: u32 = 1;
 const MAX_TAB_WIDTH: u32 = 16;
@@ -42,26 +45,10 @@ pub enum Ellipsis {
 	Omit    = 2,
 }
 
-fn build_utf16_string(mut data: Vec<u16>) -> Utf16String {
-	while data.last() == Some(&0) {
-		data.pop();
-	}
-	// SAFETY: we know Utf16String == struct(Vec<u16>)
-	unsafe { std::mem::transmute(data) }
-}
-
-fn with_js_utf16<T>(text: JsString, f: impl FnOnce(&[u16]) -> Result<T>) -> Result<T> {
-	let text = text.into_utf16()?;
-	let mut units = text.as_slice();
-	if units.last() == Some(&0) {
-		units = &units[..units.len() - 1];
-	}
-	f(units)
-}
-
-fn build_utf16_string_preserve_nul(data: Vec<u16>) -> Utf16String {
-	// SAFETY: we know Utf16String == struct(Vec<u16>)
-	unsafe { std::mem::transmute(data) }
+#[inline]
+fn with_js_utf16<T>(text: JsString<'_>, f: impl FnOnce(&[u16]) -> Result<T>) -> Result<T> {
+	let units = js::utf16(text)?;
+	f(&units)
 }
 
 // ============================================================================
@@ -752,6 +739,27 @@ where
 	})
 }
 
+#[inline(always)]
+const fn load_u64_ne(chunk: &[u16; 4]) -> u64 {
+	let a = chunk[0].to_ne_bytes();
+	let b = chunk[1].to_ne_bytes();
+	let c = chunk[2].to_ne_bytes();
+	let d = chunk[3].to_ne_bytes();
+	u64::from_ne_bytes([a[0], a[1], b[0], b[1], c[0], c[1], d[0], d[1]])
+}
+
+/// Returns `true` iff every `u16` lane in `word` is printable ASCII
+/// (`0x20..=0x7E`).
+#[inline(always)]
+const fn all_printable_ascii_4(word: u64) -> bool {
+	let hi = word & 0xff80_ff80_ff80_ff80;
+	let has_del = word.wrapping_add(0x0001_0001_0001_0001) & 0x0080_0080_0080_0080;
+	let lo_bad = (((word | 0x0080_0080_0080_0080).wrapping_sub(0x0020_0020_0020_0020))
+		& 0x0080_0080_0080_0080)
+		^ 0x0080_0080_0080_0080;
+	(hi | has_del | lo_bad) == 0
+}
+
 /// Visible width, with early-exit if width exceeds `limit`.
 fn visible_width_u16_up_to(data: &[u16], limit: usize, tab_width: usize) -> (usize, bool) {
 	let mut width = 0usize;
@@ -775,31 +783,67 @@ fn visible_width_u16_up_to(data: &[u16], limit: usize, tab_width: usize) -> (usi
 			continue;
 		}
 
-		let start = i;
-		let mut is_ascii = true;
-		while i < len && data[i] != ESC {
-			if data[i] > 0x7f {
-				is_ascii = false;
-			}
-			i += 1;
-		}
-		let seg = &data[start..i];
-
-		if is_ascii {
-			for &u in seg {
-				width += ascii_cell_width_u16(u, tab_width);
-				if width > limit {
-					return (width, true);
+		if data[i] <= 0x7f {
+			let start = i;
+			while i < len {
+				while limit.saturating_sub(width) >= 4
+					&& let Some(chunk) = data[i..].first_chunk::<4>()
+				{
+					if !all_printable_ascii_4(load_u64_ne(chunk)) {
+						break;
+					}
+					width += 4;
+					i += 4;
+				}
+				let step_end = if i + 4 <= len && limit.saturating_sub(width) >= 4 {
+					i + 4
+				} else {
+					len
+				};
+				while i < step_end {
+					let ch = data[i];
+					if ch == ESC || ch > 0x7f {
+						break;
+					}
+					width = width.saturating_add(ascii_cell_width_u16(ch, tab_width));
+					if width > limit {
+						if (0x20..=0x7e).contains(&ch) && i + 1 < len && data[i + 1] > 0x7f {
+							i += 1;
+							break;
+						}
+						return (width, true);
+					}
+					i += 1;
+				}
+				if i >= len || data[i] == ESC || data[i] > 0x7f {
+					break;
 				}
 			}
-		} else {
-			let ok = for_each_grapheme_u16_slow(seg, tab_width, |_, w| {
-				width += w;
-				width <= limit
-			});
-			if !ok {
-				return (width, true);
+			// Under UAX #29 GB4, ASCII controls (0x00..=0x1F, 0x7F) always break before
+			// any following code point; only a printable ASCII unit (0x20..=0x7E) can join
+			// with a following non-ASCII Extend/SpacingMark/ZWJ/variation selector into one
+			// grapheme cluster. Hand that single boundary unit to the slow grapheme path.
+			if i > start && i < len && data[i] > 0x7f && (0x20..=0x7e).contains(&data[i - 1]) {
+				i -= 1;
+				width -= 1;
+			} else {
+				continue;
 			}
+		}
+
+		let non_ascii_start = i;
+		if data[i] <= 0x7f {
+			i += 1;
+		}
+		while i < len && data[i] > 0x7f {
+			i += 1;
+		}
+		let ok = for_each_grapheme_u16_slow(&data[non_ascii_start..i], tab_width, |_, w| {
+			width = width.saturating_add(w);
+			width <= limit
+		});
+		if !ok {
+			return (width, true);
 		}
 	}
 
@@ -1039,10 +1083,10 @@ fn inline_math_end(data: &[u16], start: usize) -> Option<usize> {
 	None
 }
 
-fn split_into_tokens_with_ansi(line: &[u16]) -> SmallVec<[Vec<u16>; 4]> {
-	let mut tokens = SmallVec::<[Vec<u16>; 4]>::new();
-	let mut current = Vec::<u16>::new();
-	let mut pending_ansi = SmallVec::<[u16; 32]>::new();
+fn split_into_tokens_with_ansi(line: &[u16]) -> SmallVec<[Range<usize>; 16]> {
+	let mut tokens = SmallVec::<[Range<usize>; 16]>::new();
+	let mut token_start = 0usize;
+	let mut pending_start = 0usize;
 	let mut in_whitespace = false;
 	let mut i = 0usize;
 
@@ -1050,13 +1094,11 @@ fn split_into_tokens_with_ansi(line: &[u16]) -> SmallVec<[Vec<u16>; 4]> {
 		if line[i] == ESC
 			&& let Some(seq_len) = ansi_seq_len_u16(line, i)
 		{
-			let seq = &line[i..i + seq_len];
-			if current.is_empty() || in_whitespace {
-				pending_ansi.extend_from_slice(seq);
-			} else {
-				current.extend_from_slice(seq);
-			}
+			let has_current = pending_start > token_start;
 			i += seq_len;
+			if has_current && !in_whitespace {
+				pending_start = i;
+			}
 			continue;
 		}
 
@@ -1064,43 +1106,30 @@ fn split_into_tokens_with_ansi(line: &[u16]) -> SmallVec<[Vec<u16>; 4]> {
 		if ch == b'$' as u16
 			&& let Some(math_end) = inline_math_end(line, i)
 		{
-			if !current.is_empty() {
-				tokens.push(current);
-				current = Vec::new();
+			if pending_start > token_start {
+				tokens.push(token_start..pending_start);
+				token_start = pending_start;
 			}
-			if !pending_ansi.is_empty() {
-				current.extend_from_slice(&pending_ansi);
-				pending_ansi.clear();
-			}
-			current.extend_from_slice(&line[i..math_end]);
-			tokens.push(current);
-			current = Vec::new();
+			tokens.push(token_start..math_end);
+			token_start = math_end;
+			pending_start = math_end;
 			in_whitespace = false;
 			i = math_end;
 			continue;
 		}
 		let char_is_space = ch == b' ' as u16;
-		if char_is_space != in_whitespace && !current.is_empty() {
-			tokens.push(current);
-			current = Vec::new();
-		}
-
-		if !pending_ansi.is_empty() {
-			current.extend_from_slice(&pending_ansi);
-			pending_ansi.clear();
+		if char_is_space != in_whitespace && pending_start > token_start {
+			tokens.push(token_start..pending_start);
+			token_start = pending_start;
 		}
 
 		in_whitespace = char_is_space;
-		current.push(ch);
 		i += 1;
+		pending_start = i;
 	}
 
-	if !pending_ansi.is_empty() {
-		current.extend_from_slice(&pending_ansi);
-	}
-
-	if !current.is_empty() {
-		tokens.push(current);
+	if token_start < line.len() {
+		tokens.push(token_start..line.len());
 	}
 
 	tokens
@@ -1232,9 +1261,10 @@ fn wrap_single_line(line: &[u16], width: usize, tab_width: usize) -> SmallVec<[V
 	let mut state = AnsiState::new();
 	let mut osc8 = Osc8State::default();
 
-	for token in tokens {
-		let token_width = visible_width_u16(&token, tab_width);
-		let is_whitespace = token_is_whitespace(&token);
+	for range in tokens {
+		let token = &line[range];
+		let token_width = visible_width_u16(token, tab_width);
+		let is_whitespace = token_is_whitespace(token);
 
 		if token_width > width && !is_whitespace {
 			// Same escape-only guard as the final flush: after dropped boundary
@@ -1249,7 +1279,7 @@ fn wrap_single_line(line: &[u16], width: usize, tab_width: usize) -> SmallVec<[V
 				current_width = 0;
 			}
 
-			let mut broken = break_long_word(&token, width, tab_width, &mut state, &mut osc8);
+			let mut broken = break_long_word(token, width, tab_width, &mut state, &mut osc8);
 			if let Some(last) = broken.pop() {
 				wrapped.extend(broken);
 				current_line = last;
@@ -1273,24 +1303,24 @@ fn wrap_single_line(line: &[u16], width: usize, tab_width: usize) -> SmallVec<[V
 			// state, or the stale open leaks onto this row and links the following
 			// text to the old target (#4711 review P1).
 			if is_whitespace {
-				update_state_from_text(&token, &mut state);
-				update_osc8_from_text(&token, &mut osc8);
+				update_state_from_text(token, &mut state);
+				update_osc8_from_text(token, &mut osc8);
 			}
 			write_active_codes(&state, &mut current_line);
 			osc8.write_open(&mut current_line);
 			if is_whitespace {
 				current_width = 0;
 			} else {
-				current_line.extend_from_slice(&token);
+				current_line.extend_from_slice(token);
 				current_width = token_width;
 			}
 		} else {
-			current_line.extend_from_slice(&token);
+			current_line.extend_from_slice(token);
 			current_width += token_width;
 		}
 
-		update_state_from_text(&token, &mut state);
-		update_osc8_from_text(&token, &mut osc8);
+		update_state_from_text(token, &mut state);
+		update_osc8_from_text(token, &mut osc8);
 	}
 
 	if !current_line.is_empty() {
@@ -1331,22 +1361,19 @@ fn wrap_text_with_ansi_impl(
 
 	let mut result = SmallVec::<[Vec<u16>; 4]>::new();
 	let mut state = AnsiState::new();
-	let mut line_start = 0usize;
+	let mut line_scratch = Vec::<u16>::new();
 
-	for i in 0..=text.len() {
-		if i == text.len() || text[i] == b'\n' as u16 {
-			let line = &text[line_start..i];
-			let mut line_with_prefix: Vec<u16> = Vec::new();
-			if !result.is_empty() {
-				write_active_codes(&state, &mut line_with_prefix);
-			}
-			line_with_prefix.extend_from_slice(line);
-
-			let wrapped = wrap_single_line(&line_with_prefix, width, tab_width);
-			result.extend(wrapped);
-			update_state_from_text(line, &mut state);
-			line_start = i + 1;
-		}
+	for line in text.split(|&u| u == b'\n' as u16) {
+		let wrapped = if result.is_empty() || state.is_empty() {
+			wrap_single_line(line, width, tab_width)
+		} else {
+			line_scratch.clear();
+			write_active_codes(&state, &mut line_scratch);
+			line_scratch.extend_from_slice(line);
+			wrap_single_line(&line_scratch, width, tab_width)
+		};
+		result.extend(wrapped);
+		update_state_from_text(line, &mut state);
 	}
 
 	if result.is_empty() {
@@ -1362,20 +1389,18 @@ fn wrap_text_with_ansi_impl(
 /// Returns UTF-16 lines with active SGR codes carried across line boundaries.
 #[napi]
 pub fn wrap_text_with_ansi(
-	text: Utf16String,
+	text: JsString<'_>,
 	width: u32,
 	tab_width: u32,
 ) -> Result<Vec<Utf16String>> {
-	// Take `Utf16String`, not `JsString::into_utf16()`: the latter slices its
-	// buffer with the capacity (`utf16_len + 1`) instead of the written count,
-	// so the NUL terminator napi writes rides along as a phantom trailing
-	// U+0000. That zero-width phantom is normally trimmed from row output, but
-	// a synthesized OSC 8 close appended after it (an unterminated hyperlink
-	// that soft-wraps, #4711) would trap it mid-row and leak a control byte
-	// into selection/copy text. `Utf16String`'s conversion truncates correctly.
+	// `js::utf16` reads exact written code units without N-API's trailing NUL,
+	// avoiding the #4711 phantom U+0000 before synthesized OSC 8 closes while
+	// eliminating heap allocations for strings fitting the 64 KiB scratch arena.
 	let tab_width = clamp_tab_width_for_ops(tab_width);
-	let lines = wrap_text_with_ansi_impl(&text, width as usize, tab_width);
-	Ok(lines.into_iter().map(build_utf16_string).collect())
+	with_js_utf16(text, |text| {
+		let lines = wrap_text_with_ansi_impl(text, width as usize, tab_width);
+		Ok(lines.into_iter().map(Utf16String::from).collect())
+	})
 }
 
 // ============================================================================
@@ -1385,14 +1410,15 @@ pub fn wrap_text_with_ansi(
 /// Truncate text to a visible width, preserving ANSI codes.
 ///
 /// Pads with spaces when requested.
-fn truncate_to_width_u16_impl(
+fn truncate_to_width_u16_after_measure(
 	text: &[u16],
+	text_w: usize,
+	exceeded: bool,
 	max_width: usize,
 	ellipsis_kind: Ellipsis,
 	pad: bool,
 	tab_width: usize,
 ) -> Vec<u16> {
-	let (text_w, exceeded) = visible_width_u16_up_to(text, max_width, tab_width);
 	if !exceeded {
 		let mut out = Vec::with_capacity(text.len() + max_width.saturating_sub(text_w));
 		out.extend_from_slice(text);
@@ -1401,7 +1427,16 @@ fn truncate_to_width_u16_impl(
 		}
 		return out;
 	}
+	truncate_to_width_u16_exceeded(text, max_width, ellipsis_kind, pad, tab_width)
+}
 
+fn truncate_to_width_u16_exceeded(
+	text: &[u16],
+	max_width: usize,
+	ellipsis_kind: Ellipsis,
+	pad: bool,
+	tab_width: usize,
+) -> Vec<u16> {
 	const ELLIPSIS_UNICODE: &[u16] = &[0x2026];
 	const ELLIPSIS_ASCII: &[u16] = &[0x2e, 0x2e, 0x2e];
 	const ELLIPSIS_OMIT: &[u16] = &[];
@@ -1531,6 +1566,26 @@ fn truncate_to_width_u16_impl(
 	out
 }
 
+#[cfg(test)]
+fn truncate_to_width_u16_impl(
+	text: &[u16],
+	max_width: usize,
+	ellipsis_kind: Ellipsis,
+	pad: bool,
+	tab_width: usize,
+) -> Vec<u16> {
+	let (text_w, exceeded) = visible_width_u16_up_to(text, max_width, tab_width);
+	truncate_to_width_u16_after_measure(
+		text,
+		text_w,
+		exceeded,
+		max_width,
+		ellipsis_kind,
+		pad,
+		tab_width,
+	)
+}
+
 #[napi]
 pub fn truncate_to_width(
 	text: JsString<'_>,
@@ -1549,8 +1604,10 @@ pub fn truncate_to_width(
 		if !exceeded && (!pad || text_w == max_width) {
 			return Ok(Either::A(original));
 		}
-		Ok(Either::B(build_utf16_string(truncate_to_width_u16_impl(
+		Ok(Either::B(Utf16String::from(truncate_to_width_u16_after_measure(
 			text,
+			text_w,
+			exceeded,
 			max_width,
 			ellipsis_kind,
 			pad,
@@ -1562,30 +1619,33 @@ pub fn truncate_to_width(
 /// Truncate many strings to a visible width, preserving ANSI codes.
 #[napi]
 pub fn truncate_lines_to_width(
-	lines: Vec<JsString>,
+	lines: Vec<JsString<'_>>,
 	max_width: u32,
 	ellipsis_kind: Option<Ellipsis>,
 	pad: Option<bool>,
 	tab_width: u32,
-) -> Result<Vec<Utf16String>> {
+) -> Result<Vec<Either<JsString<'_>, Utf16String>>> {
 	let max_width = max_width as usize;
 	let ellipsis_kind = ellipsis_kind.unwrap_or(Ellipsis::Unicode);
 	let pad = pad.unwrap_or(false);
 	let tab_width = clamp_tab_width_for_ops(tab_width);
 	let mut out = Vec::with_capacity(lines.len());
 	for line in lines {
+		let original = line;
 		out.push(with_js_utf16(line, |text| {
 			let (text_w, exceeded) = visible_width_u16_up_to(text, max_width, tab_width);
 			if !exceeded && (!pad || text_w == max_width) {
-				return Ok(build_utf16_string_preserve_nul(text.to_vec()));
+				return Ok(Either::A(original));
 			}
-			Ok(build_utf16_string_preserve_nul(truncate_to_width_u16_impl(
+			Ok(Either::B(Utf16String::from(truncate_to_width_u16_after_measure(
 				text,
+				text_w,
+				exceeded,
 				max_width,
 				ellipsis_kind,
 				pad,
 				tab_width,
-			)))
+			))))
 		})?);
 	}
 	Ok(out)
@@ -1734,14 +1794,14 @@ fn slice_with_width_impl(
 /// width.
 #[napi]
 pub fn slice_with_width(
-	line: JsString,
+	line: JsString<'_>,
 	start_col: u32,
 	length: u32,
 	strict: Option<bool>,
 	tab_width: u32,
 ) -> Result<SliceResult> {
 	if length == 0 {
-		return Ok(SliceResult { text: build_utf16_string(vec![]), width: 0 });
+		return Ok(SliceResult { text: Utf16String::from(Vec::new()), width: 0 });
 	}
 	let strict = strict.unwrap_or(false);
 	let tab_width = clamp_tab_width_for_ops(tab_width);
@@ -1749,7 +1809,7 @@ pub fn slice_with_width(
 		let (out, width) =
 			slice_with_width_impl(line, start_col as usize, length as usize, strict, tab_width);
 		Ok(SliceResult {
-			text:  build_utf16_string(out),
+			text:  Utf16String::from(out),
 			width: crate::utils::clamp_u32(width as u64),
 		})
 	})
@@ -1955,7 +2015,7 @@ fn extract_segments_impl(
 /// truncation.
 #[napi]
 pub fn extract_segments(
-	line: JsString,
+	line: JsString<'_>,
 	before_end: u32,
 	after_start: u32,
 	after_len: u32,
@@ -1973,9 +2033,9 @@ pub fn extract_segments(
 			tab_width,
 		);
 		Ok(ExtractSegmentsResult {
-			before:       build_utf16_string(before),
+			before:       Utf16String::from(before),
 			before_width: crate::utils::clamp_u32(before_width as u64),
-			after:        build_utf16_string(after),
+			after:        Utf16String::from(after),
 			after_width:  crate::utils::clamp_u32(after_width as u64),
 		})
 	})
@@ -1989,24 +2049,32 @@ pub fn extract_segments(
 ///
 /// Tabs count as a fixed-width cell.
 #[napi]
-pub fn visible_width(text: JsString, tab_width: u32) -> Result<u32> {
+pub fn visible_width(text: JsString<'_>, tab_width: u32) -> Result<u32> {
 	let tab_width = clamp_tab_width_for_ops(tab_width);
 	with_js_utf16(text, |text| {
 		Ok(crate::utils::clamp_u32(visible_width_u16(text, tab_width) as u64))
 	})
 }
 
+#[cfg(test)]
+fn visible_widths_u16(lines: &[&[u16]], tab_width: usize) -> Vec<u32> {
+	lines
+		.iter()
+		.map(|line| crate::utils::clamp_u32(visible_width_u16(line, tab_width) as u64))
+		.collect()
+}
+
 /// Calculate visible widths of many strings, excluding ANSI escape sequences.
 #[napi]
-pub fn visible_widths(lines: Vec<String>, tab_width: u32) -> Vec<u32> {
+pub fn visible_widths(lines: Vec<JsString<'_>>, tab_width: u32) -> Result<Vec<u32>> {
 	let tab_width = clamp_tab_width_for_ops(tab_width);
-	lines
-		.into_iter()
-		.map(|line| {
-			let text: Vec<u16> = line.encode_utf16().collect();
-			crate::utils::clamp_u32(visible_width_u16(&text, tab_width) as u64)
-		})
-		.collect()
+	let mut out = Vec::with_capacity(lines.len());
+	for line in lines {
+		out.push(with_js_utf16(line, |text| {
+			Ok(crate::utils::clamp_u32(visible_width_u16(text, tab_width) as u64))
+		})?);
+	}
+	Ok(out)
 }
 #[cfg(test)]
 mod tests {
@@ -2070,8 +2138,9 @@ mod tests {
 			("한\r\n\r\n글", 4),
 		];
 		for (case, expected) in cases {
-			let scalar = visible_width_u16(&to_u16(case), DEFAULT_TAB_WIDTH);
-			let batch = visible_widths(vec![case.to_string()], DEFAULT_TAB_WIDTH as u32);
+			let utf16 = to_u16(case);
+			let scalar = visible_width_u16(&utf16, DEFAULT_TAB_WIDTH);
+			let batch = visible_widths_u16(&[utf16.as_slice()], DEFAULT_TAB_WIDTH);
 			assert_eq!(scalar, expected, "scalar width mismatch for {case:?}");
 			assert_eq!(batch, vec![expected as u32], "batch width mismatch for {case:?}");
 			// The non-ASCII CRLF result must match the pure-ASCII CRLF policy:
@@ -2679,5 +2748,300 @@ mod tests {
 		let truncated =
 			truncate_to_width_u16_impl(&data, 6, Ellipsis::Omit, false, DEFAULT_TAB_WIDTH);
 		assert_eq!(String::from_utf16_lossy(&truncated), "A\x1b]66;s=2;Hi\x1b\\Z");
+	}
+
+	#[test]
+	fn test_swar_printable_ascii_boundaries_all_lanes() {
+		let is_printable = |u: u16| (0x0020..=0x007e).contains(&u);
+		let mut probe_units: Vec<u16> = (0x0000..=0x0100).collect();
+		probe_units.extend([0x0300, 0x036f, 0x200d, 0x20e3, 0xfe0f, 0xd800, 0xdc00, 0xfffe, 0xffff]);
+
+		// Verify every probe unit in every lane alongside printable and extreme
+		// neighbor values (0x0000, 0x001f, 0x0020, 0x007e, 0x007f, 0x0080, 0xffff)
+		// to rule out cross-lane carry or borrow.
+		let backgrounds = [0x0020u16, 0x007e, 0x007f, 0x0080, 0x0000, 0xffff];
+		for &bg in &backgrounds {
+			for lane in 0..4 {
+				for &unit in &probe_units {
+					let mut chunk = [bg; 4];
+					chunk[lane] = unit;
+					let expected = chunk.into_iter().all(is_printable);
+					assert_eq!(
+						all_printable_ascii_4(load_u64_ne(&chunk)),
+						expected,
+						"SWAR mismatch for chunk={chunk:#06x?} lane={lane} unit={unit:#06x}"
+					);
+				}
+			}
+		}
+
+		// Also verify boundary 4-tuples of pure printable edges and single-bit
+		// violations at each lane.
+		assert!(all_printable_ascii_4(load_u64_ne(&[0x0020, 0x007e, 0x0021, 0x007d])));
+		for lane in 0..4 {
+			for bad in [0x0000u16, 0x0009, 0x001b, 0x001f, 0x007f, 0x0080, 0x0100, 0xffff] {
+				let mut chunk = [0x007eu16; 4];
+				chunk[lane] = bad;
+				assert!(
+					!all_printable_ascii_4(load_u64_ne(&chunk)),
+					"expected false for lane={lane} bad={bad:#06x}"
+				);
+			}
+		}
+	}
+
+	#[test]
+	fn test_visible_width_u16_up_to_subrun_and_limit_parity() {
+		fn reference_visible_width_u16_up_to(
+			data: &[u16],
+			limit: usize,
+			tab_width: usize,
+		) -> (usize, bool) {
+			let mut width = 0usize;
+			let mut i = 0usize;
+			while i < data.len() {
+				if data[i] == ESC {
+					if let Some(seq_len) = ansi_seq_len_u16(data, i) {
+						let seq = &data[i..i + seq_len];
+						if let Some(seq_width) = osc66_visible_width_u16(seq, tab_width) {
+							width = width.saturating_add(seq_width);
+							if width > limit {
+								return (width, true);
+							}
+						}
+						i += seq_len;
+						continue;
+					}
+					i += 1;
+					continue;
+				}
+				let start = i;
+				let mut is_ascii = true;
+				while i < data.len() && data[i] != ESC {
+					if data[i] > 0x7f {
+						is_ascii = false;
+					}
+					i += 1;
+				}
+				let seg = &data[start..i];
+				if is_ascii {
+					for &u in seg {
+						width = width.saturating_add(ascii_cell_width_u16(u, tab_width));
+						if width > limit {
+							return (width, true);
+						}
+					}
+				} else {
+					let ok = for_each_grapheme_u16_slow(seg, tab_width, |_, w| {
+						width = width.saturating_add(w);
+						width <= limit
+					});
+					if !ok {
+						return (width, true);
+					}
+				}
+			}
+			(width, width > limit)
+		}
+
+		let long_mixed = format!("  header: {} ─ tail {} … end", "a".repeat(200), "b".repeat(45));
+		let long_tabbed =
+			format!("\t{}\t{}\x1b[31m{}\x1b[0m", "x".repeat(65), "y".repeat(33), "z".repeat(17));
+		let cases: Vec<Vec<u16>> = vec![
+			vec![],
+			to_u16("a"),
+			to_u16("ab"),
+			to_u16("abc"),
+			to_u16("abcd"),
+			to_u16("abcde"),
+			to_u16("abcdefg"),
+			to_u16("abcdefgh"),
+			to_u16("abcdefghi"),
+			to_u16(&long_mixed),
+			to_u16(&long_tabbed),
+			to_u16("abc1️⃣def"),
+			to_u16("1\u{fe0f}\u{20e3}"),
+			to_u16("abcd1\u{fe0f}\u{20e3}"),
+			to_u16("1234\u{fe0f}\u{20e3}5678"),
+			to_u16("abcd\u{0301}efgh"),
+			to_u16("a\u{fe20}b\u{093e}c\u{094d}d"),
+			to_u16("abcd\u{e0100}efgh"),
+			to_u16("\t\u{0301}x"),
+			to_u16("한\r\n글\t끝"),
+			to_u16("a\0b\0c\0\0"),
+			vec![0, 0, 0, 0, b'a' as u16, 0],
+			vec![b'a' as u16, 0xd800, b'b' as u16, 0xdc00, b'c' as u16],
+			to_u16("prefix \x1b_AGJC_COPY:abc\x1b\\ suffix ─ end"),
+			to_u16("A\x1b]66;s=2;Hi\x1b\\Z\x1b]8;;https://example.test\x07link\x1b]8;;\x07"),
+		];
+
+		for case in &cases {
+			for limit in [0usize, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 32, 128, usize::MAX] {
+				assert_eq!(
+					visible_width_u16_up_to(case, limit, DEFAULT_TAB_WIDTH),
+					reference_visible_width_u16_up_to(case, limit, DEFAULT_TAB_WIDTH),
+					"parity mismatch at limit={limit} case={case:?}"
+				);
+			}
+		}
+	}
+
+	#[test]
+	fn test_truncate_after_measure_and_nul_preservation() {
+		let cases: Vec<Vec<u16>> = vec![
+			vec![],
+			vec![0],
+			to_u16("trailing\0"),
+			to_u16("trailing\0more"),
+			to_u16("a\0b\0c"),
+			vec![b'x' as u16, 0xd800, 0, b'y' as u16],
+			to_u16("\x1b[31mred\0text\x1b[0m"),
+			to_u16("한글\0끝"),
+		];
+		for case in &cases {
+			for max_width in [0usize, 1, 4, 8, 20] {
+				for ellipsis in [Ellipsis::Unicode, Ellipsis::Ascii, Ellipsis::Omit] {
+					for pad in [false, true] {
+						let (text_w, exceeded) =
+							visible_width_u16_up_to(case, max_width, DEFAULT_TAB_WIDTH);
+						let via_measured = truncate_to_width_u16_after_measure(
+							case,
+							text_w,
+							exceeded,
+							max_width,
+							ellipsis,
+							pad,
+							DEFAULT_TAB_WIDTH,
+						);
+						let via_impl =
+							truncate_to_width_u16_impl(case, max_width, ellipsis, pad, DEFAULT_TAB_WIDTH);
+						assert_eq!(via_measured, via_impl);
+						if !exceeded && !pad {
+							assert_eq!(via_measured, *case);
+						}
+					}
+				}
+			}
+		}
+
+		// Truncating immediately after an embedded NUL preserves that NUL unit.
+		let nul_truncated = truncate_to_width_u16_impl(
+			&to_u16("trailing\0more"),
+			8,
+			Ellipsis::Omit,
+			false,
+			DEFAULT_TAB_WIDTH,
+		);
+		assert_eq!(nul_truncated, to_u16("trailing\0"));
+	}
+
+	#[test]
+	fn test_split_into_tokens_range_partition_and_wrap_nul_parity() {
+		fn reference_split_into_tokens_with_ansi(line: &[u16]) -> Vec<Vec<u16>> {
+			let mut tokens = Vec::<Vec<u16>>::new();
+			let mut current = Vec::<u16>::new();
+			let mut pending_ansi = Vec::<u16>::new();
+			let mut in_whitespace = false;
+			let mut i = 0usize;
+			while i < line.len() {
+				if line[i] == ESC
+					&& let Some(seq_len) = ansi_seq_len_u16(line, i)
+				{
+					let seq = &line[i..i + seq_len];
+					if current.is_empty() || in_whitespace {
+						pending_ansi.extend_from_slice(seq);
+					} else {
+						current.extend_from_slice(seq);
+					}
+					i += seq_len;
+					continue;
+				}
+				let ch = line[i];
+				if ch == b'$' as u16
+					&& let Some(math_end) = inline_math_end(line, i)
+				{
+					if !current.is_empty() {
+						tokens.push(current);
+						current = Vec::new();
+					}
+					if !pending_ansi.is_empty() {
+						current.extend_from_slice(&pending_ansi);
+						pending_ansi.clear();
+					}
+					current.extend_from_slice(&line[i..math_end]);
+					tokens.push(current);
+					current = Vec::new();
+					in_whitespace = false;
+					i = math_end;
+					continue;
+				}
+				let char_is_space = ch == b' ' as u16;
+				if char_is_space != in_whitespace && !current.is_empty() {
+					tokens.push(current);
+					current = Vec::new();
+				}
+				if !pending_ansi.is_empty() {
+					current.extend_from_slice(&pending_ansi);
+					pending_ansi.clear();
+				}
+				in_whitespace = char_is_space;
+				current.push(ch);
+				i += 1;
+			}
+			if !pending_ansi.is_empty() {
+				current.extend_from_slice(&pending_ansi);
+			}
+			if !current.is_empty() {
+				tokens.push(current);
+			}
+			tokens
+		}
+
+		let lines = [
+			"",
+			"plain words",
+			"   \x1b[31m   ",
+			"   \x1b[31m",
+			"   \x1b[31mfoo",
+			"\x1b[31m   \x1b[32m$x$",
+			"\x1b[31m$x$",
+			"foo\x1b[31m$x$",
+			"   \x1b[31m$x$\x1b[0m  tail",
+			"\x1b[32mhello\x1b[0m   \x1b[34mworld\x1b[0m\x1b[0m",
+			"a\0b c\0",
+		];
+		for s in lines {
+			let data = to_u16(s);
+			let ranges = split_into_tokens_with_ansi(&data);
+			let mut cursor = 0usize;
+			for r in &ranges {
+				assert_eq!(r.start, cursor, "non-contiguous token range in {s:?}: {ranges:?}");
+				assert!(r.start < r.end && r.end <= data.len(), "empty/oob range in {s:?}: {ranges:?}");
+				cursor = r.end;
+			}
+			assert_eq!(cursor, data.len(), "incomplete partition in {s:?}: {ranges:?}");
+			let actual: Vec<Vec<u16>> = ranges.into_iter().map(|r| data[r].to_vec()).collect();
+			let expected = reference_split_into_tokens_with_ansi(&data);
+			assert_eq!(actual, expected, "token split mismatch for {s:?}");
+		}
+
+		let multi =
+			to_u16("first\nsecond line wraps here\n\x1b[31mcolored\ncontinuation\x1b[0m\ntrailing\0");
+		let wrapped = wrap_text_with_ansi_impl(&multi, 10, DEFAULT_TAB_WIDTH);
+		assert_eq!(wrapped.last().unwrap(), &to_u16("trailing\0"));
+		let wrapped_utf8: Vec<String> = wrapped
+			.iter()
+			.map(|row| String::from_utf16_lossy(row))
+			.collect();
+		assert!(
+			wrapped_utf8
+				.iter()
+				.any(|row| row.starts_with("\x1b[31mcontinuati")),
+			"expected SGR-carried wrapped continuation prefix in {wrapped_utf8:?}"
+		);
+		assert!(
+			wrapped_utf8.iter().any(|row| row == "\x1b[31mon\x1b[0m"),
+			"expected SGR-carried wrapped continuation remainder in {wrapped_utf8:?}"
+		);
 	}
 }
