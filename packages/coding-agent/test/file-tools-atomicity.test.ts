@@ -4,11 +4,11 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { Settings } from "@gajae-code/coding-agent/config/settings";
-import { LocalProtocolHandler } from "@gajae-code/coding-agent/internal-urls";
 import type { ClientBridge } from "@gajae-code/coding-agent/session/client-bridge";
 import type { ToolSession } from "@gajae-code/coding-agent/tools";
 import { ReadTool } from "@gajae-code/coding-agent/tools/read";
 import { WriteTool } from "@gajae-code/coding-agent/tools/write";
+import { getLocalRootsDir } from "@gajae-code/utils";
 import { writeFileAtomically } from "../src/tools/atomic-file-write";
 
 function createSession(cwd: string, extras: Partial<ToolSession> = {}): ToolSession {
@@ -569,21 +569,19 @@ describe("file tool atomicity and read-after-write (#4734)", () => {
 			await fs.symlink(inside, link);
 			await fs.unlink(link);
 			await fs.symlink(outside, link);
-			LocalProtocolHandler.setOverride({
+			const localProtocolOptions = {
 				getArtifactsDir: () => artifacts,
 				getSessionId: () => "explicit-local-trust",
-			});
-			try {
-				await expect(writeFileAtomically(link, "must-not-write\n")).rejects.toThrow(/outside trust boundary/);
-				expect(await fs.readFile(outside, "utf8")).toBe("outside\n");
-				expect(await fs.readFile(inside, "utf8")).toBe("inside\n");
-				expect(await fs.readlink(link)).toBe(outside);
-				const kept = path.join(localRoot, "kept.ts");
-				await writeFileAtomically(kept, "kept\n");
-				expect(await fs.readFile(kept, "utf8")).toBe("kept\n");
-			} finally {
-				LocalProtocolHandler.setOverride(undefined);
-			}
+			};
+			await expect(writeFileAtomically(link, "must-not-write\n", { localProtocolOptions })).rejects.toThrow(
+				/outside trust boundary/,
+			);
+			expect(await fs.readFile(outside, "utf8")).toBe("outside\n");
+			expect(await fs.readFile(inside, "utf8")).toBe("inside\n");
+			expect(await fs.readlink(link)).toBe(outside);
+			const kept = path.join(localRoot, "kept.ts");
+			await writeFileAtomically(kept, "kept\n", { localProtocolOptions });
+			expect(await fs.readFile(kept, "utf8")).toBe("kept\n");
 		},
 	);
 
@@ -595,30 +593,29 @@ describe("file tool atomicity and read-after-write (#4734)", () => {
 			const localRoot = path.join(real, "artifacts", "local");
 			await fs.mkdir(localRoot, { recursive: true });
 			await fs.symlink(real, alias);
-			LocalProtocolHandler.setOverride({
+			const localProtocolOptions = {
 				getArtifactsDir: () => path.join(alias, "artifacts"),
 				getSessionId: () => "explicit-local-trust",
-			});
-			try {
-				const dest = path.join(alias, "artifacts", "local", "nested", "kept.ts");
-				await writeFileAtomically(dest, "kept\n");
-				expect(await fs.readFile(path.join(localRoot, "nested", "kept.ts"), "utf8")).toBe("kept\n");
-			} finally {
-				LocalProtocolHandler.setOverride(undefined);
-			}
+			};
+			const dest = path.join(alias, "artifacts", "local", "nested", "kept.ts");
+			await writeFileAtomically(dest, "kept\n", { localProtocolOptions });
+			expect(await fs.readFile(path.join(localRoot, "nested", "kept.ts"), "utf8")).toBe("kept\n");
 		},
 	);
 
-	it("rejects a symlink escape from the session-scoped gjc-local root", async () => {
+	it("rejects a symlink escape from the session-scoped persistent local root", async () => {
 		if (process.platform === "win32") return;
-		const sessionRoot = path.join(os.tmpdir(), "gjc-local", "atomic-trust-test");
+		const localProtocolOptions = { getAgentDir: () => tmpDir };
+		const sessionRoot = path.join(getLocalRootsDir(tmpDir), "atomic-trust-test");
 		const outside = path.join(tmpDir, "outside-secret.ts");
 		const link = path.join(sessionRoot, "alias.ts");
 		await fs.mkdir(sessionRoot, { recursive: true });
 		await fs.writeFile(outside, "outside\n");
 		await fs.symlink(outside, link);
 		try {
-			await expect(writeFileAtomically(link, "must-not-write\n")).rejects.toThrow(/outside trust boundary/);
+			await expect(writeFileAtomically(link, "must-not-write\n", { localProtocolOptions })).rejects.toThrow(
+				/outside trust boundary/,
+			);
 			expect(await fs.readFile(outside, "utf8")).toBe("outside\n");
 		} finally {
 			await fs.rm(sessionRoot, { recursive: true, force: true });
@@ -627,7 +624,8 @@ describe("file tool atomicity and read-after-write (#4734)", () => {
 
 	it("creates no directories outside the trust boundary for a dangling symlink escape", async () => {
 		if (process.platform === "win32") return;
-		const sessionRoot = path.join(os.tmpdir(), "gjc-local", "atomic-dangling-test");
+		const localProtocolOptions = { getAgentDir: () => tmpDir };
+		const sessionRoot = path.join(getLocalRootsDir(tmpDir), "atomic-dangling-test");
 		const outsideRoot = path.join(tmpDir, "outside-root");
 		// The link target does not exist, and neither do its parents. Resolving it
 		// escapes the session root, so nothing under outsideRoot may be created.
@@ -636,7 +634,9 @@ describe("file tool atomicity and read-after-write (#4734)", () => {
 		await fs.mkdir(sessionRoot, { recursive: true });
 		await fs.symlink(danglingTarget, link);
 		try {
-			await expect(writeFileAtomically(link, "must-not-write\n")).rejects.toThrow(/outside trust boundary/);
+			await expect(writeFileAtomically(link, "must-not-write\n", { localProtocolOptions })).rejects.toThrow(
+				/outside trust boundary/,
+			);
 			// The pre-mkdir boundary check is what this pins: creating parents first
 			// would materialize an attacker-selected tree before refusing to publish.
 			expect(await Bun.file(danglingTarget).exists()).toBe(false);
@@ -648,7 +648,8 @@ describe("file tool atomicity and read-after-write (#4734)", () => {
 
 	it("does not mkdir an archive path before rejecting a boundary escape", async () => {
 		if (process.platform === "win32") return;
-		const sessionRoot = path.join(os.tmpdir(), "gjc-local", "archive-boundary-test");
+		const localProtocolOptions = { getAgentDir: () => tmpDir };
+		const sessionRoot = path.join(getLocalRootsDir(tmpDir), "archive-boundary-test");
 		const outsideRoot = path.join(tmpDir, "archive-outside-root");
 		const danglingArchive = path.join(outsideRoot, "attacker", "nested", "payload.zip");
 		const link = path.join(sessionRoot, "archive-link.zip");
@@ -656,10 +657,13 @@ describe("file tool atomicity and read-after-write (#4734)", () => {
 		await fs.symlink(danglingArchive, link);
 		try {
 			await expect(
-				new WriteTool(createSession(tmpDir)).execute("archive-boundary", {
-					path: `${link}:payload.txt`,
-					content: "must not publish\n",
-				}),
+				new WriteTool(createSession(tmpDir, { getLocalProtocolOptions: () => localProtocolOptions })).execute(
+					"archive-boundary",
+					{
+						path: `${link}:payload.txt`,
+						content: "must not publish\n",
+					},
+				),
 			).rejects.toThrow(/outside trust boundary/);
 			expect(await Bun.file(danglingArchive).exists()).toBe(false);
 			await expect(fs.stat(outsideRoot)).rejects.toMatchObject({ code: "ENOENT" });
