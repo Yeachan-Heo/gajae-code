@@ -40,6 +40,7 @@ import type {
 } from "./providers/cursor/gen/agent_pb";
 import type { DevinAcpConfig, DevinAcpOptions } from "./providers/devin-acp";
 import type { GoogleOptions } from "./providers/google";
+import type { GoogleInteractionsOptions } from "./providers/google-interactions";
 import type { GoogleVertexOptions } from "./providers/google-vertex";
 import type { KiroCodeWhispererOptions } from "./providers/kiro-codewhisperer";
 import type { OllamaChatOptions } from "./providers/ollama";
@@ -60,6 +61,7 @@ export type KnownApi =
 	| "anthropic-messages"
 	| "bedrock-converse-stream"
 	| "google-generative-ai"
+	| "google-interactions"
 	| "google-vertex"
 	| "ollama-chat"
 	| "cursor-agent"
@@ -75,6 +77,7 @@ export interface ApiOptionsMap {
 	"openai-codex-responses": OpenAICodexResponsesOptions;
 	"azure-openai-responses": AzureOpenAIResponsesOptions;
 	"google-generative-ai": GoogleOptions;
+	"google-interactions": GoogleInteractionsOptions;
 	"google-vertex": GoogleVertexOptions;
 	"ollama-chat": OllamaChatOptions;
 	"cursor-agent": CursorOptions;
@@ -144,6 +147,7 @@ export const KNOWN_PROVIDERS = [
 	"azure-openai",
 	"anthropic",
 	"google",
+	"google-ai-ultra",
 	"google-vertex",
 	"openai",
 	"openai-codex",

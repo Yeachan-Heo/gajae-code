@@ -86,7 +86,7 @@ import { writeExplicitOwnerOnlyTextSync } from "../session/session-storage";
 import type { ActiveSearchModelContext, WebSearchMode } from "../web/search/types";
 import { type BillingPath, deriveBillingPath } from "./billing-path";
 import { absoluteConfigPath, ConfigError, ConfigFile, type LoadResult } from "./config-file";
-import { FileLockAcquireError, withFileLock } from "./file-lock";
+import { FileLockAcquireError, isPersistentLockFailure, withFileLock } from "./file-lock";
 import { isAuthenticated, kNoAuth } from "./model-auth";
 import { type ConfiguredModelBindings, ModelBindingsApplier } from "./model-bindings-applier";
 import { ModelDiscoveryManager, type ProviderDiscoveryState } from "./model-discovery-manager";
@@ -4674,9 +4674,15 @@ export class ModelRegistry {
 				return mutate(configFile);
 			});
 		} catch (error) {
-			// The lock stayed held (another save in progress): a retryable message without the lock path.
-			if (error instanceof FileLockAcquireError)
+			if (error instanceof FileLockAcquireError) {
+				if (isPersistentLockFailure(error)) {
+					throw new Error(
+						"Model settings are locked by a process that didn't finish; retrying won't help until that lock is cleaned up.",
+					);
+				}
+				// The lock stayed held (another save in progress): a retryable message without the lock path.
 				throw new Error("Model settings are being saved; try again in a moment.");
+			}
 			throw error;
 		}
 	}
@@ -8166,6 +8172,10 @@ export class ModelRegistry {
 		this.#runtimeModelOverlays = this.#runtimeModelOverlays.filter(overlay => overlay.provider !== providerName);
 		this.#removeOwnedConfigApiKey(providerName);
 		this.#clearDescriptorDiscoveryEvidence(providerName);
+		const circuitPrefix = `${providerName}/`;
+		for (const key of this.#selectorCircuits.keys()) {
+			if (key.startsWith(circuitPrefix)) this.#selectorCircuits.delete(key);
+		}
 	}
 
 	/**

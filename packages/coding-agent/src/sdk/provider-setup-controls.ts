@@ -7,8 +7,10 @@ import {
 	type ProviderEndpointField,
 	resolveOAuthStorageProvider,
 } from "@gajae-code/ai/core";
+import { resolveLoopbackOpenAIBaseUrl } from "@gajae-code/ai/utils/discovery/openai-compatible";
 import { isDirectLoopbackHost, isLoopbackHost } from "@gajae-code/ai/utils/loopback-transport";
 import { $pickCredentialEnv, $rotatingCredentialEnv } from "@gajae-code/utils/env";
+import { FileLockAcquireError, isPersistentLockFailure } from "../config/file-lock";
 import type { ProviderDiscoveryStatus } from "../config/model-discovery-manager";
 import { resolveApiKeyConfig } from "../config/model-registry";
 import type { AgentSession } from "../session/agent-session";
@@ -25,6 +27,7 @@ import {
 	type ProviderDiscoveryProbeResult,
 	type ProviderSetupApi,
 	type ProviderSetupInput,
+	type ProviderSetupResult,
 	ProviderSignedInError,
 	probeOpenAIModelsList,
 	readModelsConfigProviders,
@@ -76,7 +79,8 @@ export interface ProviderSetupSaved {
 	saved: true;
 	/**
 	 * Where the provider's key resolves from after an add; absent for endpoint changes. "unverified":
-	 * the env reference was written but the credential store could not be read, so a stored key may outrank it.
+	 * the env reference was written but the credential store could not be read or a stored key's
+	 * resolution is unknown, so a stored key may outrank it.
 	 */
 	credential?: "stored" | "environment" | "unverified";
 	/** The saved endpoint does not apply: an environment endpoint takes precedence (Azure). */
@@ -237,10 +241,15 @@ function baseUrlSpec(
 	defaultBaseUrl: string | undefined,
 	extra: Partial<EndpointSpec> = {},
 ): EndpointSpec {
+	const rule = extra.rule ?? "https-or-loopback";
 	return {
 		defaultBaseUrl,
-		env: () => $pickCredentialEnv(envVar),
-		rule: "https-or-loopback",
+		env: () => {
+			const url = $pickCredentialEnv(envVar);
+			// The runtime ignores non-loopback env overrides for loopback-only providers and uses the default.
+			return rule === "loopback" ? resolveLoopbackOpenAIBaseUrl(url, "") || undefined : url;
+		},
+		rule,
 		compose: values => values.baseUrl ?? invalid("Enter the address."),
 		decompose: baseUrl => ({ baseUrl }),
 		...extra,
@@ -406,6 +415,15 @@ export class ProviderSetupControls {
 			// A write the retirement signal stopped (at the lock or before the rename) is not a setup failure.
 			if (!this.#current())
 				throw new ProviderSetupError("resource_gone", "Provider setup is no longer active for this session.");
+			if (error instanceof FileLockAcquireError) {
+				if (isPersistentLockFailure(error)) {
+					throw new ProviderSetupError(
+						"unavailable",
+						"Model settings are locked by a process that didn't finish; retrying won't help until that lock is cleaned up.",
+					);
+				}
+				throw new ProviderSetupError("busy", "Model settings are being saved; try again in a moment.");
+			}
 			throw new ProviderSetupError(
 				"provider_setup_failed",
 				"Provider setup failed; the provider settings were not confirmed.",
@@ -676,6 +694,33 @@ export class ProviderSetupControls {
 			invalid("An extension provides this provider; change it in the extension.");
 	}
 
+	/**
+	 * Report where an add's key resolves from, without running key commands. A literal or kept-stored
+	 * add uses the store; an env-backed add checks stored rows against the pre-lock resolution so a
+	 * `!command` that yields nothing reports `"environment"`, while an unreadable store or an
+	 * unresolved row reports `"unverified"`.
+	 */
+	#reportedCredential(
+		provider: string,
+		result: Pick<
+			ProviderSetupResult,
+			"credentialSource" | "storedCredentialShadow" | "storedCredentialShadowUnverified"
+		>,
+	): "stored" | "environment" | "unverified" {
+		if (result.credentialSource === "literal") return "stored";
+		if (result.storedCredentialShadowUnverified) return "unverified";
+		if (!result.storedCredentialShadow) return "environment";
+		const auth = this.#session.modelRegistry.authStorage;
+		const rows = this.#storedKeyRows(provider);
+		if (rows.some(id => auth.getStoredApiKeyUsability(provider, id) === true)) return "stored";
+		if (
+			rows.length < result.storedCredentialShadow.storedApiKeys ||
+			rows.some(id => auth.getStoredApiKeyUsability(provider, id) === undefined)
+		)
+			return "unverified";
+		return "environment";
+	}
+
 	async #add(
 		provider: string,
 		replace: boolean,
@@ -760,13 +805,7 @@ export class ProviderSetupControls {
 		return {
 			provider: result.providerId,
 			saved: true,
-			// A stored key outranks the env reference, so report where the key actually resolves; when the
-			// store could not be read that is unknown.
-			credential: result.storedCredentialShadowUnverified
-				? "unverified"
-				: result.credentialSource === "literal" || result.storedCredentialShadow
-					? "stored"
-					: "environment",
+			credential: this.#reportedCredential(result.providerId, result),
 			...catalog,
 		};
 	}
