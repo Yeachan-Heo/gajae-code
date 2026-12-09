@@ -607,9 +607,59 @@ function isNetworkPath(candidate: string): boolean {
 	return /^[\\/]{2}/.test(candidate);
 }
 
+const MAX_SYMLINK_HOPS = 40;
+
+/** Filesystem root and remaining components of an absolute path. */
+function splitAbsolute(absolute: string): { root: string; components: string[] } {
+	const { root } = path.parse(absolute);
+	return {
+		root,
+		components: absolute
+			.slice(root.length)
+			.split(/[\\/]+/)
+			.filter(Boolean),
+	};
+}
+
 /**
- * Annotate each path with whether it currently exists on disk. UNC and device
- * paths are left unchecked (`exists` absent) rather than contacting a host.
+ * Whether `target` exists, resolved one component at a time with `lstat` so no
+ * symlink, junction, or other reparse point is followed blindly: a link whose
+ * target is a UNC or device path, or (on Windows) another drive, which may be a
+ * mapped network share, leaves the path unchecked (`undefined`).
+ */
+async function existsWithoutNetwork(target: string, cwd: string): Promise<boolean | undefined> {
+	const anchor = path.parse(path.resolve(cwd)).root;
+	const offDrive = (root: string) => process.platform === "win32" && root.toLowerCase() !== anchor.toLowerCase();
+	let { root: current, components } = splitAbsolute(target);
+	if (isNetworkPath(current) || offDrive(current)) return undefined;
+	let hops = 0;
+	while (components.length > 0) {
+		const next = path.join(current, components.shift() as string);
+		let stats: Awaited<ReturnType<typeof fs.lstat>>;
+		try {
+			stats = await fs.lstat(next);
+		} catch {
+			return false;
+		}
+		if (!stats.isSymbolicLink()) {
+			current = next;
+			continue;
+		}
+		if (++hops > MAX_SYMLINK_HOPS) return false;
+		const link = await fs.readlink(next);
+		if (isNetworkPath(link)) return undefined;
+		const resolved = splitAbsolute(path.resolve(current, link));
+		if (isNetworkPath(resolved.root) || offDrive(resolved.root)) return undefined;
+		current = resolved.root;
+		components = [...resolved.components, ...components];
+	}
+	return true;
+}
+
+/**
+ * Annotate each path with whether it currently exists on disk. Paths that
+ * would reach a network location (UNC or device paths, or links to them) are
+ * left unchecked (`exists` absent) rather than contacting a host.
  */
 export async function annotateArtifactPathExistence(
 	paths: readonly FreshAuditArtifactPath[],
@@ -618,12 +668,13 @@ export async function annotateArtifactPathExistence(
 	return Promise.all(
 		paths.map(async entry => {
 			if (isNetworkPath(entry.path)) return { ...entry };
+			let exists: boolean | undefined;
 			try {
-				await fs.stat(resolveUserPath(entry.path, cwd));
-				return { ...entry, exists: true };
+				exists = await existsWithoutNetwork(resolveUserPath(entry.path, cwd), cwd);
 			} catch {
-				return { ...entry, exists: false };
+				exists = false;
 			}
+			return exists === undefined ? { ...entry } : { ...entry, exists };
 		}),
 	);
 }
@@ -631,6 +682,8 @@ export async function annotateArtifactPathExistence(
 /**
  * Capture the git working tree (status + diff against HEAD, including staged
  * changes). Outside a repository this degrades to `not_git` instead of failing.
+ * Git never lazily fetches partial-clone objects here: a missing object is a
+ * `git_error`, not a network request.
  */
 export async function collectWorkspaceState(cwd: string, signal?: AbortSignal): Promise<FreshAuditWorkspaceState> {
 	let root: string | null;
@@ -643,13 +696,15 @@ export async function collectWorkspaceState(cwd: string, signal?: AbortSignal): 
 	try {
 		const head = await git.head.sha(cwd, signal);
 		const status = truncateChars(
-			await git.status(cwd, { porcelainV1: true, untrackedFiles: "all", signal }),
+			await git.status(cwd, { noLazyFetch: true, porcelainV1: true, untrackedFiles: "all", signal }),
 			MAX_GIT_STATUS_CHARS,
 		);
 		// Without a HEAD commit there is nothing to diff against; report staged and unstaged changes.
+		// Repository config must not run code: no external diff or textconv helper, no lazy fetch.
+		const inert = { noExternalHelpers: true, noLazyFetch: true, signal } as const;
 		const diffText = head
-			? await git.diff(cwd, { base: "HEAD", signal })
-			: `${await git.diff(cwd, { cached: true, signal })}${await git.diff(cwd, { signal })}`;
+			? await git.diff(cwd, { ...inert, base: "HEAD" })
+			: `${await git.diff(cwd, { ...inert, cached: true })}${await git.diff(cwd, inert)}`;
 		const diff = truncateChars(diffText, MAX_GIT_DIFF_CHARS);
 		return {
 			kind: "git",

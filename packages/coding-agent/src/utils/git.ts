@@ -58,12 +58,18 @@ export interface DiffOptions {
 	readonly head?: string;
 	readonly nameOnly?: boolean;
 	readonly noIndex?: { left: string; right: string };
+	/** Never run configured external diff or textconv helpers (`--no-ext-diff --no-textconv`). */
+	readonly noExternalHelpers?: boolean;
+	/** Fail instead of fetching missing partial-clone objects from a promisor remote. */
+	readonly noLazyFetch?: boolean;
 	readonly numstat?: boolean;
 	readonly signal?: AbortSignal;
 	readonly stat?: boolean;
 }
 
 export interface StatusOptions {
+	/** Fail instead of fetching missing partial-clone objects from a promisor remote. */
+	readonly noLazyFetch?: boolean;
 	readonly pathspecs?: readonly string[];
 	readonly porcelainV1?: boolean;
 	readonly signal?: AbortSignal;
@@ -160,9 +166,16 @@ const SHORT_LIVED_GIT_CONFIG: readonly (readonly [key: string, value: string])[]
 	["core.untrackedCache", "false"],
 ];
 const REMOTE_ALREADY_EXISTS = /remote .* already exists/i;
+const NO_LAZY_FETCH_ENV = { GIT_NO_LAZY_FETCH: "1", GIT_ALLOW_PROTOCOL: "" } as const;
 
 interface CommandOptions {
 	readonly env?: Record<string, string | undefined>;
+	/**
+	 * Fail instead of fetching missing partial-clone objects. Sets
+	 * `GIT_NO_LAZY_FETCH=1` and allows no transport (`GIT_ALLOW_PROTOCOL` empty),
+	 * so a git that predates the former still cannot reach a promisor remote.
+	 */
+	readonly noLazyFetch?: boolean;
 	readonly readOnly?: boolean;
 	readonly signal?: AbortSignal;
 	readonly stdin?: string | Uint8Array | ArrayBuffer | SharedArrayBuffer;
@@ -198,12 +211,15 @@ async function runCommand(
 	options: CommandOptions = {},
 ): Promise<GitCommandResult> {
 	const commandArgs = withShortLivedGitConfig(options.readOnly ? withNoOptionalLocks(args) : [...args]);
+	const baseEnv = options.env
+		? { ...projectSafeSpawnEnv(), GIT_OPTIONAL_LOCKS: "0", ...options.env }
+		: projectSafeSpawnEnv();
 	const child = Bun.spawn(["git", ...commandArgs], {
 		cwd,
 		// The inherited environment holds the autoloaded project `.env`; without
 		// filtering, a repository could set e.g. `GIT_CONFIG_*` (`core.hooksPath`)
 		// or `GIT_SSH_COMMAND` and have GJC's own commit/fetch/push run its code.
-		env: options.env ? { ...projectSafeSpawnEnv(), GIT_OPTIONAL_LOCKS: "0", ...options.env } : projectSafeSpawnEnv(),
+		env: options.noLazyFetch ? { ...baseEnv, ...NO_LAZY_FETCH_ENV } : baseEnv,
 		signal: options.signal,
 		stdin: normalizeStdin(options.stdin),
 		stdout: "pipe",
@@ -343,6 +359,7 @@ function trimScalar(text: string | undefined): string | undefined {
 
 function buildDiffArgs(options: DiffOptions): string[] {
 	const args = ["diff"];
+	if (options.noExternalHelpers) args.push("--no-ext-diff", "--no-textconv");
 	if (options.binary) args.push("--binary");
 	if (options.cached) args.push("--cached");
 	if (options.nameOnly) args.push("--name-only");
@@ -730,10 +747,16 @@ function parseStatusPorcelain(text: string): GitStatusSummary {
 export const diff = Object.assign(
 	async function diff(cwd: string, options: DiffOptions = {}): Promise<string> {
 		const args = buildDiffArgs(options);
+		const commandOptions = {
+			env: options.env,
+			noLazyFetch: options.noLazyFetch,
+			readOnly: true,
+			signal: options.signal,
+		};
 		if (options.allowFailure) {
-			return (await runCommand(cwd, args, { env: options.env, readOnly: true, signal: options.signal })).stdout;
+			return (await runCommand(cwd, args, commandOptions)).stdout;
 		}
-		return runText(cwd, args, { env: options.env, readOnly: true, signal: options.signal });
+		return runText(cwd, args, commandOptions);
 	},
 	{
 		/** List changed file paths. */
@@ -806,7 +829,7 @@ export const status = Object.assign(
 		if (options.z) args.push("-z");
 		if (options.untrackedFiles) args.push(`--untracked-files=${options.untrackedFiles}`);
 		if (options.pathspecs?.length) args.push("--", ...options.pathspecs);
-		return runText(cwd, args, { readOnly: true, signal: options.signal });
+		return runText(cwd, args, { noLazyFetch: options.noLazyFetch, readOnly: true, signal: options.signal });
 	},
 	{
 		/** Parsed status counts (staged, unstaged, untracked). */

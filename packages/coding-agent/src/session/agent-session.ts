@@ -380,6 +380,7 @@ import {
 	type SkillWarning,
 } from "../extensibility/skills";
 import { expandSlashCommand, type FileSlashCommand } from "../extensibility/slash-commands";
+import { recoverRestartCleanup } from "../fresh-audit/restart-cleanup";
 import { assertDeepInterviewIntentManifest } from "../gjc-runtime/deep-interview-state";
 import { buildGjcRuntimeSessionEnv, consumePendingGoalModeRequest } from "../gjc-runtime/goal-mode-request";
 import {
@@ -4916,6 +4917,7 @@ export class AgentSession {
 	#activeSkillState: { skill: string; sessionId?: string } | undefined;
 	#durableWorkflowSkillState: { skill: string; sessionId: string } | undefined;
 	#workflowHydrationRetrySessionId: string | undefined;
+	#restartCleanupCheckedSessionId: string | undefined;
 
 	// Model registry for API key resolution
 	#modelRegistry: ModelRegistry;
@@ -17366,7 +17368,43 @@ export class AgentSession {
 		}
 	}
 
+	/**
+	 * Finish a `restart from audit` cleanup a crash left pending for this
+	 * session, as the session the restart replaced or as its successor, before
+	 * its workflow state is hydrated. Checked once per opened session, and not
+	 * before a recovery-hydrated session is promoted to own its writes.
+	 */
+	async #recoverRestartCleanupOnce(): Promise<void> {
+		if (this.#recoveryHydrationContext) return;
+		const sessionId = this.sessionManager.getSessionId();
+		if (this.#restartCleanupCheckedSessionId === sessionId) return;
+		this.#restartCleanupCheckedSessionId = sessionId;
+		try {
+			for (const recovery of await recoverRestartCleanup(this.sessionManager.getCwd(), sessionId)) {
+				if (recovery.status === "uncommitted") continue;
+				logger.info(
+					recovery.status === "completed"
+						? "Finished restart-from-audit cleanup left pending by an interrupted restart"
+						: "Restart-from-audit cleanup still has a run to close; a later reopen retries it",
+					{
+						sessionId,
+						sourceSessionId: recovery.intent.sourceSessionId,
+						superseded: recovery.outcome.superseded.map(entry => entry.skill),
+						failed: recovery.outcome.failed.map(entry => entry.skill),
+					},
+				);
+			}
+		} catch (error) {
+			logger.warn("Failed to recover pending restart-from-audit cleanup", {
+				sessionId,
+				error: error instanceof Error ? error.message : String(error),
+			});
+		}
+	}
+
 	async #attachAskToolIfWorkflowActive(fence?: SessionViewRestoreFence): Promise<void> {
+		if (this.#isDisposed || this.#sessionAdmissionClosing || (fence && !fence.isCurrent())) return;
+		await this.#recoverRestartCleanupOnce();
 		if (this.#isDisposed || this.#sessionAdmissionClosing || (fence && !fence.isCurrent())) return;
 		const sessionId = this.sessionManager.getSessionId();
 		const promptGeneration = this.#promptGeneration;

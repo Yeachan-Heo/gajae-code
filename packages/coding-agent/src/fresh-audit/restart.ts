@@ -8,15 +8,11 @@
  * successor needs is read and verified before the switch, the seed is
  * committed before any workflow is touched, a failed seed returns to the
  * previous session, and workflows are retired only after the seed is on disk.
+ * A cleanup intent recorded before the seed lets a reopened session finish
+ * the retirement after a crash (see `restart-cleanup.ts`).
  */
 import type { ImageContent } from "@gajae-code/ai/core";
-import { runNativeStateCommand } from "../gjc-runtime/state-runtime";
 import type { AgentSession } from "../session/agent-session";
-import {
-	getSkillActiveStatePaths,
-	listActiveSkills,
-	readVisibleSkillActiveStateWithStatus,
-} from "../skill-state/active-state";
 import {
 	assertFreshAuditSessionIdentity,
 	captureFreshAuditSessionIdentity,
@@ -35,35 +31,19 @@ import {
 	findPriorAuditEntry,
 	verifyImagePayload,
 } from "./evidence";
+import {
+	abandonRestartCleanup,
+	completeRestartCleanup,
+	type FreshAuditRestartCleanupIntent,
+	prepareRestartCleanup,
+	type SupersedeFailure,
+	type SupersedeOutcome,
+} from "./restart-cleanup";
 
 /** Custom entry recording which previous-session workflows a restart closed or could not close. */
 export const FRESH_AUDIT_RESTART_CLEANUP_ENTRY_TYPE = "fresh-audit-restart-cleanup";
 /** Custom message telling the restarted session about previous-session runs left open. */
 export const FRESH_AUDIT_RESTART_WARNING_MESSAGE_TYPE = "fresh-audit-restart-warning";
-
-/** Workflows whose live run or ledger would be stacked by a restart. */
-const SUPERSEDED_ON_RESTART = ["ralplan", "ultragoal"] as const;
-type SupersededSkill = (typeof SUPERSEDED_ON_RESTART)[number];
-
-export interface SupersededWorkflow {
-	skill: SupersededSkill;
-	phase?: string;
-	sessionId: string;
-	reason: string;
-}
-
-/** A live run that could not be closed or confirmed closed; it may stay open in the previous session. */
-export interface SupersedeFailure {
-	skill: SupersededSkill;
-	phase?: string;
-	sessionId: string;
-	error: string;
-}
-
-export interface SupersedeOutcome {
-	superseded: SupersededWorkflow[];
-	failed: SupersedeFailure[];
-}
 
 export interface RestartFromAuditResult extends SupersedeOutcome {
 	previousSessionId: string;
@@ -90,73 +70,6 @@ export interface FreshAuditRestartDetails {
 export interface FreshAuditRestartCleanup extends SupersedeOutcome {
 	sourceSessionId: string;
 	sourceArtifact: string;
-}
-
-/**
- * Close every live `ralplan` / `ultragoal` run of `sessionId` through the
- * workflow state runtime (`gjc state <skill> clear`). Every run is attempted;
- * runs that cannot be closed are reported instead of aborting the rest. State
- * that cannot be read is reported as a failure, never treated as absent.
- */
-export async function supersedeActiveWorkflows(
-	cwd: string,
-	sessionId: string,
-	sourceArtifact: string,
-): Promise<SupersedeOutcome> {
-	const outcome: SupersedeOutcome = { superseded: [], failed: [] };
-	const reportUnconfirmed = (skills: readonly SupersededSkill[], error: string) => {
-		for (const skill of skills) outcome.failed.push({ skill, sessionId, error });
-	};
-	let live: Array<{ skill: string; phase?: string }>;
-	try {
-		const read = await readVisibleSkillActiveStateWithStatus(cwd, sessionId);
-		live = listActiveSkills(read.state);
-		const visible = new Set(live.map(entry => entry.skill));
-		const unconfirmed = SUPERSEDED_ON_RESTART.filter(skill => !visible.has(skill));
-		const snapshot = getSkillActiveStatePaths(cwd, sessionId).sessionPath;
-		if (read.status === "failed") {
-			// Unreadable state cannot name its runs; report it against every workflow it may hold.
-			reportUnconfirmed(SUPERSEDED_ON_RESTART, `workflow state at ${snapshot} is unreadable`);
-			return outcome;
-		}
-		if (read.status === "recovered") {
-			reportUnconfirmed(
-				unconfirmed,
-				`workflow snapshot at ${snapshot} is unreadable; a legacy run recorded only there cannot be ruled out`,
-			);
-		} else if (read.status === "unresolved") {
-			reportUnconfirmed(
-				unconfirmed,
-				`workflow snapshot at ${snapshot} lists active rows without per-skill entries; they may be legacy runs`,
-			);
-		}
-	} catch (error) {
-		reportUnconfirmed(SUPERSEDED_ON_RESTART, error instanceof Error ? error.message : String(error));
-		return outcome;
-	}
-	for (const entry of live) {
-		if (!(SUPERSEDED_ON_RESTART as readonly string[]).includes(entry.skill)) continue;
-		const skill = entry.skill as SupersededSkill;
-		const phase = entry.phase ? { phase: entry.phase } : {};
-		let error: string | undefined;
-		try {
-			const result = await runNativeStateCommand(["clear", "--mode", skill, "--session-id", sessionId], cwd);
-			if (result.status !== 0) error = (result.stderr ?? "").trim() || `exit ${result.status}`;
-		} catch (caught) {
-			error = caught instanceof Error ? caught.message : String(caught);
-		}
-		if (error !== undefined) {
-			outcome.failed.push({ skill, ...phase, sessionId, error });
-			continue;
-		}
-		outcome.superseded.push({
-			skill,
-			...phase,
-			sessionId,
-			reason: `superseded by restart from audit ${sourceArtifact}`,
-		});
-	}
-	return outcome;
 }
 
 /** Seed text for the restarted session: verbatim goals plus the artifact reference, nothing else. */
@@ -336,8 +249,17 @@ export async function restartFromAudit(
 	if (!switched) return undefined;
 
 	let artifact: string;
+	let intent: FreshAuditRestartCleanupIntent | undefined;
 	try {
 		const identity = captureFreshAuditSessionIdentity(session);
+		// Recorded before the seed: it commits with the seed, so a crash from here on cannot strand the old runs.
+		intent = await prepareRestartCleanup({
+			cwd,
+			sourceSessionId: previousSessionId,
+			sourceArtifact,
+			successorSessionId: identity.sessionId,
+			successorSessionFile: identity.sessionFile,
+		});
 		// Same bytes, so the record and its bundle hash stay verifiable in the new session.
 		artifact = await persistFreshAuditRecord(session, record, {
 			identity,
@@ -369,11 +291,14 @@ export async function restartFromAudit(
 		await session.sessionManager.flush();
 	} catch (error) {
 		const message = error instanceof Error ? error.message : String(error);
+		if (intent) await abandonRestartCleanup(cwd, intent).catch(() => {});
 		const where = await returnToPreviousSession(session, previousSessionFile);
 		throw new Error(`Restart from audit could not seed the new session (${message}). ${where}`);
 	}
 
-	const outcome = await supersedeActiveWorkflows(cwd, previousSessionId, sourceArtifact);
+	const outcome: SupersedeOutcome = intent
+		? (await completeRestartCleanup(cwd, intent, session.sessionId)).outcome
+		: { superseded: [], failed: [] };
 	const cleanup: FreshAuditRestartCleanup = { sourceSessionId: previousSessionId, sourceArtifact, ...outcome };
 	session.sessionManager.appendCustomEntry(FRESH_AUDIT_RESTART_CLEANUP_ENTRY_TYPE, cleanup);
 	if (outcome.failed.length > 0) {

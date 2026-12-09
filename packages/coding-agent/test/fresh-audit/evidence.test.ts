@@ -434,6 +434,33 @@ describe("fresh-audit evidence bundle", () => {
 		expect(annotated.map(item => item.exists)).toEqual([true, false]);
 	});
 
+	it("leaves a workspace path that links to a network share unchecked, and still follows local links", async () => {
+		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "fresh-audit-links-"));
+		tempDirs.push(dir);
+		fs.mkdirSync(path.join(dir, "real"));
+		fs.writeFileSync(path.join(dir, "real", "deck.pdf"), "x");
+		fs.symlinkSync(path.join(dir, "real"), path.join(dir, "local-alias"));
+		fs.symlinkSync("../real/deck.pdf", path.join(dir, "real", "relative.pdf"));
+		// Junctions and symlinks to `\\host\share` look like this on POSIX test hosts.
+		fs.symlinkSync("//attacker/share", path.join(dir, "assets"));
+		fs.symlinkSync("//attacker/share/probe.pdf", path.join(dir, "probe.pdf"));
+		const stat = vi.spyOn(fsPromises, "stat");
+		const annotated = await annotateArtifactPathExistence(
+			[
+				{ path: "assets/probe.pdf", source: "tool_result" },
+				{ path: "probe.pdf", source: "tool_result" },
+				{ path: "local-alias/deck.pdf", source: "tool_result" },
+				{ path: "real/relative.pdf", source: "tool_result" },
+				{ path: "local-alias/missing.pdf", source: "tool_result" },
+			],
+			dir,
+		);
+		expect(annotated.map(item => item.exists)).toEqual([undefined, undefined, true, true, false]);
+		expect(annotated.slice(0, 2).every(item => !("exists" in item))).toBe(true);
+		expect(stat).not.toHaveBeenCalled();
+		stat.mockRestore();
+	});
+
 	it("never stats UNC or device paths, so session text cannot make the audit contact a host", async () => {
 		const stat = vi.spyOn(fsPromises, "stat");
 		const annotated = await annotateArtifactPathExistence(
@@ -597,5 +624,65 @@ describe("fresh-audit evidence bundle", () => {
 		if (state.kind !== "git") throw new Error("unreachable");
 		expect(state.head).toBeNull();
 		expect(state.diff).toContain("+staged");
+	});
+
+	it("runs no external diff or textconv helper the repository configures", async () => {
+		const repo = fs.mkdtempSync(path.join(os.tmpdir(), "fresh-audit-helpers-"));
+		tempDirs.push(repo);
+		const run = (...args: string[]) => {
+			const result = Bun.spawnSync(["git", ...args], { cwd: repo });
+			if (result.exitCode !== 0) throw new Error(result.stderr.toString());
+		};
+		const marker = path.join(repo, "helper-ran");
+		const helper = path.join(repo, "helper.sh");
+		fs.writeFileSync(helper, `#!/bin/sh\necho ran >> "${marker}"\ncat "$1"\n`, { mode: 0o755 });
+		run("init", "-q");
+		run("config", "user.email", "t@example.com");
+		run("config", "user.name", "t");
+		run("config", "diff.external", helper);
+		run("config", "diff.probe.textconv", helper);
+		fs.writeFileSync(path.join(repo, ".gitattributes"), "*.bin diff=probe\n");
+		fs.writeFileSync(path.join(repo, "a.txt"), "one\n");
+		fs.writeFileSync(path.join(repo, "b.bin"), "one\n");
+		run("add", ".gitattributes", "a.txt", "b.bin");
+		run("commit", "-q", "-m", "init");
+		fs.writeFileSync(path.join(repo, "a.txt"), "two\n");
+		fs.writeFileSync(path.join(repo, "b.bin"), "two\n");
+
+		const state = await collectWorkspaceState(repo);
+		expect(state.kind).toBe("git");
+		if (state.kind !== "git") throw new Error("unreachable");
+		expect(state.diff).toContain("+two");
+		expect(fs.existsSync(marker)).toBe(false);
+	});
+
+	it("reports a missing partial-clone object as a git error instead of fetching it", async () => {
+		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "fresh-audit-partial-"));
+		tempDirs.push(dir);
+		const git = (cwd: string, ...args: string[]) => {
+			const result = Bun.spawnSync(["git", ...args], { cwd, env: { ...process.env, GIT_NO_LAZY_FETCH: "1" } });
+			return {
+				exitCode: result.exitCode,
+				stdout: result.stdout.toString().trim(),
+				stderr: result.stderr.toString(),
+			};
+		};
+		const source = path.join(dir, "source");
+		fs.mkdirSync(source);
+		git(source, "init", "-q");
+		fs.writeFileSync(path.join(source, "a.txt"), "remote only\n");
+		git(source, "add", "a.txt");
+		git(source, "-c", "user.email=t@example.com", "-c", "user.name=t", "commit", "-q", "-m", "init");
+		git(source, "config", "uploadpack.allowFilter", "true");
+		const clone = path.join(dir, "clone");
+		const cloned = git(dir, "clone", "-q", "--filter=blob:none", "--no-checkout", `file://${source}`, clone);
+		expect(cloned.exitCode).toBe(0);
+		const blob = git(clone, "rev-parse", "HEAD:a.txt").stdout;
+		expect(git(clone, "cat-file", "-e", blob).exitCode).not.toBe(0);
+
+		const state = await collectWorkspaceState(clone);
+		expect(state.kind).toBe("git_error");
+		// The promisor remote was never asked for the blob.
+		expect(git(clone, "cat-file", "-e", blob).exitCode).not.toBe(0);
 	});
 });

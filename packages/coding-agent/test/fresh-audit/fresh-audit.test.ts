@@ -30,6 +30,12 @@ import {
 	restartFromAudit,
 	restartFromAuditArtifact,
 } from "../../src/fresh-audit/restart";
+import * as restartCleanupModule from "../../src/fresh-audit/restart-cleanup";
+import {
+	readRestartCleanupIntent,
+	restartCleanupIntentPath,
+	supersedeActiveWorkflows,
+} from "../../src/fresh-audit/restart-cleanup";
 import { modeStatePath } from "../../src/gjc-runtime/session-layout";
 import * as stateRuntimeModule from "../../src/gjc-runtime/state-runtime";
 import { runNativeStateCommand } from "../../src/gjc-runtime/state-runtime";
@@ -614,6 +620,8 @@ describe("/fresh-audit runtime", () => {
 			expect(listActiveSkills(await readVisibleSkillActiveState(cwd, sessionId)).map(entry => entry.skill)).toEqual([
 				"ralplan",
 			]);
+			// The withdrawn intent cannot close the runs on a later reopen.
+			expect(await readRestartCleanupIntent(cwd, sessionId)).toBeUndefined();
 		} finally {
 			await own.cleanup();
 		}
@@ -960,6 +968,300 @@ function yieldingChildSession(
 	} as unknown as AgentSession;
 }
 
+/** Open `file` in a new agent session through the real SDK, as a new process resuming it would. */
+async function reopenSession(
+	file: string,
+	cwd: string,
+): Promise<{ session: AgentSession; close: () => Promise<void> }> {
+	const authStorage = await AuthStorage.create(path.join(cwd, `reopen-${path.basename(file)}.db`));
+	const { session } = await sdkModule.createAgentSession({
+		cwd,
+		agentDir: cwd,
+		authStorage,
+		modelRegistry: new ModelRegistry(authStorage),
+		settings: Settings.isolated({ "async.enabled": false, "bash.autoBackground.enabled": false }),
+		disableExtensionDiscovery: true,
+		extensions: [],
+		toolNames: [],
+		workspaceTree: { rootPath: cwd, rendered: "", truncated: false, totalLines: 0, agentsMdFiles: [] },
+		skills: [],
+		rules: [],
+		contextFiles: [],
+		promptTemplates: [],
+		slashCommands: [],
+		enableMCP: false,
+		enableLsp: false,
+		skipPythonPreflight: true,
+		sessionManager: await SessionManager.open(file),
+	});
+	await session.workflowGateToolRestoration;
+	return {
+		session,
+		close: async () => {
+			await session.dispose();
+			authStorage.close();
+		},
+	};
+}
+
+describe("restart cleanup interrupted by a crash", () => {
+	let own: TestSessionContext;
+	let cwd: string;
+	let sourceId: string;
+	let sourceFile: string;
+	let artifact: string;
+	const reopened: Array<() => Promise<void>> = [];
+
+	beforeEach(async () => {
+		own = await createTestSession();
+		own.sessionManager.appendMessage(userMsg("Make the export render the chart correctly"));
+		const audit = await runFreshAudit(own.session, {
+			runCritic: recordingRunner().runner,
+			resolveCritic: async () => forkAllowedCritic(),
+		});
+		artifact = audit.artifact;
+		cwd = own.sessionManager.getCwd();
+		sourceId = own.session.sessionId;
+		const write = await runNativeStateCommand(
+			["write", "--mode", "ralplan", "--session-id", sourceId, "--input", JSON.stringify({ active: true })],
+			cwd,
+		);
+		expect(write.status).toBe(0);
+		await own.sessionManager.ensureOnDisk();
+		await own.sessionManager.flush();
+		const file = own.session.sessionFile;
+		if (!file) throw new Error("session file missing");
+		sourceFile = file;
+	});
+
+	afterEach(async () => {
+		vi.restoreAllMocks();
+		for (const close of reopened.splice(0).reverse()) await close();
+		await own.cleanup();
+	});
+
+	const liveSkills = async (sessionId: string) =>
+		listActiveSkills(await readVisibleSkillActiveState(cwd, sessionId)).map(entry => entry.skill);
+
+	/** Restart, dying right after the seed is committed: nothing after that point runs. */
+	async function restartAndCrashAfterSeed(): Promise<{ successorId: string; successorFile: string }> {
+		vi.spyOn(restartCleanupModule, "completeRestartCleanup").mockRejectedValue(new Error("simulated crash"));
+		await expect(restartFromAuditArtifact(own.session, artifact)).rejects.toThrow("simulated crash");
+		vi.restoreAllMocks();
+		const successorId = own.session.sessionId;
+		const successorFile = own.session.sessionFile;
+		expect(successorId).not.toBe(sourceId);
+		if (!successorFile) throw new Error("successor file missing");
+		expect(await sessionFileText(successorFile)).toContain(`"customType":"${FRESH_AUDIT_RESTART_MESSAGE_TYPE}"`);
+		expect(await readRestartCleanupIntent(cwd, sourceId)).toMatchObject({
+			status: "pending",
+			successorSessionId: successorId,
+		});
+		expect(await liveSkills(sourceId)).toEqual(["ralplan"]);
+		// The crashed process holds nothing any more.
+		await own.session.dispose();
+		return { successorId, successorFile };
+	}
+
+	async function reopen(file: string): Promise<AgentSession> {
+		const opened = await reopenSession(file, cwd);
+		reopened.push(opened.close);
+		return opened.session;
+	}
+
+	it("finishes the clears when the previous session is reopened", async () => {
+		await restartAndCrashAfterSeed();
+		const session = await reopen(sourceFile);
+		expect(session.sessionId).toBe(sourceId);
+		expect(await liveSkills(sourceId)).toEqual([]);
+		const intent = await readRestartCleanupIntent(cwd, sourceId);
+		expect(intent).toMatchObject({ status: "complete", completedBy: sourceId });
+		expect(intent?.outcome?.superseded.map(entry => entry.skill)).toEqual(["ralplan"]);
+		expect(intent?.outcome?.failed).toEqual([]);
+	});
+
+	it("finishes the clears when the successor is reopened, and a later reopen closes nothing again", async () => {
+		const { successorId, successorFile } = await restartAndCrashAfterSeed();
+		await reopen(successorFile);
+		expect(await liveSkills(sourceId)).toEqual([]);
+		expect(await readRestartCleanupIntent(cwd, sourceId)).toMatchObject({
+			status: "complete",
+			completedBy: successorId,
+		});
+
+		const clears = vi.spyOn(stateRuntimeModule, "runNativeStateCommand");
+		await reopen(sourceFile);
+		expect(clears).not.toHaveBeenCalled();
+		expect(await readRestartCleanupIntent(cwd, sourceId)).toMatchObject({ completedBy: successorId });
+	});
+
+	it("finishes a clear the crash interrupted between its mode state and its active entry", async () => {
+		await restartAndCrashAfterSeed();
+		// `gjc state clear` wrote the ralplan mode state but died before retiring its active entry.
+		const stateDir = path.dirname(modeStatePath(cwd, sourceId, "ralplan"));
+		const before = path.join(cwd, "active-before-clear");
+		fs.cpSync(stateDir, before, { recursive: true });
+		const clear = await runNativeStateCommand(["clear", "--mode", "ralplan", "--session-id", sourceId], cwd);
+		expect(clear.status).toBe(0);
+		for (const name of ["active", path.basename(getSkillActiveStatePaths(cwd, sourceId).sessionPath)]) {
+			fs.rmSync(path.join(stateDir, name), { recursive: true, force: true });
+			fs.cpSync(path.join(before, name), path.join(stateDir, name), { recursive: true });
+		}
+		expect(await liveSkills(sourceId)).toEqual(["ralplan"]);
+		expect(await runNativeStateCommand(["clear", "--mode", "ralplan", "--session-id", sourceId], cwd)).toMatchObject({
+			status: 2,
+		});
+		await reopen(sourceFile);
+		expect(await liveSkills(sourceId)).toEqual([]);
+		const intent = await readRestartCleanupIntent(cwd, sourceId);
+		expect(intent?.outcome?.superseded.map(entry => entry.skill)).toEqual(["ralplan"]);
+		expect(intent?.outcome?.failed).toEqual([]);
+	});
+
+	it("keeps the intent pending while a run cannot be closed, and a later reopen retries", async () => {
+		const { successorId, successorFile } = await restartAndCrashAfterSeed();
+		const file = modeStatePath(cwd, sourceId, "ralplan");
+		const intact = await Bun.file(file).text();
+		// A corrupt mode state makes `gjc state ralplan clear` refuse without --force.
+		await Bun.write(file, "{not json");
+		await reopen(sourceFile);
+		expect(await liveSkills(sourceId)).toEqual(["ralplan"]);
+		const pending = await readRestartCleanupIntent(cwd, sourceId);
+		expect(pending?.status).toBe("pending");
+		expect(pending?.lastAttempt?.by).toBe(sourceId);
+		expect(pending?.lastAttempt?.outcome.failed.map(entry => entry.skill)).toEqual(["ralplan"]);
+
+		await Bun.write(file, intact);
+		await reopen(successorFile);
+		expect(await liveSkills(sourceId)).toEqual([]);
+		expect(await readRestartCleanupIntent(cwd, sourceId)).toMatchObject({
+			status: "complete",
+			completedBy: successorId,
+			outcome: { failed: [] },
+		});
+	});
+
+	it("retries only the runs the restart superseded, never a run started afterwards", async () => {
+		const { successorId, successorFile } = await restartAndCrashAfterSeed();
+		const superseded = await readRestartCleanupIntent(cwd, sourceId);
+		expect(superseded?.runs?.map(run => run.skill)).toEqual(["ralplan"]);
+		const file = modeStatePath(cwd, sourceId, "ralplan");
+		await Bun.write(file, "{not json");
+		await reopen(sourceFile);
+		expect((await readRestartCleanupIntent(cwd, sourceId))?.status).toBe("pending");
+
+		// The user closes the stuck run by hand and starts a new one in the previous session.
+		const forced = await runNativeStateCommand(
+			["clear", "--mode", "ralplan", "--session-id", sourceId, "--force"],
+			cwd,
+		);
+		expect(forced.status).toBe(0);
+		await Bun.sleep(5);
+		const started = await runNativeStateCommand(
+			[
+				"write",
+				"--mode",
+				"ralplan",
+				"--session-id",
+				sourceId,
+				"--input",
+				JSON.stringify({ active: true, current_phase: "planner" }),
+			],
+			cwd,
+		);
+		expect(started.status).toBe(0);
+		const [later] = listActiveSkills(await readVisibleSkillActiveState(cwd, sourceId));
+		expect(later?.activated_at).not.toBe(superseded?.runs?.[0]?.activatedAt);
+
+		await reopen(successorFile);
+		expect(await liveSkills(sourceId)).toEqual(["ralplan"]);
+		const settled = await readRestartCleanupIntent(cwd, sourceId);
+		expect(settled).toMatchObject({ status: "complete", completedBy: successorId, outcome: { superseded: [] } });
+		// Left open and reported, not retried forever.
+		expect(settled?.outcome?.failed).toEqual([
+			expect.objectContaining({
+				skill: "ralplan",
+				kind: "unconfirmed",
+				error: expect.stringContaining("after the restart"),
+			}),
+		]);
+	});
+
+	it("closes nothing when the crash came before the seed was committed", async () => {
+		// The process dies while seeding: the failure path that would withdraw the intent never runs.
+		vi.spyOn(restartCleanupModule, "abandonRestartCleanup").mockResolvedValue();
+		vi.spyOn(own.session, "sendCustomMessage").mockRejectedValue(new Error("simulated crash"));
+		await expect(restartFromAuditArtifact(own.session, artifact)).rejects.toThrow("simulated crash");
+		vi.restoreAllMocks();
+		const pending = await readRestartCleanupIntent(cwd, sourceId);
+		expect(pending?.status).toBe("pending");
+		const successorFile = pending?.successorSessionFile;
+		await own.session.dispose();
+
+		await reopen(sourceFile);
+		if (successorFile && fs.existsSync(successorFile)) await reopen(successorFile);
+		expect(await liveSkills(sourceId)).toEqual(["ralplan"]);
+		expect(await readRestartCleanupIntent(cwd, sourceId)).toMatchObject({ status: "pending" });
+	});
+
+	it("records completion and drops the successor's pointer after an uninterrupted restart", async () => {
+		const restarted = await restartFromAuditArtifact(own.session, artifact);
+		if (!restarted) throw new Error("restart cancelled");
+		expect(restarted.superseded.map(entry => entry.skill)).toEqual(["ralplan"]);
+		expect(await readRestartCleanupIntent(cwd, sourceId)).toMatchObject({
+			status: "complete",
+			completedBy: restarted.sessionId,
+		});
+		const successorStateDir = path.dirname(restartCleanupIntentPath(cwd, restarted.sessionId));
+		expect(fs.existsSync(path.join(successorStateDir, "fresh-audit-restart-source.json"))).toBe(false);
+	});
+
+	it("writes no intent for a session that never held workflow state", async () => {
+		const fresh = await createTestSession();
+		try {
+			fresh.sessionManager.appendMessage(userMsg("Make the export render the chart correctly"));
+			const audit = await runFreshAudit(fresh.session, {
+				runCritic: recordingRunner().runner,
+				resolveCritic: async () => forkAllowedCritic(),
+			});
+			const previous = fresh.session.sessionId;
+			const restarted = await restartFromAuditArtifact(fresh.session, audit.artifact);
+			expect(restarted?.superseded).toEqual([]);
+			expect(await readRestartCleanupIntent(fresh.sessionManager.getCwd(), previous)).toBeUndefined();
+		} finally {
+			await fresh.cleanup();
+		}
+	});
+});
+
+describe("supersedeActiveWorkflows", () => {
+	it("does not force a clear over a mode state whose checksum does not match", async () => {
+		const ctx = await createTestSession();
+		try {
+			const cwd = ctx.sessionManager.getCwd();
+			const sessionId = ctx.session.sessionId;
+			const write = await runNativeStateCommand(
+				["write", "--mode", "ralplan", "--session-id", sessionId, "--input", JSON.stringify({ active: true })],
+				cwd,
+			);
+			expect(write.status).toBe(0);
+			const file = modeStatePath(cwd, sessionId, "ralplan");
+			const state = (await Bun.file(file).json()) as Record<string, unknown>;
+			// Looks cleared, but its stamped checksum covers the active envelope.
+			await Bun.write(file, JSON.stringify({ ...state, active: false, current_phase: "complete" }));
+			const clears = vi.spyOn(stateRuntimeModule, "runNativeStateCommand");
+			try {
+				await supersedeActiveWorkflows(cwd, sessionId, "artifact://1");
+				expect(clears.mock.calls.map(call => call[0].includes("--force"))).toEqual([false]);
+			} finally {
+				clears.mockRestore();
+			}
+		} finally {
+			await ctx.cleanup();
+		}
+	});
+});
+
 describe("/fresh-audit through the real task executor", () => {
 	let ctx: TestSessionContext;
 
@@ -1142,6 +1444,15 @@ describe("trusted-prompt child session", () => {
 			authStorage.close();
 			tempDir.removeSync();
 		}
+	});
+});
+
+describe("/fresh-audit SDK exports", () => {
+	it("are available from the canonical SDK entry point", () => {
+		expect(sdkModule.runFreshAudit).toBe(runFreshAudit);
+		expect(sdkModule.restartFromAudit).toBe(restartFromAudit);
+		expect(sdkModule.restartFromAuditArtifact).toBe(restartFromAuditArtifact);
+		expect(sdkModule.loadFreshAuditRecord).toBe(loadFreshAuditRecord);
 	});
 });
 
