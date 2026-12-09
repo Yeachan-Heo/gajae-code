@@ -2,6 +2,7 @@ import {
 	type Component,
 	Container,
 	fuzzyFilter,
+	fuzzyMatches,
 	Input,
 	matchesKey,
 	padding,
@@ -90,8 +91,8 @@ class SessionList implements Component {
 	readonly #searchInput = new Input();
 	readonly #heldMarkers = new Map<string, string>();
 	#inputFrozen = false;
-	/** Cache of prebuilt search text for each session (never rebuilds per keystroke). */
-	#sessionSearchTextCache = new Map<SessionInfo, string>();
+	/** Lazy, bounded search text; field snapshots invalidate mutable session metadata. */
+	#sessionSearchTextCache = new Map<SessionInfo, { fields: string[]; text: string }>();
 	onSelect?: (session: SessionInfo) => void;
 	onCancel?: () => void;
 	onExit: () => void = () => {};
@@ -103,10 +104,6 @@ class SessionList implements Component {
 		private readonly showCwd = false,
 	) {
 		this.#filteredSessions = prioritizeStarredSessions(allSessions);
-		// Pre-build search text cache for all sessions (one-time cost)
-		for (const session of allSessions) {
-			this.#buildSessionSearchText(session);
-		}
 		this.#searchInput.onSubmit = () => {
 			const selected = this.#filteredSessions[this.#selectedIndex];
 			if (selected) this.onSelect?.(selected);
@@ -130,12 +127,10 @@ class SessionList implements Component {
 				: Math.max(0, Math.min(this.#selectedIndex, this.#filteredSessions.length - 1));
 	}
 
-	/** Pre-build and cache the search text for a session (called once per session). */
+	/** Never retain a second unbounded copy of persisted metadata. */
 	#buildSessionSearchText(session: SessionInfo): string {
 		const cached = this.#sessionSearchTextCache.get(session);
-		if (cached !== undefined) return cached;
-
-		const searchText = [
+		const fields = [
 			session.id,
 			session.title ?? "",
 			session.cwd ?? "",
@@ -143,18 +138,27 @@ class SessionList implements Component {
 			session.recap?.text ?? "",
 			session.allMessagesText,
 			session.path,
-		]
-			.filter(Boolean)
-			.join(" ");
-
-		this.#sessionSearchTextCache.set(session, searchText);
+		];
+		if (cached && fields.every((field, index) => field === cached.fields[index])) return cached.text;
+		const searchText = fields.filter(Boolean).join(" ");
+		if (searchText.length <= 65_536) this.#sessionSearchTextCache.set(session, { fields, text: searchText });
+		else this.#sessionSearchTextCache.delete(session);
 		return searchText;
 	}
 
 	#filterSessions(query: string): void {
-		// The full fuzzy matcher runs on every candidate; only the search text is cached.
+		const tokens = query.trim().split(/\s+/).filter(Boolean);
+		const candidates = tokens.length
+			? this.allSessions.filter(session => {
+					const text = this.#buildSessionSearchText(session);
+					return tokens.every(token => fuzzyMatches(token, text));
+				})
+			: this.allSessions;
+		// Broad queries retain every match in stable priority order, without alignment scoring.
 		this.#filteredSessions = prioritizeStarredSessions(
-			fuzzyFilter(this.allSessions, query, session => this.#buildSessionSearchText(session)),
+			candidates.length > 1000
+				? candidates
+				: fuzzyFilter(candidates, query, session => this.#buildSessionSearchText(session)),
 		);
 		this.#clampSelectedIndex();
 	}

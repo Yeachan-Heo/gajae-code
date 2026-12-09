@@ -1,4 +1,5 @@
 import { beforeAll, describe, expect, it, vi } from "bun:test";
+import { fuzzyFilter } from "@gajae-code/tui";
 import { SessionSelectorComponent } from "../../../src/modes/components/session-selector";
 import { initTheme } from "../../../src/modes/theme/theme";
 import type { SessionInfo } from "../../../src/session/session-manager";
@@ -40,6 +41,57 @@ function picker(sessions: SessionInfo[], save: (session: SessionInfo, starred: b
 }
 
 describe("session picker fuzzy matching", () => {
+	it("does not read off-screen titles before searching", () => {
+		const sessions = Array.from({ length: 20 }, (_, i) => session(`s${i}`, "normal"));
+		const title = vi.fn(() => "x".repeat(1_000_000));
+		Object.defineProperty(sessions[19], "title", { get: title });
+		const { render } = picker(sessions, async () => {});
+		render();
+		expect(title).not.toHaveBeenCalled();
+	});
+
+	it("refreshes cached titles and indexes fresh session objects", () => {
+		const item = session("s1", "oldneedle");
+		const { component, render, selected } = picker([item], async () => {});
+		component.handleInput("oldneedle");
+		expect(render()).toContain("oldneedle");
+		item.title = "newneedle";
+		component.handleInput("\u0015");
+		component.handleInput("newneedle");
+		expect(render()).toContain("newneedle");
+		component.handleInput("\r");
+		expect(selected).toHaveBeenCalledWith(item.path);
+		const fresh = picker([session("s1", "freshneedle")], async () => {});
+		fresh.component.handleInput("freshneedle");
+		expect(fresh.render()).toContain("freshneedle");
+		fresh.component.handleInput("\r");
+		expect(fresh.selected).toHaveBeenCalledWith("/tmp/s1.jsonl");
+	});
+
+	for (const count of [1000, 1001]) {
+		it(`preserves all ${count} matches with the appropriate ranking`, () => {
+			const sessions = Array.from({ length: count }, (_, i) =>
+				session(`s${i}`, i === 1 ? "needle" : `long-prefix-${i}-needle`),
+			);
+			const { component, selected } = picker(sessions, async () => {});
+			component.handleInput("needle");
+			const expected =
+				count > 1000
+					? sessions
+					: fuzzyFilter(sessions, "needle", s =>
+							[s.id, s.title, s.cwd, s.firstMessage, s.allMessagesText, s.path].join(" "),
+						);
+			component.handleInput("\r");
+			expect(selected).toHaveBeenCalledWith(expected[0].path);
+			const last = picker(sessions, async () => {});
+			last.component.handleInput("needle");
+			expect(last.render()).toContain(`(1/${count})`);
+			for (let i = 1; i < count; i++) last.component.handleInput("\u001b[B");
+			last.component.handleInput("\r");
+			expect(last.selected).toHaveBeenCalledWith(expected[count - 1].path);
+		});
+	}
+
 	it("matches non-contiguous substrings in fuzzy mode", () => {
 		const save = vi.fn(async () => {});
 		const { component, render } = picker([session("s1", "resume")], save);
