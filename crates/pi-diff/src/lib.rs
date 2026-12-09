@@ -1,6 +1,6 @@
 // Vendored from oh-my-pi (MIT) crates/pi-diff/src/lib.rs @
-// a85bd5228d9f0f619deade1db78fa49420a721e1 Local modifications: flat
-// `ComponentNode` arena in Myers diff, inline `FxHasher` for token interning,
+// a85bd5228d9f0f619deade1db78fa49420a721e1. Local modifications: flat
+// `ComponentNode` arena in Myers diff, identical/common-prefix fast paths,
 // and zero-copy slice word tokenization.
 
 //! jsdiff-compatible diff primitives without an FFI dependency.
@@ -10,10 +10,7 @@
 //! operate on JavaScript code units, while UTF-8 line helpers serve native Rust
 //! callers with the same token and run semantics.
 
-use std::{
-	collections::HashMap,
-	hash::{BuildHasherDefault, Hash, Hasher},
-};
+use std::{collections::HashMap, hash::Hash};
 
 /// UTF-16 code unit for `\n`.
 const LF: u16 = 0x000a;
@@ -248,88 +245,22 @@ pub fn myers_diff(old: &[u32], new: &[u32]) -> Vec<Run> {
 	unreachable!("Myers diff terminates within oldLen + newLen edits")
 }
 
-/// Fast non-cryptographic 64-bit `FxHash` for interning trusted line/word
-/// slices.
-#[derive(Default)]
-struct FxHasher {
-	hash: u64,
-}
-
-impl FxHasher {
-	const K: u64 = 0x517cc1b727220a95;
-
-	#[inline]
-	const fn add_to_hash(&mut self, word: u64) {
-		self.hash = (self.hash.rotate_left(5) ^ word).wrapping_mul(Self::K);
-	}
-}
-
-impl Hasher for FxHasher {
-	#[inline]
-	fn write(&mut self, bytes: &[u8]) {
-		let (chunks, mut rem) = bytes.as_chunks::<8>();
-		for &chunk in chunks {
-			self.add_to_hash(u64::from_le_bytes(chunk));
-		}
-		if rem.len() >= 4 {
-			let (head, tail) = rem.split_at(4);
-			self.add_to_hash(u64::from(u32::from_le_bytes(head.try_into().expect("4-byte chunk"))));
-			rem = tail;
-		}
-		if rem.len() >= 2 {
-			let (head, tail) = rem.split_at(2);
-			self.add_to_hash(u64::from(u16::from_le_bytes(head.try_into().expect("2-byte chunk"))));
-			rem = tail;
-		}
-		if let Some(&byte) = rem.first() {
-			self.add_to_hash(u64::from(byte));
-		}
-	}
-
-	#[inline]
-	fn write_u8(&mut self, i: u8) {
-		self.add_to_hash(u64::from(i));
-	}
-
-	#[inline]
-	fn write_u16(&mut self, i: u16) {
-		self.add_to_hash(u64::from(i));
-	}
-
-	#[inline]
-	fn write_u32(&mut self, i: u32) {
-		self.add_to_hash(u64::from(i));
-	}
-
-	#[inline]
-	fn write_u64(&mut self, i: u64) {
-		self.add_to_hash(i);
-	}
-
-	#[inline]
-	fn write_usize(&mut self, i: usize) {
-		self.add_to_hash(i as u64);
-	}
-
-	#[inline]
-	fn finish(&self) -> u64 {
-		self.hash
-	}
-}
-
 fn intern_iter<T: Eq + Hash + Copy>(
 	old: impl ExactSizeIterator<Item = T>,
 	new: impl ExactSizeIterator<Item = T>,
 ) -> (Vec<u32>, Vec<u32>) {
-	type FxHashMap<K, V> = HashMap<K, V, BuildHasherDefault<FxHasher>>;
 	#[inline]
-	fn assign<T: Eq + Hash + Copy>(ids: &mut FxHashMap<T, u32>, token: T) -> u32 {
+	fn assign<T: Eq + Hash + Copy>(ids: &mut HashMap<T, u32>, token: T) -> u32 {
 		let next = ids.len() as u32;
 		*ids.entry(token).or_insert(next)
 	}
-	let cap = old.len().max(new.len()) + old.len().min(new.len()) / 4;
-	let mut ids: FxHashMap<T, u32> =
-		HashMap::with_capacity_and_hasher(cap, BuildHasherDefault::default());
+	let cap = old
+		.len()
+		.max(new.len())
+		.saturating_add(old.len().min(new.len()) / 4);
+	// Keep the standard library's keyed RandomState hasher so untrusted text
+	// cannot trigger deterministic hash-flooding collisions.
+	let mut ids: HashMap<T, u32> = HashMap::with_capacity(cap);
 	let old_ids = old.map(|token| assign(&mut ids, token)).collect();
 	let new_ids = new.map(|token| assign(&mut ids, token)).collect();
 	(old_ids, new_ids)
@@ -1267,25 +1198,7 @@ mod tests {
 	}
 
 	#[test]
-	fn fx_hasher_and_intern_produce_dense_deterministic_ids() {
-		let mut a = FxHasher::default();
-		let mut b = FxHasher::default();
-		a.write(b"alpha beta gamma delta");
-		b.write(b"alpha beta gamma delta");
-		assert_eq!(a.finish(), b.finish());
-
-		let mut c = FxHasher::default();
-		c.write_usize(3);
-		c.write_u32(42);
-		c.write_u16(7);
-		c.write_u8(1);
-		let mut d = FxHasher::default();
-		d.write_usize(3);
-		d.write_u32(42);
-		d.write_u16(7);
-		d.write_u8(1);
-		assert_eq!(c.finish(), d.finish());
-
+	fn intern_produces_dense_deterministic_ids() {
 		let old = ["foo", "bar", "foo", "baz"];
 		let new = ["baz", "qux", "bar", "quux", "foo"];
 		let (old_ids, new_ids) = intern(&old, &new);
@@ -1303,6 +1216,61 @@ mod tests {
 		let (u_old_ids, u_new_ids) = intern(&u16_old_refs, &u16_new_refs);
 		assert_eq!(u_old_ids, vec![0, 1, 0]);
 		assert_eq!(u_new_ids, vec![2, 1, 3]);
+	}
+
+	#[test]
+	fn intern_and_diff_lines_resist_fxhash_collision_flood() {
+		// Regression test for deterministic FxHash low-16-bit bucket collisions:
+		// 45,000 distinct 4-unit UTF-16 lines `[0x0061, CJK_1, CJK_2, LF]` (~360 KB)
+		// all share the same low 16 bits in a 64-bit little-endian word, so a
+		// non-keyed multiplicative FxHasher collides every entry in a 65,536-bucket
+		// table. Mutating line 0 ensures `diff_line_tokens` has zero common prefix
+		// and hashes all 45,000 lines through `intern_iter`.
+		const ROWS: u16 = 225;
+		const COLS: u16 = 200;
+		const TOTAL_LINES: usize = (ROWS as usize) * (COLS as usize);
+
+		let mut old_text = Vec::with_capacity(TOTAL_LINES * 4);
+		for i in 0..ROWS {
+			for j in 0..COLS {
+				old_text.extend_from_slice(&[0x0061, 0x4e00 + i, 0x4e00 + j, LF]);
+			}
+		}
+		let mut new_text = old_text.clone();
+		new_text[0] = 0x0062;
+
+		let old_lines = line_tokens_u16(&old_text);
+		let new_lines = line_tokens_u16(&new_text);
+		assert_eq!(old_lines.len(), TOTAL_LINES);
+		assert_eq!(new_lines.len(), TOTAL_LINES);
+
+		let (old_ids, new_ids) = intern(&old_lines, &new_lines);
+		assert_eq!(old_ids.len(), TOTAL_LINES);
+		assert_eq!(new_ids.len(), TOTAL_LINES);
+		assert_eq!(old_ids[0], 0);
+		assert_eq!(old_ids[TOTAL_LINES - 1], (TOTAL_LINES - 1) as u32);
+		assert_eq!(new_ids[0], TOTAL_LINES as u32);
+		assert_eq!(new_ids[1], 1);
+		assert_eq!(new_ids[TOTAL_LINES - 1], (TOTAL_LINES - 1) as u32);
+
+		let changes = diff_lines_u16(&old_text, &new_text);
+		assert_eq!(changes.len(), 3);
+		assert_eq!(changes[0], Change {
+			value:   old_text[..4].to_vec(),
+			count:   1,
+			added:   false,
+			removed: true,
+		});
+		assert_eq!(changes[1], Change {
+			value:   new_text[..4].to_vec(),
+			count:   1,
+			added:   true,
+			removed: false,
+		});
+		assert_eq!(changes[2].count, (TOTAL_LINES - 1) as u32);
+		assert!(!changes[2].added);
+		assert!(!changes[2].removed);
+		assert_eq!(changes[2].value, old_text[4..]);
 	}
 
 	#[test]
@@ -1371,8 +1339,7 @@ mod tests {
 		]);
 	}
 
-	// --- Reference (pre-arena / SipHash / Vec-per-token) oracle implementations
-	// ---
+	// --- Reference (pre-arena / Vec-per-token) oracle implementations ---
 
 	struct RefComponent {
 		count:   usize,
@@ -1525,7 +1492,7 @@ mod tests {
 		unreachable!("Myers diff terminates within oldLen + newLen edits")
 	}
 
-	/// Verbatim reference `SipHash` token interner used before `FxHasher`.
+	/// Verbatim reference token interner from before the arena rewrite.
 	fn ref_intern<T: Eq + Hash + Copy>(old: &[T], new: &[T]) -> (Vec<u32>, Vec<u32>) {
 		fn assign<T: Eq + Hash + Copy>(ids: &mut HashMap<T, u32>, token: T) -> u32 {
 			let next = ids.len() as u32;
