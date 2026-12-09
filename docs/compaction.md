@@ -197,9 +197,9 @@ Final stored summary is merged as:
 `compact(...)` builds summaries from serialized conversation text:
 
 1. Convert messages via `convertToLlm()`.
-2. Serialize with `serializeConversation()`.
+2. Serialize with `serializeConversation()`. Thinking and redacted thinking stay out; the one exception is the provider-published reasoning summary (`summaryText` only) of an OpenAI Responses thinking block marked with `summary` or `mixed` provenance, sent as `[Assistant reasoning summary]: ...`. Anthropic thinking stays out even with summarized display.
 3. Wrap in `<conversation>...</conversation>`.
-4. Optionally include `<previous-summary>...</previous-summary>`.
+4. Optionally include `<previous-summary>...</previous-summary>`. A summary stored before #8204 can carry a copied `[Assistant thinking]: ...` part; everything from its label to the end of that summary is dropped from this outbound copy and from the summary context of later turns, and the stored summary is not rewritten.
 5. Optionally inject hook context as `<additional-context>` list.
 6. Execute summarization prompt with `SUMMARIZATION_SYSTEM_PROMPT`.
 
