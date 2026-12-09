@@ -19800,6 +19800,7 @@ export class AgentSession {
 				this.#deferredFollowUpForceOneAtATime.add(message);
 			}
 			this.#deferredSdkFollowUps.push(message);
+			this.#queuedMessageOwner.getStore()?.add(message);
 			// Notify follow-up waiters that a message has been admitted to the deferred
 			// queue. This lets job poll and other callers to waitForFollowUpQueued interrupt
 			// immediately without waiting for the deferred message to enter the agent's live
@@ -20939,8 +20940,11 @@ export class AgentSession {
 		};
 		collect(this.agent.snapshotSteering());
 		collect(this.agent.snapshotFollowUp());
+		collect(this.#deferredSdkFollowUps);
 		if (dropped.size === 0) return;
 		this.agent.removeQueuedMessages(candidate => dropped.has(candidate));
+		this.#deferredSdkFollowUps = this.#deferredSdkFollowUps.filter(message => !dropped.has(message));
+		for (const message of dropped) this.#forgetDeferredFollowUpMetadata(message);
 		this.#steeringMessages = this.#steeringMessages.filter(
 			entry => entry.message === undefined || !dropped.has(entry.message),
 		);
@@ -20948,6 +20952,7 @@ export class AgentSession {
 			entry => entry.message === undefined || !dropped.has(entry.message),
 		);
 		this.#fireQueuedRemovalHooks([...dropped]);
+		this.#releaseDeferredSdkFollowUps();
 	}
 
 	/** Number of pending messages (includes steering, follow-up, and next-turn messages) */
