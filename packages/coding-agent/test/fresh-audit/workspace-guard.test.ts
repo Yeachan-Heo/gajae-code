@@ -11,6 +11,22 @@ import { checkFreshAuditToolCall, freshAuditWorkspaceGuard } from "../../src/fre
 import { SessionManager } from "../../src/session/session-manager";
 import { EventBus } from "../../src/utils/event-bus";
 
+const canSymlink = (() => {
+	const probe = fs.mkdtempSync(path.join(os.tmpdir(), "fresh-audit-symlink-probe-"));
+	const target = path.join(probe, "target");
+	try {
+		fs.writeFileSync(target, "");
+		fs.symlinkSync(target, path.join(probe, "link"), "file");
+		return true;
+	} catch (error) {
+		const code = (error as NodeJS.ErrnoException).code;
+		if (process.platform === "win32" || code === "EPERM" || code === "EACCES") return false;
+		throw error;
+	} finally {
+		fs.rmSync(probe, { recursive: true, force: true });
+	}
+})();
+
 let base: string;
 let root: string;
 let outside: string;
@@ -23,9 +39,11 @@ beforeEach(() => {
 	fs.mkdirSync(outside);
 	fs.writeFileSync(path.join(root, "src", "a.ts"), "export const a = 1;\n");
 	fs.writeFileSync(path.join(outside, "secret.txt"), "secret\n");
-	fs.symlinkSync(outside, path.join(root, "escape"));
-	fs.symlinkSync(path.join(outside, "secret.txt"), path.join(root, "secret-link.txt"));
-	fs.symlinkSync(outside, path.join(root, "docs (old)"));
+	if (canSymlink) {
+		fs.symlinkSync(outside, path.join(root, "escape"));
+		fs.symlinkSync(path.join(outside, "secret.txt"), path.join(root, "secret-link.txt"));
+		fs.symlinkSync(outside, path.join(root, "docs (old)"));
+	}
 });
 
 afterEach(() => {
@@ -62,7 +80,7 @@ describe("checkFreshAuditToolCall", () => {
 		}
 	});
 
-	it("refuses symlink escapes, even for paths below the link", () => {
+	it.skipIf(!canSymlink)("refuses symlink escapes, even for paths below the link", () => {
 		expect(checkFreshAuditToolCall("read", { path: "escape/secret.txt" }, root)).toContain(
 			"outside the audited workspace",
 		);
@@ -74,27 +92,30 @@ describe("checkFreshAuditToolCall", () => {
 		);
 	});
 
-	it.skipIf(process.platform === "win32")("refuses a network symlink before following its target", () => {
-		const link = "network-link";
-		fs.symlinkSync("//attacker/share", path.join(root, link));
-		const realpath = spyOn(fs, "realpathSync");
-		const lstat = spyOn(fs, "lstatSync");
-		try {
-			const refusal = checkFreshAuditToolCall("find", { paths: [`${link}/subdir/*.txt`] }, root);
-			const realpathTargets = realpath.mock.calls.map(([arg]) => String(arg));
-			const lstatTargets = lstat.mock.calls.map(([arg]) => String(arg));
-			expect(realpathTargets.filter(target => target.includes(link) || target.includes("attacker"))).toEqual([]);
-			expect(
-				lstatTargets.filter(target => target.includes(`${link}${path.sep}`) || target.includes("attacker")),
-			).toEqual([]);
-			expect(refusal).toContain("outside the audited workspace");
-		} finally {
-			lstat.mockRestore();
-			realpath.mockRestore();
-		}
-	});
+	it.skipIf(!canSymlink || process.platform === "win32")(
+		"refuses a network symlink before following its target",
+		() => {
+			const link = "network-link";
+			fs.symlinkSync("//attacker/share", path.join(root, link));
+			const realpath = spyOn(fs, "realpathSync");
+			const lstat = spyOn(fs, "lstatSync");
+			try {
+				const refusal = checkFreshAuditToolCall("find", { paths: [`${link}/subdir/*.txt`] }, root);
+				const realpathTargets = realpath.mock.calls.map(([arg]) => String(arg));
+				const lstatTargets = lstat.mock.calls.map(([arg]) => String(arg));
+				expect(realpathTargets.filter(target => target.includes(link) || target.includes("attacker"))).toEqual([]);
+				expect(
+					lstatTargets.filter(target => target.includes(`${link}${path.sep}`) || target.includes("attacker")),
+				).toEqual([]);
+				expect(refusal).toContain("outside the audited workspace");
+			} finally {
+				lstat.mockRestore();
+				realpath.mockRestore();
+			}
+		},
+	);
 
-	it("allows in-workspace symlinks and confines nonexistent tails", () => {
+	it.skipIf(!canSymlink)("allows in-workspace symlinks and confines nonexistent tails", () => {
 		fs.symlinkSync("src", path.join(root, "src-link"));
 		fs.symlinkSync(path.join(root, "src-link"), path.join(root, "src-link-chain"));
 		fs.symlinkSync("src/missing", path.join(root, "dangling-link"));
@@ -107,31 +128,34 @@ describe("checkFreshAuditToolCall", () => {
 		);
 	});
 
-	it("refuses parent components written in an absolute path, which Windows resolves before following links", () => {
-		// On Windows `missing\\..\\escape` and `src\\..\\escape` both open through the junction `escape`.
-		for (const input of [`${root}/missing/../escape/secret.txt`, `${root}/src/../escape/secret.txt`]) {
-			expect(checkFreshAuditToolCall("read", { path: input }, root)).toContain("outside the audited workspace");
-		}
-		expect(checkFreshAuditToolCall("find", { paths: [`${root}/missing/../escape/*.txt`] }, root)).toContain(
-			"outside the audited workspace",
-		);
-		// The same through a link: nothing below a missing component can be walked.
-		fs.symlinkSync([root, "missing", "..", "escape"].join(path.sep), path.join(root, "missing-then-up"));
-		expect(checkFreshAuditToolCall("find", { paths: ["missing-then-up/*.txt"] }, root)).toContain(
-			"outside the audited workspace",
-		);
-		// A relative path is normalized before the walk, so its parent components stay allowed.
-		expect(checkFreshAuditToolCall("read", { path: "src/../src/a.ts" }, root)).toBeUndefined();
-	});
+	it.skipIf(!canSymlink)(
+		"refuses parent components written in an absolute path, which Windows resolves before following links",
+		() => {
+			// On Windows `missing\\..\\escape` and `src\\..\\escape` both open through the link `escape`.
+			for (const input of [`${root}/missing/../escape/secret.txt`, `${root}/src/../escape/secret.txt`]) {
+				expect(checkFreshAuditToolCall("read", { path: input }, root)).toContain("outside the audited workspace");
+			}
+			expect(checkFreshAuditToolCall("find", { paths: [`${root}/missing/../escape/*.txt`] }, root)).toContain(
+				"outside the audited workspace",
+			);
+			// The same through a link: nothing below a missing component can be walked.
+			fs.symlinkSync([root, "missing", "..", "escape"].join(path.sep), path.join(root, "missing-then-up"));
+			expect(checkFreshAuditToolCall("find", { paths: ["missing-then-up/*.txt"] }, root)).toContain(
+				"outside the audited workspace",
+			);
+			// A relative path is normalized before the walk, so its parent components stay allowed.
+			expect(checkFreshAuditToolCall("read", { path: "src/../src/a.ts" }, root)).toBeUndefined();
+		},
+	);
 
-	it("checks symlinks before handling parent components", () => {
+	it.skipIf(!canSymlink)("checks symlinks before handling parent components", () => {
 		fs.symlinkSync(["escape", "..", "src"].join(path.sep), path.join(root, "indirect-escape"));
 		for (const pattern of ["indirect-escape/*.ts", `${root}/escape/../src/*.ts`]) {
 			expect(checkFreshAuditToolCall("find", { paths: [pattern] }, root)).toContain("outside the audited workspace");
 		}
 	});
 
-	it("allows symlinks inside a workspace opened through an alias", () => {
+	it.skipIf(!canSymlink)("allows symlinks inside a workspace opened through an alias", () => {
 		const alias = path.join(base, "workspace-alias");
 		fs.symlinkSync(root, alias);
 		fs.symlinkSync(path.join(alias, "src"), path.join(root, "src-link"));
@@ -141,23 +165,26 @@ describe("checkFreshAuditToolCall", () => {
 		);
 	});
 
-	it("checks the path read actually opens, and refuses missing paths instead of fuzzy-matching them", () => {
-		// `read` retries a missing literal shell-unescaped; the unescaped name is a symlink out.
-		expect(checkFreshAuditToolCall("read", { path: "docs\\ \\(old\\)/secret.txt" }, root)).toContain(
-			"outside the audited workspace",
-		);
-		expect(checkFreshAuditToolCall("read", { path: "src/missing-yet.ts" }, root)).toContain("does not exist");
-		expect(checkFreshAuditToolCall("read", { path: "secret.txt" }, root)).toContain("does not exist");
-	});
+	it.skipIf(!canSymlink)(
+		"checks the path read actually opens, and refuses missing paths instead of fuzzy-matching them",
+		() => {
+			// `read` retries a missing literal shell-unescaped; the unescaped name is a symlink out.
+			expect(checkFreshAuditToolCall("read", { path: "docs\\ \\(old\\)/secret.txt" }, root)).toContain(
+				"outside the audited workspace",
+			);
+			expect(checkFreshAuditToolCall("read", { path: "src/missing-yet.ts" }, root)).toContain("does not exist");
+			expect(checkFreshAuditToolCall("read", { path: "secret.txt" }, root)).toContain("does not exist");
+		},
+	);
 
-	it("normalizes find separators before confining glob roots", () => {
+	it.skipIf(!canSymlink)("normalizes find separators before confining glob roots", () => {
 		for (const pattern of ["escape\\*.txt", "..\\outside\\*.txt"]) {
 			expect(checkFreshAuditToolCall("find", { paths: [pattern] }, root)).toContain("outside the audited workspace");
 		}
 		expect(checkFreshAuditToolCall("find", { paths: ['  "src\\**\\*.ts"  '] }, root)).toBeUndefined();
 	});
 
-	it("confines search glob roots with backslash separators", () => {
+	it.skipIf(!canSymlink)("confines search glob roots with backslash separators", () => {
 		expect(checkFreshAuditToolCall("search", { pattern: "a", paths: ["src\\**\\*.ts"] }, root)).toBeUndefined();
 		expect(checkFreshAuditToolCall("search", { pattern: "a", paths: ["escape\\*.txt"] }, root)).toContain(
 			"outside the audited workspace",

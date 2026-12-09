@@ -12,6 +12,7 @@
  * the retirement after a crash (see `restart-cleanup.ts`).
  */
 import type { ImageContent } from "@gajae-code/ai/core";
+import { logger } from "@gajae-code/utils";
 import type { AgentSession } from "../session/agent-session";
 import {
 	assertFreshAuditSessionIdentity,
@@ -40,6 +41,7 @@ import {
 	prepareRestartCleanup,
 	type SupersedeFailure,
 	type SupersedeOutcome,
+	seedIsDurable,
 } from "./restart-cleanup";
 
 /** Custom entry recording which previous-session workflows a restart closed or could not close. */
@@ -249,14 +251,34 @@ async function returnToPreviousSession(
 	}
 }
 
+/** Sessions with a restart in flight: a second call would join the same switch and seed it twice. */
+const restartsInFlight = new WeakSet<AgentSession>();
+
 /**
  * Restart from a persisted audit. Returns undefined when a session hook
  * cancelled the switch (nothing changed). A failure while seeding the new
  * session returns to the previous one and leaves its workflows open.
  * Workflow state is keyed by (cwd, session id), both captured before the
- * switch, so the previous session's runs are closed afterwards.
+ * switch, so the previous session's runs are closed afterwards. Refuses to
+ * start while another restart of the same session is in flight.
  */
 export async function restartFromAudit(
+	session: AgentSession,
+	record: FreshAuditRecord,
+	sourceArtifact: string,
+): Promise<RestartFromAuditResult | undefined> {
+	if (restartsInFlight.has(session)) {
+		throw new Error("A restart from audit is already in progress for this session.");
+	}
+	restartsInFlight.add(session);
+	try {
+		return await restartFromAuditExclusive(session, record, sourceArtifact);
+	} finally {
+		restartsInFlight.delete(session);
+	}
+}
+
+async function restartFromAuditExclusive(
 	session: AgentSession,
 	record: FreshAuditRecord,
 	sourceArtifact: string,
@@ -281,8 +303,10 @@ export async function restartFromAudit(
 	const switched = await session.newSession(previousSessionFile ? { parentSession: previousSessionFile } : undefined);
 	if (!switched) return undefined;
 
-	let artifact: string;
+	let artifact = "";
 	let intent: FreshAuditRestartCleanupIntent | undefined;
+	// Once the seed is handed to the session it may reach disk even if a later step throws.
+	let seedSubmitted = false;
 	try {
 		const identity = captureFreshAuditSessionIdentity(session);
 		// Recorded before the seed: it commits with the seed, so a crash from here on cannot strand the old runs.
@@ -309,6 +333,7 @@ export async function restartFromAudit(
 			userRequests,
 		};
 		const text = renderRestartSeed(record, artifact, userRequests);
+		seedSubmitted = true;
 		await session.sendCustomMessage(
 			{
 				customType: FRESH_AUDIT_RESTART_MESSAGE_TYPE,
@@ -324,9 +349,20 @@ export async function restartFromAudit(
 		await session.sessionManager.flush();
 	} catch (error) {
 		const message = error instanceof Error ? error.message : String(error);
-		if (intent) await abandonRestartCleanup(cwd, intent).catch(() => {});
-		const where = await returnToPreviousSession(session, previousSessionFile);
-		throw new Error(`Restart from audit could not seed the new session (${message}). ${where}`);
+		const committed = intent && seedSubmitted ? await seedIsDurable(intent).catch(() => false) : false;
+		if (!committed) {
+			const where = await returnToPreviousSession(session, previousSessionFile);
+			// The intent is withdrawn only when the seed can no longer commit: it was never handed to the
+			// session, or the new session is closed and its transcript does not hold it.
+			if (intent) {
+				const closed = session.sessionId === previousSessionId;
+				const neverCommits = !seedSubmitted || (closed && !(await seedIsDurable(intent).catch(() => true)));
+				if (neverCommits) await abandonRestartCleanup(cwd, intent).catch(() => {});
+			}
+			throw new Error(`Restart from audit could not seed the new session (${message}). ${where}`);
+		}
+		// The seed is on disk despite the error: the restart committed, so finish it.
+		logger.warn("Restart from audit seed persisted despite an error; finishing the restart", { error: message });
 	}
 
 	const outcome: SupersedeOutcome = intent

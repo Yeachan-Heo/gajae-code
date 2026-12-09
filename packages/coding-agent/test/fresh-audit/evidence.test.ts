@@ -254,6 +254,30 @@ describe("fresh-audit evidence bundle", () => {
 		]);
 	});
 
+	it("leaves out user commands excluded from model context", () => {
+		const excluded = (role: "bashExecution" | "pythonExecution", text: string) =>
+			entry({
+				role,
+				...(role === "bashExecution" ? { command: text } : { code: text }),
+				output: `${text} PRIVATE_OUTPUT`,
+				exitCode: 0,
+				cancelled: false,
+				truncated: false,
+				excludeFromContext: true,
+				timestamp: 6,
+			} as AgentMessage);
+		const trace = extractTrace([
+			...sampleEntries(),
+			excluded("bashExecution", "cat ~/.netrc"),
+			excluded("pythonExecution", "print(open('.env').read())"),
+		]);
+		expect(trace.entries.filter(item => item.kind !== "tool_call")).toEqual([
+			{ kind: "user_bash", command: "ls out", exitCode: 0, output: "report.pdf" },
+		]);
+		expect(trace.total).toBe(3);
+		expect(JSON.stringify(trace)).not.toContain("PRIVATE_OUTPUT");
+	});
+
 	it("bounds huge arguments and results and records a call that never returned", () => {
 		const big = "x".repeat(50_000);
 		const trace = extractTrace([

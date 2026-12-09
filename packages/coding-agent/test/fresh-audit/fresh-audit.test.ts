@@ -1521,6 +1521,80 @@ describe("restart cleanup interrupted by a crash", () => {
 		expect(await liveSkills(sourceId)).toEqual(["ralplan"]);
 	}, 30_000);
 
+	it("refuses a second restart of the same session while one is in flight", async () => {
+		const settled = await Promise.allSettled([
+			restartFromAuditArtifact(own.session, artifact),
+			restartFromAuditArtifact(own.session, artifact),
+		]);
+		// Either call may enter first; exactly one restarts and the other is refused.
+		expect(settled.map(result => result.status).sort()).toEqual(["fulfilled", "rejected"]);
+		expect(settled.find(result => result.status === "rejected")).toMatchObject({
+			reason: expect.objectContaining({ message: expect.stringContaining("already in progress") }),
+		});
+		const seeds = (own.session.agent.state.messages as CustomMessage[]).filter(
+			message => message.customType === FRESH_AUDIT_RESTART_MESSAGE_TYPE,
+		);
+		expect(seeds).toHaveLength(1);
+		expect(await liveSkills(sourceId)).toEqual([]);
+		// Once it settled, the new session can restart again.
+		await expect(restartFromAuditArtifact(own.session)).resolves.toBeDefined();
+	}, 30_000);
+
+	it("finishes the restart when the seed reached disk although persisting it reported an error", async () => {
+		let seeded = false;
+		const send = own.session.sendCustomMessage.bind(own.session);
+		vi.spyOn(own.session, "sendCustomMessage").mockImplementation(async (message, options) => {
+			await send(message, options);
+			if (message.customType === FRESH_AUDIT_RESTART_MESSAGE_TYPE) seeded = true;
+		});
+		const flush = own.sessionManager.flush.bind(own.sessionManager);
+		vi.spyOn(own.sessionManager, "flush").mockImplementation(async () => {
+			await flush();
+			if (seeded) {
+				seeded = false;
+				throw new Error("fsync reported EIO");
+			}
+		});
+		const restarted = await restartFromAuditArtifact(own.session, artifact);
+		vi.restoreAllMocks();
+		expect(restarted?.superseded.map(entry => entry.skill)).toEqual(["ralplan"]);
+		expect(own.session.sessionId).toBe(restarted?.sessionId ?? "missing");
+		expect(await liveSkills(sourceId)).toEqual([]);
+		expect(await readRestartCleanupIntent(cwd, sourceId)).toMatchObject({ status: "complete" });
+	}, 30_000);
+
+	it("keeps the cleanup intent when the seed may still commit after a persistence error", async () => {
+		let seeded = false;
+		const send = own.session.sendCustomMessage.bind(own.session);
+		vi.spyOn(own.session, "sendCustomMessage").mockImplementation(async (message, options) => {
+			await send(message, options);
+			if (message.customType === FRESH_AUDIT_RESTART_MESSAGE_TYPE) seeded = true;
+		});
+		// The seed write fails, and so does the way back, so the new session stays open with the seed in memory.
+		const ensureOnDisk = own.sessionManager.ensureOnDisk.bind(own.sessionManager);
+		vi.spyOn(own.sessionManager, "ensureOnDisk").mockImplementation(async () => {
+			if (seeded) throw new Error("disk full");
+			return ensureOnDisk();
+		});
+		vi.spyOn(own.sessionManager, "flush").mockImplementation(async () => {
+			if (seeded) throw new Error("disk full");
+		});
+		vi.spyOn(own.session, "switchSession").mockRejectedValue(new Error("cannot switch"));
+		await expect(restartFromAuditArtifact(own.session, artifact)).rejects.toThrow("disk full");
+		vi.restoreAllMocks();
+		expect((await readRestartCleanupIntent(cwd, sourceId))?.status).toBe("pending");
+		expect(await liveSkills(sourceId)).toEqual(["ralplan"]);
+	}, 30_000);
+
+	it("withdraws the cleanup intent when the seed failed and can no longer commit", async () => {
+		vi.spyOn(own.session, "sendCustomMessage").mockRejectedValue(new Error("seed rejected"));
+		await expect(restartFromAuditArtifact(own.session, artifact)).rejects.toThrow("seed rejected");
+		vi.restoreAllMocks();
+		expect(own.session.sessionId).toBe(sourceId);
+		expect(await readRestartCleanupIntent(cwd, sourceId)).toBeUndefined();
+		expect(await liveSkills(sourceId)).toEqual(["ralplan"]);
+	}, 30_000);
+
 	it("records completion and drops the successor's pointer after an uninterrupted restart", async () => {
 		const restarted = await restartFromAuditArtifact(own.session, artifact);
 		if (!restarted) throw new Error("restart cancelled");

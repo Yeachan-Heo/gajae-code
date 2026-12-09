@@ -552,6 +552,8 @@ export function extractTrace(entries: readonly SessionEntry[]): FreshAuditEviden
 				});
 			}
 		} else if (message.role === "bashExecution" || message.role === "pythonExecution") {
+			// `!!` / `$$` commands are kept out of every model's context; the critic is no exception.
+			if (message.excludeFromContext) continue;
 			const bounded = truncateHeadTail(message.output, MAX_RESULT_CHARS);
 			all.push({
 				kind: message.role === "bashExecution" ? "user_bash" : "user_python",

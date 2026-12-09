@@ -412,7 +412,7 @@ export async function completeRestartCleanup(
 }
 
 /** Whether the successor transcript on disk holds this restart's seed, the intent's commit point. */
-async function seedIsDurable(intent: FreshAuditRestartCleanupIntent): Promise<boolean> {
+export async function seedIsDurable(intent: FreshAuditRestartCleanupIntent): Promise<boolean> {
 	if (!intent.successorSessionFile) return false;
 	const entries = await loadEntriesFromFile(intent.successorSessionFile);
 	const [header] = entries;
