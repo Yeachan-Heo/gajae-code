@@ -15,6 +15,7 @@ import {
 	ModelProfileUnknownProviderError,
 	materializeActiveModelProfileAssignment,
 	materializeActiveModelProfileAssignments,
+	type PrepareModelProfileActivationOptions,
 	prepareModelProfileActivation,
 	publishPreparedModelProfileActivation,
 	resolveMaterializationProfileIdentity,
@@ -3540,9 +3541,10 @@ describe("model profile activation", () => {
 		expect((error as Error).message).toBe(
 			'Model profile "unknown-bare-only" default selector "typo-model" does not match any catalog model',
 		);
+		expect(error).toMatchObject({ code: "invalid_input" });
 	});
 
-	test("rejects a fully unresolved qualified executor chain", async () => {
+	test("rejects a fully unresolved qualified executor chain with invalid_input error code", async () => {
 		const executorChain = ["provider-a/unknown-executor", "provider-b/unknown-executor"];
 		const profile: ModelProfileDefinition = {
 			name: "unresolved-executor",
@@ -3552,15 +3554,119 @@ describe("model profile activation", () => {
 		};
 		const settings = Settings.isolated();
 
-		await expect(
-			activateModelProfile({
+		let error: unknown;
+		try {
+			await activateModelProfile({
 				session: fakeSession(),
 				modelRegistry: fakeRegistry({ profiles: [profile] }),
 				settings,
 				profileName: profile.name,
-			}),
-		).rejects.toThrow(/executor selectors do not match any catalog model/);
+			});
+		} catch (caught) {
+			error = caught;
+		}
+
+		expect(error).toBeInstanceOf(Error);
+		expect((error as Error).message).toMatch(/executor selectors do not match any catalog model/);
+		expect(error).toMatchObject({ code: "invalid_input" });
 		expect(settings.get("task.agentModelOverrides")).toEqual({});
+	});
+
+	function credentialFilteredRegistry(profile: ModelProfileDefinition, missingProvider: string) {
+		const registry = fakeRegistry({ profiles: [profile], missingProviders: [missingProvider] });
+		return {
+			...registry,
+			getAvailable: () => registry.getAll().filter(candidate => candidate.provider !== missingProvider),
+		};
+	}
+
+	async function prepareDefaultFailure(
+		profile: ModelProfileDefinition,
+		registry: PrepareModelProfileActivationOptions["modelRegistry"],
+	): Promise<unknown> {
+		return await prepareModelProfileActivation({
+			session: fakeSession(),
+			modelRegistry: registry,
+			settings: Settings.isolated(),
+			profileName: profile.name,
+		}).then(
+			() => undefined,
+			(error: unknown) => error,
+		);
+	}
+
+	test("preserves authentication failures when a required default provider lacks credentials", async () => {
+		const profile: ModelProfileDefinition = {
+			name: "required-default-credentials",
+			requiredProviders: ["provider-b"],
+			modelMapping: { default: "provider-b/executor" },
+			source: "user",
+		};
+		const error = await prepareDefaultFailure(profile, credentialFilteredRegistry(profile, "provider-b"));
+		expect(error).toBeInstanceOf(ModelProfileCredentialError);
+		expect(error).toMatchObject({ code: "authentication_failed", providers: ["provider-b"] });
+	});
+
+	test("falls back from a credential-filtered default to an authenticated selector", async () => {
+		const profile: ModelProfileDefinition = {
+			name: "credential-filtered-fallback",
+			requiredProviders: [],
+			modelMapping: { default: ["provider-b/executor", "provider-a/default"] },
+			source: "user",
+		};
+		const session = fakeSession();
+		await activateModelProfile({
+			session,
+			modelRegistry: credentialFilteredRegistry(profile, "provider-b"),
+			settings: Settings.isolated(),
+			profileName: profile.name,
+		});
+		expect(session.model).toMatchObject({ provider: "provider-a", id: "default" });
+	});
+
+	test("reports credential-filtered optional defaults with provider ids, not selectors", async () => {
+		for (const defaultSelector of ["provider-b/executor:high", "provider-b/exec*"]) {
+			const profile: ModelProfileDefinition = {
+				name: "optional-credential-filtered",
+				requiredProviders: [],
+				modelMapping: { default: defaultSelector },
+				source: "user",
+			};
+			const error = await prepareDefaultFailure(profile, credentialFilteredRegistry(profile, "provider-b"));
+
+			expect(error).toBeInstanceOf(ModelProfileCredentialError);
+			expect(error).toMatchObject({ code: "authentication_failed", providers: ["provider-b"], role: "default" });
+		}
+	});
+
+	test("classifies a mixed default chain with a catalog-valid credential-filtered entry as an auth failure", async () => {
+		const profile: ModelProfileDefinition = {
+			name: "mixed-default-chain",
+			requiredProviders: [],
+			modelMapping: { default: ["provider-b/executor", "provider-b/removed-model"] },
+			source: "user",
+		};
+		const error = await prepareDefaultFailure(profile, credentialFilteredRegistry(profile, "provider-b"));
+
+		expect(error).toBeInstanceOf(ModelProfileCredentialError);
+		expect(error).toMatchObject({ code: "authentication_failed", providers: ["provider-b"] });
+	});
+
+	test("classifies stale open circuits on selectors removed from the catalog as invalid_input", async () => {
+		const profile: ModelProfileDefinition = {
+			name: "stale-circuit-chain",
+			requiredProviders: [],
+			modelMapping: { default: ["provider-b/removed-1", "provider-b/removed-2"] },
+			source: "user",
+		};
+		const registry = {
+			...credentialFilteredRegistry(profile, "provider-z"),
+			isSelectorCircuitOpen: () => true,
+		};
+		const error = await prepareDefaultFailure(profile, registry);
+
+		expect(error).not.toBeInstanceOf(ModelProfileCredentialError);
+		expect(error).toMatchObject({ code: "invalid_input" });
 	});
 
 	test("persists profile ownership when a partial profile has no default mapping", async () => {

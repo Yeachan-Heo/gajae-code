@@ -70,6 +70,7 @@ export const CURATED_TIER_LABELS = {
 	"google/gemini-2.5-flash": [{ tier: "balanced", rank: 2 }],
 	"google/gemini-3.1-pro-preview": [{ tier: "strong", rank: 1 }],
 	"google/gemini-2.5-pro": [{ tier: "strong", rank: 2 }],
+	"google-ai-ultra/gemini-3.5-flash-lite": [{ tier: "fast", rank: 1 }],
 	"xai/grok-4.5": [
 		{ tier: "fast", effort: "low", rank: 1 },
 		{ tier: "balanced", effort: "medium", rank: 1 },
@@ -130,6 +131,15 @@ export const TIER_MAP_SKIP_LIST = {
 	},
 	"google/gemini-4-argon": {
 		rationale: "Gemini 4 Argon catalog addition (#6731); tier ordering not yet reviewed",
+	},
+	"google-ai-ultra/gemini-4-carbon": {
+		rationale: "Google AI Ultra catalog addition (#8196); Carbon tier ordering not yet curated",
+	},
+	"google-ai-ultra/gemini-4-hydrogen": {
+		rationale: "Google AI Ultra catalog addition (#8196); no curated Hydrogen equivalent, needs curation",
+	},
+	"google-ai-ultra/gemini-4-neon": {
+		rationale: "Google AI Ultra catalog addition (#8196); no curated Neon equivalent, needs curation",
 	},
 	"kilo/anthropic/claude-fable-5.2": { rationale: "post-feature catalog addition; not yet curated" },
 	"kilo/google/gemini-4-argon": {
