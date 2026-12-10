@@ -3465,17 +3465,6 @@
 		]
 	},
 	{
-		"sourceId": "slash_command:sessions",
-		"sourceFile": "packages/coding-agent/src/slash-commands/builtin-registry.ts",
-		"sourceKind": "slash_command",
-		"decision": "exclude",
-		"rationale": "visual/local-only sessions dashboard, not a user-facing SDK control seam",
-		"exclusionMetadata": {
-			"adapterMappings": "not_applicable",
-			"testIds": "not_applicable"
-		}
-	},
-	{
 		"sourceId": "slash_command:btw",
 		"sourceFile": "packages/coding-agent/src/slash-commands/builtin-registry.ts",
 		"sourceKind": "slash_command",
@@ -3890,6 +3879,17 @@
 	},
 	{
 		"sourceId": "agent_session:getAgentId",
+		"sourceFile": "packages/coding-agent/src/session/agent-session.ts",
+		"sourceKind": "agent_session",
+		"decision": "exclude",
+		"rationale": "internal accessor/plumbing, not a user-facing control seam",
+		"exclusionMetadata": {
+			"adapterMappings": "not_applicable",
+			"testIds": "not_applicable"
+		}
+	},
+	{
+		"sourceId": "agent_session:getAsyncJobManager",
 		"sourceFile": "packages/coding-agent/src/session/agent-session.ts",
 		"sourceKind": "agent_session",
 		"decision": "exclude",
