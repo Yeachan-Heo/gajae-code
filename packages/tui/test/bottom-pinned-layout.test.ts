@@ -46,6 +46,59 @@ describe("TUI bottom-pinned layout", () => {
 		}
 	});
 
+	it("does not re-admit committed rows when following live after height shrink", async () => {
+		const term = new VirtualTerminal(40, 8, { isProcessTerminal: true });
+		const tui = new TUI(term);
+		const rows = Array.from({ length: 14 }, (_, index) => `transcript-${index}`);
+		const status = new LinesComponent(["status"]);
+		tui.addChild(new LinesComponent(rows));
+		tui.addChild(status);
+		tui.setBottomPinnedComponent(status);
+		try {
+			tui.start();
+			await term.waitForRender();
+			term.resize(40, 6);
+			await term.waitForRender();
+			expect(tui.scrollViewportPages(-1)).toBe(true);
+			await term.flush();
+			expect(tui.followLiveViewport()).toBe(true);
+			await term.flush();
+			expect(term.getViewport().map(line => line.trimEnd())).toEqual([...rows.slice(-5), "status"]);
+			expect(
+				term
+					.getScrollBuffer()
+					.map(line => line.trimEnd())
+					.filter(line => line.startsWith("transcript-")),
+			).toEqual(rows);
+		} finally {
+			tui.stop();
+		}
+	});
+
+	it("preserves native scrollback on ordinary pinned height growth", async () => {
+		const term = new VirtualTerminal(40, 6, { isProcessTerminal: true });
+		const tui = new TUI(term);
+		const rows = Array.from({ length: 14 }, (_, index) => `transcript-${index}`);
+		const status = new LinesComponent(["status"]);
+		tui.addChild(new LinesComponent(rows));
+		tui.addChild(status);
+		tui.setBottomPinnedComponent(status);
+		try {
+			tui.start();
+			await term.waitForRender();
+			term.clearWriteLog();
+			const fullRedraws = tui.fullRedraws;
+			term.resize(40, 8);
+			await term.waitForRender();
+			expect(term.getWriteLog().join("")).not.toContain("\x1b[3J");
+			expect(tui.fullRedraws).toBe(fullRedraws);
+			// The scrollback-safe path retains the committed frontier and pads the suffix.
+			expect(term.getViewport().map(line => line.trimEnd())).toEqual([...rows.slice(-5), "", "", "status"]);
+		} finally {
+			tui.stop();
+		}
+	});
+
 	for (const pullsHistory of [false, true]) {
 		it(`preserves every row on height growth after compact replay (pulls history: ${pullsHistory})`, async () => {
 			const term = new VirtualTerminal(40, 6, { isProcessTerminal: true });

@@ -1182,6 +1182,7 @@ export class TUI extends Container {
 	#viewportTopRow = 0; // Content row currently mapped to screen row 0
 	#scrollbackResumeViewportTop: number | undefined; // Reflowed history below this frontier is already committed
 	#nativeScrollbackViewportTop = 0;
+	#compactReplayFrontier = false;
 	#nativeScrollbackAdmissionPending = false;
 	#transcriptIdentityResetPending = false;
 	#manualViewportTop: number | undefined;
@@ -1695,6 +1696,7 @@ export class TUI extends Container {
 		this.#viewportAnchorFrame = null;
 		this.#scrollbackResumeViewportTop = undefined;
 		this.#nativeScrollbackViewportTop = 0;
+		this.#compactReplayFrontier = false;
 		this.#nativeScrollbackAdmissionPending = false;
 		this.#manualResumeViewportTop = undefined;
 		this.#transcriptIdentityResetPending = true;
@@ -5434,6 +5436,7 @@ export class TUI extends Container {
 		// growth some hosts pull history back into view and others leave it committed.
 		// Rebuild on that resize event rather than guessing the new native frontier.
 		const ambiguousHeightGrowth =
+			this.#compactReplayFrontier &&
 			hasStickySuffix &&
 			frontierPreviousHeight > 0 &&
 			height > frontierPreviousHeight &&
@@ -5763,7 +5766,12 @@ export class TUI extends Container {
 			targetViewportTopOrAllowPastLiveBottom?: number | boolean,
 			allowPastLiveBottom?: boolean,
 		) => boolean;
-		const fullRender = (clear: boolean, reason = "full render", forceScrollbackClear = false): void => {
+		const fullRender = (
+			clear: boolean,
+			reason = "full render",
+			forceScrollbackClear = false,
+			compactReplay = false,
+		): void => {
 			if (
 				clear &&
 				!forceScrollbackClear &&
@@ -5804,6 +5812,7 @@ export class TUI extends Container {
 				!this.#writeRenderBufferAndReanchorImeCursor(buffer, cursorPos, newLines.length, () => {
 					this.#cursorRow = cursorRow;
 					this.#hardwareCursorRow = toRow;
+					this.#compactReplayFrontier = compactReplay;
 					this.#maxLinesRendered = clear ? newLines.length : Math.max(this.#maxLinesRendered, newLines.length);
 					this.#viewportTopRow = Math.max(0, this.#maxLinesRendered - height);
 					this.#nativeScrollbackViewportTop = clear
@@ -5861,6 +5870,15 @@ export class TUI extends Container {
 					this.#previousWidth = width;
 					this.#previousHeight = height;
 					this.#manualTranscriptLineCount = nextTranscriptLineCount;
+					if (heightChanged) {
+						// Hosts can move rows across the native frontier during resize.
+						// Do not admit that uncertain interval again on follow-live.
+						this.#scrollbackResumeViewportTop = Math.max(
+							this.#scrollbackResumeViewportTop ?? 0,
+							this.#nativeScrollbackViewportTop,
+							targetViewportTop,
+						);
+					}
 					this.#manualSuffixLineCount = nextSuffixLineCount;
 					this.#manualFrontierSpacerLineCount = frontierSpacerLineCount;
 					this.#refreshPaintedLiveViewportObservation(height);
@@ -6101,14 +6119,14 @@ export class TUI extends Container {
 		// viewport, and repainting them on screen would duplicate them in history.
 		if (this.#clearOnShrinkReplays() && newLines.length < this.#previousLines.length) {
 			logRedraw(`clearOnShrink (prev=${this.#previousLines.length}, new=${newLines.length})`);
-			fullRender(true, "clearOnShrink", true);
+			fullRender(true, "clearOnShrink", true, true);
 			return;
 		}
 		// Default (clearOnShrink off) also compacts contractions that would expose
 		// frontier spacer rows. Erase/replay only this transition, not streaming growth.
 		if (contractionGapReplay) {
 			logRedraw(`contraction gap (prev=${this.#previousLines.length}, new=${newLines.length})`);
-			fullRender(true, "clearOnShrink (pinned contraction gap)", true);
+			fullRender(true, "clearOnShrink (pinned contraction gap)", true, true);
 			return;
 		}
 
