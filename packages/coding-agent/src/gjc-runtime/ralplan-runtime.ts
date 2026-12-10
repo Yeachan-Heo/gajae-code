@@ -2213,15 +2213,37 @@ async function syncRalplanHud(options: {
 	latestSummary?: string;
 }): Promise<void> {
 	try {
-		await syncSkillActiveState({
-			cwd: options.cwd,
-			skill: "ralplan",
-			active: !options.pendingApproval || options.stage === "final",
-			phase: options.stage,
-			sessionId: options.sessionId,
-			source: "gjc-ralplan-native",
-			hud: await buildRalplanHud(options),
-		});
+		const active = !options.pendingApproval || options.stage === "final";
+		const hud = await buildRalplanHud(options);
+		const publish = () =>
+			syncSkillActiveState({
+				cwd: options.cwd,
+				skill: "ralplan",
+				active,
+				phase: options.stage,
+				sessionId: options.sessionId,
+				source: "gjc-ralplan-native",
+				hud,
+			});
+		if (!active) {
+			await publish();
+			return;
+		}
+		// The mode state was written, and its lock released, before this projection. Publish an active
+		// entry only while that mode state is still this live run, under the lock `gjc state clear`
+		// holds while it retires the run, so a delayed projection cannot revive a cleared run.
+		// No caller holds this lock here (`withFileLock` is not reentrant), and `gjc state clear`
+		// takes the same order: mode state lock, then the active-state writes.
+		const statePath = ralplanStatePath(options.cwd, options.sessionId);
+		await withWorkflowStateLock(
+			statePath,
+			async () => {
+				const read = await readExistingStateForMutation(statePath);
+				if (read.kind !== "valid" || read.value.active !== true) return;
+				await publish();
+			},
+			{ cwd: options.cwd },
+		);
 	} catch {
 		// HUD sync is best-effort and must not change command semantics.
 	}

@@ -149,6 +149,50 @@ describe("gjc state clear --expect-activated-at", () => {
 		});
 	});
 
+	it("keeps a delayed ralplan projection from publishing a run cleared after its mode state was written", async () => {
+		await withTempCwd(async cwd => {
+			const first = await startRalplan(cwd);
+			const statePath = modeStatePath(cwd, SESSION_ID, "ralplan");
+			const lock = stateWriter.withWorkflowStateLock;
+			let ralplanLocks = 0;
+			let cleared: { status: number } | undefined;
+			const spy = spyOn(stateWriter, "withWorkflowStateLock").mockImplementation(async (file, fn, options) => {
+				if (path.basename(file) === path.basename(statePath) && ++ralplanLocks === 2) {
+					// `gjc ralplan` wrote the newer run's mode state and released the lock; its active entry
+					// still shows the first run. A clear that read this mixed state (the newer digest and the
+					// first run's stamp) runs before the projection is published, and both checks pass.
+					spy.mockRestore();
+					cleared = await clear(cwd, first, await modeStateDigest(statePath));
+				}
+				return lock(file, fn, options);
+			});
+			try {
+				expect((await runNativeRalplanCommand(["--session-id", SESSION_ID, "a newer plan"], cwd)).status).toBe(0);
+			} finally {
+				spy.mockRestore();
+			}
+			expect(ralplanLocks).toBe(2);
+			expect(cleared?.status).toBe(0);
+			expect(JSON.parse(await fs.readFile(statePath, "utf-8"))).toMatchObject({
+				active: false,
+				current_phase: "complete",
+			});
+			// The projection found the run cleared and published no entry for it: whatever the clear left
+			// is the first run's entry, never a newly stamped active one.
+			const entry = listActiveSkills(await readVisibleSkillActiveState(cwd, SESSION_ID)).find(
+				item => item.skill === "ralplan",
+			);
+			expect(entry?.activated_at ?? first).toBe(first);
+		});
+	});
+
+	it("still publishes the active entry of a ralplan run nothing cleared", async () => {
+		await withTempCwd(async cwd => {
+			expect((await runNativeRalplanCommand(["--session-id", SESSION_ID, "a plan"], cwd)).status).toBe(0);
+			expect(await liveActivatedAt(cwd)).toBeDefined();
+		});
+	});
+
 	it("clears when the mode state is the one the caller read", async () => {
 		await withTempCwd(async cwd => {
 			const activatedAt = await startRalplan(cwd);
