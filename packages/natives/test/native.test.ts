@@ -4,7 +4,9 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import {
+	Ellipsis,
 	executeShell,
+	extractSegments,
 	FileType,
 	fuzzyFind,
 	type GlobMatch,
@@ -21,9 +23,12 @@ import {
 	ProcessStatus,
 	PtySession,
 	rasterizeSvg,
+	sliceWithWidth,
 	summarizeCode,
+	truncateLinesToWidth,
 	truncateToWidth,
 	visibleWidth,
+	visibleWidths,
 	wrapTextWithAnsi,
 } from "../native/index.js";
 
@@ -579,6 +584,98 @@ describe("pi-natives", () => {
 		it("applies explicit tab width in truncate and wrap", () => {
 			expect(truncateToWidth("\tfoo", 6, undefined, false, 4)).toBe("\tf…");
 			expect(wrapTextWithAnsi("\tfoo", 4, 4)).toEqual(["\t", "foo"]);
+		});
+	});
+
+	describe("text arena and SWAR width parity", () => {
+		it("preserves UAX #29 GB9b Prepend + ASCII keycap width and wrapping", () => {
+			const prependKeycap = "\u0600#\uFE0F\u20E3";
+			expect(visibleWidth(prependKeycap, 3)).toBe(2);
+			expect(visibleWidths([prependKeycap, `abcd${prependKeycap}`, "\u{110BD}#\uFE0F\u20E3"], 3)).toEqual([2, 6, 2]);
+			expect(wrapTextWithAnsi(`${prependKeycap} x`, 4, 3)).toEqual([`${prependKeycap} x`]);
+			expect(truncateToWidth(prependKeycap, 2, Ellipsis.Unicode, false, 3)).toBe(prependKeycap);
+			expect(truncateLinesToWidth([`${prependKeycap} x`], 4, Ellipsis.Unicode, false, 3)).toEqual([
+				`${prependKeycap} x`,
+			]);
+		});
+
+		it("matches exact widths across SWAR lengths 0..64, alignment offsets, tabs, controls, and DEL", () => {
+			const batch: string[] = [];
+			const expected: number[] = [];
+			for (let len = 0; len <= 64; len += 1) {
+				const ascii = "a".repeat(len);
+				batch.push(ascii);
+				expected.push(len);
+			}
+			for (let offset = 0; offset < 4; offset += 1) {
+				const lead = "x".repeat(offset);
+				const tail = "y".repeat(9);
+				const samples: Array<[string, number]> = [
+					[`${lead}\t${tail}`, offset + 3 + tail.length],
+					[`${lead}\x00${tail}`, offset + tail.length],
+					[`${lead}\x1f${tail}`, offset + tail.length],
+					[`${lead}\x7f${tail}`, offset + tail.length],
+					[`${lead}\x1b[31m${tail}\x1b[0m`, offset + tail.length],
+					[`${lead}한${tail}`, offset + 2 + tail.length],
+					[`${lead}\u0600#\uFE0F\u20E3${tail}`, offset + 2 + tail.length],
+				];
+				for (const [sample, width] of samples) {
+					batch.push(sample);
+					expected.push(width);
+				}
+			}
+
+			expect(visibleWidths(batch, 3)).toEqual(expected);
+			for (let i = 0; i < batch.length; i += 1) {
+				expect(visibleWidth(batch[i]!, 3)).toBe(expected[i]!);
+			}
+		});
+
+		it("handles scratch-arena inline, 64 KiB boundary, and heap-spill UTF-16 inputs consistently", () => {
+			// Thread-local UTF-16 scratch arena is 64 KiB (32,768 UTF-16 code units),
+			// spilling to an owned Vec at >= 32,767 code units (avail - 1).
+			const lengths = [0, 1, 63, 4096, 32_765, 32_766, 32_767, 32_768, 32_769, 40_000, 70_000];
+			const asciiLines = lengths.map(n => "a".repeat(n));
+			expect(visibleWidths(asciiLines, 3)).toEqual(lengths);
+			for (let i = 0; i < lengths.length; i += 1) {
+				const line = asciiLines[i]!;
+				const n = lengths[i]!;
+				expect(visibleWidth(line, 3)).toBe(n);
+				expect(truncateToWidth(line, n, Ellipsis.Unicode, false, 3)).toBe(line);
+				if (n > 8) {
+					expect(truncateToWidth(line, 8, Ellipsis.Unicode, false, 3)).toBe("aaaaaaa…");
+					expect(sliceWithWidth(line, n - 5, 5, false, 3)).toEqual({ text: "aaaaa", width: 5 });
+					expect(extractSegments(line, 4, n - 3, 3, true, 3)).toEqual({
+						before: "aaaa",
+						beforeWidth: 4,
+						after: "aaa",
+						afterWidth: 3,
+					});
+				}
+			}
+
+			// Verify arena reuse after heap-spill calls across ANSI + CJK payloads.
+			const spillCjk = `\x1b[36m${"한".repeat(33_000)}\x1b[0m`;
+			expect(visibleWidth(spillCjk, 3)).toBe(66_000);
+			expect(wrapTextWithAnsi("hello world", 5, 3)).toEqual(["hello", "world"]);
+			expect(visibleWidth("after spill", 3)).toBe(11);
+		});
+
+		it("preserves embedded and trailing NUL code units across all text operations", () => {
+			expect(truncateToWidth("trailing\0", 20, Ellipsis.Omit, false, 3)).toBe("trailing\0");
+			expect(truncateToWidth("trailing\0more", 8, Ellipsis.Omit, false, 3)).toBe("trailing\0");
+			expect(truncateLinesToWidth(["trailing\0", "trailing\0more"], 8, Ellipsis.Omit, false, 3)).toEqual([
+				"trailing\0",
+				"trailing\0",
+			]);
+			expect(wrapTextWithAnsi("first\ntrailing\0", 16, 3)).toEqual(["first", "trailing\0"]);
+			expect(sliceWithWidth("a\0b\0", 0, 3, false, 3)).toEqual({ text: "a\0b\0", width: 2 });
+			expect(extractSegments("a\0b\0c\0", 2, 2, 2, false, 3)).toEqual({
+				before: "a\0b",
+				beforeWidth: 2,
+				after: "\0c\0",
+				afterWidth: 1,
+			});
 		});
 	});
 
