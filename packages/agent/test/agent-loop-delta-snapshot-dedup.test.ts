@@ -464,6 +464,7 @@ describe("agent-loop streaming delta snapshot deduplication", () => {
 				if (step === 1) {
 					step++;
 					// While the provider is paused, mutate any appended element in the caller's array.
+					expect(callerMessages).toHaveLength(1);
 					for (const msg of callerMessages) {
 						if (msg.role === "assistant" && Array.isArray(msg.content) && msg.content[0]?.type === "text") {
 							msg.content[0].text = "TAMPERED_BY_CALLER_CONTEXT_ARRAY";
@@ -482,6 +483,7 @@ describe("agent-loop streaming delta snapshot deduplication", () => {
 				if (step === 2) {
 					step++;
 					const finalMsg = createMutableStreamingAssistant(model, "start-ok");
+					expect(callerMessages).toHaveLength(1);
 					stream.end(finalMsg);
 					return { done: false, value: { type: "done", reason: "stop", message: finalMsg } };
 				}
@@ -510,9 +512,56 @@ describe("agent-loop streaming delta snapshot deduplication", () => {
 			}
 		}
 
-		expect(callerMessages).toHaveLength(1);
+		expect(callerMessages).toHaveLength(2);
+		expect(callerMessages[1]).toMatchObject({
+			role: "assistant",
+			content: [{ type: "text", text: "start-ok" }],
+		});
 		expect(startText).toBe("start");
 		expect(updateText).toBe("start-ok");
+	});
+
+	it.each(["abort", "throw"] as const)("does not publish continuation history for a staged %s", async failure => {
+		const model = createMockModel();
+		const stream = new AssistantMessageEventStream();
+		const controller = new AbortController();
+		const user = createUserMessage("continue please");
+		const callerMessages: Message[] = [user];
+		let step = 0;
+		const providerError = new Error("provider failed while staging");
+		(stream as unknown as { [Symbol.asyncIterator]: () => AsyncIterator<AssistantMessageEvent> })[
+			Symbol.asyncIterator
+		] = () => ({
+			async next() {
+				if (step++ === 0) {
+					return {
+						done: false,
+						value: { type: "start", partial: createMutableStreamingAssistant(model, "unaccepted") },
+					};
+				}
+				expect(callerMessages).toEqual([user]);
+				if (failure === "throw") throw providerError;
+				controller.abort();
+				return { done: true, value: undefined };
+			},
+		});
+		const events: string[] = [];
+		let caught: unknown;
+		try {
+			for await (const event of agentLoopContinue(
+				{ systemPrompt: [], messages: callerMessages, tools: [] },
+				{ model, fallbackManaged: true, convertToLlm: messages => messages as Message[] },
+				controller.signal,
+				() => stream,
+			)) {
+				events.push(event.type);
+			}
+		} catch (error) {
+			caught = error;
+		}
+		expect(caught).toBe(failure === "throw" ? providerError : undefined);
+		if (failure === "abort") expect(events).not.toContain("message_start");
+		expect(callerMessages).toEqual([user]);
 	});
 
 	it("omits the no-op onAssistantMessageEvent wrapper in Agent when no user callback is configured", async () => {

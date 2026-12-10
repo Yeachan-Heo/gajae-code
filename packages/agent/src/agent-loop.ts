@@ -1240,6 +1240,9 @@ export function agentLoopContinue(
 			if (emitAgentStart) stream.push({ type: "agent_start", ...(scope ? { scope } : {}) });
 			attemptStream.push({ type: "turn_start", ...(scope ? { scope } : {}) });
 			await runLoop(currentContext, newMessages, config, signal, stream, streamFn, transaction, scope);
+			// Keep staged shells private, but preserve continuation's durable-history contract.
+			// Managed rejected attempts have already rolled back their private history.
+			context.messages.splice(0, context.messages.length, ...currentContext.messages);
 		} catch (err) {
 			sealStandaloneOnError(config);
 			stream.fail(err);
