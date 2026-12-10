@@ -144,7 +144,7 @@ describe("custom message steer cancellation (review P2 issue #7321)", () => {
 
 		// Abort the preflight signal
 		controller.abort();
-		await sendDone;
+		await expect(sendDone).rejects.toMatchObject({ code: "busy" });
 
 		// Verify the follow-up was cancelled (removed from follow-up queue)
 		const followUpAfter = session.agent.snapshotFollowUp();
