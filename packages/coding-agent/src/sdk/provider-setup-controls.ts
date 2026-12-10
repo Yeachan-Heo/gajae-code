@@ -486,7 +486,7 @@ export class ProviderSetupControls {
 		const storageProvider = resolveOAuthStorageProvider(provider);
 		const keyById = new Map<number, string>();
 		for (const entry of auth.exportSnapshot().credentials) {
-			if (entry.provider === storageProvider && !entry.disabled && entry.credential.type === "api_key") {
+			if (entry.provider === storageProvider && entry.credential.type === "api_key") {
 				keyById.set(entry.id, entry.credential.key);
 			}
 		}
