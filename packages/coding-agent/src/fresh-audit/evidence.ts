@@ -241,7 +241,9 @@ export interface FreshAuditEvidenceBundle {
 		/**
 		 * Restart seed messages whose provenance could not be verified (its record
 		 * was removed, moved, or never written). The requests they carry are not
-		 * in `entries`, which may then lack the original goal. Absent when zero.
+		 * in `entries`, which may then lack the original goal. Includes the count a
+		 * verified seed carried from the audit it restarted from, so the gap
+		 * survives later restarts. Absent when zero.
 		 */
 		unverifiedSeeds?: number;
 	};
@@ -472,12 +474,17 @@ export function extractUserRequests(
 	recordedSeeds: ReadonlySet<string>,
 ): ExtractedUserRequests {
 	const all = extractEveryUserRequest(entries, recordedSeeds);
-	const unverified = entries.filter(
-		entry =>
-			entry.type === "custom_message" &&
-			entry.customType === FRESH_AUDIT_RESTART_MESSAGE_TYPE &&
-			!recordedSeeds.has(entry.id),
-	).length;
+	let unverified = 0;
+	for (const entry of entries) {
+		if (entry.type !== "custom_message" || entry.customType !== FRESH_AUDIT_RESTART_MESSAGE_TYPE) continue;
+		if (!recordedSeeds.has(entry.id)) {
+			unverified++;
+			continue;
+		}
+		// A verified seed carries the gap of the audit it came from.
+		const carried = (entry.details as { unverifiedSeeds?: unknown } | undefined)?.unverifiedSeeds;
+		if (typeof carried === "number" && Number.isSafeInteger(carried) && carried > 0) unverified += carried;
+	}
 	const flagged = unverified > 0 ? { unverifiedSeeds: unverified } : {};
 	let total = all.reduce((sum, request) => sum + request.text.length, 0);
 	if (total <= MAX_USER_REQUESTS_TOTAL_CHARS) return { entries: all, omitted: 0, ...flagged };

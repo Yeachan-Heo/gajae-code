@@ -836,7 +836,7 @@ describe("fresh-audit evidence bundle", () => {
 		expect(fs.existsSync(marker)).toBe(false);
 	});
 
-	it("runs no clean or process filter the repository selects, in the repository or a submodule", async () => {
+	it("runs no clean or process filter or submodule diff helper, in the repository or a submodule", async () => {
 		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "fresh-audit-filters-"));
 		tempDirs.push(dir);
 		const run = (cwd: string, ...args: string[]) => {
@@ -854,8 +854,11 @@ describe("fresh-audit evidence bundle", () => {
 			fs.writeFileSync(
 				path.join(repo, ".gitattributes"),
 				// `a=b` and `x.y` driver names: a `-c key=value` override would split the first at its `=`.
-				`*.txt filter=${prefix}probe\n*.md filter=${prefix}proc\n*.cfg filter=${prefix}a=b\n*.ini filter=${prefix}x.y\n`,
+				// `filter=` with no prefix selects the empty-named driver (`filter..clean`).
+				`*.txt filter=${prefix}probe\n*.md filter=${prefix}proc\n*.cfg filter=${prefix}a=b\n*.ini filter=${prefix}x.y\n*.env filter=${prefix}\n*.log diff=${prefix}text\n*.pp filter=${prefix}inherited\n`,
 			);
+			fs.writeFileSync(path.join(repo, "e.env"), "one\n");
+			fs.writeFileSync(path.join(repo, "g.pp"), "one\n");
 			fs.writeFileSync(path.join(repo, "a.txt"), "one\n");
 			fs.writeFileSync(path.join(repo, "b.md"), "one\n");
 			fs.writeFileSync(path.join(repo, "c.cfg"), "one\n");
@@ -870,6 +873,13 @@ describe("fresh-audit evidence bundle", () => {
 		init(repo, "");
 		run(repo, "-c", "protocol.file.allow=always", "submodule", "add", "-q", sub, "sub");
 		run(repo, "commit", "-q", "-m", "submodule");
+		// Move the submodule past the commit the repository records, so its diff has content.
+		fs.writeFileSync(path.join(repo, "sub", "f.log"), "new\n");
+		run(path.join(repo, "sub"), "add", "f.log");
+		run(path.join(repo, "sub"), "-c", "user.email=t@example.com", "-c", "user.name=t", "commit", "-q", "-m", "moved");
+		// `diff.submodule=diff` makes git run a child `git diff` in the submodule.
+		run(repo, "config", "diff.submodule", "diff");
+		const helper = `sh -c 'echo diff-helper >> "${marker}"; cat "$0"'`;
 		for (const [cwd, prefix] of [
 			[repo, ""],
 			[path.join(repo, "sub"), "sub"],
@@ -879,6 +889,9 @@ describe("fresh-audit evidence bundle", () => {
 			run(cwd, "config", `filter.${prefix}proc.process`, `sh -c 'echo process >> "${marker}"; exit 1'`);
 			run(cwd, "config", `filter.${prefix}a=b.clean`, clean);
 			run(cwd, "config", `filter.${prefix}x.y.clean`, clean);
+			run(cwd, "config", `filter.${prefix}.clean`, clean);
+			run(cwd, "config", `diff.${prefix}text.textconv`, helper);
+			run(cwd, "config", "diff.external", helper);
 		}
 		// Same-size edits, so git must read (and would filter) the content to see them.
 		await Bun.sleep(1_100);
@@ -887,16 +900,32 @@ describe("fresh-audit evidence bundle", () => {
 			fs.writeFileSync(path.join(cwd, "b.md"), "two\n");
 			fs.writeFileSync(path.join(cwd, "c.cfg"), "two\n");
 			fs.writeFileSync(path.join(cwd, "d.ini"), "two\n");
+			fs.writeFileSync(path.join(cwd, "e.env"), "two\n");
+			fs.writeFileSync(path.join(cwd, "g.pp"), "two\n");
 		}
 
-		const state = await collectWorkspaceState(repo);
+		// A driver defined only through an inherited `git -c` (GIT_CONFIG_PARAMETERS), which applies after
+		// GIT_CONFIG_COUNT.
+		const inherited = process.env.GIT_CONFIG_PARAMETERS;
+		process.env.GIT_CONFIG_PARAMETERS = `'filter.inherited.clean'='${clean}'`;
+		let state: Awaited<ReturnType<typeof collectWorkspaceState>>;
+		try {
+			state = await collectWorkspaceState(repo);
+		} finally {
+			if (inherited === undefined) delete process.env.GIT_CONFIG_PARAMETERS;
+			else process.env.GIT_CONFIG_PARAMETERS = inherited;
+		}
 		expect(state.kind).toBe("git");
 		if (state.kind !== "git") throw new Error("unreachable");
 		expect(state.status).toContain(" M a.txt");
 		expect(state.status).toContain(" M b.md");
 		expect(state.status).toContain(" M c.cfg");
 		expect(state.status).toContain(" M d.ini");
+		expect(state.status).toContain(" M e.env");
+		expect(state.status).toContain(" M g.pp");
+		expect(state.status).toContain(" M sub");
 		expect(state.diff).toContain("+two");
+		expect(state.diff).toContain("+Subproject commit");
 		expect(fs.existsSync(marker)).toBe(false);
 	});
 

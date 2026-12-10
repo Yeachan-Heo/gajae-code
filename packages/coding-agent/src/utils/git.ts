@@ -256,28 +256,54 @@ async function runCommand(
 	return { exitCode: exitCode ?? 0, stdout, stderr };
 }
 
+/** `GIT_CONFIG_COUNT` (the only override that takes any key `git config` lists) needs git 2.31. */
+const MIN_CONTENT_FILTER_OVERRIDE_GIT = [2, 31] as const;
+let gitVersionSupportsConfigCount: Promise<boolean> | undefined;
+
+function supportsConfigCount(cwd: string): Promise<boolean> {
+	gitVersionSupportsConfigCount ??= runCommand(cwd, ["--version"]).then(result => {
+		const match = /git version (\d+)\.(\d+)/.exec(result.stdout);
+		if (result.exitCode !== 0 || !match) return false;
+		const [major, minor] = [Number(match[1]), Number(match[2])];
+		const [needMajor, needMinor] = MIN_CONTENT_FILTER_OVERRIDE_GIT;
+		return major > needMajor || (major === needMajor && minor >= needMinor);
+	});
+	return gitVersionSupportsConfigCount;
+}
+
 /**
  * `command` (a `status` or `diff` invocation) with no content filter able to
  * run: every `filter.<driver>` the effective config defines gets an empty
  * `clean`, `smudge`, and `process` and `required=false`, and submodules, whose
  * own config may define other drivers, are compared by recorded commit only.
+ *
  * The overrides go through `GIT_CONFIG_COUNT`, which takes any key `git config`
- * lists (a `-c` argument would split a driver name at its first `=`); a key git
- * cannot parse back fails the command instead of running it unfiltered.
+ * lists (a `-c` argument would split a driver name at its first `=`), after any
+ * inherited `GIT_CONFIG_KEY_<n>`, so they win. An inherited
+ * `GIT_CONFIG_PARAMETERS` (`git -c`) would be applied after them and is dropped.
+ * A git too old for `GIT_CONFIG_COUNT`, or a key git cannot parse back, fails
+ * the command instead of running it unfiltered.
  */
 async function withoutContentFilters(
 	cwd: string,
 	args: readonly string[],
 	options: CommandOptions,
-): Promise<{ args: string[]; env: Record<string, string> }> {
+): Promise<{ args: string[]; env: Record<string, string | undefined> }> {
+	if (!(await supportsConfigCount(cwd))) {
+		throw new Error(
+			`git ${MIN_CONTENT_FILTER_OVERRIDE_GIT.join(".")} or newer is required to read the working tree without running configured content filters.`,
+		);
+	}
+	const noInheritedParameters = { ...options.env, GIT_CONFIG_PARAMETERS: undefined };
 	const listArgs = ["config", "--name-only", "-z", "--get-regexp", "^filter\\."];
-	const listed = await runCommand(cwd, listArgs, { ...options, readOnly: true });
+	const listed = await runCommand(cwd, listArgs, { ...options, env: noInheritedParameters, readOnly: true });
 	// Exit 1 means no key matched.
 	if (listed.exitCode !== 0 && listed.exitCode !== 1) throw new GitCommandError(listArgs, listed);
 	const drivers = new Set<string>();
 	for (const key of listed.stdout.split("\0")) {
 		const last = key.lastIndexOf(".");
-		if (key.startsWith("filter.") && last > "filter.".length) drivers.add(key.slice("filter.".length, last));
+		// `filter..clean` is the empty-named driver that the attribute `filter=` selects.
+		if (key.startsWith("filter.") && last >= "filter.".length) drivers.add(key.slice("filter.".length, last));
 	}
 	const overrides = [...drivers].flatMap(driver => [
 		[`filter.${driver}.clean`, ""],
@@ -285,10 +311,16 @@ async function withoutContentFilters(
 		[`filter.${driver}.process`, ""],
 		[`filter.${driver}.required`, "false"],
 	]);
-	const env: Record<string, string> = { GIT_CONFIG_COUNT: String(overrides.length) };
+	const inherited = { ...projectSafeSpawnEnv(), ...options.env };
+	const inheritedCount = Number.parseInt(inherited.GIT_CONFIG_COUNT ?? "0", 10);
+	const offset = Number.isSafeInteger(inheritedCount) && inheritedCount > 0 ? inheritedCount : 0;
+	const env: Record<string, string | undefined> = {
+		...noInheritedParameters,
+		GIT_CONFIG_COUNT: String(offset + overrides.length),
+	};
 	for (const [index, [key, value]] of overrides.entries()) {
-		env[`GIT_CONFIG_KEY_${index}`] = key;
-		env[`GIT_CONFIG_VALUE_${index}`] = value;
+		env[`GIT_CONFIG_KEY_${offset + index}`] = key;
+		env[`GIT_CONFIG_VALUE_${offset + index}`] = value;
 	}
 	const [command, ...rest] = args;
 	return { args: [command, "--ignore-submodules=dirty", ...rest], env };
@@ -414,6 +446,8 @@ function trimScalar(text: string | undefined): string | undefined {
 function buildDiffArgs(options: DiffOptions): string[] {
 	const args = ["diff"];
 	if (options.noExternalHelpers) args.push("--no-ext-diff", "--no-textconv");
+	// `diff.submodule=diff` would run a child `git diff` in each submodule without either guard.
+	if (options.noExternalHelpers || options.noContentFilters) args.push("--submodule=short");
 	if (options.binary) args.push("--binary");
 	if (options.cached) args.push("--cached");
 	if (options.nameOnly) args.push("--name-only");

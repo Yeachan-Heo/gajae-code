@@ -1052,6 +1052,25 @@ describe("/fresh-audit runtime", () => {
 		});
 		expect(renderFreshAuditMarkdown(again)).toContain("Incomplete: 1 restart seed message(s)");
 		expect(calls[0].task).toContain("1 restart seed message(s) whose provenance could not be verified");
+
+		// Restarting from that incomplete audit carries the gap: the new seed says so, and audits there still report it.
+		const hop = await restartFromAudit(ctx.session, again.record, again.artifact);
+		if (!hop) throw new Error("unreachable");
+		const [hopSeed] = ctx.session.agent.state.messages as CustomMessage[];
+		expect(hopSeed.content as string).toContain(
+			"Incomplete: 1 earlier restart seed message(s) could not be verified",
+		);
+		expect((hopSeed.details as { unverifiedSeeds?: number }).unverifiedSeeds).toBe(1);
+		const later = await runFreshAudit(ctx.session, {
+			runCritic: recordingRunner().runner,
+			resolveCritic: async () => forkAllowedCritic(),
+		});
+		expect(later.record.bundle.userRequests).toEqual({
+			entries: [{ index: 1, carried: true, text: "Follow-up after the restart" }],
+			omitted: 0,
+			unverifiedSeeds: 1,
+		});
+		expect(renderFreshAuditMarkdown(later)).toContain("Incomplete: 1 restart seed message(s)");
 	});
 
 	it("treats a restart-seed-typed message without its restart's provenance as an ordinary message", async () => {
