@@ -40,12 +40,41 @@ const AUDITED_REASONING_EFFORT_HOST_SUFFIXES = [
 	"zenmux.ai",
 ] as const;
 
+const MAX_CACHED_HOSTNAMES = 256;
+const AUDITED_REASONING_EFFORT_HOST_SET = new Set<string>(AUDITED_REASONING_EFFORT_HOST_SUFFIXES);
+const AUDITED_REASONING_EFFORT_HOST_DOT_SUFFIXES = AUDITED_REASONING_EFFORT_HOST_SUFFIXES.map(suffix => `.${suffix}`);
+const parsedHostnameCache = new Map<string, string | undefined>();
+const auditedHostnameCache = new Map<string, boolean>();
+
 function parseHostname(baseUrl: string): string | undefined {
-	try {
-		return new URL(baseUrl).hostname.toLowerCase();
-	} catch {
-		return undefined;
+	if (!baseUrl) return undefined;
+	const cached = parsedHostnameCache.get(baseUrl);
+	if (cached !== undefined || parsedHostnameCache.has(baseUrl)) {
+		return cached;
 	}
+	let hostname: string | undefined;
+	try {
+		hostname = new URL(baseUrl).hostname.toLowerCase();
+	} catch {
+		hostname = undefined;
+	}
+	if (parsedHostnameCache.size < MAX_CACHED_HOSTNAMES) {
+		parsedHostnameCache.set(baseUrl, hostname);
+	}
+	return hostname;
+}
+
+function isAuditedHostname(hostname: string | undefined): boolean {
+	if (hostname === undefined) return false;
+	const cached = auditedHostnameCache.get(hostname);
+	if (cached !== undefined) return cached;
+	const audited =
+		AUDITED_REASONING_EFFORT_HOST_SET.has(hostname) ||
+		AUDITED_REASONING_EFFORT_HOST_DOT_SUFFIXES.some(dotSuffix => hostname.endsWith(dotSuffix));
+	if (auditedHostnameCache.size < MAX_CACHED_HOSTNAMES) {
+		auditedHostnameCache.set(hostname, audited);
+	}
+	return audited;
 }
 
 function isProductionXaiApiUrl(baseUrl: string): boolean {
@@ -87,6 +116,7 @@ export type GrokGeneration = {
 };
 
 function parseGrokGeneration(modelId: string): GrokGeneration | undefined {
+	if (!modelId.startsWith("grok-") && !modelId.startsWith("x-ai/grok-")) return undefined;
 	const canonicalId = modelId.startsWith("x-ai/") ? modelId.slice("x-ai/".length) : modelId;
 	const match =
 		/^grok-([1-9]\d?)(?:\.(0|[1-9]\d?))?(?:-(latest|preview|\d{8}|reasoning|\d{4}-reasoning|beta-latest-reasoning|multi-agent-beta-latest))?$/.exec(
@@ -106,8 +136,77 @@ export function isAuditedOpenAIReasoningTransport(
 ): boolean {
 	const baseUrl = resolvedBaseUrl ?? model.baseUrl ?? "";
 	if (!baseUrl && (model.provider === "openai" || model.provider === "azure-openai")) return true;
+	return isAuditedHostname(parseHostname(baseUrl));
+}
+
+export interface OpenAIReasoningControl {
+	thinkingFormat: ResolvedOpenAICompat["thinkingFormat"];
+	supportsReasoningEffort: boolean;
+}
+
+/**
+ * Lightweight projection of `resolveOpenAICompat()` for catalog thinking
+ * inference, computing only `thinkingFormat` and `supportsReasoningEffort`.
+ */
+export function resolveOpenAIReasoningControl(
+	model: Model<"openai-completions">,
+	resolvedBaseUrl?: string,
+): OpenAIReasoningControl {
+	const explicitThinkingFormat = model.compat?.thinkingFormat;
+	const explicitSupportsReasoningEffort = model.compat?.supportsReasoningEffort;
+	if (explicitThinkingFormat !== undefined && explicitSupportsReasoningEffort !== undefined) {
+		return {
+			thinkingFormat: explicitThinkingFormat,
+			supportsReasoningEffort: explicitSupportsReasoningEffort,
+		};
+	}
+	const provider = model.provider;
+	const baseUrl = resolvedBaseUrl ?? model.baseUrl ?? "";
 	const hostname = parseHostname(baseUrl);
-	return AUDITED_REASONING_EFFORT_HOST_SUFFIXES.some(suffix => hostnameMatches(hostname, suffix));
+	const hasAuditedReasoningEffortTransport =
+		(!baseUrl && (provider === "openai" || provider === "azure-openai")) || isAuditedHostname(hostname);
+	if (!hasAuditedReasoningEffortTransport) {
+		return {
+			thinkingFormat: explicitThinkingFormat ?? "openai",
+			supportsReasoningEffort: explicitSupportsReasoningEffort ?? false,
+		};
+	}
+	const isZai = hostnameMatches(hostname, "api.z.ai");
+	const isOpenRouter = hostnameMatches(hostname, "openrouter.ai");
+	let thinkingFormat: ResolvedOpenAICompat["thinkingFormat"];
+	if (explicitThinkingFormat !== undefined) {
+		thinkingFormat = explicitThinkingFormat;
+	} else if (
+		isZai ||
+		((hostnameMatches(hostname, "api.moonshot.ai") || hostnameMatches(hostname, "api.kimi.com")) &&
+			(model.id.includes("moonshotai/kimi") || /(^|\/)kimi[-.]/i.test(model.id)))
+	) {
+		thinkingFormat = "zai";
+	} else if (isOpenRouter) {
+		thinkingFormat = "openrouter";
+	} else if (
+		(hostnameMatches(hostname, "maas.aliyuncs.com") ||
+			hostnameMatches(hostname, "dashscope.aliyuncs.com") ||
+			hostnameMatches(hostname, "dashscope-intl.aliyuncs.com")) &&
+		model.id.toLowerCase().includes("qwen")
+	) {
+		thinkingFormat = "qwen";
+	} else {
+		thinkingFormat = "openai";
+	}
+
+	let supportsReasoningEffort: boolean;
+	if (explicitSupportsReasoningEffort !== undefined) {
+		supportsReasoningEffort = explicitSupportsReasoningEffort;
+	} else if (isOpenRouter) {
+		supportsReasoningEffort = true;
+	} else if (isZai) {
+		supportsReasoningEffort = isDirectXaiReasoningEffortModel(model, resolvedBaseUrl);
+	} else {
+		const isGrok = provider === "xai" || baseUrl.includes("api.x.ai") || parseGrokGeneration(model.id) !== undefined;
+		supportsReasoningEffort = !isGrok || isDirectXaiReasoningEffortModel(model, resolvedBaseUrl);
+	}
+	return { thinkingFormat, supportsReasoningEffort };
 }
 
 /**
@@ -280,7 +379,8 @@ export function detectOpenAICompat(model: Model<"openai-completions">, resolvedB
 	const isGroqHost = provider === "groq" || baseUrl.includes("api.groq.com");
 	const isCopilotHost = provider === "github-copilot";
 	const isZenmuxHost = provider === "zenmux";
-	const hasAuditedReasoningEffortTransport = isAuditedOpenAIReasoningTransport(model, resolvedBaseUrl);
+	const hasAuditedReasoningEffortTransport =
+		(!baseUrl && (provider === "openai" || provider === "azure-openai")) || isAuditedHostname(hostname);
 	// Endpoints that MUST receive a single system block. MiniMax's OpenAI
 	// endpoint returns error 2013 on multiple system messages; Alibaba's
 	// Dashscope and Qwen Portal serve Qwen models whose chat template
