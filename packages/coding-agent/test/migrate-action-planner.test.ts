@@ -840,6 +840,31 @@ describe("planMigration — agents", () => {
 });
 
 describe("legacy agent repair regressions", () => {
+	test("duplicate destinations repair persisted protected identity regardless of candidate order", async () => {
+		const body = "\r\n  Customized prompt  \r\n<!-- keep this -->\r\n";
+		const content = `---\r\nname: executor\r\ndescription: custom\r\n---\r\n${body}`;
+		for (const names of [
+			["claude-code-executor", "executor"],
+			["executor", "claude-code-executor"],
+		]) {
+			await writeDestAgentContent("claude-code-executor", content);
+			const planned = await planMigration({
+				results: [result({ agentCandidates: names.map(name => agent(name)) })],
+				destinations: dest,
+				force: false,
+			});
+			expect(planned.actions.map(action => action.operation)).toEqual(["update", "skip"]);
+			expect(planned.actions[0].agent?.expectedContent).toBe(content);
+			expect(planned.actions[0].agent?.content.endsWith(`---\r\n${body}`)).toBe(true);
+			const executed = await executeActions(planned.actions, { project: true });
+			expect(executed.map(action => action.status)).toEqual(["updated", "skipped_exists"]);
+			const persisted = await fs.readFile(path.join(dest.agentsDir, "claude-code-executor.md"), "utf-8");
+			expect(persisted).toContain("name: claude-code-executor");
+			expect(persisted).toContain("description: custom");
+			expect(persisted.endsWith(`---\r\n${body}`)).toBe(true);
+		}
+	});
+
 	test("complete legacy header with an empty prompt is rejected", async () => {
 		for (const body of ["", " \n\t"]) {
 			const content = `---\nname: executor\ndescription: interrupted\n---\n${body}`;

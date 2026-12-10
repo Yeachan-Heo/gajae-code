@@ -959,7 +959,12 @@ export async function planMigration(input: PlanInput): Promise<PlanOutput> {
 					level: "off",
 				});
 				const existingName = typeof existingFrontmatter.name === "string" ? existingFrontmatter.name : "";
-				if (protectedNameBefore && PROTECTED_AGENT_NAMES.has(existingName.toLowerCase())) {
+				// The first candidate may already use the prefixed filename. Repair its
+				// persisted identity before a later protected candidate hits duplicate handling.
+				const legacyDestination = MIGRATE_SOURCES.some(
+					source => name.toLowerCase() === `${source}-${existingName}`.toLowerCase(),
+				);
+				if ((protectedNameBefore || legacyDestination) && PROTECTED_AGENT_NAMES.has(existingName.toLowerCase())) {
 					// Parse metadata strictly, but retain the body verbatim (including comments and whitespace).
 					const document = existingContent?.match(
 						/^(\uFEFF?---[ \t]*\r?\n)([\s\S]*?)(\r?\n---[ \t]*(?:\r?\n|$))([\s\S]*)$/,
