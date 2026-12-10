@@ -1803,14 +1803,14 @@ export class CommandController {
 	async #restartFromAudit(start: () => Promise<RestartFromAuditResult | undefined>): Promise<void> {
 		let result: RestartFromAuditResult | undefined;
 		const switched = await this.#runNewSessionFlow(undefined, "Restarted from audit", async () => {
-			const previousSessionId = this.ctx.session.sessionId;
+			const previousSessionId = this.ctx.session.sessionManager.getSessionId();
 			try {
 				result = await start();
 			} catch (error) {
 				const message = error instanceof Error ? error.message : String(error);
 				this.ctx.showError(`Restart from audit failed: ${operatorErrorMessage(error, message)}`);
 				// A failure after the switch still leaves the user in the new session; reset the UI for it.
-				return this.ctx.session.sessionId !== previousSessionId;
+				return this.ctx.session.sessionManager.getSessionId() !== previousSessionId;
 			}
 			if (result === undefined) this.ctx.showStatus("Restart from audit cancelled; current session is unchanged.");
 			return result !== undefined;

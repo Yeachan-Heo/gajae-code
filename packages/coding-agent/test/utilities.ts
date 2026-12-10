@@ -27,6 +27,8 @@ export interface TestSessionOptions {
 	systemPrompt?: string | string[];
 	/** Custom settings overrides */
 	settingsOverrides?: Record<string, unknown>;
+	/** Provider-facing session id, kept apart from the durable session-manager id as an SDK host may set it */
+	providerSessionId?: string;
 }
 
 /**
@@ -108,6 +110,7 @@ export async function createTestSession(options: TestSessionOptions = {}): Promi
 		sessionManager,
 		settings,
 		modelRegistry,
+		...(options.providerSessionId ? { providerSessionId: options.providerSessionId } : {}),
 	});
 
 	// Must subscribe to enable session persistence

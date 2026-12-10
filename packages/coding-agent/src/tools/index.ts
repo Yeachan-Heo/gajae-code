@@ -321,6 +321,13 @@ export interface ToolSession {
 	 * by its target's metadata.
 	 */
 	findSkipsSymlinks?: boolean;
+	/**
+	 * Recursive `find` and `search` read no ignore file (`.gitignore`, `.ignore`,
+	 * git excludes, the global excludes file): every walk runs as
+	 * `gitignore: false`, whatever the call asks. A workspace ignore file may be
+	 * a symlink to anything, and the walker opens it before any path check.
+	 */
+	skipIgnoreFiles?: boolean;
 	/** Process-local master capability injected into direct Bash children only. */
 	getMasterBashCapability?: () => string | undefined;
 	/** Stable master lineage identity used across session switches and branches. */

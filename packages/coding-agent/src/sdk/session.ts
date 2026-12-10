@@ -672,6 +672,8 @@ export interface CreateAgentSessionOptions {
 	bashRestrictionProfile?: BashRestrictionProfile;
 	/** `find` leaves symlinks out of its results instead of classifying them by their targets' metadata. */
 	findSkipsSymlinks?: boolean;
+	/** Recursive `find` and `search` read no ignore file; see `ToolSession.skipIgnoreFiles`. */
+	skipIgnoreFiles?: boolean;
 	/** Optional per-session restriction for goal tool operations. */
 	goalToolAllowedOps?: readonly ("create" | "get" | "complete" | "resume" | "drop" | "pause")[];
 	/** Optional per-session allowlist for tools exposed through search_tool_bm25. */
@@ -3591,6 +3593,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			bashAllowedPrefixes: options.bashAllowedPrefixes,
 			bashRestrictionProfile: options.bashRestrictionProfile,
 			findSkipsSymlinks: options.findSkipsSymlinks,
+			skipIgnoreFiles: options.skipIgnoreFiles,
 			goalToolAllowedOps: options.goalToolAllowedOps,
 			discoverableToolAllowedNames: options.discoverableToolAllowedNames,
 			getToolByName: name => session?.getToolByName(name),

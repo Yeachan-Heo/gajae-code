@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { Settings } from "../../src/config/settings";
 import { ExtensionRuntime, loadExtensionFromFactory } from "../../src/extensibility/extensions/loader";
 import { ExtensionRunner } from "../../src/extensibility/extensions/runner";
 import type { ExtensionAPI, ToolCallEvent, ToolCallEventResult } from "../../src/extensibility/extensions/types";
@@ -11,6 +12,7 @@ import { checkFreshAuditToolCall, freshAuditWorkspaceGuard } from "../../src/fre
 import { SessionManager } from "../../src/session/session-manager";
 import { FindTool } from "../../src/tools/find";
 import type { ToolSession } from "../../src/tools/index";
+import { SearchTool } from "../../src/tools/search";
 import { EventBus } from "../../src/utils/event-bus";
 
 const canSymlink = (() => {
@@ -71,6 +73,52 @@ describe("the audit's find", () => {
 		const old = new Date(Date.now() - 60_000);
 		fs.utimesSync(path.join(root, "src", "a.ts"), old, old);
 		expect(await findPaths(root, true, 1)).toEqual(["src/a.ts"]);
+	});
+});
+
+describe("the audit's recursive find and search", () => {
+	// The workspace's ignore files point outside it. Applied, they would hide `hidden.txt`; the walk must
+	// not open them at all (a UNC target would send credentials on Windows), so `hidden.txt` stays listed.
+	function linkIgnoreFiles(): void {
+		fs.writeFileSync(path.join(outside, "ignore-rules"), "hidden.txt\n");
+		fs.writeFileSync(path.join(root, "src", "hidden.txt"), "needle\n");
+		for (const name of [".gitignore", ".ignore"]) {
+			fs.symlinkSync(path.join(outside, "ignore-rules"), path.join(root, name));
+		}
+		fs.mkdirSync(path.join(root, ".git"));
+	}
+	function session(skipIgnoreFiles: boolean): ToolSession {
+		return {
+			cwd: root,
+			hasUI: false,
+			getSessionFile: () => null,
+			getSessionSpawns: () => "*",
+			settings: Settings.isolated({ "search.contextBefore": 0, "search.contextAfter": 0 }),
+			findSkipsSymlinks: true,
+			skipIgnoreFiles,
+		} as ToolSession;
+	}
+	async function found(skipIgnoreFiles: boolean): Promise<string[]> {
+		const result = await new FindTool(session(skipIgnoreFiles)).execute("find", { paths: ["src/**/*.txt"] });
+		return (result.details?.files ?? []).map(file => file.replaceAll("\\", "/"));
+	}
+	async function searched(skipIgnoreFiles: boolean): Promise<string> {
+		const result = await new SearchTool(session(skipIgnoreFiles)).execute("search", {
+			pattern: "needle",
+			paths: ["src"],
+			// The model asks for ignore rules explicitly; the audit session overrides it.
+			gitignore: true,
+		});
+		return result.content.map(part => (part.type === "text" ? part.text : "")).join("");
+	}
+
+	it.skipIf(!canSymlink)("apply no ignore file, even one the call asks for", async () => {
+		linkIgnoreFiles();
+		// Outside the audit the linked rules apply, which is the read the audit must not make.
+		expect(await found(false)).toEqual([]);
+		expect(await searched(false)).not.toContain("hidden.txt");
+		expect(await found(true)).toEqual(["src/hidden.txt"]);
+		expect(await searched(true)).toContain("hidden.txt");
 	});
 });
 

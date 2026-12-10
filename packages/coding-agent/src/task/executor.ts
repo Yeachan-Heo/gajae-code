@@ -451,6 +451,8 @@ export interface ExecutorOptions {
 	extensions?: ExtensionFactory[];
 	/** The child's `find` leaves symlinks out of its results instead of classifying them by their targets' metadata. */
 	findSkipsSymlinks?: boolean;
+	/** The child's recursive `find` and `search` read no ignore file; see `ToolSession.skipIgnoreFiles`. */
+	skipIgnoreFiles?: boolean;
 	/** Images attached to the initial task prompt. Ignored for resume and message runs. */
 	taskImages?: ImageContent[];
 	/**
@@ -2279,6 +2281,7 @@ export async function runSubprocessOnce(options: ExecutorOptions): Promise<Singl
 					agentRegistry,
 					...(options.extensions ? { extensions: options.extensions } : {}),
 					...(options.findSkipsSymlinks ? { findSkipsSymlinks: true } : {}),
+					...(options.skipIgnoreFiles ? { skipIgnoreFiles: true } : {}),
 					...(options.trustedPromptOnly
 						? { rules: [], disableExtensionDiscovery: true, loadGjcPlugins: false }
 						: {}),

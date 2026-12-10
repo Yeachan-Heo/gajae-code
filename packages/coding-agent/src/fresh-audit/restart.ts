@@ -17,6 +17,7 @@ import type { AgentSession } from "../session/agent-session";
 import {
 	assertFreshAuditSessionIdentity,
 	captureFreshAuditSessionIdentity,
+	durableSessionId,
 	type FreshAuditRecord,
 	freshAuditImageStore,
 	loadFreshAuditRecord,
@@ -143,7 +144,7 @@ function assertAuditRecordedHere(
 		if (data?.artifact === sourceArtifact && data.bundleHash === record.bundleHash) return data;
 	}
 	throw new Error(
-		`${sourceArtifact} is not an audit recorded on this session's current branch (session ${session.sessionId}); nothing was changed.`,
+		`${sourceArtifact} is not an audit recorded on this session's current branch (session ${durableSessionId(session)}); nothing was changed.`,
 	);
 }
 
@@ -433,7 +434,7 @@ async function restartFromAuditExclusive(
 			// session, or the new session is closed and its transcript does not hold it.
 			let pending = "";
 			if (intent) {
-				const closed = session.sessionId === previousSessionId;
+				const closed = durableSessionId(session) === previousSessionId;
 				const neverCommits = !seedSubmitted || (closed && !(await seedIsDurable(intent).catch(() => true)));
 				if (neverCommits) await abandonRestartCleanup(cwd, intent).catch(() => {});
 				else
@@ -446,7 +447,7 @@ async function restartFromAuditExclusive(
 	}
 
 	const outcome: SupersedeOutcome = intent
-		? (await completeRestartCleanup(cwd, intent, session.sessionId)).outcome
+		? (await completeRestartCleanup(cwd, intent, durableSessionId(session))).outcome
 		: { superseded: [], failed: [] };
 	const cleanup: FreshAuditRestartCleanup = { sourceSessionId: previousSessionId, sourceArtifact, ...outcome };
 	session.sessionManager.appendCustomEntry(FRESH_AUDIT_RESTART_CLEANUP_ENTRY_TYPE, cleanup);
@@ -463,7 +464,7 @@ async function restartFromAuditExclusive(
 		);
 	}
 	await session.sessionManager.flush();
-	return { previousSessionId, sessionId: session.sessionId, artifact, sourceArtifact, ...outcome };
+	return { previousSessionId, sessionId: durableSessionId(session), artifact, sourceArtifact, ...outcome };
 }
 
 /**

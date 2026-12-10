@@ -77,7 +77,8 @@ export const FRESH_AUDIT_OUTPUT_SCHEMA = {
  * `bash` because even read-only git commands run repository-configured
  * helpers (fsmonitor, diff drivers) and can lazily fetch from a remote.
  */
-export const FRESH_AUDIT_TOOLS: readonly string[] = ["read", "search", "find", "ast_grep", "yield"];
+// No `ast_grep`: its native scan always applies ignore files, which may be symlinks out of the workspace.
+export const FRESH_AUDIT_TOOLS: readonly string[] = ["read", "search", "find", "yield"];
 
 export interface FreshAuditRecord {
 	schema: typeof FRESH_AUDIT_RECORD_SCHEMA;
@@ -253,18 +254,27 @@ export interface FreshAuditSessionIdentity {
 	leafId: string | undefined;
 }
 
+/**
+ * The durable session-manager id. `session.sessionId` is the provider-facing id, which an SDK
+ * session may set apart; workflow state, restart cleanup, and seed provenance are keyed by this one.
+ */
+export function durableSessionId(session: AgentSession): string {
+	return session.sessionManager.getSessionId();
+}
+
 export function captureFreshAuditSessionIdentity(session: AgentSession): FreshAuditSessionIdentity {
 	return {
-		sessionId: session.sessionId,
+		sessionId: durableSessionId(session),
 		sessionFile: session.sessionFile,
 		leafId: session.sessionManager.getLeafEntry()?.id,
 	};
 }
 
 export function assertFreshAuditSessionIdentity(session: AgentSession, identity: FreshAuditSessionIdentity): void {
-	if (session.sessionId !== identity.sessionId || session.sessionFile !== identity.sessionFile) {
+	const sessionId = durableSessionId(session);
+	if (sessionId !== identity.sessionId || session.sessionFile !== identity.sessionFile) {
 		throw new Error(
-			`The session changed from ${identity.sessionId} to ${session.sessionId} during the fresh audit; nothing was persisted.`,
+			`The session changed from ${identity.sessionId} to ${sessionId} during the fresh audit; nothing was persisted.`,
 		);
 	}
 	// Later entries on the same branch are fine; navigating to another branch is not.
@@ -406,6 +416,8 @@ export async function runFreshAudit(
 		// The guard checks each path the critic names, not every entry a recursive find walks; a
 		// workspace symlink to a network share must not be stat'ed through.
 		findSkipsSymlinks: true,
+		// The walker opens ignore files (and the repository's and global ones) before any path check.
+		skipIgnoreFiles: true,
 		...(attachments.length > 0 ? { taskImages: attachments } : {}),
 		// A private registry keeps the critic out of the process-wide IRC roster, so no
 		// live agent (including the audited one) can message or list it.

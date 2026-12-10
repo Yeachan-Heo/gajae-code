@@ -289,7 +289,7 @@ describe("isolateCriticForPremiseAudit", () => {
 			source: "project",
 		};
 		const isolated = isolateCriticForPremiseAudit(override);
-		expect(isolated.tools).toEqual(["read", "search", "find", "ast_grep", "yield"]);
+		expect(isolated.tools).toEqual(["read", "search", "find", "yield"]);
 		expect(isolated.systemPrompt).toBe(PREMISE_AUDIT_SYSTEM_PROMPT);
 		expect(isolated.bashAllowedPrefixes).toBeUndefined();
 
@@ -659,7 +659,7 @@ describe("/fresh-audit runtime", () => {
 		expect(call.agent.source).toBe("bundled");
 		expect(call.agent.systemPrompt).toBe(PREMISE_AUDIT_SYSTEM_PROMPT);
 		expect(call.task).not.toContain("PROJECT_CRITIC_OVERRIDE");
-		expect(call.agent.tools).toEqual(["read", "search", "find", "ast_grep", "yield"]);
+		expect(call.agent.tools).toEqual(["read", "search", "find", "yield"]);
 		expect(call.contextFiles).toEqual([]);
 		expect(call.skills).toEqual([]);
 		expect(call.promptTemplates).toEqual([]);
@@ -1173,6 +1173,38 @@ describe("/fresh-audit runtime", () => {
 			]);
 		});
 	}
+
+	it("keys the restart by the durable session id when the provider-facing id differs", async () => {
+		const sdk = await createTestSession({ providerSessionId: "provider-facing-id" });
+		try {
+			sdk.sessionManager.appendMessage(userMsg("Make the export render the chart correctly"));
+			const cwd = sdk.sessionManager.getCwd();
+			const durableId = sdk.sessionManager.getSessionId();
+			expect(sdk.session.sessionId).toBe("provider-facing-id");
+			// Workflow state is keyed by the durable id, as `gjc ralplan` writes it for this session.
+			expect((await runNativeRalplanCommand(["--session-id", durableId, "a plan"], cwd)).status).toBe(0);
+			const audit = await runFreshAudit(sdk.session, {
+				runCritic: recordingRunner().runner,
+				resolveCritic: async () => forkAllowedCritic(),
+			});
+			expect(audit.record.sourceSessionId).toBe(durableId);
+
+			const restarted = await restartFromAudit(sdk.session, audit.record, audit.artifact);
+			expect(restarted?.previousSessionId).toBe(durableId);
+			expect(restarted?.sessionId).toBe(sdk.sessionManager.getSessionId());
+			expect(restarted?.sessionId).not.toBe(durableId);
+			expect(restarted?.failed).toEqual([]);
+			expect(restarted?.superseded).toEqual([expect.objectContaining({ skill: "ralplan", sessionId: durableId })]);
+			expect(listActiveSkills(await readVisibleSkillActiveState(cwd, durableId))).toEqual([]);
+			expect(await readRestartCleanupIntent(cwd, durableId)).toMatchObject({
+				status: "complete",
+				successorSessionId: restarted?.sessionId,
+				completedBy: restarted?.sessionId,
+			});
+		} finally {
+			await sdk.cleanup();
+		}
+	});
 
 	it("closes a run started by `gjc ralplan` itself, so a second restart finds nothing to close", async () => {
 		const audit = await runFreshAudit(ctx.session, {
@@ -2180,9 +2212,10 @@ describe("/fresh-audit through the real task executor", () => {
 		expect(child.agentRegistry).toBeInstanceOf(AgentRegistry);
 		expect(child.agentRegistry).not.toBe(AgentRegistry.global());
 		expect(child.findSkipsSymlinks).toBe(true);
+		expect(child.skipIgnoreFiles).toBe(true);
 		expect(child.toolNames).toBeDefined();
 		for (const tool of child.toolNames ?? []) {
-			expect(["read", "search", "find", "ast_grep", "yield"]).toContain(tool);
+			expect(["read", "search", "find", "yield"]).toContain(tool);
 		}
 		expect(child.toolNames).not.toContain("irc");
 		expect(child.toolNames).not.toContain("task");
