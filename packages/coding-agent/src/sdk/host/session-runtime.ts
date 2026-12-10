@@ -8278,6 +8278,17 @@ export function createSdkSessionRuntimeExtension(api: ExtensionAPI, options: Cre
 		const disposeWorkflowGate = ctx.workflowGate?.onGateEmitted?.(gate =>
 			runtime.emitEvent({ kind: "workflow_gate", payload: gate }),
 		);
+		// Ask admission and its live description consult the emitter, not the SDK
+		// transport. Hold one registration while this runtime has any responders.
+		let disposeAnswerChannel: (() => void) | undefined;
+		const disposeConnectionState = runtime.onConnectionStateChanged(() => {
+			if (runtime.hasRemoteGateAnswerChannel()) {
+				disposeAnswerChannel ??= ctx.workflowGate?.registerRemoteGateAnswerChannel?.();
+			} else {
+				disposeAnswerChannel?.();
+				disposeAnswerChannel = undefined;
+			}
+		});
 		// Every fold (steer, chord, auto-background timer, `bash.background`)
 		// publishes one replayable `bash_folded` frame; `runtime.jobs.list`
 		// `foldReason` remains the source of truth clients reconcile against after
@@ -8312,6 +8323,9 @@ export function createSdkSessionRuntimeExtension(api: ExtensionAPI, options: Cre
 			externalPermissions.dispose();
 			if (externalPermissionsEnabled) ctx.setSdkPermissionProvider?.(undefined);
 			disposeWorkflowGate?.();
+			disposeConnectionState();
+			disposeAnswerChannel?.();
+			disposeAnswerChannel = undefined;
 			disposeFold?.();
 			disposeStream?.();
 		};
