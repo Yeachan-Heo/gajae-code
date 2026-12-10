@@ -85,6 +85,36 @@ beforeEach(() => clearToolChoiceIncapabilityRegistryForTests());
 
 for (const api of ["google-generative-ai", "google-vertex"] as const) {
 	describe(`${api} streamed function arguments`, () => {
+		it.each([
+			{
+				fragments: [
+					{ jsonPath: "$.constructor", stringValue: "ordinary" },
+					{ jsonPath: "$['prototype']", numberValue: 7 },
+				],
+				expected: { constructor: "ordinary", prototype: 7 },
+			},
+			{
+				fragments: [{ jsonPath: "$.constructor{}" }, { jsonPath: "$['prototype'][]" }],
+				expected: { constructor: {}, prototype: [] },
+			},
+			{
+				fragments: [{ jsonPath: "$.constructor.prototype.polluted", boolValue: true }],
+				expected: { constructor: { prototype: { polluted: true } } },
+			},
+		])("preserves ordinary own constructor and prototype properties: $fragments", async ({ fragments, expected }) => {
+			const { stream } = openStream(
+				api,
+				createSseResponse([chunk({ functionCall: { name: "write", partialArgs: fragments } }), stop]),
+			);
+			const events = await collectEvents(stream);
+			expect((await stream.result()).stopReason).toBe("toolUse");
+			const calls = completedCalls(events);
+			expect(calls.map(call => call.arguments)).toEqual([expected]);
+			expect(Object.hasOwn(calls[0]!.arguments, "constructor")).toBe(true);
+			expect(Object.getPrototypeOf(calls[0]!.arguments)).toBe(Object.prototype);
+			expect(Object.hasOwn(Object.prototype, "polluted")).toBe(false);
+		});
+
 		it("replays captured todo container markers without losing nested operations", async () => {
 			const parts: Part[] = await Bun.file(
 				new URL("./fixtures/google-streamed-todo-containers.json", import.meta.url),
@@ -220,8 +250,6 @@ for (const api of ["google-generative-ai", "google-vertex"] as const) {
 				[{ jsonPath: "$[0]{}" }],
 				[{ jsonPath: "$.__proto__{}" }],
 				[{ jsonPath: '$["__pro\\u0074o__"][]' }],
-				[{ jsonPath: "$.constructor{}" }],
-				[{ jsonPath: "$['prototype'][]" }],
 				[{ jsonPath: `$${".a".repeat(129)}{}` }],
 				[{ jsonPath: "$.a[][]" }],
 				[{ jsonPath: "$.a{}{}" }],
@@ -885,8 +913,6 @@ for (const api of ["google-generative-ai", "google-vertex"] as const) {
 			"$.a trailing",
 			"$.__proto__.polluted",
 			'$["__pro\\u0074o__"].polluted',
-			"$.constructor.prototype.polluted",
-			"$['prototype']",
 			`$${".a".repeat(129)}`,
 		])("rejects unsafe or invalid path %s without exposing a tool call", async jsonPath => {
 			const { stream } = openStream(

@@ -14,14 +14,13 @@ export interface CompletedGoogleFunctionCall {
 }
 
 const MAX_PATH_DEPTH = 128;
-const unsafeKeys = new Set(["__proto__", "prototype", "constructor"]);
 
 function invalid(detail: string): never {
 	throw new Error(`Invalid Google function call: ${detail}`);
 }
 
 function safeKey(key: string): string {
-	if (unsafeKeys.has(key)) invalid("unsafe argument key");
+	if (key === "__proto__") invalid("unsafe argument key");
 	return key;
 }
 
@@ -185,7 +184,14 @@ function materialize(node: ArgumentNode): unknown {
 		return array;
 	}
 	const object: Record<string, unknown> = {};
-	for (const [key, child] of node.children) object[key] = materialize(child);
+	for (const [key, child] of node.children) {
+		Object.defineProperty(object, key, {
+			value: materialize(child),
+			enumerable: true,
+			writable: true,
+			configurable: true,
+		});
+	}
 	return object;
 }
 
