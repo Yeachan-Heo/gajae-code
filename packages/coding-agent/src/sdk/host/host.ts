@@ -1,15 +1,17 @@
 import { logger } from "@gajae-code/utils";
 import { AUTOROUTING_INACTIVE_WARNING } from "../../config/autorouting-contract";
 import { isFileLockAcquireTimeout } from "../../config/file-lock";
+import { findOperatorMessage } from "../../session/operator-error-message";
 import {
 	SecureLocalGrantReplayFence,
 	secureLocalFrameOperation,
 	verifySecureLocalFrame,
 } from "../secure-local-controls";
 import { redactBrokerRuntimeCapabilities, redactObservedRequestContent } from "./control/runtime-gate";
-import { type EventFrame, type EventReplayGap, SessionEventStream } from "./events";
+import { clearSessionOutboundRedact, type EventFrame, type EventReplayGap, SessionEventStream } from "./events";
 import { isAutoroutingInactive } from "./internal-autorouting-state";
 import { RESPONSE_CEILING_BYTES } from "./query/handlers";
+import { awaitHostRegistrationTestHold } from "./registration-test-hold";
 import { type ProviderLease, ReverseLeaseError, ReverseLeaseRuntime } from "./reverse-leases";
 import type { BrokerIndexWriter, HostEndpointAdapters, SdkFrame } from "./types";
 
@@ -131,6 +133,13 @@ export const AWAITING_INPUT_CAPABILITY = "awaiting_input_v1";
  */
 export const TURN_STREAM_CAPABILITY = "turn_stream";
 /**
+ * Opt-in capability for delta-oriented streaming clients (such as ACP): intermediate
+ * `message_update` frames carry a minimal message shell (`{ role, content: [], id?, timestamp? }`)
+ * without cumulative `message.content` or `assistantMessageEvent.partial` snapshots, while
+ * terminal `done`/`error` payloads, `message_end`, and tool events remain intact.
+ */
+export const TURN_STREAM_COMPACT_CAPABILITY = "turn_stream_compact_v1";
+/**
  * Capability used by notification adapters that observe a host without owning its
  * work: the connection does not count as demand for the host's lifetime.
  */
@@ -141,12 +150,15 @@ export const SESSION_HOST_OBSERVER_CAPABILITY = "session_host_observer_v1";
  * of every frame its positioned envelope already reached.
  */
 export const POSITIONED_NOTIFICATION_EFFECTS_CAPABILITY = "positioned_notification_effects_v1";
+export const CLIENT_PING_PONG_CAPABILITY = "client_ping_pong";
 export const CAP_GATED_FRAME_KINDS: ReadonlyMap<string, string> = new Map([
 	["tool_activity", TOOL_ACTIVITY_CAPABILITY],
 	["reasoning_summary", TOOL_ACTIVITY_CAPABILITY],
 	["awaiting_input", AWAITING_INPUT_CAPABILITY],
 ]);
 const EMPTY_CAPABILITIES: ReadonlySet<string> = new Set();
+/** Tracks active started hosts per sessionId so stopping one host clears shared redaction state only when no peer remains. */
+const activeHostsBySession = new Map<string, Set<SessionSdkHost>>();
 
 /** Keep live delivery and replay on one capability gate. */
 export function canDeliverSdkEvent(kind: string, capabilities: ReadonlySet<string> | undefined): boolean {
@@ -232,7 +244,9 @@ function errorFrame(connectionId: string, frame: SdkFrame, error: unknown): SdkF
 			: typeof candidate?.code === "string"
 				? candidate.code
 				: "internal";
-	const message = typeof candidate?.message === "string" ? candidate.message : "SDK host operation failed.";
+	const message =
+		findOperatorMessage(error) ??
+		(typeof candidate?.message === "string" ? candidate.message : "SDK host operation failed.");
 	if (frame.type === "control_request") {
 		return {
 			type: "control_response",
@@ -407,26 +421,31 @@ export class SessionSdkHost {
 	}
 
 	async #startHost(): Promise<"started"> {
-		// Allocate before emitting; an unavailable authority leaves the local
-		// generation unreserved until registration can reserve it exactly.
-		const floor = await this.#allocateGeneration();
-		this.#reportedActivityState = undefined;
-		this.events.restart(floor);
-		if (isAutoroutingInactive(this)) this.emitAutoroutingInactiveNotice();
-		if (this.#options.readiness !== "deferred") this.#publishReadiness();
-		else
-			this.emitEvent({
-				name: SESSION_PREPARED_EVENT,
-				sessionId: this.#options.sessionId,
-				generation: this.events.generation,
-			});
-		const disposer = this.#options.onFrame((connectionId, frame) => {
-			if (!secureLocalFrameOperation(frame)) this.#options.onFrameAdmitted?.(connectionId, frame);
-			void this.#onFrame(connectionId, frame);
-		});
-		this.#unsubscribe = typeof disposer === "function" ? disposer : undefined;
-		this.#started = true;
+		// Track ownership before the first await so a concurrent stop on an earlier host for
+		// the same session cannot clear the session redaction policy while this replacement
+		// is allocating its generation.
+		this.#trackActiveHost();
 		try {
+			// Allocate before emitting; an unavailable authority leaves the local
+			// generation unreserved until registration can reserve it exactly.
+			const floor = await this.#allocateGeneration();
+			this.#reportedActivityState = undefined;
+			this.events.restart(floor);
+			if (isAutoroutingInactive(this)) this.emitAutoroutingInactiveNotice();
+			if (this.#options.readiness !== "deferred") this.#publishReadiness();
+			else
+				this.emitEvent({
+					name: SESSION_PREPARED_EVENT,
+					sessionId: this.#options.sessionId,
+					generation: this.events.generation,
+				});
+			this.#started = true;
+			const disposer = this.#options.onFrame((connectionId, frame) => {
+				if (!this.#started || this.#stopping) return;
+				if (!secureLocalFrameOperation(frame)) this.#options.onFrameAdmitted?.(connectionId, frame);
+				void this.#onFrame(connectionId, frame);
+			});
+			this.#unsubscribe = typeof disposer === "function" ? disposer : undefined;
 			if (this.#registration) await this.#publishRegistration(this.#registration.writer);
 			void this.reportActivity("idle").catch(error =>
 				logger.warn(`sdk: initial idle activity checkpoint failed: ${String(error)}`),
@@ -436,6 +455,8 @@ export class SessionSdkHost {
 			this.#unsubscribe?.();
 			this.#unsubscribe = undefined;
 			this.#started = false;
+			this.events.latchOutboundRedact();
+			this.#releaseActiveHost();
 			throw error;
 		}
 	}
@@ -573,10 +594,12 @@ export class SessionSdkHost {
 		unregisterReason?: "detached_idle";
 	}): Promise<"stopped"> {
 		// Fence before the first await: everything after this point is teardown,
-		// and no in-flight activation may publish readiness across it.
+		// and no in-flight activation or retained frame callback may run across it.
 		this.#stopping = true;
 		this.#unsubscribe?.();
 		this.#unsubscribe = undefined;
+		this.events.latchOutboundRedact();
+		this.#releaseActiveHost();
 		if (this.#registration?.writer.unregister) {
 			try {
 				await this.#registration.writer.unregister({
@@ -603,7 +626,31 @@ export class SessionSdkHost {
 		return "stopped";
 	}
 
+	#trackActiveHost(): void {
+		const sessionId = this.#options.sessionId;
+		let hosts = activeHostsBySession.get(sessionId);
+		if (!hosts) {
+			hosts = new Set();
+			activeHostsBySession.set(sessionId, hosts);
+		}
+		hosts.add(this);
+	}
+
+	#releaseActiveHost(): void {
+		const sessionId = this.#options.sessionId;
+		const hosts = activeHostsBySession.get(sessionId);
+		if (!hosts?.delete(this)) return;
+		if (hosts.size === 0) {
+			activeHostsBySession.delete(sessionId);
+			clearSessionOutboundRedact(sessionId);
+		}
+	}
+
 	async registerWithBroker(writer: BrokerIndexWriter): Promise<void> {
+		// Test-only and inert (nothing awaited) unless the operator's environment sets it. A host
+		// stopped during the hold has `#started` false, so it publishes nothing below.
+		const testHold = awaitHostRegistrationTestHold(this.#options.sessionId);
+		if (testHold) await testHold;
 		this.#registration = { writer, generation: this.events.generation };
 		if (this.#started) await this.#publishRegistration(writer);
 		if (this.#started)
@@ -650,6 +697,7 @@ export class SessionSdkHost {
 	}
 
 	async #onFrame(connectionId: string, frame: SdkFrame): Promise<void> {
+		if (!this.#started || this.#stopping) return;
 		try {
 			if (frame.type === "query_request" && Object.hasOwn(frame, "operation")) {
 				await this.#send(connectionId, {
@@ -910,6 +958,14 @@ export class SessionSdkHost {
 							message: responseError.message,
 						});
 					}
+					break;
+				}
+				case "ping": {
+					if (typeof frame.nonce !== "string") {
+						this.handleMalformedFrame(connectionId, "ping nonce must be a string.");
+						break;
+					}
+					await this.#sendBestEffort(connectionId, { type: "pong", nonce: frame.nonce });
 					break;
 				}
 				default:

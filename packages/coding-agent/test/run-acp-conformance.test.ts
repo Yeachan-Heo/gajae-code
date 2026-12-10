@@ -1,9 +1,14 @@
 import { describe, expect, test } from "bun:test";
+import * as fs from "node:fs/promises";
+import * as os from "node:os";
 import * as path from "node:path";
 import {
 	ACP_CORE_V1_CASE_IDS,
 	ACPX_GIT_HEAD,
 	ACPX_VERSION,
+	AGENT_HOME_ENV,
+	agentDirProcesses,
+	type RunnerOptions,
 	runAcpConformance,
 	type UpstreamReport,
 } from "../scripts/run-acp-conformance";
@@ -22,6 +27,7 @@ function options(report: unknown): Parameters<typeof runAcpConformance>[0] {
 		runRunner: async () => {},
 		readReport: async () => report,
 		writeReport: async () => {},
+		closeAgentDirs: async () => {},
 	};
 }
 
@@ -103,4 +109,100 @@ describe("runAcpConformance", () => {
 		);
 		expect(written).toEqual(result);
 	});
+	test("runs the agent command under a temporary HOME, removed afterwards", async () => {
+		let home = "";
+		let existed = false;
+		await runAcpConformance({
+			...options(successfulReport()),
+			runRunner: async runner => {
+				home = runner.home;
+				existed = (await fs.stat(home)).isDirectory();
+			},
+		});
+		expect([existed, home === os.homedir(), path.dirname(home)]).toEqual([
+			true,
+			false,
+			await fs.realpath(os.tmpdir()),
+		]);
+		await expect(fs.stat(home)).rejects.toThrow();
+	});
+	test(`runs the agent command under ${AGENT_HOME_ENV} when set, and keeps it`, async () => {
+		const chosen = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-acp-conformance-test-home-"));
+		const previous = process.env[AGENT_HOME_ENV];
+		process.env[AGENT_HOME_ENV] = chosen;
+		try {
+			let home = "";
+			await runAcpConformance({
+				...options(successfulReport()),
+				runRunner: async runner => {
+					home = runner.home;
+				},
+			});
+			expect(home).toBe(chosen);
+			expect((await fs.stat(chosen)).isDirectory()).toBe(true);
+		} finally {
+			if (previous === undefined) delete process.env[AGENT_HOME_ENV];
+			else process.env[AGENT_HOME_ENV] = previous;
+			await fs.rm(chosen, { recursive: true, force: true });
+		}
+	});
+	test("closes the agent directories the agents recorded after the run, even when it fails", async () => {
+		let given: RunnerOptions | undefined;
+		let closed: { agentDirs: string; home: string; records: string[] } | undefined;
+		await expect(
+			runAcpConformance({
+				...options(successfulReport()),
+				runRunner: async runner => {
+					given = runner;
+					await Bun.write(path.join(runner.agentDirs, "gjc-acp-conformance-a"), "/tmp/a");
+					throw new Error("runner failed");
+				},
+				closeAgentDirs: async (agentDirs, home) => {
+					closed = { agentDirs, home, records: await fs.readdir(agentDirs) };
+				},
+			}),
+		).rejects.toThrow("runner failed");
+		if (!given) throw new Error("the runner never ran");
+		expect(closed).toEqual({ agentDirs: given.agentDirs, home: given.home, records: ["gjc-acp-conformance-a"] });
+		await expect(fs.stat(given.agentDirs)).rejects.toThrow();
+	});
+	test("stops only this user's broker and host drains of the agent directory", () => {
+		const dir = "/tmp/gjc-acp-conformance-abc";
+		const cli = "/usr/bin/bun --no-env-file /repo/packages/coding-agent/src/cli.ts";
+		const listing = [
+			`  101   501 ${cli} sdk broker-internal --agent-dir ${dir}`,
+			`  102   501 ${cli} sdk stderr-drain-internal --path ${dir}/sdk/lifecycle-spawn.1.log --max-bytes 9`,
+			`  103   501 ${cli} sdk broker-internal --agent-dir ${dir}-other`,
+			`  104   502 ${cli} sdk broker-internal --agent-dir ${dir}`,
+			`  105   501 tail -f ${dir}/sdk/lifecycle-spawn.1.log`,
+			`  106   501 ${cli} sdk session-host-internal`,
+			`  107   501 /usr/bin/vim ${dir}/sdk broker-internal --agent-dir ${dir}`,
+			// The same directory, resolved (macOS /var is /private/var).
+			`  108   501 ${cli} sdk broker-internal --agent-dir /private${dir}`,
+		].join("\n");
+		expect(agentDirProcesses(listing, [dir], 501)).toEqual([101, 102]);
+		expect(agentDirProcesses(listing, [dir, `/private${dir}`], 501)).toEqual([101, 102, 108]);
+	});
+	test("removes a recorded agent directory with no broker, and ignores a record outside the temp directory", async () => {
+		const agentDir = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-acp-conformance-"));
+		// Not directly under the temp directory, but still inside a test-cleanable root (CI's HOME is not).
+		const outsideParent = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-acp-conformance-test-parent-"));
+		const outside = path.join(outsideParent, "nested");
+		await fs.mkdir(outside);
+		const { closeAgentDirs: _stub, ...real } = options(successfulReport());
+		try {
+			await runAcpConformance({
+				...real,
+				runRunner: async runner => {
+					await Bun.write(path.join(runner.agentDirs, path.basename(agentDir)), agentDir);
+					await Bun.write(path.join(runner.agentDirs, "outside"), outside);
+				},
+			});
+			await expect(fs.stat(agentDir)).rejects.toThrow();
+			expect((await fs.stat(outside)).isDirectory()).toBe(true);
+		} finally {
+			await fs.rm(agentDir, { recursive: true, force: true });
+			await fs.rm(outsideParent, { recursive: true, force: true });
+		}
+	}, 60_000);
 });

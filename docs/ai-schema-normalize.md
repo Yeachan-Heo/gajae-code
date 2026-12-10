@@ -6,8 +6,8 @@ before tools are sent on the wire. All walkers live in
 `packages/ai/src/utils/schema/CONSTRAINTS.md`.
 
 There is no separate `strict-mode.ts` module any more — OpenAI strict-mode
-sanitization, OpenAI Responses `oneOf` rewriting, Google/Vertex/Gemini-CLI
-sanitization, Cloud Code Assist Anthropic sanitization, and MCP sanitization all
+sanitization, OpenAI Responses `oneOf` rewriting, Google/Vertex sanitization,
+Cloud Code Assist Anthropic sanitization, and MCP sanitization all
 share the same option-driven walk.
 
 ## Entry points
