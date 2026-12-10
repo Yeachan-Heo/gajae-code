@@ -576,6 +576,111 @@ test("an ask answer reaches the waiting turn before an earlier ordered control s
 	}
 });
 
+test.each([
+	[
+		"workflow.gate_answer",
+		"answerGate",
+		{ id: "gate-1", response: "approve", expectedSessionId: "session-1" },
+		"gate-1",
+	],
+	[
+		"workflow.plan_approve",
+		"approvePlan",
+		{ id: "plan-1", choice: "approve", expectedSessionId: "session-1" },
+		"plan-1",
+	],
+] as const)("%s reaches the waiting turn before an earlier ordered control settles", async (operationId, method, input, expectedId) => {
+	const setModel = OPERATIONS.find(row => row.sdkId === "model.set")!;
+	const gateOp = OPERATIONS.find(row => row.sdkId === operationId)!;
+	const entered = Promise.withResolvers<void>();
+	// The turn ends only once its pending workflow gate resolves, and model.set waits for the turn.
+	const turnEnded = Promise.withResolvers<void>();
+	const calls: string[] = [];
+	const surface = {
+		setModel: async () => {
+			entered.resolve();
+			await turnEnded.promise;
+			calls.push("model-set");
+			return { changed: true };
+		},
+		[method]: (id: string) => {
+			calls.push(`${operationId}:${id}`);
+			turnEnded.resolve();
+			return { status: "accepted" };
+		},
+	} as unknown as ControlSurface;
+	const pending = dispatchControl(surface, setModel, { ...request(setModel), input: { id: "provider/model" } });
+	await entered.promise;
+	const resolved = dispatchControl(surface, gateOp, { ...request(gateOp), input });
+	try {
+		await Bun.sleep(0);
+		expect(calls[0]).toBe(`${operationId}:${expectedId}`);
+		expect(await resolved).toMatchObject({ ok: true, result: { status: "accepted" } });
+		expect(await pending).toMatchObject({ ok: true, result: { changed: true } });
+		expect(calls).toEqual([`${operationId}:${expectedId}`, "model-set"]);
+	} finally {
+		turnEnded.resolve();
+		await Promise.all([pending, resolved]);
+	}
+});
+
+test.each([
+	[
+		"workflow.gate_answer",
+		"answerGate",
+		{ id: "gate-2", response: "approve", expectedSessionId: "session-1" },
+		"gate-2",
+	],
+	[
+		"workflow.plan_approve",
+		"approvePlan",
+		{ id: "plan-2", choice: "approve", expectedSessionId: "session-1" },
+		"plan-2",
+	],
+] as const)("%s bypasses a queued replacement barrier waiting behind an earlier ordered control", async (operationId, method, input, expectedId) => {
+	const setModel = OPERATIONS.find(row => row.sdkId === "model.set")!;
+	const replacement = OPERATIONS.find(row => row.sdkId === "turn.abort_and_prompt")!;
+	const gateOp = OPERATIONS.find(row => row.sdkId === operationId)!;
+	const entered = Promise.withResolvers<void>();
+	const turnEnded = Promise.withResolvers<void>();
+	const calls: string[] = [];
+	const surface = {
+		setModel: async () => {
+			entered.resolve();
+			await turnEnded.promise;
+			calls.push("model-set");
+			return { changed: true };
+		},
+		abortAndPrompt: () => {
+			calls.push("replacement");
+			return { replaced: true };
+		},
+		[method]: (id: string) => {
+			calls.push(`${operationId}:${id}`);
+			turnEnded.resolve();
+			return { status: "accepted" };
+		},
+	} as unknown as ControlSurface;
+	const pendingModel = dispatchControl(surface, setModel, { ...request(setModel), input: { id: "provider/model" } });
+	await entered.promise;
+	const pendingReplacement = dispatchControl(surface, replacement, {
+		...request(replacement),
+		input: { text: "next prompt" },
+	});
+	const resolved = dispatchControl(surface, gateOp, { ...request(gateOp), input });
+	try {
+		await Bun.sleep(0);
+		expect(calls[0]).toBe(`${operationId}:${expectedId}`);
+		expect(await resolved).toMatchObject({ ok: true, result: { status: "accepted" } });
+		expect(await pendingModel).toMatchObject({ ok: true, result: { changed: true } });
+		expect(await pendingReplacement).toMatchObject({ ok: true, result: { replaced: true } });
+		expect(calls).toEqual([`${operationId}:${expectedId}`, "model-set", "replacement"]);
+	} finally {
+		turnEnded.resolve();
+		await Promise.all([pendingModel, pendingReplacement, resolved]);
+	}
+});
+
 test("rejects malformed expected SDK run tokens before steering", async () => {
 	const steer = OPERATIONS.find(row => row.sdkId === "turn.steer")!;
 	let calls = 0;

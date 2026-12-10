@@ -1,5 +1,7 @@
+import type { AgentEvent } from "@gajae-code/agent-core";
+import type { AssistantMessage, ToolCall, ToolResultMessage } from "@gajae-code/ai/core";
 import type { AgentProgress, SubagentLifecyclePayload, SubagentProgressPayload } from "../task";
-import { TASK_SUBAGENT_LIFECYCLE_CHANNEL, TASK_SUBAGENT_PROGRESS_CHANNEL } from "../task";
+import { TASK_SUBAGENT_EVENT_CHANNEL, TASK_SUBAGENT_LIFECYCLE_CHANNEL, TASK_SUBAGENT_PROGRESS_CHANNEL } from "../task";
 import type { EventBus } from "../utils/event-bus";
 
 export interface ObservableSession {
@@ -8,11 +10,14 @@ export interface ObservableSession {
 	label: string;
 	agent?: string;
 	description?: string;
-	status: "active" | "completed" | "failed" | "aborted";
+	status: "active" | "paused" | "completed" | "failed" | "aborted";
 	sessionFile?: string;
 	lastUpdate: number;
 	/** Latest progress snapshot from the subagent executor */
 	progress?: AgentProgress;
+	/** One in-flight assistant slot; persistence owns completed messages and their entry ids. */
+	liveMessage?: AssistantMessage;
+	liveTools?: Map<string, { call: ToolCall; result?: ToolResultMessage }>;
 }
 
 const STATUS_MAP: Record<string, ObservableSession["status"]> = {
@@ -20,6 +25,7 @@ const STATUS_MAP: Record<string, ObservableSession["status"]> = {
 	completed: "completed",
 	failed: "failed",
 	aborted: "aborted",
+	paused: "paused",
 };
 
 export class SessionObserverRegistry {
@@ -87,6 +93,53 @@ export class SessionObserverRegistry {
 		this.#eventBusUnsubscribers = [];
 
 		this.#eventBusUnsubscribers.push(
+			eventBus.on(TASK_SUBAGENT_EVENT_CHANNEL, data => {
+				const { id, event } = data as { id?: string; event: AgentEvent };
+				const session = id ? this.#sessions.get(id) : undefined;
+				if (session?.status !== "active") return;
+				if (
+					(event.type === "message_start" || event.type === "message_update") &&
+					event.message.role === "assistant"
+				) {
+					session.liveMessage = event.message;
+				} else if (
+					(event.type === "message_end" && event.message.role === "assistant") ||
+					event.type === "agent_end"
+				) {
+					session.liveMessage = undefined;
+				} else if (event.type === "tool_execution_start" || event.type === "tool_execution_update") {
+					session.liveTools ??= new Map();
+					const tools = session.liveTools;
+					const tool: { call: ToolCall; result?: ToolResultMessage } = tools.get(event.toolCallId) ?? {
+						call: {
+							type: "toolCall" as const,
+							id: event.toolCallId,
+							name: event.toolName,
+							arguments: event.args,
+						},
+					};
+					if (event.type === "tool_execution_update") {
+						const result = event.partialResult as Pick<ToolResultMessage, "content" | "details"> | undefined;
+						if (Array.isArray(result?.content))
+							tool.result = {
+								role: "toolResult",
+								toolCallId: event.toolCallId,
+								toolName: event.toolName,
+								content: result.content,
+								details: result.details,
+								isError: false,
+								timestamp: 0,
+							};
+					}
+					tools.set(event.toolCallId, tool);
+				} else if (event.type === "tool_execution_end") session.liveTools?.delete(event.toolCallId);
+				else return;
+				if (event.type === "agent_end") session.liveTools?.clear();
+				this.#notifyListeners();
+			}),
+		);
+
+		this.#eventBusUnsubscribers.push(
 			eventBus.on(TASK_SUBAGENT_LIFECYCLE_CHANNEL, data => {
 				const payload = data as SubagentLifecyclePayload;
 				const status = STATUS_MAP[payload.status];
@@ -95,6 +148,10 @@ export class SessionObserverRegistry {
 				const existing = this.#sessions.get(payload.id);
 				if (existing) {
 					existing.status = status;
+					if (status !== "active") {
+						existing.liveMessage = undefined;
+						existing.liveTools?.clear();
+					}
 					existing.lastUpdate = Date.now();
 					if (payload.description) existing.description = payload.description;
 					if (payload.sessionFile) existing.sessionFile = payload.sessionFile;
