@@ -40,7 +40,7 @@ import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "..
 import { tagSdkLifecycleObserver } from "../../extensibility/extensions/function-hooks-internal";
 import type { AgentEndEvent } from "../../extensibility/shared-events";
 import { normalizeGoal } from "../../goals/state";
-import { toAgentWireEventPayload } from "../../modes/shared/agent-wire/event-envelope";
+import { toAgentWireEventPayload, toCompactTurnStreamEventPayload } from "../../modes/shared/agent-wire/event-envelope";
 import type { AgentSessionEvent, QueuedRunStartFailure } from "../../session/agent-session";
 import type { SdkRunCapability } from "../../session/sdk-run-capability";
 import {
@@ -138,7 +138,12 @@ import {
 	hasBrokerRuntimeAbortCapability,
 } from "./control/runtime-gate";
 import { ExternalPermissionRuntime } from "./external-permissions";
-import { SessionSdkHost, type SessionSdkHostOptions, TURN_STREAM_CAPABILITY } from "./host";
+import {
+	SessionSdkHost,
+	type SessionSdkHostOptions,
+	TURN_STREAM_CAPABILITY,
+	TURN_STREAM_COMPACT_CAPABILITY,
+} from "./host";
 import { clearAutoroutingInactive, isAutoroutingInactive, markAutoroutingInactive } from "./internal-autorouting-state";
 import { PromptImageUploadStore, retirePromptImageReservation } from "./prompt-image-upload";
 import { CursorRegistry, QueryHandlers, RevisionStore, type SessionSurface } from "./query";
@@ -691,6 +696,11 @@ export class SessionSdkSessionRuntime {
 		}
 	}
 
+	/** Whether a connection negotiated a specific capability. */
+	hasConnectionCapability(connectionId: string, capability: string): boolean {
+		return this.#connectionCapabilitiesProvider(connectionId)?.has(capability) === true;
+	}
+
 	/** Snapshot connections that negotiated every capability in the requirement set. */
 	connectionIdsWithCapabilities(required: readonly string[]): string[] {
 		return [...this.#connectionIds].flatMap(connectionId => {
@@ -700,15 +710,9 @@ export class SessionSdkSessionRuntime {
 				: [];
 		});
 	}
-	/** Deliver a non-replayable frame to connections with an explicit capability intersection. */
-	sendFrameToCapabilities(
-		required: readonly string[],
-		frame: SdkFrame,
-		excluding: ReadonlySet<string> = new Set(),
-	): void {
-		const recipients = this.connectionIdsWithCapabilities(required).filter(
-			connectionId => !excluding.has(connectionId),
-		);
+
+	/** Deliver a non-replayable frame to specific connections, serializing once across 2+ recipients. */
+	sendFrameToConnections(recipients: readonly string[], frame: SdkFrame): void {
 		if (recipients.length < 2 || !this.transport.sendSerializedFrame) {
 			for (const connectionId of recipients) this.sendFrameTo(connectionId, frame);
 			return;
@@ -727,6 +731,18 @@ export class SessionSdkSessionRuntime {
 				// A dead connection is reaped by the transport's own close handling.
 			}
 		}
+	}
+
+	/** Deliver a non-replayable frame to connections with an explicit capability intersection. */
+	sendFrameToCapabilities(
+		required: readonly string[],
+		frame: SdkFrame,
+		excluding: ReadonlySet<string> = new Set(),
+	): void {
+		const recipients = this.connectionIdsWithCapabilities(required).filter(
+			connectionId => !excluding.has(connectionId),
+		);
+		this.sendFrameToConnections(recipients, frame);
 	}
 
 	publish(frame: SdkFrame): void {
@@ -2931,6 +2947,35 @@ export function createSdkSurfaceFactory(
 	};
 }
 
+const workflowGateTransactions = new WeakMap<object, Map<string, Promise<void>>>();
+
+async function withWorkflowGateTransaction<T>(
+	workflowGate: object,
+	gateId: string,
+	work: () => Promise<T>,
+): Promise<T> {
+	let chains = workflowGateTransactions.get(workflowGate);
+	if (!chains) {
+		chains = new Map();
+		workflowGateTransactions.set(workflowGate, chains);
+	}
+	const previous = chains.get(gateId) ?? Promise.resolve();
+	const run = previous.then(work, work);
+	const tail = run.then(
+		() => undefined,
+		() => undefined,
+	);
+	chains.set(gateId, tail);
+	try {
+		return await run;
+	} finally {
+		if (chains.get(gateId) === tail) {
+			chains.delete(gateId);
+			if (chains.size === 0) workflowGateTransactions.delete(workflowGate);
+		}
+	}
+}
+
 async function resolveSdkWorkflowGate(
 	ctx: ExtensionContext,
 	operation: "workflow.gate_answer" | "workflow.plan_approve",
@@ -2946,57 +2991,71 @@ async function resolveSdkWorkflowGate(
 		throw Object.assign(new Error("Workflow gate session does not match this endpoint."), { code: "resource_gone" });
 	if (expectedSessionId === undefined) logger.warn("workflow_control_missing_expected_session_id", { operation });
 	const workflowGate = ctx.workflowGate;
+	const resolveGate = workflowGate?.resolveGate;
+	const recoverAcceptedGates = workflowGate?.recoverAcceptedGates;
+	const lookupCompletedResolution = workflowGate?.lookupCompletedResolution;
+	const prepareTerminalization = workflowGate?.prepareTerminalization;
+	const clearPreparedTerminalization = workflowGate?.clearPreparedTerminalization;
 	if (
-		typeof workflowGate?.resolveGate !== "function" ||
-		typeof workflowGate.recoverAcceptedGates !== "function" ||
-		typeof workflowGate.lookupCompletedResolution !== "function" ||
-		typeof workflowGate.prepareTerminalization !== "function" ||
-		typeof workflowGate.clearPreparedTerminalization !== "function"
+		!workflowGate ||
+		typeof resolveGate !== "function" ||
+		typeof recoverAcceptedGates !== "function" ||
+		typeof lookupCompletedResolution !== "function" ||
+		typeof prepareTerminalization !== "function" ||
+		typeof clearPreparedTerminalization !== "function"
 	)
 		throw Object.assign(new Error("Workflow gates are unavailable for this session."), { code: "resource_gone" });
 	const response = { gate_id: id, answer, idempotency_key: idempotencyKey };
-	const completed = workflowGate.lookupCompletedResolution(response);
-	if (completed.kind === "completed") return completed.resolution;
-	if (completed.kind === "accepted_incomplete") {
-		try {
-			await workflowGate.recoverAcceptedGates();
-		} catch {
-			throw Object.assign(new Error("Workflow gate resolution outcome is uncertain."), {
-				code: "terminal_uncertain",
-			});
-		}
-		const recovered = workflowGate.lookupCompletedResolution(response);
-		if (recovered.kind === "completed") return recovered.resolution;
-		throw Object.assign(new Error("Workflow gate resolution outcome is uncertain."), { code: "terminal_uncertain" });
-	}
-	if (!workflowGate.prepareTerminalization(id, "not_published"))
-		throw Object.assign(new Error("Workflow gate is no longer answerable."), { code: "resource_gone" });
-	try {
-		const resolution = await workflowGate.resolveGate(response);
-		if ((resolution as { status?: unknown }).status === "rejected") workflowGate.clearPreparedTerminalization(id);
-		return resolution;
-	} catch (error) {
-		const completedAfterFailure = workflowGate.lookupCompletedResolution(response);
-		if (completedAfterFailure.kind === "completed") return completedAfterFailure.resolution;
-		if (completedAfterFailure.kind === "accepted_incomplete") {
+	return await withWorkflowGateTransaction(workflowGate, id, async () => {
+		if (!canResolve())
+			throw Object.assign(new Error("Workflow gate is no longer answerable."), { code: "resource_gone" });
+		const completed = lookupCompletedResolution.call(workflowGate, response);
+		if (completed.kind === "completed") return completed.resolution;
+		if (completed.kind === "accepted_incomplete") {
 			try {
-				await workflowGate.recoverAcceptedGates();
+				await recoverAcceptedGates.call(workflowGate);
 			} catch {
 				throw Object.assign(new Error("Workflow gate resolution outcome is uncertain."), {
 					code: "terminal_uncertain",
 				});
 			}
-			const recovered = workflowGate.lookupCompletedResolution(response);
+			const recovered = lookupCompletedResolution.call(workflowGate, response);
 			if (recovered.kind === "completed") return recovered.resolution;
 			throw Object.assign(new Error("Workflow gate resolution outcome is uncertain."), {
 				code: "terminal_uncertain",
 			});
 		}
-		const stillPending = workflowGate.listPendingGates?.().some(gate => gate.gate_id === id) === true;
-		if (stillPending) workflowGate.clearPreparedTerminalization(id);
-		else workflowGate.quarantineGate?.(id);
-		throw error;
-	}
+		const proofOwner = {};
+		if (!prepareTerminalization.call(workflowGate, id, "not_published", proofOwner))
+			throw Object.assign(new Error("Workflow gate is no longer answerable."), { code: "resource_gone" });
+		try {
+			const resolution = await resolveGate.call(workflowGate, response);
+			if ((resolution as { status?: unknown }).status === "rejected")
+				clearPreparedTerminalization.call(workflowGate, id, proofOwner);
+			return resolution;
+		} catch (error) {
+			const completedAfterFailure = lookupCompletedResolution.call(workflowGate, response);
+			if (completedAfterFailure.kind === "completed") return completedAfterFailure.resolution;
+			if (completedAfterFailure.kind === "accepted_incomplete") {
+				try {
+					await recoverAcceptedGates.call(workflowGate);
+				} catch {
+					throw Object.assign(new Error("Workflow gate resolution outcome is uncertain."), {
+						code: "terminal_uncertain",
+					});
+				}
+				const recovered = lookupCompletedResolution.call(workflowGate, response);
+				if (recovered.kind === "completed") return recovered.resolution;
+				throw Object.assign(new Error("Workflow gate resolution outcome is uncertain."), {
+					code: "terminal_uncertain",
+				});
+			}
+			const stillPending = workflowGate.listPendingGates?.().some(gate => gate.gate_id === id) === true;
+			if (stillPending) clearPreparedTerminalization.call(workflowGate, id, proofOwner);
+			else workflowGate.quarantineGate?.(id);
+			throw error;
+		}
+	});
 }
 
 /** Compound failure-plus-terminal recovery intent for a rejected submission:
@@ -5994,15 +6053,28 @@ export function createSdkSessionRuntimeExtension(api: ExtensionAPI, options: Cre
 		invocations: ReadonlyArray<{ correlation: InvocationCorrelation; connectionId: string | undefined }>,
 	): void => {
 		try {
-			const payload = toAgentWireEventPayload(event);
+			const isMessageUpdate = event.type === "message_update";
+			let fullPayload: ReturnType<typeof toAgentWireEventPayload> | undefined;
+			let compactPayload: ReturnType<typeof toCompactTurnStreamEventPayload> | undefined;
+			const getFullPayload = (): ReturnType<typeof toAgentWireEventPayload> => {
+				if (fullPayload === undefined) fullPayload = toAgentWireEventPayload(event);
+				return fullPayload;
+			};
+			const getCompactPayload = (): ReturnType<typeof toCompactTurnStreamEventPayload> => {
+				if (compactPayload === undefined) compactPayload = toCompactTurnStreamEventPayload(event);
+				return compactPayload;
+			};
 			const delivered = new Set<string>();
 			for (const invocation of invocations) {
 				if (invocation.connectionId === undefined) continue;
 				delivered.add(invocation.connectionId);
+				const wantsCompact =
+					isMessageUpdate &&
+					current.runtime.hasConnectionCapability(invocation.connectionId, TURN_STREAM_COMPACT_CAPABILITY);
 				current.runtime.sendFrameTo(invocation.connectionId, {
 					type: "event",
 					kind: event.type,
-					payload,
+					payload: wantsCompact ? getCompactPayload() : getFullPayload(),
 					...invocation.correlation,
 				});
 			}
@@ -6011,11 +6083,41 @@ export function createSdkSessionRuntimeExtension(api: ExtensionAPI, options: Cre
 			// so give it the same live content frames without inventing a submitter
 			// correlation. Whether it also counts as demand is the observer capability's
 			// concern, not delivery's.
-			current.runtime.sendFrameToCapabilities(
-				[TURN_STREAM_CAPABILITY],
-				{ type: "event", kind: event.type, payload },
-				delivered,
-			);
+			const observers = current.runtime
+				.connectionIdsWithCapabilities([TURN_STREAM_CAPABILITY])
+				.filter(connectionId => !delivered.has(connectionId));
+			if (observers.length === 0) return;
+			if (!isMessageUpdate) {
+				current.runtime.sendFrameToConnections(observers, {
+					type: "event",
+					kind: event.type,
+					payload: getFullPayload(),
+				});
+				return;
+			}
+			const compactObservers: string[] = [];
+			const legacyObservers: string[] = [];
+			for (const connectionId of observers) {
+				if (current.runtime.hasConnectionCapability(connectionId, TURN_STREAM_COMPACT_CAPABILITY)) {
+					compactObservers.push(connectionId);
+				} else {
+					legacyObservers.push(connectionId);
+				}
+			}
+			if (compactObservers.length > 0) {
+				current.runtime.sendFrameToConnections(compactObservers, {
+					type: "event",
+					kind: event.type,
+					payload: getCompactPayload(),
+				});
+			}
+			if (legacyObservers.length > 0) {
+				current.runtime.sendFrameToConnections(legacyObservers, {
+					type: "event",
+					kind: event.type,
+					payload: getFullPayload(),
+				});
+			}
 		} catch {
 			// Streamed content is best-effort; the turn producing it is authoritative.
 		}
