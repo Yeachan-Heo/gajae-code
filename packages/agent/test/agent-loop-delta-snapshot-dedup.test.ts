@@ -2,7 +2,8 @@ import { describe, expect, it, spyOn } from "bun:test";
 import type { AssistantMessage, AssistantMessageEvent, Message } from "@gajae-code/ai";
 import { createMockModel } from "@gajae-code/ai/providers/mock";
 import { AssistantMessageEventStream } from "@gajae-code/ai/utils/event-stream";
-import { agentLoop, managedSnapshotJsonByteLength } from "../src/agent-loop";
+import { Agent } from "../src/agent";
+import { agentLoop, agentLoopContinue, managedSnapshotJsonByteLength } from "../src/agent-loop";
 import { createUserMessage } from "./helpers";
 
 function createMutableStreamingAssistant(model: ReturnType<typeof createMockModel>, text: string): AssistantMessage {
@@ -441,5 +442,145 @@ describe("agent-loop streaming delta snapshot deduplication", () => {
 			if (prevCap === undefined) delete process.env.GJC_FALLBACK_MAX_STAGED_BYTES;
 			else process.env.GJC_FALLBACK_MAX_STAGED_BYTES = prevCap;
 		}
+	});
+
+	it("isolates staged agentLoopContinue start and update shells from caller context.messages mutation", async () => {
+		const model = createMockModel();
+		const stream = new AssistantMessageEventStream();
+		const callerMessages: Message[] = [createUserMessage("continue please")];
+		let step = 0;
+
+		(stream as unknown as { [Symbol.asyncIterator]: () => AsyncIterator<AssistantMessageEvent> })[
+			Symbol.asyncIterator
+		] = () => ({
+			async next() {
+				if (step === 0) {
+					step++;
+					return {
+						done: false,
+						value: { type: "start", partial: createMutableStreamingAssistant(model, "start") },
+					};
+				}
+				if (step === 1) {
+					step++;
+					// While the provider is paused, mutate any appended element in the caller's array.
+					for (const msg of callerMessages) {
+						if (msg.role === "assistant" && Array.isArray(msg.content) && msg.content[0]?.type === "text") {
+							msg.content[0].text = "TAMPERED_BY_CALLER_CONTEXT_ARRAY";
+						}
+					}
+					return {
+						done: false,
+						value: {
+							type: "text_delta",
+							contentIndex: 0,
+							delta: "-ok",
+							partial: createMutableStreamingAssistant(model, "start-ok"),
+						},
+					};
+				}
+				if (step === 2) {
+					step++;
+					const finalMsg = createMutableStreamingAssistant(model, "start-ok");
+					stream.end(finalMsg);
+					return { done: false, value: { type: "done", reason: "stop", message: finalMsg } };
+				}
+				return { done: true, value: undefined };
+			},
+		});
+
+		let startText = "";
+		let updateText = "";
+		for await (const event of agentLoopContinue(
+			{ systemPrompt: [], messages: callerMessages, tools: [] },
+			{
+				model,
+				fallbackManaged: true,
+				convertToLlm: messages => messages as Message[],
+			},
+			undefined,
+			() => stream,
+		)) {
+			if (event.type === "message_start" && event.message.role === "assistant") {
+				const block = event.message.content[0];
+				if (block?.type === "text") startText = block.text;
+			} else if (event.type === "message_update" && event.message.role === "assistant") {
+				const block = event.message.content[0];
+				if (block?.type === "text") updateText = block.text;
+			}
+		}
+
+		expect(callerMessages).toHaveLength(1);
+		expect(startText).toBe("start");
+		expect(updateText).toBe("start-ok");
+	});
+
+	it("omits the no-op onAssistantMessageEvent wrapper in Agent when no user callback is configured", async () => {
+		const model = createMockModel();
+		const runAgent = async (
+			onAssistantMessageEvent?: (message: AssistantMessage, event: AssistantMessageEvent) => void,
+		) => {
+			const stream = new AssistantMessageEventStream();
+			const deltaCount = 12;
+			let step = 0;
+			let text = "";
+			(stream as unknown as { [Symbol.asyncIterator]: () => AsyncIterator<AssistantMessageEvent> })[
+				Symbol.asyncIterator
+			] = () => ({
+				async next() {
+					if (step === 0) {
+						step++;
+						return { done: false, value: { type: "start", partial: createMutableStreamingAssistant(model, "") } };
+					}
+					if (step <= deltaCount) {
+						const delta = `d${step}-`;
+						text += delta;
+						step++;
+						return {
+							done: false,
+							value: {
+								type: "text_delta",
+								contentIndex: 0,
+								delta,
+								partial: createMutableStreamingAssistant(model, text),
+							},
+						};
+					}
+					if (step === deltaCount + 1) {
+						step++;
+						const finalMsg = createMutableStreamingAssistant(model, text);
+						stream.end(finalMsg);
+						return { done: false, value: { type: "done", reason: "stop", message: finalMsg } };
+					}
+					return { done: true, value: undefined };
+				},
+			});
+
+			const agent = new Agent({
+				initialState: { model, systemPrompt: [], tools: [], messages: [] },
+				streamFn: () => stream,
+				onAssistantMessageEvent,
+			});
+			const updateEvents: Array<{ message: AssistantMessage; partial?: AssistantMessage }> = [];
+			agent.subscribe(event => {
+				if (event.type === "message_update" && event.message.role === "assistant") {
+					const partial =
+						"partial" in event.assistantMessageEvent ? event.assistantMessageEvent.partial : undefined;
+					updateEvents.push({ message: event.message, partial });
+				}
+			});
+			await agent.prompt("hello");
+			return updateEvents;
+		};
+
+		const withoutCallback = await runAgent(undefined);
+		expect(withoutCallback).toHaveLength(12);
+
+		const seenByCallback: AssistantMessage[] = [];
+		const withCallback = await runAgent(msg => {
+			seenByCallback.push(msg);
+		});
+		expect(withCallback).toHaveLength(12);
+		expect(seenByCallback).toHaveLength(12);
 	});
 });

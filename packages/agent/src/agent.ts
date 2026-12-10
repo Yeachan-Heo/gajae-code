@@ -2333,10 +2333,12 @@ export class Agent {
 						return result;
 					}
 				: undefined,
-			onAssistantMessageEvent: (message, event) => {
-				if (this.#activeRunId !== runId) return;
-				this.#onAssistantMessageEvent?.(message, event);
-			},
+			onAssistantMessageEvent: this.#onAssistantMessageEvent
+				? (message, event) => {
+						if (this.#activeRunId !== runId) return;
+						this.#onAssistantMessageEvent?.(message, event);
+					}
+				: undefined,
 			onProvisionalAssistantMessageEvent: (message, event) => {
 				if (this.#activeRunId !== runId) return false;
 				this.#state.streamMessage = message;

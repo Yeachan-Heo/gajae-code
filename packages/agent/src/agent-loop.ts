@@ -1227,7 +1227,7 @@ export function agentLoopContinue(
 
 	(async () => {
 		const newMessages: AgentMessage[] = [];
-		const currentContext: AgentContext = { ...context };
+		const currentContext: AgentContext = { ...context, messages: [...context.messages] };
 		// Allocate before constructing the provisional transaction so every first turn
 		// has one stable scope for lifecycle events, transform hooks, and transport.
 		const scope = initialScope ?? config.initialScope ?? config.attemptMinter?.mint("main");
