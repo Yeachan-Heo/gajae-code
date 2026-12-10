@@ -8471,6 +8471,10 @@ export class AgentSession {
 	getAgentId(): string | undefined {
 		return this.#agentId;
 	}
+	/** The manager belonging to this session, never another session's global instance. */
+	getAsyncJobManager(): AsyncJobManager | undefined {
+		return this.#ownedAsyncJobManager;
+	}
 	get isDisposed(): boolean {
 		return this.#isDisposed;
 	}

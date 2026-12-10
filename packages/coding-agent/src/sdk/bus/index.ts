@@ -67,7 +67,7 @@ import {
 } from "../../config/settings";
 import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "../../extensibility/extensions";
 import { INTERACTIVE_SELECTOR_RESUME_ORIGIN } from "../../extensibility/shared-events";
-import { toAgentWireEventPayload } from "../../modes/shared/agent-wire/event-envelope";
+import { toAgentWireEventPayload, toCompactTurnStreamEventPayload } from "../../modes/shared/agent-wire/event-envelope";
 import {
 	NotificationGatePolicyChangedError,
 	type WorkflowGateEmitter,
@@ -128,6 +128,7 @@ import {
 	SessionSdkSessionRuntime,
 	shouldHostSdk,
 	TURN_STREAM_CAPABILITY,
+	TURN_STREAM_COMPACT_CAPABILITY,
 	verifyMasterCapabilityFrame,
 } from "../host";
 import {
@@ -6373,7 +6374,9 @@ export function createNotificationsExtension(
 			)
 				correlations.unshift(root);
 			const owners = new Set<string>();
+			const isMessageUpdate = event.type === "message_update";
 			let payload: ReturnType<typeof toAgentWireEventPayload> | undefined;
+			let compactPayload: ReturnType<typeof toCompactTurnStreamEventPayload> | undefined;
 			for (const correlation of correlations) {
 				// Renewal is attributed exactly like the correlated delivery below.
 				renewPromptDeadline(correlation, event);
@@ -6381,11 +6384,23 @@ export function createNotificationsExtension(
 				const submission = promptSubmissions.get(promptSubmissionKey(correlation));
 				if (!submission || submission.abandoned) continue;
 				owners.add(submission.connectionId);
-				payload ??= toAgentWireEventPayload(event);
+				const wantsCompact =
+					isMessageUpdate &&
+					sdkRuntime?.hasConnectionCapability(submission.connectionId, TURN_STREAM_COMPACT_CAPABILITY) === true;
+				let framePayload:
+					| ReturnType<typeof toAgentWireEventPayload>
+					| ReturnType<typeof toCompactTurnStreamEventPayload>;
+				if (wantsCompact) {
+					compactPayload ??= toCompactTurnStreamEventPayload(event);
+					framePayload = compactPayload;
+				} else {
+					payload ??= toAgentWireEventPayload(event);
+					framePayload = payload;
+				}
 				const frame = {
 					type: "event",
 					kind: event.type,
-					payload,
+					payload: framePayload,
 					...correlation,
 				};
 				if (!submission.acknowledged) {
@@ -6400,20 +6415,44 @@ export function createNotificationsExtension(
 			// intact, and off the durable lifecycle replay ring, like owner content.
 			if (sdkRuntime) {
 				try {
-					const hasObserver = sdkRuntime
+					const observers = sdkRuntime
 						.connectionIdsWithCapabilities([TURN_STREAM_CAPABILITY])
-						.some(connectionId => !owners.has(connectionId));
-					if (hasObserver) {
-						payload ??= toAgentWireEventPayload(event);
-						sdkRuntime.sendFrameToCapabilities(
-							[TURN_STREAM_CAPABILITY],
-							{
+						.filter(connectionId => !owners.has(connectionId));
+					if (observers.length > 0) {
+						if (!isMessageUpdate) {
+							payload ??= toAgentWireEventPayload(event);
+							sdkRuntime.sendFrameToConnections(observers, {
 								type: "event",
 								kind: event.type,
 								payload,
-							},
-							owners,
-						);
+							});
+						} else {
+							const compactObservers: string[] = [];
+							const legacyObservers: string[] = [];
+							for (const connectionId of observers) {
+								if (sdkRuntime.hasConnectionCapability(connectionId, TURN_STREAM_COMPACT_CAPABILITY)) {
+									compactObservers.push(connectionId);
+								} else {
+									legacyObservers.push(connectionId);
+								}
+							}
+							if (compactObservers.length > 0) {
+								compactPayload ??= toCompactTurnStreamEventPayload(event);
+								sdkRuntime.sendFrameToConnections(compactObservers, {
+									type: "event",
+									kind: event.type,
+									payload: compactPayload,
+								});
+							}
+							if (legacyObservers.length > 0) {
+								payload ??= toAgentWireEventPayload(event);
+								sdkRuntime.sendFrameToConnections(legacyObservers, {
+									type: "event",
+									kind: event.type,
+									payload,
+								});
+							}
+						}
 					}
 				} catch {
 					// Content delivery is best-effort and must not interrupt execution.

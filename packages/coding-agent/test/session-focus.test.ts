@@ -1,0 +1,207 @@
+import { beforeAll, describe, expect, test } from "bun:test";
+import * as fs from "node:fs/promises";
+import * as os from "node:os";
+import * as path from "node:path";
+import type { AgentEvent } from "@gajae-code/agent-core";
+import type { AssistantMessage } from "@gajae-code/ai/core";
+import type { AsyncJobManager } from "../src/async/job-manager";
+import * as focus from "../src/modes/components/session-observer-overlay";
+import { SessionObserverOverlayComponent } from "../src/modes/components/session-observer-overlay";
+import { SelectorController } from "../src/modes/controllers/selector-controller";
+import { SessionObserverRegistry } from "../src/modes/session-observer-registry";
+import { initTheme } from "../src/modes/theme/theme";
+import type { InteractiveModeContext } from "../src/modes/types";
+import { TASK_SUBAGENT_EVENT_CHANNEL, TASK_SUBAGENT_LIFECYCLE_CHANNEL } from "../src/task/types";
+import { EventBus } from "../src/utils/event-bus";
+
+beforeAll(() => initTheme());
+function setup() {
+	const bus = new EventBus();
+	const registry = new SessionObserverRegistry();
+	registry.setMainSession();
+	registry.subscribeToEventBus(bus);
+	for (const id of ["a", "b"])
+		bus.emit(TASK_SUBAGENT_LIFECYCLE_CHANNEL, { id, agent: "executor", status: "started", index: 0 });
+	return { bus, registry };
+}
+function assistant(text: string): AssistantMessage {
+	return { role: "assistant", content: [{ type: "text", text }], timestamp: 1 } as AssistantMessage;
+}
+function emit(bus: EventBus, id: string, event: AgentEvent) {
+	bus.emit(TASK_SUBAGENT_EVENT_CHANNEL, { id, event });
+}
+
+describe("focused sub-session", () => {
+	test("selector returns focus and subsequent input to the main editor", () => {
+		for (const returnViaRoster of [false, true]) {
+			const { registry } = setup();
+			const received: string[] = [];
+			const editor = { handleInput: (data: string) => received.push(data) };
+			let focused: { handleInput: (data: string) => void } = editor;
+			let hidden = false;
+			const ctx = {
+				editor,
+				settings: {},
+				session: {},
+				keybindings: { getKeys: () => ["ctrl+s"] },
+				ui: {
+					showOverlay: () => ({
+						hide: () => {
+							hidden = true;
+						},
+					}),
+					setFocus: (component: { handleInput: (data: string) => void }) => {
+						focused = component;
+					},
+					requestRender: () => {},
+				},
+			} as unknown as InteractiveModeContext;
+			new SelectorController(ctx).showSessionObserver(registry);
+			expect(focused).not.toBe(editor);
+			if (returnViaRoster) {
+				focused.handleInput("s");
+				focused.handleInput("\r");
+			} else focused.handleInput("\x1b");
+			expect(hidden).toBe(true);
+			expect(focused).toBe(editor);
+			focused.handleInput("main draft");
+			expect(received).toEqual(["main draft"]);
+		}
+	});
+	test("interleaved child deltas remain separate and end clears the in-flight slot", () => {
+		const { bus, registry } = setup();
+		emit(bus, "a", { type: "message_start", message: assistant("alpha") });
+		emit(bus, "b", { type: "message_start", message: assistant("beta") });
+		expect(registry.getSessions().find(s => s.id === "a")?.liveMessage?.content).toEqual(assistant("alpha").content);
+		expect(registry.getSessions().find(s => s.id === "b")?.liveMessage?.content).toEqual(assistant("beta").content);
+		emit(bus, "a", { type: "message_end", message: assistant("alpha") });
+		expect(registry.getSessions().find(s => s.id === "a")?.liveMessage).toBeUndefined();
+		expect(registry.getSessions().find(s => s.id === "b")?.liveMessage).toBeDefined();
+	});
+	test("terminal lifecycle clears a stream that never persisted", () => {
+		const { bus, registry } = setup();
+		emit(bus, "a", { type: "message_start", message: assistant("unfinished") });
+		expect(registry.getSessions().find(s => s.id === "a")?.liveMessage).toBeDefined();
+		bus.emit(TASK_SUBAGENT_LIFECYCLE_CHANNEL, { id: "a", status: "aborted" });
+		expect(registry.getSessions().find(s => s.id === "a")?.liveMessage).toBeUndefined();
+	});
+	test("focus roster selects a child and main returns without sending", () => {
+		const { registry } = setup();
+		let closed = 0;
+		const overlay = new SessionObserverOverlayComponent(registry, () => closed++, ["ctrl+s"]);
+		overlay.handleInput("s");
+		expect(overlay.render(100).join("\n")).toContain("Main Session");
+		overlay.handleInput("j");
+		overlay.handleInput("\r");
+		expect(closed).toBe(0);
+		overlay.handleInput("s");
+		overlay.handleInput("\r");
+		expect(closed).toBe(1);
+	});
+	test("unpersisted assistant is visible without a session file", () => {
+		const { bus, registry } = setup();
+		emit(bus, "a", { type: "message_start", message: assistant("live words") });
+		const overlay = new SessionObserverOverlayComponent(registry, () => {}, ["ctrl+s"]);
+		overlay.focusSession("a");
+		expect(overlay.render(100).join("\n")).toContain("live words");
+	});
+	test("live slot is replaced by persisted entry and equal timestamps do not merge messages", async () => {
+		const dir = await fs.mkdtemp(path.join(os.tmpdir(), "focus-test-"));
+		try {
+			const file = path.join(dir, "a.jsonl");
+			const { bus, registry } = setup();
+			bus.emit(TASK_SUBAGENT_LIFECYCLE_CHANNEL, { id: "a", status: "started", sessionFile: file });
+			emit(bus, "a", { type: "message_start", message: assistant("first phrase") });
+			const overlay = new SessionObserverOverlayComponent(registry, () => {}, ["ctrl+s"]);
+			overlay.focusSession("a");
+			expect(overlay.render(100).join("\n")).toContain("first phrase");
+			const records = ["first phrase", "second phrase"].map((text, i) =>
+				JSON.stringify({
+					type: "message",
+					id: `entry-${i}`,
+					parentId: null,
+					timestamp: "",
+					message: assistant(text),
+				}),
+			);
+			await Bun.write(
+				file,
+				`${JSON.stringify({ type: "session", version: 3, id: "a", timestamp: "" })}\n${records.join("\n")}\n`,
+			);
+			emit(bus, "a", { type: "message_end", message: assistant("first phrase") });
+			overlay.refreshFromRegistry();
+			const rendered = overlay.render(100).join("\n");
+			expect(rendered.split("first phrase").length - 1).toBe(1);
+			expect(rendered.split("second phrase").length - 1).toBe(1);
+		} finally {
+			await fs.rm(dir, { recursive: true, force: true });
+		}
+	});
+	test("live tool updates replace the call row and clear at completion", () => {
+		const { bus, registry } = setup();
+		emit(bus, "a", { type: "tool_execution_start", toolCallId: "t", toolName: "read", args: { path: "a.ts" } });
+		emit(bus, "a", {
+			type: "tool_execution_update",
+			toolCallId: "t",
+			toolName: "read",
+			args: { path: "a.ts" },
+			partialResult: { content: [{ type: "text", text: "partial output" }] },
+		});
+		const overlay = new SessionObserverOverlayComponent(registry, () => {}, ["ctrl+s"]);
+		overlay.focusSession("a");
+		expect(overlay.render(100).join("\n")).toContain("partial output");
+		emit(bus, "a", { type: "tool_execution_end", toolCallId: "t", toolName: "read", result: { content: [] } });
+		expect(registry.getSessions().find(s => s.id === "a")?.liveTools?.size).toBe(0);
+	});
+	test("steer uses only the selected owned child handle", async () => {
+		const sent: unknown[] = [];
+		const manager = {
+			getSubagentRecord: (id: string, filter: unknown) => {
+				sent.push([id, filter]);
+				return { subagentId: id, status: "running" };
+			},
+			getLiveHandle: (id: string) => ({
+				injectMessage: async (...args: unknown[]) => {
+					sent.push([id, ...args]);
+				},
+			}),
+		} as unknown as AsyncJobManager;
+		await focus.steerFocusedSubagent(manager, "0-Main", "b", "change approach");
+		expect(sent).toEqual([
+			["b", { ownerId: "0-Main" }],
+			["b", "change approach", "steer", { fromAgentId: "0-Main" }],
+		]);
+	});
+	test("finished, absent, and missing-handle children fail closed", async () => {
+		for (const status of ["completed", "aborted", undefined, "running"]) {
+			const manager = {
+				getSubagentRecord: () => (status ? { subagentId: "a", status } : undefined),
+				getLiveHandle: () => undefined,
+			} as unknown as AsyncJobManager;
+			await expect(focus.steerFocusedSubagent(manager, "0-Main", "a", "hello")).rejects.toThrow(
+				"steer was not sent",
+			);
+		}
+		await expect(focus.steerFocusedSubagent(undefined, "0-Main", "a", "hello")).rejects.toThrow(
+			"No subagent manager",
+		);
+	});
+	test("composer reports rejection, retains draft, and never sends to main", async () => {
+		const { registry } = setup();
+		const sent: string[] = [];
+		const overlay = new SessionObserverOverlayComponent(registry, () => {}, ["ctrl+s"], {
+			intervene: async (id, text) => {
+				sent.push(`${id}:${text}`);
+				throw new Error("Child finished; steer was not sent.");
+			},
+		});
+		overlay.focusSession("b");
+		overlay.handleInput("i");
+		overlay.handleInput("hello");
+		overlay.handleInput("\r");
+		await Promise.resolve();
+		expect(sent).toEqual(["b:hello"]);
+		expect(overlay.render(100).join("\n")).toContain("steer was not sent");
+		expect(overlay.render(100).join("\n")).toContain("hello");
+	});
+});
