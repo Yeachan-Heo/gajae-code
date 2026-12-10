@@ -1,0 +1,3 @@
+### Performance
+
+- Add an opt-in `turn_stream_compact_v1` SDK capability (advertised by both the WebSocket transport and native `NotificationServer` bus host, negotiated by ACP clients via `SessionRouter`) with an explicit compact wire payload type (`AgentWireTurnStreamCompactEventPayload`) that streams minimal `message_update` shells (`{ content: [], role?, id?, messageId?, timestamp? }`) without cumulative `message.content` or `assistantMessageEvent.partial` snapshots while keeping terminal `done`/`error` payloads, `message_end`, tool events, and legacy rich `AgentWireEventPayload` subscribers unchanged.
