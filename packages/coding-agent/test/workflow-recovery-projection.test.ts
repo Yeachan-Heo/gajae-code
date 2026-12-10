@@ -184,6 +184,47 @@ describe("workflow recovery projection (#4560)", () => {
 		expect(projection?.nextAction.detail).toBe("planner-without-intent-receipt");
 	});
 
+	it("routes Critic recovery only with the verdict bound to the latest stage", async () => {
+		const runId = "critic-stage-binding";
+		const runDir = ralplanRunDir(tempDir.path(), runId);
+		await Bun.write(path.join(runDir, "stage-01-planner.md"), FINAL_PLAN);
+		await Bun.write(
+			path.join(runDir, "index.jsonl"),
+			[
+				{
+					stage: "planner",
+					stage_n: 1,
+					path: "stage-01-planner.md",
+					sha256: crypto.createHash("sha256").update(FINAL_PLAN).digest("hex"),
+				},
+				{ stage: "critic", stage_n: 3, path: "stage-03-critic.md" },
+			]
+				.map(row => JSON.stringify(row))
+				.join("\n"),
+		);
+		for (const [stageN, lane, verdict, expected] of [
+			[2, "critic", "OKAY", "run-plan-review"],
+			[2, "critic", "ITERATE", "run-plan-review"],
+			[undefined, "critic", "OKAY", "run-plan-review"],
+			[3, "architect", "CLEAR", "run-plan-review"],
+			[3, "critic", "OKAY", "reconcile-intent"],
+			[3, "critic", "ITERATE", "revise-plan"],
+			[3, "critic", "REJECT", "revise-plan"],
+		] as const) {
+			await Bun.write(
+				path.join(tempDir.path(), ".gjc", `_session-${SESSION_ID}`, "state", "ralplan-state.json"),
+				JSON.stringify({
+					run_id: runId,
+					last_review_verdict: verdict,
+					last_review_verdict_lane: lane,
+					last_review_verdict_stage_n: stageN,
+				}),
+			);
+			const projection = await projectLatestRalplanRun({ cwd: tempDir.path(), sessionId: SESSION_ID });
+			expect(projection?.nextAction.actionClass).toBe(expected);
+		}
+	});
+
 	it("rejects a ralplan run reached through a symlinked ancestor directory", async () => {
 		// Regression for #4560 review P1-6: checking only the leaf run directory
 		// let a symlinked ancestor relocate the effective recovery root.

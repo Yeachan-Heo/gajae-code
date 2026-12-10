@@ -266,6 +266,7 @@ export interface RalplanFinalProjectionInput {
 interface RalplanProjectionInput extends RalplanFinalProjectionInput {
 	lastReviewVerdict?: string;
 	lastReviewVerdictLane?: string;
+	lastReviewVerdictStageN?: number;
 }
 
 interface RalplanProjectionRow {
@@ -350,10 +351,19 @@ async function projectRalplanRunInternal(
 	} else if (stage === "final") {
 		nextAction = { actionClass: "awaiting-approval" };
 	} else if (latestStage === "critic") {
+		const currentVerdict =
+			input.lastReviewVerdictLane === "critic" &&
+			Number.isInteger(input.lastReviewVerdictStageN) &&
+			input.lastReviewVerdictStageN === rows.at(-1)?.stage_n;
 		nextAction =
-			input.lastReviewVerdictLane === "critic" && input.lastReviewVerdict === "OKAY"
-				? { actionClass: "reconcile-intent" }
-				: { actionClass: "revise-plan" };
+			!currentVerdict || !["OKAY", "ITERATE", "REJECT"].includes(input.lastReviewVerdict ?? "")
+				? {
+						actionClass: "run-plan-review",
+						detail: "Recover the existing Critic receipt and its stage-bound verdict before routing.",
+					}
+				: input.lastReviewVerdict === "OKAY"
+					? { actionClass: "reconcile-intent" }
+					: { actionClass: "revise-plan" };
 	} else if (latestStage === "planner" || latestStage === "revision") {
 		// The manifest requires planner -> intent before Architect/Critic consensus.
 		// Resuming straight to review here would spend the expensive consensus lanes
@@ -423,6 +433,7 @@ export async function projectLatestRalplanRun(input: {
 			run_id?: unknown;
 			last_review_verdict?: unknown;
 			last_review_verdict_lane?: unknown;
+			last_review_verdict_stage_n?: unknown;
 		};
 		try {
 			state = JSON.parse(stateText) as typeof state;
@@ -437,6 +448,8 @@ export async function projectLatestRalplanRun(input: {
 				lastReviewVerdict: typeof state.last_review_verdict === "string" ? state.last_review_verdict : undefined,
 				lastReviewVerdictLane:
 					typeof state.last_review_verdict_lane === "string" ? state.last_review_verdict_lane : undefined,
+				lastReviewVerdictStageN:
+					typeof state.last_review_verdict_stage_n === "number" ? state.last_review_verdict_stage_n : undefined,
 			});
 		}
 	}

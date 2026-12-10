@@ -2544,7 +2544,18 @@ async function handleArtifactWrite(
 				}
 			}
 		}
-		return await buildDeduplicatedResult(resolved, existingArtifact, sha256, persistCwd, repositoryBinding);
+		const appliedLaneVerdict =
+			laneVerdict && (await applyLaneVerdictUpdate(persistCwd, resolved.sessionId, laneVerdict, resolved.runId))
+				? laneVerdict
+				: undefined;
+		return await buildDeduplicatedResult(
+			resolved,
+			existingArtifact,
+			sha256,
+			persistCwd,
+			repositoryBinding,
+			appliedLaneVerdict,
+		);
 	}
 
 	// `persistArtifact` writes the artifact before its ledger row. If a process crashed

@@ -156,7 +156,11 @@ describe("ralplan decision artifacts", () => {
 			getDefaultGjcDefinitions().find(definition => definition.kind === "skill" && definition.name === "ralplan")
 				?.content ?? "";
 		expect(content).toContain("Before any fresh Architect or Critic spawn after interruption");
-		expect(content).toContain("--artifact <existing-stage-path> --json");
+		expect(content).toContain("--artifact <existing-stage-path> --lane-verdict <original-verdict> --json");
+		expect(content).toContain("Only after validating that provenance");
+		expect(content).toContain(
+			"Both replay paths restore the verdict bound to this lane and stage number in the same active run",
+		);
 		expect(content).toContain("Do not regenerate, reformat, or increment stage_n during recovery");
 		expect(content).toContain("Only a confirmed absent artifact permits the fresh-spawn fallback");
 		expect(content).toContain("same Planner path, sha256, and stage_n");

@@ -3179,6 +3179,34 @@ describe("ralplan review lane budget rigor and receipts", () => {
 });
 
 describe("ralplan HUD lane verdict carriage", () => {
+	it("restores indexed replay verdicts without leaking them into another run", async () => {
+		const root = await tempDir();
+		const runId = "indexed-verdict-recovery";
+		expect((await writeRalplanArtifact(root, runId, "planner", 1, "# plan")).status).toBe(0);
+		for (const [lane, stageN, verdict] of [
+			["architect", 2, "CLEAR"],
+			["critic", 3, "ITERATE"],
+		] as const) {
+			expect((await writeRalplanArtifact(root, runId, lane, stageN, "# recovered review")).status).toBe(0);
+			const replay = await writeRalplanLaneVerdictArtifact(root, runId, lane, stageN, "# recovered review", verdict);
+			expect(replay.status).toBe(0);
+			expect(JSON.parse(replay.stdout ?? "{}")).toMatchObject({
+				deduplicated: true,
+				lane_verdict: { lane, verdict },
+			});
+			expect(JSON.parse(await fs.readFile(ralplanStatePath(root), "utf-8"))).toMatchObject({
+				last_review_verdict: verdict,
+				last_review_verdict_lane: lane,
+				last_review_verdict_stage_n: stageN,
+			});
+		}
+		expect((await writeRalplanArtifact(root, "other-run", "planner", 1, "# other plan")).status).toBe(0);
+		const stale = await writeRalplanLaneVerdictArtifact(root, runId, "critic", 3, "# recovered review", "ITERATE");
+		expect(stale.status).toBe(0);
+		expect(JSON.parse(stale.stdout ?? "{}").lane_verdict).toBeUndefined();
+		expect(JSON.parse(await fs.readFile(ralplanStatePath(root), "utf-8")).last_review_verdict).toBeUndefined();
+	});
+
 	it("composes current-lane pass counts and the latest lane verdict", async () => {
 		const root = await tempDir();
 		const runId = "hud-composition";
