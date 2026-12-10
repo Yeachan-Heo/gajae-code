@@ -22275,7 +22275,7 @@ export class SessionManager {
 				const content = current.message.content;
 				const text = Array.isArray(content)
 					? content
-							.filter(block => block.type === "text")
+							.filter(block => block !== null && typeof block === "object" && block.type === "text")
 							.map(block => readText(block.text))
 							.join("\n")
 					: readText(content);

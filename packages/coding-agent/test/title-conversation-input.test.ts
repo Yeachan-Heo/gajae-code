@@ -140,6 +140,34 @@ describe("buildConversationTitleInputWithFallback", () => {
 		]);
 	});
 
+	it("uses the summary when resumed pre-compaction user blocks are malformed", async () => {
+		const storage = new MemorySessionStorage();
+		const session = SessionManager.create("/cwd", "/sessions", storage);
+		const id = session.appendMessage({ role: "user", content: "original prompt", timestamp: 0 });
+		const kept = session.appendMessage(makeAssistantMessage());
+		session.appendCompaction("safe summary", "short", kept, 123);
+		await session.flush();
+		const file = session.getSessionFile()!;
+		await session.close();
+		const entries = storage
+			.readTextSync(file)
+			.trim()
+			.split("\n")
+			.map(line => JSON.parse(line) as { id?: string; message?: { content: unknown } });
+		for (const entry of entries) {
+			if (entry.id === id && entry.message) entry.message.content = [null, false, 42, "invalid", {}];
+		}
+		storage.writeTextSync(file, `${entries.map(entry => JSON.stringify(entry)).join("\n")}\n`);
+		const resumed = await SessionManager.open(file, "/sessions", storage);
+		try {
+			expect(buildConversationTitleInputWithFallback(resumed.buildSessionContext().messages, resumed)).toBe(
+				"safe summary",
+			);
+		} finally {
+			await resumed.close();
+		}
+	});
+
 	it("uses summary fallback for a cyclic persisted branch", async () => {
 		const storage = new MemorySessionStorage();
 		const session = SessionManager.create("/cwd", "/sessions", storage);
