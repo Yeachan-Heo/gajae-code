@@ -1974,6 +1974,9 @@ export class AcpAgent implements Agent {
 			// Receive turns the attached host runs for another owner (a terminal-typed
 			// turn) while still counting as demand for a broker-launched host.
 			turnStream: true,
+			// ACP maps streaming deltas from assistantMessageEvent + final message_end;
+			// omit cumulative message snapshots on intermediate message_update frames.
+			compactTurnStream: true,
 			attachFilter: sessionId =>
 				this.#sessions.has(sessionId) ||
 				this.#pendingRouterAdapters.has(sessionId) ||
