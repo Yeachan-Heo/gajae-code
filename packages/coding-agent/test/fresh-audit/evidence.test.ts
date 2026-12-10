@@ -575,6 +575,65 @@ describe("fresh-audit evidence bundle", () => {
 		expect(annotated.map(item => item.exists)).toEqual([true, false]);
 	});
 
+	it("checks a path that masking changed against the path it was masked from, and emits only the masked one", async () => {
+		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "fresh-audit-masked-"));
+		tempDirs.push(dir);
+		const secret = "tenant-7f3a9c";
+		fs.mkdirSync(path.join(dir, "out"));
+		fs.writeFileSync(path.join(dir, "out", `${secret}.png`), "x");
+		fs.writeFileSync(path.join(dir, "out", "plain.png"), "x");
+		const obfuscator = createSecretObfuscator([{ type: "plain", content: secret }]);
+		const { bundle } = await collectEvidenceBundle({
+			sessionId: "s1",
+			cwd: dir,
+			entries: [
+				entry(
+					assistant(
+						[`out/${secret}.png`, "out/plain.png", "out/gone.png"].map((file, index) => ({
+							type: "toolCall",
+							id: `call-${index}`,
+							name: "read",
+							arguments: { path: file },
+						})),
+					),
+				),
+			],
+			images: { save: async () => "artifact" + "://0", load: async () => undefined },
+			recordedSeeds: new Set(),
+			redact: text => obfuscator.obfuscate(text),
+		});
+		const existence = Object.fromEntries(
+			bundle.artifactPaths.map(item => [item.path.startsWith("out/#GJC1_") ? "masked" : item.path, item.exists]),
+		);
+		expect(existence).toEqual({ masked: true, "out/plain.png": true, "out/gone.png": false });
+		expect(JSON.stringify(bundle.artifactPaths)).not.toContain(secret);
+
+		// Two original paths that mask to the same text, one present and one not: neither is checked.
+		fs.writeFileSync(path.join(dir, "out", "tenant-a.png"), "x");
+		const collided = await collectEvidenceBundle({
+			sessionId: "s1",
+			cwd: dir,
+			entries: [
+				entry(
+					assistant(
+						["out/tenant-a.png", "out/tenant-b.png"].map((file, index) => ({
+							type: "toolCall",
+							id: `call-${index}`,
+							name: "read",
+							arguments: { path: file },
+						})),
+					),
+				),
+			],
+			images: { save: async () => "artifact" + "://0", load: async () => undefined },
+			recordedSeeds: new Set(),
+			redact: text => text.replace(/tenant-[ab]/g, "TENANT"),
+		});
+		expect(collided.bundle.artifactPaths).toEqual([
+			{ path: "out/TENANT.png", source: "tool_argument", tool: "read" },
+		]);
+	});
+
 	it("leaves a workspace path that links to a network share unchecked, and still follows local links", async () => {
 		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "fresh-audit-links-"));
 		tempDirs.push(dir);
@@ -1178,14 +1237,14 @@ describe("fresh-audit evidence bundle", () => {
 
 	describe("git metadata that leads to a network share", () => {
 		/** Each case must fail closed before the repository is resolved, without touching the share. */
-		async function refused(dir: string): Promise<void> {
+		async function refused(dir: string, reason = "network or device path"): Promise<void> {
 			const lstat = vi.spyOn(fsPromises, "lstat");
 			const stat = vi.spyOn(fsPromises, "stat");
 			const readFile = vi.spyOn(fsPromises, "readFile");
 			const root = vi.spyOn(gitModule.repo, "root");
 			try {
 				const state = await collectWorkspaceState(dir);
-				expect(state).toEqual({ kind: "git_error", message: expect.stringContaining("network or device path") });
+				expect(state).toEqual({ kind: "git_error", message: expect.stringContaining(reason) });
 				expect(root).not.toHaveBeenCalled();
 				for (const spy of [lstat, stat, readFile]) expect(statCallsUnder(spy, ["attacker"])).toEqual([]);
 			} finally {
@@ -1339,6 +1398,165 @@ describe("fresh-audit evidence bundle", () => {
 			const state = await collectWorkspaceState(worktree);
 			expect(state.kind).toBe("git");
 			if (state.kind === "git") expect(state.diff).toContain("+two");
+		});
+
+		function gitIn(dir: string, ...args: string[]): void {
+			const result = Bun.spawnSync(["git", "-c", "user.email=t@example.com", "-c", "user.name=t", ...args], {
+				cwd: dir,
+			});
+			if (result.exitCode !== 0) throw new Error(result.stderr.toString());
+		}
+
+		it("refuses repository config that includes another file, from config or config.worktree", async () => {
+			const included = repo();
+			gitIn(included, "config", "include.path", "//attacker/share/x.cfg");
+			await refused(included, "includes another config file (include.path)");
+
+			// Even a local include could itself name a share; it is not opened (it would not even parse).
+			const local = repo();
+			fs.writeFileSync(path.join(local, "extra.cfg"), "[broken\n");
+			gitIn(local, "config", "include.path", path.join(local, "extra.cfg"));
+			await refused(local, "includes another config file");
+
+			const conditional = repo();
+			fs.writeFileSync(
+				path.join(conditional, ".git", "config.worktree"),
+				'[includeIf "gitdir:/"]\n\tpath = //attacker/share/y.cfg\n',
+			);
+			await refused(conditional, "includes another config file (includeif.gitdir:/.path)");
+		});
+
+		it("refuses an include in the shared config of a linked worktree", async () => {
+			const main = repo();
+			fs.writeFileSync(path.join(main, "a.txt"), "one\n");
+			gitIn(main, "add", ".");
+			gitIn(main, "commit", "-q", "-m", "init");
+			const worktree = path.join(path.dirname(main), `${path.basename(main)}-wt`);
+			tempDirs.push(worktree);
+			gitIn(main, "worktree", "add", "-q", worktree);
+			gitIn(main, "config", "include.path", "//attacker/share/x.cfg");
+			await refused(worktree, "includes another config file");
+		});
+
+		it("refuses core.worktree that moves the working tree, locally or to a share", async () => {
+			const elsewhere = repo();
+			const other = fs.mkdtempSync(path.join(os.tmpdir(), "fresh-audit-other-"));
+			tempDirs.push(other);
+			gitIn(elsewhere, "config", "core.worktree", other);
+			await refused(elsewhere, "moves the working tree away from");
+
+			const share = repo();
+			gitIn(share, "config", "core.worktree", "//attacker/share/tree");
+			await refused(share);
+
+			// Relative to the linked metadata directory, `..` is another directory: either reading is refused.
+			const linked = fs.mkdtempSync(path.join(os.tmpdir(), "fresh-audit-gitlink-"));
+			tempDirs.push(linked);
+			const store = repo();
+			fs.symlinkSync(path.join(store, ".git"), path.join(linked, ".git"));
+			gitIn(store, "config", "core.worktree", "..");
+			await refused(linked, "moves the working tree away from");
+		});
+
+		it("refuses a configured attributes or excludes file on a share", async () => {
+			for (const key of ["core.attributesFile", "core.excludesFile"]) {
+				const dir = repo();
+				gitIn(dir, "config", key, "//attacker/share/file");
+				await refused(dir);
+			}
+		});
+
+		it("refuses info/exclude or info/attributes that is a link, local or to a share", async () => {
+			const outside = fs.mkdtempSync(path.join(os.tmpdir(), "fresh-audit-outside-"));
+			tempDirs.push(outside);
+			fs.writeFileSync(path.join(outside, "rules"), "*.log\n");
+			const local = repo();
+			fs.rmSync(path.join(local, ".git", "info", "exclude"), { force: true });
+			fs.symlinkSync(path.join(outside, "rules"), path.join(local, ".git", "info", "exclude"));
+			await refused(local, "is a link or not a regular file");
+
+			const share = repo();
+			fs.symlinkSync("//attacker/share/attributes", path.join(share, ".git", "info", "attributes"));
+			await refused(share);
+		});
+
+		async function withEnv(vars: Record<string, string>, run: () => Promise<void>): Promise<void> {
+			const saved = Object.fromEntries(Object.keys(vars).map(name => [name, process.env[name]]));
+			Object.assign(process.env, vars);
+			try {
+				await run();
+			} finally {
+				for (const [name, value] of Object.entries(saved)) {
+					if (value === undefined) delete process.env[name];
+					else process.env[name] = value;
+				}
+			}
+		}
+
+		it("refuses an environment variable that redirects git", async () => {
+			const dir = repo();
+			for (const name of ["GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_GRAFT_FILE", "GIT_SHALLOW_FILE"]) {
+				await withEnv({ [name]: "//attacker/share/x" }, () => refused(dir, `${name} redirects git`));
+			}
+		});
+
+		it("refuses a trace target or ceiling directory on a share, and keeps trace levels", async () => {
+			const dir = repo();
+			const local = fs.mkdtempSync(path.join(os.tmpdir(), "fresh-audit-env-"));
+			tempDirs.push(local);
+			fs.symlinkSync("//attacker/share/log", path.join(local, "trace.log"));
+			const cases: Record<string, string>[] = [
+				{ GIT_TRACE: "//attacker/share/log" },
+				{ GIT_TRACE2_EVENT: "af_unix:stream://attacker/share/sock" },
+				{ GIT_TRACE_PACKET: path.join(local, "trace.log") },
+				{ GIT_CEILING_DIRECTORIES: `${local}${path.delimiter}//attacker/share` },
+			];
+			for (const vars of cases) {
+				await withEnv(vars, () => refused(dir));
+			}
+			await withEnv(
+				{ GIT_TRACE: "0", GIT_TRACE2_CONFIG_PARAMS: "core.*", GIT_CEILING_DIRECTORIES: local },
+				async () => {
+					expect((await collectWorkspaceState(dir)).kind).toBe("git");
+				},
+			);
+		});
+
+		it("refuses a shallow or grafts file that is a link", async () => {
+			const shallow = repo();
+			fs.symlinkSync("//attacker/share/shallow", path.join(shallow, ".git", "shallow"));
+			await refused(shallow);
+			const grafts = repo();
+			const outside = fs.mkdtempSync(path.join(os.tmpdir(), "fresh-audit-outside-"));
+			tempDirs.push(outside);
+			fs.writeFileSync(path.join(outside, "grafts"), "");
+			fs.symlinkSync(path.join(outside, "grafts"), path.join(grafts, ".git", "info", "grafts"));
+			await refused(grafts, "is a link or not a regular file");
+		});
+
+		it("still reads a submodule, whose config names its own working tree", async () => {
+			const library = repo();
+			fs.writeFileSync(path.join(library, "lib.txt"), "lib\n");
+			gitIn(library, "add", ".");
+			gitIn(library, "commit", "-q", "-m", "lib");
+			const parent = repo();
+			gitIn(parent, "-c", "protocol.file.allow=always", "submodule", "add", "-q", library, "sub");
+			gitIn(parent, "commit", "-q", "-m", "add sub");
+			const sub = path.join(parent, "sub");
+			fs.writeFileSync(path.join(sub, "lib.txt"), "changed\n");
+			const state = await collectWorkspaceState(sub);
+			expect(state.kind).toBe("git");
+			if (state.kind === "git") expect(state.diff).toContain("+changed");
+			// The parent sees the submodule by recorded commit only, and its config holds no redirect.
+			expect((await collectWorkspaceState(parent)).kind).toBe("git");
+
+			// A worktree of the submodule: git ignores the shared config's core.worktree there.
+			const subWorktree = path.join(parent, "sub-wt");
+			gitIn(sub, "worktree", "add", "-q", subWorktree);
+			fs.writeFileSync(path.join(subWorktree, "lib.txt"), "in worktree\n");
+			const worktreeState = await collectWorkspaceState(subWorktree);
+			expect(worktreeState.kind).toBe("git");
+			if (worktreeState.kind === "git") expect(worktreeState.diff).toContain("+in worktree");
 		});
 	});
 

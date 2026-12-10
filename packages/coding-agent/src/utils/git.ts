@@ -290,9 +290,9 @@ function readsInertly(cwd: string): Promise<boolean> {
  * run: every `filter.<driver>` the effective config defines gets an empty
  * `clean`, `smudge`, and `process` and `required=false`, and submodules, whose
  * own config may define other drivers, are compared by recorded commit only.
- * `core.excludesFile` is emptied, so no configured excludes file (the
- * repository's own config may name a network path) is opened; untracked files
- * it would hide are listed.
+ * `core.excludesFile` and `core.attributesFile` are emptied, so no configured
+ * excludes or attributes file (the repository's own config may name a network
+ * path) is opened; untracked files it would hide are listed.
  *
  * The overrides go through `GIT_CONFIG_COUNT`, which takes any key `git config`
  * lists (a `-c` argument would split a driver name at its first `=`), after any
@@ -324,6 +324,7 @@ async function withoutContentFilters(
 	}
 	const overrides = [
 		["core.excludesFile", ""],
+		["core.attributesFile", ""],
 		...[...drivers].flatMap(driver => [
 			[`filter.${driver}.clean`, ""],
 			[`filter.${driver}.smudge`, ""],
@@ -1317,6 +1318,34 @@ export const config = {
 
 	async set(cwd: string, key: string, value: string, signal?: AbortSignal): Promise<void> {
 		await runEffect(cwd, ["config", key, value], { signal });
+	},
+
+	/**
+	 * Every entry of one config file as git parses it, as `[key, value]` (`value`
+	 * undefined for a bare boolean key), without following its includes and
+	 * without reading any repository: `GIT_DIR` names a directory that does not
+	 * exist, so nothing is discovered from the working directory.
+	 */
+	async entriesOfFile(file: string, signal?: AbortSignal): Promise<Array<[key: string, value: string | undefined]>> {
+		const args = ["config", "--file", file, "--no-includes", "--null", "--list"];
+		const scratch = os.tmpdir();
+		const result = await runCommand(scratch, args, {
+			env: {
+				GIT_DIR: path.join(scratch, `gjc-no-repository-${crypto.randomUUID()}`),
+				GIT_CONFIG_PARAMETERS: undefined,
+				GIT_CONFIG_COUNT: undefined,
+			},
+			readOnly: true,
+			signal,
+		});
+		if (result.exitCode !== 0) throw new GitCommandError(args, result);
+		return result.stdout
+			.split("\0")
+			.filter(item => item.length > 0)
+			.map(item => {
+				const lineBreak = item.indexOf("\n");
+				return lineBreak < 0 ? [item, undefined] : [item.slice(0, lineBreak), item.slice(lineBreak + 1)];
+			});
 	},
 
 	async getBranch(cwd: string, branchName: string, key: string, signal?: AbortSignal): Promise<string | undefined> {

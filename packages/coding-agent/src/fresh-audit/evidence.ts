@@ -14,6 +14,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { type AgentMessage, INTENT_FIELD } from "@gajae-code/agent-core";
 import type { ImageContent, TextContent } from "@gajae-code/ai/core";
+import { projectSafeSpawnEnv } from "@gajae-code/utils/shell-config";
 import { canonicalJson } from "../sdk/broker/canonical-json";
 import type { SessionEntry } from "../session/session-manager";
 import { expandTilde } from "../tools/path-utils";
@@ -238,6 +239,10 @@ export interface FreshAuditEvidenceBundle {
 	userFocusTruncatedChars?: number;
 	userRequests: {
 		entries: FreshAuditUserRequest[];
+		/**
+		 * Middle requests left out for size, here or by the audits a verified seed
+		 * came from (the count it carried), so the gap survives restarts.
+		 */
 		omitted: number;
 		/**
 		 * Restart seed messages whose provenance could not be verified (its record
@@ -476,28 +481,35 @@ export function extractUserRequests(
 ): ExtractedUserRequests {
 	const all = extractEveryUserRequest(entries, recordedSeeds);
 	let unverified = 0;
+	let inheritedOmitted = 0;
 	for (const entry of entries) {
 		if (entry.type !== "custom_message" || entry.customType !== FRESH_AUDIT_RESTART_MESSAGE_TYPE) continue;
 		if (!recordedSeeds.has(entry.id)) {
 			unverified++;
 			continue;
 		}
-		// A verified seed carries the gap of the audit it came from.
-		const carried = (entry.details as { unverifiedSeeds?: unknown } | undefined)?.unverifiedSeeds;
-		if (typeof carried === "number" && Number.isSafeInteger(carried) && carried > 0) unverified += carried;
+		// A verified seed carries the gaps of the audit it came from.
+		const details = entry.details as { unverifiedSeeds?: unknown; omittedRequests?: unknown } | undefined;
+		unverified += carriedCount(details?.unverifiedSeeds);
+		inheritedOmitted += carriedCount(details?.omittedRequests);
 	}
 	const flagged = unverified > 0 ? { unverifiedSeeds: unverified } : {};
 	let total = all.reduce((sum, request) => sum + request.text.length, 0);
-	if (total <= MAX_USER_REQUESTS_TOTAL_CHARS) return { entries: all, omitted: 0, ...flagged };
+	if (total <= MAX_USER_REQUESTS_TOTAL_CHARS) return { entries: all, omitted: inheritedOmitted, ...flagged };
 	// Keep the original request and the most recent ones; drop from the middle.
 	const kept = [...all];
-	let omitted = 0;
+	let omitted = inheritedOmitted;
 	while (total > MAX_USER_REQUESTS_TOTAL_CHARS && kept.length > 2) {
 		const [removed] = kept.splice(1, 1);
 		total -= removed.text.length;
 		omitted++;
 	}
 	return { entries: kept, omitted, ...flagged };
+}
+
+/** A count a verified seed carries; anything but a positive safe integer counts as none. */
+function carriedCount(value: unknown): number {
+	return typeof value === "number" && Number.isSafeInteger(value) && value > 0 ? value : 0;
 }
 
 export interface ExtractedUserRequests {
@@ -745,17 +757,24 @@ function isNetworkPath(candidate: string): boolean {
  * touched: a path outside the workspace, or one that leaves it through a link
  * (to another local directory, a UNC or device path, or another drive), is left
  * unchecked (`exists` absent), and the critic learns nothing about it.
+ *
+ * `originals`, for paths taken from masked session text, maps each masked
+ * path to the original path it came from (`null` when several mask to it):
+ * existence is checked on the original, under the same confinement, and a
+ * path with no single original is left unchecked. Only `paths` are returned.
  */
 export async function annotateArtifactPathExistence(
 	paths: readonly FreshAuditArtifactPath[],
 	cwd: string,
+	originals?: ReadonlyMap<string, string | null>,
 ): Promise<FreshAuditArtifactPath[]> {
 	return Promise.all(
 		paths.map(async entry => {
-			if (isNetworkPath(entry.path)) return { ...entry };
+			const target = originals ? originals.get(entry.path) : entry.path;
+			if (target == null || isNetworkPath(target) || isNetworkPath(entry.path)) return { ...entry };
 			let physical: string | undefined;
 			try {
-				physical = workspacePhysicalPath(resolveUserPath(entry.path, cwd), cwd);
+				physical = workspacePhysicalPath(resolveUserPath(target, cwd), cwd);
 			} catch {
 				physical = undefined;
 			}
@@ -770,10 +789,30 @@ export async function annotateArtifactPathExistence(
 	);
 }
 
+/**
+ * Artifact paths of the unmasked `entries`, keyed by the path masking turns
+ * each into (`null` when several originals mask to the same path). Used only
+ * to check existence; none of it is emitted.
+ */
+export function unmaskedArtifactPaths(
+	entries: readonly SessionEntry[],
+	redact: FreshAuditRedactor,
+): Map<string, string | null> {
+	const originals = new Map<string, string | null>();
+	for (const { path: original } of extractArtifactPaths(entries)) {
+		const masked = redact(original);
+		originals.set(masked, originals.has(masked) && originals.get(masked) !== original ? null : original);
+	}
+	return originals;
+}
+
 const MAX_GIT_METADATA_LINK_HOPS = 40;
 
-/** Git metadata that leads to a UNC or device path; the audit reads no working tree through it. */
-class NetworkGitMetadataError extends Error {}
+/**
+ * Git metadata the audit does not read a working tree through: it leads to a
+ * UNC or device path, or it redirects git to another file or working tree.
+ */
+class UnsafeGitMetadataError extends Error {}
 
 function isMissing(error: unknown): boolean {
 	const code = (error as NodeJS.ErrnoException).code;
@@ -782,14 +821,18 @@ function isMissing(error: unknown): boolean {
 
 const PATH_SEPARATORS = process.platform === "win32" ? /[\\/]+/ : /\/+/;
 
-function refuseNetwork(what: string): NetworkGitMetadataError {
-	return new NetworkGitMetadataError(`${what} leads to a network or device path; the working tree was not read`);
+function refuseNetwork(what: string): UnsafeGitMetadataError {
+	return new UnsafeGitMetadataError(`${what} leads to a network or device path; the working tree was not read`);
+}
+
+function refuseRedirect(what: string): UnsafeGitMetadataError {
+	return new UnsafeGitMetadataError(`${what}; the working tree was not read`);
 }
 
 /**
  * Where `target` (absolute) resolves, following each symlink one component at
  * a time with `lstat` and `readlink`; a nonexistent tail is kept. Throws
- * {@link NetworkGitMetadataError} before touching a link target that is a UNC
+ * {@link UnsafeGitMetadataError} before touching a link target that is a UNC
  * or device path.
  */
 async function localGitPath(target: string, what: string): Promise<string> {
@@ -887,19 +930,128 @@ async function assertLocalAlternates(
 	}
 }
 
-/** Check one metadata directory: the entries git opens for status and diff, `commondir`, and alternates. */
-async function assertLocalGitDir(gitDir: string, followCommonDir: boolean): Promise<void> {
+/** Where the metadata being checked sends git. */
+interface GitDirContext {
+	/**
+	 * The working tree git reads: the directory that holds the `.git` name,
+	 * link-resolved. Undefined where git takes no `core.worktree` from the
+	 * config: a git dir with a `commondir`, and that common dir.
+	 */
+	worktree?: string;
+	/** Each spelling of a git directory that a relative `core.worktree` may be resolved against. */
+	bases: string[];
+}
+
+/**
+ * Refuse a repository config file that redirects git: any `include` or
+ * `includeIf` (git would read another file, possibly on a share), a
+ * `core.worktree` on a UNC or device path or, where git takes it, naming
+ * anything but {@link GitDirContext.worktree}, or a
+ * `core.attributesFile` or `core.excludesFile` on a UNC or device path. The
+ * file is parsed by git itself, without following its includes.
+ */
+async function assertConfigStaysLocal(file: string, context: GitDirContext, signal?: AbortSignal): Promise<void> {
+	const entry = await localGitEntry(file, file);
+	if (!entry) return;
+	if (entry.kind !== "file") throw refuseRedirect(`${file} is not a regular file`);
+	for (const [key, value] of await git.config.entriesOfFile(entry.path, signal)) {
+		if (key.startsWith("include.") || key.startsWith("includeif.")) {
+			throw refuseRedirect(`${file} includes another config file (${key})`);
+		}
+		if (key === "core.worktree") {
+			if (value === undefined) throw refuseRedirect(`${file} sets core.worktree without a path`);
+			for (const base of context.bases) {
+				const target = await localStoredPath(value, base, `core.worktree in ${file}`);
+				if (context.worktree !== undefined && target !== context.worktree) {
+					throw refuseRedirect(`core.worktree in ${file} moves the working tree away from ${context.worktree}`);
+				}
+			}
+		}
+		if ((key === "core.attributesfile" || key === "core.excludesfile") && value && isNetworkPath(value.trim())) {
+			throw refuseNetwork(`${key} in ${file}`);
+		}
+	}
+}
+
+/** Metadata files git reads for status and diff that must be regular files in place, not links. */
+const IN_PLACE_GIT_FILES = [["info", "exclude"], ["info", "attributes"], ["info", "grafts"], ["shallow"]] as const;
+
+/**
+ * Check one metadata directory: the entries git opens for status and diff,
+ * its config files, the {@link IN_PLACE_GIT_FILES}, `commondir`, and
+ * alternates.
+ */
+async function assertLocalGitDir(
+	gitDir: string,
+	context: GitDirContext,
+	followCommonDir: boolean,
+	signal?: AbortSignal,
+): Promise<void> {
 	for (const name of ["HEAD", "config", "index", "packed-refs", "refs", "objects"]) {
 		await localGitPath(path.join(gitDir, name), path.join(gitDir, name));
 	}
+	for (const parts of IN_PLACE_GIT_FILES) {
+		const named = path.join(gitDir, ...parts);
+		const entry = await localGitEntry(named, named);
+		if (entry && (entry.path !== named || entry.kind !== "file")) {
+			throw refuseRedirect(`${named} is a link or not a regular file`);
+		}
+	}
+	let commonDir: string | undefined;
+	if (followCommonDir) {
+		const commonFile = path.join(gitDir, "commondir");
+		const common = await readGitMetadataFile(commonFile, commonFile);
+		if (common !== undefined) commonDir = await localStoredPath(common, gitDir, `the commondir of ${gitDir}`);
+	}
+	const scope: GitDirContext = {
+		// Git takes `core.worktree` only from a git dir without a `commondir`.
+		worktree: commonDir === undefined ? context.worktree : undefined,
+		bases: [...new Set([...context.bases, gitDir])],
+	};
+	for (const name of ["config", "config.worktree"]) {
+		await assertConfigStaysLocal(path.join(gitDir, name), scope, signal);
+	}
 	const objects = await localGitPath(path.join(gitDir, "objects"), path.join(gitDir, "objects"));
 	await assertLocalAlternates(objects, gitDir, 0);
-	if (!followCommonDir) return;
-	const commonFile = path.join(gitDir, "commondir");
-	const common = await readGitMetadataFile(commonFile, commonFile);
-	if (common === undefined) return;
-	const commonDir = await localStoredPath(common, gitDir, `the commondir of ${gitDir}`);
-	await assertLocalGitDir(commonDir, false);
+	if (commonDir !== undefined) await assertLocalGitDir(commonDir, scope, false, signal);
+}
+
+/** Variables that point git at another repository, working tree, index, or object store than discovery finds. */
+const GIT_REDIRECTING_ENV = [
+	"GIT_DIR",
+	"GIT_WORK_TREE",
+	"GIT_COMMON_DIR",
+	"GIT_INDEX_FILE",
+	"GIT_OBJECT_DIRECTORY",
+	"GIT_ALTERNATE_OBJECT_DIRECTORIES",
+	"GIT_GRAFT_FILE",
+	"GIT_SHALLOW_FILE",
+] as const;
+
+/**
+ * Refuse an environment that redirects git ({@link GIT_REDIRECTING_ENV}), a
+ * `GIT_TRACE*` target that is a UNC or device path or a local link to one (a
+ * trace file or `af_unix:` socket is opened by every git command), or a
+ * `GIT_CEILING_DIRECTORIES` entry that is (discovery resolves each entry).
+ */
+async function assertGitEnvironmentStaysLocal(): Promise<void> {
+	const redirecting = new Set<string>(GIT_REDIRECTING_ENV);
+	for (const [rawName, value] of Object.entries(projectSafeSpawnEnv())) {
+		if (!value) continue;
+		// Windows environment names are case-insensitive.
+		const name = rawName.toUpperCase();
+		if (redirecting.has(name)) throw refuseRedirect(`the environment variable ${name} redirects git`);
+		const targets =
+			name === "GIT_CEILING_DIRECTORIES"
+				? value.split(path.delimiter)
+				: name.startsWith("GIT_TRACE")
+					? [value.replace(/^af_unix:(?:stream:|dgram:)?/i, "")]
+					: [];
+		for (const target of targets) {
+			if (isNetworkPath(target)) throw refuseNetwork(`the environment variable ${name}`);
+			if (path.isAbsolute(target)) await localGitPath(target, `the environment variable ${name}`);
+		}
+	}
 }
 
 /**
@@ -916,27 +1068,33 @@ function gitDirPointers(content: string): string[] {
 }
 
 /**
- * Refuse a workspace whose git metadata leads to a UNC or device path before
- * anything resolves the repository or runs git, both of which follow it. Every
- * `.git` from `cwd` up to the filesystem root is checked, since repository
- * discovery moves past one that does not resolve: the `.git` itself (a
- * symlink, or a `gitdir:` file read both as the resolver and as git read it),
- * its `commondir`, the metadata entries named above, and object alternates. Paths
- * that git reads through configuration (`core.worktree`, `include.path`) are
- * not covered here.
+ * Refuse a workspace whose git metadata leads to a UNC or device path, or
+ * redirects git, before anything resolves the repository or runs git, both of
+ * which follow it. An environment that redirects git, or names a share for
+ * it to open, is refused ({@link assertGitEnvironmentStaysLocal}).
+ * Every `.git` from `cwd` up to the filesystem root is checked, since
+ * repository discovery moves past one that does not resolve: the `.git`
+ * itself (a symlink, or a `gitdir:` file read both as the resolver and as git
+ * read it), its `commondir`, the metadata entries and config files named
+ * above, and object alternates.
  */
-export async function assertLocalGitMetadata(cwd: string): Promise<void> {
+export async function assertLocalGitMetadata(cwd: string, signal?: AbortSignal): Promise<void> {
+	await assertGitEnvironmentStaysLocal();
 	let dir = path.resolve(cwd);
 	for (;;) {
 		const candidate = path.join(dir, ".git");
 		const entry = await localGitEntry(candidate, candidate);
+		const worktree = await localGitPath(dir, dir);
 		if (entry?.kind === "directory") {
-			await assertLocalGitDir(entry.path, true);
+			await assertLocalGitDir(entry.path, { worktree, bases: [candidate] }, true, signal);
 		} else if (entry?.kind === "file") {
 			for (const pointer of gitDirPointers(await fs.readFile(entry.path, "utf8"))) {
 				// A relative pointer is relative to the directory that holds the `.git` name, not to a link target.
 				const gitDir = await localStoredPath(pointer, dir, `the gitdir named by ${candidate}`);
-				if ((await localGitEntry(gitDir, gitDir))?.kind === "directory") await assertLocalGitDir(gitDir, true);
+				if ((await localGitEntry(gitDir, gitDir))?.kind === "directory") {
+					const named = path.resolve(dir, pointer.trim());
+					await assertLocalGitDir(gitDir, { worktree, bases: [named] }, true, signal);
+				}
 			}
 		}
 		const parent = path.dirname(dir);
@@ -1017,7 +1175,7 @@ export async function collectWorkspaceState(
 	redact: FreshAuditRedactor = text => text,
 ): Promise<FreshAuditWorkspaceState> {
 	try {
-		await assertLocalGitMetadata(cwd);
+		await assertLocalGitMetadata(cwd, signal);
 	} catch (error) {
 		return { kind: "git_error", message: redact(error instanceof Error ? error.message : String(error)) };
 	}
@@ -1285,7 +1443,12 @@ export async function collectEvidenceBundle(options: {
 	const entries = redact ? redactSessionEntries(options.entries, redact) : options.entries;
 	const [workspace, artifactPaths] = await Promise.all([
 		collectWorkspaceState(options.cwd, options.signal, redact),
-		annotateArtifactPathExistence(extractArtifactPaths(entries), options.cwd),
+		// Paths are taken from the masked text; existence is checked on the paths they were masked from.
+		annotateArtifactPathExistence(
+			extractArtifactPaths(entries),
+			options.cwd,
+			redact ? unmaskedArtifactPaths(options.entries, redact) : undefined,
+		),
 	]);
 	options.signal?.throwIfAborted();
 	const { userRequests, attachments } = await resolveUserRequestImages(

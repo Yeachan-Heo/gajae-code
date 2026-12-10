@@ -563,6 +563,40 @@ describe("/fresh-audit runtime", () => {
 		expect(carriedTexts()).toEqual(expected);
 	});
 
+	it("keeps reporting requests an earlier audit omitted for size after each restart", async () => {
+		for (const tag of ["A", "B", "C", "D", "E"]) ctx.sessionManager.appendMessage(userMsg(tag.repeat(16_000)));
+		const audit = await runFreshAudit(ctx.session, {
+			runCritic: recordingRunner().runner,
+			resolveCritic: async () => forkAllowedCritic(),
+		});
+		const omitted = audit.record.bundle.userRequests.omitted;
+		expect(omitted).toBeGreaterThan(0);
+		expect(renderFreshAuditMarkdown(audit)).toContain(`Omitted: ${omitted} middle user request(s)`);
+		const first = await restartFromAudit(ctx.session, audit.record, audit.artifact);
+		if (!first) throw new Error("unreachable");
+		const [seed] = ctx.session.agent.state.messages as CustomMessage[];
+		expect((seed.details as { omittedRequests?: number }).omittedRequests).toBe(omitted);
+
+		// The carried requests now fit, so only the count the seed carries reports the gap.
+		const { calls, runner } = recordingRunner();
+		const after = await runFreshAudit(ctx.session, {
+			runCritic: runner,
+			resolveCritic: async () => forkAllowedCritic(),
+		});
+		expect(after.record.bundle.userRequests.omitted).toBe(omitted);
+		expect(renderFreshAuditMarkdown(after)).toContain(`Omitted: ${omitted} middle user request(s)`);
+		expect(calls[0].task).toContain(`${omitted} middle user request(s) are left out of \`userRequests\``);
+
+		// And after a second restart.
+		const second = await restartFromAudit(ctx.session, after.record, after.artifact);
+		if (!second) throw new Error("unreachable");
+		const later = await runFreshAudit(ctx.session, {
+			runCritic: recordingRunner().runner,
+			resolveCritic: async () => forkAllowedCritic(),
+		});
+		expect(later.record.bundle.userRequests.omitted).toBe(omitted);
+	});
+
 	it("defaults the critic model to the role binding chain without an explicit --model", async () => {
 		const chainFor = async (model: AgentDefinition["model"], explicit?: string) => {
 			const { calls, runner } = recordingRunner();
@@ -1851,6 +1885,37 @@ describe("restart cleanup interrupted by a crash", () => {
 			expect.objectContaining({ skill: "ralplan", reason: expect.stringContaining("already closed") }),
 		]);
 		expect(await liveSkills(sourceId)).toEqual([]);
+	}, 30_000);
+
+	it("reports an active mode state with no active entry when the restart could not identify the runs", async () => {
+		const statePath = modeStatePath(cwd, sourceId, "ralplan");
+		expect((await runNativeStateCommand(["clear", "--mode", "ralplan", "--session-id", sourceId], cwd)).status).toBe(
+			0,
+		);
+		// A run whose mode state is active but whose projection never landed.
+		const sync = vi.spyOn(activeStateModule, "syncSkillActiveState").mockResolvedValue(undefined);
+		try {
+			expect((await runNativeRalplanCommand(["--session-id", sourceId, "a plan"], cwd)).status).toBe(0);
+		} finally {
+			sync.mockRestore();
+		}
+		expect(await liveSkills(sourceId)).toEqual([]);
+		const active = await Bun.file(statePath).text();
+		// The restart cannot read the state when it records its targets; the cleanup later reads it empty.
+		vi.spyOn(activeStateModule, "readVisibleSkillActiveStateWithStatus").mockRejectedValueOnce(
+			new Error("state unreadable"),
+		);
+		const restarted = await restartFromAuditArtifact(own.session, artifact);
+		vi.restoreAllMocks();
+		expect(restarted?.superseded).toEqual([]);
+		expect(restarted?.failed).toEqual([
+			expect.objectContaining({
+				skill: "ralplan",
+				kind: "unconfirmed",
+				error: expect.stringContaining("has no active-state entry"),
+			}),
+		]);
+		expect(await Bun.file(statePath).text()).toBe(active);
 	}, 30_000);
 
 	it("does not clear newly created runs when the cleanup intent could not capture original targets", async () => {

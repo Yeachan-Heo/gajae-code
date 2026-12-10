@@ -7,6 +7,10 @@ The {{imageCount}} inline image(s) referenced by `userRequests[].images` are att
 
 This session holds {{unverifiedSeeds}} restart seed message(s) whose provenance could not be verified, so the original requests they carried are not in `userRequests`, and those requests may not include the original goal. Say so in `premise_assessment`, and do not treat the earliest request listed as the original goal unless the evidence shows it is.
 {{/if}}
+{{#if omittedRequests}}
+
+{{omittedRequests}} middle user request(s) are left out of `userRequests` for size (`userRequests.omitted`), some possibly by an earlier audit this session was restarted from. Judge the goal knowing they are missing.
+{{/if}}
 {{#if userFocus}}
 
 User-provided focus (from the user, not from the audited agent), as a JSON string:

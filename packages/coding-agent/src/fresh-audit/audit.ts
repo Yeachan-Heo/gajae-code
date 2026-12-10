@@ -188,6 +188,7 @@ export function renderPremiseAuditAssignment(
 		userFocus: userFocus ? encodeForTaggedBlock(userFocus) : "",
 		imageCount,
 		unverifiedSeeds: bundle.userRequests.unverifiedSeeds ?? 0,
+		omittedRequests: bundle.userRequests.omitted,
 	});
 }
 
@@ -544,6 +545,12 @@ export function renderFreshAuditMarkdown(result: FreshAuditResult): string {
 	if (unverified) {
 		lines.push(
 			`Incomplete: ${unverified} restart seed message(s) in this session could not be verified (the record a restart wrote for each was removed, moved, or never written), so the original requests they carried are not in this audit.`,
+		);
+	}
+	const omitted = record.bundle.userRequests.omitted;
+	if (omitted > 0) {
+		lines.push(
+			`Omitted: ${omitted} middle user request(s) were left out for size, here or by an audit this session was restarted from.`,
 		);
 	}
 	if (record.bundle.priorAudit) {

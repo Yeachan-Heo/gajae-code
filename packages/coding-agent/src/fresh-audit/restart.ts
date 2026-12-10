@@ -80,6 +80,11 @@ export interface FreshAuditRestartDetails {
 	 * not carry, so audits in the restarted session still report the gap.
 	 */
 	unverifiedSeeds?: number;
+	/**
+	 * `userRequests.omitted` of the audit this restart came from: requests left
+	 * out for size, so audits in the restarted session still report the gap.
+	 */
+	omittedRequests?: number;
 }
 
 export interface FreshAuditRestartCleanup extends SupersedeOutcome {
@@ -431,6 +436,7 @@ async function restartFromAuditExclusive(
 			...(record.bundle.userRequests.unverifiedSeeds
 				? { unverifiedSeeds: record.bundle.userRequests.unverifiedSeeds }
 				: {}),
+			...(record.bundle.userRequests.omitted > 0 ? { omittedRequests: record.bundle.userRequests.omitted } : {}),
 		};
 		const text = renderRestartSeed(record, artifact, userRequests);
 		await recordRestartSeedProvenance(cwd, details, identity.sessionId);

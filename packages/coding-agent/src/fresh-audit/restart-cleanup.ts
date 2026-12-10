@@ -351,14 +351,19 @@ export async function supersedeActiveWorkflows(
 			reason: `superseded by restart from audit ${sourceArtifact}`,
 		});
 	}
-	if (targets === "unknown") return outcome;
-	for (const target of targets) {
-		if (!target.unprojected || live.some(entry => entry.skill === target.skill)) continue;
+	// Runs with no active entry: those captured so, or, when nothing could be captured, every workflow,
+	// since an empty projection read now does not show that no run remains.
+	const unprojected =
+		targets === "unknown"
+			? SUPERSEDED_ON_RESTART
+			: targets.filter(target => target.unprojected).map(target => target.skill);
+	for (const skill of unprojected) {
+		if (live.some(entry => entry.skill === skill)) continue;
 		// Already reported as a run the snapshot could not rule out.
-		if (outcome.failed.some(failure => failure.skill === target.skill)) continue;
-		if (!(await modeStateMayBeActive(cwd, sessionId, target.skill))) continue;
+		if (outcome.failed.some(failure => failure.skill === skill)) continue;
+		if (!(await modeStateMayBeActive(cwd, sessionId, skill))) continue;
 		outcome.failed.push({
-			skill: target.skill,
+			skill,
 			sessionId,
 			error: "its mode state is active but has no active-state entry, so the run cannot be identified and was left open; close it if it is the superseded run",
 			kind: "unconfirmed",
