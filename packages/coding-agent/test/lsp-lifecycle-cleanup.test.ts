@@ -202,26 +202,144 @@ describe("LSP lifecycle cleanup", () => {
 					stdout: "pipe",
 					stderr: "pipe",
 				});
+				let childExited = false;
+				try {
+					const deadline = Date.now() + 5_000;
+					while (!fs.existsSync(probePidPath) && Date.now() < deadline) {
+						await Bun.sleep(10);
+					}
+					expect(fs.existsSync(probePidPath)).toBe(true);
+					const probePid = Number(fs.readFileSync(probePidPath, "utf8").trim());
+					expect(Number.isInteger(probePid) && probePid > 0).toBe(true);
 
-				const deadline = Date.now() + 5_000;
-				while (!fs.existsSync(probePidPath) && Date.now() < deadline) {
-					await Bun.sleep(10);
+					child.kill(signal);
+					const exitCode = await child.exited;
+					childExited = true;
+
+					expect(exitCode).toBe(expectedExitCode);
+					expect(fs.existsSync(serverSpawnedPath)).toBe(false);
+					expect(() => process.kill(probePid, 0)).toThrow();
+				} finally {
+					if (!childExited) {
+						try {
+							child.kill("SIGKILL");
+						} catch {
+							// Already exited.
+						}
+						await Promise.race([child.exited, Bun.sleep(2_000)]);
+					}
 				}
-				expect(fs.existsSync(probePidPath)).toBe(true);
-				const probePid = Number(fs.readFileSync(probePidPath, "utf8").trim());
-				expect(Number.isInteger(probePid) && probePid > 0).toBe(true);
-
-				child.kill(signal);
-				const exitCode = await child.exited;
-
-				expect(exitCode).toBe(expectedExitCode);
-				expect(fs.existsSync(serverSpawnedPath)).toBe(false);
-				expect(() => process.kill(probePid, 0)).toThrow();
 			} finally {
 				killPidIfAlive(probePidPath);
 				killPidIfAlive(serverSpawnedPath);
 				workspaceDir.removeSync();
 				binDir.removeSync();
+			}
+		},
+		15_000,
+	);
+
+	it.skipIf(process.platform === "win32")(
+		"completes LSP protocol shutdown before owned-process cleanup sends SIGTERM on an LSP-first process",
+		async () => {
+			const workspaceDir = TempDir.createSync("@pi-lsp-shutdown-order-");
+			const eventLogPath = path.join(workspaceDir.path(), "events.log");
+			const readyPath = path.join(workspaceDir.path(), "ready");
+			const fakeServerPath = path.join(workspaceDir.path(), "fake-lsp.mjs");
+
+			// Minimal LSP server that responds to initialize/shutdown and logs whether
+			// LSP shutdown or SIGTERM arrives first.
+			fs.writeFileSync(
+				fakeServerPath,
+				`#!${process.execPath}
+import * as fs from "node:fs";
+const logPath = ${JSON.stringify(eventLogPath)};
+const append = line => fs.appendFileSync(logPath, line + "\\n");
+process.on("SIGTERM", () => {
+	append("sigterm");
+	process.exit(143);
+});
+let buf = Buffer.alloc(0);
+const send = msg => {
+	const body = Buffer.from(JSON.stringify(msg), "utf8");
+	process.stdout.write(\`Content-Length: \${body.length}\\r\\n\\r\\n\`);
+	process.stdout.write(body);
+};
+process.stdin.on("data", chunk => {
+	buf = Buffer.concat([buf, chunk]);
+	while (true) {
+		const sep = buf.indexOf("\\r\\n\\r\\n");
+		if (sep === -1) break;
+		const header = buf.subarray(0, sep).toString("utf8");
+		const m = /Content-Length:\\s*(\\d+)/i.exec(header);
+		if (!m) break;
+		const len = Number(m[1]);
+		if (buf.length < sep + 4 + len) break;
+		const payload = JSON.parse(buf.subarray(sep + 4, sep + 4 + len).toString("utf8"));
+		buf = buf.subarray(sep + 4 + len);
+		if (payload.method === "initialize") {
+			send({ jsonrpc: "2.0", id: payload.id, result: { capabilities: {} } });
+		} else if (payload.method === "shutdown") {
+			append("lsp-shutdown");
+			send({ jsonrpc: "2.0", id: payload.id, result: null });
+		} else if (payload.method === "exit") {
+			append("lsp-exit");
+			process.exit(0);
+		}
+	}
+});
+`,
+				{ mode: 0o755 },
+			);
+
+			const script = `
+				import * as fs from "node:fs";
+				import { getOrCreateClient } from "./packages/coding-agent/src/lsp/client";
+
+				await getOrCreateClient(
+					{
+						command: "fake-lsp",
+						resolvedCommand: ${JSON.stringify(fakeServerPath)},
+						fileTypes: ["ts"],
+						rootMarkers: [],
+					},
+					${JSON.stringify(workspaceDir.path())},
+				);
+				fs.writeFileSync(${JSON.stringify(readyPath)}, "ready");
+				setInterval(() => {}, 10_000);
+			`;
+
+			const child = Bun.spawn([process.execPath, "-e", script], {
+				cwd: path.resolve(import.meta.dir, "../../.."),
+				env: process.env,
+				stdout: "pipe",
+				stderr: "pipe",
+			});
+			let childExited = false;
+			try {
+				const deadline = Date.now() + 8_000;
+				while (!fs.existsSync(readyPath) && Date.now() < deadline) {
+					await Bun.sleep(20);
+				}
+				expect(fs.existsSync(readyPath)).toBe(true);
+
+				child.kill("SIGTERM");
+				const exitCode = await child.exited;
+				childExited = true;
+
+				expect(exitCode).toBe(143);
+				const events = fs.readFileSync(eventLogPath, "utf8").trim().split("\n").filter(Boolean);
+				expect(events[0]).toBe("lsp-shutdown");
+			} finally {
+				if (!childExited) {
+					try {
+						child.kill("SIGKILL");
+					} catch {
+						// Already exited.
+					}
+					await Promise.race([child.exited, Bun.sleep(2_000)]);
+				}
+				workspaceDir.removeSync();
 			}
 		},
 		15_000,

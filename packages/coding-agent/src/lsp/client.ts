@@ -558,6 +558,7 @@ export async function getOrCreateClient(config: ServerConfig, cwd: string, initT
 				stdin: "pipe",
 				env: { ...projectSafeSpawnEnv(), ...env },
 				name: `lsp:${config.command}`,
+				preparePostmortemDispose: () => shutdownAll(),
 			});
 			const proc = owner.child;
 
@@ -1105,6 +1106,8 @@ export async function sendNotification(client: LspClient, method: string, params
 	}
 }
 
+let inFlightShutdown: Promise<void> | undefined;
+
 /**
  * Shutdown all LSP clients.
  */
@@ -1117,11 +1120,30 @@ export async function shutdownAll(): Promise<void> {
 	fileOperationLocks.clear();
 	const clientsToShutdown = Array.from(clients.values());
 	clients.clear();
-	await Promise.allSettled([
+	const previousShutdown = inFlightShutdown;
+	if (
+		clientsToShutdown.length === 0 &&
+		initializingToShutdown.length === 0 &&
+		inFlightPromises.length === 0 &&
+		previousShutdown
+	) {
+		await previousShutdown;
+		return;
+	}
+	const currentShutdown = Promise.allSettled([
+		...(previousShutdown ? [previousShutdown] : []),
 		...clientsToShutdown.map(client => shutdownClientInstance(client)),
 		...initializingToShutdown.map(client => shutdownClientInstance(client)),
 		...inFlightPromises,
-	]);
+	]).then(() => undefined);
+	inFlightShutdown = currentShutdown;
+	try {
+		await currentShutdown;
+	} finally {
+		if (inFlightShutdown === currentShutdown) {
+			inFlightShutdown = undefined;
+		}
+	}
 }
 
 /** Status of an LSP server */

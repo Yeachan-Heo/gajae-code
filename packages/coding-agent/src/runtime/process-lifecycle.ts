@@ -146,6 +146,12 @@ export interface SpawnOwnedOptions {
 	processGroup?: boolean;
 	/** Label used in diagnostics. */
 	name?: string;
+	/**
+	 * Optional hook awaited by `runtime:owned-processes` postmortem cleanup before
+	 * `owner.dispose()` sends `SIGTERM`, allowing protocol-level graceful shutdown
+	 * (such as LSP `shutdown`/`exit`) regardless of postmortem registration order.
+	 */
+	preparePostmortemDispose?: () => Promise<void> | void;
 }
 
 /** Result of a bounded {@link OwnedProcess.awaitExit}. */
@@ -187,13 +193,22 @@ export interface OwnedProcess {
 }
 
 const liveOwners = new Set<OwnedProcess>();
+const postmortemPreparers = new WeakMap<OwnedProcess, () => Promise<void> | void>();
 let ownedPostmortemRegistered = false;
 
 function ensureOwnedPostmortem(): void {
 	if (ownedPostmortemRegistered) return;
 	ownedPostmortemRegistered = true;
 	postmortem.register("runtime:owned-processes", async () => {
-		await Promise.all([...liveOwners].map(owner => owner.dispose().catch(() => undefined)));
+		await Promise.all(
+			[...liveOwners].map(async owner => {
+				const prepare = postmortemPreparers.get(owner);
+				if (prepare) {
+					await Promise.try(() => prepare()).catch(() => undefined);
+				}
+				await owner.dispose().catch(() => undefined);
+			}),
+		);
 	});
 }
 
@@ -381,6 +396,9 @@ export function spawnOwnedProcess(cmd: string[], opts: SpawnOwnedOptions = {}): 
 	};
 
 	liveOwners.add(owner);
+	if (opts.preparePostmortemDispose) {
+		postmortemPreparers.set(owner, opts.preparePostmortemDispose);
+	}
 
 	// When the root exits on its own (not via dispose), reconcile ownership by
 	// the *group*. After a short drain window: if the group is empty, deregister;
