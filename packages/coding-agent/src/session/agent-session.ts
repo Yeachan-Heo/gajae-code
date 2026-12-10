@@ -383,9 +383,12 @@ import { expandSlashCommand, type FileSlashCommand } from "../extensibility/slas
 import { FRESH_AUDIT_RESTART_MESSAGE_TYPE } from "../fresh-audit/evidence";
 import {
 	FRESH_AUDIT_RESTART_INTERRUPTED_MESSAGE_TYPE,
+	FRESH_AUDIT_RESTART_RECOVERY_WARNING_MESSAGE_TYPE,
 	type FreshAuditRestartCleanupIntent,
 	recoverRestartCleanup,
 	renderInterruptedRestartNotice,
+	renderRecoveredCleanupWarning,
+	type SupersedeOutcome,
 } from "../fresh-audit/restart-cleanup";
 import { assertDeepInterviewIntentManifest } from "../gjc-runtime/deep-interview-state";
 import { buildGjcRuntimeSessionEnv, consumePendingGoalModeRequest } from "../gjc-runtime/goal-mode-request";
@@ -17383,43 +17386,46 @@ export class AgentSession {
 	 * Finish a `restart from audit` cleanup a crash left pending for this
 	 * session, as the session the restart replaced or as its successor, before
 	 * its workflow state is hydrated. A successor reopened without its seed is
-	 * told where the previous session is. Checked once per opened session, and
-	 * not before a recovery-hydrated session is promoted to own its writes.
+	 * told where the previous session is, and a cleanup that leaves a superseded
+	 * run open or unconfirmed is reported before it settles. Checked once per
+	 * opened session, and not before a recovery-hydrated session is promoted to
+	 * own its writes.
 	 */
 	async #recoverRestartCleanupOnce(): Promise<void> {
 		if (this.#recoveryHydrationContext) return;
 		const sessionId = this.sessionManager.getSessionId();
 		if (this.#restartCleanupCheckedSessionId === sessionId) return;
 		this.#restartCleanupCheckedSessionId = sessionId;
-		const notifyInterrupted = async (intent: FreshAuditRestartCleanupIntent): Promise<void> => {
-			const content = renderInterruptedRestartNotice(intent);
-			const details = { sourceSessionId: intent.sourceSessionId, sourceArtifact: intent.sourceArtifact };
+		const deliver = async (customType: string, content: string, details: Record<string, unknown>): Promise<void> => {
 			if (this.#sessionTransitionKind !== undefined) {
 				// Mid-switch: no work may be submitted, and the switch builds its view from the transcript
 				// after this point, so a durable entry is what shows.
-				this.sessionManager.appendCustomMessageEntry(
-					FRESH_AUDIT_RESTART_INTERRUPTED_MESSAGE_TYPE,
-					content,
-					true,
-					details,
-					"agent",
-				);
+				this.sessionManager.appendCustomMessageEntry(customType, content, true, details, "agent");
 				return;
 			}
 			await this.sendCustomMessage(
-				{
-					customType: FRESH_AUDIT_RESTART_INTERRUPTED_MESSAGE_TYPE,
-					content,
-					display: true,
-					details,
-					attribution: "agent",
-				},
+				{ customType, content, display: true, details, attribution: "agent" },
 				{ deliverAs: "nextTurn" },
 			);
 		};
+		const source = (intent: FreshAuditRestartCleanupIntent) => ({
+			sourceSessionId: intent.sourceSessionId,
+			sourceArtifact: intent.sourceArtifact,
+		});
 		try {
 			const recoveries = await recoverRestartCleanup(this.sessionManager.getCwd(), sessionId, {
-				onAbandon: notifyInterrupted,
+				onAbandon: intent =>
+					deliver(
+						FRESH_AUDIT_RESTART_INTERRUPTED_MESSAGE_TYPE,
+						renderInterruptedRestartNotice(intent),
+						source(intent),
+					),
+				onUnresolved: (intent, outcome: SupersedeOutcome) =>
+					deliver(
+						FRESH_AUDIT_RESTART_RECOVERY_WARNING_MESSAGE_TYPE,
+						renderRecoveredCleanupWarning(intent, outcome),
+						{ ...source(intent), ...outcome },
+					),
 			});
 			for (const recovery of recoveries) {
 				if (recovery.status === "uncommitted") continue;

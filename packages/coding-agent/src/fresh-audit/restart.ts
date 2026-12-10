@@ -41,6 +41,7 @@ import {
 	completeRestartCleanup,
 	type FreshAuditRestartCleanupIntent,
 	prepareRestartCleanup,
+	renderSupersedeFailure,
 	type SupersedeFailure,
 	type SupersedeOutcome,
 	seedIsDurable,
@@ -492,12 +493,6 @@ export function renderRestartReport(result: RestartFromAuditResult): string {
 			`Closed live ${workflow.skill} run${workflow.phase ? ` (phase ${workflow.phase})` : ""}: ${workflow.reason}.`,
 		);
 	}
-	for (const failure of result.failed) {
-		// An unconfirmed run may be a newer one, so only a failed close of the superseded run suggests `--force`.
-		const clear = `gjc state clear --mode ${failure.skill} --session-id ${failure.sessionId}${failure.kind === "close" ? " --force" : ""}`;
-		lines.push(
-			`Could not close live ${failure.skill} run of session ${failure.sessionId}: ${failure.error}. ${failure.kind === "close" ? `Close it with \`${clear}\` if it is stale.` : `Check it first, and close it with \`${clear}\` only if it is the superseded run.`}`,
-		);
-	}
+	lines.push(...result.failed.map(renderSupersedeFailure));
 	return lines.join("\n");
 }

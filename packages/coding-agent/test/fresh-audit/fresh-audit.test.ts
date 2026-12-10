@@ -35,7 +35,9 @@ import {
 } from "../../src/fresh-audit/restart";
 import * as restartCleanupModule from "../../src/fresh-audit/restart-cleanup";
 import {
+	captureRestartTargets,
 	FRESH_AUDIT_RESTART_INTERRUPTED_MESSAGE_TYPE,
+	FRESH_AUDIT_RESTART_RECOVERY_WARNING_MESSAGE_TYPE,
 	type FreshAuditRestartCleanupIntent,
 	readRestartCleanupIntent,
 	restartCleanupIntentPath,
@@ -1612,6 +1614,62 @@ describe("restart cleanup interrupted by a crash", () => {
 		]);
 	}, 30_000);
 
+	it("warns the reopened session about a run it left unconfirmed before settling, and retries a warning it could not deliver", async () => {
+		const { successorId, successorFile } = await restartAndCrashAfterSeed();
+		// The user closes the superseded run by hand and starts a new one, which the cleanup must leave open.
+		expect(
+			(await runNativeStateCommand(["clear", "--mode", "ralplan", "--session-id", sourceId, "--force"], cwd)).status,
+		).toBe(0);
+		await Bun.sleep(5);
+		const started = await runNativeStateCommand(
+			[
+				"write",
+				"--mode",
+				"ralplan",
+				"--session-id",
+				sourceId,
+				"--input",
+				JSON.stringify({ active: true, current_phase: "planner" }),
+			],
+			cwd,
+		);
+		expect(started.status).toBe(0);
+
+		const sendCustomMessage = AgentSession.prototype.sendCustomMessage;
+		const failing = vi.spyOn(AgentSession.prototype, "sendCustomMessage").mockImplementation(async function (
+			this: AgentSession,
+			message,
+			options,
+		) {
+			if (message.customType === FRESH_AUDIT_RESTART_RECOVERY_WARNING_MESSAGE_TYPE) throw new Error("not now");
+			return sendCustomMessage.call(this, message, options);
+		});
+		const first = await reopenSession(successorFile, cwd);
+		failing.mockRestore();
+		await first.close();
+		// Not settled while the user has not been told.
+		const pending = await readRestartCleanupIntent(cwd, sourceId);
+		expect(pending?.status).toBe("pending");
+		expect(pending?.lastAttempt?.outcome.failed).toEqual([
+			expect.objectContaining({ skill: "ralplan", kind: "unconfirmed" }),
+		]);
+
+		const successor = await reopen(successorFile);
+		const warnings = (successor.agent.state.messages as CustomMessage[]).filter(
+			message => message.customType === FRESH_AUDIT_RESTART_RECOVERY_WARNING_MESSAGE_TYPE,
+		);
+		expect(warnings).toHaveLength(1);
+		const text = String(warnings[0]?.content);
+		expect(text).toContain(`live ralplan run(s) of session ${sourceId}`);
+		expect(text).toContain(`gjc state clear --mode ralplan --session-id ${sourceId}\``);
+		expect(text).not.toContain("--force");
+		expect(await readRestartCleanupIntent(cwd, sourceId)).toMatchObject({
+			status: "complete",
+			completedBy: successorId,
+		});
+		expect(await liveSkills(sourceId)).toEqual(["ralplan"]);
+	}, 30_000);
+
 	it("never closes a run started while the restart switches sessions", async () => {
 		const newSession = own.session.newSession.bind(own.session);
 		let started = false;
@@ -2084,6 +2142,196 @@ describe("restart cleanup interrupted by a crash", () => {
 });
 
 describe("supersedeActiveWorkflows", () => {
+	/** A ralplan run in `sessionId`, and the targets a restart captures for it. */
+	async function capturedRun(cwd: string, sessionId: string) {
+		const write = await runNativeStateCommand(
+			[
+				"write",
+				"--mode",
+				"ralplan",
+				"--session-id",
+				sessionId,
+				"--input",
+				JSON.stringify({ active: true, current_phase: "planner" }),
+			],
+			cwd,
+		);
+		expect(write.status).toBe(0);
+		const targets = await captureRestartTargets(cwd, sessionId);
+		if (!Array.isArray(targets)) throw new Error("expected captured runs");
+		expect(targets.map(target => target.skill)).toEqual(["ralplan"]);
+		return targets;
+	}
+	/** Ralplan publishes its projection after its mode state; this one lands late and re-stamps the run. */
+	async function republishProjection(cwd: string, sessionId: string, previous: string | undefined): Promise<void> {
+		const digest = await modeStateDigest(modeStatePath(cwd, sessionId, "ralplan"));
+		await Bun.sleep(5);
+		await activeStateModule.syncSkillActiveState({
+			cwd,
+			skill: "ralplan",
+			active: true,
+			phase: "planner",
+			sessionId,
+			source: "gjc-ralplan-native",
+		});
+		const [entry] = listActiveSkills(await readVisibleSkillActiveState(cwd, sessionId));
+		expect(entry?.activated_at).not.toBe(previous);
+		expect(await modeStateDigest(modeStatePath(cwd, sessionId, "ralplan"))).toBe(digest);
+	}
+
+	it("closes a captured run whose projection was re-stamped before the cleanup read it", async () => {
+		const ctx = await createTestSession();
+		try {
+			const cwd = ctx.sessionManager.getCwd();
+			const sessionId = ctx.sessionManager.getSessionId();
+			const targets = await capturedRun(cwd, sessionId);
+			await republishProjection(cwd, sessionId, targets[0]?.activatedAt);
+			const outcome = await supersedeActiveWorkflows(cwd, sessionId, "artifact://1", targets);
+			expect(outcome.failed).toEqual([]);
+			expect(outcome.superseded.map(entry => entry.skill)).toEqual(["ralplan"]);
+			expect(listActiveSkills(await readVisibleSkillActiveState(cwd, sessionId))).toEqual([]);
+		} finally {
+			await ctx.cleanup();
+		}
+	});
+
+	it("closes a captured run whose projection was re-stamped between the cleanup's read and its clear", async () => {
+		const ctx = await createTestSession();
+		try {
+			const cwd = ctx.sessionManager.getCwd();
+			const sessionId = ctx.sessionManager.getSessionId();
+			const targets = await capturedRun(cwd, sessionId);
+			const runNative = stateRuntimeModule.runNativeStateCommand;
+			const stamps: string[] = [];
+			let republished = false;
+			vi.spyOn(stateRuntimeModule, "runNativeStateCommand").mockImplementation(async (args, commandCwd) => {
+				if (args[0] === "clear") {
+					stamps.push(args[args.indexOf("--expect-activated-at") + 1] ?? "");
+					if (!republished) {
+						republished = true;
+						await republishProjection(cwd, sessionId, targets[0]?.activatedAt);
+					}
+				}
+				return runNative(args, commandCwd);
+			});
+			const outcome = await supersedeActiveWorkflows(cwd, sessionId, "artifact://1", targets);
+			expect(outcome.failed).toEqual([]);
+			expect(outcome.superseded.map(entry => entry.skill)).toEqual(["ralplan"]);
+			expect(stamps).toHaveLength(2);
+			expect(stamps[0]).toBe(targets[0]?.activatedAt ?? "");
+			expect(stamps[1]).not.toBe(stamps[0]);
+			expect(listActiveSkills(await readVisibleSkillActiveState(cwd, sessionId))).toEqual([]);
+		} finally {
+			vi.restoreAllMocks();
+			await ctx.cleanup();
+		}
+	});
+
+	it("closes a run captured without a projection once its projection lands over the same mode state", async () => {
+		const ctx = await createTestSession();
+		try {
+			const cwd = ctx.sessionManager.getCwd();
+			const sessionId = ctx.sessionManager.getSessionId();
+			// The mode state is written, its best-effort projection has not landed when the restart captures it.
+			const sync = vi.spyOn(activeStateModule, "syncSkillActiveState").mockResolvedValue(undefined);
+			const write = await runNativeStateCommand(
+				[
+					"write",
+					"--mode",
+					"ralplan",
+					"--session-id",
+					sessionId,
+					"--input",
+					JSON.stringify({ active: true, current_phase: "planner" }),
+				],
+				cwd,
+			);
+			expect(write.status).toBe(0);
+			sync.mockRestore();
+			expect(listActiveSkills(await readVisibleSkillActiveState(cwd, sessionId))).toEqual([]);
+			const targets = await captureRestartTargets(cwd, sessionId);
+			expect(targets).toEqual([expect.objectContaining({ skill: "ralplan", unprojected: true })]);
+			if (!Array.isArray(targets)) throw new Error("expected captured runs");
+			await republishProjection(cwd, sessionId, undefined);
+			const outcome = await supersedeActiveWorkflows(cwd, sessionId, "artifact://1", targets);
+			expect(outcome.failed).toEqual([]);
+			expect(outcome.superseded.map(entry => entry.skill)).toEqual(["ralplan"]);
+			expect(listActiveSkills(await readVisibleSkillActiveState(cwd, sessionId))).toEqual([]);
+		} finally {
+			vi.restoreAllMocks();
+			await ctx.cleanup();
+		}
+	});
+
+	it("leaves a re-stamped run open when its mode state changed too, before the read or before the clear", async () => {
+		const ctx = await createTestSession();
+		try {
+			const cwd = ctx.sessionManager.getCwd();
+			const sessionId = ctx.sessionManager.getSessionId();
+			const rewrite = async () => {
+				await Bun.sleep(5);
+				const write = await runNativeStateCommand(
+					[
+						"write",
+						"--mode",
+						"ralplan",
+						"--session-id",
+						sessionId,
+						"--input",
+						JSON.stringify({ active: true, current_phase: "architect" }),
+					],
+					cwd,
+				);
+				expect(write.status).toBe(0);
+			};
+			const live = async () =>
+				listActiveSkills(await readVisibleSkillActiveState(cwd, sessionId)).map(entry => entry.skill);
+			// A later write of the run (or a new run) before the cleanup reads it.
+			const before = await capturedRun(cwd, sessionId);
+			await rewrite();
+			const early = await supersedeActiveWorkflows(cwd, sessionId, "artifact://1", before);
+			expect(early.superseded).toEqual([]);
+			expect(early.failed).toEqual([
+				expect.objectContaining({
+					skill: "ralplan",
+					kind: "unconfirmed",
+					error: expect.stringContaining("after the restart"),
+				}),
+			]);
+			expect(await live()).toEqual(["ralplan"]);
+
+			// The same, landing between the cleanup's read and its clear, for a fresh run.
+			const reset = ["clear", "--mode", "ralplan", "--session-id", sessionId, "--force"];
+			expect((await runNativeStateCommand(reset, cwd)).status).toBe(0);
+			const targets = await capturedRun(cwd, sessionId);
+			const runNative = stateRuntimeModule.runNativeStateCommand;
+			let rewritten = false;
+			const clears = vi
+				.spyOn(stateRuntimeModule, "runNativeStateCommand")
+				.mockImplementation(async (args, commandCwd) => {
+					if (args[0] === "clear" && !rewritten) {
+						rewritten = true;
+						await rewrite();
+					}
+					return runNative(args, commandCwd);
+				});
+			const late = await supersedeActiveWorkflows(cwd, sessionId, "artifact://1", targets);
+			expect(clears.mock.calls.filter(call => call[0][0] === "clear")).toHaveLength(1);
+			expect(late.superseded).toEqual([]);
+			expect(late.failed).toEqual([
+				expect.objectContaining({
+					skill: "ralplan",
+					kind: "unconfirmed",
+					error: expect.stringContaining("changed before it could be closed"),
+				}),
+			]);
+			expect(await live()).toEqual(["ralplan"]);
+		} finally {
+			vi.restoreAllMocks();
+			await ctx.cleanup();
+		}
+	});
+
 	it("leaves a run without an activation stamp open, since a clear cannot be bound to it", async () => {
 		const ctx = await createTestSession();
 		try {

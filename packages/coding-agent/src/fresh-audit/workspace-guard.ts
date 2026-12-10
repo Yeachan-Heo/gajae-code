@@ -121,6 +121,16 @@ function realRootOf(root: string): string {
 	return resolved;
 }
 
+/**
+ * Where `target` (an absolute path) is on disk when it resolves inside the
+ * workspace `root` without following a link out of it; undefined otherwise. A
+ * nonexistent tail is kept. Throws when the workspace itself cannot be resolved
+ * safely or a component cannot be inspected.
+ */
+export function workspacePhysicalPath(target: string, root: string): string | undefined {
+	return physicalPath(target, path.resolve(root), realRootOf(root));
+}
+
 /** Directory a tool actually walks for `candidate`, plus the glob applied under it. */
 function scopeOf(candidate: string, globs: "none" | "search" | "find"): { base: string; glob?: string } {
 	if (globs === "search") {

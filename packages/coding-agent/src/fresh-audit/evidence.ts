@@ -18,6 +18,7 @@ import { canonicalJson } from "../sdk/broker/canonical-json";
 import type { SessionEntry } from "../session/session-manager";
 import { expandTilde } from "../tools/path-utils";
 import * as git from "../utils/git";
+import { workspacePhysicalPath } from "./workspace-guard";
 
 export const FRESH_AUDIT_BUNDLE_SCHEMA = "gjc.fresh_audit.evidence.v1";
 /** Session custom-entry type recording each persisted audit (never sent to the model). */
@@ -737,59 +738,13 @@ function isNetworkPath(candidate: string): boolean {
 	return /^[\\/]{2}/.test(candidate);
 }
 
-const MAX_SYMLINK_HOPS = 40;
-
-/** Filesystem root and remaining components of an absolute path. */
-function splitAbsolute(absolute: string): { root: string; components: string[] } {
-	const { root } = path.parse(absolute);
-	return {
-		root,
-		components: absolute
-			.slice(root.length)
-			.split(/[\\/]+/)
-			.filter(Boolean),
-	};
-}
-
 /**
- * Whether `target` exists, resolved one component at a time with `lstat` so no
- * symlink, junction, or other reparse point is followed blindly: a link whose
- * target is a UNC or device path, or (on Windows) another drive, which may be a
- * mapped network share, leaves the path unchecked (`undefined`).
- */
-async function existsWithoutNetwork(target: string, cwd: string): Promise<boolean | undefined> {
-	const anchor = path.parse(path.resolve(cwd)).root;
-	const offDrive = (root: string) => process.platform === "win32" && root.toLowerCase() !== anchor.toLowerCase();
-	let { root: current, components } = splitAbsolute(target);
-	if (isNetworkPath(current) || offDrive(current)) return undefined;
-	let hops = 0;
-	while (components.length > 0) {
-		const next = path.join(current, components.shift() as string);
-		let stats: Awaited<ReturnType<typeof fs.lstat>>;
-		try {
-			stats = await fs.lstat(next);
-		} catch {
-			return false;
-		}
-		if (!stats.isSymbolicLink()) {
-			current = next;
-			continue;
-		}
-		if (++hops > MAX_SYMLINK_HOPS) return false;
-		const link = await fs.readlink(next);
-		if (isNetworkPath(link)) return undefined;
-		const resolved = splitAbsolute(path.resolve(current, link));
-		if (isNetworkPath(resolved.root) || offDrive(resolved.root)) return undefined;
-		current = resolved.root;
-		components = [...resolved.components, ...components];
-	}
-	return true;
-}
-
-/**
- * Annotate each path with whether it currently exists on disk. Paths that
- * would reach a network location (UNC or device paths, or links to them) are
- * left unchecked (`exists` absent) rather than contacting a host.
+ * Annotate each path inside the audited workspace with whether it currently
+ * exists. The path is resolved one component at a time with `lstat`, following
+ * a link only while it stays inside the workspace, so nothing outside it is
+ * touched: a path outside the workspace, or one that leaves it through a link
+ * (to another local directory, a UNC or device path, or another drive), is left
+ * unchecked (`exists` absent), and the critic learns nothing about it.
  */
 export async function annotateArtifactPathExistence(
 	paths: readonly FreshAuditArtifactPath[],
@@ -798,13 +753,19 @@ export async function annotateArtifactPathExistence(
 	return Promise.all(
 		paths.map(async entry => {
 			if (isNetworkPath(entry.path)) return { ...entry };
-			let exists: boolean | undefined;
+			let physical: string | undefined;
 			try {
-				exists = await existsWithoutNetwork(resolveUserPath(entry.path, cwd), cwd);
+				physical = workspacePhysicalPath(resolveUserPath(entry.path, cwd), cwd);
 			} catch {
-				exists = false;
+				physical = undefined;
 			}
-			return exists === undefined ? { ...entry } : { ...entry, exists };
+			if (physical === undefined) return { ...entry };
+			// Every component is resolved; `lstat` reads only the final entry.
+			const exists = await fs.lstat(physical).then(
+				() => true,
+				() => false,
+			);
+			return { ...entry, exists };
 		}),
 	);
 }

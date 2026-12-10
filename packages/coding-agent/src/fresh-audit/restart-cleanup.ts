@@ -63,9 +63,13 @@ export interface SupersedeFailure {
 
 /**
  * A run a restart supersedes, identified by its active entry's `activated_at`
- * stamp and the digest of its mode state file. Every state write re-stamps the
- * entry and rewrites the mode state, so a run written after the restart (a new
- * run, or the old one resumed) no longer matches and is never closed.
+ * stamp and the digest of its mode state file. Every write of a mode state
+ * sets a new `updated_at`, so a run whose mode state was written after the
+ * restart began (a new run, or the old one advanced) no longer matches and is
+ * never closed. A workflow publishes the stamped projection after its mode
+ * state, so a stamp that changed over an unchanged digest is the same run
+ * re-projected (a same-phase `gjc ralplan` call only re-projects); it is
+ * cleared under its current stamp.
  */
 export interface SupersedeTarget {
 	skill: SupersededSkill;
@@ -74,8 +78,9 @@ export interface SupersedeTarget {
 	stateSha256?: string;
 	/**
 	 * The mode state is active but no active-state entry projects it (the
-	 * workflow's best-effort projection was never written). Such a run cannot be
-	 * bound to a generation, so it is reported while it stays active, never closed.
+	 * workflow's best-effort projection was never written). Such a run is reported
+	 * while it stays unprojected; a projection published later over the same
+	 * mode state digest binds it, and it is then closed like any target.
 	 */
 	unprojected?: true;
 }
@@ -94,6 +99,9 @@ export interface SupersedeOutcome {
 
 /** Notice shown in a successor reopened without its seed. */
 export const FRESH_AUDIT_RESTART_INTERRUPTED_MESSAGE_TYPE = "fresh-audit-restart-interrupted";
+
+/** Warning shown in a reopened session whose recovered cleanup left a superseded run open or unconfirmed. */
+export const FRESH_AUDIT_RESTART_RECOVERY_WARNING_MESSAGE_TYPE = "fresh-audit-restart-recovery-warning";
 
 const INTENT_FILE = "fresh-audit-restart-cleanup.json";
 const POINTER_FILE = "fresh-audit-restart-source.json";
@@ -270,7 +278,9 @@ export async function supersedeActiveWorkflows(
 			});
 			continue;
 		}
-		const target = targets.find(target => target.skill === skill && target.activatedAt === entry.activated_at);
+		const target =
+			targets.find(target => target.skill === skill && target.activatedAt === entry.activated_at) ??
+			(await sameGenerationTarget(cwd, sessionId, skill, targets));
 		if (!target) {
 			if (targets.some(target => target.skill === skill)) {
 				outcome.failed.push({
@@ -297,31 +307,14 @@ export async function supersedeActiveWorkflows(
 			});
 			continue;
 		}
-		let error: string | undefined;
-		let changed = false;
-		try {
-			// Read before the recorded-clear check, so a write landing in between changes the digest.
-			const current = await modeStateDigest(modeStatePath(cwd, sessionId, skill));
-			const recorded = await clearAlreadyRecorded(cwd, sessionId, skill);
-			// The clear re-checks both under the state lock, so a run started after this check stays
-			// open. An interrupted clear already rewrote the mode state; it is bound to that state.
-			const args = [
-				"clear",
-				"--mode",
-				skill,
-				"--session-id",
-				sessionId,
-				"--expect-activated-at",
-				entry.activated_at,
-				"--expect-state-sha256",
-				recorded ? current : target.stateSha256,
-			];
-			if (recorded) args.push("--force");
-			const result = await runNativeStateCommand(args, cwd);
-			changed = result.status === STATE_CLEAR_PRECONDITION_FAILED_STATUS;
-			if (result.status !== 0) error = (result.stderr ?? "").trim() || `exit ${result.status}`;
-		} catch (caught) {
-			error = caught instanceof Error ? caught.message : String(caught);
+		let activatedAt = entry.activated_at;
+		let { error, changed } = await clearRun(cwd, sessionId, skill, activatedAt, target.stateSha256);
+		for (let attempt = 0; changed && attempt < MAX_RESTAMPED_CLEARS; attempt++) {
+			// A delayed projection re-stamps the entry of the same run; its unchanged mode state proves it.
+			const restamped = await restampedActivation(cwd, sessionId, skill, activatedAt, target.stateSha256);
+			if (!restamped) break;
+			activatedAt = restamped;
+			({ error, changed } = await clearRun(cwd, sessionId, skill, activatedAt, target.stateSha256));
 		}
 		if (changed) {
 			if (!(await stillLive(cwd, sessionId, skill))) {
@@ -343,7 +336,7 @@ export async function supersedeActiveWorkflows(
 			});
 			continue;
 		}
-		if (error === undefined && (await runStillLive(cwd, sessionId, skill, entry.activated_at))) {
+		if (error === undefined && (await runStillLive(cwd, sessionId, skill, activatedAt))) {
 			// The clear reported success, but the run is still projected as live: it was not closed.
 			error = "the clear reported success but the run's active entry is still live";
 		}
@@ -372,6 +365,93 @@ export async function supersedeActiveWorkflows(
 		});
 	}
 	return outcome;
+}
+
+/**
+ * Clears of one run retried after its entry was re-stamped. Each retry needs a new stamp
+ * over the same mode state, so this only bounds a projection that keeps being republished.
+ */
+const MAX_RESTAMPED_CLEARS = 3;
+
+/**
+ * One compare-and-clear of the run activated at `activatedAt` whose mode state had digest
+ * `stateSha256` when the restart began. `changed` when the clear's precondition failed: the
+ * entry or the mode state is no longer that.
+ */
+async function clearRun(
+	cwd: string,
+	sessionId: string,
+	skill: SupersededSkill,
+	activatedAt: string,
+	stateSha256: string,
+): Promise<{ error?: string; changed: boolean }> {
+	try {
+		// Read before the recorded-clear check, so a write landing in between changes the digest.
+		const current = await modeStateDigest(modeStatePath(cwd, sessionId, skill));
+		const recorded = await clearAlreadyRecorded(cwd, sessionId, skill);
+		// The clear re-checks both under the state lock, so a run started after this check stays
+		// open. An interrupted clear already rewrote the mode state; it is bound to that state.
+		const args = [
+			"clear",
+			"--mode",
+			skill,
+			"--session-id",
+			sessionId,
+			"--expect-activated-at",
+			activatedAt,
+			"--expect-state-sha256",
+			recorded ? current : stateSha256,
+		];
+		if (recorded) args.push("--force");
+		const result = await runNativeStateCommand(args, cwd);
+		const changed = result.status === STATE_CLEAR_PRECONDITION_FAILED_STATUS;
+		if (result.status === 0) return { changed };
+		return { changed, error: (result.stderr ?? "").trim() || `exit ${result.status}` };
+	} catch (caught) {
+		return { changed: false, error: caught instanceof Error ? caught.message : String(caught) };
+	}
+}
+
+/**
+ * The target of `skill` for a live entry whose `activated_at` matches none: the workflow
+ * persists its mode state before it publishes the projection, so a projection published
+ * after the restart began re-stamps the same run. The run is that target only while its
+ * mode state still has the captured digest; every write of a mode state sets a new
+ * `updated_at`, so a later write or a new run changes it.
+ */
+async function sameGenerationTarget(
+	cwd: string,
+	sessionId: string,
+	skill: SupersededSkill,
+	targets: readonly SupersedeTarget[],
+): Promise<SupersedeTarget | undefined> {
+	const target = targets.find(target => target.skill === skill && target.stateSha256 !== undefined);
+	if (!target) return undefined;
+	const current = await modeStateDigest(modeStatePath(cwd, sessionId, skill)).catch(() => undefined);
+	return current === target.stateSha256 ? target : undefined;
+}
+
+/**
+ * The live entry's new `activated_at` after a clear of the run stamped `previous` failed its
+ * precondition, when only the projection changed: the mode state still has digest
+ * `stateSha256`. Undefined when the mode state changed or the state cannot be read.
+ */
+async function restampedActivation(
+	cwd: string,
+	sessionId: string,
+	skill: SupersededSkill,
+	previous: string,
+	stateSha256: string,
+): Promise<string | undefined> {
+	try {
+		if ((await modeStateDigest(modeStatePath(cwd, sessionId, skill))) !== stateSha256) return undefined;
+		const read = await readVisibleSkillActiveStateWithStatus(cwd, sessionId);
+		if (read.status === "failed") return undefined;
+		const stamp = listActiveSkills(read.state).find(entry => entry.skill === skill)?.activated_at;
+		return stamp && stamp !== previous ? stamp : undefined;
+	} catch {
+		return undefined;
+	}
 }
 
 /** True when the mode state of `skill` is active, or cannot be read and so may be. */
@@ -552,16 +632,35 @@ export async function abandonRestartCleanup(cwd: string, intent: FreshAuditResta
  * Close the superseded workflows of a committed intent. While a recorded run
  * fails to close, the intent stays pending with this attempt's outcome and
  * the next reopen of either session retries that run (only that run); runs
- * the state could not rule out are reported once and not retried.
+ * the state could not rule out are not retried, and the intent settles over
+ * them only once `onUnresolved` has reported them.
  */
 export async function completeRestartCleanup(
 	cwd: string,
 	intent: FreshAuditRestartCleanupIntent,
 	completedBy: string,
+	options: {
+		/**
+		 * Tell the user about runs left open or unconfirmed. The intent settles only after
+		 * this succeeds; a failure keeps it pending, so the next reopen reports them again.
+		 */
+		onUnresolved?: (outcome: SupersedeOutcome) => Promise<void> | void;
+	} = {},
 ): Promise<{ outcome: SupersedeOutcome; settled: boolean }> {
 	const outcome = await supersedeActiveWorkflows(cwd, intent.sourceSessionId, intent.sourceArtifact, intent.runs);
 	const at = new Date().toISOString();
-	const settled = outcome.failed.every(failure => failure.kind !== "close");
+	let settled = outcome.failed.every(failure => failure.kind !== "close");
+	if (outcome.failed.length > 0 && options.onUnresolved) {
+		try {
+			await options.onUnresolved(outcome);
+		} catch (error) {
+			settled = false;
+			logger.warn("Could not report restart cleanup left unresolved; a later reopen reports it again", {
+				sourceSessionId: intent.sourceSessionId,
+				error: error instanceof Error ? error.message : String(error),
+			});
+		}
+	}
 	const record: FreshAuditRestartCleanupIntent = settled
 		? { ...intent, status: "complete", completedAt: at, completedBy, outcome, lastAttempt: undefined }
 		: { ...intent, status: "pending", lastAttempt: { at, by: completedBy, outcome } };
@@ -607,6 +706,25 @@ export async function seedIsDurable(intent: FreshAuditRestartCleanupIntent): Pro
 	});
 }
 
+/** One line for a run a cleanup could not close or confirm closed, with how to close it. */
+export function renderSupersedeFailure(failure: SupersedeFailure): string {
+	// An unconfirmed run may be a newer one, so only a failed close of the superseded run suggests `--force`.
+	const clear = `gjc state clear --mode ${failure.skill} --session-id ${failure.sessionId}${failure.kind === "close" ? " --force" : ""}`;
+	return `Could not close live ${failure.skill} run of session ${failure.sessionId}: ${failure.error}. ${failure.kind === "close" ? `Close it with \`${clear}\` if it is stale.` : `Check it first, and close it with \`${clear}\` only if it is the superseded run.`}`;
+}
+
+/** Warning for a reopened session whose recovered restart cleanup left runs open or unconfirmed. */
+export function renderRecoveredCleanupWarning(
+	intent: FreshAuditRestartCleanupIntent,
+	outcome: SupersedeOutcome,
+): string {
+	const skills = [...new Set(outcome.failed.map(failure => failure.skill))].join(", ");
+	return [
+		`Warning: finishing the restart from fresh audit ${intent.sourceArtifact} could not close or confirm closed the live ${skills} run(s) of session ${intent.sourceSessionId}; do not resume them.`,
+		...outcome.failed.map(renderSupersedeFailure),
+	].join("\n");
+}
+
 /** Notice for a successor reopened without its seed. */
 export function renderInterruptedRestartNotice(intent: FreshAuditRestartCleanupIntent): string {
 	return [
@@ -628,6 +746,8 @@ export async function recoverRestartCleanup(
 	options: {
 		/** Tell the reopened successor; the intent is withdrawn only after this succeeds. */
 		onAbandon?: (intent: FreshAuditRestartCleanupIntent) => Promise<void> | void;
+		/** Tell the reopened session about runs the cleanup left open or unconfirmed; see {@link completeRestartCleanup}. */
+		onUnresolved?: (intent: FreshAuditRestartCleanupIntent, outcome: SupersedeOutcome) => Promise<void> | void;
 	} = {},
 ): Promise<FreshAuditRestartCleanupRecovery[]> {
 	const pending: FreshAuditRestartCleanupIntent[] = [];
@@ -652,7 +772,10 @@ export async function recoverRestartCleanup(
 			}
 			continue;
 		}
-		const { outcome, settled } = await completeRestartCleanup(cwd, intent, sessionId);
+		const report = options.onUnresolved;
+		const { outcome, settled } = await completeRestartCleanup(cwd, intent, sessionId, {
+			...(report ? { onUnresolved: (unresolved: SupersedeOutcome) => report(intent, unresolved) } : {}),
+		});
 		if (outcome.failed.length > 0) {
 			logger.warn("Restart cleanup could not close every superseded workflow", {
 				sourceSessionId: intent.sourceSessionId,

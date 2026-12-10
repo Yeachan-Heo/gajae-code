@@ -65,7 +65,7 @@ export interface DiffOptions {
 	 * effective config gets an empty `clean`, `smudge`, and `process` and
 	 * `required=false`, and submodules are compared by their recorded commit
 	 * only (`--ignore-submodules=dirty`), since their own config may define
-	 * other filters.
+	 * other filters. Needs git 2.32 or newer; an older git fails the command.
 	 */
 	readonly noContentFilters?: boolean;
 	/** Fail instead of fetching missing partial-clone objects from a promisor remote. */
@@ -81,7 +81,9 @@ export interface StatusOptions {
 	 * effective config gets an empty `clean`, `smudge`, and `process` and
 	 * `required=false`, and submodules are compared by their recorded commit
 	 * only (`--ignore-submodules=dirty`), since their own config may define
-	 * other filters.
+	 * other filters. No configured excludes file (`core.excludesFile`) is read,
+	 * and git 2.32 or newer, which never follows a symlinked in-tree ignore
+	 * file, is required; an older git fails the command.
 	 */
 	readonly noContentFilters?: boolean;
 	/** Fail instead of fetching missing partial-clone objects from a promisor remote. */
@@ -256,19 +258,29 @@ async function runCommand(
 	return { exitCode: exitCode ?? 0, stdout, stderr };
 }
 
-/** `GIT_CONFIG_COUNT` (the only override that takes any key `git config` lists) needs git 2.31. */
-const MIN_CONTENT_FILTER_OVERRIDE_GIT = [2, 31] as const;
-let gitVersionSupportsConfigCount: Promise<boolean> | undefined;
+/**
+ * Oldest git that reads a working tree inertly: 2.31 added `GIT_CONFIG_COUNT`
+ * (the only override that takes any key `git config` lists), and 2.32 stopped
+ * following an in-tree `.gitignore` or `.gitattributes` that is a symbolic
+ * link, which could otherwise point at a network share.
+ */
+const MIN_INERT_READ_GIT = [2, 32] as const;
+let gitVersionReadsInertly: Promise<boolean> | undefined;
 
-function supportsConfigCount(cwd: string): Promise<boolean> {
-	gitVersionSupportsConfigCount ??= runCommand(cwd, ["--version"]).then(result => {
-		const match = /git version (\d+)\.(\d+)/.exec(result.stdout);
-		if (result.exitCode !== 0 || !match) return false;
-		const [major, minor] = [Number(match[1]), Number(match[2])];
-		const [needMajor, needMinor] = MIN_CONTENT_FILTER_OVERRIDE_GIT;
-		return major > needMajor || (major === needMajor && minor >= needMinor);
-	});
-	return gitVersionSupportsConfigCount;
+/** Whether `git --version` output names a git at least {@link MIN_INERT_READ_GIT}. */
+export function gitVersionAtLeastInertRead(versionOutput: string): boolean {
+	const match = /git version (\d+)\.(\d+)/.exec(versionOutput);
+	if (!match) return false;
+	const [major, minor] = [Number(match[1]), Number(match[2])];
+	const [needMajor, needMinor] = MIN_INERT_READ_GIT;
+	return major > needMajor || (major === needMajor && minor >= needMinor);
+}
+
+function readsInertly(cwd: string): Promise<boolean> {
+	gitVersionReadsInertly ??= runCommand(cwd, ["--version"]).then(
+		result => result.exitCode === 0 && gitVersionAtLeastInertRead(result.stdout),
+	);
+	return gitVersionReadsInertly;
 }
 
 /**
@@ -276,22 +288,25 @@ function supportsConfigCount(cwd: string): Promise<boolean> {
  * run: every `filter.<driver>` the effective config defines gets an empty
  * `clean`, `smudge`, and `process` and `required=false`, and submodules, whose
  * own config may define other drivers, are compared by recorded commit only.
+ * `core.excludesFile` is emptied, so no configured excludes file (the
+ * repository's own config may name a network path) is opened; untracked files
+ * it would hide are listed.
  *
  * The overrides go through `GIT_CONFIG_COUNT`, which takes any key `git config`
  * lists (a `-c` argument would split a driver name at its first `=`), after any
  * inherited `GIT_CONFIG_KEY_<n>`, so they win. An inherited
  * `GIT_CONFIG_PARAMETERS` (`git -c`) would be applied after them and is dropped.
- * A git too old for `GIT_CONFIG_COUNT`, or a key git cannot parse back, fails
- * the command instead of running it unfiltered.
+ * A git older than {@link MIN_INERT_READ_GIT}, or a key git cannot parse back,
+ * fails the command instead of running it unfiltered.
  */
 async function withoutContentFilters(
 	cwd: string,
 	args: readonly string[],
 	options: CommandOptions,
 ): Promise<{ args: string[]; env: Record<string, string | undefined> }> {
-	if (!(await supportsConfigCount(cwd))) {
+	if (!(await readsInertly(cwd))) {
 		throw new Error(
-			`git ${MIN_CONTENT_FILTER_OVERRIDE_GIT.join(".")} or newer is required to read the working tree without running configured content filters.`,
+			`git ${MIN_INERT_READ_GIT.join(".")} or newer is required to read the working tree without running configured content filters or following a symlinked ignore file.`,
 		);
 	}
 	const noInheritedParameters = { ...options.env, GIT_CONFIG_PARAMETERS: undefined };
@@ -305,12 +320,15 @@ async function withoutContentFilters(
 		// `filter..clean` is the empty-named driver that the attribute `filter=` selects.
 		if (key.startsWith("filter.") && last >= "filter.".length) drivers.add(key.slice("filter.".length, last));
 	}
-	const overrides = [...drivers].flatMap(driver => [
-		[`filter.${driver}.clean`, ""],
-		[`filter.${driver}.smudge`, ""],
-		[`filter.${driver}.process`, ""],
-		[`filter.${driver}.required`, "false"],
-	]);
+	const overrides = [
+		["core.excludesFile", ""],
+		...[...drivers].flatMap(driver => [
+			[`filter.${driver}.clean`, ""],
+			[`filter.${driver}.smudge`, ""],
+			[`filter.${driver}.process`, ""],
+			[`filter.${driver}.required`, "false"],
+		]),
+	];
 	const inherited = { ...projectSafeSpawnEnv(), ...options.env };
 	const inheritedCount = Number.parseInt(inherited.GIT_CONFIG_COUNT ?? "0", 10);
 	const offset = Number.isSafeInteger(inheritedCount) && inheritedCount > 0 ? inheritedCount : 0;

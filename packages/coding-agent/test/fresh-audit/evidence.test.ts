@@ -24,6 +24,7 @@ import {
 	resolveUserRequestImages,
 } from "../../src/fresh-audit/evidence";
 import type { SessionEntry } from "../../src/session/session-manager";
+import { gitVersionAtLeastInertRead } from "../../src/utils/git";
 
 let counter = 0;
 function entry(message: AgentMessage): SessionEntry {
@@ -595,6 +596,49 @@ describe("fresh-audit evidence bundle", () => {
 		stat.mockRestore();
 	});
 
+	it("never probes a path outside the workspace, directly or through a link, and records no existence for it", async () => {
+		const base = fs.mkdtempSync(path.join(os.tmpdir(), "fresh-audit-outside-"));
+		tempDirs.push(base);
+		const dir = path.join(base, "workspace");
+		const outside = path.join(base, "elsewhere");
+		fs.mkdirSync(path.join(dir, "docs"), { recursive: true });
+		fs.mkdirSync(outside);
+		fs.writeFileSync(path.join(dir, "docs", "plan.pdf"), "x");
+		fs.writeFileSync(path.join(outside, "secret.pdf"), "x");
+		fs.symlinkSync(outside, path.join(dir, "linked"));
+		fs.symlinkSync(path.join(outside, "secret.pdf"), path.join(dir, "secret-link.pdf"));
+		const lstatSync = vi.spyOn(fs, "lstatSync");
+		const lstat = vi.spyOn(fsPromises, "lstat");
+		const stat = vi.spyOn(fsPromises, "stat");
+		try {
+			const annotated = await annotateArtifactPathExistence(
+				[
+					{ path: path.join(outside, "secret.pdf"), source: "tool_result" },
+					{ path: "../elsewhere/secret.pdf", source: "tool_result" },
+					{ path: "linked/secret.pdf", source: "tool_result" },
+					{ path: "secret-link.pdf", source: "tool_result" },
+					{ path: "docs/plan.pdf", source: "tool_argument" },
+					{ path: path.join(dir, "docs", "missing.pdf"), source: "tool_result" },
+				],
+				dir,
+			);
+			expect(annotated.map(item => ("exists" in item ? item.exists : "unchecked"))).toEqual([
+				"unchecked",
+				"unchecked",
+				"unchecked",
+				"unchecked",
+				true,
+				false,
+			]);
+			// Nothing below the outside directory was looked at, so its contents cannot leak through `exists`.
+			for (const spy of [lstatSync, lstat, stat]) expect(statCallsUnder(spy, [outside])).toEqual([]);
+		} finally {
+			lstatSync.mockRestore();
+			lstat.mockRestore();
+			stat.mockRestore();
+		}
+	});
+
 	it("expands both home-directory separators the way the file tools do", () => {
 		// Windows: `~\\` is the platform separator form of `~/`.
 		expect(resolveUserPath("~\\docs\\deck.pdf", "C:\\repo", "C:\\Users\\u", path.win32)).toBe(
@@ -927,6 +971,48 @@ describe("fresh-audit evidence bundle", () => {
 		expect(state.diff).toContain("+two");
 		expect(state.diff).toContain("+Subproject commit");
 		expect(fs.existsSync(marker)).toBe(false);
+	});
+
+	it("reads no configured excludes file or symlinked ignore file while listing untracked files", async () => {
+		const base = fs.mkdtempSync(path.join(os.tmpdir(), "fresh-audit-excludes-"));
+		tempDirs.push(base);
+		const repo = path.join(base, "repo");
+		const outside = path.join(base, "elsewhere");
+		fs.mkdirSync(repo);
+		fs.mkdirSync(outside);
+		const run = (...args: string[]) => {
+			const result = Bun.spawnSync(["git", ...args], { cwd: repo });
+			if (result.exitCode !== 0) throw new Error(result.stderr.toString());
+		};
+		run("init", "-q");
+		// The repository's own config may name any path, a network share included.
+		fs.writeFileSync(path.join(outside, "excludes"), "by-excludes-file.txt\n");
+		run("config", "core.excludesFile", path.join(outside, "excludes"));
+		fs.writeFileSync(path.join(outside, "ignore-rules"), "by-linked-gitignore.txt\n");
+		fs.symlinkSync(path.join(outside, "ignore-rules"), path.join(repo, ".gitignore"));
+		fs.writeFileSync(path.join(repo, "by-excludes-file.txt"), "x\n");
+		fs.writeFileSync(path.join(repo, "by-linked-gitignore.txt"), "x\n");
+		// Read with the user's own settings, both rule files apply only by following the config or the link.
+		const plain = Bun.spawnSync(["git", "-c", "core.symlinks=true", "status", "--porcelain"], { cwd: repo });
+		expect(plain.stdout.toString()).not.toContain("by-excludes-file.txt");
+		const state = await collectWorkspaceState(repo);
+		if (state.kind !== "git") throw new Error(`expected git state, got ${state.kind}`);
+		expect(state.status).toContain("by-excludes-file.txt");
+		expect(state.status).toContain("by-linked-gitignore.txt");
+	});
+
+	it("requires a git that never follows a symlinked in-tree ignore file", () => {
+		for (const old of ["git version 2.31.8", "git version 2.30.0.windows.1", "git version 1.99.0", "not git"]) {
+			expect(gitVersionAtLeastInertRead(old)).toBe(false);
+		}
+		for (const current of [
+			"git version 2.32.0",
+			"git version 2.54.0",
+			"git version 2.32.0.windows.1",
+			"git version 3.0.0",
+		]) {
+			expect(gitVersionAtLeastInertRead(current)).toBe(true);
+		}
 	});
 
 	it("reports a missing partial-clone object as a git error instead of fetching it", async () => {
