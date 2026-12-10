@@ -133,6 +133,20 @@ function emptySnapshot(): SnapshotResponse {
 	};
 }
 
+/** Only emitted when the entire store operation has not mutated broker state. */
+export class AuthBrokerMutationRejectedError extends AuthBrokerError {}
+
+async function rejectBeforeMutation<T>(request: Promise<T>): Promise<T> {
+	try {
+		return await request;
+	} catch (error) {
+		if (error instanceof AuthBrokerError && error.rejectedBeforeMutation) {
+			throw new AuthBrokerMutationRejectedError(error.message, { status: error.status, cause: error });
+		}
+		throw error;
+	}
+}
+
 interface CacheEntry {
 	value: string;
 	expiresAtSec: number;
@@ -1014,7 +1028,7 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 	 * the uploaded rows come back.
 	 */
 	async upsertAuthCredentialRemote(provider: string, credential: AuthCredential): Promise<StoredAuthCredential[]> {
-		const uploaded = await this.#client.uploadCredential(provider, credential);
+		const uploaded = await rejectBeforeMutation(this.#client.uploadCredential(provider, credential));
 		await this.refreshSnapshot();
 		await this.#confirmServed(provider, uploaded.entries);
 		return this.listAuthCredentials(provider);
@@ -1028,7 +1042,7 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 			inserted,
 			reason,
 			entries: uploadedEntries,
-		} = await this.#client.uploadCredentialIfAbsent(provider, credential);
+		} = await rejectBeforeMutation(this.#client.uploadCredentialIfAbsent(provider, credential));
 		await this.refreshSnapshot();
 		// Check visibility for both newly inserted and existing rows returned by the server.
 		// If returned rows are absent from the refreshed snapshot, the provider is unserved.
@@ -1042,7 +1056,7 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 	): Promise<AuthCredentialIfAbsentResult> {
 		let response: CredentialIfAbsentUploadResponse;
 		try {
-			response = await this.#client.uploadCredentialIfProviderEmpty(provider, credential);
+			response = await rejectBeforeMutation(this.#client.uploadCredentialIfProviderEmpty(provider, credential));
 		} catch (error) {
 			// An older broker has no such route; never fall back to the identity-updating if-absent path.
 			if (error instanceof AuthBrokerError && error.status === 404) throw new CredentialImportUnsupportedError();
@@ -1074,12 +1088,17 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 		credentials: AuthCredential[],
 	): Promise<StoredAuthCredential[]> {
 		const existing = this.listAuthCredentials(provider);
+		let mutated = false;
+		const beforeFirstMutation = <T>(request: Promise<T>): Promise<T> =>
+			mutated ? request : rejectBeforeMutation(request);
 		for (const entry of existing) {
-			await this.#client.disableCredential(entry.id, "replaced by newer credential");
+			await beforeFirstMutation(this.#client.disableCredential(entry.id, "replaced by newer credential"));
+			mutated = true;
 		}
-		await this.refreshSnapshot();
+		await beforeFirstMutation(this.refreshSnapshot());
 		for (const credential of credentials) {
-			const uploaded = await this.#client.uploadCredential(provider, credential);
+			const uploaded = await beforeFirstMutation(this.#client.uploadCredential(provider, credential));
+			mutated = true;
 			await this.refreshSnapshot();
 			await this.#confirmServed(provider, uploaded.entries);
 		}

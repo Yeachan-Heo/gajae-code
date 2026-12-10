@@ -5,6 +5,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import {
 	AuthBrokerClient,
+	AuthBrokerError,
 	AuthStorage,
 	HybridAuthCredentialStore,
 	RemoteAuthCredentialStore,
@@ -51,6 +52,209 @@ describe("PR 7930 public routing regressions", () => {
 	function hybrid(): HybridAuthCredentialStore {
 		return new HybridAuthCredentialStore({ broker: remote, local, brokerAuthority: AUTHORITY });
 	}
+
+	for (const method of ["upsert", "replace", "ifAbsent", "import"] as const) {
+		test(`R10 F1 ${method} authorization rejection releases only its intent`, async () => {
+			const client = new AuthBrokerClient({ url: server.url, token: "rotated-token" });
+			const rejectedRemote = new RemoteAuthCredentialStore({ client, streamSnapshots: false });
+			const store = new HybridAuthCredentialStore({ broker: rejectedRemote, local, brokerAuthority: AUTHORITY });
+			try {
+				const upload =
+					method === "replace"
+						? store.replaceAuthCredentialsRemote("openai", [credential])
+						: method === "ifAbsent"
+							? store.upsertAuthCredentialRemoteIfAbsent!("openai", credential)
+							: method === "import"
+								? store.insertAuthCredentialRemoteIfProviderEmpty("openai", credential)
+								: store.upsertAuthCredentialRemote("openai", credential);
+				await expect(upload).rejects.toThrow();
+				expect(local.listFallbackIntents(AUTHORITY)).toEqual([]);
+				await hybrid().waitForReady?.();
+				expect(brokerStorage.listCredentialInventory("openai")).toEqual([]);
+			} finally {
+				rejectedRemote.close();
+			}
+		});
+
+		test(`R10 F2 ${method} stale local route cannot orphan a later login`, async () => {
+			local.markBrokerLocalProvider(AUTHORITY, "openai");
+			local.upsertAuthCredentialForProvider(`${AUTHORITY}:openai`, credential);
+			const stale = hybrid();
+			const peerLocal = await SqliteAuthCredentialStore.open(path.join(dir, "agent.db"));
+			try {
+				const peer = new HybridAuthCredentialStore({
+					broker: remote,
+					local: peerLocal,
+					brokerAuthority: AUTHORITY,
+				});
+				peer.deleteAuthCredentialsForProvider("openai", "logout");
+				expect(peerLocal.listBrokerLocalProviders(AUTHORITY)).toEqual([]);
+				if (method === "replace") await stale.replaceAuthCredentialsRemote("openai", [credential]);
+				else if (method === "ifAbsent") await stale.upsertAuthCredentialRemoteIfAbsent!("openai", credential);
+				else if (method === "import") await stale.insertAuthCredentialRemoteIfProviderEmpty("openai", credential);
+				else await stale.upsertAuthCredentialRemote("openai", credential);
+				expect(
+					hybrid()
+						.listAuthCredentials("openai")
+						.map(row => row.credential),
+				).toEqual([credential]);
+				expect(peer.listAuthCredentials("openai").map(row => row.credential)).toEqual([credential]);
+				expect(local.listAuthCredentials(`${AUTHORITY}:openai`)).toEqual([]);
+			} finally {
+				peerLocal.close();
+			}
+		});
+	}
+
+	test("R10 F2 active broker route observes a peer's local transition", () => {
+		const active = hybrid();
+		local.markBrokerLocalProvider(AUTHORITY, PROVIDER);
+		local.upsertAuthCredentialForProvider(`${AUTHORITY}:${PROVIDER}`, credential);
+		expect(active.listAuthCredentials(PROVIDER).map(row => row.credential)).toEqual([credential]);
+	});
+
+	test("R10 F1 post-upload snapshot 401 retains ambiguous intent", async () => {
+		const refresh = spyOn(remote, "refreshSnapshot").mockRejectedValue(
+			new AuthBrokerError("snapshot unauthorized", { status: 401, rejectedBeforeMutation: true }),
+		);
+		try {
+			await expect(hybrid().upsertAuthCredentialRemote("openai", credential)).rejects.toThrow(
+				"snapshot unauthorized",
+			);
+			expect(brokerStorage.listCredentialInventory("openai")).toHaveLength(1);
+			expect(local.listFallbackIntents(AUTHORITY)[0]?.credentials).toEqual([credential]);
+		} finally {
+			refresh.mockRestore();
+		}
+	});
+
+	test("R10 F1 replacement 401 after a successful mutation retains intent", async () => {
+		await remote.upsertAuthCredentialRemote("openai", credential);
+		const upload = spyOn(remote.client, "uploadCredential").mockRejectedValue(
+			new AuthBrokerError("upload unauthorized", { status: 401, rejectedBeforeMutation: true }),
+		);
+		try {
+			await expect(hybrid().replaceAuthCredentialsRemote("openai", [credential])).rejects.toThrow(
+				"upload unauthorized",
+			);
+			expect(local.listFallbackIntents(AUTHORITY)[0]?.credentials).toEqual([credential]);
+		} finally {
+			upload.mockRestore();
+		}
+	});
+
+	test("R10 F1 retry 401 after a lost accepted response retains intent", async () => {
+		let requests = 0;
+		const fetchImpl = Object.assign(
+			async (input: string | URL | Request, init?: RequestInit) => {
+				if (init?.method !== "POST") return fetch(input, init);
+				requests++;
+				if (requests > 1) return new Response("unauthorized", { status: 401 });
+				await fetch(input, init);
+				throw new Error("lost accepted response");
+			},
+			{ preconnect: fetch.preconnect },
+		);
+		const client = new AuthBrokerClient({ url: server.url, token: "token", fetchImpl, maxRetries: 1 });
+		const retryRemote = new RemoteAuthCredentialStore({ client, streamSnapshots: false });
+		try {
+			const store = new HybridAuthCredentialStore({ broker: retryRemote, local, brokerAuthority: AUTHORITY });
+			await expect(store.upsertAuthCredentialRemote("openai", credential)).rejects.toThrow("401");
+			expect(requests).toBe(2);
+			expect(brokerStorage.listCredentialInventory("openai")).toHaveLength(1);
+			expect(local.listFallbackIntents(AUTHORITY)[0]?.credentials).toEqual([credential]);
+		} finally {
+			retryRemote.close();
+		}
+	});
+
+	test("R10 F2 marker removal cannot interleave with a local write", async () => {
+		local.markBrokerLocalProvider(AUTHORITY, PROVIDER);
+		const peer = new Database(path.join(dir, "agent.db"));
+		peer.exec("PRAGMA busy_timeout = 0");
+		const original = local.upsertAuthCredentialForProvider.bind(local);
+		const write = spyOn(local, "upsertAuthCredentialForProvider").mockImplementation((provider, value) => {
+			expect(() => peer.query("DELETE FROM auth_broker_local_providers WHERE provider = ?").run(PROVIDER)).toThrow(
+				"locked",
+			);
+			return original(provider, value);
+		});
+		try {
+			await hybrid().upsertAuthCredentialRemote(PROVIDER, credential);
+			expect(
+				hybrid()
+					.listAuthCredentials(PROVIDER)
+					.map(row => row.credential),
+			).toEqual([credential]);
+		} finally {
+			write.mockRestore();
+			peer.close();
+		}
+	});
+
+	test("R10 F3 v7 ownerless intents survive schema upgrade and cannot be claimed", async () => {
+		local.writeFallbackIntent(AUTHORITY, PROVIDER, "upsert", [credential]);
+		local.close();
+		const db = new Database(path.join(dir, "agent.db"));
+		db.exec("ALTER TABLE auth_broker_fallback_intents DROP COLUMN owner; UPDATE auth_schema_version SET version = 7");
+		db.close();
+		local = await SqliteAuthCredentialStore.open(path.join(dir, "agent.db"));
+		local.deleteFallbackIntent(AUTHORITY, PROVIDER, "new-owner");
+		expect(local.listFallbackIntents(AUTHORITY)[0]?.credentials).toEqual([credential]);
+		expect(() => local.writeFallbackIntent(AUTHORITY, PROVIDER, "upsert", [credential])).toThrow();
+		await expect(hybrid().waitForReady?.()).rejects.toThrow("re-sync");
+	});
+
+	test("R10 F3 concurrent connections cannot overwrite or clear an accepted lost-response intent", async () => {
+		const peerLocal = await SqliteAuthCredentialStore.open(path.join(dir, "agent.db"));
+		const peer = new HybridAuthCredentialStore({ broker: remote, local: peerLocal, brokerAuthority: AUTHORITY });
+		const accepted = Promise.withResolvers<void>();
+		const loseResponse = Promise.withResolvers<void>();
+		const upload = spyOn(remote, "upsertAuthCredentialRemote").mockImplementation(async (provider, value) => {
+			if (value.type === "api_key" && value.key === "other") return [];
+			await brokerStorage.set(provider, value);
+			accepted.resolve();
+			await loseResponse.promise;
+			throw new Error("Lost response after acceptance");
+		});
+		// Model both processes having observed no intent before either acquired it.
+		const staleRead = spyOn(peerLocal, "listFallbackIntents").mockReturnValue([]);
+		try {
+			const first = hybrid()
+				.upsertAuthCredentialRemote("openai", credential)
+				.catch(error => error as Error);
+			await accepted.promise;
+			await expect(peer.upsertAuthCredentialRemote("openai", { type: "api_key", key: "other" })).rejects.toThrow();
+			loseResponse.resolve();
+			expect(String(await first)).toContain("Lost response");
+			staleRead.mockRestore();
+			expect(upload).toHaveBeenCalledTimes(1);
+			expect(peerLocal.listFallbackIntents(AUTHORITY)[0]?.credentials).toEqual([credential]);
+			await expect(peer.waitForReady?.()).rejects.toThrow("re-sync");
+		} finally {
+			loseResponse.resolve();
+			staleRead.mockRestore();
+			upload.mockRestore();
+			peerLocal.close();
+		}
+	});
+
+	test("R10 F3 completion is owner-scoped across connections and successive operations", async () => {
+		const peer = await SqliteAuthCredentialStore.open(path.join(dir, "agent.db"));
+		try {
+			const first = local.writeFallbackIntent(AUTHORITY, PROVIDER, "upsert", [credential]);
+			peer.deleteFallbackIntent(AUTHORITY, PROVIDER, "not-the-owner");
+			expect(local.listFallbackIntents(AUTHORITY)).toHaveLength(1);
+			local.deleteFallbackIntent(AUTHORITY, PROVIDER, first);
+			const second = peer.writeFallbackIntent(AUTHORITY, PROVIDER, "upsert", [credential]);
+			local.deleteFallbackIntent(AUTHORITY, PROVIDER, first);
+			expect(peer.listFallbackIntents(AUTHORITY)).toHaveLength(1);
+			peer.deleteFallbackIntent(AUTHORITY, PROVIDER, second);
+			expect(local.listFallbackIntents(AUTHORITY)).toEqual([]);
+		} finally {
+			peer.close();
+		}
+	});
 
 	test("R9 F1 lost upload response preserves intent and blocks use, retries and logout", async () => {
 		const upload = spyOn(remote, "upsertAuthCredentialRemote").mockImplementation(async (provider, value) => {

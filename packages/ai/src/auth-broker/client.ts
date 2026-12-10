@@ -53,11 +53,16 @@ export interface AuthBrokerClientOptions {
 export class AuthBrokerError extends Error {
 	readonly status: number | undefined;
 	readonly body: string | undefined;
-	constructor(message: string, opts: { status?: number; body?: string; cause?: unknown } = {}) {
+	readonly rejectedBeforeMutation: boolean;
+	constructor(
+		message: string,
+		opts: { status?: number; body?: string; cause?: unknown; rejectedBeforeMutation?: boolean } = {},
+	) {
 		super(message, { cause: opts.cause });
 		this.name = "AuthBrokerError";
 		this.status = opts.status;
 		this.body = opts.body;
+		this.rejectedBeforeMutation = opts.rejectedBeforeMutation ?? false;
 	}
 }
 
@@ -442,6 +447,8 @@ export class AuthBrokerClient {
 					throw new AuthBrokerError(`Auth broker request failed: ${response.status} ${response.statusText}`, {
 						status: response.status,
 						body: text,
+						// A previous lost response may already have mutated broker state.
+						rejectedBeforeMutation: attempt === 0 && response.status === 401,
 					});
 				}
 				return response;

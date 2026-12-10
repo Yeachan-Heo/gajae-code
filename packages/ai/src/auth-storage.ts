@@ -8371,7 +8371,7 @@ type SerializedCredentialRecord = {
 	identityKey: string | null;
 };
 
-const AUTH_SCHEMA_VERSION = 7;
+const AUTH_SCHEMA_VERSION = 8;
 const SQLITE_NOW_EPOCH = "CAST(strftime('%s','now') AS INTEGER)";
 
 function normalizeStoredAccountId(accountId: string | null | undefined): string | null {
@@ -8741,6 +8741,7 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 			CREATE TABLE IF NOT EXISTS auth_broker_fallback_intents (
 				broker_authority TEXT NOT NULL,
 				provider TEXT NOT NULL,
+				owner TEXT,
 				mode TEXT NOT NULL CHECK (mode IN ('upsert', 'replace')),
 				credentials_json TEXT NOT NULL,
 				created_at INTEGER NOT NULL,
@@ -8852,6 +8853,16 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 		}
 		if (fromVersion < 7) {
 			this.#migrateAuthSchemaV6ToV7();
+		}
+		if (fromVersion < 8) {
+			this.withWriteLock(() => {
+				const columns = this.#db
+					.query<{ name: string }, []>("PRAGMA table_info(auth_broker_fallback_intents)")
+					.all();
+				if (!columns.some(column => column.name === "owner")) {
+					this.#db.run("ALTER TABLE auth_broker_fallback_intents ADD COLUMN owner TEXT");
+				}
+			});
 		}
 	}
 
@@ -9765,21 +9776,23 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 		provider: string,
 		mode: "upsert" | "replace",
 		credentials: AuthCredential[],
-	): void {
+	): string {
 		const now = Math.floor(Date.now() / 1000);
+		const owner = crypto.randomUUID();
 		const credentialsJson = JSON.stringify(credentials);
 		this.#db
 			.query(
-				"INSERT OR REPLACE INTO auth_broker_fallback_intents (broker_authority, provider, mode, credentials_json, created_at) VALUES (?, ?, ?, ?, ?)",
+				"INSERT INTO auth_broker_fallback_intents (broker_authority, provider, mode, credentials_json, created_at, owner) VALUES (?, ?, ?, ?, ?, ?)",
 			)
-			.run(brokerAuthority, provider, mode, credentialsJson, now);
+			.run(brokerAuthority, provider, mode, credentialsJson, now, owner);
+		return owner;
 	}
 
 	/** Remove a fallback intent after successful recovery or broker serving. */
-	deleteFallbackIntent(brokerAuthority: string, provider: string): void {
+	deleteFallbackIntent(brokerAuthority: string, provider: string, owner: string): void {
 		this.#db
-			.query("DELETE FROM auth_broker_fallback_intents WHERE broker_authority = ? AND provider = ?")
-			.run(brokerAuthority, provider);
+			.query("DELETE FROM auth_broker_fallback_intents WHERE broker_authority = ? AND provider = ? AND owner = ?")
+			.run(brokerAuthority, provider, owner);
 	}
 
 	/** List all fallback intents for a broker authority. */

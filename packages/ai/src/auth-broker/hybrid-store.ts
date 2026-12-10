@@ -27,7 +27,7 @@ import type {
 } from "../auth-storage";
 import { AuthBrokerError } from "./client";
 import type { RemoteAuthCredentialStore } from "./remote-store";
-import { AuthBrokerUnservedProviderError } from "./remote-store";
+import { AuthBrokerMutationRejectedError, AuthBrokerUnservedProviderError } from "./remote-store";
 
 /** The two stores {@link HybridAuthCredentialStore} splits providers between. */
 export interface HybridAuthCredentialStoreOptions {
@@ -61,6 +61,7 @@ export class HybridAuthCredentialStore implements AuthCredentialStore {
 	readonly #local: SqliteAuthCredentialStore;
 	readonly #brokerAuthority: string | undefined;
 	#localProviders: Set<string>;
+	readonly #intentOwners = new Map<string, string>();
 
 	constructor(opts: HybridAuthCredentialStoreOptions) {
 		this.#broker = opts.broker;
@@ -87,6 +88,28 @@ export class HybridAuthCredentialStore implements AuthCredentialStore {
 	/** Re-read authoritative routing from the database rather than using the constructor-time cache. */
 	#refreshLocalProviders(): void {
 		this.#localProviders = new Set(this.#local.listBrokerLocalProviders(this.#brokerAuthority));
+	}
+
+	#writeIntent(provider: string, mode: "upsert" | "replace", credentials: AuthCredential[]): void {
+		if (!this.#brokerAuthority) return;
+		const owner = this.#local.writeFallbackIntent(this.#brokerAuthority, provider, mode, credentials);
+		this.#intentOwners.set(provider, owner);
+	}
+
+	#completeIntent(provider: string): void {
+		const owner = this.#intentOwners.get(provider);
+		if (this.#brokerAuthority && owner) {
+			this.#local.deleteFallbackIntent(this.#brokerAuthority, provider, owner);
+		}
+	}
+
+	/** Marker inspection and local writes share the last-credential removal transaction lock. */
+	#writeLocal<T>(provider: string, write: (qualified: string) => T): T | undefined {
+		return this.#local.withWriteLock(() => {
+			this.#refreshLocalProviders();
+			if (!this.#localProviders.has(provider)) return undefined;
+			return write(this.#qualifyLocalProvider(provider));
+		});
 	}
 
 	/** Qualify a provider name with broker authority for credential isolation in SQLite. */
@@ -157,6 +180,10 @@ export class HybridAuthCredentialStore implements AuthCredentialStore {
 		active.add(key);
 		try {
 			return await operation();
+		} catch (error) {
+			// Authorization is checked before the broker dispatches a credential mutation.
+			if (error instanceof AuthBrokerMutationRejectedError) this.#completeIntent(provider);
+			throw error;
 		} finally {
 			active.delete(key);
 		}
@@ -173,6 +200,7 @@ export class HybridAuthCredentialStore implements AuthCredentialStore {
 
 	listAuthCredentials(provider?: string): StoredAuthCredential[] {
 		this.#assertNoUnresolvedIntent(provider, true);
+		this.#refreshLocalProviders();
 		if (provider !== undefined) {
 			if (this.#localProviders.has(provider)) {
 				// Use qualified provider name to isolate credentials by broker authority
@@ -225,31 +253,29 @@ export class HybridAuthCredentialStore implements AuthCredentialStore {
 	replaceAuthCredentialsForProvider(provider: string, credentials: AuthCredential[]): StoredAuthCredential[] {
 		this.#assertNoUnresolvedIntent(provider);
 		if (credentials.length === 0) this.#assertNoPendingRevocations(provider);
-		if (!this.#localProviders.has(provider))
-			return this.#broker.replaceAuthCredentialsForProvider(provider, credentials);
-		// Use qualified provider name to isolate credentials by broker authority
-		this.#local.replaceAuthCredentialsForProvider(this.#qualifyLocalProvider(provider), credentials);
-		return this.listAuthCredentials(provider);
+		return (
+			this.#writeLocal(provider, qualified =>
+				this.#local
+					.replaceAuthCredentialsForProvider(qualified, credentials)
+					.map(row => toHybridRow(row, provider)),
+			) ?? this.#broker.replaceAuthCredentialsForProvider(provider, credentials)
+		);
 	}
 
 	upsertAuthCredentialForProvider(provider: string, credential: AuthCredential): StoredAuthCredential[] {
 		this.#assertNoUnresolvedIntent(provider);
-		if (!this.#localProviders.has(provider)) {
-			try {
-				return this.#broker.upsertAuthCredentialForProvider(provider, credential);
-			} catch (error) {
-				if (error instanceof AuthBrokerUnservedProviderError) {
-					this.#keepLocal(provider);
-					// Use qualified provider name to isolate credentials by broker authority
-					this.#local.upsertAuthCredentialForProvider(this.#qualifyLocalProvider(provider), credential);
-					return this.listAuthCredentials(provider);
-				}
-				throw error;
-			}
+		const local = this.#writeLocal(provider, qualified =>
+			this.#local.upsertAuthCredentialForProvider(qualified, credential).map(row => toHybridRow(row, provider)),
+		);
+		if (local !== undefined) return local;
+		try {
+			return this.#broker.upsertAuthCredentialForProvider(provider, credential);
+		} catch (error) {
+			if (!(error instanceof AuthBrokerUnservedProviderError)) throw error;
+			return this.#commitLocalFallback(provider, unservedCredentialIds(error), qualified =>
+				this.#local.upsertAuthCredentialForProvider(qualified, credential).map(row => toHybridRow(row, provider)),
+			);
 		}
-		// Use qualified provider name to isolate credentials by broker authority
-		this.#local.upsertAuthCredentialForProvider(this.#qualifyLocalProvider(provider), credential);
-		return this.listAuthCredentials(provider);
 	}
 
 	async replaceAuthCredentialsRemote(
@@ -257,76 +283,74 @@ export class HybridAuthCredentialStore implements AuthCredentialStore {
 		credentials: AuthCredential[],
 	): Promise<StoredAuthCredential[]> {
 		this.#assertNoUnresolvedIntent(provider);
-		if (!this.#localProviders.has(provider)) {
-			// P3: Write recovery intent BEFORE broker call
-			// Preserve the credential and block unsafe retries if the broker outcome becomes ambiguous.
-			if (this.#brokerAuthority) {
-				this.#local.writeFallbackIntent(this.#brokerAuthority, provider, "replace", credentials);
-			}
-
-			try {
-				const result = await this.#upload(provider, () =>
-					this.#broker.replaceAuthCredentialsRemote(provider, credentials),
-				);
-				// Broker succeeded: delete the intent since we don't need recovery
-				if (this.#brokerAuthority) {
-					this.#local.deleteFallbackIntent(this.#brokerAuthority, provider);
-				}
-				return result;
-			} catch (error) {
-				if (error instanceof AuthBrokerUnservedProviderError) {
-					const unservedIds = unservedCredentialIds(error);
-					this.#commitLocalFallback(provider, unservedIds, qualified =>
-						this.#local.replaceAuthCredentialsForProvider(qualified, credentials),
-					);
-					await this.#disableUnservedEntries(unservedIds, provider);
-					return this.listAuthCredentials(provider);
-				}
-				// Any other error: leave the intent in place and rethrow
-				// Ambiguous outcomes require explicit broker-side recovery, never an automatic retry.
-				throw error;
-			}
+		const local = this.#writeLocal(provider, qualified =>
+			this.#local.replaceAuthCredentialsForProvider(qualified, credentials).map(row => toHybridRow(row, provider)),
+		);
+		if (local !== undefined) return local;
+		// P3: Write recovery intent BEFORE broker call
+		// Preserve the credential and block unsafe retries if the broker outcome becomes ambiguous.
+		if (this.#brokerAuthority) {
+			this.#writeIntent(provider, "replace", credentials);
 		}
-		// Use qualified provider name to isolate credentials by broker authority
-		this.#local.replaceAuthCredentialsForProvider(this.#qualifyLocalProvider(provider), credentials);
-		return this.listAuthCredentials(provider);
+
+		try {
+			const result = await this.#upload(provider, () =>
+				this.#broker.replaceAuthCredentialsRemote(provider, credentials),
+			);
+			// Broker succeeded: delete the intent since we don't need recovery
+			if (this.#brokerAuthority) {
+				this.#completeIntent(provider);
+			}
+			return result;
+		} catch (error) {
+			if (error instanceof AuthBrokerUnservedProviderError) {
+				const unservedIds = unservedCredentialIds(error);
+				this.#commitLocalFallback(provider, unservedIds, qualified =>
+					this.#local.replaceAuthCredentialsForProvider(qualified, credentials),
+				);
+				await this.#disableUnservedEntries(unservedIds, provider);
+				return this.listAuthCredentials(provider);
+			}
+			// Any other error: leave the intent in place and rethrow
+			// Ambiguous outcomes require explicit broker-side recovery, never an automatic retry.
+			throw error;
+		}
 	}
 
 	async upsertAuthCredentialRemote(provider: string, credential: AuthCredential): Promise<StoredAuthCredential[]> {
 		this.#assertNoUnresolvedIntent(provider);
-		if (!this.#localProviders.has(provider)) {
-			// P3: Write recovery intent BEFORE broker call
-			// Preserve the credential and block unsafe retries if the broker outcome becomes ambiguous.
-			if (this.#brokerAuthority) {
-				this.#local.writeFallbackIntent(this.#brokerAuthority, provider, "upsert", [credential]);
-			}
-
-			try {
-				const result = await this.#upload(provider, () =>
-					this.#broker.upsertAuthCredentialRemote(provider, credential),
-				);
-				// Broker succeeded: delete the intent since we don't need recovery
-				if (this.#brokerAuthority) {
-					this.#local.deleteFallbackIntent(this.#brokerAuthority, provider);
-				}
-				return result;
-			} catch (error) {
-				if (error instanceof AuthBrokerUnservedProviderError) {
-					const unservedIds = unservedCredentialIds(error);
-					this.#commitLocalFallback(provider, unservedIds, qualified =>
-						this.#local.upsertAuthCredentialForProvider(qualified, credential),
-					);
-					await this.#disableUnservedEntries(unservedIds, provider);
-					return this.listAuthCredentials(provider);
-				}
-				// Any other error: leave the intent in place and rethrow
-				// Ambiguous outcomes require explicit broker-side recovery, never an automatic retry.
-				throw error;
-			}
+		const local = this.#writeLocal(provider, qualified =>
+			this.#local.upsertAuthCredentialForProvider(qualified, credential).map(row => toHybridRow(row, provider)),
+		);
+		if (local !== undefined) return local;
+		// P3: Write recovery intent BEFORE broker call
+		// Preserve the credential and block unsafe retries if the broker outcome becomes ambiguous.
+		if (this.#brokerAuthority) {
+			this.#writeIntent(provider, "upsert", [credential]);
 		}
-		// Use qualified provider name to isolate credentials by broker authority
-		this.#local.upsertAuthCredentialForProvider(this.#qualifyLocalProvider(provider), credential);
-		return this.listAuthCredentials(provider);
+
+		try {
+			const result = await this.#upload(provider, () =>
+				this.#broker.upsertAuthCredentialRemote(provider, credential),
+			);
+			// Broker succeeded: delete the intent since we don't need recovery
+			if (this.#brokerAuthority) {
+				this.#completeIntent(provider);
+			}
+			return result;
+		} catch (error) {
+			if (error instanceof AuthBrokerUnservedProviderError) {
+				const unservedIds = unservedCredentialIds(error);
+				this.#commitLocalFallback(provider, unservedIds, qualified =>
+					this.#local.upsertAuthCredentialForProvider(qualified, credential),
+				);
+				await this.#disableUnservedEntries(unservedIds, provider);
+				return this.listAuthCredentials(provider);
+			}
+			// Any other error: leave the intent in place and rethrow
+			// Ambiguous outcomes require explicit broker-side recovery, never an automatic retry.
+			throw error;
+		}
 	}
 
 	async deleteAuthCredentialsRemote(provider: string, disabledCause: string): Promise<void> {
@@ -351,31 +375,19 @@ export class HybridAuthCredentialStore implements AuthCredentialStore {
 
 	upsertAuthCredentialForProviderIfAbsent(provider: string, credential: AuthCredential): AuthCredentialIfAbsentResult {
 		this.#assertNoUnresolvedIntent(provider);
-		if (!this.#localProviders.has(provider)) {
+		let result = this.#writeLocal(provider, qualified =>
+			this.#local.upsertAuthCredentialForProviderIfAbsent(qualified, credential),
+		);
+		if (result === undefined) {
 			try {
 				return this.#broker.upsertAuthCredentialForProviderIfAbsent(provider, credential);
 			} catch (error) {
-				if (error instanceof AuthBrokerUnservedProviderError) {
-					this.#keepLocal(provider);
-					// Use qualified provider name to isolate credentials by broker authority
-					const result = this.#local.upsertAuthCredentialForProviderIfAbsent(
-						this.#qualifyLocalProvider(provider),
-						credential,
-					);
-					return {
-						...result,
-						provider,
-						entries: result.entries.map(row => toHybridRow(row, provider)),
-					};
-				}
-				throw error;
+				if (!(error instanceof AuthBrokerUnservedProviderError)) throw error;
+				result = this.#commitLocalFallback(provider, unservedCredentialIds(error), qualified =>
+					this.#local.upsertAuthCredentialForProviderIfAbsent(qualified, credential),
+				);
 			}
 		}
-		// Use qualified provider name to isolate credentials by broker authority
-		const result = this.#local.upsertAuthCredentialForProviderIfAbsent(
-			this.#qualifyLocalProvider(provider),
-			credential,
-		);
 		return {
 			...result,
 			provider,
@@ -388,50 +400,44 @@ export class HybridAuthCredentialStore implements AuthCredentialStore {
 		credential: AuthCredential,
 	): Promise<AuthCredentialIfAbsentResult> {
 		this.#assertNoUnresolvedIntent(provider);
-		if (!this.#localProviders.has(provider)) {
-			// P3: Write recovery intent BEFORE broker call
-			// Preserve the credential and block unsafe retries if the broker outcome becomes ambiguous.
-			if (this.#brokerAuthority) {
-				this.#local.writeFallbackIntent(this.#brokerAuthority, provider, "upsert", [credential]);
-			}
-
-			try {
-				const result = await this.#upload(provider, () =>
-					this.#broker.upsertAuthCredentialRemoteIfAbsent(provider, credential),
-				);
-				// Broker succeeded: delete the intent since we don't need recovery
-				if (this.#brokerAuthority) {
-					this.#local.deleteFallbackIntent(this.#brokerAuthority, provider);
-				}
-				return result;
-			} catch (error) {
-				if (error instanceof AuthBrokerUnservedProviderError) {
-					const unservedIds = unservedCredentialIds(error);
-					const result = this.#commitLocalFallback(provider, unservedIds, qualified =>
-						this.#local.upsertAuthCredentialForProviderIfAbsent(qualified, credential),
-					);
-					await this.#disableUnservedEntries(unservedIds, provider);
-					return {
-						...result,
-						provider,
-						entries: result.entries.map(row => toHybridRow(row, provider)),
-					};
-				}
-				// Any other error: leave the intent in place and rethrow
-				// Ambiguous outcomes require explicit broker-side recovery, never an automatic retry.
-				throw error;
-			}
-		}
-		// Use qualified provider name to isolate credentials by broker authority
-		const result = this.#local.upsertAuthCredentialForProviderIfAbsent(
-			this.#qualifyLocalProvider(provider),
-			credential,
+		const local = this.#writeLocal(provider, qualified =>
+			this.#local.upsertAuthCredentialForProviderIfAbsent(qualified, credential),
 		);
-		return {
-			...result,
-			provider,
-			entries: result.entries.map(row => toHybridRow(row, provider)),
-		};
+		if (local !== undefined) {
+			return { ...local, provider, entries: local.entries.map(row => toHybridRow(row, provider)) };
+		}
+		// P3: Write recovery intent BEFORE broker call
+		// Preserve the credential and block unsafe retries if the broker outcome becomes ambiguous.
+		if (this.#brokerAuthority) {
+			this.#writeIntent(provider, "upsert", [credential]);
+		}
+
+		try {
+			const result = await this.#upload(provider, () =>
+				this.#broker.upsertAuthCredentialRemoteIfAbsent(provider, credential),
+			);
+			// Broker succeeded: delete the intent since we don't need recovery
+			if (this.#brokerAuthority) {
+				this.#completeIntent(provider);
+			}
+			return result;
+		} catch (error) {
+			if (error instanceof AuthBrokerUnservedProviderError) {
+				const unservedIds = unservedCredentialIds(error);
+				const result = this.#commitLocalFallback(provider, unservedIds, qualified =>
+					this.#local.upsertAuthCredentialForProviderIfAbsent(qualified, credential),
+				);
+				await this.#disableUnservedEntries(unservedIds, provider);
+				return {
+					...result,
+					provider,
+					entries: result.entries.map(row => toHybridRow(row, provider)),
+				};
+			}
+			// Any other error: leave the intent in place and rethrow
+			// Ambiguous outcomes require explicit broker-side recovery, never an automatic retry.
+			throw error;
+		}
 	}
 
 	async insertAuthCredentialRemoteIfProviderEmpty(
@@ -458,29 +464,30 @@ export class HybridAuthCredentialStore implements AuthCredentialStore {
 		credential: AuthCredential,
 	): Promise<AuthCredentialIfAbsentResult> {
 		this.#assertNoUnresolvedIntent(provider);
-		this.#refreshLocalProviders();
-		if (!this.#localProviders.has(provider)) {
-			if (this.#brokerAuthority) {
-				this.#local.writeFallbackIntent(this.#brokerAuthority, provider, "upsert", [credential]);
-			}
-			try {
-				const result = await this.#upload(provider, () =>
-					this.#broker.insertAuthCredentialRemoteIfProviderEmpty(provider, credential),
-				);
-				if (this.#brokerAuthority) this.#local.deleteFallbackIntent(this.#brokerAuthority, provider);
-				return result;
-			} catch (error) {
-				if (!(error instanceof AuthBrokerUnservedProviderError)) throw error;
-				const unservedIds = unservedCredentialIds(error);
-				const result = this.#commitLocalFallback(provider, unservedIds, qualified =>
-					this.#local.insertAuthCredentialIfProviderEmpty(qualified, credential),
-				);
-				await this.#disableUnservedEntries(unservedIds, provider);
-				return { ...result, provider, entries: result.entries.map(row => toHybridRow(row, provider)) };
-			}
+		const local = this.#writeLocal(provider, qualified =>
+			this.#local.insertAuthCredentialIfProviderEmpty(qualified, credential),
+		);
+		if (local !== undefined) {
+			return { ...local, provider, entries: local.entries.map(row => toHybridRow(row, provider)) };
 		}
-		const result = this.#local.insertAuthCredentialIfProviderEmpty(this.#qualifyLocalProvider(provider), credential);
-		return { ...result, provider, entries: result.entries.map(row => toHybridRow(row, provider)) };
+		if (this.#brokerAuthority) {
+			this.#writeIntent(provider, "upsert", [credential]);
+		}
+		try {
+			const result = await this.#upload(provider, () =>
+				this.#broker.insertAuthCredentialRemoteIfProviderEmpty(provider, credential),
+			);
+			if (this.#brokerAuthority) this.#completeIntent(provider);
+			return result;
+		} catch (error) {
+			if (!(error instanceof AuthBrokerUnservedProviderError)) throw error;
+			const unservedIds = unservedCredentialIds(error);
+			const result = this.#commitLocalFallback(provider, unservedIds, qualified =>
+				this.#local.insertAuthCredentialIfProviderEmpty(qualified, credential),
+			);
+			await this.#disableUnservedEntries(unservedIds, provider);
+			return { ...result, provider, entries: result.entries.map(row => toHybridRow(row, provider)) };
+		}
 	}
 
 	deleteAuthCredentialsForProvider(provider: string, disabledCause: string): void {
@@ -772,19 +779,6 @@ export class HybridAuthCredentialStore implements AuthCredentialStore {
 		return false;
 	}
 
-	/** Route `provider` to `agent.db` from now on, in this process and (via the record) every later one. */
-	#keepLocal(provider: string): void {
-		logger.warn("Auth broker does not serve this provider's logins; keeping them in the local agent.db", {
-			provider,
-		});
-		// P5: Scope fallback routing by broker authority so credentials that fell back under broker A
-		// do not get returned in broker B's session sharing the same agent.db.
-		if (this.#brokerAuthority) {
-			this.#local.markBrokerLocalProvider(this.#brokerAuthority, provider);
-			this.#refreshLocalProviders();
-		}
-	}
-
 	/**
 	 * Route `provider` to `agent.db` after the broker declined it, in ONE local transaction: the
 	 * local-provider marker, the credentials, a pending revocation for every broker id that was
@@ -805,7 +799,7 @@ export class HybridAuthCredentialStore implements AuthCredentialStore {
 			this.#local.markBrokerLocalProvider(authority, provider);
 			const persisted = persist(this.#qualifyLocalProvider(provider));
 			for (const id of unservedIds) this.#local.writePendingRevocation(authority, provider, id);
-			this.#local.deleteFallbackIntent(authority, provider);
+			this.#completeIntent(provider);
 			return persisted;
 		});
 		this.#refreshLocalProviders();
