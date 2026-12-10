@@ -86,7 +86,7 @@ import { writeExplicitOwnerOnlyTextSync } from "../session/session-storage";
 import type { ActiveSearchModelContext, WebSearchMode } from "../web/search/types";
 import { type BillingPath, deriveBillingPath } from "./billing-path";
 import { absoluteConfigPath, ConfigError, ConfigFile, type LoadResult } from "./config-file";
-import { FileLockAcquireError, withFileLock } from "./file-lock";
+import { FileLockAcquireError, isPersistentLockFailure, withFileLock } from "./file-lock";
 import { isAuthenticated, kNoAuth } from "./model-auth";
 import { type ConfiguredModelBindings, ModelBindingsApplier } from "./model-bindings-applier";
 import { ModelDiscoveryManager, type ProviderDiscoveryState } from "./model-discovery-manager";
@@ -2421,12 +2421,10 @@ interface RegistryLeaseWaiter {
 export class ModelRegistry {
 	#models: Model<Api>[] = [];
 	#catalogChangeListeners: Set<() => void> = new Set();
-	#canonicalIndex: CanonicalModelIndex = {
-		records: [],
-		byId: new Map(),
-		bySelector: new Map(),
-		aliases: new Map(),
-	};
+	#canonicalIndex: CanonicalModelIndex | undefined;
+	#suspendedCanonicalSource:
+		| { models: readonly Model<Api>[]; equivalence: ModelEquivalenceConfig | undefined }
+		| undefined;
 	#availableModelsCache = new Map<
 		string,
 		{ models: Model<Api>[]; disabledProviders: string; envFingerprint: string }
@@ -2676,6 +2674,10 @@ export class ModelRegistry {
 	#swapReloadableState(other: ModelRegistry): void {
 		[this.#models, other.#models] = [other.#models, this.#models];
 		[this.#canonicalIndex, other.#canonicalIndex] = [other.#canonicalIndex, this.#canonicalIndex];
+		[this.#suspendedCanonicalSource, other.#suspendedCanonicalSource] = [
+			other.#suspendedCanonicalSource,
+			this.#suspendedCanonicalSource,
+		];
 		[this.#availableModelsCache, other.#availableModelsCache] = [
 			other.#availableModelsCache,
 			this.#availableModelsCache,
@@ -2966,7 +2968,7 @@ export class ModelRegistry {
 			copyProviderEntry(retainedActivity, this.#providerActivity, provider);
 		}
 		registry.#providerActivity = retainedActivity;
-		registry.#rebuildCanonicalIndex();
+		registry.#invalidateCanonicalIndex();
 		const rebaseProviderDiscoveryAfterQueuedRefresh = () => {
 			const changedProviders = new Set(
 				[...unchangedProviders].filter(provider => {
@@ -3013,7 +3015,7 @@ export class ModelRegistry {
 				copyProviderEntry(providerActivity, this.#providerActivity, provider);
 			}
 			registry.#providerActivity = providerActivity;
-			registry.#rebuildCanonicalIndex();
+			registry.#invalidateCanonicalIndex();
 		};
 		const expectedGeneration = this.#catalogRefreshGeneration;
 		const isCurrent = () => !this.#disposed && this.#catalogRefreshGeneration === expectedGeneration;
@@ -3254,7 +3256,7 @@ export class ModelRegistry {
 		this.#settings = settingsReader;
 		this.#staticModelsLoaded = false;
 		this.#reloadStaticModels();
-		this.#rebuildCanonicalIndex();
+		this.#invalidateCanonicalIndex();
 	}
 
 	/**
@@ -3681,7 +3683,7 @@ export class ModelRegistry {
 			),
 		);
 		this.#rebuildProviderActivity();
-		this.#rebuildCanonicalIndex();
+		this.#invalidateCanonicalIndex();
 		this.#lastStaticLoadMtime = this.#modelsConfigFile.getMtimeMs();
 		this.#lastStaticLoadEnvironmentFingerprint = this.#getStaticLoadEnvironmentFingerprint();
 		this.#lastModelPresetRegistryFingerprint = JSON.stringify({
@@ -4674,9 +4676,15 @@ export class ModelRegistry {
 				return mutate(configFile);
 			});
 		} catch (error) {
-			// The lock stayed held (another save in progress): a retryable message without the lock path.
-			if (error instanceof FileLockAcquireError)
+			if (error instanceof FileLockAcquireError) {
+				if (isPersistentLockFailure(error)) {
+					throw new Error(
+						"Model settings are locked by a process that didn't finish; retrying won't help until that lock is cleaned up.",
+					);
+				}
+				// The lock stayed held (another save in progress): a retryable message without the lock path.
 				throw new Error("Model settings are being saved; try again in a moment.");
+			}
 			throw error;
 		}
 	}
@@ -4990,7 +4998,7 @@ export class ModelRegistry {
 				clearPublishedModelIds.size > 0 ||
 				profileAvailabilityEvidenceBefore !== this.#profileAvailabilityEvidenceFingerprint()
 			) {
-				this.#rebuildCanonicalIndex();
+				this.#invalidateCanonicalIndex();
 			}
 			return;
 		}
@@ -5076,7 +5084,7 @@ export class ModelRegistry {
 
 	#mergeDiscoveredModels(discovered: readonly Model<Api>[]): void {
 		this.#models = this.#resolveDiscoveredModelCatalog(this.#models, discovered);
-		this.#rebuildCanonicalIndex();
+		this.#invalidateCanonicalIndex();
 	}
 
 	#resolveDiscoveredModelCatalog(baseModels: readonly Model<Api>[], discovered: readonly Model<Api>[]): Model<Api>[] {
@@ -5677,7 +5685,7 @@ export class ModelRegistry {
 				);
 				if (removedPreviousModels) {
 					this.#rebuildProviderActivity();
-					this.#rebuildCanonicalIndex();
+					this.#invalidateCanonicalIndex();
 				}
 			}
 			if (strategy === "offline") {
@@ -5704,7 +5712,7 @@ export class ModelRegistry {
 							projectId,
 						});
 						this.#rebuildProviderActivity();
-						this.#rebuildCanonicalIndex();
+						this.#invalidateCanonicalIndex();
 					}
 					return [];
 				}
@@ -6826,12 +6834,22 @@ export class ModelRegistry {
 		});
 	}
 
-	#rebuildCanonicalIndex(): void {
+	#getCanonicalIndex(): CanonicalModelIndex {
+		if (this.#canonicalIndex === undefined) {
+			const source = this.#suspendedCanonicalSource;
+			this.#canonicalIndex = source
+				? buildCanonicalModelIndex(source.models, source.equivalence)
+				: buildCanonicalModelIndex(this.#models, this.#equivalenceConfig);
+		}
+		return this.#canonicalIndex;
+	}
+
+	#invalidateCanonicalIndex(): void {
 		if (this.#rebuildSuspended > 0) {
 			this.#rebuildPending = true;
 			return;
 		}
-		this.#canonicalIndex = buildCanonicalModelIndex(this.#models, this.#equivalenceConfig);
+		this.#canonicalIndex = undefined;
 		this.#invalidateAvailableModels();
 		this.#notifyCatalogChanged();
 		this.#rebuildPending = false;
@@ -6852,6 +6870,12 @@ export class ModelRegistry {
 	}
 
 	#suspendRebuild(): void {
+		if (this.#rebuildSuspended === 0 && this.#canonicalIndex === undefined) {
+			this.#suspendedCanonicalSource = {
+				models: this.#models,
+				equivalence: this.#equivalenceConfig,
+			};
+		}
 		this.#rebuildSuspended += 1;
 	}
 
@@ -6859,11 +6883,14 @@ export class ModelRegistry {
 		if (this.#rebuildSuspended > 0) {
 			this.#rebuildSuspended -= 1;
 		}
-		if (this.#rebuildSuspended === 0 && this.#rebuildPending) {
-			this.#rebuildPending = false;
-			this.#canonicalIndex = buildCanonicalModelIndex(this.#models, this.#equivalenceConfig);
-			this.#invalidateAvailableModels();
-			this.#notifyCatalogChanged();
+		if (this.#rebuildSuspended === 0) {
+			this.#suspendedCanonicalSource = undefined;
+			if (this.#rebuildPending) {
+				this.#rebuildPending = false;
+				this.#canonicalIndex = undefined;
+				this.#invalidateAvailableModels();
+				this.#notifyCatalogChanged();
+			}
 		}
 	}
 
@@ -7233,7 +7260,7 @@ export class ModelRegistry {
 	getCanonicalModels(options?: CanonicalModelQueryOptions): CanonicalModelRecord[] {
 		const filterPlan = this.#buildCanonicalVariantFilterPlan(options);
 		const records: CanonicalModelRecord[] = [];
-		for (const record of this.#canonicalIndex.records) {
+		for (const record of this.#getCanonicalIndex().records) {
 			const variants = this.#filterCanonicalVariants(record, options, filterPlan);
 			if (variants.length === 0) {
 				continue;
@@ -7260,7 +7287,7 @@ export class ModelRegistry {
 		);
 		const modelOrder = this.#catalogModelOrder();
 		const selections: CanonicalModelSelection[] = [];
-		for (const record of this.#canonicalIndex.records) {
+		for (const record of this.#getCanonicalIndex().records) {
 			const variants = this.#filterCanonicalVariants(record, options, filterPlan);
 			if (variants.length === 0) {
 				continue;
@@ -7278,7 +7305,7 @@ export class ModelRegistry {
 	}
 
 	getCanonicalVariants(canonicalId: string, options?: CanonicalModelQueryOptions): CanonicalModelVariant[] {
-		const record = this.#canonicalIndex.byId.get(canonicalId.trim().toLowerCase());
+		const record = this.#getCanonicalIndex().byId.get(canonicalId.trim().toLowerCase());
 		if (!record) {
 			return [];
 		}
@@ -7321,7 +7348,8 @@ export class ModelRegistry {
 	 */
 	resolveModelByLookupAlias(alias: string, options?: CanonicalModelQueryOptions): Model<Api> | undefined {
 		const normalizedAlias = alias.trim().toLowerCase();
-		const aliasSelectors = this.#canonicalIndex.aliases.get(normalizedAlias);
+		const canonicalIndex = this.#getCanonicalIndex();
+		const aliasSelectors = canonicalIndex.aliases.get(normalizedAlias);
 		if (!aliasSelectors || aliasSelectors.length === 0) return undefined;
 
 		const candidateKeys = options?.candidates
@@ -7333,9 +7361,9 @@ export class ModelRegistry {
 			: undefined;
 		const eligible: CanonicalModelVariant[] = [];
 		for (const aliasSelector of aliasSelectors) {
-			const canonicalId = this.#canonicalIndex.bySelector.get(aliasSelector);
+			const canonicalId = canonicalIndex.bySelector.get(aliasSelector);
 			if (canonicalId === undefined) continue;
-			const record = this.#canonicalIndex.byId.get(canonicalId.trim().toLowerCase());
+			const record = canonicalIndex.byId.get(canonicalId.trim().toLowerCase());
 			if (!record) continue;
 			const variant = record.variants.find(entry => entry.selector.toLowerCase() === aliasSelector);
 			if (!variant) continue;
@@ -7363,7 +7391,7 @@ export class ModelRegistry {
 	 */
 	lookupAliasExists(alias: string): boolean {
 		const normalized = alias.trim().toLowerCase();
-		return this.#canonicalIndex.aliases.has(normalized);
+		return this.#getCanonicalIndex().aliases.has(normalized);
 	}
 
 	/**
@@ -7424,9 +7452,10 @@ export class ModelRegistry {
 		if (!scope) return false;
 		const normalized = selector.trim();
 		if (!normalized) return false;
-		const canonicalId = this.#canonicalIndex.bySelector.get(normalized.toLowerCase());
+		const canonicalIndex = this.#getCanonicalIndex();
+		const canonicalId = canonicalIndex.bySelector.get(normalized.toLowerCase());
 		if (!canonicalId) return false;
-		const record = this.#canonicalIndex.byId.get(canonicalId.trim().toLowerCase());
+		const record = canonicalIndex.byId.get(canonicalId.trim().toLowerCase());
 		const variant = record?.variants.find(candidate => candidate.selector.toLowerCase() === normalized.toLowerCase());
 		if (!variant) return false;
 		this.#rememberCanonicalVariant(scope, variant.selector);
@@ -7434,7 +7463,7 @@ export class ModelRegistry {
 	}
 
 	getCanonicalId(model: Model<Api>): string | undefined {
-		return this.#canonicalIndex.bySelector.get(formatCanonicalVariantSelector(model).toLowerCase());
+		return this.#getCanonicalIndex().bySelector.get(formatCanonicalVariantSelector(model).toLowerCase());
 	}
 
 	/**
@@ -7445,7 +7474,7 @@ export class ModelRegistry {
 		const scope = sessionId.trim();
 		if (!scope) return false;
 		const selector = formatCanonicalVariantSelector(model);
-		if (!this.#canonicalIndex.bySelector.has(selector.toLowerCase())) return false;
+		if (!this.#getCanonicalIndex().bySelector.has(selector.toLowerCase())) return false;
 		this.#rememberCanonicalVariant(scope, selector);
 		return true;
 	}
@@ -8019,7 +8048,7 @@ export class ModelRegistry {
 			if (authHeader === true && resolved && (ownsAuthorization || !hadAuthorization))
 				this.#generatedAuthHeaders.set(model, { authorization: model.headers.Authorization });
 		}
-		this.#rebuildCanonicalIndex();
+		this.#invalidateCanonicalIndex();
 	}
 
 	#applyEffectiveAuthHeader(model: Model<Api>, apiKey: string | undefined): void {
@@ -8166,6 +8195,10 @@ export class ModelRegistry {
 		this.#runtimeModelOverlays = this.#runtimeModelOverlays.filter(overlay => overlay.provider !== providerName);
 		this.#removeOwnedConfigApiKey(providerName);
 		this.#clearDescriptorDiscoveryEvidence(providerName);
+		const circuitPrefix = `${providerName}/`;
+		for (const key of this.#selectorCircuits.keys()) {
+			if (key.startsWith(circuitPrefix)) this.#selectorCircuits.delete(key);
+		}
 	}
 
 	/**
@@ -8212,7 +8245,7 @@ export class ModelRegistry {
 			this.#models = this.#models.filter(model => !clearedProviders.has(model.provider));
 			this.#rebuildProviderActivity();
 		}
-		this.#rebuildCanonicalIndex();
+		this.#invalidateCanonicalIndex();
 	}
 
 	/**
@@ -8466,14 +8499,14 @@ export class ModelRegistry {
 				});
 				if (credential) {
 					this.#models = this.#finalizeModels(config.oauth.modifyModels(withModelOverrides, credential));
-					this.#rebuildCanonicalIndex();
+					this.#invalidateCanonicalIndex();
 					this.#rebuildProviderActivity();
 					return;
 				}
 			}
 
 			this.#models = this.#finalizeModels(withModelOverrides);
-			this.#rebuildCanonicalIndex();
+			this.#invalidateCanonicalIndex();
 			this.#rebuildProviderActivity();
 			return;
 		}
@@ -8511,7 +8544,7 @@ export class ModelRegistry {
 					if (model.provider === providerName) this.#applyEffectiveAuthHeader(model, undefined);
 				}
 			}
-			this.#rebuildCanonicalIndex();
+			this.#invalidateCanonicalIndex();
 			this.#rebuildProviderActivity();
 		}
 	}

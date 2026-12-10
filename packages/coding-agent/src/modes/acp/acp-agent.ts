@@ -1352,6 +1352,14 @@ function modelPresetConfigOptions(query: unknown, current: string): { value: str
 	return [...options].map(([value, name]) => ({ value, name }));
 }
 
+function hasCatalogModelProfile(query: unknown, profileId: string): boolean {
+	for (const item of pageItems(query)) {
+		const profile = object(item);
+		if (profile && typeof profile.id === "string" && profile.id === profileId) return true;
+	}
+	return false;
+}
+
 function modelConfigOptions(
 	query: unknown,
 	current: string | undefined,
@@ -1966,6 +1974,9 @@ export class AcpAgent implements Agent {
 			// Receive turns the attached host runs for another owner (a terminal-typed
 			// turn) while still counting as demand for a broker-launched host.
 			turnStream: true,
+			// ACP maps streaming deltas from assistantMessageEvent + final message_end;
+			// omit cumulative message snapshots on intermediate message_update frames.
+			compactTurnStream: true,
 			attachFilter: sessionId =>
 				this.#sessions.has(sessionId) ||
 				this.#pendingRouterAdapters.has(sessionId) ||
@@ -2409,12 +2420,24 @@ export class AcpAgent implements Agent {
 				break;
 			case MODEL_CONFIG_ID:
 				{
-					const config = await this.#adapter(params.sessionId).query("config.list/get");
+					const adapter = this.#adapter(params.sessionId);
+					const config = await adapter.query("config.list/get");
 					const activePreset = this.#startupOptions?.modelPreset ?? activeModelPresetFromConfig(config);
 					if (activePreset === undefined) {
-						await this.#adapter(params.sessionId).setModel(params.value);
+						await adapter.setModel(params.value);
 					} else if (params.value !== ACP_CUSTOM_MODEL_PRESET) {
-						await this.#adapter(params.sessionId).control("model.profile.set", { id: params.value });
+						// Custom profile IDs may contain `/`, so check the host profile catalog
+						// before routing a slash-bearing selector away from `model.profile.set`.
+						let routeToConcreteModel = false;
+						if (params.value.includes("/") && params.value !== activePreset) {
+							const profiles = await adapter.query("models.profiles.list");
+							routeToConcreteModel = !hasCatalogModelProfile(profiles, params.value);
+						}
+						if (routeToConcreteModel) {
+							await adapter.setModel(params.value);
+						} else {
+							await adapter.control("model.profile.set", { id: params.value });
+						}
 					}
 				}
 				break;

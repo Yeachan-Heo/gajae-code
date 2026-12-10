@@ -435,6 +435,8 @@ import { shutdownAll as shutdownAllLspClients } from "../lsp/client";
 import { resolveMemoryBackendId } from "../memory-backend/resolve";
 import { createMemoryBackendService } from "../memory-backend/service";
 import type { MemoryBackend } from "../memory-backend/types";
+import { applyGpt62OverlayToSystemPrompt } from "../model-overlays/gpt-6-2-astra-sol";
+import { isGpt62Model } from "../model-overlays/gpt-6-2-astra-sol/model-matchers";
 import {
 	BrokerWorkflowGateEmitter,
 	FileGateStore,
@@ -534,8 +536,11 @@ import {
 	type DefaultModelSelectionRollbackStage,
 } from "./default-model-selection";
 import {
+	type CompactionCandidateFailure,
+	CompactionCandidatesFailedError,
 	type ConfiguredFallbackChain,
 	cappedExponentialWithFullJitter,
+	compactionFailureClassificationText,
 	compactionRetryDelay,
 	describeCompactionCandidateFailures,
 	effectiveFallbackDelay,
@@ -1737,7 +1742,7 @@ function isStatuslessTypedOverloadFacts(facts: TransportFailureFacts | undefined
 // Deterministic auth/request/model diagnostics must surface even when a provider
 // labels the failure with a transient code.
 const TERMINAL_ERROR_MESSAGE =
-	/unauthorized|forbidden|authentication_error|permission_error|permission denied|invalid api key|invalid_request_error|invalid request|bad request|bad_request|validation_error|unprocessable|payload too large|payment required|insufficient_quota|insufficient credits|missing required (parameter|field)|invalid schema|invalid tool_choice|unsupported (parameter|value|model)|model_not_found|no such model|unknown model|does not (exist|support)|request was aborted|request aborted|the user aborted/i;
+	/unauthorized|forbidden|authentication_error|permission_error|permission denied|invalid api key|invalid_request_error|invalid request|bad request|bad_request|validation_error|unprocessable|payload too large|payment required|insufficient_quota|insufficient credits|missing required (parameter|field)|invalid schema|invalid tool_choice|unsupported (parameter|value|model)|model_not_found|no such model|unknown model|does not (exist|support)|request was aborted|request aborted|the user aborted|daily limit reached for|is not available on the google ai ultra plan/i;
 
 function isTerminalCodexProviderFailure(message: AssistantMessage): boolean {
 	if (message.api !== "openai-codex-responses") return false;
@@ -8465,6 +8470,10 @@ export class AgentSession {
 
 	getAgentId(): string | undefined {
 		return this.#agentId;
+	}
+	/** The manager belonging to this session, never another session's global instance. */
+	getAsyncJobManager(): AsyncJobManager | undefined {
+		return this.#ownedAsyncJobManager;
 	}
 	get isDisposed(): boolean {
 		return this.#isDisposed;
@@ -16642,6 +16651,57 @@ export class AgentSession {
 		}
 	}
 
+	/**
+	 * Prepare volatile context and hindsight for continuation. Re-checks preflight
+	 * cancellation after every await so a preparation abandoned by the preflight race
+	 * never mutates the transcript after the abort.
+	 */
+	async #prepareContinuationMessages(
+		generation: number,
+		preflightSignal: AbortSignal,
+	): Promise<{
+		hindsightRecall: string | undefined;
+		hindsightState: HindsightSessionState | undefined;
+	}> {
+		const volatileProjectContextMessage = await this.#buildVolatileProjectContextMessage();
+		this.#throwIfPromptPreflightCancelled(generation, preflightSignal);
+		if (!this.#isLatestRetainedEphemeralCopy(volatileProjectContextMessage)) {
+			this.agent.appendMessage(volatileProjectContextMessage);
+		}
+		const untrustedMcpServerInstructionsMessage = this.#buildUntrustedMcpServerInstructionsMessage();
+		if (
+			untrustedMcpServerInstructionsMessage &&
+			!this.#isLatestRetainedEphemeralCopy(untrustedMcpServerInstructionsMessage)
+		) {
+			this.agent.appendMessage(untrustedMcpServerInstructionsMessage);
+		}
+		const hindsightState = this.getHindsightSessionState();
+		await hindsightState?.maybeRecallOnAgentStart();
+		this.#throwIfPromptPreflightCancelled(generation, preflightSignal);
+		let hindsightRecall = hindsightState?.getRecallSnippetForInjection();
+		if (hindsightRecall) {
+			const messages = this.agent.state.messages;
+			const lastUserIndex = messages.findLastIndex(message => message.role === "user");
+			if (lastUserIndex !== -1) {
+				this.agent.replaceMessages([
+					...messages.slice(0, lastUserIndex),
+					{
+						role: "custom",
+						customType: "hindsight-recall",
+						content: hindsightRecall,
+						display: false,
+						attribution: "agent",
+						timestamp: Date.now(),
+					},
+					...messages.slice(lastUserIndex),
+				]);
+			} else {
+				hindsightRecall = undefined;
+			}
+		}
+		return { hindsightRecall, hindsightState };
+	}
+
 	/** Main startup calls this exactly once, after a strict open returned `kind: "opened"`. */
 	async continuePersistedHistory(): Promise<void> {
 		this.#assertTranscriptAcceptsTurn();
@@ -16652,55 +16712,43 @@ export class AgentSession {
 		if (!canContinuePersistedHistory(this.agent.state.messages)) {
 			throw new Error("Cannot continue from persisted message history");
 		}
-		await this.#awaitStartupTurnBarrier();
+		// Agent.continue creates its controller synchronously at loop entry. Until
+		// then, abort() must cancel this preparation through the session's existing
+		// preflight signal rather than being lost against an idle agent.
+		const generation = this.#promptGeneration;
+		const preflightSignal = this.#promptPreflightAbortController.signal;
+		await this.#awaitPromptPreflight(generation, preflightSignal, this.#awaitStartupTurnBarrier(preflightSignal));
 		if (this.#sessionAdmissionClosed || this.#isDisposed) throw this.#sessionAdmissionBusyError();
-		await this.#withSessionAdmission("prompt", async () => {
-			const ownershipGate = this.#sessionOwnershipTurnGate();
-			if (ownershipGate) await ownershipGate;
-		});
+		await this.#withSessionAdmission(
+			"prompt",
+			async () => {
+				const ownershipGate = this.#sessionOwnershipTurnGate();
+				if (ownershipGate) await ownershipGate;
+			},
+			preflightSignal,
+		);
+		this.#throwIfPromptPreflightCancelled(generation, preflightSignal);
 		const inFlightPrompt = this.#beginInFlight();
 		let hindsightRecall: string | undefined;
 		let continuationSdkRunToken: string | undefined;
 		try {
-			const volatileProjectContextMessage = await this.#buildVolatileProjectContextMessage();
-			if (!this.#isLatestRetainedEphemeralCopy(volatileProjectContextMessage)) {
-				this.agent.appendMessage(volatileProjectContextMessage);
-			}
-			const untrustedMcpServerInstructionsMessage = this.#buildUntrustedMcpServerInstructionsMessage();
-			if (
-				untrustedMcpServerInstructionsMessage &&
-				!this.#isLatestRetainedEphemeralCopy(untrustedMcpServerInstructionsMessage)
-			) {
-				this.agent.appendMessage(untrustedMcpServerInstructionsMessage);
-			}
-			const hindsightState = this.getHindsightSessionState();
-			await hindsightState?.maybeRecallOnAgentStart();
-			hindsightRecall = hindsightState?.getRecallSnippetForInjection();
-			if (hindsightRecall) {
-				const messages = this.agent.state.messages;
-				const lastUserIndex = messages.findLastIndex(message => message.role === "user");
-				if (lastUserIndex !== -1) {
-					this.agent.replaceMessages([
-						...messages.slice(0, lastUserIndex),
-						{
-							role: "custom",
-							customType: "hindsight-recall",
-							content: hindsightRecall,
-							display: false,
-							attribution: "agent",
-							timestamp: Date.now(),
-						},
-						...messages.slice(lastUserIndex),
-					]);
-				} else {
-					hindsightRecall = undefined;
-				}
-			}
+			// Race the entire preparation (volatile context, hindsight) against the preflight signal.
+			// If abort occurs during preparation, the signal is checked before Agent.continue.
+			const preparedState = await this.#awaitPromptPreflight(
+				generation,
+				preflightSignal,
+				this.#prepareContinuationMessages(generation, preflightSignal),
+			);
+			hindsightRecall = preparedState.hindsightRecall;
+			const hindsightState = preparedState.hindsightState;
 			// Re-check after the awaited preparation: a handoff can engage during the
 			// volatile-context/hindsight awaits above and this would otherwise start a
 			// turn against the session being handed off.
 			this.#assertExternalSessionIngress();
 			if (this.#eagerDelegationDirty) throw new Error("Session delegation is not ready");
+			// A queued microtask can abort after the helper's final check but before
+			// this continuation resumes. Keep this check adjacent to run admission.
+			this.#throwIfPromptPreflightCancelled(generation, preflightSignal);
 			await this.agent.continue({
 				...this.#managedFallbackPromptOptions(),
 				onRunAccepted: (handle: AttemptRunHandle) => {
@@ -16716,6 +16764,12 @@ export class AgentSession {
 				},
 			});
 			if (continuationSdkRunToken === undefined) await this.#waitForPostPromptRecovery();
+		} catch (error) {
+			if (isPromptPreflightCancelledError(error)) {
+				const hindsightState = this.getHindsightSessionState();
+				hindsightState?.invalidateOutstandingRecall();
+			}
+			throw error;
 		} finally {
 			await this.#settleEndedInFlight(
 				inFlightPrompt,
@@ -18908,6 +18962,25 @@ export class AgentSession {
 						}
 					} else {
 						this.agent.setSystemPrompt(beforeAgentStartSystemPrompt);
+					}
+					// Non-target sessions must not read overlay context or tool metadata.
+					const overlayModel = this.agent.state.model;
+					if (overlayModel && isGpt62Model(overlayModel)) {
+						const currentPrompt = this.agent.state.systemPrompt;
+						// Both extension metadata and registry kind use the SDK's canonical
+						// taskDepth/parentTaskPrefix/currentAgentType classification.
+						const sessionKind =
+							this.#extensionRunner?.createContext().sessionMetadata?.kind ??
+							this.#agentRegistry?.get(this.#agentId ?? "")?.kind;
+						const withOverlay = applyGpt62OverlayToSystemPrompt(
+							currentPrompt,
+							overlayModel,
+							sessionKind ? sessionKind === "sub" : this.taskDepth > 0,
+							this.getActiveToolNames(),
+						);
+						if (withOverlay !== currentPrompt) {
+							this.agent.setSystemPrompt(withOverlay);
+						}
 					}
 					const fileMentions = extractFileMentions(effectivePrompt);
 					if (fileMentions.length > 0) {
@@ -28888,17 +28961,20 @@ export class AgentSession {
 		}
 		return "configured compaction fallback";
 	}
-	#compactionFailureReason(error: unknown): string {
-		const message = sanitizeCompactionCandidateFailureMessage(error instanceof Error ? error.message : String(error));
-		if (/stream stalled while waiting for the next event/i.test(message)) {
+	#compactionFailureReason(error: unknown, credentials: readonly string[]): string {
+		// Classify on the raw text (never displayed); the sanitized form's own withheld marker would
+		// otherwise read as a credential failure.
+		const raw = error instanceof Error ? error.message : String(error);
+		if (/stream stalled while waiting for the next event/i.test(raw)) {
 			return "SSE stream stalled while waiting for the next event";
 		}
-		if (/timed? out while waiting for the first event/i.test(message)) {
+		if (/timed? out while waiting for the first event/i.test(raw)) {
 			return "SSE stream timed out while waiting for the first event";
 		}
-		if (/auth_unavailable|no auth available|credential/i.test(message)) {
+		if (/auth_unavailable|no auth available|credential/i.test(raw)) {
 			return "candidate credentials unavailable";
 		}
+		const message = sanitizeCompactionCandidateFailureMessage(raw, credentials);
 		return message.length > 160 ? `${message.slice(0, 157)}...` : message;
 	}
 	async #emitCompactionModelSubstitution(from: Model, to: Model, reason: string): Promise<void> {
@@ -29021,6 +29097,8 @@ export class AgentSession {
 		candidate: Model,
 		previousCandidate: Model | undefined,
 		previousFailure: unknown,
+		/** Keys the previous candidate was called with; withheld by value from the substitution notice. */
+		previousCredentials: readonly string[] = [],
 	): Promise<
 		| { apiKey: string; credentialRowId: number | undefined; authError?: undefined }
 		| { apiKey: undefined; authError: Error }
@@ -29104,7 +29182,7 @@ export class AgentSession {
 			await this.#emitCompactionModelSubstitution(
 				previousCandidate,
 				candidate,
-				this.#compactionFailureReason(previousFailure),
+				this.#compactionFailureReason(previousFailure, previousCredentials),
 			);
 		}
 		return { apiKey, credentialRowId: resolved.credentialRowId, authError: undefined };
@@ -29710,12 +29788,18 @@ export class AgentSession {
 				// Every candidate that was tried and failed, in order. Keep the first
 				// failure visible, and retain candidate-specific diagnostics for explicit
 				// role fallbacks instead of collapsing the chain to its final error.
-				const candidateFailures: Array<{ model: string; message: string }> = [];
+				const candidateFailures: CompactionCandidateFailure[] = [];
 				let previousCandidate: Model | undefined;
 				let previousFailure: unknown;
 
 				for (const candidate of candidates) {
-					const resolved = await this.#resolveCompactionCandidate(candidate, previousCandidate, previousFailure);
+					const resolved = await this.#resolveCompactionCandidate(
+						candidate,
+						previousCandidate,
+						previousFailure,
+						// Every previousFailure assignment in this loop records the same failure here.
+						candidateFailures.at(-1)?.credentials,
+					);
 					if (resolved.apiKey === undefined) {
 						lastError = resolved.authError;
 						previousCandidate = candidate;
@@ -29728,6 +29812,8 @@ export class AgentSession {
 					}
 					let apiKey = resolved.apiKey;
 					let credentialRowId = resolved.credentialRowId;
+					// Every key this candidate was called with, withheld by value from its displayed failure.
+					const triedApiKeys = [apiKey];
 					const usageLimitedRowIds = new Set<number>();
 					// Rows can resolve to the same key (two env references to one secret), so
 					// a rotation is accepted only when it brings a key that has not failed yet.
@@ -29767,6 +29853,7 @@ export class AgentSession {
 								candidateFailures.push({
 									model: `${candidate.provider}/${candidate.id}`,
 									message: authError.message,
+									credentials: triedApiKeys,
 								});
 								break;
 							}
@@ -29784,6 +29871,7 @@ export class AgentSession {
 								if (rotatedCredential !== undefined && !usageLimitedApiKeys.has(rotatedCredential.apiKey)) {
 									apiKey = rotatedCredential.apiKey;
 									credentialRowId = rotatedCredential.credentialRowId;
+									triedApiKeys.push(apiKey);
 									logger.warn("Auto-compaction hit a usage limit, retrying on another credential", {
 										error: message,
 										model: `${candidate.provider}/${candidate.id}`,
@@ -29802,7 +29890,11 @@ export class AgentSession {
 								lastError = error;
 								previousCandidate = candidate;
 								previousFailure = error;
-								candidateFailures.push({ model: `${candidate.provider}/${candidate.id}`, message });
+								candidateFailures.push({
+									model: `${candidate.provider}/${candidate.id}`,
+									message,
+									credentials: triedApiKeys,
+								});
 								break;
 							}
 
@@ -29829,7 +29921,11 @@ export class AgentSession {
 									lastError = error;
 									previousCandidate = candidate;
 									previousFailure = error;
-									candidateFailures.push({ model: `${candidate.provider}/${candidate.id}`, message });
+									candidateFailures.push({
+										model: `${candidate.provider}/${candidate.id}`,
+										message,
+										credentials: triedApiKeys,
+									});
 									break; // Exit retry loop, continue to next candidate
 								}
 								// No more candidates - we have to wait
@@ -29973,7 +30069,19 @@ export class AgentSession {
 				return { kind: "aborted", source: "signal" };
 			}
 			const errorMessage = error instanceof Error ? error.message : "compaction failed";
-			if (maintenanceAttemptSignature && this.#isOversizedMaintenanceError(errorMessage)) {
+			// The candidate aggregate is display text built from scrubbed provider reasons; only the
+			// last candidate's raw failure may arm the unchanged-request skip.
+			// The skip latches only when every candidate overflowed: if any candidate failed for another
+			// reason (auth, transport), restoring it could let the unchanged request succeed. The sanitized
+			// display aggregate is never classified.
+			const overflowEvidence =
+				error instanceof CompactionCandidatesFailedError
+					? error.failures.map(failure => compactionFailureClassificationText(failure.message))
+					: [errorMessage];
+			if (
+				maintenanceAttemptSignature &&
+				overflowEvidence.every(message => this.#isOversizedMaintenanceError(message))
+			) {
 				this.#lastOversizedAutoMaintenanceAttemptSignature = maintenanceAttemptSignature;
 			}
 			await this.#emitSessionEvent({
