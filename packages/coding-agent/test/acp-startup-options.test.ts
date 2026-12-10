@@ -1,4 +1,6 @@
 import { expect, test } from "bun:test";
+import * as fs from "node:fs/promises";
+import * as os from "node:os";
 import * as path from "node:path";
 import type { AgentSideConnection } from "@agentclientprotocol/sdk";
 import { ThinkingLevel } from "@gajae-code/agent-core";
@@ -33,11 +35,15 @@ const TEST_CONFIG: CliConfig = {
 	commands: new Map(),
 };
 
-async function runAcpCli(args: string[]): Promise<{ exitCode: number; stdout: string; stderr: string }> {
+async function runAcpCli(
+	args: string[],
+	env?: Record<string, string>,
+): Promise<{ exitCode: number; stdout: string; stderr: string }> {
 	const proc = Bun.spawn({
 		cmd: [process.execPath, path.join(import.meta.dir, "../src/cli.ts"), "acp", ...args],
 		stdout: "pipe",
 		stderr: "pipe",
+		...(env ? { env: { ...process.env, ...env } } : {}),
 	});
 	const [exitCode, stdout, stderr] = await Promise.all([
 		proc.exited,
@@ -138,6 +144,32 @@ test("ACP reverse permission aliases normalize nested and flat outcomes into the
 			[
 				{ outcome: "selected", optionId: "allow_always" },
 				{ outcome: "selected", optionId: "allow_always" },
+			],
+			[
+				{
+					outcome: {
+						outcome: "selected",
+						optionId: "reject_once",
+						kind: "reject_once",
+						comment: "Use safer flag",
+					},
+				},
+				{ outcome: "selected", optionId: "reject_once", kind: "reject_once", comment: "Use safer flag" },
+			],
+			[
+				{ outcome: { outcome: "selected", optionId: "allow_once" }, _meta: { comment: "Approved via ACP meta" } },
+				{ outcome: "selected", optionId: "allow_once", comment: "Approved via ACP meta" },
+			],
+			[
+				{
+					outcome: {
+						outcome: "selected",
+						optionId: "reject_once",
+						kind: "k".repeat(300 * 1024),
+						comment: "x".repeat(300 * 1024),
+					},
+				},
+				{ outcome: "selected", optionId: "reject_once", comment: "x".repeat(4096) },
 			],
 			[{ outcome: "cancelled" }, { outcome: "cancelled" }],
 		] as const) {
@@ -774,6 +806,32 @@ test("ACP command renders usage and exits nonzero for invalid argv", async () =>
 		expect(result.stdout).toContain("USAGE");
 	}
 }, 15_000);
+
+test("ACP rejects --mcp-config without advising on a symbolic link in its path (#8140)", async () => {
+	const root = await fs.mkdtemp(path.join(await fs.realpath(os.tmpdir()), "gjc-acp-mcp-config-"));
+	try {
+		const home = path.join(root, "home");
+		await fs.mkdir(path.join(root, "real"), { recursive: true });
+		await fs.mkdir(home);
+		await fs.writeFile(path.join(root, "real", "mcp.json"), '{"mcpServers":{}}');
+		await fs.symlink(
+			path.join(root, "real"),
+			path.join(root, "link"),
+			process.platform === "win32" ? "junction" : "dir",
+		);
+
+		const result = await runAcpCli(["--mcp-config", path.join(root, "link", "mcp.json")], {
+			HOME: home,
+			GJC_CODING_AGENT_DIR: path.join(home, ".gjc"),
+		});
+
+		expect(result.exitCode).not.toBe(0);
+		expect(result.stderr).toContain("Unsupported under SDK-backed ACP: --mcp-config");
+		expect(result.stderr).not.toContain("symbolic link");
+	} finally {
+		await fs.rm(root, { recursive: true, force: true });
+	}
+}, 30_000);
 
 test("ACP option values cannot consume dash-prefixed unknown flags", () => {
 	for (const args of [

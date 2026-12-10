@@ -725,10 +725,19 @@ export function startAuthBroker(opts: AuthBrokerServerOptions): AuthBrokerServer
 					const parsed = await parseBody(req, credentialDisableRequestSchema, { allowEmpty: true });
 					if (!parsed.ok) return parsed.response;
 					const cause = "disabled via auth-broker";
-					const ok =
-						parsed.data.expectedRevision === undefined
-							? opts.storage.disableCredentialById(id, cause)
-							: opts.storage.disableCredentialByIdIfRevision(id, parsed.data.expectedRevision, cause);
+					let ok: boolean;
+					try {
+						ok =
+							parsed.data.expectedRevision === undefined
+								? opts.storage.disableCredentialById(id, cause)
+								: opts.storage.disableCredentialByIdIfRevision(id, parsed.data.expectedRevision, cause);
+					} catch (error) {
+						// The broker store did not persist the disable; the row is still active,
+						// so the client must keep its mirror row instead of treating it as gone.
+						const message = cleanReason(error) ?? "Credential disable failed";
+						logger.warn("auth-broker disable failed", { id, peer, error: message });
+						return json(500, { error: message });
+					}
 					if (!ok) {
 						logger.info("auth-broker disable miss", { id, peer });
 						return json(404, { error: `No credential with id=${id}` });
@@ -760,6 +769,34 @@ export function startAuthBroker(opts: AuthBrokerServerOptions): AuthBrokerServer
 					} catch (error) {
 						const message = cleanReason(error) ?? "Credential import failed";
 						logger.warn("auth-broker upload-if-absent failed", { provider, type: credential.type, peer });
+						return json(500, { error: message });
+					}
+				}
+				if (req.method === "POST" && pathname === "/v1/credential/if-provider-empty") {
+					const parsed = await parseBody(req, credentialUploadRequestSchema);
+					if (!parsed.ok) return parsed.response;
+					const { provider, credential } = parsed.data;
+					try {
+						// Checked and inserted in the broker store's transaction: a row another client
+						// committed first makes this skipped-existing, never an update of that row.
+						const result = await opts.storage.importCredentialIfProviderEmpty(provider, credential);
+						logger.info("auth-broker credential import-if-provider-empty", {
+							provider,
+							type: credential.type,
+							inserted: result.inserted,
+							reason: result.reason,
+							providerTotal: result.entries.length,
+							peer,
+						});
+						const response: CredentialIfAbsentUploadResponse = {
+							inserted: result.inserted,
+							reason: result.reason,
+							entries: result.entries,
+						};
+						return json(200, response);
+					} catch (error) {
+						const message = cleanReason(error) ?? "Credential import failed";
+						logger.warn("auth-broker upload-if-provider-empty failed", { provider, type: credential.type, peer });
 						return json(500, { error: message });
 					}
 				}

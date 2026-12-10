@@ -31,7 +31,7 @@ import type {
 	ClientBridgePermissionToolCall,
 } from "../src/session/client-bridge";
 import { convertToLlm } from "../src/session/messages";
-import { SessionManager, SharedSessionMutationUnsupportedError } from "../src/session/session-manager";
+import { SessionManager } from "../src/session/session-manager";
 import type { NestedToolScope, ToolSession } from "../src/tools";
 import { BUILTIN_TOOL_DESCRIPTORS, LazyAgentTool } from "../src/tools/descriptors";
 import { EvalTool } from "../src/tools/eval";
@@ -1009,6 +1009,7 @@ describe("TTSR astCondition in the AgentSession tool path", () => {
 			contextMode?: "keep" | "discard";
 			sessionManager?: SessionManager;
 			streamToolArgs?: boolean;
+			retryToolCalls?: ToolCall[];
 			streamText?: string;
 			toolInterruptPolicy?: "abort_tools" | "finish_tools";
 			sdkPermissionProvider?: (
@@ -1036,7 +1037,12 @@ describe("TTSR astCondition in the AgentSession tool path", () => {
 				const turn = streamCalls++;
 				const stream = new AssistantMessageEventStream();
 				queueMicrotask(() => {
-					const calls = turn % 2 === 0 ? toolCallTurns[turn / 2] : undefined;
+					const calls =
+						turn === 1 && options.retryToolCalls
+							? options.retryToolCalls
+							: turn % 2 === 0
+								? toolCallTurns[turn / 2]
+								: undefined;
 					// Prose is streamed only alongside the first scripted tool-call turn.
 					const streamText = turn === 0 ? options.streamText : undefined;
 					const message: AssistantMessage = {
@@ -1154,22 +1160,16 @@ describe("TTSR astCondition in the AgentSession tool path", () => {
 	it.each([
 		"keep",
 		"discard",
-	] as const)("refuses shared TTSR retry without live or committed mutation (%s)", async contextMode => {
-		await exerciseManagedRetry(contextMode, true);
-	});
-
-	it("continues ordinary managed TTSR discard retry and persists its reminder", async () => {
-		await exerciseManagedRetry("discard", false);
-	});
-
-	async function exerciseManagedRetry(contextMode: "keep" | "discard", share: boolean): Promise<void> {
+	] as const)("continues ordinary managed TTSR %s retry and persists its reminder", async contextMode => {
+		const callContent = "export default 1;\n";
 		const agentDir = path.join(tempDir, "managed-agent");
 		await fsPromises.mkdir(agentDir, { mode: 0o700 });
-		const manager = SessionManager.create(tempDir, SessionManager.managedDestination(tempDir, agentDir));
+		const destination = SessionManager.managedDestination(tempDir, agentDir);
+		const manager = SessionManager.create(tempDir, destination);
 		const target = createSession(
 			[new WriteTool(createToolSession())],
-			[[writeCall("managed-write", "managed.ts", "export default 1;\n")]],
-			[defaultExportRule()],
+			[[writeCall("managed-write", "managed.ts", callContent)]],
+			[defaultExportRule({ repeatMode: "once" })],
 			{ interruptMode: "always", contextMode, sessionManager: manager },
 		);
 		const notices: { level: string; message: string }[] = [];
@@ -1180,17 +1180,6 @@ describe("TTSR astCondition in the AgentSession tool path", () => {
 		});
 		const barrier = holdTtsrRetry(target.session);
 		const replace = spyOn(target.session.agent, "replaceMessages");
-		const append = spyOn(target.session.agent, "appendMessage");
-		const refused = Promise.withResolvers<unknown>();
-		const assertAllowed = manager.assertLegacyMutationAllowed.bind(manager);
-		const guard = spyOn(manager, "assertLegacyMutationAllowed").mockImplementation(operation => {
-			try {
-				return assertAllowed(operation);
-			} catch (error) {
-				refused.resolve(error);
-				throw error;
-			}
-		});
 		let prompt: Promise<void> | undefined;
 		try {
 			await initializeLocalRoot({
@@ -1198,7 +1187,6 @@ describe("TTSR astCondition in the AgentSession tool path", () => {
 				isManagedDestination: () => true,
 				getSessionId: () => manager.getSessionId(),
 			});
-			// Start ordinary: sharing before prompt admission would test a different refusal.
 			prompt = target.session.prompt("write it");
 			void prompt.catch(() => {});
 			await Promise.race([
@@ -1210,7 +1198,7 @@ describe("TTSR astCondition in the AgentSession tool path", () => {
 			await target.session.agent.waitForIdle();
 			await target.session.waitForAgentEndHandlingForTests();
 			await manager.flush();
-			expect(target.triggered).toEqual([["named-exports"]]);
+			expect(target.triggered.flat()).toEqual(["named-exports"]);
 			expect(target.session.isTtsrAbortPending).toBe(true);
 			expect(
 				manager
@@ -1223,74 +1211,56 @@ describe("TTSR astCondition in the AgentSession tool path", () => {
 					),
 			).toBe(true);
 			expect(await Bun.file(path.join(tempDir, "managed.ts")).exists()).toBe(false);
-			const history = structuredClone(target.session.agent.state.messages);
-			const injected = target.ttsrManager.getInjectedRuleNames();
-			const records = injectedNames(target.session);
+			expect(target.ttsrManager.getInjectedRuleNames()).toEqual([]);
+			expect(injectedNames(target.session)).toEqual([]);
 			const calls = target.modelMessages.length;
 			expect(calls).toBe(1);
-			expect(records).toEqual([]);
-			if (share) {
-				const outcome = await manager.appendMessageSharingSession({
-					role: "user",
-					content: "intentional shared append",
-					timestamp: Date.now(),
-				});
-				expect(outcome.kind).toBe("committed");
-				if (outcome.kind !== "committed") throw new Error(`shared append: ${outcome.kind}`);
-			}
 			const file = manager.getSessionFile()!;
-			const bytes = await Bun.file(file).text();
-			const entries = structuredClone(manager.getEntries());
-			const cursor = manager.getLeafId();
-			const revisions = manager.revisionSnapshot();
 			replace.mockClear();
-			append.mockClear();
 			barrier.release();
-			if (share) {
-				expect(
-					await Promise.race([
-						refused.promise,
-						prompt.then(() => {
-							throw new Error("TTSR retry completed without shared-mutation refusal");
-						}),
-					]),
-				).toBeInstanceOf(SharedSessionMutationUnsupportedError);
-				// Assert before joining prompt: the unfixed retry mutates live history,
-				// then throws from appendCustomMessageEntry and strands its resume gate.
-				expect(replace).not.toHaveBeenCalled();
-				expect(append).not.toHaveBeenCalled();
-				expect(target.session.agent.state.messages).toEqual(history);
-				expect(target.modelMessages).toHaveLength(calls);
-				expect(target.ttsrManager.getInjectedRuleNames()).toEqual(injected);
-				expect(injectedNames(target.session)).toEqual(records);
-				expect(manager.getEntries()).toEqual(entries);
-				expect(manager.getLeafId()).toBe(cursor);
-				expect(manager.revisionSnapshot()).toEqual(revisions);
-				expect(await Bun.file(file).text()).toBe(bytes);
-				expect(notices).toHaveLength(1);
-				expect(notices[0].level).toBe("warning");
-				expect(notices[0].message).toContain("The interrupted turn remains aborted; no retry was started.");
-			} else {
-				await prompt;
-				await target.session.waitForIdle();
-				await manager.flush();
-				expect(replace.mock.calls.some(([, options]) => options?.historyRewrite?.reason === "retry")).toBe(true);
-				expect(target.modelMessages).toHaveLength(2);
-				expect(JSON.stringify(target.modelMessages[1])).toContain(RULE_CONTENT);
-				expect(target.ttsrManager.getInjectedRuleNames()).toEqual(["named-exports"]);
-				expect(injectedNames(target.session)).toEqual(["named-exports"]);
-				expect(
-					manager
-						.getEntries()
-						.some(entry => entry.type === "custom_message" && entry.customType === "ttsr-injection"),
-				).toBe(true);
-				const persisted = await Bun.file(file).text();
-				expect(persisted).toContain(RULE_CONTENT);
-				expect(persisted).toContain('"ttsr_injection"');
-				expect(notices).toEqual([]);
-			}
 			await prompt;
 			await target.session.waitForIdle();
+			await manager.flush();
+			if (contextMode === "discard") {
+				expect(replace.mock.calls.some(([, options]) => options?.historyRewrite?.reason === "retry")).toBe(true);
+			} else {
+				// keep: no retry rewrite; the aborted partial output stays in live history.
+				expect(replace.mock.calls.some(([, options]) => options?.historyRewrite?.reason === "retry")).toBe(false);
+				const live = target.session.agent.state.messages;
+				const abortedIndex = live.findIndex(
+					message => message.role === "assistant" && message.stopReason === "aborted",
+				);
+				const reminderIndexes = live.flatMap((message, index) =>
+					message.role === "custom" && message.customType === "ttsr-injection" ? [index] : [],
+				);
+				expect(abortedIndex).toBeGreaterThanOrEqual(0);
+				// One reminder, appended after the kept partial output.
+				expect(reminderIndexes).toHaveLength(1);
+				expect(reminderIndexes[0]).toBeGreaterThan(abortedIndex);
+			}
+			// The retry ran: a second model call that carries the reminder.
+			expect(target.modelMessages).toHaveLength(calls + 1);
+			expect(JSON.stringify(target.modelMessages[1])).toContain(RULE_CONTENT);
+			expect(target.ttsrManager.getInjectedRuleNames()).toEqual(["named-exports"]);
+			expect(injectedNames(target.session)).toEqual(["named-exports"]);
+			const persisted = await Bun.file(file).text();
+			expect(persisted).toContain(RULE_CONTENT);
+			expect(persisted).toContain('"ttsr_injection"');
+			expect(notices).toEqual([]);
+			// The durable entry and the live message carry one identical payload and checkpoint.
+			const durable = manager
+				.getEntries()
+				.filter(entry => entry.type === "custom_message" && entry.customType === "ttsr-injection");
+			const live = target.session.agent.state.messages.filter(
+				message => message.role === "custom" && message.customType === "ttsr-injection",
+			);
+			expect(durable).toHaveLength(1);
+			expect(live).toHaveLength(1);
+			const durableEntry = durable[0] as { content: unknown; details?: { messageCount?: unknown } };
+			const liveMessage = live[0] as { content: unknown; details?: { messageCount?: unknown } };
+			expect(liveMessage.content).toEqual(durableEntry.content);
+			expect(liveMessage.details).toEqual(durableEntry.details);
+			expect(typeof durableEntry.details?.messageCount).toBe("number");
 			expect(target.session.isTtsrAbortPending).toBe(false);
 			expect(target.session.isStreaming).toBe(false);
 		} finally {
@@ -1305,14 +1275,289 @@ describe("TTSR astCondition in the AgentSession tool path", () => {
 					barrier.restore();
 					unsubscribe();
 					replace.mockRestore();
-					append.mockRestore();
-					guard.mockRestore();
 					expect((await manager.closeStrict()).kind).toBe("closed");
 					session = undefined;
 				}
 			}
 		}
+	});
+
+	it("restores the published after-gap checkpoint when reconciling reminder entries", async () => {
+		const rule = defaultExportRule({ repeatMode: "after-gap", repeatGap: 3 });
+		const reminder = (messageCount?: number) => ({
+			role: "custom" as const,
+			customType: "ttsr-injection",
+			content: RULE_CONTENT,
+			display: false,
+			details: messageCount === undefined ? { rules: [rule.name] } : { rules: [rule.name], messageCount },
+			attribution: "agent" as const,
+			timestamp: Date.now(),
+		});
+		const reconcile = async (
+			messages: ReturnType<typeof reminder>[],
+			records: { name: string; lastInjectedAt: number }[],
+			restoredCount = 5,
+		): Promise<{ checkpoint: number | undefined; count: number }> => {
+			const ttsrManager = new TtsrManager({ interruptMode: "always", contextMode: "discard" });
+			ttsrManager.addRule(rule);
+			ttsrManager.restoreMessageCount(restoredCount);
+			ttsrManager.restoreInjected(records);
+			const model = getBundledModel("anthropic", "claude-sonnet-4-5")!;
+			const agent = new Agent({
+				getApiKey: () => "test-key",
+				initialState: { model, systemPrompt: ["Test"], tools: [], messages },
+				convertToLlm,
+			});
+			const restored = new AgentSession({
+				agent,
+				sessionManager: SessionManager.inMemory(tempDir),
+				settings: Settings.isolated({ "compaction.enabled": false }),
+				ttsrManager,
+				modelRegistry,
+				toolRegistry: new Map(),
+			});
+			try {
+				return {
+					checkpoint: ttsrManager.getInjectedRecords().find(record => record.name === rule.name)?.lastInjectedAt,
+					count: ttsrManager.getMessageCount(),
+				};
+			} finally {
+				await restored.dispose();
+			}
+		};
+		// Missing marker: the published checkpoint wins over the restored current count (5).
+		expect(await reconcile([reminder(2)], [])).toEqual({ checkpoint: 2, count: 5 });
+		// An older record of the same rule does not hide a newer published occurrence.
+		expect(await reconcile([reminder(0), reminder(4)], [{ name: rule.name, lastInjectedAt: 0 }])).toEqual({
+			checkpoint: 4,
+			count: 5,
+		});
+		// The counter restored from an older marker lags the newer checkpoint: it advances to it, so
+		// the gap is measured from the checkpoint rather than from the stale count.
+		expect(await reconcile([reminder(0), reminder(4)], [{ name: rule.name, lastInjectedAt: 0 }], 0)).toEqual({
+			checkpoint: 4,
+			count: 4,
+		});
+		// A newer restored record is kept.
+		expect(await reconcile([reminder(2)], [{ name: rule.name, lastInjectedAt: 4 }])).toEqual({
+			checkpoint: 4,
+			count: 5,
+		});
+		// A legacy entry without a checkpoint only fills a missing record.
+		expect(await reconcile([reminder()], [])).toEqual({ checkpoint: 5, count: 5 });
+		expect(await reconcile([reminder()], [{ name: rule.name, lastInjectedAt: 1 }])).toEqual({
+			checkpoint: 1,
+			count: 5,
+		});
+	});
+
+	function restoreTtsrSession(manager: SessionManager, rules: Rule[]) {
+		const resumeState = manager.buildSessionContext();
+		const ttsrManager = new TtsrManager({ interruptMode: "always", contextMode: "keep" });
+		for (const rule of rules) ttsrManager.addRule(rule);
+		ttsrManager.restoreMessageCount(resumeState.ttsrMessageCount ?? 0);
+		ttsrManager.restoreInjected(
+			resumeState.injectedTtsrRuleRecords?.length
+				? resumeState.injectedTtsrRuleRecords
+				: resumeState.injectedTtsrRules,
+		);
+		const model = getBundledModel("anthropic", "claude-sonnet-4-5")!;
+		const restored = new AgentSession({
+			agent: new Agent({
+				getApiKey: () => "test-key",
+				initialState: { model, systemPrompt: ["Test"], tools: [], messages: resumeState.messages },
+				convertToLlm,
+			}),
+			sessionManager: manager,
+			settings: Settings.isolated({ "compaction.enabled": false }),
+			ttsrManager,
+			modelRegistry,
+			toolRegistry: new Map(),
+		});
+		return { session: restored, ttsrManager, resumeState };
 	}
+
+	it("reconciles compacted reminders only on the active branch with missing or partial metadata", async () => {
+		const agentDir = path.join(tempDir, "branch-agent");
+		await fsPromises.mkdir(agentDir, { mode: 0o700 });
+		const destination = SessionManager.managedDestination(tempDir, agentDir);
+		const manager = SessionManager.create(tempDir, destination);
+		const root = manager.appendMessage({ role: "user", content: "branch point", timestamp: 1 });
+		const sibling = manager.appendCustomMessageEntry("ttsr-injection", "INACTIVE-REMINDER", false, {
+			rules: ["active", "inactive"],
+			messageCount: 99,
+		});
+		manager.branch(root);
+		manager.appendCustomMessageEntry("ttsr-injection", "ACTIVE-REMINDER", false, {
+			rules: ["active", null, 7],
+			messageCount: 4,
+		});
+		manager.appendCustomMessageEntry("ttsr-injection", "LEGACY-REMINDER", false, {
+			rules: ["legacy", null],
+			messageCount: "not a checkpoint",
+		});
+		manager.appendCustomMessageEntry("ttsr-injection", "MISSING-METADATA", false);
+		manager.appendCustomMessageEntry("ttsr-injection", "MISSING-RULES", false, { messageCount: 500 });
+		const kept = manager.appendMessage({ role: "user", content: "retained context", timestamp: 2 });
+		const sessionFile = manager.getSessionFile()!;
+		try {
+			await manager.ensureOnDisk();
+			await manager.flush();
+			manager.appendCompaction("Earlier reminders compacted", undefined, kept, 1);
+			await manager.flush();
+		} finally {
+			expect((await manager.closeStrict()).kind).toBe("closed");
+		}
+		const reopened = await SessionManager.open(sessionFile, destination);
+		let restored: ReturnType<typeof restoreTtsrSession> | undefined;
+		try {
+			expect(reopened.getEntries().some(entry => entry.id === sibling)).toBe(true);
+			expect(reopened.getBranch().some(entry => entry.id === sibling)).toBe(false);
+			const rules = ["active", "legacy", "inactive"].map(name =>
+				makeRule({ name, condition: [name], repeatMode: "once" }),
+			);
+			restored = restoreTtsrSession(reopened, rules);
+			expect(restored.resumeState.injectedTtsrRules).toEqual([]);
+			expect(restored.resumeState.injectedTtsrRuleRecords).toEqual([]);
+			expect(restored.ttsrManager.getMessageCount()).toBe(4);
+			expect(restored.ttsrManager.getInjectedRecords()).toEqual([
+				expect.objectContaining({ name: "active", lastInjectedAt: 4 }),
+				expect.objectContaining({ name: "legacy", lastInjectedAt: 4 }),
+			]);
+			expect(JSON.stringify(restored.session.agent.state.messages)).not.toContain("REMINDER");
+			expect(JSON.stringify(restored.session.agent.state.messages)).not.toContain("MISSING-");
+			expect(
+				restored.ttsrManager.checkDelta("active legacy inactive", { source: "text" }).map(rule => rule.name),
+			).toEqual(["inactive"]);
+		} finally {
+			await restored?.session.dispose();
+			expect((await reopened.closeStrict()).kind).toBe("closed");
+		}
+	});
+
+	it("does not leak settled reminders across turns to a later discard retry", async () => {
+		// Regression test for #7838: a reminder settled in an earlier turn of the same session
+		// must not be carried into a later turn's discard retry.
+		const siblingContent = "TTSR-SIBLING-REMINDER: settled in turn one.";
+		const makeTool = (name: string): AgentTool => ({
+			name,
+			label: name,
+			description: name,
+			parameters: new WriteTool(createToolSession()).parameters,
+			concurrency: "shared",
+			matcherDigest: args => (args as { content?: string }).content,
+			async execute() {
+				return { content: [{ type: "text", text: `${name} done` }] };
+			},
+		});
+		const call = (id: string, name: string, file: string, content: string): ToolCall => ({
+			type: "toolCall",
+			id,
+			name,
+			arguments: { path: path.join(tempDir, file), content },
+		});
+		const { session, modelMessages } = createSession(
+			[makeTool("slow"), makeTool("fast")],
+			[[call("slow-1", "slow", "a.txt", "SIBLING-MARKER")], [call("fast-2", "fast", "b.ts", "export default 1;\n")]],
+			[
+				makeRule({
+					name: "sibling",
+					content: siblingContent,
+					condition: ["SIBLING-MARKER"],
+					interruptMode: "never",
+					repeatMode: "once",
+				}),
+				defaultExportRule({ interruptMode: "always", repeatMode: "once" }),
+			],
+			{ streamToolArgs: true, contextMode: "discard" },
+		);
+		await run(session, "turn one");
+		// Turn one settled the sibling reminder into its delivered tool result.
+		expect(toolResultText(session, "slow-1")).toContain(siblingContent);
+		const turnOneCalls = modelMessages.length;
+		await run(session, "turn two");
+		// Turn two interrupted and retried. Its retry input keeps turn one's tool result, so the
+		// sibling reminder appears exactly once; a leaked settled reminder would add a second copy.
+		expect(modelMessages.length).toBe(turnOneCalls + 2);
+		const retry = JSON.stringify(modelMessages[modelMessages.length - 1]);
+		expect(retry.split(RULE_CONTENT)).toHaveLength(2);
+		expect(retry.split(siblingContent)).toHaveLength(2);
+	});
+
+	it.each([
+		["a distinct", "fast-2"],
+		["a reused", "slow-1"],
+	])("does not re-carry a reminder settled in an earlier assistant turn of the same prompt (%s tool call id)", async (_label, interruptingId) => {
+		// #7838: discard only drops the interrupted assistant turn. A reminder folded into an
+		// earlier turn's result stays in history, so the retry must not carry or re-mark it, even
+		// when the interrupted turn reuses that result's tool call id.
+		const siblingContent = "TTSR-SIBLING-REMINDER: settled in assistant turn one.";
+		const makeTool = (name: string): AgentTool => ({
+			name,
+			label: name,
+			description: name,
+			parameters: new WriteTool(createToolSession()).parameters,
+			concurrency: "shared",
+			matcherDigest: args => (args as { content?: string }).content,
+			async execute() {
+				return { content: [{ type: "text", text: `${name} done` }] };
+			},
+		});
+		const call = (id: string, name: string, file: string, content: string): ToolCall => ({
+			type: "toolCall",
+			id,
+			name,
+			arguments: { path: path.join(tempDir, file), content },
+		});
+		const { session, modelMessages, ttsrManager } = createSession(
+			[makeTool("slow"), makeTool("fast")],
+			[[call("slow-1", "slow", "a.txt", "SIBLING-MARKER")]],
+			[
+				makeRule({
+					name: "sibling",
+					content: siblingContent,
+					condition: ["SIBLING-MARKER"],
+					interruptMode: "never",
+					repeatMode: "once",
+				}),
+				defaultExportRule({ interruptMode: "always", repeatMode: "once" }),
+			],
+			// The second assistant turn of the same prompt interrupts on the fast call.
+			{
+				streamToolArgs: true,
+				contextMode: "discard",
+				retryToolCalls: [call(interruptingId, "fast", "b.ts", "export default 1;\n")],
+			},
+		);
+		let settledCheckpoint: number | undefined;
+		session.subscribe(event => {
+			if (
+				event.type === "message_end" &&
+				event.message.role === "toolResult" &&
+				event.message.toolCallId === "slow-1"
+			)
+				settledCheckpoint ??= ttsrManager
+					.getInjectedRecords()
+					.find(record => record.name === "sibling")?.lastInjectedAt;
+		});
+		await run(session, "one prompt");
+
+		expect(toolResultText(session, "slow-1")).toContain(siblingContent);
+		// Turn one, the interrupted turn two, and the retry, all inside one prompt.
+		expect(modelMessages).toHaveLength(3);
+		const retry = JSON.stringify(modelMessages[2]);
+		expect(retry.split(RULE_CONTENT)).toHaveLength(2);
+		expect(retry.split(siblingContent)).toHaveLength(2);
+		const durable = session.sessionManager
+			.getEntries()
+			.filter(entry => entry.type === "custom_message" && entry.customType === "ttsr-injection");
+		expect(durable).toHaveLength(1);
+		expect((durable[0] as { details?: { rules?: string[] } }).details?.rules).toEqual(["named-exports"]);
+		expect(settledCheckpoint).toBeDefined();
+		expect(ttsrManager.getInjectedRecords().find(record => record.name === "sibling")?.lastInjectedAt).toBe(
+			settledCheckpoint,
+		);
+	});
 
 	it.each([
 		"always",
@@ -1850,53 +2095,6 @@ describe("TTSR astCondition in the AgentSession tool path", () => {
 		expect(ttsrManager.getInjectedRuleNames()).toEqual(["named-exports"]);
 	});
 
-	it("publishes a delivered per-tool fold through shared admission in a shared session (#7824)", async () => {
-		const agentDir = path.join(tempDir, "shared-per-tool-agent");
-		await fsPromises.mkdir(agentDir, { mode: 0o700 });
-		const destination = SessionManager.managedDestination(tempDir, agentDir);
-		const manager = SessionManager.create(tempDir, destination);
-		const opened: SessionManager[] = [manager];
-		try {
-			manager.appendMessage({ role: "user", content: "seed", timestamp: 1 });
-			await manager.ensureOnDisk();
-			await manager.flush();
-			const adopted = await manager.appendMessageSharingSession({ role: "user", content: "shared", timestamp: 2 });
-			expect(adopted.kind).toBe("committed");
-			expect(manager.requiresSharedMutationAdmission()).toBe(true);
-			const legacy = spyOn(manager, "appendTtsrInjection");
-			const shared = spyOn(manager, "appendTtsrInjectionSharingSession");
-			const target = createSession(
-				[new WriteTool(createToolSession())],
-				[[writeCall("write-1", "a.ts", "export default 1;\n")]],
-				[defaultExportRule({ repeatMode: "once" })],
-				{ sessionManager: manager },
-			);
-			await initializeLocalRoot({
-				getArtifactsDir: () => manager.getArtifactsDir(),
-				isManagedDestination: () => true,
-				getSessionId: () => manager.getSessionId(),
-			});
-			await run(target.session, "write it");
-			await target.session.awaitSessionSettlement();
-
-			// The fold reached the model through the published tool result.
-			expect(toolResultText(target.session, "write-1")).toContain(RULE_CONTENT);
-			expect(legacy).not.toHaveBeenCalled();
-			expect(shared).toHaveBeenCalledTimes(1);
-			expect(shared.mock.calls[0]![0]).toEqual(["named-exports"]);
-			expect(target.ttsrManager.getInjectedRuleNames()).toEqual(["named-exports"]);
-			const reopened = await SessionManager.open(manager.getSessionFile()!, destination);
-			opened.push(reopened);
-			expect(
-				reopened.getEntries().flatMap(entry => (entry.type === "ttsr_injection" ? entry.injectedRules : [])),
-			).toEqual(["named-exports"]);
-		} finally {
-			await session?.dispose();
-			session = undefined;
-			for (const each of opened) await each.closeStrict();
-		}
-	});
-
 	it("keeps handling a published result when its injection record fails to persist", async () => {
 		const { session, ttsrManager } = createSession(
 			[new WriteTool(createToolSession())],
@@ -1995,6 +2193,83 @@ describe("TTSR astCondition in the AgentSession tool path", () => {
 		expect(retry).toContain(RULE_CONTENT);
 		expect(retry).toContain(siblingContent);
 		expect(injectedNames(session).sort()).toEqual(["named-exports", "sibling"]);
+	});
+
+	it("carries a settled sibling reminder into a discard retry once, matching the persisted entry", async () => {
+		const siblingContent = "TTSR-SIBLING-REMINDER: marker seen.";
+		const slowSettled = Promise.withResolvers<void>();
+		const makeTool = (name: string): AgentTool => ({
+			name,
+			label: name,
+			description: name,
+			parameters: new WriteTool(createToolSession()).parameters,
+			concurrency: "shared",
+			nonAbortable: true,
+			matcherDigest: args => (args as { content?: string }).content,
+			async execute() {
+				return { content: [{ type: "text", text: `${name} done` }] };
+			},
+		});
+		const call = (id: string, name: string, file: string, content: string): ToolCall => ({
+			type: "toolCall",
+			id,
+			name,
+			arguments: { path: path.join(tempDir, file), content },
+		});
+		const { session, modelMessages } = createSession(
+			[makeTool("slow"), makeTool("fast")],
+			[[call("slow-1", "slow", "a.txt", "SIBLING-MARKER"), call("fast-1", "fast", "b.ts", "export default 1;\n")]],
+			[
+				makeRule({
+					name: "sibling",
+					content: siblingContent,
+					condition: ["SIBLING-MARKER"],
+					interruptMode: "never",
+					repeatMode: "once",
+				}),
+				defaultExportRule({ interruptMode: "always", repeatMode: "once" }),
+			],
+			{ streamToolArgs: true, contextMode: "discard" },
+		);
+		let slowWasSettled = false;
+		session.subscribe(event => {
+			if (
+				event.type === "message_end" &&
+				event.message.role === "toolResult" &&
+				event.message.toolCallId === "slow-1"
+			)
+				slowSettled.resolve();
+		});
+		// fast's AST interrupt lands only after slow's decorated result was published.
+		const before = session.agent.beforeToolCall!;
+		session.agent.beforeToolCall = async (ctx, signal) => {
+			if (ctx.toolCall.id === "fast-1") {
+				slowWasSettled = await Promise.race([
+					slowSettled.promise.then(() => true),
+					Bun.sleep(500).then(() => false),
+				]);
+			}
+			return before(ctx, signal);
+		};
+		await run(session, "go");
+
+		expect(slowWasSettled).toBe(true);
+		const retry = JSON.stringify(modelMessages[1]);
+		expect(retry.split(RULE_CONTENT)).toHaveLength(2);
+		expect(retry.split(siblingContent)).toHaveLength(2);
+		const durable = session.sessionManager
+			.getEntries()
+			.filter(entry => entry.type === "custom_message" && entry.customType === "ttsr-injection");
+		const live = session.agent.state.messages.filter(
+			message => message.role === "custom" && message.customType === "ttsr-injection",
+		);
+		expect(durable).toHaveLength(1);
+		expect(live).toHaveLength(1);
+		expect((live[0] as { content: unknown }).content).toEqual((durable[0] as { content: unknown }).content);
+		expect(((durable[0] as { details?: { rules?: string[] } }).details?.rules ?? []).sort()).toEqual([
+			"named-exports",
+			"sibling",
+		]);
 	});
 
 	describe("nested eval tool.<name>() calls", () => {

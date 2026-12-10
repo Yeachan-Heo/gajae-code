@@ -10,9 +10,12 @@ import { type AssistantMessage, type ImageContent, isContextOverflow } from "@ga
 import { isKnownSinkPeerClosedError, logger, sanitizeText } from "@gajae-code/utils";
 import { loadSlashCommands } from "../extensibility/slash-commands";
 import type { AgentSession } from "../session/agent-session";
+import { isSessionDisposalIncompleteError } from "../session/agent-session";
 import { ManagedAppendIdentityMismatchError } from "../session/internal/managed-session-storage";
 import { isSilentAbort } from "../session/messages";
+import { operatorErrorMessage } from "../session/operator-error-message";
 import { resolveProviderSafetyStopHint } from "../session/provider-safety-stop-hint";
+import { getSessionMessageEntryId } from "../session/session-manager";
 import { executeLocalHeadlessBuiltinSlashCommand } from "../slash-commands/builtin-registry";
 import { initializeExtensions } from "./runtime-init";
 
@@ -33,7 +36,21 @@ export interface PrintModeOptions {
 	 * untouched so the caller can run its own finalization and status handling.
 	 */
 	suppressProcessExit?: boolean;
+	/**
+	 * How long a run that already succeeded keeps waiting for teardown after
+	 * `session.dispose()` reports its bounded deadline expired. Defaults to
+	 * {@link PRINT_MODE_DISPOSAL_GRACE_MS}.
+	 */
+	disposalGraceMs?: number;
 }
+
+/**
+ * Extra wait, after the 5 s signal-teardown deadline in `session.dispose()`,
+ * that a successful print run gives slow persistence (a loaded disk) before it
+ * reports the teardown as failed (#8209). Print mode is not a signal handler,
+ * so it can afford to wait for the transcript to land.
+ */
+export const PRINT_MODE_DISPOSAL_GRACE_MS = 60_000;
 
 /**
  * Exit code used when a non-interactive **text-mode** run (`gjc -p`) terminates
@@ -227,6 +244,38 @@ async function writeStderrAndQuiesce(chunk: string): Promise<void> {
 	await completion.promise;
 }
 
+/**
+ * The run already delivered its answer, but `dispose()` hit its bounded caller
+ * deadline. Say which step is pending, then keep joining the same teardown for
+ * the grace period. Only a teardown that is still pending after that fails the
+ * run, so persistence is never dropped silently (#8209).
+ */
+async function finishSlowDisposal(
+	session: AgentSession,
+	error: Error,
+	graceMs: number,
+	failures: unknown[],
+): Promise<void> {
+	// The deadline starts before the warning: a stderr callback stalled under backpressure must not
+	// hold the join or the caller's cleanup past the grace period.
+	const { promise: graceExpired, resolve } = Promise.withResolvers<"expired">();
+	const timer = setTimeout(() => resolve("expired"), graceMs);
+	const warning = writeStderrAndQuiesce(
+		`Warning: ${error.message} Still waiting up to ${Math.ceil(graceMs / 1000)}s.\n`,
+	).catch((warningError: unknown) => {
+		failures.push(warningError);
+	});
+	try {
+		const outcome = await Promise.race([session.awaitDisposeCompletion().then(() => "done" as const), graceExpired]);
+		if (outcome === "expired") failures.push(error);
+		else await Promise.race([warning, graceExpired]);
+	} catch (completionError) {
+		failures.push(completionError);
+	} finally {
+		clearTimeout(timer);
+	}
+}
+
 function throwCollectedErrors(errors: unknown[]): void {
 	const uniqueErrors = [...new Set(errors)];
 	if (uniqueErrors.length === 0) return;
@@ -246,7 +295,9 @@ export async function runPrintMode(session: AgentSession, options: PrintModeOpti
 	let submittedPrompt = false;
 	let consumedCommand = false;
 	let jsonFailureObserved = false;
-	let lastPromptMessageStart: number | undefined;
+	/** Set whenever the run itself failed, independent of `suppressProcessExit`. */
+	let runFailed = false;
+	let lastPromptLeafId: string | null = null;
 
 	try {
 		for (const warning of new Set(session.configWarnings)) {
@@ -313,13 +364,14 @@ export async function runPrintMode(session: AgentSession, options: PrintModeOpti
 				});
 				if (command !== false && "consumed" in command) {
 					consumedCommand = true;
+					if (command.exitCode !== undefined && command.exitCode !== 0) runFailed = true;
 					if (command.exitCode !== undefined && !options.suppressProcessExit) process.exitCode = command.exitCode;
 					return;
 				}
 				if (command !== false) text = command.prompt;
 			}
 			submittedPrompt = true;
-			lastPromptMessageStart = session.state.messages.length;
+			lastPromptLeafId = session.sessionManager.getLeafId();
 			await session.prompt(text, images ? { images } : undefined);
 		};
 
@@ -332,8 +384,36 @@ export async function runPrintMode(session: AgentSession, options: PrintModeOpti
 			await logger.time("print:prompt:next", () => submitInput(message));
 		}
 
-		const terminal = resolvePrintTerminalDisposition(session.state.messages, submittedPrompt, lastPromptMessageStart);
+		// Compaction rebuilds the provider transcript, but preserves the session branch's
+		// entry IDs. Resolve only entries appended after the last submitted prompt began;
+		// neither a stale array index nor wall-clock timestamps identify a turn reliably.
+		let turnMessages: AgentMessage[] = [];
+		if (submittedPrompt) {
+			// Walk only the new ancestry suffix. getBranch() would materialize the
+			// entire historical transcript, including cold payloads, before output.
+			const turnEntryIds = new Set<string>();
+			const visited = new Set<string>();
+			let entryId = session.sessionManager.getLeafId();
+			while (entryId !== null && entryId !== lastPromptLeafId && !visited.has(entryId)) {
+				visited.add(entryId);
+				const entry = session.sessionManager.getEntry(entryId);
+				if (!entry) break;
+				if (entry.type === "message") turnEntryIds.add(entry.id);
+				entryId = entry.parentId;
+			}
+			// Missing ancestry or a branch switch must not admit unrelated messages.
+			if (entryId === lastPromptLeafId) {
+				// Keep the live display payload: branch entries may be obfuscated or no
+				// longer retained after compaction. Identity survives transcript cloning.
+				turnMessages = session.state.messages.filter(message => {
+					const entryId = getSessionMessageEntryId(message);
+					return entryId !== undefined && turnEntryIds.has(entryId);
+				});
+			}
+		}
+		const terminal = resolvePrintTerminalDisposition(turnMessages, submittedPrompt);
 		if (terminal?.status === "failure") {
+			runFailed = true;
 			if (!options.suppressProcessExit) process.exitCode = 1;
 			if (mode === "json" && !jsonFailureObserved) {
 				stdout.write(`${JSON.stringify({ type: "agent_failed", error: terminal.error })}\n`);
@@ -344,7 +424,9 @@ export async function runPrintMode(session: AgentSession, options: PrintModeOpti
 
 		// In text mode, output final response.
 		if (mode === "text" && (!consumedCommand || submittedPrompt)) {
-			const lastMessage = session.state.messages.findLast(message => message.role === "assistant");
+			const lastMessage = (submittedPrompt ? turnMessages : session.state.messages).findLast(
+				message => message.role === "assistant",
+			);
 			if (lastMessage?.role === "assistant") {
 				const assistantMsg = lastMessage as AssistantMessage;
 				let printContent = true;
@@ -361,6 +443,7 @@ export async function runPrintMode(session: AgentSession, options: PrintModeOpti
 						: sanitizeText(assistantMsg.errorMessage || `Request ${assistantMsg.stopReason}`);
 					const exitCode = isOverflow ? CONTEXT_OVERFLOW_EXIT_CODE : 1;
 
+					runFailed = true;
 					if (!options.suppressProcessExit) process.exitCode = exitCode;
 					await writeStderrAndQuiesce(`${errorLine}\n`);
 					if (!isOverflow) {
@@ -389,16 +472,21 @@ export async function runPrintMode(session: AgentSession, options: PrintModeOpti
 		// Observe callback and stream errors from every preceding print-mode write.
 		await stdout.flush();
 	} catch (error) {
+		runFailed = true;
 		if (error instanceof ManagedAppendIdentityMismatchError) {
 			process.exitCode = 1;
-			await writeStderrAndQuiesce(`${error.operatorMessage}\n`);
+			await writeStderrAndQuiesce(`${operatorErrorMessage(error)}\n`);
 		} else failures.push(error);
 	} finally {
 		// The JSON subscriber remains live while disposal emits its final events.
 		try {
 			await session.dispose();
 		} catch (error) {
-			failures.push(error);
+			if (isSessionDisposalIncompleteError(error) && !runFailed && failures.length === 0) {
+				await finishSlowDisposal(session, error, options.disposalGraceMs ?? PRINT_MODE_DISPOSAL_GRACE_MS, failures);
+			} else {
+				failures.push(error);
+			}
 		}
 
 		// Disposal may have written JSON or delivered a late stdout error.

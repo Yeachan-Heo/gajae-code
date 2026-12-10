@@ -67,7 +67,7 @@ import {
 } from "../../config/settings";
 import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "../../extensibility/extensions";
 import { INTERACTIVE_SELECTOR_RESUME_ORIGIN } from "../../extensibility/shared-events";
-import { toAgentWireEventPayload } from "../../modes/shared/agent-wire/event-envelope";
+import { toAgentWireEventPayload, toCompactTurnStreamEventPayload } from "../../modes/shared/agent-wire/event-envelope";
 import {
 	NotificationGatePolicyChangedError,
 	type WorkflowGateEmitter,
@@ -128,6 +128,7 @@ import {
 	SessionSdkSessionRuntime,
 	shouldHostSdk,
 	TURN_STREAM_CAPABILITY,
+	TURN_STREAM_COMPACT_CAPABILITY,
 	verifyMasterCapabilityFrame,
 } from "../host";
 import {
@@ -285,6 +286,19 @@ const PROMPT_SETTLEMENT_DIAGNOSTIC_MAX_AGE_MS = 86_400_000;
  * provider error cannot flood the log file.
  */
 const PROMPT_TERMINAL_FAILURE_REASON_LOG_MAX = 512;
+/**
+ * Native directed-delivery rejection causes that concern one frame rather than
+ * the destination connection: the frame's own encoding, size, or capability
+ * gate, or a momentarily full writer. Every other cause (`connection_unavailable`
+ * or an unclassified native failure) means nothing more can reach that
+ * connection.
+ */
+const FRAME_LOCAL_DIRECTED_DELIVERY_CAUSES: ReadonlySet<string> = new Set([
+	"invalid_frame",
+	"oversized_frame",
+	"unauthorized",
+	"writer_backlog_full",
+]);
 /**
  * #4743: bounded wait for durable reconciliation quiescence during session
  * teardown. Expiry is OBSERVABLE (owner-release failure), never silently
@@ -463,6 +477,7 @@ export type LifecycleErrorReason =
 	| "dependency_preparation_timeout"
 	| "close_refused"
 	| "not_found"
+	| "live_session"
 	| "terminal_uncertain"
 	| "unsupported_platform";
 
@@ -2705,8 +2720,9 @@ function sdkControlSurface(
 	) => void,
 	acceptGateResolution: () => boolean,
 	trackGateResolution: <T>(resolution: Promise<T>) => Promise<T>,
-	admitPrompt: (clientRef?: string) => void,
-	releasePromptAdmission: (clientRef?: string) => void,
+	/** Reserves the clientRef; the returned binder publishes the generated correlation to `turn.result`. */
+	admitPrompt: (clientRef?: string) => (correlation: { commandId: string; turnId: string }) => void,
+	releasePromptAdmission: (clientRef?: string, rejection?: { cause: unknown }) => void,
 	awaitReconciliationReady: () => Promise<void> = async () => {},
 	settings?: Settings,
 	configOverrides: Map<string, unknown> = new Map(),
@@ -3068,6 +3084,7 @@ function sdkControlSurface(
 		// that finds the loop busy at dispatch is queued as steering (below), and
 		// one the session itself diverts reports that through onDispatchDisposition.
 		const admission = createAdmissionWorkLease(hostWorkLease, deliverAs !== undefined, promoteWorkLease);
+		let bindAdmission: ((correlation: { commandId: string; turnId: string }) => void) | undefined;
 		if (trackReconciliation) {
 			// Restart recovery must be committed before a tracked prompt reserves capacity,
 			// otherwise it can admit against pre-hydration state or a lost clientRef.
@@ -3080,7 +3097,7 @@ function sdkControlSurface(
 				});
 			}
 			try {
-				admitPrompt(trimmedClientRef);
+				bindAdmission = admitPrompt(trimmedClientRef);
 			} catch (error) {
 				admission.abandon();
 				throw error;
@@ -3135,6 +3152,9 @@ function sdkControlSurface(
 		const submissionSettled = Promise.withResolvers<void>();
 		let cancellation: Promise<void> | undefined;
 		const correlation = { commandId, turnId };
+		// Preflight (a pre-prompt compaction, for example) can outlast the client's
+		// acknowledgement budget; make the admission observable until it settles.
+		bindAdmission?.(correlation);
 		let queuedRunRefused = false;
 		const imageLifecycle = onCorrelation?.(correlation, preflightController.signal, submissionSettled.promise);
 		const key = preflightKey(requesterConnectionId, correlation);
@@ -3275,7 +3295,7 @@ function sdkControlSurface(
 			return { commandId, turnId, accepted: true, ...(trimmedClientRef ? { clientRef: trimmedClientRef } : {}) };
 		} catch (error) {
 			admission.abandon();
-			if (trackReconciliation) releasePromptAdmission(trimmedClientRef);
+			if (trackReconciliation) releasePromptAdmission(trimmedClientRef, { cause: error });
 			throw error;
 		} finally {
 			pendingPreflightCancellations.delete(key);
@@ -3934,6 +3954,7 @@ function sdkControlSurface(
 		preferenceControl: (operation, input) => typed(operation, input),
 
 		authorizationControl: (operation, input) => typed(operation, input),
+		providerSetupControl: (operation, input) => typed(operation, input),
 		operatorControl: (operation, input) => typed(operation, input),
 		activityControl: (operation, input) => typed(operation, input),
 		sideControl: (operation, input) => typed(operation, input),
@@ -4667,6 +4688,9 @@ export function createNotificationsExtension(
 	// Failed terminal teardown remains fenced from normal runtime lookup while the
 	// exact runtime object retains authority for an explicit idempotent retry.
 	const cleanupRetries = new Map<string, SessionRuntime>();
+	// The one terminal release in flight for an exact runtime. Concurrent stops
+	// join it instead of running a second release beside it.
+	const terminalReleases = new WeakMap<SessionRuntime, Promise<boolean>>();
 	const sessionStartPromises = new Map<string, Promise<SessionStartResult>>();
 	const forceIsolatedChatSessions = new Set<string>();
 	const branchStartupTasks = new Set<Promise<void>>();
@@ -4961,6 +4985,25 @@ export function createNotificationsExtension(
 			rt.pendingInteractive.clear();
 			return true;
 		}
+		// A shutdown that lands while startup is still pending reaches this release
+		// up to three times for the same runtime: from the shutdown itself, from the
+		// startup that observes its own removal, and from the re-stop deferred behind
+		// the pending start above. Run concurrently, each one published its own
+		// `session_closed` frame and raced the owner releases. Join the release in
+		// flight instead. A settled release clears its entry, so an explicit retry
+		// after a retained owner-release failure still runs a fresh release.
+		const inFlight = terminalReleases.get(rt);
+		if (inFlight) return await inFlight;
+		const release = releaseSessionRuntime(id, rt);
+		terminalReleases.set(rt, release);
+		try {
+			return await release;
+		} finally {
+			if (terminalReleases.get(rt) === release) terminalReleases.delete(rt);
+		}
+	}
+
+	async function releaseSessionRuntime(id: string, rt: SessionRuntime): Promise<boolean> {
 		rt.abortBtwQuestions();
 		// Keep this exact object authoritative for the full terminal release, including
 		// the interval before a failed owner can be recorded for a later retry.
@@ -5606,7 +5649,7 @@ export function createNotificationsExtension(
 			connectionId: string;
 			abandoned: boolean;
 			terminalRetry?: Promise<void>;
-			backlogDropLogged?: boolean;
+			frameDropLogged?: boolean;
 			failed: boolean;
 			terminal: boolean;
 			retainCorrelation: boolean;
@@ -5787,14 +5830,19 @@ export function createNotificationsExtension(
 		// Backward-compatible process-local prompt reconciler kept for unit-test isolation;
 		// production path uses kindReconciliation for prompt+skill.
 		const reconciliation = createPromptReconciliation();
-		const admitPromptSubmission = (clientRef?: string) => kindReconciliation.admit("prompt", clientRef);
+		const admitPromptSubmission = (clientRef?: string) => {
+			kindReconciliation.admit("prompt", clientRef);
+			return (correlation: { commandId: string; turnId: string }) =>
+				kindReconciliation.bindAdmission("prompt", clientRef, correlation);
+		};
 		const notePromptReconciliationAccepted = async (
 			correlation: { commandId: string; turnId: string },
 			clientRef?: string,
 		) => {
 			await kindReconciliation.noteAccepted("prompt", correlation, clientRef);
 		};
-		const releasePromptAdmission = (clientRef?: string) => kindReconciliation.releaseAdmission("prompt", clientRef);
+		const releasePromptAdmission = (clientRef?: string, rejection?: { cause: unknown }) =>
+			kindReconciliation.releaseAdmission("prompt", clientRef, rejection);
 		const removePendingPromptCorrelation = (correlation: { commandId: string; turnId: string }) => {
 			const pendingIndex = pendingPromptCorrelations.findIndex(
 				candidate => candidate.commandId === correlation.commandId && candidate.turnId === correlation.turnId,
@@ -6033,21 +6081,25 @@ export function createNotificationsExtension(
 			if (!activeRuntime) return;
 			const fail = (cause: string, frameBytes: number, failedJson = JSON.stringify(frame)) => {
 				// A non-terminal frame only reports progress from a still-running
-				// prompt. Abandon its delivery on failure instead of publishing a
-				// synthetic terminal that could race the real run and make ACP
-				// settle the prompt while provider/tool execution continues.
+				// prompt, so its failure never publishes a synthetic terminal that
+				// could race the real run and make ACP settle the prompt while
+				// provider/tool execution continues. A frame-local rejection drops
+				// only this frame: the prompt's later frames, including its real
+				// terminal, must still reach the requester instead of leaving it to
+				// time out (#7867). Any other cause means the connection itself is
+				// gone, which ends the prompt's delivery.
 				if (frame.type !== "agent_end" && frame.type !== "agent_failed") {
-					if (cause === "writer_backlog_full") {
-						if (!submission.backlogDropLogged) {
-							submission.backlogDropLogged = true;
-							logger.warn(
-								`sdk: correlated non-terminal delivery dropped: cause=${cause} frameBytes=${frameBytes}`,
-							);
-						}
+					if (!FRAME_LOCAL_DIRECTED_DELIVERY_CAUSES.has(cause)) {
+						logger.warn(
+							`sdk: correlated non-terminal delivery abandoned: cause=${cause} frameBytes=${frameBytes}`,
+						);
+						abandonPrompt(submission);
 						return;
 					}
-					logger.warn(`sdk: correlated non-terminal delivery abandoned: cause=${cause} frameBytes=${frameBytes}`);
-					abandonPrompt(submission);
+					if (!submission.frameDropLogged) {
+						submission.frameDropLogged = true;
+						logger.warn(`sdk: correlated non-terminal delivery dropped: cause=${cause} frameBytes=${frameBytes}`);
+					}
 					return;
 				}
 				if (cause === "writer_backlog_full") {
@@ -6322,6 +6374,9 @@ export function createNotificationsExtension(
 			)
 				correlations.unshift(root);
 			const owners = new Set<string>();
+			const isMessageUpdate = event.type === "message_update";
+			let payload: ReturnType<typeof toAgentWireEventPayload> | undefined;
+			let compactPayload: ReturnType<typeof toCompactTurnStreamEventPayload> | undefined;
 			for (const correlation of correlations) {
 				// Renewal is attributed exactly like the correlated delivery below.
 				renewPromptDeadline(correlation, event);
@@ -6329,10 +6384,23 @@ export function createNotificationsExtension(
 				const submission = promptSubmissions.get(promptSubmissionKey(correlation));
 				if (!submission || submission.abandoned) continue;
 				owners.add(submission.connectionId);
+				const wantsCompact =
+					isMessageUpdate &&
+					sdkRuntime?.hasConnectionCapability(submission.connectionId, TURN_STREAM_COMPACT_CAPABILITY) === true;
+				let framePayload:
+					| ReturnType<typeof toAgentWireEventPayload>
+					| ReturnType<typeof toCompactTurnStreamEventPayload>;
+				if (wantsCompact) {
+					compactPayload ??= toCompactTurnStreamEventPayload(event);
+					framePayload = compactPayload;
+				} else {
+					payload ??= toAgentWireEventPayload(event);
+					framePayload = payload;
+				}
 				const frame = {
 					type: "event",
 					kind: event.type,
-					payload: toAgentWireEventPayload(event),
+					payload: framePayload,
 					...correlation,
 				};
 				if (!submission.acknowledged) {
@@ -6345,14 +6413,47 @@ export function createNotificationsExtension(
 			// connections opt into turn_stream and receive no other client's correlation.
 			// Keep cumulative partialResult snapshots and authoritative final result
 			// intact, and off the durable lifecycle replay ring, like owner content.
-			for (const connectionId of sdkRuntime?.connectionIdsWithCapabilities([TURN_STREAM_CAPABILITY]) ?? []) {
-				if (owners.has(connectionId)) continue;
+			if (sdkRuntime) {
 				try {
-					sdkRuntime?.sendFrameTo(connectionId, {
-						type: "event",
-						kind: event.type,
-						payload: toAgentWireEventPayload(event),
-					});
+					const observers = sdkRuntime
+						.connectionIdsWithCapabilities([TURN_STREAM_CAPABILITY])
+						.filter(connectionId => !owners.has(connectionId));
+					if (observers.length > 0) {
+						if (!isMessageUpdate) {
+							payload ??= toAgentWireEventPayload(event);
+							sdkRuntime.sendFrameToConnections(observers, {
+								type: "event",
+								kind: event.type,
+								payload,
+							});
+						} else {
+							const compactObservers: string[] = [];
+							const legacyObservers: string[] = [];
+							for (const connectionId of observers) {
+								if (sdkRuntime.hasConnectionCapability(connectionId, TURN_STREAM_COMPACT_CAPABILITY)) {
+									compactObservers.push(connectionId);
+								} else {
+									legacyObservers.push(connectionId);
+								}
+							}
+							if (compactObservers.length > 0) {
+								compactPayload ??= toCompactTurnStreamEventPayload(event);
+								sdkRuntime.sendFrameToConnections(compactObservers, {
+									type: "event",
+									kind: event.type,
+									payload: compactPayload,
+								});
+							}
+							if (legacyObservers.length > 0) {
+								payload ??= toAgentWireEventPayload(event);
+								sdkRuntime.sendFrameToConnections(legacyObservers, {
+									type: "event",
+									kind: event.type,
+									payload,
+								});
+							}
+						}
+					}
 				} catch {
 					// Content delivery is best-effort and must not interrupt execution.
 				}
@@ -8482,13 +8583,7 @@ export function createNotificationsExtension(
 			ctx.ui.notify(message, "warning"),
 		);
 
-		const sendSdkFrame = (connectionId: string, frame: Record<string, unknown>): "written" | "dropped" => {
-			if (extensionShuttingDown || runtime?.stopping || runtimes.get(id) !== runtime) {
-				// Deliberate drop (AC 17/20): no write, no post-write hook, no fallback.
-				abandonPromptResponse(connectionId, frame);
-				return "dropped";
-			}
-			const json = JSON.stringify(frame);
+		const writeSerializedSdkFrame = (connectionId: string, json: string): void => {
 			if (connectionId.startsWith("seam:")) {
 				try {
 					pushSessionFrame(runtime!, {
@@ -8500,19 +8595,37 @@ export function createNotificationsExtension(
 					});
 				} catch (error) {
 					logger.warn(`sdk: seam response delivery failed for ${connectionId}: ${String(error)}`);
-					abandonPromptResponse(connectionId, frame);
 					throw error;
 				}
-				return "written";
+				return;
 			}
 			try {
 				server.sendTo(connectionId, json);
 			} catch (error) {
 				logger.warn(`sdk: directed response delivery failed for ${connectionId}: ${String(error)}`);
+				throw error;
+			}
+		};
+
+		const sendSdkFrame = (connectionId: string, frame: Record<string, unknown>): "written" | "dropped" => {
+			if (extensionShuttingDown || runtime?.stopping || runtimes.get(id) !== runtime) {
+				// Deliberate drop (AC 17/20): no write, no post-write hook, no fallback.
+				abandonPromptResponse(connectionId, frame);
+				return "dropped";
+			}
+			const json = JSON.stringify(frame);
+			try {
+				writeSerializedSdkFrame(connectionId, json);
+			} catch (error) {
 				abandonPromptResponse(connectionId, frame);
 				throw error;
 			}
 			return "written";
+		};
+
+		const sendSerializedSdkFrame = (connectionId: string, serialized: string): void => {
+			if (extensionShuttingDown || runtime?.stopping || runtimes.get(id) !== runtime) return;
+			writeSerializedSdkFrame(connectionId, serialized);
 		};
 
 		/**
@@ -8588,6 +8701,7 @@ export function createNotificationsExtension(
 				stateRoot,
 				token,
 				sendFrame: (connectionId, frame) => sendSdkFrame(connectionId, frame),
+				sendSerializedFrame: (connectionId, serialized) => sendSerializedSdkFrame(connectionId, serialized),
 				onFrame: handler => {
 					inboundSdkFrame = handler as (connectionId: string, frame: SdkFrame) => void;
 					return () => {

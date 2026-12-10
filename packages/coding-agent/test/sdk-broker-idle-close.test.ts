@@ -8,6 +8,7 @@ import { processIncarnation } from "../src/sdk/broker/process-incarnation";
 import { SpawnAuthorityStore } from "../src/sdk/broker/spawn-authority";
 import { createSpawnSubstrateProvider } from "../src/sdk/broker/spawn-substrate";
 import { SdkClient } from "../src/sdk/client";
+import { SdkClientError } from "../src/sdk/client/client";
 
 interface FixtureState {
 	turnEntered: boolean;
@@ -334,6 +335,112 @@ test("an unsupported idle executor refuses without falling back to signals", asy
 		expect(await host.client.control("turn.prompt", { text: "host survived" })).toMatchObject({ ok: true });
 		await waitFor(async () => ((await host.state()).turnEntered ? true : undefined), "surviving provider");
 	} finally {
+		await host.cleanup();
+	}
+}, 30_000);
+
+function terminatingSignals(kill: { mock: { calls: unknown[][] } }): unknown[][] {
+	return kill.mock.calls.filter(([, signal]) => signal === "SIGTERM" || signal === "SIGKILL");
+}
+
+test("an indexed host without a lifecycle request id refuses idle close without signalling", async () => {
+	const host = await fixture();
+	const listSessions = host.broker.index.listSessions.bind(host.broker.index);
+	const listSpy = spyOn(host.broker.index, "listSessions").mockImplementation(() => {
+		const listed = listSessions();
+		return {
+			...listed,
+			sessions: listed.sessions.map(row =>
+				row.sessionId === host.sessionId ? { ...row, lifecycleRequestId: undefined } : row,
+			),
+		};
+	});
+	const kill = spyOn(process, "kill");
+	try {
+		await host.idle();
+		expect(await host.close()).toMatchObject({ ok: false, error: { code: "close_refused" } });
+		expect(terminatingSignals(kill)).toEqual([]);
+		expect(await host.client.query("context.get")).toMatchObject({ ok: true });
+	} finally {
+		kill.mockRestore();
+		listSpy.mockRestore();
+		await host.cleanup();
+	}
+}, 30_000);
+
+test("a missing endpoint refuses idle close without signalling the still-running host", async () => {
+	const host = await fixture();
+	const handleRequest = host.broker.handleRequest.bind(host.broker);
+	const requestSpy = spyOn(host.broker, "handleRequest").mockImplementation(async (operation, input, key) =>
+		operation === "session.get_endpoint"
+			? { ok: false, error: { code: "resource_gone", message: "endpoint record is gone" } }
+			: await handleRequest(operation, input, key),
+	);
+	const kill = spyOn(process, "kill");
+	try {
+		await host.idle();
+		// Nothing reached the endpoint, so the refusal carries the not-dispatched marker (#8207).
+		expect(await host.close()).toMatchObject({
+			ok: false,
+			error: { code: "close_refused", details: { closeDispatched: false } },
+		});
+		expect(terminatingSignals(kill)).toEqual([]);
+		expect(await host.client.query("context.get")).toMatchObject({ ok: true });
+	} finally {
+		kill.mockRestore();
+		requestSpy.mockRestore();
+		await host.cleanup();
+	}
+}, 30_000);
+
+test("an idle-fenced close whose dispatch itself failed in transport is not marked as unsent", async () => {
+	const host = await fixture();
+	const control = SdkClient.prototype.control;
+	const controlSpy = spyOn(SdkClient.prototype, "control").mockImplementation(async function (
+		this: SdkClient,
+		operation: string,
+		...rest: unknown[]
+	) {
+		if (operation === "session.close")
+			throw new SdkClientError("connection_closed", "socket closed mid-request", undefined, undefined, {
+				transport: true,
+			});
+		return await (control as (...args: unknown[]) => Promise<unknown>).call(this, operation, ...rest);
+	} as typeof control);
+	const kill = spyOn(process, "kill");
+	try {
+		await host.idle();
+		// The request may have reached the host before the socket dropped: no definite proof.
+		expect(await host.close()).toMatchObject({
+			ok: false,
+			error: { code: "close_refused", details: { closeDispatched: true } },
+		});
+		expect(terminatingSignals(kill)).toEqual([]);
+	} finally {
+		kill.mockRestore();
+		controlSpy.mockRestore();
+		await host.cleanup();
+	}
+}, 30_000);
+
+test("endpoint_stale stays terminal for its key while a new key can close the idle host", async () => {
+	const host = await fixture();
+	const handleRequest = host.broker.handleRequest.bind(host.broker);
+	const requestSpy = spyOn(host.broker, "handleRequest").mockImplementation(async (operation, input, key) =>
+		operation === "session.get_endpoint"
+			? { ok: false, error: { code: "endpoint_stale", message: "session endpoint is stale" } }
+			: await handleRequest(operation, input, key),
+	);
+	try {
+		await host.idle();
+		expect(await host.close(true, "stale")).toMatchObject({ ok: false, error: { code: "endpoint_stale" } });
+		requestSpy.mockRestore();
+		// Unlike busy, the stale refusal is not compacted: the same key replays it against a closable host.
+		expect(await host.close(true, "stale")).toMatchObject({ ok: false, error: { code: "endpoint_stale" } });
+		expect(await host.client.query("context.get")).toMatchObject({ ok: true });
+		expect(await host.close(true, "fresh")).toMatchObject({ ok: true, result: { sessionId: host.sessionId } });
+	} finally {
+		requestSpy.mockRestore();
 		await host.cleanup();
 	}
 }, 30_000);

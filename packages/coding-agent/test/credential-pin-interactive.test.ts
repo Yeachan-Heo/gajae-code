@@ -3,7 +3,7 @@ import { AuthStorage, OAuthCredentialSelectorError, SqliteAuthCredentialStore } 
 import type { OAuthSelectorComponent } from "../src/modes/components/oauth-selector";
 import { SelectorController } from "../src/modes/controllers/selector-controller";
 import { setThemeInstance } from "../src/modes/theme/theme";
-import { SharedControlPublicationError } from "../src/session/agent-session";
+import { SessionControlReplacedError } from "../src/session/agent-session";
 import { loadTestTheme } from "./helpers/test-theme";
 
 const stores: SqliteAuthCredentialStore[] = [];
@@ -124,18 +124,13 @@ describe("interactive OAuth credential pinning", () => {
 		expect(statuses).toEqual(["Pinned OAuth account for anthropic to this session."]);
 	});
 
-	// A refused shared write (#7824) used to escape the `void` selector callback as an
+	// A refused write (#7824) used to escape the `void` selector callback as an
 	// unhandled rejection that the crash handler recorded as a fatal GJC crash.
 	for (const target of ["pin", "auto"] as const) {
-		test(`reports a refused shared ${target} write without an unhandled rejection`, async () => {
+		test(`reports a refused ${target} write without an unhandled rejection`, async () => {
 			const authStorage = await createAuthStorage();
-			const refused = () =>
-				Promise.reject(
-					new SharedControlPublicationError("change credential selection", {
-						kind: "stale",
-						reason: "transcript_moved",
-					} as never),
-				);
+			// The refusal a credential control raises when its session was replaced while it awaited.
+			const refused = () => Promise.reject(new SessionControlReplacedError("change credential selection"));
 			const errors: string[] = [];
 			const statuses: string[] = [];
 			const unhandled: unknown[] = [];

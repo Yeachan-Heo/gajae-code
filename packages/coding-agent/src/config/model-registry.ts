@@ -23,8 +23,6 @@ import {
 	getBundledProviders,
 	getEnvApiKey,
 	getMiniMaxThinkingMode,
-	googleAntigravityModelManagerOptions,
-	googleGeminiCliModelManagerOptions,
 	isCodexGpt56Tier,
 	isKnownProvider,
 	isStoredApiKeyCredentialForProvider,
@@ -45,9 +43,9 @@ import {
 	UNK_MAX_TOKENS,
 	unregisterCustomApis,
 } from "@gajae-code/ai/core";
-import { fetchModelsDevPayload } from "@gajae-code/ai/provider-models/openai-compat";
+import { fetchModelsDevPayload, isRapidMlxCatalogRecord } from "@gajae-code/ai/provider-models/openai-compat";
 import { isDirectXaiReasoningEffortModel } from "@gajae-code/ai/providers/openai-completions-compat";
-import { getAntigravityDiscoveryUserAgent } from "@gajae-code/ai/utils/discovery/antigravity";
+
 import {
 	detectDiscoveredApiFamily,
 	isSafeCatalogModelId,
@@ -55,6 +53,7 @@ import {
 	readBoundedModelsJson,
 	resolveLoopbackOpenAIBaseUrl,
 } from "@gajae-code/ai/utils/discovery/openai-compatible";
+import { fetchDiscovery, isDirectLoopbackEndpointUrl } from "@gajae-code/ai/utils/loopback-transport";
 // Internal-only: registerFinalizedModelClone is not part of the public @gajae-code/ai surface
 import { registerFinalizedModelClone } from "@gajae-code/ai/utils/trusted-model-clone";
 import { JSONC, YAML } from "bun";
@@ -86,7 +85,8 @@ import type { AuthStorage, OAuthCredential } from "../session/auth-storage";
 import { writeExplicitOwnerOnlyTextSync } from "../session/session-storage";
 import type { ActiveSearchModelContext, WebSearchMode } from "../web/search/types";
 import { type BillingPath, deriveBillingPath } from "./billing-path";
-import { ConfigError, ConfigFile, type LoadResult } from "./config-file";
+import { absoluteConfigPath, ConfigError, ConfigFile, type LoadResult } from "./config-file";
+import { FileLockAcquireError, isPersistentLockFailure, withFileLock } from "./file-lock";
 import { isAuthenticated, kNoAuth } from "./model-auth";
 import { type ConfiguredModelBindings, ModelBindingsApplier } from "./model-bindings-applier";
 import { ModelDiscoveryManager, type ProviderDiscoveryState } from "./model-discovery-manager";
@@ -170,8 +170,12 @@ function redactDiscoveryUrl(value: string | URL): string {
 
 /**
  * Scrub resolved credential material from a discovery failure before it is
- * published to discovery state, cache provenance, or the logger. Mutates
- * Error messages and stacks in place to preserve class/identity; wraps non-Errors.
+ * published to discovery state, cache provenance, or the logger. An Error that
+ * carries no secret is returned untouched. Otherwise its message, stack and
+ * cause are redacted in place to preserve class/identity; when the error does
+ * not allow that (an `AbortSignal.timeout` DOMException has a read-only
+ * `message`, a frozen Error rejects every write), a redacted plain-Error copy
+ * that keeps `name` and transport codes is returned instead (#8192).
  */
 export function scrubDiscoveryError(error: unknown, secrets: ReadonlyArray<string | undefined>): unknown {
 	const redact = (text: string): string => {
@@ -182,17 +186,38 @@ export function scrubDiscoveryError(error: unknown, secrets: ReadonlyArray<strin
 		return scrubbed;
 	};
 	if (error instanceof Error) {
-		const seen = new Set<Error>();
-		const scrubError = (current: Error): void => {
-			if (seen.has(current)) return;
-			seen.add(current);
-			current.message = redact(current.message);
-			if (typeof current.stack === "string") current.stack = redact(current.stack);
-			if (current.cause instanceof Error) scrubError(current.cause);
-			else if (typeof current.cause === "string") current.cause = redact(current.cause);
+		const scrubbed = new Map<Error, Error>();
+		const scrubError = (current: Error): Error => {
+			const known = scrubbed.get(current);
+			if (known) return known;
+			scrubbed.set(current, current);
+			const message = redact(current.message);
+			const stack = typeof current.stack === "string" ? redact(current.stack) : current.stack;
+			const cause =
+				current.cause instanceof Error
+					? scrubError(current.cause)
+					: typeof current.cause === "string"
+						? redact(current.cause)
+						: current.cause;
+			if (message === current.message && stack === current.stack && cause === current.cause) return current;
+			try {
+				if (message !== current.message) current.message = message;
+				if (stack !== current.stack) current.stack = stack;
+				if (cause !== current.cause) current.cause = cause;
+				return current;
+			} catch {
+				const copy = new Error(message, cause === undefined ? undefined : { cause });
+				copy.name = current.name;
+				copy.stack = stack;
+				for (const field of ["code", "errno", "errorCode", "transportCode"]) {
+					const value: unknown = Reflect.get(current, field);
+					if (value !== undefined) Reflect.set(copy, field, value);
+				}
+				scrubbed.set(current, copy);
+				return copy;
+			}
 		};
-		scrubError(error);
-		return error;
+		return scrubError(error);
 	}
 	if (typeof error === "string") return redact(error);
 	return error;
@@ -1220,8 +1245,6 @@ type SpecialProviderDescriptor = {
 const PROVIDER_BASE_URL_ENV_ALIASES: Record<string, readonly string[]> = {
 	anthropic: ["ANTHROPIC_BASE_URL"],
 	google: ["GOOGLE_BASE_URL", "GEMINI_BASE_URL"],
-	"google-antigravity": ["GOOGLE_ANTIGRAVITY_BASE_URL", "GOOGLE_BASE_URL", "GEMINI_BASE_URL"],
-	"google-gemini-cli": ["GOOGLE_GEMINI_CLI_BASE_URL", "GOOGLE_BASE_URL", "GEMINI_BASE_URL"],
 	"google-vertex": ["GOOGLE_VERTEX_BASE_URL", "GOOGLE_BASE_URL", "GEMINI_BASE_URL"],
 	openai: ["OPENAI_BASE_URL"],
 };
@@ -1253,6 +1276,7 @@ function getProviderBaseUrlEnvKeys(provider: string): string[] {
  */
 function resolveProviderBaseUrlFromEnv(provider: string): string | undefined {
 	const baseUrl = $pickCredentialEnv(...getProviderBaseUrlEnvKeys(provider));
+	if (provider === "rapid-mlx" && baseUrl) return resolveLoopbackOpenAIBaseUrl(baseUrl, "http://localhost:8000/v1");
 	return provider === "omlx" && baseUrl ? resolveLoopbackOpenAIBaseUrl(baseUrl, "http://127.0.0.1:8080/v1") : baseUrl;
 }
 
@@ -1336,6 +1360,8 @@ interface DiscoveryProviderConfig {
 	cacheRetention?: CacheRetention;
 	discovery: ProviderDiscovery;
 	optional?: boolean;
+	/** Set only by the registry's own implicit Rapid-MLX probe, never by models.json. */
+	implicitProbe?: boolean;
 }
 
 const REUSABLE_DISCOVERY_HEADER_NAMES = new Set([
@@ -1355,6 +1381,21 @@ function isSensitiveDiscoveryHeader(name: string): boolean {
 	// Unknown headers fail closed because their semantics cannot be inferred from
 	// their names (for example, CF-Access-Jwt-Assertion carries a credential).
 	return !REUSABLE_DISCOVERY_HEADER_NAMES.has(name.toLowerCase());
+}
+
+/**
+ * Whether this Rapid-MLX probe describes an endpoint the operator selected or
+ * one the registry volunteered to probe.
+ *
+ * The implicit probe requires a Rapid-MLX-native field before publishing a row,
+ * while an explicit `discovery.type: rapid-mlx` entry is trusted as written. The
+ * admission policy is part of the cache provenance below: a row admitted under
+ * one policy (notably bare vLLM rows admitted by an operator's explicit
+ * selection) must not be reused by the other, because cache reuse skips the
+ * admission check entirely.
+ */
+function rapidMlxAdmissionPolicy(providerConfig: DiscoveryProviderConfig): "identity-required" | "operator-selected" {
+	return providerConfig.implicitProbe === true ? "identity-required" : "operator-selected";
 }
 
 /**
@@ -1398,8 +1439,32 @@ function fingerprintConfiguredDiscoveryRequestShape(
 		...(providerConfig.discovery.inputModalities
 			? { inputModalities: [...providerConfig.discovery.inputModalities].sort() }
 			: {}),
+		// Rapid-MLX publication depends on the admission policy above; keep it in
+		// the key so a cache written under one policy is not reusable under the
+		// other without re-running admission.
+		...(providerConfig.discovery.type === "rapid-mlx"
+			? { rapidMlxAdmission: rapidMlxAdmissionPolicy(providerConfig) }
+			: {}),
 	});
 	return crypto.createHash("sha256").update("gajae:model-discovery-provenance\0").update(context).digest("hex");
+}
+
+/**
+ * Descriptor discovery provenance predates the reciprocal Rapid-MLX identity
+ * guard. A cached vLLM/SGLang catalog written before it could carry rows the
+ * current admission rule refuses, and cache reuse skips admission, so tag the
+ * provenance and invalidate those rows once on the first refresh after upgrade.
+ */
+const RAPID_MLX_IDENTITY_GUARD_VERSION = "rapid-mlx-identity-v1";
+
+function localIdentityGuardVersion(providerId: string, endpoint: string): string | undefined {
+	if (providerId !== "vllm" && providerId !== "sglang") return undefined;
+	try {
+		if (!isDirectLoopbackEndpointUrl(new URL(endpoint))) return undefined;
+	} catch {
+		return undefined;
+	}
+	return RAPID_MLX_IDENTITY_GUARD_VERSION;
 }
 
 function fingerprintDescriptorDiscoveryProvenance(
@@ -1414,10 +1479,8 @@ function fingerprintDescriptorDiscoveryProvenance(
 	} catch {
 		return undefined;
 	}
-	const discoveryIdentity =
-		providerId === "google-antigravity" || providerId === "google-gemini-cli"
-			? getAntigravityDiscoveryUserAgent()
-			: undefined;
+	const discoveryIdentity = undefined;
+	const localIdentityGuard = localIdentityGuardVersion(providerId, endpoint);
 	return crypto
 		.createHash("sha256")
 		.update("gajae:model-discovery-provenance\0")
@@ -1427,6 +1490,7 @@ function fingerprintDescriptorDiscoveryProvenance(
 				endpoint,
 				...(projectId !== undefined ? { projectId } : {}),
 				...(discoveryIdentity !== undefined ? { discoveryIdentity } : {}),
+				...(localIdentityGuard !== undefined ? { localIdentityGuard } : {}),
 			}),
 		)
 		.digest("hex");
@@ -1477,7 +1541,7 @@ type LlamaCppDiscoveredServerMetadata = {
  * Resolve an API key config value to an actual key.
  * Checks environment variable first, then treats as literal.
  */
-function resolveApiKeyConfig(keyConfig: string): string | undefined {
+export function resolveApiKeyConfig(keyConfig: string): string | undefined {
 	const envValue = Bun.env[keyConfig];
 	if (envValue) return envValue;
 	return keyConfig;
@@ -1541,23 +1605,6 @@ function extractLlamaCppInputCapabilities(payload: Record<string, unknown>): ("t
 	return modalities.vision === true ? ["text", "image"] : ["text"];
 }
 
-function extractGoogleOAuthToken(value: string | undefined): string | undefined {
-	if (!isAuthenticated(value)) return undefined;
-	try {
-		const parsed = JSON.parse(value) as { token?: unknown };
-		if (Object.hasOwn(parsed, "token")) {
-			if (typeof parsed.token !== "string") {
-				return undefined;
-			}
-			const token = parsed.token.trim();
-			return token.length > 0 ? token : undefined;
-		}
-	} catch {
-		// OAuth values for Google providers are expected to be JSON, but custom setups may already provide raw token.
-	}
-	return value;
-}
-
 function getOAuthCredentialsForProvider(authStorage: AuthStorage, provider: string): OAuthCredential[] {
 	const providerEntry = authStorage.getAll()[resolveOAuthStorageProvider(provider)];
 	if (!providerEntry) return [];
@@ -1576,35 +1623,6 @@ export function extractGoogleOAuthProjectId(value: string | undefined, accessTok
 	} catch {
 		return undefined;
 	}
-}
-
-function resolveGoogleOAuthProjectId(
-	authStorage: AuthStorage,
-	provider: string,
-	accessToken: string,
-	rawValue?: string,
-	sessionId?: string,
-	owner?: object,
-): string | undefined {
-	const configuredProjectId = extractGoogleOAuthProjectId(rawValue, accessToken);
-	if (authStorage.getEffectiveCredentialType(provider, sessionId, owner ? { owner } : undefined) !== "oauth") {
-		return configuredProjectId;
-	}
-	const selector = authStorage.resolveEffectiveCredentialSelector(provider, sessionId);
-	if (selector) {
-		const selectedCredential = authStorage.getOAuthCredential(provider, sessionId, owner ? { owner } : undefined);
-		if (selectedCredential?.access !== accessToken) return configuredProjectId;
-		return selectedCredential.projectId?.trim() || configuredProjectId;
-	}
-	const matchingCredentials = getOAuthCredentialsForProvider(authStorage, provider).filter(
-		credential => credential.access === accessToken,
-	);
-	if (matchingCredentials.length === 0) return configuredProjectId;
-	const projectId = matchingCredentials[0]?.projectId?.trim();
-	if (matchingCredentials.some(credential => (credential.projectId?.trim() ?? "") !== (projectId ?? ""))) {
-		return configuredProjectId;
-	}
-	return projectId || configuredProjectId;
 }
 
 function resolveOAuthAccountIdForAccessToken(
@@ -1836,6 +1854,9 @@ type CustomModelOverlay = {
 	isOAuth?: boolean;
 };
 
+/** Overlay-declared thinking keyed by exact provider, then exact model id. */
+type DeclaredThinkingIndex = Map<string, Map<string, ThinkingConfig>>;
+
 function mergeCustomModelHeaders(
 	providerHeaders: Record<string, string> | undefined,
 	modelHeaders: Record<string, string> | undefined,
@@ -2014,7 +2035,12 @@ function buildCustomReferenceMap(): Map<string, Model<Api>> {
 	return references;
 }
 
-const customReferenceMap = buildCustomReferenceMap();
+let customReferenceMap: Map<string, Model<Api>> | undefined;
+
+function getCustomReferenceMap(): Map<string, Model<Api>> {
+	customReferenceMap ??= buildCustomReferenceMap();
+	return customReferenceMap;
+}
 
 function getCustomReferenceCandidateIds(modelId: string): string[] {
 	const candidates = new Set<string>();
@@ -2058,7 +2084,7 @@ function getCustomReferenceCandidateIds(modelId: string): string[] {
 
 function resolveCustomModelReference(modelId: string): Model<Api> | undefined {
 	for (const candidate of getCustomReferenceCandidateIds(modelId)) {
-		const reference = customReferenceMap.get(candidate);
+		const reference = getCustomReferenceMap().get(candidate);
 		if (reference) return reference;
 	}
 	return undefined;
@@ -2395,12 +2421,10 @@ interface RegistryLeaseWaiter {
 export class ModelRegistry {
 	#models: Model<Api>[] = [];
 	#catalogChangeListeners: Set<() => void> = new Set();
-	#canonicalIndex: CanonicalModelIndex = {
-		records: [],
-		byId: new Map(),
-		bySelector: new Map(),
-		aliases: new Map(),
-	};
+	#canonicalIndex: CanonicalModelIndex | undefined;
+	#suspendedCanonicalSource:
+		| { models: readonly Model<Api>[]; equivalence: ModelEquivalenceConfig | undefined }
+		| undefined;
 	#availableModelsCache = new Map<
 		string,
 		{ models: Model<Api>[]; disabledProviders: string; envFingerprint: string }
@@ -2520,7 +2544,10 @@ export class ModelRegistry {
 					: undefined
 				: settings;
 		const configuredAgentDir = path.resolve(modelPresetRegistryDependencies.agentDir ?? getAgentDir());
-		this.#modelsConfigFile = internalOptions?.configFile ?? ModelsConfigFile.relocate(modelsPath);
+		// A relative models path is resolved once, here: a later cwd change must not move the file a
+		// reload, a profile write or the model cache reaches.
+		const resolvedModelsPath = modelsPath ? absoluteConfigPath(modelsPath) : undefined;
+		this.#modelsConfigFile = internalOptions?.configFile ?? ModelsConfigFile.relocate(resolvedModelsPath);
 		this.#modelsConfigSource = internalOptions?.configSource;
 		this.#acceptedPresets = internalOptions?.acceptedPresets;
 		this.#stagedReloadCandidate = internalOptions !== undefined;
@@ -2531,7 +2558,7 @@ export class ModelRegistry {
 				: configuredAgentDir;
 		const { agentDir: _agentDir, ...registryDependencies } = modelPresetRegistryDependencies;
 		this.#modelPresetRegistryDependencies = registryDependencies;
-		this.#cacheDbPath = modelsPath ? path.join(path.dirname(modelsPath), "models.db") : undefined;
+		this.#cacheDbPath = resolvedModelsPath ? path.join(path.dirname(resolvedModelsPath), "models.db") : undefined;
 		if (internalOptions) {
 			this.#copyRuntimeStateFrom(internalOptions.runtimeSource);
 			this.#clearOwnedConfigApiKeys();
@@ -2647,6 +2674,10 @@ export class ModelRegistry {
 	#swapReloadableState(other: ModelRegistry): void {
 		[this.#models, other.#models] = [other.#models, this.#models];
 		[this.#canonicalIndex, other.#canonicalIndex] = [other.#canonicalIndex, this.#canonicalIndex];
+		[this.#suspendedCanonicalSource, other.#suspendedCanonicalSource] = [
+			other.#suspendedCanonicalSource,
+			this.#suspendedCanonicalSource,
+		];
 		[this.#availableModelsCache, other.#availableModelsCache] = [
 			other.#availableModelsCache,
 			this.#availableModelsCache,
@@ -2937,7 +2968,7 @@ export class ModelRegistry {
 			copyProviderEntry(retainedActivity, this.#providerActivity, provider);
 		}
 		registry.#providerActivity = retainedActivity;
-		registry.#rebuildCanonicalIndex();
+		registry.#invalidateCanonicalIndex();
 		const rebaseProviderDiscoveryAfterQueuedRefresh = () => {
 			const changedProviders = new Set(
 				[...unchangedProviders].filter(provider => {
@@ -2984,7 +3015,7 @@ export class ModelRegistry {
 				copyProviderEntry(providerActivity, this.#providerActivity, provider);
 			}
 			registry.#providerActivity = providerActivity;
-			registry.#rebuildCanonicalIndex();
+			registry.#invalidateCanonicalIndex();
 		};
 		const expectedGeneration = this.#catalogRefreshGeneration;
 		const isCurrent = () => !this.#disposed && this.#catalogRefreshGeneration === expectedGeneration;
@@ -3225,7 +3256,7 @@ export class ModelRegistry {
 		this.#settings = settingsReader;
 		this.#staticModelsLoaded = false;
 		this.#reloadStaticModels();
-		this.#rebuildCanonicalIndex();
+		this.#invalidateCanonicalIndex();
 	}
 
 	/**
@@ -3261,10 +3292,17 @@ export class ModelRegistry {
 
 	/**
 	 * Reload models from disk and refresh runtime provider discovery state.
+	 * With `after`, the reload takes its place in the catalog queue now but starts once `after`
+	 * settles, so a refresh queued in between runs on the config reloaded then.
 	 */
-	async refresh(strategy: ModelRefreshStrategy = "online-if-uncached", credentialSessionId?: string): Promise<void> {
+	async refresh(
+		strategy: ModelRefreshStrategy = "online-if-uncached",
+		credentialSessionId?: string,
+		after?: Promise<unknown>,
+	): Promise<void> {
 		if (this.#disposed) return;
 		await this.#enqueueCatalogMutation(async () => {
+			await after?.catch(() => undefined);
 			if (this.#disposed) return;
 			const refreshGeneration = ++this.#catalogRefreshGeneration;
 			const providerRefreshFence: ProviderRefreshFence = {
@@ -3645,7 +3683,7 @@ export class ModelRegistry {
 			),
 		);
 		this.#rebuildProviderActivity();
-		this.#rebuildCanonicalIndex();
+		this.#invalidateCanonicalIndex();
 		this.#lastStaticLoadMtime = this.#modelsConfigFile.getMtimeMs();
 		this.#lastStaticLoadEnvironmentFingerprint = this.#getStaticLoadEnvironmentFingerprint();
 		this.#lastModelPresetRegistryFingerprint = JSON.stringify({
@@ -4039,6 +4077,7 @@ export class ModelRegistry {
 			providerConfig.discovery.type === "openai-models-list" ||
 			providerConfig.discovery.type === "lm-studio" ||
 			providerConfig.discovery.type === "omlx" ||
+			providerConfig.discovery.type === "rapid-mlx" ||
 			providerConfig.discovery.type === "vllm" ||
 			providerConfig.discovery.type === "sglang"
 				? this.#normalizeOpenAIModelsListBaseUrl(
@@ -4145,6 +4184,19 @@ export class ModelRegistry {
 			// Implicit oMLX auth is optional and may be added after startup.
 			this.#optionalAuthProviders.add("omlx");
 			this.#keylessProviders.add("omlx");
+		}
+		if (!configuredProviders.has("rapid-mlx") && !disabledProviders.has("rapid-mlx")) {
+			this.#discoveryManager.addProvider({
+				provider: "rapid-mlx",
+				api: "openai-completions",
+				baseUrl: resolveProviderBaseUrlFromEnv("rapid-mlx") ?? "http://localhost:8000/v1",
+				discovery: { type: "rapid-mlx" },
+				optional: true,
+				implicitProbe: true,
+			});
+			// Implicit Rapid-MLX auth is optional and may be added after startup.
+			this.#optionalAuthProviders.add("rapid-mlx");
+			this.#keylessProviders.add("rapid-mlx");
 		}
 	}
 
@@ -4464,30 +4516,34 @@ export class ModelRegistry {
 			const where = first?.path.length ? `/${first.path.map(String).join("/")}` : "root";
 			throw new Error(`Custom model profile is invalid at ${where}: ${first?.message ?? "unknown schema error"}`);
 		}
-		const loaded = this.#modelsConfigFile.tryLoad();
-		if (loaded.status === "error") {
-			throw new Error(
-				`Cannot create custom model profile because ${this.#modelsConfigFile.path()} is invalid. Fix the existing config before saving a new preset.`,
-			);
-		}
-		const current = loaded.value ?? this.#modelsConfigFile.createDefault();
-		if (current.profiles?.[normalizedName] !== undefined) {
-			throw new Error(`Custom model profile already exists: ${normalizedName}. Choose a unique preset id.`);
-		}
-		const next: ModelsConfig = {
-			...current,
-			profiles: {
-				...(current.profiles ?? {}),
-				[normalizedName]: definition,
-			},
-		};
-		const checkedConfig = ModelsConfigSchema.safeParse(next);
-		if (!checkedConfig.success) {
-			const first = checkedConfig.error.issues[0];
-			const where = first?.path.length ? `/${first.path.map(String).join("/")}` : "root";
-			throw new Error(`Generated models config is invalid at ${where}: ${first?.message ?? "unknown schema error"}`);
-		}
-		await this.#writeCheckedModelsConfig(checkedConfig.data);
+		await this.#withModelsConfigLock(async configFile => {
+			const loaded = configFile.tryLoad();
+			if (loaded.status === "error") {
+				throw new Error(
+					`Cannot create custom model profile because ${this.#modelsConfigFile.path()} is invalid. Fix the existing config before saving a new preset.`,
+				);
+			}
+			const current = loaded.value ?? this.#modelsConfigFile.createDefault();
+			if (current.profiles?.[normalizedName] !== undefined) {
+				throw new Error(`Custom model profile already exists: ${normalizedName}. Choose a unique preset id.`);
+			}
+			const next: ModelsConfig = {
+				...current,
+				profiles: {
+					...(current.profiles ?? {}),
+					[normalizedName]: definition,
+				},
+			};
+			const checkedConfig = ModelsConfigSchema.safeParse(next);
+			if (!checkedConfig.success) {
+				const first = checkedConfig.error.issues[0];
+				const where = first?.path.length ? `/${first.path.map(String).join("/")}` : "root";
+				throw new Error(
+					`Generated models config is invalid at ${where}: ${first?.message ?? "unknown schema error"}`,
+				);
+			}
+			await this.#writeCheckedModelsConfig(configFile, checkedConfig.data);
+		});
 		const modelMapping = { ...definition.model_mapping };
 		const profile: ModelProfileDefinition = {
 			name: normalizedName,
@@ -4504,21 +4560,26 @@ export class ModelRegistry {
 		const nextDisplayName = displayName.trim();
 		if (!normalizedName) throw new Error("Profile name is required.");
 		if (!nextDisplayName) throw new Error("Profile display name is required.");
-		const { current, profile } = this.#loadCustomProfileForMutation(normalizedName, "rename");
-		const nextProfiles = {
-			...(current.profiles ?? {}),
-			[normalizedName]: {
-				...profile,
-				display_name: nextDisplayName,
-			},
-		};
-		const checkedConfig = ModelsConfigSchema.safeParse({ ...current, profiles: nextProfiles });
-		if (!checkedConfig.success) {
-			const first = checkedConfig.error.issues[0];
-			const where = first?.path.length ? `/${first.path.map(String).join("/")}` : "root";
-			throw new Error(`Generated models config is invalid at ${where}: ${first?.message ?? "unknown schema error"}`);
-		}
-		await this.#writeCheckedModelsConfig(checkedConfig.data);
+		const profile = await this.#withModelsConfigLock(async configFile => {
+			const { current, profile } = this.#loadCustomProfileForMutation(configFile, normalizedName, "rename");
+			const nextProfiles = {
+				...(current.profiles ?? {}),
+				[normalizedName]: {
+					...profile,
+					display_name: nextDisplayName,
+				},
+			};
+			const checkedConfig = ModelsConfigSchema.safeParse({ ...current, profiles: nextProfiles });
+			if (!checkedConfig.success) {
+				const first = checkedConfig.error.issues[0];
+				const where = first?.path.length ? `/${first.path.map(String).join("/")}` : "root";
+				throw new Error(
+					`Generated models config is invalid at ${where}: ${first?.message ?? "unknown schema error"}`,
+				);
+			}
+			await this.#writeCheckedModelsConfig(configFile, checkedConfig.data);
+			return profile;
+		});
 		const modelMapping = { ...profile.model_mapping };
 		return {
 			name: normalizedName,
@@ -4542,32 +4603,34 @@ export class ModelRegistry {
 			if (durableOwnership.marker.kind === "profile" && durableOwnership.marker.profile === normalizedName) {
 				throw new ModelProfileReplacementRequiredError(normalizedName);
 			}
-			const { current, profile } = this.#loadCustomProfileForMutation(normalizedName, "delete");
-			const nextProfiles = { ...(current.profiles ?? {}) };
-			delete nextProfiles[normalizedName];
-			const checkedConfig = ModelsConfigSchema.safeParse({
-				...current,
-				profiles: Object.keys(nextProfiles).length > 0 ? nextProfiles : undefined,
-			});
-			if (!checkedConfig.success) {
-				const first = checkedConfig.error.issues[0];
-				const where = first?.path.length ? `/${first.path.map(String).join("/")}` : "root";
-				throw new Error(
-					`Generated models config is invalid at ${where}: ${first?.message ?? "unknown schema error"}`,
-				);
-			}
-			await this.#writeCheckedModelsConfig(checkedConfig.data, () => {
-				// A settings write can claim this profile while the batch is suspended on
-				// the filesystem. The claim wins: refuse before the deletion reaches disk,
-				// otherwise the durable owner would point at a profile that no longer exists.
-				const live = this.#settings;
-				if (!live) return;
-				const currentOwnership = readDurableModelProfileOwnership(live);
-				if (currentOwnership.marker.kind === "profile" && currentOwnership.marker.profile === normalizedName) {
-					throw new ModelProfileReplacementRequiredError(normalizedName);
+			deletedProfile = await this.#withModelsConfigLock(async configFile => {
+				const { current, profile } = this.#loadCustomProfileForMutation(configFile, normalizedName, "delete");
+				const nextProfiles = { ...(current.profiles ?? {}) };
+				delete nextProfiles[normalizedName];
+				const checkedConfig = ModelsConfigSchema.safeParse({
+					...current,
+					profiles: Object.keys(nextProfiles).length > 0 ? nextProfiles : undefined,
+				});
+				if (!checkedConfig.success) {
+					const first = checkedConfig.error.issues[0];
+					const where = first?.path.length ? `/${first.path.map(String).join("/")}` : "root";
+					throw new Error(
+						`Generated models config is invalid at ${where}: ${first?.message ?? "unknown schema error"}`,
+					);
 				}
+				await this.#writeCheckedModelsConfig(configFile, checkedConfig.data, () => {
+					// A settings write can claim this profile while the batch is suspended on
+					// the filesystem. The claim wins: refuse before the deletion reaches disk,
+					// otherwise the durable owner would point at a profile that no longer exists.
+					const live = this.#settings;
+					if (!live) return;
+					const currentOwnership = readDurableModelProfileOwnership(live);
+					if (currentOwnership.marker.kind === "profile" && currentOwnership.marker.profile === normalizedName) {
+						throw new ModelProfileReplacementRequiredError(normalizedName);
+					}
+				});
+				return profile;
 			});
-			deletedProfile = profile;
 			return [];
 		});
 		if (!deletedProfile) throw new Error(`Model profile "${normalizedName}" was not deleted.`);
@@ -4575,10 +4638,11 @@ export class ModelRegistry {
 	}
 
 	#loadCustomProfileForMutation(
+		configFile: ConfigFile<ModelsConfig>,
 		normalizedName: string,
 		action: "rename" | "delete",
 	): { current: ModelsConfig; profile: ModelProfileConfig } {
-		const loaded = this.#modelsConfigFile.tryLoad();
+		const loaded = configFile.tryLoad();
 		if (loaded.status === "error") {
 			throw new Error(
 				`Cannot ${action} custom model profile because ${this.#modelsConfigFile.path()} is invalid. Fix the existing config before modifying presets.`,
@@ -4596,8 +4660,41 @@ export class ModelRegistry {
 		return { current, profile };
 	}
 
-	async #writeCheckedModelsConfig(config: ModelsConfig, beforeCommit?: () => void): Promise<void> {
-		const configPath = this.#modelsConfigFile.path();
+	/**
+	 * Run a models.yml read-modify-write under the lock provider setup and onboarding write under,
+	 * reading the file afresh inside it, so a concurrent setup write is not overwritten.
+	 * The registry's models path is absolute (resolved when the registry was created), so the lock,
+	 * the read, the write and the reload after it all reach one file.
+	 */
+	async #withModelsConfigLock<T>(mutate: (configFile: ConfigFile<ModelsConfig>) => Promise<T>): Promise<T> {
+		const configFile = this.#modelsConfigFile;
+		const configPath = configFile.path();
+		await fs.mkdir(path.dirname(configPath), { recursive: true, mode: 0o700 });
+		try {
+			return await withFileLock(configPath, async () => {
+				configFile.invalidate();
+				return mutate(configFile);
+			});
+		} catch (error) {
+			if (error instanceof FileLockAcquireError) {
+				if (isPersistentLockFailure(error)) {
+					throw new Error(
+						"Model settings are locked by a process that didn't finish; retrying won't help until that lock is cleaned up.",
+					);
+				}
+				// The lock stayed held (another save in progress): a retryable message without the lock path.
+				throw new Error("Model settings are being saved; try again in a moment.");
+			}
+			throw error;
+		}
+	}
+
+	async #writeCheckedModelsConfig(
+		configFile: ConfigFile<ModelsConfig>,
+		config: ModelsConfig,
+		beforeCommit?: () => void,
+	): Promise<void> {
+		const configPath = configFile.path();
 		const parentPath = path.dirname(configPath);
 		await fs.mkdir(parentPath, { recursive: true, mode: 0o700 });
 		// The owner-only writer rejects a symlink in any path component and rejects
@@ -4640,10 +4737,7 @@ export class ModelRegistry {
 	): Promise<void> {
 		const profileAvailabilityEvidenceBefore = this.#profileAvailabilityEvidenceFingerprint();
 		const googleDescriptorGenerationsBefore = new Map(
-			(["google-antigravity", "google-gemini-cli"] as const).map(provider => [
-				provider,
-				this.#descriptorDiscoveryGenerations.get(provider) ?? 0,
-			]),
+			([] as string[]).map(provider => [provider, this.#descriptorDiscoveryGenerations.get(provider) ?? 0]),
 		);
 		const disabledProviders = getDisabledProviderIdsFromSettings(this.#settings);
 		const selectedDiscoverableProviders = (
@@ -4797,7 +4891,7 @@ export class ModelRegistry {
 			}
 		});
 		let sessionCatalogChanged = false;
-		for (const provider of ["google-antigravity", "google-gemini-cli"] as const) {
+		for (const provider of [] as string[]) {
 			if (
 				this.authStorage.getEffectiveCredentialType(provider, credentialSessionId, {
 					owner: this.#authStorageConfigOwner,
@@ -4904,7 +4998,7 @@ export class ModelRegistry {
 				clearPublishedModelIds.size > 0 ||
 				profileAvailabilityEvidenceBefore !== this.#profileAvailabilityEvidenceFingerprint()
 			) {
-				this.#rebuildCanonicalIndex();
+				this.#invalidateCanonicalIndex();
 			}
 			return;
 		}
@@ -4912,7 +5006,7 @@ export class ModelRegistry {
 	}
 
 	#googleDescriptorContextIdentity(
-		provider: "google-antigravity" | "google-gemini-cli",
+		provider: string,
 		authGeneration: string,
 		endpoint: string,
 		projectId?: string,
@@ -4920,10 +5014,7 @@ export class ModelRegistry {
 		return fingerprintDescriptorDiscoveryProvenance(provider, authGeneration, endpoint, projectId);
 	}
 
-	#googleSessionDescriptorIdentity(
-		provider: "google-antigravity" | "google-gemini-cli",
-		credentialSessionId?: string,
-	): string | undefined {
+	#googleSessionDescriptorIdentity(provider: string, credentialSessionId?: string): string | undefined {
 		if (
 			this.authStorage.getEffectiveCredentialType(provider, credentialSessionId, {
 				owner: this.#authStorageConfigOwner,
@@ -4950,7 +5041,7 @@ export class ModelRegistry {
 
 	#getGoogleSessionDiscoveryModels(credentialSessionId?: string): Model<Api>[] {
 		const models: Model<Api>[] = [];
-		for (const provider of ["google-antigravity", "google-gemini-cli"] as const) {
+		for (const provider of [] as string[]) {
 			const identity = this.#googleSessionDescriptorIdentity(provider, credentialSessionId);
 			if (!identity) continue;
 			models.push(...(this.#googleSessionDiscoveryCatalogs.get(provider)?.get(identity)?.models ?? []));
@@ -4993,15 +5084,25 @@ export class ModelRegistry {
 
 	#mergeDiscoveredModels(discovered: readonly Model<Api>[]): void {
 		this.#models = this.#resolveDiscoveredModelCatalog(this.#models, discovered);
-		this.#rebuildCanonicalIndex();
+		this.#invalidateCanonicalIndex();
 	}
 
 	#resolveDiscoveredModelCatalog(baseModels: readonly Model<Api>[], discovered: readonly Model<Api>[]): Model<Api>[] {
+		// First base entry per provider + id, matching the order a linear `find` would pick.
+		const baseByProvider = new Map<string, Map<string, Model<Api>>>();
+		for (const candidate of baseModels) {
+			let byId = baseByProvider.get(candidate.provider);
+			if (!byId) {
+				byId = new Map();
+				baseByProvider.set(candidate.provider, byId);
+			}
+			if (!byId.has(candidate.id)) byId.set(candidate.id, candidate);
+		}
 		const discoveredModels = this.#applyHardcodedModelPolicies(
 			discovered.map(model =>
 				mergeDiscoveredModel(
 					model,
-					baseModels.find(candidate => candidate.provider === model.provider && candidate.id === model.id),
+					baseByProvider.get(model.provider)?.get(model.id),
 					this.#resolveProviderOverride(model.provider),
 				),
 			),
@@ -5152,7 +5253,35 @@ export class ModelRegistry {
 			authGenerationBeforeDiscovery,
 			endpoint,
 		);
-		if (cacheDynamicModelProvenance === undefined && strategy === "offline") {
+		const requiresWireAdmission =
+			effectiveProviderConfig.discovery.type === "rapid-mlx" &&
+			rapidMlxAdmissionPolicy(effectiveProviderConfig) === "identity-required";
+		// The implicit Rapid-MLX probe admits rows by evidence that exists only in
+		// the wire response, and a cached Model cannot be re-admitted; the offline
+		// cache path also serves a provenance-mismatched row on purpose. An offline
+		// refresh may therefore serve the cached catalog only while the row itself
+		// carries the current identity-required provenance, i.e. a live probe
+		// admitted it. A row from any other policy is refused instead of published.
+		const offlineCacheAdmitted =
+			requiresWireAdmission &&
+			cacheDynamicModelProvenance !== undefined &&
+			(() => {
+				const cached = readModelCache<Api>(
+					effectiveProviderConfig.provider,
+					24 * 60 * 60 * 1000,
+					Date.now,
+					this.#cacheDbPath,
+				);
+				return (
+					cached !== null &&
+					cached.dynamicModelIds !== undefined &&
+					cached.dynamicModelProvenance === cacheDynamicModelProvenance
+				);
+			})();
+		if (
+			(cacheDynamicModelProvenance === undefined || (requiresWireAdmission && !offlineCacheAdmitted)) &&
+			strategy === "offline"
+		) {
 			const previouslyPublishedModelIds = [...(evidence?.modelIds ?? [])];
 			this.#configuredDiscoveryEvidence.delete(provider);
 			return {
@@ -5291,6 +5420,7 @@ export class ModelRegistry {
 				break;
 			case "lm-studio":
 			case "omlx":
+			case "rapid-mlx":
 			case "vllm":
 			case "sglang":
 			case "openai-models-list":
@@ -5340,44 +5470,6 @@ export class ModelRegistry {
 
 	#specialProviderDescriptors(credentialSessionId?: string): SpecialProviderDescriptor[] {
 		return [
-			{
-				providerId: "google-antigravity",
-				resolveKey: extractGoogleOAuthToken,
-				resolveProjectId: (oauthToken, rawValue) =>
-					resolveGoogleOAuthProjectId(
-						this.authStorage,
-						"google-antigravity",
-						oauthToken,
-						rawValue,
-						credentialSessionId,
-						this.#authStorageConfigOwner,
-					),
-				createOptions: (oauthToken, projectId) =>
-					googleAntigravityModelManagerOptions({
-						oauthToken,
-						endpoint: this.getProviderBaseUrl("google-antigravity"),
-						project: projectId,
-					}),
-			},
-			{
-				providerId: "google-gemini-cli",
-				resolveKey: extractGoogleOAuthToken,
-				resolveProjectId: (oauthToken, rawValue) =>
-					resolveGoogleOAuthProjectId(
-						this.authStorage,
-						"google-gemini-cli",
-						oauthToken,
-						rawValue,
-						credentialSessionId,
-						this.#authStorageConfigOwner,
-					),
-				createOptions: (oauthToken, projectId) =>
-					googleGeminiCliModelManagerOptions({
-						oauthToken,
-						endpoint: this.getProviderBaseUrl("google-gemini-cli"),
-						project: projectId,
-					}),
-			},
 			{
 				providerId: "openai-codex",
 				resolveKey: value => value,
@@ -5543,8 +5635,8 @@ export class ModelRegistry {
 			(previousEvidence.authGeneration !== authGeneration ||
 				previousEvidence.endpoint !== endpoint ||
 				previousEvidence.projectId !== projectId);
-		const isGoogleProjectScopedProvider =
-			options.providerId === "google-antigravity" || options.providerId === "google-gemini-cli";
+		const isGoogleProjectScopedProvider = false;
+		const requiresAdmissionProvenance = localIdentityGuardVersion(options.providerId, endpoint) !== undefined;
 		const canUseCredentialDerivedXiaomiEndpoint =
 			options.providerId === "xiaomi" &&
 			apiKey?.startsWith("tp-") === true &&
@@ -5593,17 +5685,23 @@ export class ModelRegistry {
 				);
 				if (removedPreviousModels) {
 					this.#rebuildProviderActivity();
-					this.#rebuildCanonicalIndex();
+					this.#invalidateCanonicalIndex();
 				}
 			}
 			if (strategy === "offline") {
+				// A descriptor cache whose admission depends on wire evidence must be bound to
+				// the current provenance: a vLLM/SGLang loopback row written before the
+				// reciprocal Rapid-MLX identity guard would otherwise skip the filter, since
+				// the model manager deliberately serves a mismatched row on an offline
+				// refresh. Google project-scoped caches already require this binding.
+				const requiresBoundCache = isGoogleProjectScopedProvider || requiresAdmissionProvenance;
 				const cache =
-					reusableCacheProvenance !== undefined && isGoogleProjectScopedProvider
+					reusableCacheProvenance !== undefined && requiresBoundCache
 						? readModelCache<Api>(options.providerId, 24 * 60 * 60 * 1000, Date.now, this.#cacheDbPath)
 						: null;
-				const hasCurrentProjectCache =
+				const hasBoundCache =
 					cache?.dynamicModelIds !== undefined && cache.dynamicModelProvenance === reusableCacheProvenance;
-				if (reusableCacheProvenance === undefined || (isGoogleProjectScopedProvider && !hasCurrentProjectCache)) {
+				if (reusableCacheProvenance === undefined || (requiresBoundCache && !hasBoundCache)) {
 					if (discoveryContextChanged) {
 						this.#providerEvidenceApiKeys.set(options.providerId, apiKey);
 						this.#descriptorDiscoveryEvidence.set(options.providerId, {
@@ -5614,7 +5712,7 @@ export class ModelRegistry {
 							projectId,
 						});
 						this.#rebuildProviderActivity();
-						this.#rebuildCanonicalIndex();
+						this.#invalidateCanonicalIndex();
 					}
 					return [];
 				}
@@ -5727,7 +5825,7 @@ export class ModelRegistry {
 	): Promise<OllamaDiscoveredModelMetadata | null> {
 		const showUrl = `${endpoint}/api/show`;
 		try {
-			const response = await fetch(showUrl, {
+			const response = await fetchDiscovery(showUrl, {
 				method: "POST",
 				headers: { ...(headers ?? {}), "Content-Type": "application/json" },
 				body: JSON.stringify({ model: modelId }),
@@ -5793,7 +5891,7 @@ export class ModelRegistry {
 		) {
 			headers.Authorization = `Bearer ${apiKey}`;
 		}
-		const response = await fetch(tagsUrl, {
+		const response = await fetchDiscovery(tagsUrl, {
 			headers,
 			signal: AbortSignal.timeout(250),
 		});
@@ -5837,7 +5935,7 @@ export class ModelRegistry {
 	): Promise<LlamaCppDiscoveredServerMetadata | null> {
 		const propsUrl = `${this.#toLlamaCppNativeBaseUrl(baseUrl)}/props`;
 		try {
-			const response = await fetch(propsUrl, {
+			const response = await fetchDiscovery(propsUrl, {
 				headers,
 				signal: AbortSignal.timeout(150),
 			});
@@ -5882,7 +5980,7 @@ export class ModelRegistry {
 		}
 
 		const [response, serverMetadata] = await Promise.all([
-			fetch(modelsUrl, {
+			fetchDiscovery(modelsUrl, {
 				headers: requestHeaders,
 				signal: AbortSignal.timeout(250),
 			}),
@@ -6131,15 +6229,23 @@ export class ModelRegistry {
 			requestHeaders.Authorization = `Bearer ${apiKey}`;
 		}
 
+		const loopbackDiscovery = resolveLoopbackOpenAIBaseUrl(baseUrl, "") === baseUrl;
 		const hardenedLocalDiscovery =
-			(providerConfig.discovery.type === "vllm" || providerConfig.discovery.type === "sglang") &&
-			resolveLoopbackOpenAIBaseUrl(baseUrl, "") === baseUrl;
-		const response = await fetch(modelsUrl, {
+			(providerConfig.discovery.type === "rapid-mlx" ||
+				providerConfig.discovery.type === "vllm" ||
+				providerConfig.discovery.type === "sglang") &&
+			loopbackDiscovery;
+		const signal = AbortSignal.timeout(hardenedLocalDiscovery ? 500 : MODELS_LIST_REQUEST_TIMEOUT_MS);
+		// Loopback catalog requests take the direct socket (see `fetchDiscovery`);
+		// other hosts keep the proxy-aware fetch.
+		const response = await fetchDiscovery(modelsUrl, {
 			headers: requestHeaders,
-			...(providerConfig.discovery.type === "vllm" || providerConfig.discovery.type === "sglang"
+			...(providerConfig.discovery.type === "rapid-mlx" ||
+			providerConfig.discovery.type === "vllm" ||
+			providerConfig.discovery.type === "sglang"
 				? { redirect: "error" as const }
 				: {}),
-			signal: AbortSignal.timeout(hardenedLocalDiscovery ? 500 : MODELS_LIST_REQUEST_TIMEOUT_MS),
+			signal,
 		});
 		if (!response.ok) {
 			if (response.status === 401 || response.status === 403) {
@@ -6170,6 +6276,18 @@ export class ModelRegistry {
 			// the live catalog or cache unsanitized.
 			if (!isRecord(item) || !isSafeCatalogModelId(item.id)) continue;
 			if (!admitsDiscoveredCatalogModalities(providerConfig.discovery, item)) continue;
+			// vLLM and SGLang answer the same OpenAI `/v1/models` shape on the same
+			// loopback ports Rapid-MLX uses, so an unidentified response must not be
+			// republished as Rapid-MLX models. The implicit probe therefore requires
+			// a Rapid-MLX-native field; a `discovery.type: rapid-mlx` entry in
+			// models.json is an explicit selection and is trusted as written.
+			if (
+				providerConfig.discovery.type === "rapid-mlx" &&
+				rapidMlxAdmissionPolicy(providerConfig) === "identity-required" &&
+				!isRapidMlxCatalogRecord(item)
+			) {
+				continue;
+			}
 			const id = item.id.trim();
 			const referenceModel = resolveCustomModelReference(id);
 			// Names render directly in the model selector: apply the same
@@ -6486,9 +6604,13 @@ export class ModelRegistry {
 		}
 		return result;
 	}
-	#applyRuntimeProviderOverride(model: Model<Api>, override: ProviderOverride): Model<Api> {
+	#applyRuntimeProviderOverride(
+		model: Model<Api>,
+		override: ProviderOverride,
+		declaredThinking?: DeclaredThinkingIndex,
+	): Model<Api> {
 		const withTransportOverride = this.#applyProviderTransportOverride(
-			this.#restoreDeclaredThinking(model),
+			this.#restoreDeclaredThinking(model, declaredThinking),
 			override,
 		);
 		const sanitizedBaseUrl = this.#stripUrlUserinfo(withTransportOverride.baseUrl);
@@ -6508,21 +6630,25 @@ export class ModelRegistry {
 	}
 	#applyRuntimeProviderOverrides(models: Model<Api>[]): Model<Api>[] {
 		if (this.#runtimeProviderOverrides.size === 0) return models;
+		let declaredThinking: DeclaredThinkingIndex | undefined;
 		return models.map(model => {
 			const override = this.#runtimeProviderOverrides.get(model.provider);
 			if (!override) return model;
 			const runtimeCredentialRevoked =
 				this.#runtimeProviderApiKeys.has(model.provider) &&
 				!this.#runtimeProviderCredentialInstalled.has(model.provider);
+			declaredThinking ??= this.#buildDeclaredThinkingIndex();
 			return this.#applyRuntimeProviderOverride(
 				model,
 				runtimeCredentialRevoked ? { ...override, apiKey: undefined, authHeader: undefined } : override,
+				declaredThinking,
 			);
 		});
 	}
 	#finalizeModels(models: Model<Api>[]): Model<Api>[] {
+		const declaredThinking = this.#buildDeclaredThinkingIndex();
 		const finalized = models.map(model => {
-			const restored = { ...this.#restoreDeclaredThinking(model) };
+			const restored = { ...this.#restoreDeclaredThinking(model, declaredThinking) };
 			// Preserve models with endpoint-provided reasoning effort maps to avoid overriding
 			// with inferred defaults. enrichModelThinking would infer wider ranges based on
 			// provider/API defaults rather than the endpoint's advertised values.
@@ -6598,11 +6724,41 @@ export class ModelRegistry {
 		}
 		return result;
 	}
-	#restoreDeclaredThinking(model: Model<Api>): Model<Api> {
+	/**
+	 * Index of overlay-declared thinking by exact provider + model id. Runtime
+	 * overlays take precedence over config overlays, and within each list the
+	 * first declaring overlay wins — the same order a linear `find` would use.
+	 * Built per finalize pass so a catalog of N models costs O(N + overlays)
+	 * instead of O(N × overlays).
+	 */
+	#buildDeclaredThinkingIndex(): DeclaredThinkingIndex {
+		const index: DeclaredThinkingIndex = new Map();
+		for (const overlays of [this.#runtimeModelOverlays, this.#customModelOverlays]) {
+			for (const overlay of overlays) {
+				if (overlay.thinking === undefined) continue;
+				let byId = index.get(overlay.provider);
+				if (!byId) {
+					byId = new Map();
+					index.set(overlay.provider, byId);
+				}
+				if (!byId.has(overlay.id)) byId.set(overlay.id, overlay.thinking);
+			}
+		}
+		return index;
+	}
+	/**
+	 * Batch callers pass an index from `#buildDeclaredThinkingIndex()`; single-model
+	 * callers omit it and keep the short-circuiting linear lookup.
+	 */
+	#restoreDeclaredThinking(model: Model<Api>, declaredThinking?: DeclaredThinkingIndex): Model<Api> {
 		const overrideThinking = this.#modelOverrides
 			.get(model.provider.toLowerCase())
 			?.get(model.id.toLowerCase())?.thinking;
 		if (overrideThinking !== undefined) return { ...model, thinking: overrideThinking as ThinkingConfig };
+		if (declaredThinking) {
+			const thinking = declaredThinking.get(model.provider)?.get(model.id);
+			return thinking === undefined ? model : { ...model, thinking };
+		}
 		const hasDeclaredThinking = (candidate: CustomModelOverlay) =>
 			candidate.provider === model.provider && candidate.id === model.id && candidate.thinking !== undefined;
 		const overlay =
@@ -6678,12 +6834,22 @@ export class ModelRegistry {
 		});
 	}
 
-	#rebuildCanonicalIndex(): void {
+	#getCanonicalIndex(): CanonicalModelIndex {
+		if (this.#canonicalIndex === undefined) {
+			const source = this.#suspendedCanonicalSource;
+			this.#canonicalIndex = source
+				? buildCanonicalModelIndex(source.models, source.equivalence)
+				: buildCanonicalModelIndex(this.#models, this.#equivalenceConfig);
+		}
+		return this.#canonicalIndex;
+	}
+
+	#invalidateCanonicalIndex(): void {
 		if (this.#rebuildSuspended > 0) {
 			this.#rebuildPending = true;
 			return;
 		}
-		this.#canonicalIndex = buildCanonicalModelIndex(this.#models, this.#equivalenceConfig);
+		this.#canonicalIndex = undefined;
 		this.#invalidateAvailableModels();
 		this.#notifyCatalogChanged();
 		this.#rebuildPending = false;
@@ -6704,6 +6870,12 @@ export class ModelRegistry {
 	}
 
 	#suspendRebuild(): void {
+		if (this.#rebuildSuspended === 0 && this.#canonicalIndex === undefined) {
+			this.#suspendedCanonicalSource = {
+				models: this.#models,
+				equivalence: this.#equivalenceConfig,
+			};
+		}
 		this.#rebuildSuspended += 1;
 	}
 
@@ -6711,11 +6883,14 @@ export class ModelRegistry {
 		if (this.#rebuildSuspended > 0) {
 			this.#rebuildSuspended -= 1;
 		}
-		if (this.#rebuildSuspended === 0 && this.#rebuildPending) {
-			this.#rebuildPending = false;
-			this.#canonicalIndex = buildCanonicalModelIndex(this.#models, this.#equivalenceConfig);
-			this.#invalidateAvailableModels();
-			this.#notifyCatalogChanged();
+		if (this.#rebuildSuspended === 0) {
+			this.#suspendedCanonicalSource = undefined;
+			if (this.#rebuildPending) {
+				this.#rebuildPending = false;
+				this.#canonicalIndex = undefined;
+				this.#invalidateAvailableModels();
+				this.#notifyCatalogChanged();
+			}
 		}
 	}
 
@@ -6850,6 +7025,13 @@ export class ModelRegistry {
 		return (
 			isKnownProvider(provider) ||
 			this.#configuredProviderIds.has(provider) ||
+			this.isRuntimeRegisteredProvider(provider)
+		);
+	}
+
+	/** Whether an extension or direct runtime registration currently owns this provider id. */
+	isRuntimeRegisteredProvider(provider: string): boolean {
+		return (
 			this.#runtimeProviderSourceByName.has(provider) ||
 			this.#runtimeModelOverlays.some(model => model.provider === provider) ||
 			this.#runtimeProviderApiKeys.has(provider) ||
@@ -7078,7 +7260,7 @@ export class ModelRegistry {
 	getCanonicalModels(options?: CanonicalModelQueryOptions): CanonicalModelRecord[] {
 		const filterPlan = this.#buildCanonicalVariantFilterPlan(options);
 		const records: CanonicalModelRecord[] = [];
-		for (const record of this.#canonicalIndex.records) {
+		for (const record of this.#getCanonicalIndex().records) {
 			const variants = this.#filterCanonicalVariants(record, options, filterPlan);
 			if (variants.length === 0) {
 				continue;
@@ -7105,7 +7287,7 @@ export class ModelRegistry {
 		);
 		const modelOrder = this.#catalogModelOrder();
 		const selections: CanonicalModelSelection[] = [];
-		for (const record of this.#canonicalIndex.records) {
+		for (const record of this.#getCanonicalIndex().records) {
 			const variants = this.#filterCanonicalVariants(record, options, filterPlan);
 			if (variants.length === 0) {
 				continue;
@@ -7123,7 +7305,7 @@ export class ModelRegistry {
 	}
 
 	getCanonicalVariants(canonicalId: string, options?: CanonicalModelQueryOptions): CanonicalModelVariant[] {
-		const record = this.#canonicalIndex.byId.get(canonicalId.trim().toLowerCase());
+		const record = this.#getCanonicalIndex().byId.get(canonicalId.trim().toLowerCase());
 		if (!record) {
 			return [];
 		}
@@ -7166,7 +7348,8 @@ export class ModelRegistry {
 	 */
 	resolveModelByLookupAlias(alias: string, options?: CanonicalModelQueryOptions): Model<Api> | undefined {
 		const normalizedAlias = alias.trim().toLowerCase();
-		const aliasSelectors = this.#canonicalIndex.aliases.get(normalizedAlias);
+		const canonicalIndex = this.#getCanonicalIndex();
+		const aliasSelectors = canonicalIndex.aliases.get(normalizedAlias);
 		if (!aliasSelectors || aliasSelectors.length === 0) return undefined;
 
 		const candidateKeys = options?.candidates
@@ -7178,9 +7361,9 @@ export class ModelRegistry {
 			: undefined;
 		const eligible: CanonicalModelVariant[] = [];
 		for (const aliasSelector of aliasSelectors) {
-			const canonicalId = this.#canonicalIndex.bySelector.get(aliasSelector);
+			const canonicalId = canonicalIndex.bySelector.get(aliasSelector);
 			if (canonicalId === undefined) continue;
-			const record = this.#canonicalIndex.byId.get(canonicalId.trim().toLowerCase());
+			const record = canonicalIndex.byId.get(canonicalId.trim().toLowerCase());
 			if (!record) continue;
 			const variant = record.variants.find(entry => entry.selector.toLowerCase() === aliasSelector);
 			if (!variant) continue;
@@ -7208,7 +7391,7 @@ export class ModelRegistry {
 	 */
 	lookupAliasExists(alias: string): boolean {
 		const normalized = alias.trim().toLowerCase();
-		return this.#canonicalIndex.aliases.has(normalized);
+		return this.#getCanonicalIndex().aliases.has(normalized);
 	}
 
 	/**
@@ -7269,9 +7452,10 @@ export class ModelRegistry {
 		if (!scope) return false;
 		const normalized = selector.trim();
 		if (!normalized) return false;
-		const canonicalId = this.#canonicalIndex.bySelector.get(normalized.toLowerCase());
+		const canonicalIndex = this.#getCanonicalIndex();
+		const canonicalId = canonicalIndex.bySelector.get(normalized.toLowerCase());
 		if (!canonicalId) return false;
-		const record = this.#canonicalIndex.byId.get(canonicalId.trim().toLowerCase());
+		const record = canonicalIndex.byId.get(canonicalId.trim().toLowerCase());
 		const variant = record?.variants.find(candidate => candidate.selector.toLowerCase() === normalized.toLowerCase());
 		if (!variant) return false;
 		this.#rememberCanonicalVariant(scope, variant.selector);
@@ -7279,7 +7463,7 @@ export class ModelRegistry {
 	}
 
 	getCanonicalId(model: Model<Api>): string | undefined {
-		return this.#canonicalIndex.bySelector.get(formatCanonicalVariantSelector(model).toLowerCase());
+		return this.#getCanonicalIndex().bySelector.get(formatCanonicalVariantSelector(model).toLowerCase());
 	}
 
 	/**
@@ -7290,7 +7474,7 @@ export class ModelRegistry {
 		const scope = sessionId.trim();
 		if (!scope) return false;
 		const selector = formatCanonicalVariantSelector(model);
-		if (!this.#canonicalIndex.bySelector.has(selector.toLowerCase())) return false;
+		if (!this.#getCanonicalIndex().bySelector.has(selector.toLowerCase())) return false;
 		this.#rememberCanonicalVariant(scope, selector);
 		return true;
 	}
@@ -7325,7 +7509,7 @@ export class ModelRegistry {
 
 	#getCredentialScopedCatalog(credentialSessionId?: string): Model<Api>[] {
 		const sessionScopedProviders = new Set(
-			(["google-antigravity", "google-gemini-cli"] as const).filter(
+			([] as string[]).filter(
 				provider =>
 					this.authStorage.getEffectiveCredentialType(provider, credentialSessionId, {
 						owner: this.#authStorageConfigOwner,
@@ -7333,9 +7517,6 @@ export class ModelRegistry {
 			),
 		);
 		const commonModels = this.#models.filter(model => {
-			if (model.provider !== "google-antigravity" && model.provider !== "google-gemini-cli") {
-				return true;
-			}
 			if (!sessionScopedProviders.has(model.provider) || this.#discoveryManager.providerIds().has(model.provider))
 				return true;
 			return this.#providerActivity.get(model.provider)?.staticModelIds.has(model.id) === true;
@@ -7430,6 +7611,7 @@ export class ModelRegistry {
 							: discoveryType === "openai-models-list" ||
 									discoveryType === "lm-studio" ||
 									discoveryType === "omlx" ||
+									discoveryType === "rapid-mlx" ||
 									discoveryType === "vllm" ||
 									discoveryType === "sglang"
 								? this.#normalizeOpenAIModelsListBaseUrl(baseUrl)
@@ -7537,6 +7719,12 @@ export class ModelRegistry {
 	find(provider: string, modelId: string, credentialSessionId?: string): Model<Api> | undefined {
 		const models = credentialSessionId === undefined ? this.#models : this.getAll(credentialSessionId);
 		return resolveProviderModelReference(provider, modelId, models);
+	}
+
+	/** Whether `models.yml` declares an explicit positive `contextWindow` override for this model. */
+	hasContextWindowOverride(model: Pick<Model<Api>, "provider" | "id">): boolean {
+		const override = this.#modelOverrides.get(model.provider.toLowerCase())?.get(model.id.toLowerCase());
+		return override !== undefined && toPositiveNumberOrUndefined(override.contextWindow) !== undefined;
 	}
 
 	/**
@@ -7657,6 +7845,49 @@ export class ModelRegistry {
 	}
 
 	/**
+	 * Whether the registry renders a generated `Authorization` into `model`.
+	 *
+	 * True when the model already carries a registry-generated `Authorization`, or
+	 * when its provider enables `authHeader` and the model has no `Authorization`
+	 * of its own. A caller-owned `Authorization` is preserved by
+	 * {@link getRequestHeaders}, so such a model is never rewritten.
+	 *
+	 * Only such models need a request-local copy before dispatch; every other model
+	 * is sent as-is, so provider handles whose identity or prototype carries state
+	 * (for example a MockModel) reach their stream function unchanged.
+	 */
+	rendersAuthHeader(model: Model<Api>): boolean {
+		const headers = (model.headers ?? {}) as Record<string, string> & { [GENERATED_AUTH_HEADER]?: string };
+		if (this.#generatedAuthHeaders.has(model) || typeof headers[GENERATED_AUTH_HEADER] === "string") return true;
+		return this.#authHeaderSetting(model.provider) === true && headerValue(headers, "Authorization") === undefined;
+	}
+
+	/**
+	 * Headers for one request, detached from the shared model that produced them.
+	 *
+	 * With `authHeader: true` the registry renders the resolved credential into the
+	 * model object a lookup received. Concurrent lookups for the same live model
+	 * therefore overwrite each other's generated `Authorization` after a request has
+	 * already resolved its key. Callers that send a request build a request-local
+	 * model from this method instead: the source's generated-header ownership is
+	 * copied to a private clone, `#applyEffectiveAuthHeader` rewrites only that clone,
+	 * and the returned headers carry no state shared with `model`.
+	 */
+	getRequestHeaders(model: Model<Api>, apiKey: string | undefined): Record<string, string> | undefined {
+		const requestModel: Model<Api> = {
+			...model,
+			headers: model.headers ? { ...model.headers } : undefined,
+		};
+		// Ownership of a generated Authorization lives in a WeakMap keyed by the exact
+		// model object, so the clone must inherit it or its own generated header would
+		// look like an explicit caller header on the next rewrite.
+		const generated = this.#generatedAuthHeaders.get(model);
+		if (generated !== undefined) this.#generatedAuthHeaders.set(requestModel, { ...generated });
+		this.#applyEffectiveAuthHeader(requestModel, apiKey);
+		return requestModel.headers;
+	}
+
+	/**
 	 * Get API key for a provider (e.g., "openai").
 	 */
 	async getApiKeyForProvider(
@@ -7679,15 +7910,49 @@ export class ModelRegistry {
 				signal: options.signal,
 			}),
 		);
-		if (
-			this.#runtimeProviderAuthHeaders.get(provider) === true ||
-			this.#customProviderAuthHeaders.get(provider) === true
-		) {
-			for (const model of this.#models) {
-				if (model.provider === provider) this.#applyEffectiveAuthHeader(model, apiKey);
-			}
-		}
+		this.#applyProviderAuthHeaders(provider, apiKey);
 		return apiKey;
+	}
+
+	/** Get a provider API key together with the stored row that resolved it, when any. */
+	async getApiKeyForProviderWithCredentialRowId(
+		provider: string,
+		sessionId?: string,
+		baseUrl?: string,
+		options: {
+			credentialSelector?: AuthCredentialSelector;
+			preferredCredentialSelector?: AuthCredentialSelector;
+			signal?: AbortSignal;
+		} = {},
+	): Promise<{ apiKey: string | undefined; credentialRowId: number | undefined }> {
+		this.#refreshRotatingConfigApiKey(provider);
+		let credentialRowId: number | undefined;
+		const apiKey = await this.#getApiKeyOrNoAuth(provider, async () => {
+			const resolved = await this.authStorage.getApiKeyWithCredentialRowId(provider, sessionId, {
+				baseUrl,
+				credentialSelector: options.credentialSelector,
+				preferredCredentialSelector: options.preferredCredentialSelector,
+				owner: this.#authStorageConfigOwner,
+				signal: options.signal,
+			});
+			credentialRowId = isVllmNoAuthToken(provider, resolved.apiKey) ? undefined : resolved.credentialRowId;
+			return resolved.apiKey;
+		});
+		if (apiKey === kNoAuth) credentialRowId = undefined;
+		this.#applyProviderAuthHeaders(provider, apiKey);
+		return { apiKey, credentialRowId };
+	}
+
+	#applyProviderAuthHeaders(provider: string, apiKey: string | undefined): void {
+		if (
+			this.#runtimeProviderAuthHeaders.get(provider) !== true &&
+			this.#customProviderAuthHeaders.get(provider) !== true
+		) {
+			return;
+		}
+		for (const model of this.#models) {
+			if (model.provider === provider) this.#applyEffectiveAuthHeader(model, apiKey);
+		}
 	}
 
 	/** Check credential availability without resolving keys or refreshing OAuth tokens. */
@@ -7783,17 +8048,11 @@ export class ModelRegistry {
 			if (authHeader === true && resolved && (ownsAuthorization || !hadAuthorization))
 				this.#generatedAuthHeaders.set(model, { authorization: model.headers.Authorization });
 		}
-		this.#rebuildCanonicalIndex();
+		this.#invalidateCanonicalIndex();
 	}
 
 	#applyEffectiveAuthHeader(model: Model<Api>, apiKey: string | undefined): void {
-		const runtimeCredentialRevoked =
-			this.#runtimeProviderApiKeys.has(model.provider) &&
-			!this.#runtimeProviderCredentialInstalled.has(model.provider);
-		const authHeader = runtimeCredentialRevoked
-			? this.#customProviderAuthHeaders.get(model.provider)
-			: (this.#runtimeProviderAuthHeaders.get(model.provider) ??
-				this.#customProviderAuthHeaders.get(model.provider));
+		const authHeader = this.#authHeaderSetting(model.provider);
 		if (authHeader === true) this.#generatedAuthHeaderProviders.add(model.provider);
 		const headers = { ...(model.headers ?? {}) } as Record<string, string> & {
 			[GENERATED_AUTH_HEADER]?: string;
@@ -7818,6 +8077,14 @@ export class ModelRegistry {
 		if (authHeader === true && apiKey && apiKey !== kNoAuth && (ownsAuthorization || !hadAuthorization)) {
 			this.#generatedAuthHeaders.set(model, { authorization: model.headers.Authorization });
 		}
+	}
+
+	#authHeaderSetting(provider: string): boolean | undefined {
+		const runtimeCredentialRevoked =
+			this.#runtimeProviderApiKeys.has(provider) && !this.#runtimeProviderCredentialInstalled.has(provider);
+		return runtimeCredentialRevoked
+			? this.#customProviderAuthHeaders.get(provider)
+			: (this.#runtimeProviderAuthHeaders.get(provider) ?? this.#customProviderAuthHeaders.get(provider));
 	}
 
 	/**
@@ -7928,6 +8195,10 @@ export class ModelRegistry {
 		this.#runtimeModelOverlays = this.#runtimeModelOverlays.filter(overlay => overlay.provider !== providerName);
 		this.#removeOwnedConfigApiKey(providerName);
 		this.#clearDescriptorDiscoveryEvidence(providerName);
+		const circuitPrefix = `${providerName}/`;
+		for (const key of this.#selectorCircuits.keys()) {
+			if (key.startsWith(circuitPrefix)) this.#selectorCircuits.delete(key);
+		}
 	}
 
 	/**
@@ -7952,7 +8223,7 @@ export class ModelRegistry {
 		this.#lastStaticLoadMtime = null;
 		this.#staticModelsLoaded = false;
 		this.#reloadStaticModels();
-		this.#rebuildCanonicalIndex();
+		this.#invalidateCanonicalIndex();
 	}
 
 	/**
@@ -8191,14 +8462,14 @@ export class ModelRegistry {
 				});
 				if (credential) {
 					this.#models = this.#finalizeModels(config.oauth.modifyModels(withModelOverrides, credential));
-					this.#rebuildCanonicalIndex();
+					this.#invalidateCanonicalIndex();
 					this.#rebuildProviderActivity();
 					return;
 				}
 			}
 
 			this.#models = this.#finalizeModels(withModelOverrides);
-			this.#rebuildCanonicalIndex();
+			this.#invalidateCanonicalIndex();
 			this.#rebuildProviderActivity();
 			return;
 		}
@@ -8236,7 +8507,7 @@ export class ModelRegistry {
 					if (model.provider === providerName) this.#applyEffectiveAuthHeader(model, undefined);
 				}
 			}
-			this.#rebuildCanonicalIndex();
+			this.#invalidateCanonicalIndex();
 			this.#rebuildProviderActivity();
 		}
 	}

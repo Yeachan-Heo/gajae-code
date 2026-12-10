@@ -30,6 +30,7 @@ import {
 	POSITIONED_NOTIFICATION_EFFECTS_CAPABILITY,
 	SESSION_HOST_OBSERVER_CAPABILITY,
 	TURN_STREAM_CAPABILITY,
+	TURN_STREAM_COMPACT_CAPABILITY,
 } from "../host/host";
 import { isSecureLocalOperation, type SecureLocalOperation } from "../protocol/client-control-contracts";
 import { getSecureLocalAuthority } from "../secure-local-authority";
@@ -307,6 +308,12 @@ export interface SessionRouterOptions {
 	 * other invocations while still counting as demand. `observer` implies it.
 	 */
 	turnStream?: boolean;
+	/**
+	 * Negotiates `turn_stream_compact_v1` on default SDK clients so intermediate
+	 * `message_update` frames omit cumulative message snapshots while keeping deltas,
+	 * terminal `done`/`error` payloads, and `message_end` intact.
+	 */
+	compactTurnStream?: boolean;
 	/**
 	 * Negotiates positioned-only notification effects on default SDK clients, so the
 	 * host stops sending them the raw native copy of frames whose positioned
@@ -640,6 +647,7 @@ export class SessionRouter {
 	readonly #attachFilter: ((sessionId: string) => boolean) | undefined;
 	readonly #observer: boolean;
 	readonly #turnStream: boolean;
+	readonly #compactTurnStream: boolean;
 	readonly #positionedNotificationEffects: boolean;
 	readonly #deps: SessionRouterDeps;
 	readonly #correlateFrame: SessionRouterFrameCorrelator;
@@ -689,6 +697,7 @@ export class SessionRouter {
 		this.#attachFilter = options.attachFilter;
 		this.#observer = options.observer === true;
 		this.#turnStream = options.turnStream === true;
+		this.#compactTurnStream = options.compactTurnStream === true;
 		this.#positionedNotificationEffects = options.positionedNotificationEffects === true;
 		this.#deps = options.deps ?? {};
 		this.#correlateFrame = options.correlateFrame ?? fallbackCorrelation;
@@ -1685,6 +1694,7 @@ export class SessionRouter {
 					: this.#turnStream
 						? [TURN_STREAM_CAPABILITY]
 						: []),
+				...(this.#compactTurnStream ? [TURN_STREAM_COMPACT_CAPABILITY] : []),
 				...(this.#positionedNotificationEffects ? [POSITIONED_NOTIFICATION_EFFECTS_CAPABILITY] : []),
 			];
 			const defaultClient = new SdkClient(endpoint.url, endpoint.token, {
@@ -2531,7 +2541,9 @@ export class SessionRouter {
 					}
 				}
 				const publicationId =
-					seq !== undefined && ownsSequence ? `${attached.sessionId}:${attached.generation}:${seq}` : undefined;
+					seq !== undefined && outerGeneration !== undefined
+						? `${attached.sessionId}:${outerGeneration}:${seq}`
+						: undefined;
 				const coordinateFree = coordinateFreeRouterFrame(correlated);
 				const notificationFrame: SessionRouterFrame =
 					publicationId === undefined
