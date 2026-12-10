@@ -17173,11 +17173,19 @@ export class AgentSession {
 			);
 			skillPromptMessage.details.__pendingDisplayTag = pendingDisplayTag;
 		}
-		await this.promptCustomMessage(skillPromptMessage, {
-			...internalOptions,
-			...(promptAdmissionFence ? { promptPreflightGuard: assertPromptAdmission } : {}),
-			...(promptPrelude ? { promptPrelude } : {}),
-		} as InternalCustomMessageOptions);
+		try {
+			await this.promptCustomMessage(skillPromptMessage, {
+				...internalOptions,
+				...(promptAdmissionFence ? { promptPreflightGuard: assertPromptAdmission } : {}),
+				...(promptPrelude ? { promptPrelude } : {}),
+			} as InternalCustomMessageOptions);
+		} catch (error) {
+			if (pendingDisplayTag) {
+				this.#followUpMessages = this.#followUpMessages.filter(entry => entry.tag !== pendingDisplayTag);
+				this.#steeringMessages = this.#steeringMessages.filter(entry => entry.tag !== pendingDisplayTag);
+			}
+			throw error;
+		}
 		return {
 			name: skill.name,
 			path: skill.filePath,
@@ -18375,10 +18383,8 @@ export class AgentSession {
 		const expandPromptTemplates = options?.expandPromptTemplates ?? true;
 		const claimsGenuineUserIntent = !options?.synthetic && options?.attribution !== "agent";
 
-		// Restore recovery-promotion check at prompt ingress before skill resolution or preflight can write workflow state (review P2 #7321).
-		if (expandPromptTemplates && claimsGenuineUserIntent) {
-			this.#assertRecoveryHydrationPromoted();
-		}
+		// Every prompt path can mutate Agent state, regardless of expansion or attribution.
+		this.#assertRecoveryHydrationPromoted();
 
 		if (expandPromptTemplates) {
 			const invocation = claimsGenuineUserIntent
@@ -20585,10 +20591,12 @@ export class AgentSession {
 						sdkRunTokenInherited: true,
 						onPromoted: options.onQueuedPromoted,
 					},
+					options.preflightSignal,
 				);
 				// Bind cancellation signal to queued follow-up so an aborted preflight prevents execution
 				// (review P2 issue #7321)
 				this.#bindPreflightAbortCancellation(options?.preflightSignal, queuedFollowUp);
+				if (options.preflightSignal?.aborted) throw promptPreflightCancelledError();
 				if (this.#abortUnwind && !sequential) this.#abortUnwindSteerFallbacks.push(appMessage);
 				// The chip now describes follow-up work: keep its mode and identity
 				// aligned with where the executable message actually landed.
@@ -20629,9 +20637,11 @@ export class AgentSession {
 					sdkRunToken: this.#activeSdkRunToken,
 					onPromoted: options?.onQueuedPromoted,
 				},
+				options?.preflightSignal,
 			);
 			// Bind abort signal to the queued custom-message follow-up (review P2 #7321).
 			this.#bindPreflightAbortCancellation(options?.preflightSignal, queuedFollowUp);
+			if (options?.preflightSignal?.aborted) throw promptPreflightCancelledError();
 			this.#bindCustomDisplayEntry(appMessage, "followUp");
 			if (independentOfTurn) {
 				this.#externalFollowUps.add(appMessage);

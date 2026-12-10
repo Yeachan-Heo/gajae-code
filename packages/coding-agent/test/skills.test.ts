@@ -167,6 +167,22 @@ describe("parseSkillInvocations", () => {
 		expect(fencedBlockTest[1]?.commandName).toBe("skill:gamma");
 	});
 
+	it("recognizes CRLF fence closers", () => {
+		for (const fence of ["```", "~~~"]) {
+			const prefix = `Review\r\n${fence}\r\n/skill:gamma\r\n${fence}\r\n`;
+			expect(parseSkillInvocations(`${prefix}/skill:alpha task`, skillsByCommandName)).toEqual([
+				{ commandName: "skill:alpha", args: `${prefix} task`, skill: alpha },
+			]);
+		}
+	});
+
+	it("preserves prompt-leading indentation when classifying fences", () => {
+		const prefix = "    ```\n    literal code\n    ```\n";
+		expect(parseSkillInvocations(`${prefix}/skill:alpha task`, skillsByCommandName)).toEqual([
+			{ commandName: "skill:alpha", args: `${prefix} task`, skill: alpha },
+		]);
+	});
+
 	it("keeps unclosed fenced code literal through EOF", () => {
 		for (const fence of ["```", "~~~", "   ````"]) {
 			expect(parseSkillInvocations(`Example:\n${fence}\n/skill:alpha code`, skillsByCommandName)).toEqual([]);

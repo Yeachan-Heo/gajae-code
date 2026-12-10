@@ -912,6 +912,17 @@ test.serial(
 		await expect(session.prompt("/skill:fixture-skill test")).rejects.toThrow(
 			"Recovery hydration has not been promoted",
 		);
+		const messagesBefore = [...agent.state.messages];
+		for (const options of [
+			{ expandPromptTemplates: false },
+			{ synthetic: true },
+			{ attribution: "agent" as const },
+		]) {
+			await expect(session.prompt("Must not enter memory", options)).rejects.toThrow(
+				"Recovery hydration has not been promoted",
+			);
+			expect(agent.state.messages).toEqual(messagesBefore);
+		}
 
 		// Verify that no new entries were persisted to the session manager after the rejection
 		// (should have same number of entries as before the error)
@@ -1105,6 +1116,69 @@ for (const cancel of [false, true]) {
 		},
 	);
 }
+
+test.serial("refusing a busy skill leaves no pending display", async () => {
+	const active = await startActiveTurnWithFixtureSkill({ planMode: false });
+	try {
+		await expect(active.session.invokeSkill("fixture-skill", "refused")).rejects.toThrow();
+		expect(active.session.getQueuedMessages().followUp).toEqual([]);
+		expect(active.session.agent.snapshotFollowUp()).toEqual([]);
+	} finally {
+		active.release();
+		await active.activePrompt;
+		await active.session.waitForIdle();
+	}
+});
+
+test.serial("cancellation during an earlier reservation rejects the queued skill without acceptance", async () => {
+	const active = await startActiveTurnWithFixtureSkill({ planMode: false });
+	const entered = Promise.withResolvers<void>();
+	const release = Promise.withResolvers<void>();
+	const controller = new AbortController();
+	const accepted = vi.fn();
+	const earlier = active.session.submitUserMessage("reserved predecessor", {
+		deliverAs: "followUp",
+		trackSubmission: true,
+		sdkRunCapability: createSdkRunCapability("skill-reservation-cancel"),
+		onPreflightAcceptCommit: async () => {
+			entered.resolve();
+			await release.promise;
+		},
+	} as never);
+	await entered.promise;
+	const dispatchEntered = Promise.withResolvers<void>();
+	const original = active.session.promptCustomMessage.bind(active.session);
+	vi.spyOn(active.session, "promptCustomMessage").mockImplementation(async (...args) => {
+		const result = original(...args);
+		dispatchEntered.resolve();
+		return result;
+	});
+	const pending = active.session.prompt("Please /skill:fixture-skill continue", {
+		streamingBehavior: "followUp",
+		preflightSignal: controller.signal,
+		onPreflightAcceptCommit: accepted,
+	});
+	const outcome = pending.then(
+		() => "accepted",
+		(error: unknown) => error,
+	);
+	try {
+		await dispatchEntered.promise;
+		controller.abort();
+		release.resolve();
+		await earlier;
+		expect(await outcome).toMatchObject({ code: "busy" });
+		expect(accepted).not.toHaveBeenCalled();
+		expect(active.session.getQueuedMessages().followUp).not.toContain("/skill:fixture-skill Please continue");
+	} finally {
+		release.resolve();
+		await earlier;
+		await outcome;
+		active.release();
+		await active.activePrompt;
+		await active.session.waitForIdle();
+	}
+});
 
 test.serial("F5: aborting after inline-skill queue admission removes the queued skill before it runs", async () => {
 	const active = await startActiveTurnWithFixtureSkill({ planMode: false });

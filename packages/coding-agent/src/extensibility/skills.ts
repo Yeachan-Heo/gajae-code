@@ -520,7 +520,7 @@ function buildCodeSpanChecker(text: string): (position: number) => boolean {
 				// Closing fence: same delimiter type, length >= opener, only whitespace after on line
 				let closingFenceValid = true;
 				for (let j = runEnd; j < text.length && text[j] !== "\n"; j++) {
-					if (text[j] !== " " && text[j] !== "\t") {
+					if (text[j] !== " " && text[j] !== "\t" && !(text[j] === "\r" && text[j + 1] === "\n")) {
 						closingFenceValid = false;
 						break;
 					}
@@ -603,7 +603,7 @@ export function parseSkillInvocations<TSkill extends Pick<Skill, "name">>(
 	}
 
 	// Build code-span checker in a single forward pass (O(N))
-	const isInsideCode = buildCodeSpanChecker(trimmedText);
+	const isInsideCode = buildCodeSpanChecker(text);
 
 	const canonicalSkillCommandPattern = /(^|\s)\/(skill:[^\s]+)/gi;
 	const matches: SkillTokenMatch<TSkill>[] = [];
@@ -615,7 +615,7 @@ export function parseSkillInvocations<TSkill extends Pick<Skill, "name">>(
 		const leading = match[1] ?? "";
 		const index = (match.index ?? 0) + leading.length;
 		// Skip matches inside inline code spans (O(1) set lookup instead of O(N) scan)
-		if (isInsideCode(index)) continue;
+		if (isInsideCode(index + leadingWhitespaceLength)) continue;
 		matches.push({
 			index,
 			end: index + commandName.length + 1,

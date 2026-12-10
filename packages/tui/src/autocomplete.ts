@@ -279,7 +279,7 @@ function findOpenInlineCodeSpanStart(text: string): number | null {
 				// and only whitespace may follow on the line
 				let closingFenceValid = true;
 				for (let j = runEnd; j < text.length && text[j] !== "\n"; j++) {
-					if (text[j] !== " " && text[j] !== "\t") {
+					if (text[j] !== " " && text[j] !== "\t" && !(text[j] === "\r" && text[j + 1] === "\n")) {
 						closingFenceValid = false;
 						break;
 					}
@@ -373,7 +373,7 @@ function isPositionInsideCodeSpan(text: string, position: number): boolean {
 				// and only whitespace may follow on the line
 				let closingFenceValid = true;
 				for (let j = runEnd; j < text.length && text[j] !== "\n"; j++) {
-					if (text[j] !== " " && text[j] !== "\t") {
+					if (text[j] !== " " && text[j] !== "\t" && !(text[j] === "\r" && text[j + 1] === "\n")) {
 						closingFenceValid = false;
 						break;
 					}

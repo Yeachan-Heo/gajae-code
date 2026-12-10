@@ -2778,9 +2778,10 @@ export class AcpAgent implements Agent {
 				// Discovery runs before a host turn exists, even when this prompt first waited
 				// for a cancelled predecessor to settle.
 				discoveryReservation.localCommand = true;
-				// A disabled setting or a failed config read leaves inline tokens as plain text.
+				// Config is optional for skill-capable hosts; only an explicit false disables discovery.
 				const discovery = discoveryAdapter
 					.query("config.list/get")
+					.catch(() => undefined)
 					.then(config =>
 						isInlineSkillDiscoveryEnabled(config)
 							? this.#discoverInlineSkillCommands(record, discoveryAdapter)

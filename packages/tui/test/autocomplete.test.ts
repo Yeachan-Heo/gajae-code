@@ -534,6 +534,18 @@ describe("slash command suggestion position", () => {
 		expect(extractSlashCommandTokenPrefix("https://example.test/skill:de")).toBeNull();
 	});
 
+	it("offers skill suggestions after CRLF fence closers", async () => {
+		const provider = new CombinedAutocompleteProvider(
+			[{ name: "skill:demo", description: "Demo skill", value: "skill:demo" }],
+			"/tmp",
+		);
+		for (const fence of ["```", "~~~"]) {
+			const lines = [`${fence}\r`, "literal\r", `${fence}\r`, "/skill:de"];
+			const suggestions = await provider.getSuggestions(lines, 3, lines[3]!.length);
+			expect(suggestions?.items.map(item => item.value)).toContain("skill:demo");
+		}
+	});
+
 	it("suppresses skill suggestions inside tilde fences but not tab-indented tildes", async () => {
 		const provider = new CombinedAutocompleteProvider(
 			[{ name: "skill:demo", description: "Demo skill", value: "skill:demo" }],

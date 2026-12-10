@@ -153,6 +153,7 @@ async function createFixture(
 		paginateSkillDiscovery?: boolean;
 		skillCatalogNames?: string[];
 		enableSkillCommands?: boolean | "omitted";
+		configUnavailable?: boolean;
 	} = {},
 ): Promise<Fixture> {
 	const tempDir = trackedTemp.tempDirSync("@sdk-acp-prompt-terminal-");
@@ -357,6 +358,17 @@ async function createFixture(
 				}
 				if (frame.type === "query_request") {
 					queryCalls.push(String(frame.query));
+					if (frame.query === "config.list/get" && options.configUnavailable) {
+						socket.send(
+							JSON.stringify({
+								type: "query_response",
+								id: frame.id,
+								ok: false,
+								error: { code: "unavailable", message: "Config queries are not exposed" },
+							}),
+						);
+						return;
+					}
 					const skillCatalogCursor = typeof frame.cursor === "string" ? frame.cursor : undefined;
 					if (frame.query === "turn.result" && options.retainRecoveryQuery) {
 						recoveryInputs.push(frame.input as Record<string, unknown>);
@@ -918,6 +930,21 @@ test("ACP inline skill dispatch supports reusable hosts omitting the default set
 		expect(fixture.mutationInputs[0]).toMatchObject({ name: "fixture-skill" });
 		fixture.sendStopped("end_turn");
 		expect(await bounded(pending, "older host completion")).toEqual({ stopReason: "end_turn" });
+	} finally {
+		await fixture.dispose();
+	}
+});
+
+test("ACP inline skill discovery works without the optional config query", async () => {
+	const options = { configUnavailable: false, skillCatalogNames: ["fixture-skill"] };
+	const fixture = await createFixture(options);
+	options.configUnavailable = true;
+	try {
+		const pending = prompt(fixture, "Explain /skill:fixture-skill without config");
+		await bounded(fixture.promptDelivered, "config-less skill dispatch");
+		expect(fixture.mutationInputs[0]).toMatchObject({ name: "fixture-skill" });
+		fixture.sendStopped("end_turn");
+		expect(await bounded(pending, "config-less completion")).toEqual({ stopReason: "end_turn" });
 	} finally {
 		await fixture.dispose();
 	}
