@@ -1540,6 +1540,7 @@ export async function runSubprocessOnce(options: ExecutorOptions): Promise<Singl
 	) => {
 		if (!options.eventBus) return;
 		options.eventBus.emit(TASK_SUBAGENT_EVENT_CHANNEL, {
+			id,
 			index,
 			agent: agent.name,
 			agentSource: agent.source,

@@ -1,8 +1,9 @@
 import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import type { ToolCall, ToolResultMessage } from "@gajae-code/ai/core";
-import { matchesKey } from "@gajae-code/tui";
-import { formatDuration, formatNumber } from "@gajae-code/utils";
+import { Input, matchesKey, truncateToWidth } from "@gajae-code/tui";
+import { formatDuration, formatNumber, sanitizeText } from "@gajae-code/utils";
+import type { AsyncJobManager } from "../../async/job-manager";
 import type { KeyId } from "../../config/keybindings";
 import { isSilentAbort } from "../../session/messages";
 import type { FileEntry, SessionMessageEntry } from "../../session/session-manager";
@@ -17,6 +18,26 @@ import {
 import { type TranscriptViewerEntry, TranscriptViewerOverlay } from "./transcript-viewer-overlay";
 
 const FATAL_UTF8_DECODER = new TextDecoder("utf-8", { fatal: true });
+
+/**
+ * Focus intervention adapted to GJC's manager-owned handles, inspired by
+ * oh-my-pi's SessionFocusController (c938fe4d27, MIT; see NOTICE.md).
+ * The observer owns rendering; this boundary never prompts the main session.
+ */
+export async function steerFocusedSubagent(
+	manager: AsyncJobManager | undefined,
+	ownerId: string | undefined,
+	id: string,
+	message: string,
+): Promise<void> {
+	if (!message.trim()) throw new Error("Enter a non-empty steer message.");
+	if (!manager || !ownerId) throw new Error("No subagent manager is available in this session.");
+	const record = manager.getSubagentRecord(id, { ownerId });
+	if (record?.status !== "running") throw new Error(`Subagent ${id} is not running; steer was not sent.`);
+	const handle = manager.getLiveHandle(record.subagentId);
+	if (!handle) throw new Error(`Subagent ${id} has no live handle; steer was not sent.`);
+	await handle.injectMessage(message, "steer", { fromAgentId: ownerId });
+}
 
 type FileIdentity = { dev: bigint; ino: bigint };
 type StableSnapshot = {
@@ -96,8 +117,23 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 	#observeKeys: readonly KeyId[];
 	#selectedSessionId?: string;
 	#cache?: ObserverCache;
+	#rosterIndex: number | undefined;
+	#composer = new Input();
+	#composing = false;
+	#sending = false;
+	#notice = "";
+	#intervene?: (id: string, text: string) => Promise<void>;
+	#requestRender: () => void;
 
-	constructor(registry: SessionObserverRegistry, onDone: () => void, observeKeys: KeyId[]) {
+	constructor(
+		registry: SessionObserverRegistry,
+		onDone: () => void,
+		observeKeys: KeyId[],
+		options: {
+			intervene?: (id: string, text: string) => Promise<void>;
+			requestRender?: () => void;
+		} = {},
+	) {
 		// The option closures run during the base constructor's initial refresh,
 		// where `this` is still in its temporal dead zone; route through a box
 		// that is populated immediately after super() returns.
@@ -113,16 +149,84 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 			maxExpandedLines: 100,
 			getHeaderLines: () => (box.component ? box.component.#headerLines() : []),
 			getFooterLines: () => (box.component ? box.component.#footerLines() : []),
-			footerControls:
-				"j/k:select  Enter:expand  PgUp/PgDn:page  [/]/←→:cycle agents  Esc/Ctrl+S:close  g/G:top/bottom",
+			footerControls: "j/k:select  Enter:expand  [/]:agents  s:sessions  i:steer  Esc:main  Ctrl+S:close",
 		});
 		box.component = this;
 		this.#registry = registry;
 		this.#onDone = onDone;
 		this.#observeKeys = observeKeys;
+		this.#intervene = options.intervene;
+		this.#requestRender = options.requestRender ?? (() => {});
+		this.#composer.onEscape = () => {
+			this.#composing = false;
+			this.#requestRender();
+		};
+		this.#composer.onSubmit = text => {
+			void this.#send(text);
+		};
 		this.#selectedSessionId = this.#mostRecent()?.id;
 		if (!this.#selectedSessionId) queueMicrotask(onDone);
 		this.#refreshCurrentSource();
+	}
+	/** Main remains running underneath this modal; returning never retargets its editor. */
+	focusSession(id: string): void {
+		if (id === "main") {
+			this.#onDone();
+			return;
+		}
+		if (!this.#registry.getSessions().some(session => session.id === id)) return;
+		this.#selectedSessionId = id;
+		this.#rosterIndex = undefined;
+		this.#notice = "";
+		this.#cache = undefined;
+		this.resetSourceState();
+		this.#refreshCurrentSource();
+	}
+	async #send(text: string): Promise<void> {
+		const id = this.#selectedSessionId;
+		if (!id || !text.trim() || this.#sending) return;
+		this.#sending = true;
+		try {
+			if (!this.#intervene) throw new Error("Steering is unavailable in this session.");
+			await this.#intervene(id, text);
+			this.#notice = `Steer queued for ${id}; takes effect at its next steering boundary.`;
+			this.#composer.setValue("");
+			this.#composing = false;
+		} catch (error) {
+			this.#notice = error instanceof Error ? error.message : String(error);
+		} finally {
+			this.#sending = false;
+			this.#requestRender();
+		}
+	}
+	override render(width: number): string[] {
+		const lines = super.render(width);
+		if (this.#rosterIndex !== undefined) {
+			const sessions = this.#registry.getSessions();
+			const start = Math.max(0, this.#rosterIndex - 7);
+			return [
+				truncateToWidth("Sessions — Enter:focus  Esc:back", width),
+				...sessions
+					.slice(start, start + 15)
+					.map((session, index) =>
+						truncateToWidth(
+							sanitizeText(
+								`${index + start === this.#rosterIndex ? ">" : " "} ${session.label} [${session.status}] (${session.id})`,
+							),
+							width,
+						),
+					),
+				truncateToWidth(`${this.#rosterIndex + 1}/${sessions.length} sessions`, width),
+			];
+		}
+		const footer: string[] = [];
+		if (this.#notice) footer.push(truncateToWidth(sanitizeText(this.#notice), width));
+		if (this.#composing) {
+			footer.push(truncateToWidth(sanitizeText(`Steer ${this.#selectedSessionId} — Enter:send  Esc:cancel`), width));
+			this.#composer.focused = true;
+			footer.push(...this.#composer.render(width));
+		}
+		return [...lines.slice(0, Math.max(0, lines.length - footer.length)), ...footer];
 	}
 
 	refreshFromRegistry(): void {
@@ -136,9 +240,32 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 			return;
 		}
 		const preserveLayoutCache = this.#load(session.sessionFile);
-		this.refresh(undefined, preserveLayoutCache);
+		this.refresh(undefined, preserveLayoutCache && !session.liveMessage && !session.liveTools?.size);
 	}
 	override handleInput(keyData: string): void {
+		if (this.#composing) {
+			if (!this.#sending) this.#composer.handleInput(keyData);
+			return;
+		}
+		if (this.#rosterIndex !== undefined) {
+			const sessions = this.#registry.getSessions();
+			if (matchesKey(keyData, "escape")) this.#rosterIndex = undefined;
+			else if (matchesKey(keyData, "enter")) this.focusSession(sessions[this.#rosterIndex]?.id ?? "main");
+			else if (keyData === "j" || matchesKey(keyData, "down"))
+				this.#rosterIndex = (this.#rosterIndex + 1) % Math.max(1, sessions.length);
+			else if (keyData === "k" || matchesKey(keyData, "up"))
+				this.#rosterIndex = (this.#rosterIndex + sessions.length - 1) % Math.max(1, sessions.length);
+			return;
+		}
+		if (keyData === "s") {
+			this.#rosterIndex = 0;
+			return;
+		}
+		if (keyData === "i") {
+			this.#composing = true;
+			this.#notice = "";
+			return;
+		}
 		if (this.#observeKeys.some(key => matchesKey(keyData, key))) {
 			this.#onDone();
 			return;
@@ -173,7 +300,28 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 		this.#refreshCurrentSource();
 	}
 	#entries(): readonly TranscriptViewerEntry[] {
-		return this.#cache?.projectedOutput ?? [];
+		const persisted = this.#cache?.projectedOutput ?? [];
+		const session = this.#registry.getSessions().find(candidate => candidate.id === this.#selectedSessionId);
+		if (!session?.liveMessage && !session?.liveTools?.size) return persisted;
+		const live = session.liveMessage
+			? entriesFromMessages([
+					{
+						type: "message",
+						id: `live:${session.id}`,
+						parentId: null,
+						timestamp: "",
+						message: session.liveMessage,
+					},
+				])
+			: [];
+		for (const tool of session.liveTools?.values() ?? []) {
+			const entry = toolEntry(tool.call, tool.result);
+			const index = live.findIndex(candidate => candidate.id === entry.id);
+			if (index === -1) live.push(entry);
+			else live[index] = entry;
+		}
+		const ids = new Set(live.map(entry => entry.id));
+		return [...persisted.filter(entry => !ids.has(entry.id)), ...live];
 	}
 	#headerLines(): string[] {
 		const session = this.#registry.getSessions().find(candidate => candidate.id === this.#selectedSessionId);
