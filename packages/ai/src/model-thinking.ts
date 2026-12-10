@@ -8,8 +8,9 @@ import {
 import { applyAnthropicModelPricing, applyOpenAIModelPricing } from "./model-pricing";
 import {
 	isAuditedOpenAIReasoningTransport,
+	type OpenAIReasoningControl,
 	parseDirectXaiReasoningEffortGeneration,
-	resolveOpenAICompat,
+	resolveOpenAIReasoningControl,
 } from "./openai-completions-compat";
 import type { Api, Model as ApiModel, ThinkingConfig } from "./types";
 import { isClaudeForcedToolChoiceIncapableModelId } from "./utils/tool-choice-capability";
@@ -236,18 +237,71 @@ export function enrichModelThinking<TApi extends Api>(model: ApiModel<TApi>): Ap
  * canonical rules, replacing any existing `thinking`.
  */
 export function refreshModelThinking<TApi extends Api>(model: ApiModel<TApi>): ApiModel<TApi> {
+	const refreshed = refreshModelThinkingInternal(model);
+	if (refreshed !== model) {
+		return refreshed;
+	}
+	return model.thinking
+		? {
+				...model,
+				thinking: {
+					...model.thinking,
+					...(model.thinking.levels ? { levels: [...model.thinking.levels] } : {}),
+				},
+			}
+		: { ...model };
+}
+
+function clearModelThinking<TApi extends Api>(model: ApiModel<TApi>): ApiModel<TApi> {
+	return model.thinking === undefined ? model : { ...model, thinking: undefined };
+}
+
+function refreshModelThinkingInternal<TApi extends Api>(
+	model: ApiModel<TApi>,
+	precomputedParsedModel?: ParsedModel,
+): ApiModel<TApi> {
 	if (isGroqCompoundReasoningUnsupported(model)) {
 		return !model.reasoning && model.thinking === undefined
 			? model
 			: { ...model, reasoning: false, thinking: undefined };
 	}
-	if (!model.reasoning || !modelSupportsReasoningControl(model)) {
-		const normalizedThinking = normalizeThinkingConfig(model.thinking);
-		return normalizedThinking === undefined && model.thinking === undefined
-			? model
-			: { ...model, thinking: undefined };
+	if (!model.reasoning) {
+		return clearModelThinking(model);
 	}
-	return { ...model, thinking: inferModelThinking(model) };
+	let openAIReasoningControl: OpenAIReasoningControl | undefined;
+	if (model.api === "openai-completions") {
+		const miniMaxMode = getMiniMaxThinkingMode(model);
+		if (miniMaxMode) {
+			if (miniMaxMode !== "toggle") {
+				return clearModelThinking(model);
+			}
+		} else {
+			const completionsModel = model as ApiModel<"openai-completions">;
+			const explicitSupport = completionsModel.compat?.supportsReasoningEffort;
+			if (
+				explicitSupport === false ||
+				(explicitSupport !== true && !isAuditedOpenAIReasoningTransport(completionsModel))
+			) {
+				return clearModelThinking(model);
+			}
+			openAIReasoningControl = resolveOpenAIReasoningControl(completionsModel);
+			if (openAIReasoningControl.thinkingFormat === "openai" && !openAIReasoningControl.supportsReasoningEffort) {
+				return clearModelThinking(model);
+			}
+		}
+	} else if (!modelSupportsReasoningControl(model)) {
+		return clearModelThinking(model);
+	}
+	// Fixed partner-doc catalogs: their declared levels are authoritative, and id-based inference
+	// (e.g. Gemini 4 Neon/Hydrogen on the Interactions API reaching xhigh) would narrow them.
+	if (model.api === "antigravity-acp" || model.api === "google-interactions") {
+		const normalizedThinking = normalizeThinkingConfig(model.thinking);
+		if (normalizedThinking) {
+			return normalizedThinking === model.thinking ? model : { ...model, thinking: normalizedThinking };
+		}
+	}
+	const nextThinking = inferModelThinking(model, precomputedParsedModel, openAIReasoningControl);
+	return thinkingsEqual(model.thinking, nextThinking) ? model : { ...model, thinking: nextThinking };
 }
 
 /**
@@ -311,7 +365,7 @@ export function modelSupportsReasoningControl<TApi extends Api>(
 		if (explicitSupport === false) return false;
 		if (explicitSupport !== true && !isAuditedOpenAIReasoningTransport(completionsModel, resolvedBaseUrl))
 			return false;
-		const compat = resolveOpenAICompat(completionsModel, resolvedBaseUrl);
+		const compat = resolveOpenAIReasoningControl(completionsModel, resolvedBaseUrl);
 		return compat.thinkingFormat !== "openai" || compat.supportsReasoningEffort;
 	}
 
@@ -367,7 +421,7 @@ export function applyGeneratedModelPolicies(models: ApiModel<Api>[]): void {
 			source.reasoning = true;
 			source.name = "GLM-5.3";
 		}
-		if (source.id.split("/").at(-1)?.toLowerCase() === "muse-spark-1.2") {
+		if (getCanonicalModelId(source.id).toLowerCase() === "muse-spark-1.2") {
 			source.reasoning = true;
 		}
 		if (source.provider === "omlx") {
@@ -381,8 +435,9 @@ export function applyGeneratedModelPolicies(models: ApiModel<Api>[]): void {
 			// this family. Keep the measured 1M fallback across regeneration.
 			source.contextWindow = 1_048_576;
 		}
-		const model = refreshModelThinking(source);
-		applyGeneratedModelPolicy(model);
+		const parsedModel = parseKnownModel(source.id);
+		const model = refreshModelThinkingInternal(source, parsedModel);
+		applyGeneratedModelPolicy(model, parsedModel);
 		models[index] = model;
 	}
 }
@@ -644,7 +699,7 @@ function anthropicModelHasRealXHighEffort<TApi extends Api>(model: ApiModel<TApi
 	return false;
 }
 
-function applyGeneratedModelPolicy(model: ApiModel<Api>): void {
+function applyGeneratedModelPolicy(model: ApiModel<Api>, parsedModel: ParsedModel): void {
 	applyOpenAIModelPricing(model);
 	applyAnthropicModelPricing(model);
 	const copilotLimits = model.provider === "github-copilot" ? COPILOT_GENERATED_LIMITS[model.id] : undefined;
@@ -689,7 +744,6 @@ function applyGeneratedModelPolicy(model: ApiModel<Api>): void {
 			requiresReasoningContentForToolCalls: true,
 		};
 	}
-	const parsedModel = parseKnownModel(model.id);
 	const applyPatchToolType = inferGeneratedApplyPatchToolType(model, parsedModel);
 	if (applyPatchToolType) {
 		model.applyPatchToolType = applyPatchToolType;
@@ -824,17 +878,18 @@ function applyGeneratedModelPolicy(model: ApiModel<Api>): void {
 	// Google Gemini 4 Argon supports up to 65,536 output tokens across provider
 	// aliases. Strip catalog provider prefixes and OpenRouter's batch suffix.
 	// https://ai.google.dev/gemini-api/docs/models/gemini-4-argon
-	const canonicalId = model.id
+	const canonicalId = getCanonicalModelId(model.id)
 		.toLowerCase()
-		.split("/")
-		.at(-1)
-		?.replace(/:batch$/, "");
+		.replace(/:batch$/, "");
 	if (canonicalId === "gemini-4-argon") {
 		model.maxTokens = Math.min(model.maxTokens, 65_536);
 	}
 }
 
 function scrubGeneratedModelName(name: string): string {
+	if (!name.includes("Claude") && !name.includes("claude") && !name.includes("Codex") && !name.includes("codex")) {
+		return name;
+	}
 	return name
 		.replaceAll("Claude", "Anthropic")
 		.replaceAll("claude", "anthropic")
@@ -966,14 +1021,18 @@ function inferDefaultEffort<TApi extends Api>(model: ApiModel<TApi>, parsedModel
 	return undefined;
 }
 
-function inferModelThinking<TApi extends Api>(model: ApiModel<TApi>): ThinkingConfig {
+function inferModelThinking<TApi extends Api>(
+	model: ApiModel<TApi>,
+	precomputedParsedModel?: ParsedModel,
+	precomputedOpenAIReasoningControl?: OpenAIReasoningControl,
+): ThinkingConfig {
 	if (getMiniMaxThinkingMode(model) === "toggle") {
 		// The existing persisted effort value represents the single enabled state;
 		// UI consumers label it "on", and transports send no effort or budget.
 		return { mode: "effort", minLevel: Effort.High, maxLevel: Effort.High };
 	}
-	const parsedModel = parseKnownModel(model.id);
-	const efforts = inferSupportedEfforts(parsedModel, model);
+	const parsedModel = precomputedParsedModel ?? parseKnownModel(model.id);
+	const efforts = inferSupportedEfforts(parsedModel, model, precomputedOpenAIReasoningControl);
 	const minLevel = efforts[0];
 	const maxLevel = efforts.at(-1);
 	if (!minLevel || !maxLevel) {
@@ -991,8 +1050,7 @@ function inferModelThinking<TApi extends Api>(model: ApiModel<TApi>): ThinkingCo
 	// Encode explicit levels only when the inferred set has gaps the min..max range cannot represent.
 	const minIndex = THINKING_EFFORTS.indexOf(minLevel);
 	const maxIndex = THINKING_EFFORTS.indexOf(maxLevel);
-	const expandedRange = THINKING_EFFORTS.slice(minIndex, maxIndex + 1);
-	if (expandedRange.length !== efforts.length) {
+	if (maxIndex - minIndex + 1 !== efforts.length) {
 		config.levels = efforts;
 	}
 	return config;
@@ -1035,7 +1093,11 @@ function expandEffortRange(thinking: ThinkingConfig): readonly Effort[] {
 	return THINKING_EFFORTS.slice(minIndex, maxIndex + 1);
 }
 
-function inferSupportedEfforts<TApi extends Api>(parsedModel: ParsedModel, model: ApiModel<TApi>): readonly Effort[] {
+function inferSupportedEfforts<TApi extends Api>(
+	parsedModel: ParsedModel,
+	model: ApiModel<TApi>,
+	precomputedOpenAIReasoningControl?: OpenAIReasoningControl,
+): readonly Effort[] {
 	const grokGeneration = parseDirectXaiReasoningEffortGeneration(model);
 	if (grokGeneration !== undefined) {
 		if (grokGeneration.major === 4 && grokGeneration.minor >= 6 && !GROK_4_20_REASONING_MODEL_IDS.has(model.id)) {
@@ -1069,9 +1131,9 @@ function inferSupportedEfforts<TApi extends Api>(parsedModel: ParsedModel, model
 		case "gemini":
 			return inferGeminiSupportedEfforts(parsedModel);
 		case "anthropic":
-			return inferAnthropicSupportedEfforts(parsedModel, model);
+			return inferAnthropicSupportedEfforts(parsedModel, model, precomputedOpenAIReasoningControl);
 		case "unknown":
-			return inferFallbackEfforts(model);
+			return inferFallbackEfforts(model, precomputedOpenAIReasoningControl);
 	}
 }
 
@@ -1106,6 +1168,7 @@ function inferGeminiSupportedEfforts(model: GeminiModel): readonly Effort[] {
 function inferAnthropicSupportedEfforts<TApi extends Api>(
 	parsedModel: AnthropicModel,
 	model: ApiModel<TApi>,
+	precomputedOpenAIReasoningControl?: OpenAIReasoningControl,
 ): readonly Effort[] {
 	if (
 		(model.api === "anthropic-messages" || model.api === "bedrock-converse-stream") &&
@@ -1138,15 +1201,18 @@ function inferAnthropicSupportedEfforts<TApi extends Api>(
 		}
 		return DEFAULT_REASONING_EFFORTS;
 	}
-	return inferFallbackEfforts(model);
+	return inferFallbackEfforts(model, precomputedOpenAIReasoningControl);
 }
 
-function inferFallbackEfforts<TApi extends Api>(model: ApiModel<TApi>): readonly Effort[] {
+function inferFallbackEfforts<TApi extends Api>(
+	model: ApiModel<TApi>,
+	precomputedOpenAIReasoningControl?: OpenAIReasoningControl,
+): readonly Effort[] {
 	// Meta documents Muse Spark 1.2 as accepting the full minimal..xhigh
 	// reasoning range. Keep that capability provider-independent so runtime
 	// model discovery/merge cannot downgrade the bundled OpenRouter entry to
 	// the generic openai-completions ceiling of `high`.
-	if (model.id.split("/").at(-1)?.toLowerCase() === "muse-spark-1.2") {
+	if (getCanonicalModelId(model.id).toLowerCase() === "muse-spark-1.2") {
 		return DEFAULT_REASONING_EFFORTS_WITH_XHIGH;
 	}
 	if (model.api === "anthropic-messages") {
@@ -1162,7 +1228,8 @@ function inferFallbackEfforts<TApi extends Api>(model: ApiModel<TApi>): readonly
 		if (model.provider === "omlx") {
 			return [Effort.Low, Effort.Medium, Effort.High];
 		}
-		const compat = resolveOpenAICompat(model as ApiModel<"openai-completions">);
+		const compat =
+			precomputedOpenAIReasoningControl ?? resolveOpenAIReasoningControl(model as ApiModel<"openai-completions">);
 		if (compat.thinkingFormat === "openai" && compat.supportsReasoningEffort) {
 			return DEFAULT_REASONING_EFFORTS_WITH_XHIGH;
 		}
@@ -1181,7 +1248,6 @@ function inferThinkingControlMode<TApi extends Api>(
 ): ThinkingConfig["mode"] {
 	switch (model.api) {
 		case "google-generative-ai":
-		case "google-gemini-cli":
 		case "google-vertex":
 			return parsedModel.family === "gemini" && semverGte(parsedModel.version, "3.0") ? "google-level" : "budget";
 
@@ -1226,6 +1292,7 @@ function parseKnownModel(modelId: string): ParsedModel {
 
 const GEMINI_SUFFIX = "-preview";
 function parseGeminiModel(modelId: string): GeminiModel | null {
+	if (!modelId.includes("gemini-")) return null;
 	if (modelId.endsWith(GEMINI_SUFFIX)) {
 		modelId = modelId.slice(0, -GEMINI_SUFFIX.length);
 	}
@@ -1241,6 +1308,7 @@ function parseGeminiModel(modelId: string): GeminiModel | null {
 }
 
 function parseAnthropicModel(modelId: string): AnthropicModel | null {
+	if (!modelId.includes("claude-")) return null;
 	const match = /claude-(opus|sonnet|fable|haiku)-(\d{1,2}(?:[.-]\d{1,2}){0,2})\b/.exec(modelId);
 	if (!match) {
 		return null;
@@ -1267,6 +1335,7 @@ export function getAnthropicModelFamily(
 }
 
 function parseOpenAIModel(modelId: string): OpenAIModel | null {
+	if (!modelId.includes("gpt-")) return null;
 	const match =
 		/gpt-(\d+(?:\.\d+){0,2})(?:-(astra|codex-spark|codex-mini|codex-max|codex|luna|mini|max|nano|sol|terra))?$/.exec(
 			modelId,

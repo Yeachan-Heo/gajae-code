@@ -107,6 +107,20 @@ function keyCheckCode(error: ProviderApiKeyCheckError): AuthorizationKeyCheckCod
 	}
 }
 
+/**
+ * Whether the key check's request can carry the key: no control characters and a valid
+ * `Authorization: Bearer` header value. Decided from the key, never from the check's message.
+ */
+function requestCanCarryKey(key: string): boolean {
+	if (/[\x00-\x1f\x7f-\x9f]/u.test(key)) return false;
+	try {
+		new Headers({ authorization: `Bearer ${key}` });
+		return true;
+	} catch {
+		return false;
+	}
+}
+
 /** A stored key failed the provider check; the code is safe to expose on the control protocol. */
 export class AuthorizationKeyRejectedError extends Error {
 	constructor(readonly code: AuthorizationKeyCheckCode) {
@@ -831,9 +845,11 @@ export class AuthorizationControls {
 				try {
 					await validateProviderApiKey(provider, key, { signal: this.#signal });
 				} catch (error) {
-					// Anything else (retirement aborting the check) is not a verdict on the key.
 					if (error instanceof ProviderApiKeyCheckError)
 						throw new AuthorizationKeyRejectedError(keyCheckCode(error));
+					// The check refuses a key no request can carry before sending anything.
+					if (!requestCanCarryKey(key)) throw new AuthorizationKeyRejectedError("invalid_key");
+					// Anything else (retirement aborting the check) is not a verdict on the key.
 					throw new Error("API key check did not complete");
 				}
 				this.#assertCurrent();

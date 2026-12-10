@@ -2,7 +2,7 @@ import * as fs from "node:fs";
 
 import { resolveOAuthStorageProvider } from "@gajae-code/ai/core";
 import { type Component, truncateToWidth, visibleWidth } from "@gajae-code/tui";
-import { formatCount, getProjectDir, logger } from "@gajae-code/utils";
+import { formatCount, formatDuration, getProjectDir, logger } from "@gajae-code/utils";
 import { getShellConfig } from "@gajae-code/utils/shell-config";
 import {
 	type AppKeybinding,
@@ -169,6 +169,224 @@ export function getAvailableActionHints(
 	return selected;
 }
 
+type ResolvedStatusSettings = Required<
+	Pick<StatusLineSettings, "leftSegments" | "rightSegments" | "separator" | "segmentOptions">
+> &
+	StatusLineSettings & {
+		readonly hasModel: boolean;
+		readonly hasMode: boolean;
+		readonly hasPath: boolean;
+		readonly hasGit: boolean;
+		readonly hasPr: boolean;
+		readonly hasJobs: boolean;
+		readonly hasTokenRate: boolean;
+		readonly hasCost: boolean;
+		readonly hasTimeSpent: boolean;
+		readonly hasTime: boolean;
+		readonly hasSession: boolean;
+		readonly hasSessionName: boolean;
+		readonly hasCommand: boolean;
+		readonly hasContextPct: boolean;
+		readonly hasContextTotal: boolean;
+		readonly needsContext: boolean;
+		readonly needsUsageStats: boolean;
+	};
+
+interface StatusRenderSnapshot {
+	readonly width: number;
+	readonly maxRows: number;
+	readonly settingsSource: StatusLineSettings;
+	readonly focusDomain: FocusDomain;
+	readonly version: string | undefined;
+	readonly projectDir: string | undefined;
+	readonly branch: string | null;
+	readonly gitStaged: number | undefined;
+	readonly gitUnstaged: number | undefined;
+	readonly gitUntracked: number | undefined;
+	readonly prNumber: number | undefined;
+	readonly prUrl: string | undefined;
+	readonly modelRef: unknown;
+	readonly modelId: string | undefined;
+	readonly modelName: string | undefined;
+	readonly modelProvider: string | undefined;
+	readonly modelBaseUrl: string | undefined;
+	readonly modelContextWindow: number | undefined;
+	readonly modelThinking: unknown;
+	readonly thinkingLevel: unknown;
+	readonly isFastMode: boolean;
+	readonly unavailableProfile: string | undefined;
+	readonly contextPercent: number | null;
+	readonly contextWindow: number;
+	readonly inputTokens: number;
+	readonly outputTokens: number;
+	readonly cacheReadTokens: number;
+	readonly cacheWriteTokens: number;
+	readonly premiumRequests: number;
+	readonly cost: number;
+	readonly tokensPerSecondKey: string | null;
+	readonly isUsingOAuth: boolean;
+	readonly usage: SegmentContext["usage"];
+	readonly planEnabled: boolean;
+	readonly planPaused: boolean;
+	readonly goalEnabled: boolean;
+	readonly goalPaused: boolean;
+	readonly goalStatus: string | undefined;
+	readonly goalTokensUsed: number | undefined;
+	readonly goalStatusInFooter: boolean;
+	readonly autoCompactEnabled: boolean;
+	readonly subagentCount: number;
+	readonly jobsRef: JobsSnapshot;
+	readonly jobsActiveMonitorCount: number;
+	readonly jobsActiveCronCount: number;
+	readonly jobsWorstState: JobsSnapshot["worstState"];
+	readonly jobsFoldedCount: number;
+	readonly sessionStartTime: number;
+	readonly sessionName: string | undefined;
+	readonly sessionId: string | undefined;
+	readonly runningBackgroundJobs: number;
+	readonly commandKey: string | undefined;
+	readonly commandOutput: string | null;
+	readonly commandFailed: boolean;
+	readonly commandPending: boolean;
+	readonly timeSpentFormatted: string;
+	readonly timeBucket: number;
+	readonly themeRef: unknown;
+	readonly bgAnsi: string;
+	readonly fgAnsi: string;
+	readonly sepAnsi: string;
+	readonly borderFgAnsi: string;
+	readonly boxRoundHorizontal: string;
+	readonly sepLeft: string;
+	readonly sepRight: string;
+	readonly sepCapLeft: string | undefined;
+	readonly sepCapRight: string | undefined;
+	readonly sepCapUseBgAsFg: boolean | undefined;
+	readonly themeSepDot: string;
+	readonly actionHints: readonly StatusLineActionHint[];
+}
+
+interface PreparedStatusInputs {
+	readonly effectiveSettings: ResolvedStatusSettings;
+	readonly snapshot: StatusRenderSnapshot;
+	readonly aggregateUsageStats: {
+		input: number;
+		output: number;
+		cacheRead: number;
+		cacheWrite: number;
+		premiumRequests: number;
+		cost: number;
+	};
+	readonly tokensPerSecond: number | null;
+	readonly gitStatus: { staged: number; unstaged: number; untracked: number } | null;
+	readonly pr: { number: number; url: string } | null;
+	readonly command: SegmentContext["command"];
+	readonly separatorDef: SeparatorDef;
+}
+
+const EMPTY_ACTION_HINTS: readonly StatusLineActionHint[] = [];
+const EMPTY_USAGE_STATISTICS = {
+	input: 0,
+	output: 0,
+	cacheRead: 0,
+	cacheWrite: 0,
+	premiumRequests: 0,
+	cost: 0,
+};
+
+function sameActionHints(a: readonly StatusLineActionHint[], b: readonly StatusLineActionHint[]): boolean {
+	if (a === b) return true;
+	if (a.length !== b.length) return false;
+	for (let i = 0; i < a.length; i += 1) {
+		if (a[i]?.id !== b[i]?.id || a[i]?.content !== b[i]?.content) return false;
+	}
+	return true;
+}
+
+function sameStatusSnapshot(a: StatusRenderSnapshot, b: StatusRenderSnapshot): boolean {
+	return (
+		a.width === b.width &&
+		a.maxRows === b.maxRows &&
+		a.settingsSource === b.settingsSource &&
+		a.focusDomain === b.focusDomain &&
+		a.version === b.version &&
+		a.projectDir === b.projectDir &&
+		a.branch === b.branch &&
+		a.gitStaged === b.gitStaged &&
+		a.gitUnstaged === b.gitUnstaged &&
+		a.gitUntracked === b.gitUntracked &&
+		a.prNumber === b.prNumber &&
+		a.prUrl === b.prUrl &&
+		a.modelRef === b.modelRef &&
+		a.modelId === b.modelId &&
+		a.modelName === b.modelName &&
+		a.modelProvider === b.modelProvider &&
+		a.modelBaseUrl === b.modelBaseUrl &&
+		a.modelContextWindow === b.modelContextWindow &&
+		a.modelThinking === b.modelThinking &&
+		a.thinkingLevel === b.thinkingLevel &&
+		a.isFastMode === b.isFastMode &&
+		a.unavailableProfile === b.unavailableProfile &&
+		a.contextPercent === b.contextPercent &&
+		a.contextWindow === b.contextWindow &&
+		a.inputTokens === b.inputTokens &&
+		a.outputTokens === b.outputTokens &&
+		a.cacheReadTokens === b.cacheReadTokens &&
+		a.cacheWriteTokens === b.cacheWriteTokens &&
+		a.premiumRequests === b.premiumRequests &&
+		a.cost === b.cost &&
+		a.tokensPerSecondKey === b.tokensPerSecondKey &&
+		a.isUsingOAuth === b.isUsingOAuth &&
+		a.usage === b.usage &&
+		a.planEnabled === b.planEnabled &&
+		a.planPaused === b.planPaused &&
+		a.goalEnabled === b.goalEnabled &&
+		a.goalPaused === b.goalPaused &&
+		a.goalStatus === b.goalStatus &&
+		a.goalTokensUsed === b.goalTokensUsed &&
+		a.goalStatusInFooter === b.goalStatusInFooter &&
+		a.autoCompactEnabled === b.autoCompactEnabled &&
+		a.subagentCount === b.subagentCount &&
+		a.jobsRef === b.jobsRef &&
+		a.jobsActiveMonitorCount === b.jobsActiveMonitorCount &&
+		a.jobsActiveCronCount === b.jobsActiveCronCount &&
+		a.jobsWorstState === b.jobsWorstState &&
+		a.jobsFoldedCount === b.jobsFoldedCount &&
+		a.sessionStartTime === b.sessionStartTime &&
+		a.sessionName === b.sessionName &&
+		a.sessionId === b.sessionId &&
+		a.runningBackgroundJobs === b.runningBackgroundJobs &&
+		a.commandKey === b.commandKey &&
+		a.commandOutput === b.commandOutput &&
+		a.commandFailed === b.commandFailed &&
+		a.commandPending === b.commandPending &&
+		a.timeSpentFormatted === b.timeSpentFormatted &&
+		a.timeBucket === b.timeBucket &&
+		a.themeRef === b.themeRef &&
+		a.bgAnsi === b.bgAnsi &&
+		a.fgAnsi === b.fgAnsi &&
+		a.sepAnsi === b.sepAnsi &&
+		a.borderFgAnsi === b.borderFgAnsi &&
+		a.boxRoundHorizontal === b.boxRoundHorizontal &&
+		a.sepLeft === b.sepLeft &&
+		a.sepRight === b.sepRight &&
+		a.sepCapLeft === b.sepCapLeft &&
+		a.sepCapRight === b.sepCapRight &&
+		a.sepCapUseBgAsFg === b.sepCapUseBgAsFg &&
+		a.themeSepDot === b.themeSepDot &&
+		sameActionHints(a.actionHints, b.actionHints)
+	);
+}
+
+function countFoldedBackgroundJobs(jobs: JobsSnapshot): number {
+	const folded = jobs.foldedJobs;
+	if (!folded || folded.length === 0) return 0;
+	let count = 0;
+	for (let i = 0; i < folded.length; i += 1) {
+		if (folded[i]?.backgrounded) count += 1;
+	}
+	return count;
+}
+
 interface CollectedStatusSegments {
 	ctx: SegmentContext;
 	separatorDef: SeparatorDef;
@@ -219,12 +437,9 @@ export class StatusLineComponent implements Component {
 	#focusDomain: FocusDomain;
 	#keyDisplayContext: KeyDisplayContext | undefined;
 
-	#resolvedSettingsCache:
-		| (Required<Pick<StatusLineSettings, "leftSegments" | "rightSegments" | "separator" | "segmentOptions">> &
-				StatusLineSettings)
-		| undefined;
-	#resolvedSettingsFingerprint: string | undefined;
-	#renderedRowsCache: { key: string; rows: string[] } | undefined;
+	#resolvedSettingsCache: ResolvedStatusSettings | undefined;
+	#resolvedSettingsSource: StatusLineSettings | undefined;
+	#renderedRowsCache: { snapshot: StatusRenderSnapshot; rows: string[] } | undefined;
 	#renderedRowsCacheHits = 0;
 	#renderedRowsCacheMisses = 0;
 
@@ -536,6 +751,13 @@ export class StatusLineComponent implements Component {
 		this.#invalidateGitCaches();
 	}
 
+	/** Drop cached rendered rows and resolved settings without wiping the 1s git branch TTL cache. */
+	invalidateRenderCache(): void {
+		this.#renderedRowsCache = undefined;
+		this.#resolvedSettingsCache = undefined;
+		this.#resolvedSettingsSource = undefined;
+	}
+
 	#invalidateGitCaches(): void {
 		this.#cachedBranch = undefined;
 		this.#cachedBranchRepoId = undefined;
@@ -545,13 +767,11 @@ export class StatusLineComponent implements Component {
 		this.#branchInFlight = false;
 		this.#renderedRowsCache = undefined;
 	}
-	#getCurrentBranch(): string | null {
-		const now = Date.now();
-		const projectDir = getProjectDir();
+	#getCurrentBranch(now = Date.now(), projectDir = getProjectDir()): string | null {
 		const withinTtl =
 			this.#cachedBranch !== undefined &&
 			this.#branchProjectDir === projectDir &&
-			Date.now() - this.#branchLastFetch < 1000;
+			now - this.#branchLastFetch < 1000;
 		if (withinTtl || this.#branchInFlight) {
 			return this.#cachedBranch ?? null;
 		}
@@ -574,11 +794,11 @@ export class StatusLineComponent implements Component {
 		}
 	}
 
-	#isDefaultBranch(branch: string): boolean {
+	#isDefaultBranch(branch: string, projectDir = getProjectDir()): boolean {
 		if (this.#defaultBranch === undefined) {
 			this.#defaultBranch = "main";
 			(async () => {
-				const resolved = await git.branch.default(getProjectDir());
+				const resolved = await git.branch.default(projectDir);
 				if (resolved) {
 					this.#defaultBranch = resolved;
 					if (this.#onBranchChange) {
@@ -590,8 +810,11 @@ export class StatusLineComponent implements Component {
 		return branch === this.#defaultBranch;
 	}
 
-	#getGitStatus(): { staged: number; unstaged: number; untracked: number } | null {
-		if (this.#gitStatusInFlight || Date.now() - this.#gitStatusLastFetch < 1000) {
+	#getGitStatus(
+		now = Date.now(),
+		projectDir = getProjectDir(),
+	): { staged: number; unstaged: number; untracked: number } | null {
+		if (this.#gitStatusInFlight || now - this.#gitStatusLastFetch < 1000) {
 			return this.#cachedGitStatus;
 		}
 
@@ -599,7 +822,7 @@ export class StatusLineComponent implements Component {
 
 		(async () => {
 			try {
-				this.#cachedGitStatus = await git.status.summary(getProjectDir());
+				this.#cachedGitStatus = await git.status.summary(projectDir);
 			} catch {
 				this.#cachedGitStatus = null;
 			} finally {
@@ -611,8 +834,8 @@ export class StatusLineComponent implements Component {
 		return this.#cachedGitStatus;
 	}
 
-	#lookupPr(): { number: number; url: string } | null {
-		const branch = this.#getCurrentBranch();
+	#lookupPr(now = Date.now(), projectDir = getProjectDir()): { number: number; url: string } | null {
+		const branch = this.#getCurrentBranch(now, projectDir);
 		const currentContext = branch ? createPrCacheContext(branch, this.#cachedBranchRepoId ?? null) : null;
 
 		if (canReuseCachedPr(this.#cachedPr, this.#cachedPrContext, currentContext)) {
@@ -622,7 +845,7 @@ export class StatusLineComponent implements Component {
 		const stalePr = this.#cachedPr;
 
 		// Don't look up if no branch, detached HEAD, default branch, or already in flight
-		if (!branch || branch === "detached" || this.#isDefaultBranch(branch) || this.#prLookupInFlight) {
+		if (!branch || branch === "detached" || this.#isDefaultBranch(branch, projectDir) || this.#prLookupInFlight) {
 			return stalePr ?? null;
 		}
 
@@ -661,7 +884,7 @@ export class StatusLineComponent implements Component {
 		return stalePr ?? null;
 	}
 
-	#getTokensPerSecond(): number | null {
+	#getTokensPerSecond(now = Date.now()): number | null {
 		let lastAssistantTimestamp: number | null = null;
 		for (let i = this.session.state.messages.length - 1; i >= 0; i--) {
 			const message = this.session.state.messages[i];
@@ -677,7 +900,7 @@ export class StatusLineComponent implements Component {
 			return null;
 		}
 
-		const rate = calculateTokensPerSecond(this.session.state.messages, this.session.isStreaming);
+		const rate = calculateTokensPerSecond(this.session.state.messages, this.session.isStreaming, now);
 		if (rate !== null) {
 			this.#lastTokensPerSecond = rate;
 			this.#lastTokensPerSecondTimestamp = lastAssistantTimestamp;
@@ -881,103 +1104,37 @@ export class StatusLineComponent implements Component {
 		this.#cachedUsage = this.#normalizeUsageReports(this.#cachedUsageReports, activeProvider, activeCodexAccountId);
 	}
 
-	#buildSegmentContext(
-		width: number,
-		effectiveSettings: Required<
-			Pick<StatusLineSettings, "leftSegments" | "rightSegments" | "separator" | "segmentOptions">
-		> &
-			StatusLineSettings,
-		previewOnly = false,
-	): SegmentContext {
-		const state = this.session.state;
-
-		this.#syncCachedUsageForActiveProvider();
-		if (!previewOnly) this.refreshUsageInBackground();
-
-		// Get usage statistics
-		const aggregateUsageStats = this.session.sessionManager?.getUsageStatistics() ?? {
-			input: 0,
-			output: 0,
-			cacheRead: 0,
-			cacheWrite: 0,
-			premiumRequests: 0,
-			cost: 0,
-		};
-		const usageStats = {
-			...aggregateUsageStats,
-			tokensPerSecond: this.#getTokensPerSecond(),
-		};
-
-		const contextUsage = this.session.getContextUsage?.();
-		const contextWindow = contextUsage?.contextWindow ?? state.model?.contextWindow ?? 0;
-		const contextPercent = contextUsage?.percent ?? null;
-		// Suppress the inline model percentage when a standalone context_pct
-		// segment is also rendered, so the value is not shown twice.
-		const contextPctSegmentActive =
-			effectiveSettings.leftSegments.includes("context_pct") ||
-			effectiveSettings.rightSegments.includes("context_pct");
-		// Never spawn a gh lookup when no pr segment is rendered; the pr segment
-		// treats a null value as hidden, so gating here is behavior-identical.
-		const prSegmentActive =
-			effectiveSettings.leftSegments.includes("pr") || effectiveSettings.rightSegments.includes("pr");
-		const gitSegmentActive =
-			effectiveSettings.leftSegments.includes("git") || effectiveSettings.rightSegments.includes("git");
-		const commandSegmentActive =
-			effectiveSettings.leftSegments.includes("command") || effectiveSettings.rightSegments.includes("command");
-		const commandOptions = commandSegmentActive ? this.#trustedCommandOptions() : undefined;
-		let commandKey: string | undefined = this.#commandConfigKey;
-		if (!previewOnly) {
-			if (commandOptions) {
-				commandKey = this.#refreshCommandInBackground(commandOptions);
-			} else {
-				this.#disableCommandSegment();
-				commandKey = undefined;
-			}
-		}
-
+	#buildSegmentContextFromPrepared(width: number, prepared: PreparedStatusInputs): SegmentContext {
+		const { effectiveSettings, snapshot, aggregateUsageStats, tokensPerSecond, gitStatus, pr, command } = prepared;
 		return {
 			session: this.session,
 			width,
 			options: effectiveSettings.segmentOptions ?? {},
 			planMode: this.#planModeStatus,
 			goalMode: this.#goalModeStatus,
-			usageStats,
-			contextPercent,
-			contextWindow,
-			contextPctSegmentActive,
+			usageStats: {
+				...aggregateUsageStats,
+				tokensPerSecond,
+			},
+			contextPercent: snapshot.contextPercent,
+			contextWindow: snapshot.contextWindow,
+			contextPctSegmentActive: effectiveSettings.hasContextPct,
 			autoCompactEnabled: this.#autoCompactEnabled,
 			subagentCount: this.#subagentCount,
 			jobs: this.#jobs,
 			sessionStartTime: this.#sessionStartTime,
 			git: {
-				branch: this.#getCurrentBranch(),
-				status: gitSegmentActive ? this.#getGitStatus() : null,
-				pr: prSegmentActive ? (previewOnly ? (this.#cachedPr ?? null) : this.#lookupPr()) : null,
+				branch: snapshot.branch,
+				status: gitStatus,
+				pr,
 			},
 			usage: this.#cachedUsage,
-			command:
-				commandSegmentActive && (previewOnly || commandKey !== undefined)
-					? {
-							output: this.#commandOutput,
-							failed: this.#commandFailed,
-							pending: previewOnly
-								? this.#commandOutput === null && !this.#commandFailed
-								: this.#commandInFlightKey === commandKey,
-						}
-					: undefined,
+			command,
 		};
 	}
 
-	#settingsFingerprint(): string {
-		return JSON.stringify(this.#settings);
-	}
-
-	#resolveSettings(): Required<
-		Pick<StatusLineSettings, "leftSegments" | "rightSegments" | "separator" | "segmentOptions">
-	> &
-		StatusLineSettings {
-		const fingerprint = this.#settingsFingerprint();
-		if (this.#resolvedSettingsCache && this.#resolvedSettingsFingerprint === fingerprint) {
+	#resolveSettings(previewOnly = false): ResolvedStatusSettings {
+		if (!previewOnly && this.#resolvedSettingsCache && this.#resolvedSettingsSource === this.#settings) {
 			return this.#resolvedSettingsCache;
 		}
 
@@ -1005,15 +1162,248 @@ export class StatusLineComponent implements Component {
 			? (this.#settings.rightSegments ?? presetDef.rightSegments)
 			: presetDef.rightSegments;
 
-		this.#resolvedSettingsFingerprint = fingerprint;
-		this.#resolvedSettingsCache = {
+		const hasSegment = (id: StatusLineSegmentId): boolean => leftSegments.includes(id) || rightSegments.includes(id);
+		const hasModel = hasSegment("model");
+		const hasMode = hasSegment("mode");
+		const hasPath = hasSegment("path");
+		const hasGit = hasSegment("git");
+		const hasPr = hasSegment("pr");
+		const hasJobs = hasSegment("jobs");
+		const hasTokenRate = hasSegment("token_rate");
+		const hasCost = hasSegment("cost");
+		const hasTimeSpent = hasSegment("time_spent");
+		const hasTime = hasSegment("time");
+		const hasSession = hasSegment("session");
+		const hasSessionName = hasSegment("session_name");
+		const hasCommand = hasSegment("command");
+		const hasContextPct = hasSegment("context_pct");
+		const hasContextTotal = hasSegment("context_total");
+		const needsContext =
+			hasContextPct ||
+			hasContextTotal ||
+			(hasModel && mergedSegmentOptions.model?.showContextPercent !== false && !hasContextPct);
+		const needsUsageStats =
+			hasTokenRate ||
+			hasCost ||
+			hasSegment("token_in") ||
+			hasSegment("token_out") ||
+			hasSegment("token_total") ||
+			hasSegment("cache_read") ||
+			hasSegment("cache_write");
+
+		const resolved: ResolvedStatusSettings = {
 			...this.#settings,
 			leftSegments,
 			rightSegments,
 			separator: this.#settings.separator ?? presetDef.separator,
 			segmentOptions: mergedSegmentOptions,
+			hasModel,
+			hasMode,
+			hasPath,
+			hasGit,
+			hasPr,
+			hasJobs,
+			hasTokenRate,
+			hasCost,
+			hasTimeSpent,
+			hasTime,
+			hasSession,
+			hasSessionName,
+			hasCommand,
+			hasContextPct,
+			hasContextTotal,
+			needsContext,
+			needsUsageStats,
 		};
-		return this.#resolvedSettingsCache;
+
+		if (!previewOnly) {
+			this.#resolvedSettingsSource = this.#settings;
+			this.#resolvedSettingsCache = resolved;
+		}
+		return resolved;
+	}
+
+	#prepareStatusInputs(
+		width: number,
+		maxRows: number,
+		effectiveSettings: ResolvedStatusSettings,
+		previewOnly: boolean,
+	): PreparedStatusInputs {
+		const now = Date.now();
+		const state = this.session.state;
+
+		this.#syncCachedUsageForActiveProvider();
+		if (!previewOnly) this.refreshUsageInBackground();
+
+		const model = state.model;
+		const projectDir =
+			effectiveSettings.hasGit || effectiveSettings.hasPr || effectiveSettings.hasPath ? getProjectDir() : undefined;
+		const branch =
+			effectiveSettings.hasGit || effectiveSettings.hasPr ? this.#getCurrentBranch(now, projectDir) : null;
+		const gitStatus = effectiveSettings.hasGit ? this.#getGitStatus(now, projectDir) : null;
+		const pr = effectiveSettings.hasPr
+			? previewOnly
+				? (this.#cachedPr ?? null)
+				: this.#lookupPr(now, projectDir)
+			: null;
+
+		const aggregateUsageStats = effectiveSettings.needsUsageStats
+			? (this.session.sessionManager?.getUsageStatistics() ?? EMPTY_USAGE_STATISTICS)
+			: EMPTY_USAGE_STATISTICS;
+		const tokensPerSecond = effectiveSettings.hasTokenRate ? this.#getTokensPerSecond(now) : null;
+		const contextUsage = effectiveSettings.needsContext ? this.session.getContextUsage?.() : undefined;
+
+		let commandKey: string | undefined = this.#commandConfigKey;
+		if (!previewOnly) {
+			if (effectiveSettings.hasCommand) {
+				const commandOptions = this.#trustedCommandOptions();
+				if (commandOptions) {
+					commandKey = this.#refreshCommandInBackground(commandOptions);
+				} else {
+					this.#disableCommandSegment();
+					commandKey = undefined;
+				}
+			} else if (this.#commandConfigKey !== undefined) {
+				this.#disableCommandSegment();
+				commandKey = undefined;
+			}
+		}
+		const commandActive = effectiveSettings.hasCommand && (previewOnly || commandKey !== undefined);
+		const commandOutput = commandActive ? this.#commandOutput : null;
+		const commandFailed = commandActive ? this.#commandFailed : false;
+		const commandPending = commandActive
+			? previewOnly
+				? this.#commandOutput === null && !this.#commandFailed
+				: this.#commandInFlightKey === commandKey
+			: false;
+
+		const goalEnabled = Boolean(this.#goalModeStatus?.enabled);
+		const goalPaused = Boolean(this.#goalModeStatus?.paused);
+		const goalActive = effectiveSettings.hasMode && (goalEnabled || goalPaused);
+		const goal = goalActive ? this.session.getGoalModeState?.()?.goal : undefined;
+		const goalStatusInFooter =
+			goalActive && goal ? this.session.settings?.get?.("goal.statusInFooter") === true : false;
+
+		let runningBackgroundJobs = 0;
+		const runningJobs = this.session.getAsyncJobSnapshot?.()?.running;
+		if (runningJobs) {
+			for (let i = 0; i < runningJobs.length; i += 1) {
+				if (runningJobs[i]?.metadata?.monitor !== true) runningBackgroundJobs += 1;
+			}
+		}
+
+		const jobs = this.#jobs;
+		let timeBucket = 0;
+		if (effectiveSettings.hasTime) {
+			const currentTime = new Date(now);
+			timeBucket = effectiveSettings.segmentOptions.time?.showSeconds
+				? currentTime.getHours() * 3600 + currentTime.getMinutes() * 60 + currentTime.getSeconds()
+				: currentTime.getHours() * 60 + currentTime.getMinutes();
+		}
+
+		const separatorDef = getSeparator(effectiveSettings.separator ?? "powerline-thin", theme);
+		const actionHints =
+			effectiveSettings.showActionHints === false || !this.#actionRegistry || !this.#getKeybindings
+				? EMPTY_ACTION_HINTS
+				: getAvailableActionHints(
+						this.#actionRegistry,
+						this.#getKeybindings,
+						width,
+						this.#focusDomain,
+						this.#keyDisplayContext,
+					);
+
+		const snapshot: StatusRenderSnapshot = {
+			width,
+			maxRows,
+			settingsSource: this.#settings,
+			focusDomain: this.#focusDomain,
+			version: this.#version,
+			projectDir,
+			branch,
+			gitStaged: gitStatus?.staged,
+			gitUnstaged: gitStatus?.unstaged,
+			gitUntracked: gitStatus?.untracked,
+			prNumber: pr?.number,
+			prUrl: pr?.url,
+			modelRef: model,
+			modelId: model?.id,
+			modelName: model?.name,
+			modelProvider: model?.provider,
+			modelBaseUrl: model?.baseUrl,
+			modelContextWindow: model?.contextWindow,
+			modelThinking: model?.thinking,
+			thinkingLevel: state.thinkingLevel,
+			isFastMode: effectiveSettings.hasModel ? Boolean(this.session.isFastModeActive?.()) : false,
+			unavailableProfile: effectiveSettings.hasModel ? this.session.getUnavailableModelProfile?.() : undefined,
+			contextPercent: contextUsage?.percent ?? null,
+			contextWindow: contextUsage?.contextWindow ?? model?.contextWindow ?? 0,
+			inputTokens: aggregateUsageStats.input,
+			outputTokens: aggregateUsageStats.output,
+			cacheReadTokens: aggregateUsageStats.cacheRead,
+			cacheWriteTokens: aggregateUsageStats.cacheWrite,
+			premiumRequests: aggregateUsageStats.premiumRequests,
+			cost: aggregateUsageStats.cost,
+			tokensPerSecondKey: tokensPerSecond ? tokensPerSecond.toFixed(1) : null,
+			isUsingOAuth:
+				effectiveSettings.hasCost && model ? (this.session.modelRegistry?.isUsingOAuth?.(model) ?? false) : false,
+			usage: this.#cachedUsage,
+			planEnabled: Boolean(this.#planModeStatus?.enabled),
+			planPaused: Boolean(this.#planModeStatus?.paused),
+			goalEnabled,
+			goalPaused,
+			goalStatus: goalActive ? (goal?.status ?? (goalPaused ? "paused" : "active")) : undefined,
+			goalTokensUsed: goalStatusInFooter && goal ? goal.tokensUsed : undefined,
+			goalStatusInFooter,
+			autoCompactEnabled: this.#autoCompactEnabled,
+			subagentCount: this.#subagentCount,
+			jobsRef: jobs,
+			jobsActiveMonitorCount: jobs.activeMonitorCount,
+			jobsActiveCronCount: jobs.activeCronCount,
+			jobsWorstState: jobs.worstState,
+			jobsFoldedCount: effectiveSettings.hasMode || effectiveSettings.hasJobs ? countFoldedBackgroundJobs(jobs) : 0,
+			sessionStartTime: this.#sessionStartTime,
+			sessionName:
+				effectiveSettings.sessionAccent !== false || effectiveSettings.hasSessionName
+					? this.session.sessionManager?.getSessionName()
+					: undefined,
+			sessionId: effectiveSettings.hasSession ? this.session.sessionManager?.getSessionId?.() : undefined,
+			runningBackgroundJobs,
+			commandKey,
+			commandOutput,
+			commandFailed,
+			commandPending,
+			timeSpentFormatted: effectiveSettings.hasTimeSpent
+				? now - this.#sessionStartTime < 1000
+					? ""
+					: formatDuration(now - this.#sessionStartTime)
+				: "",
+			timeBucket,
+			themeRef: theme,
+			bgAnsi: theme.getBgAnsi("userMessageBg"),
+			fgAnsi: theme.getFgAnsi("text"),
+			sepAnsi: theme.getFgAnsi("statusLineSep"),
+			borderFgAnsi: theme.getFgAnsi("border"),
+			boxRoundHorizontal: theme.boxRound.horizontal,
+			sepLeft: separatorDef.left,
+			sepRight: separatorDef.right,
+			sepCapLeft: separatorDef.endCaps?.left,
+			sepCapRight: separatorDef.endCaps?.right,
+			sepCapUseBgAsFg: separatorDef.endCaps?.useBgAsFg,
+			themeSepDot: theme.sep.dot,
+			actionHints,
+		};
+
+		return {
+			effectiveSettings,
+			snapshot,
+			aggregateUsageStats,
+			tokensPerSecond,
+			gitStatus,
+			pr,
+			command: commandActive ? { output: commandOutput, failed: commandFailed, pending: commandPending } : undefined,
+			separatorDef,
+		};
 	}
 
 	#groupWidth(parts: string[], capWidth: number, sepWidth: number): number {
@@ -1107,24 +1497,10 @@ export class StatusLineComponent implements Component {
 		return reRendered.content;
 	}
 
-	#collectStatusSegments(
-		width: number,
-		effectiveSettings: Required<
-			Pick<StatusLineSettings, "leftSegments" | "rightSegments" | "separator" | "segmentOptions">
-		> &
-			StatusLineSettings,
-		previewOnly = false,
-	): CollectedStatusSegments {
-		const ctx = this.#buildSegmentContext(width, effectiveSettings, previewOnly);
-		const separatorDef = getSeparator(effectiveSettings.separator ?? "powerline-thin", theme);
-
-		// Use the subtle surface tone (the same elevated background as user-message
-		// bubbles) instead of the heavy `statusLineBg` block, so the rail layers
-		// just above the base background as a quiet zone rather than a solid bar.
-		// Resolving through a semantic slot keeps it correct across every theme.
-		const bgAnsi = theme.getBgAnsi("userMessageBg");
-		const fgAnsi = theme.getFgAnsi("text");
-		const sepAnsi = theme.getFgAnsi("statusLineSep");
+	#collectStatusSegments(width: number, prepared: PreparedStatusInputs): CollectedStatusSegments {
+		const { effectiveSettings, snapshot, separatorDef } = prepared;
+		const ctx = this.#buildSegmentContextFromPrepared(width, prepared);
+		const { bgAnsi, fgAnsi, sepAnsi, actionHints, runningBackgroundJobs } = snapshot;
 
 		const previewHighlightSegment = effectiveSettings.previewHighlightSegment;
 		const previewHighlightStyle = effectiveSettings.previewHighlightStyle ?? "focus";
@@ -1144,16 +1520,6 @@ export class StatusLineComponent implements Component {
 
 		const right: string[] = [];
 		const rightSegIds: (StatusLineSegmentId | null)[] = [];
-		const actionHints =
-			effectiveSettings.showActionHints === false
-				? []
-				: getAvailableActionHints(
-						this.#actionRegistry,
-						this.#getKeybindings,
-						width,
-						this.#focusDomain,
-						this.#keyDisplayContext,
-					);
 		for (const segId of effectiveSettings.rightSegments) {
 			if (segId === "command" && !ctx.command) continue;
 			const rendered = renderSegment(segId, ctx);
@@ -1167,8 +1533,6 @@ export class StatusLineComponent implements Component {
 			rightSegIds.push(null);
 		}
 
-		const runningBackgroundJobs =
-			this.session.getAsyncJobSnapshot()?.running.filter(job => job.metadata?.monitor !== true).length ?? 0;
 		if (runningBackgroundJobs > 0) {
 			const icon = theme.icon.agents ? `${theme.icon.agents} ` : "";
 			const label = `${formatCount("job", runningBackgroundJobs)} running`;
@@ -1287,7 +1651,12 @@ export class StatusLineComponent implements Component {
 	}
 
 	#buildStatusLine(width: number, precollected?: CollectedStatusSegments): string {
-		const seg = precollected ?? this.#collectStatusSegments(width, this.#resolveSettings());
+		let seg = precollected;
+		if (!seg) {
+			const effectiveSettings = this.#resolveSettings();
+			const prepared = this.#prepareStatusInputs(width, 1, effectiveSettings, false);
+			seg = this.#collectStatusSegments(width, prepared);
+		}
 		const { ctx, separatorDef, bgAnsi, fgAnsi, sepAnsi, previewHighlightSegment, previewHighlightStyle } = seg;
 		const { leftSepWidth, rightSepWidth, leftCapWidth, rightCapWidth } = seg;
 		const topFillWidth = Math.max(0, width);
@@ -1414,50 +1783,23 @@ export class StatusLineComponent implements Component {
 	 * everything fits on one line.
 	 */
 	#buildStatusRows(width: number, maxRows: number, previewOnly = false): string[] {
-		const effectiveSettings = this.#resolveSettings();
-		const seg = this.#collectStatusSegments(width, effectiveSettings, previewOnly);
-		const cacheKey = JSON.stringify({
-			width,
-			maxRows,
-			settings: this.#resolvedSettingsFingerprint,
-			left: seg.left,
-			leftSegIds: seg.leftSegIds,
-			right: seg.right,
-			separator: effectiveSettings.separator,
-			previewHighlightSegment: seg.previewHighlightSegment,
-			sessionAccent: seg.sessionAccent,
-			theme: [seg.bgAnsi, seg.fgAnsi, seg.sepAnsi],
-			rowLayout: {
-				separatorLeft: seg.separatorDef.left,
-				separatorRight: seg.separatorDef.right,
-				separatorEndCapLeft: seg.separatorDef.endCaps?.left,
-				separatorEndCapRight: seg.separatorDef.endCaps?.right,
-				separatorEndCapUseBgAsFg: seg.separatorDef.endCaps?.useBgAsFg,
-				borderFgAnsi: theme.getFgAnsi("border"),
-				boxRoundHorizontal: theme.boxRound.horizontal,
-			},
-			context: [seg.ctx.contextPercent, seg.ctx.contextWindow],
-			usageStats: seg.ctx.usageStats,
-			usage: seg.ctx.usage,
-			git: seg.ctx.git,
-			modes: [seg.ctx.planMode, seg.ctx.goalMode, seg.ctx.autoCompactEnabled],
-			runtime: [seg.ctx.subagentCount, seg.ctx.jobs, seg.ctx.sessionStartTime],
-			sessionName: seg.sessionAccent !== false ? this.session.sessionManager?.getSessionName() : undefined,
-			asyncJobs: this.session
-				.getAsyncJobSnapshot()
-				?.running.filter(job => job.metadata?.monitor !== true)
-				.map(job => job.id ?? job.metadata ?? job)
-				.join(","),
-			version: this.#version,
-		});
-		if (!previewOnly && this.#renderedRowsCache?.key === cacheKey) {
+		const effectiveSettings = this.#resolveSettings(previewOnly);
+		const prepared = this.#prepareStatusInputs(width, maxRows, effectiveSettings, previewOnly);
+		if (
+			!previewOnly &&
+			this.#renderedRowsCache &&
+			sameStatusSnapshot(this.#renderedRowsCache.snapshot, prepared.snapshot)
+		) {
 			this.#renderedRowsCacheHits++;
 			return [...this.#renderedRowsCache.rows];
 		}
 		if (!previewOnly) this.#renderedRowsCacheMisses++;
 
+		const seg = this.#collectStatusSegments(width, prepared);
+		const snapshot = prepared.snapshot;
+
 		if (seg.left.length === 0 && seg.right.length === 0) {
-			if (!previewOnly) this.#renderedRowsCache = { key: cacheKey, rows: [] };
+			if (!previewOnly) this.#renderedRowsCache = { snapshot, rows: [] };
 			return [];
 		}
 
@@ -1535,7 +1877,7 @@ export class StatusLineComponent implements Component {
 			if (dropped > 0) {
 				const priorityRow = this.#priorityRowFor(seg, [], [], topFillWidth);
 				if (priorityRow !== null) {
-					if (!previewOnly) this.#renderedRowsCache = { key: cacheKey, rows: [priorityRow] };
+					if (!previewOnly) this.#renderedRowsCache = { snapshot, rows: [priorityRow] };
 					return [priorityRow];
 				}
 			}
@@ -1575,7 +1917,7 @@ export class StatusLineComponent implements Component {
 			if (packedRows.length === 0 && marker) rows = [marker];
 		}
 
-		if (!previewOnly) this.#renderedRowsCache = { key: cacheKey, rows };
+		if (!previewOnly) this.#renderedRowsCache = { snapshot, rows };
 		return [...rows];
 	}
 
@@ -1698,16 +2040,14 @@ export class StatusLineComponent implements Component {
 	getPreviewPartsForSettings(width: number, previewSettings: StatusLineSettings): StatusLinePreviewParts {
 		const previousSettings = this.#settings;
 		this.#settings = { ...previousSettings, ...previewSettings };
-		this.#resolvedSettingsCache = undefined;
-		this.#resolvedSettingsFingerprint = undefined;
 		try {
-			const seg = this.#collectStatusSegments(width, this.#resolveSettings(), true);
+			const effectiveSettings = this.#resolveSettings(true);
+			const prepared = this.#prepareStatusInputs(width, 1, effectiveSettings, true);
+			const seg = this.#collectStatusSegments(width, prepared);
 			const placed = this.#placePreviewSegments(seg, width);
 			return { ...placed, separator: seg.separatorDef };
 		} finally {
 			this.#settings = previousSettings;
-			this.#resolvedSettingsCache = undefined;
-			this.#resolvedSettingsFingerprint = undefined;
 		}
 	}
 

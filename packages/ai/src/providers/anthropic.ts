@@ -4602,7 +4602,13 @@ export function convertAnthropicMessages(
 ): MessageParam[] {
 	const params: MessageParam[] = [];
 
-	const transformedMessages = transformMessages(messages, model, normalizeToolCallId, options);
+	// Turns kept after a client-written compaction summary carry thinking signed over the
+	// replaced prefix; endpoints that verify signatures reject it, so it is dropped here
+	// rather than after a 400. Endpoints that never sign keep replaying it unchanged.
+	const transformedMessages = transformMessages(messages, model, normalizeToolCallId, {
+		...options,
+		dropPrefixInvalidatedThinking: !isNonSigningAnthropicEndpoint(model),
+	});
 
 	for (let i = 0; i < transformedMessages.length; i++) {
 		const msg = transformedMessages[i];

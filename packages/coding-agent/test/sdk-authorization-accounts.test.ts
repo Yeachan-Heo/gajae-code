@@ -401,14 +401,14 @@ describe("SDK secure-local account and import controls", () => {
 	});
 
 	it("labels a sign-in without an email or organization generically, not by an internal id", async () => {
-		await auth.set("google-gemini-cli", {
+		await auth.set("google", {
 			type: "oauth",
 			access: "secret-gemini-access",
 			refresh: "secret-gemini-refresh",
 			expires: FUTURE,
 			projectId: "internal-project-1234",
 		});
-		const [account] = accounts(await controls.execute("auth.accounts.list", { provider: "google-gemini-cli" }));
+		const [account] = accounts(await controls.execute("auth.accounts.list", { provider: "google" }));
 		expect(account?.label).toBe("Signed-in account");
 	});
 

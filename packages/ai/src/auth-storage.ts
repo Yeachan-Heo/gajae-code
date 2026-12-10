@@ -17,7 +17,6 @@ import { getEnvApiKey } from "./stream";
 import type { Provider } from "./types";
 import {
 	type CredentialRankingStrategy,
-	resolveAntigravityQuotaPool,
 	UsageAuthenticationError,
 	type UsageCredential,
 	type UsageFetchContext,
@@ -470,6 +469,17 @@ export type RemoteOAuthCredential = Omit<OAuthCredential, "refresh"> & {
 	refresh: RemoteRefreshSentinel;
 };
 
+/**
+ * Wire projection of a stored credential for broker clients. The broker keeps the secrets it
+ * refreshes with: the refresh token becomes {@link REMOTE_REFRESH_SENTINEL}, and a DPoP-bound
+ * login's private key and nonce are not sent.
+ */
+function toSnapshotCredential(credential: AuthCredential): SnapshotCredential {
+	if (credential.type === "api_key") return credential;
+	const { dpopKey: _dpopKey, dpopNonce: _dpopNonce, ...rest } = credential;
+	return { ...rest, refresh: REMOTE_REFRESH_SENTINEL };
+}
+
 /** Discriminated credential payload as published by the broker. */
 export type SnapshotCredential = ApiKeyCredential | RemoteOAuthCredential;
 
@@ -497,6 +507,9 @@ export interface AuthCredentialIfAbsentResult {
 	provider: string;
 	entries: StoredAuthCredential[];
 }
+
+/** Outcome of a store's conditional API-key replacement: refused while a sign-in is present. */
+export type ConditionalApiKeyReplaceResult = { replaced: true; entries: StoredAuthCredential[] } | { replaced: false };
 
 export interface AuthCredentialIfAbsentSnapshotResult {
 	inserted: boolean;
@@ -598,6 +611,17 @@ export interface AuthCredentialStore {
 	 * atomically; never updates a row. Absent on remote stores and stores that cannot do this.
 	 */
 	insertAuthCredentialIfProviderEmpty?(provider: string, credential: AuthCredential): AuthCredentialIfAbsentResult;
+	/**
+	 * Replace the provider's credentials with one API key unless an active non-API-key credential
+	 * (a sign-in) exists, checked and written atomically. Absent on remote stores.
+	 */
+	replaceApiKeysIfNoSignIn?(provider: string, credential: ApiKeyCredential): ConditionalApiKeyReplaceResult;
+	/**
+	 * Run `fn` synchronously holding the store's write lock (an immediate transaction that writes
+	 * nothing), so no credential write from any process commits while it runs; an exception from
+	 * `fn` propagates. Absent on remote stores.
+	 */
+	withWriteLock?<T>(fn: () => T): T;
 	/** Soft-deletes every active row of `provider`. Throws when the write fails; a remote store always throws. */
 	deleteAuthCredentialsForProvider(provider: string, disabledCause: string): void;
 	getCache(key: string, options?: { includeExpired?: boolean }): string | null;
@@ -949,10 +973,6 @@ function supportsOAuthUsage(params: UsageFetchParams): boolean {
 	return params.credential.type === "oauth";
 }
 
-function supportsGoogleGeminiCliUsage(params: UsageFetchParams): boolean {
-	return params.credential.type === "oauth" && Boolean(params.credential.accessToken);
-}
-
 function supportsGithubCopilotUsage(params: UsageFetchParams): boolean {
 	if (params.provider !== "github-copilot") return false;
 	if (params.credential.type === "oauth") {
@@ -988,23 +1008,7 @@ const DEFAULT_USAGE_PROVIDER_DESCRIPTORS: readonly UsageProviderDescriptor[] = [
 			return module.kimiUsageProvider;
 		}),
 	},
-	{
-		id: "google-antigravity",
-		supports: supportsProvider("google-antigravity"),
-		load: memoizeUsageProvider(() => {
-			const module = require("./usage/google-antigravity") as { antigravityUsageProvider: UsageProvider };
-			return module.antigravityUsageProvider;
-		}),
-	},
-	{
-		id: "google-gemini-cli",
-		supports: (params: UsageFetchParams) =>
-			params.provider === "google-gemini-cli" && supportsGoogleGeminiCliUsage(params),
-		load: memoizeUsageProvider(() => {
-			const module = require("./usage/gemini") as { googleGeminiCliUsageProvider: UsageProvider };
-			return module.googleGeminiCliUsageProvider;
-		}),
-	},
+
 	{
 		id: "anthropic",
 		supports: (params: UsageFetchParams) => params.provider === "anthropic" && supportsOAuthUsage(params),
@@ -1113,42 +1117,6 @@ const DEFAULT_RANKING_STRATEGIES = new Map<Provider, CredentialRankingStrategy>(
 			windowDefaults: { primaryMs: 5 * 60 * 60 * 1000, secondaryMs: 30 * 24 * 60 * 60 * 1000 },
 		} satisfies CredentialRankingStrategy,
 	],
-	[
-		"google-antigravity",
-		{
-			findWindowLimits(report) {
-				const isUntouchedFiveHour = (limit: UsageLimit): boolean => {
-					const windowId = (limit.window?.id ?? limit.scope.windowId)?.toLowerCase();
-					const used = limit.amount.usedFraction;
-					return windowId === "5h" && typeof used === "number" && Number.isFinite(used) && used === 0;
-				};
-				const fiveHour = report.limits.find(
-					limit => (limit.window?.id ?? limit.scope.windowId)?.toLowerCase() === "5h",
-				);
-				const weekly = report.limits.find(limit => {
-					const windowId = (limit.window?.id ?? limit.scope.windowId)?.toLowerCase();
-					return windowId === "7d" || windowId === "weekly";
-				});
-				const fallback = report.limits[0];
-				const primary = fiveHour ?? weekly ?? fallback;
-				const secondary = weekly ?? fiveHour ?? fallback;
-				// An untouched 5h window in Antigravity reports a sliding `now + 5h`
-				// horizon rather than an active countdown; strip `resetsAt` from that
-				// unstarted horizon so `earliest-reset` drains accounts with actively
-				// ticking windows before starting a fresh account's 5h timer.
-				const normalizeHorizon = (limit: UsageLimit | undefined): UsageLimit | undefined => {
-					if (!limit || !isUntouchedFiveHour(limit) || !limit.window?.resetsAt) return limit;
-					const { resetsAt: _slidingResetAt, ...restWindow } = limit.window;
-					return { ...limit, window: restWindow };
-				};
-				return {
-					primary: normalizeHorizon(primary),
-					secondary: normalizeHorizon(secondary),
-				};
-			},
-			windowDefaults: { primaryMs: 5 * 60 * 60 * 1000, secondaryMs: 7 * 24 * 60 * 60 * 1000 },
-		} satisfies CredentialRankingStrategy,
-	],
 ]);
 
 const USAGE_CACHE_PREFIX = "usage_cache:";
@@ -1162,7 +1130,7 @@ const USAGE_CACHE_PREFIX = "usage_cache:";
  * per-model labels and pool nothing.
  */
 // openai-codex 2: reports carry the ChatGPT workspace id as `orgId`, so cached reports without it are not reused.
-const USAGE_REPORT_SCHEMA_VERSIONS: Readonly<Record<string, number>> = { "google-antigravity": 2, "openai-codex": 2 };
+const USAGE_REPORT_SCHEMA_VERSIONS: Readonly<Record<string, number>> = { "openai-codex": 2 };
 
 function usageReportSchemaTag(provider: string): string {
 	const version = USAGE_REPORT_SCHEMA_VERSIONS[provider];
@@ -1233,12 +1201,6 @@ const OAUTH_REFRESH_SKEW_MS = 60_000;
  * pathological detach-without-reattach loops can't grow memory unboundedly.
  */
 const MAX_PENDING_DISABLED_EVENTS = 32;
-/**
- * Cap on the buffered OAuth warning backlog held while no handler is attached.
- * OAuth warnings (e.g., account suspension risk) are critical for SDK consumers,
- * so this is bounded to prevent unbounded memory growth in edge cases.
- */
-const MAX_PENDING_OAUTH_WARNING_EVENTS = 16;
 /**
  * Cap on how many times an OAuth resolution may reload the credential store and
  * re-resolve after a failed refresh. Each retry exists to recover from a peer
@@ -3089,6 +3051,32 @@ export class AuthStorage {
 	}
 
 	/**
+	 * Reload credentials after asking a snapshot-backed store (the credential broker) for a fresh
+	 * snapshot, so rows another client already stored are seen. For a local store this is `reload()`.
+	 */
+	async reloadFresh(): Promise<void> {
+		await this.#store.refreshSnapshot?.();
+		await this.reload();
+	}
+
+	/**
+	 * Whether the store answers from a snapshot (the credential broker): a key another client stores
+	 * becomes visible only later, and no read or write here is ordered with that client's writes.
+	 */
+	get snapshotBacked(): boolean {
+		return this.#store.refreshSnapshot !== undefined;
+	}
+
+	/**
+	 * Run `fn` synchronously while no credential write can commit, from this or any other process
+	 * sharing the local store (its write lock). A store without one (a broker) runs `fn` directly.
+	 * `fn` must not await; credential reads inside it see every committed row.
+	 */
+	underCredentialWriteLock<T>(fn: () => T): T {
+		return this.#store.withWriteLock ? this.#store.withWriteLock(fn) : fn();
+	}
+
+	/**
 	 * Acquire a store-owned provider-admission ticket when the backing store
 	 * provides one (for example, a remote broker snapshot store). Local stores
 	 * need no additional ordering and return `undefined`.
@@ -3375,10 +3363,6 @@ export class AuthStorage {
 		}
 		let blockedUntil: number | undefined;
 		const wanted = modelId?.trim().toLowerCase();
-		const isAntigravity = providerKey.startsWith("google-antigravity:");
-		const wantedPool = wanted && isAntigravity ? resolveAntigravityQuotaPool(wanted) : undefined;
-		const hasExactEntryForWanted =
-			wanted !== undefined && live.some(entry => entry.modelId?.toLowerCase() === wanted);
 		// A recorded scope may name a model or a model-family tier, so match a tier
 		// against the requested model id the same way limit scoping does.
 		const entryApplies = (entryModel: string): boolean => {
@@ -3386,9 +3370,6 @@ export class AuthStorage {
 			const scope = entryModel.toLowerCase();
 			if (scope === wanted) return true;
 			if (MODEL_FAMILY_TIERS.has(scope) && wanted.includes(scope)) return true;
-			if (wantedPool !== undefined && !hasExactEntryForWanted) {
-				return resolveAntigravityQuotaPool(scope) === wantedPool;
-			}
 			return false;
 		};
 		for (const entry of live) {
@@ -4152,25 +4133,6 @@ export class AuthStorage {
 		}
 	}
 
-	#emitOAuthWarning(event: OAuthWarningEvent): void {
-		if (this.#oauthWarningListeners.size === 0) {
-			// No subscribers — buffer for later replay. Cap the backlog so a process that runs
-			// without subscribers for a long time can't grow memory unboundedly; drop oldest
-			// under pressure.
-			if (this.#pendingOAuthWarningEvents.length >= MAX_PENDING_OAUTH_WARNING_EVENTS) {
-				this.#pendingOAuthWarningEvents.shift();
-			}
-			this.#pendingOAuthWarningEvents.push(event);
-			return;
-		}
-		// Snapshot before iteration so a listener that subscribes/unsubscribes during fan-out
-		// can't observe a partially-mutated set or receive an event it just registered for.
-		const listeners = [...this.#oauthWarningListeners];
-		for (const listener of listeners) {
-			this.#invokeOAuthWarningListener(listener, event);
-		}
-	}
-
 	#invokeOAuthWarningListener(
 		listener: (event: OAuthWarningEvent) => void | Promise<void>,
 		event: OAuthWarningEvent,
@@ -4212,11 +4174,47 @@ export class AuthStorage {
 		this.#resetProviderAssignments(storageProvider);
 	}
 
+	/**
+	 * Store a pasted API key, replacing the provider's API-key rows, unless the provider has an
+	 * active sign-in (non-API-key credential); returns `false` and changes nothing in that case.
+	 * A local store decides and writes in one transaction. A store without that operation (the
+	 * broker) cannot order the decision with a sign-in another client commits, so it is refused.
+	 */
+	async setApiKeyUnlessSignedIn(provider: string, key: string): Promise<boolean> {
+		const storageProvider = resolveOAuthStorageProvider(provider);
+		const credential: ApiKeyCredential = { type: "api_key", key };
+		if (this.#store.replaceApiKeysIfNoSignIn && !this.#store.replaceAuthCredentialsRemote) {
+			const result = this.#store.replaceApiKeysIfNoSignIn(storageProvider, credential);
+			if (!result.replaced) {
+				this.#reloadCredentialRowsFromStore();
+				return false;
+			}
+			this.#setStoredCredentials(
+				storageProvider,
+				result.entries.map(record => ({ id: record.id, credential: record.credential, revision: record.revision })),
+			);
+			this.#resetProviderAssignments(storageProvider);
+			return true;
+		}
+		throw new Error("This credential store cannot store an API key only when no sign-in exists.");
+	}
+
+	/**
+	 * Resolve every stored `!command` API key of the provider once (running the commands), so
+	 * {@link getStoredApiKeyUsability} is known for each row. Literal keys need no resolution.
+	 */
+	async resolveStoredApiKeys(provider: string): Promise<void> {
+		const storageProvider = resolveOAuthStorageProvider(provider);
+		for (const entry of this.#getStoredCredentials(storageProvider)) {
+			if (entry.credential.type !== "api_key" || !entry.credential.key.startsWith("!")) continue;
+			await this.#resolveStoredApiKey(storageProvider, entry.credential.key).catch(() => undefined);
+		}
+	}
+
 	#toSnapshotEntries(provider: string, stored: StoredAuthCredential[]): AuthCredentialSnapshotEntry[] {
 		return stored.map(entry => {
 			const persisted = entry.credential;
-			const redacted: SnapshotCredential =
-				persisted.type === "api_key" ? persisted : { ...persisted, refresh: REMOTE_REFRESH_SENTINEL };
+			const redacted = toSnapshotCredential(persisted);
 			return {
 				id: entry.id,
 				provider: entry.provider,
@@ -4640,47 +4638,7 @@ export class AuthStorage {
 				});
 				break;
 			}
-			case "google-gemini-cli": {
-				const warningMessage =
-					"⚠️  WARNING: Google may suspend accounts using Gemini subscription OAuth through third-party clients like this one. Consider using the Google provider (google) or Vertex AI (google-vertex) for direct API key authentication instead to avoid account suspension risk.";
-				// Emit warning via both event system (for SDK consumers without callbacks) and onProgress callback (for CLI/UI).
-				// IMPORTANT: Emit BEFORE calling login function to surface warning before OAuth URL is generated.
-				this.#emitOAuthWarning({ provider, message: warningMessage });
-				ctrl.onProgress?.(warningMessage);
-				// Require explicit confirmation before proceeding with OAuth.
-				if (ctrl.onConfirmWarning) {
-					// SDK path: use the dedicated confirmation callback
-					const confirmed = await ctrl.onConfirmWarning({ provider, message: warningMessage });
-					if (!confirmed) {
-						throw new Error("OAuth authorization was declined by user");
-					}
-				} else if (ctrl.onPrompt) {
-					// CLI/TUI path: use onPrompt to get explicit confirmation
-					const answer = await ctrl.onPrompt({
-						message: `${warningMessage}\n\nContinue with Gemini CLI OAuth authorization? (yes/no)`,
-						allowEmpty: false,
-						kind: "text",
-					});
-					const confirmed = /^(yes|y)$/i.test(answer);
-					if (!confirmed) {
-						throw new Error("OAuth authorization was declined by user");
-					}
-				}
-				const { loginGeminiCli } = await import("./utils/oauth/google-gemini-cli");
-				credentials = await loginGeminiCli({
-					...ctrl,
-					onManualCodeInput: ctrl.onManualCodeInput ?? manualCodeInput,
-				});
-				break;
-			}
-			case "google-antigravity": {
-				const { loginAntigravity } = await import("./utils/oauth/google-antigravity");
-				credentials = await loginAntigravity({
-					...ctrl,
-					onManualCodeInput: ctrl.onManualCodeInput ?? manualCodeInput,
-				});
-				break;
-			}
+
 			case "openai-codex": {
 				const { loginOpenAICodex } = await import("./utils/oauth/openai-codex");
 				credentials = await loginOpenAICodex({
@@ -5139,6 +5097,8 @@ export class AuthStorage {
 			organizationId: credential.organizationId,
 			organizationName: credential.organizationName,
 			mcpBinding: credential.mcpBinding,
+			dpopKey: credential.dpopKey,
+			dpopNonce: credential.dpopNonce,
 		};
 	}
 
@@ -5156,6 +5116,8 @@ export class AuthStorage {
 			organizationId: refreshed.organizationId ?? credential.organizationId,
 			organizationName: refreshed.organizationName ?? credential.organizationName,
 			mcpBinding: credential.mcpBinding,
+			dpopKey: credential.dpopKey,
+			dpopNonce: refreshed.dpopNonce ?? credential.dpopNonce,
 		};
 	}
 
@@ -5219,6 +5181,8 @@ export class AuthStorage {
 				organizationId: next.organizationId ?? existing.organizationId,
 				organizationName: next.organizationName ?? existing.organizationName,
 				mcpBinding: next.mcpBinding ?? existing.mcpBinding,
+				dpopKey: next.dpopKey ?? existing.dpopKey,
+				dpopNonce: next.dpopNonce ?? existing.dpopNonce,
 			},
 			persist,
 		);
@@ -5717,7 +5681,7 @@ export class AuthStorage {
 	 * tiers are treated as model scoping: `scope.tier` also carries plans
 	 * (Codex/Copilot) and quota tiers (Gemini), which apply to every model.
 	 */
-	#limitAppliesToModel(limit: UsageLimit, modelId?: string, allLimits?: readonly UsageLimit[]): boolean {
+	#limitAppliesToModel(limit: UsageLimit, modelId?: string, _allLimits?: readonly UsageLimit[]): boolean {
 		const wanted = modelId?.trim();
 		// Without a requested model, every limit applies: callers that do not know
 		// the model keep today's conservative "any exhausted limit blocks".
@@ -5726,17 +5690,6 @@ export class AuthStorage {
 		const scopedModel = limit.scope?.modelId?.trim();
 		if (scopedModel) {
 			if (wantedLower === scopedModel.toLowerCase()) return true;
-			if (limit.scope?.provider === "google-antigravity") {
-				const hasExactModelInReport = allLimits?.some(
-					entry => entry.scope?.modelId?.trim().toLowerCase() === wantedLower,
-				);
-				if (!hasExactModelInReport) {
-					const wantedPool = resolveAntigravityQuotaPool(wanted);
-					if (wantedPool !== undefined && wantedPool === resolveAntigravityQuotaPool(scopedModel)) {
-						return true;
-					}
-				}
-			}
 			return false;
 		}
 		const tier = limit.scope?.tier?.trim().toLowerCase();
@@ -7061,6 +7014,8 @@ export class AuthStorage {
 								organizationId: claim.credential.organizationId,
 								organizationName: claim.credential.organizationName,
 								mcpBinding: claim.credential.mcpBinding,
+								dpopKey: claim.credential.dpopKey,
+								dpopNonce: claim.credential.dpopNonce,
 								persistedByLease: true,
 							};
 						}
@@ -7375,6 +7330,8 @@ export class AuthStorage {
 				organizationId: result.newCredentials.organizationId ?? selection.credential.organizationId,
 				organizationName: result.newCredentials.organizationName ?? selection.credential.organizationName,
 				mcpBinding: refreshedAuthority.mcpBinding,
+				dpopKey: refreshedAuthority.dpopKey ?? selection.credential.dpopKey,
+				dpopNonce: refreshedAuthority.dpopNonce ?? selection.credential.dpopNonce,
 			};
 			const updated = this.#replaceCredentialAt(
 				provider,
@@ -8101,8 +8058,7 @@ export class AuthStorage {
 		for (const [provider, stored] of this.#data) {
 			for (const entry of stored) {
 				const credential = entry.credential;
-				const redacted: SnapshotCredential =
-					credential.type === "api_key" ? credential : { ...credential, refresh: REMOTE_REFRESH_SENTINEL };
+				const redacted = toSnapshotCredential(credential);
 				entries.push({
 					id: entry.id,
 					provider,
@@ -8258,13 +8214,15 @@ export class AuthStorage {
 				organizationId: refreshed.organizationId ?? target.credential.organizationId,
 				organizationName: refreshed.organizationName ?? target.credential.organizationName,
 				mcpBinding: refreshed.mcpBinding,
+				dpopKey: refreshed.dpopKey ?? target.credential.dpopKey,
+				dpopNonce: refreshed.dpopNonce ?? target.credential.dpopNonce,
 			};
 			const stored = this.#replaceCredentialAt(provider, index, updated, !refreshed.persistedByLease, id);
 			const persisted = this.#store.listAuthCredentials(provider).find(entry => entry.id === id);
 			return {
 				id,
 				provider,
-				credential: { ...stored, refresh: REMOTE_REFRESH_SENTINEL },
+				credential: toSnapshotCredential(stored),
 				identityKey: resolveCredentialIdentityKey(provider, stored),
 				...(persisted?.revision === undefined ? {} : { revision: persisted.revision }),
 			};
@@ -9160,60 +9118,85 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 	}
 
 	replaceAuthCredentialsForProvider(provider: string, credentials: AuthCredential[]): StoredAuthCredential[] {
-		const replace = this.#db.transaction((providerName: string, items: AuthCredential[]) => {
-			const existingRows = this.#listActiveByProviderStmt.all(providerName) as AuthRow[];
-			const existing = existingRows.map(row => ({
-				id: row.id,
-				credential: deserializeCredential(row),
-				identityKey: resolveRowCredentialIdentityKey(providerName, row),
-				revision: row.revision,
-			}));
-
-			const result: StoredAuthCredential[] = [];
-			const matchedExistingIds = new Set<number>();
-
-			for (const credential of items) {
-				const serialized = serializeCredential(providerName, credential);
-				if (!serialized) continue;
-				const match = existing.find(
-					entry =>
-						!matchedExistingIds.has(entry.id) &&
-						matchesReplacementCredential(providerName, entry.credential, entry.identityKey, credential),
-				);
-				if (match) {
-					matchedExistingIds.add(match.id);
-					this.#updateStmt.run(serialized.credentialType, serialized.data, serialized.identityKey, match.id);
-					result.push({
-						id: match.id,
-						provider: providerName,
-						credential,
-						disabledCause: null,
-						revision: match.revision + 1,
-					});
-				} else {
-					const row = this.#insertStmt.get(
-						providerName,
-						serialized.credentialType,
-						serialized.data,
-						serialized.identityKey,
-					) as { id?: number } | undefined;
-					if (row?.id) {
-						result.push({ id: row.id, provider: providerName, credential, disabledCause: null, revision: 1 });
-					}
-				}
-			}
-
-			for (const row of existing) {
-				if (!matchedExistingIds.has(row.id)) {
-					this.#deleteStmt.run("replaced by newer credential", row.id);
-				}
-			}
-
-			return result;
-		});
-
+		const replace = this.#db.transaction((providerName: string, items: AuthCredential[]) =>
+			this.#replaceRows(providerName, items),
+		);
 		const result = replace.immediate(provider, credentials);
 		this.#purgeSupersededDisabledRows(provider, result);
+		return result;
+	}
+
+	/**
+	 * Replace the provider's credentials with one API key unless it has an active non-API-key
+	 * credential (a sign-in). The check and the replacement share one immediate transaction, so a
+	 * sign-in another writer commits first turns this into `{ replaced: false }` and nothing changes.
+	 */
+	withWriteLock<T>(fn: () => T): T {
+		return this.#db.transaction(fn).immediate();
+	}
+
+	replaceApiKeysIfNoSignIn(provider: string, credential: ApiKeyCredential): ConditionalApiKeyReplaceResult {
+		const replace = this.#db.transaction((providerName: string, item: ApiKeyCredential) => {
+			const active = this.#listActiveByProviderStmt.all(providerName) as AuthRow[];
+			if (active.some(row => row.credential_type !== "api_key")) return undefined;
+			return this.#replaceRows(providerName, [item]);
+		});
+		const result = replace.immediate(provider, credential);
+		if (!result) return { replaced: false };
+		this.#purgeSupersededDisabledRows(provider, result);
+		return { replaced: true, entries: result };
+	}
+
+	/** Replace-all body shared by the immediate transactions above; must run inside one. */
+	#replaceRows(providerName: string, items: AuthCredential[]): StoredAuthCredential[] {
+		const existingRows = this.#listActiveByProviderStmt.all(providerName) as AuthRow[];
+		const existing = existingRows.map(row => ({
+			id: row.id,
+			credential: deserializeCredential(row),
+			identityKey: resolveRowCredentialIdentityKey(providerName, row),
+			revision: row.revision,
+		}));
+
+		const result: StoredAuthCredential[] = [];
+		const matchedExistingIds = new Set<number>();
+
+		for (const credential of items) {
+			const serialized = serializeCredential(providerName, credential);
+			if (!serialized) continue;
+			const match = existing.find(
+				entry =>
+					!matchedExistingIds.has(entry.id) &&
+					matchesReplacementCredential(providerName, entry.credential, entry.identityKey, credential),
+			);
+			if (match) {
+				matchedExistingIds.add(match.id);
+				this.#updateStmt.run(serialized.credentialType, serialized.data, serialized.identityKey, match.id);
+				result.push({
+					id: match.id,
+					provider: providerName,
+					credential,
+					disabledCause: null,
+					revision: match.revision + 1,
+				});
+			} else {
+				const row = this.#insertStmt.get(
+					providerName,
+					serialized.credentialType,
+					serialized.data,
+					serialized.identityKey,
+				) as { id?: number } | undefined;
+				if (row?.id) {
+					result.push({ id: row.id, provider: providerName, credential, disabledCause: null, revision: 1 });
+				}
+			}
+		}
+
+		for (const row of existing) {
+			if (!matchedExistingIds.has(row.id)) {
+				this.#deleteStmt.run("replaced by newer credential", row.id);
+			}
+		}
+
 		return result;
 	}
 

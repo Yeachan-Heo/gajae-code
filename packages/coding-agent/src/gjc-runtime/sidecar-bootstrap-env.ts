@@ -3,12 +3,14 @@ import { canonicalEnvKey, type ProjectEnvSnapshot, projectEnvSnapshot } from "@g
 /**
  * Operator environment only. A value that matches the project dotenv snapshot
  * was loaded by Bun from the repository and must not become signing material.
+ * An incomplete snapshot cannot prove origin, so any value is refused.
  */
 export function trustedCoordinatorEnv(
 	name: string,
 	env: NodeJS.ProcessEnv = process.env,
 	snapshot: ProjectEnvSnapshot = projectEnvSnapshot(),
 ): string | undefined {
+	if (snapshot.incomplete) return undefined;
 	const raw = env[name];
 	if (!raw) return undefined;
 	const key = canonicalEnvKey(name);

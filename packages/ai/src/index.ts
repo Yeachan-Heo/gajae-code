@@ -19,8 +19,7 @@ export * from "./providers/claude-code-version";
 export type * from "./providers/cursor";
 export * from "./providers/gitlab-duo";
 export type * from "./providers/google";
-export type * from "./providers/google-gemini-cli";
-export * from "./providers/google-gemini-headers";
+export * from "./providers/google-interactions";
 export type * from "./providers/google-vertex";
 export * from "./providers/kimi";
 export * from "./providers/mock";
@@ -35,9 +34,7 @@ export * from "./stream";
 export * from "./types";
 export * from "./usage";
 export * from "./usage/claude";
-export * from "./usage/gemini";
 export * from "./usage/github-copilot";
-export * from "./usage/google-antigravity";
 export * from "./usage/grok-cli";
 export * from "./usage/kimi";
 export * from "./usage/minimax-code";
@@ -49,6 +46,7 @@ export * from "./utils/discovery";
 export * from "./utils/event-stream";
 export * from "./utils/fallback-transport";
 export * from "./utils/oauth";
+export type { GoogleAiUltraClient } from "./utils/oauth/google-ai-ultra";
 export type {
 	OAuthCredentials,
 	OAuthLoginOptions,

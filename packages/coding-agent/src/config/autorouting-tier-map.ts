@@ -8,7 +8,8 @@
  */
 
 import { createHash } from "node:crypto";
-import { getBundledModels, getBundledProviders, type Model } from "@gajae-code/ai/core";
+import type { Model } from "@gajae-code/ai/core";
+import { getBundledModels, getBundledProviders } from "@gajae-code/ai/models";
 import {
 	AUTOROUTING_SELECTOR_PATTERN,
 	AUTOROUTING_TIERS,
@@ -69,6 +70,7 @@ export const CURATED_TIER_LABELS = {
 	"google/gemini-2.5-flash": [{ tier: "balanced", rank: 2 }],
 	"google/gemini-3.1-pro-preview": [{ tier: "strong", rank: 1 }],
 	"google/gemini-2.5-pro": [{ tier: "strong", rank: 2 }],
+	"google-ai-ultra/gemini-3.5-flash-lite": [{ tier: "fast", rank: 1 }],
 	"xai/grok-4.5": [
 		{ tier: "fast", effort: "low", rank: 1 },
 		{ tier: "balanced", effort: "medium", rank: 1 },
@@ -130,6 +132,15 @@ export const TIER_MAP_SKIP_LIST = {
 	"google/gemini-4-argon": {
 		rationale: "Gemini 4 Argon catalog addition (#6731); tier ordering not yet reviewed",
 	},
+	"google-ai-ultra/gemini-4-carbon": {
+		rationale: "Google AI Ultra catalog addition (#8196); Carbon tier ordering not yet curated",
+	},
+	"google-ai-ultra/gemini-4-hydrogen": {
+		rationale: "Google AI Ultra catalog addition (#8196); no curated Hydrogen equivalent, needs curation",
+	},
+	"google-ai-ultra/gemini-4-neon": {
+		rationale: "Google AI Ultra catalog addition (#8196); no curated Neon equivalent, needs curation",
+	},
 	"kilo/anthropic/claude-fable-5.2": { rationale: "post-feature catalog addition; not yet curated" },
 	"kilo/google/gemini-4-argon": {
 		rationale: "Gemini 4 Argon provider catalog addition (#6731); not yet curated",
@@ -157,9 +168,6 @@ export const TIER_MAP_SKIP_LIST = {
 	},
 	"google/gemini-4-carbon": {
 		rationale: "Gemini 4 Carbon catalog addition (#7745); tier ordering not yet reviewed",
-	},
-	"google-gemini-cli/gemini-4-carbon": {
-		rationale: "Gemini 4 Carbon provider catalog addition (#7745); not yet curated",
 	},
 	"google-vertex/gemini-4-carbon": {
 		rationale: "Gemini 4 Carbon provider catalog addition (#7745); not yet curated",
@@ -768,10 +776,7 @@ export const TIER_MAP_SKIP_LIST = {
 	"cursor/gemini-3.7-flash-medium": {
 		rationale: "post-rebase catalog addition from dev; not yet curated",
 	},
-	"google-antigravity/gemini-3.7-flash-tiered": {
-		rationale: "post-rebase catalog addition from dev; not yet curated",
-	},
-	"google-gemini-cli/gemini-3.7-flash": { rationale: "post-rebase catalog addition from dev; not yet curated" },
+
 	"alibaba-token-plan/MiniMax-M2.5": { rationale: "post-rebase catalog addition from dev; not yet curated" },
 	"alibaba-token-plan/deepseek-v3.2": { rationale: "post-rebase catalog addition from dev; not yet curated" },
 	"alibaba-token-plan/deepseek-v4-flash": { rationale: "post-rebase catalog addition from dev; not yet curated" },
@@ -893,27 +898,7 @@ export const TIER_MAP_SKIP_LIST = {
 	"github-copilot/grok-4.5": { rationale: "post-rebase catalog addition from dev; not yet curated" },
 	"github-copilot/kimi-k3": { rationale: "post-rebase catalog addition from dev; not yet curated" },
 	"github-copilot/mai-code-1.1-flash": { rationale: "post-rebase catalog addition from dev; not yet curated" },
-	"google-antigravity/gemini-2.5-flash-lite": { rationale: "post-rebase catalog addition from dev; not yet curated" },
-	"google-antigravity/gemini-3-flash-agent": { rationale: "post-rebase catalog addition from dev; not yet curated" },
-	"google-antigravity/gemini-3.1-flash-image": { rationale: "post-rebase catalog addition from dev; not yet curated" },
-	"google-antigravity/gemini-3.1-flash-lite": { rationale: "post-rebase catalog addition from dev; not yet curated" },
-	"google-antigravity/gemini-3.5-flash-extra-low": {
-		rationale: "post-rebase catalog addition from dev; not yet curated",
-	},
-	"google-antigravity/gemini-3.5-flash-low": { rationale: "post-rebase catalog addition from dev; not yet curated" },
-	"google-antigravity/gemini-3.6-flash-high": { rationale: "post-rebase catalog addition from dev; not yet curated" },
-	"google-antigravity/gemini-3.6-flash-low": { rationale: "post-rebase catalog addition from dev; not yet curated" },
-	"google-antigravity/gemini-3.6-flash-medium": {
-		rationale: "post-rebase catalog addition from dev; not yet curated",
-	},
-	"google-antigravity/gemini-3.6-flash-tiered": {
-		rationale: "post-rebase catalog addition from dev; not yet curated",
-	},
-	"google-antigravity/gemini-pro-agent": { rationale: "post-rebase catalog addition from dev; not yet curated" },
-	"google-antigravity/tab_flash_lite_preview": { rationale: "post-rebase catalog addition from dev; not yet curated" },
-	"google-antigravity/tab_jump_flash_lite_preview": {
-		rationale: "post-rebase catalog addition from dev; not yet curated",
-	},
+
 	"google/deep-research-max-preview-04-2026": { rationale: "post-rebase catalog addition from dev; not yet curated" },
 	"google/deep-research-preview-04-2026": { rationale: "post-rebase catalog addition from dev; not yet curated" },
 	"google/gemini-2.5-computer-use-preview-10-2025": {
@@ -1979,46 +1964,6 @@ export const TIER_MAP_SKIP_LIST = {
 	"gitlab-duo/gpt-5-mini-2025-08-07": { baseline: true, rationale: "pre-feature baseline; not yet curated" },
 	"gitlab-duo/gpt-5.1-2025-11-13": { baseline: true, rationale: "pre-feature baseline; not yet curated" },
 	"glm-zcode/glm-5.2": { baseline: true, rationale: "pre-feature baseline; not yet curated" },
-	"google-antigravity/claude-opus-4-5-thinking": {
-		baseline: true,
-		rationale: "pre-feature baseline; not yet curated",
-	},
-	"google-antigravity/claude-opus-4-6-thinking": {
-		baseline: true,
-		rationale: "pre-feature baseline; not yet curated",
-	},
-	"google-antigravity/claude-sonnet-4-5": { baseline: true, rationale: "pre-feature baseline; not yet curated" },
-	"google-antigravity/claude-sonnet-4-5-thinking": {
-		baseline: true,
-		rationale: "pre-feature baseline; not yet curated",
-	},
-	"google-antigravity/claude-sonnet-4-6": { baseline: true, rationale: "pre-feature baseline; not yet curated" },
-	"google-antigravity/claude-sonnet-4-6-thinking": {
-		baseline: true,
-		rationale: "pre-feature baseline; not yet curated",
-	},
-	"google-antigravity/gemini-2.5-flash": { baseline: true, rationale: "pre-feature baseline; not yet curated" },
-	"google-antigravity/gemini-2.5-flash-thinking": {
-		baseline: true,
-		rationale: "pre-feature baseline; not yet curated",
-	},
-	"google-antigravity/gemini-2.5-pro": { baseline: true, rationale: "pre-feature baseline; not yet curated" },
-	"google-antigravity/gemini-3-flash": { baseline: true, rationale: "pre-feature baseline; not yet curated" },
-	"google-antigravity/gemini-3-pro-high": { baseline: true, rationale: "pre-feature baseline; not yet curated" },
-	"google-antigravity/gemini-3-pro-low": { baseline: true, rationale: "pre-feature baseline; not yet curated" },
-	"google-antigravity/gemini-3.1-pro-low": { baseline: true, rationale: "pre-feature baseline; not yet curated" },
-	"google-antigravity/gpt-oss-120b-medium": { baseline: true, rationale: "pre-feature baseline; not yet curated" },
-	"google-gemini-cli/gemini-2.0-flash": { baseline: true, rationale: "pre-feature baseline; not yet curated" },
-	"google-gemini-cli/gemini-2.5-flash": { baseline: true, rationale: "pre-feature baseline; not yet curated" },
-	"google-gemini-cli/gemini-2.5-pro": { baseline: true, rationale: "pre-feature baseline; not yet curated" },
-	"google-gemini-cli/gemini-3-flash-preview": { baseline: true, rationale: "pre-feature baseline; not yet curated" },
-	"google-gemini-cli/gemini-3-pro-preview": { baseline: true, rationale: "pre-feature baseline; not yet curated" },
-	"google-gemini-cli/gemini-3.1-flash-lite-preview": {
-		baseline: true,
-		rationale: "pre-feature baseline; not yet curated",
-	},
-	"google-gemini-cli/gemini-3.1-pro-preview": { baseline: true, rationale: "pre-feature baseline; not yet curated" },
-	"google-gemini-cli/gemini-3.5-flash": { baseline: true, rationale: "pre-feature baseline; not yet curated" },
 	"google-vertex/gemini-1.5-flash": { baseline: true, rationale: "pre-feature baseline; not yet curated" },
 	"google-vertex/gemini-1.5-flash-8b": { baseline: true, rationale: "pre-feature baseline; not yet curated" },
 	"google-vertex/gemini-1.5-pro": { baseline: true, rationale: "pre-feature baseline; not yet curated" },
@@ -6929,7 +6874,7 @@ export function collectTierMapValidationIssues(
 	return issues;
 }
 
-/** Validate a curation map at module load or a caller-provided test boundary. */
+/** Validate a curation map explicitly in tests, CI gates, or a caller-provided boundary. */
 export function validateTierMap(
 	input: AutoroutingCuratedTierMap | CuratedTierLabels,
 	catalog?: readonly Model[],
@@ -6944,5 +6889,3 @@ export function validateTierMap(
 
 export const validateCuratedTierMap = validateTierMap;
 export const assertValidTierMap = validateTierMap;
-
-validateTierMap(CURATED_TIER_MAP);
