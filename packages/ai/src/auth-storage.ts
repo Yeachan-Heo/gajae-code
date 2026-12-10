@@ -8,6 +8,7 @@
  * - `SqliteAuthCredentialStore`: concrete SQLite-backed implementation
  */
 import { Database, type Statement } from "bun:sqlite";
+import { AsyncLocalStorage } from "node:async_hooks";
 import * as crypto from "node:crypto";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
@@ -1352,6 +1353,14 @@ export function formatOAuthIdentityLabel(
 
 type OAuthResolutionResult = { apiKey: string; credential: OAuthCredential; credentialRowId: number };
 
+/** Identity captured alongside the provider-adapted key, never re-read from a mutable row. */
+export interface ResolvedOAuthCredential {
+	provider: string;
+	apiKey: string;
+	id: number;
+	access: string;
+}
+
 /**
  * Refreshed OAuth access plus identity metadata returned by
  * {@link AuthStorage.getOAuthAccess}. Callers that authenticate via a bearer
@@ -1804,6 +1813,7 @@ export class AuthStorage {
 	 * a selection whose row still holds that exact token treats it as expired.
 	 */
 	#rejectedOAuthAccessTokens = new Map<number, string>();
+	#oauthResolutionCapture = new AsyncLocalStorage<{ credential?: ResolvedOAuthCredential }>();
 	#oauthRefreshLeaseOwner = crypto.randomUUID();
 
 	#closed = false;
@@ -7808,6 +7818,28 @@ export class AuthStorage {
 		return this.#resolveApiKey(provider, sessionId, options);
 	}
 
+	/** Capture only OAuth resolutions belonging to this dispatch's async call chain. */
+	async captureOAuthCredential<T>(resolve: () => Promise<T>): Promise<{
+		result: T;
+		credential: ResolvedOAuthCredential | undefined;
+	}> {
+		const capture: { credential?: ResolvedOAuthCredential } = {};
+		const result = await this.#oauthResolutionCapture.run(capture, resolve);
+		return { result, credential: capture.credential };
+	}
+
+	#captureOAuthResolution(provider: string, resolved: OAuthResolutionResult): void {
+		const capture = this.#oauthResolutionCapture.getStore();
+		if (capture) {
+			capture.credential = {
+				provider,
+				apiKey: resolved.apiKey,
+				id: resolved.credentialRowId,
+				access: resolved.credential.access,
+			};
+		}
+	}
+
 	/**
 	 * Resolve an API key and retain the selected stored row identity across token refreshes
 	 * and concurrent changes to the session's sticky credential pointer.
@@ -7879,6 +7911,7 @@ export class AuthStorage {
 			const oauthResolved = await this.#resolveOAuthSelection(provider, sessionId, options);
 			oauthAttempted = true;
 			if (oauthResolved) {
+				this.#captureOAuthResolution(provider, oauthResolved);
 				onCredentialRowResolved?.(oauthResolved.credentialRowId);
 				return oauthResolved.apiKey;
 			}
@@ -7902,6 +7935,7 @@ export class AuthStorage {
 		if (!oauthAttempted) {
 			const oauthResolved = await this.#resolveOAuthSelection(provider, sessionId, options);
 			if (oauthResolved) {
+				this.#captureOAuthResolution(provider, oauthResolved);
 				onCredentialRowResolved?.(oauthResolved.credentialRowId);
 				return oauthResolved.apiKey;
 			}

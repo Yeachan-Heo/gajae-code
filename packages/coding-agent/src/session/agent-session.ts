@@ -135,6 +135,7 @@ import {
 	modelSupportsMaintenanceCalls,
 	modelSupportsServiceTier,
 	modelsAreEqual,
+	type ResolvedOAuthCredential,
 	resolveOAuthStorageProvider,
 	streamSimple,
 } from "@gajae-code/ai/core";
@@ -4498,6 +4499,8 @@ export class AgentSession {
 		this.#managedFallbackTriedCredentialRowsGeneration = this.#promptGeneration;
 		this.#codexCredentialModelUnavailableRetried = false;
 		this.#rejectedOAuthRefreshTriedRows.clear();
+		this.#rejectedOAuthCredential = undefined;
+		this.#rejectedOAuthCredentialsByMessage = new WeakMap();
 	}
 
 	#markRetryReplayUnsafe(): void {
@@ -4578,11 +4581,10 @@ export class AgentSession {
 	/** Credential rows tried by managed fallback for each canonical model and credential kind. */
 	#managedFallbackActiveCredentialRows = new Map<string, Map<string, Set<number>>>();
 	/** Currently captured credential after a managed request resolves its API key for tracking same-turn rows. */
-	#managedFallbackCapturedCredential = new Map<string, { credentialKind: string; rowId: number; access?: string }>();
-	/** Access token that was actually used for a failed OAuth request, captured to detect peer rotation during recovery. */
-	#rejectedOAuthAccessTokenSnapshot: string | undefined;
-	/** Row ID of the OAuth credential actually used for the failed request, captured to detect peer rotation. */
-	#rejectedOAuthCredentialRowId: number | undefined;
+	#managedFallbackCapturedCredential = new Map<string, { credentialKind: string; rowId: number }>();
+	/** Exact OAuth identity resolved for the current dispatched request. */
+	#rejectedOAuthCredential: ResolvedOAuthCredential | undefined;
+	#rejectedOAuthCredentialsByMessage = new WeakMap<AssistantMessage, ResolvedOAuthCredential>();
 	/** One exact same-turn credential choice for the next managed request's API-key resolution. */
 	#managedFallbackNextCredentialOverride:
 		| { modelKey: string; storageProvider: string; rowId: number; credentialKind: string }
@@ -7090,7 +7092,7 @@ export class AgentSession {
 		const originalGetApiKey = this.agent.getApiKey;
 		if (originalGetApiKey) {
 			const invokeOriginalGetApiKey = originalGetApiKey.bind(this.agent);
-			const managedGetApiKey = async (provider: string): Promise<ApiKeyResolution> => {
+			const resolveManagedApiKey = async (provider: string): Promise<ApiKeyResolution> => {
 				const override = this.#managedFallbackNextCredentialOverride;
 				const model = this.model;
 				const controller = this.#defaultFallbackController;
@@ -7114,14 +7116,12 @@ export class AgentSession {
 					);
 					if (isAuthenticated(apiKey)) {
 						if (shouldCapture && model) this.#captureManagedFallbackActiveCredential(model);
-						this.#captureRejectedOAuthCredentialSnapshot(model);
 						return credentialRowId === undefined ? apiKey : { apiKey, credentialId: credentialRowId };
 					}
 					// The preselected credential is no longer available; try to resolve another one of the same kind.
 					const fallbackApiKey = await this.#resolveManagedFallbackCredentialRow(model, override.credentialKind);
 					if (fallbackApiKey !== undefined) {
 						if (shouldCapture && model) this.#captureManagedFallbackActiveCredential(model);
-						this.#captureRejectedOAuthCredentialSnapshot(model);
 						return fallbackApiKey;
 					}
 					throw new Error("Selected managed fallback credential is no longer available");
@@ -7129,8 +7129,18 @@ export class AgentSession {
 				const resolution = await invokeOriginalGetApiKey(provider);
 				const apiKey = typeof resolution === "string" ? resolution : resolution?.apiKey;
 				if (shouldCapture && model && isAuthenticated(apiKey)) this.#captureManagedFallbackActiveCredential(model);
-				this.#captureRejectedOAuthCredentialSnapshot(model);
 				return resolution;
+			};
+			const managedGetApiKey = async (provider: string): Promise<ApiKeyResolution> => {
+				this.#rejectedOAuthCredential = undefined;
+				const { result, credential } = await this.#modelRegistry.authStorage.captureOAuthCredential(() =>
+					resolveManagedApiKey(provider),
+				);
+				const apiKey = typeof result === "string" ? result : result?.apiKey;
+				if (credential?.provider === resolveOAuthStorageProvider(provider) && credential.apiKey === apiKey) {
+					this.#rejectedOAuthCredential = credential;
+				}
+				return result;
 			};
 			this.agent.getApiKey = managedGetApiKey;
 			this.#restoreManagedFallbackGetApiKey = () => {
@@ -9625,6 +9635,10 @@ export class AgentSession {
 		// reorder ahead of the branch entries they respond to.
 		if (event.type === "message_end" && event.message.role === "assistant") {
 			this.#lastAssistantMessage = event.message;
+			if (this.#rejectedOAuthCredential && isRejectedAccessTokenFailure(event.message.transportFailure)) {
+				this.#rejectedOAuthCredentialsByMessage.set(event.message, this.#rejectedOAuthCredential);
+			}
+			this.#rejectedOAuthCredential = undefined;
 			this.#lastAssistantAdmissionByMessage.set(event.message, canonicalAdmission);
 			// The Agent appended this message to its state before dispatching the event, so the
 			// history here is exactly the committed prefix a /btw side chat would extend.
@@ -30250,70 +30264,33 @@ export class AgentSession {
 	 * A definitive refresh failure disables the row inside AuthStorage, which
 	 * surfaces as a missing-credentials error on the next request.
 	 */
-	async #refreshRejectedOAuthCredential(): Promise<boolean> {
+	async #refreshRejectedOAuthCredential(message: AssistantMessage): Promise<boolean> {
+		const rejected = this.#rejectedOAuthCredentialsByMessage.get(message);
+		// Consume before every guard and await: a mismatch cannot poison the next request.
+		this.#rejectedOAuthCredentialsByMessage.delete(message);
 		const model = this.model;
-		if (!model) return false;
+		if (!model || !rejected || rejected.provider !== resolveOAuthStorageProvider(model.provider)) return false;
 		const authStorage = this.#modelRegistry.authStorage;
 		const credentialSessionId = this.credentialSessionId;
 		const rowId = authStorage.getSessionCredentialRowId(model.provider, credentialSessionId);
-		if (rowId === undefined) return false;
+		if (rowId !== rejected.id) return false;
+		const current = authStorage.getOAuthCredentialByRowId(model.provider, rowId);
+		if (current?.access !== rejected.access) return false;
 		this.#rejectedOAuthRefreshTriedRows.add(rowId);
-
-		// Capture the current credential snapshot to avoid refreshing if another
-		// request has already rotated the row to a different access token.
-		const credentialSnapshot = authStorage.getOAuthCredentialByRowId(model.provider, rowId);
-		if (!credentialSnapshot) return false;
-
-		// Fail closed if the credential identity could not be established at dispatch time.
-		// Without knowing which credential was actually used for the failed request, we cannot
-		// safely detect if another session has rotated the credential.
-		if (this.#rejectedOAuthAccessTokenSnapshot === undefined || this.#rejectedOAuthCredentialRowId === undefined) {
-			return false;
-		}
-
-		// Check if the row ID has changed, indicating the credential was rotated to a different row.
-		if (this.#rejectedOAuthCredentialRowId !== rowId) {
-			return false;
-		}
-
-		// Check if the access token within the same row has been rotated by another session.
-		// If the snapshot differs from the current row's access token, another session has rotated
-		// the row, so we should not refresh a token that was not the one that was rejected.
-		if (this.#rejectedOAuthAccessTokenSnapshot !== credentialSnapshot.access) {
-			// The credential was rotated by another session; do not refresh the replacement.
-			return false;
-		}
-
-		let rejectedApiKey: string | undefined;
+		const refreshed = await authStorage.refreshRejectedOAuthCredential(model.provider, rejected.apiKey, {
+			sessionId: credentialSessionId,
+			baseUrl: model.baseUrl,
+			modelId: model.id,
+			owner: this.#modelRegistry.getAuthStorageOwner(),
+			rejectedCredentialId: { id: rejected.id, access: rejected.access },
+		});
+		if (!refreshed) return false;
 		try {
-			rejectedApiKey = await this.#modelRegistry.getApiKey(model, credentialSessionId);
+			const freshApiKey = await this.#modelRegistry.getApiKey(model, credentialSessionId);
+			return isAuthenticated(freshApiKey) && freshApiKey !== rejected.apiKey;
 		} catch (error) {
 			if (isSqliteError(error)) throw error;
 			return false;
-		}
-		if (!isAuthenticated(rejectedApiKey)) return false;
-
-		try {
-			const refreshed = await authStorage.refreshRejectedOAuthCredential(model.provider, rejectedApiKey, {
-				sessionId: credentialSessionId,
-				baseUrl: model.baseUrl,
-				modelId: model.id,
-				owner: this.#modelRegistry.getAuthStorageOwner(),
-				rejectedCredentialId: { id: rowId, access: credentialSnapshot.access },
-			});
-			if (!refreshed) return false;
-			let freshApiKey: string | undefined;
-			try {
-				freshApiKey = await this.#modelRegistry.getApiKey(model, credentialSessionId);
-			} catch (error) {
-				if (isSqliteError(error)) throw error;
-				return false;
-			}
-			return isAuthenticated(freshApiKey) && freshApiKey !== rejectedApiKey;
-		} finally {
-			// Clear the snapshots so they don't affect subsequent refresh attempts
-			this.#rejectedOAuthAccessTokenSnapshot = undefined;
-			this.#rejectedOAuthCredentialRowId = undefined;
 		}
 	}
 
@@ -30816,6 +30793,8 @@ export class AgentSession {
 	}
 
 	async #handleManagedAttemptOutcome(outcome: ManagedAttemptOutcome): Promise<ManagedAttemptDecision> {
+		const rejectedCredential = this.#rejectedOAuthCredential;
+		this.#rejectedOAuthCredential = undefined;
 		const sdkOwnership = this.#captureSdkContinuationOwnership(outcome.scope);
 		// The failed attempt's remote input, with or without an SDK token, for its retry to keep.
 		const outcomeRemoteInput = this.#scopeRemoteInput(outcome.scope);
@@ -31099,6 +31078,9 @@ export class AgentSession {
 				outcome.failure.message,
 				outcome.failure.message.errorMessage || "Model fallback attempt failed",
 			);
+		}
+		if (rejectedCredential && isRejectedAccessTokenFailure(outcome.failure.transportFailure)) {
+			this.#rejectedOAuthCredentialsByMessage.set(outcome.failure.message, rejectedCredential);
 		}
 		return this.#handleRetryableError(
 			outcome.failure.message,
@@ -31647,31 +31629,9 @@ export class AgentSession {
 		const rowId = authStorage.getSessionCredentialRowId(model.provider, this.credentialSessionId);
 		const credentialKind = authStorage.getSessionCredentialType(model.provider, this.credentialSessionId);
 		if (rowId !== undefined && credentialKind !== undefined) {
-			// Also capture the OAuth access token at the time of the request to detect
-			// if another session has rotated the credential by the time rejection recovery runs.
-			const access =
-				credentialKind === "oauth"
-					? authStorage.getOAuthCredentialByRowId(model.provider, rowId)?.access
-					: undefined;
-			this.#managedFallbackCapturedCredential.set(modelKey, { credentialKind, rowId, access });
+			this.#managedFallbackCapturedCredential.set(modelKey, { credentialKind, rowId });
 			const triedRows = this.#managedFallbackTriedRows(model, credentialKind);
 			triedRows.add(rowId);
-		}
-	}
-
-	#captureRejectedOAuthCredentialSnapshot(model: Model | undefined): void {
-		if (!model) return;
-		const authStorage = this.#modelRegistry.authStorage;
-		const rowId = authStorage.getSessionCredentialRowId(model.provider, this.credentialSessionId);
-		const credentialKind = authStorage.getSessionCredentialType(model.provider, this.credentialSessionId);
-		// Only capture for OAuth credentials. For bare defaults, only capture if not already captured
-		// by managed fallback (which is indicated by the absence of a dispatched credential snapshot).
-		if (rowId !== undefined && credentialKind === "oauth" && this.#rejectedOAuthAccessTokenSnapshot === undefined) {
-			const access = authStorage.getOAuthCredentialByRowId(model.provider, rowId)?.access;
-			if (access !== undefined) {
-				this.#rejectedOAuthAccessTokenSnapshot = access;
-				this.#rejectedOAuthCredentialRowId = rowId;
-			}
 		}
 	}
 
@@ -32053,23 +32013,7 @@ export class AgentSession {
 		// fresh. Refresh that row once and replay on the new token; when the
 		// refresh fails, fall through to the existing auth-failure handling.
 		if (canRefreshRejectedOAuthCredential && trigger.class === "auth" && !providerRetryCeilingReached) {
-			// Capture the access token that was actually used for the failed request from the
-			// managed fallback capture if available, as it was recorded when the request was made.
-			// This allows us to detect if another session has rotated the credential between the
-			// failed request and the refresh attempt.
-			if (this.model) {
-				const modelKey = this.#managedFallbackCanonicalModelKey(this.model);
-				const managedCapture = this.#managedFallbackCapturedCredential.get(modelKey);
-				if (managedCapture?.access !== undefined) {
-					// Use the credential identity that was captured when the request was made
-					this.#rejectedOAuthAccessTokenSnapshot = managedCapture.access;
-					this.#rejectedOAuthCredentialRowId = managedCapture.rowId;
-				}
-				// For ordinary (non-managed-fallback) requests, the credential identity cannot be
-				// reliably established after the 401. The recovery path will fail closed if credentials
-				// are undefined, preventing refresh of a potentially rotated credential.
-			}
-			credentialRotated = await this.#refreshRejectedOAuthCredential();
+			credentialRotated = await this.#refreshRejectedOAuthCredential(message);
 			if (!credentialRotated && !managedFallback) {
 				return managedOutcome
 					? {

@@ -106,11 +106,13 @@ describe("AgentSession refreshes an OAuth access token the provider rejected ear
 		vi.restoreAllMocks();
 	});
 
-	function createSession(fallback?: Model): AgentSession {
+	function createSession(fallback?: Model, afterResolution?: () => Promise<void>): AgentSession {
 		const agent = new Agent({
-			getApiKey: provider => {
+			getApiKey: async provider => {
 				if (!session) throw new Error("Session not initialized");
-				return modelRegistry.getApiKeyForProvider(provider, session.credentialSessionId);
+				const key = await modelRegistry.getApiKeyForProvider(provider, session.credentialSessionId);
+				await afterResolution?.();
+				return key;
 			},
 			initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] },
 			streamFn: ((requestModel, _context, options) => {
@@ -164,6 +166,59 @@ describe("AgentSession refreshes an OAuth access token the provider rejected ear
 		await expect(modelRegistry.getApiKeyForProvider(PROVIDER, current.credentialSessionId)).resolves.toBe(
 			"fresh-access",
 		);
+	});
+
+	it("refreshes the replacement token after an earlier successful prompt", async () => {
+		const rowId = await storeOAuthRow("token-a");
+		acceptedKeys.add("token-a");
+		acceptedKeys.add("token-c");
+		const refresh = vi.spyOn(oauth, "refreshOAuthToken").mockResolvedValue({
+			access: "token-c",
+			refresh: "token-c-refresh",
+			expires: Date.now() + HOUR_MS,
+			accountId: "account-1",
+		});
+		const current = createSession();
+		await current.prompt("first");
+		await current.waitForIdle();
+		expect(await storeOAuthRow("token-b")).toBe(rowId);
+		await current.prompt("second");
+		await current.waitForIdle();
+		expect(refresh).toHaveBeenCalledTimes(1);
+		expect(sentKeys).toEqual(["token-a", "token-b", "token-c"]);
+		expect(lastAssistant(current)?.stopReason).not.toBe("error");
+	});
+
+	it.each([false, true])("rejects post-resolution rotation and recovers (managed fallback: %s)", async managed => {
+		const rowId = await storeOAuthRow("token-a");
+		const fallback = managed ? getBundledModel("openai", "gpt-4o-mini") : undefined;
+		if (managed && !fallback) throw new Error("Expected bundled fallback model");
+		if (managed) authStorage.setRuntimeApiKey("openai", "openai-key");
+		if (managed) acceptedKeys.add("token-b");
+		acceptedKeys.add("token-c");
+		let generation = 0;
+		const refresh = vi.spyOn(oauth, "refreshOAuthToken").mockImplementation(async () => {
+			const access = generation++ === 0 ? "token-b" : "token-c";
+			return { access, refresh: `${access}-refresh`, expires: Date.now() + HOUR_MS, accountId: "account-1" };
+		});
+		let rotate = true;
+		const current = createSession(fallback, async () => {
+			if (!rotate) return;
+			rotate = false;
+			await authStorage.forceRefreshCredentialById(rowId);
+		});
+		await current.prompt("first");
+		await current.waitForIdle();
+		// Only the deliberate rotation ran; rejection of A must not refresh B.
+		expect(sentKeys).toEqual(managed ? ["token-a", "token-b"] : ["token-a"]);
+		expect(refresh).toHaveBeenCalledTimes(1);
+		const sentBeforeSecondPrompt = sentKeys.length;
+		acceptedKeys.delete("token-b");
+		await current.prompt("second");
+		await current.waitForIdle();
+		expect(refresh).toHaveBeenCalledTimes(2);
+		expect(sentKeys.slice(sentBeforeSecondPrompt)).toEqual(["token-b", "token-c"]);
+		expect(lastAssistant(current)?.stopReason).not.toBe("error");
 	});
 
 	it("disables the row when the refresh fails with invalid_grant and does not replay", async () => {
