@@ -235,7 +235,16 @@ export interface FreshAuditEvidenceBundle {
 	/** Optional user-provided focus hint; never orchestrator framing. */
 	userFocus?: string;
 	userFocusTruncatedChars?: number;
-	userRequests: { entries: FreshAuditUserRequest[]; omitted: number };
+	userRequests: {
+		entries: FreshAuditUserRequest[];
+		omitted: number;
+		/**
+		 * Restart seed messages whose provenance could not be verified (its record
+		 * was removed, moved, or never written). The requests they carry are not
+		 * in `entries`, which may then lack the original goal. Absent when zero.
+		 */
+		unverifiedSeeds?: number;
+	};
 	trace: { entries: FreshAuditTraceEntry[]; total: number; omitted: number };
 	workspace: FreshAuditWorkspaceState;
 	artifactPaths: FreshAuditArtifactPath[];
@@ -461,13 +470,17 @@ function carriedRequests(
 export function extractUserRequests(
 	entries: readonly SessionEntry[],
 	recordedSeeds: ReadonlySet<string>,
-): {
-	entries: FreshAuditUserRequestDraft[];
-	omitted: number;
-} {
+): ExtractedUserRequests {
 	const all = extractEveryUserRequest(entries, recordedSeeds);
+	const unverified = entries.filter(
+		entry =>
+			entry.type === "custom_message" &&
+			entry.customType === FRESH_AUDIT_RESTART_MESSAGE_TYPE &&
+			!recordedSeeds.has(entry.id),
+	).length;
+	const flagged = unverified > 0 ? { unverifiedSeeds: unverified } : {};
 	let total = all.reduce((sum, request) => sum + request.text.length, 0);
-	if (total <= MAX_USER_REQUESTS_TOTAL_CHARS) return { entries: all, omitted: 0 };
+	if (total <= MAX_USER_REQUESTS_TOTAL_CHARS) return { entries: all, omitted: 0, ...flagged };
 	// Keep the original request and the most recent ones; drop from the middle.
 	const kept = [...all];
 	let omitted = 0;
@@ -476,7 +489,14 @@ export function extractUserRequests(
 		total -= removed.text.length;
 		omitted++;
 	}
-	return { entries: kept, omitted };
+	return { entries: kept, omitted, ...flagged };
+}
+
+export interface ExtractedUserRequests {
+	entries: FreshAuditUserRequestDraft[];
+	omitted: number;
+	/** See `FreshAuditEvidenceBundle.userRequests.unverifiedSeeds`. */
+	unverifiedSeeds?: number;
 }
 
 /**
@@ -803,12 +823,20 @@ export async function collectWorkspaceState(
 	try {
 		const head = await git.head.sha(cwd, signal);
 		const status = truncateChars(
-			redact(await git.status(cwd, { noLazyFetch: true, porcelainV1: true, untrackedFiles: "all", signal })),
+			redact(
+				await git.status(cwd, {
+					noContentFilters: true,
+					noLazyFetch: true,
+					porcelainV1: true,
+					untrackedFiles: "all",
+					signal,
+				}),
+			),
 			MAX_GIT_STATUS_CHARS,
 		);
 		// Without a HEAD commit there is nothing to diff against; report staged and unstaged changes.
-		// Repository config must not run code: no external diff or textconv helper, no lazy fetch.
-		const inert = { noExternalHelpers: true, noLazyFetch: true, signal } as const;
+		// Repository config must not run code: no external diff, textconv, or content filter, no lazy fetch.
+		const inert = { noContentFilters: true, noExternalHelpers: true, noLazyFetch: true, signal } as const;
 		const diffText = head
 			? await git.diff(cwd, { ...inert, base: "HEAD" })
 			: `${await git.diff(cwd, { ...inert, cached: true })}${await git.diff(cwd, inert)}`;
@@ -870,7 +898,7 @@ export function verifyImagePayload(ref: FreshAuditImageRef, data: string): boole
  * that artifact instead of saving another copy.
  */
 export async function resolveUserRequestImages(
-	extracted: { entries: readonly FreshAuditUserRequestDraft[]; omitted: number },
+	extracted: Readonly<ExtractedUserRequests>,
 	store: FreshAuditImageStore,
 	knownImages: readonly FreshAuditImageRef[] = [],
 ): Promise<{ userRequests: FreshAuditEvidenceBundle["userRequests"]; attachments: ImageContent[] }> {
@@ -922,7 +950,8 @@ export async function resolveUserRequestImages(
 		}
 		entries.push({ ...request, ...(images.length > 0 ? { images } : {}) });
 	}
-	return { userRequests: { entries, omitted: extracted.omitted }, attachments };
+	const unverified = extracted.unverifiedSeeds ? { unverifiedSeeds: extracted.unverifiedSeeds } : {};
+	return { userRequests: { entries, omitted: extracted.omitted, ...unverified }, attachments };
 }
 
 /**
@@ -932,6 +961,7 @@ export async function resolveUserRequestImages(
 function userRequestsHashView(userRequests: FreshAuditEvidenceBundle["userRequests"]): unknown {
 	return {
 		omitted: userRequests.omitted,
+		...(userRequests.unverifiedSeeds ? { unverifiedSeeds: userRequests.unverifiedSeeds } : {}),
 		entries: userRequests.entries.map(request =>
 			request.images
 				? {

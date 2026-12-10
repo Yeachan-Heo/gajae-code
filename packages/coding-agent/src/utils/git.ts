@@ -60,6 +60,14 @@ export interface DiffOptions {
 	readonly noIndex?: { left: string; right: string };
 	/** Never run configured external diff or textconv helpers (`--no-ext-diff --no-textconv`). */
 	readonly noExternalHelpers?: boolean;
+	/**
+	 * Never run a configured content filter: every `filter.<driver>` in the
+	 * effective config gets an empty `clean`, `smudge`, and `process` and
+	 * `required=false`, and submodules are compared by their recorded commit
+	 * only (`--ignore-submodules=dirty`), since their own config may define
+	 * other filters.
+	 */
+	readonly noContentFilters?: boolean;
 	/** Fail instead of fetching missing partial-clone objects from a promisor remote. */
 	readonly noLazyFetch?: boolean;
 	readonly numstat?: boolean;
@@ -68,6 +76,14 @@ export interface DiffOptions {
 }
 
 export interface StatusOptions {
+	/**
+	 * Never run a configured content filter: every `filter.<driver>` in the
+	 * effective config gets an empty `clean`, `smudge`, and `process` and
+	 * `required=false`, and submodules are compared by their recorded commit
+	 * only (`--ignore-submodules=dirty`), since their own config may define
+	 * other filters.
+	 */
+	readonly noContentFilters?: boolean;
 	/** Fail instead of fetching missing partial-clone objects from a promisor remote. */
 	readonly noLazyFetch?: boolean;
 	readonly pathspecs?: readonly string[];
@@ -238,6 +254,44 @@ async function runCommand(
 	]);
 
 	return { exitCode: exitCode ?? 0, stdout, stderr };
+}
+
+/**
+ * `command` (a `status` or `diff` invocation) with no content filter able to
+ * run: every `filter.<driver>` the effective config defines gets an empty
+ * `clean`, `smudge`, and `process` and `required=false`, and submodules, whose
+ * own config may define other drivers, are compared by recorded commit only.
+ * The overrides go through `GIT_CONFIG_COUNT`, which takes any key `git config`
+ * lists (a `-c` argument would split a driver name at its first `=`); a key git
+ * cannot parse back fails the command instead of running it unfiltered.
+ */
+async function withoutContentFilters(
+	cwd: string,
+	args: readonly string[],
+	options: CommandOptions,
+): Promise<{ args: string[]; env: Record<string, string> }> {
+	const listArgs = ["config", "--name-only", "-z", "--get-regexp", "^filter\\."];
+	const listed = await runCommand(cwd, listArgs, { ...options, readOnly: true });
+	// Exit 1 means no key matched.
+	if (listed.exitCode !== 0 && listed.exitCode !== 1) throw new GitCommandError(listArgs, listed);
+	const drivers = new Set<string>();
+	for (const key of listed.stdout.split("\0")) {
+		const last = key.lastIndexOf(".");
+		if (key.startsWith("filter.") && last > "filter.".length) drivers.add(key.slice("filter.".length, last));
+	}
+	const overrides = [...drivers].flatMap(driver => [
+		[`filter.${driver}.clean`, ""],
+		[`filter.${driver}.smudge`, ""],
+		[`filter.${driver}.process`, ""],
+		[`filter.${driver}.required`, "false"],
+	]);
+	const env: Record<string, string> = { GIT_CONFIG_COUNT: String(overrides.length) };
+	for (const [index, [key, value]] of overrides.entries()) {
+		env[`GIT_CONFIG_KEY_${index}`] = key;
+		env[`GIT_CONFIG_VALUE_${index}`] = value;
+	}
+	const [command, ...rest] = args;
+	return { args: [command, "--ignore-submodules=dirty", ...rest], env };
 }
 
 function withNoOptionalLocks(args: readonly string[]): string[] {
@@ -746,13 +800,19 @@ function parseStatusPorcelain(text: string): GitStatusSummary {
 /** Run `git diff` with the given options. Returns raw diff text. */
 export const diff = Object.assign(
 	async function diff(cwd: string, options: DiffOptions = {}): Promise<string> {
-		const args = buildDiffArgs(options);
-		const commandOptions = {
+		let commandOptions: CommandOptions = {
 			env: options.env,
 			noLazyFetch: options.noLazyFetch,
 			readOnly: true,
 			signal: options.signal,
 		};
+		let args = buildDiffArgs(options);
+		if (options.noContentFilters) {
+			const inert = await withoutContentFilters(cwd, args, commandOptions);
+			args = inert.args;
+			commandOptions = { ...commandOptions, env: { ...options.env, ...inert.env } };
+		}
+
 		if (options.allowFailure) {
 			return (await runCommand(cwd, args, commandOptions)).stdout;
 		}
@@ -829,7 +889,10 @@ export const status = Object.assign(
 		if (options.z) args.push("-z");
 		if (options.untrackedFiles) args.push(`--untracked-files=${options.untrackedFiles}`);
 		if (options.pathspecs?.length) args.push("--", ...options.pathspecs);
-		return runText(cwd, args, { noLazyFetch: options.noLazyFetch, readOnly: true, signal: options.signal });
+		const commandOptions = { noLazyFetch: options.noLazyFetch, readOnly: true, signal: options.signal };
+		if (!options.noContentFilters) return runText(cwd, args, commandOptions);
+		const inert = await withoutContentFilters(cwd, args, commandOptions);
+		return runText(cwd, inert.args, { ...commandOptions, env: inert.env });
 	},
 	{
 		/** Parsed status counts (staged, unstaged, untracked). */

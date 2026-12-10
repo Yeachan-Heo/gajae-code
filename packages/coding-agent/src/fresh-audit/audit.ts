@@ -186,6 +186,7 @@ export function renderPremiseAuditAssignment(
 		bundleHash,
 		userFocus: userFocus ? encodeForTaggedBlock(userFocus) : "",
 		imageCount,
+		unverifiedSeeds: bundle.userRequests.unverifiedSeeds ?? 0,
 	});
 }
 
@@ -527,6 +528,12 @@ export function renderFreshAuditMarkdown(result: FreshAuditResult): string {
 			? `Model: ${record.model.substitution.effective} (substituted for ${record.model.substitution.requested})`
 			: `Model chain: ${record.model.requested.join(" > ")}`,
 	];
+	const unverified = record.bundle.userRequests.unverifiedSeeds;
+	if (unverified) {
+		lines.push(
+			`Incomplete: ${unverified} restart seed message(s) in this session could not be verified (the record a restart wrote for each was removed, moved, or never written), so the original requests they carried are not in this audit.`,
+		);
+	}
 	if (record.bundle.priorAudit) {
 		const prior = record.bundle.priorAudit;
 		lines.push(

@@ -1039,6 +1039,19 @@ describe("/fresh-audit runtime", () => {
 			"User request 1 of this audit no longer matches this session's branch",
 		);
 		expect(ctx.session.sessionId).toBe(successorId);
+
+		// An audit now says the original requests are missing instead of silently assessing the rest.
+		const { calls, runner } = recordingRunner();
+		const again = await runFreshAudit(ctx.session, {
+			runCritic: runner,
+			resolveCritic: async () => forkAllowedCritic(),
+		});
+		expect(again.record.bundle.userRequests).toMatchObject({
+			entries: [{ index: 1, text: "Follow-up after the restart" }],
+			unverifiedSeeds: 1,
+		});
+		expect(renderFreshAuditMarkdown(again)).toContain("Incomplete: 1 restart seed message(s)");
+		expect(calls[0].task).toContain("1 restart seed message(s) whose provenance could not be verified");
 	});
 
 	it("treats a restart-seed-typed message without its restart's provenance as an ordinary message", async () => {
@@ -1080,7 +1093,11 @@ describe("/fresh-audit runtime", () => {
 			runCritic: recordingRunner().runner,
 			resolveCritic: async () => forkAllowedCritic(),
 		});
-		expect(next.record.bundle.userRequests.entries).toEqual([{ index: 1, text: "Real request" }]);
+		expect(next.record.bundle.userRequests).toEqual({
+			entries: [{ index: 1, text: "Real request" }],
+			omitted: 0,
+			unverifiedSeeds: 1,
+		});
 
 		// Nor does it commit a restart's cleanup: only the seed carrying the intent's seed id does.
 		const intent = (sessionId: string, sessionFile: string | undefined): FreshAuditRestartCleanupIntent => ({

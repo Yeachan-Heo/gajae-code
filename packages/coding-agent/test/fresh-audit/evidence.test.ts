@@ -254,9 +254,19 @@ describe("fresh-audit evidence bundle", () => {
 		// not take the place of the recorded seed after it.
 		const legacy = seed("LEGACY_GOAL");
 		const recorded = seed("Original goal");
-		expect(extractUserRequests([legacy, recorded], new Set([recorded.id])).entries).toEqual([
-			{ index: 1, carried: true, text: "Original goal" },
-		]);
+		expect(extractUserRequests([legacy, recorded], new Set([recorded.id]))).toEqual({
+			entries: [{ index: 1, carried: true, text: "Original goal" }],
+			omitted: 0,
+			unverifiedSeeds: 1,
+		});
+		// With every seed verified, nothing is flagged and the bundle shape is unchanged.
+		expect(extractRecorded([recorded, entry(user("Next"))])).toEqual({
+			entries: [
+				{ index: 1, carried: true, text: "Original goal" },
+				{ index: 2, text: "Next" },
+			],
+			omitted: 0,
+		});
 		expect(extractUserRequests([legacy, entry(user("Real request"))], new Set()).entries).toEqual([
 			{ index: 1, text: "Real request" },
 		]);
@@ -822,6 +832,70 @@ describe("fresh-audit evidence bundle", () => {
 		const state = await collectWorkspaceState(repo);
 		expect(state.kind).toBe("git");
 		if (state.kind !== "git") throw new Error("unreachable");
+		expect(state.diff).toContain("+two");
+		expect(fs.existsSync(marker)).toBe(false);
+	});
+
+	it("runs no clean or process filter the repository selects, in the repository or a submodule", async () => {
+		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "fresh-audit-filters-"));
+		tempDirs.push(dir);
+		const run = (cwd: string, ...args: string[]) => {
+			const result = Bun.spawnSync(["git", ...args], { cwd });
+			if (result.exitCode !== 0) throw new Error(result.stderr.toString());
+		};
+		const marker = path.join(dir, "filter-ran");
+		const clean = path.join(dir, "clean.sh");
+		fs.writeFileSync(clean, `#!/bin/sh\necho clean >> "${marker}"\ncat\n`, { mode: 0o755 });
+		const init = (repo: string, prefix: string) => {
+			fs.mkdirSync(repo);
+			run(repo, "init", "-q");
+			run(repo, "config", "user.email", "t@example.com");
+			run(repo, "config", "user.name", "t");
+			fs.writeFileSync(
+				path.join(repo, ".gitattributes"),
+				// `a=b` and `x.y` driver names: a `-c key=value` override would split the first at its `=`.
+				`*.txt filter=${prefix}probe\n*.md filter=${prefix}proc\n*.cfg filter=${prefix}a=b\n*.ini filter=${prefix}x.y\n`,
+			);
+			fs.writeFileSync(path.join(repo, "a.txt"), "one\n");
+			fs.writeFileSync(path.join(repo, "b.md"), "one\n");
+			fs.writeFileSync(path.join(repo, "c.cfg"), "one\n");
+			fs.writeFileSync(path.join(repo, "d.ini"), "one\n");
+			run(repo, "add", ".");
+			run(repo, "commit", "-q", "-m", "init");
+		};
+		const sub = path.join(dir, "sub");
+		const repo = path.join(dir, "repo");
+		// The submodule's drivers exist only in its own config, so overriding the repository's cannot cover them.
+		init(sub, "sub");
+		init(repo, "");
+		run(repo, "-c", "protocol.file.allow=always", "submodule", "add", "-q", sub, "sub");
+		run(repo, "commit", "-q", "-m", "submodule");
+		for (const [cwd, prefix] of [
+			[repo, ""],
+			[path.join(repo, "sub"), "sub"],
+		] as const) {
+			run(cwd, "config", `filter.${prefix}probe.clean`, clean);
+			run(cwd, "config", `filter.${prefix}probe.required`, "true");
+			run(cwd, "config", `filter.${prefix}proc.process`, `sh -c 'echo process >> "${marker}"; exit 1'`);
+			run(cwd, "config", `filter.${prefix}a=b.clean`, clean);
+			run(cwd, "config", `filter.${prefix}x.y.clean`, clean);
+		}
+		// Same-size edits, so git must read (and would filter) the content to see them.
+		await Bun.sleep(1_100);
+		for (const cwd of [repo, path.join(repo, "sub")]) {
+			fs.writeFileSync(path.join(cwd, "a.txt"), "two\n");
+			fs.writeFileSync(path.join(cwd, "b.md"), "two\n");
+			fs.writeFileSync(path.join(cwd, "c.cfg"), "two\n");
+			fs.writeFileSync(path.join(cwd, "d.ini"), "two\n");
+		}
+
+		const state = await collectWorkspaceState(repo);
+		expect(state.kind).toBe("git");
+		if (state.kind !== "git") throw new Error("unreachable");
+		expect(state.status).toContain(" M a.txt");
+		expect(state.status).toContain(" M b.md");
+		expect(state.status).toContain(" M c.cfg");
+		expect(state.status).toContain(" M d.ini");
 		expect(state.diff).toContain("+two");
 		expect(fs.existsSync(marker)).toBe(false);
 	});

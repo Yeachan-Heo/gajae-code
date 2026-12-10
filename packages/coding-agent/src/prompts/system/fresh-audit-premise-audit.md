@@ -3,6 +3,10 @@ Run the premise audit on the evidence bundle below and return the verdict throug
 
 The {{imageCount}} inline image(s) referenced by `userRequests[].images` are attached to this message, in reference order and deduplicated by `sha256`. They are part of the user's requests. Their `artifact://` ids name the audited session's store, not yours; judge the attached images instead of reading those ids.
 {{/if}}
+{{#if unverifiedSeeds}}
+
+This session holds {{unverifiedSeeds}} restart seed message(s) whose provenance could not be verified, so the original requests they carried are not in `userRequests`, and those requests may not include the original goal. Say so in `premise_assessment`, and do not treat the earliest request listed as the original goal unless the evidence shows it is.
+{{/if}}
 {{#if userFocus}}
 
 User-provided focus (from the user, not from the audited agent), as a JSON string:
