@@ -14,7 +14,10 @@ export type { AgentSessionEvent };
 import { boundAcpFinalText } from "../../sdk/acp/final-text";
 import { resolveToCwd } from "../../tools/path-utils";
 import type { TodoStatus } from "../../tools/todo-write";
-import type { AgentWireEventPayload } from "../shared/agent-wire/event-contract";
+import type {
+	AgentWireMappableEventPayload,
+	AgentWireTurnStreamCompactMessageUpdateEvent,
+} from "../shared/agent-wire/event-contract";
 
 interface MessageProgress {
 	textEmitted: boolean;
@@ -154,10 +157,13 @@ export function mapToolKind(toolName: string): ToolKind {
 }
 
 export function mapAgentWireEventPayloadToAcpSessionUpdates(
-	payload: AgentWireEventPayload,
+	payload: AgentWireMappableEventPayload,
 	sessionId: string,
 	options: AcpEventMapperOptions = {},
 ): SessionNotification[] {
+	if (payload.event.type === "message_update") {
+		return mapAssistantMessageUpdate(payload.event, sessionId, options);
+	}
 	return mapAgentSessionEventToAcpSessionUpdates(payload.event, sessionId, options);
 }
 
@@ -417,7 +423,7 @@ function assertNeverAcp(event: never): SessionNotification[] {
 }
 
 function mapAssistantMessageUpdate(
-	event: Extract<AgentSessionEvent, { type: "message_update" }>,
+	event: Extract<AgentSessionEvent, { type: "message_update" }> | AgentWireTurnStreamCompactMessageUpdateEvent,
 	sessionId: string,
 	options: AcpEventMapperOptions,
 ): SessionNotification[] {
