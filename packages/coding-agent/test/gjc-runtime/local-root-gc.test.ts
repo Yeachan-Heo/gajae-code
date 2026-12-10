@@ -1,5 +1,6 @@
-import { afterEach, describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs";
+import * as fsAsync from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { getLocalRootsDir } from "@gajae-code/utils";
@@ -123,5 +124,28 @@ describe("local root GC", () => {
 		expect(byId.get("a-stale")?.removable).toBe(true);
 		expect(byId.get("b-fresh")?.removable).toBe(false);
 		expect(byId.get("c-used")?.removable).toBe(false);
+	});
+
+	it("preserves a file published after prune's final classification", async () => {
+		const tmpRoot = makeTmpRoot();
+		const dir = seedRoot(tmpRoot, "publication-race", { ageMs: PAST_GRACE_MS });
+		const [record] = (await localRootsGcAdapter.collect(ctxFor(tmpRoot))).records;
+		const originalStat = fsAsync.stat;
+		const stat = spyOn(fsAsync, "stat").mockImplementation((async (target: fs.PathLike) => {
+			const result = await originalStat(target);
+			if (target === dir) {
+				// The classifier already observed an empty, aged root. Publish before
+				// deletion starts, without changing the stat it will act on.
+				fs.writeFileSync(path.join(dir, "published.txt"), "retained payload");
+			}
+			return result;
+		}) as typeof fsAsync.stat);
+		try {
+			const outcome = await localRootsGcAdapter.prune(record, ctxFor(tmpRoot));
+			expect(outcome.removed).toBe(false);
+			expect(fs.readFileSync(path.join(dir, "published.txt"), "utf8")).toBe("retained payload");
+		} finally {
+			stat.mockRestore();
+		}
 	});
 });

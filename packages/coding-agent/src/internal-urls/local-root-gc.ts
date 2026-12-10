@@ -111,9 +111,15 @@ export const localRootsGcAdapter: GcStoreAdapter = {
 		if (!classified.stale) return { removed: false, skipped: `Local root no longer eligible (${classified.status})` };
 
 		try {
-			await fs.rm(dir, { recursive: true, force: true });
+			// Never recursively delete a persistent root: a writer can publish after
+			// classification. rmdir atomically refuses any root containing a file
+			// (including an atomic writer's staging file), closing that loss window.
+			await fs.rm(path.join(dir, LEGACY_MIGRATION_MARKER), { force: true });
+			await fs.rmdir(dir);
 			return { removed: true };
 		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code === "ENOTEMPTY")
+				return { removed: false, skipped: "Local root became nonempty during pruning" };
 			return { removed: false, error: (error as Error).message };
 		}
 	},
