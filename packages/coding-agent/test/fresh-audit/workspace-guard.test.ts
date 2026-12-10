@@ -282,6 +282,21 @@ describe("checkFreshAuditToolCall", () => {
 		);
 	});
 
+	it("refuses a glob with a parent component, and allows dots inside a name", () => {
+		for (const glob of ["src/*/../*.ts", "src/**/..", "src/*\\..\\*.ts", "src/{..,x}/*.ts"]) {
+			for (const [tool, input] of [
+				["find", { paths: [glob] }],
+				["search", { pattern: "x", paths: [glob] }],
+			] as const) {
+				expect(checkFreshAuditToolCall(tool, input, root)).toContain("glob climbs out of its base directory");
+			}
+		}
+		for (const glob of ["src/foo..*.ts", "src/**/a..b*", "src/*...ts"]) {
+			expect(checkFreshAuditToolCall("find", { paths: [glob] }, root)).toBeUndefined();
+			expect(checkFreshAuditToolCall("search", { pattern: "x", paths: [glob] }, root)).toBeUndefined();
+		}
+	});
+
 	it("refuses globs and selectors that climb out, and malformed path arguments", () => {
 		expect(checkFreshAuditToolCall("find", { paths: ["src/**/../../../outside/*"] }, root)).toBeDefined();
 		expect(checkFreshAuditToolCall("search", { pattern: "x", paths: [`${outside}/*.txt`] }, root)).toBeDefined();

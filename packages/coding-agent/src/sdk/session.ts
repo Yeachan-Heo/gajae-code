@@ -672,7 +672,11 @@ export interface CreateAgentSessionOptions {
 	bashRestrictionProfile?: BashRestrictionProfile;
 	/** `find` leaves symlinks out of its results instead of classifying them by their targets' metadata. */
 	findSkipsSymlinks?: boolean;
-	/** Tools read no ignore file; see `ToolSession.skipIgnoreFiles`. */
+	/**
+	 * Tools read no ignore file; see `ToolSession.skipIgnoreFiles`. The
+	 * workspace tree is not scanned either, at startup or later, since a scan
+	 * opens them: the session keeps `workspaceTree`, or an empty tree.
+	 */
 	skipIgnoreFiles?: boolean;
 	/** Optional per-session restriction for goal tool operations. */
 	goalToolAllowedOps?: readonly ("create" | "get" | "complete" | "resume" | "drop" | "pause")[];
@@ -2076,9 +2080,11 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			totalLines: 0,
 			agentsMdFiles: [],
 		};
+		// With no ignore file read, no scan either; see `skipIgnoreFiles`.
+		const noWorkspaceScan = options.skipIgnoreFiles === true;
 		let workspaceTreePromise: Promise<WorkspaceTree> = options.workspaceTree
 			? Promise.resolve(options.workspaceTree)
-			: workspaceTreeMode === "lazy"
+			: workspaceTreeMode === "lazy" || noWorkspaceScan
 				? Promise.resolve(emptyWorkspaceTree)
 				: logger.time("buildWorkspaceTree", () =>
 						runtimeServices.workspaceTree.get("legacy-startup").then(runtime => runtime.snapshot),
@@ -6130,8 +6136,11 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			rebuildSystemPrompt,
 			getMcpServerInstructions:
 				explicitMcpConfigPath === undefined ? () => mcpManager?.getServerInstructions() : undefined,
-			workspaceTree: options.workspaceTree ?? (workspaceTreeMode === "eager" ? resolvedWorkspaceTree : undefined),
-			workspaceTreeService: options.workspaceTree ? undefined : runtimeServices.workspaceTree,
+			workspaceTree:
+				options.workspaceTree ??
+				(workspaceTreeMode === "eager" || noWorkspaceScan ? resolvedWorkspaceTree : undefined),
+			skipIgnoreFiles: options.skipIgnoreFiles,
+			workspaceTreeService: options.workspaceTree || noWorkspaceScan ? undefined : runtimeServices.workspaceTree,
 			networkPrewarmService: runtimeServices.networkPrewarm,
 			onWorkspaceTreeReady: async tree => {
 				workspaceTreePromise = Promise.resolve(tree);

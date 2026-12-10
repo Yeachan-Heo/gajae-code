@@ -22,6 +22,7 @@ import {
 	type FreshAuditImageStore,
 	type FreshAuditWorkspaceState,
 	hashEvidenceBundle,
+	leavesWorkspaceVolume,
 	redactUnifiedDiff,
 	resolveUserPath,
 	resolveUserRequestImages,
@@ -1500,26 +1501,42 @@ describe("fresh-audit evidence bundle", () => {
 			}
 		});
 
-		it("refuses a trace target or ceiling directory on a share, and keeps trace levels", async () => {
+		it("refuses a ceiling directory on a share or linked to one, and keeps a local one", async () => {
 			const dir = repo();
 			const local = fs.mkdtempSync(path.join(os.tmpdir(), "fresh-audit-env-"));
 			tempDirs.push(local);
-			fs.symlinkSync("//attacker/share/log", path.join(local, "trace.log"));
-			const cases: Record<string, string>[] = [
-				{ GIT_TRACE: "//attacker/share/log" },
-				{ GIT_TRACE2_EVENT: "af_unix:stream://attacker/share/sock" },
-				{ GIT_TRACE_PACKET: path.join(local, "trace.log") },
-				{ GIT_CEILING_DIRECTORIES: `${local}${path.delimiter}//attacker/share` },
-			];
-			for (const vars of cases) {
-				await withEnv(vars, () => refused(dir));
+			fs.symlinkSync("//attacker/share", path.join(local, "ceiling"));
+			for (const ceiling of [`${local}${path.delimiter}//attacker/share`, path.join(local, "ceiling")]) {
+				await withEnv({ GIT_CEILING_DIRECTORIES: ceiling }, () => refused(dir));
 			}
-			await withEnv(
-				{ GIT_TRACE: "0", GIT_TRACE2_CONFIG_PARAMS: "core.*", GIT_CEILING_DIRECTORIES: local },
-				async () => {
-					expect((await collectWorkspaceState(dir)).kind).toBe("git");
-				},
-			);
+			await withEnv({ GIT_CEILING_DIRECTORIES: local }, async () => {
+				expect((await collectWorkspaceState(dir)).kind).toBe("git");
+			});
+		});
+
+		it("runs git with no trace variable, so no trace file or socket is opened", async () => {
+			const dir = repo();
+			fs.writeFileSync(path.join(dir, "a.txt"), "one\n");
+			gitIn(dir, "add", ".");
+			gitIn(dir, "commit", "-q", "-m", "init");
+			fs.writeFileSync(path.join(dir, "a.txt"), "two\n");
+			const traces = fs.mkdtempSync(path.join(os.tmpdir(), "fresh-audit-trace-"));
+			tempDirs.push(traces);
+			const names = ["GIT_TRACE", "GIT_TRACE2", "GIT_TRACE2_EVENT", "GIT_TRACE_PACKET", "GIT_TRACE_PERFORMANCE"];
+			const vars = Object.fromEntries(names.map(name => [name, path.join(traces, `${name}.log`)]));
+			const lstat = vi.spyOn(fsPromises, "lstat");
+			try {
+				await withEnv({ ...vars, git_trace_setup: path.join(traces, "lower.log") }, async () => {
+					const state = await collectWorkspaceState(dir);
+					expect(state.kind).toBe("git");
+					if (state.kind === "git") expect(state.diff).toContain("+two");
+				});
+				// Nothing was written, and the preflight did not probe the targets either.
+				expect(fs.readdirSync(traces)).toEqual([]);
+				expect(statCallsUnder(lstat, [traces])).toEqual([]);
+			} finally {
+				vi.restoreAllMocks();
+			}
 		});
 
 		it("refuses a shallow or grafts file that is a link", async () => {
@@ -1558,6 +1575,24 @@ describe("fresh-audit evidence bundle", () => {
 			expect(worktreeState.kind).toBe("git");
 			if (worktreeState.kind === "git") expect(worktreeState.diff).toContain("+in worktree");
 		});
+	});
+
+	it("treats another Windows drive than the workspace's as off its volume, the same drive as on it", () => {
+		const win = path.win32 as unknown as typeof path.posix;
+		expect(leavesWorkspaceVolume("Z:\\audit\\trace.json", "C:\\repo", win)).toBe(true);
+		expect(leavesWorkspaceVolume("z:/audit/.git", "C:\\repo", win)).toBe(true);
+		expect(leavesWorkspaceVolume("\\\\host\\share\\x", "C:\\repo", win)).toBe(true);
+		expect(leavesWorkspaceVolume("\\\\?\\C:\\x", "C:\\repo", win)).toBe(true);
+		expect(leavesWorkspaceVolume("c:\\other\\.git", "C:\\repo", win)).toBe(false);
+		expect(leavesWorkspaceVolume("C:/repo/.git/modules/x", "C:\\repo", win)).toBe(false);
+		// Relative paths are resolved against a checked base before they are used.
+		expect(leavesWorkspaceVolume("..\\x", "C:\\repo", win)).toBe(false);
+		// Drive-relative paths: git takes them as absolute on that drive.
+		expect(leavesWorkspaceVolume("Z:foo", "C:\\repo", win)).toBe(true);
+		expect(leavesWorkspaceVolume("Z:", "C:\\repo", win)).toBe(true);
+		expect(leavesWorkspaceVolume("c:foo", "C:\\repo", win)).toBe(false);
+		expect(leavesWorkspaceVolume("/srv/other/.git", "/home/u/repo", path.posix)).toBe(false);
+		expect(leavesWorkspaceVolume("//host/share", "/home/u/repo", path.posix)).toBe(true);
 	});
 
 	it("requires a git that never follows a symlinked in-tree ignore file", () => {

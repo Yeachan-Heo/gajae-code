@@ -1164,6 +1164,12 @@ export interface AgentSessionConfig {
 	) => Promise<{ systemPrompt: string[] }>;
 	/** Initial workspace tree snapshot used for the first volatile per-turn context message. */
 	workspaceTree?: WorkspaceTree;
+	/**
+	 * The session's tools read no ignore file (`ToolSession.skipIgnoreFiles`).
+	 * The workspace tree is then never re-scanned, since a scan opens them: the
+	 * initial `workspaceTree` stays the session's tree.
+	 */
+	skipIgnoreFiles?: boolean;
 	/** Called after a lazy first-turn scan publishes the resolved tree to the stable prompt builder. */
 	onWorkspaceTreeReady?: (tree: WorkspaceTree) => void | Promise<void>;
 	/** Rebuild the SSH tool from current capability discovery results. */
@@ -4967,6 +4973,7 @@ export class AgentSession {
 	#requestedToolNames: ReadonlySet<string> | undefined;
 	#baseSystemPrompt: string[];
 	#initialWorkspaceTree: WorkspaceTree | undefined;
+	#skipIgnoreFiles: boolean;
 	#workspaceTreeService: LazyService<WorkspaceTreeRuntime> | undefined;
 	#onWorkspaceTreeReady: ((tree: WorkspaceTree) => void | Promise<void>) | undefined;
 	#networkPrewarmService: LazyService<NetworkPrewarmRuntime> | undefined;
@@ -7360,6 +7367,7 @@ export class AgentSession {
 		this.#reloadSshTool = config.reloadSshTool;
 		this.#baseSystemPrompt = this.agent.state.systemPrompt;
 		this.#initialWorkspaceTree = config.workspaceTree;
+		this.#skipIgnoreFiles = config.skipIgnoreFiles === true;
 		this.#workspaceTreeService = config.workspaceTreeService;
 		this.#networkPrewarmService = config.networkPrewarmService;
 		this.#onWorkspaceTreeReady = config.onWorkspaceTreeReady;
@@ -18227,8 +18235,8 @@ export class AgentSession {
 			this.#initialWorkspaceTree = undefined;
 			includeTree = this.#cachedWorkspaceTree;
 		} else if (
-			this.#pendingWorkspaceTreeRescope ||
-			Date.now() - this.#cachedWorkspaceTreeAt >= VOLATILE_TREE_TTL_MS
+			!this.#skipIgnoreFiles &&
+			(this.#pendingWorkspaceTreeRescope || Date.now() - this.#cachedWorkspaceTreeAt >= VOLATILE_TREE_TTL_MS)
 		) {
 			// A rescope retires the cached tree regardless of TTL, and must re-scan
 			// rather than reuse the launch-root snapshot the service already holds.

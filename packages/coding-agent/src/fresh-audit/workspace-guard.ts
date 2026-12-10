@@ -131,6 +131,15 @@ export function workspacePhysicalPath(target: string, root: string): string | un
 	return physicalPath(target, path.resolve(root), realRootOf(root));
 }
 
+/**
+ * Whether a glob has a `..` path component, which would climb out of its base
+ * directory, with `/` or `\` as the separator or as a brace alternative
+ * (`{..,x}`). Dots inside a name (`foo..*.ts`) are not one.
+ */
+function climbsOut(glob: string): boolean {
+	return glob.split(/[\\/{},]/).includes("..");
+}
+
 /** Directory a tool actually walks for `candidate`, plus the glob applied under it. */
 function scopeOf(candidate: string, globs: "none" | "search" | "find"): { base: string; glob?: string } {
 	if (globs === "search") {
@@ -162,7 +171,7 @@ function checkPath(raw: string, globs: "none" | "search" | "find", root: string,
 	let found = false;
 	for (const candidate of candidates) {
 		const { base, glob } = scopeOf(candidate, globs);
-		if (glob?.includes("..")) return `${refusal} (glob climbs out of its base directory)`;
+		if (glob !== undefined && climbsOut(glob)) return `${refusal} (glob climbs out of its base directory)`;
 		const absolute = resolveToCwd(base, root);
 		if (physicalPath(absolute, root, realRoot) === undefined) return refusal;
 		if (globs !== "none") continue;

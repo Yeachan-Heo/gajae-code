@@ -2583,6 +2583,14 @@ describe("/fresh-audit through the real task executor", () => {
 		expect(child.agentRegistry).not.toBe(AgentRegistry.global());
 		expect(child.findSkipsSymlinks).toBe(true);
 		expect(child.skipIgnoreFiles).toBe(true);
+		// An explicit empty tree: the child session builds none of its own.
+		expect(child.workspaceTree).toEqual({
+			rootPath: ctx.sessionManager.getCwd(),
+			rendered: "",
+			truncated: false,
+			totalLines: 0,
+			agentsMdFiles: [],
+		});
 		expect(child.toolNames).toBeDefined();
 		for (const tool of child.toolNames ?? []) {
 			expect(["read", "search", "find", "yield"]).toContain(tool);

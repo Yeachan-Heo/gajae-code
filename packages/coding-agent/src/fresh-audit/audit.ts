@@ -419,6 +419,9 @@ export async function runFreshAudit(
 		findSkipsSymlinks: true,
 		// The walker opens ignore files (and the repository's and global ones) before any path check.
 		skipIgnoreFiles: true,
+		// An explicit empty tree: the child neither scans the workspace at startup nor lazily, a scan
+		// that opens ignore files (a root `.gitignore` symlink could lead outside) before any guard.
+		workspaceTree: { rootPath: cwd, rendered: "", truncated: false, totalLines: 0, agentsMdFiles: [] },
 		...(attachments.length > 0 ? { taskImages: attachments } : {}),
 		// A private registry keeps the critic out of the process-wide IRC roster, so no
 		// live agent (including the audited one) can message or list it.

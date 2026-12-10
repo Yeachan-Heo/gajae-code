@@ -67,7 +67,8 @@ export interface DiffOptions {
 	 * effective config gets an empty `clean`, `smudge`, and `process` and
 	 * `required=false`, and submodules are compared by their recorded commit
 	 * only (`--ignore-submodules=dirty`), since their own config may define
-	 * other filters. Needs git 2.32 or newer; an older git fails the command.
+	 * other filters. No `GIT_TRACE*` variable is inherited. Needs git 2.32 or
+	 * newer; an older git fails the command.
 	 */
 	readonly noContentFilters?: boolean;
 	/** Fail instead of fetching missing partial-clone objects from a promisor remote. */
@@ -84,8 +85,9 @@ export interface StatusOptions {
 	 * `required=false`, and submodules are compared by their recorded commit
 	 * only (`--ignore-submodules=dirty`), since their own config may define
 	 * other filters. No configured excludes file (`core.excludesFile`) is read,
-	 * and git 2.32 or newer, which never follows a symlinked in-tree ignore
-	 * file, is required; an older git fails the command.
+	 * and no `GIT_TRACE*` variable is inherited. Git 2.32 or newer, which
+	 * never follows a symlinked in-tree ignore file, is required; an older git
+	 * fails the command.
 	 */
 	readonly noContentFilters?: boolean;
 	/** Fail instead of fetching missing partial-clone objects from a promisor remote. */
@@ -196,9 +198,23 @@ interface CommandOptions {
 	 * so a git that predates the former still cannot reach a promisor remote.
 	 */
 	readonly noLazyFetch?: boolean;
+	/**
+	 * Inherit no `GIT_TRACE*` variable, so git opens no trace file or socket
+	 * the environment names (a path on a network drive, for example).
+	 */
+	readonly noTrace?: boolean;
 	readonly readOnly?: boolean;
 	readonly signal?: AbortSignal;
 	readonly stdin?: string | Uint8Array | ArrayBuffer | SharedArrayBuffer;
+}
+
+/** `env` with every `GIT_TRACE*` variable of the spawn environment unset (names compared case-insensitively). */
+function withoutTraceEnv(env: Record<string, string | undefined>): Record<string, string | undefined> {
+	const cleared = { ...env };
+	for (const name of Object.keys({ ...projectSafeSpawnEnv(), ...env })) {
+		if (name.toUpperCase().startsWith("GIT_TRACE")) cleared[name] = undefined;
+	}
+	return cleared;
 }
 
 function normalizeStdin(input: CommandOptions["stdin"]): "ignore" | Uint8Array {
@@ -231,9 +247,10 @@ async function runCommand(
 	options: CommandOptions = {},
 ): Promise<GitCommandResult> {
 	const commandArgs = withShortLivedGitConfig(options.readOnly ? withNoOptionalLocks(args) : [...args]);
-	const baseEnv = options.env
+	const configuredEnv = options.env
 		? { ...projectSafeSpawnEnv(), GIT_OPTIONAL_LOCKS: "0", ...options.env }
 		: projectSafeSpawnEnv();
+	const baseEnv = options.noTrace ? withoutTraceEnv(configuredEnv) : configuredEnv;
 	const child = Bun.spawn(["git", ...commandArgs], {
 		cwd,
 		// The inherited environment holds the autoloaded project `.env`; without
@@ -279,7 +296,7 @@ export function gitVersionAtLeastInertRead(versionOutput: string): boolean {
 }
 
 function readsInertly(cwd: string): Promise<boolean> {
-	gitVersionReadsInertly ??= runCommand(cwd, ["--version"]).then(
+	gitVersionReadsInertly ??= runCommand(cwd, ["--version"], { noTrace: true }).then(
 		result => result.exitCode === 0 && gitVersionAtLeastInertRead(result.stdout),
 	);
 	return gitVersionReadsInertly;
@@ -313,7 +330,12 @@ async function withoutContentFilters(
 	}
 	const noInheritedParameters = { ...options.env, GIT_CONFIG_PARAMETERS: undefined };
 	const listArgs = ["config", "--name-only", "-z", "--get-regexp", "^filter\\."];
-	const listed = await runCommand(cwd, listArgs, { ...options, env: noInheritedParameters, readOnly: true });
+	const listed = await runCommand(cwd, listArgs, {
+		...options,
+		env: noInheritedParameters,
+		noTrace: true,
+		readOnly: true,
+	});
 	// Exit 1 means no key matched.
 	if (listed.exitCode !== 0 && listed.exitCode !== 1) throw new GitCommandError(listArgs, listed);
 	const drivers = new Set<string>();
@@ -860,6 +882,7 @@ export const diff = Object.assign(
 		let commandOptions: CommandOptions = {
 			env: options.env,
 			noLazyFetch: options.noLazyFetch,
+			noTrace: options.noContentFilters,
 			readOnly: true,
 			signal: options.signal,
 		};
@@ -946,7 +969,12 @@ export const status = Object.assign(
 		if (options.z) args.push("-z");
 		if (options.untrackedFiles) args.push(`--untracked-files=${options.untrackedFiles}`);
 		if (options.pathspecs?.length) args.push("--", ...options.pathspecs);
-		const commandOptions = { noLazyFetch: options.noLazyFetch, readOnly: true, signal: options.signal };
+		const commandOptions = {
+			noLazyFetch: options.noLazyFetch,
+			noTrace: options.noContentFilters,
+			readOnly: true,
+			signal: options.signal,
+		};
 		if (!options.noContentFilters) return runText(cwd, args, commandOptions);
 		const inert = await withoutContentFilters(cwd, args, commandOptions);
 		return runText(cwd, inert.args, { ...commandOptions, env: inert.env });
@@ -1330,6 +1358,7 @@ export const config = {
 		const args = ["config", "--file", file, "--no-includes", "--null", "--list"];
 		const scratch = os.tmpdir();
 		const result = await runCommand(scratch, args, {
+			noTrace: true,
 			env: {
 				GIT_DIR: path.join(scratch, `gjc-no-repository-${crypto.randomUUID()}`),
 				GIT_CONFIG_PARAMETERS: undefined,
@@ -1690,10 +1719,10 @@ export const head = {
 	},
 
 	/** Current HEAD commit SHA. */
-	async sha(cwd: string, signal?: AbortSignal): Promise<string | null> {
+	async sha(cwd: string, signal?: AbortSignal, options: { noTrace?: boolean } = {}): Promise<string | null> {
 		const headState = await head.resolve(cwd);
 		if (headState?.commit) return headState.commit;
-		const result = await runCommand(cwd, ["rev-parse", "HEAD"], { readOnly: true, signal });
+		const result = await runCommand(cwd, ["rev-parse", "HEAD"], { noTrace: options.noTrace, readOnly: true, signal });
 		if (result.exitCode !== 0) return null;
 		return result.stdout.trim() || null;
 	},
@@ -1712,10 +1741,14 @@ export const head = {
 
 export const repo = {
 	/** Resolve the repository root (may be a worktree root). */
-	async root(cwd: string, signal?: AbortSignal): Promise<string | null> {
+	async root(cwd: string, signal?: AbortSignal, options: { noTrace?: boolean } = {}): Promise<string | null> {
 		const repository = await resolveRepository(cwd);
 		if (repository) return repository.repoRoot;
-		const result = await runCommand(cwd, ["rev-parse", "--show-toplevel"], { readOnly: true, signal });
+		const result = await runCommand(cwd, ["rev-parse", "--show-toplevel"], {
+			noTrace: options.noTrace,
+			readOnly: true,
+			signal,
+		});
 		if (result.exitCode !== 0) return null;
 		return result.stdout.trim() || null;
 	},

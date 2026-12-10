@@ -13,6 +13,7 @@ import type { ContributionPrepResult } from "@gajae-code/coding-agent/session/co
 import * as contributionPrepModule from "@gajae-code/coding-agent/session/contribution-prep";
 import { convertToLlm } from "@gajae-code/coding-agent/session/messages";
 import { SessionManager } from "@gajae-code/coding-agent/session/session-manager";
+import * as workspaceTreeModule from "@gajae-code/coding-agent/workspace-tree";
 import { TempDir } from "@gajae-code/utils";
 import * as z from "zod/v4";
 
@@ -142,6 +143,57 @@ describe("AgentSession volatile context cache prefix extension", () => {
 		authStorage?.close();
 		authStorage = undefined;
 		tempDir.removeSync();
+	});
+
+	it("never re-scans the workspace tree of a session whose tools read no ignore file", async () => {
+		const empty = { rootPath: tempDir.path(), rendered: "", truncated: false, totalLines: 0, agentsMdFiles: [] };
+		const scans = spyOn(workspaceTreeModule, "buildWorkspaceTree").mockResolvedValue(empty);
+		const realNow = Date.now;
+		let offset = 0;
+		const now = spyOn(Date, "now").mockImplementation(() => realNow() + offset);
+		const model = session.agent.state.model;
+		const run = async (skipIgnoreFiles: boolean) => {
+			await session.dispose();
+			const agent = new Agent({
+				getApiKey: () => "test-key",
+				initialState: { model, systemPrompt: ["Test system prompt"], tools: [], messages: [] },
+				convertToLlm,
+				streamFn: () => {
+					const response = createTextAssistantMessage("done");
+					const stream = new AssistantMessageEventStream();
+					queueMicrotask(() => {
+						stream.push({ type: "start", partial: response });
+						stream.push({ type: "done", reason: "stop", message: response });
+					});
+					return stream;
+				},
+			});
+			session = new AgentSession({
+				agent,
+				sessionManager: SessionManager.inMemory(tempDir.path()),
+				settings,
+				modelRegistry,
+				toolRegistry: new Map(),
+				workspaceTree: empty,
+				skipIgnoreFiles,
+			});
+			for (let turn = 0; turn < 3; turn++) {
+				// Past the refresh interval before every turn.
+				offset += 120_000;
+				await session.prompt(`turn ${turn}?`);
+			}
+		};
+		try {
+			await run(false);
+			// Control: the same session without the flag re-scans once the interval has passed.
+			expect(scans).toHaveBeenCalled();
+			scans.mockClear();
+			await run(true);
+			expect(scans).not.toHaveBeenCalled();
+		} finally {
+			scans.mockRestore();
+			now.mockRestore();
+		}
 	});
 
 	it("maintains volatile context as a prefix extension across multiple turns with tool calls", async () => {

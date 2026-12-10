@@ -822,7 +822,25 @@ function isMissing(error: unknown): boolean {
 const PATH_SEPARATORS = process.platform === "win32" ? /[\\/]+/ : /\/+/;
 
 function refuseNetwork(what: string): UnsafeGitMetadataError {
-	return new UnsafeGitMetadataError(`${what} leads to a network or device path; the working tree was not read`);
+	return new UnsafeGitMetadataError(
+		`${what} leads to a network or device path or another drive; the working tree was not read`,
+	);
+}
+
+/**
+ * Whether `target` is a UNC or device path, or an absolute path on another
+ * drive than `volume` (the workspace's filesystem root). A Windows drive
+ * letter may be mapped to a network share, and even an `lstat` there is
+ * network I/O, so metadata and environment paths must stay on the
+ * workspace's own drive. On POSIX every absolute path shares the root `/`.
+ */
+export function leavesWorkspaceVolume(target: string, volume: string, pathApi: typeof path.posix = path): boolean {
+	if (isNetworkPath(target)) return true;
+	// Git takes a drive-relative `Z:foo` (or `Z:`) as absolute on that drive; so does this check.
+	const drive = pathApi.sep === "\\" ? /^[A-Za-z]:/.exec(target)?.[0] : undefined;
+	if (drive === undefined && !pathApi.isAbsolute(target)) return false;
+	const driveOf = (root: string) => root.replace(/[\\/]+$/, "").toLowerCase();
+	return (drive ?? driveOf(pathApi.parse(target).root)).toLowerCase() !== driveOf(pathApi.parse(volume).root);
 }
 
 function refuseRedirect(what: string): UnsafeGitMetadataError {
@@ -832,11 +850,11 @@ function refuseRedirect(what: string): UnsafeGitMetadataError {
 /**
  * Where `target` (absolute) resolves, following each symlink one component at
  * a time with `lstat` and `readlink`; a nonexistent tail is kept. Throws
- * {@link UnsafeGitMetadataError} before touching a link target that is a UNC
- * or device path.
+ * {@link UnsafeGitMetadataError} before touching a target that leaves the
+ * workspace's `volume` ({@link leavesWorkspaceVolume}).
  */
-async function localGitPath(target: string, what: string): Promise<string> {
-	if (isNetworkPath(target)) throw refuseNetwork(what);
+async function localGitPath(volume: string, target: string, what: string): Promise<string> {
+	if (leavesWorkspaceVolume(target, volume)) throw refuseNetwork(what);
 	const parsed = path.parse(target);
 	let current = parsed.root;
 	let components = target.slice(parsed.root.length).split(PATH_SEPARATORS).filter(Boolean);
@@ -862,9 +880,9 @@ async function localGitPath(target: string, what: string): Promise<string> {
 		}
 		if (++hops > MAX_GIT_METADATA_LINK_HOPS) throw new Error(`${what} has too many levels of symbolic links`);
 		const link = await fs.readlink(next);
-		if (isNetworkPath(link)) throw refuseNetwork(what);
+		if (leavesWorkspaceVolume(link, volume)) throw refuseNetwork(what);
 		const resolved = path.resolve(current, link);
-		if (isNetworkPath(resolved)) throw refuseNetwork(what);
+		if (leavesWorkspaceVolume(resolved, volume)) throw refuseNetwork(what);
 		const root = path.parse(resolved).root;
 		current = root;
 		components = [...resolved.slice(root.length).split(PATH_SEPARATORS).filter(Boolean), ...components];
@@ -874,10 +892,11 @@ async function localGitPath(target: string, what: string): Promise<string> {
 
 /** Kind of what `target` resolves to after {@link localGitPath}; undefined when it does not exist. */
 async function localGitEntry(
+	volume: string,
 	target: string,
 	what: string,
 ): Promise<{ path: string; kind: "file" | "directory" | "other" } | undefined> {
-	const resolved = await localGitPath(target, what);
+	const resolved = await localGitPath(volume, target, what);
 	try {
 		const stats = await fs.lstat(resolved);
 		return { path: resolved, kind: stats.isFile() ? "file" : stats.isDirectory() ? "directory" : "other" };
@@ -888,16 +907,16 @@ async function localGitEntry(
 }
 
 /** Contents of a metadata file, read only once its own path is local and it is a regular file. */
-async function readGitMetadataFile(file: string, what: string): Promise<string | undefined> {
-	const entry = await localGitEntry(file, what);
+async function readGitMetadataFile(volume: string, file: string, what: string): Promise<string | undefined> {
+	const entry = await localGitEntry(volume, file, what);
 	return entry?.kind === "file" ? fs.readFile(entry.path, "utf8") : undefined;
 }
 
 /** A path stored in git metadata (`gitdir:`, `commondir`, alternates), resolved against `base` and checked. */
-async function localStoredPath(stored: string, base: string, what: string): Promise<string> {
+async function localStoredPath(volume: string, stored: string, base: string, what: string): Promise<string> {
 	const value = stored.trim();
-	if (isNetworkPath(value)) throw refuseNetwork(what);
-	return localGitPath(path.resolve(base, value), what);
+	if (leavesWorkspaceVolume(value, volume)) throw refuseNetwork(what);
+	return localGitPath(volume, path.resolve(base, value), what);
 }
 
 /** Git follows `info/alternates` of each alternate object store this deep. */
@@ -909,6 +928,7 @@ const MAX_ALTERNATE_DEPTH = 5;
  * cycle or a repeated line costs one visit.
  */
 async function assertLocalAlternates(
+	volume: string,
 	objects: string,
 	gitDir: string,
 	depth: number,
@@ -916,22 +936,24 @@ async function assertLocalAlternates(
 ): Promise<void> {
 	if (depth > MAX_ALTERNATE_DEPTH) return;
 	const alternatesFile = path.join(objects, "info", "alternates");
-	const alternates = await readGitMetadataFile(alternatesFile, alternatesFile);
+	const alternates = await readGitMetadataFile(volume, alternatesFile, alternatesFile);
 	for (const line of alternates?.split("\n") ?? []) {
 		if (line.trim() === "" || line.startsWith("#")) continue;
 		// Git C-unquotes a quoted line; refuse it rather than reimplement the unquoting.
 		if (line.startsWith('"')) throw refuseNetwork(`a quoted object alternate of ${gitDir}`);
-		const alternate = await localStoredPath(line, objects, `an object alternate of ${gitDir}`);
+		const alternate = await localStoredPath(volume, line, objects, `an object alternate of ${gitDir}`);
 		if (visited.has(alternate)) continue;
 		visited.add(alternate);
-		if ((await localGitEntry(alternate, alternate))?.kind === "directory") {
-			await assertLocalAlternates(alternate, gitDir, depth + 1, visited);
+		if ((await localGitEntry(volume, alternate, alternate))?.kind === "directory") {
+			await assertLocalAlternates(volume, alternate, gitDir, depth + 1, visited);
 		}
 	}
 }
 
 /** Where the metadata being checked sends git. */
 interface GitDirContext {
+	/** The workspace's filesystem root; see {@link leavesWorkspaceVolume}. */
+	volume: string;
 	/**
 	 * The working tree git reads: the directory that holds the `.git` name,
 	 * link-resolved. Undefined where git takes no `core.worktree` from the
@@ -945,13 +967,14 @@ interface GitDirContext {
 /**
  * Refuse a repository config file that redirects git: any `include` or
  * `includeIf` (git would read another file, possibly on a share), a
- * `core.worktree` on a UNC or device path or, where git takes it, naming
- * anything but {@link GitDirContext.worktree}, or a
- * `core.attributesFile` or `core.excludesFile` on a UNC or device path. The
+ * `core.worktree` on a UNC or device path or another drive or, where git
+ * takes it, naming anything but {@link GitDirContext.worktree}, or a
+ * `core.attributesFile` or `core.excludesFile` on a UNC or device path or
+ * another drive. The
  * file is parsed by git itself, without following its includes.
  */
 async function assertConfigStaysLocal(file: string, context: GitDirContext, signal?: AbortSignal): Promise<void> {
-	const entry = await localGitEntry(file, file);
+	const entry = await localGitEntry(context.volume, file, file);
 	if (!entry) return;
 	if (entry.kind !== "file") throw refuseRedirect(`${file} is not a regular file`);
 	for (const [key, value] of await git.config.entriesOfFile(entry.path, signal)) {
@@ -961,13 +984,17 @@ async function assertConfigStaysLocal(file: string, context: GitDirContext, sign
 		if (key === "core.worktree") {
 			if (value === undefined) throw refuseRedirect(`${file} sets core.worktree without a path`);
 			for (const base of context.bases) {
-				const target = await localStoredPath(value, base, `core.worktree in ${file}`);
+				const target = await localStoredPath(context.volume, value, base, `core.worktree in ${file}`);
 				if (context.worktree !== undefined && target !== context.worktree) {
 					throw refuseRedirect(`core.worktree in ${file} moves the working tree away from ${context.worktree}`);
 				}
 			}
 		}
-		if ((key === "core.attributesfile" || key === "core.excludesfile") && value && isNetworkPath(value.trim())) {
+		if (
+			(key === "core.attributesfile" || key === "core.excludesfile") &&
+			value &&
+			leavesWorkspaceVolume(value.trim(), context.volume)
+		) {
 			throw refuseNetwork(`${key} in ${file}`);
 		}
 	}
@@ -988,11 +1015,11 @@ async function assertLocalGitDir(
 	signal?: AbortSignal,
 ): Promise<void> {
 	for (const name of ["HEAD", "config", "index", "packed-refs", "refs", "objects"]) {
-		await localGitPath(path.join(gitDir, name), path.join(gitDir, name));
+		await localGitPath(context.volume, path.join(gitDir, name), path.join(gitDir, name));
 	}
 	for (const parts of IN_PLACE_GIT_FILES) {
 		const named = path.join(gitDir, ...parts);
-		const entry = await localGitEntry(named, named);
+		const entry = await localGitEntry(context.volume, named, named);
 		if (entry && (entry.path !== named || entry.kind !== "file")) {
 			throw refuseRedirect(`${named} is a link or not a regular file`);
 		}
@@ -1000,10 +1027,12 @@ async function assertLocalGitDir(
 	let commonDir: string | undefined;
 	if (followCommonDir) {
 		const commonFile = path.join(gitDir, "commondir");
-		const common = await readGitMetadataFile(commonFile, commonFile);
-		if (common !== undefined) commonDir = await localStoredPath(common, gitDir, `the commondir of ${gitDir}`);
+		const common = await readGitMetadataFile(context.volume, commonFile, commonFile);
+		if (common !== undefined)
+			commonDir = await localStoredPath(context.volume, common, gitDir, `the commondir of ${gitDir}`);
 	}
 	const scope: GitDirContext = {
+		volume: context.volume,
 		// Git takes `core.worktree` only from a git dir without a `commondir`.
 		worktree: commonDir === undefined ? context.worktree : undefined,
 		bases: [...new Set([...context.bases, gitDir])],
@@ -1011,8 +1040,8 @@ async function assertLocalGitDir(
 	for (const name of ["config", "config.worktree"]) {
 		await assertConfigStaysLocal(path.join(gitDir, name), scope, signal);
 	}
-	const objects = await localGitPath(path.join(gitDir, "objects"), path.join(gitDir, "objects"));
-	await assertLocalAlternates(objects, gitDir, 0);
+	const objects = await localGitPath(context.volume, path.join(gitDir, "objects"), path.join(gitDir, "objects"));
+	await assertLocalAlternates(context.volume, objects, gitDir, 0);
 	if (commonDir !== undefined) await assertLocalGitDir(commonDir, scope, false, signal);
 }
 
@@ -1029,27 +1058,22 @@ const GIT_REDIRECTING_ENV = [
 ] as const;
 
 /**
- * Refuse an environment that redirects git ({@link GIT_REDIRECTING_ENV}), a
- * `GIT_TRACE*` target that is a UNC or device path or a local link to one (a
- * trace file or `af_unix:` socket is opened by every git command), or a
- * `GIT_CEILING_DIRECTORIES` entry that is (discovery resolves each entry).
+ * Refuse an environment that redirects git ({@link GIT_REDIRECTING_ENV}), or
+ * a `GIT_CEILING_DIRECTORIES` entry that leaves the workspace's `volume` or
+ * links off it (discovery resolves each entry). `GIT_TRACE*` needs no check:
+ * the audit's git commands inherit none of it.
  */
-async function assertGitEnvironmentStaysLocal(): Promise<void> {
+async function assertGitEnvironmentStaysLocal(volume: string): Promise<void> {
 	const redirecting = new Set<string>(GIT_REDIRECTING_ENV);
 	for (const [rawName, value] of Object.entries(projectSafeSpawnEnv())) {
 		if (!value) continue;
 		// Windows environment names are case-insensitive.
 		const name = rawName.toUpperCase();
 		if (redirecting.has(name)) throw refuseRedirect(`the environment variable ${name} redirects git`);
-		const targets =
-			name === "GIT_CEILING_DIRECTORIES"
-				? value.split(path.delimiter)
-				: name.startsWith("GIT_TRACE")
-					? [value.replace(/^af_unix:(?:stream:|dgram:)?/i, "")]
-					: [];
-		for (const target of targets) {
-			if (isNetworkPath(target)) throw refuseNetwork(`the environment variable ${name}`);
-			if (path.isAbsolute(target)) await localGitPath(target, `the environment variable ${name}`);
+		if (name !== "GIT_CEILING_DIRECTORIES") continue;
+		for (const target of value.split(path.delimiter)) {
+			if (leavesWorkspaceVolume(target, volume)) throw refuseNetwork(`the environment variable ${name}`);
+			if (path.isAbsolute(target)) await localGitPath(volume, target, `the environment variable ${name}`);
 		}
 	}
 }
@@ -1068,10 +1092,12 @@ function gitDirPointers(content: string): string[] {
 }
 
 /**
- * Refuse a workspace whose git metadata leads to a UNC or device path, or
+ * Refuse a workspace whose git metadata leads to a UNC or device path or to
+ * another drive than the workspace's ({@link leavesWorkspaceVolume}), or
  * redirects git, before anything resolves the repository or runs git, both of
- * which follow it. An environment that redirects git, or names a share for
- * it to open, is refused ({@link assertGitEnvironmentStaysLocal}).
+ * which follow it. An environment that redirects git, or names a ceiling
+ * directory off the workspace's drive, is refused
+ * ({@link assertGitEnvironmentStaysLocal}).
  * Every `.git` from `cwd` up to the filesystem root is checked, since
  * repository discovery moves past one that does not resolve: the `.git`
  * itself (a symlink, or a `gitdir:` file read both as the resolver and as git
@@ -1079,21 +1105,22 @@ function gitDirPointers(content: string): string[] {
  * above, and object alternates.
  */
 export async function assertLocalGitMetadata(cwd: string, signal?: AbortSignal): Promise<void> {
-	await assertGitEnvironmentStaysLocal();
 	let dir = path.resolve(cwd);
+	const volume = path.parse(dir).root;
+	await assertGitEnvironmentStaysLocal(volume);
 	for (;;) {
 		const candidate = path.join(dir, ".git");
-		const entry = await localGitEntry(candidate, candidate);
-		const worktree = await localGitPath(dir, dir);
+		const entry = await localGitEntry(volume, candidate, candidate);
+		const worktree = await localGitPath(volume, dir, dir);
 		if (entry?.kind === "directory") {
-			await assertLocalGitDir(entry.path, { worktree, bases: [candidate] }, true, signal);
+			await assertLocalGitDir(entry.path, { volume, worktree, bases: [candidate] }, true, signal);
 		} else if (entry?.kind === "file") {
 			for (const pointer of gitDirPointers(await fs.readFile(entry.path, "utf8"))) {
 				// A relative pointer is relative to the directory that holds the `.git` name, not to a link target.
-				const gitDir = await localStoredPath(pointer, dir, `the gitdir named by ${candidate}`);
-				if ((await localGitEntry(gitDir, gitDir))?.kind === "directory") {
+				const gitDir = await localStoredPath(volume, pointer, dir, `the gitdir named by ${candidate}`);
+				if ((await localGitEntry(volume, gitDir, gitDir))?.kind === "directory") {
 					const named = path.resolve(dir, pointer.trim());
-					await assertLocalGitDir(gitDir, { worktree, bases: [named] }, true, signal);
+					await assertLocalGitDir(gitDir, { volume, worktree, bases: [named] }, true, signal);
 				}
 			}
 		}
@@ -1181,13 +1208,13 @@ export async function collectWorkspaceState(
 	}
 	let root: string | null;
 	try {
-		root = await git.repo.root(cwd, signal);
+		root = await git.repo.root(cwd, signal, { noTrace: true });
 	} catch {
 		root = null;
 	}
 	if (!root) return { kind: "not_git" };
 	try {
-		const head = await git.head.sha(cwd, signal);
+		const head = await git.head.sha(cwd, signal, { noTrace: true });
 		const status = truncateChars(
 			redact(
 				await git.status(cwd, {
