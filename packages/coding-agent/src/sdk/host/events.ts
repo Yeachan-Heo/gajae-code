@@ -37,10 +37,41 @@ const REDACTED_REPLAY_KINDS: ReadonlySet<string> = new Set([
 ]);
 
 const outboundRedactBySession = new Map<string, boolean>();
+const streamsBySession = new Map<string, Set<WeakRef<SessionEventStream>>>();
+const streamCleanupRegistry = new FinalizationRegistry<{ sessionId: string; ref: WeakRef<SessionEventStream> }>(
+	({ sessionId, ref }) => {
+		const streams = streamsBySession.get(sessionId);
+		if (!streams) return;
+		streams.delete(ref);
+		if (streams.size === 0) streamsBySession.delete(sessionId);
+	},
+);
 
 /** Notification policy refresh records the live redaction bit for one session ring. */
 export function setSessionOutboundRedact(sessionId: string, enabled: boolean): void {
 	outboundRedactBySession.set(sessionId, enabled);
+}
+
+/**
+ * Clear the process-wide outbound redaction entry for a session once no host owns it.
+ * Any still-live `SessionEventStream` already bound to that session latches active redaction
+ * locally before the map entry is deleted so retained streams cannot replay withheld frames.
+ */
+export function clearSessionOutboundRedact(sessionId: string): void {
+	const activeRedact = outboundRedactBySession.get(sessionId);
+	const streams = streamsBySession.get(sessionId);
+	if (streams) {
+		for (const ref of streams) {
+			const stream = ref.deref();
+			if (!stream) {
+				streams.delete(ref);
+				continue;
+			}
+			if (activeRedact === true) stream.latchOutboundRedact();
+		}
+		if (streams.size === 0) streamsBySession.delete(sessionId);
+	}
+	outboundRedactBySession.delete(sessionId);
 }
 
 function frameSessionId(frame: SdkFrame): string | undefined {
@@ -81,6 +112,10 @@ export class SessionEventStream {
 	get sequence(): number {
 		return this.#seq;
 	}
+	/** Queries a client must re-run after a replay concedes events. */
+	get resyncQueries(): string[] {
+		return [...this.#resyncQueries];
+	}
 
 	/** Follow the session redaction bit. Replay then drops kinds emit sites already suppress. */
 	setOutboundRedact(enabled: boolean): void {
@@ -88,8 +123,24 @@ export class SessionEventStream {
 		if (this.#sessionId !== undefined) outboundRedactBySession.set(this.#sessionId, enabled);
 	}
 
-	restart(): number {
-		this.#generation += 1;
+	/**
+	 * Snapshot active session redaction onto this stream without writing back to
+	 * `outboundRedactBySession`, keeping stopped or retained streams fail-closed.
+	 */
+	latchOutboundRedact(): void {
+		if (this.#replayRedact()) this.#outboundRedact = true;
+	}
+
+	/**
+	 * Open the next event namespace. `floor` lets the owning host keep namespaces
+	 * distinct across host instances of one session; within one stream the
+	 * generation still only advances.
+	 */
+	restart(floor = 0): number {
+		if (!Number.isSafeInteger(floor)) throw new Error("SDK event generation floor must be a safe integer.");
+		const next = Math.max(this.#generation + 1, floor);
+		if (!Number.isSafeInteger(next)) throw new Error("SDK event generation is exhausted.");
+		this.#generation = next;
 		this.#seq = 0;
 		this.#frames = [];
 		return this.#generation;
@@ -149,7 +200,17 @@ export class SessionEventStream {
 
 	#noteSession(frame: SdkFrame): void {
 		if (this.#sessionId !== undefined) return;
-		this.#sessionId = frameSessionId(frame);
+		const sessionId = frameSessionId(frame);
+		if (sessionId === undefined) return;
+		this.#sessionId = sessionId;
+		let streams = streamsBySession.get(sessionId);
+		if (!streams) {
+			streams = new Set();
+			streamsBySession.set(sessionId, streams);
+		}
+		const ref = new WeakRef(this);
+		streams.add(ref);
+		streamCleanupRegistry.register(this, { sessionId, ref });
 	}
 
 	#noteConfigRedact(frame: SdkFrame): void {

@@ -1,5 +1,29 @@
 # Modes TUI design system
 
+## Live subagent session focus
+
+This feature extends the **existing design system**: the Session Observer frame,
+transcript navigation, semantic theme roles, and shared single-line `Input`.
+Ctrl+S retains its configured global observer binding; no global key is added.
+Within the observer, `s` opens a bounded roster including Main Session, arrows or
+j/k select, and Enter focuses. Main Session or Escape returns to the untouched
+main editor while background work continues. Existing bracket/arrow cycling
+remains available. Transcript rows follow live assistant and tool updates.
+
+`i` opens a single-line steer composer for the named child. Input owns navigation
+until Escape cancels or Enter queues the message. Sending is single-flight;
+success explicitly says queued, and failure retains the draft and displays the
+error. Missing, completed, aborted, and paused children cannot receive a steer.
+There is no fallback to the main editor and no implicit resume. The roster shows
+status words independent of color and scrolls a 15-row window. Composer/status
+rows replace footer space rather than growing the full-screen overlay. Long and
+CJK labels use the existing cell-width truncation; Input uses its existing
+grapheme-aware horizontal scrolling. No animation or new theme tokens are added.
+
+The focused-session tests exercise roster, live, completion, and failure states
+with fake lifecycle events. Captures must retain ANSI styling and identify the
+fixture source; they do not establish a live provider/network run.
+
 ## Workflow branch and sources
 
 This surface uses the **extract existing system first** branch from
@@ -520,3 +544,39 @@ at `80x24/ascii-no-color`, `compact-collapsed-mixed/48x36/unicode-color`, and
 the viewport is captured once (`top`); an overflowing entry is captured at
 `top`, `middle`, and `bottom` so no tail is hidden. Every capture has
 `terminal.txt`, `terminal-ansi.txt`, `terminal.html`, and `metadata.json`.
+
+## Held-session warning and picker marker
+
+Source: `components/session-held-warning.ts` (the dialog), `components/session-selector.ts`
+(the marker), session single-owner design §3.1. This section extends the confirmation
+grammar above; it adds no tokens and no new component class (`session-held-warning.ts` is a
+factory over `HookSelectorComponent`).
+
+- **Anatomy:** a `HookSelectorComponent`, the same frame as "Resume this session?": border,
+  a bold heading `This session is open in another process`, one line naming the session by
+  its short id and the holder by its fixed phrase (`another terminal (pid N)`), one line
+  `Only one process can write a session at a time.`, then the options `Fork into a new
+  session — copy the conversation and continue there` (focused), `Continue here — close the
+  session host and open it here` (only when the holder is a broker-launched host) and
+  `Cancel`, the standard dim key hint, border. At launch and in the picker, `f`, `h` and `c`
+  are accelerators; the `/resume` hook selector has none.
+- **Continue here refused:** when the host is running a turn, the same dialog shows again
+  with one blank line and `The session is running a turn; try again when it finishes.` under
+  the warning lines; any other refusal shows its fixed reason there.
+- **Where it appears:** before the TUI starts (a one-shot TUI after one blank row, as the
+  picker does), appended under the `--resume` picker like the resume confirmation, and as
+  the TUI's hook selector for `/resume`. Escape is Cancel everywhere.
+- **States:** focused Fork (default); Cancel returns where the user was (exits at launch,
+  back to the list in the picker, stays in the session for `/resume`); Fork opens the copy
+  idle and a status message (at launch, a startup notice) says `Forked into a new session.
+  The original stays with <holder>.`
+- **Marker:** a session list row another process holds ends with
+  `<format.bullet> in terminal` (or `in app`, `in gjc -p`, `in session host`, `in SDK app`,
+  `in subagent`, `in use`) in `warning`. The title is truncated first so the marker stays
+  visible. The marker carries a word, not only a symbol and a color.
+- **Content safety:** only fixed copy, the holder phrase (validated surface and pid) and a
+  safe short id reach the dialog; no title, path or record text another process wrote.
+- **Responsive:** at 80 columns the heading, the options and a terminal holder's line fit; a
+  longer holder phrase (`an application using the gjc SDK (pid N)`) wraps. At 60 columns the
+  holder line and the Fork label wrap inside the frame. The copy is English only, with no CJK
+  text.

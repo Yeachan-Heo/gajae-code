@@ -1,4 +1,12 @@
-import { type KeyId, matchesKey, parseKey } from "./keys";
+import {
+	canonicalizeKeyId,
+	isKittyProtocolActive,
+	isWindowsTerminalSession,
+	type KeyId,
+	matchesKey,
+	parseKey,
+	resolveKeyMatchCandidates,
+} from "./keys";
 
 /**
  * Global keybinding registry.
@@ -31,7 +39,6 @@ export interface Keybindings {
 	"tui.input.newLine": true;
 	"tui.input.submit": true;
 	"tui.input.tab": true;
-	"tui.input.copy": true;
 	// Generic selection actions
 	"tui.select.up": true;
 	"tui.select.down": true;
@@ -123,7 +130,6 @@ export const TUI_KEYBINDINGS = {
 	"tui.input.newLine": { defaultKeys: "shift+enter", description: "Insert newline" },
 	"tui.input.submit": { defaultKeys: "enter", description: "Submit input" },
 	"tui.input.tab": { defaultKeys: "tab", description: "Tab / autocomplete" },
-	"tui.input.copy": { defaultKeys: "ctrl+c", description: "Copy selection" },
 	"tui.select.up": { defaultKeys: "up", description: "Move selection up" },
 	"tui.select.down": { defaultKeys: "down", description: "Move selection down" },
 	"tui.select.pageUp": { defaultKeys: "pageUp", description: "Selection page up" },
@@ -204,11 +210,23 @@ function cloneKeybindingsConfig(config: KeybindingsConfig): KeybindingsConfig {
 	return clone;
 }
 
+const SHIFTED_ASCII_LETTERS: ReadonlyArray<string> = Array.from(
+	{ length: 26 },
+	(_, index) => `shift+${String.fromCharCode(97 + index)}`,
+);
+
 export class KeybindingsManager {
 	#definitions: KeybindingDefinitions;
 	#userBindings: KeybindingsConfig;
 	#keysById = new Map<Keybinding, KeyId[]>();
 	#conflicts: KeybindingConflict[] = [];
+	#bindingsByCanonicalKey = new Map<string, Set<Keybinding>>();
+	#bindingsByShiftedSymbol = new Map<string, Set<Keybinding>>();
+	#lastMatchData: string | undefined;
+	#lastMatchKittyActive = false;
+	#lastMatchUseFallback = false;
+	#lastPrimaryMatches: Set<Keybinding> | undefined;
+	#lastSecondaryMatches: Set<Keybinding> | undefined;
 
 	constructor(definitions: KeybindingDefinitions, userBindings: KeybindingsConfig = {}) {
 		this.#definitions = definitions;
@@ -219,6 +237,12 @@ export class KeybindingsManager {
 	#rebuild(): void {
 		this.#keysById.clear();
 		this.#conflicts = [];
+		this.#bindingsByCanonicalKey.clear();
+		this.#bindingsByShiftedSymbol.clear();
+		this.#lastMatchData = undefined;
+		this.#lastMatchUseFallback = false;
+		this.#lastPrimaryMatches = undefined;
+		this.#lastSecondaryMatches = undefined;
 
 		const userClaims = new Map<KeyId, Set<Keybinding>>();
 		for (const [keybinding, keys] of Object.entries(this.#userBindings)) {
@@ -237,24 +261,100 @@ export class KeybindingsManager {
 		}
 
 		for (const [id, definition] of Object.entries(this.#definitions)) {
+			const bindingId = id as Keybinding;
 			const userKeys = this.#userBindings[id];
 			const keys = userKeys === undefined ? normalizeKeys(definition.defaultKeys) : normalizeKeys(userKeys);
-			this.#keysById.set(id as Keybinding, keys);
+			this.#keysById.set(bindingId, keys);
+
+			for (const key of keys) {
+				const canonical = canonicalizeKeyId(key);
+				if (canonical !== undefined) {
+					let set = this.#bindingsByCanonicalKey.get(canonical);
+					if (!set) {
+						set = new Set<Keybinding>();
+						this.#bindingsByCanonicalKey.set(canonical, set);
+					}
+					set.add(bindingId);
+				}
+				if (SHIFTED_SYMBOL_KEYS.has(key)) {
+					let shiftedSet = this.#bindingsByShiftedSymbol.get(key);
+					if (!shiftedSet) {
+						shiftedSet = new Set<Keybinding>();
+						this.#bindingsByShiftedSymbol.set(key, shiftedSet);
+					}
+					shiftedSet.add(bindingId);
+				}
+			}
 		}
 	}
 
 	matches(data: string, keybinding: Keybinding): boolean {
-		const keys = this.#keysById.get(keybinding) ?? [];
-		for (const key of keys) {
-			if (matchesKey(data, key)) return true;
+		const len = data.length;
+		if (len === 1) {
+			const code = data.charCodeAt(0);
+			if (code >= 0x20 && code <= 0x7e) {
+				const canonical =
+					code === 0x20 ? "space" : code >= 0x41 && code <= 0x5a ? SHIFTED_ASCII_LETTERS[code - 0x41]! : data;
+				return this.#bindingsByCanonicalKey.get(canonical)?.has(keybinding) === true;
+			}
+			if (code > 0x7f) return false;
+			if (code === 0x08) {
+				const resolved = isWindowsTerminalSession() ? "ctrl+backspace" : "backspace";
+				return this.#bindingsByCanonicalKey.get(resolved)?.has(keybinding) === true;
+			}
+			const resolved = resolveKeyMatchCandidates(data);
+			if (resolved.primary !== undefined && this.#bindingsByCanonicalKey.get(resolved.primary)?.has(keybinding)) {
+				return true;
+			}
+			return (
+				resolved.secondary !== undefined &&
+				this.#bindingsByCanonicalKey.get(resolved.secondary)?.has(keybinding) === true
+			);
+		}
+		if (len === 0 || data.charCodeAt(0) !== 0x1b) {
+			return false;
 		}
 
-		// Handle shifted symbol keys (e.g., shift+- produces _ on US layout)
-		const parsed = parseKey(data);
-		if (!parsed?.startsWith("shift+")) return false;
-		const keyName = parsed.slice("shift+".length);
-		if (!SHIFTED_SYMBOL_KEYS.has(keyName)) return false;
-		return keys.includes(keyName as KeyId);
+		const kittyActive = isKittyProtocolActive();
+		if (this.#lastMatchData !== data || this.#lastMatchKittyActive !== kittyActive) {
+			this.#lastMatchData = data;
+			this.#lastMatchKittyActive = kittyActive;
+			const resolved = resolveKeyMatchCandidates(data);
+			this.#lastMatchUseFallback = resolved.useFallback;
+			if (resolved.useFallback) {
+				this.#lastPrimaryMatches = undefined;
+				this.#lastSecondaryMatches = undefined;
+			} else {
+				this.#lastPrimaryMatches =
+					resolved.primary !== undefined ? this.#bindingsByCanonicalKey.get(resolved.primary) : undefined;
+				if (resolved.primary?.startsWith("shift+")) {
+					const keyName = resolved.primary.slice("shift+".length);
+					this.#lastSecondaryMatches = SHIFTED_SYMBOL_KEYS.has(keyName)
+						? this.#bindingsByShiftedSymbol.get(keyName)
+						: undefined;
+				} else if (resolved.secondary !== undefined) {
+					this.#lastSecondaryMatches = this.#bindingsByCanonicalKey.get(resolved.secondary);
+				} else {
+					this.#lastSecondaryMatches = undefined;
+				}
+			}
+		}
+
+		if (this.#lastMatchUseFallback) {
+			const keys = this.#keysById.get(keybinding) ?? [];
+			for (const key of keys) {
+				if (matchesKey(data, key)) return true;
+			}
+
+			// Handle shifted symbol keys (e.g., shift+- produces _ on US layout)
+			const parsed = parseKey(data);
+			if (!parsed?.startsWith("shift+")) return false;
+			const keyName = parsed.slice("shift+".length);
+			if (!SHIFTED_SYMBOL_KEYS.has(keyName)) return false;
+			return keys.includes(keyName as KeyId);
+		}
+
+		return this.#lastPrimaryMatches?.has(keybinding) === true || this.#lastSecondaryMatches?.has(keybinding) === true;
 	}
 
 	getKeys(keybinding: Keybinding): KeyId[] {

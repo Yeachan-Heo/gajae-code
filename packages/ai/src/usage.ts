@@ -6,6 +6,7 @@
  */
 import * as z from "zod/v4";
 import type { Provider } from "./types";
+import type { EcPrivateJwk } from "./utils/oauth/google-ai-ultra";
 export type UsageUnit = "percent" | "tokens" | "requests" | "usd" | "minutes" | "bytes" | "unknown";
 
 export type UsageStatus = "ok" | "warning" | "exhausted" | "unknown";
@@ -78,6 +79,29 @@ export interface UsageReport {
 	limits: UsageLimit[];
 	metadata?: Record<string, unknown>;
 	raw?: unknown;
+}
+
+function usedFractionOf(limit: UsageLimit): number {
+	const { amount } = limit;
+	if (amount.usedFraction !== undefined) return amount.usedFraction;
+	if (amount.remainingFraction !== undefined) return 1 - amount.remainingFraction;
+	if (amount.used !== undefined && amount.limit !== undefined && amount.limit > 0) return amount.used / amount.limit;
+	return -1;
+}
+
+/**
+ * Collapse limits that render as the same meter: one entry per
+ * (label, tier, window) within a single report.
+ */
+export function collapseUsageLimitsForDisplay(limits: readonly UsageLimit[]): UsageLimit[] {
+	const byKey = new Map<string, UsageLimit>();
+	for (const limit of limits) {
+		const windowId = limit.window?.id ?? limit.scope.windowId ?? "default";
+		const key = `${limit.label}|${limit.scope.tier ?? ""}|${windowId}`;
+		const existing = byKey.get(key);
+		if (!existing || usedFractionOf(limit) > usedFractionOf(existing)) byKey.set(key, limit);
+	}
+	return Array.from(byKey.values());
 }
 
 // ─── Zod schemas (wire-shape validation for the broker `/v1/usage` endpoint) ─
@@ -160,6 +184,9 @@ export interface UsageCredential {
 	organizationId?: string;
 	organizationName?: string;
 	mcpBinding?: UsageMCPOAuthBinding;
+	/** DPoP key and nonce of a DPoP-bound OAuth login (Google AI Ultra); needed to refresh it. */
+	dpopKey?: EcPrivateJwk;
+	dpopNonce?: string;
 	metadata?: Record<string, unknown>;
 }
 

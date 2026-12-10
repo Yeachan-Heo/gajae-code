@@ -10,7 +10,7 @@ import {
 } from "../autocomplete";
 import { BracketedPasteHandler } from "../bracketed-paste";
 import { getKeybindings, type KeybindingsManager } from "../keybindings";
-import { extractPrintableText, matchesKey } from "../keys";
+import { extractPrintableText, isBareLineFeed, matchesKey } from "../keys";
 import { KillRing } from "../kill-ring";
 import type { SymbolTheme } from "../symbols";
 import { type Component, CURSOR_MARKER, type Focusable } from "../tui";
@@ -33,17 +33,44 @@ const SLASH_COMMAND_SELECT_LIST_LAYOUT: SelectListLayoutOptions = {
 	maxPrimaryColumnWidth: 32,
 };
 
+const NON_ASCII_PATTERN = /[^\x00-\x7f]/;
+
+function isAsciiText(str: string): boolean {
+	if (str.length === 0) return true;
+	if (str.length === 1) return str.charCodeAt(0) <= 0x7f;
+	return !NON_ASCII_PATTERN.test(str);
+}
+
 function sanitizeLoadedText(text: string): string {
 	// Normalize CRLF/CR → LF, then strip C0 control chars except \n.
-	return replaceTabs(text.replace(/\r\n?/g, "\n"))
-		.replace(/[\x00-\x09\x0b-\x1f]/g, "")
-		.normalize("NFC");
+	const cleaned = replaceTabs(text.replace(/\r\n?/g, "\n")).replace(/[\x00-\x09\x0b-\x1f]/g, "");
+	return isAsciiText(cleaned) ? cleaned : cleaned.normalize("NFC");
 }
 
 function insertTextNfcAt(line: string, cursorCol: number, text: string): { line: string; cursorCol: number } {
+	if (isAsciiText(text) && isAsciiText(line)) {
+		if (cursorCol >= line.length) {
+			return {
+				line: line + text,
+				cursorCol: line.length + text.length,
+			};
+		}
+		const before = line.slice(0, cursorCol);
+		const after = line.slice(cursorCol);
+		return {
+			line: before + text + after,
+			cursorCol: before.length + text.length,
+		};
+	}
 	const before = line.slice(0, cursorCol);
 	const after = line.slice(cursorCol);
-	const beforeWithInsert = (before + text).normalize("NFC");
+	const beforeWithInsert = isAsciiText(text) && isAsciiText(before) ? before + text : (before + text).normalize("NFC");
+	if (after.length === 0 || isAsciiText(after)) {
+		return {
+			line: beforeWithInsert + after,
+			cursorCol: beforeWithInsert.length,
+		};
+	}
 	return {
 		line: (beforeWithInsert + after).normalize("NFC"),
 		cursorCol: beforeWithInsert.length,
@@ -354,14 +381,22 @@ interface LayoutLine {
 	cursorPos?: number;
 }
 
-interface LayoutCacheKey {
+interface LayoutCache {
 	docVersion: number;
 	contentWidth: number;
-	optionsKey: string;
-}
-
-interface LayoutCache {
-	key: LayoutCacheKey;
+	borderVisible: boolean;
+	borderStyle: EditorBorderStyle;
+	closedBorderBox: boolean;
+	inputPrefix: string | undefined;
+	inputPrefixWidth: number;
+	placeholder: string | undefined;
+	promptGutter: string | undefined;
+	useTerminalCursor: boolean;
+	cursorOverride: string | undefined;
+	cursorOverrideWidth: number | undefined;
+	autocompleteState: "regular" | "force" | null;
+	autocompletePrefix: string;
+	autocompleteHint: string | undefined;
 	cursorLine: number;
 	cursorCol: number;
 	lines: LayoutLine[];
@@ -1253,8 +1288,7 @@ export class Editor implements Component, Focusable {
 				kb.matches(data, "tui.select.down") ||
 				kb.matches(data, "tui.select.pageUp") ||
 				kb.matches(data, "tui.select.pageDown") ||
-				kb.matches(data, "tui.input.submit") ||
-				data === "\n" ||
+				(kb.matches(data, "tui.input.submit") && !isBareLineFeed(data)) ||
 				kb.matches(data, "tui.input.tab")
 			) {
 				// Only pass navigation keys to the list, not Enter/Tab (we handle those directly)
@@ -1310,7 +1344,7 @@ export class Editor implements Component, Focusable {
 
 				// If Enter was pressed on a slash command, apply completion and submit
 				if (
-					(kb.matches(data, "tui.input.submit") || data === "\n") &&
+					kb.matches(data, "tui.input.submit") &&
 					this.#autocompleteState === "regular" &&
 					this.#autocompletePrefix.startsWith("/")
 				) {
@@ -1336,7 +1370,7 @@ export class Editor implements Component, Focusable {
 					// Don't return - fall through to submission logic
 				}
 				// If Enter was pressed on a file path, apply completion
-				else if (kb.matches(data, "tui.input.submit") || data === "\n") {
+				else if (kb.matches(data, "tui.input.submit")) {
 					if (!this.#isAutocompleteSelectionCurrent()) {
 						this.#cancelAutocomplete();
 						return;
@@ -1435,7 +1469,7 @@ export class Editor implements Component, Focusable {
 			data === "\x1b[13;2~" || // Shift+Enter in some terminals (legacy format)
 			kb.matches(data, "tui.input.newLine") || // Shift+Enter (Kitty protocol, handles lock bits)
 			(data.length > 1 && data.includes("\x1b") && data.includes("\r")) ||
-			(data === "\n" && data.length === 1) // Shift+Enter from terminal sendInput mapping
+			isBareLineFeed(data) // Ctrl+J, or a terminal's Shift+Enter→LF mapping
 		) {
 			if (this.#shouldSubmitOnBackslashEnter(data, kb)) {
 				this.#handleBackspace();
@@ -1445,7 +1479,7 @@ export class Editor implements Component, Focusable {
 			this.#addNewLine();
 		}
 		// Plain Enter - submit (handles both legacy \r and Kitty protocol with lock bits)
-		else if (kb.matches(data, "tui.input.submit") || data === "\n") {
+		else if (kb.matches(data, "tui.input.submit")) {
 			// If submit is disabled, do nothing
 			if (this.disableSubmit) {
 				return;
@@ -1615,26 +1649,24 @@ export class Editor implements Component, Focusable {
 		return this.#wrappedLineCache.length;
 	}
 
-	#makeLayoutCacheKey(contentWidth: number): LayoutCacheKey {
-		return {
-			docVersion: this.#docVersion,
-			contentWidth,
-			optionsKey: JSON.stringify({
-				borderVisible: this.#borderVisible,
-				borderStyle: this.#borderStyle,
-				closedBorderBox: this.#closedBorderBox,
-				inputPrefix: this.#inputPrefix,
-				inputPrefixWidth: this.#inputPrefixWidth,
-				placeholder: this.#placeholder,
-				promptGutter: this.#promptGutter,
-				useTerminalCursor: this.#useTerminalCursor,
-				cursorOverride: this.cursorOverride,
-				cursorOverrideWidth: this.cursorOverrideWidth,
-				autocompleteState: this.#autocompleteState,
-				autocompletePrefix: this.#autocompletePrefix,
-				autocompleteHint: this.#autocompleteList?.getSelectedItem()?.hint,
-			}),
-		};
+	#matchesLayoutCache(cache: LayoutCache, contentWidth: number, autocompleteHint: string | undefined): boolean {
+		return (
+			cache.docVersion === this.#docVersion &&
+			cache.contentWidth === contentWidth &&
+			cache.borderVisible === this.#borderVisible &&
+			cache.borderStyle === this.#borderStyle &&
+			cache.closedBorderBox === this.#closedBorderBox &&
+			cache.inputPrefix === this.#inputPrefix &&
+			cache.inputPrefixWidth === this.#inputPrefixWidth &&
+			cache.placeholder === this.#placeholder &&
+			cache.promptGutter === this.#promptGutter &&
+			cache.useTerminalCursor === this.#useTerminalCursor &&
+			cache.cursorOverride === this.cursorOverride &&
+			cache.cursorOverrideWidth === this.cursorOverrideWidth &&
+			cache.autocompleteState === this.#autocompleteState &&
+			cache.autocompletePrefix === this.#autocompletePrefix &&
+			cache.autocompleteHint === autocompleteHint
+		);
 	}
 
 	#layoutLine(text: string, logicalLine: number, hasCursor: boolean, cursorPos?: number): LayoutLine {
@@ -1726,10 +1758,6 @@ export class Editor implements Component, Focusable {
 		return layoutLines;
 	}
 
-	#sameLayoutCacheKey(a: LayoutCacheKey, b: LayoutCacheKey): boolean {
-		return a.docVersion === b.docVersion && a.contentWidth === b.contentWidth && a.optionsKey === b.optionsKey;
-	}
-
 	#replaceCachedLogicalLine(cache: LayoutCache, lineIndex: number, contentWidth: number): void {
 		const start = cache.lineStarts[lineIndex] ?? cache.lines.length;
 		const oldCount = cache.lineCounts[lineIndex] ?? 0;
@@ -1759,9 +1787,9 @@ export class Editor implements Component, Focusable {
 	#layoutText(contentWidth: number): LayoutLine[] {
 		this.#trimLogicalLayoutCache();
 		__editorPerfCounters.layoutTextInvocations += 1;
-		const key = this.#makeLayoutCacheKey(contentWidth);
+		const autocompleteHint = this.#autocompleteList?.getSelectedItem()?.hint;
 		const cached = this.#layoutCache;
-		if (cached && this.#sameLayoutCacheKey(cached.key, key)) {
+		if (cached && this.#matchesLayoutCache(cached, contentWidth, autocompleteHint)) {
 			if (cached.cursorLine === this.#state.cursorLine && cached.cursorCol === this.#state.cursorCol) {
 				return cached.lines;
 			}
@@ -1788,7 +1816,21 @@ export class Editor implements Component, Focusable {
 
 		this.#wrappedLineCache.length = this.#state.lines.length;
 		this.#layoutCache = {
-			key,
+			docVersion: this.#docVersion,
+			contentWidth,
+			borderVisible: this.#borderVisible,
+			borderStyle: this.#borderStyle,
+			closedBorderBox: this.#closedBorderBox,
+			inputPrefix: this.#inputPrefix,
+			inputPrefixWidth: this.#inputPrefixWidth,
+			placeholder: this.#placeholder,
+			promptGutter: this.#promptGutter,
+			useTerminalCursor: this.#useTerminalCursor,
+			cursorOverride: this.cursorOverride,
+			cursorOverrideWidth: this.cursorOverrideWidth,
+			autocompleteState: this.#autocompleteState,
+			autocompletePrefix: this.#autocompletePrefix,
+			autocompleteHint,
 			cursorLine: this.#state.cursorLine,
 			cursorCol: this.#state.cursorCol,
 			lines: layoutLines,
@@ -2147,6 +2189,13 @@ export class Editor implements Component, Focusable {
 		this.#state.cursorLine++;
 		this.#setCursorCol(0);
 
+		// The completion token ended with the old line; a list left open would
+		// swallow the next Enter.
+		if (this.#autocompleteState) {
+			this.#cancelAutocomplete();
+			this.onAutocompleteUpdate?.();
+		}
+
 		if (this.onChange) {
 			this.onChange(this.getText());
 		}
@@ -2364,7 +2413,11 @@ export class Editor implements Component, Focusable {
 
 	#recordUndoState(): void {
 		if (this.#suspendUndo) return;
-		this.#undoStack.push(structuredClone(this.#state));
+		this.#undoStack.push({
+			lines: [...this.#state.lines],
+			cursorLine: this.#state.cursorLine,
+			cursorCol: this.#state.cursorCol,
+		});
 		this.#bumpDocumentVersion();
 	}
 

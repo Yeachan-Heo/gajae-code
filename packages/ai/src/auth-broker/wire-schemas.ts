@@ -11,11 +11,21 @@
  * `hasOnlyFields` allowlist for the same effect.
  */
 import * as z from "zod/v4";
-import { isCanonicalMCPOAuthBinding, REMOTE_REFRESH_SENTINEL } from "../auth-storage";
+import {
+	isCanonicalMCPOAuthBinding,
+	isMCPOAuthBindingTransportAdmitted,
+	REMOTE_REFRESH_SENTINEL,
+} from "../auth-storage";
 import { usageReportSchema } from "../usage";
 
 // ─── Credential payloads ───────────────────────────────────────────────────
 
+/**
+ * Persisted wire shape of an MCP OAuth binding. This accepts a legacy
+ * non-loopback HTTP token endpoint so a single stale row cannot fail the whole
+ * snapshot; transport admission (`isMCPOAuthBindingTransportAdmitted`) is
+ * enforced where the binding is written and where its credentials are used.
+ */
 export const mcpOAuthBindingSchema = z
 	.object({
 		resourceOrigin: z.string().min(1),
@@ -48,11 +58,17 @@ export const oauthCredentialSchema = z
 		organizationId: z.string().optional(),
 		organizationName: z.string().optional(),
 		mcpBinding: mcpOAuthBindingSchema.optional(),
+		/** P-256 private JWK of a DPoP-bound login (Google AI Ultra); accepted on writes only. */
+		dpopKey: z
+			.object({ kty: z.literal("EC"), crv: z.literal("P-256"), x: z.string(), y: z.string(), d: z.string() })
+			.strict()
+			.optional(),
+		dpopNonce: z.string().optional(),
 	})
 	.strict();
 
-/** OAuth credential as it appears in broker snapshots — refresh replaced with sentinel. */
-export const remoteOauthCredentialSchema = oauthCredentialSchema.extend({
+/** OAuth credential as it appears in broker snapshots — refresh replaced with sentinel, DPoP state withheld. */
+export const remoteOauthCredentialSchema = oauthCredentialSchema.omit({ dpopKey: true, dpopNonce: true }).extend({
 	refresh: z.literal(REMOTE_REFRESH_SENTINEL),
 });
 
@@ -63,11 +79,22 @@ export const apiKeyCredentialSchema = z
 	})
 	.strict();
 
-/** Discriminated union accepted on POST /v1/credential (writes). */
-export const writableAuthCredentialSchema = z.discriminatedUnion("type", [
-	oauthCredentialSchema,
-	apiKeyCredentialSchema,
-]);
+/**
+ * Discriminated union accepted on POST /v1/credential (writes). Writes are an
+ * admission boundary: a new binding must carry the cleartext policy, so only
+ * rows persisted before the policy existed can be insecure on read.
+ */
+export const writableAuthCredentialSchema = z
+	.discriminatedUnion("type", [oauthCredentialSchema, apiKeyCredentialSchema])
+	.refine(
+		credential =>
+			credential.type !== "oauth" ||
+			!credential.mcpBinding ||
+			isMCPOAuthBindingTransportAdmitted(credential.mcpBinding),
+		{
+			message: "MCP OAuth token endpoint must use HTTPS unless the host is loopback",
+		},
+	);
 
 /** Discriminated union returned in snapshots (refresh is sentinel for OAuth). */
 export const snapshotCredentialSchema = z.discriminatedUnion("type", [

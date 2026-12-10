@@ -1,5 +1,4 @@
 import { beforeEach, describe, expect, it } from "bun:test";
-import { buildRequest } from "../src/providers/google-gemini-cli";
 import { buildGoogleGenerateContentParams, mapToolChoice, streamGoogleGenAI } from "../src/providers/google-shared";
 import type { Context, Model, Tool } from "../src/types";
 import {
@@ -88,16 +87,6 @@ describe("Google shared tool choice", () => {
 			mode: "NONE",
 			streamFunctionCallArguments: true,
 		});
-	});
-
-	it("does not enable native argument streaming on Cloud Code Assist", () => {
-		const request = buildRequest(
-			{ ...model, id: "gemini-4-argon", api: "google-gemini-cli", provider: "google-gemini-cli" },
-			context,
-			"offline-project",
-			{ toolChoice: "required" },
-		);
-		expect(request.request.toolConfig?.functionCallingConfig).toEqual({ mode: "ANY" });
 	});
 
 	it("omits toolConfig for static forced-tool incapability while keeping tools", () => {

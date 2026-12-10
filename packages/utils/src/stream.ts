@@ -1,6 +1,8 @@
 import { createAbortableStream } from "./abortable";
 
 const LF = 0x0a;
+const CR = 0x0d;
+const EMPTY_BYTES = new Uint8Array(0);
 type JsonlChunkResult = {
 	values: unknown[];
 	error: unknown;
@@ -145,6 +147,10 @@ class ConcatSink {
 
 	get isEmpty(): boolean {
 		return this.#length === 0;
+	}
+
+	get length(): number {
+		return this.#length;
 	}
 
 	flush(): Uint8Array | undefined {
@@ -300,10 +306,6 @@ interface SseEventState {
 // inside a multi-byte sequence — so each line is itself a complete UTF-8 run.
 const SSE_LINE_DECODER = new TextDecoder("utf-8");
 
-function decodeSseLineBytes(line: Uint8Array, end: number): string {
-	return end === line.length ? SSE_LINE_DECODER.decode(line) : SSE_LINE_DECODER.decode(line.subarray(0, end));
-}
-
 function flushSseEvent(state: SseEventState): ServerSentEvent | null {
 	if (state.event === null && state.data === null) {
 		state.raw = [];
@@ -321,39 +323,87 @@ function flushSseEvent(state: SseEventState): ServerSentEvent | null {
 }
 
 function pushSseLine(line: Uint8Array, state: SseEventState): ServerSentEvent | null {
-	// `appendAndFlushLines` splits on LF only; strip a trailing CR so CRLF sources
-	// don't leak `\r` into field values.
-	let end = line.length;
-	if (end > 0 && line[end - 1] === 0x0d /* '\r' */) end--;
-	if (end === 0) return flushSseEvent(state);
+	if (line.length === 0) return flushSseEvent(state);
 
 	// Comment line: keep in `raw` for diagnostic context, skip parsing.
 	if (line[0] === 0x3a /* ':' */) {
-		state.raw.push(decodeSseLineBytes(line, end));
+		state.raw.push(SSE_LINE_DECODER.decode(line));
 		return null;
 	}
 
-	const text = decodeSseLineBytes(line, end);
+	const text = SSE_LINE_DECODER.decode(line);
 	state.raw.push(text);
 
 	const colon = text.indexOf(":");
-	const fieldName = colon === -1 ? text : text.slice(0, colon);
-	let value = colon === -1 ? "" : text.slice(colon + 1);
-	if (value.charCodeAt(0) === 0x20 /* ' ' */) value = value.slice(1);
+	if (colon === -1) {
+		if (text === "event") {
+			state.event = "";
+		} else if (text === "data") {
+			if (state.data === null) {
+				state.data = "";
+			} else {
+				state.data += "\n";
+			}
+		}
+		return null;
+	}
 
-	if (fieldName === "event") {
-		state.event = value;
-	} else if (fieldName === "data") {
+	const valueStart = text.charCodeAt(colon + 1) === 0x20 /* ' ' */ ? colon + 2 : colon + 1;
+	if (colon === 4 && text.startsWith("data")) {
+		const value = text.slice(valueStart);
 		if (state.data === null) {
 			state.data = value;
 		} else {
 			state.data += "\n";
 			state.data += value;
 		}
+	} else if (colon === 5 && text.startsWith("event")) {
+		state.event = text.slice(valueStart);
 	}
 	// `id` and `retry` are intentionally ignored — the providers we consume
 	// don't use them, and the underlying transport handles reconnects itself.
 	return null;
+}
+
+// SSE accepts CR, LF and CRLF. Keep this framing separate from readLines and
+// JSONL, whose LF-only behavior must not change.
+class SseLineBuffer {
+	#buffer = new ConcatSink();
+	#afterCr = false;
+
+	get pendingBytes(): number {
+		return this.#buffer.length;
+	}
+
+	get afterCr(): boolean {
+		return this.#afterCr;
+	}
+
+	set afterCr(value: boolean) {
+		this.#afterCr = value;
+	}
+
+	consumeLine(chunk: Uint8Array, start: number, end: number): Uint8Array {
+		if (this.#buffer.isEmpty) {
+			return start === end ? EMPTY_BYTES : chunk.subarray(start, end);
+		}
+		if (end > start) {
+			this.#buffer.append(chunk.subarray(start, end));
+		}
+		const line = this.#buffer.flush() ?? EMPTY_BYTES;
+		this.#buffer.clear();
+		return line;
+	}
+
+	appendTail(chunk: Uint8Array, start: number): void {
+		if (start < chunk.length) {
+			this.#buffer.append(chunk.subarray(start));
+		}
+	}
+
+	flush(): Uint8Array | undefined {
+		return this.#buffer.flush();
+	}
 }
 
 /**
@@ -381,34 +431,196 @@ export async function* readSseEvents(
 	signal?: AbortSignal,
 	options?: SseReadOptions,
 ): AsyncGenerator<ServerSentEvent> {
-	const lineBuffer = new ConcatSink();
+	if (signal?.aborted) {
+		const reader = stream.getReader();
+		try {
+			void reader.cancel(signal.reason).catch(() => {});
+		} catch {
+			// Ignore cancellation errors on pre-aborted streams.
+		} finally {
+			reader.releaseLock();
+		}
+		return;
+	}
+
+	const lineBuffer = new SseLineBuffer();
 	const state: SseEventState = { event: null, data: null, raw: [] };
-	const source = createAbortableStream(stream, signal);
+	const maxEventBytes = options?.maxEventBytes;
+	const maxTotalBytes = options?.maxTotalBytes;
 	let eventBytes = 0;
 	let totalBytes = 0;
+	let crBoundaryBytes: number | undefined;
+	let heldEvent: ServerSentEvent | undefined;
+	const checkEventBytes = (bytes: number): void => {
+		if (maxEventBytes !== undefined && bytes > maxEventBytes) {
+			throw new Error("SSE event exceeds size limit");
+		}
+	};
+
+	const reader = stream.getReader();
+	let streamDone = false;
+	let readerCancelled = false;
+	const cancelReader = (reason?: unknown): void => {
+		if (streamDone || readerCancelled) return;
+		readerCancelled = true;
+		try {
+			void reader.cancel(reason).catch(() => {});
+		} catch {
+			// Cleanup must not replace the caller's error or abort reason.
+		}
+	};
+	const onAbort = signal ? () => cancelReader(signal.reason) : undefined;
+	if (signal && onAbort) {
+		signal.addEventListener("abort", onAbort, { once: true });
+	}
+
 	try {
-		for await (const chunk of source) {
-			totalBytes += chunk.length;
-			if (options?.maxTotalBytes !== undefined && totalBytes > options.maxTotalBytes) {
+		while (true) {
+			if (signal?.aborted) {
+				cancelReader(signal.reason);
+				return;
+			}
+			const { done, value: chunk } = await reader.read();
+			if (done) {
+				streamDone = true;
+				break;
+			}
+			if (signal?.aborted) {
+				cancelReader(signal.reason);
+				return;
+			}
+			const len = chunk.length;
+			if (len === 0) continue;
+			totalBytes += len;
+			if (maxTotalBytes !== undefined && totalBytes > maxTotalBytes) {
 				throw new Error("SSE stream exceeds size limit");
 			}
-			for (const line of lineBuffer.appendAndFlushLines(
-				chunk,
-				() => (options?.maxEventBytes ?? Infinity) - eventBytes,
-			)) {
-				eventBytes += line.length + 1;
+
+			let start = 0;
+			if (lineBuffer.afterCr) {
+				lineBuffer.afterCr = false;
+				if (chunk[0] === LF) {
+					// The LF of CRLF still counts toward the original byte budget,
+					// including when the CR already dispatched the event.
+					if (crBoundaryBytes !== undefined) checkEventBytes(crBoundaryBytes + 1);
+					else {
+						eventBytes += 1;
+						checkEventBytes(eventBytes);
+					}
+					crBoundaryBytes = undefined;
+					start = 1;
+				} else {
+					crBoundaryBytes = undefined;
+					if (heldEvent) {
+						const ev = heldEvent;
+						heldEvent = undefined;
+						yield ev;
+						if (signal?.aborted) return;
+					}
+				}
+			}
+
+			let nextLf = -2;
+			let nextCr = -2;
+			while (start < len) {
+				if (nextLf < start && nextLf !== -1) {
+					nextLf = chunk.indexOf(LF, start);
+				}
+				if (nextCr < start && nextCr !== -1) {
+					nextCr = chunk.indexOf(CR, start);
+				}
+				let delim: number;
+				let isCr = false;
+				if (nextLf === -1) {
+					if (nextCr === -1) break;
+					delim = nextCr;
+					isCr = true;
+				} else if (nextCr === -1 || nextLf < nextCr) {
+					delim = nextLf;
+				} else {
+					delim = nextCr;
+					isCr = true;
+				}
+
+				const lineRawBytes = lineBuffer.pendingBytes + (delim - start) + 1;
+				checkEventBytes(eventBytes + lineRawBytes);
+				const line = lineBuffer.consumeLine(chunk, start, delim);
+				crBoundaryBytes = undefined;
+				eventBytes += lineRawBytes;
 				const event = pushSseLine(line, state);
-				if (line.length === 0 || (line.length === 1 && line[0] === 0x0d)) eventBytes = 0;
-				if (event) yield event;
+				if (line.length === 0) {
+					if (isCr) crBoundaryBytes = eventBytes;
+					eventBytes = 0;
+				}
+
+				if (isCr) {
+					const nextIdx = delim + 1;
+					if (nextIdx < len) {
+						if (chunk[nextIdx] === LF) {
+							if (crBoundaryBytes !== undefined) {
+								checkEventBytes(crBoundaryBytes + 1);
+							} else {
+								eventBytes += 1;
+								checkEventBytes(eventBytes);
+							}
+							crBoundaryBytes = undefined;
+							start = nextIdx + 1;
+							if (event) {
+								yield event;
+								if (signal?.aborted) return;
+							}
+						} else {
+							crBoundaryBytes = undefined;
+							start = nextIdx;
+							if (event) {
+								yield event;
+								if (signal?.aborted) return;
+							}
+						}
+					} else {
+						lineBuffer.afterCr = true;
+						start = nextIdx;
+						if (event) {
+							// At an exact-limit CR boundary, only a following LF can
+							// put this event over budget. Resolve that byte before delivery.
+							if (crBoundaryBytes !== undefined && maxEventBytes === crBoundaryBytes) heldEvent = event;
+							else {
+								yield event;
+								if (signal?.aborted) return;
+							}
+						}
+					}
+				} else {
+					start = delim + 1;
+					if (event) {
+						yield event;
+						if (signal?.aborted) return;
+					}
+				}
+			}
+
+			if (start < len) {
+				checkEventBytes(eventBytes + lineBuffer.pendingBytes + (len - start));
+				lineBuffer.appendTail(chunk, start);
+			} else if (maxEventBytes !== undefined) {
+				checkEventBytes(eventBytes + lineBuffer.pendingBytes);
 			}
 		}
+
+		if (signal?.aborted) return;
+		if (heldEvent) {
+			yield heldEvent;
+			if (signal?.aborted) return;
+		}
 		// Treat any trailing partial line (no terminating LF) as a complete line.
-		if (!lineBuffer.isEmpty) {
+		if (lineBuffer.pendingBytes > 0) {
 			const tail = lineBuffer.flush();
 			if (tail) {
-				lineBuffer.clear();
 				const event = pushSseLine(tail, state);
-				if (event) yield event;
+				if (event) {
+					yield event;
+					if (signal?.aborted) return;
+				}
 			}
 		}
 		// Real services don't always close on a blank line — flush any pending event.
@@ -417,6 +629,14 @@ export async function* readSseEvents(
 	} catch (err) {
 		if (signal?.aborted) return;
 		throw err;
+	} finally {
+		if (signal && onAbort) {
+			signal.removeEventListener("abort", onAbort);
+		}
+		if (!streamDone) {
+			cancelReader(signal?.aborted ? signal.reason : undefined);
+		}
+		reader.releaseLock();
 	}
 }
 

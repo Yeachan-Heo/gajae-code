@@ -115,6 +115,28 @@ const SEGMENT_RESET = "\x1b[0m";
  */
 const LINE_TERMINATOR = "\x1b[0m\x1b]8;;\x07";
 const MOUSE_SELECTION_SEGMENTER = new Intl.Segmenter(undefined, { granularity: "grapheme" });
+const TERMINAL_TOKEN = /\x1b(?:\[[0-?]*[ -/]*[@-~]|[\]_P^X][\s\S]*?(?:\x07|\x1b\\)|[\s\S])?|[^\x1b]+/gu;
+
+/**
+ * Last OSC 8 control in effect at `column`, including ones emitted right before
+ * that cell. `extractSegments` drops non-SGR controls on its split boundary, so
+ * the splice re-emits this to keep a link open (or closed) across it.
+ */
+function hyperlinkAt(line: string, column: number): string {
+	if (!line.includes("\x1b]8;")) return "";
+	let hyperlink = "";
+	let cell = 0;
+	for (const [token] of line.matchAll(TERMINAL_TOKEN)) {
+		if (token.startsWith("\x1b]8;")) {
+			hyperlink = token;
+			continue;
+		}
+		const width = visibleWidth(token);
+		if (width > 0 && cell + width > column) break;
+		cell += width;
+	}
+	return hyperlink;
+}
 /** Discrete mouse-wheel notch size in terminal rows (xterm/less-style). */
 export const DEFAULT_WHEEL_LINES = 3;
 /** Row step cadence while a held drag rests on the transcript edge. */
@@ -160,44 +182,56 @@ function csiEnd(bytes: string, start: number): number | undefined {
  * and keeps later frames renderable.
  */
 function stripTerminalEraseControls(bytes: string): string {
+	let nextEsc = bytes.indexOf("\x1b");
+	let nextCsi8 = bytes.indexOf("\x9b");
+	if (nextEsc === -1 && nextCsi8 === -1) return bytes;
+
 	let sanitized = "";
 	let spanStart = 0;
-	for (let index = 0; index < bytes.length; index += 1) {
-		const value = bytes.charCodeAt(index);
-		const isEscapeCsi = value === 0x1b && bytes.charCodeAt(index + 1) === 0x5b;
-		const isEightBitCsi = value === 0x9b;
-		if (value === 0x1b && index === bytes.length - 1) {
+	const length = bytes.length;
+	while (nextEsc !== -1 || nextCsi8 !== -1) {
+		const isEightBitCsi = nextCsi8 !== -1 && (nextEsc === -1 || nextCsi8 < nextEsc);
+		const index = isEightBitCsi ? nextCsi8 : nextEsc;
+		let resumeAt: number;
+		if (!isEightBitCsi && index === length - 1) {
 			sanitized += bytes.slice(spanStart, index);
-			spanStart = bytes.length;
+			spanStart = length;
 			break;
 		}
-		if (!isEscapeCsi && !isEightBitCsi) continue;
-
-		const start = isEightBitCsi ? index + 1 : index + 2;
-		const end = csiEnd(bytes, start);
-		if (end === undefined) {
-			// Drop the CSI introducer and its complete parameter/intermediate prefix.
-			// If an invalid delimiter follows, revisit it as ordinary text.
-			let next = start;
-			while (next < bytes.length) {
-				const nextValue = bytes.charCodeAt(next);
-				if (!CSI_PARAMETER(nextValue) && !CSI_INTERMEDIATE(nextValue)) break;
-				next += 1;
+		if (!isEightBitCsi && bytes.charCodeAt(index + 1) !== 0x5b) {
+			resumeAt = index + 1;
+		} else {
+			const start = isEightBitCsi ? index + 1 : index + 2;
+			const end = csiEnd(bytes, start);
+			if (end === undefined) {
+				// Drop the CSI introducer and its complete parameter/intermediate prefix.
+				// If an invalid delimiter follows, revisit it as ordinary text.
+				let next = start;
+				while (next < length) {
+					const nextValue = bytes.charCodeAt(next);
+					if (!CSI_PARAMETER(nextValue) && !CSI_INTERMEDIATE(nextValue)) break;
+					next += 1;
+				}
+				sanitized += bytes.slice(spanStart, index);
+				spanStart = next;
+				resumeAt = next;
+			} else {
+				const final = bytes.charCodeAt(end);
+				if (final === 0x4a || final === 0x4b) {
+					sanitized += bytes.slice(spanStart, index);
+					spanStart = end + 1;
+				}
+				resumeAt = end + 1;
 			}
-			sanitized += bytes.slice(spanStart, index);
-			spanStart = next;
-			index = next - 1;
-			continue;
 		}
-		const final = bytes.charCodeAt(end);
-		if (final === 0x4a || final === 0x4b) {
-			sanitized += bytes.slice(spanStart, index);
-			spanStart = end + 1;
-		}
-		index = end;
+		if (nextEsc !== -1 && nextEsc < resumeAt) nextEsc = bytes.indexOf("\x1b", resumeAt);
+		if (nextCsi8 !== -1 && nextCsi8 < resumeAt) nextCsi8 = bytes.indexOf("\x9b", resumeAt);
 	}
 	return spanStart === 0 ? bytes : sanitized + bytes.slice(spanStart);
 }
+
+/** @internal Exposed for differential unit tests and benchmarks. */
+export const __stripTerminalEraseControlsForTest = stripTerminalEraseControls;
 type InputListenerResult = { consume?: boolean; data?: string } | undefined;
 type InputListener = (data: string) => InputListenerResult;
 type PostRenderEmission = {
@@ -237,9 +271,15 @@ export type MouseSelectionPoint = {
 /** Granularity a manual selection extends by: single click, double click, triple click. */
 type MouseSelectionMode = "char" | "word" | "line";
 
+const SGR_MOUSE_EVENT_PATTERN = /^\x1b\[<(\d+);(\d+);(\d+)([Mm])$/;
+const CELL_SIZE_RESPONSE_PATTERN = /^\x1b\[6;(\d+);(\d+)t$/;
+
 /** Parse xterm SGR mouse reports for wheel, left-click, drag, and release events. */
 export function parseSgrMouseEvent(data: string): MouseEvent | undefined {
-	const match = data.match(/^\x1b\[<(\d+);(\d+);(\d+)([Mm])$/);
+	if (data.length < 9 || data.charCodeAt(0) !== 0x1b || data.charCodeAt(1) !== 0x5b || data.charCodeAt(2) !== 0x3c) {
+		return undefined;
+	}
+	const match = SGR_MOUSE_EVENT_PATTERN.exec(data);
 	if (!match) return undefined;
 	const button = Number(match[1]);
 	const x = Number(match[2]);
@@ -836,6 +876,7 @@ type TuiRenderCounterSnapshot = {
 	widthReflowVisibleWidthCalls: number;
 	kittyPlacementScanRows: number;
 	kittyPlacementReferenceRows: number;
+	eraseControlScanRows: number;
 	/** Rows copied into the frame while the render scope is layout-only. */
 	layoutAssemblyRows: number;
 	/** Off-screen prefix comparisons performed by a layout-only frame. */
@@ -1074,6 +1115,7 @@ export class TUI extends Container {
 				kittyPlacements: KittyPlacementReference[][];
 		  }
 		| undefined;
+	#childSafeLinesCache = new WeakMap<Component, { raw: string[]; safe: string[] }>();
 
 	/** Global callback for debug key (Shift+Ctrl+D). Called before input is forwarded to focused component. */
 	onDebug?: () => void;
@@ -1252,6 +1294,7 @@ export class TUI extends Container {
 		widthReflowVisibleWidthCalls: 0,
 		kittyPlacementScanRows: 0,
 		kittyPlacementReferenceRows: 0,
+		eraseControlScanRows: 0,
 		layoutAssemblyRows: 0,
 		layoutOffscreenPrefixCompares: 0,
 		layoutPrefixLineCopies: 0,
@@ -1266,6 +1309,7 @@ export class TUI extends Container {
 			widthReflowVisibleWidthCalls: 0,
 			kittyPlacementScanRows: 0,
 			kittyPlacementReferenceRows: 0,
+			eraseControlScanRows: 0,
 			layoutAssemblyRows: 0,
 			layoutOffscreenPrefixCompares: 0,
 			layoutPrefixLineCopies: 0,
@@ -1568,12 +1612,14 @@ export class TUI extends Container {
 	override removeChild(component: Component): void {
 		this.#invalidateFocusForRemovedTree(component);
 		super.removeChild(component);
+		this.#childSafeLinesCache.delete(component);
 		if (component === this.#viewportAnchorComponent) this.#viewportAnchorRenderCache = undefined;
 	}
 
 	override clear(): void {
 		for (const child of this.children) this.#invalidateFocusForRemovedTree(child);
 		super.clear();
+		this.#childSafeLinesCache = new WeakMap();
 		this.#viewportAnchorRenderCache = undefined;
 	}
 
@@ -3471,100 +3517,110 @@ export class TUI extends Container {
 			data = current;
 		}
 
-		let mouse = parseSgrMouseEvent(data);
-		if (mouse) {
-			// A held selection may leave the window; clamp it to the nearest cell so
-			// the drag keeps extending instead of being discarded.
-			if (this.#mouseButtonDown && (mouse.kind === "drag" || mouse.kind === "release" || mouse.kind === "wheel")) {
-				mouse = {
-					...mouse,
-					x: Math.min(mouse.x, this.terminal.columns),
-					y: Math.min(mouse.y, this.terminal.rows),
-				};
+		if (data.charCodeAt(0) === 0x1b) {
+			let mouse = parseSgrMouseEvent(data);
+			if (mouse) {
+				// A held selection may leave the window; clamp it to the nearest cell so
+				// the drag keeps extending instead of being discarded.
+				if (
+					this.#mouseButtonDown &&
+					(mouse.kind === "drag" || mouse.kind === "release" || mouse.kind === "wheel")
+				) {
+					mouse = {
+						...mouse,
+						x: Math.min(mouse.x, this.terminal.columns),
+						y: Math.min(mouse.y, this.terminal.rows),
+					};
+				}
+				// Coordinates outside the current terminal cannot name a visible cell.
+				if (mouse.x > this.terminal.columns || mouse.y > this.terminal.rows) {
+					this.#clearMouseSelection();
+					this.#resetClickCount();
+					return;
+				}
+				if (mouse.kind === "wheel" && this.#mouseButtonDown && this.#mouseSelectionAnchor !== null) {
+					// Wheel during a held drag scrolls under the pointer and keeps extending.
+					this.scrollViewportBy(mouse.direction! * DEFAULT_WHEEL_LINES, { pin: "stable" });
+					this.#extendMouseSelectionAt(mouse);
+					this.#updateMouseAutoScroll();
+				} else if (mouse.kind === "wheel") {
+					this.#clearMouseSelection();
+					this.#resetClickCount();
+					this.scrollViewportBy(mouse.direction! * DEFAULT_WHEEL_LINES, { pin: "stable" });
+				} else if (mouse.kind === "click") {
+					const focusedOverlay = this.overlayStack.find(o => o.component === this.#focusedComponent);
+					if (focusedOverlay) {
+						if (!this.#isOverlayVisible(focusedOverlay)) {
+							focusedOverlay.mouseBounds = undefined;
+							this.#clearMouseSelection();
+							this.#resetClickCount();
+							return;
+						}
+						const bounds = focusedOverlay.mouseBounds;
+						if (bounds?.termWidth !== this.terminal.columns || bounds.termHeight !== this.terminal.rows) {
+							this.#clearMouseSelection();
+							this.#resetClickCount();
+							return;
+						}
+
+						if (
+							!bounds ||
+							mouse.x < bounds.col + 1 ||
+							mouse.x > bounds.col + bounds.width ||
+							mouse.y < bounds.row + 1 ||
+							mouse.y > bounds.row + bounds.height
+						) {
+							this.#clearMouseSelection();
+							this.#resetClickCount();
+							return;
+						}
+						this.#clearMouseSelection();
+						this.#resetClickCount();
+						this.#focusedComponent?.handleMouse?.({
+							...mouse,
+							localX: mouse.x - bounds.col,
+							localY: mouse.y - bounds.row,
+						});
+					} else {
+						this.#beginMouseSelection(mouse);
+						this.#focusedComponent?.handleMouse?.(mouse);
+					}
+				} else if (mouse.kind === "drag") {
+					this.#updateMouseSelection(mouse);
+				} else {
+					this.#finishMouseSelection(mouse);
+				}
+				this.requestRender(false, "mouse");
+				return;
 			}
-			// Coordinates outside the current terminal cannot name a visible cell.
-			if (mouse.x > this.terminal.columns || mouse.y > this.terminal.rows) {
+			// SGR-looking reports, including malformed reports, are terminal controls.
+			if (data.startsWith("\x1b[<")) {
 				this.#clearMouseSelection();
 				this.#resetClickCount();
 				return;
 			}
-			if (mouse.kind === "wheel" && this.#mouseButtonDown && this.#mouseSelectionAnchor !== null) {
-				// Wheel during a held drag scrolls under the pointer and keeps extending.
-				this.scrollViewportBy(mouse.direction! * DEFAULT_WHEEL_LINES, { pin: "stable" });
-				this.#extendMouseSelectionAt(mouse);
-				this.#updateMouseAutoScroll();
-			} else if (mouse.kind === "wheel") {
-				this.#clearMouseSelection();
-				this.#resetClickCount();
-				this.scrollViewportBy(mouse.direction! * DEFAULT_WHEEL_LINES, { pin: "stable" });
-			} else if (mouse.kind === "click") {
-				const focusedOverlay = this.overlayStack.find(o => o.component === this.#focusedComponent);
-				if (focusedOverlay) {
-					if (!this.#isOverlayVisible(focusedOverlay)) {
-						focusedOverlay.mouseBounds = undefined;
-						this.#clearMouseSelection();
-						this.#resetClickCount();
-						return;
-					}
-					const bounds = focusedOverlay.mouseBounds;
-					if (bounds?.termWidth !== this.terminal.columns || bounds.termHeight !== this.terminal.rows) {
-						this.#clearMouseSelection();
-						this.#resetClickCount();
-						return;
-					}
 
-					if (
-						!bounds ||
-						mouse.x < bounds.col + 1 ||
-						mouse.x > bounds.col + bounds.width ||
-						mouse.y < bounds.row + 1 ||
-						mouse.y > bounds.row + bounds.height
-					) {
-						this.#clearMouseSelection();
-						this.#resetClickCount();
-						return;
-					}
-					this.#clearMouseSelection();
-					this.#resetClickCount();
-					this.#focusedComponent?.handleMouse?.({
-						...mouse,
-						localX: mouse.x - bounds.col,
-						localY: mouse.y - bounds.row,
-					});
-				} else {
-					this.#beginMouseSelection(mouse);
-					this.#focusedComponent?.handleMouse?.(mouse);
-				}
-			} else if (mouse.kind === "drag") {
-				this.#updateMouseSelection(mouse);
-			} else {
-				this.#finishMouseSelection(mouse);
+			// Consume terminal cell size responses without blocking unrelated input.
+			if (this.#consumeCellSizeResponse(data)) {
+				return;
 			}
-			this.requestRender(false, "mouse");
-			return;
-		}
-		// SGR-looking reports, including malformed reports, are terminal controls.
-		if (data.startsWith("\x1b[<")) {
-			this.#clearMouseSelection();
-			this.#resetClickCount();
-			return;
-		}
 
-		// Consume terminal cell size responses without blocking unrelated input.
-		if (this.#consumeCellSizeResponse(data)) {
-			return;
-		}
-
-		// DA1 and XTSMGRAPHICS replies belong to the sixel probe, whose listener runs
-		// above. Reaching this point means the probe already finished, timed out, or
-		// was cleared by a stop()/start() cycle while the terminal still owed the
-		// reply. These are terminal-to-host reports, never user input, so drop them
-		// instead of typing them into the focused component.
-		if (DEVICE_REPORT_PATTERN.test(data)) {
-			return;
+			// DA1 and XTSMGRAPHICS replies belong to the sixel probe, whose listener runs
+			// above. Reaching this point means the probe already finished, timed out, or
+			// was cleared by a stop()/start() cycle while the terminal still owed the
+			// reply. These are terminal-to-host reports, never user input, so drop them
+			// instead of typing them into the focused component.
+			if (
+				data.length >= 4 &&
+				data.charCodeAt(1) === 0x5b &&
+				data.charCodeAt(2) === 0x3f &&
+				DEVICE_REPORT_PATTERN.test(data)
+			) {
+				return;
+			}
 		}
 		// Global debug key handler (registry: tui.global.debug, default Shift+Ctrl+D)
-		if (getKeybindings().matches(data, "tui.global.debug") && this.onDebug) {
+		if (this.onDebug && getKeybindings().matches(data, "tui.global.debug")) {
 			this.onDebug();
 			return;
 		}
@@ -3587,7 +3643,7 @@ export class TUI extends Container {
 		// The focused component can decide how to handle Ctrl+C
 		if (this.#focusedComponent?.handleInput) {
 			// Filter out key release events unless component opts in
-			if (isKeyRelease(data) && !this.#focusedComponent.wantsKeyRelease) {
+			if (!this.#focusedComponent.wantsKeyRelease && isKeyRelease(data)) {
 				return;
 			}
 			this.#focusedComponent.handleInput(data);
@@ -4111,16 +4167,33 @@ export class TUI extends Container {
 			);
 			const after = columns.end < width ? sliceByColumn(rendered, columns.end, width - columns.end, false) : "";
 			const painted = `${before}\x1b[7m${selected}\x1b[27m${after}`;
-			const head = originColumn > 0 ? sliceByColumn(painted, 0, originColumn, false) : "";
-			const tail = originColumn < width ? sliceByColumn(painted, originColumn, width - originColumn, false) : "";
-			highlighted[lineIndex] = `${head}${originMarker}${tail}${annotationSuffix}`;
+			// Segment extraction keeps later reverse-video controls out of the prefix.
+			const { before: head, after: tail } = extractSegments(
+				painted,
+				originColumn,
+				originColumn,
+				width - originColumn,
+				false,
+			);
+			highlighted[lineIndex] =
+				`${head}${originMarker}${hyperlinkAt(painted, originColumn)}${tail}${annotationSuffix}`;
 		}
 		return highlighted;
 	}
 
 	#consumeCellSizeResponse(data: string): boolean {
 		// Response format: ESC [ 6 ; height ; width t
-		const match = data.match(/^\x1b\[6;(\d+);(\d+)t$/);
+		if (
+			data.length < 8 ||
+			data.charCodeAt(0) !== 0x1b ||
+			data.charCodeAt(1) !== 0x5b ||
+			data.charCodeAt(2) !== 0x36 ||
+			data.charCodeAt(3) !== 0x3b ||
+			data.charCodeAt(data.length - 1) !== 0x74
+		) {
+			return false;
+		}
+		const match = CELL_SIZE_RESPONSE_PATTERN.exec(data);
 		if (!match) {
 			return false;
 		}
@@ -5131,6 +5204,61 @@ export class TUI extends Container {
 		return { newLines: nextRendered, rawLines: nextRaw, diffStart: winTop, cursorPos };
 	}
 
+	/**
+	 * Memoize `stripTerminalEraseControls` per top-level child by immutable string
+	 * reference identity. Snapshotting `raw` ensures an in-place mutation to a
+	 * component's returned `string[]` array cannot bypass erase-control stripping,
+	 * while containers that rebuild `string[]` every frame still hit O(1) for
+	 * every unchanged prefix row.
+	 */
+	#sanitizeChildLines(child: Component, lines: string[]): string[] {
+		const prev = this.#childSafeLinesCache.get(child);
+		const count = lines.length;
+		if (prev !== undefined && prev.raw.length === count) {
+			let allUnchanged = true;
+			for (let i = 0; i < count; i += 1) {
+				if (lines[i] !== prev.raw[i]) {
+					allUnchanged = false;
+					break;
+				}
+			}
+			if (allUnchanged) return prev.safe;
+		}
+
+		const safe = new Array<string>(count);
+		const rawSnapshot = new Array<string>(count);
+		if (prev !== undefined) {
+			const prevRaw = prev.raw;
+			const prevSafe = prev.safe;
+			const shared = Math.min(count, prevRaw.length);
+			for (let i = 0; i < shared; i += 1) {
+				const line = lines[i]!;
+				rawSnapshot[i] = line;
+				if (line === prevRaw[i]) {
+					safe[i] = prevSafe[i]!;
+				} else {
+					TUI.#renderCounters.eraseControlScanRows += 1;
+					safe[i] = stripTerminalEraseControls(line);
+				}
+			}
+			for (let i = shared; i < count; i += 1) {
+				const line = lines[i]!;
+				rawSnapshot[i] = line;
+				TUI.#renderCounters.eraseControlScanRows += 1;
+				safe[i] = stripTerminalEraseControls(line);
+			}
+		} else {
+			for (let i = 0; i < count; i += 1) {
+				const line = lines[i]!;
+				rawSnapshot[i] = line;
+				TUI.#renderCounters.eraseControlScanRows += 1;
+				safe[i] = stripTerminalEraseControls(line);
+			}
+		}
+		this.#childSafeLinesCache.set(child, { raw: rawSnapshot, safe });
+		return safe;
+	}
+
 	#doRender(): void {
 		if (this.#stopped || !this.terminalAvailable) return;
 		const layoutSpareValid = this.#layoutSpareValid;
@@ -5206,7 +5334,7 @@ export class TUI extends Container {
 			const rendered = reuseCached
 				? cached.rendered
 				: safeRenderComponentWithViewportAnchors(child, width, "tui-child");
-			const safeLines = reuseCached ? cached.safeLines : rendered.lines.map(stripTerminalEraseControls);
+			const safeLines = reuseCached ? cached.safeLines : this.#sanitizeChildLines(child, rendered.lines);
 			const kittyPlacements = reuseCached
 				? cached.kittyPlacements
 				: TERMINAL.imageProtocol === ImageProtocol.Kitty

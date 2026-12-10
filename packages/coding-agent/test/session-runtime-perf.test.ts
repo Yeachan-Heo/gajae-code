@@ -375,11 +375,17 @@ describe("session runtime cache hot paths", () => {
 		const mapSpy = spyOn(WeakMap.prototype, "set");
 		try {
 			const session = createSession(dir.path(), "ok", [tool]);
+			// An ACP permission bridge and an SDK permission provider are mutually
+			// exclusive, so each generation hands the lease from one to the other.
 			for (let index = 0; index < 40; index++) {
+				session.setSdkPermissionProvider(undefined);
 				session.setClientBridge({
 					capabilities: { requestPermission: true },
 					requestPermission: async () => ({ outcome: "cancelled" }),
 				});
+				const bridged = session.getToolForExecution("bash");
+				expect(session.getToolForExecution("bash")).toBe(bridged);
+				session.setClientBridge(undefined);
 				session.setSdkPermissionProvider(async () => ({ outcome: "cancelled" }));
 				const wrapped = session.getToolForExecution("bash");
 				expect(session.getToolForExecution("bash")).toBe(wrapped);
@@ -398,13 +404,16 @@ describe("session runtime cache hot paths", () => {
 		const manager = SessionManager.inMemory();
 		manager.appendMessage({ role: "user", content: "hello", timestamp: 1 });
 		const expected = manager.buildSessionContext();
+		const initialBuilds = manager.getObservabilityStatsForTests().pathOnlyContextBuildCount;
 		const valuesSpy = spyOn(Object, "values");
 		try {
 			expect(manager.buildSessionContext()).toEqual(expected);
+			expect(manager.getObservabilityStatsForTests().pathOnlyContextBuildCount).toBe(initialBuilds);
 			expect(valuesSpy).not.toHaveBeenCalled();
 			manager.appendMessage({ role: "user", content: "new revision", timestamp: 2 });
 			expect(manager.buildSessionContext().messages).toHaveLength(2);
-			expect(valuesSpy.mock.calls.length).toBeGreaterThan(0);
+			expect(manager.getObservabilityStatsForTests().pathOnlyContextBuildCount).toBe(initialBuilds + 1);
+			expect(valuesSpy).not.toHaveBeenCalled();
 		} finally {
 			valuesSpy.mockRestore();
 		}

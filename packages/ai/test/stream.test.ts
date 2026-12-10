@@ -31,11 +31,10 @@ import { e2eApiKey, resolveApiKey } from "./oauth";
 const oauthTokens = await Promise.all([
 	resolveApiKey("anthropic"),
 	resolveApiKey("github-copilot"),
-	resolveApiKey("google-gemini-cli"),
-	resolveApiKey("google-antigravity"),
+	resolveApiKey("google"),
 	resolveApiKey("openai-codex"),
 ]);
-const [anthropicOAuthToken, githubCopilotToken, geminiCliToken, antigravityToken, openaiCodexToken] = oauthTokens;
+const [anthropicOAuthToken, githubCopilotToken, googleToken, openaiCodexToken] = oauthTokens;
 
 function hasBedrockCredentials(): boolean {
 	const region = Bun.env.AWS_REGION ?? Bun.env.AWS_DEFAULT_REGION;
@@ -1294,15 +1293,9 @@ describe("Generate E2E Tests", () => {
 				{ retry: 3 },
 			);
 
-			it(
-				"should handle thinking mode",
-				async () => {
-					// FIXME Skip for now, getting a 422 stauts code, need to test with official SDK
-					// const llm = getModel("mistral", "magistral-medium-latest");
-					// await handleThinking(llm, { reasoningEffort: "medium" });
-				},
-				{ retry: 3 },
-			);
+			// Historical sketch, not validated current API syntax or capability evidence:
+			// const llm = getModel("mistral", "magistral-medium-latest");
+			// await handleThinking(llm, { reasoningEffort: "medium" });
 
 			it(
 				"should handle multi-turn with thinking and tools",
@@ -1456,190 +1449,73 @@ describe("Generate E2E Tests", () => {
 		);
 	});
 
-	describe("Google Gemini CLI Provider (gemini-2.5-flash)", () => {
-		const llm = getBundledModel("google-gemini-cli", "gemini-2.5-flash");
+	describe("Google Provider (gemini-2.5-flash)", () => {
+		const llm = getBundledModel("google", "gemini-2.5-flash");
 
-		it.skipIf(!geminiCliToken)(
+		it.skipIf(!googleToken)(
 			"should complete basic text generation",
 			async () => {
-				await basicTextGeneration(llm, { apiKey: geminiCliToken });
+				await basicTextGeneration(llm, { apiKey: googleToken });
 			},
 			{ retry: 3 },
 		);
 
-		it.skipIf(!geminiCliToken)(
+		it.skipIf(!googleToken)(
 			"should handle tool calling",
 			async () => {
-				await handleToolCall(llm, { apiKey: geminiCliToken });
+				await handleToolCall(llm, { apiKey: googleToken });
 			},
 			{ retry: 3 },
 		);
 
-		it.skipIf(!geminiCliToken)(
+		it.skipIf(!googleToken)(
 			"should handle streaming",
 			async () => {
-				await handleStreaming(llm, { apiKey: geminiCliToken });
+				await handleStreaming(llm, { apiKey: googleToken });
 			},
 			{ retry: 3 },
 		);
 
-		it.skipIf(!geminiCliToken)(
+		it.skipIf(!googleToken)(
 			"should handle thinking",
 			async () => {
-				await handleThinking(llm, { apiKey: geminiCliToken, thinking: { enabled: true, budgetTokens: 1024 } });
+				await handleThinking(llm, { apiKey: googleToken, thinking: { enabled: true, budgetTokens: 1024 } });
 			},
 			{ retry: 3 },
 		);
 
-		it.skipIf(!geminiCliToken)(
+		it.skipIf(!googleToken)(
 			"should handle multi-turn with thinking and tools",
 			async () => {
-				await multiTurn(llm, { apiKey: geminiCliToken, thinking: { enabled: true, budgetTokens: 2048 } });
+				await multiTurn(llm, { apiKey: googleToken, thinking: { enabled: true, budgetTokens: 2048 } });
 			},
 			{ retry: 3 },
 		);
 
-		it.skipIf(!geminiCliToken)(
+		it.skipIf(!googleToken)(
 			"should handle image input",
 			async () => {
-				await handleImage(llm, { apiKey: geminiCliToken });
+				await handleImage(llm, { apiKey: googleToken });
 			},
 			{ retry: 3 },
 		);
 	});
 
-	describe("Google Gemini CLI Provider (gemini-3-flash-preview with thinkingLevel)", () => {
-		const llm = getBundledModel("google-gemini-cli", "gemini-3-flash-preview");
+	describe("Google Provider (gemini-3-flash-preview with thinkingLevel)", () => {
+		const llm = getBundledModel("google", "gemini-3-flash-preview");
 
-		it.skipIf(!geminiCliToken)(
+		it.skipIf(!googleToken)(
 			"should handle thinking with thinkingLevel",
 			async () => {
-				await handleThinking(llm, { apiKey: geminiCliToken, thinking: { enabled: true, level: "LOW" } });
+				await handleThinking(llm, { apiKey: googleToken, thinking: { enabled: true, level: "LOW" } });
 			},
 			{ retry: 3 },
 		);
 
-		it.skipIf(!geminiCliToken)(
+		it.skipIf(!googleToken)(
 			"should handle multi-turn with thinking and tools",
 			async () => {
-				await multiTurn(llm, { apiKey: geminiCliToken, thinking: { enabled: true, level: "MEDIUM" } });
-			},
-			{ retry: 3 },
-		);
-	});
-
-	describe("Google Antigravity Provider (gemini-3-pro-high)", () => {
-		const llm = getBundledModel("google-antigravity", "gemini-3-pro-high");
-
-		it.skipIf(!antigravityToken)(
-			"should complete basic text generation",
-			async () => {
-				await basicTextGeneration(llm, { apiKey: antigravityToken });
-			},
-			{ retry: 3 },
-		);
-
-		it.skipIf(!antigravityToken)(
-			"should handle tool calling",
-			async () => {
-				await handleToolCall(llm, { apiKey: antigravityToken });
-			},
-			{ retry: 3 },
-		);
-
-		it.skipIf(!antigravityToken)(
-			"should handle streaming",
-			async () => {
-				await handleStreaming(llm, { apiKey: antigravityToken });
-			},
-			{ retry: 3 },
-		);
-
-		it.skipIf(!antigravityToken)(
-			"should handle thinking with thinkingLevel",
-			async () => {
-				// gemini-3-pro only supports LOW/HIGH
-				await handleThinking(llm, {
-					apiKey: antigravityToken,
-					thinking: { enabled: true, level: "LOW" },
-				});
-			},
-			{ retry: 3 },
-		);
-
-		it.skipIf(!antigravityToken)(
-			"should handle multi-turn with thinking and tools",
-			async () => {
-				await multiTurn(llm, { apiKey: antigravityToken, thinking: { enabled: true, level: "HIGH" } });
-			},
-			{ retry: 3 },
-		);
-
-		it.skipIf(!antigravityToken)(
-			"should handle image input",
-			async () => {
-				await handleImage(llm, { apiKey: antigravityToken });
-			},
-			{ retry: 3 },
-		);
-	});
-
-	describe("Google Antigravity Provider (claude-sonnet-4-5)", () => {
-		const llm = getBundledModel("google-antigravity", "claude-sonnet-4-5");
-
-		it.skipIf(!antigravityToken)(
-			"should complete basic text generation",
-			async () => {
-				await basicTextGeneration(llm, { apiKey: antigravityToken });
-			},
-			{ retry: 3 },
-		);
-
-		it.skipIf(!antigravityToken)(
-			"should handle tool calling",
-			async () => {
-				await handleToolCall(llm, { apiKey: antigravityToken });
-			},
-			{ retry: 3 },
-		);
-
-		it.skipIf(!antigravityToken)(
-			"should handle streaming",
-			async () => {
-				await handleStreaming(llm, { apiKey: antigravityToken });
-			},
-			{ retry: 3 },
-		);
-
-		it.skipIf(!antigravityToken)(
-			"should handle thinking",
-			async () => {
-				// Anthropic model-sonnet-4-5 has reasoning: false, use Anthropic model-sonnet-4-5-thinking
-				const thinkingModel = getBundledModel("google-antigravity", "claude-sonnet-4-5-thinking");
-				await handleThinking(thinkingModel, {
-					apiKey: antigravityToken,
-					thinking: { enabled: true, budgetTokens: 4096 },
-				});
-			},
-			{ retry: 3 },
-		);
-
-		it.skipIf(!antigravityToken)(
-			"should handle multi-turn with thinking and tools",
-			async () => {
-				const thinkingModel = getBundledModel("google-antigravity", "claude-sonnet-4-5-thinking");
-				await multiTurn(thinkingModel, {
-					apiKey: antigravityToken,
-					thinking: { enabled: true, budgetTokens: 4096 },
-				});
-			},
-			{ retry: 3 },
-		);
-
-		it.skipIf(!antigravityToken)(
-			"should handle image input",
-			async () => {
-				await handleImage(llm, { apiKey: antigravityToken });
+				await multiTurn(llm, { apiKey: googleToken, thinking: { enabled: true, level: "MEDIUM" } });
 			},
 			{ retry: 3 },
 		);

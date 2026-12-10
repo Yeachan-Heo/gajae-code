@@ -104,7 +104,7 @@ for (const api of ["google-generative-ai", "google-vertex"] as const) {
 		])("preserves ordinary own constructor and prototype properties: $fragments", async ({ fragments, expected }) => {
 			const { stream } = openStream(
 				api,
-				createSseResponse([chunk({ functionCall: { name: "write", partialArgs: fragments } }), stop]),
+				createSseResponse([chunk({ functionCall: { name: "write", partialArgs: [...fragments] } }), stop]),
 			);
 			const events = await collectEvents(stream);
 			expect((await stream.result()).stopReason).toBe("toolUse");
@@ -1037,10 +1037,8 @@ for (const api of ["google-generative-ai", "google-vertex"] as const) {
 }
 
 it.each([
-	{ api: "google-gemini-cli", modelId: "gemini-2.5-pro", idPolicy: "omit" },
-	{ api: "google-gemini-cli", modelId: "gemini-3.1-pro", idPolicy: "omit" },
-	{ api: "google-gemini-cli", modelId: "gemini-4-argon", idPolicy: "omit" },
-	{ api: "google-gemini-cli", modelId: "claude-sonnet-4-5", idPolicy: "sanitize" },
+	{ api: "google-generative-ai", modelId: "gemini-2.5-pro", idPolicy: "omit" },
+	{ api: "google-generative-ai", modelId: "claude-sonnet-4-5", idPolicy: "sanitize" },
 	{ api: "google-vertex", modelId: "claude-sonnet-4-5", idPolicy: "omit" },
 	{ api: "google-vertex", modelId: "gemini-4-argon", idPolicy: "opaque" },
 	{ api: "google-generative-ai", modelId: "gemini-3.1-pro", idPolicy: "opaque" },

@@ -71,6 +71,56 @@ If omitted, it resolves:
 - LSP integration (enabled by default)
 - `eventBus`: new `EventBus()` unless supplied
 
+### Settings catalog and layer provenance
+
+`getSettingsCatalog(settings)` returns a detached, read-only schema snapshot, not
+mutation authority or a managed operation. It includes schema paths, choices,
+scalar display values and `settings.getResolutionSnapshot()` provenance.
+Scalar origins follow `global < project < runtime`; `default` means the merged
+leaf is absent, including when a higher layer replaces its ancestor. `layers`
+lists permitted layers declaring the path, even when a higher ancestor replacement
+erases it. Object origin `layered` describes construction, not per-leaf provenance.
+`resolution.allowedLayers` describes merge policy, not filesystem write permission.
+
+All free-form strings and compound values are withheld, including endpoints,
+headers and command snippets. Secret-shaped paths are withheld using the shared
+SDK classifier. Only typed booleans, finite numbers and declared enums are displayed;
+withheld does not mean unset. UI metadata is not a promise that a terminal row is
+visible. Runtime choices report `host-required` and unaudited application timing
+reports `unclassified`. This catalog does not install a writer or replace the
+notification-atomic editor's ownership. Full settings UI parity remains incomplete.
+
+```ts
+import { getSettingsCatalog } from "@gajae-code/coding-agent/sdk";
+const catalog = getSettingsCatalog(session.settings);
+// durableStorage is storage capability, not an individual save receipt.
+```
+
+### Atomic settings batches
+
+`settings.commitAtomicBatch(patches)` writes one file under a single-file CAS: the patch
+set is applied to `config.yml` through a staged temp file with fsync, an identity-checked
+publish. Cross-file atomicity is **not** provided. A caller that needs to undo a committed
+change after activation fails must explicitly call `receipt.restore()`; restoration uses
+path-level CAS and refuses to overwrite a newer writer.
+
+```ts
+const receipt = await settings.commitAtomicBatch([
+	{ path: "temperature", op: "set", value: 0.4 },
+]);
+// receipt.revisions: path-level before/after hashes and opaque revisions
+//   (populated for in-memory Settings.isolated() batches too).
+const restored = await receipt.restore();
+// status is "restored", "conflict", "discarded", or "not-restorable".
+// "restored" includes an independently owned inverse receipt.
+// A conflict means a newer writer owns one of the paths; nothing is overwritten.
+```
+
+`settings.flush()` and `settings.flushOrThrow()` reserve the pending debounced save so it
+cannot be overtaken. A caller that holds an active YAML lease cannot flush that file and
+gets `Cannot flush Settings for busy atomic YAML file`; `flush()` resolves after a failed
+background save while `flushOrThrow()` rejects.
+
 ### Required vs optional inputs
 
 Typically you must provide only what you want to control:
@@ -81,6 +131,153 @@ Typically you must provide only what you want to control:
   - `authStorage` + `modelRegistry` (if you own credential/model lifecycle)
   - `model` or `modelPattern` (if deterministic model selection matters)
   - `settings` (if you need isolated/test config)
+
+### Local notification setup
+
+`createNotificationsEditorOperations({ settings, session, sessionManager })` is
+the same trusted service used by the TUI. Mutations and external runtime actions
+require writable durable settings; memory-only settings cannot configure or start
+a notification daemon. Inactive saves reconcile the current session and report
+reconciliation failure separately from successful persistence.
+
+Keep prepared Telegram/provider configurations inside the trusted host. They are
+frozen, instance-bound, one-shot authority, not renderer JSON. Forward display data
+only, bind renderer actions to retained objects, discard on cancellation, and prepare
+a fresh draft after a consumed commit attempt. Forged/copied/foreign/replayed
+provider drafts return `invalid_draft` without saving bindings. Secret inputs use
+`NotificationSetupSecretValue`; never serialize them into renderer state or queries.
+
+Foreign or unknown Telegram daemon identity prevents activation, but permits an
+inactive save or discard. Active commit rechecks identity before writing without
+locking out external daemon changes. Single-file CAS restoration preserves newer
+writers; it does not make configuration and runtime activation cross-file atomic.
+Health diagnostics and free-form daemon metadata redact configured provider tokens
+and their fingerprints. Recovery endpoint identities and filesystem/path metadata
+can still contain sensitive values: keep raw recovery reports inside the trusted
+host and sanitize display data before forwarding it. Unknown foreign secrets
+cannot be recognized reliably.
+
+Treat runtime-fence and restore-marker failures as degraded: a blocked reconnect
+can fail to establish a durable inactive marker. A restore-time marker conflict
+may not protect the restored identity or notify observers of retained markers, and
+a blocked reconnect after both receipts restore does not establish a marker for
+the restored identity. Successful persistence is not proof of successful activation.
+
+### Smart-routing intents and live sampling
+
+`createRoutingSettingsService({ settings, getCatalog, getProviderOrder, isScoped,
+activate })` exposes the same preview/apply/refresh/clear/enable intents used by the
+TUI. Keep previews inside the trusted host: their display fields are detached from
+instance-bound authority, and copied/forged/foreign/discarded previews cannot authorize
+writes. Hand-edit confirmation is bound to the exact guarded state and refresh proof;
+catalog drift or intervening edits require fresh review instead of silent replacement.
+The host must serialize scope changes through each operation's completion.
+
+Refresh regenerates global configuration from the current provider order. Effective
+project/runtime overlays remain distinct from persisted global state. Outcomes report
+`durability` and `activation` separately; activation-notification failure attempts
+single-file CAS restore, preserving newer writers. Restore conflict/failure invalidates
+shared authority on that Settings instance; opening another service over stale Settings
+does not regain write authority. Reload durable Settings before fresh review. Failed
+post-commit view refresh is not evidence that persistence failed.
+
+Sampling changes to `temperature`, `topP`, `topK`, `minP`, `presencePenalty` and
+`repetitionPenalty` now reach sessions through Settings' synchronous `apply` phase,
+before schema hooks or ordinary observers can start a run. In-flight model runs retain
+their captured sampling; later runs use the newly effective values. These six catalog
+entries therefore report `next-run`; other unaudited application timing stays
+`unclassified`. Session disposal unregisters the listener. Settings UI reads and writes
+the active session's Settings rather than a process-global singleton.
+
+### Builtin slash commands over a host transport
+
+Import `ACP_BUILTIN_SLASH_COMMANDS` and `executeAcpBuiltinSlashCommand` from
+`@gajae-code/coding-agent/sdk`. The catalog advertises only text-mode handlers
+allowed over ACP; it is not the full TUI command list or an authorization grant.
+A host must still enforce its own session-rotation and installed-capability policy.
+
+Call `executeAcpBuiltinSlashCommand(text, runtime)` and dispatch its result:
+
+- `false`: not handled; forward the original text through the host's normal prompt path.
+- `{ consumed: true }`: handled (including refusal diagnostics); do not start a model turn.
+- `{ prompt: string }`: handled with a residual prompt; forward that prompt rather than the original text.
+
+Handlers returning `undefined` are normalized to `{ consumed: true }`. Recognized
+commands disallowed over ACP emit an unavailable diagnostic and are consumed.
+Other diagnostic-only results can also be consumed; do not infer a model prompt
+from absence in the advertised catalog.
+
+`runtime` supplies the matching `session`, `sessionManager`, `settings`, `cwd`,
+and three required callbacks: `output(text)` emits operator-visible command text,
+`refreshCommands()` re-advertises commands (a non-ACP host may use a no-op), and
+`reloadPlugins()` reloads caches and registries and re-advertises them. Optional
+`notifyTitleChanged()` and `notifyConfigChanged()` notify host views after changes.
+The SDK does not supply a host's plugin-reload or view-notification implementation.
+
+With `{ disabledOnly: true }`, transport-disallowed commands are still refused
+and consumed, but enabled commands return `false` without executing. This mode
+supports an ACP refusal-policy prepass, not execution of the advertised commands.
+
+### Portable extension interactions and owned jobs
+
+`ExtensionInteractionService` and `JobObservation` are trusted host compositions,
+not new managed operations or proof of TUI parity. They are public SDK/root exports.
+
+Construct an interaction service for one session ID, admit a renderer with
+`connect()`, and keep its connection ID private to that renderer. Install
+`service.ui` through `result.setToolUIContext(service.ui, true)`. Separately call
+`initializeExtensions(session, { uiContext: service.ui, reportSendError,
+reportRuntimeError, onShutdown })` to initialize extension/function-hook context
+and emit `session_start`; it is not a repeatable UI setter.
+
+`subscribe()` and `snapshot()` expose bounded detached pending requests. Replies
+require matching session, connection and request IDs. Reconnect rotates responder
+authority while retaining pending requests. Unsupported terminal/dialog callbacks
+fail explicitly. A reply, including workflow approval, grants no execution permission.
+
+The host must call `service.dispose()` **before** awaiting `session.dispose()`
+and before replacing session identity. Disposal settles pending requests and
+refuses later requests, including those from awaited shutdown handlers. Also
+register `session.registerToolSessionCleanup(() => service.dispose())` as an
+idempotent safety net: cleanup runs after shutdown handlers, so it cannot unblock
+a handler waiting for an already-disconnected renderer.
+
+`result.jobObservation` lazily returns a view captured from the factory's actual
+background manager and agent owner, not the transcript session ID or the
+process-global manager. Repeated settled reads return the same view. While MCP
+control admission is held (`session.isMcpControlActive`; for example an MCP
+suspend, resume or reconnect through `withMcpControlAdmission`), reads keep
+returning the same readable view, and its mutations (monitor and task cancel,
+pause, resume, cron deletion, failure acknowledgement) refuse with
+`session_transitioning` until admission ends; monitor cancel, cron deletion and
+failure acknowledgement still report their usual target errors first. An internal
+MCP control that commits a new generation (a conventional `/mcp` connect,
+disconnect or reconnect, or an exact-config suspend, resume or reconnect) runs no
+transition cleanup: the view is retired at the first getter read after that
+commit, which returns a fresh view, and a handle kept from before the commit is
+not disposed until then. A read during any other temporary maintenance, such as
+compaction, retires the cached view without permanently revoking the unchanged
+owner; read the getter again after maintenance to obtain a fresh view only after
+the captured generation, session manager, session ID and control scope are
+revalidated. An ownership mismatch observed during maintenance remains
+invalid even if the old values are later restored; only a committed generation
+advance can authorize a new binding. Retired handles remain disposed and must not
+be reused. It is
+unavailable without a manager, or when first read after disposal. Snapshots filter
+jobs, task identities and cron schedules by owner.
+Monitor actions require observed generations; cron deletion requires observed
+`createdAt`. Folded work is read-only and terminal cancellation refuses with
+`already_terminal`. Session cleanup disposes an existing view; stale handles refuse
+work, and a manually disposed view is never silently recreated for that committed binding.
+
+### Operator shell cancellation
+
+`session.abortBash()` also covers a pending asynchronous `user_bash` hook.
+Cancellation or retired session ownership prevents fallback shell execution and
+publication of a later successful hook replacement. `isBashRunning` stays true
+until the actual hook/execution promise settles. Hooks are not forcibly stopped,
+their side effects are not undone, and hook errors still propagate after an abort;
+a cancellation request is not proof that extension work was cleaned up.
 
 ## Session manager behavior (persistent vs in-memory)
 
@@ -128,9 +325,62 @@ const listed = await SessionManager.list(process.cwd());
 const opened = listed[0] ? await SessionManager.open(listed[0].path) : null;
 ```
 
+### Sessions open in another process
+
+A process that opens a session for writing claims it (see [Session ownership](session-ownership.md)). Under the operator's `session.ownership.mode: enforce`, the factories (`SessionManager.open`, `openExistingStrict`, `continueRecent`) and `createAgentSession` refuse a session another live process holds by throwing `SessionHeldError`, before writing anything. Catch it and fork instead, or ask the user; never retry it in a loop.
+
+```ts
+import { createAgentSession, probeSessionOwners, SessionHeldError, SessionManager } from "@gajae-code/coding-agent";
+
+const probe = (await probeSessionOwners([sessionId])).get(sessionId); // { state: "free" | "held" | "unknown", ... }
+try {
+	const sessionManager = await SessionManager.open(sessionPath, undefined, undefined, undefined, undefined, { surface: "app" });
+	await createAgentSession({ sessionManager, owner: { surface: "app" } });
+} catch (error) {
+	if (!(error instanceof SessionHeldError)) throw error;
+	console.error(error.operatorMessage); // names error.holder: its surface and pid
+}
+```
+
+- `owner: { surface }` names this process to others while it holds the session `createAgentSession` creates (default `sdk`). For a supplied manager, pass the same `{ surface }` as the factory's last argument; `{ surface }` is the only supported form of that argument.
+- `probeSessionOwners` never takes a claim and never creates files. A held session it reports as `self: true` is one this process holds; opening it again shares that claim.
+- Remote control does not open a second writer: ACP `session/load` and `gjc sdk session send` attach to the holder's endpoint.
+
+**A process that serves several sessions** (an application with one endpoint per session) must not be closed for one of them:
+- Initialize the session's extensions with an `onSessionClose` handler (`InitializeExtensionsOptions`) to answer a broker `session.close` of the session in place. Throw an error with `code: "busy"` to refuse an `ifIdle` close; otherwise resolve, and dispose the session once the SDK calls `onShutdown`. Only that session's endpoint registration carries the broker-private close marker, and it carries no process identity, so no broker, of any version, can verify the process to signal it. The broker closes such a session only through its endpoint, never signals the process, and answers `close_refused` when the owner cannot take the close.
+- The budgets nest: answer the close at once and aim to let go of the session (unregister) within 5 seconds; the broker waits 7 seconds for that, inside the client's default 10-second request timeout. An owner that lets go later still lets go, but the broker has then answered `close_refused`.
+- A broker that predates this refuses every close of such a session. Publish endpoints only while `brokerSupportsOwnerSessionClose(agentDir)` is true (it starts the broker on demand, which can take seconds, so bound the wait and reuse the answer), so a remote close is answered by the owner; leave `sdkHostModeSupported` off otherwise.
+- `sdkEndpointAttachedClients(sessionId)` counts the clients attached to the session's endpoint, leaving out observer-only sockets (an idle chat daemon). Use it to keep a session open while a remote client is attached. `session.isSdkRunActive` tells whether the run in progress carries a remote client's message received through the endpoint, rather than only the process's own prompts, its queued messages or an extension's turns. It is true from `agent_start` for a run a remote prompt started, and from the moment a remote steer or follow-up is consumed into a running run; read it at `agent_start` and at `turn_start` to see both.
+- A process that sanitizes its own `process.env` names the environment a broker it launches starts from with `setBrokerLaunchEnvironment(env)`. The broker outlives the process and launches hosts for other sessions, which should see the user's environment as a terminal-launched broker's hosts do.
+
 ## Model and auth wiring
 
 `createAgentSession()` uses `ModelRegistry` + `AuthStorage` for model selection and API key resolution.
+
+### Default model and profile selections
+
+Trusted in-process hosts select a profile with
+`session.setDefaultModelProfileForControl(name, { persistDefault: true })` for
+a durable default, or omit `persistDefault` for a session-only selection.
+Use `session.setDefaultModelSelection(model, thinkingLevel)` for a concrete
+durable default. Replacing a durable profile commits its materialized role
+assignments and cleared ownership together, before publishing the live model.
+A newer owner's commit is never overwritten by a stale selection or rollback.
+
+Do not patch `modelProfile.default` independently of `modelProfile.ownership`;
+SDK `config.patch` rejects both paths. Invalid persisted ownership remains an
+error rather than an inferred profile. If publication fails after an ownership
+commit, the durable winner is retained and the requesting session closes;
+reopen and inspect the committed state instead of retrying the old mutation.
+These are in-process controls, not additional transport mutation authority.
+
+### Live session task-role selections
+
+`session.setSessionAgentModelSelection(role, model)` selects a concrete available model for `executor`, `planner`, `critic` or `architect` without changing the main model, thinking level or shared `Settings`. These choices last only for the live session: passing `null` removes the session choice and reveals the current inherited profile/configuration. `getAgentModelOverrides()` returns a cloned effective selector map; `hasSessionAgentModelOverride(role)` distinguishes the session-owned source. Real task dispatch, detached task snapshots and eager-delegation prompts consume the same map. Successful explicit profile or session-identity replacement retires choices; failed activation/transition and ordinary configuration refresh preserve them. Default model selection remains the separate durable `setDefaultModelSelection` operation. These are in-process APIs, not new transport mutation authority.
+
+### Automatic session titles
+
+Call `session.generateAutoSessionTitle(text, { signal })` independently at first accepted input, before its first user message is recorded. It reuses SDK model/credential/obfuscation logic and returns `applied`, `skipped` (with a reason), or `failed`; it never changes prompt delivery. Do not seed a display placeholder using a user-sourced name. Existing/manual names win, duplicate generation is coalesced, and session identity/lifecycle changes fence late completion. Hosts must abort their signal synchronously before retiring/replacing the live owner and must recheck ownership before publishing derived metadata. A successful result has committed the SDK title; a redundant application catalog cache can be reconciled from it on reopening. No generation transport operation is implicitly admitted.
 
 ### Explicit wiring
 
@@ -167,7 +417,9 @@ When no explicit `model`/`modelPattern` is provided:
 2. settings default model role (`default`)
 3. first available model with valid auth
 
-If restore fails, `modelFallbackMessage` explains fallback.
+If restore fails, `modelFallbackMessage` explains the outcome. Without a usable
+explicit key, an unavailable saved credential pin leaves the model unselected
+with an actionable diagnostic rather than silently switching model or provider.
 
 ### Auth priority
 
@@ -177,6 +429,192 @@ If restore fails, `modelFallbackMessage` explains fallback.
 2. stored credentials in `agent.db`
 3. provider environment variables
 4. custom-provider resolver fallback (if configured)
+
+An unavailable saved credential pin blocks implicit fallback to another stored
+account. An explicit runtime key or literal provider key registered by the
+current model registry can override that availability failure without clearing
+the unavailable-pin marker. Another registry's key or an `apiKeyEnv` indirection
+must not authorize selection of a different stored account.
+
+### Authorization controls and the provider auth catalog
+
+Secure-local hosts register providers through the authorization controls
+(`auth.providers.status`, `auth.status`, `auth.start/read/answer/cancel`,
+`auth.apiKey.store`, `auth.accounts.list/remove`, `auth.import.discover/apply`;
+see [SDK](sdk.md#secure-local-provider-authorization)).
+Each status carries the provider's entry from the `@gajae-code/ai` provider
+auth catalog (`getProviderAuthDescriptor`): `displayName`, `category`
+(`subscription`, `api-key`, `cloud`, `local`, `gateway`, `search-tool`),
+`methods` and `desktopHidden?`. `methods` says how the provider registers:
+
+- `signIn` (`browser`, `device`, `key-page`, `email-code`; `manualCodeFallback`
+  when a pasted code can replace the browser callback);
+- `apiKey` (`required`, `validates`, `envVars`, and `replacesSignIn` when the
+  provider also signs in). It is absent where a stored key is never used:
+  `openai-codex`, `openai-codex-device`,
+  `amazon-bedrock`, `perplexity`, `opencodex`, `devin`;
+- `endpoint.fields` for values besides a credential (base URL, Azure resource,
+  Cloudflare account and gateway);
+- `external.hint` for credentials only another tool provides (AWS, gcloud ADC);
+- `keyless` for local servers that need no credential.
+
+`canEnroll` requires `methods.signIn`; `canStoreApiKey` requires
+`methods.apiKey`. Storing a key replaces every credential of that provider,
+signed-in accounts included, because stored keys resolve before sign-ins; when
+`replacesSignIn` is set and `credentialKinds` includes `oauth`, ask before
+storing.
+
+### Provider setup controls
+
+`ProviderSetupControls` (exported next to `AuthorizationControls`) registers
+providers in the session registry's `models.yml`. It is the same trusted,
+exact-session service shape: secure-local operations only, one mutation at a
+time, closed with its session. Errors carry a fixed `code` and fixed text; keys,
+paths, endpoint replies and exception text are not included.
+
+| Operation | Input | Result |
+| --- | --- | --- |
+| `provider.presets.list` | `{}` | `[{ id, name, description, compatibility, baseUrl, requiresBaseUrl, needsKey, keyStored, provider, configured }]` |
+| `provider.preset.add` | `{ presetId, apiKey?, baseUrl?, replace?, keepStoredKey? }` | `{ provider, saved, credential, catalogRefreshed, catalogStatus? }` |
+| `provider.custom.add` | `{ id, compatibility, api?, baseUrl, apiKey, models?, discover?, replace?, keepStoredKey? }` | `{ provider, saved, credential, catalogRefreshed, catalogStatus? }` |
+| `provider.endpoint.get` | `{ provider }` | `{ provider, fields, values, source, keyless? }` |
+| `provider.endpoint.set` | `{ provider, values, keepStoredKey? }` | `{ provider, saved, shadowedBy?, catalogRefreshed, catalogStatus? }` |
+
+- A pasted key is stored in `agent.db` with `credential: store`, replacing the
+  provider's stored key. If the provider has signed-in (OAuth) accounts the add
+  is refused with `signed_in_accounts` and they are left alone, with nothing
+  written. On the local credential store that check is repeated in the same
+  transaction as the key write, so a sign-in committed after the add started is
+  not replaced either. A broker-backed store can't order that check with another
+  client's sign-in, so there a pasted key is refused with `unavailable` before
+  anything is written. A preset's key can be stored with `auth.apiKey.store`
+  first; a custom provider, which needs a key, is added with the CLI. On a broker,
+  any change of a provider's address also counts as moving its key (see
+  `keepStoredKey` below). (`gjc setup provider` and the terminal wizard keep replacing
+  the provider's credentials as before.) A preset added (or replaced) without a
+  key keeps using the keys already stored for it, untouched (checked again under
+  the `models.yml` lock). `keyStored` reports a stored key row that is not already
+  known to yield nothing; the list runs no `!command`. The add itself resolves a
+  `!command` key and refuses one that fails or prints nothing. With no usable
+  key, the preset's environment reference is written, and the add is refused
+  while `needsKey` is true. `credential`
+  reports `stored` when a stored key is used, and `unverified` when the store
+  could not be read to tell. `baseUrl` is accepted only for presets with `requiresBaseUrl`.
+- Custom ids cannot be built-in, preset or catalog ids; a custom id that only
+  `models.yml` declares can be replaced. No add or endpoint write touches an id
+  an active extension provides (with or without models, even if `models.yml`
+  also declares it): that is refused with `invalid_input`.
+  `api` is `openai-responses` (default) or `openai-completions` for an OpenAI
+  provider, `anthropic-messages` for an Anthropic one; listed and discovered
+  models use it. `discover: true` with no `models` listed probes `/v1/models`
+  before writing and fails with `discovery_failed` when that finds no models;
+  with `models` listed nothing is probed before the write, the add is saved, and
+  the catalog fetch after it (see `catalogStatus`) reports whether discovery
+  answered.
+- An add writes `models.yml` before storing its key. A crash between the two
+  leaves `credential: store` with no stored key: the provider fails closed (no
+  key is sent anywhere) until the key is entered again (#8202).
+- Endpoint providers: `azure-openai` (resource name or URL),
+  `cloudflare-ai-gateway` (account and gateway ids), `litellm`, `lm-studio`,
+  `ollama`, `llama.cpp`, `vllm`, `sglang`, `omlx` and `rapid-mlx` (both
+  loopback-only, by the runtime's loopback rule, which does not keep
+  `*.localhost` names). URLs must be https, or http on a loopback host
+  (`localhost`, `localhost.`, `*.localhost` or a loopback address, as
+  `gjc setup provider` accepts). Most providers get only `baseUrl`. Ollama, llama.cpp,
+  vLLM and SGLang also get the `api` and `discovery` entry their discovery
+  needs, and `auth: none` while no key resolves. vLLM and SGLang get it only on
+  a loopback endpoint; a remote one without a key is refused with
+  `credential_required`. A key counts only when it resolves: a non-empty
+  `apiKey` (the runtime reads it as an env var name if one is set, otherwise as
+  the literal key; a `!command` is not run at save time), an
+  `apiKeyEnv` variable that is set, a stored key that yields one (a `!command`
+  that fails or prints nothing does not, even with `keepStoredKey`; the command
+  runs before the `models.yml` lock is taken, and a key row added or changed while
+  the lock is held counts as no key), or another credential for the provider
+  (environment key, sign-in, and the provider's environment key also when a
+  stored key yields nothing, as the runtime falls through to it);
+  `credential: store` with no stored key does not. An
+  entry that declares a key that doesn't resolve is refused with
+  `credential_required` rather than saved without models. Key presence is read by
+  reloading the credential store under the `models.yml` lock as the entry is
+  written; a key stored after the write is picked up by the next
+  `provider.endpoint.set` (`keyless` in `provider.endpoint.get` shows the current
+  state). Fields already in the entry and the rest of `models.yml` are kept;
+  comments are not. Provider setup, `gjc setup provider` and custom model-profile
+  edits write `models.yml` under the same lock and merge into the document as it
+  is when they re-read it just before writing; if a change made outside that
+  lock has altered the same provider's entry by then, the write is refused with
+  `busy` and can be retried. An uncoordinated editor that writes between that
+  final re-read and the rename can still be overwritten. A write that waits for
+  the `models.yml` lock while the session retires writes nothing.
+- `fields` are the provider auth catalog's `methods.endpoint.fields`
+  (`getProviderAuthDescriptor` in `@gajae-code/ai`). `values` do not include
+  URL credentials or query strings, and a value read back can be written as
+  is. `source` reports where each value comes from: `models.yml`, `env` or
+  `default`. Azure reads `AZURE_OPENAI_BASE_URL` and
+  `AZURE_OPENAI_RESOURCE_NAME` ahead of `models.yml`; a save they override
+  returns `shadowedBy: "env"`.
+- Adds refuse an existing provider with `already_exists` unless `replace` is
+  true. After a write the controls reload the configuration and then fetch the changed
+  provider's catalog from its (new) address, so a cached row from its previous
+  address or an earlier failed attempt cannot stand in for it; the fetch also
+  rewrites the shared model cache other sessions and the terminal read.
+  `catalogRefreshed` is true only when that fetch succeeded (or, for a provider
+  without discovery state, the provider lists models); otherwise the save still
+  stands and `catalogStatus` says why: `unreachable` (no answer), `unauthenticated`
+  (no accepted key), `empty` (no models), `stale` (fetch failed, an earlier list
+  remains) or `config_error`. Refusal messages are written for people and name
+  no request fields.
+- `preset.add`, `custom.add` and `endpoint.set` share one rule: saving a
+  provider at another origin than its current one, while anything would send
+  a credential there, is refused with `credential_rebind_required` before any
+  write unless the caller confirms with `keepStoredKey: true`. A credential is:
+  - a runtime key override (it outranks even a key pasted in the request);
+  - any enabled stored row, usable or not, and the provider's environment key
+    (such as `VLLM_API_KEY` or `LITELLM_API_KEY`): a pasted key is stored only
+    after the `models.yml` commit, and until then the entry resolves those;
+  - without a pasted key: the saved entry's own key or headers (a resolving
+    `apiKey` or `apiKeyEnv`, either under `openaiCompat`, any configured header,
+    or any header or body field a `requestTransform` adds, since a field's
+    purpose can't be told from its name; for an add, the preset's environment
+    reference it writes), and the config override.
+
+  So a first LiteLLM preset away from its default address with
+  `LITELLM_API_KEY` set asks once. The previous origin is the endpoint in
+  effect, with the runtime's precedence: the `models.yml` URL (for
+  `endpoint.set` on Azure, its environment URL first), else the runtime's
+  endpoint for it (bundled default or `<ID>_BASE_URL`), else the endpoint
+  default; when none is known nothing was bound to a host and the save goes
+  ahead (first Azure endpoint, a custom id with no endpoint). The check runs
+  inside the write's `models.yml` lock after reloading the credential store,
+  and again at the commit, where the rename runs under the local credential
+  store's write lock, so a key another process stores lands before it (and is
+  checked) or after it. With a credential broker another client's key can't
+  be ordered with the commit, so there any origin change counts as a move.
+- Endpoint URLs can't include a query (`invalid_input`), and `endpoint.set`
+  refuses with `unsupported_endpoint` to overwrite a `models.yml` URL that has
+  one. An environment URL with a query in effect is shown by `endpoint.get`
+  without it, so only writing that shown value back is refused (it would drop
+  the query); a different address may still override the environment one.
+  Discovery requests to a loopback host (the setup probe and the runtime catalog
+  fetch) connect directly rather than through an environment HTTP proxy; other
+  hosts keep the proxy, and model requests themselves still follow the proxy
+  settings, except Rapid-MLX.
+
+Residuals (known, not handled by these controls):
+
+- Key writers outside these controls (the terminal's `/login`, `auth.apiKey.store`,
+  `auth.start`, credential import, other tools writing `agent.db`) do not take
+  the `models.yml` lock, but on the local credential store their writes are
+  ordered with the commit by the store's write lock: a key committed before the
+  rename refuses the move, and a key committed after it is indistinguishable
+  from one deliberately saved for the new address, so it is used there.
+- On a broker another client's write is not ordered with the commit; there every
+  origin change needs confirmation instead. Closing that would need credentials
+  bound to an origin, which these controls do not have.
+- On `custom.add` and a keyed `preset.add` such a key is replaced by the new
+  key; on a keyless `preset.add` it outranks the preset's environment reference.
+- An add writes `models.yml` before storing its key (#8202, above).
 
 ## Event subscription model
 
@@ -300,6 +738,40 @@ Related APIs:
 - `followUp(text, images?)`
 - `sendCustomMessage({ customType, content, ... }, { deliverAs?, triggerTurn? })`
 - `abort()`
+
+### Bounded image input and durable acceptance
+
+`createSessionImageInput(session)` returns a generation-owned controller for
+canonical user-selected image bytes. Its `prompt(text, images, options)` and
+`submitUserMessage(text, images, options)` share the session's image admission
+budget; creating another controller does not reset that budget. The queued
+method returns the same tracked submission receipt described above.
+
+`dispose()` is permanent: the factory keeps returning that same revoked
+controller, and every later `prompt`/`submitUserMessage` on it rejects with
+`resource_gone`. Call it only when the session goes away — a newer committed
+checkpoint rebinds the live controller on its own.
+
+For direct `prompt` local dispatch, image-bearing extension/custom/MCP slash
+commands are rejected before their handler can run or discard the attached
+bytes. Queued `submitUserMessage` retains the slash text as queued message
+input; it does not execute a local command handler.
+
+Both methods accept `onPreflightAcceptCommit?: () => void | Promise<void>`.
+The SDK awaits this callback before admitting the input. A rejected callback
+prevents admission and releases only that invocation's image reservation.
+Cancellation and controller ownership are rechecked after an awaited callback.
+Use this fence to persist an embedder-owned delivery record before execution
+can begin, not as proof that execution or transcript persistence has happened:
+subsequent cancellation or ingress checks can still prevent a run.
+
+Retain the original text and attachment payload independently of redacted
+presentation DTOs until a correlated outcome is known. `removed` and its
+`reason` are meaningful terminal outcomes, not successful delivery. In particular,
+`reason: "refused"` records a positive core decision not to start the queued run;
+a provider failure after run acceptance is not a refusal. After a
+crash without a conclusive receipt, preserve an unknown outcome and require an
+explicit user decision; do not automatically replay potentially executed input.
 
 ## Tools integration
 

@@ -6,12 +6,11 @@ import { Text } from "@gajae-code/tui";
 import { $pickenvpos, prompt, untilAborted } from "@gajae-code/utils";
 import * as z from "zod/v4";
 import type { RenderResultOptions } from "../extensibility/custom-tools/types";
-import { computeLineHash, HL_BODY_SEP } from "../hashline/hash";
 import type { Theme } from "../modes/theme/theme";
 import astEditDescription from "../prompts/tools/ast-edit.md" with { type: "text" };
+import { wrapUntrustedContent } from "../session/messages";
 import { assertWorkflowMutationRawPathsAllowed } from "../skill-state/workflow-mutation-guard";
-import { Ellipsis, fileHyperlink, renderStatusLine, renderTreeList, truncateToWidth } from "../tui";
-import { resolveFileDisplayMode } from "../utils/file-display-mode";
+import { Ellipsis, renderStatusLine, truncateToWidth } from "../tui";
 import type { ToolSession } from ".";
 import {
 	AST_EDIT_OUTSIDE_ROOT_MESSAGE,
@@ -21,6 +20,7 @@ import {
 import { assertEditableFile } from "./auto-generated-guard";
 import { createFileRecorder, formatResultPath } from "./file-recorder";
 import { formatGroupedFiles } from "./grouped-file-output";
+import { renderGroupedFileTree } from "./grouped-file-tree";
 import type { OutputMeta } from "./output-meta";
 import { resolveToolSearchScope } from "./path-utils";
 import { enforcePlanModeWrite, resolvePlanPath } from "./plan-mode-guard";
@@ -41,10 +41,14 @@ import { queueResolveHandler } from "./resolve";
 import { ToolError } from "./tool-errors";
 import { toolResult } from "./tool-result";
 
-let astEditLoad: Promise<typeof astEditFn> | undefined;
+type AstEditNativeFn = (
+	options: Parameters<typeof astEditFn>[0] & { literalPath?: boolean },
+) => ReturnType<typeof astEditFn>;
 
-async function astEditNative(): Promise<typeof astEditFn> {
-	astEditLoad ??= Promise.resolve((require("@gajae-code/natives") as { astEdit: typeof astEditFn }).astEdit);
+let astEditLoad: Promise<AstEditNativeFn> | undefined;
+
+async function astEditNative(): Promise<AstEditNativeFn> {
+	astEditLoad ??= Promise.resolve((require("@gajae-code/natives") as { astEdit: AstEditNativeFn }).astEdit);
 	return await astEditLoad;
 }
 const astEditOpSchema = z.object({
@@ -95,6 +99,7 @@ async function runAstEditTargets(
 		const targetResult = await (await astEditNative())({
 			rewrites: options.rewrites,
 			path: target.basePath,
+			literalPath: true,
 			glob: target.glob,
 			dryRun: options.dryRun,
 			maxFiles: options.maxFiles,
@@ -145,6 +150,7 @@ async function runAstEditOnce(
 	return (await astEditNative())({
 		rewrites: options.rewrites,
 		path: resolvedSearchPath,
+		literalPath: true,
 		glob: globFilter,
 		dryRun: options.dryRun,
 		maxFiles: options.maxFiles,
@@ -167,7 +173,7 @@ export interface AstEditToolDetails {
 	fileReplacements?: Array<{ path: string; count: number }>;
 	meta?: OutputMeta;
 	/** Pre-formatted text for the user-visible TUI render. Mirrors `result.text` lines but uses
-	 * a `│` gutter (no model-only hashline anchors). The TUI uses this directly so it never parses model-facing text. */
+	 * a `│` gutter. The TUI uses this directly so it never parses model-facing text. */
 	displayContent?: string;
 	/** Absolute base directory used during the edit. Used by the renderer to resolve
 	 * display-relative paths to absolute paths for OSC 8 hyperlinks. */
@@ -224,17 +230,24 @@ export class AstEditTool implements AgentTool<typeof astEditSchema, AstEditToolD
 			});
 			const { searchPath: resolvedSearchPath, scopePath, isDirectory, multiTargets, globFilter } = scope;
 
-			const assertSingleFileReferenceRoot = async (flowSignal?: AbortSignal): Promise<void> => {
+			const assertSingleFileReferenceRoot = async (
+				flowSignal?: AbortSignal,
+				rootScope?: { files?: boolean; directories?: boolean },
+			): Promise<void> => {
 				const nativeWritePaths = multiTargets ? multiTargets.map(target => target.basePath) : [resolvedSearchPath];
 				const outsideRoot = await astEditSingleFileOutsideReferenceRoot(
 					this.session.cwd,
 					nativeWritePaths,
 					flowSignal,
+					rootScope,
 				);
 				if (outsideRoot) {
 					throw new ToolError(`${AST_EDIT_OUTSIDE_ROOT_MESSAGE}: ${outsideRoot}`);
 				}
 			};
+
+			// The native writer canonicalizes a directory root before preview reads it.
+			await assertSingleFileReferenceRoot(signal, { files: false, directories: true });
 
 			const result = await runAstEditOnce(multiTargets, resolvedSearchPath, globFilter, {
 				rewrites: normalizedRewrites,
@@ -282,10 +295,11 @@ export class AstEditTool implements AgentTool<typeof astEditSchema, AstEditToolD
 				const parseMessage = cappedParseErrors.length
 					? `\n${formatParseErrors(cappedParseErrors, parseErrorsTotal).join("\n")}`
 					: "";
-				return toolResult(baseDetails).text(`No replacements made${parseMessage}`).done();
+				return toolResult(baseDetails)
+					.text(wrapUntrustedContent(`No replacements made${parseMessage}`))
+					.done();
 			}
 
-			const useHashLines = resolveFileDisplayMode(this.session).hashLines;
 			const outputLines: string[] = [];
 			const displayLines: string[] = [];
 			const renderChangesForFile = (relativePath: string): { model: string[]; display: string[] } => {
@@ -301,15 +315,9 @@ export class AstEditTool implements AgentTool<typeof astEditSchema, AstEditToolD
 					const afterFirstLine = change.after.split("\n", 1)[0] ?? "";
 					const beforeLine = beforeFirstLine.slice(0, 120);
 					const afterLine = afterFirstLine.slice(0, 120);
-					const beforeRef = useHashLines
-						? `${change.startLine}${computeLineHash(change.startLine, beforeFirstLine)}`
-						: `${change.startLine}:${change.startColumn}`;
-					const afterRef = useHashLines
-						? `${change.startLine}${computeLineHash(change.startLine, afterFirstLine)}`
-						: `${change.startLine}:${change.startColumn}`;
-					const lineSeparator = useHashLines ? HL_BODY_SEP : " ";
-					modelOut.push(`-${beforeRef}${lineSeparator}${beforeLine}`);
-					modelOut.push(`+${afterRef}${lineSeparator}${afterLine}`);
+					const location = `${change.startLine}:${change.startColumn}`;
+					modelOut.push(`-${location} ${beforeLine}`);
+					modelOut.push(`+${location} ${afterLine}`);
 					displayOut.push(formatCodeFrameLine("-", change.startLine, beforeLine, lineNumberWidth));
 					displayOut.push(formatCodeFrameLine("+", change.startLine, afterLine, lineNumberWidth));
 				}
@@ -367,7 +375,7 @@ export class AstEditTool implements AgentTool<typeof astEditSchema, AstEditToolD
 						for (const filePath of previewedFiles) {
 							await assertEditableFile(resolvePlanPath(this.session, filePath), filePath, this.session.settings);
 						}
-						await assertSingleFileReferenceRoot();
+						await assertSingleFileReferenceRoot(undefined, { files: true, directories: true });
 						const applyResult = await runAstEditOnce(multiTargets, resolvedSearchPath, globFilter, {
 							rewrites: normalizedRewrites,
 							dryRun: false,
@@ -438,7 +446,10 @@ export class AstEditTool implements AgentTool<typeof astEditSchema, AstEditToolD
 				fileReplacements,
 				displayContent: displayLines.join("\n"),
 			};
-			return toolResult(details).text(outputLines.join("\n")).done();
+			// Line clips (120 chars) are already applied. Frame the joined preview once.
+			return toolResult(details)
+				.text(wrapUntrustedContent(outputLines.join("\n")))
+				.done();
 		});
 	}
 }
@@ -529,53 +540,15 @@ export const astEditToolRenderer = {
 		return createCachedComponent(
 			() => options.expanded,
 			width => {
-				const searchBase = details?.searchPath;
-				const changeLines = renderTreeList(
-					{
-						items: changeGroups,
-						expanded: options.expanded,
-						maxCollapsed: changeGroups.length,
-						maxCollapsedLines: COLLAPSED_CHANGE_LIMIT,
-						itemType: "change",
-						renderItem: group => {
-							let contextDir = searchBase ?? "";
-							return group.map(line => {
-								if (line.startsWith("## ")) {
-									// Strip ` (3 replacements)` suffix attached by formatGroupedFiles.
-									const fileName = line
-										.slice(3)
-										.trimEnd()
-										.replace(/\s+\([^)]*\)\s*$/, "");
-									const absPath = contextDir && fileName ? path.join(contextDir, fileName) : undefined;
-									const styled = uiTheme.fg("dim", line);
-									return absPath ? fileHyperlink(absPath, styled) : styled;
-								}
-								if (line.startsWith("# ")) {
-									const raw = line
-										.slice(2)
-										.trimEnd()
-										.replace(/\s+\([^)]*\)\s*$/, "");
-									const isDirectory = raw.endsWith("/");
-									const name = raw.replace(/\/$/, "");
-									if (isDirectory) {
-										if (searchBase) {
-											contextDir = name === "." ? searchBase : path.join(searchBase, name);
-										}
-										return uiTheme.fg("accent", line);
-									}
-									// Root-level file with optional suffix, e.g. `# foo.ts (3 replacements)`.
-									const absPath = searchBase && name ? path.join(searchBase, name) : undefined;
-									const styled = uiTheme.fg("accent", line);
-									return absPath ? fileHyperlink(absPath, styled) : styled;
-								}
-								if (line.startsWith("+")) return uiTheme.fg("toolDiffAdded", line);
-								if (line.startsWith("-")) return uiTheme.fg("toolDiffRemoved", line);
-								return uiTheme.fg("toolOutput", line);
-							});
-						},
-					},
+				const changeLines = renderGroupedFileTree({
+					groups: changeGroups,
+					expanded: options.expanded,
+					maxCollapsedLines: COLLAPSED_CHANGE_LIMIT,
+					itemType: "change",
 					uiTheme,
-				);
+					searchPath: details?.searchPath,
+					diff: true,
+				});
 				return [header, ...changeLines, ...extraLines].map(l => truncateToWidth(l, width, Ellipsis.Omit));
 			},
 		);

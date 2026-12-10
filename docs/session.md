@@ -210,6 +210,8 @@ Stores an `AgentMessage` directly.
 }
 ```
 
+Assistant messages may also carry `credentialId`, the opaque row id of the stored credential whose key authenticated the request that produced the message (success, provider error, an abort after the response started, or the partial snapshots seen while streaming). When a usage limit or auth retry moves a turn to another stored account, each persisted message names the row that actually served it. The field is absent when the request used a runtime `--api-key`, a models.yml key, an environment variable, a fallback resolver, or a pi-native gateway bearer, and in session files written before the field existed. Failures raised before or instead of a provider response (a transport exception, an abort before the first event, a local run failure) produce an error message that is also unattributed, including when the provider adapter itself reports the failure. A request counts as answered once the provider streams an event after `start`, completes, or fails with an error that carries an HTTP status (`errorStatus` or `transportFailure.status`) or a structured provider diagnostic (currently minted by the Anthropic adapter), so a 401 or 429 response keeps the row. A failed response that carries none of these, for example a stream-level failure after HTTP 200 before any content, can stay unattributed. It is a non-secret number only; account identity (email, account id) is never written to history. The number is scoped to the auth store that served the request (the local `auth.db` or a remote auth broker), so the same value can name different credentials in different environments; it also appears in session exports and shares. It is never sent to a pi-native gateway or a `streamProxy` server, which strip it from prior assistant messages in the request context. The id is recorded for attribution only and does not change what thinking is replayed; the provider decides what a thinking signature is valid for.
+
 ### `model_change`
 
 ```json
@@ -575,6 +577,25 @@ Defined in `session-manager.ts`:
 - `listAll()` -> sessions across all project scopes under `~/.gjc/agent/sessions`
 
 Metadata extraction reads only a prefix (`readTextPrefix(..., 4096)`) where possible.
+
+## Read-only `/btw` and the provider cache prefix
+
+`/btw` is a side question that never changes the main conversation history, running tools, or provider state. Tool calls the model returns alongside its text are never executed. Closing the panel cancels the side request and releases the retained snapshot. Cancelling the main request and cancelling the side request are independent.
+
+The side request uses one of two input paths:
+
+- **A: bounded state projection.** Only user/assistant text and `[tool] name target: ok|error|aborted|running` lines tied to real tool call/result IDs are sent. Targets are limited to per-tool allowlisted fields, and shell commands contribute only the first program name. Raw tool results, full arguments, thinking, and images are never included. After registered secrets are masked, each status line is capped at 192 UTF-8 bytes and all lines at 2048 bytes, dropping the oldest status first. The projection is not evidence for hidden results or earlier changes.
+- **C: verified main-prefix extension.** The completed main request's system prompt, tools, and messages are kept, followed by the final assistant answer (including signed thinking) and the side question. Main body settings such as `tool_choice`, thinking, and output budget are unchanged. The side instruction and earlier side exchanges live only in the appended user turn.
+
+C initially covers **the official `api.anthropic.com` endpoint with API-key authentication and automatic prompt cache**. OAuth, OpenAI/Codex, gateways such as OCI/OpenCodex, custom clients or `fetch`, and server-executed tools are outside the verified scope and use A. A running main turn, unpaired tool calls, a changed history/model/credential, or an exceeded cache lifetime, context budget, or lookback limit also use A. The 5-minute/1-hour cache-control lifetime is checked from the request time using the larger of wall-clock and monotonic elapsed time plus a 30-second margin. This eligibility check does not guarantee a server-side cache hit or a billing discount.
+
+Right before the final `fetch` hand-off (after transport transforms such as gzip), the root settings and main message prefix of the C request are compared against the observed main request. A mismatch blocks the request before network I/O. Credentials and URL/header comparison values are kept only as in-process HMACs and are never written to logs or transcripts. When C produces text, only that text is shown; A is called once only when C shows no text. Caller cancellation, timeouts, and errors after partial text never re-answer through A.
+
+## Session ownership
+
+A persisted session is written by one process at a time. A process that opens a session for writing takes a claim on it, a kernel lock on a sidecar under `~/.gjc/runtime/session-owners/`; under the default `session.ownership.mode: enforce`, a second process that tries to write the same session is refused before it writes: a terminal shows a warning that offers Fork (and Continue here when the holder is a host the broker launched), and `-p` or the SDK gets an error that names the holder. Remote clients attach to the owning process through the SDK broker and never write the session themselves. The managed store also refuses a write whose expected transcript identity no longer matches the file.
+
+The claims, the modes, the second-writer flow, remote attach, those store checks and the "Another process changed this session's transcript" stop are described in [Session ownership](session-ownership.md).
 
 ## Related but Distinct: Prompt History Storage
 

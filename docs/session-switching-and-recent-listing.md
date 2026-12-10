@@ -57,6 +57,20 @@ For `SessionInfo` list entries:
 - `starred` defaults to `false` for sessions without star metadata
 - `firstMessage` is first user message text or `"(no messages)"`
 
+### Optional AI recap
+
+With `recap.enabled: true`, a normally completed user turn produces one short summary from its request and final answer. The default is `false`. The input is at most 8192 UTF-8 bytes including its frame, bounded after registered secrets are masked. The model follows the `default` role setting. This is an extra model call; it does not guarantee a cache hit or any cost saving.
+
+A recap is a single line of at most 120 code points and 720 UTF-8 bytes. An empty answer, a tool call, an abnormal stop, or an over-limit result yields no recap; nothing is clipped or regenerated. A result that arrives after a new request, cancellation, settings/model change, or session switch is not stored.
+
+It is stored as a `session_recap` custom entry linking the original request (`requestEntryId`) and the final answer (`sourceEntryId`). Read results are marked `source: "model"`. `SessionInfo.recap` exists only while those entries are ancestors of the current leaf and the final answer is still the latest conversation entry. Metadata-only appends keep it; a new conversation turn or a move to another branch stops showing the old recap as current. A recap never replaces the title, the transcript, or a compaction summary.
+
+The `/resume` picker shows the latest recap as `[AI recap]` and searches its text; without one, the existing title/first-message display is unchanged. Listing or resuming a session never generates a recap. The read-only listing walks only the needed ancestor range from the end of the file, and omits the recap when a needed record is corrupt or a single line exceeds 8 MiB. The walk covers at most 100,000 lines and keeps at most 256 recap candidates. Only the current session format (v5) is read; the single-line limit does not cap the total session size.
+
+The generation input is the accepted original user text plus the final answer. Steering and follow-up messages are not merged in, so a recap is not a full execution report of changed requirements or tool details. Image-only requests and skill/custom prompts get no recap.
+
+An exact SDK `session.list` lookup (with `cwd` and `resolveSessionId`) exposes the same record as a validated `savedSession.recap`. Plain broker index rows, ACP listings, and the lightweight `RecentSessionInfo` welcome list do not include it.
+
 ## `--continue` resolution and terminal breadcrumb preference
 
 `SessionManager.continueRecent(cwd, sessionDir?)` resolves the target in this order:
@@ -105,6 +119,7 @@ Handled after initial session-manager construction:
 4. inspect the selected transcript read-only and confirm resumable tail state when required
 5. strictly open the approved identity, rechecking ownership before any replay-sanitization persistence
 6. publish the terminal breadcrumb only after strict-open sanitation succeeds, then continue startup from the opened manager
+
 ### `--continue`
 
 Uses `SessionManager.continueRecent(...)` directly (breadcrumb-first behavior above).
@@ -152,7 +167,7 @@ Empty-list render behavior:
 
 Caveat: UI text says `Press Tab to view all`, but this component currently has no Tab handler and current wiring only lists current-scope sessions.
 
-`/star` and `/unstar` update only the active session. The read-only `/sessions` dashboard displays the same star marker but never mutates session metadata. Starring is a discovery aid, not a retention or deletion guard.
+`/star` and `/unstar` update only the active session. The read-only sessions dashboard (`app.session.dashboard` in the command palette) displays the same star marker but never mutates session metadata. Starring is a discovery aid, not a retention or deletion guard.
 
 Picker star changes preserve the candidate's path and do not publish a resume breadcrumb or consume its draft. The active-session row is checked against its session ID, workspace, and listed file identity inside the live manager's persistence fence; stale rows fail without changing the active session. Existing pre-star headers can gain the star capability in place through an exact-identity replacement; concurrent changes cause an error rather than overwriting the newer transcript. Formats older than v4 must be resumed/upgraded first, and files above the existing eager-read limit must use `/star` or `/unstar` inside the session.
 

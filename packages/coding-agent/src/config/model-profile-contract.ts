@@ -1,4 +1,9 @@
-import { formatModelProfileDisplayLabel, type ModelProfileDefinition } from "./model-profiles";
+import {
+	formatModelProfileDisplayLabel,
+	getModelProfilePresentation,
+	type ModelProfileDefinition,
+	modelProfileGroupRank,
+} from "./model-profiles";
 
 export const MODEL_PROFILE_DISCOVERY_QUERY = "models.profiles.list";
 export const MODEL_PROFILE_ERROR_DETAIL_MAX_BYTES = 2048;
@@ -13,6 +18,13 @@ export interface ModelProfileCatalogItem {
 	id: string;
 	displayName: string;
 	source: "builtin" | "configured";
+	/**
+	 * The provider family shown in the terminal's preset list, including the `CUSTOM` fallback for
+	 * profiles that declare none, so the app and the terminal name the same group.
+	 */
+	providerGroup?: string;
+	/** Index of that family in the terminal's group order; absent when the family is not listed. */
+	providerGroupRank?: number;
 	available?: boolean;
 }
 
@@ -85,7 +97,7 @@ export class ModelProfileRegistryError extends Error {
 
 	constructor(requestedProfile?: string) {
 		super(
-			`The model profile registry is unavailable. Query ${MODEL_PROFILE_DISCOVERY_QUERY} after fixing models.yml.`,
+			`The model profile registry is unavailable. Query ${MODEL_PROFILE_DISCOVERY_QUERY} after fixing models.yml or the model preset registry.`,
 		);
 		this.name = "ModelProfileRegistryError";
 		const echoed = requestedProfile === undefined ? undefined : diagnosticProfileEcho(requestedProfile);
@@ -108,9 +120,11 @@ export function validateModelProfileName(
 	profiles: ReadonlyMap<string, unknown>,
 	registryError?: unknown,
 ): string {
-	if (registryError !== undefined) throw new ModelProfileRegistryError(profileName);
 	const resolved = resolveModelProfileName(profileName, profiles);
-	if (!profiles.has(resolved)) throw new UnknownModelProfileError(profileName, profiles);
+	if (!profiles.has(resolved)) {
+		if (registryError !== undefined) throw new ModelProfileRegistryError(profileName);
+		throw new UnknownModelProfileError(profileName, profiles);
+	}
 	return resolved;
 }
 
@@ -118,16 +132,22 @@ export function projectModelProfileCatalog(
 	profiles: ReadonlyMap<string, ModelProfileDefinition>,
 	registryError?: unknown,
 ): ModelProfileCatalogItem[] {
-	if (registryError !== undefined) throw new ModelProfileRegistryError();
+	if (registryError !== undefined && profiles.size === 0) throw new ModelProfileRegistryError();
 	return [...profiles.entries()]
-		.map(([id, definition]) => ({
-			id,
-			displayName: formatModelProfileDisplayLabel(definition),
-			source:
-				definition.source === "user" || definition.source === "registry"
-					? ("configured" as const)
-					: ("builtin" as const),
-		}))
+		.map(([id, definition]) => {
+			const providerGroup = getModelProfilePresentation(definition).providerGroup;
+			const providerGroupRank = modelProfileGroupRank(providerGroup);
+			return {
+				id,
+				displayName: formatModelProfileDisplayLabel(definition),
+				source:
+					definition.source === "user" || definition.source === "registry"
+						? ("configured" as const)
+						: ("builtin" as const),
+				providerGroup,
+				...(providerGroupRank === undefined ? {} : { providerGroupRank }),
+			};
+		})
 		.sort((left, right) => left.id.localeCompare(right.id));
 }
 

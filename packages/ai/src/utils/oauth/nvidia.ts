@@ -36,6 +36,7 @@ export async function loginNvidia(options: OAuthController): Promise<string> {
 	const apiKey = await options.onPrompt({
 		message: "Paste your NVIDIA API key",
 		placeholder: "nvapi-...",
+		kind: "secret",
 	});
 
 	if (options.signal?.aborted) {
