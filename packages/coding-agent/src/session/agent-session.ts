@@ -7519,8 +7519,16 @@ export class AgentSession {
 	 * fence rejects pre-write, so a managed ownership loss otherwise leaves the
 	 * session running with no persisted record and no visible reason.
 	 */
+	#persistErrorObserverDisposers = new WeakMap<SessionManager, () => void>();
+
+	#detachPersistErrorObserver(manager: SessionManager): void {
+		this.#persistErrorObserverDisposers.get(manager)?.();
+		this.#persistErrorObserverDisposers.delete(manager);
+	}
+
 	#installPersistErrorObserver(): void {
-		this.sessionManager.setPersistErrorObserver(error => {
+		this.#detachPersistErrorObserver(this.sessionManager);
+		const detach = this.sessionManager.setPersistErrorObserver(error => {
 			// Structural check: this callback can run before the error class binding is
 			// usable in every entry path, and the typed code is the published contract.
 			const rejection = error as { code?: unknown; operatorMessage?: unknown };
@@ -7528,6 +7536,7 @@ export class AgentSession {
 			if (typeof rejection.operatorMessage !== "string") return;
 			this.emitNotice("error", rejection.operatorMessage, "session-persistence");
 		});
+		this.#persistErrorObserverDisposers.set(this.sessionManager, detach);
 	}
 
 	#queuedExtensionEvents: Promise<void> = Promise.resolve();
@@ -11565,6 +11574,8 @@ export class AgentSession {
 			logger.warn("Session manager close failed during dispose; continuing independent cleanup", {
 				error: String(error),
 			});
+		} finally {
+			this.#detachPersistErrorObserver(this.sessionManager);
 		}
 		this.#closeAllProviderSessions("dispose");
 		const hindsightState = this.getHindsightSessionState();
@@ -19374,6 +19385,8 @@ export class AgentSession {
 						logger.warn("Bounded fork successor close failed after initialization failure", {
 							error: closeError instanceof Error ? closeError.message : String(closeError),
 						});
+					} finally {
+						this.#detachPersistErrorObserver(forkedManager);
 					}
 					if (forkedFile) {
 						try {
@@ -19401,6 +19414,8 @@ export class AgentSession {
 					logger.warn("Previous session close failed after bounded fork adoption", {
 						error: error instanceof Error ? error.message : String(error),
 					});
+				} finally {
+					this.#detachPersistErrorObserver(previousManager);
 				}
 				await this.#runToolSessionTransitionCleanups();
 			} else {

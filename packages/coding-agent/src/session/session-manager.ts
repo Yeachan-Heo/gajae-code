@@ -12726,10 +12726,14 @@ export class SessionManager {
 	/**
 	 * Observe the first persistence error of this manager so the owning session can
 	 * warn the operator instead of silently running without a transcript. Replacing
-	 * the observer detaches the previous one; the manager never retains the caller.
+	 * the observer detaches the previous one. The owner must call the returned
+	 * disposer after its in-flight persistence and close have settled.
 	 */
-	setPersistErrorObserver(observer: ((error: Error) => void) | undefined): void {
+	setPersistErrorObserver(observer: ((error: Error) => void) | undefined): () => void {
 		this.#persistErrorObserver = observer;
+		return () => {
+			if (this.#persistErrorObserver === observer) this.#persistErrorObserver = undefined;
+		};
 	}
 	/**
 	 * The transcript can no longer take writes. The first problem of the manager's
