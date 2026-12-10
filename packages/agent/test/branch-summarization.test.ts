@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test, vi } from "bun:test";
-import { generateBranchSummary, type SessionEntry } from "@gajae-code/agent-core/compaction";
+import { generateBranchSummary, prepareBranchEntries, type SessionEntry } from "@gajae-code/agent-core/compaction";
 import type { AssistantMessage, Model, Usage } from "@gajae-code/ai";
 import * as ai from "@gajae-code/ai";
 
@@ -28,6 +28,41 @@ const ZERO_USAGE: Usage = {
 describe("branch summarization", () => {
 	afterEach(() => {
 		vi.restoreAllMocks();
+	});
+
+	test.each([false, true])("retains older context past an oversized tool result (newer message: %s)", newer => {
+		const older: SessionEntry = {
+			type: "message",
+			id: "older",
+			parentId: null,
+			timestamp: new Date(0).toISOString(),
+			message: { role: "user", content: "Preserve this branch context.", timestamp: 0 },
+		};
+		const oversized: SessionEntry = {
+			type: "message",
+			id: "oversized",
+			parentId: "older",
+			timestamp: new Date(1).toISOString(),
+			message: {
+				role: "toolResult",
+				toolCallId: "imported-call",
+				toolName: "read",
+				content: [{ type: "text", text: "imported output ".repeat(1000) }],
+				isError: false,
+				timestamp: 1,
+			},
+		};
+		const latest: SessionEntry = {
+			...older,
+			id: "latest",
+			parentId: "oversized",
+			message: { role: "user", content: "Recent context.", timestamp: 2 },
+		};
+		const entries = newer ? [older, oversized, latest] : [older, oversized];
+		const prepared = prepareBranchEntries(entries, 100);
+		expect(prepared.messages).toEqual(newer ? [older.message, latest.message] : [older.message]);
+		expect(prepared.totalTokens).toBeLessThanOrEqual(100);
+		expect(prepareBranchEntries(entries).messages).toContain(oversized.message);
 	});
 
 	test("includes tool results in the branch summary prompt", async () => {

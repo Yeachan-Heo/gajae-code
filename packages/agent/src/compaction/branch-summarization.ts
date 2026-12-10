@@ -257,6 +257,9 @@ export function prepareBranchEntries(entries: SessionEntry[], tokenBudget: numbe
 
 		// Check budget before adding
 		if (tokenBudget > 0 && totalTokens + tokens > tokenBudget) {
+			// Imported tool output can exceed the entire budget. Skip it rather than
+			// letting it hide earlier conversation context that still fits.
+			if (message.role === "toolResult") continue;
 			// If this is a summary entry, try to fit it anyway as it's important context
 			if (entry.type === "compaction" || entry.type === "branch_summary") {
 				if (totalTokens < tokenBudget * 0.9) {
