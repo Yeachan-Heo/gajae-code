@@ -64,3 +64,24 @@ test("resolveApiKeyConfigValue rejects header-incompatible and blank values whil
 		else process.env[envName] = prev;
 	}
 });
+
+test("structured API keys are validated by their bearer token, not the JSON wrapper", async () => {
+	// Kiro and GitHub Copilot store `{ token, ... }` and send only `token` as the bearer.
+	const formatted = JSON.stringify(
+		{ token: "kiro-access-token", profileArn: "arn:aws:codewhisperer:profile/x" },
+		null,
+		2,
+	);
+	expect(formatted).toContain("\n");
+	expect(isHeaderCompatibleApiKey(formatted)).toBe(true);
+	await expect(resolveApiKeyConfigValue(formatted)).resolves.toBe(formatted);
+
+	const badToken = JSON.stringify({ token: "kiro-\u200b-token" }, null, 2);
+	expect(isHeaderCompatibleApiKey(badToken)).toBe(false);
+	await expect(resolveApiKeyConfigValue(badToken)).resolves.toBeUndefined();
+	expect(isHeaderCompatibleApiKey(JSON.stringify({ token: "" }))).toBe(false);
+
+	// JSON without a string token is an ordinary literal and keeps the literal rule.
+	expect(isHeaderCompatibleApiKey('{\n"key": "x"}')).toBe(false);
+	expect(isHeaderCompatibleApiKey('{"key":"x"}')).toBe(true);
+});

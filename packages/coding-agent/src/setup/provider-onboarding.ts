@@ -25,6 +25,7 @@ import {
 	type ProviderDiscovery,
 } from "../config/models-config-schema";
 import { compareRankedProviders, famousProviderIndex } from "../config/provider-ranking";
+import { isHeaderCompatibleApiKey } from "../config/resolve-config-value";
 import { AuthStorage as AuthStorageImpl } from "../session/auth-storage";
 import providerPresets from "./provider-presets.json";
 
@@ -440,20 +441,6 @@ async function countStoredApiKeyCredentials(store: ProviderSetupCredentialStore,
 	await store.reload();
 	return store.exportSnapshot().credentials.filter(entry => isStoredApiKeyCredentialForProvider(entry, providerId))
 		.length;
-}
-
-/**
- * Whether an HTTP `Authorization: Bearer` header can carry the API key: no C0/C1 control
- * characters and accepted by the runtime `Headers` constructor.
- */
-function isHeaderCompatibleApiKey(key: string): boolean {
-	if (/[\u0000-\u001f\u007f-\u009f]/.test(key)) return false;
-	try {
-		new Headers({ authorization: `Bearer ${key}` });
-		return true;
-	} catch {
-		return false;
-	}
 }
 
 /**

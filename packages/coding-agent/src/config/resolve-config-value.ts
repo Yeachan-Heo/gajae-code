@@ -37,15 +37,30 @@ export async function resolveConfigValue(config: string, cacheScope?: string): P
 
 /**
  * Whether an HTTP `Authorization: Bearer` header can carry the API key: no C0/C1 control
- * characters and accepted by the runtime `Headers` constructor.
+ * characters and accepted by the runtime `Headers` constructor. A structured key — a JSON
+ * object with a string `token`, as Kiro and GitHub Copilot store it — is sent as that token,
+ * so the token is what must fit the header; the JSON wrapper may be formatted across lines.
  */
 export function isHeaderCompatibleApiKey(key: string): boolean {
-	if (/[\u0000-\u001f\u007f-\u009f]/.test(key)) return false;
+	const bearer = structuredApiKeyToken(key) ?? key;
+	if (!bearer || /[\u0000-\u001f\u007f-\u009f]/.test(bearer)) return false;
 	try {
-		new Headers({ authorization: `Bearer ${key}` });
+		new Headers({ authorization: `Bearer ${bearer}` });
 		return true;
 	} catch {
 		return false;
+	}
+}
+
+function structuredApiKeyToken(key: string): string | undefined {
+	if (!key.trimStart().startsWith("{")) return undefined;
+	try {
+		const parsed: unknown = JSON.parse(key);
+		if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return undefined;
+		const token = (parsed as { token?: unknown }).token;
+		return typeof token === "string" ? token : undefined;
+	} catch {
+		return undefined;
 	}
 }
 
