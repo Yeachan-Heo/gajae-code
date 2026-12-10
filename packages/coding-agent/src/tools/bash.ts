@@ -75,6 +75,7 @@ import { applyBashFixups } from "./bash-command-fixup";
 import { type BashInteractiveResult, runInteractiveBashPty } from "./bash-interactive";
 import { checkBashInterception } from "./bash-interceptor";
 import { canUseInteractiveBashPty } from "./bash-pty-selection";
+import { checkRecursiveDeletion } from "./bash-rm-guard";
 import { expandInternalUrls, type InternalUrlExpansionOptions } from "./bash-skill-urls";
 import { longSleepAdvisory } from "./bash-sleep-advisory";
 import { checkComposerBashPolicy } from "./composer-bash-policy";
@@ -1572,6 +1573,14 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		}
 		if (this.session.bashRestrictionProfile === "read-only" || (allowedPrefixes?.length ?? 0) > 0) {
 			await assertCwdInsideWorkspace(this.session.cwd, commandCwd);
+		}
+		// Issue #8338: refuse recursive deletion of the filesystem root, the home
+		// directory, the session root, or a parent of the working directory. A
+		// `HOME=... cmd` prefix does not change `$HOME` for later commands, so the
+		// guard expands it with this process's home, not the command's text.
+		const recursiveDeletion = checkRecursiveDeletion(command, { cwd: commandCwd, sessionRoot: this.session.cwd });
+		if (recursiveDeletion.block) {
+			throw new ToolError(recursiveDeletion.reason ?? "Blocked: recursive deletion of a protected directory.");
 		}
 		// Issue #5039: refuse tmux write verbs whose target resolves to this
 		// agent's own tmux pane — such bytes forge a human `user` turn in the
