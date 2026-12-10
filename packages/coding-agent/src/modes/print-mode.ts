@@ -15,6 +15,7 @@ import { ManagedAppendIdentityMismatchError } from "../session/internal/managed-
 import { isSilentAbort } from "../session/messages";
 import { operatorErrorMessage } from "../session/operator-error-message";
 import { resolveProviderSafetyStopHint } from "../session/provider-safety-stop-hint";
+import { getSessionMessageEntryId } from "../session/session-manager";
 import { executeLocalHeadlessBuiltinSlashCommand } from "../slash-commands/builtin-registry";
 import { initializeExtensions } from "./runtime-init";
 
@@ -296,7 +297,7 @@ export async function runPrintMode(session: AgentSession, options: PrintModeOpti
 	let jsonFailureObserved = false;
 	/** Set whenever the run itself failed, independent of `suppressProcessExit`. */
 	let runFailed = false;
-	let lastPromptMessageStart: number | undefined;
+	let lastPromptLeafId: string | null = null;
 
 	try {
 		for (const warning of new Set(session.configWarnings)) {
@@ -370,7 +371,7 @@ export async function runPrintMode(session: AgentSession, options: PrintModeOpti
 				if (command !== false) text = command.prompt;
 			}
 			submittedPrompt = true;
-			lastPromptMessageStart = session.state.messages.length;
+			lastPromptLeafId = session.sessionManager.getLeafId();
 			await session.prompt(text, images ? { images } : undefined);
 		};
 
@@ -383,7 +384,34 @@ export async function runPrintMode(session: AgentSession, options: PrintModeOpti
 			await logger.time("print:prompt:next", () => submitInput(message));
 		}
 
-		const terminal = resolvePrintTerminalDisposition(session.state.messages, submittedPrompt, lastPromptMessageStart);
+		// Compaction rebuilds the provider transcript, but preserves the session branch's
+		// entry IDs. Resolve only entries appended after the last submitted prompt began;
+		// neither a stale array index nor wall-clock timestamps identify a turn reliably.
+		let turnMessages: AgentMessage[] = [];
+		if (submittedPrompt) {
+			// Walk only the new ancestry suffix. getBranch() would materialize the
+			// entire historical transcript, including cold payloads, before output.
+			const turnEntryIds = new Set<string>();
+			const visited = new Set<string>();
+			let entryId = session.sessionManager.getLeafId();
+			while (entryId !== null && entryId !== lastPromptLeafId && !visited.has(entryId)) {
+				visited.add(entryId);
+				const entry = session.sessionManager.getEntry(entryId);
+				if (!entry) break;
+				if (entry.type === "message") turnEntryIds.add(entry.id);
+				entryId = entry.parentId;
+			}
+			// Missing ancestry or a branch switch must not admit unrelated messages.
+			if (entryId === lastPromptLeafId) {
+				// Keep the live display payload: branch entries may be obfuscated or no
+				// longer retained after compaction. Identity survives transcript cloning.
+				turnMessages = session.state.messages.filter(message => {
+					const entryId = getSessionMessageEntryId(message);
+					return entryId !== undefined && turnEntryIds.has(entryId);
+				});
+			}
+		}
+		const terminal = resolvePrintTerminalDisposition(turnMessages, submittedPrompt);
 		if (terminal?.status === "failure") {
 			runFailed = true;
 			if (!options.suppressProcessExit) process.exitCode = 1;
@@ -396,7 +424,9 @@ export async function runPrintMode(session: AgentSession, options: PrintModeOpti
 
 		// In text mode, output final response.
 		if (mode === "text" && (!consumedCommand || submittedPrompt)) {
-			const lastMessage = session.state.messages.findLast(message => message.role === "assistant");
+			const lastMessage = (submittedPrompt ? turnMessages : session.state.messages).findLast(
+				message => message.role === "assistant",
+			);
 			if (lastMessage?.role === "assistant") {
 				const assistantMsg = lastMessage as AssistantMessage;
 				let printContent = true;

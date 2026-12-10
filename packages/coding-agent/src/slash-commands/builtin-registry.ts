@@ -2478,15 +2478,6 @@ const BUILTIN_SLASH_COMMAND_REGISTRY: ReadonlyArray<SlashCommandSpec> = [
 		},
 	},
 	{
-		name: "sessions",
-		priority: 91,
-		description: "Show all persisted sessions (read-only)",
-		handleTui: (_command, runtime) => {
-			runtime.ctx.showSessionsDashboard();
-			runtime.ctx.editor.setText("");
-		},
-	},
-	{
 		name: "btw",
 		description: "Start an ephemeral multi-turn side chat using the current session context",
 		inlineHint: "<question>",

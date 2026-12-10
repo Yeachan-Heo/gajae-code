@@ -3,6 +3,7 @@
 Gajae-Code builds on lessons from a small family of agent harnesses and keeps attribution visible:
 
 - [`oh-my-pi`](https://github.com/can1357/oh-my-pi) — the upstream red-claw lineage and implementation DNA.
+- Live subagent focus/intervention in the session observer is an adaptation of the MIT-licensed oh-my-pi session-focus feature introduced at `c938fe4d27`; GJC retains its observer renderer and manager-owned steering handles rather than copying the upstream lifecycle implementation.
 - MIT-licensed Rust diff primitives and N-API bridge vendored from `can1357/oh-my-pi` at `a85bd5228d9f0f619deade1db78fa49420a721e1` under `crates/pi-diff` and `crates/pi-natives/src/diff.rs`; see `crates/pi-diff/LICENSE`.
 - SVG rasterization uses `resvg` and `png` under their MIT licenses; `crates/pi-natives/src/svg.rs` is vendored from `can1357/oh-my-pi` commit `a85bd5228d9f0f619deade1db78fa49420a721e1` (MIT).
 - `pi-iso` — MIT-licensed crate source vendored from `can1357/oh-my-pi@a85bd5228d9f0f619deade1db78fa49420a721e1`; see [crates/pi-iso/LICENSE](crates/pi-iso/LICENSE).
