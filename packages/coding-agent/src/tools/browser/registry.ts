@@ -1,8 +1,8 @@
-import * as childProcess from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { logger } from "@gajae-code/utils";
+import { nativeProcessBindings } from "@gajae-code/utils/native-process";
 import { projectSafeSpawnEnv } from "@gajae-code/utils/shell-config";
 import type { Subprocess } from "bun";
 import type { Browser, CDPSession } from "puppeteer-core";
@@ -542,9 +542,9 @@ export function terminateReleasedHeadlessBrowser(handle: BrowserHandle): void {
 	if (!proc || pid === undefined || !Number.isInteger(pid) || pid <= 0 || proc.exitCode != null) return;
 	try {
 		if (process.platform === "win32") {
-			const result = childProcess.spawnSync("taskkill", ["/pid", String(pid), "/T", "/F"], { stdio: "ignore" });
-			if (result.error) throw result.error;
-			if (result.status !== 0) throw new Error(`taskkill exited with status ${result.status}`);
+			// Native process handles avoid executable resolution through workspace cwd/PATH.
+			const ownedProcess = nativeProcessBindings().Process.fromPid(pid);
+			if (!ownedProcess || ownedProcess.killTree(9) === 0) return;
 		} else {
 			// Puppeteer's detached POSIX launch owns a process group rooted at this pid.
 			try {

@@ -1,3 +1,4 @@
 ### Bug Fixes
 
 - **Session disposal**: wait for browser cleanup before exiting SDK shutdown, with a five-second outer deadline even when disposal admission stalls. Disposal timeouts and unexpected failures are handled before exit, and the timer is cleared when cleanup finishes. Pass the disposal deadline to `releaseTabsForOwner` so slow browser-tab closure respects the overall cleanup budget. At the disposal deadline, synchronously terminate final-reference owned headless Chrome processes before publishing the timeout, including when CDP close or worker termination hangs; attached, connected, and shared browsers remain protected (#7943).
+- Reclaim owner-scoped recovery holds at the deadline and reject late tab installation. Deduplicate force-kill releases against deadline cleanup to preserve other sessions' references, and use native Windows process-tree termination without workspace executable lookup.

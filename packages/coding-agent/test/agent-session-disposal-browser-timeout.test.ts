@@ -9,7 +9,9 @@ import { AgentSession, isSessionDisposalIncompleteError } from "@gajae-code/codi
 import { AuthStorage } from "@gajae-code/coding-agent/session/auth-storage";
 import { SessionManager } from "@gajae-code/coding-agent/session/session-manager";
 import * as tabSupervisor from "@gajae-code/coding-agent/tools/browser/tab-supervisor";
+import type { Process } from "@gajae-code/natives";
 import { logger, TempDir } from "@gajae-code/utils";
+import { nativeProcessBindings } from "@gajae-code/utils/native-process";
 import type { Browser } from "puppeteer-core";
 import type { BrowserHandle } from "../src/tools/browser/registry";
 
@@ -84,6 +86,8 @@ describe("AgentSession disposal with browser tab release timeout", () => {
 				signal: null,
 			});
 			const childKill = vi.fn(() => true);
+			const killTree = vi.fn(() => 1);
+			vi.spyOn(nativeProcessBindings().Process, "fromPid").mockReturnValue({ killTree } as unknown as Process);
 			const disconnect = vi.fn();
 			const close = vi.fn(() => {
 				if (scenario === "wedged close") started.resolve();
@@ -154,10 +158,9 @@ describe("AgentSession disposal with browser tab release timeout", () => {
 				expect(handle.refCount).toBe(scenario === "shared" ? 1 : 0);
 				if (shouldKill) {
 					if (process.platform === "win32") {
-						expect(taskkill).toHaveBeenCalledTimes(1);
-						expect(taskkill).toHaveBeenCalledWith("taskkill", ["/pid", "424242", "/T", "/F"], {
-							stdio: "ignore",
-						});
+						expect(killTree).toHaveBeenCalledTimes(1);
+						expect(killTree).toHaveBeenCalledWith(9);
+						expect(taskkill).not.toHaveBeenCalled();
 					} else {
 						expect(signal).toHaveBeenCalledTimes(1);
 						expect(signal).toHaveBeenCalledWith(-424242, "SIGKILL");
@@ -166,6 +169,7 @@ describe("AgentSession disposal with browser tab release timeout", () => {
 				} else {
 					expect(signal).not.toHaveBeenCalled();
 					expect(taskkill).not.toHaveBeenCalled();
+					expect(killTree).not.toHaveBeenCalled();
 					expect(childKill).not.toHaveBeenCalled();
 				}
 				if (scenario === "attached" || scenario === "connected") {
