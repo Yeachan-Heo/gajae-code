@@ -1178,7 +1178,7 @@ export function agentLoop(
 		// has one stable scope for lifecycle events, transform hooks, and transport.
 		const scope = initialScope ?? config.initialScope ?? config.attemptMinter?.mint("main");
 		const transaction = config.fallbackManaged
-			? new ManagedAttemptTransaction(stream, config.onAssistantMessageEvent, config.model, scope)
+			? new ManagedAttemptTransaction(stream, config, config.model, scope)
 			: undefined;
 		const attemptStream = transaction ?? stream;
 		try {
@@ -1223,16 +1223,16 @@ export function agentLoopContinue(
 		throw new Error("Cannot continue from message role: assistant");
 	}
 
-	const stream = createAgentStream();
+	const currentContext: AgentContext = { ...context, messages: [...context.messages] };
+	const stream = new ContinuationHistoryStream(context.messages, currentContext);
 
 	(async () => {
 		const newMessages: AgentMessage[] = [];
-		const currentContext: AgentContext = { ...context, messages: [...context.messages] };
 		// Allocate before constructing the provisional transaction so every first turn
 		// has one stable scope for lifecycle events, transform hooks, and transport.
 		const scope = initialScope ?? config.initialScope ?? config.attemptMinter?.mint("main");
 		const transaction = config.fallbackManaged
-			? new ManagedAttemptTransaction(stream, config.onAssistantMessageEvent, config.model, scope)
+			? new ManagedAttemptTransaction(stream, config, config.model, scope)
 			: undefined;
 		const attemptStream = transaction ?? stream;
 		try {
@@ -1240,9 +1240,6 @@ export function agentLoopContinue(
 			if (emitAgentStart) stream.push({ type: "agent_start", ...(scope ? { scope } : {}) });
 			attemptStream.push({ type: "turn_start", ...(scope ? { scope } : {}) });
 			await runLoop(currentContext, newMessages, config, signal, stream, streamFn, transaction, scope);
-			// Keep staged shells private, but preserve continuation's durable-history contract.
-			// Managed rejected attempts have already rolled back their private history.
-			context.messages.splice(0, context.messages.length, ...currentContext.messages);
 		} catch (err) {
 			sealStandaloneOnError(config);
 			stream.fail(err);
@@ -1252,11 +1249,52 @@ export function agentLoopContinue(
 	return stream;
 }
 
+const isAgentEndEvent = (event: AgentEvent): boolean => event.type === "agent_end";
+const agentEndMessages = (event: AgentEvent): AgentMessage[] => (event.type === "agent_end" ? event.messages : []);
+
 function createAgentStream(): EventStream<AgentEvent, AgentMessage[]> {
-	return new EventStream<AgentEvent, AgentMessage[]>(
-		(event: AgentEvent) => event.type === "agent_end",
-		(event: AgentEvent) => (event.type === "agent_end" ? event.messages : []),
-	);
+	return new EventStream<AgentEvent, AgentMessage[]>(isAgentEndEvent, agentEndMessages);
+}
+
+/**
+ * Agent stream for `agentLoopContinue`. The loop runs on a private copy of the
+ * caller's history so staged shells are never aliased through the caller's
+ * array; the accepted history is copied back immediately before the stream
+ * completes (on `agent_end` or a bare `end`). Copying before completion means
+ * a caller never observes a finished run with stale history, and a failed copy
+ * throws into the loop and fails the still-open stream. A run that fails
+ * first is never copied back, so rejected provisional history stays private.
+ */
+class ContinuationHistoryStream extends EventStream<AgentEvent, AgentMessage[]> {
+	#copied = false;
+
+	constructor(
+		private readonly callerMessages: AgentMessage[],
+		private readonly loopContext: AgentContext,
+	) {
+		super(isAgentEndEvent, agentEndMessages);
+	}
+
+	override push(event: AgentEvent): void {
+		if (event.type === "agent_end") this.#copyBack();
+		super.push(event);
+	}
+
+	override end(result?: AgentMessage[]): void {
+		this.#copyBack();
+		super.end(result);
+	}
+
+	#copyBack(): void {
+		if (this.#copied || this.done) return;
+		this.#copied = true;
+		// Element-wise rather than a variadic splice: spreading a long history into
+		// call arguments exceeds the engine's argument limit.
+		const messages = this.loopContext.messages;
+		const target = this.callerMessages;
+		target.length = messages.length;
+		for (let index = 0; index < messages.length; index++) target[index] = messages[index]!;
+	}
 }
 
 function prepareResourceOwnership(config: AgentLoopConfig, continuation: boolean): void {
@@ -3117,6 +3155,16 @@ function managedMessageHasProviderResolvedToolCall(message: unknown): boolean {
 	return content.some(block => typeof block === "object" && block !== null && isProviderResolvedToolCall(block));
 }
 
+type AssistantMessageEventConsumer = Pick<
+	AgentLoopConfig,
+	"onAssistantMessageEvent" | "isAssistantMessageEventConsumerActive"
+>;
+
+function assistantMessageEventConsumerActive(consumer: AssistantMessageEventConsumer): boolean {
+	if (!consumer.onAssistantMessageEvent) return false;
+	return consumer.isAssistantMessageEventConsumerActive?.() ?? true;
+}
+
 class ManagedAttemptTransaction {
 	#batch: ManagedAttemptBatchItem[] = [];
 	#hasObservableAssistantOutput = false;
@@ -3142,20 +3190,36 @@ class ManagedAttemptTransaction {
 
 	constructor(
 		private readonly stream: EventStream<AgentEvent, AgentMessage[]>,
-		private readonly onAssistantMessageEvent:
-			| ((message: AssistantMessage, event: AssistantMessageEvent) => void)
-			| undefined,
+		private readonly consumer: AssistantMessageEventConsumer,
 		private readonly model: AgentLoopConfig["model"],
 		readonly scope?: AttemptScope,
 		readonly snapshotMode: "managed" | "lossless" = "managed",
 	) {}
 
 	/**
-	 * Whether the caller configured an external `onAssistantMessageEvent` consumer
-	 * (distinct from `runLoop`'s internal staging wrapper).
+	 * Deliver one assistant message/event pair to the external consumer, reading
+	 * the consumer at delivery time so one installed mid-run still sees later
+	 * frames. A reusable streaming shell is the same object the public stream
+	 * publishes, so the consumer always receives a private copy of it and cannot
+	 * mutate published or staged state.
 	 */
-	get hasExternalAssistantMessageEventConsumer(): boolean {
-		return this.onAssistantMessageEvent !== undefined;
+	#emitAssistantMessageEvent(message: AssistantMessage, event: AssistantMessageEvent): void {
+		if (!assistantMessageEventConsumerActive(this.consumer)) return;
+		if (managedDetachedShellJsonBytes.has(message)) {
+			const copy = managedAssistantShell(
+				message,
+				this.model,
+				this.#degradedFieldDiagnostics,
+				false,
+				this.#maxStagedBytes,
+			);
+			this.consumer.onAssistantMessageEvent?.(
+				copy,
+				managedAssistantEventSnapshot(event, copy, this.#degradedFieldDiagnostics),
+			);
+			return;
+		}
+		this.consumer.onAssistantMessageEvent?.(message, event);
 	}
 
 	#syncStringByteCacheBudget(): void {
@@ -3193,7 +3257,7 @@ class ManagedAttemptTransaction {
 			this.flush();
 		}
 		if (this.#committed) {
-			if (!this.onAssistantMessageEvent) return;
+			if (!assistantMessageEventConsumerActive(this.consumer)) return;
 			// Already published: nothing is retained, so the live pair can go
 			// straight to the consumer without a staging measurement. One
 			// snapshot serves as BOTH the callback message and the event's
@@ -3201,7 +3265,7 @@ class ManagedAttemptTransaction {
 			// callbacks were built on and avoiding a second full clone of the
 			// growing message.
 			const committedPartial = this.#assistantSnapshot(message);
-			this.onAssistantMessageEvent(committedPartial, this.#assistantEventSnapshot(event, committedPartial));
+			this.#emitAssistantMessageEvent(committedPartial, this.#assistantEventSnapshot(event, committedPartial));
 			return;
 		}
 		// Every retained batch item must be charged against the caps BEFORE it
@@ -3233,12 +3297,12 @@ class ManagedAttemptTransaction {
 			) {
 				if (this.snapshotMode === "lossless") {
 					this.flush();
-					if (!this.onAssistantMessageEvent) return;
+					if (!assistantMessageEventConsumerActive(this.consumer)) return;
 					// One snapshot for the whole callback pair (see the committed
 					// branch above): the callback message and `event.partial`
 					// must be the same object.
 					const flushedPartial = this.#assistantSnapshot(message);
-					this.onAssistantMessageEvent(flushedPartial, this.#assistantEventSnapshot(event, flushedPartial));
+					this.#emitAssistantMessageEvent(flushedPartial, this.#assistantEventSnapshot(event, flushedPartial));
 					return;
 				}
 				// Report the POST-compaction remaining budget + 1 (a valid lower
@@ -3275,7 +3339,7 @@ class ManagedAttemptTransaction {
 			// fail the attempt: flush what is staged and publish the live pair.
 			if (this.snapshotMode === "lossless") {
 				this.flush();
-				this.onAssistantMessageEvent?.(partial, snapshotEvent);
+				this.#emitAssistantMessageEvent(partial, snapshotEvent);
 				return;
 			}
 			this.discard();
@@ -3286,7 +3350,7 @@ class ManagedAttemptTransaction {
 			if (this.#wouldOverflow(retainedBytes)) {
 				if (this.snapshotMode === "lossless") {
 					this.flush();
-					this.onAssistantMessageEvent?.(partial, snapshotEvent);
+					this.#emitAssistantMessageEvent(partial, snapshotEvent);
 					return;
 				}
 				this.discard();
@@ -3366,7 +3430,7 @@ class ManagedAttemptTransaction {
 		if (this.#discarded) return;
 		for (const item of this.#batch) {
 			if (item.type === "assistant_event") {
-				this.onAssistantMessageEvent?.(item.message, item.event);
+				this.#emitAssistantMessageEvent(item.message, item.event);
 			} else {
 				this.stream.push(item.event);
 			}
@@ -3386,7 +3450,7 @@ class ManagedAttemptTransaction {
 			if (this.#isTerminalItem(item)) {
 				retained.push(item);
 			} else if (item.type === "assistant_event") {
-				this.onAssistantMessageEvent?.(item.message, item.event);
+				this.#emitAssistantMessageEvent(item.message, item.event);
 			} else {
 				this.stream.push(item.event);
 			}
@@ -3399,7 +3463,7 @@ class ManagedAttemptTransaction {
 		if (this.#discarded || this.#committed) return;
 		for (const item of this.#batch) {
 			if (item.type === "assistant_event") {
-				this.onAssistantMessageEvent?.(item.message, item.event);
+				this.#emitAssistantMessageEvent(item.message, item.event);
 			} else if (item.event.type !== "message_end" && item.event.type !== "turn_end") {
 				this.stream.push(item.event);
 			}
@@ -4430,12 +4494,10 @@ async function runLoopBody(
 			initialScope = undefined;
 			const managedTransaction =
 				initialTransaction ??
-				(config.fallbackManaged
-					? new ManagedAttemptTransaction(stream, config.onAssistantMessageEvent, config.model, scope)
-					: undefined);
+				(config.fallbackManaged ? new ManagedAttemptTransaction(stream, config, config.model, scope) : undefined);
 			const escapedToolTransaction = config.fallbackManaged
 				? undefined
-				: new ManagedAttemptTransaction(stream, config.onAssistantMessageEvent, config.model, scope, "lossless");
+				: new ManagedAttemptTransaction(stream, config, config.model, scope, "lossless");
 			const transaction = managedTransaction ?? escapedToolTransaction;
 			initialTransaction = undefined;
 			const attemptScope = transaction?.scope ?? scope;
@@ -5332,12 +5394,9 @@ async function streamAssistantResponse(
 	const managedStagedBytesCap = config.fallbackManaged ? currentStagedBytesCap() : undefined;
 	const hasProvisionalConsumer =
 		config.hasProvisionalAssistantMessageEventConsumer ?? config.onProvisionalAssistantMessageEvent !== undefined;
-	const hasExternalAssistantEventConsumer =
-		managedAttemptTransaction !== undefined
-			? managedAttemptTransaction.hasExternalAssistantMessageEventConsumer
-			: config.onAssistantMessageEvent !== undefined;
-	const canReuseProvisionalShells =
-		!hasProvisionalConsumer && (provisionalToolTransaction !== undefined || !hasExternalAssistantEventConsumer);
+	// External `onAssistantMessageEvent` consumers never gate reuse: the attempt
+	// transaction hands them a private copy of any reusable shell at delivery.
+	const canReuseProvisionalShells = !hasProvisionalConsumer;
 	const safeForReuseScope = canReuseProvisionalShells && (scope === undefined || isDetachedPrimitiveRecord(scope));
 	// Apply context transform if configured (AgentMessage[] → AgentMessage[])
 	let messages = context.messages;

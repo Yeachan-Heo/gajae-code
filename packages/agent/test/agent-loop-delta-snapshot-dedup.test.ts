@@ -268,8 +268,9 @@ describe("agent-loop streaming delta snapshot deduplication", () => {
 		// instead of 3+ clones per delta when reuse is inactive.
 		expect(reused.cloneCalls).toBeLessThan(reused.deltaCount * 2);
 
-		// With an external onAssistantMessageEvent consumer that mutates its arguments,
-		// reuse stays disabled so stream message_update events remain uncorrupted.
+		// With an external onAssistantMessageEvent consumer that mutates its arguments, the
+		// transaction hands it private copies of the reused shells, so stream message_update
+		// events remain uncorrupted.
 		const callbackMessages: AssistantMessage[] = [];
 		const guarded = await runManagedFallback(message => {
 			callbackMessages.push(message);
@@ -346,8 +347,9 @@ describe("agent-loop streaming delta snapshot deduplication", () => {
 						model,
 						fallbackManaged: true,
 						convertToLlm: messages => messages as Message[],
-						// Exercise ManagedAttemptTransaction's stringByteCache directly across frames.
-						onAssistantMessageEvent: () => {},
+						// Disable detached-shell reuse so every frame is measured through
+						// ManagedAttemptTransaction's stringByteCache.
+						hasProvisionalAssistantMessageEventConsumer: true,
 					},
 					undefined,
 					() => stream,
@@ -564,7 +566,7 @@ describe("agent-loop streaming delta snapshot deduplication", () => {
 		expect(callerMessages).toEqual([user]);
 	});
 
-	it("omits the no-op onAssistantMessageEvent wrapper in Agent when no user callback is configured", async () => {
+	it("streams every frame through Agent with and without a configured interceptor", async () => {
 		const model = createMockModel();
 		const runAgent = async (
 			onAssistantMessageEvent?: (message: AssistantMessage, event: AssistantMessageEvent) => void,
@@ -631,5 +633,136 @@ describe("agent-loop streaming delta snapshot deduplication", () => {
 		});
 		expect(withCallback).toHaveLength(12);
 		expect(seenByCallback).toHaveLength(12);
+	});
+
+	it.each([
+		false,
+		true,
+	])("invokes an assistant event interceptor installed after the run starts (managed=%p)", async fallbackManaged => {
+		const model = createMockModel();
+		const stream = new AssistantMessageEventStream();
+		const deltas = ["a-", "b-", "c-"];
+		const intercepted: string[] = [];
+		const published: string[] = [];
+		let agent!: Agent;
+		let step = 0;
+		let text = "";
+		(stream as unknown as { [Symbol.asyncIterator]: () => AsyncIterator<AssistantMessageEvent> })[
+			Symbol.asyncIterator
+		] = () => ({
+			async next() {
+				if (step === 0) {
+					step++;
+					// The run is already configured; install the interceptor mid-run.
+					agent.setAssistantMessageEventInterceptor(message => {
+						const block = message.content[0];
+						intercepted.push(block?.type === "text" ? block.text : "");
+						// Interceptors receive detached snapshots; mutating them must not reach subscribers.
+						if (block?.type === "text") block.text = "tampered-by-late-interceptor";
+					});
+					return { done: false, value: { type: "start", partial: createMutableStreamingAssistant(model, "") } };
+				}
+				if (step <= deltas.length) {
+					const delta = deltas[step - 1]!;
+					step++;
+					text += delta;
+					return {
+						done: false,
+						value: {
+							type: "text_delta",
+							contentIndex: 0,
+							delta,
+							partial: createMutableStreamingAssistant(model, text),
+						},
+					};
+				}
+				if (step === deltas.length + 1) {
+					step++;
+					const finalMsg = createMutableStreamingAssistant(model, text);
+					stream.end(finalMsg);
+					return { done: false, value: { type: "done", reason: "stop", message: finalMsg } };
+				}
+				return { done: true, value: undefined };
+			},
+		});
+		agent = new Agent({
+			initialState: { model, systemPrompt: [], tools: [], messages: [] },
+			streamFn: () => stream,
+		});
+		agent.subscribe(event => {
+			if (event.type === "message_update" && event.message.role === "assistant") {
+				const block = event.message.content[0];
+				published.push(block?.type === "text" ? block.text : "");
+			}
+		});
+
+		await agent.prompt("hello", fallbackManaged ? { fallbackManaged: true } : undefined);
+
+		expect(intercepted).toEqual(["a-", "a-b-", "a-b-c-"]);
+		expect(published).toEqual(["a-", "a-b-", "a-b-c-"]);
+	});
+
+	it("publishes continuation history before agent_end without spreading it into call arguments", async () => {
+		const model = createMockModel();
+		// Above the JavaScriptCore argument-count ceiling a variadic splice throws a RangeError.
+		const historyLength = 1_100_000;
+		const callerMessages: Message[] = new Array(historyLength).fill(createUserMessage("h"));
+		const context = { systemPrompt: [], messages: callerMessages, tools: [] };
+		const reply = createMutableStreamingAssistant(model, "reply");
+		let lengthAtAgentEnd: number | undefined;
+		const events: string[] = [];
+		const loop = agentLoopContinue(
+			context,
+			{ model, fallbackManaged: true, convertToLlm: () => [] },
+			undefined,
+			() => {
+				const stream = new AssistantMessageEventStream();
+				queueMicrotask(() => {
+					stream.push({ type: "start", partial: reply });
+					stream.push({ type: "done", reason: "stop", message: reply });
+				});
+				return stream;
+			},
+		);
+		for await (const event of loop) {
+			events.push(event.type);
+			if (event.type === "agent_end") lengthAtAgentEnd = callerMessages.length;
+		}
+
+		expect(events.at(-1)).toBe("agent_end");
+		expect(lengthAtAgentEnd).toBe(historyLength + 1);
+		expect(callerMessages).toHaveLength(historyLength + 1);
+		expect(callerMessages.at(-1)).toMatchObject({ role: "assistant", content: [{ type: "text", text: "reply" }] });
+		await expect(loop.result()).resolves.toHaveLength(1);
+	});
+
+	it("fails the continuation stream instead of completing when history copyback throws", async () => {
+		const model = createMockModel();
+		const callerMessages: Message[] = Object.freeze([createUserMessage("continue")]) as Message[];
+		const reply = createMutableStreamingAssistant(model, "reply");
+		const events: string[] = [];
+		const loop = agentLoopContinue(
+			{ systemPrompt: [], messages: callerMessages, tools: [] },
+			{ model, fallbackManaged: true, convertToLlm: messages => messages as Message[] },
+			undefined,
+			() => {
+				const stream = new AssistantMessageEventStream();
+				queueMicrotask(() => {
+					stream.push({ type: "start", partial: reply });
+					stream.push({ type: "done", reason: "stop", message: reply });
+				});
+				return stream;
+			},
+		);
+		let caught: unknown;
+		try {
+			for await (const event of loop) events.push(event.type);
+		} catch (error) {
+			caught = error;
+		}
+
+		expect(caught).toBeInstanceOf(TypeError);
+		expect(events).not.toContain("agent_end");
+		await expect(loop.result()).rejects.toBe(caught);
 	});
 });
