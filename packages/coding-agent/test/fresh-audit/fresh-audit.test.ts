@@ -1155,6 +1155,56 @@ describe("/fresh-audit runtime", () => {
 		});
 	}
 
+	it("closes a run started by `gjc ralplan` itself, so a second restart finds nothing to close", async () => {
+		const audit = await runFreshAudit(ctx.session, {
+			runCritic: recordingRunner().runner,
+			resolveCritic: async () => forkAllowedCritic(),
+		});
+		const cwd = ctx.sessionManager.getCwd();
+		const sessionId = ctx.session.sessionId;
+		// The real CLI path: its mode state carries no state revision, while its active entry does.
+		expect((await runNativeRalplanCommand(["--session-id", sessionId, "a plan"], cwd)).status).toBe(0);
+		expect(listActiveSkills(await readVisibleSkillActiveState(cwd, sessionId)).map(entry => entry.skill)).toEqual([
+			"ralplan",
+		]);
+
+		const restarted = await restartFromAudit(ctx.session, audit.record, audit.artifact);
+		expect(restarted?.failed).toEqual([]);
+		expect(restarted?.superseded).toEqual([expect.objectContaining({ skill: "ralplan", sessionId })]);
+		expect(listActiveSkills(await readVisibleSkillActiveState(cwd, sessionId))).toEqual([]);
+		expect(await supersedeActiveWorkflows(cwd, sessionId, audit.artifact, [{ skill: "ralplan" }])).toEqual({
+			superseded: [],
+			failed: [],
+		});
+	});
+
+	it("reports a close whose clear succeeded but left the run live, instead of claiming it closed", async () => {
+		const audit = await runFreshAudit(ctx.session, {
+			runCritic: recordingRunner().runner,
+			resolveCritic: async () => forkAllowedCritic(),
+		});
+		const cwd = ctx.sessionManager.getCwd();
+		const sessionId = ctx.session.sessionId;
+		expect((await runNativeRalplanCommand(["--session-id", sessionId, "a plan"], cwd)).status).toBe(0);
+		// A clear that exits 0 without retiring the active entry.
+		const clears = vi.spyOn(stateRuntimeModule, "runNativeStateCommand").mockResolvedValue({ status: 0, stdout: "" });
+		let restarted: Awaited<ReturnType<typeof restartFromAudit>>;
+		try {
+			restarted = await restartFromAudit(ctx.session, audit.record, audit.artifact);
+		} finally {
+			clears.mockRestore();
+		}
+		expect(restarted?.superseded).toEqual([]);
+		expect(restarted?.failed).toEqual([
+			expect.objectContaining({
+				skill: "ralplan",
+				sessionId,
+				kind: "close",
+				error: "the clear reported success but the run's active entry is still live",
+			}),
+		]);
+	});
+
 	it("reports a live run that cannot be closed after switching, without claiming it closed", async () => {
 		const audit = await runFreshAudit(ctx.session, {
 			runCritic: recordingRunner().runner,

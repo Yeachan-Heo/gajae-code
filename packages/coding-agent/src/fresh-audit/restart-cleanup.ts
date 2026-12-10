@@ -25,6 +25,7 @@ import {
 	STATE_CLEAR_PRECONDITION_FAILED_STATUS,
 } from "../gjc-runtime/state-runtime";
 import {
+	readActiveEntriesStrict,
 	readExistingStateForMutation,
 	removeFileAudited,
 	workflowEnvelopeChecksumStatus,
@@ -342,6 +343,10 @@ export async function supersedeActiveWorkflows(
 			});
 			continue;
 		}
+		if (error === undefined && (await runStillLive(cwd, sessionId, skill, entry.activated_at))) {
+			// The clear reported success, but the run is still projected as live: it was not closed.
+			error = "the clear reported success but the run's active entry is still live";
+		}
 		if (error !== undefined) {
 			outcome.failed.push({ skill, ...phase, sessionId, error, kind: "close" });
 			continue;
@@ -417,6 +422,29 @@ async function stillLive(cwd: string, sessionId: string, skill: SupersededSkill)
 	try {
 		const read = await readVisibleSkillActiveStateWithStatus(cwd, sessionId);
 		return read.status === "failed" || listActiveSkills(read.state).some(entry => entry.skill === skill);
+	} catch {
+		return true;
+	}
+}
+
+/**
+ * True when the run activated at `activatedAt` is still live after its clear;
+ * state that cannot be read counts as live. When the snapshot is unreadable and
+ * no entry is left (`failed`), the run's own per-skill entry decides: this
+ * cleanup reported what such a snapshot may hide before it cleared anything.
+ */
+async function runStillLive(
+	cwd: string,
+	sessionId: string,
+	skill: SupersededSkill,
+	activatedAt: string,
+): Promise<boolean> {
+	const isRun = (entry: SkillActiveEntry) =>
+		entry.skill === skill && entry.active !== false && entry.activated_at === activatedAt;
+	try {
+		const read = await readVisibleSkillActiveStateWithStatus(cwd, sessionId);
+		if (read.status === "failed") return (await readActiveEntriesStrict(cwd, { sessionId })).some(isRun);
+		return listActiveSkills(read.state).some(isRun);
 	} catch {
 		return true;
 	}

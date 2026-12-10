@@ -131,6 +131,13 @@ export interface SyncSkillActiveStateOptions {
 	sourceRevision?: number;
 	/** Internal seed path: retain the authoritative entry receipt if snapshot rebuilding fails. */
 	bestEffortSnapshot?: boolean;
+	/**
+	 * Retire the entry (`active: false` only) whatever source revision it carries.
+	 * Only `gjc state clear` sets this, while it holds the mode state lock: the mode
+	 * state it just retired is authoritative, and its revision counter is not the
+	 * entry's (a `gjc ralplan` run stamps its entry without a mode state revision).
+	 */
+	retireRegardlessOfRevision?: true;
 }
 
 const HUD_TEXT_LIMIT = 80;
@@ -993,12 +1000,14 @@ async function persistActiveEntry(
 	cwd: string,
 	sessionScope: ActiveSessionScope | undefined,
 	entry: SkillActiveEntry,
+	retireRegardlessOfRevision = false,
 ): Promise<GuardedWriteResult | undefined> {
 	if (entry.active === false) {
 		await removeActiveEntry(cwd, sessionScope, entry.skill, {
 			cwd,
 			audit: activeStateWriterAudit("remove-active-entry", sessionScope),
-			sourceRevision: entry.source_state_revision,
+			// Without a source revision `removeActiveEntry` skips its stale-revision check.
+			...(retireRegardlessOfRevision ? {} : { sourceRevision: entry.source_state_revision }),
 		});
 		return undefined;
 	}
@@ -1087,7 +1096,12 @@ export async function syncSkillActiveState(
 	};
 	const sessionScope = { sessionId: options.sessionId };
 	await removeSupersededPlanningPipelineEntries(options.cwd, sessionScope, entry);
-	const entryWrite = await persistActiveEntry(options.cwd, sessionScope, entry);
+	const entryWrite = await persistActiveEntry(
+		options.cwd,
+		sessionScope,
+		entry,
+		options.retireRegardlessOfRevision === true,
+	);
 	try {
 		await rebuildActiveState(options.cwd, sessionScope);
 	} catch (error) {

@@ -5,3 +5,7 @@
 ### Changed
 
 - `gjc state clear` accepts `--expect-activated-at <timestamp>` and `--expect-state-sha256 <sha256|absent>`: the clear happens only when the live run of that mode was activated at that time and its mode state file still has that digest, both checked under the workflow state lock, and otherwise exits with status 3 and changes nothing. The flags are refused on other `gjc state` actions. A `gjc ralplan` projection that marks the run active is published only while its mode state is still active, checked under the same workflow state lock `gjc state clear` holds, so a delayed projection cannot revive a run cleared after its mode state was written.
+
+### Fixed
+
+- `gjc state clear` now retires the active entry of a run that `gjc ralplan` started. That run's mode state carries no state revision, so the clear's projection was refused as stale and the run stayed listed as active (phase `complete`). Only the clear, under the mode state lock, skips that revision check; every other retirement keeps it. A restart from audit re-checks that each run it cleared is gone and reports it otherwise.

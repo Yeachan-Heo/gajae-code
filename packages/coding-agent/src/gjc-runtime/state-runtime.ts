@@ -1286,6 +1286,8 @@ async function syncWorkflowSkillState(options: {
 	phase: string | undefined;
 	payload: Record<string, unknown>;
 	receipt?: WorkflowStateReceipt;
+	/** Set only by `gjc state clear`, under the mode state lock; see `SyncSkillActiveStateOptions`. */
+	retireRegardlessOfRevision?: true;
 }): Promise<void> {
 	try {
 		await syncSkillActiveState({
@@ -1300,6 +1302,7 @@ async function syncWorkflowSkillState(options: {
 			hud: buildHudForMode(options.mode, options.payload),
 			...(options.receipt ? { receipt: options.receipt } : {}),
 			sourceRevision: existingStateRevision(options.payload),
+			...(options.retireRegardlessOfRevision ? { retireRegardlessOfRevision: true } : {}),
 		});
 	} catch {
 		// HUD sync is best-effort and must not change command semantics.
@@ -1895,6 +1898,8 @@ async function handleClear(args: readonly string[], cwd: string): Promise<StateC
 				active: false,
 				phase: "complete",
 				payload: cleared,
+				// The mode state was just retired under its lock; the entry goes with it whatever its revision.
+				retireRegardlessOfRevision: true,
 			});
 			await touchStateActivityMarker(cwd, sessionId, filePath);
 			return {

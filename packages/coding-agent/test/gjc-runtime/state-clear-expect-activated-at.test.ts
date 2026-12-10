@@ -177,12 +177,36 @@ describe("gjc state clear --expect-activated-at", () => {
 				active: false,
 				current_phase: "complete",
 			});
-			// The projection found the run cleared and published no entry for it: whatever the clear left
-			// is the first run's entry, never a newly stamped active one.
-			const entry = listActiveSkills(await readVisibleSkillActiveState(cwd, SESSION_ID)).find(
-				item => item.skill === "ralplan",
-			);
-			expect(entry?.activated_at ?? first).toBe(first);
+			// The clear retired the entry and the projection, finding the run cleared, published none.
+			expect(await liveActivatedAt(cwd)).toBeUndefined();
+		});
+	});
+
+	it("retires the active entry of a run `gjc ralplan` started, whose mode state has no revision", async () => {
+		await withTempCwd(async cwd => {
+			expect((await runNativeRalplanCommand(["--session-id", SESSION_ID, "a plan"], cwd)).status).toBe(0);
+			const activatedAt = await liveActivatedAt(cwd);
+			if (!activatedAt) throw new Error("expected a live ralplan run");
+			const statePath = modeStatePath(cwd, SESSION_ID, "ralplan");
+			expect(JSON.parse(await fs.readFile(statePath, "utf-8")).state_revision).toBeUndefined();
+			expect((await clear(cwd, activatedAt, await modeStateDigest(statePath))).status).toBe(0);
+			expect(await liveActivatedAt(cwd)).toBeUndefined();
+		});
+	});
+
+	it("keeps the stale-revision check for every other retirement of an active entry", async () => {
+		await withTempCwd(async cwd => {
+			const activatedAt = await startRalplan(cwd);
+			// An inactive projection from an older mode state revision, as any writer other than clear sends it.
+			await activeStateModule.syncSkillActiveState({
+				cwd,
+				skill: "ralplan",
+				active: false,
+				phase: "complete",
+				sessionId: SESSION_ID,
+				sourceRevision: 0,
+			});
+			expect(await liveActivatedAt(cwd)).toBe(activatedAt);
 		});
 	});
 
