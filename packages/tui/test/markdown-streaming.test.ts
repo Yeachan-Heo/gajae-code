@@ -604,4 +604,21 @@ describe("Markdown incremental streaming prefix cache", () => {
 		expect(__markdownPerfCounters.lexedBytes).toBeLessThan(full.length * 3);
 		md.dispose();
 	});
+
+	it("does not reuse a frozen list prefix when streaming text replaces the tail instead of appending", () => {
+		const initial = "- one\n\nparagraph\n\n# last";
+		const replaced = "- one\n\n- two";
+		const md = new Markdown("", 0, 0, defaultMarkdownTheme);
+		md.setStreaming(true);
+		md.setText(initial);
+		md.render(80);
+
+		now += 64;
+		md.setText(replaced);
+		const streamed = md.render(80);
+		clearRenderCache();
+		const oracle = new Markdown(replaced, 0, 0, defaultMarkdownTheme).render(80);
+		expect(streamed).toEqual(oracle);
+		md.dispose();
+	});
 });

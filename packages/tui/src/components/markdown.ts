@@ -594,6 +594,7 @@ function sanitizeMarkdownSource(text: string | null | undefined): string {
 
 interface StreamingPrefixCache {
 	source: string;
+	fullSource: string;
 	tokens: Token[];
 	srcOffset: number;
 	envKey: string;
@@ -1034,6 +1035,8 @@ export class Markdown implements Component {
 			canUseStreamPrefix &&
 			this.#streamPrefix !== undefined &&
 			this.#streamPrefix.envKey === streamEnvKey &&
+			normalizedText.length > this.#streamPrefix.fullSource.length &&
+			normalizedText.startsWith(this.#streamPrefix.fullSource) &&
 			normalizedText.length > this.#streamPrefix.source.length &&
 			normalizedText.startsWith(this.#streamPrefix.source)
 				? this.#streamPrefix
@@ -1208,6 +1211,7 @@ export class Markdown implements Component {
 		) {
 			this.#streamPrefix = undefined;
 		} else if (incrementalSlice) {
+			incrementalSlice.prefix.fullSource = normalizedText;
 			const nextSplit = findStableStreamingPrefixSplit(
 				incrementalSlice.tailTokens,
 				incrementalSlice.tailText.length,
@@ -1237,6 +1241,7 @@ export class Markdown implements Component {
 				const frozenSrcOffset = fullRendered.tokenEndSrcOffset[initialSplit.split - 1] ?? 0;
 				this.#streamPrefix = {
 					source: normalizedText.slice(0, initialSplit.rawLength),
+					fullSource: normalizedText,
 					tokens: tokens.slice(0, initialSplit.split),
 					srcOffset: frozenSrcOffset,
 					envKey: streamEnvKey,
