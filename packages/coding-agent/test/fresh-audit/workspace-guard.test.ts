@@ -12,6 +12,7 @@ import { checkFreshAuditToolCall, freshAuditWorkspaceGuard } from "../../src/fre
 import { SessionManager } from "../../src/session/session-manager";
 import { FindTool } from "../../src/tools/find";
 import type { ToolSession } from "../../src/tools/index";
+import { ReadTool } from "../../src/tools/read";
 import { SearchTool } from "../../src/tools/search";
 import { EventBus } from "../../src/utils/event-bus";
 
@@ -76,7 +77,7 @@ describe("the audit's find", () => {
 	});
 });
 
-describe("the audit's recursive find and search", () => {
+describe("the audit's recursive find, search, and read", () => {
 	// The workspace's ignore files point outside it. Applied, they would hide `hidden.txt`; the walk must
 	// not open them at all (a UNC target would send credentials on Windows), so `hidden.txt` stays listed.
 	function linkIgnoreFiles(): void {
@@ -119,6 +120,24 @@ describe("the audit's recursive find and search", () => {
 		expect(await searched(false)).not.toContain("hidden.txt");
 		expect(await found(true)).toEqual(["src/hidden.txt"]);
 		expect(await searched(true)).toContain("hidden.txt");
+	});
+
+	// `read` of a missing path falls back to a workspace-wide suffix match, a walk that applies
+	// ignore files. The guard lets a missing path through when one of its `:` prefixes exists
+	// (`src/a.ts:deep/note.txt`), so the audit session's `read` must have no such fallback.
+	it.skipIf(!canSymlink)("read makes no suffix-match walk for a missing path", async () => {
+		linkIgnoreFiles();
+		fs.mkdirSync(path.join(root, "src", "deep"));
+		fs.writeFileSync(path.join(root, "src", "deep", "note.txt"), "found by suffix\n");
+		expect(checkFreshAuditToolCall("read", { path: "src/a.ts:deep/note.txt" }, root)).toBeUndefined();
+		const read = (skipIgnoreFiles: boolean, target: string) =>
+			new ReadTool(session(skipIgnoreFiles)).execute("read", { path: target });
+		const text = (result: Awaited<ReturnType<typeof read>>) =>
+			result.content.map(part => (part.type === "text" ? part.text : "")).join("");
+		// Outside the audit the fallback walks the workspace and resolves the suffix.
+		expect(text(await read(false, "deep/note.txt"))).toContain("found by suffix");
+		await expect(read(true, "deep/note.txt")).rejects.toThrow("not found");
+		await expect(read(true, "src/a.ts:deep/note.txt")).rejects.toThrow("not found");
 	});
 });
 

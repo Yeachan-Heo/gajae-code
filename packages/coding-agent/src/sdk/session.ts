@@ -672,7 +672,7 @@ export interface CreateAgentSessionOptions {
 	bashRestrictionProfile?: BashRestrictionProfile;
 	/** `find` leaves symlinks out of its results instead of classifying them by their targets' metadata. */
 	findSkipsSymlinks?: boolean;
-	/** Recursive `find` and `search` read no ignore file; see `ToolSession.skipIgnoreFiles`. */
+	/** Tools read no ignore file; see `ToolSession.skipIgnoreFiles`. */
 	skipIgnoreFiles?: boolean;
 	/** Optional per-session restriction for goal tool operations. */
 	goalToolAllowedOps?: readonly ("create" | "get" | "complete" | "resume" | "drop" | "pause")[];

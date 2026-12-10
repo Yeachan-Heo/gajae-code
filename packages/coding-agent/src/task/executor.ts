@@ -451,7 +451,7 @@ export interface ExecutorOptions {
 	extensions?: ExtensionFactory[];
 	/** The child's `find` leaves symlinks out of its results instead of classifying them by their targets' metadata. */
 	findSkipsSymlinks?: boolean;
-	/** The child's recursive `find` and `search` read no ignore file; see `ToolSession.skipIgnoreFiles`. */
+	/** The child's tools read no ignore file; see `ToolSession.skipIgnoreFiles`. */
 	skipIgnoreFiles?: boolean;
 	/** Images attached to the initial task prompt. Ignored for resume and message runs. */
 	taskImages?: ImageContent[];

@@ -322,10 +322,11 @@ export interface ToolSession {
 	 */
 	findSkipsSymlinks?: boolean;
 	/**
-	 * Recursive `find` and `search` read no ignore file (`.gitignore`, `.ignore`,
-	 * git excludes, the global excludes file): every walk runs as
-	 * `gitignore: false`, whatever the call asks. A workspace ignore file may be
-	 * a symlink to anything, and the walker opens it before any path check.
+	 * Tools read no ignore file (`.gitignore`, `.ignore`, git excludes, the global
+	 * excludes file): recursive `find` and `search` walk as `gitignore: false`,
+	 * whatever the call asks, and `read` has no suffix-match fallback for a missing
+	 * path (that fallback walks the workspace applying them). A workspace ignore
+	 * file may be a symlink to anything, and the walker opens it before any path check.
 	 */
 	skipIgnoreFiles?: boolean;
 	/** Process-local master capability injected into direct Bash children only. */
