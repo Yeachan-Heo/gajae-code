@@ -770,6 +770,241 @@ export async function annotateArtifactPathExistence(
 	);
 }
 
+const MAX_GIT_METADATA_LINK_HOPS = 40;
+
+/** Git metadata that leads to a UNC or device path; the audit reads no working tree through it. */
+class NetworkGitMetadataError extends Error {}
+
+function isMissing(error: unknown): boolean {
+	const code = (error as NodeJS.ErrnoException).code;
+	return code === "ENOENT" || code === "ENOTDIR";
+}
+
+const PATH_SEPARATORS = process.platform === "win32" ? /[\\/]+/ : /\/+/;
+
+function refuseNetwork(what: string): NetworkGitMetadataError {
+	return new NetworkGitMetadataError(`${what} leads to a network or device path; the working tree was not read`);
+}
+
+/**
+ * Where `target` (absolute) resolves, following each symlink one component at
+ * a time with `lstat` and `readlink`; a nonexistent tail is kept. Throws
+ * {@link NetworkGitMetadataError} before touching a link target that is a UNC
+ * or device path.
+ */
+async function localGitPath(target: string, what: string): Promise<string> {
+	if (isNetworkPath(target)) throw refuseNetwork(what);
+	const parsed = path.parse(target);
+	let current = parsed.root;
+	let components = target.slice(parsed.root.length).split(PATH_SEPARATORS).filter(Boolean);
+	let hops = 0;
+	while (components.length > 0) {
+		const component = components.shift() as string;
+		if (component === ".") continue;
+		if (component === "..") {
+			current = path.dirname(current);
+			continue;
+		}
+		const next = path.join(current, component);
+		let stats: Awaited<ReturnType<typeof fs.lstat>>;
+		try {
+			stats = await fs.lstat(next);
+		} catch (error) {
+			if (isMissing(error)) return path.join(next, ...components);
+			throw error;
+		}
+		if (!stats.isSymbolicLink()) {
+			current = next;
+			continue;
+		}
+		if (++hops > MAX_GIT_METADATA_LINK_HOPS) throw new Error(`${what} has too many levels of symbolic links`);
+		const link = await fs.readlink(next);
+		if (isNetworkPath(link)) throw refuseNetwork(what);
+		const resolved = path.resolve(current, link);
+		if (isNetworkPath(resolved)) throw refuseNetwork(what);
+		const root = path.parse(resolved).root;
+		current = root;
+		components = [...resolved.slice(root.length).split(PATH_SEPARATORS).filter(Boolean), ...components];
+	}
+	return current;
+}
+
+/** Kind of what `target` resolves to after {@link localGitPath}; undefined when it does not exist. */
+async function localGitEntry(
+	target: string,
+	what: string,
+): Promise<{ path: string; kind: "file" | "directory" | "other" } | undefined> {
+	const resolved = await localGitPath(target, what);
+	try {
+		const stats = await fs.lstat(resolved);
+		return { path: resolved, kind: stats.isFile() ? "file" : stats.isDirectory() ? "directory" : "other" };
+	} catch (error) {
+		if (isMissing(error)) return undefined;
+		throw error;
+	}
+}
+
+/** Contents of a metadata file, read only once its own path is local and it is a regular file. */
+async function readGitMetadataFile(file: string, what: string): Promise<string | undefined> {
+	const entry = await localGitEntry(file, what);
+	return entry?.kind === "file" ? fs.readFile(entry.path, "utf8") : undefined;
+}
+
+/** A path stored in git metadata (`gitdir:`, `commondir`, alternates), resolved against `base` and checked. */
+async function localStoredPath(stored: string, base: string, what: string): Promise<string> {
+	const value = stored.trim();
+	if (isNetworkPath(value)) throw refuseNetwork(what);
+	return localGitPath(path.resolve(base, value), what);
+}
+
+/** Git follows `info/alternates` of each alternate object store this deep. */
+const MAX_ALTERNATE_DEPTH = 5;
+
+/**
+ * Check the object alternates of `objects` (already local), and theirs, as
+ * deep as git follows them. Like git, a store already seen is skipped, so a
+ * cycle or a repeated line costs one visit.
+ */
+async function assertLocalAlternates(
+	objects: string,
+	gitDir: string,
+	depth: number,
+	visited: Set<string> = new Set([objects]),
+): Promise<void> {
+	if (depth > MAX_ALTERNATE_DEPTH) return;
+	const alternatesFile = path.join(objects, "info", "alternates");
+	const alternates = await readGitMetadataFile(alternatesFile, alternatesFile);
+	for (const line of alternates?.split("\n") ?? []) {
+		if (line.trim() === "" || line.startsWith("#")) continue;
+		// Git C-unquotes a quoted line; refuse it rather than reimplement the unquoting.
+		if (line.startsWith('"')) throw refuseNetwork(`a quoted object alternate of ${gitDir}`);
+		const alternate = await localStoredPath(line, objects, `an object alternate of ${gitDir}`);
+		if (visited.has(alternate)) continue;
+		visited.add(alternate);
+		if ((await localGitEntry(alternate, alternate))?.kind === "directory") {
+			await assertLocalAlternates(alternate, gitDir, depth + 1, visited);
+		}
+	}
+}
+
+/** Check one metadata directory: the entries git opens for status and diff, `commondir`, and alternates. */
+async function assertLocalGitDir(gitDir: string, followCommonDir: boolean): Promise<void> {
+	for (const name of ["HEAD", "config", "index", "packed-refs", "refs", "objects"]) {
+		await localGitPath(path.join(gitDir, name), path.join(gitDir, name));
+	}
+	const objects = await localGitPath(path.join(gitDir, "objects"), path.join(gitDir, "objects"));
+	await assertLocalAlternates(objects, gitDir, 0);
+	if (!followCommonDir) return;
+	const commonFile = path.join(gitDir, "commondir");
+	const common = await readGitMetadataFile(commonFile, commonFile);
+	if (common === undefined) return;
+	const commonDir = await localStoredPath(common, gitDir, `the commondir of ${gitDir}`);
+	await assertLocalGitDir(commonDir, false);
+}
+
+/**
+ * Every path a `.git` file can be read as naming: the repository resolver's
+ * reading, and git's own (everything after `gitdir: ` up to trailing line
+ * breaks), which accepts content the resolver skips.
+ */
+function gitDirPointers(content: string): string[] {
+	const pointers = new Set<string>();
+	const resolved = git.parseGitDirPointer(content);
+	if (resolved !== null) pointers.add(resolved);
+	if (content.startsWith("gitdir: ")) pointers.add(content.slice("gitdir: ".length).replace(/[\r\n]+$/, ""));
+	return [...pointers];
+}
+
+/**
+ * Refuse a workspace whose git metadata leads to a UNC or device path before
+ * anything resolves the repository or runs git, both of which follow it. Every
+ * `.git` from `cwd` up to the filesystem root is checked, since repository
+ * discovery moves past one that does not resolve: the `.git` itself (a
+ * symlink, or a `gitdir:` file read both as the resolver and as git read it),
+ * its `commondir`, the metadata entries named above, and object alternates. Paths
+ * that git reads through configuration (`core.worktree`, `include.path`) are
+ * not covered here.
+ */
+export async function assertLocalGitMetadata(cwd: string): Promise<void> {
+	let dir = path.resolve(cwd);
+	for (;;) {
+		const candidate = path.join(dir, ".git");
+		const entry = await localGitEntry(candidate, candidate);
+		if (entry?.kind === "directory") {
+			await assertLocalGitDir(entry.path, true);
+		} else if (entry?.kind === "file") {
+			for (const pointer of gitDirPointers(await fs.readFile(entry.path, "utf8"))) {
+				// A relative pointer is relative to the directory that holds the `.git` name, not to a link target.
+				const gitDir = await localStoredPath(pointer, dir, `the gitdir named by ${candidate}`);
+				if ((await localGitEntry(gitDir, gitDir))?.kind === "directory") await assertLocalGitDir(gitDir, true);
+			}
+		}
+		const parent = path.dirname(dir);
+		if (parent === dir) return;
+		dir = parent;
+	}
+}
+
+/** Line that replaces the body of a hunk withheld by {@link redactUnifiedDiff}. */
+export const WITHHELD_HUNK_LINE = "[hunk body withheld: it holds a configured secret that spans lines]";
+
+const HUNK_HEADER = /^@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@/;
+
+/**
+ * Mask configured secrets in a unified diff (read with `--no-color`). Each
+ * line's `+`, `-`, or ` ` marker interrupts a secret that spans lines, so a
+ * literal match over the diff text misses it. Every hunk's old side (context
+ * and removed lines) and new side (context and added lines) are rebuilt
+ * without markers, with a line break before and after; a side whose masking
+ * differs from masking its lines one by one holds a secret across lines (or
+ * ending in a line break), and that hunk's body is withheld (its header is
+ * kept). A hunk whose body does not parse is withheld too. Everything else is
+ * masked line by line.
+ */
+export function redactUnifiedDiff(diff: string, redact: FreshAuditRedactor): string {
+	const lines = diff.split("\n");
+	const out: string[] = [];
+	const spansLines = (side: string[]) =>
+		redact(`\n${side.join("\n")}\n`) !== `\n${side.map(line => redact(line)).join("\n")}\n`;
+	let index = 0;
+	while (index < lines.length) {
+		const line = lines[index++];
+		out.push(line);
+		const header = HUNK_HEADER.exec(line);
+		if (!header) continue;
+		let oldLeft = header[1] === undefined ? 1 : Number(header[1]);
+		let newLeft = header[2] === undefined ? 1 : Number(header[2]);
+		const start = index;
+		const oldSide: string[] = [];
+		const newSide: string[] = [];
+		while (index < lines.length && (oldLeft > 0 || newLeft > 0 || lines[index].startsWith("\\"))) {
+			const body = lines[index];
+			// `diff.suppressBlankEmpty` prints an empty context line without its space.
+			const marker = body === "" ? " " : body[0];
+			const text = body.slice(1);
+			if (marker === " ") {
+				oldSide.push(text);
+				newSide.push(text);
+				oldLeft--;
+				newLeft--;
+			} else if (marker === "-") {
+				oldSide.push(text);
+				oldLeft--;
+			} else if (marker === "+") {
+				newSide.push(text);
+				newLeft--;
+			} else if (marker !== "\\") {
+				break;
+			}
+			index++;
+		}
+		const parsed = oldLeft === 0 && newLeft === 0;
+		if (!parsed || spansLines(oldSide) || spansLines(newSide)) out.push(WITHHELD_HUNK_LINE);
+		else out.push(...lines.slice(start, index));
+	}
+	return out.map(line => redact(line)).join("\n");
+}
+
 /**
  * Capture the git working tree (status + diff against HEAD, including staged
  * changes). Outside a repository this degrades to `not_git` instead of failing.
@@ -781,6 +1016,11 @@ export async function collectWorkspaceState(
 	signal?: AbortSignal,
 	redact: FreshAuditRedactor = text => text,
 ): Promise<FreshAuditWorkspaceState> {
+	try {
+		await assertLocalGitMetadata(cwd);
+	} catch (error) {
+		return { kind: "git_error", message: redact(error instanceof Error ? error.message : String(error)) };
+	}
 	let root: string | null;
 	try {
 		root = await git.repo.root(cwd, signal);
@@ -804,14 +1044,21 @@ export async function collectWorkspaceState(
 		);
 		// Without a HEAD commit there is nothing to diff against; report staged and unstaged changes.
 		// Repository config must not run code: no external diff, textconv, or content filter, no lazy fetch.
-		const inert = { noContentFilters: true, noExternalHelpers: true, noLazyFetch: true, signal } as const;
+		// Plain text: the secret masking parses the diff.
+		const inert = {
+			noColor: true,
+			noContentFilters: true,
+			noExternalHelpers: true,
+			noLazyFetch: true,
+			signal,
+		} as const;
 		const diffText = head
 			? await git.diff(cwd, { ...inert, base: "HEAD" })
 			: `${await git.diff(cwd, { ...inert, cached: true })}${await git.diff(cwd, inert)}`;
-		const diff = truncateChars(redact(diffText), MAX_GIT_DIFF_CHARS);
+		const diff = truncateChars(redactUnifiedDiff(diffText, redact), MAX_GIT_DIFF_CHARS);
 		return {
 			kind: "git",
-			root,
+			root: redact(root),
 			head,
 			status: status.text,
 			...(status.truncatedChars ? { statusTruncatedChars: status.truncatedChars } : {}),
@@ -1049,7 +1296,8 @@ export async function collectEvidenceBundle(options: {
 	return {
 		...buildEvidenceBundle({
 			sessionId: options.sessionId,
-			cwd: options.cwd,
+			// Only the recorded copy is masked; the audit itself runs in the real workspace.
+			cwd: redact ? redact(options.cwd) : options.cwd,
 			entries,
 			userRequests,
 			workspace,

@@ -7,8 +7,10 @@ import * as path from "node:path";
 import type { AgentMessage } from "@gajae-code/agent-core";
 import {
 	annotateArtifactPathExistence,
+	assertLocalGitMetadata,
 	type BuildEvidenceBundleInput,
 	buildEvidenceBundle,
+	collectEvidenceBundle,
 	collectWorkspaceState,
 	extractArtifactPaths,
 	extractTrace,
@@ -20,10 +22,14 @@ import {
 	type FreshAuditImageStore,
 	type FreshAuditWorkspaceState,
 	hashEvidenceBundle,
+	redactUnifiedDiff,
 	resolveUserPath,
 	resolveUserRequestImages,
+	WITHHELD_HUNK_LINE,
 } from "../../src/fresh-audit/evidence";
+import { createSecretObfuscator } from "../../src/secrets";
 import type { SessionEntry } from "../../src/session/session-manager";
+import * as gitModule from "../../src/utils/git";
 import { gitVersionAtLeastInertRead } from "../../src/utils/git";
 
 let counter = 0;
@@ -999,6 +1005,341 @@ describe("fresh-audit evidence bundle", () => {
 		if (state.kind !== "git") throw new Error(`expected git state, got ${state.kind}`);
 		expect(state.status).toContain("by-excludes-file.txt");
 		expect(state.status).toContain("by-linked-gitignore.txt");
+	});
+
+	it("masks a configured secret that spans lines in added, removed, and context diff lines", async () => {
+		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "fresh-audit-multiline-"));
+		tempDirs.push(dir);
+		const run = (...args: string[]) => {
+			const result = Bun.spawnSync(["git", ...args], { cwd: dir });
+			if (result.exitCode !== 0) throw new Error(result.stderr.toString());
+		};
+		const secret = "alpha-key-line\nbravo-key-line\ncharlie-key-line";
+		const obfuscator = createSecretObfuscator([
+			{ type: "plain", content: secret },
+			{ type: "plain", content: "solo-token-value" },
+		]);
+		const redact = (text: string) => obfuscator.obfuscate(text);
+		run("init", "-q");
+		run("config", "user.email", "t@example.com");
+		run("config", "user.name", "t");
+		fs.writeFileSync(path.join(dir, "added.env"), "head\n");
+		fs.writeFileSync(path.join(dir, "removed.env"), `head\n${secret}\ntail\n`);
+		fs.writeFileSync(path.join(dir, "context.env"), `top\nmore\nmiddle\n${secret}\nold-end\n`);
+		fs.writeFileSync(path.join(dir, "single.txt"), "one\n");
+		// The secret's first line is already there; the rest is added after it.
+		fs.writeFileSync(path.join(dir, "split.env"), "alpha-key-line\n");
+		run("add", ".");
+		run("commit", "-q", "-m", "init");
+		fs.writeFileSync(path.join(dir, "added.env"), `head\n${secret}\n`);
+		fs.writeFileSync(path.join(dir, "removed.env"), "head\ntail\n");
+		// Only the line after the secret changes: the secret is the hunk's leading context.
+		fs.writeFileSync(path.join(dir, "context.env"), `top\nmore\nmiddle\n${secret}\nnew-end\n`);
+		fs.writeFileSync(path.join(dir, "single.txt"), "one\nsolo-token-value\n");
+		fs.writeFileSync(path.join(dir, "split.env"), `${secret}\n`);
+
+		const state = await collectWorkspaceState(dir, undefined, redact);
+		if (state.kind !== "git") throw new Error(`expected git state, got ${state.kind}`);
+		// What the critic receives and what is stored are this state, JSON-encoded.
+		for (const shown of [state.diff, JSON.stringify(state)]) {
+			for (const line of secret.split("\n")) expect(shown).not.toContain(line);
+			expect(shown).not.toContain("solo-token-value");
+		}
+		expect(state.diff.split(WITHHELD_HUNK_LINE)).toHaveLength(5);
+		for (const file of ["added.env", "removed.env", "context.env", "single.txt", "split.env"]) {
+			expect(state.diff).toContain(`diff --git a/${file} b/${file}`);
+		}
+		// A secret on one line is masked in place; its hunk stays readable.
+		expect(state.diff).toContain("+#GJC1_");
+		expect(state.diff).toContain(" one");
+	});
+
+	it("withholds a secret that ends in a line break, in a new, deleted, or appended-to file", async () => {
+		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "fresh-audit-trailing-"));
+		tempDirs.push(dir);
+		const run = (...args: string[]) => {
+			const result = Bun.spawnSync(["git", "-c", "user.email=t@example.com", "-c", "user.name=t", ...args], {
+				cwd: dir,
+			});
+			if (result.exitCode !== 0) throw new Error(result.stderr.toString());
+		};
+		// A YAML block scalar keeps one trailing line break, as a PEM key in secrets.yml would.
+		const key = "-----BEGIN KEY-----\nAAAAkeybody\n-----END KEY-----\n";
+		// Unlike `key` on every line, so git shows a deletion and an addition, not a rename.
+		const oldKey = "old header\nBBBBoldbody\nold footer\n";
+		const obfuscator = createSecretObfuscator([
+			{ type: "plain", content: key },
+			{ type: "plain", content: oldKey },
+			{ type: "plain", content: "tail-token-value\n" },
+		]);
+		run("init", "-q");
+		fs.writeFileSync(path.join(dir, "gone.pem"), oldKey);
+		fs.writeFileSync(path.join(dir, "notes.txt"), "start\n");
+		run("add", ".");
+		run("commit", "-q", "-m", "init");
+		fs.writeFileSync(path.join(dir, "new.pem"), key);
+		run("add", "new.pem");
+		fs.rmSync(path.join(dir, "gone.pem"));
+		fs.writeFileSync(path.join(dir, "notes.txt"), "start\ntail-token-value\n");
+		const state = await collectWorkspaceState(dir, undefined, text => obfuscator.obfuscate(text));
+		if (state.kind !== "git") throw new Error(`expected git state, got ${state.kind}`);
+		for (const shown of [state.diff, JSON.stringify(state)]) {
+			expect(shown).not.toContain("AAAAkeybody");
+			expect(shown).not.toContain("BBBBoldbody");
+			expect(shown).not.toContain("tail-token-value");
+		}
+		expect(state.diff.split(WITHHELD_HUNK_LINE)).toHaveLength(4);
+	});
+
+	it("parses the diff whatever the repository's color or blank-line settings say", async () => {
+		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "fresh-audit-diffcfg-"));
+		tempDirs.push(dir);
+		const run = (...args: string[]) => {
+			const result = Bun.spawnSync(["git", "-c", "user.email=t@example.com", "-c", "user.name=t", ...args], {
+				cwd: dir,
+			});
+			if (result.exitCode !== 0) throw new Error(result.stderr.toString());
+		};
+		const secret = "first-secret-line\nsecond-secret-line";
+		const obfuscator = createSecretObfuscator([{ type: "plain", content: secret }]);
+		run("init", "-q");
+		run("config", "color.ui", "always");
+		run("config", "color.diff", "always");
+		run("config", "diff.suppressBlankEmpty", "true");
+		fs.writeFileSync(path.join(dir, "a.txt"), "one\n\ntwo\n");
+		run("add", ".");
+		run("commit", "-q", "-m", "init");
+		// The secret comes after an empty context line.
+		fs.writeFileSync(path.join(dir, "a.txt"), `one\n\ntwo\n${secret}\n`);
+		const state = await collectWorkspaceState(dir, undefined, text => obfuscator.obfuscate(text));
+		if (state.kind !== "git") throw new Error(`expected git state, got ${state.kind}`);
+		expect(state.diff).not.toContain("\u001b[");
+		expect(state.diff).not.toContain("first-secret-line");
+		expect(state.diff).not.toContain("second-secret-line");
+		expect(state.diff).toContain(WITHHELD_HUNK_LINE);
+	});
+
+	it("withholds a hunk whose body ends before its line counts", () => {
+		const diff = ["@@ -1,3 +1,3 @@", " one", "+two", "diff --git a/b b/b", ""].join("\n");
+		expect(redactUnifiedDiff(diff, text => text)).toBe(
+			["@@ -1,3 +1,3 @@", WITHHELD_HUNK_LINE, "diff --git a/b b/b", ""].join("\n"),
+		);
+	});
+
+	it("keeps a diff unchanged when no secret spans its lines, including a no-newline marker", () => {
+		const redact = (text: string) => text.replaceAll("needle", "#MASK#");
+		const diff = [
+			"diff --git a/a.txt b/a.txt",
+			"--- a/a.txt",
+			"+++ b/a.txt",
+			"@@ -1,2 +1,2 @@ section needle",
+			" keep",
+			"-needle old",
+			"\\ No newline at end of file",
+			"+new",
+			"\\ No newline at end of file",
+			"@@ -9 +9 @@",
+			"-x",
+			"+y",
+			"",
+		].join("\n");
+		expect(redactUnifiedDiff(diff, redact)).toBe(diff.replaceAll("needle", "#MASK#"));
+	});
+
+	it.skipIf(process.platform === "win32")(
+		"masks a configured secret in the recorded workspace paths, where JSON would escape its backslash",
+		async () => {
+			const base = fs.mkdtempSync(path.join(os.tmpdir(), "fresh-audit-path-secret-"));
+			tempDirs.push(base);
+			const secret = "team\\vault-7731";
+			const dir = path.join(base, `${secret}-repo`);
+			fs.mkdirSync(dir);
+			expect(Bun.spawnSync(["git", "init", "-q"], { cwd: dir }).exitCode).toBe(0);
+			const obfuscator = createSecretObfuscator([{ type: "plain", content: secret }]);
+			const { bundle } = await collectEvidenceBundle({
+				sessionId: "s1",
+				cwd: dir,
+				entries: [],
+				images: { save: async () => "artifact" + "://0", load: async () => undefined },
+				recordedSeeds: new Set(),
+				redact: text => obfuscator.obfuscate(text),
+			});
+			expect(bundle.workspace.kind).toBe("git");
+			const root = bundle.workspace.kind === "git" ? bundle.workspace.root : "";
+			for (const recorded of [bundle.cwd, root]) {
+				expect(recorded).not.toContain(secret);
+				expect(recorded).toContain("#GJC1_");
+			}
+			const encoded = JSON.stringify(bundle);
+			expect(encoded).not.toContain(secret);
+			expect(encoded).not.toContain(JSON.stringify(secret).slice(1, -1));
+		},
+	);
+
+	describe("git metadata that leads to a network share", () => {
+		/** Each case must fail closed before the repository is resolved, without touching the share. */
+		async function refused(dir: string): Promise<void> {
+			const lstat = vi.spyOn(fsPromises, "lstat");
+			const stat = vi.spyOn(fsPromises, "stat");
+			const readFile = vi.spyOn(fsPromises, "readFile");
+			const root = vi.spyOn(gitModule.repo, "root");
+			try {
+				const state = await collectWorkspaceState(dir);
+				expect(state).toEqual({ kind: "git_error", message: expect.stringContaining("network or device path") });
+				expect(root).not.toHaveBeenCalled();
+				for (const spy of [lstat, stat, readFile]) expect(statCallsUnder(spy, ["attacker"])).toEqual([]);
+			} finally {
+				vi.restoreAllMocks();
+			}
+		}
+		function repo(): string {
+			const dir = fs.mkdtempSync(path.join(os.tmpdir(), "fresh-audit-gitmeta-"));
+			tempDirs.push(dir);
+			expect(Bun.spawnSync(["git", "init", "-q"], { cwd: dir }).exitCode).toBe(0);
+			return dir;
+		}
+
+		it("refuses a .git symlink to a share", async () => {
+			const dir = fs.mkdtempSync(path.join(os.tmpdir(), "fresh-audit-gitmeta-"));
+			tempDirs.push(dir);
+			// A `.git` symlink to `\\host\share` looks like this on POSIX test hosts.
+			fs.symlinkSync("//attacker/share/repo.git", path.join(dir, ".git"));
+			await refused(dir);
+		});
+
+		it("refuses a gitdir file naming a share, from a subdirectory too", async () => {
+			const dir = fs.mkdtempSync(path.join(os.tmpdir(), "fresh-audit-gitmeta-"));
+			tempDirs.push(dir);
+			fs.writeFileSync(path.join(dir, ".git"), "gitdir: //attacker/share/worktrees/wt\n");
+			fs.mkdirSync(path.join(dir, "src"));
+			await refused(path.join(dir, "src"));
+		});
+
+		it("refuses a commondir, an object alternate, or a metadata entry that leads to a share", async () => {
+			const common = repo();
+			fs.writeFileSync(path.join(common, ".git", "commondir"), "//attacker/share/common\n");
+			await refused(common);
+
+			const alternate = repo();
+			fs.mkdirSync(path.join(alternate, ".git", "objects", "info"), { recursive: true });
+			fs.writeFileSync(
+				path.join(alternate, ".git", "objects", "info", "alternates"),
+				"# shared objects\n//attacker/share/objects\n",
+			);
+			await refused(alternate);
+
+			const index = repo();
+			fs.symlinkSync("//attacker/share/index", path.join(index, ".git", "index"));
+			await refused(index);
+		});
+
+		it("refuses a metadata file that is itself a link to a share, and a quoted alternate", async () => {
+			const common = repo();
+			fs.symlinkSync("//attacker/share/commondir", path.join(common, ".git", "commondir"));
+			await refused(common);
+
+			const info = repo();
+			fs.rmSync(path.join(info, ".git", "objects", "info"), { recursive: true, force: true });
+			fs.symlinkSync("//attacker/share/info", path.join(info, ".git", "objects", "info"));
+			await refused(info);
+
+			const quoted = repo();
+			fs.mkdirSync(path.join(quoted, ".git", "objects", "info"), { recursive: true });
+			fs.writeFileSync(path.join(quoted, ".git", "objects", "info", "alternates"), '"//attacker/share/objects"\n');
+			await refused(quoted);
+		});
+
+		it("reads a gitdir pointer with the resolver's grammar", async () => {
+			for (const pointer of [
+				"GITDIR: //attacker/share/x\n",
+				"  gitdir: //attacker/share/x\n",
+				"\ufeffgitdir: //attacker/share/x",
+			]) {
+				const dir = fs.mkdtempSync(path.join(os.tmpdir(), "fresh-audit-gitmeta-"));
+				tempDirs.push(dir);
+				fs.writeFileSync(path.join(dir, ".git"), pointer);
+				await refused(dir);
+			}
+		});
+
+		it("reads a .git file as git does, and resolves its pointer from the directory that holds it", async () => {
+			// Under a valid outer repository, a pointer the resolver skips is still read by git.
+			const outer = repo();
+			const multiline = path.join(outer, "sub");
+			fs.mkdirSync(multiline);
+			fs.writeFileSync(path.join(multiline, ".git"), "gitdir: //attacker/share/repo\nmore\n");
+			await refused(multiline);
+
+			const linked = fs.mkdtempSync(path.join(os.tmpdir(), "fresh-audit-gitmeta-"));
+			tempDirs.push(linked);
+			fs.mkdirSync(path.join(linked, "sub"));
+			fs.writeFileSync(path.join(linked, "sub", "gf"), "gitdir: link/r\n");
+			fs.symlinkSync(path.join(linked, "sub", "gf"), path.join(linked, ".git"));
+			fs.symlinkSync("//attacker/share", path.join(linked, "link"));
+			await refused(linked);
+		});
+
+		it("follows object alternates of an alternate", async () => {
+			const dir = repo();
+			const store = fs.mkdtempSync(path.join(os.tmpdir(), "fresh-audit-store-"));
+			tempDirs.push(store);
+			fs.mkdirSync(path.join(store, "info"), { recursive: true });
+			fs.writeFileSync(path.join(store, "info", "alternates"), "//attacker/share/objects\n");
+			fs.mkdirSync(path.join(dir, ".git", "objects", "info"), { recursive: true });
+			fs.writeFileSync(path.join(dir, ".git", "objects", "info", "alternates"), `${store}\n`);
+			await refused(dir);
+		});
+
+		it("visits each alternate object store once, however often or circularly it is named", async () => {
+			const dir = repo();
+			const objects = path.join(dir, ".git", "objects");
+			const store = fs.mkdtempSync(path.join(os.tmpdir(), "fresh-audit-store-"));
+			tempDirs.push(store);
+			fs.mkdirSync(path.join(store, "info"), { recursive: true });
+			fs.writeFileSync(path.join(store, "info", "alternates"), `${objects}\n`);
+			fs.mkdirSync(path.join(objects, "info"), { recursive: true });
+			const lines = [...Array.from({ length: 20 }, (_, i) => (i % 2 === 0 ? "." : "../objects")), store];
+			fs.writeFileSync(path.join(objects, "info", "alternates"), `${lines.join("\n")}\n`);
+			const readFile = vi.spyOn(fsPromises, "readFile");
+			try {
+				await assertLocalGitMetadata(dir);
+				const alternateReads = readFile.mock.calls.filter(([file]) => String(file).endsWith("alternates"));
+				expect(alternateReads).toHaveLength(2);
+			} finally {
+				vi.restoreAllMocks();
+			}
+		});
+
+		it("checks every .git up to the root, since discovery moves past one that does not resolve", async () => {
+			const dir = fs.mkdtempSync(path.join(os.tmpdir(), "fresh-audit-gitmeta-"));
+			tempDirs.push(dir);
+			fs.symlinkSync("//attacker/share/repo.git", path.join(dir, ".git"));
+			const app = path.join(dir, "app");
+			fs.mkdirSync(app);
+			// The nearest `.git` dangles locally; the one above it leads to the share.
+			fs.symlinkSync(path.join(dir, "missing-gitdir"), path.join(app, ".git"));
+			await refused(app);
+		});
+
+		it("still reads a linked worktree whose metadata is local", async () => {
+			const main = repo();
+			const run = (...args: string[]) => {
+				const result = Bun.spawnSync(["git", "-c", "user.email=t@example.com", "-c", "user.name=t", ...args], {
+					cwd: main,
+				});
+				if (result.exitCode !== 0) throw new Error(result.stderr.toString());
+			};
+			fs.writeFileSync(path.join(main, "a.txt"), "one\n");
+			run("add", ".");
+			run("commit", "-q", "-m", "init");
+			const worktree = path.join(path.dirname(main), `${path.basename(main)}-wt`);
+			tempDirs.push(worktree);
+			run("worktree", "add", "-q", worktree);
+			fs.writeFileSync(path.join(worktree, "a.txt"), "two\n");
+			const state = await collectWorkspaceState(worktree);
+			expect(state.kind).toBe("git");
+			if (state.kind === "git") expect(state.diff).toContain("+two");
+		});
 	});
 
 	it("requires a git that never follows a symlinked in-tree ignore file", () => {

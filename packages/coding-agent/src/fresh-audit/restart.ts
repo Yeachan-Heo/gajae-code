@@ -130,6 +130,28 @@ export function renderRestartWarning(failed: readonly SupersedeFailure[]): strin
 }
 
 /**
+ * Show `content` in `session` and have it on disk before returning: an idle
+ * session takes it as a next-turn message, which is written to the transcript;
+ * a streaming one would only queue it in memory, so it gets a durable entry.
+ */
+export async function deliverDurably(
+	session: AgentSession,
+	customType: string,
+	content: string,
+	details: Record<string, unknown>,
+): Promise<void> {
+	if (session.isStreaming) {
+		session.sessionManager.appendCustomMessageEntry(customType, content, true, details, "agent");
+	} else {
+		await session.sendCustomMessage(
+			{ customType, content, display: true, details, attribution: "agent" },
+			{ deliverAs: "nextTurn" },
+		);
+	}
+	await session.sessionManager.flush();
+}
+
+/**
  * Refuse to restart from an audit the live session did not record: the
  * record and its artifact id are only meaningful in the session whose branch
  * holds the matching `fresh-audit` entry.
@@ -447,23 +469,22 @@ async function restartFromAuditExclusive(
 		logger.warn("Restart from audit seed persisted despite an error; finishing the restart", { error: message });
 	}
 
+	// A run left open or unconfirmed is reported in the successor transcript before the intent
+	// settles; if the warning cannot be written, the intent stays pending and a reopen reports it.
+	const warn = async (unresolved: SupersedeOutcome): Promise<void> => {
+		const details = { sourceSessionId: previousSessionId, sourceArtifact, ...unresolved };
+		await deliverDurably(
+			session,
+			FRESH_AUDIT_RESTART_WARNING_MESSAGE_TYPE,
+			renderRestartWarning(unresolved.failed),
+			details,
+		);
+	};
 	const outcome: SupersedeOutcome = intent
-		? (await completeRestartCleanup(cwd, intent, durableSessionId(session))).outcome
+		? (await completeRestartCleanup(cwd, intent, durableSessionId(session), { onUnresolved: warn })).outcome
 		: { superseded: [], failed: [] };
 	const cleanup: FreshAuditRestartCleanup = { sourceSessionId: previousSessionId, sourceArtifact, ...outcome };
 	session.sessionManager.appendCustomEntry(FRESH_AUDIT_RESTART_CLEANUP_ENTRY_TYPE, cleanup);
-	if (outcome.failed.length > 0) {
-		await session.sendCustomMessage(
-			{
-				customType: FRESH_AUDIT_RESTART_WARNING_MESSAGE_TYPE,
-				content: renderRestartWarning(outcome.failed),
-				display: true,
-				details: cleanup,
-				attribution: "agent",
-			},
-			{ deliverAs: "nextTurn" },
-		);
-	}
 	await session.sessionManager.flush();
 	return { previousSessionId, sessionId: durableSessionId(session), artifact, sourceArtifact, ...outcome };
 }

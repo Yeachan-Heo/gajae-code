@@ -17396,17 +17396,19 @@ export class AgentSession {
 		const sessionId = this.sessionManager.getSessionId();
 		if (this.#restartCleanupCheckedSessionId === sessionId) return;
 		this.#restartCleanupCheckedSessionId = sessionId;
+		// Each notice is on disk before recovery acts on its delivery (withdraws or settles the intent).
 		const deliver = async (customType: string, content: string, details: Record<string, unknown>): Promise<void> => {
-			if (this.#sessionTransitionKind !== undefined) {
-				// Mid-switch: no work may be submitted, and the switch builds its view from the transcript
-				// after this point, so a durable entry is what shows.
+			if (this.#sessionTransitionKind !== undefined || this.isStreaming) {
+				// Mid-switch no work may be submitted, and the switch builds its view from the transcript
+				// after this point; a streaming session would only queue a next-turn message in memory.
 				this.sessionManager.appendCustomMessageEntry(customType, content, true, details, "agent");
-				return;
+			} else {
+				await this.sendCustomMessage(
+					{ customType, content, display: true, details, attribution: "agent" },
+					{ deliverAs: "nextTurn" },
+				);
 			}
-			await this.sendCustomMessage(
-				{ customType, content, display: true, details, attribution: "agent" },
-				{ deliverAs: "nextTurn" },
-			);
+			await this.sessionManager.flush();
 		};
 		const source = (intent: FreshAuditRestartCleanupIntent) => ({
 			sourceSessionId: intent.sourceSessionId,

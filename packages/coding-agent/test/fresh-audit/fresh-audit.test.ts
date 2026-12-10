@@ -49,6 +49,7 @@ import { runNativeRalplanCommand } from "../../src/gjc-runtime/ralplan-runtime";
 import { modeStatePath, sessionStateDir } from "../../src/gjc-runtime/session-layout";
 import * as stateRuntimeModule from "../../src/gjc-runtime/state-runtime";
 import { modeStateDigest, runNativeStateCommand } from "../../src/gjc-runtime/state-runtime";
+import * as stateWriterModule from "../../src/gjc-runtime/state-writer";
 import { ArtifactProtocolHandler } from "../../src/internal-urls/artifact-protocol";
 import type { InternalUrl } from "../../src/internal-urls/types";
 import { buildMemoryToolDeveloperInstructions, getMemoryRoot } from "../../src/memories";
@@ -1901,6 +1902,62 @@ describe("restart cleanup interrupted by a crash", () => {
 		expect(await liveSkills(sourceId)).toEqual(["ralplan"]);
 		const [, warning] = own.session.agent.state.messages as CustomMessage[];
 		expect(warning?.customType).toBe(FRESH_AUDIT_RESTART_WARNING_MESSAGE_TYPE);
+	}, 30_000);
+
+	it("writes the restart warning to the new transcript before the cleanup settles", async () => {
+		vi.spyOn(activeStateModule, "readVisibleSkillActiveStateWithStatus").mockRejectedValueOnce(
+			new Error("state unreadable"),
+		);
+		const writeJsonAtomic = stateWriterModule.writeJsonAtomic;
+		const warnedBeforeSettling: boolean[] = [];
+		vi.spyOn(stateWriterModule, "writeJsonAtomic").mockImplementation(async (file, value, options) => {
+			if (file === restartCleanupIntentPath(cwd, sourceId) && (value as { status?: string }).status === "complete") {
+				warnedBeforeSettling.push(
+					(await sessionFileText(own.session.sessionFile)).includes(
+						`"customType":"${FRESH_AUDIT_RESTART_WARNING_MESSAGE_TYPE}"`,
+					),
+				);
+			}
+			return writeJsonAtomic(file, value, options);
+		});
+		const restarted = await restartFromAuditArtifact(own.session, artifact);
+		expect(restarted?.failed).toHaveLength(1);
+		expect(warnedBeforeSettling).toEqual([true]);
+		expect((await readRestartCleanupIntent(cwd, sourceId))?.status).toBe("complete");
+	}, 30_000);
+
+	it("keeps the cleanup pending and still reports the restart when its warning cannot be written", async () => {
+		vi.spyOn(activeStateModule, "readVisibleSkillActiveStateWithStatus").mockRejectedValueOnce(
+			new Error("state unreadable"),
+		);
+		const sendCustomMessage = AgentSession.prototype.sendCustomMessage;
+		const failing = vi.spyOn(AgentSession.prototype, "sendCustomMessage").mockImplementation(async function (
+			this: AgentSession,
+			message,
+			options,
+		) {
+			if (message.customType === FRESH_AUDIT_RESTART_WARNING_MESSAGE_TYPE) throw new Error("not now");
+			return sendCustomMessage.call(this, message, options);
+		});
+		const restarted = await restartFromAuditArtifact(own.session, artifact);
+		failing.mockRestore();
+		expect(restarted?.failed).toEqual([expect.objectContaining({ skill: "ralplan", kind: "unconfirmed" })]);
+		expect(renderRestartReport(restarted as NonNullable<typeof restarted>)).toContain(
+			"Could not close live ralplan run",
+		);
+		expect((await readRestartCleanupIntent(cwd, sourceId))?.status).toBe("pending");
+		const successorFile = own.session.sessionFile;
+		if (!successorFile) throw new Error("successor file missing");
+		await own.session.dispose();
+
+		// The next open reports the run and only then settles.
+		const successor = await reopen(successorFile);
+		const warnings = (successor.agent.state.messages as CustomMessage[]).filter(
+			message => message.customType === FRESH_AUDIT_RESTART_RECOVERY_WARNING_MESSAGE_TYPE,
+		);
+		expect(warnings).toHaveLength(1);
+		expect((await readRestartCleanupIntent(cwd, sourceId))?.status).toBe("complete");
+		expect(await liveSkills(sourceId)).toEqual(["ralplan"]);
 	}, 30_000);
 
 	it("leaves no successor to resume when the process dies before the seed is written", async () => {

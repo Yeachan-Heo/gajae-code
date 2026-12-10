@@ -60,6 +60,8 @@ export interface DiffOptions {
 	readonly noIndex?: { left: string; right: string };
 	/** Never run configured external diff or textconv helpers (`--no-ext-diff --no-textconv`). */
 	readonly noExternalHelpers?: boolean;
+	/** Plain text whatever `color.ui` or `color.diff` says (`--no-color`). */
+	readonly noColor?: boolean;
 	/**
 	 * Never run a configured content filter: every `filter.<driver>` in the
 	 * effective config gets an empty `clean`, `smudge`, and `process` and
@@ -464,6 +466,7 @@ function trimScalar(text: string | undefined): string | undefined {
 function buildDiffArgs(options: DiffOptions): string[] {
 	const args = ["diff"];
 	if (options.noExternalHelpers) args.push("--no-ext-diff", "--no-textconv");
+	if (options.noColor) args.push("--no-color");
 	// `diff.submodule=diff` would run a child `git diff` in each submodule without either guard.
 	if (options.noExternalHelpers || options.noContentFilters) args.push("--submodule=short");
 	if (options.binary) args.push("--binary");
@@ -583,7 +586,8 @@ async function readOptionalText(filePath: string): Promise<string | null> {
 	return retryOnEintr(async () => await Bun.file(filePath).text());
 }
 
-function parseGitDirPointer(content: string): string | null {
+/** The path a `.git` file names (`gitdir: <path>`), with the grammar repository discovery uses. */
+export function parseGitDirPointer(content: string): string | null {
 	const match = /^gitdir:\s*(.+)\s*$/iu.exec(content.trim());
 	return match?.[1] ?? null;
 }
