@@ -16,6 +16,7 @@ test.each([
 	"leaf",
 	"model-change",
 	"model-change-with-messages",
+	"prior-compaction",
 	"replayable",
 	"local",
 ])("manual compaction handles cold-spilled history: %s", async scenario => {
@@ -28,6 +29,15 @@ test.each([
 			: getBundledModel("anthropic", "claude-sonnet-4-5")!;
 	auth.setRuntimeApiKey(model.provider, "test-key");
 	const manager = SessionManager.create(dir.path(), dir.path());
+	let olderSourceId: string | undefined;
+	const olderSource = "Ineligible historical body. ".repeat(400);
+	if (scenario === "prior-compaction") {
+		olderSourceId = manager.appendMessage(userMsg(olderSource));
+		manager.appendMessage(assistantMsg("Older response"));
+		const olderKept = manager.appendMessage(userMsg("Older kept question"));
+		const olderCompaction = manager.appendCompaction("Older summary", undefined, olderKept, 50000);
+		manager.evictCompactedContent(olderKept, olderCompaction);
+	}
 	const source = "Original architectural decision: use SQLite transactions. ".repeat(400);
 	manager.appendMessage({ ...userMsg(source), content: [{ type: "text", text: source }] });
 	manager.appendMessage(assistantMsg("Original implementation rationale. ".repeat(400)));
@@ -69,6 +79,7 @@ test.each([
 		tokensBefore: 50000,
 	}));
 	const fidelitySpy = vi.spyOn(manager, "getBranchForFidelity");
+	const entryFidelitySpy = vi.spyOn(manager, "getEntryForFidelity");
 	try {
 		if (scenario === "replayable" || scenario === "local") {
 			await expect(session.compact()).rejects.toThrow();
@@ -82,6 +93,11 @@ test.each([
 		expect(preparation.previousSummary).toBe(summary);
 		expect(JSON.stringify(preparation.messagesToSummarize)).toContain(source);
 		expect(JSON.stringify(preparation.messagesToSummarize)).not.toContain("Compacted history content evicted");
+		if (scenario === "prior-compaction") {
+			expect(fidelitySpy).not.toHaveBeenCalled();
+			expect(entryFidelitySpy.mock.calls.some(([id]) => id === olderSourceId)).toBe(false);
+			expect(JSON.stringify(preparation.messagesToSummarize)).not.toContain(olderSource);
+		}
 		if (scenario === "model-change-with-messages") {
 			expect(
 				JSON.stringify([
@@ -92,6 +108,7 @@ test.each([
 			).toContain(laterSource);
 		}
 	} finally {
+		entryFidelitySpy.mockRestore();
 		fidelitySpy.mockRestore();
 		spy.mockRestore();
 		await session.dispose();

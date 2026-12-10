@@ -17928,11 +17928,17 @@ export class AgentSession {
 
 	#getCompactionBranch(): SessionEntry[] {
 		const entries = this.#withoutEphemeralCustomMessageEntries(this.sessionManager.getBranch());
-		// Re-expansion crosses the previous eviction boundary. Ordinary branch reads
-		// deliberately leave cold-spill notices in place; summaries need the bodies.
-		return getRemoteCompactionToReExpand(entries, this.model) >= 0
-			? this.#withoutEphemeralCustomMessageEntries(this.sessionManager.getBranchForFidelity())
-			: entries;
+		const reExpansionIndex = getRemoteCompactionToReExpand(entries, this.model);
+		if (reExpansionIndex < 0) return entries;
+		// Only the suffix after the preceding compaction is eligible for re-expansion.
+		// Do not hydrate older cold-spilled bodies that prepareCompaction discards.
+		let boundaryStart = reExpansionIndex;
+		while (boundaryStart > 0 && entries[boundaryStart - 1].type !== "compaction") boundaryStart--;
+		return entries.map((entry, index) =>
+			index >= boundaryStart && (entry.type === "message" || entry.type === "custom_message")
+				? (this.sessionManager.getEntryForFidelity(entry.id) ?? entry)
+				: entry,
+		);
 	}
 
 	/**

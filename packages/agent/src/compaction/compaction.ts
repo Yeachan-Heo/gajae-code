@@ -63,13 +63,16 @@ function extractFileOperations(
 	messages: AgentMessage[],
 	entries: SessionEntry[],
 	prevCompactionIndex: number,
+	reExpandedCompaction?: CompactionEntry,
 ): FileOperations {
 	const fileOps = createFileOps();
 
-	// Collect from previous compaction's details (if pi-generated)
-	if (prevCompactionIndex >= 0) {
-		const prevCompaction = entries[prevCompactionIndex] as CompactionEntry;
-		if (!prevCompaction.fromExtension && prevCompaction.details) {
+	// Re-expansion must also carry cumulative details whose source is now kept.
+	for (const prevCompaction of [
+		prevCompactionIndex >= 0 ? (entries[prevCompactionIndex] as CompactionEntry) : undefined,
+		reExpandedCompaction,
+	]) {
+		if (prevCompaction && !prevCompaction.fromExtension && prevCompaction.details) {
 			const details = prevCompaction.details as CompactionDetails;
 			if (Array.isArray(details.readFiles)) {
 				for (const f of details.readFiles) fileOps.read.add(f);
@@ -1525,7 +1528,12 @@ export function prepareCompaction(
 	}
 
 	// Extract file operations from messages and previous compaction
-	const fileOps = extractFileOperations(messagesToSummarize, pathEntries, prevCompactionIndex);
+	const fileOps = extractFileOperations(
+		messagesToSummarize,
+		pathEntries,
+		prevCompactionIndex,
+		trailingCompactionToPreserve,
+	);
 
 	// Also extract file ops from turn prefix if splitting
 	if (cutPoint.isSplitTurn) {

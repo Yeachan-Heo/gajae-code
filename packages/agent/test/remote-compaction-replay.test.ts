@@ -376,4 +376,38 @@ describe("re-expand trailing remote compaction", () => {
 			messages[0].type === "message" ? messages[0].message : undefined,
 		);
 	});
+
+	test("retains cumulative file details when their source is in the new kept tail", () => {
+		const messages = buildEntries();
+		const source = messages.at(-1) as SessionMessageEntry;
+		source.message = {
+			...source.message,
+			content: [
+				{ type: "toolCall", id: "read-tail", name: "read", arguments: { path: "tail-read.ts" } },
+				{ type: "toolCall", id: "edit-tail", name: "edit", arguments: { path: "tail-edit.ts" } },
+			],
+		} as AssistantMessage;
+		const trailing: CompactionEntry = {
+			type: "compaction",
+			id: "remote",
+			parentId: source.id,
+			timestamp,
+			summary: "Cumulative operations",
+			firstKeptEntryId: "u29",
+			tokensBefore: 50000,
+			details: { readFiles: ["tail-read.ts"], modifiedFiles: ["tail-edit.ts"] },
+			preserveData: withOpenAiRemoteCompactionPreserveData(undefined, {
+				provider: "openai",
+				replacementHistory: [],
+				compactionItem: { type: "compaction", encrypted_content: "encrypted" },
+			}),
+		};
+		const preparation = prepareCompaction([...messages, trailing], DEFAULT_COMPACTION_SETTINGS, {
+			activeModel: getBundledModel("anthropic", "claude-sonnet-4-5")!,
+			contextWindow: 100000,
+		});
+		expect(preparation?.recentMessages).toContainEqual(source.message);
+		expect(preparation?.fileOps.read.has("tail-read.ts")).toBe(true);
+		expect(preparation?.fileOps.edited.has("tail-edit.ts")).toBe(true);
+	});
 });
