@@ -1,5 +1,29 @@
 # Modes TUI design system
 
+## Live subagent session focus
+
+This feature extends the **existing design system**: the Session Observer frame,
+transcript navigation, semantic theme roles, and shared single-line `Input`.
+Ctrl+S retains its configured global observer binding; no global key is added.
+Within the observer, `s` opens a bounded roster including Main Session, arrows or
+j/k select, and Enter focuses. Main Session or Escape returns to the untouched
+main editor while background work continues. Existing bracket/arrow cycling
+remains available. Transcript rows follow live assistant and tool updates.
+
+`i` opens a single-line steer composer for the named child. Input owns navigation
+until Escape cancels or Enter queues the message. Sending is single-flight;
+success explicitly says queued, and failure retains the draft and displays the
+error. Missing, completed, aborted, and paused children cannot receive a steer.
+There is no fallback to the main editor and no implicit resume. The roster shows
+status words independent of color and scrolls a 15-row window. Composer/status
+rows replace footer space rather than growing the full-screen overlay. Long and
+CJK labels use the existing cell-width truncation; Input uses its existing
+grapheme-aware horizontal scrolling. No animation or new theme tokens are added.
+
+The focused-session tests exercise roster, live, completion, and failure states
+with fake lifecycle events. Captures must retain ANSI styling and identify the
+fixture source; they do not establish a live provider/network run.
+
 ## Workflow branch and sources
 
 This surface uses the **extract existing system first** branch from
