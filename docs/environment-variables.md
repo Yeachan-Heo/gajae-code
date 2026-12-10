@@ -557,7 +557,7 @@ LSP project configuration may control declarative matching, activation, and capa
 
 ## 6) Storage and config root paths
 
-`GJC_CONFIG_DIR`, `GJC_CODING_AGENT_DIR`, and `PWD` are consumed via `@gajae-code/utils/dirs` and affect where coding-agent stores data. `GJC_WORKTREE_DIR` is read at launch, before settings load, by `gjc-runtime/launch-worktree.ts`.
+`GJC_CONFIG_DIR`, `GJC_CODING_AGENT_DIR`, and `PWD` are consumed via `@gajae-code/utils/dirs` and affect where coding-agent stores data. `GJC_WORKTREE_DIR` is read at launch, before settings load, by `gjc-runtime/launch-worktree.ts`. The `GJC_HARNESS_*` paths are read by `harness-control-plane/storage.ts`.
 
 | Variable              | Default / behavior                                                            |
 | --------------------- | ----------------------------------------------------------------------------- |
@@ -565,6 +565,9 @@ LSP project configuration may control declarative matching, activation, and capa
 | `GJC_CODING_AGENT_DIR` | Full override for agent directory (default `~/<GJC_CONFIG_DIR or .gjc>/agent`). `gjc setup hermes --coding-agent-dir <abs-path>` renders it into the coordinator server env so bridge-spawned sessions share that broker; it is distinct from `GJC_COORDINATOR_MCP_STATE_ROOT`, which never selects the agent directory. |
 | `PWD`                 | Used when matching canonical current working directory in path helpers        |
 | `GJC_WORKTREE_DIR`     | Directory holding `--worktree` launch worktrees (default `{repo}/.worktrees`) |
+| `GJC_HARNESS_STATE_ROOT` | State root for `gjc harness` sessions. Default `<cwd>/.gjc/_session-<GJC_SESSION_ID>/state/harness`; with neither this variable nor `GJC_SESSION_ID` set, harness commands fail with `missing_gjc_session_id`. A blank value counts as unset; a relative one resolves against the current directory. `gjc harness start` passes the root it used to the owner process it launches. |
+| `GJC_HARNESS_SOCKET_DIR` | Directory for harness control sockets (default `<tmpdir>/gjch<uid>`). The owner creates it with mode `0700`; clients only connect when it is a real directory (not a symlink) owned by this user with mode `0700`. If a socket path under it would exceed 100 bytes, the default directory is used instead. A project `.env` cannot set it. |
+| `GJC_HARNESS_ROOT_REGISTRY_DIR` | Directory of the registry files (`<harness-session-id>.json`) that record which state roots each harness session uses (default `<tmpdir>/gjch<uid>/harness-roots`). A project `.env` cannot set it. |
 
 `GJC_WORKTREE_DIR` is a path template. `{repo}` expands to the repository directory name, which keeps one exported value repo-scoped so two repositories that share a branch name never resolve to the same worktree. The default `{repo}/.worktrees` places managed worktrees inside the repository; the bucket must already be ignored by Git. A relative override resolves against the repository's parent directory, so `{repo}.worktrees` adopts an existing sibling bucket and `.worktrees` parks a hidden bucket beside the repository; an absolute value (or a leading `~/`) is used as given. An unset or blank value keeps the default bucket.
 
