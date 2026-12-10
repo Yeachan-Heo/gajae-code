@@ -72140,7 +72140,7 @@
       "name": "Gemini 4 Argon",
       "api": "google-generative-ai",
       "provider": "opencode-go",
-      "baseUrl": "https://opencode.ai/zen/go/v1",
+      "baseUrl": "https://opencode.ai/inference/go/google/v1beta",
       "reasoning": true,
       "input": [
         "text",
@@ -72231,8 +72231,13 @@
       "maxTokens": 1048576,
       "thinking": {
         "mode": "effort",
-        "minLevel": "minimal",
-        "maxLevel": "xhigh"
+        "minLevel": "low",
+        "maxLevel": "max",
+        "levels": [
+          "low",
+          "high",
+          "max"
+        ]
       }
     },
     "longcat-2.5": {

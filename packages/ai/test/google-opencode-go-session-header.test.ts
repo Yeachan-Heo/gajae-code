@@ -8,7 +8,7 @@ const openCodeGoModel: Model<"google-generative-ai"> = {
 	name: "Gemini 4 Argon",
 	api: "google-generative-ai",
 	provider: "opencode-go",
-	baseUrl: "https://opencode.ai/zen/go/v1",
+	baseUrl: "https://opencode.ai/inference/go/google/v1beta",
 	reasoning: true,
 	input: ["text"],
 	cost: { input: 4, output: 20, cacheRead: 0.2, cacheWrite: 0 },
@@ -39,11 +39,34 @@ afterEach(() => {
 });
 
 describe("Google provider OpenCode Go session header", () => {
+	it.each([
+		"https://opencode.ai/zen/go/v1",
+		"https://opencode.ai/inference/go/google/v1beta?proxy=true",
+		"https://opencode.ai/inference/go/google/v1beta#fragment",
+		"https://user:secret@opencode.ai/inference/go/google/v1beta",
+		"https://example.com/inference/go/google/v1beta",
+	])("strips caller-supplied session identity on untrusted route %s", async baseUrl => {
+		let headers: Headers | undefined;
+		using _hook = hookFetch((_input, init) => {
+			headers = new Headers(init?.headers);
+			return new Response("", { status: 200, headers: { "content-type": "text/event-stream" } });
+		});
+		await streamGoogle({ ...openCodeGoModel, baseUrl }, context, {
+			apiKey: "test-key",
+			providerSessionId: "owned-side-session",
+			headers: { "X-OpenCode-Session": "untrusted-session" },
+		}).result();
+		expect(headers).toBeDefined();
+		expect(headers?.get("x-opencode-session")).toBeNull();
+	});
+
 	it("adds x-opencode-session header when model provider is opencode-go and baseUrl is OpenCode Go endpoint", async () => {
 		let capturedHeaders: Record<string, string> | undefined;
+		let capturedUrl: string | undefined;
 
 		using _hook = hookFetch((input, init) => {
 			if (typeof input === "string") {
+				capturedUrl = input;
 				capturedHeaders = init?.headers as Record<string, string>;
 			}
 			return new Response("", { status: 200, headers: { "content-type": "text/event-stream" } });
@@ -56,6 +79,9 @@ describe("Google provider OpenCode Go session header", () => {
 		}).result();
 
 		expect(capturedHeaders).toBeDefined();
+		expect(capturedUrl).toBe(
+			"https://opencode.ai/inference/go/google/v1beta/models/gemini-4-argon:streamGenerateContent?alt=sse",
+		);
 		expect(capturedHeaders?.["x-opencode-session"]).toBe(sessionId);
 		expect(capturedHeaders?.["x-goog-api-key"]).toBe("test-key");
 	});

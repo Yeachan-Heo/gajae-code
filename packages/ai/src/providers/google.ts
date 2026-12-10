@@ -38,8 +38,7 @@ export const streamGoogle: StreamFunction<"google-generative-ai"> = (
 				...(options?.headers ?? {}),
 			};
 			// Apply OpenCode Go session header when using the OpenCode Go endpoint.
-			// Google models at OpenCode Go use the same base path as OpenAI: /zen/go/v1
-			const openCodeGoSessionId = resolveOpenCodeGoSessionId(model, base, options?.providerSessionId, "openai");
+			const openCodeGoSessionId = resolveOpenCodeGoSessionId(model, base, options?.providerSessionId, "google");
 			headers = applyOpenCodeGoSessionHeader(headers, openCodeGoSessionId);
 			return { params, url, headers, fetch: options?.fetch };
 		},

@@ -666,6 +666,19 @@ function applyGeneratedModelPolicy(model: ApiModel<Api>): void {
 		};
 	}
 	model.name = scrubGeneratedModelName(model.name);
+	// OpenCode's Google API uses its own route, not the OpenAI-compatible base.
+	// https://opencode.ai/docs/console/harnesses/#base-urls
+	if (model.provider === "opencode-go" && model.api === "google-generative-ai" && model.id === "gemini-4-argon") {
+		model.baseUrl = "https://opencode.ai/inference/go/google/v1beta";
+	}
+	if (model.provider === "opencode-go" && model.id === "kimi-k3.1-pro") {
+		model.thinking = {
+			mode: "effort",
+			minLevel: Effort.Low,
+			maxLevel: Effort.Max,
+			levels: [Effort.Low, Effort.High, Effort.Max],
+		};
+	}
 	if (
 		model.api === "openai-completions" &&
 		model.provider === "opencode-go" &&
