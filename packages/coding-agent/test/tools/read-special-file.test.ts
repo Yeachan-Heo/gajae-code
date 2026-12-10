@@ -71,6 +71,28 @@ async function settleOrHang(fifo: string, work: Promise<unknown>): Promise<unkno
 }
 
 describe.skipIf(process.platform === "win32")("special files on other read routes", () => {
+	for (const extension of ["sqlite", "sqlite3", "db", "db3"]) {
+		for (const suffixMatch of [false, true]) {
+			for (const selector of ["", ":users", "?q=SELECT+1"]) {
+				test(`refuses a SQLite FIFO via .${extension}${selector} (suffix match: ${suffixMatch})`, async () => {
+					const directory = suffixMatch ? path.join(tempDir, "nested") : tempDir;
+					fs.mkdirSync(directory, { recursive: true });
+					const name = `pipe.${extension}`;
+					const fifo = path.join(directory, suffixMatch ? "pipe" : name);
+					expect(Bun.spawnSync(["mkfifo", fifo]).exitCode).toBe(0);
+					if (suffixMatch) fs.symlinkSync(fifo, path.join(directory, name));
+					const tool = new ReadTool(createSession(tempDir));
+					const outcome = await settleOrHang(
+						fifo,
+						tool.execute("read-sqlite-fifo", { path: `${name}${selector}` }),
+					);
+					expect(outcome).toBeInstanceOf(Error);
+					expect((outcome as Error).message).toContain("it is a FIFO, not a regular file or directory.");
+				});
+			}
+		}
+	}
+
 	for (const extension of ["tar", "tar.gz", "tgz", "zip"]) {
 		for (const selector of ["", ":member.txt:1-2"]) {
 			test(`refuses an archive FIFO via .${extension}${selector}`, async () => {

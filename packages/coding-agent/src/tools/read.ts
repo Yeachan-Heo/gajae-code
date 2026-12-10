@@ -1520,6 +1520,10 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 			try {
 				const stat = await Bun.file(absolutePath).stat();
 				if (stat.isDirectory()) continue;
+				const kind = specialFileKind(stat);
+				if (kind) {
+					throw new ToolError(`Cannot open '${readPath}': it is a ${kind}, not a regular file or directory.`);
+				}
 				if (!(await isSqliteFile(absolutePath))) continue;
 
 				return {
@@ -1529,6 +1533,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 					suffixResolution,
 				};
 			} catch (error) {
+				if (error instanceof ToolError) throw error;
 				if (!isNotFoundError(error) || isRemoteMountPath(absolutePath)) continue;
 
 				const suffixMatch = await findUniqueSuffixMatch(candidate.sqlitePath, this.session.cwd, signal);
@@ -1537,6 +1542,10 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 				try {
 					const retryStat = await Bun.file(suffixMatch.absolutePath).stat();
 					if (retryStat.isDirectory()) continue;
+					const kind = specialFileKind(retryStat);
+					if (kind) {
+						throw new ToolError(`Cannot open '${readPath}': it is a ${kind}, not a regular file or directory.`);
+					}
 					if (!(await isSqliteFile(suffixMatch.absolutePath))) continue;
 
 					absolutePath = suffixMatch.absolutePath;
