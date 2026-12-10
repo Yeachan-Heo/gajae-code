@@ -137,6 +137,7 @@ import {
 	modelsAreEqual,
 	resolveOAuthStorageProvider,
 	resolveServiceTier,
+	shouldSendServiceTier,
 	streamSimple,
 } from "@gajae-code/ai/core";
 import { clearAnthropicFastModeFallback, normalizeAnthropicBaseUrl } from "@gajae-code/ai/providers/anthropic";
@@ -26207,7 +26208,11 @@ export class AgentSession {
 	 * Providers send ultrafast only for models with `compat.supportsUltrafastTier`; others omit it.
 	 */
 	isUltrafastForProvider(provider?: string, supportsUltrafastTier = false): boolean {
-		return supportsUltrafastTier && resolveServiceTier(this.serviceTier, provider) === "ultrafast";
+		return (
+			supportsUltrafastTier &&
+			resolveServiceTier(this.serviceTier, provider) === "ultrafast" &&
+			shouldSendServiceTier(this.serviceTier, provider, false, supportsUltrafastTier)
+		);
 	}
 
 	/**
@@ -26215,7 +26220,12 @@ export class AgentSession {
 	 * See {@link isFastForSubagentProvider} for context.
 	 */
 	isUltrafastForSubagentProvider(provider?: string, supportsUltrafastTier = false): boolean {
-		return supportsUltrafastTier && resolveServiceTier(this.#subagentServiceTier(), provider) === "ultrafast";
+		const tier = this.#subagentServiceTier();
+		return (
+			supportsUltrafastTier &&
+			resolveServiceTier(tier, provider) === "ultrafast" &&
+			shouldSendServiceTier(tier, provider, false, supportsUltrafastTier)
+		);
 	}
 
 	/**
@@ -26278,7 +26288,7 @@ export class AgentSession {
 	/** True when the current model supports the configured ultrafast service tier. */
 	isUltrafastActive(): boolean {
 		const provider = this.model?.provider;
-		return resolveServiceTier(this.serviceTier, provider) === "ultrafast" && modelSupportsUltrafastTier(this.model);
+		return this.isUltrafastForProvider(provider, modelSupportsUltrafastTier(this.model));
 	}
 
 	async setServiceTier(serviceTier: ServiceTier | undefined): Promise<void> {

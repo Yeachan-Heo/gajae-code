@@ -5,8 +5,9 @@ import type { Model, ServiceTier } from "@gajae-code/ai";
 import { getBundledModel } from "@gajae-code/ai/models";
 import { TempDir } from "@gajae-code/utils";
 import { ModelRegistry } from "../src/config/model-registry";
-import { Settings } from "../src/config/settings";
+import { resetSettingsForTest, Settings } from "../src/config/settings";
 import { renderSegment, type SegmentContext } from "../src/modes/components/status-line/segments";
+import { StatusLineComponent } from "../src/modes/components/tool-status-header";
 import { EMPTY_JOBS_SNAPSHOT } from "../src/modes/jobs-observer";
 import { initTheme, theme } from "../src/modes/theme/theme";
 import { AgentSession } from "../src/session/agent-session";
@@ -56,6 +57,7 @@ describe("ultrafast session predicate and status-line integration", () => {
 		await initTheme();
 	});
 	beforeEach(async () => {
+		await Settings.init({ inMemory: true });
 		tempDir = TempDir.createSync("@pi-ultrafast-");
 		authStorage = await AuthStorage.create(path.join(tempDir.path(), "auth.db"));
 	});
@@ -63,6 +65,7 @@ describe("ultrafast session predicate and status-line integration", () => {
 		for (const session of sessions.splice(0)) await session.dispose();
 		authStorage.close();
 		tempDir.removeSync();
+		resetSettingsForTest();
 	});
 
 	function createSession(model: Model | undefined, settings = Settings.isolated({ "compaction.enabled": false })) {
@@ -111,6 +114,38 @@ describe("ultrafast session predicate and status-line integration", () => {
 		const session = createSession(undefined);
 		await session.setServiceTier("ultrafast");
 		expect(session.isUltrafastActive()).toBe(false);
+	});
+
+	it("refreshes cached model rows across unset-to-ultrafast-to-unset transitions", async () => {
+		const session = createSession(openaiModel(true));
+		const component = new StatusLineComponent(session);
+		component.updateSettings({
+			preset: "custom",
+			leftSegments: ["model"],
+			rightSegments: [],
+			showSkillHud: false,
+			showHookStatus: false,
+		});
+		const render = () => Bun.stripANSI(component.render(120).join("\n"));
+		expect(render()).not.toContain(theme.icon.ultrafast);
+		render();
+		const before = component.getCacheStatsForTest();
+		await session.setServiceTier("ultrafast");
+		expect(render()).toContain(theme.icon.ultrafast);
+		expect(component.getCacheStatsForTest().rowMisses).toBe(before.rowMisses + 1);
+		await session.setServiceTier(undefined);
+		expect(render()).not.toContain(theme.icon.ultrafast);
+		expect(component.getCacheStatsForTest().rowMisses).toBe(before.rowMisses + 2);
+	});
+
+	it("suppresses DeepInfra ultrafast indicators even with an explicit model capability", async () => {
+		const model = { ...openaiModel(true), provider: "deepinfra" };
+		const session = createSession(model);
+		await session.setServiceTier("ultrafast");
+		expect(session.isUltrafastActive()).toBe(false);
+		expect(session.isUltrafastForProvider("deepinfra", true)).toBe(false);
+		expect(session.isUltrafastForSubagentProvider("deepinfra", true)).toBe(false);
+		expect(Bun.stripANSI(renderSegment("model", context(session)).content)).not.toContain(theme.icon.ultrafast);
 	});
 
 	it("re-evaluates model support after switching models without changing the tier", async () => {
