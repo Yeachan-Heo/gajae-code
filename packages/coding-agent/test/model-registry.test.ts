@@ -11790,6 +11790,104 @@ describe("ModelRegistry", () => {
 			}
 		});
 
+		for (const provider of ["qwen-portal", "openai-codex"] as const) {
+			test(`reuses matching ${provider} cache with expired OAuth without refresh`, async () => {
+				await authStorage.set(provider, [
+					{ type: "oauth", access: "expired", refresh: "refresh", expires: Date.now() - 1000 },
+				]);
+				const registry = new ModelRegistry(authStorage, modelsJsonPath);
+				const endpoint = registry.getProviderBaseUrl(provider)!;
+				const authEvidence = authStorage.getProviderEvidenceGeneration(
+					provider,
+					undefined,
+					registry.getAuthStorageOwner(),
+				);
+				const provenance = crypto
+					.createHash("sha256")
+					.update("gajae:model-discovery-provenance\0")
+					.update(JSON.stringify({ authEvidence, endpoint }))
+					.digest("hex");
+				const cachedModel = { ...getBundledModels(provider)[0]!, id: "matching-expired-cache" };
+				writeModelCache(provider, Date.now(), [cachedModel], true, "", cacheDbPath, [cachedModel.id], provenance);
+				using refresh = vi.spyOn(authStorage, "getApiKey").mockRejectedValue(new Error("Refresh unavailable"));
+				let fetches = 0;
+				using _hook = hookFetch(() => {
+					fetches++;
+					throw new Error("Matching cache must not fetch");
+				});
+				await registry.refreshProvider(provider, "online-if-uncached", "matching-expired");
+				expect(registry.find(provider, cachedModel.id)).toBeDefined();
+				expect(refresh).not.toHaveBeenCalled();
+				expect(fetches).toBe(0);
+				await registry.dispose();
+			});
+			for (const cacheState of ["absent", "mismatched", "soft-selected"] as const) {
+				test(`discovers ${provider} with expired OAuth and ${cacheState} cache on startup`, async () => {
+					authStorage.close();
+					const refreshedRows: number[] = [];
+					authStorage = await AuthStorage.create(path.join(tempDir, "testauth.db"), {
+						usageFetch: Object.assign(
+							async () => Response.json({ rate_limit: { allowed: true, limit_reached: false } }),
+							{ preconnect: fetch.preconnect },
+						),
+						refreshOAuthCredential: async (_provider, id, credential) => {
+							refreshedRows.push(id);
+							return { ...credential, access: "refreshed-b", expires: Date.now() + 3_600_000 };
+						},
+					});
+					await authStorage.set(provider, [
+						...(cacheState === "soft-selected"
+							? [
+									{
+										type: "oauth" as const,
+										access: "fresh-a",
+										refresh: "refresh-a",
+										expires: Date.now() + 3_600_000,
+										accountId: "account-a",
+									},
+								]
+							: []),
+						{
+							type: "oauth",
+							access: "expired-b",
+							refresh: "refresh-b",
+							expires: Date.now() - 1000,
+							accountId: "account-b",
+						},
+					]);
+					const rows = authStorage.exportSnapshot().credentials.filter(row => row.provider === provider);
+					const expiredRow = rows[rows.length - 1]!;
+					const session = "expired-startup";
+					if (cacheState === "soft-selected") {
+						authStorage.switchSessionCredential(provider, session, { kind: "id", value: String(expiredRow.id) });
+					}
+					if (cacheState === "mismatched") {
+						writeModelCache(provider, Date.now(), [], true, "", cacheDbPath, [], "other-credential");
+					}
+					const authHeaders: (string | null)[] = [];
+					using _hook = hookFetch((input, init) => {
+						const url = String(input);
+						if (url.includes("registry.npmjs.org")) return Response.json({ version: "1.0.0" });
+						if (!new URL(url).pathname.endsWith("/models")) throw new Error(`Unexpected URL: ${url}`);
+						const headers = new Headers(init?.headers);
+						authHeaders.push(headers.get("Authorization"));
+						if (provider === "openai-codex") expect(headers.get("ChatGPT-Account-Id")).toBe("account-b");
+						return Response.json(
+							provider === "openai-codex"
+								? { models: [{ slug: "expired-startup-model", display_name: "Startup Model" }] }
+								: { data: [{ id: "expired-startup-model" }] },
+						);
+					});
+					const registry = new ModelRegistry(authStorage, modelsJsonPath);
+					await registry.refreshProvider(provider, "online-if-uncached", session);
+					expect(refreshedRows).toEqual([expiredRow.id]);
+					expect(authHeaders).toEqual(["Bearer refreshed-b"]);
+					expect(registry.find(provider, "expired-startup-model")).toBeDefined();
+					await registry.dispose();
+				});
+			}
+		}
+
 		test("calls OAuth refresh for online-if-uncached strategy when cache miss requires network discovery", async () => {
 			authStorage.close();
 			authStorage = await AuthStorage.create(path.join(tempDir, "testauth.db"), {

@@ -1239,7 +1239,7 @@ type SpecialProviderDescriptor = {
 	providerId: string;
 	resolveKey: (value: string | undefined) => string | undefined;
 	resolveProjectId?: (key: string, rawValue: string | undefined) => string | undefined;
-	createOptions: (key: string, projectId?: string) => ModelManagerOptions<Api>;
+	createOptions: (key: string | undefined, projectId?: string) => ModelManagerOptions<Api>;
 };
 
 const PROVIDER_BASE_URL_ENV_ALIASES: Record<string, readonly string[]> = {
@@ -5476,13 +5476,15 @@ export class ModelRegistry {
 				providerId: "openai-codex",
 				resolveKey: value => value,
 				createOptions: accessToken => {
-					const accountId = resolveOAuthAccountIdForAccessToken(
-						this.authStorage,
-						"openai-codex",
-						accessToken,
-						credentialSessionId,
-						this.#authStorageConfigOwner,
-					);
+					const accountId = accessToken
+						? resolveOAuthAccountIdForAccessToken(
+								this.authStorage,
+								"openai-codex",
+								accessToken,
+								credentialSessionId,
+								this.#authStorageConfigOwner,
+							)
+						: undefined;
 					return openaiCodexModelManagerOptions({
 						accessToken,
 						accountId,
@@ -5541,16 +5543,24 @@ export class ModelRegistry {
 		// Pin the credential row identity used for key resolution so expiry check and refresh
 		// use the same row, and detect selector changes during async refresh.
 		const peekKey = async (descriptor: { providerId: string }) => {
+			// Pin existing soft session affinity as well as hard selectors. Initial resolution
+			// may establish affinity; explicit switches are fenced by switchGeneration below.
+			const hasSessionRow =
+				this.authStorage.getSessionCredentialRowId(descriptor.providerId, credentialSessionId) !== undefined;
+			const selectedRowId = () =>
+				this.authStorage.getSelectedOAuthCredentialRowId(descriptor.providerId, credentialSessionId, {
+					owner: this.#authStorageConfigOwner,
+				}) ??
+				(hasSessionRow
+					? this.authStorage.getSessionCredentialRowId(descriptor.providerId, credentialSessionId)
+					: undefined);
 			const switchGeneration = this.authStorage.getSessionCredentialSwitchGeneration(
 				descriptor.providerId,
 				credentialSessionId,
 			);
 			const isCurrentSelection = () =>
 				this.authStorage.getSessionCredentialSwitchGeneration(descriptor.providerId, credentialSessionId) ===
-					switchGeneration &&
-				this.authStorage.getSelectedOAuthCredentialRowId(descriptor.providerId, credentialSessionId, {
-					owner: this.#authStorageConfigOwner,
-				}) === effectiveRowId;
+					switchGeneration && selectedRowId() === effectiveRowId;
 			const oauthRefreshGeneration = this.authStorage.getProviderOAuthRefreshGeneration(descriptor.providerId);
 			const configurationGeneration = this.authStorage.getProviderConfigurationGeneration(
 				descriptor.providerId,
@@ -5558,11 +5568,7 @@ export class ModelRegistry {
 			);
 			// Capture the credential row identity before any async operations so we can detect
 			// selector changes during refresh.
-			const effectiveRowId = this.authStorage.getSelectedOAuthCredentialRowId(
-				descriptor.providerId,
-				credentialSessionId,
-				{ owner: this.#authStorageConfigOwner },
-			);
+			const effectiveRowId = selectedRowId();
 			// For online-if-uncached strategy, never trigger preemptive OAuth refresh.
 			// For other strategies, refresh near-expiry tokens so network discovery proceeds with valid credentials.
 			let refreshOAuth = false;
@@ -5573,11 +5579,14 @@ export class ModelRegistry {
 			) {
 				// Use the same row resolution logic as #peekApiKeyForProvider for expiry check.
 				// This ensures the same row is checked for expiry as will be used for key retrieval.
-				const oauthCred = this.authStorage.getOAuthCredential(descriptor.providerId, credentialSessionId, {
-					owner: this.#authStorageConfigOwner,
-				});
+				const oauthCred =
+					effectiveRowId === undefined
+						? this.authStorage.getOAuthCredential(descriptor.providerId, credentialSessionId, {
+								owner: this.#authStorageConfigOwner,
+							})
+						: this.authStorage.exportSnapshot().credentials.find(row => row.id === effectiveRowId)?.credential;
 				// Refresh if token is already expired or within AuthStorage's 60-second skew window.
-				if (oauthCred && Date.now() + 60_000 >= oauthCred.expires) {
+				if (oauthCred?.type === "oauth" && Date.now() + 60_000 >= oauthCred.expires) {
 					refreshOAuth = true;
 				}
 			}
@@ -5588,6 +5597,7 @@ export class ModelRegistry {
 					(await this.#peekApiKeyForProvider(descriptor.providerId, {
 						credentialSessionId,
 						refreshOAuth,
+						credentialRowId: effectiveRowId,
 					}));
 			} catch (error) {
 				logger.warn("model discovery credential preflight failed", {
@@ -5598,11 +5608,7 @@ export class ModelRegistry {
 			}
 			// After the async peekApiKeyForProvider completes, check if the credential selector changed.
 			// If it did, the discovery result is stale and must be discarded.
-			const currentRowId = this.authStorage.getSelectedOAuthCredentialRowId(
-				descriptor.providerId,
-				credentialSessionId,
-				{ owner: this.#authStorageConfigOwner },
-			);
+			const currentRowId = selectedRowId();
 			const configurationDelta =
 				this.authStorage.getProviderConfigurationGeneration(descriptor.providerId, this.#authStorageConfigOwner) -
 				configurationGeneration;
@@ -5640,7 +5646,9 @@ export class ModelRegistry {
 			if (
 				authGeneration !== undefined &&
 				authGeneration === this.#getProviderEvidenceGeneration(descriptor.providerId, apiKey) &&
-				(isAuthenticated(requestApiKey) || allowsKeylessDiscovery)
+				(isAuthenticated(requestApiKey) ||
+					allowsKeylessDiscovery ||
+					(strategy === "online-if-uncached" && this.authStorage.hasOAuth(descriptor.providerId)))
 			) {
 				options.push({
 					options: descriptor.createModelManagerOptions({
@@ -5670,12 +5678,14 @@ export class ModelRegistry {
 			if (
 				authGeneration !== undefined &&
 				authGeneration === this.#getProviderEvidenceGeneration(descriptor.providerId, apiKeyValue) &&
-				isAuthenticated(key)
+				(isAuthenticated(key) ||
+					(strategy === "online-if-uncached" && this.authStorage.hasOAuth(descriptor.providerId)))
 			) {
-				const projectId = descriptor.resolveProjectId?.(key, apiKeyValue);
+				const projectId = key ? descriptor.resolveProjectId?.(key, apiKeyValue) : undefined;
 				const isCurrentContext = () =>
 					(isCurrentSelection?.() ?? true) &&
-					(!descriptor.resolveProjectId || descriptor.resolveProjectId(key, apiKeyValue) === projectId);
+					(!descriptor.resolveProjectId ||
+						(key ? descriptor.resolveProjectId(key, apiKeyValue) : undefined) === projectId);
 				const managerOptions = descriptor.createOptions(key, projectId);
 				const baseUrl = this.#getProviderBaseUrlForDiscovery(descriptor.providerId) ?? "";
 				options.push({
@@ -5808,7 +5818,8 @@ export class ModelRegistry {
 						: fingerprintDescriptorDiscoveryProvenance(options.providerId, authGeneration, endpoint, projectId);
 				},
 				canPublishCache,
-				...(options.fetchDynamicModels
+				...(options.fetchDynamicModels ||
+				(strategy === "online-if-uncached" && this.authStorage.hasOAuth(options.providerId))
 					? {
 							fetchDynamicModels: async () => {
 								if (!isCurrentDiscovery()) return null;
@@ -8221,6 +8232,7 @@ export class ModelRegistry {
 			refreshOAuth?: boolean;
 			baseUrl?: string;
 			credentialSessionId?: string;
+			credentialRowId?: number;
 		} = {},
 	): Promise<string | undefined> {
 		this.#refreshRotatingConfigApiKey(provider);
@@ -8236,11 +8248,18 @@ export class ModelRegistry {
 			return this.authStorage.getApiKey(provider, options.credentialSessionId, {
 				baseUrl: options.baseUrl,
 				owner: this.#authStorageConfigOwner,
+				...(options.credentialRowId !== undefined
+					? { credentialSelector: { kind: "id" as const, value: String(options.credentialRowId) } }
+					: {}),
 			});
 		}
-		const peekOptions = options.credentialSessionId
-			? { owner: this.#authStorageConfigOwner, sessionId: options.credentialSessionId }
-			: { owner: this.#authStorageConfigOwner };
+		const peekOptions = {
+			owner: this.#authStorageConfigOwner,
+			sessionId: options.credentialSessionId,
+			...(options.credentialRowId !== undefined
+				? { credentialSelector: { kind: "id" as const, value: String(options.credentialRowId) } }
+				: {}),
+		};
 		return options.ignoreCredentiallessFallback
 			? this.authStorage.peekApiKey(provider, peekOptions)
 			: this.#getApiKeyOrNoAuth(provider, () => this.authStorage.peekApiKey(provider, peekOptions));
