@@ -41,6 +41,37 @@ function picker(sessions: SessionInfo[], save: (session: SessionInfo, starred: b
 }
 
 describe("session picker fuzzy matching", () => {
+	it("bounds retained search text even when no sessions match and searches uncached sessions", () => {
+		const sessions = Array.from({ length: 80 }, (_, i) => session(`s${i}`, "x".repeat(20_000)));
+		const { component, selected } = picker(sessions, async () => {});
+		const originalSet = Map.prototype.set;
+		let cache: Map<SessionInfo, { text: string }> | undefined;
+		const set = vi.spyOn(Map.prototype, "set").mockImplementation(function (
+			this: Map<SessionInfo, { text: string }>,
+			key,
+			value,
+		) {
+			if (key === sessions[0] && typeof value?.text === "string") cache = this;
+			return originalSet.call(this, key, value);
+		});
+		try {
+			component.handleInput("missingneedle");
+			expect(cache).toBeDefined();
+			expect(cache!.size).toBeLessThanOrEqual(64);
+			expect([...cache!.values()].reduce((sum, entry) => sum + entry.text.length, 0)).toBeLessThanOrEqual(
+				64 * 65_536,
+			);
+			expect(cache!.has(sessions[79])).toBe(false);
+			sessions[79].title = "uncachedneedle";
+			component.handleInput("\u0015");
+			component.handleInput("uncachedneedle");
+			component.handleInput("\r");
+			expect(selected).toHaveBeenCalledWith(sessions[79].path);
+		} finally {
+			set.mockRestore();
+		}
+	});
+
 	it("does not read off-screen titles before searching", () => {
 		const sessions = Array.from({ length: 20 }, (_, i) => session(`s${i}`, "normal"));
 		const title = vi.fn(() => "x".repeat(1_000_000));

@@ -91,7 +91,7 @@ class SessionList implements Component {
 	readonly #searchInput = new Input();
 	readonly #heldMarkers = new Map<string, string>();
 	#inputFrozen = false;
-	/** Lazy, bounded search text; field snapshots invalidate mutable session metadata. */
+	/** At most 64 entries of 65,536 code units: 4 Mi code units plus bounded field snapshots. */
 	#sessionSearchTextCache = new Map<SessionInfo, { fields: string[]; text: string }>();
 	onSelect?: (session: SessionInfo) => void;
 	onCancel?: () => void;
@@ -141,8 +141,10 @@ class SessionList implements Component {
 		];
 		if (cached && fields.every((field, index) => field === cached.fields[index])) return cached.text;
 		const searchText = fields.filter(Boolean).join(" ");
-		if (searchText.length <= 65_536) this.#sessionSearchTextCache.set(session, { fields, text: searchText });
-		else this.#sessionSearchTextCache.delete(session);
+		// Keep searching the full inventory when the retention budget is exhausted.
+		if (searchText.length <= 65_536 && (cached || this.#sessionSearchTextCache.size < 64)) {
+			this.#sessionSearchTextCache.set(session, { fields, text: searchText });
+		} else this.#sessionSearchTextCache.delete(session);
 		return searchText;
 	}
 
