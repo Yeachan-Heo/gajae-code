@@ -103,9 +103,8 @@ function privateKeyMarkerEnd(text: string, at: number, token: string): number {
 }
 
 /**
- * Find each complete private-key block in one forward pass.
- * An opening banner with no footer later in the text is left unmatched, and the
- * scan stops: nothing after it can close the same block.
+ * Find complete private-key blocks and bounded bodies of unmatched outer openers.
+ * Nested banners must not leave an outer key body exposed when only the inner block closes.
  */
 function findPrivateKeySpansIn(text: string): PrivateKeySpan[] {
 	// Without any footer nothing can pair, so a long run of unclosed banners stays linear.
@@ -135,6 +134,11 @@ function findPrivateKeySpansIn(text: string): PrivateKeySpan[] {
 			spans.push({ start: openers.pop() as number, end: footerEnd });
 		}
 		i = end + PEM_END.length;
+	}
+	for (const begin of openers) {
+		const headerEnd = privateKeyMarkerEnd(text, begin, PEM_BEGIN);
+		const bodyEnd = unpairedPrivateKeyBodyEnd(text, headerEnd);
+		if (bodyEnd > headerEnd) spans.push({ start: begin, end: bodyEnd });
 	}
 	spans.sort((left, right) => left.start - right.start);
 	return spans;

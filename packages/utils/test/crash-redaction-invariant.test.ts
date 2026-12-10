@@ -57,6 +57,12 @@ const UNPAIRED_IN_PROSE = '{code:"PEM example: -----BEGIN RSA PRIVATE KEY-----; 
 const SLACK_TOKEN = ["xoxb", "123456789012", "abcdefghijklmn"].join("-");
 
 export const REDACTION_CORPUS: readonly CorpusEntry[] = [
+	{
+		name: "unmatched outer PEM body before a nested complete block",
+		text: "-----BEGIN RSA PRIVATE KEY-----\nOUTER_BODY_SENTINEL\nNote: keep outer context\n-----BEGIN EC PRIVATE KEY-----\nINNER_BODY_SENTINEL\n-----END EC PRIVATE KEY-----\nNote: keep suffix",
+		secrets: ["OUTER_BODY_SENTINEL", "INNER_BODY_SENTINEL"],
+		survives: ["Note: keep outer context", "Note: keep suffix"],
+	},
 	// This round's leaks: auth continuations, wrapped URIs, container bounds and comments.
 	{
 		name: "auth continuation with token68 padding",

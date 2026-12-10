@@ -54,6 +54,15 @@ function parameterValue(dumped: string, name: string): string | undefined {
 const pem = (kind: string, edge: "BEGIN" | "END") => ["-----", edge, " ", kind, " PRIVATE", " KEY-----"].join("");
 
 describe("formatSessionDumpText credential scrub", () => {
+	it("masks an unmatched outer PEM body without deleting surrounding diagnostics", () => {
+		const content = `${pem("RSA", "BEGIN")}\nOUTER_BODY_SENTINEL\nNote: keep outer context\n${pem("EC", "BEGIN")}\nINNER_BODY_SENTINEL\n${pem("EC", "END")}\nNote: keep suffix`;
+		const dumped = dump([{ role: "user", content, timestamp: 1 }]);
+		expect(dumped).not.toContain("OUTER_BODY_SENTINEL");
+		expect(dumped).not.toContain("INNER_BODY_SENTINEL");
+		expect(dumped).toContain("Note: keep outer context");
+		expect(dumped).toContain("Note: keep suffix");
+	});
+
 	it("removes credential-shaped tokens from session dump text", () => {
 		const dumped = dump(
 			[
