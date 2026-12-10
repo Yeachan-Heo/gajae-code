@@ -720,18 +720,21 @@ export function dispatchControl(
 	// waits for that worker. Correlated steer admission remains deduplicated by
 	// the runtime reconciliation store, independently of this dispatch chain.
 	//
-	// An ask answer is the same kind of feedback: the turn waits for the pending
-	// ask, so an ordered control that waits for the turn (model.set during a run
-	// waits at the session admission boundary) would otherwise hold the chain
-	// while the turn waits for the answer queued behind it. The answer is
-	// addressed by ask id and the pending-ask registry refuses a stale id, so it
-	// needs no ordering against other controls. Unlike turn.steer it does not
-	// wait for a pending replacement barrier: a replacement queued behind that
-	// same control would hold the answer in the same way.
+	// An ask answer or workflow gate resolution is the same kind of feedback: the
+	// turn waits for the pending ask or workflow gate, so an ordered control that
+	// waits for the turn (model.set during a run waits at the session admission
+	// boundary) would otherwise hold the chain while the turn waits for the answer
+	// queued behind it. Each is addressed by request or gate id and the pending-ask
+	// registry / WorkflowGateBroker refuses stale or duplicate ids, so none needs
+	// ordering against other controls. Unlike turn.steer they do not wait for a
+	// pending replacement barrier: a replacement queued behind that same control
+	// would hold the answer in the same way.
 	return row.idempotency === "ordered" &&
 		row.sdkId !== "retry.now" &&
 		row.sdkId !== "turn.steer" &&
-		row.sdkId !== "ask.answer"
+		row.sdkId !== "ask.answer" &&
+		row.sdkId !== "workflow.gate_answer" &&
+		row.sdkId !== "workflow.plan_approve"
 		? serialize(surface, work)
 		: work();
 }
