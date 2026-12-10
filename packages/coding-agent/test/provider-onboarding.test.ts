@@ -3,7 +3,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { clampThinkingLevelForModel, Effort, getSupportedEfforts } from "@gajae-code/ai";
-import { getAgentDbPath, getAgentDir, logger, setAgentDir } from "@gajae-code/utils";
+import { getAgentDbPath, getAgentDir, hookFetch, logger, setAgentDir } from "@gajae-code/utils";
 import { YAML } from "bun";
 import { parseSetupArgs } from "../src/cli/setup-cli";
 import { prepareModelProfileActivation } from "../src/config/model-profile-activation";
@@ -581,6 +581,27 @@ describe("provider onboarding setup core", () => {
 		expect(formatProviderSetupResult(result)).toContain("Models: discovered automatically");
 		expect(provider?.models).toBeUndefined();
 		expect(findProviderPreset("aigrow-gg")?.id).toBe("aigrow");
+	});
+
+	it("keeps discovered AIGROW Claude models on the OpenAI-compatible transport", async () => {
+		const modelsPath = await tempModelsPath();
+		await addApiCompatibleProvider({ preset: "aigrow", apiKey: "test-aigrow-key", modelsPath });
+		const authStorage = await AuthStorage.create(getAgentDbPath());
+		using _hook = hookFetch(input => {
+			if (String(input) === "https://aigrow.gg/v1/models") {
+				return Response.json({ data: [{ id: "claude-haiku-5.5" }, { id: "anthropic/claude-sonnet-5.5" }] });
+			}
+			throw new Error(`Unexpected URL: ${String(input)}`);
+		});
+		try {
+			const registry = new ModelRegistry(authStorage, modelsPath);
+			await registry.refreshProvider("aigrow", "online");
+			for (const id of ["claude-haiku-5.5", "anthropic/claude-sonnet-5.5"]) {
+				expect(registry.find("aigrow", id)?.api).toBe("openai-completions");
+			}
+		} finally {
+			authStorage.close();
+		}
 	});
 
 	it("loads the generated Alibaba Token Plan config into ModelRegistry with per-model routing and exact profile efforts", async () => {
