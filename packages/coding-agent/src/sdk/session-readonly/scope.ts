@@ -632,9 +632,21 @@ function listedCandidate(
  * link count) is therefore refused too: list again right before binding rather
  * than holding a listed candidate.
  */
-export function bindManagedCandidateDigest(candidate: ListedManagedCandidate): ManagedCandidate | undefined {
+export function bindManagedCandidateDigest(
+	candidate: ListedManagedCandidate,
+	expectedScope?: Pick<ManagedScope, "platform" | "canonicalCwd">,
+): ManagedCandidate | undefined {
 	const inspected = inspectCandidate(candidate.path, candidate.provenance);
 	if ("code" in inspected) return undefined;
+	if (expectedScope) {
+		const cwdIdentity = identityFor(inspected.cwd);
+		if (
+			!cwdIdentity.ok ||
+			cwdIdentity.platform !== expectedScope.platform ||
+			cwdIdentity.canonicalPath !== expectedScope.canonicalCwd
+		)
+			return undefined;
+	}
 	const listed = candidate.identity;
 	const current = inspected.identity;
 	if (

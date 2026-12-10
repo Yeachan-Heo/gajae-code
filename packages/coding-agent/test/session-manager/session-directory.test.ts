@@ -1728,6 +1728,31 @@ describe("managed session write protocol", () => {
 		expect(openedPaths.filter(file => file === foreignScopeSource)).toHaveLength(1);
 	});
 
+	it("rejects digest binding when a candidate cwd symlink alias retargets to another workspace", async () => {
+		const { cwd, sessionsRoot, scope } = await fixture();
+		const root = path.dirname(cwd);
+		const otherWorkspace = path.join(root, "workspace-b");
+		const cwdAlias = path.join(root, "workspace-alias");
+		await fs.mkdir(otherWorkspace, { recursive: true });
+		await fs.symlink(cwd, cwdAlias);
+
+		const legacy = legacyDirectory(sessionsRoot, cwd);
+		const source = path.join(legacy, "retargeted-alias.jsonl");
+		await fs.mkdir(legacy, { recursive: true });
+		await fs.writeFile(source, transcript("retargeted-alias", cwdAlias));
+
+		const listed = listManagedCandidates(scope);
+		if (listed.kind !== "complete") throw new Error(listed.message);
+		const candidate = listed.owned.find(entry => entry.path === source);
+		if (!candidate) throw new Error("Missing aliased candidate");
+
+		// Retarget the symlink alias to another valid workspace before digest binding runs.
+		await fs.unlink(cwdAlias);
+		await fs.symlink(otherWorkspace, cwdAlias);
+
+		expect(bindManagedCandidateDigest(candidate, scope)).toBeUndefined();
+	});
+
 	it("does not open receipts-directory entries past the index cap and looks receipts up by name", async () => {
 		const { cwd, sessionsRoot, scope } = await fixture();
 		const legacy = legacyDirectory(sessionsRoot, cwd);

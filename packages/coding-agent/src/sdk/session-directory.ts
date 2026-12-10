@@ -105,7 +105,7 @@ function toListingResult(result: ManagedCandidateListing): ListManagedSessionCan
 	const owned: LogicalSessionCandidate[] = [];
 	const invalid = [...result.invalid];
 	for (const listed of result.owned) {
-		const candidate = bindManagedCandidateDigest(listed);
+		const candidate = bindManagedCandidateDigest(listed, result.scope);
 		if (candidate) {
 			owned.push(toPublicCandidate(candidate));
 			continue;
