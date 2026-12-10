@@ -176,10 +176,19 @@ async function persistStalePinnedSession(
 	savedModel: string,
 	provider = fixture.provider,
 	pinnedRowId = fixture.paidRowId,
+	chain?: string[],
 ): Promise<{ sessionFile: string; credentialScope: string }> {
 	const savedManager = SessionManager.create(fixture.root, path.join(fixture.root, "sessions"));
 	const credentialScope = savedManager.getSessionId();
 	savedManager.appendModelChange(savedModel, "default");
+	if (chain) {
+		savedManager.appendConfiguredModelChain({
+			role: "default",
+			entries: chain,
+			origin: "model_selection",
+			explicitHead: true,
+		});
+	}
 	savedManager.appendCustomEntry("auth-credential-pin", {
 		v: 1,
 		scopeId: credentialScope,
@@ -462,6 +471,100 @@ describe("startup credential pin handoff", () => {
 		}
 	});
 
+	test("a configured pin for a disabled account blocks only that provider (#8012)", async () => {
+		using tempDir = TempDir.createSync("@gjc-startup-pin-config-stale-");
+		const fixture = await createCredentialFixture(tempDir.path());
+		const otherProvider = "startup-key-provider";
+		const otherKey = "fixture-other-provider-key";
+		fixture.modelRegistry.registerProvider(otherProvider, {
+			baseUrl: "https://startup-key.example.test/v1",
+			api: "openai-completions",
+			apiKey: otherKey,
+			models: [
+				{
+					id: "keyed-model",
+					name: "Keyed Model",
+					reasoning: false,
+					input: ["text"],
+					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+					contextWindow: 128_000,
+					maxTokens: 8_192,
+				},
+			],
+		});
+		// The pin lives only in global config; the account it names was disabled later.
+		expect(fixture.authStorage.disableCredentialById(fixture.paidRowId, "oauth refresh failed")).toBe(true);
+		let session: AgentSession | undefined;
+		const requests: string[] = [];
+		using _fetch = hookFetch((_input, init) => {
+			const bearer = new Headers(init?.headers).get("Authorization");
+			if (bearer) requests.push(bearer);
+			return Response.json({ data: [] });
+		});
+		try {
+			const result = await createAgentSession({
+				...sessionOptions(fixture),
+				modelPattern: `${otherProvider}/keyed-model`,
+				startupAuthConfig: snapshot(fixture.provider, `id:${fixture.paidRowId}`),
+				modelRegistryStartupMutation: { owner: "cli-root", onAttempt: () => {} },
+			});
+			session = result.session;
+
+			expect(`${session.model?.provider}/${session.model?.id}`).toBe(`${otherProvider}/keyed-model`);
+			expect(await fixture.modelRegistry.getApiKeyForProvider(otherProvider, session.credentialSessionId)).toBe(
+				otherKey,
+			);
+			// The pinned provider stays blocked rather than retargeting to the other account.
+			expect(fixture.authStorage.hasSessionCredentialUnavailable(fixture.provider, "credential-scope")).toBe(true);
+			expect(
+				await fixture.authStorage.peekApiKey(fixture.provider, {
+					sessionId: session.credentialSessionId,
+					owner: fixture.modelRegistry.getAuthStorageOwner(),
+				}),
+			).toBeUndefined();
+			expect(requests).not.toContain(`Bearer ${fixture.wrongKey}`);
+		} finally {
+			await disposeFixture(fixture, session);
+		}
+	});
+
+	test("a stale configured pin is not retargeted to a stored api_key account through apiKeyEnv (#8012)", async () => {
+		using tempDir = TempDir.createSync("@gjc-startup-pin-config-env-");
+		const fixture = await createCredentialFixture(tempDir.path());
+		const alternateKey = "fixture-alternate-api-key";
+		fixture.authStorage.upsertCredential(fixture.provider, { type: "api_key", key: alternateKey });
+		fixture.authStorage.setConfigApiKey(fixture.provider, "fixture-env-config-key", {
+			envSourced: true,
+			owner: fixture.modelRegistry.getAuthStorageOwner(),
+		});
+		expect(fixture.authStorage.disableCredentialById(fixture.paidRowId, "oauth refresh failed")).toBe(true);
+		let session: AgentSession | undefined;
+		const requests: string[] = [];
+		using _fetch = hookFetch((_input, init) => {
+			const bearer = new Headers(init?.headers).get("Authorization");
+			if (bearer) requests.push(bearer);
+			return Response.json({ data: [] });
+		});
+		try {
+			// Explicit same-provider model: the request path, not model selection, must hold the block.
+			const result = await createAgentSession({
+				...sessionOptions(fixture),
+				startupAuthConfig: snapshot(fixture.provider, `id:${fixture.paidRowId}`),
+				modelRegistryStartupMutation: { owner: "cli-root", onAttempt: () => {} },
+			});
+			session = result.session;
+
+			expect(fixture.authStorage.hasSessionCredentialUnavailable(fixture.provider, "credential-scope")).toBe(true);
+			await expect(fixture.modelRegistry.getApiKeyForProvider(fixture.provider, "credential-scope")).rejects.toThrow(
+				"is unavailable",
+			);
+			expect(requests).not.toContain(`Bearer ${alternateKey}`);
+			expect(requests).not.toContain(`Bearer ${fixture.wrongKey}`);
+		} finally {
+			await disposeFixture(fixture, session);
+		}
+	});
+
 	test("resumes a saved model with a removed pin without selecting the settings default on that provider", async () => {
 		using tempDir = TempDir.createSync("@gjc-startup-pin-saved-resume-");
 		const fixture = await createCredentialFixture(tempDir.path());
@@ -513,6 +616,74 @@ describe("startup credential pin handoff", () => {
 			await disposeFixture(fixture, session);
 		}
 	});
+
+	for (const mode of ["blocked", "runtime", "config", "missing-head", "unpinned-head"] as const) {
+		test(`saved multi-entry chain ${mode === "blocked" ? "does not bypass its unavailable pin" : `handles ${mode}`} before extensions`, async () => {
+			using tempDir = TempDir.createSync("@gjc-startup-pin-chain-");
+			const fixture = await createCredentialFixture(tempDir.path());
+			const head =
+				mode === "unpinned-head"
+					? "unregistered-provider/retired-model"
+					: `${fixture.provider}/${mode === "missing-head" ? "retired-model" : "entitled-model"}`;
+			const fallback = `${testModel.provider}/${testModel.id}`;
+			const resumed = await persistStalePinnedSession(fixture, head, fixture.provider, fixture.paidRowId, [
+				head,
+				fallback,
+			]);
+			fixture.authStorage.setRuntimeApiKey(testModel.provider, "other-provider-key");
+			if (mode === "runtime" || mode === "missing-head")
+				fixture.authStorage.setRuntimeApiKey(fixture.provider, "explicit-key");
+			if (mode === "config")
+				fixture.authStorage.setConfigApiKey(fixture.provider, "explicit-key", {
+					owner: fixture.modelRegistry.getAuthStorageOwner(),
+				});
+			let session: AgentSession | undefined;
+			try {
+				const result = await resumeStalePinnedSession(fixture, resumed, {
+					settings: settingsWithDefault(fallback),
+				});
+				session = result.session;
+				if (mode === "blocked") {
+					expect(session.model).toBeUndefined();
+					expect(result.modelFallbackMessage).toContain("Re-pin a credential or select AUTO explicitly");
+				} else {
+					expect(`${session.model?.provider}/${session.model?.id}`).toBe(
+						mode === "missing-head" || mode === "unpinned-head" ? fallback : head,
+					);
+				}
+				expect(fixture.authStorage.hasSessionCredentialUnavailable(fixture.provider, resumed.credentialScope)).toBe(
+					true,
+				);
+			} finally {
+				await disposeFixture(fixture, session);
+			}
+		});
+	}
+
+	for (const configuredDefault of [true, false]) {
+		test(`does not select another provider for a removed saved pin ${configuredDefault ? "with" : "without"} a settings default`, async () => {
+			using tempDir = TempDir.createSync("@gjc-startup-pin-no-fallback-");
+			const fixture = await createCredentialFixture(tempDir.path());
+			const resumed = await persistStalePinnedSession(fixture, `${fixture.provider}/entitled-model`);
+			fixture.authStorage.setRuntimeApiKey(testModel.provider, "other-provider-key");
+			let session: AgentSession | undefined;
+			try {
+				const result = await resumeStalePinnedSession(fixture, resumed, {
+					settings: configuredDefault
+						? settingsWithDefault(`${testModel.provider}/${testModel.id}`)
+						: Settings.isolated({ "marketplace.autoUpdate": "off" }),
+				});
+				session = result.session;
+				expect(session.model).toBeUndefined();
+				expect(result.modelFallbackMessage).toContain("Re-pin a credential or select AUTO explicitly");
+				expect(fixture.authStorage.hasSessionCredentialUnavailable(fixture.provider, resumed.credentialScope)).toBe(
+					true,
+				);
+			} finally {
+				await disposeFixture(fixture, session);
+			}
+		});
+	}
 
 	test("an explicit credential selector overrides the global paid pin", async () => {
 		using tempDir = TempDir.createSync("@gjc-startup-pin-explicit-");
@@ -663,13 +834,18 @@ describe("startup credential pin handoff", () => {
 				]);
 				const latePaidRow = fixture.authStorage.listCredentialInventory(lateProvider)[1];
 				if (!latePaidRow) throw new Error("Expected late provider credential rows");
+				const lateHead = `${lateProvider}/late-model`;
+				const fallback = `${testModel.provider}/${testModel.id}`;
 				const resumed = await persistStalePinnedSession(
 					fixture,
-					`${lateProvider}/late-model`,
+					lateHead,
 					lateProvider,
 					latePaidRow.id,
+					withRuntimeKey ? undefined : [lateHead, fallback],
 				);
 				if (withRuntimeKey) fixture.authStorage.setRuntimeApiKey(lateProvider, runtimeKey);
+				else fixture.authStorage.setRuntimeApiKey(testModel.provider, "other-provider-key");
+				let extensionLoaded = false;
 				let session: AgentSession | undefined;
 				try {
 					// The unresolvable default leaves the post-extension retry as the only restore path.
@@ -677,6 +853,7 @@ describe("startup credential pin handoff", () => {
 						settings: settingsWithDefault(`${fixture.provider}/missing-model`),
 						extensions: [
 							pi => {
+								extensionLoaded = true;
 								pi.registerProvider(lateProvider, {
 									baseUrl: "https://late-pin.example.test/v1",
 									api: "openai-completions",
@@ -705,12 +882,13 @@ describe("startup credential pin handoff", () => {
 						],
 					});
 					session = result.session;
+					expect(extensionLoaded).toBe(true);
 					if (withRuntimeKey) {
 						expect(`${session.model?.provider}/${session.model?.id}`).toBe(`${lateProvider}/late-model`);
 						expect(result.modelFallbackMessage).toBeUndefined();
 					} else {
 						expect(session.model).toBeUndefined();
-						expect(result.modelFallbackMessage).toContain(`Could not restore model ${lateProvider}/late-model`);
+						expect(result.modelFallbackMessage).toContain("Re-pin a credential or select AUTO explicitly");
 						expect(
 							await fixture.authStorage.peekApiKey(lateProvider, {
 								sessionId: resumed.credentialScope,

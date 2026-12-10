@@ -21,7 +21,74 @@ import {
 	exactReplaceRetained,
 	exactRestore,
 	type NativeExactFileIdentity,
+	type NativeExactUnlinkResult,
 } from "@gajae-code/natives";
+
+function quotePowerShellLiteral(value: string): string {
+	return `'${value.replace(/['‘’‚‛]/g, "$&$&")}'`;
+}
+
+/**
+ * PowerShell that removes, from `directory`'s DACL, exactly the ACEs the native check rejects: allow
+ * ACEs carrying a write-capable right (`EXECUTABLE_WRITE_CAPABLE_MASK` in path_identity.rs) for anyone
+ * but SYSTEM, Administrators and the current user. Every other ACE is kept. icacls cannot do this: it
+ * cannot name a SID that does not map to an account (exit 1332), and the native check reports only the
+ * first unsafe ACE. Inheritance is first converted to explicit ACEs and persisted, so the unsafe ones
+ * can be removed whether they were inherited or set on the directory itself; files inside then
+ * re-inherit the cleaned DACL. A volume root is refused, since it is not GJC's directory to rewrite.
+ * The returned text opens a `try` block that the caller closes.
+ */
+function inheritedAceRemedy(directory: string): string {
+	const read =
+		"if ($PSVersionTable.PSVersion.Major -ge 6) { [IO.FileSystemAclExtensions]::GetAccessControl([IO.DirectoryInfo]$d) } else { [IO.Directory]::GetAccessControl($d) }";
+	const write =
+		"if ($PSVersionTable.PSVersion.Major -ge 6) { [IO.FileSystemAclExtensions]::SetAccessControl([IO.DirectoryInfo]$d, $acl) } else { [IO.Directory]::SetAccessControl($d, $acl) }";
+	return `try { $d = ${quotePowerShellLiteral(directory)}; if ([IO.Path]::GetPathRoot($d).TrimEnd('\\') -eq $d.TrimEnd('\\')) { throw "Refusing to change the permissions of the volume root $d. Install gjc into a dedicated directory (GJC_INSTALL_DIR) instead." }; $trusted = @('S-1-5-18', 'S-1-5-32-544', [Security.Principal.WindowsIdentity]::GetCurrent().User.Value); $acl = ${read}; $acl.SetAccessRuleProtection($true, $true); ${write}; $acl = ${read}; foreach ($rule in @($acl.GetAccessRules($true, $false, [Security.Principal.SecurityIdentifier]))) { if ($rule.AccessControlType -eq 'Allow' -and ([long][int]$rule.FileSystemRights -band 0x520D0156) -and $trusted -notcontains $rule.IdentityReference.Value) { [void]$acl.RemoveAccessRuleSpecific($rule) } }; ${write}`;
+}
+
+export class InstallationAclPresentError extends Error {
+	readonly code = "acl_present";
+
+	constructor(
+		readonly targetPath: string,
+		readonly sourcePath: string,
+		readonly detail: Pick<NativeExactUnlinkResult, "aclFailurePrincipal" | "aclFailureInherited" | "aclFailureSide">,
+		retryAfterRemediation = true,
+	) {
+		const principal = detail.aclFailurePrincipal;
+		const inherited = detail.aclFailureInherited;
+		const side = detail.aclFailureSide;
+		// The native check validates the source before the destination; remediate the object it rejected.
+		const rejectedPath = side === "source" ? sourcePath : targetPath;
+		const parent = path.win32.isAbsolute(rejectedPath)
+			? path.win32.dirname(rejectedPath)
+			: path.dirname(rejectedPath);
+
+		let message = "acl_present";
+		if (principal && typeof inherited === "boolean") {
+			const sideLabel = side === "source" ? ` on the source file ${sourcePath}` : side ? ` on the ${side} file` : "";
+			const retry = retryAfterRemediation ? "; if ($?) { gjc update }" : "";
+
+			if (inherited) {
+				const update = retryAfterRemediation ? "; gjc update" : "";
+				message = `acl_present during exact replacement of ${targetPath}: ACE for "${principal}" is inherited from a parent directory${sideLabel}. Run in PowerShell: ${inheritedAceRemedy(parent)}${update} } catch { Write-Error $_ }`;
+			} else if (principal.startsWith("S-1-")) {
+				// An unmapped SID cannot be removed through icacls; the .NET ACL API removes it by SID. The
+				// setter differs between Windows PowerShell (.NET Framework) and PowerShell 7 (.NET), and
+				// Set-Acl is avoided because its module fails to autoload when one edition starts the other.
+				// try/catch keeps gjc update from running unless every step succeeded.
+				const update = retryAfterRemediation ? "; gjc update" : "";
+				message = `acl_present during exact replacement of ${targetPath}: ACE for "${principal}" is explicitly set${sideLabel}. Run in PowerShell: try { $f = ${quotePowerShellLiteral(rejectedPath)}; $acl = [Security.AccessControl.FileSecurity]::new($f, 'Access'); $acl.PurgeAccessRules([Security.Principal.SecurityIdentifier]${quotePowerShellLiteral(principal)}); if ($PSVersionTable.PSVersion.Major -ge 6) { [IO.FileSystemAclExtensions]::SetAccessControl([IO.FileInfo]$f, $acl) } else { [IO.File]::SetAccessControl($f, $acl) }${update} } catch { Write-Error $_ }`;
+			} else {
+				const icaclsPrincipal = quotePowerShellLiteral(principal);
+				message = `acl_present during exact replacement of ${targetPath}: ACE for "${principal}" is explicitly set${sideLabel}. Run in PowerShell: icacls ${quotePowerShellLiteral(rejectedPath)} /remove ${icaclsPrincipal}${retry}`;
+			}
+		}
+
+		super(message);
+		this.name = "InstallationAclPresentError";
+	}
+}
 
 export type ActivationPhase = "staged" | "published" | "verified" | "pending_activation" | "rolled_back" | "uncertain";
 
@@ -484,7 +551,10 @@ export async function updateActivationRecordFile(
 		toNativeIdentity(source.identity),
 		toNativeIdentity(expectedIdentity),
 	);
-	if (!replaced.ok) throw new Error("activation_record_compare_and_swap_failed");
+	if (!replaced.ok) {
+		if (replaced.code === "acl_present") throw new InstallationAclPresentError(recordPath, tempPath, replaced);
+		throw new Error("activation_record_compare_and_swap_failed");
+	}
 	return source.identity;
 }
 
@@ -506,6 +576,8 @@ export interface ReconcileResult {
 	readonly reason?: string;
 	/** Present only for a pre-mutation Windows exact-replacement failure. */
 	readonly windowsErrorCode?: string;
+	readonly aclFailurePrincipal?: string;
+	readonly aclFailureInherited?: boolean;
 	readonly detachedPath?: string;
 	readonly retainedSuccessorPath?: string;
 	readonly retainedPlaceholderPath?: string;
@@ -676,6 +748,13 @@ export async function reconcileActivationRecord(
 				status: "conflict",
 				record,
 				reason: result.code ?? "activation_promotion_failed",
+				...(result.code === "acl_present"
+					? {
+							aclFailurePrincipal: result.aclFailurePrincipal,
+							aclFailureInherited: result.aclFailureInherited,
+							aclFailureSide: result.aclFailureSide,
+						}
+					: {}),
 				...(result.windowsErrorCode ? { windowsErrorCode: result.windowsErrorCode } : {}),
 				...(result.detachedPath !== undefined ? { detachedPath: result.detachedPath } : {}),
 				...(result.retainedSuccessorPath !== undefined

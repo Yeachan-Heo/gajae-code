@@ -138,7 +138,7 @@ If any remain, schema is incompatible.
 
 ## 4) Practical provider mapping
 
-- **OpenAI-compatible strict paths** (`openai-completions`, `openai-responses`, `openai-code-responses`):
+- **OpenAI-compatible strict paths** (`openai-completions`, `openai-responses`, `openai-codex-responses`):
   - Use `adaptSchemaForStrict`.
   - Emit `strict: true` only when effective strict enforcement succeeded.
 
@@ -158,7 +158,3 @@ When adding/changing provider adapters:
 2. Any new normalization rule MUST include regression tests under `packages/ai/test`.
 3. Never bypass adapter helpers (`adaptSchemaForStrict`, `normalizeSchemaForGoogle`, `normalizeSchemaForCCA`, `normalizeSchemaForMCP`) in provider code.
 4. If a provider rejects schema with partial support, prefer deterministic per-tool fallback over request-wide failure.
-
-## 6) Gemini CLI / Antigravity CCA parity
-
-The Gemini CLI / Antigravity Anthropic model path MUST run the same full `normalizeSchemaForCCA` pipeline as the shared Google Anthropic path. It MUST NOT call only the first keyword-stripping pass, because that leaves object combiners, nullable unions, residual combiners, and fallback gating inconsistent between transports.

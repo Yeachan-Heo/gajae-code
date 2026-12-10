@@ -23,7 +23,7 @@ A server is loaded at startup when all of the following hold:
 
 - the server is not marked `enabled: false`;
 - the server name is not in the `disabledServers` list of either native config scope (`<agent dir>/mcp.json` or `./.gjc/mcp.json`);
-- the server is not marked `autoload: false` (autoload defaults to true; `autoload: false` keeps a server stored but unloaded at startup — flip the flag and start a new session to load it);
+- the server is not marked `autoload: false` (autoload defaults to true; `autoload: false` keeps a server stored but unloaded at startup — flip the flag and start a new session, or use `/mcp connect <name>` from an eligible interactive session);
 - project-scope HTTP and SSE servers load by default. A project stdio server is spawned only when the user config sets `mcp.enableProjectConfig` to true. A project settings file cannot set that flag. Setting it to false in the user config disables every project-scope source.
 
 Conventional discovery logs a structured `Skipping MCP autoload registration`
@@ -67,20 +67,30 @@ mcp:
 
 ## Public slash-command boundary
 
-The ordinary interactive TUI and ACP slash-command surfaces intentionally do not
-register a top-level `/mcp` command. On those surfaces `/mcp test`, `/mcp reauth`,
-`/mcp reconnect`, and `/mcp reload` are not supported user-input entry points.
-Use `gjc mcp add`, `gjc mcp list`, or `gjc mcp remove` to manage stored
-registrations and start a new session.
+Ordinary interactive sessions without the MCP session-control capability, and all
+ACP sessions, do not register a top-level `/mcp` command. On those surfaces
+`/mcp test`, `/mcp reauth`, `/mcp reconnect`, and `/mcp reload` are not
+supported user-input entry points. Use `gjc mcp add`, `gjc mcp list`, or
+`gjc mcp remove` to manage stored registrations and start a new session.
+
+A conventional interactive root session with the capability exposes
+`/mcp status`, `/mcp list`, `/mcp connect <name>`, `/mcp disconnect <name>`,
+and `/mcp reconnect <name>`. It controls only servers declared in the native
+GJC user or project `.gjc` `mcp.json` files, subject to the same startup gates:
+`enabled: false`, `disabledServers`, and unapproved project stdio servers are
+refused. These controls are runtime-only and never write `mcp.json`; `/new` and
+session switches restore the startup policy. They are unavailable in ACP, print
+modes, SDK sessions, and subagents.
 
 An interactive session started with exact-file `--mcp-config` is the exception:
 it exposes the session-scoped `/mcp` status and control command for the servers
 in that exact config, including `/mcp suspend <name>`, `/mcp resume <name>`, and
-`/mcp reconnect <name>`. `--mcp-config` and the SDK's `mcpConfigPath` are
-explicit connection-consumer entry points for a trusted config; they do not
-initiate MCP OAuth authorization. Existing credentials bound through `auth` may
-be refreshed by the runtime, but there is no public MCP OAuth authorization or
-reauthorization entry path, and no `/mcp reload` contract.
+`/mcp reconnect <name>`; `--mcp-config` keeps that exact surface.
+`--mcp-config` and the SDK's `mcpConfigPath` are explicit connection-consumer
+entry points for a trusted config; they do not initiate MCP OAuth authorization.
+Existing credentials bound through `auth` may be refreshed by the runtime, but
+there is no public MCP OAuth authorization or reauthorization entry path, and no
+`/mcp reload` contract.
 
 ## Subagents and lifecycle
 
@@ -119,7 +129,7 @@ A caller can opt one top-level standalone session into one trusted config file i
 gjc --mcp-config /absolute/path/to/mcp.json
 ```
 
-The path must be absolute and identify a regular file directly; symbolic links and other indirection are rejected. GJC reads the file through one open handle and rejects it if the path, file identity, size, or modification metadata changes during the read. Exact-file mode **replaces** conventional autoload: it exposes only that file's MCP tools and does not overlay `.gjc/mcp.json` registrations from either scope. GJC owns the server processes for that session. It does not load server prompts, resources, instructions, sampling, or other config files. Expected read, parse, validation, and connection failures emit one sanitized warning and continue. Unexpected errors and final-catalog tool-name collisions clean up and abort startup.
+The path must be absolute and identify a regular file directly; symbolic links and other indirection are rejected, including a linked directory anywhere in the path (on macOS, `/tmp` and `$TMPDIR` are links: pass the resolved `/private/...` path, e.g. from `realpath`). When the path goes through a link, the CLI prints a warning naming the link; it does not follow the link or show its target. GJC reads the file through one open handle and rejects it if the path, file identity, size, or modification metadata changes during the read. Exact-file mode **replaces** conventional autoload: it exposes only that file's MCP tools and does not overlay `.gjc/mcp.json` registrations from either scope. GJC owns the server processes for that session. It does not load server prompts, resources, instructions, sampling, or other config files. Expected read, parse, validation, and connection failures emit one sanitized warning and continue. Unexpected errors and final-catalog tool-name collisions clean up and abort startup.
 
 There is no public MCP config reload while the session runs; edit the config and start a new session. There is no subagent inheritance of exact-file tools beyond the parent session's exposed catalog.
 
@@ -170,11 +180,16 @@ Sem is a project-scope **stdio** server, so GJC spawns it only when the user
 config opts in. A project settings file cannot grant that flag; set it in the
 user config (`~/.gjc/agent/config.yml`, or the active agent directory). This is
 a global setting that covers every checkout, so restore it after the example.
-First, record whether the setting was previously set:
+First, record whether the setting was previously set. `gjc config get` cannot
+tell you: it prints the schema default `false` when the key is absent, and an
+absent key behaves differently from an explicit `false`. Check the user config
+file itself instead:
 
 ```bash
-# Note the prior value (output is empty if unset, 'true' or 'false' if set).
-gjc config get mcp.enableProjectConfig
+# Record the prior state: no match means the key is unset.
+# Note: GJC_CODING_AGENT_DIR may select a non-default agent directory.
+AGENT_DIR=$(gjc config path)
+grep -n 'enableProjectConfig' "$AGENT_DIR/config.yml"
 # Enable project stdio servers for this example.
 gjc config set mcp.enableProjectConfig true
 ```
@@ -212,21 +227,28 @@ checkout you open, not just this repository or Sem. Setting it to `false` is not
 the equivalent of leaving it alone — `false` disables *every* project-scope MCP
 source, including project HTTP and SSE servers that load by default.
 
-After the example, restore the setting to its prior state. If you recorded that
-it was unset (empty output), you can simply leave it unset by not setting it
-again in future sessions. If you recorded a prior value, restore it:
+After the example, restore the setting to its prior state. Do one of the
+following based on what you recorded:
 
-```bash
-# Restore to the prior value you recorded (e.g., 'true' or 'false').
-gjc config set mcp.enableProjectConfig <prior-value>
-```
+- **If the key was unset**:
+  Get the active agent directory with `AGENT_DIR=$(gjc config path)`, then
+  edit `$AGENT_DIR/config.yml` and delete the `enableProjectConfig` entry
+  that the example added (remove the `mcp:` section too if it becomes empty).
+  There is no `gjc config unset` command. Unset keeps non-stdio project MCP
+  servers loading but does not approve project stdio servers.
+
+- **If the key was set** (`true` or `false`):
+  ```bash
+  # Restore to that value.
+  gjc config set mcp.enableProjectConfig <prior-value>
+  ```
 
 **Important:** The `gjc config reset` command is not the correct cleanup. The
 setting has a schema default of `false`, so `reset` writes an explicit `false`
 value, which disables every project-scope MCP source everywhere (including
 project HTTP and SSE servers that load by default), not the desired unset
-behavior. Always restore to the prior value you recorded, or leave it unset
-if it was previously unset.
+behavior. Always explicitly restore to the prior value you recorded, or remove
+the key if it was previously unset.
 
 ### Optional: preview overlapping branch changes with Weave
 

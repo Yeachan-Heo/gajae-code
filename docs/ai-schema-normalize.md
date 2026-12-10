@@ -6,8 +6,8 @@ before tools are sent on the wire. All walkers live in
 `packages/ai/src/utils/schema/CONSTRAINTS.md`.
 
 There is no separate `strict-mode.ts` module any more — OpenAI strict-mode
-sanitization, OpenAI Responses `oneOf` rewriting, Google/Vertex/Gemini-CLI
-sanitization, Cloud Code Assist Anthropic sanitization, and MCP sanitization all
+sanitization, OpenAI Responses `oneOf` rewriting, Google/Vertex sanitization,
+Cloud Code Assist Anthropic sanitization, and MCP sanitization all
 share the same option-driven walk.
 
 ## Entry points
@@ -45,7 +45,7 @@ Removed in the unified-flow refactor:
 
 | Provider transport(s)                                                | Dispatcher                                   |
 | -------------------------------------------------------------------- | -------------------------------------------- |
-| `openai-completions`, `openai-responses`, `openai-code-responses`   | `adaptSchemaForStrict` (sanitize + enforce)  |
+| `openai-completions`, `openai-responses`, `openai-codex-responses`   | `adaptSchemaForStrict` (sanitize + enforce)  |
 | `openai-responses` family (`oneOf` → `anyOf` only)                   | `normalizeSchemaForOpenAIResponses`          |
 | `google-generative-ai`, `google-vertex`, Gemini CLI                  | `normalizeSchemaForGoogle`                   |
 | Cloud Code Assist Anthropic (Antigravity + GCA, `anthropic-model-*` model ids)   | `normalizeSchemaForCCA`                      |

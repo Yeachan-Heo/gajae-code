@@ -33,11 +33,11 @@ import {
 } from "../utils/idle-iterator";
 import type { BedrockOptions } from "./amazon-bedrock";
 import type { AnthropicOptions } from "./anthropic";
+import type { AntigravityAcpOptions } from "./antigravity-acp";
 import type { AzureOpenAIResponsesOptions } from "./azure-openai-responses";
 import type { CursorOptions } from "./cursor";
 import type { DevinAcpOptions } from "./devin-acp";
 import type { GoogleOptions } from "./google";
-import type { GoogleGeminiCliOptions } from "./google-gemini-cli";
 import type { GoogleVertexOptions } from "./google-vertex";
 import type { KiroCodeWhispererOptions } from "./kiro-codewhisperer";
 import type { OllamaChatOptions } from "./ollama";
@@ -89,14 +89,6 @@ interface GoogleProviderModule {
 		model: Model<"google-generative-ai">,
 		context: Context,
 		options: GoogleOptions,
-	) => AssistantMessageEventStream;
-}
-
-interface GoogleGeminiCliProviderModule {
-	streamGoogleGeminiCli: (
-		model: Model<"google-gemini-cli">,
-		context: Context,
-		options: GoogleGeminiCliOptions,
 	) => AssistantMessageEventStream;
 }
 
@@ -156,6 +148,14 @@ interface DevinAcpProviderModule {
 	) => AssistantMessageEventStream;
 }
 
+interface AntigravityAcpProviderModule {
+	streamAntigravityAcp: (
+		model: Model<"antigravity-acp">,
+		context: Context,
+		options: AntigravityAcpOptions,
+	) => AssistantMessageEventStream;
+}
+
 interface BedrockProviderModule {
 	streamBedrock: (
 		model: Model<"bedrock-converse-stream">,
@@ -179,7 +179,6 @@ interface KiroCodeWhispererProviderModule {
 let anthropicProviderModulePromise: Promise<LazyProviderModule<"anthropic-messages">> | undefined;
 let azureOpenAIResponsesProviderModulePromise: Promise<LazyProviderModule<"azure-openai-responses">> | undefined;
 let googleProviderModulePromise: Promise<LazyProviderModule<"google-generative-ai">> | undefined;
-let googleGeminiCliProviderModulePromise: Promise<LazyProviderModule<"google-gemini-cli">> | undefined;
 let googleVertexProviderModulePromise: Promise<LazyProviderModule<"google-vertex">> | undefined;
 let openAICodexResponsesProviderModulePromise: Promise<LazyProviderModule<"openai-codex-responses">> | undefined;
 let openAICompletionsProviderModulePromise: Promise<LazyProviderModule<"openai-completions">> | undefined;
@@ -187,6 +186,7 @@ let openAIResponsesProviderModulePromise: Promise<LazyProviderModule<"openai-res
 let ollamaProviderModulePromise: Promise<LazyProviderModule<"ollama-chat">> | undefined;
 let cursorProviderModulePromise: Promise<LazyProviderModule<"cursor-agent">> | undefined;
 let devinAcpProviderModulePromise: Promise<LazyProviderModule<"devin-acp">> | undefined;
+let antigravityAcpProviderModulePromise: Promise<LazyProviderModule<"antigravity-acp">> | undefined;
 let bedrockProviderModuleOverride: LazyProviderModule<"bedrock-converse-stream"> | undefined;
 let kiroCodeWhispererProviderModulePromise: Promise<LazyProviderModule<"kiro-codewhisperer-stream">> | undefined;
 let bedrockProviderModulePromise: Promise<LazyProviderModule<"bedrock-converse-stream">> | undefined;
@@ -227,19 +227,6 @@ interface LazyStreamLimits {
 
 const PROVIDER_OWNED_STREAM_WATCHDOG: LazyStreamLimits = {
 	providerOwnsWatchdog: true,
-};
-
-/**
- * Cloud Code Assist (google-gemini-cli / google-antigravity) routinely takes
- * longer than the global 100s default to emit its first SSE event when serving
- * the heavier Gemini 3.x Pro tiers at high thinking levels. Bump the first-event
- * floor to five minutes so duke et al. stop seeing spurious "stream timed out
- * while waiting for the first event" aborts on legitimate cold reasoning starts.
- * The steady-state idle watchdog stays on the global default since the upstream
- * emits thinking tokens frequently once it gets going.
- */
-const GOOGLE_GEMINI_CLI_LAZY_STREAM_LIMITS: LazyStreamLimits = {
-	defaultFirstEventTimeoutMs: 300_000,
 };
 
 /**
@@ -342,37 +329,10 @@ function createLazyLoadErrorMessage<TApi extends Api>(
 	model: Model<TApi>,
 	error: unknown,
 	stopReason: Extract<AssistantMessage["stopReason"], "aborted" | "error"> = "error",
-	source?: AsyncIterable<AssistantMessageEvent>,
+	_source?: AsyncIterable<AssistantMessageEvent>,
 ): AssistantMessage {
 	const transportFailure = transportFailureFacts(error);
-	const carriedDiagnostics =
-		source && typeof source === "object"
-			? (source as { googleGeminiCliDiagnostics?: AssistantMessage["googleGeminiCliDiagnostics"] })
-					.googleGeminiCliDiagnostics
-			: undefined;
-	const diagnostics =
-		carriedDiagnostics ??
-		(error instanceof FirstEventTimeoutError
-			? (
-					error as FirstEventTimeoutError & {
-						googleGeminiCliDiagnostics?: AssistantMessage["googleGeminiCliDiagnostics"];
-					}
-				).googleGeminiCliDiagnostics
-			: undefined);
-	if (diagnostics && typeof error === "object" && error !== null) {
-		const timeoutFacts = error as {
-			firstEventTimeoutMs?: unknown;
-			firstEventTimeoutSource?: unknown;
-		};
-		if (typeof timeoutFacts.firstEventTimeoutMs === "number") {
-			diagnostics.firstEventTimeoutMs = timeoutFacts.firstEventTimeoutMs;
-		}
-		if (typeof timeoutFacts.firstEventTimeoutSource === "string") {
-			diagnostics.firstEventTimeoutSource = timeoutFacts.firstEventTimeoutSource as NonNullable<
-				AssistantMessage["googleGeminiCliDiagnostics"]
-			>["firstEventTimeoutSource"];
-		}
-	}
+
 	return {
 		role: "assistant",
 		content: [],
@@ -391,7 +351,6 @@ function createLazyLoadErrorMessage<TApi extends Api>(
 		errorMessage:
 			stopReason === "aborted" ? "Request was aborted" : error instanceof Error ? error.message : String(error),
 		...(transportFailure ? { transportFailure } : {}),
-		...(diagnostics ? { googleGeminiCliDiagnostics: diagnostics } : {}),
 		timestamp: Date.now(),
 	};
 }
@@ -461,14 +420,6 @@ function loadGoogleProviderModule(): Promise<LazyProviderModule<"google-generati
 	return googleProviderModulePromise;
 }
 
-function loadGoogleGeminiCliProviderModule(): Promise<LazyProviderModule<"google-gemini-cli">> {
-	googleGeminiCliProviderModulePromise ||= Promise.resolve().then(() => {
-		const provider = require("./google-gemini-cli") as GoogleGeminiCliProviderModule;
-		return { stream: provider.streamGoogleGeminiCli };
-	});
-	return googleGeminiCliProviderModulePromise;
-}
-
 function loadGoogleVertexProviderModule(): Promise<LazyProviderModule<"google-vertex">> {
 	googleVertexProviderModulePromise ||= Promise.resolve().then(() => {
 		const provider = require("./google-vertex") as GoogleVertexProviderModule;
@@ -525,6 +476,14 @@ function loadDevinAcpProviderModule(): Promise<LazyProviderModule<"devin-acp">> 
 	return devinAcpProviderModulePromise;
 }
 
+function loadAntigravityAcpProviderModule(): Promise<LazyProviderModule<"antigravity-acp">> {
+	antigravityAcpProviderModulePromise ||= Promise.resolve().then(() => {
+		const provider = require("./antigravity-acp") as AntigravityAcpProviderModule;
+		return { stream: provider.streamAntigravityAcp };
+	});
+	return antigravityAcpProviderModulePromise;
+}
+
 function loadBedrockProviderModule(): Promise<LazyProviderModule<"bedrock-converse-stream">> {
 	if (bedrockProviderModuleOverride) {
 		return Promise.resolve(bedrockProviderModuleOverride);
@@ -551,7 +510,6 @@ export const PROVIDER_RUNTIME_DESCRIPTORS: readonly ProviderRuntimeDescriptor<Ap
 	{ api: "anthropic-messages", load: loadAnthropicProviderModule },
 	{ api: "azure-openai-responses", load: loadAzureOpenAIResponsesProviderModule },
 	{ api: "google-generative-ai", load: loadGoogleProviderModule },
-	{ api: "google-gemini-cli", load: loadGoogleGeminiCliProviderModule },
 	{ api: "google-vertex", load: loadGoogleVertexProviderModule },
 	{ api: "openai-codex-responses", load: loadOpenAICodexResponsesProviderModule },
 	{ api: "openai-completions", load: loadOpenAICompletionsProviderModule },
@@ -559,6 +517,7 @@ export const PROVIDER_RUNTIME_DESCRIPTORS: readonly ProviderRuntimeDescriptor<Ap
 	{ api: "ollama-chat", load: loadOllamaProviderModule },
 	{ api: "cursor-agent", load: loadCursorProviderModule },
 	{ api: "devin-acp", load: loadDevinAcpProviderModule },
+	{ api: "antigravity-acp", load: loadAntigravityAcpProviderModule },
 	{ api: "kiro-codewhisperer-stream", load: loadKiroCodeWhispererProviderModule },
 	{ api: "bedrock-converse-stream", load: loadBedrockProviderModule },
 ] as readonly ErasedProviderRuntimeDescriptor[];
@@ -587,10 +546,7 @@ export const streamAzureOpenAIResponses = createLazyStream(
 	PROVIDER_OWNED_STREAM_WATCHDOG,
 );
 export const streamGoogle = createLazyStream(loadGoogleProviderModule);
-export const streamGoogleGeminiCli = createLazyStream(
-	loadGoogleGeminiCliProviderModule,
-	GOOGLE_GEMINI_CLI_LAZY_STREAM_LIMITS,
-);
+
 export const streamGoogleVertex = createLazyStream(loadGoogleVertexProviderModule);
 export const streamOpenAICodexResponses = createLazyStream(
 	loadOpenAICodexResponsesProviderModule,
@@ -606,6 +562,7 @@ export const streamOpenAIResponses = createLazyStream(
 );
 export const streamCursor = createLazyStream(loadCursorProviderModule, PROVIDER_OWNED_STREAM_WATCHDOG);
 export const streamDevinAcp = createLazyStream(loadDevinAcpProviderModule, PROVIDER_OWNED_STREAM_WATCHDOG);
+export const streamAntigravityAcp = createLazyStream(loadAntigravityAcpProviderModule, PROVIDER_OWNED_STREAM_WATCHDOG);
 export const streamOllama = createLazyStream(loadOllamaProviderModule);
 
 export const streamBedrock = createLazyStream(loadBedrockProviderModule);

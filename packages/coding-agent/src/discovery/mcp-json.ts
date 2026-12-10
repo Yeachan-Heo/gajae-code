@@ -9,7 +9,7 @@
 import * as fs from "node:fs";
 import * as fsPromises from "node:fs/promises";
 import * as path from "node:path";
-import { logger, tryParseJson } from "@gajae-code/utils";
+import { isRecord, logger, sanitizeDisplayLine, tryParseJson } from "@gajae-code/utils";
 import { registerProvider } from "../capability";
 import { type ReadFileOptions, readFile } from "../capability/fs";
 import { type MCPServer, mcpCapability } from "../capability/mcp";
@@ -60,9 +60,6 @@ interface MCPConfigFile {
 }
 export interface MCPJsonLoadResult extends LoadResult<MCPServer> {
 	disabledServers: string[];
-}
-function isRecord(value: unknown): value is Record<string, unknown> {
-	return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 function isStringArray(value: unknown): value is string[] {
 	return Array.isArray(value) && value.every(item => typeof item === "string");
@@ -292,6 +289,45 @@ function exactMCPConfigFileState(stat: fs.BigIntStats): ExactMCPConfigFileState 
 function exactMCPConfigDirectoryIdentity(stat: fs.BigIntStats): ExactMCPConfigIdentity | null {
 	if (stat.isSymbolicLink() || !stat.isDirectory()) return null;
 	return exactMCPConfigIdentity(stat);
+}
+
+/**
+ * First symbolic-link (or junction) component of an exact-file MCP config path.
+ * The exact-file reader rejects such paths with a deliberately generic warning;
+ * this is only for the CLI to tell the operator which component to resolve
+ * (macOS `/tmp` and `$TMPDIR` are links). Like the reader it only `lstat`s and
+ * stops at the link: it never follows it (no `realpath`, `stat` or `readlink`),
+ * since on Windows a link can target a remote UNC share. A missing component or
+ * failed `lstat` returns undefined and is left to the reader.
+ */
+export async function findExactMCPConfigPathSymlink(filePath: string): Promise<string | undefined> {
+	if (!path.isAbsolute(filePath)) return undefined;
+	const root = path.parse(filePath).root;
+	const components = filePath
+		.slice(root.length)
+		.split(process.platform === "win32" ? /[\\/]+/ : path.sep)
+		.filter(component => component.length > 0);
+	let componentPath = root;
+	for (const component of components) {
+		componentPath = path.join(componentPath, component);
+		let stat: fs.Stats;
+		try {
+			stat = await fsPromises.lstat(componentPath);
+		} catch {
+			return undefined;
+		}
+		if (stat.isSymbolicLink()) return componentPath;
+	}
+	return undefined;
+}
+
+/**
+ * One-line CLI warning for {@link findExactMCPConfigPathSymlink}. The link path
+ * comes from the filesystem, so terminal controls are stripped before it reaches
+ * stderr. The link's target is deliberately not resolved or shown.
+ */
+export function formatExactMCPConfigSymlinkWarning(link: string): string {
+	return `--mcp-config path goes through a symbolic link (${sanitizeDisplayLine(link)}), which exact-file MCP config rejects; pass the path with links resolved (for example from \`realpath\`)`;
 }
 
 async function exactMCPConfigPathState(filePath: string): Promise<ExactMCPConfigPathState | null> {

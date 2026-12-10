@@ -5,6 +5,7 @@ import { scheduler } from "node:timers/promises";
 import { Agent, AgentBusyError } from "@gajae-code/agent-core";
 import type { AssistantMessage } from "@gajae-code/ai";
 import { getBundledModel } from "@gajae-code/ai/models";
+import { createMockModel, type MockHandler, type MockResponse } from "@gajae-code/ai/providers/mock";
 import { ModelRegistry } from "@gajae-code/coding-agent/config/model-registry";
 import { Settings } from "@gajae-code/coding-agent/config/settings";
 import { loadExtensions } from "@gajae-code/coding-agent/extensibility/extensions/loader";
@@ -15,6 +16,7 @@ import { FallbackChainController } from "@gajae-code/coding-agent/session/fallba
 import { SessionManager } from "@gajae-code/coding-agent/session/session-manager";
 import * as native from "@gajae-code/natives";
 import { getProjectAgentDir, logger, TempDir, withTimeout } from "@gajae-code/utils";
+import { createSdkRunCapability } from "../src/sdk/host/sdk-run-capability";
 
 const runtimeSignalStoreKey = "__gjcAutoContinueSignals";
 type RuntimeSignalGlobal = typeof globalThis & { [runtimeSignalStoreKey]?: string[] };
@@ -117,17 +119,34 @@ describe("AgentSession auto-compaction continuation", () => {
 		session.setTodoPhases([{ name: "Test", tasks: [{ content: "Keep working", status: "in_progress" }] }]);
 	}
 
+	// Disposes the current fixture's session, ModelRegistry (owns the background catalog refresh), and
+	// AuthStorage in that order. Every step runs even if one fails; failures are rethrown, never swallowed.
+	async function disposeFixture(): Promise<void> {
+		const errors: unknown[] = [];
+		for (const step of [() => session.dispose(), () => modelRegistry.dispose(), () => authStorage.close()]) {
+			try {
+				await step();
+			} catch (error) {
+				errors.push(error);
+			}
+		}
+		if (errors.length === 1) throw errors[0];
+		if (errors.length > 1) throw new AggregateError(errors, "Fixture cleanup failed");
+	}
+
 	beforeEach(async () => {
 		await createSession();
 	});
 
 	afterEach(async () => {
-		await session.dispose();
-		authStorage.close();
-		tempDir.removeSync();
-		vi.useRealTimers();
-		getRuntimeSignals().length = 0;
-		vi.restoreAllMocks();
+		try {
+			await disposeFixture();
+		} finally {
+			tempDir.removeSync();
+			vi.useRealTimers();
+			getRuntimeSignals().length = 0;
+			vi.restoreAllMocks();
+		}
 	});
 
 	async function driveCompaction(message = assistantMessage()) {
@@ -154,6 +173,47 @@ describe("AgentSession auto-compaction continuation", () => {
 		const endIndex = events.indexOf("auto_compaction_end");
 		expect(events.slice(endIndex + 1)).not.toContain("agent_end");
 		expect(promptSpy.mock.invocationCallOrder[0]).toBeGreaterThan(0);
+	});
+
+	it("keeps a run with no SDK token that a remote steer joined remote through compaction's auto-continue", async () => {
+		// Each model call records whether the run making it reads as remote.
+		const atCall: boolean[] = [];
+		const record =
+			(response: MockResponse, onCall?: () => Promise<void>): MockHandler =>
+			async () => {
+				atCall.push(session.isSdkRunActive);
+				await onCall?.();
+				return response;
+			};
+		const nearlyFull = { input: 190_000, output: 1_000, totalTokens: 191_000 };
+		const mock = createMockModel({
+			responses: [
+				// The embedding's own run (no SDK token): a remote client steers into it during this call.
+				record({ content: ["first answer"] }, async () => {
+					await session.sendUserMessage("remote steer", {
+						deliverAs: "steer",
+						sdkRunCapability: createSdkRunCapability("remote-compaction-steer"),
+					});
+				}),
+				// The turn the steer opens ends near the window: threshold compaction, then auto-continue.
+				record({ content: ["steered answer"], usage: nearlyFull }),
+				record({ content: ["auto-continued answer"] }),
+				record({ content: ["local answer"] }),
+			],
+		});
+		session.agent.streamFn = mock.stream;
+		await session.prompt("own prompt");
+		await session.waitForIdle();
+		await advancePostPrompt(50);
+		await session.waitForIdle();
+		expect(getRuntimeSignals()).toContain("compaction:start:threshold");
+		// The auto-continued turn continues the run the steer joined: it reads remote.
+		expect(atCall).toEqual([false, true, true]);
+		expect(session.isSdkRunActive).toBe(false);
+		// The embedding's next run is local.
+		await session.prompt("local prompt");
+		await session.waitForIdle();
+		expect(atCall).toEqual([false, true, true, false]);
 	});
 
 	it("uses the 300K default threshold for a 1M model", async () => {
@@ -228,8 +288,7 @@ describe("AgentSession auto-compaction continuation", () => {
 	it.skipIf(process.platform !== "darwin")(
 		"persists repeated disk-backed compactions through native exact replacement",
 		async () => {
-			await session.dispose();
-			authStorage.close();
+			await disposeFixture();
 			tempDir.removeSync();
 			await createSession({ "compaction.keepRecentTokens": 1 }, "", true);
 
@@ -325,8 +384,7 @@ describe("AgentSession auto-compaction continuation", () => {
 	});
 
 	it("resumable overflow retry stays parked for a paused human-wait goal", async () => {
-		await session.dispose();
-		authStorage.close();
+		await disposeFixture();
 		tempDir.removeSync();
 		await createSession({ "compaction.keepRecentTokens": 1 });
 		session.setGoalModeState({
@@ -388,8 +446,7 @@ describe("AgentSession auto-compaction continuation", () => {
 	});
 
 	it("overflow with compaction disabled skips compaction and starts one synthetic auto-continue prompt", async () => {
-		await session.dispose();
-		authStorage.close();
+		await disposeFixture();
 		tempDir.removeSync();
 		await createSession({ "compaction.enabled": false });
 		const continueSpy = vi.spyOn(session.agent, "continue").mockResolvedValue();
@@ -410,8 +467,7 @@ describe("AgentSession auto-compaction continuation", () => {
 	});
 
 	it("overflow with autoContinue false and non-resumable tail logs disabled skip reason", async () => {
-		await session.dispose();
-		authStorage.close();
+		await disposeFixture();
 		tempDir.removeSync();
 		await createSession({ "compaction.autoContinue": false });
 		const warnSpy = vi.spyOn(logger, "warn");
@@ -444,8 +500,7 @@ describe("AgentSession auto-compaction continuation", () => {
 	});
 
 	it("overflow with resumable rebuilt tail strips failed turn and continues once", async () => {
-		await session.dispose();
-		authStorage.close();
+		await disposeFixture();
 		tempDir.removeSync();
 		await createSession({ "compaction.keepRecentTokens": 1 });
 		const warnSpy = vi.spyOn(logger, "warn");
@@ -501,8 +556,7 @@ describe("AgentSession auto-compaction continuation", () => {
 	});
 
 	it("drains a queued follow-up through continueQueuedMessages after an overflow no-op would replay", async () => {
-		await session.dispose();
-		authStorage.close();
+		await disposeFixture();
 		tempDir.removeSync();
 		// A tiny history inside the keep-recent window leaves nothing to summarize,
 		// so prepareCompaction returns undefined and overflow recovery takes the
@@ -548,8 +602,7 @@ describe("AgentSession auto-compaction continuation", () => {
 	});
 
 	it("drains a queued steer through continueQueuedMessages after an overflow no-op would replay", async () => {
-		await session.dispose();
-		authStorage.close();
+		await disposeFixture();
 		tempDir.removeSync();
 		await createSession({ "compaction.keepRecentTokens": 100_000 });
 		const continueSpy = vi.spyOn(session.agent, "continue").mockResolvedValue();
@@ -667,8 +720,7 @@ describe("AgentSession auto-compaction continuation", () => {
 	});
 
 	it("autoContinue false without queue does not continue", async () => {
-		await session.dispose();
-		authStorage.close();
+		await disposeFixture();
 		tempDir.removeSync();
 		await createSession({ "compaction.autoContinue": false });
 		const continueSpy = vi.spyOn(session.agent, "continue").mockResolvedValue();
@@ -681,8 +733,7 @@ describe("AgentSession auto-compaction continuation", () => {
 	});
 
 	it("handoff threshold path schedules hardened auto-continue prompt", async () => {
-		await session.dispose();
-		authStorage.close();
+		await disposeFixture();
 		tempDir.removeSync();
 		await createSession({ "compaction.strategy": "handoff" });
 		vi.spyOn(session, "handoff").mockResolvedValue({ document: "handoff", savedPath: "handoff.md" });
@@ -1127,5 +1178,48 @@ describe("AgentSession auto-compaction continuation", () => {
 		}
 
 		expect(promptError, "prompt should succeed after overflow compaction").toBeUndefined();
+	});
+
+	it("issue #7826: prompting after threshold compaction does not re-trigger with stale usage", async () => {
+		// After a threshold auto-compaction completes, the user prompts again.
+		// Before the fix, the stale assistant message (from before compaction) would have
+		// pre-compaction usage stats, causing re-entry into runAutoCompaction("threshold")
+		// and an AgentBusyError for the user prompt. This kept the session busy for 30s
+		// waiting for the second compaction (which was a no-op) to complete.
+		// With the fix, the errorIsFromBeforeCompaction guard prevents the re-trigger.
+
+		// Use default settings and messages to trigger threshold compaction naturally
+		const compactionEvents: { type: string; reason?: string }[] = [];
+		session.subscribe(event => {
+			if (event.type === "auto_compaction_start") {
+				compactionEvents.push({ type: event.type, reason: event.reason });
+			}
+		});
+
+		// First compaction with default message (191K tokens)
+		await driveCompaction();
+		await advancePostPrompt(50);
+		await session.waitForIdle();
+
+		// Verify at least one compaction was triggered
+		expect(compactionEvents.length, "at least one compaction should have been triggered").toBeGreaterThan(0);
+
+		// Now prompt again with a timeout to detect hanging
+		let promptError: Error | undefined;
+		const mockPrompt = vi.spyOn(session.agent, "prompt").mockResolvedValue();
+		try {
+			await Promise.race([
+				session.prompt("continue working"),
+				new Promise<void>((_, reject) =>
+					setTimeout(() => reject(new Error("Timed out waiting for prompt - session may be wedged")), 3000),
+				),
+			]);
+		} catch (error) {
+			promptError = error instanceof Error ? error : new Error(String(error));
+		}
+
+		// The prompt should succeed without timing out
+		expect(promptError, "prompt should succeed after compaction without 30s hang").toBeUndefined();
+		expect(mockPrompt).toHaveBeenCalled();
 	});
 });

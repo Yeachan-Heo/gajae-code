@@ -2,9 +2,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import type { AssistantMessage, Message, ToolResultMessage } from "@gajae-code/ai";
 import { CONTEXT_OVERFLOW_EXIT_CODE, runPrintMode } from "../src/modes/print-mode";
-import type { AgentSession } from "../src/session/agent-session";
+import { type AgentSession, SessionDisposalIncompleteError } from "../src/session/agent-session";
 import { ManagedAppendIdentityMismatchError } from "../src/session/internal/managed-session-storage";
 import { SILENT_ABORT_MARKER } from "../src/session/messages";
+import { SessionManager, transferSessionMessageIdentity } from "../src/session/session-manager";
 
 function makeAssistantMessage(overrides: Partial<AssistantMessage> = {}): AssistantMessage {
 	return {
@@ -70,6 +71,8 @@ function createMockSession(
 		promptResult?: Message;
 	},
 ): AgentSession {
+	const manager = SessionManager.inMemory(import.meta.dir);
+	for (const message of messages) manager.appendMessage(message);
 	return {
 		configWarnings: opts?.configWarnings ?? [],
 		state: { messages },
@@ -78,13 +81,24 @@ function createMockSession(
 		sessionManager: {
 			getHeader: () => undefined,
 			getCwd: () => import.meta.dir,
+			getLeafId: () => manager.getLeafId(),
+			getBranch: () => manager.getBranch(),
+			getEntry: (id: string) => manager.getEntry(id),
+			appendMessage: manager.appendMessage.bind(manager),
+			appendCompaction: manager.appendCompaction.bind(manager),
+			buildSessionContext: () => manager.buildSessionContext(),
 		},
 		setSlashCommands: () => {},
 		extensionRunner: undefined,
 		subscribe: () => () => {},
 		prompt: async () => {
-			messages.push({ role: "user", content: [{ type: "text", text: "prompt" }], timestamp: Date.now() });
-			if (opts?.promptResult) messages.push(opts.promptResult);
+			const user: Message = { role: "user", content: [{ type: "text", text: "prompt" }], timestamp: Date.now() };
+			messages.push(user);
+			manager.appendMessage(user);
+			if (opts?.promptResult) {
+				messages.push(opts.promptResult);
+				manager.appendMessage(opts.promptResult);
+			}
 		},
 		dispose: async () => {},
 	} as unknown as AgentSession;
@@ -113,6 +127,8 @@ function createPrintModeTrackingSession(
 		disposeError,
 		onDispose,
 	} = options;
+	const manager = SessionManager.inMemory(import.meta.dir);
+	for (const message of messages) manager.appendMessage(message);
 	const lifecycle: string[] = [];
 	let onEvent: ((event: unknown) => void) | undefined;
 	let unsubscribeCount = 0;
@@ -130,7 +146,9 @@ function createPrintModeTrackingSession(
 	const prompt = vi.fn(async () => {
 		lifecycle.push("prompt:start");
 		for (const event of events) emit(event);
-		messages.push(makeAssistantMessage());
+		const assistant = makeAssistantMessage();
+		messages.push(assistant);
+		manager.appendMessage(assistant);
 		lifecycle.push("prompt:end");
 	});
 	// Print mode hands the loaded slash commands to the session before it prompts, so the
@@ -140,7 +158,13 @@ function createPrintModeTrackingSession(
 	const session = {
 		configWarnings: [],
 		state: { messages },
-		sessionManager: { getHeader: () => header, getCwd: () => import.meta.dir },
+		sessionManager: {
+			getHeader: () => header,
+			getCwd: () => import.meta.dir,
+			getLeafId: () => manager.getLeafId(),
+			getBranch: () => manager.getBranch(),
+			getEntry: (id: string) => manager.getEntry(id),
+		},
 		extensionRunner: undefined,
 		setSlashCommands,
 		subscribe: (listener: (event: unknown) => void) => {
@@ -193,7 +217,7 @@ describe("Print mode", () => {
 		await runPrintMode(tracking.session, { mode: "text", initialMessage: "hello" });
 		expect(process.exitCode).toBe(1);
 		expect(output).toEqual([
-			"Session was resumed by another process; this resume did not run. Retry, or resume a different session.\n",
+			"Another process changed this session's transcript, so this process stopped saving to it. To continue, reopen the session with /resume (or gjc --resume), or fork it with gjc --fork.\n",
 		]);
 		expect(tracking.dispose).toHaveBeenCalledTimes(1);
 	});
@@ -293,6 +317,180 @@ describe("Print mode", () => {
 
 		expect(stderrOutput.join("\n")).toContain("Turn completed without assistant text.");
 		expect(process.exitCode).toBe(1);
+	});
+	it("keeps the final assistant when split-turn compaction folds the prompt into a summary (#7841)", async () => {
+		vi.spyOn(Date, "now").mockReturnValue(1000);
+		const stdoutOutput: string[] = [];
+		installImmediateStderrMock([]);
+		installImmediateStdoutMock(stdoutOutput);
+		const history: Message[] = Array.from({ length: 6 }, () =>
+			makeAssistantMessage({ content: [{ type: "text", text: "old" }] }),
+		);
+		const session = createMockSession(history);
+		session.prompt = async () => {
+			session.sessionManager.appendMessage({ role: "user", content: "long task", timestamp: Date.now() });
+			const keptId = session.sessionManager.appendMessage(
+				makeAssistantMessage({ content: [{ type: "text", text: "final answer" }] }),
+			);
+			session.sessionManager.appendCompaction("earlier work", undefined, keptId, 1);
+			session.state.messages = session.sessionManager.buildSessionContext().messages;
+			expect(session.state.messages.map(message => message.role)).toEqual(["compactionSummary", "assistant"]);
+		};
+
+		await runPrintMode(session, { mode: "text", initialMessage: "long task" });
+
+		expect(process.exitCode).toBe(0);
+		expect(stdoutOutput.join("")).toContain("final answer");
+		expect(stdoutOutput.join("")).not.toContain("old");
+	});
+	it("prints the cloned display payload rather than the persisted placeholder after split-turn compaction", async () => {
+		const stdoutOutput: string[] = [];
+		installImmediateStdoutMock(stdoutOutput);
+		installImmediateStderrMock([]);
+		const session = createMockSession(Array.from({ length: 6 }, () => makeAssistantMessage()));
+		session.prompt = async () => {
+			const keptId = session.sessionManager.appendMessage(
+				makeAssistantMessage({ content: [{ type: "text", text: "persisted-placeholder" }] }),
+			);
+			session.sessionManager.appendCompaction("earlier work", undefined, keptId, 1);
+			const retained = session.sessionManager.buildSessionContext().messages;
+			const display = retained.map(message =>
+				message.role === "assistant"
+					? { ...message, content: [{ type: "text" as const, text: "display answer" }] }
+					: message,
+			);
+			transferSessionMessageIdentity(retained, display);
+			session.state.messages = display;
+		};
+
+		await runPrintMode(session, { mode: "text", initialMessage: "task" });
+
+		expect(process.exitCode).toBe(0);
+		expect(stdoutOutput.join("")).toBe("display answer\n");
+	});
+	it("does not resurrect an assistant removed from the live transcript", async () => {
+		const stdoutOutput: string[] = [];
+		installImmediateStdoutMock(stdoutOutput);
+		installImmediateStderrMock([]);
+		const session = createMockSession([]);
+		session.prompt = async () => {
+			session.sessionManager.appendMessage(makeAssistantMessage());
+			session.state.messages = [];
+		};
+
+		await runPrintMode(session, { mode: "text", initialMessage: "task" });
+
+		expect(process.exitCode).toBe(1);
+		expect(stdoutOutput.join("")).toBe("");
+	});
+	it("does not treat a retained historical assistant as the turn result after compaction", async () => {
+		vi.spyOn(Date, "now").mockReturnValue(1000);
+		const stderrOutput: string[] = [];
+		const stdoutOutput: string[] = [];
+		installImmediateStderrMock(stderrOutput);
+		installImmediateStdoutMock(stdoutOutput);
+		const history: Message[] = [makeAssistantMessage({ content: [{ type: "text", text: "old" }] })];
+		const session = createMockSession(history);
+		session.prompt = async () => {
+			const keptId = session.sessionManager.getLeafId()!;
+			session.sessionManager.appendCompaction("earlier work", undefined, keptId, 1);
+			session.sessionManager.appendMessage(makeToolResultMessage());
+			session.state.messages = session.sessionManager.buildSessionContext().messages;
+		};
+
+		await runPrintMode(session, { mode: "text", initialMessage: "run the tool" });
+
+		expect(stderrOutput.join("\n")).toContain("Turn completed without assistant text.");
+		expect(process.exitCode).toBe(1);
+		expect(stdoutOutput.join("")).toBe("");
+	});
+	it("selects the completed turn without materializing pre-prompt history", async () => {
+		const stdoutOutput: string[] = [];
+		installImmediateStdoutMock(stdoutOutput);
+		installImmediateStderrMock([]);
+		const session = createMockSession(Array.from({ length: 1000 }, () => makeAssistantMessage()));
+		const anchorId = session.sessionManager.getLeafId();
+		const turnIds: string[] = [];
+		session.prompt = async () => {
+			const answer = makeAssistantMessage({ content: [{ type: "text", text: "current answer" }] });
+			turnIds.push(session.sessionManager.appendMessage(answer));
+			turnIds.push(session.sessionManager.appendCompaction("history", undefined, turnIds[0], 1));
+			session.state.messages = session.sessionManager.buildSessionContext().messages;
+		};
+		const branchSpy = vi.spyOn(session.sessionManager, "getBranch");
+		const entrySpy = vi.spyOn(session.sessionManager, "getEntry");
+
+		await runPrintMode(session, { mode: "text", initialMessage: "task" });
+
+		expect(stdoutOutput.join("")).toBe("current answer\n");
+		expect(process.exitCode).toBe(0);
+		expect(branchSpy).not.toHaveBeenCalled();
+		expect(entrySpy.mock.calls.map(([id]) => id)).toEqual([...turnIds].reverse());
+		expect(entrySpy).not.toHaveBeenCalledWith(anchorId);
+	});
+	it("keeps the current assistant when the wall clock moves backwards during compaction", async () => {
+		const clock = vi.spyOn(Date, "now").mockReturnValue(1000);
+		const stdoutOutput: string[] = [];
+		installImmediateStderrMock([]);
+		installImmediateStdoutMock(stdoutOutput);
+		const history: Message[] = Array.from({ length: 6 }, () =>
+			makeAssistantMessage({ content: [{ type: "text", text: "old" }], timestamp: Date.now() - 60_000 }),
+		);
+		const session = createMockSession(history);
+		session.prompt = async () => {
+			clock.mockReturnValue(500);
+			const keptId = session.sessionManager.appendMessage(
+				makeAssistantMessage({ content: [{ type: "text", text: "final answer" }] }),
+			);
+			session.sessionManager.appendCompaction("earlier work", undefined, keptId, 1);
+			session.state.messages = session.sessionManager.buildSessionContext().messages;
+		};
+
+		await runPrintMode(session, { mode: "text", initialMessage: "long task" });
+
+		expect(process.exitCode).toBe(0);
+		expect(stdoutOutput.join("")).toContain("final answer");
+	});
+	it("fails closed when the pre-prompt entry is absent from the current branch", async () => {
+		const stdoutOutput: string[] = [];
+		const stderrOutput: string[] = [];
+		installImmediateStdoutMock(stdoutOutput);
+		installImmediateStderrMock(stderrOutput);
+		const session = createMockSession([makeAssistantMessage({ content: [{ type: "text", text: "old" }] })]);
+		session.prompt = async () => {
+			session.state.messages.push(makeAssistantMessage({ content: [{ type: "text", text: "unrelated branch" }] }));
+			vi.spyOn(session.sessionManager, "getBranch").mockReturnValue([]);
+			vi.spyOn(session.sessionManager, "getLeafId").mockReturnValue("missing-entry");
+		};
+
+		await runPrintMode(session, { mode: "text", initialMessage: "task" });
+
+		expect(process.exitCode).toBe(1);
+		expect(stderrOutput.join("")).toContain("Turn completed without assistant text.");
+		expect(stdoutOutput.join("")).toBe("");
+	});
+	it("does not reuse the previous submitted turn's assistant for an empty final turn", async () => {
+		vi.spyOn(Date, "now").mockReturnValue(1000);
+		const stdoutOutput: string[] = [];
+		installImmediateStdoutMock(stdoutOutput);
+		installImmediateStderrMock([]);
+		const session = createMockSession([]);
+		let prompts = 0;
+		session.prompt = async () => {
+			session.sessionManager.appendMessage({ role: "user", content: "task", timestamp: Date.now() });
+			if (prompts++ === 0) {
+				session.sessionManager.appendMessage(
+					makeAssistantMessage({ content: [{ type: "text", text: "first answer" }] }),
+				);
+			}
+			session.state.messages = session.sessionManager.buildSessionContext().messages;
+		};
+
+		await runPrintMode(session, { mode: "text", initialMessage: "first", messages: ["second"] });
+
+		expect(prompts).toBe(2);
+		expect(process.exitCode).toBe(1);
+		expect(stdoutOutput.join("")).toBe("");
 	});
 	it("emits a structured empty-response failure and exits nonzero in JSON mode", async () => {
 		const stdoutOutput: string[] = [];
@@ -687,6 +885,88 @@ describe("Print mode", () => {
 		} finally {
 			process.stdout.removeListener("error", externalListener);
 		}
+	});
+
+	describe("teardown deadline after a finished run (#8209)", () => {
+		function slowTeardownSession(options: { completion: Promise<void>; messages?: Message[] }) {
+			const tracking = createPrintModeTrackingSession({
+				messages: options.messages,
+				disposeError: new SessionDisposalIncompleteError("unbarriered coordinator persistence"),
+			});
+			const awaitDisposeCompletion = vi.fn(() => options.completion);
+			Object.assign(tracking.session, { awaitDisposeCompletion });
+			return { tracking, awaitDisposeCompletion };
+		}
+
+		it("warns and keeps a successful run successful once slow persistence lands", async () => {
+			const stderr: string[] = [];
+			installImmediateStderrMock(stderr);
+			installImmediateStdoutMock();
+			const { tracking, awaitDisposeCompletion } = slowTeardownSession({ completion: Bun.sleep(20) });
+
+			await runPrintMode(tracking.session, { mode: "text", disposalGraceMs: 1_000 });
+
+			expect(process.exitCode ?? 0).toBe(0);
+			expect(awaitDisposeCompletion).toHaveBeenCalledTimes(1);
+			expect(stderr.join("")).toContain("waiting for unbarriered coordinator persistence");
+		});
+
+		it("fails a successful run when persistence is still pending after the grace period", async () => {
+			const stderr: string[] = [];
+			installImmediateStderrMock(stderr);
+			installImmediateStdoutMock();
+			const { tracking } = slowTeardownSession({ completion: new Promise<void>(() => {}) });
+
+			await expect(runPrintMode(tracking.session, { mode: "text", disposalGraceMs: 20 })).rejects.toThrow(
+				SessionDisposalIncompleteError,
+			);
+		});
+
+		it("still joins the teardown and finishes cleanup when the warning write fails", async () => {
+			const stderrFailure = new Error("stderr closed");
+			vi.spyOn(process.stderr, "write").mockImplementation((...args: unknown[]) => {
+				invokeWriteCallback(args, stderrFailure);
+				return true;
+			});
+			installImmediateStdoutMock();
+			const { tracking, awaitDisposeCompletion } = slowTeardownSession({ completion: Promise.resolve() });
+			const stdoutErrorListeners = process.stdout.listenerCount("error");
+
+			await expect(runPrintMode(tracking.session, { mode: "text", disposalGraceMs: 1_000 })).rejects.toBe(
+				stderrFailure,
+			);
+			expect(awaitDisposeCompletion).toHaveBeenCalledTimes(1);
+			expect(process.stdout.listenerCount("error")).toBe(stdoutErrorListeners);
+		});
+
+		it("does not let a stalled warning write hold the join past the grace period", async () => {
+			// A stderr callback that never fires, as under pipe backpressure.
+			vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+			installImmediateStdoutMock();
+			const { tracking, awaitDisposeCompletion } = slowTeardownSession({ completion: Promise.resolve() });
+			const stdoutErrorListeners = process.stdout.listenerCount("error");
+
+			await runPrintMode(tracking.session, { mode: "text", disposalGraceMs: 50 });
+
+			expect(process.exitCode ?? 0).toBe(0);
+			expect(awaitDisposeCompletion).toHaveBeenCalledTimes(1);
+			expect(process.stdout.listenerCount("error")).toBe(stdoutErrorListeners);
+		});
+
+		it("still reports the teardown error when the run itself failed under suppressProcessExit", async () => {
+			const stderr: string[] = [];
+			installImmediateStderrMock(stderr);
+			installImmediateStdoutMock();
+			const { tracking, awaitDisposeCompletion } = slowTeardownSession({
+				completion: Promise.resolve(),
+				messages: [makeAssistantMessage({ stopReason: "error", errorMessage: "provider exploded" })],
+			});
+
+			await expect(
+				runPrintMode(tracking.session, { mode: "text", suppressProcessExit: true, disposalGraceMs: 1_000 }),
+			).rejects.toThrow(SessionDisposalIncompleteError);
+			expect(awaitDisposeCompletion).not.toHaveBeenCalled();
+		});
 	});
 });
 

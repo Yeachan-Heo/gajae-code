@@ -35,6 +35,7 @@ export async function loginVenice(options: OAuthController): Promise<string> {
 	const apiKey = await options.onPrompt({
 		message: "Paste your Venice API key",
 		placeholder: "vapi_...",
+		kind: "secret",
 	});
 
 	if (options.signal?.aborted) {

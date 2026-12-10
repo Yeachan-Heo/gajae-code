@@ -58,8 +58,10 @@ import {
 	isSessionDisposalIncompleteError,
 } from "../session/agent-session";
 import type { HistoryStorage } from "../session/history-storage";
+import { operatorErrorMessage } from "../session/operator-error-message";
 import type { SessionContext, SessionManager } from "../session/session-manager";
 import { getRecentSessions, getSessionMessageEntryId } from "../session/session-manager";
+import { SessionHeldError } from "../session/session-ownership";
 import { createDefaultPaseoAnnounceDependencies, startPaseoAnnouncement } from "../setup/paseo/announce";
 import type { LspStartupServerInfo } from "../tools";
 import { formatPhaseDisplayName } from "../tools/todo-write";
@@ -123,7 +125,14 @@ import { shouldShowExtensionCommand } from "./slash-command-visibility";
 import { TasksAggregator } from "./tasks-aggregator";
 import { type ShimmerPalette, shimmerSegments, shimmerText } from "./theme/shimmer";
 import type { Theme } from "./theme/theme";
-import { getEditorTheme, getSymbolTheme, onTerminalAppearanceChange, onThemeChange, theme } from "./theme/theme";
+import {
+	getEditorTheme,
+	getSymbolTheme,
+	onTerminalAppearanceChange,
+	onTerminalAppearanceDemandChange,
+	onThemeChange,
+	theme,
+} from "./theme/theme";
 import { type RegisterTranscriptItem, TranscriptItemRegistry, transcriptItemId } from "./transcript-item-registry";
 import {
 	type ActivityIndicatorStopOptions,
@@ -284,7 +293,9 @@ function configureDefaultComposerChrome(editor: CustomEditor): void {
 	editor.setPlaceholder(getDefaultComposerPlaceholder());
 	editor.setPaddingX(1);
 	editor.setRightGutterWidth(COMPOSER_RIGHT_GUTTER_WIDTH);
-	editor.setTopBorder(undefined);
+	if (typeof editor.getTopBorder !== "function" || editor.getTopBorder() !== undefined) {
+		editor.setTopBorder(undefined);
+	}
 }
 
 interface WorkingMessageAccent {
@@ -478,6 +489,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	#resolvedSlashCommands: SlashCommand[] = [];
 	#baseReservedSlashCommandNames: Set<string> = new Set();
 	#sessionBuiltinMcpVisible = false;
+	#sessionBuiltinSessionMcpVisible = false;
 	#slashCommandRefreshVersion = 0;
 	#cleanupUnsubscribe?: () => void;
 	#itermPetTransport?: ItermPetTransport;
@@ -588,6 +600,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	#ircSplitView: IrcSplitViewComponent;
 	#ircSidebarAvailable = false;
 	#ircSidebarRequestedVisible = false;
+	#topBorderClearedEditors = new WeakSet<object>();
 
 	constructor(
 		session: AgentSession,
@@ -773,12 +786,22 @@ export class InteractiveMode implements InteractiveModeContext {
 			},
 		});
 		this.statusLine.setAutoCompactEnabled(session.autoCompactionEnabled);
+		this.#eventBusUnsubscribers.push(
+			this.session.subscribeCommittedSessionSwitch(() => {
+				if (this.#stopped) return;
+				return this.#applySwitchedSessionMode();
+			}),
+		);
 
 		this.hideThinkingBlock = settings.get("hideThinkingBlock");
 
 		const builtinCommandNames = new Set(BUILTIN_SLASH_COMMANDS.map(c => c.name));
 		this.#sessionBuiltinMcpVisible = this.session.hasExactMcpControls;
-		const sessionBuiltinSlashCommands = getBuiltinSlashCommandsForSession(this.#sessionBuiltinMcpVisible);
+		this.#sessionBuiltinSessionMcpVisible = this.session.hasSessionMcpControls;
+		const sessionBuiltinSlashCommands = getBuiltinSlashCommandsForSession(
+			this.#sessionBuiltinMcpVisible,
+			this.#sessionBuiltinSessionMcpVisible ? this.session : undefined,
+		);
 		const activeProvider = this.session.model?.provider;
 		const hookCommands: SlashCommand[] = (
 			this.session.extensionRunner?.getRegisteredCommands(builtinCommandNames) ?? []
@@ -850,7 +873,9 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.keybindings.setDisplayContext(this.#keyDisplayContext);
 
 		// Register session manager flush for signal handlers (SIGINT, SIGTERM, SIGHUP)
-		this.#cleanupUnsubscribe = postmortem.register("session-manager-flush", () => this.sessionManager.flush());
+		this.#cleanupUnsubscribe = postmortem.register("session-manager-flush", () =>
+			this.sessionManager.flushBeforeLeaving(),
+		);
 
 		// Tear down subprocess-spawning tools (browser Chrome, Python eval kernel) on a
 		// signal kill (SIGINT/SIGTERM/SIGHUP) so they aren't reparented to PID 1 (#698).
@@ -990,6 +1015,12 @@ export class InteractiveMode implements InteractiveModeContext {
 		// Load initial todos
 		await this.#loadTodoList();
 		if (this.#stopped) return;
+
+		// Poll OSC 11 only while its answer can change the active theme. Registered before
+		// start() so the poll never runs during the awaits between start() and handler setup.
+		onTerminalAppearanceDemandChange(needed => {
+			this.ui.terminal.setAppearancePolling?.(needed);
+		});
 
 		// Start the UI
 		this.ui.start();
@@ -1271,15 +1302,21 @@ export class InteractiveMode implements InteractiveModeContext {
 
 	#refreshSessionBuiltinSlashCommandVisibility(cwd: string): void {
 		const hasExactMcpControls = this.session.hasExactMcpControls;
-		if (hasExactMcpControls === this.#sessionBuiltinMcpVisible) return;
+		const hasSessionMcpControls = this.session.hasSessionMcpControls;
+		if (
+			hasExactMcpControls === this.#sessionBuiltinMcpVisible &&
+			hasSessionMcpControls === this.#sessionBuiltinSessionMcpVisible
+		)
+			return;
 
 		const previousSlashCommandTail = this.#resolvedSlashCommands.slice(this.#baseSlashCommands.length);
 		const builtinCommandNames = new Set(BUILTIN_SLASH_COMMANDS.map(command => command.name));
 		this.#baseSlashCommands = [
-			...getBuiltinSlashCommandsForSession(hasExactMcpControls),
+			...getBuiltinSlashCommandsForSession(hasExactMcpControls, hasSessionMcpControls ? this.session : undefined),
 			...this.#baseSlashCommands.filter(command => !builtinCommandNames.has(command.name)),
 		];
 		this.#sessionBuiltinMcpVisible = hasExactMcpControls;
+		this.#sessionBuiltinSessionMcpVisible = hasSessionMcpControls;
 		this.#resolvedSlashCommands = [...this.#baseSlashCommands, ...previousSlashCommandTail];
 		this.editor.setAutocompleteProvider(
 			this.#inputController.createAutocompleteProvider(this.#resolvedSlashCommands, cwd),
@@ -1546,7 +1583,15 @@ export class InteractiveMode implements InteractiveModeContext {
 
 	#setComposerTopBorder(): void {
 		// Keep the composer as a plain closed input rectangle; status-line
-		// rendering stays outside the input area.
+		// rendering stays outside the input area. Guard against redundant calls
+		// so Editor.#layoutCache is not invalidated when top border is already unset.
+		if (typeof this.editor.getTopBorder === "function") {
+			if (this.editor.getTopBorder() === undefined) return;
+			this.editor.setTopBorder(undefined);
+			return;
+		}
+		if (this.#topBorderClearedEditors.has(this.editor)) return;
+		this.#topBorderClearedEditors.add(this.editor);
 		this.editor.setTopBorder(undefined);
 	}
 
@@ -1738,6 +1783,30 @@ export class InteractiveMode implements InteractiveModeContext {
 		await this.#goalModeController.handleSessionEvent(event);
 	}
 
+	/** Match the plan and goal controllers and the mode gate to the session a switch just committed. */
+	async #applySwitchedSessionMode(): Promise<void> {
+		const sessionContext = this.sessionManager.buildSessionContext();
+		const mode = sessionContext.mode;
+		this.#modeGate.exit("plan");
+		this.#planModeController.setEnabledForCompatibility(false);
+		this.#planModeController.setPausedForCompatibility(false);
+		this.#planModeController.setPlanFilePathForCompatibility(undefined);
+		try {
+			await this.#goalModeController.detachForSessionSwitch();
+			if (mode === "goal" || mode === "goal_paused")
+				await this.#goalModeController.restoreFromSession(sessionContext);
+			else if (mode === "plan" || mode === "plan_paused")
+				await this.#planModeController.restoreFromSession(sessionContext);
+		} finally {
+			const planActive = this.#planModeController.enabled || this.#planModeController.paused;
+			this.#updatePlanModeStatus(
+				planActive
+					? { enabled: this.#planModeController.enabled, paused: this.#planModeController.paused }
+					: undefined,
+			);
+		}
+	}
+
 	/** Restore mode state from session entries on resume. */
 	async #restoreModeFromSession(): Promise<void> {
 		const sessionContext = this.sessionManager.buildSessionContext();
@@ -1916,8 +1985,9 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.promptSuggestion.clear();
 		this.#btwController.dispose();
 
-		// Flush pending session writes before shutdown.
-		await this.sessionManager.flush();
+		// Flush pending session writes before shutdown. A transcript another process
+		// changed has nothing left to flush and must not turn /quit into a crash.
+		await this.sessionManager.flushBeforeLeaving();
 		try {
 			await this.sessionManager.saveDraft(draftText);
 		} catch (err) {
@@ -2356,8 +2426,8 @@ export class InteractiveMode implements InteractiveModeContext {
 		return this.#commandController.handleShareCommand();
 	}
 
-	handleCopyCommand(sub?: string) {
-		return this.#commandController.handleCopyCommand(sub);
+	handleCopyCommand() {
+		return this.#commandController.handleCopyCommand();
 	}
 
 	handleTodoCommand(args: string): Promise<void> {
@@ -2722,10 +2792,52 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#selectorController.showSessionSelector();
 	}
 
-	handleResumeSession(sessionPath: string): Promise<void> {
+	handleResumeSession(
+		sessionPath: string,
+		options?: { readonly cancelledStatus?: string; readonly continueHere?: boolean },
+	): Promise<void> {
 		this.#btwController.dispose();
 		this.resetObserverRegistry();
-		return this.#selectorController.handleResumeSession(sessionPath);
+		return this.#selectorController.handleResumeSession(sessionPath, options);
+	}
+
+	/**
+	 * A turn enforce refused before it wrote anything (single-owner design §2.7, §3.1): another
+	 * process now holds this session, or gjc could not check. The optimistic message goes and the draft
+	 * comes back to the editor, after any text typed since. A held session then gets the held-session
+	 * warning, through `/resume`'s flow for this session's own file, with Fork and Cancel only.
+	 */
+	/** A turn refused before it recorded anything: enforce ownership or prompt ingress. The draft goes back. */
+	handleRefusedSessionTurn(error: unknown, input: SubmittedUserInput): void {
+		// Like the controller's hand-back, the draft only returns to a composer nothing newer has used.
+		const restored =
+			!input.customType &&
+			(input.text.length > 0 || (input.images?.length ?? 0) > 0) &&
+			this.editor.getText().trim().length === 0 &&
+			this.pendingImages.length === 0;
+		// The optimistic user message was never sent, whether or not the draft can come back.
+		if (!input.customType) this.rebuildChatFromMessages("reconcile-same-transcript");
+		if (restored) {
+			if (input.text.length > 0) this.editor.setText(input.text);
+			if (input.images?.length) this.pendingImages = [...input.images];
+			this.updateEditorChrome();
+		}
+		this.ui.requestRender();
+		const sessionFile = this.sessionManager.getSessionFile();
+		if (
+			!(error instanceof SessionHeldError) ||
+			error.sessionId !== this.sessionManager.getSessionId() ||
+			!sessionFile
+		) {
+			this.showError(operatorErrorMessage(error));
+			return;
+		}
+		void this.handleResumeSession(sessionFile, {
+			continueHere: false,
+			cancelledStatus: restored
+				? "Not sent: this session is open in another process. Your message is back in the editor."
+				: "Not sent: this session is open in another process.",
+		}).catch(failure => this.showError(operatorErrorMessage(failure)));
 	}
 
 	handleSessionDeleteCommand(): Promise<void> {
@@ -2789,8 +2901,12 @@ export class InteractiveMode implements InteractiveModeContext {
 		return this.#btwController.handleEscape();
 	}
 
-	cycleThinkingLevel(): void {
-		this.#inputController.cycleThinkingLevel();
+	handleBtwHandoff(): Promise<void> {
+		return this.#btwController.handoff();
+	}
+
+	cycleThinkingLevel(): Promise<void> {
+		return this.#inputController.cycleThinkingLevel();
 	}
 
 	cycleRoleModel(options?: { temporary?: boolean }): Promise<void> {

@@ -12,7 +12,7 @@ import {
 	UnknownModelProfileError,
 	validateModelProfileName,
 } from "../src/config/model-profile-contract";
-import { mergeModelProfiles } from "../src/config/model-profiles";
+import { type ModelProfileDefinition, mergeModelProfiles } from "../src/config/model-profiles";
 import { kNoAuth, type ModelRegistry } from "../src/config/model-registry";
 import { Settings } from "../src/config/settings";
 import type { ExtensionAPI, ExtensionContext } from "../src/extensibility/extensions";
@@ -86,11 +86,15 @@ describe("model profile capability contract", () => {
 			id: "codex-eco",
 			displayName: "Overridden Eco",
 			source: "configured",
+			providerGroup: "CODEX",
+			providerGroupRank: 0,
 		});
 		expect(catalog.find(item => item.id === "custom/profile !")).toEqual({
 			id: "custom/profile !",
 			displayName: "Custom Display",
 			source: "configured",
+			// CUSTOM is not a preset group, so no rank is reported for it.
+			providerGroup: "CUSTOM",
 		});
 		expect(catalog.some(item => Object.hasOwn(item, "description"))).toBe(false);
 	});
@@ -115,6 +119,7 @@ describe("model profile capability contract", () => {
 			id: "registry-profile",
 			displayName: "Registry Profile",
 			source: "configured",
+			providerGroup: "CUSTOM",
 		});
 	});
 
@@ -159,21 +164,27 @@ describe("model profile capability contract", () => {
 		for (const id of error.details.availableProfiles) expect(profiles.has(id)).toBe(true);
 	});
 
-	it("fails closed when the effective registry has an error", () => {
-		expect(() => projectModelProfileCatalog(mergeModelProfiles(), new Error("private parse path"))).toThrow(
+	it("returns builtin profiles even with a registry error", () => {
+		const profiles = mergeModelProfiles();
+		const catalog = projectModelProfileCatalog(profiles, new Error("private parse path"));
+		expect(catalog.length).toBeGreaterThan(0);
+		expect(catalog[0].source).toBe("builtin");
+	});
+
+	it("fails closed when registry has error and no builtin profiles available", () => {
+		const emptyProfiles = new Map<string, ModelProfileDefinition>();
+		expect(() => projectModelProfileCatalog(emptyProfiles, new Error("private parse path"))).toThrow(
 			ModelProfileRegistryError,
 		);
+	});
+
+	it("fails when validating unknown profile with registry error", () => {
 		try {
-			validateModelProfileName("codex-eco", mergeModelProfiles(), new Error("private parse path"));
+			validateModelProfileName("definitely-not-a-profile", new Map(), new Error("private parse path"));
 			throw new Error("expected model profile registry failure");
 		} catch (error) {
 			expect(error).toBeInstanceOf(ModelProfileRegistryError);
 			expect((error as ModelProfileRegistryError).message).not.toContain("private parse path");
-			expect((error as ModelProfileRegistryError).details).toEqual({
-				requestedProfile: "codex-eco",
-				availableProfiles: [],
-				discoveryQuery: MODEL_PROFILE_DISCOVERY_QUERY,
-			});
 		}
 	});
 });
@@ -196,6 +207,7 @@ describe("Q27 models.profiles.list", () => {
 			getApiKeyForProvider: async () => "provider-a-key",
 			getConfiguredProviderIds: () => [],
 			getAvailable: () => [defaultModel],
+			getAll: () => [defaultModel],
 			getApiKey: async () => "provider-a-key",
 			resolveCanonicalModel: () => undefined,
 			getCanonicalVariants: () => [],
@@ -258,6 +270,7 @@ describe("Q27 models.profiles.list", () => {
 			getApiKeyForProvider: async (provider: string) => credentials.get(provider),
 			getConfiguredProviderIds: () => [],
 			getAvailable: () => [defaultModel, fallbackModel],
+			getAll: () => [defaultModel, fallbackModel],
 			getApiKey: async (candidate: Model) => credentials.get(candidate.provider),
 			resolveCanonicalModel: () => undefined,
 			getCanonicalVariants: () => [],

@@ -28,20 +28,56 @@ function controllerFor(phases: TodoPhase[]) {
 	const ctx = {
 		sessionManager: {
 			getBranch: () => entries,
+			getCwd: () => process.cwd(),
 			appendCustomEntry: vi.fn(),
 			appendMessage: vi.fn(),
 		},
 		session: {
 			getTodoPhases: () => [],
 			setTodoPhases: vi.fn(),
+			appendCustomEntryInBackground: vi.fn(),
+			appendMessageInBackground: vi.fn(),
 		},
 		setTodos: vi.fn(),
 		agent: { appendMessage: vi.fn() },
 		showStatus,
 		showError,
-	} as unknown as InteractiveModeContext;
-	return { controller: new TodoCommandController(ctx), showStatus, showError, entries };
+		showWarning: vi.fn(),
+		ui: { suspend: vi.fn(), start: vi.fn(), requestRender: vi.fn() },
+	};
+	return {
+		controller: new TodoCommandController(ctx as unknown as InteractiveModeContext),
+		ctx,
+		showStatus,
+		showError,
+		entries,
+	};
 }
+
+describe("/todo mutation", () => {
+	afterEach(() => {
+		vi.restoreAllMocks();
+	});
+
+	const initial: TodoPhase[] = [{ name: "Docs", tasks: [{ content: "Write report", status: "pending" }] }];
+
+	it("applies a mutation and its reminder", async () => {
+		const { controller, ctx, showStatus, showError } = controllerFor(structuredClone(initial));
+		const expected: TodoPhase[] = [{ name: "Docs", tasks: [{ content: "Write report", status: "in_progress" }] }];
+
+		await controller.handleTodoCommand("start Write");
+
+		expect(ctx.session.setTodoPhases).toHaveBeenCalledWith(expected);
+		expect(ctx.setTodos).toHaveBeenCalledWith(expected);
+		expect(ctx.session.appendCustomEntryInBackground).toHaveBeenCalledWith(USER_TODO_EDIT_CUSTOM_TYPE, {
+			phases: expected,
+		});
+		expect(ctx.agent.appendMessage).toHaveBeenCalledTimes(1);
+		expect(ctx.session.appendMessageInBackground).toHaveBeenCalledWith(ctx.agent.appendMessage.mock.calls[0]?.[0]);
+		expect(showStatus).toHaveBeenCalledWith("Started: Write report");
+		expect(showError).not.toHaveBeenCalled();
+	});
+});
 
 const DISPLAY_CONTROL = /[\u0000-\u0008\u000B-\u001F\u007F-\u009F]/;
 

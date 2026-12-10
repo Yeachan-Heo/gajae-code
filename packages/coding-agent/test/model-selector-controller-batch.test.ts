@@ -1,7 +1,18 @@
 import { beforeAll, describe, expect, test, vi } from "bun:test";
+import * as path from "node:path";
 import { ThinkingLevel } from "@gajae-code/agent-core";
 import type { Model } from "@gajae-code/ai";
+import { commitModelAssignments } from "@gajae-code/coding-agent/config/model-profile-activation";
 import {
+	commitDurableModelProfileOwnership,
+	type DurableModelProfileOwnership,
+	ModelProfileOwnershipConflictError,
+	readDurableModelProfileOwnership,
+	readDurableModelProfileOwnershipFromRaw,
+} from "@gajae-code/coding-agent/config/model-profile-ownership";
+import type { GjcModelAssignmentTargetId } from "@gajae-code/coding-agent/config/model-registry";
+import {
+	formatModelSelectorValue,
 	resolveAgentModelPatterns,
 	resolveModelOverride,
 	resolveModelRoleValue,
@@ -9,15 +20,15 @@ import {
 import { Settings } from "@gajae-code/coding-agent/config/settings";
 import type { ModelSelectorComponent } from "@gajae-code/coding-agent/modes/components/model-selector";
 import { SelectorController } from "@gajae-code/coding-agent/modes/controllers/selector-controller";
-import { getThemeByName, setThemeInstance } from "@gajae-code/coding-agent/modes/theme/theme";
-import type { AgentSessionProfileInstalledOverrideState } from "../src/session/agent-session";
+import { setThemeInstance } from "@gajae-code/coding-agent/modes/theme/theme";
+import { TempDir } from "@gajae-code/utils";
+import type {
+	AgentSessionProfileInstalledOverrideState,
+	ModelSelectionRollbackDurableState,
+} from "../src/session/agent-session";
+import { loadTestTheme } from "./helpers/test-theme";
 
-let testTheme = await getThemeByName("red-claw");
-
-function installTestTheme(): void {
-	if (!testTheme) throw new Error("Failed to load test theme");
-	setThemeInstance(testTheme);
-}
+let testTheme = await loadTestTheme();
 
 const model = (provider: string, id: string): Model =>
 	({ provider, id, name: id, api: "openai-responses", contextWindow: 1000, maxTokens: 1000 }) as Model;
@@ -34,6 +45,8 @@ function createControllerContext() {
 		role: string;
 		options?: {
 			cause?: "user-selection";
+			observedOwnership?: DurableModelProfileOwnership;
+			assignments?: ReadonlyMap<GjcModelAssignmentTargetId, string>;
 			selector?: string;
 			thinkingLevel?: ThinkingLevel;
 			onMutationStarted?: () => void;
@@ -60,9 +73,11 @@ function createControllerContext() {
 	};
 
 	const session = {
+		isAwaitingIdle: false,
 		model: model("provider-a", "current") as Model | undefined,
 		thinkingLevel: ThinkingLevel.Medium as ThinkingLevel | undefined,
 		sessionId: "session-1",
+		dispose: vi.fn(async () => {}),
 		scopedModels: [],
 		modelRegistry: {
 			getAvailable: () => [selectedModel],
@@ -75,6 +90,7 @@ function createControllerContext() {
 			getDiscoverableProviders: () => [],
 			getAvailableModelProfileNames: () => [],
 			getModelProfiles: () => new Map(),
+			getModelProfile: () => undefined,
 			resolveCanonicalModel: () => undefined,
 			getApiKey: vi.fn(async (_model?: Model, _sessionId?: string): Promise<string | undefined> => "key"),
 			getSessionCanonicalVariant: () => undefined,
@@ -86,6 +102,8 @@ function createControllerContext() {
 			role: string,
 			options?: {
 				cause?: "user-selection";
+				observedOwnership?: DurableModelProfileOwnership;
+				assignments?: ReadonlyMap<GjcModelAssignmentTargetId, string>;
 				selector?: string;
 				thinkingLevel?: ThinkingLevel;
 				onMutationStarted?: () => void;
@@ -94,6 +112,15 @@ function createControllerContext() {
 		) {
 			setModelCalls.push({ model: nextModel, role, options });
 			options?.onMutationStarted?.();
+			const assignments = new Map(options?.assignments);
+			assignments.set(
+				"default",
+				formatModelSelectorValue(
+					options?.selector ?? `${nextModel.provider}/${nextModel.id}`,
+					options?.thinkingLevel,
+				),
+			);
+			await commitModelAssignments(settings, assignments, options?.observedOwnership);
 			this.model = nextModel;
 			if (options?.thinkingLevel) this.thinkingLevel = options.thinkingLevel;
 			this.markProfileRoleOverrideManual("modelRoles", role);
@@ -103,7 +130,11 @@ function createControllerContext() {
 		recordModelSelectionUsage: vi.fn(),
 		beginModelSelectionUsage: () => 1,
 		setDefaultFallbackRuntimeModel,
-		async restoreModelSelectionForRollback(nextModel: Model | undefined, thinkingLevel: ThinkingLevel | undefined) {
+		async restoreModelSelectionForRollback(
+			nextModel: Model | undefined,
+			thinkingLevel: ThinkingLevel | undefined,
+			_durable?: ModelSelectionRollbackDurableState,
+		) {
 			this.model = nextModel;
 			this.thinkingLevel = thinkingLevel;
 		},
@@ -168,6 +199,9 @@ function createControllerContext() {
 		setThinkingLevel(thinkingLevel: ThinkingLevel) {
 			this.thinkingLevel = thinkingLevel;
 		},
+		async setThinkingLevelForSession(thinkingLevel: ThinkingLevel) {
+			this.thinkingLevel = thinkingLevel;
+		},
 		getActiveModelProfile: () => activeModelProfile,
 		isFastForProvider: () => false,
 		isFastForSubagentProvider: () => false,
@@ -220,8 +254,8 @@ function selectMenuAction(selector: ModelSelectorComponent, actionIndex: number)
 
 describe("SelectorController model batch assignments", () => {
 	beforeAll(async () => {
-		testTheme = await getThemeByName("red-claw");
-		installTestTheme();
+		testTheme = await loadTestTheme();
+		setThemeInstance(testTheme);
 	});
 	test("all role agents selection writes every role-agent override and leaves DEFAULT unchanged", async () => {
 		const { ctx, settings, setModelCalls } = createControllerContext();
@@ -269,10 +303,19 @@ describe("SelectorController model batch assignments", () => {
 				role: "default",
 				options: {
 					cause: "user-selection",
+					observedOwnership: { schemaVersion: 1, version: 0, marker: { kind: "inherit" } },
 					onMutationStarted: expect.any(Function),
 					recordUsage: false,
 					selector: "provider-a/selected",
 					thinkingLevel: ThinkingLevel.Inherit,
+					assignments: new Map([
+						["default", "provider-a/selected"],
+						["executor", "provider-a/selected"],
+						["architect", "provider-a/selected"],
+						["planner", "provider-a/selected"],
+						["critic", "provider-a/selected"],
+						["image", "provider-a/selected"],
+					]),
 				},
 			},
 		]);
@@ -287,6 +330,82 @@ describe("SelectorController model batch assignments", () => {
 			"All model targets set to provider-a/selected for DEFAULT, EXECUTOR, ARCHITECT, PLANNER, CRITIC, IMAGE.",
 		);
 		expect(ctx.restoreComposer).toHaveBeenCalledTimes(1);
+	});
+
+	test("a DEFAULT pick during a running turn closes the selector before the turn ends (#8162)", async () => {
+		const { ctx, session } = createControllerContext();
+		const turnEnded = Promise.withResolvers<void>();
+		const originalSetModel = session.setModel.bind(session);
+		session.isAwaitingIdle = true;
+		session.setModel = async (nextModel, role, options) => {
+			await turnEnded.promise;
+			await originalSetModel(nextModel, role, options);
+		};
+		const selector = await openReadySelector(ctx);
+
+		selectMenuAction(selector, 0);
+		await settleSelectorInput();
+
+		expect(ctx.restoreComposer).toHaveBeenCalledTimes(1);
+		expect(ctx.showStatus).toHaveBeenCalledWith("Default model change queued until the agent is idle.");
+
+		session.isAwaitingIdle = false;
+		turnEnded.resolve();
+		await settleSelectorInput();
+		await settleSelectorInput();
+
+		expect(session.model).toBe(selectedModel);
+		expect(ctx.showStatus).toHaveBeenCalledWith("Default model: provider-a/selected");
+		expect(ctx.restoreComposer).toHaveBeenCalledTimes(1);
+	});
+
+	test("a second DEFAULT pick while one is queued is refused instead of conflicting", async () => {
+		const { ctx, session, setModelCalls } = createControllerContext();
+		const turnEnded = Promise.withResolvers<void>();
+		const originalSetModel = session.setModel.bind(session);
+		session.isAwaitingIdle = true;
+		session.setModel = async (nextModel, role, options) => {
+			await turnEnded.promise;
+			await originalSetModel(nextModel, role, options);
+		};
+		const controller = new SelectorController(ctx as never);
+		controller.showModelSelector();
+		await settleSelectorInput();
+		selectMenuAction(ctx.editorContainer.addChild.mock.calls[0]?.[0] as ModelSelectorComponent, 0);
+		await settleSelectorInput();
+		controller.showModelSelector();
+		await settleSelectorInput();
+		selectMenuAction(ctx.editorContainer.addChild.mock.calls[1]?.[0] as ModelSelectorComponent, 0);
+		await settleSelectorInput();
+
+		expect(ctx.restoreComposer).toHaveBeenCalledTimes(2);
+		session.isAwaitingIdle = false;
+		turnEnded.resolve();
+		for (let attempt = 0; attempt < 10; attempt++) await settleSelectorInput();
+
+		expect(ctx.showStatus).toHaveBeenCalledWith(
+			"A default model change is already queued until the agent is idle; pick again after it applies.",
+		);
+		expect(setModelCalls).toHaveLength(1);
+		expect(ctx.showError).not.toHaveBeenCalled();
+		expect(session.dispose).not.toHaveBeenCalled();
+		expect(session.model).toBe(selectedModel);
+	});
+
+	test("a replaced selector's late done does not close the newer selector", async () => {
+		const { ctx } = createControllerContext();
+		const controller = new SelectorController(ctx as never);
+		let staleDone: (() => void) | undefined;
+		controller.showSelector(done => {
+			staleDone = done;
+			return { component: {} as never, focus: {} as never };
+		});
+		controller.showModelSelector();
+		await settleSelectorInput();
+
+		staleDone?.();
+
+		expect(ctx.restoreComposer).not.toHaveBeenCalled();
 	});
 
 	test("failed default assignment restores profile-installed manual ownership", async () => {
@@ -308,14 +427,149 @@ describe("SelectorController model batch assignments", () => {
 		expect(session.getProfileInstalledOverrideState().manualModelRoles).toEqual(new Set());
 	});
 
+	test("failed assignment never restores a stale projection over a newer committed owner", async () => {
+		const { ctx, settings, session } = createControllerContext();
+		await commitDurableModelProfileOwnership(settings, { kind: "profile", profile: "profile-a" });
+		session.setActiveModelProfile("profile-a");
+		const restoreModel = vi.spyOn(session, "restoreModelSelectionForRollback");
+		session.setModel = async (_nextModel, _role, options) => {
+			options?.onMutationStarted?.();
+			await commitDurableModelProfileOwnership(settings, { kind: "profile", profile: "profile-b" }, [
+				{ path: "modelRoles", op: "set", value: { default: "provider-b/winner" } },
+			]);
+			throw new Error("selection superseded after durable publication");
+		};
+		const selector = await openReadySelector(ctx);
+
+		selectMenuAction(selector, 0);
+		await settleSelectorInput();
+
+		expect(ctx.showError).toHaveBeenCalledWith(
+			expect.stringContaining("selection superseded after durable publication"),
+		);
+		expect(readDurableModelProfileOwnership(settings)).toMatchObject({
+			version: 2,
+			marker: { kind: "profile", profile: "profile-b" },
+		});
+		expect(settings.getGlobal("modelProfile.default")).toBe("profile-b");
+		expect(settings.getGlobal("modelRoles")).toEqual({ default: "provider-b/winner" });
+		expect(restoreModel).not.toHaveBeenCalled();
+		expect(session.dispose).toHaveBeenCalledTimes(1);
+	});
+
+	test("credential preflight cannot consume or restore a newer profile owner's state", async () => {
+		const { ctx, settings, session } = createControllerContext();
+		const owner = await commitDurableModelProfileOwnership(settings, { kind: "profile", profile: "profile-a" });
+		session.setActiveModelProfile("profile-a");
+		const started = Promise.withResolvers<void>();
+		const credential = Promise.withResolvers<string>();
+		session.modelRegistry.getApiKey.mockImplementationOnce(() => {
+			started.resolve();
+			return credential.promise;
+		});
+		const restoreModel = vi.spyOn(session, "restoreModelSelectionForRollback");
+		session.setModel = async (_nextModel, _role, options) => {
+			expect(options?.observedOwnership).toEqual(owner);
+			options?.onMutationStarted?.();
+			const winner = readDurableModelProfileOwnership(settings);
+			throw new ModelProfileOwnershipConflictError(owner.version, winner.version, winner.marker);
+		};
+		const selector = await openReadySelector(ctx);
+
+		selectMenuAction(selector, 0);
+		await started.promise;
+		await commitDurableModelProfileOwnership(settings, { kind: "profile", profile: "profile-b" }, [
+			{ path: "modelRoles", op: "set", value: { default: "provider-b/winner" } },
+		]);
+		session.setActiveModelProfile("profile-b");
+		const winnerModel = model("provider-b", "winner");
+		session.model = winnerModel;
+		credential.resolve("key");
+		await settleSelectorInput();
+
+		expect(ctx.showError).toHaveBeenCalledWith(expect.stringContaining("changed concurrently"));
+		expect(readDurableModelProfileOwnership(settings)).toMatchObject({
+			version: 2,
+			marker: { kind: "profile", profile: "profile-b" },
+		});
+		expect(settings.getGlobal("modelRoles")).toEqual({ default: "provider-b/winner" });
+		expect(session.model).toBe(winnerModel);
+		expect(session.getActiveModelProfile()).toBe("profile-b");
+		expect(restoreModel).not.toHaveBeenCalled();
+		expect(session.dispose).toHaveBeenCalledTimes(1);
+	});
+
+	test("role-only preflight cannot overwrite a new owner in an initially unprofiled session", async () => {
+		const { ctx, settings, session } = createControllerContext();
+		const started = Promise.withResolvers<void>();
+		const credential = Promise.withResolvers<string>();
+		session.modelRegistry.getApiKey.mockImplementationOnce(() => {
+			started.resolve();
+			return credential.promise;
+		});
+		const selector = await openReadySelector(ctx);
+		selectMenuAction(selector, 1);
+		await started.promise;
+		const winner = await commitDurableModelProfileOwnership(settings, { kind: "profile", profile: "profile-b" }, [
+			{ path: "task.agentModelOverrides", op: "set", value: { architect: "provider-b/winner" } },
+		]);
+		credential.resolve("key");
+		await settleSelectorInput();
+		expect(ctx.showError).toHaveBeenCalledWith(expect.stringContaining("changed concurrently"));
+		expect(readDurableModelProfileOwnership(settings)).toEqual(winner);
+		expect(settings.getGlobal("task.agentModelOverrides")).toEqual({ architect: "provider-b/winner" });
+	});
+
+	test("rollback checks the disk owner even when its Settings snapshot is stale", async () => {
+		const temp = TempDir.createSync("profile-selector-rollback-");
+		const agentDir = path.join(temp.path(), "agent");
+		const settings = await Settings.loadForScope({ cwd: temp.path(), agentDir });
+		await commitDurableModelProfileOwnership(settings, { kind: "profile", profile: "profile-a" });
+		const writer = await Settings.loadForScope({ cwd: temp.path(), agentDir });
+		try {
+			const { ctx, session } = createControllerContext();
+			ctx.settings = settings;
+			session.setActiveModelProfile("profile-a");
+			const restoreModel = vi.spyOn(session, "restoreModelSelectionForRollback");
+			const reported = Promise.withResolvers<void>();
+			ctx.showError.mockImplementation(() => reported.resolve());
+			session.setModel = async (_nextModel, _role, options) => {
+				options?.onMutationStarted?.();
+				await commitDurableModelProfileOwnership(writer, { kind: "profile", profile: "profile-b" }, [
+					{ path: "modelRoles", op: "set", value: { default: "provider-b/winner" } },
+				]);
+				expect(readDurableModelProfileOwnership(settings).marker).toEqual({
+					kind: "profile",
+					profile: "profile-a",
+				});
+				throw new Error("another process committed profile-b");
+			};
+			const selector = await openReadySelector(ctx);
+			selectMenuAction(selector, 0);
+			await reported.promise;
+
+			const raw = Bun.YAML.parse(await Bun.file(path.join(agentDir, "config.yml")).text()) as Record<
+				string,
+				unknown
+			>;
+			expect(readDurableModelProfileOwnershipFromRaw(raw)).toMatchObject({
+				version: 2,
+				marker: { kind: "profile", profile: "profile-b" },
+			});
+			expect((raw.modelRoles as Record<string, unknown>).default).toBe("provider-b/winner");
+			expect(restoreModel).not.toHaveBeenCalled();
+			expect(session.dispose).toHaveBeenCalledTimes(1);
+		} finally {
+			await writer.close();
+			await settings.close();
+			temp.removeSync();
+		}
+	});
+
 	test("rolls back all targets when a later role setting write fails", async () => {
 		const { ctx, settings, session } = createControllerContext();
 		const originalModel = session.model;
-		const originalSetAgentModelOverride = settings.setAgentModelOverride.bind(settings);
-		vi.spyOn(settings, "setAgentModelOverride").mockImplementation((role, value) => {
-			if (role === "architect") throw new Error("role write failed");
-			originalSetAgentModelOverride(role, value);
-		});
+		vi.spyOn(settings, "commitAtomicBatchWithCurrent").mockRejectedValueOnce(new Error("role write failed"));
 		const selector = await openReadySelector(ctx);
 
 		selectMenuAction(selector, 7);
@@ -332,9 +586,7 @@ describe("SelectorController model batch assignments", () => {
 	test("restores a model-less session when all-target assignment fails", async () => {
 		const { ctx, settings, session } = createControllerContext();
 		session.model = undefined;
-		vi.spyOn(settings, "setAgentModelOverride").mockImplementation(() => {
-			throw new Error("role write failed");
-		});
+		vi.spyOn(settings, "commitAtomicBatchWithCurrent").mockRejectedValueOnce(new Error("role write failed"));
 		const selector = await openReadySelector(ctx);
 
 		selectMenuAction(selector, 7);
@@ -347,9 +599,7 @@ describe("SelectorController model batch assignments", () => {
 	test("role-only assignment failure restores profile-owned default state without rewriting the live model", async () => {
 		const { ctx, settings, session } = createControllerContext();
 		const restoreModel = vi.spyOn(session, "restoreModelSelectionForRollback");
-		vi.spyOn(settings, "setAgentModelOverride").mockImplementation(() => {
-			throw new Error("role write failed");
-		});
+		vi.spyOn(settings, "commitAtomicBatchWithCurrent").mockRejectedValueOnce(new Error("role write failed"));
 		const selector = await openReadySelector(ctx);
 
 		selectMenuAction(selector, 6);
@@ -583,6 +833,7 @@ describe("SelectorController model batch assignments", () => {
 				role: "default",
 				options: {
 					cause: "user-selection",
+					observedOwnership: { schemaVersion: 1, version: 0, marker: { kind: "inherit" } },
 					onMutationStarted: expect.any(Function),
 					recordUsage: false,
 					selector: "provider-a/selected",
@@ -658,5 +909,113 @@ describe("SelectorController model batch assignments", () => {
 			executor: "provider-a/original-executor:low",
 			architect: "provider-a/selected:high",
 		});
+	});
+
+	test("all-targets pick while a DEFAULT pick is queued is refused", async () => {
+		const { ctx, session, setModelCalls } = createControllerContext();
+		const turnEnded = Promise.withResolvers<void>();
+		const originalSetModel = session.setModel.bind(session);
+		session.isAwaitingIdle = true;
+		session.setModel = async (nextModel, role, options) => {
+			await turnEnded.promise;
+			await originalSetModel(nextModel, role, options);
+		};
+		const controller = new SelectorController(ctx as never);
+		// First pick: single DEFAULT
+		controller.showModelSelector();
+		await settleSelectorInput();
+		selectMenuAction(ctx.editorContainer.addChild.mock.calls[0]?.[0] as ModelSelectorComponent, 0);
+		// Don't await, so the first pick is blocked on setModel waiting for turnEnded
+
+		// Second pick: try to pick all-targets including DEFAULT (should be refused)
+		controller.showModelSelector();
+		await settleSelectorInput();
+		// Select "all targets" (index 7 in the menu)
+		selectMenuAction(ctx.editorContainer.addChild.mock.calls[1]?.[0] as ModelSelectorComponent, 7);
+		await settleSelectorInput();
+
+		// Second pick should be refused with status message
+		expect(ctx.showStatus).toHaveBeenCalledWith(
+			"A default model change is already queued until the agent is idle; pick again after it applies.",
+		);
+		// First pick hasn't completed yet, so setModel should not have been called for the second pick
+		expect(setModelCalls).toHaveLength(0);
+		// Now let the first pick complete
+		session.isAwaitingIdle = false;
+		turnEnded.resolve();
+		for (let attempt = 0; attempt < 10; attempt++) await settleSelectorInput();
+
+		// First pick should complete
+		expect(setModelCalls).toHaveLength(1);
+		expect(ctx.showError).not.toHaveBeenCalled();
+		expect(session.dispose).not.toHaveBeenCalled();
+		expect(session.model).toBe(selectedModel);
+	});
+
+	test("second single DEFAULT pick with slow getApiKey is refused", async () => {
+		const { ctx, session, setModelCalls } = createControllerContext();
+		const getApiKeyGate = Promise.withResolvers<string>();
+		session.modelRegistry.getApiKey.mockImplementation(async () => {
+			return getApiKeyGate.promise;
+		});
+		const controller = new SelectorController(ctx as never);
+		// First pick: starts and blocks on getApiKey
+		controller.showModelSelector();
+		await settleSelectorInput();
+		const firstSelector = ctx.editorContainer.addChild.mock.calls[0]?.[0] as ModelSelectorComponent;
+		selectMenuAction(firstSelector, 0);
+		// Don't await, so it's blocked on getApiKey
+
+		// Second pick: should be refused immediately because guard is already claimed
+		controller.showModelSelector();
+		await settleSelectorInput();
+		selectMenuAction(ctx.editorContainer.addChild.mock.calls[1]?.[0] as ModelSelectorComponent, 0);
+		await settleSelectorInput();
+
+		// Verify second pick was refused
+		expect(ctx.showStatus).toHaveBeenCalledWith(
+			"A default model change is already queued until the agent is idle; pick again after it applies.",
+		);
+		// First pick hasn't completed yet because getApiKey is still pending
+		expect(setModelCalls).toHaveLength(0);
+		// Resolve the first pick's getApiKey
+		getApiKeyGate.resolve("key");
+		for (let attempt = 0; attempt < 10; attempt++) await settleSelectorInput();
+		// First pick should complete now
+		expect(setModelCalls).toHaveLength(1);
+		expect(ctx.showError).not.toHaveBeenCalled();
+	});
+
+	test("a multi-role pick including DEFAULT during a running turn closes the selector before the turn ends", async () => {
+		const { ctx, session } = createControllerContext();
+		const turnEnded = Promise.withResolvers<void>();
+		const originalSetModel = session.setModel.bind(session);
+		session.isAwaitingIdle = true;
+		session.setModel = async (nextModel, role, options) => {
+			await turnEnded.promise;
+			await originalSetModel(nextModel, role, options);
+		};
+		const controller = new SelectorController(ctx as never);
+		controller.showModelSelector();
+		await settleSelectorInput();
+		const selector = ctx.editorContainer.addChild.mock.calls[0]?.[0] as ModelSelectorComponent;
+		// Select "all targets" (index 7 in the menu) which includes default
+		selectMenuAction(selector, 7);
+		await settleSelectorInput();
+
+		expect(ctx.restoreComposer).toHaveBeenCalledTimes(1);
+		expect(ctx.showStatus).toHaveBeenCalledWith("Default model change queued until the agent is idle.");
+
+		session.isAwaitingIdle = false;
+		turnEnded.resolve();
+		await settleSelectorInput();
+		await settleSelectorInput();
+
+		expect(session.model).toBe(selectedModel);
+		// After completion, should show the final status with all roles
+		expect(ctx.showStatus).toHaveBeenCalledWith(
+			"All model targets set to provider-a/selected for DEFAULT, EXECUTOR, ARCHITECT, PLANNER, CRITIC, IMAGE.",
+		);
+		expect(ctx.restoreComposer).toHaveBeenCalledTimes(1);
 	});
 });

@@ -1,5 +1,5 @@
 import type { AppKeybinding } from "../config/keybindings";
-import { operatorFacingMessage } from "../session/operator-message";
+import { operatorErrorMessage } from "../session/operator-error-message";
 
 export type FocusDomain = "composer" | "selector" | "overlay" | "global";
 
@@ -110,7 +110,9 @@ export class ActionRegistry<Context> {
 	}
 
 	#reportError(id: AppKeybinding, phase: "availability" | "execution", error: unknown): void {
-		const cause = operatorFacingMessage(error);
+		// Session refusals (for example a transcript another process changed) render
+		// their operator message instead of a machine code.
+		const cause = operatorErrorMessage(error, String(error));
 		try {
 			this.options.showError(`Action ${id} ${phase} failed: ${cause}`);
 		} catch {

@@ -218,13 +218,28 @@ describe("AgentSession retry fallback", () => {
 	});
 
 	afterEach(async () => {
-		if (session) {
-			await session.dispose();
-			session = undefined;
+		const errors: unknown[] = [];
+		for (const step of [
+			async () => {
+				if (session) {
+					const current = session;
+					session = undefined;
+					await current.dispose();
+				}
+			},
+			() => modelRegistry.dispose(),
+			() => authStorage.close(),
+		]) {
+			try {
+				await step();
+			} catch (error) {
+				errors.push(error);
+			}
 		}
-		authStorage.close();
 		tempDir.removeSync();
 		vi.restoreAllMocks();
+		if (errors.length === 1) throw errors[0];
+		if (errors.length > 1) throw new AggregateError(errors, "Fixture cleanup failed");
 	});
 
 	it("uses Google retry hints in quota errors before quota backoff", async () => {
@@ -1881,9 +1896,9 @@ describe("AgentSession retry fallback", () => {
 	it("rebuilds real tool metadata after awaited model transitions", async () => {
 		const replaceModel = getBundledModel("anthropic", "claude-sonnet-4-5");
 		const codexModel = getBundledModel("openai-codex", "gpt-5.5");
-		const hashlineModel = getBundledModel("zai", "glm-4.7");
-		if (!replaceModel || !codexModel || !hashlineModel) {
-			throw new Error("Expected bundled replace, Codex, and hashline models");
+		const replaceModel2 = getBundledModel("zai", "glm-4.7");
+		if (!replaceModel || !codexModel || !replaceModel2) {
+			throw new Error("Expected bundled replace and Codex models");
 		}
 		authStorage.setRuntimeApiKey("openai-codex", "openai-codex-test-key");
 		authStorage.setRuntimeApiKey("zai", "zai-test-key");
@@ -1891,14 +1906,20 @@ describe("AgentSession retry fallback", () => {
 		const settings = Settings.isolated({ "compaction.enabled": false, "edit.mode": "auto" });
 		const sessionManager = SessionManager.inMemory(tempDir.path());
 		let liveSession: AgentSession | undefined;
+		// Mirrors createAgentSession: a default selection prepares its prompt for the
+		// candidate model before publishing it, so tool metadata must follow that model.
+		let promptMetadataModel: Model | undefined;
+		const activeModelString = (): string | undefined => {
+			const model = promptMetadataModel ?? liveSession?.model;
+			return model ? `${model.provider}/${model.id}` : undefined;
+		};
 		const toolSession: ToolSession = {
 			cwd: tempDir.path(),
 			hasUI: false,
 			settings,
 			getSessionFile: () => sessionManager.getSessionFile() ?? null,
 			getSessionSpawns: () => "*",
-			getActiveModelString: () =>
-				liveSession?.model ? `${liveSession.model.provider}/${liveSession.model.id}` : undefined,
+			getActiveModelString: activeModelString,
 		};
 		const editTool = new EditTool(toolSession);
 		const readTool = new ReadTool(toolSession);
@@ -1921,7 +1942,8 @@ describe("AgentSession retry fallback", () => {
 			settings,
 			modelRegistry,
 			toolRegistry: new Map<string, AgentTool>(tools.map(tool => [tool.name, tool as AgentTool])),
-			rebuildSystemPrompt: async (toolNames, toolRegistry) => {
+			rebuildSystemPrompt: async (toolNames, toolRegistry, candidateModel) => {
+				promptMetadataModel = candidateModel;
 				const capturedTools = Object.fromEntries(
 					toolNames.map(name => {
 						const tool = toolRegistry.get(name);
@@ -1937,10 +1959,8 @@ describe("AgentSession retry fallback", () => {
 						];
 					}),
 				);
-				captures.push({
-					model: liveSession?.model ? `${liveSession.model.provider}/${liveSession.model.id}` : "unknown",
-					tools: capturedTools,
-				});
+				captures.push({ model: activeModelString() ?? "unknown", tools: capturedTools });
+				promptMetadataModel = undefined;
 				return { systemPrompt: ["captured"] };
 			},
 		});
@@ -1969,24 +1989,15 @@ describe("AgentSession retry fallback", () => {
 		expect(codexCapture.tools.read.description).not.toContain("copy it verbatim");
 		expect(codexCapture.tools.search.description).not.toContain("2-char suffix is a content fingerprint");
 
-		await liveSession.setModel(hashlineModel);
+		await liveSession.setModel(replaceModel2);
 		expect(captures).toHaveLength(3);
-		const hashlineCapture = captures[2];
-		expect(hashlineCapture).toMatchObject({
-			model: `${hashlineModel.provider}/${hashlineModel.id}`,
-			tools: { edit: { mode: "hashline", customWireName: undefined } },
-		});
-		expect(hashlineCapture.tools.edit.description).not.toBe(codexCapture.tools.edit.description);
-		expect(hashlineCapture.tools.edit.parameters).not.toBe(codexCapture.tools.edit.parameters);
-		expect(hashlineCapture.tools.read.description).toContain("copy it verbatim");
-		expect(hashlineCapture.tools.search.description).toContain("2-char suffix is a content fingerprint");
-
-		await liveSession.setModel(replaceModel);
-		expect(captures).toHaveLength(4);
-		expect(captures[3]).toMatchObject({
-			model: `${replaceModel.provider}/${replaceModel.id}`,
+		const replaceCapture2 = captures[2];
+		expect(replaceCapture2).toMatchObject({
+			model: `${replaceModel2.provider}/${replaceModel2.id}`,
 			tools: { edit: { mode: "replace", customWireName: undefined } },
 		});
+		expect(replaceCapture2.tools.edit.description).toBe(replaceCapture.tools.edit.description);
+		expect(replaceCapture2.tools.edit.parameters).toBe(replaceCapture.tools.edit.parameters);
 	});
 	it("normalizes suppression by base selector and clears it on model refresh", async () => {
 		const future = Date.now() + 60_000;

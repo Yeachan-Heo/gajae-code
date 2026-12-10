@@ -6,13 +6,18 @@ import type {
 	ToolCallLocation,
 	ToolKind,
 } from "@agentclientprotocol/sdk";
+import { sanitizeText } from "@gajae-code/utils";
 import type { AgentSessionEvent } from "../../session/agent-session";
 
 export type { AgentSessionEvent };
 
+import { boundAcpFinalText } from "../../sdk/acp/final-text";
 import { resolveToCwd } from "../../tools/path-utils";
 import type { TodoStatus } from "../../tools/todo-write";
-import type { AgentWireEventPayload } from "../shared/agent-wire/event-contract";
+import type {
+	AgentWireMappableEventPayload,
+	AgentWireTurnStreamCompactMessageUpdateEvent,
+} from "../shared/agent-wire/event-contract";
 
 interface MessageProgress {
 	textEmitted: boolean;
@@ -152,10 +157,13 @@ export function mapToolKind(toolName: string): ToolKind {
 }
 
 export function mapAgentWireEventPayloadToAcpSessionUpdates(
-	payload: AgentWireEventPayload,
+	payload: AgentWireMappableEventPayload,
 	sessionId: string,
 	options: AcpEventMapperOptions = {},
 ): SessionNotification[] {
+	if (payload.event.type === "message_update") {
+		return mapAssistantMessageUpdate(payload.event, sessionId, options);
+	}
 	return mapAgentSessionEventToAcpSessionUpdates(payload.event, sessionId, options);
 }
 
@@ -415,7 +423,7 @@ function assertNeverAcp(event: never): SessionNotification[] {
 }
 
 function mapAssistantMessageUpdate(
-	event: Extract<AgentSessionEvent, { type: "message_update" }>,
+	event: Extract<AgentSessionEvent, { type: "message_update" }> | AgentWireTurnStreamCompactMessageUpdateEvent,
 	sessionId: string,
 	options: AcpEventMapperOptions,
 ): SessionNotification[] {
@@ -434,13 +442,31 @@ function mapAssistantMessageUpdate(
 				progress.textEmitted = true;
 			}
 			break;
+		// Providers that stream summarized reasoning (Anthropic summarized thinking,
+		// OpenAI Responses and Codex reasoning summaries) emit it as
+		// `reasoning_summary_delta` instead of `thinking_delta`.
 		case "thinking_delta":
+		case "reasoning_summary_delta":
 			sessionUpdate = "agent_thought_chunk";
 			text = event.assistantMessageEvent.delta;
 			if (text.length > 0 && progress) {
 				progress.thoughtEmitted = true;
 			}
 			break;
+		// A summary that only arrives at its end (no deltas) would otherwise never reach the client.
+		case "reasoning_summary_end": {
+			if (!progress || progress.thoughtEmitted) {
+				return [];
+			}
+			const summary = event.assistantMessageEvent.content;
+			if (typeof summary !== "string" || summary.trim().length === 0) {
+				return [];
+			}
+			sessionUpdate = "agent_thought_chunk";
+			text = summary;
+			progress.thoughtEmitted = true;
+			break;
+		}
 		case "done":
 			if (progress?.textEmitted) {
 				return [];
@@ -581,6 +607,139 @@ function extractTodoEntries(phases: unknown[]): Array<{ content: string; status:
 function isTodoStatus(status: unknown): status is TodoStatus {
 	return status === "pending" || status === "in_progress" || status === "completed" || status === "abandoned";
 }
+
+/** Shallow copies stay recursive. Deeper rawInput values use one iterative pass. */
+const CLIENT_VALUE_MAX_DEPTH = 64;
+
+function isClientContainer(value: object): boolean {
+	if (Array.isArray(value)) return true;
+	const prototype = Object.getPrototypeOf(value);
+	return prototype === Object.prototype || prototype === null;
+}
+
+/** Strip terminal controls from tool-argument text copied into a session update. */
+function sanitizeClientValue(value: unknown): unknown {
+	return sanitizeClientValueWalk(value, new WeakMap(), 0);
+}
+
+function sanitizeClientValueWalk(value: unknown, seen: WeakMap<object, unknown>, depth: number): unknown {
+	if (typeof value === "string") {
+		const clean = sanitizeText(value);
+		return clean === value ? value : clean;
+	}
+	if (typeof value !== "object" || value === null) return value;
+	if (depth >= CLIENT_VALUE_MAX_DEPTH) return sanitizeClientTail(value, seen);
+	const existing = seen.get(value);
+	if (existing !== undefined) return existing;
+	if (Array.isArray(value)) {
+		const next: unknown[] = [];
+		seen.set(value, next);
+		let changed = false;
+		for (const item of value) {
+			const clean = sanitizeClientValueWalk(item, seen, depth + 1);
+			if (clean !== item) changed = true;
+			next.push(clean);
+		}
+		if (!changed) seen.set(value, value);
+		return changed ? next : value;
+	}
+	if (!isClientContainer(value)) return value;
+	const next = Object.create(Object.getPrototypeOf(value)) as Record<string, unknown>;
+	seen.set(value, next);
+	let changed = false;
+	for (const key of Object.keys(value)) {
+		const current = (value as Record<string, unknown>)[key];
+		const clean = sanitizeClientValueWalk(current, seen, depth + 1);
+		if (clean !== current) changed = true;
+		Object.defineProperty(next, key, { value: clean, enumerable: true, writable: true, configurable: true });
+	}
+	if (!changed) seen.set(value, value);
+	return changed ? next : value;
+}
+
+type ClientTailFrame = {
+	source: object;
+	keys: readonly string[] | null;
+	index: number;
+	box: object;
+	changed: boolean;
+	holdKey?: string | number;
+};
+
+/** Iterative copy of one nested rawInput value. Each container is entered once. Keys are copied as-is. */
+function sanitizeClientTail(root: object, seen: WeakMap<object, unknown>): unknown {
+	const cached = seen.get(root);
+	if (cached !== undefined) return cached;
+	if (!isClientContainer(root)) return root;
+
+	const open = (node: object): ClientTailFrame => {
+		const box = Array.isArray(node) ? [] : Object.create(Object.getPrototypeOf(node));
+		seen.set(node, box);
+		return {
+			source: node,
+			keys: Array.isArray(node) ? null : Object.keys(node),
+			index: 0,
+			box,
+			changed: false,
+		};
+	};
+	const put = (frame: ClientTailFrame, key: string | number, child: unknown, dirty: boolean): void => {
+		if (Array.isArray(frame.box)) (frame.box as unknown[]).push(child);
+		else {
+			Object.defineProperty(frame.box, String(key), {
+				value: child,
+				enumerable: true,
+				writable: true,
+				configurable: true,
+			});
+		}
+		if (dirty) frame.changed = true;
+	};
+
+	const stack = [open(root)];
+	let finished: unknown = stack[0]!.box;
+	while (stack.length > 0) {
+		const frame = stack[stack.length - 1]!;
+		const length = frame.keys === null ? (frame.source as unknown[]).length : frame.keys.length;
+		if (frame.index >= length) {
+			finished = frame.changed ? frame.box : frame.source;
+			if (!frame.changed) seen.set(frame.source, frame.source);
+			stack.pop();
+			const parent = stack[stack.length - 1];
+			if (parent && parent.holdKey !== undefined) {
+				put(parent, parent.holdKey, finished, finished !== frame.source);
+				parent.holdKey = undefined;
+			}
+			continue;
+		}
+		const key = frame.keys === null ? frame.index : frame.keys[frame.index]!;
+		const child =
+			frame.keys === null
+				? (frame.source as unknown[])[frame.index]
+				: (frame.source as Record<string, unknown>)[key];
+		frame.index += 1;
+		if (typeof child === "string") {
+			const clean = sanitizeText(child);
+			put(frame, key, clean, clean !== child);
+			continue;
+		}
+		if (typeof child === "object" && child !== null) {
+			const found = seen.get(child);
+			if (found !== undefined) {
+				put(frame, key, found, found !== child);
+				continue;
+			}
+			if (isClientContainer(child)) {
+				frame.holdKey = key;
+				stack.push(open(child));
+				continue;
+			}
+		}
+		put(frame, key, child, false);
+	}
+	return finished;
+}
+
 export function buildToolCallStartUpdate(input: {
 	toolCallId: string;
 	toolName: string;
@@ -595,7 +754,7 @@ export function buildToolCallStartUpdate(input: {
 		title: buildToolTitle(input.toolName, input.args, input.intent),
 		kind: mapToolKind(input.toolName),
 		status: input.status ?? "pending",
-		rawInput: input.args,
+		rawInput: sanitizeClientValue(input.args),
 	};
 	const content = buildToolStartContent(input.toolName, input.args);
 	if (content.length > 0) {
@@ -635,7 +794,9 @@ function buildToolStartContent(toolName: string, args: unknown): ToolCallContent
 		return [];
 	}
 	const command = extractStringProperty<CommandContainer>(args, "command");
-	return command ? [textToolCallContent(`$ ${command}`)] : [];
+	if (!command) return [];
+	const safeCommand = sanitizeText(command);
+	return safeCommand.length > 0 ? [textToolCallContent(`$ ${safeCommand}`)] : [];
 }
 
 function mergeToolUpdateContent(startContent: ToolCallContent[], resultContent: ToolCallContent[]): ToolCallContent[] {
@@ -676,7 +837,8 @@ function isCommandToolName(toolName: string): boolean {
 function buildToolTitle(toolName: string, args: unknown, intent: string | undefined): string {
 	const trimmedIntent = intent?.trim();
 	if (trimmedIntent) {
-		return trimmedIntent;
+		const safeIntent = sanitizeText(trimmedIntent).trim();
+		if (safeIntent.length > 0) return safeIntent;
 	}
 
 	const subject =
@@ -685,10 +847,11 @@ function buildToolTitle(toolName: string, args: unknown, intent: string | undefi
 		extractStringProperty<PatternContainer>(args, "pattern") ??
 		extractStringProperty<QueryContainer>(args, "query");
 	if (subject) {
-		return `${toolName}: ${subject}`;
+		const safeSubject = sanitizeText(subject);
+		if (safeSubject.length > 0) return sanitizeText(`${toolName}: ${safeSubject}`);
 	}
 
-	return toolName;
+	return sanitizeText(toolName);
 }
 
 /**
@@ -799,6 +962,11 @@ function extractToolCallContent(value: unknown): ToolCallContent[] {
 		terminalId && !hasTerminalContent(richContent, terminalId)
 			? [...richContent, terminalToolCallContent(terminalId)]
 			: richContent;
+	// Structured blocks already carry the result; the JSON/text fallback would only duplicate them
+	// (or dump base64 image data as text).
+	if (richContent.length > 0) {
+		return content;
+	}
 	const fallbackText = extractReadableText(value);
 	if (!fallbackText) {
 		return content;
@@ -1026,10 +1194,13 @@ function extractAssistantMessageText(value: unknown): string {
 	if (!Array.isArray(content)) {
 		return "";
 	}
-	return content
-		.map(block => extractStructuredText(block))
+	// Assistant text is not a tool preview: bound it like the final text so a non-streamed reply
+	// is not cut at the preview limit (which would also make it diverge from the final text).
+	const joined = content
+		.map(block => extractStringProperty<TextLikeContent>(block, "text"))
 		.filter((chunk): chunk is string => typeof chunk === "string" && chunk.length > 0)
 		.join("\n");
+	return boundAcpFinalText(joined).text;
 }
 
 function extractStructuredText(value: unknown): string | undefined {

@@ -11,7 +11,10 @@ import {
 	ManagedSessionDescendantStore,
 	managedDirectoryRoot,
 } from "../src/session/internal/managed-session-storage";
-import { SessionManager } from "../src/session/session-manager";
+import { SessionClaimSet } from "../src/session/internal/session-claim-set";
+import { getSessionMessageEntryId, SessionManager } from "../src/session/session-manager";
+import { SessionHeldError } from "../src/session/session-owner-holder";
+import { beginSessionTitleGeneration, isSessionTitleGenerationCurrent } from "../src/utils/session-title-generation";
 
 const roots: string[] = [];
 afterEach(async () => {
@@ -174,6 +177,85 @@ it("warns the operator once when the managed append fence rejects", async () => 
 	}
 });
 
+// A peer replaced the transcript: the expected-identity fence refuses the next append.
+async function replaceTranscript(file: string): Promise<void> {
+	await Bun.write(`${file}.successor`, await Bun.file(file).text());
+	await fs.rename(`${file}.successor`, file);
+}
+
+// The native append gave up waiting for another writer's hold (Linux-only natively).
+async function holdTranscriptBusy(): Promise<void> {
+	vi.spyOn(ManagedSessionDescendantStore.prototype, "appendExpectedIdentitySync").mockImplementationOnce(() => {
+		throw new Error("transcript_busy");
+	});
+}
+
+// Another process holds the session: enforce's write gate refuses before any write.
+async function holdSessionElsewhere(): Promise<void> {
+	vi.spyOn(SessionClaimSet.prototype, "checkWrite").mockImplementationOnce(() => {
+		throw new SessionHeldError("peer-session");
+	});
+}
+
+it.each([
+	{ refusal: "identity mismatch", refuse: replaceTranscript, error: ManagedAppendIdentityMismatchError },
+	{ refusal: "transcript_busy", refuse: holdTranscriptBusy, error: "transcript_busy" },
+	{ refusal: "session held", refuse: holdSessionElsewhere, error: SessionHeldError },
+])("leaves no entry id, title invalidation or revision advance behind a refused append ($refusal)", async ({
+	refuse,
+	error,
+}) => {
+	const root = await makeRoot();
+	const manager = SessionManager.create(root, SessionManager.managedDestination(root, path.join(root, "agent")));
+	try {
+		manager.appendMessage({ role: "user", content: "original", timestamp: 1 });
+		await manager.ensureOnDisk();
+		const file = manager.getSessionFile();
+		if (!file) throw new Error("Missing transcript");
+		await refuse(file);
+		const transcript = await Bun.file(file).text();
+		const entriesBefore = manager.getEntries().map(entry => entry.id);
+		const leafBefore = manager.getLeafId();
+		const revisionsBefore = manager.revisionSnapshot();
+		const titleGeneration = beginSessionTitleGeneration(manager);
+		const loser = { role: "user" as const, content: "loser", timestamp: 2 };
+
+		expect(() => manager.appendMessage(loser)).toThrow(error);
+
+		expect(manager.getEntries().map(entry => entry.id)).toEqual(entriesBefore);
+		expect(manager.getLeafId()).toBe(leafBefore);
+		// Nothing was written, so the message must not claim a transcript entry.
+		expect(getSessionMessageEntryId(loser)).toBeUndefined();
+		// A pending title regeneration is still current: no newer user message landed.
+		expect(isSessionTitleGenerationCurrent(manager, titleGeneration)).toBe(true);
+		expect(manager.revisionSnapshot()).toEqual(revisionsBefore);
+		expect(await Bun.file(file).text()).toBe(transcript);
+	} finally {
+		await manager.closeStrict();
+	}
+});
+
+it("keeps a message's previous entry id when appending it again is refused", async () => {
+	const root = await makeRoot();
+	const manager = SessionManager.create(root, SessionManager.managedDestination(root, path.join(root, "agent")));
+	try {
+		const message = { role: "user" as const, content: "original", timestamp: 1 };
+		const durableId = manager.appendMessage(message);
+		await manager.ensureOnDisk();
+		const file = manager.getSessionFile();
+		if (!file) throw new Error("Missing transcript");
+		await replaceTranscript(file);
+
+		expect(() => manager.appendMessage(message)).toThrow(ManagedAppendIdentityMismatchError);
+
+		// The refused attempt's id is gone; the entry the message already owns is not.
+		expect(getSessionMessageEntryId(message)).toBe(durableId);
+		expect(manager.getEntry(durableId)).toBeDefined();
+	} finally {
+		await manager.closeStrict();
+	}
+});
+
 it("retains close_unknown for a genuine managed append I/O failure", async () => {
 	const root = await makeRoot();
 	const manager = SessionManager.create(root, SessionManager.managedDestination(root, path.join(root, "agent")));
@@ -211,16 +293,19 @@ it.each([false, true])("detaches only the retired owner's observer (replacement:
 		expect(retired).not.toHaveBeenCalled();
 		expect(successor).toHaveBeenCalledTimes(replacement ? 1 : 0);
 	} finally {
-		await manager.close();
+		await manager.closeStrict();
 	}
 });
 
-it("releases observer registrations after disposal and bounded manager replacement", async () => {
+it.each([false, true])("releases observer registrations after disposal (bounded replacement: %s)", async fork => {
 	const root = await makeRoot();
 	const manager = SessionManager.create(root, SessionManager.managedDestination(root, path.join(root, "agent")));
 	const registrations = new Map<SessionManager, { detach: () => void; closed: boolean }>();
 	const originalSet = SessionManager.prototype.setPersistErrorObserver;
-	vi.spyOn(SessionManager.prototype, "setPersistErrorObserver").mockImplementation(function (observer) {
+	vi.spyOn(SessionManager.prototype, "setPersistErrorObserver").mockImplementation(function (
+		this: SessionManager,
+		observer,
+	) {
 		const detach = originalSet.call(this, observer);
 		const registration = {
 			detach: vi.fn(() => detach?.()),
@@ -230,13 +315,65 @@ it("releases observer registrations after disposal and bounded manager replaceme
 		return registration.detach;
 	});
 	const originalClose = SessionManager.prototype.close;
-	vi.spyOn(SessionManager.prototype, "close").mockImplementation(async function () {
+	vi.spyOn(SessionManager.prototype, "close").mockImplementation(async function (this: SessionManager) {
 		await originalClose.call(this);
 		const registration = registrations.get(this);
 		if (registration) {
 			expect(registration.detach).not.toHaveBeenCalled();
 			registration.closed = true;
 		}
+	});
+	const originalCloseStrict = SessionManager.prototype.closeStrict;
+	vi.spyOn(SessionManager.prototype, "closeStrict").mockImplementation(async function (this: SessionManager) {
+		const result = await originalCloseStrict.call(this);
+		const registration = registrations.get(this);
+		if (registration) {
+			expect(registration.detach).not.toHaveBeenCalled();
+			registration.closed = result.kind === "closed";
+		}
+		return result;
+	});
+	const auth = await AuthStorage.create(path.join(root, "auth.db"));
+	const session = new AgentSession({
+		agent: new Agent(),
+		sessionManager: manager,
+		settings: Settings.isolated({ "compaction.enabled": false }),
+		modelRegistry: new ModelRegistry(auth, path.join(root, "models.yml")),
+	});
+	try {
+		manager.appendMessage({ role: "user", content: "original", timestamp: 1 });
+		await manager.ensureOnDisk();
+		if (fork) {
+			const stats = manager.getSessionMemoryStats();
+			vi.spyOn(manager, "getSessionMemoryStats").mockReturnValue({ ...stats, coldRetirementActive: true });
+			expect(await session.fork()).toBe(true);
+			expect(session.sessionManager).not.toBe(manager);
+			expect(registrations.get(manager)?.closed).toBe(true);
+			expect(registrations.get(manager)?.detach).toHaveBeenCalledTimes(1);
+		}
+		expect(registrations.get(session.sessionManager)?.detach).not.toHaveBeenCalled();
+		await session.dispose();
+		expect(registrations.get(session.sessionManager)?.closed).toBe(true);
+		expect(registrations.get(session.sessionManager)?.detach).toHaveBeenCalledTimes(1);
+	} finally {
+		await session.dispose();
+		auth.close();
+	}
+});
+
+it("detaches a rejected successor after close while restoring the predecessor's observer", async () => {
+	const root = await makeRoot();
+	const manager = SessionManager.create(root, SessionManager.managedDestination(root, path.join(root, "agent")));
+	const registrations = new Map<SessionManager, Array<() => void>>();
+	const originalSet = SessionManager.prototype.setPersistErrorObserver;
+	vi.spyOn(SessionManager.prototype, "setPersistErrorObserver").mockImplementation(function (
+		this: SessionManager,
+		observer,
+	) {
+		const detach = originalSet.call(this, observer);
+		const tracked = vi.fn(() => detach?.());
+		registrations.set(this, [...(registrations.get(this) ?? []), tracked]);
+		return tracked;
 	});
 	const auth = await AuthStorage.create(path.join(root, "auth.db"));
 	const session = new AgentSession({
@@ -250,14 +387,18 @@ it("releases observer registrations after disposal and bounded manager replaceme
 		await manager.ensureOnDisk();
 		const stats = manager.getSessionMemoryStats();
 		vi.spyOn(manager, "getSessionMemoryStats").mockReturnValue({ ...stats, coldRetirementActive: true });
-		expect(await session.fork()).toBe(true);
-		expect(session.sessionManager).not.toBe(manager);
-		expect(registrations.get(manager)?.closed).toBe(true);
-		expect(registrations.get(manager)?.detach).toHaveBeenCalledTimes(1);
-		expect(registrations.get(session.sessionManager)?.detach).not.toHaveBeenCalled();
+		vi.spyOn(session, "retireSessionAgentModelOverrides").mockImplementationOnce(() => {
+			throw new Error("adoption failed");
+		});
+		await expect(session.fork()).rejects.toThrow("adoption failed");
+		expect(session.sessionManager).toBe(manager);
+		const successor = [...registrations.keys()].find(candidate => candidate !== manager);
+		expect(successor).toBeDefined();
+		expect(registrations.get(successor!)?.[0]).toHaveBeenCalledTimes(1);
+		expect(registrations.get(manager)?.[0]).toHaveBeenCalledTimes(1);
+		expect(registrations.get(manager)?.[1]).not.toHaveBeenCalled();
 		await session.dispose();
-		expect(registrations.get(session.sessionManager)?.closed).toBe(true);
-		expect(registrations.get(session.sessionManager)?.detach).toHaveBeenCalledTimes(1);
+		expect(registrations.get(manager)?.[1]).toHaveBeenCalledTimes(1);
 	} finally {
 		await session.dispose();
 		auth.close();

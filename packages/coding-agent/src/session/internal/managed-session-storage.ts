@@ -11,11 +11,30 @@ import type {
 	RecoveryFsFile,
 	RecoveryFsIdentity,
 	RecoveryFsResult,
+	RecoveryFsRetainedCleanupResult,
 	RecoveryFsRoot,
 } from "@gajae-code/natives";
 import { isEnoent, logger } from "@gajae-code/utils";
 import { isProcessIncarnation, observeProcessIncarnation } from "../../sdk/broker/process-incarnation";
-import type { SessionStorageRangeSnapshot, SessionStorageStat } from "../session-storage";
+import {
+	canonicalFileId,
+	captureManagedFileNoFollow,
+	captureManagedFileNoFollowBounded,
+	captureManagedFileNoFollowLimit,
+	captureManagedFilePrefixNoFollow,
+	I64_ABS_MIN,
+	identity,
+	MANAGED_ARTIFACT_MAX_FILE_BYTES,
+	MANAGED_ARTIFACT_MAX_FILES,
+	MANAGED_SESSION_READ_RANGE_MAX_BYTES,
+	type ManagedFileIdentity,
+	type ManagedFileSnapshot,
+	sameIdentity,
+	U64_MAX,
+	validateManagedArtifactTree,
+	validateNativeSecurityResult,
+} from "../../sdk/session-readonly/inspection";
+import type { SessionStorageRangeSnapshot, SessionStorageStat } from "../../sdk/session-readonly/storage";
 import {
 	classifyNativePublishOutcome,
 	formatNativePublishDiagnostic,
@@ -47,11 +66,6 @@ function nativeSessionStorage(): NativeManagedSessionStorage {
 	return require("@gajae-code/natives") as NativeManagedSessionStorage;
 }
 
-export const MANAGED_ARTIFACT_MAX_DEPTH = 32;
-export const MANAGED_ARTIFACT_MAX_FILES = 50_000;
-export const MANAGED_ARTIFACT_MAX_FILE_BYTES = 128 * 1024 * 1024;
-export const MANAGED_ARTIFACT_MAX_TOTAL_BYTES = 512 * 1024 * 1024;
-export const MANAGED_SESSION_READ_RANGE_MAX_BYTES = 64 * 1024 * 1024;
 const REPLACEMENT_CLEANUP_RECEIPT_MAX_BYTES = 64 * 1024;
 const REPLACEMENT_CLEANUP_RECEIPT_SCAN_LIMIT = MANAGED_ARTIFACT_MAX_FILES;
 export const MANAGED_ARTIFACT_COPY_BATCH_SIZE = 256;
@@ -59,12 +73,19 @@ const LOCK_LEASE_MS = 60_000;
 const LOCK_HEARTBEAT_MS = 10_000;
 const LOCK_WAIT_MS = 5_000;
 
+/**
+ * Operator text for a fence rejection during startup, before this process ran anything
+ * in the session: the resume itself did not happen, so there is nothing to recover.
+ */
+export const RESUME_REJECTED_OPERATOR_MESSAGE =
+	"Session was resumed by another process; this resume did not run. Retry, or resume a different session.";
+
 /** A pre-mutation append fence rejection: no bytes from this append were written. */
 export class ManagedAppendIdentityMismatchError extends Error {
 	readonly code = "managed_append_identity_mismatch";
 	readonly relativePath: string;
 	readonly operatorMessage =
-		"Session was resumed by another process; this resume did not run. Retry, or resume a different session.";
+		"Another process changed this session's transcript, so this process stopped saving to it. To continue, reopen the session with /resume (or gjc --resume), or fork it with gjc --fork.";
 
 	constructor(relativePath: string) {
 		super("managed_append_identity_mismatch");
@@ -104,6 +125,12 @@ export class ManagedReplaceError extends Error {
 	/** Path-free Windows NTSTATUS of the underlying pre-mutation failure, when
 	 * the native layer preserved one (e.g. `0xC0000043` for a sharing violation). */
 	readonly windowsErrorCode: string | undefined;
+	/** ACL failure detail: offending principal (account name or SID string).
+	 * Present only when code is "acl_present" on Windows exact-replace pre-mutation failures. */
+	readonly aclFailurePrincipal: string | undefined;
+	/** ACL failure detail: whether the offending ACE is inherited from a parent directory.
+	 * Present only when code is "acl_present" on Windows exact-replace pre-mutation failures. */
+	readonly aclFailureInherited: boolean | undefined;
 	readonly replacementCause: unknown;
 
 	constructor(result: NativeExactUnlinkResult, cleanupReceiptPath: string, replacementCause?: unknown) {
@@ -117,6 +144,8 @@ export class ManagedReplaceError extends Error {
 		this.retainedPlaceholderPath = result.retainedPlaceholderPath;
 		this.retainedUnknownPath = result.retainedUnknownPath;
 		this.windowsErrorCode = result.windowsErrorCode;
+		this.aclFailurePrincipal = result.aclFailurePrincipal;
+		this.aclFailureInherited = result.aclFailureInherited;
 		this.replacementCause = replacementCause;
 	}
 }
@@ -131,9 +160,23 @@ export class ManagedCommittedMutationError extends Error {
 	}
 }
 
+/**
+ * Codes the native append returns only before it writes: nothing reached the transcript, so they
+ * are plain refusals, not an uncertain committed append. `identity_mismatch` is the identity
+ * fence's refusal (a change found after the write is `identity_changed_after_write`), and
+ * `transcript_busy` a bounded wait for another writer that ran out.
+ */
+const MANAGED_APPEND_PRE_WRITE_CODES = new Set([
+	"content_too_large",
+	"too_large",
+	"header_patch_write_failed",
+	"identity_mismatch",
+	"transcript_busy",
+]);
+
 function managedAppendFailure(code: string | undefined): Error {
 	const error = new Error(code ?? "managed_append_failed");
-	return code === "content_too_large" || code === "too_large" || code === "header_patch_write_failed"
+	return code !== undefined && MANAGED_APPEND_PRE_WRITE_CODES.has(code)
 		? error
 		: new ManagedCommittedMutationError("append", error);
 }
@@ -169,11 +212,89 @@ function exactUnlinkCompleted(result: NativeExactUnlinkResult): boolean {
 	);
 }
 
+export type ManagedTreeRemovalOutcome =
+	| { route: "exact"; result: NativeExactUnlinkResult }
+	| { route: "retained"; result: RecoveryFsRetainedCleanupResult };
+
+/** Evidence of an attempted removal, not permission to replay or reclaim retained paths. */
+export class ManagedTreeRemovalError extends Error {
+	constructor(
+		readonly targetPath: string,
+		readonly expected: NativeDirectoryTreeSnapshot,
+		readonly phase: "native_threw" | "native_returned" | "post_effect_authority_check",
+		readonly outcome: ManagedTreeRemovalOutcome | undefined,
+		readonly authorityCheckFailure?: unknown,
+		cause?: unknown,
+	) {
+		super(
+			phase === "post_effect_authority_check"
+				? "managed_remove_authority_uncertain"
+				: (outcome?.result.code ?? "managed_remove_failed"),
+			cause === undefined ? undefined : { cause },
+		);
+		this.name = "ManagedTreeRemovalError";
+	}
+}
+
+// Mirrors native directory_tree_transition_name, including bounded-component and replay names.
+function managedTreeDetachedPath(targetPath: string): string {
+	const basename = path.basename(targetPath);
+	if (basename.endsWith(".removing")) return targetPath;
+	const detachedName =
+		Buffer.byteLength(`${basename}.removing`) <= 255
+			? `${basename}.removing`
+			: `.gjc-lock-${createHash("sha256").update(basename).digest("hex")}.removing`;
+	return path.join(path.dirname(targetPath), detachedName);
+}
+
+/** Only direct native durable retirement is certified; retained recoveryPath is evidence only. */
+export function classifyManagedTreePayloadRetirement(error: unknown):
+	| {
+			kind: "payload_retired";
+			detachedPath: string;
+			retainedPlaceholderPath: string | undefined;
+			evidence: ManagedTreeRemovalError;
+	  }
+	| undefined {
+	if (!(error instanceof ManagedTreeRemovalError) || error.phase !== "native_returned") return undefined;
+	if (error.outcome?.route !== "exact") return undefined;
+	const result = error.outcome.result;
+	if (
+		result.ok ||
+		!exactUnlinkCompleted(result) ||
+		result.detachedPath === undefined ||
+		result.detachedPath !== managedTreeDetachedPath(error.targetPath)
+	)
+		return undefined;
+	return {
+		kind: "payload_retired",
+		detachedPath: result.detachedPath,
+		retainedPlaceholderPath: result.retainedPlaceholderPath,
+		evidence: error,
+	};
+}
+
+/** Test-only observation seam after the native effect and before binding verification. */
+export const ManagedTreeRemovalTestHooks: {
+	afterNativeRemoval?: (targetPath: string, outcome: ManagedTreeRemovalOutcome) => void;
+} = {};
+
+class ReplacementReceiptCaptureDeferredError extends Error {
+	constructor(
+		readonly receiptPath: string,
+		cause: Error,
+	) {
+		super("managed_replace_receipt_capture_deferred", { cause });
+		this.name = "ReplacementReceiptCaptureDeferredError";
+	}
+}
+
 function isRetryableReplacementReceiptCleanupError(error: unknown): boolean {
 	return (
-		error instanceof Error &&
-		(error.message === "managed_replace_receipt_cleanup_pending:io_error" ||
-			error.message === "managed_replace_receipt_cleanup_pending:access_denied")
+		error instanceof ReplacementReceiptCaptureDeferredError ||
+		(error instanceof Error &&
+			(error.message === "managed_replace_receipt_cleanup_pending:io_error" ||
+				error.message === "managed_replace_receipt_cleanup_pending:access_denied"))
 	);
 }
 
@@ -278,32 +399,6 @@ export interface ManagedStorageLock {
 	release(): Promise<void>;
 }
 
-export interface ManagedFileSnapshot {
-	bytes: Buffer;
-	identity: {
-		dev: bigint;
-		ino: bigint;
-		nlink: bigint;
-		size: number;
-		mtimeNs: bigint;
-		ctimeNs: bigint;
-		sha256: string;
-	};
-}
-/**
- * Descriptor identity of one managed file object. Append receipts include a
- * content digest when the append implementation has already computed it.
- */
-export interface ManagedFileIdentity {
-	dev: bigint;
-	ino: bigint;
-	nlink: bigint;
-	size: number;
-	mtimeNs: bigint;
-	ctimeNs: bigint;
-	sha256?: string;
-}
-
 /**
  * Post-operation evidence for one managed append. `descriptor` is the
  * `SessionStorageStat`-shaped snapshot of the retained/successor object captured
@@ -398,6 +493,12 @@ type ReplacementReceiptPublisher = {
 // evidence that its sibling has finished publishing.
 const replacementPublisherOwnerId = randomUUID();
 const activeReplacementAttempts = new Set<string>();
+// Attempts this isolate saw refused at the destination lock, before the exact replacement renamed
+// anything, whose staging copy could not be removed and whose receipt was kept: the only copies
+// reconciliation may reclaim, as nothing else proves a copy was never published and its writer is
+// done with it. Keyed by attempt id; an empty map after a restart leaves any residue to the old
+// receipt handling.
+const refusedReplacementCopies = new Map<string, { staging: string; successor: ManagedFileSnapshot["identity"] }>();
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
 /** Exact quarantine names used when native exact-unlink leaves a scrubbed lock inode. */
@@ -474,14 +575,6 @@ type LegacyReplacementCleanupIdentity = {
 	ctimeNs: bigint;
 	sha256: string;
 };
-
-const U64_MAX = 18_446_744_073_709_551_615n;
-const I64_ABS_MIN = 9_223_372_036_854_775_808n;
-
-function canonicalFileId(value: bigint): bigint {
-	if (value < -I64_ABS_MIN || value > U64_MAX) throw new Error("file_identity_out_of_range");
-	return BigInt.asUintN(64, value);
-}
 
 function parseCanonicalU64(value: unknown): bigint | undefined {
 	if (typeof value !== "string" || !/^(0|[1-9][0-9]*)$/.test(value) || value.length > 20) return undefined;
@@ -752,6 +845,16 @@ function remnantReapQuarantineName(pathname: string): string {
 	const basename = path.basename(pathname);
 	const destination = replacementStagingDestination(basename) ?? remnantReapDestination(basename) ?? basename;
 	return `.gjc-remnant-reap-${Buffer.from(destination).toString("hex")}-${randomUUID()}`;
+}
+
+/**
+ * The name reclaiming a refused copy parks it under while unlinking: derived from the attempt id and a
+ * short digest of the destination basename, so every pass finds the same name, and bounded whatever
+ * the basename's length (any valid transcript name keeps it far under NAME_MAX).
+ */
+function refusedCopyQuarantineName(destinationBasename: string, attempt: string): string {
+	const digest = createHash("sha256").update(destinationBasename).digest("hex").slice(0, 16);
+	return `.gjc-refused-copy-${attempt}-${digest}`;
 }
 
 function isRegularReaperFile(stat: fs.BigIntStats): boolean {
@@ -1102,100 +1205,6 @@ export async function reapScrubbedProtocolRemnants(
 	return reportScrubbedProtocolRemnantReap(reaped, failures);
 }
 
-const ACL_FAILURE_CODES = new Set(["acl_denied", "acl_io_error", "acl_present", "acl_malformed", "acl_unknown"]);
-const ACL_CLEAR_EVIDENCE = new Set(["cleared", "already_absent", "unsupported", "not_run"]);
-const GENERAL_FAILURE_CODES = new Set([
-	"acl_unavailable",
-	"acl_apply_failed",
-	"acl_verify_failed",
-	"not_found",
-	"not_directory",
-	"network_unsupported",
-	"reparse_point",
-	"identity_unavailable",
-	"identity_mismatch",
-	"owner_mismatch",
-	"access_denied",
-	"mode_mismatch",
-	"io_error",
-]);
-
-function hasOnlyKeys(value: Record<string, unknown>, allowed: readonly string[]): boolean {
-	return Object.keys(value).every(key => allowed.includes(key));
-}
-const ACL_QUERY_EVIDENCE = new Set(["absent", "unsupported"]);
-
-export function validateNativeSecurityResult(
-	value: unknown,
-	operation: "apply" | "verify",
-	kind: "directory" | "file",
-): NativeOwnerOnlySecurityResult {
-	if (!value || typeof value !== "object" || typeof (value as { ok?: unknown }).ok !== "boolean") {
-		throw new Error("Malformed owner-only security result");
-	}
-	const result = value as Record<string, unknown>;
-	if (result.ok === false) {
-		if (typeof result.code !== "string") throw new Error("Malformed owner-only security failure");
-		if (!ACL_FAILURE_CODES.has(result.code) && !GENERAL_FAILURE_CODES.has(result.code)) {
-			throw new Error("Unknown owner-only security failure code");
-		}
-		if (ACL_FAILURE_CODES.has(result.code)) {
-			if (
-				(result.operation !== "clear" && result.operation !== "query") ||
-				(result.attribute !== "access" && result.attribute !== "default")
-			) {
-				throw new Error("Malformed ACL security failure evidence");
-			}
-			if (operation === "verify" && result.operation !== "query") {
-				throw new Error("Verify failure unexpectedly reports ACL mutation");
-			}
-		} else if (result.operation !== undefined || result.attribute !== undefined) {
-			throw new Error("Unexpected ACL fields on owner-only security failure");
-		}
-		if (!hasOnlyKeys(result, ["ok", "code", "operation", "attribute"])) {
-			throw new Error("Unexpected owner-only security failure fields");
-		}
-		return value as NativeOwnerOnlySecurityResult;
-	}
-	if (process.platform !== "linux") {
-		if (!hasOnlyKeys(result, ["ok"])) throw new Error("Malformed non-Linux security success");
-		return value as NativeOwnerOnlySecurityResult;
-	}
-	if (result.platform !== "linux" || result.kind !== kind || result.protocol !== operation) {
-		throw new Error("Malformed Linux security success envelope");
-	}
-	if (result.code !== undefined || result.operation !== undefined || result.attribute !== undefined) {
-		throw new Error("Unexpected failure fields on Linux security success");
-	}
-	if (!hasOnlyKeys(result, ["ok", "platform", "kind", "protocol", "aclEvidence"])) {
-		throw new Error("Unexpected Linux security success fields");
-	}
-	const evidence = result.aclEvidence;
-	if (!evidence || typeof evidence !== "object") throw new Error("Missing Linux ACL evidence");
-	const record = evidence as Record<string, unknown>;
-	const validateAttribute = (candidate: unknown): void => {
-		if (!candidate || typeof candidate !== "object") throw new Error("Malformed Linux ACL attribute evidence");
-		const attribute = candidate as Record<string, unknown>;
-		if (!hasOnlyKeys(attribute, ["clear", "query"])) throw new Error("Unexpected Linux ACL evidence fields");
-		if (!ACL_CLEAR_EVIDENCE.has(String(attribute.clear)) || !ACL_QUERY_EVIDENCE.has(String(attribute.query))) {
-			throw new Error("Unknown Linux ACL attribute evidence");
-		}
-		if (operation === "verify" && attribute.clear !== "not_run") {
-			throw new Error("Verify result unexpectedly reports ACL mutation");
-		}
-		if (operation === "apply" && attribute.clear === "not_run") {
-			throw new Error("Apply result omitted ACL mutation evidence");
-		}
-	};
-	validateAttribute(record.access);
-	if (kind === "directory") validateAttribute(record.default);
-	else if (record.default !== undefined) throw new Error("File result unexpectedly carries default ACL evidence");
-	if (!hasOnlyKeys(record, kind === "directory" ? ["access", "default"] : ["access"])) {
-		throw new Error("Unexpected Linux ACL evidence attributes");
-	}
-	return value as NativeOwnerOnlySecurityResult;
-}
-
 type NativeSecurity = NativeOwnerOnlySecurityResult;
 type RetainedManagedReplacer = {
 	replaceManaged(
@@ -1239,10 +1248,13 @@ export interface ManagedLockReleaseTestEvent {
 	readonly fd: number;
 }
 
-/** Test-only seams around managed lock retirement and release verification. */
+/** Test-only seams around managed lock contention, retirement and release verification. */
 export const ManagedLockTestHooks: {
+	beforeContentionWait?: (lockPath: string) => void;
 	beforeObservedRetirement?: (event: ManagedLockRetirementTestEvent) => void;
+	afterObservedRetirement?: (event: ManagedLockRetirementTestEvent) => void;
 	beforeReleaseDescriptorVerification?: (event: ManagedLockReleaseTestEvent) => void;
+	afterReleaseDurable?: (lockPath: string) => void;
 } = {};
 
 /** Captured configured-root authority for managed paths only. */
@@ -1933,6 +1945,93 @@ export class ManagedSessionDescendantStore {
 		}
 	}
 
+	#captureReplacementCleanupReceipt(
+		operation: "canonical_receipt" | "detached_placeholder_receipt",
+		pathname: string,
+		expected: { dev: bigint; ino: bigint },
+		maxBytes?: number,
+	): ManagedFileSnapshot {
+		let admitted: ManagedFileIdentity | undefined;
+		try {
+			return captureManagedFileNoFollowLimit(pathname, maxBytes, false, (_size, descriptor) => {
+				admitted = descriptor;
+			});
+		} catch (error) {
+			// Disappearance is already handled by the caller, without a fatal log.
+			if ((error as NodeJS.ErrnoException)?.code === "ENOENT") throw error;
+			// Only a capture of the exact receipt inode may defer advisory cleanup.
+			// Never reinterpret source_changed from transcript append or from an
+			// unbound receipt, symlink, hard link, or substituted pathname.
+			const mayDefer =
+				error instanceof Error &&
+				error.message === "source_changed" &&
+				admitted?.dev === expected.dev &&
+				admitted.ino === expected.ino &&
+				admitted.nlink === 1n;
+			let rootFailure: unknown;
+			try {
+				this.#assertBound();
+			} catch (failure) {
+				rootFailure = failure;
+			}
+			let named: fs.BigIntStats | undefined;
+			let observationFailure: unknown;
+			if (!rootFailure) {
+				try {
+					named = fs.lstatSync(pathname, { bigint: true });
+				} catch (failure) {
+					observationFailure = failure;
+				}
+			}
+			const disappeared = (observationFailure as NodeJS.ErrnoException)?.code === "ENOENT";
+			if (
+				mayDefer &&
+				!rootFailure &&
+				(disappeared ||
+					(named?.isFile() &&
+						!named.isSymbolicLink() &&
+						canonicalFileId(named.dev) === expected.dev &&
+						canonicalFileId(named.ino) === expected.ino &&
+						named.nlink === 1n))
+			) {
+				// Leave peer retirement untouched for a later scan. The caller still
+				// performs every root and target-append check before its mutation.
+				throw new ReplacementReceiptCaptureDeferredError(pathname, error);
+			}
+			const failure = mayDefer ? (rootFailure ?? observationFailure ?? error) : error;
+			const metadata = (descriptor: ManagedFileIdentity | undefined) =>
+				descriptor
+					? {
+							dev: descriptor.dev.toString(),
+							ino: descriptor.ino.toString(),
+							nlink: descriptor.nlink.toString(),
+							size: String(descriptor.size),
+							mtimeNs: descriptor.mtimeNs.toString(),
+							ctimeNs: descriptor.ctimeNs.toString(),
+						}
+					: null;
+			const message = (value: unknown) => (value instanceof Error ? value.message : String(value)).slice(0, 512);
+			logger.error("Managed replacement receipt capture failed", {
+				operation,
+				receiptPath: pathname,
+				expectedReceipt: { dev: expected.dev.toString(), ino: expected.ino.toString() },
+				descriptorBeforeCapture: metadata(admitted),
+				descriptorAtFailure: null,
+				pathnameAfterFailure: {
+					evidence: "post_failure_lstat_not_descriptor_at_failure",
+					kind: rootFailure ? "root_unbound" : named ? "observed" : disappeared ? "missing" : "unavailable",
+					identity: named ? metadata(identity(named)) : null,
+					isRegularFile: named?.isFile() ?? null,
+					isSymbolicLink: named?.isSymbolicLink() ?? null,
+					error: rootFailure || observationFailure ? message(rootFailure ?? observationFailure) : null,
+				},
+				captureError: message(error),
+				refusalError: message(failure),
+			});
+			throw failure;
+		}
+	}
+
 	#recoverReplacementCleanupPlaceholder(
 		receiptPath: string,
 		binding: { predecessor: { dev: bigint; ino: bigint }; receipt: { dev: bigint; ino: bigint } },
@@ -1945,7 +2044,11 @@ export class ManagedSessionDescendantStore {
 		);
 		let detachedReceipt: ManagedFileSnapshot;
 		try {
-			detachedReceipt = captureManagedFileNoFollow(detachedReceiptPath);
+			detachedReceipt = this.#captureReplacementCleanupReceipt(
+				"detached_placeholder_receipt",
+				detachedReceiptPath,
+				binding.receipt,
+			);
 		} catch (error) {
 			if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
 			throw error;
@@ -2033,12 +2136,106 @@ export class ManagedSessionDescendantStore {
 		return true;
 	}
 
+	/**
+	 * A receipt this isolate kept for a replacement it saw refused at the destination lock, before the
+	 * exact replacement renamed anything, because the staging copy could not be removed. That refusal
+	 * is the only proof accepted that a copy was never published and that its writer is done with it,
+	 * so only those copies are reclaimed. Any other receipt (another process's, an older or dead
+	 * publisher's, or this process's own after a restart) keeps the old handling, and its files are not
+	 * touched. The copy is at the staging name or at the quarantine name derived from it, holding
+	 * exactly the successor recorded at the refusal with a single link. It is removed through the
+	 * native exact unlink, and the removal synced, before the caller retires the receipt. Names holding
+	 * no file or another inode, or the recorded inode with a second link, are left alone and the
+	 * receipt retired as before. The recorded single-link inode with any other size, mtime or digest,
+	 * or a removal that does not finish, keeps the canonical receipt for a later pass (a retryable
+	 * cleanup error).
+	 */
+	#reclaimRefusedReplacementStaging(bytes: Uint8Array): void {
+		const parsed = parseReplacementCleanupReceipt(bytes);
+		const successor = parsed ? parseReplacementIdentity(parsed.successor) : undefined;
+		if (!parsed || !successor) return;
+		const staging = path.resolve(parsed.staging);
+		const stagingName = path.basename(staging);
+		const stagingPrefix = `.${path.basename(path.resolve(parsed.destination))}.`;
+		if (!stagingName.startsWith(stagingPrefix) || !stagingName.endsWith(".replacement")) return;
+		const attempt = stagingName.slice(stagingPrefix.length, -".replacement".length);
+		const refused = refusedReplacementCopies.get(attempt);
+		if (
+			!refused ||
+			refused.staging !== staging ||
+			path.dirname(staging) !== this.#baseDir ||
+			!sameReplacementIdentity(refused.successor, successor)
+		)
+			return;
+		const pending = new Error("managed_replace_receipt_cleanup_pending:io_error");
+		// The exact unlink only ever moves the copy between the staging name and this quarantine name:
+		// when it can neither finish the unlink nor restore the name, the copy stays at the other one,
+		// where the next pass finds it.
+		const quarantine = path.join(
+			this.#baseDir,
+			refusedCopyQuarantineName(path.basename(path.resolve(parsed.destination)), attempt),
+		);
+		let held: { path: string; nlink: bigint } | undefined;
+		for (const candidate of [staging, quarantine]) {
+			let named: ManagedFileSnapshot["identity"];
+			try {
+				named = identity(fs.lstatSync(candidate, { bigint: true }));
+			} catch (error) {
+				if (isEnoent(error)) continue;
+				throw pending;
+			}
+			if (named.dev === successor.dev && named.ino === successor.ino) {
+				held = { path: candidate, nlink: named.nlink };
+				break;
+			}
+		}
+		// Neither name holds the recorded inode: the copy is gone, or another file sits there, which is
+		// not this receipt's copy and is left alone. Nor is a second link to the recorded inode, which
+		// this process did not make.
+		if (held?.nlink !== 1n) {
+			refusedReplacementCopies.delete(attempt);
+			return;
+		}
+		let staged: ManagedFileSnapshot["identity"];
+		try {
+			staged = captureManagedFileIdentityStreamingNoFollow(held.path);
+		} catch {
+			throw pending;
+		}
+		if (staged.nlink !== 1n || !sameReplacementIdentity(staged, successor)) throw pending;
+		const removed = nativeSessionStorage().exactUnlinkDirect(held.path, {
+			dev: staged.dev,
+			ino: staged.ino,
+			nlink: staged.nlink,
+			parentDev: this.#subtreeRoot.dev,
+			parentIno: this.#subtreeRoot.ino,
+			size: BigInt(staged.size),
+			mtimeNs: staged.mtimeNs,
+			sha256: staged.sha256,
+			quarantineName: path.basename(held.path === staging ? quarantine : staging),
+		});
+		// Anything short of a finished unlink keeps the receipt, a vanished name included: the next pass
+		// retires it only once neither name holds the copy.
+		if (!removed.ok) throw pending;
+		try {
+			fsyncDirectory(this.#baseDir);
+		} catch {
+			throw pending;
+		}
+		refusedReplacementCopies.delete(attempt);
+	}
+
 	#detachReplacementCleanupReceipt(receiptPath: string): void {
 		const binding = replacementCleanupReceiptBinding(path.basename(receiptPath));
 		if (!binding) throw new Error("managed_replace_cleanup_receipt_invalid");
 		let receipt: ManagedFileSnapshot;
 		try {
-			receipt = captureManagedFilePrefixNoFollow(receiptPath, REPLACEMENT_CLEANUP_RECEIPT_MAX_BYTES);
+			receipt = this.#captureReplacementCleanupReceipt(
+				"canonical_receipt",
+				receiptPath,
+				binding.receipt,
+				REPLACEMENT_CLEANUP_RECEIPT_MAX_BYTES,
+			);
 		} catch (error) {
 			if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
 			throw error;
@@ -2049,6 +2246,7 @@ export class ManagedSessionDescendantStore {
 			throw new Error("managed_replace_cleanup_receipt_invalid");
 		}
 		if (replacementReceiptIsOwned(receipt.bytes)) return;
+		this.#reclaimRefusedReplacementStaging(receipt.bytes);
 		const predecessor = binding.predecessor;
 		const quarantineName = replacementReceiptRetirementName(receipt.identity, predecessor);
 		const detached = nativeSessionStorage().exactUnlink(receiptPath, {
@@ -3547,15 +3745,22 @@ export class ManagedSessionDescendantStore {
 	removeTreeExpected(relativePath: string, expected: NativeDirectoryTreeSnapshot): void {
 		this.#beforeMutation();
 		this.#assertBound();
-		if (!this.#authority) {
-			const removed = nativeSessionStorage().exactRemoveDirectoryTree(this.#resolve(relativePath), expected);
-			if (!removed.ok) throw new Error(removed.code ?? "managed_remove_failed");
-			this.#assertBound();
-			return;
+		const targetPath = this.#resolve(relativePath);
+		let outcome: ManagedTreeRemovalOutcome;
+		try {
+			outcome = this.#authority
+				? { route: "retained", result: this.#authority.removeManagedTree(this.#relative(targetPath), expected) }
+				: { route: "exact", result: nativeSessionStorage().exactRemoveDirectoryTree(targetPath, expected) };
+		} catch (cause) {
+			throw new ManagedTreeRemovalError(targetPath, expected, "native_threw", undefined, undefined, cause);
 		}
-		const removed = this.#authority.removeManagedTree(this.#relative(this.#resolve(relativePath)), expected);
-		if (!removed.ok) throw new Error(removed.code ?? "managed_remove_failed");
-		this.#assertBound();
+		try {
+			ManagedTreeRemovalTestHooks.afterNativeRemoval?.(targetPath, outcome);
+			this.#assertBound();
+		} catch (cause) {
+			throw new ManagedTreeRemovalError(targetPath, expected, "post_effect_authority_check", outcome, cause, cause);
+		}
+		if (!outcome.result.ok) throw new ManagedTreeRemovalError(targetPath, expected, "native_returned", outcome);
 	}
 
 	/** Remove one exact managed tree through the parent-identity-bound native protocol. */
@@ -3577,11 +3782,22 @@ export class ManagedSessionDescendantStore {
 			currentParent.ino !== canonicalFileId(parentIdentity.ino).toString()
 		)
 			throw new Error("managed_remove_parent_identity_mismatch");
-		const removed = nativeSessionStorage().exactRemoveDirectoryTree(resolved, expected, {
-			dev: BigInt(currentParent.dev),
-			ino: BigInt(currentParent.ino),
-		});
-		this.#assertBound();
+		let removed: NativeExactUnlinkResult;
+		try {
+			removed = nativeSessionStorage().exactRemoveDirectoryTree(resolved, expected, {
+				dev: BigInt(currentParent.dev),
+				ino: BigInt(currentParent.ino),
+			});
+		} catch (cause) {
+			throw new ManagedTreeRemovalError(resolved, expected, "native_threw", undefined, undefined, cause);
+		}
+		const outcome: ManagedTreeRemovalOutcome = { route: "exact", result: removed };
+		try {
+			ManagedTreeRemovalTestHooks.afterNativeRemoval?.(resolved, outcome);
+			this.#assertBound();
+		} catch (cause) {
+			throw new ManagedTreeRemovalError(resolved, expected, "post_effect_authority_check", outcome, cause, cause);
+		}
 		return removed;
 	}
 
@@ -3721,28 +3937,6 @@ function bootId(): string | undefined {
 	}
 }
 
-function identity(stat: fs.BigIntStats, sha256 = ""): ManagedFileSnapshot["identity"] {
-	return {
-		dev: canonicalFileId(stat.dev),
-		ino: canonicalFileId(stat.ino),
-		nlink: stat.nlink,
-		size: Number(stat.size),
-		mtimeNs: stat.mtimeNs,
-		ctimeNs: stat.ctimeNs,
-		sha256,
-	};
-}
-
-function sameIdentity(left: ManagedFileSnapshot["identity"], right: ManagedFileSnapshot["identity"]): boolean {
-	return (
-		left.dev === right.dev &&
-		left.ino === right.ino &&
-		left.nlink === right.nlink &&
-		left.size === right.size &&
-		left.mtimeNs === right.mtimeNs &&
-		left.ctimeNs === right.ctimeNs
-	);
-}
 function sameReplacementIdentity(
 	left: ManagedFileSnapshot["identity"],
 	right: ManagedFileSnapshot["identity"],
@@ -3892,108 +4086,6 @@ export function ensureManagedDirectory(
 }
 
 /** Captures a bounded prefix from one no-follow descriptor and rechecks the pathname before use. */
-export function captureManagedFilePrefixNoFollow(pathname: string, maxBytes: number): ManagedFileSnapshot {
-	if (!Number.isSafeInteger(maxBytes) || maxBytes < 0) throw new Error("invalid_capture_limit");
-	return captureManagedFileNoFollowLimit(pathname, maxBytes);
-}
-
-/** Captures a complete no-follow file only after descriptor-size admission and before allocating its bytes. */
-export function captureManagedFileNoFollowBounded(
-	pathname: string,
-	maxBytes: number,
-	admitSize?: (size: number, descriptor: ManagedFileIdentity) => void,
-): ManagedFileSnapshot {
-	if (!Number.isSafeInteger(maxBytes) || maxBytes < 0) throw new Error("invalid_capture_limit");
-	return captureManagedFileNoFollowLimit(pathname, maxBytes, true, admitSize);
-}
-
-/** Captures header/hash/copy input from one no-follow descriptor and rechecks the pathname before use. */
-export function captureManagedFileNoFollow(pathname: string): ManagedFileSnapshot {
-	return captureManagedFileNoFollowLimit(pathname);
-}
-
-function captureManagedFileNoFollowLimit(
-	pathname: string,
-	maxBytes?: number,
-	rejectOversized = false,
-	admitSize?: (size: number, descriptor: ManagedFileIdentity) => void,
-): ManagedFileSnapshot {
-	const fd = fs.openSync(pathname, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK | (fs.constants.O_NOFOLLOW ?? 0));
-	let failed = false;
-	let failure: unknown;
-	let snapshot: ManagedFileSnapshot | undefined;
-	try {
-		const before = fs.fstatSync(fd, { bigint: true });
-		if (!before.isFile() || (rejectOversized ? before.nlink !== 1n : before.nlink > 1n))
-			throw new Error("source_changed");
-		const fileSize = Number(before.size);
-		if (!Number.isSafeInteger(fileSize) || fileSize < 0) throw new Error("source_changed");
-		if (rejectOversized && maxBytes !== undefined && fileSize > maxBytes)
-			throw new Error("artifact_capacity_exceeded");
-		admitSize?.(fileSize, identity(before));
-		const captureSize = maxBytes === undefined ? fileSize : Math.min(fileSize, maxBytes);
-		const bytes = Buffer.alloc(captureSize);
-		let offset = 0;
-		while (offset < bytes.byteLength) {
-			const count = fs.readSync(fd, bytes, offset, bytes.byteLength - offset, offset);
-			if (count === 0) throw new Error("source_changed");
-			offset += count;
-		}
-		const after = fs.fstatSync(fd, { bigint: true });
-		if (!sameIdentity(identity(before), identity(after))) throw new Error("source_changed");
-		const named = fs.lstatSync(pathname, { bigint: true });
-		if (!named.isFile() || named.isSymbolicLink() || !sameIdentity(identity(before), identity(named)))
-			throw new Error("source_changed");
-		snapshot = { bytes, identity: identity(before, createHash("sha256").update(bytes).digest("hex")) };
-	} catch (error) {
-		failed = true;
-		failure = error;
-	}
-	try {
-		fs.closeSync(fd);
-	} catch (error) {
-		if (!failed) {
-			failed = true;
-			failure = error;
-		}
-	}
-	if (failed) throw failure;
-	if (!snapshot) throw new Error("Managed file capture is unavailable");
-	return snapshot;
-}
-
-/** Streams a managed file once while retaining only a bounded header prefix and the full descriptor-bound digest. */
-export function inspectManagedFileNoFollow(pathname: string, prefixLimit: number): ManagedFileSnapshot {
-	if (!Number.isSafeInteger(prefixLimit) || prefixLimit < 0) throw new Error("invalid_capture_limit");
-	const fd = fs.openSync(pathname, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK | (fs.constants.O_NOFOLLOW ?? 0));
-	try {
-		const before = fs.fstatSync(fd, { bigint: true });
-		if (!before.isFile() || before.nlink > 1) throw new Error("source_changed");
-		const prefix = Buffer.alloc(Math.min(Number(before.size), prefixLimit));
-		const hash = createHash("sha256");
-		const chunk = Buffer.alloc(64 * 1024);
-		let offset = 0;
-		for (;;) {
-			const count = fs.readSync(fd, chunk, 0, chunk.byteLength, null);
-			if (count === 0) break;
-			hash.update(chunk.subarray(0, count));
-			if (offset < prefix.byteLength) {
-				const copied = Math.min(count, prefix.byteLength - offset);
-				chunk.copy(prefix, offset, 0, copied);
-			}
-			offset += count;
-		}
-		if (offset !== Number(before.size)) throw new Error("source_changed");
-		const after = fs.fstatSync(fd, { bigint: true });
-		if (!sameIdentity(identity(before), identity(after))) throw new Error("source_changed");
-		const named = fs.lstatSync(pathname, { bigint: true });
-		if (!named.isFile() || named.isSymbolicLink() || !sameIdentity(identity(before), identity(named)))
-			throw new Error("source_changed");
-		return { bytes: prefix, identity: identity(before, hash.digest("hex")) };
-	} finally {
-		fs.closeSync(fd);
-	}
-}
 
 function captureManagedFileIdentityStreamingNoFollow(pathname: string): ManagedFileSnapshot["identity"] {
 	const fd = fs.openSync(pathname, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK | (fs.constants.O_NOFOLLOW ?? 0));
@@ -4107,9 +4199,13 @@ export async function publishManagedFileNoReplace(
 		if (stagingIdentity && (linkPublished || !renameAttempted || (outcome && mayCleanCurrentStaging(outcome)))) {
 			await fsp
 				.lstat(staging, { bigint: true })
-				.then(stat => {
-					if (stat.dev === stagingIdentity?.dev && stat.ino === stagingIdentity.ino) return fsp.unlink(staging);
-					throw new Error("staging_identity_changed");
+				.then(async stat => {
+					if (stat.dev !== stagingIdentity?.dev || stat.ino !== stagingIdentity.ino)
+						throw new Error("staging_identity_changed");
+					await fsp.unlink(staging);
+					// A link-fallback publication is complete only once the staging name is
+					// durably gone; otherwise a crash can restore it and leave nlink=2.
+					if (linkPublished && failure === undefined) await fsyncDirectoryAsync(parent);
 				})
 				.catch(error => {
 					if ((error as NodeJS.ErrnoException).code !== "ENOENT") failure ??= error;
@@ -4180,6 +4276,8 @@ export function publishManagedFileNoReplaceSync(
 				throw new Error("staging_identity_changed");
 			}
 			fs.unlinkSync(staging);
+			// See publishManagedFileNoReplace: the fallback is durable only after this.
+			if (linkPublished && failure === undefined) fsyncDirectory(parent);
 		} catch (error) {
 			if ((error as NodeJS.ErrnoException).code !== "ENOENT") failure ??= error;
 		}
@@ -4187,6 +4285,35 @@ export function publishManagedFileNoReplaceSync(
 	if (failure !== undefined) throw failure;
 	if (!publishedIdentity) throw new Error("managed_publish_identity_unavailable");
 	return publishedIdentity;
+}
+
+/**
+ * What the native exact replacement answers only from opening and locking its destination, which it
+ * does before any identity check or rename: `destination_busy` (the lock stayed held past its wait)
+ * and `lock_failed` (the open failed for any reason but a symlink, such as ENOENT or EACCES, or
+ * `flock` failed). Both are failures before any mutation. On Windows, `sharing_violation` with no
+ * detached or retained path is the same refusal: the destination open, retried while another holder
+ * denies delete sharing, or the source open, both before the first rename; every failure after a
+ * rename carries the path it left behind. Callers only take these codes without such paths.
+ */
+const REFUSED_AT_DESTINATION_LOCK = new Set(["destination_busy", "lock_failed", "sharing_violation"]);
+
+/**
+ * Unlink `file` if it is still the entry `expected` names. True once that entry is gone from the
+ * name; false when it stays (a failed unlink, logged) or the name now holds another entry.
+ */
+function removeOwnEntry(file: string, expected: { dev: bigint; ino: bigint }, label: string): boolean {
+	try {
+		const named = fs.lstatSync(file, { bigint: true });
+		const same = (a: bigint, b: bigint) => canonicalFileId(a) === canonicalFileId(b);
+		if (!same(named.dev, expected.dev) || !same(named.ino, expected.ino)) return false;
+		fs.unlinkSync(file);
+		return true;
+	} catch (error) {
+		if (isEnoent(error)) return true;
+		logger.warn(`Refused managed replacement kept its ${label}`, { error: String(error) });
+		return false;
+	}
 }
 
 /** Replace one managed regular file while retaining the secured staging fd through publication. */
@@ -4234,6 +4361,10 @@ function replaceManagedFileGeneratedSync(
 	let publicationDurable = false;
 	let publicationCommitted = false;
 	let expectedSuccessor: ManagedFileSnapshot["identity"] | undefined;
+	// The exact replacement refused at its destination lock, its first step: nothing was checked or
+	// renamed, so no recovery needs this attempt's staging copy or receipt. Every other uncommitted
+	// outcome keeps them, as its state is not known.
+	let refusedAtLock = false;
 	activeReplacementAttempts.add(attemptId);
 	try {
 		fd = fs.openSync(
@@ -4339,6 +4470,7 @@ function replaceManagedFileGeneratedSync(
 							replaced.retainedPlaceholderPath ??
 							replaced.retainedUnknownPath,
 					);
+				refusedAtLock = !publicationCommitted && REFUSED_AT_DESTINATION_LOCK.has(replaced.code ?? "");
 				throw new ManagedReplaceError(replaced, receiptCleanup.path);
 			}
 			publicationCommitted = true;
@@ -4414,7 +4546,34 @@ function replaceManagedFileGeneratedSync(
 				}
 			}
 		}
-		if (stagedIdentity && !preserveStaging) {
+		// Each retry under contention would otherwise strand another transcript-sized copy. The refusal
+		// stays the thrown error, so a busy write stays retryable.
+		if (refusedAtLock) {
+			// The receipt is what recovery finds a staging copy by: it goes only once the copy's removal
+			// is on disk, so an unlink that fails or a crash in between leaves a copy recovery still sees.
+			let stagingGone = !stagedIdentity || removeOwnEntry(staging, stagedIdentity, "staging copy");
+			try {
+				fsyncDirectory(parent);
+			} catch (error) {
+				stagingGone = false;
+				logger.warn("Refused managed replacement cleanup was not synced", { error: String(error) });
+			}
+			if (
+				stagingGone &&
+				receiptCleanup &&
+				removeOwnEntry(receiptCleanup.path, receiptCleanup.identity, "cleanup receipt")
+			) {
+				try {
+					fsyncDirectory(parent);
+				} catch (error) {
+					logger.warn("Refused managed replacement cleanup was not synced", { error: String(error) });
+				}
+			} else if (!stagingGone && receiptCleanup && expectedSuccessor) {
+				// A copy left behind with its receipt is one this process knows was never exchanged: the
+				// next reconciliation here may reclaim it.
+				refusedReplacementCopies.set(attemptId, { staging, successor: expectedSuccessor });
+			}
+		} else if (stagedIdentity && !preserveStaging) {
 			try {
 				const named = fs.lstatSync(staging, { bigint: true });
 				if (named.dev === stagedIdentity.dev && named.ino === stagedIdentity.ino) fs.unlinkSync(staging);
@@ -4561,10 +4720,15 @@ export async function acquireManagedLock(
 	name: string,
 	root?: ManagedDirectoryRoot,
 	policy: ManagedSessionSecurityPolicy = "default",
+	options: { waitMs?: number } = {},
 ): Promise<ManagedStorageLock> {
 	ensureManagedDirectory(locksDirectory, root, policy);
 	const lockPath = path.join(locksDirectory, `${name}.lock`);
-	const deadline = Date.now() + LOCK_WAIT_MS;
+	const waitMs = options.waitMs ?? LOCK_WAIT_MS;
+	if (!Number.isFinite(waitMs) || waitMs < 0) throw new Error("invalid_lock_wait");
+	const deadline = Date.now() + waitMs;
+	// Only the first reclaim gets a free retry. See the reclaim branch below.
+	let reclaimedRetrySpent = false;
 	while (true) {
 		const attemptId = randomUUID();
 		const now = Date.now();
@@ -4706,6 +4870,7 @@ export async function acquireManagedLock(
 								throw securityError(lockPath, { ok: false, code: "identity_mismatch" });
 						}
 						fsyncDirectory(locksDirectory);
+						ManagedLockTestHooks.afterReleaseDurable?.(lockPath);
 					} finally {
 						released = true;
 						try {
@@ -4723,6 +4888,7 @@ export async function acquireManagedLock(
 			const reclaimable =
 				owner?.released === true ||
 				(owner !== undefined && owner.leaseExpiresAt < Date.now() && ownerDefinitelyGone(owner));
+			let reclaimed = false;
 			if (observed && owner && reclaimable) {
 				try {
 					ManagedLockTestHooks.beforeObservedRetirement?.({ path: lockPath, attemptId: owner.attemptId });
@@ -4734,61 +4900,37 @@ export async function acquireManagedLock(
 						sha256: observed.snapshot.identity.sha256,
 						quarantineName: `.gjc-lock-${randomUUID()}.stale`,
 					});
-					if (removed.ok || removed.code === "cleanup_pending") fsyncDirectory(locksDirectory);
+					if (removed.ok || removed.code === "cleanup_pending") {
+						fsyncDirectory(locksDirectory);
+						reclaimed = true;
+						ManagedLockTestHooks.afterObservedRetirement?.({ path: lockPath, attemptId: owner.attemptId });
+					}
 				} catch {
 					/* retry owner observation */
 				}
 			}
+			// A lease this call just proved free is not contention, so the first reclaim is
+			// retried immediately: without it a fail-fast caller (waitMs: 0) would report
+			// busy for every session whose previous lease was released normally.
+			//
+			// Exactly one reclaim is free. Another process can keep releasing a fresh lease
+			// under the same name, and every one of those is reclaimable, so an unconditional
+			// retry would let that turnover skip the deadline and backoff indefinitely: this
+			// loop never yields, so the caller would never get its busy outcome. After the
+			// first, contention rules apply again.
+			//
+			// The free retry is evaluated before the deadline check, so a first reclaim that
+			// arrives after the deadline still gets it. That can overrun the budget by one
+			// attempt, which is bounded because it happens at most once per call.
+			if (reclaimed && !reclaimedRetrySpent) {
+				reclaimedRetrySpent = true;
+				continue;
+			}
 			if (Date.now() >= deadline) throw new Error("migration_busy");
+			ManagedLockTestHooks.beforeContentionWait?.(lockPath);
 			await new Promise<void>(resolve => setTimeout(resolve, 50));
 		}
 	}
-}
-
-export interface ManagedArtifactTreeLimits {
-	maxFiles?: number;
-	maxTotalBytes?: number;
-}
-
-/** Bounds a no-follow artifact tree before it can be copied or deleted. */
-export function validateManagedArtifactTree(root: string, limits: ManagedArtifactTreeLimits = {}): void {
-	const clampLimit = (limit: number | undefined, maximum: number): number => {
-		if (limit === undefined) return maximum;
-		if (!Number.isFinite(limit) || !Number.isInteger(limit) || limit <= 0) throw new Error("unsafe_artifacts");
-		return Math.min(limit, maximum);
-	};
-	const maxFiles = clampLimit(limits.maxFiles, MANAGED_ARTIFACT_MAX_FILES);
-	const maxTotalBytes = clampLimit(limits.maxTotalBytes, MANAGED_ARTIFACT_MAX_TOTAL_BYTES);
-	let entries = 0;
-	let files = 0;
-	let bytes = 0;
-	const visit = (directory: string, depth: number): void => {
-		if (depth > MANAGED_ARTIFACT_MAX_DEPTH) throw new Error("unsafe_artifacts");
-		const handle = fs.opendirSync(directory);
-		try {
-			for (let entry = handle.readSync(); entry; entry = handle.readSync()) {
-				entries++;
-				if (entries > maxFiles) throw new Error("artifact_capacity_exceeded");
-				const entryPath = path.join(directory, entry.name);
-				const stat = fs.lstatSync(entryPath);
-				if (stat.isSymbolicLink()) throw new Error("unsafe_artifacts");
-				if (stat.isDirectory()) {
-					visit(entryPath, depth + 1);
-					continue;
-				}
-				if (stat.nlink > 1) throw new Error("unsafe_artifacts");
-				if (!stat.isFile() || stat.size > MANAGED_ARTIFACT_MAX_FILE_BYTES) throw new Error("unsafe_artifacts");
-				files++;
-				bytes += stat.size;
-				if (files > maxFiles || bytes > maxTotalBytes) throw new Error("artifact_capacity_exceeded");
-			}
-		} finally {
-			handle.closeSync();
-		}
-	};
-	const rootStat = fs.lstatSync(root);
-	if (!rootStat.isDirectory() || rootStat.isSymbolicLink()) throw new Error("unsafe_artifacts");
-	visit(root, 0);
 }
 
 /** Flush a copied managed artifact tree, including empty directories, before publishing its receipt. */

@@ -70,13 +70,17 @@ Flow in `main.ts`:
 
 1. Handled early (before interactive/session startup).
 2. Calls `exportFromFile(inputPath, outputPath?)`.
-3. `SessionManager.open(inputPath)` loads entries, then HTML is generated and written.
+3. `SessionManager.openReadOnlySnapshot(inputPath)` loads a detached, read-only snapshot, then HTML is generated and written. The snapshot throws `read_only_snapshot` from transcript appends and edits, rename, star, branch, rewrite, new or switched sessions, enabling session memory, fork, draft save and consume, artifact writes, blob writes, `moveTo`, dropping any session, uncommitted-session discard, verified delete, starring this session, and state restore. `getArtifactManager` and `ensureArtifactManager` return null on a snapshot. `appendMessageDurably` returns a failure outcome instead of throwing, and writes nothing. Starring a different session through the picker method still works.
 4. Process prints `Exported to: ...` and exits.
 
 Behavior details:
 
 - Missing input file surfaces as `File not found: <path>`.
 - This path does not create an `AgentSession` and does not mutate any running session.
+- Export never writes to the transcript, its artifact directory, the managed session store, or the terminal breadcrumb: no patch records, migration rewrite, session-memory sidecars, or managed-store copy. Load-time replay-metadata sanitation applies in memory only. Shared content-addressed blobs and the resident cache under the agent dir may still be written, as on any load.
+- A transcript above the 128 MiB eager-load limit (up to about 2 GiB) opens through the bounded session-memory loader. This does not apply on Windows, which still refuses every transcript above 128 MiB because it lacks the owner-only private sidecar cache. The loader's sidecar files and build lock go to a private owner-only directory under the agent dir's sidecar cache, never beside the source. `close()`, `closeStrict()`, a failed open and process shutdown remove that directory. The HTML streams from the transcript, but only the bytes validated at open. Lines appended later are ignored, and a source that was replaced or truncated since the open is refused. The bounded loader serves only linear, current-version (v5) transcripts that contain a compaction and no `header_patch` or `entry_patch` records. Any other transcript above 128 MiB fails with `... cannot be streamed (<reason>)`, one whose file changed during the open fails with `Session transcript changed while it was being read ...; retry when the session is idle`, and one whose last line is incomplete fails with a message naming both causes: it is still being written (retry when the session is idle), or an earlier write was interrupted (retrying does not fix it). A transcript above the bounded limit fails with `Session transcript is too large to export`.
+- A transcript exported through the bounded loader to a regular (or not yet existing) output file is written to an owner-only temp file beside the output and renamed over it only when complete. A failed or interrupted export of such a transcript therefore never truncates or replaces an existing file. Every other export, including in-session `/export` and `/share` and any non-regular target, opens and truncates the output in place.
+- A transcript caught mid-append (a torn last line or a size change during the read) fails to export rather than exporting a prefix.
 
 ### `/dump` (interactive clipboard export)
 
@@ -283,6 +287,10 @@ For `newSession`, `fork`, and `switchSession`:
   - includes `previousSessionFile`
 
 `ExtensionRunner.emit()` returns early on the first cancelling before-event result.
+
+### Context clear lifecycle event
+
+`AgentSession.clearContext()` emits `session_context_clear` with the unchanged `sessionId` once the clear has taken effect, that is, once `SessionManager` kept its context-clear root and the session's leaf moved onto it. The live agent's messages are reset at that same point, so a failure before it, such as a flush or fsync error or an append refused before writing, leaves the agent, the transcript and extensions on the old context together. Because the clear aborts the running turn with the persisting event processor disconnected, the agent's history then follows the transcript: it is put back as it was before that disconnect, plus the messages the abort drained whose entries reached the branch since (a command result typed before the clear). Anything the abort drained without saving (an admitted background IRC exchange, the aborted reply) is dropped rather than kept only in memory, and a refusal that changed nothing keeps the very same history. A background exchange or command result that arrives while the clear runs is held and delivered, saved, once it settles. It is not cancellable. Every clear goes through that method, so the event fires for TUI `/clear`, SDK and remote `context.clear`, an extension's `ctx.clearContext()`, the task executor and the ACP `/clear` handler alike. The event therefore also fires when persistence reports an error after that point, even though `clearContext()` then rejects with it: a near-limit or committed-uncertain root append throws while `SessionManager` keeps the root, and a later model or thinking-level append can fail after the root landed. It is not fired for a clear refused before it took effect (a latched transcript or claim failure caught up front, or an append refused before writing, which rolls the root back), or for input that only looks like `/clear` (for example `/clear note`, or a `/clear` sent with the queued follow-up shortcut, both of which are sent as prompts). Handler failures and slow handlers are contained by the runner, as for `session_switch`.
 
 ### Custom tool `onSession` behavior
 

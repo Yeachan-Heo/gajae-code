@@ -1,7 +1,8 @@
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { Agent, type AgentContext } from "@gajae-code/agent-core";
+import { Agent, type AgentContext, type AgentTool } from "@gajae-code/agent-core";
+import type { AttemptRunHandle } from "@gajae-code/agent-core/attempt-scope";
 import type { AssistantMessage, Model, ProviderSessionState, Usage } from "@gajae-code/ai";
 import { AssistantMessageEventStream } from "@gajae-code/ai/utils/event-stream";
 import { createAppendOnlyContextManager } from "@gajae-code/coding-agent/append-only-mode";
@@ -9,7 +10,7 @@ import { ModelRegistry } from "@gajae-code/coding-agent/config/model-registry";
 import { Settings } from "@gajae-code/coding-agent/config/settings";
 import { loadExtensions } from "@gajae-code/coding-agent/extensibility/extensions/loader";
 import { ExtensionRunner } from "@gajae-code/coding-agent/extensibility/extensions/runner";
-import { AgentSession } from "@gajae-code/coding-agent/session/agent-session";
+import { AgentSession, type AgentSessionEvent } from "@gajae-code/coding-agent/session/agent-session";
 import { AuthStorage } from "@gajae-code/coding-agent/session/auth-storage";
 import {
 	getLatestCompactionEntry,
@@ -18,6 +19,8 @@ import {
 	SessionManagerTestHooks,
 } from "@gajae-code/coding-agent/session/session-manager";
 import { getProjectAgentDir, TempDir } from "@gajae-code/utils";
+import * as z from "zod/v4";
+import { createSdkRunCapability } from "../src/sdk/host/sdk-run-capability";
 
 /**
  * Outcome-contract coverage for cooperative mid-run context maintenance
@@ -109,6 +112,8 @@ describe("AgentSession mid-run maintenance outcomes", () => {
 		shortCircuit?: boolean;
 		persisted?: boolean;
 		appendOnly?: boolean;
+		streamFn?: Agent["streamFn"];
+		tools?: AgentTool[];
 		settings?: Record<string, unknown>;
 	}): Promise<AgentSession> {
 		const model = codexModel(options.contextWindow ?? 200_000);
@@ -118,7 +123,8 @@ describe("AgentSession mid-run maintenance outcomes", () => {
 		const extensionRunner = options.shortCircuit ? await shortCircuitExtensionRunner(sessionManager) : undefined;
 		const agent = new Agent({
 			getApiKey: provider => `${provider}-test-key`,
-			initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] },
+			initialState: { model, systemPrompt: ["Test"], tools: options.tools ?? [], messages: [] },
+			streamFn: options.streamFn,
 			appendOnlyContext: options.appendOnly ? createAppendOnlyContextManager(model.provider) : undefined,
 		});
 		const settings = Settings.isolated({
@@ -255,6 +261,276 @@ describe("AgentSession mid-run maintenance outcomes", () => {
 			await Bun.sleep(0);
 		}
 	}
+
+	for (const observerFailure of ["none", "throw", "reject"] as const) {
+		it(`reports exact initial and maintenance successor acceptances without duplicates (${observerFailure})`, async () => {
+			let providerCalls = 0;
+			let toolCalls = 0;
+			const tool: AgentTool = {
+				name: "maintenance_probe",
+				label: "Maintenance probe",
+				description: "Complete a tool iteration before context maintenance",
+				parameters: z.object({}),
+				async execute() {
+					toolCalls++;
+					return { content: [{ type: "text", text: "probe complete" }] };
+				},
+			};
+			session = await buildSession({
+				shortCircuit: true,
+				settings: { "compaction.keepRecentTokens": 10, "todo.reminders": false },
+				tools: [tool],
+				streamFn: model => {
+					const stream = new AssistantMessageEventStream();
+					const firstResponse = providerCalls++ === 0;
+					const response = assistant(
+						model,
+						usage(firstResponse ? THRESHOLD + 20_000 : 1_000),
+						firstResponse ? "check before continuing" : "completed after maintenance",
+					);
+					if (firstResponse) {
+						response.content.push({
+							type: "toolCall",
+							id: "maintenance-probe-call",
+							name: tool.name,
+							arguments: {},
+						});
+					} else response.stopReason = "stop";
+					queueMicrotask(() => {
+						stream.push({ type: "start", partial: response });
+						stream.push({ type: "done", reason: firstResponse ? "toolUse" : "stop", message: response });
+					});
+					return stream;
+				},
+			});
+			await seedCompactableConversation(session, 1_000);
+			const accepted: AttemptRunHandle[] = [];
+			const completed: Extract<AgentSessionEvent, { type: "agent_end" }>[] = [];
+			const checkpoints: Extract<AgentSessionEvent, { type: "agent_end" }>[] = [];
+			const acceptanceCountsAtStart: number[] = [];
+			session.agent.subscribe(event => {
+				if (event.type === "agent_start") acceptanceCountsAtStart.push(accepted.length);
+				if (event.type === "agent_end" && event.stopReason === "maintenance") checkpoints.push(event);
+			});
+			session.subscribe(event => {
+				if (event.type === "agent_end") completed.push(event);
+			});
+
+			const continueRun = session.agent.continue.bind(session.agent);
+			const continuationSpy = vi.spyOn(session.agent, "continue").mockImplementation(options =>
+				continueRun({
+					...options,
+					onRunAccepted: (handle, acceptance) => {
+						// Replay the same real acceptance to exercise deduplication; do not
+						// replace the loop, maintenance, or the actual accepted handle.
+						options?.onRunAccepted?.(handle, acceptance);
+						options?.onRunAccepted?.(handle, acceptance);
+					},
+				}),
+			);
+			try {
+				await session.prompt("continue through real context maintenance", {
+					onRunAccepted: handle => {
+						accepted.push(handle);
+						if (observerFailure === "throw") throw new Error("sync acceptance observer failure");
+						if (observerFailure === "reject")
+							return Promise.reject(new Error("async acceptance observer failure"));
+					},
+				});
+				await session.awaitSessionSettlement();
+				expect(continuationSpy).toHaveBeenCalledTimes(1);
+			} finally {
+				continuationSpy.mockRestore();
+			}
+
+			expect(providerCalls).toBe(2);
+			expect(toolCalls).toBe(1);
+			expect(checkpoints).toHaveLength(1);
+			expect(checkpoints[0].maintenanceOutcome).toBe("compacted");
+			expect(accepted).toHaveLength(2);
+			expect(new Set(accepted).size).toBe(2);
+			expect(accepted[1].logicalRunId).toBe(accepted[0].logicalRunId);
+			expect(accepted[1].scope).not.toBe(accepted[0].scope);
+			// The loop mints its next tool-iteration scope before maintenance runs,
+			// so the raw checkpoint does not carry the initial accepted handle's scope.
+			expect(checkpoints[0].scope).not.toBe(accepted[0].scope);
+			expect(acceptanceCountsAtStart).toEqual([1]);
+			expect(completed).toHaveLength(1);
+			expect(completed[0].stopReason).toBe("completed");
+			expect(completed[0].scope).toBe(accepted[1].scope);
+
+			const subsequentAccepted: AttemptRunHandle[] = [];
+			await session.prompt("an unrelated subsequent prompt", {
+				onRunAccepted: handle => {
+					subsequentAccepted.push(handle);
+				},
+			});
+			await session.awaitSessionSettlement();
+			expect(subsequentAccepted).toHaveLength(1);
+			expect(subsequentAccepted[0].logicalRunId).not.toBe(accepted[0].logicalRunId);
+			expect(accepted).toHaveLength(2);
+			expect(providerCalls).toBe(3);
+			expect(completed).toHaveLength(2);
+			expect(completed[1].stopReason).toBe("completed");
+			expect(completed[1].scope).toBe(subsequentAccepted[0].scope);
+		});
+	}
+
+	it("a remote steer a maintenance continuation takes joins the run as remote input without handing it its SDK token", async () => {
+		let providerCalls = 0;
+		const atCall: boolean[] = [];
+		let remoteSteer: unknown;
+		const tool: AgentTool = {
+			name: "maintenance_probe",
+			label: "Maintenance probe",
+			description: "Complete a tool iteration before context maintenance",
+			parameters: z.object({}),
+			async execute() {
+				// A remote client steers into the embedding's own run while the tool runs.
+				await session.sendUserMessage("remote steer", {
+					deliverAs: "steer",
+					sdkRunCapability: createSdkRunCapability("remote-maintenance-steer"),
+				});
+				remoteSteer = session.agent
+					.snapshotQueues()
+					.steering.find(message => JSON.stringify(message).includes("remote steer"));
+				return { content: [{ type: "text", text: "probe complete" }] };
+			},
+		};
+		session = await buildSession({
+			shortCircuit: true,
+			settings: { "compaction.keepRecentTokens": 10, "todo.reminders": false },
+			tools: [tool],
+			streamFn: model => {
+				atCall.push(session.isSdkRunActive);
+				const stream = new AssistantMessageEventStream();
+				const firstResponse = providerCalls++ === 0;
+				const response = assistant(
+					model,
+					usage(firstResponse ? THRESHOLD + 20_000 : 1_000),
+					firstResponse ? "check before continuing" : "completed after maintenance",
+				);
+				if (firstResponse)
+					response.content.push({
+						type: "toolCall",
+						id: "maintenance-probe-call",
+						name: tool.name,
+						arguments: {},
+					});
+				else response.stopReason = "stop";
+				queueMicrotask(() => {
+					stream.push({ type: "start", partial: response });
+					stream.push({ type: "done", reason: firstResponse ? "toolUse" : "stop", message: response });
+				});
+				return stream;
+			},
+		});
+		await seedCompactableConversation(session, 1_000);
+		// The SDK tokens the session reports to its extensions (the SDK host reads them from there).
+		const reportedTokens: unknown[] = [];
+		const runner = session.extensionRunner;
+		if (!runner) throw new Error("Expected an extension runner");
+		const emit = runner.emit.bind(runner);
+		const emitSpy = vi.spyOn(runner, "emit").mockImplementation((event => {
+			const { sdkRunToken, sdkRunTokens } = event as { sdkRunToken?: unknown; sdkRunTokens?: unknown };
+			if (sdkRunToken !== undefined) reportedTokens.push(sdkRunToken);
+			if (Array.isArray(sdkRunTokens)) reportedTokens.push(...sdkRunTokens);
+			return emit(event as never);
+		}) as typeof runner.emit);
+		// The maintenance continuation that resumes the run reports the queued remote steer as taken
+		// at its acceptance (`consumedQueuedMessages`), as `continue()` does when it drains queued
+		// steering from an assistant tail.
+		const continueRun = session.agent.continue.bind(session.agent);
+		const continuationSpy = vi.spyOn(session.agent, "continue").mockImplementation(options =>
+			continueRun({
+				...options,
+				onRunAccepted: (handle, acceptance) =>
+					options?.onRunAccepted?.(handle, {
+						consumedQueuedMessages: [
+							...acceptance.consumedQueuedMessages,
+							...(remoteSteer ? [remoteSteer as never] : []),
+						],
+					}),
+			}),
+		);
+		try {
+			await session.prompt("continue through real context maintenance");
+			await session.awaitSessionSettlement();
+			expect(continuationSpy).toHaveBeenCalledTimes(1);
+		} finally {
+			continuationSpy.mockRestore();
+			emitSpy.mockRestore();
+		}
+		expect(remoteSteer).toBeDefined();
+		expect(providerCalls).toBe(2);
+		// The embedding's own run: local before the steer, remote input once it took the steer.
+		expect(atCall).toEqual([false, true]);
+		// The run kept its own (absent) SDK ownership: the steer's token never became the run's, so no
+		// run event names it to the SDK host, which never registered it.
+		expect(reportedTokens).not.toContain("remote-maintenance-steer");
+		expect(session.isSdkRunActive).toBe(false);
+	});
+
+	it("keeps the embedding's own run remote through a maintenance continuation after a remote steer joined it", async () => {
+		let providerCalls = 0;
+		const atCall: boolean[] = [];
+		const steerTool: AgentTool = {
+			name: "steer_probe",
+			label: "Steer probe",
+			description: "Lets a remote client steer into the run",
+			parameters: z.object({}),
+			async execute() {
+				// A remote client steers into the embedding's own run while the tool runs.
+				await session.sendUserMessage("remote steer", {
+					deliverAs: "steer",
+					sdkRunCapability: createSdkRunCapability("remote-steer-before-maintenance"),
+				});
+				return { content: [{ type: "text", text: "steered" }] };
+			},
+		};
+		const maintenanceTool: AgentTool = {
+			name: "maintenance_probe",
+			label: "Maintenance probe",
+			description: "Complete a tool iteration before context maintenance",
+			parameters: z.object({}),
+			async execute() {
+				return { content: [{ type: "text", text: "probe complete" }] };
+			},
+		};
+		session = await buildSession({
+			shortCircuit: true,
+			settings: { "compaction.keepRecentTokens": 10, "todo.reminders": false },
+			tools: [steerTool, maintenanceTool],
+			streamFn: model => {
+				atCall.push(session.isSdkRunActive);
+				const call = providerCalls++;
+				const stream = new AssistantMessageEventStream();
+				// The turn the steer opens crosses the threshold, so maintenance runs after its tool.
+				const response = assistant(model, usage(call === 1 ? THRESHOLD + 20_000 : 1_000), `turn ${call}`);
+				const tool = call === 0 ? steerTool : call === 1 ? maintenanceTool : undefined;
+				if (tool) response.content.push({ type: "toolCall", id: `call-${call}`, name: tool.name, arguments: {} });
+				else response.stopReason = "stop";
+				queueMicrotask(() => {
+					stream.push({ type: "start", partial: response });
+					stream.push({ type: "done", reason: tool ? "toolUse" : "stop", message: response });
+				});
+				return stream;
+			},
+		});
+		await seedCompactableConversation(session, 1_000);
+		const continuationSpy = vi.spyOn(session.agent, "continue");
+		try {
+			await session.prompt("continue through real context maintenance");
+			await session.awaitSessionSettlement();
+			expect(continuationSpy).toHaveBeenCalledTimes(1);
+		} finally {
+			continuationSpy.mockRestore();
+		}
+		expect(providerCalls).toBe(3);
+		// Local before the steer; the steer's turn and the maintenance continuation carry its remote input.
+		expect(atCall).toEqual([false, true, true]);
+		expect(session.isSdkRunActive).toBe(false);
+	});
 
 	it("estimates on last-assistant totalTokens, not the prompt-only anchor", async () => {
 		session = await buildSession({});
