@@ -190,7 +190,7 @@ describe("AgentSession refreshes an OAuth access token the provider rejected ear
 	});
 
 	it("refreshes a Google AI Ultra early 401 before advancing managed fallback", async () => {
-		const google = getBundledModel("google-ai-ultra", "gemini-4-hydrogen");
+		const google = getBundledModel<"google-interactions">("google-ai-ultra", "gemini-4-hydrogen");
 		const fallback = getBundledModel("openai", "gpt-4o-mini");
 		if (!google || !fallback) throw new Error("Expected bundled models");
 		model = google;
