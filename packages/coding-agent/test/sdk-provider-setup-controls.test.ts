@@ -37,6 +37,7 @@ const ENV_NAMES = [
 	"RAPID_MLX_BASE_URL",
 	"STRAY_ENV_BASE_URL",
 	"LITELLM_API_KEY",
+	"CLOUDFLARE_AI_GATEWAY_API_KEY",
 ];
 
 /** A local server answering the OpenAI, Ollama and llama.cpp model listings. */
@@ -1018,6 +1019,39 @@ describe("SDK secure-local provider setup controls", () => {
 			} finally {
 				server.server.stop(true);
 			}
+		});
+
+		// Cloudflare AI Gateway has a bundled catalog and no discovery state: only what this gateway
+		// answered counts, never the bundled rows merged into the provider's list.
+		it("reports a bundled-catalog provider's refresh from the gateway's own answer", async () => {
+			useRealRefresh();
+			process.env.CLOUDFLARE_AI_GATEWAY_API_KEY = "sk-cf";
+			let answer: "live" | "empty" | "down" = "live";
+			const seen: string[] = [];
+			const gateway = hookFetch((input, init, original) => {
+				const url = new URL(input instanceof Request ? input.url : String(input));
+				if (url.hostname !== "gateway.ai.cloudflare.com") return original(input, init);
+				seen.push(url.pathname);
+				if (answer === "down") return new Response("down", { status: 503 });
+				const data = answer === "live" ? [{ id: "claude-gateway-live", type: "model" }] : [];
+				return Response.json({ data, has_more: false });
+			});
+			restore.push(() => gateway[Symbol.dispose]());
+			const set = () =>
+				controls.execute("provider.endpoint.set", {
+					provider: "cloudflare-ai-gateway",
+					values: { accountId: "acct_1", gatewayId: "gw-1" },
+				});
+			// A custom address the bundled rows do not carry: the request's address is the evidence.
+			expect(await set()).toMatchObject({ catalogRefreshed: true });
+			expect(seen.at(-1)).toBe("/v1/acct_1/gw-1/anthropic/v1/models");
+			// A successful empty answer is empty, though the bundled rows are still listed.
+			answer = "empty";
+			expect(await set()).toMatchObject({ catalogRefreshed: false, catalogStatus: "empty" });
+			expect(ids("cloudflare-ai-gateway").length).toBeGreaterThan(0);
+			// The same address stops answering: models are still listed, but nothing was fetched.
+			answer = "down";
+			expect(await set()).toMatchObject({ catalogRefreshed: false, catalogStatus: "stale" });
 		});
 
 		it("preset.add for LiteLLM fetches the gateway, not only the bundled list", async () => {

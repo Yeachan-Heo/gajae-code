@@ -2446,6 +2446,13 @@ export class ModelRegistry {
 	#providerActivity: ReadonlyMap<string, ProviderActivityEvidence> = new Map();
 	#configuredProviderIds: ReadonlySet<string> = new Set();
 	#configuredDiscoveryProviderIds: ReadonlySet<string> = new Set();
+	/**
+	 * A descriptor provider's last refresh that fetched its catalog: the address it requested
+	 * (normalized, "" for the provider's default) and the model ids that response listed. Unlike
+	 * {@link #descriptorDiscoveryEvidence}, never merged with bundled or cached models; a refresh that
+	 * did not fetch removes it.
+	 */
+	#descriptorFetchResults = new Map<string, { endpoint: string; modelIds: readonly string[] }>();
 	#descriptorDiscoveryEvidence = new Map<
 		string,
 		{
@@ -2619,6 +2626,7 @@ export class ModelRegistry {
 		this.#runtimeProviderSourceByName = new Map(source.#runtimeProviderSourceByName);
 		this.#registeredProviderSources = new Set(source.#registeredProviderSources);
 		this.#descriptorDiscoveryEvidence = new Map(source.#descriptorDiscoveryEvidence);
+		this.#descriptorFetchResults = new Map(source.#descriptorFetchResults);
 		this.#descriptorDiscoveryGenerations = new Map(source.#descriptorDiscoveryGenerations);
 		this.#configuredDiscoveryEvidence = new Map(source.#configuredDiscoveryEvidence);
 		this.#providerEvidenceApiKeys = new Map(source.#providerEvidenceApiKeys);
@@ -5884,6 +5892,11 @@ export class ModelRegistry {
 					...(baseUrl !== model.baseUrl ? { baseUrl } : {}),
 				};
 			});
+			if (isCurrentDiscovery()) {
+				if (result.fetched && result.dynamicModelIds !== undefined)
+					this.#descriptorFetchResults.set(options.providerId, { endpoint, modelIds: result.dynamicModelIds });
+				else this.#descriptorFetchResults.delete(options.providerId);
+			}
 			const preservesExistingDescriptorEvidence =
 				(result.dynamicModelIds === undefined && !result.fetched && !result.stale) ||
 				(result.stale && result.cacheFresh && result.cacheAuthoritative && evidence?.fresh === true) ||
@@ -5923,6 +5936,7 @@ export class ModelRegistry {
 			return models;
 		} catch (error) {
 			if (isCurrentDiscovery()) {
+				this.#descriptorFetchResults.delete(options.providerId);
 				this.#providerEvidenceApiKeys.set(options.providerId, apiKey);
 				this.#descriptorDiscoveryEvidence.set(options.providerId, {
 					fresh: false,
@@ -7837,23 +7851,23 @@ export class ModelRegistry {
 
 	/**
 	 * For a provider discovered through its bundled descriptor (no discovery state): whether its last
-	 * refresh fetched the catalog from the endpoint it is configured with now, and how many models that
-	 * listed. Bundled entries and a cached or stale catalog are not a fetch. `undefined` for a provider
-	 * without a descriptor.
+	 * refresh fetched the catalog from the address it is configured with now, and how many models
+	 * that response listed. Bundled entries and a cached or stale catalog are not a fetch, and are
+	 * not counted. `undefined` for a provider without a descriptor.
 	 */
 	getDescriptorDiscoveryResult(provider: string): { fetched: boolean; modelCount: number } | undefined {
 		if (!PROVIDER_DESCRIPTORS.some(descriptor => descriptor.providerId === provider)) return undefined;
-		const evidence = this.#descriptorDiscoveryEvidence.get(provider);
-		if (!evidence?.fresh) return { fetched: false, modelCount: 0 };
-		const baseUrl = this.#getProviderBaseUrlForDiscovery(provider);
+		const fetch = this.#descriptorFetchResults.get(provider);
+		if (!fetch) return { fetched: false, modelCount: 0 };
 		let sameEndpoint: boolean;
 		try {
 			sameEndpoint =
-				baseUrl === undefined || evidence.endpoint === this.#normalizeDiscoveryEvidenceEndpoint(baseUrl);
+				fetch.endpoint ===
+				this.#normalizeDiscoveryEvidenceEndpoint(this.#getProviderBaseUrlForDiscovery(provider) ?? "");
 		} catch {
 			sameEndpoint = false;
 		}
-		return sameEndpoint ? { fetched: true, modelCount: evidence.modelIds.size } : { fetched: false, modelCount: 0 };
+		return sameEndpoint ? { fetched: true, modelCount: fetch.modelIds.length } : { fetched: false, modelCount: 0 };
 	}
 
 	/**
@@ -8332,6 +8346,7 @@ export class ModelRegistry {
 			(this.#descriptorDiscoveryGenerations.get(providerName) ?? 0) + 1,
 		);
 		this.#descriptorDiscoveryEvidence.delete(providerName);
+		this.#descriptorFetchResults.delete(providerName);
 		this.#configuredDiscoveryEvidence.delete(providerName);
 		this.#discoveryManager.invalidate(providerName);
 	}
