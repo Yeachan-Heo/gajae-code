@@ -10277,10 +10277,11 @@ export class AgentSession {
 							},
 						}
 					: undefined;
+			let compactionAborted = false;
 			const compactionTask = this.#schedulePostPromptTask(
 				async () => {
 					if (this.#isDisposed || this.#sessionAdmissionClosing) return;
-					await this.#checkCompaction(
+					const compactionResult = await this.#checkCompaction(
 						msg,
 						true,
 						undefined,
@@ -10289,10 +10290,15 @@ export class AgentSession {
 						terminalSdkOwnership,
 						terminalRemoteInput,
 					);
+					compactionAborted = compactionResult === "aborted";
 				},
 				{ resourceRunId: activePromptHandle },
 			);
 			await compactionTask;
+			if (compactionAborted || agentEndGeneration !== this.#promptGeneration) {
+				this.#terminalRecapContext = undefined;
+				return;
+			}
 			// Check for incomplete todos only after a final assistant stop, not intermediate tool-use turns.
 			const hasToolCalls = msg.content.some(content => content.type === "toolCall");
 			if (hasToolCalls) {
@@ -11005,7 +11011,8 @@ export class AgentSession {
 										throw error;
 									}
 								} catch (error) {
-									fail(error);
+									if (isPromptPreflightCancelledError(error)) skip("aborted_signal");
+									else fail(error);
 								} finally {
 									settleLease();
 								}
@@ -18907,7 +18914,9 @@ export class AgentSession {
 			// Check if we need to compact before sending (catches aborted responses)
 			const lastAssistant = this.#findLastAssistantMessage();
 			if (lastAssistant && !options?.skipCompactionCheck) {
-				await this.#checkCompaction(lastAssistant, false);
+				if ((await this.#checkCompaction(lastAssistant, false)) === "aborted") {
+					throw promptPreflightCancelledError();
+				}
 			}
 			if (!options?.skipCompactionCheck) {
 				await this.#checkEstimatedContextBeforePrompt([
@@ -27574,7 +27583,7 @@ export class AgentSession {
 		sdkOwnership?: SdkContinuationOwnership,
 		/** The ended run carries remote input; a continuation keeps it, with or without an SDK token. */
 		remoteInput = false,
-	): Promise<boolean> {
+	): Promise<boolean | "aborted"> {
 		// Safety stops are terminal and must not trigger context maintenance.
 		if (
 			assistantMessage.errorKind === "provider_safety_stop" ||
@@ -27671,6 +27680,7 @@ export class AgentSession {
 					sdkOwnership,
 					remoteInput,
 				});
+				if (status.kind === "aborted") return "aborted";
 				return "continuationScheduled" in status && status.continuationScheduled === true;
 			}
 			return await this.#scheduleOverflowRetryContinuation(generation, resourceRunId, sdkOwnership, remoteInput);
@@ -27724,12 +27734,13 @@ export class AgentSession {
 			const promoted = await this.#tryContextPromotion(assistantMessage, ownershipSignal);
 			if (ownershipSignal?.aborted) return false;
 			if (!promoted) {
-				await this.#runAutoCompaction("threshold", false, false, {
+				const status = await this.#runAutoCompaction("threshold", false, false, {
 					resourceRunId,
 					signal: ownershipSignal,
 					sdkOwnership,
 					remoteInput,
 				});
+				if (status.kind === "aborted") return "aborted";
 			}
 		}
 		return true;
@@ -28021,11 +28032,12 @@ export class AgentSession {
 		const emergencyReason = emergencyCompactionReason(this.#resourceSampler());
 		if (emergencyReason) {
 			logger.warn("Emergency compaction triggered (resource floor exceeded)", { reason: emergencyReason });
-			await this.#runAutoCompaction("overflow", false, false, {
+			const status = await this.#runAutoCompaction("overflow", false, false, {
 				continueAfterMaintenance: false,
 				deferHandoffMaintenance: false,
 				force: true,
 			});
+			if (status.kind === "aborted") throw promptPreflightCancelledError();
 			return;
 		}
 		const compactionSettings = this.settings.getGroup("compaction");
@@ -28061,10 +28073,11 @@ export class AgentSession {
 		}
 		const prunedCompactionSettings = this.#compactionSettingsWithAdaptiveState(compactionSettings);
 		if (shouldCompact(contextTokens, contextWindow, prunedCompactionSettings, autoCompactionOutputReserveTokens)) {
-			await this.#runAutoCompaction("threshold", false, false, {
+			const status = await this.#runAutoCompaction("threshold", false, false, {
 				continueAfterMaintenance: false,
 				deferHandoffMaintenance: false,
 			});
+			if (status.kind === "aborted") throw promptPreflightCancelledError();
 		}
 	}
 
@@ -31028,6 +31041,10 @@ export class AgentSession {
 							continuationSdkOwnership,
 							outcomeRemoteInput || this.#scopeRemoteInput(ownership.handle.scope),
 						);
+						if (successorScheduled === "aborted") {
+							this.agent.requestRunTerminal(ownership.handle.logicalRunId, { stopReason: "cancelled" });
+							return;
+						}
 						if (
 							terminalized ||
 							successorScheduled ||

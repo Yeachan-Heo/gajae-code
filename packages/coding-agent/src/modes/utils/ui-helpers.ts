@@ -392,7 +392,7 @@ export function trimChatChildren(ctx: InteractiveModeContext): void {
 }
 
 export class UiHelpers {
-	#compactionFlushRetryScheduled = false;
+	#compactionFlushRetryBatch: CompactionQueuedMessage[] | undefined;
 	#renderedIrcInlineComponents = new Map<string, readonly Component[]>();
 	#viewportAnchorOccurrences = new WeakMap<object, { base: string; epoch: number; id: string }>();
 	#nextViewportAnchorOccurrence = new Map<string, number>();
@@ -1282,18 +1282,22 @@ export class UiHelpers {
 	}
 
 	async flushCompactionQueue(options?: { willRetry?: boolean }): Promise<void> {
+		if (this.ctx.compactionQueuedMessages.length === 0) return;
 		if (this.ctx.session.isCompacting || this.ctx.session.isBashRunning || this.ctx.session.isEvalRunning) {
-			if (!this.#compactionFlushRetryScheduled) {
-				this.#compactionFlushRetryScheduled = true;
+			if (this.#compactionFlushRetryBatch !== this.ctx.compactionQueuedMessages) {
+				const queuedBatch = this.ctx.compactionQueuedMessages;
+				this.#compactionFlushRetryBatch = queuedBatch;
 				void (async () => {
 					while (
-						this.ctx.session.isCompacting ||
-						this.ctx.session.isBashRunning ||
-						this.ctx.session.isEvalRunning
+						this.ctx.compactionQueuedMessages === queuedBatch &&
+						(this.ctx.session.isCompacting || this.ctx.session.isBashRunning || this.ctx.session.isEvalRunning)
 					) {
 						await Bun.sleep(50);
 					}
-					this.#compactionFlushRetryScheduled = false;
+					if (this.#compactionFlushRetryBatch === queuedBatch) this.#compactionFlushRetryBatch = undefined;
+					// Restoring input on Esc replaces the queue. A delayed flush belongs
+					// only to its original batch, never to a later submission.
+					if (this.ctx.compactionQueuedMessages !== queuedBatch) return;
 					await this.flushCompactionQueue(options);
 				})();
 			}

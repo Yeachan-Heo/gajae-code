@@ -1,0 +1,386 @@
+// Regression for #8347. No sleeps or provider traffic: the extension and mock
+// provider wait on explicit release/abort gates. Real session continuation timers run.
+// EventController receives maintenance events only; rendering is a fake UI shell.
+// GoalModeController's separate 800ms UI scheduler is intentionally NOT instantiated.
+import { afterAll, beforeAll, expect, test } from "bun:test";
+import { AsyncResource } from "node:async_hooks";
+import * as path from "node:path";
+import { Agent } from "@gajae-code/agent-core";
+import { getBundledModel } from "@gajae-code/ai";
+import { createMockModel } from "@gajae-code/ai/providers/mock";
+import { ModelRegistry } from "@gajae-code/coding-agent/config/model-registry";
+import { resetSettingsForTest, Settings } from "@gajae-code/coding-agent/config/settings";
+import { loadExtensions } from "@gajae-code/coding-agent/extensibility/extensions/loader";
+import { ExtensionRunner } from "@gajae-code/coding-agent/extensibility/extensions/runner";
+import type { SessionBeforeCompactEvent } from "@gajae-code/coding-agent/extensibility/extensions/types";
+import { CommandController } from "@gajae-code/coding-agent/modes/controllers/command-controller";
+import { EventController } from "@gajae-code/coding-agent/modes/controllers/event-controller";
+import { InputController } from "@gajae-code/coding-agent/modes/controllers/input-controller";
+import { initTheme } from "@gajae-code/coding-agent/modes/theme/theme";
+import type { InteractiveModeContext } from "@gajae-code/coding-agent/modes/types";
+import { UiHelpers } from "@gajae-code/coding-agent/modes/utils/ui-helpers";
+import { AgentSession } from "@gajae-code/coding-agent/session/agent-session";
+import { AuthStorage } from "@gajae-code/coding-agent/session/auth-storage";
+import { SessionManager } from "@gajae-code/coding-agent/session/session-manager";
+import { TempDir } from "@gajae-code/utils";
+
+const noop = () => {};
+const hookGlobal = globalThis as typeof globalThis & {
+	__reproCompactHook?: (event: SessionBeforeCompactEvent) => Promise<unknown>;
+};
+function abortGate(signal?: AbortSignal): Promise<void> {
+	if (signal?.aborted) return Promise.resolve();
+	const gate = Promise.withResolvers<void>();
+	signal?.addEventListener("abort", () => gate.resolve(), { once: true });
+	return gate.promise;
+}
+beforeAll(async () => {
+	resetSettingsForTest();
+	await Settings.init({ inMemory: true, cwd: process.cwd() });
+	await initTheme(false);
+});
+afterAll(() => {
+	delete hookGlobal.__reproCompactHook;
+	resetSettingsForTest();
+});
+
+async function runScenario(
+	name: string,
+	options: {
+		overflow?: boolean;
+		goal?: boolean;
+		todo?: boolean;
+		queue?: "steer" | "followUp";
+		secondSteer?: boolean;
+		allowCompaction?: boolean;
+		editorEscape?: boolean;
+		preflight?: boolean;
+		usagePreflight?: boolean;
+		manual?: boolean;
+		maintenanceOnly?: boolean;
+	} = {},
+) {
+	const temp = TempDir.createSync("repro-compact-esc-");
+	const auth = await AuthStorage.create(path.join(temp.path(), "auth.db"));
+	auth.setRuntimeApiKey("anthropic", "test-key");
+	const registry = new ModelRegistry(auth);
+	const manager = SessionManager.create(temp.path(), temp.path());
+	const extensionPath = path.resolve(temp.path(), "compact-extension.ts");
+	await Bun.write(
+		extensionPath,
+		'export default function(pi) { pi.on("session_before_compact", event => globalThis.__reproCompactHook(event)); }',
+	);
+	const loaded = await loadExtensions([extensionPath], temp.path());
+	expect(loaded.errors).toEqual([]);
+	expect(loaded.extensions).toHaveLength(1);
+	const runner = new ExtensionRunner(loaded.extensions, loaded.runtime, temp.path(), manager, registry);
+	const compactEntered = Promise.withResolvers<void>();
+	const compactRelease = Promise.withResolvers<void>();
+	let activity = Promise.withResolvers<"compaction" | "working">();
+	const publish = (kind: "compaction" | "working") => {
+		const previous = activity;
+		activity = Promise.withResolvers<"compaction" | "working">();
+		previous.resolve(kind);
+	};
+	const sequence: string[] = [];
+	hookGlobal.__reproCompactHook = async event => {
+		sequence.push("compaction:hook-enter");
+		compactEntered.resolve();
+		publish("compaction");
+		await Promise.race([compactRelease.promise, abortGate(event.signal)]);
+		sequence.push(`compaction:hook-exit:aborted=${event.signal.aborted}`);
+		return {
+			compaction: {
+				summary: "compacted",
+				firstKeptEntryId: event.preparation.firstKeptEntryId,
+				tokensBefore: event.preparation.tokensBefore,
+				details: {},
+			},
+		};
+	};
+	let calls = 0;
+	const mock = createMockModel({
+		provider: "anthropic",
+		id: "claude-sonnet-4-5",
+		handler: async (_context, streamOptions) => {
+			calls++;
+			sequence.push(`request:${calls}:working`);
+			if (calls === 1) {
+				return options.overflow
+					? { throw: "prompt is too long: 210000 tokens > 200000 maximum" }
+					: { content: ["first answer"], usage: { input: 190000, output: 1000, totalTokens: 191000 } };
+			}
+			publish("working");
+			await abortGate(streamOptions?.signal);
+			sequence.push(`request:${calls}:signal-aborted`);
+			return { content: ["never completed"] };
+		},
+	});
+	const model = { ...getBundledModel("anthropic", "claude-sonnet-4-5")!, contextWindow: 200000 };
+	const agent = new Agent({
+		initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] },
+		streamFn: mock.stream,
+	});
+	for (let i = 0; i < 4; i++)
+		manager.appendMessage({
+			role: "user",
+			content: `context ${i} ${"history ".repeat(12000)}`,
+			timestamp: Date.now(),
+		});
+	const session = new AgentSession({
+		agent,
+		sessionManager: manager,
+		modelRegistry: registry,
+		extensionRunner: runner,
+		settings: Settings.isolated({
+			"compaction.autoContinue": true,
+			"contextPromotion.enabled": false,
+			"todo.reminders": options.todo === true,
+			"compaction.keepRecentTokens": 1000,
+		}),
+	});
+	if (options.preflight) {
+		session.settings.set("compaction.thresholdTokens", 1000);
+		if (options.usagePreflight) {
+			manager.appendMessage({
+				role: "assistant",
+				api: "anthropic-messages",
+				provider: "anthropic",
+				model: "claude-sonnet-4-5",
+				content: [{ type: "text", text: "previous answer" }],
+				stopReason: "stop",
+				usage: {
+					input: 190000,
+					output: 1000,
+					totalTokens: 191000,
+					cacheRead: 0,
+					cacheWrite: 0,
+					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+				},
+				timestamp: Date.now(),
+			});
+		}
+		agent.replaceMessages(session.buildDisplaySessionContext().messages);
+	}
+	session.setResourceSampler(() => ({ heapUsedBytes: 0, providerBytes: 0, messageCount: 0, imageBytes: 0 }));
+	if (options.goal)
+		session.setGoalModeState({
+			enabled: true,
+			mode: "active",
+			goal: {
+				id: "repro-goal",
+				objective: "Keep working",
+				status: "active",
+				tokensUsed: 0,
+				timeUsedSeconds: 0,
+				createdAt: Date.now(),
+				updatedAt: Date.now(),
+			},
+		});
+	if (options.todo)
+		session.setTodoPhases([{ name: "repro", tasks: [{ content: "Keep working", status: "in_progress" }] }]);
+	let text = "";
+	const listeners: Array<(data: string) => { consume?: boolean } | undefined> = [];
+	const editor = {
+		onEscape: undefined as (() => void) | undefined,
+		setText: (value: string) => {
+			text = value;
+		},
+		getText: () => text,
+		getCursor: () => ({ line: 0, col: text.length }),
+		setCursor: noop,
+		addToHistory: noop,
+		setActionKeys: noop,
+		setCustomKeyHandler: noop,
+		clearCustomKeyHandlers: noop,
+	};
+	const ctx = {
+		settings: session.settings,
+		session,
+		sessionManager: manager,
+		editor,
+		ui: {
+			requestRender: noop,
+			addInputListener: (listener: (typeof listeners)[number]) => {
+				listeners.push(listener);
+				return noop;
+			},
+		},
+		keybindings: {
+			getKeys: (action: string) => (action === "app.interrupt" ? ["escape"] : []),
+			getDisplayString: () => "",
+		},
+		isInitialized: true,
+		pendingImages: [],
+		compactionQueuedMessages: [],
+		lastEscapeTime: 0,
+		lastComposerClearEscapeTime: 0,
+		locallySubmittedUserSignatures: new Set(),
+		statusContainer: { addChild: noop, clear: noop },
+		chatContainer: { addChild: noop },
+		statusLine: { invalidate: noop },
+		hasActiveBtw: () => false,
+		hasPendingSubmission: () => false,
+		cancelPendingSubmission: () => false,
+		clearEditor: () => editor.setText(""),
+		shutdown: async () => {},
+		updatePendingMessagesDisplay: noop,
+		updateEditorBorderColor: noop,
+		updateEditorTopBorder: noop,
+		showStatus: (value: string) => sequence.push(`status:${value}`),
+		showWarning: (value: string) => sequence.push(`warning:${value}`),
+		showError: (value: string) => {
+			if (options.manual && value === "Compaction cancelled") return;
+			throw new Error(value);
+		},
+		rebuildChatFromMessages: noop,
+		showTreeSelector: noop,
+		showUserMessageSelector: noop,
+		recordLocalSubmission: () => noop,
+		ensureLoadingAnimation: () => {
+			sequence.push("indicator:working");
+			ctx.loadingAnimation = { stop: noop } as InteractiveModeContext["loadingAnimation"];
+		},
+		stopLoadingAnimation: () => {
+			ctx.loadingAnimation = undefined;
+		},
+		loadingAnimation: undefined,
+	} as unknown as InteractiveModeContext;
+	const input = new InputController(ctx);
+	input.setupKeyHandlers();
+	const uiHelpers = new UiHelpers(ctx);
+	ctx.flushCompactionQueue = value => uiHelpers.flushCompactionQueue(value);
+	const events = new EventController(ctx);
+	// Terminal UI callbacks originate outside the prompt admission async context.
+	// Preserve that boundary for this in-process event projection too.
+	const uiScope = new AsyncResource("repro-ui");
+	session.subscribe(async event => {
+		if (event.type === "auto_compaction_start") sequence.push(`compaction:start:${event.reason}`);
+		if (event.type === "auto_compaction_end")
+			sequence.push(`compaction:end:aborted=${event.aborted}:willRetry=${event.willRetry}`);
+		if (event.type === "agent_end") sequence.push(`agent:end:${event.stopReason}`);
+		if (event.type === "auto_compaction_start" || event.type === "auto_compaction_end")
+			await uiScope.runInAsyncScope(() => events.handleEvent(event));
+		if (event.type === "agent_start") ctx.ensureLoadingAnimation();
+	});
+	let presses = 0;
+	const press = () => {
+		presses++;
+		sequence.push(
+			`Esc:${presses}:compacting=${session.isCompacting}:streaming=${session.isStreaming}:queued=${session.queuedMessageCount}:uiQueued=${ctx.compactionQueuedMessages.length}`,
+		);
+		if (options.maintenanceOnly && session.isCompacting) session.abortCompaction();
+		else if (options.editorEscape || !listeners.some(listener => listener("\x1b")?.consume)) editor.onEscape?.();
+	};
+	try {
+		const prompt = options.manual
+			? new CommandController(ctx).executeCompaction()
+			: session.prompt("perform the task");
+		await compactEntered.promise;
+		expect(session.isCompacting).toBe(true);
+		if (options.queue) ctx.compactionQueuedMessages.push({ text: "queued during compaction", mode: options.queue });
+		let next = activity.promise;
+		if (options.allowCompaction) compactRelease.resolve();
+		else press();
+		let injectedSteer = false;
+		for (;;) {
+			// UiHelpers may defer its real queue flush until compaction unwinds. Session
+			// idle alone does not prove that UI-owned queue is empty; await its next gate.
+			const outcome = await Promise.race([
+				next,
+				...(ctx.compactionQueuedMessages.length
+					? []
+					: [prompt.then(() => session.waitForIdle()).then(() => "idle" as const)]),
+			]);
+			sequence.push(`after-Esc:${outcome}`);
+			if (outcome === "idle") break;
+			expect(presses).toBeLessThan(6);
+			if (outcome === "working" && options.secondSteer && !injectedSteer) {
+				await session.steer("steer waiting when second Esc arrives");
+				injectedSteer = true;
+			}
+			next = activity.promise;
+			press();
+		}
+		await prompt;
+		await session.waitForIdle();
+		sequence.push(
+			`idle:streaming=${session.isStreaming}:compacting=${session.isCompacting}:queued=${session.queuedMessageCount}:uiQueued=${ctx.compactionQueuedMessages.length}`,
+		);
+		expect(session.isStreaming).toBe(false);
+		expect(session.isCompacting).toBe(false);
+		expect(session.queuedMessageCount).toBe(0);
+		expect(ctx.compactionQueuedMessages).toHaveLength(0);
+		// A stale deferred UI flush must not replay the cancelled batch after idle.
+		await uiHelpers.flushCompactionQueue();
+		expect(presses, `${name}: ${sequence.join(" -> ")}`).toBe(1);
+		expect(calls).toBe(options.preflight || options.manual ? 0 : options.allowCompaction ? 2 : 1);
+		expect(text).toBe(options.queue ? "queued during compaction" : "");
+		if (options.goal) expect(session.getGoalModeState()?.goal.status).toBe("active");
+		return { presses, calls, sequence };
+	} finally {
+		compactRelease.resolve();
+		events.dispose();
+		uiScope.emitDestroy();
+		await session.abort();
+		await session.dispose();
+		await registry.dispose();
+		auth.close();
+		temp.removeSync();
+	}
+}
+
+test("a threshold abort", async () => {
+	expect((await runScenario("threshold")).presses).toBe(1);
+}, 20000);
+test("b overflow abort", async () => {
+	expect((await runScenario("overflow", { overflow: true })).presses).toBe(1);
+}, 20000);
+test("b control completed overflow retries", async () => {
+	expect((await runScenario("overflow-success-control", { overflow: true, allowCompaction: true })).calls).toBe(2);
+}, 20000);
+// The seeded high-token tail causes both usage-based and estimated preflight
+// checks to compact again. Each abort is intentionally pressed at hook entry.
+test("c queued follow-up", async () => {
+	await runScenario("queued-follow-up", { queue: "followUp" });
+}, 20000);
+test("c queued steer", async () => {
+	await runScenario("queued-steer", { queue: "steer" });
+}, 20000);
+test("d active goal stops with one Esc", async () => {
+	await runScenario("active-goal", { goal: true });
+}, 20000);
+test("todo continuation", async () => {
+	await runScenario("active-todo", { todo: true });
+}, 20000);
+test("goal cannot resume to consume a later steer", async () => {
+	await runScenario("goal-plus-second-steer", { goal: true, secondSteer: true });
+}, 20000);
+
+test("goal plus compaction-local steer is restored", async () => {
+	await runScenario("goal-plus-steer", { goal: true, queue: "steer" });
+}, 20000);
+
+test("editor Esc also interrupts maintenance and restores input", async () => {
+	await runScenario("editor-escape", { editorEscape: true, goal: true, queue: "followUp" });
+}, 20000);
+
+test("preflight Esc cancels before the first provider request", async () => {
+	await runScenario("preflight", { preflight: true });
+}, 20000);
+
+test("an aborted preflight result alone prevents provider admission", async () => {
+	await runScenario("preflight-maintenance-result", { preflight: true, maintenanceOnly: true });
+}, 20000);
+
+test("manual compaction editor Esc restores queued input without replay", async () => {
+	await runScenario("manual", { manual: true, editorEscape: true, queue: "steer" });
+}, 20000);
+
+test("an aborted usage-based preflight does not start another context check or request", async () => {
+	await runScenario("usage-preflight", { preflight: true, usagePreflight: true, maintenanceOnly: true });
+}, 20000);
+
+test("an aborted post-turn result alone skips goal completion", async () => {
+	await runScenario("post-turn-maintenance-result", { goal: true, maintenanceOnly: true });
+}, 20000);

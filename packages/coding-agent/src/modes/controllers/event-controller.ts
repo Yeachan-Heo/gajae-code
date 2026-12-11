@@ -1109,9 +1109,7 @@ export class EventController {
 		this.#cancelIdleCompaction();
 		this.ctx.updateEditorBorderColor();
 		this.ctx.autoCompactionEscapeHandler = this.ctx.editor.onEscape;
-		this.ctx.editor.onEscape = () => {
-			this.ctx.session.abortCompaction();
-		};
+		// Keep InputController's full user-interrupt handler during maintenance.
 		clearInteractiveActivityIndicator(this.ctx);
 		const reasonText =
 			event.reason === "overflow" ? "Context overflow detected, " : event.reason === "idle" ? "Idle " : "";
@@ -1181,7 +1179,7 @@ export class EventController {
 		} else {
 			this.ctx.showWarning("Auto context-full maintenance failed; continuing without maintenance");
 		}
-		await this.ctx.flushCompactionQueue({ willRetry: event.willRetry });
+		if (!event.aborted) await this.ctx.flushCompactionQueue({ willRetry: event.willRetry });
 		if (this.ctx.isStopped?.()) return;
 		syncInteractiveActivityIndicator(this.ctx);
 		this.ctx.ui.requestRender();

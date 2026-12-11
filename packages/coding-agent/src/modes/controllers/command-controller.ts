@@ -1574,9 +1574,7 @@ export class CommandController {
 		const releaseActivityIndicator = suspendInteractiveActivityIndicator(this.ctx);
 
 		const originalOnEscape = this.ctx.editor.onEscape;
-		this.ctx.editor.onEscape = () => {
-			this.ctx.session.abortCompaction();
-		};
+		// InputController owns queue restoration and the full user-interrupt fence.
 
 		this.ctx.chatContainer.addChild(new Spacer(1));
 		const label = isAuto ? "Auto-compacting context... (esc to cancel)" : "Compacting context... (esc to cancel)";
@@ -1620,7 +1618,7 @@ export class CommandController {
 			}
 			releaseActivityIndicator();
 		}
-		await this.ctx.flushCompactionQueue({ willRetry: false });
+		if (outcome !== "cancelled") await this.ctx.flushCompactionQueue({ willRetry: false });
 		return outcome;
 	}
 

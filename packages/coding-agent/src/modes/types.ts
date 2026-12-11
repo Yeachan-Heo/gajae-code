@@ -499,7 +499,7 @@ export interface InteractiveModeContext {
 	>;
 	goalModeController: Pick<
 		import("./controllers/goal-mode-controller").GoalModeController,
-		"enabled" | "paused" | "handleCommand" | "cancelContinuation" | "scheduleContinuation"
+		"enabled" | "paused" | "handleCommand" | "cancelContinuation" | "scheduleContinuation" | "onUserInterrupt"
 	>;
 	setHookWidget(key: string, content: ExtensionWidgetContent, options?: ExtensionWidgetOptions): void;
 	setHookStatus(key: string, text: string | undefined): void;

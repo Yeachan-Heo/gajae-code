@@ -800,9 +800,9 @@ describe("InputController escape behavior", () => {
 		editor.setText("draft while compacting");
 		editor.onEscape?.();
 
-		expect(spies.abortCompaction).toHaveBeenCalledTimes(1);
+		expect(spies.abortCompaction).not.toHaveBeenCalled();
 		expect(spies.abortHandoff).not.toHaveBeenCalled();
-		expect(spies.abort).not.toHaveBeenCalled();
+		expect(spies.abort).toHaveBeenCalledWith(expect.objectContaining({ cause: "user_interrupt" }));
 		expect(spies.clearEditor).not.toHaveBeenCalled();
 		expect(editor.getText()).toBe("draft while compacting");
 	});
@@ -823,7 +823,7 @@ describe("InputController escape behavior", () => {
 		expect(editor.getText()).toBe("draft while handing off");
 	});
 
-	it("cancels auto-handoff through the compaction controller", () => {
+	it("cancels auto-handoff through the full user interrupt", () => {
 		const { ctx, editor, spies } = createContext();
 		(ctx.session as { isCompacting: boolean; isGeneratingHandoff: boolean }).isCompacting = true;
 		(ctx.session as { isGeneratingHandoff: boolean }).isGeneratingHandoff = true;
@@ -832,7 +832,8 @@ describe("InputController escape behavior", () => {
 		controller.setupKeyHandlers();
 		editor.onEscape?.();
 
-		expect(spies.abortCompaction).toHaveBeenCalledTimes(1);
+		expect(spies.abort).toHaveBeenCalledWith(expect.objectContaining({ cause: "user_interrupt" }));
+		expect(spies.abortCompaction).not.toHaveBeenCalled();
 		expect(spies.abortHandoff).not.toHaveBeenCalled();
 	});
 
@@ -940,7 +941,7 @@ describe("InputController escape behavior", () => {
 					(ctx.session as { isCompacting: boolean }).isCompacting = true;
 				},
 				assert: (spies: ReturnType<typeof createContext>["spies"]) =>
-					expect(spies.abortCompaction).toHaveBeenCalledTimes(1),
+					expect(spies.abort).toHaveBeenCalledWith(expect.objectContaining({ cause: "user_interrupt" })),
 			},
 			{
 				name: "retry",

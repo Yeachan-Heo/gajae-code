@@ -586,7 +586,7 @@ export class InputController {
 			options.maintenance &&
 			(this.ctx.session.isCompacting || this.ctx.autoCompactionLoader || this.ctx.autoCompactionEscapeHandler)
 		) {
-			this.ctx.session.abortCompaction();
+			this.restoreQueuedMessagesToEditor({ abort: true });
 			return true;
 		}
 		if (options.maintenance && this.ctx.session.isGeneratingHandoff) {
@@ -706,6 +706,7 @@ export class InputController {
 	}
 
 	#abortInteractive(options?: { silent?: boolean }): Promise<void> {
+		this.ctx.goalModeController?.onUserInterrupt();
 		const sessionId = this.ctx.sessionManager.getSessionId();
 		this.#interruptCounts.set(sessionId, this.#interruptCountFor(sessionId) + 1);
 		this.#cancelPendingFollowUp();
