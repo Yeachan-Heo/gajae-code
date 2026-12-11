@@ -238,6 +238,7 @@ export function getTab(name: string): TabSession | undefined {
 function beginRelease(tab: TabSession): boolean {
 	if (tab.releasing) return false;
 	tab.releasing = true;
+	if (tab.ownerId) pendingBrowserReleases.add(tab);
 	return true;
 }
 

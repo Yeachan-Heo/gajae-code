@@ -1,6 +1,7 @@
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import type { Process } from "@gajae-code/natives";
 import { logger } from "@gajae-code/utils";
 import { nativeProcessBindings } from "@gajae-code/utils/native-process";
 import { projectSafeSpawnEnv } from "@gajae-code/utils/shell-config";
@@ -67,6 +68,27 @@ type SpawnedChromeProfileKind = Extract<BrowserKind, { kind: "chrome-profile" }>
 const browsers = new Map<string, BrowserHandle>();
 const browserOpenPromises = new Map<string, Promise<BrowserHandle>>();
 const deadlineTerminatedBrowsers = new WeakSet<BrowserHandle>();
+const launchedProcesses = new WeakMap<BrowserHandle, Process>();
+
+/** Pin the launch incarnation once, never reopen its PID during deadline cleanup. */
+async function captureLaunchedProcess(handle: BrowserHandle): Promise<void> {
+	if (process.platform !== "win32") return;
+	const child = handle.browser.process();
+	if (!child?.pid || child.exitCode != null) return;
+	try {
+		const owned = nativeProcessBindings().Process.fromPid(child.pid);
+		if (!owned || child.exitCode != null) throw new Error("Launch process identity unavailable");
+		// A fresh request on the launch connection proves Chrome was still alive AFTER
+		// capture. Otherwise even launch-time fromPid could bind a recycled PID before
+		// ChildProcess delivers its exit event. Puppeteer's protocol timeout bounds this.
+		await handle.browser.version();
+		if (child.exitCode != null) throw new Error("Launch process exited during identity verification");
+		child.once("exit", () => launchedProcesses.delete(handle));
+		launchedProcesses.set(handle, owned);
+	} catch (error) {
+		logger.warn("Cannot pin headless browser process; deadline termination disabled", { error: String(error) });
+	}
+}
 
 /**
  * Chrome profile warm-up dirs this module created, keyed by the handle that owns one.
@@ -273,6 +295,7 @@ async function openBrowserHandle(
 			refCount: 0,
 			stealth: { browserSession: null, override: null },
 		};
+		await captureLaunchedProcess(handle);
 		// Record ownership only here, where this module created the dir. Disposal
 		// deletes solely what this map holds, so a caller-supplied path is never
 		// a deletion target. Track both profileWarmupDir (caller-supplied) and
@@ -542,8 +565,8 @@ export function terminateReleasedHeadlessBrowser(handle: BrowserHandle): void {
 	if (!proc || pid === undefined || !Number.isInteger(pid) || pid <= 0 || proc.exitCode != null) return;
 	try {
 		if (process.platform === "win32") {
-			// Native process handles avoid executable resolution through workspace cwd/PATH.
-			const ownedProcess = nativeProcessBindings().Process.fromPid(pid);
+			// The launch-time native handle remains bound to Chrome even if its PID is reused.
+			const ownedProcess = launchedProcesses.get(handle);
 			if (!ownedProcess || ownedProcess.killTree(9) === 0) return;
 		} else {
 			// Puppeteer's detached POSIX launch owns a process group rooted at this pid.
@@ -611,6 +634,7 @@ async function disposeBrowserHandle(handle: BrowserHandle, opts: { kill: boolean
 		// runs after close()/kill rather than alongside them.
 		// Use bounded retry on transient EBUSY to ensure cleanup completes.
 		await removeOwnedWarmupDir(handle);
+		launchedProcesses.delete(handle);
 		return;
 	}
 	if (handle.kind.kind === "connected") {

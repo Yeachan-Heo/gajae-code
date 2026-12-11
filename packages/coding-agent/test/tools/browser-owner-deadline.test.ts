@@ -4,13 +4,20 @@ import type { Process } from "@gajae-code/natives";
 import { nativeProcessBindings } from "@gajae-code/utils/native-process";
 import type { ToolSession } from "../../src/sdk";
 import { __resetDeadTabRecoveryForTest, registerDeadTabRecovery } from "../../src/tools/browser/dead-tab-recovery";
-import { type BrowserHandle, terminateReleasedHeadlessBrowser } from "../../src/tools/browser/registry";
+import * as launch from "../../src/tools/browser/launch";
+import {
+	acquireBrowser,
+	type BrowserHandle,
+	releaseBrowser,
+	terminateReleasedHeadlessBrowser,
+} from "../../src/tools/browser/registry";
 import type { ReadyInfo } from "../../src/tools/browser/tab-protocol";
 import {
 	__setAcquireTabWorkerDepsForTest,
 	clearTabsForTest,
 	expireBrowserReleaseForOwner,
 	getTab,
+	releaseTab,
 	runInTab,
 	setTabForTest,
 	type TabSession,
@@ -25,7 +32,8 @@ function fixture(refCount: number) {
 		browser: {
 			connected: true,
 			close,
-			process: () => ({ pid: 424242, exitCode: null }),
+			version: vi.fn(async () => "Chrome/test"),
+			process: () => ({ pid: 424242, exitCode: null, once: vi.fn() }),
 			wsEndpoint: () => "ws://browser",
 			targets: () => [],
 		},
@@ -62,8 +70,9 @@ afterEach(() => {
 });
 
 describe("browser owner deadline", () => {
-	it("uses native Windows process-tree termination without resolving any executable", () => {
+	it("uses the launch-bound Windows process-tree handle without resolving any executable", async () => {
 		const { browser } = fixture(0);
+		vi.spyOn(launch, "launchHeadlessBrowser").mockResolvedValue({ browser: browser.browser });
 		const killTree = vi.fn(() => 1);
 		const lookup = vi
 			.spyOn(nativeProcessBindings().Process, "fromPid")
@@ -72,15 +81,126 @@ describe("browser owner deadline", () => {
 			throw new Error("Executable lookup must not run");
 		});
 		const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+		let acquired: BrowserHandle | undefined;
 		try {
 			Object.defineProperty(process, "platform", { value: "win32", configurable: true });
-			terminateReleasedHeadlessBrowser(browser);
+			acquired = await acquireBrowser(browser.kind, { cwd: "/" });
+			terminateReleasedHeadlessBrowser(acquired);
 			expect(lookup).toHaveBeenCalledWith(424242);
+			expect(lookup).toHaveBeenCalledTimes(1);
 			expect(killTree).toHaveBeenCalledWith(9);
 			expect(spawn).not.toHaveBeenCalled();
 		} finally {
+			if (acquired) await releaseBrowser(acquired, { kill: false });
 			Object.defineProperty(process, "platform", platform);
 		}
+	});
+
+	it("does not reopen a recycled PID at the deadline", async () => {
+		const { browser } = fixture(0);
+		vi.spyOn(launch, "launchHeadlessBrowser").mockResolvedValue({ browser: browser.browser });
+		const originalKill = vi.fn(() => 0);
+		const replacementKill = vi.fn(() => 1);
+		const lookup = vi.spyOn(nativeProcessBindings().Process, "fromPid").mockReturnValue({
+			killTree: originalKill,
+		} as unknown as Process);
+		const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+		let acquired: BrowserHandle | undefined;
+		try {
+			Object.defineProperty(process, "platform", { value: "win32", configurable: true });
+			acquired = await acquireBrowser(browser.kind, { cwd: "/" });
+			// Chrome exits, but its ChildProcess exit notification has not arrived yet.
+			// The OS has already assigned the same PID to an unrelated live process.
+			lookup.mockReturnValue({ killTree: replacementKill } as unknown as Process);
+			terminateReleasedHeadlessBrowser(acquired);
+			expect(replacementKill).not.toHaveBeenCalled();
+			expect(originalKill).toHaveBeenCalledWith(9);
+			expect(lookup).toHaveBeenCalledTimes(1);
+		} finally {
+			if (acquired) await releaseBrowser(acquired, { kill: false });
+			Object.defineProperty(process, "platform", platform);
+		}
+	});
+
+	it("fails closed when the launch process could not be pinned", async () => {
+		const { browser } = fixture(0);
+		vi.spyOn(launch, "launchHeadlessBrowser").mockResolvedValue({ browser: browser.browser });
+		const lookup = vi.spyOn(nativeProcessBindings().Process, "fromPid").mockReturnValue(null);
+		const replacementKill = vi.fn(() => 1);
+		const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+		let acquired: BrowserHandle | undefined;
+		try {
+			Object.defineProperty(process, "platform", { value: "win32", configurable: true });
+			acquired = await acquireBrowser(browser.kind, { cwd: "/" });
+			lookup.mockReturnValue({ killTree: replacementKill } as unknown as Process);
+			terminateReleasedHeadlessBrowser(acquired);
+			expect(replacementKill).not.toHaveBeenCalled();
+			expect(lookup).toHaveBeenCalledTimes(1);
+		} finally {
+			if (acquired) await releaseBrowser(acquired, { kill: false });
+			Object.defineProperty(process, "platform", platform);
+		}
+	});
+
+	it("rejects a recycled PID captured after Chrome exited but before its exit event", async () => {
+		const { browser } = fixture(0);
+		vi.spyOn(launch, "launchHeadlessBrowser").mockResolvedValue({ browser: browser.browser });
+		const replacementKill = vi.fn(() => 1);
+		const lookup = vi.spyOn(nativeProcessBindings().Process, "fromPid").mockReturnValue({
+			killTree: replacementKill,
+		} as unknown as Process);
+		const version = vi.spyOn(browser.browser, "version").mockImplementation(async () => {
+			expect(lookup).toHaveBeenCalledTimes(1);
+			throw new Error("Protocol error: connection closed");
+		});
+		const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+		let acquired: BrowserHandle | undefined;
+		try {
+			Object.defineProperty(process, "platform", { value: "win32", configurable: true });
+			acquired = await acquireBrowser(browser.kind, { cwd: "/" });
+			terminateReleasedHeadlessBrowser(acquired);
+			expect(replacementKill).not.toHaveBeenCalled();
+			expect(version).toHaveBeenCalledTimes(1);
+			expect(lookup).toHaveBeenCalledTimes(1);
+		} finally {
+			if (acquired) await releaseBrowser(acquired, { kill: false });
+			Object.defineProperty(process, "platform", platform);
+		}
+	});
+
+	it("expires a replaced tab while its claimed release awaits worker termination", async () => {
+		const { browser, tab, worker, close } = fixture(1);
+		const replacement = fixture(1);
+		replacement.tab.ownerId = "foreign";
+		const started = Promise.withResolvers<void>();
+		const terminated = Promise.withResolvers<void>();
+		const closed = Promise.withResolvers<void>();
+		close.mockImplementation(() => closed.promise);
+		worker.terminate.mockImplementation(async () => {
+			started.resolve();
+			await terminated.promise;
+		});
+		const signal = vi.spyOn(process, "kill").mockReturnValue(true);
+		tab.state = "dead";
+		setTabForTest(tab);
+		const releasing = releaseTab(tab.name);
+		await started.promise;
+		setTabForTest(replacement.tab);
+		try {
+			expireBrowserReleaseForOwner("owner");
+			expect(browser.refCount).toBe(0);
+			expect(close).toHaveBeenCalledTimes(1);
+			if (process.platform !== "win32") expect(signal).toHaveBeenCalledWith(-424242, "SIGKILL");
+			expect(replacement.browser.refCount).toBe(1);
+			expect(replacement.close).not.toHaveBeenCalled();
+		} finally {
+			terminated.resolve();
+			closed.resolve();
+			await releasing;
+		}
+		expect(browser.refCount).toBe(0);
+		expect(close).toHaveBeenCalledTimes(1);
+		expect(getTab(tab.name)).toBe(replacement.tab);
 	});
 
 	for (const shared of [false, true]) {
