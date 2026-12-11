@@ -1512,3 +1512,50 @@ test("#778: forceRetire retries after close failure without requiring full idle 
 	if (!binding2) throw new Error("binding should still exist");
 	expect(binding2.epoch).toBe(1);
 });
+
+/** A lane that meets every operator-abandonment condition: idle, open attempt, idle broker activity, unknown op. */
+function abandonmentEligibleLane(name: string, sessionId: string): void {
+	bind(name, NOW - 120_000, sessionId);
+	const identity = laneJobIdentity(name);
+	let record: LaneJobRecord = createLaneJobRecord({
+		jobId: identity.jobId,
+		branch: "work/test",
+		worktreePath: "/tmp/worker-repo",
+		sessionId,
+		now: () => new Date(NOW - 120_000),
+	});
+	record = appendAttempt(record, {
+		opRef: `op-${name}-1`,
+		sessionId,
+		startedAt: new Date(NOW - 120_000).toISOString(),
+	});
+	database.transaction((tx) =>
+		database.work.putLaneJob(tx, { ...record, laneKey: identity.laneKey, json: JSON.stringify(record) }),
+	);
+}
+
+test("the dead sweep never closes a session that answers live under the lock, even one eligible for abandonment", async () => {
+	database = await Store.open(":memory:");
+	abandonmentEligibleLane("flap", SESSION_ID);
+	const port = new ScriptedSessionPort();
+	port.setSessionState(SESSION_ID, { live: true, activityState: "idle" });
+	// The sweep's first probe reports the host dead; every later one reports it live.
+	let probes = 0;
+	const scripted = port.liveness.bind(port);
+	port.liveness = async (input) => (probes++ === 0 ? { live: false, disowned: false } : await scripted(input));
+	const settled: string[] = [];
+	const governor = new LaneGovernor({ database, sessionPort: port, idleRetireMs: 60_000, now: () => NOW });
+	governor.setForceRetireSettlement((_name, _opRef, reason) => {
+		settled.push(reason);
+		return true;
+	});
+
+	expect(await governor.retireAllDead()).toEqual({ count: 0, names: [] });
+	expect(probes).toBe(2);
+	expect(settled).toEqual([]);
+	expect(port.closes).toEqual([]);
+	expect(database.bindings.getSessionRecord("work/task/flap")?.sessionId).toBe(SESSION_ID);
+	// The operator's own force retire still abandons the same lane.
+	expect((await governor.forceRetire("flap")).retired).toBe(true);
+	expect(settled).toEqual(["operator_abandoned"]);
+});

@@ -168,6 +168,7 @@ import {
 	watchRegistrationId,
 	watchWakeMessageId,
 } from "./handoff";
+import { skipWhileInFlight } from "./in-flight";
 import { InterimSpeechGate } from "./interim-speech";
 import {
 	applyModelCommand,
@@ -1259,24 +1260,32 @@ function createRuntime(options: GatewayServerOptions): Runtime {
 		checkStatusClient: ghCheckStatusClient(),
 	});
 	const originSilent = new OriginSilentAlerter(options.database, () => runtime.config.ownerTarget?.origin);
+	// The persona sweep and the lane sweep are independent: each skips a tick only
+	// while its own previous run is unsettled, so a slow one never holds the other.
+	const personaReconcile = skipWhileInFlight(
+		async () => {
+			await personaSessions.recover();
+			await personaSessions.sweepIdleHosts();
+			await sweepIdleSessions(runtime, options.database);
+		},
+		() => console.error("persona recovery sweep skipped: the previous one is still running"),
+	);
+	const laneReconcile = skipWhileInFlight(
+		async () => {
+			await work.recover();
+			await lanes.sweep();
+			// Also release dead/disowned lanes via reconciliation
+			await lanes.retireAllDead();
+		},
+		() => console.error("lane recovery/sweep skipped: the previous one is still running"),
+	);
 	const reconcileTimer = setInterval(() => {
 		alertSilentOrigins(runtime, originSilent);
 		void monitors.reconcile();
-		void personaSessions
-			.recover()
-			.then(async () => {
-				await personaSessions.sweepIdleHosts();
-				await sweepIdleSessions(runtime, options.database);
-			})
-			.catch((error: unknown) => console.error(`persona recovery sweep failed: ${diagnostic(error)}`));
-		void work
-			.recover()
-			.then(async () => {
-				await lanes.sweep();
-				// Also release dead/disowned lanes via reconciliation
-				await lanes.retireAllDead();
-			})
-			.catch((error: unknown) => console.error(`lane recovery/sweep failed: ${diagnostic(error)}`));
+		void personaReconcile().catch((error: unknown) =>
+			console.error(`persona recovery sweep failed: ${diagnostic(error)}`),
+		);
+		void laneReconcile().catch((error: unknown) => console.error(`lane recovery/sweep failed: ${diagnostic(error)}`));
 	}, 60_000);
 	const deliverySweepTimer = setInterval(() => {
 		try {

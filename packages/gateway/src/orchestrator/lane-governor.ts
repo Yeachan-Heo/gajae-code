@@ -20,6 +20,11 @@ const TERMINAL_JOB_STATES = new Set(["done", "aborted"]);
  * path, including a status/transport error after an accepted send). Retiring
  * such a lane needs runtime evidence; only `completed` is broker-proven.
  */
+/**
+ * How long a dead-session sweep probe may wait for a slot in the shared gjc
+ * command pool: one reconcile period. Its 10s timeout starts once it has the slot.
+ */
+export const DEAD_SWEEP_PROBE_QUEUE_MS = 60_000;
 const UNPROVEN_END_STATES = new Set(["attempt_ended", "terminal_uncertain", "terminal_missing_receipt", "failed"]);
 
 /**
@@ -379,9 +384,11 @@ export class LaneGovernor {
 	 * Force-retire a lane whose session is provably dead or disowned by the broker.
 	 * Unlike normal retire, this skips attempt-state checks and requires liveness
 	 * proof that the session is gone. If successful, closes as host_lost and rebinds
-	 * the epoch with reason operator_force.
+	 * the epoch with reason operator_force. For the dead-session sweep (`deadSweep`)
+	 * each proof gets the sweep's queue budget and the proof taken under the lock
+	 * must say dead or disowned, so the sweep never takes the operator-abandonment path.
 	 */
-	forceRetire(name: string): Promise<LaneRetireOutcome> {
+	forceRetire(name: string, deadSweep = false): Promise<LaneRetireOutcome> {
 		if (this.#database.bindings.isQuarantined("work", laneJobIdentity(name).jobId))
 			return Promise.resolve({
 				retired: false,
@@ -395,7 +402,7 @@ export class LaneGovernor {
 				await this.#recoveryGate?.();
 				if (this.#stopped)
 					return { retired: false as const, sessionKey: workSessionKey(name), reason: "gateway is stopping" };
-				return await this.#forceRetire(name);
+				return await this.#forceRetire(name, deadSweep);
 			} catch (error) {
 				const detail = sanitizeDiagnostic(diagnostic(error));
 				this.#log(`lane_force_retire_failed name=${name} reason=${detail}`);
@@ -410,8 +417,9 @@ export class LaneGovernor {
 		return task;
 	}
 
-	#forceRetire(name: string): Promise<LaneRetireOutcome> {
+	#forceRetire(name: string, deadSweep: boolean): Promise<LaneRetireOutcome> {
 		const sessionKey = workSessionKey(name);
+		const probeQueueMs = deadSweep ? DEAD_SWEEP_PROBE_QUEUE_MS : undefined;
 		if (this.#database.bindings.isQuarantined("work", laneJobIdentity(name).jobId))
 			return Promise.resolve({ retired: false, sessionKey, reason: "broker_authority_quarantined" });
 		// Unlike normal retire, we check the lane exists but do NOT check if an attempt is open.
@@ -439,7 +447,9 @@ export class LaneGovernor {
 			}
 			// For force retire, we must have broker liveness proof that the session is dead or disowned,
 			// OR the session must be live but idle with an open attempt (operator abandonment).
-			const liveness = await this.#safeLiveness(lane.sessionId, repo);
+			const liveness = await this.#safeLiveness(lane.sessionId, repo, probeQueueMs);
+			if (deadSweep && liveness.live !== false && !liveness.disowned)
+				return { retired: false, sessionKey, reason: "session is not proven dead or disowned" };
 			const isIdleEnough = lane.idleMs >= this.idleRetireMs;
 			const isOpenAttempt = lane.attemptOpen;
 
@@ -585,7 +595,7 @@ export class LaneGovernor {
 				this.#log(`lane_close_failed name=${name} session=${lane.sessionId} detail=${detail} action=force_close`);
 				// On close failure, do a fresh liveness check before proceeding with rotateEpoch.
 				// Only proceed if we can confirm the host is dead/disowned; otherwise preserve the binding.
-				const closeFailureLiveness = await this.#safeLiveness(lane.sessionId, repo);
+				const closeFailureLiveness = await this.#safeLiveness(lane.sessionId, repo, probeQueueMs);
 				if (closeFailureLiveness.live !== false && !closeFailureLiveness.disowned) {
 					// Host may still be live or liveness is unknown; must not rotate epoch without confirmation it is dead/disowned.
 					return { retired: false, sessionKey, reason: `session close failed: ${detail}` };
@@ -620,10 +630,10 @@ export class LaneGovernor {
 				}
 				repo = process.cwd();
 			}
-			const liveness = await this.#safeLiveness(lane.sessionId, repo);
+			const liveness = await this.#safeLiveness(lane.sessionId, repo, DEAD_SWEEP_PROBE_QUEUE_MS);
 			if (liveness.live !== false && !liveness.disowned) continue; // Session is still live
 			try {
-				const outcome = await this.forceRetire(lane.name);
+				const outcome = await this.forceRetire(lane.name, true);
 				if (outcome.retired) retired.push(lane.name);
 			} catch (error) {
 				const detail = sanitizeDiagnostic(diagnostic(error));
@@ -679,18 +689,26 @@ export class LaneGovernor {
 		};
 	}
 
-	async #liveness(sessionId: string, repo: string): Promise<{ live: boolean | undefined; disowned: boolean }> {
+	async #liveness(
+		sessionId: string,
+		repo: string,
+		queueTimeoutMs?: number,
+	): Promise<{ live: boolean | undefined; disowned: boolean }> {
 		if (!this.#port.liveness) return { live: undefined, disowned: false };
-		return await this.#port.liveness({ sessionId, repo });
+		return await this.#port.liveness({ sessionId, repo, queueTimeoutMs });
 	}
 
 	/**
 	 * Safe liveness probe: catches errors and logs them instead of throwing.
 	 * Errors are conservative: assume session is still alive (live: undefined).
 	 */
-	async #safeLiveness(sessionId: string, repo: string): Promise<{ live: boolean | undefined; disowned: boolean }> {
+	async #safeLiveness(
+		sessionId: string,
+		repo: string,
+		queueTimeoutMs?: number,
+	): Promise<{ live: boolean | undefined; disowned: boolean }> {
 		try {
-			return await this.#liveness(sessionId, repo);
+			return await this.#liveness(sessionId, repo, queueTimeoutMs);
 		} catch (error) {
 			const detail = sanitizeDiagnostic(diagnostic(error));
 			this.#log(`liveness_probe_failed session=${sessionId} repo=${repo} reason=${detail}`);

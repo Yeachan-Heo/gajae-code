@@ -103,6 +103,13 @@ export interface SessionLiveness {
 }
 
 /**
+ * `#readLiveness` adds `unprovenDead` for a dead row that is not exclusive to
+ * this session. Retirement ignores such a row, and cold-create readiness keeps
+ * polling it, because it is no proof the created session is dead.
+ */
+type InspectedLiveness = SessionLiveness & { readonly unprovenDead?: true };
+
+/**
  * The parts of a reply the delivery path would post: split on `[BREAK]`,
  * `[REPLY:id]` markers stripped, and every part that is or carries a silence
  * token dropped whole.
@@ -126,7 +133,8 @@ export interface SessionPort {
 	promptRefusal?(input: { sessionId: string; repo: string; opRef: string }): "busy" | undefined;
 	bind(input: SessionBindInput): Promise<SessionBinding>;
 	inspect(input: { sessionId: string; repo: string }): Promise<BrokerSession | undefined>;
-	liveness?(input: { sessionId: string; repo: string }): Promise<SessionLiveness>;
+	/** `queueTimeoutMs` gives the probe its own wait for a command slot. A timed-out probe reads as unknown. */
+	liveness?(input: { sessionId: string; repo: string; queueTimeoutMs?: number }): Promise<SessionLiveness>;
 	/**
 	 * Read-only: true only when a successful (exit 0) broker inspect envelope names this session,
 	 * is not flagged `ambiguous` (competing unresolved authority roots), carries a
@@ -1094,7 +1102,8 @@ export class BrokerSessionPort implements SessionPort {
 		for (;;) {
 			try {
 				const state = await this.#readLiveness({ sessionId, repo });
-				if (!state.disowned && state.live !== false) return;
+				// A dead row that is not exclusive to this session proves nothing: keep asking.
+				if (!state.disowned && state.live !== false && state.unprovenDead !== true) return;
 				lastCode = state.disowned ? "session_unavailable" : "not_live";
 			} catch (error) {
 				if (error instanceof BrokerAuthorityError || isBrokerUnavailable(error)) throw error;
@@ -1150,7 +1159,7 @@ export class BrokerSessionPort implements SessionPort {
 	 * External probes keep transient failures unknown; resume/readiness use the
 	 * strict helper so broker outages remain retryable.
 	 */
-	async liveness(input: { sessionId: string; repo: string }): Promise<SessionLiveness> {
+	async liveness(input: { sessionId: string; repo: string; queueTimeoutMs?: number }): Promise<SessionLiveness> {
 		try {
 			return await this.#readLiveness(input);
 		} catch (error) {
@@ -1160,13 +1169,18 @@ export class BrokerSessionPort implements SessionPort {
 	}
 
 	/** Raw probe for recovery paths that must preserve broker-unavailable errors. */
-	async #readLiveness(input: { sessionId: string; repo: string }): Promise<SessionLiveness> {
+	async #readLiveness(input: { sessionId: string; repo: string; queueTimeoutMs?: number }): Promise<InspectedLiveness> {
 		this.#assertOwned(input);
-		const result = await this.#cli(["sdk", "session", "inspect", input.sessionId], { timeoutMs: 10_000 });
+		const result = await this.#cli(["sdk", "session", "inspect", input.sessionId], {
+			timeoutMs: 10_000,
+			queueTimeoutMs: input.queueTimeoutMs,
+		});
 		const envelope = JSON.parse(result.stdout) as {
 			ok?: unknown;
 			result?: {
 				session?: {
+					sessionId?: unknown;
+					ambiguous?: unknown;
 					live?: unknown;
 					deleted?: unknown;
 					locator?: { cwd?: unknown };
@@ -1187,7 +1201,10 @@ export class BrokerSessionPort implements SessionPort {
 		if (result.exitCode !== 0 || envelope.ok !== true)
 			throw new GjcCliUnavailableError("session inspect did not provide a successful envelope");
 		const session = envelope.result?.session;
-		const live = session?.live;
+		// A dead row is proof only when it is exclusive to this session, as in #inspectHost.
+		const exclusive = session?.sessionId === input.sessionId && session.ambiguous !== true;
+		const unprovenDead = session?.live === false && !exclusive;
+		const live = unprovenDead ? undefined : session?.live;
 		const state = session?.activity?.state;
 		const at = session?.activity?.at;
 		const workspace = session?.locator?.cwd;
@@ -1195,6 +1212,7 @@ export class BrokerSessionPort implements SessionPort {
 		return {
 			live: typeof live === "boolean" ? live : undefined,
 			disowned: false,
+			...(unprovenDead ? { unprovenDead: true as const } : {}),
 			...(session?.deleted === true ? { deleted: true } : {}),
 			...(typeof workspace === "string" ? { workspace } : {}),
 			...(typeof host === "string" && /^[A-Za-z0-9:._-]{1,128}$/.test(host) ? { hostIncarnation: host } : {}),

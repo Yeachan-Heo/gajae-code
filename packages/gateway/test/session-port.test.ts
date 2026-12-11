@@ -627,6 +627,51 @@ test("AC-K rendered SDK prompt is notice + blank line + task; broker SessionPort
 	expect(relay.streams[0]!.closed).toBe(true);
 });
 
+for (const [name, row] of [
+	["is flagged ambiguous", { sessionId: "cold-session", ambiguous: true }],
+	["names another session", { sessionId: "other-session" }],
+] as const) {
+	test(`a cold create keeps waiting on a dead inspect row that ${name}`, async () => {
+		home = await mkdtemp(join(tmpdir(), "gajaeway-session-cold-ready-"));
+		database = await Store.open(join(home, "gateway.db"));
+		const authority = initializeTestBrokerAuthority(database, join(home, "agent"));
+		const repo = join(home, "workspace");
+		let inspects = 0;
+		const run: CliRunner = async (args) => {
+			if (args.includes("session.create")) return createSuccess("cold-session");
+			if (!args.includes("inspect")) throw new Error(`unexpected command ${args.join(" ")}`);
+			const session = ++inspects === 1 ? { ...row, live: false } : { sessionId: "cold-session", live: true };
+			return { exitCode: 0, stdout: JSON.stringify({ ok: true, result: { session } }), stderr: "" };
+		};
+		const polled = Promise.withResolvers<void>();
+		const nextPoll = Promise.withResolvers<void>();
+		const port = new BrokerSessionPort({
+			authority,
+			database,
+			cli: run,
+			tailRunner: new TailRunner({ stream: noRelay, repo }),
+			sleep: async () => {
+				polled.resolve();
+				await nextPoll.promise;
+			},
+		});
+		let bound = false;
+		const binding = port.bind({ originKey: "discord/dm/cold-ready", epoch: 0, repo }).then((result) => {
+			bound = true;
+			return result;
+		});
+
+		// The first answer does not say the new session is live, so bind is still waiting to ask again.
+		await Promise.race([polled.promise, binding]);
+		expect(inspects).toBe(1);
+		expect(bound).toBe(false);
+
+		nextPoll.resolve();
+		await expect(binding).resolves.toMatchObject({ sessionId: "cold-session", epoch: 0 });
+		expect(inspects).toBe(2);
+	});
+}
+
 test("model thinking suffix is applied on create and explicit model changes", async () => {
 	home = await mkdtemp(join(tmpdir(), "gajaeway-session-thinking-"));
 	database = await Store.open(join(home, "gateway.db"));
@@ -1414,7 +1459,7 @@ test("liveness carries the host's activity {state, at} from session inspect, and
 	expect(await port.liveness(target)).toEqual({ live: true, disowned: false });
 	session = { live: true };
 	expect(await port.liveness(target)).toEqual({ live: true, disowned: false });
-	session = { live: false };
+	session = { sessionId: "owned", live: false };
 	exitCode = 1;
 	expect(await port.liveness(target)).toEqual({ live: undefined, disowned: false });
 	exitCode = 0;

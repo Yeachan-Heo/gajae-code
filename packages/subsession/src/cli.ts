@@ -20,7 +20,12 @@ export type CliResult = {
 
 export type CliRunner = (
 	args: readonly string[],
-	options?: { readonly timeoutMs?: number; readonly priority?: "interactive" | "background" },
+	options?: {
+		readonly timeoutMs?: number;
+		readonly priority?: "interactive" | "background";
+		/** Longest wait for a pool slot. When set, `timeoutMs` starts once the command holds its slot. */
+		readonly queueTimeoutMs?: number;
+	},
 ) => Promise<CliResult>;
 
 export type BrokerSession = {
