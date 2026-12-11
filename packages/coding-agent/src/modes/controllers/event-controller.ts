@@ -1179,7 +1179,8 @@ export class EventController {
 		} else {
 			this.ctx.showWarning("Auto context-full maintenance failed; continuing without maintenance");
 		}
-		if (!event.aborted) await this.ctx.flushCompactionQueue({ willRetry: event.willRetry });
+		if (!event.aborted || event.abortSource === "hook")
+			await this.ctx.flushCompactionQueue({ willRetry: event.willRetry });
 		if (this.ctx.isStopped?.()) return;
 		syncInteractiveActivityIndicator(this.ctx);
 		this.ctx.ui.requestRender();

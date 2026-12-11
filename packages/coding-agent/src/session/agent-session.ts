@@ -935,6 +935,7 @@ export type AgentSessionEvent =
 			action: "context-full" | "handoff";
 			result: CompactionResult | undefined;
 			aborted: boolean;
+			abortSource?: "signal" | "hook";
 			willRetry: boolean;
 			errorMessage?: string;
 			/** True when compaction was skipped for a benign reason (no model, no candidates, nothing to compact). */
@@ -13194,6 +13195,7 @@ export class AgentSession {
 						action: event.action,
 						result: event.result,
 						aborted: event.aborted,
+						abortSource: event.abortSource,
 						willRetry: event.willRetry,
 						errorMessage: event.errorMessage,
 						skipped: event.skipped,
@@ -26969,7 +26971,10 @@ export class AgentSession {
 					})) as SessionBeforeCompactResult | undefined;
 
 					if (result?.cancel) {
-						throw new CompactionCancelledError();
+						throw new CompactionCancelledError(
+							"Compaction cancelled",
+							compactionAbortController.signal.aborted ? "signal" : "hook",
+						);
 					}
 
 					if (result?.compaction) {
@@ -27680,7 +27685,7 @@ export class AgentSession {
 					sdkOwnership,
 					remoteInput,
 				});
-				if (status.kind === "aborted") return "aborted";
+				if (status.kind === "aborted" && status.source !== "hook") return "aborted";
 				return "continuationScheduled" in status && status.continuationScheduled === true;
 			}
 			return await this.#scheduleOverflowRetryContinuation(generation, resourceRunId, sdkOwnership, remoteInput);
@@ -27740,7 +27745,7 @@ export class AgentSession {
 					sdkOwnership,
 					remoteInput,
 				});
-				if (status.kind === "aborted") return "aborted";
+				if (status.kind === "aborted" && status.source !== "hook") return "aborted";
 			}
 		}
 		return true;
@@ -28037,7 +28042,7 @@ export class AgentSession {
 				deferHandoffMaintenance: false,
 				force: true,
 			});
-			if (status.kind === "aborted") throw promptPreflightCancelledError();
+			if (status.kind === "aborted" && status.source !== "hook") throw promptPreflightCancelledError();
 			return;
 		}
 		const compactionSettings = this.settings.getGroup("compaction");
@@ -28077,7 +28082,7 @@ export class AgentSession {
 				continueAfterMaintenance: false,
 				deferHandoffMaintenance: false,
 			});
-			if (status.kind === "aborted") throw promptPreflightCancelledError();
+			if (status.kind === "aborted" && status.source !== "hook") throw promptPreflightCancelledError();
 		}
 	}
 
@@ -29810,6 +29815,7 @@ export class AgentSession {
 						action,
 						result: undefined,
 						aborted: true,
+						abortSource: "hook",
 						willRetry: false,
 					});
 					return { kind: "aborted", source: "hook" };

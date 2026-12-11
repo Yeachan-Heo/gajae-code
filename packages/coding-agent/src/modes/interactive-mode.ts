@@ -2813,6 +2813,22 @@ export class InteractiveMode implements InteractiveModeContext {
 	 */
 	/** A turn refused before it recorded anything: enforce ownership or prompt ingress. The draft goes back. */
 	handleRefusedSessionTurn(error: unknown, input: SubmittedUserInput): void {
+		if (error instanceof Error && error.name === "PromptPreflightCancelledError" && !input.customType) {
+			// Esc may already have returned queued input to the editor. Keep that draft
+			// after the unadmitted submission, including any newly attached images.
+			const images = input.images ?? [];
+			const draft = this.editor
+				.getText()
+				.replace(/\[image (\d+)\]/g, (marker, number: string) =>
+					Number(number) <= this.pendingImages.length ? `[image ${Number(number) + images.length}]` : marker,
+				);
+			this.pendingImages = [...images, ...this.pendingImages];
+			this.editor.setText([input.text, draft].filter(Boolean).join("\n\n"));
+			this.rebuildChatFromMessages("reconcile-same-transcript");
+			this.updateEditorChrome();
+			this.ui.requestRender();
+			return;
+		}
 		// Like the controller's hand-back, the draft only returns to a composer nothing newer has used.
 		const restored =
 			!input.customType &&

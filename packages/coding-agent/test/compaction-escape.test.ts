@@ -13,9 +13,11 @@ import { resetSettingsForTest, Settings } from "@gajae-code/coding-agent/config/
 import { loadExtensions } from "@gajae-code/coding-agent/extensibility/extensions/loader";
 import { ExtensionRunner } from "@gajae-code/coding-agent/extensibility/extensions/runner";
 import type { SessionBeforeCompactEvent } from "@gajae-code/coding-agent/extensibility/extensions/types";
+import { submitInteractiveInput } from "@gajae-code/coding-agent/main";
 import { CommandController } from "@gajae-code/coding-agent/modes/controllers/command-controller";
 import { EventController } from "@gajae-code/coding-agent/modes/controllers/event-controller";
 import { InputController } from "@gajae-code/coding-agent/modes/controllers/input-controller";
+import { InteractiveMode } from "@gajae-code/coding-agent/modes/interactive-mode";
 import { initTheme } from "@gajae-code/coding-agent/modes/theme/theme";
 import type { InteractiveModeContext } from "@gajae-code/coding-agent/modes/types";
 import { UiHelpers } from "@gajae-code/coding-agent/modes/utils/ui-helpers";
@@ -58,6 +60,9 @@ async function runScenario(
 		usagePreflight?: boolean;
 		manual?: boolean;
 		maintenanceOnly?: boolean;
+		activeSubmission?: boolean;
+		newerDraft?: boolean;
+		hookVeto?: boolean;
 	} = {},
 ) {
 	const temp = TempDir.createSync("repro-compact-esc-");
@@ -89,6 +94,7 @@ async function runScenario(
 		publish("compaction");
 		await Promise.race([compactRelease.promise, abortGate(event.signal)]);
 		sequence.push(`compaction:hook-exit:aborted=${event.signal.aborted}`);
+		if (options.hookVeto) return { cancel: true };
 		return {
 			compaction: {
 				summary: "compacted",
@@ -106,6 +112,12 @@ async function runScenario(
 			calls++;
 			sequence.push(`request:${calls}:working`);
 			if (calls === 1) {
+				if (options.hookVeto && options.manual) {
+					publish("working");
+					await abortGate(streamOptions?.signal);
+					return { content: ["never completed"] };
+				}
+				if (options.hookVeto && options.preflight) return { content: ["first answer"] };
 				return options.overflow
 					? { throw: "prompt is too long: 210000 tokens > 200000 maximum" }
 					: { content: ["first answer"], usage: { input: 190000, output: 1000, totalTokens: 191000 } };
@@ -272,15 +284,33 @@ async function runScenario(
 		if (options.maintenanceOnly && session.isCompacting) session.abortCompaction();
 		else if (options.editorEscape || !listeners.some(listener => listener("\x1b")?.consume)) editor.onEscape?.();
 	};
+	const mode = options.activeSubmission ? new InteractiveMode(session, "test") : undefined;
+	let reconciled = 0;
+	if (mode) {
+		ctx.editor = mode.editor;
+		mode.addMessageToChat = () => [];
+		mode.ui.requestRender = noop;
+		mode.rebuildChatFromMessages = () => {
+			reconciled++;
+		};
+	}
+	const submissionText = "inspect this [image 1]";
+	const images = [{ type: "image" as const, data: "aGVsbG8=", mimeType: "image/png" }];
 	try {
 		const prompt = options.manual
 			? new CommandController(ctx).executeCompaction()
-			: session.prompt("perform the task");
+			: mode
+				? submitInteractiveInput(mode, session, mode.startPendingSubmission({ text: submissionText, images }))
+				: session.prompt("perform the task");
 		await compactEntered.promise;
 		expect(session.isCompacting).toBe(true);
+		if (mode && options.newerDraft) {
+			mode.editor.setText("newer draft [image 1]");
+			mode.pendingImages = [{ ...images[0], data: "bmV3ZXI=" }];
+		}
 		if (options.queue) ctx.compactionQueuedMessages.push({ text: "queued during compaction", mode: options.queue });
 		let next = activity.promise;
-		if (options.allowCompaction) compactRelease.resolve();
+		if (options.allowCompaction || options.hookVeto) compactRelease.resolve();
 		else press();
 		let injectedSteer = false;
 		for (;;) {
@@ -300,6 +330,7 @@ async function runScenario(
 				injectedSteer = true;
 			}
 			next = activity.promise;
+			if (options.hookVeto && outcome === "compaction") continue;
 			press();
 		}
 		await prompt;
@@ -313,12 +344,40 @@ async function runScenario(
 		expect(ctx.compactionQueuedMessages).toHaveLength(0);
 		// A stale deferred UI flush must not replay the cancelled batch after idle.
 		await uiHelpers.flushCompactionQueue();
-		expect(presses, `${name}: ${sequence.join(" -> ")}`).toBe(1);
-		expect(calls).toBe(options.preflight || options.manual ? 0 : options.allowCompaction ? 2 : 1);
-		expect(text).toBe(options.queue ? "queued during compaction" : "");
+		expect(presses, `${name}: ${sequence.join(" -> ")}`).toBe(
+			options.hookVeto && !options.goal && !options.queue ? 0 : 1,
+		);
+		expect(calls).toBe(
+			options.hookVeto
+				? !options.manual && (options.goal || options.queue)
+					? 2
+					: 1
+				: options.preflight || options.manual
+					? 0
+					: options.allowCompaction
+						? 2
+						: 1,
+		);
+		expect(text).toBe(options.queue && !options.hookVeto && !mode ? "queued during compaction" : "");
+		if (mode) {
+			expect(mode.editor.getText()).toBe(
+				options.newerDraft
+					? `${submissionText}\n\nnewer draft [image 2]`
+					: options.queue
+						? `${submissionText}\n\nqueued during compaction`
+						: submissionText,
+			);
+			expect(mode.pendingImages).toEqual(
+				options.newerDraft ? [...images, { ...images[0], data: "bmV3ZXI=" }] : images,
+			);
+			expect(mode.hasPendingSubmission()).toBe(false);
+			expect(mode.optimisticUserMessageSignature).toBeUndefined();
+			expect(reconciled).toBe(1);
+		}
 		if (options.goal) expect(session.getGoalModeState()?.goal.status).toBe("active");
 		return { presses, calls, sequence };
 	} finally {
+		mode?.stop();
 		compactRelease.resolve();
 		events.dispose();
 		uiScope.emitDestroy();
@@ -383,4 +442,36 @@ test("an aborted usage-based preflight does not start another context check or r
 
 test("an aborted post-turn result alone skips goal completion", async () => {
 	await runScenario("post-turn-maintenance-result", { goal: true, maintenanceOnly: true });
+}, 20000);
+
+test("preflight Esc restores the active multimodal submission and reconciles its optimistic entry", async () => {
+	await runScenario("active-submission", { preflight: true, activeSubmission: true });
+}, 20000);
+
+test("preflight Esc restores the active attachment ahead of queued input", async () => {
+	await runScenario("active-and-queued", { preflight: true, activeSubmission: true, queue: "followUp" });
+}, 20000);
+
+test("preflight Esc preserves a newer draft and remaps its attachment", async () => {
+	await runScenario("active-and-newer", { preflight: true, activeSubmission: true, newerDraft: true });
+}, 20000);
+
+test("a hook veto skips estimated preflight compaction without cancelling the prompt", async () => {
+	await runScenario("hook-preflight", { preflight: true, hookVeto: true });
+}, 20000);
+
+test("a hook veto skips usage preflight compaction without cancelling the prompt", async () => {
+	await runScenario("hook-usage-preflight", { preflight: true, usagePreflight: true, hookVeto: true });
+}, 20000);
+
+test("a hook veto delivers the compaction queue", async () => {
+	await runScenario("hook-queue", { preflight: true, hookVeto: true, queue: "followUp" });
+}, 20000);
+
+test("a post-turn hook veto does not suppress goal continuation", async () => {
+	await runScenario("hook-goal", { goal: true, hookVeto: true });
+}, 20000);
+
+test("a manual compaction hook veto delivers queued input", async () => {
+	await runScenario("manual-hook-queue", { manual: true, hookVeto: true, queue: "followUp" });
 }, 20000);
