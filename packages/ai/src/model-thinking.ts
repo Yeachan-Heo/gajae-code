@@ -83,11 +83,13 @@ const ALIBABA_DEEPSEEK_V4_PINNED_IDS = new Set([
 	"deepseek-v4-flash-0731",
 	"deepseek-v4-pro-0813",
 	"deepseek-v4.1-flash",
+	"deepseek-v4.1-flash-1017",
 ]);
 const ALIBABA_DEEPSEEK_V4_PINNED_NAMES: Record<string, string> = {
 	"deepseek-v4-flash-0731": "DeepSeek V4 Flash 0731",
 	"deepseek-v4-pro-0813": "DeepSeek V4 Pro 0813",
 	"deepseek-v4.1-flash": "DeepSeek V4.1 Flash",
+	"deepseek-v4.1-flash-1017": "DeepSeek V4.1 Flash 1017",
 };
 const GROK_4_5_EFFORTS: readonly Effort[] = [Effort.Low, Effort.Medium, Effort.High];
 const GROK_4_6_PLUS_EFFORTS: readonly Effort[] = [Effort.Low, Effort.Medium, Effort.High, Effort.XHigh];
@@ -711,6 +713,19 @@ function applyGeneratedModelPolicy(model: ApiModel<Api>, parsedModel: ParsedMode
 		};
 	}
 	model.name = scrubGeneratedModelName(model.name);
+	// OpenCode's Google API uses its own route, not the OpenAI-compatible base.
+	// https://opencode.ai/docs/console/harnesses/#base-urls
+	if (model.provider === "opencode-go" && model.api === "google-generative-ai" && model.id === "gemini-4-argon") {
+		model.baseUrl = "https://opencode.ai/inference/go/google/v1beta";
+	}
+	if (model.provider === "opencode-go" && model.id === "kimi-k3.1-pro") {
+		model.thinking = {
+			mode: "effort",
+			minLevel: Effort.Low,
+			maxLevel: Effort.Max,
+			levels: [Effort.Low, Effort.High, Effort.Max],
+		};
+	}
 	if (
 		model.api === "openai-completions" &&
 		model.provider === "opencode-go" &&
