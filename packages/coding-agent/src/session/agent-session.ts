@@ -84,6 +84,7 @@ import {
 	type RemoteCompactionFallbackHealthEvent,
 	type RemoteCompactionFallbackHealthHooks,
 	resolveThresholdTokens,
+	SummarizationRefusedError,
 	type SummaryOptions,
 	shouldCompact,
 } from "@gajae-code/agent-core/compaction";
@@ -29296,6 +29297,21 @@ export class AgentSession {
 				`Configure ${currentModel.provider} credentials or assign an authenticated fallback via modelRoles.default.`,
 		);
 	}
+	/**
+	 * Surfaced failure for an exhausted manual compaction chain. A refusal is
+	 * deterministic for the submitted history and is the failure the user can
+	 * act on, so once a candidate has refused, no later candidate replaces that
+	 * first refusal: a later refusal, or a later candidate that cannot even
+	 * authenticate, is appended as context to the first typed refusal instead
+	 * of overwriting it.
+	 */
+	#mergeCompactionCandidateFailure(previousFailure: unknown, candidate: Model, failure: Error): unknown {
+		if (!(previousFailure instanceof SummarizationRefusedError)) return failure;
+		const outcome = failure instanceof SummarizationRefusedError ? "also refused" : "is unavailable";
+		return new SummarizationRefusedError(
+			`${previousFailure.message} Fallback candidate ${candidate.provider}/${candidate.id} ${outcome}: ${failure.message}`,
+		);
+	}
 
 	/**
 	 * Transport-affinity fields forwarded into local maintenance one-shot LLM
@@ -29358,7 +29374,7 @@ export class AgentSession {
 			);
 			if (apiKey === undefined) {
 				previousCandidate = candidate;
-				previousFailure = authError;
+				previousFailure = this.#mergeCompactionCandidateFailure(previousFailure, candidate, authError);
 				continue;
 			}
 
@@ -29375,11 +29391,24 @@ export class AgentSession {
 					),
 				});
 			} catch (error) {
+				if (error instanceof SummarizationRefusedError) {
+					// A refused summarization call is deterministic for this history, so
+					// retrying the same candidate only re-bills the context. Walk to the
+					// next candidate like an auth failure does; the first refusal stays
+					// the surfaced failure when the chain is exhausted (issue #8204).
+					previousCandidate = candidate;
+					previousFailure = this.#mergeCompactionCandidateFailure(previousFailure, candidate, error);
+					continue;
+				}
 				if (!this.#isCompactionAuthFailure(error)) {
 					throw error;
 				}
 				previousCandidate = candidate;
-				previousFailure = this.#buildCompactionAuthError(candidate);
+				previousFailure = this.#mergeCompactionCandidateFailure(
+					previousFailure,
+					candidate,
+					this.#buildCompactionAuthError(candidate),
+				);
 			}
 		}
 

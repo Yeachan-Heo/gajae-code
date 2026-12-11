@@ -1,0 +1,273 @@
+/**
+ * Manual compaction walks a candidate chain: the session model, then each
+ * role-based fallback. A provider refusal of the summarization call
+ * ("Refusal (reasoning_extraction): ..." / provider safety stop) is
+ * deterministic for the submitted history, so the chain must move to the next
+ * candidate instead of failing compaction on the first refusal (issue #8204).
+ */
+import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
+import * as path from "node:path";
+import { Agent } from "@gajae-code/agent-core";
+import type { AssistantMessage, Model, Usage } from "@gajae-code/ai";
+import * as ai from "@gajae-code/ai";
+import { getBundledModel } from "@gajae-code/ai";
+import { ModelRegistry } from "@gajae-code/coding-agent/config/model-registry";
+import { Settings } from "@gajae-code/coding-agent/config/settings";
+import { AgentSession } from "@gajae-code/coding-agent/session/agent-session";
+import { AuthStorage } from "@gajae-code/coding-agent/session/auth-storage";
+import { SessionManager } from "@gajae-code/coding-agent/session/session-manager";
+import { TempDir } from "@gajae-code/utils";
+import { assistantMsg, userMsg } from "./utilities";
+
+const REFUSAL_MESSAGE =
+	"Refusal (reasoning_extraction): This request was blocked as it seems to violate the usage policy.";
+
+describe("compaction candidate chain advances on provider refusal (#8204)", () => {
+	let tempDir: TempDir;
+	let authStorage: AuthStorage;
+	let session: AgentSession;
+	let modelRegistry: ModelRegistry;
+
+	beforeEach(() => {
+		tempDir = TempDir.createSync("@pi-compaction-refusal-");
+	});
+
+	afterEach(async () => {
+		vi.restoreAllMocks();
+		if (session) {
+			await session.dispose();
+		}
+		authStorage?.close();
+		tempDir.removeSync();
+	});
+
+	async function createSession(order: "codex-first" | "anthropic-first" = "codex-first") {
+		const codexModel = getBundledModel("openai-codex", "gpt-5.4-mini");
+		const anthropicModel = getBundledModel("anthropic", "claude-sonnet-4-5");
+		if (!codexModel || !anthropicModel) {
+			throw new Error("Expected bundled test models to exist");
+		}
+		const [currentModel, fallbackModel] =
+			order === "codex-first" ? [codexModel, anthropicModel] : [anthropicModel, codexModel];
+
+		// Remote compaction stays off so an OpenAI candidate runs the same local
+		// summary calls as every other candidate instead of a network request.
+		const settings = Settings.isolated({ "compaction.keepRecentTokens": 1, "compaction.remoteEnabled": false });
+		settings.setModelRole("default", `${fallbackModel.provider}/${fallbackModel.id}`);
+
+		const agent = new Agent({
+			initialState: {
+				model: currentModel,
+				systemPrompt: ["Test"],
+				tools: [],
+				messages: [],
+			},
+		});
+
+		authStorage = await AuthStorage.create(path.join(tempDir.path(), "testauth.db"));
+		authStorage.setRuntimeApiKey(codexModel.provider, "codex-token");
+		authStorage.setRuntimeApiKey(anthropicModel.provider, "anthropic-token");
+		modelRegistry = new ModelRegistry(authStorage, path.join(tempDir.path(), "models.yml"));
+
+		session = new AgentSession({
+			agent,
+			sessionManager: SessionManager.inMemory(),
+			settings,
+			modelRegistry,
+		});
+		session.subscribe(() => {});
+
+		for (const [userText, assistantText] of [
+			["first question", "first answer"],
+			["second question", "second answer"],
+		] as const) {
+			const user = userMsg(userText);
+			const assistant = assistantMsg(assistantText);
+			session.agent.appendMessage(user);
+			session.sessionManager.appendMessage(user);
+			session.agent.appendMessage(assistant);
+			session.sessionManager.appendMessage(assistant);
+		}
+
+		return { currentModel, fallbackModel };
+	}
+
+	function makeUsage(): Usage {
+		return {
+			input: 10,
+			output: 5,
+			cacheRead: 0,
+			cacheWrite: 0,
+			totalTokens: 15,
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+		};
+	}
+
+	function refusalResponse(model: Model, errorMessage = REFUSAL_MESSAGE): AssistantMessage {
+		return {
+			role: "assistant",
+			content: [],
+			api: model.api,
+			provider: model.provider,
+			model: model.id,
+			usage: makeUsage(),
+			stopReason: "error",
+			errorMessage,
+			errorKind: "provider_safety_stop",
+			timestamp: Date.now(),
+		};
+	}
+
+	function summaryResponse(model: Model, text: string): AssistantMessage {
+		return {
+			role: "assistant",
+			content: [{ type: "text", text }],
+			api: model.api,
+			provider: model.provider,
+			model: model.id,
+			usage: makeUsage(),
+			stopReason: "stop",
+			timestamp: Date.now(),
+		};
+	}
+
+	it("falls back to the next candidate when the current model refuses the summarization call", async () => {
+		const { currentModel, fallbackModel } = await createSession();
+		const events: Array<{ type: string; source?: string; message?: string }> = [];
+		session.subscribe(event => events.push(event as (typeof events)[number]));
+
+		const completeSpy = vi.spyOn(ai, "completeSimple").mockImplementation(async model => {
+			if (model.provider === currentModel.provider) {
+				return refusalResponse(model) as never;
+			}
+			return summaryResponse(model, "fallback summary") as never;
+		});
+
+		const result = await session.compact();
+
+		// One refusal on the session model, then the fallback model serves the
+		// whole split-turn compaction (history + turn prefix summaries).
+		const providers = completeSpy.mock.calls.map(call => (call[0] as Model).provider);
+		expect(result.summary).toContain("fallback summary");
+		expect(providers[0]).toBe(currentModel.provider);
+		expect(providers.filter(provider => provider === currentModel.provider)).toHaveLength(1);
+		expect(providers.filter(provider => provider === fallbackModel.provider).length).toBeGreaterThan(0);
+		const substitution = events.find(
+			event => event.type === "notice" && event.source === "compaction-recovery" && event.message,
+		);
+		expect(substitution?.message).toContain(
+			`Compaction recovery switched model from ${currentModel.provider}/${currentModel.id} to ${fallbackModel.provider}/${fallbackModel.id}`,
+		);
+		expect(substitution?.message).toContain("Refusal (reasoning_extraction)");
+	});
+
+	it("surfaces the refusal after every candidate refused", async () => {
+		const { currentModel, fallbackModel } = await createSession();
+		const events: Array<{ type: string; source?: string; message?: string }> = [];
+		session.subscribe(event => events.push(event as (typeof events)[number]));
+
+		const completeSpy = vi
+			.spyOn(ai, "completeSimple")
+			.mockImplementation(async model => refusalResponse(model) as never);
+
+		const error = await session.compact().catch(err => err);
+
+		expect(error).toBeInstanceOf(Error);
+		expect((error as Error).message).toContain("Refusal (reasoning_extraction)");
+		const providers = completeSpy.mock.calls.map(call => (call[0] as Model).provider);
+		expect(providers.filter(provider => provider === currentModel.provider)).toHaveLength(1);
+		expect(providers.filter(provider => provider === fallbackModel.provider).length).toBeGreaterThan(0);
+		const substitutions = events.filter(event => event.type === "notice" && event.source === "compaction-recovery");
+		expect(substitutions).toHaveLength(1);
+	});
+
+	it("surfaces the first refusal when later candidates refuse with a different message", async () => {
+		const { currentModel, fallbackModel } = await createSession();
+		const firstRefusal = "Refusal (reasoning_extraction): first candidate refused.";
+		const laterRefusal = "Refusal (cyber): later candidate refused.";
+
+		vi.spyOn(ai, "completeSimple").mockImplementation(
+			async model =>
+				refusalResponse(model, model.provider === currentModel.provider ? firstRefusal : laterRefusal) as never,
+		);
+
+		const error = await session.compact().catch(err => err);
+
+		expect(error).toBeInstanceOf(Error);
+		expect(error.name).toBe("SummarizationRefusedError");
+		const message = (error as Error).message;
+		expect(message.startsWith(`Summarization failed: ${firstRefusal}`)).toBe(true);
+		expect(message).toContain(`Fallback candidate ${fallbackModel.provider}/${fallbackModel.id} also refused: `);
+		expect(message).toContain(laterRefusal);
+	});
+
+	it("waits for the refused candidate's concurrent split-turn summary before trying the next candidate", async () => {
+		const { currentModel, fallbackModel } = await createSession("anthropic-first");
+		const sibling = { settled: false, settle: () => {} };
+		let siblingSettledWhenFallbackStarted: boolean | undefined;
+
+		const completeSpy = vi.spyOn(ai, "completeSimple").mockImplementation(async (model, context, options) => {
+			if (model.provider === fallbackModel.provider) {
+				siblingSettledWhenFallbackStarted ??= sibling.settled;
+				return summaryResponse(model, "fallback summary") as never;
+			}
+			if (!JSON.stringify(context).includes("This is the PREFIX of a turn")) {
+				return refusalResponse(model) as never;
+			}
+			// The turn-prefix request of the refused candidate is still streaming
+			// when the history request is refused; it winds down one timer tick
+			// after its request signal aborts.
+			return (await new Promise<AssistantMessage>(resolve => {
+				sibling.settle = () => {
+					sibling.settled = true;
+					resolve({ ...refusalResponse(model), stopReason: "aborted", errorMessage: undefined });
+				};
+				options?.signal?.addEventListener("abort", () => setTimeout(() => sibling.settle(), 5), { once: true });
+			})) as never;
+		});
+
+		try {
+			const result = await session.compact();
+
+			expect(result.summary).toContain("fallback summary");
+			// Both split-turn summaries of the refused candidate were in flight.
+			const providers = completeSpy.mock.calls.map(call => (call[0] as Model).provider);
+			expect(providers.filter(provider => provider === currentModel.provider)).toHaveLength(2);
+			expect(siblingSettledWhenFallbackStarted).toBe(true);
+		} finally {
+			sibling.settle();
+		}
+	});
+
+	it("keeps the surfaced refusal when a fallback candidate cannot resolve credentials", async () => {
+		const { currentModel, fallbackModel } = await createSession();
+
+		// Swap the fallback runtime key for a stored credential row, then put
+		// that row into quota backoff: the model stays listed as a candidate
+		// but credential resolution fails before any LLM call.
+		authStorage.removeRuntimeApiKey(fallbackModel.provider);
+		await authStorage.set(fallbackModel.provider, { type: "api_key", key: "anthropic-token" });
+		await authStorage.invalidateCredentialMatching(fallbackModel.provider, "anthropic-token");
+
+		const completeSpy = vi.spyOn(ai, "completeSimple").mockImplementation(async model => {
+			if (model.provider === currentModel.provider) {
+				return refusalResponse(model) as never;
+			}
+			throw new Error("unavailable fallback candidate must not reach the provider");
+		});
+
+		const error = await session.compact().catch(err => err);
+
+		// The active model had working credentials and refused the request, so
+		// the surfaced failure must still be that refusal, not a credential
+		// hint about the fallback that never ran.
+		expect(error).toBeInstanceOf(Error);
+		expect(error.name).toBe("SummarizationRefusedError");
+		expect((error as Error).message).toContain("Refusal (reasoning_extraction)");
+		expect((error as Error).message).toContain(`${fallbackModel.provider}/${fallbackModel.id}`);
+		expect((error as Error).message).toContain(`No available stored credential for ${fallbackModel.provider}`);
+		const providers = completeSpy.mock.calls.map(call => (call[0] as Model).provider);
+		expect(providers.filter(provider => provider === currentModel.provider)).toHaveLength(1);
+		expect(providers.filter(provider => provider === fallbackModel.provider)).toHaveLength(0);
+	});
+});
