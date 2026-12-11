@@ -6,6 +6,9 @@ import { AcpSdkAdapter } from "../src/sdk/acp";
 import type { SessionAttachment } from "../src/sdk/router";
 import { SessionRouter, SessionRouterError } from "../src/sdk/router";
 
+/** Resolved from this file, so the test passes from the repo root and from the package (`bun test`). */
+const ACP_AGENT_SOURCE = path.join(import.meta.dir, "../src/modes/acp/acp-agent.ts");
+
 type RouterHarness = {
 	router: unknown;
 	attachment: SessionAttachment;
@@ -108,7 +111,7 @@ test("4356 router distinguishes unpublished and expired requests before dispatch
 });
 
 test("4356 AcpAgent recovery preserves mcpServers and makes failure observable", async () => {
-	const agentText = await Bun.file("packages/coding-agent/src/modes/acp/acp-agent.ts").text();
+	const agentText = await Bun.file(ACP_AGENT_SOURCE).text();
 	// mcpServers must be preserved across auto-recovery, not dropped to [].
 	expect(agentText).toContain("#knownSessionMcpServers");
 	expect(agentText).toContain("this.#knownSessionMcpServers.get(id)");
@@ -119,7 +122,7 @@ test("4356 AcpAgent recovery preserves mcpServers and makes failure observable",
 });
 
 test("4356 session/load path preserves mcpServers declaration", async () => {
-	const agentText = await Bun.file("packages/coding-agent/src/modes/acp/acp-agent.ts").text();
+	const agentText = await Bun.file(ACP_AGENT_SOURCE).text();
 	// loadSession/resumeSession must record the client's mcpServers for later recovery.
 	expect(agentText).toContain("loadSession");
 	expect(agentText).toContain("resumeSession");
