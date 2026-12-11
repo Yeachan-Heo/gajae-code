@@ -77,6 +77,7 @@ import {
 	estimateTextTokensHeuristic,
 	generateBranchSummary,
 	generateHandoff,
+	getRemoteCompactionToReExpand,
 	IMAGE_TOKEN_ESTIMATE,
 	isDefaultAutoThresholdCeilingApplied,
 	prepareCompaction,
@@ -590,6 +591,7 @@ import {
 } from "./messages";
 import { operatorErrorMessage } from "./operator-error-message";
 import { isLegacyProviderSafetyStopMessage } from "./provider-safety-stop";
+import { isHiddenUserCompanion, isUserAuthoredQueuedMessage } from "./queued-messages";
 import type { SessionRecapAppendResult, SessionRecapInput } from "./recap";
 import { readSdkRunCapability } from "./sdk-run-capability";
 import { formatSessionDumpText } from "./session-dump-format";
@@ -3471,6 +3473,8 @@ export class AgentSession {
 	#sessionAdmissionClosing = false;
 	#sessionAdmissionClosed = false;
 	#sessionAdmissionContext = new AsyncLocalStorage<SessionAdmissionEntry>();
+	/** Collects the queue entries a {@link collectQueuedMessages} caller adds, by async context. */
+	#queuedMessageOwner = new AsyncLocalStorage<Set<AgentMessage>>();
 	#successorSessionAdmissionContext = new AsyncLocalStorage<SuccessorSessionAdmission>();
 	#selectionFenceGenerationContext = new AsyncLocalStorage<number>();
 	#selectionFenceTail: Promise<void> = Promise.resolve();
@@ -7512,6 +7516,7 @@ export class AgentSession {
 		// next turn, the previously streaming turn has ended, so mutating the
 		// session-wide epoch/lineage is safe and its tools bind the fresh lineage.
 		this.agent.onQueuedRunStartDecision = decision => this.#handleQueuedRunStartDecision(decision);
+		this.agent.onMessageQueued = message => this.#queuedMessageOwner.getStore()?.add(message);
 		this.agent.onFollowUpConsumed = (messages, promotion = { startsOwnRun: false }) => {
 			// A follow-up whose owned-completion origin is DENIED — an owned
 			// scope landed after the result was queued, or the tuple is
@@ -17929,6 +17934,21 @@ export class AgentSession {
 		);
 	}
 
+	#getCompactionBranch(): SessionEntry[] {
+		const entries = this.#withoutEphemeralCustomMessageEntries(this.sessionManager.getBranch());
+		const reExpansionIndex = getRemoteCompactionToReExpand(entries, this.model);
+		if (reExpansionIndex < 0) return entries;
+		// Only the suffix after the preceding compaction is eligible for re-expansion.
+		// Do not hydrate older cold-spilled bodies that prepareCompaction discards.
+		let boundaryStart = reExpansionIndex;
+		while (boundaryStart > 0 && entries[boundaryStart - 1].type !== "compaction") boundaryStart--;
+		return entries.map((entry, index) =>
+			index >= boundaryStart && (entry.type === "message" || entry.type === "custom_message")
+				? (this.sessionManager.getEntryForFidelity(entry.id) ?? entry)
+				: entry,
+		);
+	}
+
 	/**
 	 * Sent ephemeral copies stay in live state so the provider prefix is stable. A new
 	 * copy is only worth appending when its provider-visible content changed; an
@@ -19867,6 +19887,7 @@ export class AgentSession {
 				this.#deferredFollowUpForceOneAtATime.add(message);
 			}
 			this.#deferredSdkFollowUps.push(message);
+			this.#queuedMessageOwner.getStore()?.add(message);
 			// Notify follow-up waiters that a message has been admitted to the deferred
 			// queue. This lets job poll and other callers to waitForFollowUpQueued interrupt
 			// immediately without waiting for the deferred message to enter the agent's live
@@ -20970,6 +20991,55 @@ export class AgentSession {
 		// accepted SDK submission boundedly (#4668 review P1).
 		this.#fireQueuedRemovalHooks([...steeringQueued, ...followUpQueued, ...deferredQueued]);
 		return { steering, followUp };
+	}
+
+	/**
+	 * Run `fn`, adding to `owned` every message it queues in its own async context. Input other
+	 * sources queue meanwhile (another submission, an extension) runs in a different context and
+	 * is never collected, so {@link dropQueuedUserInput} can take back exactly this caller's batch.
+	 */
+	collectQueuedMessages<T>(owned: Set<AgentMessage>, fn: () => T): T {
+		return this.#queuedMessageOwner.run(owned, fn);
+	}
+
+	/**
+	 * Remove the still-queued user input in `owned` (from {@link collectQueuedMessages}), together
+	 * with the hidden companions right before it. Everything else stays queued, including agent or
+	 * extension work that is not user input (with an agent-attributed prompt's companions).
+	 */
+	dropQueuedUserInput(owned: ReadonlySet<AgentMessage>): void {
+		const owns = (message: AgentMessage): boolean => owned.has(message);
+		const dropped = new Set<AgentMessage>();
+		const collect = (queue: readonly AgentMessage[]): void => {
+			let companions: AgentMessage[] = [];
+			for (const message of queue) {
+				if (owns(message) && isHiddenUserCompanion(message)) {
+					companions.push(message);
+					continue;
+				}
+				// Companions go with the message they precede.
+				if (owns(message) && isUserAuthoredQueuedMessage(message)) {
+					for (const companion of companions) dropped.add(companion);
+					dropped.add(message);
+				}
+				companions = [];
+			}
+		};
+		collect(this.agent.snapshotSteering());
+		collect(this.agent.snapshotFollowUp());
+		collect(this.#deferredSdkFollowUps);
+		if (dropped.size === 0) return;
+		this.agent.removeQueuedMessages(candidate => dropped.has(candidate));
+		this.#deferredSdkFollowUps = this.#deferredSdkFollowUps.filter(message => !dropped.has(message));
+		for (const message of dropped) this.#forgetDeferredFollowUpMetadata(message);
+		this.#steeringMessages = this.#steeringMessages.filter(
+			entry => entry.message === undefined || !dropped.has(entry.message),
+		);
+		this.#followUpMessages = this.#followUpMessages.filter(
+			entry => entry.message === undefined || !dropped.has(entry.message),
+		);
+		this.#fireQueuedRemovalHooks([...dropped]);
+		this.#releaseDeferredSdkFollowUps();
 	}
 
 	/** Number of pending messages (includes steering, follow-up, and next-turn messages) */
@@ -26841,12 +26911,13 @@ export class AgentSession {
 				}
 
 				const compactionSettings = this.settings.getGroup("compaction");
-				const pathEntries = this.#withoutEphemeralCustomMessageEntries(this.sessionManager.getBranch());
+				const pathEntries = this.#getCompactionBranch();
 
 				const preparation = prepareCompaction(
 					pathEntries,
 					this.#compactionSettingsForContextPromotion(compactionSettings),
 					{
+						activeModel: this.model,
 						contextWindow: this.model.contextWindow,
 						tokenCorrectionRatio: this.#computeCompactionTokenCorrectionRatio(),
 					},
@@ -29583,7 +29654,7 @@ export class AgentSession {
 
 			if (autoCompactionSignal.aborted) return await emitAborted();
 
-			const pathEntries = this.#withoutEphemeralCustomMessageEntries(this.sessionManager.getBranch());
+			const pathEntries = this.#getCompactionBranch();
 			const compactionManager = this.sessionManager;
 
 			// Emergency/overflow-recovery compaction is conservative: apply the token
@@ -29594,6 +29665,7 @@ export class AgentSession {
 				pathEntries,
 				this.#compactionSettingsForContextPromotion(compactionSettings),
 				{
+					activeModel: this.model,
 					contextWindow: this.model?.contextWindow,
 					tokenCorrectionRatio: overflowRatio !== undefined ? Math.max(1, overflowRatio) : undefined,
 				},
@@ -30110,7 +30182,8 @@ export class AgentSession {
 	setAutoCompactionEnabled(enabled: boolean): void {
 		this.settings.set("compaction.enabled", enabled);
 		if (enabled && this.settings.get("compaction.strategy") === "off") {
-			this.settings.set("compaction.strategy", "context-full");
+			const defaultStrategy = getDefault("compaction.strategy");
+			this.settings.set("compaction.strategy", defaultStrategy === "off" ? "context-full" : defaultStrategy);
 		}
 	}
 
