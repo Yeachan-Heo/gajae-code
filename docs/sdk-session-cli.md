@@ -715,6 +715,22 @@ request cannot succeed until the session restarts on a current gjc.
 an SDK-core implementation detail. The raw hatch validates operation names and
 adapter dispositions up front and never renders endpoint-disclosure results.
 
+### Human goal stop
+
+An operator terminal abort stops the selected execution, not the durable Ultragoal workflow. `/goal pause` and `/goal drop` disable only inline continuation. To abandon the run as well, use the human-only `/goal drop --force` confirmation in the owning terminal, or the local Broker control equivalent:
+
+```sh
+gjc sdk session raw control <sessionId> \
+  --op mode.goal.operate \
+  --json-input '{"op":"drop","force":true}' \
+  --idempotency-key '<unique-key>' \
+  --confirm
+```
+
+The Broker revalidates endpoint identity and supplies its private process-bound capability. A bare force field or confirmation on a public SDK endpoint, ACP or MCP request does not grant this authority. This is an operator control, never a model `goal` tool operation.
+
+The shared human-stop operation records canonical cancellation and a ledger event, discards pending create requests, disables automatic continuation, drops the inline goal, demotes the workflow and reuses terminal abort with owned scope. Goals and receipts remain intact; unfinished goals are not marked complete. A cancelled run cannot be resumed or recreated by status, restore or compaction recovery; a new explicit start requires a new session. The response contains `cancelled:true` and an `execution` result. Require both `execution.turn:"stopped"` and `execution.ownedWork:"stopped"` for proven termination. `no_active_turn`, an unavailable abort, a timeout or uncertainty is not proof that owned work stopped. Independently requested work is not globally cancelled.
+
 ## Lossless prompt results
 
 `turn.result` with `kind: "prompt"` reports `admitted`, `accepted`, `in_flight`,

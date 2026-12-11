@@ -4414,6 +4414,14 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 							// INTERNAL terminal-abort seams, threaded directly from the
 							// owning session (NOT on the public extension context).
 							terminalAbortSeams: {
+								registerHumanGoalStopAbort: abort => {
+									if (!session) throw new Error("Human stop session is not initialized.");
+									session.registerHumanGoalStopAbort(abort);
+								},
+								forceDropGoal: key => {
+									if (!session) throw new Error("Human stop session is not initialized.");
+									return session.forceDropGoal(key);
+								},
 								getTerminalRunOwnerForEvent: event => {
 									if (!session) throw new Error("Terminal owner session is not initialized.");
 									return session.getTerminalRunOwnerForEvent(event);
@@ -4503,6 +4511,14 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 							// INTERNAL terminal-abort seams, threaded directly from the
 							// owning session (NOT on the public extension context).
 							terminalAbortSeams: {
+								registerHumanGoalStopAbort: abort => {
+									if (!session) throw new Error("Human stop session is not initialized.");
+									session.registerHumanGoalStopAbort(abort);
+								},
+								forceDropGoal: key => {
+									if (!session) throw new Error("Human stop session is not initialized.");
+									return session.forceDropGoal(key);
+								},
 								getReconciliationStore: () => {
 									const sessionId = sessionManager.getSessionId();
 									const sessionFile = sessionManager.getSessionFile();

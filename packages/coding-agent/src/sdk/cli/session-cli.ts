@@ -1119,6 +1119,17 @@ export function operatorAbortBrokerRequest(
 	input: JsonRecord,
 	args: Pick<SdkSessionCliArgs, "confirm" | "idempotencyKey">,
 ): JsonRecord | undefined {
+	if (operation === "mode.goal.operate" && Object.hasOwn(input, "force")) {
+		if (
+			input.op !== "drop" ||
+			input.force !== true ||
+			Object.keys(input).some(key => key !== "op" && key !== "force")
+		)
+			throw new SdkSessionCliError("invalid_input", "Human goal stop requires exactly op:drop and force:true.", 2);
+		if (args.confirm !== true || !args.idempotencyKey)
+			throw new SdkSessionCliError("invalid_input", "Human goal stop requires --confirm and --idempotency-key.", 2);
+		return { sessionId, operation, input, confirm: true };
+	}
 	if (!Object.hasOwn(input, "operator")) return undefined;
 	if (operation !== "turn.abort")
 		throw new SdkSessionCliError("invalid_input", "operator is only available for terminal turn.abort.", 2);

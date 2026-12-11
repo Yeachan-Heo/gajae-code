@@ -7,6 +7,14 @@ import { buildUltragoalHudSummary as buildWorkflowUltragoalHudSummary } from "..
 import { renderCliWriteReceipt } from "./cli-write-receipt";
 import { DEFAULT_ULTRAGOAL_OBJECTIVE } from "./goal-mode-request";
 import {
+	isUltragoalRunCancelled,
+	parseHumanCancellation,
+	type UltragoalHumanCancellation,
+} from "./ultragoal-cancellation";
+
+export { isUltragoalRunCancelled } from "./ultragoal-cancellation";
+
+import {
 	assertCwdMatchesRepositoryBinding,
 	captureRepositoryBinding,
 	parseRepositoryBinding,
@@ -172,6 +180,8 @@ export interface UltragoalGoal {
 
 export interface UltragoalPlan {
 	version: 1;
+	/** Terminal human intent; story statuses and receipts remain untouched. */
+	humanCancelled?: UltragoalHumanCancellation;
 	brief: string;
 	gjcGoalMode: UltragoalGjcGoalMode;
 	gjcObjective: string;
@@ -290,7 +300,7 @@ export interface UltragoalPaths {
 
 export interface UltragoalStatusSummary {
 	exists: boolean;
-	status: "missing" | "pending" | "active" | "complete" | "blocked" | "failed";
+	status: "missing" | "pending" | "active" | "complete" | "blocked" | "failed" | "cancelled";
 	paths: UltragoalPaths;
 	gjcObjective?: string;
 	currentGoal?: UltragoalGoal;
@@ -710,6 +720,16 @@ export async function writePlan(
 ): Promise<void> {
 	const resolvedSessionId =
 		sessionId?.trim() || resolveGjcSessionForWrite(cwd, { envSessionId: process.env.GJC_SESSION_ID }).gjcSessionId;
+	if (!options.lockHeld) {
+		return withUltragoalPlanOwnership(cwd, resolvedSessionId, () =>
+			writePlan(cwd, plan, resolvedSessionId, { lockHeld: true }),
+		);
+	}
+	if (await isUltragoalRunCancelled(cwd, resolvedSessionId)) {
+		throw new Error(
+			"This Ultragoal run was cancelled by the human operator. Start a new run in a new session; do not recreate or resume this run.",
+		);
+	}
 	const paths = getUltragoalPaths(cwd, resolvedSessionId);
 	await writeArtifact(paths.briefPath, `${plan.brief.trim()}\n`, {
 		cwd,
@@ -1205,6 +1225,7 @@ function normalizePlan(raw: unknown): UltragoalPlan {
 		version: 1,
 		brief,
 		gjcGoalMode,
+		...(record.humanCancelled !== undefined ? { humanCancelled: parseHumanCancellation(record.humanCancelled) } : {}),
 		gjcObjective,
 		gjcObjectiveAliases: aliases,
 		goals,
@@ -1227,6 +1248,38 @@ export async function readUltragoalPlan(cwd: string, sessionId?: string | null):
 		if (isEnoent(error)) return null;
 		throw error;
 	}
+}
+
+/** Called only by the authenticated host human-stop service, never a CLI mutation verb. */
+export async function cancelUltragoalRun(cwd: string, sessionId: string): Promise<void> {
+	await withUltragoalPlanOwnership(cwd, sessionId, async () => {
+		const now = new Date().toISOString();
+		// Also fence a create already in flight before the first plan was published.
+		// This is an empty cancelled run, not fabricated goals or completion evidence.
+		const plan: UltragoalPlan = (await readUltragoalPlan(cwd, sessionId)) ?? {
+			version: 1,
+			brief: "",
+			gjcGoalMode: "aggregate",
+			gjcObjective: DEFAULT_ULTRAGOAL_OBJECTIVE,
+			goals: [],
+			createdAt: now,
+			updatedAt: now,
+		};
+		if (!plan.humanCancelled) {
+			plan.humanCancelled = { at: new Date().toISOString(), source: "human" };
+			plan.updatedAt = plan.humanCancelled.at;
+			await writePlan(cwd, plan, sessionId, { lockHeld: true });
+		}
+		const ledger = await readUltragoalLedger(cwd, sessionId);
+		if (!ledger.some(event => event.event === "human_cancelled")) {
+			await appendLedger(
+				cwd,
+				{ event: "human_cancelled", source: "human", cancelledAt: plan.humanCancelled.at },
+				sessionId,
+			);
+		}
+	});
+	await reconcileUltragoalState(cwd, undefined, sessionId);
 }
 
 function emptyCounts(): Record<UltragoalGoalStatus, number> {
@@ -1254,13 +1307,14 @@ export async function getUltragoalStatus(
 	const counts = emptyCounts();
 	if (!plan) return { exists: false, status: "missing", paths, counts, goals: [] };
 	for (const goal of plan.goals) counts[goal.status] += 1;
-	const currentGoal = plan.goals.find(goal => SCHEDULABLE_STATUSES.has(goal.status));
+	const currentGoal = plan.humanCancelled ? undefined : plan.goals.find(goal => SCHEDULABLE_STATUSES.has(goal.status));
 	let status: UltragoalStatusSummary["status"] = "pending";
 	if (plan.goals.length > 0 && plan.goals.every(goal => TERMINAL_OR_SKIPPED_STATUSES.has(goal.status)))
 		status = "complete";
 	else if (counts.active > 0) status = "active";
 	else if (counts.failed > 0) status = "failed";
 	else if (counts.blocked > 0 || counts.review_blocked > 0) status = "blocked";
+	if (plan.humanCancelled) status = "cancelled";
 	const fence = await readUltragoalSuccessionFence(cwd, resolvedSessionId);
 	const nudgeTarget = selectUltragoalNudgeTarget(plan, {
 		currentGoalObjective: currentGoal?.objective,
@@ -5221,6 +5275,10 @@ function renderUltragoalHelp(args: readonly string[]): string | null {
 		"  succession offer",
 		"  succession adopt",
 		"  succession status",
+		"",
+		"Human TUI controls: `/goal pause` parks the inline goal; `/goal drop` removes it after confirmation. Neither interrupts the turn or abandons Ultragoal.",
+		"Human-only `/goal drop --force` abandons the durable run, disables continuation and requests termination of the turn and its exact owned work. Confirm the prompt and check the result: uncertainty is not proof of termination. Audit history remains; unfinished work is not completed. Start again explicitly in a new session.",
+		"`gjc state ... clear` repairs derived state, not durable run cancellation. There is no `gjc ultragoal cancel` or `abandon` command.",
 
 		"",
 		"Run `gjc ultragoal checkpoint --help`, `gjc ultragoal review --help`, `gjc ultragoal classify-blocker --help`, `gjc ultragoal record-critic-verdict --help`, or `gjc ultragoal record-critic-gate-override --help`, or `gjc ultragoal quality-gate --help`, or `gjc ultragoal succession --help` for command-specific requirements.",
@@ -5837,12 +5895,12 @@ const RECONCILE_COMMANDS = new Set([
  * therefore a read PLUS a derived repair; it never mutates goals.json/ledger.jsonl
  * beyond that reconcile-failure audit event.
  */
-async function reconcileUltragoalState(cwd: string, agentDir?: string): Promise<void> {
-	const sessionId = currentUltragoalSessionId(cwd);
+async function reconcileUltragoalState(cwd: string, agentDir?: string, explicitSessionId?: string): Promise<void> {
+	const sessionId = explicitSessionId ?? currentUltragoalSessionId(cwd);
 	try {
 		const summary = await getUltragoalStatus(cwd, sessionId, agentDir);
 		const status = summary.status;
-		const active = summary.exists && status !== "complete";
+		const active = summary.exists && status !== "complete" && status !== "cancelled";
 		const payload: Record<string, unknown> = {
 			skill: "ultragoal",
 			status,
@@ -5910,6 +5968,7 @@ async function reconcileUltragoalState(cwd: string, agentDir?: string): Promise<
 		} catch {
 			// Best-effort audit; never let a secondary failure change command semantics.
 		}
+		if (explicitSessionId) throw error;
 	}
 }
 
@@ -5919,6 +5978,17 @@ export async function runNativeUltragoalCommand(
 	options: { agentDir?: string } = {},
 ): Promise<UltragoalCommandResult> {
 	const command = commandName(args);
+	if (
+		!isUltragoalHelpInvocation(args) &&
+		command !== "status" &&
+		(await isUltragoalRunCancelled(cwd, currentUltragoalSessionId(cwd)))
+	) {
+		return {
+			status: 1,
+			stderr:
+				"This Ultragoal run was cancelled by the human operator. Start a new run in a new session; do not recreate or resume this run.\n",
+		};
+	}
 	const result = await dispatchUltragoalCommand(args, cwd, options.agentDir);
 	const isHelp = isUltragoalHelpInvocation(args);
 	if (!isHelp && result.status === 0 && RECONCILE_COMMANDS.has(command)) {

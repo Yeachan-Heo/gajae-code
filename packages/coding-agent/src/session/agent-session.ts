@@ -381,7 +381,11 @@ import {
 } from "../extensibility/skills";
 import { expandSlashCommand, type FileSlashCommand } from "../extensibility/slash-commands";
 import { assertDeepInterviewIntentManifest } from "../gjc-runtime/deep-interview-state";
-import { buildGjcRuntimeSessionEnv, consumePendingGoalModeRequest } from "../gjc-runtime/goal-mode-request";
+import {
+	buildGjcRuntimeSessionEnv,
+	clearPendingGoalModeRequest,
+	consumePendingGoalModeRequest,
+} from "../gjc-runtime/goal-mode-request";
 import {
 	isMemoryGuardClaimsLease,
 	isMemoryGuardClaimsLeaseForStateDir,
@@ -413,6 +417,7 @@ import {
 	relocateCoordinatorRuntimeStateForRescope,
 	UNPROVEN_TOOL_LABEL,
 } from "../gjc-runtime/session-state-sidecar";
+import { cancelUltragoalRun, isUltragoalRunCancelled } from "../gjc-runtime/ultragoal-runtime";
 import {
 	isWorkflowRecoveryStalled,
 	projectLatestRalplanRun,
@@ -4427,6 +4432,9 @@ export class AgentSession {
 	#goalModeState: GoalModeState | undefined;
 	#workflowGateEmitter: WorkflowGateEmitter | undefined;
 	#goalRuntime: GoalRuntime;
+	#humanGoalStopAbort: ((key: string) => Promise<unknown>) | undefined;
+	#humanGoalStopGeneration = 0;
+	#humanStoppedGoalSessions = new Set<string>();
 	#lastInjectedGoalContextSig: string | undefined = undefined;
 	#lastInjectedPlanContextSig: string | undefined = undefined;
 	#goalTurnCounter = 0;
@@ -7624,6 +7632,11 @@ export class AgentSession {
 
 		this.#syncTodoPhasesFromBranch();
 		this.#goalRuntime = new GoalRuntime({
+			assertCanActivate: async () => {
+				if (await this.isGoalRunCancelled())
+					throw new Error("This run was cancelled by the human operator. Start a new goal in a new session.");
+			},
+			canContinue: () => !this.#humanStoppedGoalSessions.has(this.sessionId),
 			getState: () => this.#goalModeState,
 			setState: state => this.#applyGoalModeState(state),
 			getCurrentUsage: () => {
@@ -10709,6 +10722,7 @@ export class AgentSession {
 		disableManagedFallback?: boolean;
 	}): Promise<void> {
 		this.#agentContinueScheduleCount++;
+		const humanStopGeneration = this.#humanGoalStopGeneration;
 		const continuationAdmission = this.#captureScheduledContinuationAdmission();
 		const scheduledSdkOwnership = options?.sdkOwnership;
 		const selectionFenceGeneration =
@@ -10781,6 +10795,10 @@ export class AgentSession {
 							"prompt",
 							async () => {
 								const canContinue = (): boolean => {
+									if (humanStopGeneration !== this.#humanGoalStopGeneration) {
+										skip("generation_changed");
+										return false;
+									}
 									if (scheduledSignal.aborted || this.#isDisposed) {
 										skip("aborted_signal");
 										return false;
@@ -17096,6 +17114,69 @@ export class AgentSession {
 		return this.#sdkPlanModeHandler(on);
 	}
 
+	registerHumanGoalStopAbort(abort: (key: string) => Promise<unknown>): void {
+		this.#humanGoalStopAbort = abort;
+	}
+
+	async isGoalRunCancelled(): Promise<boolean> {
+		const sessionId = this.sessionId;
+		if (this.#humanStoppedGoalSessions.has(sessionId)) return true;
+		if (await isUltragoalRunCancelled(this.sessionManager.getCwd(), sessionId)) {
+			this.#humanStoppedGoalSessions.add(sessionId);
+			return true;
+		}
+		return this.#humanStoppedGoalSessions.has(sessionId);
+	}
+
+	/** Human host/control channel only. Never exposed on the model tool or ExtensionContext. */
+	async forceDropGoal(idempotencyKey: string = crypto.randomUUID()): Promise<unknown> {
+		const sessionId = this.sessionId;
+		const cwd = this.sessionManager.getCwd();
+		// Revoke admission synchronously, before filesystem work or abort settlement.
+		this.#humanStoppedGoalSessions.add(sessionId);
+		this.#humanGoalStopGeneration++;
+		void this.#emitSessionEvent({ type: "goal_updated", goal: null }).catch(error => {
+			logger.warn("Failed to publish human goal stop", { error: String(error) });
+		});
+		const abortOwned = this.#humanGoalStopAbort;
+		const abort = Promise.resolve().then(
+			() =>
+				abortOwned?.(`goal-stop:${idempotencyKey}`) ?? { turn: "uncertain", reason: "terminal_abort_unavailable" },
+		);
+		// Observe rejection immediately while durable cancellation is being committed.
+		const abortResult = abort.catch(error => ({
+			turn: "uncertain",
+			reason: error instanceof Error ? error.message : String(error),
+		}));
+		const failures: unknown[] = [];
+		try {
+			await cancelUltragoalRun(cwd, sessionId);
+			await clearPendingGoalModeRequest(cwd, sessionId);
+		} catch (error) {
+			failures.push(error);
+		}
+		try {
+			if (this.sessionId === sessionId) await this.#goalRuntime.dropGoal();
+		} catch (error) {
+			failures.push(error);
+		}
+		const execution = await abortResult;
+		if (failures.length > 0) {
+			const stopped =
+				typeof execution === "object" &&
+				execution !== null &&
+				"turn" in execution &&
+				execution.turn === "stopped" &&
+				"ownedWork" in execution &&
+				execution.ownedWork === "stopped";
+			throw new AggregateError(
+				failures,
+				`Human stop could not finish durable cancellation. Execution termination is ${stopped ? "confirmed" : "uncertain"}. Retry the human stop; do not assume the run was abandoned.`,
+			);
+		}
+		return { cancelled: true, execution };
+	}
+
 	async operateGoal(
 		op: "create" | "get" | "resume" | "pause" | "complete" | "drop",
 		objective?: string,
@@ -17189,6 +17270,7 @@ export class AgentSession {
 	}
 
 	getGoalModeState(): GoalModeState | undefined {
+		if (this.#humanStoppedGoalSessions.has(this.sessionId)) return undefined;
 		return this.#goalModeState;
 	}
 
@@ -21276,6 +21358,7 @@ export class AgentSession {
 				? normalizeGoal(sessionContext.modeData?.goal)
 				: undefined;
 		if (!savedGoal) return;
+		if (await this.isGoalRunCancelled()) return;
 
 		// When an SDK session explicitly requests zero tools (--no-tools), the goal
 		// tool is excluded to honor that contract. In this case, do not enable the goal
@@ -21349,8 +21432,9 @@ export class AgentSession {
 			const state = await readVisibleSkillActiveState(this.sessionManager.getCwd(), this.sessionId, {
 				bypassCache: true,
 			});
+			const cancelled = await this.isGoalRunCancelled();
 			snapshot.activeSkills = (state?.active_skills ?? [])
-				.filter(entry => entry.active !== false)
+				.filter(entry => entry.active !== false && !(cancelled && entry.skill === "ultragoal"))
 				.slice(0, 5)
 				.map(entry => ({ skill: entry.skill, phase: entry.phase ?? "unknown" }));
 			this.#lastCompactionActiveSkills = snapshot.activeSkills;
@@ -21428,7 +21512,7 @@ export class AgentSession {
 		);
 		const cwd = this.sessionManager.getCwd();
 		// Ultragoal runs own the live execution contract; prefer their plan.
-		if (entries.some(entry => entry.skill === "ultragoal")) {
+		if (entries.some(entry => entry.skill === "ultragoal") && !(await this.isGoalRunCancelled())) {
 			const projection = await projectUltragoalRun({ cwd, sessionId: this.sessionId }).catch(() => undefined);
 			if (projection) return projection;
 		}

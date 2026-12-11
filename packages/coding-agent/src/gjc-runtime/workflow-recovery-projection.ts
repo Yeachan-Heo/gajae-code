@@ -472,7 +472,7 @@ export async function projectUltragoalRun(input: {
 	sessionId: string;
 }): Promise<WorkflowRecoveryProjection | undefined> {
 	const plan = await readUltragoalPlan(input.cwd, input.sessionId).catch(() => null);
-	if (!plan?.goals?.length) return undefined;
+	if (!plan?.goals?.length || plan.humanCancelled) return undefined;
 	const ledger = await readUltragoalLedger(input.cwd, input.sessionId).catch(() => null);
 	if (!ledger) return undefined;
 	const paths = getUltragoalPaths(input.cwd, input.sessionId);

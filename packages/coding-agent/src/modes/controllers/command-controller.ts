@@ -107,6 +107,12 @@ export function buildHelpMarkdown(keybindings: Pick<KeybindingsManager, "getAcce
 		`- Type \`/\` to browse slash commands, then use ${autocompleteNavigationKeys} and ${autocompleteConfirmKeys}.`,
 		"- Type `#` to browse prompt actions like starting a session, pasting an image, or moving the cursor.",
 		"- Type `!` for shell commands and `$` for Python snippets.",
+		"",
+		"**Stopping autonomous work**",
+		"",
+		"Type `/goal pause` to park the inline goal, or `/goal drop` and confirm to remove it. These human commands work during streaming and bypass the model's guarded goal tool. Neither command abandons a durable Ultragoal run.",
+		`They do not interrupt the current turn: pause/drop first, then press ${formatHotkeyMarkdownCode(displayKey("app.interrupt"))}. A queued steer can make the first interrupt continue instead.`,
+		"For a permanent run stop, type `/goal drop --force` and confirm. This human-only action abandons Ultragoal, revokes automatic continuation, and requests termination of the turn and its exact owned work. It keeps the plan and ledger as audit history without marking unfinished work complete. An uncertainty warning is not proof of execution termination. Start again explicitly in a new session.",
 	].join("\n");
 }
 

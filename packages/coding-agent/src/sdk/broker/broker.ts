@@ -1433,7 +1433,8 @@ function brokerSessionRevisionRequest(input: Record<string, unknown>): SdkRevisi
 
 type BrokerSessionControlRequest = {
 	sessionId: string;
-	abortInput: { mode: "terminal"; scope: "turn" | "owned"; operator: true };
+	operation: "turn.abort" | "mode.goal.operate";
+	abortInput: { mode: "terminal"; scope: "turn" | "owned"; operator: true } | { op: "drop"; force: true };
 };
 
 type BrokerSessionControlAuthority = {
@@ -1458,10 +1459,20 @@ function brokerSessionControlRequest(input: unknown): BrokerSessionControlReques
 			return error("invalid_input", `Unknown session.control field: ${key}`);
 	if (typeof frame.sessionId !== "string" || !isCanonicalSessionId(frame.sessionId))
 		return error("invalid_input", "sessionId must be a canonical safe identifier");
-	if (frame.operation !== "turn.abort") return error("invalid_input", "session.control only supports turn.abort");
 	if (frame.confirm !== true) return error("invalid_input", "session.control requires confirm:true");
 	const abortInput = objectRecord(frame.input);
 	if (!abortInput) return error("invalid_input", "session.control input must be an object");
+	if (frame.operation === "mode.goal.operate") {
+		if (
+			abortInput.op !== "drop" ||
+			abortInput.force !== true ||
+			Object.keys(abortInput).some(key => key !== "op" && key !== "force")
+		)
+			return error("invalid_input", "Human goal stop requires exactly op:drop and force:true.");
+		return { sessionId: frame.sessionId, operation: "mode.goal.operate", abortInput: { op: "drop", force: true } };
+	}
+	if (frame.operation !== "turn.abort")
+		return error("invalid_input", "session.control only supports turn.abort or human goal stop");
 	for (const key of Object.keys(abortInput))
 		if (!BROKER_SESSION_CONTROL_ABORT_FIELDS.has(key))
 			return error("invalid_input", `Unknown turn.abort terminal field: ${key}`);
@@ -1472,6 +1483,7 @@ function brokerSessionControlRequest(input: unknown): BrokerSessionControlReques
 	if (abortInput.operator !== true) return error("invalid_input", "session.control requires operator:true");
 	return {
 		sessionId: frame.sessionId,
+		operation: "turn.abort",
 		abortInput: { mode: "terminal", scope, operator: true },
 	};
 }
@@ -5654,7 +5666,7 @@ export class Broker {
 			return error("invalid_input", "idempotencyKey must be a bounded non-empty string");
 		const request = brokerSessionControlRequest(input);
 		if (isBrokerResponse(request)) return request;
-		return this.#dispatchSessionControl(request.sessionId, "turn.abort", request.abortInput, idempotencyKey);
+		return this.#dispatchSessionControl(request.sessionId, request.operation, request.abortInput, idempotencyKey);
 	}
 	async #sessionRevise(input: Record<string, unknown>, idempotencyKey?: string): Promise<BrokerResponse> {
 		if (
@@ -5671,7 +5683,7 @@ export class Broker {
 	}
 	async #dispatchSessionControl(
 		sessionId: string,
-		operation: "turn.abort" | "session.revise",
+		operation: "turn.abort" | "session.revise" | "mode.goal.operate",
 		input: Record<string, unknown>,
 		idempotencyKey: string,
 	): Promise<BrokerResponse> {

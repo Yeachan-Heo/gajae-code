@@ -35,9 +35,17 @@ Existing aggregate plans with the legacy enumerated objective are migrated to th
   keys are migrated into project `.gjc/config.yml` and no longer read unless a migration target is absent - a migration that could not publish (e.g. a read-only `.gjc`) leaves the retained legacy value effective as the previously configured override until it can publish). Invalid optional settings
   files continue to the next layer or the default (tolerant).
 
+## Human operator stop
+
+Human operator controls are separate from model give-up policy. A human may type `/goal pause` to park the inline goal or `/goal drop` and confirm to remove it, including during streaming. They bypass the model's nudge and critic gates but do not interrupt the turn or abandon the durable plan. Pause/drop first, then interrupt the turn (Esc by default); a queued steer can make the first Esc continue instead.
+
+A human `/goal drop --force`, after confirmation, authoritatively abandons the durable run, disables automatic continuation and requests termination of the turn and its exact owned background work. Check the result: uncertainty is not proof of execution termination. The plan and ledger remain as audit history; unfinished goals are not marked complete. The canonical `humanCancelled` record takes precedence over create-if-missing and continuation guidance: do not resume, recreate, checkpoint or reactivate that run. A new explicit human start must use a new session. Agent execution must not invoke or emulate these human-only controls; the model `goal` tool has no force operation.
+
 ## Corrupt current-session state recovery
 
 When ultragoal detects its own current-session state is corrupt, tampered, unreadable, or stale on resume, run `gjc state clear --force --mode ultragoal` before reseeding or restarting. Scope the clear to the current session via `--session-id`, the command payload, or `GJC_SESSION_ID`; it clears only ultragoal state for that session and never clears other skills or sessions.
+
+State clear repairs derived state only. It does not abandon a run or authorize removal of a human cancellation record.
 
 ## Always-used command examples
 
