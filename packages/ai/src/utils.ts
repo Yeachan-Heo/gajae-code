@@ -428,6 +428,19 @@ function sanitizeOpenAIResponsesHistoryItemForReplay(
 	item: Record<string, unknown>,
 	normalizedCallIds: Map<string, string>,
 ): OpenAIResponsesReplayItem | undefined {
+	// A call whose arguments stream was cut off (missing, blank, or unparseable JSON text) is
+	// rejected by the gateway on every replay. Object-valued arguments stay: they are stringified below.
+	if (item.type === "function_call") {
+		if (item.arguments === undefined || item.arguments === null) return undefined;
+		if (typeof item.arguments === "string") {
+			if (item.arguments.trim().length === 0) return undefined;
+			try {
+				JSON.parse(item.arguments);
+			} catch {
+				return undefined;
+			}
+		}
+	}
 	if (item.type === "item_reference") return undefined;
 
 	// providerPayload stores raw output items; replay strips fields that are output-only.

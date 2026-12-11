@@ -19,6 +19,7 @@
  */
 
 import { beforeAll, describe, expect, mock, test } from "bun:test";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { AgentBusyError } from "@gajae-code/agent-core";
 import { initTheme } from "@gajae-code/coding-agent/modes/theme/theme";
 import type { CompactionQueuedMessage, InteractiveModeContext } from "@gajae-code/coding-agent/modes/types";
@@ -41,6 +42,11 @@ function makeFakeSession() {
 	const followUp: string[] = [];
 	const promptCalls: Array<{ text: string; opts: PromptOpts }> = [];
 	const followUpCalls: Array<{ text: string; opts: FollowUpOpts }> = [];
+	const queueOwner = new AsyncLocalStorage<Set<string>>();
+	const enqueue = (queue: string[], text: string) => {
+		queue.push(text);
+		queueOwner.getStore()?.add(text);
+	};
 
 	const prompt = mock(async (text: string, opts?: PromptOpts): Promise<void> => {
 		promptCalls.push({ text, opts });
@@ -50,19 +56,19 @@ function makeFakeSession() {
 			throw new AgentBusyError();
 		}
 		if (opts.streamingBehavior === "followUp") {
-			followUp.push(text);
+			enqueue(followUp, text);
 		} else {
-			steering.push(text);
+			enqueue(steering, text);
 		}
 	});
 
 	const steer = mock(async (text: string): Promise<void> => {
-		steering.push(text);
+		enqueue(steering, text);
 	});
 
 	const followUpFn = mock(async (text: string, _images?: unknown, opts?: FollowUpOpts): Promise<void> => {
 		followUpCalls.push({ text, opts });
-		followUp.push(text);
+		enqueue(followUp, text);
 	});
 
 	const session = {
@@ -73,12 +79,13 @@ function makeFakeSession() {
 		extensionRunner: undefined,
 		customCommands: [] as Array<{ command: { name: string } }>,
 		getQueuedMessages: () => ({ steering, followUp }),
-		clearQueue: () => {
-			const s = [...steering];
-			const f = [...followUp];
-			steering.length = 0;
-			followUp.length = 0;
-			return { steering: s, followUp: f };
+		// Stubs of AgentSession.collectQueuedMessages / dropQueuedUserInput: every entry is user
+		// input, owned by the async context that queued it.
+		collectQueuedMessages: <T>(owned: Set<string>, fn: () => T): T => queueOwner.run(owned, fn),
+		dropQueuedUserInput: (owned: ReadonlySet<string>) => {
+			const kept = (queue: string[]) => queue.filter(entry => !owned.has(entry));
+			steering.splice(0, steering.length, ...kept(steering));
+			followUp.splice(0, followUp.length, ...kept(followUp));
 		},
 		prompt,
 		steer,
