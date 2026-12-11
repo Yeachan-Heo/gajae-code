@@ -199,6 +199,7 @@ import { AuthBrokerClient, AuthStorage, RemoteAuthCredentialStore } from "../ses
 import { sessionClaimSetOf } from "../session/internal/session-claim-set";
 import { type CustomMessage, convertToLlm } from "../session/messages";
 import { primaryControlSurfaceFor } from "../session/primary-control-surface";
+import { ResponseLanguageGuard } from "../session/response-language";
 import { createReadonlySessionManager, SessionManager, sessionArtifactCapability } from "../session/session-manager";
 import { type SessionOwnerSurface, sessionOwnerSurface } from "../session/session-ownership";
 import { sessionOwnershipModeFor } from "../session/session-ownership-mode";
@@ -6151,6 +6152,8 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			initialPersistedDiscoveredBuiltinToolNames: explicitlyRequestedDiscoveredBuiltinToolNames,
 			defaultSelectedMCPServerNames: settings.get("mcp.discoveryDefaultServers") ?? [],
 			ttsrManager,
+			// A sub-session answers its parent agent, not the user.
+			responseLanguageGuard: isCanonicalSubSession ? undefined : new ResponseLanguageGuard(),
 			obfuscator,
 			agentId: resolvedAgentId,
 			agentRegistry,

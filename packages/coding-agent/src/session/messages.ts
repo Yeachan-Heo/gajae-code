@@ -479,13 +479,21 @@ function frameStoredLocalExecution(text: string): string {
 }
 
 /**
+ * Debug and bisect tool text reaches the model framed as untrusted content, so a harness
+ * instruction folded into such a result would read as data.
+ */
+export function isUntrustedFramedTool(toolName: string): boolean {
+	return toolName === "debug" || toolName === "bisect";
+}
+
+/**
  * Frame debug and bisect tool text at the model boundary. Output capture, the
  * bisect receipt, and pre-admission spill already cut the excerpt; do not slice
  * this string again.
  */
 function frameDebugToolResult(message: ToolResultMessage): (TextContent | ImageContent)[] {
 	const content = getPrunedToolResultContent(message);
-	if (message.toolName !== "debug" && message.toolName !== "bisect") return content;
+	if (!isUntrustedFramedTool(message.toolName)) return content;
 	return content.map(block => (block.type === "text" ? { ...block, text: wrapUntrustedContent(block.text) } : block));
 }
 
