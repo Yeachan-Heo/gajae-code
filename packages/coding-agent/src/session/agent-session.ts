@@ -77,6 +77,7 @@ import {
 	estimateTextTokensHeuristic,
 	generateBranchSummary,
 	generateHandoff,
+	getRemoteCompactionToReExpand,
 	IMAGE_TOKEN_ESTIMATE,
 	isDefaultAutoThresholdCeilingApplied,
 	prepareCompaction,
@@ -17929,6 +17930,21 @@ export class AgentSession {
 		);
 	}
 
+	#getCompactionBranch(): SessionEntry[] {
+		const entries = this.#withoutEphemeralCustomMessageEntries(this.sessionManager.getBranch());
+		const reExpansionIndex = getRemoteCompactionToReExpand(entries, this.model);
+		if (reExpansionIndex < 0) return entries;
+		// Only the suffix after the preceding compaction is eligible for re-expansion.
+		// Do not hydrate older cold-spilled bodies that prepareCompaction discards.
+		let boundaryStart = reExpansionIndex;
+		while (boundaryStart > 0 && entries[boundaryStart - 1].type !== "compaction") boundaryStart--;
+		return entries.map((entry, index) =>
+			index >= boundaryStart && (entry.type === "message" || entry.type === "custom_message")
+				? (this.sessionManager.getEntryForFidelity(entry.id) ?? entry)
+				: entry,
+		);
+	}
+
 	/**
 	 * Sent ephemeral copies stay in live state so the provider prefix is stable. A new
 	 * copy is only worth appending when its provider-visible content changed; an
@@ -26841,12 +26857,13 @@ export class AgentSession {
 				}
 
 				const compactionSettings = this.settings.getGroup("compaction");
-				const pathEntries = this.#withoutEphemeralCustomMessageEntries(this.sessionManager.getBranch());
+				const pathEntries = this.#getCompactionBranch();
 
 				const preparation = prepareCompaction(
 					pathEntries,
 					this.#compactionSettingsForContextPromotion(compactionSettings),
 					{
+						activeModel: this.model,
 						contextWindow: this.model.contextWindow,
 						tokenCorrectionRatio: this.#computeCompactionTokenCorrectionRatio(),
 					},
@@ -29583,7 +29600,7 @@ export class AgentSession {
 
 			if (autoCompactionSignal.aborted) return await emitAborted();
 
-			const pathEntries = this.#withoutEphemeralCustomMessageEntries(this.sessionManager.getBranch());
+			const pathEntries = this.#getCompactionBranch();
 			const compactionManager = this.sessionManager;
 
 			// Emergency/overflow-recovery compaction is conservative: apply the token
@@ -29594,6 +29611,7 @@ export class AgentSession {
 				pathEntries,
 				this.#compactionSettingsForContextPromotion(compactionSettings),
 				{
+					activeModel: this.model,
 					contextWindow: this.model?.contextWindow,
 					tokenCorrectionRatio: overflowRatio !== undefined ? Math.max(1, overflowRatio) : undefined,
 				},
