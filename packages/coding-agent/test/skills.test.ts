@@ -167,6 +167,34 @@ describe("parseSkillInvocations", () => {
 		expect(fencedBlockTest[1]?.commandName).toBe("skill:gamma");
 	});
 
+	for (const literal of ["ordinary prose\n\n    /skill:alpha", "Explain this literal: ` /skill:alpha \\`"]) {
+		it(`does not invoke Markdown code: ${JSON.stringify(literal)}`, () => {
+			expect(parseSkillInvocations(literal, skillsByCommandName)).toEqual([]);
+		});
+	}
+
+	for (const code of [
+		"- example\n\n      /skill:alpha",
+		"- example\n\n  ~~~\n  /skill:alpha\n  ~~~",
+		"- example\n\n  ```\n  /skill:alpha\n  ```",
+		"> example\n>\n>     /skill:alpha",
+		"- [ ] example\n\n\t\t/skill:alpha",
+	]) {
+		it(`keeps container code literal without shifting later references: ${JSON.stringify(code)}`, () => {
+			const prefix = `${code}\n\nordinary `;
+			expect(parseSkillInvocations(`${prefix}/skill:alpha task`, skillsByCommandName)).toEqual([
+				{ commandName: "skill:alpha", args: `${prefix}task`, skill: alpha },
+			]);
+		});
+	}
+
+	it("does not reinterpret the suffix of an unmatched backtick run as an opener", () => {
+		const text = "literal `` /skill:alpha then `";
+		expect(parseSkillInvocations(text, skillsByCommandName)).toEqual([
+			{ commandName: "skill:alpha", args: "literal `` then `", skill: alpha },
+		]);
+	});
+
 	it("recognizes CRLF fence closers", () => {
 		for (const fence of ["```", "~~~"]) {
 			const prefix = `Review\r\n${fence}\r\n/skill:gamma\r\n${fence}\r\n`;

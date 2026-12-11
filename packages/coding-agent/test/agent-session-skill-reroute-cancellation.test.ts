@@ -183,74 +183,80 @@ test.serial("cancels inline skill preparation after a session abort without an e
 	}
 });
 
-test.serial("loads a skill referenced inline in ordinary prompt text", async () => {
-	tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "gjc-skill-leading-slash-"));
-	const model = getBundledModel("anthropic", "claude-sonnet-4-5")!;
-	authStorage = await AuthStorage.create(path.join(tempDir, "auth.db"));
-	authStorage.setRuntimeApiKey("anthropic", "test-key");
-	const modelRegistry = new ModelRegistry(authStorage, path.join(tempDir, "models.yml"));
-	const mock = createMockModel({ responses: [{ content: ["ack"] }] });
-	const agent = new Agent({
-		getApiKey: () => "test-key",
-		initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] },
-		streamFn: mock.stream,
-	});
-	session = new AgentSession({
-		agent,
-		sessionManager: createLifecycleIndependentSessionManager(),
-		settings: Settings.isolated({ "compaction.enabled": false }),
-		modelRegistry,
-		skills: [
-			{
-				name: "fixture-skill",
-				description: "Fixture skill",
-				filePath: "/tmp/fixture-skill/SKILL.md",
-				baseDir: "/tmp/fixture-skill",
-				source: "test",
-				content: "Fixture skill body",
-			},
-		],
-	});
+for (const codeLiteral of [
+	"ordinary prose\n\n    /skill:fixture-skill",
+	"Explain this literal: ` /skill:fixture-skill \\`",
+]) {
+	test.serial(`loads inline prose skills but not Markdown code: ${JSON.stringify(codeLiteral)}`, async () => {
+		tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "gjc-skill-leading-slash-"));
+		const model = getBundledModel("anthropic", "claude-sonnet-4-5")!;
+		authStorage = await AuthStorage.create(path.join(tempDir, "auth.db"));
+		authStorage.setRuntimeApiKey("anthropic", "test-key");
+		const modelRegistry = new ModelRegistry(authStorage, path.join(tempDir, "models.yml"));
+		const mock = createMockModel({ responses: [{ content: ["ack"] }] });
+		const agent = new Agent({
+			getApiKey: () => "test-key",
+			initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] },
+			streamFn: mock.stream,
+		});
+		session = new AgentSession({
+			agent,
+			sessionManager: createLifecycleIndependentSessionManager(),
+			settings: Settings.isolated({ "compaction.enabled": false }),
+			modelRegistry,
+			skills: [
+				{
+					name: "fixture-skill",
+					description: "Fixture skill",
+					filePath: "/tmp/fixture-skill/SKILL.md",
+					baseDir: "/tmp/fixture-skill",
+					source: "test",
+					content: "Fixture skill body",
+				},
+			],
+		});
 
-	const promptCustomMessage = vi.spyOn(session, "promptCustomMessage").mockResolvedValue(undefined);
-	await session.prompt("xskill:noise /skill:fixture-skill review");
+		const promptCustomMessage = vi.spyOn(session, "promptCustomMessage").mockResolvedValue(undefined);
+		await session.prompt("xskill:noise /skill:fixture-skill review");
 
-	expect(promptCustomMessage).toHaveBeenCalledTimes(1);
-	expect(promptCustomMessage.mock.calls[0]?.[0]).toMatchObject({
-		content: expect.stringContaining("Fixture skill body"),
-		details: expect.objectContaining({ args: "xskill:noise review", name: "fixture-skill" }),
-	});
-	const agentPrompt = vi.spyOn(agent, "prompt").mockResolvedValue(undefined);
-	await session.prompt("preserve /skill:unknown literally");
-	expect(agentPrompt.mock.calls[0]?.[0]).toEqual(
-		expect.arrayContaining([
-			expect.objectContaining({
-				role: "user",
-				content: expect.arrayContaining([{ type: "text", text: "preserve /skill:unknown literally" }]),
-			}),
-		]),
-	);
-	expect(session.resolvePromptSkillInvocation("preserve /skill:unknown literally")).toBeUndefined();
-	for (const literal of [
-		"Example:\n` /skill:fixture-skill review`",
-		"Example:\n`` /skill:fixture-skill review``",
-		"Example:\n```\n/skill:fixture-skill review",
-		"Example:\n~~~\n/skill:fixture-skill review",
-	]) {
-		agentPrompt.mockClear();
-		promptCustomMessage.mockClear();
-		await session.prompt(literal);
-		expect(promptCustomMessage).not.toHaveBeenCalled();
+		expect(promptCustomMessage).toHaveBeenCalledTimes(1);
+		expect(promptCustomMessage.mock.calls[0]?.[0]).toMatchObject({
+			content: expect.stringContaining("Fixture skill body"),
+			details: expect.objectContaining({ args: "xskill:noise review", name: "fixture-skill" }),
+		});
+		const agentPrompt = vi.spyOn(agent, "prompt").mockResolvedValue(undefined);
+		await session.prompt("preserve /skill:unknown literally");
 		expect(agentPrompt.mock.calls[0]?.[0]).toEqual(
 			expect.arrayContaining([
 				expect.objectContaining({
 					role: "user",
-					content: expect.arrayContaining([{ type: "text", text: literal }]),
+					content: expect.arrayContaining([{ type: "text", text: "preserve /skill:unknown literally" }]),
 				}),
 			]),
 		);
-	}
-});
+		expect(session.resolvePromptSkillInvocation("preserve /skill:unknown literally")).toBeUndefined();
+		for (const literal of [
+			codeLiteral,
+			"Example:\n` /skill:fixture-skill review`",
+			"Example:\n`` /skill:fixture-skill review``",
+			"Example:\n```\n/skill:fixture-skill review",
+			"Example:\n~~~\n/skill:fixture-skill review",
+		]) {
+			agentPrompt.mockClear();
+			promptCustomMessage.mockClear();
+			await session.prompt(literal);
+			expect(promptCustomMessage).not.toHaveBeenCalled();
+			expect(agentPrompt.mock.calls[0]?.[0]).toEqual(
+				expect.arrayContaining([
+					expect.objectContaining({
+						role: "user",
+						content: expect.arrayContaining([{ type: "text", text: literal }]),
+					}),
+				]),
+			);
+		}
+	});
+}
 
 test.serial("keeps synthetic and agent-attributed inline skill text on the ordinary prompt path", async () => {
 	tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "gjc-skill-internal-prompt-"));

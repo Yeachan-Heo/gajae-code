@@ -6,6 +6,7 @@ import {
 	getTrustedHomeDir,
 	normalizePathForComparison,
 } from "@gajae-code/utils";
+import { Lexer, type Token, Tokenizer, type Tokens } from "marked";
 import { findRepoRoot } from "../capability/fs";
 import { skillCapability } from "../capability/skill";
 import type { SourceMeta } from "../capability/types";
@@ -463,127 +464,62 @@ function buildInlineSkillInvocationArgs<TSkill extends Pick<Skill, "name">>(
 	return pieces.join("");
 }
 
-/**
- * Build a single-pass span tracking for all code blocks and inline spans.
- * Returns a function that checks if a position is inside a code span or fence.
- * Per CommonMark:
- * - Inline code spans open/close with a backtick run of equal length; unmatched backticks are literal
- * - Fenced code blocks (backticks or tildes, 3+ length) can be indented 0-3 spaces
- * - A closing fence must be >= opener length, same delimiter type, with only whitespace after
- * - Non-matching backtick runs inside a matched span are treated as literal text, not delimiters
- */
+/** Classify code with the same CommonMark tokenizer used by our Markdown surfaces. */
 function buildCodeSpanChecker(text: string): (position: number) => boolean {
-	// Track open code spans: [delim type (`) or ~), length, isAtLineStart, lineIndent, startPosition]
-	const delimiterStack: Array<
-		[delimType: string, length: number, isAtLineStart: boolean, lineIndent: number, startPos: number]
-	> = [];
-	// Map of positions that are inside code spans/blocks (only matched pairs)
+	// Block tokenization changes CRLF, tabs and container indentation, but keeps
+	// every /skill: prefix in source order. Match those occurrences by ordinal,
+	// rather than treating deindented token offsets as original prompt offsets.
+	const prefixPattern = /\/skill:/gi;
+	const sourcePositions = Array.from(text.matchAll(prefixPattern), match => match.index);
+	const tokenizer = new Tokenizer();
+	const lexer = new Lexer({ tokenizer });
 	const insideCodePositions = new Set<number>();
-	let lineIndent = 0;
-	let indentationOnly = true;
-
-	for (let i = 0; i < text.length; ) {
-		const ch = text[i];
-		const isAtLineStart = indentationOnly;
-		if (ch === "\n") {
-			lineIndent = 0;
-			indentationOnly = true;
-		} else if (ch === " " && indentationOnly) {
-			lineIndent += 1;
-		} else {
-			indentationOnly = false;
+	let occurrence = 0;
+	const classify = (raw: string, code: boolean) => {
+		for (const _match of raw.matchAll(prefixPattern)) {
+			const position = sourcePositions[occurrence++];
+			if (code && position !== undefined) insideCodePositions.add(position);
 		}
-		if (ch !== "`" && ch !== "~") {
-			i += 1;
-			continue;
-		}
-
-		// Count the delimiter run
-		let runEnd = i + 1;
-		while (text[runEnd] === ch) runEnd += 1;
-		const runLength = runEnd - i;
-
-		// Check if this run is escaped
-		let backslashCount = 0;
-		for (let j = i - 1; j >= 0 && text[j] === "\\"; j -= 1) backslashCount += 1;
-		const isEscaped = backslashCount % 2 === 1;
-
-		if (isEscaped) {
-			i = runEnd;
-			continue;
-		}
-
-		// Handle fenced code blocks (3+ delimiters, at line start, 0-3 space indent)
-		if (isAtLineStart && runLength >= 3 && lineIndent <= 3) {
-			const top = delimiterStack[delimiterStack.length - 1];
-			if (top?.[2] && top[0] === ch && runLength >= top[1]) {
-				// Closing fence: same delimiter type, length >= opener, only whitespace after on line
-				let closingFenceValid = true;
-				for (let j = runEnd; j < text.length && text[j] !== "\n"; j++) {
-					if (text[j] !== " " && text[j] !== "\t" && !(text[j] === "\r" && text[j + 1] === "\n")) {
-						closingFenceValid = false;
-						break;
-					}
-				}
-				if (closingFenceValid) {
-					const [, , , , openPos] = top;
-					// Mark all positions from opener to closer as inside code
-					for (let pos = openPos; pos < runEnd; pos++) {
-						insideCodePositions.add(pos);
-					}
-					delimiterStack.pop();
-				}
-			} else if (delimiterStack.length === 0 || !delimiterStack[delimiterStack.length - 1]?.[2]) {
-				// Opening fence (only if not already inside another fence)
-				delimiterStack.push([ch, runLength, true, lineIndent, i]);
-			}
-			i = runEnd;
-			continue;
-		}
-
-		// One- and two-backtick spans can also begin at line boundaries.
-		if (ch !== "`") {
-			i = runEnd;
-			continue;
-		}
-
-		// Don't open new inline spans inside fenced blocks
-		const insideFence = delimiterStack.length > 0 && delimiterStack[delimiterStack.length - 1]?.[2];
-		if (insideFence) {
-			// Inside a fenced block, skip non-fence backticks
-			i = runEnd;
-			continue;
-		}
-
-		// Check for closing inline code span with matching length
-		if (delimiterStack.length > 0) {
-			const top = delimiterStack[delimiterStack.length - 1]!;
-			const [topDelim, topLen, topIsAtLineStart] = top;
-			if (!topIsAtLineStart && topDelim === ch && topLen === runLength) {
-				// Closing inline code span with matching length and delimiter
-				const [, , , , openPos] = delimiterStack.pop()!;
-				// Mark all positions from opener to closer as inside code
-				for (let pos = openPos; pos < runEnd; pos++) {
-					insideCodePositions.add(pos);
-				}
-				i = runEnd;
+	};
+	const visit = (blocks: Token[]) => {
+		for (const block of blocks) {
+			if (block.type === "list") {
+				for (const item of (block as Tokens.List).items) visit(item.tokens);
 				continue;
 			}
-			// Non-matching run inside a span: treat as literal text, not a delimiter
-		} else {
-			// Opening inline code span (not a fence opener, not inside another span)
-			delimiterStack.push([ch, runLength, false, 0, i]);
+			if (block.type === "blockquote") {
+				visit((block as Tokens.Blockquote).tokens);
+				continue;
+			}
+			if (block.type === "code") {
+				classify(block.raw, true);
+				continue;
+			}
+			// Scan the original block spelling, not rendered text: formatting and
+			// escape tokens must not shift a slash command's source position.
+			let plainStart = 0;
+			for (let i = 0; i < block.raw.length; ) {
+				const ch = block.raw[i];
+				const token =
+					ch === "`"
+						? tokenizer.codespan(block.raw.slice(i))
+						: ch === "\\"
+							? tokenizer.escape(block.raw.slice(i))
+							: undefined;
+				if (token?.type === "codespan") {
+					classify(block.raw.slice(plainStart, i), false);
+					classify(token.raw, true);
+					plainStart = i + token.raw.length;
+				}
+				i += token?.raw.length ?? 1;
+				// A failed multi-backtick opener is one literal run; its suffix
+				// must not be retried as a shorter opening delimiter.
+				if (!token && ch === "`") while (block.raw[i] === "`") i++;
+			}
+			classify(block.raw.slice(plainStart), false);
 		}
-
-		i = runEnd;
-	}
-
-	// Fences extend through EOF; unmatched inline backticks remain literal.
-	for (const [, , isFence, , openPos] of delimiterStack) {
-		if (!isFence) continue;
-		for (let pos = openPos; pos < text.length; pos++) insideCodePositions.add(pos);
-	}
-
+	};
+	visit(lexer.lex(text));
 	return (position: number) => insideCodePositions.has(position);
 }
 
@@ -602,7 +538,7 @@ export function parseSkillInvocations<TSkill extends Pick<Skill, "name">>(
 		}
 	}
 
-	// Build code-span checker in a single forward pass (O(N))
+	// Classify Markdown code before recognizing executable skill references.
 	const isInsideCode = buildCodeSpanChecker(text);
 
 	const canonicalSkillCommandPattern = /(^|\s)\/(skill:[^\s]+)/gi;

@@ -897,6 +897,25 @@ test("ACP inline skill dispatch preserves an indented-code prefix", async () => 
 	}
 });
 
+for (const literal of [
+	"ordinary prose\n\n    /skill:fixture-skill",
+	"Explain this literal: ` /skill:fixture-skill \\`",
+]) {
+	test(`ACP sends Markdown code as ordinary prompt text: ${JSON.stringify(literal)}`, async () => {
+		const fixture = await createFixture({ skillCatalogNames: ["fixture-skill"] });
+		try {
+			const pending = prompt(fixture, literal);
+			await bounded(fixture.promptDelivered, "literal code prompt delivery");
+			expect(fixture.mutationInputs[0]).toMatchObject({ text: literal });
+			expect(fixture.mutationInputs[0]).not.toHaveProperty("name");
+			fixture.sendStopped("end_turn");
+			expect(await bounded(pending, "literal code completion")).toEqual({ stopReason: "end_turn" });
+		} finally {
+			fixture.dispose();
+		}
+	});
+}
+
 test("ACP inline skill dispatch uses every page of a fresh catalog", async () => {
 	const fixture = await createFixture({ paginateSkillDiscovery: true });
 	try {
