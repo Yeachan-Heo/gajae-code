@@ -29,6 +29,8 @@ const LOCKED_EXCLUSIONS: Readonly<Record<string, string>> = {
 		"internal Agent-claimed event ownership proof, read only through the terminalAbortSeams bus capability; not a public SDK operation",
 	"agent_session:getRunOwnerDomain":
 		"internal run-resource ledger domain lookup for exact consuming-run ownership; not a public SDK operation",
+	"agent_session:getTaskPool":
+		"internal session-wide task concurrency pool enforcement; not a user-facing SDK control seam",
 	"agent_session:cancelPendingPreflightForTerminalAbort":
 		"internal terminal-abort bus seam, threaded via terminalAbortSeams; not a user-facing SDK control seam",
 	"agent_session:pendingToolExecutions":
@@ -139,6 +141,7 @@ const LOCKED_EXCLUSIONS: Readonly<Record<string, string>> = {
 		"internal tool transition cleanup registration for shared artifact-manager ownership, not a user-facing SDK control seam",
 	"agent_session:nextToolChoice": "internal accessor/plumbing, not a user-facing control seam",
 	"agent_session:setForcedToolChoice": "internal accessor/plumbing, not a user-facing control seam",
+	"agent_session:getAsyncJobManager": "internal accessor/plumbing, not a user-facing control seam",
 	"agent_session:getActiveSkillState": "internal accessor/plumbing, not a user-facing control seam",
 	"agent_session:getActiveSkillPhase": "internal accessor/plumbing, not a user-facing control seam",
 	"agent_session:isExplicitEmptyToolSelection":
