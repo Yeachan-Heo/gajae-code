@@ -667,6 +667,11 @@ export class Agent {
 	onQueuedRunStartDecision?: (decision: AgentQueuedRunStartDecision) => void;
 	/** Invoked with the steering messages dequeued mid-run for the current turn. Reassign at any time. */
 	onSteeringConsumed?: AgentLoopConfig["onSteeringConsumed"];
+	/**
+	 * Invoked synchronously, in the enqueuing caller's async context, for each message a caller adds
+	 * to the steering or follow-up queue (not for internal restores). Reassign at any time.
+	 */
+	onMessageQueued?: (message: AgentMessage) => void;
 
 	constructor(opts: AgentOptions = {}) {
 		this.#state = { ...this.#state, ...opts.initialState };
@@ -1380,6 +1385,7 @@ export class Agent {
 		if (this.#abortController?.signal.aborted) return { admitted: false, reason: "aborting" };
 		if (options?.forceOneAtATime) this.#steeringForceOneAtATime.add(m);
 		this.#steeringQueue.push(m);
+		this.onMessageQueued?.(m);
 		for (const notify of [...this.#steeringWaiters]) notify();
 		return { admitted: true, runId };
 	}
@@ -1405,6 +1411,7 @@ export class Agent {
 		for (const message of messages) {
 			if (options?.forceOneAtATime) this.#steeringForceOneAtATime.add(message);
 			this.#steeringQueue.push(message);
+			this.onMessageQueued?.(message);
 		}
 		if (messages.length > 1) this.#steeringBatches.set(head, [...messages]);
 		for (const notify of [...this.#steeringWaiters]) notify();
@@ -1497,6 +1504,7 @@ export class Agent {
 			this.#followUpForceOneAtATime.add(m);
 		}
 		this.#followUpQueue.push(m);
+		this.onMessageQueued?.(m);
 		for (const notify of [...this.#followUpWaiters]) notify();
 	}
 

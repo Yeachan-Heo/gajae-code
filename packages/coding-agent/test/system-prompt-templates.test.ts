@@ -571,8 +571,8 @@ describe("system Handlebars prompt templates", () => {
 		expect(promptText).not.toContain("Edit: `edit`");
 	}, 30_000);
 
-	test("buildSystemPrompt omits CPU info when os.cpus fails", async () => {
-		vi.spyOn(os, "cpus").mockImplementation(() => {
+	test("buildSystemPrompt keeps OS facts without probing CPU identity", async () => {
+		const cpus = vi.spyOn(os, "cpus").mockImplementation(() => {
 			throw new Error("os.cpus() failed");
 		});
 
@@ -595,6 +595,11 @@ describe("system Handlebars prompt templates", () => {
 
 		const workstation = /<workstation>\n(?<content>[\s\S]*?)\n<\/workstation>/u.exec(projectPrompt)?.groups?.content;
 		expect(workstation).toContain("OS:");
+		expect(workstation).toContain("Distro:");
+		expect(workstation).toContain("Kernel:");
+		expect(workstation).toContain("Arch:");
+		expect(cpus).not.toHaveBeenCalled();
 		expect(workstation).not.toContain("CPU:");
+		expect(workstation).not.toContain("GPU:");
 	}, 30_000);
 });
