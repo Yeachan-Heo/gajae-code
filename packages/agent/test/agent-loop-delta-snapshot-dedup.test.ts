@@ -1,6 +1,7 @@
 import { describe, expect, it, spyOn } from "bun:test";
 import type { AssistantMessage, AssistantMessageEvent, Message } from "@gajae-code/ai";
 import { createMockModel } from "@gajae-code/ai/providers/mock";
+import { kProviderResolvedToolCall } from "@gajae-code/ai/utils/block-symbols";
 import { AssistantMessageEventStream } from "@gajae-code/ai/utils/event-stream";
 import { Agent } from "../src/agent";
 import { agentLoop, agentLoopContinue, managedSnapshotJsonByteLength } from "../src/agent-loop";
@@ -764,5 +765,94 @@ describe("agent-loop streaming delta snapshot deduplication", () => {
 		expect(caught).toBeInstanceOf(TypeError);
 		expect(events).not.toContain("agent_end");
 		await expect(loop.result()).rejects.toBe(caught);
+	});
+
+	it.each([
+		"callback",
+		"stream",
+	] as const)("publishes provider-executed tool provenance when a continuation fails in the %s", async failure => {
+		const model = createMockModel();
+		const user = createUserMessage("continue please");
+		const callerMessages: Message[] = [user];
+		const failureError = new Error(`${failure} failed after provider execution`);
+		const executed = (): AssistantMessage => {
+			const message = createMutableStreamingAssistant(model, "");
+			const call = { type: "toolCall" as const, id: "remote-1", name: "remote_task", arguments: {} };
+			(call as { [kProviderResolvedToolCall]?: true })[kProviderResolvedToolCall] = true;
+			message.content = [call];
+			return message;
+		};
+		const stream = new AssistantMessageEventStream();
+		let step = 0;
+		(stream as unknown as { [Symbol.asyncIterator]: () => AsyncIterator<AssistantMessageEvent> })[
+			Symbol.asyncIterator
+		] = () => ({
+			async next() {
+				if (step === 0) {
+					step++;
+					return { done: false, value: { type: "start", partial: executed() } };
+				}
+				if (step === 1 && failure === "stream") throw failureError;
+				if (step === 1) {
+					step++;
+					// The configured event callback runs on update frames.
+					return {
+						done: false,
+						value: {
+							type: "toolcall_end",
+							contentIndex: 0,
+							toolCall: executed().content[0],
+							partial: executed(),
+						},
+					} as IteratorResult<AssistantMessageEvent>;
+				}
+				if (step === 2) {
+					step++;
+					const finalMsg = executed();
+					stream.end(finalMsg);
+					return { done: false, value: { type: "done", reason: "stop", message: finalMsg } };
+				}
+				step++;
+				return { done: true, value: undefined };
+			},
+		});
+		let caught: unknown;
+		try {
+			for await (const _event of agentLoopContinue(
+				{ systemPrompt: [], messages: callerMessages, tools: [] },
+				{
+					model,
+					fallbackManaged: true,
+					convertToLlm: messages => messages as Message[],
+					...(failure === "callback"
+						? {
+								onAssistantMessageEvent: () => {
+									throw failureError;
+								},
+							}
+						: {}),
+				},
+				undefined,
+				() => stream,
+			)) {
+				// drain
+			}
+		} catch (error) {
+			caught = error;
+		}
+
+		expect(caught).toBe(failureError);
+		// The caller's tail now ends at the executed call, so a retry cannot resend the request.
+		expect(callerMessages).toHaveLength(2);
+		const last = callerMessages[1]!;
+		expect(last.role).toBe("assistant");
+		const block = (last as AssistantMessage).content[0] as { [kProviderResolvedToolCall]?: true };
+		expect(block[kProviderResolvedToolCall]).toBe(true);
+		expect(() =>
+			agentLoopContinue(
+				{ systemPrompt: [], messages: callerMessages, tools: [] },
+				{ model, convertToLlm: messages => messages as Message[] },
+			),
+		).toThrow("Cannot continue from message role: assistant");
 	});
 });

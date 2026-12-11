@@ -1263,16 +1263,21 @@ function createAgentStream(): EventStream<AgentEvent, AgentMessage[]> {
  * completes (on `agent_end` or a bare `end`). Copying before completion means
  * a caller never observes a finished run with stale history, and a failed copy
  * throws into the loop and fails the still-open stream. A run that fails
- * first is never copied back, so rejected provisional history stays private.
+ * first keeps its provisional history private, unless that history already
+ * holds a tool call the provider executed: such an attempt is published live
+ * and its side effects cannot be undone, so the caller must keep its provenance
+ * or a retry from the stale tail would resend the request and repeat them.
  */
 class ContinuationHistoryStream extends EventStream<AgentEvent, AgentMessage[]> {
 	#copied = false;
+	readonly #callerLength: number;
 
 	constructor(
 		private readonly callerMessages: AgentMessage[],
 		private readonly loopContext: AgentContext,
 	) {
 		super(isAgentEndEvent, agentEndMessages);
+		this.#callerLength = callerMessages.length;
 	}
 
 	override push(event: AgentEvent): void {
@@ -1283,6 +1288,25 @@ class ContinuationHistoryStream extends EventStream<AgentEvent, AgentMessage[]> 
 	override end(result?: AgentMessage[]): void {
 		this.#copyBack();
 		super.end(result);
+	}
+
+	override fail(err: unknown): void {
+		if (!this.#copied && !this.done && this.#holdsProviderExecutedOutput()) {
+			try {
+				this.#copyBack();
+			} catch {
+				// The original failure is what the caller must see.
+			}
+		}
+		super.fail(err);
+	}
+
+	#holdsProviderExecutedOutput(): boolean {
+		const messages = this.loopContext.messages;
+		for (let index = this.#callerLength; index < messages.length; index++) {
+			if (managedMessageHasProviderResolvedToolCall(messages[index])) return true;
+		}
+		return false;
 	}
 
 	#copyBack(): void {
