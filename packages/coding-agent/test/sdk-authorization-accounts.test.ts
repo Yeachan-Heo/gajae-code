@@ -413,18 +413,35 @@ describe("SDK secure-local account and import controls", () => {
 	});
 
 	it("never labels an account or import candidate with that credential's own token", async () => {
-		const access = "secret-codex-access-token-0123456789";
-		const refresh = "secret-codex-refresh-token-9876543210";
+		// Access tokens are upper case and refresh tokens lower case, so no 8-character run is shared and
+		// each row's label is caught by the token it actually carries.
+		const access = "ACCESS.JWT.CODEX.0123456789";
+		const refresh = "rt_refresh_codex_9876543210";
 		// Identity metadata is copied from another tool's file, so it can hold the token itself.
 		await auth.set("openai-codex", [
 			{ type: "oauth", access, refresh, expires: FUTURE, email: access },
-			{ type: "oauth", access: `${access}-2`, refresh: `${refresh}-2`, expires: FUTURE, email: `id-${refresh}` },
+			// The refresh token alone: the account snapshot redacts it, so this needs the stored row.
 			{
 				type: "oauth",
-				access: `${access}-3`,
-				refresh: `${refresh}-3`,
+				access: `${access}.TWO`,
+				refresh: `${refresh}_two`,
+				expires: FUTURE,
+				email: `id-${refresh}_two`,
+			},
+			{
+				type: "oauth",
+				access: `${access}.THREE`,
+				refresh: `${refresh}_three`,
 				expires: FUTURE,
 				email: "person@example.com",
+			},
+			// No email, and an organization carrying part of the row's refresh token.
+			{
+				type: "oauth",
+				access: `${access}.FOUR`,
+				refresh: `${refresh}_four`,
+				expires: FUTURE,
+				organizationName: `org ${refresh.slice(3, 15)}`,
 			},
 		]);
 		const listed = accounts(await controls.execute("auth.accounts.list", { provider: "openai-codex" }));
@@ -432,6 +449,7 @@ describe("SDK secure-local account and import controls", () => {
 			"Signed-in account",
 			"Signed-in account",
 			"person@example.com",
+			"Signed-in account",
 		]);
 
 		const codexHome = path.join(dir, "codex-home");
@@ -448,7 +466,7 @@ describe("SDK secure-local account and import controls", () => {
 		const [candidate] = (await controls.execute("auth.import.discover", {})) as AuthorizationImportCandidate[];
 		expect(candidate?.provider).toBe("openai-codex");
 		expect(candidate?.label).not.toContain(access.slice(0, 12));
-		expect(JSON.stringify(candidate)).not.toContain("codex-access-token");
+		expect(JSON.stringify(candidate)).not.toContain("JWT.CODEX");
 	});
 
 	it.skipIf(process.platform === "win32")(

@@ -13,12 +13,7 @@ import {
 } from "@gajae-code/ai/core";
 import type { Settings } from "../config/settings";
 import { clearPersistentPinForRemovedRows } from "../session/account-inventory";
-import {
-	credentialSecrets,
-	EXTERNAL_PROVIDER_LABELS,
-	exposesCredential,
-	type ImportableCredential,
-} from "../setup/credential-import";
+import { EXTERNAL_PROVIDER_LABELS, type ImportableCredential } from "../setup/credential-import";
 
 export interface AuthorizationAccount {
 	/** Opaque account id for `auth.accounts.remove`. */
@@ -77,29 +72,31 @@ function displayLabel(text: string): string {
 	return safe.length > 120 ? `${safe.slice(0, 119)}…` : safe;
 }
 
-function accountLabel(row: CredentialInventoryRecord, secrets: readonly string[]): string {
-	if (row.credentialKind === "api_key") {
-		const key = secrets[0];
-		return key && key.length >= 12 ? `API key …${displayLabel(key.slice(-4))}` : "API key";
-	}
+function accountLabel(auth: AuthStorage, row: CredentialInventoryRecord, apiKey: string | undefined): string {
+	if (row.credentialKind === "api_key")
+		return apiKey && apiKey.length >= 12 ? `API key …${displayLabel(apiKey.slice(-4))}` : "API key";
 	// Not identityLabel: it can be an internal id (a Google Cloud project), not a name a person picked.
-	// Imported OAuth metadata is untrusted, so a value carrying the row's own token is never shown.
-	const identity = [row.email, row.organizationName].find(value => value && !exposesCredential(value, secrets));
+	// Imported OAuth metadata is untrusted, so a value carrying the row's own access or refresh token
+	// is never shown. The check runs against the stored credential: the snapshot redacts the refresh.
+	const identity = [row.email, row.organizationName].find(
+		value => value && !auth.credentialRowExposedBy(row.provider, row.id, value),
+	);
 	return identity ? displayLabel(identity) : "Signed-in account";
 }
 
 export function listAccounts(auth: AuthStorage, provider: string): AuthorizationAccount[] {
 	const storageProvider = resolveOAuthStorageProvider(provider);
-	const secrets = new Map<number, string[]>();
+	const apiKeys = new Map<number, string>();
 	for (const entry of auth.exportSnapshot().credentials)
-		if (entry.provider === storageProvider) secrets.set(entry.id, credentialSecrets(entry.credential));
+		if (entry.provider === storageProvider && entry.credential.type === "api_key")
+			apiKeys.set(entry.id, entry.credential.key);
 	return auth
 		.listCredentialInventory(storageProvider)
 		.filter(row => row.provider === storageProvider)
 		.map(row => ({
 			id: String(row.id),
 			kind: row.credentialKind,
-			label: accountLabel(row, secrets.get(row.id) ?? []),
+			label: accountLabel(auth, row, apiKeys.get(row.id)),
 			active: !row.disabled,
 		}));
 }

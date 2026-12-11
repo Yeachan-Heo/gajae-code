@@ -20,7 +20,7 @@ import * as fsSync from "node:fs";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import type { AuthCredential, OAuthCredential } from "@gajae-code/ai/core";
+import { type AuthCredential, credentialSecrets, exposesCredential, type OAuthCredential } from "@gajae-code/ai/core";
 import { $credentialEnv, isEnoent } from "@gajae-code/utils";
 import { redactSecret } from "./provider-onboarding";
 
@@ -221,33 +221,6 @@ function unreadableReason(err: unknown): string {
 	return err instanceof NotRegularCredentialFileError
 		? "credential file is not a regular file"
 		: sanitizedFailureReason("unreadable credential file", err);
-}
-
-/** Shortest run of credential characters that counts as exposing the credential. */
-const CREDENTIAL_LEAK_WINDOW = 8;
-
-/**
- * Whether a display value (an email, an account id) carries any of `secrets`.
- *
- * Identity metadata comes from other tools' files, so a malformed or hostile
- * file can put a token where an account id belongs. A secret shorter than the
- * window counts only when it appears whole.
- */
-export function exposesCredential(value: string, secrets: readonly string[]): boolean {
-	for (const secret of secrets) {
-		if (secret.length === 0) continue;
-		if (value.includes(secret)) return true;
-		if (secret.length < CREDENTIAL_LEAK_WINDOW) continue;
-		for (let start = 0; start + CREDENTIAL_LEAK_WINDOW <= value.length; start++) {
-			if (secret.includes(value.slice(start, start + CREDENTIAL_LEAK_WINDOW))) return true;
-		}
-	}
-	return false;
-}
-
-/** The secret strings a credential holds. */
-export function credentialSecrets(credential: AuthCredential): string[] {
-	return credential.type === "api_key" ? [credential.key] : [credential.access, credential.refresh];
 }
 
 // ─── Claude Code discovery ───────────────────────────────────────────────────
