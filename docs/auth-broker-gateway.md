@@ -52,6 +52,10 @@ The broker's pre-mutation HTTP 401 authorization rejection is not ambiguous: the
 
 Legacy provider-only fallback records have no trustworthy broker identity. Startup fails closed rather than assigning them to whichever broker is configured first, and leaves both markers and credentials untouched. Preserve the original `agent.db` for recovery. Restore the original broker identity with operator assistance, or select a fresh `GJC_CONFIG_DIR`, configure the intended broker there, and run `gjc auth-broker login <provider>` for each provider named in the startup error. Relogin alone does not erase the ambiguous records in the old database.
 
+Completed local fallback accounts can also be removed with `gjc accounts logout <provider> --account <id|email>` or `--all` while broker mode remains configured. Only local removal targets are eligible; broker-managed rows remain protected, and unresolved uploads or pending revocations still block removal. Broker-owned health and usage observations retain their durable sidecar presentation; local fallback presentation caches persist in authority-scoped client SQLite storage.
+
+A skipped if-absent upload remains skipped even when the existing broker row disappears before snapshot readback. An accepted upload with no credential IDs is ambiguous, not successful: ordinary upserts and nonempty replacements retain their upload intent for explicit recovery rather than silently losing the credential or creating a local copy.
+
 ## auth-broker
 
 ### CLI
