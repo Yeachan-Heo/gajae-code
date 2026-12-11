@@ -1,0 +1,188 @@
+import { afterEach, describe, expect, it, vi } from "bun:test";
+import type { AssistantMessage, Context, Model } from "@gajae-code/ai";
+import * as ai from "@gajae-code/ai";
+import {
+	compact,
+	DEFAULT_COMPACTION_SETTINGS,
+	generateSummary,
+	renderHandoffPrompt,
+} from "../src/compaction/compaction";
+import { createFileOps } from "../src/compaction/utils";
+import type { AgentMessage } from "../src/types";
+
+// A summary replaces the user's own messages with model-written English, so the
+// language the user writes in has to be part of what every summary records.
+// Without it the resumed agent has only English text in view and answers in English.
+
+const MODEL: Model = {
+	id: "mock-model",
+	name: "mock-model",
+	api: "mock",
+	provider: "mock",
+	baseUrl: "mock://",
+	reasoning: false,
+	input: ["text"],
+	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+	contextWindow: 20_000,
+	maxTokens: 4_096,
+};
+
+const KOREAN_REQUEST = "빌드가 왜 깨지는지 찾아서 고쳐줘";
+
+afterEach(() => {
+	vi.restoreAllMocks();
+});
+
+function makeAssistantMessage(text: string): AssistantMessage {
+	return {
+		role: "assistant",
+		content: [{ type: "text", text }],
+		api: "mock",
+		provider: "mock",
+		model: "mock-model",
+		usage: {
+			input: 10,
+			output: 5,
+			cacheRead: 0,
+			cacheWrite: 0,
+			totalTokens: 15,
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+		},
+		stopReason: "stop",
+		timestamp: 1,
+	};
+}
+
+function promptText(ctx: Context): string {
+	return ctx.messages
+		.map(message => {
+			const content = message.content;
+			if (typeof content === "string") return content;
+			return content
+				.filter((block): block is { type: "text"; text: string } => block.type === "text")
+				.map(block => block.text)
+				.join("");
+		})
+		.join("");
+}
+
+function spyCompleteSimple(reply = "summary text"): Context[] {
+	const captured: Context[] = [];
+	vi.spyOn(ai, "completeSimple").mockImplementation(async (_model, ctx) => {
+		captured.push(ctx as Context);
+		return makeAssistantMessage(reply);
+	});
+	return captured;
+}
+
+function userMessage(text: string): AgentMessage {
+	return { role: "user", content: text, timestamp: 1 };
+}
+
+/** The format instructions that follow the serialized conversation. */
+function instructions(prompt: string): string {
+	const end = prompt.lastIndexOf("</conversation>");
+	expect(end).toBeGreaterThanOrEqual(0);
+	return prompt.slice(end);
+}
+
+describe("compaction summaries record the user's language", () => {
+	it("asks for it in the first summary", async () => {
+		const captured = spyCompleteSimple();
+		await generateSummary([userMessage(KOREAN_REQUEST)], MODEL, 2_000, "test-key");
+
+		expect(captured).toHaveLength(1);
+		const prompt = promptText(captured[0]);
+		expect(prompt).toContain(`[User]: ${KOREAN_REQUEST}`);
+		const format = instructions(prompt);
+		expect(format).toContain("structured context checkpoint");
+		expect(format).toContain("- User language: [Language of the user's own messages");
+		// Injected reminders are serialized as `[User]:` too; they are not the user's language.
+		expect(format).toContain("Ignore system reminders and other injected text.");
+		expect(format).toContain("NEVER omit this line.");
+	});
+
+	it("keeps the recorded language when a previous summary is updated", async () => {
+		const captured = spyCompleteSimple();
+		const previousSummary = "## Goal\nFix the build\n\n## Constraints & Preferences\n- User language: Korean";
+		await generateSummary([userMessage("continue")], MODEL, 2_000, "test-key", undefined, undefined, previousSummary);
+
+		expect(captured).toHaveLength(1);
+		const prompt = promptText(captured[0]);
+		expect(prompt).toContain("- User language: Korean");
+		const format = instructions(prompt);
+		expect(format).toContain("You MUST incorporate new messages");
+		expect(format).toContain("- User language: [Preserve existing; if missing, name the language");
+		expect(format).toContain("Change it only when the user switched languages or asked for another one.");
+	});
+
+	it("asks for it in the turn-prefix summary, which can be the only summary of a long first turn", async () => {
+		const captured = spyCompleteSimple("## Original Request\n\nFix the build\n\n## User Language\n\nKorean");
+		const result = await compact(
+			{
+				firstKeptEntryId: "kept-1",
+				// One long turn: nothing precedes it, so the prefix summary is all that survives.
+				messagesToSummarize: [],
+				turnPrefixMessages: [userMessage(KOREAN_REQUEST)],
+				recentMessages: [],
+				isSplitTurn: true,
+				tokensBefore: 10,
+				fileOps: createFileOps(),
+				settings: { ...DEFAULT_COMPACTION_SETTINGS, reserveTokens: 2_048, remoteEnabled: false },
+				tokenCorrection: { ratio: 1, keepRecentTokensCorrected: 1 },
+			},
+			MODEL,
+			"test-key",
+		);
+
+		expect(captured).toHaveLength(1);
+		const prompt = promptText(captured[0]);
+		expect(prompt).toContain(`[User]: ${KOREAN_REQUEST}`);
+		const format = instructions(prompt);
+		expect(format).toContain("This is the PREFIX of a turn");
+		expect(format).toContain("## User Language");
+		// A turn opened by the harness has no user-written message to read a language from.
+		expect(format).toContain('If this prefix has no message written by the user, write "Not shown here".');
+		expect(result.summary).toBe(
+			"No prior history.\n\n---\n\n**Turn Context (split turn):**\n\n## Original Request\n\nFix the build\n\n## User Language\n\nKorean",
+		);
+	});
+
+	it("asks for it in the handoff document", () => {
+		const handoff = renderHandoffPrompt();
+		expect(handoff).toContain("Use exactly this structure:");
+		expect(handoff).toContain("- User language: [Language the user writes in, or asked to be answered in");
+	});
+
+	it("keeps the goal as the first paragraph, which is what the display summary shows", async () => {
+		const summary = "## Goal\nFix the build\n\n## Constraints & Preferences\n- User language: Korean";
+		spyCompleteSimple(summary);
+		const result = await compact(
+			{
+				firstKeptEntryId: "kept-1",
+				messagesToSummarize: [userMessage(KOREAN_REQUEST)],
+				turnPrefixMessages: [],
+				recentMessages: [],
+				isSplitTurn: false,
+				tokensBefore: 10,
+				fileOps: createFileOps(),
+				settings: { ...DEFAULT_COMPACTION_SETTINGS, reserveTokens: 2_048, remoteEnabled: false },
+				tokenCorrection: { ratio: 1, keepRecentTokensCorrected: 1 },
+			},
+			MODEL,
+			"test-key",
+		);
+		expect(result.summary).toBe(summary);
+		expect(result.shortSummary).toBe("## Goal\nFix the build");
+
+		// The language line sits below the goal in every format that has one.
+		const captured = spyCompleteSimple();
+		await generateSummary([userMessage(KOREAN_REQUEST)], MODEL, 2_000, "test-key");
+		await generateSummary([userMessage("continue")], MODEL, 2_000, "test-key", undefined, undefined, summary);
+		for (const format of [...captured.map(ctx => instructions(promptText(ctx))), renderHandoffPrompt()]) {
+			const goalAt = format.indexOf("## Goal");
+			expect(goalAt).toBeGreaterThanOrEqual(0);
+			expect(format.indexOf("- User language:")).toBeGreaterThan(goalAt);
+		}
+	});
+});

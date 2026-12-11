@@ -214,6 +214,66 @@ describe("system Handlebars prompt templates", () => {
 		const disabled = prompt.render(template, { ...baseRenderContext, reasoningLanguageEnglish: false });
 		expect(disabled).not.toContain("<reasoning-language>");
 	});
+
+	// The response-language rule used to exist only inside the opt-in
+	// <reasoning-language> block, so a default session had none and replies
+	// drifted into English once a turn filled with English tool output.
+	test("buildSystemPrompt gives the top-level agent a standing response-language rule", async () => {
+		const options = {
+			cwd: os.tmpdir(),
+			contextFiles: [],
+			skills: [],
+			rules: [],
+			toolNames: ["read"],
+			workspaceTree: {
+				rootPath: os.tmpdir(),
+				rendered: "",
+				truncated: false,
+				totalLines: 0,
+				agentsMdFiles: [],
+			},
+		};
+
+		for (const reasoningLanguage of ["off", "english"] as const) {
+			const { systemPrompt } = await buildSystemPrompt({ ...options, reasoningLanguage });
+			const base = systemPrompt[0] ?? "";
+			expect(countOccurrences(base, "<response-language>")).toBe(1);
+			expect(base).toContain("You MUST write everything the user reads in the language the user writes in.");
+			// Progress notes are user-facing too, and they are where the drift starts.
+			expect(base).toContain(
+				"notes before or between tool calls, questions, and `ask` options are in their language too",
+			);
+			expect(base).toContain("NEVER switch to English for a note because your reasoning, these instructions");
+			// English tool output and harness text must not count as the user's language.
+			expect(base).toContain("Only the user's own messages set this language.");
+			expect(base).toContain("compaction summaries, and other harness-injected messages NEVER change it");
+			// After compaction no user message may be left in view.
+			expect(base).toContain("use the user language the summary records");
+		}
+
+		// A subagent answers its parent agent, not the user.
+		const { systemPrompt: subagentPrompt } = await buildSystemPrompt({ ...options, subagent: true });
+		expect(subagentPrompt.join("\n")).not.toContain("<response-language>");
+	});
+
+	// `_i` is written on every tool call and shown to the user as the working
+	// message. Requiring an English phrase there put English into the model's own
+	// output on every call of a long turn, whatever language the user wrote in.
+	test("system-prompt asks for tool intents in the user's language", async () => {
+		const templatePath = path.join(systemPromptsDir, "system-prompt.md");
+		const template = await Bun.file(templatePath).text();
+
+		const traced = prompt.render(template, { ...baseRenderContext, intentTracing: true });
+		expect(traced).toContain(
+			`Most tools have a \`${INTENT_FIELD}\` parameter. Fill it with a concise intent in the user's language, 2-6 words, no period.`,
+		);
+		// The English form survives only as the convention for English-speaking users.
+		expect(traced).toContain("In English, use a capitalized present participle.");
+		expect(traced).not.toContain("concise intent in present participle form");
+
+		const untraced = prompt.render(template, { ...baseRenderContext, intentTracing: false });
+		expect(untraced).not.toContain(`\`${INTENT_FIELD}\` parameter`);
+	});
 	test("system-prompt omits obsolete MCP discovery plumbing", async () => {
 		const templatePath = path.join(systemPromptsDir, "system-prompt.md");
 		const template = await Bun.file(templatePath).text();

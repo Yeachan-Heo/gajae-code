@@ -15,6 +15,7 @@ You MUST use this format (omit sections if not applicable):
 [Preserve existing goals; add new ones if task expanded]
 
 ## Constraints & Preferences
+- User language: [Preserve existing; if missing, name the language of the user's own messages, e.g. "Korean". Change it only when the user switched languages or asked for another one. NEVER omit this line.]
 - [Preserve existing; add new ones discovered]
 
 ## Progress
