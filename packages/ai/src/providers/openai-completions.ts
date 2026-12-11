@@ -31,6 +31,7 @@ import {
 	getSupportedEfforts,
 	isGroqCompoundReasoningUnsupported,
 	modelSupportsReasoningControl,
+	requireSupportedEffort,
 } from "../model-thinking";
 import { calculateCost } from "../models";
 import { getEnvApiKey } from "../stream";
@@ -2118,6 +2119,9 @@ function buildParams(
 		compat.supportsReasoningEffort
 	) {
 		// OpenAI-style reasoning_effort
+		if (model.provider === "opencode-go" && model.id === "kimi-k3.1-pro") {
+			requireSupportedEffort(model, options.reasoning as Effort);
+		}
 		params.reasoning_effort = mapReasoningEffort(options.reasoning, compat.reasoningEffortMap) as Effort;
 	} else if (
 		supportsReasoningParams &&
