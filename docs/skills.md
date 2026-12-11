@@ -100,6 +100,13 @@ cp my-skill/SKILL.md ~/.gjc/agent/skills/my-skill/SKILL.md
 Start a new session and invoke the skill with `/skill:my-skill`, or let the
 model discover it with the `skill_discovery` tool.
 
+The `/skill:<name>` token also works mid-prompt after whitespace
+(`please review this with /skill:my-skill`): autocomplete offers it there, and
+the rest of the prompt becomes the skill's arguments. The prompt stays ordinary
+text when the name is unknown, when it names more than one skill, or when the
+token is not preceded by whitespace (`path/skill:x`). Other slash commands such
+as `/model` still work only at the start of a prompt.
+
 The agent's file tools (`write`, `edit`, `ast_edit`, `python`/`eval`) may create
 and edit files under `.gjc/skills/<name>/` outside planning phases; the rest of
 `.gjc/**` (and the `.gjc/skills` directory itself) stays runtime-owned. A path

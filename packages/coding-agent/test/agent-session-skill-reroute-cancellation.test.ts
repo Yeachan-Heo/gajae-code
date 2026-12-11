@@ -118,7 +118,7 @@ test.serial("forwards preflight cancellation when a prompt reroutes to a skill",
 	});
 });
 
-test.serial("does not reroute ordinary text that merely contains a later skill token", async () => {
+test.serial("invokes a skill token typed mid-prompt with the rest of the text as its arguments (#7314)", async () => {
 	tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "gjc-skill-leading-slash-"));
 	const model = getBundledModel("anthropic", "claude-sonnet-4-5")!;
 	authStorage = await AuthStorage.create(path.join(tempDir, "auth.db"));
@@ -146,10 +146,37 @@ test.serial("does not reroute ordinary text that merely contains a later skill t
 		],
 	});
 
-	const invokeSkill = vi.spyOn(session, "invokeSkill");
-	await session.prompt("xskill:noise /skill:fixture-skill review");
+	const invokeSkill = vi.spyOn(session, "invokeSkill").mockImplementation(async (name, args) => ({
+		name,
+		path: "/tmp/fixture-skill/SKILL.md",
+		args,
+	}));
+	await session.prompt("please review this with /skill:fixture-skill now");
+	expect(invokeSkill).toHaveBeenCalledTimes(1);
+	expect(invokeSkill.mock.calls[0]?.slice(0, 2)).toEqual(["fixture-skill", "please review this with now"]);
 
+	// Still text: no whitespace before the token, an unknown skill, two skills, a plain command
+	// mid-prompt, and an unknown leading command before a known one.
+	invokeSkill.mockClear();
+	for (const text of [
+		"see path/skill:fixture-skill",
+		"try /skill:missing here",
+		"/skill:missing /skill:fixture-skill",
+		"use /skill:fixture-skill and /skill:fixture-skill",
+		"switch with /model please",
+	])
+		expect(session.resolvePromptSkillInvocation(text)).toBeUndefined();
+	await session.prompt("see path/skill:fixture-skill");
 	expect(invokeSkill).not.toHaveBeenCalled();
+	// Leading invocation unchanged.
+	expect(session.resolvePromptSkillInvocation("/skill:fixture-skill review")).toMatchObject({
+		skill: { name: "fixture-skill" },
+		args: "review",
+	});
+	expect(session.resolvePromptSkillInvocation("text\n/skill:fixture-skill review")).toMatchObject({
+		skill: { name: "fixture-skill" },
+		args: "text\nreview",
+	});
 });
 
 test.serial("keeps SDK ownership when an internal skill invocation becomes a custom prompt", async () => {

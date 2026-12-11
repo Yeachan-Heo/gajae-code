@@ -374,7 +374,6 @@ import type { SessionSwitchEvent } from "../extensibility/shared-events";
 import {
 	buildSkillPromptMessage,
 	getSkillSlashCommandName,
-	isNamespacedSkillSlashCommandName,
 	type ParsedSkillInvocation,
 	parseSkillInvocations,
 	type Skill,
@@ -3411,6 +3410,9 @@ interface SendCustomMessageOptions {
 	 *  is admitted as a live steer, or is held as hidden next-turn context. */
 	onQueuedPromoted?: (promotion: { startsOwnRun?: boolean; removed?: boolean }) => void;
 }
+
+/** A `/skill:` token at the start of a prompt or after whitespace (not `path/skill:x`). */
+const INLINE_SKILL_TOKEN = /(?:^|\s)\/skill:\S/i;
 
 export class AgentSession {
 	#provisionalStreamingToolCallIds = new Set<string>();
@@ -18263,11 +18265,13 @@ export class AgentSession {
 	/**
 	 * The loaded skill a prompt's text dispatches to, or undefined when `prompt`
 	 * would submit it as ordinary text (unknown or disabled `/skill:` names,
-	 * chains, or attached images). Single source for dispatch and for callers
-	 * that must mirror it, such as startup title seeding.
+	 * chains, or attached images). A `/skill:<name>` token counts at the start of
+	 * the prompt or after whitespace anywhere in it, as autocomplete offers it;
+	 * the rest of the text is then the skill's arguments. Single source for
+	 * dispatch and for callers that must mirror it, such as startup title seeding.
 	 */
 	resolvePromptSkillInvocation(text: string, images?: readonly unknown[]): ParsedSkillInvocation | undefined {
-		if (images?.length || !text.startsWith("/") || !isNamespacedSkillSlashCommandName(text.slice(1))) return;
+		if (images?.length || !INLINE_SKILL_TOKEN.test(text)) return;
 		const skillCommands = new Map(this.skills.map(skill => [getSkillSlashCommandName(skill), skill]));
 		const invocations = parseSkillInvocations(text, skillCommands);
 		return invocations.length === 1 ? invocations[0] : undefined;
