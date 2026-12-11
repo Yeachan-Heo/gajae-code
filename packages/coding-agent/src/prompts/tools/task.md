@@ -8,12 +8,13 @@ Launches subagents to parallelize workflows.
 
 Subagents have no conversation history. Every fact, file path, and direction they need MUST be explicit in {{#if contextEnabled}}`context` or `assignment`{{else}}each `assignment`{{/if}}.
 Use `irc` for live coordination when it is available.
+The user watches each task card: its `.description` and the subagent's notes. When the user writes in a language other than English, name that language in {{#if contextEnabled}}`context`{{else}}each `assignment`{{/if}} so the subagent writes its notes in it.
 
 <parameters>
 - `agent`: agent type for all tasks
 - `tasks`: tasks to execute in parallel
  - `.id`: filesystem-safe, ≤48 chars, matching `[A-Za-z0-9][A-Za-z0-9_-]*`; prefer CamelCase
- - `.description`: UI label only — subagent never sees it
+ - `.description`: label the user reads on the task card, in the user's language — subagent never sees it
  - `.assignment`: complete self-contained instructions; one-liners and missing acceptance criteria are PROHIBITED
 {{#if contextEnabled}}- `context`: shared background prepended to every assignment; session-specific only{{/if}}
 {{#if contextEnabled}}

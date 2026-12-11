@@ -12,6 +12,7 @@ import { prompt } from "@gajae-code/utils";
 import Handlebars from "handlebars";
 import * as z from "zod/v4";
 import { getBundledAgent } from "../src/task/agents";
+import { renderTaskDescription } from "../src/tools/session-descriptions";
 
 const systemPromptsDir = path.resolve(import.meta.dir, "../src/prompts/system");
 
@@ -165,6 +166,34 @@ describe("system Handlebars prompt templates", () => {
 		expect(subagentUser).toContain("Do the task.");
 		expect(subagentUser).not.toContain("[CONTEXT]");
 		expect(subagentUser).not.toContain("Shared task background");
+	});
+
+	test("delegated work carries the user's language to what the task card shows", async () => {
+		const settings = (simple: string) => ({
+			get: (key: string) =>
+				key === "task.simple"
+					? simple
+					: key === "task.isolation.mode"
+						? "none"
+						: key === "task.maxConcurrency"
+							? 4
+							: [],
+			getEffectiveAutorouting: () => ({ active: false }),
+		});
+		const withContext = renderTaskDescription({ settings: settings("default") });
+		const withoutContext = renderTaskDescription({ settings: settings("independent") });
+
+		expect(withContext).toContain("label the user reads on the task card, in the user's language");
+		expect(withContext).toContain("name that language in `context` so the subagent writes its notes in it.");
+		expect(withoutContext).toContain(
+			"name that language in each `assignment` so the subagent writes its notes in it.",
+		);
+
+		const systemTemplate = await Bun.file(path.join(systemPromptsDir, "subagent-system-prompt.md")).text();
+		const subagentSystem = prompt.render(systemTemplate, { ...baseRenderContext, agent: "You are a task agent." });
+		expect(subagentSystem).toContain(
+			"If your assignment or context names the user's language, write that text in it;",
+		);
 	});
 
 	test("system-prompt trims workflow/soul blocks for subagents while retaining safety contracts", async () => {

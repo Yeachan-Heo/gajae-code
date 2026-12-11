@@ -99,7 +99,7 @@ const repositoryBindingSchema = z
 const createTaskItemSchema = (_contextEnabled: boolean) =>
 	z.object({
 		id: z.string().max(48).refine(isValidTaskId, TASK_ID_DESCRIPTION).describe("filesystem-safe task identifier"),
-		description: z.string().describe("ui label, not seen by subagent"),
+		description: z.string().describe("ui label in the user's language, not seen by subagent"),
 		assignment: z.string().describe(assignmentDescription),
 		tier: z
 			.enum(["fast", "balanced", "strong"])
