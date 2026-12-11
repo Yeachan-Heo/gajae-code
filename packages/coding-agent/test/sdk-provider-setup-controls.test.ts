@@ -953,8 +953,30 @@ describe("SDK secure-local provider setup controls", () => {
 				expect(await controls.execute("provider.endpoint.set", { provider, values: { baseUrl } })).toMatchObject({
 					saved: true,
 					catalogRefreshed: false,
-					catalogStatus: provider === "lm-studio" ? "empty" : "unreachable",
+					catalogStatus: "unreachable",
 				});
+		});
+
+		// A descriptor-discovered provider keeps no discovery state: only a fetch from the address it is
+		// configured with counts, not a cached list shown after a failed one.
+		it("reports a descriptor provider's catalog from the fetch, not from models it already lists", async () => {
+			useRealRefresh();
+			const live = modelsServer(["studio-a"]);
+			const empty = modelsServer([]);
+			const set = (baseUrl: string) =>
+				controls.execute("provider.endpoint.set", { provider: "lm-studio", values: { baseUrl } });
+			try {
+				expect(await set(live.baseUrl)).toMatchObject({ catalogRefreshed: true });
+				expect(await set(empty.baseUrl)).toMatchObject({ catalogRefreshed: false, catalogStatus: "empty" });
+				expect(await set(live.baseUrl)).toMatchObject({ catalogRefreshed: true });
+				// The same address stops answering: its cached list stays, but nothing was fetched.
+				live.server.stop(true);
+				expect(await set(live.baseUrl)).toMatchObject({ catalogRefreshed: false, catalogStatus: "stale" });
+				expect(ids("lm-studio")).toEqual(["studio-a"]);
+			} finally {
+				live.server.stop(true);
+				empty.server.stop(true);
+			}
 		});
 
 		it("custom.add with discovery", async () => {

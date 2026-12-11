@@ -7836,6 +7836,27 @@ export class ModelRegistry {
 	}
 
 	/**
+	 * For a provider discovered through its bundled descriptor (no discovery state): whether its last
+	 * refresh fetched the catalog from the endpoint it is configured with now, and how many models that
+	 * listed. Bundled entries and a cached or stale catalog are not a fetch. `undefined` for a provider
+	 * without a descriptor.
+	 */
+	getDescriptorDiscoveryResult(provider: string): { fetched: boolean; modelCount: number } | undefined {
+		if (!PROVIDER_DESCRIPTORS.some(descriptor => descriptor.providerId === provider)) return undefined;
+		const evidence = this.#descriptorDiscoveryEvidence.get(provider);
+		if (!evidence?.fresh) return { fetched: false, modelCount: 0 };
+		const baseUrl = this.#getProviderBaseUrlForDiscovery(provider);
+		let sameEndpoint: boolean;
+		try {
+			sameEndpoint =
+				baseUrl === undefined || evidence.endpoint === this.#normalizeDiscoveryEvidenceEndpoint(baseUrl);
+		} catch {
+			sameEndpoint = false;
+		}
+		return sameEndpoint ? { fetched: true, modelCount: evidence.modelIds.size } : { fetched: false, modelCount: 0 };
+	}
+
+	/**
 	 * Find a model by provider and ID.
 	 */
 	find(provider: string, modelId: string, credentialSessionId?: string): Model<Api> | undefined {
