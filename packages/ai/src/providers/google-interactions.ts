@@ -18,6 +18,7 @@ import type {
 } from "../types";
 import { normalizeSystemPrompts, sanitizeJsonStrings } from "../utils";
 import { AssistantMessageEventStream } from "../utils/event-stream";
+import { transportFailureFacts } from "../utils/fallback-transport";
 import { captureUnicodeEscapeEvidence, parseStreamingJson } from "../utils/json-parse";
 import { getRetryAfterMsFromHeaders, getShouldRetryFromHeaders } from "../utils/retry-after";
 import { toolWireSchema } from "../utils/schema";
@@ -206,6 +207,10 @@ export const streamGoogleInteractions: StreamFunction<"google-interactions"> = (
 		} catch (error) {
 			output.stopReason = signal.aborted ? "aborted" : "error";
 			output.errorMessage = error instanceof Error ? error.message : String(error);
+			if (error instanceof GoogleInteractionsResponseError) {
+				output.errorStatus = error.status;
+				output.transportFailure = transportFailureFacts(error);
+			}
 			eventStream.push({ type: "error", reason: output.stopReason, error: output });
 			eventStream.end();
 		}

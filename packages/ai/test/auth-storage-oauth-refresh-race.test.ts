@@ -113,6 +113,44 @@ describe("AuthStorage OAuth refresh race", () => {
 		});
 	});
 
+	test("refuses an indeterminate early refresh after restart until a new token is stored", async () => {
+		if (!authStorage || !store) throw new Error("test setup failed");
+		authStorage.setUsageProbeMode("cache-only");
+		await authStorage.set("anthropic", [
+			{ type: "oauth", access: "early-access", refresh: "consumed-refresh", expires: Date.now() + 3_600_000 },
+		]);
+		const refresh = vi
+			.spyOn(oauthUtils, "refreshOAuthToken")
+			.mockResolvedValue({ access: "rotated-access", refresh: "rotated-refresh", expires: Date.now() + 3_600_000 });
+		// Model process interruption after the provider consumed the token but before commit.
+		const complete = vi.spyOn(store, "completeOAuthRefreshLease").mockImplementation(() => {
+			throw new Error("interrupted before commit");
+		});
+		const release = vi.spyOn(store, "releaseOAuthRefreshLease").mockImplementation(() => {});
+		expect(await authStorage.refreshRejectedOAuthCredential("anthropic", "early-access")).toBe(false);
+		expect(refresh).toHaveBeenCalledTimes(1);
+		complete.mockRestore();
+		release.mockRestore();
+		store.close();
+		const db = new Database(path.join(tempDir, "agent.db"));
+		db.run("UPDATE oauth_refresh_leases SET expires_at = 0");
+		db.close();
+		store = await SqliteAuthCredentialStore.open(path.join(tempDir, "agent.db"));
+		authStorage = new AuthStorage(store);
+		authStorage.setUsageProbeMode("cache-only");
+		await authStorage.reload();
+		expect(await authStorage.refreshRejectedOAuthCredential("anthropic", "early-access")).toBe(false);
+		expect(refresh).toHaveBeenCalledTimes(1);
+		const rowId = store.listAuthCredentials("anthropic")[0]!.id;
+		await expect(authStorage.forceRefreshCredentialById(rowId)).rejects.toThrow("indeterminate");
+		expect(refresh).toHaveBeenCalledTimes(1);
+		await authStorage.set("anthropic", [
+			{ type: "oauth", access: "reauth-access", refresh: "reauth-refresh", expires: Date.now() + 3_600_000 },
+		]);
+		expect(await authStorage.refreshRejectedOAuthCredential("anthropic", "reauth-access")).toBe(true);
+		expect(refresh).toHaveBeenCalledTimes(2);
+	});
+
 	test("does not disable when peer rotates between pre-check and CAS disable", async () => {
 		if (!authStorage || !store) throw new Error("test setup failed");
 

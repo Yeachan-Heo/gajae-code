@@ -681,6 +681,8 @@ export interface AuthCredentialStore {
 	): OAuthRefreshLeaseClaim;
 	/** Atomically persists a successful claimed refresh and releases its lease. */
 	completeOAuthRefreshLease?(lease: OAuthRefreshLease, credential: OAuthCredential): boolean;
+	/** Persist rejected-token refresh intent before dialing; survives uncertain completion and restart. */
+	markRejectedOAuthRefreshAttempt?(lease: OAuthRefreshLease): void;
 	/** Releases an uncompleted refresh lease owned by this process. */
 	releaseOAuthRefreshLease?(lease: OAuthRefreshLease): void;
 
@@ -7115,6 +7117,14 @@ export class AuthStorage {
 					throw memo.error;
 				}
 			}
+			if (refreshLease && this.#rejectedOAuthAccessTokens.has(refreshLease.credentialId)) {
+				try {
+					this.#store.markRejectedOAuthRefreshAttempt?.(refreshLease);
+				} catch (error) {
+					releaseRefreshLease();
+					throw error;
+				}
+			}
 			localDial = true;
 			// Re-check the binding AFTER adoption: a persisted row may have
 			// acquired (or always had) an MCP binding the stale snapshot lacked,
@@ -8884,6 +8894,10 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 				expires_at INTEGER NOT NULL
 			);
 			CREATE INDEX IF NOT EXISTS idx_oauth_refresh_leases_expires ON oauth_refresh_leases(expires_at);
+			CREATE TABLE IF NOT EXISTS oauth_rejected_refresh_attempts (
+				credential_id INTEGER PRIMARY KEY,
+				token_fingerprint TEXT NOT NULL
+			);
 		`);
 
 		if (!this.#authCredentialsTableExists()) {
@@ -9170,6 +9184,9 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 				this.#withStatement("DELETE FROM oauth_refresh_leases WHERE credential_id = ?", statement => {
 					statement.run(target.id);
 				});
+				this.#withStatement("DELETE FROM oauth_rejected_refresh_attempts WHERE credential_id = ?", statement => {
+					statement.run(target.id);
+				});
 				this.#withStatement("DELETE FROM cache WHERE key = ?", statement => {
 					statement.run(`${HEALTH_CACHE_PREFIX}${target.id}`);
 				});
@@ -9217,6 +9234,19 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 				"SELECT owner, expires_at FROM oauth_refresh_leases WHERE credential_id = ?",
 				statement => statement.get(credentialId) as { owner?: string; expires_at?: number } | undefined,
 			);
+			const tokenFingerprint = crypto.createHash("sha256").update(credential.refresh).digest("hex");
+			const indeterminate = this.#withStatement(
+				"SELECT token_fingerprint FROM oauth_rejected_refresh_attempts WHERE credential_id = ?",
+				statement => statement.get(credentialId) as { token_fingerprint: string } | undefined,
+			);
+			// A live peer can still commit a known outcome. Once its lease expires,
+			// neither restart nor force may replay a token whose outcome is unknown.
+			if (
+				indeterminate?.token_fingerprint === tokenFingerprint &&
+				!(active?.owner !== owner && typeof active?.expires_at === "number" && active.expires_at > effectiveNowMs)
+			) {
+				throw new Error("OAuth refresh outcome is indeterminate; sign in again before reusing this credential");
+			}
 			if (typeof active?.expires_at === "number" && active.expires_at > effectiveNowMs) {
 				if (active.owner === owner) {
 					this.#withStatement(
@@ -9239,7 +9269,6 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 			this.#withStatement("DELETE FROM oauth_refresh_leases WHERE credential_id = ?", statement => {
 				statement.run(credentialId);
 			});
-			const tokenFingerprint = crypto.createHash("sha256").update(credential.refresh).digest("hex");
 			this.#withStatement(
 				"INSERT INTO oauth_refresh_leases (credential_id, owner, token_fingerprint, expires_at) VALUES (?, ?, ?, ?)",
 				statement => statement.run(credentialId, owner, tokenFingerprint, effectiveNowMs + leaseMs),
@@ -9247,6 +9276,23 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 			return { kind: "claimed", credential, lease: { credentialId, owner, tokenFingerprint } };
 		});
 		return claim.immediate();
+	}
+
+	markRejectedOAuthRefreshAttempt(lease: OAuthRefreshLease): void {
+		const mark = this.#db.transaction(() => {
+			const result = this.#withStatement(
+				`INSERT INTO oauth_rejected_refresh_attempts (credential_id, token_fingerprint)
+				 SELECT credential_id, token_fingerprint FROM oauth_refresh_leases
+				 WHERE credential_id = ? AND owner = ? AND token_fingerprint = ?
+				 ON CONFLICT(credential_id) DO UPDATE SET token_fingerprint = excluded.token_fingerprint
+				 WHERE oauth_rejected_refresh_attempts.token_fingerprint != excluded.token_fingerprint`,
+				statement => statement.run(lease.credentialId, lease.owner, lease.tokenFingerprint),
+			);
+			if (result.changes !== 1) {
+				throw new Error("OAuth refresh outcome is indeterminate; sign in again before reusing this credential");
+			}
+		});
+		mark.immediate();
 	}
 
 	completeOAuthRefreshLease(lease: OAuthRefreshLease, credential: OAuthCredential): boolean {
@@ -9278,6 +9324,9 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 			)
 				return false;
 			this.#updateStmt.run(serialized.credentialType, serialized.data, serialized.identityKey, lease.credentialId);
+			this.#withStatement("DELETE FROM oauth_rejected_refresh_attempts WHERE credential_id = ?", statement => {
+				statement.run(lease.credentialId);
+			});
 			this.#withStatement("DELETE FROM oauth_refresh_leases WHERE credential_id = ? AND owner = ?", statement => {
 				statement.run(lease.credentialId, lease.owner);
 			});

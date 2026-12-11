@@ -7155,7 +7155,15 @@ export class AgentSession {
 					resolveManagedApiKey(provider),
 				);
 				const apiKey = typeof result === "string" ? result : result?.apiKey;
-				if (credential?.provider === resolveOAuthStorageProvider(provider) && credential.apiKey === apiKey) {
+				const model = this.agent.state.model;
+				const displacedByGatewayAuthorization =
+					model?.transport === "pi-native" &&
+					Object.keys(model.headers ?? {}).some(name => name.toLowerCase() === "authorization");
+				if (
+					!displacedByGatewayAuthorization &&
+					credential?.provider === resolveOAuthStorageProvider(provider) &&
+					credential.apiKey === apiKey
+				) {
 					this.#rejectedOAuthCredential = credential;
 				}
 				return result;

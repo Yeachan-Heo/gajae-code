@@ -29,6 +29,18 @@ function sseResponse(frames: string[]): Response {
 }
 
 describe("google-interactions stream", () => {
+	it("preserves structured early HTTP 401 facts for rejected OAuth recovery", async () => {
+		const message = await stream(model, context, {
+			apiKey: "unexpired-token",
+			fallbackManaged: true,
+			fetch: async () => new Response("", { status: 401 }),
+		}).result();
+		expect(message.content).toEqual([]);
+		expect(message.errorStatus).toBe(401);
+		expect(message.transportFailure).toMatchObject({ kind: "transport", status: 401 });
+		expect(message.errorMessage).toContain("Run /login");
+	});
+
 	it("turns thought, text and function_call steps into one message", async () => {
 		const frames = [
 			frame({ event_type: "step.start", index: 0, step: { type: "thought" } }),

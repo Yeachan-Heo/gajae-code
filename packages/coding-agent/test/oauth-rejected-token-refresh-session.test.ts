@@ -12,6 +12,8 @@ import { AgentSession } from "@gajae-code/coding-agent/session/agent-session";
 import { AuthStorage } from "@gajae-code/coding-agent/session/auth-storage";
 import { SessionManager } from "@gajae-code/coding-agent/session/session-manager";
 import { TempDir } from "@gajae-code/utils";
+import { streamGoogleInteractions } from "../../ai/src/providers/google-interactions";
+import { streamPiNative } from "../../ai/src/providers/pi-native-client";
 
 const PROVIDER = "anthropic";
 const HOUR_MS = 3_600_000;
@@ -160,6 +162,61 @@ describe("AgentSession refreshes an OAuth access token the provider rejected ear
 		expect(sentKeys).toEqual(["stale-access"]);
 		expect(lastAssistant(current)?.stopReason).toBe("error");
 		expect(refresh).not.toHaveBeenCalled();
+	});
+
+	it("does not refresh local OAuth for a forwarded gateway 401 with explicit Authorization", async () => {
+		const rowId = await storeOAuthRow("local-access");
+		model = { ...model, transport: "pi-native", headers: { Authorization: "Bearer gateway-key" } };
+		const refresh = vi.spyOn(oauth, "refreshOAuthToken").mockRejectedValue(new Error("invalid_grant"));
+		const current = createSession();
+		const sentAuthorization: string[] = [];
+		current.agent.streamFn = (requestModel, context, options) =>
+			streamPiNative(requestModel, context, {
+				...options,
+				fetch: async (_url, init) => {
+					sentAuthorization.push(new Headers(init?.headers).get("authorization") ?? "");
+					const message = await rejectedTokenStream(requestModel).result();
+					return new Response(`data: ${JSON.stringify({ type: "error", reason: "error", error: message })}\n\n`, {
+						headers: { "content-type": "text/event-stream" },
+					});
+				},
+			});
+		await current.prompt("hello");
+		await current.waitForIdle();
+		expect(sentAuthorization).toEqual(["Bearer gateway-key"]);
+		expect(lastAssistant(current)?.transportFailure?.status).toBe(401);
+		expect(refresh).not.toHaveBeenCalled();
+		expect(authStorage.isCredentialAvailable(PROVIDER, rowId)).toBe(true);
+	});
+
+	it("refreshes a Google AI Ultra early 401 before advancing managed fallback", async () => {
+		const google = getBundledModel("google-ai-ultra", "gemini-4-hydrogen");
+		const fallback = getBundledModel("openai", "gpt-4o-mini");
+		if (!google || !fallback) throw new Error("Expected bundled models");
+		model = google;
+		authStorage.setRuntimeApiKey("openai", "fallback-key");
+		await authStorage.set("google-ai-ultra", [
+			{ type: "oauth", access: "early-google", refresh: "google-refresh", expires: Date.now() + HOUR_MS },
+		]);
+		const provider = oauth.getOAuthProvider("google-ai-ultra");
+		if (!provider?.refreshToken) throw new Error("Expected Google OAuth provider");
+		const refresh = vi
+			.spyOn(provider, "refreshToken")
+			.mockResolvedValue({ access: "fresh-google", refresh: "rotated-google", expires: Date.now() + HOUR_MS });
+		const current = createSession(fallback);
+		current.agent.streamFn = (requestModel, context, options) => {
+			sentKeys.push(String(options?.apiKey));
+			if (options?.apiKey !== "early-google") return successfulStream(requestModel);
+			return streamGoogleInteractions(google, context, {
+				...options,
+				fetch: async () => new Response("", { status: 401 }),
+			});
+		};
+		await current.prompt("hello");
+		await current.waitForIdle();
+		expect(refresh).toHaveBeenCalledTimes(1);
+		expect(sentKeys).toEqual(["early-google", "fresh-google"]);
+		expect(lastAssistant(current)?.stopReason).not.toBe("error");
 	});
 
 	it.each([false, true])("settles abort during shared refresh (managed fallback: %s)", async managed => {
