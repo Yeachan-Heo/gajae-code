@@ -113,7 +113,36 @@ describe("compaction summaries record the user's language", () => {
 		const format = instructions(prompt);
 		expect(format).toContain("You MUST incorporate new messages");
 		expect(format).toContain("- User language: [Preserve existing; if missing, name the language");
-		expect(format).toContain("Change it only when the user switched languages or asked for another one.");
+		expect(format).toContain(
+			"Change it only when the user asks to be answered in another language, or, if they never asked for one, now writes in another language.",
+		);
+	});
+
+	it("carries the previous summary into a split turn with no new history", async () => {
+		const captured = spyCompleteSimple("## Original Request\n\nRun the tests\n\n## User Language\n\nNot shown here");
+		const previousSummary = "## Goal\nFix the build\n\n## Constraints & Preferences\n- User language: Korean";
+		const result = await compact(
+			{
+				firstKeptEntryId: "kept-1",
+				messagesToSummarize: [],
+				// The turn after the last compaction opens with an agent message and is split.
+				turnPrefixMessages: [makeAssistantMessage("Running the test suite now.")],
+				recentMessages: [],
+				isSplitTurn: true,
+				tokensBefore: 10,
+				previousSummary,
+				fileOps: createFileOps(),
+				settings: { ...DEFAULT_COMPACTION_SETTINGS, reserveTokens: 2_048, remoteEnabled: false },
+				tokenCorrection: { ratio: 1, keepRecentTokensCorrected: 1 },
+			},
+			MODEL,
+			"test-key",
+		);
+
+		expect(captured).toHaveLength(1);
+		expect(result.summary).toBe(
+			`${previousSummary}\n\n---\n\n**Turn Context (split turn):**\n\n## Original Request\n\nRun the tests\n\n## User Language\n\nNot shown here`,
+		);
 	});
 
 	it("asks for it in the turn-prefix summary, which can be the only summary of a long first turn", async () => {

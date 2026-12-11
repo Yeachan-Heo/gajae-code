@@ -249,6 +249,10 @@ describe("system Handlebars prompt templates", () => {
 			expect(base).toContain("compaction summaries, and other harness-injected messages NEVER change it");
 			// After compaction no user message may be left in view.
 			expect(base).toContain("use the user language the summary records");
+			// Summaries written before the language line existed still need a cue on bare resume.
+			expect(base).toContain(
+				"A summary that records none comes from an older session: use the language of the user's words it quotes, or else of your earlier replies to the user in view.",
+			);
 		}
 
 		// A subagent answers its parent agent, not the user.
