@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
 import { scheduler } from "node:timers/promises";
 import { Agent, type AgentOptions } from "@gajae-code/agent-core";
-import { type AssistantMessage, getBundledModel, type Model } from "@gajae-code/ai";
+import { type AssistantMessage, getBundledModel, type Model, type OAuthCredentials } from "@gajae-code/ai";
 import { createMockModel } from "@gajae-code/ai/providers/mock";
 import { AssistantMessageEventStream } from "@gajae-code/ai/utils/event-stream";
 import * as oauth from "@gajae-code/ai/utils/oauth";
@@ -144,6 +144,50 @@ describe("AgentSession refreshes an OAuth access token the provider rejected ear
 		if (rowId === undefined) throw new Error("Expected a stored OAuth row");
 		return rowId;
 	}
+
+	it("honors retry opt-out when a rejected token could be refreshed", async () => {
+		await storeOAuthRow("stale-access");
+		acceptedKeys.add("fresh-access");
+		const refresh = vi.spyOn(oauth, "refreshOAuthToken").mockResolvedValue({
+			access: "fresh-access",
+			refresh: "fresh-refresh",
+			expires: Date.now() + HOUR_MS,
+		});
+		const current = createSession();
+		current.settings.set("retry.enabled", false);
+		await current.prompt("hello");
+		await current.waitForIdle();
+		expect(sentKeys).toEqual(["stale-access"]);
+		expect(lastAssistant(current)?.stopReason).toBe("error");
+		expect(refresh).not.toHaveBeenCalled();
+	});
+
+	it.each([false, true])("settles abort during shared refresh (managed fallback: %s)", async managed => {
+		await storeOAuthRow("stale-access");
+		const fallback = managed ? getBundledModel("openai", "gpt-4o-mini") : undefined;
+		if (managed && !fallback) throw new Error("Expected bundled fallback model");
+		if (managed) authStorage.setRuntimeApiKey("openai", "openai-key");
+		const started = Promise.withResolvers<void>();
+		const pending = Promise.withResolvers<OAuthCredentials>();
+		const refresh = vi.spyOn(oauth, "refreshOAuthToken").mockImplementation(() => {
+			started.resolve();
+			return pending.promise;
+		});
+		const current = createSession(fallback);
+		const prompt = current.prompt("hello");
+		await started.promise;
+		try {
+			const aborted = current.abort().then(() => true);
+			expect(await Promise.race([aborted, Bun.sleep(250).then(() => false)])).toBe(true);
+			expect(sentKeys).toEqual(["stale-access"]);
+			expect(refresh).toHaveBeenCalledTimes(1);
+		} finally {
+			pending.resolve({ access: "fresh-access", refresh: "fresh-refresh", expires: Date.now() + HOUR_MS });
+			await prompt;
+			await current.waitForIdle();
+		}
+		expect(sentKeys).toEqual(["stale-access"]);
+	});
 
 	it("refreshes the row once and replays the request on the fresh token", async () => {
 		const rowId = await storeOAuthRow("stale-access");

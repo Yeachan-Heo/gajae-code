@@ -30268,7 +30268,7 @@ export class AgentSession {
 	 * A definitive refresh failure disables the row inside AuthStorage, which
 	 * surfaces as a missing-credentials error on the next request.
 	 */
-	async #refreshRejectedOAuthCredential(message: AssistantMessage): Promise<boolean> {
+	async #refreshRejectedOAuthCredential(message: AssistantMessage, signal?: AbortSignal): Promise<boolean> {
 		const rejected = this.#rejectedOAuthCredentialsByMessage.get(message);
 		// Consume before every guard and await: a mismatch cannot poison the next request.
 		this.#rejectedOAuthCredentialsByMessage.delete(message);
@@ -30282,6 +30282,7 @@ export class AgentSession {
 		if (current?.access !== rejected.access) return false;
 		this.#rejectedOAuthRefreshTriedRows.add(rowId);
 		const refreshed = await authStorage.refreshRejectedOAuthCredential(model.provider, rejected.apiKey, {
+			signal,
 			sessionId: credentialSessionId,
 			baseUrl: model.baseUrl,
 			modelId: model.id,
@@ -31897,12 +31898,7 @@ export class AgentSession {
 		// retry.enabled=false always surfaces immediately, matching the explicit
 		// user opt-out. The managed provider-fallback chain keeps its own
 		// availability policy.
-		if (
-			!retrySettings.enabled &&
-			!managedFallback &&
-			!canRotateCodexCredential &&
-			!canRefreshRejectedOAuthCredential
-		) {
+		if (!retrySettings.enabled && !managedFallback && !canRotateCodexCredential) {
 			return managedOutcome
 				? {
 						type: "terminal",
@@ -32017,7 +32013,25 @@ export class AgentSession {
 		// fresh. Refresh that row once and replay on the new token; when the
 		// refresh fails, fall through to the existing auth-failure handling.
 		if (canRefreshRejectedOAuthCredential && trigger.class === "auth" && !providerRetryCeilingReached) {
-			credentialRotated = await this.#refreshRejectedOAuthCredential(message);
+			const activePromptHandle = this.activePromptHandle;
+			const runSignal =
+				this.#runResourceLeaseContext.getStore()?.signal ??
+				(activePromptHandle ? this.#runCancellationDomains.lookup(activePromptHandle)?.signal : undefined);
+			// Unmanaged agent_end runs after the agent has retired its active handle.
+			// Keep that terminal wait cancellable through the post-prompt fence too.
+			const signal = AbortSignal.any([
+				this.#postPromptTasksAbortController.signal,
+				this.#disposeAbortController.signal,
+				...(runSignal ? [runSignal] : []),
+			]);
+			try {
+				credentialRotated = await this.#refreshRejectedOAuthCredential(message, signal);
+			} catch (error) {
+				if (!signal?.aborted) throw error;
+			}
+			if (signal?.aborted || retryCancelled()) {
+				return managedOutcome ? { type: "terminal", terminal: { stopReason: "cancelled" } } : false;
+			}
 			if (!credentialRotated && !managedFallback) {
 				return managedOutcome
 					? {
