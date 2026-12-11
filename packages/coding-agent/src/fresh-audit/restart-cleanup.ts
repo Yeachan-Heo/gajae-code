@@ -28,6 +28,7 @@ import * as path from "node:path";
 import { logger } from "@gajae-code/utils";
 import { modeStatePath, sessionStateDir } from "../gjc-runtime/session-layout";
 import {
+	ABSENT_MODE_STATE_DIGEST,
 	modeStateDigest,
 	runNativeStateCommand,
 	STATE_CLEAR_PRECONDITION_FAILED_STATUS,
@@ -164,10 +165,10 @@ export interface FreshAuditRestartOwner {
 function isRestartOwner(value: unknown): value is FreshAuditRestartOwner {
 	return (
 		isRecord(value) &&
-		typeof value.host === "string" &&
+		isNonEmptyString(value.host) &&
 		Number.isSafeInteger(value.pid) &&
 		(value.pid as number) > 0 &&
-		(value.incarnation === undefined || typeof value.incarnation === "string")
+		(value.incarnation === undefined || isNonEmptyString(value.incarnation))
 	);
 }
 
@@ -220,6 +221,47 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+function isNonEmptyString(value: unknown): value is string {
+	return typeof value === "string" && value.trim() !== "";
+}
+
+function isDateString(value: unknown): value is string {
+	return typeof value === "string" && Number.isFinite(Date.parse(value));
+}
+
+function isSupersededSkill(value: unknown): value is SupersededSkill {
+	return value === "ralplan" || value === "ultragoal";
+}
+
+function isSupersedeTarget(value: unknown): value is SupersedeTarget {
+	return (
+		isRecord(value) &&
+		isSupersededSkill(value.skill) &&
+		(value.activatedAt === undefined || isNonEmptyString(value.activatedAt)) &&
+		(value.stateSha256 === undefined ||
+			value.stateSha256 === ABSENT_MODE_STATE_DIGEST ||
+			(typeof value.stateSha256 === "string" && /^[a-f0-9]{64}$/.test(value.stateSha256))) &&
+		(value.unprojected === undefined || value.unprojected === true)
+	);
+}
+
+function isSupersedeOutcome(value: unknown, sourceSessionId: string): value is SupersedeOutcome {
+	const isRun = (run: unknown): run is Record<string, unknown> =>
+		isRecord(run) &&
+		isSupersededSkill(run.skill) &&
+		run.sessionId === sourceSessionId &&
+		(run.phase === undefined || typeof run.phase === "string");
+	return (
+		isRecord(value) &&
+		Array.isArray(value.superseded) &&
+		value.superseded.every(run => isRun(run) && typeof run.reason === "string") &&
+		Array.isArray(value.failed) &&
+		value.failed.every(
+			run => isRun(run) && typeof run.error === "string" && (run.kind === "close" || run.kind === "unconfirmed"),
+		)
+	);
+}
+
 async function readJson(filePath: string): Promise<unknown> {
 	try {
 		return await Bun.file(filePath).json();
@@ -247,13 +289,23 @@ export async function readRestartCleanupIntent(
 		raw.version !== 1 ||
 		raw.kind !== "fresh_audit_restart_cleanup" ||
 		raw.sourceSessionId !== sessionId ||
-		typeof raw.sourceArtifact !== "string" ||
-		typeof raw.successorSessionId !== "string" ||
-		(raw.successorSessionFile !== undefined && typeof raw.successorSessionFile !== "string") ||
+		!isNonEmptyString(raw.sourceArtifact) ||
+		!isNonEmptyString(raw.successorSessionId) ||
+		raw.successorSessionId === sessionId ||
+		(raw.successorSessionFile !== undefined && !isNonEmptyString(raw.successorSessionFile)) ||
 		raw.seedId !== seedId ||
 		!isRestartOwner(raw.owner) ||
-		(raw.runs !== "unknown" && !Array.isArray(raw.runs)) ||
-		(raw.status !== "pending" && raw.status !== "complete")
+		!isDateString(raw.createdAt) ||
+		(raw.runs !== "unknown" && !(Array.isArray(raw.runs) && raw.runs.every(isSupersedeTarget))) ||
+		(raw.status !== "pending" && raw.status !== "complete") ||
+		(raw.completedAt !== undefined && !isDateString(raw.completedAt)) ||
+		(raw.completedBy !== undefined && !isNonEmptyString(raw.completedBy)) ||
+		(raw.outcome !== undefined && !isSupersedeOutcome(raw.outcome, sessionId)) ||
+		(raw.lastAttempt !== undefined &&
+			(!isRecord(raw.lastAttempt) ||
+				!isDateString(raw.lastAttempt.at) ||
+				!isNonEmptyString(raw.lastAttempt.by) ||
+				!isSupersedeOutcome(raw.lastAttempt.outcome, sessionId)))
 	) {
 		throw new Error(`restart cleanup intent at ${filePath} is malformed`);
 	}
@@ -292,7 +344,7 @@ async function readRestartCleanupIntentsIsolated(
 			failed.push({ location, error: error instanceof Error ? error.message : String(error) });
 		}
 	}
-	intents.sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.seedId.localeCompare(b.seedId));
+	intents.sort((a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt) || a.seedId.localeCompare(b.seedId));
 	return { intents, failed };
 }
 
@@ -314,7 +366,8 @@ async function readSourcePointer(cwd: string, sessionId: string): Promise<FreshA
 		!isRecord(raw) ||
 		raw.version !== 1 ||
 		raw.kind !== "fresh_audit_restart_source" ||
-		typeof raw.sourceSessionId !== "string" ||
+		!isNonEmptyString(raw.sourceSessionId) ||
+		raw.sourceSessionId === sessionId ||
 		raw.successorSessionId !== sessionId ||
 		typeof raw.seedId !== "string" ||
 		!SEED_ID.test(raw.seedId)
@@ -850,7 +903,12 @@ export async function completeRestartCleanup(
 }
 
 /** Whether the successor transcript on disk holds this restart's seed, the intent's commit point. */
-export async function seedIsDurable(intent: FreshAuditRestartCleanupIntent): Promise<boolean> {
+export async function seedIsDurable(
+	intent: Pick<
+		FreshAuditRestartCleanupIntent,
+		"seedId" | "sourceSessionId" | "sourceArtifact" | "successorSessionId" | "successorSessionFile"
+	>,
+): Promise<boolean> {
 	if (!intent.successorSessionFile) return false;
 	const entries = await loadEntriesFromFile(intent.successorSessionFile);
 	const [header] = entries;

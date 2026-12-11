@@ -1,16 +1,19 @@
 /**
  * Read confinement for the `/fresh-audit` critic.
  *
- * The audit's file tools (`read`, `search`, `find`, `ast_grep`) accept
+ * The audit's file tools (`read`, `search`, `find`) accept
  * absolute paths, `~`, `file://` URLs, web URLs, and internal resources. The
  * premise audit only needs the audited workspace, so every path-bearing
- * argument must resolve inside it, after symlinks, or be a session-scoped
- * `artifact://` reference. The guard runs as a `tool_call` hook in the
+ * argument must resolve inside it, after symlinks. Only `read` can use a
+ * session-scoped `artifact://` reference. The guard runs as a `tool_call` hook in the
  * critic's own session, before the tool executes.
  */
 import * as fs from "node:fs";
 import * as path from "node:path";
 import type { ExtensionFactory } from "../extensibility/extensions/types";
+import { InternalUrlRouter } from "../internal-urls";
+import { parseArchivePathCandidates } from "../tools/archive-reader";
+import { parseConflictUri } from "../tools/conflict-detect";
 import { isReadableUrlPath } from "../tools/fetch";
 import {
 	expandPath,
@@ -18,15 +21,15 @@ import {
 	normalizePathLikeInput,
 	parseFindPattern,
 	parseSearchPath,
-	resolveReadPath,
 	resolveToCwd,
+	splitPathAndSel,
 } from "../tools/path-utils";
+import { parseSqlitePathCandidates } from "../tools/sqlite-reader";
 
 /** Path-bearing argument of each confined tool, and how the tool splits globs. */
 const CONFINED_TOOLS: Record<string, { argument: "path" | "paths"; globs: "none" | "search" | "find" }> = {
 	read: { argument: "path", globs: "none" },
 	search: { argument: "paths", globs: "search" },
-	ast_grep: { argument: "paths", globs: "search" },
 	find: { argument: "paths", globs: "find" },
 };
 
@@ -54,11 +57,10 @@ function componentsBelow(root: string, target: string): string[] | undefined {
 	if (isNetworkPath(target) || !path.isAbsolute(target) || !isWithin(root, target)) return undefined;
 	const prefix = splitComponents(root);
 	const components = splitComponents(target);
+	// Search and find compute the common base of a paths array with case-sensitive comparison.
+	// Require exact prefix spelling even on Windows so that base cannot land above the workspace.
 	for (let i = 0; i < prefix.length; i++) {
-		const component = components[i];
-		const matches =
-			process.platform === "win32" ? component?.toLowerCase() === prefix[i].toLowerCase() : component === prefix[i];
-		if (!matches) return undefined;
+		if (components[i] !== prefix[i]) return undefined;
 	}
 	return components.slice(prefix.length);
 }
@@ -150,39 +152,44 @@ function scopeOf(candidate: string, globs: "none" | "search" | "find"): { base: 
 		const parsed = parseFindPattern(candidate);
 		return { base: parsed.basePath, ...(parsed.hasGlob ? { glob: parsed.globPattern } : {}) };
 	}
-	return { base: candidate };
+	return { base: splitPathAndSel(candidate).path };
 }
 
 function checkPath(raw: string, globs: "none" | "search" | "find", root: string, realRoot: string): string | undefined {
-	const value = globs === "find" ? normalizeFindPathInput(raw) : normalizePathLikeInput(raw);
-	if (value.length === 0) return undefined;
-	const expanded = expandPath(value);
-	// Artifact ids resolve only against this audit session's own artifact store.
-	if (/^artifact:\/\//i.test(expanded)) return undefined;
 	const refusal = `${raw} is outside the audited workspace ${root}`;
-	if (SCHEME_PATTERN.test(expanded) || isReadableUrlPath(expanded))
-		return `${refusal} (URLs and internal resources other than artifact:// are not readable)`;
-	// Every `:`-delimited prefix is a candidate: read selectors (`a.ts:10-20`) and archive or
-	// SQLite members (`a.zip:inner`) are opened through that prefix.
-	const candidates = [value];
-	for (let colon = value.indexOf(":"); colon > 0; colon = value.indexOf(":", colon + 1)) {
-		candidates.push(value.slice(0, colon));
+	const normalized = globs === "find" ? normalizeFindPathInput(raw) : normalizePathLikeInput(raw);
+	if (!raw || normalized !== raw || expandPath(raw) !== raw) return `${refusal} (use a literal workspace path)`;
+	if (isNetworkPath(raw)) return refusal;
+	// Read recognizes conflict URIs even with an unrelated path prefix, before routing artifacts.
+	if (globs === "none" && parseConflictUri(raw)) return `${refusal} (use the file path with :conflicts)`;
+	// Read resolves an artifact in its own store. Search and find would pass that backing path
+	// into their filesystem scope, which can move the common base of a paths array outside the workspace.
+	if (globs === "none" && /^artifact:\/\//i.test(raw)) return undefined;
+	if (globs !== "find" && parseArchivePathCandidates(raw).some(candidate => candidate.archivePath !== raw)) {
+		return `${refusal} (archive member selectors are not available to the premise audit)`;
 	}
-	let found = false;
-	for (const candidate of candidates) {
-		const { base, glob } = scopeOf(candidate, globs);
-		if (glob !== undefined && climbsOut(glob)) return `${refusal} (glob climbs out of its base directory)`;
-		const absolute = resolveToCwd(base, root);
-		if (physicalPath(absolute, root, realRoot) === undefined) return refusal;
-		if (globs !== "none") continue;
-		// `read` retries a missing literal as shell-unescaped, NFD, and curly-quote variants;
-		// check the path it will actually open.
-		const opened = resolveReadPath(candidate, root);
-		if (physicalPath(opened, root, realRoot) === undefined) return refusal;
-		if (fs.existsSync(opened)) found = true;
+	// Opening a database can also open its journal or WAL sidecars, which are not checked paths.
+	if (globs === "none" && parseSqlitePathCandidates(raw).length > 0) {
+		return `${refusal} (SQLite reads are not available to the premise audit)`;
 	}
-	// A missing path would send `read` to its fuzzy suffix-match fallback; refuse it instead.
-	if (globs === "none" && !found) return `${raw} does not exist in the audited workspace ${root}`;
+	const { base, glob } = scopeOf(raw, globs);
+	if (SCHEME_PATTERN.test(base) || isReadableUrlPath(raw) || InternalUrlRouter.instance().canHandle(raw)) {
+		return `${refusal} (URLs and internal resources are not workspace paths)`;
+	}
+	if (expandPath(base) !== base) return `${refusal} (use a literal workspace path)`;
+	if (glob !== undefined && climbsOut(glob)) return `${refusal} (glob climbs out of its base directory)`;
+	if (globs === "search" && glob !== undefined && raw.includes("\\")) return `${refusal} (use '/' in globs)`;
+	const absolute = resolveToCwd(base, root);
+	if (physicalPath(absolute, root, realRoot) === undefined) return refusal;
+	if (globs === "none") {
+		// Match resolveReadPath's first probe exactly, including a trailing slash on a file.
+		// Never call that resolver here: a missing literal would make it probe alternate spellings.
+		try {
+			fs.accessSync(absolute, fs.constants.F_OK);
+		} catch {
+			return `${raw} does not exist in the audited workspace ${root}`;
+		}
+	}
 	return undefined;
 }
 
@@ -197,12 +204,12 @@ export function checkFreshAuditToolCall(toolName: string, input: unknown, root: 
 	const confined = CONFINED_TOOLS[toolName];
 	if (!confined) return undefined;
 	const value = args[confined.argument];
-	if (value === undefined && confined.argument === "path") {
+	if (value === undefined && toolName !== "search") {
 		return `${toolName} requires a workspace path`;
 	}
-	// Omitted `paths` default to the workspace root, which still needs verification.
-	const paths = value === undefined ? [] : confined.argument === "path" ? [value] : value;
-	if (!Array.isArray(paths) || paths.some(item => typeof item !== "string")) {
+	// Search defaults to the workspace root, which still needs verification.
+	const paths = value === undefined ? ["."] : confined.argument === "path" ? [value] : value;
+	if (!Array.isArray(paths) || paths.length === 0 || paths.some(item => typeof item !== "string")) {
 		return `${toolName} path arguments must be strings inside the audited workspace`;
 	}
 	try {

@@ -341,6 +341,8 @@ export interface ExecutorOptions {
 	index: number;
 	id: string;
 	modelOverride?: string | string[];
+	/** Require the resolved child to use this exact provider/model before sending its prompt. */
+	requiredModel?: string;
 	runMode?: "initial" | "resume" | "message";
 	resumeMessage?: string;
 	subagentId?: string;
@@ -457,11 +459,9 @@ export interface ExecutorOptions {
 	/** Images attached to the initial task prompt. Ignored for resume and message runs. */
 	taskImages?: ImageContent[];
 	/**
-	 * Keep workspace-controlled instructions and tools out of the child: no discovered
-	 * rules or extensions, no GJC plugin tools, hooks, or system appendix, no agent
-	 * appendix, sub-skill tools, advertisement, or active sub-skill injection, no URL
-	 * reads, no memory backend or memory injection, and no active tool outside the
-	 * agent's own tool list. The role prompt and `extensions` stay.
+	 * Use the trusted role prompt and literal assignment without discovered or inherited
+	 * prompt context. Keep only the role's tool list and caller-owned inline extensions;
+	 * disable URL reads and memory.
 	 */
 	trustedPromptOnly?: boolean;
 	/**
@@ -1236,6 +1236,11 @@ export async function runSubprocessOnce(options: ExecutorOptions): Promise<Singl
 		subagentSettings.set("memory.backend", "off");
 		subagentSettings.set("memories.enabled", false);
 	}
+	if (options.requiredModel) {
+		// Context promotion and compaction can send evidence outside the configured model chain.
+		subagentSettings.set("contextPromotion.enabled", false);
+		subagentSettings.set("compaction.enabled", false);
+	}
 	const configuredSubagentServiceTier = subagentSettings.get("serviceTier");
 	const subagentServiceTier = configuredSubagentServiceTier === "none" ? undefined : configuredSubagentServiceTier;
 	const isFastForModel = (candidate: Model | undefined): boolean =>
@@ -1281,7 +1286,7 @@ export async function runSubprocessOnce(options: ExecutorOptions): Promise<Singl
 
 	const lspEnabled = enableLsp ?? true;
 	const agentRegistry = options.agentRegistry ?? AgentRegistry.global();
-	const ircEnabled = options.ircAvailable === true;
+	const ircEnabled = !options.trustedPromptOnly && options.ircAvailable === true;
 	const contextFileForPrompt = ircEnabled ? undefined : options.contextFile;
 	const skipPythonPreflight = Array.isArray(toolNames) && !toolNames.includes("eval");
 
@@ -1979,6 +1984,11 @@ export async function runSubprocessOnce(options: ExecutorOptions): Promise<Singl
 				parentFallbackSelector,
 				skips,
 			} = resolution;
+			if (options.requiredModel && model && formatModelString(model) !== options.requiredModel) {
+				throw new Error(
+					`Requested model ${options.requiredModel} is no longer available; refusing to substitute it.`,
+				);
+			}
 			if (!model && isExplicitProviderModelOverride(modelPatterns)) {
 				const skipReasons = [...new Set(skips.map(skip => skip.reason))];
 				if ((options.preflightProbe || options.preflightDurable) && skipReasons.includes("unauthenticated")) {
@@ -2049,9 +2059,10 @@ export async function runSubprocessOnce(options: ExecutorOptions): Promise<Singl
 			if (model?.contextWindow && model.contextWindow > 0) {
 				progress.contextWindow = model.contextWindow;
 			}
-			const forkContextSeed = options.forkContextSeed
-				? trimForkContextSeedForModel(options.forkContextSeed, model)
-				: undefined;
+			const forkContextSeed =
+				!options.trustedPromptOnly && options.forkContextSeed
+					? trimForkContextSeedForModel(options.forkContextSeed, model)
+					: undefined;
 			const effectiveThinkingLevel = explicitThinkingLevel
 				? resolvedThinkingLevel
 				: (thinkingLevel ?? resolvedThinkingLevel);
@@ -2220,11 +2231,17 @@ export async function runSubprocessOnce(options: ExecutorOptions): Promise<Singl
 					alwaysActiveToolNames: ircEnabled ? ["irc"] : undefined,
 					outputSchema,
 					requireYieldTool: true,
+					trustedPromptOnly: options.trustedPromptOnly,
 					contextFiles: options.contextFiles,
 					skills: options.skills,
 					promptTemplates: options.promptTemplates,
 					workspaceTree: options.workspaceTree,
 					systemPrompt: defaultPrompt => {
+						if (options.trustedPromptOnly) {
+							if (defaultPrompt.length !== 0)
+								throw new Error("An audit child cannot inherit a default system prompt.");
+							return [agent.systemPrompt.trim()];
+						}
 						const renderedRole = prompt.render(agent.systemPrompt, {
 							// Typed executionMode wins; assignment text is compatibility-only (#2698 / #2456).
 							ultragoalRedTeam: resolveUltragoalRedTeamActivation({
@@ -2583,7 +2600,7 @@ export async function runSubprocessOnce(options: ExecutorOptions): Promise<Singl
 
 			checkAbort();
 			// Autoload skills via sendCustomMessage (same mechanic as /skill:<name>)
-			if (options.autoloadSkills?.length) {
+			if (!options.trustedPromptOnly && options.autoloadSkills?.length) {
 				for (const skill of options.autoloadSkills) {
 					if (!projectAgentMayPreloadSkill(options.agent.source, skill.name)) continue;
 					const { message } = await buildSkillPromptMessage(skill, "");
@@ -2636,7 +2653,16 @@ export async function runSubprocessOnce(options: ExecutorOptions): Promise<Singl
 				})();
 				return postFencePublication;
 			};
+			const assertRequiredModel = () => {
+				if (
+					options.requiredModel &&
+					(!session.model || formatModelString(session.model) !== options.requiredModel)
+				) {
+					throw new Error(`Requested model ${options.requiredModel} changed before dispatch.`);
+				}
+			};
 			const markLlmRequestStarted = async () => {
+				assertRequiredModel();
 				if (options.preflightProbe) throw new AutoroutingProbeAcceptedError();
 				if (options.preflightDurable) await publishPostFence();
 				llmRequestStarted = true;
@@ -2693,6 +2719,7 @@ export async function runSubprocessOnce(options: ExecutorOptions): Promise<Singl
 					await awaitAbortable(
 						session.prompt(reminder, {
 							attribution: "agent",
+							...(options.requiredModel ? { onPreflightAcceptCommit: assertRequiredModel } : {}),
 							...(isFinalRetry && reminderToolChoiceResult.exactNamed && reminderToolChoiceResult.choice
 								? { toolChoice: reminderToolChoiceResult.choice }
 								: {}),
@@ -3004,6 +3031,7 @@ export async function runSubprocessOnce(options: ExecutorOptions): Promise<Singl
 		routing: routingEvidence,
 		contextWindow: progress.contextWindow,
 		modelOverride,
+		effectiveModel: lastAssistantModelString ?? activeProviderModelString ?? resolvedModelString,
 		modelSubstitutionWarning,
 		fastMode: progress.fastMode,
 		error: exitCode !== 0 && stderr ? stderr : undefined,

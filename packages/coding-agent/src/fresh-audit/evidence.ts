@@ -142,9 +142,9 @@ export interface FreshAuditUserRequestDraft extends Omit<FreshAuditUserRequest, 
 	pendingImages?: FreshAuditPendingImage[];
 }
 
-/** Session artifact access used to persist and re-read request images. */
+/** Session artifact access used to stage or re-read request images. */
 export interface FreshAuditImageStore {
-	/** Persist a base64 image payload; returns its `artifact://<id>`. */
+	/** Reserve an `artifact://<id>` for a base64 payload. Publication can be deferred until commit. */
 	save(data: string): Promise<string>;
 	/** Read a persisted base64 image payload; undefined when it does not exist. */
 	load(artifact: string): Promise<string | undefined>;
@@ -1103,8 +1103,9 @@ interface GitDirContext {
  * `core.worktree` on a UNC or device path or another drive or, where git
  * takes it, naming anything but {@link GitDirContext.worktree}, or a
  * `core.attributesFile` or `core.excludesFile` on a UNC or device path or
- * another drive. The
- * file is parsed by git itself, without following its includes.
+ * another drive. Git parses the file without following its includes.
+ * Order files are refused from the effective config before running status or
+ * diff, including values from outside this file.
  */
 async function assertConfigStaysLocal(file: string, context: GitDirContext, signal?: AbortSignal): Promise<void> {
 	const entry = await localGitEntry(context.volume, file, file);
@@ -1148,6 +1149,11 @@ async function assertLocalGitDir(
 	followCommonDir: boolean,
 	signal?: AbortSignal,
 ): Promise<void> {
+	// Git touches a split index's shared base even on reads with optional locking disabled.
+	const entries = await listDirectory(gitDir, "a split index cannot be ruled out");
+	if (entries?.some(entry => entry.name.toLowerCase().startsWith("sharedindex."))) {
+		throw refuseRedirect(`${gitDir} holds a split index base`);
+	}
 	await assertMetadataTreeStaysLocal(context.volume, gitDir, context.walk);
 	for (const parts of IN_PLACE_GIT_FILES) {
 		const named = path.join(gitDir, ...parts);
@@ -1201,8 +1207,8 @@ const GIT_REDIRECTING_ENV = [
 /**
  * Refuse an environment that redirects git ({@link GIT_REDIRECTING_ENV}), or
  * a `GIT_CEILING_DIRECTORIES` entry that leaves the workspace's `volume` or
- * links off it (discovery resolves each entry). `GIT_TRACE*` needs no check:
- * the audit's git commands inherit none of it.
+ * links off it (discovery resolves each entry). Trace destinations are
+ * disabled by the audit's git commands.
  */
 async function assertGitEnvironmentStaysLocal(volume: string): Promise<void> {
 	const redirecting = new Set<string>(GIT_REDIRECTING_ENV);
@@ -1430,8 +1436,8 @@ export function redactUnifiedDiff(diff: string, redact: FreshAuditRedactor): str
 /**
  * Capture the git working tree (status + diff against HEAD, including staged
  * changes). Outside a repository this degrades to `not_git` instead of failing.
- * Git never lazily fetches partial-clone objects here: a missing object is a
- * `git_error`, not a network request. `redact` masks secrets before truncation.
+ * The evidence commands do not update the index, run configured helpers, or
+ * lazily fetch objects. `redact` masks secrets before truncation.
  */
 export async function collectWorkspaceState(
 	cwd: string,
@@ -1445,36 +1451,27 @@ export async function collectWorkspaceState(
 	}
 	let root: string | null;
 	try {
-		root = await git.repo.root(cwd, signal, { noTrace: true });
+		// Do not run Git discovery on a directory whose .git entry did not resolve.
+		root = (await git.repo.resolve(cwd))?.repoRoot ?? null;
 	} catch {
 		root = null;
 	}
 	if (!root) return { kind: "not_git" };
 	try {
 		await assertNestedGitStaysLocal(root, signal);
-		const head = await git.head.sha(cwd, signal, { noTrace: true });
+		const inert = { inertWorktreeRead: true, signal } as const;
 		const status = truncateChars(
 			redact(
 				await git.status(cwd, {
-					noContentFilters: true,
-					noLazyFetch: true,
+					...inert,
 					porcelainV1: true,
 					untrackedFiles: "all",
-					signal,
 				}),
 			),
 			MAX_GIT_STATUS_CHARS,
 		);
+		const head = await git.head.sha(cwd, signal, { noTrace: true });
 		// Without a HEAD commit there is nothing to diff against; report staged and unstaged changes.
-		// Repository config must not run code: no external diff, textconv, or content filter, no lazy fetch.
-		// Plain text: the secret masking parses the diff.
-		const inert = {
-			noColor: true,
-			noContentFilters: true,
-			noExternalHelpers: true,
-			noLazyFetch: true,
-			signal,
-		} as const;
 		const diffText = head
 			? await git.diff(cwd, { ...inert, base: "HEAD" })
 			: `${await git.diff(cwd, { ...inert, cached: true })}${await git.diff(cwd, inert)}`;
@@ -1615,7 +1612,7 @@ export interface BuildEvidenceBundleInput {
 	sessionId: string;
 	cwd: string;
 	entries: readonly SessionEntry[];
-	/** Request section with images already persisted ({@link resolveUserRequestImages}). */
+	/** Request section with image references resolved by {@link resolveUserRequestImages}. */
 	userRequests: FreshAuditEvidenceBundle["userRequests"];
 	workspace: FreshAuditWorkspaceState;
 	artifactPaths: FreshAuditArtifactPath[];
@@ -1682,7 +1679,7 @@ export function buildEvidenceBundle(input: BuildEvidenceBundleInput): {
 }
 
 /**
- * Collect workspace inputs, persist request images, and build the bundle for
+ * Collect workspace inputs, resolve request image references, and build the bundle for
  * a session branch. `attachments` are the request images for the critic.
  */
 export async function collectEvidenceBundle(options: {

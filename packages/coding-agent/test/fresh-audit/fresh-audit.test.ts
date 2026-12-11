@@ -3,7 +3,10 @@ import { randomBytes } from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { Agent } from "@gajae-code/agent-core";
+import { registerCustomApi, unregisterCustomApis } from "@gajae-code/ai";
 import type { AssistantMessage, ImageContent } from "@gajae-code/ai/core";
+import { createMockModel } from "@gajae-code/ai/providers/mock";
 import { TempDir } from "@gajae-code/utils";
 import { ModelRegistry } from "../../src/config/model-registry";
 import { Settings } from "../../src/config/settings";
@@ -12,7 +15,9 @@ import * as constrainedHooksModule from "../../src/extensibility/gjc-plugins/con
 import * as pluginAdaptersModule from "../../src/extensibility/gjc-plugins/runtime-adapters";
 import {
 	type CriticRunner,
+	FRESH_AUDIT_ARTIFACT_TYPE,
 	FRESH_AUDIT_OUTPUT_SCHEMA,
+	FRESH_AUDIT_SHARED_MESSAGE_TYPE,
 	type FreshAuditVerdict,
 	isolateCriticForPremiseAudit,
 	loadFreshAuditRecord,
@@ -50,6 +55,7 @@ import {
 	seedIsDurable,
 	supersedeActiveWorkflows,
 } from "../../src/fresh-audit/restart-cleanup";
+import * as seedProvenanceModule from "../../src/fresh-audit/seed-provenance";
 import { isRecordedRestartSeed, newRestartSeedId } from "../../src/fresh-audit/seed-provenance";
 import { runNativeRalplanCommand } from "../../src/gjc-runtime/ralplan-runtime";
 import { modeStatePath, sessionStateDir } from "../../src/gjc-runtime/session-layout";
@@ -60,6 +66,9 @@ import { ArtifactProtocolHandler } from "../../src/internal-urls/artifact-protoc
 import type { InternalUrl } from "../../src/internal-urls/types";
 import { buildMemoryToolDeveloperInstructions, getMemoryRoot } from "../../src/memories";
 import { resolveMemoryBackendId } from "../../src/memory-backend/resolve";
+import { CommandController } from "../../src/modes/controllers/command-controller";
+import { setThemeInstance } from "../../src/modes/theme/theme";
+import type { InteractiveModeContext } from "../../src/modes/types";
 import { AgentRegistry } from "../../src/registry/agent-registry";
 import type { CreateAgentSessionOptions, CreateAgentSessionResult } from "../../src/sdk";
 import * as sdkModule from "../../src/sdk";
@@ -67,6 +76,7 @@ import * as processIncarnationModule from "../../src/sdk/broker/process-incarnat
 import { processIncarnation } from "../../src/sdk/broker/process-incarnation";
 import { createSecretObfuscator, SecretObfuscator } from "../../src/secrets";
 import { AgentSession, type AgentSessionEvent } from "../../src/session/agent-session";
+import { ArtifactManager } from "../../src/session/artifacts";
 import { AuthStorage } from "../../src/session/auth-storage";
 import type { CustomMessage } from "../../src/session/messages";
 import { SessionManager } from "../../src/session/session-manager";
@@ -87,6 +97,7 @@ import type { ExecutorOptions } from "../../src/task/executor";
 import * as executorModule from "../../src/task/executor";
 import type { AgentDefinition, SingleResult } from "../../src/task/types";
 import { EventBus } from "../../src/utils/event-bus";
+import { loadTestTheme } from "../helpers/test-theme";
 import { createTestSession, type TestSessionContext, userMsg } from "../utilities";
 
 // These tests drive real sessions, restarts, and workflow state commands; under a loaded runner
@@ -355,6 +366,7 @@ describe("/fresh-audit runtime", () => {
 		const { calls, runner } = recordingRunner();
 		const modelBefore = ctx.session.model;
 		const messagesBefore = ctx.session.agent.state.messages.length;
+		ctx.session.modelRegistry.authStorage.setRuntimeApiKey("openai", "test-key");
 
 		const result = await runFreshAudit(ctx.session, {
 			model: "openai/gpt-5",
@@ -692,6 +704,7 @@ describe("/fresh-audit runtime", () => {
 		ctx.session.settings.set("task.agentModelOverrides", { critic: "anthropic/claude-opus-4-1" });
 		expect(await chainFor(["openai/gpt-5"])).toEqual(["anthropic/claude-opus-4-1"]);
 		// An explicit --model wins over everything.
+		ctx.session.modelRegistry.authStorage.setRuntimeApiKey("openai", "test-key");
 		expect(await chainFor(["openai/gpt-5"], "openai/o3")).toEqual(["openai/o3"]);
 	});
 
@@ -1539,6 +1552,447 @@ async function reopenSession(
 		},
 	};
 }
+
+function freshAuditCommandView(
+	ctx: Pick<TestSessionContext, "session" | "sessionManager">,
+	choose: (options: string[]) => string | undefined | Promise<string | undefined>,
+) {
+	const container = () => ({ addChild: vi.fn(), clear: vi.fn() });
+	const showHookSelector = vi.fn(async (_title: string, options: string[]) => choose(options));
+	const ctxView = {
+		session: ctx.session,
+		sessionManager: ctx.sessionManager,
+		ui: { requestRender: vi.fn(), resetViewportAnchorIntent: vi.fn() },
+		editor: { onEscape: vi.fn() },
+		statusContainer: container(),
+		chatContainer: container(),
+		pendingMessagesContainer: container(),
+		pendingTools: new Map(),
+		statusLine: { invalidate: vi.fn(), setSessionStartTime: vi.fn() },
+		showError: vi.fn(),
+		showStatus: vi.fn(),
+		showWarning: vi.fn(),
+		showHookSelector,
+		rebuildChatFromMessages: vi.fn(),
+		resetIrcSidebarSession: vi.fn(),
+		resetObserverRegistry: vi.fn(),
+		resetAssistantTextPresentation: vi.fn(),
+		updateEditorTopBorder: vi.fn(),
+		updateEditorBorderColor: vi.fn(),
+		reloadTodos: vi.fn(async () => {}),
+	};
+	return { ...ctxView, command: new CommandController(ctxView as unknown as InteractiveModeContext) };
+}
+
+describe("restart successor and cleanup fences", () => {
+	let own: TestSessionContext;
+	let cwd: string;
+	let sourceId: string;
+	let sourceFile: string;
+	let artifact: string;
+	const reopened: Array<() => Promise<void>> = [];
+
+	beforeEach(async () => {
+		own = await createTestSession({ settingsOverrides: { "session.resumeModelBehavior": "useCurrentDefault" } });
+		own.sessionManager.appendMessage(userMsg("Render the chart correctly"));
+		const audit = await runFreshAudit(own.session, {
+			runCritic: recordingRunner().runner,
+			resolveCritic: async () => forkAllowedCritic(),
+		});
+		artifact = audit.artifact;
+		cwd = own.sessionManager.getCwd();
+		sourceId = own.session.sessionId;
+		await writeSourceRun();
+		await own.sessionManager.ensureOnDisk();
+		await own.sessionManager.flush();
+		const file = own.session.sessionFile;
+		if (!file) throw new Error("source file missing");
+		sourceFile = file;
+	});
+
+	afterEach(async () => {
+		vi.restoreAllMocks();
+		for (const close of reopened.splice(0).reverse()) await close();
+		await own.cleanup();
+	});
+
+	async function writeSourceRun(): Promise<void> {
+		const write = await runNativeStateCommand(
+			[
+				"write",
+				"--mode",
+				"ralplan",
+				"--session-id",
+				sourceId,
+				"--input",
+				JSON.stringify({ active: true, current_phase: "planner" }),
+			],
+			cwd,
+		);
+		expect(write.status).toBe(0);
+	}
+
+	const liveSkills = async () =>
+		listActiveSkills(await readVisibleSkillActiveState(cwd, sourceId)).map(entry => entry.skill);
+
+	async function replaceSourceRun(): Promise<void> {
+		const clear = await runNativeStateCommand(["clear", "--mode", "ralplan", "--session-id", sourceId], cwd);
+		expect(clear.status).toBe(0);
+		await writeSourceRun();
+	}
+
+	async function restartAndLeaveCleanupPending(): Promise<FreshAuditRestartCleanupIntent> {
+		const crash = vi
+			.spyOn(restartCleanupModule, "completeRestartCleanup")
+			.mockRejectedValue(new Error("simulated crash"));
+		await expect(restartFromAuditArtifact(own.session, artifact)).rejects.toThrow("simulated crash");
+		crash.mockRestore();
+		const committed = await soleRestartCleanupIntent(cwd, sourceId);
+		if (!committed) throw new Error("committed intent missing");
+		expect(await seedIsDurable(committed)).toBe(true);
+		await own.session.dispose();
+		return committed;
+	}
+
+	async function reopen(file: string): Promise<AgentSession> {
+		const opened = await reopenSession(file, cwd);
+		reopened.push(opened.close);
+		return opened.session;
+	}
+
+	function assertNoRestartWrites(session: AgentSession): void {
+		const customTypes = session.sessionManager
+			.getBranch()
+			.flatMap(entry => (entry.type === "custom_message" || entry.type === "custom" ? [entry.customType] : []));
+		expect(customTypes).not.toContain(FRESH_AUDIT_RESTART_MESSAGE_TYPE);
+		expect(customTypes).not.toContain(FRESH_AUDIT_RESTART_WARNING_MESSAGE_TYPE);
+		expect(customTypes).not.toContain(FRESH_AUDIT_RESTART_CLEANUP_ENTRY_TYPE);
+		expect(customTypes).not.toContain(FRESH_AUDIT_RESTART_RECOVERY_WARNING_MESSAGE_TYPE);
+		expect(customTypes).not.toContain(FRESH_AUDIT_RESTART_INTERRUPTED_MESSAGE_TYPE);
+	}
+
+	function holdAfterProvenance() {
+		const entered = Promise.withResolvers<void>();
+		const proceed = Promise.withResolvers<void>();
+		const record = seedProvenanceModule.recordRestartSeedProvenance;
+		vi.spyOn(seedProvenanceModule, "recordRestartSeedProvenance").mockImplementation(async (...args) => {
+			await record(...args);
+			entered.resolve();
+			await proceed.promise;
+		});
+		return { entered: entered.promise, release: proceed.resolve };
+	}
+
+	it("leaves a session selected after provenance unseeded and does not roll it back", async () => {
+		const hold = holdAfterProvenance();
+		const restart = restartFromAuditArtifact(own.session, artifact);
+		let unrelatedFile: string;
+		try {
+			await Promise.race([hold.entered, restart]);
+			const pending = await soleRestartCleanupIntent(cwd, sourceId);
+			expect(pending).toMatchObject({ status: "pending", successorSessionId: own.session.sessionId });
+			expect(await own.session.newSession()).toBe(true);
+			const unrelatedId = own.session.sessionId;
+			expect(unrelatedId).not.toBe(pending?.successorSessionId);
+			hold.release();
+			await expect(restart).rejects.toThrow("The session changed while restarting from audit");
+			expect(own.session.sessionId).toBe(unrelatedId);
+			assertNoRestartWrites(own.session);
+			if (!own.session.sessionFile) throw new Error("unrelated session file missing");
+			unrelatedFile = own.session.sessionFile;
+			await own.sessionManager.ensureOnDisk();
+			await own.sessionManager.flush();
+		} finally {
+			hold.release();
+			await Promise.allSettled([restart]);
+		}
+		expect(await liveSkills()).toEqual(["ralplan"]);
+		await own.session.dispose();
+		assertNoRestartWrites(await reopen(unrelatedFile));
+		await reopen(sourceFile);
+		expect(await soleRestartCleanupIntent(cwd, sourceId)).toBeUndefined();
+		expect(await liveSkills()).toEqual(["ralplan"]);
+	});
+
+	async function interruptWithStreamingTurn(hold: ReturnType<typeof holdAfterProvenance>): Promise<AgentSession> {
+		const providerEntered = Promise.withResolvers<void>();
+		const providerMayFinish = Promise.withResolvers<void>();
+		const mock = createMockModel({
+			handler: async () => {
+				providerEntered.resolve();
+				await providerMayFinish.promise;
+				return { content: ["The successor turn finished normally"] };
+			},
+		});
+		own.session.modelRegistry.authStorage.setRuntimeApiKey("anthropic", "fresh-audit-test-key");
+		own.session.agent.streamFn = mock.stream;
+		const restart = restartFromAuditArtifact(own.session, artifact);
+		let prompt: Promise<void> | undefined;
+		let successorFile: string;
+		try {
+			await Promise.race([hold.entered, restart]);
+			const successorId = own.session.sessionId;
+			if (!own.session.sessionFile) throw new Error("successor file missing");
+			successorFile = own.session.sessionFile;
+			expect(await soleRestartCleanupIntent(cwd, sourceId)).toMatchObject({
+				status: "pending",
+				successorSessionId: successorId,
+			});
+			prompt = own.session.prompt("Continue this separate turn");
+			await Promise.race([
+				providerEntered.promise,
+				prompt.then(() => {
+					throw new Error("turn returned before reaching the provider");
+				}),
+			]);
+			expect(own.session.isStreaming).toBe(true);
+			hold.release();
+			await expect(restart).rejects.toThrow("A response started streaming in the successor");
+			expect(own.session.sessionId).toBe(successorId);
+			expect(own.session.isStreaming).toBe(true);
+			providerMayFinish.resolve();
+			await prompt;
+			await own.session.waitForIdle();
+			assertNoRestartWrites(own.session);
+			await own.sessionManager.flush();
+			expect(await sessionFileText(successorFile)).toContain("The successor turn finished normally");
+		} finally {
+			providerMayFinish.resolve();
+			hold.release();
+			await Promise.allSettled([prompt, restart]);
+		}
+		await own.session.dispose();
+		const successor = await reopen(successorFile);
+		assertNoRestartWrites(successor);
+		await reopen(sourceFile);
+		expect(await soleRestartCleanupIntent(cwd, sourceId)).toBeUndefined();
+		expect(await liveSkills()).toEqual(["ralplan"]);
+		return successor;
+	}
+
+	it("refuses to seed a real turn started in the successor after provenance", async () => {
+		await interruptWithStreamingTurn(holdAfterProvenance());
+	});
+
+	it("does not publish the copied audit when a real turn starts during artifact reservation", async () => {
+		const entered = Promise.withResolvers<void>();
+		const proceed = Promise.withResolvers<void>();
+		const allocatePath = ArtifactManager.prototype.allocatePath;
+		let reservedFile: string | undefined;
+		vi.spyOn(ArtifactManager.prototype, "allocatePath").mockImplementation(async function (
+			this: ArtifactManager,
+			type,
+		) {
+			const reservation = await allocatePath.call(this, type);
+			if (type === FRESH_AUDIT_ARTIFACT_TYPE) {
+				reservedFile = path.join(this.dir, `${reservation.id}.${type}.log`);
+				entered.resolve();
+				await proceed.promise;
+			}
+			return reservation;
+		});
+		const successor = await interruptWithStreamingTurn({ entered: entered.promise, release: proceed.resolve });
+		expect(auditEntries(successor)).toEqual([]);
+		if (!reservedFile) throw new Error("the copied artifact was not reserved");
+		expect(fs.existsSync(reservedFile)).toBe(false);
+	});
+
+	it("keeps cleanup pending when a successful flush contains no durable seed", async () => {
+		// The genuine send appends to the live branch. Simulate ensureOnDisk silently doing nothing on
+		// the new session; without an assistant entry its real flush does not force-create the transcript.
+		const ensure = own.sessionManager.ensureOnDisk.bind(own.sessionManager);
+		vi.spyOn(own.sessionManager, "ensureOnDisk").mockImplementation(async () => {
+			if (own.session.sessionId === sourceId) await ensure();
+		});
+		await expect(restartFromAuditArtifact(own.session, artifact)).rejects.toThrow("Restart seed is not on disk");
+		const pending = await soleRestartCleanupIntent(cwd, sourceId);
+		if (!pending) throw new Error("pending intent missing");
+		expect(pending.status).toBe("pending");
+		expect(await seedIsDurable(pending)).toBe(false);
+		expect(cleanupEntries(own.session)).toEqual([]);
+		expect(await liveSkills()).toEqual(["ralplan"]);
+	});
+
+	it("does not write cleanup warnings or receipts in a session selected during cleanup", async () => {
+		const reached = Promise.withResolvers<void>();
+		const proceed = Promise.withResolvers<void>();
+		const complete = restartCleanupModule.completeRestartCleanup;
+		vi.spyOn(restartCleanupModule, "completeRestartCleanup").mockImplementation(async (...args) => {
+			reached.resolve();
+			await proceed.promise;
+			return complete(...args);
+		});
+		const restart = restartFromAuditArtifact(own.session, artifact);
+		try {
+			await Promise.race([reached.promise, restart]);
+			const intent = await soleRestartCleanupIntent(cwd, sourceId);
+			if (!intent) throw new Error("pending intent missing");
+			expect(await seedIsDurable(intent)).toBe(true);
+			// A new run in the source yields a real unconfirmed-cleanup warning.
+			await replaceSourceRun();
+			expect(await own.session.newSession()).toBe(true);
+			const unrelatedId = own.session.sessionId;
+			proceed.resolve();
+			await expect(restart).rejects.toThrow("The session changed while restarting from audit");
+			expect(own.session.sessionId).toBe(unrelatedId);
+			assertNoRestartWrites(own.session);
+			expect(await soleRestartCleanupIntent(cwd, sourceId)).toMatchObject({
+				status: "pending",
+				lastAttempt: { by: intent.successorSessionId, outcome: { failed: [{ kind: "unconfirmed" }] } },
+			});
+			expect(await liveSkills()).toEqual(["ralplan"]);
+		} finally {
+			proceed.resolve();
+			await Promise.allSettled([restart]);
+		}
+	});
+
+	it("recovers a committed restart alongside a numeric createdAt and other malformed records", async () => {
+		const committed = await restartAndLeaveCleanupPending();
+
+		const malformed = new Map<string, string>();
+		for (const patch of [
+			{ createdAt: 123 },
+			{ createdAt: "not a date" },
+			{ runs: [null] },
+			{ lastAttempt: { at: committed.createdAt, by: sourceId, outcome: { superseded: [], failed: [null] } } },
+		]) {
+			const seedId = newRestartSeedId();
+			malformed.set(
+				restartCleanupIntentPath(cwd, sourceId, seedId),
+				JSON.stringify({ ...committed, seedId, ...patch }),
+			);
+		}
+		malformed.set(
+			path.join(sessionStateDir(cwd, sourceId), "fresh-audit-restart-source.json"),
+			JSON.stringify({
+				version: 1,
+				kind: "fresh_audit_restart_source",
+				sourceSessionId: " ",
+				successorSessionId: sourceId,
+				seedId: newRestartSeedId(),
+			}),
+		);
+		for (const [file, text] of malformed) await Bun.write(file, text);
+
+		const recoveries = await recoverRestartCleanup(cwd, sourceId);
+		expect(recoveries).toHaveLength(malformed.size + 1);
+		for (const [file, text] of malformed) {
+			expect(recoveries).toContainEqual({
+				status: "failed",
+				location: file,
+				error: expect.stringContaining("is malformed"),
+			});
+			expect(await Bun.file(file).text()).toBe(text);
+		}
+		expect(recoveries).toContainEqual(expect.objectContaining({ status: "completed", intent: committed }));
+		expect(await readRestartCleanupIntent(cwd, sourceId, committed.seedId)).toMatchObject({ status: "complete" });
+		expect(await liveSkills()).toEqual([]);
+	});
+
+	it("retries a recovery warning on reopen rather than writing it to a newly selected session", async () => {
+		await restartAndLeaveCleanupPending();
+		await replaceSourceRun();
+		const deliveryReached = Promise.withResolvers<void>();
+		const releaseDelivery = Promise.withResolvers<void>();
+		const recover = restartCleanupModule.recoverRestartCleanup;
+		const hold = vi.spyOn(restartCleanupModule, "recoverRestartCleanup").mockImplementation((cwd, id, options) =>
+			recover(cwd, id, {
+				...options,
+				onUnresolved: async (intent, outcome) => {
+					if (id === sourceId) {
+						deliveryReached.resolve();
+						await releaseDelivery.promise;
+					}
+					await options?.onUnresolved?.(intent, outcome);
+				},
+			}),
+		);
+		// Open a real AgentSession without waiting for its constructor's deliberately held recovery.
+		const opening = new AgentSession({
+			agent: new Agent(),
+			sessionManager: await SessionManager.open(sourceFile),
+			settings: own.session.settings,
+			modelRegistry: own.session.modelRegistry,
+		});
+		reopened.push(() => opening.dispose());
+		try {
+			await Promise.race([deliveryReached.promise, opening.workflowGateToolRestoration]);
+			expect(await opening.newSession()).toBe(true);
+			const unrelated = opening.sessionId;
+			expect(unrelated).not.toBe(sourceId);
+			releaseDelivery.resolve();
+			await opening.workflowGateToolRestoration;
+			assertNoRestartWrites(opening);
+			expect(await soleRestartCleanupIntent(cwd, sourceId)).toMatchObject({
+				status: "pending",
+				lastAttempt: { by: sourceId, outcome: { failed: [{ kind: "unconfirmed" }] } },
+			});
+		} finally {
+			releaseDelivery.resolve();
+			await opening.workflowGateToolRestoration;
+			hold.mockRestore();
+		}
+		await opening.dispose();
+		const source = await reopen(sourceFile);
+		expect(await sessionFileText(source.sessionFile)).toContain(FRESH_AUDIT_RESTART_RECOVERY_WARNING_MESSAGE_TYPE);
+		expect(await soleRestartCleanupIntent(cwd, sourceId)).toMatchObject({ status: "complete" });
+		expect(await liveSkills()).toEqual(["ralplan"]);
+	});
+
+	it("rebuilds the seeded successor before showing a post-switch restart error", async () => {
+		setThemeInstance(await loadTestTheme());
+		const view = freshAuditCommandView(own, () => undefined);
+		vi.spyOn(restartCleanupModule, "completeRestartCleanup").mockRejectedValue(new Error("cleanup unavailable"));
+
+		await view.command.handleFreshAuditCommand(`restart ${artifact}`);
+
+		expect(own.session.sessionId).not.toBe(sourceId);
+		expect(await sessionFileText(own.session.sessionFile)).toContain(FRESH_AUDIT_RESTART_MESSAGE_TYPE);
+		expect(await liveSkills()).toEqual(["ralplan"]);
+		expect(view.chatContainer.clear).toHaveBeenCalledTimes(1);
+		expect(view.rebuildChatFromMessages).toHaveBeenCalledWith("replace-identity");
+		expect(view.showError).toHaveBeenCalledWith("Restart from audit failed: cleanup unavailable");
+		const [cleared] = view.chatContainer.clear.mock.invocationCallOrder;
+		const [rebuilt] = view.rebuildChatFromMessages.mock.invocationCallOrder;
+		const [reported] = view.showError.mock.invocationCallOrder;
+		expect(cleared).toBeLessThan(rebuilt);
+		expect(rebuilt).toBeLessThan(reported);
+	});
+
+	it("reports a finished restart as plain status if the TUI changes session while reloading todos", async () => {
+		setThemeInstance(await loadTestTheme());
+		const reloadEntered = Promise.withResolvers<void>();
+		const reloadFinished = Promise.withResolvers<void>();
+		const view = freshAuditCommandView(own, () => undefined);
+		view.reloadTodos.mockImplementation(async () => {
+			reloadEntered.resolve();
+			await reloadFinished.promise;
+		});
+		const command = view.command.handleFreshAuditCommand(`restart ${artifact}`);
+		try {
+			await Promise.race([reloadEntered.promise, command]);
+			const successorId = own.session.sessionId;
+			expect(successorId).not.toBe(sourceId);
+			expect(await soleRestartCleanupIntent(cwd, sourceId)).toMatchObject({
+				status: "complete",
+				successorSessionId: successorId,
+			});
+			expect(await own.session.newSession()).toBe(true);
+			reloadFinished.resolve();
+			await command;
+			expect(view.showError).not.toHaveBeenCalled();
+			expect(view.showStatus).toHaveBeenCalledWith(`Restarted from audit in session ${successorId}.`);
+			expect(view.rebuildChatFromMessages).not.toHaveBeenCalled();
+			expect(view.chatContainer.addChild).not.toHaveBeenCalled();
+			expect(view.showWarning).not.toHaveBeenCalled();
+			assertNoRestartWrites(own.session);
+		} finally {
+			reloadFinished.resolve();
+			await Promise.allSettled([command]);
+		}
+	});
+});
 
 describe("restart cleanup interrupted by a crash", () => {
 	let own: TestSessionContext;
@@ -2873,10 +3327,8 @@ describe("/fresh-audit through the real task executor", () => {
 		);
 
 		const result = await runFreshAudit(ctx.session, {
-			model: "anthropic/claude-sonnet-4-5",
 			resolveCritic: async () => forkAllowedCritic(),
-			// The test registry has no authenticated models; model routing is covered above, this test is
-			// about what the real executor hands the child session.
+			// This mocked child checks SDK options, not authenticated model routing.
 			runCritic: options =>
 				executorModule.runSubprocess({
 					...options,
@@ -2927,8 +3379,10 @@ describe("/fresh-audit through the real task executor", () => {
 		// Plugin, sub-skill, and extension tools are deactivated: only the allowlist stays active.
 		expect(activeToolSelections).toEqual([child.toolNames as string[]]);
 		expect(await guardToolCall(child.extensions, "read", { path: "/etc/passwd" })).toMatchObject({ block: true });
-		if (typeof child.systemPrompt !== "function") throw new Error("expected a composed system prompt");
-		const composed = child.systemPrompt(["DEFAULT_HEAD", "DEFAULT_TAIL"]).join("\n");
+		const compose = child.systemPrompt;
+		if (typeof compose !== "function") throw new Error("expected a composed system prompt");
+		expect(() => compose(["DEFAULT_HEAD"])).toThrow("An audit child cannot inherit a default system prompt.");
+		const composed = compose([]).join("\n");
 		expect(composed).toContain(PREMISE_AUDIT_SYSTEM_PROMPT.trim().split("\n")[0]);
 		const bundledCritic = getBundledAgent("critic");
 		const planReviewLine = bundledCritic?.systemPrompt
@@ -3061,5 +3515,499 @@ describe("/fresh-audit slash command", () => {
 		);
 		expect(result).toEqual({ consumed: true });
 		expect(outputs.join("\n")).toContain("Unknown option --bogus");
+	});
+});
+
+describe("fresh-audit publication and sharing", () => {
+	const provider = "fresh-audit-lifecycle-fixture";
+	const id = "fresh-audit-vision-fixture";
+	const qualified = `${provider}/${id}`;
+	const request = "Fix the chart renderer";
+	let ctx: TestSessionContext;
+	let registry: ModelRegistry;
+	let openSession: (sessionManager: SessionManager) => Promise<AgentSession>;
+	let beforeCriticReply: (() => Promise<void>) | undefined;
+	const mock = createMockModel({
+		provider,
+		id,
+		handler: async context => {
+			if (!context.tools?.some(tool => tool.name === "yield")) return { content: ["Acknowledged"] };
+			await beforeCriticReply?.();
+			return { content: [{ type: "toolCall", name: "yield", arguments: { result: { data: VERDICT } } }] };
+		},
+	});
+
+	const modelDefinition = {
+		id,
+		name: mock.name,
+		reasoning: mock.reasoning,
+		input: ["text", "image"] as Array<"text" | "image">,
+		cost: mock.cost,
+		contextWindow: mock.contextWindow,
+		maxTokens: mock.maxTokens,
+	};
+
+	beforeEach(async () => {
+		const temp = TempDir.createSync("@gjc-audit-lifecycle-");
+		const cwd = temp.path();
+		const auth = await AuthStorage.create(path.join(cwd, "auth.db"));
+		const settings = Settings.isolated({
+			"async.enabled": false,
+			"bash.autoBackground.enabled": false,
+			"startup.networkPrewarm": false,
+			"task.agentModelOverrides": { critic: qualified },
+		});
+		registry = new ModelRegistry(auth, path.join(cwd, "models.yml"), settings, { automaticRefresh: false });
+		registerCustomApi(provider, mock.stream, provider);
+		registry.registerProvider(provider, {
+			api: provider,
+			apiKey: "fresh-audit-test-key",
+			baseUrl: "https://fresh-audit-lifecycle.invalid/v1",
+			models: [modelDefinition],
+		});
+		const model = registry.find(provider, id);
+		if (!model) throw new Error("missing test model");
+		openSession = async sessionManager => {
+			const { session } = await sdkModule.createAgentSession({
+				cwd,
+				agentDir: cwd,
+				profileAuthority: "custom",
+				authStorage: auth,
+				modelRegistry: registry,
+				model,
+				settings,
+				sessionManager,
+				toolNames: [],
+				disableExtensionDiscovery: true,
+				enableLsp: false,
+				enableMCP: false,
+				skipPythonPreflight: true,
+			});
+			session.subscribe(() => {});
+			return session;
+		};
+		const sessionManager = SessionManager.create(cwd, SessionManager.managedDestination(cwd, cwd));
+		const session = await openSession(sessionManager);
+		auth.setRuntimeApiKey(provider, "fresh-audit-test-key");
+		ctx = {
+			session,
+			sessionManager,
+			tempDir: cwd,
+			cleanup: async () => {
+				await session.dispose();
+				unregisterCustomApis(provider);
+				for (const source of [`${provider}-second`, `${provider}-no-auth`, `${provider}-pin`]) {
+					registry.clearSourceRegistrations(source);
+				}
+				await registry.dispose();
+				auth.close();
+				temp.removeSync();
+			},
+		};
+	}, SESSION_HOOK_TIMEOUT_MS);
+
+	afterEach(async () => {
+		beforeCriticReply = undefined;
+		mock.reset();
+		vi.restoreAllMocks();
+		await ctx?.cleanup();
+	}, SESSION_HOOK_TIMEOUT_MS);
+
+	async function submit(withImage = false): Promise<void> {
+		await ctx.session.prompt(request, { ...(withImage ? { images: [IMAGE] } : {}) });
+		expect(
+			ctx.sessionManager.getBranch().some(entry => entry.type === "message" && entry.message.role === "user"),
+		).toBe(true);
+		mock.reset();
+	}
+
+	function files(): string[] {
+		const dir = ctx.sessionManager.getArtifactsDir();
+		return dir && fs.existsSync(dir) ? fs.readdirSync(dir).filter(name => /\.fresh-audit[^.]*\.log$/.test(name)) : [];
+	}
+
+	function noPublication(): void {
+		expect(files()).toEqual([]);
+		expect(auditEntries(ctx.session)).toEqual([]);
+	}
+
+	function firstWireContent() {
+		return mock.calls[0]?.context.messages.flatMap(message =>
+			message.role === "user" && Array.isArray(message.content) ? message.content : [],
+		);
+	}
+
+	function view(choose: (options: string[]) => string | undefined | Promise<string | undefined>) {
+		return freshAuditCommandView(ctx, choose);
+	}
+
+	it("refuses unknown, ambiguous, and unauthenticated destinations before dispatch", async () => {
+		await submit();
+		const noAuth = `${provider}-no-auth`;
+		const config = { api: provider, baseUrl: "https://fresh-audit-lifecycle.invalid/v1", models: [modelDefinition] };
+		registry.registerProvider(
+			noAuth,
+			{
+				...config,
+				oauth: {
+					name: "No auth fixture",
+					login: async () => {
+						throw new Error("unexpected login");
+					},
+				},
+			},
+			noAuth,
+		);
+		await expect(runFreshAudit(ctx.session, { model: "not-a-real-model-qa" })).rejects.toThrow(
+			"Unknown fresh audit model",
+		);
+		await expect(runFreshAudit(ctx.session, { model: id })).rejects.toThrow("Ambiguous fresh audit model");
+		await expect(runFreshAudit(ctx.session, { model: `${noAuth}/${id}` })).rejects.toThrow(
+			"no working authentication",
+		);
+		expect(mock.calls).toHaveLength(0);
+		noPublication();
+
+		const audit = await runFreshAudit(ctx.session, { model: qualified });
+		expect(mock.calls).toHaveLength(1);
+		expect((await loadFreshAuditRecord(ctx.session, audit.artifact)).model).toEqual({
+			requested: [qualified],
+			effective: qualified,
+		});
+	});
+
+	it("refuses a retargeted exact model when the audited catalog changes before child startup", async () => {
+		await submit();
+		const pinned = `${provider}-pin`;
+		const second = `${provider}-second`;
+		const route = "route:free";
+		const selector = `${pinned}/${route}`;
+		const config = {
+			api: provider,
+			apiKey: "fresh-audit-substitute-key",
+			baseUrl: "https://fresh-audit-lifecycle.invalid/v1",
+		};
+		registry.registerProvider(pinned, { ...config, models: [{ ...modelDefinition, id: route }] }, pinned);
+		registry.registerProvider(second, { ...config, models: [{ ...modelDefinition, id: selector }] }, second);
+		await expect(
+			runFreshAudit(ctx.session, {
+				model: selector,
+				resolveCritic: async () => {
+					// The normal resolver can treat route-suffix ids as bare catalog ids.
+					registry.clearSourceRegistrations(pinned);
+					return forkAllowedCritic();
+				},
+			}),
+		).rejects.toThrow("refusing to substitute it");
+		expect(mock.calls).toHaveLength(0);
+		noPublication();
+	});
+
+	it("does not promote an explicitly pinned audit to a different model on context overflow", async () => {
+		await submit();
+		const second = `${provider}-second`;
+		const target = `${second}/${id}`;
+		const alternate = createMockModel({
+			provider: second,
+			id,
+			handler: { content: [{ type: "toolCall", name: "yield", arguments: { result: { data: VERDICT } } }] },
+		});
+		const config = { apiKey: "fresh-audit-overflow-key", baseUrl: "https://fresh-audit-lifecycle.invalid/v1" };
+		registry.registerProvider(provider, {
+			...config,
+			api: provider,
+			models: [{ ...modelDefinition, contextPromotionTarget: target }],
+		});
+		registry.registerProvider(
+			second,
+			{
+				...config,
+				api: second,
+				models: [{ ...modelDefinition, contextWindow: 2 * modelDefinition.contextWindow }],
+				streamSimple: alternate.stream,
+			},
+			second,
+		);
+		ctx.session.settings.set("contextPromotion.enabled", true);
+		const overflow = { throw: "context_length_exceeded: Your input exceeds the context window of this model." };
+		mock.push(overflow);
+		const pinned = await runFreshAudit(ctx.session, { model: qualified });
+		expect(mock.calls.length).toBeGreaterThan(1);
+		expect(alternate.calls).toHaveLength(0);
+		expect(pinned.record.model.effective).toBe(qualified);
+
+		mock.push(overflow);
+		const promoted = await runFreshAudit(ctx.session);
+		expect(alternate.calls).toHaveLength(1);
+		expect(promoted.record.model.effective).toBe(target);
+	});
+
+	it("keeps request artifacts private during a critic stream and discards them on cancellation", async () => {
+		await submit(true);
+		const entered = Promise.withResolvers<void>();
+		const resume = Promise.withResolvers<void>();
+		const abort = new AbortController();
+		beforeCriticReply = async () => {
+			entered.resolve();
+			await resume.promise;
+		};
+		const running = runFreshAudit(ctx.session, { signal: abort.signal });
+		try {
+			await Promise.race([entered.promise, running]);
+			expect(firstWireContent()).toContainEqual(IMAGE);
+			noPublication();
+			abort.abort();
+		} finally {
+			resume.resolve();
+			await expect(running).rejects.toThrow("Fresh audit cancelled");
+		}
+		noPublication();
+	});
+
+	it("does not persist a multimodal audit cancelled during real child disposal after yield", async () => {
+		await submit(true);
+		const abort = new AbortController();
+		const dispose = AgentSession.prototype.dispose;
+		const now = vi.fn(() => new Date());
+		let result: SingleResult | undefined;
+		vi.spyOn(AgentSession.prototype, "dispose").mockImplementation(async function (this: AgentSession) {
+			if (this !== ctx.session) abort.abort();
+			return dispose.call(this);
+		});
+		await expect(
+			runFreshAudit(ctx.session, {
+				signal: abort.signal,
+				now,
+				runCritic: async options => {
+					result = await executorModule.runSubprocess(options);
+					return result;
+				},
+			}),
+		).rejects.toThrow("Fresh audit cancelled");
+		expect(result).toMatchObject({ exitCode: 0, aborted: false, extractedToolData: { yield: expect.any(Array) } });
+		expect(JSON.parse(result!.output)).toEqual(VERDICT);
+		expect(now).not.toHaveBeenCalled();
+		noPublication();
+	});
+
+	it("leaves no orphan artifacts on a sibling switch at the real record allocation boundary", async () => {
+		await submit();
+		const parent = ctx.sessionManager.getLeafId()!;
+		await submit(true);
+		const audited = ctx.sessionManager.getLeafId()!;
+		ctx.sessionManager.branch(parent);
+		const sibling = ctx.sessionManager.appendMessage(userMsg("Sibling branch"));
+		ctx.sessionManager.branch(audited);
+		const allocate = ArtifactManager.prototype.allocatePath;
+		vi.spyOn(ArtifactManager.prototype, "allocatePath").mockImplementation(async function (
+			this: ArtifactManager,
+			type,
+		) {
+			const reservation = await allocate.call(this, type);
+			if (type === "fresh-audit") ctx.sessionManager.branch(sibling);
+			return reservation;
+		});
+		await expect(runFreshAudit(ctx.session)).rejects.toThrow("moved to another branch");
+		expect(ctx.sessionManager.getLeafId()).toBe(sibling);
+		noPublication();
+	});
+
+	it("honors cancellation at the real record allocation boundary after successful critic execution", async () => {
+		await submit(true);
+		const abort = new AbortController();
+		const allocate = ArtifactManager.prototype.allocatePath;
+		vi.spyOn(ArtifactManager.prototype, "allocatePath").mockImplementation(async function (
+			this: ArtifactManager,
+			type,
+		) {
+			const reservation = await allocate.call(this, type);
+			if (type === "fresh-audit") abort.abort();
+			return reservation;
+		});
+		await expect(runFreshAudit(ctx.session, { signal: abort.signal })).rejects.toThrow("Fresh audit cancelled");
+		expect(mock.calls).toHaveLength(1);
+		noPublication();
+	});
+
+	it("refuses a concurrent SDK audit and TUI command without disturbing Escape or the prior chain", async () => {
+		await submit();
+		setThemeInstance(await loadTestTheme());
+		const entered = Promise.withResolvers<void>();
+		const resume = Promise.withResolvers<void>();
+		beforeCriticReply = async () => {
+			entered.resolve();
+			await resume.promise;
+		};
+		const tui = view(() => "Continue without sharing");
+		const originalEscape = tui.editor.onEscape;
+		const first = tui.command.handleFreshAuditCommand("");
+		try {
+			await Promise.race([entered.promise, first]);
+			const auditEscape = tui.editor.onEscape;
+			expect(auditEscape).not.toBe(originalEscape);
+			beforeCriticReply = undefined;
+			await expect(runFreshAudit(ctx.session)).rejects.toThrow("already running");
+			await tui.command.handleFreshAuditCommand("");
+			expect(tui.showWarning).toHaveBeenCalledWith(expect.stringContaining("already running"));
+			expect(tui.editor.onEscape).toBe(auditEscape);
+		} finally {
+			resume.resolve();
+			await first;
+		}
+		expect(tui.editor.onEscape).toBe(originalEscape);
+		const [prior] = auditEntries(ctx.session);
+		const second = await runFreshAudit(ctx.session);
+		expect(second.record.priorAudit?.artifact).toBe(prior.artifact);
+		expect(second.record.model.effective).toBe(qualified);
+		expect(mock.calls).toHaveLength(2);
+	});
+
+	it("refuses a blocked request image before dispatch but delivers it when the policy permits", async () => {
+		await submit(true);
+		ctx.session.settings.set("images.blockImages", true);
+		await expect(runFreshAudit(ctx.session)).rejects.toThrow("images.blockImages");
+		expect(mock.calls).toHaveLength(0);
+		noPublication();
+		ctx.session.settings.set("images.blockImages", false);
+		const audit = await runFreshAudit(ctx.session);
+		expect(firstWireContent()).toContainEqual(IMAGE);
+		expect(audit.record.bundle.userRequests.entries[0].images).toHaveLength(1);
+		expect(files()).toHaveLength(2);
+	});
+
+	it("refuses to restart an in-memory audit without switching or retiring its live run", async () => {
+		const cwd = ctx.tempDir;
+		const sessionManager = SessionManager.inMemory(cwd);
+		const session = await openSession(sessionManager);
+		try {
+			await session.prompt(request);
+			setThemeInstance(await loadTestTheme());
+			const sourceId = sessionManager.getSessionId();
+			expect(session.sessionFile).toBeUndefined();
+			expect((await runNativeRalplanCommand(["--session-id", sourceId, "a plan"], cwd)).status).toBe(0);
+			const liveSkills = async () => listActiveSkills(await readVisibleSkillActiveState(cwd, sourceId));
+			const activeBefore = await liveSkills();
+			expect(activeBefore).toEqual([expect.objectContaining({ skill: "ralplan" })]);
+
+			const tui = freshAuditCommandView({ session, sessionManager }, () => "Continue without sharing");
+			await tui.command.handleFreshAuditCommand("");
+			expect(tui.showError).not.toHaveBeenCalled();
+			const [{ artifact }] = auditEntries(session);
+			const record = await loadFreshAuditRecord(session, artifact);
+			const branch = sessionManager.getBranch();
+			const newSession = vi.spyOn(session, "newSession");
+			const refusal = "Restart from audit needs a saved session; this session is not persisted.";
+			await expect(sdkModule.restartFromAudit(session, record, artifact)).rejects.toThrow(refusal);
+			await expect(sdkModule.restartFromAuditArtifact(session, artifact)).rejects.toThrow(refusal);
+			await tui.command.handleFreshAuditCommand(`restart ${artifact}`);
+			expect(tui.showError).toHaveBeenCalledWith(`Restart from audit failed: ${refusal}`);
+			expect(tui.chatContainer.clear).not.toHaveBeenCalled();
+			expect(tui.rebuildChatFromMessages).not.toHaveBeenCalled();
+			expect(newSession).not.toHaveBeenCalled();
+			expect(sessionManager.getSessionId()).toBe(sourceId);
+			expect(sessionManager.getBranch()).toEqual(branch);
+			expect(await soleRestartCleanupIntent(cwd, sourceId)).toBeUndefined();
+			expect(await liveSkills()).toEqual(activeBefore);
+			expect(tui.showHookSelector).toHaveBeenCalledWith(expect.stringContaining("REJECT"), [
+				"Continue here with the audit shared with the agent",
+				"Continue without sharing",
+			]);
+			expect(tui.showStatus).toHaveBeenCalledWith(`Fresh audit saved to ${artifact}.`);
+		} finally {
+			await session.dispose();
+		}
+	});
+
+	it("shares only by explicit choice, displays the verdict, and excludes it from the next audit evidence", async () => {
+		await submit();
+		setThemeInstance(await loadTestTheme());
+		const tui = view(options => options[0]);
+		await tui.command.handleFreshAuditCommand("");
+		expect(tui.showError).not.toHaveBeenCalled();
+		expect(tui.showHookSelector).toHaveBeenCalledWith(expect.stringContaining("REJECT"), [
+			"Continue here with the audit shared with the agent",
+			"Restart from audit (new clean session)",
+			"Continue without sharing",
+		]);
+		const [prior] = auditEntries(ctx.session);
+		const shared = ctx.sessionManager
+			.getBranch()
+			.find(entry => entry.type === "custom_message" && entry.customType === FRESH_AUDIT_SHARED_MESSAGE_TYPE);
+		expect(shared).toMatchObject({
+			content: expect.stringContaining(prior.artifact),
+			display: true,
+			attribution: "user",
+		});
+		await ctx.sessionManager.flush();
+		expect(await sessionFileText(ctx.session.sessionFile)).toContain(FRESH_AUDIT_SHARED_MESSAGE_TYPE);
+		expect(tui.rebuildChatFromMessages).toHaveBeenCalledWith("reconcile-same-transcript");
+		expect(mock.calls).toHaveLength(1);
+
+		await ctx.session.prompt("Apply the suggested fix");
+		const wire = JSON.stringify(mock.calls.at(-1)?.context.messages);
+		for (const text of [
+			VERDICT.verdict,
+			VERDICT.premise_assessment,
+			...VERDICT.hidden_assumptions,
+			...VERDICT.goal_mismatches,
+			VERDICT.alternative_strategy,
+			prior.artifact,
+		]) {
+			expect(wire).toContain(text);
+		}
+		const next = await runFreshAudit(ctx.session);
+		expect(next.record.bundle.userRequests.entries.map(entry => entry.text)).toEqual([
+			request,
+			"Apply the suggested fix",
+		]);
+		expect(next.record.priorAudit?.artifact).toBe(prior.artifact);
+	});
+
+	it("leaves the next model turn untouched when continuing without sharing", async () => {
+		await submit();
+		setThemeInstance(await loadTestTheme());
+		const tui = view(options => options[2]);
+		const messages = [...ctx.session.messages];
+		await tui.command.handleFreshAuditCommand("");
+		expect(tui.showError).not.toHaveBeenCalled();
+		expect(auditEntries(ctx.session)).toHaveLength(1);
+		expect(ctx.session.messages).toEqual(messages);
+		await ctx.session.prompt("Continue normally");
+		expect(JSON.stringify(mock.calls.at(-1)?.context.messages)).not.toContain(VERDICT.premise_assessment);
+	});
+
+	it("refuses to share a saved audit after the selector leaves its audited branch", async () => {
+		await submit();
+		setThemeInstance(await loadTestTheme());
+		const sourceLeaf = ctx.sessionManager.getLeafId()!;
+		const tui = view(options => {
+			ctx.sessionManager.branch(sourceLeaf);
+			return options[0];
+		});
+		await tui.command.handleFreshAuditCommand("");
+		expect(tui.showError).toHaveBeenCalledWith(expect.stringContaining("audited branch"));
+		expect(tui.rebuildChatFromMessages).not.toHaveBeenCalled();
+		expect(files()).toHaveLength(1);
+		await ctx.session.prompt("Continue here");
+		expect(JSON.stringify(mock.calls.at(-1)?.context.messages)).not.toContain(VERDICT.premise_assessment);
+	});
+
+	it("lets only the successor restart seed carry the verdict on the clean-session choice", async () => {
+		await submit();
+		setThemeInstance(await loadTestTheme());
+		const tui = view(options => options[1]);
+		const sourceId = ctx.sessionManager.getSessionId();
+		const sourceFile = ctx.session.sessionFile;
+		await tui.command.handleFreshAuditCommand("");
+		expect(tui.showError).not.toHaveBeenCalled();
+		expect(ctx.sessionManager.getSessionId()).not.toBe(sourceId);
+		expect(await sessionFileText(sourceFile)).not.toContain(FRESH_AUDIT_SHARED_MESSAGE_TYPE);
+		expect(
+			ctx.sessionManager
+				.getBranch()
+				.filter(entry => entry.type === "custom_message")
+				.map(entry => entry.customType),
+		).toEqual([FRESH_AUDIT_RESTART_MESSAGE_TYPE]);
+		expect(mock.calls).toHaveLength(1);
 	});
 });

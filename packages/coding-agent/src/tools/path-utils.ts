@@ -666,43 +666,36 @@ export async function partitionExistingPaths(
 	return { valid, missing };
 }
 
-export function resolveReadPath(filePath: string, cwd: string): string {
-	const resolved = resolveToCwd(filePath, cwd);
+function* readPathAlternates(resolved: string): IterableIterator<string> {
 	const shellEscapedVariant = tryShellEscapedPath(resolved);
 	const baseCandidates = shellEscapedVariant !== resolved ? [resolved, shellEscapedVariant] : [resolved];
-
-	for (const baseCandidate of baseCandidates) {
-		if (fileExists(baseCandidate)) {
-			return baseCandidate;
-		}
-	}
+	if (shellEscapedVariant !== resolved) yield shellEscapedVariant;
 
 	for (const baseCandidate of baseCandidates) {
 		// Try macOS AM/PM variant (narrow no-break space before AM/PM)
 		const amPmVariant = tryMacOSScreenshotPath(baseCandidate);
-		if (amPmVariant !== baseCandidate && fileExists(amPmVariant)) {
-			return amPmVariant;
-		}
+		if (amPmVariant !== baseCandidate) yield amPmVariant;
 
 		// Try NFD variant (macOS stores filenames in NFD form)
 		const nfdVariant = tryNFDVariant(baseCandidate);
-		if (nfdVariant !== baseCandidate && fileExists(nfdVariant)) {
-			return nfdVariant;
-		}
+		if (nfdVariant !== baseCandidate) yield nfdVariant;
 
 		// Try curly quote variant (macOS uses U+2019 in screenshot names)
 		const curlyVariant = tryCurlyQuoteVariant(baseCandidate);
-		if (curlyVariant !== baseCandidate && fileExists(curlyVariant)) {
-			return curlyVariant;
-		}
+		if (curlyVariant !== baseCandidate) yield curlyVariant;
 
 		// Try combined NFD + curly quote (for French macOS screenshots like "Capture d'écran")
 		const nfdCurlyVariant = tryCurlyQuoteVariant(nfdVariant);
-		if (nfdCurlyVariant !== baseCandidate && fileExists(nfdCurlyVariant)) {
-			return nfdCurlyVariant;
-		}
+		if (nfdCurlyVariant !== baseCandidate) yield nfdCurlyVariant;
 	}
+}
 
+export function resolveReadPath(filePath: string, cwd: string): string {
+	const resolved = resolveToCwd(filePath, cwd);
+	if (fileExists(resolved)) return resolved;
+	for (const alternate of readPathAlternates(resolved)) {
+		if (fileExists(alternate)) return alternate;
+	}
 	return resolved;
 }
 

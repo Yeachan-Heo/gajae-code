@@ -2,18 +2,19 @@ import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { ToolCallBlockedError } from "@gajae-code/agent-core";
+import { zipSync } from "fflate";
 import { Settings } from "../../src/config/settings";
 import { ExtensionRuntime, loadExtensionFromFactory } from "../../src/extensibility/extensions/loader";
 import { ExtensionRunner } from "../../src/extensibility/extensions/runner";
 import type { ExtensionAPI, ToolCallEvent, ToolCallEventResult } from "../../src/extensibility/extensions/types";
 import { ExtensionToolWrapper } from "../../src/extensibility/extensions/wrapper";
-import { Type } from "../../src/extensibility/typebox";
 import { checkFreshAuditToolCall, freshAuditWorkspaceGuard } from "../../src/fresh-audit/workspace-guard";
 import { SessionManager } from "../../src/session/session-manager";
-import { FindTool } from "../../src/tools/find";
+import { FindTool, type FindToolDetails } from "../../src/tools/find";
 import type { ToolSession } from "../../src/tools/index";
-import { ReadTool } from "../../src/tools/read";
-import { SearchTool } from "../../src/tools/search";
+import { ReadTool, type ReadToolDetails } from "../../src/tools/read";
+import { SearchTool, type SearchToolDetails } from "../../src/tools/search";
 import { EventBus } from "../../src/utils/event-bus";
 
 const canSymlink = (() => {
@@ -55,6 +56,18 @@ afterEach(() => {
 	fs.rmSync(base, { recursive: true, force: true });
 });
 
+function toolSession(cwd: string, skipIgnoreFiles = true): ToolSession {
+	return {
+		cwd,
+		hasUI: false,
+		getSessionFile: () => null,
+		getSessionSpawns: () => "*",
+		settings: Settings.isolated({ "search.contextBefore": 0, "search.contextAfter": 0 }),
+		findSkipsSymlinks: true,
+		skipIgnoreFiles,
+	} as ToolSession;
+}
+
 async function findPaths(cwd: string, skipSymlinks: boolean, limit?: number): Promise<string[]> {
 	const tool = new FindTool({ cwd, findSkipsSymlinks: skipSymlinks } as unknown as ToolSession);
 	const result = await tool.execute("find", { paths: ["**/*"], ...(limit ? { limit } : {}) });
@@ -88,23 +101,14 @@ describe("the audit's recursive find, search, and read", () => {
 		}
 		fs.mkdirSync(path.join(root, ".git"));
 	}
-	function session(skipIgnoreFiles: boolean): ToolSession {
-		return {
-			cwd: root,
-			hasUI: false,
-			getSessionFile: () => null,
-			getSessionSpawns: () => "*",
-			settings: Settings.isolated({ "search.contextBefore": 0, "search.contextAfter": 0 }),
-			findSkipsSymlinks: true,
-			skipIgnoreFiles,
-		} as ToolSession;
-	}
 	async function found(skipIgnoreFiles: boolean): Promise<string[]> {
-		const result = await new FindTool(session(skipIgnoreFiles)).execute("find", { paths: ["src/**/*.txt"] });
+		const result = await new FindTool(toolSession(root, skipIgnoreFiles)).execute("find", {
+			paths: ["src/**/*.txt"],
+		});
 		return (result.details?.files ?? []).map(file => file.replaceAll("\\", "/"));
 	}
 	async function searched(skipIgnoreFiles: boolean): Promise<string> {
-		const result = await new SearchTool(session(skipIgnoreFiles)).execute("search", {
+		const result = await new SearchTool(toolSession(root, skipIgnoreFiles)).execute("search", {
 			pattern: "needle",
 			paths: ["src"],
 			// The model asks for ignore rules explicitly; the audit session overrides it.
@@ -122,16 +126,15 @@ describe("the audit's recursive find, search, and read", () => {
 		expect(await searched(true)).toContain("hidden.txt");
 	});
 
-	// `read` of a missing path falls back to a workspace-wide suffix match, a walk that applies
-	// ignore files. The guard lets a missing path through when one of its `:` prefixes exists
-	// (`src/a.ts:deep/note.txt`), so the audit session's `read` must have no such fallback.
+	// A missing read normally tries a workspace-wide suffix match, which applies ignore files.
+	// Both the guard and the audit tool must refuse the missing literal.
 	it.skipIf(!canSymlink)("read makes no suffix-match walk for a missing path", async () => {
 		linkIgnoreFiles();
 		fs.mkdirSync(path.join(root, "src", "deep"));
 		fs.writeFileSync(path.join(root, "src", "deep", "note.txt"), "found by suffix\n");
-		expect(checkFreshAuditToolCall("read", { path: "src/a.ts:deep/note.txt" }, root)).toBeUndefined();
+		expect(checkFreshAuditToolCall("read", { path: "src/a.ts:deep/note.txt" }, root)).toContain("does not exist");
 		const read = (skipIgnoreFiles: boolean, target: string) =>
-			new ReadTool(session(skipIgnoreFiles)).execute("read", { path: target });
+			new ReadTool(toolSession(root, skipIgnoreFiles)).execute("read", { path: target });
 		const text = (result: Awaited<ReturnType<typeof read>>) =>
 			result.content.map(part => (part.type === "text" ? part.text : "")).join("");
 		// Outside the audit the fallback walks the workspace and resolves the suffix.
@@ -149,7 +152,6 @@ describe("checkFreshAuditToolCall", () => {
 		expect(checkFreshAuditToolCall("search", { pattern: "a", paths: ["src", "src/**/*.ts"] }, root)).toBeUndefined();
 		expect(checkFreshAuditToolCall("search", { pattern: "a" }, root)).toBeUndefined();
 		expect(checkFreshAuditToolCall("find", { paths: ["src/**/*.ts"] }, root)).toBeUndefined();
-		expect(checkFreshAuditToolCall("ast_grep", { pat: "x", paths: ["src/a.ts"] }, root)).toBeUndefined();
 	});
 
 	it("refuses absolute, parent, home, and URL reads outside the workspace", () => {
@@ -256,34 +258,13 @@ describe("checkFreshAuditToolCall", () => {
 		);
 	});
 
-	it.skipIf(!canSymlink)(
-		"checks the path read actually opens, and refuses missing paths instead of fuzzy-matching them",
-		() => {
-			// `read` retries a missing literal shell-unescaped; the unescaped name is a symlink out.
-			expect(checkFreshAuditToolCall("read", { path: "docs\\ \\(old\\)/secret.txt" }, root)).toContain(
-				"outside the audited workspace",
-			);
-			expect(checkFreshAuditToolCall("read", { path: "src/missing-yet.ts" }, root)).toContain("does not exist");
-			expect(checkFreshAuditToolCall("read", { path: "secret.txt" }, root)).toContain("does not exist");
-		},
-	);
-
-	it.skipIf(!canSymlink)("normalizes find separators before confining glob roots", () => {
-		for (const pattern of ["escape\\*.txt", "..\\outside\\*.txt"]) {
-			expect(checkFreshAuditToolCall("find", { paths: [pattern] }, root)).toContain("outside the audited workspace");
-		}
-		expect(checkFreshAuditToolCall("find", { paths: ['  "src\\**\\*.ts"  '] }, root)).toBeUndefined();
-	});
-
-	it.skipIf(!canSymlink)("confines search glob roots with backslash separators", () => {
-		expect(checkFreshAuditToolCall("search", { pattern: "a", paths: ["src\\**\\*.ts"] }, root)).toBeUndefined();
-		expect(checkFreshAuditToolCall("search", { pattern: "a", paths: ["escape\\*.txt"] }, root)).toContain(
-			"outside the audited workspace",
-		);
+	it("refuses missing paths instead of fuzzy-matching them", () => {
+		expect(checkFreshAuditToolCall("read", { path: "src/missing-yet.ts" }, root)).toContain("does not exist");
+		expect(checkFreshAuditToolCall("read", { path: "secret.txt" }, root)).toContain("does not exist");
 	});
 
 	it("refuses a glob with a parent component, and allows dots inside a name", () => {
-		for (const glob of ["src/*/../*.ts", "src/**/..", "src/*\\..\\*.ts", "src/{..,x}/*.ts"]) {
+		for (const glob of ["src/*/../*.ts", "src/**/..", "src/{..,x}/*.ts"]) {
 			for (const [tool, input] of [
 				["find", { paths: [glob] }],
 				["search", { pattern: "x", paths: [glob] }],
@@ -338,34 +319,236 @@ describe("freshAuditWorkspaceGuard", () => {
 });
 
 describe("freshAuditWorkspaceGuard through the extension runner", () => {
-	it("stops an escaping read before the tool runs and lets a workspace read through", async () => {
+	async function guardedTools(cwd = root, artifactsDir?: string) {
 		const runtime = new ExtensionRuntime();
 		const extension = await loadExtensionFromFactory(
-			freshAuditWorkspaceGuard(root),
-			root,
+			freshAuditWorkspaceGuard(cwd),
+			cwd,
 			new EventBus(),
 			runtime,
 			"<inline-0>",
 		);
-		const runner = new ExtensionRunner([extension], runtime, root, SessionManager.inMemory(), {} as never);
-		const opened: string[] = [];
-		const read = new ExtensionToolWrapper(
-			{
-				name: "read",
-				label: "Read",
-				description: "Read a file",
-				parameters: Type.Object({ path: Type.String() }),
-				execute: async (_id: string, params: { path: unknown }) => {
-					opened.push(String(params.path));
-					return { content: [{ type: "text" as const, text: "ok" }] };
-				},
-			},
-			runner,
-		);
-		await expect(read.execute("call-1", { path: path.join(outside, "secret.txt") })).rejects.toThrow(
-			"outside the audited workspace",
-		);
-		await expect(read.execute("call-2", { path: "src/a.ts" })).resolves.toBeDefined();
-		expect(opened).toEqual(["src/a.ts"]);
+		const runner = new ExtensionRunner([extension], runtime, cwd, SessionManager.inMemory(), {} as never);
+		const session = { ...toolSession(cwd), getArtifactsDir: () => artifactsDir ?? null };
+		return {
+			read: new ExtensionToolWrapper<ReadTool["parameters"], ReadToolDetails>(new ReadTool(session), runner),
+			search: new ExtensionToolWrapper<SearchTool["parameters"], SearchToolDetails>(new SearchTool(session), runner),
+			find: new ExtensionToolWrapper<FindTool["parameters"], FindToolDetails>(new FindTool(session), runner),
+		};
+	}
+
+	async function withoutPathProbes(cwd: string, check: () => Promise<void>, literal?: string): Promise<void> {
+		// Disarm calls that would follow links, so even a failing test cannot touch the outside fixture.
+		const unexpectedProbe = () => {
+			throw new Error("unexpected filesystem probe");
+		};
+		const accessSync = fs.accessSync;
+		const access = spyOn(fs, "accessSync").mockImplementation((target, mode) => {
+			if (target !== literal) unexpectedProbe();
+			accessSync(target, mode);
+		});
+		const probes = [
+			spyOn(fs, "existsSync").mockImplementation(unexpectedProbe),
+			spyOn(fs, "statSync").mockImplementation(unexpectedProbe),
+			spyOn(fs, "openSync").mockImplementation(unexpectedProbe),
+			spyOn(fs.promises, "stat").mockImplementation(unexpectedProbe),
+			spyOn(fs.promises, "readFile").mockImplementation(unexpectedProbe),
+			spyOn(fs.promises, "open").mockImplementation(unexpectedProbe),
+			spyOn(Bun, "file").mockImplementation(unexpectedProbe),
+		];
+		const lstat = spyOn(fs, "lstatSync");
+		try {
+			await check();
+			for (const probe of probes) expect(probe).not.toHaveBeenCalled();
+			expect(access.mock.calls.map(([target]) => target).filter(target => target !== literal)).toEqual([]);
+			// lstat may verify the workspace itself or walk the literal, but never an alternate spelling.
+			const scope = literal === undefined ? cwd : path.resolve(literal);
+			const targets = lstat.mock.calls.map(([target]) => String(target));
+			expect(targets.filter(target => !`${scope}${path.sep}`.startsWith(`${target}${path.sep}`))).toEqual([]);
+		} finally {
+			access.mockRestore();
+			lstat.mockRestore();
+			for (const probe of probes) probe.mockRestore();
+		}
+	}
+
+	it("reads exact paths and selectors and keeps a partial paths array within the workspace", async () => {
+		const { read, search, find } = await guardedTools();
+		const text = (result: { content: { type: string; text?: string }[] }) =>
+			result.content.map(part => part.text ?? "").join("");
+		for (const file of ["src/a.ts", "src/a.ts:1:raw", path.join(root, "src", "a.ts")]) {
+			expect(text(await read.execute("read", { path: file }))).toContain("export const a = 1;");
+		}
+		await expect(read.execute("read", { path: "src/missing.ts:1" })).rejects.toBeInstanceOf(ToolCallBlockedError);
+		const paths = ["not-present", "src/**/*.ts"];
+		expect(text(await search.execute("search", { pattern: "export const", paths }))).toContain("a.ts");
+		expect(text(await search.execute("search", { pattern: "export const" }))).toContain("a.ts");
+		const found = await find.execute("find", { paths });
+		expect(found.details?.files).toEqual(["src/a.ts"]);
+		expect(found.details?.missingPaths).toEqual(["not-present"]);
 	});
+
+	it.skipIf(!canSymlink || process.platform === "win32")(
+		"refuses leading- and trailing-space links without probing either spelling",
+		async () => {
+			const { read, search } = await guardedTools();
+			fs.writeFileSync(path.join(root, "notes.txt"), "workspace content\n");
+			const names = [" notes.txt", "notes.txt "];
+			for (const name of names) fs.symlinkSync(path.join(outside, "secret.txt"), path.join(root, name));
+			await withoutPathProbes(root, async () => {
+				for (const name of names) {
+					await expect(read.execute("read", { path: name })).rejects.toThrow("use a literal workspace path");
+					await expect(search.execute("search", { pattern: "notes", paths: [name] })).rejects.toThrow(
+						"use a literal workspace path",
+					);
+				}
+			});
+		},
+	);
+
+	it.skipIf(!canSymlink)("refuses archive selectors before probing alternate archive spellings", async () => {
+		const { read, search } = await guardedTools();
+		const archive = zipSync({ "sample.txt": new TextEncoder().encode("fixture contents\n") });
+		const archivePath = path.join(outside, "sample.zip");
+		fs.writeFileSync(archivePath, archive);
+		fs.writeFileSync(path.join(root, "src", "ordinary.zip"), archive);
+		fs.symlinkSync(archivePath, path.join(root, "it’s.zip"));
+		const listing = await read.execute("read", { path: "src/ordinary.zip" });
+		expect(listing.content).toContainEqual(expect.objectContaining({ text: expect.stringContaining("sample.txt") }));
+		await withoutPathProbes(root, async () => {
+			for (const selector of ["it's.zip:sample.txt", "src/ordinary.zip:"]) {
+				await expect(search.execute("search", { pattern: "sample", paths: [selector, "src"] })).rejects.toThrow(
+					"archive member selectors",
+				);
+				await expect(read.execute("read", { path: selector })).rejects.toThrow("archive member selectors");
+			}
+		});
+	});
+
+	it.skipIf(!canSymlink || process.platform === "win32")(
+		"refuses shell-escaped alternate reads whether the outside target exists or is missing",
+		async () => {
+			const { read } = await guardedTools();
+			const target = "docs\\ \\(old\\)/secret.txt";
+			const literal = path.join(root, target);
+			const denied = async () => {
+				await expect(read.execute("read", { path: target })).rejects.toThrow("does not exist");
+			};
+			await withoutPathProbes(root, denied, literal);
+			fs.unlinkSync(path.join(outside, "secret.txt"));
+			await withoutPathProbes(root, denied, literal);
+		},
+	);
+
+	it("reads existing Unicode and apostrophe paths in a Unicode and apostrophe workspace", async () => {
+		const cwd = path.join(base, "문서 Joe's", "repo");
+		fs.mkdirSync(cwd, { recursive: true });
+		const { read } = await guardedTools(cwd);
+		for (const [name, content] of [
+			["café.txt", "Cafe text"],
+			["기획서.md", "Project plan"],
+			["it's.md", "Apostrophe text"],
+		]) {
+			fs.writeFileSync(path.join(cwd, name), `${content}\n`);
+			const result = await read.execute("read", { path: name });
+			expect(result.content).toContainEqual(expect.objectContaining({ text: expect.stringContaining(content) }));
+		}
+	});
+
+	it("refuses missing literal reads without probing an existing alternate", async () => {
+		const { read, search, find } = await guardedTools();
+		const target = "src/it's.md";
+		fs.writeFileSync(path.join(root, "src", "it’s.md"), "export const alternate = 1;\n");
+		const fallback = await new ReadTool(toolSession(root)).execute("read", { path: target });
+		expect(fallback.content).toContainEqual(
+			expect.objectContaining({ text: expect.stringContaining("export const alternate") }),
+		);
+		await withoutPathProbes(
+			root,
+			async () => {
+				await expect(read.execute("read", { path: target })).rejects.toBeInstanceOf(ToolCallBlockedError);
+			},
+			path.join(root, target),
+		);
+
+		// Search and find use their literal scope, even when continuing with the rest of a paths array.
+		await expect(search.execute("search", { pattern: "export const", paths: [target] })).rejects.toThrow(
+			"Path not found",
+		);
+		await expect(find.execute("find", { paths: [target] })).rejects.toThrow("Path not found");
+		const paths = [target, "src/a.ts"];
+		const searched = await search.execute("search", { pattern: "export const", paths });
+		const found = await find.execute("find", { paths });
+		for (const result of [searched, found]) {
+			expect(result.details?.files).toEqual(["src/a.ts"]);
+			expect(result.details?.missingPaths).toEqual([target]);
+		}
+	});
+
+	it.skipIf(process.platform === "win32")(
+		"does not treat a file with a trailing slash as an existing read",
+		async () => {
+			const { read } = await guardedTools();
+			const literal = `${root}/src/it's/`;
+			fs.writeFileSync(path.join(root, "src", "it's"), "regular file\n");
+			fs.mkdirSync(path.join(root, "src", "it’s"));
+			await withoutPathProbes(
+				root,
+				async () => {
+					await expect(read.execute("read", { path: literal })).rejects.toBeInstanceOf(ToolCallBlockedError);
+				},
+				literal,
+			);
+		},
+	);
+
+	it("refuses path aliases and array entries that change the filesystem scope", async () => {
+		const artifactsDir = path.join(base, "artifacts");
+		fs.mkdirSync(artifactsDir);
+		fs.writeFileSync(path.join(artifactsDir, "12.log"), "session output");
+		const { read, search, find } = await guardedTools(root, artifactsDir);
+		const artifact = await read.execute("read", { path: "artifact://12" });
+		expect(artifact.content).toContainEqual(
+			expect.objectContaining({ text: expect.stringContaining("session output") }),
+		);
+		await withoutPathProbes(root, async () => {
+			for (const target of ['"src/a.ts"', "~/notes.txt", `@${root}/src/a.ts`, "src/file　name.txt"]) {
+				await expect(read.execute("read", { path: target })).rejects.toThrow("use a literal workspace path");
+				await expect(search.execute("search", { pattern: "a", paths: [target] })).rejects.toThrow(
+					"use a literal workspace path",
+				);
+				await expect(find.execute("find", { paths: [target] })).rejects.toThrow("use a literal workspace path");
+			}
+			const paths = ["artifact://12", "src/**/*.ts"];
+			await expect(search.execute("search", { pattern: "a", paths })).rejects.toThrow("internal resources");
+			await expect(find.execute("find", { paths })).rejects.toThrow("internal resources");
+			await expect(search.execute("search", { pattern: "a", paths: ["src\\**\\*.ts"] })).rejects.toThrow(
+				"use '/' in globs",
+			);
+			await expect(find.execute("find", { paths: ["src\\**\\*.ts"] })).rejects.toThrow(
+				"use a literal workspace path",
+			);
+			for (const target of ["src/index.db", "src/index.db?q=SELECT+1"]) {
+				await expect(read.execute("read", { path: target })).rejects.toThrow("SQLite reads are not available");
+			}
+			for (const target of ["src/a.ts:conflict://1", "artifact://12:conflict://1"]) {
+				await expect(read.execute("read", { path: target })).rejects.toThrow("use the file path with :conflicts");
+			}
+		});
+	});
+
+	it.skipIf(process.platform !== "win32")(
+		"refuses differently cased roots before a multipath scope is built",
+		async () => {
+			const { search, find } = await guardedTools();
+			const aliasedRoot = path.join(base, "WORKSPACE").replaceAll("\\", "/");
+			const paths = [`${aliasedRoot}/src`, "src/**/*.ts"];
+			await withoutPathProbes(root, async () => {
+				await expect(search.execute("search", { pattern: "a", paths })).rejects.toBeInstanceOf(
+					ToolCallBlockedError,
+				);
+				await expect(find.execute("find", { paths })).rejects.toBeInstanceOf(ToolCallBlockedError);
+			});
+		},
+	);
 });

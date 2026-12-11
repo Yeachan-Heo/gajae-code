@@ -1089,6 +1089,8 @@ export interface AgentSessionConfig {
 	agent: Agent;
 	sessionManager: SessionManager;
 	settings: Settings;
+	/** Keep prompt text literal and omit automatic per-turn prompt context. */
+	trustedPromptOnly?: boolean;
 	/** The session's REQUESTED effective agent directory, independent of the
 	 * global Settings singleton (which may be reused across sessions). */
 	agentDir?: string;
@@ -4934,6 +4936,7 @@ export class AgentSession {
 	#workerIntegrationRequestedForTurn = false;
 	// First-party internal before-agent-start contributors (not user hooks).
 	#beforeAgentStartContributors: BeforeAgentStartContributor[] = [];
+	readonly #trustedPromptOnly: boolean;
 
 	#skills: Skill[];
 	#skillWarnings: SkillWarning[];
@@ -7384,6 +7387,7 @@ export class AgentSession {
 		this.#getMcpServerInstructions = config.getMcpServerInstructions;
 		this.#reloadSshTool = config.reloadSshTool;
 		this.#baseSystemPrompt = this.agent.state.systemPrompt;
+		this.#trustedPromptOnly = config.trustedPromptOnly === true;
 		this.#initialWorkspaceTree = config.workspaceTree;
 		this.#skipIgnoreFiles = config.skipIgnoreFiles === true;
 		this.#workspaceTreeService = config.workspaceTreeService;
@@ -7717,7 +7721,7 @@ export class AgentSession {
 		// session factory, while retaining the durable emitter created above.
 		this.#workflowGateToolRestoration = new Promise<void>((resolve, reject) => {
 			queueMicrotask(() => {
-				if (this.#isDisposed) {
+				if (this.#isDisposed || this.#trustedPromptOnly) {
 					resolve();
 					return;
 				}
@@ -16493,6 +16497,7 @@ export class AgentSession {
 	 * Refresh plugin sub-skill tools after workflow/sub-skill activation or phase changes.
 	 */
 	async refreshGjcSubskillTools(): Promise<void> {
+		if (this.#trustedPromptOnly) return;
 		// Retry failed restoration during turn preflight, not the cancellation-sensitive terminal path.
 		if (this.#workflowHydrationRetrySessionId === this.sessionManager.getSessionId()) {
 			await this.#attachAskToolIfWorkflowActive();
@@ -16706,6 +16711,7 @@ export class AgentSession {
 		hindsightRecall: string | undefined;
 		hindsightState: HindsightSessionState | undefined;
 	}> {
+		if (this.#trustedPromptOnly) return { hindsightRecall: undefined, hindsightState: undefined };
 		const volatileProjectContextMessage = await this.#buildVolatileProjectContextMessage();
 		this.#throwIfPromptPreflightCancelled(generation, preflightSignal);
 		if (!this.#isLatestRetainedEphemeralCopy(volatileProjectContextMessage)) {
@@ -17420,29 +17426,46 @@ export class AgentSession {
 	 */
 	async #recoverRestartCleanupOnce(): Promise<void> {
 		if (this.#recoveryHydrationContext) return;
-		const sessionId = this.sessionManager.getSessionId();
+		const manager = this.sessionManager;
+		const sessionId = manager.getSessionId();
 		if (this.#restartCleanupCheckedSessionId === sessionId) return;
 		this.#restartCleanupCheckedSessionId = sessionId;
+		const sessionFile = manager.getSessionFile();
+		const generation = manager.getSessionIdentityGeneration();
+		const assertStillRecoveringSession = () => {
+			if (
+				this.sessionManager !== manager ||
+				manager.getSessionId() !== sessionId ||
+				manager.getSessionFile() !== sessionFile ||
+				manager.getSessionIdentityGeneration() !== generation
+			) {
+				throw new Error(`Session ${sessionId} changed before restart recovery could deliver its notice.`);
+			}
+		};
 		// Each notice is on disk before recovery acts on its delivery (withdraws or settles the intent).
 		const deliver = async (customType: string, content: string, details: Record<string, unknown>): Promise<void> => {
+			// Recovery may finish after the session that found the intent has been replaced.
+			assertStillRecoveringSession();
 			if (this.#sessionTransitionKind !== undefined || this.isStreaming) {
 				// Mid-switch no work may be submitted, and the switch builds its view from the transcript
 				// after this point; a streaming session would only queue a next-turn message in memory.
-				this.sessionManager.appendCustomMessageEntry(customType, content, true, details, "agent");
+				manager.appendCustomMessageEntry(customType, content, true, details, "agent");
 			} else {
 				await this.sendCustomMessage(
 					{ customType, content, display: true, details, attribution: "agent" },
 					{ deliverAs: "nextTurn" },
 				);
+				assertStillRecoveringSession();
 			}
-			await this.sessionManager.flush();
+			await manager.flush();
+			assertStillRecoveringSession();
 		};
 		const source = (intent: FreshAuditRestartCleanupIntent) => ({
 			sourceSessionId: intent.sourceSessionId,
 			sourceArtifact: intent.sourceArtifact,
 		});
 		try {
-			const recoveries = await recoverRestartCleanup(this.sessionManager.getCwd(), sessionId, {
+			const recoveries = await recoverRestartCleanup(manager.getCwd(), sessionId, {
 				onAbandon: intent =>
 					deliver(
 						FRESH_AUDIT_RESTART_INTERRUPTED_MESSAGE_TYPE,
@@ -18428,7 +18451,7 @@ export class AgentSession {
 		this.#assertExternalSessionIngress();
 		const owner = this.#sessionAdmissionContext.getStore();
 		if (owner && !owner.released) throw this.#sessionAdmissionBusyError();
-		const expandPromptTemplates = options?.expandPromptTemplates ?? true;
+		const expandPromptTemplates = !this.#trustedPromptOnly && (options?.expandPromptTemplates ?? true);
 
 		if (expandPromptTemplates) {
 			const invocation = this.resolvePromptSkillInvocation(text, options?.images);
@@ -18982,7 +19005,7 @@ export class AgentSession {
 		const preflightSignal = options?.preflightSignal
 			? AbortSignal.any([sessionPreflightSignal, options.preflightSignal])
 			: sessionPreflightSignal;
-		const rosterClaim = this.#claimIrcRosterCandidate();
+		const rosterClaim = this.#trustedPromptOnly ? null : this.#claimIrcRosterCandidate();
 		let hasPendingNextTurnMessages = false;
 		let pendingNextTurnMessageCount = 0;
 		let skipPostPromptRecoveryWait =
@@ -19068,6 +19091,13 @@ export class AgentSession {
 				if (options?.onFinalPreflight && !(await options.onFinalPreflight({ hasPendingNextTurnMessages }))) {
 					this.#resetInjectedContextSignatures();
 					return null;
+				}
+				// Audit evidence is literal data. In particular, even extracting an @mention can stat a
+				// path before the audit tool guard runs. Do not enter the ordinary enrichment pipeline.
+				if (this.#trustedPromptOnly) {
+					this.#throwIfPromptPreflightCancelled(generation, preflightSignal);
+					this.sessionManager.buildSessionContext();
+					return [promptMessage];
 				}
 				if (!phaseACompleted) {
 					phaseACompleted = true;

@@ -1244,14 +1244,14 @@ describe("fresh-audit evidence bundle", () => {
 			const stat = vi.spyOn(fsPromises, "stat");
 			const readFile = vi.spyOn(fsPromises, "readFile");
 			const readdir = vi.spyOn(fsPromises, "readdir");
-			const root = vi.spyOn(gitModule.repo, "root");
+			const resolve = vi.spyOn(gitModule.repo, "resolve");
 			const head = vi.spyOn(gitModule.head, "resolve");
 			const status = vi.spyOn(gitModule, "status");
 			const diff = vi.spyOn(gitModule, "diff");
 			try {
 				const state = await collectWorkspaceState(dir);
 				expect(state).toEqual({ kind: "git_error", message: expect.stringContaining(reason) });
-				for (const spy of [root, head, status, diff]) expect(spy).not.toHaveBeenCalled();
+				for (const spy of [resolve, head, status, diff]) expect(spy).not.toHaveBeenCalled();
 				for (const spy of [lstat, stat, readFile, readdir]) expect(statCallsUnder(spy, ["attacker"])).toEqual([]);
 			} finally {
 				vi.restoreAllMocks();
@@ -1726,11 +1726,12 @@ describe("fresh-audit evidence bundle", () => {
 			if (state.kind === "git") expect(state.diff).toContain("+two");
 		});
 
-		function gitIn(dir: string, ...args: string[]): void {
+		function gitIn(dir: string, ...args: string[]): string {
 			const result = Bun.spawnSync(["git", "-c", "user.email=t@example.com", "-c", "user.name=t", ...args], {
 				cwd: dir,
 			});
 			if (result.exitCode !== 0) throw new Error(result.stderr.toString());
+			return result.stdout.toString();
 		}
 
 		it("refuses repository config that includes another file, from config or config.worktree", async () => {
@@ -1826,6 +1827,161 @@ describe("fresh-audit evidence bundle", () => {
 			}
 		});
 
+		describe("inert Git evidence", () => {
+			function statDirtyIndex(dir: string, hasHead: boolean): void {
+				gitIn(dir, "config", "diff.autoRefreshIndex", "true");
+				fs.writeFileSync(path.join(dir, "stat-only.txt"), "unchanged\n");
+				fs.writeFileSync(path.join(dir, "changed.txt"), "original\n");
+				gitIn(dir, "add", ".");
+				if (hasHead) gitIn(dir, "commit", "-q", "-m", "init");
+				fs.writeFileSync(path.join(dir, "staged.txt"), "staged\n");
+				gitIn(dir, "add", "staged.txt");
+				const earlier = new Date("2000-01-01T00:00:00Z");
+				fs.utimesSync(path.join(dir, "stat-only.txt"), earlier, earlier);
+				fs.writeFileSync(path.join(dir, "changed.txt"), "dirty\n");
+				fs.writeFileSync(path.join(dir, "untracked.txt"), "untracked\n");
+			}
+
+			function indexSnapshot(file: string) {
+				return { bytes: fs.readFileSync(file), mtime: fs.statSync(file, { bigint: true }).mtimeNs };
+			}
+
+			it("keeps status and diff output without refreshing the index or running default hooks", async () => {
+				for (const hasHead of [true, false]) {
+					const dir = repo();
+					statDirtyIndex(dir, hasHead);
+					const metadata = path.join(dir, ".git");
+					const hooks = path.join(metadata, "hooks");
+					fs.mkdirSync(hooks, { recursive: true });
+					fs.writeFileSync(path.join(hooks, "post-index-change"), "#!/bin/sh\necho ran > hook-ran\n", {
+						mode: 0o755,
+					});
+					const index = path.join(metadata, "index");
+					const before = indexSnapshot(index);
+					const state = await collectWorkspaceState(dir);
+					expect(indexSnapshot(index)).toEqual(before);
+					expect(fs.existsSync(path.join(dir, "hook-ran"))).toBe(false);
+					expect(fs.existsSync(path.join(metadata, "index.lock"))).toBe(false);
+					if (state.kind !== "git") throw new Error(JSON.stringify(state));
+					expect(state.status).toBe(gitIn(dir, "--no-optional-locks", "status", "--porcelain=v1", "-uall"));
+					const diff = (...args: string[]) =>
+						gitIn(dir, "-c", "diff.autoRefreshIndex=false", "diff", "--no-color", ...args);
+					expect(state.diff).toBe(hasHead ? diff("HEAD") : `${diff("--cached")}${diff()}`);
+					expect(state.diff).toContain("+dirty\n");
+				}
+			});
+
+			it("captures status and diff in a Husky repo without running its hook or refreshing the index", async () => {
+				const dir = repo();
+				statDirtyIndex(dir, true);
+				const hooks = path.join(dir, ".husky");
+				fs.mkdirSync(hooks);
+				fs.writeFileSync(path.join(hooks, "post-index-change"), "#!/bin/sh\necho ran > hook-ran\n", {
+					mode: 0o755,
+				});
+				gitIn(dir, "config", "--local", "core.hooksPath", ".husky");
+				const index = path.join(dir, ".git", "index");
+				const before = indexSnapshot(index);
+				const state = await collectWorkspaceState(dir);
+				expect(state).toMatchObject({
+					kind: "git",
+					status: expect.stringContaining(" M changed.txt"),
+					diff: expect.stringContaining("+dirty\n"),
+				});
+				expect(indexSnapshot(index)).toEqual(before);
+				expect(fs.existsSync(path.join(dir, "hook-ran"))).toBe(false);
+			});
+
+			it("does not query a configured fsmonitor when its index extension is present", async () => {
+				const dir = repo();
+				statDirtyIndex(dir, true);
+				const helper = "./.git/fsmonitor-probe";
+				fs.writeFileSync(path.join(dir, helper), "#!/bin/sh\necho ran > fsmonitor-ran\nprintf 'token\\0'\n", {
+					mode: 0o755,
+				});
+				gitIn(dir, "config", "core.fsmonitor", helper);
+				gitIn(dir, "update-index", "--fsmonitor");
+				const marker = path.join(dir, "fsmonitor-ran");
+				gitIn(dir, "--no-optional-locks", "status", "--porcelain=v1");
+				expect(fs.existsSync(marker)).toBe(true);
+				fs.rmSync(marker);
+				const state = await collectWorkspaceState(dir);
+				expect(state).toMatchObject({ kind: "git", diff: expect.stringContaining("+dirty\n") });
+				expect(fs.existsSync(marker)).toBe(false);
+			});
+
+			it("refuses a diff order file from local, worktree, or global config before opening it", async () => {
+				const dir = repo();
+				statDirtyIndex(dir, true);
+				const outside = fs.mkdtempSync(path.join(os.tmpdir(), "fresh-audit-order-"));
+				tempDirs.push(outside);
+				const emptyConfig = path.join(outside, "empty.cfg");
+				fs.writeFileSync(emptyConfig, "");
+				const order = path.join(dir, "order.txt");
+				fs.symlinkSync(path.join(outside, "missing.txt"), order);
+				const refusedOrderFile = async () => {
+					expect(await collectWorkspaceState(dir)).toMatchObject({
+						kind: "git_error",
+						message: expect.stringContaining("diff.orderfile configured"),
+					});
+				};
+
+				gitIn(dir, "config", "diff.orderFile", "order.txt");
+				// GIT_CONFIG otherwise makes `git config` list a different file than status or diff reads.
+				await withEnv({ GIT_CONFIG: emptyConfig }, refusedOrderFile);
+				gitIn(dir, "config", "--unset", "diff.orderFile");
+				gitIn(dir, "config", "extensions.worktreeConfig", "true");
+				gitIn(dir, "config", "--worktree", "diff.orderFile", "order.txt");
+				await refusedOrderFile();
+				gitIn(dir, "config", "--worktree", "--unset", "diff.orderFile");
+				const global = path.join(outside, "global.cfg");
+				gitIn(dir, "config", "--file", global, "diff.orderFile", "order.txt");
+				await withEnv({ GIT_CONFIG_GLOBAL: global }, refusedOrderFile);
+				// Inherited command overrides are ignored rather than applied to the evidence commands.
+				const commandConfig = {
+					GIT_CONFIG_COUNT: "1",
+					GIT_CONFIG_KEY_0: "diff.orderFile",
+					GIT_CONFIG_VALUE_0: "order.txt",
+				};
+				await withEnv(commandConfig, async () => {
+					expect(await collectWorkspaceState(dir)).toMatchObject({
+						kind: "git",
+						diff: expect.stringContaining("+dirty\n"),
+					});
+				});
+			});
+
+			it("refuses split indexes before Git can touch their base even when core.splitIndex is false", async () => {
+				const dir = repo();
+				commit(dir);
+				gitIn(dir, "update-index", "--split-index");
+				gitIn(dir, "config", "core.splitIndex", "false");
+				const metadata = path.join(dir, ".git");
+				const base = fs.readdirSync(metadata).find(name => name.startsWith("sharedindex."));
+				if (!base) throw new Error("git did not write a shared index base");
+				const file = path.join(metadata, base);
+				const earlier = new Date("2000-01-01T00:00:00Z");
+				fs.utimesSync(file, earlier, earlier);
+				const before = indexSnapshot(file);
+				await refused(dir, "holds a split index base");
+				expect(indexSnapshot(file)).toEqual(before);
+			});
+
+			it("does not run Git discovery inside a bare repository", async () => {
+				const dir = fs.mkdtempSync(path.join(os.tmpdir(), "fresh-audit-bare-"));
+				tempDirs.push(dir);
+				gitIn(dir, "init", "--bare", "-q");
+				gitIn(dir, "config", "include.path", "unverified.cfg");
+				const spawn = vi.spyOn(Bun, "spawn");
+				try {
+					expect(await collectWorkspaceState(dir)).toEqual({ kind: "not_git" });
+					expect(spawn).not.toHaveBeenCalled();
+				} finally {
+					spawn.mockRestore();
+				}
+			});
+		});
+
 		it("refuses a ceiling directory on a share or linked to one, and keeps a local one", async () => {
 			const dir = repo();
 			const local = fs.mkdtempSync(path.join(os.tmpdir(), "fresh-audit-env-"));
@@ -1839,7 +1995,7 @@ describe("fresh-audit evidence bundle", () => {
 			});
 		});
 
-		it("runs git with no trace variable, so no trace file or socket is opened", async () => {
+		it("runs git without inherited or configured trace destinations", async () => {
 			const dir = repo();
 			fs.writeFileSync(path.join(dir, "a.txt"), "one\n");
 			gitIn(dir, "add", ".");
@@ -1847,17 +2003,24 @@ describe("fresh-audit evidence bundle", () => {
 			fs.writeFileSync(path.join(dir, "a.txt"), "two\n");
 			const traces = fs.mkdtempSync(path.join(os.tmpdir(), "fresh-audit-trace-"));
 			tempDirs.push(traces);
+			const global = path.join(traces, "config");
+			for (const target of ["normalTarget", "eventTarget", "perfTarget"]) {
+				gitIn(dir, "config", "--file", global, `trace2.${target}`, path.join(traces, `${target}.log`));
+			}
 			const names = ["GIT_TRACE", "GIT_TRACE2", "GIT_TRACE2_EVENT", "GIT_TRACE_PACKET", "GIT_TRACE_PERFORMANCE"];
 			const vars = Object.fromEntries(names.map(name => [name, path.join(traces, `${name}.log`)]));
 			const lstat = vi.spyOn(fsPromises, "lstat");
 			try {
-				await withEnv({ ...vars, git_trace_setup: path.join(traces, "lower.log") }, async () => {
-					const state = await collectWorkspaceState(dir);
-					expect(state.kind).toBe("git");
-					if (state.kind === "git") expect(state.diff).toContain("+two");
-				});
+				await withEnv(
+					{ ...vars, GIT_CONFIG_GLOBAL: global, git_trace_setup: path.join(traces, "lower.log") },
+					async () => {
+						const state = await collectWorkspaceState(dir);
+						expect(state.kind).toBe("git");
+						if (state.kind === "git") expect(state.diff).toContain("+two");
+					},
+				);
 				// Nothing was written, and the preflight did not probe the targets either.
-				expect(fs.readdirSync(traces)).toEqual([]);
+				expect(fs.readdirSync(traces)).toEqual(["config"]);
 				expect(statCallsUnder(lstat, [traces])).toEqual([]);
 			} finally {
 				vi.restoreAllMocks();
@@ -1920,14 +2083,14 @@ describe("fresh-audit evidence bundle", () => {
 		expect(leavesWorkspaceVolume("//host/share", "/home/u/repo", path.posix)).toBe(true);
 	});
 
-	it("requires a git that never follows a symlinked in-tree ignore file", () => {
-		for (const old of ["git version 2.31.8", "git version 2.30.0.windows.1", "git version 1.99.0", "not git"]) {
+	it("requires a git that treats core.fsmonitor=false as disabled rather than a helper", () => {
+		for (const old of ["git version 2.35.1", "git version 2.32.0.windows.1", "git version 1.99.0", "not git"]) {
 			expect(gitVersionAtLeastInertRead(old)).toBe(false);
 		}
 		for (const current of [
-			"git version 2.32.0",
+			"git version 2.36.0",
 			"git version 2.54.0",
-			"git version 2.32.0.windows.1",
+			"git version 2.36.0.windows.1",
 			"git version 3.0.0",
 		]) {
 			expect(gitVersionAtLeastInertRead(current)).toBe(true);

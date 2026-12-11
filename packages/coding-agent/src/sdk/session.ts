@@ -567,6 +567,8 @@ export interface CreateAgentSessionOptions {
 	hookPaths?: string[];
 	/** Disable extension discovery (explicit paths still load). */
 	disableExtensionDiscovery?: boolean;
+	/** Use only the supplied system prompt and literal turns, without discovered prompt context. Internal audit session mode. */
+	trustedPromptOnly?: boolean;
 	/**
 	 * Load always-on GJC plugin bundle surfaces (tools, constrained hooks, and
 	 * system appendices) for this session. Default: true
@@ -1666,6 +1668,30 @@ function nativeProjectMcpAutoload(settings: Settings): {
 }
 
 export async function createAgentSession(options: CreateAgentSessionOptions = {}): Promise<CreateAgentSessionResult> {
+	const trustedPromptOnly = options.trustedPromptOnly === true;
+	const trustedSystemPrompt = trustedPromptOnly ? options.systemPrompt : undefined;
+	if (trustedPromptOnly) {
+		if (trustedSystemPrompt === undefined) throw new Error("Trusted-prompt sessions require a system prompt.");
+		// Keep caller-owned inline extensions (the audit tool guard), not discovered code or parent context.
+		options = {
+			...options,
+			contextFiles: [],
+			promptTemplates: [],
+			slashCommands: [],
+			rules: [],
+			disableExtensionDiscovery: true,
+			additionalExtensionPaths: [],
+			preloadedExtensions: undefined,
+			loadGjcPlugins: false,
+			gjcSubskillToolContext: undefined,
+			enableMcpAutoload: false,
+			mcpConfigPath: undefined,
+			mcpManager: undefined,
+			inheritedMcpManager: undefined,
+			forkContextSeed: undefined,
+			masterModeContext: undefined,
+		};
+	}
 	const automationTools = validateAutomationTools(options);
 	const primaryControlSurface = primaryControlSurfaceFor(options);
 	const masterModeContext = options.masterModeContext;
@@ -2084,7 +2110,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			agentsMdFiles: [],
 		};
 		// With no ignore file read, no scan either; see `skipIgnoreFiles`.
-		const noWorkspaceScan = options.skipIgnoreFiles === true;
+		const noWorkspaceScan = trustedPromptOnly || options.skipIgnoreFiles === true;
 		let workspaceTreePromise: Promise<WorkspaceTree> = options.workspaceTree
 			? Promise.resolve(options.workspaceTree)
 			: workspaceTreeMode === "lazy" || noWorkspaceScan
@@ -2702,7 +2728,10 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 
 		let skills: Skill[];
 		let skillWarnings: SkillWarning[];
-		if (options.skills !== undefined) {
+		if (trustedPromptOnly) {
+			skills = [];
+			skillWarnings = [];
+		} else if (options.skills !== undefined) {
 			// The four public GJC workflow skills are a product invariant, not
 			// ordinary filesystem-discovered skills. Keep them available even for
 			// explicit SDK skill lists so startup and command routing survive
@@ -3797,7 +3826,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		// Registry load performs v1-to-v2 metadata migration without importing
 		// plugin implementations. Keep this declaration phase before any subskill
 		// tool activation so an entry cannot be live on both paths.
-		const gjcToolDeclarations = await getGjcPluginToolDeclarations(cwd);
+		const gjcToolDeclarations = trustedPromptOnly ? undefined : await getGjcPluginToolDeclarations(cwd);
 
 		const gjcSubskillToolContext = options.gjcSubskillToolContext;
 		if (gjcSubskillToolContext?.parent.trim() && gjcSubskillToolContext.phase.trim()) {
@@ -3835,16 +3864,18 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		// findings into this caller-owned accumulator and never publish; exactly one
 		// complete snapshot is published once every producer has run.
 		const gjcRuntimeStore = new GjcRuntimeSnapshotStore();
-		let gjcProducersComplete = true;
+		let gjcProducersComplete = !trustedPromptOnly;
 		let gjcActivationGeneration = 0;
-		try {
-			gjcActivationGeneration = gjcActivationGenerationFor(await currentActivationFingerprint({ cwd }));
-		} catch (error) {
-			// Without a readable activation generation no snapshot can be proven
-			// current, so publish nothing rather than a snapshot consumers cannot
-			// validate against.
-			gjcProducersComplete = false;
-			logger.warn("Failed to derive GJC bundle activation generation", { error: safeErrorForLog(error) });
+		if (!trustedPromptOnly) {
+			try {
+				gjcActivationGeneration = gjcActivationGenerationFor(await currentActivationFingerprint({ cwd }));
+			} catch (error) {
+				// Without a readable activation generation no snapshot can be proven
+				// current, so publish nothing rather than a snapshot consumers cannot
+				// validate against.
+				gjcProducersComplete = false;
+				logger.warn("Failed to derive GJC bundle activation generation", { error: safeErrorForLog(error) });
+			}
 		}
 		const gjcFindings = new GjcRuntimeFindingAccumulator(gjcActivationGeneration);
 
@@ -4722,17 +4753,19 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		// Process provider registrations queued during extension loading.
 		// This must happen before the runner is created so that models registered by
 		// extensions are available for model selection on session resume / fallback.
-		const activeExtensionSources = extensionsResult.extensions.map(extension => extension.path);
-		modelRegistry.syncExtensionSources(activeExtensionSources);
-		for (const sourceId of new Set(activeExtensionSources)) {
-			modelRegistry.clearSourceRegistrations(sourceId);
-		}
-		if (extensionsResult.runtime.pendingProviderRegistrations.length > 0) {
+		// An audit has no extension providers of its own and must not prune the
+		// parent's live registrations from the shared model registry.
+		if (!trustedPromptOnly) {
+			const activeExtensionSources = extensionsResult.extensions.map(extension => extension.path);
+			modelRegistry.syncExtensionSources(activeExtensionSources);
+			for (const sourceId of new Set(activeExtensionSources)) {
+				modelRegistry.clearSourceRegistrations(sourceId);
+			}
 			for (const { name, config, sourceId } of extensionsResult.runtime.pendingProviderRegistrations) {
 				modelRegistry.registerProvider(name, config, sourceId);
 			}
-			extensionsResult.runtime.pendingProviderRegistrations = [];
 		}
+		extensionsResult.runtime.pendingProviderRegistrations = [];
 
 		// A startup extension can register the saved model after the initial
 		// recovery lookup. Reconsider the saved chain against that completed
@@ -5244,6 +5277,12 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			tools: Map<string, AgentTool>,
 			candidateModel?: Model,
 		): Promise<BuildSystemPromptResult> => {
+			if (trustedSystemPrompt !== undefined) {
+				return {
+					systemPrompt: typeof trustedSystemPrompt === "function" ? trustedSystemPrompt([]) : trustedSystemPrompt,
+					warnings: [],
+				};
+			}
 			// This callback is reused for later prompt/tool/model rebuilds. Retire
 			// the previous generation's evidence up front: from here until a
 			// complete pass republishes, consumers must read `unavailable` rather
@@ -5612,13 +5651,16 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			// session-owned barrier makes any pre-admission artifact transformation
 			// visible before this provider context is normalized.
 			await session?.awaitPendingContextTransformations();
-			return extensionRunner ? await extensionRunner.emitContext(messages, scope, signal) : messages;
+			return !trustedPromptOnly && extensionRunner
+				? await extensionRunner.emitContext(messages, scope, signal)
+				: messages;
 		};
-		const onPayload = extensionRunner
-			? async (payload: unknown, _model?: Model, scope?: AttemptScopeRef, signal?: AbortSignal) => {
-					return await extensionRunner.emitBeforeProviderRequest(payload, scope, signal);
-				}
-			: undefined;
+		const onPayload =
+			!trustedPromptOnly && extensionRunner
+				? async (payload: unknown, _model?: Model, scope?: AttemptScopeRef, signal?: AbortSignal) => {
+						return await extensionRunner.emitBeforeProviderRequest(payload, scope, signal);
+					}
+				: undefined;
 		const onResponse: SimpleStreamOptions["onResponse"] | undefined = extensionRunner
 			? async (response, model, scope, signal) => {
 					await extensionRunner.emitAfterProviderResponse(response, model, scope, signal);
@@ -6074,6 +6116,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			thinkingLevel,
 			sessionManager,
 			settings,
+			trustedPromptOnly,
 			// The session's REQUESTED agent directory when the caller explicitly
 			// supplied it, independent of the reused global Settings singleton
 			// (which may belong to an earlier session). When the option is
@@ -6103,7 +6146,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			skills,
 			skillWarnings,
 			reloadSkills:
-				options.skills === undefined
+				!trustedPromptOnly && options.skills === undefined
 					? async reloadCwd => {
 							if (!settings.get("skills.enabled")) {
 								return { skills: getEmbeddedDefaultGjcSkills(), warnings: [] };
@@ -6418,7 +6461,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		};
 		// The non-deferred path must JOIN the task so a startup failure rejects
 		// createAgentSession rather than surfacing as an unhandled rejection.
-		if (!options.deferMemoryBackendStartup) await startMemoryBackend();
+		if (!trustedPromptOnly && !options.deferMemoryBackendStartup) await startMemoryBackend();
 
 		// Wire late catalog publications from every owned manager into the live
 		// session. Plugin-only managers also change after startup through
@@ -6919,7 +6962,8 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				return ownsMcpManager && mcpManager?.isToolsOnly() ? undefined : mcpManager;
 			},
 			startDeferredMcpConfig,
-			startDeferredMemoryBackend: options.deferMemoryBackendStartup ? startMemoryBackend : undefined,
+			startDeferredMemoryBackend:
+				!trustedPromptOnly && options.deferMemoryBackendStartup ? startMemoryBackend : undefined,
 			modelFallbackMessage,
 			lspServers,
 			eventBus,

@@ -9,13 +9,23 @@
  * workspace. The git working-tree state reaches it only through the bundle,
  * collected with repository helpers and lazy fetching disabled.
  */
+import * as path from "node:path";
 import { prompt, Snowflake } from "@gajae-code/utils";
-import { formatModelString, resolveAgentModelPatterns } from "../config/model-resolver";
+import { isAuthenticatedOrKeyless } from "../config/model-auth";
+import {
+	formatModelString,
+	isExplicitProviderModelSelector,
+	resolveAgentModelPatterns,
+	resolveSelector,
+	splitSelectorThinkingSuffix,
+} from "../config/model-resolver";
 import premiseAuditTemplate from "../prompts/system/fresh-audit-premise-audit.md" with { type: "text" };
 import premiseAuditSystemPrompt from "../prompts/system/fresh-audit-premise-audit-system.md" with { type: "text" };
 import { AgentRegistry } from "../registry/agent-registry";
 import type { AgentSession } from "../session/agent-session";
-import type { SessionEntry } from "../session/session-manager";
+import type { ArtifactManager } from "../session/artifacts";
+import { publishManagedFileNoReplaceSync } from "../session/internal/managed-session-storage";
+import type { SessionArtifactPublication, SessionEntry } from "../session/session-manager";
 import { DEFAULT_ARTIFACT_MAX_BYTES } from "../session/streaming-output";
 import { getBundledAgent } from "../task/agents";
 import { type ExecutorOptions, runSubprocess } from "../task/executor";
@@ -41,6 +51,7 @@ export const FRESH_AUDIT_ARTIFACT_TYPE = "fresh-audit";
 export const FRESH_AUDIT_IMAGE_ARTIFACT_TYPE = "fresh-audit-image";
 export const FRESH_AUDIT_ROLE = "critic";
 export const FRESH_AUDIT_MODE = "premise-audit";
+export const FRESH_AUDIT_SHARED_MESSAGE_TYPE = "fresh-audit-shared";
 
 export type FreshAuditVerdictToken = "OKAY" | "ITERATE" | "REJECT";
 
@@ -86,8 +97,8 @@ export interface FreshAuditRecord {
 	sourceSessionId: string;
 	role: typeof FRESH_AUDIT_ROLE;
 	mode: typeof FRESH_AUDIT_MODE;
-	/** Model selector chain handed to the critic, plus any auth substitution the executor reported. */
-	model: { requested: string[]; substitution?: ModelSubstitutionWarning };
+	/** Requested selector chain, effective provider/model, and any substitution the executor reported. */
+	model: { requested: string[]; effective?: string; substitution?: ModelSubstitutionWarning };
 	/** Integrity hash of the full canonical bundle (includes session, focus, and prior-audit metadata). */
 	bundleHash: string;
 	/** Hash of the evidence sections only; equal across retries, models, and sessions for the same evidence. */
@@ -293,7 +304,10 @@ export function assertFreshAuditSessionIdentity(session: AgentSession, identity:
  * session after a switch.
  */
 export function freshAuditImageStore(session: AgentSession): FreshAuditImageStore {
-	const publish = session.sessionManager.captureArtifactPublication();
+	return requestImageStore(session, session.sessionManager.captureArtifactPublication());
+}
+
+function requestImageStore(session: AgentSession, publish: SessionArtifactPublication): FreshAuditImageStore {
 	return {
 		async save(data) {
 			const size = Buffer.byteLength(data, "utf8");
@@ -332,8 +346,7 @@ async function priorAuditImages(
 	}
 }
 
-function criticModelPatterns(session: AgentSession, critic: AgentDefinition, explicit?: string): string[] {
-	if (explicit) return [explicit];
+function criticModelPatterns(session: AgentSession, critic: AgentDefinition): string[] {
 	const active = session.model ? formatModelString(session.model) : undefined;
 	return resolveAgentModelPatterns({
 		settingsOverride: session.getAgentModelOverrides()[FRESH_AUDIT_ROLE],
@@ -342,6 +355,142 @@ function criticModelPatterns(session: AgentSession, critic: AgentDefinition, exp
 		activeModelPattern: active,
 		fallbackModelPattern: active,
 	});
+}
+
+async function resolveExplicitAuditModel(session: AgentSession, selector: string, signal?: AbortSignal) {
+	const { modelRegistry, credentialSessionId } = session;
+	const catalog = modelRegistry.getAll(credentialSessionId);
+	const input = selector.trim();
+	const matches = (value: string) => {
+		if (!value) return [];
+		const lower = value.toLowerCase();
+		const qualified = catalog.filter(model => formatModelString(model).toLowerCase() === lower);
+		if (qualified.length) return qualified;
+		const bare = !value.includes("/") ? catalog.filter(model => model.id.toLowerCase() === lower) : [];
+		if (bare.length) return bare;
+		// The ordinary resolver ranks matches. Check candidates individually instead so no
+		// preference, authentication filter, or sticky variant can hide ambiguity.
+		return catalog.filter(model => {
+			const candidate = resolveSelector(value, [model], {
+				allowInvalidThinkingSelectorFallback: false,
+				modelRegistry,
+				credentialSessionId,
+			});
+			return (
+				candidate.model !== undefined &&
+				!candidate.explicitThinkingLevel &&
+				formatModelString(candidate.model) === formatModelString(model)
+			);
+		});
+	};
+	let candidates = matches(input);
+	const suffix = splitSelectorThinkingSuffix(input);
+	const thinkingLevel = candidates.length === 0 ? suffix.thinkingLevel : undefined;
+	if (thinkingLevel) candidates = matches(suffix.selector);
+	const [model] = candidates;
+	if (!model) throw new Error(`Unknown fresh audit model "${selector}"; specify a concrete provider/model.`);
+	if (candidates.length !== 1) {
+		throw new Error(`Ambiguous fresh audit model "${selector}"; specify a concrete provider/model.`);
+	}
+	const effective = formatModelString(model);
+	if (!isExplicitProviderModelSelector(effective)) {
+		throw new Error(`Fresh audit model "${selector}" does not resolve to a concrete provider/model.`);
+	}
+	if (
+		!modelRegistry.getAvailable(credentialSessionId).some(candidate => formatModelString(candidate) === effective) ||
+		!isAuthenticatedOrKeyless(await modelRegistry.getApiKey(model, credentialSessionId, { signal }))
+	) {
+		throw new Error(`Fresh audit model ${effective} is disabled or has no working authentication.`);
+	}
+	return { effective, thinkingLevel };
+}
+
+function assertAuditNotCancelled(signal?: AbortSignal): void {
+	if (signal?.aborted) throw new Error("Fresh audit cancelled.");
+}
+
+// Allocate only opaque ids during evidence collection. No request image or verdict can be
+// read from the artifact store until we have checked the audited branch at the commit point.
+class FreshAuditArtifactStage {
+	#manager?: ArtifactManager;
+	#artifacts = new Map<string, string>();
+
+	constructor(
+		private readonly session: AgentSession,
+		private readonly identity: FreshAuditSessionIdentity,
+		private readonly signal?: AbortSignal,
+		private readonly assertCurrent?: () => void,
+	) {}
+
+	#check(): void {
+		assertAuditNotCancelled(this.signal);
+		assertFreshAuditSessionIdentity(this.session, this.identity);
+		this.assertCurrent?.();
+		if (this.#manager && !this.session.sessionManager.isArtifactManagerAuthorized(this.#manager)) {
+			throw new Error("Session artifact continuation is no longer authorized.");
+		}
+		this.#manager?.assertManagedBinding();
+	}
+
+	async reserve(content: string, type: string): Promise<string> {
+		this.#check();
+		if (Buffer.byteLength(content, "utf8") > DEFAULT_ARTIFACT_MAX_BYTES) {
+			throw new Error(`The ${type} artifact exceeds the session artifact size limit.`);
+		}
+		this.#manager ??= (await this.session.sessionManager.ensureArtifactManager()) ?? undefined;
+		const manager = this.#manager;
+		if (!manager) throw new Error("Session artifacts are unavailable; the fresh audit was not persisted.");
+		const { id } = await manager.allocatePath(type);
+		this.#artifacts.set(`${id}.${type}.log`, content);
+		return id;
+	}
+
+	async commit(entry: FreshAuditEntryData): Promise<void> {
+		const manager = this.#manager;
+		if (!manager) throw new Error("No fresh audit artifacts were reserved.");
+		// Reservation awaited filesystem I/O; re-check the branch and signal at publication.
+		this.#check();
+		const sessionManager = this.session.sessionManager;
+		const store = manager.getManagedStore();
+		const published: string[] = [];
+		try {
+			// No await between the identity check, file publication and transcript append.
+			for (const [name, content] of this.#artifacts) {
+				const bytes = Buffer.from(content, "utf8");
+				if (store) store.publishNoReplaceSync(name, bytes);
+				else publishManagedFileNoReplaceSync(path.join(manager.dir, name), bytes);
+				published.push(name);
+			}
+			sessionManager.appendCustomEntry(FRESH_AUDIT_ENTRY_TYPE, entry);
+		} catch (error) {
+			// A transcript append can throw yet retain the entry after an uncertain managed write.
+			// Do not leave that entry pointing at an artifact we deleted.
+			const leaf = sessionManager.getLeafEntry();
+			if (
+				leaf?.type === "custom" &&
+				leaf.customType === FRESH_AUDIT_ENTRY_TYPE &&
+				(leaf.data as FreshAuditEntryData | undefined)?.artifact === entry.artifact
+			) {
+				throw new Error(
+					`Fresh audit ${entry.artifact} was retained, but transcript persistence could not be confirmed.`,
+					{
+						cause: error,
+					},
+				);
+			}
+			const removed = await Promise.all(published.map(name => manager.removeNamedBestEffort(name)));
+			if (removed.some(ok => !ok)) {
+				throw new Error("Fresh audit publication failed and could not be rolled back.", { cause: error });
+			}
+			throw error;
+		}
+	}
+}
+
+const runningFreshAudits = new WeakSet<AgentSession>();
+
+export function isFreshAuditRunning(session: AgentSession): boolean {
+	return runningFreshAudits.has(session);
 }
 
 /**
@@ -354,16 +503,32 @@ export async function runFreshAudit(
 	session: AgentSession,
 	options: RunFreshAuditOptions = {},
 ): Promise<FreshAuditResult> {
+	if (isFreshAuditRunning(session)) throw new Error("A fresh audit is already running in this session.");
 	if (session.isStreaming) {
 		throw new Error(
 			"Cannot run /fresh-audit while a response is streaming; wait for it to finish or abort it first.",
 		);
 	}
+	runningFreshAudits.add(session);
+	try {
+		return await runAdmittedFreshAudit(session, options);
+	} finally {
+		runningFreshAudits.delete(session);
+	}
+}
+
+async function runAdmittedFreshAudit(session: AgentSession, options: RunFreshAuditOptions): Promise<FreshAuditResult> {
 	const sessionManager = session.sessionManager;
 	const cwd = sessionManager.getCwd();
 	const identity = captureFreshAuditSessionIdentity(session);
 	const sessionId = identity.sessionId;
 	const entries = sessionManager.getBranch();
+	assertAuditNotCancelled(options.signal);
+	const explicit =
+		options.model === undefined ? undefined : await resolveExplicitAuditModel(session, options.model, options.signal);
+	assertAuditNotCancelled(options.signal);
+	assertFreshAuditSessionIdentity(session, identity);
+	const stage = new FreshAuditArtifactStage(session, identity, options.signal);
 	// Mask configured secrets before the evidence is bounded or JSON-encoded; the model-boundary
 	// obfuscation only matches literal values, so it misses a secret once it is escaped or cut.
 	const obfuscator = session.secretObfuscator;
@@ -372,7 +537,7 @@ export async function runFreshAudit(
 		sessionId,
 		cwd,
 		entries,
-		images: freshAuditImageStore(session),
+		images: requestImageStore(session, (content, type) => stage.reserve(content, type)),
 		knownImages: await priorAuditImages(session, entries),
 		userFocus: options.focus,
 		recordedSeeds: await recordedRestartSeeds(cwd, entries),
@@ -384,10 +549,15 @@ export async function runFreshAudit(
 	}
 
 	const critic = isolateCriticForPremiseAudit(await (options.resolveCritic ?? bundledCritic)());
-	const modelPatterns = criticModelPatterns(session, critic, options.model);
+	const modelPatterns = explicit ? [explicit.effective] : criticModelPatterns(session, critic);
 	const assignment = renderPremiseAuditAssignment(bundle, bundleHash, bundle.userFocus, attachments.length);
 	const runCritic = options.runCritic ?? runSubprocess;
 	const planModeState = session.getPlanModeState();
+	assertAuditNotCancelled(options.signal);
+	assertFreshAuditSessionIdentity(session, identity);
+	if (attachments.length > 0 && session.settings.get("images.blockImages")) {
+		throw new Error("Fresh audit cannot read the request images while images.blockImages is enabled.");
+	}
 	const result = await runCritic({
 		cwd,
 		agent: critic,
@@ -398,10 +568,12 @@ export async function runFreshAudit(
 		id: `FreshAudit-${Snowflake.next()}`,
 		runMode: "initial",
 		modelOverride: modelPatterns,
-		parentActiveModelPattern: session.model ? formatModelString(session.model) : undefined,
+		...(explicit
+			? { requiredModel: explicit.effective }
+			: { parentActiveModelPattern: session.model ? formatModelString(session.model) : undefined }),
 		parentSessionId: sessionId,
 		parentCredentialSessionId: session.credentialSessionId,
-		thinkingLevel: critic.thinkingLevel,
+		thinkingLevel: explicit?.thinkingLevel ?? critic.thinkingLevel,
 		outputSchema: FRESH_AUDIT_OUTPUT_SCHEMA,
 		taskDepth: session.taskDepth,
 		sessionFile: null,
@@ -436,10 +608,14 @@ export async function runFreshAudit(
 		agentDir: session.getSessionAgentDir(),
 		inheritedServiceTier: session.serviceTier,
 	});
+	// The executor can return a successful yield even when cancellation arrived during teardown.
+	assertAuditNotCancelled(options.signal);
 	if (result.aborted) throw new Error(`Fresh audit cancelled: ${result.abortReason ?? "aborted"}`);
 	if (result.exitCode !== 0) {
 		throw new Error(`Fresh audit critic failed: ${result.error ?? result.stderr ?? `exit ${result.exitCode}`}`);
 	}
+	const effectiveModel = result.effectiveModel ?? result.modelSubstitutionWarning?.effective ?? explicit?.effective;
+	if (!effectiveModel && !options.runCritic) throw new Error("Fresh audit critic did not report its effective model.");
 	// The critic's own session unmasks what its tools read, so its output is masked again before it is
 	// stored, string by string: in the raw JSON an escaped or multiline secret no longer matches.
 	const parsed = parseFreshAuditVerdict(result.output);
@@ -455,7 +631,8 @@ export async function runFreshAudit(
 		role: FRESH_AUDIT_ROLE,
 		mode: FRESH_AUDIT_MODE,
 		model: {
-			requested: modelPatterns,
+			requested: options.model === undefined ? modelPatterns : [options.model],
+			...(effectiveModel ? { effective: effectiveModel } : {}),
 			...(result.modelSubstitutionWarning ? { substitution: result.modelSubstitutionWarning } : {}),
 		},
 		bundleHash,
@@ -467,7 +644,7 @@ export async function runFreshAudit(
 			? { priorAudit: { artifact: bundle.priorAudit.artifact, bundleHash: bundle.priorAudit.bundleHash } }
 			: {}),
 	};
-	const artifact = await persistFreshAuditRecord(session, record, { identity });
+	const artifact = await publishFreshAuditRecord(record, stage);
 	return { artifact, record };
 }
 
@@ -483,13 +660,26 @@ export function serializeFreshAuditRecord(record: FreshAuditRecord): string {
 export async function persistFreshAuditRecord(
 	session: AgentSession,
 	record: FreshAuditRecord,
-	options: { identity: FreshAuditSessionIdentity; copiedFrom?: FreshAuditEntryData["copiedFrom"] },
+	options: {
+		identity: FreshAuditSessionIdentity;
+		copiedFrom?: FreshAuditEntryData["copiedFrom"];
+		assertCurrent?: () => void;
+	},
 ): Promise<string> {
-	const { identity, copiedFrom } = options;
-	assertFreshAuditSessionIdentity(session, identity);
-	const id = await session.sessionManager.saveArtifact(serializeFreshAuditRecord(record), FRESH_AUDIT_ARTIFACT_TYPE);
-	if (id === undefined) throw new Error("Session artifacts are unavailable; the fresh audit was not persisted.");
-	assertFreshAuditSessionIdentity(session, identity);
+	const { identity, copiedFrom, assertCurrent } = options;
+	return publishFreshAuditRecord(
+		record,
+		new FreshAuditArtifactStage(session, identity, undefined, assertCurrent),
+		copiedFrom,
+	);
+}
+
+async function publishFreshAuditRecord(
+	record: FreshAuditRecord,
+	stage: FreshAuditArtifactStage,
+	copiedFrom?: FreshAuditEntryData["copiedFrom"],
+): Promise<string> {
+	const id = await stage.reserve(serializeFreshAuditRecord(record), FRESH_AUDIT_ARTIFACT_TYPE);
 	const artifact = `artifact://${id}`;
 	const entry: FreshAuditEntryData = {
 		artifact,
@@ -500,7 +690,7 @@ export async function persistFreshAuditRecord(
 		traceTotal: record.bundle.trace.total,
 		...(copiedFrom ? { copiedFrom } : {}),
 	};
-	session.sessionManager.appendCustomEntry(FRESH_AUDIT_ENTRY_TYPE, entry);
+	await stage.commit(entry);
 	return artifact;
 }
 
@@ -535,13 +725,14 @@ export async function loadFreshAuditRecord(session: AgentSession, artifact: stri
 export function renderFreshAuditMarkdown(result: FreshAuditResult): string {
 	const { record, artifact } = result;
 	const verdict = record.verdict;
+	const model = record.model.effective ?? record.model.substitution?.effective;
 	const list = (items: string[]) => (items.length > 0 ? items.map(item => `- ${item}`).join("\n") : "- None");
 	const lines = [
 		`**Verdict: ${verdict.verdict}** (isolated critic, premise-audit)`,
 		"",
 		`Artifact: \`${artifact}\` (evidence sha256 \`${record.evidenceHash.slice(0, 16)}\`)`,
-		record.model.substitution
-			? `Model: ${record.model.substitution.effective} (substituted for ${record.model.substitution.requested})`
+		model
+			? `Model: ${model}${record.model.substitution ? ` (substituted for ${record.model.substitution.requested})` : ""}`
 			: `Model chain: ${record.model.requested.join(" > ")}`,
 	];
 	const unverified = record.bundle.userRequests.unverifiedSeeds;
