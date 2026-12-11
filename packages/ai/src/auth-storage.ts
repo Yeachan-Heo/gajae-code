@@ -12,6 +12,7 @@ import * as crypto from "node:crypto";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { getAgentDbPath, logger } from "@gajae-code/utils";
+import { credentialSecrets, exposesCredential } from "./credential-exposure";
 import { checkOpenCodexStatus } from "./providers/openai-opencodex-responses";
 import { getEnvApiKey } from "./stream";
 import type { Provider } from "./types";
@@ -2469,6 +2470,20 @@ export class AuthStorage {
 	/** Return all local inventory rows, including soft-disabled metadata, without payloads. */
 	listCredentialInventory(provider?: string): CredentialInventoryRecord[] {
 		return this.#store.listCredentialInventory?.(provider) ?? [];
+	}
+
+	/**
+	 * Whether `value` (an inventory row's email or organization) carries a secret of stored row
+	 * `rowId`: its API key, or its OAuth access or refresh token. Checked against the credential held
+	 * here, not {@link exportSnapshot}, which replaces every refresh token with
+	 * {@link REMOTE_REFRESH_SENTINEL}. A refresh token this process never holds (a broker-backed
+	 * store) cannot be checked, so only what is held counts.
+	 */
+	credentialRowExposedBy(provider: string, rowId: number, value: string): boolean {
+		const stored = this.#getStoredCredentials(provider).find(entry => entry.id === rowId);
+		if (!stored) return false;
+		const secrets = credentialSecrets(stored.credential).filter(secret => secret !== REMOTE_REFRESH_SENTINEL);
+		return exposesCredential(value, secrets);
 	}
 
 	/** Return local credential hard-removal action targets, including disabled rows. */
