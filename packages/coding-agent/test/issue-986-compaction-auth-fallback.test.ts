@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
 import { Agent } from "@gajae-code/agent-core";
 import * as compactionModule from "@gajae-code/agent-core/compaction";
-import { getBundledModel } from "@gajae-code/ai";
+import { Effort, getBundledModel } from "@gajae-code/ai";
 import { ModelRegistry } from "@gajae-code/coding-agent/config/model-registry";
 import { Settings } from "@gajae-code/coding-agent/config/settings";
 import { AgentSession } from "@gajae-code/coding-agent/session/agent-session";
@@ -45,6 +45,7 @@ describe("issue #986 compaction auth fallback", () => {
 		const agent = new Agent({
 			initialState: {
 				model: currentModel,
+				thinkingLevel: Effort.Medium,
 				systemPrompt: ["Test"],
 				tools: [],
 				messages: [],
@@ -90,28 +91,35 @@ describe("issue #986 compaction auth fallback", () => {
 		const { currentModel, fallbackModel } = await createSession({ fallbackModelRole: "default" });
 		const events: Array<{ type: string; source?: string; message?: string }> = [];
 		session.subscribe(event => events.push(event as (typeof events)[number]));
-		const compactSpy = vi.spyOn(compactionModule, "compact").mockImplementation(async (preparation, model) => {
-			if (model.provider === currentModel.provider && model.id === currentModel.id) {
-				throw new Error(
-					"Turn prefix summarization failed: 503 auth_unavailable: no auth available (providers=codex, model=gpt-5.4-mini)",
-				);
-			}
-			if (model.provider !== fallbackModel.provider || model.id !== fallbackModel.id) {
-				throw new Error(`Unexpected compaction model ${model.provider}/${model.id}`);
-			}
-			return {
-				summary: "fallback summary",
-				shortSummary: "fallback short summary",
-				firstKeptEntryId: preparation.firstKeptEntryId,
-				tokensBefore: 42,
-				details: { provider: model.provider },
-			};
-		});
+		const turnReasoning: Array<unknown> = [];
+		const compactSpy = vi
+			.spyOn(compactionModule, "compact")
+			.mockImplementation(async (preparation, model, ...rest) => {
+				turnReasoning.push(rest[3]?.turnReasoning);
+				if (model.provider === currentModel.provider && model.id === currentModel.id) {
+					throw new Error(
+						"Turn prefix summarization failed: 503 auth_unavailable: no auth available (providers=codex, model=gpt-5.4-mini)",
+					);
+				}
+				if (model.provider !== fallbackModel.provider || model.id !== fallbackModel.id) {
+					throw new Error(`Unexpected compaction model ${model.provider}/${model.id}`);
+				}
+				return {
+					summary: "fallback summary",
+					shortSummary: "fallback short summary",
+					firstKeptEntryId: preparation.firstKeptEntryId,
+					tokensBefore: 42,
+					details: { provider: model.provider },
+				};
+			});
 
 		const result = await session.compact();
 
 		expect(result.summary).toBe("fallback summary");
 		expect(compactSpy).toHaveBeenCalledTimes(2);
+		// Only the session's own model gets the reasoning level of the turns; a fallback model
+		// shares no conversation cache with them and keeps the maintenance level.
+		expect(turnReasoning).toEqual([{ level: Effort.Medium }, undefined]);
 		expect(compactSpy.mock.calls.map(([, model]) => `${model.provider}/${model.id}`)).toEqual([
 			`${currentModel.provider}/${currentModel.id}`,
 			`${fallbackModel.provider}/${fallbackModel.id}`,

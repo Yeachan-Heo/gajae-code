@@ -212,6 +212,8 @@ const claudeCodeBetaDefaults = ["claude-code-20250219", "oauth-2025-04-20", ...f
 const fineGrainedToolStreamingBeta = "fine-grained-tool-streaming-2025-05-14";
 const interleavedThinkingBeta = "interleaved-thinking-2025-05-14";
 const fastModeBeta = "fast-mode-2026-02-01";
+/** Beta header for on-demand compaction; sent only on the request that asks for a summary. */
+export const ANTHROPIC_COMPACTION_BETA = "compact-2026-09-04";
 
 function getHeaderCaseInsensitive(headers: Record<string, string> | undefined, headerName: string): string | undefined {
 	if (!headers) return undefined;
@@ -220,6 +222,52 @@ function getHeaderCaseInsensitive(headers: Record<string, string> | undefined, h
 		if (key.toLowerCase() === normalizedName) return value;
 	}
 	return undefined;
+}
+/** Shapes accepted by the SDK for `ClientOptions.defaultHeaders`. */
+type InjectedClientDefaultHeaders = Headers | readonly unknown[][] | Record<string, unknown>;
+
+/**
+ * Reads the injected client's own default `anthropic-beta` value. The SDK has
+ * no public accessor for client defaults; it keeps the constructor options bag
+ * in the protected `_options` field, so the read goes through a cast.
+ * The last match wins: the SDK replaces same-name headers between header
+ * sources instead of merging them.
+ */
+function injectedClientDefaultBetaHeader(client: Anthropic): string | undefined {
+	const defaultHeaders = (client as unknown as { _options?: { defaultHeaders?: InjectedClientDefaultHeaders } })
+		._options?.defaultHeaders;
+	if (!defaultHeaders) return undefined;
+	if (defaultHeaders instanceof Headers) return defaultHeaders.get("anthropic-beta") ?? undefined;
+	let value: string | undefined;
+	if (Array.isArray(defaultHeaders)) {
+		for (const entry of defaultHeaders) {
+			const [name, headerValue] = entry as readonly [string, unknown];
+			if (typeof name !== "string" || name.toLowerCase() !== "anthropic-beta") continue;
+			const candidates = Array.isArray(headerValue) ? headerValue : [headerValue];
+			const joined = candidates
+				.filter((candidate): candidate is string => typeof candidate === "string")
+				.map(candidate => candidate.trim())
+				.filter(Boolean)
+				.join(",");
+			if (joined) value = joined;
+		}
+		return value;
+	}
+	for (const [name, headerValue] of Object.entries(defaultHeaders)) {
+		if (name.toLowerCase() !== "anthropic-beta") continue;
+		if (typeof headerValue === "string" && headerValue.trim()) value = headerValue;
+	}
+	return value;
+}
+
+/**
+ * The beta header for a compaction request on an injected client. The SDK
+ * merges header sources by replacing same-name values (`defaultHeaders` lose
+ * to the request-level header), so the request-level value must carry the
+ * client's own default betas plus the compaction beta, each once.
+ */
+function injectedClientCompactionBetaHeader(client: Anthropic): string {
+	return buildBetaHeader(normalizeExtraBetas(injectedClientDefaultBetaHeader(client)), [ANTHROPIC_COMPACTION_BETA]);
 }
 
 function isClaudeCodeClientUserAgent(userAgent: string | undefined): userAgent is string {
@@ -910,6 +958,7 @@ function hasStrictAnthropicTools(params: MessageCreateParamsStreaming): boolean 
  * include it. This alias narrows the cast to one place.
  */
 type ParamsWithSpeed = MessageCreateParamsStreaming & { speed?: "fast" };
+type ParamsWithCompaction = MessageCreateParamsStreaming & { compaction?: AnthropicCompactionRequest };
 
 function dropAnthropicFastMode(params: MessageCreateParamsStreaming): void {
 	delete (params as ParamsWithSpeed).speed;
@@ -1209,6 +1258,19 @@ function convertContentBlocks(
 	return blocks;
 }
 
+/**
+ * On-demand compaction request. The API summarizes the whole request (thinking
+ * included) and returns one `compaction` block with `stop_reason: "compaction"`
+ * instead of a reply. `instructions` replaces the server's summarization prompt
+ * (non-blank, at most {@link ANTHROPIC_COMPACTION_INSTRUCTIONS_MAX_CHARS} characters).
+ */
+export interface AnthropicCompactionRequest {
+	type: "summarize";
+	instructions?: string;
+}
+
+export const ANTHROPIC_COMPACTION_INSTRUCTIONS_MAX_CHARS = 16_384;
+
 export type AnthropicEffort = "low" | "medium" | "high" | "xhigh" | "max";
 export type AnthropicThinkingDisplay = "summarized" | "omitted";
 
@@ -1248,6 +1310,15 @@ export interface AnthropicOptions extends StreamOptions {
 	interleavedThinking?: boolean;
 	toolChoice?: "auto" | "any" | "none" | { type: "tool"; name: string };
 	betas?: string[] | string;
+	/**
+	 * Ask for on-demand compaction instead of a reply. Adds the compaction beta
+	 * header (in the client defaults, or per request merged with the injected
+	 * client's own defaults) and drops request fields the API rejects on a compaction request.
+	 * The returned summary arrives as a single text block; `stop_reason`
+	 * `"compaction"` maps to `"stop"`, and the response is flagged `compaction`
+	 * so the caller can tell a real summary from a plain answer.
+	 */
+	compaction?: AnthropicCompactionRequest;
 	/**
 	 * Realization of `serviceTier: "priority"` on Anthropic models. When
 	 * `"priority"`, sets `speed: "fast"` on the request and appends the
@@ -2383,6 +2454,8 @@ export const streamAnthropic: StreamFunction<"anthropic-messages"> = (
 			let isOAuthToken: boolean;
 
 			if (options?.client) {
+				// Injected clients keep their own defaults; the compaction beta is
+				// merged with them per request at the `messages.create` call below
 				client = options.client;
 				isOAuthToken = false;
 			} else {
@@ -2392,6 +2465,9 @@ export const streamAnthropic: StreamFunction<"anthropic-messages"> = (
 				const wantsAnthropicPriority = resolveServiceTier(options?.serviceTier, model.provider) === "priority";
 				if (wantsAnthropicPriority && !extraBetas.includes(fastModeBeta)) {
 					extraBetas.push(fastModeBeta);
+				}
+				if (options?.compaction && !extraBetas.includes(ANTHROPIC_COMPACTION_BETA)) {
+					extraBetas.push(ANTHROPIC_COMPACTION_BETA);
 				}
 
 				const dispatchObserver = options?.onProviderDispatch;
@@ -2473,10 +2549,19 @@ export const streamAnthropic: StreamFunction<"anthropic-messages"> = (
 					isOAuthToken,
 					options,
 					disableStrictTools,
-					{
-						repairLatestAssistantThinking: thinkingReplayRepairScope === "latest",
-						repairAllAssistantThinking: thinkingReplayRepairScope === "all",
-					},
+					// A compaction request never inherits the session's thinking replay
+					// repair. The scope exists to keep ordinary turns sendable after a
+					// rejection; applied here it would strip exactly the thinking the
+					// summarizer exists to read, and a then-valid compaction proof would
+					// report a thinking-free summary as success. The compaction guards on
+					// the repair branches below already let a rejection reach the caller,
+					// which falls back to the local summary and names the reason.
+					options?.compaction
+						? undefined
+						: {
+								repairLatestAssistantThinking: thinkingReplayRepairScope === "latest",
+								repairAllAssistantThinking: thinkingReplayRepairScope === "all",
+							},
 					generatedCacheBudget,
 				);
 				let nextParams = builtParams.params;
@@ -2622,6 +2707,7 @@ export const streamAnthropic: StreamFunction<"anthropic-messages"> = (
 				output.providerDiagnostic = undefined;
 				output.errorMessage = strictFallbackErrorMessage;
 				output.providerPayload = undefined;
+				output.compaction = undefined;
 				output.usage = createEmptyUsage(copilotDynamicHeaders?.premiumRequests);
 				output.stopReason = "stop";
 				firstTokenTime = undefined;
@@ -2668,6 +2754,16 @@ export const streamAnthropic: StreamFunction<"anthropic-messages"> = (
 					{
 						signal: requestSignal,
 						...(requestUploadCeilingBound ? { maxRetries: 0 } : {}),
+						// An injected client skipped the client-level beta setup above, so
+						// the compaction beta rides on the request itself, merged with the
+						// client's own default betas: the SDK replaces same-name headers
+						// between header sources, so a bare compaction header would drop
+						// the injected defaults. The built-client path already carries the
+						// beta in the client defaults and must not have a request-level
+						// header.
+						...(options?.client && options?.compaction
+							? { headers: { "anthropic-beta": injectedClientCompactionBetaHeader(options.client) } }
+							: {}),
 					},
 				);
 				let streamedReplayUnsafeContent = false;
@@ -2837,6 +2933,23 @@ export const streamAnthropic: StreamFunction<"anthropic-messages"> = (
 									contentIndex: output.content.length - 1,
 									partial: output,
 								});
+							} else if (options?.compaction && isRecord(event.content_block)) {
+								// On-demand compaction streams its summary as one whole `compaction`
+								// block (no deltas). The signed block is not replayed; its readable
+								// summary becomes the response text.
+								const compactionBlock: Record<string, unknown> = event.content_block;
+								if (compactionBlock.type === "compaction" && typeof compactionBlock.content === "string") {
+									streamedReplayUnsafeContent = true;
+									// Proof for the caller: this response really compacted, even
+									// if a proxy echoes a plain end_turn stop reason.
+									output.compaction = true;
+									const block: Block = { type: "text", text: compactionBlock.content, index: event.index };
+									output.content.push(block);
+									trackBlockByAnthropicIndex(event.index, block);
+									const contentIndex = output.content.length - 1;
+									stream.push({ type: "text_start", contentIndex, partial: output });
+									stream.push({ type: "text_delta", contentIndex, delta: block.text, partial: output });
+								}
 							}
 						} else if (event.type === "content_block_delta") {
 							if (event.delta.type === "text_delta") {
@@ -2990,6 +3103,11 @@ export const streamAnthropic: StreamFunction<"anthropic-messages"> = (
 								stopDetails?.type === "refusal" ||
 								stopDetails?.type === "sensitive";
 							if (rawStopReason) {
+								if (rawStopReason === "compaction") {
+									// Proof for the caller when the API reports the stop reason but
+									// no compaction block reached the stream.
+									output.compaction = true;
+								}
 								output.stopReason = isProviderSafetyStop ? "error" : mapStopReason(rawStopReason);
 								sawTerminalEnvelope = true;
 							}
@@ -3236,9 +3354,14 @@ export const streamAnthropic: StreamFunction<"anthropic-messages"> = (
 					const thinkingSignatureInvalid = isAnthropicThinkingSignatureInvalidError(streamFailure);
 					const thinkingBlocksImmutable = isAnthropicThinkingBlockMutationError(streamFailure);
 					const maskedProxyRejection = isAnthropicMaskedProxyRejection(streamFailure);
+					// A compaction request must fail loudly: its thinking replay is the
+					// summarizer's input, so a silent retry without thinking would strip
+					// exactly the content the summary exists to read and report success.
+					// The caller falls back to the local summary instead.
 					if (
 						!options?.fallbackManaged &&
 						!options?.disableProviderRetries &&
+						!options?.compaction &&
 						thinkingReplayRepairScope === "none" &&
 						thinkingReplayRepairAttempts < ANTHROPIC_MAX_THINKING_REPAIRS &&
 						firstTokenTime === undefined &&
@@ -3331,6 +3454,9 @@ export const streamAnthropic: StreamFunction<"anthropic-messages"> = (
 					// replayed thinking blocks may cost the session its native replay.
 					if (
 						options?.fallbackManaged &&
+						// A compaction rejection must not record the session-wide repair:
+						// that would strip native thinking from every later ordinary turn.
+						!options?.compaction &&
 						providerSessionState &&
 						providerSessionState.thinkingReplayRepairScope !== "all" &&
 						firstTokenTime === undefined &&
@@ -4166,10 +4292,14 @@ function buildParams(
 		cacheControl,
 		warnUnknownLongCacheRetention,
 	} = getCacheControl(model, baseUrl, options?.cacheRetention, generatedCacheBudget);
+	// A compaction request may end on an assistant turn (the API only rejects a
+	// trailing unanswered tool call); the summarizer must not read the synthetic
+	// "Continue." transport marker as a user reply, so it is dropped there.
+	const messageOptions = options?.compaction ? { ...thinkingRepair, appendTrailingContinue: false } : thinkingRepair;
 
 	const params: AnthropicSamplingParams = {
 		model: model.id,
-		messages: convertAnthropicMessages(context.messages, model, isOAuthToken, thinkingRepair),
+		messages: convertAnthropicMessages(context.messages, model, isOAuthToken, messageOptions),
 		max_tokens: options?.maxTokens || (model.maxTokens / 3) | 0,
 		stream: true,
 	};
@@ -4183,7 +4313,8 @@ function buildParams(
 	if (options?.topK !== undefined) {
 		params.top_k = options.topK;
 	}
-	if (options?.stopSequences?.length) {
+	// A compaction request rejects stop_sequences and a forced tool_choice.
+	if (options?.stopSequences?.length && !options.compaction) {
 		const seqs = options.stopSequences;
 		if (seqs.length > ANTHROPIC_STOP_SEQUENCES_MAX && !warnedStopSequencesTrim) {
 			warnedStopSequencesTrim = true;
@@ -4270,7 +4401,9 @@ function buildParams(
 		(params as ParamsWithSpeed).speed = "fast";
 	}
 
-	if (options?.toolChoice) {
+	if (options?.compaction) {
+		(params as ParamsWithCompaction).compaction = { ...options.compaction };
+	} else if (options?.toolChoice) {
 		const resolution = resolveToolChoice(model, options.toolChoice);
 		if (resolution.degraded && resolution.supportSource !== "runtime") {
 			logger.debug("anthropic: degrading tool_choice for model capability", {
@@ -4296,7 +4429,7 @@ function buildParams(
 	// snapshot so the attribution hash covers the messages actually sent.
 	if (disableThinkingIfToolChoiceForced(params, model.id) && hasNativeThinkingBlocks(params.messages)) {
 		params.messages = convertAnthropicMessages(context.messages, model, isOAuthToken, {
-			...thinkingRepair,
+			...messageOptions,
 			repairAllAssistantThinking: true,
 		});
 	}
@@ -4311,13 +4444,23 @@ function buildParams(
 	// the whole replay — but only after a full round trip has been spent, and the
 	// condition is visible locally, so detect it here and degrade in the first
 	// build instead of paying for the 400 to discover it.
+	//
+	// A compaction request is the one request that exists to read this thinking,
+	// so the proactive drop never applies to it: stripping thinking before the
+	// request would let a then-valid compaction proof accept a summary that lost
+	// every reasoning-only decision as success. The request carries the surviving
+	// thinking instead; the server's rejection (the turn is missing a block it
+	// produced) is not repaired here either, and reaches the compaction caller,
+	// which falls back to the local summary and names the reason. Ordinary
+	// requests keep the proactive repair.
 	if (
+		!options?.compaction &&
 		!thinkingRepair?.repairAllAssistantThinking &&
 		latestAssistantThinkingIsUnreplayable(context.messages, model) &&
 		hasNativeThinkingBlocks(params.messages)
 	) {
 		params.messages = convertAnthropicMessages(context.messages, model, isOAuthToken, {
-			...thinkingRepair,
+			...messageOptions,
 			repairAllAssistantThinking: true,
 		});
 	}
@@ -4450,7 +4593,12 @@ export function convertAnthropicMessages(
 	messages: Message[],
 	model: Model<"anthropic-messages">,
 	isOAuthToken: boolean,
-	options?: { repairLatestAssistantThinking?: boolean; repairAllAssistantThinking?: boolean },
+	options?: {
+		repairLatestAssistantThinking?: boolean;
+		repairAllAssistantThinking?: boolean;
+		/** Keep the synthetic trailing user turn for assistant-final requests. */
+		appendTrailingContinue?: boolean;
+	},
 ): MessageParam[] {
 	const params: MessageParam[] = [];
 
@@ -4594,7 +4742,15 @@ export function convertAnthropicMessages(
 	// the first block. This runs on the wire output because earlier phases here
 	// (e.g. skipping empty text blocks) can themselves create the adjacency.
 	collapseAdjacentThinkingBlocks(params);
-	if (params.length > 0 && params[params.length - 1]?.role === "assistant") {
+	// The synthetic turn is transport glue for assistant-final requests: the API
+	// rejects a trailing unanswered tool call otherwise. A compaction request
+	// (appendTrailingContinue: false) may end on an assistant turn, and the
+	// server-side summarizer must not read the marker as a user reply.
+	if (
+		(options?.appendTrailingContinue ?? true) &&
+		params.length > 0 &&
+		params[params.length - 1]?.role === "assistant"
+	) {
 		params.push({ role: "user", content: "Continue." });
 	}
 
@@ -5058,6 +5214,8 @@ function mapStopReason(reason: Anthropic.Messages.StopReason | string): StopReas
 		case "refusal":
 			return "error";
 		case "pause_turn": // Stop is good enough -> resubmit
+			return "stop";
+		case "compaction": // On-demand compaction produced its summary block
 			return "stop";
 		case "stop_sequence":
 			return "stop"; // We don't supply stop sequences, so this should never happen

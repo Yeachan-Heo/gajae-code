@@ -17,11 +17,20 @@ import {
 	type Usage,
 } from "@gajae-code/ai";
 import { assertEndpointConfiguration, type EndpointConfiguration, logger, prompt } from "@gajae-code/utils";
+import { normalizeMessagesForProvider, normalizeTools } from "../agent-loop";
 import { type AgentTelemetry, instrumentedCompleteSimple } from "../telemetry";
 import type { AgentMessage, AgentTool } from "../types";
 import type { AdaptiveCompactionDecisionState, AdaptiveCompactionOptions } from "./adaptive";
+import { requestAnthropicNativeCompaction, shouldUseAnthropicNativeCompaction } from "./anthropic";
 import type { CompactionEntry, SessionEntry } from "./entries";
-import { type ConvertToLlm, convertToLlm, createBranchSummaryMessage, createCustomMessage } from "./messages";
+import {
+	type CompactionSummaryMessage,
+	type ConvertToLlm,
+	convertToLlm,
+	createBranchSummaryMessage,
+	createCompactionSummaryMessage,
+	createCustomMessage,
+} from "./messages";
 import {
 	buildOpenAiNativeHistory,
 	getPreservedOpenAiRemoteCompactionData,
@@ -31,6 +40,8 @@ import {
 	withOpenAiRemoteCompactionPreserveData,
 } from "./openai";
 import autoHandoffThresholdFocusPrompt from "./prompts/auto-handoff-threshold-focus.md" with { type: "text" };
+import compactionAdditionalFocusPrompt from "./prompts/compaction-additional-focus.md" with { type: "text" };
+import compactionNativeInstructionsPrompt from "./prompts/compaction-native-instructions.md" with { type: "text" };
 import compactionSummaryPrompt from "./prompts/compaction-summary.md" with { type: "text" };
 import compactionTurnPrefixPrompt from "./prompts/compaction-turn-prefix.md" with { type: "text" };
 import compactionUpdateSummaryPrompt from "./prompts/compaction-update-summary.md" with { type: "text" };
@@ -855,6 +866,32 @@ const SUMMARIZATION_PROMPT = prompt.render(compactionSummaryPrompt);
 
 const UPDATE_SUMMARIZATION_PROMPT = prompt.render(compactionUpdateSummaryPrompt);
 
+const ADDITIONAL_FOCUS_SLOT = "\uE000";
+
+const ADDITIONAL_FOCUS_CLAUSE = prompt.render(compactionAdditionalFocusPrompt, {
+	customInstructions: ADDITIONAL_FOCUS_SLOT,
+});
+
+/**
+ * Base summary instructions for one compaction request: the caller's prompt
+ * override wins; otherwise a previous summary gets the update prompt, which
+ * preserves its content (the discarded turns exist only there), and a first
+ * compaction gets the plain prompt. The caller's focus follows as the
+ * `Additional focus` clause. Shared by the local and the native path so the two
+ * cannot diverge in prompt selection or in the wording of the clause.
+ */
+function baseSummaryPrompt(
+	previousSummary: string | undefined,
+	promptOverride: string | undefined,
+	customInstructions: string | undefined,
+): string {
+	const base = promptOverride || (previousSummary ? UPDATE_SUMMARIZATION_PROMPT : SUMMARIZATION_PROMPT);
+	if (!customInstructions) return base;
+	// Template rendering normalizes whitespace and table rows, which would rewrite the caller's
+	// focus, so the template is rendered around a slot and the focus goes in verbatim.
+	return `${base}\n\n${ADDITIONAL_FOCUS_CLAUSE.replace(ADDITIONAL_FOCUS_SLOT, () => customInstructions)}`;
+}
+
 const HANDOFF_DOCUMENT_PROMPT = prompt.render(handoffDocumentPrompt);
 
 export const AUTO_HANDOFF_THRESHOLD_FOCUS = prompt.render(autoHandoffThresholdFocusPrompt);
@@ -906,6 +943,36 @@ export interface SummaryOptions {
 	preferWebsockets?: boolean;
 	/** Session-owned health sink for remote-compaction fallback transition logging. */
 	remoteCompactionFallbackHealth?: RemoteCompactionFallbackHealthHooks;
+	/**
+	 * Live agent system prompt. Anthropic on-demand compaction sends the
+	 * conversation natively and needs the same system prompt the turns used;
+	 * without it, compaction uses local summarization.
+	 */
+	systemPrompt?: string[];
+	/** Live agent tool list, sent with Anthropic on-demand compaction. */
+	tools?: AgentTool<any>[];
+	/**
+	 * Whether the live agent injects the intent field into tool schemas
+	 * (`Agent.intentTracing`). Anthropic on-demand compaction normalizes the tools
+	 * with the same function a turn does, because a thinking signature is bound
+	 * to the exact tools list.
+	 */
+	intentTracing?: boolean;
+	/**
+	 * The live session's full pre-LLM pipeline (context transform, image
+	 * blocking, secret obfuscation). Anthropic on-demand compaction converts its
+	 * history with it so the replayed messages equal what a turn sends; the
+	 * plain `convertToLlm` stays the conversion for local summaries.
+	 */
+	requestConvertToLlm?: (messages: AgentMessage[], signal?: AbortSignal) => Message[] | Promise<Message[]>;
+	/**
+	 * The reasoning level the session's ordinary turns send (`undefined` inside
+	 * the wrapper means thinking is off), supplied only when the compaction model
+	 * is the session's own model. Anthropic includes the effort in the cached
+	 * prefix, so a native request at another effort misses the conversation cache
+	 * the turns built; without this field the request uses the maintenance level.
+	 */
+	turnReasoning?: { level: Effort | undefined };
 }
 
 /**
@@ -1054,14 +1121,7 @@ export async function generateSummary(
 	assertEndpointConfiguration(options?.endpointConfiguration);
 	const maxTokens = Math.floor(0.8 * reserveTokens);
 
-	// Use update prompt if we have a previous summary, otherwise initial prompt
-	let basePrompt = previousSummary ? UPDATE_SUMMARIZATION_PROMPT : SUMMARIZATION_PROMPT;
-	if (options?.promptOverride) {
-		basePrompt = options.promptOverride;
-	}
-	if (customInstructions) {
-		basePrompt = `${basePrompt}\n\nAdditional focus: ${customInstructions}`;
-	}
+	const basePrompt = baseSummaryPrompt(previousSummary, options?.promptOverride, customInstructions);
 
 	// Serialize conversation to text so model doesn't try to continue it
 	// Convert to LLM messages first (handles custom app messages when caller provides a transformer).
@@ -1297,6 +1357,10 @@ export interface CompactionPreparation {
 	tokensBefore: number;
 	/** Summary from previous compaction, for iterative update */
 	previousSummary?: string;
+	/** The previous compaction as the session context holds it (entry timestamp, token count, short summary). */
+	previousSummaryMessage?: CompactionSummaryMessage;
+	/** Messages the previous compaction kept; they follow its summary in the conversation. */
+	previousKeptMessages?: AgentMessage[];
 	/** Preserved opaque compaction payload from the previous compaction, if any. */
 	previousPreserveData?: Record<string, unknown>;
 	/** File operations extracted from messagesToSummarize */
@@ -1516,6 +1580,8 @@ export function prepareCompaction(
 
 	// Get previous summary and preserved data for iterative updates
 	let previousSummary: string | undefined;
+	let previousSummaryMessage: CompactionSummaryMessage | undefined;
+	const previousKeptMessages: AgentMessage[] = [];
 	let previousPreserveData: Record<string, unknown> | undefined;
 	// When re-expanding a trailing compaction, preserve its summary to maintain fidelity
 	if (trailingCompactionToPreserve) {
@@ -1524,6 +1590,17 @@ export function prepareCompaction(
 	} else if (prevCompactionIndex >= 0) {
 		const prevCompaction = pathEntries[prevCompactionIndex] as CompactionEntry;
 		previousSummary = prevCompaction.summary;
+		previousSummaryMessage = createCompactionSummaryMessage(
+			prevCompaction.summary,
+			prevCompaction.tokensBefore,
+			prevCompaction.timestamp,
+			prevCompaction.shortSummary,
+		);
+		const keptFrom = pathEntries.findIndex(entry => entry.id === prevCompaction.firstKeptEntryId);
+		for (let i = keptFrom; i >= 0 && i < prevCompactionIndex; i++) {
+			const kept = getMessageFromEntry(pathEntries[i]);
+			if (kept) previousKeptMessages.push(kept);
+		}
 		previousPreserveData = prevCompaction.preserveData;
 	}
 
@@ -1550,6 +1627,8 @@ export function prepareCompaction(
 		isSplitTurn: cutPoint.isSplitTurn,
 		tokensBefore,
 		previousSummary,
+		previousSummaryMessage,
+		previousKeptMessages,
 		previousPreserveData,
 		fileOps,
 		settings,
@@ -1624,6 +1703,11 @@ export async function compact(
 		providerSessionState: options?.providerSessionState,
 		preferWebsockets: options?.preferWebsockets,
 		remoteCompactionFallbackHealth: options?.remoteCompactionFallbackHealth,
+		systemPrompt: options?.systemPrompt,
+		tools: options?.tools,
+		intentTracing: options?.intentTracing,
+		requestConvertToLlm: options?.requestConvertToLlm,
+		turnReasoning: options?.turnReasoning,
 	};
 
 	let preserveData = withOpenAiRemoteCompactionPreserveData(previousPreserveData, undefined);
@@ -1679,6 +1763,11 @@ export async function compact(
 		}
 	}
 
+	const nativeSummary =
+		settings.remoteEnabled !== false && !summaryOptions.remoteEndpoint
+			? await tryAnthropicNativeSummary(preparation, model, apiKey, customInstructions, signal, summaryOptions)
+			: undefined;
+
 	// Generate summaries (can be parallel if both needed) and merge into one
 	let summary: string;
 
@@ -1696,7 +1785,9 @@ export async function compact(
 			summaryOptions.preferWebsockets !== false,
 	);
 
-	if (isSplitTurn && turnPrefixMessages.length > 0) {
+	if (nativeSummary !== undefined) {
+		summary = nativeSummary;
+	} else if (isSplitTurn && turnPrefixMessages.length > 0) {
 		const runHistorySummary = () =>
 			messagesToSummarize.length > 0
 				? generateSummary(
@@ -1761,6 +1852,107 @@ export async function compact(
 		details: { readFiles, modifiedFiles } as CompactionDetails,
 		preserveData,
 	};
+}
+
+/**
+ * Summarize history and turn prefix with Anthropic on-demand compaction when the
+ * model supports it and the caller supplied the live system prompt. Returns
+ * undefined (after recording why) when no usable summary came back, so the
+ * caller runs local summarization instead.
+ */
+async function tryAnthropicNativeSummary(
+	preparation: CompactionPreparation,
+	model: Model,
+	apiKey: string,
+	customInstructions: string | undefined,
+	signal: AbortSignal | undefined,
+	options: SummaryOptions,
+): Promise<string | undefined> {
+	const {
+		messagesToSummarize,
+		turnPrefixMessages,
+		isSplitTurn,
+		previousSummary,
+		previousSummaryMessage,
+		previousKeptMessages = [],
+		settings,
+	} = preparation;
+	if (!options.systemPrompt || !shouldUseAnthropicNativeCompaction(model)) return undefined;
+	if (messagesToSummarize.length === 0 && turnPrefixMessages.length === 0) return undefined;
+
+	// The conversation as the model saw it: the previous summary message exactly as the
+	// session context holds it, then the summarized turns, converted like a normal request.
+	const nativeMessages: AgentMessage[] = [];
+	if (previousSummaryMessage) nativeMessages.push(previousSummaryMessage, ...previousKeptMessages);
+	nativeMessages.push(...messagesToSummarize, ...turnPrefixMessages);
+
+	const basePrompt = baseSummaryPrompt(previousSummary, options.promptOverride, customInstructions);
+	const instructions = prompt.render(compactionNativeInstructionsPrompt, {
+		system: SUMMARIZATION_SYSTEM_PROMPT,
+		splitTurn: isSplitTurn && turnPrefixMessages.length > 0,
+		previousSummary: Boolean(previousSummary),
+		additionalContext: formatAdditionalContext(options.extraContext),
+		instructions: basePrompt,
+	});
+
+	try {
+		// An update prompt without the summary it updates would let the reply overwrite it.
+		if (previousSummary && !previousSummaryMessage) {
+			throw new Error("Native compaction needs the previous summary message and the preparation has none");
+		}
+		const summary = await requestAnthropicNativeCompaction(
+			model,
+			{
+				systemPrompt: options.systemPrompt,
+				messages: normalizeMessagesForProvider(
+					await (options.requestConvertToLlm ?? options.convertToLlm ?? convertToLlm)(nativeMessages, signal),
+					model,
+				),
+				tools: normalizeTools(options.tools, options.intentTracing === true),
+			},
+			instructions,
+			{
+				maxTokens: Math.floor(0.8 * settings.reserveTokens),
+				signal,
+				apiKey,
+				reasoning: options.turnReasoning ? options.turnReasoning.level : maintenanceReasoning(model),
+				initiatorOverride: options.initiatorOverride,
+				maintenanceCall: options.maintenanceCall,
+				metadata: options.metadata,
+				sessionId: options.sessionId,
+				providerSessionId: options.providerSessionId,
+				providerSessionState: options.providerSessionState,
+				preferWebsockets: options.preferWebsockets,
+				endpointConfiguration: options.endpointConfiguration,
+				authCredentialType: options.authCredentialType,
+			},
+			options.telemetry,
+		);
+		options.remoteCompactionFallbackHealth?.recordRemoteCompactionFallback({
+			kind: "success",
+			model: model.id,
+			provider: model.provider,
+		});
+		return summary;
+	} catch (err) {
+		if (signal?.aborted || isAbortError(err)) throw err;
+		const error = err instanceof Error ? err.message : String(err);
+		if (options.remoteCompactionFallbackHealth) {
+			options.remoteCompactionFallbackHealth.recordRemoteCompactionFallback({
+				kind: "fallback",
+				error,
+				model: model.id,
+				provider: model.provider,
+			});
+		} else {
+			logger.warn("Anthropic native compaction failed, falling back to local summarization", {
+				error,
+				model: model.id,
+				provider: model.provider,
+			});
+		}
+		return undefined;
+	}
 }
 
 /**

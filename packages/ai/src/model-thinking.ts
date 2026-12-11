@@ -661,6 +661,27 @@ export function supportsAnthropicAdaptiveThinkingDisplay(modelId: string): boole
 	return hasOpus47ApiRestrictions(modelId) || isAnthropicHaikuAdaptiveModel(modelId);
 }
 
+/**
+ * On-demand compaction (`compaction: {type: "summarize"}`, beta `compact-2026-09-04`) is
+ * documented for Fable 5+, Mythos, Opus 4.6+, Sonnet 4.6+, and Haiku 5.5+.
+ * https://platform.claude.com/docs/en/build-with-claude/compaction-on-demand
+ */
+export function supportsAnthropicOnDemandCompaction(modelId: string): boolean {
+	const canonicalId = getCanonicalModelId(modelId);
+	if (/claude-mythos-/.test(canonicalId)) return true;
+	const parsed = parseAnthropicModel(canonicalId);
+	if (!parsed) return false;
+	switch (parsed.kind) {
+		case "fable":
+			return true;
+		case "opus":
+		case "sonnet":
+			return semverGte(parsed.version, "4.6");
+		case "haiku":
+			return semverGte(parsed.version, "5.5");
+	}
+}
+
 function anthropicModelHasRealXHighEffort<TApi extends Api>(model: ApiModel<TApi>): boolean {
 	if (model.api !== "anthropic-messages") return false;
 	const parsedModel = parseKnownModel(model.id);
