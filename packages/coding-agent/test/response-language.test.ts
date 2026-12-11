@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, setDefaultTimeout } from "
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { Agent, type AgentTool } from "@gajae-code/agent-core";
+import { Agent, type AgentMessage, type AgentTool } from "@gajae-code/agent-core";
 import { type AssistantMessage, getBundledModel, type Message, type ToolResultMessage } from "@gajae-code/ai";
 import { AssistantMessageEventStream } from "@gajae-code/ai/utils/event-stream";
 import { z } from "zod";
@@ -11,7 +11,7 @@ import { Settings } from "../src/config/settings";
 import { AgentSession } from "../src/session/agent-session";
 import { AuthStorage } from "../src/session/auth-storage";
 import { convertToLlm } from "../src/session/messages";
-import { ResponseLanguageGuard } from "../src/session/response-language";
+import { isLatinReply, type LanguageEvidence, userLanguageOf } from "../src/session/response-language";
 import { SessionManager } from "../src/session/session-manager";
 
 // Each session test runs a full AgentSession; under a loaded suite that exceeds the 5 s default.
@@ -20,124 +20,83 @@ setDefaultTimeout(60_000);
 const ENGLISH_NOTE = "Now let me check the tests to confirm the intent.";
 const KOREAN_NOTE = "테스트를 확인해서 의도를 파악하겠습니다.";
 
-describe("ResponseLanguageGuard", () => {
-	it("reminds once when a reply to a Korean user is in English", () => {
-		const guard = new ResponseLanguageGuard();
-		guard.observeUserMessage("테스트 돌려보고 실패하는 것들 고쳐줘", undefined);
-		expect(guard.observeReply(ENGLISH_NOTE)).toBe("Korean");
+const user = (text: string): LanguageEvidence => ({ kind: "user", text });
+const summary = (text: string): LanguageEvidence => ({ kind: "summary", text });
+
+describe("userLanguageOf", () => {
+	it("names the script the user writes in", () => {
+		expect(userLanguageOf([user("테스트 돌려보고 실패하는 것들 고쳐줘")])).toBe("Korean");
+		expect(userLanguageOf([user("テストを実行して失敗を直してください")])).toBe("Japanese");
+		expect(userLanguageOf([user("运行测试并修复失败的用例")])).toBe("Chinese");
+		expect(userLanguageOf([user("please fix the failing tests in this package")])).toBeUndefined();
+		expect(userLanguageOf([])).toBeUndefined();
 	});
 
-	it("leaves replies in the user's script alone, English terms and code included", () => {
-		const guard = new ResponseLanguageGuard();
-		guard.observeUserMessage("이 함수 고쳐줘", undefined);
-		expect(guard.observeReply("`parseConfig` 함수의 null check가 빠져 있습니다. 바로 고치겠습니다.")).toBeUndefined();
-		expect(guard.observeReply("Running the test suite now")).toBe("Korean");
+	it("keeps Japanese through a kanji-only follow-up", () => {
+		expect(userLanguageOf([user("テストを実行してください"), user("修正希望")])).toBe("Japanese");
+		expect(userLanguageOf([user("テストを実行してください"), user("動作確認")])).toBe("Japanese");
+		// Without kana earlier on, Han alone is Chinese.
+		expect(userLanguageOf([user("修正希望")])).toBe("Chinese");
 	});
 
-	it("ignores code, quotes, links and identifiers when judging a reply", () => {
-		const guard = new ResponseLanguageGuard();
-		guard.observeUserMessage("로그 확인해줘", undefined);
+	it("does not let a Markdown link label outweigh a short Korean request", () => {
+		const request =
+			"이거 봐줘 [Understanding the TypeScript compiler internals and incremental build caching in depth](https://example.com/a)";
+		expect(userLanguageOf([user(request)])).toBe("Korean");
+		expect(userLanguageOf([user("이거 봐줘 ![a long English screenshot description here](shot.png)")])).toBe(
+			"Korean",
+		);
+	});
+
+	it("does not take Korean quoted in an English question as the user's language", () => {
+		expect(userLanguageOf([user("what does the error message 파일 없음 mean in this tool output")])).toBeUndefined();
+	});
+
+	it("keeps a Korean user's language through English terms and a pasted error", () => {
+		expect(userLanguageOf([user("이거 고쳐줘"), user("agent-session refactor this module properly 해줘")])).toBe(
+			"Korean",
+		);
+		expect(
+			userLanguageOf([
+				user("이거 고쳐줘"),
+				user("Error: cannot read properties of undefined while reading the config"),
+			]),
+		).toBe("Korean");
+	});
+
+	it("switches to English after two English messages in a row, and back when the user writes Korean again", () => {
+		const english = [user("이거 고쳐줘"), user("from now on please answer in English"), user("now run the tests")];
+		expect(userLanguageOf(english)).toBeUndefined();
+		expect(userLanguageOf([...english, user("다시 한국어로 답해줘")])).toBe("Korean");
+	});
+
+	it("reads the language a summary or handoff records for the messages it replaced", () => {
+		const recorded = "## Constraints & Preferences\n- User language: Korean\n\n## Progress\n- Fixed the build";
+		expect(userLanguageOf([summary(recorded), user("continue")])).toBe("Korean");
+		expect(userLanguageOf([summary("- **User language:** Japanese")])).toBe("Japanese");
+		expect(userLanguageOf([user("이거 고쳐줘"), summary("- User language: English")])).toBeUndefined();
+		// A summary that records nothing leaves the language as it was.
+		expect(userLanguageOf([user("이거 고쳐줘"), summary("## Progress\n- Done")])).toBe("Korean");
+	});
+});
+
+describe("isLatinReply", () => {
+	it("needs a few prose words and none of the tracked scripts", () => {
+		expect(isLatinReply(ENGLISH_NOTE)).toBe(true);
+		expect(isLatinReply("Done.")).toBe(false);
+		expect(isLatinReply("`parseConfig` 함수의 null check가 빠져 있습니다. 바로 고치겠습니다.")).toBe(false);
+		expect(isLatinReply("测试已经通过了")).toBe(false);
+	});
+
+	it("ignores code, quotes, links and identifiers", () => {
 		const reply = [
 			"```ts\nconst value = readTheConfigFileNow();\n```",
 			"> the build failed with an error",
 			'"could not find the module"',
-			"https://example.com/some/long/path",
+			"[see the full upstream documentation page](https://example.com/some/long/path)",
 			"TypeError GitHub CI v1.2.3 src/session/agent-session.ts",
 		].join("\n");
-		expect(guard.observeReply(reply)).toBeUndefined();
-	});
-
-	it("never checks a user who writes in Latin script", () => {
-		const guard = new ResponseLanguageGuard();
-		guard.observeUserMessage("please fix the failing tests in this package", undefined);
-		expect(guard.observeReply(ENGLISH_NOTE)).toBeUndefined();
-	});
-
-	it("does not take Korean quoted in an English question as the user's language", () => {
-		const guard = new ResponseLanguageGuard();
-		guard.observeUserMessage("what does the error message 파일 없음 mean in this tool output", undefined);
-		expect(guard.observeReply(ENGLISH_NOTE)).toBeUndefined();
-	});
-
-	it("trusts the user's chosen interface language on short code-switched messages", () => {
-		const unset = new ResponseLanguageGuard();
-		unset.observeUserMessage("agent-session refactor this module properly 해줘", undefined);
-		expect(unset.observeReply(ENGLISH_NOTE)).toBeUndefined();
-		const korean = new ResponseLanguageGuard();
-		korean.observeUserMessage("agent-session refactor this module properly 해줘", "ko");
-		expect(korean.observeReply(ENGLISH_NOTE)).toBe("Korean");
-	});
-
-	it("treats a Latin-only message as a switch, unless the interface language says it is a paste", () => {
-		const unset = new ResponseLanguageGuard();
-		unset.observeUserMessage("이거 고쳐줘", undefined);
-		unset.observeUserMessage("from now on please answer me in plain English", undefined);
-		expect(unset.observeReply(ENGLISH_NOTE)).toBeUndefined();
-		const korean = new ResponseLanguageGuard();
-		korean.observeUserMessage("이거 고쳐줘", "ko");
-		korean.observeUserMessage("Error: cannot read properties of undefined while reading the config", "ko");
-		expect(korean.observeReply(ENGLISH_NOTE)).toBe("Korean");
-	});
-
-	it("tells Japanese from Chinese by kana", () => {
-		const japanese = new ResponseLanguageGuard();
-		japanese.observeUserMessage("テストを実行して失敗を直してください", undefined);
-		expect(japanese.observeReply(ENGLISH_NOTE)).toBe("Japanese");
-		expect(japanese.observeReply("测试已经通过了")).toBeUndefined();
-		const chinese = new ResponseLanguageGuard();
-		chinese.observeUserMessage("运行测试并修复失败的用例", undefined);
-		expect(chinese.observeReply(ENGLISH_NOTE)).toBe("Chinese");
-	});
-
-	it("does not count a reply in another tracked script as drift", () => {
-		const guard = new ResponseLanguageGuard();
-		guard.observeUserMessage("运行测试并修复失败的用例", undefined);
-		expect(guard.observeReply(KOREAN_NOTE)).toBeUndefined();
-	});
-
-	it("needs a few prose words before a reply counts as English", () => {
-		const guard = new ResponseLanguageGuard();
-		guard.observeUserMessage("고쳐줘", undefined);
-		expect(guard.observeReply("Done.")).toBeUndefined();
-		expect(guard.observeReply("All done now.")).toBe("Korean");
-	});
-
-	it("goes quiet after a reminder is answered in English, until a reply is in the user's script", () => {
-		const guard = new ResponseLanguageGuard();
-		guard.observeUserMessage("고쳐줘", undefined);
-		expect(guard.observeReply(ENGLISH_NOTE)).toBe("Korean");
-		guard.reminderDelivered();
-		expect(guard.observeReply(ENGLISH_NOTE)).toBeUndefined();
-		expect(guard.observeReply(ENGLISH_NOTE)).toBeUndefined();
-		// A new Korean message alone does not re-arm it: the user may have asked for English.
-		guard.observeUserMessage("계속해줘", undefined);
-		expect(guard.observeReply(ENGLISH_NOTE)).toBeUndefined();
-		expect(guard.observeReply(KOREAN_NOTE)).toBeUndefined();
-		expect(guard.observeReply(ENGLISH_NOTE)).toBe("Korean");
-	});
-
-	it("keeps a reminder owed until it is delivered", () => {
-		const guard = new ResponseLanguageGuard();
-		guard.observeUserMessage("고쳐줘", undefined);
-		expect(guard.observeReply(ENGLISH_NOTE)).toBe("Korean");
-		expect(guard.observeReply(ENGLISH_NOTE)).toBe("Korean");
-	});
-
-	it("re-arms when the user switches to another tracked script", () => {
-		const guard = new ResponseLanguageGuard();
-		guard.observeUserMessage("고쳐줘", undefined);
-		guard.observeReply(ENGLISH_NOTE);
-		guard.reminderDelivered();
-		guard.observeReply(ENGLISH_NOTE);
-		guard.observeUserMessage("テストを直してください", undefined);
-		expect(guard.observeReply(ENGLISH_NOTE)).toBe("Japanese");
-	});
-
-	it("forgets the user on reset", () => {
-		const guard = new ResponseLanguageGuard();
-		guard.observeUserMessage("고쳐줘", undefined);
-		guard.reset();
-		expect(guard.observeReply(ENGLISH_NOTE)).toBeUndefined();
+		expect(isLatinReply(reply)).toBe(false);
 	});
 });
 
@@ -171,8 +130,8 @@ describe("AgentSession response-language reminder", () => {
 
 	/** Scripted turns: each entry is the text of one assistant message and the tools it calls. */
 	function createSession(
-		turns: Array<{ text: string; tools?: string[] }>,
-		options: { guard?: boolean; tools?: string[] } = {},
+		turns: Array<{ text: string; tools?: string[]; intent?: string }>,
+		options: { guard?: boolean; tools?: string[]; history?: AgentMessage[] } = {},
 	) {
 		const tools = (options.tools ?? ["probe"]).map(echoTool);
 		const model = getBundledModel("anthropic", "claude-sonnet-4-5")!;
@@ -180,8 +139,9 @@ describe("AgentSession response-language reminder", () => {
 		let call = 0;
 		const agent = new Agent({
 			getApiKey: () => "test-key",
-			initialState: { model, systemPrompt: ["Test"], tools, messages: [] },
+			initialState: { model, systemPrompt: ["Test"], tools, messages: options.history ?? [] },
 			convertToLlm,
+			intentTracing: true,
 			streamFn: (_model, context) => {
 				modelMessages.push(structuredClone(context.messages));
 				const turn = turns[call++] ?? { text: "끝" };
@@ -191,7 +151,7 @@ describe("AgentSession response-language reminder", () => {
 						type: "toolCall" as const,
 						id: `call-${call}-${index}`,
 						name,
-						arguments: {},
+						arguments: turn.intent ? { _i: turn.intent } : {},
 					}));
 					const message: AssistantMessage = {
 						role: "assistant",
@@ -223,83 +183,129 @@ describe("AgentSession response-language reminder", () => {
 			settings: Settings.isolated({ "compaction.enabled": false }),
 			modelRegistry: new ModelRegistry(authStorage),
 			toolRegistry: new Map(tools.map(tool => [tool.name, tool])),
-			responseLanguageGuard: options.guard === false ? undefined : new ResponseLanguageGuard(),
+			responseLanguageReminders: options.guard !== false,
 		});
 		return { session, modelMessages };
 	}
 
-	function toolResults(target: AgentSession): ToolResultMessage[] {
-		return target.agent.state.messages.filter(
-			(message): message is ToolResultMessage => message.role === "toolResult",
-		);
+	const REMINDER = "Your last message was not in";
+
+	/** The requests the model received that carry the reminder. */
+	function remindedRequests(modelMessages: Message[][]): number {
+		return modelMessages.filter(request => JSON.stringify(request).includes(REMINDER)).length;
 	}
 
-	function resultText(result: ToolResultMessage): string {
-		return result.content.map(block => (block.type === "text" ? block.text : "")).join("\n");
+	function textOf(message: Message): string {
+		return typeof message.content === "string"
+			? message.content
+			: message.content.map(block => (block.type === "text" ? block.text : "")).join("\n");
 	}
 
-	it("folds one reminder into the result of an English note's tool call, after the tool's own output", async () => {
-		const { session } = createSession([
+	it("sends one reminder before the next model call after an English note, outside the tool result", async () => {
+		const { session, modelMessages } = createSession([
 			{ text: ENGLISH_NOTE, tools: ["probe"] },
 			{ text: KOREAN_NOTE, tools: ["probe"] },
 			{ text: "모두 확인했습니다." },
 		]);
 		await session.prompt("테스트 돌려보고 고쳐줘");
-		const [first, second] = toolResults(session);
-		expect(first.content[0]).toEqual({ type: "text", text: "probe output" });
-		expect(resultText(first)).toContain('<system-reminder reason="response_language">');
-		expect(resultText(first)).toContain("Your last message was not in Korean");
-		expect(resultText(second)).not.toContain("response_language");
+		const second = modelMessages[1];
+		const reminder = second.at(-1)!;
+		expect(reminder.role).toBe("user");
+		expect(textOf(reminder)).toContain('<system-reminder reason="response_language">');
+		expect(textOf(reminder)).toContain(`${REMINDER} Korean`);
+		// The tool result is the tool's own output, untouched.
+		const result = second.find((message): message is ToolResultMessage => message.role === "toolResult")!;
+		expect(textOf(result)).toBe("probe output");
+		// The reminder stays in the provider prefix for later calls but is not repeated.
+		expect(modelMessages[2].filter(message => textOf(message).includes(REMINDER))).toHaveLength(1);
 	});
 
-	it("sends the reminder to the model on the next request", async () => {
+	it("never persists, exports or exposes the reminder", async () => {
 		const { session, modelMessages } = createSession([
 			{ text: ENGLISH_NOTE, tools: ["probe"] },
 			{ text: "확인했습니다." },
 		]);
 		await session.prompt("고쳐줘");
-		const lastRequest = JSON.stringify(modelMessages.at(-1));
-		expect(lastRequest).toContain("Your last message was not in Korean");
+		expect(remindedRequests(modelMessages)).toBe(1);
+		expect(JSON.stringify(session.sessionManager.getEntries())).not.toContain(REMINDER);
+		expect(JSON.stringify(session.messages)).not.toContain(REMINDER);
+		expect(session.formatSessionAsText()).not.toContain(REMINDER);
+		expect(session.formatSessionAsText()).toContain("probe output");
 	});
 
-	it("reminds once per message even when it calls several tools", async () => {
-		const { session } = createSession([{ text: ENGLISH_NOTE, tools: ["probe", "probe"] }, { text: "끝났습니다." }]);
+	it("reminds when only the tool intents shown to the user are English", async () => {
+		const { session, modelMessages } = createSession([
+			{ text: "", tools: ["probe"], intent: "Checking the failing tests" },
+			{ text: "확인했습니다." },
+		]);
 		await session.prompt("고쳐줘");
-		const reminded = toolResults(session).filter(result => resultText(result).includes("response_language"));
-		expect(reminded).toHaveLength(1);
+		expect(remindedRequests(modelMessages)).toBe(1);
 	});
 
-	it("does not fold the reminder into an untrusted-framed debug result", async () => {
-		const { session } = createSession([{ text: ENGLISH_NOTE, tools: ["debug", "probe"] }, { text: "끝났습니다." }], {
-			tools: ["debug", "probe"],
-		});
+	it("leaves a Korean note with Korean intents alone", async () => {
+		const { session, modelMessages } = createSession([
+			{ text: KOREAN_NOTE, tools: ["probe"], intent: "실패한 테스트 확인" },
+			{ text: "확인했습니다." },
+		]);
 		await session.prompt("고쳐줘");
-		const byName = new Map(toolResults(session).map(result => [result.toolName, resultText(result)]));
-		expect(byName.get("debug")).not.toContain("response_language");
-		expect(byName.get("probe")).toContain("response_language");
+		expect(remindedRequests(modelMessages)).toBe(0);
 	});
 
-	it("stays quiet when the model keeps English after the reminder", async () => {
-		const { session } = createSession([
+	it("reminds once per user message, and again after the user writes in Korean", async () => {
+		const { session, modelMessages } = createSession([
 			{ text: ENGLISH_NOTE, tools: ["probe"] },
 			{ text: ENGLISH_NOTE, tools: ["probe"] },
 			{ text: ENGLISH_NOTE, tools: ["probe"] },
 			{ text: "Done with all of it." },
+			{ text: ENGLISH_NOTE, tools: ["probe"] },
+			{ text: "끝났습니다." },
 		]);
 		await session.prompt("고쳐줘");
-		const reminded = toolResults(session).filter(result => resultText(result).includes("response_language"));
-		expect(reminded).toHaveLength(1);
+		const firstTurnCalls = modelMessages.length;
+		expect(modelMessages.at(-1)!.filter(message => textOf(message).includes(REMINDER))).toHaveLength(1);
+		// The model ignored the reminder; the user asking again in Korean re-arms it.
+		await session.prompt("한국어로 답해줘");
+		const secondTurn = modelMessages.slice(firstTurnCalls);
+		expect(secondTurn.at(-1)!.filter(message => textOf(message).includes(REMINDER))).toHaveLength(2);
 	});
 
-	it("leaves English users and sessions without a guard alone", async () => {
+	it("learns the language from restored history when a session continues without new input", async () => {
+		const history: AgentMessage[] = [
+			{ role: "user", content: [{ type: "text", text: "이 버그 고쳐줘" }], timestamp: 1 },
+		];
+		const { session, modelMessages } = createSession(
+			[{ text: ENGLISH_NOTE, tools: ["probe"] }, { text: "확인했습니다." }],
+			{ history },
+		);
+		await session.agent.continue();
+		expect(remindedRequests(modelMessages)).toBe(1);
+	});
+
+	it("takes the language a compaction summary records when no user message is in view", async () => {
+		const history: AgentMessage[] = [
+			{
+				role: "compactionSummary",
+				summary: "## Constraints & Preferences\n- User language: Korean",
+				tokensBefore: 100,
+				timestamp: 1,
+			} as AgentMessage,
+			{ role: "user", content: [{ type: "text", text: "ok" }], timestamp: 2 },
+		];
+		const { session, modelMessages } = createSession(
+			[{ text: ENGLISH_NOTE, tools: ["probe"] }, { text: "확인했습니다." }],
+			{ history },
+		);
+		await session.agent.continue();
+		expect(remindedRequests(modelMessages)).toBe(1);
+	});
+
+	it("leaves English users and sessions without reminders alone", async () => {
 		const english = createSession([{ text: ENGLISH_NOTE, tools: ["probe"] }, { text: "All done here." }]);
 		await english.session.prompt("please run the tests and fix the failures");
-		expect(toolResults(english.session).some(result => resultText(result).includes("response_language"))).toBe(false);
+		expect(remindedRequests(english.modelMessages)).toBe(0);
 		await english.session.dispose();
-		const unguarded = createSession([{ text: ENGLISH_NOTE, tools: ["probe"] }, { text: "끝" }], { guard: false });
-		await unguarded.session.prompt("고쳐줘");
-		expect(toolResults(unguarded.session).some(result => resultText(result).includes("response_language"))).toBe(
-			false,
-		);
+		const off = createSession([{ text: ENGLISH_NOTE, tools: ["probe"] }, { text: "끝" }], { guard: false });
+		await off.session.prompt("고쳐줘");
+		expect(remindedRequests(off.modelMessages)).toBe(0);
 	});
 });

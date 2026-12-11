@@ -1,28 +1,28 @@
 /**
  * Response-language guard.
  *
- * Learns the script the user writes in from their own messages and tells a reply written in Latin script
- * apart from it. The check is by Unicode script, so it is deterministic and needs no model call. It covers
- * users who write in Korean, Japanese or Chinese; a reply to a user who writes in Latin script is never
- * checked.
+ * Tells a message the model writes in Latin script apart from the script the user writes in. The check is
+ * by Unicode script, so it is deterministic and needs no model call. It covers users who write in Korean,
+ * Japanese or Chinese; a reply to a user who writes in Latin script is never checked.
+ *
+ * The guard keeps no state of its own: {@link userLanguageOf} reads the user's language from the
+ * conversation the model sees, so a resumed, switched or handed-off transcript is judged by what it holds.
  */
 
 interface UserScript {
-	/** How the reminder names the user's language. */
+	/** How the reminder and summaries name the user's language. */
 	readonly language: string;
-	/** `ui.language` value that states a preference for this script. */
-	readonly uiLanguage: string;
 	/** Letters a reply in this script contains. */
 	readonly letters: RegExp;
 }
 
-const KOREAN: UserScript = { language: "Korean", uiLanguage: "ko", letters: /\p{Script=Hangul}/u };
+const KOREAN: UserScript = { language: "Korean", letters: /\p{Script=Hangul}/u };
 const JAPANESE: UserScript = {
 	language: "Japanese",
-	uiLanguage: "ja",
 	letters: /[\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Han}]/u,
 };
-const CHINESE: UserScript = { language: "Chinese", uiLanguage: "zh", letters: /\p{Script=Han}/u };
+const CHINESE: UserScript = { language: "Chinese", letters: /\p{Script=Han}/u };
+const SCRIPTS = [KOREAN, JAPANESE, CHINESE];
 
 const HANGUL = /\p{Script=Hangul}/gu;
 const KANA = /[\p{Script=Hiragana}\p{Script=Katakana}]/gu;
@@ -31,13 +31,14 @@ const ANY_TRACKED_SCRIPT = /[\p{Script=Hangul}\p{Script=Hiragana}\p{Script=Katak
 
 /** Script letters a user message needs before it says anything about the user's language. */
 const MIN_SCRIPT_LETTERS = 2;
-/** Latin words in a user message without any tracked script before it reads as a switch to a Latin-script language. */
-const MIN_LATIN_SWITCH_WORDS = 6;
-/** Latin words a reply needs before it counts as written in Latin script. */
-const MIN_REPLY_WORDS = 3;
+/** Latin words a message needs before it counts as written in Latin script. */
+const MIN_LATIN_WORDS = 3;
 
 /** A Latin word of ordinary prose: not an acronym, an identifier, a path, or a version. */
 const PROSE_WORD = /^\p{Script=Latin}\p{Ll}+(?:['’-]\p{Script=Latin}\p{Ll}*)*$/u;
+
+/** The `User language:` line compaction summaries and handoff documents record. */
+const RECORDED_LANGUAGE = /^[ \t]*(?:[-*][ \t]+)?[*_]*User language[*_]*:[*_]*[ \t]*([^\n]*)$/gim;
 
 /** What is left of a message once code, quoted text, links and markup are removed. */
 function proseOf(text: string): string {
@@ -47,6 +48,9 @@ function proseOf(text: string): string {
 			.replace(/```[\s\S]*?(?:```|$)/g, " ")
 			// Inline code, closed or cut off.
 			.replace(/`[^`\n]*(?:`|$)/g, " ")
+			// Markdown images and links, label included: a label is usually a page or file title.
+			.replace(/!?\[[^\]\n]*\]\([^)\n]*\)/g, " ")
+			.replace(/!?\[[^\]\n]*\]\[[^\]\n]*\]/g, " ")
 			// Block quotes and quoted text are someone else's words.
 			.replace(/^[ \t]*>.*$/gm, " ")
 			.replace(/"[^"\n]*"|“[^”\n]*”/g, " ")
@@ -68,79 +72,107 @@ function latinWords(prose: string): string[] {
 	return words;
 }
 
-/** The tracked script with the most letters in `prose`. */
-function dominantScript(prose: string): { script: UserScript; letters: number } | undefined {
+/**
+ * The tracked script with the most letters in `prose`. Han without kana is Chinese unless `current` is
+ * Japanese: a Japanese user often writes a kanji-only note such as `修正希望`.
+ */
+function dominantScript(
+	prose: string,
+	current: UserScript | undefined,
+): { script: UserScript; letters: number } | undefined {
 	const hangul = countMatches(prose, HANGUL);
 	const kana = countMatches(prose, KANA);
 	const han = countMatches(prose, HAN);
-	// Japanese is kana with Han; Han without kana is Chinese.
-	const hanScript = kana > 0 ? { script: JAPANESE, letters: kana + han } : { script: CHINESE, letters: han };
-	const dominant = hangul >= hanScript.letters ? { script: KOREAN, letters: hangul } : hanScript;
+	const hanScript = kana > 0 || current === JAPANESE ? JAPANESE : CHINESE;
+	const dominant =
+		hangul >= kana + han ? { script: KOREAN, letters: hangul } : { script: hanScript, letters: kana + han };
 	return dominant.letters > 0 ? dominant : undefined;
 }
 
-export class ResponseLanguageGuard {
-	/** Script the user writes in; undefined while unknown or Latin. */
-	#script: UserScript | undefined;
-	/**
-	 * `reminded`: a reminder went out and the next reply answers it. `quiet`: that reply stayed in Latin
-	 * script, so the user asked for it; no reminder until a reply is in the user's script again.
-	 */
-	#state: "armed" | "reminded" | "quiet" = "armed";
+/** A message in the conversation, reduced to what the guard reads. */
+export type LanguageEvidence =
+	/** The user's own words. */
+	| { kind: "user"; text: string }
+	/** A summary or handoff document that may record the user's language. */
+	| { kind: "summary"; text: string };
 
-	/** Forget the user; the conversation changed. */
-	reset(): void {
-		this.#script = undefined;
-		this.#state = "armed";
+/**
+ * What a user message says about the user's language: the script it is written in, `"latin"` when it is
+ * Latin prose with no tracked script, or `undefined` when it says nothing (too short, code, a paste the
+ * user's script outweighs).
+ */
+function scriptOfUserMessage(text: string, current: UserScript | undefined): UserScript | "latin" | undefined {
+	const prose = proseOf(text);
+	const words = latinWords(prose);
+	const dominant = dominantScript(prose, current);
+	if (dominant) {
+		if (dominant.letters < MIN_SCRIPT_LETTERS) return undefined;
+		// The script has to outweigh the Latin prose around it, so Korean quoted in an English question
+		// does not read as the user's language. A user who wrote in the script before keeps it when they
+		// mix in English terms or a pasted error line.
+		const latinLetters = words.reduce((total, word) => total + word.length, 0);
+		return dominant.script === current || dominant.letters >= latinLetters ? dominant.script : undefined;
 	}
+	return words.length >= MIN_LATIN_WORDS ? "latin" : undefined;
+}
 
-	/**
-	 * Take a message the user wrote. `uiLanguage` is the interface language the user chose: its script is
-	 * trusted on sight, and Latin text from that user is a paste rather than a switch of language.
-	 */
-	observeUserMessage(text: string, uiLanguage: string | undefined): void {
-		const prose = proseOf(text);
-		const words = latinWords(prose);
-		const dominant = dominantScript(prose);
-		if (dominant) {
-			if (dominant.letters < MIN_SCRIPT_LETTERS) return;
-			// Without a stated preference the script has to outweigh the Latin prose around it, so
-			// Korean pasted into an English question does not read as the user's language.
-			const latinLetters = words.reduce((total, word) => total + word.length, 0);
-			if (dominant.script.uiLanguage === uiLanguage || dominant.letters >= latinLetters) {
-				this.#setScript(dominant.script);
-			}
-		} else if (words.length >= MIN_LATIN_SWITCH_WORDS && this.#script?.uiLanguage !== uiLanguage) {
-			this.#setScript(undefined);
+function recordedScript(text: string): UserScript | "latin" | undefined {
+	let recorded: string | undefined;
+	for (const match of text.matchAll(RECORDED_LANGUAGE)) recorded = match[1];
+	if (recorded === undefined) return undefined;
+	const named = SCRIPTS.find(script => new RegExp(`\\b${script.language}\\b`, "i").test(recorded));
+	return named ?? (/\p{L}/u.test(recorded) ? "latin" : undefined);
+}
+
+/** Consecutive Latin-only user messages that mean the user now writes in a Latin-script language. */
+const LATIN_SWITCH_MESSAGES = 2;
+
+/**
+ * The language a reminder should name, or `undefined` when the user writes in Latin script or their
+ * language is unknown.
+ *
+ * Reads the conversation in order: each user message in a tracked script sets the language, and a recorded
+ * `User language:` line in a summary or handoff stands in for the messages it replaced. One Latin-only user
+ * message is not enough to change it: it is as likely a pasted log as a switch to English. Two in a row,
+ * or a summary that records a Latin-script language, mean the user now writes in that language.
+ */
+export function userLanguageOf(evidence: Iterable<LanguageEvidence>): string | undefined {
+	let script: UserScript | undefined;
+	let latinMessages = 0;
+	for (const item of evidence) {
+		if (item.kind === "summary") {
+			const recorded = recordedScript(item.text);
+			if (recorded === undefined) continue;
+			script = recorded === "latin" ? undefined : recorded;
+			latinMessages = 0;
+			continue;
+		}
+		const seen = scriptOfUserMessage(item.text, script);
+		if (seen === undefined) continue;
+		if (seen === "latin") {
+			latinMessages++;
+			if (latinMessages >= LATIN_SWITCH_MESSAGES) script = undefined;
+		} else {
+			script = seen;
+			latinMessages = 0;
 		}
 	}
+	return script?.language;
+}
 
-	/**
-	 * Take a finished assistant reply. Returns the language to name in a reminder when the reply is in
-	 * Latin script although the user writes in another one and a reminder is due.
-	 */
-	observeReply(text: string): string | undefined {
-		const script = this.#script;
-		if (!script) return undefined;
-		const prose = proseOf(text);
-		if (ANY_TRACKED_SCRIPT.test(prose)) {
-			// A reply in another tracked script is not the drift into English this guards against.
-			if (script.letters.test(prose)) this.#state = "armed";
-			return undefined;
-		}
-		if (latinWords(prose).length < MIN_REPLY_WORDS) return undefined;
-		if (this.#state === "reminded") this.#state = "quiet";
-		return this.#state === "armed" ? script.language : undefined;
-	}
+/**
+ * Whether a message the model wrote is in Latin script although the user writes in `language`: enough
+ * Latin prose and none of the tracked scripts. A message in another tracked script is not the drift into
+ * English this guards against.
+ */
+export function isLatinReply(text: string): boolean {
+	const prose = proseOf(text);
+	if (ANY_TRACKED_SCRIPT.test(prose)) return false;
+	return latinWords(prose).length >= MIN_LATIN_WORDS;
+}
 
-	/** The reminder for the last reply reached the model. */
-	reminderDelivered(): void {
-		if (this.#state === "armed") this.#state = "reminded";
-	}
-
-	#setScript(script: UserScript | undefined): void {
-		if (this.#script === script) return;
-		this.#script = script;
-		this.#state = "armed";
-	}
+/** Whether `text` contains letters of the script `language` names. */
+export function isInLanguage(text: string, language: string): boolean {
+	const script = SCRIPTS.find(candidate => candidate.language === language);
+	return script?.letters.test(proseOf(text)) === true;
 }
