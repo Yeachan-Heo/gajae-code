@@ -1512,6 +1512,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 			const singleParams: TaskParams = { ...params, tasks: [taskItem] };
 			const label = uniqueId;
 			try {
+				if (taskItem.await) manager.assertAwaitedJobsSupported(session.getAgentId?.() ?? undefined);
 				const managedPersistence = asyncParentArtifactManager?.getManagedStore()
 					? createManagedTaskPersistence(asyncParentArtifactManager, uniqueId)
 					: undefined;

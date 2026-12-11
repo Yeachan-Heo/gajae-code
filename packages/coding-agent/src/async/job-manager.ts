@@ -1186,6 +1186,12 @@ export class AsyncJobManager {
 		}
 	}
 
+	assertAwaitedJobsSupported(ownerId: string | undefined): void {
+		if (!this.#awaitedOwners.get(ownerId)?.canWake()) {
+			throw new Error("This host cannot wake automatically for awaited jobs.");
+		}
+	}
+
 	/** Bind only hosts that can admit agent-initiated turns, scoped to the exact owner. */
 	bindAwaitedJobs(ownerId: string | undefined, barrier: AwaitedJobs, canWake: () => boolean): () => void {
 		if (this.#awaitedOwners.has(ownerId)) throw new Error("Awaited-job owner already bound");
@@ -1212,9 +1218,7 @@ export class AsyncJobManager {
 			throw new Error("Async job manager is disposed");
 		}
 		const awaited = options?.await ? this.#awaitedOwners.get(options.ownerId) : undefined;
-		if (options?.await && !awaited?.canWake()) {
-			throw new Error("This host cannot wake automatically for awaited jobs.");
-		}
+		if (options?.await) this.assertAwaitedJobsSupported(options.ownerId);
 		if (options?.ownerId && this.#isOwnerSubagentShutdownFenced(options.ownerId)) {
 			throw new OwnerSubagentShutdownError();
 		}

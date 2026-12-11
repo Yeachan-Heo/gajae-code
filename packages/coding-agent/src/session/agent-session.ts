@@ -27628,6 +27628,10 @@ export class AgentSession {
 				// manager under it (review thread P1).
 				this.#rekeyJobManagerForSessionIdentity(rollbackSessionState.sessionId, rollbackSessionState.sessionFile);
 				committed = true;
+				// Invalidate predecessor formatting only once rollback is no longer possible.
+				this.#awaitedJobs.clear();
+				this.#awaitedResultGeneration++;
+				this.#awaitedResultPending = false;
 				await this.#runToolSessionTransitionCleanups();
 				this.#terminalizeQueuedSdkWorkForSessionTransition([
 					...rollbackAgentSteeringQueue,

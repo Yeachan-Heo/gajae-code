@@ -3,6 +3,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { Agent, type AgentMessage } from "@gajae-code/agent-core";
+import * as compactionModule from "@gajae-code/agent-core/compaction";
 import { type DeveloperMessage, getBundledModel, type TextContent } from "@gajae-code/ai";
 import { createMockModel, type MockModelHandle } from "@gajae-code/ai/providers/mock";
 import { AsyncJobManager } from "@gajae-code/coding-agent/async";
@@ -194,6 +195,66 @@ describe("AgentSession todo completion reminder", () => {
 		if (errors.length === 1) throw errors[0];
 		if (errors.length > 1) throw new AggregateError(errors, "Fixture cleanup failed");
 	});
+
+	for (const phase of ["queued", "formatting", "rollback"] as const) {
+		it(`handoff isolates awaited outcomes during ${phase}`, async () => {
+			settings.set("todo.reminders", false);
+			await session.prompt("predecessor");
+			const handoffEntered = Promise.withResolvers<void>();
+			const finishHandoff = Promise.withResolvers<void>();
+			vi.spyOn(compactionModule, "generateHandoff").mockImplementation(async () => {
+				handoffEntered.resolve();
+				await finishHandoff.promise;
+				return "Continue in successor";
+			});
+			const formattingEntered = Promise.withResolvers<void>();
+			const finishFormatting = Promise.withResolvers<void>();
+			if (phase !== "queued") {
+				vi.spyOn(asyncResultFormatting, "formatAsyncResultForFollowUp").mockImplementation(
+					async (_manager, text) => {
+						formattingEntered.resolve();
+						await finishFormatting.promise;
+						return text;
+					},
+				);
+			}
+			if (phase === "rollback") {
+				vi.spyOn(session.sessionManager, "prepareNewSession").mockRejectedValueOnce(new Error("prepare refused"));
+			}
+			const predecessor = session.sessionId;
+			const transition = session.handoff();
+			await handoffEntered.promise;
+			const enqueued = vi.spyOn(session.yieldQueue, "enqueue");
+			const id = manager.register("bash", "predecessor", async () => "PREDECESSOR OUTCOME", { await: true });
+			await manager.getJob(id)!.promise;
+			if (phase === "queued") {
+				await withTimeout(
+					(async () => {
+						while (!enqueued.mock.calls.some(([kind]) => kind === "async-result")) await Bun.sleep(5);
+					})(),
+					2000,
+					"Awaited outcome was not queued",
+				);
+			} else await formattingEntered.promise;
+			finishHandoff.resolve();
+			if (phase === "rollback") await expect(transition).rejects.toThrow("prepare refused");
+			else await transition;
+			finishFormatting.resolve();
+			await Bun.sleep(1000);
+			const outcomes = session.agent.state.messages.filter(
+				message => message.role === "custom" && message.customType === "async-result",
+			);
+			if (phase === "rollback") {
+				expect(session.sessionId).toBe(predecessor);
+				expect(outcomes).toHaveLength(1);
+				expect(JSON.stringify(outcomes)).toContain("PREDECESSOR OUTCOME");
+			} else {
+				expect(session.sessionId).not.toBe(predecessor);
+				expect(outcomes).toHaveLength(0);
+				expect(session.isAwaitingJobs).toBe(false);
+			}
+		});
+	}
 
 	it("rejects await before execution when the host has no result-delivery owner", () => {
 		const unregister = session.yieldQueue.register("async-result", { build: () => null });

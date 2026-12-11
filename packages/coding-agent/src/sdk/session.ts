@@ -91,6 +91,7 @@ import { describeFoldReceipt } from "../session/fold-coordinator";
 import type { BashRestrictionProfile } from "../tools/bash-allowed-prefixes";
 import { wrapUntrustedContent } from "../tools/fetch";
 import { SearchTool } from "../tools/search";
+import { escapeXmlAttribute } from "../utils/xml-escape";
 import "../discovery";
 import { resolveConfigValue } from "../config/resolve-config-value";
 import { resolveGlobalUserSkillLinkTrust } from "../config/skill-settings-defaults";
@@ -310,7 +311,7 @@ export function captureCursorEditTool<T>(
 	return toolRegistry.has("edit") ? createReplaceTool() : undefined;
 }
 
-function buildAsyncResultBatchMessage(entries: AsyncResultEntry[]): CustomMessage<AsyncResultDetails> | null {
+export function buildAsyncResultBatchMessage(entries: AsyncResultEntry[]): CustomMessage<AsyncResultDetails> | null {
 	if (entries.length === 0) return null;
 	// Partition denied owned-completion entries out ENTIRELY before batch
 	// construction (AC 36 zero final calls from stopped work): a denied entry —
@@ -376,7 +377,12 @@ function buildAsyncResultBatchMessage(entries: AsyncResultEntry[]): CustomMessag
 		customType: "async-result",
 		content: prompt.render(asyncResultTemplate, {
 			multiple: jobs.length > 1,
-			jobs,
+			jobs: jobs.map(job => ({
+				...job,
+				jobId: escapeXmlAttribute(job.jobId),
+				label: job.label === undefined ? undefined : escapeXmlAttribute(job.label),
+				result: escapeXmlAttribute(job.result),
+			})),
 		}),
 		display: true,
 		attribution: "agent",

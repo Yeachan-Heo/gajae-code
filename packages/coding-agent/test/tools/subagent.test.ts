@@ -51,6 +51,17 @@ function createManager(): AsyncJobManager {
 }
 
 describe("await creation schemas", () => {
+	it("recommends awaited bash only when its async schema is enabled", () => {
+		const session = createSession();
+		const disabled = new BashTool(session);
+		expect(disabled.description).toContain("Async bash is disabled");
+		expect(disabled.description).not.toContain("async:true, await:true");
+		session.settings.set("async.enabled", true);
+		const enabled = new BashTool(session);
+		expect(enabled.description).toContain("async:true, await:true");
+		expect(enabled.description).not.toContain("Async bash is disabled");
+	});
+
 	it("keeps awaited and independent tasks distinct within the same batch", () => {
 		const batch = taskSchema.parse({
 			agent: "executor",
