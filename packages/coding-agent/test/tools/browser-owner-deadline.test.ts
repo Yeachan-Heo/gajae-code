@@ -104,7 +104,8 @@ describe("browser owner deadline", () => {
 			await started.promise;
 			try {
 				expect(getTab(tab.name)).toBeUndefined();
-				expect(browser.refCount).toBe(shared ? 2 : 1);
+				// Recovery preserves its target while acquisition separately reserves the new worker.
+				expect(browser.refCount).toBe(shared ? 3 : 2);
 				expireBrowserReleaseForOwner("owner");
 				expect(browser.refCount).toBe(shared ? 1 : 0);
 				if (shared) {
