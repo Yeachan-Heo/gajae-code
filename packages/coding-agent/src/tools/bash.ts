@@ -1575,10 +1575,19 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			await assertCwdInsideWorkspace(this.session.cwd, commandCwd);
 		}
 		// Issue #8338: refuse recursive deletion of the filesystem root, the home
-		// directory, the session root, or a parent of the working directory. A
-		// `HOME=... cmd` prefix does not change `$HOME` for later commands, so the
-		// guard expands it with this process's home, not the command's text.
-		const recursiveDeletion = checkRecursiveDeletion(command, { cwd: commandCwd, sessionRoot: this.session.cwd });
+		// directory, the session root, or a parent of the working directory.
+		// Variables expand from the environment the command will run with.
+		const guardEnv: Record<string, string | undefined> = {
+			...process.env,
+			...this.session.settings.getShellConfig().env,
+			...resolvedEnv,
+		};
+		for (const name of unsetEnv) delete guardEnv[name];
+		const recursiveDeletion = checkRecursiveDeletion(command, {
+			cwd: commandCwd,
+			sessionRoot: this.session.cwd,
+			env: guardEnv,
+		});
 		if (recursiveDeletion.block) {
 			throw new ToolError(recursiveDeletion.reason ?? "Blocked: recursive deletion of a protected directory.");
 		}

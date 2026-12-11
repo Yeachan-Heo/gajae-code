@@ -1,20 +1,22 @@
 /**
- * Refuse recursive deletions whose target is the filesystem root, the user's
+ * Refuse recursive deletions whose target is the filesystem root, the account
  * home directory, the session root, or a directory that contains the working
  * directory (issue #8338).
  *
- * A per-command assignment such as `HOME=$(mktemp -d) cmd` changes HOME only
- * for that command, so a following `rm -rf "$HOME"` still removes the real
- * home directory. This guard therefore expands `$HOME`, `${HOME}` and `~`
- * with the agent process's own home directory and ignores assignments in the
- * command text.
+ * The command text is parsed and replayed in order. Shell variables assigned
+ * in the command and `cd` are tracked; `$HOME`, `$PWD` and other variables are
+ * expanded from the execution environment; command substitutions, brace
+ * groups, `sh -c`/`bash -c`, `eval`, `env -S`, `trap`, `xargs`, here-strings
+ * and here-documents are looked into. A per-command assignment such as
+ * `HOME=$(mktemp -d) cmd` changes `HOME` only for that command, so a following
+ * `rm -rf "$HOME"` is checked against the real home directory.
  *
- * Covered: `rm` with `-r`, `-R` or `--recursive`, and `find <start> ... -delete`,
- * including behind common wrappers (`sudo`, `env`, `command`, `nohup`, ...) and
- * inside `sh -c`/`bash -c` strings. An operand that mentions the home directory
- * but cannot be resolved statically (another variable, a command substitution)
- * is refused rather than guessed. This is best-effort static analysis, not a
- * sandbox: interpreter one-liners and scripts are out of its reach.
+ * Covered: `rm` with `-r`, `-R` or `--recursive`, and `find <start> ...` with
+ * `-delete` or `-exec rm -r`. When an operand of such a command cannot be
+ * worked out before the command runs, the command is refused rather than
+ * guessed; the one exception is a variable assigned from `$(mktemp ...)` in
+ * the same command. This is best-effort static analysis, not a sandbox:
+ * scripts, shell functions and interpreter one-liners are out of its reach.
  */
 import * as fs from "node:fs";
 import * as os from "node:os";
@@ -25,8 +27,12 @@ export interface RecursiveDeleteGuardOptions {
 	cwd: string;
 	/** Root of the agent session; deleting it is refused. */
 	sessionRoot?: string;
-	/** The agent process's home directory. Defaults to `os.homedir()`. */
+	/** The agent process's home directory, which is always protected. Defaults to `$HOME` of this process, else `os.homedir()`. */
 	home?: string;
+	/** Environment the command runs with. Defaults to `process.env`. */
+	env?: Record<string, string | undefined>;
+	/** Platform whose path rules apply. Defaults to `process.platform`. */
+	platform?: NodeJS.Platform;
 }
 
 export interface RecursiveDeleteGuardResult {
@@ -34,15 +40,68 @@ export interface RecursiveDeleteGuardResult {
 	reason?: string;
 }
 
-/** One shell word. `value` is undefined when the word cannot be resolved statically. */
+type Part =
+	| { kind: "text"; text: string; quoted: boolean }
+	| { kind: "var"; name: string; fallback?: string; unsetOnly?: boolean }
+	| { kind: "tilde" }
+	| { kind: "sub"; body: string }
+	| { kind: "opaque" };
+
 interface Word {
-	value: string | undefined;
-	mentionsHome: boolean;
-	/** An unquoted glob character appears in the word. */
-	globbed: boolean;
+	parts: Part[];
 }
 
-const SHELLS = new Set(["sh", "bash", "dash", "zsh", "ksh", "ash"]);
+interface Redirect {
+	op: string;
+	target?: Word;
+}
+
+interface Command {
+	words: Word[];
+	redirects: Redirect[];
+	/** Separator that ends this command: `;`, `&&`, `||`, `|`, `&`, `;;`, newline, `(` or `)`. */
+	next: string;
+}
+
+/** One possible result of expanding a word. */
+interface Expansion {
+	/** Expanded text, or undefined when it cannot be known before running. */
+	text: string | undefined;
+	/** Text with literal glob characters escaped by a backslash. */
+	glob: string;
+	/** An unquoted glob character appears. */
+	globbed: boolean;
+	/** The word is a variable assigned from `$(mktemp ...)`. */
+	temp: boolean;
+	/** Text to parse again as shell input, with unknown pieces replaced by a marker. */
+	script: string;
+}
+
+interface State {
+	vars: Map<string, Expansion[]>;
+	env: Record<string, string | undefined>;
+	/** Directories the shell may be in. */
+	cwds: string[];
+	/** Directories to merge back into `cwds` once a `cd ... &&` chain ends. */
+	pendingCwds: string[];
+	cwdUnknown: boolean;
+}
+
+interface Context {
+	accountHome: string;
+	/** Protected directories by comparison key, with a description. */
+	targets: Map<string, string>;
+	pathApi: typeof path.posix;
+	windows: boolean;
+	realpath: boolean;
+}
+
+/** Stands for text that cannot be known; recognized in every quoting context. */
+const UNKNOWN = "\uE000";
+const MAX_DEPTH = 8;
+const MAX_EXPANSIONS = 64;
+const SHELLS = new Set(["sh", "bash", "dash", "zsh", "ksh", "ash", "mksh"]);
+const KEYWORDS = new Set(["{", "!", "if", "then", "else", "elif", "do", "while", "until", "coproc"]);
 const WRAPPERS = new Set([
 	"sudo",
 	"doas",
@@ -51,201 +110,575 @@ const WRAPPERS = new Set([
 	"exec",
 	"nohup",
 	"nice",
+	"ionice",
+	"stdbuf",
 	"time",
 	"env",
 	"setsid",
 	"timeout",
+	"busybox",
 ]);
 const OPTIONS_WITH_ARGUMENT: Record<string, Set<string>> = {
 	sudo: new Set(["-u", "-g", "-C", "-D", "-h", "-p", "-r", "-t", "-U"]),
 	doas: new Set(["-u", "-C"]),
+	exec: new Set(["-a"]),
 	nice: new Set(["-n"]),
-	env: new Set(["-u", "-C", "-S"]),
+	ionice: new Set(["-c", "-n", "-p", "-P", "-u"]),
+	stdbuf: new Set(["-i", "-o", "-e"]),
+	env: new Set(["-u", "-C"]),
 	timeout: new Set(["-k", "-s"]),
+	xargs: new Set(["-a", "-d", "-E", "-I", "-L", "-n", "-P", "-s", "--arg-file", "--delimiter", "--max-args"]),
+	find: new Set(["-D"]),
 };
-const ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*\+?=/u;
-const MAX_DEPTH = 4;
+const ASSIGNMENT = /^([A-Za-z_][A-Za-z0-9_]*)(\+?)=/u;
+const DECLARATIONS = new Set(["export", "declare", "typeset", "local", "readonly"]);
+const STDIN_REDIRECTS = new Set(["<<<", "<<", "<<-"]);
 
-/** Splits a command into simple commands, each a list of words. */
-function splitCommands(command: string, home: string): Word[][] {
-	const commands: Word[][] = [];
-	let words: Word[] = [];
-	let value: string | undefined = "";
-	let mentionsHome = false;
-	let globbed = false;
-	let started = false;
-	// The word after `<` or `>` names a redirection target, not an argument.
-	let redirectTarget = false;
+// ---------------------------------------------------------------------------
+// Parsing
+// ---------------------------------------------------------------------------
 
-	const endWord = () => {
-		if (started && !redirectTarget) words.push({ value, mentionsHome, globbed });
-		if (started) redirectTarget = false;
-		value = "";
-		mentionsHome = false;
-		globbed = false;
-		started = false;
-	};
-	const endCommand = () => {
-		endWord();
-		if (words.length > 0) commands.push(words);
-		words = [];
-	};
-	const append = (text: string | undefined) => {
-		value = value === undefined || text === undefined ? undefined : value + text;
-		started = true;
-	};
-	// Reads `$NAME`, `${NAME}`, `$(...)` or `` `...` `` at `index` and returns the index of its last character.
-	const readExpansion = (index: number): number => {
-		const next = command[index + 1];
-		if (command[index] === "`" || next === "(") {
-			const close = command[index] === "`" ? "`" : ")";
-			let depth = 0;
-			let end = index + 1;
-			for (; end < command.length; end += 1) {
-				if (close === ")" && command[end] === "(") depth += 1;
-				if (command[end] === close && (close === "`" ? end > index : --depth === 0)) break;
+class Parser {
+	#index = 0;
+	readonly #commands: Command[] = [];
+	#words: Word[] = [];
+	#redirects: Redirect[] = [];
+	#parts: Part[] = [];
+	#started = false;
+	#pendingRedirect: Redirect | undefined;
+	readonly #heredocs: { redirect: Redirect; delimiter: string; quoted: boolean; strip: boolean }[] = [];
+
+	constructor(readonly source: string) {}
+
+	parse(): Command[] {
+		const src = this.source;
+		while (this.#index < src.length) {
+			const char = src[this.#index]!;
+			if (char === UNKNOWN) {
+				this.#push({ kind: "opaque" });
+				this.#index += 1;
+			} else if (char === "'") {
+				const end = src.indexOf("'", this.#index + 1);
+				const close = end === -1 ? src.length : end;
+				this.#pushText(src.slice(this.#index + 1, close), true);
+				this.#index = close + 1;
+			} else if (char === '"') {
+				this.#index = this.#readDoubleQuoted(this.#index + 1);
+			} else if (char === "\\") {
+				if (src[this.#index + 1] !== "\n" && this.#index + 1 < src.length) {
+					this.#pushText(src[this.#index + 1]!, true);
+				}
+				this.#index += 2;
+			} else if (char === "$" || char === "`") {
+				this.#index = this.#readExpansion(this.#index, false);
+			} else if (char === "#" && !this.#started) {
+				while (this.#index < src.length && src[this.#index] !== "\n") this.#index += 1;
+			} else if (char === "~" && this.#atTildePosition()) {
+				let end = this.#index + 1;
+				while (end < src.length && /[A-Za-z0-9_.+-]/u.test(src[end]!)) end += 1;
+				this.#push(end === this.#index + 1 ? { kind: "tilde" } : { kind: "opaque" });
+				this.#index = end;
+			} else if (char === "<" || char === ">" || (char === "&" && src[this.#index + 1] === ">")) {
+				this.#readRedirect();
+			} else if (";&|\n()".includes(char)) {
+				const pair = src.slice(this.#index, this.#index + 2);
+				const separator = ["&&", "||", ";;", "|&"].includes(pair) ? pair : char;
+				this.#endCommand(separator === "|&" ? "|" : separator);
+				this.#index += separator.length;
+				if (char === "\n") this.#readHeredocBodies();
+			} else if (/\s/u.test(char)) {
+				this.#endWord();
+				this.#index += 1;
+			} else {
+				let end = this.#index + 1;
+				while (end < src.length && !/[\s'"\\$`;&|()<>#~\uE000]/u.test(src[end]!)) end += 1;
+				this.#pushText(src.slice(this.#index, end), false);
+				this.#index = end;
 			}
-			append(undefined);
+		}
+		this.#endCommand("\n");
+		return this.#commands;
+	}
+
+	/** `~` expands at the start of a word and right after `=` in an assignment. */
+	#atTildePosition(): boolean {
+		if (!this.#started) return true;
+		const [first] = this.#parts;
+		return (
+			this.#parts.length === 1 &&
+			first?.kind === "text" &&
+			!first.quoted &&
+			ASSIGNMENT.test(first.text) &&
+			first.text.endsWith("=")
+		);
+	}
+
+	#push(part: Part) {
+		this.#parts.push(part);
+		this.#started = true;
+	}
+
+	#pushText(text: string, quoted: boolean) {
+		const last = this.#parts.at(-1);
+		if (last?.kind === "text" && last.quoted === quoted) last.text += text;
+		else this.#parts.push({ kind: "text", text, quoted });
+		this.#started = true;
+	}
+
+	#endWord() {
+		if (!this.#started) return;
+		const word = { parts: this.#parts };
+		if (this.#pendingRedirect) {
+			this.#pendingRedirect.target = word;
+			this.#pendingRedirect = undefined;
+		} else {
+			this.#words.push(word);
+		}
+		this.#parts = [];
+		this.#started = false;
+	}
+
+	#endCommand(next: string) {
+		this.#endWord();
+		this.#pendingRedirect = undefined;
+		if (this.#words.length > 0 || this.#redirects.length > 0) {
+			this.#commands.push({ words: this.#words, redirects: this.#redirects, next });
+		}
+		this.#words = [];
+		this.#redirects = [];
+	}
+
+	#readRedirect() {
+		const src = this.source;
+		// `2>file`: the descriptor number is not an argument.
+		const [first] = this.#parts;
+		if (this.#parts.length === 1 && first?.kind === "text" && !first.quoted && /^\d+$/u.test(first.text)) {
+			this.#parts = [];
+			this.#started = false;
+		}
+		this.#endWord();
+		let op = "";
+		if (src[this.#index] === "&") {
+			// `&>` or `&>>`
+			op = "&";
+			this.#index += 1;
+			while (src[this.#index] === ">" && op.length < 3) {
+				op += ">";
+				this.#index += 1;
+			}
+		} else {
+			while (this.#index < src.length && op.length < 3) {
+				const char = src[this.#index]!;
+				const fits =
+					char === "<" ||
+					char === ">" ||
+					(char === "&" && op !== "") ||
+					(char === "|" && op === ">") ||
+					(char === "-" && op === "<<");
+				if (!fits) break;
+				op += char;
+				this.#index += 1;
+			}
+		}
+		// `<(...)` and `>(...)` are process substitutions; their body is parsed as commands.
+		if ((op === "<" || op === ">") && src[this.#index] === "(") return;
+		// `>&2`, `<&-`: a descriptor, not a file.
+		if (op.endsWith("&") && op !== "&") {
+			const match = /^\s*(\d+|-)(?![^\s;&|()<>])/u.exec(src.slice(this.#index));
+			if (match) {
+				this.#index += match[0].length;
+				return;
+			}
+		}
+		const redirect: Redirect = { op };
+		this.#redirects.push(redirect);
+		if (op === "<<" || op === "<<-") {
+			while (this.#index < src.length && /[ \t]/u.test(src[this.#index]!)) this.#index += 1;
+			let delimiter = "";
+			let quoted = false;
+			while (this.#index < src.length && !/[\s;&|()<>]/u.test(src[this.#index]!)) {
+				const char = src[this.#index]!;
+				if (char === "'" || char === '"') {
+					quoted = true;
+					const end = src.indexOf(char, this.#index + 1);
+					const close = end === -1 ? src.length : end;
+					delimiter += src.slice(this.#index + 1, close);
+					this.#index = close + 1;
+				} else if (char === "\\") {
+					quoted = true;
+					delimiter += src[this.#index + 1] ?? "";
+					this.#index += 2;
+				} else {
+					delimiter += char;
+					this.#index += 1;
+				}
+			}
+			if (delimiter !== "") this.#heredocs.push({ redirect, delimiter, quoted, strip: op === "<<-" });
+			return;
+		}
+		this.#pendingRedirect = redirect;
+	}
+
+	#readHeredocBodies() {
+		const src = this.source;
+		for (const heredoc of this.#heredocs.splice(0)) {
+			const lines: string[] = [];
+			while (this.#index < src.length) {
+				let end = src.indexOf("\n", this.#index);
+				if (end === -1) end = src.length;
+				let line = src.slice(this.#index, end);
+				this.#index = end + 1;
+				if (heredoc.strip) line = line.replace(/^\t+/u, "");
+				if (line === heredoc.delimiter) break;
+				lines.push(line);
+			}
+			const body = `${lines.join("\n")}\n`;
+			heredoc.redirect.target = heredoc.quoted
+				? { parts: [{ kind: "text", text: body, quoted: true }] }
+				: { parts: new Parser(body).#readHeredocText() };
+		}
+	}
+
+	/** Reads the whole source as the body of an unquoted here-document. */
+	#readHeredocText(): Part[] {
+		const src = this.source;
+		let index = 0;
+		while (index < src.length) {
+			const char = src[index]!;
+			if (char === "\\" && "$`\\\n".includes(src[index + 1] ?? "")) {
+				if (src[index + 1] !== "\n") this.#pushText(src[index + 1]!, true);
+				index += 2;
+			} else if (char === "$" || char === "`") {
+				index = this.#readExpansion(index, true);
+			} else {
+				this.#pushText(char, true);
+				index += 1;
+			}
+		}
+		return this.#parts;
+	}
+
+	/** Reads a double-quoted string starting after its opening quote; returns the index after the closing quote. */
+	#readDoubleQuoted(start: number): number {
+		const src = this.source;
+		let index = start;
+		this.#started = true;
+		while (index < src.length && src[index] !== '"') {
+			const char = src[index]!;
+			if (char === UNKNOWN) {
+				this.#push({ kind: "opaque" });
+				index += 1;
+			} else if (char === "\\" && index + 1 < src.length) {
+				const next = src[index + 1]!;
+				if (next !== "\n") this.#pushText('$`"\\'.includes(next) ? next : `\\${next}`, true);
+				index += 2;
+			} else if (char === "$" || char === "`") {
+				index = this.#readExpansion(index, true);
+			} else {
+				this.#pushText(char, true);
+				index += 1;
+			}
+		}
+		return index + 1;
+	}
+
+	/** Reads an expansion at `index`; returns the index after it. */
+	#readExpansion(index: number, quoted: boolean): number {
+		const src = this.source;
+		const next = src[index + 1];
+		if (src[index] === "`") {
+			let end = index + 1;
+			let body = "";
+			while (end < src.length && src[end] !== "`") {
+				if (src[end] === "\\" && end + 1 < src.length) {
+					body += "$`\\".includes(src[end + 1]!) ? src[end + 1] : src.slice(end, end + 2);
+					end += 2;
+				} else body += src[end++];
+			}
+			this.#push({ kind: "sub", body });
+			return end + 1;
+		}
+		if (next === "'" && !quoted) {
+			const [text, end] = readAnsiC(src, index + 2);
+			this.#pushText(text, true);
 			return end;
 		}
-		let name = "";
-		let end = index + 1;
+		if (next === '"' && !quoted) return this.#readDoubleQuoted(index + 2);
+		if (next === "(") {
+			const end = matchParen(src, index + 1);
+			if (src[index + 2] === "(") this.#push({ kind: "opaque" });
+			else this.#push({ kind: "sub", body: src.slice(index + 2, end) });
+			return end + 1;
+		}
 		if (next === "{") {
-			const close = command.indexOf("}", index + 2);
-			if (close === -1) {
-				append(undefined);
-				return command.length;
+			let depth = 0;
+			let end = index + 1;
+			for (; end < src.length; end += 1) {
+				if (src[end] === "{") depth += 1;
+				else if (src[end] === "}" && --depth === 0) break;
 			}
-			name = command.slice(index + 2, close);
-			end = close;
-		} else {
-			while (end < command.length && /[A-Za-z0-9_]/u.test(command[end]!)) {
-				name += command[end];
-				end += 1;
+			const inner = src.slice(index + 2, end);
+			const simple = /^([A-Za-z_][A-Za-z0-9_]*)(?:(:?-)([^$`'"\\{}]*))?$/u.exec(inner);
+			if (simple) {
+				this.#push({
+					kind: "var",
+					name: simple[1]!,
+					fallback: simple[2] ? simple[3] : undefined,
+					unsetOnly: simple[2] === "-",
+				});
+			} else {
+				this.#push({ kind: "opaque" });
 			}
-			end -= 1;
-			if (name === "") {
-				append("$");
-				return index;
-			}
+			return end + 1;
 		}
-		if (name === "HOME") {
-			mentionsHome = true;
-			append(home);
-		} else {
-			if (name.startsWith("HOME")) mentionsHome = true;
-			append(undefined);
+		const name = /^[A-Za-z_][A-Za-z0-9_]*/u.exec(src.slice(index + 1))?.[0];
+		if (name) {
+			this.#push({ kind: "var", name });
+			return index + 1 + name.length;
 		}
-		return end;
-	};
+		if (next !== undefined && /[0-9@*#?$!-]/u.test(next)) {
+			this.#push({ kind: "opaque" });
+			return index + 2;
+		}
+		this.#pushText("$", quoted);
+		return index + 1;
+	}
+}
 
-	let quote: "'" | '"' | null = null;
-	for (let index = 0; index < command.length; index += 1) {
-		const char = command[index]!;
-		if (quote === "'") {
-			if (char === "'") quote = null;
-			else append(char);
+function matchParen(src: string, open: number): number {
+	let depth = 0;
+	let quote: string | null = null;
+	for (let index = open; index < src.length; index += 1) {
+		const char = src[index]!;
+		if (quote) {
+			if (char === "\\" && quote === '"') index += 1;
+			else if (char === quote) quote = null;
 			continue;
 		}
-		if (quote === '"') {
-			if (char === '"') quote = null;
-			else if (char === "\\" && index + 1 < command.length) append(command[++index]);
-			else if (char === "$" || char === "`") index = readExpansion(index);
-			else append(char);
+		if (char === "\\") index += 1;
+		else if (char === "'" || char === '"') quote = char;
+		else if (char === "(") depth += 1;
+		else if (char === ")" && --depth === 0) return index;
+	}
+	return src.length;
+}
+
+const ANSI_C_ESCAPES: Record<string, string> = {
+	a: "\x07",
+	b: "\b",
+	e: "\x1b",
+	E: "\x1b",
+	f: "\f",
+	n: "\n",
+	r: "\r",
+	t: "\t",
+	v: "\v",
+	"\\": "\\",
+	"'": "'",
+	'"': '"',
+	"?": "?",
+};
+
+/** Decodes Bash `$'...'` quoting from after the opening quote; returns the text and the index after the closing quote. */
+function readAnsiC(src: string, start: number): [string, number] {
+	let text = "";
+	let index = start;
+	while (index < src.length && src[index] !== "'") {
+		if (src[index] !== "\\") {
+			text += src[index++];
 			continue;
 		}
-		if (char === "'" || char === '"') {
-			quote = char;
-			started = true;
-		} else if (char === "\\") {
-			if (command[index + 1] === "\n") index += 1;
-			else if (index + 1 < command.length) append(command[++index]);
-		} else if (char === "$" || char === "`") {
-			index = readExpansion(index);
-		} else if (char === "~" && !started) {
-			let user = "";
-			while (index + 1 < command.length && /[A-Za-z0-9_.-]/u.test(command[index + 1]!)) user += command[++index];
-			mentionsHome = true;
-			append(user === "" ? home : undefined);
-		} else if (";&|\n()".includes(char)) {
-			endCommand();
-			redirectTarget = false;
-		} else if (char === "<" || char === ">") {
-			// `2>file` keeps the descriptor number in the current word; drop it.
-			if (started && value !== undefined && /^\d+$/u.test(value)) started = false;
-			endWord();
-			redirectTarget = true;
-		} else if (/\s/u.test(char)) {
-			endWord();
+		const next = src[index + 1] ?? "";
+		const rest = src.slice(index + 1);
+		const octal = /^[0-7]{1,3}/u.exec(rest);
+		const hex = /^x([0-9A-Fa-f]{1,2})/u.exec(rest);
+		const unicode = /^u([0-9A-Fa-f]{1,4})|^U([0-9A-Fa-f]{1,8})/u.exec(rest);
+		if (next in ANSI_C_ESCAPES) {
+			text += ANSI_C_ESCAPES[next];
+			index += 2;
+		} else if (octal) {
+			text += String.fromCharCode(Number.parseInt(octal[0], 8));
+			index += 1 + octal[0].length;
+		} else if (hex) {
+			text += String.fromCharCode(Number.parseInt(hex[1]!, 16));
+			index += 1 + hex[0].length;
+		} else if (unicode) {
+			text += String.fromCodePoint(Number.parseInt(unicode[1] ?? unicode[2]!, 16));
+			index += 1 + unicode[0].length;
+		} else if (next === "c" && index + 2 < src.length) {
+			text += String.fromCharCode(src.charCodeAt(index + 2) & 0x1f);
+			index += 3;
 		} else {
-			if ("*?[".includes(char)) globbed = true;
-			append(char);
+			text += `\\${next}`;
+			index += 2;
 		}
 	}
-	endCommand();
-	return commands;
+	return [text, index + 1];
 }
 
-/** Drops leading assignments and wrapper commands, returning the words of the command that actually runs. */
-function unwrap(words: Word[]): Word[] {
-	let index = 0;
-	while (index < words.length) {
-		const word = words[index]!.value;
-		if (word !== undefined && ASSIGNMENT.test(word)) {
-			index += 1;
-			continue;
+// ---------------------------------------------------------------------------
+// Expansion
+// ---------------------------------------------------------------------------
+
+const GLOB_CHARS = /[*?[\]\\]/gu;
+
+function literal(text: string): Expansion {
+	return { text, glob: text.replace(GLOB_CHARS, "\\$&"), globbed: false, temp: false, script: text };
+}
+
+function unknown(): Expansion {
+	return { text: undefined, glob: "", globbed: false, temp: false, script: UNKNOWN };
+}
+
+/** Expands `{a,b}` in unquoted text; returns undefined for forms it does not model (`{1..9}`). */
+function expandBraces(text: string): string[] | undefined {
+	let depth = 0;
+	let open = -1;
+	for (let index = 0; index < text.length; index += 1) {
+		if (text[index] === "{") {
+			if (depth++ === 0) open = index;
+		} else if (text[index] === "}" && depth > 0 && --depth === 0) {
+			const inner = text.slice(open + 1, index);
+			const options: string[] = [];
+			let level = 0;
+			let from = 0;
+			for (let at = 0; at < inner.length; at += 1) {
+				if (inner[at] === "{") level += 1;
+				else if (inner[at] === "}") level -= 1;
+				else if (inner[at] === "," && level === 0) {
+					options.push(inner.slice(from, at));
+					from = at + 1;
+				}
+			}
+			options.push(inner.slice(from));
+			if (options.length === 1) {
+				if (inner.includes("..")) return undefined;
+				continue;
+			}
+			const results: string[] = [];
+			for (const option of options) {
+				const expanded = expandBraces(text.slice(0, open) + option + text.slice(index + 1));
+				if (expanded === undefined) return undefined;
+				results.push(...expanded);
+			}
+			return results;
 		}
-		const name = word === undefined ? undefined : path.basename(word);
-		if (name === undefined || !WRAPPERS.has(name)) break;
-		index += 1;
-		const withArgument = OPTIONS_WITH_ARGUMENT[name];
-		while (index < words.length) {
-			const option = words[index]!.value;
-			if (option === undefined || !option.startsWith("-")) break;
-			index += option === "--" ? 1 : withArgument?.has(option) ? 2 : 1;
-			if (option === "--") break;
-		}
-		// `timeout DURATION command ...`
-		if (name === "timeout") index += 1;
 	}
-	return words.slice(index);
+	return [text];
 }
 
-function recursiveRmOperands(args: Word[]): Word[] | undefined {
-	let recursive = false;
-	const operands: Word[] = [];
-	let optionsEnded = false;
-	for (const arg of args) {
-		const text = arg.value;
-		if (!optionsEnded && text === "--") {
-			optionsEnded = true;
-		} else if (!optionsEnded && text?.startsWith("--") && text.length > 2) {
-			if (text === "--recursive") recursive = true;
-		} else if (!optionsEnded && text?.startsWith("-") && text.length > 1) {
-			if (/[rR]/u.test(text.slice(1))) recursive = true;
-		} else {
-			operands.push(arg);
+function isSet(name: string, state: State): boolean {
+	return state.vars.has(name) || state.env[name] !== undefined || name === "PWD";
+}
+
+function lookupVariable(name: string, state: State): Expansion[] {
+	const assigned = state.vars.get(name);
+	if (assigned) return assigned;
+	if (name === "PWD") return state.cwdUnknown ? [unknown()] : state.cwds.map(literal);
+	const value = state.env[name];
+	return value === undefined ? [unknown()] : [literal(value)];
+}
+
+function homeText(state: State, ctx: Context): string {
+	const home = state.vars.get("HOME");
+	if (home?.length === 1 && home[0]!.text) return home[0]!.text;
+	return state.env.HOME || ctx.accountHome;
+}
+
+function expandPart(part: Part, whole: boolean, state: State, ctx: Context): Expansion[] {
+	switch (part.kind) {
+		case "text": {
+			if (part.quoted) return [literal(part.text)];
+			const variants = expandBraces(part.text);
+			if (variants === undefined) return [unknown()];
+			return variants.map(text => ({ text, glob: text, globbed: /[*?[]/u.test(text), temp: false, script: text }));
 		}
-	}
-	return recursive ? operands : undefined;
-}
-
-function findDeleteStarts(args: Word[]): Word[] | undefined {
-	if (!args.some(arg => arg.value === "-delete")) return undefined;
-	const starts: Word[] = [];
-	for (const arg of args) {
-		const text = arg.value;
-		if (text !== undefined && (text.startsWith("-") || text === "(" || text === "!")) {
-			if (["-H", "-L", "-P"].includes(text)) continue;
-			break;
+		case "tilde":
+			return [literal(homeText(state, ctx))];
+		case "var": {
+			let options: Expansion[];
+			if (part.fallback === undefined) options = lookupVariable(part.name, state);
+			else {
+				const values = isSet(part.name, state) ? lookupVariable(part.name, state) : [];
+				const empty = values.length === 0 || (!part.unsetOnly && values.every(value => value.text === ""));
+				options = empty ? [literal(part.fallback)] : values;
+			}
+			// A temporary directory or a loop's glob stands for its value only when it is the whole word.
+			return whole ? options : options.map(option => (option.temp || option.globbed ? unknown() : option));
 		}
-		starts.push(arg);
+		default:
+			return [unknown()];
 	}
-	return starts.length > 0 ? starts : [{ value: ".", mentionsHome: false, globbed: false }];
 }
 
-function canonical(target: string): string[] {
-	const resolved = path.resolve(target);
+function expandWord(word: Word, state: State, ctx: Context): Expansion[] {
+	let results: Expansion[] = [{ text: "", glob: "", globbed: false, temp: false, script: "" }];
+	const whole = word.parts.length === 1;
+	for (const part of word.parts) {
+		const options = expandPart(part, whole, state, ctx);
+		const combined: Expansion[] = [];
+		for (const base of results) {
+			for (const option of options) {
+				combined.push({
+					text: base.text === undefined || option.text === undefined ? undefined : base.text + option.text,
+					glob: base.glob + option.glob,
+					globbed: base.globbed || option.globbed,
+					temp: whole && option.temp,
+					script: base.script + option.script,
+				});
+			}
+		}
+		if (combined.length > MAX_EXPANSIONS) return [unknown()];
+		results = combined;
+	}
+	return results;
+}
+
+/** The single expanded text of a word, if it has exactly one. */
+function textOf(word: Word | undefined, state: State, ctx: Context): string | undefined {
+	if (!word) return undefined;
+	const expansions = expandWord(word, state, ctx);
+	return expansions.length === 1 ? expansions[0]!.text : undefined;
+}
+
+function assignmentOf(word: Word): { name: string; append: boolean; value: Word } | undefined {
+	const first = word.parts[0];
+	if (first?.kind !== "text" || first.quoted) return undefined;
+	const match = ASSIGNMENT.exec(first.text);
+	if (!match) return undefined;
+	const rest = first.text.slice(match[0].length);
+	const parts: Part[] = rest === "" ? [] : [{ kind: "text", text: rest, quoted: false }];
+	return { name: match[1]!, append: match[2] === "+", value: { parts: [...parts, ...word.parts.slice(1)] } };
+}
+
+function assignedValue(value: Word, state: State, ctx: Context): Expansion[] {
+	const [single] = value.parts;
+	if (value.parts.length === 1 && single?.kind === "sub" && /^\s*mktemp(\s|$)/u.test(single.body)) {
+		return [{ ...unknown(), temp: true }];
+	}
+	if (value.parts.length === 0) return [literal("")];
+	// An assignment value is neither split nor globbed.
+	return expandWord(value, state, ctx).map(option => (option.text === undefined ? unknown() : literal(option.text)));
+}
+
+// ---------------------------------------------------------------------------
+// Paths
+// ---------------------------------------------------------------------------
+
+/** MSYS and Cygwin spell `C:\Users` as `/c/Users` or `/cygdrive/c/Users`. */
+function toHostPath(target: string, ctx: Context): string {
+	if (!ctx.windows) return target;
+	const match = /^\/(?:cygdrive\/)?([A-Za-z])(?=\/|$)(.*)$/u.exec(target);
+	return match ? `${match[1]!.toUpperCase()}:${match[2] || "/"}` : target;
+}
+
+function keyOf(target: string, ctx: Context): string {
+	return ctx.windows ? target.replace(/\\/gu, "/").toLowerCase() : target;
+}
+
+function canonical(target: string, ctx: Context): string[] {
+	const resolved = ctx.pathApi.resolve(target);
+	if (!ctx.realpath) return [resolved];
 	try {
 		const real = fs.realpathSync(resolved);
 		return real === resolved ? [resolved] : [resolved, real];
@@ -254,89 +687,463 @@ function canonical(target: string): string[] {
 	}
 }
 
-function describeProtected(target: string, home: string, sessionRoot: string | undefined): string {
-	if (target === path.parse(target).root) return "the filesystem root";
-	if (target === home) return "the home directory";
-	if (sessionRoot !== undefined && target === sessionRoot) return "the session root";
-	return "a directory that contains the working directory";
-}
-
-function protectedTargets(
-	options: Required<Pick<RecursiveDeleteGuardOptions, "cwd" | "home">> & { sessionRoot?: string },
-) {
-	const targets = new Set<string>();
-	for (const candidate of [options.home, options.sessionRoot].filter((entry): entry is string => !!entry)) {
-		for (const form of canonical(candidate)) targets.add(form);
-	}
-	for (const cwd of canonical(options.cwd)) {
-		let current = path.dirname(cwd);
-		while (true) {
-			targets.add(current);
-			const parent = path.dirname(current);
-			if (parent === current) break;
-			current = parent;
+function protectedTargets(cwd: string, home: string, sessionRoot: string | undefined, ctx: Context) {
+	const targets = new Map<string, string>();
+	const add = (target: string, label: string) => {
+		const key = keyOf(target, ctx);
+		if (!targets.has(key)) targets.set(key, label);
+	};
+	const { pathApi } = ctx;
+	for (const form of canonical(cwd, ctx)) add(pathApi.parse(form).root, "the filesystem root");
+	for (const form of canonical(home, ctx)) add(form, "the home directory");
+	if (sessionRoot) for (const form of canonical(sessionRoot, ctx)) add(form, "the session root");
+	for (const form of canonical(cwd, ctx)) {
+		for (let current = pathApi.dirname(form); ; current = pathApi.dirname(current)) {
+			add(current, "a directory that contains the working directory");
+			if (pathApi.dirname(current) === current) break;
 		}
 	}
 	return targets;
 }
 
-function checkOperand(
-	operand: Word,
-	cwd: string,
-	home: string,
-	sessionRoot: string | undefined,
-	targets: Set<string>,
-): string | undefined {
-	if (operand.value === undefined) {
-		return operand.mentionsHome
-			? "its target mentions the home directory but cannot be resolved before running"
-			: undefined;
-	}
-	let target = operand.value;
-	// `dir/*` and `dir/.*` empty `dir`, which is as destructive as removing it.
-	if (operand.globbed) {
-		const parts = target.split("/");
-		const last = parts.pop() ?? "";
-		if (!/^\.?\*+$/u.test(last)) return undefined;
-		target = parts.join("/") || "/";
-	}
+function protectedHit(target: string, ctx: Context): string | undefined {
+	const { pathApi } = ctx;
+	const resolved = pathApi.resolve(target);
+	const parent = pathApi.dirname(resolved);
 	// `rm -r link` removes a symlink, not what it points to, so only the parent directory is resolved.
-	const resolved = path.resolve(cwd, target);
-	const parent = path.dirname(resolved);
 	const forms =
-		parent === resolved ? [resolved] : canonical(parent).map(dir => path.join(dir, path.basename(resolved)));
+		parent === resolved
+			? [resolved]
+			: canonical(parent, ctx).map(dir => pathApi.join(dir, pathApi.basename(resolved)));
 	for (const form of new Set([resolved, ...forms])) {
-		if (targets.has(form)) return `it would delete ${describeProtected(form, home, sessionRoot)} (${form})`;
+		const label = ctx.targets.get(keyOf(form, ctx));
+		if (label) return `it would delete ${label} (${form})`;
 	}
 	return undefined;
 }
 
-function checkCommands(
-	command: string,
-	options: Required<Pick<RecursiveDeleteGuardOptions, "cwd" | "home">> & { sessionRoot?: string },
-	targets: Set<string>,
-	depth: number,
-): string | undefined {
-	for (const words of splitCommands(command, options.home)) {
-		const [name, ...args] = unwrap(words);
-		const program = name?.value === undefined ? undefined : path.basename(name.value);
-		if (program === undefined) continue;
-		if (SHELLS.has(program) && depth < MAX_DEPTH) {
-			const flag = args.findIndex(arg => arg.value !== undefined && /^-[a-z]*c[a-z]*$/u.test(arg.value));
-			const script = flag === -1 ? undefined : args[flag + 1]?.value;
-			if (script !== undefined) {
-				const nested = checkCommands(script, options, targets, depth + 1);
-				if (nested) return nested;
-			}
+const escapeRegExp = (text: string) => text.replace(/[.*+?^${}()|[\]\\/]/gu, "\\$&");
+
+function globToRegExp(pattern: string, ctx: Context): RegExp {
+	let source = "";
+	for (let index = 0; index < pattern.length; index += 1) {
+		const char = pattern[index]!;
+		if (char === "\\") source += escapeRegExp(pattern[++index] ?? "");
+		else if (char === "*") source += "[^/]*";
+		else if (char === "?") source += "[^/]";
+		else if (char === "[" && pattern.indexOf("]", index + 2) !== -1) {
+			const close = pattern.indexOf("]", index + 2);
+			let body = pattern.slice(index + 1, close);
+			if (body.startsWith("!")) body = `^${body.slice(1)}`;
+			source += `[${body.replace(/\\/gu, "\\\\")}]`;
+			index = close;
+		} else source += escapeRegExp(char);
+	}
+	return new RegExp(`^${source}$`, ctx.windows ? "iu" : "u");
+}
+
+function checkGlob(operand: Expansion, cwd: string, ctx: Context): string | undefined {
+	const slashed = (text: string) => (ctx.windows ? text.replace(/\\(?![*?[\]\\])/gu, "/") : text);
+	const host = toHostPath(operand.glob, ctx);
+	const absolute = ctx.pathApi.isAbsolute(host.replace(/\\(.)/gu, "$1"));
+	const base = slashed(cwd).replace(GLOB_CHARS, "\\$&");
+	let pattern = path.posix.normalize(absolute ? slashed(host) : `${base}/${host}`);
+	if (pattern.length > 1) pattern = pattern.replace(/\/+$/u, "");
+	const matcher = globToRegExp(pattern, ctx);
+	for (const [key, label] of ctx.targets) {
+		if (matcher.test(key)) return `it may delete ${label} (${key})`;
+	}
+	// `dir/*` and `dir/.*` empty `dir`, which is as destructive as removing it.
+	const segments = pattern.split("/");
+	if (/^\.?\*+$/u.test(segments.at(-1) ?? "")) {
+		const parent = segments.slice(0, -1).join("/") || "/";
+		if (!/(^|[^\\])[*?[]/u.test(parent)) {
+			const hit = protectedHit(parent.replace(/\\(.)/gu, "$1"), ctx);
+			if (hit) return hit.replace("it would delete", "it would empty");
+		}
+	}
+	return undefined;
+}
+
+function checkOperand(operand: Expansion, state: State, ctx: Context): string | undefined {
+	if (operand.temp) return undefined;
+	if (operand.text === undefined) return "its target cannot be worked out before the command runs";
+	const text = toHostPath(operand.text, ctx);
+	const absolute = ctx.pathApi.isAbsolute(text);
+	if (!absolute && state.cwdUnknown) return `the directory "${operand.text}" is relative to is not known`;
+	for (const cwd of absolute ? [ctx.pathApi.parse(ctx.pathApi.resolve(text)).root] : state.cwds) {
+		const problem = operand.globbed
+			? checkGlob(operand, cwd, ctx)
+			: protectedHit(ctx.pathApi.resolve(cwd, text), ctx);
+		if (problem) return problem;
+	}
+	return undefined;
+}
+
+// ---------------------------------------------------------------------------
+// Commands
+// ---------------------------------------------------------------------------
+
+interface Simple {
+	command: Command;
+	previous: Command | undefined;
+}
+
+function refusal(problem: string): string {
+	return `Blocked: recursive deletion refused because ${problem}. Write the path out, or delete a specific subdirectory instead.`;
+}
+
+function recursiveRmOperands(args: Word[], state: State, ctx: Context): Expansion[] | undefined {
+	let recursive = false;
+	const operands: Expansion[] = [];
+	let optionsEnded = false;
+	for (const arg of args) {
+		for (const expansion of expandWord(arg, state, ctx)) {
+			const text = expansion.text;
+			if (!optionsEnded && text === "--") optionsEnded = true;
+			else if (!optionsEnded && text?.startsWith("--") && text.length > 2) {
+				if (text === "--recursive") recursive = true;
+			} else if (!optionsEnded && text?.startsWith("-") && text.length > 1) {
+				if (/[rR]/u.test(text.slice(1))) recursive = true;
+			} else operands.push(expansion);
+		}
+	}
+	return recursive ? operands : undefined;
+}
+
+/** Start paths of a `find` that deletes what it finds, or undefined. */
+function findDeleteStarts(args: Word[], state: State, ctx: Context): Expansion[] | undefined {
+	const texts = args.map(arg => textOf(arg, state, ctx));
+	let deletes = texts.includes("-delete");
+	for (let index = 0; index < texts.length && !deletes; index += 1) {
+		if (!["-exec", "-execdir", "-ok", "-okdir"].includes(texts[index] ?? "")) continue;
+		let end = index + 1;
+		while (end < texts.length && texts[end] !== ";" && texts[end] !== "+") end += 1;
+		const [program, ...rest] = args.slice(index + 1, end);
+		const name = textOf(program, state, ctx);
+		if (name !== undefined && path.basename(name) === "rm" && recursiveRmOperands(rest, state, ctx)) deletes = true;
+	}
+	if (!deletes) return undefined;
+	return startPaths(args, state, ctx);
+}
+
+function startPaths(args: Word[], state: State, ctx: Context): Expansion[] {
+	const starts: Expansion[] = [];
+	for (let index = 0; index < args.length; index += 1) {
+		const text = textOf(args[index], state, ctx);
+		if (text !== undefined && ["-H", "-L", "-P"].includes(text)) continue;
+		if (text !== undefined && OPTIONS_WITH_ARGUMENT.find!.has(text)) {
+			index += 1;
 			continue;
 		}
-		const operands =
-			program === "rm" ? recursiveRmOperands(args) : program === "find" ? findDeleteStarts(args) : undefined;
-		for (const operand of operands ?? []) {
-			const problem = checkOperand(operand, options.cwd, options.home, options.sessionRoot, targets);
-			if (problem)
-				return `Blocked: recursive deletion refused because ${problem}. Delete a specific subdirectory instead.`;
+		if (text !== undefined && (text.startsWith("-") || text === "(" || text === "!")) break;
+		starts.push(...expandWord(args[index]!, state, ctx));
+	}
+	return starts.length > 0 ? starts : [literal(".")];
+}
+
+function stdinRedirect(command: Command): Redirect | undefined {
+	return command.redirects.findLast(redirect => STDIN_REDIRECTS.has(redirect.op));
+}
+
+/** The program and arguments of the command piped into this one, if any. */
+function producer(simple: Simple, state: State, ctx: Context): { base: string; args: Word[] } | undefined {
+	const previous = simple.previous;
+	if (previous?.next !== "|") return undefined;
+	const [name, ...args] = unwrapWords(previous.words, state, ctx).words;
+	const program = textOf(name, state, ctx);
+	return program === undefined ? undefined : { base: path.basename(program), args };
+}
+
+/** Words a command reads on standard input, when the guard can see them. */
+function stdinWords(simple: Simple, state: State, ctx: Context): Expansion[] | undefined {
+	const input = stdinRedirect(simple.command);
+	if (input?.target) {
+		return expandWord(input.target, state, ctx).flatMap(expansion =>
+			expansion.text === undefined ? [unknown()] : expansion.text.split(/\s+/u).filter(Boolean).map(literal),
+		);
+	}
+	const source = producer(simple, state, ctx);
+	if (source?.base === "echo" || source?.base === "printf") {
+		return source.args
+			.filter(arg => !/^-[neE]+$/u.test(textOf(arg, state, ctx) ?? ""))
+			.flatMap(arg => expandWord(arg, state, ctx));
+	}
+	if (source?.base === "find" || source?.base === "fd") return startPaths(source.args, state, ctx);
+	return undefined;
+}
+
+/** Script text a shell reading standard input would run, when the guard can see it. */
+function stdinScripts(simple: Simple, state: State, ctx: Context): string[] | undefined {
+	const input = stdinRedirect(simple.command);
+	if (input?.target) return expandWord(input.target, state, ctx).map(expansion => expansion.script);
+	const source = producer(simple, state, ctx);
+	if (source?.base !== "echo" && source?.base !== "printf") return undefined;
+	return scriptsOf(source.args, state, ctx);
+}
+
+/** Drops leading assignments, keywords and wrapper commands. */
+function unwrapWords(
+	words: Word[],
+	state: State,
+	ctx: Context,
+): { words: Word[]; splitString?: { script: string; rest: Word[] } } {
+	let index = 0;
+	while (index < words.length) {
+		const word = words[index]!;
+		if (assignmentOf(word)) {
+			index += 1;
+			continue;
 		}
+		const text = textOf(word, state, ctx);
+		if (text !== undefined && KEYWORDS.has(text)) {
+			index += 1;
+			continue;
+		}
+		const name = text === undefined ? undefined : path.basename(text);
+		if (name === undefined || !WRAPPERS.has(name)) break;
+		index += 1;
+		const withArgument = OPTIONS_WITH_ARGUMENT[name];
+		while (index < words.length) {
+			const option = textOf(words[index], state, ctx);
+			if (option === undefined || !option.startsWith("-") || option === "-") break;
+			index += 1;
+			if (option === "--") break;
+			if (name === "env" && (/^-[^-]*S/u.test(option) || option.startsWith("--split-string"))) {
+				// `env -S 'cmd args'` splits the string into the command it runs.
+				const inline = option.startsWith("--split-string=")
+					? option.slice("--split-string=".length)
+					: /^-[^-]*S./u.test(option)
+						? option.slice(option.indexOf("S") + 1)
+						: undefined;
+				const script =
+					inline ?? (index < words.length ? expandWord(words[index++]!, state, ctx)[0]?.script : undefined);
+				return { words: [], splitString: { script: script ?? UNKNOWN, rest: words.slice(index) } };
+			}
+			if (withArgument?.has(option)) index += 1;
+		}
+		// `timeout DURATION command ...`
+		if (name === "timeout") index += 1;
+	}
+	return { words: words.slice(index) };
+}
+
+/** Joins words into the script `eval` or `env -S` would run, once per expansion. */
+function scriptsOf(words: Word[], state: State, ctx: Context): string[] {
+	let scripts = [""];
+	for (const word of words) {
+		const expansions = expandWord(word, state, ctx);
+		scripts = scripts.flatMap(prefix => expansions.map(expansion => `${prefix} ${expansion.script}`));
+		if (scripts.length > MAX_EXPANSIONS) return [UNKNOWN];
+	}
+	return scripts;
+}
+
+function cloneState(state: State): State {
+	return {
+		vars: new Map(state.vars),
+		env: state.env,
+		cwds: [...state.cwds],
+		pendingCwds: [...state.pendingCwds],
+		cwdUnknown: state.cwdUnknown,
+	};
+}
+
+function checkNested(scripts: Iterable<string>, state: State, ctx: Context, depth: number): string | undefined {
+	for (const script of scripts) {
+		const problem = checkScript(script, cloneState(state), ctx, depth + 1);
+		if (problem) return problem;
+	}
+	return undefined;
+}
+
+function checkOperands(operands: Expansion[] | undefined, state: State, ctx: Context): string | undefined {
+	for (const operand of operands ?? []) {
+		const problem = checkOperand(operand, state, ctx);
+		if (problem) return refusal(problem);
+	}
+	return undefined;
+}
+
+function checkSimple(simple: Simple, state: State, ctx: Context, depth: number): string | undefined {
+	const unwrapped = unwrapWords(simple.command.words, state, ctx);
+	if (unwrapped.splitString) {
+		const { script, rest } = unwrapped.splitString;
+		return checkNested(
+			scriptsOf(rest, state, ctx).map(tail => script + tail),
+			state,
+			ctx,
+			depth,
+		);
+	}
+	const [name, ...args] = unwrapped.words;
+	if (!name) return undefined;
+	const program = textOf(name, state, ctx);
+	// A command name that is only known at run time, such as `$(which rm)`, may be `rm`.
+	if (program === undefined) return checkOperands(recursiveRmOperands(args, state, ctx), state, ctx);
+	const base = path.basename(program);
+
+	if (base === "eval") return checkNested(scriptsOf(args, state, ctx), state, ctx, depth);
+	if (base === "trap") {
+		const handler = args[0] ? expandWord(args[0], state, ctx).map(expansion => expansion.script) : [];
+		return checkNested(handler, state, ctx, depth);
+	}
+	if (SHELLS.has(base)) {
+		let index = 0;
+		let inline = false;
+		for (; index < args.length; index += 1) {
+			const text = textOf(args[index], state, ctx);
+			if (text === "--") {
+				index += 1;
+				break;
+			}
+			if (text === undefined || !/^[-+]./u.test(text)) break;
+			if (/^-[A-Za-z]*c/u.test(text)) inline = true;
+			if (["-o", "+o", "-O", "+O"].includes(text)) index += 1;
+		}
+		let scripts: string[] | undefined;
+		if (inline) scripts = args[index] ? expandWord(args[index]!, state, ctx).map(e => e.script) : undefined;
+		else if (index >= args.length || textOf(args[index], state, ctx) === "-")
+			scripts = stdinScripts(simple, state, ctx);
+		return checkNested(scripts ?? [], state, ctx, depth);
+	}
+	if (base === "xargs") {
+		let index = 0;
+		for (; index < args.length; index += 1) {
+			const text = textOf(args[index], state, ctx);
+			if (text === undefined || !text.startsWith("-")) break;
+			if (text === "--") {
+				index += 1;
+				break;
+			}
+			if (OPTIONS_WITH_ARGUMENT.xargs!.has(text)) index += 1;
+		}
+		const [innerName, ...innerArgs] = unwrapWords(args.slice(index), state, ctx).words;
+		const inner = textOf(innerName, state, ctx);
+		const innerBase = inner === undefined ? undefined : path.basename(inner);
+		const fixed =
+			innerBase === "rm"
+				? recursiveRmOperands(innerArgs, state, ctx)
+				: innerBase === "find"
+					? findDeleteStarts(innerArgs, state, ctx)
+					: undefined;
+		if (!fixed) return undefined;
+		const input = stdinWords(simple, state, ctx);
+		if (!input) return refusal("its targets come from input that cannot be checked before the command runs");
+		return checkOperands([...fixed, ...input], state, ctx);
+	}
+	if (base === "rm") return checkOperands(recursiveRmOperands(args, state, ctx), state, ctx);
+	if (base === "find") return checkOperands(findDeleteStarts(args, state, ctx), state, ctx);
+	return undefined;
+}
+
+type Assignment = NonNullable<ReturnType<typeof assignmentOf>>;
+
+function assign(assignment: Assignment, state: State, ctx: Context) {
+	let value = assignedValue(assignment.value, state, ctx);
+	if (assignment.append) {
+		const previous = isSet(assignment.name, state) ? lookupVariable(assignment.name, state) : [literal("")];
+		const [before] = previous;
+		const [after] = value;
+		value =
+			previous.length === 1 && value.length === 1 && before?.text !== undefined && after?.text !== undefined
+				? [literal(before.text + after.text)]
+				: [unknown()];
+	}
+	state.vars.set(assignment.name, value);
+}
+
+function changeDirectory(simple: Simple, program: string, args: Word[], state: State, ctx: Context) {
+	const operands = args.filter(arg => !/^-[LPe@]+$/u.test(textOf(arg, state, ctx) ?? ""));
+	const targets =
+		program === "popd"
+			? [unknown()]
+			: operands.length === 0
+				? [literal(homeText(state, ctx))]
+				: expandWord(operands[0]!, state, ctx);
+	if (targets.some(target => target.text === undefined || target.text === "-" || target.globbed)) {
+		state.cwdUnknown = true;
+		return;
+	}
+	const next = new Set<string>();
+	for (const target of targets) {
+		for (const cwd of state.cwds) next.add(ctx.pathApi.resolve(cwd, toHostPath(target.text!, ctx)));
+	}
+	// Inside `cd dir && ...` the shell is in `dir`; after that chain `cd` may have failed.
+	if (simple.command.next === "&&") {
+		state.pendingCwds.push(...state.cwds);
+		state.cwds = [...next];
+	} else {
+		state.cwds = [...new Set([...state.cwds, ...next])];
+	}
+}
+
+/** Applies what a command does to the shell state: assignments, `cd`, `read`, loops. */
+function applyEffects(simple: Simple, state: State, ctx: Context) {
+	const words = simple.command.words;
+	let index = 0;
+	while (index < words.length && assignmentOf(words[index]!)) index += 1;
+	// Assignments with no command persist; before a command they apply to that command alone.
+	if (index === words.length) {
+		for (const word of words) assign(assignmentOf(word)!, state, ctx);
+		return;
+	}
+	const [name, ...args] = unwrapWords(words.slice(index), state, ctx).words;
+	const program = textOf(name, state, ctx);
+	if (program === undefined) return;
+	const forget = (variable: string | undefined) => {
+		if (variable && /^[A-Za-z_][A-Za-z0-9_]*$/u.test(variable)) state.vars.set(variable, [unknown()]);
+	};
+	if (DECLARATIONS.has(program)) {
+		for (const arg of args) {
+			const assignment = assignmentOf(arg);
+			if (assignment) assign(assignment, state, ctx);
+		}
+	} else if (program === "unset") {
+		for (const arg of args) {
+			const variable = textOf(arg, state, ctx);
+			if (variable && !variable.startsWith("-")) state.vars.set(variable, [literal("")]);
+		}
+	} else if (["read", "mapfile", "readarray", "getopts"].includes(program)) {
+		for (const arg of args) forget(textOf(arg, state, ctx));
+	} else if (program === "printf") {
+		const at = args.findIndex(arg => textOf(arg, state, ctx) === "-v");
+		if (at !== -1) forget(textOf(args[at + 1], state, ctx));
+	} else if (program === "for" || program === "select") {
+		const variable = textOf(args[0], state, ctx);
+		if (!variable) return;
+		const inAt = args.findIndex(arg => textOf(arg, state, ctx) === "in");
+		state.vars.set(
+			variable,
+			inAt === -1 ? [unknown()] : args.slice(inAt + 1).flatMap(arg => expandWord(arg, state, ctx)),
+		);
+	} else if (program === "cd" || program === "pushd" || program === "popd") {
+		changeDirectory(simple, program, args, state, ctx);
+	}
+}
+
+function checkScript(script: string, state: State, ctx: Context, depth: number): string | undefined {
+	if (depth > MAX_DEPTH) {
+		return /\brm\b|-delete\b/u.test(script) ? refusal("the command is nested too deeply to check") : undefined;
+	}
+	let previous: Command | undefined;
+	for (const command of new Parser(script).parse()) {
+		const words = [
+			...command.words,
+			...command.redirects.flatMap(redirect => (redirect.target ? [redirect.target] : [])),
+		];
+		const bodies = words.flatMap(word => word.parts.flatMap(part => (part.kind === "sub" ? [part.body] : [])));
+		const nested = checkNested(bodies, state, ctx, depth);
+		if (nested) return nested;
+		const simple = { command, previous };
+		const problem = checkSimple(simple, state, ctx, depth);
+		if (problem) return problem;
+		applyEffects(simple, state, ctx);
+		if (command.next !== "&&" && command.next !== "|" && state.pendingCwds.length > 0) {
+			state.cwds = [...new Set([...state.cwds, ...state.pendingCwds])];
+			state.pendingCwds = [];
+		}
+		previous = command;
 	}
 	return undefined;
 }
@@ -345,11 +1152,22 @@ export function checkRecursiveDeletion(
 	command: string,
 	options: RecursiveDeleteGuardOptions,
 ): RecursiveDeleteGuardResult {
-	const resolved = {
-		cwd: path.resolve(options.cwd),
-		home: path.resolve(options.home ?? os.homedir()),
-		sessionRoot: options.sessionRoot === undefined ? undefined : path.resolve(options.sessionRoot),
+	const platform = options.platform ?? process.platform;
+	const windows = platform === "win32";
+	const pathApi = windows ? path.win32 : path.posix;
+	const cwd = pathApi.resolve(options.cwd);
+	const ctx: Context = {
+		accountHome: pathApi.resolve(options.home ?? (process.env.HOME || os.homedir())),
+		targets: new Map(),
+		pathApi,
+		windows,
+		realpath: platform === process.platform,
 	};
-	const reason = checkCommands(command, resolved, protectedTargets(resolved), 0);
+	const sessionRoot = options.sessionRoot === undefined ? undefined : pathApi.resolve(options.sessionRoot);
+	ctx.targets = protectedTargets(cwd, ctx.accountHome, sessionRoot, ctx);
+	const env = { ...(options.env ?? process.env), PWD: undefined };
+	const state: State = { vars: new Map(), env, cwds: [cwd], pendingCwds: [], cwdUnknown: false };
+	// The marker stands only for unknown text the guard itself inserts.
+	const reason = checkScript(command.replaceAll(UNKNOWN, ""), state, ctx, 0);
 	return reason ? { block: true, reason } : { block: false };
 }
