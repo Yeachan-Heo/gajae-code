@@ -6,3 +6,4 @@
 
 - Ralplan recovers an interrupted review's existing artifact and receipt before spawning a fresh reviewer, preserving older-format reviews without spending another lane pass.
 - Task guidance lists Critic's optional inherited-context support, and unpacked agent definitions retain their fork-context policy.
+- Bundled Critic reviews no longer expose the external web-search tool, preventing repository instructions from sending locally read data through search queries. The committed task-tool catalog now includes Critic's inherited-context support.

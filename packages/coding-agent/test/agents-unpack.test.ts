@@ -6,8 +6,15 @@ import { YAML } from "bun";
 import { runAgentsCommand } from "../src/cli/agents-cli";
 import { parseAgentFields } from "../src/discovery/helpers";
 import taskPrompt from "../src/prompts/tools/task.md" with { type: "text" };
+import { getBundledAgent } from "../src/task/agents";
 
 describe("bundled critic fork context", () => {
+	it("excludes external search from the bundled reviewer's executable tool allowlist", () => {
+		const critic = getBundledAgent("critic");
+		expect(critic?.tools).toContain("read");
+		expect(critic?.tools).not.toContain("web_search");
+	});
+
 	it("advertises critic alongside the other fork-context roles", () => {
 		expect(taskPrompt).toContain("Bundled agents that support it: `executor`, `architect`, `critic`");
 	});
@@ -21,6 +28,10 @@ describe("bundled critic fork context", () => {
 				const text = await Bun.file(path.join(dir, `${role}.md`)).text();
 				const frontmatter = YAML.parse(text.split("---")[1]) as Record<string, unknown>;
 				expect(parseAgentFields(frontmatter)?.forkContext).toBe("allowed");
+				if (role === "critic") {
+					expect(parseAgentFields(frontmatter)?.tools).toContain("read");
+					expect(parseAgentFields(frontmatter)?.tools).not.toContain("web_search");
+				}
 			}
 		} finally {
 			stdout.mockRestore();

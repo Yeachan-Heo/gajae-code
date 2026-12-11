@@ -1,7 +1,7 @@
 ---
 name: critic
 description: Read-only review agent for plans, code diffs/PRs, test suites, docs, and configs
-tools: read, search, find, lsp, ast_grep, web_search, bash, irc, report_finding
+tools: read, search, find, lsp, ast_grep, bash, irc, report_finding
 thinking-level: high
 blocking: true
 forkContext: allowed
