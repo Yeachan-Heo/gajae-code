@@ -164,6 +164,8 @@ test.serial("invokes a skill token typed mid-prompt with the rest of the text as
 		"/skill:missing /skill:fixture-skill",
 		"use /skill:fixture-skill and /skill:fixture-skill",
 		"switch with /model please",
+		"type `/skill:fixture-skill` to start it",
+		"for example:\n```\nrun /skill:fixture-skill now\n```",
 	])
 		expect(session.resolvePromptSkillInvocation(text)).toBeUndefined();
 	await session.prompt("see path/skill:fixture-skill");

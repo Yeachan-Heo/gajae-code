@@ -748,6 +748,21 @@ test("ACP advertised skill commands require one complete canonical text block", 
 		args: "",
 	});
 });
+
+test("ACP invokes an advertised skill typed mid-prompt, like the session does (#7314)", () => {
+	const advertised = ["deep-interview", "ralplan"];
+	const invoke = (text: string) => acpSkillInvocation([{ type: "text", text }], advertised);
+	expect(invoke("please clarify this with /skill:deep-interview first")).toEqual({
+		name: "deep-interview",
+		args: "please clarify this with first",
+	});
+	// Plain text: not advertised, no advertised list, two skills, quoted as code, no whitespace.
+	expect(invoke("try /skill:not-advertised here")).toBeUndefined();
+	expect(acpSkillInvocation([{ type: "text", text: "use /skill:ralplan now" }])).toBeUndefined();
+	expect(invoke("use /skill:ralplan and /skill:deep-interview")).toBeUndefined();
+	expect(invoke("type `/skill:ralplan` to start")).toBeUndefined();
+	expect(invoke("see path/skill:ralplan")).toBeUndefined();
+});
 test("production ACP routes zero-session SDK globals through the broker adapter", async () => {
 	const directory = await mkdtemp(path.join(tmpdir(), "gjc-sdk-acp-production-"));
 	directories.push(directory);
@@ -1283,7 +1298,11 @@ test("production ACP preserves lifecycle, turn, replay, and connection ownership
 								frame.operation === "turn.prompt"
 									? { ...currentPromptCorrelation(), accepted: true }
 									: frame.operation === "skill.invoke"
-										? { commandId: "skill-command", turnId: "skill-turn", accepted: true }
+										? {
+												commandId: `skill-command-${skillInputs.length}`,
+												turnId: `skill-turn-${skillInputs.length}`,
+												accepted: true,
+											}
 										: frame.operation === "turn.abort"
 											? abortAcknowledged
 												? (() => {
@@ -1526,12 +1545,32 @@ test("production ACP preserves lifecycle, turn, replay, and connection ownership
 		JSON.stringify({
 			type: "agent_end",
 			sessionId: created.sessionId,
-			commandId: "skill-command",
-			turnId: "skill-turn",
+			commandId: "skill-command-1",
+			turnId: "skill-turn-1",
 			outcome: { kind: "stopped", reason: "end_turn", provenance: "agent" },
 		}),
 	);
 	await expect(bounded(skillPrompt, "ACP skill prompt completion")).resolves.toMatchObject({ stopReason: "end_turn" });
+	// An advertised skill typed mid-prompt goes to skill.invoke too, not to turn.prompt as text (#7314).
+	const inlineSkillPrompt = agent.prompt({
+		sessionId: created.sessionId,
+		prompt: [{ type: "text", text: "plan this with /skill:ralplan carefully" }],
+	});
+	await waitFor(() => skillInputs.length === 2, "ACP inline skill invocation");
+	expect(skillInputs[1]).toMatchObject({ name: "ralplan", args: "plan this with carefully" });
+	expect(promptInputs).toHaveLength(0);
+	promptSocket!.send(
+		JSON.stringify({
+			type: "agent_end",
+			sessionId: created.sessionId,
+			commandId: "skill-command-2",
+			turnId: "skill-turn-2",
+			outcome: { kind: "stopped", reason: "end_turn", provenance: "agent" },
+		}),
+	);
+	await expect(bounded(inlineSkillPrompt, "ACP inline skill completion")).resolves.toMatchObject({
+		stopReason: "end_turn",
+	});
 	holdSkillPreflight = true;
 	const preflightCancelledSkill = agent.prompt({
 		sessionId: created.sessionId,

@@ -1,4 +1,5 @@
 import * as fs from "node:fs/promises";
+import { isInsideInlineCodeSpan } from "@gajae-code/tui";
 import {
 	getAgentDir,
 	getAgentProfileAuthority,
@@ -444,20 +445,38 @@ interface SkillTokenMatch {
 	skill: Skill;
 }
 
+/**
+ * Remove inline skill tokens without reformatting the rest: only the one space or tab that
+ * separated a token from the text before it goes, so indentation, line breaks and runs of
+ * spaces elsewhere (code, tables) stay as typed.
+ */
 function buildInlineSkillInvocationArgs(text: string, matches: readonly SkillTokenMatch[]): string {
-	const pieces: string[] = [];
+	let out = "";
 	let cursor = 0;
 	for (const match of matches) {
-		pieces.push(text.slice(cursor, match.index));
+		let before = text.slice(cursor, match.index);
+		const after = text[match.end];
+		const tokenEndsLine = after === undefined || after === "\n";
+		// "a /skill:x b" -> "a b"; "a /skill:x\n" -> "a\n". A token at a line start keeps the line's indentation.
+		if (/[ \t]$/.test(before) && (tokenEndsLine || after === " " || after === "\t")) before = before.slice(0, -1);
+		out += before;
 		cursor = match.end;
+		if (!tokenEndsLine && (after === " " || after === "\t") && /(^|\n)$/.test(out)) cursor += 1;
 	}
-	pieces.push(text.slice(cursor));
-	return pieces
-		.join("")
-		.replace(/[ \t]{2,}/g, " ")
-		.replace(/[ \t]+\n/g, "\n")
-		.replace(/\n[ \t]+/g, "\n")
-		.trim();
+	return (out + text.slice(cursor)).trim();
+}
+
+/**
+ * Whether `index` is inside inline code (an open single-backtick span on its line) or a fenced
+ * code block: a `/skill:` example written as code is quoted, not invoked.
+ */
+function isInsideCode(text: string, index: number): boolean {
+	const before = text.slice(0, index);
+	let fenced = false;
+	for (const line of before.split("\n").slice(0, -1)) if (/^\s*(```|~~~)/.test(line)) fenced = !fenced;
+	if (fenced) return true;
+	const lineStart = before.lastIndexOf("\n") + 1;
+	return isInsideInlineCodeSpan(before.slice(lineStart));
 }
 
 export function parseSkillInvocations(
@@ -482,6 +501,7 @@ export function parseSkillInvocations(
 		if (!skill) continue;
 		const leading = match[1] ?? "";
 		const index = (match.index ?? 0) + leading.length;
+		if (index > 0 && isInsideCode(trimmedText, index)) continue;
 		matches.push({
 			index,
 			end: index + commandName.length + 1,

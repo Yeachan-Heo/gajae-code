@@ -37,6 +37,7 @@ import {
 } from "@agentclientprotocol/sdk";
 import { getAgentDir, logger } from "@gajae-code/utils";
 import packageJson from "../../../package.json" with { type: "json" };
+import { parseSkillInvocations, type Skill } from "../../extensibility/skills";
 import { PROJECT_PROGRESS_SNAPSHOT_SCHEMA, type ProjectProgressSnapshot } from "../../progress/progress-contract";
 import { PROGRESS_COMMAND_ACP_DESCRIPTION, renderProgressSnapshot } from "../../progress/render-progress";
 import {
@@ -302,6 +303,11 @@ type PromptAdmissionReservation = {
 type SessionRecord = {
 	cwd: string;
 	adapter: AcpSdkAdapter;
+	/**
+	 * Skill names from the last `skill.list/state` published as available commands: a `/skill:`
+	 * token typed mid-prompt is an invocation only for one of these (as in `AgentSession`).
+	 */
+	advertisedSkillNames?: readonly string[];
 	primaryControlSurface: "cli" | "sdk";
 	attachment: SessionAttachment;
 	closeIdempotencyKey: string;
@@ -1610,12 +1616,29 @@ export function acpSessionStateFromConfig(
 	};
 }
 
-/** Recognize a canonical ACP skill command only when it is the complete, single text prompt. */
-export function acpSkillInvocation(blocks: PromptRequest["prompt"]): { name: string; args: string } | undefined {
+/**
+ * Recognize a canonical ACP skill command in a single text prompt. A leading `/skill:<name>` is
+ * forwarded for any name (the host refuses one it does not have). A token typed mid-prompt counts
+ * only for an advertised skill, with the same rules as `AgentSession.resolvePromptSkillInvocation`:
+ * one skill, after whitespace, not quoted as code; the rest of the text is its arguments.
+ */
+export function acpSkillInvocation(
+	blocks: PromptRequest["prompt"],
+	advertisedSkillNames: readonly string[] = [],
+): { name: string; args: string } | undefined {
 	if (blocks.length !== 1 || blocks[0]?.type !== "text") return undefined;
-	const match = /^\/skill:([^\s]+)(?:\s+([\s\S]*))?$/.exec(blocks[0].text.trim());
-	if (!match?.[1]) return undefined;
-	return { name: match[1], args: match[2]?.trim() ?? "" };
+	const text = blocks[0].text.trim();
+	const match = /^\/skill:([^\s]+)(?:\s+([\s\S]*))?$/.exec(text);
+	if (match?.[1]) return { name: match[1], args: match[2]?.trim() ?? "" };
+	if (advertisedSkillNames.length === 0 || !/\s\/skill:\S/i.test(text)) return undefined;
+	const skills = new Map(
+		advertisedSkillNames.map(name => [
+			`skill:${name}`,
+			{ name, description: "", filePath: "", baseDir: "", source: "acp" } satisfies Skill,
+		]),
+	);
+	const invocations = parseSkillInvocations(text, skills);
+	return invocations.length === 1 ? { name: invocations[0]!.skill.name, args: invocations[0]!.args } : undefined;
 }
 
 /**
@@ -2813,7 +2836,7 @@ export class AcpAgent implements Agent {
 			);
 
 		const payload = acpPromptPayload(params.prompt);
-		const skillInvocation = acpSkillInvocation(params.prompt);
+		const skillInvocation = acpSkillInvocation(params.prompt, record.advertisedSkillNames);
 		const clientRef = randomUUID();
 		if (!skillInvocation) {
 			const promptError = validateRequiredPromptText("turn.prompt", {
@@ -6521,13 +6544,19 @@ export class AcpAgent implements Agent {
 		} catch {
 			// Builtins remain useful when an older SDK host cannot expose skill state.
 		}
+		const commands = acpAvailableCommandsFromSkills(skills);
+		const record = this.#sessions.get(id);
+		if (record?.adapter === adapter)
+			record.advertisedSkillNames = commands
+				.filter(command => command.name.startsWith("skill:"))
+				.map(command => command.name.slice("skill:".length));
 		await this.#publishSessionUpdate(
 			id,
 			{
 				sessionId: id,
 				update: {
 					sessionUpdate: "available_commands_update",
-					availableCommands: acpAvailableCommandsFromSkills(skills),
+					availableCommands: commands,
 				},
 			},
 			adapter,

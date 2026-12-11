@@ -76,6 +76,27 @@ describe("parseSkillInvocations", () => {
 		]);
 	});
 
+	// Review of #8357: removing an inline token must not reformat the request around it.
+	it("keeps the formatting of the rest of an inline invocation", () => {
+		const code = ["def f():", "    if x:", "        return  1", "", "| a  | b |"].join("\n");
+		expect(parseSkillInvocations(`fix this with /skill:alpha\n${code}`, skillsByCommandName)).toEqual([
+			{ commandName: "skill:alpha", args: `fix this with\n${code}`, skill: alpha },
+		]);
+		expect(parseSkillInvocations("first\n/skill:alpha    indented next", skillsByCommandName)[0]?.args).toBe(
+			"first\n   indented next",
+		);
+		expect(parseSkillInvocations("a  b /skill:alpha c", skillsByCommandName)[0]?.args).toBe("a  b c");
+	});
+
+	it("leaves a skill token quoted as code alone", () => {
+		expect(parseSkillInvocations("type `/skill:alpha` to start", skillsByCommandName)).toEqual([]);
+		expect(parseSkillInvocations("type ` /skill:alpha` to start", skillsByCommandName)).toEqual([]);
+		expect(parseSkillInvocations("example:\n```\nrun /skill:alpha now\n```\n", skillsByCommandName)).toEqual([]);
+		// Outside the span or after the fence closes it is an invocation again.
+		expect(parseSkillInvocations("`code` then /skill:alpha", skillsByCommandName)).toHaveLength(1);
+		expect(parseSkillInvocations("```\nx\n```\nnow /skill:alpha", skillsByCommandName)).toHaveLength(1);
+	});
+
 	it("matches canonical skill invocations case-insensitively", () => {
 		expect(parseSkillInvocations("/Skill:alpha first /SKILL:beta second", skillsByCommandName)).toEqual([
 			{ commandName: "Skill:alpha", args: "first", skill: alpha },
