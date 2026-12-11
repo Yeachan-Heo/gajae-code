@@ -2367,6 +2367,9 @@ describe("SDK secure-local provider setup controls", () => {
 				"sk-env-\u0100non-latin1",
 				"sk-env-\nnewline",
 				"   ",
+				// Custom setup and discovery send the whole value as the bearer: a formatted JSON
+				// wrapper with a valid `token` still cannot fit the header they send.
+				JSON.stringify({ token: "sk-wrapped-token" }, null, 2),
 			]) {
 				process.env[badEnvName] = badValue;
 				await expect(
