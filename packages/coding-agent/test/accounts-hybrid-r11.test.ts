@@ -1,0 +1,146 @@
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { createHash } from "node:crypto";
+import * as fs from "node:fs/promises";
+import * as os from "node:os";
+import * as path from "node:path";
+import { type AuthBrokerServerHandle, AuthStorage, SqliteAuthCredentialStore, startAuthBroker } from "@gajae-code/ai";
+import { getAgentDbPath, resetAgentDirFromEnvironment, setAgentDir } from "@gajae-code/utils";
+import { runAccountsCommand } from "../src/cli/accounts-cli";
+import { resetSettingsForTest, Settings } from "../src/config/settings";
+import { listAccounts, removeAccount } from "../src/sdk/authorization-accounts";
+import { discoverAuthStorage } from "../src/sdk/session";
+import { resolveStartupAuthConfig } from "../src/session/startup-auth-config";
+
+const oauth = (email = "fallback@example.com", organizationId = "org-a") => ({
+	type: "oauth" as const,
+	access: "access-local",
+	refresh: "refresh-local",
+	expires: Date.now() + 3_600_000,
+	email,
+	accountId: "fallback-account",
+	organizationId,
+});
+
+describe("R11 persistent pins and SDK hybrid account IDs", () => {
+	let dir: string;
+	let local: SqliteAuthCredentialStore;
+	let brokerStorage: AuthStorage;
+	let server: AuthBrokerServerHandle;
+	let authority: string;
+	let saved: Record<string, string | undefined>;
+
+	beforeEach(async () => {
+		saved = Object.fromEntries(
+			["GJC_CODING_AGENT_DIR", "GJC_AUTH_BROKER_URL", "GJC_AUTH_BROKER_TOKEN"].map(key => [key, process.env[key]]),
+		);
+		dir = await fs.mkdtemp(path.join(os.tmpdir(), "r11-accounts-"));
+		setAgentDir(dir);
+		resetSettingsForTest();
+		brokerStorage = new AuthStorage(await SqliteAuthCredentialStore.open(path.join(dir, "broker.db")));
+		server = startAuthBroker({
+			storage: brokerStorage,
+			bind: "127.0.0.1:0",
+			bearerTokens: ["token"],
+			disableRefresher: true,
+		});
+		process.env.GJC_AUTH_BROKER_URL = server.url;
+		process.env.GJC_AUTH_BROKER_TOKEN = "token";
+		authority = createHash("sha256").update(server.url).digest("hex");
+		local = await SqliteAuthCredentialStore.open(getAgentDbPath());
+		local.markBrokerLocalProvider(authority, "anthropic");
+		local.upsertAuthCredentialForProvider(`${authority}:anthropic`, oauth());
+	});
+
+	afterEach(async () => {
+		local.close();
+		await server.close();
+		brokerStorage.close();
+		for (const [key, value] of Object.entries(saved)) {
+			if (value === undefined) delete process.env[key];
+			else process.env[key] = value;
+		}
+		resetAgentDirFromEnvironment();
+		resetSettingsForTest();
+		await fs.rm(dir, { recursive: true, force: true });
+	});
+
+	async function pin(selector: string): Promise<{ ok: boolean; provider?: string; selector?: string }> {
+		const chunks: string[] = [];
+		const original = process.stdout.write;
+		const exitCode = process.exitCode;
+		process.stdout.write = ((chunk: string | Uint8Array) => {
+			chunks.push(typeof chunk === "string" ? chunk : new TextDecoder().decode(chunk));
+			return true;
+		}) as typeof process.stdout.write;
+		try {
+			await runAccountsCommand({
+				action: "pin",
+				provider: "anthropic",
+				selectors: [selector],
+				flags: { persistent: true, json: true },
+			});
+		} finally {
+			process.stdout.write = original;
+			process.exitCode = exitCode ?? 0;
+		}
+		return JSON.parse(chunks.join(""));
+	}
+
+	test("F1 global fallback pin survives startup and SDK removal clears its portable identity", async () => {
+		expect(await pin("fallback@example.com")).toEqual({
+			ok: true,
+			provider: "anthropic",
+			selector: "email:fallback@example.com",
+		});
+		const startup = await resolveStartupAuthConfig(dir);
+		const auth = await discoverAuthStorage(dir, startup);
+		const settings = Settings.isolated({ "auth.credentialPins": { anthropic: "email:fallback@example.com" } });
+		try {
+			const [account] = listAccounts(auth, "anthropic");
+			expect(Number(account!.id)).toBeLessThan(0);
+			expect(
+				auth.resolveOAuthPinTarget("anthropic", { kind: "email", value: "fallback@example.com" }).credentialId,
+			).toBe(Number(account!.id));
+			await removeAccount(auth, settings, "anthropic", account!.id, startup.credentialStoreIdentity);
+			expect(settings.get("auth.credentialPins")).toEqual({});
+			expect(listAccounts(auth, "anthropic")).toEqual([]);
+		} finally {
+			auth.close();
+			await settings.close();
+		}
+	});
+
+	test("F1 refuses a fallback pin without a unique persistable identity and leaves startup usable", async () => {
+		local.upsertAuthCredentialForProvider(`${authority}:anthropic`, oauth("fallback@example.com", "org-b"));
+		expect(await pin("org:org-a")).toMatchObject({
+			ok: false,
+			error: { message: "This fallback account has no unique portable identity; no pin was written." },
+		});
+		const auth = await discoverAuthStorage(dir, await resolveStartupAuthConfig(dir));
+		try {
+			expect(auth.resolveOAuthPinTarget("anthropic", { kind: "org", value: "org-a" }).credentialId).toBeLessThan(0);
+		} finally {
+			auth.close();
+		}
+	});
+
+	test("F6 listed fallback IDs round-trip and malformed or unsafe IDs cannot remove accounts", async () => {
+		const startup = await resolveStartupAuthConfig(dir);
+		const auth = await discoverAuthStorage(dir, startup);
+		const settings = Settings.isolated();
+		try {
+			const [account] = listAccounts(auth, "anthropic");
+			expect(Number(account!.id)).toBeLessThan(0);
+			await removeAccount(auth, settings, "anthropic", account!.id, startup.credentialStoreIdentity);
+			expect(listAccounts(auth, "anthropic")).toEqual([]);
+			expect(local.listBrokerLocalProviders(authority)).toEqual([]);
+			for (const id of ["0", "-0", "+1", "-01", "1.0", "1e0", "-9007199254740992", "999999999999999999999"])
+				await expect(
+					removeAccount(auth, settings, "anthropic", id, startup.credentialStoreIdentity),
+				).rejects.toThrow("Invalid account id");
+		} finally {
+			auth.close();
+			await settings.close();
+		}
+	});
+});

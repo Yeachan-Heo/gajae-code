@@ -246,7 +246,9 @@ export class HybridAuthCredentialStore implements AuthCredentialStore {
 
 	tryDisableAuthCredentialIfMatches(id: number, expectedData: string, disabledCause: string): boolean {
 		return isLocalId(id)
-			? this.#local.tryDisableAuthCredentialIfMatches(-id, expectedData, disabledCause)
+			? this.#disableLocalCredential(id, () =>
+					this.#local.tryDisableAuthCredentialIfMatches(-id, expectedData, disabledCause),
+				)
 			: this.#broker.tryDisableAuthCredentialIfMatches(id, expectedData, disabledCause);
 	}
 
@@ -528,6 +530,7 @@ export class HybridAuthCredentialStore implements AuthCredentialStore {
 	}
 
 	listCredentialInventory(provider?: string): import("../auth-storage").CredentialInventoryRecord[] {
+		this.#refreshLocalProviders();
 		if (provider !== undefined) {
 			if (this.#localProviders.has(provider)) {
 				// Use qualified provider name to isolate credentials by broker authority
@@ -554,6 +557,7 @@ export class HybridAuthCredentialStore implements AuthCredentialStore {
 	}
 
 	listCredentialRemovalTargets(provider?: string): import("../auth-storage").CredentialRemovalTarget[] {
+		this.#refreshLocalProviders();
 		// Hard removal only applies to local providers
 		if (provider !== undefined) {
 			if (this.#localProviders.has(provider)) {
@@ -713,9 +717,13 @@ export class HybridAuthCredentialStore implements AuthCredentialStore {
 		// Route disable by row ownership: broker rows through the remote hook,
 		// local credentials are disabled locally.
 		if (isLocalId(credentialId)) {
-			// Local credentials are disabled in the local store, not through the broker.
-			this.#local.deleteAuthCredential(-credentialId, disabledCause);
-			return true;
+			return this.#disableLocalCredential(credentialId, () => {
+				if (expectedRevision !== undefined) {
+					return this.#local.tryDisableAuthCredentialIfRevision(-credentialId, expectedRevision, disabledCause);
+				}
+				this.#local.deleteAuthCredential(-credentialId, disabledCause);
+				return true;
+			});
 		}
 		return this.#broker.disableAuthCredentialRemote?.(credentialId, disabledCause, signal, expectedRevision) ?? false;
 	}
@@ -773,7 +781,9 @@ export class HybridAuthCredentialStore implements AuthCredentialStore {
 	tryDisableAuthCredentialIfRevision?(id: number, expectedRevision: number, disabledCause: string): boolean {
 		// Revision-based disable only applies to local credentials; broker uses snapshot authority
 		if (isLocalId(id)) {
-			return this.#local.tryDisableAuthCredentialIfRevision?.(-id, expectedRevision, disabledCause) ?? false;
+			return this.#disableLocalCredential(id, () =>
+				this.#local.tryDisableAuthCredentialIfRevision(-id, expectedRevision, disabledCause),
+			);
 		}
 		// Broker credentials cannot be revision-disabled locally
 		return false;
@@ -804,6 +814,19 @@ export class HybridAuthCredentialStore implements AuthCredentialStore {
 		});
 		this.#refreshLocalProviders();
 		return result;
+	}
+
+	/** Disable and routing cleanup share a lock with concurrent fallback writes. */
+	#disableLocalCredential(id: number, disable: () => boolean): boolean {
+		return this.#local.withWriteLock(() => {
+			const row = this.listCredentialInventory().find(row => row.id === id && !row.disabled);
+			if (!row) return false;
+			this.#assertNoUnresolvedIntent(row.provider);
+			this.#assertNoPendingRevocations(row.provider);
+			const disabled = disable();
+			if (disabled) this.#returnToBrokerIfEmpty(row.provider);
+			return disabled;
+		});
 	}
 
 	/** After a logout, send `provider`'s next login to the broker once no local login is left. */

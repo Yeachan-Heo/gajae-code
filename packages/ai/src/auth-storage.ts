@@ -9242,7 +9242,7 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 	}
 
 	completeOAuthRefreshLease(lease: OAuthRefreshLease, credential: OAuthCredential): boolean {
-		const serialized = serializeCredential(
+		const serialized = this.#serializeCredential(
 			this.#withStatement(
 				"SELECT provider FROM auth_credentials WHERE id = ?",
 				statement => statement.get(lease.credentialId) as { provider?: string } | undefined,
@@ -9320,7 +9320,7 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 		const existing = existingRows.map(row => ({
 			id: row.id,
 			credential: deserializeCredential(row),
-			identityKey: resolveRowCredentialIdentityKey(providerName, row),
+			identityKey: this.#rowIdentityKey(providerName, row),
 			revision: row.revision,
 		}));
 
@@ -9328,12 +9328,17 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 		const matchedExistingIds = new Set<number>();
 
 		for (const credential of items) {
-			const serialized = serializeCredential(providerName, credential);
+			const serialized = this.#serializeCredential(providerName, credential);
 			if (!serialized) continue;
 			const match = existing.find(
 				entry =>
 					!matchedExistingIds.has(entry.id) &&
-					matchesReplacementCredential(providerName, entry.credential, entry.identityKey, credential),
+					matchesReplacementCredential(
+						this.#identityProvider(providerName),
+						entry.credential,
+						entry.identityKey,
+						credential,
+					),
 			);
 			if (match) {
 				matchedExistingIds.add(match.id);
@@ -9369,18 +9374,26 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 
 	upsertAuthCredentialForProvider(provider: string, credential: AuthCredential): StoredAuthCredential[] {
 		const upsert = this.#db.transaction((providerName: string, item: AuthCredential) => {
-			const serialized = serializeCredential(providerName, item);
+			const serialized = this.#serializeCredential(providerName, item);
 			if (!serialized) return this.listAuthCredentials(providerName);
 			const existingRows = this.#listActiveByProviderStmt.all(providerName) as AuthRow[];
 			const existing = existingRows.map(row => ({
 				id: row.id,
 				credential: deserializeCredential(row),
-				identityKey: resolveRowCredentialIdentityKey(providerName, row),
+				identityKey: this.#rowIdentityKey(providerName, row),
 			}));
 
 			let targetId: number | null = null;
 			for (const row of existing) {
-				if (!matchesReplacementCredential(providerName, row.credential, row.identityKey, item)) continue;
+				if (
+					!matchesReplacementCredential(
+						this.#identityProvider(providerName),
+						row.credential,
+						row.identityKey,
+						item,
+					)
+				)
+					continue;
 				if (targetId === null) {
 					targetId = row.id;
 					this.#updateStmt.run(serialized.credentialType, serialized.data, serialized.identityKey, row.id);
@@ -9417,7 +9430,7 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 	upsertAuthCredentialForProviderIfAbsent(provider: string, credential: AuthCredential): AuthCredentialIfAbsentResult {
 		let serialized: SerializedCredentialRecord | null;
 		try {
-			serialized = serializeCredential(provider, credential);
+			serialized = this.#serializeCredential(provider, credential);
 		} catch {
 			serialized = null;
 		}
@@ -9449,14 +9462,22 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 					existing.push({
 						id: row.id,
 						credential: activeCredential,
-						identityKey: resolveRowCredentialIdentityKey(providerName, row),
+						identityKey: this.#rowIdentityKey(providerName, row),
 						revision: row.revision,
 					});
 				}
 				if (existing.length > 0) {
 					let targetId: number | null = null;
 					for (const row of existing) {
-						if (!matchesReplacementCredential(providerName, row.credential, row.identityKey, item)) continue;
+						if (
+							!matchesReplacementCredential(
+								this.#identityProvider(providerName),
+								row.credential,
+								row.identityKey,
+								item,
+							)
+						)
+							continue;
 						if (targetId === null) {
 							targetId = row.id;
 							this.#updateStmt.run(record.credentialType, record.data, record.identityKey, row.id);
@@ -9511,7 +9532,7 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 	insertAuthCredentialIfProviderEmpty(provider: string, credential: AuthCredential): AuthCredentialIfAbsentResult {
 		let serialized: SerializedCredentialRecord | null;
 		try {
-			serialized = serializeCredential(provider, credential);
+			serialized = this.#serializeCredential(provider, credential);
 		} catch {
 			serialized = null;
 		}
@@ -9549,14 +9570,14 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 		try {
 			const activeIdentityKeys = new Set<string>();
 			for (const row of activeRows) {
-				const identityKey = resolveCredentialIdentityKey(provider, row.credential);
+				const identityKey = resolveCredentialIdentityKey(this.#identityProvider(provider), row.credential);
 				if (identityKey) activeIdentityKeys.add(identityKey);
 			}
 			if (activeIdentityKeys.size === 0) return;
 
 			const disabledRows = this.#listDisabledByProviderStmt.all(provider) as AuthRow[];
 			for (const row of disabledRows) {
-				const identityKey = resolveRowCredentialIdentityKey(provider, row);
+				const identityKey = this.#rowIdentityKey(provider, row);
 				if (identityKey && activeIdentityKeys.has(identityKey)) {
 					this.#hardDeleteStmt.run(row.id);
 				}
@@ -9572,7 +9593,7 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 			statement => statement.get(id) as { provider?: string } | undefined,
 		);
 		const provider = providerRow?.provider ?? "";
-		const serialized = serializeCredential(provider, credential);
+		const serialized = this.#serializeCredential(provider, credential);
 		if (!serialized) return;
 		this.#updateStmt.run(serialized.credentialType, serialized.data, serialized.identityKey, id);
 		if (provider) {
@@ -9600,7 +9621,7 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 				return undefined;
 			}
 			const named: AuthCredential = { ...credential, organizationName };
-			const serialized = serializeCredential(row.provider, named);
+			const serialized = this.#serializeCredential(row.provider, named);
 			if (!serialized) return undefined;
 			this.#updateStmt.run(serialized.credentialType, serialized.data, serialized.identityKey, id);
 			return named;
@@ -9697,6 +9718,32 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 			}
 			throw error;
 		}
+	}
+
+	/** Storage scoping must not change the provider's OAuth identity rules. */
+	#identityProvider(provider: string): string {
+		if (!provider.includes(":")) return provider;
+		return (
+			this.#db
+				.query<{ provider: string }, [string]>(
+					"SELECT provider FROM auth_broker_local_providers WHERE broker_authority || ':' || provider = ?",
+				)
+				.get(provider)?.provider ?? provider
+		);
+	}
+
+	#serializeCredential(provider: string, credential: AuthCredential): SerializedCredentialRecord | null {
+		return serializeCredential(this.#identityProvider(provider), credential);
+	}
+
+	#rowIdentityKey(provider: string, row: AuthRow): string | null {
+		const canonical = this.#identityProvider(provider);
+		// Older fallback rows may have persisted an account-first identity under the scoped name.
+		if (canonical !== provider) {
+			const credential = deserializeCredential(row);
+			return credential ? resolveCredentialIdentityKey(canonical, credential) : null;
+		}
+		return resolveRowCredentialIdentityKey(provider, row);
 	}
 
 	/** Record `provider` in {@link listBrokerLocalProviders} for a specific broker authority; a no-op when already listed. */

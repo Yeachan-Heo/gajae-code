@@ -114,8 +114,9 @@ export async function removeAccount(
 	accountId: string,
 	activeStoreIdentity: string | undefined,
 ): Promise<void> {
-	if (!/^[0-9]{1,15}$/.test(accountId)) throw new Error("Invalid account id");
+	if (!/^-?[1-9][0-9]*$/.test(accountId)) throw new Error("Invalid account id");
 	const id = Number(accountId);
+	if (!Number.isSafeInteger(id)) throw new Error("Invalid account id");
 	const storageProvider = resolveOAuthStorageProvider(provider);
 	const inventory = auth.listCredentialInventory(storageProvider).filter(row => row.provider === storageProvider);
 	if (!inventory.some(row => row.id === id)) throw new Error("Unknown account");
