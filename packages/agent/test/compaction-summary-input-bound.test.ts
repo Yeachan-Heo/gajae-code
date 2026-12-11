@@ -140,4 +140,34 @@ describe("generateSummary request stays within the context window", () => {
 			budgetTokens + templateSlackTokens,
 		);
 	});
+
+	it("budgets an oversized previous summary together with the conversation", async () => {
+		const captured = spyCompleteSimple();
+		// A summary stacked by older split-turn compactions, alone larger than the whole window.
+		const stacked = Array.from(
+			{ length: 40 },
+			(_, round) => `## Progress ${round}\n${"p".repeat(3_000)}\n\n---\n\n**Turn Context (split turn):**\n`,
+		).join("");
+		const messages: AgentMessage[] = [
+			{ role: "user", content: "u".repeat(30_000), timestamp: Date.now() },
+			makeAssistantMessage("a".repeat(30_000)),
+		];
+
+		await generateSummary(messages, MODEL, 2_000, "test-key", undefined, undefined, `## Goal\nShip it\n${stacked}`);
+
+		expect(captured).toHaveLength(1);
+		const promptText = (captured[0].messages[0].content as Array<{ type: "text"; text: string }>)[0].text;
+		const previous = promptText.slice(promptText.indexOf("<previous-summary>"));
+		// The summary is cut head and tail: its goal and its latest progress survive.
+		expect(previous).toContain("characters of the previous summary elided");
+		expect(previous).toContain("## Goal\nShip it");
+		expect(previous).toContain("## Progress 39");
+		expect(promptText).toContain("characters of older conversation elided");
+		// Both inputs together fit the one budget the conversation alone used to have.
+		const budgetTokens = Math.floor((MODEL.contextWindow - Math.floor(0.8 * 2_000) - 4096) * 0.6);
+		const templateSlackTokens = 2_000;
+		expect(Math.ceil(promptText.length / HEURISTIC_BYTES_PER_TOKEN)).toBeLessThanOrEqual(
+			budgetTokens + templateSlackTokens,
+		);
+	});
 });

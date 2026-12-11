@@ -183,16 +183,17 @@ describe("system Handlebars prompt templates", () => {
 		const withContext = renderTaskDescription({ settings: settings("default") });
 		const withoutContext = renderTaskDescription({ settings: settings("independent") });
 
-		expect(withContext).toContain("label the user reads on the task card, in the user's language");
-		expect(withContext).toContain("name that language in `context` so the subagent writes its notes in it.");
-		expect(withoutContext).toContain(
-			"name that language in each `assignment` so the subagent writes its notes in it.",
+		expect(withContext).toContain("label the user reads on the task card, in the user's reply language");
+		// A language the user asked for outranks the one they write in, as in the top-level rule.
+		expect(withContext).toContain(
+			"the language the user asked to be answered in, or else the one they write in. When that is not English, name it in `context`",
 		);
+		expect(withoutContext).toContain("name it in each `assignment` so the subagent writes its notes in it.");
 
 		const systemTemplate = await Bun.file(path.join(systemPromptsDir, "subagent-system-prompt.md")).text();
 		const subagentSystem = prompt.render(systemTemplate, { ...baseRenderContext, agent: "You are a task agent." });
 		expect(subagentSystem).toContain(
-			"If your assignment or context names the user's language, write that text in it;",
+			"If your assignment or context names the user's reply language, write that text in it;",
 		);
 	});
 
