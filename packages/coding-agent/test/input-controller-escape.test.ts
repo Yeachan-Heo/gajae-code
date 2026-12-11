@@ -1,6 +1,6 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, type Mock, vi } from "bun:test";
 import * as path from "node:path";
-import { Agent, type AgentMessage } from "@gajae-code/agent-core";
+import { Agent, type AgentMessage, ThinkingLevel } from "@gajae-code/agent-core";
 import { getBundledModel } from "@gajae-code/ai";
 import { createMockModel } from "@gajae-code/ai/providers/mock";
 import { AsyncJobManager } from "@gajae-code/coding-agent/async";
@@ -18,6 +18,7 @@ import type {
 	InteractiveModeContext,
 	SubmittedUserInput,
 } from "@gajae-code/coding-agent/modes/types";
+import { UiHelpers } from "@gajae-code/coding-agent/modes/utils/ui-helpers";
 import { AgentSession, type AgentSessionEvent } from "@gajae-code/coding-agent/session/agent-session";
 import { AuthStorage } from "@gajae-code/coding-agent/session/auth-storage";
 import {
@@ -26,8 +27,10 @@ import {
 } from "@gajae-code/coding-agent/session/session-manager";
 import type { ToolSession } from "@gajae-code/coding-agent/tools";
 import { SubagentTool } from "@gajae-code/coding-agent/tools/implementations";
-import type { SlashCommand } from "@gajae-code/tui";
+import { Container, type SlashCommand } from "@gajae-code/tui";
 import { TempDir } from "@gajae-code/utils";
+import { ExtensionRuntime } from "../src/extensibility/extensions/loader";
+import { ExtensionRunner } from "../src/extensibility/extensions/runner";
 import { SessionHeldError } from "../src/session/session-owner-holder";
 
 beforeAll(async () => {
@@ -338,6 +341,272 @@ function createContext(options: { interruptKeys?: string[]; clearKeys?: string[]
 		},
 	};
 }
+
+describe("pending model switch submissions (#8340)", () => {
+	const sentinel = "pending-switch-sentinel";
+	let cleanup: (() => Promise<void>) | undefined;
+	afterEach(async () => {
+		await cleanup?.();
+		cleanup = undefined;
+		vi.restoreAllMocks();
+	});
+
+	async function start(mode: "queue" | "steer" = "queue", blockPreflight = false) {
+		const temp = TempDir.createSync("@gjc-pending-model-switch-");
+		const auth = await AuthStorage.create(path.join(temp.path(), "auth.db"));
+		auth.setRuntimeApiKey("anthropic", "test-key");
+		const registry = new ModelRegistry(auth);
+		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
+		if (!model) throw new Error("Missing bundled test model");
+		const target = { ...model, id: "switch-target", name: "Switch target" };
+		const toolStarted = Promise.withResolvers<void>();
+		const releaseTool = Promise.withResolvers<void>();
+		const preflightEntered = Promise.withResolvers<void>();
+		const releasePreflight = Promise.withResolvers<void>();
+		const submitted = Promise.withResolvers<void>();
+		const sessionManager = SessionManager.inMemory(temp.path());
+		const runner = new ExtensionRunner([], new ExtensionRuntime(), temp.path(), sessionManager, registry);
+		vi.spyOn(runner, "emitBeforeAgentStart").mockImplementation(async (text: string) => {
+			if (blockPreflight && text === sentinel) {
+				preflightEntered.resolve();
+				await releasePreflight.promise;
+			}
+			return {};
+		});
+		const mock = createMockModel({
+			responses: [{ content: [{ type: "toolCall", name: "blocks", arguments: {} }] }, { content: ["done"] }],
+		});
+		const agent = new Agent({
+			getApiKey: () => "test-key",
+			initialState: {
+				model,
+				systemPrompt: ["Test"],
+				messages: [],
+				tools: [
+					{
+						name: "blocks",
+						description: "Wait for the test gate",
+						parameters: { type: "object", properties: {} },
+						execute: async () => {
+							toolStarted.resolve();
+							await releaseTool.promise;
+							return { content: [{ type: "text", text: "released" }] };
+						},
+					} as never,
+				],
+			},
+			streamFn: mock.stream,
+		});
+		const settings = Settings.isolated({ "compaction.enabled": false, busyPromptMode: mode });
+		settings.setModelRole("default", `${model.provider}/${model.id}`);
+		sessionManager.setSessionName("test session");
+		const live = new AgentSession({
+			agent,
+			sessionManager,
+			settings,
+			modelRegistry: registry,
+			extensionRunner: runner,
+		});
+		let first: Promise<void> | undefined;
+		let selection: Promise<unknown> | undefined;
+		cleanup = async () => {
+			releaseTool.resolve();
+			releasePreflight.resolve();
+			await live.abort();
+			await Promise.allSettled([first, selection]);
+			await live.dispose();
+			auth.close();
+			temp.removeSync();
+		};
+		const { ctx, editor, spies } = createContext();
+		Object.assign(ctx, {
+			session: live,
+			sessionManager,
+			settings,
+			onInputCallback: undefined,
+			compactionQueuedMessages: [],
+			skillCommands: new Map(),
+			pendingMessagesContainer: new Container(),
+			pendingBashComponents: [],
+			pendingPythonComponents: [],
+			showError: vi.fn(),
+			showWarning: vi.fn(),
+			withLocalSubmission: async (_text: string, fn: () => Promise<void>) => {
+				const result = fn();
+				submitted.resolve();
+				return result;
+			},
+		});
+		const helpers = new UiHelpers(ctx);
+		ctx.updatePendingMessagesDisplay = () => helpers.updatePendingMessagesDisplay();
+		const controller = new InputController(ctx);
+		controller.setupKeyHandlers();
+		controller.setupEditorSubmitHandler();
+		first = live.prompt("run blocking tool");
+		await Promise.race([
+			toolStarted.promise,
+			first.then(() => {
+				throw new Error("Initial turn finished before tool gate");
+			}),
+		]);
+		// setDefaultModelSelection establishes its fence synchronously, before returning.
+		selection = live.setDefaultModelSelection(target, ThinkingLevel.Off).catch(() => {});
+		const submit = (text = sentinel) => {
+			// Reproduce Editor's real submit boundary, which clears before invoking onSubmit.
+			editor.setText("");
+			return editor.onSubmit!(text);
+		};
+		return {
+			ctx,
+			editor,
+			spies,
+			controller,
+			live,
+			agent,
+			model,
+			target,
+			first,
+			selection,
+			releaseTool,
+			preflightEntered,
+			releasePreflight,
+			submitted,
+			submit,
+		};
+	}
+
+	for (const mode of ["queue", "steer"] as const) {
+		it(`shows a ${mode} submission in the existing queue display before selection resolves`, async () => {
+			const h = await start(mode);
+			const sending = h.submit();
+			await h.submitted.promise;
+			try {
+				expect(h.ctx.pendingMessagesContainer.render(160).join("\n")).toContain(
+					`Waiting for model switch: ${sentinel}`,
+				);
+				expect(h.live.getQueuedMessageEntries()).toEqual([expect.objectContaining({ text: sentinel })]);
+				expect(h.live.drainableQueuedMessageCount).toBe(1);
+				expect(h.agent.hasQueuedMessages()).toBe(false);
+				expect(h.live.model?.id).toBe(h.model.id);
+			} finally {
+				h.releaseTool.resolve();
+				await sending;
+			}
+		});
+	}
+
+	it("force-sends the waiting item into the current run without switching first or duplicating it", async () => {
+		const h = await start();
+		const sending = h.submit();
+		await h.submitted.promise;
+		try {
+			await h.controller.sendNow();
+			expect(h.agent.snapshotSteering()).toHaveLength(1);
+			expect(JSON.stringify(h.agent.snapshotSteering())).toContain(sentinel);
+			expect(h.live.model?.id).toBe(h.model.id);
+			expect(h.live.getQueuedMessageEntries()).toHaveLength(1);
+			expect(h.live.getQueuedMessageEntries()[0]?.label).toBe("Steer");
+		} finally {
+			h.releaseTool.resolve();
+			await sending;
+			await h.first;
+			await h.selection;
+		}
+		expect(
+			h.agent.state.messages.filter(m => m.role === "user" && JSON.stringify(m.content).includes(sentinel)),
+		).toHaveLength(1);
+	});
+
+	it("Esc restores a fence-waiting submission alongside a newer draft (path B)", async () => {
+		const h = await start();
+		const sending = h.submit();
+		await h.submitted.promise;
+		h.editor.setText("newer draft");
+		h.editor.onEscape?.();
+		await sending;
+		expect(h.editor.getText()).toContain(sentinel);
+		expect(h.editor.getText()).toContain("newer draft");
+		expect(h.live.getQueuedMessageEntries()).toHaveLength(0);
+		expect(h.agent.state.messages.some(m => m.role === "user" && JSON.stringify(m.content).includes(sentinel))).toBe(
+			false,
+		);
+	});
+
+	it("dequeues a fence-waiting item for editing without delivering or restoring a second copy", async () => {
+		const h = await start();
+		const sending = h.submit();
+		await h.submitted.promise;
+		h.controller.handleDequeue();
+		h.releaseTool.resolve();
+		await sending;
+		await h.selection;
+		expect(h.editor.getText()).toBe(sentinel);
+		expect(h.live.getQueuedMessageEntries()).toHaveLength(0);
+		expect(h.agent.state.messages.some(m => m.role === "user" && JSON.stringify(m.content).includes(sentinel))).toBe(
+			false,
+		);
+	});
+
+	it("Esc behind the busy indicator restores the pending item only once with a notice", async () => {
+		const h = await start("queue", true);
+		const sending = h.submit();
+		await h.submitted.promise;
+		h.releaseTool.resolve();
+		await h.preflightEntered.promise;
+		h.ctx.loadingAnimation = {} as InteractiveModeContext["loadingAnimation"];
+		h.editor.setText("newer draft");
+		h.editor.onEscape?.();
+		await sending;
+		expect(h.editor.getText()).toBe(`${sentinel}\n\nnewer draft`);
+		expect(h.spies.showStatus).toHaveBeenCalledWith("Restored unsent queued messages to the editor");
+		expect(h.live.getQueuedMessageEntries()).toHaveLength(0);
+	});
+
+	it("callback-free local preflight cancellation rejects instead of reporting acceptance", async () => {
+		const h = await start("queue", true);
+		h.releaseTool.resolve();
+		await h.first;
+		await h.selection;
+		const result = h.live.prompt(sentinel).then(
+			() => undefined,
+			error => error,
+		);
+		await h.preflightEntered.promise;
+		await h.live.abort({ cause: "user_interrupt" });
+		expect(await result).toMatchObject({ name: "PromptPreflightCancelledError", code: "busy" });
+		expect(h.agent.state.messages.some(m => m.role === "user" && JSON.stringify(m.content).includes(sentinel))).toBe(
+			false,
+		);
+	});
+
+	for (const cancel of ["Esc", "newSession"] as const) {
+		it(`${cancel} restores a successor cancelled during preflight and shows a notice (path C)`, async () => {
+			const h = await start("queue", true);
+			const sending = h.submit();
+			await h.submitted.promise;
+			h.releaseTool.resolve();
+			await h.preflightEntered.promise;
+			expect(h.live.model?.id).toBe(h.target.id);
+			if (cancel === "Esc") h.editor.onEscape?.();
+			else await h.live.newSession();
+			await sending;
+			expect(h.editor.getText()).toBe(sentinel);
+			expect(h.live.getQueuedMessageEntries()).toHaveLength(0);
+			expect(
+				h.agent.state.messages.some(m => m.role === "user" && JSON.stringify(m.content).includes(sentinel)),
+			).toBe(false);
+			expect(h.ctx.showError).toHaveBeenCalledWith(expect.stringContaining("cancelled before execution"));
+		});
+	}
+
+	for (const text of [".", "c"]) {
+		it(`reports busy '${text}' instead of silently consuming it`, async () => {
+			const h = await start();
+			await h.submit(text);
+			expect(h.spies.showStatus).toHaveBeenCalledWith(expect.stringContaining("already running"));
+		});
+	}
+});
 
 describe("InputController escape behavior", () => {
 	it("prefers canceling a pending optimistic submission before aborting the session", async () => {

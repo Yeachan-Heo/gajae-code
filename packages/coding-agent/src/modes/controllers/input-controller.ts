@@ -20,7 +20,7 @@ import {
 	stopInteractiveActivityIndicator,
 } from "../../modes/types";
 import type { AgentSession, AgentSessionEvent, QueuedMessageEditEntry } from "../../session/agent-session";
-import { isUnsentTurnRefusal } from "../../session/internal/prompt-ingress-refusal";
+import { isUnsentTurnRefusal, PromptPreflightCancelledError } from "../../session/internal/prompt-ingress-refusal";
 import { SKILL_PROMPT_MESSAGE_TYPE, type SkillPromptDetails } from "../../session/messages";
 import { operatorErrorMessage } from "../../session/operator-error-message";
 import { getUserMessageViewportAnchorIds } from "../../session/session-manager";
@@ -1178,6 +1178,8 @@ export class InputController {
 				this.ctx.editor.setText("");
 				this.ctx.pendingImages = [];
 				this.ctx.onInputCallback({ text: "", cancelled: false, started: true });
+			} else {
+				this.ctx.showStatus("Agent is already running; continue is only available when idle");
 			}
 			return;
 		}
@@ -1376,9 +1378,17 @@ export class InputController {
 					? { streamingBehavior, images, followUpQueuePolicy: "sequential" as const }
 					: { streamingBehavior, images, steerQueuePolicy: "sequential" as const };
 			await this.#sendOrHandBack(draftText, pendingImages, composer, () =>
-				this.ctx.withLocalSubmission(text, () => this.ctx.session.prompt(text, promptOptions), {
-					imageCount: images?.length ?? 0,
-				}),
+				this.ctx.withLocalSubmission(
+					text,
+					() =>
+						this.ctx.session.prompt(text, {
+							...promptOptions,
+							onPendingSubmissionChange: () => this.#refreshPendingSubmissions(),
+						}),
+					{
+						imageCount: images?.length ?? 0,
+					},
+				),
 			);
 			this.ctx.updatePendingMessagesDisplay();
 			this.ctx.ui.requestRender();
@@ -2154,6 +2164,7 @@ export class InputController {
 							streamingBehavior: "followUp",
 							images,
 							followUpQueuePolicy: "sequential",
+							onPendingSubmissionChange: () => this.#refreshPendingSubmissions(),
 						}),
 					{ imageCount: images?.length ?? 0 },
 				),
@@ -2215,6 +2226,7 @@ export class InputController {
 		this.ctx.editor.setText(combinedText);
 		this.ctx.updatePendingMessagesDisplay();
 		if (options?.abort) {
+			this.ctx.showStatus("Restored unsent queued messages to the editor");
 			void this.#abortInteractive();
 		}
 		return allQueued.length;
@@ -2649,13 +2661,27 @@ export class InputController {
 		text: string,
 		pendingImages: InteractiveModeContext["pendingImages"],
 		composer?: ComposerSubmissionOptions,
+		preserveAlongsideNewerDraft = false,
 	): void {
 		const available = !composer || this.#canModifyComposer(composer);
 		const imagesFree = this.ctx.pendingImages.length === 0 || this.ctx.pendingImages === pendingImages;
 		if (available && imagesFree && this.ctx.editor.getText().trim().length === 0) {
 			if (pendingImages.length > 0) this.ctx.pendingImages = pendingImages;
 			this.ctx.editor.setText(text);
+		} else if (preserveAlongsideNewerDraft) {
+			// Match Esc queue restoration: preserve a newer draft rather than replacing it.
+			if (pendingImages.length > 0 && this.ctx.pendingImages.length === 0) {
+				this.ctx.pendingImages = pendingImages;
+			} else {
+				this.#invalidateImagesForRestoredText(text);
+			}
+			this.ctx.editor.setText([text, this.ctx.editor.getText()].filter(t => t.trim()).join("\n\n"));
 		}
+	}
+
+	#refreshPendingSubmissions(): void {
+		this.ctx.updatePendingMessagesDisplay();
+		this.ctx.ui.requestRender();
 	}
 
 	/**
@@ -2673,7 +2699,9 @@ export class InputController {
 		try {
 			await send();
 		} catch (error) {
-			if (isUnsentTurnRefusal(error)) this.#handBackDraft(draft, pendingImages, composer);
+			if (isUnsentTurnRefusal(error)) {
+				this.#handBackDraft(draft, pendingImages, composer, error instanceof PromptPreflightCancelledError);
+			}
 			throw error;
 		}
 	}

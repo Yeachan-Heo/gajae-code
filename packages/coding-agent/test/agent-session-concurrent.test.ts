@@ -151,7 +151,7 @@ describe("AgentSession concurrent prompt guard", () => {
 		await firstPrompt.catch(() => {}); // Ignore abort error
 	});
 
-	it("aborts stalled API-key preflight, clears the submission, and accepts the next prompt", async () => {
+	it("reports cancelled API-key preflight, clears the submission, and accepts the next prompt", async () => {
 		const model = getBundledModel("anthropic", "claude-sonnet-4-5")!;
 		let streamCalls = 0;
 		const agent = new Agent({
@@ -173,10 +173,12 @@ describe("AgentSession concurrent prompt guard", () => {
 		authStorages.push(authStorage);
 		const modelRegistry = trackModelRegistry(modelRegistries, authStorage, path.join(tempDir, "models.yml"));
 		const apiKeyGate = Promise.withResolvers<string | undefined>();
+		const preflightEntered = Promise.withResolvers<void>();
 		let stallApiKey = true;
 		let preflightSignal: AbortSignal | undefined;
 		vi.spyOn(modelRegistry, "getApiKey").mockImplementation(async (_model, _sessionId, options) => {
 			preflightSignal = options?.signal;
+			preflightEntered.resolve();
 			return stallApiKey ? apiKeyGate.promise : "test-key";
 		});
 		session = new AgentSession({ agent, sessionManager, settings: Settings.isolated(), modelRegistry });
@@ -198,21 +200,19 @@ describe("AgentSession concurrent prompt guard", () => {
 			started: false,
 		};
 		const submission = submitInteractiveInput(mode, session, input);
-		const submissionOutcome = submission.then(() => "settled" as const);
 		let abort: Promise<void> | undefined;
 		try {
-			await waitFor(() => preflightSignal !== undefined);
+			await preflightEntered.promise;
 
 			abort = session.abort();
-			const outcome = await Promise.race([submissionOutcome, Bun.sleep(100).then(() => "pending" as const)]);
-			apiKeyGate.resolve("test-key");
+			// Cancellation must settle without releasing the stalled credential lookup.
 			await submission;
+			apiKeyGate.resolve("test-key");
 			await abort;
 
-			expect(outcome).toBe("settled");
 			expect(preflightSignal?.aborted).toBe(true);
 			expect(mode.finishPendingSubmission).toHaveBeenCalledWith(input);
-			expect(mode.showError).not.toHaveBeenCalled();
+			expect(mode.showError).toHaveBeenCalledWith("Prompt preflight was cancelled before execution.");
 			expect(session.isStreaming).toBe(false);
 			expect(
 				agent.state.messages.filter(message => message.role === "user" || message.role === "assistant"),
