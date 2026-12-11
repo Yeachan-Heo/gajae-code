@@ -2,6 +2,7 @@ import {
 	type Component,
 	Container,
 	fuzzyFilter,
+	fuzzyMatches,
 	Input,
 	matchesKey,
 	padding,
@@ -90,6 +91,8 @@ class SessionList implements Component {
 	readonly #searchInput = new Input();
 	readonly #heldMarkers = new Map<string, string>();
 	#inputFrozen = false;
+	/** At most 64 entries of 65,536 code units: 4 Mi code units plus bounded field snapshots. */
+	#sessionSearchTextCache = new Map<SessionInfo, { fields: string[]; text: string }>();
 	onSelect?: (session: SessionInfo) => void;
 	onCancel?: () => void;
 	onExit: () => void = () => {};
@@ -124,21 +127,40 @@ class SessionList implements Component {
 				: Math.max(0, Math.min(this.#selectedIndex, this.#filteredSessions.length - 1));
 	}
 
+	/** Never retain a second unbounded copy of persisted metadata. */
+	#buildSessionSearchText(session: SessionInfo): string {
+		const cached = this.#sessionSearchTextCache.get(session);
+		const fields = [
+			session.id,
+			session.title ?? "",
+			session.cwd ?? "",
+			session.firstMessage ?? "",
+			session.recap?.text ?? "",
+			session.allMessagesText,
+			session.path,
+		];
+		if (cached && fields.every((field, index) => field === cached.fields[index])) return cached.text;
+		const searchText = fields.filter(Boolean).join(" ");
+		// Keep searching the full inventory when the retention budget is exhausted.
+		if (searchText.length <= 65_536 && (cached || this.#sessionSearchTextCache.size < 64)) {
+			this.#sessionSearchTextCache.set(session, { fields, text: searchText });
+		} else this.#sessionSearchTextCache.delete(session);
+		return searchText;
+	}
+
 	#filterSessions(query: string): void {
+		const tokens = query.trim().split(/\s+/).filter(Boolean);
+		const candidates = tokens.length
+			? this.allSessions.filter(session => {
+					const text = this.#buildSessionSearchText(session);
+					return tokens.every(token => fuzzyMatches(token, text));
+				})
+			: this.allSessions;
+		// Broad queries retain every match in stable priority order, without alignment scoring.
 		this.#filteredSessions = prioritizeStarredSessions(
-			fuzzyFilter(this.allSessions, query, session =>
-				[
-					session.id,
-					session.title ?? "",
-					session.cwd ?? "",
-					session.firstMessage ?? "",
-					session.recap?.text ?? "",
-					session.allMessagesText,
-					session.path,
-				]
-					.filter(Boolean)
-					.join(" "),
-			),
+			candidates.length > 1000
+				? candidates
+				: fuzzyFilter(candidates, query, session => this.#buildSessionSearchText(session)),
 		);
 		this.#clampSelectedIndex();
 	}
@@ -146,7 +168,9 @@ class SessionList implements Component {
 	removeSession(sessionPath: string): void {
 		const index = this.allSessions.findIndex(session => session.path === sessionPath);
 		if (index === -1) return;
+		const removed = this.allSessions[index];
 		this.allSessions.splice(index, 1);
+		this.#sessionSearchTextCache.delete(removed);
 		this.#filterSessions(this.#searchInput.getValue());
 	}
 
