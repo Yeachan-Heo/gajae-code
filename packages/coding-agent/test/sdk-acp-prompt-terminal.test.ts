@@ -79,6 +79,8 @@ type Fixture = {
 	rebindSession(): Promise<void>;
 	mutationInputs: Record<string, unknown>[];
 	recoveryInputs: Record<string, unknown>[];
+	/** Broker `session.resume` inputs, in order. */
+	resumeInputs: Record<string, unknown>[];
 	releaseRecoveryResult(result: unknown): void;
 	releaseRecoveryAcknowledgement(result: Record<string, unknown>, index?: number): void;
 };
@@ -147,6 +149,10 @@ async function createFixture(
 		uncertainPromptAcknowledgement?: boolean;
 		deferRecoveryAcknowledgement?: boolean;
 		retainRecoveryQuery?: boolean;
+		/** Declared on `session/new`; ACP must keep them for a later reattach. */
+		mcpServers?: Array<Record<string, unknown>>;
+		/** Refuse broker `session.resume`, so a reattach after transport loss fails. */
+		rejectSessionResume?: boolean;
 	} = {},
 ): Promise<Fixture> {
 	const tempDir = trackedTemp.tempDirSync("@sdk-acp-prompt-terminal-");
@@ -161,6 +167,7 @@ async function createFixture(
 	const blockedAdvisoryQueries: Array<{ socket: TestSocket; id: string; result: unknown }> = [];
 	const mutationInputs: Record<string, unknown>[] = [];
 	const recoveryInputs: Record<string, unknown>[] = [];
+	const resumeInputs: Record<string, unknown>[] = [];
 	let recoveryQuery: { socket: TestSocket; id: unknown } | undefined;
 	const recoveryAcknowledgements: Array<{ socket: TestSocket; id: unknown }> = [];
 	const idleUpdateRelease = Promise.withResolvers<void>();
@@ -305,6 +312,20 @@ async function createFixture(
 							}),
 						);
 						return;
+					}
+					if (frame.operation === "session.resume") {
+						resumeInputs.push(frame.input as Record<string, unknown>);
+						if (options.rejectSessionResume) {
+							socket.send(
+								JSON.stringify({
+									type: "broker_response",
+									id: frame.id,
+									ok: false,
+									error: { code: "unavailable", message: "fixture session host is gone" },
+								}),
+							);
+							return;
+						}
 					}
 					if (frame.operation === "session.list") {
 						if ((frame.input as { resolveSessionId?: string } | undefined)?.resolveSessionId === sessionId) {
@@ -650,7 +671,10 @@ async function createFixture(
 				: {}),
 		},
 	);
-	const created = await bounded(agent.newSession({ cwd, mcpServers: [] }), "new session");
+	const created = await bounded(
+		agent.newSession({ cwd, mcpServers: (options.mcpServers ?? []) as never }),
+		"new session",
+	);
 	await waitFor(
 		() =>
 			updates.some(
@@ -702,6 +726,7 @@ async function createFixture(
 		queryCalls,
 		mutationInputs,
 		recoveryInputs,
+		resumeInputs,
 		releaseRecoveryResult: result => {
 			if (!recoveryQuery) throw new Error("Expected retained recovery query");
 			recoveryQuery.socket.send(JSON.stringify({ type: "query_response", id: recoveryQuery.id, ok: true, result }));
@@ -3570,7 +3595,12 @@ test("ACP activity idle alone does not settle a prompt", async () => {
 async function createRecoveryFixture(
 	acknowledgement: "held" | "rejected" | "accepted",
 	blockedAgentMessageText?: string,
-	options: { controlledRetryBackoff?: boolean; virtualPromptWatchdog?: boolean } = {},
+	options: {
+		controlledRetryBackoff?: boolean;
+		virtualPromptWatchdog?: boolean;
+		mcpServers?: Array<Record<string, unknown>>;
+		rejectSessionResume?: boolean;
+	} = {},
 ): Promise<Fixture & { notify(code?: string): void }> {
 	let notify: ((error: SdkClientError) => void) | undefined;
 	const original = AcpSdkAdapter.prototype.onReconnectFailed;
@@ -3590,6 +3620,8 @@ async function createRecoveryFixture(
 			cancelSettlementGraceMs: 25,
 			controlledRetryBackoff: options.controlledRetryBackoff,
 			virtualPromptWatchdog: options.virtualPromptWatchdog,
+			mcpServers: options.mcpServers,
+			rejectSessionResume: options.rejectSessionResume,
 		});
 		const callback = notify;
 		if (!callback) throw new Error("Expected session reconnect failure subscription");
@@ -4488,6 +4520,73 @@ test("ACP changed connection during recovery fails uncertain and reattaches the 
 		expect(fixture.promptDeliveryCount()).toBe(1);
 		expect(fixture.recoveryInputs).toHaveLength(1);
 		await expectReattachedSuccessor(fixture, "successor after owner connection change");
+	} finally {
+		fixture.dispose();
+	}
+});
+
+// #4356: a reattach after transport loss resumes the session with the MCP servers the client
+// declared, not none, and a reattach that fails is reported to the client.
+const DECLARED_MCP_SERVERS = [{ name: "docs", command: process.execPath, args: ["--version"], env: [] }];
+
+test("ACP resumes with the declared MCP servers after transport loss (#4356)", async () => {
+	const fixture = await createRecoveryFixture("accepted", undefined, { mcpServers: DECLARED_MCP_SERVERS });
+	try {
+		expect(fixture.resumeInputs).toEqual([]);
+		fixture.notify("reconnect_exhausted");
+		await waitFor(() => fixture.resumeInputs.length === 1, "session.resume after transport loss");
+		expect(fixture.resumeInputs[0]).toMatchObject({
+			sessionId: fixture.sessionId,
+			mcpServers: [{ name: "docs", command: process.execPath, args: ["--version"] }],
+		});
+	} finally {
+		fixture.dispose();
+	}
+});
+
+test("ACP reports a reattach that fails after transport loss as gjcRecoverFailed (#4356)", async () => {
+	const fixture = await createRecoveryFixture("accepted", undefined, {
+		mcpServers: DECLARED_MCP_SERVERS,
+		rejectSessionResume: true,
+	});
+	const recoverFailed = () =>
+		fixture.updates.find(
+			update =>
+				update.update.sessionUpdate === "session_info_update" &&
+				(update.update as { _meta?: { gjcRecoverFailed?: boolean } })._meta?.gjcRecoverFailed === true,
+		);
+	try {
+		fixture.notify("reconnect_exhausted");
+		await waitFor(() => recoverFailed() !== undefined, "gjcRecoverFailed session update");
+		expect(fixture.resumeInputs).toHaveLength(1);
+		expect((recoverFailed()!.update as { _meta?: { gjcRecoverError?: string } })._meta?.gjcRecoverError).toContain(
+			"fixture session host is gone",
+		);
+		await expect(
+			bounded(prompt(fixture, "after failed reattach"), "prompt after failed reattach"),
+		).rejects.toMatchObject({ code: "session_closed" });
+	} finally {
+		fixture.dispose();
+	}
+});
+
+test("ACP keeps MCP servers declared on session/load for a later reattach (#4356)", async () => {
+	const fixture = await createRecoveryFixture("accepted");
+	try {
+		await bounded(
+			fixture.agent.loadSession({
+				sessionId: fixture.sessionId,
+				cwd: fixture.cwd,
+				mcpServers: DECLARED_MCP_SERVERS as never,
+			}),
+			"session/load with MCP servers",
+		);
+		const resumesBefore = fixture.resumeInputs.length;
+		fixture.notify("reconnect_exhausted");
+		await waitFor(() => fixture.resumeInputs.length === resumesBefore + 1, "session.resume after transport loss");
+		expect(fixture.resumeInputs.at(-1)).toMatchObject({
+			mcpServers: [{ name: "docs", command: process.execPath, args: ["--version"] }],
+		});
 	} finally {
 		fixture.dispose();
 	}
