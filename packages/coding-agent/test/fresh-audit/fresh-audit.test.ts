@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, setDefaultTimeout, vi } from "bun:test";
 import { randomBytes } from "node:crypto";
 import * as fs from "node:fs";
+import * as os from "node:os";
 import * as path from "node:path";
 import type { AssistantMessage, ImageContent } from "@gajae-code/ai/core";
 import { TempDir } from "@gajae-code/utils";
@@ -62,6 +63,8 @@ import { resolveMemoryBackendId } from "../../src/memory-backend/resolve";
 import { AgentRegistry } from "../../src/registry/agent-registry";
 import type { CreateAgentSessionOptions, CreateAgentSessionResult } from "../../src/sdk";
 import * as sdkModule from "../../src/sdk";
+import * as processIncarnationModule from "../../src/sdk/broker/process-incarnation";
+import { processIncarnation } from "../../src/sdk/broker/process-incarnation";
 import { createSecretObfuscator, SecretObfuscator } from "../../src/secrets";
 import { AgentSession, type AgentSessionEvent } from "../../src/session/agent-session";
 import { AuthStorage } from "../../src/session/auth-storage";
@@ -1235,6 +1238,7 @@ describe("/fresh-audit runtime", () => {
 			successorSessionId: sessionId,
 			successorSessionFile: sessionFile,
 			seedId: details.seedId as string,
+			owner: { host: os.hostname(), pid: process.pid },
 			createdAt: new Date(0).toISOString(),
 			runs: [],
 			status: "pending",
@@ -1624,7 +1628,8 @@ describe("restart cleanup interrupted by a crash", () => {
 		const clears = vi.spyOn(stateRuntimeModule, "runNativeStateCommand");
 		await reopen(sourceFile);
 		expect(clears).not.toHaveBeenCalled();
-		expect(await soleRestartCleanupIntent(cwd, sourceId)).toMatchObject({ completedBy: successorId });
+		// Settled, so the previous session drops it when it is next opened.
+		expect(await readRestartCleanupIntents(cwd, sourceId)).toEqual([]);
 	}, 30_000);
 
 	/**
@@ -1753,6 +1758,72 @@ describe("restart cleanup interrupted by a crash", () => {
 		expect(fs.readFileSync(blocked, "utf8")).toBe("not a directory");
 	}, 30_000);
 
+	/** A process that has exited, with the pid and incarnation it had. */
+	async function exitedProcess(): Promise<{ pid: number; incarnation?: string }> {
+		const child = Bun.spawn(["sleep", "5"], { stdout: "ignore", stderr: "ignore" });
+		const incarnation = processIncarnation(child.pid);
+		child.kill();
+		await child.exited;
+		return { pid: child.pid, ...(incarnation ? { incarnation } : {}) };
+	}
+
+	async function rewriteIntent(
+		intent: FreshAuditRestartCleanupIntent,
+		patch: Partial<FreshAuditRestartCleanupIntent>,
+	): Promise<void> {
+		fs.writeFileSync(restartCleanupIntentPath(cwd, sourceId, intent.seedId), JSON.stringify({ ...intent, ...patch }));
+	}
+
+	it("withdraws, on reopening the source, a restart whose process exited before any successor transcript", async () => {
+		const orphan = await prepareOverlappingRestart();
+		const dead = await exitedProcess();
+		await rewriteIntent(orphan, {
+			owner: { host: os.hostname(), ...dead },
+			successorSessionFile: path.join(cwd, "never-written.jsonl"),
+		});
+		await own.session.dispose();
+
+		await reopen(sourceFile);
+		expect(await readRestartCleanupIntents(cwd, sourceId)).toEqual([]);
+		// It never committed, so the source's run stays open.
+		expect(await liveSkills(sourceId)).toEqual(["ralplan"]);
+	}, 30_000);
+
+	it("keeps a restart whose transcript reached disk just before its process exited", async () => {
+		const late = await prepareOverlappingRestart();
+		const dead = await exitedProcess();
+		const transcript = path.join(cwd, "written-at-exit.jsonl");
+		await rewriteIntent(late, { owner: { host: os.hostname(), ...dead }, successorSessionFile: transcript });
+		// The restart process writes its transcript and then dies while recovery is deciding.
+		const observe = processIncarnationModule.observeProcess;
+		vi.spyOn(processIncarnationModule, "observeProcess").mockImplementation((pid, incarnation) => {
+			fs.writeFileSync(transcript, "");
+			return observe(pid, incarnation);
+		});
+
+		const recoveries = await recoverRestartCleanup(cwd, sourceId);
+		expect(recoveries.map(recovery => recovery.status)).toEqual(["uncommitted"]);
+		expect(await readRestartCleanupIntent(cwd, sourceId, late.seedId)).toMatchObject({ status: "pending" });
+	}, 30_000);
+
+	it("keeps a restart that may still commit: live process, another host, or a successor transcript on disk", async () => {
+		const live = await prepareOverlappingRestart();
+		const elsewhere = await prepareOverlappingRestart();
+		const written = await prepareOverlappingRestart();
+		const dead = await exitedProcess();
+		await rewriteIntent(elsewhere, { owner: { host: `not-${os.hostname()}`, ...dead } });
+		const transcript = path.join(cwd, "written-without-seed.jsonl");
+		fs.writeFileSync(transcript, "");
+		await rewriteIntent(written, { owner: { host: os.hostname(), ...dead }, successorSessionFile: transcript });
+
+		const recoveries = await recoverRestartCleanup(cwd, sourceId);
+		expect(recoveries.map(recovery => recovery.status)).toEqual(["uncommitted", "uncommitted", "uncommitted"]);
+		expect((await readRestartCleanupIntents(cwd, sourceId)).map(intent => intent.seedId).sort()).toEqual(
+			[live.seedId, elsewhere.seedId, written.seedId].sort(),
+		);
+		expect(await liveSkills(sourceId)).toEqual(["ralplan"]);
+	}, 30_000);
+
 	it("refuses a cleanup intent stored under another restart's seed id", async () => {
 		await restartAndCrashAfterSeed();
 		const first = await soleRestartCleanupIntent(cwd, sourceId);
@@ -1764,6 +1835,11 @@ describe("restart cleanup interrupted by a crash", () => {
 		);
 		await expect(readRestartCleanupIntents(cwd, sourceId)).rejects.toThrow("is malformed");
 		await expect(readRestartCleanupIntent(cwd, sourceId, "../escape")).rejects.toThrow("is malformed");
+		// Nor is an intent whose restart process cannot be identified read as one.
+		for (const owner of [undefined, { host: os.hostname(), pid: 0 }, { host: os.hostname(), pid: "1" }]) {
+			await rewriteIntent(first, { owner } as unknown as Partial<FreshAuditRestartCleanupIntent>);
+			await expect(readRestartCleanupIntent(cwd, sourceId, first.seedId)).rejects.toThrow("is malformed");
+		}
 	}, 30_000);
 
 	it("finishes a clear the crash interrupted between its mode state and its active entry", async () => {

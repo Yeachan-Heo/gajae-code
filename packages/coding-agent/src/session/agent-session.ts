@@ -17466,6 +17466,13 @@ export class AgentSession {
 					});
 					continue;
 				}
+				if (recovery.status === "withdrawn") {
+					logger.warn("Withdrew the cleanup of a restart from audit whose process exited before its seed", {
+						sessionId,
+						successorSessionId: recovery.intent.successorSessionId,
+					});
+					continue;
+				}
 				if (recovery.status === "abandoned") {
 					logger.warn("Reopened a session whose restart from audit was interrupted before its seed", {
 						sessionId,

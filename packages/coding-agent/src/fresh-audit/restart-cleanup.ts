@@ -17,9 +17,13 @@
  * crash before the seed normally leaves no successor to reopen. If one was
  * persisted anyway and is reopened without the seed, the restart can no longer
  * commit: recovery withdraws the intent and tells that session where the
- * previous one is.
+ * previous one is. When there is no successor transcript at all, reopening the
+ * previous session withdraws the intent once the process that ran the restart
+ * has provably exited, since only that process could still write the seed.
+ * A settled intent is removed the next time the previous session is opened.
  */
 import * as fs from "node:fs/promises";
+import * as os from "node:os";
 import * as path from "node:path";
 import { logger } from "@gajae-code/utils";
 import { modeStatePath, sessionStateDir } from "../gjc-runtime/session-layout";
@@ -35,6 +39,7 @@ import {
 	workflowEnvelopeChecksumStatus,
 	writeJsonAtomic,
 } from "../gjc-runtime/state-writer";
+import { observeProcess, processIncarnation } from "../sdk/broker/process-incarnation";
 import { loadEntriesFromFile } from "../session/session-manager";
 import {
 	getSkillActiveStatePaths,
@@ -131,6 +136,12 @@ export interface FreshAuditRestartCleanupIntent {
 	successorSessionFile?: string;
 	/** `seedId` of the restart's seed; only a seed carrying it commits the intent. */
 	seedId: string;
+	/**
+	 * Process that ran the restart, the only one that can write its seed. Once it
+	 * has provably exited and no successor transcript exists, the restart can
+	 * never commit.
+	 */
+	owner: FreshAuditRestartOwner;
 	createdAt: string;
 	/** Runs live when the restart began; recovery closes only these. */
 	runs: SupersedeTarget[] | "unknown";
@@ -141,6 +152,23 @@ export interface FreshAuditRestartCleanupIntent {
 	outcome?: SupersedeOutcome;
 	/** Latest attempt that left a run open; the intent stays pending so a later reopen retries. */
 	lastAttempt?: { at: string; by: string; outcome: SupersedeOutcome };
+}
+
+export interface FreshAuditRestartOwner {
+	host: string;
+	pid: number;
+	/** OS process start identity, so a reused pid is not taken for the restart's process. */
+	incarnation?: string;
+}
+
+function isRestartOwner(value: unknown): value is FreshAuditRestartOwner {
+	return (
+		isRecord(value) &&
+		typeof value.host === "string" &&
+		Number.isSafeInteger(value.pid) &&
+		(value.pid as number) > 0 &&
+		(value.incarnation === undefined || typeof value.incarnation === "string")
+	);
 }
 
 /**
@@ -162,6 +190,11 @@ export type FreshAuditRestartCleanupRecovery =
 	| { status: "uncommitted"; intent: FreshAuditRestartCleanupIntent }
 	/** The successor was reopened without its seed, so the restart can never commit; the intent was withdrawn. */
 	| { status: "abandoned"; intent: FreshAuditRestartCleanupIntent }
+	/**
+	 * The restart's process exited before any successor transcript was written,
+	 * so it can never commit; the previous session withdrew the intent.
+	 */
+	| { status: "withdrawn"; intent: FreshAuditRestartCleanupIntent }
 	/**
 	 * One intent (or its file, named by `location`) could not be read or
 	 * recovered; it is left as it was, and the other intents were recovered.
@@ -218,6 +251,7 @@ export async function readRestartCleanupIntent(
 		typeof raw.successorSessionId !== "string" ||
 		(raw.successorSessionFile !== undefined && typeof raw.successorSessionFile !== "string") ||
 		raw.seedId !== seedId ||
+		!isRestartOwner(raw.owner) ||
 		(raw.runs !== "unknown" && !Array.isArray(raw.runs)) ||
 		(raw.status !== "pending" && raw.status !== "complete")
 	) {
@@ -684,6 +718,7 @@ export async function prepareRestartCleanup(input: {
 		successorSessionId,
 		...(input.successorSessionFile ? { successorSessionFile: input.successorSessionFile } : {}),
 		seedId: input.seedId,
+		owner: currentRestartOwner(),
 		createdAt: new Date().toISOString(),
 		runs,
 		status: "pending",
@@ -711,6 +746,33 @@ export async function prepareRestartCleanup(input: {
 		throw error;
 	}
 	return intent;
+}
+
+function currentRestartOwner(): FreshAuditRestartOwner {
+	const incarnation = processIncarnation(process.pid);
+	return { host: os.hostname(), pid: process.pid, ...(incarnation ? { incarnation } : {}) };
+}
+
+/**
+ * Whether the restart of `intent` can no longer write its seed: the process
+ * that ran it, on this host, has provably exited (the same proof session
+ * ownership uses), and no successor transcript exists. Exit is proven first:
+ * only then can the transcript no longer appear, so a seed written just
+ * before the exit is always seen. Anything less certain (another host, an
+ * unreadable process, a transcript on disk) keeps the intent.
+ */
+async function restartCanNeverCommit(intent: FreshAuditRestartCleanupIntent): Promise<boolean> {
+	if (intent.owner.host !== os.hostname()) return false;
+	if (observeProcess(intent.owner.pid, intent.owner.incarnation) !== "exited") return false;
+	if (intent.successorSessionFile) {
+		try {
+			await fs.lstat(intent.successorSessionFile);
+			return false;
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+		}
+	}
+	return true;
 }
 
 /**
@@ -838,7 +900,9 @@ export function renderInterruptedRestartNotice(intent: FreshAuditRestartCleanupI
  * restart replaced or as its successor. Run when a session is opened or
  * resumed. An intent whose seed is not durable closes nothing: it stays
  * pending while the successor may still be written, and is withdrawn once the
- * successor itself is reopened without it.
+ * successor itself is reopened without it, or once the previous session finds
+ * that the seed can never be written ({@link restartCanNeverCommit}). The
+ * previous session also drops its settled intents.
  */
 export async function recoverRestartCleanup(
 	cwd: string,
@@ -858,7 +922,18 @@ export async function recoverRestartCleanup(
 	try {
 		const own = await readRestartCleanupIntentsIsolated(cwd, sessionId);
 		for (const failure of own.failed) results.push({ status: "failed", ...failure });
-		pending.push(...own.intents.filter(intent => intent.status === "pending"));
+		for (const intent of own.intents) {
+			if (intent.status === "pending") {
+				pending.push(intent);
+				continue;
+			}
+			// Settled: nothing reads it again, so the previous session drops it when it is next opened.
+			try {
+				await removeIfPresent(cwd, restartCleanupIntentPath(cwd, sessionId, intent.seedId), sessionId);
+			} catch (error) {
+				fail(restartCleanupIntentPath(cwd, sessionId, intent.seedId), error);
+			}
+		}
 	} catch (error) {
 		fail(restartCleanupIntentDir(cwd, sessionId), error);
 	}
@@ -890,6 +965,9 @@ export async function recoverRestartCleanup(
 				await options.onAbandon?.(intent);
 				await abandonRestartCleanup(cwd, intent);
 				results.push({ status: "abandoned", intent });
+			} else if (await restartCanNeverCommit(intent)) {
+				await abandonRestartCleanup(cwd, intent);
+				results.push({ status: "withdrawn", intent });
 			} else {
 				results.push({ status: "uncommitted", intent });
 			}
