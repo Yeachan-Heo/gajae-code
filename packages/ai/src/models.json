@@ -657,7 +657,8 @@
       },
       "id": "qwen4-max",
       "input": [
-        "text"
+        "text",
+        "image"
       ],
       "maxTokens": 65536,
       "name": "Qwen4 Max",

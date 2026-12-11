@@ -271,7 +271,7 @@ export function injectAlibabaTokenPlanModels(models: Model[]): void {
 		completions("glm-5.3", "GLM-5.3", 1_000_000, 131_072),
 		responses("qwen3.8-max", "Qwen3.8 Max"),
 		responses("qwen3.8-max-preview", "Qwen3.8 Max Preview"),
-		responses("qwen4-max", "Qwen4 Max"),
+		{ ...responses("qwen4-max", "Qwen4 Max"), input: ["text", "image"] },
 	];
 	for (let index = models.length - 1; index >= 0; index--) {
 		const model = models[index]!;

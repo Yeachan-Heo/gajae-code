@@ -498,6 +498,7 @@ describe("injectAlibabaTokenPlanModels", () => {
 				api: "openai-responses",
 				provider: "alibaba-token-plan",
 				reasoning: true,
+				input: ["text", "image"],
 				contextWindow: 1_000_000,
 				maxTokens: 65_536,
 			}),
