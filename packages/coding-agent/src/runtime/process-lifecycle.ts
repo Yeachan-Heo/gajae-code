@@ -40,6 +40,11 @@ const SIGKILL_REAP_CAP_MS = 2_000;
 // group to drain before deregistering. Clean servers drain immediately; a root
 // that backgrounded descendants stays registered past this window.
 const ROOT_EXIT_DRAIN_MS = 250;
+// Longest postmortem cleanup waits for an owner's `preparePostmortemDispose` hook before
+// `dispose()` escalates. Prepare + `DEFAULT_GRACEFUL_MS` must leave SIGKILL inside the
+// shared 5 s postmortem cleanup deadline, so a stalled protocol shutdown cannot let the
+// process exit before forced teardown starts.
+const POSTMORTEM_PREPARE_CAP_MS = 1_000;
 
 const isPosix = process.platform !== "win32";
 
@@ -150,6 +155,7 @@ export interface SpawnOwnedOptions {
 	 * Optional hook awaited by `runtime:owned-processes` postmortem cleanup before
 	 * `owner.dispose()` sends `SIGTERM`, allowing protocol-level graceful shutdown
 	 * (such as LSP `shutdown`/`exit`) regardless of postmortem registration order.
+	 * The wait is capped so forced teardown still starts inside the cleanup deadline.
 	 */
 	preparePostmortemDispose?: () => Promise<void> | void;
 }
@@ -204,7 +210,10 @@ function ensureOwnedPostmortem(): void {
 			[...liveOwners].map(async owner => {
 				const prepare = postmortemPreparers.get(owner);
 				if (prepare) {
-					await Promise.try(() => prepare()).catch(() => undefined);
+					await Promise.race([
+						Promise.try(() => prepare()).catch(() => undefined),
+						delay(POSTMORTEM_PREPARE_CAP_MS),
+					]);
 				}
 				await owner.dispose().catch(() => undefined);
 			}),

@@ -344,4 +344,122 @@ process.stdin.on("data", chunk => {
 		},
 		15_000,
 	);
+
+	it.skipIf(process.platform === "win32")(
+		"force-kills a stalled LSP server before the postmortem cleanup deadline",
+		async () => {
+			const workspaceDir = TempDir.createSync("@pi-lsp-stalled-shutdown-");
+			const readyPath = path.join(workspaceDir.path(), "ready");
+			const serverPidPath = path.join(workspaceDir.path(), "server.pid");
+			const fakeServerPath = path.join(workspaceDir.path(), "stalled-lsp.mjs");
+
+			// Answers initialize, then ignores the LSP shutdown request and SIGTERM.
+			fs.writeFileSync(
+				fakeServerPath,
+				`#!${process.execPath}
+import * as fs from "node:fs";
+fs.writeFileSync(${JSON.stringify(serverPidPath)}, String(process.pid));
+process.on("SIGTERM", () => {});
+let buf = Buffer.alloc(0);
+process.stdin.on("data", chunk => {
+	buf = Buffer.concat([buf, chunk]);
+	while (true) {
+		const sep = buf.indexOf("\\r\\n\\r\\n");
+		if (sep === -1) break;
+		const m = /Content-Length:\\s*(\\d+)/i.exec(buf.subarray(0, sep).toString("utf8"));
+		if (!m) break;
+		const len = Number(m[1]);
+		if (buf.length < sep + 4 + len) break;
+		const payload = JSON.parse(buf.subarray(sep + 4, sep + 4 + len).toString("utf8"));
+		buf = buf.subarray(sep + 4 + len);
+		if (payload.method === "initialize") {
+			const body = Buffer.from(JSON.stringify({ jsonrpc: "2.0", id: payload.id, result: { capabilities: {} } }));
+			process.stdout.write(\`Content-Length: \${body.length}\\r\\n\\r\\n\`);
+			process.stdout.write(body);
+		}
+	}
+});
+setInterval(() => {}, 10_000);
+`,
+				{ mode: 0o755 },
+			);
+
+			const script = `
+				import * as fs from "node:fs";
+				import { getOrCreateClient } from "./packages/coding-agent/src/lsp/client";
+
+				await getOrCreateClient(
+					{
+						command: "stalled-lsp",
+						resolvedCommand: ${JSON.stringify(fakeServerPath)},
+						fileTypes: ["ts"],
+						rootMarkers: [],
+					},
+					${JSON.stringify(workspaceDir.path())},
+				);
+				fs.writeFileSync(${JSON.stringify(readyPath)}, "ready");
+				setInterval(() => {}, 10_000);
+			`;
+
+			const childEnv: Record<string, string | undefined> = { ...process.env };
+			delete childEnv.GJC_CLEANUP_DEADLINE_MS;
+			const child = Bun.spawn([process.execPath, "-e", script], {
+				cwd: path.resolve(import.meta.dir, "../../.."),
+				env: childEnv,
+				stdout: "pipe",
+				stderr: "pipe",
+			});
+			let childExited = false;
+			let serverPid: number | undefined;
+			try {
+				const deadline = Date.now() + 8_000;
+				while (!fs.existsSync(readyPath) && Date.now() < deadline) {
+					await Bun.sleep(20);
+				}
+				expect(fs.existsSync(readyPath)).toBe(true);
+				serverPid = Number(fs.readFileSync(serverPidPath, "utf8").trim());
+				expect(Number.isInteger(serverPid) && serverPid > 0).toBe(true);
+
+				child.kill("SIGTERM");
+				const exitCode = await child.exited;
+				childExited = true;
+				expect(exitCode).toBe(143);
+
+				// SIGKILL went out before the host exited; allow init to reap the orphan.
+				const pid = serverPid;
+				const isAlive = (): boolean => {
+					try {
+						process.kill(pid, 0);
+						return true;
+					} catch {
+						return false;
+					}
+				};
+				const reapDeadline = Date.now() + 1_000;
+				while (isAlive() && Date.now() < reapDeadline) {
+					await Bun.sleep(20);
+				}
+				expect(isAlive()).toBe(false);
+			} finally {
+				if (!childExited) {
+					try {
+						child.kill("SIGKILL");
+					} catch {
+						// Already exited.
+					}
+					await Promise.race([child.exited, Bun.sleep(2_000)]);
+				}
+				if (serverPid) {
+					try {
+						process.kill(-serverPid, "SIGKILL");
+					} catch {}
+					try {
+						process.kill(serverPid, "SIGKILL");
+					} catch {}
+				}
+				workspaceDir.removeSync();
+			}
+		},
+		20_000,
+	);
 });
