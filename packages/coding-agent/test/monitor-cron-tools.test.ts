@@ -4,6 +4,7 @@ import * as path from "node:path";
 import type { AgentToolContext, AgentToolResult } from "@gajae-code/agent-core";
 import fc from "fast-check";
 import * as z from "zod/v4";
+import { AwaitedJobs } from "../src/async/awaited-jobs";
 import { AsyncJobManager } from "../src/async/job-manager";
 import { Settings } from "../src/config/settings";
 import { ownedCompletionResumeAction } from "../src/session/agent-session";
@@ -174,14 +175,84 @@ describe("MonitorTool", () => {
 		expect(tool).toBeInstanceOf(MonitorTool);
 	});
 
-	it("matches the upstream Monitor JSON Schema exactly", async () => {
+	it("preserves the upstream Monitor schema apart from the explicit GJC await extension", async () => {
 		const session = createSession(settings);
 		const tool = MonitorTool.createIf(session)!;
 		const fixture = await loadFixture<{ tool_name: string; input_schema: unknown }>("monitor.schema.json");
 		expect(tool.name).toBe("monitor");
 		expect(fixture.tool_name).toBe("Monitor");
-		expectSchemaParity(tool.parameters, fixture.input_schema);
+		expectSchemaParity(tool.parameters.omit({ await: true }), fixture.input_schema);
+		for (const kind of ["log", "poll", "watch", "other"] as const) {
+			expect(tool.parameters.parse({ command: "true", kind, description: "ready", await: true }).await).toBe(true);
+		}
 	});
+
+	for (const [command, status] of [
+		["true", "completed"],
+		["printf 'FAIL\\n'; exit 7", "failed"],
+		["bun -e 'setInterval(() => {}, 1000)'", "failed"],
+	] as const) {
+		it(`awaited monitor settles terminal command ${command}`, async () => {
+			const barrier = new AwaitedJobs();
+			const unbind = manager.bindAwaitedJobs("0-Test", barrier, () => true);
+			const steered: Array<{ customType: string; content: string; details?: unknown }> = [];
+			try {
+				const tool = MonitorTool.createIf(createSession(settings, { steered }))!;
+				const result = await tool.execute("await-terminal-monitor", {
+					command,
+					timeout: 1,
+					kind: "other",
+					description: "terminal",
+					persistent: true,
+					await: true,
+				});
+				const job = manager.getJob(result.details!.taskId)!;
+				await job.promise;
+				expect(job.status).toBe(status);
+				expect(barrier.ready).toBe(true);
+				expect(steered).toEqual([]);
+				const outcomes: string[] = [];
+				await barrier.deliver(async jobs => {
+					outcomes.push(...jobs.map(item => item.resultText ?? item.errorText ?? ""));
+				});
+				expect(outcomes).toHaveLength(1);
+				if (command.startsWith("bun")) expect(outcomes[0]).toContain("timed out");
+			} finally {
+				unbind();
+			}
+		});
+	}
+
+	for (const persistent of [false, true]) {
+		it(`awaited monitor retains stdout without intermediate notifications (persistent=${persistent})`, async () => {
+			const barrier = new AwaitedJobs();
+			const unbind = manager.bindAwaitedJobs("0-Test", barrier, () => true);
+			const steered: Array<{ customType: string; content: string; details?: unknown }> = [];
+			try {
+				const tool = MonitorTool.createIf(createSession(settings, { steered }))!;
+				const result = await tool.execute("await-monitor", {
+					command: "printf 'FIRST\\nSECOND\\n'",
+					kind: "other",
+					description: "two lines",
+					persistent,
+					await: true,
+				});
+				const job = manager.getJob(result.details!.taskId)!;
+				await job.promise;
+				expect(steered).toEqual([]);
+				expect(barrier.ready).toBe(true);
+				const outcomes: string[] = [];
+				await barrier.deliver(async jobs => {
+					outcomes.push(...jobs.map(item => item.resultText ?? item.errorText ?? ""));
+				});
+				expect(outcomes).toHaveLength(1);
+				expect(outcomes[0]).toContain("FIRST");
+				if (persistent) expect(outcomes[0]).toContain("SECOND");
+			} finally {
+				unbind();
+			}
+		});
+	}
 
 	it("routes monitor execution through BashTool policy and blocks intercepted commands", async () => {
 		const interceptedSettings = Settings.isolated({ "bashInterceptor.enabled": true });

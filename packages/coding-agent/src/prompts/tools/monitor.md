@@ -22,6 +22,7 @@ Pick by how many notifications you need:
 - `description` (required): short human-readable description of what is being monitored. Appears in task listings.
 - `timeout` (optional): maximum wall-clock seconds the monitor may run before automatic shutdown, from 1 to 3600. Larger values are rejected. Omit for the session lifetime.
 - `persistent` (optional, default `false`): keep the monitor running past the current turn. Persistent monitors survive until session end or until cancelled via `job`.
+- `await` (optional, default `false`, GJC extension): when subsequent work depends on this monitor, set true and end the turn instead of polling. One-shot monitors settle at the first line and preserve it; persistent monitors retain output without intermediate model wakes and settle only at command termination, failure, timeout or cancellation. A persistent monitor without a timeout can intentionally wait indefinitely. All awaited jobs in the owner/session must settle before the single result wake. User input still interrupts. Unsupported hosts reject true.
 
 ## Output
 

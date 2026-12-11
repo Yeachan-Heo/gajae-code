@@ -34,6 +34,15 @@
 
 `tasks[].description` is UI-only. `tasks[].assignment` is the actual per-task instruction.
 
+`tasks[].await` is an optional boolean, default false, independently selectable in a
+mixed batch. When subsequent work depends on results, mark the dependent items true
+and end the turn instead of polling. Successfully admitted items join the same
+session/owner barrier as awaited bash and monitors; failed admission creates no wait.
+All terminal outcomes release dependencies, including cancellation and failure.
+Paused or queued children remain unsettled. User input is never held. Unsupported
+hosts (including deferred-turn ACP and child hosts without autonomous wake ownership)
+reject true rather than promise a wake. Existing jobs cannot be enrolled retroactively.
+
 ### Working in another repository
 
 `tasks[].repositoryBinding` is a checked identity, not a destination or an authorization

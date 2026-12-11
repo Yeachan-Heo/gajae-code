@@ -22,6 +22,15 @@ export interface YieldDispatcher<P> {
 }
 
 export interface YieldQueueOptions {
+	/** Retain entries without spending a delivery attempt while dependencies are pending. */
+	isHeld?(): boolean;
+	/** A held batch may have been acknowledged by another consumer before dispatch. */
+	onEmptyFlush?(): void;
+	/** Retry only failures before a dependency batch acquired a delivery owner. */
+	retainRejectedIdleBatch?(): boolean;
+	/** A second pre-acceptance refusal surfaces outcomes without another automatic attempt. */
+	onPermanentIdleFailure?(messages: readonly AgentMessage[], error: unknown): Promise<void>;
+	onEntriesRetained?(kind: string, entries: readonly unknown[]): void;
 	isStreaming: () => boolean;
 	injectStreaming(msg: AgentMessage): void;
 	injectIdle(messages: AgentMessage[], signal?: AbortSignal): Promise<void>;
@@ -72,9 +81,15 @@ export class YieldQueue {
 	readonly #entries = new Map<string, unknown[]>();
 	#idleFlushPending = false;
 	#idleFlushPendingOwner: symbol | undefined;
+	#clearGeneration = 0;
+	readonly #builtEntries = new WeakMap<AgentMessage, { kind: string; entries: unknown[]; generation: number }>();
 
 	constructor(options: YieldQueueOptions) {
 		this.#options = options;
+	}
+
+	hasDispatcher(kind: string): boolean {
+		return this.#dispatchers.has(kind);
 	}
 
 	register<P>(kind: string, dispatcher: YieldDispatcher<P>): () => void {
@@ -118,6 +133,21 @@ export class YieldQueue {
 		return false;
 	}
 
+	releaseBuiltMessage(message: AgentMessage): void {
+		this.#builtEntries.delete(message);
+	}
+
+	/** Restore an unaccepted streaming batch with its original stale checks and origin grouping. */
+	retainRejectedMessage(message: AgentMessage): boolean {
+		const built = this.#builtEntries.get(message);
+		this.#builtEntries.delete(message);
+		if (!built || built.generation !== this.#clearGeneration) return false;
+		this.#entries.set(built.kind, [...built.entries, ...(this.#entries.get(built.kind) ?? [])]);
+		this.#options.onEntriesRetained?.(built.kind, built.entries);
+		this.rearmIdle();
+		return true;
+	}
+
 	async flush(mode: YieldFlushMode, signal?: AbortSignal): Promise<void> {
 		if (mode === "idle") {
 			this.#idleFlushPending = false;
@@ -156,6 +186,7 @@ export class YieldQueue {
 	 * entry is delivered by exactly one path.
 	 */
 	drainStepBoundary(): AgentMessage[] {
+		if (this.#options.isHeld?.()) return [];
 		const messages: AgentMessage[] = [];
 		for (const [kind, dispatcher] of this.#dispatchers) {
 			const predicate = dispatcher.deliverAtStepBoundary;
@@ -179,15 +210,23 @@ export class YieldQueue {
 			else this.#entries.delete(kind);
 			messages.push(...(this.#build(kind, dispatcher, eligible) ?? []));
 		}
+		if (messages.length === 0 && !this.has()) this.#options.onEmptyFlush?.();
+		for (const message of messages) this.releaseBuiltMessage(message);
 		return messages;
 	}
 
 	async #flushEntries(mode: YieldFlushMode, signal?: AbortSignal): Promise<void> {
+		if (this.#options.isHeld?.()) return;
 		const idleMessages: AgentMessage[] = [];
+		const drained = new Map<string, unknown[]>();
+		const clearGeneration = this.#clearGeneration;
+		let messageCount = 0;
 		for (const [kind, dispatcher] of this.#dispatchers) {
 			const entries = this.#drain(kind);
 			if (entries.length === 0) continue;
+			if (mode === "idle") drained.set(kind, entries);
 			const messages = this.#build(kind, dispatcher, entries) ?? [];
+			messageCount += messages.length;
 			for (const message of messages) {
 				if (mode === "streaming") {
 					try {
@@ -205,11 +244,31 @@ export class YieldQueue {
 				await this.#options.injectIdle(idleMessages, signal);
 			} catch (error) {
 				logger.warn("Yield queue idle dispatch failed", { error: formatError(error) });
+				if (this.#clearGeneration === clearGeneration && this.#options.retainRejectedIdleBatch?.()) {
+					// One immediate retry, never a timer loop. An accepted provider failure must not replay.
+					try {
+						await this.#options.injectIdle(idleMessages, signal);
+					} catch (retryError) {
+						logger.warn("Yield queue idle retry refused", { error: formatError(retryError) });
+						if (this.#clearGeneration === clearGeneration && this.#options.retainRejectedIdleBatch?.()) {
+							if (this.#options.onPermanentIdleFailure)
+								await this.#options.onPermanentIdleFailure(idleMessages, retryError);
+							else
+								for (const [kind, entries] of drained) {
+									this.#entries.set(kind, [...entries, ...(this.#entries.get(kind) ?? [])]);
+									this.#options.onEntriesRetained?.(kind, entries);
+								}
+						}
+					}
+				}
 			}
+			for (const message of idleMessages) this.releaseBuiltMessage(message);
 		}
+		if (messageCount === 0 && !this.has()) this.#options.onEmptyFlush?.();
 	}
 
 	clear(onDrop?: (kind: string, entries: readonly unknown[]) => void): void {
+		this.#clearGeneration++;
 		if (onDrop) {
 			for (const [kind, entries] of this.#entries) onDrop(kind, entries);
 		}
@@ -315,7 +374,10 @@ export class YieldQueue {
 		for (const group of groups.values()) {
 			try {
 				const message = dispatcher.build(group);
-				if (message) messages.push(message);
+				if (message) {
+					this.#builtEntries.set(message, { kind, entries: group, generation: this.#clearGeneration });
+					messages.push(message);
+				}
 			} catch (error) {
 				logger.warn("Yield queue build failed", { kind, error: formatError(error) });
 			}

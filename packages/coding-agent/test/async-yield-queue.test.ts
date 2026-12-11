@@ -61,12 +61,13 @@ function createToolSession(): ToolSession {
 	} as unknown as ToolSession;
 }
 
-function createHarness(initialStreaming: boolean) {
+function createHarness(initialStreaming: boolean, isHeld = () => false) {
 	let streaming = initialStreaming;
 	const followUps: AgentMessage[] = [];
 	const prompts: AgentMessage[][] = [];
 	const scheduledFlushes: Array<() => Promise<void>> = [];
 	const queue = new YieldQueue({
+		isHeld,
 		isStreaming: () => streaming,
 		injectStreaming: message => {
 			followUps.push(message);
@@ -125,6 +126,54 @@ afterEach(async () => {
 });
 
 describe("async result yield queue delivery", () => {
+	test("a rejected streaming batch keeps its original acknowledgement checks", async () => {
+		const harness = createHarness(true);
+		const id = harness.manager.register("bash", "held receipt", async () => "outcome");
+		await harness.manager.waitForAll();
+		await harness.manager.drainDeliveries();
+		await harness.queue.flush("streaming");
+		const message = harness.followUps[0]!;
+		harness.manager.acknowledgeDeliveries([id]);
+		expect(harness.queue.retainRejectedMessage(message)).toBe(true);
+		await harness.queue.flush("idle");
+		expect(harness.prompts).toEqual([]);
+		expect(harness.queue.has()).toBe(false);
+	});
+
+	test("a rejected predecessor message cannot re-enter a cleared successor queue", async () => {
+		const harness = createHarness(true);
+		harness.manager.register("bash", "old session", async () => "old outcome");
+		await harness.manager.waitForAll();
+		await harness.manager.drainDeliveries();
+		await harness.queue.flush("streaming");
+		const message = harness.followUps[0]!;
+		harness.queue.clear();
+		expect(harness.queue.retainRejectedMessage(message)).toBe(false);
+		expect(harness.queue.has()).toBe(false);
+	});
+
+	test("a dependency hold retains early and independent completions across idle and streaming drains", async () => {
+		let held = true;
+		const harness = createHarness(false, () => held);
+		const first = harness.manager.register("bash", "early", async () => "EARLY");
+		await harness.manager.waitForAll();
+		await harness.manager.drainDeliveries();
+		await harness.queue.flush("idle");
+		await harness.queue.flush("streaming");
+		expect(harness.queue.has("async-result")).toBe(true);
+		expect(harness.prompts).toEqual([]);
+		expect(harness.followUps).toEqual([]);
+		expect(harness.queue.drainStepBoundary()).toEqual([]);
+		const second = harness.manager.register("bash", "independent", async () => "INDEPENDENT");
+		await harness.manager.waitForAll();
+		await harness.manager.drainDeliveries();
+		held = false;
+		await harness.queue.flush("idle");
+		await harness.queue.flush("idle");
+		expect(harness.prompts).toHaveLength(1);
+		expect(asyncDetails(harness.prompts[0]![0]!).jobs.map(job => job.jobId)).toEqual([first, second]);
+	});
+
 	test("job poll acknowledgement suppresses already staged completion", async () => {
 		const harness = createHarness(true);
 		const jobId = harness.manager.register("bash", "race job", async () => "inline result");

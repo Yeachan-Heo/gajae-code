@@ -17,8 +17,14 @@ import { subagentRunOutcomeFromSingleResult } from "../../src/task";
 import { runSubprocess } from "../../src/task/executor";
 import { buildTaskReceipt } from "../../src/task/receipt";
 import type { AgentDefinition, AgentProgress } from "../../src/task/types";
-import { createLocalErrorSummary, createSetupFailureSummary, type SingleResult } from "../../src/task/types";
+import {
+	createLocalErrorSummary,
+	createSetupFailureSummary,
+	type SingleResult,
+	taskSchema,
+} from "../../src/task/types";
 import type { ToolSession } from "../../src/tools";
+import { BashTool } from "../../src/tools/bash";
 import { capCodePointsAndBytes, SubagentTool } from "../../src/tools/implementations";
 import type { SubagentToolDetails } from "../../src/tools/subagent";
 import { subagentBodyCacheTestHooks, subagentToolRenderer } from "../../src/tools/subagent-render";
@@ -43,6 +49,33 @@ function createManager(): AsyncJobManager {
 	AsyncJobManager.setInstance(manager);
 	return manager;
 }
+
+describe("await creation schemas", () => {
+	it("keeps awaited and independent tasks distinct within the same batch", () => {
+		const batch = taskSchema.parse({
+			agent: "executor",
+			tasks: [
+				{ id: "dependent", description: "dependency", assignment: "work", await: true },
+				{ id: "independent", description: "independent", assignment: "work", await: false },
+				{ id: "default", description: "default", assignment: "work" },
+			],
+		});
+		expect(batch.tasks.map(task => task.await)).toEqual([true, false, undefined]);
+	});
+
+	it("requires async bash and rejects hosts that cannot wake before registering work", async () => {
+		const session = createSession();
+		session.settings.set("async.enabled", true);
+		const tool = new BashTool(session);
+		expect(tool.parameters.safeParse({ command: "true", await: true }).success).toBe(false);
+		expect(tool.parameters.safeParse({ command: "true", async: false, await: true }).success).toBe(false);
+		expect(tool.parameters.parse({ command: "true", async: true, await: true })).toMatchObject({ await: true });
+		session.getClientBridge = () => ({ capabilities: {}, deferAgentInitiatedTurns: true });
+		await expect(tool.execute("unsupported-await", { command: "true", async: true, await: true })).rejects.toThrow(
+			"cannot wake",
+		);
+	});
+});
 
 function getText(result: { content: Array<{ type: string; text?: string }> }): string {
 	return result.content.find(part => part.type === "text")?.text ?? "";

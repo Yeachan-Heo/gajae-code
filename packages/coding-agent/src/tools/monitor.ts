@@ -15,6 +15,12 @@ import { TOOL_TIMEOUTS } from "./tool-timeouts";
 const monitorKindEnum = z.enum(["log", "poll", "watch", "other"]);
 
 const monitorSchema = z.object({
+	await: z
+		.boolean()
+		.optional()
+		.describe(
+			"Wait without model polling until termination (first line for a one-shot monitor). Persistent monitors wait until exit or cancellation.",
+		),
 	command: z
 		.string()
 		.describe(
@@ -150,6 +156,9 @@ export class MonitorTool implements AgentTool<typeof monitorSchema, MonitorToolD
 		});
 
 		const persistent = params.persistent ?? false;
+		if (params.await && this.session.getClientBridge?.()?.deferAgentInitiatedTurns) {
+			throw new ToolError("This host cannot wake automatically for awaited jobs.");
+		}
 		const label = buildMonitorLabel(params);
 		const ownerId = this.session.getAgentId?.() ?? undefined;
 		// Endpoint scope for owned-registration lookups: concurrent sessions reuse
@@ -505,7 +514,7 @@ export class MonitorTool implements AgentTool<typeof monitorSchema, MonitorToolD
 			flushTimer = setTimeout(flushLatest, PERSISTENT_MONITOR_DEBOUNCE_MS);
 		};
 		const monitorJob = await bash.startMonitorJob(
-			{ command: params.command, timeout: params.timeout },
+			{ command: params.command, timeout: params.timeout, await: params.await },
 			{
 				ownerId,
 				label,
@@ -527,6 +536,7 @@ export class MonitorTool implements AgentTool<typeof monitorSchema, MonitorToolD
 				// task-notification there does not wake the agent), and a session whose
 				// identity changed since the monitor started.
 				shouldAcknowledgeCompletion: () => {
+					if (params.await) return false;
 					completionAcknowledged =
 						deliveredFirstLine &&
 						!lineDeliveryFailed &&
@@ -541,6 +551,14 @@ export class MonitorTool implements AgentTool<typeof monitorSchema, MonitorToolD
 					currentJobId = jobId;
 					if (!persistent && deliveredFirstLine) return;
 					deliveredFirstLine = true;
+					if (params.await) {
+						if (!persistent) {
+							const job = manager.getJob(jobId);
+							if (job) job.resultText = line;
+							manager.cancel(jobId, ownerId ? { ownerId } : undefined);
+						}
+						return;
+					}
 					if (persistent) {
 						schedulePersistentNotification(line);
 						return;

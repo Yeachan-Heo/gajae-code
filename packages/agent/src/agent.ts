@@ -2440,7 +2440,7 @@ export class Agent {
 			},
 			shouldPause: () => {
 				if (this.#activeRunId !== runId) return false;
-				return this.#shouldPause?.() === true;
+				return this.#shouldPause?.() ?? false;
 			},
 			maintainContext: this.#maintainContext
 				? async (context, lifecycle) => {

@@ -4764,11 +4764,15 @@ async function runLoopBody(
 			// The run's steering (which the poll above deliberately leaves queued once
 			// the signal is aborted) is disowned by the terminal instead.
 			if (loopSignal.aborted) break;
-			if (config.shouldPause?.()) {
+			const pauseReason = config.shouldPause?.();
+			if (pauseReason) {
 				publishAgentEnd(
 					stream,
 					config,
-					buildAgentEndEvent(newMessages, telemetry, stepCounter.count, "paused", attemptScope),
+					{
+						...buildAgentEndEvent(newMessages, telemetry, stepCounter.count, "paused", attemptScope),
+						...(pauseReason === "awaited_jobs" ? { pauseReason } : {}),
+					},
 					attemptScope,
 				);
 				stream.end(newMessages);
@@ -4837,11 +4841,15 @@ async function runLoopBody(
 			finishCancelled(lastAttemptScope);
 			return;
 		}
-		if (!loopSignal.aborted && config.shouldPause?.()) {
+		const pauseReason = !loopSignal.aborted && config.shouldPause?.();
+		if (pauseReason) {
 			publishAgentEnd(
 				stream,
 				config,
-				buildAgentEndEvent(newMessages, telemetry, stepCounter.count, "paused", lastAttemptScope),
+				{
+					...buildAgentEndEvent(newMessages, telemetry, stepCounter.count, "paused", lastAttemptScope),
+					...(pauseReason === "awaited_jobs" ? { pauseReason } : {}),
+				},
 				lastAttemptScope,
 			);
 			stream.end(newMessages);

@@ -8,6 +8,7 @@ import {
 	unregisterOwnedRegistration,
 } from "../session/terminal-abort";
 import type { AgentProgress, AgentSource, LocalErrorSummary } from "../task/types";
+import type { AwaitedJobs } from "./awaited-jobs";
 
 const DELIVERY_RETRY_BASE_MS = 500;
 const DELIVERY_RETRY_MAX_MS = 30_000;
@@ -25,6 +26,7 @@ const MAX_DEAD_LETTER_OVERFLOW_OWNERS = 64;
 const MAX_EVICTED_DEAD_LETTERS = 64;
 
 export interface AsyncJob {
+	readonly awaited?: boolean;
 	id: string;
 	readonly generation: string;
 	type: "bash" | "task";
@@ -510,6 +512,7 @@ export interface MonitorTombstone {
 }
 
 export interface AsyncJobRegisterOptions {
+	await?: boolean;
 	id?: string;
 	/** Registry id of the agent that owns this job; used to scope cancelAll. */
 	ownerId?: string;
@@ -797,6 +800,7 @@ export class AsyncJobManager {
 	readonly #monitorTombstones = new Map<string, MonitorTombstone>();
 	readonly #outputRetentionBytes = DEFAULT_JOB_OUTPUT_RETENTION_BYTES;
 	readonly #onJobComplete: AsyncJobManagerOptions["onJobComplete"];
+	readonly #awaitedOwners = new Map<string | undefined, { barrier: AwaitedJobs; canWake: () => boolean }>();
 	readonly #maxRunningJobs: number;
 	#pendingAdmissions = 0;
 	readonly #admissions = new WeakMap<AsyncJobAdmission, boolean>();
@@ -915,6 +919,7 @@ export class AsyncJobManager {
 		if (this.#publishedTerminalGenerations.has(generation)) return;
 		this.#publishedTerminalGenerations.add(generation);
 		const record = this.#subagentRecords.get(subagentId);
+		this.#awaitedOwners.get(record?.ownerId)?.barrier.settleQueuedSubagent(subagentId, status);
 		if (record) {
 			this.#touchSubagentControl(record);
 			record.currentJobId = null;
@@ -945,6 +950,12 @@ export class AsyncJobManager {
 		if (job.status !== "completed" && job.status !== "failed" && job.status !== "cancelled") return;
 		if (this.#publishedTerminalGenerations.has(job.generation)) return;
 		this.#publishedTerminalGenerations.add(job.generation);
+		if (job.awaited) {
+			if (job.status === "cancelled" && !job.resultText) {
+				job.resultText = this.readOutputSince(job.id, 0)?.text;
+			}
+			queueMicrotask(() => this.#notifyChange());
+		}
 		const record = Array.from(this.#subagentRecords.values()).find(
 			item => item.currentJobId === job.id && item.currentJobGeneration === job.generation,
 		);
@@ -1175,6 +1186,18 @@ export class AsyncJobManager {
 		}
 	}
 
+	/** Bind only hosts that can admit agent-initiated turns, scoped to the exact owner. */
+	bindAwaitedJobs(ownerId: string | undefined, barrier: AwaitedJobs, canWake: () => boolean): () => void {
+		if (this.#awaitedOwners.has(ownerId)) throw new Error("Awaited-job owner already bound");
+		const binding = { barrier, canWake };
+		this.#awaitedOwners.set(ownerId, binding);
+		return () => {
+			if (this.#awaitedOwners.get(ownerId) !== binding) return;
+			this.#awaitedOwners.delete(ownerId);
+			barrier.clear();
+		};
+	}
+
 	register(
 		type: "bash" | "task",
 		label: string,
@@ -1187,6 +1210,10 @@ export class AsyncJobManager {
 	): string {
 		if (this.#disposed) {
 			throw new Error("Async job manager is disposed");
+		}
+		const awaited = options?.await ? this.#awaitedOwners.get(options.ownerId) : undefined;
+		if (options?.await && !awaited?.canWake()) {
+			throw new Error("This host cannot wake automatically for awaited jobs.");
 		}
 		if (options?.ownerId && this.#isOwnerSubagentShutdownFenced(options.ownerId)) {
 			throw new OwnerSubagentShutdownError();
@@ -1208,6 +1235,7 @@ export class AsyncJobManager {
 		const completion = Promise.withResolvers<void>();
 
 		const job: AsyncJob = {
+			awaited: options?.await,
 			id,
 			generation: `job:${++this.#jobGenerationSeq}`,
 			type,
@@ -1242,6 +1270,7 @@ export class AsyncJobManager {
 			}
 		};
 		this.#jobs.set(id, job);
+		awaited?.barrier.enroll(job);
 		void (async () => {
 			try {
 				const result = await run({ jobId: id, signal: abortController.signal, reportProgress });
@@ -2285,6 +2314,14 @@ export class AsyncJobManager {
 	 *  with no work remaining, and repeated cancellations exhaust the bounded
 	 *  ownership registries (review thread P2). */
 	#retireCancelledJobOwned(jobId: string, jobGeneration: string): void {
+		const job = this.#jobs.get(jobId);
+		if (
+			job?.awaited &&
+			job.generation === jobGeneration &&
+			this.#awaitedOwners.get(job.ownerId)?.barrier.hasJobId(jobId) &&
+			!this.#isDeliveryAcknowledged(jobId, jobGeneration)
+		)
+			return;
 		const registration = lookupOwnedRegistration(jobId, jobGeneration, AsyncJobManager.endpointIdOf(this));
 		if (registration) unregisterOwnedRegistration(registration);
 	}
@@ -3879,6 +3916,9 @@ export class AsyncJobManager {
 
 	/** Whether a retained delivery generation already claims `jobId`. */
 	#hasDeliveryCollisionForJobId(jobId: string): boolean {
+		for (const { barrier } of this.#awaitedOwners.values()) {
+			if (barrier.hasJobId(jobId)) return true;
+		}
 		if (this.#hasPendingDeliveryForJobId(jobId)) return true;
 		for (const parked of this.#parkedDeliveries.values()) {
 			if (parked.jobId === jobId) return true;
@@ -4017,6 +4057,7 @@ export class AsyncJobManager {
 
 	#enqueueDelivery(jobId: string, text: string): void {
 		const job = this.#jobs.get(jobId);
+		if (job?.awaited) return;
 		if (!job || this.#isDeliveryAcknowledged(jobId, job.generation)) return;
 		const deliveryText = this.#boundedDeliveryText(text);
 		this.#deliveries.push({

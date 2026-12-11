@@ -559,9 +559,20 @@ const bashSchemaBase = z.object({
 	activity: optionalBashActivity,
 });
 
-const bashSchemaWithAsync = bashSchemaBase.extend({
-	async: z.boolean().describe("run in background").optional(),
-});
+const bashSchemaWithAsync = bashSchemaBase
+	.extend({
+		async: z.boolean().describe("run in background").optional(),
+		await: z
+			.boolean()
+			.optional()
+			.describe(
+				"Wait without model polling for all awaited jobs; requires async:true. End the turn after launching.",
+			),
+	})
+	.refine(input => !input.await || input.async === true, {
+		message: "await:true requires async:true",
+		path: ["await"],
+	});
 
 type BashToolSchema = typeof bashSchemaBase | typeof bashSchemaWithAsync;
 
@@ -572,6 +583,7 @@ export interface BashToolInput {
 	cwd?: string;
 
 	async?: boolean;
+	await?: boolean;
 	pty?: boolean;
 	/** Accepted activity declaration, mirrored into {@link BashToolDetails.activity}. */
 	activity?: BashActivityDeclaration;
@@ -1080,7 +1092,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		if (options.foldReason === "steer") lines.push(steerFoldReasonLine(jobId));
 		lines.push("Result will be delivered automatically when complete.");
 		lines.push(
-			`You can use \`job\` to poll until complete, but prefer to continue with another task in the meanwhile if it's not blocking.`,
+			"When launched with await:true, end the turn instead of polling; otherwise continue independent work or inspect with job.",
 		);
 		return {
 			content: [{ type: "text", text: lines.join("\n") }],
@@ -1093,6 +1105,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 	}
 
 	#startManagedBashJob(options: {
+		await?: boolean;
 		command: string;
 		commandCwd: string;
 		timeoutMs: number;
@@ -1217,6 +1230,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			},
 			{
 				ownerId: this.session.getAgentId?.() ?? undefined,
+				await: options.await,
 				onProgress: async (text, details) => {
 					latestText = text;
 					await options.onUpdate?.({
@@ -1715,7 +1729,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 	 * through the agent's existing background-task delivery path.
 	 */
 	async startMonitorJob(
-		input: { command: string; cwd?: string; timeout?: number; env?: Record<string, string> },
+		input: { command: string; cwd?: string; timeout?: number; env?: Record<string, string>; await?: boolean },
 		opts: {
 			ownerId?: string;
 			label?: string;
@@ -1833,7 +1847,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 					throw error instanceof Error ? error : new Error(String(error));
 				}
 			},
-			{ ownerId, metadata: { monitor: true }, lifecycle: opts.lifecycle },
+			{ ownerId, await: input.await, metadata: { monitor: true }, lifecycle: opts.lifecycle },
 		);
 		// Monitor jobs are exact owned background work of the turn that started
 		// them: register the five-tuple so scope:"owned" terminal abort stops the
@@ -1857,6 +1871,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			cwd,
 
 			async: asyncRequested = false,
+			await: awaitRequested = false,
 			pty = false,
 			activity,
 		}: BashToolInput,
@@ -1864,6 +1879,10 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		onUpdate?: AgentToolUpdateCallback<BashToolDetails>,
 		ctx?: AgentToolContext,
 	): Promise<AgentToolResult<BashToolDetails>> {
+		if (awaitRequested && !asyncRequested) throw new ToolError("await:true requires async:true.");
+		if (awaitRequested && this.session.getClientBridge?.()?.deferAgentInitiatedTurns) {
+			throw new ToolError("This host cannot wake automatically for awaited jobs.");
+		}
 		if (asyncRequested && !this.#asyncEnabled) {
 			throw new ToolError("Async bash execution is disabled. Enable async.enabled to use async mode.");
 		}
@@ -1919,6 +1938,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				throw new ToolError("Async job manager unavailable for this session.");
 			}
 			const job = this.#startManagedBashJob({
+				await: awaitRequested,
 				command,
 				commandCwd,
 				timeoutMs,
