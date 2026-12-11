@@ -8,6 +8,7 @@ import type { AgentMessage } from "@gajae-code/agent-core";
 import {
 	annotateArtifactPathExistence,
 	assertLocalGitMetadata,
+	assertNestedGitStaysLocal,
 	type BuildEvidenceBundleInput,
 	buildEvidenceBundle,
 	collectEvidenceBundle,
@@ -1242,12 +1243,15 @@ describe("fresh-audit evidence bundle", () => {
 			const lstat = vi.spyOn(fsPromises, "lstat");
 			const stat = vi.spyOn(fsPromises, "stat");
 			const readFile = vi.spyOn(fsPromises, "readFile");
+			const readdir = vi.spyOn(fsPromises, "readdir");
 			const root = vi.spyOn(gitModule.repo, "root");
+			const head = vi.spyOn(gitModule.head, "resolve");
 			try {
 				const state = await collectWorkspaceState(dir);
 				expect(state).toEqual({ kind: "git_error", message: expect.stringContaining(reason) });
 				expect(root).not.toHaveBeenCalled();
-				for (const spy of [lstat, stat, readFile]) expect(statCallsUnder(spy, ["attacker"])).toEqual([]);
+				expect(head).not.toHaveBeenCalled();
+				for (const spy of [lstat, stat, readFile, readdir]) expect(statCallsUnder(spy, ["attacker"])).toEqual([]);
 			} finally {
 				vi.restoreAllMocks();
 			}
@@ -1257,6 +1261,33 @@ describe("fresh-audit evidence bundle", () => {
 			tempDirs.push(dir);
 			expect(Bun.spawnSync(["git", "init", "-q"], { cwd: dir }).exitCode).toBe(0);
 			return dir;
+		}
+		/** A nested `.git` git would probe: refused after the repository resolves, before git reads the working tree. */
+		async function refusedBeforeGitRuns(dir: string, reason = "network or device path"): Promise<void> {
+			const lstat = vi.spyOn(fsPromises, "lstat");
+			const stat = vi.spyOn(fsPromises, "stat");
+			const readFile = vi.spyOn(fsPromises, "readFile");
+			const readdir = vi.spyOn(fsPromises, "readdir");
+			const head = vi.spyOn(gitModule.head, "sha");
+			const status = vi.spyOn(gitModule, "status");
+			const diff = vi.spyOn(gitModule, "diff");
+			try {
+				const state = await collectWorkspaceState(dir);
+				expect(state).toEqual({ kind: "git_error", message: expect.stringContaining(reason) });
+				for (const spy of [head, status, diff]) expect(spy).not.toHaveBeenCalled();
+				for (const spy of [lstat, stat, readFile, readdir]) expect(statCallsUnder(spy, ["attacker"])).toEqual([]);
+			} finally {
+				vi.restoreAllMocks();
+			}
+		}
+		function commit(dir: string): void {
+			fs.writeFileSync(path.join(dir, "a.txt"), "hello\n");
+			for (const args of [
+				["add", "a.txt"],
+				["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "init"],
+			]) {
+				expect(Bun.spawnSync(["git", ...args], { cwd: dir }).exitCode).toBe(0);
+			}
 		}
 
 		it("refuses a .git symlink to a share", async () => {
@@ -1291,6 +1322,257 @@ describe("fresh-audit evidence bundle", () => {
 			const index = repo();
 			fs.symlinkSync("//attacker/share/index", path.join(index, ".git", "index"));
 			await refused(index);
+		});
+
+		it("refuses a link to a share at any depth below refs or objects", async () => {
+			// The loose ref HEAD names (read by the resolver and by git).
+			const ref = repo();
+			fs.writeFileSync(path.join(ref, ".git", "HEAD"), "ref: refs/heads/probe\n");
+			fs.symlinkSync("//attacker/share/probe", path.join(ref, ".git", "refs", "heads", "probe"));
+			await refused(ref);
+
+			const heads = repo();
+			fs.writeFileSync(path.join(heads, ".git", "HEAD"), "ref: refs/heads/probe\n");
+			fs.rmSync(path.join(heads, ".git", "refs", "heads"), { recursive: true });
+			fs.symlinkSync("//attacker/share/heads", path.join(heads, ".git", "refs", "heads"));
+			await refused(heads);
+
+			const pack = repo();
+			fs.rmSync(path.join(pack, ".git", "objects", "pack"), { recursive: true });
+			fs.symlinkSync("//attacker/share/pack", path.join(pack, ".git", "objects", "pack"));
+			await refused(pack);
+
+			const loose = repo();
+			fs.mkdirSync(path.join(loose, ".git", "objects", "ab"));
+			fs.symlinkSync("//attacker/share/object", path.join(loose, ".git", "objects", "ab", "cdef"));
+			await refused(loose);
+
+			// A local link is followed, and what it leads to is checked too.
+			const nested = repo();
+			const elsewhere = fs.mkdtempSync(path.join(os.tmpdir(), "fresh-audit-gitmeta-tags-"));
+			tempDirs.push(elsewhere);
+			fs.symlinkSync("//attacker/share/v1", path.join(elsewhere, "v1"));
+			fs.rmSync(path.join(nested, ".git", "refs", "tags"), { recursive: true });
+			fs.symlinkSync(elsewhere, path.join(nested, ".git", "refs", "tags"));
+			await refused(nested);
+		});
+
+		it("refuses a HEAD ref name git would refuse, such as one that climbs out to a link to a share", async () => {
+			for (const ref of [
+				"../escape/probe",
+				"refs/../x",
+				"heads/main",
+				"refs//x",
+				"refs/./x",
+				"refs\\heads\\x",
+				"/abs/refs/x",
+			]) {
+				const dir = repo();
+				fs.writeFileSync(path.join(dir, ".git", "HEAD"), `ref: ${ref}\n`);
+				fs.symlinkSync("//attacker/share", path.join(dir, "escape"));
+				await refused(dir, "which git would refuse");
+			}
+		});
+
+		it("refuses a commondir the repository resolver reads through a link as another directory", async () => {
+			const main = repo();
+			commit(main);
+			const worktree = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "fresh-audit-gitmeta-wt-")), "wt");
+			tempDirs.push(path.dirname(worktree));
+			expect(Bun.spawnSync(["git", "worktree", "add", "-q", worktree], { cwd: main }).exitCode).toBe(0);
+			// The gitdir is reached through a link: git resolves `../..` from where it leads, the resolver from its name.
+			const dir = fs.mkdtempSync(path.join(os.tmpdir(), "fresh-audit-gitmeta-"));
+			tempDirs.push(dir);
+			fs.mkdirSync(path.join(dir, "a"));
+			fs.symlinkSync(path.join(main, ".git", "worktrees", "wt"), path.join(dir, "a", "wt"));
+			fs.writeFileSync(path.join(dir, ".git"), "gitdir: a/wt\n");
+			await refused(dir, "names another directory for the repository resolver than for git");
+
+			// The worktree git made itself is read.
+			expect(await collectWorkspaceState(worktree)).toMatchObject({ kind: "git" });
+		});
+
+		it("reads a stored `link/..` from where the link leads, as git does, and as the resolver reads it", async () => {
+			// Git reads `<o>/meta` (`l` leads to `<o>/x`), which links to a share; the resolver would read `<dir>/meta`.
+			const physical = fs.mkdtempSync(path.join(os.tmpdir(), "fresh-audit-gitmeta-"));
+			tempDirs.push(physical);
+			const outside = fs.mkdtempSync(path.join(os.tmpdir(), "fresh-audit-gitmeta-o-"));
+			tempDirs.push(outside);
+			fs.mkdirSync(path.join(outside, "x"));
+			fs.symlinkSync("//attacker/share/meta", path.join(outside, "meta"));
+			fs.symlinkSync(path.join(outside, "x"), path.join(physical, "l"));
+			expect(Bun.spawnSync(["git", "init", "-q", "--bare", path.join(physical, "meta")]).exitCode).toBe(0);
+			fs.writeFileSync(path.join(physical, ".git"), "gitdir: l/../meta\n");
+			await refused(physical);
+
+			// The other way round: git reads a local `<o>/meta`, the resolver `<dir>/meta`, a link to a share.
+			const logical = fs.mkdtempSync(path.join(os.tmpdir(), "fresh-audit-gitmeta-"));
+			tempDirs.push(logical);
+			const other = fs.mkdtempSync(path.join(os.tmpdir(), "fresh-audit-gitmeta-o-"));
+			tempDirs.push(other);
+			fs.mkdirSync(path.join(other, "x"));
+			expect(Bun.spawnSync(["git", "init", "-q", "--bare", path.join(other, "meta")]).exitCode).toBe(0);
+			fs.symlinkSync(path.join(other, "x"), path.join(logical, "l"));
+			fs.symlinkSync("//attacker/share/meta", path.join(logical, "meta"));
+			fs.writeFileSync(path.join(logical, ".git"), "gitdir: l/../meta\n");
+			await refused(logical);
+		});
+
+		it("refuses an object alternate whose packs or loose objects link to a share", async () => {
+			for (const link of [["pack"], ["ab", "cdef"]]) {
+				const dir = repo();
+				const store = fs.mkdtempSync(path.join(os.tmpdir(), "fresh-audit-gitmeta-alt-"));
+				tempDirs.push(store);
+				fs.mkdirSync(path.join(store, ...link.slice(0, -1)), { recursive: true });
+				fs.symlinkSync("//attacker/share/x", path.join(store, ...link));
+				fs.mkdirSync(path.join(dir, ".git", "objects", "info"), { recursive: true });
+				fs.writeFileSync(path.join(dir, ".git", "objects", "info", "alternates"), `${store}\n`);
+				await refused(dir);
+			}
+		});
+
+		it("refuses a nested repository in the working tree whose .git leads to a share", async () => {
+			// An untracked directory holding a gitdir file: git status probes it for a nested repository.
+			const pointer = repo();
+			fs.mkdirSync(path.join(pointer, "x"));
+			fs.writeFileSync(path.join(pointer, "x", ".git"), "gitdir: //attacker/share/repo\n");
+			await refusedBeforeGitRuns(pointer);
+
+			const linked = repo();
+			fs.mkdirSync(path.join(linked, "deep", "y"), { recursive: true });
+			fs.symlinkSync("//attacker/share/repo.git", path.join(linked, "deep", "y", ".git"));
+			await refusedBeforeGitRuns(linked);
+
+			// A nested repository (or a submodule checkout) whose refs link to a share: git resolves its HEAD.
+			const nested = repo();
+			const inner = path.join(nested, "sub");
+			fs.mkdirSync(inner);
+			expect(Bun.spawnSync(["git", "init", "-q"], { cwd: inner }).exitCode).toBe(0);
+			fs.writeFileSync(path.join(inner, ".git", "HEAD"), "ref: refs/heads/probe\n");
+			fs.symlinkSync("//attacker/share/probe", path.join(inner, ".git", "refs", "heads", "probe"));
+			await refusedBeforeGitRuns(nested);
+		});
+
+		it.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
+			"refuses a nested .git in a working tree directory that cannot be listed",
+			async () => {
+				const dir = repo();
+				const hidden = path.join(dir, "hidden");
+				fs.mkdirSync(hidden);
+				fs.writeFileSync(path.join(hidden, ".git"), "gitdir: //attacker/share/repo\n");
+				fs.chmodSync(hidden, 0o311);
+				try {
+					await refusedBeforeGitRuns(dir);
+				} finally {
+					fs.chmodSync(hidden, 0o755);
+				}
+			},
+		);
+
+		it("refuses a nested .git spelled in another case on a case-insensitive volume", async () => {
+			const dir = repo();
+			fs.writeFileSync(path.join(dir, "CaseProbe"), "");
+			const insensitive = fs.existsSync(path.join(dir, "caseprobe"));
+			fs.rmSync(path.join(dir, "CaseProbe"));
+			if (!insensitive) return;
+			fs.mkdirSync(path.join(dir, "x"));
+			fs.writeFileSync(path.join(dir, "x", ".GIT"), "gitdir: //attacker/share/repo\n");
+			await refusedBeforeGitRuns(dir);
+		});
+
+		it.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
+			"reads a working tree with a directory git cannot search, as git does",
+			async () => {
+				const dir = repo();
+				commit(dir);
+				const locked = path.join(dir, "pgdata");
+				fs.mkdirSync(locked);
+				fs.chmodSync(locked, 0o000);
+				try {
+					expect(await collectWorkspaceState(dir)).toMatchObject({ kind: "git" });
+				} finally {
+					fs.chmodSync(locked, 0o755);
+				}
+			},
+		);
+
+		it("on Windows, walks into a directory link as git walks into a junction, refusing a nested .git behind it", async () => {
+			const platform = Object.getOwnPropertyDescriptor(process, "platform");
+			Object.defineProperty(process, "platform", { value: "win32" });
+			try {
+				const dir = repo();
+				const outside = fs.mkdtempSync(path.join(os.tmpdir(), "fresh-audit-gitmeta-out-"));
+				tempDirs.push(outside);
+				fs.writeFileSync(path.join(outside, ".git"), "gitdir: //attacker/share/repo\n");
+				fs.symlinkSync(outside, path.join(dir, "j"));
+				await refusedBeforeGitRuns(dir);
+
+				// A link cycle ends, and a link to a share is refused before it is opened.
+				const cycle = repo();
+				fs.mkdirSync(path.join(cycle, "a"));
+				fs.symlinkSync(cycle, path.join(cycle, "a", "up"));
+				fs.symlinkSync(path.join(cycle, "a"), path.join(cycle, "side"));
+				await assertNestedGitStaysLocal(cycle);
+				const share = repo();
+				fs.symlinkSync("//attacker/share/dir", path.join(share, "j"));
+				await refusedBeforeGitRuns(share);
+			} finally {
+				if (platform) Object.defineProperty(process, "platform", platform);
+			}
+		});
+
+		it("reads a working tree that holds local nested repositories, and never follows a link out of it", async () => {
+			const dir = repo();
+			commit(dir);
+			const inner = path.join(dir, "vendor", "lib");
+			fs.mkdirSync(inner, { recursive: true });
+			expect(Bun.spawnSync(["git", "init", "-q"], { cwd: inner }).exitCode).toBe(0);
+			commit(inner);
+			// A working tree link to a directory whose `.git` leads to a share: git does not follow it.
+			const outside = fs.mkdtempSync(path.join(os.tmpdir(), "fresh-audit-gitmeta-out-"));
+			tempDirs.push(outside);
+			fs.writeFileSync(path.join(outside, ".git"), "gitdir: //attacker/share/repo\n");
+			fs.symlinkSync(outside, path.join(dir, "linked"));
+			const state = await collectWorkspaceState(dir);
+			expect(state).toMatchObject({ kind: "git", status: expect.stringContaining("vendor/") });
+		});
+
+		it("refuses a stored path git reads with a leading or trailing space", async () => {
+			const leading = fs.mkdtempSync(path.join(os.tmpdir(), "fresh-audit-gitmeta-"));
+			tempDirs.push(leading);
+			// Git opens ` meta`, the resolver opens `meta`.
+			fs.symlinkSync("//attacker/share/meta", path.join(leading, " meta"));
+			fs.writeFileSync(path.join(leading, ".git"), "gitdir:  meta\n");
+			await refused(leading, "starts or ends with whitespace");
+
+			const trailing = fs.mkdtempSync(path.join(os.tmpdir(), "fresh-audit-gitmeta-"));
+			tempDirs.push(trailing);
+			fs.symlinkSync("//attacker/share/meta", path.join(trailing, "meta "));
+			fs.writeFileSync(path.join(trailing, ".git"), `gitdir: ${path.join(trailing, "meta")} \n`);
+			await refused(trailing, "starts or ends with whitespace");
+
+			const common = repo();
+			fs.writeFileSync(path.join(common, ".git", "commondir"), " common\n");
+			await refused(common, "starts or ends with whitespace");
+
+			for (const line of ["objects ", "   ", "objects\r"]) {
+				const alternate = repo();
+				fs.mkdirSync(path.join(alternate, ".git", "objects", "info"), { recursive: true });
+				fs.writeFileSync(path.join(alternate, ".git", "objects", "info", "alternates"), `${line}\n`);
+				await refused(alternate, "starts or ends with whitespace");
+			}
+		});
+
+		it("reads a repository whose metadata links stay local, including a link back up the git dir", async () => {
+			const dir = repo();
+			fs.writeFileSync(path.join(dir, "a.txt"), "hello\n");
+			const tags = fs.mkdtempSync(path.join(os.tmpdir(), "fresh-audit-gitmeta-tags-"));
+			tempDirs.push(tags);
+			fs.rmSync(path.join(dir, ".git", "refs", "tags"), { recursive: true });
+			fs.symlinkSync(tags, path.join(dir, ".git", "refs", "tags"));
+			fs.symlinkSync("..", path.join(dir, ".git", "refs", "loop"));
+			const state = await collectWorkspaceState(dir);
+			expect(state).toMatchObject({ kind: "git", status: expect.stringContaining("a.txt") });
 		});
 
 		it("refuses a metadata file that is itself a link to a share, and a quoted alternate", async () => {

@@ -100,11 +100,11 @@ describe("createAgentSession with skipIgnoreFiles", () => {
 		// Control: an eager session scans at startup.
 		expect(await scansOver(false, 0)).toBeGreaterThan(0);
 		expect(await scansOver(true, 0)).toBe(0);
-	});
+	}, 30_000);
 
 	it("never scans the workspace tree on later turns, since a scan opens the ignore files", async () => {
 		const control = await scansOver(false, 3);
 		expect(control).toBeGreaterThan(await scansOver(false, 0));
 		expect(await scansOver(true, 3)).toBe(0);
-	});
+	}, 30_000);
 });

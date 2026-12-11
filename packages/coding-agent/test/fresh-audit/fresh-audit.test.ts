@@ -1747,6 +1747,28 @@ describe("restart cleanup interrupted by a crash", () => {
 		expect(await liveSkills(sourceId)).toEqual(["ralplan"]);
 	}, 30_000);
 
+	it("refuses to switch when the session changed while restart targets were captured", async () => {
+		const capture = restartCleanupModule.captureRestartTargets;
+		let intermediate = "";
+		vi.spyOn(restartCleanupModule, "captureRestartTargets").mockImplementation(async (...args) => {
+			const captured = await capture(...args);
+			// The user switches sessions while the targets are read.
+			expect(await own.session.newSession()).toBe(true);
+			intermediate = own.session.sessionId;
+			return captured;
+		});
+		await expect(restartFromAuditArtifact(own.session, artifact)).rejects.toThrow(
+			`The session changed from ${sourceId}`,
+		);
+		vi.restoreAllMocks();
+		expect(intermediate).not.toBe(sourceId);
+		// No second switch: the session the user selected stays, unseeded, and the old runs stay open.
+		expect(own.session.sessionId).toBe(intermediate);
+		expect(own.sessionManager.getBranch().some(entry => entry.type === "custom_message")).toBe(false);
+		expect(await readRestartCleanupIntent(cwd, sourceId)).toBeUndefined();
+		expect(await liveSkills(sourceId)).toEqual(["ralplan"]);
+	}, 30_000);
+
 	for (const projection of ["inactive", "absent"] as const) {
 		it(`reports an active ralplan mode state whose projection is ${projection} instead of skipping it`, async () => {
 			const statePath = modeStatePath(cwd, sourceId, "ralplan");

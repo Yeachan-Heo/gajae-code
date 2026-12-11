@@ -389,12 +389,19 @@ async function restartFromAuditExclusive(
 	// The previous session must be reopenable if seeding the new one fails.
 	await session.sessionManager.ensureOnDisk();
 	await session.sessionManager.flush();
-	// The workflows closed below are keyed by this session; it must still be the live one.
-	assertFreshAuditSessionIdentity(session, identity);
-	assertAuditRecordedHere(session, record, sourceArtifact);
+	// The workflows closed below are keyed by this session; it must still be the live one, after every await.
+	const assertStillSource = () => {
+		if (session.isStreaming) {
+			throw new Error("A response started streaming while the restart was being prepared; nothing was changed.");
+		}
+		assertFreshAuditSessionIdentity(session, identity);
+		assertAuditRecordedHere(session, record, sourceArtifact);
+	};
+	assertStillSource();
 
 	// Captured before the switch: a run started in the previous session from here on is never closed.
 	const targets = await captureRestartTargets(cwd, previousSessionId);
+	assertStillSource();
 	const switched = await session.newSession(previousSessionFile ? { parentSession: previousSessionFile } : undefined);
 	if (!switched) return undefined;
 
