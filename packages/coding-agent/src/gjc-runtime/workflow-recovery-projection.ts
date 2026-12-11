@@ -420,6 +420,7 @@ export async function projectLatestRalplanRun(input: {
 	}
 	if (stateText !== undefined) {
 		let state: {
+			active?: unknown;
 			run_id?: unknown;
 			last_review_verdict?: unknown;
 			last_review_verdict_lane?: unknown;
@@ -429,6 +430,7 @@ export async function projectLatestRalplanRun(input: {
 		} catch {
 			return undefined;
 		}
+		if (state.active === false) return undefined;
 		if (state.run_id !== undefined && !isSafeRunId(state.run_id)) return undefined;
 		if (isSafeRunId(state.run_id)) {
 			return await projectRalplanRun({
@@ -472,7 +474,7 @@ export async function projectUltragoalRun(input: {
 	sessionId: string;
 }): Promise<WorkflowRecoveryProjection | undefined> {
 	const plan = await readUltragoalPlan(input.cwd, input.sessionId).catch(() => null);
-	if (!plan?.goals?.length) return undefined;
+	if (!plan?.goals.length || plan.supersededPlanSha256) return undefined;
 	const ledger = await readUltragoalLedger(input.cwd, input.sessionId).catch(() => null);
 	if (!ledger) return undefined;
 	const paths = getUltragoalPaths(input.cwd, input.sessionId);

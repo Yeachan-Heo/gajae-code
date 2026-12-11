@@ -100,7 +100,7 @@ export async function isRecordedRestartSeed(cwd: string, details: unknown): Prom
 	}
 }
 
-/** Ids of the `entries` that are recorded restart seeds; read them before the entries are redacted. */
+/** Ids with recorded provenance before redaction; request extraction checks their transcript order separately. */
 export async function recordedRestartSeeds(cwd: string, entries: readonly SessionEntry[]): Promise<Set<string>> {
 	const trusted = new Set<string>();
 	for (const entry of entries) {

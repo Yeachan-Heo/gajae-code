@@ -181,6 +181,8 @@ export interface UltragoalPlan {
 	repositoryBinding?: RepositoryBinding;
 	createdAt: string;
 	updatedAt: string;
+	/** The pre-retirement plan digest; binds retries to the run that was superseded. */
+	supersededPlanSha256?: string;
 	[key: string]: unknown;
 }
 
@@ -290,7 +292,7 @@ export interface UltragoalPaths {
 
 export interface UltragoalStatusSummary {
 	exists: boolean;
-	status: "missing" | "pending" | "active" | "complete" | "blocked" | "failed";
+	status: "missing" | "pending" | "active" | "complete" | "blocked" | "failed" | "superseded";
 	paths: UltragoalPaths;
 	gjcObjective?: string;
 	currentGoal?: UltragoalGoal;
@@ -706,10 +708,16 @@ export async function writePlan(
 	plan: UltragoalPlan,
 	sessionId?: string | null,
 	/** Set by callers already inside {@link withUltragoalPlanOwnership} for this plan. */
-	options: { lockHeld?: boolean } = {},
+	options: { lockHeld?: boolean; startNewRun?: boolean } = {},
 ): Promise<void> {
 	const resolvedSessionId =
 		sessionId?.trim() || resolveGjcSessionForWrite(cwd, { envSessionId: process.env.GJC_SESSION_ID }).gjcSessionId;
+	if (!options.lockHeld) {
+		return withUltragoalPlanOwnership(cwd, resolvedSessionId, () =>
+			writePlan(cwd, plan, resolvedSessionId, { ...options, lockHeld: true }),
+		);
+	}
+	if (!options.startNewRun) assertUltragoalPlanNotSuperseded(await readUltragoalPlan(cwd, resolvedSessionId));
 	const paths = getUltragoalPaths(cwd, resolvedSessionId);
 	await writeArtifact(paths.briefPath, `${plan.brief.trim()}\n`, {
 		cwd,
@@ -718,7 +726,7 @@ export async function writePlan(
 	await writeGuardedJsonAtomic(paths.goalsPath, plan, {
 		cwd,
 		policy: "source",
-		lockHeld: options.lockHeld === true,
+		lockHeld: true,
 		expectedRevision: typeof plan.state_revision === "number" ? persistedStateRevision(plan) : undefined,
 		audit: { category: "state", verb: "write", owner: "gjc-runtime", sessionId: resolvedSessionId },
 	});
@@ -746,6 +754,54 @@ export async function writePlan(
  */
 export async function withUltragoalPlanOwnership<T>(cwd: string, sessionId: string, fn: () => Promise<T>): Promise<T> {
 	return withWorkflowStateLock(getUltragoalPaths(cwd, sessionId).goalsPath, fn, { cwd });
+}
+
+/** Pass an absent plan directory through without creating a lock parent that the guards treat as state. */
+export async function withExistingUltragoalPlanOwnership<T>(
+	cwd: string,
+	sessionId: string,
+	fn: (goalsPath: string | undefined) => Promise<T>,
+): Promise<T> {
+	const paths = getUltragoalPaths(cwd, sessionId);
+	try {
+		await fs.lstat(paths.dir);
+	} catch (error) {
+		if (!isEnoent(error)) throw error;
+		return fn(undefined);
+	}
+	return withUltragoalPlanOwnership(cwd, sessionId, () => fn(paths.goalsPath));
+}
+
+function assertUltragoalPlanNotSuperseded(plan: UltragoalPlan | null): void {
+	if (plan?.supersededPlanSha256) {
+		throw new Error(
+			"This ultragoal plan was superseded by an audit restart. Use `gjc ultragoal create-goals` to start a new run.",
+		);
+	}
+}
+
+/** Retire only this exact plan, with its ownership lock held by the caller. */
+export async function retireUltragoalPlan(cwd: string, sessionId: string, expectedSha256: string): Promise<void> {
+	const { goalsPath } = getUltragoalPaths(cwd, sessionId);
+	const bytes = await fs.readFile(goalsPath);
+	const raw = JSON.parse(bytes.toString()) as UltragoalPlan;
+	const plan = normalizePlan(raw);
+	if (plan.supersededPlanSha256 === expectedSha256) return;
+	if (crypto.createHash("sha256").update(bytes).digest("hex") !== expectedSha256) {
+		throw new Error("the ultragoal plan changed since the restart began");
+	}
+	if (plan.supersededPlanSha256) return;
+	await writeGuardedJsonAtomic(
+		goalsPath,
+		{ ...raw, supersededPlanSha256: expectedSha256 },
+		{
+			cwd,
+			policy: "source",
+			lockHeld: true,
+			expectedRevision: persistedStateRevision(raw),
+			audit: { category: "state", verb: "supersede", owner: "gjc-runtime", sessionId },
+		},
+	);
 }
 
 /**
@@ -1163,6 +1219,7 @@ function normalizePlan(raw: unknown): UltragoalPlan {
 	const gjcGoalMode = record.gjcGoalMode === "per-story" ? "per-story" : "aggregate";
 	const gjcObjective = nonEmptyString(record.gjcObjective) ?? DEFAULT_ULTRAGOAL_OBJECTIVE;
 	const rawGoals = Array.isArray(record.goals) ? record.goals : [];
+	const supersededPlanSha256 = nonEmptyString(record.supersededPlanSha256) ?? undefined;
 	const goals: UltragoalGoal[] = rawGoals.map((item, index) => {
 		const goalRecord = typeof item === "object" && item !== null ? (item as JsonObject) : {};
 		const id = nonEmptyString(goalRecord.id) ?? `G${String(index + 1).padStart(3, "0")}`;
@@ -1170,12 +1227,13 @@ function normalizePlan(raw: unknown): UltragoalPlan {
 		const objective = nonEmptyString(goalRecord.objective) ?? title;
 		const goalCreatedAt = nonEmptyString(goalRecord.createdAt) ?? createdAt;
 		const validationBatch = normalizeSavedValidationBatch(goalRecord.validationBatch, id);
+		const status = normalizeGoalStatus(goalRecord.status);
 		return {
 			...goalRecord,
 			id,
 			title,
 			objective,
-			status: normalizeGoalStatus(goalRecord.status),
+			status: supersededPlanSha256 && status !== "complete" ? "superseded" : status,
 			createdAt: goalCreatedAt,
 			updatedAt: nonEmptyString(goalRecord.updatedAt) ?? goalCreatedAt,
 			startedAt: nonEmptyString(goalRecord.startedAt) ?? undefined,
@@ -1210,6 +1268,7 @@ function normalizePlan(raw: unknown): UltragoalPlan {
 		goals,
 		createdAt,
 		updatedAt,
+		...(supersededPlanSha256 ? { supersededPlanSha256 } : {}),
 		...(repositoryBinding ? { repositoryBinding } : {}),
 		...(typeof record.state_revision === "number" && Number.isFinite(record.state_revision)
 			? { state_revision: record.state_revision }
@@ -1254,6 +1313,9 @@ export async function getUltragoalStatus(
 	const counts = emptyCounts();
 	if (!plan) return { exists: false, status: "missing", paths, counts, goals: [] };
 	for (const goal of plan.goals) counts[goal.status] += 1;
+	if (plan.supersededPlanSha256) {
+		return { exists: true, status: "superseded", paths, counts, goals: plan.goals, gjcObjective: plan.gjcObjective };
+	}
 	const currentGoal = plan.goals.find(goal => SCHEDULABLE_STATUSES.has(goal.status));
 	let status: UltragoalStatusSummary["status"] = "pending";
 	if (plan.goals.length > 0 && plan.goals.every(goal => TERMINAL_OR_SKIPPED_STATUSES.has(goal.status)))
@@ -1410,7 +1472,7 @@ export async function createUltragoalPlan(input: {
 		createdAt: now,
 		updatedAt: now,
 	};
-	await writePlan(input.cwd, plan, input.sessionId);
+	await writePlan(input.cwd, plan, input.sessionId, { startNewRun: true });
 	await appendLedger(input.cwd, { event: "plan_created", goalIds: plan.goals.map(goal => goal.id) }, input.sessionId);
 	return plan;
 }
@@ -1520,6 +1582,7 @@ export async function startNextUltragoalGoal(input: {
 	return withUltragoalPlanOwnership(input.cwd, sessionId, async () => {
 		const plan = await readUltragoalPlan(input.cwd, sessionId);
 		if (!plan) throw new Error("No ultragoal plan found. Run `gjc ultragoal create-goals --brief ...` first.");
+		assertUltragoalPlanNotSuperseded(plan);
 		// Fail closed: delegated execution requires stamped repository authority (#2901).
 		if (!plan.repositoryBinding) {
 			throw new Error(
@@ -5839,14 +5902,15 @@ const RECONCILE_COMMANDS = new Set([
  */
 async function reconcileUltragoalState(cwd: string, agentDir?: string): Promise<void> {
 	const sessionId = currentUltragoalSessionId(cwd);
-	try {
+	const reconcile = async () => {
 		const summary = await getUltragoalStatus(cwd, sessionId, agentDir);
 		const status = summary.status;
-		const active = summary.exists && status !== "complete";
+		const phase = status === "superseded" ? "complete" : status;
+		const active = summary.exists && status !== "complete" && status !== "superseded";
 		const payload: Record<string, unknown> = {
 			skill: "ultragoal",
 			status,
-			current_phase: status,
+			current_phase: phase,
 			active,
 			goals: summary.goals.map(goal => ({ id: goal.id, title: goal.title, status: goal.status })),
 			counts: summary.counts,
@@ -5898,10 +5962,16 @@ async function reconcileUltragoalState(cwd: string, agentDir?: string): Promise<
 			mode: "ultragoal",
 			sessionId,
 			active,
-			phase: status,
+			phase,
 			payload,
 			...(sourceRevision > 0 ? { sourceRevision } : {}),
 		});
+	};
+	try {
+		// Hold ownership through publication: a status that read the plan before retirement
+		// must not publish an active projection after the guarded clear.
+		// With no plan directory there is nothing to retire, so reconcile unlocked rather than create one.
+		await withExistingUltragoalPlanOwnership(cwd, sessionId, reconcile);
 	} catch (error) {
 		const message = error instanceof Error ? error.message : String(error);
 		process.stderr.write(`ultragoal state reconciliation failed: ${message}\n`);

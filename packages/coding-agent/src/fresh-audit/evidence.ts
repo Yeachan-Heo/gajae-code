@@ -246,8 +246,8 @@ export interface FreshAuditEvidenceBundle {
 		 */
 		omitted: number;
 		/**
-		 * Restart seed messages whose provenance could not be verified (its record
-		 * was removed, moved, or never written). The requests they carry are not
+		 * Restart seed messages without verified provenance or outside the seed
+		 * window before conversation starts. The requests they carry are not
 		 * in `entries`, which may then lack the original goal. Includes the count a
 		 * verified seed carried from the audit it restarted from, so the gap
 		 * survives later restarts. Absent when zero.
@@ -473,28 +473,16 @@ function carriedRequests(
  * system-authored and never count as user requests. The one exception is a
  * restart seed, whose runtime-written details carry the original verbatim
  * requests of the session it replaced. `recordedSeeds` holds the ids of the
- * entries whose seed provenance was verified (`recordedRestartSeeds`); any
- * other message of the seed type is an ordinary custom message.
+ * entries whose seed provenance was verified (`recordedRestartSeeds`). Only
+ * the first such seed, ahead of any conversation message, is admitted; every
+ * other message of the seed type is counted in `unverifiedSeeds`.
  */
 export function extractUserRequests(
 	entries: readonly SessionEntry[],
 	recordedSeeds: ReadonlySet<string>,
 ): ExtractedUserRequests {
-	const all = extractEveryUserRequest(entries, recordedSeeds);
-	let unverified = 0;
-	let inheritedOmitted = 0;
-	for (const entry of entries) {
-		if (entry.type !== "custom_message" || entry.customType !== FRESH_AUDIT_RESTART_MESSAGE_TYPE) continue;
-		if (!recordedSeeds.has(entry.id)) {
-			unverified++;
-			continue;
-		}
-		// A verified seed carries the gaps of the audit it came from.
-		const details = entry.details as { unverifiedSeeds?: unknown; omittedRequests?: unknown } | undefined;
-		unverified += carriedCount(details?.unverifiedSeeds);
-		inheritedOmitted += carriedCount(details?.omittedRequests);
-	}
-	const flagged = unverified > 0 ? { unverifiedSeeds: unverified } : {};
+	const { entries: all, omitted: inheritedOmitted, unverifiedSeeds } = collectUserRequests(entries, recordedSeeds);
+	const flagged = unverifiedSeeds ? { unverifiedSeeds } : {};
 	let total = all.reduce((sum, request) => sum + request.text.length, 0);
 	if (total <= MAX_USER_REQUESTS_TOTAL_CHARS) return { entries: all, omitted: inheritedOmitted, ...flagged };
 	// Keep the original request and the most recent ones; drop from the middle.
@@ -528,19 +516,33 @@ export function extractEveryUserRequest(
 	entries: readonly SessionEntry[],
 	recordedSeeds: ReadonlySet<string>,
 ): FreshAuditUserRequestDraft[] {
+	return collectUserRequests(entries, recordedSeeds).entries;
+}
+
+function collectUserRequests(
+	entries: readonly SessionEntry[],
+	recordedSeeds: ReadonlySet<string>,
+): ExtractedUserRequests {
 	const all: FreshAuditUserRequestDraft[] = [];
+	let unverifiedSeeds = 0;
+	let omitted = 0;
 	// A restart writes its seed before the new session's first turn, and extensions cannot send
-	// this type; a recorded seed after a conversation message or after another seed was not
-	// delivered by its restart and carries nothing. Other custom messages (an extension's notice
-	// when the new session starts) may precede it.
+	// this type. A recorded seed after a conversation message or another accepted seed carries
+	// nothing, and must be counted as missing evidence. Ordinary custom notices may precede it.
 	let seedAllowed = true;
 	for (const entry of entries) {
 		// Custom messages persist as `custom_message` entries, not message entries.
 		if (entry.type === "custom_message") {
-			if (entry.customType !== FRESH_AUDIT_RESTART_MESSAGE_TYPE || !recordedSeeds.has(entry.id)) continue;
-			const isSeed = seedAllowed;
+			if (entry.customType !== FRESH_AUDIT_RESTART_MESSAGE_TYPE) continue;
+			if (!seedAllowed || !recordedSeeds.has(entry.id)) {
+				unverifiedSeeds++;
+				continue;
+			}
 			seedAllowed = false;
-			if (!isSeed) continue;
+			// An accepted seed carries the gaps of the audit it came from.
+			const details = entry.details as { unverifiedSeeds?: unknown; omittedRequests?: unknown } | undefined;
+			unverifiedSeeds += carriedCount(details?.unverifiedSeeds);
+			omitted += carriedCount(details?.omittedRequests);
 			for (const request of carriedRequests(entry.details)) {
 				const bounded = truncateChars(request.text, MAX_USER_REQUEST_CHARS);
 				const truncatedChars = (request.truncatedChars ?? 0) + (bounded.truncatedChars ?? 0);
@@ -576,7 +578,7 @@ export function extractEveryUserRequest(
 				: {}),
 		});
 	}
-	return all;
+	return { entries: all, omitted, ...(unverifiedSeeds > 0 ? { unverifiedSeeds } : {}) };
 }
 
 /**
@@ -925,7 +927,7 @@ async function readGitMetadataFile(volume: string, file: string, what: string): 
 }
 
 /**
- * A path stored in git metadata (`gitdir:`, `commondir`, alternates,
+ * A path stored in git metadata (`gitdir:`, `gitdir`, `commondir`,
  * `core.worktree`), spelled exactly as git reads it, resolved against `base`
  * and checked. Like git's `realpath`, a `..` climbs from where a link led,
  * not from the link's name. Git keeps leading and trailing spaces in such a
@@ -934,6 +936,7 @@ async function readGitMetadataFile(volume: string, file: string, what: string): 
  */
 async function localStoredPath(volume: string, stored: string, base: string, what: string): Promise<string> {
 	if (stored !== stored.trim()) throw refuseRedirect(`${what} starts or ends with whitespace`);
+	if (stored.includes("\0")) throw refuseRedirect(`${what} contains a NUL byte`);
 	if (leavesWorkspaceVolume(stored, volume)) throw refuseNetwork(what);
 	return localGitPath(volume, path.isAbsolute(stored) ? stored : `${base}${path.sep}${stored}`, what);
 }
@@ -1001,10 +1004,17 @@ async function entryKind(dir: string, entry: Dirent): Promise<"link" | "director
  * ({@link localGitPath}), and a linked directory is walked the same way. Git
  * and the repository resolver open loose refs, packs, loose objects, and
  * state files at any depth below a git dir, so a link anywhere there could
- * lead them to a share.
+ * lead them to a share. An object store cannot use links at all: they can
+ * redirect loose or packed object reads to another local repository.
  */
-async function assertMetadataTreeStaysLocal(volume: string, dir: string, walk: MetadataWalk): Promise<void> {
-	if (walk.visited.has(dir)) return;
+async function assertMetadataTreeStaysLocal(
+	volume: string,
+	dir: string,
+	walk: MetadataWalk,
+	objectStore = false,
+): Promise<void> {
+	// A previous volume-only walk may have visited this directory through a metadata link.
+	if (!objectStore && walk.visited.has(dir)) return;
 	walk.visited.add(dir);
 	walk.signal?.throwIfAborted();
 	const entries = await listDirectory(dir, "the links below it cannot be checked");
@@ -1015,9 +1025,10 @@ async function assertMetadataTreeStaysLocal(volume: string, dir: string, walk: M
 		const named = path.join(dir, entry.name);
 		const kind = await entryKind(dir, entry);
 		if (kind === "directory") {
-			await assertMetadataTreeStaysLocal(volume, named, walk);
+			await assertMetadataTreeStaysLocal(volume, named, walk, objectStore);
 		} else if (kind === "link") {
 			const target = await localGitEntry(volume, named, named);
+			if (objectStore) throw refuseRedirect(`${named} is a link in the git object store`);
 			if (target?.kind === "directory") await assertMetadataTreeStaysLocal(volume, target.path, walk);
 		}
 	}
@@ -1032,53 +1043,53 @@ async function assertMetadataTreeStaysLocal(volume: string, dir: string, walk: M
  * refused; what is left only descends, so it stays inside the walked
  * directories however the resolver spells them.
  */
-async function assertHeadRefStaysLocal(volume: string, gitDir: string, lookupDirs: string[]): Promise<void> {
+async function assertHeadRefStaysLocal(volume: string, gitDir: string, lookupDirs: string[]): Promise<boolean> {
 	const headFile = path.join(gitDir, "HEAD");
-	const head = (await readGitMetadataFile(volume, headFile, headFile))?.trim();
-	if (!head?.startsWith("ref:")) return;
-	const ref = head.slice("ref:".length).trim();
-	const parts = ref.split("/");
-	if (parts[0] !== "refs" || ref.includes("\\") || parts.some(part => part === "" || part === "." || part === "..")) {
-		// The name stays out of the message: it may hold a secret, which an escaped spelling would hide from masking.
-		throw refuseRedirect(`${headFile} names a ref git would refuse`);
-	}
-	for (const dir of lookupDirs) {
-		await localGitPath(volume, path.join(dir, ref), `the ref ${ref} named by ${headFile}`);
-	}
-}
-
-/** Git follows `info/alternates` of each alternate object store this deep. */
-const MAX_ALTERNATE_DEPTH = 5;
-
-/**
- * Check the object alternates of `objects` (already local), and theirs, as
- * deep as git follows them. Like git, a store already seen is skipped, so a
- * cycle or a repeated line costs one visit.
- */
-async function assertLocalAlternates(
-	volume: string,
-	objects: string,
-	gitDir: string,
-	walk: MetadataWalk,
-	depth: number,
-	visited: Set<string> = new Set([objects]),
-): Promise<void> {
-	if (depth > MAX_ALTERNATE_DEPTH) return;
-	const alternatesFile = path.join(objects, "info", "alternates");
-	const alternates = await readGitMetadataFile(volume, alternatesFile, alternatesFile);
-	for (const line of alternates?.split("\n") ?? []) {
-		if (line === "" || line.startsWith("#")) continue;
-		// Git C-unquotes a quoted line; refuse it rather than reimplement the unquoting.
-		if (line.startsWith('"')) throw refuseNetwork(`a quoted object alternate of ${gitDir}`);
-		const alternate = await localStoredPath(volume, line, objects, `an object alternate of ${gitDir}`);
-		if (visited.has(alternate)) continue;
-		visited.add(alternate);
-		if ((await localGitEntry(volume, alternate, alternate))?.kind === "directory") {
-			// Git opens its packs and loose objects as it does the repository's own.
-			await assertMetadataTreeStaysLocal(volume, alternate, walk);
-			await assertLocalAlternates(volume, alternate, gitDir, walk, depth + 1, visited);
+	const head = await readGitMetadataFile(volume, headFile, headFile);
+	const trimmed = head?.trim();
+	if (trimmed?.startsWith("ref:")) {
+		const ref = trimmed.slice("ref:".length).trim();
+		const parts = ref.split("/");
+		if (
+			parts[0] !== "refs" ||
+			ref.includes("\\") ||
+			parts.some(part => part === "" || part === "." || part === "..")
+		) {
+			// The name stays out of the message: it may hold a secret, which an escaped spelling would hide from masking.
+			throw refuseRedirect(`${headFile} names a ref git would refuse`);
+		}
+		for (const dir of lookupDirs) {
+			await localGitPath(volume, path.join(dir, ref), `the ref named by ${headFile}`);
 		}
 	}
+	// Git's discovery checks a HEAD link's text, or the first 255 bytes of a regular HEAD file.
+	// Its isspace() matches only space, tab, CR, and LF, so a vertical tab or form feed makes HEAD invalid.
+	try {
+		if ((await fs.lstat(headFile)).isSymbolicLink()) return (await fs.readlink(headFile)).startsWith("refs/");
+	} catch (error) {
+		if (!isMissing(error)) throw error;
+	}
+	return /^(?:ref:[ \t\r\n]*refs\/|[0-9a-fA-F]{40})/.test(head?.slice(0, 255) ?? "");
+}
+
+/** No object directory or nonempty alternates file may redirect Git to borrowed objects. */
+async function assertOwnGitObjects(gitDir: string, volume: string, walk: MetadataWalk): Promise<void> {
+	const objects = path.join(gitDir, "objects");
+	const entry = await localGitEntry(volume, objects, objects);
+	if (!entry) return;
+	if (entry.path !== objects || entry.kind !== "directory") {
+		throw refuseRedirect(`${objects} is a link or not a git object directory`);
+	}
+	const alternatesFile = path.join(objects, "info", "alternates");
+	const alternates = await localGitEntry(volume, alternatesFile, alternatesFile);
+	if (
+		alternates &&
+		(alternates.kind !== "file" || alternates.path !== alternatesFile || (await fs.lstat(alternatesFile)).size !== 0)
+	) {
+		// Refuse the first alternate, so no path named here or in another alt store is opened.
+		throw refuseRedirect(`${gitDir} uses git object alternates`);
+	}
+	await assertMetadataTreeStaysLocal(volume, objects, walk, true);
 }
 
 /** Where the metadata being checked sends git. */
@@ -1086,11 +1097,12 @@ interface GitDirContext {
 	/** The workspace's filesystem root; see {@link leavesWorkspaceVolume}. */
 	volume: string;
 	/**
-	 * The working tree git reads: the directory that holds the `.git` name,
-	 * link-resolved. Undefined where git takes no `core.worktree` from the
-	 * config: a git dir with a `commondir`, and that common dir.
+	 * The physical working tree git reads, except for a common directory's
+	 * `config.worktree`, which does not apply to the linked checkout.
 	 */
 	worktree?: string;
+	/** The physical `.git` file, present only when it points to a separate gitdir. */
+	dotGitFile?: string;
 	/** Each spelling of a git directory that a relative `core.worktree` may be resolved against. */
 	bases: string[];
 	/** Shared by every git dir one audit checks. */
@@ -1107,23 +1119,41 @@ interface GitDirContext {
  * Order files are refused from the effective config before running status or
  * diff, including values from outside this file.
  */
-async function assertConfigStaysLocal(file: string, context: GitDirContext, signal?: AbortSignal): Promise<void> {
+async function assertConfigStaysLocal(
+	file: string,
+	context: GitDirContext,
+	signal?: AbortSignal,
+	linkedCommonConfig = false,
+): Promise<{ hasWorktree: boolean; worktreeConfig: boolean }> {
 	const entry = await localGitEntry(context.volume, file, file);
-	if (!entry) return;
+	if (!entry) return { hasWorktree: false, worktreeConfig: false };
 	if (entry.kind !== "file") throw refuseRedirect(`${file} is not a regular file`);
-	for (const [key, value] of await git.config.entriesOfFile(entry.path, signal)) {
+	const entries = await git.config.entriesOfFile(entry.path, signal);
+	let worktreeConfig = false;
+	for (const [key, value] of entries) {
+		if (key !== "extensions.worktreeconfig") continue;
+		const bool = value?.toLowerCase() ?? "true";
+		if (["true", "yes", "on", "1"].includes(bool)) worktreeConfig = true;
+		else if (["", "false", "no", "off", "0"].includes(bool)) worktreeConfig = false;
+		else throw refuseRedirect(`${file} uses an unsupported extensions.worktreeConfig value`);
+	}
+	// For a linked checkout Git ignores the common core.worktree unless worktreeConfig is enabled.
+	const checkWorktree = !linkedCommonConfig || worktreeConfig;
+	let hasWorktree = false;
+	for (const [key, value] of entries) {
 		if (key.startsWith("include.") || key.startsWith("includeif.")) {
 			// The key stays out of the message: git lowercases it, so a secret in it would slip past masking.
 			throw refuseRedirect(`${file} includes another config file`);
 		}
 		if (key === "core.worktree") {
-			if (value === undefined) throw refuseRedirect(`${file} sets core.worktree without a path`);
+			if (!value) throw refuseRedirect(`${file} sets core.worktree without a path`);
 			for (const base of context.bases) {
 				const target = await localStoredPath(context.volume, value, base, `core.worktree in ${file}`);
-				if (context.worktree !== undefined && target !== context.worktree) {
+				if (checkWorktree && context.worktree !== undefined && target !== context.worktree) {
 					throw refuseRedirect(`core.worktree in ${file} moves the working tree away from ${context.worktree}`);
 				}
 			}
+			hasWorktree = true;
 		}
 		if (
 			(key === "core.attributesfile" || key === "core.excludesfile") &&
@@ -1133,10 +1163,47 @@ async function assertConfigStaysLocal(file: string, context: GitDirContext, sign
 			throw refuseNetwork(`${key} in ${file}`);
 		}
 	}
+	return { hasWorktree: entry.path === file && hasWorktree, worktreeConfig };
 }
 
 /** Metadata files git reads for status and diff that must be regular files in place, not links. */
-const IN_PLACE_GIT_FILES = [["info", "exclude"], ["info", "attributes"], ["info", "grafts"], ["shallow"]] as const;
+const IN_PLACE_GIT_FILES = [
+	["index"],
+	["info", "exclude"],
+	["info", "attributes"],
+	["info", "grafts"],
+	["shallow"],
+	["commondir"],
+	["gitdir"],
+] as const;
+
+/** Git writes `<common>/worktrees/<name>/gitdir` as the path back to this worktree's `.git`. */
+async function assertLinkedWorktree(gitDir: string, commonDir: string, context: GitDirContext): Promise<void> {
+	const backFile = path.join(gitDir, "gitdir");
+	if (context.dotGitFile && path.dirname(gitDir) === path.join(commonDir, "worktrees")) {
+		const stored = (await readGitMetadataFile(context.volume, backFile, backFile))?.replace(/[\r\n]+$/, "");
+		if (stored && (await localStoredPath(context.volume, stored, gitDir, backFile)) === context.dotGitFile) return;
+	}
+	throw refuseRedirect(`${gitDir} does not have a linked worktree back-reference to this .git file`);
+}
+
+/** Git stores a submodule under `modules/` in an ancestor checkout's gitdir. */
+async function isSubmoduleGitDir(gitDir: string, worktree: string, volume: string): Promise<boolean> {
+	for (let dir = path.dirname(worktree); ; dir = path.dirname(dir)) {
+		const candidate = path.join(dir, ".git");
+		const entry = await localGitEntry(volume, candidate, candidate);
+		if (entry?.path === candidate) {
+			let superGitDir: string | undefined;
+			if (entry.kind === "directory") superGitDir = candidate;
+			else if (entry.kind === "file") {
+				const pointer = gitWrittenDirPointer(await fs.readFile(candidate, "utf8"));
+				if (pointer) superGitDir = await localStoredPath(volume, pointer, dir, candidate);
+			}
+			if (superGitDir && gitDir.startsWith(`${path.join(superGitDir, "modules")}${path.sep}`)) return true;
+		}
+		if (dir === path.dirname(dir)) return false;
+	}
+}
 
 /**
  * Check one metadata directory: every link below it
@@ -1154,7 +1221,6 @@ async function assertLocalGitDir(
 	if (entries?.some(entry => entry.name.toLowerCase().startsWith("sharedindex."))) {
 		throw refuseRedirect(`${gitDir} holds a split index base`);
 	}
-	await assertMetadataTreeStaysLocal(context.volume, gitDir, context.walk);
 	for (const parts of IN_PLACE_GIT_FILES) {
 		const named = path.join(gitDir, ...parts);
 		const entry = await localGitEntry(context.volume, named, named);
@@ -1166,30 +1232,64 @@ async function assertLocalGitDir(
 	if (followCommonDir) {
 		const commonFile = path.join(gitDir, "commondir");
 		const common = await readGitMetadataFile(context.volume, commonFile, commonFile);
-		// Git ignores an empty file and strips only the trailing line breaks of any other.
-		if (common) {
+		if (common !== undefined) {
 			const stored = common.replace(/[\r\n]+$/, "");
 			const what = `the commondir of ${gitDir}`;
+			if (!stored) throw refuseRedirect(`${what} has no path`);
 			commonDir = await localStoredPath(context.volume, stored, gitDir, what);
 			for (const base of context.bases) {
 				await assertResolverReadsSameDir(context.volume, path.resolve(base, stored), commonDir, what);
 			}
+			await assertLinkedWorktree(gitDir, commonDir, context);
 		}
 	}
-	await assertHeadRefStaysLocal(context.volume, gitDir, commonDir === undefined ? [gitDir] : [gitDir, commonDir]);
-	const scope: GitDirContext = {
-		walk: context.walk,
-		volume: context.volume,
-		// Git takes `core.worktree` only from a git dir without a `commondir`.
-		worktree: commonDir === undefined ? context.worktree : undefined,
-		bases: [...new Set([...context.bases, gitDir])],
-	};
-	for (const name of ["config", "config.worktree"]) {
-		await assertConfigStaysLocal(path.join(gitDir, name), scope, signal);
+	const dotGitFile = context.dotGitFile;
+	let submodule = false;
+	if (followCommonDir && commonDir === undefined && dotGitFile !== undefined && context.worktree !== undefined) {
+		const relative = path.relative(context.worktree, gitDir);
+		const inCheckout =
+			relative !== "" && relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative);
+		if (!inCheckout) {
+			if (!(await isSubmoduleGitDir(gitDir, context.worktree, context.volume))) {
+				throw refuseRedirect(
+					`${dotGitFile} names a gitdir outside this checkout that is not a submodule or linked worktree`,
+				);
+			}
+			submodule = true;
+		}
 	}
-	const objects = await localGitPath(context.volume, path.join(gitDir, "objects"), path.join(gitDir, "objects"));
-	await assertLocalAlternates(context.volume, objects, gitDir, context.walk, 0);
+	await assertOwnGitObjects(gitDir, context.volume, context.walk);
+	await assertMetadataTreeStaysLocal(context.volume, gitDir, context.walk);
+	const scope: GitDirContext = {
+		...context,
+		bases: followCommonDir ? [...new Set([...context.bases, gitDir])] : context.bases,
+	};
 	if (commonDir !== undefined) await assertLocalGitDir(commonDir, scope, false, signal);
+	const validHead = await assertHeadRefStaysLocal(
+		context.volume,
+		gitDir,
+		commonDir === undefined ? [gitDir] : [gitDir, commonDir],
+	);
+	if (followCommonDir) {
+		// If Git skips this .git, it can read an unchecked ancestor's repository instead.
+		const invalid = `${dotGitFile ?? gitDir} is not valid git metadata`;
+		if (!validHead) throw refuseRedirect(invalid);
+		for (const name of ["objects", "refs"]) {
+			const entry = await localGitEntry(context.volume, path.join(commonDir ?? gitDir, name), invalid);
+			if (entry?.kind !== "directory") throw refuseRedirect(invalid);
+			await fs.access(entry.path, fs.constants.X_OK);
+		}
+	}
+	const config = await assertConfigStaysLocal(path.join(gitDir, "config"), scope, signal, !followCommonDir);
+	const worktreeConfigScope = followCommonDir ? scope : { ...scope, worktree: undefined };
+	const worktreeConfig = await assertConfigStaysLocal(
+		path.join(gitDir, "config.worktree"),
+		worktreeConfigScope,
+		signal,
+	);
+	if (submodule && !(config.worktreeConfig ? worktreeConfig : config).hasWorktree) {
+		throw refuseRedirect(`${gitDir} has no core.worktree back-reference in its submodule config`);
+	}
 }
 
 /** Variables that point git at another repository, working tree, index, or object store than discovery finds. */
@@ -1225,17 +1325,9 @@ async function assertGitEnvironmentStaysLocal(volume: string): Promise<void> {
 	}
 }
 
-/**
- * Every path a `.git` file can be read as naming: the repository resolver's
- * reading, and git's own (everything after `gitdir: ` up to trailing line
- * breaks), which accepts content the resolver skips.
- */
-function gitDirPointers(content: string): string[] {
-	const pointers = new Set<string>();
-	const resolved = git.parseGitDirPointer(content);
-	if (resolved !== null) pointers.add(resolved);
-	if (content.startsWith("gitdir: ")) pointers.add(content.slice("gitdir: ".length).replace(/[\r\n]+$/, ""));
-	return [...pointers];
+/** Git takes everything after `gitdir: ` up to trailing line breaks. */
+function gitWrittenDirPointer(content: string): string | undefined {
+	if (content.startsWith("gitdir: ")) return content.slice("gitdir: ".length).replace(/[\r\n]+$/, "");
 }
 
 /**
@@ -1251,48 +1343,91 @@ async function assertDotGitStaysLocal(
 	volume: string,
 	proven: Set<string>,
 	signal?: AbortSignal,
-): Promise<void> {
+): Promise<boolean> {
 	const candidate = path.join(dir, ".git");
 	const entry = await localGitEntry(volume, candidate, candidate);
-	if (entry === undefined || entry.kind === "other") return;
+	if (entry === undefined) return false;
+	if (entry.kind === "other") throw refuseRedirect(`${candidate} is not a git directory or gitdir file`);
 	const worktree = await localGitPath(volume, dir, dir);
+	const physicalDotGit = path.join(worktree, ".git");
 	const walk = newMetadataWalk(proven, signal);
 	if (entry.kind === "directory") {
+		if (entry.path !== physicalDotGit) throw refuseRedirect(`${candidate} links to another git directory`);
 		await assertLocalGitDir(entry.path, { volume, worktree, bases: [candidate], walk }, true, signal);
-		return;
+		return true;
 	}
-	for (const pointer of gitDirPointers(await fs.readFile(entry.path, "utf8"))) {
-		// A relative pointer is relative to the directory that holds the `.git` name, not to a link target.
-		const what = `the gitdir named by ${candidate}`;
-		const gitDir = await localStoredPath(volume, pointer, dir, what);
-		if ((await localGitEntry(volume, gitDir, gitDir))?.kind === "directory") {
-			const named = path.resolve(dir, pointer);
-			await assertResolverReadsSameDir(volume, named, gitDir, what);
-			await assertLocalGitDir(gitDir, { volume, worktree, bases: [named], walk }, true, signal);
-		}
+	if ((await fs.lstat(entry.path)).size > 1024 * 1024)
+		throw refuseRedirect(`${candidate} is too large to be a gitdir file`);
+	const content = await fs.readFile(entry.path, "utf8");
+	const what = `the gitdir named by ${candidate}`;
+	const pointer = gitWrittenDirPointer(content);
+	const resolverPointer = git.parseGitDirPointer(content);
+	if (!pointer) {
+		if (resolverPointer && leavesWorkspaceVolume(resolverPointer, volume)) throw refuseNetwork(what);
+		throw refuseRedirect(`${candidate} is not a gitdir file`);
+	}
+	// A relative pointer starts in the directory holding the .git name, not a link target.
+	const gitDir = await localStoredPath(volume, pointer, dir, what);
+	if (resolverPointer !== pointer) {
+		throw refuseRedirect(`${candidate} is not a gitdir file recognized by both git and the repository resolver`);
+	}
+	const named = path.resolve(dir, pointer);
+	await assertResolverReadsSameDir(volume, named, gitDir, what);
+	if (entry.path !== physicalDotGit) throw refuseRedirect(`${candidate} is not an in-place gitdir file`);
+	if ((await localGitEntry(volume, gitDir, what))?.kind !== "directory") {
+		throw refuseRedirect(`${candidate} does not name a git directory`);
+	}
+	await assertLocalGitDir(
+		gitDir,
+		{ volume, worktree, dotGitFile: physicalDotGit, bases: [named], walk },
+		true,
+		signal,
+	);
+	return true;
+}
+
+/** Check only entry names, never the files or link targets of a possible bare gitdir. */
+async function hasGitMetadataEntry(dir: string, name: string): Promise<boolean> {
+	try {
+		await fs.lstat(path.join(dir, name));
+		return true;
+	} catch (error) {
+		if (isMissing(error)) return false;
+		throw error;
 	}
 }
 
 /**
  * Refuse a workspace whose git metadata leads to a UNC or device path or to
  * another drive than the workspace's ({@link leavesWorkspaceVolume}), or
- * redirects git, before anything resolves the repository or runs git, both of
- * which follow it. An environment that redirects git, or names a ceiling
- * directory off the workspace's drive, is refused
+ * redirects git to objects or a working tree outside the audited repository,
+ * before resolving the repository or collecting Git evidence. An environment
+ * that redirects git, or names a ceiling directory off the workspace's
+ * drive, is refused
  * ({@link assertGitEnvironmentStaysLocal}).
- * Every `.git` from `cwd` up to the filesystem root is checked
- * ({@link assertDotGitStaysLocal}), since repository discovery moves past one
- * that does not resolve.
+ * Stop at the first valid `.git`, like Git. Refuse invalid entries instead
+ * of letting Git and the resolver disagree. Refuse possible implicit bare
+ * gitdirs without following any metadata links, including layouts that Git's
+ * `safe.bareRepository` setting exempts (e.g. inside `.git/modules`).
  */
-export async function assertLocalGitMetadata(cwd: string, signal?: AbortSignal): Promise<void> {
-	let dir = path.resolve(cwd);
-	const volume = path.parse(dir).root;
+export async function assertLocalGitMetadata(cwd: string, signal?: AbortSignal): Promise<string> {
+	const logical = path.resolve(cwd);
+	const volume = path.parse(logical).root;
 	await assertGitEnvironmentStaysLocal(volume);
+	const physical = await localGitPath(volume, logical, logical);
 	const proven = new Set<string>();
-	for (;;) {
-		await assertDotGitStaysLocal(dir, volume, proven, signal);
+	for (let dir = physical; ; ) {
+		signal?.throwIfAborted();
+		if (await assertDotGitStaysLocal(dir, volume, proven, signal)) return physical;
+		if (
+			(await hasGitMetadataEntry(dir, "HEAD")) &&
+			((await hasGitMetadataEntry(dir, "commondir")) ||
+				((await hasGitMetadataEntry(dir, "objects")) && (await hasGitMetadataEntry(dir, "refs"))))
+		) {
+			throw refuseRedirect(`${dir} looks like an implicit bare git repository`);
+		}
 		const parent = path.dirname(dir);
-		if (parent === dir) return;
+		if (parent === dir) return physical;
 		dir = parent;
 	}
 }
@@ -1444,15 +1579,16 @@ export async function collectWorkspaceState(
 	signal?: AbortSignal,
 	redact: FreshAuditRedactor = text => text,
 ): Promise<FreshAuditWorkspaceState> {
+	let checkedCwd: string;
 	try {
-		await assertLocalGitMetadata(cwd, signal);
+		checkedCwd = await assertLocalGitMetadata(cwd, signal);
 	} catch (error) {
 		return { kind: "git_error", message: redact(error instanceof Error ? error.message : String(error)) };
 	}
 	let root: string | null;
 	try {
 		// Do not run Git discovery on a directory whose .git entry did not resolve.
-		root = (await git.repo.resolve(cwd))?.repoRoot ?? null;
+		root = (await git.repo.resolve(checkedCwd))?.repoRoot ?? null;
 	} catch {
 		root = null;
 	}
@@ -1462,7 +1598,7 @@ export async function collectWorkspaceState(
 		const inert = { inertWorktreeRead: true, signal } as const;
 		const status = truncateChars(
 			redact(
-				await git.status(cwd, {
+				await git.status(checkedCwd, {
 					...inert,
 					porcelainV1: true,
 					untrackedFiles: "all",
@@ -1470,11 +1606,11 @@ export async function collectWorkspaceState(
 			),
 			MAX_GIT_STATUS_CHARS,
 		);
-		const head = await git.head.sha(cwd, signal, { noTrace: true });
+		const head = await git.head.sha(checkedCwd, signal, inert);
 		// Without a HEAD commit there is nothing to diff against; report staged and unstaged changes.
 		const diffText = head
-			? await git.diff(cwd, { ...inert, base: "HEAD" })
-			: `${await git.diff(cwd, { ...inert, cached: true })}${await git.diff(cwd, inert)}`;
+			? await git.diff(checkedCwd, { ...inert, base: "HEAD" })
+			: `${await git.diff(checkedCwd, { ...inert, cached: true })}${await git.diff(checkedCwd, inert)}`;
 		const diff = truncateChars(redactUnifiedDiff(diffText, redact), MAX_GIT_DIFF_CHARS);
 		return {
 			kind: "git",

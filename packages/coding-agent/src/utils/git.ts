@@ -165,6 +165,11 @@ const SHORT_LIVED_GIT_CONFIG: readonly (readonly [key: string, value: string])[]
 ];
 const REMOTE_ALREADY_EXISTS = /remote .* already exists/i;
 const NO_LAZY_FETCH_ENV = { GIT_NO_LAZY_FETCH: "1", GIT_ALLOW_PROTOCOL: "" } as const;
+const EXPLICIT_BARE_CONFIG = {
+	GIT_CONFIG_COUNT: "1",
+	GIT_CONFIG_KEY_0: "safe.bareRepository",
+	GIT_CONFIG_VALUE_0: "explicit",
+} as const;
 
 interface CommandOptions {
 	readonly env?: Record<string, string | undefined>;
@@ -253,11 +258,11 @@ async function runCommand(
 }
 
 /**
- * Git 2.36 understands `core.fsmonitor=false` as disabled, not a hook path.
- * It also supports `GIT_CONFIG_COUNT` and never follows a symlinked in-tree
- * `.gitignore` or `.gitattributes`.
+ * Git 2.38 supports `safe.bareRepository=explicit` in protected config.
+ * It also treats `core.fsmonitor=false` as disabled, not a hook path, and
+ * never follows a symlinked in-tree `.gitignore` or `.gitattributes`.
  */
-const MIN_INERT_READ_GIT = [2, 36] as const;
+const MIN_INERT_READ_GIT = [2, 38] as const;
 let gitVersionReadsInertly: Promise<boolean> | undefined;
 
 /** Whether `git --version` output names a git at least {@link MIN_INERT_READ_GIT}. */
@@ -270,10 +275,22 @@ export function gitVersionAtLeastInertRead(versionOutput: string): boolean {
 }
 
 function readsInertly(cwd: string): Promise<boolean> {
-	gitVersionReadsInertly ??= runCommand(cwd, ["--version"], { noTrace: true }).then(
+	gitVersionReadsInertly ??= runCommand(cwd, ["--version"], inertRepositoryOptions()).then(
 		result => result.exitCode === 0 && gitVersionAtLeastInertRead(result.stdout),
 	);
 	return gitVersionReadsInertly;
+}
+
+function inertRepositoryOptions(
+	options: CommandOptions = {},
+): CommandOptions & { env: Record<string, string | undefined> } {
+	const env: Record<string, string | undefined> = { ...options.env };
+	for (const name of Object.keys({ ...projectSafeSpawnEnv(), ...env })) {
+		// GIT_CONFIG selects an alternate file only for `git config`, not for status or diff.
+		if (/^GIT_CONFIG(?:_(?:COUNT|PARAMETERS|KEY_\d+|VALUE_\d+))?$/i.test(name)) env[name] = undefined;
+	}
+	Object.assign(env, EXPLICIT_BARE_CONFIG);
+	return { ...options, env, noLazyFetch: true, noTrace: true, readOnly: true };
 }
 
 /**
@@ -295,18 +312,8 @@ async function inertWorktreeOptions(cwd: string, options: CommandOptions): Promi
 	if (!(await readsInertly(cwd))) {
 		throw new Error(`git ${MIN_INERT_READ_GIT.join(".")} or newer is required for an inert working tree read.`);
 	}
-	const env: Record<string, string | undefined> = { ...options.env };
-	for (const name of Object.keys({ ...projectSafeSpawnEnv(), ...env })) {
-		// GIT_CONFIG selects an alternate file only for `git config`, not for status or diff.
-		if (/^GIT_CONFIG(?:_(?:COUNT|PARAMETERS|KEY_\d+|VALUE_\d+))?$/i.test(name)) env[name] = undefined;
-	}
-	const protectedOptions: CommandOptions = {
-		...options,
-		env,
-		noLazyFetch: true,
-		noTrace: true,
-		readOnly: true,
-	};
+	const protectedOptions = inertRepositoryOptions(options);
+	const { env } = protectedOptions;
 	const listArgs = ["config", "--name-only", "-z", "--get-regexp", "^(filter\\.|diff\\.orderfile$)"];
 	const listed = await runCommand(cwd, listArgs, protectedOptions);
 	// Exit 1 means no key matched.
@@ -331,10 +338,10 @@ async function inertWorktreeOptions(cwd: string, options: CommandOptions): Promi
 			[`filter.${driver}.required`, "false"],
 		]),
 	];
-	env.GIT_CONFIG_COUNT = String(overrides.length);
+	env.GIT_CONFIG_COUNT = String(overrides.length + 1);
 	for (const [index, [key, value]] of overrides.entries()) {
-		env[`GIT_CONFIG_KEY_${index}`] = key;
-		env[`GIT_CONFIG_VALUE_${index}`] = value;
+		env[`GIT_CONFIG_KEY_${index + 1}`] = key;
+		env[`GIT_CONFIG_VALUE_${index + 1}`] = value;
 	}
 	return protectedOptions;
 }
@@ -1316,16 +1323,14 @@ export const config = {
 	async entriesOfFile(file: string, signal?: AbortSignal): Promise<Array<[key: string, value: string | undefined]>> {
 		const args = ["config", "--file", file, "--no-includes", "--null", "--list"];
 		const scratch = os.tmpdir();
-		const result = await runCommand(scratch, args, {
-			noTrace: true,
-			env: {
-				GIT_DIR: path.join(scratch, `gjc-no-repository-${crypto.randomUUID()}`),
-				GIT_CONFIG_PARAMETERS: undefined,
-				GIT_CONFIG_COUNT: undefined,
-			},
-			readOnly: true,
-			signal,
-		});
+		const result = await runCommand(
+			scratch,
+			args,
+			inertRepositoryOptions({
+				env: { GIT_DIR: path.join(scratch, `gjc-no-repository-${crypto.randomUUID()}`) },
+				signal,
+			}),
+		);
 		if (result.exitCode !== 0) throw new GitCommandError(args, result);
 		return result.stdout
 			.split("\0")
@@ -1678,7 +1683,18 @@ export const head = {
 	},
 
 	/** Current HEAD commit SHA. */
-	async sha(cwd: string, signal?: AbortSignal, options: { noTrace?: boolean } = {}): Promise<string | null> {
+	async sha(
+		cwd: string,
+		signal?: AbortSignal,
+		options: { noTrace?: boolean; inertWorktreeRead?: boolean } = {},
+	): Promise<string | null> {
+		if (options.inertWorktreeRead) {
+			// Use the same discovery and environment as inert status and diff, even for an unborn HEAD.
+			const args = ["rev-parse", "--verify", "-q", "HEAD"];
+			const result = await runCommand(cwd, args, inertRepositoryOptions({ signal }));
+			if (result.exitCode !== 0 && result.exitCode !== 1) throw new GitCommandError(args, result);
+			return result.stdout.trim() || null;
+		}
 		const headState = await head.resolve(cwd);
 		if (headState?.commit) return headState.commit;
 		const result = await runCommand(cwd, ["rev-parse", "HEAD"], { noTrace: options.noTrace, readOnly: true, signal });

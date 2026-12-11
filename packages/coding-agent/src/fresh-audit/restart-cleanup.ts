@@ -37,9 +37,16 @@ import {
 	readActiveEntriesStrict,
 	readExistingStateForMutation,
 	removeFileAudited,
+	withWorkflowStateLock,
 	workflowEnvelopeChecksumStatus,
 	writeJsonAtomic,
 } from "../gjc-runtime/state-writer";
+import {
+	getUltragoalPaths,
+	readUltragoalPlan,
+	retireUltragoalPlan,
+	withExistingUltragoalPlanOwnership,
+} from "../gjc-runtime/ultragoal-runtime";
 import { observeProcess, processIncarnation } from "../sdk/broker/process-incarnation";
 import { loadEntriesFromFile } from "../session/session-manager";
 import {
@@ -86,6 +93,8 @@ export interface SupersedeTarget {
 	activatedAt?: string;
 	/** `modeStateDigest` of the run's mode state when the restart began. */
 	stateSha256?: string;
+	/** Digest of the authoritative ultragoal goals.json, when present. */
+	planSha256?: string;
 	/**
 	 * The mode state is active but no active-state entry projects it (the
 	 * workflow's best-effort projection was never written). Such a run is reported
@@ -241,6 +250,10 @@ function isSupersedeTarget(value: unknown): value is SupersedeTarget {
 		(value.stateSha256 === undefined ||
 			value.stateSha256 === ABSENT_MODE_STATE_DIGEST ||
 			(typeof value.stateSha256 === "string" && /^[a-f0-9]{64}$/.test(value.stateSha256))) &&
+		(value.planSha256 === undefined ||
+			(value.skill === "ultragoal" &&
+				typeof value.planSha256 === "string" &&
+				/^[a-f0-9]{64}$/.test(value.planSha256))) &&
 		(value.unprojected === undefined || value.unprojected === true)
 	);
 }
@@ -479,16 +492,30 @@ export async function supersedeActiveWorkflows(
 			continue;
 		}
 		let activatedAt = entry.activated_at;
-		let { error, changed } = await clearRun(cwd, sessionId, skill, activatedAt, target.stateSha256);
+		let { error, changed } = await clearRun(
+			cwd,
+			sessionId,
+			skill,
+			activatedAt,
+			target.stateSha256,
+			target.planSha256,
+		);
 		for (let attempt = 0; changed && attempt < MAX_RESTAMPED_CLEARS; attempt++) {
 			// A delayed projection re-stamps the entry of the same run; its unchanged mode state proves it.
 			const restamped = await restampedActivation(cwd, sessionId, skill, activatedAt, target.stateSha256);
 			if (!restamped) break;
 			activatedAt = restamped;
-			({ error, changed } = await clearRun(cwd, sessionId, skill, activatedAt, target.stateSha256));
+			({ error, changed } = await clearRun(
+				cwd,
+				sessionId,
+				skill,
+				activatedAt,
+				target.stateSha256,
+				target.planSha256,
+			));
 		}
 		if (changed) {
-			if (!(await stillLive(cwd, sessionId, skill))) {
+			if (!(await stillLive(cwd, sessionId, skill)) && !target.planSha256) {
 				// Closed by someone else between the check and the clear.
 				outcome.superseded.push({
 					skill,
@@ -540,6 +567,25 @@ export async function supersedeActiveWorkflows(
 			kind: "unconfirmed",
 		});
 	}
+	const planTarget = targets === "unknown" ? undefined : targets.find(target => target.planSha256);
+	if (planTarget?.planSha256 && planTarget.activatedAt && !live.some(entry => entry.skill === "ultragoal")) {
+		try {
+			if (await retireAlreadyClearedUltragoal(cwd, sessionId, planTarget.planSha256)) {
+				outcome.superseded.push({
+					skill: "ultragoal",
+					sessionId,
+					reason: `superseded by restart from audit ${sourceArtifact}`,
+				});
+			}
+		} catch (error) {
+			outcome.failed.push({
+				skill: "ultragoal",
+				sessionId,
+				error: error instanceof Error ? error.message : String(error),
+				kind: "close",
+			});
+		}
+	}
 	return outcome;
 }
 
@@ -560,8 +606,20 @@ async function clearRun(
 	skill: SupersededSkill,
 	activatedAt: string,
 	stateSha256: string,
+	planSha256?: string,
 ): Promise<{ error?: string; changed: boolean }> {
-	try {
+	const clear = async () => {
+		let beforeClear: (() => Promise<void>) | undefined;
+		if (skill === "ultragoal") {
+			const currentPlan = await modeStateDigest(getUltragoalPaths(cwd, sessionId).goalsPath);
+			if (currentPlan !== (planSha256 ?? ABSENT_MODE_STATE_DIGEST)) {
+				const plan = await readUltragoalPlan(cwd, sessionId);
+				if (!planSha256 || plan?.supersededPlanSha256 !== planSha256) {
+					return { changed: true, error: "the ultragoal plan changed since the restart began" };
+				}
+			}
+			if (planSha256) beforeClear = () => retireUltragoalPlan(cwd, sessionId, planSha256);
+		}
 		// Read before the recorded-clear check, so a write landing in between changes the digest.
 		const current = await modeStateDigest(modeStatePath(cwd, sessionId, skill));
 		const recorded = await clearAlreadyRecorded(cwd, sessionId, skill);
@@ -579,13 +637,49 @@ async function clearRun(
 			recorded ? current : stateSha256,
 		];
 		if (recorded) args.push("--force");
-		const result = await runNativeStateCommand(args, cwd);
+		const result = await runNativeStateCommand(args, cwd, { beforeClear });
 		const changed = result.status === STATE_CLEAR_PRECONDITION_FAILED_STATUS;
 		if (result.status === 0) return { changed };
 		return { changed, error: (result.stderr ?? "").trim() || `exit ${result.status}` };
+	};
+	try {
+		// The owner lock excludes create and reconcile, including publication of a stale
+		// active projection. Inside both clear guards, retire the plan before clearing it.
+		// With no plan directory there is no plan to retire; the lock would create one.
+		if (skill !== "ultragoal") return await clear();
+		return await withExistingUltragoalPlanOwnership(cwd, sessionId, async goalsPath =>
+			goalsPath === undefined && planSha256
+				? { changed: true, error: "the ultragoal plan changed since the restart began" }
+				: clear(),
+		);
 	} catch (caught) {
 		return { changed: false, error: caught instanceof Error ? caught.message : String(caught) };
 	}
+}
+
+/** Finish an intent whose projection was already cleared without retiring its exact plan. */
+async function retireAlreadyClearedUltragoal(cwd: string, sessionId: string, planSha256: string): Promise<boolean> {
+	return withExistingUltragoalPlanOwnership(cwd, sessionId, async goalsPath =>
+		goalsPath === undefined
+			? false
+			: withWorkflowStateLock(
+					modeStatePath(cwd, sessionId, "ultragoal"),
+					async () => {
+						const plan = await readUltragoalPlan(cwd, sessionId);
+						if (plan?.supersededPlanSha256 === planSha256) return true;
+						if ((await modeStateDigest(getUltragoalPaths(cwd, sessionId).goalsPath)) !== planSha256) return false;
+						if (
+							!(await clearAlreadyRecorded(cwd, sessionId, "ultragoal")) ||
+							(await stillLive(cwd, sessionId, "ultragoal"))
+						) {
+							return false;
+						}
+						await retireUltragoalPlan(cwd, sessionId, planSha256);
+						return true;
+					},
+					{ cwd },
+				),
+	);
 }
 
 /**
@@ -640,30 +734,15 @@ async function modeStateMayBeActive(cwd: string, sessionId: string, skill: Super
 	}
 }
 
-/**
- * Mode state digests, taken before the active entries are read: a run written in between then
- * pairs an old activation stamp with a newer digest only if its own stamp was lost, and otherwise
- * fails the activation check. A digest that cannot be read is left out, so that run is reported,
- * never cleared.
- */
-async function modeStateDigests(cwd: string, sessionId: string): Promise<Map<SupersededSkill, string>> {
-	const digests = new Map<SupersededSkill, string>();
-	for (const skill of SUPERSEDED_ON_RESTART) {
-		const digest = await modeStateDigest(modeStatePath(cwd, sessionId, skill)).catch(() => undefined);
-		if (digest) digests.set(skill, digest);
-	}
-	return digests;
-}
-
 function supersedeTargets(
 	live: readonly SkillActiveEntry[],
-	digests: ReadonlyMap<SupersededSkill, string>,
+	digests: Record<SupersededSkill, string | undefined>,
 ): SupersedeTarget[] {
 	const targets: SupersedeTarget[] = [];
 	for (const entry of live) {
 		if (!(SUPERSEDED_ON_RESTART as readonly string[]).includes(entry.skill)) continue;
 		const skill = entry.skill as SupersededSkill;
-		const stateSha256 = digests.get(skill);
+		const stateSha256 = digests[skill];
 		targets.push({
 			skill,
 			...(entry.activated_at ? { activatedAt: entry.activated_at } : {}),
@@ -729,18 +808,43 @@ export async function captureRestartTargets(
 	sessionId: string,
 ): Promise<SupersedeTarget[] | "unknown" | undefined> {
 	try {
-		const digests = await modeStateDigests(cwd, sessionId);
-		const read = await readVisibleSkillActiveStateWithStatus(cwd, sessionId);
-		if (read.status === "failed") return "unknown";
-		const targets = read.status === "absent" ? [] : supersedeTargets(listActiveSkills(read.state), digests);
+		// Read digests before the activation stamps so a concurrent write fails the clear's compare guards.
+		// Unreadable digests are left out: they can be reported, never cleared.
+		const ralplanSha256 = await modeStateDigest(modeStatePath(cwd, sessionId, "ralplan")).catch(() => undefined);
+		const captureUltragoal = async (goalsPath: string | undefined) => {
+			// An absent plan directory is a snapshot: a plan created afterwards is a later run.
+			const planSha256 =
+				goalsPath === undefined ? undefined : await modeStateDigest(goalsPath).catch(() => undefined);
+			const ultragoalSha256 = await modeStateDigest(modeStatePath(cwd, sessionId, "ultragoal")).catch(
+				() => undefined,
+			);
+			const read = await readVisibleSkillActiveStateWithStatus(cwd, sessionId);
+			const live = listActiveSkills(read.state);
+			const unprojected =
+				read.status !== "failed" &&
+				!live.some(entry => entry.skill === "ultragoal") &&
+				(await modeStateMayBeActive(cwd, sessionId, "ultragoal"));
+			return { status: read.status, live, planSha256, ultragoalSha256, unprojected };
+		};
+		// A reconciliation already holding the plan must finish publishing before we capture its digest.
+		const { status, live, planSha256, ultragoalSha256, unprojected } = await withExistingUltragoalPlanOwnership(
+			cwd,
+			sessionId,
+			captureUltragoal,
+		);
+		if (status === "failed") return "unknown";
+		const digests = { ralplan: ralplanSha256, ultragoal: ultragoalSha256 };
+		const targets = supersedeTargets(live, digests);
 		// A workflow may persist its mode state and lose the best-effort projection that names the run.
 		for (const skill of SUPERSEDED_ON_RESTART) {
 			if (targets.some(target => target.skill === skill)) continue;
-			if (!(await modeStateMayBeActive(cwd, sessionId, skill))) continue;
-			const stateSha256 = digests.get(skill);
+			if (!(skill === "ultragoal" ? unprojected : await modeStateMayBeActive(cwd, sessionId, skill))) continue;
+			const stateSha256 = digests[skill];
 			targets.push({ skill, ...(stateSha256 ? { stateSha256 } : {}), unprojected: true });
 		}
-		if (read.status === "absent" && targets.length === 0) return undefined;
+		const ultragoal = targets.find(target => target.skill === "ultragoal");
+		if (ultragoal && planSha256 && planSha256 !== ABSENT_MODE_STATE_DIGEST) ultragoal.planSha256 = planSha256;
+		if (status === "absent" && targets.length === 0) return undefined;
 		return targets;
 	} catch {
 		return "unknown";
@@ -928,9 +1032,15 @@ export async function seedIsDurable(
 
 /** One line for a run a cleanup could not close or confirm closed, with how to close it. */
 export function renderSupersedeFailure(failure: SupersedeFailure): string {
+	const description = `Could not close live ${failure.skill} run of session ${failure.sessionId}: ${failure.error}.`;
+	if (failure.skill === "ultragoal") {
+		return failure.kind === "close"
+			? `${description} Reopen either session to retry retirement; clearing the workflow projection alone does not retire its plan.`
+			: `${description} Check whether the run belongs to the old session before resuming it.`;
+	}
 	// An unconfirmed run may be a newer one, so only a failed close of the superseded run suggests `--force`.
 	const clear = `gjc state clear --mode ${failure.skill} --session-id ${failure.sessionId}${failure.kind === "close" ? " --force" : ""}`;
-	return `Could not close live ${failure.skill} run of session ${failure.sessionId}: ${failure.error}. ${failure.kind === "close" ? `Close it with \`${clear}\` if it is stale.` : `Check it first, and close it with \`${clear}\` only if it is the superseded run.`}`;
+	return `${description} ${failure.kind === "close" ? `Close it with \`${clear}\` if it is stale.` : `Check it first, and close it with \`${clear}\` only if it is the superseded run.`}`;
 }
 
 /** Warning for a reopened session whose recovered restart cleanup left runs open or unconfirmed. */

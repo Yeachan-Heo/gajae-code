@@ -7,7 +7,6 @@ import * as path from "node:path";
 import type { AgentMessage } from "@gajae-code/agent-core";
 import {
 	annotateArtifactPathExistence,
-	assertLocalGitMetadata,
 	assertNestedGitStaysLocal,
 	type BuildEvidenceBundleInput,
 	buildEvidenceBundle,
@@ -1237,22 +1236,22 @@ describe("fresh-audit evidence bundle", () => {
 		},
 	);
 
-	describe("git metadata that leads to a network share", () => {
-		/** Each case must fail closed before the repository is resolved, without touching the share. */
-		async function refused(dir: string, reason = "network or device path"): Promise<void> {
+	describe("git metadata preflight", () => {
+		/** Each case must fail closed before the repository is resolved, without touching any share. */
+		async function refused(dir: string, reason = "network or device path", untouched = ["attacker"]): Promise<void> {
 			const lstat = vi.spyOn(fsPromises, "lstat");
 			const stat = vi.spyOn(fsPromises, "stat");
 			const readFile = vi.spyOn(fsPromises, "readFile");
 			const readdir = vi.spyOn(fsPromises, "readdir");
 			const resolve = vi.spyOn(gitModule.repo, "resolve");
-			const head = vi.spyOn(gitModule.head, "resolve");
+			const head = vi.spyOn(gitModule.head, "sha");
 			const status = vi.spyOn(gitModule, "status");
 			const diff = vi.spyOn(gitModule, "diff");
 			try {
 				const state = await collectWorkspaceState(dir);
 				expect(state).toEqual({ kind: "git_error", message: expect.stringContaining(reason) });
 				for (const spy of [resolve, head, status, diff]) expect(spy).not.toHaveBeenCalled();
-				for (const spy of [lstat, stat, readFile, readdir]) expect(statCallsUnder(spy, ["attacker"])).toEqual([]);
+				for (const spy of [lstat, stat, readFile, readdir]) expect(statCallsUnder(spy, untouched)).toEqual([]);
 			} finally {
 				vi.restoreAllMocks();
 			}
@@ -1318,7 +1317,7 @@ describe("fresh-audit evidence bundle", () => {
 				path.join(alternate, ".git", "objects", "info", "alternates"),
 				"# shared objects\n//attacker/share/objects\n",
 			);
-			await refused(alternate);
+			await refused(alternate, "uses git object alternates");
 
 			const index = repo();
 			fs.symlinkSync("//attacker/share/index", path.join(index, ".git", "index"));
@@ -1461,19 +1460,6 @@ describe("fresh-audit evidence bundle", () => {
 			await refused(logical);
 		});
 
-		it("refuses an object alternate whose packs or loose objects link to a share", async () => {
-			for (const link of [["pack"], ["ab", "cdef"]]) {
-				const dir = repo();
-				const store = fs.mkdtempSync(path.join(os.tmpdir(), "fresh-audit-gitmeta-alt-"));
-				tempDirs.push(store);
-				fs.mkdirSync(path.join(store, ...link.slice(0, -1)), { recursive: true });
-				fs.symlinkSync("//attacker/share/x", path.join(store, ...link));
-				fs.mkdirSync(path.join(dir, ".git", "objects", "info"), { recursive: true });
-				fs.writeFileSync(path.join(dir, ".git", "objects", "info", "alternates"), `${store}\n`);
-				await refused(dir);
-			}
-		});
-
 		it("refuses a nested repository in the working tree whose .git leads to a share", async () => {
 			// An untracked directory holding a gitdir file: git status probes it for a nested repository.
 			const pointer = repo();
@@ -1597,13 +1583,6 @@ describe("fresh-audit evidence bundle", () => {
 			const common = repo();
 			fs.writeFileSync(path.join(common, ".git", "commondir"), " common\n");
 			await refused(common, "starts or ends with whitespace");
-
-			for (const line of ["objects ", "   ", "objects\r"]) {
-				const alternate = repo();
-				fs.mkdirSync(path.join(alternate, ".git", "objects", "info"), { recursive: true });
-				fs.writeFileSync(path.join(alternate, ".git", "objects", "info", "alternates"), `${line}\n`);
-				await refused(alternate, "starts or ends with whitespace");
-			}
 		});
 
 		it("reads a repository whose metadata links stay local, including a link back up the git dir", async () => {
@@ -1631,7 +1610,7 @@ describe("fresh-audit evidence bundle", () => {
 			const quoted = repo();
 			fs.mkdirSync(path.join(quoted, ".git", "objects", "info"), { recursive: true });
 			fs.writeFileSync(path.join(quoted, ".git", "objects", "info", "alternates"), '"//attacker/share/objects"\n');
-			await refused(quoted);
+			await refused(quoted, "uses git object alternates");
 		});
 
 		it("reads a gitdir pointer with the resolver's grammar", async () => {
@@ -1664,35 +1643,73 @@ describe("fresh-audit evidence bundle", () => {
 			await refused(linked);
 		});
 
-		it("follows object alternates of an alternate", async () => {
-			const dir = repo();
-			const store = fs.mkdtempSync(path.join(os.tmpdir(), "fresh-audit-store-"));
-			tempDirs.push(store);
-			fs.mkdirSync(path.join(store, "info"), { recursive: true });
-			fs.writeFileSync(path.join(store, "info", "alternates"), "//attacker/share/objects\n");
-			fs.mkdirSync(path.join(dir, ".git", "objects", "info"), { recursive: true });
-			fs.writeFileSync(path.join(dir, ".git", "objects", "info", "alternates"), `${store}\n`);
-			await refused(dir);
+		it("refuses a real shared clone without opening the alternate store or collecting diff or status", async () => {
+			const sibling = repo();
+			commit(sibling);
+			const clone = `${sibling}-shared`;
+			tempDirs.push(clone);
+			gitIn(sibling, "clone", "--shared", "-q", sibling, clone);
+			await refused(clone, "uses git object alternates", [path.join(path.basename(sibling), ".git", "objects")]);
 		});
 
-		it("visits each alternate object store once, however often or circularly it is named", async () => {
+		it("reads a plain repository with an empty alternates file but refuses every nonempty file", async () => {
+			const dir = repo();
+			commit(dir);
+			fs.writeFileSync(path.join(dir, "a.txt"), "changed\n");
+			const alternates = path.join(dir, ".git", "objects", "info", "alternates");
+			fs.writeFileSync(alternates, "");
+			expect(await collectWorkspaceState(dir)).toMatchObject({
+				kind: "git",
+				status: expect.stringContaining(" M a.txt"),
+				diff: expect.stringContaining("+changed"),
+			});
+			for (const content of ["# comment only\n", " \n", ".\n"]) {
+				fs.writeFileSync(alternates, content);
+				await refused(dir, "uses git object alternates");
+			}
+		});
+
+		it("reads a regular index but refuses the same index symlinked outside the checkout", async () => {
+			const dir = repo();
+			commit(dir);
+			fs.writeFileSync(path.join(dir, "a.txt"), "regular index change\n");
+			expect(await collectWorkspaceState(dir)).toMatchObject({
+				kind: "git",
+				status: expect.stringContaining(" M a.txt"),
+				diff: expect.stringContaining("+regular index change"),
+			});
+			const index = path.join(dir, ".git", "index");
+			const external = `${dir}-index`;
+			tempDirs.push(external);
+			fs.renameSync(index, external);
+			fs.symlinkSync(external, index);
+			await refused(dir, "index is a link or not a regular file");
+		});
+
+		it("refuses a gitdir file naming a sibling repository even with core.worktree set back", async () => {
+			const sibling = repo();
+			commit(sibling);
+			const dir = fs.mkdtempSync(path.join(os.tmpdir(), "fresh-audit-gitmeta-pointer-"));
+			tempDirs.push(dir);
+			fs.writeFileSync(path.join(dir, ".git"), `gitdir: ${path.join(sibling, ".git")}\n`);
+			await refused(dir, "is not a submodule or linked worktree");
+			gitIn(sibling, "config", "core.worktree", dir);
+			await refused(dir, "is not a submodule or linked worktree");
+			fs.rmSync(path.join(dir, ".git"));
+			fs.symlinkSync(path.join(sibling, ".git"), path.join(dir, ".git"), "dir");
+			await refused(dir, "links to another git directory");
+		});
+
+		it("refuses symlinks in place of or inside the repository's object store", async () => {
+			const sibling = repo();
+			commit(sibling);
 			const dir = repo();
 			const objects = path.join(dir, ".git", "objects");
-			const store = fs.mkdtempSync(path.join(os.tmpdir(), "fresh-audit-store-"));
-			tempDirs.push(store);
-			fs.mkdirSync(path.join(store, "info"), { recursive: true });
-			fs.writeFileSync(path.join(store, "info", "alternates"), `${objects}\n`);
-			fs.mkdirSync(path.join(objects, "info"), { recursive: true });
-			const lines = [...Array.from({ length: 20 }, (_, i) => (i % 2 === 0 ? "." : "../objects")), store];
-			fs.writeFileSync(path.join(objects, "info", "alternates"), `${lines.join("\n")}\n`);
-			const readFile = vi.spyOn(fsPromises, "readFile");
-			try {
-				await assertLocalGitMetadata(dir);
-				const alternateReads = readFile.mock.calls.filter(([file]) => String(file).endsWith("alternates"));
-				expect(alternateReads).toHaveLength(2);
-			} finally {
-				vi.restoreAllMocks();
-			}
+			fs.symlinkSync(path.join(sibling, ".git", "objects", "pack"), path.join(objects, "ab"), "dir");
+			await refused(dir, "is a link in the git object store");
+			fs.rmSync(objects, { recursive: true });
+			fs.symlinkSync(path.join(sibling, ".git", "objects"), objects, "dir");
+			await refused(dir, "is a link or not a git object directory");
 		});
 
 		it("checks every .git up to the root, since discovery moves past one that does not resolve", async () => {
@@ -1706,24 +1723,236 @@ describe("fresh-audit evidence bundle", () => {
 			await refused(app);
 		});
 
-		it("still reads a linked worktree whose metadata is local", async () => {
-			const main = repo();
-			const run = (...args: string[]) => {
-				const result = Bun.spawnSync(["git", "-c", "user.email=t@example.com", "-c", "user.name=t", ...args], {
-					cwd: main,
-				});
-				if (result.exitCode !== 0) throw new Error(result.stderr.toString());
-			};
-			fs.writeFileSync(path.join(main, "a.txt"), "one\n");
-			run("add", ".");
-			run("commit", "-q", "-m", "init");
-			const worktree = path.join(path.dirname(main), `${path.basename(main)}-wt`);
+		function addWorktree(main: string): { worktree: string; gitDir: string } {
+			const worktree = `${main}-wt`;
 			tempDirs.push(worktree);
-			run("worktree", "add", "-q", worktree);
+			gitIn(main, "worktree", "add", "-q", worktree);
+			return { worktree, gitDir: gitIn(worktree, "rev-parse", "--absolute-git-dir").trim() };
+		}
+
+		it("reads a worktree of a .bare repository discovered through the project's .git file", async () => {
+			const source = repo();
+			commit(source);
+			const project = fs.mkdtempSync(path.join(os.tmpdir(), "fresh-audit-bare-project-"));
+			tempDirs.push(project);
+			gitIn(project, "clone", "--bare", "-q", source, ".bare");
+			fs.writeFileSync(path.join(project, ".git"), "gitdir: ./.bare\n");
+			const worktree = path.join(project, "main");
+			gitIn(project, "worktree", "add", "-q", "--detach", worktree);
+			fs.writeFileSync(path.join(worktree, "a.txt"), "bare-backed change\n");
+			const expected = {
+				kind: "git",
+				status: expect.stringContaining(" M a.txt"),
+				diff: expect.stringContaining("+bare-backed change"),
+			};
+			expect(await collectWorkspaceState(worktree)).toMatchObject(expected);
+			// An unused ancestor .git must not block discovery of the valid linked worktree.
+			fs.unlinkSync(path.join(project, ".git"));
+			fs.mkdirSync(path.join(project, ".git"));
+			expect(await collectWorkspaceState(worktree)).toMatchObject(expected);
+		});
+
+		it("reads a separate gitdir physically inside the checkout but refuses an external one", async () => {
+			const parent = fs.mkdtempSync(path.join(os.tmpdir(), "fresh-audit-separate-"));
+			tempDirs.push(parent);
+			for (const location of ["inside", "outside"]) {
+				const worktree = path.join(parent, location);
+				fs.mkdirSync(worktree);
+				const gitDir = path.join(location === "inside" ? worktree : parent, `${location}-metadata`);
+				gitIn(worktree, "init", "-q", "--separate-git-dir", gitDir);
+				commit(worktree);
+				fs.writeFileSync(path.join(worktree, "a.txt"), `${location} change\n`);
+				const state = await collectWorkspaceState(worktree);
+				if (location === "inside") {
+					expect(state).toMatchObject({
+						kind: "git",
+						status: expect.stringContaining(" M a.txt"),
+						diff: expect.stringContaining("+inside change"),
+					});
+					gitIn(worktree, "config", "core.worktree", parent);
+					await refused(worktree, "moves the working tree away from");
+				} else {
+					if (state.kind !== "git_error") throw new Error(`Expected git_error, got ${state.kind}`);
+					expect(state.message).toContain(".git names a gitdir outside");
+					expect(state.message).not.toContain(path.basename(gitDir));
+				}
+			}
+		});
+
+		it("collects status and diff for a linked worktree only with its own gitdir backlink", async () => {
+			const main = repo();
+			commit(main);
+			const { worktree, gitDir } = addWorktree(main);
 			fs.writeFileSync(path.join(worktree, "a.txt"), "two\n");
-			const state = await collectWorkspaceState(worktree);
-			expect(state.kind).toBe("git");
-			if (state.kind === "git") expect(state.diff).toContain("+two");
+			expect(await collectWorkspaceState(worktree)).toMatchObject({
+				kind: "git",
+				status: expect.stringContaining(" M a.txt"),
+				diff: expect.stringContaining("+two"),
+			});
+			const dotGit = path.join(worktree, ".git");
+			const other = fs.mkdtempSync(path.join(os.tmpdir(), "fresh-audit-gitmeta-copy-"));
+			tempDirs.push(other);
+			fs.copyFileSync(dotGit, path.join(other, ".git"));
+			await refused(other, "does not have a linked worktree back-reference");
+			fs.rmSync(path.join(gitDir, "gitdir"));
+			await refused(worktree, "does not have a linked worktree back-reference");
+		});
+
+		it("refuses a linked worktree whose commondir points at an unrelated repository", async () => {
+			const main = repo();
+			commit(main);
+			const { worktree, gitDir } = addWorktree(main);
+			const sibling = repo();
+			commit(sibling);
+			fs.writeFileSync(path.join(gitDir, "commondir"), `${path.join(sibling, ".git")}\n`);
+			await refused(worktree, "does not have a linked worktree back-reference");
+		});
+
+		it("refuses nonempty object alternates in either a worktree gitdir or its commondir", async () => {
+			const main = repo();
+			commit(main);
+			const { worktree, gitDir } = addWorktree(main);
+			for (const metadata of [gitDir, path.join(main, ".git")]) {
+				const info = path.join(metadata, "objects", "info");
+				fs.mkdirSync(info, { recursive: true });
+				const alternates = path.join(info, "alternates");
+				fs.writeFileSync(alternates, "../../../objects\n");
+				await refused(worktree, "uses git object alternates");
+				fs.rmSync(alternates);
+			}
+		});
+
+		it("refuses core.worktree redirects in both a linked worktree's config and common config", async () => {
+			const main = repo();
+			commit(main);
+			const { worktree } = addWorktree(main);
+			gitIn(main, "config", "extensions.worktreeConfig", "true");
+			gitIn(worktree, "config", "--worktree", "core.worktree", main);
+			await refused(worktree, "moves the working tree away from");
+			gitIn(worktree, "config", "--worktree", "--unset", "core.worktree");
+			gitIn(main, "config", "--local", "core.worktree", main);
+			await refused(worktree, "moves the working tree away from");
+		});
+
+		it("collects a real submodule checkout only with its own local core.worktree backlink", async () => {
+			const main = repo();
+			commit(main);
+			const source = repo();
+			commit(source);
+			const relative = path.join("nested", "sub");
+			gitIn(main, "-c", "protocol.file.allow=always", "submodule", "add", "-q", source, relative);
+			const submodule = path.join(main, relative);
+			fs.writeFileSync(path.join(submodule, "a.txt"), "module change\n");
+			expect(await collectWorkspaceState(submodule)).toMatchObject({
+				kind: "git",
+				status: expect.stringContaining(" M a.txt"),
+				diff: expect.stringContaining("+module change"),
+			});
+			gitIn(submodule, "config", "--local", "core.worktree", source);
+			await refused(submodule, "moves the working tree away from");
+			const moduleDir = path.join(main, ".git", "modules", relative);
+			gitIn(main, "config", "--file", path.join(moduleDir, "config"), "--unset", "core.worktree");
+			gitIn(main, "config", "--file", path.join(moduleDir, "config.worktree"), "core.worktree", submodule);
+			await refused(submodule, "has no core.worktree back-reference in its submodule config");
+		});
+
+		it("reads a sparse-checkout submodule only with the worktree config backlink", async () => {
+			const main = repo();
+			commit(main);
+			const source = repo();
+			commit(source);
+			const submodule = addSubmodule(main, source, "sub");
+			gitIn(submodule, "sparse-checkout", "set", "--cone", "x");
+			expect(gitIn(submodule, "config", "--local", "--bool", "--get", "extensions.worktreeConfig").trim()).toBe(
+				"true",
+			);
+			expect(gitIn(submodule, "config", "--worktree", "--get", "core.worktree").trim()).not.toBe("");
+			fs.writeFileSync(path.join(submodule, "a.txt"), "sparse change\n");
+			expect(await collectWorkspaceState(submodule)).toMatchObject({
+				kind: "git",
+				status: expect.stringContaining(" M a.txt"),
+				diff: expect.stringContaining("+sparse change"),
+			});
+			gitIn(submodule, "config", "--worktree", "core.worktree", source);
+			await refused(submodule, "moves the working tree away from");
+		});
+
+		function addSubmodule(main: string, source: string, relative: string): string {
+			gitIn(main, "-c", "protocol.file.allow=always", "submodule", "add", "-q", source, relative);
+			gitIn(main, "commit", "-q", "-m", `add ${relative}`);
+			return path.join(main, relative);
+		}
+
+		it("reads a nested submodule through an ancestor's gitdir file", async () => {
+			const leaf = repo();
+			commit(leaf);
+			const library = repo();
+			commit(library);
+			addSubmodule(library, leaf, "leaf");
+			const main = repo();
+			commit(main);
+			const sub = addSubmodule(main, library, "library");
+			gitIn(main, "-c", "protocol.file.allow=always", "submodule", "update", "--init", "--recursive");
+			const nested = path.join(sub, "leaf");
+			fs.writeFileSync(path.join(nested, "a.txt"), "nested change\n");
+			expect(await collectWorkspaceState(nested)).toMatchObject({
+				kind: "git",
+				status: expect.stringContaining(" M a.txt"),
+				diff: expect.stringContaining("+nested change"),
+			});
+		});
+
+		it("reads a submodule materialized by clone --recurse-submodules", async () => {
+			const source = repo();
+			commit(source);
+			const main = repo();
+			commit(main);
+			addSubmodule(main, source, "sub");
+			const clone = `${main}-recursive`;
+			tempDirs.push(clone);
+			gitIn(main, "-c", "protocol.file.allow=always", "clone", "-q", "--recurse-submodules", main, clone);
+			const submodule = path.join(clone, "sub");
+			fs.writeFileSync(path.join(submodule, "a.txt"), "recursive clone change\n");
+			expect(await collectWorkspaceState(submodule)).toMatchObject({
+				kind: "git",
+				status: expect.stringContaining(" M a.txt"),
+				diff: expect.stringContaining("+recursive clone change"),
+			});
+		});
+
+		const [, gitMajor = "0", gitMinor = "0"] =
+			/git version (\d+)\.(\d+)/.exec(gitIn(process.cwd(), "--version")) ?? [];
+		it.skipIf(Number(gitMajor) < 2 || (Number(gitMajor) === 2 && Number(gitMinor) < 48))(
+			"reads a linked worktree created with --relative-paths",
+			async () => {
+				const main = repo();
+				commit(main);
+				const worktree = `${main}-relative`;
+				tempDirs.push(worktree);
+				gitIn(main, "worktree", "add", "-q", "--relative-paths", worktree);
+				expect(fs.readFileSync(path.join(worktree, ".git"), "utf8")).toMatch(/^gitdir: \.\.[/\\]/);
+				fs.writeFileSync(path.join(worktree, "a.txt"), "relative change\n");
+				expect(await collectWorkspaceState(worktree)).toMatchObject({
+					kind: "git",
+					status: expect.stringContaining(" M a.txt"),
+					diff: expect.stringContaining("+relative change"),
+				});
+			},
+		);
+
+		it("reads a linked worktree after git worktree move updates its backlink", async () => {
+			const main = repo();
+			commit(main);
+			const { worktree } = addWorktree(main);
+			const moved = `${worktree}-moved`;
+			tempDirs.push(moved);
+			gitIn(main, "worktree", "move", worktree, moved);
+			fs.writeFileSync(path.join(moved, "a.txt"), "moved change\n");
+			expect(await collectWorkspaceState(moved)).toMatchObject({
+				kind: "git",
+				status: expect.stringContaining(" M a.txt"),
+				diff: expect.stringContaining("+moved change"),
+			});
 		});
 
 		function gitIn(dir: string, ...args: string[]): string {
@@ -1775,14 +2004,6 @@ describe("fresh-audit evidence bundle", () => {
 			const share = repo();
 			gitIn(share, "config", "core.worktree", "//attacker/share/tree");
 			await refused(share);
-
-			// Relative to the linked metadata directory, `..` is another directory: either reading is refused.
-			const linked = fs.mkdtempSync(path.join(os.tmpdir(), "fresh-audit-gitlink-"));
-			tempDirs.push(linked);
-			const store = repo();
-			fs.symlinkSync(path.join(store, ".git"), path.join(linked, ".git"));
-			gitIn(store, "config", "core.worktree", "..");
-			await refused(linked, "moves the working tree away from");
 		});
 
 		it("refuses a configured attributes or excludes file on a share", async () => {
@@ -1974,8 +2195,99 @@ describe("fresh-audit evidence bundle", () => {
 				gitIn(dir, "config", "include.path", "unverified.cfg");
 				const spawn = vi.spyOn(Bun, "spawn");
 				try {
-					expect(await collectWorkspaceState(dir)).toEqual({ kind: "not_git" });
+					expect(await collectWorkspaceState(dir)).toMatchObject({
+						kind: "git_error",
+						message: expect.stringContaining("looks like an implicit bare git repository"),
+					});
 					expect(spawn).not.toHaveBeenCalled();
+				} finally {
+					spawn.mockRestore();
+				}
+			});
+
+			it("refuses a normal clone's embedded bare repository before reading its metadata", async () => {
+				const source = repo();
+				commit(source);
+				const clone = `${source}-ordinary-clone`;
+				tempDirs.push(clone);
+				gitIn(source, "clone", "-q", source, clone);
+				const embedded = path.join(clone, "embedded");
+				gitIn(clone, "init", "-q", "--bare", embedded);
+				gitIn(embedded, "config", "diff.orderFile", "unused-fixture-path");
+				const env = {
+					...process.env,
+					GIT_CONFIG_COUNT: "1",
+					GIT_CONFIG_KEY_0: "safe.bareRepository",
+					GIT_CONFIG_VALUE_0: "explicit",
+				};
+				const nativeStatus = Bun.spawnSync(["git", "rev-parse", "--absolute-git-dir"], { cwd: embedded, env });
+				expect(nativeStatus.stderr.toString()).toContain("safe.bareRepository is 'explicit'");
+				const nativeListing = Bun.spawnSync(["git", "config", "--get-regexp", "^diff\\.orderfile$"], {
+					cwd: embedded,
+					env,
+				});
+				expect(nativeListing.stdout.toString()).not.toContain("unused-fixture-path");
+				const spawn = vi.spyOn(Bun, "spawn");
+				try {
+					await refused(embedded, "looks like an implicit bare git repository", [
+						path.join(path.basename(source), ".git"),
+					]);
+					expect(spawn).not.toHaveBeenCalled();
+				} finally {
+					spawn.mockRestore();
+				}
+			});
+
+			it("refuses an empty or invalid .git directory instead of falling through to an ancestor checkout", async () => {
+				const main = repo();
+				commit(main);
+				const nested = path.join(main, "nested");
+				const gitDir = path.join(nested, ".git");
+				fs.mkdirSync(gitDir, { recursive: true });
+				const unchecked = [path.join(path.basename(main), ".git")];
+				await refused(nested, "is not valid git metadata", unchecked);
+				gitIn(nested, "init", "-q");
+				fs.writeFileSync(path.join(gitDir, "HEAD"), "not a Git HEAD\n");
+				await refused(nested, "is not valid git metadata", unchecked);
+			});
+
+			it("treats HEAD as git does when a vertical tab or form feed follows ref:", async () => {
+				const main = repo();
+				commit(main);
+				const nested = path.join(main, "nested");
+				fs.mkdirSync(nested);
+				gitIn(nested, "init", "-q");
+				const head = path.join(nested, ".git", "HEAD");
+				const unchecked = [path.join(path.basename(main), ".git")];
+				for (const space of ["\v", "\f"]) {
+					fs.writeFileSync(head, `ref:${space}refs/heads/main\n`);
+					// Git skips this .git and discovers the outer repository, so the audit must not treat it as valid.
+					expect(gitIn(nested, "rev-parse", "--absolute-git-dir").trim()).toBe(
+						fs.realpathSync(path.join(main, ".git")),
+					);
+					await refused(nested, "is not valid git metadata", unchecked);
+				}
+				for (const space of ["\t", " "]) {
+					fs.writeFileSync(head, `ref:${space}refs/heads/main\n`);
+					expect((await collectWorkspaceState(nested)).kind).toBe("git");
+				}
+			});
+
+			it("passes the explicit bare repository policy to each Git evidence command", async () => {
+				const dir = repo();
+				commit(dir);
+				const spawn = vi.spyOn(Bun, "spawn");
+				try {
+					expect(await collectWorkspaceState(dir)).toMatchObject({ kind: "git" });
+					const calls = spawn.mock.calls.filter(([args]) => Array.isArray(args) && args[0] === "git");
+					for (const command of ["--get-regexp", "status", "rev-parse", "diff"]) {
+						expect(calls.some(([args]) => Array.isArray(args) && args.includes(command))).toBe(true);
+					}
+					for (const call of calls) {
+						expect(call[1]).toMatchObject({
+							env: { GIT_CONFIG_KEY_0: "safe.bareRepository", GIT_CONFIG_VALUE_0: "explicit" },
+						});
+					}
 				} finally {
 					spawn.mockRestore();
 				}
@@ -2054,14 +2366,21 @@ describe("fresh-audit evidence bundle", () => {
 			if (state.kind === "git") expect(state.diff).toContain("+changed");
 			// The parent sees the submodule by recorded commit only, and its config holds no redirect.
 			expect((await collectWorkspaceState(parent)).kind).toBe("git");
+		});
 
-			// A worktree of the submodule: git ignores the shared config's core.worktree there.
-			const subWorktree = path.join(parent, "sub-wt");
-			gitIn(sub, "worktree", "add", "-q", subWorktree);
-			fs.writeFileSync(path.join(subWorktree, "lib.txt"), "in worktree\n");
-			const worktreeState = await collectWorkspaceState(subWorktree);
-			expect(worktreeState.kind).toBe("git");
-			if (worktreeState.kind === "git") expect(worktreeState.diff).toContain("+in worktree");
+		it("reads a linked worktree of a submodule without using the original checkout's core.worktree", async () => {
+			const library = repo();
+			commit(library);
+			const parent = repo();
+			commit(parent);
+			const sub = addSubmodule(parent, library, "sub");
+			const { worktree } = addWorktree(sub);
+			fs.writeFileSync(path.join(worktree, "a.txt"), "submodule worktree change\n");
+			expect(await collectWorkspaceState(worktree)).toMatchObject({
+				kind: "git",
+				status: expect.stringContaining(" M a.txt"),
+				diff: expect.stringContaining("+submodule worktree change"),
+			});
 		});
 	});
 
@@ -2083,14 +2402,14 @@ describe("fresh-audit evidence bundle", () => {
 		expect(leavesWorkspaceVolume("//host/share", "/home/u/repo", path.posix)).toBe(true);
 	});
 
-	it("requires a git that treats core.fsmonitor=false as disabled rather than a helper", () => {
-		for (const old of ["git version 2.35.1", "git version 2.32.0.windows.1", "git version 1.99.0", "not git"]) {
+	it("requires Git 2.38 with protected bare repository configuration", () => {
+		for (const old of ["git version 2.37.9", "git version 2.36.0.windows.1", "git version 1.99.0", "not git"]) {
 			expect(gitVersionAtLeastInertRead(old)).toBe(false);
 		}
 		for (const current of [
-			"git version 2.36.0",
+			"git version 2.38.0",
 			"git version 2.54.0",
-			"git version 2.36.0.windows.1",
+			"git version 2.38.0.windows.1",
 			"git version 3.0.0",
 		]) {
 			expect(gitVersionAtLeastInertRead(current)).toBe(true);

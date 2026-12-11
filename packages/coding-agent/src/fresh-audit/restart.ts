@@ -14,6 +14,7 @@
 import type { ImageContent } from "@gajae-code/ai/core";
 import { logger } from "@gajae-code/utils";
 import type { AgentSession } from "../session/agent-session";
+import type { SessionManager } from "../session/session-manager";
 import {
 	assertFreshAuditSessionIdentity,
 	captureFreshAuditSessionIdentity,
@@ -27,7 +28,6 @@ import {
 	extractEveryUserRequest,
 	extractUserRequests,
 	FRESH_AUDIT_ENTRY_TYPE,
-	FRESH_AUDIT_RESTART_MESSAGE_TYPE,
 	type FreshAuditEntryData,
 	type FreshAuditImageRef,
 	type FreshAuditUserRequest,
@@ -119,7 +119,7 @@ export function renderRestartSeed(
 		requests,
 		...(unverified > 0
 			? [
-					`Incomplete: ${unverified} earlier restart seed message(s) could not be verified, so the requests they carried are missing above and the first request listed may not be the original goal.`,
+					`Incomplete: ${unverified} earlier restart seed message(s) lacked verifiable provenance or appeared out of order, so the requests they carried are missing above and the first request listed may not be the original goal.`,
 				]
 			: []),
 		"",
@@ -381,124 +381,149 @@ async function restartFromAuditExclusive(
 	// Captured before the switch: a run started in the previous session from here on is never closed.
 	const targets = await captureRestartTargets(cwd, previousSessionId);
 	assertStillSource();
-	const switched = await session.newSession({ parentSession: previousSessionFile });
-	if (!switched) return undefined;
-
-	const successor = captureFreshAuditSessionIdentity(session);
-	const manager = session.sessionManager;
-	const generation = manager.getSessionIdentityGeneration();
-	const isStillSuccessor = () =>
-		session.sessionManager === manager &&
-		manager.getSessionId() === successor.sessionId &&
-		manager.getSessionFile() === successor.sessionFile &&
-		manager.getSessionIdentityGeneration() === generation;
-	const assertStillSuccessor = () => {
-		if (!isStillSuccessor()) {
-			throw new Error(`The session changed while restarting from audit (successor ${successor.sessionId}).`);
-		}
-	};
-	const assertCanSeedSuccessor = () => {
-		assertStillSuccessor();
-		if (session.isStreaming) {
-			throw new Error("A response started streaming in the successor before it could be seeded.");
-		}
-	};
-	const seed = {
-		sourceSessionId: previousSessionId,
-		sourceArtifact,
-		successorSessionId: successor.sessionId,
-		successorSessionFile: successor.sessionFile,
-		seedId: newRestartSeedId(),
-	};
-	let artifact = "";
-	let intent: FreshAuditRestartCleanupIntent | undefined;
-	// Once the seed is handed to the session it may reach disk even if a later step throws.
-	let seedSubmitted = false;
-	try {
-		assertCanSeedSuccessor();
-		// Recorded before the seed: it commits with the seed, so a crash from here on cannot strand the old runs.
-		if (targets !== undefined) intent = await prepareRestartCleanup({ cwd, ...seed, runs: targets });
-		assertCanSeedSuccessor();
-		// Same bytes, so the record and its bundle hash stay verifiable in the new session.
-		artifact = await persistFreshAuditRecord(session, record, {
-			identity: successor,
-			copiedFrom: { sessionId: previousSessionId, artifact: sourceArtifact },
-			assertCurrent: assertCanSeedSuccessor,
-		});
-		assertCanSeedSuccessor();
-		const { userRequests, attachments } = await copyRequestImages(
-			session,
-			record,
-			payloads,
-			verbatim,
-			assertCanSeedSuccessor,
-		);
-		assertCanSeedSuccessor();
-		const details: FreshAuditRestartDetails = {
-			seedId: seed.seedId,
-			sourceSessionId: previousSessionId,
-			sourceArtifact,
-			artifact,
-			bundleHash: record.bundleHash,
-			evidenceHash: record.evidenceHash,
-			verdict: record.verdict.verdict,
-			userRequests,
-			...(record.bundle.userRequests.unverifiedSeeds
-				? { unverifiedSeeds: record.bundle.userRequests.unverifiedSeeds }
-				: {}),
-			...(record.bundle.userRequests.omitted > 0 ? { omittedRequests: record.bundle.userRequests.omitted } : {}),
-		};
-		const text = renderRestartSeed(record, artifact, userRequests);
-		await recordRestartSeedProvenance(cwd, details, successor.sessionId);
-		// Next-turn delivery only appends immediately if the captured successor is still idle.
-		assertCanSeedSuccessor();
-		seedSubmitted = true;
-		await session.sendCustomMessage(
-			{
-				customType: FRESH_AUDIT_RESTART_MESSAGE_TYPE,
-				content: attachments.length > 0 ? [{ type: "text", text }, ...attachments] : text,
-				display: true,
-				details,
-				attribution: "user",
+	let seeded:
+		| {
+				sessionId: string;
+				manager: SessionManager;
+				assertStillSuccessor: () => void;
+				artifact: string;
+				intent: FreshAuditRestartCleanupIntent | undefined;
+		  }
+		| undefined;
+	let recoverFailedSeed: (() => Promise<never>) | undefined;
+	const switched = await session
+		.newSession({
+			parentSession: previousSessionFile,
+			seedFromAudit: async sendSeed => {
+				const successor = captureFreshAuditSessionIdentity(session);
+				const manager = session.sessionManager;
+				const generation = manager.getSessionIdentityGeneration();
+				const isStillSuccessor = () =>
+					session.sessionManager === manager &&
+					manager.getSessionId() === successor.sessionId &&
+					manager.getSessionFile() === successor.sessionFile &&
+					manager.getSessionIdentityGeneration() === generation;
+				const assertStillSuccessor = () => {
+					if (!isStillSuccessor()) {
+						throw new Error(
+							`The session changed while restarting from audit (successor ${successor.sessionId}).`,
+						);
+					}
+				};
+				const assertCanSeedSuccessor = () => {
+					assertStillSuccessor();
+					if (session.isStreaming) {
+						throw new Error("A response started streaming in the successor before it could be seeded.");
+					}
+				};
+				const seed = {
+					sourceSessionId: previousSessionId,
+					sourceArtifact,
+					successorSessionId: successor.sessionId,
+					successorSessionFile: successor.sessionFile,
+					seedId: newRestartSeedId(),
+				};
+				let artifact = "";
+				let intent: FreshAuditRestartCleanupIntent | undefined;
+				// Once the seed is handed to the session it may reach disk even if a later step throws.
+				let seedSubmitted = false;
+				try {
+					assertCanSeedSuccessor();
+					// Record the cleanup before the seed, so a crash cannot strand the old runs.
+					if (targets !== undefined) intent = await prepareRestartCleanup({ cwd, ...seed, runs: targets });
+					assertCanSeedSuccessor();
+					// Same bytes, so the record and its bundle hash stay verifiable in the new session.
+					artifact = await persistFreshAuditRecord(session, record, {
+						identity: successor,
+						copiedFrom: { sessionId: previousSessionId, artifact: sourceArtifact },
+						assertCurrent: assertCanSeedSuccessor,
+					});
+					assertCanSeedSuccessor();
+					const { userRequests, attachments } = await copyRequestImages(
+						session,
+						record,
+						payloads,
+						verbatim,
+						assertCanSeedSuccessor,
+					);
+					assertCanSeedSuccessor();
+					const details: FreshAuditRestartDetails = {
+						seedId: seed.seedId,
+						sourceSessionId: previousSessionId,
+						sourceArtifact,
+						artifact,
+						bundleHash: record.bundleHash,
+						evidenceHash: record.evidenceHash,
+						verdict: record.verdict.verdict,
+						userRequests,
+						...(record.bundle.userRequests.unverifiedSeeds
+							? { unverifiedSeeds: record.bundle.userRequests.unverifiedSeeds }
+							: {}),
+						...(record.bundle.userRequests.omitted > 0
+							? { omittedRequests: record.bundle.userRequests.omitted }
+							: {}),
+					};
+					const text = renderRestartSeed(record, artifact, userRequests);
+					await recordRestartSeedProvenance(cwd, details, successor.sessionId);
+					assertCanSeedSuccessor();
+					seedSubmitted = true;
+					await sendSeed({
+						content: attachments.length > 0 ? [{ type: "text", text }, ...attachments] : text,
+						details,
+					});
+					assertStillSuccessor();
+					await manager.ensureOnDisk();
+					assertStillSuccessor();
+					await manager.flush();
+				} catch (error) {
+					const message = error instanceof Error ? error.message : String(error);
+					const committed = seedSubmitted && (await seedIsDurable(seed).catch(() => false));
+					if (!committed) {
+						// Rollback is itself a session transition, so run it after newSession releases the fence.
+						recoverFailedSeed = async () => {
+							const where = !isStillSuccessor()
+								? "The current session was left open."
+								: session.isStreaming
+									? "The successor was left open to avoid interrupting the response."
+									: await returnToPreviousSession(session, previousSessionFile);
+							// Withdraw only when the seed can no longer commit.
+							let pending = "";
+							if (intent) {
+								const closed = durableSessionId(session) === previousSessionId;
+								const neverCommits =
+									!seedSubmitted || (closed && !(await seedIsDurable(intent).catch(() => true)));
+								if (neverCommits) await abandonRestartCleanup(cwd, intent).catch(() => {});
+								else
+									pending = ` The seed may still have reached session ${intent.successorSessionId}; if it did, the previous session's ${restartTargetsLabel(intent)} are closed when either session is next opened, or reported if they changed.`;
+							}
+							throw new Error(
+								`Restart from audit could not seed the new session (${message}). ${where}${pending}`,
+							);
+						};
+						throw error;
+					}
+					assertStillSuccessor();
+					logger.warn("Restart from audit seed persisted despite an error; finishing the restart", {
+						error: message,
+					});
+				}
+				assertStillSuccessor();
+				if (!(await seedIsDurable(seed))) {
+					throw new Error(
+						`Restart seed is not on disk in session ${successor.sessionId}; previous workflows were not closed.`,
+					);
+				}
+				assertStillSuccessor();
+				seeded = { sessionId: successor.sessionId, manager, assertStillSuccessor, artifact, intent };
 			},
-			{ deliverAs: "nextTurn" },
-		);
-		// The seed must be on disk before any previous-session workflow is retired.
-		assertStillSuccessor();
-		await manager.ensureOnDisk();
-		assertStillSuccessor();
-		await manager.flush();
-	} catch (error) {
-		const message = error instanceof Error ? error.message : String(error);
-		const committed = seedSubmitted && (await seedIsDurable(seed).catch(() => false));
-		if (!committed) {
-			const where = !isStillSuccessor()
-				? "The current session was left open."
-				: session.isStreaming
-					? "The successor was left open to avoid interrupting the response."
-					: await returnToPreviousSession(session, previousSessionFile);
-			// The intent is withdrawn only when the seed can no longer commit: it was never handed to the
-			// session, or the new session is closed and its transcript does not hold it.
-			let pending = "";
-			if (intent) {
-				const closed = durableSessionId(session) === previousSessionId;
-				const neverCommits = !seedSubmitted || (closed && !(await seedIsDurable(intent).catch(() => true)));
-				if (neverCommits) await abandonRestartCleanup(cwd, intent).catch(() => {});
-				else
-					pending = ` The seed may still have reached session ${intent.successorSessionId}; if it did, the previous session's ${restartTargetsLabel(intent)} are closed when either session is next opened, or reported if they changed.`;
-			}
-			throw new Error(`Restart from audit could not seed the new session (${message}). ${where}${pending}`);
-		}
-		// The seed is on disk despite the error: the restart committed, so finish it.
-		assertStillSuccessor();
-		logger.warn("Restart from audit seed persisted despite an error; finishing the restart", { error: message });
-	}
-	assertStillSuccessor();
-	if (!(await seedIsDurable(seed))) {
-		throw new Error(
-			`Restart seed is not on disk in session ${successor.sessionId}; previous workflows were not closed.`,
-		);
-	}
+		})
+		.catch(error => {
+			if (recoverFailedSeed) return recoverFailedSeed();
+			throw error;
+		});
+	if (!switched) return undefined;
+	if (!seeded) throw new Error("The new session did not seed the restart from audit.");
+	const { sessionId, manager, assertStillSuccessor, artifact, intent } = seeded;
 	assertStillSuccessor();
 
 	// A run left open or unconfirmed is reported in the successor transcript before the intent
@@ -523,7 +548,7 @@ async function restartFromAuditExclusive(
 		assertStillSuccessor();
 	};
 	const outcome: SupersedeOutcome = intent
-		? (await completeRestartCleanup(cwd, intent, successor.sessionId, { onUnresolved: warn })).outcome
+		? (await completeRestartCleanup(cwd, intent, sessionId, { onUnresolved: warn })).outcome
 		: { superseded: [], failed: [] };
 	// A cleanup receipt belongs only to the successor that seeded it.
 	assertStillSuccessor();
@@ -531,7 +556,7 @@ async function restartFromAuditExclusive(
 	manager.appendCustomEntry(FRESH_AUDIT_RESTART_CLEANUP_ENTRY_TYPE, cleanup);
 	await manager.flush();
 	assertStillSuccessor();
-	return { previousSessionId, sessionId: successor.sessionId, artifact, sourceArtifact, ...outcome };
+	return { previousSessionId, sessionId, artifact, sourceArtifact, ...outcome };
 }
 
 /**

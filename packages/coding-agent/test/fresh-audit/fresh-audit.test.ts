@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, setDefaultTimeout, vi } from "bun:test";
 import { randomBytes } from "node:crypto";
 import * as fs from "node:fs";
+import * as fsPromises from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { Agent } from "@gajae-code/agent-core";
@@ -8,6 +9,7 @@ import { registerCustomApi, unregisterCustomApis } from "@gajae-code/ai";
 import type { AssistantMessage, ImageContent } from "@gajae-code/ai/core";
 import { createMockModel } from "@gajae-code/ai/providers/mock";
 import { TempDir } from "@gajae-code/utils";
+import * as fileLockModule from "../../src/config/file-lock";
 import { ModelRegistry } from "../../src/config/model-registry";
 import { Settings } from "../../src/config/settings";
 import type { ExtensionAPI, ToolCallEvent, ToolCallEventResult } from "../../src/extensibility/extensions/types";
@@ -58,10 +60,23 @@ import {
 import * as seedProvenanceModule from "../../src/fresh-audit/seed-provenance";
 import { isRecordedRestartSeed, newRestartSeedId } from "../../src/fresh-audit/seed-provenance";
 import { runNativeRalplanCommand } from "../../src/gjc-runtime/ralplan-runtime";
-import { modeStatePath, sessionStateDir } from "../../src/gjc-runtime/session-layout";
+import { modeStatePath, sessionStateDir, sessionUltragoalDir } from "../../src/gjc-runtime/session-layout";
 import * as stateRuntimeModule from "../../src/gjc-runtime/state-runtime";
 import { modeStateDigest, runNativeStateCommand } from "../../src/gjc-runtime/state-runtime";
 import * as stateWriterModule from "../../src/gjc-runtime/state-writer";
+import {
+	assertUltragoalDropAllowed,
+	isUltragoalAskBlocked,
+	isUltragoalPauseBlocked,
+	verifyUltragoalDurableCompletionState,
+} from "../../src/gjc-runtime/ultragoal-guard";
+import {
+	createUltragoalPlan,
+	getUltragoalStatus,
+	runNativeUltragoalCommand,
+} from "../../src/gjc-runtime/ultragoal-runtime";
+import { projectLatestRalplanRun, projectUltragoalRun } from "../../src/gjc-runtime/workflow-recovery-projection";
+import { ensureWorkflowSkillActivationSeed } from "../../src/hooks/skill-state";
 import { ArtifactProtocolHandler } from "../../src/internal-urls/artifact-protocol";
 import type { InternalUrl } from "../../src/internal-urls/types";
 import { buildMemoryToolDeveloperInstructions, getMemoryRoot } from "../../src/memories";
@@ -96,6 +111,7 @@ import { discoverAgents, getAgent } from "../../src/task/discovery";
 import type { ExecutorOptions } from "../../src/task/executor";
 import * as executorModule from "../../src/task/executor";
 import type { AgentDefinition, SingleResult } from "../../src/task/types";
+import { AskTool } from "../../src/tools/ask";
 import { EventBus } from "../../src/utils/event-bus";
 import { loadTestTheme } from "../helpers/test-theme";
 import { createTestSession, type TestSessionContext, userMsg } from "../utilities";
@@ -1175,14 +1191,16 @@ describe("/fresh-audit runtime", () => {
 			unverifiedSeeds: 1,
 		});
 		expect(renderFreshAuditMarkdown(again)).toContain("Incomplete: 1 restart seed message(s)");
-		expect(calls[0].task).toContain("1 restart seed message(s) whose provenance could not be verified");
+		expect(calls[0].task).toContain(
+			"1 restart seed message(s) that lacked verifiable provenance or appeared out of order",
+		);
 
 		// Restarting from that incomplete audit carries the gap: the new seed says so, and audits there still report it.
 		const hop = await restartFromAudit(ctx.session, again.record, again.artifact);
 		if (!hop) throw new Error("unreachable");
 		const [hopSeed] = ctx.session.agent.state.messages as CustomMessage[];
 		expect(hopSeed.content as string).toContain(
-			"Incomplete: 1 earlier restart seed message(s) could not be verified",
+			"Incomplete: 1 earlier restart seed message(s) lacked verifiable provenance or appeared out of order",
 		);
 		expect((hopSeed.details as { unverifiedSeeds?: number }).unverifiedSeeds).toBe(1);
 		const later = await runFreshAudit(ctx.session, {
@@ -1420,16 +1438,22 @@ describe("/fresh-audit runtime", () => {
 			cwd,
 		);
 		expect(write.status).toBe(0);
-		const newSession = vi.spyOn(ctx.session, "newSession").mockResolvedValue(false);
+		const file = ctx.session.sessionFile;
+		if (!file) throw new Error("source session file missing");
+		await ctx.session.dispose();
+		const cancel = vi.fn(() => ({ cancel: true }));
+		const opened = await reopenSession(file, cwd, [api => api.on("session_before_switch", cancel)]);
 		try {
-			expect(await restartFromAuditArtifact(ctx.session, audit.artifact)).toBeUndefined();
+			expect(await restartFromAuditArtifact(opened.session, audit.artifact)).toBeUndefined();
+			expect(cancel).toHaveBeenCalledTimes(1);
+			expect(opened.session.sessionId).toBe(sessionId);
+			expect(listActiveSkills(await readVisibleSkillActiveState(cwd, sessionId)).map(entry => entry.skill)).toEqual([
+				"ralplan",
+			]);
+			expect(fs.existsSync(sessionUltragoalDir(cwd, sessionId))).toBe(false);
 		} finally {
-			newSession.mockRestore();
+			await opened.close();
 		}
-		expect(ctx.session.sessionId).toBe(sessionId);
-		expect(listActiveSkills(await readVisibleSkillActiveState(cwd, sessionId)).map(entry => entry.skill)).toEqual([
-			"ralplan",
-		]);
 	});
 
 	it("restarts from the latest recorded audit when no artifact is given, and refuses without one", async () => {
@@ -1516,6 +1540,7 @@ function yieldingChildSession(
 async function reopenSession(
 	file: string,
 	cwd: string,
+	extensions: CreateAgentSessionOptions["extensions"] = [],
 ): Promise<{ session: AgentSession; close: () => Promise<void> }> {
 	const authStorage = await AuthStorage.create(path.join(cwd, `reopen-${path.basename(file)}.db`));
 	const { session } = await sdkModule.createAgentSession({
@@ -1530,7 +1555,7 @@ async function reopenSession(
 			"session.resumeModelBehavior": "useCurrentDefault",
 		}),
 		disableExtensionDiscovery: true,
-		extensions: [],
+		extensions,
 		toolNames: [],
 		workspaceTree: { rootPath: cwd, rendered: "", truncated: false, totalLines: 0, agentsMdFiles: [] },
 		skills: [],
@@ -1582,6 +1607,18 @@ function freshAuditCommandView(
 		reloadTodos: vi.fn(async () => {}),
 	};
 	return { ...ctxView, command: new CommandController(ctxView as unknown as InteractiveModeContext) };
+}
+
+function holdAfterProvenance() {
+	const entered = Promise.withResolvers<void>();
+	const proceed = Promise.withResolvers<void>();
+	const record = seedProvenanceModule.recordRestartSeedProvenance;
+	const spy = vi.spyOn(seedProvenanceModule, "recordRestartSeedProvenance").mockImplementation(async (...args) => {
+		await record(...args);
+		entered.resolve();
+		await proceed.promise;
+	});
+	return { entered: entered.promise, release: proceed.resolve, restore: () => spy.mockRestore() };
 }
 
 describe("restart successor and cleanup fences", () => {
@@ -1671,110 +1708,29 @@ describe("restart successor and cleanup fences", () => {
 		expect(customTypes).not.toContain(FRESH_AUDIT_RESTART_INTERRUPTED_MESSAGE_TYPE);
 	}
 
-	function holdAfterProvenance() {
-		const entered = Promise.withResolvers<void>();
-		const proceed = Promise.withResolvers<void>();
-		const record = seedProvenanceModule.recordRestartSeedProvenance;
-		vi.spyOn(seedProvenanceModule, "recordRestartSeedProvenance").mockImplementation(async (...args) => {
-			await record(...args);
-			entered.resolve();
-			await proceed.promise;
-		});
-		return { entered: entered.promise, release: proceed.resolve };
-	}
-
-	it("leaves a session selected after provenance unseeded and does not roll it back", async () => {
+	it("refuses another session transition while the restart seed is pending", async () => {
 		const hold = holdAfterProvenance();
 		const restart = restartFromAuditArtifact(own.session, artifact);
-		let unrelatedFile: string;
 		try {
 			await Promise.race([hold.entered, restart]);
+			const successorId = own.session.sessionId;
 			const pending = await soleRestartCleanupIntent(cwd, sourceId);
-			expect(pending).toMatchObject({ status: "pending", successorSessionId: own.session.sessionId });
-			expect(await own.session.newSession()).toBe(true);
-			const unrelatedId = own.session.sessionId;
-			expect(unrelatedId).not.toBe(pending?.successorSessionId);
+			expect(pending).toMatchObject({ status: "pending", successorSessionId: successorId });
+			await expect(own.session.newSession()).rejects.toThrow("while restart-from-audit is in progress");
+			await expect(own.session.switchSession(sourceFile)).rejects.toThrow(
+				"restart-from-audit transition is in progress",
+			);
+			expect(own.session.sessionId).toBe(successorId);
 			hold.release();
-			await expect(restart).rejects.toThrow("The session changed while restarting from audit");
-			expect(own.session.sessionId).toBe(unrelatedId);
-			assertNoRestartWrites(own.session);
-			if (!own.session.sessionFile) throw new Error("unrelated session file missing");
-			unrelatedFile = own.session.sessionFile;
-			await own.sessionManager.ensureOnDisk();
-			await own.sessionManager.flush();
+			expect(await restart).toMatchObject({ sessionId: successorId });
+			expect(await liveSkills()).toEqual([]);
 		} finally {
 			hold.release();
 			await Promise.allSettled([restart]);
 		}
-		expect(await liveSkills()).toEqual(["ralplan"]);
-		await own.session.dispose();
-		assertNoRestartWrites(await reopen(unrelatedFile));
-		await reopen(sourceFile);
-		expect(await soleRestartCleanupIntent(cwd, sourceId)).toBeUndefined();
-		expect(await liveSkills()).toEqual(["ralplan"]);
 	});
 
-	async function interruptWithStreamingTurn(hold: ReturnType<typeof holdAfterProvenance>): Promise<AgentSession> {
-		const providerEntered = Promise.withResolvers<void>();
-		const providerMayFinish = Promise.withResolvers<void>();
-		const mock = createMockModel({
-			handler: async () => {
-				providerEntered.resolve();
-				await providerMayFinish.promise;
-				return { content: ["The successor turn finished normally"] };
-			},
-		});
-		own.session.modelRegistry.authStorage.setRuntimeApiKey("anthropic", "fresh-audit-test-key");
-		own.session.agent.streamFn = mock.stream;
-		const restart = restartFromAuditArtifact(own.session, artifact);
-		let prompt: Promise<void> | undefined;
-		let successorFile: string;
-		try {
-			await Promise.race([hold.entered, restart]);
-			const successorId = own.session.sessionId;
-			if (!own.session.sessionFile) throw new Error("successor file missing");
-			successorFile = own.session.sessionFile;
-			expect(await soleRestartCleanupIntent(cwd, sourceId)).toMatchObject({
-				status: "pending",
-				successorSessionId: successorId,
-			});
-			prompt = own.session.prompt("Continue this separate turn");
-			await Promise.race([
-				providerEntered.promise,
-				prompt.then(() => {
-					throw new Error("turn returned before reaching the provider");
-				}),
-			]);
-			expect(own.session.isStreaming).toBe(true);
-			hold.release();
-			await expect(restart).rejects.toThrow("A response started streaming in the successor");
-			expect(own.session.sessionId).toBe(successorId);
-			expect(own.session.isStreaming).toBe(true);
-			providerMayFinish.resolve();
-			await prompt;
-			await own.session.waitForIdle();
-			assertNoRestartWrites(own.session);
-			await own.sessionManager.flush();
-			expect(await sessionFileText(successorFile)).toContain("The successor turn finished normally");
-		} finally {
-			providerMayFinish.resolve();
-			hold.release();
-			await Promise.allSettled([prompt, restart]);
-		}
-		await own.session.dispose();
-		const successor = await reopen(successorFile);
-		assertNoRestartWrites(successor);
-		await reopen(sourceFile);
-		expect(await soleRestartCleanupIntent(cwd, sourceId)).toBeUndefined();
-		expect(await liveSkills()).toEqual(["ralplan"]);
-		return successor;
-	}
-
-	it("refuses to seed a real turn started in the successor after provenance", async () => {
-		await interruptWithStreamingTurn(holdAfterProvenance());
-	});
-
-	it("does not publish the copied audit when a real turn starts during artifact reservation", async () => {
+	it("refuses external delivery during the successor's audit artifact reservation", async () => {
 		const entered = Promise.withResolvers<void>();
 		const proceed = Promise.withResolvers<void>();
 		const allocatePath = ArtifactManager.prototype.allocatePath;
@@ -1791,10 +1747,25 @@ describe("restart successor and cleanup fences", () => {
 			}
 			return reservation;
 		});
-		const successor = await interruptWithStreamingTurn({ entered: entered.promise, release: proceed.resolve });
-		expect(auditEntries(successor)).toEqual([]);
-		if (!reservedFile) throw new Error("the copied artifact was not reserved");
-		expect(fs.existsSync(reservedFile)).toBe(false);
+		const restart = restartFromAuditArtifact(own.session, artifact);
+		try {
+			await Promise.race([entered.promise, restart]);
+			await expect(
+				own.session.sendCustomMessage(
+					{ customType: "extension-notice", content: "Too early", display: true },
+					{ origin: "external" },
+				),
+			).rejects.toThrow("while restart-from-audit is in progress");
+			expect(auditEntries(own.session)).toEqual([]);
+			if (!reservedFile) throw new Error("the copied artifact was not reserved");
+			expect(fs.existsSync(reservedFile)).toBe(false);
+			proceed.resolve();
+			expect(await restart).toMatchObject({ sessionId: own.session.sessionId });
+			expect(auditEntries(own.session)).toHaveLength(1);
+		} finally {
+			proceed.resolve();
+			await Promise.allSettled([restart]);
+		}
 	});
 
 	it("keeps cleanup pending when a successful flush contains no durable seed", async () => {
@@ -3028,6 +2999,190 @@ describe("restart cleanup interrupted by a crash", () => {
 	}, 30_000);
 });
 
+describe("restart seed ordering", () => {
+	const runAudit = (session: AgentSession) =>
+		runFreshAudit(session, { runCritic: recordingRunner().runner, resolveCritic: async () => forkAllowedCritic() });
+
+	it("refuses an SDK prompt until the successor's first conversation entry is the durable restart seed", async () => {
+		const ctx = await createTestSession();
+		try {
+			const originalRequest = "Render the chart correctly";
+			ctx.sessionManager.appendMessage(userMsg(originalRequest));
+			const audit = await runAudit(ctx.session);
+			const sourceId = ctx.session.sessionId;
+			const hold = holdAfterProvenance();
+			const flushEntered = Promise.withResolvers<void>();
+			const releaseFlush = Promise.withResolvers<void>();
+			const flush = ctx.sessionManager.flush.bind(ctx.sessionManager);
+			const flushSpy = vi.spyOn(ctx.sessionManager, "flush").mockImplementation(async () => {
+				const seedAppended = ctx.sessionManager
+					.getBranch()
+					.some(entry => entry.type === "custom_message" && entry.customType === FRESH_AUDIT_RESTART_MESSAGE_TYPE);
+				if (ctx.session.sessionId !== sourceId && seedAppended) {
+					flushEntered.resolve();
+					await releaseFlush.promise;
+				}
+				await flush();
+			});
+			const restart = restartFromAuditArtifact(ctx.session, audit.artifact);
+			ctx.session.modelRegistry.authStorage.setRuntimeApiKey("anthropic", "fresh-audit-test-key");
+			const mock = createMockModel({ handler: () => ({ content: ["Chart inspected"] }) });
+			ctx.session.agent.streamFn = mock.stream;
+			try {
+				await Promise.race([hold.entered, restart]);
+				expect(ctx.session.sessionId).not.toBe(sourceId);
+				await expect(ctx.session.prompt("Prompt during provenance")).rejects.toThrow(
+					"Cannot submit work while restart-from-audit is in progress",
+				);
+				await expect(ctx.session.appendMessageForSession(userMsg("Direct user append"))).rejects.toThrow(
+					"Cannot submit work while restart-from-audit is in progress",
+				);
+				expect(() => ctx.session.appendMessageInBackground(userMsg("Background user append"))).toThrow(
+					"Cannot submit work while restart-from-audit is in progress",
+				);
+				const result = {
+					output: "done",
+					exitCode: 0,
+					cancelled: false,
+					truncated: false,
+					totalLines: 1,
+					totalBytes: 4,
+					outputLines: 1,
+					outputBytes: 4,
+				};
+				expect(() => ctx.session.recordBashResult("printf done", result)).toThrow(
+					"Cannot submit work while restart-from-audit is in progress",
+				);
+				expect(() =>
+					ctx.session.recordPythonResult("print('done')", {
+						...result,
+						displayOutputs: [],
+						stdinRequested: false,
+					}),
+				).toThrow("Cannot submit work while restart-from-audit is in progress");
+				hold.release();
+				await Promise.race([flushEntered.promise, restart]);
+				await expect(ctx.session.prompt("Prompt while the restart is flushing")).rejects.toThrow(
+					"Cannot submit work while restart-from-audit is in progress",
+				);
+				releaseFlush.resolve();
+				expect(await restart).toMatchObject({ sessionId: ctx.session.sessionId });
+			} finally {
+				hold.release();
+				releaseFlush.resolve();
+				await Promise.allSettled([restart]);
+				hold.restore();
+				flushSpy.mockRestore();
+			}
+			const successorFile = ctx.session.sessionFile;
+			if (!successorFile) throw new Error("successor file missing");
+			await ctx.session.prompt("Follow-up after the durable seed");
+			await ctx.session.dispose();
+			const resumed = await reopenSession(successorFile, ctx.sessionManager.getCwd());
+			try {
+				const first = resumed.session.sessionManager
+					.getBranch()
+					.find(entry => entry.type === "message" || entry.type === "custom_message");
+				expect(first).toMatchObject({ type: "custom_message", customType: FRESH_AUDIT_RESTART_MESSAGE_TYPE });
+				const next = await runAudit(resumed.session);
+				expect(next.record.bundle.userRequests).toEqual({
+					entries: [
+						{ index: 1, text: originalRequest, carried: true },
+						{ index: 2, text: "Follow-up after the durable seed" },
+					],
+					omitted: 0,
+				});
+			} finally {
+				await resumed.close();
+			}
+		} finally {
+			await ctx.cleanup();
+		}
+	});
+
+	it("refuses an IRC reply admitted before the switch but completed while the successor is seeding", async () => {
+		const ctx = await createTestSession();
+		const api = "fresh-audit-irc-reply-fixture";
+		try {
+			ctx.sessionManager.appendMessage(userMsg("Render the chart correctly"));
+			const audit = await runAudit(ctx.session);
+			const sourceId = ctx.session.sessionId;
+			const replyEntered = Promise.withResolvers<void>();
+			const releaseReply = Promise.withResolvers<void>();
+			ctx.session.modelRegistry.authStorage.setRuntimeApiKey("anthropic", "fresh-audit-test-key");
+			const model = createMockModel({
+				provider: "anthropic",
+				handler: async () => {
+					replyEntered.resolve();
+					await releaseReply.promise;
+					return { content: ["Late IRC reply"] };
+				},
+			});
+			registerCustomApi(api, model.stream, api);
+			ctx.session.agent.setModel({ ...model, api });
+			const hold = holdAfterProvenance();
+			const reply = ctx.session.respondAsBackground({ from: "test-peer", message: "Late IRC delivery" });
+			let restart: Promise<unknown> | undefined;
+			try {
+				await Promise.race([replyEntered.promise, reply]);
+				restart = restartFromAuditArtifact(ctx.session, audit.artifact);
+				await Promise.race([hold.entered, restart]);
+				expect(ctx.session.sessionId).not.toBe(sourceId);
+				releaseReply.resolve();
+				await expect(reply).rejects.toThrow("Cannot submit work while restart-from-audit is in progress");
+				hold.release();
+				expect(await restart).toMatchObject({ sessionId: ctx.session.sessionId });
+				expect(JSON.stringify(ctx.sessionManager.getBranch())).not.toContain("Late IRC");
+			} finally {
+				releaseReply.resolve();
+				hold.release();
+				await Promise.allSettled([reply, restart]);
+				hold.restore();
+			}
+		} finally {
+			unregisterCustomApis(api);
+			await ctx.cleanup();
+		}
+	});
+
+	it("reports a provenance-verified seed recorded after a conversation message as unverified", async () => {
+		const ctx = await createTestSession();
+		try {
+			const cwd = ctx.sessionManager.getCwd();
+			const details = {
+				seedId: newRestartSeedId(),
+				sourceSessionId: crypto.randomUUID(),
+				sourceArtifact: "artifact://1",
+				userRequests: [{ text: "Original request stranded by late seeding" }],
+				unverifiedSeeds: 3,
+				omittedRequests: 4,
+			};
+			ctx.sessionManager.appendMessage(userMsg("Request recorded before the late seed"));
+			await seedProvenanceModule.recordRestartSeedProvenance(cwd, details, ctx.session.sessionId);
+			await ctx.session.sendCustomMessage({
+				customType: FRESH_AUDIT_RESTART_MESSAGE_TYPE,
+				content: "Recorded but late restart seed",
+				display: true,
+				details,
+			});
+			await ctx.sessionManager.ensureOnDisk();
+			await ctx.sessionManager.flush();
+			expect(await isRecordedRestartSeed(cwd, details)).toBe(true);
+			const audit = await runAudit(ctx.session);
+			expect(audit.record.bundle.userRequests).toEqual({
+				entries: [{ index: 1, text: "Request recorded before the late seed" }],
+				omitted: 0,
+				unverifiedSeeds: 1,
+			});
+			expect(renderFreshAuditMarkdown(audit)).toContain(
+				"Incomplete: 1 restart seed message(s) lacked verifiable provenance or appeared out of order",
+			);
+		} finally {
+			await ctx.cleanup();
+		}
+	});
+});
+
 describe("supersedeActiveWorkflows", () => {
 	/** A ralplan run in `sessionId`, and the targets a restart captures for it. */
 	async function capturedRun(cwd: string, sessionId: string) {
@@ -4009,5 +4164,418 @@ describe("fresh-audit publication and sharing", () => {
 				.map(entry => entry.customType),
 		).toEqual([FRESH_AUDIT_RESTART_MESSAGE_TYPE]);
 		expect(mock.calls).toHaveLength(1);
+	});
+});
+
+describe("fresh audit workflow retirement", () => {
+	let ctx: TestSessionContext;
+	let cwd: string;
+	let sourceId: string;
+	let artifact: string;
+	let previousSessionId: string | undefined;
+	const reopened: Array<() => Promise<void>> = [];
+
+	beforeEach(async () => {
+		ctx = await createTestSession();
+		cwd = ctx.sessionManager.getCwd();
+		sourceId = ctx.session.sessionId;
+		previousSessionId = process.env.GJC_SESSION_ID;
+		process.env.GJC_SESSION_ID = sourceId;
+		ctx.sessionManager.appendMessage(userMsg("Make the export render the chart correctly"));
+		const audit = await runFreshAudit(ctx.session, {
+			runCritic: recordingRunner().runner,
+			resolveCritic: async () => forkAllowedCritic(),
+		});
+		artifact = audit.artifact;
+	}, SESSION_HOOK_TIMEOUT_MS);
+
+	afterEach(async () => {
+		vi.restoreAllMocks();
+		if (previousSessionId === undefined) delete process.env.GJC_SESSION_ID;
+		else process.env.GJC_SESSION_ID = previousSessionId;
+		for (const close of reopened.splice(0).reverse()) await close();
+		await ctx.cleanup();
+	}, SESSION_HOOK_TIMEOUT_MS);
+
+	const liveSkills = async () =>
+		listActiveSkills(await readVisibleSkillActiveState(cwd, sourceId)).map(entry => entry.skill);
+
+	async function createPlan(brief = "Render the chart and verify the exported image") {
+		const result = await runNativeUltragoalCommand(["create-goals", "--brief", brief], cwd);
+		expect(result.status, result.stderr).toBe(0);
+		expect(await liveSkills()).toEqual(["ultragoal"]);
+	}
+
+	async function expectStatus(status: string) {
+		const result = await runNativeUltragoalCommand(["status", "--json"], cwd);
+		expect(result.status, result.stderr).toBe(0);
+		expect(JSON.parse(result.stdout ?? "")).toMatchObject({ status });
+		const projected = await Bun.file(modeStatePath(cwd, sourceId, "ultragoal")).json();
+		expect(projected).toMatchObject({ status, active: status !== "superseded" });
+	}
+
+	async function reopenSuccessor() {
+		const file = ctx.session.sessionFile;
+		if (!file) throw new Error("successor session file missing");
+		await ctx.session.dispose();
+		const opened = await reopenSession(file, cwd);
+		reopened.push(opened.close);
+	}
+
+	async function expectNoUltragoalState() {
+		const ask = new AskTool({
+			cwd,
+			hasUI: false,
+			settings: Settings.isolated(),
+			getSessionId: () => sourceId,
+			getSessionFile: () => null,
+			getSessionSpawns: () => null,
+			getAskAnswerSource: () => ({ awaitAnswer: async () => "Continue" }),
+		});
+		const answer = await ask.execute("confirm", {
+			questions: [{ id: "q", question: "Continue in the source session?", options: [{ label: "Continue" }] }],
+		});
+		expect(answer.details?.selectedOptions).toEqual(["Continue"]);
+		await expect(assertUltragoalDropAllowed({ cwd })).resolves.toBeUndefined();
+		expect(await isUltragoalPauseBlocked(cwd, { sessionId: sourceId })).toMatchObject({ blocked: false });
+		expect(fs.existsSync(sessionUltragoalDir(cwd, sourceId))).toBe(false);
+	}
+
+	it.each([false, true])("does not create ultragoal state on restart (ralplan active: %s)", async hasRalplan => {
+		if (hasRalplan) {
+			const result = await runNativeRalplanCommand(["--session-id", sourceId, "Plan the chart export"], cwd);
+			expect(result.status, result.stderr).toBe(0);
+		}
+		const result = await restartFromAuditArtifact(ctx.session, artifact);
+		expect(ctx.session.sessionId).not.toBe(sourceId);
+		expect(result?.failed).toEqual([]);
+		expect(result?.superseded.map(entry => entry.skill)).toEqual(hasRalplan ? ["ralplan"] : []);
+		await expectNoUltragoalState();
+	});
+
+	it("closes an ultragoal activated before any plan without creating its plan directory", async () => {
+		const activation = await ensureWorkflowSkillActivationSeed({ cwd, skill: "ultragoal", sessionId: sourceId });
+		expect(activation.seeded).toBe(true);
+		expect(await liveSkills()).toEqual(["ultragoal"]);
+		expect(fs.existsSync(sessionUltragoalDir(cwd, sourceId))).toBe(false);
+		const result = await restartFromAuditArtifact(ctx.session, artifact);
+		expect(ctx.session.sessionId).not.toBe(sourceId);
+		expect(result?.failed).toEqual([]);
+		expect(result?.superseded.map(entry => entry.skill)).toEqual(["ultragoal"]);
+		expect(await liveSkills()).toEqual([]);
+		await expectNoUltragoalState();
+	});
+
+	it("does not create ultragoal state from status before any plan exists", async () => {
+		const result = await runNativeUltragoalCommand(["status", "--json"], cwd);
+		expect(result.status, result.stderr).toBe(0);
+		expect(JSON.parse(result.stdout ?? "")).toMatchObject({ status: "missing" });
+		await expectNoUltragoalState();
+		expect(fs.existsSync(sessionUltragoalDir(cwd, sourceId))).toBe(false);
+	});
+
+	it("does not capture a plan created after restart observes the missing ultragoal directory", async () => {
+		const dir = sessionUltragoalDir(cwd, sourceId);
+		const lstat = fsPromises.lstat;
+		const observing = vi.spyOn(fsPromises, "lstat").mockImplementation((async (file, options) => {
+			try {
+				return await lstat(file, options);
+			} catch (error) {
+				if (file === dir && (error as NodeJS.ErrnoException).code === "ENOENT") {
+					observing.mockRestore();
+					await createPlan();
+				}
+				throw error;
+			}
+		}) as typeof fsPromises.lstat);
+		const result = await restartFromAuditArtifact(ctx.session, artifact);
+		expect(result).toMatchObject({
+			superseded: [],
+			failed: [
+				{ skill: "ultragoal", kind: "unconfirmed", error: expect.stringContaining("the ultragoal plan changed") },
+			],
+		});
+		expect((await getUltragoalStatus(cwd, sourceId)).status).toBe("pending");
+		expect(await liveSkills()).toEqual(["ultragoal"]);
+	});
+
+	it("keeps an ultragoal plan retired after status, until an explicit new start", async () => {
+		await createPlan();
+		const started = await runNativeUltragoalCommand(["complete-goals"], cwd);
+		expect(started.status, started.stderr).toBe(0);
+		await expectStatus("active");
+		const scope = { cwd, sessionId: sourceId };
+		expect(await projectUltragoalRun(scope)).toBeDefined();
+		expect((await isUltragoalAskBlocked(cwd, scope)).active).toBe(true);
+		const result = await restartFromAuditArtifact(ctx.session, artifact);
+		expect(result?.failed).toEqual([]);
+		expect(result?.superseded.map(entry => entry.skill)).toEqual(["ultragoal"]);
+		await expectStatus("superseded");
+		expect(await liveSkills()).toEqual([]);
+		expect(await projectUltragoalRun(scope)).toBeUndefined();
+		expect((await isUltragoalAskBlocked(cwd, scope)).active).toBe(false);
+		const resume = await runNativeUltragoalCommand(["complete-goals"], cwd);
+		expect(resume.status).not.toBe(0);
+		expect(resume.stderr).toContain("superseded by an audit restart");
+		await createPlan("Start a new chart export plan explicitly");
+		await expectStatus("pending");
+		expect(await liveSkills()).toEqual(["ultragoal"]);
+	});
+
+	it("serializes pre-retirement ultragoal reconciliation with the guarded restart clear", async () => {
+		await createPlan();
+		const { paths } = await getUltragoalStatus(cwd, sourceId);
+		const publicationReached = Promise.withResolvers<void>();
+		const releasePublication = Promise.withResolvers<void>();
+		const publish = stateRuntimeModule.reconcileWorkflowSkillState;
+		vi.spyOn(stateRuntimeModule, "reconcileWorkflowSkillState").mockImplementationOnce(async options => {
+			expect(options).toMatchObject({ mode: "ultragoal", sessionId: sourceId, active: true, phase: "pending" });
+			publicationReached.resolve();
+			await releasePublication.promise;
+			return publish(options);
+		});
+		const reconciled = runNativeUltragoalCommand(["status", "--json"], cwd);
+		let restarting: ReturnType<typeof restartFromAuditArtifact> | undefined;
+		try {
+			const held = await Promise.race([publicationReached.promise.then(() => true), reconciled.then(() => false)]);
+			expect(held).toBe(true);
+			const contended = Promise.withResolvers<void>();
+			const lock = fileLockModule.withFileLock;
+			vi.spyOn(fileLockModule, "withFileLock").mockImplementation((file, fn, options) =>
+				lock(file, fn, file === paths.goalsPath ? { ...options, onContended: contended.resolve } : options),
+			);
+			const clear = vi.spyOn(stateRuntimeModule, "runNativeStateCommand");
+			restarting = restartFromAuditArtifact(ctx.session, artifact);
+			const blocked = await Promise.race([contended.promise.then(() => true), restarting.then(() => false)]);
+			const clearStartedWhileHeld = clear.mock.calls.some(
+				([args]) => args[0] === "clear" && args.includes("ultragoal"),
+			);
+			releasePublication.resolve();
+			const priorStatus = await reconciled;
+			expect(priorStatus.status, priorStatus.stderr).toBe(0);
+			const result = await restarting;
+			expect(result?.failed).toEqual([]);
+			expect(result?.superseded.map(entry => entry.skill)).toEqual(["ultragoal"]);
+			expect((await getUltragoalStatus(cwd, sourceId)).status).toBe("superseded");
+			expect(await Bun.file(modeStatePath(cwd, sourceId, "ultragoal")).json()).toMatchObject({ active: false });
+			expect(await liveSkills()).toEqual([]);
+			expect(blocked).toBe(true);
+			expect(clearStartedWhileHeld).toBe(false);
+		} finally {
+			releasePublication.resolve();
+			await Promise.allSettled([reconciled, restarting]);
+		}
+	});
+
+	it("waits for ultragoal reconciliation before clearing an already captured run", async () => {
+		await createPlan();
+		const { paths } = await getUltragoalStatus(cwd, sourceId);
+		const restartHold = holdAfterProvenance();
+		const restarting = restartFromAuditArtifact(ctx.session, artifact);
+		const publicationReached = Promise.withResolvers<void>();
+		const releasePublication = Promise.withResolvers<void>();
+		let reconciled: ReturnType<typeof runNativeUltragoalCommand> | undefined;
+		try {
+			const captured = await Promise.race([restartHold.entered.then(() => true), restarting.then(() => false)]);
+			expect(captured).toBe(true);
+			const publish = stateRuntimeModule.reconcileWorkflowSkillState;
+			vi.spyOn(stateRuntimeModule, "reconcileWorkflowSkillState").mockImplementationOnce(async options => {
+				expect(options).toMatchObject({ mode: "ultragoal", sessionId: sourceId, active: true, phase: "pending" });
+				publicationReached.resolve();
+				await releasePublication.promise;
+				return publish(options);
+			});
+			reconciled = runNativeUltragoalCommand(["status", "--json"], cwd);
+			const held = await Promise.race([publicationReached.promise.then(() => true), reconciled.then(() => false)]);
+			expect(held).toBe(true);
+			const contended = Promise.withResolvers<void>();
+			const lock = fileLockModule.withFileLock;
+			vi.spyOn(fileLockModule, "withFileLock").mockImplementation((file, fn, options) =>
+				lock(file, fn, file === paths.goalsPath ? { ...options, onContended: contended.resolve } : options),
+			);
+			const clear = vi.spyOn(stateRuntimeModule, "runNativeStateCommand");
+			restartHold.release();
+			const blocked = await Promise.race([contended.promise.then(() => true), restarting.then(() => false)]);
+			const clearStartedWhileHeld = clear.mock.calls.some(
+				([args]) => args[0] === "clear" && args.includes("ultragoal"),
+			);
+			releasePublication.resolve();
+			const status = await reconciled;
+			expect(status.status, status.stderr).toBe(0);
+			const result = await restarting;
+			expect({
+				blocked,
+				clearStartedWhileHeld,
+				planStatus: (await getUltragoalStatus(cwd, sourceId)).status,
+				liveSkills: await liveSkills(),
+			}).toEqual({ blocked: true, clearStartedWhileHeld: false, planStatus: "pending", liveSkills: ["ultragoal"] });
+			expect(result).toMatchObject({
+				superseded: [],
+				failed: [{ skill: "ultragoal", kind: "unconfirmed", error: expect.stringContaining("mode state changed") }],
+			});
+			expect(await Bun.file(modeStatePath(cwd, sourceId, "ultragoal")).json()).toMatchObject({ active: true });
+		} finally {
+			restartHold.release();
+			releasePublication.resolve();
+			await Promise.allSettled([restarting, reconciled]);
+		}
+	});
+
+	it("refuses to clear an ultragoal projection restamped after the restart captured it", async () => {
+		await createPlan();
+		const modeFile = modeStatePath(cwd, sourceId, "ultragoal");
+		const { paths } = await getUltragoalStatus(cwd, sourceId);
+		const planSha256 = await modeStateDigest(paths.goalsPath);
+		const hold = holdAfterProvenance();
+		const restart = restartFromAuditArtifact(ctx.session, artifact);
+		try {
+			await Promise.race([hold.entered, restart]);
+			const captured = await soleRestartCleanupIntent(cwd, sourceId);
+			const capturedDigest = await modeStateDigest(modeFile);
+			expect(captured?.runs).toEqual([expect.objectContaining({ skill: "ultragoal", stateSha256: capturedDigest })]);
+			await expectStatus("pending");
+			const restampedDigest = await modeStateDigest(modeFile);
+			expect(restampedDigest).not.toBe(capturedDigest);
+			hold.release();
+			const failure = expect.objectContaining({
+				skill: "ultragoal",
+				kind: "unconfirmed",
+				error: expect.stringContaining("the ultragoal mode state changed"),
+			});
+			expect(await restart).toMatchObject({ superseded: [], failed: [failure] });
+			expect(await soleRestartCleanupIntent(cwd, sourceId)).toMatchObject({
+				status: "complete",
+				outcome: { superseded: [], failed: [failure] },
+			});
+			expect(await modeStateDigest(paths.goalsPath)).toBe(planSha256);
+			expect(await modeStateDigest(modeFile)).toBe(restampedDigest);
+			expect(await liveSkills()).toEqual(["ultragoal"]);
+		} finally {
+			hold.release();
+			await Promise.allSettled([restart]);
+		}
+	});
+
+	it("leaves a newer ultragoal plan alone even when its active projection has not arrived", async () => {
+		await createPlan();
+		const crash = vi
+			.spyOn(restartCleanupModule, "completeRestartCleanup")
+			.mockRejectedValue(new Error("crash after seed"));
+		await expect(restartFromAuditArtifact(ctx.session, artifact)).rejects.toThrow("crash after seed");
+		crash.mockRestore();
+		const modeFile = modeStatePath(cwd, sourceId, "ultragoal");
+		const originalProjection = await modeStateDigest(modeFile);
+		// The real create API writes the authoritative plan, with CLI reconciliation not yet published.
+		await createUltragoalPlan({ cwd, sessionId: sourceId, brief: "Verify the new replacement export workflow" });
+		expect(await modeStateDigest(modeFile)).toBe(originalProjection);
+		await reopenSuccessor();
+		expect(await soleRestartCleanupIntent(cwd, sourceId)).toMatchObject({
+			status: "complete",
+			outcome: { superseded: [], failed: [expect.objectContaining({ skill: "ultragoal", kind: "unconfirmed" })] },
+		});
+		await expectStatus("pending");
+		expect(await liveSkills()).toEqual(["ultragoal"]);
+	});
+
+	it("retires the exact ultragoal plan on reopen when the projection was already cleared", async () => {
+		await createPlan();
+		const runNative = stateRuntimeModule.runNativeStateCommand;
+		const interrupted = vi
+			.spyOn(stateRuntimeModule, "runNativeStateCommand")
+			.mockImplementation(async (args, root) => {
+				const result = await runNative(args, root);
+				if (args[0] === "clear" && args.includes("ultragoal")) {
+					expect(result.status, result.stderr).toBe(0);
+					throw new Error("crash after clear without plan retirement");
+				}
+				return result;
+			});
+		await restartFromAuditArtifact(ctx.session, artifact);
+		interrupted.mockRestore();
+		expect(await liveSkills()).toEqual([]);
+		expect((await getUltragoalStatus(cwd, sourceId)).status).toBe("pending");
+		expect((await soleRestartCleanupIntent(cwd, sourceId))?.status).toBe("pending");
+		await reopenSuccessor();
+		expect(await soleRestartCleanupIntent(cwd, sourceId)).toMatchObject({
+			status: "complete",
+			outcome: { superseded: [expect.objectContaining({ skill: "ultragoal" })], failed: [] },
+		});
+		await expectStatus("superseded");
+		expect(await liveSkills()).toEqual([]);
+		const { paths } = await getUltragoalStatus(cwd, sourceId);
+		fs.appendFileSync(paths.ledgerPath, "{partial unrelated ledger entry");
+		expect((await verifyUltragoalDurableCompletionState({ cwd, sessionId: sourceId })).state).toBe("inactive");
+	});
+
+	it("does not clear a live ultragoal projection when durable plan retirement fails", async () => {
+		await createPlan();
+		const write = stateWriterModule.writeGuardedJsonAtomic;
+		const failure = vi
+			.spyOn(stateWriterModule, "writeGuardedJsonAtomic")
+			.mockImplementation((file, value, options) => {
+				if (options.audit?.verb === "supersede") throw new Error("could not persist plan retirement");
+				return write(file, value, options);
+			});
+		const result = await restartFromAuditArtifact(ctx.session, artifact);
+		failure.mockRestore();
+		expect(result?.failed).toEqual([
+			expect.objectContaining({ skill: "ultragoal", kind: "close", error: "could not persist plan retirement" }),
+		]);
+		if (!result) throw new Error("restart result missing");
+		expect(renderRestartReport(result)).toContain("Reopen either session to retry retirement");
+		expect(await liveSkills()).toEqual(["ultragoal"]);
+		expect((await soleRestartCleanupIntent(cwd, sourceId))?.status).toBe("pending");
+		await reopenSuccessor();
+		expect((await soleRestartCleanupIntent(cwd, sourceId))?.status).toBe("complete");
+		await expectStatus("superseded");
+		expect(await liveSkills()).toEqual([]);
+	});
+
+	it("retries a projection clear interrupted after the ultragoal plan retirement committed", async () => {
+		await createPlan();
+		const write = stateWriterModule.writeGuardedWorkflowEnvelopeAtomic;
+		const interrupted = vi
+			.spyOn(stateWriterModule, "writeGuardedWorkflowEnvelopeAtomic")
+			.mockImplementation((file, value, options) => {
+				if (options.audit?.skill === "ultragoal" && options.audit.verb === "clear") {
+					throw new Error("crash before clearing the projection");
+				}
+				return write(file, value, options);
+			});
+		const result = await restartFromAuditArtifact(ctx.session, artifact);
+		interrupted.mockRestore();
+		expect(result?.failed).toEqual([
+			expect.objectContaining({ skill: "ultragoal", kind: "close", error: "crash before clearing the projection" }),
+		]);
+		expect((await getUltragoalStatus(cwd, sourceId)).status).toBe("superseded");
+		expect(await liveSkills()).toEqual(["ultragoal"]);
+		expect((await soleRestartCleanupIntent(cwd, sourceId))?.status).toBe("pending");
+		await reopenSuccessor();
+		expect((await soleRestartCleanupIntent(cwd, sourceId))?.status).toBe("complete");
+		await expectStatus("superseded");
+		expect(await liveSkills()).toEqual([]);
+	});
+
+	it("does not reactivate a retired ralplan when replaying its durable final artifact", async () => {
+		const ralplan = (args: string[]) => runNativeRalplanCommand(["--session-id", sourceId, ...args], cwd);
+		const final = ["--write", "--stage", "final", "--stage_n", "1", "--artifact", "Verify the chart export."];
+		const started = await ralplan(["Plan the chart export"]);
+		expect(started.status, started.stderr).toBe(0);
+		const published = await ralplan(final);
+		expect(published.status, published.stderr).toBe(0);
+		expect(await liveSkills()).toEqual(["ralplan"]);
+		const scope = { cwd: fs.realpathSync(cwd), sessionId: sourceId };
+		expect(await projectLatestRalplanRun(scope)).toBeDefined();
+		const result = await restartFromAuditArtifact(ctx.session, artifact);
+		expect(result?.failed).toEqual([]);
+		expect(result?.superseded.map(entry => entry.skill)).toEqual(["ralplan"]);
+		await reopenSuccessor();
+		const replayed = await ralplan(final);
+		expect(replayed.status, replayed.stderr).toBe(0);
+		expect(await liveSkills()).toEqual([]);
+		expect(await projectLatestRalplanRun(scope)).toBeUndefined();
+		const newPlan = await ralplan(["Plan a new verification pass"]);
+		expect(newPlan.status, newPlan.stderr).toBe(0);
+		expect(await liveSkills()).toEqual(["ralplan"]);
 	});
 });

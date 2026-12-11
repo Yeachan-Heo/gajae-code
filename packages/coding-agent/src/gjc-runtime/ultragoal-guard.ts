@@ -447,6 +447,8 @@ export async function readUltragoalVerificationState(input: {
 	let ledger: UltragoalLedgerEvent[];
 	try {
 		plan = await readUltragoalPlan(input.cwd, input.sessionId ?? undefined);
+		if (plan?.supersededPlanSha256)
+			return { state: "inactive", message: "Ultragoal was superseded by an audit restart." };
 		ledger = await readUltragoalLedger(input.cwd, input.sessionId ?? undefined);
 	} catch (error) {
 		if (currentObjective === DEFAULT_ULTRAGOAL_OBJECTIVE) {
@@ -561,6 +563,8 @@ export async function verifyUltragoalDurableCompletionState(input: {
 	let ledger: UltragoalLedgerEvent[];
 	try {
 		plan = await readUltragoalPlan(input.cwd, sessionId);
+		if (plan?.supersededPlanSha256)
+			return { state: "inactive", message: "Ultragoal was superseded by an audit restart." };
 		ledger = await readUltragoalLedger(input.cwd, sessionId);
 	} catch (error) {
 		return {
@@ -693,6 +697,14 @@ export async function isUltragoalAskBlocked(
 	let ledger: UltragoalLedgerEvent[];
 	try {
 		plan = await readUltragoalPlan(cwd, sessionId);
+		if (plan?.supersededPlanSha256) {
+			return inactiveAskDiagnostic({
+				reason: "Ultragoal was superseded by an audit restart.",
+				source: "goals_json",
+				goalsPath: paths.goalsPath,
+				ledgerPath: paths.ledgerPath,
+			});
+		}
 		ledger = await readUltragoalLedger(cwd, sessionId);
 	} catch (error) {
 		return activeAskDiagnostic({
@@ -824,7 +836,7 @@ async function consumeUltragoalNudge(input: {
 	const sessionId = input.sessionId?.trim() || (await ultragoalReadPaths(input.cwd)).sessionId;
 	if (!sessionId) return { nudged: false };
 	const plan = await readUltragoalPlan(input.cwd, sessionId);
-	if (!plan) return { nudged: false };
+	if (!plan || plan.supersededPlanSha256) return { nudged: false };
 	const fence = await readUltragoalSuccessionFence(input.cwd, sessionId);
 	// A goal handed off to a successor run is not this run's resolvable work. Skip
 	// fenced goals while selecting, so a retained source-owned goal can still receive
@@ -1055,7 +1067,7 @@ export async function assertUltragoalDropAllowed(input: {
 		throw new Error("Unable to classify Ultragoal drop: durable state exists but goals.json is missing or empty.");
 	}
 	// Out of scope: per-story mode drops keep today's behavior.
-	if (plan.gjcGoalMode !== "aggregate") return;
+	if (plan.supersededPlanSha256 || plan.gjcGoalMode !== "aggregate") return;
 	// A real give-up requires an active aggregate goal to actually be abandoned. With no
 	// current goal-mode goal (or a non-active one), `drop` is a no-op/reset before a fresh
 	// `create`, never a give-up — so it is left un-nudged.

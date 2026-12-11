@@ -5,7 +5,7 @@ The {{imageCount}} inline image(s) referenced by `userRequests[].images` are att
 {{/if}}
 {{#if unverifiedSeeds}}
 
-This session holds {{unverifiedSeeds}} restart seed message(s) whose provenance could not be verified, so the original requests they carried are not in `userRequests`, and those requests may not include the original goal. Say so in `premise_assessment`, and do not treat the earliest request listed as the original goal unless the evidence shows it is.
+This audit excludes {{unverifiedSeeds}} restart seed message(s) that lacked verifiable provenance or appeared out of order. The original requests they carried are not in `userRequests`, so those requests may not include the original goal. Say so in `premise_assessment`, and do not treat the earliest request listed as the original goal unless the evidence shows it is.
 {{/if}}
 {{#if omittedRequests}}
 

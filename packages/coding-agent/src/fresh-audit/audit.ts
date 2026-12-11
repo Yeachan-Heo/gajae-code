@@ -738,7 +738,7 @@ export function renderFreshAuditMarkdown(result: FreshAuditResult): string {
 	const unverified = record.bundle.userRequests.unverifiedSeeds;
 	if (unverified) {
 		lines.push(
-			`Incomplete: ${unverified} restart seed message(s) in this session could not be verified (the record a restart wrote for each was removed, moved, or never written), so the original requests they carried are not in this audit.`,
+			`Incomplete: ${unverified} restart seed message(s) lacked verifiable provenance or appeared out of order, so the original requests they carried are not in this audit.`,
 		);
 	}
 	const omitted = record.bundle.userRequests.omitted;

@@ -1783,7 +1783,11 @@ async function handleWrite(args: readonly string[], cwd: string): Promise<StateC
 	);
 }
 
-async function handleClear(args: readonly string[], cwd: string): Promise<StateCommandResult> {
+async function handleClear(
+	args: readonly string[],
+	cwd: string,
+	beforeClear?: () => Promise<void>,
+): Promise<StateCommandResult> {
 	const selectors = await resolveSelectors(args, cwd, "clear");
 	const { gjcSessionId: sessionId, threadId, turnId } = selectors;
 	const mode = selectors.mode ?? (await inferModeFromActiveState(cwd, sessionId));
@@ -1808,6 +1812,9 @@ async function handleClear(args: readonly string[], cwd: string): Promise<StateC
 			2,
 			`--expect-state-sha256 requires the SHA-256 of the mode state to clear, or ${ABSENT_MODE_STATE_DIGEST}`,
 		);
+	if (beforeClear && (!expectedActivatedAt || !expectedStateSha256)) {
+		throw new StateCommandError(2, "retiring authoritative state requires both clear preconditions");
+	}
 	return await withWorkflowStateLock(
 		filePath,
 		async () => {
@@ -1857,6 +1864,8 @@ async function handleClear(args: readonly string[], cwd: string): Promise<StateC
 					`existing state for ${mode} is stale (${staleReason}); use --force to clear`,
 				);
 			}
+			// Retire authoritative workflow state only after both clear preconditions pass.
+			if (beforeClear) await beforeClear();
 			const clearedAt = nowIso();
 			const cleared: Record<string, unknown> = {
 				skill: mode,
@@ -6000,7 +6009,11 @@ async function handleMigrate(args: readonly string[], cwd: string): Promise<Stat
 	};
 }
 
-export async function runNativeStateCommand(args: string[], cwd = process.cwd()): Promise<StateCommandResult> {
+export async function runNativeStateCommand(
+	args: string[],
+	cwd = process.cwd(),
+	options: { beforeClear?: () => Promise<void> } = {},
+): Promise<StateCommandResult> {
 	try {
 		// `--input @file` resolves against the cwd as spelled; only workflow state
 		// identity uses the canonical physical root (#7562).
@@ -6018,7 +6031,7 @@ export async function runNativeStateCommand(args: string[], cwd = process.cwd())
 			case "write":
 				return await handleWrite(args, cwd);
 			case "clear":
-				return await handleClear(args, cwd);
+				return await handleClear(args, cwd, options.beforeClear);
 			case "contract":
 				return await handleContract(args, cwd);
 			case "approve-execution":
