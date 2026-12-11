@@ -1239,7 +1239,7 @@ type SpecialProviderDescriptor = {
 	providerId: string;
 	resolveKey: (value: string | undefined) => string | undefined;
 	resolveProjectId?: (key: string, rawValue: string | undefined) => string | undefined;
-	createOptions: (key: string, projectId?: string) => ModelManagerOptions<Api>;
+	createOptions: (key: string | undefined, projectId?: string) => ModelManagerOptions<Api>;
 };
 
 const PROVIDER_BASE_URL_ENV_ALIASES: Record<string, readonly string[]> = {
@@ -2201,6 +2201,8 @@ interface ModelManagerDiscoveryOptions {
 	endpointContainsUserinfo: boolean;
 	projectId?: string;
 	isCurrentContext?: () => boolean;
+	credentialRowId?: number;
+	credentialSessionId?: string;
 }
 
 interface GoogleSessionDiscoveryCatalog {
@@ -2421,12 +2423,10 @@ interface RegistryLeaseWaiter {
 export class ModelRegistry {
 	#models: Model<Api>[] = [];
 	#catalogChangeListeners: Set<() => void> = new Set();
-	#canonicalIndex: CanonicalModelIndex = {
-		records: [],
-		byId: new Map(),
-		bySelector: new Map(),
-		aliases: new Map(),
-	};
+	#canonicalIndex: CanonicalModelIndex | undefined;
+	#suspendedCanonicalSource:
+		| { models: readonly Model<Api>[]; equivalence: ModelEquivalenceConfig | undefined }
+		| undefined;
 	#availableModelsCache = new Map<
 		string,
 		{ models: Model<Api>[]; disabledProviders: string; envFingerprint: string }
@@ -2676,6 +2676,10 @@ export class ModelRegistry {
 	#swapReloadableState(other: ModelRegistry): void {
 		[this.#models, other.#models] = [other.#models, this.#models];
 		[this.#canonicalIndex, other.#canonicalIndex] = [other.#canonicalIndex, this.#canonicalIndex];
+		[this.#suspendedCanonicalSource, other.#suspendedCanonicalSource] = [
+			other.#suspendedCanonicalSource,
+			this.#suspendedCanonicalSource,
+		];
 		[this.#availableModelsCache, other.#availableModelsCache] = [
 			other.#availableModelsCache,
 			this.#availableModelsCache,
@@ -2966,7 +2970,7 @@ export class ModelRegistry {
 			copyProviderEntry(retainedActivity, this.#providerActivity, provider);
 		}
 		registry.#providerActivity = retainedActivity;
-		registry.#rebuildCanonicalIndex();
+		registry.#invalidateCanonicalIndex();
 		const rebaseProviderDiscoveryAfterQueuedRefresh = () => {
 			const changedProviders = new Set(
 				[...unchangedProviders].filter(provider => {
@@ -3013,7 +3017,7 @@ export class ModelRegistry {
 				copyProviderEntry(providerActivity, this.#providerActivity, provider);
 			}
 			registry.#providerActivity = providerActivity;
-			registry.#rebuildCanonicalIndex();
+			registry.#invalidateCanonicalIndex();
 		};
 		const expectedGeneration = this.#catalogRefreshGeneration;
 		const isCurrent = () => !this.#disposed && this.#catalogRefreshGeneration === expectedGeneration;
@@ -3254,7 +3258,7 @@ export class ModelRegistry {
 		this.#settings = settingsReader;
 		this.#staticModelsLoaded = false;
 		this.#reloadStaticModels();
-		this.#rebuildCanonicalIndex();
+		this.#invalidateCanonicalIndex();
 	}
 
 	/**
@@ -3681,7 +3685,7 @@ export class ModelRegistry {
 			),
 		);
 		this.#rebuildProviderActivity();
-		this.#rebuildCanonicalIndex();
+		this.#invalidateCanonicalIndex();
 		this.#lastStaticLoadMtime = this.#modelsConfigFile.getMtimeMs();
 		this.#lastStaticLoadEnvironmentFingerprint = this.#getStaticLoadEnvironmentFingerprint();
 		this.#lastModelPresetRegistryFingerprint = JSON.stringify({
@@ -4996,7 +5000,7 @@ export class ModelRegistry {
 				clearPublishedModelIds.size > 0 ||
 				profileAvailabilityEvidenceBefore !== this.#profileAvailabilityEvidenceFingerprint()
 			) {
-				this.#rebuildCanonicalIndex();
+				this.#invalidateCanonicalIndex();
 			}
 			return;
 		}
@@ -5082,7 +5086,7 @@ export class ModelRegistry {
 
 	#mergeDiscoveredModels(discovered: readonly Model<Api>[]): void {
 		this.#models = this.#resolveDiscoveredModelCatalog(this.#models, discovered);
-		this.#rebuildCanonicalIndex();
+		this.#invalidateCanonicalIndex();
 	}
 
 	#resolveDiscoveredModelCatalog(baseModels: readonly Model<Api>[], discovered: readonly Model<Api>[]): Model<Api>[] {
@@ -5463,7 +5467,9 @@ export class ModelRegistry {
 		const discoveries = await Promise.all(
 			managerOptions.map(entry => this.#discoverWithModelManager(entry, strategy, providerRefresh)),
 		);
-		return discoveries.flat();
+		return discoveries.flatMap((models, index) =>
+			(managerOptions[index].isCurrentContext?.() ?? true) ? models : [],
+		);
 	}
 
 	#specialProviderDescriptors(credentialSessionId?: string): SpecialProviderDescriptor[] {
@@ -5472,13 +5478,15 @@ export class ModelRegistry {
 				providerId: "openai-codex",
 				resolveKey: value => value,
 				createOptions: accessToken => {
-					const accountId = resolveOAuthAccountIdForAccessToken(
-						this.authStorage,
-						"openai-codex",
-						accessToken,
-						credentialSessionId,
-						this.#authStorageConfigOwner,
-					);
+					const accountId = accessToken
+						? resolveOAuthAccountIdForAccessToken(
+								this.authStorage,
+								"openai-codex",
+								accessToken,
+								credentialSessionId,
+								this.#authStorageConfigOwner,
+							)
+						: undefined;
 					return openaiCodexModelManagerOptions({
 						accessToken,
 						accountId,
@@ -5528,26 +5536,98 @@ export class ModelRegistry {
 				(providerFilter === undefined || providerFilter.has(descriptor.providerId)),
 		);
 		this.#registerCredentiallessDescriptorProviders(excludedProviderIds, providerFilter);
-		// Use peekApiKey to avoid OAuth token refresh during discovery.
-		// The token is only needed if the dynamic fetch fires (cache miss),
-		// and failures there are handled gracefully.
+		// Use peekApiKey to avoid OAuth token refresh during discovery when the token
+		// is fresh. For expired or expiring OAuth credentials and non-uncached strategies,
+		// trigger a refresh so discovery can proceed with valid credentials. For
+		// online-if-uncached strategy, defer refresh until a cache miss actually requires
+		// dynamic discovery: with a still-valid but near-expiry token and fresh cache,
+		// preemptive refresh can break discovery when the refresh endpoint is unavailable.
+		// Pin the credential row identity used for key resolution so expiry check and refresh
+		// use the same row, and detect selector changes during async refresh.
 		const peekKey = async (descriptor: { providerId: string }) => {
+			// Pin existing soft session affinity as well as hard selectors. Initial resolution
+			// may establish affinity; explicit switches are fenced by switchGeneration below.
+			const hasSessionRow =
+				this.authStorage.getSessionCredentialRowId(descriptor.providerId, credentialSessionId) !== undefined;
+			const selectedRowId = () =>
+				this.authStorage.getSelectedOAuthCredentialRowId(descriptor.providerId, credentialSessionId, {
+					owner: this.#authStorageConfigOwner,
+				}) ??
+				(hasSessionRow
+					? this.authStorage.getSessionCredentialRowId(descriptor.providerId, credentialSessionId)
+					: undefined);
+			const switchGeneration = this.authStorage.getSessionCredentialSwitchGeneration(
+				descriptor.providerId,
+				credentialSessionId,
+			);
+			const isCurrentSelection = () =>
+				this.authStorage.getSessionCredentialSwitchGeneration(descriptor.providerId, credentialSessionId) ===
+					switchGeneration && selectedRowId() === effectiveRowId;
+			const oauthRefreshGeneration = this.authStorage.getProviderOAuthRefreshGeneration(descriptor.providerId);
 			const configurationGeneration = this.authStorage.getProviderConfigurationGeneration(
 				descriptor.providerId,
 				this.#authStorageConfigOwner,
 			);
-			const apiKey =
-				(strategy === "offline" ? this.#offlineDiscoveryEvidenceKey(descriptor.providerId) : undefined) ??
-				(await this.#peekApiKeyForProvider(descriptor.providerId, { credentialSessionId }));
+			// Capture the credential row identity before any async operations so we can detect
+			// selector changes during refresh.
+			const effectiveRowId = selectedRowId();
+			// For online-if-uncached strategy, never trigger preemptive OAuth refresh.
+			// For other strategies, refresh near-expiry tokens so network discovery proceeds with valid credentials.
+			let refreshOAuth = false;
 			if (
-				configurationGeneration !==
-				this.authStorage.getProviderConfigurationGeneration(descriptor.providerId, this.#authStorageConfigOwner)
+				strategy !== "offline" &&
+				strategy !== "online-if-uncached" &&
+				this.authStorage.hasOAuth(descriptor.providerId)
 			) {
-				return { apiKey: undefined, authGeneration: undefined };
+				// Use the same row resolution logic as #peekApiKeyForProvider for expiry check.
+				// This ensures the same row is checked for expiry as will be used for key retrieval.
+				const oauthCred =
+					effectiveRowId === undefined
+						? this.authStorage.getOAuthCredential(descriptor.providerId, credentialSessionId, {
+								owner: this.#authStorageConfigOwner,
+							})
+						: this.authStorage.exportSnapshot().credentials.find(row => row.id === effectiveRowId)?.credential;
+				// Refresh if token is already expired or within AuthStorage's 60-second skew window.
+				if (oauthCred?.type === "oauth" && Date.now() + 60_000 >= oauthCred.expires) {
+					refreshOAuth = true;
+				}
+			}
+			let apiKey: string | undefined;
+			try {
+				apiKey =
+					(strategy === "offline" ? this.#offlineDiscoveryEvidenceKey(descriptor.providerId) : undefined) ??
+					(await this.#peekApiKeyForProvider(descriptor.providerId, {
+						credentialSessionId,
+						refreshOAuth,
+						credentialRowId: effectiveRowId,
+					}));
+			} catch (error) {
+				logger.warn("model discovery credential preflight failed", {
+					provider: descriptor.providerId,
+					error: error instanceof Error ? error.message : String(error),
+				});
+				return { apiKey: undefined, authGeneration: undefined, credentialRowId: undefined };
+			}
+			// After the async peekApiKeyForProvider completes, check if the credential selector changed.
+			// If it did, the discovery result is stale and must be discarded.
+			const currentRowId = selectedRowId();
+			const configurationDelta =
+				this.authStorage.getProviderConfigurationGeneration(descriptor.providerId, this.#authStorageConfigOwner) -
+				configurationGeneration;
+			const refreshDelta =
+				this.authStorage.getProviderOAuthRefreshGeneration(descriptor.providerId) - oauthRefreshGeneration;
+			if (configurationDelta !== 0 && (!refreshOAuth || configurationDelta !== refreshDelta)) {
+				return { apiKey: undefined, authGeneration: undefined, credentialRowId: undefined };
+			}
+			// Discard if the effective credential row changed during the refresh await.
+			if (effectiveRowId !== currentRowId || !isCurrentSelection()) {
+				return { apiKey: undefined, authGeneration: undefined, credentialRowId: undefined };
 			}
 			return {
 				apiKey,
 				authGeneration: this.#getProviderEvidenceGeneration(descriptor.providerId, apiKey),
+				credentialRowId: currentRowId,
+				isCurrentSelection,
 			};
 		};
 		const [standardProviderCredentials, specialProviderCredentials] = await Promise.all([
@@ -5557,7 +5637,7 @@ export class ModelRegistry {
 		const options: ModelManagerDiscoveryOptions[] = [];
 		for (let i = 0; i < standardProviderDescriptors.length; i++) {
 			const descriptor = standardProviderDescriptors[i];
-			const { apiKey, authGeneration } = standardProviderCredentials[i];
+			const { apiKey, authGeneration, credentialRowId, isCurrentSelection } = standardProviderCredentials[i];
 			const requestApiKey = isVllmNoAuthToken(descriptor.providerId, apiKey) ? undefined : apiKey;
 			const baseUrl = this.#getProviderBaseUrlForDiscovery(descriptor.providerId);
 			const allowsKeylessDiscovery =
@@ -5568,7 +5648,9 @@ export class ModelRegistry {
 			if (
 				authGeneration !== undefined &&
 				authGeneration === this.#getProviderEvidenceGeneration(descriptor.providerId, apiKey) &&
-				(isAuthenticated(requestApiKey) || allowsKeylessDiscovery)
+				(isAuthenticated(requestApiKey) ||
+					allowsKeylessDiscovery ||
+					(strategy === "online-if-uncached" && this.authStorage.hasOAuth(descriptor.providerId)))
 			) {
 				options.push({
 					options: descriptor.createModelManagerOptions({
@@ -5579,23 +5661,33 @@ export class ModelRegistry {
 					apiKey,
 					endpoint: this.#normalizeDiscoveryEvidenceEndpoint(baseUrl ?? ""),
 					endpointContainsUserinfo: this.#urlContainsUserinfo(baseUrl ?? ""),
+					credentialRowId,
+					credentialSessionId,
+					isCurrentContext: isCurrentSelection,
 				});
 			}
 		}
 
 		for (let i = 0; i < enabledSpecialProviderDescriptors.length; i++) {
 			const descriptor = enabledSpecialProviderDescriptors[i];
-			const { apiKey: apiKeyValue, authGeneration } = specialProviderCredentials[i];
+			const {
+				apiKey: apiKeyValue,
+				authGeneration,
+				credentialRowId,
+				isCurrentSelection,
+			} = specialProviderCredentials[i];
 			const key = descriptor.resolveKey(apiKeyValue);
 			if (
 				authGeneration !== undefined &&
 				authGeneration === this.#getProviderEvidenceGeneration(descriptor.providerId, apiKeyValue) &&
-				isAuthenticated(key)
+				(isAuthenticated(key) ||
+					(strategy === "online-if-uncached" && this.authStorage.hasOAuth(descriptor.providerId)))
 			) {
-				const projectId = descriptor.resolveProjectId?.(key, apiKeyValue);
-				const isCurrentContext = descriptor.resolveProjectId
-					? () => descriptor.resolveProjectId?.(key, apiKeyValue) === projectId
-					: undefined;
+				const projectId = key ? descriptor.resolveProjectId?.(key, apiKeyValue) : undefined;
+				const isCurrentContext = () =>
+					(isCurrentSelection?.() ?? true) &&
+					(!descriptor.resolveProjectId ||
+						(key ? descriptor.resolveProjectId(key, apiKeyValue) : undefined) === projectId);
 				const managerOptions = descriptor.createOptions(key, projectId);
 				const baseUrl = this.#getProviderBaseUrlForDiscovery(descriptor.providerId) ?? "";
 				options.push({
@@ -5605,7 +5697,9 @@ export class ModelRegistry {
 					endpoint: this.#normalizeDiscoveryEvidenceEndpoint(baseUrl),
 					endpointContainsUserinfo: this.#urlContainsUserinfo(baseUrl),
 					projectId,
-					...(isCurrentContext ? { isCurrentContext } : {}),
+					credentialRowId,
+					credentialSessionId,
+					isCurrentContext,
 				});
 			}
 		}
@@ -5621,6 +5715,8 @@ export class ModelRegistry {
 			endpointContainsUserinfo,
 			projectId,
 			isCurrentContext,
+			credentialRowId,
+			credentialSessionId,
 		}: ModelManagerDiscoveryOptions,
 		strategy: ModelRefreshStrategy,
 		providerRefresh?: ProviderRefreshFence,
@@ -5683,7 +5779,7 @@ export class ModelRegistry {
 				);
 				if (removedPreviousModels) {
 					this.#rebuildProviderActivity();
-					this.#rebuildCanonicalIndex();
+					this.#invalidateCanonicalIndex();
 				}
 			}
 			if (strategy === "offline") {
@@ -5710,7 +5806,7 @@ export class ModelRegistry {
 							projectId,
 						});
 						this.#rebuildProviderActivity();
-						this.#rebuildCanonicalIndex();
+						this.#invalidateCanonicalIndex();
 					}
 					return [];
 				}
@@ -5718,12 +5814,39 @@ export class ModelRegistry {
 			const manager = createModelManager({
 				...options,
 				cacheDbPath: this.#cacheDbPath,
-				cacheDynamicModelProvenance,
+				get cacheDynamicModelProvenance() {
+					return reusableCacheProvenance === undefined
+						? cacheDynamicModelProvenance
+						: fingerprintDescriptorDiscoveryProvenance(options.providerId, authGeneration, endpoint, projectId);
+				},
 				canPublishCache,
-				...(options.fetchDynamicModels
+				...(options.fetchDynamicModels ||
+				(strategy === "online-if-uncached" && this.authStorage.hasOAuth(options.providerId))
 					? {
 							fetchDynamicModels: async () => {
-								const models = await options.fetchDynamicModels?.();
+								if (!isCurrentDiscovery()) return null;
+								let fetchDynamicModels = options.fetchDynamicModels;
+								if (strategy === "online-if-uncached" && this.authStorage.hasOAuth(options.providerId)) {
+									if (!isCurrentDiscovery()) return null;
+									// The manager calls this only after cache admission requires network discovery.
+									const [refreshed] = await this.#collectBuiltInModelManagerOptions(
+										new Set(),
+										new Set([options.providerId]),
+										credentialSessionId,
+										"online",
+									);
+									if (
+										!refreshed ||
+										refreshed.credentialRowId !== credentialRowId ||
+										refreshed.endpoint !== endpoint
+									)
+										return null;
+									apiKey = refreshed.apiKey;
+									authGeneration = refreshed.authGeneration;
+									if (!isCurrentDiscovery()) return null;
+									fetchDynamicModels = refreshed.options.fetchDynamicModels;
+								}
+								const models = await fetchDynamicModels?.();
 								if (models === null || models === undefined) return null;
 								const sanitizedModels = this.#stripModelBaseUrlQueries(models ?? []);
 								if (canUseCredentialDerivedXiaomiEndpoint) {
@@ -5746,7 +5869,8 @@ export class ModelRegistry {
 			const evidence = this.#descriptorDiscoveryEvidence.get(options.providerId);
 			const refreshStrategy =
 				strategy === "online-if-uncached" &&
-				(evidence?.authGeneration !== authGeneration ||
+				evidence !== undefined &&
+				(evidence.authGeneration !== authGeneration ||
 					evidence.endpoint !== endpoint ||
 					evidence.projectId !== projectId)
 					? "online"
@@ -6832,12 +6956,22 @@ export class ModelRegistry {
 		});
 	}
 
-	#rebuildCanonicalIndex(): void {
+	#getCanonicalIndex(): CanonicalModelIndex {
+		if (this.#canonicalIndex === undefined) {
+			const source = this.#suspendedCanonicalSource;
+			this.#canonicalIndex = source
+				? buildCanonicalModelIndex(source.models, source.equivalence)
+				: buildCanonicalModelIndex(this.#models, this.#equivalenceConfig);
+		}
+		return this.#canonicalIndex;
+	}
+
+	#invalidateCanonicalIndex(): void {
 		if (this.#rebuildSuspended > 0) {
 			this.#rebuildPending = true;
 			return;
 		}
-		this.#canonicalIndex = buildCanonicalModelIndex(this.#models, this.#equivalenceConfig);
+		this.#canonicalIndex = undefined;
 		this.#invalidateAvailableModels();
 		this.#notifyCatalogChanged();
 		this.#rebuildPending = false;
@@ -6858,6 +6992,12 @@ export class ModelRegistry {
 	}
 
 	#suspendRebuild(): void {
+		if (this.#rebuildSuspended === 0 && this.#canonicalIndex === undefined) {
+			this.#suspendedCanonicalSource = {
+				models: this.#models,
+				equivalence: this.#equivalenceConfig,
+			};
+		}
 		this.#rebuildSuspended += 1;
 	}
 
@@ -6865,11 +7005,14 @@ export class ModelRegistry {
 		if (this.#rebuildSuspended > 0) {
 			this.#rebuildSuspended -= 1;
 		}
-		if (this.#rebuildSuspended === 0 && this.#rebuildPending) {
-			this.#rebuildPending = false;
-			this.#canonicalIndex = buildCanonicalModelIndex(this.#models, this.#equivalenceConfig);
-			this.#invalidateAvailableModels();
-			this.#notifyCatalogChanged();
+		if (this.#rebuildSuspended === 0) {
+			this.#suspendedCanonicalSource = undefined;
+			if (this.#rebuildPending) {
+				this.#rebuildPending = false;
+				this.#canonicalIndex = undefined;
+				this.#invalidateAvailableModels();
+				this.#notifyCatalogChanged();
+			}
 		}
 	}
 
@@ -7239,7 +7382,7 @@ export class ModelRegistry {
 	getCanonicalModels(options?: CanonicalModelQueryOptions): CanonicalModelRecord[] {
 		const filterPlan = this.#buildCanonicalVariantFilterPlan(options);
 		const records: CanonicalModelRecord[] = [];
-		for (const record of this.#canonicalIndex.records) {
+		for (const record of this.#getCanonicalIndex().records) {
 			const variants = this.#filterCanonicalVariants(record, options, filterPlan);
 			if (variants.length === 0) {
 				continue;
@@ -7266,7 +7409,7 @@ export class ModelRegistry {
 		);
 		const modelOrder = this.#catalogModelOrder();
 		const selections: CanonicalModelSelection[] = [];
-		for (const record of this.#canonicalIndex.records) {
+		for (const record of this.#getCanonicalIndex().records) {
 			const variants = this.#filterCanonicalVariants(record, options, filterPlan);
 			if (variants.length === 0) {
 				continue;
@@ -7284,7 +7427,7 @@ export class ModelRegistry {
 	}
 
 	getCanonicalVariants(canonicalId: string, options?: CanonicalModelQueryOptions): CanonicalModelVariant[] {
-		const record = this.#canonicalIndex.byId.get(canonicalId.trim().toLowerCase());
+		const record = this.#getCanonicalIndex().byId.get(canonicalId.trim().toLowerCase());
 		if (!record) {
 			return [];
 		}
@@ -7327,7 +7470,8 @@ export class ModelRegistry {
 	 */
 	resolveModelByLookupAlias(alias: string, options?: CanonicalModelQueryOptions): Model<Api> | undefined {
 		const normalizedAlias = alias.trim().toLowerCase();
-		const aliasSelectors = this.#canonicalIndex.aliases.get(normalizedAlias);
+		const canonicalIndex = this.#getCanonicalIndex();
+		const aliasSelectors = canonicalIndex.aliases.get(normalizedAlias);
 		if (!aliasSelectors || aliasSelectors.length === 0) return undefined;
 
 		const candidateKeys = options?.candidates
@@ -7339,9 +7483,9 @@ export class ModelRegistry {
 			: undefined;
 		const eligible: CanonicalModelVariant[] = [];
 		for (const aliasSelector of aliasSelectors) {
-			const canonicalId = this.#canonicalIndex.bySelector.get(aliasSelector);
+			const canonicalId = canonicalIndex.bySelector.get(aliasSelector);
 			if (canonicalId === undefined) continue;
-			const record = this.#canonicalIndex.byId.get(canonicalId.trim().toLowerCase());
+			const record = canonicalIndex.byId.get(canonicalId.trim().toLowerCase());
 			if (!record) continue;
 			const variant = record.variants.find(entry => entry.selector.toLowerCase() === aliasSelector);
 			if (!variant) continue;
@@ -7369,7 +7513,7 @@ export class ModelRegistry {
 	 */
 	lookupAliasExists(alias: string): boolean {
 		const normalized = alias.trim().toLowerCase();
-		return this.#canonicalIndex.aliases.has(normalized);
+		return this.#getCanonicalIndex().aliases.has(normalized);
 	}
 
 	/**
@@ -7430,9 +7574,10 @@ export class ModelRegistry {
 		if (!scope) return false;
 		const normalized = selector.trim();
 		if (!normalized) return false;
-		const canonicalId = this.#canonicalIndex.bySelector.get(normalized.toLowerCase());
+		const canonicalIndex = this.#getCanonicalIndex();
+		const canonicalId = canonicalIndex.bySelector.get(normalized.toLowerCase());
 		if (!canonicalId) return false;
-		const record = this.#canonicalIndex.byId.get(canonicalId.trim().toLowerCase());
+		const record = canonicalIndex.byId.get(canonicalId.trim().toLowerCase());
 		const variant = record?.variants.find(candidate => candidate.selector.toLowerCase() === normalized.toLowerCase());
 		if (!variant) return false;
 		this.#rememberCanonicalVariant(scope, variant.selector);
@@ -7440,7 +7585,7 @@ export class ModelRegistry {
 	}
 
 	getCanonicalId(model: Model<Api>): string | undefined {
-		return this.#canonicalIndex.bySelector.get(formatCanonicalVariantSelector(model).toLowerCase());
+		return this.#getCanonicalIndex().bySelector.get(formatCanonicalVariantSelector(model).toLowerCase());
 	}
 
 	/**
@@ -7451,7 +7596,7 @@ export class ModelRegistry {
 		const scope = sessionId.trim();
 		if (!scope) return false;
 		const selector = formatCanonicalVariantSelector(model);
-		if (!this.#canonicalIndex.bySelector.has(selector.toLowerCase())) return false;
+		if (!this.#getCanonicalIndex().bySelector.has(selector.toLowerCase())) return false;
 		this.#rememberCanonicalVariant(scope, selector);
 		return true;
 	}
@@ -8025,7 +8170,7 @@ export class ModelRegistry {
 			if (authHeader === true && resolved && (ownsAuthorization || !hadAuthorization))
 				this.#generatedAuthHeaders.set(model, { authorization: model.headers.Authorization });
 		}
-		this.#rebuildCanonicalIndex();
+		this.#invalidateCanonicalIndex();
 	}
 
 	#applyEffectiveAuthHeader(model: Model<Api>, apiKey: string | undefined): void {
@@ -8110,6 +8255,7 @@ export class ModelRegistry {
 			refreshOAuth?: boolean;
 			baseUrl?: string;
 			credentialSessionId?: string;
+			credentialRowId?: number;
 		} = {},
 	): Promise<string | undefined> {
 		this.#refreshRotatingConfigApiKey(provider);
@@ -8125,11 +8271,18 @@ export class ModelRegistry {
 			return this.authStorage.getApiKey(provider, options.credentialSessionId, {
 				baseUrl: options.baseUrl,
 				owner: this.#authStorageConfigOwner,
+				...(options.credentialRowId !== undefined
+					? { credentialSelector: { kind: "id" as const, value: String(options.credentialRowId) } }
+					: {}),
 			});
 		}
-		const peekOptions = options.credentialSessionId
-			? { owner: this.#authStorageConfigOwner, sessionId: options.credentialSessionId }
-			: { owner: this.#authStorageConfigOwner };
+		const peekOptions = {
+			owner: this.#authStorageConfigOwner,
+			sessionId: options.credentialSessionId,
+			...(options.credentialRowId !== undefined
+				? { credentialSelector: { kind: "id" as const, value: String(options.credentialRowId) } }
+				: {}),
+		};
 		return options.ignoreCredentiallessFallback
 			? this.authStorage.peekApiKey(provider, peekOptions)
 			: this.#getApiKeyOrNoAuth(provider, () => this.authStorage.peekApiKey(provider, peekOptions));
@@ -8200,7 +8353,7 @@ export class ModelRegistry {
 		this.#lastStaticLoadMtime = null;
 		this.#staticModelsLoaded = false;
 		this.#reloadStaticModels();
-		this.#rebuildCanonicalIndex();
+		this.#invalidateCanonicalIndex();
 	}
 
 	/**
@@ -8439,14 +8592,14 @@ export class ModelRegistry {
 				});
 				if (credential) {
 					this.#models = this.#finalizeModels(config.oauth.modifyModels(withModelOverrides, credential));
-					this.#rebuildCanonicalIndex();
+					this.#invalidateCanonicalIndex();
 					this.#rebuildProviderActivity();
 					return;
 				}
 			}
 
 			this.#models = this.#finalizeModels(withModelOverrides);
-			this.#rebuildCanonicalIndex();
+			this.#invalidateCanonicalIndex();
 			this.#rebuildProviderActivity();
 			return;
 		}
@@ -8484,7 +8637,7 @@ export class ModelRegistry {
 					if (model.provider === providerName) this.#applyEffectiveAuthHeader(model, undefined);
 				}
 			}
-			this.#rebuildCanonicalIndex();
+			this.#invalidateCanonicalIndex();
 			this.#rebuildProviderActivity();
 		}
 	}
