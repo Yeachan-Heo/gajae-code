@@ -59,6 +59,12 @@ export interface ProviderPresetSummary {
 	provider: string;
 	/** models.yml already has this provider; adding again needs `replace: true`. */
 	configured: boolean;
+	/**
+	 * The address models.yml holds for the provider, without userinfo, query or fragment (as
+	 * `provider.endpoint.get` returns it), so a client can prefill a preset that takes `baseUrl`.
+	 * Null when the provider is not configured or its entry has no usable address.
+	 */
+	configuredBaseUrl: string | null;
 }
 
 export type ProviderEndpointSource = "models.yml" | "env" | "default";
@@ -588,6 +594,9 @@ export class ProviderSetupControls {
 				keyStored,
 				provider: preset.providerId,
 				configured: Object.hasOwn(configured, preset.providerId),
+				configuredBaseUrl: Object.hasOwn(configured, preset.providerId)
+					? (displayUrl(configured[preset.providerId]?.baseUrl) ?? null)
+					: null,
 			};
 		});
 	}

@@ -155,11 +155,42 @@ describe("SDK secure-local provider setup controls", () => {
 			keyStored: false,
 			provider: "minimax-code",
 			configured: false,
+			configuredBaseUrl: null,
 		});
-		expect(presets.find(preset => preset.id === "litellm")).toMatchObject({ baseUrl: null, requiresBaseUrl: true });
+		expect(presets.find(preset => preset.id === "litellm")).toMatchObject({
+			baseUrl: null,
+			requiresBaseUrl: true,
+			configuredBaseUrl: null,
+		});
 		process.env.MINIMAX_CODE_API_KEY = "env-key";
 		const withEnv = (await controls.execute("provider.presets.list", {})) as ProviderPresetSummary[];
 		expect(withEnv.find(preset => preset.id === "minimax")?.needsKey).toBe(false);
+	});
+
+	// A preset that takes the user's address: after a reload the client can only prefill it from here.
+	it("lists the address a configured preset was saved with, without credentials or query", async () => {
+		const listed = async () =>
+			((await controls.execute("provider.presets.list", {})) as ProviderPresetSummary[]).find(
+				preset => preset.id === "litellm",
+			);
+		await controls.execute("provider.preset.add", {
+			presetId: "litellm",
+			baseUrl: "https://gateway.example.test/litellm/v1",
+			apiKey: "sk-lite",
+		});
+		expect(await listed()).toMatchObject({
+			configured: true,
+			configuredBaseUrl: "https://gateway.example.test/litellm/v1",
+		});
+		// Written outside gjc with userinfo and a query: only origin and path are returned.
+		const document = YAML.parse(await Bun.file(modelsPath).text()) as {
+			providers: Record<string, Record<string, unknown>>;
+		};
+		document.providers.litellm!.baseUrl = "https://user:secret@gateway.example.test/litellm/v1?key=secret";
+		await Bun.write(modelsPath, YAML.stringify(document));
+		const entry = await listed();
+		expect(entry?.configuredBaseUrl).toBe("https://gateway.example.test/litellm/v1");
+		expect(JSON.stringify(entry)).not.toContain("secret");
 	});
 
 	it("adds a preset with a pasted key as a stored credential", async () => {

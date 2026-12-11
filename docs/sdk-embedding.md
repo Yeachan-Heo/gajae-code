@@ -476,7 +476,7 @@ paths, endpoint replies and exception text are not included.
 
 | Operation | Input | Result |
 | --- | --- | --- |
-| `provider.presets.list` | `{}` | `[{ id, name, description, compatibility, baseUrl, requiresBaseUrl, needsKey, keyStored, provider, configured }]` |
+| `provider.presets.list` | `{}` | `[{ id, name, description, compatibility, baseUrl, requiresBaseUrl, needsKey, keyStored, provider, configured, configuredBaseUrl }]` |
 | `provider.preset.add` | `{ presetId, apiKey?, baseUrl?, replace?, keepStoredKey? }` | `{ provider, saved, credential, catalogRefreshed, catalogStatus? }` |
 | `provider.custom.add` | `{ id, compatibility, api?, baseUrl, apiKey, models?, discover?, replace?, keepStoredKey? }` | `{ provider, saved, credential, catalogRefreshed, catalogStatus? }` |
 | `provider.endpoint.get` | `{ provider }` | `{ provider, fields, values, source, keyless? }` |
@@ -502,6 +502,9 @@ paths, endpoint replies and exception text are not included.
   while `needsKey` is true. `credential`
   reports `stored` when a stored key is used, and `unverified` when the store
   could not be read to tell. `baseUrl` is accepted only for presets with `requiresBaseUrl`.
+  `configuredBaseUrl` is the address models.yml holds for a configured preset
+  (without userinfo, query or fragment, as `endpoint.get` returns it), so a
+  client can prefill it after a reload; null otherwise.
 - Custom ids cannot be built-in, preset or catalog ids; a custom id that only
   `models.yml` declares can be replaced. No add or endpoint write touches an id
   an active extension provides (with or without models, even if `models.yml`
