@@ -802,6 +802,7 @@ describe("InputController escape behavior", () => {
 
 		expect(spies.abortCompaction).not.toHaveBeenCalled();
 		expect(spies.abortHandoff).not.toHaveBeenCalled();
+		expect(spies.abort).toHaveBeenCalledTimes(1);
 		expect(spies.abort).toHaveBeenCalledWith(expect.objectContaining({ cause: "user_interrupt" }));
 		expect(spies.clearEditor).not.toHaveBeenCalled();
 		expect(editor.getText()).toBe("draft while compacting");
@@ -832,6 +833,7 @@ describe("InputController escape behavior", () => {
 		controller.setupKeyHandlers();
 		editor.onEscape?.();
 
+		expect(spies.abort).toHaveBeenCalledTimes(1);
 		expect(spies.abort).toHaveBeenCalledWith(expect.objectContaining({ cause: "user_interrupt" }));
 		expect(spies.abortCompaction).not.toHaveBeenCalled();
 		expect(spies.abortHandoff).not.toHaveBeenCalled();
@@ -940,8 +942,10 @@ describe("InputController escape behavior", () => {
 				setup: (ctx: InteractiveModeContext) => {
 					(ctx.session as { isCompacting: boolean }).isCompacting = true;
 				},
-				assert: (spies: ReturnType<typeof createContext>["spies"]) =>
-					expect(spies.abort).toHaveBeenCalledWith(expect.objectContaining({ cause: "user_interrupt" })),
+				assert: (spies: ReturnType<typeof createContext>["spies"]) => {
+					expect(spies.abort).toHaveBeenCalledTimes(1);
+					expect(spies.abort).toHaveBeenCalledWith(expect.objectContaining({ cause: "user_interrupt" }));
+				},
 			},
 			{
 				name: "retry",
