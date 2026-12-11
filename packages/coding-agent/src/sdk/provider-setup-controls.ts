@@ -656,15 +656,23 @@ export class ProviderSetupControls {
 		}
 		if (!this.#current()) return { catalogRefreshed: false, catalogStatus: "unreachable" };
 		if (registry.getError()?.id === "models") return { catalogRefreshed: false, catalogStatus: "config_error" };
-		// A fetch failure is recorded as discovery state, not thrown. Providers discovered through
-		// their bundled descriptor keep no state; for them a listed model is the evidence.
+		// A fetch failure is recorded as discovery state, not thrown. Providers discovered through their
+		// bundled descriptor keep no state: only a fetch from the configured endpoint is a refresh, as
+		// bundled entries or a stale cached catalog would list models after a failed one too.
 		const state = registry.getProviderDiscoveryState(provider);
-		const catalogStatus = state
-			? DISCOVERY_CATALOG_STATUS[state.status]
-			: registry.getAll(this.#credentialSessionId).some(model => model.provider === provider)
-				? undefined
-				: "empty";
+		const catalogStatus = state ? DISCOVERY_CATALOG_STATUS[state.status] : this.#descriptorCatalogStatus(provider);
 		return catalogStatus ? { catalogRefreshed: false, catalogStatus } : { catalogRefreshed: true };
+	}
+
+	#descriptorCatalogStatus(provider: string): ProviderCatalogStatus | undefined {
+		const registry = this.#session.modelRegistry;
+		const listed = registry.getAll(this.#credentialSessionId).some(model => model.provider === provider);
+		const discovery = registry.getDescriptorDiscoveryResult(provider);
+		// No descriptor: nothing is fetched, and the provider's own models are its catalog.
+		if (!discovery) return listed ? undefined : "empty";
+		// `empty` only after a response that listed no usable model.
+		if (discovery.fetched) return discovery.modelCount > 0 && listed ? undefined : "empty";
+		return listed ? "stale" : "unreachable";
 	}
 
 	/**

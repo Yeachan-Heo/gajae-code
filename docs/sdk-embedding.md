@@ -561,11 +561,13 @@ paths, endpoint replies and exception text are not included.
   provider's catalog from its (new) address, so a cached row from its previous
   address or an earlier failed attempt cannot stand in for it; the fetch also
   rewrites the shared model cache other sessions and the terminal read.
-  `catalogRefreshed` is true only when that fetch succeeded (or, for a provider
-  without discovery state, the provider lists models); otherwise the save still
-  stands and `catalogStatus` says why: `unreachable` (no answer), `unauthenticated`
-  (no accepted key), `empty` (no models), `stale` (fetch failed, an earlier list
-  remains) or `config_error`. Refusal messages are written for people and name
+  `catalogRefreshed` is true only when that fetch succeeded and listed models.
+  A provider discovered through its bundled descriptor keeps no discovery state:
+  only a fetch from its configured address counts, never its bundled entries or
+  a cached list (a provider with no discovery at all counts its listed models).
+  Otherwise the save still stands and `catalogStatus` says why: `unreachable`
+  (no answer), `unauthenticated` (no accepted key), `empty` (it answered with no
+  models), `stale` (fetch failed, an earlier list remains) or `config_error`. Refusal messages are written for people and name
   no request fields.
 - `preset.add`, `custom.add` and `endpoint.set` share one rule: saving a
   provider at another origin than its current one, while anything would send
