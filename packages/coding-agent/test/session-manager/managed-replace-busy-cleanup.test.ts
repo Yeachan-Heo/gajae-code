@@ -348,7 +348,10 @@ describe("a refused copy whose receipt no longer matches its record", () => {
 		const record = (id: string) => Buffer.from(`${JSON.stringify({ type: "session", id })}\n`);
 		store.publishNoReplaceSync(name, record("seed"));
 		const receipts = () => fs.readdirSync(root).filter(entry => entry.startsWith(".gjc-replace-cleanup-"));
+		// The registry is module-global and earlier tests in this file (off Linux) leave their own attempts in
+		// it, so only the attempt each refusal adds is asserted on.
 		const refuse = (tamper: boolean) => {
+			const before = new Set(refusedReplacementCopyAttemptsForTests());
 			const original = native.exactReplacePath;
 			vi.spyOn(native, "exactReplacePath").mockImplementation((source, target, from, to) =>
 				target === transcript ? { ok: false, code: "destination_busy" } : original(source, target, from, to),
@@ -365,8 +368,8 @@ describe("a refused copy whose receipt no longer matches its record", () => {
 			vi.restoreAllMocks();
 			const [receipt] = receipts();
 			expect(receipt).toBeDefined();
-			const recorded = refusedReplacementCopyAttemptsForTests();
-			expect(recorded).toHaveLength(1);
+			const added = refusedReplacementCopyAttemptsForTests().filter(attempt => !before.has(attempt));
+			expect(added).toHaveLength(1);
 			if (tamper) {
 				// Rewrite the receipt's recorded copy in place (same inode): the gate no longer matches.
 				const receiptPath = path.join(root, receipt!);
@@ -374,14 +377,14 @@ describe("a refused copy whose receipt no longer matches its record", () => {
 				parsed.successor.size += 1;
 				fs.writeFileSync(receiptPath, JSON.stringify(parsed));
 			}
-			return recorded[0]!;
+			return added[0]!;
 		};
 		try {
 			// Control: a matching receipt is reclaimed and its record dropped.
-			refuse(false);
+			const control = refuse(false);
 			store.publishNoReplaceSync("control.jsonl", record("control"));
 			expect(receipts()).toEqual([]);
-			expect(refusedReplacementCopyAttemptsForTests()).toEqual([]);
+			expect(refusedReplacementCopyAttemptsForTests()).not.toContain(control);
 
 			// A mismatched receipt is retired as before (its copy left alone), and its record goes with it.
 			for (let round = 0; round < 3; round++) {
@@ -390,7 +393,6 @@ describe("a refused copy whose receipt no longer matches its record", () => {
 				expect(receipts()).toEqual([]);
 				expect(refusedReplacementCopyAttemptsForTests()).not.toContain(attempt);
 			}
-			expect(refusedReplacementCopyAttemptsForTests()).toEqual([]);
 			// Nothing proves those copies are the refused ones any more, so all three stay where they are.
 			expect(fs.readdirSync(root).filter(entry => entry.endsWith(".replacement"))).toHaveLength(3);
 		} finally {
