@@ -448,7 +448,9 @@ auth catalog (`getProviderAuthDescriptor`): `displayName`, `category`
 `methods` and `desktopHidden?`. `methods` says how the provider registers:
 
 - `signIn` (`browser`, `device`, `key-page`, `email-code`; `manualCodeFallback`
-  when a pasted code can replace the browser callback);
+  when a pasted code can replace the browser callback, `manualCodeOnly` when
+  the sign-in has no callback and finishes only with the pasted code, as for
+  `glm-zcode`);
 - `apiKey` (`required`, `validates`, `envVars`, and `replacesSignIn` when the
   provider also signs in). It is absent where a stored key is never used:
   `openai-codex`, `openai-codex-device`,
