@@ -1130,77 +1130,136 @@ test.serial("refusing a busy skill leaves no pending display", async () => {
 	}
 });
 
-test.serial("cancellation during an earlier reservation rejects the queued skill without acceptance", async () => {
-	const active = await startActiveTurnWithFixtureSkill({ planMode: false });
-	const entered = Promise.withResolvers<void>();
-	const release = Promise.withResolvers<void>();
-	const controller = new AbortController();
-	const accepted = vi.fn();
-	const earlier = active.session.submitUserMessage("reserved predecessor", {
-		deliverAs: "followUp",
-		trackSubmission: true,
-		sdkRunCapability: createSdkRunCapability("skill-reservation-cancel"),
-		onPreflightAcceptCommit: async () => {
-			entered.resolve();
-			await release.promise;
+for (const externalSignal of [true, false]) {
+	test.serial(
+		`cancellation during an earlier reservation rejects the queued skill without acceptance (external=${externalSignal})`,
+		async () => {
+			const active = await startActiveTurnWithFixtureSkill({ planMode: false });
+			const entered = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			const controller = new AbortController();
+			const accepted = vi.fn();
+			const earlier = active.session.submitUserMessage("reserved predecessor", {
+				deliverAs: "followUp",
+				trackSubmission: true,
+				sdkRunCapability: createSdkRunCapability("skill-reservation-cancel"),
+				onPreflightAcceptCommit: async () => {
+					entered.resolve();
+					await release.promise;
+				},
+			} as never);
+			const earlierOutcome = earlier.then(
+				() => "accepted",
+				(error: unknown) => error,
+			);
+			await entered.promise;
+			const dispatchEntered = Promise.withResolvers<void>();
+			const original = active.session.promptCustomMessage.bind(active.session);
+			vi.spyOn(active.session, "promptCustomMessage").mockImplementation(async (...args) => {
+				const result = original(...args);
+				dispatchEntered.resolve();
+				return result;
+			});
+			const pending = active.session.prompt("Please /skill:fixture-skill continue", {
+				streamingBehavior: "followUp",
+				preflightSignal: externalSignal ? controller.signal : undefined,
+				onPreflightAcceptCommit: accepted,
+			});
+			const outcome = pending.then(
+				() => "accepted",
+				(error: unknown) => error,
+			);
+			try {
+				await dispatchEntered.promise;
+				if (externalSignal) controller.abort();
+				else active.session.cancelPendingPreflightForTerminalAbort();
+				release.resolve();
+				if (externalSignal) expect(await earlierOutcome).toBe("accepted");
+				else expect(await earlierOutcome).toMatchObject({ code: "busy" });
+				expect(await outcome).toMatchObject({ code: "busy" });
+				expect(accepted).not.toHaveBeenCalled();
+				expect(active.session.getQueuedMessages().followUp).not.toContain("/skill:fixture-skill Please continue");
+			} finally {
+				release.resolve();
+				await earlierOutcome;
+				await outcome;
+				active.release();
+				await active.activePrompt;
+				await active.session.waitForIdle();
+			}
 		},
-	} as never);
-	await entered.promise;
-	const dispatchEntered = Promise.withResolvers<void>();
-	const original = active.session.promptCustomMessage.bind(active.session);
-	vi.spyOn(active.session, "promptCustomMessage").mockImplementation(async (...args) => {
-		const result = original(...args);
-		dispatchEntered.resolve();
-		return result;
-	});
-	const pending = active.session.prompt("Please /skill:fixture-skill continue", {
-		streamingBehavior: "followUp",
-		preflightSignal: controller.signal,
-		onPreflightAcceptCommit: accepted,
-	});
-	const outcome = pending.then(
-		() => "accepted",
-		(error: unknown) => error,
 	);
-	try {
-		await dispatchEntered.promise;
-		controller.abort();
-		release.resolve();
-		await earlier;
-		expect(await outcome).toMatchObject({ code: "busy" });
-		expect(accepted).not.toHaveBeenCalled();
-		expect(active.session.getQueuedMessages().followUp).not.toContain("/skill:fixture-skill Please continue");
-	} finally {
-		release.resolve();
-		await earlier;
-		await outcome;
-		active.release();
-		await active.activePrompt;
-		await active.session.waitForIdle();
-	}
-});
+}
 
-test.serial("F5: aborting after inline-skill queue admission removes the queued skill before it runs", async () => {
-	const active = await startActiveTurnWithFixtureSkill({ planMode: false });
-	const controller = new AbortController();
-	try {
-		await active.session.prompt("Please handle /skill:fixture-skill now", {
-			streamingBehavior: "followUp",
-			preflightSignal: controller.signal,
-			onPreflightAcceptCommit: () => {},
-		});
-		expect(active.session.agent.snapshotFollowUp()).toHaveLength(1);
+for (const streamingBehavior of ["followUp", "steer"] as const) {
+	test.serial(`rejected inline skill acceptance cancels only its ${streamingBehavior} queue owner`, async () => {
+		const active = await startActiveTurnWithFixtureSkill({ planMode: false });
+		const intentEntries = () =>
+			active.session.sessionManager
+				.getEntries()
+				.filter(entry => entry.type === "custom" && entry.customType === "workflow-intent-diff");
+		const acceptedIntents = intentEntries();
+		try {
+			await active.session.sendCustomMessage(
+				{ customType: "unrelated", content: "Keep this queued", display: false },
+				{ deliverAs: streamingBehavior },
+			);
+			await expect(
+				active.session.prompt("Please /skill:fixture-skill reject", {
+					streamingBehavior,
+					onPreflightAcceptCommit: async () => {
+						throw new Error("acceptance rejected");
+					},
+				}),
+			).rejects.toThrow("acceptance rejected");
+			expect(intentEntries()).toEqual(acceptedIntents);
+			const queued = [...active.session.agent.snapshotFollowUp(), ...active.session.agent.snapshotSteering()];
+			expect(queued.filter(message => message.role === "custom" && message.customType === "unrelated")).toHaveLength(
+				1,
+			);
+			expect(
+				queued.filter(message => message.role === "custom" && message.customType === "skill-prompt"),
+			).toHaveLength(0);
+		} finally {
+			active.release();
+			await active.activePrompt;
+			await active.session.waitForIdle();
+		}
+		expect(
+			active.session.messages.some(
+				message => message.role === "custom" && JSON.stringify(message.content).includes("Fixture skill body"),
+			),
+		).toBe(false);
+	});
+}
 
-		controller.abort();
-		await Bun.sleep(0);
-		expect(active.session.agent.snapshotFollowUp()).toHaveLength(0);
-	} finally {
-		active.release();
-		await active.activePrompt;
-		await active.session.waitForIdle();
-	}
-	const ranSkill = active.session.messages.some(
-		message => message.role === "custom" && JSON.stringify(message.content).includes("Fixture skill body"),
+for (const externalSignal of [true, false]) {
+	test.serial(
+		`F5: aborting after inline-skill queue admission removes the queued skill before it runs (external=${externalSignal})`,
+		async () => {
+			const active = await startActiveTurnWithFixtureSkill({ planMode: false });
+			const controller = new AbortController();
+			try {
+				await active.session.prompt("Please handle /skill:fixture-skill now", {
+					streamingBehavior: "followUp",
+					preflightSignal: externalSignal ? controller.signal : undefined,
+					onPreflightAcceptCommit: () => {},
+				});
+				expect(active.session.agent.snapshotFollowUp()).toHaveLength(1);
+
+				if (externalSignal) controller.abort();
+				else active.session.cancelPendingPreflightForTerminalAbort();
+				await Bun.sleep(0);
+				expect(active.session.agent.snapshotFollowUp()).toHaveLength(0);
+			} finally {
+				active.release();
+				await active.activePrompt;
+				await active.session.waitForIdle();
+			}
+			const ranSkill = active.session.messages.some(
+				message => message.role === "custom" && JSON.stringify(message.content).includes("Fixture skill body"),
+			);
+			expect(ranSkill).toBe(false);
+		},
 	);
-	expect(ranSkill).toBe(false);
-});
+}

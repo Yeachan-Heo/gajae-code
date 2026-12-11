@@ -3411,6 +3411,7 @@ interface SessionRecapSnapshot extends SessionRecapTurn {
 /** Delivery options of {@link AgentSession.sendCustomMessage}. */
 interface SendCustomMessageOptions {
 	triggerTurn?: boolean;
+	onQueuedOwner?: (owner: QueuedFollowUpOwner) => void;
 	/** Cancels queued delivery before the message is consumed. */
 	preflightSignal?: AbortSignal;
 	deliverAs?: "steer" | "followUp" | "nextTurn";
@@ -17180,6 +17181,7 @@ export class AgentSession {
 		try {
 			await this.promptCustomMessage(skillPromptMessage, {
 				...internalOptions,
+				...(promptAdmissionFence && this.isStreaming ? { preflightSignal: promptAdmissionFence.signal } : {}),
 				...(promptAdmissionFence ? { promptPreflightGuard: assertPromptAdmission } : {}),
 				...(promptPrelude ? { promptPrelude } : {}),
 			} as InternalCustomMessageOptions);
@@ -18829,24 +18831,37 @@ export class AgentSession {
 			}
 			if (preclaimedUserIntentEpoch !== undefined)
 				this.#deepInterviewPreclaimedCustomInputEpochs.set(message, preclaimedUserIntentEpoch);
-			await this.sendCustomMessage(message, {
-				deliverAs: options.streamingBehavior,
-				followUpQueuePolicy: options.followUpQueuePolicy,
-				steerQueuePolicy: options.steerQueuePolicy,
-				onQueuedPromoted: options.onQueuedPromoted,
-				// Carry cancellation through queued skill follow-up (review P2 #7321).
-				preflightSignal: options.preflightSignal,
-			});
-			if (options.promptPrelude?.workflowIntentDiff)
-				this.sessionManager.appendCustomEntry(
-					WORKFLOW_INTENT_DIFF_CUSTOM_TYPE,
-					options.promptPrelude.workflowIntentDiff,
-				);
-			this.#assertExternalSessionIngress();
-			if (options?.onPreflightAcceptCommit) await options.onPreflightAcceptCommit();
-			else options?.onPreflightAccepted?.();
-			this.#assertExternalSessionIngress();
-			options.promptPrelude?.onQueued?.();
+			let queuedOwner: QueuedFollowUpOwner | undefined;
+			try {
+				await this.sendCustomMessage(message, {
+					deliverAs: options.streamingBehavior,
+					followUpQueuePolicy: options.followUpQueuePolicy,
+					steerQueuePolicy: options.steerQueuePolicy,
+					onQueuedPromoted: options.onQueuedPromoted,
+					// Carry cancellation through queued skill follow-up (review P2 #7321).
+					preflightSignal: options.preflightSignal,
+					onQueuedOwner: owner => {
+						queuedOwner = owner;
+					},
+				});
+				options.promptPreflightGuard?.();
+				if (options.preflightSignal?.aborted) throw promptPreflightCancelledError();
+				this.#assertExternalSessionIngress();
+				if (options.onPreflightAcceptCommit) await options.onPreflightAcceptCommit();
+				else options.onPreflightAccepted?.();
+				options.promptPreflightGuard?.();
+				if (options.preflightSignal?.aborted) throw promptPreflightCancelledError();
+				this.#assertExternalSessionIngress();
+				if (options.promptPrelude?.workflowIntentDiff)
+					this.sessionManager.appendCustomEntry(
+						WORKFLOW_INTENT_DIFF_CUSTOM_TYPE,
+						options.promptPrelude.workflowIntentDiff,
+					);
+				options.promptPrelude?.onQueued?.();
+			} catch (error) {
+				queuedOwner?.cancel();
+				throw error;
+			}
 			return;
 		}
 
@@ -20525,6 +20540,7 @@ export class AgentSession {
 	): Promise<void> {
 		this.#assertRecoveryHydrationPromoted();
 		this.#assertExternalSessionIngress();
+		if (options?.preflightSignal?.aborted) throw promptPreflightCancelledError();
 		const appMessage: CustomMessage<T> = {
 			role: "custom",
 			customType: message.customType,
@@ -20566,6 +20582,7 @@ export class AgentSession {
 					return true;
 				};
 				this.#bindPreflightAbortCancellation(options?.preflightSignal, { cancel: cancelAdmittedSteer });
+				options.onQueuedOwner?.({ cancel: cancelAdmittedSteer });
 			} else {
 				// No live run to steer, so this becomes next-turn work. Provenance —
 				// never the caller's `triggerTurn` delivery preference — decides what a
@@ -20600,6 +20617,7 @@ export class AgentSession {
 				// Bind cancellation signal to queued follow-up so an aborted preflight prevents execution
 				// (review P2 issue #7321)
 				this.#bindPreflightAbortCancellation(options?.preflightSignal, queuedFollowUp);
+				options.onQueuedOwner?.(queuedFollowUp);
 				if (options.preflightSignal?.aborted) throw promptPreflightCancelledError();
 				if (this.#abortUnwind && !sequential) this.#abortUnwindSteerFallbacks.push(appMessage);
 				// The chip now describes follow-up work: keep its mode and identity
@@ -20645,6 +20663,7 @@ export class AgentSession {
 			);
 			// Bind abort signal to the queued custom-message follow-up (review P2 #7321).
 			this.#bindPreflightAbortCancellation(options?.preflightSignal, queuedFollowUp);
+			options?.onQueuedOwner?.(queuedFollowUp);
 			if (options?.preflightSignal?.aborted) throw promptPreflightCancelledError();
 			this.#bindCustomDisplayEntry(appMessage, "followUp");
 			if (independentOfTurn) {

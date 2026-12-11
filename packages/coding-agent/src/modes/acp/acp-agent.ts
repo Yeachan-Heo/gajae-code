@@ -1671,14 +1671,12 @@ export function acpSkillInvocation(
 	inlineSkills?: ReadonlyMap<string, { name: string }>,
 ): { name: string; args: string } | undefined {
 	if (!blocks.every(block => block.type === "text")) return undefined;
-	const text = blocks
-		.map(block => block.text)
-		.join("\n")
-		.trim();
+	const rawText = blocks.map(block => block.text).join("\n");
+	const text = rawText.trim();
 	const match = /^\/skill:([^\s]+)(?:\s+([\s\S]*))?$/.exec(text);
 	if (blocks.length === 1 && match?.[1]) return { name: match[1], args: match[2]?.trim() ?? "" };
 	if (text.startsWith("/") || !inlineSkills) return undefined;
-	const invocations = parseSkillInvocations(text, inlineSkills);
+	const invocations = parseSkillInvocations(rawText, inlineSkills);
 	if (invocations.length !== 1) return undefined;
 	const invocation = invocations[0];
 	if (!invocation) return undefined;

@@ -881,6 +881,22 @@ test("ACP inline skill dispatch joins all text blocks in protocol order", async 
 	}
 });
 
+test("ACP inline skill dispatch preserves an indented-code prefix", async () => {
+	const fixture = await createFixture({ skillCatalogNames: ["fixture-skill"] });
+	try {
+		const pending = prompt(fixture, "    ```\n    code\n    ```\n/skill:fixture-skill task");
+		await bounded(fixture.promptDelivered, "indented code skill dispatch");
+		expect(fixture.mutationInputs[0]).toMatchObject({
+			name: "fixture-skill",
+			args: "    ```\n    code\n    ```\n task",
+		});
+		fixture.sendStopped("end_turn");
+		expect(await bounded(pending, "indented code completion")).toEqual({ stopReason: "end_turn" });
+	} finally {
+		fixture.dispose();
+	}
+});
+
 test("ACP inline skill dispatch uses every page of a fresh catalog", async () => {
 	const fixture = await createFixture({ paginateSkillDiscovery: true });
 	try {
