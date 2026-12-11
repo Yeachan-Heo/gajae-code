@@ -1,4 +1,4 @@
-import { parse as babelParse } from "@babel/parser";
+import type * as BabelParser from "@babel/parser";
 
 // Static ESM `import` declarations are not valid inside vm.runInContext (script-mode parsing),
 // and dynamic `import(...)` would otherwise resolve specifiers against the worker module's URL
@@ -60,9 +60,14 @@ type BabelProgramNode = BabelImportDeclaration | BabelLexicalDecl | BabelExpress
 
 type BabelNode = { type: string; start: number; end: number; [key: string]: unknown };
 
+// Keep the synchronous rewriter API while deferring Babel off the CLI launch graph.
+// The literal require is statically traceable by Bun's standalone compiler.
+let babelParser: typeof BabelParser | undefined;
+
 function parseProgram(code: string): { program: { body: ReadonlyArray<BabelProgramNode> } } | null {
+	babelParser ??= require("@babel/parser") as typeof BabelParser;
 	try {
-		return babelParse(code, {
+		return babelParser.parse(code, {
 			sourceType: "module",
 			allowAwaitOutsideFunction: true,
 			allowReturnOutsideFunction: true,
