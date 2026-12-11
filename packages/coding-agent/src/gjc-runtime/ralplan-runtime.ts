@@ -1373,6 +1373,7 @@ async function applyLaneVerdictUpdate(
 	sessionId: string,
 	update: LaneVerdictUpdate,
 	expectedActiveRunId?: string,
+	replayContent?: string,
 ): Promise<boolean> {
 	const statePath = ralplanStatePath(cwd, sessionId);
 	return await withWorkflowStateLock(
@@ -1387,6 +1388,36 @@ async function applyLaneVerdictUpdate(
 			}
 			let existing: Record<string, unknown> = existingRead.kind === "valid" ? existingRead.value : {};
 			if (expectedActiveRunId !== undefined && existing.run_id !== expectedActiveRunId) return false;
+			if (replayContent !== undefined) {
+				// State is authoritative for a completed same-stage write, including
+				// older artifacts that did not carry a machine-readable verdict.
+				if (
+					existing.last_review_verdict_lane === update.lane &&
+					existing.last_review_verdict_stage_n === update.stageN &&
+					typeof existing.last_review_verdict === "string"
+				) {
+					if (existing.last_review_verdict !== update.verdict) {
+						throw new RalplanCommandError(
+							2,
+							"refusing conflicting lane verdict for an existing ralplan artifact",
+						);
+					}
+					return true;
+				}
+				// A flag alone is not evidence of the original verdict after a crash.
+				// Require one explicit verdict section in the hash-matched artifact.
+				const heading = update.lane === "critic" ? "Verdict" : "Architectural Status";
+				const sections = [...replayContent.matchAll(/^## ([^\r\n]+)\r?\n\s*([^\r\n]+)/gm)].filter(
+					match => match[1].trim() === heading,
+				);
+				const token = sections[0]?.[2].trim().match(/^(?:\*\*([A-Z]+)\*\*|`([A-Z]+)`|([A-Z]+))\.?$/);
+				if (sections.length !== 1 || (token?.[1] ?? token?.[2] ?? token?.[3]) !== update.verdict) {
+					throw new RalplanCommandError(
+						2,
+						"cannot repair ralplan review without a matching artifact-bound lane verdict",
+					);
+				}
+			}
 			Object.assign(existing, {
 				last_review_verdict: update.verdict,
 				last_review_verdict_lane: update.lane,
@@ -2545,7 +2576,8 @@ async function handleArtifactWrite(
 			}
 		}
 		const appliedLaneVerdict =
-			laneVerdict && (await applyLaneVerdictUpdate(persistCwd, resolved.sessionId, laneVerdict, resolved.runId))
+			laneVerdict &&
+			(await applyLaneVerdictUpdate(persistCwd, resolved.sessionId, laneVerdict, resolved.runId, content))
 				? laneVerdict
 				: undefined;
 		return await buildDeduplicatedResult(
@@ -2604,7 +2636,10 @@ async function handleArtifactWrite(
 			appliedPersistedRoleState = persistedRoleState;
 		}
 		let appliedLaneVerdict: LaneVerdictUpdate | undefined;
-		if (laneVerdict && (await applyLaneVerdictUpdate(persistCwd, resolved.sessionId, laneVerdict, resolved.runId))) {
+		if (
+			laneVerdict &&
+			(await applyLaneVerdictUpdate(persistCwd, resolved.sessionId, laneVerdict, resolved.runId, content))
+		) {
 			appliedLaneVerdict = laneVerdict;
 		}
 		return await buildDeduplicatedResult(
