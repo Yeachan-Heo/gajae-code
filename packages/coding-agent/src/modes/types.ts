@@ -36,6 +36,7 @@ import type { HookInputComponent } from "./components/hook-input";
 import type { HookSelectorComponent } from "./components/hook-selector";
 import type { ToolExecutionHandle } from "./components/tool-execution";
 import type { StatusLineComponent } from "./components/tool-status-header";
+import type { EventController } from "./controllers/event-controller";
 import type { IrcObservationLedger } from "./irc-observation-ledger";
 import type { OAuthManualInputManager } from "./oauth-manual-input";
 import type { PromptSuggestionController } from "./prompt-suggestion-controller";
@@ -213,6 +214,7 @@ export interface InteractiveModeContext {
 	settings: Settings;
 	keybindings: KeybindingsManager;
 	agent: AgentSession["agent"];
+	eventController: EventController;
 	historyStorage?: HistoryStorage;
 	mcpManager?: MCPManager;
 	lspServers?: LspStartupServerInfo[];

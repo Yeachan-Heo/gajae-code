@@ -226,6 +226,7 @@ import {
 	loadProjectContextFilesResult as loadContextFilesResultInternal,
 } from "../system-prompt";
 import { AgentOutputManager } from "../task/output-manager";
+import { SessionTaskPool } from "../task/task-pool";
 import { parseThinkingLevel, resolveThinkingLevelForModel, toReasoningEffort } from "../thinking";
 import {
 	isMCPBridgeTool,
@@ -702,6 +703,8 @@ export interface CreateAgentSessionOptions {
 	 * changes but never connects or disposes this manager.
 	 */
 	inheritedMcpManager?: import("../runtime-mcp/manager").MCPManager;
+	/** Parent task pool for nested sessions; shared to enforce session-tree-wide concurrency limits. */
+	parentTaskPool?: SessionTaskPool;
 
 	/** Session manager. Default: session stored under the configured agentDir sessions root */
 	sessionManager?: SessionManager;
@@ -3213,6 +3216,9 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			}
 		};
 
+		// Create or inherit the session-global task concurrency pool
+		const taskPool = options.parentTaskPool ?? new SessionTaskPool(settings);
+
 		const toolSession: ToolSession = {
 			get cwd() {
 				return sessionManager.getCwd();
@@ -3731,6 +3737,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			getArtifactsDir,
 			options.parentTaskPrefix ? { parentPrefix: options.parentTaskPrefix } : undefined,
 		);
+		toolSession.getTaskPool = () => taskPool;
 
 		// Create built-in tools (already wrapped with meta notice formatting)
 		const builtinTools = await logger.time(
@@ -6124,6 +6131,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			skillsSettings: settings.getGroup("skills"),
 			modelRegistry,
 			taskDepth,
+			taskPool,
 			workflowGatePublication: isCanonicalSubSession ? "local" : "endpoint",
 			toolRegistry,
 			onToolNamesChanged: toolNames => toolContextStore.setToolNames(toolNames),
