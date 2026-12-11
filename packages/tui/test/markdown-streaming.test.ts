@@ -621,4 +621,40 @@ describe("Markdown incremental streaming prefix cache", () => {
 		expect(streamed).toEqual(oracle);
 		md.dispose();
 	});
+
+	it("does not split the streaming prefix while an inline HTML link is open across the boundary", () => {
+		const initial = 'See <a href="https://example.org">example\n\nhttps://example.net\n';
+		const full = `${initial}More text.</a>\n`;
+		const md = new Markdown("", 0, 0, defaultMarkdownTheme);
+		md.setStreaming(true);
+		md.setText(initial);
+		md.render(80);
+
+		now += 64;
+		md.setText(full);
+		const streamed = md.render(80);
+		clearRenderCache();
+		const oracle = new Markdown(full, 0, 0, defaultMarkdownTheme).render(80);
+		expect(streamed).toEqual(oracle);
+		md.dispose();
+	});
+
+	it("still splits after an inline HTML link closes inside the frozen prefix", () => {
+		const initial = 'See <a href="https://example.org">example</a>\n\nhttps://example.net\n';
+		const full = `${initial}More text.\n`;
+		const md = new Markdown("", 0, 0, defaultMarkdownTheme);
+		md.setStreaming(true);
+		md.setText(initial);
+		md.render(80);
+
+		now += 64;
+		__markdownPerfCounters.lexedBytes = 0;
+		md.setText(full);
+		const streamed = md.render(80);
+		expect(__markdownPerfCounters.lexedBytes).toBeLessThan(full.length);
+		clearRenderCache();
+		const oracle = new Markdown(full, 0, 0, defaultMarkdownTheme).render(80);
+		expect(streamed).toEqual(oracle);
+		md.dispose();
+	});
 });

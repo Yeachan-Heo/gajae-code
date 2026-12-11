@@ -621,6 +621,36 @@ function hasSvgCodeToken(tokens: Token[]): boolean {
 }
 
 /**
+ * Inline lexer state left after `token`, or `undefined` when the token holds no inline HTML.
+ * Marked keeps `inLink` and `inRawBlock` across blocks, and each inline `html` token records
+ * the state after itself, so the last one in document order is the state the lexer carries on.
+ */
+function inlineHtmlStateAfter(token: Token): { inLink: boolean; inRawBlock: boolean } | undefined {
+	let state: { inLink: boolean; inRawBlock: boolean } | undefined;
+	const visit = (current: Token): void => {
+		const node = current as {
+			type: string;
+			block?: boolean;
+			inLink?: boolean;
+			inRawBlock?: boolean;
+			tokens?: Token[];
+			items?: Token[];
+			header?: Array<{ tokens?: Token[] }>;
+			rows?: Array<Array<{ tokens?: Token[] }>>;
+		};
+		if (node.type === "html" && node.block === false) {
+			state = { inLink: node.inLink === true, inRawBlock: node.inRawBlock === true };
+		}
+		for (const child of node.tokens ?? []) visit(child);
+		for (const item of node.items ?? []) visit(item);
+		for (const cell of node.header ?? []) for (const child of cell.tokens ?? []) visit(child);
+		for (const row of node.rows ?? []) for (const cell of row) for (const child of cell.tokens ?? []) visit(child);
+	};
+	visit(token);
+	return state;
+}
+
+/**
  * Find the latest top-level block boundary in `tokens` whose prefix is safe to
  * freeze across append-only streaming updates.
  *
@@ -631,6 +661,10 @@ function hasSvgCodeToken(tokens: Token[]): boolean {
  * indented continuation of an earlier block, appending at EOF cannot alter any
  * frozen token or its rendered lines unless a later tail introduces a reference
  * link definition (checked via `hasLinkDefinitions` on the tail).
+ *
+ * The tail is lexed with fresh inline state, so a boundary is only eligible
+ * while no inline `<a>` or raw `<pre>`/`<script>` element is open across it;
+ * `tokens` must itself start from the default inline state.
  */
 function findStableStreamingPrefixSplit(
 	tokens: Token[],
@@ -639,11 +673,16 @@ function findStableStreamingPrefixSplit(
 	if (tokens.length < 2 || hasLinkDefinitions(tokens)) return undefined;
 	let totalRaw = 0;
 	const prefixRawLengths: number[] = new Array(tokens.length);
+	const defaultInlineStateAfter: boolean[] = new Array(tokens.length);
+	let inlineStateIsDefault = true;
 	for (let i = 0; i < tokens.length; i += 1) {
 		const raw = (tokens[i] as { raw?: unknown }).raw;
 		if (typeof raw !== "string") return undefined;
 		totalRaw += raw.length;
 		prefixRawLengths[i] = totalRaw;
+		const htmlState = inlineHtmlStateAfter(tokens[i]!);
+		if (htmlState) inlineStateIsDefault = !htmlState.inLink && !htmlState.inRawBlock;
+		defaultInlineStateAfter[i] = inlineStateIsDefault;
 	}
 	if (totalRaw !== expectedTextLength) return undefined;
 
@@ -651,6 +690,7 @@ function findStableStreamingPrefixSplit(
 		const sep = tokens[split - 1]!;
 		const next = tokens[split]!;
 		if (sep.type !== "space" || next.type === "space") continue;
+		if (!defaultInlineStateAfter[split - 1]) continue;
 		const sepRaw = (sep as { raw: string }).raw;
 		const nextRaw = (next as { raw: string }).raw;
 		if (!sepRaw.endsWith("\n")) continue;
