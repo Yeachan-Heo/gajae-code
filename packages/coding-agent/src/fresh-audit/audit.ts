@@ -736,6 +736,8 @@ export function renderFreshAuditMarkdown(result: FreshAuditResult): string {
 			: `Model chain: ${record.model.requested.join(" > ")}`,
 	];
 	const unverified = record.bundle.userRequests.unverifiedSeeds;
+	const workspace = record.bundle.workspace;
+	if (workspace.kind === "git_error") lines.push(`No git evidence: ${workspace.message}`);
 	if (unverified) {
 		lines.push(
 			`Incomplete: ${unverified} restart seed message(s) lacked verifiable provenance or appeared out of order, so the original requests they carried are not in this audit.`,

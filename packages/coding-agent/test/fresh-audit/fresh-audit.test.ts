@@ -1215,6 +1215,20 @@ describe("/fresh-audit runtime", () => {
 		expect(renderFreshAuditMarkdown(later)).toContain("Incomplete: 1 restart seed message(s)");
 	});
 
+	it("names why the audit has no git evidence in the verdict the user sees", async () => {
+		const cwd = ctx.sessionManager.getCwd();
+		expect(Bun.spawnSync(["git", "init", "-q"], { cwd }).exitCode).toBe(0);
+		// Borrowed objects are refused before git runs, on any git version.
+		fs.writeFileSync(path.join(cwd, ".git", "objects", "info", "alternates"), "/elsewhere/objects\n");
+		const audit = await runFreshAudit(ctx.session, {
+			runCritic: recordingRunner().runner,
+			resolveCritic: async () => forkAllowedCritic(),
+		});
+		expect(audit.record.bundle.workspace).toMatchObject({ kind: "git_error" });
+		expect(renderFreshAuditMarkdown(audit)).toContain("No git evidence: ");
+		expect(renderFreshAuditMarkdown(audit)).toContain("uses git object alternates");
+	});
+
 	it("treats a restart-seed-typed message without its restart's provenance as an ordinary message", async () => {
 		const audit = await runFreshAudit(ctx.session, {
 			runCritic: recordingRunner().runner,

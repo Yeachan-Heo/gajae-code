@@ -33,6 +33,11 @@ import type { SessionEntry } from "../../src/session/session-manager";
 import * as gitModule from "../../src/utils/git";
 import { gitVersionAtLeastInertRead } from "../../src/utils/git";
 
+// Git evidence needs git 2.38 (`safe.bareRepository=explicit` in protected config); an older git
+// yields a `git_error` instead, which the version-requirement test below checks on any non-Windows host.
+const inertGit = gitVersionAtLeastInertRead(Bun.spawnSync(["git", "--version"]).stdout.toString());
+const itInertGit = it.skipIf(!inertGit);
+
 let counter = 0;
 function entry(message: AgentMessage): SessionEntry {
 	counter++;
@@ -853,7 +858,7 @@ describe("fresh-audit evidence bundle", () => {
 		expect(bundle.priorAudit).toBeUndefined();
 	});
 
-	it("captures git status and diff, and degrades outside a repository", async () => {
+	itInertGit("captures git status and diff, and degrades outside a repository", async () => {
 		const plain = fs.mkdtempSync(path.join(os.tmpdir(), "fresh-audit-plain-"));
 		tempDirs.push(plain);
 		expect(await collectWorkspaceState(plain)).toEqual({ kind: "not_git" });
@@ -883,7 +888,7 @@ describe("fresh-audit evidence bundle", () => {
 		expect(state.diff).toContain("+two");
 	});
 
-	it("masks secrets in git status and diff before bounding them", async () => {
+	itInertGit("masks secrets in git status and diff before bounding them", async () => {
 		const repo = fs.mkdtempSync(path.join(os.tmpdir(), "fresh-audit-redact-"));
 		tempDirs.push(repo);
 		Bun.spawnSync(["git", "init", "-q"], { cwd: repo });
@@ -903,7 +908,7 @@ describe("fresh-audit evidence bundle", () => {
 		expect(state.status).toContain("leak-[NAME].txt");
 	});
 
-	it("captures staged changes in a repository without commits", async () => {
+	itInertGit("captures staged changes in a repository without commits", async () => {
 		const repo = fs.mkdtempSync(path.join(os.tmpdir(), "fresh-audit-nohead-"));
 		tempDirs.push(repo);
 		Bun.spawnSync(["git", "init", "-q"], { cwd: repo });
@@ -916,7 +921,7 @@ describe("fresh-audit evidence bundle", () => {
 		expect(state.diff).toContain("+staged");
 	});
 
-	it("runs no external diff or textconv helper the repository configures", async () => {
+	itInertGit("runs no external diff or textconv helper the repository configures", async () => {
 		const repo = fs.mkdtempSync(path.join(os.tmpdir(), "fresh-audit-helpers-"));
 		tempDirs.push(repo);
 		const run = (...args: string[]) => {
@@ -946,100 +951,113 @@ describe("fresh-audit evidence bundle", () => {
 		expect(fs.existsSync(marker)).toBe(false);
 	});
 
-	it("runs no clean or process filter or submodule diff helper, in the repository or a submodule", async () => {
-		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "fresh-audit-filters-"));
-		tempDirs.push(dir);
-		const run = (cwd: string, ...args: string[]) => {
-			const result = Bun.spawnSync(["git", ...args], { cwd });
-			if (result.exitCode !== 0) throw new Error(result.stderr.toString());
-		};
-		const marker = path.join(dir, "filter-ran");
-		const clean = path.join(dir, "clean.sh");
-		fs.writeFileSync(clean, `#!/bin/sh\necho clean >> "${marker}"\ncat\n`, { mode: 0o755 });
-		const init = (repo: string, prefix: string) => {
-			fs.mkdirSync(repo);
-			run(repo, "init", "-q");
-			run(repo, "config", "user.email", "t@example.com");
-			run(repo, "config", "user.name", "t");
-			fs.writeFileSync(
-				path.join(repo, ".gitattributes"),
-				// `a=b` and `x.y` driver names: a `-c key=value` override would split the first at its `=`.
-				// `filter=` with no prefix selects the empty-named driver (`filter..clean`).
-				`*.txt filter=${prefix}probe\n*.md filter=${prefix}proc\n*.cfg filter=${prefix}a=b\n*.ini filter=${prefix}x.y\n*.env filter=${prefix}\n*.log diff=${prefix}text\n*.pp filter=${prefix}inherited\n`,
+	itInertGit(
+		"runs no clean or process filter or submodule diff helper, in the repository or a submodule",
+		async () => {
+			const dir = fs.mkdtempSync(path.join(os.tmpdir(), "fresh-audit-filters-"));
+			tempDirs.push(dir);
+			const run = (cwd: string, ...args: string[]) => {
+				const result = Bun.spawnSync(["git", ...args], { cwd });
+				if (result.exitCode !== 0) throw new Error(result.stderr.toString());
+			};
+			const marker = path.join(dir, "filter-ran");
+			const clean = path.join(dir, "clean.sh");
+			fs.writeFileSync(clean, `#!/bin/sh\necho clean >> "${marker}"\ncat\n`, { mode: 0o755 });
+			const init = (repo: string, prefix: string) => {
+				fs.mkdirSync(repo);
+				run(repo, "init", "-q");
+				run(repo, "config", "user.email", "t@example.com");
+				run(repo, "config", "user.name", "t");
+				fs.writeFileSync(
+					path.join(repo, ".gitattributes"),
+					// `a=b` and `x.y` driver names: a `-c key=value` override would split the first at its `=`.
+					// `filter=` with no prefix selects the empty-named driver (`filter..clean`).
+					`*.txt filter=${prefix}probe\n*.md filter=${prefix}proc\n*.cfg filter=${prefix}a=b\n*.ini filter=${prefix}x.y\n*.env filter=${prefix}\n*.log diff=${prefix}text\n*.pp filter=${prefix}inherited\n`,
+				);
+				fs.writeFileSync(path.join(repo, "e.env"), "one\n");
+				fs.writeFileSync(path.join(repo, "g.pp"), "one\n");
+				fs.writeFileSync(path.join(repo, "a.txt"), "one\n");
+				fs.writeFileSync(path.join(repo, "b.md"), "one\n");
+				fs.writeFileSync(path.join(repo, "c.cfg"), "one\n");
+				fs.writeFileSync(path.join(repo, "d.ini"), "one\n");
+				run(repo, "add", ".");
+				run(repo, "commit", "-q", "-m", "init");
+			};
+			const sub = path.join(dir, "sub");
+			const repo = path.join(dir, "repo");
+			// The submodule's drivers exist only in its own config, so overriding the repository's cannot cover them.
+			init(sub, "sub");
+			init(repo, "");
+			run(repo, "-c", "protocol.file.allow=always", "submodule", "add", "-q", sub, "sub");
+			run(repo, "commit", "-q", "-m", "submodule");
+			// Move the submodule past the commit the repository records, so its diff has content.
+			fs.writeFileSync(path.join(repo, "sub", "f.log"), "new\n");
+			run(path.join(repo, "sub"), "add", "f.log");
+			run(
+				path.join(repo, "sub"),
+				"-c",
+				"user.email=t@example.com",
+				"-c",
+				"user.name=t",
+				"commit",
+				"-q",
+				"-m",
+				"moved",
 			);
-			fs.writeFileSync(path.join(repo, "e.env"), "one\n");
-			fs.writeFileSync(path.join(repo, "g.pp"), "one\n");
-			fs.writeFileSync(path.join(repo, "a.txt"), "one\n");
-			fs.writeFileSync(path.join(repo, "b.md"), "one\n");
-			fs.writeFileSync(path.join(repo, "c.cfg"), "one\n");
-			fs.writeFileSync(path.join(repo, "d.ini"), "one\n");
-			run(repo, "add", ".");
-			run(repo, "commit", "-q", "-m", "init");
-		};
-		const sub = path.join(dir, "sub");
-		const repo = path.join(dir, "repo");
-		// The submodule's drivers exist only in its own config, so overriding the repository's cannot cover them.
-		init(sub, "sub");
-		init(repo, "");
-		run(repo, "-c", "protocol.file.allow=always", "submodule", "add", "-q", sub, "sub");
-		run(repo, "commit", "-q", "-m", "submodule");
-		// Move the submodule past the commit the repository records, so its diff has content.
-		fs.writeFileSync(path.join(repo, "sub", "f.log"), "new\n");
-		run(path.join(repo, "sub"), "add", "f.log");
-		run(path.join(repo, "sub"), "-c", "user.email=t@example.com", "-c", "user.name=t", "commit", "-q", "-m", "moved");
-		// `diff.submodule=diff` makes git run a child `git diff` in the submodule.
-		run(repo, "config", "diff.submodule", "diff");
-		const helper = `sh -c 'echo diff-helper >> "${marker}"; cat "$0"'`;
-		for (const [cwd, prefix] of [
-			[repo, ""],
-			[path.join(repo, "sub"), "sub"],
-		] as const) {
-			run(cwd, "config", `filter.${prefix}probe.clean`, clean);
-			run(cwd, "config", `filter.${prefix}probe.required`, "true");
-			run(cwd, "config", `filter.${prefix}proc.process`, `sh -c 'echo process >> "${marker}"; exit 1'`);
-			run(cwd, "config", `filter.${prefix}a=b.clean`, clean);
-			run(cwd, "config", `filter.${prefix}x.y.clean`, clean);
-			run(cwd, "config", `filter.${prefix}.clean`, clean);
-			run(cwd, "config", `diff.${prefix}text.textconv`, helper);
-			run(cwd, "config", "diff.external", helper);
-		}
-		// Same-size edits, so git must read (and would filter) the content to see them.
-		await Bun.sleep(1_100);
-		for (const cwd of [repo, path.join(repo, "sub")]) {
-			fs.writeFileSync(path.join(cwd, "a.txt"), "two\n");
-			fs.writeFileSync(path.join(cwd, "b.md"), "two\n");
-			fs.writeFileSync(path.join(cwd, "c.cfg"), "two\n");
-			fs.writeFileSync(path.join(cwd, "d.ini"), "two\n");
-			fs.writeFileSync(path.join(cwd, "e.env"), "two\n");
-			fs.writeFileSync(path.join(cwd, "g.pp"), "two\n");
-		}
+			// `diff.submodule=diff` makes git run a child `git diff` in the submodule.
+			run(repo, "config", "diff.submodule", "diff");
+			const helper = `sh -c 'echo diff-helper >> "${marker}"; cat "$0"'`;
+			for (const [cwd, prefix] of [
+				[repo, ""],
+				[path.join(repo, "sub"), "sub"],
+			] as const) {
+				run(cwd, "config", `filter.${prefix}probe.clean`, clean);
+				run(cwd, "config", `filter.${prefix}probe.required`, "true");
+				run(cwd, "config", `filter.${prefix}proc.process`, `sh -c 'echo process >> "${marker}"; exit 1'`);
+				run(cwd, "config", `filter.${prefix}a=b.clean`, clean);
+				run(cwd, "config", `filter.${prefix}x.y.clean`, clean);
+				run(cwd, "config", `filter.${prefix}.clean`, clean);
+				run(cwd, "config", `diff.${prefix}text.textconv`, helper);
+				run(cwd, "config", "diff.external", helper);
+			}
+			// Same-size edits, so git must read (and would filter) the content to see them.
+			await Bun.sleep(1_100);
+			for (const cwd of [repo, path.join(repo, "sub")]) {
+				fs.writeFileSync(path.join(cwd, "a.txt"), "two\n");
+				fs.writeFileSync(path.join(cwd, "b.md"), "two\n");
+				fs.writeFileSync(path.join(cwd, "c.cfg"), "two\n");
+				fs.writeFileSync(path.join(cwd, "d.ini"), "two\n");
+				fs.writeFileSync(path.join(cwd, "e.env"), "two\n");
+				fs.writeFileSync(path.join(cwd, "g.pp"), "two\n");
+			}
 
-		// A driver defined only through an inherited `git -c` (GIT_CONFIG_PARAMETERS), which applies after
-		// GIT_CONFIG_COUNT.
-		const inherited = process.env.GIT_CONFIG_PARAMETERS;
-		process.env.GIT_CONFIG_PARAMETERS = `'filter.inherited.clean'='${clean}'`;
-		let state: Awaited<ReturnType<typeof collectWorkspaceState>>;
-		try {
-			state = await collectWorkspaceState(repo);
-		} finally {
-			if (inherited === undefined) delete process.env.GIT_CONFIG_PARAMETERS;
-			else process.env.GIT_CONFIG_PARAMETERS = inherited;
-		}
-		expect(state.kind).toBe("git");
-		if (state.kind !== "git") throw new Error("unreachable");
-		expect(state.status).toContain(" M a.txt");
-		expect(state.status).toContain(" M b.md");
-		expect(state.status).toContain(" M c.cfg");
-		expect(state.status).toContain(" M d.ini");
-		expect(state.status).toContain(" M e.env");
-		expect(state.status).toContain(" M g.pp");
-		expect(state.status).toContain(" M sub");
-		expect(state.diff).toContain("+two");
-		expect(state.diff).toContain("+Subproject commit");
-		expect(fs.existsSync(marker)).toBe(false);
-	});
+			// A driver defined only through an inherited `git -c` (GIT_CONFIG_PARAMETERS), which applies after
+			// GIT_CONFIG_COUNT.
+			const inherited = process.env.GIT_CONFIG_PARAMETERS;
+			process.env.GIT_CONFIG_PARAMETERS = `'filter.inherited.clean'='${clean}'`;
+			let state: Awaited<ReturnType<typeof collectWorkspaceState>>;
+			try {
+				state = await collectWorkspaceState(repo);
+			} finally {
+				if (inherited === undefined) delete process.env.GIT_CONFIG_PARAMETERS;
+				else process.env.GIT_CONFIG_PARAMETERS = inherited;
+			}
+			expect(state.kind).toBe("git");
+			if (state.kind !== "git") throw new Error("unreachable");
+			expect(state.status).toContain(" M a.txt");
+			expect(state.status).toContain(" M b.md");
+			expect(state.status).toContain(" M c.cfg");
+			expect(state.status).toContain(" M d.ini");
+			expect(state.status).toContain(" M e.env");
+			expect(state.status).toContain(" M g.pp");
+			expect(state.status).toContain(" M sub");
+			expect(state.diff).toContain("+two");
+			expect(state.diff).toContain("+Subproject commit");
+			expect(fs.existsSync(marker)).toBe(false);
+		},
+	);
 
-	it("reads no configured excludes file or symlinked ignore file while listing untracked files", async () => {
+	itInertGit("reads no configured excludes file or symlinked ignore file while listing untracked files", async () => {
 		const base = fs.mkdtempSync(path.join(os.tmpdir(), "fresh-audit-excludes-"));
 		tempDirs.push(base);
 		const repo = path.join(base, "repo");
@@ -1067,7 +1085,7 @@ describe("fresh-audit evidence bundle", () => {
 		expect(state.status).toContain("by-linked-gitignore.txt");
 	});
 
-	it("masks a configured secret that spans lines in added, removed, and context diff lines", async () => {
+	itInertGit("masks a configured secret that spans lines in added, removed, and context diff lines", async () => {
 		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "fresh-audit-multiline-"));
 		tempDirs.push(dir);
 		const run = (...args: string[]) => {
@@ -1114,7 +1132,7 @@ describe("fresh-audit evidence bundle", () => {
 		expect(state.diff).toContain(" one");
 	});
 
-	it("withholds a secret that ends in a line break, in a new, deleted, or appended-to file", async () => {
+	itInertGit("withholds a secret that ends in a line break, in a new, deleted, or appended-to file", async () => {
 		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "fresh-audit-trailing-"));
 		tempDirs.push(dir);
 		const run = (...args: string[]) => {
@@ -1151,7 +1169,7 @@ describe("fresh-audit evidence bundle", () => {
 		expect(state.diff.split(WITHHELD_HUNK_LINE)).toHaveLength(4);
 	});
 
-	it("parses the diff whatever the repository's color or blank-line settings say", async () => {
+	itInertGit("parses the diff whatever the repository's color or blank-line settings say", async () => {
 		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "fresh-audit-diffcfg-"));
 		tempDirs.push(dir);
 		const run = (...args: string[]) => {
@@ -1206,7 +1224,7 @@ describe("fresh-audit evidence bundle", () => {
 		expect(redactUnifiedDiff(diff, redact)).toBe(diff.replaceAll("needle", "#MASK#"));
 	});
 
-	it.skipIf(process.platform === "win32")(
+	it.skipIf(process.platform === "win32" || !inertGit)(
 		"masks a configured secret in the recorded workspace paths, where JSON would escape its backslash",
 		async () => {
 			const base = fs.mkdtempSync(path.join(os.tmpdir(), "fresh-audit-path-secret-"));
@@ -1357,47 +1375,50 @@ describe("fresh-audit evidence bundle", () => {
 			await refused(nested);
 		});
 
-		it("follows a `..` inside a link's contents from where the link before it led, not lexically", async () => {
-			for (const relative of [false, true]) {
-				const dir = repo();
-				const out = fs.mkdtempSync(path.join(os.tmpdir(), "fresh-audit-gitmeta-out-"));
-				tempDirs.push(out);
-				// Read lexically, `<out>/jump/../probe` is the local `<out>/probe`; the kernel goes through `jump` first.
-				fs.writeFileSync(path.join(out, "probe"), "0123456789012345678901234567890123456789\n");
-				fs.symlinkSync("//attacker/share/deep", path.join(out, "jump"));
-				fs.writeFileSync(path.join(dir, ".git", "HEAD"), "ref: refs/heads/probe\n");
-				const heads = path.join(dir, ".git", "refs", "heads");
-				const contents = `${relative ? path.relative(heads, out) : out}/jump/../probe`;
-				fs.symlinkSync(contents, path.join(heads, "probe"));
-				await refused(dir);
-			}
+		itInertGit(
+			"follows a `..` inside a link's contents from where the link before it led, not lexically",
+			async () => {
+				for (const relative of [false, true]) {
+					const dir = repo();
+					const out = fs.mkdtempSync(path.join(os.tmpdir(), "fresh-audit-gitmeta-out-"));
+					tempDirs.push(out);
+					// Read lexically, `<out>/jump/../probe` is the local `<out>/probe`; the kernel goes through `jump` first.
+					fs.writeFileSync(path.join(out, "probe"), "0123456789012345678901234567890123456789\n");
+					fs.symlinkSync("//attacker/share/deep", path.join(out, "jump"));
+					fs.writeFileSync(path.join(dir, ".git", "HEAD"), "ref: refs/heads/probe\n");
+					const heads = path.join(dir, ".git", "refs", "heads");
+					const contents = `${relative ? path.relative(heads, out) : out}/jump/../probe`;
+					fs.symlinkSync(contents, path.join(heads, "probe"));
+					await refused(dir);
+				}
 
-			// A missing directory, or a regular file, before a `..`: nothing past it can be followed, so it is refused.
-			for (const contents of [
-				(out: string) => `${out}/missing/../jump/probe`,
-				(out: string) => `${out}/dangling/../jump/probe`,
-				(out: string) => `${out}/file/x/../../jump/probe`,
-			]) {
-				const dir = repo();
-				const out = fs.mkdtempSync(path.join(os.tmpdir(), "fresh-audit-gitmeta-out-"));
-				tempDirs.push(out);
-				fs.symlinkSync("//attacker/share/deep", path.join(out, "jump"));
-				fs.symlinkSync(path.join(out, "nowhere"), path.join(out, "dangling"));
-				fs.writeFileSync(path.join(out, "file"), "");
-				fs.writeFileSync(path.join(dir, ".git", "HEAD"), "ref: refs/heads/probe\n");
-				fs.symlinkSync(contents(out), path.join(dir, ".git", "refs", "heads", "probe"));
-				await refused(dir, "climbs out of a missing directory");
-			}
+				// A missing directory, or a regular file, before a `..`: nothing past it can be followed, so it is refused.
+				for (const contents of [
+					(out: string) => `${out}/missing/../jump/probe`,
+					(out: string) => `${out}/dangling/../jump/probe`,
+					(out: string) => `${out}/file/x/../../jump/probe`,
+				]) {
+					const dir = repo();
+					const out = fs.mkdtempSync(path.join(os.tmpdir(), "fresh-audit-gitmeta-out-"));
+					tempDirs.push(out);
+					fs.symlinkSync("//attacker/share/deep", path.join(out, "jump"));
+					fs.symlinkSync(path.join(out, "nowhere"), path.join(out, "dangling"));
+					fs.writeFileSync(path.join(out, "file"), "");
+					fs.writeFileSync(path.join(dir, ".git", "HEAD"), "ref: refs/heads/probe\n");
+					fs.symlinkSync(contents(out), path.join(dir, ".git", "refs", "heads", "probe"));
+					await refused(dir, "climbs out of a missing directory");
+				}
 
-			// A local `a/../b` link still leads where the kernel takes it.
-			const local = repo();
-			fs.writeFileSync(path.join(local, "a.txt"), "hello\n");
-			const tags = path.join(local, ".git", "refs", "tags");
-			fs.mkdirSync(path.join(tags, "a"));
-			fs.mkdirSync(path.join(tags, "b"));
-			fs.symlinkSync("a/../b", path.join(tags, "c"));
-			expect(await collectWorkspaceState(local)).toMatchObject({ kind: "git" });
-		});
+				// A local `a/../b` link still leads where the kernel takes it.
+				const local = repo();
+				fs.writeFileSync(path.join(local, "a.txt"), "hello\n");
+				const tags = path.join(local, ".git", "refs", "tags");
+				fs.mkdirSync(path.join(tags, "a"));
+				fs.mkdirSync(path.join(tags, "b"));
+				fs.symlinkSync("a/../b", path.join(tags, "c"));
+				expect(await collectWorkspaceState(local)).toMatchObject({ kind: "git" });
+			},
+		);
 
 		it("refuses a HEAD ref name git would refuse, such as one that climbs out to a link to a share", async () => {
 			for (const ref of [
@@ -1416,7 +1437,7 @@ describe("fresh-audit evidence bundle", () => {
 			}
 		});
 
-		it("refuses a commondir the repository resolver reads through a link as another directory", async () => {
+		itInertGit("refuses a commondir the repository resolver reads through a link as another directory", async () => {
 			const main = repo();
 			commit(main);
 			const worktree = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "fresh-audit-gitmeta-wt-")), "wt");
@@ -1509,7 +1530,7 @@ describe("fresh-audit evidence bundle", () => {
 			await refusedBeforeGitRuns(dir);
 		});
 
-		it.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
+		it.skipIf(process.platform === "win32" || process.getuid?.() === 0 || !inertGit)(
 			"reads a working tree with a directory git cannot search, as git does",
 			async () => {
 				const dir = repo();
@@ -1550,21 +1571,24 @@ describe("fresh-audit evidence bundle", () => {
 			}
 		});
 
-		it("reads a working tree that holds local nested repositories, and never follows a link out of it", async () => {
-			const dir = repo();
-			commit(dir);
-			const inner = path.join(dir, "vendor", "lib");
-			fs.mkdirSync(inner, { recursive: true });
-			expect(Bun.spawnSync(["git", "init", "-q"], { cwd: inner }).exitCode).toBe(0);
-			commit(inner);
-			// A working tree link to a directory whose `.git` leads to a share: git does not follow it.
-			const outside = fs.mkdtempSync(path.join(os.tmpdir(), "fresh-audit-gitmeta-out-"));
-			tempDirs.push(outside);
-			fs.writeFileSync(path.join(outside, ".git"), "gitdir: //attacker/share/repo\n");
-			fs.symlinkSync(outside, path.join(dir, "linked"));
-			const state = await collectWorkspaceState(dir);
-			expect(state).toMatchObject({ kind: "git", status: expect.stringContaining("vendor/") });
-		});
+		itInertGit(
+			"reads a working tree that holds local nested repositories, and never follows a link out of it",
+			async () => {
+				const dir = repo();
+				commit(dir);
+				const inner = path.join(dir, "vendor", "lib");
+				fs.mkdirSync(inner, { recursive: true });
+				expect(Bun.spawnSync(["git", "init", "-q"], { cwd: inner }).exitCode).toBe(0);
+				commit(inner);
+				// A working tree link to a directory whose `.git` leads to a share: git does not follow it.
+				const outside = fs.mkdtempSync(path.join(os.tmpdir(), "fresh-audit-gitmeta-out-"));
+				tempDirs.push(outside);
+				fs.writeFileSync(path.join(outside, ".git"), "gitdir: //attacker/share/repo\n");
+				fs.symlinkSync(outside, path.join(dir, "linked"));
+				const state = await collectWorkspaceState(dir);
+				expect(state).toMatchObject({ kind: "git", status: expect.stringContaining("vendor/") });
+			},
+		);
 
 		it("refuses a stored path git reads with a leading or trailing space", async () => {
 			const leading = fs.mkdtempSync(path.join(os.tmpdir(), "fresh-audit-gitmeta-"));
@@ -1585,17 +1609,20 @@ describe("fresh-audit evidence bundle", () => {
 			await refused(common, "starts or ends with whitespace");
 		});
 
-		it("reads a repository whose metadata links stay local, including a link back up the git dir", async () => {
-			const dir = repo();
-			fs.writeFileSync(path.join(dir, "a.txt"), "hello\n");
-			const tags = fs.mkdtempSync(path.join(os.tmpdir(), "fresh-audit-gitmeta-tags-"));
-			tempDirs.push(tags);
-			fs.rmSync(path.join(dir, ".git", "refs", "tags"), { recursive: true });
-			fs.symlinkSync(tags, path.join(dir, ".git", "refs", "tags"));
-			fs.symlinkSync("..", path.join(dir, ".git", "refs", "loop"));
-			const state = await collectWorkspaceState(dir);
-			expect(state).toMatchObject({ kind: "git", status: expect.stringContaining("a.txt") });
-		});
+		itInertGit(
+			"reads a repository whose metadata links stay local, including a link back up the git dir",
+			async () => {
+				const dir = repo();
+				fs.writeFileSync(path.join(dir, "a.txt"), "hello\n");
+				const tags = fs.mkdtempSync(path.join(os.tmpdir(), "fresh-audit-gitmeta-tags-"));
+				tempDirs.push(tags);
+				fs.rmSync(path.join(dir, ".git", "refs", "tags"), { recursive: true });
+				fs.symlinkSync(tags, path.join(dir, ".git", "refs", "tags"));
+				fs.symlinkSync("..", path.join(dir, ".git", "refs", "loop"));
+				const state = await collectWorkspaceState(dir);
+				expect(state).toMatchObject({ kind: "git", status: expect.stringContaining("a.txt") });
+			},
+		);
 
 		it("refuses a metadata file that is itself a link to a share, and a quoted alternate", async () => {
 			const common = repo();
@@ -1652,7 +1679,7 @@ describe("fresh-audit evidence bundle", () => {
 			await refused(clone, "uses git object alternates", [path.join(path.basename(sibling), ".git", "objects")]);
 		});
 
-		it("reads a plain repository with an empty alternates file but refuses every nonempty file", async () => {
+		itInertGit("reads a plain repository with an empty alternates file but refuses every nonempty file", async () => {
 			const dir = repo();
 			commit(dir);
 			fs.writeFileSync(path.join(dir, "a.txt"), "changed\n");
@@ -1669,7 +1696,7 @@ describe("fresh-audit evidence bundle", () => {
 			}
 		});
 
-		it("reads a regular index but refuses the same index symlinked outside the checkout", async () => {
+		itInertGit("reads a regular index but refuses the same index symlinked outside the checkout", async () => {
 			const dir = repo();
 			commit(dir);
 			fs.writeFileSync(path.join(dir, "a.txt"), "regular index change\n");
@@ -1730,7 +1757,7 @@ describe("fresh-audit evidence bundle", () => {
 			return { worktree, gitDir: gitIn(worktree, "rev-parse", "--absolute-git-dir").trim() };
 		}
 
-		it("reads a worktree of a .bare repository discovered through the project's .git file", async () => {
+		itInertGit("reads a worktree of a .bare repository discovered through the project's .git file", async () => {
 			const source = repo();
 			commit(source);
 			const project = fs.mkdtempSync(path.join(os.tmpdir(), "fresh-audit-bare-project-"));
@@ -1752,7 +1779,7 @@ describe("fresh-audit evidence bundle", () => {
 			expect(await collectWorkspaceState(worktree)).toMatchObject(expected);
 		});
 
-		it("reads a separate gitdir physically inside the checkout but refuses an external one", async () => {
+		itInertGit("reads a separate gitdir physically inside the checkout but refuses an external one", async () => {
 			const parent = fs.mkdtempSync(path.join(os.tmpdir(), "fresh-audit-separate-"));
 			tempDirs.push(parent);
 			for (const location of ["inside", "outside"]) {
@@ -1779,7 +1806,7 @@ describe("fresh-audit evidence bundle", () => {
 			}
 		});
 
-		it("collects status and diff for a linked worktree only with its own gitdir backlink", async () => {
+		itInertGit("collects status and diff for a linked worktree only with its own gitdir backlink", async () => {
 			const main = repo();
 			commit(main);
 			const { worktree, gitDir } = addWorktree(main);
@@ -1834,7 +1861,7 @@ describe("fresh-audit evidence bundle", () => {
 			await refused(worktree, "moves the working tree away from");
 		});
 
-		it("collects a real submodule checkout only with its own local core.worktree backlink", async () => {
+		itInertGit("collects a real submodule checkout only with its own local core.worktree backlink", async () => {
 			const main = repo();
 			commit(main);
 			const source = repo();
@@ -1856,7 +1883,7 @@ describe("fresh-audit evidence bundle", () => {
 			await refused(submodule, "has no core.worktree back-reference in its submodule config");
 		});
 
-		it("reads a sparse-checkout submodule only with the worktree config backlink", async () => {
+		itInertGit("reads a sparse-checkout submodule only with the worktree config backlink", async () => {
 			const main = repo();
 			commit(main);
 			const source = repo();
@@ -1883,7 +1910,7 @@ describe("fresh-audit evidence bundle", () => {
 			return path.join(main, relative);
 		}
 
-		it("reads a nested submodule through an ancestor's gitdir file", async () => {
+		itInertGit("reads a nested submodule through an ancestor's gitdir file", async () => {
 			const leaf = repo();
 			commit(leaf);
 			const library = repo();
@@ -1902,7 +1929,7 @@ describe("fresh-audit evidence bundle", () => {
 			});
 		});
 
-		it("reads a submodule materialized by clone --recurse-submodules", async () => {
+		itInertGit("reads a submodule materialized by clone --recurse-submodules", async () => {
 			const source = repo();
 			commit(source);
 			const main = repo();
@@ -1940,7 +1967,7 @@ describe("fresh-audit evidence bundle", () => {
 			},
 		);
 
-		it("reads a linked worktree after git worktree move updates its backlink", async () => {
+		itInertGit("reads a linked worktree after git worktree move updates its backlink", async () => {
 			const main = repo();
 			commit(main);
 			const { worktree } = addWorktree(main);
@@ -2067,7 +2094,7 @@ describe("fresh-audit evidence bundle", () => {
 				return { bytes: fs.readFileSync(file), mtime: fs.statSync(file, { bigint: true }).mtimeNs };
 			}
 
-			it("keeps status and diff output without refreshing the index or running default hooks", async () => {
+			itInertGit("keeps status and diff output without refreshing the index or running default hooks", async () => {
 				for (const hasHead of [true, false]) {
 					const dir = repo();
 					statDirtyIndex(dir, hasHead);
@@ -2092,28 +2119,31 @@ describe("fresh-audit evidence bundle", () => {
 				}
 			});
 
-			it("captures status and diff in a Husky repo without running its hook or refreshing the index", async () => {
-				const dir = repo();
-				statDirtyIndex(dir, true);
-				const hooks = path.join(dir, ".husky");
-				fs.mkdirSync(hooks);
-				fs.writeFileSync(path.join(hooks, "post-index-change"), "#!/bin/sh\necho ran > hook-ran\n", {
-					mode: 0o755,
-				});
-				gitIn(dir, "config", "--local", "core.hooksPath", ".husky");
-				const index = path.join(dir, ".git", "index");
-				const before = indexSnapshot(index);
-				const state = await collectWorkspaceState(dir);
-				expect(state).toMatchObject({
-					kind: "git",
-					status: expect.stringContaining(" M changed.txt"),
-					diff: expect.stringContaining("+dirty\n"),
-				});
-				expect(indexSnapshot(index)).toEqual(before);
-				expect(fs.existsSync(path.join(dir, "hook-ran"))).toBe(false);
-			});
+			itInertGit(
+				"captures status and diff in a Husky repo without running its hook or refreshing the index",
+				async () => {
+					const dir = repo();
+					statDirtyIndex(dir, true);
+					const hooks = path.join(dir, ".husky");
+					fs.mkdirSync(hooks);
+					fs.writeFileSync(path.join(hooks, "post-index-change"), "#!/bin/sh\necho ran > hook-ran\n", {
+						mode: 0o755,
+					});
+					gitIn(dir, "config", "--local", "core.hooksPath", ".husky");
+					const index = path.join(dir, ".git", "index");
+					const before = indexSnapshot(index);
+					const state = await collectWorkspaceState(dir);
+					expect(state).toMatchObject({
+						kind: "git",
+						status: expect.stringContaining(" M changed.txt"),
+						diff: expect.stringContaining("+dirty\n"),
+					});
+					expect(indexSnapshot(index)).toEqual(before);
+					expect(fs.existsSync(path.join(dir, "hook-ran"))).toBe(false);
+				},
+			);
 
-			it("does not query a configured fsmonitor when its index extension is present", async () => {
+			itInertGit("does not query a configured fsmonitor when its index extension is present", async () => {
 				const dir = repo();
 				statDirtyIndex(dir, true);
 				const helper = "./.git/fsmonitor-probe";
@@ -2131,7 +2161,7 @@ describe("fresh-audit evidence bundle", () => {
 				expect(fs.existsSync(marker)).toBe(false);
 			});
 
-			it("refuses a diff order file from local, worktree, or global config before opening it", async () => {
+			itInertGit("refuses a diff order file from local, worktree, or global config before opening it", async () => {
 				const dir = repo();
 				statDirtyIndex(dir, true);
 				const outside = fs.mkdtempSync(path.join(os.tmpdir(), "fresh-audit-order-"));
@@ -2205,7 +2235,8 @@ describe("fresh-audit evidence bundle", () => {
 				}
 			});
 
-			it("refuses a normal clone's embedded bare repository before reading its metadata", async () => {
+			// The native git half asserts how git applies `safe.bareRepository`, which git 2.38 introduced.
+			itInertGit("refuses a normal clone's embedded bare repository before reading its metadata", async () => {
 				const source = repo();
 				commit(source);
 				const clone = `${source}-ordinary-clone`;
@@ -2251,7 +2282,7 @@ describe("fresh-audit evidence bundle", () => {
 				await refused(nested, "is not valid git metadata", unchecked);
 			});
 
-			it("treats HEAD as git does when a vertical tab or form feed follows ref:", async () => {
+			itInertGit("treats HEAD as git does when a vertical tab or form feed follows ref:", async () => {
 				const main = repo();
 				commit(main);
 				const nested = path.join(main, "nested");
@@ -2273,7 +2304,7 @@ describe("fresh-audit evidence bundle", () => {
 				}
 			});
 
-			it("passes the explicit bare repository policy to each Git evidence command", async () => {
+			itInertGit("passes the explicit bare repository policy to each Git evidence command", async () => {
 				const dir = repo();
 				commit(dir);
 				const spawn = vi.spyOn(Bun, "spawn");
@@ -2294,7 +2325,7 @@ describe("fresh-audit evidence bundle", () => {
 			});
 		});
 
-		it("refuses a ceiling directory on a share or linked to one, and keeps a local one", async () => {
+		itInertGit("refuses a ceiling directory on a share or linked to one, and keeps a local one", async () => {
 			const dir = repo();
 			const local = fs.mkdtempSync(path.join(os.tmpdir(), "fresh-audit-env-"));
 			tempDirs.push(local);
@@ -2307,7 +2338,7 @@ describe("fresh-audit evidence bundle", () => {
 			});
 		});
 
-		it("runs git without inherited or configured trace destinations", async () => {
+		itInertGit("runs git without inherited or configured trace destinations", async () => {
 			const dir = repo();
 			fs.writeFileSync(path.join(dir, "a.txt"), "one\n");
 			gitIn(dir, "add", ".");
@@ -2351,7 +2382,7 @@ describe("fresh-audit evidence bundle", () => {
 			await refused(grafts, "is a link or not a regular file");
 		});
 
-		it("still reads a submodule, whose config names its own working tree", async () => {
+		itInertGit("still reads a submodule, whose config names its own working tree", async () => {
 			const library = repo();
 			fs.writeFileSync(path.join(library, "lib.txt"), "lib\n");
 			gitIn(library, "add", ".");
@@ -2368,20 +2399,23 @@ describe("fresh-audit evidence bundle", () => {
 			expect((await collectWorkspaceState(parent)).kind).toBe("git");
 		});
 
-		it("reads a linked worktree of a submodule without using the original checkout's core.worktree", async () => {
-			const library = repo();
-			commit(library);
-			const parent = repo();
-			commit(parent);
-			const sub = addSubmodule(parent, library, "sub");
-			const { worktree } = addWorktree(sub);
-			fs.writeFileSync(path.join(worktree, "a.txt"), "submodule worktree change\n");
-			expect(await collectWorkspaceState(worktree)).toMatchObject({
-				kind: "git",
-				status: expect.stringContaining(" M a.txt"),
-				diff: expect.stringContaining("+submodule worktree change"),
-			});
-		});
+		itInertGit(
+			"reads a linked worktree of a submodule without using the original checkout's core.worktree",
+			async () => {
+				const library = repo();
+				commit(library);
+				const parent = repo();
+				commit(parent);
+				const sub = addSubmodule(parent, library, "sub");
+				const { worktree } = addWorktree(sub);
+				fs.writeFileSync(path.join(worktree, "a.txt"), "submodule worktree change\n");
+				expect(await collectWorkspaceState(worktree)).toMatchObject({
+					kind: "git",
+					status: expect.stringContaining(" M a.txt"),
+					diff: expect.stringContaining("+submodule worktree change"),
+				});
+			},
+		);
 	});
 
 	it("treats another Windows drive than the workspace's as off its volume, the same drive as on it", () => {
@@ -2415,6 +2449,39 @@ describe("fresh-audit evidence bundle", () => {
 			expect(gitVersionAtLeastInertRead(current)).toBe(true);
 		}
 	});
+
+	it.skipIf(process.platform === "win32")(
+		"reports the git version requirement instead of git evidence on an older git",
+		async () => {
+			const realGit = Bun.which("git");
+			if (!realGit) throw new Error("git is not on PATH");
+			const dir = fs.mkdtempSync(path.join(os.tmpdir(), "fresh-audit-oldgit-"));
+			tempDirs.push(dir);
+			const repo = path.join(dir, "repo");
+			fs.mkdirSync(repo);
+			expect(Bun.spawnSync(["git", "init", "-q"], { cwd: repo }).exitCode).toBe(0);
+			const bin = path.join(dir, "bin");
+			fs.mkdirSync(bin);
+			// Report Ubuntu 22.04's git version and run the real git for everything else.
+			fs.writeFileSync(
+				path.join(bin, "git"),
+				`#!/bin/sh\nfor a in "$@"; do [ "$a" = --version ] && { echo "git version 2.34.1"; exit 0; }; done\nexec ${JSON.stringify(realGit)} "$@"\n`,
+				{ mode: 0o755 },
+			);
+			// A fresh process, since the version check is cached for the life of the process.
+			const evidence = path.join(import.meta.dir, "..", "..", "src", "fresh-audit", "evidence.ts");
+			const script = `const { collectWorkspaceState } = await import(${JSON.stringify(evidence)});\nconsole.log(JSON.stringify(await collectWorkspaceState(${JSON.stringify(repo)})));`;
+			const result = Bun.spawnSync([process.execPath, "-e", script], {
+				env: { ...process.env, PATH: `${bin}${path.delimiter}${process.env.PATH ?? ""}` },
+			});
+			expect(result.exitCode, result.stderr.toString()).toBe(0);
+			const state = JSON.parse(result.stdout.toString().trim().split("\n").at(-1) ?? "");
+			expect(state).toEqual({
+				kind: "git_error",
+				message: "git 2.38 or newer is required for an inert working tree read.",
+			});
+		},
+	);
 
 	it("reports a missing partial-clone object as a git error instead of fetching it", async () => {
 		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "fresh-audit-partial-"));
