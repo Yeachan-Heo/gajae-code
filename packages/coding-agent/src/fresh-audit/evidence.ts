@@ -850,7 +850,9 @@ function refuseRedirect(what: string): UnsafeGitMetadataError {
 
 /**
  * Where `target` (absolute) resolves, following each symlink one component at
- * a time with `lstat` and `readlink`; a nonexistent tail is kept. Throws
+ * a time with `lstat` and `readlink`, as the kernel does: a `..` (in `target`
+ * or in a link's contents) climbs from where the components before it led,
+ * never lexically. A nonexistent tail is kept. Throws
  * {@link UnsafeGitMetadataError} before touching a target that leaves the
  * workspace's `volume` ({@link leavesWorkspaceVolume}).
  */
@@ -872,7 +874,11 @@ async function localGitPath(volume: string, target: string, what: string): Promi
 		try {
 			stats = await fs.lstat(next);
 		} catch (error) {
-			if (isMissing(error)) return path.join(next, ...components);
+			if (isMissing(error)) {
+				// What lies past a missing directory cannot be followed; a `..` there would be climbed lexically.
+				if (components.includes("..")) throw refuseRedirect(`${what} climbs out of a missing directory`);
+				return path.join(next, ...components);
+			}
 			throw error;
 		}
 		if (!stats.isSymbolicLink()) {
@@ -882,11 +888,16 @@ async function localGitPath(volume: string, target: string, what: string): Promi
 		if (++hops > MAX_GIT_METADATA_LINK_HOPS) throw new Error(`${what} has too many levels of symbolic links`);
 		const link = await fs.readlink(next);
 		if (leavesWorkspaceVolume(link, volume)) throw refuseNetwork(what);
-		const resolved = path.resolve(current, link);
-		if (leavesWorkspaceVolume(resolved, volume)) throw refuseNetwork(what);
-		const root = path.parse(resolved).root;
-		current = root;
-		components = [...resolved.slice(root.length).split(PATH_SEPARATORS).filter(Boolean), ...components];
+		// The link's own components, `..` included, are followed in place; a relative link starts from `current`.
+		// (A rooted Windows link without a drive, `\\x`, was refused above as off the workspace's drive.)
+		const linkRoot = path.parse(link).root;
+		if (linkRoot !== "") {
+			// A drive-relative `C:x` names that drive's current directory, which this check cannot know.
+			if (!path.isAbsolute(link)) throw refuseRedirect(`${what} goes through a drive-relative link`);
+			// One spelling of the root (`C:/` and `C:\\` are the same), so physical paths compare equal.
+			current = path.resolve(linkRoot);
+		}
+		components = [...link.slice(linkRoot.length).split(PATH_SEPARATORS).filter(Boolean), ...components];
 	}
 	return current;
 }
@@ -1028,7 +1039,8 @@ async function assertHeadRefStaysLocal(volume: string, gitDir: string, lookupDir
 	const ref = head.slice("ref:".length).trim();
 	const parts = ref.split("/");
 	if (parts[0] !== "refs" || ref.includes("\\") || parts.some(part => part === "" || part === "." || part === "..")) {
-		throw refuseRedirect(`${headFile} names the ref ${JSON.stringify(ref)}, which git would refuse`);
+		// The name stays out of the message: it may hold a secret, which an escaped spelling would hide from masking.
+		throw refuseRedirect(`${headFile} names a ref git would refuse`);
 	}
 	for (const dir of lookupDirs) {
 		await localGitPath(volume, path.join(dir, ref), `the ref ${ref} named by ${headFile}`);
@@ -1100,7 +1112,8 @@ async function assertConfigStaysLocal(file: string, context: GitDirContext, sign
 	if (entry.kind !== "file") throw refuseRedirect(`${file} is not a regular file`);
 	for (const [key, value] of await git.config.entriesOfFile(entry.path, signal)) {
 		if (key.startsWith("include.") || key.startsWith("includeif.")) {
-			throw refuseRedirect(`${file} includes another config file (${key})`);
+			// The key stays out of the message: git lowercases it, so a secret in it would slip past masking.
+			throw refuseRedirect(`${file} includes another config file`);
 		}
 		if (key === "core.worktree") {
 			if (value === undefined) throw refuseRedirect(`${file} sets core.worktree without a path`);

@@ -511,6 +511,60 @@ describe("/fresh-audit runtime", () => {
 		expect(JSON.stringify(seed?.content)).not.toContain("#GJC1_");
 	});
 
+	it("keeps a configured secret in a refused HEAD ref name out of the critic task and the audit record", async () => {
+		const secret = "team\\vault-7731";
+		const obfuscator = createSecretObfuscator([{ type: "plain", content: secret }]);
+		Object.defineProperty(ctx.session, "secretObfuscator", { get: () => obfuscator });
+		const cwd = ctx.sessionManager.getCwd();
+		expect(Bun.spawnSync(["git", "init", "-q"], { cwd }).exitCode).toBe(0);
+		// Refused for its backslash; an escaped spelling in the message would slip past masking.
+		fs.writeFileSync(path.join(cwd, ".git", "HEAD"), `ref: refs/heads/${secret}\n`);
+		ctx.sessionManager.appendMessage(userMsg("Check the branch"));
+		const { calls, runner } = recordingRunner();
+		const audit = await runFreshAudit(ctx.session, {
+			runCritic: runner,
+			resolveCritic: async () => forkAllowedCritic(),
+		});
+		expect(audit.record.bundle.workspace).toMatchObject({
+			kind: "git_error",
+			message: expect.stringContaining("names a ref git would refuse"),
+		});
+		const artifactsDir = ctx.sessionManager.getArtifactsDir();
+		if (!artifactsDir) throw new Error("artifacts dir missing");
+		const logs = fs.readdirSync(artifactsDir).filter(name => name.endsWith(".fresh-audit.log"));
+		expect(logs).toHaveLength(1);
+		const persisted = fs.readFileSync(path.join(artifactsDir, logs[0]), "utf8");
+		for (const text of [calls[0].task, JSON.stringify(audit.record), persisted]) {
+			expect(text).not.toContain("vault-7731");
+		}
+	});
+
+	it("keeps a configured secret in a refused config include key out of the critic task and the audit record", async () => {
+		// Git lists config keys lowercased, so the key echoed in a message would no longer match the secret.
+		const secret = "Vault-7731-Mixed";
+		const obfuscator = createSecretObfuscator([{ type: "plain", content: secret }]);
+		Object.defineProperty(ctx.session, "secretObfuscator", { get: () => obfuscator });
+		const cwd = ctx.sessionManager.getCwd();
+		expect(Bun.spawnSync(["git", "init", "-q"], { cwd }).exitCode).toBe(0);
+		fs.appendFileSync(
+			path.join(cwd, ".git", "config"),
+			`[include]\n\t${secret} = x\n[include "${secret}"]\n\tpath = y\n`,
+		);
+		ctx.sessionManager.appendMessage(userMsg("Check the config"));
+		const { calls, runner } = recordingRunner();
+		const audit = await runFreshAudit(ctx.session, {
+			runCritic: runner,
+			resolveCritic: async () => forkAllowedCritic(),
+		});
+		expect(audit.record.bundle.workspace).toMatchObject({
+			kind: "git_error",
+			message: expect.stringContaining("includes another config file"),
+		});
+		for (const text of [calls[0].task, JSON.stringify(audit.record)]) {
+			expect(text.toLowerCase()).not.toContain(secret.toLowerCase());
+		}
+	});
+
 	it("never seeds a restart with part of a secret cut by the request bound", async () => {
 		const secret = "CutSecret-7hQ2-zz91-kPw0";
 		let obfuscator = createSecretObfuscator([{ type: "plain", content: secret }]);

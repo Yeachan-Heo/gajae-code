@@ -1246,11 +1246,12 @@ describe("fresh-audit evidence bundle", () => {
 			const readdir = vi.spyOn(fsPromises, "readdir");
 			const root = vi.spyOn(gitModule.repo, "root");
 			const head = vi.spyOn(gitModule.head, "resolve");
+			const status = vi.spyOn(gitModule, "status");
+			const diff = vi.spyOn(gitModule, "diff");
 			try {
 				const state = await collectWorkspaceState(dir);
 				expect(state).toEqual({ kind: "git_error", message: expect.stringContaining(reason) });
-				expect(root).not.toHaveBeenCalled();
-				expect(head).not.toHaveBeenCalled();
+				for (const spy of [root, head, status, diff]) expect(spy).not.toHaveBeenCalled();
 				for (const spy of [lstat, stat, readFile, readdir]) expect(statCallsUnder(spy, ["attacker"])).toEqual([]);
 			} finally {
 				vi.restoreAllMocks();
@@ -1357,6 +1358,48 @@ describe("fresh-audit evidence bundle", () => {
 			await refused(nested);
 		});
 
+		it("follows a `..` inside a link's contents from where the link before it led, not lexically", async () => {
+			for (const relative of [false, true]) {
+				const dir = repo();
+				const out = fs.mkdtempSync(path.join(os.tmpdir(), "fresh-audit-gitmeta-out-"));
+				tempDirs.push(out);
+				// Read lexically, `<out>/jump/../probe` is the local `<out>/probe`; the kernel goes through `jump` first.
+				fs.writeFileSync(path.join(out, "probe"), "0123456789012345678901234567890123456789\n");
+				fs.symlinkSync("//attacker/share/deep", path.join(out, "jump"));
+				fs.writeFileSync(path.join(dir, ".git", "HEAD"), "ref: refs/heads/probe\n");
+				const heads = path.join(dir, ".git", "refs", "heads");
+				const contents = `${relative ? path.relative(heads, out) : out}/jump/../probe`;
+				fs.symlinkSync(contents, path.join(heads, "probe"));
+				await refused(dir);
+			}
+
+			// A missing directory, or a regular file, before a `..`: nothing past it can be followed, so it is refused.
+			for (const contents of [
+				(out: string) => `${out}/missing/../jump/probe`,
+				(out: string) => `${out}/dangling/../jump/probe`,
+				(out: string) => `${out}/file/x/../../jump/probe`,
+			]) {
+				const dir = repo();
+				const out = fs.mkdtempSync(path.join(os.tmpdir(), "fresh-audit-gitmeta-out-"));
+				tempDirs.push(out);
+				fs.symlinkSync("//attacker/share/deep", path.join(out, "jump"));
+				fs.symlinkSync(path.join(out, "nowhere"), path.join(out, "dangling"));
+				fs.writeFileSync(path.join(out, "file"), "");
+				fs.writeFileSync(path.join(dir, ".git", "HEAD"), "ref: refs/heads/probe\n");
+				fs.symlinkSync(contents(out), path.join(dir, ".git", "refs", "heads", "probe"));
+				await refused(dir, "climbs out of a missing directory");
+			}
+
+			// A local `a/../b` link still leads where the kernel takes it.
+			const local = repo();
+			fs.writeFileSync(path.join(local, "a.txt"), "hello\n");
+			const tags = path.join(local, ".git", "refs", "tags");
+			fs.mkdirSync(path.join(tags, "a"));
+			fs.mkdirSync(path.join(tags, "b"));
+			fs.symlinkSync("a/../b", path.join(tags, "c"));
+			expect(await collectWorkspaceState(local)).toMatchObject({ kind: "git" });
+		});
+
 		it("refuses a HEAD ref name git would refuse, such as one that climbs out to a link to a share", async () => {
 			for (const ref of [
 				"../escape/probe",
@@ -1370,7 +1413,7 @@ describe("fresh-audit evidence bundle", () => {
 				const dir = repo();
 				fs.writeFileSync(path.join(dir, ".git", "HEAD"), `ref: ${ref}\n`);
 				fs.symlinkSync("//attacker/share", path.join(dir, "escape"));
-				await refused(dir, "which git would refuse");
+				await refused(dir, "names a ref git would refuse");
 			}
 		});
 
@@ -1693,7 +1736,7 @@ describe("fresh-audit evidence bundle", () => {
 		it("refuses repository config that includes another file, from config or config.worktree", async () => {
 			const included = repo();
 			gitIn(included, "config", "include.path", "//attacker/share/x.cfg");
-			await refused(included, "includes another config file (include.path)");
+			await refused(included, "includes another config file");
 
 			// Even a local include could itself name a share; it is not opened (it would not even parse).
 			const local = repo();
@@ -1706,7 +1749,7 @@ describe("fresh-audit evidence bundle", () => {
 				path.join(conditional, ".git", "config.worktree"),
 				'[includeIf "gitdir:/"]\n\tpath = //attacker/share/y.cfg\n',
 			);
-			await refused(conditional, "includes another config file (includeif.gitdir:/.path)");
+			await refused(conditional, "includes another config file");
 		});
 
 		it("refuses an include in the shared config of a linked worktree", async () => {
