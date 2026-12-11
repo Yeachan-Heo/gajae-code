@@ -23,6 +23,8 @@ const LOCKED_EXCLUSIONS: Readonly<Record<string, string>> = {
 		"internal Agent-claimed event ownership proof, read only through the terminalAbortSeams bus capability; not a public SDK operation",
 	"agent_session:getRunOwnerDomain":
 		"internal run-resource ledger domain lookup for exact consuming-run ownership; not a public SDK operation",
+	"agent_session:getTaskPool":
+		"internal session-wide task concurrency pool enforcement; not a user-facing SDK control seam",
 	"agent_session:cancelPendingPreflightForTerminalAbort":
 		"internal terminal-abort bus seam, threaded via terminalAbortSeams; not a user-facing SDK control seam",
 	"agent_session:pendingToolExecutions":
@@ -153,6 +155,10 @@ const LOCKED_EXCLUSIONS: Readonly<Record<string, string>> = {
 	"agent_session:getDeepInterviewAskStage":
 		"internal AskTool schema-selection accessor, not a user-facing SDK control seam",
 	"agent_session:peekQueueInvoker": "internal accessor/plumbing, not a user-facing control seam",
+	"agent_session:collectQueuedMessages":
+		"internal TUI compaction-flush queue ownership tracking, not a user-facing SDK control seam",
+	"agent_session:dropQueuedUserInput":
+		"internal TUI compaction-flush queue rollback, not a user-facing SDK control seam",
 	"agent_session:peekStandingResolveHandler": "internal accessor/plumbing, not a user-facing control seam",
 	"agent_session:setStandingResolveHandler": "internal accessor/plumbing, not a user-facing control seam",
 	"agent_session:buildForkContextSeed": "internal accessor/plumbing, not a user-facing control seam",
