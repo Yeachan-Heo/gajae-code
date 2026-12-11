@@ -1557,11 +1557,14 @@ async function reopenSession(
 	extensions: CreateAgentSessionOptions["extensions"] = [],
 ): Promise<{ session: AgentSession; close: () => Promise<void> }> {
 	const authStorage = await AuthStorage.create(path.join(cwd, `reopen-${path.basename(file)}.db`));
+	const modelRegistry = new ModelRegistry(authStorage, path.join(cwd, "models.yml"), undefined, {
+		automaticRefresh: false,
+	});
 	const { session } = await sdkModule.createAgentSession({
 		cwd,
 		agentDir: cwd,
 		authStorage,
-		modelRegistry: new ModelRegistry(authStorage),
+		modelRegistry,
 		settings: Settings.isolated({
 			"async.enabled": false,
 			"bash.autoBackground.enabled": false,
@@ -1586,8 +1589,12 @@ async function reopenSession(
 	return {
 		session,
 		close: async () => {
-			await session.dispose();
-			authStorage.close();
+			try {
+				await session.dispose();
+			} finally {
+				await modelRegistry.dispose();
+				authStorage.close();
+			}
 		},
 	};
 }
@@ -3610,12 +3617,17 @@ describe("trusted-prompt child session", () => {
 		const tempDir = TempDir.createSync("@gjc-fresh-audit-appendix-");
 		const authStorage = await AuthStorage.create(path.join(tempDir.path(), "auth.db"));
 		const sessions: AgentSession[] = [];
+		const registries: ModelRegistry[] = [];
 		const systemPromptOf = async (loadGjcPlugins: boolean | undefined) => {
+			const modelRegistry = new ModelRegistry(authStorage, path.join(tempDir.path(), "models.yml"), undefined, {
+				automaticRefresh: false,
+			});
+			registries.push(modelRegistry);
 			const { session } = await sdkModule.createAgentSession({
 				cwd: tempDir.path(),
 				agentDir: tempDir.path(),
 				authStorage,
-				modelRegistry: new ModelRegistry(authStorage),
+				modelRegistry,
 				settings: Settings.isolated({ "async.enabled": false, "bash.autoBackground.enabled": false }),
 				disableExtensionDiscovery: true,
 				extensions: [],
@@ -3649,9 +3661,13 @@ describe("trusted-prompt child session", () => {
 			expect(await systemPromptOf(false)).not.toContain(marker);
 			expect([render, tools, hooks].map(spy => spy.mock.calls.length)).toEqual(loaded);
 		} finally {
-			for (const session of sessions.reverse()) await session.dispose();
-			authStorage.close();
-			tempDir.removeSync();
+			try {
+				for (const session of sessions.reverse()) await session.dispose();
+			} finally {
+				for (const registry of registries) await registry.dispose();
+				authStorage.close();
+				tempDir.removeSync();
+			}
 		}
 	}, 30_000);
 });
