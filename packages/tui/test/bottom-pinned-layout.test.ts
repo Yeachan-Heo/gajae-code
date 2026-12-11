@@ -99,6 +99,51 @@ describe("TUI bottom-pinned layout", () => {
 		}
 	});
 
+	for (const clearOnShrink of [false, true]) {
+		it(`preserves intervening shell history on height growth after compact replay and restart (clearOnShrink: ${clearOnShrink})`, async () => {
+			const term = new VirtualTerminal(40, 6, { isProcessTerminal: true });
+			const tui = new TUI(term);
+			tui.setClearOnShrink(clearOnShrink);
+			const rows = Array.from({ length: 14 }, (_, index) => `transcript-${index}`);
+			const transcript = new MutableLinesComponent(rows);
+			const working = new MutableLinesComponent(["working-0", "working-1"]);
+			const status = new LinesComponent(["status"]);
+			tui.addChild(transcript);
+			tui.addChild(working);
+			tui.addChild(status);
+			tui.setBottomPinnedComponent(status);
+			try {
+				tui.start();
+				await term.waitForRender();
+				working.setLines([]);
+				tui.requestRender();
+				await term.waitForRender();
+				expect(term.getViewport().map(line => line.trimEnd())).toEqual([...rows.slice(-5), "status"]);
+				tui.suspend();
+				const shellRows = Array.from({ length: 10 }, (_, index) => `shell-output-${index}`);
+				term.write(`${shellRows.join("\r\n")}\r\n`);
+				await term.flush();
+				tui.start();
+				await term.waitForRender();
+				const shellHistory = term.getScrollBuffer().filter(line => line.startsWith("shell-output-"));
+				expect(shellHistory.length).toBeGreaterThan(0);
+				// Put app rows at the resize frontier so this isolates global erasure,
+				// not the separate ambiguity of a host pulling shell rows into view.
+				transcript.setLines([...rows, ...Array.from({ length: 6 }, (_, index) => `resumed-${index}`)]);
+				tui.requestRender();
+				await term.waitForRender();
+				term.clearWriteLog();
+				term.resize(40, 8);
+				await term.waitForRender();
+				expect(term.getWriteLog().join("")).not.toContain("\x1b[3J");
+				expect(term.getScrollBuffer().filter(line => line.startsWith("shell-output-"))).toEqual(shellHistory);
+				expect(term.getViewport().at(-1)?.trimEnd()).toBe("status");
+			} finally {
+				tui.stop();
+			}
+		});
+	}
+
 	for (const pullsHistory of [false, true]) {
 		it(`preserves every row on height growth after compact replay (pulls history: ${pullsHistory})`, async () => {
 			const term = new VirtualTerminal(40, 6, { isProcessTerminal: true });

@@ -3083,6 +3083,9 @@ export class TUI extends Container {
 		this.#layoutSpareRendered = null;
 		this.#layoutSpareValid = false;
 		this.#durableLineCount = 0;
+		// Foreground output may establish a new native frontier while suspended.
+		// A compact replay from the previous lifecycle cannot authorize clearing it.
+		this.#compactReplayFrontier = false;
 		this.#nativeScrollbackAdmissionPending = false;
 		this.#durableRenderedLines.length = 0;
 		this.#durableRawLines.length = 0;
