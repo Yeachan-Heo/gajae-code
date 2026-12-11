@@ -1044,9 +1044,8 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 			entries: uploadedEntries,
 		} = await rejectBeforeMutation(this.#client.uploadCredentialIfAbsent(provider, credential));
 		await this.refreshSnapshot();
-		// Check visibility for both newly inserted and existing rows returned by the server.
-		// If returned rows are absent from the refreshed snapshot, the provider is unserved.
-		await this.#confirmServed(provider, uploadedEntries);
+		// A skipped row can disappear between upload and readback. It is never our insertion.
+		if (inserted) await this.#confirmServed(provider, uploadedEntries);
 		return { inserted, reason, provider, entries: this.listAuthCredentials(provider) };
 	}
 
@@ -1123,7 +1122,11 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 	 * catches it and keeps the login in the local `agent.db` instead.
 	 */
 	async #confirmServed(provider: string, uploaded: readonly AuthCredentialSnapshotEntry[]): Promise<void> {
-		if (uploaded.length === 0) return;
+		if (uploaded.length === 0) {
+			throw new Error(
+				`The auth broker accepted the ${provider} upload without credential IDs; re-sync with the broker administrator before relogin.`,
+			);
+		}
 		const served = new Set(this.#snapshot.credentials.map(entry => entry.id));
 		if (uploaded.some(entry => served.has(entry.id))) return;
 		throw new AuthBrokerUnservedProviderError(provider, uploaded);

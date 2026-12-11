@@ -22,9 +22,13 @@ import type {
 	AuthCredential,
 	AuthCredentialIfAbsentResult,
 	AuthCredentialStore,
+	CachedCredentialHealth,
+	CachedUsagePresentation,
+	SafeUsageReport,
 	SqliteAuthCredentialStore,
 	StoredAuthCredential,
 } from "../auth-storage";
+import type { Provider } from "../types";
 import { AuthBrokerError } from "./client";
 import type { RemoteAuthCredentialStore } from "./remote-store";
 import { AuthBrokerMutationRejectedError, AuthBrokerUnservedProviderError } from "./remote-store";
@@ -507,21 +511,55 @@ export class HybridAuthCredentialStore implements AuthCredentialStore {
 		}
 	}
 
-	getCache(key: string, _options?: { includeExpired?: boolean }): string | null {
+	/** AuthStorage's local health/usage caches must survive a client restart. */
+	#isLocalPresentationCache(key: string): boolean {
+		return key.startsWith("usage_cache:") || key.startsWith("account_health:v1:local:row:-");
+	}
+
+	getCache(key: string, options?: { includeExpired?: boolean }): string | null {
+		if (this.#isLocalPresentationCache(key)) {
+			return this.#local.getCache(`${this.#brokerAuthority}:${key}`, options);
+		}
 		return this.#broker.getCache(key);
 	}
 
 	setCache(key: string, value: string, expiresAtSec: number): void {
+		if (this.#isLocalPresentationCache(key)) {
+			this.#local.setCache(`${this.#brokerAuthority}:${key}`, value, expiresAtSec);
+			return;
+		}
 		this.#broker.setCache(key, value, expiresAtSec);
+	}
+
+	peekCachedCredentialHealth(provider: Provider, id: number): CachedCredentialHealth | undefined {
+		return isLocalId(id) ? undefined : this.#broker.peekCachedCredentialHealth(provider, id);
+	}
+
+	recordCredentialHealth(provider: Provider, id: number, health: CachedCredentialHealth): void {
+		if (!isLocalId(id)) this.#broker.recordCredentialHealth(provider, id, health);
+	}
+
+	peekCachedUsagePresentation(provider: Provider, id: number): CachedUsagePresentation | undefined {
+		return isLocalId(id) ? undefined : this.#broker.peekCachedUsagePresentation(provider, id);
+	}
+
+	recordUsagePresentation(observation: CachedUsagePresentation): void {
+		if (!isLocalId(observation.credentialId)) this.#broker.recordUsagePresentation(observation);
+	}
+
+	recordCredentialUsage(provider: Provider, id: number, report: SafeUsageReport): void {
+		if (!isLocalId(id)) this.#broker.recordCredentialUsage(provider, id, report);
 	}
 
 	deleteCachePrefix(prefix?: string): void {
 		if (prefix !== undefined) {
+			this.#local.deleteCachePrefix(`${this.#brokerAuthority}:${prefix}`);
 			this.#broker.deleteCachePrefix?.(prefix);
 		}
 	}
 
 	cleanExpiredCache(): void {
+		this.#local.cleanExpiredCache();
 		this.#broker.cleanExpiredCache();
 	}
 

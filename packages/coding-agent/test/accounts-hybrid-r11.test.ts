@@ -1,9 +1,15 @@
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, test, vi } from "bun:test";
 import { createHash } from "node:crypto";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { type AuthBrokerServerHandle, AuthStorage, SqliteAuthCredentialStore, startAuthBroker } from "@gajae-code/ai";
+import {
+	type AuthBrokerServerHandle,
+	AuthStorage,
+	RemoteAuthCredentialStore,
+	SqliteAuthCredentialStore,
+	startAuthBroker,
+} from "@gajae-code/ai";
 import { getAgentDbPath, resetAgentDirFromEnvironment, setAgentDir } from "@gajae-code/utils";
 import { runAccountsCommand } from "../src/cli/accounts-cli";
 import { resetSettingsForTest, Settings } from "../src/config/settings";
@@ -52,6 +58,7 @@ describe("R11 persistent pins and SDK hybrid account IDs", () => {
 	});
 
 	afterEach(async () => {
+		vi.restoreAllMocks();
 		local.close();
 		await server.close();
 		brokerStorage.close();
@@ -64,7 +71,10 @@ describe("R11 persistent pins and SDK hybrid account IDs", () => {
 		await fs.rm(dir, { recursive: true, force: true });
 	});
 
-	async function pin(selector: string): Promise<{ ok: boolean; provider?: string; selector?: string }> {
+	async function pin(
+		selector: string,
+		logout = false,
+	): Promise<{ ok: boolean; provider?: string; selector?: string }> {
 		const chunks: string[] = [];
 		const original = process.stdout.write;
 		const exitCode = process.exitCode;
@@ -74,10 +84,10 @@ describe("R11 persistent pins and SDK hybrid account IDs", () => {
 		}) as typeof process.stdout.write;
 		try {
 			await runAccountsCommand({
-				action: "pin",
+				action: logout ? "logout" : "pin",
 				provider: "anthropic",
 				selectors: [selector],
-				flags: { persistent: true, json: true },
+				flags: logout ? { account: selector, json: true } : { persistent: true, json: true },
 			});
 		} finally {
 			process.stdout.write = original;
@@ -85,6 +95,31 @@ describe("R11 persistent pins and SDK hybrid account IDs", () => {
 		}
 		return JSON.parse(chunks.join(""));
 	}
+
+	test("R12 F4 CLI logout removes fallback rows but refuses broker-owned rows", async () => {
+		expect(await pin("fallback@example.com", true)).toMatchObject({ ok: true });
+		expect(local.listAuthCredentials(`${authority}:anthropic`)).toEqual([]);
+		expect(local.listBrokerLocalProviders(authority)).toEqual([]);
+		await brokerStorage.set("anthropic", oauth("broker@example.com"));
+		expect(await pin("broker@example.com", true)).toMatchObject({ ok: false });
+		expect(brokerStorage.listCredentialInventory("anthropic")).toHaveLength(1);
+	});
+
+	test("R12 F4 CLI logout retains fallback rows while revocation is pending", async () => {
+		vi.spyOn(RemoteAuthCredentialStore.prototype, "disableCredentialsById").mockRejectedValue(
+			new Error("broker unavailable"),
+		);
+		local.writePendingRevocation(authority, "anthropic", 12345);
+		expect(await pin("fallback@example.com", true)).toMatchObject({ ok: false });
+		expect(local.listAuthCredentials(`${authority}:anthropic`)).toHaveLength(1);
+	});
+
+	test("R12 F4 CLI logout retains fallback rows with an unresolved intent", async () => {
+		local.writeFallbackIntent(authority, "anthropic", "upsert", [oauth()]);
+		expect(await pin("fallback@example.com", true)).toMatchObject({ ok: false });
+		expect(local.listAuthCredentials(`${authority}:anthropic`)).toHaveLength(1);
+		expect(local.listFallbackIntents(authority)).toHaveLength(1);
+	});
 
 	test("F1 global fallback pin survives startup and SDK removal clears its portable identity", async () => {
 		expect(await pin("fallback@example.com")).toEqual({

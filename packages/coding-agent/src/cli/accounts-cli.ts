@@ -516,15 +516,15 @@ async function runLogout(providerArg: string | undefined, flags: AccountsCommand
 		throw new AccountsCommandError("Logout requires exactly one of --account <id|email> or --all.");
 	}
 	const startupAuth = await resolveStartupAuthConfig();
-	if (startupAuth.broker) {
-		throw new AccountsCommandError(
-			"`gjc accounts logout` only mutates local credentials. A broker/gateway is configured; run logout on the broker host with `gjc auth-broker` or unset the broker configuration. No credentials were removed.",
-		);
-	}
 	const storage = await discoverAuthStorage(getAgentDir(), startupAuth);
 	try {
 		const inventory = storage.listCredentialInventory(provider);
 		const targets = removalCandidates(inventory, storage.listCredentialRemovalTargets(provider));
+		if (startupAuth.broker && targets.length === 0) {
+			throw new AccountsCommandError(
+				"`gjc accounts logout` only mutates local credentials. A broker/gateway is configured; run logout on the broker host with `gjc auth-broker` or unset the broker configuration. No credentials were removed.",
+			);
+		}
 		const selected = flags.all ? targets : selectLogoutTargets(targets, flags.account ?? "");
 		if (selected.length !== 1 && !flags.all) throwLogoutResolutionError(provider, flags.account, targets);
 		if (selected.length === 0) throwLogoutResolutionError(provider, flags.account, targets);
