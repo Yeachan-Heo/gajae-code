@@ -17458,6 +17458,14 @@ export class AgentSession {
 			});
 			for (const recovery of recoveries) {
 				if (recovery.status === "uncommitted") continue;
+				if (recovery.status === "failed") {
+					logger.warn("Failed to recover a pending restart-from-audit cleanup; the next open retries it", {
+						sessionId,
+						location: recovery.location,
+						error: recovery.error,
+					});
+					continue;
+				}
 				if (recovery.status === "abandoned") {
 					logger.warn("Reopened a session whose restart from audit was interrupted before its seed", {
 						sessionId,

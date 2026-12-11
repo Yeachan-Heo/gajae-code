@@ -35,16 +35,21 @@ import {
 } from "../../src/fresh-audit/restart";
 import * as restartCleanupModule from "../../src/fresh-audit/restart-cleanup";
 import {
+	abandonRestartCleanup,
 	captureRestartTargets,
 	FRESH_AUDIT_RESTART_INTERRUPTED_MESSAGE_TYPE,
 	FRESH_AUDIT_RESTART_RECOVERY_WARNING_MESSAGE_TYPE,
 	type FreshAuditRestartCleanupIntent,
+	prepareRestartCleanup,
 	readRestartCleanupIntent,
+	readRestartCleanupIntents,
+	recoverRestartCleanup,
+	restartCleanupIntentDir,
 	restartCleanupIntentPath,
 	seedIsDurable,
 	supersedeActiveWorkflows,
 } from "../../src/fresh-audit/restart-cleanup";
-import { isRecordedRestartSeed } from "../../src/fresh-audit/seed-provenance";
+import { isRecordedRestartSeed, newRestartSeedId } from "../../src/fresh-audit/seed-provenance";
 import { runNativeRalplanCommand } from "../../src/gjc-runtime/ralplan-runtime";
 import { modeStatePath, sessionStateDir } from "../../src/gjc-runtime/session-layout";
 import * as stateRuntimeModule from "../../src/gjc-runtime/state-runtime";
@@ -213,6 +218,18 @@ function cleanupEntries(session: TestSessionContext["session"]): FreshAuditResta
 		.getBranch()
 		.filter(entry => entry.type === "custom" && entry.customType === FRESH_AUDIT_RESTART_CLEANUP_ENTRY_TYPE)
 		.map(entry => (entry as { data: FreshAuditRestartCleanup }).data);
+}
+
+/** The one restart cleanup intent stored for `sessionId`, if any; these tests never overlap restarts from one source. */
+async function soleRestartCleanupIntent(
+	cwd: string,
+	sessionId: string,
+): Promise<FreshAuditRestartCleanupIntent | undefined> {
+	const intents = await readRestartCleanupIntents(cwd, sessionId);
+	expect(intents.length).toBeLessThanOrEqual(1);
+	const [intent] = intents;
+	if (intent) expect(await readRestartCleanupIntent(cwd, sessionId, intent.seedId)).toEqual(intent);
+	return intent;
 }
 
 describe("parseFreshAuditArgs", () => {
@@ -919,7 +936,7 @@ describe("/fresh-audit runtime", () => {
 				"ralplan",
 			]);
 			// The withdrawn intent cannot close the runs on a later reopen.
-			expect(await readRestartCleanupIntent(cwd, sessionId)).toBeUndefined();
+			expect(await soleRestartCleanupIntent(cwd, sessionId)).toBeUndefined();
 		} finally {
 			await own.cleanup();
 		}
@@ -1287,7 +1304,7 @@ describe("/fresh-audit runtime", () => {
 			expect(restarted?.failed).toEqual([]);
 			expect(restarted?.superseded).toEqual([expect.objectContaining({ skill: "ralplan", sessionId: durableId })]);
 			expect(listActiveSkills(await readVisibleSkillActiveState(cwd, durableId))).toEqual([]);
-			expect(await readRestartCleanupIntent(cwd, durableId)).toMatchObject({
+			expect(await soleRestartCleanupIntent(cwd, durableId)).toMatchObject({
 				status: "complete",
 				successorSessionId: restarted?.sessionId,
 				completedBy: restarted?.sessionId,
@@ -1568,7 +1585,7 @@ describe("restart cleanup interrupted by a crash", () => {
 		expect(successorId).not.toBe(sourceId);
 		if (!successorFile) throw new Error("successor file missing");
 		expect(await sessionFileText(successorFile)).toContain(`"customType":"${FRESH_AUDIT_RESTART_MESSAGE_TYPE}"`);
-		expect(await readRestartCleanupIntent(cwd, sourceId)).toMatchObject({
+		expect(await soleRestartCleanupIntent(cwd, sourceId)).toMatchObject({
 			status: "pending",
 			successorSessionId: successorId,
 		});
@@ -1589,7 +1606,7 @@ describe("restart cleanup interrupted by a crash", () => {
 		const session = await reopen(sourceFile);
 		expect(session.sessionId).toBe(sourceId);
 		expect(await liveSkills(sourceId)).toEqual([]);
-		const intent = await readRestartCleanupIntent(cwd, sourceId);
+		const intent = await soleRestartCleanupIntent(cwd, sourceId);
 		expect(intent).toMatchObject({ status: "complete", completedBy: sourceId });
 		expect(intent?.outcome?.superseded.map(entry => entry.skill)).toEqual(["ralplan"]);
 		expect(intent?.outcome?.failed).toEqual([]);
@@ -1599,7 +1616,7 @@ describe("restart cleanup interrupted by a crash", () => {
 		const { successorId, successorFile } = await restartAndCrashAfterSeed();
 		await reopen(successorFile);
 		expect(await liveSkills(sourceId)).toEqual([]);
-		expect(await readRestartCleanupIntent(cwd, sourceId)).toMatchObject({
+		expect(await soleRestartCleanupIntent(cwd, sourceId)).toMatchObject({
 			status: "complete",
 			completedBy: successorId,
 		});
@@ -1607,7 +1624,146 @@ describe("restart cleanup interrupted by a crash", () => {
 		const clears = vi.spyOn(stateRuntimeModule, "runNativeStateCommand");
 		await reopen(sourceFile);
 		expect(clears).not.toHaveBeenCalled();
-		expect(await readRestartCleanupIntent(cwd, sourceId)).toMatchObject({ completedBy: successorId });
+		expect(await soleRestartCleanupIntent(cwd, sourceId)).toMatchObject({ completedBy: successorId });
+	}, 30_000);
+
+	/**
+	 * Another restart B from the same source, recorded as `restartFromAudit` records it (targets captured,
+	 * then the intent prepared), while restart A's cleanup is still pending.
+	 */
+	async function prepareOverlappingRestart(): Promise<FreshAuditRestartCleanupIntent> {
+		const runs = await captureRestartTargets(cwd, sourceId);
+		if (runs === undefined) throw new Error("the source holds no workflow state");
+		return prepareRestartCleanup({
+			cwd,
+			sourceSessionId: sourceId,
+			sourceArtifact: artifact,
+			successorSessionId: `overlap-${newRestartSeedId()}`,
+			successorSessionFile: undefined,
+			seedId: newRestartSeedId(),
+			runs,
+		});
+	}
+
+	it("keeps a pending restart's cleanup when a later restart from the same source is abandoned", async () => {
+		const { successorId, successorFile } = await restartAndCrashAfterSeed();
+		const first = await soleRestartCleanupIntent(cwd, sourceId);
+		if (!first) throw new Error("unreachable");
+		const second = await prepareOverlappingRestart();
+		// B never commits: it withdraws its own intent, and only its own.
+		await abandonRestartCleanup(cwd, second);
+		expect(await readRestartCleanupIntents(cwd, sourceId)).toEqual([first]);
+
+		await reopen(successorFile);
+		expect(await liveSkills(sourceId)).toEqual([]);
+		expect(await readRestartCleanupIntent(cwd, sourceId, first.seedId)).toMatchObject({
+			status: "complete",
+			completedBy: successorId,
+		});
+	}, 30_000);
+
+	it("keeps a pending restart's cleanup when a later restart from the same source crashes before its seed", async () => {
+		const { successorId, successorFile } = await restartAndCrashAfterSeed();
+		const first = await soleRestartCleanupIntent(cwd, sourceId);
+		if (!first) throw new Error("unreachable");
+		// B dies after recording its intent: both stay, each naming its own successor.
+		const second = await prepareOverlappingRestart();
+		expect(await readRestartCleanupIntents(cwd, sourceId)).toEqual(
+			[first, second].sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.seedId.localeCompare(b.seedId)),
+		);
+
+		// A's successor still finds A's cleanup through its pointer, and finishes it.
+		await reopen(successorFile);
+		expect(await liveSkills(sourceId)).toEqual([]);
+		expect(await readRestartCleanupIntent(cwd, sourceId, first.seedId)).toMatchObject({
+			status: "complete",
+			completedBy: successorId,
+		});
+		// B's seed never landed, so its intent closes nothing and stays pending (only B's own successor may withdraw it).
+		expect(await readRestartCleanupIntent(cwd, sourceId, second.seedId)).toEqual(second);
+
+		// Reopening the source recovers every pending restart from it, and B is still uncommitted.
+		const clears = vi.spyOn(stateRuntimeModule, "runNativeStateCommand");
+		await reopen(sourceFile);
+		expect(clears).not.toHaveBeenCalled();
+		expect(await readRestartCleanupIntent(cwd, sourceId, second.seedId)).toEqual(second);
+	}, 30_000);
+
+	it("finishes every pending restart from a source when the source is reopened", async () => {
+		await restartAndCrashAfterSeed();
+		const first = await soleRestartCleanupIntent(cwd, sourceId);
+		if (!first) throw new Error("unreachable");
+		const second = await prepareOverlappingRestart();
+		await reopen(sourceFile);
+		expect(await liveSkills(sourceId)).toEqual([]);
+		expect(await readRestartCleanupIntent(cwd, sourceId, first.seedId)).toMatchObject({ status: "complete" });
+		expect(await readRestartCleanupIntent(cwd, sourceId, second.seedId)).toEqual(second);
+	}, 30_000);
+
+	it("recovers every other pending restart when one intent file is malformed or fails to recover", async () => {
+		await restartAndCrashAfterSeed();
+		const first = await soleRestartCleanupIntent(cwd, sourceId);
+		if (!first) throw new Error("unreachable");
+		// A malformed file and a second restart whose successor transcript cannot be read.
+		const malformed = path.join(restartCleanupIntentDir(cwd, sourceId), `${newRestartSeedId()}.json`);
+		fs.writeFileSync(malformed, "{not json");
+		const second = await prepareOverlappingRestart();
+		// A directory where the successor transcript should be: reading it fails with something other than ENOENT.
+		const unreadable = fs.mkdtempSync(path.join(cwd, "unreadable-successor-"));
+		fs.writeFileSync(
+			restartCleanupIntentPath(cwd, sourceId, second.seedId),
+			JSON.stringify({ ...second, successorSessionFile: unreadable }),
+		);
+
+		const recoveries = await recoverRestartCleanup(cwd, sourceId);
+		expect(recoveries).toEqual(
+			expect.arrayContaining([
+				expect.objectContaining({ status: "failed", location: malformed }),
+				expect.objectContaining({
+					status: "failed",
+					location: restartCleanupIntentPath(cwd, sourceId, second.seedId),
+				}),
+				expect.objectContaining({ status: "completed", intent: expect.objectContaining({ seedId: first.seedId }) }),
+			]),
+		);
+		expect(recoveries).toHaveLength(3);
+		expect(await liveSkills(sourceId)).toEqual([]);
+		expect(await readRestartCleanupIntent(cwd, sourceId, first.seedId)).toMatchObject({ status: "complete" });
+		// Neither failure is treated as absent: both files are left for the next open.
+		expect(fs.readFileSync(malformed, "utf8")).toBe("{not json");
+		expect(await readRestartCleanupIntent(cwd, sourceId, second.seedId)).toMatchObject({ status: "pending" });
+	}, 30_000);
+
+	it("still recovers this session's own restart when its intent directory cannot be listed", async () => {
+		const { successorId } = await restartAndCrashAfterSeed();
+		// The successor's own intent directory is a file, so listing it fails with ENOTDIR.
+		const blocked = restartCleanupIntentDir(cwd, successorId);
+		fs.mkdirSync(path.dirname(blocked), { recursive: true });
+		fs.writeFileSync(blocked, "not a directory");
+
+		const recoveries = await recoverRestartCleanup(cwd, successorId);
+		expect(recoveries).toEqual([
+			expect.objectContaining({ status: "failed", location: blocked }),
+			expect.objectContaining({
+				status: "completed",
+				intent: expect.objectContaining({ successorSessionId: successorId }),
+			}),
+		]);
+		expect(await liveSkills(sourceId)).toEqual([]);
+		expect(fs.readFileSync(blocked, "utf8")).toBe("not a directory");
+	}, 30_000);
+
+	it("refuses a cleanup intent stored under another restart's seed id", async () => {
+		await restartAndCrashAfterSeed();
+		const first = await soleRestartCleanupIntent(cwd, sourceId);
+		if (!first) throw new Error("unreachable");
+		const other = newRestartSeedId();
+		fs.copyFileSync(
+			path.join(restartCleanupIntentDir(cwd, sourceId), `${first.seedId}.json`),
+			path.join(restartCleanupIntentDir(cwd, sourceId), `${other}.json`),
+		);
+		await expect(readRestartCleanupIntents(cwd, sourceId)).rejects.toThrow("is malformed");
+		await expect(readRestartCleanupIntent(cwd, sourceId, "../escape")).rejects.toThrow("is malformed");
 	}, 30_000);
 
 	it("finishes a clear the crash interrupted between its mode state and its active entry", async () => {
@@ -1628,7 +1784,7 @@ describe("restart cleanup interrupted by a crash", () => {
 		});
 		await reopen(sourceFile);
 		expect(await liveSkills(sourceId)).toEqual([]);
-		const intent = await readRestartCleanupIntent(cwd, sourceId);
+		const intent = await soleRestartCleanupIntent(cwd, sourceId);
 		expect(intent?.outcome?.superseded.map(entry => entry.skill)).toEqual(["ralplan"]);
 		expect(intent?.outcome?.failed).toEqual([]);
 	}, 30_000);
@@ -1641,7 +1797,7 @@ describe("restart cleanup interrupted by a crash", () => {
 		await Bun.write(file, "{not json");
 		await reopen(sourceFile);
 		expect(await liveSkills(sourceId)).toEqual(["ralplan"]);
-		const pending = await readRestartCleanupIntent(cwd, sourceId);
+		const pending = await soleRestartCleanupIntent(cwd, sourceId);
 		expect(pending?.status).toBe("pending");
 		expect(pending?.lastAttempt?.by).toBe(sourceId);
 		expect(pending?.lastAttempt?.outcome.failed.map(entry => entry.skill)).toEqual(["ralplan"]);
@@ -1649,7 +1805,7 @@ describe("restart cleanup interrupted by a crash", () => {
 		await Bun.write(file, intact);
 		await reopen(successorFile);
 		expect(await liveSkills(sourceId)).toEqual([]);
-		expect(await readRestartCleanupIntent(cwd, sourceId)).toMatchObject({
+		expect(await soleRestartCleanupIntent(cwd, sourceId)).toMatchObject({
 			status: "complete",
 			completedBy: successorId,
 			outcome: { failed: [] },
@@ -1658,13 +1814,13 @@ describe("restart cleanup interrupted by a crash", () => {
 
 	it("retries only the runs the restart superseded, never a run started afterwards", async () => {
 		const { successorId, successorFile } = await restartAndCrashAfterSeed();
-		const supersededRuns = (await readRestartCleanupIntent(cwd, sourceId))?.runs;
+		const supersededRuns = (await soleRestartCleanupIntent(cwd, sourceId))?.runs;
 		if (!Array.isArray(supersededRuns)) throw new Error("expected recorded runs");
 		expect(supersededRuns.map(run => run.skill)).toEqual(["ralplan"]);
 		const file = modeStatePath(cwd, sourceId, "ralplan");
 		await Bun.write(file, "{not json");
 		await reopen(sourceFile);
-		expect((await readRestartCleanupIntent(cwd, sourceId))?.status).toBe("pending");
+		expect((await soleRestartCleanupIntent(cwd, sourceId))?.status).toBe("pending");
 
 		// The user closes the stuck run by hand and starts a new one in the previous session.
 		const forced = await runNativeStateCommand(
@@ -1691,7 +1847,7 @@ describe("restart cleanup interrupted by a crash", () => {
 
 		await reopen(successorFile);
 		expect(await liveSkills(sourceId)).toEqual(["ralplan"]);
-		const settled = await readRestartCleanupIntent(cwd, sourceId);
+		const settled = await soleRestartCleanupIntent(cwd, sourceId);
 		expect(settled).toMatchObject({ status: "complete", completedBy: successorId, outcome: { superseded: [] } });
 		// Left open and reported, not retried forever.
 		expect(settled?.outcome?.failed).toEqual([
@@ -1737,7 +1893,7 @@ describe("restart cleanup interrupted by a crash", () => {
 		failing.mockRestore();
 		await first.close();
 		// Not settled while the user has not been told.
-		const pending = await readRestartCleanupIntent(cwd, sourceId);
+		const pending = await soleRestartCleanupIntent(cwd, sourceId);
 		expect(pending?.status).toBe("pending");
 		expect(pending?.lastAttempt?.outcome.failed).toEqual([
 			expect.objectContaining({ skill: "ralplan", kind: "unconfirmed" }),
@@ -1752,7 +1908,7 @@ describe("restart cleanup interrupted by a crash", () => {
 		expect(text).toContain(`live ralplan run(s) of session ${sourceId}`);
 		expect(text).toContain(`gjc state clear --mode ralplan --session-id ${sourceId}\``);
 		expect(text).not.toContain("--force");
-		expect(await readRestartCleanupIntent(cwd, sourceId)).toMatchObject({
+		expect(await soleRestartCleanupIntent(cwd, sourceId)).toMatchObject({
 			status: "complete",
 			completedBy: successorId,
 		});
@@ -1819,7 +1975,7 @@ describe("restart cleanup interrupted by a crash", () => {
 		// No second switch: the session the user selected stays, unseeded, and the old runs stay open.
 		expect(own.session.sessionId).toBe(intermediate);
 		expect(own.sessionManager.getBranch().some(entry => entry.type === "custom_message")).toBe(false);
-		expect(await readRestartCleanupIntent(cwd, sourceId)).toBeUndefined();
+		expect(await soleRestartCleanupIntent(cwd, sourceId)).toBeUndefined();
 		expect(await liveSkills(sourceId)).toEqual(["ralplan"]);
 	}, 30_000);
 
@@ -2000,7 +2156,7 @@ describe("restart cleanup interrupted by a crash", () => {
 			new Error("state unreadable"),
 		);
 		const { successorId, successorFile } = await restartAndCrashAfterSeed();
-		expect((await readRestartCleanupIntent(cwd, sourceId))?.runs).toBe("unknown");
+		expect((await soleRestartCleanupIntent(cwd, sourceId))?.runs).toBe("unknown");
 		// Before recovery, a run is (re)started in the previous session.
 		const started = await runNativeStateCommand(
 			[
@@ -2020,7 +2176,7 @@ describe("restart cleanup interrupted by a crash", () => {
 		await reopen(successorFile);
 		expect(clears.mock.calls.filter(call => call[0][0] === "clear")).toEqual([]);
 		expect(await liveSkills(sourceId)).toEqual(["ralplan"]);
-		const settled = await readRestartCleanupIntent(cwd, sourceId);
+		const settled = await soleRestartCleanupIntent(cwd, sourceId);
 		expect(settled).toMatchObject({ status: "complete", completedBy: successorId, outcome: { superseded: [] } });
 		expect(settled?.outcome?.failed).toEqual([
 			expect.objectContaining({
@@ -2052,7 +2208,10 @@ describe("restart cleanup interrupted by a crash", () => {
 		const writeJsonAtomic = stateWriterModule.writeJsonAtomic;
 		const warnedBeforeSettling: boolean[] = [];
 		vi.spyOn(stateWriterModule, "writeJsonAtomic").mockImplementation(async (file, value, options) => {
-			if (file === restartCleanupIntentPath(cwd, sourceId) && (value as { status?: string }).status === "complete") {
+			if (
+				path.dirname(file) === restartCleanupIntentDir(cwd, sourceId) &&
+				(value as { status?: string }).status === "complete"
+			) {
 				warnedBeforeSettling.push(
 					(await sessionFileText(own.session.sessionFile)).includes(
 						`"customType":"${FRESH_AUDIT_RESTART_WARNING_MESSAGE_TYPE}"`,
@@ -2064,7 +2223,7 @@ describe("restart cleanup interrupted by a crash", () => {
 		const restarted = await restartFromAuditArtifact(own.session, artifact);
 		expect(restarted?.failed).toHaveLength(1);
 		expect(warnedBeforeSettling).toEqual([true]);
-		expect((await readRestartCleanupIntent(cwd, sourceId))?.status).toBe("complete");
+		expect((await soleRestartCleanupIntent(cwd, sourceId))?.status).toBe("complete");
 	}, 30_000);
 
 	it("keeps the cleanup pending and still reports the restart when its warning cannot be written", async () => {
@@ -2086,7 +2245,7 @@ describe("restart cleanup interrupted by a crash", () => {
 		expect(renderRestartReport(restarted as NonNullable<typeof restarted>)).toContain(
 			"Could not close live ralplan run",
 		);
-		expect((await readRestartCleanupIntent(cwd, sourceId))?.status).toBe("pending");
+		expect((await soleRestartCleanupIntent(cwd, sourceId))?.status).toBe("pending");
 		const successorFile = own.session.sessionFile;
 		if (!successorFile) throw new Error("successor file missing");
 		await own.session.dispose();
@@ -2097,7 +2256,7 @@ describe("restart cleanup interrupted by a crash", () => {
 			message => message.customType === FRESH_AUDIT_RESTART_RECOVERY_WARNING_MESSAGE_TYPE,
 		);
 		expect(warnings).toHaveLength(1);
-		expect((await readRestartCleanupIntent(cwd, sourceId))?.status).toBe("complete");
+		expect((await soleRestartCleanupIntent(cwd, sourceId))?.status).toBe("complete");
 		expect(await liveSkills(sourceId)).toEqual(["ralplan"]);
 	}, 30_000);
 
@@ -2117,7 +2276,7 @@ describe("restart cleanup interrupted by a crash", () => {
 		if (!successorFile) throw new Error("successor file missing");
 		// The successor transcript is first written together with its seed.
 		expect(fs.existsSync(successorFile)).toBe(false);
-		expect((await readRestartCleanupIntent(cwd, sourceId))?.status).toBe("pending");
+		expect((await soleRestartCleanupIntent(cwd, sourceId))?.status).toBe("pending");
 		vi.restoreAllMocks();
 		await own.session.dispose();
 
@@ -2130,7 +2289,7 @@ describe("restart cleanup interrupted by a crash", () => {
 		}
 		await reopen(sourceFile);
 		expect(await liveSkills(sourceId)).toEqual(["ralplan"]);
-		expect(await readRestartCleanupIntent(cwd, sourceId)).toMatchObject({ status: "pending" });
+		expect(await soleRestartCleanupIntent(cwd, sourceId)).toMatchObject({ status: "pending" });
 	}, 30_000);
 
 	/** Restart that persists the successor without its seed, then dies; returns the stranded successor. */
@@ -2143,7 +2302,7 @@ describe("restart cleanup interrupted by a crash", () => {
 		});
 		await expect(restartFromAuditArtifact(own.session, artifact)).rejects.toThrow("simulated crash");
 		vi.restoreAllMocks();
-		const successorFile = (await readRestartCleanupIntent(cwd, sourceId))?.successorSessionFile;
+		const successorFile = (await soleRestartCleanupIntent(cwd, sourceId))?.successorSessionFile;
 		if (!successorFile || !fs.existsSync(successorFile)) throw new Error("expected a stranded successor");
 		await own.session.dispose();
 		return successorFile;
@@ -2152,7 +2311,7 @@ describe("restart cleanup interrupted by a crash", () => {
 	it("shows the interrupted-restart notice when the successor is opened through /resume", async () => {
 		const successorFile = await restartAndCrashBeforeSeedWithSuccessorOnDisk();
 		const session = await reopen(sourceFile);
-		expect((await readRestartCleanupIntent(cwd, sourceId))?.status).toBe("pending");
+		expect((await soleRestartCleanupIntent(cwd, sourceId))?.status).toBe("pending");
 		expect(await session.switchSession(successorFile)).toBe(true);
 		const notices = (session.agent.state.messages as CustomMessage[]).filter(
 			message => message.customType === FRESH_AUDIT_RESTART_INTERRUPTED_MESSAGE_TYPE,
@@ -2161,7 +2320,7 @@ describe("restart cleanup interrupted by a crash", () => {
 		expect(String(notices[0]?.content)).toContain(sourceId);
 		await session.sessionManager.flush();
 		expect(await sessionFileText(successorFile)).toContain(FRESH_AUDIT_RESTART_INTERRUPTED_MESSAGE_TYPE);
-		expect(await readRestartCleanupIntent(cwd, sourceId)).toBeUndefined();
+		expect(await soleRestartCleanupIntent(cwd, sourceId)).toBeUndefined();
 	}, 30_000);
 
 	it("keeps the intent when the notice cannot be delivered, so a later open retries", async () => {
@@ -2178,12 +2337,12 @@ describe("restart cleanup interrupted by a crash", () => {
 		const first = await reopenSession(successorFile, cwd);
 		failing.mockRestore();
 		await first.close();
-		expect((await readRestartCleanupIntent(cwd, sourceId))?.status).toBe("pending");
+		expect((await soleRestartCleanupIntent(cwd, sourceId))?.status).toBe("pending");
 		const successor = await reopen(successorFile);
 		expect((successor.agent.state.messages as CustomMessage[])[0]?.customType).toBe(
 			FRESH_AUDIT_RESTART_INTERRUPTED_MESSAGE_TYPE,
 		);
-		expect(await readRestartCleanupIntent(cwd, sourceId)).toBeUndefined();
+		expect(await soleRestartCleanupIntent(cwd, sourceId)).toBeUndefined();
 	}, 30_000);
 
 	it("repairs a successor that was written without its seed when it is reopened", async () => {
@@ -2196,7 +2355,7 @@ describe("restart cleanup interrupted by a crash", () => {
 		});
 		await expect(restartFromAuditArtifact(own.session, artifact)).rejects.toThrow("simulated crash");
 		vi.restoreAllMocks();
-		const pending = await readRestartCleanupIntent(cwd, sourceId);
+		const pending = await soleRestartCleanupIntent(cwd, sourceId);
 		const successorFile = pending?.successorSessionFile;
 		if (!pending || !successorFile) throw new Error("expected a pending intent with a successor");
 		expect(fs.existsSync(successorFile)).toBe(true);
@@ -2204,14 +2363,14 @@ describe("restart cleanup interrupted by a crash", () => {
 
 		// Reopening the source first changes nothing: the successor might still be written.
 		await reopen(sourceFile);
-		expect((await readRestartCleanupIntent(cwd, sourceId))?.status).toBe("pending");
+		expect((await soleRestartCleanupIntent(cwd, sourceId))?.status).toBe("pending");
 
 		const successor = await reopen(successorFile);
 		const [notice] = successor.agent.state.messages as CustomMessage[];
 		expect(notice?.customType).toBe(FRESH_AUDIT_RESTART_INTERRUPTED_MESSAGE_TYPE);
 		expect(String(notice?.content)).toContain(sourceId);
-		expect(await readRestartCleanupIntent(cwd, sourceId)).toBeUndefined();
-		const successorStateDir = path.dirname(restartCleanupIntentPath(cwd, pending.successorSessionId));
+		expect(await soleRestartCleanupIntent(cwd, sourceId)).toBeUndefined();
+		const successorStateDir = path.dirname(restartCleanupIntentDir(cwd, pending.successorSessionId));
 		expect(fs.existsSync(path.join(successorStateDir, "fresh-audit-restart-source.json"))).toBe(false);
 		expect(await liveSkills(sourceId)).toEqual(["ralplan"]);
 	}, 30_000);
@@ -2274,7 +2433,7 @@ describe("restart cleanup interrupted by a crash", () => {
 		expect(restarted?.superseded.map(entry => entry.skill)).toEqual(["ralplan"]);
 		expect(own.session.sessionId).toBe(restarted?.sessionId ?? "missing");
 		expect(await liveSkills(sourceId)).toEqual([]);
-		expect(await readRestartCleanupIntent(cwd, sourceId)).toMatchObject({ status: "complete" });
+		expect(await soleRestartCleanupIntent(cwd, sourceId)).toMatchObject({ status: "complete" });
 	}, 30_000);
 
 	it("keeps the cleanup intent when the seed may still commit after a persistence error", async () => {
@@ -2296,7 +2455,7 @@ describe("restart cleanup interrupted by a crash", () => {
 		vi.spyOn(own.session, "switchSession").mockRejectedValue(new Error("cannot switch"));
 		await expect(restartFromAuditArtifact(own.session, artifact)).rejects.toThrow("disk full");
 		vi.restoreAllMocks();
-		expect((await readRestartCleanupIntent(cwd, sourceId))?.status).toBe("pending");
+		expect((await soleRestartCleanupIntent(cwd, sourceId))?.status).toBe("pending");
 		expect(await liveSkills(sourceId)).toEqual(["ralplan"]);
 	}, 30_000);
 
@@ -2305,7 +2464,7 @@ describe("restart cleanup interrupted by a crash", () => {
 		await expect(restartFromAuditArtifact(own.session, artifact)).rejects.toThrow("seed rejected");
 		vi.restoreAllMocks();
 		expect(own.session.sessionId).toBe(sourceId);
-		expect(await readRestartCleanupIntent(cwd, sourceId)).toBeUndefined();
+		expect(await soleRestartCleanupIntent(cwd, sourceId)).toBeUndefined();
 		expect(await liveSkills(sourceId)).toEqual(["ralplan"]);
 	}, 30_000);
 
@@ -2313,11 +2472,11 @@ describe("restart cleanup interrupted by a crash", () => {
 		const restarted = await restartFromAuditArtifact(own.session, artifact);
 		if (!restarted) throw new Error("restart cancelled");
 		expect(restarted.superseded.map(entry => entry.skill)).toEqual(["ralplan"]);
-		expect(await readRestartCleanupIntent(cwd, sourceId)).toMatchObject({
+		expect(await soleRestartCleanupIntent(cwd, sourceId)).toMatchObject({
 			status: "complete",
 			completedBy: restarted.sessionId,
 		});
-		const successorStateDir = path.dirname(restartCleanupIntentPath(cwd, restarted.sessionId));
+		const successorStateDir = path.dirname(restartCleanupIntentDir(cwd, restarted.sessionId));
 		expect(fs.existsSync(path.join(successorStateDir, "fresh-audit-restart-source.json"))).toBe(false);
 	}, 30_000);
 
@@ -2332,7 +2491,7 @@ describe("restart cleanup interrupted by a crash", () => {
 			const previous = fresh.session.sessionId;
 			const restarted = await restartFromAuditArtifact(fresh.session, audit.artifact);
 			expect(restarted?.superseded).toEqual([]);
-			expect(await readRestartCleanupIntent(fresh.sessionManager.getCwd(), previous)).toBeUndefined();
+			expect(await soleRestartCleanupIntent(fresh.sessionManager.getCwd(), previous)).toBeUndefined();
 		} finally {
 			await fresh.cleanup();
 		}

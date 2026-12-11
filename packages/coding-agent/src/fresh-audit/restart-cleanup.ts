@@ -2,8 +2,11 @@
  * Crash-safe retirement of the workflows a `restart from audit` supersedes.
  *
  * Before it commits the successor's seed, a restart writes a cleanup intent
- * into the previous session's workflow state directory and a pointer to it
- * into the successor's. The intent takes effect only once the seed is durable
+ * into the previous session's workflow state directory, in a file of its own
+ * named by the restart's seed id, and a pointer to it into the successor's.
+ * Overlapping restarts from one session (two processes, or a reopened source
+ * while an earlier restart is still pending) therefore never replace or
+ * withdraw each other's intent. The intent takes effect only once the seed is durable
  * in the successor transcript, so a crash before that leaves the previous
  * session's workflows open, as an interrupted restart must. After that point
  * whichever of the two sessions is opened next finishes the clears and records
@@ -16,6 +19,7 @@
  * commit: recovery withdraws the intent and tells that session where the
  * previous one is.
  */
+import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { logger } from "@gajae-code/utils";
 import { modeStatePath, sessionStateDir } from "../gjc-runtime/session-layout";
@@ -103,10 +107,20 @@ export const FRESH_AUDIT_RESTART_INTERRUPTED_MESSAGE_TYPE = "fresh-audit-restart
 /** Warning shown in a reopened session whose recovered cleanup left a superseded run open or unconfirmed. */
 export const FRESH_AUDIT_RESTART_RECOVERY_WARNING_MESSAGE_TYPE = "fresh-audit-restart-recovery-warning";
 
-const INTENT_FILE = "fresh-audit-restart-cleanup.json";
+/**
+ * Directory, in a source session's workflow state, holding one intent file per
+ * restart from it (named by the restart's seed id), so overlapping restarts
+ * from the same source never replace or remove each other's intent.
+ */
+const INTENT_DIR = "fresh-audit-restart-cleanup";
 const POINTER_FILE = "fresh-audit-restart-source.json";
+/** Seed ids are UUIDs ({@link newRestartSeedId}); anything else is never a file name here. */
+const SEED_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
-/** Cleanup a restart owes the session it replaced; stored in that session's workflow state directory. */
+/**
+ * Cleanup a restart owes the session it replaced; stored in that session's
+ * workflow state directory, one file per restart (keyed by `seedId`).
+ */
 export interface FreshAuditRestartCleanupIntent {
 	version: 1;
 	kind: "fresh_audit_restart_cleanup";
@@ -129,12 +143,17 @@ export interface FreshAuditRestartCleanupIntent {
 	lastAttempt?: { at: string; by: string; outcome: SupersedeOutcome };
 }
 
-/** Stored in the successor's workflow state directory so reopening it also finds the intent. */
+/**
+ * Stored in the successor's workflow state directory so reopening it also
+ * finds the intent. A successor is created by exactly one restart, so it
+ * holds one pointer, naming that restart's intent by `seedId`.
+ */
 interface FreshAuditRestartSourcePointer {
 	version: 1;
 	kind: "fresh_audit_restart_source";
 	sourceSessionId: string;
 	successorSessionId: string;
+	seedId: string;
 }
 
 export type FreshAuditRestartCleanupRecovery =
@@ -142,10 +161,22 @@ export type FreshAuditRestartCleanupRecovery =
 	/** The seed is not on disk yet; the intent stays pending and closes nothing. */
 	| { status: "uncommitted"; intent: FreshAuditRestartCleanupIntent }
 	/** The successor was reopened without its seed, so the restart can never commit; the intent was withdrawn. */
-	| { status: "abandoned"; intent: FreshAuditRestartCleanupIntent };
+	| { status: "abandoned"; intent: FreshAuditRestartCleanupIntent }
+	/**
+	 * One intent (or its file, named by `location`) could not be read or
+	 * recovered; it is left as it was, and the other intents were recovered.
+	 */
+	| { status: "failed"; location: string; error: string };
 
-export function restartCleanupIntentPath(cwd: string, sessionId: string): string {
-	return path.join(sessionStateDir(path.resolve(cwd), sessionId), INTENT_FILE);
+/** Directory holding the cleanup intents of every restart from `sessionId`. */
+export function restartCleanupIntentDir(cwd: string, sessionId: string): string {
+	return path.join(sessionStateDir(path.resolve(cwd), sessionId), INTENT_DIR);
+}
+
+/** The cleanup intent of the restart `seedId` from `sessionId`. */
+export function restartCleanupIntentPath(cwd: string, sessionId: string, seedId: string): string {
+	if (!SEED_ID.test(seedId)) throw new Error(`restart seed id ${JSON.stringify(seedId)} is malformed`);
+	return path.join(restartCleanupIntentDir(cwd, sessionId), `${seedId}.json`);
 }
 
 function restartSourcePointerPath(cwd: string, sessionId: string): string {
@@ -165,12 +196,17 @@ async function readJson(filePath: string): Promise<unknown> {
 	}
 }
 
-/** Read the intent stored for `sessionId`; a malformed intent is an error, never treated as absent. */
+/**
+ * Read the intent of the restart `seedId` from `sessionId`; a malformed
+ * intent, or one recorded for another restart, is an error, never treated as
+ * absent.
+ */
 export async function readRestartCleanupIntent(
 	cwd: string,
 	sessionId: string,
+	seedId: string,
 ): Promise<FreshAuditRestartCleanupIntent | undefined> {
-	const filePath = restartCleanupIntentPath(cwd, sessionId);
+	const filePath = restartCleanupIntentPath(cwd, sessionId, seedId);
 	const raw = await readJson(filePath);
 	if (raw === undefined) return undefined;
 	if (
@@ -181,13 +217,59 @@ export async function readRestartCleanupIntent(
 		typeof raw.sourceArtifact !== "string" ||
 		typeof raw.successorSessionId !== "string" ||
 		(raw.successorSessionFile !== undefined && typeof raw.successorSessionFile !== "string") ||
-		typeof raw.seedId !== "string" ||
+		raw.seedId !== seedId ||
 		(raw.runs !== "unknown" && !Array.isArray(raw.runs)) ||
 		(raw.status !== "pending" && raw.status !== "complete")
 	) {
 		throw new Error(`restart cleanup intent at ${filePath} is malformed`);
 	}
 	return raw as unknown as FreshAuditRestartCleanupIntent;
+}
+
+/**
+ * Every restart cleanup intent stored for `sessionId`, oldest first, each read
+ * on its own: a file that cannot be read or is malformed is reported in
+ * `failed` (never treated as absent) without hiding the others.
+ */
+async function readRestartCleanupIntentsIsolated(
+	cwd: string,
+	sessionId: string,
+): Promise<{ intents: FreshAuditRestartCleanupIntent[]; failed: Array<{ location: string; error: string }> }> {
+	const dir = restartCleanupIntentDir(cwd, sessionId);
+	let names: string[];
+	try {
+		names = await fs.readdir(dir);
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code === "ENOENT") return { intents: [], failed: [] };
+		throw error;
+	}
+	const intents: FreshAuditRestartCleanupIntent[] = [];
+	const failed: Array<{ location: string; error: string }> = [];
+	for (const name of names) {
+		// The atomic writer's temporary files live here too until they are renamed.
+		if (!name.endsWith(".json")) continue;
+		const location = path.join(dir, name);
+		const seedId = name.slice(0, -".json".length);
+		try {
+			if (!SEED_ID.test(seedId)) throw new Error(`restart cleanup intent at ${location} is malformed`);
+			const intent = await readRestartCleanupIntent(cwd, sessionId, seedId);
+			if (intent) intents.push(intent);
+		} catch (error) {
+			failed.push({ location, error: error instanceof Error ? error.message : String(error) });
+		}
+	}
+	intents.sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.seedId.localeCompare(b.seedId));
+	return { intents, failed };
+}
+
+/** Every restart cleanup intent stored for `sessionId`, oldest first; a malformed one is an error. */
+export async function readRestartCleanupIntents(
+	cwd: string,
+	sessionId: string,
+): Promise<FreshAuditRestartCleanupIntent[]> {
+	const { intents, failed } = await readRestartCleanupIntentsIsolated(cwd, sessionId);
+	if (failed.length > 0) throw new Error(failed[0].error);
+	return intents;
 }
 
 async function readSourcePointer(cwd: string, sessionId: string): Promise<FreshAuditRestartSourcePointer | undefined> {
@@ -199,7 +281,9 @@ async function readSourcePointer(cwd: string, sessionId: string): Promise<FreshA
 		raw.version !== 1 ||
 		raw.kind !== "fresh_audit_restart_source" ||
 		typeof raw.sourceSessionId !== "string" ||
-		raw.successorSessionId !== sessionId
+		raw.successorSessionId !== sessionId ||
+		typeof raw.seedId !== "string" ||
+		!SEED_ID.test(raw.seedId)
 	) {
 		throw new Error(`restart source pointer at ${filePath} is malformed`);
 	}
@@ -578,7 +662,9 @@ export async function captureRestartTargets(
 
 /**
  * Record, before the successor's seed is committed, the cleanup the restart
- * owes `sourceSessionId` for the runs {@link captureRestartTargets} found.
+ * owes `sourceSessionId` for the runs {@link captureRestartTargets} found. The
+ * intent has its own file (by `seedId`), so another restart from the same
+ * source, pending or in flight, keeps its own.
  */
 export async function prepareRestartCleanup(input: {
 	cwd: string;
@@ -604,7 +690,7 @@ export async function prepareRestartCleanup(input: {
 	};
 	try {
 		await writeJsonAtomic(
-			restartCleanupIntentPath(cwd, sourceSessionId),
+			restartCleanupIntentPath(cwd, sourceSessionId, input.seedId),
 			intent,
 			writerOptions(cwd, sourceSessionId, "write"),
 		);
@@ -613,6 +699,7 @@ export async function prepareRestartCleanup(input: {
 			kind: "fresh_audit_restart_source",
 			sourceSessionId,
 			successorSessionId,
+			seedId: input.seedId,
 		};
 		await writeJsonAtomic(
 			restartSourcePointerPath(cwd, successorSessionId),
@@ -626,10 +713,18 @@ export async function prepareRestartCleanup(input: {
 	return intent;
 }
 
-/** Withdraw an intent whose restart failed before its seed was committed. */
+/**
+ * Withdraw an intent whose restart failed before its seed was committed. Only
+ * this restart's own files are removed: another restart's intent from the
+ * same source is a different file.
+ */
 export async function abandonRestartCleanup(cwd: string, intent: FreshAuditRestartCleanupIntent): Promise<void> {
 	// The intent first: a pointer left behind removes itself once it finds no pending intent.
-	await removeIfPresent(cwd, restartCleanupIntentPath(cwd, intent.sourceSessionId), intent.sourceSessionId);
+	await removeIfPresent(
+		cwd,
+		restartCleanupIntentPath(cwd, intent.sourceSessionId, intent.seedId),
+		intent.sourceSessionId,
+	);
 	await removeIfPresent(cwd, restartSourcePointerPath(cwd, intent.successorSessionId), intent.successorSessionId);
 }
 
@@ -671,7 +766,7 @@ export async function completeRestartCleanup(
 		: { ...intent, status: "pending", lastAttempt: { at, by: completedBy, outcome } };
 	try {
 		await writeJsonAtomic(
-			restartCleanupIntentPath(cwd, intent.sourceSessionId),
+			restartCleanupIntentPath(cwd, intent.sourceSessionId, intent.seedId),
 			record,
 			writerOptions(cwd, intent.sourceSessionId, settled ? "complete" : "write"),
 		);
@@ -755,17 +850,40 @@ export async function recoverRestartCleanup(
 		onUnresolved?: (intent: FreshAuditRestartCleanupIntent, outcome: SupersedeOutcome) => Promise<void> | void;
 	} = {},
 ): Promise<FreshAuditRestartCleanupRecovery[]> {
-	const pending: FreshAuditRestartCleanupIntent[] = [];
-	const own = await readRestartCleanupIntent(cwd, sessionId);
-	if (own?.status === "pending") pending.push(own);
-	const pointer = await readSourcePointer(cwd, sessionId);
-	if (pointer) {
-		const source = await readRestartCleanupIntent(cwd, pointer.sourceSessionId);
-		if (source?.status === "pending" && source.successorSessionId === sessionId) pending.push(source);
-		else await removeIfPresent(cwd, restartSourcePointerPath(cwd, sessionId), sessionId);
-	}
 	const results: FreshAuditRestartCleanupRecovery[] = [];
+	const fail = (location: string, error: unknown) =>
+		results.push({ status: "failed", location, error: error instanceof Error ? error.message : String(error) });
+	// As the source: every restart from it that is still pending, each its own intent, read on its own.
+	const pending: FreshAuditRestartCleanupIntent[] = [];
+	try {
+		const own = await readRestartCleanupIntentsIsolated(cwd, sessionId);
+		for (const failure of own.failed) results.push({ status: "failed", ...failure });
+		pending.push(...own.intents.filter(intent => intent.status === "pending"));
+	} catch (error) {
+		fail(restartCleanupIntentDir(cwd, sessionId), error);
+	}
+	// As a successor: the one restart that created this session.
+	try {
+		const pointer = await readSourcePointer(cwd, sessionId);
+		if (pointer) {
+			const source = await readRestartCleanupIntent(cwd, pointer.sourceSessionId, pointer.seedId);
+			if (source?.status === "pending" && source.successorSessionId === sessionId) pending.push(source);
+			else await removeIfPresent(cwd, restartSourcePointerPath(cwd, sessionId), sessionId);
+		}
+	} catch (error) {
+		fail(restartSourcePointerPath(cwd, sessionId), error);
+	}
+	// Each intent is recovered on its own: one that fails is left for the next open, the others still finish.
 	for (const intent of pending) {
+		try {
+			await recoverOne(intent);
+		} catch (error) {
+			fail(restartCleanupIntentPath(cwd, intent.sourceSessionId, intent.seedId), error);
+		}
+	}
+	return results;
+
+	async function recoverOne(intent: FreshAuditRestartCleanupIntent): Promise<void> {
 		if (!(await seedIsDurable(intent))) {
 			// Reopening the successor means no process is still writing it; its seed will never land.
 			if (intent.successorSessionId === sessionId) {
@@ -775,7 +893,7 @@ export async function recoverRestartCleanup(
 			} else {
 				results.push({ status: "uncommitted", intent });
 			}
-			continue;
+			return;
 		}
 		const report = options.onUnresolved;
 		const { outcome, settled } = await completeRestartCleanup(cwd, intent, sessionId, {
@@ -789,5 +907,4 @@ export async function recoverRestartCleanup(
 		}
 		results.push({ status: settled ? "completed" : "retry_pending", intent, outcome });
 	}
-	return results;
 }
