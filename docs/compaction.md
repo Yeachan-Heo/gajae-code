@@ -192,6 +192,8 @@ Final stored summary is merged as:
 <turn prefix summary>
 ```
 
+When the split turn directly follows a previous compaction, `messagesToSummarize` is empty and the previous summary is the whole history. The turn prefix is then merged into that summary with `compaction-update-summary.md`, in one request, and the stored summary is the merged result without a `Turn Context` section. Appending the prefix to the previous summary instead would grow the stored summary by one section each time a long turn is compacted again.
+
 ### Summary generation
 
 `compact(...)` builds summaries from serialized conversation text:
@@ -213,7 +215,7 @@ Prompt selection:
 
 The first-compaction, iterative, split-turn and handoff formats each record the user's language: a `User language:` line under `Constraints & Preferences`, or a `User Language` section in the split-turn prefix summary. A summary replaces the user's own messages, so this line is what the system prompt's `<response-language>` rule reads once no user message is left in context. It sits below `## Goal` because the display summary is the first paragraph of the stored summary.
 
-A split turn with no new history before it keeps the previous summary as its history section, so the recorded language survives when the turn prefix has no user-written message. Summaries written before this line existed record no language; the system prompt then falls back to the user's words the summary quotes, or the agent's earlier replies in view.
+A split turn that directly follows a compaction is merged into the previous summary, whose format preserves the recorded language, so it survives when the turn prefix has no user-written message. Summaries written before this line existed record no language; the system prompt then falls back to the user's words the summary quotes, or the agent's earlier replies in view.
 
 Remote summarization modes:
 

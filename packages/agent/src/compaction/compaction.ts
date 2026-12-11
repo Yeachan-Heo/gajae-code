@@ -1696,9 +1696,21 @@ export async function compact(
 			summaryOptions.preferWebsockets !== false,
 	);
 
-	if (isSplitTurn && turnPrefixMessages.length > 0) {
-		// With no new history to summarize, the previous summary is still the history: it
-		// carries earlier goals and the recorded user language the prefix cannot see.
+	if (isSplitTurn && turnPrefixMessages.length > 0 && messagesToSummarize.length === 0 && previousSummary) {
+		// The turn right after a compaction is being split, so the previous summary is the whole
+		// history. Fold the prefix into it through the update format: the result stays one bounded
+		// summary, however many turns are split this way, and keeps the recorded user language.
+		summary = await generateSummary(
+			turnPrefixMessages,
+			model,
+			settings.reserveTokens,
+			apiKey,
+			signal,
+			customInstructions,
+			previousSummary,
+			summaryOptions,
+		);
+	} else if (isSplitTurn && turnPrefixMessages.length > 0) {
 		const runHistorySummary = () =>
 			messagesToSummarize.length > 0
 				? generateSummary(
@@ -1711,7 +1723,7 @@ export async function compact(
 						previousSummary,
 						summaryOptions,
 					)
-				: Promise.resolve(previousSummary ?? "No prior history.");
+				: Promise.resolve("No prior history.");
 		const runTurnPrefixSummary = () =>
 			generateTurnPrefixSummary(turnPrefixMessages, model, settings.reserveTokens, apiKey, signal, summaryOptions);
 
