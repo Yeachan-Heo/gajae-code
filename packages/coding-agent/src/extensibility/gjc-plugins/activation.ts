@@ -75,10 +75,11 @@ export async function resolveSubskillActivationForSkillInvocation(input: {
 		// without normalizing other whitespace (review P2, issue #5951).
 		const flagToken = tokens[flagTokenIndex];
 		const flagPattern = new RegExp(`(^|\\s)${flagToken.replace(/[.*+?^${}()|[\\\\\]]/g, "\\$&")}(\\s|$)`);
-		cleanedArgs = input.args.replace(flagPattern, (_match, before, after) => {
-			// Preserve one whitespace boundary if present
-			return before || after ? before || after : "";
-		});
+		// Between two words keep one separator; at either end of the text drop the
+		// flag's adjacent whitespace so no leading or trailing separator remains.
+		cleanedArgs = input.args.replace(flagPattern, (_match, before: string, after: string) =>
+			before && after ? before : "",
+		);
 	}
 	return {
 		cleanedArgs,

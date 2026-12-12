@@ -75,6 +75,21 @@ describe("GJC sub-skill activation dispatch", () => {
 		expect(result.activeSubskillsToPersist[0]!.toolPaths.length).toBeGreaterThan(0);
 	});
 
+	test("strips a leading or trailing sub-skill flag without leaving an edge separator", async () => {
+		const cwd = await tempProjectWithFixture("valid-skill-plugin");
+		const cases: Array<[string, string]> = [
+			["--design --interactive", "--interactive"],
+			["--interactive --design", "--interactive"],
+			["--design\nrequirements.md", "requirements.md"],
+			["keep  spacing --design here", "keep  spacing here"],
+		];
+		for (const [args, cleaned] of cases) {
+			const result = await resolveSubskillActivationForSkillInvocation({ cwd, skillName: "ralplan", args });
+			expect(result.activation?.activationArg).toBe("design");
+			expect(result.cleanedArgs).toBe(cleaned);
+		}
+	});
+
 	test("resolves a workflow flag to the whole same-plugin activation pack", async () => {
 		const cwd = await tempProjectWithFixture("combined-pack");
 
