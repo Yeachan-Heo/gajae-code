@@ -155,7 +155,7 @@ Recover a legacy lock that blocks startup only after confirming that every GJC b
 3. Move both `sdk/broker.lock` and `sdk/broker.json` out of the `sdk` directory.
 4. Start one GJC process using the agent directory and verify broker startup before restarting other clients or supervisors.
 
-This is a one-time operator migration for old host-unqualified records; it cannot take over a lock from a running broker. If some broker cannot be stopped, or the record already contains a host identity, preserve the lock and investigate the owning host.
+This is a one-time operator migration for old host-unqualified records. Never use it to take over a lock from a running broker, or on a host-qualified lock. If some broker cannot be stopped, or the record already contains a host identity, preserve the lock and investigate the owning host.
 
 ### Read-only broker observation
 
@@ -283,7 +283,7 @@ lifecycle or session identity authority.
 | `hello`, `pong` | Server capability/version, and the liveness response |
 | `awaiting_input` | A foreground `bash` command printed a browser sign-in or device-code prompt and went quiet |
 
-`awaiting_input` carries only `toolCallId`, `toolName`, and `kind` (`browser_auth` or `device_code`), never the URL, code, command, or output. It is delivered live to clients that advertise the `awaiting_input_v1` capability and is never retained for `event_replay`. A notice detected while notification policy is provisional is held, then delivered on activation if the command is still running.
+`awaiting_input` carries only `toolCallId`, `toolName`, and `kind` (`browser_auth` or `device_code`), never the URL, code, command, or output. It is delivered live only to clients that advertise the `awaiting_input_v1` capability and is never retained for `event_replay`. A notice detected while notification policy is provisional is held, then delivered on activation if the command is still running.
 
 ### Client → server
 
@@ -309,6 +309,9 @@ Three groups belong to the attaching host rather than to an adapter user:
 `host_tools.register` and `host_uri.register` are `provider_only` on ACP and prohibited
 elsewhere; reverse requests (R01–R06) are `provider_only` on ACP and `machine_only` on
 the daemon CLI; `session.get_endpoint` is `machine_only` on ACP and the daemon CLI.
+
+These dispositions govern generic operation requests. Telegram's `/session_*` commands are
+separate: they call `SessionLifecycleService` directly.
 
 ### Session checkpoint (Q30)
 
@@ -531,7 +534,8 @@ UTF-8 bytes; other fields or values return `invalid_input`. `scope: "turn"` (the
 default) stops the current turn and leaves its owned background work running, so that
 work's completion can resume the session. `scope: "owned"` also stops the owned work
 it can prove belongs to the turn. `operator: true` lets a local operator stop another
-connection's turn; it must arrive through the Broker and needs `confirm: true`. The
+connection's turn; it must arrive through the Broker (otherwise `operation_prohibited`)
+and needs `confirm: true`. The
 result's `turn` is `stopped`, `no_active_turn`, `no_effect`, `no_store` or `uncertain`,
 and only `stopped` proves that the turn ended.
 
@@ -561,8 +565,9 @@ settled and does not retire a live unsettled execution owner.
 
 `turn.abort_and_prompt` carries the same authority. When the requester owns the active run,
 that run is aborted and the replacement is submitted as an ordinary prompt with the usual
-acceptance result. When the requester does not own the active run (another connection's prompt, or a turn the host started itself, such as an
-interactive terminal turn), nothing is aborted: the replacement text is queued as a steer
+acceptance result; in an idle session the replacement is simply submitted. When the
+requester does not own the active run (another connection's prompt, or a turn the host
+started itself, such as an interactive terminal turn), nothing is aborted: the replacement text is queued as a steer
 bound to that exact running turn, and other connections' pending prompt preflights stay in
 place. Successful queue admission returns
 `{ accepted: true, commandId, turnId, aborted: false, queuedAs: "steer" }`. It
@@ -2007,7 +2012,7 @@ Configuration completeness, provider-local quarantine, durable desired intent, e
 - The global `notifications.enabled` master never erases provider credentials or desired flags.
 - `/settings` edits secrets through explicit `keep`, `replace`, or `remove` actions and commits only the selected provider in one CAS batch. An observer or activation failure after the commit is reported as such; the durable save stands.
 - Malformed provider-local values are quarantined for explicit repair while safe sibling providers remain usable; malformed global notification structure remains fail-closed.
-- `GJC_NOTIFICATIONS=0` suppresses only automatic generic current-session admission. [`/notify on`](#local-notify) can opt the current session back in without mutating durable provider state, and direct provider APIs remain governed by provider effectiveness and their own runtime readiness.
+- `GJC_NOTIFICATIONS=0` at launch keeps the session out of managed notification delivery for the life of the process, and [`/notify on`](#local-notify) cannot override it. Durable provider state stays as it is, and direct provider APIs remain governed by provider effectiveness and their own runtime readiness.
 
 ### Local `/notify`
 
@@ -2017,8 +2022,8 @@ Inside a GJC session, `/notify` controls the current session only:
   and redaction state without printing secrets;
 - `/notify off` disables the current session's notification endpoint and removes
   its discovery record without mutating global Settings;
-- `/notify on` re-enables the current session when global setup is complete, even
-  when `GJC_NOTIFICATIONS=0` suppresses automatic admission.
+- `/notify on` re-enables the current session when global setup is complete and the
+  process was started without `GJC_NOTIFICATIONS=0`.
 
 ### Redaction
 

@@ -221,7 +221,7 @@ hosted SDK endpoints:
 
 1. `GJC_NOTIFY=off`, `0`, or `false` prevents the notification control surface
    for that process.
-2. `GJC_NOTIFICATIONS=0` suppresses automatic generic current-session admission; explicit `/notify on` may override that suppression only for the current session.
+2. `GJC_NOTIFICATIONS=0` keeps the session out of managed delivery for the life of the process; `/notify on` cannot override it.
 3. Local `/notify off` disables managed delivery only for the current session.
 4. `GJC_NOTIFICATIONS=1` or `GJC_NOTIFICATIONS_TOKEN` enables the legacy
    explicit managed-delivery path.
@@ -399,7 +399,7 @@ does not edit global config or credentials:
 - `/notify off` disables the current session endpoint and removes its discovery record without changing global setup;
 - `/notify on` explicitly re-enables the current generic session when a complete effective provider or another explicit environment path is available.
 
-`GJC_NOTIFICATIONS=0` suppresses automatic generic current-session admission only. An explicit `/notify on` may override that one automatic-admission suppression for the current session; it does not alter durable provider intent or enable a direct provider API. `GJC_NOTIFY=off`, `0`, or `false` remains the hard process-level opt-out and exposes no notification control surface to override.
+`GJC_NOTIFICATIONS=0` at launch disables managed delivery for that process, and `/notify on` cannot override it. Durable provider intent stays as it is. `GJC_NOTIFY=off`, `0`, or `false` remains the hard process-level opt-out and exposes no notification control surface to override.
 
 
 ## Troubleshooting
@@ -449,7 +449,7 @@ recovery removes only dead-owner artifacts and never touches a live owner.
 Check, in order:
 
 1. `gjc notify status` and confirm Telegram is complete, not quarantined, desired on, and effective
-2. the session has not run `/notify off`; when `GJC_NOTIFICATIONS=0` suppresses automatic admission, run `/notify on` explicitly
+2. the session has not run `/notify off`, and the process was started without `GJC_NOTIFICATIONS=0`; otherwise restart without that variable
 3. the Broker reports the session as live with a current endpoint generation
 4. the Telegram supervisor is ready and `SessionRouter` has reconstructed the attachment
 5. the provider owner state is fresh under the GJC agent notifications directory
