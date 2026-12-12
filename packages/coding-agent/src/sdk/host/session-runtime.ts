@@ -864,6 +864,7 @@ export interface CreateSdkSessionRuntimeOptions {
 	/** Trusted bootstrap enrollment; never exposed through ExtensionContext. */
 	parentCapabilityVerify?: SessionSdkHostOptions["parentCapabilityVerify"];
 	inheritedContext?: SessionSdkHostOptions["inheritedContext"];
+	abortInheritedSeed?: SessionSdkHostOptions["abortInheritedSeed"];
 	/** Opaque direct-role epoch this effective host may adopt. */
 	masterAttestationEpoch?: string;
 	/** Stable master lineage identity retained across session switches/branches. */
@@ -8220,6 +8221,16 @@ export function createSdkSessionRuntimeExtension(api: ExtensionAPI, options: Cre
 				}),
 			parentCapabilityVerify: options.parentCapabilityVerify,
 			inheritedContext: options.inheritedContext,
+			abortInheritedSeed: token => {
+				const pending = acceptedQueueCancellations.get(token);
+				if (pending && (pending.disposition === "preflight" || pending.disposition === "queued")) {
+					pending.controller.abort();
+					// Promotion can win cancellation; the session seam still compares this exact token.
+					options.abortInheritedSeed?.(token);
+					return true;
+				}
+				return options.abortInheritedSeed?.(token) ?? false;
+			},
 			onFrameAdmission: (_connectionId, frame) =>
 				inputGate.quiescing ? quiescingFrame(frame as Record<string, unknown>) : undefined,
 			control: async (connectionId, frame, signal) => {

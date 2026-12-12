@@ -4482,6 +4482,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 							primaryControlSurface,
 							parentCapabilityVerify,
 							inheritedContext: options.inheritedContext,
+							abortInheritedSeed: token => session?.abortInheritedSeed(token) ?? false,
 
 							controller: notificationSessionController,
 							spawnedByGjc,
@@ -4577,6 +4578,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 							primaryControlSurface,
 							parentCapabilityVerify,
 							inheritedContext: options.inheritedContext,
+							abortInheritedSeed: token => session?.abortInheritedSeed(token) ?? false,
 							...(masterModeContext
 								? {
 										masterCapability: masterModeContext.getCapability(),

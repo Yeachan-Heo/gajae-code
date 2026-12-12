@@ -3,8 +3,10 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { Agent, type AgentTool } from "@gajae-code/agent-core";
 import { AuthStorage, getBundledModel } from "@gajae-code/ai/core";
+import { createMockModel } from "@gajae-code/ai/providers/mock";
 import { AssistantMessageEventStream } from "@gajae-code/ai/utils/event-stream";
 import * as z from "zod/v4";
+import { ModelRegistry } from "../src/config/model-registry";
 import { Settings } from "../src/config/settings";
 import {
 	credentialStoreFingerprint,
@@ -12,9 +14,11 @@ import {
 	type InheritedContextBinding,
 	InheritedContextGate,
 	inheritedContextFrame,
+	scopedSeedAbortInput,
 } from "../src/sdk/inherited-context";
 import { AgentSession } from "../src/session/agent-session";
 import { convertToLlm } from "../src/session/messages";
+import { createSdkRunCapability } from "../src/session/sdk-run-capability-internal";
 import { SessionManager } from "../src/session/session-manager";
 import { trackTempDirs } from "./helpers/tracked-temp-dirs";
 
@@ -42,6 +46,91 @@ function gate() {
 }
 
 describe("private inherited context", () => {
+	it("authenticates seed abort to the installed child, lease, epoch and exact token", () => {
+		const child = gate();
+		const token = "command-seed:turn-seed";
+		const input = scopedSeedAbortInput(key, binding, token);
+		expect(child.seedAbortRun(input)).toBeUndefined();
+		child.install(inheritedContextFrame(key, binding, context));
+		expect(child.seedAbortRun(input)).toBe(token);
+		for (const field of ["childId", "leaseId", "grantEpoch"] as const) {
+			expect(
+				child.seedAbortRun(scopedSeedAbortInput(key, { ...binding, [field]: "foreign-identity-123456" }, token)),
+			).toBeUndefined();
+		}
+		expect(child.seedAbortRun({ ...input, expectedSdkRunToken: "command-human:turn-human" })).toBeUndefined();
+		expect(child.seedAbortRun({ ...input, operator: true })).toBeUndefined();
+		expect(child.seedAbortRun(scopedSeedAbortInput("c".repeat(64), binding, token))).toBeUndefined();
+	});
+
+	it("atomically aborts the actual seed run, never an unrelated human successor", async () => {
+		const cwd = await temporary.mkdtemp(path.join(os.tmpdir(), "gjc-seed-abort-"));
+		const auth = await AuthStorage.create(path.join(cwd, "auth.db"));
+		await auth.set("anthropic", { type: "api_key", key: "test-persisted-key" });
+		const child = gate();
+		child.install(inheritedContextFrame(key, binding, context));
+		const seedStarted = Promise.withResolvers<void>();
+		const releaseSeed = Promise.withResolvers<void>();
+		const humanStarted = Promise.withResolvers<void>();
+		const releaseHuman = Promise.withResolvers<void>();
+		const mock = createMockModel({
+			responses: [
+				async () => {
+					seedStarted.resolve();
+					await releaseSeed.promise;
+					return { content: ["seed"] };
+				},
+				async () => {
+					humanStarted.resolve();
+					await releaseHuman.promise;
+					return { content: ["human"] };
+				},
+			],
+		});
+		const model = getBundledModel("anthropic", "claude-sonnet-4-5")!;
+		const agent = new Agent({
+			initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] },
+			getApiKey: () => "test-key",
+			streamFn: mock.stream,
+		});
+		const settings = Settings.isolated({ "compaction.enabled": false });
+		settings.setModelRole("default", `${model.provider}/${model.id}`);
+		const session = new AgentSession({
+			agent,
+			sessionManager: SessionManager.inMemory(cwd),
+			settings,
+			modelRegistry: new ModelRegistry(auth),
+			inheritedContext: child,
+		});
+		let seed: Promise<void> | undefined;
+		let human: Promise<void> | undefined;
+		try {
+			seed = session.sendUserMessage("seed", { sdkRunCapability: createSdkRunCapability("command-seed:turn-seed") });
+			await seedStarted.promise;
+			expect(session.abortInheritedSeed("command-other:turn-other")).toBe(false);
+			expect(mock.calls[0]!.options!.signal!.aborted).toBe(false);
+			expect(session.abortInheritedSeed("command-seed:turn-seed")).toBe(true);
+			expect(mock.calls[0]!.options!.signal!.aborted).toBe(true);
+			releaseSeed.resolve();
+			await seed;
+			await session.waitForIdle();
+			human = session.sendUserMessage("human successor");
+			await humanStarted.promise;
+			expect(session.abortInheritedSeed("command-seed:turn-seed")).toBe(false);
+			expect(mock.calls[1]!.options!.signal!.aborted).toBe(false);
+			releaseHuman.resolve();
+			await human;
+			await session.waitForIdle();
+			expect(mock.calls).toHaveLength(2);
+		} finally {
+			releaseSeed.resolve();
+			releaseHuman.resolve();
+			await Promise.all([seed?.catch(() => {}), human?.catch(() => {})]);
+			await session.dispose();
+			auth.close();
+		}
+	});
+
 	it("denies turns and tools until an exact single-use child/lease/grant frame is installed", () => {
 		const child = gate();
 		expect(() => child.assertTurn()).toThrow("must be installed");

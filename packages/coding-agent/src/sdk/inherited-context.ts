@@ -93,6 +93,31 @@ export function credentialStoreFingerprint(identity: string): string {
 	return createHash("sha256").update(identity).digest("hex");
 }
 
+/** Private control carried on the existing control envelope, never public turn.abort. */
+export const SCOPED_SEED_ABORT_OPERATION = "subsession.seed.abort";
+
+function seedAbortSignature(key: string, binding: InheritedContextBinding, expectedSdkRunToken: string): string {
+	return createHmac("sha256", Buffer.from(key, "hex"))
+		.update(
+			JSON.stringify([
+				SCOPED_SEED_ABORT_OPERATION,
+				binding.childId,
+				binding.leaseId,
+				binding.grantEpoch,
+				expectedSdkRunToken,
+			]),
+		)
+		.digest("hex");
+}
+
+export function scopedSeedAbortInput(
+	key: string,
+	binding: InheritedContextBinding,
+	expectedSdkRunToken: string,
+): Record<string, unknown> {
+	return { binding, expectedSdkRunToken, signature: seedAbortSignature(key, binding, expectedSdkRunToken) };
+}
+
 /** Constructed before the host is reachable; no control can make installation optional. */
 export class InheritedContextGate {
 	readonly #binding: InheritedContextBinding;
@@ -113,6 +138,32 @@ export class InheritedContextGate {
 
 	get installed(): boolean {
 		return this.#context !== undefined;
+	}
+
+	/** Returns only the authenticated exact run; never grants generic operator authority. */
+	seedAbortRun(input: unknown): string | undefined {
+		if (!this.installed || !input || typeof input !== "object" || Array.isArray(input)) return undefined;
+		const value = input as Record<string, unknown>;
+		if (
+			Object.keys(value).some(key => !["binding", "expectedSdkRunToken", "signature"].includes(key)) ||
+			!isInheritedContextBinding(value.binding) ||
+			typeof value.expectedSdkRunToken !== "string" ||
+			!/^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}:[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/.test(value.expectedSdkRunToken) ||
+			typeof value.signature !== "string" ||
+			!/^[a-f0-9]{64}$/.test(value.signature)
+		)
+			return undefined;
+		const binding = value.binding;
+		if (
+			binding.childId !== this.#binding.childId ||
+			binding.leaseId !== this.#binding.leaseId ||
+			binding.grantEpoch !== this.#binding.grantEpoch
+		)
+			return undefined;
+		const expected = seedAbortSignature(this.#key, binding, value.expectedSdkRunToken);
+		return timingSafeEqual(Buffer.from(expected, "hex"), Buffer.from(value.signature, "hex"))
+			? value.expectedSdkRunToken
+			: undefined;
 	}
 
 	bindCredentialStore(identity: string): void {

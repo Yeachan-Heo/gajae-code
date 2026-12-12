@@ -22271,6 +22271,15 @@ export class AgentSession {
 		}
 		return [...ids];
 	}
+	/** Internal hosted-child seam. Comparison and cancellation are synchronous; never adopt a successor. */
+	abortInheritedSeed(expectedSdkRunToken: string): boolean {
+		if (!this.#inheritedContext?.installed || this.#activeSdkRunToken !== expectedSdkRunToken) return false;
+		const handle = this.agent.activeResourceRunId;
+		if (!handle || !this.#runCancellationDomains.abort(handle).ok) return false;
+		if (handle === this.agent.activeResourceRunId) this.agent.abort();
+		return true;
+	}
+
 	async abortPromptAndWait(
 		handle: string,
 		options: {

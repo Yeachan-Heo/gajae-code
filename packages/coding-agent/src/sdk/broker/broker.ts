@@ -28,7 +28,12 @@ import {
 	BROKER_RUNTIME_REVISE_CAPABILITY_FIELD,
 } from "../host/control/runtime-gate";
 import { createDefaultSdkHostModelResolver, type SdkHostModelResolver } from "../host/model-pin";
-import { type InheritedContext, inheritedContextFrame } from "../inherited-context";
+import {
+	type InheritedContext,
+	inheritedContextFrame,
+	SCOPED_SEED_ABORT_OPERATION,
+	scopedSeedAbortInput,
+} from "../inherited-context";
 import { normalizeSdkRevisionInput, type SdkRevisionInput } from "../protocol/revision-contracts";
 import { getSecureLocalAuthority } from "../secure-local-authority";
 import { canonicalServiceRootDigest } from "../service-artifact-paths";
@@ -614,6 +619,7 @@ export interface SpawnPromptLayer {
 		clientRef: string;
 		/** Endpoint identity proven at registration; implementations must not talk to another endpoint. */
 		pinned: SpawnHostRegistration;
+		signal?: AbortSignal;
 	}): Promise<SpawnPromptDispatch>;
 	reconcile(input: {
 		sessionId: string;
@@ -2053,6 +2059,7 @@ export class Broker {
 	readonly ledger: LifecycleLedger;
 	/** Internal transport/admission boundary; never exposed through Router attachments. */
 	readonly parentConnections = new ParentConnections();
+	readonly #parentSeedAbortListeners = new Map<string, () => void>();
 	discovery: BrokerDiscovery | null = null;
 	#lock: string;
 	#owner = randomBytes(12).toString("hex");
@@ -2254,6 +2261,91 @@ export class Broker {
 			this.#spawnInFlight.delete(lifecycleIdentity);
 			if (owner) await this.#spawnAuthority?.releaseOwner(lifecycleIdentity);
 		}
+	}
+
+	async #abortParentSeed(
+		lease: ParentConnectionLease,
+		pinned: SpawnHostRegistration,
+		commandId: string,
+		turnId: string,
+		connection?: BrokerConnectionIdentity,
+	): Promise<BrokerResponse> {
+		const key = await getSecureLocalAuthority(this.settings.agentDir);
+		const exchange = await this.#spawnChildExchange({
+			sessionId: pinned.sessionId,
+			pinned,
+			frame: id => ({
+				type: "control_request",
+				id,
+				operation: SCOPED_SEED_ABORT_OPERATION,
+				input: scopedSeedAbortInput(
+					key,
+					{ childId: pinned.sessionId, leaseId: lease.id, grantEpoch: lease.epoch },
+					`${commandId}:${turnId}`,
+				),
+			}),
+			responseType: "control_response",
+			timeoutMs: SPAWN_HOST_CLOSE_EXCHANGE_TIMEOUT_MS,
+			// Automatic revocation cleanup deliberately uses the revoked lease's exact binding.
+			beforeSend: connection ? () => lease.assertCurrent(connection) : undefined,
+		});
+		const result = exchange.frame?.result as { status?: unknown } | undefined;
+		if (exchange.frame?.ok === true && (result?.status === "cancelled" || result?.status === "stale_turn"))
+			return { ok: true, result: { status: result.status } };
+		return error("unavailable", "Scoped seed abort could not be confirmed; no unrelated turn was selected.");
+	}
+
+	async #handleParentSeedAbort(
+		input: Record<string, unknown>,
+		connection?: BrokerConnectionIdentity,
+	): Promise<BrokerResponse> {
+		if (
+			Object.keys(input).some(key => !["sessionId", "commandId", "turnId"].includes(key)) ||
+			![input.sessionId, input.commandId, input.turnId].every(
+				value => typeof value === "string" && /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/.test(value),
+			)
+		)
+			return error("invalid_input", "Scoped seed abort requires the exact child session, command and turn IDs.");
+		const claim = this.#spawnAuthority?.claims().find(value => value.childId === input.sessionId);
+		if (!claim) return error("not_owned", "Child is not owned by this parent connection.");
+		let lease: ParentConnectionLease;
+		try {
+			lease = this.parentConnections.childLease(connection, claim.lifecycleIdentity);
+		} catch {
+			return error("not_owned", "Child is not owned by this parent connection.");
+		}
+		if (claim.seed?.commandId !== input.commandId || claim.seed?.turnId !== input.turnId)
+			return error("stale_turn", "The requested run is not this child's owned seed.");
+		const authority = this.#spawnAuthority?.authority(claim.lifecycleIdentity);
+		const pin = authority && spawnPinFromAuthority(authority);
+		if (!pin || authority?.ownerKind !== "parent") return error("not_owned", "Child authority is unavailable.");
+		return await this.#abortParentSeed(lease, pin, input.commandId as string, input.turnId as string, connection);
+	}
+
+	#watchParentSeed(
+		lease: ParentConnectionLease,
+		lifecycleIdentity: string,
+		pinned: SpawnHostRegistration,
+		clientRef: string,
+		dispatch: Promise<SpawnPromptDispatch>,
+	): void {
+		const abort = () => {
+			void (async () => {
+				const result = await dispatch.catch(() => ({ kind: "uncertain" as const }));
+				if (result.kind === "pre_send_rejected") return;
+				if (result.kind === "accepted") {
+					await this.#abortParentSeed(lease, pinned, result.commandId, result.turnId);
+					return;
+				}
+				const run = await this.#spawnPromptLayer.reconcile({ sessionId: pinned.sessionId, clientRef, pinned });
+				if (run.clientRef === clientRef && run.status !== "unknown" && run.commandId && run.turnId)
+					await this.#abortParentSeed(lease, pinned, run.commandId, run.turnId);
+			})().catch(() => undefined);
+		};
+		this.#parentSeedAbortListeners.get(lifecycleIdentity)?.();
+		lease.signal.addEventListener("abort", abort, { once: true });
+		this.#parentSeedAbortListeners.set(lifecycleIdentity, () => lease.signal.removeEventListener("abort", abort));
+		if (lease.signal.aborted) abort();
 	}
 
 	async #handleSpawn(input: Record<string, unknown>, idempotencyKey: string | undefined): Promise<BrokerResponse> {
@@ -3165,7 +3257,11 @@ export class Broker {
 						code: "substrate_proof_failed",
 						message: "session.spawn substrate lacks lifecycle process authority",
 					};
-					const release = await this.#releaseUnownedSubstrate(provider, launchedProof);
+					const release = await this.#releaseUnownedSubstrate(
+						provider,
+						launchedProof,
+						admission.parent !== undefined,
+					);
 					if (release === "unresolved") {
 						current = (
 							await store.persistTransition(lifecycleIdentity, {
@@ -3260,7 +3356,11 @@ export class Broker {
 				const resolution = await provider.resolveLifecycleOwner(launched.proof, prep.semanticReadyDeadlineAt);
 				if (!resolution.ok || Date.now() >= prep.semanticReadyDeadlineAt) {
 					const reason = resolution.ok ? "owner_deadline" : resolution.code;
-					const release = await this.#releaseUnownedSubstrate(provider, launchedProof);
+					const release = await this.#releaseUnownedSubstrate(
+						provider,
+						launchedProof,
+						admission.parent !== undefined,
+					);
 					if (release === "closed" || release === "gone") {
 						const failure: SpawnSubstrateFailure = {
 							substrateKind: launched.proof.substrateKind,
@@ -3403,7 +3503,11 @@ export class Broker {
 						logger.warn(
 							`sdk broker: spawn child ${prep.childId} registration not admitted (${miss ?? "unknown"})${recheckNote}`,
 						);
-					const release = await this.#releaseUnownedSubstrate(provider, launchedProof);
+					const release = await this.#releaseUnownedSubstrate(
+						provider,
+						launchedProof,
+						admission.parent !== undefined,
+					);
 					if (release === "closed" || release === "gone") {
 						const failure: SpawnSubstrateFailure = {
 							substrateKind: launched.proof.substrateKind,
@@ -3596,12 +3700,22 @@ export class Broker {
 				return error("terminal_uncertain", "session.spawn endpoint pin is unavailable before dispatch");
 			const dispatchSeed = async (): Promise<SpawnPromptDispatch> => {
 				admission.parent?.lease.assertCurrent(admission.parent.connection);
-				return await this.#spawnPromptLayer.dispatch({
+				const dispatch = this.#spawnPromptLayer.dispatch({
 					sessionId: childId,
 					task: admission.task,
 					clientRef: preparedSeed.clientRef,
 					pinned: exactPinnedRegistration,
+					...(admission.parent ? { signal: admission.parent.lease.signal } : {}),
 				});
+				if (admission.parent)
+					this.#watchParentSeed(
+						admission.parent.lease,
+						lifecycleIdentity,
+						exactPinnedRegistration,
+						preparedSeed.clientRef,
+						dispatch,
+					);
+				return await dispatch;
 			};
 			let dispatched: SpawnPromptDispatch;
 			if (admission.managedAttempt && admission.managedBinding && admission.managedNativeVector) {
@@ -3697,6 +3811,14 @@ export class Broker {
 			return error("terminal_uncertain", "session.spawn seed delivery outcome is uncertain");
 		} catch {
 			// Once a substrate exists the outcome is ambiguous even before handoff:
+			if (admission.parent && current.state === "prepared") {
+				await store.persistTransition(lifecycleIdentity, {
+					claimId: current.claimId,
+					from: "prepared",
+					to: "closed",
+				});
+				return error("spawn_failed", "Parent spawn was rejected before launch; its reserved slot was released.");
+			}
 			if (admission.parent && !handedOff && store.authority(lifecycleIdentity)) {
 				const closed = await this.#closeSpawnAuthority(lifecycleIdentity);
 				return closed === "closed"
@@ -3711,7 +3833,11 @@ export class Broker {
 			// failure: a throw from awaitRegistration, verify, close, or a durable
 			// transition all land here.
 			if (!handedOff) {
-				const release = await this.#releaseUnownedSubstrate(provider, launchedProof);
+				const release = await this.#releaseUnownedSubstrate(
+					provider,
+					launchedProof,
+					admission.parent !== undefined,
+				);
 				if ((release === "closed" || release === "gone") && current.state === "substrate_starting") {
 					const failure: SpawnSubstrateFailure = {
 						substrateKind: launchedProof?.substrateKind ?? "headless",
@@ -3789,6 +3915,7 @@ export class Broker {
 	async #releaseUnownedSubstrate(
 		provider: SpawnSubstrateProvider,
 		proof: SpawnSubstrateProof | undefined,
+		requireGone = false,
 	): Promise<"closed" | "gone" | "absent" | "unresolved"> {
 		// A launch that throws before returning proof has no substrate identity to
 		// classify as gone; keep the claim uncertain instead of fabricating a kind.
@@ -3804,7 +3931,7 @@ export class Broker {
 		if (verdict === "gone") return "gone";
 		if (verdict !== "verified") return "unresolved";
 		try {
-			if ((await provider.close(proof)).ok) return "closed";
+			if ((await provider.close(proof)).ok && !requireGone) return "closed";
 		} catch {
 			// Reconciled below: the substrate may survive.
 		}
@@ -4221,6 +4348,7 @@ export class Broker {
 		task: string;
 		clientRef: string;
 		pinned: SpawnHostRegistration;
+		signal?: AbortSignal;
 	}): Promise<SpawnPromptDispatch> {
 		const exchange = await this.#spawnChildExchange({
 			sessionId: input.sessionId,
@@ -4233,6 +4361,7 @@ export class Broker {
 			}),
 			responseType: "control_response",
 			timeoutMs: SPAWN_PROMPT_EXCHANGE_TIMEOUT_MS,
+			signal: input.signal,
 		});
 		if (!exchange.handedOff) return { kind: "pre_send_rejected" };
 		const frame = exchange.frame;
@@ -4485,6 +4614,14 @@ export class Broker {
 			return "closed";
 		} catch {
 			return "retained";
+		} finally {
+			if (
+				store.authority(lifecycleIdentity)?.closeState === "closed" ||
+				store.claim(lifecycleIdentity)?.state === "closed"
+			) {
+				this.#parentSeedAbortListeners.get(lifecycleIdentity)?.();
+				this.#parentSeedAbortListeners.delete(lifecycleIdentity);
+			}
 		}
 	}
 
@@ -6207,6 +6344,7 @@ export class Broker {
 			}
 		}
 		if (operation === "subsession.spawn") return this.#handleParentSpawn(input, idempotencyKey, connection);
+		if (operation === SCOPED_SEED_ABORT_OPERATION) return this.#handleParentSeedAbort(input, connection);
 		if (operation !== "session.revise" && input.body !== undefined)
 			return error("invalid_input", "body is supported only by session.revise, not lifecycle history operations.");
 		// Spawn bypasses generic raw-input transforms. They must never observe task

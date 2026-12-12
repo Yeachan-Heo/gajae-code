@@ -3,7 +3,7 @@ import { AUTOROUTING_INACTIVE_WARNING } from "../../config/autorouting-contract"
 import { isFileLockAcquireTimeout } from "../../config/file-lock";
 import { findOperatorMessage } from "../../session/operator-error-message";
 import type { ParentCapabilityAnswer, ParentCapabilityChallenge } from "../broker/parent-capability";
-import type { InheritedContextGate } from "../inherited-context";
+import { type InheritedContextGate, SCOPED_SEED_ABORT_OPERATION } from "../inherited-context";
 import {
 	SecureLocalGrantReplayFence,
 	secureLocalFrameOperation,
@@ -125,6 +125,8 @@ export interface SessionSdkHostOptions extends HostEndpointAdapters {
 	/** Trusted parent enrollment only; private frames never enter request observers or replay. */
 	parentCapabilityVerify?: (frame: ParentCapabilityChallenge) => Promise<ParentCapabilityAnswer>;
 	inheritedContext?: InheritedContextGate;
+	/** Session-owned atomic compare-and-cancel seam; not exposed through public control dispatch. */
+	abortInheritedSeed?: (expectedSdkRunToken: string) => boolean;
 }
 
 /** Shared by the replay filter and transport live broadcasts: a connection
@@ -744,10 +746,11 @@ export class SessionSdkHost {
 					return;
 				}
 			}
+			const scopedSeedAbort = frame.type === "control_request" && frame.operation === SCOPED_SEED_ABORT_OPERATION;
 			const admissionFrame =
 				frame.type === "parent_capability_verify" || frame.type === "inherited_context_install"
 					? { type: frame.type, id: frame.id }
-					: sensitive
+					: sensitive || scopedSeedAbort
 						? { type: frame.type, id: frame.id, operation: frame.operation, query: frame.query }
 						: frame;
 			const admissionRejection = this.#options.onFrameAdmission?.(connectionId, admissionFrame);
@@ -806,6 +809,24 @@ export class SessionSdkHost {
 					break;
 				}
 				case "control_request": {
+					if (scopedSeedAbort) {
+						const token = this.#options.inheritedContext?.seedAbortRun(frame.input);
+						const available = this.#options.abortInheritedSeed;
+						await this.#sendBestEffort(connectionId, {
+							type: "control_response",
+							id: requiredString(frame, "id"),
+							...(token && available
+								? { ok: true, result: { status: available(token) ? "cancelled" : "stale_turn" } }
+								: {
+										ok: false,
+										error: {
+											code: "not_owned",
+											message: "Scoped seed abort authority is unavailable or invalid.",
+										},
+									}),
+						});
+						break;
+					}
 					if (
 						this.#options.inheritedContext &&
 						!this.#options.inheritedContext.installed &&

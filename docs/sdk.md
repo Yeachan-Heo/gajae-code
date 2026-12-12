@@ -293,13 +293,30 @@ failed or missing installation closes the exact launched substrate. The Broker
 exchange is bounded to two seconds, and a child whose Broker disappears before
 installation shuts down after its own ten-second installation deadline.
 
+Internal `subsession.seed.abort` uses the enrolled parent socket and the exact
+child session, seed command and turn IDs. The Broker rejects foreign leases and
+non-seed correlations before contacting the child. A signed private control binds
+the installed child/lease/grant epoch to that exact SDK run token; the host checks
+the signature and the session compares and cancels the run synchronously. An ended
+seed cannot select an unrelated human successor. Private authorization payloads
+are excluded from request observers and replay. This is not generic operator
+authority: public `turn.abort` and `turn.steer` behavior is unchanged.
+
+Lease revocation requests the same scoped cancellation, including revocation while
+seed acceptance is pending. A lost acceptance response is reconciled by its exact
+client reference before cancellation; unknown correlation never licenses a broad
+abort. Pre-send revocation fences the prompt at the endpoint exchange. Cancellation
+acknowledges a request, not proven host release: it does not free a capacity slot,
+and durable turn results remain the completion authority. Orphan reaping still
+owns eventual exact host cleanup.
+
 This is additive internal wire only, not a public operation/schema or wire-version
 change. The native positive path depends on #8378 (`parent_capability_verify_v1`
-and `inherited_context_install_v1`); an older native host fails closed. Exact
-run-scoped seed cancellation after handoff, concrete
-Router child capabilities and production session/tool integration remain separate
+and `inherited_context_install_v1`); an older native host fails closed. The scoped
+abort uses the existing control envelope, not a new native frame. Concrete Router
+child capabilities and production session/tool integration remain separate
 work. The current tests distinguish real loopback transport and AgentSession tool
-guards from injected substrate/provider fixtures; they are not separate-host
+guards/run cancellation from injected substrate/provider fixtures; they are not separate-host
 provider acceptance evidence.
 
 ### Internal broker launch isolation

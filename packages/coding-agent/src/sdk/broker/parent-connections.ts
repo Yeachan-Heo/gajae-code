@@ -171,4 +171,12 @@ export class ParentConnections {
 			host.ownerStateRoot === authority.ownerStateRoot
 		);
 	}
+
+	childLease(connection: BrokerConnectionIdentity | undefined, lifecycleIdentity: string): ParentConnectionLease {
+		const lease = this.#children.get(lifecycleIdentity);
+		if (!lease || !connection || !this.#connections.get(connection)?.has(lease))
+			throw new Error("Child is not owned by this parent connection.");
+		lease.assertCurrent(connection);
+		return lease;
+	}
 }

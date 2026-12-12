@@ -70,6 +70,13 @@ async function fixture(mode: "supported" | "unsupported" | "missing" = "supporte
 	let seedCount = 0;
 	let closeCount = 0;
 	let childAlive = false;
+	let closeReleases = true;
+	let beforeClose: (() => Promise<void>) | undefined;
+	let activeSeedToken: string | undefined;
+	let beforeSeedResult: (() => Promise<void>) | undefined;
+	let seedUncertain = false;
+	const seedAborts: string[] = [];
+	const seedAborted = Promise.withResolvers<void>();
 	let launchEnvironment: Record<string, string> = {};
 	const seedAttempts: SdkFrame[] = [];
 	const preInstallResponses: unknown[] = [];
@@ -82,6 +89,13 @@ async function fixture(mode: "supported" | "unsupported" | "missing" = "supporte
 			stateRoot,
 			token: "private-endpoint-token",
 			inheritedContext: gate,
+			abortInheritedSeed: token => {
+				seedAborts.push(token);
+				seedAborted.resolve();
+				if (token !== activeSeedToken) return false;
+				activeSeedToken = undefined;
+				return true;
+			},
 			onFrame(handler) {
 				return transport.onFrame((connection, frame) => {
 					if (frame.type === "inherited_context_install") {
@@ -199,11 +213,13 @@ async function fixture(mode: "supported" | "unsupported" | "missing" = "supporte
 			resolveLifecycleOwner: async () => ({ ok: true, owner: { pid: process.pid, incarnation } }),
 			close: async () => {
 				closeCount++;
-				childAlive = false;
+				await beforeClose?.();
+				if (closeReleases) childAlive = false;
 				return { ok: true };
 			},
 		},
 		spawnPromptLayer: {
+			close: async () => "unavailable",
 			awaitRegistration: async (input: SpawnRegistrationRequest) => ({
 				ok: true,
 				registration: {
@@ -219,9 +235,17 @@ async function fixture(mode: "supported" | "unsupported" | "missing" = "supporte
 			dispatch: async () => {
 				childGate!.assertTurn();
 				seedCount++;
+				activeSeedToken = "seed-command:seed-turn";
+				await beforeSeedResult?.();
+				if (seedUncertain) return { kind: "uncertain" };
 				return { kind: "accepted", commandId: "seed-command", turnId: "seed-turn", acceptedAt: Date.now() };
 			},
-			reconcile: async () => ({ status: "terminal_ok", commandId: "seed-command", turnId: "seed-turn" }),
+			reconcile: async input => ({
+				status: seedUncertain ? "in_flight" : "terminal_ok",
+				clientRef: input.clientRef,
+				commandId: "seed-command",
+				turnId: "seed-turn",
+			}),
 		},
 	});
 	const oldServers: Bun.Server<undefined>[] = [];
@@ -259,6 +283,23 @@ async function fixture(mode: "supported" | "unsupported" | "missing" = "supporte
 		observed,
 		preInstallResponses,
 		seedAttempts,
+		seedAborts,
+		seedAborted: seedAborted.promise,
+		setSeedUncertain() {
+			seedUncertain = true;
+		},
+		setCloseReleases(value: boolean) {
+			closeReleases = value;
+		},
+		setBeforeClose(value: () => Promise<void>) {
+			beforeClose = value;
+		},
+		setActiveSeedToken(token: string) {
+			activeSeedToken = token;
+		},
+		setBeforeSeedResult(value: () => Promise<void>) {
+			beforeSeedResult = value;
+		},
 		get lease() {
 			return enrolled!.lease;
 		},
@@ -334,6 +375,125 @@ async function fixture(mode: "supported" | "unsupported" | "missing" = "supporte
 }
 
 describe("connection-owned parent spawn admission", () => {
+	it("retains a closing host slot until exact release and then admits a replacement", async () => {
+		const f = await fixture();
+		const entered = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		try {
+			for (let i = 0; i < HOSTED_CHILDREN_PER_ROOT; i++) await f.spawn(`child-${i}`);
+			f.setBeforeClose(async () => {
+				entered.resolve();
+				await release.promise;
+			});
+			const closing = f.broker.handleRequest("session.close", { sessionId: f.childId }, "close-child");
+			await entered.promise;
+			await expect(f.spawn("blocked-while-closing")).rejects.toMatchObject({ code: "capacity" });
+			release.resolve();
+			expect((await closing).ok).toBe(true);
+			expect(await f.spawn("replacement")).toMatchObject({ ok: true });
+			expect(f.counts.seeds).toBe(HOSTED_CHILDREN_PER_ROOT + 1);
+		} finally {
+			release.resolve();
+			await f.dispose();
+		}
+	});
+
+	it("does not reuse an install-failure slot on close acknowledgement without proven release", async () => {
+		const f = await fixture();
+		try {
+			for (let i = 0; i < HOSTED_CHILDREN_PER_ROOT - 1; i++) await f.spawn(`child-${i}`);
+			f.setCloseReleases(false);
+			f.setMode("unsupported");
+			await expect(f.spawn("failed-install")).rejects.toMatchObject({ code: "terminal_uncertain" });
+			f.setMode("supported");
+			await expect(f.spawn("replacement")).rejects.toMatchObject({ code: "capacity" });
+			expect(f.counts.seeds).toBe(HOSTED_CHILDREN_PER_ROOT - 1);
+		} finally {
+			f.setCloseReleases(true);
+			await f.dispose();
+		}
+	});
+
+	it("requires the owning lease and exact seed; refuses another parent and a stale human successor", async () => {
+		const f = await fixture();
+		try {
+			await f.spawn();
+			const input = { sessionId: f.childId, commandId: "seed-command", turnId: "seed-turn" };
+			const other = f.broker.parentConnections.open(() => {});
+			await f.broker.parentConnections.enroll(
+				other,
+				{ ownerSessionId: "other-parent", cwd: f.cwd, epoch: "other-epoch", capability: "fixture" },
+				async () => ({ ...f.lease.host, ownerSessionId: "other-parent" }),
+			);
+			expect(await f.broker.handleRequest("subsession.seed.abort", input, undefined, other)).toMatchObject({
+				ok: false,
+				error: { code: "not_owned" },
+			});
+			await expect(
+				f.owner.global("subsession.seed.abort", { ...input, turnId: "other-turn" }),
+			).rejects.toMatchObject({ code: "stale_turn" });
+			expect(f.seedAborts).toEqual([]);
+			const child = await f.childClient();
+			await expect(
+				child.control("subsession.seed.abort", { expectedSdkRunToken: "seed-command:seed-turn" }),
+			).rejects.toMatchObject({ code: "not_owned" });
+			expect(f.seedAborts).toEqual([]);
+			expect(await f.owner.global("subsession.seed.abort", input)).toMatchObject({
+				result: { status: "cancelled" },
+			});
+			f.setActiveSeedToken("human-command:human-turn");
+			expect(await f.owner.global("subsession.seed.abort", input)).toMatchObject({
+				result: { status: "stale_turn" },
+			});
+			expect(f.seedAborts).toEqual(["seed-command:seed-turn", "seed-command:seed-turn"]);
+			expect(JSON.stringify(f.observed)).not.toContain(f.lease.id);
+			expect(f.seedAttempts).toEqual([]);
+			f.broker.parentConnections.close(other);
+		} finally {
+			await f.dispose();
+		}
+	});
+
+	for (const phase of ["accepted", "awaiting-acceptance", "uncertain"] as const) {
+		it(`lease revocation aborts only its seed after ${phase}`, async () => {
+			const f = await fixture();
+			const entered = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			try {
+				if (phase === "uncertain") f.setSeedUncertain();
+				if (phase === "awaiting-acceptance")
+					f.setBeforeSeedResult(async () => {
+						entered.resolve();
+						await release.promise;
+					});
+				const spawn = f.broker.handleRequest(
+					"subsession.spawn",
+					{ task: "child", cwd: f.cwd },
+					"revoked-seed",
+					f.connection,
+				);
+				if (phase === "awaiting-acceptance") await entered.promise;
+				else expect((await spawn).ok).toBe(phase !== "uncertain");
+				f.lease.revoke();
+				release.resolve();
+				await spawn;
+				await f.seedAborted;
+				expect(f.seedAborts).toEqual(["seed-command:seed-turn"]);
+				expect(
+					await f.broker.handleRequest(
+						"subsession.seed.abort",
+						{ sessionId: f.childId, commandId: "seed-command", turnId: "seed-turn" },
+						undefined,
+						f.connection,
+					),
+				).toMatchObject({ ok: false, error: { code: "not_owned" } });
+			} finally {
+				release.resolve();
+				await f.dispose();
+			}
+		});
+	}
+
 	it("counts idle and starting hosts before seed; cap rejection names the limit and release action", async () => {
 		const f = await fixture();
 		const entered = Promise.withResolvers<void>();
