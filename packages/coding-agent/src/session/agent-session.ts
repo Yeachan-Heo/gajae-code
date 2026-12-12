@@ -783,7 +783,12 @@ function renderWorkflowRecoveryContext(recovery: WorkflowRecoveryProjection): st
 		: "";
 	lines.push(`Next action: ${recovery.nextAction.actionClass}${nextGoalId ? ` (${nextGoalId})` : ""}`);
 	if (recovery.nextAction.detail) {
-		lines.push(`Recovery procedure: ${sanitizeCompactionStateText(recovery.nextAction.detail, 600)}`);
+		// Never truncate a replay command into a different or incomplete action.
+		const detail =
+			recovery.nextAction.detail.length <= 2400
+				? sanitizeCompactionStateText(recovery.nextAction.detail, 2400)
+				: "Recovery blocker: procedure exceeds the safe projection limit. Stop and report; do not start a fresh review.";
+		lines.push(`Recovery procedure: ${detail}`);
 	}
 	if (recovery.provenance.sha256) lines.push(`Contract digest: ${recovery.provenance.sha256}`);
 	return lines;

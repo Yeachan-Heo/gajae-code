@@ -321,6 +321,34 @@ describe("AgentSession workflow recovery continuation (#4560)", () => {
 		expect(text).toContain("stop and report a recovery blocker");
 	});
 
+	it("preserves the complete orphan Critic replay procedure through compaction", async () => {
+		await seedActiveSkillState("critic", "ralplan");
+		await seedRalplanReview();
+		const runDir = path.join(
+			tempDir.path(),
+			".gjc",
+			`_session-${session.sessionId}`,
+			"plans",
+			"ralplan",
+			"review-run",
+		);
+		const artifactPath = path.join(runDir, "stage-02-critic.md");
+		const artifact = "## Verdict\n**OKAY**\n";
+		await Bun.write(artifactPath, artifact);
+		fs.appendFileSync(path.join(runDir, "index.jsonl"), `${JSON.stringify({ stage: "architect", stage_n: 2 })}\n`);
+		expect(JSON.stringify(session.agent.state.messages)).not.toContain("SKILL.md");
+		const promptSpy = vi.spyOn(session.agent, "prompt").mockResolvedValue();
+		await compact("length");
+		const text = JSON.stringify(promptSpy.mock.calls.at(-1));
+		expect(text).toContain("Recover the unindexed Critic receipt");
+		expect(text).toContain(artifactPath);
+		expect(text).toContain(crypto.createHash("sha256").update(artifact).digest("hex"));
+		expect(text).toContain("--stage_n 2");
+		expect(text).toContain("--lane-verdict OKAY --json");
+		expect(text).toContain("Require the returned lane_verdict and reload durable state");
+		expect(text).toContain("stop and report a recovery blocker; do not start a fresh review.");
+	});
+
 	it("preserves the joined cohort source identity across repeated compaction", async () => {
 		// #4560 forced-compaction matrix: repeated compaction during boundary review
 		// must keep projecting the same frozen source basis and the same next action,
