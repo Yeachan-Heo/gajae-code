@@ -138,7 +138,9 @@ export function buildJobsListItems(snapshot: JobsSnapshot): SelectItem[] {
  */
 export function buildJobDetailItems(snapshot: JobsSnapshot, ref: JobRef, output = ""): SelectItem[] {
 	if (ref.kind === "monitor") {
-		const monitor = snapshot.monitors.find(m => m.id === ref.id);
+		const monitor = snapshot.monitors.find(
+			m => m.id === ref.id && (ref.generation === undefined || m.generation === ref.generation),
+		);
 		if (!monitor) return [{ value: "back", label: "Back (job no longer present)" }];
 		const lastOutput = output.trim().split("\n").filter(Boolean).slice(-1)[0] ?? "(no output captured)";
 		return [
@@ -146,7 +148,9 @@ export function buildJobDetailItems(snapshot: JobsSnapshot, ref: JobRef, output 
 			{ value: "noop", label: "Label", description: preview(monitor.label) },
 			{ value: "noop", label: "Started", description: formatRelative(monitor.startTime) },
 			{ value: "noop", label: "Output", description: preview(lastOutput, TRUNCATE_LENGTHS.CONTENT) },
-			{ value: "action:cancel", label: "Cancel this monitor", hint: "stops the running job" },
+			...(monitor.status === "running" && !monitor.backgrounded
+				? [{ value: "action:cancel", label: "Cancel this monitor", hint: "stops the running job" }]
+				: []),
 			{ value: "back", label: "Back" },
 		];
 	}

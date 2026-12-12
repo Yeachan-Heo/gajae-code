@@ -198,6 +198,7 @@ import {
 	heldSessionWarningDialog,
 	SESSION_HOST_WAITING_MESSAGE,
 } from "../components/session-held-warning";
+import { type HubTab, SessionHub } from "../components/session-hub";
 import { SessionObserverOverlayComponent, steerFocusedSubagent } from "../components/session-observer-overlay";
 import { SessionSelectorComponent } from "../components/session-selector";
 import { dashboardSessions, SessionsDashboardComponent } from "../components/sessions-dashboard";
@@ -3405,17 +3406,13 @@ export class SelectorController {
 		});
 	}
 
-	showSessionObserver(registry: SessionObserverRegistry): void {
+	showSessionObserver(registry: SessionObserverRegistry, jobs?: JobsObserver, initial?: HubTab): void {
 		const parent = this.ctx.session;
 		const service = sessionSubsessions(parent);
 		const hosted = () =>
 			this.ctx.session === parent && !parent.isDisposed && service === sessionSubsessions(parent)
 				? (service?.focusRoster() ?? [])
 				: [];
-		if (!registry.getSessions().some(row => row.kind === "subagent") && !hosted().length) {
-			this.ctx.showStatus("No child sessions");
-			return;
-		}
 		const observeKeys = this.ctx.keybindings.getKeys("app.session.observe");
 		let cleanup: (() => void) | undefined;
 		let overlayHandle: OverlayHandle | undefined;
@@ -3427,7 +3424,8 @@ export class SelectorController {
 			this.ctx.ui.requestRender();
 		};
 
-		const selector = new SessionObserverOverlayComponent(registry, done, observeKeys, {
+		const selector = new SessionObserverOverlayComponent(registry, done, [], {
+			startOnRoster: true,
 			hosted,
 			service,
 			requestRender: () => this.ctx.ui.requestRender(),
@@ -3449,13 +3447,24 @@ export class SelectorController {
 			offHosted?.();
 		};
 
-		overlayHandle = this.ctx.ui.showOverlay(selector, {
+		const hub = new SessionHub(
+			selector,
+			this.ctx.ircLedger,
+			jobs,
+			observeKeys,
+			{
+				close: done,
+				requestRender: () => this.ctx.ui.requestRender(),
+			},
+			initial,
+		);
+		overlayHandle = this.ctx.ui.showOverlay(hub, {
 			anchor: "bottom-center",
 			width: "100%",
 			maxHeight: "100%",
 			margin: 0,
 		});
-		this.ctx.ui.setFocus(selector);
+		this.ctx.ui.setFocus(hub);
 		this.ctx.ui.requestRender();
 	}
 

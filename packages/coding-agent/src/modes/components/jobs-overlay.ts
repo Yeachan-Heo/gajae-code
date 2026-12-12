@@ -57,6 +57,7 @@ export class JobsOverlayComponent extends Container {
 	#ref: JobRef | undefined;
 	#action: JobsOverlayAction | undefined;
 	#selectList: SelectList | undefined;
+	#listSelection: string | undefined;
 
 	constructor(controller: JobsOverlayController, callbacks: JobsOverlayCallbacks) {
 		super();
@@ -71,6 +72,21 @@ export class JobsOverlayComponent extends Container {
 		return this.#selectList;
 	}
 
+	get confirming(): boolean {
+		return this.#view === "confirm";
+	}
+
+	back(): void {
+		if (this.#view === "detail") this.#renderList();
+		else this.handleInput("\x1b");
+	}
+
+	resume(): void {
+		this.#controller.acknowledgeFailures();
+		if (this.#view === "list") this.#renderList();
+		else this.#renderDetail();
+	}
+
 	handleInput(data: string): void {
 		if (this.#view === "confirm") {
 			const key = data.toLowerCase();
@@ -83,7 +99,7 @@ export class JobsOverlayComponent extends Container {
 				return;
 			}
 		}
-		this.#selectList?.handleInput(data);
+		this.#selectList?.handleInput(data === "j" ? "\x1b[B" : data === "k" ? "\x1b[A" : data);
 	}
 
 	#replaceList(
@@ -91,18 +107,22 @@ export class JobsOverlayComponent extends Container {
 		onSelect: (item: SelectItem) => void,
 		onCancel: () => void,
 		maxVisible = 12,
+		selectedValue?: string,
 	): void {
 		this.clear();
 		this.addChild(new DynamicBorder());
 		this.#selectList = new SelectList(items, maxVisible, getSelectListTheme());
 		this.#selectList.onSelect = onSelect;
 		this.#selectList.onCancel = onCancel;
+		const selectedIndex = items.findIndex(item => item.value === selectedValue);
+		if (selectedIndex >= 0) this.#selectList.setSelectedIndex(selectedIndex);
 		this.addChild(this.#selectList);
 		this.addChild(new DynamicBorder());
 		this.#callbacks.requestRender();
 	}
 
 	#renderList(): void {
+		if (this.#view === "list") this.#listSelection = this.#selectList?.getSelectedItem()?.value;
 		this.#view = "list";
 		this.#ref = undefined;
 		this.#action = undefined;
@@ -113,10 +133,13 @@ export class JobsOverlayComponent extends Container {
 			items,
 			item => {
 				const ref = parseJobRef(item.value);
+				if (ref?.kind === "monitor") ref.generation = snapshot.monitors.find(job => job.id === ref.id)?.generation;
 				if (ref) this.#renderDetail(ref);
 				else this.#callbacks.close();
 			},
 			() => this.#callbacks.close(),
+			12,
+			this.#listSelection,
 		);
 	}
 
@@ -125,6 +148,7 @@ export class JobsOverlayComponent extends Container {
 			this.#renderList();
 			return;
 		}
+		if (this.#view === "list") this.#listSelection = this.#selectList?.getSelectedItem()?.value;
 		this.#view = "detail";
 		this.#ref = ref;
 		this.#action = undefined;
@@ -142,8 +166,8 @@ export class JobsOverlayComponent extends Container {
 	}
 
 	#renderConfirm(action: JobsOverlayAction): void {
-		if (!this.#ref) {
-			this.#renderList();
+		if (!this.#supportsAction(action)) {
+			this.#renderDetail();
 			return;
 		}
 		this.#view = "confirm";
@@ -165,8 +189,19 @@ export class JobsOverlayComponent extends Container {
 			this.#renderList();
 			return;
 		}
+		if (!this.#supportsAction(this.#action)) {
+			this.#renderDetail();
+			return;
+		}
 		if (this.#action === "cancel") this.#controller.cancelMonitor(this.#ref.id);
 		else this.#controller.deleteCron(this.#ref.id);
 		this.#renderList();
+	}
+
+	#supportsAction(action: JobsOverlayAction): boolean {
+		return (
+			this.#ref !== undefined &&
+			buildJobDetailItems(this.#controller.getSnapshot(), this.#ref).some(item => item.value === `action:${action}`)
+		);
 	}
 }

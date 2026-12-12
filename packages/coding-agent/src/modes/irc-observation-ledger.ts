@@ -58,6 +58,15 @@ function tombstoneIdentity(observationId: string): string {
 /** Runtime-only IRC observations. This intentionally has no persistence layer. */
 export class IrcObservationLedger {
 	#records = new Map<string, IrcObservationRecord>();
+	#unread = new Set<string>();
+
+	get unreadCount(): number {
+		return this.#unread.size;
+	}
+
+	markPresented(observationId: string): void {
+		this.#unread.delete(observationId);
+	}
 	#retainedUtf8Bytes = 0;
 	#nextSequence = 0;
 	#seenObservationIdentities = new Set<string>();
@@ -107,6 +116,7 @@ export class IrcObservationLedger {
 		const record = this.#records.get(observationId);
 		if (!record) return;
 		this.#records.delete(observationId);
+		this.#unread.delete(observationId);
 		this.#retainedUtf8Bytes -= record.retainedUtf8Bytes;
 		this.#evictedObservationIds.add(observationId);
 	}
@@ -146,6 +156,7 @@ export class IrcObservationLedger {
 			...(anchorEntryId !== undefined ? { anchorEntryId } : {}),
 		});
 		this.#records.set(record.observationId, record);
+		this.#unread.add(record.observationId);
 		this.#retainedUtf8Bytes += estimatedBytes;
 		this.#enforceBounds();
 		this.#advanceMutationEpoch();
@@ -180,6 +191,7 @@ export class IrcObservationLedger {
 				this.#evictedObservationIds.add(observationId);
 			}
 			this.#records.clear();
+			this.#unread.clear();
 			this.#retainedUtf8Bytes = 0;
 		}
 		this.#nextSequence = 0;

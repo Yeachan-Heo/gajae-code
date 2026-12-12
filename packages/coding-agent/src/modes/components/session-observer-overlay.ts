@@ -138,6 +138,15 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 	#rosterKey?: string;
 	#composer = new Input();
 	#composing = false;
+	readonly #startOnRoster: boolean;
+
+	get composing(): boolean {
+		return this.#composing;
+	}
+
+	get childCount(): number {
+		return this.#rows().filter(row => row.key !== "main").length;
+	}
 	#sending = false;
 	#notice = "";
 	#intervene?: (id: string, text: string) => Promise<void>;
@@ -148,6 +157,7 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 		onDone: () => void,
 		observeKeys: KeyId[],
 		options: {
+			startOnRoster?: boolean;
 			hosted?: () => readonly HostedRow[];
 			service?: FocusService;
 			intervene?: (id: string, text: string) => Promise<void>;
@@ -176,7 +186,7 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 				const canSteer = box.component
 					? box.component.#intervene && box.component.#task()?.status === "active"
 					: false;
-				return `j/k:select  Enter:expand  [/]:sessions  s:sessions  ${canSteer ? "i:steer  " : ""}Esc:main`;
+				return `j/k:select  Enter:expand  [/]:sessions  s:sessions  ${canSteer ? "i:steer  " : ""}Esc:${options.startOnRoster ? "roster" : "main"}`;
 			},
 		});
 		box.component = this;
@@ -195,6 +205,11 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 		this.#composer.onSubmit = text => {
 			void this.#send(text);
 		};
+		this.#startOnRoster = options.startOnRoster === true;
+		if (this.#startOnRoster) {
+			this.#rosterKey = this.#rows()[0]?.key ?? "main";
+			return;
+		}
 		const recent = this.#mostRecent();
 		this.#selectedKey = recent ? `Task:${recent.id}` : this.#rows().find(row => row.key !== "main")?.key;
 		if (!this.#selectedKey) queueMicrotask(onDone);
@@ -312,7 +327,7 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 				...(child
 					? [`cwd: ${child.cwd}`, "Last recorded host state only. Transcript and controls unavailable."]
 					: []),
-				"[/]:cycle  s:sessions  Esc:main",
+				"[/]:cycle  s:sessions  Esc:roster",
 			].map(line);
 		}
 		const lines = super.render(width);
@@ -401,8 +416,8 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 			}
 			return;
 		}
-		if (keyData === "s") {
-			this.#rosterKey = this.#rows()[0]?.key;
+		if (keyData === "s" || (this.#startOnRoster && matchesKey(keyData, "escape"))) {
+			this.#rosterKey = this.#startOnRoster ? this.#selectedKey : this.#rows()[0]?.key;
 			return;
 		}
 		if (keyData === "i") {

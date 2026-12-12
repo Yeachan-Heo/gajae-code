@@ -113,6 +113,7 @@ export class IrcLeftLaneComponent implements Component {
 }
 
 type SemanticLine = Readonly<{
+	observationId?: string;
 	kind: "header" | "body" | "elision" | "blank";
 	text: string;
 	sender?: string;
@@ -160,6 +161,7 @@ function projectRecord(
 	const lines: SemanticLine[] = [
 		{
 			kind: "header",
+			observationId: record.observationId,
 			text: `${block.sender} → ${block.recipient} · ${block.time}`,
 			sender: block.sender,
 			recipient: block.recipient,
@@ -174,7 +176,7 @@ function projectRecord(
 				truncated = true;
 				break body;
 			}
-			lines.push({ kind: "body", text: `  ${wrappedLine}` });
+			lines.push({ kind: "body", text: `  ${wrappedLine}`, observationId: record.observationId });
 		}
 	}
 	if (truncated && maxRows > 1) {
@@ -201,8 +203,8 @@ export function getIrcSidebarSemanticProjection(
 	const newestFirstBlocks: SemanticLine[][] = [];
 	let renderedRows = 0;
 	let renderedSourceUtf8Bytes = 0;
-	let omittedOlderRecords = false;
 	const records = ledger.getSidebarRecords();
+	let omittedOlderRecords = (records[0]?.sequence ?? 0) > 0;
 	for (let index = records.length - 1; index >= 0; index--) {
 		if (__ircSidebarPerfCounters.enabled) __ircSidebarPerfCounters.recordsVisited++;
 		const separatorRows = newestFirstBlocks.length > 0 ? 1 : 0;
@@ -219,7 +221,7 @@ export function getIrcSidebarSemanticProjection(
 		renderedSourceUtf8Bytes += projected.sourceUtf8Bytes;
 		if (__ircSidebarPerfCounters.enabled) __ircSidebarPerfCounters.sourceBytes += projected.sourceUtf8Bytes;
 		if (projected.truncated) {
-			omittedOlderRecords = index > 0;
+			omittedOlderRecords ||= index > 0;
 			break;
 		}
 	}

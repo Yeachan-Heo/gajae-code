@@ -11,10 +11,19 @@ GJC detail pins the owned child handle, displays host state and cwd above the
 shared transcript, and enables steering only for a confirmed in-flight turn.
 Loading, lost authority and delivery uncertainty use explicit status text.
 Escape leaves the hosted composer, then detail, then roster. A missing
-target stays unavailable until explicit navigation. Jobs and IRC are unchanged.
+target stays unavailable until explicit navigation.
+The hub opens on the roster even without children. Its single tab line uses
+accent and brackets for active focus, plain labels and counts for inactive tabs;
+trim hints before names at narrow widths. Tab/Right and Shift+Tab/Left move
+between Sessions, Jobs and IRC without resetting detail or scroll anchors.
+Input and local No-first confirmations take precedence. Escape or the observer
+binding backs out one level at a time. Only entering Jobs acknowledges failures;
+the list keeps delivery errors. IRC scrolls bounded retained observations, marks
+only visible bodies read and distinguishes empty history from omitted content.
+All transitions are immediate within one overlay, without replacing the editor.
 Within the observer, `s` opens a bounded roster including Main Session, arrows or
 j/k select, and Enter focuses. Main Session or roster Escape returns to the untouched
-main editor while background work continues. Existing bracket/arrow cycling
+main editor while background work continues. Existing bracket cycling
 remains available. Transcript rows follow live assistant and tool updates.
 
 `i` opens a single-line steer composer for the named child. Input owns navigation

@@ -2546,7 +2546,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	}
 
 	showSessionObserver(): void {
-		this.#selectorController.showSessionObserver(this.#observerRegistry);
+		this.#selectorController.showSessionObserver(this.#observerRegistry, this.#jobsObserver);
 	}
 
 	showSessionsDashboard(): void {
@@ -2662,7 +2662,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			this.showStatus("Background jobs are unavailable in this session");
 			return;
 		}
-		this.#selectorController.showJobsOverlay(this.#jobsObserver);
+		this.#selectorController.showSessionObserver(this.#observerRegistry, this.#jobsObserver, "Jobs");
 	}
 
 	showTasksPane(): void {
