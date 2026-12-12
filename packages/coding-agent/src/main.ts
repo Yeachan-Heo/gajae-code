@@ -2500,7 +2500,7 @@ export async function runRootCommand(
 	const authStorage = await logger.time("discoverModels", () =>
 		(deps.discoverAuthStorage ?? discoverAuthStorage)(agentDir, startupAuthConfig),
 	);
-	const modelRegistry = new ModelRegistry(authStorage);
+	const modelRegistry = new ModelRegistry(authStorage, path.join(agentDir, "models.yml"));
 
 	if (parsedArgs.version) {
 		process.stdout.write(`${VERSION}\n`);
