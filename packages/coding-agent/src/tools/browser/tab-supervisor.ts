@@ -12,7 +12,13 @@ import {
 	peekDeadTabRecovery,
 	registerDeadTabRecovery,
 } from "./dead-tab-recovery";
-import { type BrowserHandle, type BrowserKindTag, holdBrowser, releaseBrowser } from "./registry";
+import {
+	type BrowserHandle,
+	type BrowserKindTag,
+	holdBrowser,
+	releaseBrowser,
+	terminateReleasedHeadlessBrowser,
+} from "./registry";
 import type {
 	ReadyInfo,
 	RunErrorPayload,
@@ -112,6 +118,52 @@ export interface ReleaseTabOptions {
 }
 
 const tabs = new Map<string, TabSession>();
+const browserReleases = new WeakMap<TabSession, Promise<void>>();
+const pendingBrowserReleases = new Set<TabSession>();
+interface BrowserLease {
+	browser: BrowserHandle;
+	ownerId: string | undefined;
+	controller: AbortController;
+	release?: Promise<void>;
+}
+const browserLeases = new Set<BrowserLease>();
+
+function releaseBrowserLease(hold: BrowserLease): Promise<void> {
+	hold.release ??= releaseBrowser(hold.browser, { kill: false });
+	return hold.release;
+}
+
+function releaseTabBrowser(tab: TabSession, kill: boolean): Promise<void> {
+	const existing = browserReleases.get(tab);
+	if (existing) return existing;
+	const releasing = releaseBrowser(tab.browser, { kill });
+	browserReleases.set(tab, releasing);
+	if (tab.ownerId) pendingBrowserReleases.add(tab);
+	void releasing.finally(() => pendingBrowserReleases.delete(tab)).catch(() => {});
+	return releasing;
+}
+
+/** Runs synchronously before the session disposal deadline is published. */
+export function expireBrowserReleaseForOwner(ownerId: string | null | undefined): void {
+	if (!ownerId) return;
+	const owned = new Set([...tabs.values(), ...pendingBrowserReleases]);
+	const releasedBrowsers = new Set<BrowserHandle>();
+	for (const hold of browserLeases) {
+		if (hold.ownerId !== ownerId) continue;
+		hold.controller.abort(new ToolError("Browser owner disposal deadline exceeded"));
+		void releaseBrowserLease(hold).catch(() => {});
+		browserLeases.delete(hold);
+		releasedBrowsers.add(hold.browser);
+	}
+	for (const tab of owned) {
+		if (tab.ownerId !== ownerId) continue;
+		// Claim the reference even if worker teardown has not reached browser release yet.
+		void releaseTabBrowser(tab, false).catch(() => {});
+		pendingBrowserReleases.delete(tab);
+		releasedBrowsers.add(tab.browser);
+	}
+	for (const browser of releasedBrowsers) terminateReleasedHeadlessBrowser(browser);
+}
 const recoveringTabs = new Map<string, { ownerId: string | undefined; promise: Promise<TabSession> }>();
 let afterWorkerInitializationForTest: ((name: string) => void) | undefined;
 let workerFactoryForTest: (() => Promise<WorkerHandle>) | undefined;
@@ -186,15 +238,26 @@ export function getTab(name: string): TabSession | undefined {
 function beginRelease(tab: TabSession): boolean {
 	if (tab.releasing) return false;
 	tab.releasing = true;
+	if (tab.ownerId) pendingBrowserReleases.add(tab);
 	return true;
 }
 
-async function withTemporaryBrowserHold<T>(browser: BrowserHandle, work: () => Promise<T>): Promise<T> {
+async function withTemporaryBrowserHold<T>(
+	browser: BrowserHandle,
+	work: (signal: AbortSignal) => Promise<T>,
+	ownerId?: string,
+): Promise<T> {
 	holdBrowser(browser);
+	const hold: BrowserLease = { browser, ownerId, controller: new AbortController() };
+	browserLeases.add(hold);
 	try {
-		return await work();
+		return await work(hold.controller.signal);
 	} finally {
-		await releaseBrowser(browser, { kill: false });
+		try {
+			await releaseBrowserLease(hold);
+		} finally {
+			browserLeases.delete(hold);
+		}
 	}
 }
 
@@ -322,10 +385,45 @@ export async function acquireTab(
 	browser: BrowserHandle,
 	opts: AcquireTabOptions,
 ): Promise<AcquireTabResult> {
+	opts.signal?.throwIfAborted();
+	// Reserve before the first await, including replacement teardown and payload creation.
+	// The same owner-scoped lease is transferred to the tab without a refcount gap.
+	holdBrowser(browser);
+	const hold: BrowserLease = { browser, ownerId: opts.ownerId, controller: new AbortController() };
+	browserLeases.add(hold);
+	let transferred = false;
+	try {
+		return await acquireTabWithLease(
+			name,
+			browser,
+			{
+				...opts,
+				signal: opts.signal ? AbortSignal.any([opts.signal, hold.controller.signal]) : hold.controller.signal,
+			},
+			() => {
+				transferred = true;
+				browserLeases.delete(hold);
+			},
+		);
+	} finally {
+		try {
+			if (!transferred) await releaseBrowserLease(hold);
+		} finally {
+			browserLeases.delete(hold);
+		}
+	}
+}
+
+async function acquireTabWithLease(
+	name: string,
+	browser: BrowserHandle,
+	opts: AcquireTabOptions,
+	transferLease: () => void,
+): Promise<AcquireTabResult> {
+	opts.signal?.throwIfAborted();
 	const existing = tabs.get(name);
 	if (opts.requireVacantName && existing)
 		throw new ToolError(`Tab ${JSON.stringify(name)} was replaced during recovery.`);
-	let replacementHold = false;
 	if (existing) {
 		if (existing.browser === browser && existing.state === "alive") {
 			if (opts.dialogs !== undefined && opts.dialogs !== existing.dialogPolicy) {
@@ -346,37 +444,21 @@ export async function acquireTab(
 				return { tab: tabs.get(name)!, created: false };
 			}
 		} else {
-			if (existing.browser === browser) {
-				holdBrowser(browser);
-				replacementHold = true;
-			}
-			try {
-				await releaseTab(name, { kill: false });
-			} catch (error) {
-				if (replacementHold) await releaseBrowser(browser, { kill: false });
-				throw error;
-			}
+			await releaseTab(name, { kill: false });
 		}
 	}
 
-	let initPayload: WorkerInitPayload;
-	try {
-		initPayload = await buildInitPayload(browser, opts);
-	} catch (error) {
-		if (replacementHold) await releaseBrowser(browser, { kill: false });
-		throw error;
-	}
+	opts.signal?.throwIfAborted();
+	const initPayload = await buildInitPayload(browser, opts);
+	opts.signal?.throwIfAborted();
 	let worker: WorkerHandle;
 	try {
 		worker = await spawnAcquireWorker();
 	} catch {
-		if (replacementHold) await releaseBrowser(browser, { kill: false });
-		else if (browser.refCount === 0) await releaseBrowser(browser, { kill: false });
 		throw startupError("spawn");
 	}
 	let registeredTab: TabSession | undefined;
 	let startupFailure: Error | undefined;
-	let browserHeld = false;
 	const observeFailure = (error: Error): void => {
 		if (registeredTab) markTabDead(registeredTab, error);
 		else startupFailure ??= error;
@@ -389,17 +471,12 @@ export async function acquireTab(
 	try {
 		const info = await initializeAcquireWorker(worker, initPayload, opts.timeoutMs + GRACE_MS);
 		afterWorkerInitializationForTest?.(name);
+		// Observe queued worker-close notifications before transferring the startup lease.
+		await Promise.resolve();
+		opts.signal?.throwIfAborted();
 		if (startupFailure) throw startupFailure;
 		if (opts.requireVacantName && tabs.has(name))
 			throw new ToolError(`Tab ${JSON.stringify(name)} was replaced during recovery.`);
-
-		holdBrowser(browser);
-		browserHeld = true;
-		if (replacementHold) {
-			await releaseBrowser(browser, { kill: false });
-			replacementHold = false;
-		}
-		if (startupFailure) throw startupFailure;
 
 		const tab: TabSession = {
 			name,
@@ -418,15 +495,13 @@ export async function acquireTab(
 		registeredTab = tab;
 		worker.onMessage(msg => handleTabMessage(tab, msg));
 		tabs.set(name, tab);
+		transferLease();
 		return { tab, created: true };
 	} catch (error) {
 		unlistenLifetimeMessages();
 		unlistenLifetimeErrors();
 		unlistenLifetimeClose();
 		await worker.terminate().catch(() => undefined);
-		if (browserHeld) await releaseBrowser(browser, { kill: false });
-		if (replacementHold) await releaseBrowser(browser, { kill: false });
-		else if (!browserHeld && browser.refCount === 0) await releaseBrowser(browser, { kill: false });
 		throw error;
 	}
 }
@@ -508,23 +583,28 @@ async function recoverDeadTab(name: string, session: ToolSession | undefined): P
 		await releaseDeadTabForRecovery(name, descriptor.tab, ownerId);
 		return undefined;
 	}
-	const recovery = withTemporaryBrowserHold(descriptor.browser, async (): Promise<TabSession> => {
-		if (!(await releaseDeadTabForRecovery(name, descriptor.tab, ownerId, true))) {
-			throw new ToolError(`Tab ${JSON.stringify(name)} is not alive. Reopen it.`);
-		}
-		try {
-			return (
-				await acquireTab(name, descriptor.browser, {
-					...descriptor.opts,
-					recoveryTargetId: descriptor.tab.targetId,
-					requireVacantName: true,
-				})
-			).tab;
-		} catch (error) {
-			if (descriptor.tab.kindTag === "headless") await closeOrphanTarget(descriptor.tab).catch(() => undefined);
-			throw error;
-		}
-	});
+	const recovery = withTemporaryBrowserHold(
+		descriptor.browser,
+		async (signal): Promise<TabSession> => {
+			if (!(await releaseDeadTabForRecovery(name, descriptor.tab, ownerId, true))) {
+				throw new ToolError(`Tab ${JSON.stringify(name)} is not alive. Reopen it.`);
+			}
+			try {
+				return (
+					await acquireTab(name, descriptor.browser, {
+						...descriptor.opts,
+						signal,
+						recoveryTargetId: descriptor.tab.targetId,
+						requireVacantName: true,
+					})
+				).tab;
+			} catch (error) {
+				if (descriptor.tab.kindTag === "headless") await closeOrphanTarget(descriptor.tab).catch(() => undefined);
+				throw error;
+			}
+		},
+		ownerId,
+	);
 	recoveringTabs.set(name, { ownerId, promise: recovery });
 	try {
 		return await recovery;
@@ -610,7 +690,7 @@ async function releaseClaimedTab(
 		}
 	} finally {
 		await awaitWithinBudget(
-			Promise.resolve().then(() => releaseBrowser(tab.browser, { kill: opts.kill ?? false })),
+			Promise.resolve().then(() => releaseTabBrowser(tab, opts.kill ?? false)),
 			remainingBudget(deadlineAt),
 			"releaseBrowser",
 		);
@@ -797,7 +877,7 @@ async function forceKillTab(name: string, reason: string): Promise<void> {
 		await tab.worker.terminate().catch(() => undefined);
 		if (tab.kindTag === "headless") await closeOrphanTarget(tab).catch(() => undefined);
 	} finally {
-		await releaseBrowser(tab.browser, { kill: false }).catch(() => undefined);
+		await releaseTabBrowser(tab, false).catch(() => undefined);
 		if (tabs.get(name) === tab) tabs.delete(name);
 	}
 }

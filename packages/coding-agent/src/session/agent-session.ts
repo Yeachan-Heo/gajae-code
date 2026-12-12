@@ -506,7 +506,7 @@ import {
 	notifyWorkflowGateEmitterChanged,
 } from "../tools/ask-answer-registry";
 import { assertEditableFile } from "../tools/auto-generated-guard";
-import { releaseTabsForOwner } from "../tools/browser/tab-supervisor";
+import { expireBrowserReleaseForOwner, releaseTabsForOwner } from "../tools/browser/tab-supervisor";
 import type { CheckpointState } from "../tools/checkpoint";
 import { githubPermissionIntent } from "../tools/github-side-effect";
 import { outputMeta, wrapToolWithMetaNotice } from "../tools/output-meta";
@@ -13532,7 +13532,10 @@ export class AgentSession {
 			this.#sessionShutdownReason = options.sessionShutdownReason;
 			this.#disposeDeadline = Date.now() + this.#disposeTimeoutMs;
 			this.#disposeDeadlineExpired = Promise.withResolvers<void>();
-			this.#disposeDeadlineTimer = setTimeout(() => this.#disposeDeadlineExpired?.resolve(), this.#disposeTimeoutMs);
+			this.#disposeDeadlineTimer = setTimeout(() => {
+				expireBrowserReleaseForOwner(this.sessionManager.getSessionId());
+				this.#disposeDeadlineExpired?.resolve();
+			}, this.#disposeTimeoutMs);
 			this.#disposeDeadlineTimer.unref?.();
 			this.#abortAdmissionEpoch++;
 			this.#isDisposed = true;
@@ -13589,6 +13592,7 @@ export class AgentSession {
 		const teardown = this.#disposeRunPromise;
 		const deadlineExpired = this.#disposeDeadlineExpired;
 		if (!deadlineExpired || Date.now() >= this.#disposeDeadline) {
+			expireBrowserReleaseForOwner(this.sessionManager.getSessionId());
 			return Promise.reject(new SessionDisposalIncompleteError(this.#disposeActiveStepLabel));
 		}
 		const boundedTeardown = Promise.race([
@@ -13615,6 +13619,11 @@ export class AgentSession {
 	setDisposeTimeoutForTests(timeoutMs: number): void {
 		if (this.#disposeRunPromise) throw new Error("Cannot change the disposal timeout after disposal has started.");
 		this.#disposeTimeoutMs = Math.max(0, timeoutMs);
+	}
+
+	/** Get the SDK command context for testing SDK extension behavior. */
+	getSdkCommandContextForTests(): ExtensionCommandContext {
+		return this.#createCommandContext();
 	}
 
 	/** Bind coordinator runtime-state persistence to this session in tests. */
@@ -13825,7 +13834,9 @@ export class AgentSession {
 		}
 		await awaitDisposeStep("LSP shutdown", shutdownAllLspClients());
 		// F13: release only THIS session's browser tabs on dispose (kill:false → remote
-		// browsers disconnect, headless close gracefully). Scoped by the session id the
+		// browsers disconnect, headless close gracefully until the disposal deadline).
+		// The deadline callback synchronously terminates final-reference owned headless
+		// processes before publishing the timeout. Scoped by the session id the
 		// browser tool tagged tabs with, so other live sessions' tabs are untouched.
 		// No-op when this session opened no tabs. Failure is logged, not thrown.
 		this.#unregisterResourceGc?.();
@@ -13848,7 +13859,11 @@ export class AgentSession {
 		this.#unregisterMovePublicationListener = undefined;
 		this.#unregisterAfterMoveListener?.();
 		this.#unregisterAfterMoveListener = undefined;
-		await awaitDisposeStep("browser tab release", releaseTabsForOwner(this.sessionManager.getSessionId()), true);
+		await awaitDisposeStep(
+			"browser tab release",
+			releaseTabsForOwner(this.sessionManager.getSessionId(), { deadlineAt: this.#disposeDeadline }),
+			true,
+		);
 		const pythonExecutionsSettled = await awaitDisposeStep(
 			"Python execution preparation",
 			this.#prepareEvalExecutionsForDispose(),
@@ -19626,9 +19641,25 @@ export class AgentSession {
 				"getExtensions",
 			],
 			clearContext: () => this.clearContext(),
-			shutdown: () => {
-				void this.dispose();
-				process.exit(0);
+			shutdown: async () => {
+				const deadline = Promise.withResolvers<never>();
+				const timer = setTimeout(() => {
+					expireBrowserReleaseForOwner(this.sessionManager.getSessionId());
+					deadline.reject(new Error("SDK shutdown deadline exceeded"));
+				}, SIGNAL_TEARDOWN_TIMEOUT_MS);
+				try {
+					// Bound even admission work that runs before dispose's internal deadline.
+					await Promise.race([this.dispose(), deadline.promise]);
+				} catch (error) {
+					if (!isSessionDisposalIncompleteError(error)) {
+						logger.warn("SDK shutdown: session disposal failed", { error: String(error) });
+					}
+					// SessionDisposalIncompleteError is expected and logged during dispose.
+					// Proceed with process exit regardless.
+				} finally {
+					clearTimeout(timer);
+					process.exit(0);
+				}
 			},
 			hasQueuedMessages: () => this.queuedMessageCount > 0,
 			getContextUsage: () => this.getContextUsage(),
