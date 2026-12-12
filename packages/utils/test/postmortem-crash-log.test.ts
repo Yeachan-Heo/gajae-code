@@ -405,6 +405,40 @@ describe("recordFatalCrash", () => {
 		expect(contents).toContain("SDK startup did not complete before readiness cutoff.");
 	});
 
+	for (const payloadIsMessage of [false, true]) {
+		it(`masks a PEM split across reason and stderr${payloadIsMessage ? " used as the message" : " context"}`, () => {
+			const target = tempCrashLog();
+			const sentinel = "SYNTHETIC_SPLIT_PEM_BODY";
+			let reasonReads = 0;
+			let stderrReads = 0;
+			const throwable = {
+				...(payloadIsMessage ? {} : { message: "split key fixture" }),
+				get reason() {
+					reasonReads++;
+					return "-----BEGIN RSA PRIVATE KEY-----";
+				},
+				get stderr() {
+					stderrReads++;
+					return `${sentinel}\n${"A".repeat(5000)}\n-----END RSA PRIVATE KEY-----\nordinary diagnostic`;
+				},
+				phase: "startup",
+			};
+
+			expect(recordFatalCrash("Uncaught Exception", throwable, { path: target })).toBe(target);
+			const contents = fs.readFileSync(target, "utf8");
+
+			expect(reasonReads).toBe(1);
+			expect(stderrReads).toBe(1);
+			expect(contents).not.toContain(sentinel);
+			expect(contents).not.toContain("A".repeat(64));
+			expect(contents).not.toContain("PRIVATE KEY-----");
+			expect(contents).toContain('"reason":"«redacted-private-key»"');
+			expect(contents).toContain('"stderr":"«redacted-private-key»\\nordinary diagnostic"');
+			expect(contents).toContain('"phase":"startup"');
+			expect(contents).toContain(payloadIsMessage ? 'Error: {"reason":' : "Error: split key fixture");
+		});
+	}
+
 	it("masks a PEM body in an oversized object that serves as the message", () => {
 		const target = tempCrashLog();
 		const sentinel = "PEM_BODY_SENTINEL";
@@ -1764,6 +1798,21 @@ describe("fatal handler process fixtures", () => {
 		const contents = fs.readFileSync(crashLog, "utf8");
 		expect(contents).toContain("[Uncaught Exception]");
 		expect(contents).toContain("spawned uncaught boom");
+	});
+
+	it("masks split context PEM material in both persisted and combined stderr diagnostics", () => {
+		const sentinel = "SYNTHETIC_FATAL_SPLIT_PEM_BODY";
+		const { exitCode, stderr, crashLog } = runFatalFixture(
+			`throw { reason: "-----BEGIN PRIVATE KEY-----", stderr: ${JSON.stringify(`${sentinel}\n-----END PRIVATE KEY-----\nordinary diagnostic`)} };`,
+		);
+		expect(exitCode).toBe(1);
+		for (const diagnostic of [stderr, fs.readFileSync(crashLog, "utf8")]) {
+			expect(diagnostic).not.toContain(sentinel);
+			expect(diagnostic).not.toContain("PRIVATE KEY-----");
+			expect(diagnostic).toContain("«redacted-private-key»");
+			expect(diagnostic).toContain("ordinary diagnostic");
+		}
+		expect(stderr).toContain("crash recorded at");
 	});
 
 	it("persists an unhandled rejection to the crash log before exiting 1", () => {

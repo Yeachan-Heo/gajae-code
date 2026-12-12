@@ -26,10 +26,15 @@ import {
 import type { CrashProvenance } from "./crash-journal";
 import { appendCrashEvent, appendFatalCrashEvent, detectCrashProvenance } from "./crash-journal";
 import {
+	applyRedactions,
+	asOriginalText,
+	collectCrashRedactionRanges,
+	findPrivateKeySpans,
+	findUnpairedPrivateKeySpans,
 	type MaskedCrashText,
 	maskStructured,
+	PRIVATE_KEY_REDACTION_MARKER,
 	redactCrashSecrets,
-	redactCrashSecretsForPreview,
 } from "./crash-redaction";
 import { getCrashEventsPath, getCrashLogPath, getHandledErrorEventsPath, getHandledErrorLogPath } from "./dirs";
 import { isDesignedError } from "./error-classification";
@@ -271,9 +276,7 @@ type FieldRead =
 	| { readonly kind: "value"; readonly value: unknown };
 
 interface CapturedPayload {
-	/** Complete raw fields, each bounded; identity and message text for the record. */
-	readonly serialized: string;
-	/** The same fields masked in full and then cut to the preview bound; the printed payload. */
+	/** Fields masked in full and then cut to the preview bound; the printed payload. */
 	readonly masked: string;
 }
 
@@ -311,50 +314,28 @@ function boundedJsonString(value: string): string {
 }
 
 /**
- * Serializes one already-captured diagnostic value twice: the bounded raw text the record keeps
- * for identity, and the printed preview. The preview's field text is classified in full once and
- * then cut, because a cut made first can drop the `@` that ends a URL's userinfo or the footer of
- * a private-key block, leaving bytes no detector can recognize. The masked text is never fed back
- * into a detector; the record's header and stack are classified separately at format time.
+ * Capture complete text once, before masking or bounding. Keep strings separate from serialized
+ * objects so masking happens before their JSON quoting and preview bounds are applied.
  */
-function serializeCapturedValue(value: unknown): { serialized: string; masked: string } {
-	if (value === undefined) return capturedStringField(UNDEFINED_FIELD);
-	if (typeof value === "string") return capturedStringField(value);
+function serializeCapturedValue(value: unknown): { text: string; isString: boolean } {
+	if (value === undefined) return { text: UNDEFINED_FIELD, isString: true };
+	if (typeof value === "string") return { text: value, isString: true };
 
 	try {
 		const serialized = JSON.stringify(value);
-		if (typeof serialized !== "string") return capturedStringField(String(value));
-		return capturedSerializedField(serialized);
+		if (typeof serialized !== "string") return { text: String(value), isString: true };
+		return { text: serialized, isString: false };
 	} catch {
 		try {
-			return capturedStringField(String(value));
+			return { text: String(value), isString: true };
 		} catch {
-			return capturedStringField(UNREADABLE_FIELD);
+			return { text: UNREADABLE_FIELD, isString: true };
 		}
 	}
 }
 
-/** A field whose value is a string: both forms are JSON string literals. */
-function capturedStringField(value: string): { serialized: string; masked: string } {
-	return { serialized: boundedJsonString(value), masked: boundedJsonString(maskCompleteFieldText(value)) };
-}
-
-/** A field already serialized as JSON text: both forms keep the same representation. */
-function capturedSerializedField(serialized: string): { serialized: string; masked: string } {
-	return { serialized: boundedSerialized(serialized), masked: boundedSerialized(maskCompleteFieldText(serialized)) };
-}
-
 function boundedSerialized(text: string): string {
 	return Buffer.byteLength(text, "utf8") <= CRASH_CONTEXT_FIELD_MAX_BYTES ? text : boundedJsonString(text);
-}
-
-/**
- * Mask one complete field text in the single classification pass. An opener with no footer is
- * detected on this original text and replaced only up to the body it owns, so a preview never
- * rescans its own masked output and never deletes a sibling after the block.
- */
-function maskCompleteFieldText(value: string): string {
-	return redactCrashSecretsForPreview(value);
 }
 
 /**
@@ -372,16 +353,34 @@ function capturePayload(reason: object): CapturedPayload | undefined {
 		return undefined;
 	}
 
-	const properties: string[] = [];
-	const maskedProperties: string[] = [];
+	const fields: { key: string; text: string; isString: boolean; start: number }[] = [];
+	let offset = 0;
 	for (const key of keys) {
 		if (!CRASH_CONTEXT_FIELDS.has(key)) continue;
 		const captured = serializeCapturedValue(capturedValue(readField(reason, key, true)));
-		properties.push(`${JSON.stringify(key)}:${captured.serialized}`);
-		maskedProperties.push(`${JSON.stringify(key)}:${captured.masked}`);
+		fields.push({ key, ...captured, start: offset });
+		offset += captured.text.length + 1;
 	}
-	if (properties.length === 0) return undefined;
-	return { serialized: `{${properties.join(",")}}`, masked: `{${maskedProperties.join(",")}}` };
+	if (fields.length === 0) return undefined;
+	// Detect paired keys before a field-local preview can erase their opener. Project the
+	// original spans back onto each field so split bodies are masked without losing JSON keys.
+	const privateKeys = findPrivateKeySpans(asOriginalText(fields.map(field => field.text).join("\n")));
+	const maskedProperties = fields.map(field => {
+		const original = asOriginalText(field.text);
+		const mappedKeys = privateKeys
+			.filter(span => span.start < field.start + field.text.length && span.end > field.start)
+			.map(span => ({
+				start: Math.max(0, span.start - field.start),
+				end: Math.min(field.text.length, span.end - field.start),
+			}));
+		const masked = applyRedactions(original, [
+			...collectCrashRedactionRanges(original, mappedKeys),
+			...findUnpairedPrivateKeySpans(original).map(span => ({ ...span, label: PRIVATE_KEY_REDACTION_MARKER })),
+		]);
+		const preview = field.isString ? boundedJsonString(masked) : boundedSerialized(masked);
+		return `${JSON.stringify(field.key)}:${preview}`;
+	});
+	return { masked: `{${maskedProperties.join(",")}}` };
 }
 
 function fieldText(field: FieldRead, fallback: string): string {
