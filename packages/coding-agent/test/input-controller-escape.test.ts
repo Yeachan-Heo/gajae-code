@@ -718,6 +718,28 @@ describe("pending model switch submissions (#8340)", () => {
 		}
 	});
 
+	it("withdrawal remaps both images around edited source text without rebinding the newer draft", async () => {
+		const h = await start();
+		const draft = { type: "image" as const, data: "draft", mimeType: "image/png" };
+		const first = { ...draft, data: "first" };
+		const second = { ...draft, data: "second" };
+		const sending = h.live.prompt('[image 1] source=edited and [image 2]\n[image 1] source="/tmp/[image 2].png"', {
+			images: [first, second],
+			streamingBehavior: "followUp",
+		});
+		h.ctx.pendingImages = [draft];
+		h.editor.setText("draft [image 1] [image 3]");
+		expect(h.controller.restoreLatestQueuedMessageToEditor()).toBe(1);
+		h.releaseTool.resolve();
+		await Promise.all([sending, h.first, h.selection]);
+		expect(h.editor.getText()).toBe(
+			'[image 2] source=edited and [image 4]\n[image 2] source="/tmp/[image 2].png"\n\ndraft [image 1] [image 3]',
+		);
+		expect(h.ctx.pendingImages.slice(0, 2)).toEqual([draft, first]);
+		expect(h.ctx.pendingImages[2]).toBeUndefined();
+		expect(h.ctx.pendingImages[3]).toEqual(second);
+	});
+
 	it("withdrawal leaves unresolved draft references empty and ignores numbers inside source paths", async () => {
 		const h = await start();
 		const image = { type: "image" as const, data: "withdrawn", mimeType: "image/png" };

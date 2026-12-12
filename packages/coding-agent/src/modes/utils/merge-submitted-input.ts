@@ -1,5 +1,5 @@
 import type { ImageContent } from "@gajae-code/ai/core";
-import { imageReferenceNumbers, locatePastedImageReferenceAroundCursor } from "../../utils/pasted-image-path";
+import { imageReferenceNumbers, imageReferenceSpans } from "../../utils/pasted-image-path";
 
 /** Prepend an unsent submission without rebinding either draft's image references. */
 export function mergeSubmittedInput(
@@ -16,20 +16,18 @@ export function mergeSubmittedInput(
 		slots.push(merged.push(image));
 	}
 	// Composer submissions pack images in distinct reference order, not placeholder-number order.
-	const references = [...new Set(imageReferenceNumbers(input.text))];
-	const remapped = new Map(references.slice(0, images.length).map((number, index) => [number, slots[index]]));
-	const text = input.text
-		.split("\n")
-		.map(line =>
-			line.replace(/\[image ([1-9]\d*)\]/g, (match, number: string, index: number) => {
-				// A placeholder-looking token inside a source path must remain literal path text.
-				const reference = locatePastedImageReferenceAroundCursor(line, index + match.length);
-				const replacement = reference && remapped.get(Number(number));
-				return replacement ? `[image ${replacement}]` : match;
-			}),
-		)
-		.join("\n");
-	const unreferenced = slots.slice(references.length).map(slot => `[image ${slot}]`);
+	const remapped = new Map<number, number>();
+	let text = "";
+	let cursor = 0;
+	for (const { imageIndex, start, end } of imageReferenceSpans(input.text)) {
+		const slot = remapped.get(imageIndex) ?? slots[remapped.size];
+		if (slot === undefined) continue;
+		remapped.set(imageIndex, slot);
+		text += `${input.text.slice(cursor, start)}[image ${slot}]`;
+		cursor = end;
+	}
+	text += input.text.slice(cursor);
+	const unreferenced = slots.slice(remapped.size).map(slot => `[image ${slot}]`);
 	return {
 		text: [text, ...unreferenced, current.text].filter(part => part.trim()).join("\n\n"),
 		images: merged,
