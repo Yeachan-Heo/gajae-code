@@ -8385,6 +8385,10 @@ export class SessionManager {
 	#persistError: Error | undefined;
 	#closeRetryOriginError: Error | undefined;
 	#persistErrorReported = false;
+	/** One-shot observer for the first persistence error (the operator-facing session surface). */
+	#persistErrorObserver: ((error: Error) => void) | undefined;
+	/** One-shot latch so the operator hears about the first lost-transcript cause only. */
+	#persistenceLossNotified = false;
 	/**
 	 * A prepared publication abandoned because the logical session changed under it. It is
 	 * deliberately not `#persistError`: the successor session stays writable, but close()
@@ -13529,6 +13533,36 @@ export class SessionManager {
 	getAppendIdentityMismatch(): ManagedAppendIdentityMismatchError | undefined {
 		return this.#persistError instanceof ManagedAppendIdentityMismatchError ? this.#persistError : undefined;
 	}
+
+	/**
+	 * Observe the first persistence error of this manager so the owning session can
+	 * warn the operator instead of silently running without a transcript. Replacing
+	 * the observer detaches the previous one. The owner must call the returned
+	 * disposer after its in-flight persistence and close have settled.
+	 */
+	setPersistErrorObserver(observer: ((error: Error) => void) | undefined): () => void {
+		this.#persistErrorObserver = observer;
+		return () => {
+			if (this.#persistErrorObserver === observer) this.#persistErrorObserver = undefined;
+		};
+	}
+	/**
+	 * The transcript can no longer take writes. The first problem of the manager's
+	 * lifetime is reported exactly once, whether it arrived as a recorded
+	 * persistence error or as a pre-write ownership loss (which leaves the
+	 * transcript untouched and is therefore not stored as `#persistError`).
+	 */
+	#notifyPersistErrorObserver(error: Error): void {
+		if (this.#persistenceLossNotified) return;
+		this.#persistenceLossNotified = true;
+		try {
+			this.#persistErrorObserver?.(error);
+		} catch (observerError) {
+			logger.warn("Session persistence error observer failed", {
+				error: observerError instanceof Error ? observerError.message : String(observerError),
+			});
+		}
+	}
 	#recordPersistError(err: unknown): Error {
 		const normalized = toError(err);
 		// Enforce's write gate refused the write before it wrote anything: not a persistence failure,
@@ -13544,6 +13578,7 @@ export class SessionManager {
 				error: normalized.message,
 				stack: normalized.stack,
 			});
+			this.#notifyPersistErrorObserver(normalized);
 		}
 		return normalized;
 	}
@@ -20516,7 +20551,10 @@ export class SessionManager {
 			if (sidecarTailCharge > 0) activeRuntime?.tailCache.release(sidecarTailCharge);
 			// The pre-write fence is an expected ownership loss, not an uncertain
 			// append. Preserve its type after rolling back the rejected entry.
-			if (error instanceof ManagedAppendIdentityMismatchError) throw error;
+			if (error instanceof ManagedAppendIdentityMismatchError) {
+				this.#notifyPersistErrorObserver(error);
+				throw error;
+			}
 			// So is enforce's write gate: another process holds the session, or its claim failed
 			// (nothing was written).
 			if (isOwnershipWriteRefusal(error)) throw error;
