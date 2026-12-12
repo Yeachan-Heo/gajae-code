@@ -319,6 +319,70 @@ describe("InputController skill command images", () => {
 		expect(editor.getText()).toBe("previous prompt");
 	});
 
+	for (const first of ["older", "newer"] as const) {
+		it(`keeps only the latest submitted image draft when the ${first} hook gate opens first`, async () => {
+			const hooks = [Promise.withResolvers<void>(), Promise.withResolvers<void>()] as const;
+			const submissions: Promise<void>[] = [];
+			let calls = 0;
+			const stub = createContext({
+				skillCommands,
+				pendingImages: [IMAGE],
+				realEditor: true,
+				compacting: true,
+				extensionRunner: {
+					hasHandlers: (event: string) => event === "input",
+					emitInput: vi.fn(async () => {
+						await hooks[calls++]?.promise;
+						return {};
+					}),
+				},
+			});
+			new InputController(stub.ctx).setupEditorSubmitHandler();
+			const submit = stub.editor.onSubmit;
+			if (!submit) throw new Error("expected an installed editor submit handler");
+			stub.editor.onSubmit = text => {
+				const pending = submit(text);
+				submissions.push(pending);
+				return pending;
+			};
+			const { editor } = stub.ctx;
+			editor.addToHistory("previous prompt");
+			const history = vi.spyOn(editor, "addToHistory");
+			editor.setText("older [image 1]");
+			editor.handleInput("\r");
+			const images = [OTHER_IMAGE];
+			stub.ctx.pendingImages = images;
+			editor.setText("newer [image 1]");
+			editor.handleInput("\r");
+			// Same-session hooks are serialized: B has submitted but still waits behind A.
+			expect(calls).toBe(1);
+			// Simulate Enter's deferred attachment cleanup before either refusal.
+			stub.ctx.pendingImages = [];
+			expect(editor.getText()).toBe("");
+			if (first === "newer") hooks[1].resolve();
+			hooks[0].resolve();
+			await submissions[0];
+			if (first === "older") {
+				expect(editor.getText()).toBe("");
+				expect(stub.ctx.pendingImages).toEqual([]);
+				hooks[1].resolve();
+			}
+			await submissions[1];
+			expect(editor.getText()).toBe("newer [image 1]");
+			expect(stub.ctx.pendingImages).toBe(images);
+			expect(history).not.toHaveBeenCalled();
+			expect(stub.ctx.queueCompactionMessage).not.toHaveBeenCalled();
+			Object.assign(stub.ctx.session, { isCompacting: false, isStreaming: true });
+			editor.handleInput("\r");
+			await submissions[2];
+			expect(stub.prompts).toEqual([{ text: "newer [image 1]", options: expect.objectContaining({ images }) }]);
+			editor.handleInput("\x1b[A");
+			expect(editor.getText()).toBe("newer [image 1]");
+			editor.handleInput("\x1b[A");
+			expect(editor.getText()).toBe("previous prompt");
+		});
+	}
+
 	it("restores the original compaction-refused draft after an input extension and attachment cleanup", async () => {
 		const draft = "inspect [image 1]";
 		const images = [IMAGE];

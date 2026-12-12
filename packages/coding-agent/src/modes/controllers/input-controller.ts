@@ -380,6 +380,8 @@ export class InputController {
 	#globalInterruptUnsubscribe: (() => void) | undefined;
 	#oauthCopyUnsubscribe: (() => void) | undefined;
 	#draftClearEscapeText: string | undefined;
+	// A second Enter empties the editor again. Keep its claim even after its hook finishes.
+	#latestSubmission = new WeakMap<ComposerSubmissionOptions["editor"], symbol>();
 	/**
 	 * The drafts Alt+Enter submissions are awaiting input extensions for, one per session. The draft
 	 * stays in the editor during that wait, so Enter reaches `submitText` with the same text; the
@@ -1127,6 +1129,8 @@ export class InputController {
 			this.ctx.showStatus("The queued follow-up is still being prepared.");
 			return;
 		}
+		const submission = text && this.#canModifyComposer(composer) ? Symbol() : undefined;
+		if (submission) this.#latestSubmission.set(composer.editor, submission);
 		const submittedBashMode = this.ctx.isBashMode;
 		const submittedBashNoContext = this.ctx.isBashNoContext;
 		if ((!isSettingsInitialized() || settings.get("emojiAutocomplete")) && text) text = expandEmoticons(text);
@@ -1346,7 +1350,10 @@ export class InputController {
 				// Enter already emptied the editor. The compaction queue cannot carry images,
 				// so return the original draft, not an extension rewrite that would run twice.
 				// Keep it out of text-only history: after discard, a new paste can reuse the same image slot.
-				if (!this.#handBackDraft(draftText, pendingImages, composer)) {
+				if (
+					this.#latestSubmission.get(composer.editor) !== submission ||
+					!this.#handBackDraft(draftText, pendingImages, composer)
+				) {
 					this.ctx.showStatus("Compaction in progress. Image prompt not queued or restored; newer draft kept.");
 					return;
 				}
