@@ -198,11 +198,16 @@ describe("autocomplete owns Escape before background work", () => {
 		}
 	}
 
-	for (const prefix of ["@", "#"]) {
+	for (const { prefix, undo } of [
+		{ prefix: "@", undo: undefined },
+		{ prefix: "#", undo: undefined },
+		{ prefix: "#", undo: "escape" },
+	] as const) {
 		for (const compacting of [false, true]) {
-			test(`${prefix} popup during ${compacting ? "compaction" : "streaming"}`, async () => {
+			test(`${prefix} popup during ${compacting ? "compaction" : "streaming"}${undo ? " with Esc bound to undo" : ""}`, async () => {
 				const h = createHarness();
 				try {
+					if (undo) setKeybindings(KeybindingsManager.inMemory({ "tui.editor.undo": undo }));
 					h.session.isStreaming = true;
 					h.session.isCompacting = compacting;
 					h.editor.setAutocompleteProvider(
