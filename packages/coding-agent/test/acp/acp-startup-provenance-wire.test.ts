@@ -10,21 +10,20 @@ import * as fsp from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import {
-	type AgentSideConnection,
-	type Client,
-	ClientSideConnection,
 	type CreateTerminalRequest,
 	type CreateTerminalResponse,
 	ndJsonStream,
 	type RequestPermissionRequest,
 	type RequestPermissionResponse,
-} from "@agentclientprotocol/sdk";
+} from "@agentclientprotocol/sdk/unstable";
 import packageJson from "../../package.json" with { type: "json" };
 import { AcpAgent } from "../../src/modes/acp/acp-agent";
+import type { AcpClientPeer } from "../../src/modes/acp/acp-connection";
 import { brokerProcessIncarnation, writeBrokerDiscovery } from "../../src/sdk/broker/discovery";
 import { startFixtureBrokerWithLeaseForTest } from "../../src/sdk/broker/ensure";
 import { SessionIndex } from "../../src/sdk/broker/session-index";
 import { buildChildEnv } from "../helpers/acp-child-env";
+import { type AcpTestClient, type AcpTestConnection, connectAcpClient } from "../helpers/acp-client";
 import {
 	cleanupFixtureRoots,
 	createFixtureRootCleanup,
@@ -33,7 +32,7 @@ import {
 	withFixtureBrokerEnvironment,
 } from "../helpers/fixture-broker-cleanup";
 
-class OracleClient implements Client {
+class OracleClient implements AcpTestClient {
 	async requestPermission(_params: RequestPermissionRequest): Promise<RequestPermissionResponse> {
 		return { outcome: { outcome: "selected", optionId: "allow_once" } };
 	}
@@ -106,7 +105,7 @@ afterEach(async () => {
 
 interface Oracle {
 	proc: AcpProc;
-	connection: ClientSideConnection;
+	connection: AcpTestConnection;
 	workspace: string;
 	stderrTail: () => string;
 	drainStderr: () => Promise<void>;
@@ -161,7 +160,7 @@ async function spawnOracle(): Promise<Oracle> {
 	})();
 	const oracle: Oracle = {
 		proc,
-		connection: new ClientSideConnection(() => new OracleClient(), ndJsonStream(subprocessInput(proc), proc.stdout)),
+		connection: connectAcpClient(new OracleClient(), ndJsonStream(subprocessInput(proc), proc.stdout)),
 		workspace,
 		stderrTail: () => stderr,
 		drainStderr: async () => {
@@ -309,7 +308,7 @@ describe("ACP startup-control provenance wire oracle", () => {
 				heartbeatAt: Date.now(),
 			});
 			const abort = new AbortController();
-			const agent = new AcpAgent({ signal: abort.signal } as unknown as AgentSideConnection, { agentDir });
+			const agent = new AcpAgent({ signal: abort.signal } as unknown as AcpClientPeer, { agentDir });
 			try {
 				const rejected = agent.newSession({ cwd: workspace, mcpServers: [] });
 				await expect(rejected).rejects.toMatchObject({ code: "unavailable" });

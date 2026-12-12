@@ -2,9 +2,10 @@ import { afterEach, expect, spyOn, test } from "bun:test";
 import { mkdir, mkdtemp, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import * as path from "node:path";
-import type { AgentSideConnection, SessionNotification } from "@agentclientprotocol/sdk";
+import type { SessionNotification } from "@agentclientprotocol/sdk/unstable";
 import packageJson from "../package.json" with { type: "json" };
 import { AcpAgent, acpPromptPayload, acpSkillInvocation } from "../src/modes/acp/acp-agent";
+import type { AcpClientPeer } from "../src/modes/acp/acp-connection";
 import { AcpSdkAdapter, acpMcpLaunchFailure } from "../src/sdk/acp";
 import { brokerProcessIncarnation, writeBrokerDiscovery } from "../src/sdk/broker/discovery";
 import { SessionIndex } from "../src/sdk/broker/session-index";
@@ -324,7 +325,7 @@ async function createEphemeralRouterFixture(
 			},
 			signal: controller.signal,
 			closed: Promise.withResolvers<void>().promise,
-		} as unknown as AgentSideConnection,
+		} as unknown as AcpClientPeer,
 		{
 			agentDir,
 			promptWatchdogClock: {
@@ -802,7 +803,7 @@ test("production ACP routes zero-session SDK globals through the broker adapter"
 	});
 
 	const abort = new AbortController();
-	const agent = new AcpAgent({ signal: abort.signal } as unknown as AgentSideConnection, { agentDir });
+	const agent = new AcpAgent({ signal: abort.signal } as unknown as AcpClientPeer, { agentDir });
 	const result = await agent.extMethod("_gjc/sdk/global", { operation: "session.list" });
 
 	expect(result).toMatchObject({ ok: true, result: { sessions: [] } });
@@ -838,7 +839,7 @@ test("production ACP drains session.list continuation pages before returning ses
 			: { ok: true, result: { sessions: [pageTwo] } },
 	);
 	const abort = new AbortController();
-	const agent = new AcpAgent({ signal: abort.signal } as unknown as AgentSideConnection, {
+	const agent = new AcpAgent({ signal: abort.signal } as unknown as AcpClientPeer, {
 		agentDir: fixture.agentDir,
 	});
 	try {
@@ -862,7 +863,7 @@ test("production ACP rejects an ok:false session.list continuation instead of re
 			: { ok: false, error: { code: "continuation_failed", message: "page two failed" } },
 	);
 	const abort = new AbortController();
-	const agent = new AcpAgent({ signal: abort.signal } as unknown as AgentSideConnection, {
+	const agent = new AcpAgent({ signal: abort.signal } as unknown as AcpClientPeer, {
 		agentDir: fixture.agentDir,
 	});
 	try {
@@ -882,7 +883,7 @@ test("production ACP rejects repeated session.list cursors without returning par
 		result: { sessions: [{ sessionId: "page" }], continuationCursor: "repeat" },
 	}));
 	const abort = new AbortController();
-	const agent = new AcpAgent({ signal: abort.signal } as unknown as AgentSideConnection, {
+	const agent = new AcpAgent({ signal: abort.signal } as unknown as AcpClientPeer, {
 		agentDir: fixture.agentDir,
 	});
 	try {
@@ -903,7 +904,7 @@ test("production ACP rejects malformed session.list continuation pages without p
 			: { ok: true, result: { sessions: "not-an-array" } },
 	);
 	const abort = new AbortController();
-	const agent = new AcpAgent({ signal: abort.signal } as unknown as AgentSideConnection, {
+	const agent = new AcpAgent({ signal: abort.signal } as unknown as AcpClientPeer, {
 		agentDir: fixture.agentDir,
 	});
 	try {
@@ -1381,7 +1382,7 @@ test("production ACP preserves lifecycle, turn, replay, and connection ownership
 			},
 			signal: controller.signal,
 			closed: Promise.withResolvers<void>().promise,
-		} as unknown as AgentSideConnection,
+		} as unknown as AcpClientPeer,
 		{ agentDir, startupOptions: { modelPreset: "codex-medium" } },
 	);
 	const initialized = await bounded(agent.initialize({ protocolVersion: 1, clientCapabilities: {} }), "initialize");
@@ -1978,7 +1979,7 @@ test("production ACP preserves lifecycle, turn, replay, and connection ownership
 	).rejects.toMatchObject({ code: "unsupported" });
 
 	const observerAbort = new AbortController();
-	const observer = new AcpAgent({ signal: observerAbort.signal } as unknown as AgentSideConnection, { agentDir });
+	const observer = new AcpAgent({ signal: observerAbort.signal } as unknown as AcpClientPeer, { agentDir });
 	await bounded(observer.listSessions({}), "observer list");
 	const brokerRequestCount = brokerRequests.length;
 	// Enumerating a session through `session/list` must not confer destructive
@@ -2015,7 +2016,7 @@ test("production ACP preserves lifecycle, turn, replay, and connection ownership
 			sessionUpdate: async (update: SessionNotification) => updates.push(update),
 			signal: discardAbort.signal,
 			closed: Promise.withResolvers<void>().promise,
-		} as unknown as AgentSideConnection,
+		} as unknown as AcpClientPeer,
 		{ agentDir },
 	);
 	await expect(
@@ -2030,7 +2031,7 @@ test("production ACP preserves lifecycle, turn, replay, and connection ownership
 			sessionUpdate: async (update: SessionNotification) => updates.push(update),
 			signal: legacyCapabilityAbort.signal,
 			closed: Promise.withResolvers<void>().promise,
-		} as unknown as AgentSideConnection,
+		} as unknown as AcpClientPeer,
 		{ agentDir },
 	);
 	const registrationsBeforeLegacyCapability = providerRegistrations.length;
@@ -2050,7 +2051,7 @@ test("production ACP preserves lifecycle, turn, replay, and connection ownership
 			sessionUpdate: async (update: SessionNotification) => updates.push(update),
 			signal: invalidCapabilityAbort.signal,
 			closed: Promise.withResolvers<void>().promise,
-		} as unknown as AgentSideConnection,
+		} as unknown as AcpClientPeer,
 		{ agentDir },
 	);
 	await expect(
@@ -2071,7 +2072,7 @@ test("production ACP preserves lifecycle, turn, replay, and connection ownership
 			sessionUpdate: async (update: SessionNotification) => updates.push(update),
 			signal: baseProviderAbort.signal,
 			closed: Promise.withResolvers<void>().promise,
-		} as unknown as AgentSideConnection,
+		} as unknown as AcpClientPeer,
 		{ agentDir },
 	);
 	const attached = await bounded(
@@ -2161,7 +2162,7 @@ test("production ACP preserves lifecycle, turn, replay, and connection ownership
 			sessionUpdate: async (update: SessionNotification) => updates.push(update),
 			signal: sdkReloadAbort.signal,
 			closed: Promise.withResolvers<void>().promise,
-		} as unknown as AgentSideConnection,
+		} as unknown as AcpClientPeer,
 		{ agentDir },
 	);
 	const sdkRegistrationsBeforeReload = providerRegistrations.length;
