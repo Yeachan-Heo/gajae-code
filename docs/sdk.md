@@ -340,6 +340,15 @@ integrations must not construct or persist them. Managed adapters use their
 opaque `SessionAttachment`, and process-isolated scripts use `gjc sdk session`;
 neither path receives transport credentials.
 
+### Session checkpoint (Q30)
+
+`Q30` / `session.checkpoint` captures the transcript and the event-stream position in
+one step, so a client can replay history and then subscribe without a gap. It returns
+`{ checkpointToken, checkpoint, revisionId, issuedAt, expiresAt }`. Pass the token back
+to Q30, or as `input.checkpointToken` to Q01 (`transcript.list`), where it cannot be
+combined with a `cursor`. Q30 itself accepts no cursor; issue a fresh checkpoint on
+reconnect. A host that cannot capture both atomically returns `unavailable`.
+
 ## Model catalog query (Q10)
 
 The SDK exposes the model catalog through the paged Q10 registry query. `Q10`,
@@ -447,7 +456,12 @@ models without provider-specific metadata:
 `config.patch` rejects `modelProfile.default` and the internal
 `modelProfile.ownership` record before writing any part of the patch. Use the
 profile-selection controls instead: the default projection and its versioned
-owner must be committed together, not patched independently.
+owner must be committed together, not patched independently. It rejects the whole
+patch in the same way for `session.ownership*` settings and for the notification
+binding fields `notifications.telegram.chatId`,
+`notifications.discord.{applicationId,guildId,parentChannelId}` and
+`notifications.slack.{workspaceId,channelId,authorizedUserId}`; change those through
+`gjc config set` or the provider setup commands.
 
 `config.patch` mutations are serialized through the same session admission
 boundary as profile activation and default-model selection, so a patch racing
@@ -545,7 +559,11 @@ or `unknown`. `admitted` means the host generated the submission's `commandId`
 and `turnId` but still runs its preflight (for example a pre-prompt compaction)
 and has not acknowledged it yet; a submission whose preflight is rejected or
 cancelled (including by the requester connection closing) then reports `failed`
-with `receiptState: "missing"`, meaning it never ran and was not recorded. Known records include `acceptedAt`; in-flight and terminal records add
+with `receiptState: "missing"`, meaning it never ran and was not recorded. A
+`model_not_selected` refusal is the exception: it leaves no record, and the same
+`clientRef` can be submitted again. When another process holds the session under
+enforced [session ownership](./session-ownership.md), a turn is refused with
+`live_session` and the holder's details. Known records include `acceptedAt`; in-flight and terminal records add
 `startedAt` and/or `terminalAt`; finalized records include `outcome`; failed records
 also include a bounded sanitized `error.code` and `error.message`. Cursors, partial
 generated-ID pairs, mixed selectors, and extra selector fields are rejected.
@@ -700,6 +718,16 @@ run and had nothing of its own to cancel; and
 `{ aborted: false, reason: "queue_terminal_unconfirmed" }` when a queued submission's
 terminal could not be confirmed. A caller must not treat an `aborted: false` result
 as cancellation of another prompt.
+
+`turn.abort` with `mode: "terminal"` records its outcome durably. It accepts only
+`mode`, `scope` and `operator`, and requires an envelope `idempotencyKey` of 1–128
+UTF-8 bytes; other fields or values return `invalid_input`. `scope: "turn"` (the
+default) stops the current turn and leaves its owned background work running, so that
+work's completion can resume the session. `scope: "owned"` also stops the owned work
+it can prove belongs to the turn. `operator: true` lets a local operator stop another
+connection's turn; it must arrive through the Broker and needs `confirm: true`. The
+result's `turn` is `stopped`, `no_active_turn`, `no_effect`, `no_store` or `uncertain`,
+and only `stopped` proves that the turn ended.
 
 `turn.abort_and_prompt` carries the same authority. When the requester does not own
 the active run (another connection's prompt, or a turn the host started itself, such
