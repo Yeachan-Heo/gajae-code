@@ -1054,10 +1054,13 @@ export function validateModelsConfig(config: ModelsConfig): void {
 	}
 }
 
-export const ModelsConfigFile = new ConfigFile<ModelsConfig>("models", ModelsConfigSchema).withValidation(
+// Importing the registry must not migrate the default agent directory during preflight.
+export const ModelsConfigFile = new ConfigFile<ModelsConfig>(
 	"models",
-	validateModelsConfig,
-);
+	ModelsConfigSchema,
+	undefined,
+	"on-load",
+).withValidation("models", validateModelsConfig);
 
 function parseModelsConfigSnapshot(snapshot: { path: string; text: string | null }): LoadResult<ModelsConfig> {
 	if (snapshot.text === null) return { status: "not-found" };
@@ -2401,6 +2404,12 @@ export interface ModelsConfigReloadCandidate {
 	finalize(): void;
 }
 
+export interface ModelRegistryDependencies extends ModelPresetRegistryDependencies {
+	readonlyModelsConfig?: boolean;
+	/** Static catalog reads only; this does not make refresh/auth/provider operations read-only. */
+	readModelCache?: typeof readModelCache;
+}
+
 interface ModelRegistryInternalOptions {
 	readonly configFile: ConfigFile<ModelsConfig>;
 	readonly configSource: LoadResult<ModelsConfig>;
@@ -2493,6 +2502,7 @@ export class ModelRegistry {
 	#loadedModelPresetRegistryManifestSha256: string | undefined;
 	#modelPresetRegistryAgentDir: string;
 	#modelPresetRegistryDependencies: Omit<ModelPresetRegistryDependencies, "agentDir">;
+	#readModelCache: typeof readModelCache;
 	#cancelModelPresetRegistryRefresh: (() => Promise<void>) | undefined;
 	#disposePromise: Promise<void> | undefined;
 	#unsubscribeAuthGeneration: (() => void) | undefined;
@@ -2540,7 +2550,7 @@ export class ModelRegistry {
 		readonly authStorage: AuthStorage,
 		modelsPath?: string,
 		registrySettings?: Pick<Settings, "get" | "getGlobal"> & Partial<Pick<Settings, "commitAtomicBatchWithCurrent">>,
-		modelPresetRegistryDependencies: ModelPresetRegistryDependencies = {},
+		modelPresetRegistryDependencies: ModelRegistryDependencies = {},
 		internalOptions?: ModelRegistryInternalOptions,
 	) {
 		this.#authStorageConfigOwner = internalOptions ? internalOptions.runtimeSource.#authStorageConfigOwner : {};
@@ -2556,7 +2566,12 @@ export class ModelRegistry {
 		// A relative models path is resolved once, here: a later cwd change must not move the file a
 		// reload, a profile write or the model cache reaches.
 		const resolvedModelsPath = modelsPath ? absoluteConfigPath(modelsPath) : undefined;
-		this.#modelsConfigFile = internalOptions?.configFile ?? ModelsConfigFile.relocate(resolvedModelsPath);
+		this.#modelsConfigFile =
+			internalOptions?.configFile ??
+			ModelsConfigFile.relocate(
+				resolvedModelsPath,
+				modelPresetRegistryDependencies.readonlyModelsConfig ? "readonly" : "eager",
+			);
 		this.#modelsConfigSource = internalOptions?.configSource;
 		this.#acceptedPresets = internalOptions?.acceptedPresets;
 		this.#stagedReloadCandidate = internalOptions !== undefined;
@@ -2565,7 +2580,14 @@ export class ModelRegistry {
 			: modelsPath && path.isAbsolute(modelsPath)
 				? path.dirname(modelsPath)
 				: configuredAgentDir;
-		const { agentDir: _agentDir, ...registryDependencies } = modelPresetRegistryDependencies;
+		const {
+			agentDir: _agentDir,
+			readModelCache: cacheReader,
+			readonlyModelsConfig: _readonlyModelsConfig,
+			...registryDependencies
+		} = modelPresetRegistryDependencies;
+		this.#readModelCache =
+			cacheReader ?? (internalOptions ? internalOptions.runtimeSource.#readModelCache : readModelCache);
 		this.#modelPresetRegistryDependencies = registryDependencies;
 		this.#cacheDbPath = resolvedModelsPath ? path.join(path.dirname(resolvedModelsPath), "models.db") : undefined;
 		if (internalOptions) {
@@ -3754,6 +3776,12 @@ export class ModelRegistry {
 		}
 		this.#providerActivity = activity;
 	}
+	/** A snapshot is not an exhaustive catalog for providers that can discover models at startup. */
+	mayDiscoverModels(provider?: string): boolean {
+		const discovery = this.#discoveryManager.providerIds();
+		if (!provider) return discovery.size > 0 || PROVIDER_DESCRIPTORS.length > 0;
+		return discovery.has(provider) || PROVIDER_DESCRIPTORS.some(descriptor => descriptor.providerId === provider);
+	}
 	/** Load built-in models, applying provider-level overrides only.
 	 *  Per-model overrides are applied later by #applyModelOverrides. */
 	#loadBuiltInModels(overrides: Map<string, ProviderOverride>): Model<Api>[] {
@@ -3956,7 +3984,12 @@ export class ModelRegistry {
 			if (configuredDiscoveryProviders.has(descriptor.providerId)) {
 				continue;
 			}
-			const cache = readModelCache<Api>(descriptor.providerId, 24 * 60 * 60 * 1000, Date.now, this.#cacheDbPath);
+			const cache = this.#readModelCache<Api>(
+				descriptor.providerId,
+				24 * 60 * 60 * 1000,
+				Date.now,
+				this.#cacheDbPath,
+			);
 			const expectedProvenance = fingerprintDescriptorDiscoveryProvenance(
 				descriptor.providerId,
 				authEvidence ?? this.#getProviderEvidenceGeneration(descriptor.providerId),
@@ -4013,12 +4046,22 @@ export class ModelRegistry {
 				expectedProvenance = undefined;
 			}
 			const models = publishDiscoveryState
-				? this.#discoveryManager.loadCached(providerConfig, this.#cacheDbPath, expectedProvenance)
+				? this.#discoveryManager.loadCached(
+						providerConfig,
+						this.#cacheDbPath,
+						expectedProvenance,
+						this.#readModelCache,
+					)
 				: this.#readCachedDiscoverableModels(providerConfig, expectedProvenance);
 			if (publishDiscoveryState) {
 				const cache =
 					effectiveConfig !== undefined
-						? readModelCache<Api>(effectiveConfig.provider, 24 * 60 * 60 * 1000, Date.now, this.#cacheDbPath)
+						? this.#readModelCache<Api>(
+								effectiveConfig.provider,
+								24 * 60 * 60 * 1000,
+								Date.now,
+								this.#cacheDbPath,
+							)
 						: null;
 				if (
 					effectiveConfig !== undefined &&
@@ -4065,7 +4108,12 @@ export class ModelRegistry {
 		providerConfig: DiscoveryProviderConfig,
 		expectedProvenance: string | undefined,
 	): Model<Api>[] {
-		const cache = readModelCache<Api>(providerConfig.provider, 24 * 60 * 60 * 1000, Date.now, this.#cacheDbPath);
+		const cache = this.#readModelCache<Api>(
+			providerConfig.provider,
+			24 * 60 * 60 * 1000,
+			Date.now,
+			this.#cacheDbPath,
+		);
 		if (
 			cache === null ||
 			cache.dynamicModelIds === undefined ||
