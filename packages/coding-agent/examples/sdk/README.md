@@ -137,7 +137,7 @@ await resolveTool.execute("call-1", {
 | `thinkingLevel`             | From settings/"off"           | off, low, medium, high            |
 | `systemPrompt`              | Discovered                    | String or `(default) => modified` |
 | `toolNames`                 | All built-in tools            | Filter which tools to include     |
-| `customTools`               | None supplied                 | Add `CustomTool` or `ToolDefinition` instances to the session |
+| `customTools`               | None supplied                 | Pass `CustomTool` objects in standalone sessions. In an extension, register `ToolDefinition` objects with `pi.registerTool()`. |
 | `hooks`                     | Discovered                    | Replaces discovery                |
 | `additionalHookPaths`       | `[]`                          | Merge with discovery              |
 | `skills`                    | Discovered                    | Skills for prompt                 |
