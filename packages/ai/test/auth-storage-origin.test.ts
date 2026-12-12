@@ -1,0 +1,99 @@
+import { afterEach, beforeEach, describe, expect, test, vi } from "bun:test";
+import * as fs from "node:fs/promises";
+import * as os from "node:os";
+import * as path from "node:path";
+import { snapshotCredentialSchema, writableAuthCredentialSchema } from "../src/auth-broker/wire-schemas";
+import {
+	AuthStorage,
+	bindCredentialToOrigin,
+	credentialMatchesOrigin,
+	SqliteAuthCredentialStore,
+} from "../src/auth-storage";
+import { withEnv } from "./helpers";
+
+const provider = "fixture-origin";
+const origin = "https://api.example";
+const baseUrl = `${origin}/v2`;
+const other = "https://other.example";
+const key = { type: "api_key" as const, key: "fixture-literal" };
+
+test("explicit save binds only the canonical HTTP(S) origin", () => {
+	const bound = bindCredentialToOrigin(key, "https://API.example:443/v1?version=3");
+	expect(bound).toEqual({ ...key, origin });
+	expect(credentialMatchesOrigin(bound, baseUrl)).toBe(true);
+	expect(credentialMatchesOrigin(bindCredentialToOrigin(key, "http://[::1]:80/v1"), "http://[::1]")).toBe(true);
+	for (const url of [undefined, other, "http://api.example", `${origin}:444`, `${origin}.test`, "invalid"]) {
+		expect(credentialMatchesOrigin(bound, url)).toBe(false);
+		expect(credentialMatchesOrigin(key, url)).toBe(true);
+	}
+	for (const invalid of ["file:///tmp", "https://user@api.example", "not a URL", `${origin}/#fragment`]) {
+		expect(() => bindCredentialToOrigin(key, invalid)).toThrow();
+	}
+	for (const schema of [writableAuthCredentialSchema, snapshotCredentialSchema]) {
+		expect(schema.parse(bound)).toEqual(bound);
+		expect(schema.parse(key)).toEqual(key);
+		for (const invalid of ["", `${origin}/`, baseUrl, `${origin}:443`, "ftp://api.example", null]) {
+			expect(schema.safeParse({ ...key, origin: invalid }).success).toBe(false);
+		}
+	}
+});
+
+describe("stored credentials respect the saved destination", () => {
+	let directory: string;
+	let store: SqliteAuthCredentialStore;
+	beforeEach(async () => {
+		directory = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-auth-origin-"));
+		store = await SqliteAuthCredentialStore.open(path.join(directory, "agent.db"));
+	});
+	afterEach(async () => {
+		store.close();
+		await fs.rm(directory, { recursive: true, force: true });
+	});
+
+	test("bound command rows are filtered before resolution, including discovery, pins and env overrides", async () => {
+		const resolve = vi.fn(async () => "fixture-resolved");
+		const auth = new AuthStorage(store, { configValueResolver: resolve });
+		await auth.set(provider, bindCredentialToOrigin({ ...key, key: "!fixture-command" }, baseUrl));
+		const row = store.listAuthCredentials(provider)[0]!;
+		expect(row.credential.origin).toBe(origin);
+		const credentialSelector = { kind: "id" as const, value: String(row.id) };
+		await auth.resolveStoredApiKeys(provider);
+		await auth.resolveStoredApiKeys(provider, other);
+		expect(await auth.getApiKey(provider)).toBeUndefined();
+		expect(await auth.getApiKey(provider, undefined, { baseUrl: other, credentialSelector })).toBeUndefined();
+		expect(await auth.peekApiKey(provider, { baseUrl: other })).toBeUndefined();
+		auth.setConfigApiKey(provider, "fixture-env", { envSourced: true });
+		expect(await auth.getApiKey(provider, undefined, { baseUrl: other })).toBe("fixture-env");
+		expect(await auth.peekApiKey(provider, { baseUrl: other })).toBe("fixture-env");
+		expect(resolve).not.toHaveBeenCalled();
+		expect(await auth.getApiKey(provider, undefined, { baseUrl })).toBe("fixture-resolved");
+		expect(await auth.peekApiKey(provider, { baseUrl: other })).toBe("fixture-env");
+	});
+
+	test("legacy reads do not bind; a same-key re-save survives reopening SQLite", async () => {
+		const auth = new AuthStorage(store);
+		await auth.set(provider, key);
+		expect(await auth.peekApiKey(provider, { baseUrl })).toBe(key.key);
+		expect(await auth.getApiKey(provider, undefined, { baseUrl: other })).toBe(key.key);
+		expect(store.listAuthCredentials(provider)[0]?.credential.origin).toBeUndefined();
+		await auth.set(provider, bindCredentialToOrigin(key, baseUrl));
+		store.close();
+		store = await SqliteAuthCredentialStore.open(path.join(directory, "agent.db"));
+		expect(store.getApiKey(provider, other)).toBeNull();
+		expect(store.getApiKey(provider, origin)).toBe(key.key);
+	});
+
+	test("OAuth mismatch cannot refresh; a matching refresh retains authority", async () => {
+		await withEnv({ ANTHROPIC_API_KEY: undefined, ANTHROPIC_OAUTH_TOKEN: undefined }, async () => {
+			const refresh = vi.fn(async () => ({ access: "rotated", refresh: "next", expires: Date.now() + 3600_000 }));
+			const auth = new AuthStorage(store, { refreshOAuthCredential: refresh });
+			await auth.set("anthropic", { type: "oauth", origin, access: "old", refresh: "previous", expires: 1 });
+			expect(await auth.getOAuthAccess("anthropic", undefined, { baseUrl: other })).toBeUndefined();
+			expect(await auth.getApiKey("anthropic")).toBeUndefined();
+			expect(refresh).not.toHaveBeenCalled();
+			expect(await auth.getApiKey("anthropic", undefined, { baseUrl })).toBe("rotated");
+			expect(store.listAuthCredentials("anthropic")[0]?.credential).toMatchObject({ access: "rotated", origin });
+			expect(await auth.peekApiKey("anthropic", { baseUrl: other })).toBeUndefined();
+		});
+	});
+});
