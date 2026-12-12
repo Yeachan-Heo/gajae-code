@@ -636,6 +636,14 @@ export interface AuthCredentialStore {
 	deleteCachePrefix?(prefix: string): void;
 	cleanExpiredCache(): void;
 	/**
+	 * Optional ownership predicate for OAuth refresh. When present, `AuthStorage`
+	 * checks this before using the `refreshOAuthCredential` hook. If a credential
+	 * is NOT owned by this store (returns false), the local per-provider refresh
+	 * path is used instead. Hybrid stores use this to claim broker rows (true)
+	 * and decline local rows (false); local stores omit this (implicitly false).
+	 */
+	ownsOAuthRefresh?(credentialId: number): boolean;
+	/**
 	 * Optional store-supplied OAuth refresh. When present, `AuthStorage` uses
 	 * it before the per-provider local refresh path. `RemoteAuthCredentialStore`
 	 * implements this against the broker; SQLite stores leave it undefined.
@@ -6977,11 +6985,14 @@ export class AuthStorage {
 			}
 		};
 
-		// Caller override > store-level hook > local per-provider refresh.
+		// Caller override > store-level hook (if owned) > local per-provider refresh.
 		// `RemoteAuthCredentialStore` exposes the hook so a broker-backed gateway
 		// routes refresh through the broker without explicit wiring.
+		// Hybrid stores use `ownsOAuthRefresh` to claim broker rows and decline local rows.
 		const storeRefresh = this.#store.refreshOAuthCredential?.bind(this.#store);
-		const overrideRefresh = this.#refreshOAuthCredentialOverride ?? storeRefresh;
+		const storeOwnsRefresh =
+			credentialId !== undefined ? (this.#store.ownsOAuthRefresh?.(credentialId) ?? !!storeRefresh) : false;
+		const overrideRefresh = this.#refreshOAuthCredentialOverride ?? (storeOwnsRefresh ? storeRefresh : undefined);
 		if (overrideRefresh && credentialId !== undefined) {
 			refreshPromise = overrideRefresh(provider, credentialId, credential, signal, expectedRevision);
 		} else {
@@ -8194,7 +8205,11 @@ export class AuthStorage {
 			const stale: OAuthCredential = { ...target.credential, expires: 0 };
 			let refreshed: RefreshedOAuthCredentials;
 			const remoteRefresh = this.#store.refreshMCPOAuthCredential?.bind(this.#store);
-			if (target.credential.mcpBinding && remoteRefresh) {
+			// P4: Gate forced MCP refresh by store ownership, not just method presence.
+			// Hybrid stores use ownsOAuthRefresh to claim broker rows and decline local rows.
+			// A local MCP-bound credential should reach its local token endpoint, not retain expired tokens.
+			const storeOwnsMCPRefresh = remoteRefresh && (this.#store.ownsOAuthRefresh?.(id) ?? !!remoteRefresh);
+			if (target.credential.mcpBinding && storeOwnsMCPRefresh) {
 				// Remote (broker) stores refresh MCP-bound rows server-side; the
 				// server runs the guarded local path against its own row.
 				assertMCPOAuthBindingTransportAdmitted(target.credential.mcpBinding);
@@ -8393,7 +8408,7 @@ type SerializedCredentialRecord = {
 	identityKey: string | null;
 };
 
-const AUTH_SCHEMA_VERSION = 5;
+const AUTH_SCHEMA_VERSION = 8;
 const SQLITE_NOW_EPOCH = "CAST(strftime('%s','now') AS INTEGER)";
 
 function normalizeStoredAccountId(accountId: string | null | undefined): string | null {
@@ -8746,6 +8761,30 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 				expires_at INTEGER NOT NULL
 			);
 			CREATE INDEX IF NOT EXISTS idx_oauth_refresh_leases_expires ON oauth_refresh_leases(expires_at);
+			CREATE TABLE IF NOT EXISTS auth_broker_local_providers (
+				broker_authority TEXT NOT NULL,
+				provider TEXT NOT NULL,
+				created_at INTEGER NOT NULL,
+				PRIMARY KEY (broker_authority, provider)
+			);
+			CREATE TABLE IF NOT EXISTS auth_broker_pending_revocations (
+				broker_authority TEXT NOT NULL,
+				provider TEXT NOT NULL,
+				broker_credential_id INTEGER NOT NULL,
+				created_at INTEGER NOT NULL,
+				PRIMARY KEY (broker_authority, provider, broker_credential_id)
+			);
+			CREATE INDEX IF NOT EXISTS idx_auth_broker_pending_revocations_authority ON auth_broker_pending_revocations(broker_authority);
+			CREATE TABLE IF NOT EXISTS auth_broker_fallback_intents (
+				broker_authority TEXT NOT NULL,
+				provider TEXT NOT NULL,
+				owner TEXT,
+				mode TEXT NOT NULL CHECK (mode IN ('upsert', 'replace')),
+				credentials_json TEXT NOT NULL,
+				created_at INTEGER NOT NULL,
+				PRIMARY KEY (broker_authority, provider)
+			);
+			CREATE INDEX IF NOT EXISTS idx_auth_broker_fallback_intents_authority ON auth_broker_fallback_intents(broker_authority);
 		`);
 
 		if (!this.#authCredentialsTableExists()) {
@@ -8846,6 +8885,22 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 		if (fromVersion < 5) {
 			this.#migrateAuthSchemaV4ToV5();
 		}
+		if (fromVersion < 6) {
+			this.#migrateAuthSchemaV5ToV6();
+		}
+		if (fromVersion < 7) {
+			this.#migrateAuthSchemaV6ToV7();
+		}
+		if (fromVersion < 8) {
+			this.withWriteLock(() => {
+				const columns = this.#db
+					.query<{ name: string }, []>("PRAGMA table_info(auth_broker_fallback_intents)")
+					.all();
+				if (!columns.some(column => column.name === "owner")) {
+					this.#db.run("ALTER TABLE auth_broker_fallback_intents ADD COLUMN owner TEXT");
+				}
+			});
+		}
 	}
 
 	#migrateAuthSchemaV0ToV1(): void {
@@ -8935,6 +8990,118 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 		);
 		if (columns.some(column => column.name === "revision")) return;
 		this.#db.run("ALTER TABLE auth_credentials ADD COLUMN revision INTEGER NOT NULL DEFAULT 1");
+	}
+
+	#migrateAuthSchemaV5ToV6(): void {
+		try {
+			const migrate = this.#db.transaction(() => {
+				// Check if auth_broker_local_providers exists
+				const tableExists = this.#withStatement(
+					"SELECT 1 FROM sqlite_master WHERE type='table' AND name='auth_broker_local_providers'",
+					statement => statement.get() as { [key: string]: number } | undefined,
+				);
+
+				if (!tableExists) {
+					// Table doesn't exist yet, nothing to migrate
+					return;
+				}
+
+				// Check if the table has the new schema (with broker_authority column)
+				const columns = this.#withStatement(
+					"PRAGMA table_info(auth_broker_local_providers)",
+					statement => statement.all() as Array<{ name?: string }>,
+				);
+				const hasBrokerAuthority = columns.some(col => col.name === "broker_authority");
+
+				if (hasBrokerAuthority) {
+					// Schema is already up to date
+					return;
+				}
+
+				// Schema is old (provider PK without broker_authority), need to migrate
+				// Rename old table and create new one with correct schema
+				this.#db.run("ALTER TABLE auth_broker_local_providers RENAME TO auth_broker_local_providers_v5");
+				this.#db.run(`
+				CREATE TABLE auth_broker_local_providers (
+					broker_authority TEXT NOT NULL,
+					provider TEXT NOT NULL,
+					created_at INTEGER NOT NULL,
+					PRIMARY KEY (broker_authority, provider)
+				)
+			`);
+
+				// Migrate old markers with a legacy authority value that hybrid stores can recognize
+				const legacyAuthority = "legacy-default";
+				this.#db.run(`
+				INSERT INTO auth_broker_local_providers (broker_authority, provider, created_at)
+				SELECT '${legacyAuthority}', provider, created_at FROM auth_broker_local_providers_v5
+				WHERE TRUE
+				ON CONFLICT DO NOTHING
+			`);
+
+				// Drop the old table now that migration is complete
+				this.#db.run("DROP TABLE auth_broker_local_providers_v5");
+
+				// Also check if auth_broker_pending_revocations needs migration
+				const pendingRevTableExists = this.#withStatement(
+					"SELECT 1 FROM sqlite_master WHERE type='table' AND name='auth_broker_pending_revocations'",
+					statement => statement.get() as { [key: string]: number } | undefined,
+				);
+
+				if (!pendingRevTableExists) {
+					// Create the new pending revocations table with correct schema
+					this.#db.run(`
+					CREATE TABLE auth_broker_pending_revocations (
+						broker_authority TEXT NOT NULL,
+						provider TEXT NOT NULL,
+						broker_credential_id INTEGER NOT NULL,
+						created_at INTEGER NOT NULL,
+						PRIMARY KEY (broker_authority, provider, broker_credential_id)
+					)
+				`);
+					this.#db.run(
+						"CREATE INDEX IF NOT EXISTS idx_auth_broker_pending_revocations_authority ON auth_broker_pending_revocations(broker_authority)",
+					);
+				}
+			});
+			migrate.immediate();
+		} catch (error) {
+			logger.error("Failed to migrate auth schema v5 to v6", { error: String(error) });
+			throw error;
+		}
+	}
+
+	#migrateAuthSchemaV6ToV7(): void {
+		try {
+			const migrate = this.#db.transaction(() => {
+				// Check if auth_broker_fallback_intents already exists
+				const tableExists = this.#withStatement(
+					"SELECT 1 FROM sqlite_master WHERE type='table' AND name='auth_broker_fallback_intents'",
+					statement => statement.get() as { [key: string]: number } | undefined,
+				);
+
+				if (!tableExists) {
+					// Create the fallback intents table
+					this.#db.run(`
+						CREATE TABLE auth_broker_fallback_intents (
+							broker_authority TEXT NOT NULL,
+							provider TEXT NOT NULL,
+							mode TEXT NOT NULL CHECK (mode IN ('upsert', 'replace')),
+							credentials_json TEXT NOT NULL,
+							created_at INTEGER NOT NULL,
+							PRIMARY KEY (broker_authority, provider)
+						)
+					`);
+					this.#db.run(
+						"CREATE INDEX IF NOT EXISTS idx_auth_broker_fallback_intents_authority ON auth_broker_fallback_intents(broker_authority)",
+					);
+				}
+			});
+			migrate.immediate();
+		} catch (error) {
+			logger.error("Failed to migrate auth schema v6 to v7", { error: String(error) });
+			throw error;
+		}
 	}
 
 	#backfillCredentialIdentityKeys(): void {
@@ -9112,7 +9279,7 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 	}
 
 	completeOAuthRefreshLease(lease: OAuthRefreshLease, credential: OAuthCredential): boolean {
-		const serialized = serializeCredential(
+		const serialized = this.#serializeCredential(
 			this.#withStatement(
 				"SELECT provider FROM auth_credentials WHERE id = ?",
 				statement => statement.get(lease.credentialId) as { provider?: string } | undefined,
@@ -9190,7 +9357,7 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 		const existing = existingRows.map(row => ({
 			id: row.id,
 			credential: deserializeCredential(row),
-			identityKey: resolveRowCredentialIdentityKey(providerName, row),
+			identityKey: this.#rowIdentityKey(providerName, row),
 			revision: row.revision,
 		}));
 
@@ -9198,12 +9365,17 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 		const matchedExistingIds = new Set<number>();
 
 		for (const credential of items) {
-			const serialized = serializeCredential(providerName, credential);
+			const serialized = this.#serializeCredential(providerName, credential);
 			if (!serialized) continue;
 			const match = existing.find(
 				entry =>
 					!matchedExistingIds.has(entry.id) &&
-					matchesReplacementCredential(providerName, entry.credential, entry.identityKey, credential),
+					matchesReplacementCredential(
+						this.#identityProvider(providerName),
+						entry.credential,
+						entry.identityKey,
+						credential,
+					),
 			);
 			if (match) {
 				matchedExistingIds.add(match.id);
@@ -9239,18 +9411,26 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 
 	upsertAuthCredentialForProvider(provider: string, credential: AuthCredential): StoredAuthCredential[] {
 		const upsert = this.#db.transaction((providerName: string, item: AuthCredential) => {
-			const serialized = serializeCredential(providerName, item);
+			const serialized = this.#serializeCredential(providerName, item);
 			if (!serialized) return this.listAuthCredentials(providerName);
 			const existingRows = this.#listActiveByProviderStmt.all(providerName) as AuthRow[];
 			const existing = existingRows.map(row => ({
 				id: row.id,
 				credential: deserializeCredential(row),
-				identityKey: resolveRowCredentialIdentityKey(providerName, row),
+				identityKey: this.#rowIdentityKey(providerName, row),
 			}));
 
 			let targetId: number | null = null;
 			for (const row of existing) {
-				if (!matchesReplacementCredential(providerName, row.credential, row.identityKey, item)) continue;
+				if (
+					!matchesReplacementCredential(
+						this.#identityProvider(providerName),
+						row.credential,
+						row.identityKey,
+						item,
+					)
+				)
+					continue;
 				if (targetId === null) {
 					targetId = row.id;
 					this.#updateStmt.run(serialized.credentialType, serialized.data, serialized.identityKey, row.id);
@@ -9287,7 +9467,7 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 	upsertAuthCredentialForProviderIfAbsent(provider: string, credential: AuthCredential): AuthCredentialIfAbsentResult {
 		let serialized: SerializedCredentialRecord | null;
 		try {
-			serialized = serializeCredential(provider, credential);
+			serialized = this.#serializeCredential(provider, credential);
 		} catch {
 			serialized = null;
 		}
@@ -9319,14 +9499,22 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 					existing.push({
 						id: row.id,
 						credential: activeCredential,
-						identityKey: resolveRowCredentialIdentityKey(providerName, row),
+						identityKey: this.#rowIdentityKey(providerName, row),
 						revision: row.revision,
 					});
 				}
 				if (existing.length > 0) {
 					let targetId: number | null = null;
 					for (const row of existing) {
-						if (!matchesReplacementCredential(providerName, row.credential, row.identityKey, item)) continue;
+						if (
+							!matchesReplacementCredential(
+								this.#identityProvider(providerName),
+								row.credential,
+								row.identityKey,
+								item,
+							)
+						)
+							continue;
 						if (targetId === null) {
 							targetId = row.id;
 							this.#updateStmt.run(record.credentialType, record.data, record.identityKey, row.id);
@@ -9381,7 +9569,7 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 	insertAuthCredentialIfProviderEmpty(provider: string, credential: AuthCredential): AuthCredentialIfAbsentResult {
 		let serialized: SerializedCredentialRecord | null;
 		try {
-			serialized = serializeCredential(provider, credential);
+			serialized = this.#serializeCredential(provider, credential);
 		} catch {
 			serialized = null;
 		}
@@ -9419,14 +9607,14 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 		try {
 			const activeIdentityKeys = new Set<string>();
 			for (const row of activeRows) {
-				const identityKey = resolveCredentialIdentityKey(provider, row.credential);
+				const identityKey = resolveCredentialIdentityKey(this.#identityProvider(provider), row.credential);
 				if (identityKey) activeIdentityKeys.add(identityKey);
 			}
 			if (activeIdentityKeys.size === 0) return;
 
 			const disabledRows = this.#listDisabledByProviderStmt.all(provider) as AuthRow[];
 			for (const row of disabledRows) {
-				const identityKey = resolveRowCredentialIdentityKey(provider, row);
+				const identityKey = this.#rowIdentityKey(provider, row);
 				if (identityKey && activeIdentityKeys.has(identityKey)) {
 					this.#hardDeleteStmt.run(row.id);
 				}
@@ -9442,7 +9630,7 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 			statement => statement.get(id) as { provider?: string } | undefined,
 		);
 		const provider = providerRow?.provider ?? "";
-		const serialized = serializeCredential(provider, credential);
+		const serialized = this.#serializeCredential(provider, credential);
 		if (!serialized) return;
 		this.#updateStmt.run(serialized.credentialType, serialized.data, serialized.identityKey, id);
 		if (provider) {
@@ -9470,7 +9658,7 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 				return undefined;
 			}
 			const named: AuthCredential = { ...credential, organizationName };
-			const serialized = serializeCredential(row.provider, named);
+			const serialized = this.#serializeCredential(row.provider, named);
 			if (!serialized) return undefined;
 			this.#updateStmt.run(serialized.credentialType, serialized.data, serialized.identityKey, id);
 			return named;
@@ -9531,6 +9719,176 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 		} catch {
 			// Ignore cache set failures
 		}
+	}
+
+	/**
+	 * List providers that the broker stores but does not serve (and thus are kept
+	 * locally in agent.db) for a specific broker authority.
+	 * Maintained by {@link markBrokerLocalProvider} and {@link unmarkBrokerLocalProvider}.
+	 */
+	listBrokerLocalProviders(brokerAuthority?: string): string[] {
+		if (!brokerAuthority) return [];
+		// Try new schema first (with broker_authority column)
+		try {
+			const rows = this.#db
+				.query<{ provider: string }, [string]>(
+					"SELECT provider FROM auth_broker_local_providers WHERE broker_authority = ?",
+				)
+				.all(brokerAuthority);
+			return rows.map(row => row.provider);
+		} catch (error) {
+			// If the query fails (old schema), try to query the old schema (provider PK only)
+			if (error instanceof Error && error.message.includes("no such column: broker_authority")) {
+				try {
+					// Fall back to querying old schema for the given authority
+					// This is a temporary compatibility path for pre-migration databases
+					if (brokerAuthority === "legacy-default" || brokerAuthority === "") {
+						const rows = this.#db
+							.query<{ provider: string }, []>("SELECT provider FROM auth_broker_local_providers")
+							.all();
+						return rows.map(row => row.provider);
+					}
+				} catch {
+					// If both queries fail, return empty list
+					return [];
+				}
+			}
+			throw error;
+		}
+	}
+
+	/** Storage scoping must not change the provider's OAuth identity rules. */
+	#identityProvider(provider: string): string {
+		if (!provider.includes(":")) return provider;
+		return (
+			this.#db
+				.query<{ provider: string }, [string]>(
+					"SELECT provider FROM auth_broker_local_providers WHERE broker_authority || ':' || provider = ?",
+				)
+				.get(provider)?.provider ?? provider
+		);
+	}
+
+	#serializeCredential(provider: string, credential: AuthCredential): SerializedCredentialRecord | null {
+		return serializeCredential(this.#identityProvider(provider), credential);
+	}
+
+	#rowIdentityKey(provider: string, row: AuthRow): string | null {
+		const canonical = this.#identityProvider(provider);
+		// Older fallback rows may have persisted an account-first identity under the scoped name.
+		if (canonical !== provider) {
+			const credential = deserializeCredential(row);
+			return credential ? resolveCredentialIdentityKey(canonical, credential) : null;
+		}
+		return resolveRowCredentialIdentityKey(provider, row);
+	}
+
+	/** Record `provider` in {@link listBrokerLocalProviders} for a specific broker authority; a no-op when already listed. */
+	markBrokerLocalProvider(brokerAuthority: string, provider: string): void {
+		const now = Math.floor(Date.now() / 1000);
+		this.#db
+			.query(
+				"INSERT OR IGNORE INTO auth_broker_local_providers (broker_authority, provider, created_at) VALUES (?, ?, ?)",
+			)
+			.run(brokerAuthority, provider, now);
+	}
+
+	/** Drop `provider` from {@link listBrokerLocalProviders} for a specific broker authority, so its next login tries the broker again. */
+	unmarkBrokerLocalProvider(brokerAuthority: string, provider: string): void {
+		this.#db
+			.query("DELETE FROM auth_broker_local_providers WHERE broker_authority = ? AND provider = ?")
+			.run(brokerAuthority, provider);
+	}
+
+	/** Drop `provider` marker only if it has no remaining credentials, atomically in one transaction. Returns false if marker was deleted, true if rows remain. */
+	unmarkBrokerLocalProviderIfEmpty(brokerAuthority: string, provider: string, credentialProvider: string): boolean {
+		// P2-5: Check and delete in one atomic transaction to prevent race condition where
+		// a concurrent upsert could commit after the check but before the delete, leaving
+		// an orphaned marker without any credentials.
+		const performDelete = this.#db.transaction(() => {
+			const stillHasRows =
+				this.#db
+					.query<{ count: number }, [string]>(
+						"SELECT COUNT(*) as count FROM auth_credentials WHERE provider = ? AND disabled_cause IS NULL",
+					)
+					.get(credentialProvider)?.count ?? 0;
+			if (stillHasRows > 0) return false;
+			this.#db
+				.query("DELETE FROM auth_broker_local_providers WHERE broker_authority = ? AND provider = ?")
+				.run(brokerAuthority, provider);
+			return true;
+		});
+		const markerWasDeleted = performDelete.immediate();
+		return !markerWasDeleted; // Return true if rows remain, false if marker was deleted
+	}
+
+	/**
+	 * Record unresolved cleanup, not authority to disable this ID. The protocol supplies no
+	 * store incarnation or original-row provenance; ID reuse makes automatic replay unsafe.
+	 */
+	writePendingRevocation(brokerAuthority: string, provider: string, brokerCredentialId: number): void {
+		const now = Math.floor(Date.now() / 1000);
+		this.#db
+			.query(
+				"INSERT OR IGNORE INTO auth_broker_pending_revocations (broker_authority, provider, broker_credential_id, created_at) VALUES (?, ?, ?, ?)",
+			)
+			.run(brokerAuthority, provider, brokerCredentialId, now);
+	}
+
+	/** Remove only after independently verified original-target cleanup, never an ID-only response. */
+	deletePendingRevocation(brokerAuthority: string, provider: string, brokerCredentialId: number): void {
+		this.#db
+			.query(
+				"DELETE FROM auth_broker_pending_revocations WHERE broker_authority = ? AND provider = ? AND broker_credential_id = ?",
+			)
+			.run(brokerAuthority, provider, brokerCredentialId);
+	}
+
+	/** List all pending revocations for a broker authority. */
+	listPendingRevocations(brokerAuthority: string): Array<{ provider: string; brokerCredentialId: number }> {
+		const rows = this.#db
+			.query<{ provider: string; broker_credential_id: number }, [string]>(
+				"SELECT provider, broker_credential_id FROM auth_broker_pending_revocations WHERE broker_authority = ?",
+			)
+			.all(brokerAuthority);
+		return rows.map(row => ({
+			provider: row.provider,
+			brokerCredentialId: row.broker_credential_id,
+		}));
+	}
+
+	/** Record exclusive, metadata-only intent custody; recovery cannot reconstruct credentials. */
+	writeFallbackIntent(brokerAuthority: string, provider: string, mode: "upsert" | "replace"): string {
+		const now = Math.floor(Date.now() / 1000);
+		const owner = crypto.randomUUID();
+		// Keep the existing NOT NULL column inert. Never read or rewrite legacy payloads:
+		// they remain unresolved, and rewriting would not erase historical DB/WAL copies.
+		this.#db
+			.query(
+				"INSERT INTO auth_broker_fallback_intents (broker_authority, provider, mode, credentials_json, created_at, owner) VALUES (?, ?, ?, ?, ?, ?)",
+			)
+			.run(brokerAuthority, provider, mode, "[]", now, owner);
+		return owner;
+	}
+
+	/** Remove a fallback intent after successful recovery or broker serving. */
+	deleteFallbackIntent(brokerAuthority: string, provider: string, owner: string): void {
+		this.#db
+			.query("DELETE FROM auth_broker_fallback_intents WHERE broker_authority = ? AND provider = ? AND owner = ?")
+			.run(brokerAuthority, provider, owner);
+	}
+
+	/** List all fallback intents for a broker authority. */
+	listFallbackIntents(brokerAuthority: string): Array<{ provider: string; mode: "upsert" | "replace" }> {
+		const rows = this.#db
+			.query<{ provider: string; mode: string }, [string]>(
+				"SELECT provider, mode FROM auth_broker_fallback_intents WHERE broker_authority = ?",
+			)
+			.all(brokerAuthority);
+		return rows.map(row => ({
+			provider: row.provider,
+			mode: row.mode as "upsert" | "replace",
+		}));
 	}
 
 	tryAcquireUsageFetchLease(key: string, owner: string, nowMs: number, leaseMs: number): boolean | undefined {

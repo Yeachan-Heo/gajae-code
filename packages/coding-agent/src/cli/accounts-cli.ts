@@ -3,7 +3,7 @@
  *
  * This surface deliberately consumes AuthStorage's payload-free inventory APIs.
  * Credential payloads are never rendered or copied into settings; persistent pins
- * are written as canonical `id:<row-id>` selectors only.
+ * use canonical row IDs, or portable identities for broker-local fallback rows.
  */
 import {
 	type AuthCredentialSelector,
@@ -29,6 +29,7 @@ import { CREDENTIAL_STORE_UNREADABLE_MESSAGE } from "../session/credential-store
 import {
 	type CredentialPreferenceEntryValue,
 	isValidCredentialPreferenceCap,
+	parsePersistedCredentialSelector,
 	parsePreferenceAccount,
 	resolveStartupAuthConfig,
 	type StartupAuthConfigSnapshot,
@@ -287,7 +288,19 @@ async function runPin(
 		} catch (error) {
 			throw toAccountsCommandError(error) ?? error;
 		}
-		const canonicalSelector = `${target.canonicalSelector.kind}:${target.canonicalSelector.value}`;
+		let canonicalSelector = `${target.canonicalSelector.kind}:${target.canonicalSelector.value}`;
+		if (target.credentialId < 0) {
+			const rows = storage.listCredentialInventory(resolveOAuthStorageProvider(provider));
+			const row = rows.find(row => row.id === target.credentialId);
+			const portable = row && portablePreferenceAccount(row, rows);
+			const identity = portable ? parsePreferenceAccount(portable) : undefined;
+			if (!identity || !parsePersistedCredentialSelector(`${identity.kind}:${identity.value}`)) {
+				throw new AccountsCommandError(
+					"This fallback account has no unique portable identity; no pin was written.",
+				);
+			}
+			canonicalSelector = `${identity.kind}:${identity.value}`;
+		}
 		await writePersistentPin(provider, canonicalSelector, false, startupAuth.credentialStoreIdentity);
 		if (flags.json) writeJson({ ok: true, provider, selector: canonicalSelector });
 		else writeText([`Pinned ${provider} to ${canonicalSelector}.`]);
@@ -503,15 +516,15 @@ async function runLogout(providerArg: string | undefined, flags: AccountsCommand
 		throw new AccountsCommandError("Logout requires exactly one of --account <id|email> or --all.");
 	}
 	const startupAuth = await resolveStartupAuthConfig();
-	if (startupAuth.broker) {
-		throw new AccountsCommandError(
-			"`gjc accounts logout` only mutates local credentials. A broker/gateway is configured; run logout on the broker host with `gjc auth-broker` or unset the broker configuration. No credentials were removed.",
-		);
-	}
 	const storage = await discoverAuthStorage(getAgentDir(), startupAuth);
 	try {
 		const inventory = storage.listCredentialInventory(provider);
 		const targets = removalCandidates(inventory, storage.listCredentialRemovalTargets(provider));
+		if (startupAuth.broker && targets.length === 0) {
+			throw new AccountsCommandError(
+				"`gjc accounts logout` only mutates local credentials. A broker/gateway is configured; run logout on the broker host with `gjc auth-broker` or unset the broker configuration. No credentials were removed.",
+			);
+		}
 		const selected = flags.all ? targets : selectLogoutTargets(targets, flags.account ?? "");
 		if (selected.length !== 1 && !flags.all) throwLogoutResolutionError(provider, flags.account, targets);
 		if (selected.length === 0) throwLogoutResolutionError(provider, flags.account, targets);
