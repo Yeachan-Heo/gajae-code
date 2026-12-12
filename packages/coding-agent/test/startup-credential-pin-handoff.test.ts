@@ -394,14 +394,16 @@ describe("startup credential pin handoff", () => {
 		}
 	});
 
-	test("resumed durable AUTO and pin choices override the global paid pin", async () => {
-		for (const resumedChoice of ["auto", "pin", "legacy-alias"] as const) {
+	test("durable choices override the global pin but a retargeted alias stays unavailable", async () => {
+		for (const resumedChoice of ["auto", "pin", "retargeted"] as const) {
 			using tempDir = TempDir.createSync(`@gjc-startup-pin-resume-${resumedChoice}-`);
 			const profile = path.join(tempDir.path(), "profile");
 			await fs.mkdir(profile);
 			const alias = path.join(tempDir.path(), "alias");
-			if (resumedChoice === "legacy-alias") {
-				await fs.symlink(profile, alias, process.platform === "win32" ? "junction" : "dir");
+			if (resumedChoice === "retargeted") {
+				const original = path.join(tempDir.path(), "original");
+				await fs.mkdir(original);
+				await fs.symlink(original, alias, process.platform === "win32" ? "junction" : "dir");
 			}
 			const fixture = await createCredentialFixture(profile);
 			const storeIdentity = `local:${await fs.realpath(path.join(profile, "auth.db"))}`;
@@ -412,8 +414,12 @@ describe("startup credential pin handoff", () => {
 				provider: fixture.provider,
 				pin: resumedChoice === "auto" ? { auto: true } : { kind: "id", value: String(fixture.wrongRowId) },
 				credentialStoreIdentity:
-					resumedChoice === "legacy-alias" ? `local:${path.join(alias, "auth.db")}` : storeIdentity,
+					resumedChoice === "retargeted" ? `local:${path.join(alias, "auth.db")}` : storeIdentity,
 			});
+			if (resumedChoice === "retargeted") {
+				await fs.unlink(alias);
+				await fs.symlink(profile, alias, process.platform === "win32" ? "junction" : "dir");
+			}
 			let session: AgentSession | undefined;
 			using _blockedFetch = hookFetch(() => {
 				throw new Error("Unexpected network access in resumed pin precedence test");
@@ -433,7 +439,7 @@ describe("startup credential pin handoff", () => {
 						owner: fixture.modelRegistry.getAuthStorageOwner(),
 					}),
 					resumedChoice,
-				).toBe(fixture.wrongKey);
+				).toBe(resumedChoice === "retargeted" ? undefined : fixture.wrongKey);
 			} finally {
 				await disposeFixture(fixture, session);
 			}

@@ -289,13 +289,9 @@ function localCredentialStoreIdentity(dbPath: string): string {
 	return `local:${resolved}`;
 }
 
-/** Older numeric pins may name the same SQLite file through a symlinked agent directory. */
+/** Only resolve the active store. A persisted alias may now point at an unrelated database. */
 export function parseCredentialStoreIdentity(value: unknown): string | undefined {
-	const identity = typeof value === "string" ? value.trim() : "";
-	if (!identity) return undefined;
-	if (!identity.startsWith("local:")) return identity;
-	const dbPath = identity.slice("local:".length);
-	return path.isAbsolute(dbPath) ? localCredentialStoreIdentity(dbPath) : identity;
+	return typeof value === "string" ? value.trim() || undefined : undefined;
 }
 
 interface GlobalStartupAuthYaml {

@@ -136,17 +136,28 @@ describe("gjc accounts with org:<organization> selectors", () => {
 		expect((await resolveStartupAuthConfig(agentDir)).credentialPins).toEqual({});
 	});
 
-	it("recognizes a numeric pin saved under a legacy directory alias at startup and logout", async () => {
-		const alias = await linkProfile();
+	it("does not rebind a legacy numeric pin after its alias is retargeted", async () => {
+		const original = path.join(root, "original");
+		const other = await SqliteAuthCredentialStore.open(getAgentDbPath(original));
+		try {
+			other.upsertAuthCredentialForProvider("anthropic", organizationCredential("other", "org-other", "Other"));
+			expect(other.listAuthCredentials("anthropic")[0]?.id).toBe(ids[0]);
+		} finally {
+			other.close();
+		}
+		const alias = path.join(root, "alias");
+		await fs.symlink(original, alias, process.platform === "win32" ? "junction" : "dir");
 		const auth = {
 			credentialPins: { anthropic: `id:${ids[0]}` },
 			credentialPinStoreIdentity: `local:${path.join(alias, "agent.db")}`,
 		};
 		await Bun.write(path.join(agentDir, "config.yml"), YAML.stringify({ auth }));
+		await fs.unlink(alias);
+		await linkProfile();
 		const startup = await resolveStartupAuthConfig(agentDir);
-		expect(startup.credentialPinStoreIdentity).toBe(startup.credentialStoreIdentity);
+		expect(startup.credentialPinStoreIdentity).not.toBe(startup.credentialStoreIdentity);
 		expect(await logoutJson("org:org-first")).toMatchObject({ ok: true, removedIds: [ids[0]] });
-		expect((await resolveStartupAuthConfig(agentDir)).credentialPins).toEqual({});
+		expect((await resolveStartupAuthConfig(agentDir)).credentialPins).toEqual(auth.credentialPins);
 	});
 
 	it("keeps other numeric pins when pinning through an alias of the same database", async () => {
@@ -154,7 +165,7 @@ describe("gjc accounts with org:<organization> selectors", () => {
 		const config = path.join(agentDir, "config.yml");
 		const auth = {
 			credentialPins: { openai: "id:42" },
-			credentialPinStoreIdentity: `local:${path.join(alias, "agent.db")}`,
+			credentialPinStoreIdentity: (await resolveStartupAuthConfig(agentDir)).credentialStoreIdentity,
 		};
 		await Bun.write(config, YAML.stringify({ auth }));
 		setAgentDir(alias);
