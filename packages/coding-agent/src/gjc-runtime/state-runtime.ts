@@ -2197,7 +2197,7 @@ export async function executionApprovalLineage(
 					const journalPath = path.join(transactionsDir, name);
 					let parsed: unknown;
 					try {
-						parsed = JSON.parse(await fs.readFile(journalPath, "utf-8"));
+						parsed = JSON.parse(await Bun.file(journalPath).text());
 					} catch {
 						continue;
 					}
@@ -4215,7 +4215,7 @@ async function findPendingHandoffRecovery(options: {
 		const journalPath = path.join(transactionsDir, name);
 		let parsed: unknown;
 		try {
-			parsed = JSON.parse(await fs.readFile(journalPath, "utf-8"));
+			parsed = JSON.parse(await Bun.file(journalPath).text());
 		} catch (error) {
 			throw new StateCommandError(
 				2,

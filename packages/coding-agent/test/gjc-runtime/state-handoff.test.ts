@@ -3212,22 +3212,17 @@ describe("gjc state handoff regression: lineage cleanup (#8330)", () => {
 		});
 	});
 
-	it("defect 1: exact UG->RP recovery from base-era: canonical UG state has no reverse edge after normalization during handoff", async () => {
+	it("persists reverse-edge cleanup on exact retry of a completed UG->RP handoff", async () => {
 		await withTempCwd(async cwd => {
 			const sessionId = TEST_SESSION_ID;
 			const ugPath = modeStatePath(cwd, sessionId, "ultragoal");
 			const rpPath = modeStatePath(cwd, sessionId, "ralplan");
-
-			// Simulate base-era state: UG has stale reverse edges from earlier RP->UG handoff
-			const ugHandoffAt = "2024-01-01T00:00:00Z";
+			const args = ["handoff", "--mode", "ultragoal", "--to", "ralplan", "--json"];
 			await writeJson(ugPath, {
 				skill: "ultragoal",
 				version: WORKFLOW_STATE_VERSION,
 				active: true,
 				current_phase: "executing",
-				handoff_from: "ralplan", // stale reverse edge (base-era bug)
-				upstream_handoff_at: ugHandoffAt, // stale reverse edge (base-era bug)
-				handoff_at: ugHandoffAt,
 			});
 
 			await writeJson(rpPath, {
@@ -3237,20 +3232,32 @@ describe("gjc state handoff regression: lineage cleanup (#8330)", () => {
 				current_phase: "planning",
 			});
 
-			// Perform UG->RP backward handoff (the fix normalizes stale edges here)
-			const ugRetry = await runNativeStateCommand(
-				["handoff", "--mode", "ultragoal", "--to", "ralplan", "--json"],
-				cwd,
+			const completed = await runNativeStateCommand(args, cwd);
+			expect(completed.status, completed.stderr).toBe(0);
+			const caller = (await readJson(ugPath))!;
+			const callee = await readJson(rpPath);
+			expect(caller.active).toBe(false);
+			expect(caller.handoff_to).toBe("ralplan");
+
+			// Restore only the old reverse edge, retaining the real transition receipt and journal.
+			await writeJson(
+				ugPath,
+				stampWorkflowEnvelopeChecksum(
+					{ ...caller, handoff_from: "ralplan", upstream_handoff_at: "2024-01-01T00:00:00Z" },
+					ugPath,
+				),
 			);
+			const ugRetry = await runNativeStateCommand(args, cwd);
 			expect(ugRetry.status, ugRetry.stderr).toBe(0);
 
-			// Assert the fix: stale reverse edges cleared
 			const ugAfterRetry = (await readJson(ugPath))!;
 			expect(ugAfterRetry.active).toBe(false);
 			expect(ugAfterRetry.current_phase).toBe("handoff");
 			expect(ugAfterRetry.handoff_to).toBe("ralplan");
-			expect(ugAfterRetry.handoff_from).toBeUndefined(); // KEY: stale reverse edge cleared by fix
-			expect(ugAfterRetry.upstream_handoff_at).toBeUndefined(); // KEY: cleared by fix
+			expect(ugAfterRetry.handoff_at).toBe(caller.handoff_at);
+			expect(ugAfterRetry.handoff_from).toBeUndefined();
+			expect(ugAfterRetry.upstream_handoff_at).toBeUndefined();
+			expect(await readJson(rpPath)).toEqual(callee);
 		});
 	});
 
