@@ -1632,7 +1632,7 @@ describe("InputController deferred submissions", () => {
 
 		expect(submission).toEqual(createSubmission({ text: "[image 1] deferred message", images }));
 		expect(spies.startPendingSubmission).toHaveBeenCalledWith(
-			{ text: "[image 1] deferred message", images },
+			{ text: "[image 1] deferred message", images, imageSlots: [1] },
 			{ ownsComposer: false, editor: ctx.editor },
 		);
 		expect(spies.startPendingSubmission.mock.calls[0]?.[0].images).not.toBe(images);
