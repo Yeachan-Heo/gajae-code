@@ -502,6 +502,43 @@ describe("pending model switch submissions (#8340)", () => {
 	}
 
 	for (const mode of ["queue", "steer"] as const) {
+		it(`keeps Enter withdrawable in ${mode} mode when an input hook outlives the stream`, async () => {
+			const h = await start(mode, false, true);
+			const inputEntered = Promise.withResolvers<void>();
+			const releaseInput = Promise.withResolvers<void>();
+			vi.spyOn(h.runner, "hasHandlers").mockReturnValue(true);
+			vi.spyOn(h.runner, "emitInput").mockImplementation(async () => {
+				inputEntered.resolve();
+				await releaseInput.promise;
+				return { text: sentinel };
+			});
+			const sending = h.submit();
+			try {
+				await inputEntered.promise;
+				h.releaseTool.resolve();
+				await h.agent.waitForIdle();
+				await h.validationEntered.promise;
+				expect(h.live.isStreaming).toBe(false);
+				releaseInput.resolve();
+				await Promise.race([h.submitted.promise, sending]);
+				expect(h.ctx.pendingMessagesContainer.render(160).join("\n")).toContain(
+					`Waiting for model switch: ${sentinel}`,
+				);
+				h.editor.onEscape?.();
+				await sending;
+				expect(h.editor.getText()).toBe(sentinel);
+				expect(h.live.getQueuedMessageEntries()).toHaveLength(0);
+			} finally {
+				releaseInput.resolve();
+				h.releaseValidation.resolve();
+				await sending;
+				await h.selection;
+			}
+			expect(
+				h.agent.state.messages.some(m => m.role === "user" && JSON.stringify(m.content).includes(sentinel)),
+			).toBe(false);
+		});
+
 		it(`shows a ${mode} submission in the existing queue display before selection resolves`, async () => {
 			const h = await start(mode);
 			const sending = h.submit();

@@ -1206,6 +1206,9 @@ export class InputController {
 		}
 		const submittedSessionId = this.ctx.sessionManager.getSessionId();
 		const submittedBranch = this.#currentBranchGeneration();
+		// Input hooks can outlive the turn while model selection still owns admission.
+		// Keep Enter on the queue path so the waiting submission remains withdrawable.
+		const submittedWhileStreaming = this.ctx.session.isStreaming;
 		const extensionResult = await this.#applyInputExtensionsInOrder(
 			text,
 			pendingImages,
@@ -1364,7 +1367,7 @@ export class InputController {
 		// selected: "steer" interrupts the active turn, "queue" defers the
 		// prompt to run after the active turn completes (in submission order).
 		// This handles extension commands (execute immediately), prompt template expansion, and queueing
-		if (this.ctx.session.isStreaming) {
+		if (submittedWhileStreaming || this.ctx.session.isStreaming) {
 			invalidateSessionTitleGeneration(this.ctx.sessionManager);
 			// A turn started by a skill command has no user message yet, so the
 			// first typed message can arrive here instead of the idle path.
