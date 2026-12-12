@@ -374,7 +374,7 @@ export interface SessionSdkTransport {
 	sendSerializedFrame?(connectionId: string, serialized: string): void;
 	onFrame(handler: (connectionId: string, frame: SdkFrame) => void): undefined | (() => void);
 	onMalformedFrame?(handler: (connectionId: string, message: string) => void): undefined | (() => void);
-	start(): Promise<{ url: string }>;
+	start(supportsIdleRelease?: boolean): Promise<{ url: string }>;
 	stop(): Promise<void>;
 	broadcastFrame?(frame: SdkFrame): void;
 	onConnectionClose?(handler: (connectionId: string) => void): undefined | (() => void);
@@ -762,7 +762,7 @@ export class SessionSdkSessionRuntime {
 		if (this.#transportStartPromise) return await this.#transportStartPromise;
 		const startPromise = (async () => {
 			try {
-				const endpoint = await this.transport.start();
+				const endpoint = await this.transport.start(this.host.supportsIdleRelease);
 				this.#transportStarted = true;
 				return endpoint;
 			} catch (error) {
@@ -5516,6 +5516,182 @@ function quiescingFrame(frame: Record<string, unknown>): Record<string, unknown>
 	return undefined;
 }
 
+/** Both transports must prove the same lifecycle, endpoint and receipt authority.
+ * Registration happens after hello is installed, so pin the live owner per request. */
+export function createIdleReleaseHandler(options: {
+	ctx: ExtensionContext;
+	sessionId: string;
+	sessionFile: string | null | undefined;
+	stateRoot: string;
+	token: string;
+	brokerRegistrationRequired?: boolean;
+	lifecycleRequestId?: string;
+	ephemeral?: boolean;
+	registration(): SessionIndexEvent | undefined;
+	endpointUrl(): string | undefined;
+	store: Pick<
+		SdkOnlyReconciliationStore,
+		"path" | "sessionId" | "snapshot" | "snapshotTerminalScopes" | "drain"
+	> | null;
+	captureOwner(): { idle(): boolean; fence(): void } | undefined;
+	ready(): Promise<boolean>;
+}): SessionSdkHostOptions["releaseIdle"] {
+	const { ctx, sessionId, sessionFile, stateRoot, token, store, lifecycleRequestId } = options;
+	if (
+		!options.brokerRegistrationRequired ||
+		!lifecycleRequestId ||
+		options.ephemeral ||
+		typeof ctx.sdkControl !== "function" ||
+		typeof ctx.shutdown !== "function" ||
+		typeof ctx.getJobs !== "function" ||
+		typeof ctx.isIdle !== "function" ||
+		typeof ctx.hasPendingMessages !== "function" ||
+		typeof ctx.getPendingMessageCounts !== "function" ||
+		!sessionFile ||
+		!path.isAbsolute(sessionFile) ||
+		ctx.sessionManager.getSessionFile?.() !== sessionFile ||
+		!store?.path ||
+		typeof store.snapshot !== "function" ||
+		typeof store.snapshotTerminalScopes !== "function" ||
+		typeof store.drain !== "function" ||
+		store.sessionId !== sessionId
+	)
+		return undefined;
+	let receiptDrainFailed = false;
+	return async frame => {
+		const id = frame.id;
+		const refuse = (code = "operation_prohibited") => ({
+			id,
+			ok: false,
+			error: { code, message: "Durable idle release could not be established." },
+		});
+		const registration = options.registration();
+		const url = options.endpointUrl();
+		const input = frame.input as Record<string, unknown> | undefined;
+		if (
+			!registration?.endpointFileId ||
+			!registration.hostIncarnation ||
+			!url ||
+			registration.lifecycleRequestId !== lifecycleRequestId ||
+			registration.pid !== process.pid ||
+			!input ||
+			input[BROKER_RUNTIME_CLOSE_CAPABILITY_FIELD] !== lifecycleRequestId ||
+			input.sessionId !== sessionId ||
+			input.hostIncarnation !== registration.hostIncarnation ||
+			input.endpointGeneration !== registration.endpointGeneration ||
+			typeof input.endpointIncarnation !== "string" ||
+			input.endpointIncarnation !== endpointIncarnation(registration, sessionId) ||
+			typeof input.operationId !== "string" ||
+			!input.operationId.trim() ||
+			!ctx.sdkControl ||
+			receiptDrainFailed ||
+			!store.snapshot ||
+			!store.drain
+		)
+			return refuse();
+		const owner = options.captureOwner();
+		if (!owner) return refuse();
+		const idle = () => {
+			const jobs = ctx.getJobs() as {
+				running?: unknown;
+				delivery?: {
+					queued: number;
+					delivering: boolean;
+					pendingJobIds: string[];
+					deadLettered: number;
+					nextRetryAt?: number;
+				};
+			} | null;
+			return (
+				owner.idle() &&
+				options.registration() === registration &&
+				options.endpointUrl() === url &&
+				ctx.sessionManager.getSessionId() === sessionId &&
+				ctx.sessionManager.getSessionFile?.() === sessionFile &&
+				ctx.isIdle() === true &&
+				ctx.hasPendingMessages() === false &&
+				ctx.getPendingMessageCounts().nextTurn === 0 &&
+				ctx.getPendingMessageCounts().steering === 0 &&
+				ctx.getPendingMessageCounts().followUp === 0 &&
+				Array.isArray(jobs?.running) &&
+				jobs.running.length === 0 &&
+				jobs.delivery?.queued === 0 &&
+				jobs.delivery.delivering === false &&
+				jobs.delivery.deadLettered === 0 &&
+				jobs.delivery.nextRetryAt === undefined &&
+				Array.isArray(jobs.delivery.pendingJobIds) &&
+				!jobs.delivery.pendingJobIds.length &&
+				!listPendingAsks(sessionId).length
+			);
+		};
+		if (!idle()) return refuse("busy");
+		try {
+			if (!(await options.ready())) return refuse("busy");
+			await store.drain();
+		} catch {
+			// Draining consumes write-failure evidence. Never let a retry erase it.
+			receiptDrainFailed = true;
+			return refuse();
+		}
+		const file = await readEndpointFile(path.join(stateRoot, "sdk", `${sessionId}.json`));
+		if (
+			!file ||
+			`${file.dev}:${file.ino}` !== registration.endpointFileId ||
+			file.mtimeMs !== registration.endpointMtimeMs
+		)
+			return refuse();
+		const endpoint = JSON.parse(file.source);
+		if (
+			endpoint.sessionId !== sessionId ||
+			endpoint.token !== token ||
+			endpoint.pid !== process.pid ||
+			endpoint.url !== url
+		)
+			return refuse();
+		if (
+			!idle() ||
+			store
+				.snapshot()
+				.some(row =>
+					row.kind === "steer"
+						? !row.settledAt || (row.status !== "accepted" && row.status !== "rejected")
+						: !row.terminalAt ||
+							(row.status !== "terminal_ok" && row.status !== "failed") ||
+							row.pendingOutcome ||
+							row.pendingReceiptState ||
+							row.deadlineRecoveryPending,
+				) ||
+			store
+				.snapshotTerminalScopes()
+				.some(
+					scope =>
+						scope.responseState !== "delivered" ||
+						(scope.turnDisposition !== "stopped" && scope.turnDisposition !== "no_effect"),
+				)
+		)
+			return refuse("busy");
+		try {
+			// AgentSession owns the synchronous non-SDK prompt/job fence and checkpoint.
+			const result = await ctx.sdkControl("session.release_idle", input);
+			if (!result || typeof result !== "object" || !("released" in result) || result.released !== true)
+				return refuse();
+		} catch (error) {
+			const code = error && typeof error === "object" && "code" in error ? error.code : undefined;
+			return refuse(code === "busy" || code === "operation_prohibited" ? code : "terminal_uncertain");
+		}
+		owner.fence();
+		return {
+			id,
+			ok: true,
+			result: {
+				outcome: "accepted",
+				operationId: input.operationId,
+				endpointIncarnation: input.endpointIncarnation,
+			},
+		};
+	};
+}
+
 /** Install a complete SDK host for a session when notifications are inactive. */
 export function createSdkSessionRuntimeExtension(api: ExtensionAPI, options: CreateSdkSessionRuntimeOptions): void {
 	const acceptedImages = new Map<
@@ -8223,7 +8399,6 @@ export function createSdkSessionRuntimeExtension(api: ExtensionAPI, options: Cre
 			() => Boolean(runtime.host.reverse.getLease("permission")),
 		);
 		let releaseRegistration: SessionIndexEvent | undefined;
-		let receiptDrainFailed = false;
 		runtime = new SessionSdkSessionRuntime({
 			secureLocalAuthority,
 			transport,
@@ -8244,159 +8419,47 @@ export function createSdkSessionRuntimeExtension(api: ExtensionAPI, options: Cre
 				}),
 			onFrameAdmission: (_connectionId, frame) =>
 				inputGate.quiescing ? quiescingFrame(frame as Record<string, unknown>) : undefined,
-			releaseIdle: async frame => {
-				const id = frame.id;
-				const refuse = (code = "operation_prohibited") => ({
-					id,
-					ok: false,
-					error: { code, message: "Durable idle release could not be established." },
-				});
-				const registration = releaseRegistration;
-				const input = frame.input as Record<string, unknown> | undefined;
-				if (
-					!registration ||
-					!registration.endpointFileId ||
-					!registration.hostIncarnation ||
-					!options.brokerRegistrationRequired ||
-					!options.lifecycleRequestId ||
-					options.ephemeral ||
-					registration.lifecycleRequestId !== options.lifecycleRequestId ||
-					registration.pid !== process.pid ||
-					!input ||
-					input[BROKER_RUNTIME_CLOSE_CAPABILITY_FIELD] !== options.lifecycleRequestId ||
-					input.sessionId !== sessionId ||
-					input.hostIncarnation !== registration.hostIncarnation ||
-					input.endpointGeneration !== registration.endpointGeneration ||
-					typeof input.endpointIncarnation !== "string" ||
-					input.endpointIncarnation !== endpointIncarnation(registration, sessionId) ||
-					typeof input.operationId !== "string" ||
-					!input.operationId.trim() ||
-					!ctx.sdkControl ||
-					!path.isAbsolute(sessionFile) ||
-					!reconciliationStore.path ||
-					receiptDrainFailed ||
-					!reconciliationStore.snapshot ||
-					reconciliationStore.sessionId !== sessionId ||
-					!reconciliationStore.drain
-				)
-					return refuse();
-				const owner = lifecycleOwnerHolder.state;
-				if (!owner) return refuse();
-				const jobsIdle = () => {
-					const jobs = ctx.getJobs() as {
-						running?: unknown;
-						delivery?: {
-							queued: number;
-							delivering: boolean;
-							pendingJobIds: string[];
-							deadLettered: number;
-							nextRetryAt?: number;
-						};
-					} | null;
-					return (
-						Array.isArray(jobs?.running) &&
-						jobs.running.length === 0 &&
-						jobs.delivery?.queued === 0 &&
-						jobs.delivery.delivering === false &&
-						jobs.delivery.deadLettered === 0 &&
-						jobs.delivery.nextRetryAt === undefined &&
-						Array.isArray(jobs.delivery.pendingJobIds) &&
-						!jobs.delivery.pendingJobIds.length
-					);
-				};
-				const idle = () =>
-					owner === active &&
-					!inputGate.quiescing &&
-					brokerRegistered &&
-					!brokerRecoveryStopped &&
-					!brokerRegistrationInFlight &&
-					releaseRegistration === registration &&
-					ctx.sessionManager.getSessionId() === sessionId &&
-					ctx.sessionManager.getSessionFile?.() === sessionFile &&
-					ctx.isIdle() === true &&
-					ctx.hasPendingMessages() === false &&
-					ctx.getPendingMessageCounts().nextTurn === 0 &&
-					jobsIdle() &&
-					ctx.getPendingMessageCounts().steering === 0 &&
-					ctx.getPendingMessageCounts().followUp === 0 &&
-					!owner.lifecycleActive &&
-					!owner.activeInvocation &&
-					!owner.pending.length &&
-					!owner.openLifecycleBatches.length &&
-					!owner.attachedInvocations?.length &&
-					!owner.drainedInvocations?.length &&
-					!owner.lifecycleTasks.size &&
-					!hasQueuedTerminalRecovery(owner) &&
-					!skillRecoveryTasks.size &&
-					!inFlightGateResolutions.size &&
-					!listPendingAsks(sessionId).length &&
-					!ambiguousLifecycleIdentities.has(sessionIdentity);
-				if (!idle() || !(await reconciliation.readyForIdleRelease())) return refuse("busy");
-				try {
-					await reconciliationStore.drain();
-				} catch {
-					// drain consumes write-failure evidence. Never let a retry erase that refusal.
-					receiptDrainFailed = true;
-					return refuse();
-				}
-				const file = await readEndpointFile(path.join(stateRoot, "sdk", `${sessionId}.json`));
-				if (
-					!file ||
-					`${file.dev}:${file.ino}` !== registration.endpointFileId ||
-					file.mtimeMs !== registration.endpointMtimeMs
-				)
-					return refuse();
-				const endpoint = JSON.parse(file.source);
-				if (
-					endpoint.sessionId !== sessionId ||
-					endpoint.token !== transport.token ||
-					endpoint.pid !== process.pid ||
-					endpoint.url !== publishedEndpointUrl
-				)
-					return refuse();
-				if (
-					!idle() ||
-					reconciliationStore
-						.snapshot()
-						.some(row =>
-							row.kind === "steer"
-								? !row.settledAt || (row.status !== "accepted" && row.status !== "rejected")
-								: !row.terminalAt ||
-									(row.status !== "terminal_ok" && row.status !== "failed") ||
-									row.pendingOutcome ||
-									row.pendingReceiptState ||
-									row.deadlineRecoveryPending,
-						) ||
-					reconciliationStore
-						.snapshotTerminalScopes()
-						.some(
-							scope =>
-								scope.responseState !== "delivered" ||
-								(scope.turnDisposition !== "stopped" && scope.turnDisposition !== "no_effect"),
-						)
-				)
-					return refuse("busy");
-				try {
-					// AgentSession owns the synchronous non-SDK prompt/job fence and checkpoint.
-					const result = await ctx.sdkControl("session.release_idle", input);
-					if (!result || typeof result !== "object" || !("released" in result) || result.released !== true)
-						return refuse();
-				} catch (error) {
-					const code = errorCode(error);
-					return refuse(code === "busy" || code === "operation_prohibited" ? code : "terminal_uncertain");
-				}
-				owner.quiesceInput();
-				owner.fenceGateResolutions();
-				return {
-					id,
-					ok: true,
-					result: {
-						outcome: "accepted",
-						operationId: input.operationId,
-						endpointIncarnation: input.endpointIncarnation,
-					},
-				};
-			},
+			releaseIdle: createIdleReleaseHandler({
+				ctx,
+				sessionId,
+				sessionFile,
+				stateRoot,
+				token: transport.token,
+				brokerRegistrationRequired: options.brokerRegistrationRequired,
+				lifecycleRequestId: options.lifecycleRequestId,
+				ephemeral: options.ephemeral,
+				registration: () => releaseRegistration,
+				endpointUrl: () => publishedEndpointUrl,
+				store: reconciliationStore,
+				ready: () => reconciliation.readyForIdleRelease(),
+				captureOwner() {
+					const owner = lifecycleOwnerHolder.state;
+					if (!owner) return undefined;
+					return {
+						idle: () =>
+							owner === active &&
+							!inputGate.quiescing &&
+							brokerRegistered &&
+							!brokerRecoveryStopped &&
+							!brokerRegistrationInFlight &&
+							!owner.lifecycleActive &&
+							!owner.activeInvocation &&
+							!owner.pending.length &&
+							!owner.openLifecycleBatches.length &&
+							!owner.attachedInvocations?.length &&
+							!owner.drainedInvocations?.length &&
+							!owner.lifecycleTasks.size &&
+							!hasQueuedTerminalRecovery(owner) &&
+							!skillRecoveryTasks.size &&
+							!inFlightGateResolutions.size &&
+							!ambiguousLifecycleIdentities.has(sessionIdentity),
+						fence() {
+							owner.quiesceInput();
+							owner.fenceGateResolutions();
+						},
+					};
+				},
+			}),
 			control: async (connectionId, frame, signal) => {
 				options.onFrameAdmitted?.();
 				const request = controlRequestFromFrame(frame as Record<string, unknown>);

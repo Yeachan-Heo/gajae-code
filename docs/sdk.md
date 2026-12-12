@@ -1145,7 +1145,7 @@ current endpoint and its incarnation. Do not reconstruct the authority from
 endpoint credentials, process metadata, or a later session lookup; a
 replacement may become current between capture and close.
 
-For idle-only retirement, pass `target: { ...authority, ifIdle: true }` (or
+For idle-only **administrative close**, pass `target: { ...authority, ifIdle: true }` (or
 `ifIdle: true` in the broker `session.close` input). This is independent of the
 endpoint identity fence. The runtime synchronously checks its own turn,
 prompt-queue, continuation, foreground bash, side-question and owned async-job
@@ -1173,6 +1173,54 @@ preserves `busy` and an unindexed target's `not_found` as definite public codes
 instead of collapsing them into `operation_failed`.
 The `not_found` no-effect proof applies only to ordinary close's unindexed-target
 check; generic lifecycle `not_found` failures keep unknown effect certainty.
+
+### Graceful idle host release (SDK)
+
+Use `SdkClient.releaseIdleHost` (broker operation `session.release_idle`) to
+stop a live durable host without deleting its session. Unlike `session.close`
+(even with `ifIdle`),
+release only observes teardown after acceptance. It never escalates to SIGTERM
+or SIGKILL. Do not substitute administrative close if release is unavailable.
+
+First fence incoming work in your controller, including across restarts. Hold
+new events durably and reconcile unconfirmed deliveries and authoring pointers.
+The SDK cannot see those obligations. If a wake wins before dispatch, cancel
+the release. Persist the exact bound target and a unique key before sending:
+
+```ts
+const target = { sessionId, endpointGeneration, endpointIncarnation };
+const result = await client.releaseIdleHost(target, { idempotencyKey });
+```
+
+Use the captured `bindingAuthority()` fields, not a fresh lookup for a retry.
+The broker rechecks live process and endpoint identity and requires the host
+socket to advertise `session.release_idle.v1`. `supportsIdleRelease` describes
+only the current socket, not every host behind a broker. An idle report alone
+is insufficient: the runtime checks outstanding work and unresolved receipts,
+drains receipt writes and fences prompt and job admission at checkpoint time.
+Racing work can prevent release; retry work rejected at the fence only after
+confirming non-admission and restoring a usable binding.
+
+- **`outcome: "released"`** confirms teardown, not just acceptance. Save the
+  returned target and `operationId`. The durable session checkpoint and stored
+  reconciliation receipts remain in place; release does not acknowledge pending
+  output or return a new checkpoint identifier.
+- **`busy` or `close_refused`** is final for this release key. Keep the session;
+  recheck ownership, activity and delivery obligations before a new attempt
+  with a new key. Missing authority, `not_found` and `unknown_operation` are
+  not proof of release. Leave reclamation disabled on unsupported brokers.
+- **`terminal_uncertain`, timeout or lost reply**: shutdown may still finish.
+  Keep the fence and save the target and `operationId` from error details when
+  available. Replay the same request and key, including after restart. A replay
+  can remain uncertain. Reconcile the exact generation and any successor before
+  acting; never redirect a retry or infer exit from a disconnected socket.
+
+On the next wake after confirmed release, use broker `session.resume` with the
+same durable `sessionId` and a separate persisted resume key. Verify the restored
+session and checkpoint, capture fresh endpoint authority and reconcile receipts
+before admitting held events. Do not replay completed side effects. If resume
+is refused or ambiguous, retain the saved binding and events privately;
+reconcile that resume attempt rather than creating a replacement session.
 
 ### Exact generation reconciliation
 

@@ -366,6 +366,15 @@ export class SessionSdkHost {
 	get registeredEndpointGeneration(): number | undefined {
 		return this.#registration?.generation;
 	}
+	/** Non-SDK ingress must observe the same synchronous fence as SDK dispatch. */
+	get releasingIdle(): boolean {
+		return this.#releasing;
+	}
+
+	get supportsIdleRelease(): boolean {
+		return !!this.#options.releaseIdle && !!this.#options.afterControlResponse;
+	}
+
 	/** True while the session holds endpoint authority but has published no readiness. */
 	get prepared(): boolean {
 		return this.#started && this.#readyGeneration !== this.events.generation;
