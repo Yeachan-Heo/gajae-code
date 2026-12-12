@@ -120,6 +120,30 @@ describe("compaction summaries record the user's language", () => {
 		);
 	});
 
+	it.each(["textless", "whitespace-only"])("rejects a %s split-turn checkpoint update", async kind => {
+		const response = makeAssistantMessage(" \n\t");
+		if (kind === "textless") response.content = [];
+		vi.spyOn(ai, "completeSimple").mockResolvedValue(response);
+		await expect(
+			compact(
+				{
+					firstKeptEntryId: "kept-1",
+					messagesToSummarize: [],
+					turnPrefixMessages: [makeAssistantMessage("Running tests.")],
+					recentMessages: [],
+					isSplitTurn: true,
+					tokensBefore: 10,
+					previousSummary: "## Goal\nFix the build\n\n## Constraints & Preferences\n- User language: Korean",
+					fileOps: createFileOps(),
+					settings: { ...DEFAULT_COMPACTION_SETTINGS, remoteEnabled: false },
+					tokenCorrection: { ratio: 1, keepRecentTokensCorrected: 1 },
+				},
+				MODEL,
+				"test-key",
+			),
+		).rejects.toThrow("Summarization failed: empty summary update");
+	});
+
 	it("folds a split turn that follows a compaction into the previous summary", async () => {
 		const folded =
 			"## Goal\nFix the build\n\n## Constraints & Preferences\n- User language: Korean\n\n## Progress\n- Ran the tests";

@@ -1742,6 +1742,9 @@ export async function compact(
 			previousSummary,
 			summaryOptions,
 		);
+		if (!summary.trim()) {
+			throw new Error("Summarization failed: empty summary update");
+		}
 	} else if (isSplitTurn && turnPrefixMessages.length > 0) {
 		const runHistorySummary = () =>
 			messagesToSummarize.length > 0
