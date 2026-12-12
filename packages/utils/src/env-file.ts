@@ -162,6 +162,7 @@ export function parseEnvFileContent(content: string): Record<string, string> {
  * GJC can read different values for a key; `values` then holds the one that is
  * live. `dynamic` holds the keys whose surviving declaration is one Bun expands at
  * load time, or that cannot be compared by text. Provenance refuses those keys.
+ * Their text in `values` is empty when the readings spell it differently.
  */
 export interface ProjectEnvSnapshot {
 	values: Record<string, string>;
@@ -487,6 +488,10 @@ export function projectEnvSnapshot(cwd = process.cwd(), options: ProjectEnvSnaps
 			const isLive = live && (declaration.value === live || declaration.value === live.trim());
 			if (isLive || !Object.hasOwn(values, key)) values[key] = declaration.value;
 		}
+	}
+	// Several texts for one expanded key: none can be named as the source.
+	for (const key of dynamic) {
+		if (new Set(sources.flatMap(source => source.declared.get(key)?.value ?? [])).size > 1) values[key] = "";
 	}
 	return sources.some(source => source.incomplete) ? { values, dynamic, incomplete: true } : { values, dynamic };
 }
