@@ -52,7 +52,13 @@ import type {
 import { kProviderResolvedToolCall, type ProviderResolvedCarrier } from "../utils/block-symbols";
 import { AssistantMessageEventStream } from "../utils/event-stream";
 import { getStreamFirstEventTimeoutMs, getStreamIdleTimeoutMs } from "../utils/idle-iterator";
-import { type AcpAgentPeer, type AcpClientHandlers, acpChildStream, connectAcpChild } from "./acp-transport";
+import {
+	type AcpAgentPeer,
+	type AcpClientHandlers,
+	acpChildExited,
+	acpChildStream,
+	connectAcpChild,
+} from "./acp-transport";
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -618,7 +624,7 @@ class DevinAcpBridge implements ProviderSessionState {
 	}
 
 	async #watchExit(): Promise<void> {
-		await this.#proc.exited;
+		await acpChildExited(this.#proc, this.#connection);
 		if (this.#disposed) return;
 		this.#disposed = true;
 		this.#exitError = this.#exitFailure();

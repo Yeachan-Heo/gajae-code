@@ -50,6 +50,21 @@ export interface AcpAgentPeer {
 	prompt(params: PromptRequest): Promise<PromptResponse>;
 	closeSession(params: CloseSessionRequest): Promise<CloseSessionResponse>;
 	cancel(params: CancelNotification): Promise<void>;
+	/** Resolves once the child's stdout has ended and every message before that was handled. */
+	readonly closed: Promise<void>;
+}
+
+/** How long an exited child's remaining output may take. A grandchild can hold stdout open forever. */
+const EXITED_CHILD_DRAIN_MS = 1_000;
+
+/**
+ * Resolves once the child has exited and its remaining output was handled. The
+ * connection handles one message per event-loop task, so a child that answers and
+ * exits is gone before the end of its reply has been read.
+ */
+export async function acpChildExited(proc: Bun.Subprocess, connection: AcpAgentPeer): Promise<void> {
+	await proc.exited;
+	await Promise.race([connection.closed, Bun.sleep(EXITED_CHILD_DRAIN_MS)]);
 }
 
 /** Sent as `null`. Typed `never` because no protocol response type allows it. */
@@ -57,7 +72,7 @@ const NO_RESULT = undefined as never;
 
 /** Connects to an agent CLI as its ACP client. Pending requests reject once the child's stdout ends. */
 export function connectAcpChild(stream: Stream, handlers: AcpClientHandlers): AcpAgentPeer {
-	const { agent } = client()
+	const connection = client()
 		.onRequest(methods.client.session.requestPermission, ({ params }) => handlers.requestPermission(params))
 		.onNotification(methods.client.session.update, ({ params }) => handlers.sessionUpdate(params))
 		// gjc advertises neither file nor terminal access. An agent that calls these
@@ -70,6 +85,7 @@ export function connectAcpChild(stream: Stream, handlers: AcpClientHandlers): Ac
 		.onRequest(methods.client.terminal.waitForExit, () => NO_RESULT)
 		.onRequest(methods.client.terminal.kill, () => {})
 		.connect(stream);
+	const { agent } = connection;
 	// Left without a type annotation on purpose: the SDK's untyped overload infers
 	// its result from the expected type, which would hide a request that fell through
 	// to it. Inferred first, such a request is `Promise<unknown>` and fails the return.
@@ -81,6 +97,7 @@ export function connectAcpChild(stream: Stream, handlers: AcpClientHandlers): Ac
 		prompt: (params: PromptRequest) => agent.request(methods.agent.session.prompt, params),
 		closeSession: (params: CloseSessionRequest) => agent.request(methods.agent.session.close, params),
 		cancel: (params: CancelNotification) => agent.notify(methods.agent.session.cancel, params),
+		closed: connection.closed,
 	};
 	return peer;
 }

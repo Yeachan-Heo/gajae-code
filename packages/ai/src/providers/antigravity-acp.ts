@@ -77,7 +77,13 @@ import { AssistantMessageEventStream } from "../utils/event-stream";
 import type { TransportFailureFacts } from "../utils/fallback-transport";
 import { getStreamFirstEventTimeoutMs, getStreamIdleTimeoutMs } from "../utils/idle-iterator";
 import { normalizeSchemaForMCP, toolWireSchema } from "../utils/schema";
-import { type AcpAgentPeer, type AcpClientHandlers, acpChildStream, connectAcpChild } from "./acp-transport";
+import {
+	type AcpAgentPeer,
+	type AcpClientHandlers,
+	acpChildExited,
+	acpChildStream,
+	connectAcpChild,
+} from "./acp-transport";
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -1421,7 +1427,7 @@ class AntigravityAcpBridge implements ProviderSessionState {
 		const connection = connectAcpChild(acpChildStream(output, proc.stdout), this.#client());
 		this.#connection = connection;
 		void this.#drainStderr(proc);
-		void this.#watchExit(proc);
+		void this.#watchExit(proc, connection);
 	}
 
 	#stopChildOnly(): void {
@@ -1543,8 +1549,8 @@ class AntigravityAcpBridge implements ProviderSessionState {
 		}
 	}
 
-	async #watchExit(proc: Bun.Subprocess<"pipe", "pipe", "pipe">): Promise<void> {
-		await proc.exited;
+	async #watchExit(proc: Bun.Subprocess<"pipe", "pipe", "pipe">, connection: AcpAgentPeer): Promise<void> {
+		await acpChildExited(proc, connection);
 		if (this.#disposed || this.#proc !== proc) return;
 		const tail = this.#stderrTail.trim();
 		const code = proc.exitCode;

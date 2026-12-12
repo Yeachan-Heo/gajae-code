@@ -13,6 +13,8 @@ interface Frame {
 }
 
 const SESSION_ID = "raw-session";
+/** Enough updates that the process is gone before the client has handled them all. */
+const BURST_EXIT_UPDATES = 2000;
 const scenario = process.argv[2];
 const terminal = { sessionId: SESSION_ID, terminalId: "terminal-1" };
 
@@ -72,6 +74,10 @@ function handle(frame: Frame): void {
 			promptId = frame.id;
 			if (scenario === "client-calls")
 				write(...CLIENT_CALLS.map(([, method, params], id) => ({ id, method, params })));
+			else if (scenario === "burst-exit") {
+				finishPrompt(...Array<string>(BURST_EXIT_UPDATES).fill("x"));
+				process.exit(0);
+			}
 			// One write, so the last update and the prompt response reach the client together.
 			else finishPrompt("a", "b", "c", "d");
 			return;

@@ -76,4 +76,8 @@ describe.each(providers)("%s ACP client wire behaviour", (_name, run) => {
 	test("applies updates that arrive together with the prompt response", async () => {
 		expect(text(await run("burst"))).toBe("abcd");
 	});
+
+	test("keeps the whole reply of an agent that exits right after it", async () => {
+		expect(text(await run("burst-exit"))).toBe("x".repeat(2000));
+	});
 });

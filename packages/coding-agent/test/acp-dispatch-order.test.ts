@@ -13,7 +13,7 @@ afterEach(async () => {
 
 describe("ACP dispatch order", () => {
 	// Clients send a cancel and the next request back to back, so both can arrive in one read.
-	it("handles a cancel before a request that was sent right after it", async () => {
+	it("handles a cancel and a request sent together in the order they were sent", async () => {
 		const agentDir = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-acp-order-"));
 		cleanups.push(() => fs.rm(agentDir, { recursive: true, force: true }));
 		const handled: string[] = [];
@@ -50,11 +50,11 @@ describe("ACP dispatch order", () => {
 		await send({ id: 1, method: "initialize", params: { protocolVersion: 1 } });
 		await reader.read();
 		const cancelMessage = { method: "session/cancel", params: { sessionId: "s" } };
-		await send(cancelMessage, { id: 2, method: "session/close", params: { sessionId: "s" } });
+		await send({ id: 2, method: "session/close", params: { sessionId: "s" } }, cancelMessage);
 		await reader.read();
 		await send(cancelMessage, { id: 3, method: "session/list", params: {} });
 		await reader.read();
 
-		expect(handled).toEqual(["session/cancel", "session/close", "session/cancel", "session/list"]);
+		expect(handled).toEqual(["session/close", "session/cancel", "session/cancel", "session/list"]);
 	});
 });
