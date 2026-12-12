@@ -225,7 +225,7 @@ describe("provider onboarding setup core", () => {
 		expect(result.compatibility).toBe("openai");
 		expect(result.preset).toBe("alibaba-token-plan");
 		expect(result.presetName).toBe("Alibaba Token Plan");
-		expect(result.modelIds).toEqual(["qwen3.8-max-preview", "qwen3.8-max", "glm-5.2", "deepseek-v4-pro"]);
+		expect(result.modelIds).toEqual(["qwen4-max", "glm-5.3", "deepseek-v4.1-flash-1017", "deepseek-v4-pro"]);
 		expect(result.credentialSource).toBe("env");
 
 		const parsed = YAML.parse(await Bun.file(modelsPath).text()) as { providers?: Record<string, unknown> };
@@ -236,9 +236,9 @@ describe("provider onboarding setup core", () => {
 			apiKeyEnv: "ALIBABA_TOKEN_PLAN_API_KEY",
 			compat: { supportsDeveloperRole: false },
 			models: [
-				{ id: "qwen3.8-max-preview", api: "openai-responses" },
-				{ id: "qwen3.8-max", api: "openai-responses" },
-				{ id: "glm-5.2", api: "openai-completions" },
+				{ id: "qwen4-max", api: "openai-responses" },
+				{ id: "glm-5.3", api: "openai-completions" },
+				{ id: "deepseek-v4.1-flash-1017", api: "openai-completions" },
 				{ id: "deepseek-v4-pro", api: "openai-completions" },
 			],
 		});
@@ -481,6 +481,37 @@ describe("provider onboarding setup core", () => {
 		expect(formatProviderSetupResult(result)).toContain("Models: discovered automatically");
 		expect(provider?.models).toBeUndefined();
 		expect(findProviderPreset("teamo-router")?.id).toBe("teamorouter");
+	});
+
+	it("adds Atlara with automatic discovery", async () => {
+		const modelsPath = await tempModelsPath();
+		const result = await addApiCompatibleProvider({ preset: "atlara", modelsPath });
+		const parsed = YAML.parse(await Bun.file(modelsPath).text()) as {
+			providers?: Record<
+				string,
+				{
+					baseUrl?: string;
+					api?: string;
+					apiKeyEnv?: string;
+					discovery?: unknown;
+					models?: Array<{ id: string }>;
+				}
+			>;
+		};
+		const provider = parsed.providers?.atlara;
+
+		expect(result.providerId).toBe("atlara");
+		expect(result.presetName).toBe("Atlara");
+		expect(provider).toMatchObject({
+			baseUrl: "https://api.atlara.ai/v1",
+			api: "openai-completions",
+			apiKeyEnv: "ATLARA_API_KEY",
+			discovery: { type: "openai-models-list" },
+		});
+		expect(result.modelIds).toEqual([]);
+		expect(formatProviderSetupResult(result)).toContain("Models: discovered automatically");
+		expect(provider?.models).toBeUndefined();
+		expect(findProviderPreset("atlara-ai")?.id).toBe("atlara");
 	});
 
 	it("adds Standard Compute with automatic discovery", async () => {
@@ -837,18 +868,18 @@ describe("provider onboarding setup core", () => {
 					"alibaba-token-plan-balanced",
 					{
 						executor: "alibaba-token-plan/deepseek-v4-pro:xhigh",
-						planner: "alibaba-token-plan/glm-5.2:high",
-						architect: "alibaba-token-plan/qwen3.8-max-preview:xhigh",
-						critic: "alibaba-token-plan/glm-5.2:high",
+						planner: "alibaba-token-plan/glm-5.3:high",
+						architect: "alibaba-token-plan/qwen4-max:xhigh",
+						critic: "alibaba-token-plan/glm-5.3:high",
 					},
 				],
 				[
 					"alibaba-token-plan-qwenmaxxing",
 					{
-						executor: "alibaba-token-plan/qwen3.8-max-preview:low",
-						planner: "alibaba-token-plan/qwen3.8-max-preview:medium",
-						architect: "alibaba-token-plan/qwen3.8-max-preview:xhigh",
-						critic: "alibaba-token-plan/qwen3.8-max-preview:xhigh",
+						executor: "alibaba-token-plan/qwen4-max:low",
+						planner: "alibaba-token-plan/qwen4-max:medium",
+						architect: "alibaba-token-plan/qwen4-max:xhigh",
+						critic: "alibaba-token-plan/qwen4-max:xhigh",
 					},
 				],
 			] as const) {
@@ -860,7 +891,7 @@ describe("provider onboarding setup core", () => {
 				});
 				expect(
 					`${prepared.defaultModel?.provider}/${prepared.defaultModel?.id}:${prepared.defaultThinkingLevel}`,
-				).toBe("alibaba-token-plan/qwen3.8-max-preview:medium");
+				).toBe("alibaba-token-plan/qwen4-max:medium");
 				expect(prepared.agentModelOverrides).toEqual(agentModelOverrides);
 			}
 		} finally {

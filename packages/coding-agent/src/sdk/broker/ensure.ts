@@ -4,7 +4,7 @@ import type { FileHandle } from "node:fs/promises";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import path from "node:path";
-import { canonicalEnvKey, type ProjectEnvSnapshot, projectEnvSnapshot } from "@gajae-code/utils/env-file";
+import { type ProjectEnvSnapshot, projectEnvSnapshot } from "@gajae-code/utils/env-file";
 import { nativeProcessBindings } from "@gajae-code/utils/native-process";
 import packageJson from "../../../package.json" with { type: "json" };
 import {
@@ -33,6 +33,7 @@ import {
 	isSdkInternalRuntimeImagePresent,
 	resolveSdkInternalSpawnCommand,
 	type SdkInternalSpawnCommand,
+	sdkInternalEnvironment,
 } from "./runtime";
 import {
 	BrokerStartupError,
@@ -1356,7 +1357,7 @@ let defaultBrokerLaunchEnvironment: NodeJS.ProcessEnv | undefined;
  * `process.env` is not the user's: an application that sanitizes its environment for itself. The
  * broker outlives that process and launches hosts for other sessions, which must see the user's
  * environment (provider keys, PATH) as a terminal-launched broker's hosts do. The usual broker
- * scrubbing (session identity, `BUN_OPTIONS`) still applies.
+ * scrubbing (session identity, `BUN_OPTIONS`, `BUN_INSPECT_PRELOAD`) still applies.
  */
 export function setBrokerLaunchEnvironment(environment: NodeJS.ProcessEnv | undefined): void {
 	defaultBrokerLaunchEnvironment = environment === undefined ? undefined : { ...environment };
@@ -1372,15 +1373,10 @@ export async function brokerSupportsOwnerSessionClose(agentDir: string): Promise
 }
 
 function brokerSpawnEnvironment(command: SdkInternalSpawnCommand, override?: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
-	const environment = { ...(override ?? defaultBrokerLaunchEnvironment ?? command.env) };
-	// Bun's own flags, and the compiled-binary markers a source-mode broker must not see, are
-	// matched by name as the platform reads it: in any case on Windows, whose environment names are
-	// case-insensitive, so an embedding's `bun_options` is removed like `BUN_OPTIONS`.
-	const scrubbedRuntimeNames = new Set(
-		["BUN_OPTIONS", ...(command.kind === "bun-source" ? ["PI_COMPILED", "GJC_COMPILED"] : [])].map(canonicalEnvKey),
+	const environment = sdkInternalEnvironment(
+		override ?? defaultBrokerLaunchEnvironment ?? command.env,
+		command.kind === "bun-source",
 	);
-	for (const name of Object.keys(environment))
-		if (scrubbedRuntimeNames.has(canonicalEnvKey(name))) delete environment[name];
 	// Master capability and owner-session markers are matched by the normalized
 	// identity-name set below, including differently-cased Windows environment keys.
 	// The broker outlives the TUI session that happened to start it. Never let

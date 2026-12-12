@@ -3,12 +3,13 @@ import * as fs from "node:fs";
 import { mkdir, mkdtemp, rm, stat } from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import type { AgentSideConnection, SessionNotification } from "@agentclientprotocol/sdk";
+import type { SessionNotification } from "@agentclientprotocol/sdk/unstable";
 import packageJson from "../package.json" with { type: "json" };
 import { ModelRegistry } from "../src/config/model-registry";
 import { Settings } from "../src/config/settings";
 import type { ExtensionAPI, ExtensionContext } from "../src/extensibility/extensions";
 import { AcpAgent } from "../src/modes/acp/acp-agent";
+import type { AcpClientPeer } from "../src/modes/acp/acp-connection";
 import { brokerProcessIncarnation, writeBrokerDiscovery } from "../src/sdk/broker/discovery";
 import { SessionIndex } from "../src/sdk/broker/session-index";
 import { createSdkSurfaceFactory } from "../src/sdk/host/session-runtime";
@@ -310,7 +311,7 @@ async function createFixture(yaml: string, options: { primaryControlSurface?: "c
 			},
 			signal: abort.signal,
 			closed: Promise.withResolvers<void>().promise,
-		} as unknown as AgentSideConnection,
+		} as unknown as AcpClientPeer,
 		{ agentDir },
 	);
 	await bounded(agent.initialize({ protocolVersion: 1, clientCapabilities: {} }), "initialize");

@@ -1,6 +1,7 @@
-import { Editor, type KeyId, matchesKey, parseKittySequence } from "@gajae-code/tui";
+import { Editor, type EditorTopBorder, type KeyId, matchesKey, parseKittySequence } from "@gajae-code/tui";
 import { BracketedPasteHandler } from "@gajae-code/tui/bracketed-paste";
 import { type AppKeybinding, KEYBINDINGS } from "../../config/keybindings";
+import { autocompleteOwnsCancellation } from "../utils/interrupt-ownership";
 import { macosOptionChordForComposedText } from "../utils/macos-option-forwarding";
 
 type ConfigurableEditorAction = Extract<
@@ -88,7 +89,6 @@ export class CustomEditor extends Editor {
 	 * another controller has temporarily installed its own `onEscape` handler.
 	 */
 	onInterruptPriority?: () => boolean;
-	shouldBypassAutocompleteOnEscape?: () => boolean;
 	onClear?: () => void;
 	onExit?: () => void;
 	onCycleThinkingLevel?: () => void;
@@ -140,6 +140,25 @@ export class CustomEditor extends Editor {
 	#pendingPasteDecision: PendingPasteDecision | undefined;
 	#pendingPasteInput: string[] = [];
 	#pendingPasteInputBytes = 0;
+	#topBorderContent: EditorTopBorder | undefined = undefined;
+
+	getTopBorder(): EditorTopBorder | undefined {
+		return this.#topBorderContent;
+	}
+
+	override setTopBorder(content: EditorTopBorder | undefined): void {
+		if (
+			this.#topBorderContent === content ||
+			(this.#topBorderContent !== undefined &&
+				content !== undefined &&
+				this.#topBorderContent.content === content.content &&
+				this.#topBorderContent.width === content.width)
+		) {
+			return;
+		}
+		this.#topBorderContent = content;
+		super.setTopBorder(content);
+	}
 
 	setActionKeys(action: ConfigurableEditorAction, keys: KeyId[]): void {
 		this.#actionKeys.set(action, [...keys]);
@@ -311,6 +330,13 @@ export class CustomEditor extends Editor {
 			return;
 		}
 
+		// The global listener passes idle clear through. Other shortcuts yield to popup cancellation.
+		if (!this.#pasteHandler.hasPendingFrame && autocompleteOwnsCancellation(this, data)) {
+			if (this.onClear && this.#matchesAction(data, "app.clear")) this.onClear();
+			else super.handleInput(data);
+			return;
+		}
+
 		const parsed = parseKittySequence(data);
 		if (parsed && (parsed.modifier & 64) !== 0 && this.onCapsLock) {
 			// Caps Lock is modifier bit 64
@@ -418,20 +444,14 @@ export class CustomEditor extends Editor {
 		}
 
 		// Intercept configured interrupt shortcut.
-		// Default behavior keeps autocomplete dismissal, but parent can prioritize global interrupt handling.
 		if (this.#matchesAction(data, "app.interrupt")) {
-			if (!this.isShowingAutocomplete() || this.shouldBypassAutocompleteOnEscape?.()) {
-				// A priority interrupt consumer (e.g. an open btw panel) must win over any
-				// transient onEscape handler other controllers install (auto-compaction,
-				// auto-retry, manual compaction, etc.) so dismissal stays wired regardless
-				// of which handler currently owns onEscape.
-				if (this.onInterruptPriority?.()) {
-					return;
-				}
-				if (this.onEscape) {
-					this.onEscape();
-					return;
-				}
+			// Priority consumers (e.g. the btw panel) win over transient onEscape handlers.
+			if (this.onInterruptPriority?.()) {
+				return;
+			}
+			if (this.onEscape) {
+				this.onEscape();
+				return;
 			}
 		}
 

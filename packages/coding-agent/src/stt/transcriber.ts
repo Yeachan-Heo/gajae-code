@@ -1,4 +1,5 @@
 import { $which, logger } from "@gajae-code/utils";
+import { projectSafeSpawnEnv } from "@gajae-code/utils/shell-config";
 import transcribeScript from "./transcribe.py" with { type: "text" };
 
 export interface TranscribeOptions {
@@ -42,6 +43,7 @@ export async function transcribe(audioPath: string, options?: TranscribeOptions)
 	logger.debug("Transcribing with Python whisper", { pythonCmd, audioPath, modelName, language });
 
 	const proc = Bun.spawn([pythonCmd, "-c", transcribeScript, audioPath, modelName, language], {
+		env: projectSafeSpawnEnv(),
 		stdout: "pipe",
 		stderr: "pipe",
 	});

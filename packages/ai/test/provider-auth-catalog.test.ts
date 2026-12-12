@@ -54,8 +54,6 @@ describe("provider auth catalog", () => {
 		]) {
 			expect(getProviderAuthDescriptor(id).methods.apiKey?.replacesSignIn).toBe(true);
 		}
-		// glm-zcode redirects to zcode://, so its pasted code is the only path, not a fallback.
-		expect(getProviderAuthDescriptor("glm-zcode").methods.signIn).toEqual({ kind: "browser" });
 		for (const id of ["deepseek", "openrouter", "ollama", "openai", "opencode-go"]) {
 			expect(getProviderAuthDescriptor(id).methods.apiKey?.replacesSignIn).toBeUndefined();
 		}
@@ -76,6 +74,10 @@ describe("provider auth catalog", () => {
 				expect(methods.endpoint?.fields.some(field => field.id === "baseUrl")).toBe(true);
 			}
 			if (methods.signIn?.manualCodeFallback) expect(methods.signIn.kind).toBe("browser");
+			if (methods.signIn?.manualCodeOnly) {
+				expect(methods.signIn.kind).toBe("browser");
+				expect(methods.signIn.manualCodeFallback).toBeUndefined();
+			}
 			if (methods.apiKey) expect(methods.apiKey.envVars).toEqual([...listEnvApiKeyNames(descriptor.id)]);
 		}
 		expect(
@@ -83,6 +85,16 @@ describe("provider auth catalog", () => {
 				.filter(descriptor => descriptor.methods.keyless)
 				.map(descriptor => descriptor.id),
 		).toEqual(["llama.cpp", "lm-studio", "ollama", "omlx", "rapid-mlx"]);
+	});
+
+	// glm-zcode redirects to zcode://, so its pasted code is the only path, not a fallback.
+	it("describes a sign-in that finishes only with a pasted code", () => {
+		expect(getProviderAuthDescriptor("glm-zcode").methods.signIn).toEqual({ kind: "browser", manualCodeOnly: true });
+		expect(
+			listProviderAuthDescriptors()
+				.filter(descriptor => descriptor.methods.signIn?.manualCodeOnly)
+				.map(descriptor => descriptor.id),
+		).toEqual(["glm-zcode"]);
 	});
 
 	it("derives key environment variables from the runtime env-key map", () => {

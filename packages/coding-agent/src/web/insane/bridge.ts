@@ -301,7 +301,7 @@ function runProbeCommand(cmd: string, args: string[], cwd?: string): Promise<boo
 			clearTimeout(timer);
 			resolve(ok);
 		};
-		const child = nodeSpawn(cmd, args, { cwd, stdio: "ignore" });
+		const child = nodeSpawn(cmd, args, { cwd, env: projectSafeSpawnEnv(), stdio: "ignore" });
 		const timer = setTimeout(() => {
 			try {
 				child.kill("SIGKILL");
