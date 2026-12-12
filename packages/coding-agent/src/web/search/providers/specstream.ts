@@ -5,6 +5,7 @@
  * SPECSTREAM_API_KEY or a stored "specstream" credential.
  */
 import { type AuthStorage, getEnvApiKey } from "@gajae-code/ai/core";
+import { sanitizeDisplayLine } from "@gajae-code/utils";
 import type { SearchResponse, SearchSource } from "../../../web/search/types";
 import { SearchProviderError } from "../../../web/search/types";
 import { clampNumResults, dateToAgeSeconds } from "../utils";
@@ -65,18 +66,21 @@ function highlightsText(value: unknown): string {
 	return value.filter((item): item is string => typeof item === "string").join(" ");
 }
 
+function sourceText(value: unknown): string {
+	return typeof value === "string" ? sanitizeDisplayLine(value).replace(/\s+/g, " ").trim() : "";
+}
+
 /** Map one source row, or null when the row has no URL to cite. */
 function toSource(row: unknown): SearchSource | null {
 	const source = asRecord(row) as SpecStreamSource | null;
-	if (!source || typeof source.url !== "string" || source.url.length === 0) return null;
-	const title = typeof source.title === "string" ? source.title.trim() : "";
-	const rawSnippet =
-		typeof source.snippet === "string" && source.snippet.trim() ? source.snippet : highlightsText(source.highlights);
-	const snippet = rawSnippet.replace(/\s+/g, " ").trim();
-	const publishedDate = typeof source.published === "string" && source.published ? source.published : undefined;
+	if (!source) return null;
+	const url = sourceText(source.url);
+	if (!url) return null;
+	const snippet = sourceText(source.snippet) || sourceText(highlightsText(source.highlights));
+	const publishedDate = sourceText(source.published) || undefined;
 	return {
-		title: title || source.url,
-		url: source.url,
+		title: sourceText(source.title) || url,
+		url,
 		snippet: snippet || undefined,
 		publishedDate,
 		ageSeconds: dateToAgeSeconds(publishedDate),
@@ -156,7 +160,11 @@ async function callSpecStreamSearch(apiKey: string, params: SpecStreamSearchPara
 		);
 	}
 
-	return parseSearchResponse(await response.json());
+	const body = await response.json().catch(error => {
+		if (error instanceof SyntaxError) malformedResponse("invalid JSON");
+		throw error;
+	});
+	return parseSearchResponse(body);
 }
 
 /** Execute SpecStream web search. */

@@ -120,6 +120,30 @@ describe("SpecStream web search provider", () => {
 		});
 	});
 
+	it("cleans display fields before choosing URL and highlight fallbacks", async () => {
+		const reset = "\x1b[0m";
+		const url = "https://example.com";
+		const sources = [
+			{ url: reset, title: "No usable URL" },
+			{ url, title: `Title${reset}`, snippet: "First\x00\tsecond", published: `2026-09-30${reset}` },
+			{ url: `${url}/two${reset}`, title: reset, snippet: reset, highlights: [`One${reset}`, "two"] },
+		];
+		using _hook = hookFetch(() => Response.json({ data: { sources } }));
+
+		const response = await searchSpecStream(makeParams("display"));
+		expect(response.sources).toMatchObject([
+			{ url, title: "Title", snippet: "First second", publishedDate: "2026-09-30" },
+			{ url: `${url}/two`, title: `${url}/two`, snippet: "One two" },
+		]);
+	});
+
+	it("classifies truncated JSON in a successful response as malformed", async () => {
+		using _hook = hookFetch(() => new Response('{"data":'));
+		const error = await searchSpecStream(makeParams("truncated")).catch(err => err);
+		expect(error).toBeInstanceOf(SearchProviderError);
+		expect(error).toMatchObject({ provider: "specstream", status: 502 });
+	});
+
 	it("returns no sources for an empty data.sources array without failing", async () => {
 		using _hook = hookFetch(() => Response.json({ data: { sources: [] } }));
 
