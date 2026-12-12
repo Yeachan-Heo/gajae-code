@@ -82,6 +82,9 @@ describe("GJC sub-skill activation dispatch", () => {
 			["--interactive --design", "--interactive"],
 			["--design\nrequirements.md", "requirements.md"],
 			["keep  spacing --design here", "keep  spacing here"],
+			["--design   --interactive", "--interactive"],
+			["--interactive \t --design", "--interactive"],
+			["keep --design   here", "keep here"],
 		];
 		for (const [args, cleaned] of cases) {
 			const result = await resolveSubskillActivationForSkillInvocation({ cwd, skillName: "ralplan", args });

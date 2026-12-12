@@ -74,9 +74,10 @@ export async function resolveSubskillActivationForSkillInvocation(input: {
 		// Remove the flag from the original text by finding and deleting the exact token
 		// without normalizing other whitespace (review P2, issue #5951).
 		const flagToken = tokens[flagTokenIndex];
-		const flagPattern = new RegExp(`(^|\\s)${flagToken.replace(/[.*+?^${}()|[\\\\\]]/g, "\\$&")}(\\s|$)`);
-		// Between two words keep one separator; at either end of the text drop the
-		// flag's adjacent whitespace so no leading or trailing separator remains.
+		const flagPattern = new RegExp(`(^|\\s+)${flagToken.replace(/[.*+?^${}()|[\\\\\]]/g, "\\$&")}(\\s+|$)`);
+		// Between two words keep the separator that preceded the flag; at either end
+		// of the text drop the flag's whole adjacent whitespace run so no leading or
+		// trailing separator remains.
 		cleanedArgs = input.args.replace(flagPattern, (_match, before: string, after: string) =>
 			before && after ? before : "",
 		);
