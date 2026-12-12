@@ -616,6 +616,42 @@ describe("herdr reporter state machine", () => {
 		expect(attempts).toBe(2);
 	});
 
+	it("stays working while background jobs outlive the turn, and rests when the last ends", () => {
+		const { calls, spawn } = recordingSpawn();
+		const source = eventSource();
+		let running = 0;
+		const changed = new Set<() => void>();
+		const background = {
+			running: () => running,
+			onChange(cb: () => void) {
+				changed.add(cb);
+				return () => changed.delete(cb);
+			},
+		};
+		const setRunning = (next: number) => {
+			running = next;
+			for (const cb of changed) cb();
+		};
+		const reporter = createHerdrReporter(PANE, source.subscribe, { env: paneEnv(), spawn, background });
+		const states = () => calls.map(call => call.command[call.command.indexOf("--state") + 1]);
+
+		source.emit({ type: "agent_start" });
+		setRunning(2);
+		source.emit({ type: "agent_end" });
+		expect(reporter.state).toBe("working");
+		setRunning(1);
+		expect(reporter.state).toBe("working");
+		setRunning(0);
+		expect(reporter.state).toBe("idle");
+		source.emit({ type: "tool_execution_start", toolName: "ask" });
+		setRunning(1);
+		expect(reporter.state).toBe("blocked");
+		expect(states()).toEqual(["idle", "working", "idle", "blocked"]);
+
+		reporter.release();
+		expect(changed.size).toBe(0);
+	});
+
 	it("does not produce an unhandled rejection when the herdr process fails", async () => {
 		const source = eventSource();
 		createHerdrReporter(PANE, source.subscribe, {

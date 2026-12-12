@@ -3036,7 +3036,9 @@ export async function runRootCommand(
 		applyCliRuntimeApiKeyOverride(authStorage, parsedArgs.apiKey, session.model);
 		// Herdr integration: report gjc lifecycle state when running in a herdr TUI
 		// pane (`herdr pane report-agent`) or an herdr-core terminal (OSC 7501).
-		installHerdrReporter(listener => session.subscribe(listener));
+		installHerdrReporter(listener => session.subscribe(listener), {
+			background: session.getBackgroundActivity(),
+		});
 		installHerdrCoreStatusReporter(listener => session.subscribe(listener), { interactive: isInteractive });
 
 		// Exact MCP capability attaches at the root interactive entry point.
