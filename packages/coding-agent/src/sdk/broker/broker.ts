@@ -4440,21 +4440,38 @@ export class Broker {
 					}
 					rows = this.index.listSessionIdentities();
 				}
-				const masterAlive = rows.some(
-					row =>
-						row.endpointGeneration > 0 &&
-						row.live &&
-						!row.terminal &&
-						!row.terminalUncertain &&
-						row.masterRole?.role === "master" &&
-						row.masterRole.ownerSessionId === authority.ownerSessionId,
-				);
+				const ownerAlive =
+					authority.ownerKind === "parent"
+						? rows.some(
+								row =>
+									row.sessionId === authority.ownerSessionId &&
+									row.endpointGeneration > 0 &&
+									row.endpointGeneration === authority.ownerEndpointGeneration &&
+									row.pid === authority.ownerPid &&
+									(row.hostIncarnation ?? row.processIncarnation) === authority.ownerIncarnation &&
+									row.locator.cwd === authority.ownerCwd &&
+									row.locator.stateRoot === authority.ownerStateRoot &&
+									!row.ambiguous &&
+									row.live &&
+									!row.terminal &&
+									!row.terminalUncertain,
+							)
+						: authority.ownerKind === undefined &&
+							rows.some(
+								row =>
+									row.endpointGeneration > 0 &&
+									row.live &&
+									!row.terminal &&
+									!row.terminalUncertain &&
+									row.masterRole?.role === "master" &&
+									row.masterRole.ownerSessionId === authority.ownerSessionId,
+							);
 				const orphanPending =
 					authority.orphanedAt !== undefined &&
 					(authority.orphanRecoveredAt === undefined || authority.orphanRecoveredAt < authority.orphanedAt);
 				const now = Date.now();
 				try {
-					if (masterAlive) {
+					if (ownerAlive) {
 						if (orphanPending) {
 							const at = Math.max(now, authority.updatedAt + 1);
 							await store.persistAuthority(claim.lifecycleIdentity, {

@@ -112,6 +112,13 @@ export type SpawnAuthorityV1 = {
 	claimId: string;
 	childId: string;
 	ownerSessionId: string;
+	/** Absent for existing master authorities. Parent ownership pins one host incarnation. */
+	ownerKind?: "parent";
+	ownerEndpointGeneration?: number;
+	ownerPid?: number;
+	ownerIncarnation?: string;
+	ownerCwd?: string;
+	ownerStateRoot?: string;
 	lifecycleIdentity: string;
 	substrateKind: SpawnSubstrateProof["substrateKind"];
 	providerIdentity: string;
@@ -282,6 +289,12 @@ const AUTHORITY_KEYS = new Set([
 	"claimId",
 	"childId",
 	"ownerSessionId",
+	"ownerKind",
+	"ownerEndpointGeneration",
+	"ownerPid",
+	"ownerIncarnation",
+	"ownerCwd",
+	"ownerStateRoot",
 	"lifecycleIdentity",
 	"substrateKind",
 	"providerIdentity",
@@ -414,6 +427,18 @@ export function isSpawnAuthorityV1(value: unknown): value is SpawnAuthorityV1 {
 		isOpaque(authority.claimId) &&
 		isOpaque(authority.childId) &&
 		isOpaque(authority.ownerSessionId) &&
+		(authority.ownerKind === "parent"
+			? isPositiveInteger(authority.ownerEndpointGeneration) &&
+				isPositiveInteger(authority.ownerPid) &&
+				isOpaque(authority.ownerIncarnation) &&
+				isOpaque(authority.ownerCwd) &&
+				isOpaque(authority.ownerStateRoot)
+			: authority.ownerKind === undefined &&
+				authority.ownerEndpointGeneration === undefined &&
+				authority.ownerPid === undefined &&
+				authority.ownerIncarnation === undefined &&
+				authority.ownerCwd === undefined &&
+				authority.ownerStateRoot === undefined) &&
 		isOpaque(authority.lifecycleIdentity) &&
 		typeof authority.substrateKind === "string" &&
 		SUBSTRATE_KINDS.has(authority.substrateKind as SpawnSubstrateProof["substrateKind"]) &&
