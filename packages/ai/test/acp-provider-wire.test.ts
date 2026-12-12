@@ -1,0 +1,79 @@
+/**
+ * What the ACP client providers put on the wire, checked against an agent that
+ * does not use the ACP SDK.
+ */
+
+import { describe, expect, test } from "bun:test";
+import * as path from "node:path";
+import { streamAntigravityAcp } from "../src/providers/antigravity-acp";
+import { streamDevinAcp } from "../src/providers/devin-acp";
+import type { AssistantMessage, Context, Model } from "../src/types";
+
+const FIXTURE = path.join(import.meta.dir, "fixtures", "raw-acp-agent.ts");
+
+function model<Api extends "devin-acp" | "antigravity-acp">(api: Api, provider: string): Model<Api> {
+	return {
+		id: "default",
+		name: "default",
+		api,
+		provider,
+		baseUrl: "acp://raw",
+		reasoning: false,
+		input: ["text"],
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+		contextWindow: 200_000,
+		maxTokens: 64_000,
+	};
+}
+
+function context(): Context {
+	return { messages: [{ role: "user", content: [{ type: "text", text: "hi" }], timestamp: Date.now() }] };
+}
+
+const providers: ReadonlyArray<[string, (scenario: string) => Promise<AssistantMessage>]> = [
+	[
+		"devin",
+		scenario =>
+			streamDevinAcp(model("devin-acp", "devin"), context(), {
+				devinAcp: { cliPath: process.execPath, cliArgs: [FIXTURE, scenario] },
+				providerSessionId: "raw-conversation",
+			}).result(),
+	],
+	[
+		"antigravity",
+		scenario =>
+			streamAntigravityAcp(model("antigravity-acp", "antigravity"), context(), {
+				antigravityAcp: { cliPath: process.execPath, cliArgs: [FIXTURE, scenario] },
+				providerSessionId: "raw-conversation",
+			}).result(),
+	],
+];
+
+function text(message: AssistantMessage): string {
+	expect(message.errorMessage).toBeUndefined();
+	expect(message.stopReason).toBe("stop");
+	return message.content.map(block => (block.type === "text" ? block.text : "")).join("");
+}
+
+describe.each(providers)("%s ACP client wire behaviour", (_name, run) => {
+	test("answers client methods it does not implement", async () => {
+		expect(JSON.parse(text(await run("client-calls")))).toEqual({
+			"fs/write_text_file": { result: {} },
+			"fs/read_text_file": { result: null },
+			"terminal/create": { result: null },
+			"terminal/output": { result: null },
+			"terminal/release": { result: {} },
+			"terminal/wait_for_exit": { result: null },
+			"terminal/kill": { result: {} },
+			"malformed fs/read_text_file": { error: -32602 },
+			"malformed terminal/kill": { error: -32602 },
+			"malformed session/request_permission": { error: -32602 },
+			"elicitation/create": { error: -32601 },
+			"_vendor/unknown": { error: -32601 },
+		});
+	});
+
+	test("applies updates that arrive together with the prompt response", async () => {
+		expect(text(await run("burst"))).toBe("abcd");
+	});
+});
