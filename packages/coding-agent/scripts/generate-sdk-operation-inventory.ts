@@ -157,6 +157,10 @@ const LOCKED_EXCLUSIONS: Readonly<Record<string, string>> = {
 	"agent_session:getDeepInterviewAskStage":
 		"internal AskTool schema-selection accessor, not a user-facing SDK control seam",
 	"agent_session:peekQueueInvoker": "internal accessor/plumbing, not a user-facing control seam",
+	"agent_session:collectQueuedMessages":
+		"internal TUI compaction-flush queue ownership tracking, not a user-facing SDK control seam",
+	"agent_session:dropQueuedUserInput":
+		"internal TUI compaction-flush queue rollback, not a user-facing SDK control seam",
 	"agent_session:peekStandingResolveHandler": "internal accessor/plumbing, not a user-facing control seam",
 	"agent_session:setStandingResolveHandler": "internal accessor/plumbing, not a user-facing control seam",
 	"agent_session:buildForkContextSeed": "internal accessor/plumbing, not a user-facing control seam",

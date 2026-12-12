@@ -34240,6 +34240,7 @@ export class AgentSession {
 			const options: SimpleStreamOptions = {
 				apiKey,
 				sessionId: scope.sideSessionId,
+				providerSessionId: scope.sideSessionId,
 				reasoning: toReasoningEffort(scope.thinkingLevel),
 				hideThinkingSummary: scope.hideThinkingSummary,
 				serviceTier: scope.serviceTier,
@@ -34284,6 +34285,7 @@ export class AgentSession {
 				...candidate.options,
 				apiKey,
 				sessionId: scope.sideSessionId,
+				providerSessionId: scope.sideSessionId,
 				signal: requestSignal,
 				requestMaxRetries: 0,
 				streamMaxRetries: 0,

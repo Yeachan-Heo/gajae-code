@@ -6,6 +6,10 @@ You MUST summarize the prefix to provide context for the retained suffix:
 
 [What did the user ask for in this turn?]
 
+## User Language
+
+[Language of the user's own messages, or the one they asked to be answered in, e.g. "Korean". Ignore system reminders and other injected text. If this prefix has no message written by the user, write "Not shown here".]
+
 ## Early Progress
 - [Key decisions and work done in the prefix]
 
