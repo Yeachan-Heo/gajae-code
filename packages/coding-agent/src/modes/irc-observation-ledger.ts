@@ -2,8 +2,6 @@ import * as crypto from "node:crypto";
 
 import type { ParsedIrcMessage } from "./utils/irc-message";
 
-type InlineMode = "persistent" | "ephemeral";
-
 export const IRC_OBSERVATION_LEDGER_MAX_RECORDS = 10_000;
 export const IRC_OBSERVATION_LEDGER_MAX_RETAINED_UTF8_BYTES = 16 * 1024 * 1024;
 export const IRC_OBSERVATION_LEDGER_MAX_SEEN_IDENTITIES = 100_000;
@@ -27,10 +25,8 @@ export const __ircLedgerPerfCounters = {
 
 export type IrcObservationRecord = Readonly<
 	ParsedIrcMessage & {
-		mode: InlineMode;
 		observedAt: number;
 		sequence: number;
-		expiresAt?: number;
 		retainedUtf8Bytes: number;
 		/** Entry id of the session leaf at observation time; undefined if session was empty. */
 		anchorEntryId?: string;
@@ -132,12 +128,7 @@ export class IrcObservationLedger {
 		}
 	}
 
-	/** Inline observations expire after 10 seconds; closed-panel observations persist inline. */
-	observe(
-		message: ParsedIrcMessage,
-		panelVisibleAtObservation: boolean,
-		anchorEntryId?: string,
-	): IrcObservationRecord | undefined {
+	observe(message: ParsedIrcMessage, anchorEntryId?: string): IrcObservationRecord | undefined {
 		const existing = this.#records.get(message.observationId);
 		if (existing) return existing;
 		const estimatedBytes = measureRetainedUtf8Bytes(message);
@@ -145,13 +136,10 @@ export class IrcObservationLedger {
 		if (!this.#rememberObservationIdentity(message.observationId)) return undefined;
 
 		const observedAt = Date.now();
-		const mode: InlineMode = panelVisibleAtObservation ? "ephemeral" : "persistent";
 		const record: IrcObservationRecord = Object.freeze({
 			...message,
-			mode,
 			observedAt,
 			sequence: this.#nextSequence++,
-			...(mode === "ephemeral" ? { expiresAt: observedAt + 10_000 } : {}),
 			retainedUtf8Bytes: estimatedBytes,
 			...(anchorEntryId !== undefined ? { anchorEntryId } : {}),
 		});
@@ -167,12 +155,8 @@ export class IrcObservationLedger {
 		return this.#records.get(observationId);
 	}
 
-	getSidebarRecords(): readonly IrcObservationRecord[] {
+	getHistoryRecords(): readonly IrcObservationRecord[] {
 		return [...this.#records.values()];
-	}
-
-	getInlineProjection(now: number): readonly IrcObservationRecord[] {
-		return [...this.#records.values()].filter(record => record.mode === "persistent" || now < record.expiresAt!);
 	}
 
 	/** Returns and clears IDs whose retained payload was released. */

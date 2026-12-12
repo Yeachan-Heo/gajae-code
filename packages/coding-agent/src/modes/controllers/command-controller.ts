@@ -77,7 +77,6 @@ export function buildHelpMarkdown(keybindings: Pick<KeybindingsManager, "getAcce
 	const queueMessageKey = formatHotkeyMarkdownCode(displayKey("app.message.queue"));
 	const dequeueMessageKey = formatHotkeyMarkdownCode(displayKey("app.message.dequeue"));
 	const observeSessionsKey = formatHotkeyMarkdownCode(displayKey("app.session.observe"));
-	const jobsKey = formatHotkeyMarkdownCode(displayKey("app.jobs.open"));
 	const tasksKey = formatHotkeyMarkdownCode(displayKey("app.tasks.toggle"));
 	const ircKey = formatHotkeyMarkdownCode(displayKey("app.hub.irc.open"));
 	const autocompleteNavigationKeys = formatHotkeyMarkdownCode(
@@ -111,7 +110,7 @@ export function buildHelpMarkdown(keybindings: Pick<KeybindingsManager, "getAcce
 		"| Action | How |",
 		"|---|---|",
 		`| Agent Hub: Sessions | ${observeSessionsKey} or \`/hub sessions\` |`,
-		`| Agent Hub: Jobs | ${jobsKey} or ${tasksKey} or \`/hub jobs\` |`,
+		`| Agent Hub: Jobs | ${tasksKey} or \`/hub jobs\` |`,
 		`| Agent Hub: IRC | ${ircKey} or \`/hub irc\` |`,
 		"",
 		"**Finding commands**",
@@ -1219,7 +1218,7 @@ export class CommandController {
 		clearInteractiveActivityLoaders(this.ctx);
 
 		stopInteractiveActivityIndicator(this.ctx, { foregroundSettled: true });
-		this.ctx.resetIrcSidebarSession();
+		this.ctx.resetIrcSession();
 		this.ctx.resetObserverRegistry();
 		setSessionTerminalTitle(this.ctx.sessionManager.getSessionName(), this.ctx.sessionManager.getCwd());
 
@@ -1634,7 +1633,7 @@ export class CommandController {
 				this.ctx.showError("Handoff cancelled");
 				return;
 			}
-			this.ctx.resetIrcSidebarSession();
+			this.ctx.resetIrcSession();
 
 			// Rebuild chat from the new session (which now contains the handoff document)
 			this.ctx.rebuildChatFromMessages("replace-identity");

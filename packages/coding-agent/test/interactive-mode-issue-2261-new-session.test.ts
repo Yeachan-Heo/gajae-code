@@ -177,7 +177,7 @@ function createExtensionContext(success: boolean): {
 		},
 		loadingAnimation: { stop: vi.fn() },
 		statusContainer: { clear: vi.fn() },
-		resetIrcSidebarSession: vi.fn(),
+		resetIrcSession: vi.fn(),
 		statusLine: { invalidate: vi.fn(), setSessionStartTime: vi.fn() },
 		updateEditorTopBorder: vi.fn(),
 		ui: {

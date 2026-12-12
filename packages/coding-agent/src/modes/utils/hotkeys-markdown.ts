@@ -66,7 +66,6 @@ export function buildHotkeysMarkdown(bindings: HotkeysMarkdownBindings): string 
 		"| Key | Action |",
 		"|-----|--------|",
 		`| ${displayAppKey("app.session.observe")} | Agent Hub: Sessions (\`/hub sessions\`) |`,
-		`| ${displayAppKey("app.jobs.open")} | Agent Hub: Jobs (\`/hub jobs\`) |`,
 		`| ${displayAppKey("app.tasks.toggle")} | Agent Hub: Jobs (\`/hub jobs\`) |`,
 		`| ${displayAppKey("app.hub.irc.open")} | Agent Hub: IRC (\`/hub irc\`) |`,
 		"",

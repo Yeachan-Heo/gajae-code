@@ -725,7 +725,7 @@ export class ExtensionUiController {
 				await this.ctx.session.notifySessionIdentityChanged();
 				if (this.#isStopped()) return;
 				const sessionIdentityChanged = previousSessionId !== this.ctx.sessionManager.getSessionId();
-				if (sessionIdentityChanged) this.ctx.resetIrcSidebarSession();
+				if (sessionIdentityChanged) this.ctx.resetIrcSession();
 				this.ctx.rebuildInitialMessages(sessionIdentityChanged ? "replace-identity" : "reconcile-same-transcript");
 				await this.ctx.reloadTodos();
 				if (this.#isStopped()) return;
@@ -964,7 +964,7 @@ export class ExtensionUiController {
 				await this.ctx.session.notifySessionIdentityChanged();
 				if (this.#isStopped()) return;
 				const sessionIdentityChanged = previousSessionId !== this.ctx.sessionManager.getSessionId();
-				if (sessionIdentityChanged) this.ctx.resetIrcSidebarSession();
+				if (sessionIdentityChanged) this.ctx.resetIrcSession();
 				this.ctx.rebuildInitialMessages(sessionIdentityChanged ? "replace-identity" : "reconcile-same-transcript");
 				await this.ctx.reloadTodos();
 				if (this.#isStopped()) return;

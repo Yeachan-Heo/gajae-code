@@ -1737,7 +1737,7 @@ const BUILTIN_SLASH_COMMAND_REGISTRY: ReadonlyArray<SlashCommandSpec> = [
 		},
 		handleTui: (_command, runtime) => {
 			if (canClearComposer(runtime)) runtime.ctx.editor.setText("");
-			runtime.ctx.showJobsOverlay();
+			runtime.ctx.showSessionObserver("Jobs");
 		},
 	},
 	{
@@ -2047,7 +2047,7 @@ const BUILTIN_SLASH_COMMAND_REGISTRY: ReadonlyArray<SlashCommandSpec> = [
 		description: "Open Agent Hub: Jobs (monitors and cron)",
 		handleTui: (_command, runtime) => {
 			if (canClearComposer(runtime)) runtime.ctx.editor.setText("");
-			runtime.ctx.showJobsOverlay();
+			runtime.ctx.showSessionObserver("Jobs");
 		},
 	},
 	{

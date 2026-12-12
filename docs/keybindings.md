@@ -4,7 +4,7 @@ Run `/hotkeys` inside an `gjc` session to see the active chords for your current
 
 ## Agent Hub
 
-`/hub` or `app.session.observe` (default `Ctrl+S`) opens Sessions. Use `/hub sessions <id>` with a Task ID or the owned handle from a GJC receipt. `/hub jobs [id]`, `/jobs`, `/monitors`, `Alt+J` and `Alt+T` open Jobs. `/hub irc` or `app.hub.irc.open` (default `Alt+I`, replacing `app.irc.sidebar.toggle`) opens IRC. The palette also lists the three tabs.
+`/hub` or `app.session.observe` (default `Ctrl+S`) opens Sessions. Use `/hub sessions <id>` with a Task ID or the owned handle from a GJC receipt. `/hub jobs [id]`, `/jobs`, `/monitors` and `Alt+T` open Jobs. `/hub irc` or `app.hub.irc.open` (default `Alt+I`) opens IRC. The palette also lists the three tabs.
 
 Use `?` for inline navigation help. Escape backs out one level at a time. The child input owns text and Tab while composing; leave it before switching tabs.
 
@@ -173,7 +173,6 @@ Authoritative inventory of the keybinding registry, one row per action. Generate
 | `app.session.resume` | alt+shift+r | composer |
 | `app.session.observe` | ctrl+s | composer |
 | `app.session.dashboard` | _(none)_ | composer |
-| `app.jobs.open` | alt+j | composer |
 | `app.session.togglePath` | ctrl+p | selector |
 | `app.session.toggleSort` | ctrl+s | selector |
 | `app.session.rename` | ctrl+r | selector |

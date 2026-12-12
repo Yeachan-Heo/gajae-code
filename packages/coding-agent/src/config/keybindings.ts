@@ -58,7 +58,6 @@ interface AppKeybindings {
 	"app.session.resume": true;
 	"app.session.observe": true;
 	"app.session.dashboard": true;
-	"app.jobs.open": true;
 	"app.session.togglePath": true;
 	"app.session.toggleSort": true;
 	"app.session.rename": true;
@@ -219,10 +218,6 @@ export const KEYBINDINGS = {
 		description: "Show all persisted sessions dashboard",
 	},
 
-	"app.jobs.open": {
-		defaultKeys: "alt+j",
-		description: "Open Agent Hub: Jobs",
-	},
 	"app.session.togglePath": {
 		defaultKeys: "ctrl+p",
 		description: "Toggle session path display",

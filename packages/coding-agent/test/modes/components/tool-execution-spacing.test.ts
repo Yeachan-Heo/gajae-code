@@ -1,10 +1,8 @@
 import { afterEach, beforeAll, describe, expect, it, vi } from "bun:test";
 import { resetSettingsForTest, Settings } from "@gajae-code/coding-agent/config/settings";
-import { type IrcSidebarTheme, IrcSplitViewComponent } from "@gajae-code/coding-agent/modes/components/irc-sidebar";
 import { ToolExecutionComponent } from "@gajae-code/coding-agent/modes/components/tool-execution";
-import { IrcObservationLedger } from "@gajae-code/coding-agent/modes/irc-observation-ledger";
 import * as themeModule from "@gajae-code/coding-agent/modes/theme/theme";
-import { ImageProtocol, TERMINAL, type TUI } from "@gajae-code/tui";
+import { ImageProtocol, TERMINAL, type TUI, withTerminalGraphicsFallback } from "@gajae-code/tui";
 
 beforeAll(async () => {
 	resetSettingsForTest();
@@ -13,12 +11,6 @@ beforeAll(async () => {
 });
 
 const uiStub = { requestRender() {} } as unknown as TUI;
-
-const sidebarTheme = {
-	fg: (_color: "dim" | "accent", text: string) => text,
-	bold: (text: string) => text,
-	boxSharp: { vertical: "|" },
-} satisfies IrcSidebarTheme;
 
 const originalForceProtocol = Bun.env.PI_FORCE_IMAGE_PROTOCOL;
 const originalAllowPassthrough = Bun.env.PI_ALLOW_SIXEL_PASSTHROUGH;
@@ -133,20 +125,16 @@ it("lets untouched components follow automatic expansion", () => {
 	expect(Bun.stripANSI(component.render(80).join("\n"))).toContain("Args");
 });
 
-it("replaces generic SIXEL output while the IRC sidebar is visible and restores passthrough when hidden", () => {
+it("replaces generic SIXEL output in a graphics fallback and restores passthrough outside it", () => {
 	terminal.imageProtocol = ImageProtocol.Sixel;
 	Bun.env.PI_FORCE_IMAGE_PROTOCOL = "sixel";
 	Bun.env.PI_ALLOW_SIXEL_PASSTHROUGH = "1";
 	const sixel = "\x1bPqcustom-image\x1b\\";
 	const component = new ToolExecutionComponent("custom", {}, {}, undefined, uiStub);
 	component.updateResult({ content: [{ type: "text", text: `before\n${sixel}\nafter` }], isError: false }, false);
-	const split = new IrcSplitViewComponent(component, new IrcObservationLedger(), sidebarTheme);
-
-	expect(split.render(120).join("\n")).toContain(sixel);
-	split.setVisible(true);
-	const visible = split.render(120).join("\n");
+	expect(component.render(120).join("\n")).toContain(sixel);
+	const visible = withTerminalGraphicsFallback(() => component.render(120).join("\n"));
 	expect(visible).not.toContain("\x1bP");
-	expect(Bun.stripANSI(visible).split("[SIXEL image hidden while IRC sidebar is visible]").length - 1).toBe(1);
-	split.setVisible(false);
-	expect(split.render(120).join("\n")).toContain(sixel);
+	expect(Bun.stripANSI(visible).split("[SIXEL image hidden in this layout]").length - 1).toBe(1);
+	expect(component.render(120).join("\n")).toContain(sixel);
 });

@@ -29,9 +29,7 @@ test("hub autocomplete, tab and exact target dispatch share the TUI entry withou
 			showSessionObserver(...args: unknown[]) {
 				calls.push(args);
 			},
-			showJobsOverlay() {
-				calls.push(["Jobs"]);
-			},
+
 			showError() {
 				calls.push(["error"]);
 			},
@@ -225,10 +223,14 @@ test("Jobs retains failure evidence, confirmation is local and cancellation requ
 test("IRC counts only unseen retained observations and scrolls back without losing history", () => {
 	const { keys, view, ledger } = fixture();
 	for (let i = 0; i < 40; i++)
-		ledger.observe(
-			{ observationId: String(i), text: `검토 ${i}`, timestamp: 1, from: "alpha", to: "beta", kind: "incoming" },
-			false,
-		);
+		ledger.observe({
+			observationId: String(i),
+			text: `검토 ${i}`,
+			timestamp: 1,
+			from: "alpha",
+			to: "beta",
+			kind: "incoming",
+		});
 	expect(view()).toContain("40 unread");
 	keys(prev);
 	expect(view()).toContain("검토 39");

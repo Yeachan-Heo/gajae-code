@@ -78,12 +78,6 @@ import { GajaePetWidget, type PetMode } from "./components/gajae-pet-widget";
 import type { HookEditorComponent } from "./components/hook-editor";
 import type { HookInputComponent } from "./components/hook-input";
 import type { HookSelectorComponent } from "./components/hook-selector";
-import {
-	computeIrcSplitWidths,
-	getIrcSidebarSemanticToken,
-	IrcLeftLaneComponent,
-	IrcSplitViewComponent,
-} from "./components/irc-sidebar";
 import { createNativePetTransport, type ItermPetTransport } from "./components/iterm-pet-transport";
 import {
 	getItermPetAvailability,
@@ -248,7 +242,7 @@ export function resolveActivityIndicatorMessage(
 const WELCOME_RESERVED_CONTAINER_CHILD_LIMIT = 8;
 const COMPOSER_RIGHT_GUTTER_WIDTH = 1;
 
-const IRC_SIDEBAR_TOGGLE_SHADOWING_ACTIONS: readonly AppKeybinding[] = [
+const IRC_HUB_SHADOWING_ACTIONS: readonly AppKeybinding[] = [
 	"app.plan.toggle",
 	"app.session.new",
 	"app.session.tree",
@@ -258,7 +252,7 @@ const IRC_SIDEBAR_TOGGLE_SHADOWING_ACTIONS: readonly AppKeybinding[] = [
 	"app.stt.toggle",
 	"app.clipboard.copyLine",
 	"app.session.observe",
-	"app.jobs.open",
+	"app.tasks.toggle",
 	"app.tool.backgroundFold",
 ];
 
@@ -602,9 +596,6 @@ export class InteractiveMode implements InteractiveModeContext {
 	#eventBus?: EventBus;
 	#eventBusUnsubscribers: Array<() => void> = [];
 	#welcomeComponent?: WelcomeComponent;
-	#ircSplitView: IrcSplitViewComponent;
-	#ircSidebarAvailable = false;
-	#ircSidebarRequestedVisible = false;
 	#topBorderClearedEditors = new WeakSet<object>();
 
 	constructor(
@@ -751,7 +742,6 @@ export class InteractiveMode implements InteractiveModeContext {
 		}
 		this.ui.setClearOnShrink(settings.get("clearOnShrink"));
 		this.chatContainer = new Container();
-		this.#ircSplitView = new IrcSplitViewComponent(this.chatContainer, this.ircLedger, () => theme);
 		this.pendingMessagesContainer = new Container();
 		this.statusContainer = new Container();
 		this.todoContainer = new Container();
@@ -772,7 +762,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			this.#syncEditorMaxHeight();
 			this.updateEditorChrome();
 			this.editor.invalidate();
-			this.#invalidateIrcSidebarRender();
+			clearRenderCache();
 			this.ui.requestResizeRender();
 		};
 		process.stdout.on("resize", this.#resizeHandler);
@@ -940,8 +930,8 @@ export class InteractiveMode implements InteractiveModeContext {
 			this.#welcomeComponent.playIntro(() => this.ui.requestRender());
 		}
 
-		this.ui.addChild(this.#ircSplitView);
-		this.ui.setViewportAnchorComponent(this.#ircSplitView);
+		this.ui.addChild(this.chatContainer);
+		this.ui.setViewportAnchorComponent(this.chatContainer);
 
 		this.ui.addChild(this.pendingMessagesContainer);
 		this.ui.addChild(this.statusContainer);
@@ -1054,8 +1044,6 @@ export class InteractiveMode implements InteractiveModeContext {
 		await this.#startConfigHotReload();
 		if (this.#stopped) return;
 		this.syncActivityIndicator();
-		if (this.settings.get("tasksPane.defaultVisible")) this.showTasksPane();
-		this.#syncIrcSidebarAvailabilityFromSettings();
 		this.ui.requestRender(true);
 		if (this.#welcomeComponent) {
 			const welcomeComponent = this.#welcomeComponent;
@@ -1229,7 +1217,6 @@ export class InteractiveMode implements InteractiveModeContext {
 		onThemeChange(() => {
 			if (this.#stopped) return;
 			clearRenderCache();
-			this.#ircSplitView.invalidateTheme();
 			configureDefaultComposerChrome(this.editor);
 			this.editor.setPlaceholder(this.#getComposerPlaceholder());
 			this.ui.invalidate();
@@ -1713,10 +1700,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	}
 
 	#addTodoContent(lines: string[]): void {
-		const content = new Text(lines.join("\n"), 1, 0);
-		this.todoContainer.addChild(
-			new IrcLeftLaneComponent(content, width => this.#ircSplitView.effectiveSidebarVisible(width)),
-		);
+		this.todoContainer.addChild(new Text(lines.join("\n"), 1, 0));
 	}
 
 	#renderTodoList(): void {
@@ -1857,7 +1841,6 @@ export class InteractiveMode implements InteractiveModeContext {
 				if (signal.aborted || this.#stopped || this.#isShuttingDown || !result.applied) return;
 				this.#selectorController.refreshConfiguration();
 				this.#syncEditorMaxHeight();
-				this.#syncIrcSidebarAvailabilityFromSettings();
 				this.updateEditorChrome();
 				this.showStatus(
 					result.settingsChanged
@@ -2381,7 +2364,6 @@ export class InteractiveMode implements InteractiveModeContext {
 		options?: { updateFooter?: boolean; populateHistory?: boolean },
 	): void {
 		this.#uiHelpers.renderSessionContext(sessionContext, options);
-		this.#eventController.reconcileIrcExpiryTimers(this.#uiHelpers.getRenderedIrcInlineComponents());
 	}
 
 	rebuildInitialMessages(
@@ -2654,14 +2636,6 @@ export class InteractiveMode implements InteractiveModeContext {
 		return identityMap;
 	}
 
-	showJobsOverlay(): void {
-		this.showSessionObserver("Jobs");
-	}
-
-	showTasksPane(): void {
-		this.showSessionObserver("Jobs");
-	}
-
 	resetObserverRegistry(): void {
 		this.#observerRegistry.resetSessions();
 		this.#observerRegistry.setMainSession(this.sessionManager.getSessionFile() ?? undefined);
@@ -2909,12 +2883,10 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#inputController.setToolsExpanded(expanded);
 	}
 
-	#resolveEffectiveIrcSidebarToggleKey(): string | null {
+	#resolveEffectiveIrcHubKey(): string | null {
 		for (const key of this.keybindings.getKeys("app.hub.irc.open")) {
 			if (this.editor.hasActionKey(key)) continue;
-			const shadowed = IRC_SIDEBAR_TOGGLE_SHADOWING_ACTIONS.some(action =>
-				this.keybindings.getKeys(action).includes(key),
-			);
+			const shadowed = IRC_HUB_SHADOWING_ACTIONS.some(action => this.keybindings.getKeys(action).includes(key));
 			if (!shadowed) return key;
 		}
 		return null;
@@ -2922,56 +2894,13 @@ export class InteractiveMode implements InteractiveModeContext {
 
 	captureIrcArrivalSnapshot(): IrcArrivalSnapshot {
 		return {
-			panelVisible: this.#ircSplitView.effectiveSidebarVisible(this.ui.terminal.columns),
-			panelRequestedVisible: this.#ircSidebarRequestedVisible,
-			sidebarAvailable: this.#ircSidebarAvailable,
-			resolvedToggleKey: this.#resolveEffectiveIrcSidebarToggleKey(),
+			resolvedToggleKey: this.#resolveEffectiveIrcHubKey(),
 		};
 	}
-	toggleIrcSidebar(): void {
-		if (
-			!this.#ircSidebarAvailable ||
-			this.settings.get("irc.enabled") !== true ||
-			this.settings.get("irc.sidebar.enabled") !== true
-		)
-			return;
-		this.#ircSidebarRequestedVisible = !this.#ircSidebarRequestedVisible;
-		this.#ircSplitView.setVisible(this.#ircSidebarRequestedVisible);
-		this.#invalidateIrcSidebarRender();
-		this.ui.requestRender();
-	}
-
-	applyIrcSidebarAvailability(enabled: boolean): void {
-		this.#ircSidebarAvailable = enabled;
-		this.#ircSplitView.setVisible(enabled && this.#ircSidebarRequestedVisible);
-		this.#invalidateIrcSidebarRender();
-		this.ui.requestRender();
-	}
-
-	#syncIrcSidebarAvailabilityFromSettings(): void {
-		this.applyIrcSidebarAvailability(
-			this.settings.get("irc.enabled") === true && this.settings.get("irc.sidebar.enabled") === true,
-		);
-	}
-
-	resetIrcSidebarSession(): void {
-		const sidebarVisible = this.#ircSplitView.effectiveSidebarVisible(this.ui.terminal.columns);
-		const rightWidth = computeIrcSplitWidths(this.ui.terminal.columns).rightWidth;
-		const beforeToken = sidebarVisible ? getIrcSidebarSemanticToken(this.ircLedger, rightWidth) : "";
+	resetIrcSession(): void {
 		this.ircLedger.reset({ retireCurrentSessionIdentities: true });
-		this.#ircSplitView.resetSource();
-		const afterToken = sidebarVisible ? getIrcSidebarSemanticToken(this.ircLedger, rightWidth) : "";
-		this.#eventController.resetIrcObservations();
-		this.#ircSidebarRequestedVisible = false;
-		this.#ircSplitView.setVisible(false);
-		this.#uiHelpers.resetIrcSidebarHint();
-		this.#syncIrcSidebarAvailabilityFromSettings();
-		if (sidebarVisible && beforeToken !== afterToken) this.recordVisibleTranscriptMutation();
-	}
-
-	#invalidateIrcSidebarRender(): void {
-		clearRenderCache();
-		this.#ircSplitView.invalidate();
+		this.#eventController.resetIrcSession();
+		this.#uiHelpers.resetIrcHint();
 	}
 
 	toggleThinkingBlockVisibility(): void {

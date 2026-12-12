@@ -188,10 +188,6 @@ export type TodoPhase = {
 };
 
 export type IrcArrivalSnapshot = Readonly<{
-	panelVisible: boolean;
-	/** User-requested open state; may be true while the panel yields at narrow widths. */
-	panelRequestedVisible: boolean;
-	sidebarAvailable: boolean;
 	resolvedToggleKey: string | null;
 }>;
 
@@ -386,11 +382,9 @@ export interface InteractiveModeContext {
 	reloadTodos(): Promise<void>;
 	toggleTodoExpansion(): void;
 
-	// IRC sidebar
-	toggleIrcSidebar(): void;
+	// IRC history
 	captureIrcArrivalSnapshot(): IrcArrivalSnapshot;
-	applyIrcSidebarAvailability(enabled: boolean): void;
-	resetIrcSidebarSession(): void;
+	resetIrcSession(): void;
 	// Command handling
 	handleExportCommand(text: string): Promise<void>;
 	handleShareCommand(): Promise<void>;
@@ -461,8 +455,6 @@ export interface InteractiveModeContext {
 	showHookConfirm(title: string, message: string): Promise<boolean>;
 	showDebugSelector(): void;
 	showSessionObserver(tab?: HubTab, id?: string): void;
-	showJobsOverlay(): void;
-	showTasksPane(): void;
 	showTranscriptViewer(): void;
 	isTranscriptViewerOpen(): boolean;
 	refreshTranscriptViewer(): void;

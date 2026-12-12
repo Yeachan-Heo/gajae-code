@@ -3,9 +3,7 @@ import type { AssistantMessage } from "@gajae-code/ai";
 import { resetSettingsForTest, Settings } from "@gajae-code/coding-agent/config/settings";
 import { AssistantMessageComponent } from "@gajae-code/coding-agent/modes/components/assistant-message";
 import { HookSelectorComponent } from "@gajae-code/coding-agent/modes/components/hook-selector";
-import { IrcSplitViewComponent } from "@gajae-code/coding-agent/modes/components/irc-sidebar";
-import { IrcObservationLedger } from "@gajae-code/coding-agent/modes/irc-observation-ledger";
-import { setThemeInstance, theme } from "@gajae-code/coding-agent/modes/theme/theme";
+import { setThemeInstance } from "@gajae-code/coding-agent/modes/theme/theme";
 import { Container, Text, TUI, visibleWidth } from "@gajae-code/tui";
 import { VirtualTerminal } from "../../tui/test/virtual-terminal";
 import { loadTestTheme } from "./helpers/test-theme";
@@ -117,7 +115,6 @@ describe("issue #1979 Korean assistant prose wrap", () => {
 		const chatContainer = new Container();
 		const assistant = new AssistantMessageComponent(assistantMessage(prose));
 		chatContainer.addChild(assistant);
-		const splitView = new IrcSplitViewComponent(chatContainer, new IrcObservationLedger(), () => theme);
 		const pendingMessagesContainer = new Container();
 		const statusContainer = new Container();
 		statusContainer.addChild(new Text("widget: ready", 1, 0));
@@ -142,7 +139,7 @@ describe("issue #1979 Korean assistant prose wrap", () => {
 			},
 		);
 
-		tui.addChild(splitView);
+		tui.addChild(chatContainer);
 		tui.addChild(pendingMessagesContainer);
 		tui.addChild(statusContainer);
 		tui.addChild(todoContainer);

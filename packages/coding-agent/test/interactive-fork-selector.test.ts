@@ -46,7 +46,7 @@ interface Harness {
 	errors: string[];
 	warnings: string[];
 	focused: Component[];
-	resetIrcSidebarSession: () => void;
+	resetIrcSession: () => void;
 	rebuildInitialMessages: (mode: "replace-identity") => void;
 	cancelGoalContinuation: () => void;
 	scheduleGoalContinuation: () => void;
@@ -124,7 +124,7 @@ async function createHarness(
 	const errors: string[] = [];
 	const warnings: string[] = [];
 	const focused: Component[] = [];
-	const resetIrcSidebarSession = vi.fn();
+	const resetIrcSession = vi.fn();
 	const rebuildInitialMessages = vi.fn();
 	const cancelGoalContinuation = vi.fn();
 	const scheduleGoalContinuation = vi.fn();
@@ -161,7 +161,7 @@ async function createHarness(
 		showStatus: (message: string) => statuses.push(message),
 		showError: (message: string) => errors.push(message),
 		showWarning: (message: string) => warnings.push(message),
-		resetIrcSidebarSession,
+		resetIrcSession,
 		rebuildInitialMessages,
 		goalModeController: {
 			enabled: false,
@@ -187,7 +187,7 @@ async function createHarness(
 		errors,
 		warnings,
 		focused,
-		resetIrcSidebarSession,
+		resetIrcSession,
 		rebuildInitialMessages,
 		cancelGoalContinuation,
 		scheduleGoalContinuation,
@@ -296,7 +296,7 @@ describe("interactive /fork prompt selector", () => {
 		expect(harness.editorContainer.children).toEqual([harness.editor]);
 		expect(harness.editor.getText()).toBe(selected);
 		expect(promptSpy).not.toHaveBeenCalled();
-		expect(harness.resetIrcSidebarSession).toHaveBeenCalledTimes(1);
+		expect(harness.resetIrcSession).toHaveBeenCalledTimes(1);
 		expect(harness.rebuildInitialMessages).toHaveBeenCalledWith("replace-identity");
 		expect(harness.ctx.resetObserverRegistry).toHaveBeenCalledTimes(1);
 		expect(harness.ctx.reloadTodos).toHaveBeenCalledTimes(1);
@@ -344,7 +344,7 @@ describe("interactive /fork prompt selector", () => {
 		expect(fs.readFileSync(parentFile)).toEqual(parentBytes);
 		expect(harness.editorContainer.children).toEqual([harness.editor]);
 		expect(harness.editor.getText()).toBe("");
-		expect(harness.resetIrcSidebarSession).not.toHaveBeenCalled();
+		expect(harness.resetIrcSession).not.toHaveBeenCalled();
 		expect(harness.cancelGoalContinuation).toHaveBeenCalledTimes(1);
 		expect(harness.scheduleGoalContinuation).toHaveBeenCalledTimes(1);
 	});
@@ -363,7 +363,7 @@ describe("interactive /fork prompt selector", () => {
 
 		expect(harness.editorContainer.children).toEqual([harness.editor]);
 		expect(harness.session.sessionFile).toBe(originalFile);
-		expect(harness.resetIrcSidebarSession).not.toHaveBeenCalled();
+		expect(harness.resetIrcSession).not.toHaveBeenCalled();
 		expect(harness.warnings.length + harness.errors.length + harness.statuses.length).toBeGreaterThan(0);
 	});
 	it.each([
@@ -409,7 +409,7 @@ describe("interactive /fork prompt selector", () => {
 		expect(harness.statuses).toContain("Wait for the pending message to be submitted or cancel it before forking.");
 		expect(harness.cancelGoalContinuation).toHaveBeenCalledTimes(1);
 		expect(harness.scheduleGoalContinuation).toHaveBeenCalledTimes(1);
-		expect(harness.resetIrcSidebarSession).not.toHaveBeenCalled();
+		expect(harness.resetIrcSession).not.toHaveBeenCalled();
 	});
 
 	it("preserves the parent and composer when a branch hook cancels selection", async () => {
@@ -427,7 +427,7 @@ describe("interactive /fork prompt selector", () => {
 		expect(harness.editorContainer.children).toEqual([harness.editor]);
 		expect(harness.editor.getText()).toBe("");
 		expect(harness.statuses).toContain("Fork cancelled");
-		expect(harness.resetIrcSidebarSession).not.toHaveBeenCalled();
+		expect(harness.resetIrcSession).not.toHaveBeenCalled();
 		expect(harness.cancelGoalContinuation).toHaveBeenCalledTimes(1);
 		expect(harness.scheduleGoalContinuation).toHaveBeenCalledTimes(1);
 	});
@@ -463,7 +463,7 @@ describe("interactive /fork prompt selector", () => {
 		expect(harness.editorContainer.children).toEqual([harness.editor]);
 		expect(harness.editor.getText()).toBe("");
 		expect(harness.errors.join("\n")).toContain("disk failure");
-		expect(harness.resetIrcSidebarSession).not.toHaveBeenCalled();
+		expect(harness.resetIrcSession).not.toHaveBeenCalled();
 		expect(harness.ctx.reloadTodos).not.toHaveBeenCalled();
 		expect(harness.ctx.resetObserverRegistry).not.toHaveBeenCalled();
 		expect(harness.committedUiCleanup).not.toHaveBeenCalled();
@@ -531,7 +531,7 @@ describe("interactive /fork prompt selector", () => {
 			expect(renderedMessages).toBe(4);
 			expect(observedFile).toBe(childFile);
 			expect(todoFile).toBe(childFile);
-			expect(harness.resetIrcSidebarSession).toHaveBeenCalledTimes(1);
+			expect(harness.resetIrcSession).toHaveBeenCalledTimes(1);
 			expect(harness.committedUiCleanup).toHaveBeenCalledTimes(1);
 			expect(harness.ctx.statusLine.setSessionStartTime).toHaveBeenCalledTimes(1);
 			expect(titleGenerator.setSessionTerminalTitle).toHaveBeenLastCalledWith(
@@ -598,7 +598,7 @@ describe("interactive /fork prompt selector", () => {
 		}
 		expect(closeBtw).toHaveBeenCalledTimes(1);
 		expect(harness.session.sessionFile).toBe(parentFile);
-		expect(harness.resetIrcSidebarSession).not.toHaveBeenCalled();
+		expect(harness.resetIrcSession).not.toHaveBeenCalled();
 		expect(harness.committedUiCleanup).not.toHaveBeenCalled();
 	});
 
@@ -704,7 +704,7 @@ describe("interactive /fork prompt selector", () => {
 		expect(fs.readFileSync(parentFile)).toEqual(parentBytes);
 		expect(harness.session.agent.sessionId).toBe(harness.sessionManager.getSessionId());
 		expect(harness.session.messages).toHaveLength(4);
-		expect(harness.resetIrcSidebarSession).toHaveBeenCalledTimes(1);
+		expect(harness.resetIrcSession).toHaveBeenCalledTimes(1);
 		expect(harness.rebuildInitialMessages).toHaveBeenCalledWith("replace-identity");
 		expect(harness.ctx.reloadTodos).toHaveBeenCalledTimes(1);
 		expect(harness.editor.getText()).toBe("prompt-3");
@@ -727,7 +727,7 @@ describe("interactive /fork prompt selector", () => {
 		expect(branch).toHaveBeenCalledTimes(1);
 		gate.resolve({ selectedText: "prompt-3", cancelled: true });
 		await waitForSelectorClosed(harness);
-		expect(harness.resetIrcSidebarSession).not.toHaveBeenCalled();
+		expect(harness.resetIrcSession).not.toHaveBeenCalled();
 		expect(harness.session.sessionFile).toBe(parentFile);
 		expect(fs.readFileSync(parentFile)).toEqual(parentBytes);
 		expect(harness.editorContainer.children).toEqual([harness.editor]);

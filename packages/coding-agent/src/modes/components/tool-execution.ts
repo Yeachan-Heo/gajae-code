@@ -451,7 +451,7 @@ function ensureInvalidate(component: unknown, sixel = false): Component {
 	return inner;
 }
 
-const SIXEL_FALLBACK_PLACEHOLDER = "[SIXEL image hidden while IRC sidebar is visible]";
+const SIXEL_FALLBACK_PLACEHOLDER = "[SIXEL image hidden in this layout]";
 
 function replaceSixelOutputForGraphicsFallback(text: string): string {
 	const lines = text.split("\n");

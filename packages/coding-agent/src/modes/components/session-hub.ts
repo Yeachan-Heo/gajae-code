@@ -1,7 +1,7 @@
 import { Container, type KeyId, matchesKey, truncateToWidth } from "@gajae-code/tui";
 import type { IrcObservationLedger } from "../irc-observation-ledger";
 import { theme } from "../theme/theme";
-import { getIrcSidebarSemanticProjection } from "./irc-sidebar";
+import { getIrcHistorySemanticProjection } from "./irc-history";
 import { type JobsOverlayCallbacks, JobsOverlayComponent, type JobsOverlayController } from "./jobs-overlay";
 import { buildJobsListItems } from "./jobs-overlay-model";
 import type { SessionObserverOverlayComponent } from "./session-observer-overlay";
@@ -84,7 +84,7 @@ export class SessionHub extends Container {
 		}
 	}
 	#history(width: number) {
-		const { lines } = getIrcSidebarSemanticProjection(this.ledger, width);
+		const { lines } = getIrcHistorySemanticProjection(this.ledger, width);
 		if (!lines.length) return ["No IRC observations  Esc:main"];
 		this.#ircHeight = Math.max(1, (process.stdout.rows || 40) - 2);
 		this.#ircEnd = Math.max(0, lines.length - this.#ircHeight);

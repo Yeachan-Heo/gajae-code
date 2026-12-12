@@ -9,7 +9,6 @@ describe("Agent Hub discovery", () => {
 	it("shows accessible remapped bindings and the hub command in help and hotkeys", () => {
 		const keybindings = KeybindingsManager.inMemory({
 			"app.session.observe": "ctrl+1",
-			"app.jobs.open": "ctrl+2",
 			"app.tasks.toggle": "ctrl+3",
 			"app.hub.irc.open": "ctrl+4",
 		});
@@ -23,10 +22,9 @@ describe("Agent Hub discovery", () => {
 			expect(markdown).toContain("`/hub [sessions|jobs|irc] [id]`");
 		}
 		expect(help).toContain("| Agent Hub: Sessions | `⌃1 (Control+1)` or `/hub sessions` |");
-		expect(help).toContain("| Agent Hub: Jobs | `⌃2 (Control+2)` or `⌃3 (Control+3)` or `/hub jobs` |");
+		expect(help).toContain("| Agent Hub: Jobs | `⌃3 (Control+3)` or `/hub jobs` |");
 		expect(help).toContain("| Agent Hub: IRC | `⌃4 (Control+4)` or `/hub irc` |");
 		expect(hotkeys).toContain("| `⌃1 (Control+1)` | Agent Hub: Sessions (`/hub sessions`) |");
-		expect(hotkeys).toContain("| `⌃2 (Control+2)` | Agent Hub: Jobs (`/hub jobs`) |");
 		expect(hotkeys).toContain("| `⌃3 (Control+3)` | Agent Hub: Jobs (`/hub jobs`) |");
 		expect(hotkeys).toContain("| `⌃4 (Control+4)` | Agent Hub: IRC (`/hub irc`) |");
 	});
@@ -34,7 +32,6 @@ describe("Agent Hub discovery", () => {
 	it("marks unbound hub shortcuts disabled while preserving slash-command discovery", () => {
 		const keybindings = KeybindingsManager.inMemory({
 			"app.session.observe": [],
-			"app.jobs.open": [],
 			"app.tasks.toggle": [],
 			"app.hub.irc.open": [],
 		});
@@ -42,10 +39,10 @@ describe("Agent Hub discovery", () => {
 		const hotkeys = buildHotkeysMarkdown({ keybindings });
 
 		expect(help).toContain("| Agent Hub: Sessions | `Disabled` or `/hub sessions` |");
-		expect(help).toContain("| Agent Hub: Jobs | `Disabled` or `Disabled` or `/hub jobs` |");
+		expect(help).toContain("| Agent Hub: Jobs | `Disabled` or `/hub jobs` |");
 		expect(help).toContain("| Agent Hub: IRC | `Disabled` or `/hub irc` |");
 		expect(hotkeys).toContain("| `Disabled` | Agent Hub: Sessions (`/hub sessions`) |");
-		expect(hotkeys.match(/\| `Disabled` \| Agent Hub: Jobs/g)).toHaveLength(2);
+		expect(hotkeys.match(/\| `Disabled` \| Agent Hub: Jobs/g)).toHaveLength(1);
 		expect(hotkeys).toContain("| `Disabled` | Agent Hub: IRC (`/hub irc`) |");
 	});
 });

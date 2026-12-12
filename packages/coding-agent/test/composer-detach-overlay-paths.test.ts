@@ -15,15 +15,14 @@ import { RawSseDebugBuffer } from "../src/debug/raw-sse-buffer";
 import { BorderedLoader } from "../src/modes/components/bordered-loader";
 import { CustomEditor } from "../src/modes/components/custom-editor";
 import { PetFramedEditor } from "../src/modes/components/gajae-pet-widget";
-import { JobsOverlayComponent } from "../src/modes/components/jobs-overlay";
 import { MCPAddWizard } from "../src/modes/components/runtime-mcp-add-wizard";
-import { TasksPaneComponent } from "../src/modes/components/tasks-pane";
+import { SessionHub } from "../src/modes/components/session-hub";
 import { CommandController } from "../src/modes/controllers/command-controller";
 import { MCPCommandController } from "../src/modes/controllers/runtime-mcp-command-controller";
 import { SelectorController } from "../src/modes/controllers/selector-controller";
+import { IrcObservationLedger } from "../src/modes/irc-observation-ledger";
 import { JobsObserver } from "../src/modes/jobs-observer";
 import { SessionObserverRegistry } from "../src/modes/session-observer-registry";
-import { TasksAggregator } from "../src/modes/tasks-aggregator";
 import { getCurrentThemeName, initTheme, setTheme, setThemeInstance } from "../src/modes/theme/theme";
 import type { InteractiveModeContext } from "../src/modes/types";
 import { loadTestTheme } from "./helpers/test-theme";
@@ -70,22 +69,30 @@ function makeComposerHarness() {
 	const editorContainer = new Container();
 	editorContainer.addChild(editor);
 	const chatContainer = new Container();
+	const overlays: SessionHub[] = [];
 	const ctx = {
 		editor,
 		editorContainer,
 		chatContainer,
+		session: {},
+		keybindings: { getKeys: () => [] },
+		ircLedger: new IrcObservationLedger(),
 		showWarning: () => {},
 		showError: () => {},
 		showStatus: () => {},
 		isStopped: () => false,
 		ui: {
+			showOverlay: (overlay: SessionHub) => {
+				overlays.push(overlay);
+				return { hide: () => overlays.splice(overlays.indexOf(overlay), 1) };
+			},
 			setFocus: () => {},
 			requestRender: () => {},
 			requestLayoutRender: () => {},
 			terminal: { rows: 30, columns: 80 },
 		},
 	} as unknown as InteractiveModeContext;
-	return { editor, editorContainer, chatContainer, ctx };
+	return { editor, editorContainer, chatContainer, ctx, overlays };
 }
 
 /**
@@ -247,7 +254,7 @@ async function seedExclusiveDatedLog(): Promise<void> {
 }
 
 describe("reusable composer lifecycle across remaining overlay open paths (#4657)", () => {
-	test("jobs overlay open does not dispose the reusable composer", async () => {
+	test("Hub Jobs preserves the reusable composer and its draft", async () => {
 		const globals = snapshotLifecycleGlobals();
 		const harness = makeComposerHarness();
 		const invalidations = countInvalidations(harness.editor);
@@ -258,47 +265,24 @@ describe("reusable composer lifecycle across remaining overlay open paths (#4657
 			setThemeInstance(testTheme);
 			setDefaultTabWidth(defaultWidth);
 			const observer = new JobsObserver(new AsyncJobManager({ onJobComplete: async () => {} }), undefined);
+			harness.editor.setText("  한글 draft\nsecond line  ");
+			harness.editor.handleInput("\u001b[D");
+			const cursor = harness.editor.getCursor();
 			let previous = 0;
 			for (let cycle = 0; cycle < 4; cycle += 1) {
-				controller.showJobsOverlay(observer);
-				const overlay = harness.editorContainer.children.find(child => child instanceof JobsOverlayComponent);
-				expect(overlay).toBeDefined();
+				controller.showSessionObserver(new SessionObserverRegistry(), observer, "Jobs");
+				const overlay = harness.overlays[0];
+				expect(overlay).toBeInstanceOf(SessionHub);
+				expect(overlay.render(100).join("\n")).toContain("[Jobs 0]");
 				// Production close: cancel the overlay's focus list.
 				overlay?.handleInput(CANCEL_KEY);
+				expect(harness.overlays).toHaveLength(0);
 				expect(harness.editorContainer.children).toEqual([harness.editor]);
+				expect(harness.editor.getText()).toBe("  한글 draft\nsecond line  ");
+				expect(harness.editor.getCursor()).toEqual(cursor);
 				previous = expectTabWidthToggleInvalidates(invalidations, previous, defaultWidth);
 			}
-			expect(previous).toBeGreaterThanOrEqual(4);
-			expectDisposedEditorStopsInvalidating(harness.editor, harness.editorContainer, invalidations, defaultWidth);
-		} finally {
-			harness.editorContainer.clear();
-			await restoreLifecycleGlobals(globals);
-		}
-	});
-
-	test("tasks pane open does not dispose the reusable composer", async () => {
-		const globals = snapshotLifecycleGlobals();
-		const harness = makeComposerHarness();
-		const invalidations = countInvalidations(harness.editor);
-		const controller = new SelectorController(harness.ctx);
-		const defaultWidth = 3;
-
-		try {
-			setThemeInstance(testTheme);
-			setDefaultTabWidth(defaultWidth);
-			const manager = new AsyncJobManager({ onJobComplete: async () => {} });
-			const observer = new JobsObserver(manager, undefined);
-			const aggregator = new TasksAggregator(manager, observer, new SessionObserverRegistry(), undefined);
-			let previous = 0;
-			for (let cycle = 0; cycle < 4; cycle += 1) {
-				controller.showTasksPane(aggregator);
-				const pane = harness.editorContainer.children.find(child => child instanceof TasksPaneComponent);
-				expect(pane).toBeDefined();
-				// Production close: cancel the pane's focus list.
-				pane?.handleInput(CANCEL_KEY);
-				expect(harness.editorContainer.children).toEqual([harness.editor]);
-				previous = expectTabWidthToggleInvalidates(invalidations, previous, defaultWidth);
-			}
+			observer.dispose();
 			expect(previous).toBeGreaterThanOrEqual(4);
 			expectDisposedEditorStopsInvalidating(harness.editor, harness.editorContainer, invalidations, defaultWidth);
 		} finally {
@@ -406,12 +390,9 @@ describe("reusable composer lifecycle across remaining overlay open paths (#4657
 			// container exactly as the production open paths do. The pending log
 			// load must then discard its viewer instead of clearing and mounting
 			// over the new owner.
-			const observer = new JobsObserver(new AsyncJobManager({ onJobComplete: async () => {} }), undefined);
-			controller.showJobsOverlay(observer);
-			const overlay = harness.editorContainer.children.find(
-				(child): child is JobsOverlayComponent => child instanceof JobsOverlayComponent,
-			);
-			if (!overlay) throw new Error("Expected the jobs overlay to mount");
+			controller.showDebugSelector();
+			const overlay = harness.editorContainer.children.find(child => child instanceof DebugSelectorComponent);
+			if (!overlay) throw new Error("Expected the newer debug selector to mount");
 
 			// Settle window: the stale log continuation (if it wrongly mounts)
 			// runs within this bounded sleep; the assertion below is structural.

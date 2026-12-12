@@ -197,7 +197,6 @@ export class InputController {
 			},
 			"app.session.dashboard": () => this.ctx.showSessionsDashboard(),
 			"app.transcript.browse": () => this.ctx.showTranscriptViewer(),
-			"app.jobs.open": () => this.ctx.showJobsOverlay(),
 			"app.plan.toggle": () => this.ctx.planModeController.handleCommand(),
 			"app.mode.cycle": () => this.ctx.planModeController.handleCommand(),
 			"app.history.search": () => this.ctx.showHistorySearch(),
@@ -205,7 +204,7 @@ export class InputController {
 			"app.hub.irc.open": () => this.ctx.showSessionObserver("IRC"),
 			"app.transcript.prevTurn": () => this.#jumpTranscriptTurn(-1),
 			"app.transcript.nextTurn": () => this.#jumpTranscriptTurn(1),
-			"app.tasks.toggle": () => this.ctx.showTasksPane(),
+			"app.tasks.toggle": () => this.ctx.showSessionObserver("Jobs"),
 			"app.todo.toggle": () => this.ctx.toggleTodoExpansion(),
 			"app.queue.togglePane": () => this.toggleQueuePane(),
 			"app.message.sendNow": () => this.sendNow(),
@@ -946,7 +945,7 @@ export class InputController {
 		// Wire up extension shortcuts
 		this.registerExtensionShortcuts();
 
-		for (const action of ["app.session.observe", "app.jobs.open", "app.hub.irc.open"] as const)
+		for (const action of ["app.session.observe", "app.tasks.toggle", "app.hub.irc.open"] as const)
 			this.#registerCommandPaletteAction(action, async () => {
 				await this.actionRegistry.executeFresh(action);
 			});
@@ -1044,11 +1043,6 @@ export class InputController {
 		for (const key of this.ctx.keybindings.getKeys("app.session.observe")) {
 			this.ctx.editor.setCustomKeyHandler(key, () => {
 				this.#executeAction("app.session.observe");
-			});
-		}
-		for (const key of this.ctx.keybindings.getKeys("app.jobs.open")) {
-			this.ctx.editor.setCustomKeyHandler(key, () => {
-				this.#executeAction("app.jobs.open");
 			});
 		}
 		for (const key of this.ctx.keybindings.getKeys("app.tasks.toggle")) {

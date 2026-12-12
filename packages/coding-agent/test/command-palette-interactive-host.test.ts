@@ -52,7 +52,6 @@ const STARTUP_OVERRIDES = {
 	"pet.mode": "off",
 	"starReminder.enabled": false,
 	"startup.quiet": true,
-	"tasksPane.defaultVisible": false,
 };
 
 let hosts: InteractivePaletteHost[] = [];

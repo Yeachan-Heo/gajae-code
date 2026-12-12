@@ -5,7 +5,6 @@ import chalk from "chalk";
 import { VirtualTerminal } from "../../../../tui/test/virtual-terminal";
 import { ModelRegistry } from "../../../src/config/model-registry";
 import { resetSettingsForTest, Settings } from "../../../src/config/settings";
-import { computeIrcWorkLaneWidths } from "../../../src/modes/components/irc-sidebar";
 import { InteractiveMode } from "../../../src/modes/interactive-mode";
 import { initTheme } from "../../../src/modes/theme/theme";
 import { AgentSession } from "../../../src/session/agent-session";
@@ -78,7 +77,7 @@ const PROBES = [
 const CJK_BOUNDARIES = ["의미 있는 문장 경계", "意味のある文の境界", "保留语义短语边界"] as const;
 const semanticRootIds = (mode: InteractiveMode) =>
 	mode.ui.children.map(child => {
-		if (child === mode.ui.getViewportAnchorComponent()) return "irc-split";
+		if (child === mode.chatContainer) return "chat-container";
 		if (child === mode.pendingMessagesContainer) return "pending-messages";
 		if (child === mode.statusContainer) return "status-container";
 		if (child === mode.todoContainer) return "todos";
@@ -157,24 +156,24 @@ export const semanticAnchorNamespace = (id: string) => id.split(":").slice(0, -1
 // `verifyOracleIntegrity()` forces them to match their committed blobs at the
 // reviewed authority commit -- a producer cannot restate either side.
 export const STICKY_VIEWPORT_FRAME_TEXT_WITNESS: Readonly<Record<StickyViewportShowcaseKey, string>> = Object.freeze({
-	"live-overflow/80x24/unicode-color": "3842ca184f099f4693fc9906422d6826ab8d581ba59132e572cd7dcdcc7ff3ae",
-	"live-overflow/120x36/unicode-color": "4a0155a0fe58f156ceff006906103204da94ffcd4dfab03341e78eb646dbc069",
-	"manual-history/80x24/unicode-color": "ffc3d960e0e2884778aebbf1f337a5166b13824266bdb772bcc5a06fa495a801",
-	"manual-history/120x36/unicode-color": "c56dd520ba17e097b74be75ecf035ae840a7e17bc32369b7dc7e68557cd0e320",
-	"manual-new-output/80x24/unicode-color": "7f4ba77d435fa9a565af7e2b4139ca3f3f96281bb270f487cf1c7130b6759bc2",
-	"manual-new-output/120x36/unicode-color": "7a991015ee9cf5b3ca3e61098dad74ebb73937ad3fed03cd3c9899dc872abfd4",
-	"multiline-editor-hooks-pet/80x24/unicode-color": "31dca1a342ac71668275578c6fd9130a3cf877329ec5831383534b303dd62a67",
+	"live-overflow/80x24/unicode-color": "42bb961bbbc452814d5397c6a10f652dd951ab865006cf4fdee6b86a1910cf3c",
+	"live-overflow/120x36/unicode-color": "36e8f415bc049df8b2f8018ac96eb2f347dc5600546b6efa978f9e769ae32592",
+	"manual-history/80x24/unicode-color": "d36b6f6e2cfe994c9fcfa7e189ed6f6d90cb3a456e2ea4ba64f488cbf2e4fda9",
+	"manual-history/120x36/unicode-color": "d9f3002d76f9360fcbe086e79ae62f00d79f041753e2e23d5787210b8d88856c",
+	"manual-new-output/80x24/unicode-color": "d47634f66d62eb4e4a3c0f07ddfcdaaa3d790bb62268af939a97ad48c0200a9c",
+	"manual-new-output/120x36/unicode-color": "d37ace14fb94a95a4e1c57f556c301cc9bd70303cd39ced8f921b61356efbd1c",
+	"multiline-editor-hooks-pet/80x24/unicode-color": "183975c539f30961a7a09e6c1de8855c4437de9601c04c1ae0f0203bf296f34a",
 	"multiline-editor-hooks-pet/120x36/unicode-color":
-		"808d4c6570baa89f7794cbf4a851cf3a4ab8ba66b6e801bcfb40bef3240eb85d",
-	"capacity-many/80x24/unicode-color": "aca409aca28d0ca73f709f7bcd27c45b4a806cf675e2d5004c5d9d20afebc0b4",
-	"capacity-many/120x36/unicode-color": "2fdda6be14cd09998152adcb3ccf78649f8f3ec70ddf5459891e86be85facfd2",
-	"capacity-one/80x24/unicode-color": "e1a60324216cd566ae501a072c0aa78bf5b9d025bf445b2449b97ccaae7bb287",
-	"capacity-one/120x36/unicode-color": "54be306624731c9ab0fcf6bcb026dc0db3eb2c2920a63fbcdfaa905d5418e1fb",
+		"db7d9c2fee37bfa48fd347cc6a5c7f314c549b85fd0beebc19617e1e9aa60ece",
+	"capacity-many/80x24/unicode-color": "655dccbd054c7b4d211a3aad42c7cba0a64b0d3cf3f0ff7e207dde91d994364c",
+	"capacity-many/120x36/unicode-color": "100bd0b5933f7ac3e2c4218b02a7cf66215287317917721477c83245026bb533",
+	"capacity-one/80x24/unicode-color": "b938256b7161b99869262705b078eff35e481376c276c678f5b95c49c00d3932",
+	"capacity-one/120x36/unicode-color": "cda3eff5955cf4034a99e4862cd2fae11f8cbdea2482145574a9b30e2891659a",
 	"capacity-zero/80x24/unicode-color": "42d69208bfa8bfd6d772f77cf86137a2b8bc857f6ed112dd3c5a9a4392789c37",
 	"capacity-zero/120x36/unicode-color": "9ea1cbee164c07147400d16a772ef7afb76de71abeea81a662e8043f1a7e73ce",
-	"selection-boundary/80x24/unicode-color": "4502f6153f69903ee1e92a518c89d493f2672fafb9155eca337032283ed84740",
-	"selection-boundary/120x36/unicode-color": "cf6ef1f23ac726d9259488109800449b2f426a1a759288aa27ab0503a2458d43",
-	"manual-new-output/80x24/ascii-no-color": "7f4ba77d435fa9a565af7e2b4139ca3f3f96281bb270f487cf1c7130b6759bc2",
+	"selection-boundary/80x24/unicode-color": "97eb8c453b98732b7cb058a7890c130416b8a3761dafd808e3c79de5b8abef0b",
+	"selection-boundary/120x36/unicode-color": "9b1c762b625fd3d0b670ddee5d16ca08557ef74e2abf20fc67e09ecf3a450a57",
+	"manual-new-output/80x24/ascii-no-color": "d47634f66d62eb4e4a3c0f07ddfcdaaa3d790bb62268af939a97ad48c0200a9c",
 	"capacity-zero/48x10/ascii-no-color": "6529580c2eabbce471c5645812a62db6f8475a7d677c1fd92ec4ee4588e21dae",
 	"multiline-editor-hooks-pet/48x10/unicode-color": "952b1517f0054102b9f30e0ca9a58fddd98fc435916c1f5076c42a39d91773eb",
 	"narrow-cjk/48x10/unicode-color": "18a2b8131a3304b889d4718082a9ef23ee7db7c81af11064b1410cbf9a7d29cb",
@@ -286,9 +285,6 @@ export async function renderStickyViewportShowcase(
 		mode.renderInitialMessages();
 		mode.rebuildChatFromMessages("replace-identity");
 		mode.settings.set("irc.enabled", true);
-		mode.settings.set("irc.sidebar.enabled", true);
-		mode.applyIrcSidebarAvailability(true);
-		mode.toggleIrcSidebar();
 		mode.pendingMessagesContainer.addChild(new Text("pending: queued composer input", 0, 0));
 		mode.statusContainer.addChild(new Text("statusContainer: rendering production assembly", 0, 0));
 		mode.btwContainer.addChild(new Text("BTW: production viewport evidence", 0, 0));
@@ -325,6 +321,8 @@ export async function renderStickyViewportShowcase(
 		mode.editor.setText(editorText);
 		mode.editor.setUseTerminalCursor(true);
 		await mode.init();
+		if (mode.ui.getViewportAnchorComponent() !== mode.chatContainer || !mode.ui.children.includes(mode.chatContainer))
+			throw new Error("production transcript must be a direct full-width root child and viewport anchor");
 		mode.ui.setFocus(mode.editor);
 		mode.ui.requestRender(true);
 		await terminal.waitForRender();
@@ -357,33 +355,26 @@ export async function renderStickyViewportShowcase(
 			if (probe.columns >= 80 && !mode.todoExpanded) mode.toggleTodoExpansion();
 			if (probe.columns === 65 && mode.todoExpanded) mode.toggleTodoExpansion();
 			if (probe.columns >= 65)
-				mode.ircLedger.observe(
-					{
-						observationId: `${entry.key}-${probe.columns}-${resizeProbes.length}`,
-						kind: "incoming",
-						from: "worker",
-						to: "you",
-						text:
-							probe.columns >= 80
-								? "long IRC observation 混合日本語 mixed Latin ".repeat(8)
-								: "streaming IRC observation 混合日本語",
-						timestamp: 1,
-					},
-					true,
-				);
+				mode.ircLedger.observe({
+					observationId: `${entry.key}-${probe.columns}-${resizeProbes.length}`,
+					kind: "incoming",
+					from: "worker",
+					to: "you",
+					text:
+						probe.columns >= 80
+							? "long IRC observation 混合日本語 mixed Latin ".repeat(8)
+							: "streaming IRC observation 混合日本語",
+					timestamp: 1,
+				});
 			mode.ui.requestResizeRender();
 			await terminal.waitForRender();
 			const frame = captureFrame(terminal, entry.renderMode);
-			const sidebarVisible = probe.columns >= 65;
-			const layout = computeIrcWorkLaneWidths(probe.columns, sidebarVisible);
 			resizeProbes.push({
 				columns: probe.columns,
 				rows: probe.rows,
-				effective_lane: sidebarVisible ? "split" : "transcript",
-				left_width: layout.leftWidth,
-				right_width: layout.rightWidth,
-				separator_width: layout.separatorWidth,
-				irc_records: mode.ircLedger.getSidebarRecords().length,
+				transcript_width: probe.columns,
+				todo_width: probe.columns,
+				irc_records: mode.ircLedger.getHistoryRecords().length,
 				todo_rows: mode.todoContainer.children.length,
 				todo_expanded: mode.todoExpanded,
 				frame,

@@ -344,13 +344,12 @@ textual state without SGR. Korean, Japanese, Chinese, and mixed CJK/Latin prose
 must wrap at semantic phrase boundaries, never through an action/status label or
 short identifier; a semantic CJK break is a visual-QA failure.
 
-### Direct-root anatomy, IRC lane, and pin boundary
+### Direct-root anatomy, transcript width, and pin boundary
 
 The production root has one ordered, direct-child anatomy. Do not wrap, reorder,
 or independently pin these regions:
 
-1. `ircSplitView` is the viewport anchor and owns the transcript (and the IRC
-   sidebar when effective);
+1. `chatContainer` is the sole viewport anchor and owns the full-width transcript;
 2. `pendingMessagesContainer`, `statusContainer`, `todoContainer`, and
    `btwContainer` follow the anchor **before** the pin boundary;
 3. `statusLine` is the pin boundary; and
@@ -365,17 +364,13 @@ later direct composer child remain below that boundary during manual history,
 streaming, and reflow. Pending messages, todo, and BTW therefore remain
 transcript-adjacent rather than becoming accidental fixed chrome.
 
-IRC has one shared work-lane geometry. At **64 cells or narrower** the IRC lane
-is ineffective and transcript/todo use the full width. At **65 cells** it is
-exactly **32 / 3 / 30** cells (left work lane / separator / IRC lane). At wider
-sizes the same split calculation applies; todo uses the left work lane whenever
-IRC is effective, including empty, streaming, and long IRC histories. Todo
-does not create a second sidebar, a separately rounded width, or a different
-collapse rule.
+The transcript and Todo use the full terminal width at every breakpoint.
+IRC arrivals add a compact sender/recipient notice, not a second message body.
+Only Agent Hub’s IRC tab browses retained bodies and acknowledges unread history.
 
 Todo is absent when empty. Populated todos support long text, multiple phases,
-and collapsed/expanded views without crossing the separator or overflowing
-their work lane. The active phase is retained in collapsed view; expanded view
+and collapsed/expanded views without overflowing the terminal.
+The active phase is retained in collapsed view; expanded view
 keeps phase/task order. IRC empty, streaming, and long states preserve the
 same root order and pin boundary.
 
@@ -386,7 +381,7 @@ A zero-row transcript capacity is valid. Neither reservation nor degradation
 may hide focus/cursor geometry, move an anchor into pinned chrome, or turn a
 resize into a follow/manual state change. Manual and follow paths, streaming
 updates, width growth/shrink, and height growth/shrink preserve the anchor
-semantics; resize must recompute the shared IRC/todo lane before rendering.
+semantics; resize must reflow transcript and Todo before rendering.
 
 All lane measurement, clipping, and wrapping is ANSI-aware terminal-cell
 measurement. Terminal graphics may be shown only where the effective layout

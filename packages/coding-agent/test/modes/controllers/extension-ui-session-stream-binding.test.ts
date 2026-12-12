@@ -87,7 +87,7 @@ function createContext(session: Record<string, unknown> | AgentSession): Interac
 		setToolsExpanded: vi.fn(),
 		rebuildInitialMessages: vi.fn(),
 		rebuildChatFromMessages: vi.fn(),
-		resetIrcSidebarSession: vi.fn(),
+		resetIrcSession: vi.fn(),
 		reloadTodos: vi.fn(async () => undefined),
 		refreshSlashCommandState: vi.fn(async () => undefined),
 		showStatus: vi.fn(),
