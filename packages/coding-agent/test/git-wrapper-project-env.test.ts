@@ -145,12 +145,14 @@ describe.skipIf(process.platform === "win32")("git and gh wrappers ignore projec
 			return root;
 		}
 
-		for (const noEnvFile of [false, true]) {
-			it(`does not take git from a project DEVELOPER_DIR (${noEnvFile ? "--no-env-file" : "autoload"})`, async () => {
-				const target = project();
-				fs.writeFileSync(path.join(target.cwd, ".env"), `DEVELOPER_DIR=${developerDir(target)}\n`);
-				expect(await runProbe(target, "read-tree", noEnvFile, { PATH: shimPath })).toBe(false);
-			});
+		for (const op of ["read-tree", "diff-stat"]) {
+			for (const noEnvFile of [false, true]) {
+				it(`${op} does not take git from a project DEVELOPER_DIR (${noEnvFile ? "--no-env-file" : "autoload"})`, async () => {
+					const target = project();
+					fs.writeFileSync(path.join(target.cwd, ".env"), `DEVELOPER_DIR=${developerDir(target)}\n`);
+					expect(await runProbe(target, op, noEnvFile, { PATH: shimPath })).toBe(false);
+				});
+			}
 		}
 
 		it("still uses a DEVELOPER_DIR the operator exported", async () => {
