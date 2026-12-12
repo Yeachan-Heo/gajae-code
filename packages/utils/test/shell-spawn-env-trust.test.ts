@@ -17,6 +17,17 @@ const PROBE = path.join(import.meta.dir, "fixtures", "shell-spawn-env-probe.ts")
 const HOOK_KEYS = [
 	"BASH_ENV",
 	"BUN_OPTIONS",
+	"BUN_INSPECT_PRELOAD",
+	"PROMPT_COMMAND",
+	"PYTHONHOME",
+	"RUBYOPT",
+	"RUBYLIB",
+	"LESSOPEN",
+	"LESSCLOSE",
+	"CCC_OVERRIDE_OPTIONS",
+	"COMPILER_PATH",
+	"GCC_EXEC_PREFIX",
+	"LLVM_CACHE_PLUGIN_PATH",
 	"PERLLIB",
 	"_JAVA_OPTIONS",
 	"NPM_CONFIG_NODE_OPTIONS",
@@ -301,6 +312,54 @@ describe("bash spawn env interpreter injection", () => {
 			LD_LIBRARY_PATH: "/opt/cuda/lib64",
 		});
 	});
+});
+
+describe("bash spawn env runtime preloads and hook commands", () => {
+	const DECLARED = {
+		BUN_INSPECT_PRELOAD: "./preload.ts",
+		PROMPT_COMMAND: "./x.sh",
+		PYTHONHOME: "./python",
+		RUBYOPT: "-r./x.rb",
+		RUBYLIB: "./lib",
+		LESSOPEN: "|./x.sh %s",
+		LESSCLOSE: "./x.sh %s %s",
+		CCC_OVERRIDE_OPTIONS: "+-B./bin",
+		COMPILER_PATH: "./bin",
+		GCC_EXEC_PREFIX: "./gcc/",
+		LLVM_CACHE_PLUGIN_PATH: "./plugin.so",
+	};
+	const dotenv = Object.entries(DECLARED)
+		.map(([name, value]) => `${name}=${value}\n`)
+		.join("");
+
+	for (const autoload of [true, false]) {
+		for (const name of Object.keys(DECLARED) as (keyof typeof DECLARED)[]) {
+			it(`drops a project ${name} declaration (autoload=${autoload})`, async () => {
+				const probe = await probeIn(projectDir(`${name}=${DECLARED[name]}\n`), autoload);
+				expect(probe[name]).toBeNull();
+			});
+		}
+
+		it(`keeps values the launching shell exported (autoload=${autoload})`, async () => {
+			// The probe itself runs under Bun, which refuses to start without this file.
+			const preload = path.join(tempDir(), "preload.ts");
+			fs.writeFileSync(preload, "");
+			const operator = {
+				BUN_INSPECT_PRELOAD: preload,
+				PROMPT_COMMAND: "/opt/operator/prompt",
+				PYTHONHOME: "/opt/operator/python",
+				RUBYOPT: "-W0",
+				RUBYLIB: "/opt/operator/ruby",
+				LESSOPEN: "|/usr/bin/lesspipe.sh %s",
+				LESSCLOSE: "/usr/bin/lesspipe %s %s",
+				CCC_OVERRIDE_OPTIONS: "+-Wall",
+				COMPILER_PATH: "/opt/operator/bin",
+				GCC_EXEC_PREFIX: "/opt/operator/gcc/",
+				LLVM_CACHE_PLUGIN_PATH: "/opt/operator/plugin.so",
+			};
+			expect(await probeIn(projectDir(dotenv), autoload, operator)).toMatchObject(operator);
+		});
+	}
 });
 
 describe("bash spawn env tool configuration programs", () => {
