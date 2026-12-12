@@ -1075,7 +1075,10 @@ describe("sticky viewport production evidence verifier", () => {
 		const oraclePath = resolveRepositoryPath("packages/coding-agent/scripts/verify-sticky-viewport-showcase.ts");
 		const original = await fs.readFile(oraclePath, "utf8");
 		try {
-			const mutated = original.replace(/("manual-new-output\/80x24\/unicode-color":\s*\{\s*frameRow:\s*)0/, "$11");
+			const mutated = original.replace(
+				/("manual-new-output\/80x24\/unicode-color":\s*\{\s*frameRow:\s*)(\d+)/,
+				(_, prefix, row) => `${prefix}${Number(row) + 1}`,
+			);
 			expect(mutated).not.toBe(original);
 			await Bun.write(oraclePath, mutated);
 			// Restamp exactly as the oracle did: metadata, manifest, review input, and
