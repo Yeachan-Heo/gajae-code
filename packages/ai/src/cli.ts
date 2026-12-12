@@ -59,6 +59,9 @@ function prompt(rl: readline.Interface, question: string): Promise<string> {
 }
 
 function getCredentialBaseUrl(provider: OAuthProvider): string | undefined {
+	// Tavily search uses a fixed endpoint, not a configurable model base URL.
+	if (provider === "tavily") return "https://api.tavily.com";
+
 	const key = `${provider.replace(/[^A-Za-z0-9]+/g, "_").toUpperCase()}_BASE_URL`;
 	const configured = $pickCredentialEnv(key);
 	if (configured) return configured;
@@ -159,16 +162,16 @@ Examples:
 			} else {
 				console.log("Logged-in providers:\n");
 				for (const provider of providers) {
-					const oauth = storage.getOAuth(provider);
-					if (oauth) {
+					const rows = storage.listAuthCredentials(provider);
+					const oauth = rows.find(row => row.credential.type === "oauth")?.credential;
+					if (oauth?.type === "oauth") {
 						const expires = new Date(oauth.expires);
 						const expired = Date.now() >= oauth.expires;
 						const status = expired ? "(expired)" : `(expires ${expires.toLocaleString()})`;
 						console.log(`  ${provider.padEnd(20)} ${status}`);
 						continue;
 					}
-					const apiKey = storage.getApiKey(provider);
-					if (apiKey) {
+					if (rows.some(row => row.credential.type === "api_key")) {
 						console.log(`  ${provider.padEnd(20)} (api key)`);
 					}
 				}
@@ -221,9 +224,7 @@ Examples:
 				process.exit(1);
 			}
 
-			const oauth = storage.getOAuth(provider);
-			const apiKey = storage.getApiKey(provider);
-			if (!oauth && !apiKey) {
+			if (!storage.listProviders().includes(provider)) {
 				console.error(`Not logged in to ${provider}`);
 				process.exit(1);
 			}
