@@ -375,6 +375,66 @@ async function fixture(mode: "supported" | "unsupported" | "missing" = "supporte
 }
 
 describe("connection-owned parent spawn admission", () => {
+	it("closes only the enrolled owner's exact child and replays without closing twice", async () => {
+		const f = await fixture();
+		try {
+			await f.spawn();
+			const input = { sessionId: f.childId };
+			const ownerLease = f.lease;
+			const ownerConnection = f.connection;
+			const foreign = await f.client();
+			await expect(foreign.global("subsession.close", input)).rejects.toMatchObject({ code: "not_owned" });
+			await expect(f.owner.global("subsession.close", { sessionId: "parent-session" })).rejects.toMatchObject({
+				code: "not_owned",
+			});
+			await expect(f.owner.global("subsession.close", { ...input, leaseId: f.lease.id })).rejects.toMatchObject({
+				code: "invalid_input",
+			});
+			const other = f.broker.parentConnections.open(() => {});
+			await f.broker.parentConnections.enroll(
+				other,
+				{ ownerSessionId: "other-parent", cwd: f.cwd, epoch: "other-epoch", capability: "fixture" },
+				async () => ({ ...f.lease.host, ownerSessionId: "other-parent" }),
+			);
+			expect(await f.broker.handleRequest("subsession.close", input, undefined, other)).toMatchObject({
+				ok: false,
+				error: { code: "not_owned" },
+			});
+			f.broker.parentConnections.close(other);
+			expect(f.counts.closes).toBe(0);
+			const replies = await Promise.all([
+				f.owner.global("subsession.close", input),
+				f.owner.global("subsession.close", input),
+			]);
+			expect(replies).toMatchObject([{ result: { status: "closed" } }, { result: { status: "closed" } }]);
+			expect(await f.owner.global("subsession.close", input)).toMatchObject({ result: { status: "closed" } });
+			expect(f.counts.closes).toBe(1);
+			ownerLease.revoke();
+			expect(await f.broker.handleRequest("subsession.close", input, undefined, ownerConnection)).toMatchObject({
+				ok: false,
+				error: { code: "not_owned" },
+			});
+		} finally {
+			await f.dispose();
+		}
+	});
+
+	it("keeps an uncertain parent close charged to the root cap", async () => {
+		const f = await fixture();
+		try {
+			for (let i = 0; i < HOSTED_CHILDREN_PER_ROOT; i++) await f.spawn(`child-${i}`);
+			f.setCloseReleases(false);
+			expect(await f.owner.global("subsession.close", { sessionId: f.childId })).toMatchObject({
+				result: { status: "uncertain" },
+			});
+			await expect(f.spawn("replacement")).rejects.toMatchObject({ code: "capacity" });
+			expect(f.counts.launches).toBe(HOSTED_CHILDREN_PER_ROOT);
+		} finally {
+			f.setCloseReleases(true);
+			await f.dispose();
+		}
+	});
+
 	it("retains a closing host slot until exact release and then admits a replacement", async () => {
 		const f = await fixture();
 		const entered = Promise.withResolvers<void>();

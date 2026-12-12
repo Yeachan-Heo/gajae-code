@@ -310,6 +310,19 @@ acknowledges a request, not proven host release: it does not free a capacity slo
 and durable turn results remain the completion authority. Orphan reaping still
 owns eventual exact host cleanup.
 
+Internal `subsession.close` accepts only an exact child session ID on the enrolled
+parent socket. The ID selects a durable claim, not authority: the Broker requires
+that claim's current connection-owned lease and parent authority before invoking
+the existing exact substrate close. Unenrolled, foreign and revoked connections
+cannot close the child, and payload lease/owner fields are rejected. Concurrent
+requests join one close attempt; completed close replays without another signal.
+Only confirmed host release returns `closed` and frees the root slot. Unproven
+release returns `uncertain`, retains the slot, and can be retried by the same live
+owner. Lease revocation continues through scoped seed abort and orphan reaping;
+attachment cannot re-adopt a child. Public `session.close`, master admission and
+their existing lifecycle semantics are unchanged. This Broker-only operation
+adds no native host frame or public schema version.
+
 This is additive internal wire only, not a public operation/schema or wire-version
 change. The native positive path depends on #8378 (`parent_capability_verify_v1`
 and `inherited_context_install_v1`); an older native host fails closed. The scoped

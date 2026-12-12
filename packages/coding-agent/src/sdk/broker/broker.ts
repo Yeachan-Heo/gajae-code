@@ -2060,6 +2060,7 @@ export class Broker {
 	/** Internal transport/admission boundary; never exposed through Router attachments. */
 	readonly parentConnections = new ParentConnections();
 	readonly #parentSeedAbortListeners = new Map<string, () => void>();
+	readonly #parentCloses = new Map<string, Promise<"closed" | "uncertain" | "retained">>();
 	discovery: BrokerDiscovery | null = null;
 	#lock: string;
 	#owner = randomBytes(12).toString("hex");
@@ -2293,6 +2294,39 @@ export class Broker {
 		if (exchange.frame?.ok === true && (result?.status === "cancelled" || result?.status === "stale_turn"))
 			return { ok: true, result: { status: result.status } };
 		return error("unavailable", "Scoped seed abort could not be confirmed; no unrelated turn was selected.");
+	}
+
+	async #handleParentClose(
+		input: Record<string, unknown>,
+		connection?: BrokerConnectionIdentity,
+	): Promise<BrokerResponse> {
+		if (
+			Object.keys(input).some(key => key !== "sessionId") ||
+			typeof input.sessionId !== "string" ||
+			!/^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/.test(input.sessionId)
+		)
+			return error("invalid_input", "Scoped child close requires the exact child session ID.");
+		const claim = this.#spawnAuthority?.claims().find(value => value.childId === input.sessionId);
+		if (!claim) return error("not_owned", "Child is not owned by this parent connection.");
+		try {
+			this.parentConnections.childLease(connection, claim.lifecycleIdentity);
+		} catch {
+			return error("not_owned", "Child is not owned by this parent connection.");
+		}
+		const authority = this.#spawnAuthority?.authority(claim.lifecycleIdentity);
+		if (authority?.ownerKind !== "parent") return error("not_owned", "Child authority is unavailable.");
+		let closing = this.#parentCloses.get(claim.lifecycleIdentity);
+		if (!closing) {
+			closing = this.#closeSpawnAuthority(claim.lifecycleIdentity);
+			this.#parentCloses.set(claim.lifecycleIdentity, closing);
+		}
+		try {
+			const outcome = await closing;
+			return { ok: true, result: { status: outcome === "closed" ? "closed" : "uncertain" } };
+		} finally {
+			if (this.#parentCloses.get(claim.lifecycleIdentity) === closing)
+				this.#parentCloses.delete(claim.lifecycleIdentity);
+		}
 	}
 
 	async #handleParentSeedAbort(
@@ -6344,6 +6378,7 @@ export class Broker {
 			}
 		}
 		if (operation === "subsession.spawn") return this.#handleParentSpawn(input, idempotencyKey, connection);
+		if (operation === "subsession.close") return this.#handleParentClose(input, connection);
 		if (operation === SCOPED_SEED_ABORT_OPERATION) return this.#handleParentSeedAbort(input, connection);
 		if (operation !== "session.revise" && input.body !== undefined)
 			return error("invalid_input", "body is supported only by session.revise, not lifecycle history operations.");
