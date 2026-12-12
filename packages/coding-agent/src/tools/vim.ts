@@ -1,3 +1,4 @@
+import type * as fs from "node:fs";
 import type { AgentTool, AgentToolContext, AgentToolResult, AgentToolUpdateCallback } from "@gajae-code/agent-core";
 import type { Component } from "@gajae-code/tui";
 import { extractSegments, sliceWithWidth, Text } from "@gajae-code/tui";
@@ -27,7 +28,12 @@ import type { ToolSession } from ".";
 import { parseArchivePathCandidates } from "./archive-reader";
 import { assertEditableFile } from "./auto-generated-guard";
 import { isReadableUrlPath } from "./fetch";
-import { normalizePathLikeInput, resolveToCwd } from "./path-utils";
+import {
+	assertRealpathInsideActiveWorkspace,
+	normalizePathLikeInput,
+	openFileInsideActiveWorkspace,
+	resolveToCwd,
+} from "./path-utils";
 import { enforcePlanModeWrite } from "./plan-mode-guard";
 import { formatDiagnostics, replaceTabs } from "./render-utils";
 import { isSqliteFile, parseSqlitePathCandidates } from "./sqlite-reader";
@@ -364,14 +370,30 @@ async function executeVimSteps(
 	}
 }
 
-async function statFingerprint(absolutePath: string): Promise<VimFingerprint | null> {
+/** Stat and read one descriptor; a confined session opens it through the pinned walk. */
+async function readRegularFile(absolutePath: string): Promise<{ stat: fs.Stats; bytes: Buffer }> {
+	let handle: fs.promises.FileHandle;
 	try {
-		const file = Bun.file(absolutePath);
-		const stat = await file.stat();
+		handle = await openFileInsideActiveWorkspace(absolutePath);
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code === "EISDIR")
+			throw new ToolError(`Not a regular file: ${absolutePath}`);
+		throw error;
+	}
+	try {
+		const stat = await handle.stat();
 		if (!stat.isFile()) {
 			throw new ToolError(`Not a regular file: ${absolutePath}`);
 		}
-		const bytes = await file.bytes();
+		return { stat, bytes: await handle.readFile() };
+	} finally {
+		await handle.close();
+	}
+}
+
+async function statFingerprint(absolutePath: string): Promise<VimFingerprint | null> {
+	try {
+		const { stat, bytes } = await readRegularFile(absolutePath);
 		return {
 			exists: true,
 			size: stat.size,
@@ -390,12 +412,7 @@ async function readTextFile(
 	absolutePath: string,
 ): Promise<{ lines: string[]; trailingNewline: boolean; fingerprint: VimFingerprint | null }> {
 	try {
-		const file = Bun.file(absolutePath);
-		const stat = await file.stat();
-		if (!stat.isFile()) {
-			throw new ToolError(`Not a regular file: ${absolutePath}`);
-		}
-		const bytes = await file.bytes();
+		const { stat, bytes } = await readRegularFile(absolutePath);
 		for (const byte of bytes) {
 			if (byte === 0) {
 				throw new ToolError("Edit tool in vim mode only supports UTF-8 text files in v1");
@@ -471,6 +488,7 @@ export class VimTool implements AgentTool<typeof vimSchema, VimToolDetails> {
 
 	async #loadBuffer(targetPath: string): Promise<VimLoadedFile> {
 		const { absolutePath, displayPath } = normalizeTargetPath(targetPath, this.session.cwd);
+		await assertRealpathInsideActiveWorkspace(absolutePath);
 		if (await isSqliteFile(absolutePath)) {
 			throw new ToolError("Edit tool in vim mode does not support SQLite targets in v1");
 		}
@@ -561,6 +579,7 @@ export class VimTool implements AgentTool<typeof vimSchema, VimToolDetails> {
 		return untilAborted(signal, async () => {
 			// Resolve file path and get-or-create engine for this buffer
 			const { absolutePath } = normalizeTargetPath(params.file, this.session.cwd);
+			await assertRealpathInsideActiveWorkspace(absolutePath);
 			let engine = this.#engines.get(absolutePath);
 			let isNewBuffer = false;
 			if (!engine) {

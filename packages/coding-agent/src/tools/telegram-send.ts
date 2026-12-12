@@ -1,10 +1,12 @@
 import * as fs from "node:fs";
+import * as os from "node:os";
 import * as path from "node:path";
 import type { AgentTool, AgentToolContext, AgentToolResult, AgentToolUpdateCallback } from "@gajae-code/agent-core";
 import { z } from "zod/v4";
 import { getTelegramFileSink } from "../sdk/bus/attachment-registry";
 import { getNotificationConfig, isProviderEffectivelyEnabled } from "../sdk/bus/config";
 import type { ToolSession } from "./index";
+import { getActiveWorkspaceConfinement } from "./path-utils";
 
 const TELEGRAM_SEND_MAX_FILE_BYTES = 50 * 1024 * 1024;
 const TELEGRAM_SEND_MAX_FILE_MIB = TELEGRAM_SEND_MAX_FILE_BYTES / (1024 * 1024);
@@ -90,6 +92,31 @@ export class TelegramSendTool implements AgentTool<typeof telegramSendSchema, Te
 		return { ok: true, path: real };
 	}
 
+	/**
+	 * The sink opens its path by name after this check. In a confined session a shell
+	 * could swap that path for an outside symlink in between, so the sink gets a private
+	 * copy read through the pinned walk instead.
+	 */
+	private async sendThroughConfinement(
+		abs: string,
+		send: (file: string) => Promise<{ ok: boolean; error?: string }>,
+	): Promise<{ ok: boolean; error?: string }> {
+		const confinement = getActiveWorkspaceConfinement();
+		if (!confinement) return send(abs);
+		const bytes = await confinement.readFile(abs);
+		if (bytes.byteLength > TELEGRAM_SEND_MAX_FILE_BYTES) {
+			return { ok: false, error: `file exceeds Telegram document limit (${TELEGRAM_SEND_MAX_FILE_MIB} MiB)` };
+		}
+		const dir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "gjc-telegram-"));
+		try {
+			const copy = path.join(dir, path.basename(abs));
+			await fs.promises.writeFile(copy, bytes, { flag: "wx", mode: 0o600 });
+			return await send(copy);
+		} finally {
+			await fs.promises.rm(dir, { recursive: true, force: true });
+		}
+	}
+
 	async execute(
 		_toolCallId: string,
 		params: TelegramSendParams,
@@ -133,7 +160,9 @@ export class TelegramSendTool implements AgentTool<typeof telegramSendSchema, Te
 			};
 		}
 
-		const result = await sink({ path: abs, caption: params.caption, mime });
+		const result = await this.sendThroughConfinement(abs, file =>
+			sink({ path: file, caption: params.caption, mime }),
+		);
 		if (result.ok) {
 			return {
 				content: [{ type: "text", text: `Sent ${path.basename(abs)} to Telegram.` }],

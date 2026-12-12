@@ -103,6 +103,7 @@ import { probeHeldSessions, resolveSessionOwnership } from "./session/internal/s
 import { SessionMigrationBusyError } from "./session/internal/session-open-errors";
 import { composeOperatorMessage, operatorErrorMessage } from "./session/operator-error-message";
 import { setPrimaryControlSurface } from "./session/primary-control-surface";
+import { sessionMatchesConfinement } from "./session/session-confinement";
 import { checkSessionHandover, handOverSession, type SessionHandoverWaitOptions } from "./session/session-handover";
 import {
 	resolveResumableSession,
@@ -287,6 +288,7 @@ export function resolveAcpStartupOptions(
 		| "providerSessionId"
 		| "resume"
 		| "sessionDir"
+		| "confine"
 		| "skills"
 		| "plan"
 		| "systemPrompt"
@@ -327,6 +329,7 @@ export function resolveAcpStartupOptions(
 		...(parsed.providerSessionId ? ["--provider-session-id"] : []),
 		...(parsed.resume ? ["--resume"] : []),
 		...(parsed.sessionDir ? ["--session-dir"] : []),
+		...(parsed.confine ? ["--confine"] : []),
 		...(parsed.skills !== undefined ? ["--skills"] : []),
 		...(parsed.plan ? ["--plan"] : []),
 		...(parsed.systemPrompt ? ["--system-prompt"] : []),
@@ -945,6 +948,8 @@ type OpenExistingSessionStrict = (
 export const BARE_RESUME_CONFLICT_ERROR =
 	"--resume without a session cannot be combined with --continue, --fork, or --no-session.";
 export const BARE_RESUME_INTERACTIVE_ERROR = "--resume requires an interactive terminal; use --resume <id>.";
+export const CONFINE_UNSUPPORTED_PLATFORM_ERROR =
+	"--confine is not supported on Windows: confined file access needs descriptor-pinned Unix file operations.";
 
 /** Resolves only the managed agent root needed for pre-consent picker inventory. */
 export function resolveManagedAgentDirForScope(_cwd: string): string {
@@ -1524,6 +1529,12 @@ export async function createSessionManager(
 		}
 		const forkSource = parsed.fork;
 		if (forkSource.includes("/") || forkSource.includes("\\") || forkSource.endsWith(".jsonl")) {
+			// Inspect the source read-only: opening it would create a missing path
+			// as an ordinary transcript before the scope check could reject it.
+			const sourceScope = SessionManager.inspectTranscriptScope(path.resolve(forkSource));
+			if (!sourceScope || sourceScope.confined !== (parsed.confine === true)) {
+				throw new SessionNotFoundError(forkSource);
+			}
 			return await SessionManager.forkFrom(
 				forkSource,
 				cwd,
@@ -1532,6 +1543,7 @@ export async function createSessionManager(
 				migrationPolicy,
 				sessionMemoryMode,
 				ownership,
+				{ confined: parsed.confine === true },
 			);
 		}
 		const match = await resolveResumableSession(
@@ -1540,6 +1552,7 @@ export async function createSessionManager(
 			parsed.sessionDir,
 			undefined,
 			parsed.sessionDir ? undefined : activeSettings.getAgentDir(),
+			parsed.confine === true,
 		);
 		if (!match) {
 			throw new SessionNotFoundError(forkSource);
@@ -1552,11 +1565,14 @@ export async function createSessionManager(
 			migrationPolicy,
 			sessionMemoryMode,
 			ownership,
+			{ confined: parsed.confine === true },
 		);
 	}
 
 	if (parsed.noSession) {
-		return SessionManager.inMemory();
+		const ephemeral = SessionManager.inMemory();
+		if (parsed.confine) ephemeral.confineToCwd();
+		return ephemeral;
 	}
 	if (typeof parsed.resume === "string") {
 		const sessionArg = parsed.resume;
@@ -1582,6 +1598,11 @@ export async function createSessionManager(
 		): Promise<HeldStartupResolution | undefined> => {
 			const probed = await probe;
 			if (!probed) return undefined;
+			// A held transcript of the other scope is not this launch's session; offering to fork it
+			// would bypass the same-flag resume contract the open below enforces.
+			const sourceScope = SessionManager.inspectTranscriptScope(sourcePath);
+			if (!sourceScope || sourceScope.confined !== (parsed.confine === true))
+				throw new SessionNotFoundError(sessionArg);
 			const agentDir = activeSettings.getAgentDir();
 			const check = continueHere
 				? await checkSessionHandover(probed, agentDir, { onWaiting: held.waiting })
@@ -1620,6 +1641,7 @@ export async function createSessionManager(
 				migrationPolicy,
 				sessionMemoryMode,
 				ownership,
+				{ confined: parsed.confine === true },
 			);
 			held.forked(sessionHeldForkedNotice(refusal));
 			return { kind: "forked", manager: forked };
@@ -1641,9 +1663,27 @@ export async function createSessionManager(
 			const destination = parsed.sessionDir
 				? SessionManager.explicitDestination(parsed.sessionDir)
 				: SessionManager.explicitDestination(path.dirname(sessionArg));
-			return await openAfterHandover(held, () =>
-				SessionManager.open(sessionArg, destination, undefined, migrationPolicy, sessionMemoryMode, ownership),
-			);
+			return await openAfterHandover(held, async () => {
+				// Read-only header check first: opening hydrates and may sanitize and persist
+				// the transcript, which a rejected opposite-scope resume must never do.
+				const headerScope = SessionManager.inspectTranscriptScope(sessionArg);
+				if (headerScope && headerScope.confined !== (parsed.confine === true))
+					throw new SessionNotFoundError(sessionArg);
+				const opened = await SessionManager.open(
+					sessionArg,
+					destination,
+					undefined,
+					migrationPolicy,
+					sessionMemoryMode,
+					ownership,
+					parsed.confine === true ? "resume" : "none",
+				);
+				if (opened.isFilesystemConfined() !== (parsed.confine === true)) {
+					await opened.close();
+					throw new SessionNotFoundError(sessionArg);
+				}
+				return opened;
+			});
 		}
 		const match = await resolveResumableSession(
 			sessionArg,
@@ -1651,6 +1691,7 @@ export async function createSessionManager(
 			parsed.sessionDir,
 			undefined,
 			parsed.sessionDir ? undefined : activeSettings.getAgentDir(),
+			parsed.confine === true,
 		);
 		if (!match) {
 			throw new SessionNotFoundError(sessionArg);
@@ -1677,16 +1718,23 @@ export async function createSessionManager(
 					migrationPolicy,
 					sessionMemoryMode,
 					ownership,
+					{ confined: parsed.confine === true },
 				);
 			}
-			return await SessionManager.open(
+			const opened = await SessionManager.open(
 				match.session.path,
 				sessionDestination(),
 				undefined,
 				migrationPolicy,
 				sessionMemoryMode,
 				ownership,
+				parsed.confine === true ? "resume" : "none",
 			);
+			if (opened.isFilesystemConfined() !== (parsed.confine === true)) {
+				await opened.close();
+				throw new SessionNotFoundError(sessionArg);
+			}
+			return opened;
 		});
 	}
 	// Enforce ends `continueRecent`'s search at a held session it would continue (design §1 row 4):
@@ -1701,18 +1749,25 @@ export async function createSessionManager(
 				migrationPolicy,
 				sessionMemoryMode,
 				ownership,
+				parsed.confine === true,
 			);
 		} catch (error) {
 			if (!(error instanceof SessionHeldError) || refuseWhenHeld) throw error;
 			startup.notice(heldContinueNotice(error));
-			return SessionManager.create(cwd, sessionDestination(), undefined, ownership);
+			return SessionManager.create(cwd, sessionDestination(), undefined, ownership, parsed.confine === true);
 		}
 	};
 	if (parsed.continue) return await continueOrStartFresh(!startup.interactive);
 	// --resume without value is handled separately (needs picker UI)
 	// If --session-dir provided without --continue/--resume, create new session there
 	if (parsed.sessionDir) {
-		return SessionManager.create(cwd, SessionManager.explicitDestination(parsed.sessionDir), undefined, ownership);
+		return SessionManager.create(
+			cwd,
+			SessionManager.explicitDestination(parsed.sessionDir),
+			undefined,
+			ownership,
+			parsed.confine === true,
+		);
 	}
 	// A lifecycle `/session_create` child must start a FRESH session that adopts
 	// the pre-allocated id (GJC_SESSION_ID), never auto-resume existing history in
@@ -1742,6 +1797,7 @@ export async function createSessionManager(
 		SessionManager.managedDestination(cwd, activeSettings.getAgentDir()),
 		undefined,
 		ownership,
+		parsed.confine === true,
 	);
 }
 
@@ -2326,6 +2382,12 @@ export async function runRootCommand(
 	dropProjectSuppliedSessionOwnershipOverride(process.env, startupProjectEnvSnapshot());
 	const parsedArgs = parsed;
 	assertMasterLaunchArgs(parsedArgs);
+	// Refuse before any session exists: every confined file tool would fail on this platform.
+	if (parsedArgs.confine && process.platform === "win32") {
+		process.stderr.write(`${CONFINE_UNSUPPORTED_PLATFORM_ERROR}\n`);
+		if (!deps.suppressProcessExit) process.exitCode = 1;
+		return;
+	}
 	let initialThemeInitialized = false;
 	let autoChdirApplied = false;
 	let bareResumeSessionManager: SessionManager | undefined;
@@ -2355,15 +2417,17 @@ export async function runRootCommand(
 		const managedAgentDir = parsedArgs.sessionDir
 			? undefined
 			: (deps.resolveManagedAgentDirForScope ?? resolveManagedAgentDirForScope)(resumeCwd);
-		const sessions = parsedArgs.sessionDir
-			? await (deps.listForResumePickerReadOnly ?? SessionManager.listForResumePickerReadOnly)(
-					resumeCwd,
-					parsedArgs.sessionDir,
-				)
-			: await (deps.listManagedForResumePickerReadOnly ?? SessionManager.listManagedForResumePickerReadOnly)(
-					resumeCwd,
-					managedAgentDir,
-				);
+		const sessions = (
+			parsedArgs.sessionDir
+				? await (deps.listForResumePickerReadOnly ?? SessionManager.listForResumePickerReadOnly)(
+						resumeCwd,
+						parsedArgs.sessionDir,
+					)
+				: await (deps.listManagedForResumePickerReadOnly ?? SessionManager.listManagedForResumePickerReadOnly)(
+						resumeCwd,
+						managedAgentDir,
+					)
+		).filter(session => sessionMatchesConfinement(session, parsedArgs.confine === true));
 		if (sessions.length === 0) {
 			process.stdout.write(`${chalk.dim("No sessions found")}\n`);
 			return;
@@ -2777,6 +2841,19 @@ export async function runRootCommand(
 			await postmortem.cleanup();
 			return;
 		}
+	}
+	// Every route (fresh, continue, resume by id or path, picker, fork) must hand the
+	// tools a manager whose persisted scope matches this launch; a mismatch never starts.
+	if (sessionManager && sessionManager.isFilesystemConfined() !== (parsedArgs.confine === true)) {
+		await sessionManager.close().catch(() => undefined);
+		process.stderr.write(
+			`${parsedArgs.confine === true ? "The opened session is not confined; --confine cannot use it." : "The opened session is confined; resume it with --confine."}\n`,
+		);
+		if (!deps.suppressProcessExit) process.exitCode = 1;
+		authStorage.close();
+		stopThemeWatcher();
+		await postmortem.cleanup();
+		return;
 	}
 
 	// Restore the resumed session's working directory so the HUD branch, the

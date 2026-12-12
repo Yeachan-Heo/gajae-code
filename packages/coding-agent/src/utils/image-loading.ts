@@ -1,7 +1,11 @@
-import * as fs from "node:fs/promises";
 import type { ImageContent } from "@gajae-code/ai/core";
-import { formatBytes, readImageMetadata, SUPPORTED_IMAGE_MIME_TYPES } from "@gajae-code/utils";
-import { resolveReadPath } from "../tools/path-utils";
+import {
+	DEFAULT_IMAGE_METADATA_HEADER_BYTES,
+	formatBytes,
+	parseImageMetadata,
+	SUPPORTED_IMAGE_MIME_TYPES,
+} from "@gajae-code/utils";
+import { openFileInsideActiveWorkspace, peekFileInsideActiveWorkspace, resolveReadPath } from "../tools/path-utils";
 import { MAX_IMAGE_INPUT_BYTES } from "./image-limits";
 import { formatDimensionNote, resizeImageBuffer } from "./image-resize";
 
@@ -154,15 +158,21 @@ export async function loadImageInput(options: LoadImageInputOptions): Promise<Lo
 	options.signal?.throwIfAborted();
 	const metadata = options.detectedMimeType
 		? { mimeType: options.detectedMimeType }
-		: await readImageMetadata(resolvedPath);
+		: await peekFileInsideActiveWorkspace(resolvedPath, DEFAULT_IMAGE_METADATA_HEADER_BYTES, parseImageMetadata);
 	const mimeType = metadata?.mimeType;
 	if (!mimeType) return null;
 
 	options.signal?.throwIfAborted();
-	const stat = await Bun.file(resolvedPath).stat();
-	if (stat.size > maxBytes) throw new ImageInputTooLargeError(stat.size, maxBytes);
-
-	const inputBuffer = await fs.readFile(resolvedPath, { signal: options.signal });
+	// Size and bytes come from one descriptor; a confined session opens it through the pinned walk.
+	const handle = await openFileInsideActiveWorkspace(resolvedPath);
+	let inputBuffer: Buffer;
+	try {
+		const { size } = await handle.stat();
+		if (size > maxBytes) throw new ImageInputTooLargeError(size, maxBytes);
+		inputBuffer = await handle.readFile({ signal: options.signal });
+	} finally {
+		await handle.close();
+	}
 	return loadImageInputBytes({
 		inputBuffer,
 		resolvedPath,

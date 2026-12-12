@@ -21,10 +21,13 @@ import findDescription from "../prompts/tools/find.md" with { type: "text" };
 import { type TruncationResult, truncateHead } from "../session/streaming-output";
 import { Ellipsis, fileHyperlink, renderFileList, renderStatusLine, renderTreeList, truncateToWidth } from "../tui";
 import type { ToolSession } from ".";
+import { confinedGlob, confinedWalkAvailable } from "./confine-walk";
 import { applyListLimit } from "./list-limit";
 import { formatFullOutputReference, type OutputMeta } from "./output-meta";
 import {
+	assertRealpathInsideActiveWorkspace,
 	formatPathRelativeToCwd,
+	getActiveWorkspaceConfinement,
 	hasGlobPathChars,
 	normalizePathLikeInput,
 	parseFindPattern,
@@ -217,6 +220,7 @@ export class FindTool implements AgentTool<typeof findSchema, FindToolDetails> {
 			const hasGlob = multiPattern ? true : (parsedPattern?.hasGlob ?? false);
 			const globPattern = multiPattern?.globPattern ?? parsedPattern?.globPattern ?? "**/*";
 			const searchPath = resolveToCwd(multiPattern?.basePath ?? parsedPattern?.basePath ?? ".", this.session.cwd);
+			await assertRealpathInsideActiveWorkspace(searchPath);
 			const scopePath = multiPattern?.scopePath ?? formatScopePath(searchPath);
 
 			if (searchPath === "/") {
@@ -376,9 +380,16 @@ export class FindTool implements AgentTool<typeof findSchema, FindToolDetails> {
 				emitUpdate();
 			};
 
+			// A confined walk runs in a worker sandboxed to the root, so a directory swapped
+			// for an outside symlink after the check above cannot be walked.
+			const confinedRoot = getActiveWorkspaceConfinement()?.root;
+			const glob: typeof nativeBindings.glob =
+				confinedRoot && confinedWalkAvailable()
+					? (options, callback) => confinedGlob(confinedRoot, options, callback ?? undefined)
+					: nativeBindings.glob;
 			const doGlob = async (useGitignore: boolean) =>
 				untilAborted(combinedSignal, () =>
-					nativeBindings.glob(
+					glob(
 						{
 							pattern: globPattern,
 							path: searchPath,

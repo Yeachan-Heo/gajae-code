@@ -1,0 +1,30 @@
+### Added
+
+- Added `--confine`, which keeps a session inside its cwd and descendants and out of ordinary `--continue`/`--resume`. On macOS the shell runs like a fresh container that shares only that directory: a cleared environment, a private home and temp directory, no host git configuration, and no access to host user files, the keychain, or launchd. Confined transcripts are written as session version 6, so older binaries refuse them instead of resuming them unconfined. `eval`, `python`, and interactive `pty` bash are unavailable in a confined session.
+
+### Fixed
+
+- Confined sessions now keep that boundary on Cursor file callbacks, edits through in-root symlinks, lifecycle forks, and persistent task children.
+- Confined file reads, writes, and patch deletes now go through a descriptor-pinned walk beneath the session root, so a parent directory swapped for a symlink after the path check cannot redirect them outside it.
+- Confined task children no longer fail to start when their managed transcript was already persisted, and an explicit child transcript path is created confined instead of being rejected.
+- Confined `--continue` no longer stops at a newer, oversized opposite-scope transcript before reaching an older matching one.
+- The welcome screen's recent sessions skip a v6 transcript whose header lacks the confined scope, as listing and resume already do.
+- Resolving a write conflict in a confined session, one at a time or all at once with `conflict://*`, re-checks and reads the target through the confined path.
+- Confined LSP document opens, symbol lookups, location previews, and text edits no longer follow an in-root symlink to an outside file.
+- `--confine --resume <id>` keeps the session confined when session memory is enabled or auto.
+- A rejected opposite-scope `--resume <path>` no longer rewrites the transcript before it is refused.
+- Autorouted task children of a confined session start instead of failing on the confinement guard.
+- A confined shell command no longer creates or loads the shell snapshot outside the sandbox.
+- A confined shell no longer reads the host `~/.gitconfig` or `~/.config/git`, or inherits the gjc process environment.
+- The TUI `!` shortcut and SDK operator controls run in the confined shell sandbox, and `$` is refused, in a confined session.
+- Cursor deletes in a confined session are checked against the live root after `move_session` and go through the pinned walk.
+- A confined task child no longer migrates or rewrites an unconfined legacy transcript it refuses to adopt.
+- Confined `search` and `find` on macOS walk in a worker sandboxed to the session root, so a path swapped for an outside symlink after the check is not followed.
+- Confined `ast_grep` and `ast_edit` on macOS run in the same sandboxed worker, so they neither read nor rewrite a file outside the session root through an in-root symlink.
+- Confined `read` of images, converted documents, archives, and `:conflicts`, `vim` buffer loads, archive rewrites through `write`, `generate_image` input images, and `telegram_send` read and write through the pinned walk instead of reopening the checked path by name.
+- SQLite reads and writes are refused in a confined session, because SQLite reopens the database by path outside the sandbox; `sqlite3` in the confined shell still works.
+- `--confine` is refused on Windows at launch instead of failing at the first shell command.
+- A confined transcript whose long cwd pushes its scope past the session-list prefix is still listed as confined, so confined `--continue` and `--resume` find it.
+- Confined `search` streams matches from the sandboxed worker as they are found instead of after the walk ends.
+- Shell container directories a killed gjc process left in the temp directory are removed when the next process creates its own.
+- A rejected sandbox profile in the confined walk worker reports the reason `sandbox_init` gave.

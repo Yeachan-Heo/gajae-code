@@ -1,4 +1,5 @@
 import type { Database, SQLQueryBindings } from "bun:sqlite";
+import { getActiveWorkspaceConfinement, peekFileInsideActiveWorkspace } from "./path-utils";
 import { formatBytes, replaceTabs, truncateToWidth } from "./render-utils";
 import { ToolError } from "./tool-errors";
 
@@ -476,20 +477,26 @@ export function parseSqlitePathCandidates(filePath: string): SqlitePathCandidate
 	return candidates.sort((left, right) => right.sqlitePath.length - left.sqlitePath.length);
 }
 
+/**
+ * SQLite opens the database, its journal, and its WAL by pathname from the unsandboxed gjc
+ * process, so a confined shell could swap any of them for an outside symlink after the
+ * path check. Confined sessions reach databases through `sqlite3` in the sandboxed shell.
+ */
+export function assertSqliteAvailableInActiveWorkspace(): void {
+	if (!getActiveWorkspaceConfinement()) return;
+	throw new ToolError(
+		"SQLite databases are unavailable to read and write in a confined session because SQLite reopens the file by path outside the sandbox. Use sqlite3 through the bash tool instead.",
+	);
+}
+
 export async function isSqliteFile(absolutePath: string): Promise<boolean> {
 	try {
-		const bytes = await Bun.file(absolutePath).slice(0, SQLITE_MAGIC.byteLength).bytes();
-		if (bytes.length !== SQLITE_MAGIC.byteLength) {
-			return false;
-		}
-
-		for (const [index, byte] of SQLITE_MAGIC.entries()) {
-			if (bytes[index] !== byte) {
-				return false;
-			}
-		}
-
-		return true;
+		return await peekFileInsideActiveWorkspace(
+			absolutePath,
+			SQLITE_MAGIC.byteLength,
+			bytes =>
+				bytes.length === SQLITE_MAGIC.byteLength && SQLITE_MAGIC.every((byte, index) => bytes[index] === byte),
+		);
 	} catch {
 		return false;
 	}

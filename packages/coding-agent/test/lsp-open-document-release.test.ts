@@ -1,9 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it, setSystemTime } from "bun:test";
+import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { type ptree, TempDir } from "@gajae-code/utils";
 import { ensureFileOpen, OPEN_FILE_IDLE_MS, refreshFile, syncContent } from "../src/lsp/client";
 import type { LspClient, ServerConfig } from "../src/lsp/types";
 import { fileToUri } from "../src/lsp/utils";
+import { runWithWorkspaceConfine } from "../src/tools/path-utils";
+import { WorkspaceConfinement } from "../src/tools/workspace-confine";
 
 const TEST_SERVER: ServerConfig = {
 	command: "test-lsp",
@@ -143,6 +146,27 @@ describe("LSP open document release", () => {
 		expect(sent.map(message => message.method)).toEqual(["textDocument/didOpen"]);
 		expect(client.openFiles.has(fileToUri(used))).toBe(true);
 		expect(client.openFiles.has(fileToUri(synced))).toBe(true);
+	});
+
+	it("does not open an in-root symlink to an outside file in a confined session", async () => {
+		if (process.platform === "win32") return;
+		const root = path.join(await fs.realpath(tempDir.path()), "root");
+		const outside = path.join(path.dirname(root), "secret.ts");
+		const linked = path.join(root, "linked.ts");
+		await fs.mkdir(root);
+		await Bun.write(outside, "export const secret = 1;\n");
+		await fs.symlink(outside, linked);
+		const inside = path.join(root, "inside.ts");
+		await Bun.write(inside, "export const inside = 1;\n");
+		const { client, sent } = createRecordingClient(root);
+
+		await runWithWorkspaceConfine(WorkspaceConfinement.forRoot(root), async () => {
+			await expect(ensureFileOpen(client, linked)).rejects.toThrow(/outside the confined session root/);
+			await ensureFileOpen(client, inside);
+		});
+
+		expect(sent).toEqual([{ method: "textDocument/didOpen", uri: fileToUri(inside) }]);
+		expect(client.openFiles.has(fileToUri(linked))).toBe(false);
 	});
 
 	it("closes an open document whose file was deleted when it is refreshed", async () => {

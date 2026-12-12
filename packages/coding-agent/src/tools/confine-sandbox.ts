@@ -1,0 +1,384 @@
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import { postmortem } from "@gajae-code/utils";
+
+const UNSAFE_PROFILE_PATH = /[\u0000-\u001f"()#]/;
+
+/**
+ * The private, per-process home and temp directory a confined shell sees in place of the
+ * host's, like a fresh container's. Only the session root is shared with the host.
+ */
+export interface ConfinedShellContainer {
+	readonly home: string;
+	readonly tmp: string;
+}
+
+const containers = new Map<string, ConfinedShellContainer>();
+let containerParent: string | undefined;
+
+postmortem.register("confine-sandbox:containers", () => {
+	if (containerParent) fs.rmSync(containerParent, { recursive: true, force: true });
+	containerParent = undefined;
+	containers.clear();
+});
+
+/** `gjc-confine-<pid>-<random>`: the container parent of the gjc process `<pid>`. */
+const CONTAINER_PARENT_PATTERN = /^gjc-confine-(\d+)-[^/]+$/;
+
+function pidAlive(pid: number): boolean {
+	try {
+		process.kill(pid, 0);
+		return true;
+	} catch (error) {
+		return (error as NodeJS.ErrnoException).code === "EPERM";
+	}
+}
+
+/**
+ * Remove container parents left by gjc processes that died without running their
+ * postmortem (a hard kill). A parent whose pid is alive, including a reused pid, stays.
+ */
+export function removeStaleConfinedShellContainers(tmpdir: string): void {
+	let names: string[];
+	try {
+		names = fs.readdirSync(tmpdir);
+	} catch {
+		return;
+	}
+	for (const name of names) {
+		const pid = Number(CONTAINER_PARENT_PATTERN.exec(name)?.[1]);
+		if (!Number.isSafeInteger(pid) || pid <= 0 || pid === process.pid || pidAlive(pid)) continue;
+		const stale = path.join(tmpdir, name);
+		try {
+			const stat = fs.lstatSync(stale);
+			if (!stat.isDirectory() || stat.uid !== process.getuid?.()) continue;
+			fs.rmSync(stale, { recursive: true, force: true });
+		} catch {
+			// Another process removed it first, or it is not ours to remove.
+		}
+	}
+}
+
+/**
+ * The container directories for `root`, created on first use and removed when the
+ * process exits. Every command of a session shares them, the way commands in one
+ * container share its filesystem. Parents a killed process left behind are removed
+ * when the next process creates its own.
+ */
+export function confinedShellContainer(root: string): ConfinedShellContainer {
+	const key = path.resolve(root);
+	let container = containers.get(key);
+	if (container) return container;
+	if (!containerParent) {
+		const tmpdir = fs.realpathSync(os.tmpdir());
+		removeStaleConfinedShellContainers(tmpdir);
+		containerParent = fs.mkdtempSync(path.join(tmpdir, `gjc-confine-${process.pid}-`));
+	}
+	const dir = fs.mkdtempSync(path.join(containerParent, "c-"));
+	container = { home: path.join(dir, "home"), tmp: path.join(dir, "tmp") };
+	fs.mkdirSync(container.home, { mode: 0o700 });
+	fs.mkdirSync(container.tmp, { mode: 0o700 });
+	containers.set(key, container);
+	return container;
+}
+
+/**
+ * Host directories a confined shell may read: the OS, developer tools, and system-wide
+ * package installs. User data outside the session root (home directories, shared
+ * temp, package databases) is not among them.
+ */
+const SYSTEM_READ_SUBPATHS = [
+	"/bin",
+	"/sbin",
+	"/usr",
+	"/System",
+	"/Library",
+	"/Applications",
+	"/opt/homebrew",
+	"/private/etc",
+	"/private/var/select",
+	"/dev",
+] as const;
+
+/**
+ * macOS Seatbelt profile for a confined session.
+ *
+ * Closed by default, like a container: the command tree may read the OS and system-wide
+ * tools, read and write the session root and its private container home and temp
+ * directory, and reach the network. It cannot read the host user's files, other
+ * processes' state or environment, the keychain, or launchd and other host services
+ * that would run work outside the sandbox.
+ */
+export function confineSandboxProfile(root: string, container: ConfinedShellContainer): string {
+	const confinedRoot = seatbeltPath(root);
+	const home = seatbeltPath(container.home);
+	const tmp = seatbeltPath(container.tmp);
+	const writable = [confinedRoot, home, tmp];
+	return [
+		"(version 1)",
+		"(deny default)",
+		// Process tree. Children inherit the profile; signals and process inspection stay
+		// inside the sandbox, so the host gjc process and its environment are unreachable.
+		"(allow process-exec)",
+		"(allow process-fork)",
+		"(allow signal (target same-sandbox))",
+		"(allow process-info* (target same-sandbox))",
+		SYSCTL_READ_RULE,
+		'(allow sysctl-write (sysctl-name "kern.grade_cputype"))',
+		'(allow iokit-open (iokit-registry-entry-class "RootDomainUserClient"))',
+		'(allow system-mac-syscall (mac-policy-name "vnguard"))',
+		'(allow system-mac-syscall (require-all (mac-policy-name "Sandbox") (mac-syscall-number 67)))',
+		"(allow ipc-posix-sem)",
+		'(allow ipc-posix-shm-read* (ipc-posix-name "apple.shm.notification_center"))',
+		// Only stateless system services. The keychain (SecurityServer), launchd job
+		// submission, LaunchServices, the pasteboard, and Apple Events are not listed.
+		`(allow mach-lookup ${MACH_SERVICES.map(name => `(global-name ${quote(name)})`).join(" ")})`,
+		// Network, as a container has: IP sockets and DNS. Unix sockets only inside
+		// the root and the container, so host agents (ssh-agent, docker) stay closed.
+		'(allow network-outbound (remote ip "*:*"))',
+		'(allow network-inbound (local ip "*:*"))',
+		'(allow network-bind (local ip "*:*"))',
+		"(allow system-socket (require-all (socket-domain AF_SYSTEM) (socket-protocol 2)))",
+		'(allow network-outbound (remote unix-socket (path-literal "/private/var/run/mDNSResponder")))',
+		...writable.map(dir => `(allow network* (local unix-socket (subpath ${quote(dir)})))`),
+		...writable.map(dir => `(allow network-outbound (remote unix-socket (subpath ${quote(dir)})))`),
+		// Files the system needs to start and run tools.
+		"(allow file-map-executable)",
+		'(allow file-read* (literal "/"))',
+		...SYSTEM_READ_SUBPATHS.map(dir => `(allow file-read* (subpath ${quote(dir)}))`),
+		// Stores of user and service data under the system paths stay closed: the system
+		// keychains, and Homebrew's service databases and configuration (TLS roots excepted).
+		'(deny file-read* (subpath "/Library/Keychains"))',
+		'(deny file-read* (subpath "/opt/homebrew/var") (subpath "/opt/homebrew/etc") (subpath "/usr/local/var") (subpath "/usr/local/etc"))',
+		'(allow file-read* (regex #"^/(opt/homebrew|usr/local)/etc/(openssl[^/]*|ca-certificates)(/|$)"))',
+		// The root-owned links `/etc`, `/var`, `/tmp` and the files behind them that
+		// DNS and the developer-tool shims read.
+		'(allow file-read* (literal "/etc") (literal "/var") (literal "/tmp") (literal "/opt"))',
+		'(allow file-read* (literal "/private/var/run/resolv.conf") (literal "/private/var/db/xcode_select_link"))',
+		'(allow file-read* (subpath "/private/var/db/timezone"))',
+		...writable.map(dir => `(allow file-read* file-write* (subpath ${quote(dir)}))`),
+		// git and realpath(3) stat every ancestor of the working directory. Metadata
+		// only: listing or reading an ancestor stays denied.
+		...[...new Set(writable.flatMap(ancestorsOf))].map(dir => `(allow file-read-metadata (literal ${quote(dir)}))`),
+		// Character devices that hold no data.
+		'(allow file-write* (literal "/dev/null") (literal "/dev/zero") (literal "/dev/tty") (literal "/dev/stdout") (literal "/dev/stderr") (subpath "/dev/fd"))',
+		"(allow pseudo-tty)",
+		'(allow file-read* file-write* file-ioctl (literal "/dev/ptmx") (regex #"^/dev/ttys[0-9]+$"))',
+		// The /usr/bin developer-tool shims (git, cc, make) cache their lookup in the
+		// per-user temp directory and print an error on every call when they cannot.
+		'(allow file-read* file-write* (regex #"^/private/var/folders/[^/]+/[^/]+/T/xcrun_db"))',
+	].join("\n");
+}
+
+/** Ignore files a walker reads above its start directory; only these names are opened there. */
+const ANCESTOR_IGNORE_FILES = [".gitignore", ".ignore", ".rgignore", ".git", ".git/info/exclude"] as const;
+
+/**
+ * Seatbelt profile the `search`/`find` walk worker applies to itself after loading its
+ * code. Every pathname the native walker opens is then checked by the kernel against
+ * the session root, so a directory swapped for a symlink between the tool's path check
+ * and the walk cannot lead it outside. Above the root only metadata and ignore files
+ * are readable, which keeps parent `.gitignore` rules in effect. The user's global git
+ * excludes are not read, as in the confined shell. With `writable`, files beneath the
+ * root may also be written, for an `ast_edit` apply.
+ */
+export function confineWalkProfile(root: string, writable = false): string {
+	const confinedRoot = seatbeltPath(root);
+	const ancestors = ancestorsOf(confinedRoot);
+	return [
+		"(version 1)",
+		"(allow default)",
+		'(deny file-read* file-write* (subpath "/"))',
+		"(deny network* process-exec process-fork)",
+		'(allow file-read* (literal "/"))',
+		`(allow file-read* (subpath ${quote(confinedRoot)}))`,
+		...ancestors.map(dir => `(allow file-read-metadata (literal ${quote(dir)}))`),
+		...ancestors.flatMap(dir =>
+			ANCESTOR_IGNORE_FILES.map(name => `(allow file-read* (literal ${quote(path.join(dir, name))}))`),
+		),
+		'(allow file-read* file-write* (literal "/dev/null"))',
+		...(writable ? [`(allow file-write* (subpath ${quote(confinedRoot)}))`] : []),
+	].join("\n");
+}
+
+const MACH_SERVICES = [
+	"com.apple.system.opendirectoryd.libinfo",
+	"com.apple.system.opendirectoryd.membership",
+	"com.apple.system.DirectoryService.libinfo_v1",
+	"com.apple.bsd.dirhelper",
+	"com.apple.system.logger",
+	"com.apple.logd",
+	"com.apple.diagnosticd",
+	"com.apple.system.notification_center",
+	"com.apple.PowerManagement.control",
+	"com.apple.trustd",
+	"com.apple.trustd.agent",
+	"com.apple.ocspd",
+	"com.apple.networkd",
+	"com.apple.SystemConfiguration.DNSConfiguration",
+	"com.apple.SystemConfiguration.configd",
+] as const;
+
+// Hardware and kernel identity tools query at startup. `kern.procargs*` (another
+// process's arguments and environment) is not among them.
+const SYSCTL_READ_RULE = `(allow sysctl-read ${[
+	"hw.activecpu",
+	"hw.byteorder",
+	"hw.cacheconfig",
+	"hw.cachelinesize_compat",
+	"hw.cpufamily",
+	"hw.cpufrequency",
+	"hw.cpufrequency_compat",
+	"hw.cputype",
+	"hw.l1dcachesize_compat",
+	"hw.l1icachesize_compat",
+	"hw.l2cachesize_compat",
+	"hw.l3cachesize_compat",
+	"hw.logicalcpu",
+	"hw.logicalcpu_max",
+	"hw.machine",
+	"hw.memsize",
+	"hw.model",
+	"hw.ncpu",
+	"hw.nperflevels",
+	"hw.packages",
+	"hw.pagesize",
+	"hw.pagesize_compat",
+	"hw.physicalcpu",
+	"hw.physicalcpu_max",
+	"hw.tbfrequency_compat",
+	"hw.vectorunit",
+	"machdep.cpu.brand_string",
+	"kern.argmax",
+	"kern.hostname",
+	"kern.maxfilesperproc",
+	"kern.maxproc",
+	"kern.ngroups",
+	"kern.osproductversion",
+	"kern.osrelease",
+	"kern.ostype",
+	"kern.osvariant_status",
+	"kern.osversion",
+	"kern.secure_kernel",
+	"kern.sysv.semmns",
+	"kern.usrstack64",
+	"kern.version",
+	"sysctl.proc_cputype",
+	"vm.loadavg",
+]
+	.map(name => `(sysctl-name ${quote(name)})`)
+	.join(
+		" ",
+	)} (sysctl-name-prefix "hw.optional.") (sysctl-name-prefix "hw.perflevel") (sysctl-name-prefix "kern.proc.pgrp.") (sysctl-name-prefix "kern.proc.pid.") (sysctl-name-prefix "net.routetable."))`;
+
+/** Host variables a fresh container would also have: locale, terminal, and identity names. */
+const HOST_ENV_PASSTHROUGH = /^(?:LANG|LC_[A-Z]+|TERM|COLORTERM|TZ|USER|LOGNAME)$/;
+
+/**
+ * The environment of a confined command: nothing inherited from the gjc process except
+ * locale and terminal names, `PATH` reduced to directories the sandbox can read, the
+ * container home and temp directory, and `commandEnv` (gjc's per-command variables and
+ * the caller's explicit `env`). Host credentials in the gjc environment never reach it.
+ */
+export function confinedShellEnv(
+	root: string,
+	container: ConfinedShellContainer,
+	commandEnv: Readonly<Record<string, string | undefined>> = {},
+	hostEnv: Readonly<Record<string, string | undefined>> = process.env,
+): Record<string, string> {
+	const env: Record<string, string> = {};
+	for (const [key, value] of Object.entries(hostEnv)) {
+		if (value !== undefined && HOST_ENV_PASSTHROUGH.test(key)) env[key] = value;
+	}
+	env.PATH = confinedPath(root, hostEnv.PATH);
+	env.HOME = container.home;
+	env.TMPDIR = `${container.tmp}/`;
+	env.SHELL = "/bin/sh";
+	// No host git configuration: the system file is skipped, and the global one is
+	// looked up in the empty container home.
+	env.GIT_CONFIG_NOSYSTEM = "1";
+	for (const [key, value] of Object.entries(commandEnv)) {
+		if (value !== undefined) env[key] = value;
+	}
+	return env;
+}
+
+function confinedPath(root: string, hostPath: string | undefined): string {
+	const readable = [...SYSTEM_READ_SUBPATHS, path.resolve(root)];
+	const entries = (hostPath ?? "")
+		.split(":")
+		.filter(entry => entry && readable.some(dir => entry === dir || entry.startsWith(`${dir}/`)));
+	const kept = [...new Set(entries)];
+	return kept.length > 0 ? kept.join(":") : "/usr/bin:/bin:/usr/sbin:/sbin";
+}
+
+const TRUSTED_SANDBOX_EXEC = "/usr/bin/sandbox-exec";
+const TRUSTED_ENV = "/usr/bin/env";
+
+export function sandboxExecAvailable(): boolean {
+	return process.platform === "darwin" && fs.existsSync(TRUSTED_SANDBOX_EXEC);
+}
+
+/**
+ * Run `command` inside the confined-session sandbox with a cleared environment.
+ * Every argument is quoted separately, so metacharacters in the command stay inside
+ * the sandboxed process instead of being parsed by the outer shell.
+ */
+export function sandboxedShellCommand(
+	command: string,
+	root: string,
+	commandEnv?: Readonly<Record<string, string | undefined>>,
+): string {
+	if (!sandboxExecAvailable()) {
+		throw new Error(
+			`Confined sessions require a process sandbox, which this build only provides on macOS (got ${process.platform}).`,
+		);
+	}
+	const container = confinedShellContainer(root);
+	const env = confinedShellEnv(root, container, commandEnv);
+	const assignments = Object.entries(env)
+		.filter(([key]) => /^[A-Za-z_][A-Za-z0-9_]*$/.test(key))
+		.map(([key, value]) => shellQuote(`${key}=${value}`));
+	return [
+		TRUSTED_ENV,
+		"-i",
+		...assignments,
+		TRUSTED_SANDBOX_EXEC,
+		"-p",
+		shellQuote(confineSandboxProfile(root, container)),
+		"/bin/sh",
+		"-c",
+		shellQuote(command),
+	].join(" ");
+}
+
+/** Every directory above `dir`, excluding `/` itself. */
+function ancestorsOf(dir: string): string[] {
+	const ancestors: string[] = [];
+	for (let parent = path.dirname(dir); parent !== path.dirname(parent); parent = path.dirname(parent)) {
+		ancestors.push(parent);
+	}
+	return ancestors;
+}
+
+function seatbeltPath(value: string): string {
+	let resolved = path.resolve(value);
+	try {
+		resolved = fs.realpathSync(value);
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+	}
+	if (UNSAFE_PROFILE_PATH.test(resolved)) {
+		throw new Error(`Confined session root cannot be expressed in a sandbox profile: ${resolved}`);
+	}
+	return resolved;
+}
+
+function quote(value: string): string {
+	return JSON.stringify(value);
+}
+
+function shellQuote(value: string): string {
+	return `'${value.replaceAll("'", "'\\''")}'`;
+}

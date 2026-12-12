@@ -427,4 +427,34 @@ describe("AgentSession user shortcut hooks", () => {
 			session.messages.some(message => message.role === "pythonExecution" && message.excludeFromContext === false),
 		).toBe(true);
 	});
+
+	it("runs a confined session's `!` command in the sandbox rooted at the session cwd", async () => {
+		const executeBashSpy = vi.spyOn(bashExecutor, "executeBash").mockResolvedValue({
+			output: "",
+			exitCode: 0,
+			cancelled: false,
+			truncated: false,
+			totalLines: 0,
+			totalBytes: 0,
+			outputLines: 0,
+			outputBytes: 0,
+		});
+		createSession();
+		vi.spyOn(session.sessionManager, "isFilesystemConfined").mockReturnValue(true);
+
+		await session.executeBash("cat ../secret");
+
+		expect(executeBashSpy).toHaveBeenCalledTimes(1);
+		expect(executeBashSpy.mock.calls[0]?.[1]?.sandboxRoot).toBe(session.sessionManager.getCwd());
+	});
+
+	it("refuses a confined session's `$` command before a kernel starts", async () => {
+		const executePythonSpy = vi.spyOn(pythonExecutor, "executePython");
+		createSession();
+		vi.spyOn(session.sessionManager, "isFilesystemConfined").mockReturnValue(true);
+
+		await expect(session.executePython("open('../secret').read()")).rejects.toThrow("confined session");
+		expect(executePythonSpy).not.toHaveBeenCalled();
+		expect(session.messages).toEqual([]);
+	});
 });
