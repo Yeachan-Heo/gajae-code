@@ -8194,7 +8194,7 @@ export class AuthStorage {
 		options: RefreshRejectedOAuthCredentialOptions = {},
 	): Promise<boolean> {
 		const storageProvider = resolveOAuthStorageProvider(provider);
-		let rejected: { id: number; access: string } | undefined;
+		let rejected: { id: number; access: string; refresh: string } | undefined;
 
 		// Use the provided credential identity and snapshot if available, avoiding
 		// apiKey matching for custom OAuth credentials with provider-adapted keys.
@@ -8202,14 +8202,14 @@ export class AuthStorage {
 			const { id, access } = options.rejectedCredentialId;
 			const stored = this.#getStoredCredentials(storageProvider).find(entry => entry.id === id);
 			if (stored?.credential.type === "oauth" && stored.credential.access === access) {
-				rejected = { id, access };
+				rejected = { id, access, refresh: stored.credential.refresh };
 			}
 		} else {
 			// Fall back to apiKey matching for callers that don't provide credential identity.
 			for (const entry of this.#getStoredCredentials(storageProvider)) {
 				if (entry.credential.type !== "oauth") continue;
 				if (await this.#credentialMatchesApiKey(storageProvider, entry.credential, apiKey)) {
-					rejected = { id: entry.id, access: entry.credential.access };
+					rejected = { id: entry.id, access: entry.credential.access, refresh: entry.credential.refresh };
 					break;
 				}
 			}
@@ -8232,7 +8232,7 @@ export class AuthStorage {
 			logger.warn("Refresh of a rejected OAuth access token failed", {
 				provider: storageProvider,
 				credentialId: rejected.id,
-				error: scrubHealthReason(error, [rejected.access]),
+				error: scrubHealthReason(error, [rejected.access, rejected.refresh]),
 			});
 		} finally {
 			if (this.#rejectedOAuthAccessTokens.get(rejected.id) === rejected.access) {

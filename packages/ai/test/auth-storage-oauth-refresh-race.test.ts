@@ -113,6 +113,26 @@ describe("AuthStorage OAuth refresh race", () => {
 		});
 	});
 
+	test("redacts both rejected access and attempted refresh tokens when disabling fails", async () => {
+		if (!authStorage || !store) throw new Error("test setup failed");
+		authStorage.setUsageProbeMode("cache-only");
+		await authStorage.set("anthropic", [
+			{ type: "oauth", access: "secret-access", refresh: "secret-refresh", expires: Date.now() + 3_600_000 },
+		]);
+		vi.spyOn(oauthUtils, "refreshOAuthToken").mockRejectedValue(
+			new Error("invalid_grant secret-access secret-refresh"),
+		);
+		vi.spyOn(store, "tryDisableAuthCredentialIfMatches").mockImplementation(() => {
+			throw new Error("disable unavailable");
+		});
+		const warn = vi.spyOn(logger, "warn");
+		expect(await authStorage.refreshRejectedOAuthCredential("anthropic", "secret-access")).toBe(false);
+		const diagnostic = warn.mock.calls.find(call => call[0] === "Refresh of a rejected OAuth access token failed");
+		expect(diagnostic).toBeDefined();
+		expect(JSON.stringify(diagnostic)).not.toContain("secret-access");
+		expect(JSON.stringify(diagnostic)).not.toContain("secret-refresh");
+	});
+
 	test("refuses an indeterminate early refresh after restart until a new token is stored", async () => {
 		if (!authStorage || !store) throw new Error("test setup failed");
 		authStorage.setUsageProbeMode("cache-only");
