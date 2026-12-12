@@ -874,29 +874,29 @@ pub struct CapabilityUpdate {
 
 #[derive(Debug)]
 struct ServerState {
-	token:               String,
-	registry:            Mutex<ActionRegistry>,
-	tx:                  broadcast::Sender<ServerMessage>,
-	resolver_available:  AtomicBool,
+	token:                String,
+	registry:             Mutex<ActionRegistry>,
+	tx:                   broadcast::Sender<ServerMessage>,
+	resolver_available:   AtomicBool,
 	/// Present in forward mode: accepted replies are sent here for the host.
-	reply_tx:            Option<mpsc::UnboundedSender<crate::actions::ClaimedReply>>,
+	reply_tx:             Option<mpsc::UnboundedSender<crate::actions::ClaimedReply>>,
 	/// Always present: authenticated inbound messages paired with the
 	/// server-assigned connection identity that delivered them.
-	inbound_tx:          mpsc::UnboundedSender<InboundMessage>,
+	inbound_tx:           mpsc::UnboundedSender<InboundMessage>,
 	/// v3 frames, kept raw so the SDK host owns their protocol semantics.
-	frame_tx:            mpsc::UnboundedSender<(String, String)>,
+	frame_tx:             mpsc::UnboundedSender<(String, String)>,
 	frame_receiver_taken: AtomicBool,
 	/// Negotiated capability snapshots for host-side per-connection policy.
-	cap_tx:              mpsc::UnboundedSender<CapabilityUpdate>,
+	cap_tx:               mpsc::UnboundedSender<CapabilityUpdate>,
 	/// Connection lifecycle notifications for provider lease cleanup.
-	close_tx:            mpsc::UnboundedSender<String>,
-	connections:         Mutex<HashMap<String, Connection>>,
-	acks:                Mutex<AckRegistry>,
-	closing:             AtomicBool,
+	close_tx:             mpsc::UnboundedSender<String>,
+	connections:          Mutex<HashMap<String, Connection>>,
+	acks:                 Mutex<AckRegistry>,
+	closing:              AtomicBool,
 	/// Buffered last readiness frame, replayed to late-connecting clients so a
 	/// lifecycle control client can wait for readiness deterministically.
-	session_ready:       Mutex<Option<SessionReady>>,
-	connection_sequence: AtomicU64,
+	session_ready:        Mutex<Option<SessionReady>>,
+	connection_sequence:  AtomicU64,
 }
 
 struct ConnectionCleanup {
@@ -1271,11 +1271,15 @@ impl ServerHandle {
 	}
 
 	/// Take raw v3 frames paired with their originating connection id.
-	/// Enables private context capabilities for new connections while the receiver is open.
+	/// Enables private context capabilities for new connections while the
+	/// receiver is open.
 	#[must_use]
 	pub fn take_frame_receiver(&self) -> Option<mpsc::UnboundedReceiver<(String, String)>> {
 		let receiver = self.frame_rx.lock().take()?;
-		self.state.frame_receiver_taken.store(true, Ordering::Release);
+		self
+			.state
+			.frame_receiver_taken
+			.store(true, Ordering::Release);
 		Some(receiver)
 	}
 
@@ -2273,7 +2277,10 @@ async fn handle_conn(ws: ConnectionWebSocket, state: Arc<ServerState>, cancel: C
 			capabilities::INHERITED_CONTEXT_INSTALL_V1.to_owned(),
 		]);
 	}
-	if send_msg(&mut write, &ServerMessage::Hello(hello)).await.is_err() {
+	if send_msg(&mut write, &ServerMessage::Hello(hello))
+		.await
+		.is_err()
+	{
 		return;
 	}
 
@@ -2607,7 +2614,9 @@ where
 		if matches!(kind, Some("inherited_context_install" | "parent_capability_verify")) {
 			// Unsupported requests (including a receiver lost after Hello) are ignored.
 			if state.frame_receiver_taken.load(Ordering::Acquire) {
-				let _ = state.frame_tx.send((connection_id.to_owned(), text.to_owned()));
+				let _ = state
+					.frame_tx
+					.send((connection_id.to_owned(), text.to_owned()));
 			}
 			return true;
 		}
@@ -4043,9 +4052,13 @@ mod tests {
 				context_install_fixture(),
 				serde_json::json!({"type":"parent_capability_verify","id":"verify"}),
 			] {
-				ws.send(Message::Text(request.to_string().into())).await.unwrap();
+				ws.send(Message::Text(request.to_string().into()))
+					.await
+					.unwrap();
 			}
-			ws.send(Message::Text(r#"{"type":"ping","nonce":"barrier"}"#.into())).await.unwrap();
+			ws.send(Message::Text(r#"{"type":"ping","nonce":"barrier"}"#.into()))
+				.await
+				.unwrap();
 			assert!(matches!(next_server_msg(&mut ws).await, ServerMessage::Pong(_)));
 		}
 		handle.stop();
@@ -4058,7 +4071,12 @@ mod tests {
 		let mut closed = handle.take_close_receiver().unwrap();
 		let mut owner = connect(&handle, "secret").await;
 		let hello = next_server_hello(&mut owner).await;
-		assert!(hello.capabilities.iter().any(|cap| cap == capabilities::PARENT_CAPABILITY_VERIFY_V1));
+		assert!(
+			hello
+				.capabilities
+				.iter()
+				.any(|cap| cap == capabilities::PARENT_CAPABILITY_VERIFY_V1)
+		);
 		assert!(
 			hello
 				.capabilities
