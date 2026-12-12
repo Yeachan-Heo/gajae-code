@@ -114,28 +114,27 @@ function findPrivateKeySpansIn(text: string): PrivateKeySpan[] {
 	// a YAML scalar or a credential container is therefore left unmatched when a real block opens
 	// after it, instead of pairing forward and swallowing the diagnostics in between.
 	const openers: number[] = [];
-	let i = 0;
-	while (i < text.length) {
-		const begin = text.indexOf(PEM_BEGIN, i);
-		const end = text.indexOf(PEM_END, i);
-		if (begin < 0 && end < 0) break;
-		if (begin >= 0 && (end < 0 || begin < end)) {
+	let lastPairedFooter = -1;
+	// Advance only the consumed cursor; many openers can share the same distant footer.
+	let begin = text.indexOf(PEM_BEGIN);
+	let end = text.indexOf(PEM_END);
+	while (end >= 0) {
+		if (begin >= 0 && begin < end) {
 			const headerEnd = privateKeyMarkerEnd(text, begin, PEM_BEGIN);
-			if (headerEnd >= 0) {
-				openers.push(begin);
-				i = headerEnd;
-			} else {
-				i = begin + PEM_BEGIN.length;
-			}
+			if (headerEnd >= 0) openers.push(begin);
+			begin = text.indexOf(PEM_BEGIN, begin + PEM_BEGIN.length);
 			continue;
 		}
 		const footerEnd = privateKeyMarkerEnd(text, end, PEM_END);
 		if (footerEnd >= 0 && openers.length > 0) {
 			spans.push({ start: openers.pop() as number, end: footerEnd });
+			lastPairedFooter = end;
 		}
-		i = end + PEM_END.length;
+		end = text.indexOf(PEM_END, end + PEM_END.length);
 	}
 	for (const begin of openers) {
+		// Only an enclosing opener needs body masking. A certificate footer cannot close a key.
+		if (begin > lastPairedFooter) break;
 		const headerEnd = privateKeyMarkerEnd(text, begin, PEM_BEGIN);
 		const bodyEnd = unpairedPrivateKeyBodyEnd(text, headerEnd);
 		if (bodyEnd > headerEnd) spans.push({ start: begin, end: bodyEnd });
