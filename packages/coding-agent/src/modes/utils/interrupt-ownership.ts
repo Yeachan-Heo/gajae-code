@@ -1,11 +1,13 @@
-import { getKeybindings } from "@gajae-code/tui";
+import { getKeybindings, matchesKey } from "@gajae-code/tui";
 import type { InteractiveModeContext } from "../types";
 
 export function autocompleteOwnsInterrupt(
 	editor: Pick<InteractiveModeContext["editor"], "isShowingAutocomplete">,
 	data: string,
 ): boolean {
-	return editor.isShowingAutocomplete() && getKeybindings().matches(data, "tui.select.cancel");
+	// The TUI editor reserves Ctrl+C for the app before checking autocomplete cancellation.
+	if (!editor.isShowingAutocomplete() || matchesKey(data, "ctrl+c")) return false;
+	return getKeybindings().matches(data, "tui.select.cancel");
 }
 
 /** Ordinary focused UI owns interrupt/back before background work does. */
