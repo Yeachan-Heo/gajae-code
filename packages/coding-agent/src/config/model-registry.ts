@@ -1054,10 +1054,13 @@ export function validateModelsConfig(config: ModelsConfig): void {
 	}
 }
 
-export const ModelsConfigFile = new ConfigFile<ModelsConfig>("models", ModelsConfigSchema).withValidation(
+// Importing the registry must not migrate the default agent directory during preflight.
+export const ModelsConfigFile = new ConfigFile<ModelsConfig>(
 	"models",
-	validateModelsConfig,
-);
+	ModelsConfigSchema,
+	undefined,
+	"on-load",
+).withValidation("models", validateModelsConfig);
 
 function parseModelsConfigSnapshot(snapshot: { path: string; text: string | null }): LoadResult<ModelsConfig> {
 	if (snapshot.text === null) return { status: "not-found" };
@@ -2402,6 +2405,7 @@ export interface ModelsConfigReloadCandidate {
 }
 
 export interface ModelRegistryDependencies extends ModelPresetRegistryDependencies {
+	readonlyModelsConfig?: boolean;
 	/** Static catalog reads only; this does not make refresh/auth/provider operations read-only. */
 	readModelCache?: typeof readModelCache;
 }
@@ -2562,7 +2566,12 @@ export class ModelRegistry {
 		// A relative models path is resolved once, here: a later cwd change must not move the file a
 		// reload, a profile write or the model cache reaches.
 		const resolvedModelsPath = modelsPath ? absoluteConfigPath(modelsPath) : undefined;
-		this.#modelsConfigFile = internalOptions?.configFile ?? ModelsConfigFile.relocate(resolvedModelsPath);
+		this.#modelsConfigFile =
+			internalOptions?.configFile ??
+			ModelsConfigFile.relocate(
+				resolvedModelsPath,
+				modelPresetRegistryDependencies.readonlyModelsConfig ? "readonly" : "eager",
+			);
 		this.#modelsConfigSource = internalOptions?.configSource;
 		this.#acceptedPresets = internalOptions?.acceptedPresets;
 		this.#stagedReloadCandidate = internalOptions !== undefined;
@@ -2574,6 +2583,7 @@ export class ModelRegistry {
 		const {
 			agentDir: _agentDir,
 			readModelCache: cacheReader,
+			readonlyModelsConfig: _readonlyModelsConfig,
 			...registryDependencies
 		} = modelPresetRegistryDependencies;
 		this.#readModelCache =
@@ -3765,6 +3775,12 @@ export class ModelRegistry {
 			});
 		}
 		this.#providerActivity = activity;
+	}
+	/** A snapshot is not an exhaustive catalog for providers that can discover models at startup. */
+	mayDiscoverModels(provider?: string): boolean {
+		const discovery = this.#discoveryManager.providerIds();
+		if (!provider) return discovery.size > 0 || PROVIDER_DESCRIPTORS.length > 0;
+		return discovery.has(provider) || PROVIDER_DESCRIPTORS.some(descriptor => descriptor.providerId === provider);
 	}
 	/** Load built-in models, applying provider-level overrides only.
 	 *  Per-model overrides are applied later by #applyModelOverrides. */

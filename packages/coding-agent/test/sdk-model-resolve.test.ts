@@ -28,7 +28,7 @@ async function snapshot(root: string): Promise<Record<string, string>> {
 	}
 	return result;
 }
-async function run(home: string, args: string[]) {
+async function run(home: string, args: string[], env: Record<string, string> = {}) {
 	const child = Bun.spawn(
 		[
 			process.execPath,
@@ -45,7 +45,7 @@ async function run(home: string, args: string[]) {
 		],
 		{
 			cwd: home,
-			env: { PATH: process.env.PATH, HOME: home, TMPDIR: "/tmp", BUN_RUNTIME_TRANSPILER_CACHE_PATH: "0" },
+			env: { PATH: process.env.PATH, HOME: home, TMPDIR: "/tmp", BUN_RUNTIME_TRANSPILER_CACHE_PATH: "0", ...env },
 			stdout: "pipe",
 			stderr: "pipe",
 		},
@@ -202,6 +202,74 @@ test("profile alias eligibility is distinct from an explicit model pin", async (
 		expect(await snapshot(home)).toEqual(before);
 	});
 });
+
+test("legacy models.json is read without publishing models.yml", async () => {
+	await fixture(true, async home => {
+		await Bun.write(
+			path.join(home, "agent/models.json"),
+			JSON.stringify({
+				profiles: { legacy: { required_providers: [], model_mapping: { default: "openai/gpt-4o" } } },
+			}),
+		);
+		const before = await snapshot(home);
+		const result = await run(home, ["--profile", "legacy"]);
+		expect(result.value.status).toBe("resolved");
+		expect(result.value.model).toBe("gpt-4o");
+		expect(await snapshot(home)).toEqual(before);
+	});
+});
+
+test("profile alternative providers are uncertain unless explicitly pinned", async () => {
+	await fixture(true, async home => {
+		const args = ["--profile", "mimo-medium"];
+		const profile = await run(home, args);
+		expect(profile.value.status).toBe("unverified");
+		expect(profile.value.reason).toBe("profile_depends_on_credential_eligibility");
+		expect(profile.value.provider).toBeUndefined();
+		const pin = await run(home, ["xiaomi/mimo-v2.5-pro:medium", ...args]);
+		expect(pin.value.status).toBe("resolved");
+		expect(pin.value.provider).toBe("xiaomi");
+	});
+});
+
+test("same-provider fuzzy ranking defers to unobserved usage history", async () => {
+	await fixture(true, async home => {
+		await Bun.write(
+			path.join(home, "agent/models.yml"),
+			"providers:\n  gateway:\n    baseUrl: http://127.0.0.1:1/v1\n    api: openai-completions\n    credential: store\n    models:\n      - id: history-test-alpha\n        name: Alpha\n      - id: history-test-beta\n        name: Beta\n",
+		);
+		await Bun.write(path.join(home, "agent/agent.db"), "opaque usage history");
+		const before = await snapshot(home);
+		const result = await run(home, ["history-test"]);
+		expect(result.value.status).toBe("unverified");
+		expect(result.value.reason).toBe("ranking_depends_on_usage_history");
+		expect(result.value.candidates).toHaveLength(2);
+		expect(result.value.model).toBeUndefined();
+		expect(await snapshot(home)).toEqual(before);
+	});
+});
+
+for (const source of ["environment", "apiKey", "apiKeyEnv"])
+	test(`empty snapshot cannot exclude dynamic discovery via ${source}`, async () => {
+		await fixture(true, async home => {
+			const env: Record<string, string> = {};
+			if (source === "environment") env.OPENAI_API_KEY = "fixture-only";
+			else {
+				if (source === "apiKeyEnv") env.CUSTOM_OPENAI_KEY = "fixture-only";
+				await Bun.write(
+					path.join(home, "agent/models.yml"),
+					`providers:\n  openai:\n    ${source}: ${source === "apiKeyEnv" ? "CUSTOM_OPENAI_KEY" : "fixture-only"}\n`,
+				);
+			}
+			const before = await snapshot(home);
+			const result = await run(home, ["openai/uncached-test-model"], env);
+			expect(result.code).toBe(0);
+			expect(result.value.cache_status).toBe("available");
+			expect(result.value.status).toBe("unverified");
+			expect(result.value.message).toContain("discovery");
+			expect(await snapshot(home)).toEqual(before);
+		});
+	});
 
 test("active WAL and SHM remain byte-for-byte unchanged", async () => {
 	await fixture(false, async home => {

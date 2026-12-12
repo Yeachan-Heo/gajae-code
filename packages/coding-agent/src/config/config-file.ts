@@ -210,19 +210,20 @@ export class ConfigFile<T> implements IConfigFile<T> {
 	readonly #basePath: string;
 	#cache?: LoadResult<T>;
 	#auxValidate?: (value: T) => void;
+	#pendingMigration?: string;
 
 	constructor(
 		readonly id: string,
 		readonly schema: ZodType<T>,
 		configPath: string = path.join(getAgentDir(), `${id}.yml`),
+		migration: "eager" | "on-load" | "readonly" = "eager",
 	) {
 		this.#basePath = configPath;
-		if (configPath.endsWith(".yml")) {
-			const jsonPath = `${configPath.slice(0, -4)}.json`;
-			migrateJsonToYml(jsonPath, configPath);
-		} else if (configPath.endsWith(".yaml")) {
-			const jsonPath = `${configPath.slice(0, -5)}.json`;
-			migrateJsonToYml(jsonPath, configPath);
+		if (configPath.endsWith(".yml") || configPath.endsWith(".yaml")) {
+			const jsonPath = `${configPath.slice(0, configPath.lastIndexOf("."))}.json`;
+			if (migration === "eager") migrateJsonToYml(jsonPath, configPath);
+			else if (migration === "on-load") this.#pendingMigration = jsonPath;
+			else if (!ymlPathPresent(configPath) && fs.existsSync(jsonPath)) this.#basePath = jsonPath;
 		} else if (configPath.endsWith(".json") || configPath.endsWith(".jsonc")) {
 			// JSON configs are still supported without migration.
 		} else {
@@ -230,9 +231,9 @@ export class ConfigFile<T> implements IConfigFile<T> {
 		}
 	}
 
-	relocate(configPath?: string): ConfigFile<T> {
-		if (!configPath || configPath === this.#basePath) return this;
-		const result = new ConfigFile<T>(this.id, this.schema, configPath);
+	relocate(configPath = this.#basePath, migration: "eager" | "readonly" = "eager"): ConfigFile<T> {
+		if (migration === "eager" && configPath === this.#basePath) return this;
+		const result = new ConfigFile<T>(this.id, this.schema, configPath, migration);
 		result.#auxValidate = this.#auxValidate;
 		return result;
 	}
@@ -277,6 +278,10 @@ export class ConfigFile<T> implements IConfigFile<T> {
 
 	tryLoad(): LoadResult<T> {
 		if (this.#cache) return this.#cache;
+		if (this.#pendingMigration) {
+			migrateJsonToYml(this.#pendingMigration, this.#basePath);
+			this.#pendingMigration = undefined;
+		}
 
 		try {
 			const content = fs.readFileSync(this.path(), "utf-8").trim();

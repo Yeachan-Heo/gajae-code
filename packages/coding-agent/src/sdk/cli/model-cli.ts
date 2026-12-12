@@ -17,7 +17,7 @@ import { ModelRegistry } from "../../config/model-registry";
 import {
 	cliModelAvailability,
 	cliModelMatchEvidence,
-	cliProfileMayRouteViaProxy,
+	cliProfileMayRewriteProvider,
 	resolveCliModel,
 } from "../../config/model-resolver";
 import { normalizeModelSelectorValue } from "../../config/model-selector-value";
@@ -25,6 +25,10 @@ import { Settings } from "../../config/settings";
 
 async function hasUnobservedAuthSource(agentDir: string, settings: Settings): Promise<boolean> {
 	if (process.env.GJC_AUTH_BROKER_URL !== undefined || settings.get("auth.broker.url") !== undefined) return true;
+	return hasAgentDatabase(agentDir);
+}
+
+async function hasAgentDatabase(agentDir: string): Promise<boolean> {
 	try {
 		await fs.lstat(getAgentDbPath(agentDir));
 		return true;
@@ -73,6 +77,7 @@ export async function runSdkModelCli(argv: readonly string[]): Promise<void> {
 			registry = new ModelRegistry(auth, path.join(agentDir, "models.yml"), settings, {
 				agentDir,
 				automaticRefresh: false,
+				readonlyModelsConfig: true,
 				readModelCache: snapshot.status === "available" ? snapshot.read : () => null,
 			});
 			if (registry.getError()) {
@@ -105,13 +110,13 @@ export async function runSdkModelCli(argv: readonly string[]): Promise<void> {
 						return;
 					}
 					selector = selectors[0]!;
-					if (cliProfileMayRouteViaProxy(definition, selector, settings)) {
+					if (cliProfileMayRewriteProvider(definition, selector, settings)) {
 						emit({
 							status: "unverified",
 							reason: "profile_depends_on_credential_eligibility",
 							availability: "auth_unknown",
 							message:
-								"Profile proxy routing depends on credentials. Supply an explicit provider/model selector or validate through session startup.",
+								"Profile provider routing depends on credentials. Supply an explicit provider/model selector or validate through session startup.",
 						});
 						return;
 					}
@@ -133,15 +138,27 @@ export async function runSdkModelCli(argv: readonly string[]): Promise<void> {
 				}
 				// A readable snapshot can still exclude dynamic models discovered with
 				// credentials unavailable to the empty preflight auth store.
-				if (await hasUnobservedAuthSource(agentDir, settings)) {
+				const provider = selector!.includes("/") ? selector!.split("/", 1)[0] : undefined;
+				if (registry.mayDiscoverModels(provider) || (await hasUnobservedAuthSource(agentDir, settings))) {
 					unverified(
-						"Stored credentials may affect which cached models are visible. Verify the selector through session startup.",
+						"Dynamic discovery or credentials may expose models missing from the cache. Verify the selector through session startup.",
 					);
 					return;
 				}
 				throw new PublicCommandFailure({ kind: "unknown_selector", proof: "pre-effect" });
 			}
 			const evidence = cliModelMatchEvidence(selector!, registry, aliasIntent);
+			// Startup ranks even same-provider fuzzy matches by usage stored in agent.db.
+			if (evidence.fuzzy && evidence.multiple && (await hasAgentDatabase(agentDir))) {
+				emit({
+					status: "unverified",
+					reason: "ranking_depends_on_usage_history",
+					availability: "auth_unknown",
+					message: "Stored usage history may affect fuzzy ranking. Supply an exact provider/model selector.",
+					...evidence,
+				});
+				return;
+			}
 			const pinned = selector!.includes("/") && !evidence.fuzzy;
 			const soleMatch = evidence.candidates.length === 1 ? evidence.candidates[0] : undefined;
 			const opaque =

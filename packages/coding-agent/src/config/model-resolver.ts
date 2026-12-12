@@ -1615,13 +1615,18 @@ export function cliModelAvailability(
 }
 
 /** Activation rewrites non-user defaults before matching, even qualified ones. */
-export function cliProfileMayRouteViaProxy(
+export function cliProfileMayRewriteProvider(
 	profile: ModelProfileDefinition,
 	selector: string,
 	settings: Pick<Settings, "get">,
 ): boolean {
-	if (profile.source === "user" || !settings.get("modelProfile.proxyProvider")?.trim()) return false;
 	const slash = selector.indexOf("/");
+	if (
+		slash > 0 &&
+		profile.alternativeProviderGroups?.some(group => group.length > 1 && group.includes(selector.slice(0, slash)))
+	)
+		return true;
+	if (profile.source === "user" || !settings.get("modelProfile.proxyProvider")?.trim()) return false;
 	if (slash < 0) return settings.get("modelProfile.proxyMode") === "always";
 	// Registry profiles additionally route their own mapped providers.
 	return profile.source === "registry" || PROXY_ROUTABLE_PROVIDER_IDS.has(selector.slice(0, slash));
