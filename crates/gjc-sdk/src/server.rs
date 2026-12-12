@@ -360,6 +360,32 @@ fn validate_directed_frame(json: String) -> Option<(String, RequiredCapabilities
 	let frame: serde_json::Value = serde_json::from_str(&json).ok()?;
 	let object = frame.as_object()?;
 	let frame_type = object.get("type").and_then(serde_json::Value::as_str);
+	match frame_type {
+		Some("inherited_context_install" | "parent_capability_verify") => return None,
+		Some("inherited_context_install_result")
+			if (!only_keys(&frame, &["type", "id", "ok"])
+				|| !frame.get("id").is_some_and(serde_json::Value::is_string)
+				|| !frame.get("ok").is_some_and(serde_json::Value::is_boolean)) =>
+		{
+			return None;
+		},
+		Some("parent_capability_verify_result")
+			if (!only_keys(&frame, &["type", "id", "ok", "nonce", "epoch", "context"])
+				|| !["id", "nonce", "epoch"]
+					.iter()
+					.all(|key| frame.get(key).is_some_and(serde_json::Value::is_string))
+				|| !frame.get("ok").is_some_and(serde_json::Value::is_boolean)
+				|| frame
+					.get("context")
+					.is_some_and(|context| !valid_inherited_context(context))) =>
+		{
+			return None;
+		},
+		_ => {},
+	}
+	if frame_type == Some("event") && is_private_event(&frame) {
+		return None;
+	}
 	if frame_type != Some("event_replay_result") {
 		return Some((
 			json,
@@ -379,6 +405,9 @@ fn validate_directed_frame(json: String) -> Option<(String, RequiredCapabilities
 	}
 	let events = object.get("events")?.as_array()?;
 	if !events.iter().all(|event| {
+		if is_private_event(event) {
+			return false;
+		}
 		event.as_object().is_some_and(|event| {
 			if event.get("type").and_then(serde_json::Value::as_str) != Some("event") {
 				return false;
@@ -842,28 +871,29 @@ pub struct CapabilityUpdate {
 
 #[derive(Debug)]
 struct ServerState {
-	token:               String,
-	registry:            Mutex<ActionRegistry>,
-	tx:                  broadcast::Sender<ServerMessage>,
-	resolver_available:  AtomicBool,
+	token:                String,
+	registry:             Mutex<ActionRegistry>,
+	tx:                   broadcast::Sender<ServerMessage>,
+	resolver_available:   AtomicBool,
 	/// Present in forward mode: accepted replies are sent here for the host.
-	reply_tx:            Option<mpsc::UnboundedSender<crate::actions::ClaimedReply>>,
+	reply_tx:             Option<mpsc::UnboundedSender<crate::actions::ClaimedReply>>,
 	/// Always present: authenticated inbound messages paired with the
 	/// server-assigned connection identity that delivered them.
-	inbound_tx:          mpsc::UnboundedSender<InboundMessage>,
+	inbound_tx:           mpsc::UnboundedSender<InboundMessage>,
 	/// v3 frames, kept raw so the SDK host owns their protocol semantics.
-	frame_tx:            mpsc::UnboundedSender<(String, String)>,
+	frame_tx:             mpsc::UnboundedSender<(String, String)>,
+	frame_receiver_taken: AtomicBool,
 	/// Negotiated capability snapshots for host-side per-connection policy.
-	cap_tx:              mpsc::UnboundedSender<CapabilityUpdate>,
+	cap_tx:               mpsc::UnboundedSender<CapabilityUpdate>,
 	/// Connection lifecycle notifications for provider lease cleanup.
-	close_tx:            mpsc::UnboundedSender<String>,
-	connections:         Mutex<HashMap<String, Connection>>,
-	acks:                Mutex<AckRegistry>,
-	closing:             AtomicBool,
+	close_tx:             mpsc::UnboundedSender<String>,
+	connections:          Mutex<HashMap<String, Connection>>,
+	acks:                 Mutex<AckRegistry>,
+	closing:              AtomicBool,
 	/// Buffered last readiness frame, replayed to late-connecting clients so a
 	/// lifecycle control client can wait for readiness deterministically.
-	session_ready:       Mutex<Option<SessionReady>>,
-	connection_sequence: AtomicU64,
+	session_ready:        Mutex<Option<SessionReady>>,
+	connection_sequence:  AtomicU64,
 }
 
 struct ConnectionCleanup {
@@ -1238,9 +1268,21 @@ impl ServerHandle {
 	}
 
 	/// Take raw v3 frames paired with their originating connection id.
+	/// Enables private context capabilities for new connections while the
+	/// receiver is open.
 	#[must_use]
 	pub fn take_frame_receiver(&self) -> Option<mpsc::UnboundedReceiver<(String, String)>> {
-		self.frame_rx.lock().take()
+		let receiver = self.frame_rx.lock().take()?;
+		self
+			.state
+			.frame_receiver_taken
+			.store(true, Ordering::Release);
+		Some(receiver)
+	}
+
+	/// Close an unused raw frame channel without ever advertising a consumer.
+	pub fn discard_frame_receiver(&self) {
+		drop(self.frame_rx.lock().take());
 	}
 
 	/// Take connection-close notifications paired with the disconnected
@@ -1995,6 +2037,7 @@ pub async fn start(config: ServerConfig) -> std::io::Result<ServerHandle> {
 		reply_tx,
 		inbound_tx,
 		frame_tx,
+		frame_receiver_taken: AtomicBool::new(false),
 		cap_tx,
 		close_tx,
 		connections: Mutex::new(HashMap::new()),
@@ -2205,7 +2248,7 @@ async fn handle_conn(ws: ConnectionWebSocket, state: Arc<ServerState>, cancel: C
 	let queued_directed_frames = Arc::new(AtomicUsize::new(0));
 	let mut rx = state.tx.subscribe();
 	let (mut write, mut read) = ws.split();
-	let hello = ServerMessage::Hello(ServerHello {
+	let mut hello = ServerHello {
 		protocol_version: PROTOCOL_VERSION,
 		capabilities:     vec![
 			capabilities::THREADED.into(),
@@ -2224,8 +2267,17 @@ async fn handle_conn(ws: ConnectionWebSocket, state: Arc<ServerState>, cancel: C
 			capabilities::EPHEMERAL_TURN_V1.into(),
 		],
 		connection_id:    Some(connection_id.clone()),
-	});
-	if send_msg(&mut write, &hello).await.is_err() {
+	};
+	if state.frame_receiver_taken.load(Ordering::Acquire) && !state.frame_tx.is_closed() {
+		hello.capabilities.extend([
+			capabilities::PARENT_CAPABILITY_VERIFY_V1.to_owned(),
+			capabilities::INHERITED_CONTEXT_INSTALL_V1.to_owned(),
+		]);
+	}
+	if send_msg(&mut write, &ServerMessage::Hello(hello))
+		.await
+		.is_err()
+	{
 		return;
 	}
 
@@ -2552,8 +2604,20 @@ where
 	if is_v3_frame(text) {
 		// event_replay can negotiate capabilities on the same authenticated socket
 		// as hello. Publish the merged native snapshot before forwarding the request.
-		if let Ok(frame) = serde_json::from_str::<serde_json::Value>(text)
-			&& frame.get("type").and_then(serde_json::Value::as_str) == Some("event_replay")
+		let Ok(frame) = serde_json::from_str::<serde_json::Value>(text) else {
+			return true;
+		};
+		let kind = frame.get("type").and_then(serde_json::Value::as_str);
+		if matches!(kind, Some("inherited_context_install" | "parent_capability_verify")) {
+			// Unsupported requests (including a receiver lost after Hello) are ignored.
+			if state.frame_receiver_taken.load(Ordering::Acquire) {
+				let _ = state
+					.frame_tx
+					.send((connection_id.to_owned(), text.to_owned()));
+			}
+			return true;
+		}
+		if kind == Some("event_replay")
 			&& let Some(requested) = frame
 				.get("capabilities")
 				.and_then(serde_json::Value::as_array)
@@ -2799,10 +2863,127 @@ fn attach_event_replay_capabilities(
 	text.to_owned()
 }
 
+fn only_keys(value: &serde_json::Value, keys: &[&str]) -> bool {
+	value
+		.as_object()
+		.is_some_and(|object| object.keys().all(|key| keys.contains(&key.as_str())))
+}
+
+fn hex_locator(value: &serde_json::Value) -> bool {
+	value.as_str().is_some_and(|value| {
+		value.len() == 64
+			&& value
+				.bytes()
+				.all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+	})
+}
+
+fn valid_inherited_context(value: &serde_json::Value) -> bool {
+	only_keys(value, &[
+		"version",
+		"agentDir",
+		"auth",
+		"authStore",
+		"modelId",
+		"tools",
+		"readOnly",
+		"plan",
+	]) && value.get("version").and_then(serde_json::Value::as_u64) == Some(1)
+		&& value.get("auth").and_then(serde_json::Value::as_str) == Some("persisted")
+		&& value.get("authStore").is_some_and(hex_locator)
+		&& value
+			.get("agentDir")
+			.and_then(serde_json::Value::as_str)
+			.is_some_and(|s| !s.is_empty())
+		&& value
+			.get("modelId")
+			.and_then(serde_json::Value::as_str)
+			.is_some_and(|s| !s.is_empty() && s.encode_utf16().count() <= 512)
+		&& value
+			.get("readOnly")
+			.is_some_and(serde_json::Value::is_boolean)
+		&& value.get("plan").is_some_and(serde_json::Value::is_boolean)
+		&& value
+			.get("tools")
+			.and_then(serde_json::Value::as_array)
+			.is_some_and(|tools| {
+				tools.len() <= 1024
+					&& tools.iter().all(|tool| {
+						tool.as_str().is_some_and(|tool| {
+							(1..=256).contains(&tool.len())
+								&& tool.bytes().all(|b| {
+									b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b':' | b'-')
+								})
+						})
+					})
+			})
+}
+
+fn valid_context_install(value: &serde_json::Value) -> bool {
+	let Some(binding) = value.get("binding") else {
+		return false;
+	};
+	only_keys(value, &["type", "id", "binding", "context", "signature"])
+		&& value
+			.get("id")
+			.and_then(serde_json::Value::as_str)
+			.is_some_and(|s| !s.is_empty())
+		&& only_keys(binding, &["childId", "leaseId", "grantEpoch"])
+		&& ["childId", "leaseId", "grantEpoch"].iter().all(|key| {
+			binding
+				.get(key)
+				.and_then(serde_json::Value::as_str)
+				.is_some_and(|s| {
+					(16..=128).contains(&s.len())
+						&& s
+							.bytes()
+							.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+				})
+		}) && value.get("context").is_some_and(valid_inherited_context)
+		&& value.get("signature").is_some_and(hex_locator)
+}
+
+// Only event discriminators are protocol fields. Nested tool arguments are
+// application data.
+fn is_private_event(event: &serde_json::Value) -> bool {
+	[event.get("kind"), event.get("name"), event.get("payload").and_then(|p| p.get("type"))]
+		.into_iter()
+		.flatten()
+		.any(|kind| {
+			matches!(
+				kind.as_str(),
+				Some(
+					"inherited_context_install"
+						| "inherited_context_install_result"
+						| "parent_capability_verify"
+						| "parent_capability_verify_result"
+				)
+			)
+		})
+}
+
 fn is_v3_frame(text: &str) -> bool {
 	let Ok(value) = serde_json::from_str::<serde_json::Value>(text) else {
 		return false;
 	};
+	match value.get("type").and_then(serde_json::Value::as_str) {
+		Some("inherited_context_install") => return valid_context_install(&value),
+		Some("parent_capability_verify") => {
+			return only_keys(&value, &[
+				"type",
+				"id",
+				"nonce",
+				"ownerSessionId",
+				"epoch",
+				"capability",
+				"cwd",
+				"contextRequired",
+			]) && value
+				.get("contextRequired")
+				.is_none_or(serde_json::Value::is_boolean);
+		},
+		_ => {},
+	}
 	matches!(
 		value.get("type").and_then(serde_json::Value::as_str),
 		Some(
@@ -3737,6 +3918,262 @@ mod tests {
 		// forward it to the host instead of dropping it as an unknown message.
 		assert!(is_v3_frame(r#"{"type":"session_activate","id":"activate-1"}"#));
 		assert!(!is_v3_frame(r#"{"type":"user_message","id":"inbound-1"}"#));
+	}
+
+	#[test]
+	fn parent_capability_verify_is_a_v3_frame() {
+		assert!(is_v3_frame(r#"{"type":"parent_capability_verify","id":"verify-parent"}"#));
+		assert!(!is_v3_frame(r#"{"type":"parent_capability_verify_result"}"#));
+		assert!(!is_v3_frame(r#"{"type":null}"#));
+		assert!(!is_v3_frame("invalid json"));
+	}
+
+	fn context_install_fixture() -> serde_json::Value {
+		serde_json::json!({
+			"type": "inherited_context_install", "id": "child-01234567890",
+			"binding": { "childId": "child-01234567890", "leaseId": "lease-01234567890", "grantEpoch": "epoch-01234567890" },
+			"context": { "version": 1, "agentDir": "/tmp/agent", "auth": "persisted", "authStore": "a".repeat(64), "modelId": "provider/model", "tools": ["read", "custom:tool-name"], "readOnly": true, "plan": false },
+			"signature": "b".repeat(64)
+		})
+	}
+
+	#[test]
+	fn inherited_context_install_validates_exact_wire_shape() {
+		let valid = context_install_fixture();
+		assert!(is_v3_frame(&valid.to_string()));
+		for field in ["id", "binding", "context", "signature"] {
+			let mut frame = valid.clone();
+			frame.as_object_mut().unwrap().remove(field);
+			assert!(!is_v3_frame(&frame.to_string()), "missing {field}");
+		}
+		for pointer in ["", "/binding", "/context"] {
+			for key in ["extra", "apiKey", "privateKey", "accessToken", "credentials"] {
+				let mut frame = valid.clone();
+				frame
+					.pointer_mut(pointer)
+					.unwrap()
+					.as_object_mut()
+					.unwrap()
+					.insert(key.into(), serde_json::json!("secret"));
+				assert!(!is_v3_frame(&frame.to_string()), "extra key {key} at {pointer}");
+			}
+		}
+		for pointer in [
+			"/context/agentDir",
+			"/context/authStore",
+			"/context/modelId",
+			"/context/tools",
+			"/binding/childId",
+			"/signature",
+		] {
+			let mut frame = valid.clone();
+			*frame.pointer_mut(pointer).unwrap() = serde_json::json!({"apiKey": "secret"});
+			assert!(!is_v3_frame(&frame.to_string()), "secret object at {pointer}");
+		}
+		for locator in [
+			"a".repeat(63),
+			"a".repeat(65),
+			"A".repeat(64),
+			"/tmp/auth.json".into(),
+			"sk-secret".into(),
+			"g".repeat(64),
+		] {
+			let mut frame = valid.clone();
+			frame["context"]["authStore"] = locator.into();
+			assert!(!is_v3_frame(&frame.to_string()));
+		}
+		for (pointer, invalid) in [
+			("/context/auth", serde_json::json!("apiKey")),
+			("/context/version", serde_json::json!(2)),
+			("/context/readOnly", serde_json::json!("true")),
+			("/context/plan", serde_json::json!(null)),
+			("/context/tools", serde_json::json!(["read", {"token": "secret"}])),
+			("/context/tools", serde_json::json!(["read tool"])),
+			("/binding/leaseId", serde_json::json!("short")),
+			("/signature", serde_json::json!("not-a-signature")),
+		] {
+			let mut frame = valid.clone();
+			*frame.pointer_mut(pointer).unwrap() = invalid;
+			assert!(!is_v3_frame(&frame.to_string()), "invalid {pointer}");
+		}
+	}
+
+	#[test]
+	fn transcript_tool_arguments_are_not_private_frames() {
+		let item = serde_json::json!({"role": "assistant", "content": [{
+			"type": "toolCall", "id": "call", "name": "example",
+			"arguments": {"type": "parent_capability_verify"}
+		}]});
+		let response = serde_json::json!({
+			"type": "query_response", "id": "transcript.list", "ok": true,
+			"result": {"page": {"items": [item]}}
+		});
+		let event = serde_json::json!({"type": "event", "generation": 1, "seq": 1,
+			"payload": {"type": "message_end", "message": item}});
+		let replay = serde_json::json!({"type": "event_replay_result", "id": "replay",
+			"ok": true, "generation": 1, "lastSeq": 1, "events": [event]});
+		for frame in [response, event, replay] {
+			let json = frame.to_string();
+			assert_eq!(validate_directed_frame(json.clone()).unwrap().0, json);
+		}
+	}
+
+	#[test]
+	fn parent_context_extension_and_private_egress_are_validated() {
+		for required in [true, false] {
+			assert!(is_v3_frame(&serde_json::json!({"type": "parent_capability_verify", "id": "verify", "contextRequired": required}).to_string()));
+		}
+		assert!(!is_v3_frame(
+			r#"{"type":"parent_capability_verify","contextRequired":{"apiKey":"secret"}}"#
+		));
+		let context = context_install_fixture()["context"].clone();
+		let mut result = serde_json::json!({"type": "parent_capability_verify_result", "id": "verify", "ok": true, "nonce": "nonce", "epoch": "epoch", "context": context});
+		assert!(validate_directed_frame(result.to_string()).is_some());
+		result["context"]["apiKey"] = "secret".into();
+		assert!(validate_directed_frame(result.to_string()).is_none());
+		assert!(
+			validate_directed_frame(
+				r#"{"type":"inherited_context_install_result","id":"child","ok":true}"#.into()
+			)
+			.is_some()
+		);
+		assert!(validate_directed_frame(r#"{"type":"inherited_context_install_result","id":"child","ok":true,"signature":"secret"}"#.into()).is_none());
+		for kind in [
+			"parent_capability_verify",
+			"parent_capability_verify_result",
+			"inherited_context_install",
+			"inherited_context_install_result",
+		] {
+			let private = serde_json::json!({"type": kind, "id": "private"});
+			let event =
+				serde_json::json!({"type": "event", "generation": 1, "seq": 1, "payload": private});
+			assert!(validate_directed_frame(event.to_string()).is_none());
+			let replay = serde_json::json!({"type": "event_replay_result", "id": "replay", "ok": true, "generation": 1, "lastSeq": 1, "events": [event]});
+			assert!(validate_directed_frame(replay.to_string()).is_none());
+		}
+	}
+
+	#[tokio::test]
+	async fn private_context_requires_live_frame_consumer() {
+		let handle = start(ServerConfig::new("s", "secret")).await.unwrap();
+		for discarded in [false, true] {
+			if discarded {
+				handle.discard_frame_receiver();
+			}
+			let mut ws = connect(&handle, "secret").await;
+			let hello = next_server_hello(&mut ws).await;
+			assert!(!hello.capabilities.iter().any(|cap| {
+				cap == capabilities::PARENT_CAPABILITY_VERIFY_V1
+					|| cap == capabilities::INHERITED_CONTEXT_INSTALL_V1
+			}));
+			for request in [
+				context_install_fixture(),
+				serde_json::json!({"type":"parent_capability_verify","id":"verify"}),
+			] {
+				ws.send(Message::Text(request.to_string().into()))
+					.await
+					.unwrap();
+			}
+			ws.send(Message::Text(r#"{"type":"ping","nonce":"barrier"}"#.into()))
+				.await
+				.unwrap();
+			assert!(matches!(next_server_msg(&mut ws).await, ServerMessage::Pong(_)));
+		}
+		handle.stop();
+	}
+
+	#[tokio::test]
+	async fn private_context_frames_are_connection_local_and_not_replayed() {
+		let handle = start(ServerConfig::new("s", "secret")).await.unwrap();
+		let mut frames = handle.take_frame_receiver().unwrap();
+		let mut closed = handle.take_close_receiver().unwrap();
+		let mut owner = connect(&handle, "secret").await;
+		let hello = next_server_hello(&mut owner).await;
+		assert!(
+			hello
+				.capabilities
+				.iter()
+				.any(|cap| cap == capabilities::PARENT_CAPABILITY_VERIFY_V1)
+		);
+		assert!(
+			hello
+				.capabilities
+				.contains(&capabilities::INHERITED_CONTEXT_INSTALL_V1.into())
+		);
+		let owner_id = hello.connection_id.unwrap();
+		let mut observer = connect(&handle, "secret").await;
+		next_server_hello(&mut observer).await;
+		send_hello(&mut observer, vec!["session_host_observer_v1".into()]).await;
+		for request in [
+			context_install_fixture(),
+			serde_json::json!({"type": "parent_capability_verify", "id": "verify", "contextRequired": true}),
+		] {
+			owner
+				.send(Message::Text(request.to_string().into()))
+				.await
+				.unwrap();
+			let (source, raw) = timeout(Duration::from_secs(2), frames.recv())
+				.await
+				.unwrap()
+				.unwrap();
+			assert_eq!(source, owner_id);
+			assert_eq!(serde_json::from_str::<serde_json::Value>(&raw).unwrap(), request);
+			let result = if request["type"] == "inherited_context_install" {
+				serde_json::json!({"type": "inherited_context_install_result", "id": request["id"], "ok": true})
+			} else {
+				serde_json::json!({"type": "parent_capability_verify_result", "id": request["id"], "ok": true, "nonce": "nonce", "epoch": "epoch", "context": context_install_fixture()["context"]})
+			};
+			handle.send_to(&source, result.to_string()).unwrap();
+			let Message::Text(raw) = timeout(Duration::from_secs(2), owner.next())
+				.await
+				.unwrap()
+				.unwrap()
+				.unwrap()
+			else {
+				panic!("expected text")
+			};
+			assert_eq!(serde_json::from_str::<serde_json::Value>(&raw).unwrap(), result);
+		}
+		let rejected = handle
+			.send_to(&owner_id, context_install_fixture().to_string())
+			.unwrap_err();
+		let diagnostic = format!("{rejected:?}");
+		assert!(!diagnostic.contains(&"a".repeat(64)));
+		assert!(!diagnostic.contains(&"b".repeat(64)));
+		assert!(!diagnostic.contains("/tmp/agent"));
+		// A pong is an ordered barrier, not a timing-based absence assertion.
+		for socket in [&mut observer, &mut owner] {
+			socket
+				.send(Message::Text(r#"{"type":"ping","nonce":"barrier"}"#.into()))
+				.await
+				.unwrap();
+			assert!(matches!(next_server_msg(socket).await, ServerMessage::Pong(_)));
+		}
+		owner.close(None).await.unwrap();
+		assert_eq!(
+			timeout(Duration::from_secs(2), closed.recv())
+				.await
+				.unwrap()
+				.unwrap(),
+			owner_id
+		);
+		let reply = serde_json::json!({"type": "parent_capability_verify_result", "id": "verify", "ok": true, "nonce": "nonce", "epoch": "epoch", "context": context_install_fixture()["context"]});
+		let rejected = handle.send_to(&owner_id, reply.to_string()).unwrap_err();
+		assert_eq!(rejected.kind, DirectedDeliveryErrorKind::ConnectionUnavailable);
+		assert!(!format!("{rejected:?}").contains(&"a".repeat(64)));
+		observer
+			.send(Message::Text(r#"{"type":"ping","nonce":"after-close"}"#.into()))
+			.await
+			.unwrap();
+		assert!(matches!(next_server_msg(&mut observer).await, ServerMessage::Pong(_)));
+		let mut late = connect(&handle, "secret").await;
+		next_server_hello(&mut late).await;
+		late
+			.send(Message::Text(r#"{"type":"ping","nonce":"barrier"}"#.into()))
+			.await
+			.unwrap();
+		assert!(matches!(next_server_msg(&mut late).await, ServerMessage::Pong(_)));
+		handle.stop();
 	}
 
 	#[tokio::test]
