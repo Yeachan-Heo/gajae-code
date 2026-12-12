@@ -116,6 +116,7 @@ function credentialStoreOperationError(action: "Login" | "Logout", error: unknow
 	return `${action} failed: credential store operation failed${typeof code === "string" ? ` (${code})` : ""}.`;
 }
 
+import { sessionSubsessions } from "../../sdk/subsession-bootstrap";
 import {
 	filterAutoImportOAuthCredentials,
 	formatDiscoverySummary,
@@ -3405,6 +3406,14 @@ export class SelectorController {
 	}
 
 	showSessionObserver(registry: SessionObserverRegistry): void {
+		const parent = this.ctx.session;
+		const service = sessionSubsessions(parent);
+		const hosted = () =>
+			this.ctx.session === parent && service === sessionSubsessions(parent) ? (service?.roster() ?? []) : [];
+		if (!registry.getSessions().some(row => row.kind === "subagent") && !hosted().length) {
+			this.ctx.showStatus("No child sessions");
+			return;
+		}
 		const observeKeys = this.ctx.keybindings.getKeys("app.session.observe");
 		let cleanup: (() => void) | undefined;
 		let overlayHandle: OverlayHandle | undefined;
@@ -3417,15 +3426,24 @@ export class SelectorController {
 		};
 
 		const selector = new SessionObserverOverlayComponent(registry, done, observeKeys, {
+			hosted,
 			requestRender: () => this.ctx.ui.requestRender(),
-			intervene: (id, text) =>
-				steerFocusedSubagent(this.ctx.session.getAsyncJobManager(), this.ctx.session.getAgentId(), id, text),
+			intervene: async (id, text) => {
+				if (this.ctx.session !== parent || parent.isDisposed) throw new Error("Parent session unavailable.");
+				await steerFocusedSubagent(parent.getAsyncJobManager(), parent.getAgentId(), id, text);
+			},
 		});
 
-		cleanup = registry.onChange(() => {
+		const refresh = () => {
 			selector.refreshFromRegistry();
 			this.ctx.ui.requestRender();
-		});
+		};
+		const offTask = registry.onChange(refresh);
+		const offHosted = service?.onRosterChange(() => this.ctx.ui.requestRender());
+		cleanup = () => {
+			offTask();
+			offHosted?.();
+		};
 
 		overlayHandle = this.ctx.ui.showOverlay(selector, {
 			anchor: "bottom-center",

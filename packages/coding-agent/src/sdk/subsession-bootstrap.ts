@@ -78,6 +78,8 @@ export function bindSessionSubsessions(session: AgentSession, options: Bootstrap
 			read: service.read.bind(service),
 			cancel: service.cancel.bind(service),
 			list: service.list.bind(service),
+			roster: service.roster.bind(service),
+			onRosterChange: service.onRosterChange.bind(service),
 		}),
 	);
 }

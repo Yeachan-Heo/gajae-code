@@ -5,6 +5,7 @@ import { Input, matchesKey, truncateToWidth } from "@gajae-code/tui";
 import { formatDuration, formatNumber, sanitizeText } from "@gajae-code/utils";
 import type { AsyncJobManager } from "../../async/job-manager";
 import type { KeyId } from "../../config/keybindings";
+import type { HostedSessionSummary } from "../../sdk/subsession-service";
 import { isSilentAbort } from "../../session/messages";
 import type { FileEntry, SessionMessageEntry } from "../../session/session-manager";
 import { parseSessionEntries } from "../../session/session-manager";
@@ -115,9 +116,11 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 	#registry: SessionObserverRegistry;
 	#onDone: () => void;
 	#observeKeys: readonly KeyId[];
-	#selectedSessionId?: string;
+	#selectedKey?: string;
+	#hosted?: () => readonly HostedSessionSummary[];
+	#drafts = new Map<string, string>();
 	#cache?: ObserverCache;
-	#rosterIndex: number | undefined;
+	#rosterKey?: string;
 	#composer = new Input();
 	#composing = false;
 	#sending = false;
@@ -130,6 +133,7 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 		onDone: () => void,
 		observeKeys: KeyId[],
 		options: {
+			hosted?: () => readonly HostedSessionSummary[];
 			intervene?: (id: string, text: string) => Promise<void>;
 			requestRender?: () => void;
 		} = {},
@@ -149,10 +153,16 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 			maxExpandedLines: 100,
 			getHeaderLines: () => (box.component ? box.component.#headerLines() : []),
 			getFooterLines: () => (box.component ? box.component.#footerLines() : []),
-			footerControls: "j/k:select  Enter:expand  [/]:agents  s:sessions  i:steer  Esc:main  Ctrl+S:close",
+			get footerControls() {
+				const canSteer = box.component
+					? box.component.#intervene && box.component.#task()?.status === "active"
+					: false;
+				return `j/k:select  Enter:expand  [/]:sessions  s:sessions  ${canSteer ? "i:steer  " : ""}Esc:main`;
+			},
 		});
 		box.component = this;
 		this.#registry = registry;
+		this.#hosted = options.hosted;
 		this.#onDone = onDone;
 		this.#observeKeys = observeKeys;
 		this.#intervene = options.intervene;
@@ -164,27 +174,51 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 		this.#composer.onSubmit = text => {
 			void this.#send(text);
 		};
-		this.#selectedSessionId = this.#mostRecent()?.id;
-		if (!this.#selectedSessionId) queueMicrotask(onDone);
+		const recent = this.#mostRecent();
+		this.#selectedKey = recent ? `Task:${recent.id}` : this.#rows().find(row => row.key !== "main")?.key;
+		if (!this.#selectedKey) queueMicrotask(onDone);
 		this.#refreshCurrentSource();
+	}
+	#rows() {
+		const rows = this.#registry.getSessions().map(session => ({
+			key: session.kind === "main" ? "main" : `Task:${session.id}`,
+			text: session.kind === "main" ? session.label : `[Task] [${session.status}] ${session.label} (${session.id})`,
+		}));
+		for (const child of this.#hosted?.() ?? [])
+			rows.push({
+				key: `GJC:${child.sessionId}`,
+				text: `[GJC] [${child.hostState}] ${child.label} (${child.sessionId})`,
+			});
+		return rows;
+	}
+	#task(): ObservableSession | undefined {
+		return this.#registry
+			.getSessions()
+			.find(row => row.kind === "subagent" && `Task:${row.id}` === this.#selectedKey);
 	}
 	/** Main remains running underneath this modal; returning never retargets its editor. */
 	focusSession(id: string): void {
-		if (id === "main") {
+		this.#focus(id === "main" ? "main" : `Task:${id}`);
+	}
+	#focus(key: string): void {
+		if (this.#composing || !this.#rows().some(row => row.key === key)) return;
+		if (key === "main") {
 			this.#onDone();
 			return;
 		}
-		if (!this.#registry.getSessions().some(session => session.id === id)) return;
-		this.#selectedSessionId = id;
-		this.#rosterIndex = undefined;
+		if (this.#selectedKey) this.#drafts.set(this.#selectedKey, this.#composer.getValue());
+		this.#selectedKey = key;
+		this.#composer.setValue(this.#drafts.get(key) ?? "");
+		this.#rosterKey = undefined;
 		this.#notice = "";
 		this.#cache = undefined;
 		this.resetSourceState();
 		this.#refreshCurrentSource();
 	}
 	async #send(text: string): Promise<void> {
-		const id = this.#selectedSessionId;
-		if (!id || !text.trim() || this.#sending) return;
+		const task = this.#task();
+		if (task?.status !== "active" || !text.trim() || this.#sending) return;
+		const id = task.id;
 		this.#sending = true;
 		try {
 			if (!this.#intervene) throw new Error("Steering is unavailable in this session.");
@@ -200,29 +234,37 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 		}
 	}
 	override render(width: number): string[] {
-		const lines = super.render(width);
-		if (this.#rosterIndex !== undefined) {
-			const sessions = this.#registry.getSessions();
-			const start = Math.max(0, this.#rosterIndex - 7);
+		const line = (text: string) =>
+			truncateToWidth(sanitizeText(Bun.stripANSI(text)).replace(/[\r\n\t]/g, " "), width);
+		if (this.#rosterKey !== undefined) {
+			const sessions = this.#rows();
+			const selected = sessions.findIndex(row => row.key === this.#rosterKey);
+			const start = Math.max(0, selected - 7);
 			return [
-				truncateToWidth("Sessions — Enter:focus  Esc:back", width),
+				line(`Sessions [${sessions.filter(row => row.key !== "main").length}] — Enter:focus  Esc:back`),
 				...sessions
 					.slice(start, start + 15)
-					.map((session, index) =>
-						truncateToWidth(
-							sanitizeText(
-								`${index + start === this.#rosterIndex ? ">" : " "} ${session.label} [${session.status}] (${session.id})`,
-							),
-							width,
-						),
-					),
-				truncateToWidth(`${this.#rosterIndex + 1}/${sessions.length} sessions`, width),
+					.map((row, index) => line(`${index + start === selected ? ">" : " "} ${row.text}`)),
+				line(selected < 0 ? "Selection unavailable" : `${selected + 1}/${sessions.length} rows`),
 			];
 		}
+		if (this.#selectedKey?.startsWith("GJC:")) {
+			const child = this.#hosted?.().find(row => `GJC:${row.sessionId}` === this.#selectedKey);
+			return [
+				child
+					? `[GJC] [${child.hostState}] ${child.label} (${child.sessionId})`
+					: `Session unavailable: ${this.#selectedKey}`,
+				...(child
+					? [`cwd: ${child.cwd}`, "Last recorded host state only. Transcript and controls unavailable."]
+					: []),
+				"[/]:cycle  s:sessions  Esc:main",
+			].map(line);
+		}
+		const lines = super.render(width);
 		const footer: string[] = [];
 		if (this.#notice) footer.push(truncateToWidth(sanitizeText(this.#notice), width));
 		if (this.#composing) {
-			footer.push(truncateToWidth(sanitizeText(`Steer ${this.#selectedSessionId} — Enter:send  Esc:cancel`), width));
+			footer.push(line(`Steer ${this.#task()?.id} — Enter:send  Esc:cancel`));
 			this.#composer.focused = true;
 			footer.push(...this.#composer.render(width));
 		}
@@ -230,10 +272,14 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 	}
 
 	refreshFromRegistry(): void {
+		if (this.#composing && !this.#sending && this.#task()?.status !== "active") {
+			this.#composing = false;
+			this.#notice = "Steer unavailable; draft retained.";
+		}
 		this.#refreshCurrentSource();
 	}
 	#refreshCurrentSource(): void {
-		const session = this.#registry.getSessions().find(candidate => candidate.id === this.#selectedSessionId);
+		const session = this.#task();
 		if (!session?.sessionFile) {
 			this.#clearSource();
 			this.refresh(undefined, false);
@@ -247,21 +293,25 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 			if (!this.#sending) this.#composer.handleInput(keyData);
 			return;
 		}
-		if (this.#rosterIndex !== undefined) {
-			const sessions = this.#registry.getSessions();
-			if (matchesKey(keyData, "escape")) this.#rosterIndex = undefined;
-			else if (matchesKey(keyData, "enter")) this.focusSession(sessions[this.#rosterIndex]?.id ?? "main");
-			else if (keyData === "j" || matchesKey(keyData, "down"))
-				this.#rosterIndex = (this.#rosterIndex + 1) % Math.max(1, sessions.length);
-			else if (keyData === "k" || matchesKey(keyData, "up"))
-				this.#rosterIndex = (this.#rosterIndex + sessions.length - 1) % Math.max(1, sessions.length);
+		if (this.#rosterKey !== undefined) {
+			const sessions = this.#rows();
+			const index = sessions.findIndex(row => row.key === this.#rosterKey);
+			if (matchesKey(keyData, "escape")) this.#rosterKey = undefined;
+			else if (matchesKey(keyData, "enter")) this.#focus(this.#rosterKey);
+			else if (sessions.length) {
+				if (keyData === "j" || matchesKey(keyData, "down"))
+					this.#rosterKey = sessions[(index + 1) % sessions.length].key;
+				if (keyData === "k" || matchesKey(keyData, "up"))
+					this.#rosterKey = sessions[(Math.max(index, 0) + sessions.length - 1) % sessions.length].key;
+			}
 			return;
 		}
 		if (keyData === "s") {
-			this.#rosterIndex = 0;
+			this.#rosterKey = this.#rows()[0]?.key;
 			return;
 		}
 		if (keyData === "i") {
+			if (this.#task()?.status !== "active" || !this.#intervene) return;
 			this.#composing = true;
 			this.#notice = "";
 			return;
@@ -278,6 +328,10 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 			this.#cycle(-1);
 			return;
 		}
+		if (this.#selectedKey?.startsWith("GJC:")) {
+			if (matchesKey(keyData, "escape")) this.#onDone();
+			return;
+		}
 		super.handleInput(keyData);
 	}
 	#mostRecent(): ObservableSession | undefined {
@@ -288,20 +342,17 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 		);
 	}
 	#cycle(direction: 1 | -1): void {
-		const ids = this.#registry
-			.getSessions()
-			.filter(session => session.kind === "subagent")
-			.map(session => session.id);
-		if (ids.length < 2) return;
-		const current = ids.indexOf(this.#selectedSessionId ?? "");
-		this.#selectedSessionId = ids[(current + direction + ids.length) % ids.length];
-		this.#cache = undefined;
-		this.resetSourceState();
-		this.#refreshCurrentSource();
+		const rows = this.#rows().filter(row => row.key !== "main");
+		const current = rows.findIndex(row => row.key === this.#selectedKey);
+		if (!rows.length || (rows.length === 1 && current === 0)) return;
+		this.#focus(
+			rows[current < 0 ? (direction === 1 ? 0 : rows.length - 1) : (current + direction + rows.length) % rows.length]
+				.key,
+		);
 	}
 	#entries(): readonly TranscriptViewerEntry[] {
 		const persisted = this.#cache?.projectedOutput ?? [];
-		const session = this.#registry.getSessions().find(candidate => candidate.id === this.#selectedSessionId);
+		const session = this.#task();
 		if (!session?.liveMessage && !session?.liveTools?.size) return persisted;
 		const live = session.liveMessage
 			? entriesFromMessages([
@@ -324,13 +375,13 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 		return [...persisted.filter(entry => !ids.has(entry.id)), ...live];
 	}
 	#headerLines(): string[] {
-		const session = this.#registry.getSessions().find(candidate => candidate.id === this.#selectedSessionId);
+		const session = this.#task();
 		if (!session) return [theme.fg("dim", "Session no longer available.")];
-		const ids = this.#registry
-			.getSessions()
-			.filter(candidate => candidate.kind === "subagent")
-			.map(candidate => candidate.id);
-		const position = ids.length > 1 ? theme.fg("dim", ` (${ids.indexOf(session.id) + 1}/${ids.length})`) : "";
+		const rows = this.#rows().filter(row => row.key !== "main");
+		const position =
+			rows.length > 1
+				? theme.fg("dim", ` (${rows.findIndex(row => row.key === this.#selectedKey) + 1}/${rows.length})`)
+				: "";
 		const color = session.status === "active" ? "success" : session.status === "failed" ? "error" : "dim";
 		const model = this.#cache?.model ? theme.fg("muted", ` · ${this.#cache.model}`) : "";
 		return [
@@ -338,7 +389,7 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 		];
 	}
 	#footerLines(): string[] {
-		const session = this.#registry.getSessions().find(candidate => candidate.id === this.#selectedSessionId);
+		const session = this.#task();
 		const progress = session?.progress;
 		if (!progress) return [];
 		const stats: string[] = [];

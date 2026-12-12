@@ -30,6 +30,8 @@ export interface SubsessionReceipt {
 	readonly initialTurn: SubsessionTurn;
 }
 
+export type HostedSessionSummary = Pick<SubsessionReceipt, "sessionId" | "label" | "cwd" | "hostState">;
+
 export interface SubsessionTranscriptPage {
 	readonly entries: readonly { readonly id: string; readonly text: string }[];
 	readonly cursor?: string;
@@ -135,6 +137,7 @@ export class SubsessionService {
 	readonly #connection: SubsessionParentConnection;
 	readonly #mayPersistChildren: boolean;
 	readonly #children = new Map<string, ChildRecord>();
+	readonly #rosterListeners = new Set<() => void>();
 	readonly #spawns = new Map<string, { digest: string; result?: Promise<SubsessionReceipt> }>();
 	#disposed = false;
 	#disposal: Promise<readonly SubsessionReceipt[]> | undefined;
@@ -211,6 +214,7 @@ export class SubsessionService {
 					throw error;
 				}
 				this.#children.set(record.handle, record);
+				this.#emitRosterChange();
 				if (this.#disposed) await this.#close(record);
 				else {
 					try {
@@ -407,6 +411,32 @@ export class SubsessionService {
 		return await this.#close(record);
 	}
 
+	roster(): readonly HostedSessionSummary[] {
+		return [...this.#children.values()].map(record => ({
+			sessionId: record.child.sessionId,
+			label: record.label,
+			cwd: record.child.cwd,
+			hostState: record.hostState,
+		}));
+	}
+
+	onRosterChange(listener: () => void): () => void {
+		this.#rosterListeners.add(listener);
+		return () => {
+			this.#rosterListeners.delete(listener);
+		};
+	}
+
+	#emitRosterChange(): void {
+		for (const listener of [...this.#rosterListeners]) {
+			try {
+				listener();
+			} catch {
+				// Observation must not interrupt lifecycle transitions or other listeners.
+			}
+		}
+	}
+
 	list(input: { offset?: number; limit?: number } = {}): {
 		children: readonly SubsessionReceipt[];
 		nextOffset?: number;
@@ -477,8 +507,11 @@ export class SubsessionService {
 			} catch {
 				record.hostState = "uncertain";
 				return "uncertain";
+			} finally {
+				this.#emitRosterChange();
 			}
 		});
+		this.#emitRosterChange();
 		return record.close;
 	}
 }

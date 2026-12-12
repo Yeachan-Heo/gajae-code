@@ -112,6 +112,53 @@ class SubsessionService extends Service {
 }
 
 describe("hosted tool registration and control", () => {
+	test.each([
+		"closed",
+		"uncertain",
+		"rejected",
+	] as const)("roster projects retained children and isolates listeners through %s closure", async outcome => {
+		const fixture = childFixture("roster-child");
+		const closure = Promise.withResolvers<"closed" | "uncertain">();
+		let closes = 0;
+		fixture.child.close = () => {
+			closes++;
+			return closure.promise;
+		};
+		const service = new SubsessionService({ spawn: async () => fixture.child });
+		const states: string[] = [];
+		const unsubscribeFailure = service.onRosterChange(() => {
+			throw new Error("Listener failure");
+		});
+		const unsubscribe = service.onRosterChange(() => {
+			states.push(service.roster()[0].hostState);
+		});
+		expect(service.roster()).toEqual([]);
+		const receipt = await service.spawn({ ...seed, label: "Roster child" });
+		const admitted = service.roster();
+		expect(admitted).toEqual([
+			{ sessionId: "roster-child", label: "Roster child", cwd: "/workspace", hostState: "open" },
+		]);
+		await service.spawn({ ...seed, label: "Roster child" });
+		expect(states).toEqual(["open"]);
+		const closing = service.cancel(receipt.handle, { scope: "session" });
+		expect(states).toEqual(["open", "closing"]);
+		expect(admitted[0].hostState).toBe("open");
+		if (outcome === "rejected") closure.reject(new Error("Close failed"));
+		else closure.resolve(outcome);
+		const finalState = outcome === "closed" ? "closed" : "uncertain";
+		expect(await closing).toBe(finalState);
+		expect(states).toEqual(["open", "closing", finalState]);
+		expect(service.roster()[0].hostState).toBe(finalState);
+		unsubscribe();
+		unsubscribe();
+		unsubscribeFailure();
+		await service.spawn({ requestKey: "second-child", prompt: "Again" });
+		expect(states).toEqual(["open", "closing", finalState]);
+		await service.dispose();
+		expect(closes).toBe(2);
+		expect(service.roster()).toHaveLength(2);
+	});
+
 	test("only the exact CLI startup objects qualify; copies and additional extensions fail closed", () => {
 		const storage = {};
 		const registry = {};
