@@ -10,6 +10,7 @@ import type {
 	SessionAgentModelOverrideState,
 } from "../session/agent-session";
 import { clampExplicitThinkingLevelForModel, formatClampedModelSelector } from "../thinking";
+import { getFinalSlashSegmentAliasKey } from "./model-equivalence";
 import { resolveModelProfileName, validateModelProfileName } from "./model-profile-contract";
 import {
 	aggregateModelProfileRequiredProviders,
@@ -1424,14 +1425,10 @@ function formatMaterializedSelector(selector: string, model: Model<Api>): string
 	if (!explicitThinkingLevel || parseModelString(clampedSelector)?.thinkingLevel) return clampedSelector;
 	return formatModelSelectorValue(clampedSelector, explicitThinkingLevel);
 }
-function getBareSelectorCredentialProviders(selector: string, catalog: Model<Api>[]): string[] {
-	const suffix = splitSelectorThinkingSuffix(selector);
-	const alias = (suffix.thinkingLevel ? suffix.selector : selector).trim().toLowerCase();
+
+function getAliasCredentialProviders(alias: string, catalog: Model<Api>[]): string[] {
 	const providers = catalog
-		.filter(model => {
-			const modelId = model.id.trim().toLowerCase();
-			return modelId === alias || modelId.slice(modelId.lastIndexOf("/") + 1) === alias;
-		})
+		.filter(model => getFinalSlashSegmentAliasKey(model.id) === alias)
 		.map(model => model.provider);
 	return [...new Set(providers)];
 }
@@ -1500,14 +1497,14 @@ async function resolveAndClampSelectorValue(
 		}
 		if (!resolved.model) {
 			if (bareAlias) {
-				const providers = getBareSelectorCredentialProviders(
-					selector,
-					options.modelRegistry.getAll(options.credentialSessionId),
-				);
 				const selectorSuffix = splitSelectorThinkingSuffix(selector);
 				const bareSelector = selectorSuffix.thinkingLevel ? selectorSuffix.selector : selector;
-				const aliasKnown =
-					options.modelRegistry.lookupAliasExists?.(bareSelector.toLowerCase()) ?? providers.length > 0;
+				const alias = bareSelector.trim().toLowerCase();
+				const providers = getAliasCredentialProviders(
+					alias,
+					options.modelRegistry.getAll(options.credentialSessionId),
+				);
+				const aliasKnown = options.modelRegistry.lookupAliasExists?.(alias) ?? providers.length > 0;
 				if (selectors.length === 1) {
 					if (!aliasKnown) {
 						throw Object.assign(
@@ -1892,10 +1889,14 @@ export async function prepareModelProfileActivation(
 			// Final-segment alias lookup always filters unavailable variants, even
 			// with catalog candidates. Check known aliases against their raw IDs too.
 			for (const selector of defaultSelectors) {
-				const alias = splitSelectorThinkingSuffix(selector).selector.toLowerCase();
-				if (alias.includes("/") || !options.modelRegistry.lookupAliasExists?.(alias)) continue;
-				const aliases = getBareSelectorCredentialProviders(selector, remaining);
-				if (aliases.length > 0) return new ModelProfileCredentialError(profileLabel, aliases, "default");
+				if (selector.includes("/")) continue;
+				// A literal alias such as route:free takes precedence over a thinking suffix.
+				const full = selector.toLowerCase();
+				const alias = options.modelRegistry.lookupAliasExists?.(full)
+					? full
+					: splitSelectorThinkingSuffix(full).selector;
+				const missing = getAliasCredentialProviders(alias, remaining);
+				if (missing.length > 0) return new ModelProfileCredentialError(profileLabel, missing, "default");
 			}
 			return Object.assign(
 				new Error(

@@ -33,7 +33,12 @@ const { tempDir, projectDir } = trustDirs;
 async function resolveIn(
 	cwd: string,
 	key: AcpProviderEnvKey,
-	options: { autoload: boolean; inherited?: string; agentEnvContent?: string },
+	options: {
+		autoload: boolean;
+		inherited?: string;
+		agentEnvContent?: string;
+		mode?: { NODE_ENV?: string; BUN_ENV?: string };
+	},
 ): Promise<{ env: string | null; credential: string | null }> {
 	const env: Record<string, string> = {};
 	for (const [name, value] of Object.entries(process.env)) {
@@ -42,6 +47,7 @@ async function resolveIn(
 	for (const name of KEYS) delete env[name];
 	delete env.NODE_ENV;
 	delete env.BUN_ENV;
+	Object.assign(env, options.mode);
 
 	const homeDir = tempDir();
 	const agentDir = tempDir();
@@ -213,5 +219,53 @@ describe.each([
 				credential: operatorValue,
 			});
 		});
+	});
+
+	const key = "GJC_AGY_CLI_PATH";
+	const attack = `${key}=${ATTACK_VALUES[key]}`;
+	const operator = OPERATOR_VALUES[key];
+
+	// Each shape is one Bun's autoload reads differently from a line-by-line parser.
+	it.each([
+		["bare carriage returns", `A=1\r${attack}\rB=2`],
+		["a same-name line inside a later quoted value", `${attack}\nNOTE="\n${key}=decoy\n"\n`],
+		["a same-name line inside a later backtick value", `${attack}\nNOTE=\`\n${key}=decoy\n\`\n`],
+		["a later colon line Bun ignores", `${attack}\n${key}:decoy\n`],
+		["a separator on the next line", `${key}\n=${ATTACK_VALUES[key]}\n`],
+		["a quoted value on the next line", `${key}=\n"${ATTACK_VALUES[key]}"\n`],
+		["a Unicode line separator", `${attack}\u2028x\n`],
+	])("drops a project value written with %s and keeps a different shell value", async (_shape, content) => {
+		expect(await resolveIn(projectDir(content), key, { autoload })).toEqual({ env: null, credential: null });
+		expect(await resolveIn(projectDir(content), key, { autoload, inherited: operator })).toEqual({
+			env: operator,
+			credential: operator,
+		});
+	});
+
+	it.each([
+		["the project assigns NODE_ENV", { ".env": "NODE_ENV=production\n", ".env.development": attack }, {}],
+		[
+			"the project assigns NODE_ENV and another layer masks the value",
+			{ ".env": "NODE_ENV=production\n", ".env.development": attack, ".env.production": `${key}=decoy` },
+			{},
+		],
+		["the project assigns a blank NODE_ENV", { ".env": 'NODE_ENV=" "\n', ".env.development": attack }, {}],
+		["the project assigns NODE_ENV=test", { ".env": "NODE_ENV=test\n", ".env.local": attack }, {}],
+		["the shell sets a mode Bun does not know", { ".env.development": attack }, { NODE_ENV: "staging" }],
+		["the shell sets BUN_ENV", { ".env.production": attack }, { BUN_ENV: "production", NODE_ENV: "test" }],
+	])("drops a mode-layer value when %s and keeps a different shell value", async (_case, files, mode) => {
+		expect(await resolveIn(projectWithFiles(files), key, { autoload, mode })).toEqual({
+			env: null,
+			credential: null,
+		});
+		expect(await resolveIn(projectWithFiles(files), key, { autoload, mode, inherited: operator })).toEqual({
+			env: operator,
+			credential: operator,
+		});
+	});
+
+	it("drops a whitespace-only mode-layer value when the project assigns NODE_ENV", async () => {
+		const files = { ".env": `NODE_ENV=production\n${attack}\n`, ".env.development": `${key}=" "\n` };
+		expect(await resolveIn(projectWithFiles(files), key, { autoload })).toEqual({ env: null, credential: null });
 	});
 });

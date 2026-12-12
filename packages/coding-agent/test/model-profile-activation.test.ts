@@ -3718,24 +3718,50 @@ describe("model profile activation", () => {
 		});
 	});
 
-	for (const id of ["architect", "vendor/architect"]) {
-		test(`does not let a disabled alias match hide missing credentials for provider-c/${id}`, async () => {
-			const options = disabledDefaultFixture(["provider-a/default", "architect"], ["provider-c"], ["provider-a"]);
-			const modelRegistry = {
+	function disabledAliasFixture(selector: string, disabledId: string, missingKeyId: string) {
+		const options = disabledDefaultFixture(["provider-a/default", selector], ["provider-c"], ["provider-a"]);
+		const catalog = [
+			model("provider-a", "default"),
+			model("provider-a", disabledId),
+			model("provider-c", missingKeyId),
+		];
+		return {
+			...options,
+			modelRegistry: {
 				...options.modelRegistry,
-				getAll: () => [model("provider-a", "default"), model("provider-a", "architect"), model("provider-c", id)],
+				getAll: () => catalog,
 				getAvailable: () => [],
-				lookupAliasExists: (alias: string) => alias === "architect",
+				lookupAliasExists: (alias: string) => catalog.some(candidate => candidate.id.split("/").at(-1) === alias),
 				// The real lookup filters unavailable variants even when given the full catalog.
 				resolveModelByLookupAlias: () => undefined,
-			};
-			await expect(prepareModelProfileActivation({ ...options, modelRegistry })).rejects.toMatchObject({
+			},
+		};
+	}
+
+	for (const [selector, id] of [
+		["architect", "architect"],
+		["architect", "vendor/architect"],
+		["route:free", "vendor/route:free"],
+		["route:free:high", "vendor/route:free"],
+		["route:high", "vendor/route:high"],
+	] as const) {
+		test(`keeps missing credentials for ${selector} on provider-c/${id} after a disabled head`, async () => {
+			const options = disabledAliasFixture(selector, "architect", id);
+			await expect(prepareModelProfileActivation(options)).rejects.toMatchObject({
 				code: "authentication_failed",
 				providers: ["provider-c"],
 				message: expect.stringContaining("/login"),
 			});
 		});
 	}
+
+	test("a disabled literal alias takes precedence over a shorter alias missing credentials", async () => {
+		const options = disabledAliasFixture("route:high", "vendor/route:high", "vendor/route");
+		await expect(prepareModelProfileActivation(options)).rejects.toMatchObject({
+			code: "invalid_input",
+			message: expect.stringMatching(/disabled.*provider-a/i),
+		});
+	});
 
 	test("keeps the credential diagnosis when a disabled optional default also lacks credentials", async () => {
 		const options = disabledDefaultFixture("provider-a/default", ["provider-a"]);
