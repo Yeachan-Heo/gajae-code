@@ -300,7 +300,7 @@ function providerSetupUsage(): string {
 	return [
 		"Provider onboarding",
 		"Presets: /provider add --preset <id> [--force]",
-		"Aliases include minimax, zai, alibaba, cline, command-code, goat, ionet, runcrate, cheaper-inference, standardcompute, uberllm, requesty, llmtr, worldrouter, and teamorouter.",
+		"Aliases include minimax, zai, alibaba, cline, command-code, goat, ionet, runcrate, cheaper-inference, standardcompute, uberllm, requesty, llmtr, worldrouter, teamorouter, and atlara.",
 		`API providers: ${MODEL_ONBOARDING_API_PROVIDER_COMMAND} [--force]`,
 		`Available presets:\n${formatProviderPresetList()}`,
 		"Credential status: /provider status",
@@ -2469,15 +2469,6 @@ const BUILTIN_SLASH_COMMAND_REGISTRY: ReadonlyArray<SlashCommandSpec> = [
 		},
 	},
 	{
-		name: "sessions",
-		priority: 91,
-		description: "Show all persisted sessions (read-only)",
-		handleTui: (_command, runtime) => {
-			runtime.ctx.showSessionsDashboard();
-			runtime.ctx.editor.setText("");
-		},
-	},
-	{
 		name: "btw",
 		description: "Start an ephemeral multi-turn side chat using the current session context",
 		inlineHint: "<question>",
@@ -2789,7 +2780,7 @@ const SESSION_RESET_COMMAND_NAMES: ReadonlySet<string> = new Set(["clear", "new"
 export function isSessionResetSlashCommand(text: string): boolean {
 	const parsed = parseSlashCommand(text);
 	if (!parsed) return false;
-	const command = BUILTIN_SLASH_COMMAND_LOOKUP.get(parsed.name);
+	const command = lookupBuiltinSlashCommand(parsed.name);
 	if (!command || !SESSION_RESET_COMMAND_NAMES.has(command.name)) return false;
 	return parsed.args.length === 0 || command.allowArgs === true;
 }

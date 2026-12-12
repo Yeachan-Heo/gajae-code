@@ -12,6 +12,7 @@ import * as crypto from "node:crypto";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { getAgentDbPath, logger } from "@gajae-code/utils";
+import { credentialSecrets, exposesCredential } from "./credential-exposure";
 import { checkOpenCodexStatus } from "./providers/openai-opencodex-responses";
 import { getEnvApiKey } from "./stream";
 import type { Provider } from "./types";
@@ -468,6 +469,17 @@ export type RemoteRefreshSentinel = typeof REMOTE_REFRESH_SENTINEL;
 export type RemoteOAuthCredential = Omit<OAuthCredential, "refresh"> & {
 	refresh: RemoteRefreshSentinel;
 };
+
+/**
+ * Wire projection of a stored credential for broker clients. The broker keeps the secrets it
+ * refreshes with: the refresh token becomes {@link REMOTE_REFRESH_SENTINEL}, and a DPoP-bound
+ * login's private key and nonce are not sent.
+ */
+function toSnapshotCredential(credential: AuthCredential): SnapshotCredential {
+	if (credential.type === "api_key") return credential;
+	const { dpopKey: _dpopKey, dpopNonce: _dpopNonce, ...rest } = credential;
+	return { ...rest, refresh: REMOTE_REFRESH_SENTINEL };
+}
 
 /** Discriminated credential payload as published by the broker. */
 export type SnapshotCredential = ApiKeyCredential | RemoteOAuthCredential;
@@ -1717,6 +1729,8 @@ export class AuthStorage {
 	#providerRoundRobinIndex: Map<string, number> = new Map();
 	/** Tracks the last used credential per provider for a session (used for rate-limit switching). */
 	#sessionLastCredential: Map<string, Map<string, { type: AuthCredential["type"]; index: number }>> = new Map();
+	/** Explicit soft switches, independent of automatic routing and token rotation. */
+	#sessionCredentialSwitchGenerations = new Map<string, Map<string, number>>();
 	/** Maps provider:type -> credentialIndex -> blockedUntilMs for temporary backoff. */
 	#credentialBackoff: Map<string, Map<number, CredentialBackoffEntry[]>> = new Map();
 	#usageProviderResolver?: (provider: Provider) => UsageProvider | undefined;
@@ -1855,6 +1869,7 @@ export class AuthStorage {
 		this.#sessionCredentialAutoMasks.clear();
 		this.#sessionCredentialUnavailable.clear();
 		this.#sessionLastCredential.clear();
+		this.#sessionCredentialSwitchGenerations.clear();
 		this.#store.close();
 	}
 
@@ -2234,6 +2249,7 @@ export class AuthStorage {
 		this.#sessionCredentialSelectors.delete(scope);
 		this.#sessionCredentialAutoMasks.delete(scope);
 		this.#sessionCredentialUnavailable.delete(scope);
+		this.#sessionCredentialSwitchGenerations.delete(scope);
 		for (const [provider, sessions] of this.#sessionLastCredential) {
 			if (!sessions.delete(scope)) continue;
 			if (sessions.size === 0) this.#sessionLastCredential.delete(provider);
@@ -2448,6 +2464,20 @@ export class AuthStorage {
 		return this.#store.listCredentialInventory?.(provider) ?? [];
 	}
 
+	/**
+	 * Whether `value` (an inventory row's email or organization) carries a secret of stored row
+	 * `rowId`: its API key, or its OAuth access or refresh token. Checked against the credential held
+	 * here, not {@link exportSnapshot}, which replaces every refresh token with
+	 * {@link REMOTE_REFRESH_SENTINEL}. A refresh token this process never holds (a broker-backed
+	 * store) cannot be checked, so only what is held counts.
+	 */
+	credentialRowExposedBy(provider: string, rowId: number, value: string): boolean {
+		const stored = this.#getStoredCredentials(provider).find(entry => entry.id === rowId);
+		if (!stored) return false;
+		const secrets = credentialSecrets(stored.credential).filter(secret => secret !== REMOTE_REFRESH_SENTINEL);
+		return exposesCredential(value, secrets);
+	}
+
 	/** Return local credential hard-removal action targets, including disabled rows. */
 	listCredentialRemovalTargets(provider?: string): CredentialRemovalTarget[] {
 		return this.#store.listCredentialRemovalTargets?.(provider) ?? [];
@@ -2642,6 +2672,13 @@ export class AuthStorage {
 		return this.#getStoredCredentials(storageProvider)[session.index]?.id;
 	}
 
+	/** Fence asynchronous work against explicit soft account switches, including switch-away-and-back. */
+	getSessionCredentialSwitchGeneration(provider: string, sessionId?: string): number {
+		return sessionId
+			? (this.#sessionCredentialSwitchGenerations.get(sessionId)?.get(resolveOAuthStorageProvider(provider)) ?? 0)
+			: 0;
+	}
+
 	/** Return the stored OAuth row pinned by a credential selector without resolving tokens. */
 	getSelectedOAuthCredentialRowId(
 		provider: string,
@@ -2801,6 +2838,9 @@ export class AuthStorage {
 			);
 		}
 		this.#recordSessionCredential(storageProvider, sessionId, "oauth", matched.index);
+		const generations = this.#sessionCredentialSwitchGenerations.get(sessionId) ?? new Map<string, number>();
+		generations.set(storageProvider, this.getSessionCredentialSwitchGeneration(storageProvider, sessionId) + 1);
+		this.#sessionCredentialSwitchGenerations.set(sessionId, generations);
 		this.#bumpGeneration("switch-session-credential");
 	}
 
@@ -4203,8 +4243,7 @@ export class AuthStorage {
 	#toSnapshotEntries(provider: string, stored: StoredAuthCredential[]): AuthCredentialSnapshotEntry[] {
 		return stored.map(entry => {
 			const persisted = entry.credential;
-			const redacted: SnapshotCredential =
-				persisted.type === "api_key" ? persisted : { ...persisted, refresh: REMOTE_REFRESH_SENTINEL };
+			const redacted = toSnapshotCredential(persisted);
 			return {
 				id: entry.id,
 				provider: entry.provider,
@@ -5087,6 +5126,8 @@ export class AuthStorage {
 			organizationId: credential.organizationId,
 			organizationName: credential.organizationName,
 			mcpBinding: credential.mcpBinding,
+			dpopKey: credential.dpopKey,
+			dpopNonce: credential.dpopNonce,
 		};
 	}
 
@@ -5104,6 +5145,8 @@ export class AuthStorage {
 			organizationId: refreshed.organizationId ?? credential.organizationId,
 			organizationName: refreshed.organizationName ?? credential.organizationName,
 			mcpBinding: credential.mcpBinding,
+			dpopKey: credential.dpopKey,
+			dpopNonce: refreshed.dpopNonce ?? credential.dpopNonce,
 		};
 	}
 
@@ -5167,6 +5210,8 @@ export class AuthStorage {
 				organizationId: next.organizationId ?? existing.organizationId,
 				organizationName: next.organizationName ?? existing.organizationName,
 				mcpBinding: next.mcpBinding ?? existing.mcpBinding,
+				dpopKey: next.dpopKey ?? existing.dpopKey,
+				dpopNonce: next.dpopNonce ?? existing.dpopNonce,
 			},
 			persist,
 		);
@@ -6663,6 +6708,7 @@ export class AuthStorage {
 		options?: AuthApiKeyOptions,
 		reloadsUsed = 0,
 	): Promise<OAuthResolutionResult | undefined> {
+		const switchGeneration = this.getSessionCredentialSwitchGeneration(provider, sessionId);
 		const unavailableSelector =
 			sessionId && !options?.credentialSelector
 				? this.#sessionCredentialUnavailable.get(sessionId)?.get(resolveOAuthStorageProvider(provider))
@@ -6821,6 +6867,7 @@ export class AuthStorage {
 					prefetchedUsage: candidate.usage,
 					usagePrechecked: candidate.usageChecked,
 				},
+				switchGeneration,
 				reloadsUsed,
 				sessionSelector,
 			);
@@ -6840,6 +6887,7 @@ export class AuthStorage {
 					prefetchedUsage: fallback.usage,
 					usagePrechecked: fallback.usageChecked,
 				},
+				switchGeneration,
 				reloadsUsed,
 				sessionSelector,
 			);
@@ -6998,6 +7046,8 @@ export class AuthStorage {
 								organizationId: claim.credential.organizationId,
 								organizationName: claim.credential.organizationName,
 								mcpBinding: claim.credential.mcpBinding,
+								dpopKey: claim.credential.dpopKey,
+								dpopNonce: claim.credential.dpopNonce,
 								persistedByLease: true,
 							};
 						}
@@ -7219,6 +7269,7 @@ export class AuthStorage {
 			prefetchedUsage?: UsageReport | null;
 			usagePrechecked?: boolean;
 		},
+		switchGeneration: number,
 		reloadsUsed = 0,
 		sessionSelector?: AuthCredentialSelector,
 	): Promise<OAuthResolutionResult | undefined> {
@@ -7312,6 +7363,8 @@ export class AuthStorage {
 				organizationId: result.newCredentials.organizationId ?? selection.credential.organizationId,
 				organizationName: result.newCredentials.organizationName ?? selection.credential.organizationName,
 				mcpBinding: refreshedAuthority.mcpBinding,
+				dpopKey: refreshedAuthority.dpopKey ?? selection.credential.dpopKey,
+				dpopNonce: refreshedAuthority.dpopNonce ?? selection.credential.dpopNonce,
 			};
 			const updated = this.#replaceCredentialAt(
 				provider,
@@ -7368,7 +7421,11 @@ export class AuthStorage {
 					return undefined;
 				}
 			}
-			this.#recordSessionCredential(provider, sessionId, "oauth", selection.index);
+			// A refresh may finish after /credential selected another account. Persist the
+			// refreshed token, but never restore the old session selection over that choice.
+			if (this.getSessionCredentialSwitchGeneration(provider, sessionId) === switchGeneration) {
+				this.#recordSessionCredential(provider, sessionId, "oauth", selection.index);
+			}
 			return { apiKey, credential: updated, credentialRowId: selection.id };
 		} catch (error) {
 			if (options?.signal?.aborted) throw error;
@@ -8038,8 +8095,7 @@ export class AuthStorage {
 		for (const [provider, stored] of this.#data) {
 			for (const entry of stored) {
 				const credential = entry.credential;
-				const redacted: SnapshotCredential =
-					credential.type === "api_key" ? credential : { ...credential, refresh: REMOTE_REFRESH_SENTINEL };
+				const redacted = toSnapshotCredential(credential);
 				entries.push({
 					id: entry.id,
 					provider,
@@ -8195,13 +8251,15 @@ export class AuthStorage {
 				organizationId: refreshed.organizationId ?? target.credential.organizationId,
 				organizationName: refreshed.organizationName ?? target.credential.organizationName,
 				mcpBinding: refreshed.mcpBinding,
+				dpopKey: refreshed.dpopKey ?? target.credential.dpopKey,
+				dpopNonce: refreshed.dpopNonce ?? target.credential.dpopNonce,
 			};
 			const stored = this.#replaceCredentialAt(provider, index, updated, !refreshed.persistedByLease, id);
 			const persisted = this.#store.listAuthCredentials(provider).find(entry => entry.id === id);
 			return {
 				id,
 				provider,
-				credential: { ...stored, refresh: REMOTE_REFRESH_SENTINEL },
+				credential: toSnapshotCredential(stored),
 				identityKey: resolveCredentialIdentityKey(provider, stored),
 				...(persisted?.revision === undefined ? {} : { revision: persisted.revision }),
 			};

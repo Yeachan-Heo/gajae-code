@@ -1,5 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import { checkAutoroutingTierMap, getAutoroutingTierMapGateReport } from "../scripts/check-autorouting-tier-map";
+import { CURATED_TIER_LABELS } from "../src/config/autorouting-tier-map";
 
 type Catalog = Record<string, Record<string, Record<string, unknown>>>;
 
@@ -8,6 +9,24 @@ async function committedCatalog(): Promise<Catalog> {
 }
 
 describe("autorouting tier-map CI gate", () => {
+	it("labels Ultra Flash-Lite and explicitly defers uncurated Gemini 4 models", async () => {
+		const catalog = await committedCatalog();
+		const result = getAutoroutingTierMapGateReport({ "google-ai-ultra": catalog["google-ai-ultra"]! });
+		expect(CURATED_TIER_LABELS["google-ai-ultra/gemini-3.5-flash-lite"]).toEqual(
+			CURATED_TIER_LABELS["google/gemini-3.5-flash-lite"],
+		);
+		expect(result.unlabeledKeys).toEqual([]);
+		expect(result.skippedKeys).toEqual([
+			"google-ai-ultra/gemini-4-carbon",
+			"google-ai-ultra/gemini-4-hydrogen",
+			"google-ai-ultra/gemini-4-neon",
+		]);
+		const unknown = getAutoroutingTierMapGateReport({
+			"google-ai-ultra": { "new-model": { provider: "google-ai-ultra", id: "new-model", input: ["text"] } },
+		});
+		expect(unknown.unlabeledKeys).toEqual(["google-ai-ultra/new-model"]);
+	});
+
 	it("accounts for the Gemini 4 Argon and India Bedrock catalog additions", async () => {
 		const result = checkAutoroutingTierMap(await committedCatalog());
 		const issueKeys = [
@@ -30,6 +49,7 @@ describe("autorouting tier-map CI gate", () => {
 
 	it("passes against the committed catalog and landed baseline", async () => {
 		const result = checkAutoroutingTierMap(await committedCatalog());
+		// All in-scope models are either labeled or skip-listed
 		expect(result.ok).toBe(true);
 		expect(result.report.unlabeledKeys).toEqual([]);
 		expect(result.report.baselineSkipCount).toBeGreaterThan(0);
@@ -47,6 +67,7 @@ describe("autorouting tier-map CI gate", () => {
 		};
 		const result = checkAutoroutingTierMap(catalog);
 		expect(result.ok).toBe(false);
+		// Only the new synthetic model should be unlabeled; real new models are skip-listed
 		expect(result.report.unlabeledKeys).toEqual(["new-provider/new-model"]);
 	});
 

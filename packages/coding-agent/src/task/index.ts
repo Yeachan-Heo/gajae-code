@@ -84,12 +84,13 @@ import { adviseForkContextMode } from "./fork-context-advisory";
 import { FORK_CONTEXT_TOKEN_BUDGET_BY_MODE } from "./fork-context-budget";
 import { getTaskIdValidationError, validateAllocatedTaskId } from "./id";
 import { AgentOutputManager } from "./output-manager";
-import { mapWithConcurrencyLimit, Semaphore } from "./parallel";
+import { mapWithConcurrencyLimit } from "./parallel";
 import { assertNoRawTaskFields, buildTaskReceipt, buildTaskRoiSummary, type TaskResultReceipt } from "./receipt";
 import { renderResult, renderCall as renderTaskCall } from "./render";
 import { reconcileSpawnRoi } from "./roi-reconciliation";
 import { getTaskSimpleModeCapabilities, type TaskSimpleMode } from "./simple-mode";
 import { DEFAULT_SPAWN_THRESHOLD, evaluateSpawnGate } from "./spawn-gate";
+import { SessionTaskPool, type TaskPoolSlot } from "./task-pool";
 import {
 	applyNestedPatches,
 	captureBaseline,
@@ -139,10 +140,19 @@ interface TaskResumeDescriptor {
 	duplicatePolicy: "warn" | "supersede";
 	initialDisposition?: DuplicateDisposition;
 	lastAdmissionFailure?: string;
+	/** Nesting depth of the launching session; resumes acquire the same task-pool level. */
+	taskDepth: number;
 }
 
 function isTaskResumeDescriptor(value: unknown): value is TaskResumeDescriptor {
-	return typeof value === "object" && value !== null && "task" in value && "params" in value;
+	return (
+		typeof value === "object" &&
+		value !== null &&
+		"task" in value &&
+		"params" in value &&
+		"taskDepth" in value &&
+		typeof value.taskDepth === "number"
+	);
 }
 
 /** Retain the caller-visible execution inputs for detached and resumed runs. */
@@ -181,6 +191,7 @@ function captureTaskExecutionScope(session: ToolSession): {
 		"getAsyncJobManager",
 		"getCredentialSessionId",
 		"getAgentId",
+		"getTaskPool",
 		"getSessionAgentDir",
 		"getActiveModelString",
 		"getModelString",
@@ -1239,7 +1250,6 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 			});
 		};
 
-		const maxConcurrency = session.settings.get("task.maxConcurrency");
 		const ownerId = session.getAgentId?.() ?? undefined;
 		const parentSession = session.getSessionFile();
 		const admitDuplicateLaunch = (
@@ -1343,47 +1353,58 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 					"task",
 					descriptor.task.id,
 					async ({ signal: runSignal }) => {
-						const result = await this.#executeSync(
-							descriptor.toolCallId,
-							{ ...descriptor.params, tasks: [resumedTask] },
-							runSignal,
-							undefined,
-							[descriptor.task.id],
-							forkSeeds,
-							{
-								runMode: message ? "message" : "resume",
-								resumeMessage: message,
-								asyncJobManager: manager,
-								sessionFiles: new Map([[descriptor.task.id, descriptor.sessionFile]]),
-								suppressRoiReconciliation: true,
-								...(descriptor.durableOutputAllowed === true
-									? { persistence: descriptor.artifactPersistence }
-									: {
-											persistence: {
-												effectiveArtifactsDir: undefined,
-												parentArtifactManager: undefined,
-											},
-										}),
-							},
-						);
-						const finalText = result.content.find(part => part.type === "text")?.text ?? "(no output)";
-						const rawSingleResult = result.details?.results[0];
-						const singleResult = rawSingleResult
-							? {
-									...rawSingleResult,
-									duplicateDisposition: (() => {
-										const initial = descriptor.initialDisposition;
-										const current = admission.disposition;
-										if (!initial) return current;
-										if (!current) return initial;
-										return {
-											action: current.action,
-											predecessorIds: [...new Set([...initial.predecessorIds, ...current.predecessorIds])],
-										};
-									})(),
-								}
-							: rawSingleResult;
-						return subagentRunOutcomeFromSingleResult(finalText, singleResult);
+						const slot = await taskPool.acquire(descriptor.taskDepth, runSignal);
+						if (runSignal.aborted) {
+							taskPool.release(slot);
+							throw new Error("Aborted before execution");
+						}
+						try {
+							const result = await this.#executeSync(
+								descriptor.toolCallId,
+								{ ...descriptor.params, tasks: [resumedTask] },
+								runSignal,
+								undefined,
+								[descriptor.task.id],
+								forkSeeds,
+								{
+									runMode: message ? "message" : "resume",
+									resumeMessage: message,
+									asyncJobManager: manager,
+									sessionFiles: new Map([[descriptor.task.id, descriptor.sessionFile]]),
+									suppressRoiReconciliation: true,
+									...(descriptor.durableOutputAllowed === true
+										? { persistence: descriptor.artifactPersistence }
+										: {
+												persistence: {
+													effectiveArtifactsDir: undefined,
+													parentArtifactManager: undefined,
+												},
+											}),
+								},
+							);
+							const finalText = result.content.find(part => part.type === "text")?.text ?? "(no output)";
+							const rawSingleResult = result.details?.results[0];
+							const singleResult = rawSingleResult
+								? {
+										...rawSingleResult,
+										duplicateDisposition: (() => {
+											const initial = descriptor.initialDisposition;
+											const current = admission.disposition;
+											if (!initial) return current;
+											if (!current) return initial;
+											return {
+												action: current.action,
+												predecessorIds: [
+													...new Set([...initial.predecessorIds, ...current.predecessorIds]),
+												],
+											};
+										})(),
+									}
+								: rawSingleResult;
+							return subagentRunOutcomeFromSingleResult(finalText, singleResult);
+						} finally {
+							taskPool.release(slot);
+						}
 					},
 					{
 						id: `${descriptor.task.id}-resume-${Snowflake.next()}`,
@@ -1421,7 +1442,9 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 			};
 			manager.setResumeRunner(resumeRunner);
 		}
-		const semaphore = new Semaphore(maxConcurrency);
+		// Sessions without a shared pool still bound each call by task.maxConcurrency.
+		const taskPool = session.getTaskPool?.() ?? new SessionTaskPool(session.settings);
+		const taskDepth = session.taskDepth ?? 0;
 		const buildForkContextSeedForTask = async (task: TaskItem): Promise<ForkContextSeed | undefined> => {
 			if (!requestsForkContext(task)) return undefined;
 			if (!session.buildForkContextSeed) {
@@ -1511,11 +1534,17 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 					async ({ signal: runSignal, reportProgress }) => {
 						const startedAt = Date.now();
 						const progress = progressByTaskId.get(taskItem.id);
-						await semaphore.acquire();
+						let slot: TaskPoolSlot | undefined;
+						try {
+							slot = await taskPool.acquire(taskDepth, runSignal);
+						} catch (error) {
+							if (!runSignal.aborted) throw error;
+						}
 						if (runSignal.aborted) {
-							semaphore.release();
+							if (slot) taskPool.release(slot);
 							if (progress) {
 								progress.status = "aborted";
+								emitAsyncUpdate("running", `Background task ${taskItem.id} aborted before execution.`);
 							}
 							throw new Error("Aborted before execution");
 						}
@@ -1623,7 +1652,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 							}
 							throw error;
 						} finally {
-							semaphore.release();
+							if (slot) taskPool.release(slot);
 						}
 					},
 					{
@@ -1676,6 +1705,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 								duplicateIdentity: admission.identity,
 								duplicatePolicy: taskItem.duplicate_policy ?? "warn",
 								initialDisposition: admission.disposition,
+								taskDepth,
 							} satisfies TaskResumeDescriptor,
 						},
 						resumeRunner,
@@ -2580,6 +2610,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 						parentHindsightSessionState: session.getHindsightSessionState?.(),
 						parentTelemetry: session.getTelemetry?.(),
 						parentMcpManager: reusableParentMcpManager,
+						parentTaskPool: session.getTaskPool?.(),
 						forkContextSeed,
 					});
 					return {
@@ -2672,6 +2703,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 						parentHindsightSessionState: session.getHindsightSessionState?.(),
 						parentTelemetry: session.getTelemetry?.(),
 						parentMcpManager: reusableParentMcpManager,
+						parentTaskPool: session.getTaskPool?.(),
 						forkContextSeed,
 					});
 					let capturedResult = {

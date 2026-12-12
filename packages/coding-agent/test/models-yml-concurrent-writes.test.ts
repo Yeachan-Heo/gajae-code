@@ -157,6 +157,58 @@ describe("concurrent models.yml writers", () => {
 		expect((failure as Error).message).not.toContain(dir);
 	});
 
+	it("distinguishes persistent models.yml lock failures from contention without leaking paths", async () => {
+		const persistentCases = [
+			(filePath: string) =>
+				new fileLock.FileLockAcquireError(
+					filePath,
+					`${filePath}.lock`,
+					50,
+					`orphan transition retained at ${filePath}.lock.removing`,
+					"orphan_transition",
+					`${filePath}.lock.removing`,
+				),
+			(filePath: string) =>
+				new fileLock.FileLockAcquireError(
+					filePath,
+					`${filePath}.lock`,
+					50,
+					"dead owner",
+					"acquire_timeout",
+					undefined,
+					{
+						outcome: "cleanup_failed",
+						message: "refused by host",
+						manualCleanupCommand: `rm -rf -- '${filePath}.lock'`,
+					},
+				),
+		];
+		for (const makeError of persistentCases) {
+			const lock = spyOn(fileLock, "withFileLock").mockImplementationOnce(async filePath => {
+				throw makeError(filePath);
+			});
+			restore.push(() => lock.mockRestore());
+			const failure = await registry.saveCustomModelProfile("stuck", profile).catch((error: unknown) => error);
+			expect(failure).toBeInstanceOf(Error);
+			const message = (failure as Error).message;
+			expect(message).toBe(
+				"Model settings are locked by a process that didn't finish; retrying won't help until that lock is cleaned up.",
+			);
+			for (const leaked of [dir, ".lock", "orphan_transition", "refused by host", "rm -rf"]) {
+				expect(message).not.toContain(leaked);
+			}
+		}
+
+		// Ordinary contention still produces the retryable message.
+		const contentionLock = spyOn(fileLock, "withFileLock").mockImplementationOnce(async filePath => {
+			throw new fileLock.FileLockAcquireError(filePath, `${filePath}.lock`, 50, "peer");
+		});
+		restore.push(() => contentionLock.mockRestore());
+		const contention = await registry.saveCustomModelProfile("contended", profile).catch((error: unknown) => error);
+		expect(contention).toBeInstanceOf(Error);
+		expect((contention as Error).message).toBe("Model settings are being saved; try again in a moment.");
+	});
+
 	describe("relative models path", () => {
 		const relativePath = path.join("nested", "models.yml");
 		const nestedDocument = async () =>

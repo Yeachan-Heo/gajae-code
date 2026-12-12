@@ -378,6 +378,116 @@ test.each(["settled", "deadline"] as const)("canonical gate drain warns only whe
 	if (failures.length > 1) throw new AggregateError(failures, "SDK gate fixture cleanup failed");
 });
 
+test.each([
+	"workflow.gate_answer",
+	"workflow.plan_approve",
+] as const)("concurrent same-gate %s rejections cannot clear a later valid answer's terminalization proof", async operation => {
+	const cwd = await mkdtemp(path.join(os.tmpdir(), "gjc-concurrent-gate-proof-"));
+	const responses = new Map<string, SdkFrame>();
+	const allSettled = Promise.withResolvers<void>();
+	const transport = memoryTransport(frame => {
+		if (frame.type === "control_response" && typeof frame.id === "string") {
+			responses.set(frame.id, frame);
+			if (responses.size === 3) allSettled.resolve();
+		}
+	});
+	const emitter = new BrokerWorkflowGateEmitter(transport.sessionId, new FileGateStore(path.join(cwd, "gates.json")));
+	const handlers = new Map<string, (event: unknown, ctx: ExtensionContext) => Promise<void> | void>();
+	const api = {
+		on(event: string, handler: (event: unknown, ctx: ExtensionContext) => Promise<void> | void) {
+			handlers.set(event, handler);
+		},
+		sendUserMessage: async () => {},
+	} as unknown as ExtensionAPI;
+	const ctx: ExtensionContext = { ...extensionContext(transport.sessionId, cwd), workflowGate: emitter };
+	const gateEmitted = Promise.withResolvers<string>();
+	createSdkSessionRuntimeExtension(api, {
+		agentDir: cwd,
+		createTransport: async () => transport,
+		ensureBrokerImpl: async () => testBrokerDiscovery,
+	});
+	try {
+		await handlers.get("session_start")!({}, ctx);
+		emitter.onGateEmitted!(gate => gateEmitted.resolve(gate.gate_id));
+		const continuation = emitter.emitGate({
+			stage: "ralplan",
+			kind: "approval",
+			schema: { type: "string", enum: ["approve"] },
+		});
+		void continuation.catch(() => {});
+		const gateId = await gateEmitted.promise;
+		const inputOf = (value: unknown) =>
+			operation === "workflow.gate_answer"
+				? { id: gateId, response: value, expectedSessionId: transport.sessionId }
+				: { id: gateId, choice: value, expectedSessionId: transport.sessionId };
+		// Feed two invalid answers and a valid answer for the same gate in one turn
+		// before the first broker lock continuation resolves.
+		transport.feed("client", {
+			type: "control_request",
+			id: "bad-1",
+			operation,
+			idempotencyKey: "bad-1",
+			input: inputOf("reject-1"),
+		} as SdkFrame);
+		transport.feed("client", {
+			type: "control_request",
+			id: "bad-2",
+			operation,
+			idempotencyKey: "bad-2",
+			input: inputOf("reject-2"),
+		} as SdkFrame);
+		transport.feed("client", {
+			type: "control_request",
+			id: "good-3",
+			operation,
+			idempotencyKey: "good-3",
+			input: inputOf("approve"),
+		} as SdkFrame);
+
+		await allSettled.promise;
+		expect(responses.get("bad-1")).toMatchObject({ ok: true, result: { status: "rejected" } });
+		expect(responses.get("bad-2")).toMatchObject({ ok: true, result: { status: "rejected" } });
+		expect(responses.get("good-3")).toMatchObject({ ok: true, result: { status: "accepted" } });
+		expect(await continuation).toBe("approve");
+	} finally {
+		emitter.fence();
+		await handlers.get("session_shutdown")?.({}, ctx);
+		await rm(cwd, { recursive: true, force: true });
+	}
+});
+
+test("BrokerWorkflowGateEmitter scopes prepared terminalization proofs by owner token", async () => {
+	const cwd = await mkdtemp(path.join(os.tmpdir(), "gjc-owned-gate-proof-"));
+	const emitter = new BrokerWorkflowGateEmitter(
+		"owned-proof-session",
+		new FileGateStore(path.join(cwd, "gates.json")),
+	);
+	const gateEmitted = Promise.withResolvers<string>();
+	emitter.onGateEmitted!(gate => gateEmitted.resolve(gate.gate_id));
+	const continuation = emitter.emitGate({
+		stage: "ralplan",
+		kind: "approval",
+		schema: { type: "string", enum: ["approve"] },
+	});
+	void continuation.catch(() => {});
+	try {
+		const gateId = await gateEmitted.promise;
+		const ownerA = {};
+		const ownerB = {};
+		expect(emitter.prepareTerminalization(gateId, "not_published", ownerA)).toBe(true);
+		expect(emitter.prepareTerminalization(gateId, "not_published", ownerB)).toBe(true);
+		// Clearing ownerA's proof must leave ownerB's proof intact for resolution.
+		emitter.clearPreparedTerminalization(gateId, ownerA);
+		expect(
+			await emitter.resolveGate({ gate_id: gateId, answer: "approve", idempotency_key: "owner-b-valid" }),
+		).toMatchObject({ status: "accepted" });
+		expect(await continuation).toBe("approve");
+	} finally {
+		emitter.fence();
+		await rm(cwd, { recursive: true, force: true });
+	}
+});
+
 function memoryTransport(onSend?: (frame: SdkFrame) => void): SessionSdkTransport & {
 	feed(connectionId: string, frame: SdkFrame): void;
 	readonly sent: SdkFrame[];

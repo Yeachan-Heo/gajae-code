@@ -13,6 +13,7 @@ export * from "./auth-gateway/types";
 export * from "./auth-storage";
 export * from "./codex-tools";
 export * from "./context-cap-policy";
+export * from "./credential-exposure";
 export * from "./model-cache";
 export * from "./model-manager";
 export * from "./model-thinking";
