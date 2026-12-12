@@ -58,6 +58,7 @@ import {
 	isSessionDisposalIncompleteError,
 } from "../session/agent-session";
 import type { HistoryStorage } from "../session/history-storage";
+import { PromptPreflightCancelledError } from "../session/internal/prompt-ingress-refusal";
 import { operatorErrorMessage } from "../session/operator-error-message";
 import type { SessionContext, SessionManager } from "../session/session-manager";
 import { getRecentSessions, getSessionMessageEntryId } from "../session/session-manager";
@@ -67,6 +68,7 @@ import type { LspStartupServerInfo } from "../tools";
 import { formatPhaseDisplayName } from "../tools/todo-write";
 import { copyToClipboard } from "../utils/clipboard";
 import type { EventBus } from "../utils/event-bus";
+import { imageReferenceNumbers, locatePastedImageReferenceAroundCursor } from "../utils/pasted-image-path";
 import { getSessionAccentAnsi, getSessionAccentHex } from "../utils/session-color";
 import { popTerminalTitle, pushTerminalTitle, setSessionTerminalTitle } from "../utils/title-generator";
 import type { AssistantMessageComponent } from "./components/assistant-message";
@@ -2813,17 +2815,44 @@ export class InteractiveMode implements InteractiveModeContext {
 	 */
 	/** A turn refused before it recorded anything: enforce ownership or prompt ingress. The draft goes back. */
 	handleRefusedSessionTurn(error: unknown, input: SubmittedUserInput): void {
-		// Like the controller's hand-back, the draft only returns to a composer nothing newer has used.
+		// Cancellation must retain the full unsent input even when a newer draft owns the composer.
+		const cancelled = error instanceof PromptPreflightCancelledError;
 		const restored =
 			!input.customType &&
 			(input.text.length > 0 || (input.images?.length ?? 0) > 0) &&
-			this.editor.getText().trim().length === 0 &&
-			this.pendingImages.length === 0;
+			(cancelled || (this.editor.getText().trim().length === 0 && this.pendingImages.length === 0));
 		// The optimistic user message was never sent, whether or not the draft can come back.
 		if (!input.customType) this.rebuildChatFromMessages("reconcile-same-transcript");
 		if (restored) {
-			if (input.text.length > 0) this.editor.setText(input.text);
-			if (input.images?.length) this.pendingImages = [...input.images];
+			let text = input.text;
+			if (cancelled) {
+				const images = input.images ?? [];
+				const offset = this.pendingImages.length;
+				// Composer submissions pack images in distinct reference order, not placeholder-number order.
+				const references = [...new Set(imageReferenceNumbers(text))];
+				const remapped = new Map(
+					references.slice(0, images.length).map((number, index) => [number, offset + index + 1]),
+				);
+				text = text
+					.split("\n")
+					.map(line =>
+						line.replace(/\[image ([1-9]\d*)\]/g, (match, number: string, index: number) => {
+							// A placeholder-looking token inside a source path must remain literal path text.
+							const reference = locatePastedImageReferenceAroundCursor(line, index + match.length);
+							const replacement = reference && remapped.get(Number(number));
+							return replacement ? `[image ${replacement}]` : match;
+						}),
+					)
+					.join("\n");
+				const unreferenced = images
+					.slice(references.length)
+					.map((_, index) => `[image ${offset + references.length + index + 1}]`);
+				text = [text, ...unreferenced, this.editor.getText()].filter(part => part.trim()).join("\n\n");
+				this.pendingImages = [...this.pendingImages, ...images];
+			} else if (input.images?.length) {
+				this.pendingImages = [...input.images];
+			}
+			this.editor.setText(text);
 			this.updateEditorChrome();
 		}
 		this.ui.requestRender();

@@ -7,10 +7,12 @@ import { AsyncJobManager } from "@gajae-code/coding-agent/async";
 import { KEYBINDINGS } from "@gajae-code/coding-agent/config/keybindings";
 import { ModelRegistry } from "@gajae-code/coding-agent/config/model-registry";
 import { resetSettingsForTest, Settings, settings } from "@gajae-code/coding-agent/config/settings";
+import { submitInteractiveInput } from "@gajae-code/coding-agent/main";
 import {
 	AVAILABILITY_GATED_NAV_PALETTE_ACTIONS,
 	InputController,
 } from "@gajae-code/coding-agent/modes/controllers/input-controller";
+import { InteractiveMode } from "@gajae-code/coding-agent/modes/interactive-mode";
 import { PromptSuggestionController } from "@gajae-code/coding-agent/modes/prompt-suggestion-controller";
 import { initTheme } from "@gajae-code/coding-agent/modes/theme/theme";
 import type {
@@ -462,6 +464,7 @@ describe("pending model switch submissions (#8340)", () => {
 			spies,
 			controller,
 			live,
+			registry,
 			agent,
 			model,
 			target,
@@ -492,6 +495,12 @@ describe("pending model switch submissions (#8340)", () => {
 				h.releaseTool.resolve();
 				await sending;
 			}
+			await h.first;
+			await h.selection;
+			expect(h.live.model?.id).toBe(h.target.id);
+			expect(
+				h.agent.state.messages.filter(m => m.role === "user" && JSON.stringify(m.content).includes(sentinel)),
+			).toHaveLength(1);
 		});
 	}
 
@@ -516,6 +525,67 @@ describe("pending model switch submissions (#8340)", () => {
 			h.agent.state.messages.filter(m => m.role === "user" && JSON.stringify(m.content).includes(sentinel)),
 		).toHaveLength(1);
 	});
+
+	for (const newerImage of [false, true]) {
+		it(`Esc preserves idle fenced images beside a newer ${newerImage ? "image" : "text"} draft`, async () => {
+			const h = await start();
+			h.releaseTool.resolve();
+			await h.first;
+			await h.selection;
+			const target = { ...h.target, id: "idle-switch-target" };
+			const validation = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			const getApiKey = h.registry.getApiKey.bind(h.registry);
+			vi.spyOn(h.registry, "getApiKey").mockImplementation(async (model, ...args) => {
+				if (model === target) {
+					validation.resolve();
+					await release.promise;
+				}
+				return getApiKey(model, ...args);
+			});
+			const selection = h.live.setDefaultModelSelection(target, ThinkingLevel.Off);
+			await validation.promise;
+			const image = { type: "image" as const, data: "cancelled-image", mimeType: "image/png" };
+			const draftImage = { ...image, data: "newer-image" };
+			const input = createSubmission({ text: `${sentinel} [image 3] source="/tmp/[image 3].png"`, images: [image] });
+			const mode = {
+				markPendingSubmissionStarted: () => true,
+				finishPendingSubmission: vi.fn(),
+				showError: h.ctx.showError,
+				checkShutdownRequested: async () => {},
+				waitForAgentEnd: () => ({ promise: Promise.withResolvers<void>().promise, dispose: () => {} }),
+				handleRefusedSessionTurn: (error: unknown, submitted: SubmittedUserInput) =>
+					InteractiveMode.prototype.handleRefusedSessionTurn.call(
+						h.ctx as unknown as InteractiveMode,
+						error,
+						submitted,
+					),
+			};
+			h.ctx.rebuildChatFromMessages = vi.fn();
+			Object.assign(h.ctx, { updateEditorChrome: vi.fn() });
+			h.spies.hasPendingSubmission.mockReturnValue(true);
+			h.ctx.loadingAnimation = {} as InteractiveModeContext["loadingAnimation"];
+			const sending = submitInteractiveInput(mode, h.live, input);
+			h.editor.setText(newerImage ? "newer draft [image 1]" : "newer draft");
+			h.ctx.pendingImages = newerImage ? [draftImage] : [];
+			try {
+				h.editor.onEscape?.();
+				await sending;
+				expect(h.ctx.pendingImages).toEqual(newerImage ? [draftImage, image] : [image]);
+				expect(h.editor.getText()).toBe(
+					`${sentinel} [image ${newerImage ? 2 : 1}] source="/tmp/[image 3].png"\n\n${newerImage ? "newer draft [image 1]" : "newer draft"}`,
+				);
+				expect(mode.finishPendingSubmission).toHaveBeenCalledWith(input);
+			} finally {
+				release.resolve();
+				await selection;
+				await sending;
+			}
+			expect(
+				h.agent.state.messages.some(m => m.role === "user" && JSON.stringify(m.content).includes(sentinel)),
+			).toBe(false);
+		});
+	}
 
 	it("Esc restores a fence-waiting submission alongside a newer draft (path B)", async () => {
 		const h = await start();
