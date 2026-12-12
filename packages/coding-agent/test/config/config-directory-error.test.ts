@@ -50,7 +50,7 @@ describe("asConfigDirectoryError", () => {
 // chmod does not make a directory read-only on Windows, and root ignores the mode bits.
 const supported = process.platform !== "win32" && process.getuid?.() !== 0;
 
-describe.if(supported)("discoverAuthStorage with an unwritable home", () => {
+describe.if(supported)("startup with an unwritable home", () => {
 	let tempHome: string;
 
 	beforeEach(async () => {
@@ -61,6 +61,29 @@ describe.if(supported)("discoverAuthStorage with an unwritable home", () => {
 	afterEach(async () => {
 		await fs.chmod(tempHome, 0o700).catch(() => undefined);
 		await fs.rm(tempHome, { recursive: true, force: true });
+	});
+
+	it("reports worktree reservation denial and records the coordinator failure", async () => {
+		const agentDir = path.join(tempHome, "locked", "agent");
+		await fs.mkdir(path.dirname(agentDir), { mode: 0o500 });
+		const stateFile = path.join(tempHome, "state.json");
+		const result = Bun.spawnSync(
+			[process.execPath, path.resolve(import.meta.dir, "../../src/cli.ts"), "--worktree", "denied"],
+			{
+				env: {
+					PATH: process.env.PATH,
+					HOME: tempHome,
+					GJC_CODING_AGENT_DIR: agentDir,
+					GJC_COORDINATOR_SESSION_STATE_FILE: stateFile,
+				},
+			},
+		);
+		expect(result.exitCode).toBe(1);
+		const stderr = result.stderr.toString();
+		expect(stderr).toContain("GJC_CODING_AGENT_DIR");
+		expect(stderr).toContain("Permission denied");
+		expect(stderr).not.toContain(tempHome);
+		expect(await Bun.file(stateFile).json()).toMatchObject({ state: "errored", event: "launch_error" });
 	});
 
 	it("throws a ConfigDirectoryError instead of a raw EACCES", async () => {
@@ -151,8 +174,11 @@ describe("asConfigDatabaseError", () => {
 		expect(wrapped?.cause).toBe(readonly);
 	});
 
-	it("reports a read-only WAL recovery failure without exposing the data directory", async () => {
-		const recovery = errnoError("SQLITE_READONLY_RECOVERY");
+	it.each([
+		"SQLITE_READONLY_RECOVERY",
+		"SQLITE_READONLY_ROLLBACK",
+	])("reports %s without exposing the data directory", async code => {
+		const recovery = errnoError(code);
 		const wrapped = await asConfigDatabaseError(recovery, path.join(tempDir, "agent.db"));
 		expect(wrapped?.cause).toBe(recovery);
 		expect(wrapped?.operatorMessage).toContain("Read-only database");

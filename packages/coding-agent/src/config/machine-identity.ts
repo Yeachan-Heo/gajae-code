@@ -75,7 +75,12 @@ export function asConfigDirectoryError(error: unknown, directory: string): Confi
 }
 
 // SQLite result codes that a write denial on an existing database surfaces as (#8201).
-const SQLITE_READONLY_CODES = new Set(["SQLITE_READONLY", "SQLITE_READONLY_DIRECTORY", "SQLITE_READONLY_RECOVERY"]);
+const SQLITE_READONLY_CODES = new Set([
+	"SQLITE_READONLY",
+	"SQLITE_READONLY_DIRECTORY",
+	"SQLITE_READONLY_RECOVERY",
+	"SQLITE_READONLY_ROLLBACK",
+]);
 
 async function probeWriteDenial(probe: () => Promise<void>): Promise<NodeJS.ErrnoException | undefined> {
 	try {
@@ -93,7 +98,7 @@ async function probeWriteDenial(probe: () => Promise<void>): Promise<NodeJS.Errn
  * Like {@link asConfigDirectoryError}, for failures opening the SQLite database at
  * `dbPath`. When the directory and database already exist, SQLite reports a denied
  * write as a result code rather than an errno:
- * - Read-only failures on the database, its directory or WAL recovery are wrapped directly.
+ * - Read-only failures on the database, its directory or WAL/rollback recovery are wrapped directly.
  * - `SQLITE_CANTOPEN` has other causes too, so it is wrapped only when a write probe on
  *   the directory or the database file is itself denied with EPERM, EACCES or EROFS.
  * Any other error is returned as `undefined`.
