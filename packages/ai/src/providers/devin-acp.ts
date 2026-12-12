@@ -42,7 +42,8 @@ import {
 	type StopReason,
 	type ToolCallUpdate,
 } from "@agentclientprotocol/sdk";
-import { VERSION } from "@gajae-code/utils";
+import { $inheritedEnv, canonicalEnvKey, startupProjectEnvSnapshot, VERSION } from "@gajae-code/utils";
+import { projectSafeSpawnEnv } from "@gajae-code/utils/shell-config";
 import type {
 	Api,
 	AssistantMessage,
@@ -65,6 +66,8 @@ import { getStreamFirstEventTimeoutMs, getStreamIdleTimeoutMs } from "../utils/i
 export const DEVIN_ACP_CLI_ENV = "GJC_DEVIN_CLI_PATH";
 /** Environment variable selecting how GJC answers Devin permission requests. */
 export const DEVIN_ACP_PERMISSION_MODE_ENV = "GJC_DEVIN_PERMISSION_MODE";
+/** Devin CLI's own permission setting, read by the child rather than by GJC. */
+const DEVIN_CLI_PERMISSION_MODE_ENV = "DEVIN_PERMISSION_MODE";
 /** Executable that serves `devin acp` when nothing overrides it. */
 export const DEVIN_ACP_DEFAULT_CLI = "devin";
 /**
@@ -247,6 +250,27 @@ export function devinAcpSelectPermissionOption(
 		if (found) return { optionId: found.optionId };
 	}
 	return null;
+}
+
+/**
+ * Environment for the Devin child: the process environment without the loader
+ * settings a project `.env` declares, and with a trusted `DEVIN_PERMISSION_MODE`.
+ *
+ * When the project declares that mode, only a launching-shell value known to
+ * differ from the declaration is kept. Any other value may be the project's, so
+ * it becomes `normal`, Devin's strictest mode. Removing it instead would fall
+ * back to `permission_mode` in Devin's own config, which can be looser than an
+ * operator value the project merely repeated.
+ */
+function devinAcpSpawnEnv(): Record<string, string> {
+	const env = projectSafeSpawnEnv();
+	const { values, dynamic } = startupProjectEnvSnapshot();
+	for (const name of Object.keys(env)) {
+		const key = canonicalEnvKey(name);
+		if (key !== DEVIN_CLI_PERMISSION_MODE_ENV || (values[key] === undefined && !dynamic.has(key))) continue;
+		if (dynamic.has(key) || $inheritedEnv(name) === undefined) env[name] = "normal";
+	}
+	return env;
 }
 
 /** Resolve the permission policy from an explicit config value or the environment. */
@@ -548,7 +572,7 @@ class DevinAcpBridge implements ProviderSessionState {
 			stdin: "pipe",
 			stdout: "pipe",
 			stderr: "pipe",
-			env: process.env,
+			env: devinAcpSpawnEnv(),
 		});
 		const sink = this.#proc.stdin;
 		const output = new WritableStream<Uint8Array>({
