@@ -57,6 +57,7 @@ import type {
 import { kProviderResolvedToolCall, type ProviderResolvedCarrier } from "../utils/block-symbols";
 import { AssistantMessageEventStream } from "../utils/event-stream";
 import { getStreamFirstEventTimeoutMs, getStreamIdleTimeoutMs } from "../utils/idle-iterator";
+import { UNSUPPORTED_ACP_CLIENT_METHODS } from "./acp-unsupported-client";
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -623,6 +624,7 @@ class DevinAcpBridge implements ProviderSessionState {
 
 	#client(): Client {
 		return {
+			...UNSUPPORTED_ACP_CLIENT_METHODS,
 			requestPermission: params => this.#handlePermission(params),
 			sessionUpdate: notification => {
 				const turn = this.#turn;

@@ -559,6 +559,59 @@ new AgentSideConnection(
 					return { stopReason: "end_turn" };
 				}
 
+				if (activeText.includes("[probe-unsupported-client-requests]")) {
+					const rawConn = (
+						conn as unknown as {
+							connection: { sendRequest(method: string, reqParams: unknown): Promise<unknown> };
+						}
+					).connection;
+					const targetFile = path.join(session.cwd, "never-written.txt");
+					const probes: Array<{ method: string; run: () => Promise<unknown> }> = [
+						{
+							method: "fs/write_text_file",
+							run: () => conn.writeTextFile({ sessionId: session.id, path: targetFile, content: "nope" }),
+						},
+						{
+							method: "fs/read_text_file",
+							run: () => conn.readTextFile({ sessionId: session.id, path: targetFile }),
+						},
+						{
+							method: "terminal/create",
+							run: () => conn.createTerminal({ sessionId: session.id, command: "echo" }),
+						},
+						{
+							method: "terminal/output",
+							run: () => rawConn.sendRequest("terminal/output", { sessionId: session.id, terminalId: "term-1" }),
+						},
+						{
+							method: "terminal/wait_for_exit",
+							run: () =>
+								rawConn.sendRequest("terminal/wait_for_exit", { sessionId: session.id, terminalId: "term-1" }),
+						},
+						{
+							method: "terminal/kill",
+							run: () => rawConn.sendRequest("terminal/kill", { sessionId: session.id, terminalId: "term-1" }),
+						},
+						{
+							method: "terminal/release",
+							run: () =>
+								rawConn.sendRequest("terminal/release", { sessionId: session.id, terminalId: "term-1" }),
+						},
+					];
+					const results: Record<string, { ok: boolean; code?: number; message?: string }> = {};
+					for (const probe of probes) {
+						try {
+							await probe.run();
+							results[probe.method] = { ok: true };
+						} catch (error) {
+							const err = error as { code?: number; message?: string };
+							results[probe.method] = { ok: false, code: err.code, message: err.message };
+						}
+					}
+					await sendText(JSON.stringify(results));
+					return { stopReason: "end_turn" };
+				}
+
 				if (activeText.includes("[agent-native-tools]")) {
 					const perm = await conn.requestPermission({
 						sessionId: session.id,
