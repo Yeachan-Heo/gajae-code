@@ -365,12 +365,10 @@ const REPARSING_SHELL_BUILTIN = /(?:^|[\s;&|()`=])(?:eval|source|\.)(?=[\s;&|()<
 const SCRIPT_SHELL_NAMES = new Set(["sh", "bash", "dash", "ksh", "zsh", "ash", "mksh", "pdksh"]);
 
 /**
- * Keywords that leave the next word in command position. This list is the
- * documented set, not a shell grammar: `while`, `until`, `{`, `!`, and the
- * wrapper executables (`env`, `exec`, `command`, `sudo`, ...) are deliberately
- * outside it.
+ * A condition, group body or prefixed pipeline starts another command.
+ * Keep command position through chained prefixes such as `until ! sh`.
  */
-const SHELL_COMMAND_KEYWORDS = new Set(["if", "then", "else", "do"]);
+const SHELL_COMMAND_KEYWORDS = new Set(["if", "then", "elif", "else", "while", "until", "do", "{", "!", "time"]);
 
 /** The only wrapper form this locator models: `busybox sh -c ...`. */
 const SHELL_WRAPPER_NAMES = new Set(["busybox"]);
@@ -396,8 +394,8 @@ interface ShellWordSpan {
  * holds a substitution, so ambiguous syntax falls back to the wider span.
  *
  * Command position is tracked from literal structure only: the start of the
- * text, a separator (`;`, `&`, `|`, `(`, `)`, newline), the documented
- * `if`/`then`/`else`/`do` keywords, an assignment prefix, and the documented
+ * text, a separator (`;`, `&`, `|`, `(`, `)`, newline), a keyword in
+ * {@link SHELL_COMMAND_KEYWORDS}, an assignment prefix, and the documented
  * `busybox` wrapper. A redirection target is not an argument word (Bash
  * strips it from argv), and the position before the redirection survives it:
  * `>out sh -c ...` invokes `sh`, while `cat >out sh -c ...` passes `sh` as
@@ -546,8 +544,8 @@ function shellWordSpans(command: string): ShellWordSpan[] {
  * simple command only, because a separator starts a new one.
  *
  * Stopping rule: classification covers literal command positions (start of
- * text, separators, pipes, `(`, the documented `if`/`then`/`else`/`do`
- * keywords, an assignment prefix, and the documented `busybox` wrapper), the
+ * text, separators, pipes, `(`, {@link SHELL_COMMAND_KEYWORDS},
+ * an assignment prefix, and the documented `busybox` wrapper), the
  * option forms above, and source spans. A shell name in any other position is
  * ordinary argument data, not an interpreter. This is not a shell parser;
  * wrappers and option forms outside this set are not modelled and must not be

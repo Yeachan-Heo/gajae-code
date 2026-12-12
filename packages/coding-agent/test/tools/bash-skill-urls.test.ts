@@ -510,6 +510,7 @@ describe("expandInternalUrls session scope", () => {
 			for (const command of [
 				"cat memory://root",
 				"cat memory://root/",
+				"while sh -c cat\\ memory://root ; do break; done",
 				"printf x >> memory://root/memory_summary.md",
 			]) {
 				await expect(expandInternalUrls(command, options)).rejects.toThrow(
@@ -2449,6 +2450,15 @@ describe("rule:// paths a second shell parse would expand", () => {
 				sessionCwd: cwd,
 			};
 			await expectExpandsToSource("cat rule://plain", options, rulePath);
+			for (const command of [
+				"while sh -c cat\\ rule://plain ; do break; done",
+				"until ! sh -c cat\\ rule://plain ; do break; done",
+				"if false; then :; elif bash -c cat\\ rule://plain ; then :; fi",
+				"{ sh -c cat\\ rule://plain ; }",
+				"time sh -c cat\\ rule://plain",
+			]) {
+				await expect(expandInternalUrls(command, options)).rejects.toThrow(/-c script word/);
+			}
 		} finally {
 			await rm(parent, { recursive: true, force: true });
 		}
