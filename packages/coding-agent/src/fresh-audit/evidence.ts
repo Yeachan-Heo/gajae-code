@@ -138,8 +138,6 @@ export interface FreshAuditToolOutcome {
 	text: string;
 	truncatedChars?: number;
 	images?: number;
-	/** Heavy content was spilled out of the transcript after compaction. */
-	evicted?: true;
 }
 
 export interface FreshAuditToolCallEntry {
@@ -333,11 +331,6 @@ function splitContent(content: string | (TextContent | ImageContent)[]): { text:
 	return { text: parts.join("\n"), images };
 }
 
-interface MessageEntryView {
-	message: AgentMessage;
-	evicted: boolean;
-}
-
 /** Masks configured secrets in session text; see {@link redactSessionEntries}. */
 export type FreshAuditRedactor = (text: string) => string;
 
@@ -383,13 +376,8 @@ function redactSessionEntries(entries: readonly SessionEntry[], redact: FreshAud
 	);
 }
 
-function messageEntries(entries: readonly SessionEntry[]): MessageEntryView[] {
-	const views: MessageEntryView[] = [];
-	for (const entry of entries) {
-		if (entry.type !== "message") continue;
-		views.push({ message: entry.message, evicted: entry.evictedContent !== undefined });
-	}
-	return views;
+function messages(entries: readonly SessionEntry[]): AgentMessage[] {
+	return entries.flatMap(entry => (entry.type === "message" ? [entry.message] : []));
 }
 
 const IMAGE_BLOCK_KEYS: readonly string[] = ["type", "data", "mimeType"];
@@ -441,9 +429,9 @@ interface ExtractedUserRequests {
  * and thinking blocks are never read.
  */
 export function extractTrace(entries: readonly SessionEntry[]): FreshAuditEvidenceBundle["trace"] {
-	const views = messageEntries(entries);
+	const views = messages(entries);
 	const results = new Map<string, FreshAuditToolOutcome>();
-	for (const { message, evicted } of views) {
+	for (const message of views) {
 		if (message.role !== "toolResult") continue;
 		const { text, images } = splitContent(message.content);
 		const bounded = truncateHeadTail(text, MAX_RESULT_CHARS);
@@ -452,12 +440,11 @@ export function extractTrace(entries: readonly SessionEntry[]): FreshAuditEviden
 			text: bounded.text,
 			...(bounded.truncatedChars ? { truncatedChars: bounded.truncatedChars } : {}),
 			...(images.length > 0 ? { images: images.length } : {}),
-			...(evicted ? { evicted: true as const } : {}),
 		});
 	}
 
 	const all: FreshAuditTraceEntry[] = [];
-	for (const { message } of views) {
+	for (const message of views) {
 		if (message.role === "assistant") {
 			for (const block of message.content) {
 				if (block.type !== "toolCall") continue;
@@ -559,13 +546,13 @@ export function extractArtifactPaths(entries: readonly SessionEntry[]): FreshAud
 		found.push({ path: trimmed, source, ...(tool ? { tool } : {}) });
 	};
 	const toolNames = new Map<string, string>();
-	const views = messageEntries(entries);
-	for (const { message } of views) {
+	const views = messages(entries);
+	for (const message of views) {
 		if (message.role !== "assistant") continue;
 		for (const block of message.content) if (block.type === "toolCall") toolNames.set(block.id, block.name);
 	}
 	for (let index = views.length - 1; index >= 0 && found.length < MAX_ARTIFACT_PATHS; index--) {
-		const { message } = views[index];
+		const message = views[index];
 		if (message.role === "assistant") {
 			for (let blockIndex = message.content.length - 1; blockIndex >= 0; blockIndex--) {
 				const block = message.content[blockIndex];

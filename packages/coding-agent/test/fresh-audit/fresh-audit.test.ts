@@ -1124,6 +1124,29 @@ describe("fresh-audit publication and sharing", () => {
 		return freshAuditCommandView(ctx, choose);
 	}
 
+	it("audits a request that compaction moved to cold storage by its original text", async () => {
+		const goal = `keep original goal ${"x".repeat(2048)}`;
+		await ctx.session.prompt(goal);
+		await ctx.session.prompt("continue");
+		const branch = ctx.sessionManager.getBranch();
+		const kept = branch.findLast(entry => entry.type === "message" && entry.message.role === "user")!;
+		const compaction = ctx.sessionManager.appendCompaction("summary", "short", kept.id, 123);
+		expect(ctx.sessionManager.evictCompactedContent(kept.id, compaction).evictedEntries).toBeGreaterThan(0);
+		// The active branch now holds a storage notice in place of the goal.
+		expect(JSON.stringify(ctx.sessionManager.getBranch())).not.toContain(goal);
+		mock.reset();
+
+		const { record } = await runFreshAudit(ctx.session);
+		expect(record.bundle.userRequests.entries.map(entry => entry.text)).toEqual([goal, "continue"]);
+		expect(record.bundle.userRequests.omitted).toBe(0);
+		const wire = JSON.stringify(mock.calls[0]?.context.messages);
+		expect(wire).toContain(goal);
+		for (const text of [JSON.stringify(record.bundle), wire]) {
+			expect(text).not.toContain("cold storage");
+			expect(text).not.toContain("evicted");
+		}
+	});
+
 	it("rejects a tampered audit artifact without preventing another audit", async () => {
 		await submit();
 		const { artifact } = await runFreshAudit(ctx.session);

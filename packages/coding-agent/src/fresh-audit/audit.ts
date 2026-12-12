@@ -485,7 +485,9 @@ async function runAdmittedFreshAudit(session: AgentSession, options: RunFreshAud
 	const cwd = sessionManager.getCwd();
 	const identity = captureFreshAuditSessionIdentity(session);
 	const sessionId = identity.sessionId;
-	const entries = sessionManager.getBranch();
+	// Compaction moves older message bodies to cold storage and leaves a notice in the branch;
+	// the evidence needs what the user and tools actually wrote.
+	const entries = sessionManager.getBranchForFidelity();
 	assertAuditNotCancelled(options.signal);
 	const explicit =
 		options.model === undefined ? undefined : await resolveExplicitAuditModel(session, options.model, options.signal);
