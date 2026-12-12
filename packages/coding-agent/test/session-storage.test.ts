@@ -24,6 +24,8 @@ import {
 	managedDirectoryRoot,
 	publishManagedFileNoReplace,
 	publishManagedFileNoReplaceSync,
+	reapScrubbedProtocolRemnants,
+	reapScrubbedProtocolRemnantsSync,
 	renameFlagsUnsupported,
 	replaceManagedFileSync,
 	retainManagedDirectoryAuthority,
@@ -2155,7 +2157,11 @@ describe.skipIf(process.platform !== "darwin")("managed replacement receipt deta
 		);
 	const replay = (name: string) => {
 		const store = new ManagedSessionDescendantStore(managedDirectoryRoot(root), root);
-		store.publishNoReplaceSync(name, Buffer.from("trigger\n"));
+		try {
+			store.publishNoReplaceSync(name, Buffer.from("trigger\n"));
+		} finally {
+			store.close();
+		}
 	};
 
 	beforeEach(() => {
@@ -2514,11 +2520,18 @@ describe("replacement cleanup receipt reconcile TOCTOU resilience", () => {
 		);
 	const replay = (name: string) => {
 		const store = new ManagedSessionDescendantStore(managedDirectoryRoot(root), root);
-		store.publishNoReplaceSync(name, Buffer.from("trigger\n"));
+		try {
+			store.publishNoReplaceSync(name, Buffer.from("trigger\n"));
+		} finally {
+			store.close();
+		}
 	};
-	const pendingReceipt = () => {
+	const pendingReceipt = (owned = false) => {
 		const destination = path.join(root, "session.jsonl");
-		const staging = path.join(root, ".session.replacement");
+		const attemptId = randomUUID();
+		const staging = path.join(root, owned ? `.session.jsonl.${attemptId}.replacement` : ".session.replacement");
+		const observed = owned ? observeProcessIncarnation(process.pid) : undefined;
+		if (owned && observed?.status !== "present") throw new Error("Test process identity unavailable");
 		const predecessorPath = path.join(root, "predecessor");
 		fs.writeFileSync(destination, "successor\n");
 		fs.writeFileSync(staging, "prepared\n");
@@ -2533,10 +2546,24 @@ describe("replacement cleanup receipt reconcile TOCTOU resilience", () => {
 				destination,
 				predecessor,
 				successor: snapshot(destination),
+				publisher:
+					observed?.status === "present"
+						? {
+								attemptId,
+								ownerId: randomUUID(),
+								pid: process.pid,
+								incarnation: observed.incarnation,
+								host: os.hostname(),
+							}
+						: undefined,
 			}),
 		);
 		const receiptIdentity = snapshot(pending);
-		return { pending, receipt: canonicalReceiptPath(predecessor, receiptIdentity) };
+		return {
+			pending,
+			receipt: canonicalReceiptPath(predecessor, receiptIdentity),
+			slot: receiptQuarantine(receiptIdentity, predecessor),
+		};
 	};
 	const invalidRequest = () =>
 		({
@@ -2846,6 +2873,239 @@ describe("replacement cleanup receipt reconcile TOCTOU resilience", () => {
 			}
 		});
 	}
+
+	// Interleave the real rename before capture rechecks its open descriptor.
+	// Even a zero-byte exchange placeholder goes through both stats.
+	function duringCapture(file: string, change: () => void, beforeRead = false) {
+		let admitted: number | undefined;
+		const original = fs.fstatSync;
+		const expected = fs.lstatSync(file, { bigint: true });
+		const spy = vi.spyOn(fs, "fstatSync").mockImplementation(((fd: number, options?: fs.StatOptions) => {
+			if (fd === admitted) {
+				spy.mockRestore();
+				change();
+			}
+			const observed = original(fd, options);
+			if (observed.dev === expected.dev && observed.ino === expected.ino) {
+				if (beforeRead) {
+					spy.mockRestore();
+					change();
+				} else admitted = fd;
+			}
+			return observed;
+		}) as typeof fs.fstatSync);
+	}
+
+	for (const phase of [
+		"exchange",
+		"scrub",
+		"remove placeholder",
+		"park placeholder",
+		"unpaired placeholder",
+		"wrong slot",
+		"linked slot",
+	] as const) {
+		it(`checks the exact retirement slot during canonical receipt capture: ${phase}`, () => {
+			const store = new ManagedSessionDescendantStore(managedDirectoryRoot(root), root);
+			try {
+				const file = path.join(root, "session.jsonl");
+				fs.writeFileSync(file, "before\n");
+				const expected = store.captureBoundedAppendExpectation("session.jsonl")!;
+				const predecessor = snapshot(file);
+				const { receipt, receiptIdentity } = publishCanonicalReceipt(predecessor, "peer receipt\n");
+				const slot = receiptQuarantine(receiptIdentity, predecessor);
+				const removed = phase.endsWith("placeholder");
+				const exchange = () => {
+					fs.renameSync(receipt, slot);
+					fs.writeFileSync(receipt, "");
+					if (phase !== "exchange") fs.truncateSync(slot);
+				};
+				if (removed) exchange();
+				duringCapture(receipt, () => {
+					if (removed) {
+						if (phase === "park placeholder") {
+							const st = fs.lstatSync(receipt, { bigint: true });
+							fs.renameSync(
+								receipt,
+								path.join(root, `.gjc-exact-unlink-placeholder-${st.dev.toString(16)}-${st.ino.toString(16)}`),
+							);
+						} else fs.unlinkSync(receipt);
+						if (phase === "unpaired placeholder") fs.renameSync(slot, path.join(root, "elsewhere"));
+					} else {
+						exchange();
+						if (phase === "wrong slot") {
+							fs.renameSync(slot, path.join(root, "elsewhere"));
+							fs.writeFileSync(slot, "");
+						}
+						if (phase === "linked slot") fs.linkSync(slot, path.join(root, "alias"));
+					}
+				});
+				const append = () => store.appendExpectedSync("session.jsonl", Buffer.from("after\n"), expected);
+				if (
+					phase === "exchange" ||
+					phase === "scrub" ||
+					phase === "remove placeholder" ||
+					phase === "park placeholder"
+				) {
+					append();
+					expect(fs.readFileSync(file, "utf8")).toBe("before\nafter\n");
+					expect(snapshot(slot).ino).toBe(receiptIdentity.ino);
+					expect(fs.readFileSync(slot, "utf8")).toBe(phase === "exchange" ? "peer receipt\n" : "");
+				} else {
+					expect(append).toThrow("source_changed");
+					expect(snapshot(file)).toEqual(predecessor);
+					expect(snapshot(path.join(root, phase === "linked slot" ? "alias" : "elsewhere")).ino).toBe(
+						receiptIdentity.ino,
+					);
+					if (phase === "wrong slot") expect(snapshot(slot).ino).not.toBe(receiptIdentity.ino);
+				}
+				expect(fs.existsSync(receipt)).toBe(!removed);
+			} finally {
+				store.close();
+			}
+		});
+	}
+
+	for (const change of [
+		"promotion",
+		"copy",
+		"wrong content",
+		"missing",
+		"new pending",
+		"unbound",
+		"changed target",
+	] as const) {
+		it(`requires the exact promoted object during pending receipt capture: ${change}`, () => {
+			const store = new ManagedSessionDescendantStore(managedDirectoryRoot(root), root);
+			try {
+				const file = path.join(root, "other.jsonl");
+				fs.writeFileSync(file, "before\n");
+				const expected = store.captureBoundedAppendExpectation("other.jsonl")!;
+				const { pending, receipt } = pendingReceipt(change !== "unbound");
+				fs.utimesSync(pending, 1, 2);
+				const before = snapshot(pending);
+				const bytes = fs.readFileSync(pending);
+				duringCapture(pending, () => {
+					fs.renameSync(pending, receipt);
+					if (change === "copy" || change === "missing") fs.renameSync(receipt, path.join(root, "retained"));
+					if (change === "copy") fs.writeFileSync(receipt, bytes);
+					if (change === "wrong content") {
+						fs.writeFileSync(receipt, Buffer.alloc(bytes.length, 32));
+						fs.utimesSync(receipt, 1, 2);
+					}
+					if (change === "new pending") fs.writeFileSync(pending, "unrelated\n");
+					if (change === "changed target") fs.writeFileSync(file, "winner\n");
+				});
+				const append = () => store.appendExpectedSync("other.jsonl", Buffer.from("after\n"), expected);
+				if (change === "promotion") append();
+				else if (change === "changed target") expect(append).toThrow(ManagedAppendIdentityMismatchError);
+				else expect(append).toThrow("source_changed");
+				expect(fs.readFileSync(file, "utf8")).toBe(
+					change === "promotion" ? "before\nafter\n" : change === "changed target" ? "winner\n" : "before\n",
+				);
+				if (change === "new pending") expect(fs.readFileSync(pending, "utf8")).toBe("unrelated\n");
+				const retained = change === "copy" || change === "missing" ? path.join(root, "retained") : receipt;
+				expect(snapshot(retained).ino).toBe(before.ino);
+				expect(fs.readFileSync(retained)).toEqual(
+					change === "wrong content" ? Buffer.alloc(bytes.length, 32) : bytes,
+				);
+				if (change === "copy") expect(fs.readFileSync(receipt)).toEqual(bytes);
+			} finally {
+				store.close();
+			}
+		});
+	}
+
+	for (const binding of ["bound", "legacy", "different receipt"] as const) {
+		it(`requires a bound name to defer pending receipt capture at early EOF: ${binding}`, () => {
+			const { pending, receipt, slot } = pendingReceipt(true);
+			const source =
+				binding === "legacy" ? pending : receipt.replace(".gjc-replace-cleanup-", ".gjc-replace-receipt-pending-");
+			if (source !== pending) fs.renameSync(pending, source);
+			if (binding === "different receipt") {
+				fs.renameSync(source, path.join(root, "original"));
+				fs.writeFileSync(source, "unbound receipt\n");
+			}
+			const initial = snapshot(source);
+			duringCapture(
+				source,
+				() => {
+					fs.renameSync(source, receipt);
+					fs.renameSync(receipt, slot);
+					fs.truncateSync(slot);
+				},
+				true,
+			);
+			const trigger = () => replay("progress");
+			if (binding === "bound") trigger();
+			else expect(trigger).toThrow("source_changed");
+			expect(fs.existsSync(path.join(root, "progress"))).toBe(binding === "bound");
+			expect(snapshot(slot)).toMatchObject({ ino: initial.ino, size: "0", nlink: "1" });
+		});
+	}
+
+	it("accepts pending receipt capture across both promotion and completed retirement", () => {
+		const { pending, receipt, slot } = pendingReceipt(true);
+		const before = snapshot(pending);
+		duringCapture(pending, () => {
+			fs.renameSync(pending, receipt);
+			fs.renameSync(receipt, slot);
+			fs.truncateSync(slot);
+		});
+		replay("after-retirement");
+		expect(snapshot(slot)).toMatchObject({ ino: before.ino, size: "0", nlink: "1" });
+		expect(fs.existsSync(path.join(root, "after-retirement"))).toBe(true);
+	});
+
+	it("leaves a live publisher's exchange placeholder in place until receipt retirement", () => {
+		const { pending, receipt, slot } = pendingReceipt(true);
+		const identity = snapshot(pending);
+		fs.renameSync(pending, slot);
+		fs.writeFileSync(receipt, "");
+		const placeholder = snapshot(receipt);
+		replay("peer-progress");
+		expect(snapshot(receipt)).toEqual(placeholder);
+		expect(snapshot(slot)).toMatchObject({ ino: identity.ino, sha256: identity.sha256 });
+		expect(fs.existsSync(path.join(root, "peer-progress"))).toBe(true);
+	});
+
+	for (const mode of ["sync", "async"] as const) {
+		it(`reaps an aged ${mode} slot reservation interrupted before the receipt exchange`, async () => {
+			const { pending, receipt, slot } = pendingReceipt();
+			fs.renameSync(pending, receipt);
+			const original = snapshot(receipt);
+			fs.writeFileSync(slot, "");
+			fs.utimesSync(slot, 1, 2);
+
+			if (mode === "sync") reapScrubbedProtocolRemnantsSync(root);
+			else await reapScrubbedProtocolRemnants(root);
+			expect(fs.existsSync(slot)).toBe(false);
+			expect(snapshot(receipt)).toEqual(original);
+
+			replay("after-reservation");
+			expect(fs.existsSync(receipt)).toBe(false);
+			expect(snapshot(slot)).toMatchObject({ ino: original.ino, sha256: original.sha256 });
+		});
+	}
+
+	it("preserves the scrubbed slot until an interrupted placeholder can be reconciled", async () => {
+		const { pending, receipt, slot } = pendingReceipt(true);
+		const identity = snapshot(pending);
+		fs.renameSync(pending, slot);
+		fs.truncateSync(slot);
+		fs.writeFileSync(receipt, "");
+		const placeholder = snapshot(receipt);
+		replay("during-scrub");
+		expect(snapshot(receipt)).toEqual(placeholder);
+		fs.utimesSync(slot, 1, 2);
+		reapScrubbedProtocolRemnantsSync(root);
+		await reapScrubbedProtocolRemnants(root);
+		expect(snapshot(slot).ino).toBe(identity.ino);
+		replay("after-interruption");
+		expect(fs.existsSync(receipt)).toBe(false);
+		reapScrubbedProtocolRemnantsSync(root);
+		expect(fs.existsSync(slot)).toBe(false);
+	});
 
 	it("accepts invalid_request when another reconciler has already moved the pending receipt", () => {
 		const { pending, receipt } = pendingReceipt();

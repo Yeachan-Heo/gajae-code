@@ -658,11 +658,14 @@ function parseLegacyReplacementCleanupReceipt(
 	return identity ? { predecessor: receipt.predecessor, successor: receipt.successor, identity } : undefined;
 }
 
-function replacementCleanupReceiptBinding(
-	name: string,
-): { predecessor: { dev: bigint; ino: bigint }; receipt: { dev: bigint; ino: bigint } } | undefined {
+type ReplacementReceiptBinding = {
+	predecessor: { dev: bigint; ino: bigint };
+	receipt: { dev: bigint; ino: bigint };
+};
+
+function replacementCleanupReceiptBinding(name: string): ReplacementReceiptBinding | undefined {
 	const match =
-		/^\.gjc-replace-cleanup-(-?(?:0|[1-9a-f][0-9a-f]*))-(-?(?:0|[1-9a-f][0-9a-f]*))-receipt-(-?(?:0|[1-9a-f][0-9a-f]*))-(-?(?:0|[1-9a-f][0-9a-f]*))\.json$/.exec(
+		/^\.gjc-replace-(?:cleanup|receipt-pending)-(-?(?:0|[1-9a-f][0-9a-f]*))-(-?(?:0|[1-9a-f][0-9a-f]*))-receipt-(-?(?:0|[1-9a-f][0-9a-f]*))-(-?(?:0|[1-9a-f][0-9a-f]*))\.json$/.exec(
 			name,
 		);
 	if (!match?.[1] || !match[2] || !match[3] || !match[4]) return undefined;
@@ -742,12 +745,13 @@ function serializeReplacementIdentity(identity: ManagedFileSnapshot["identity"])
 
 function replacementReceiptPath(
 	baseDir: string,
-	predecessor: ManagedFileSnapshot["identity"],
-	receipt: ManagedFileSnapshot["identity"],
+	predecessor: { dev: bigint; ino: bigint },
+	receipt: { dev: bigint; ino: bigint },
+	phase: "cleanup" | "receipt-pending" = "cleanup",
 ): string {
 	return path.join(
 		baseDir,
-		`.gjc-replace-cleanup-${canonicalFileId(predecessor.dev).toString(16)}-${canonicalFileId(predecessor.ino).toString(16)}-receipt-${canonicalFileId(receipt.dev).toString(16)}-${canonicalFileId(receipt.ino).toString(16)}.json`,
+		`.gjc-replace-${phase}-${canonicalFileId(predecessor.dev).toString(16)}-${canonicalFileId(predecessor.ino).toString(16)}-receipt-${canonicalFileId(receipt.dev).toString(16)}-${canonicalFileId(receipt.ino).toString(16)}.json`,
 	);
 }
 
@@ -860,6 +864,18 @@ function remnantReapQuarantineName(pathname: string): string {
 function refusedCopyQuarantineName(destinationBasename: string, attempt: string): string {
 	const digest = createHash("sha256").update(destinationBasename).digest("hex").slice(0, 16);
 	return `.gjc-refused-copy-${attempt}-${digest}`;
+}
+
+// Before exchange, the slot holds a disposable reservation. After exchange,
+// the detached receipt in that same slot authenticates the canonical placeholder.
+function pendingReceiptSlots(names: string[]): Map<string, ReplacementReceiptBinding["receipt"]> {
+	const slots = new Map<string, ReplacementReceiptBinding["receipt"]>();
+	for (const name of names) {
+		if (!name.startsWith(".gjc-replace-cleanup-")) continue;
+		const binding = replacementCleanupReceiptBinding(name);
+		if (binding) slots.set(replacementReceiptRetirementName(binding.receipt, binding.predecessor), binding.receipt);
+	}
+	return slots;
 }
 
 function isRegularReaperFile(stat: fs.BigIntStats): boolean {
@@ -1073,6 +1089,7 @@ export function reapScrubbedProtocolRemnantsSync(
 	} catch (error) {
 		return reportScrubbedProtocolRemnantReap(0, isEnoent(error) ? 0 : 1);
 	}
+	const protectedSlots = pendingReceiptSlots(names);
 	const cutoff = Date.now() - minAgeMs;
 	let reaped = 0;
 	let failures = 0;
@@ -1099,6 +1116,8 @@ export function reapScrubbedProtocolRemnantsSync(
 			if (!named || !isRegularReaperFile(named)) continue;
 			if (terminalRemnant && (named.nlink !== 1n || named.size !== 0n)) continue;
 			if (named.mtimeMs > cutoff) continue;
+			const bound = protectedSlots.get(name);
+			if (bound && canonicalFileId(named.dev) === bound.dev && canonicalFileId(named.ino) === bound.ino) continue;
 			const sha256 = terminalRemnant ? EMPTY_FILE_SHA256 : hashReaperFileSync(pathname, named);
 			if (!sha256) continue;
 			if (!parentIdentity) {
@@ -1153,6 +1172,7 @@ export async function reapScrubbedProtocolRemnants(
 	} catch (error) {
 		return reportScrubbedProtocolRemnantReap(0, isEnoent(error) ? 0 : 1);
 	}
+	const protectedSlots = pendingReceiptSlots(names);
 	const cutoff = Date.now() - minAgeMs;
 	let reaped = 0;
 	let failures = 0;
@@ -1178,6 +1198,8 @@ export async function reapScrubbedProtocolRemnants(
 			if (!named || !isRegularReaperFile(named)) continue;
 			if (terminalRemnant && (named.nlink !== 1n || named.size !== 0n)) continue;
 			if (named.mtimeMs > cutoff) continue;
+			const bound = protectedSlots.get(name);
+			if (bound && canonicalFileId(named.dev) === bound.dev && canonicalFileId(named.ino) === bound.ino) continue;
 			const sha256 = terminalRemnant ? EMPTY_FILE_SHA256 : await hashReaperFile(pathname, named);
 			if (!sha256) continue;
 			if (!parentIdentity) {
@@ -1950,29 +1972,92 @@ export class ManagedSessionDescendantStore {
 		}
 	}
 
+	// During exact-unlink the receipt moves into its identity-bound slot, then
+	// is scrubbed there. An unrelated empty file is not evidence of retirement.
+	#observedReceiptRetirement(
+		binding: ReplacementReceiptBinding,
+		admitted: ManagedFileIdentity,
+		read: ManagedFileSnapshot | undefined,
+		placeholderRemoved: boolean,
+		named: fs.BigIntStats | undefined,
+	): boolean {
+		if (admitted.dev !== binding.receipt.dev || admitted.nlink !== 1n) return false;
+		if (admitted.ino !== binding.receipt.ino && !placeholderRemoved) return false;
+		if (
+			named &&
+			(!named.isFile() || named.nlink !== 1n || named.size !== 0n || canonicalFileId(named.dev) !== admitted.dev)
+		)
+			return false;
+
+		const slot = path.join(this.#baseDir, replacementReceiptRetirementName(binding.receipt, binding.predecessor));
+		let matched = false;
+		try {
+			const detached = captureManagedFileNoFollowBounded(
+				slot,
+				REPLACEMENT_CLEANUP_RECEIPT_MAX_BYTES,
+				(_size, descriptor) => {
+					matched = descriptor.dev === binding.receipt.dev && descriptor.ino === binding.receipt.ino;
+				},
+			);
+			return (
+				matched &&
+				(detached.identity.size === 0 || (!!read && sameReplacementIdentity(read.identity, detached.identity)))
+			);
+		} catch (error) {
+			// A concurrent scrub can itself interrupt the read of the slot.
+			if (!matched || !(error instanceof Error && error.message === "source_changed")) return false;
+			const scrubbed = fs.lstatSync(slot, { bigint: true, throwIfNoEntry: false });
+			return (
+				!!scrubbed?.isFile() &&
+				scrubbed.nlink === 1n &&
+				scrubbed.size === 0n &&
+				canonicalFileId(scrubbed.dev) === binding.receipt.dev &&
+				canonicalFileId(scrubbed.ino) === binding.receipt.ino
+			);
+		}
+	}
+
 	#captureReplacementCleanupReceipt(
 		operation: "canonical_receipt" | "detached_placeholder_receipt",
 		pathname: string,
-		expected: { dev: bigint; ino: bigint },
+		binding: ReplacementReceiptBinding,
 		maxBytes?: number,
 	): ManagedFileSnapshot {
+		const expected = binding.receipt;
 		let admitted: ManagedFileIdentity | undefined;
+		let read: ManagedFileSnapshot | undefined;
+		let placeholderRemoved = false;
 		try {
-			return captureManagedFileNoFollowLimit(pathname, maxBytes, false, (_size, descriptor) => {
-				admitted = descriptor;
-			});
+			return captureManagedFileNoFollowLimit(
+				pathname,
+				maxBytes,
+				false,
+				(_size, descriptor) => {
+					admitted = descriptor;
+				},
+				(candidate, restat) => {
+					read = candidate;
+					const { dev, ino, size, nlink } = candidate.identity;
+					if (operation !== "canonical_receipt" || ino === expected.ino || size !== 0 || nlink !== 1n) return;
+					// Native removal first parks its own placeholder at this name.
+					// Recheck the still-open descriptor if it has already been unlinked.
+					const parked = fs.lstatSync(
+						path.join(this.#baseDir, `.gjc-exact-unlink-placeholder-${dev.toString(16)}-${ino.toString(16)}`),
+						{ bigint: true, throwIfNoEntry: false },
+					);
+					const current = restat();
+					placeholderRemoved =
+						current.size === 0 &&
+						(current.nlink === 0n ||
+							(current.nlink === 1n && !!parked?.isFile() && sameIdentity(current, identity(parked))));
+				},
+			);
 		} catch (error) {
 			// Disappearance is already handled by the caller, without a fatal log.
 			if ((error as NodeJS.ErrnoException)?.code === "ENOENT") throw error;
-			// Only a capture of the exact receipt inode may defer advisory cleanup.
-			// Never reinterpret source_changed from transcript append or from an
-			// unbound receipt, symlink, hard link, or substituted pathname.
+			const changed = error instanceof Error && error.message === "source_changed";
 			const mayDefer =
-				error instanceof Error &&
-				error.message === "source_changed" &&
-				admitted?.dev === expected.dev &&
-				admitted.ino === expected.ino &&
-				admitted.nlink === 1n;
+				changed && admitted?.dev === expected.dev && admitted.ino === expected.ino && admitted.nlink === 1n;
 			let rootFailure: unknown;
 			try {
 				this.#assertBound();
@@ -1989,6 +2074,16 @@ export class ManagedSessionDescendantStore {
 				}
 			}
 			const disappeared = (observationFailure as NodeJS.ErrnoException)?.code === "ENOENT";
+			if (
+				changed &&
+				!rootFailure &&
+				operation === "canonical_receipt" &&
+				(named || disappeared) &&
+				admitted &&
+				this.#observedReceiptRetirement(binding, admitted, read, disappeared && placeholderRemoved, named)
+			) {
+				throw new ReplacementReceiptCaptureDeferredError(pathname, error);
+			}
 			if (
 				mayDefer &&
 				!rootFailure &&
@@ -2039,7 +2134,7 @@ export class ManagedSessionDescendantStore {
 
 	#recoverReplacementCleanupPlaceholder(
 		receiptPath: string,
-		binding: { predecessor: { dev: bigint; ino: bigint }; receipt: { dev: bigint; ino: bigint } },
+		binding: ReplacementReceiptBinding,
 		placeholder: ManagedFileSnapshot,
 	): boolean {
 		if (placeholder.bytes.byteLength !== 0) return false;
@@ -2052,7 +2147,7 @@ export class ManagedSessionDescendantStore {
 			detachedReceipt = this.#captureReplacementCleanupReceipt(
 				"detached_placeholder_receipt",
 				detachedReceiptPath,
-				binding.receipt,
+				binding,
 			);
 		} catch (error) {
 			if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
@@ -2060,6 +2155,14 @@ export class ManagedSessionDescendantStore {
 		}
 		if (detachedReceipt.identity.dev !== binding.receipt.dev || detachedReceipt.identity.ino !== binding.receipt.ino)
 			return false;
+		// A peer can still be between exchange, scrub and placeholder removal.
+		// Once scrubbed, use the existing remnant grace period for the empty pair.
+		if (
+			replacementReceiptIsOwned(detachedReceipt.bytes) ||
+			(detachedReceipt.identity.size === 0 &&
+				Number(detachedReceipt.identity.mtimeNs / 1_000_000n) > Date.now() - SCRUBBED_REMNANT_MIN_AGE_MS)
+		)
+			return true;
 
 		const quarantineName = replacementReceiptPlaceholderRetirementName(
 			placeholder.identity,
@@ -2090,7 +2193,7 @@ export class ManagedSessionDescendantStore {
 
 	#recoverRenumberedReplacementCleanupReceipt(
 		receiptPath: string,
-		binding: { predecessor: { dev: bigint; ino: bigint }; receipt: { dev: bigint; ino: bigint } },
+		binding: ReplacementReceiptBinding,
 		receipt: ManagedFileSnapshot,
 	): boolean {
 		const parsed = parseReplacementCleanupReceipt(receipt.bytes);
@@ -2242,7 +2345,7 @@ export class ManagedSessionDescendantStore {
 			receipt = this.#captureReplacementCleanupReceipt(
 				"canonical_receipt",
 				receiptPath,
-				binding.receipt,
+				binding,
 				REPLACEMENT_CLEANUP_RECEIPT_MAX_BYTES,
 			);
 		} catch (error) {
@@ -2358,25 +2461,88 @@ export class ManagedSessionDescendantStore {
 	}
 
 	#reconcilePendingReplacementReceipt(receiptPath: string): void {
-		let pending: ManagedFileSnapshot;
+		const binding = replacementCleanupReceiptBinding(path.basename(receiptPath));
+		let admitted: ManagedFileIdentity | undefined;
+		let pending: ManagedFileSnapshot | undefined;
+		let changed: Error | undefined;
 		try {
-			pending = captureManagedFilePrefixNoFollow(receiptPath, REPLACEMENT_CLEANUP_RECEIPT_MAX_BYTES);
+			pending = captureManagedFileNoFollowLimit(
+				receiptPath,
+				REPLACEMENT_CLEANUP_RECEIPT_MAX_BYTES,
+				false,
+				(_size, descriptor) => {
+					admitted = descriptor;
+				},
+				candidate => {
+					pending = candidate;
+				},
+			);
 		} catch (error) {
-			// Directory enumeration is not a claim on a peer's receipt name.
 			if (isEnoent(error)) return;
-			throw error;
+			if (!(error instanceof Error && error.message === "source_changed") || admitted?.nlink !== 1n) throw error;
+			this.#assertBound();
+			if (fs.lstatSync(receiptPath, { throwIfNoEntry: false })) throw error;
+			if (!pending) {
+				// EOF before the first read leaves no record to parse. Old random
+				// pending names cannot authenticate a retirement in this case.
+				if (!binding) throw error;
+				const canonical = replacementReceiptPath(this.#baseDir, binding.predecessor, binding.receipt);
+				const named = fs.lstatSync(canonical, { bigint: true, throwIfNoEntry: false });
+				if (!this.#observedReceiptRetirement(binding, admitted, undefined, false, named)) throw error;
+				return;
+			}
+			changed = error;
 		}
 		const parsed = parseReplacementCleanupReceipt(pending.bytes);
 		const predecessor = parsed ? parseReplacementIdentity(parsed.predecessor) : undefined;
 		if (
 			!parsed ||
 			!predecessor ||
+			(binding &&
+				(binding.receipt.ino !== pending.identity.ino ||
+					binding.predecessor.dev !== predecessor.dev ||
+					binding.predecessor.ino !== predecessor.ino)) ||
 			path.dirname(path.resolve(parsed.staging)) !== this.#baseDir ||
 			path.dirname(path.resolve(parsed.destination)) !== this.#baseDir
 		)
-			throw new Error("managed_replace_cleanup_receipt_invalid");
-		if (replacementReceiptIsOwned(pending.bytes)) return;
+			throw changed ?? new Error("managed_replace_cleanup_receipt_invalid");
+		if (binding && binding.receipt.dev !== pending.identity.dev) {
+			if (
+				!changed &&
+				pending.bytes.length === pending.identity.size &&
+				this.#recoverRenumberedReplacementCleanupReceipt(receiptPath, binding, pending)
+			)
+				return;
+			throw changed ?? new Error("managed_replace_cleanup_receipt_invalid");
+		}
 		const destination = replacementReceiptPath(this.#baseDir, predecessor, pending.identity);
+		if (changed) {
+			// Never publish from a failed read. Account for the complete receipt
+			// at its canonical name or in its exact retirement slot.
+			if (pending.bytes.length !== pending.identity.size || !replacementReceiptPublisher(pending.bytes))
+				throw changed;
+			let promoted: ManagedFileSnapshot | undefined;
+			try {
+				promoted = captureManagedFileNoFollowBounded(destination, REPLACEMENT_CLEANUP_RECEIPT_MAX_BYTES);
+			} catch (error) {
+				if (!isEnoent(error) && !(error instanceof Error && error.message === "source_changed")) throw changed;
+			}
+			if (promoted && sameReplacementIdentity(promoted.identity, pending.identity)) return;
+			const named = fs.lstatSync(destination, { bigint: true, throwIfNoEntry: false });
+			if (
+				(promoted && promoted.identity.size !== 0) ||
+				!this.#observedReceiptRetirement(
+					{ predecessor, receipt: pending.identity },
+					pending.identity,
+					pending,
+					false,
+					named,
+				)
+			)
+				throw changed;
+			return;
+		}
+		if (replacementReceiptIsOwned(pending.bytes)) return;
 		const outcome = classifyNativePublishOutcome(
 			nativeSessionStorage().renameNoReplacePath(receiptPath, destination),
 		);
@@ -4230,10 +4396,20 @@ export function publishManagedFileNoReplaceSync(
 	root?: ManagedDirectoryRoot,
 	policy: ManagedSessionSecurityPolicy = "default",
 ): ManagedFileSnapshot["identity"] {
+	return publishManagedFileOrReceiptSync(destination, bytes, root, policy);
+}
+
+function publishManagedFileOrReceiptSync(
+	target: string | { parent: string; predecessor: ManagedFileIdentity },
+	bytes: Uint8Array,
+	root: ManagedDirectoryRoot | undefined,
+	policy: ManagedSessionSecurityPolicy,
+): ManagedFileSnapshot["identity"] {
 	if (bytes.byteLength > MANAGED_ARTIFACT_MAX_FILE_BYTES) throw new Error("content_too_large");
-	const parent = path.dirname(destination);
+	const parent = typeof target === "string" ? path.dirname(target) : target.parent;
 	ensureManagedDirectory(parent, root, policy);
-	const staging = path.join(parent, `.${path.basename(destination)}.${randomUUID()}.staging`);
+	const basename = typeof target === "string" ? path.basename(target) : ".gjc-replace-receipt-pending";
+	const staging = path.join(parent, `.${basename}.${randomUUID()}.staging`);
 	let fd: number | undefined;
 	let stagingIdentity: { dev: bigint; ino: bigint } | undefined;
 	let publishedIdentity: ManagedFileSnapshot["identity"] | undefined;
@@ -4256,6 +4432,12 @@ export function publishManagedFileNoReplaceSync(
 		stagingIdentity = { dev: staged.dev, ino: staged.ino };
 		publishedIdentity = identity(staged, createHash("sha256").update(bytes).digest("hex"));
 
+		// A reader can lose the entire payload to a concurrent scrub before its
+		// first read. Bind both identities as soon as the pending name is visible.
+		const destination =
+			typeof target === "string"
+				? target
+				: replacementReceiptPath(parent, target.predecessor, publishedIdentity, "receipt-pending");
 		outcome = classifyNativePublishOutcome(nativeSessionStorage().renameNoReplacePath(staging, destination));
 		if (renameFlagsUnsupported(outcome)) {
 			// See publishManagedFileNoReplace: the staging link outlives this publication
@@ -4400,10 +4582,9 @@ function replaceManagedFileGeneratedSync(
 			const parentIdentity = fs.lstatSync(parent, { bigint: true });
 			if (Number(staged.size) !== generated.size) throw new Error("managed_replace_generated_size_changed");
 			const successor = expectedSuccessor;
-			const receiptStagingPath = path.join(parent, `.gjc-replace-receipt-pending-${randomUUID()}.json`);
 			preserveStaging = true;
-			const publishedReceiptIdentity = publishManagedFileNoReplaceSync(
-				receiptStagingPath,
+			const publishedReceiptIdentity = publishManagedFileOrReceiptSync(
+				{ parent, predecessor: expectedDestination },
 				Buffer.from(
 					JSON.stringify({
 						version: 3,
@@ -4416,6 +4597,12 @@ function replaceManagedFileGeneratedSync(
 				),
 				root,
 				policy,
+			);
+			const receiptStagingPath = replacementReceiptPath(
+				parent,
+				expectedDestination,
+				publishedReceiptIdentity,
+				"receipt-pending",
 			);
 			const receiptPath = replacementReceiptPath(parent, expectedDestination, publishedReceiptIdentity);
 			const receiptPublish = classifyNativePublishOutcome(
