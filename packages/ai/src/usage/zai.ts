@@ -242,6 +242,7 @@ async function fetchZaiUsage(params: UsageFetchParams, ctx: UsageFetchContext): 
 
 export const zaiUsageProvider: UsageProvider = {
 	id: "zai",
+	resolveUsageBaseUrl: params => normalizeZaiBaseUrl(params.baseUrl),
 	fetchUsage: fetchZaiUsage,
 	supports: params => params.provider === "zai" && params.credential.type === "api_key",
 };

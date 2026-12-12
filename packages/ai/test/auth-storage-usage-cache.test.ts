@@ -25,6 +25,7 @@ import {
 } from "../src/auth-storage";
 import type { UsageProvider, UsageReport } from "../src/usage";
 import * as claudeUsage from "../src/usage/claude";
+import { githubCopilotUsageProvider } from "../src/usage/github-copilot";
 
 function anthropicReports(reports: UsageReport[] | null): UsageReport[] {
 	return (reports ?? []).filter(r => r.provider === "anthropic");
@@ -167,6 +168,34 @@ function makeReport(account: string): UsageReport {
 		metadata: { email: account, accountId: `account-${account}` },
 	};
 }
+
+it("checks each bound broker usage row against its GitHub API destination without a model URL", async () => {
+	const rows = [
+		["https://api.github.com", undefined],
+		["https://api.githubcopilot.com", undefined],
+		["https://api.example.org", "example.org"],
+		["https://api.github.com", "example.org"],
+	].map(([origin, enterpriseUrl], index) => {
+		const row = oauthRow(index + 1, `user${index}@example.org`);
+		row.provider = "github-copilot";
+		if (row.credential.type !== "oauth") throw new Error("Expected OAuth fixture");
+		row.credential = { ...row.credential, origin, enterpriseUrl };
+		return row;
+	});
+	const storage = new AuthStorage(makeStore(rows));
+	const probe = vi.spyOn(githubCopilotUsageProvider, "fetchUsage").mockResolvedValue(null);
+	try {
+		await storage.reload();
+		await storage.fetchUsageReports({ provider: "github-copilot" });
+		expect(probe.mock.calls.map(([request]) => [request.credential.accessToken, request.baseUrl]).sort()).toEqual([
+			["oat-1", "https://api.github.com"],
+			["oat-3", "https://api.example.org"],
+		]);
+	} finally {
+		probe.mockRestore();
+		storage.close();
+	}
+});
 
 describe("AuthStorage usage cache: last-good failure fallback", () => {
 	let store: ObservableStore;

@@ -437,6 +437,7 @@ async function fetchClaudeUsage(params: UsageFetchParams, ctx: UsageFetchContext
 
 export const claudeUsageProvider: UsageProvider = {
 	id: "anthropic",
+	resolveUsageBaseUrl: params => normalizeClaudeBaseUrl(params.baseUrl),
 	fetchUsage: fetchClaudeUsage,
 	supports: params => params.provider === "anthropic" && params.credential.type === "oauth",
 };

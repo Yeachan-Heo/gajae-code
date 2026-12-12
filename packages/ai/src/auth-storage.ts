@@ -981,15 +981,12 @@ async function defaultConfigValueResolver(config: string): Promise<string | unde
 interface UsageProviderDescriptor {
 	id: Provider;
 	supports?: UsageProvider["supports"];
-	load: () => Promise<UsageProvider>;
+	load: () => UsageProvider;
 }
 
-function memoizeUsageProvider(loader: () => UsageProvider): () => Promise<UsageProvider> {
-	let promise: Promise<UsageProvider> | undefined;
-	return () => {
-		promise ??= Promise.resolve().then(loader);
-		return promise;
-	};
+function memoizeUsageProvider(loader: () => UsageProvider): () => UsageProvider {
+	let provider: UsageProvider | undefined;
+	return () => (provider ??= loader());
 }
 
 function supportsOAuthUsage(params: UsageFetchParams): boolean {
@@ -1079,7 +1076,8 @@ function resolveDefaultUsageProvider(provider: Provider): UsageProvider | undefi
 	const lazyProvider: UsageProvider = {
 		id: descriptor.id,
 		supports: descriptor.supports,
-		fetchUsage: (params, ctx) => descriptor.load().then(loaded => loaded.fetchUsage(params, ctx)),
+		resolveUsageBaseUrl: params => descriptor.load().resolveUsageBaseUrl?.(params),
+		fetchUsage: async (params, ctx) => descriptor.load().fetchUsage(params, ctx),
 	};
 	DEFAULT_USAGE_PROVIDER_CACHE.set(provider, lazyProvider);
 	return lazyProvider;
@@ -5583,12 +5581,19 @@ export class AuthStorage {
 
 			for (const entry of entries) {
 				const credential = entry.credential;
-				if (!credentialMatchesOrigin(credential, baseUrl)) continue;
 				const request =
 					credential.type === "api_key"
 						? this.#buildUsageRequest(provider, { type: "api_key", apiKey: credential.key }, baseUrl)
 						: this.#buildUsageRequestForOauth(provider, credential, baseUrl);
 				if (providerImpl.supports && !providerImpl.supports(request)) continue;
+				if (credential.origin !== undefined) {
+					// Broker polls have no model URL. Pin the adapter's actual destination before caching or fetching.
+					const destination = providerImpl.resolveUsageBaseUrl
+						? providerImpl.resolveUsageBaseUrl(request)
+						: baseUrl;
+					if (!credentialMatchesOrigin(credential, destination)) continue;
+					request.baseUrl = destination;
+				}
 				requests.push(request);
 			}
 		}
