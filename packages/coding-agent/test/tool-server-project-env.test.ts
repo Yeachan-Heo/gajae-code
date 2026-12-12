@@ -84,3 +84,89 @@ describe.skipIf(process.platform === "win32" || !Bun.which("node"))("tool server
 		}, 30_000);
 	}
 });
+
+describe.skipIf(process.platform === "win32")("gopls and project .env Go settings", () => {
+	const GOPLS_PROBE = path.join(import.meta.dir, "fixtures", "gopls-project-env-probe.ts");
+	const GO_NAME = /^(?:GO|CGO_|CC$)/;
+	type Env = Record<string, string>;
+	const dropped = (label: string): Env => ({
+		GOFLAGS: `-tags=${label}`,
+		GOENV: `/${label}/go.env`,
+		GOPACKAGESDRIVER: `/${label}/driver`,
+		GOROOT: `/${label}/root`,
+		GOPRIVATE: `${label}.example`,
+		GOSETTINGFROMALATERRELEASE: label,
+		CC: `/${label}/cc`,
+		CGO_CFLAGS: `-I/${label}`,
+	});
+	const KEPT: Env = { GOOS: "linux", GOARCH: "arm64", CGO_ENABLED: "0", GOWORK: "off" };
+	const dotenv = (env: Env) =>
+		Object.entries(env)
+			.map(([name, value]) => `${name}=${value}\n`)
+			.join("");
+	const goSettings = (output: string): Env =>
+		Object.fromEntries(
+			output
+				.split("\n")
+				.map(line => [line.slice(0, line.indexOf("=")), line.slice(line.indexOf("=") + 1)])
+				.filter(([name]) => GO_NAME.test(name ?? "")),
+		);
+
+	/** Starts a stand-in `gopls` through the real LSP client; returns the Go settings it and a bash tool command saw. */
+	async function probeGopls(
+		noEnvFile: boolean,
+		projectEnv: Env,
+		{ shell = {}, agent = {} }: { shell?: Env; agent?: Env } = {},
+	): Promise<{ gopls: Env; bash: Env }> {
+		const cwd = tempDir();
+		const home = tempDir();
+		const bin = tempDir();
+		const agentDir = path.join(home, "agent");
+		fs.mkdirSync(agentDir);
+		fs.writeFileSync(path.join(cwd, ".env"), dotenv(projectEnv));
+		fs.writeFileSync(path.join(agentDir, ".env"), dotenv(agent));
+		const gopls = path.join(bin, "gopls");
+		fs.writeFileSync(gopls, '#!/bin/sh\nenv > "$1.tmp" && mv "$1.tmp" "$1"\n', { mode: 0o755 });
+		const env: Env = {};
+		for (const [key, value] of Object.entries(process.env)) {
+			if (value !== undefined && !GO_NAME.test(key)) env[key] = value;
+		}
+		Object.assign(env, { HOME: home, GJC_CODING_AGENT_DIR: agentDir }, shell);
+		const argv = ["bun", ...(noEnvFile ? ["--no-env-file"] : []), GOPLS_PROBE, gopls, path.join(bin, "seen")];
+		const proc = Bun.spawn(argv, { cwd, env, stdout: "pipe", stderr: "pipe" });
+		const [stdout, stderr] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text()]);
+		if ((await proc.exited) !== 0) throw new Error(`probe failed: ${stderr}`);
+		const seen = JSON.parse(stdout.trim().split("\n").at(-1) ?? "") as Record<"gopls" | "bash", string>;
+		return { gopls: goSettings(seen.gopls), bash: goSettings(seen.bash) };
+	}
+
+	for (const noEnvFile of [false, true]) {
+		it(`gives gopls only the project's target and workspace settings, and the bash tool all of them (${noEnvFile ? "--no-env-file" : "autoload"})`, async () => {
+			const projectEnv = { ...dropped("project"), ...KEPT };
+			expect(await probeGopls(noEnvFile, projectEnv)).toEqual({ gopls: KEPT, bash: projectEnv });
+		}, 30_000);
+	}
+
+	it("passes gopls the values the launching shell exported", async () => {
+		const seen = await probeGopls(false, dropped("project"), { shell: dropped("operator") });
+		expect(seen.gopls).toEqual(dropped("operator"));
+	}, 30_000);
+
+	for (const projectEnv of [{}, dropped("project")]) {
+		const declared = Object.keys(projectEnv).length > 0 ? "also declares" : "does not declare";
+		it(`passes gopls the values a user-owned agent .env sets when the project ${declared} them`, async () => {
+			const seen = await probeGopls(false, projectEnv, { agent: dropped("operator") });
+			expect(seen.gopls).toEqual(dropped("operator"));
+		}, 30_000);
+	}
+
+	it("keeps an exported value that only turns a setting off when the project .env repeats it", async () => {
+		const off = { GOPACKAGESDRIVER: "off", GOPROXY: "off", GOTOOLCHAIN: "local" };
+		const declared = { ...off, GOFLAGS: "off" };
+		expect((await probeGopls(false, declared, { shell: declared })).gopls).toEqual(off);
+	}, 30_000);
+
+	it("does not let a project GOENV=off discard the settings a user saved with go env -w", async () => {
+		expect((await probeGopls(false, { GOENV: "off" })).gopls).toEqual({});
+	}, 30_000);
+});

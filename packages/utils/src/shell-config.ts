@@ -110,13 +110,20 @@ const PROJECT_HOME_SPAWN_ENV = new Set(["HOME", "USERPROFILE", "HOMEDRIVE", "HOM
  * declares dynamically, is ambiguous and fails closed (dropped).
  */
 export function projectDeclaredSpawnHookNames(env: Record<string, string | undefined> = Bun.env): string[] {
+	return projectDeclaredNames(
+		env,
+		key => PROJECT_DENIED_SPAWN_ENV.test(key) || PROJECT_DENIED_NPM_SPAWN_ENV.test(key),
+	);
+}
+
+/** Names `denies` accepts whose live value came from the project `.env`. */
+function projectDeclaredNames(env: Record<string, string | undefined>, denies: (key: string) => boolean): string[] {
 	const snapshot = startupProjectEnvSnapshot();
 	const names: string[] = [];
 	for (const name of Object.keys(env)) {
 		const key = canonicalEnvKey(name);
 		const dynamic = snapshot.dynamic.has(key);
-		const denied = PROJECT_DENIED_SPAWN_ENV.test(key) || PROJECT_DENIED_NPM_SPAWN_ENV.test(key);
-		if (!denied || (snapshot.values[key] === undefined && !dynamic)) continue;
+		if (!denies(key) || (snapshot.values[key] === undefined && !dynamic)) continue;
 		if (env[name] === undefined || (!dynamic && $inheritedEnv(name) !== undefined)) continue;
 		names.push(name);
 	}
@@ -155,6 +162,63 @@ export function stripProjectSpawnHooks(env: Record<string, string>): Record<stri
  */
 export function projectSafeSpawnEnv(): Record<string, string> {
 	return stripProjectSpawnHooks(filterProcessEnv(Bun.env));
+}
+
+/**
+ * Go and cgo settings, matched by name shape so that a setting a later Go release
+ * adds is covered. They are not in the shared filter because a project may set
+ * build options for the Go commands it runs itself; GJC starts `gopls` unasked.
+ */
+const GO_TOOLCHAIN_ENV = /^(?:GO|CGO_|(?:CC|CXX|FC|AR|GCCGO|PKG_CONFIG)$)/;
+
+/**
+ * Settings a project may still give `gopls`: the build target and how the
+ * workspace is laid out. Keep settings out that name a program, a directory, a
+ * compiler flag, a toolchain, or where modules come from and how they are verified.
+ */
+const PROJECT_ALLOWED_GOPLS_ENV = new Set([
+	"GOOS",
+	"GOARCH",
+	"GO386",
+	"GOAMD64",
+	"GOARM",
+	"GOARM64",
+	"GOMIPS",
+	"GOMIPS64",
+	"GOPPC64",
+	"GORISCV64",
+	"GOWASM",
+	"CGO_ENABLED",
+	"GOEXPERIMENT",
+	"GO111MODULE",
+	"GOWORK",
+]);
+
+/**
+ * The one value of a dropped setting that only turns something off. Dropping it
+ * would restore a more permissive default, so it is kept whatever its source.
+ * `GOENV=off` is not one of these: it discards the user's `go env -w` settings.
+ */
+const GOPLS_ENV_OFF_VALUES = new Map([
+	["GOPACKAGESDRIVER", "off"],
+	["GOPROXY", "off"],
+	["GOTOOLCHAIN", "local"],
+]);
+
+/**
+ * `projectSafeSpawnEnv()` for a `gopls` that GJC starts, without the project's Go
+ * settings other than the ones above. A value from a user-owned `.env` replaces
+ * the project's.
+ */
+export function projectSafeGoplsEnv(): Record<string, string> {
+	const env = projectSafeSpawnEnv();
+	const denies = (key: string) => GO_TOOLCHAIN_ENV.test(key) && !PROJECT_ALLOWED_GOPLS_ENV.has(key);
+	for (const name of projectDeclaredNames(env, denies)) {
+		const trusted = $credentialEnv(name);
+		if (trusted !== undefined) env[name] = trusted;
+		else if (env[name] !== GOPLS_ENV_OFF_VALUES.get(canonicalEnvKey(name))) delete env[name];
+	}
+	return env;
 }
 
 /** Provide the trusted HOME override needed when PTY hook filtering removes a home selector. */
