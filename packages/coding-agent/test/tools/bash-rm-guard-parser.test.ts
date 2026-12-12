@@ -7,6 +7,19 @@ const options = { home, sessionRoot, cwd: "/tmp", env: { HOME: home }, platform:
 
 describe("recursive deletion preflight (parser only)", () => {
 	it.each([
+		'if false; then export HOME=/tmp/scratch; fi; rm -rf "$HOME"',
+		'if true; then :; else export HOME=/tmp; fi; rm -rf "$HOME"',
+		'export HOME=/tmp | cat; rm -rf "$HOME"',
+		'echo ok | export HOME=/tmp; rm -rf "$HOME"',
+		'P=$(mktemp -d >/dev/null; printf /home/agent); rm -rf "$P"',
+		"find -L /tmp/link -delete",
+		"find -H /tmp/link -delete",
+		"find -files0-from /tmp/roots -delete",
+		'echo "/tmp/safe /home/agent" | xargs rm -rf',
+		"printf '%s' '/tmp/safe /home/agent' | xargs rm -rf",
+		"env -C /home rm -rf agent",
+		"env --chdir /home rm -rf agent",
+		"env --chdir=/home rm -rf agent",
 		'false && HOME=/tmp; rm -rf "$HOME"',
 		'true || export HOME=/tmp; rm -rf "$HOME"',
 		"D=/home/agent*; rm -rf $D",
@@ -26,7 +39,16 @@ describe("recursive deletion preflight (parser only)", () => {
 		expect(checkRecursiveDeletion(command, options).block).toBe(true);
 	});
 
+	it("checks the configured prefix in the same shell as the command", () => {
+		const prefixed = { ...options, prefix: "cd /home/agent &&" };
+		expect(checkRecursiveDeletion("rm -rf *", prefixed).block).toBe(true);
+	});
+
 	it.each([
+		'tmp=$(mktemp -d); rm -rf "$tmp"',
+		"echo '/tmp/one /tmp/two' | xargs rm -rf",
+		"find -P build -delete",
+		"env -C /tmp rm -rf build",
 		'D=/home/agent*; rm -rf "$D"',
 		"find build -exec rm -rf {} +",
 		"echo 'echo ok' | cat | bash",

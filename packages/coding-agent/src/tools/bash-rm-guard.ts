@@ -23,6 +23,8 @@ import * as path from "node:path";
 import { getTrustedHomeDir } from "@gajae-code/utils/dirs";
 
 export interface RecursiveDeleteGuardOptions {
+	/** Prefix applied by executeBash, absent for isolated shells. */
+	prefix?: string;
 	/** Directory the command runs in. */
 	cwd: string;
 	/** Root of the agent session; deleting it is refused. */
@@ -63,6 +65,7 @@ interface Command {
 	redirects: Redirect[];
 	/** Separator that ends this command: `;`, `&&`, `||`, `|`, `&`, `;;`, newline, `(` or `)`. */
 	next: string;
+	inSubshell: boolean;
 }
 
 /** One possible result of expanding a word. */
@@ -143,6 +146,7 @@ const STDIN_REDIRECTS = new Set(["<<<", "<<", "<<-"]);
 class Parser {
 	#index = 0;
 	readonly #commands: Command[] = [];
+	#subshellDepth = 0;
 	#words: Word[] = [];
 	#redirects: Redirect[] = [];
 	#parts: Part[] = [];
@@ -244,8 +248,15 @@ class Parser {
 		this.#endWord();
 		this.#pendingRedirect = undefined;
 		if (this.#words.length > 0 || this.#redirects.length > 0) {
-			this.#commands.push({ words: this.#words, redirects: this.#redirects, next });
+			this.#commands.push({
+				words: this.#words,
+				redirects: this.#redirects,
+				next,
+				inSubshell: this.#subshellDepth > 0,
+			});
 		}
+		if (next === "(") this.#subshellDepth++;
+		if (next === ")" && this.#subshellDepth) this.#subshellDepth--;
 		this.#words = [];
 		this.#redirects = [];
 	}
@@ -663,7 +674,7 @@ function assignmentOf(word: Word): { name: string; append: boolean; value: Word 
 
 function assignedValue(value: Word, state: State, ctx: Context): Expansion[] {
 	const [single] = value.parts;
-	if (value.parts.length === 1 && single?.kind === "sub" && /^\s*mktemp(\s|$)/u.test(single.body)) {
+	if (value.parts.length === 1 && single?.kind === "sub" && /^mktemp(?:[ \t]+-d)?$/u.test(single.body.trim())) {
 		return [{ ...unknown(), temp: true }];
 	}
 	if (value.parts.length === 0) return [literal("")];
@@ -843,7 +854,7 @@ function findDeleteOperands(args: Word[], state: State, ctx: Context): Expansion
 		while (end < texts.length && texts[end] !== ";" && !(texts[end] === "+" && texts[end - 1] === "{}")) end += 1;
 		const action = unwrapWords(args.slice(index + 1, end), state, ctx);
 		index = end;
-		if (action.splitString) return [unknown()];
+		if (action.splitString || action.chdirs.length) return [unknown()];
 		const [program, ...rest] = action.words;
 		const name = textOf(program, state, ctx);
 		if (name !== undefined && executable(name, ctx) !== "rm") continue;
@@ -861,10 +872,14 @@ function findDeleteOperands(args: Word[], state: State, ctx: Context): Expansion
 }
 
 function startPaths(args: Word[], state: State, ctx: Context): Expansion[] {
+	// Unlike rm, find may dereference the final link or read entirely external roots.
+	if (args.some(arg => ["-L", "-H", "-follow", "-files0-from"].includes(textOf(arg, state, ctx) ?? ""))) {
+		return [unknown()];
+	}
 	const starts: Expansion[] = [];
 	for (let index = 0; index < args.length; index += 1) {
 		const text = textOf(args[index], state, ctx);
-		if (text !== undefined && ["-H", "-L", "-P"].includes(text)) continue;
+		if (text === "-P") continue;
 		if (text !== undefined && OPTIONS_WITH_ARGUMENT.find!.has(text)) {
 			index += 1;
 			continue;
@@ -890,20 +905,20 @@ function producer(simple: Simple, state: State, ctx: Context): { base: string; a
 
 /** Words a command reads on standard input, when the guard can see them. */
 function stdinWords(simple: Simple, state: State, ctx: Context): Expansion[] | undefined {
-	const input = stdinRedirect(simple.command);
-	if (input?.target) {
-		return expandWord(input.target, state, ctx).flatMap(expansion =>
-			expansion.text === undefined ? [unknown()] : expansion.text.split(/\s+/u).filter(Boolean).map(literal),
-		);
-	}
 	const source = producer(simple, state, ctx);
-	if (source?.base === "echo" || source?.base === "printf") {
-		return source.args
-			.filter(arg => !/^-[neE]+$/u.test(textOf(arg, state, ctx) ?? ""))
-			.flatMap(arg => expandWord(arg, state, ctx));
+	if (!stdinRedirect(simple.command) && (source?.base === "find" || source?.base === "fd")) {
+		return startPaths(source.args, state, ctx);
 	}
-	if (source?.base === "find" || source?.base === "fd") return startPaths(source.args, state, ctx);
-	return undefined;
+	// xargs parses emitted text, not the producer's shell words. Refuse quoting
+	// and escaping rather than guessing where those item boundaries fall.
+	const output = stdinScripts(simple, state, ctx);
+	if (!output || output.some(text => text.includes(UNKNOWN) || /['"\\]/u.test(text))) return undefined;
+	return output.flatMap(text =>
+		text
+			.split(/[ \t\n]+/u)
+			.filter(Boolean)
+			.map(literal),
+	);
 }
 
 /** Script text a shell reading standard input would run, when the guard can see it. */
@@ -936,7 +951,8 @@ function unwrapWords(
 	words: Word[],
 	state: State,
 	ctx: Context,
-): { words: Word[]; splitString?: { script: string; rest: Word[] } } {
+): { words: Word[]; chdirs: (string | undefined)[]; splitString?: { script: string; rest: Word[] } } {
+	const chdirs: (string | undefined)[] = [];
 	let index = 0;
 	while (index < words.length) {
 		const word = words[index]!;
@@ -958,6 +974,14 @@ function unwrapWords(
 			if (option === undefined || !option.startsWith("-") || option === "-") break;
 			index += 1;
 			if (option === "--") break;
+			if (name === "env" && (option.startsWith("-C") || option === "--chdir" || option.startsWith("--chdir="))) {
+				const dir =
+					option === "-C" || option === "--chdir"
+						? textOf(words[index++], state, ctx)
+						: option.slice(option.startsWith("-C") ? 2 : "--chdir=".length);
+				chdirs.push(dir);
+				continue;
+			}
 			if (name === "env" && (/^-[^-]*S/u.test(option) || option.startsWith("--split-string"))) {
 				// `env -S 'cmd args'` splits the string into the command it runs.
 				const inline = option.startsWith("--split-string=")
@@ -967,14 +991,14 @@ function unwrapWords(
 						: undefined;
 				const script =
 					inline ?? (index < words.length ? expandWord(words[index++]!, state, ctx)[0]?.script : undefined);
-				return { words: [], splitString: { script: script ?? UNKNOWN, rest: words.slice(index) } };
+				return { words: [], chdirs, splitString: { script: script ?? UNKNOWN, rest: words.slice(index) } };
 			}
 			if (withArgument?.has(option)) index += 1;
 		}
 		// `timeout DURATION command ...`
 		if (name === "timeout") index += 1;
 	}
-	return { words: words.slice(index) };
+	return { words: words.slice(index), chdirs };
 }
 
 /** Joins words into the script `eval` or `env -S` would run, once per expansion. */
@@ -1016,6 +1040,13 @@ function checkOperands(operands: Expansion[] | undefined, state: State, ctx: Con
 
 function checkSimple(simple: Simple, state: State, ctx: Context, depth: number): string | undefined {
 	const unwrapped = unwrapWords(simple.command.words, state, ctx);
+	if (unwrapped.chdirs.length) {
+		state = cloneState(state);
+		for (const dir of unwrapped.chdirs) {
+			if (!dir || /[*?[]/u.test(dir)) state.cwdUnknown = true;
+			else state.cwds = state.cwds.flatMap(cwd => canonical(ctx.pathApi.resolve(cwd, toHostPath(dir, ctx)), ctx));
+		}
+	}
 	if (unwrapped.splitString) {
 		const { script, rest } = unwrapped.splitString;
 		return checkNested(
@@ -1073,7 +1104,8 @@ function checkSimple(simple: Simple, state: State, ctx: Context, depth: number):
 			}
 			if (OPTIONS_WITH_ARGUMENT.xargs!.has(text)) index += 1;
 		}
-		const [innerName, ...innerArgs] = unwrapWords(args.slice(index), state, ctx).words;
+		const innerCommand = unwrapWords(args.slice(index), state, ctx);
+		const [innerName, ...innerArgs] = innerCommand.words;
 		const inner = textOf(innerName, state, ctx);
 		const innerBase = inner === undefined ? undefined : executable(inner, ctx);
 		const fixed =
@@ -1083,6 +1115,14 @@ function checkSimple(simple: Simple, state: State, ctx: Context, depth: number):
 					? findDeleteOperands(innerArgs, state, ctx)
 					: undefined;
 		if (!fixed) return undefined;
+		if (
+			innerCommand.chdirs.length ||
+			args
+				.slice(0, index)
+				.some(arg => /^(?:-[0adI]|--(?:null|delimiter|arg-file|replace))/u.test(textOf(arg, state, ctx) ?? ""))
+		) {
+			return refusal("the xargs input mode or working directory cannot be checked");
+		}
 		const input = stdinWords(simple, state, ctx);
 		if (!input) return refusal("its targets come from input that cannot be checked before the command runs");
 		return checkOperands([...fixed, ...input], state, ctx);
@@ -1182,7 +1222,11 @@ function checkScript(script: string, state: State, ctx: Context, depth: number):
 		return /\brm\b|-delete\b/u.test(script) ? refusal("the command is nested too deeply to check") : undefined;
 	}
 	let previous: Simple | undefined;
+	let conditionalDepth = 0;
 	for (const command of new Parser(script).parse()) {
+		const keyword = textOf(command.words[0], state, ctx);
+		if (keyword === "if") conditionalDepth++;
+		if (keyword === "fi" && conditionalDepth) conditionalDepth--;
 		const words = [
 			...command.words,
 			...command.redirects.flatMap(redirect => (redirect.target ? [redirect.target] : [])),
@@ -1195,7 +1239,14 @@ function checkScript(script: string, state: State, ctx: Context, depth: number):
 		const problem = checkSimple(simple, state, ctx, depth);
 		if (problem) return problem;
 		// A skipped branch must not replace a known protected value with a safe one.
-		const before = separator === "&&" || separator === "||" ? cloneState(state) : undefined;
+		const uncertain =
+			conditionalDepth > 0 ||
+			command.inSubshell ||
+			command.next === "|" ||
+			separator === "|" ||
+			separator === "&&" ||
+			separator === "||";
+		const before = uncertain ? cloneState(state) : undefined;
 		applyEffects(simple, state, ctx);
 		if (before) {
 			for (const [name, values] of state.vars) {
@@ -1236,6 +1287,11 @@ export function checkRecursiveDeletion(
 	const env = { ...(options.env ?? process.env), PWD: undefined };
 	const state: State = { vars: new Map(), env, cwds: canonical(cwd, ctx), pendingCwds: [], cwdUnknown: false };
 	// The marker stands only for unknown text the guard itself inserts.
-	const reason = checkScript(command.replaceAll(UNKNOWN, ""), state, ctx, 0);
-	return reason ? { block: true, reason } : { block: false };
+	// PTY paths may execute the raw command; also check the executor's prefixed form.
+	const scripts = options.prefix ? [command, `${options.prefix} ${command}`] : [command];
+	for (const script of scripts) {
+		const reason = checkScript(script.replaceAll(UNKNOWN, ""), options.prefix ? cloneState(state) : state, ctx, 0);
+		if (reason) return { block: true, reason };
+	}
+	return { block: false };
 }

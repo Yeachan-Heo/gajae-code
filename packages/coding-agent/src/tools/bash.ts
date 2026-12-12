@@ -1580,9 +1580,10 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		// directory, the session root, or a parent of the working directory.
 		// Variables expand from the environment the command will run with.
 		const inheritedEnv = projectSafeSpawnEnv();
+		const shellConfig = this.session.settings.getShellConfig();
 		const guardEnv: Record<string, string | undefined> = {
 			...inheritedEnv,
-			...stripProjectSpawnHooks({ ...this.session.settings.getShellConfig().env }),
+			...stripProjectSpawnHooks({ ...shellConfig.env }),
 		};
 		// Match executeBash: inherited lifecycle markers are scrubbed, and the
 		// native command overlay applies explicit values after inherited unsets.
@@ -1590,6 +1591,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		for (const name of unsetEnv) delete guardEnv[name];
 		Object.assign(guardEnv, NON_INTERACTIVE_ENV, resolvedEnv);
 		const recursiveDeletion = checkRecursiveDeletion(command, {
+			prefix: this.#isolateRestrictedShell() || directMasterSpawn ? undefined : shellConfig.prefix,
 			cwd: commandCwd,
 			sessionRoot: this.session.cwd,
 			home: getTrustedHomeDir(),
