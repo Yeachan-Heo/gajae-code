@@ -1601,6 +1601,18 @@ export interface ResolveCliModelResult {
 	error: string | undefined;
 }
 
+/** Static provider policy only. The preflight registry's empty auth store cannot prove missing credentials. */
+export function cliModelAvailability(
+	provider: string,
+	registry: Pick<ModelRegistry, "isKnownProvider">,
+	settings: Pick<Settings, "get">,
+): "provider_not_configured" | "auth_unknown" {
+	if (!registry.isKnownProvider(provider) || settings.get("disabledProviders").includes(provider)) {
+		return "provider_not_configured";
+	}
+	return "auth_unknown";
+}
+
 /** Explain matching without changing the CLI resolver's deterministic selection. */
 export function cliModelMatchEvidence(
 	selector: string,

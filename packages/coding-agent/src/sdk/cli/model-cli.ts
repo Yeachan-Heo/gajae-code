@@ -14,7 +14,12 @@ import { PublicHelpError, renderPublicCommandHelp } from "../../cli/public-comma
 import { resolveModelProfileName } from "../../config/model-profile-contract";
 import { resolveProfileBindings } from "../../config/model-profiles";
 import { ModelRegistry } from "../../config/model-registry";
-import { cliModelMatchEvidence, resolveCliModel, resolveSelector } from "../../config/model-resolver";
+import {
+	cliModelAvailability,
+	cliModelMatchEvidence,
+	resolveCliModel,
+	resolveSelector,
+} from "../../config/model-resolver";
 import { normalizeModelSelectorValue } from "../../config/model-selector-value";
 import { Settings } from "../../config/settings";
 
@@ -138,6 +143,7 @@ export async function runSdkModelCli(argv: readonly string[]): Promise<void> {
 				emit({
 					status: "unverified",
 					reason: "ranking_depends_on_credential_provenance",
+					availability: "auth_unknown",
 					message:
 						"Equivalent provider ranking depends on credential provenance from a configured auth source. Supply an explicit provider/model selector or validate through session startup.",
 					...evidence,
@@ -152,7 +158,7 @@ export async function runSdkModelCli(argv: readonly string[]): Promise<void> {
 				thinking_level: result.thinkingLevel,
 				profile: profileName,
 				...evidence,
-				availability: "not_checked",
+				availability: cliModelAvailability(result.model.provider, registry, settings),
 			});
 		} finally {
 			await registry?.dispose();

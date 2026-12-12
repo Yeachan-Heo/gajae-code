@@ -6,6 +6,7 @@ import * as path from "node:path";
 import { closeModelCache, writeModelCache } from "../src/model-cache";
 import { openModelCacheSnapshot } from "../src/model-cache-snapshot";
 import { getBundledModel } from "../src/models";
+import { checkpointModelCacheFixture } from "./model-cache-fixture";
 
 let directory: string;
 let dbPath: string;
@@ -37,7 +38,8 @@ function fixture(): void {
 		"provenance",
 		"ua",
 	);
-	closeModelCache(dbPath);
+	expect(closeModelCache(dbPath)).toBe(true);
+	checkpointModelCacheFixture(dbPath);
 }
 
 describe("offline model cache snapshots", () => {
@@ -87,7 +89,8 @@ describe("offline model cache snapshots", () => {
 		fixture();
 		const db = new Database(dbPath);
 		db.run("UPDATE model_cache SET version = 5");
-		db.close();
+		db.close(true);
+		checkpointModelCacheFixture(dbPath);
 		const before = await contents();
 		expect(await openModelCacheSnapshot(dbPath)).toEqual({ status: "unavailable", reason: "invalid_schema" });
 		expect(await contents()).toEqual(before);
@@ -142,8 +145,9 @@ describe("offline model cache snapshots", () => {
 				try {
 					writer.run("UPDATE model_cache SET updated_at = 3000");
 				} finally {
-					writer.close();
+					writer.close(true);
 				}
+				checkpointModelCacheFixture(dbPath);
 			}
 			return Reflect.apply(originalFile, Bun, [filePath, options]);
 		});

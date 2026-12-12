@@ -4,6 +4,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { AuthStorage, closeModelCache, readModelCache, SqliteAuthCredentialStore } from "@gajae-code/ai/core";
+import { checkpointModelCacheFixture } from "../../ai/test/model-cache-fixture";
 import { ModelRegistry } from "../src/config/model-registry";
 import { resolveCliModel } from "../src/config/model-resolver";
 import { Settings } from "../src/config/settings";
@@ -57,7 +58,8 @@ async function fixture(available: boolean, action: (home: string) => Promise<voi
 		if (available) {
 			const db = path.join(home, "agent/models.db");
 			readModelCache("openai", 1000, Date.now, db);
-			closeModelCache(db);
+			expect(closeModelCache(db)).toBe(true);
+			checkpointModelCacheFixture(db);
 		}
 		await action(home);
 	} finally {
@@ -77,6 +79,7 @@ test("canonical, alias, qualified and fuzzy selectors resolve without writing HO
 			expect(value.provider).toEqual(expect.any(String));
 			expect(value.candidates).toContainEqual({ provider: value.provider, model: value.model });
 			if (selector === "openai/gpt-4o") {
+				expect(value.availability).toBe("auth_unknown");
 				expect(value.provider).toBe("openai");
 				expect(value.model).toBe("gpt-4o");
 				expect(value.fuzzy).toBe(false);
@@ -206,6 +209,19 @@ test("fresh HOME alias choice matches the unchanged session model resolver", asy
 	});
 });
 
+test("a disabled provider remains semantically resolvable but is not configured for use", async () => {
+	await fixture(true, async home => {
+		await Bun.write(path.join(home, "agent/config.yml"), "disabledProviders: [openai]\n");
+		const before = await snapshot(home);
+		const { code, value } = await run(home, ["openai/gpt-4o"]);
+		expect(code).toBe(0);
+		expect(value.status).toBe("resolved");
+		expect(value.provider).toBe("openai");
+		expect(value.availability).toBe("provider_not_configured");
+		expect(await snapshot(home)).toEqual(before);
+	});
+});
+
 for (const source of ["local", "remote"])
 	test(`${source} auth source defers multi-provider ranking without opening credentials`, async () => {
 		await fixture(false, async home => {
@@ -221,10 +237,13 @@ for (const source of ["local", "remote"])
 			expect(result.code).toBe(0);
 			expect(result.value.status).toBe("unverified");
 			expect(result.value.reason).toBe("ranking_depends_on_credential_provenance");
+			expect(result.value.availability).toBe("auth_unknown");
 			expect(result.value.candidates.length).toBeGreaterThan(1);
 			const qualified = await run(home, ["openai/gpt-4o"]);
 			expect(qualified.value.status).toBe("resolved");
 			expect(qualified.value.model).toBe("gpt-4o");
+			expect(qualified.value.availability).toBe("auth_unknown");
+			expect(JSON.stringify([result.value, qualified.value])).not.toContain("must-not-be-sent");
 			expect(await snapshot(home)).toEqual(before);
 		});
 	});

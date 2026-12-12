@@ -28,7 +28,15 @@ Successful JSON has `schema: "gjc.sdk.model-resolve"`, `version: 1`, `ok: true` 
 `provider`, `model`, `canonical`, optional `thinking_level` and `profile`, and
 `fuzzy`, `multiple`, and `candidates` (provider/model pairs). Fuzzy or multiple
 matches preserve the session resolver's deterministic selection, not an ambiguity
-error. `availability: "not_checked"` explicitly excludes credential eligibility.
+error. `resolved` confirms a semantic match, **not** readiness to send a turn.
+Check `availability` separately:
+
+- `provider_not_configured`: the matched provider is disabled in `disabledProviders`
+  or not registered in the static registry. Enable or configure it before use.
+- `auth_unknown`: preflight cannot establish credential eligibility. Validate through
+  normal session startup. This applies even without a local auth database: an empty
+  in-memory store is not proof of missing credentials. No `auth_missing` result is
+  emitted without authoritative evidence of absence.
 
 Unknown selectors fail with exit 1 and the ordinary `gjc.command-error` version 1
 envelope (`error.code: "unknown_selector"`) only when the cache source is available.
@@ -39,13 +47,13 @@ and an actionable `message`; this is **not** confirmation that the selector is v
 Invalid registries, credential-dependent profile fallback chains, and unqualified
 profile defaults whose equivalent provider choice depends on credentials also
 return `unverified`. Supply an explicit provider/model selector for semantic-only
-preflight. Usage errors exit 2. No authentication availability codes are provided
-by this slice.
+preflight. Usage errors exit 2.
 
 Canonical/alias ranking can itself depend on stored API-key versus OAuth provenance.
 When several provider candidates exist and an auth database or remote broker is
 configured, the command reports `status: "unverified"`,
-`reason: "ranking_depends_on_credential_provenance"`, and the candidates. It checks
+`reason: "ranking_depends_on_credential_provenance"`, `availability: "auth_unknown"`,
+and the candidates. It checks
 only auth-store path existence and broker configuration; it never opens the store
 or calls the broker. Qualified selectors remain semantically resolvable. A fresh
 HOME without an auth source uses the same deterministic resolver as session startup.
