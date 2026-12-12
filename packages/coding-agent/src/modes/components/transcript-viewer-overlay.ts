@@ -54,6 +54,18 @@ export type TranscriptViewerOverlayOptions = {
 
 type RenderedEntry = { lineStart: number; lineCount: number };
 
+export type TranscriptViewState = {
+	selectedEntryId?: string;
+	selectedIndex: number;
+	scrollOffset: number;
+	scrollAnchorId?: string;
+	scrollAnchorOffset: number;
+	expandedEntryIds: readonly string[];
+	rawEntryIds: readonly string[];
+	fullscreen: boolean;
+	followingTail: boolean;
+};
+
 export const __transcriptViewerPerfCounters = {
 	enabled: false,
 	layoutCacheHits: 0,
@@ -115,6 +127,49 @@ export class TranscriptViewerOverlay extends Container {
 	}
 	get isFullscreen(): boolean {
 		return this.#fullscreen;
+	}
+	get followingTail(): boolean {
+		return this.#followTailActive;
+	}
+	captureView(): TranscriptViewState {
+		const anchorIndex = this.#renderedEntries.findIndex(
+			entry => this.#scrollOffset >= entry.lineStart && this.#scrollOffset < entry.lineStart + entry.lineCount,
+		);
+		const anchor = this.#renderedEntries[anchorIndex];
+		return {
+			selectedEntryId: this.selectedEntryId,
+			selectedIndex: this.#selected,
+			scrollOffset: this.#scrollOffset,
+			scrollAnchorId: anchor ? this.#entries[this.#fullscreen ? this.#selected : anchorIndex]?.id : undefined,
+			scrollAnchorOffset: anchor ? this.#scrollOffset - anchor.lineStart : 0,
+			expandedEntryIds: [...this.#expanded],
+			rawEntryIds: [...this.#raw],
+			fullscreen: this.#fullscreen,
+			followingTail: this.#followTailActive,
+		};
+	}
+	/** Restore a target's view after refresh() has loaded that target's entries. */
+	restoreView(state: TranscriptViewState): void {
+		const selectedIndex = this.#entries.findIndex(entry => entry.id === state.selectedEntryId);
+		this.#selected =
+			selectedIndex >= 0 ? selectedIndex : Math.max(0, Math.min(state.selectedIndex, this.#entries.length - 1));
+		this.#expanded = new Set(state.expandedEntryIds);
+		this.#raw = new Set(state.rawEntryIds);
+		this.#fullscreen = state.fullscreen;
+		this.#followTailActive = state.followingTail;
+		this.#followTailPending = state.followingTail;
+		this.#skipFollowTailOnce = false;
+		if (state.followingTail) this.#selected = Math.max(0, this.#entries.length - 1);
+		this.#rebuild();
+		const anchorIndex = this.#entries.findIndex(entry => entry.id === state.scrollAnchorId);
+		const anchor =
+			anchorIndex >= 0 && (!this.#fullscreen || anchorIndex === this.#selected)
+				? this.#renderedEntries[this.#fullscreen ? 0 : anchorIndex]
+				: undefined;
+		this.#scrollOffset = anchor
+			? anchor.lineStart + Math.max(0, Math.min(state.scrollAnchorOffset, anchor.lineCount - 1))
+			: state.scrollOffset;
+		this.#requestRender();
 	}
 	refresh(identityMap?: ReadonlyMap<string, string>, preserveLayoutCache = false): void {
 		if (__transcriptViewerPerfCounters.enabled) __transcriptViewerPerfCounters.refreshRuns++;

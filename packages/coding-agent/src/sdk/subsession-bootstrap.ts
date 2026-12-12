@@ -73,6 +73,9 @@ export function bindSessionSubsessions(session: AgentSession, options: Bootstrap
 		cancel: service.cancel.bind(service),
 		list: service.list.bind(service),
 		roster: service.roster.bind(service),
+		focusRoster: service.focusRoster.bind(service),
+		assertFocus: service.assertFocus.bind(service),
+		subscribeFocus: service.subscribeFocus.bind(service),
 		onRosterChange: service.onRosterChange.bind(service),
 	});
 	const cleanup = async () => {

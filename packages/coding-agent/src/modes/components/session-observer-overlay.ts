@@ -5,10 +5,11 @@ import { Input, matchesKey, truncateToWidth } from "@gajae-code/tui";
 import { formatDuration, formatNumber, sanitizeText } from "@gajae-code/utils";
 import type { AsyncJobManager } from "../../async/job-manager";
 import type { KeyId } from "../../config/keybindings";
-import type { HostedSessionSummary } from "../../sdk/subsession-service";
+import type { HostedFocusTarget, HostedSessionSummary } from "../../sdk/subsession-service";
 import { isSilentAbort } from "../../session/messages";
 import type { FileEntry, SessionMessageEntry } from "../../session/session-manager";
 import { parseSessionEntries } from "../../session/session-manager";
+import { type FocusService, HostedFocus } from "../hosted-focus";
 import type { ObservableSession, SessionObserverRegistry } from "../session-observer-registry";
 import { theme } from "../theme/theme";
 import {
@@ -16,8 +17,16 @@ import {
 	composeToolText,
 	createToolTranscriptRenderDescriptor,
 } from "./tool-transcript-format";
-import { type TranscriptViewerEntry, TranscriptViewerOverlay } from "./transcript-viewer-overlay";
+import {
+	type TranscriptViewerEntry,
+	TranscriptViewerOverlay,
+	type TranscriptViewState,
+} from "./transcript-viewer-overlay";
 
+type HostedRow = HostedSessionSummary | HostedFocusTarget;
+function hostedKey(child: HostedRow) {
+	return `GJC:${"handle" in child ? child.handle : child.sessionId}`;
+}
 const FATAL_UTF8_DECODER = new TextDecoder("utf-8", { fatal: true });
 
 /**
@@ -117,7 +126,13 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 	#onDone: () => void;
 	#observeKeys: readonly KeyId[];
 	#selectedKey?: string;
-	#hosted?: () => readonly HostedSessionSummary[];
+	#hosted?: () => readonly HostedRow[];
+	#service?: FocusService;
+	#detail?: HostedFocus;
+	#views = new Map<string, TranscriptViewState>();
+	#newOutput = false;
+	#disposed = false;
+	#recipient?: HostedFocus;
 	#drafts = new Map<string, string>();
 	#cache?: ObserverCache;
 	#rosterKey?: string;
@@ -133,7 +148,8 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 		onDone: () => void,
 		observeKeys: KeyId[],
 		options: {
-			hosted?: () => readonly HostedSessionSummary[];
+			hosted?: () => readonly HostedRow[];
+			service?: FocusService;
 			intervene?: (id: string, text: string) => Promise<void>;
 			requestRender?: () => void;
 		} = {},
@@ -154,6 +170,9 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 			getHeaderLines: () => (box.component ? box.component.#headerLines() : []),
 			getFooterLines: () => (box.component ? box.component.#footerLines() : []),
 			get footerControls() {
+				const detail = box.component ? box.component.#detail : undefined;
+				if (detail)
+					return `${detail.running ? "i:steer  " : ""}Esc:roster  G:follow  [/]:sessions  j/k:select  Enter:expand`;
 				const canSteer = box.component
 					? box.component.#intervene && box.component.#task()?.status === "active"
 					: false;
@@ -163,12 +182,14 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 		box.component = this;
 		this.#registry = registry;
 		this.#hosted = options.hosted;
+		this.#service = options.service;
 		this.#onDone = onDone;
 		this.#observeKeys = observeKeys;
 		this.#intervene = options.intervene;
 		this.#requestRender = options.requestRender ?? (() => {});
 		this.#composer.onEscape = () => {
 			this.#composing = false;
+			this.#recipient = undefined;
 			this.#requestRender();
 		};
 		this.#composer.onSubmit = text => {
@@ -186,7 +207,7 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 		}));
 		for (const child of this.#hosted?.() ?? [])
 			rows.push({
-				key: `GJC:${child.sessionId}`,
+				key: hostedKey(child),
 				text: `[GJC] [${child.hostState}] ${child.label} (${child.sessionId})`,
 			});
 		return rows;
@@ -206,24 +227,58 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 			this.#onDone();
 			return;
 		}
-		if (this.#selectedKey) this.#drafts.set(this.#selectedKey, this.#composer.getValue());
+		this.#rosterKey = undefined;
+		if (this.#selectedKey === key) return;
+		if (this.#selectedKey) {
+			this.#drafts.set(this.#selectedKey, this.#composer.getValue());
+			this.#views.set(this.#selectedKey, this.captureView());
+		}
+		this.#detail?.dispose();
+		this.#detail = undefined;
+		this.#newOutput = false;
 		this.#selectedKey = key;
 		this.#composer.setValue(this.#drafts.get(key) ?? "");
-		this.#rosterKey = undefined;
+
 		this.#notice = "";
 		this.#cache = undefined;
 		this.resetSourceState();
 		this.#refreshCurrentSource();
+		const view = this.#views.get(key);
+		if (view && !this.#detail) this.restoreView(view);
+	}
+	dispose() {
+		this.#disposed = true;
+		this.#detail?.dispose();
+	}
+	#child() {
+		return this.#hosted?.().find(row => hostedKey(row) === this.#selectedKey);
+	}
+	#assertRecipient(detail: HostedFocus) {
+		if (this.#disposed || this.#detail !== detail || this.#child()?.hostState !== "open" || !detail.running)
+			throw new Error("Child or run unavailable; draft retained.");
+		detail.service.assertFocus(detail.target);
 	}
 	async #send(text: string): Promise<void> {
 		const task = this.#task();
-		if (task?.status !== "active" || !text.trim() || this.#sending) return;
-		const id = task.id;
+		const recipient = this.#recipient;
+		if (!text.trim() || this.#sending) return;
 		this.#sending = true;
+		this.#notice = "Sending… Navigation locked";
+		this.#requestRender();
 		try {
-			if (!this.#intervene) throw new Error("Steering is unavailable in this session.");
-			await this.#intervene(id, text);
-			this.#notice = `Steer queued for ${id}; takes effect at its next steering boundary.`;
+			if (recipient) {
+				this.#assertRecipient(recipient);
+				const { target } = recipient;
+				const status = await recipient.steer(text);
+				this.#assertRecipient(recipient);
+				this.#notice = `Steer ${status} for ${target.sessionId}${status === "queued" ? "; takes effect at its next steering boundary." : "."}`;
+			} else {
+				if (!this.#intervene || task?.status !== "active")
+					throw new Error("Steering is unavailable in this session.");
+				await this.#intervene(task.id, text);
+				this.#notice = `Steer queued for ${task.id}; takes effect at its next steering boundary.`;
+			}
+			this.#recipient = undefined;
 			this.#composer.setValue("");
 			this.#composing = false;
 		} catch (error) {
@@ -241,15 +296,15 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 			const selected = sessions.findIndex(row => row.key === this.#rosterKey);
 			const start = Math.max(0, selected - 7);
 			return [
-				line(`Sessions [${sessions.filter(row => row.key !== "main").length}] — Enter:focus  Esc:back`),
+				line(`Sessions [${sessions.filter(row => row.key !== "main").length}] — Enter:focus  Esc:main`),
 				...sessions
 					.slice(start, start + 15)
 					.map((row, index) => line(`${index + start === selected ? ">" : " "} ${row.text}`)),
 				line(selected < 0 ? "Selection unavailable" : `${selected + 1}/${sessions.length} rows`),
 			];
 		}
-		if (this.#selectedKey?.startsWith("GJC:")) {
-			const child = this.#hosted?.().find(row => `GJC:${row.sessionId}` === this.#selectedKey);
+		if (this.#selectedKey?.startsWith("GJC:") && !this.#detail) {
+			const child = this.#child();
 			return [
 				child
 					? `[GJC] [${child.hostState}] ${child.label} (${child.sessionId})`
@@ -262,9 +317,13 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 		}
 		const lines = super.render(width);
 		const footer: string[] = [];
-		if (this.#notice) footer.push(truncateToWidth(sanitizeText(this.#notice), width));
+		if (this.#notice) footer.push(line(this.#notice));
 		if (this.#composing) {
-			footer.push(line(`Steer ${this.#task()?.id} — Enter:send  Esc:cancel`));
+			footer.push(
+				line(
+					`Steer ${this.#recipient ? `${this.#recipient.target.sessionId} · GJC` : this.#task()?.id} — Enter:send  Esc:cancel`,
+				),
+			);
 			this.#composer.focused = true;
 			footer.push(...this.#composer.render(width));
 		}
@@ -272,13 +331,49 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 	}
 
 	refreshFromRegistry(): void {
-		if (this.#composing && !this.#sending && this.#task()?.status !== "active") {
+		if (this.#composing && !this.#recipient && !this.#sending && this.#task()?.status !== "active") {
 			this.#composing = false;
 			this.#notice = "Steer unavailable; draft retained.";
 		}
 		this.#refreshCurrentSource();
 	}
 	#refreshCurrentSource(): void {
+		const child = this.#child();
+		if (this.#detail) {
+			if (
+				child &&
+				"handle" in child &&
+				child.hostState === "open" &&
+				child.turn.clientRef === this.#detail.target.turn.clientRef
+			)
+				return;
+			this.#detail.dispose();
+			this.#detail.running = false;
+			this.#detail.status = "Child or run unavailable";
+			this.#notice = "Child or run unavailable; draft retained.";
+			if (!this.#sending) {
+				this.#composing = false;
+				this.#recipient = undefined;
+			}
+			if (child?.hostState !== "open" || this.#sending) return;
+		}
+		if (child && "handle" in child && child.hostState === "open" && this.#service) {
+			const view = this.#views.get(hostedKey(child));
+			let restored = false;
+			this.refresh();
+			this.#detail = new HostedFocus(this.#service, child, output => {
+				if (output && !this.followingTail) this.#newOutput = true;
+				this.refresh();
+				if (view && !restored && this.#detail?.messages.length) {
+					this.restoreView(view);
+					restored = true;
+				}
+				this.#requestRender();
+			});
+			this.#detail.start();
+			return;
+		}
+
 		const session = this.#task();
 		if (!session?.sessionFile) {
 			this.#clearSource();
@@ -296,7 +391,7 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 		if (this.#rosterKey !== undefined) {
 			const sessions = this.#rows();
 			const index = sessions.findIndex(row => row.key === this.#rosterKey);
-			if (matchesKey(keyData, "escape")) this.#rosterKey = undefined;
+			if (matchesKey(keyData, "escape")) this.#onDone();
 			else if (matchesKey(keyData, "enter")) this.#focus(this.#rosterKey);
 			else if (sessions.length) {
 				if (keyData === "j" || matchesKey(keyData, "down"))
@@ -311,7 +406,15 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 			return;
 		}
 		if (keyData === "i") {
-			if (this.#task()?.status !== "active" || !this.#intervene) return;
+			if (this.#detail) {
+				try {
+					this.#assertRecipient(this.#detail);
+				} catch {
+					this.#notice = "Steer unavailable; draft retained.";
+					return;
+				}
+				this.#recipient = this.#detail;
+			} else if (this.#task()?.status !== "active" || !this.#intervene) return;
 			this.#composing = true;
 			this.#notice = "";
 			return;
@@ -328,8 +431,9 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 			this.#cycle(-1);
 			return;
 		}
-		if (this.#selectedKey?.startsWith("GJC:")) {
-			if (matchesKey(keyData, "escape")) this.#onDone();
+		if (keyData === "G") this.#newOutput = false;
+		if (this.#selectedKey?.startsWith("GJC:") && matchesKey(keyData, "escape")) {
+			this.#rosterKey = this.#selectedKey;
 			return;
 		}
 		super.handleInput(keyData);
@@ -351,14 +455,16 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 		);
 	}
 	#entries(): readonly TranscriptViewerEntry[] {
-		const persisted = this.#cache?.projectedOutput ?? [];
-		const session = this.#task();
+		const persisted = this.#detail
+			? entriesFromMessages(this.#detail.messages)
+			: (this.#cache?.projectedOutput ?? []);
+		const session = this.#detail?.live ?? this.#task();
 		if (!session?.liveMessage && !session?.liveTools?.size) return persisted;
 		const live = session.liveMessage
 			? entriesFromMessages([
 					{
 						type: "message",
-						id: `live:${session.id}`,
+						id: `live:${this.#detail?.target.sessionId ?? this.#task()?.id}`,
 						parentId: null,
 						timestamp: "",
 						message: session.liveMessage,
@@ -375,6 +481,14 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 		return [...persisted.filter(entry => !ids.has(entry.id)), ...live];
 	}
 	#headerLines(): string[] {
+		if (this.#detail) {
+			const child = this.#detail.target;
+			return [
+				`[GJC] [${this.#child()?.hostState ?? "unavailable"}] ${child.label} (${child.sessionId})`,
+				`${this.#detail.status} · cwd: ${child.cwd}`,
+			].map(text => Bun.stripANSI(text).replace(/[\r\n\t]/g, " "));
+		}
+
 		const session = this.#task();
 		if (!session) return [theme.fg("dim", "Session no longer available.")];
 		const rows = this.#rows().filter(row => row.key !== "main");
@@ -389,6 +503,7 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 		];
 	}
 	#footerLines(): string[] {
+		if (this.#newOutput) return ["New output — G to follow"];
 		const session = this.#task();
 		const progress = session?.progress;
 		if (!progress) return [];

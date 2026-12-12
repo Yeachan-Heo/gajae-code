@@ -3409,7 +3409,9 @@ export class SelectorController {
 		const parent = this.ctx.session;
 		const service = sessionSubsessions(parent);
 		const hosted = () =>
-			this.ctx.session === parent && service === sessionSubsessions(parent) ? (service?.roster() ?? []) : [];
+			this.ctx.session === parent && !parent.isDisposed && service === sessionSubsessions(parent)
+				? (service?.focusRoster() ?? [])
+				: [];
 		if (!registry.getSessions().some(row => row.kind === "subagent") && !hosted().length) {
 			this.ctx.showStatus("No child sessions");
 			return;
@@ -3427,6 +3429,7 @@ export class SelectorController {
 
 		const selector = new SessionObserverOverlayComponent(registry, done, observeKeys, {
 			hosted,
+			service,
 			requestRender: () => this.ctx.ui.requestRender(),
 			intervene: async (id, text) => {
 				if (this.ctx.session !== parent || parent.isDisposed) throw new Error("Parent session unavailable.");
@@ -3439,8 +3442,9 @@ export class SelectorController {
 			this.ctx.ui.requestRender();
 		};
 		const offTask = registry.onChange(refresh);
-		const offHosted = service?.onRosterChange(() => this.ctx.ui.requestRender());
+		const offHosted = service?.onRosterChange(refresh);
 		cleanup = () => {
+			selector.dispose();
 			offTask();
 			offHosted?.();
 		};

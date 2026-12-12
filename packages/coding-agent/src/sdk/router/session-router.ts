@@ -654,7 +654,7 @@ export class SessionRouter {
 	readonly #correlateFrame: SessionRouterFrameCorrelator;
 	readonly #index: SessionIndex;
 	readonly #sessions = new Map<string, AttachedSession>();
-	readonly #attachmentListeners = new WeakMap<SessionAttachment, Set<() => void>>();
+	readonly #attachmentListeners = new WeakMap<SessionAttachment, Set<(frame: SessionRouterFrame) => void>>();
 	readonly #adopted = new Map<string, AdoptedSession>();
 	readonly #retirements = new Map<string, Promise<void>>();
 	readonly #retirementVersions = new Map<string, number>();
@@ -956,10 +956,10 @@ export class SessionRouter {
 		return this.attachment(pin.sessionId, pin.endpointGeneration);
 	}
 
-	/** Notifications carry no authority and only wake an exact attachment's result readers. */
-	subscribeAttachment(attachment: SessionAttachment, listener: () => void): () => void {
+	/** Correlated notifications carry no authority; only exact attachment readers receive them. */
+	subscribeAttachment(attachment: SessionAttachment, listener: (frame: SessionRouterFrame) => void): () => void {
 		if (!attachment.isCurrent()) throw new SessionRouterError("pre_send", "SDK session attachment is stale.");
-		const listeners = this.#attachmentListeners.get(attachment) ?? new Set<() => void>();
+		const listeners = this.#attachmentListeners.get(attachment) ?? new Set<(frame: SessionRouterFrame) => void>();
 		listeners.add(listener);
 		this.#attachmentListeners.set(attachment, listeners);
 		return () => {
@@ -967,10 +967,10 @@ export class SessionRouter {
 		};
 	}
 
-	#notifyAttachment(attachment: SessionAttachment): void {
+	#notifyAttachment(attachment: SessionAttachment, frame: SessionRouterFrame): void {
 		for (const listener of this.#attachmentListeners.get(attachment) ?? []) {
 			try {
-				listener();
+				listener(frame);
 			} catch (error) {
 				logger.warn(`SDK attachment listener failed: ${String(error)}`);
 			}
@@ -2528,7 +2528,7 @@ export class SessionRouter {
 		if (correlated.sessionId !== undefined && correlated.sessionId !== attached.sessionId) return;
 		const notificationFrame = coordinateFreeRouterFrame(correlated);
 		this.#dispatchNotificationFrame(attached, notificationFrame);
-		this.#notifyAttachment(attached.capability);
+		this.#notifyAttachment(attached.capability, notificationFrame);
 		void Promise.resolve(this.#deps.onFrame?.(attached.capability, notificationFrame)).catch(error =>
 			logger.warn(`SDK provider frame hook failed: ${String(error)}`),
 		);
@@ -2581,7 +2581,7 @@ export class SessionRouter {
 						: { ...coordinateFree, generation: outerGeneration, publicationId, seq };
 				try {
 					this.#dispatchNotificationFrame(attached, notificationFrame);
-					this.#notifyAttachment(attached.capability);
+					this.#notifyAttachment(attached.capability, notificationFrame);
 					await this.#deps.onFrame?.(attached.capability, notificationFrame);
 				} catch (error) {
 					if (!this.#attachmentLive(attached)) return;

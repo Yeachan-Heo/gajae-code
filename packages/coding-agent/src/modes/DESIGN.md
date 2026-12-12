@@ -6,12 +6,14 @@ This feature extends the **existing design system**: the Session Observer frame,
 transcript navigation, semantic theme roles, and shared single-line `Input`.
 Ctrl+S retains its configured global observer binding; no global key is added.
 The Sessions roster counts retained Task and GJC children, excluding Main.
-Selection and Task drafts use source-qualified identities, not row offsets.
-GJC detail is read-only metadata in this slice: last recorded host state and
-cwd, not turn progress, transcript streaming or a control grant. A missing
+Selection, viewer position and drafts use source-qualified identities, not row offsets.
+GJC detail pins the owned child handle, displays host state and cwd above the
+shared transcript, and enables steering only for a confirmed in-flight turn.
+Loading, lost authority and delivery uncertainty use explicit status text.
+Escape leaves the hosted composer, then detail, then roster. A missing
 target stays unavailable until explicit navigation. Jobs and IRC are unchanged.
 Within the observer, `s` opens a bounded roster including Main Session, arrows or
-j/k select, and Enter focuses. Main Session or Escape returns to the untouched
+j/k select, and Enter focuses. Main Session or roster Escape returns to the untouched
 main editor while background work continues. Existing bracket/arrow cycling
 remains available. Transcript rows follow live assistant and tool updates.
 

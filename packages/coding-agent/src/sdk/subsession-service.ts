@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
+import type { AgentEvent } from "@gajae-code/agent-core";
 import type { AsyncJobAdmission, AsyncJobManager } from "../async/job-manager";
 import type { SubsessionParentConnection } from "./lifecycle/parent-connection";
 import type { CreateAgentSessionOptions } from "./session";
@@ -31,6 +32,7 @@ export interface SubsessionReceipt {
 }
 
 export type HostedSessionSummary = Pick<SubsessionReceipt, "sessionId" | "label" | "cwd" | "hostState">;
+export type HostedFocusTarget = HostedSessionSummary & { readonly handle: string; readonly turn: SubsessionTurn };
 
 export interface SubsessionTranscriptPage {
 	readonly entries: readonly { readonly id: string; readonly text: string }[];
@@ -58,7 +60,8 @@ export interface SubsessionChild {
 	result(turn: SubsessionTurn): Promise<TurnResultPage>;
 	read(input: { cursor?: string; limit: number; maxBytes: number }): Promise<SubsessionTranscriptPage>;
 	/** Subscribe before querying a result; notification means requery, not completion. */
-	subscribe(listener: () => void): () => void;
+	subscribe(listener: (event?: AgentEvent) => void): () => void;
+	assertCurrent?(): void;
 	cancelTurn(turn: SubsessionTurn): Promise<"cancelled" | "already_terminal" | "stale_turn">;
 	/** Close through Broker lifecycle authority. Never kill an unpinned PID. */
 	close(): Promise<"closed" | "uncertain">;
@@ -261,6 +264,7 @@ export class SubsessionService {
 				if (turn.clientRef !== clientRef)
 					throw new SubsessionError("unavailable", "The child returned a mismatched prompt reference.");
 				record.turns.set(turn.clientRef, turn);
+				this.#emitRosterChange();
 				if (!this.#disposed && record.hostState === "open") this.#observe(record, turn, admission);
 				return turn;
 			} finally {
@@ -418,6 +422,35 @@ export class SubsessionService {
 			cwd: record.child.cwd,
 			hostState: record.hostState,
 		}));
+	}
+
+	/** Internal observer view. Never resolve controls by a display label or a session id. */
+	focusRoster(): HostedFocusTarget[] {
+		return [...this.#children.values()].map(record => ({
+			sessionId: record.child.sessionId,
+			label: record.label,
+			cwd: record.child.cwd,
+			hostState: record.hostState,
+			handle: record.handle,
+			turn: copyTurn([...record.turns.values()].at(-1)!),
+		}));
+	}
+
+	assertFocus(target: HostedFocusTarget): void {
+		this.#assertOpen();
+		const record = this.#owned(target.handle);
+		if (
+			record.child.sessionId !== target.sessionId ||
+			record.hostState !== "open" ||
+			this.#turn(record, target.turn) !== [...record.turns.values()].at(-1)
+		)
+			throw new SubsessionError("unavailable", "Child or turn unavailable.");
+		record.child.assertCurrent?.();
+	}
+
+	subscribeFocus(target: HostedFocusTarget, listener: (event?: AgentEvent) => void): () => void {
+		this.assertFocus(target);
+		return this.#owned(target.handle).child.subscribe(listener);
 	}
 
 	onRosterChange(listener: () => void): () => void {

@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import type { AgentEvent } from "@gajae-code/agent-core";
 import type { SpawnHostRegistration } from "../broker/broker";
 import { SdkClientError } from "../client/client";
 import type { PersistentParentBrokerConnection } from "../lifecycle/parent-connection";
@@ -254,9 +255,16 @@ class RouterSubsessionChild implements SubsessionChild {
 		if (input.cursor !== undefined) this.#cursors.delete(input.cursor);
 		return { entries, ...(cursor ? { cursor } : {}), truncated: more || pending.truncated, retentionGap: false };
 	}
-	subscribe(listener: () => void): () => void {
+	assertCurrent(): void {
 		this.#assertAttachment();
-		return this.router.subscribeAttachment(this.attachment, listener);
+	}
+	subscribe(listener: (event?: AgentEvent) => void): () => void {
+		this.#assertAttachment();
+		return this.router.subscribeAttachment(this.attachment, frame => {
+			this.#assertAttachment();
+			const event = frame.body.event as AgentEvent | undefined;
+			listener(event?.type === frame.name ? event : undefined);
+		});
 	}
 	async cancelTurn(turn: SubsessionTurn): Promise<"cancelled" | "already_terminal" | "stale_turn"> {
 		const wireRef = this.#owned(turn);

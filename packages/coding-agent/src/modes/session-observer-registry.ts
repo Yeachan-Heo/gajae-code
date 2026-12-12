@@ -97,45 +97,7 @@ export class SessionObserverRegistry {
 				const { id, event } = data as { id?: string; event: AgentEvent };
 				const session = id ? this.#sessions.get(id) : undefined;
 				if (session?.status !== "active") return;
-				if (
-					(event.type === "message_start" || event.type === "message_update") &&
-					event.message.role === "assistant"
-				) {
-					session.liveMessage = event.message;
-				} else if (
-					(event.type === "message_end" && event.message.role === "assistant") ||
-					event.type === "agent_end"
-				) {
-					session.liveMessage = undefined;
-				} else if (event.type === "tool_execution_start" || event.type === "tool_execution_update") {
-					session.liveTools ??= new Map();
-					const tools = session.liveTools;
-					const tool: { call: ToolCall; result?: ToolResultMessage } = tools.get(event.toolCallId) ?? {
-						call: {
-							type: "toolCall" as const,
-							id: event.toolCallId,
-							name: event.toolName,
-							arguments: event.args,
-						},
-					};
-					if (event.type === "tool_execution_update") {
-						const result = event.partialResult as Pick<ToolResultMessage, "content" | "details"> | undefined;
-						if (Array.isArray(result?.content))
-							tool.result = {
-								role: "toolResult",
-								toolCallId: event.toolCallId,
-								toolName: event.toolName,
-								content: result.content,
-								details: result.details,
-								isError: false,
-								timestamp: 0,
-							};
-					}
-					tools.set(event.toolCallId, tool);
-				} else if (event.type === "tool_execution_end") session.liveTools?.delete(event.toolCallId);
-				else return;
-				if (event.type === "agent_end") session.liveTools?.clear();
-				this.#notifyListeners();
+				if (projectLiveEvent(session, event)) this.#notifyListeners();
 			}),
 		);
 
@@ -200,4 +162,43 @@ export class SessionObserverRegistry {
 			}),
 		);
 	}
+}
+
+export function projectLiveEvent(
+	session: Pick<ObservableSession, "liveMessage" | "liveTools">,
+	event: AgentEvent,
+): boolean {
+	if ((event.type === "message_start" || event.type === "message_update") && event.message.role === "assistant") {
+		session.liveMessage = event.message;
+	} else if ((event.type === "message_end" && event.message.role === "assistant") || event.type === "agent_end") {
+		session.liveMessage = undefined;
+	} else if (event.type === "tool_execution_start" || event.type === "tool_execution_update") {
+		session.liveTools ??= new Map();
+		const tools = session.liveTools;
+		const tool: { call: ToolCall; result?: ToolResultMessage } = tools.get(event.toolCallId) ?? {
+			call: {
+				type: "toolCall" as const,
+				id: event.toolCallId,
+				name: event.toolName,
+				arguments: event.args,
+			},
+		};
+		if (event.type === "tool_execution_update") {
+			const result = event.partialResult as Pick<ToolResultMessage, "content" | "details"> | undefined;
+			if (Array.isArray(result?.content))
+				tool.result = {
+					role: "toolResult",
+					toolCallId: event.toolCallId,
+					toolName: event.toolName,
+					content: result.content,
+					details: result.details,
+					isError: false,
+					timestamp: 0,
+				};
+		}
+		tools.set(event.toolCallId, tool);
+	} else if (event.type === "tool_execution_end") session.liveTools?.delete(event.toolCallId);
+	else return false;
+	if (event.type === "agent_end") session.liveTools?.clear();
+	return true;
 }
