@@ -80,12 +80,15 @@ function isRetiredBundledModel(model: Pick<Model, "provider" | "id">): boolean {
  * (https://developers.openai.com/api/docs/pricing). Generated policies apply the
  * public API pricing and freeform tool metadata.
  *
- * Only the current flagship (GPT-6.2 Astra) carries `priority: 1`; every other
+ * GPT-6.3 Astra is also listed in OpenAI's reviewed Codex catalog:
+ * https://github.com/openai/codex/blob/068d87debb8c0a3af38a3d88c0baa9ecd7c20409/codex-rs/models-manager/models.json
+ * Only the current flagship (GPT-6.3 Astra) carries `priority: 1`; every other
  * row stays in default catalog order so the flagship remains the first Codex
  * suggestion.
  */
 const CODEX_GPT6_MODELS: readonly { id: string; name: string; priority?: number }[] = [
-	{ id: "gpt-6.2-astra", name: "GPT-6.2 Astra", priority: 1 },
+	{ id: "gpt-6.3-astra", name: "GPT-6.3 Astra", priority: 1 },
+	{ id: "gpt-6.2-astra", name: "GPT-6.2 Astra" },
 	{ id: "gpt-6.2-sol", name: "GPT-6.2 Sol" },
 	{ id: "gpt-6-astra", name: "GPT-6 Astra" },
 	{ id: "gpt-6-sol", name: "GPT-6 Sol" },
