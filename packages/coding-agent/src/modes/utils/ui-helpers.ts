@@ -1252,6 +1252,10 @@ export class UiHelpers {
 					})
 				: this.ctx.session.prompt(message.text, {
 						streamingBehavior: "steer",
+						onPendingSubmissionChange: () => {
+							this.ctx.updatePendingMessagesDisplay();
+							this.ctx.ui.requestRender();
+						},
 						steerQueuePolicy: this.#compactionSteerQueuePolicy(message),
 					}),
 		);

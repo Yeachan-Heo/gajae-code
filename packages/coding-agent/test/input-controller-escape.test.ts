@@ -373,7 +373,7 @@ describe("pending model switch submissions (#8340)", () => {
 		const sessionManager = SessionManager.inMemory(temp.path());
 		const runner = new ExtensionRunner([], new ExtensionRuntime(), temp.path(), sessionManager, registry);
 		vi.spyOn(runner, "emitBeforeAgentStart").mockImplementation(async (text: string) => {
-			if (blockPreflight && text === sentinel) {
+			if (blockPreflight && text.startsWith(sentinel)) {
 				preflightEntered.resolve();
 				await releasePreflight.promise;
 			}
@@ -701,6 +701,41 @@ describe("pending model switch submissions (#8340)", () => {
 		});
 	}
 
+	it("refreshes the pending bar while a compaction retry waits for selection", async () => {
+		const h = await start();
+		h.ctx.compactionQueuedMessages = [{ text: sentinel, mode: "steer" }];
+		const flushing = new UiHelpers(h.ctx).flushCompactionQueue({ willRetry: true });
+		await h.submitted.promise;
+		try {
+			expect(h.ctx.pendingMessagesContainer.render(160).join("\n")).toContain(
+				`Waiting for model switch: ${sentinel}`,
+			);
+			h.live.clearQueue();
+			expect(h.ctx.pendingMessagesContainer.render(160).join("\n")).not.toContain(sentinel);
+		} finally {
+			h.releaseTool.resolve();
+			await Promise.all([flushing, h.first, h.selection]);
+		}
+	});
+
+	it("bulk restoration keeps identical pending rows and the newer draft bound to their own images", async () => {
+		const h = await start();
+		const draft = { type: "image" as const, data: "draft", mimeType: "image/png" };
+		const steer = { ...draft, data: "steer" };
+		const follow = { ...draft, data: "follow" };
+		const text = "note [image 1]";
+		const first = h.live.prompt(text, { images: [follow], streamingBehavior: "followUp" });
+		const second = h.live.prompt(text, { images: [steer], streamingBehavior: "steer" });
+		h.editor.setText("draft [image 1]");
+		h.ctx.pendingImages = [draft];
+		expect(h.controller.restoreQueuedMessagesToEditor()).toBe(2);
+		h.releaseTool.resolve();
+		await Promise.all([first, second, h.first, h.selection]);
+		expect(h.editor.getText()).toBe("note [image 2]\n\nnote [image 3]\n\ndraft [image 1]");
+		expect(h.ctx.pendingImages).toEqual([draft, steer, follow]);
+		expect(h.live.getQueuedMessageEntries()).toHaveLength(0);
+	});
+
 	it("Esc restores a fence-waiting submission alongside a newer draft (path B)", async () => {
 		const h = await start();
 		const sending = h.submit();
@@ -763,6 +798,24 @@ describe("pending model switch submissions (#8340)", () => {
 		expect(h.agent.state.messages.some(m => m.role === "user" && JSON.stringify(m.content).includes(sentinel))).toBe(
 			false,
 		);
+	});
+
+	it("preflight cancellation preserves both the submitted image and a newer draft attachment", async () => {
+		const h = await start("queue", true);
+		const submitted = { type: "image" as const, data: "submitted", mimeType: "image/png" };
+		const draft = { ...submitted, data: "draft" };
+		h.ctx.pendingImages = [submitted];
+		const sending = h.submit(`${sentinel} [image 1]`);
+		await h.submitted.promise;
+		h.releaseTool.resolve();
+		await h.preflightEntered.promise;
+		h.editor.setText("draft [image 1]");
+		h.ctx.pendingImages = [draft];
+		// Interrupt without withdrawing the row: the submitting controller owns handback.
+		await h.live.abort({ cause: "user_interrupt" });
+		await sending;
+		expect(h.editor.getText()).toBe(`${sentinel} [image 2]\n\ndraft [image 1]`);
+		expect(h.ctx.pendingImages).toEqual([draft, submitted]);
 	});
 
 	it("Esc behind the busy indicator restores the pending item only once with a notice", async () => {

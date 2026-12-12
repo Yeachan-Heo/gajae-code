@@ -2244,7 +2244,11 @@ export class InputController {
 
 	restoreQueuedMessagesToEditor(options?: { abort?: boolean; currentText?: string }): number {
 		this.ctx.locallySubmittedUserSignatures.clear();
-		const { steering, followUp } = this.ctx.session.clearQueue();
+		// Keep attachments keyed by queue position: two rows can have identical text.
+		const attachments: Record<"steer" | "followUp", (readonly ImageContent[])[]> = { steer: [], followUp: [] };
+		const { steering, followUp } = this.ctx.session.clearQueue((mode, index, images) => {
+			attachments[mode][index] = images;
+		});
 		const compactionQueued = (this.ctx.compactionQueuedMessages ?? []).map(entry => entry.text);
 		this.ctx.compactionQueuedMessages = [];
 		const allQueued = [...steering, ...followUp, ...compactionQueued];
@@ -2255,8 +2259,26 @@ export class InputController {
 			}
 			return 0;
 		}
+		const hasPending = attachments.steer.length > 0 || attachments.followUp.length > 0;
+		if (hasPending) {
+			let images = this.ctx.pendingImages;
+			for (const [index, text] of allQueued.entries()) {
+				const row =
+					index < steering.length ? attachments.steer[index] : attachments.followUp[index - steering.length];
+				// Admitted text-only rows may have lost their payload. Reserve empty slots
+				// for those references so they cannot silently bind to another row or draft.
+				const slots = [...(row ?? [])];
+				const count = new Set(imageReferenceNumbers(text)).size;
+				if (count > slots.length) slots.length = count;
+				if (!slots.length) continue;
+				const merged = mergeSubmittedInput({ text, images: slots }, { text: "", images });
+				images = merged.images;
+				allQueued[index] = merged.text;
+			}
+			this.ctx.pendingImages = images;
+		}
 		const queuedText = allQueued.join("\n\n");
-		this.#invalidateImagesForRestoredText(queuedText);
+		if (!hasPending) this.#invalidateImagesForRestoredText(queuedText);
 		const currentText = options?.currentText ?? this.ctx.editor.getText();
 		const combinedText = [queuedText, currentText].filter(t => t.trim()).join("\n\n");
 		this.ctx.editor.setText(combinedText);
@@ -2705,13 +2727,9 @@ export class InputController {
 			if (pendingImages.length > 0) this.ctx.pendingImages = pendingImages;
 			this.ctx.editor.setText(text);
 		} else if (preserveAlongsideNewerDraft) {
-			// Match Esc queue restoration: preserve a newer draft rather than replacing it.
-			if (pendingImages.length > 0 && this.ctx.pendingImages.length === 0) {
-				this.ctx.pendingImages = pendingImages;
-			} else {
-				this.#invalidateImagesForRestoredText(text);
-			}
-			this.ctx.editor.setText([text, this.ctx.editor.getText()].filter(t => t.trim()).join("\n\n"));
+			// Composer slots are numbered; the merge expects packed reference order.
+			const images = this.#visiblePendingImagesForText(text, pendingImages) ?? pendingImages;
+			this.#restoreQueuedInput(text, images);
 		}
 	}
 

@@ -21344,12 +21344,15 @@ export class AgentSession {
 	 * Clear queued messages and return them.
 	 * Useful for restoring to editor when user aborts.
 	 */
-	clearQueue(): { steering: string[]; followUp: string[] } {
+	clearQueue(
+		onPendingRemoved?: (mode: "steer" | "followUp", index: number, images: readonly ImageContent[]) => void,
+	): { steering: string[]; followUp: string[] } {
 		const steering = this.#steeringMessages.map(e => e.text);
 		const followUp = this.#followUpMessages.map(e => e.text);
 		for (const [id, pending] of this.#pendingSelectionSubmissions) {
-			(pending.mode === "steer" ? steering : followUp).push(pending.entry.text);
-			this.removeQueuedMessageForEditing(id);
+			const queue = pending.mode === "steer" ? steering : followUp;
+			const index = queue.push(pending.entry.text) - 1;
+			this.removeQueuedMessageForEditing(id, images => onPendingRemoved?.(pending.mode, index, images));
 		}
 		const steeringQueued = this.agent.snapshotSteering();
 		const followUpQueued = this.agent.snapshotFollowUp();
