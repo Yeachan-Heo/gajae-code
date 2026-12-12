@@ -1,0 +1,211 @@
+import { randomBytes, timingSafeEqual } from "node:crypto";
+import * as fs from "node:fs/promises";
+import * as path from "node:path";
+import { readEndpoint, type SessionEndpoint } from "./master-capability";
+import { type IndexedSession, isSessionAuthorityEligible, type SessionIndex } from "./session-index";
+
+export interface ParentCapabilityChallenge {
+	nonce: unknown;
+	ownerSessionId: unknown;
+	epoch: unknown;
+	capability: unknown;
+	cwd: unknown;
+}
+
+export interface ParentCapabilityAnswer {
+	ok: boolean;
+	nonce: string;
+	epoch: string;
+}
+
+/** Broker-private identity evidence, never a model-facing receipt. */
+export interface VerifiedParentHost {
+	ownerSessionId: string;
+	ownerKind: "parent";
+	ownerEndpointGeneration: number;
+	ownerPid: number;
+	ownerIncarnation: string;
+	ownerCwd: string;
+	ownerStateRoot: string;
+}
+
+const OPAQUE = /^[A-Za-z0-9_-]{32,128}$/;
+const VERIFY_TIMEOUT_MS = 2_000;
+
+export interface ParentCapabilityGrant {
+	readonly epoch: string;
+	readonly capability: string;
+	revoke(): void;
+	verify(input: ParentCapabilityChallenge): Promise<ParentCapabilityAnswer>;
+}
+
+export async function createParentCapabilityGrant(
+	ownerSessionId: string,
+	cwdRoot: string,
+): Promise<ParentCapabilityGrant> {
+	if (ownerSessionId.length === 0 || ownerSessionId.length > 256 || !path.isAbsolute(cwdRoot))
+		throw new Error("Parent enrollment requires a session identity and absolute cwd root.");
+	return new ParentCapabilityGrantImpl(ownerSessionId, await fs.realpath(cwdRoot));
+}
+
+/**
+ * Process-local enrollment owned by trusted session bootstrap. Holding endpoint
+ * credentials is not enrollment: a verifier must also prove this separate grant.
+ * Revocation is synchronous and is rechecked after canonicalizing the requested cwd.
+ */
+class ParentCapabilityGrantImpl implements ParentCapabilityGrant {
+	readonly #secret = randomBytes(32);
+	readonly #ownerSessionId: string;
+	readonly #cwdRoot: string;
+	readonly epoch = randomBytes(32).toString("base64url");
+	#revoked = false;
+
+	constructor(ownerSessionId: string, cwdRoot: string) {
+		this.#ownerSessionId = ownerSessionId;
+		this.#cwdRoot = cwdRoot;
+	}
+
+	/** Trusted bootstrap only; never put this value in environment, tool input or receipts. */
+	get capability(): string {
+		if (this.#revoked) throw new Error("Parent enrollment has been revoked.");
+		return this.#secret.toString("base64url");
+	}
+
+	revoke(): void {
+		this.#revoked = true;
+		this.#secret.fill(0);
+	}
+
+	async verify(input: ParentCapabilityChallenge): Promise<ParentCapabilityAnswer> {
+		const denied: ParentCapabilityAnswer = { ok: false, nonce: "", epoch: "" };
+		if (
+			this.#revoked ||
+			input.ownerSessionId !== this.#ownerSessionId ||
+			input.epoch !== this.epoch ||
+			typeof input.nonce !== "string" ||
+			!OPAQUE.test(input.nonce) ||
+			typeof input.capability !== "string" ||
+			input.capability.length !== 43 ||
+			typeof input.cwd !== "string" ||
+			!path.isAbsolute(input.cwd)
+		)
+			return denied;
+		const presented = Buffer.from(input.capability, "base64url");
+		if (presented.length !== this.#secret.length || !timingSafeEqual(presented, this.#secret)) return denied;
+		try {
+			const cwd = await fs.realpath(input.cwd);
+			const relative = path.relative(this.#cwdRoot, cwd);
+			if (this.#revoked || relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative))
+				return denied;
+			return { ok: true, nonce: input.nonce, epoch: this.epoch };
+		} catch {
+			return denied;
+		}
+	}
+}
+
+function eligible(row: IndexedSession, ownerSessionId: string): boolean {
+	return (
+		row.sessionId === ownerSessionId &&
+		row.endpointGeneration > 0 &&
+		row.live &&
+		!row.terminal &&
+		!row.terminalUncertain &&
+		isSessionAuthorityEligible(row) &&
+		(row.hostIncarnation ?? row.processIncarnation) !== undefined
+	);
+}
+
+function sameHost(left: IndexedSession, right: IndexedSession): boolean {
+	return (
+		left.sessionId === right.sessionId &&
+		left.endpointGeneration === right.endpointGeneration &&
+		left.pid === right.pid &&
+		left.hostIncarnation === right.hostIncarnation &&
+		left.processIncarnation === right.processIncarnation &&
+		left.endpointMtimeMs === right.endpointMtimeMs &&
+		left.endpointFileId === right.endpointFileId &&
+		left.locator.cwd === right.locator.cwd &&
+		left.locator.stateRoot === right.locator.stateRoot
+	);
+}
+
+async function challengeHost(
+	endpoint: SessionEndpoint,
+	input: ParentCapabilityChallenge & { nonce: string; epoch: string },
+): Promise<boolean> {
+	const result = Promise.withResolvers<boolean>();
+	let socket: WebSocket | undefined;
+	let sent = false;
+	const timer = setTimeout(() => result.resolve(false), VERIFY_TIMEOUT_MS);
+	try {
+		const url = new URL(endpoint.url);
+		url.searchParams.set("token", endpoint.token);
+		socket = new WebSocket(url);
+		socket.addEventListener("error", () => result.resolve(false));
+		socket.addEventListener("close", () => result.resolve(false));
+		socket.addEventListener("message", event => {
+			try {
+				const frame = JSON.parse(String(event.data)) as Record<string, unknown>;
+				if (frame.type === "hello" && !sent) {
+					sent = true;
+					socket?.send(JSON.stringify({ type: "hello", protocolVersion: 3, capabilities: [] }));
+					socket?.send(JSON.stringify({ type: "parent_capability_verify", id: input.nonce, ...input }));
+				} else if (sent && frame.type === "parent_capability_verify_result") {
+					result.resolve(
+						frame.id === input.nonce &&
+							frame.ok === true &&
+							frame.nonce === input.nonce &&
+							frame.epoch === input.epoch,
+					);
+				}
+			} catch {
+				result.resolve(false);
+			}
+		});
+		return await result.promise;
+	} catch {
+		return false;
+	} finally {
+		clearTimeout(timer);
+		try {
+			socket?.close();
+		} catch {
+			// No credential-bearing transport error is exposed.
+		}
+	}
+}
+
+/** Verify a private parent grant against one exact live host, without granting master authority. */
+export async function verifyParentCapability(
+	index: SessionIndex,
+	input: { ownerSessionId: string; epoch: string; capability: string; cwd: string },
+): Promise<VerifiedParentHost | undefined> {
+	if (!OPAQUE.test(input.epoch) || input.capability.length !== 43 || !path.isAbsolute(input.cwd)) return undefined;
+	try {
+		await index.refresh();
+		const rows = index.listSessionIdentities().filter(row => eligible(row, input.ownerSessionId));
+		if (rows.length !== 1) return undefined;
+		const pinned = rows[0]!;
+		const endpoint = await readEndpoint(pinned);
+		if (!endpoint) return undefined;
+		await index.refresh();
+		const current = index.listSessionIdentities().filter(row => eligible(row, input.ownerSessionId));
+		if (current.length !== 1 || !sameHost(pinned, current[0]!)) return undefined;
+		const allowed = await challengeHost(endpoint, { ...input, nonce: randomBytes(32).toString("base64url") });
+		await index.refresh();
+		const after = index.listSessionIdentities().filter(row => eligible(row, input.ownerSessionId));
+		if (!allowed || after.length !== 1 || !sameHost(pinned, after[0]!)) return undefined;
+		return {
+			ownerSessionId: pinned.sessionId,
+			ownerKind: "parent",
+			ownerEndpointGeneration: pinned.endpointGeneration,
+			ownerPid: pinned.pid,
+			ownerIncarnation: (pinned.hostIncarnation ?? pinned.processIncarnation)!,
+			ownerCwd: pinned.locator.cwd,
+			ownerStateRoot: pinned.locator.stateRoot,
+		};
+	} catch {
+		return undefined;
+	}
+}

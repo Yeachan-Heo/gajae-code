@@ -2,6 +2,7 @@ import { logger } from "@gajae-code/utils";
 import { AUTOROUTING_INACTIVE_WARNING } from "../../config/autorouting-contract";
 import { isFileLockAcquireTimeout } from "../../config/file-lock";
 import { findOperatorMessage } from "../../session/operator-error-message";
+import type { ParentCapabilityAnswer, ParentCapabilityChallenge } from "../broker/parent-capability";
 import {
 	SecureLocalGrantReplayFence,
 	secureLocalFrameOperation,
@@ -120,6 +121,8 @@ export interface SessionSdkHostOptions extends HostEndpointAdapters {
 		nonce: string;
 		attestationEpoch: string;
 	};
+	/** Trusted parent enrollment only; private frames never enter request observers or replay. */
+	parentCapabilityVerify?: (frame: ParentCapabilityChallenge) => Promise<ParentCapabilityAnswer>;
 }
 
 /** Shared by the replay filter and transport live broadcasts: a connection
@@ -442,7 +445,8 @@ export class SessionSdkHost {
 			this.#started = true;
 			const disposer = this.#options.onFrame((connectionId, frame) => {
 				if (!this.#started || this.#stopping) return;
-				if (!secureLocalFrameOperation(frame)) this.#options.onFrameAdmitted?.(connectionId, frame);
+				if (!secureLocalFrameOperation(frame) && frame.type !== "parent_capability_verify")
+					this.#options.onFrameAdmitted?.(connectionId, frame);
 				void this.#onFrame(connectionId, frame);
 			});
 			this.#unsubscribe = typeof disposer === "function" ? disposer : undefined;
@@ -734,15 +738,41 @@ export class SessionSdkHost {
 					return;
 				}
 			}
-			const admissionFrame = sensitive
-				? { type: frame.type, id: frame.id, operation: frame.operation, query: frame.query }
-				: frame;
+			const admissionFrame =
+				frame.type === "parent_capability_verify"
+					? { type: frame.type, id: frame.id }
+					: sensitive
+						? { type: frame.type, id: frame.id, operation: frame.operation, query: frame.query }
+						: frame;
 			const admissionRejection = this.#options.onFrameAdmission?.(connectionId, admissionFrame);
 			if (admissionRejection !== undefined) {
 				await this.#send(connectionId, admissionRejection);
 				return;
 			}
 			switch (frame.type) {
+				case "parent_capability_verify": {
+					let result: ParentCapabilityAnswer = { ok: false, nonce: "", epoch: "" };
+					try {
+						result =
+							(await this.#options.parentCapabilityVerify?.({
+								nonce: frame.nonce,
+								ownerSessionId: frame.ownerSessionId,
+								epoch: frame.epoch,
+								capability: frame.capability,
+								cwd: frame.cwd,
+							})) ?? result;
+					} catch {
+						// Verification failures never expose callback or credential payloads.
+					}
+					await this.#sendBestEffort(connectionId, {
+						type: "parent_capability_verify_result",
+						id: typeof frame.id === "string" ? frame.id : "",
+						ok: result.ok,
+						nonce: result.nonce,
+						epoch: result.epoch,
+					});
+					break;
+				}
 				case "master_capability_verify": {
 					const result = this.#options.masterCapabilityVerify?.({
 						nonce: frame.nonce,
