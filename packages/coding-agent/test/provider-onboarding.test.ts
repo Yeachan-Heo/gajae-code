@@ -842,7 +842,7 @@ describe("provider onboarding setup core", () => {
 		await addApiCompatibleProvider({
 			compatibility: "openai",
 			providerId: "literal-key-provider",
-			baseUrl: "https://api.example.com/v1",
+			baseUrl: "https://API.example.com:443/v1",
 			apiKey: "literal-secret",
 			models: ["example-model"],
 			modelsPath,
@@ -854,6 +854,7 @@ describe("provider onboarding setup core", () => {
 			expect(store.listAuthCredentials("literal-key-provider")[0]?.credential).toEqual({
 				type: "api_key",
 				key: "literal-secret",
+				origin: "https://api.example.com",
 			});
 		} finally {
 			store.close();
@@ -878,6 +879,7 @@ describe("provider onboarding setup core", () => {
 			expect(store.listAuthCredentials("custom-path-provider")[0]?.credential).toEqual({
 				type: "api_key",
 				key: "custom-path-secret",
+				origin: "https://api.example.com",
 			});
 		} finally {
 			store.close();
@@ -1286,7 +1288,7 @@ describe("provider onboarding precommit cancellation", () => {
 				(YAML.parse(await Bun.file(modelsPath).text()) as { providers: Record<string, unknown> }).providers
 					.committed,
 			).toBeDefined();
-			expect(await authStorage.peekApiKey("committed")).toBe("sk-committed");
+			expect(await authStorage.peekApiKey("committed", { baseUrl: "https://example.com/v1" })).toBe("sk-committed");
 		} finally {
 			renameSpy.mockRestore();
 			authStorage.close();
@@ -1343,6 +1345,69 @@ describe("provider onboarding precommit cancellation", () => {
 			authStorage.close();
 		}
 	});
+	it("refuses a stored credential move before discovery or replacement, but permits same-origin rotation", async () => {
+		const modelsPath = await tempModelsPath();
+		const providerId = "protected-provider";
+		const setup = { compatibility: "openai" as const, providerId, modelsPath, models: ["old-model"] };
+		await addApiCompatibleProvider({ ...setup, baseUrl: "https://old.example.com/v1", apiKeyEnv: "OLD_KEY" });
+		const original = await Bun.file(modelsPath).text();
+		const authStorage = await AuthStorage.create(getAgentDbPath());
+		try {
+			await authStorage.set(providerId, { type: "api_key", key: "sk-old-secret" });
+			const move = { ...setup, baseUrl: "https://new.example.com/v1", force: true };
+			const probeDiscovery = vi.fn(async () => ({ models: ["new-model"], endpoint: move.baseUrl }));
+			await expect(
+				addApiCompatibleProvider({ ...move, models: [], discover: true, apiKeyEnv: "NEW_KEY", probeDiscovery }),
+			).rejects.toThrow("across origins");
+			expect(probeDiscovery).not.toHaveBeenCalled();
+			await expect(addApiCompatibleProvider({ ...move, authStorage, apiKey: "sk-new-secret" })).rejects.toThrow(
+				"across origins",
+			);
+			expect(await Bun.file(modelsPath).text()).toBe(original);
+			expect(await authStorage.peekApiKey(providerId)).toBe("sk-old-secret");
+			await addApiCompatibleProvider({
+				...move,
+				authStorage,
+				baseUrl: "https://OLD.example.com:443/v2",
+				apiKey: "sk-new-secret",
+			});
+			expect(await authStorage.peekApiKey(providerId, { baseUrl: "https://old.example.com/v2" })).toBe(
+				"sk-new-secret",
+			);
+			expect(await authStorage.peekApiKey(providerId, { baseUrl: move.baseUrl })).toBeUndefined();
+		} finally {
+			authStorage.close();
+		}
+	});
+
+	it("rechecks credentials inside the write lock immediately before renaming a moved provider", async () => {
+		const modelsPath = await tempModelsPath();
+		const providerId = "late-key";
+		const setup = { compatibility: "openai" as const, providerId, modelsPath, models: ["model"] };
+		await addApiCompatibleProvider({ ...setup, baseUrl: "https://old.example.com/v1", apiKeyEnv: "OLD_KEY" });
+		const original = await Bun.file(modelsPath).text();
+		const authStorage = await AuthStorage.create(getAgentDbPath());
+		try {
+			const lock = authStorage.underCredentialWriteLock.bind(authStorage);
+			vi.spyOn(authStorage, "underCredentialWriteLock").mockImplementation(<T>(fn: () => T): T => {
+				authStorage.setRuntimeApiKey(providerId, "late-secret");
+				return lock(fn);
+			});
+			await expect(
+				addApiCompatibleProvider({
+					...setup,
+					baseUrl: "https://old.example.com:8443/v1",
+					apiKey: "replacement",
+					force: true,
+					authStorage,
+				}),
+			).rejects.toThrow("across origins");
+			expect(await Bun.file(modelsPath).text()).toBe(original);
+		} finally {
+			authStorage.close();
+		}
+	});
+
 	it("restores config without rolling back credentials after a publish failure", async () => {
 		const modelsPath = await tempModelsPath();
 		const authStorage = await AuthStorage.create(getAgentDbPath());
@@ -1369,7 +1434,7 @@ describe("provider onboarding precommit cancellation", () => {
 				addApiCompatibleProvider({
 					compatibility: "openai",
 					providerId: "publish-failure",
-					baseUrl: "https://new.example.com/v1",
+					baseUrl: "https://old.example.com/v2",
 					apiKey: "sk-new-secret",
 					models: ["new-model"],
 					modelsPath,
@@ -1378,7 +1443,9 @@ describe("provider onboarding precommit cancellation", () => {
 				}),
 			).rejects.toThrow("could not publish credentials");
 			expect(YAML.parse(await Bun.file(modelsPath).text())).toEqual(YAML.parse(original));
-			expect(await authStorage.peekApiKey("publish-failure")).toBe("sk-new-secret");
+			expect(await authStorage.peekApiKey("publish-failure", { baseUrl: "https://old.example.com/v2" })).toBe(
+				"sk-new-secret",
+			);
 			expect(setSpy).toHaveBeenCalledTimes(1);
 		} finally {
 			setSpy.mockRestore();
@@ -1406,7 +1473,7 @@ describe("provider onboarding precommit cancellation", () => {
 				addApiCompatibleProvider({
 					compatibility: "openai",
 					providerId: "publish-rejected",
-					baseUrl: "https://new.example.com/v1",
+					baseUrl: "https://old.example.com/v2",
 					apiKey: "sk-new-secret",
 					models: ["new-model"],
 					modelsPath,

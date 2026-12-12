@@ -5553,6 +5553,10 @@ export class ModelRegistry {
 		// Pin the credential row identity used for key resolution so expiry check and refresh
 		// use the same row, and detect selector changes during async refresh.
 		const peekKey = async (descriptor: { providerId: string }) => {
+			const baseUrl =
+				"createModelManagerOptions" in descriptor
+					? this.#getProviderBaseUrlForDiscovery(descriptor.providerId)
+					: undefined;
 			// Pin existing soft session affinity as well as hard selectors. Initial resolution
 			// may establish affinity; explicit switches are fenced by switchGeneration below.
 			const hasSessionRow =
@@ -5605,6 +5609,7 @@ export class ModelRegistry {
 				apiKey =
 					(strategy === "offline" ? this.#offlineDiscoveryEvidenceKey(descriptor.providerId) : undefined) ??
 					(await this.#peekApiKeyForProvider(descriptor.providerId, {
+						baseUrl,
 						credentialSessionId,
 						refreshOAuth,
 						credentialRowId: effectiveRowId,
@@ -5633,6 +5638,7 @@ export class ModelRegistry {
 			}
 			return {
 				apiKey,
+				baseUrl,
 				authGeneration: this.#getProviderEvidenceGeneration(descriptor.providerId, apiKey),
 				credentialRowId: currentRowId,
 				isCurrentSelection,
@@ -5648,6 +5654,7 @@ export class ModelRegistry {
 			const { apiKey, authGeneration, credentialRowId, isCurrentSelection } = standardProviderCredentials[i];
 			const requestApiKey = isVllmNoAuthToken(descriptor.providerId, apiKey) ? undefined : apiKey;
 			const baseUrl = this.#getProviderBaseUrlForDiscovery(descriptor.providerId);
+			if (standardProviderCredentials[i].baseUrl !== baseUrl) continue;
 			const allowsKeylessDiscovery =
 				descriptor.allowUnauthenticated &&
 				((descriptor.providerId !== "vllm" && descriptor.providerId !== "sglang") ||
@@ -6017,6 +6024,7 @@ export class ModelRegistry {
 			(this.#isCredentiallessProvider(providerConfig.provider)
 				? kNoAuth
 				: await this.authStorage.getApiKey(providerConfig.provider, undefined, {
+						baseUrl: endpoint,
 						owner: this.#authStorageConfigOwner,
 					}));
 		if (
@@ -6104,6 +6112,7 @@ export class ModelRegistry {
 			(this.#isCredentiallessProvider(providerConfig.provider)
 				? kNoAuth
 				: await this.authStorage.getApiKey(providerConfig.provider, undefined, {
+						baseUrl,
 						owner: this.#authStorageConfigOwner,
 					}));
 		if (
@@ -7884,6 +7893,22 @@ export class ModelRegistry {
 		return override !== undefined && toPositiveNumberOrUndefined(override.contextWindow) !== undefined;
 	}
 
+	/** A provider-wide key cannot safely inherit an arbitrary model's destination. */
+	getCredentialBaseUrl(provider: string): string | undefined {
+		const baseUrl = this.#getProviderBaseUrlForDiscovery(provider);
+		if (!baseUrl) return undefined;
+		try {
+			const { origin, protocol } = new URL(baseUrl);
+			if (protocol !== "https:" && protocol !== "http:") return undefined;
+			for (const model of this.#models) {
+				if (model.provider === provider && new URL(model.baseUrl).origin !== origin) return undefined;
+			}
+			return baseUrl;
+		} catch {
+			return undefined;
+		}
+	}
+
 	/**
 	 * Get the base URL associated with a provider, if any model defines one.
 	 */
@@ -8312,6 +8337,7 @@ export class ModelRegistry {
 			});
 		}
 		const peekOptions = {
+			baseUrl: options.baseUrl,
 			owner: this.#authStorageConfigOwner,
 			sessionId: options.credentialSessionId,
 			...(options.credentialRowId !== undefined

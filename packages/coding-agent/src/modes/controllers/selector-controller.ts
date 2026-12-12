@@ -462,6 +462,7 @@ export class SelectorController {
 					await this.ctx.session.modelRegistry.getApiKeyForProvider(
 						provider.id,
 						this.ctx.session.credentialSessionId,
+						this.ctx.session.modelRegistry.getCredentialBaseUrl(provider.id),
 					);
 				} catch (error) {
 					if (isSqliteError(error)) throw error;
@@ -3369,6 +3370,7 @@ export class SelectorController {
 							const apiKey = await this.ctx.session.modelRegistry.getApiKeyForProvider(
 								selectedProviderId,
 								this.ctx.session.credentialSessionId,
+								this.ctx.session.modelRegistry.getCredentialBaseUrl(selectedProviderId),
 							);
 							return !!apiKey;
 						},

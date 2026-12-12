@@ -2,7 +2,13 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { type AssistantMessageEventStream, clearCustomApis, Effort, getCustomApi } from "@gajae-code/ai";
+import {
+	type AssistantMessageEventStream,
+	bindCredentialToOrigin,
+	clearCustomApis,
+	Effort,
+	getCustomApi,
+} from "@gajae-code/ai";
 import { getOAuthProviders, unregisterOAuthProviders } from "@gajae-code/ai/utils/oauth";
 import type { OAuthCredentials } from "@gajae-code/ai/utils/oauth/types";
 import { ModelRegistry, type ProviderConfigInput } from "@gajae-code/coding-agent/config/model-registry";
@@ -94,6 +100,30 @@ describe("ModelRegistry runtime provider registration", () => {
 		expect(registry.find(providerName, modelId)?.baseUrl).toBe(baseUrl);
 		expect(registry.find(providerName, modelId)?.headers?.[headerName]).toBe(headerValue);
 	}
+
+	test("stored provider keys follow the request origin, not just the provider ID", async () => {
+		const baseUrl = "https://api.example.test/v1";
+		await Bun.write(
+			modelsJsonPath,
+			JSON.stringify({
+				providers: {
+					bound: { baseUrl, api: "openai-responses", credential: "store", models: [{ id: "example" }] },
+				},
+			}),
+		);
+		const registry = new ModelRegistry(authStorage, modelsJsonPath);
+		try {
+			const model = registry.find("bound", "example");
+			if (!model) throw new Error("Missing configured model");
+			expect(registry.getCredentialBaseUrl("bound")).toBe(baseUrl);
+			await authStorage.set("bound", bindCredentialToOrigin({ type: "api_key", key: "bound-secret" }, baseUrl));
+			expect(await registry.getApiKey(model)).toBe("bound-secret");
+			expect(await registry.getApiKey({ ...model, baseUrl: "https://other.example.test/v1" })).toBeUndefined();
+			expect(await registry.getApiKeyForProvider("bound", undefined, `${baseUrl}/models`)).toBe("bound-secret");
+		} finally {
+			registry.dispose();
+		}
+	});
 
 	test("loads custom provider API keys from typed apiKeyEnv without falling back to the env var name", async () => {
 		const keyEnv = `GJC_TEST_PROVIDER_KEY_${Snowflake.next()}`;

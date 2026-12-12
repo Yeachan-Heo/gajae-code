@@ -207,7 +207,7 @@ describe("SDK secure-local provider setup controls", () => {
 			models: [{ id: "MiniMax-M3" }],
 		});
 		expect(entry.apiKeyEnv).toBeUndefined();
-		expect(auth.get("minimax-code")).toEqual({ type: "api_key", key });
+		expect(auth.get("minimax-code")).toEqual({ type: "api_key", key, origin: "https://api.minimax.io" });
 		const presets = (await controls.execute("provider.presets.list", {})) as ProviderPresetSummary[];
 		expect(presets.find(preset => preset.id === "minimax")).toMatchObject({
 			configured: true,
@@ -222,7 +222,8 @@ describe("SDK secure-local provider setup controls", () => {
 		expect(
 			await controls.execute("provider.preset.add", { presetId: "minimax", apiKey: "sk-next", replace: true }),
 		).toMatchObject({ saved: true });
-		expect(auth.get("minimax-code")).toEqual({ type: "api_key", key: "sk-next" });
+		const replacement = { type: "api_key", key: "sk-next", origin: "https://api.minimax.io" } as const;
+		expect(auth.get("minimax-code")).toEqual(replacement);
 		// Replacing without a new key keeps the stored key, whatever the environment says.
 		process.env.MINIMAX_CODE_API_KEY = "env-key";
 		expect(await controls.execute("provider.preset.add", { presetId: "minimax", replace: true })).toMatchObject({
@@ -230,7 +231,7 @@ describe("SDK secure-local provider setup controls", () => {
 			credential: "stored",
 		});
 		expect((await models())["minimax-code"]).toMatchObject({ credential: "store" });
-		expect(auth.get("minimax-code")).toEqual({ type: "api_key", key: "sk-next" });
+		expect(auth.get("minimax-code")).toEqual(replacement);
 	});
 
 	it("leaves every stored key row untouched when a preset keeps them", async () => {
@@ -395,8 +396,16 @@ describe("SDK secure-local provider setup controls", () => {
 			credential: "store",
 		});
 		expect(providers["my-claude"]).toMatchObject({ api: "anthropic-messages", models: [{ id: "claude-x" }] });
-		expect(auth.get("my-gateway")).toEqual({ type: "api_key", key: "sk-openai-compat" });
-		expect(auth.get("my-claude")).toEqual({ type: "api_key", key: "sk-anthropic-compat" });
+		expect(auth.get("my-gateway")).toEqual({
+			type: "api_key",
+			key: "sk-openai-compat",
+			origin: "https://gateway.example.test",
+		});
+		expect(auth.get("my-claude")).toEqual({
+			type: "api_key",
+			key: "sk-anthropic-compat",
+			origin: "https://claude.example.test",
+		});
 	});
 
 	it("sends every loopback probe and catalog refresh bearer directly, never through an environment proxy", async () => {
@@ -1484,11 +1493,11 @@ describe("SDK secure-local provider setup controls", () => {
 					"This provider has a key for its current address. Confirm that the key should also be used with the new address.",
 			});
 			expect(await currentBaseUrl()).toBe("https://old.example.test/v1");
-			expect(auth.get("my-gw")).toEqual({ type: "api_key", key: "sk-old" });
+			expect(auth.get("my-gw")).toEqual({ type: "api_key", key: "sk-old", origin: "https://old.example.test" });
 			// Once the key is removed the move is a fresh binding.
 			await auth.remove("my-gw");
 			expect(await replace("https://new.example.test/v1", "sk-new")).toMatchObject({ saved: true });
-			expect(auth.get("my-gw")).toEqual({ type: "api_key", key: "sk-new" });
+			expect(auth.get("my-gw")).toEqual({ type: "api_key", key: "sk-new", origin: "https://new.example.test" });
 		});
 
 		it("sees a key another process stored, through a fresh reload", async () => {
@@ -1546,7 +1555,7 @@ describe("SDK secure-local provider setup controls", () => {
 		it("keeps a same-origin replacement a plain key replacement", async () => {
 			await replace("https://same.example.test/v1", "sk-old");
 			expect(await replace("https://same.example.test/v2", "sk-new")).toMatchObject({ saved: true });
-			expect(auth.get("my-gw")).toEqual({ type: "api_key", key: "sk-new" });
+			expect(auth.get("my-gw")).toEqual({ type: "api_key", key: "sk-new", origin: "https://same.example.test" });
 		});
 	});
 
@@ -1799,6 +1808,18 @@ describe("SDK secure-local provider setup controls", () => {
 			saved: true,
 			credential: "stored",
 		});
+		expect(auth.get("litellm")).toEqual({ type: "api_key", key: pasted.apiKey, origin: new URL(b).origin });
+		delete process.env.LITELLM_API_KEY;
+		// A move confirmation is not a fresh save of the key bound to b.
+		await expect(
+			controls.execute("provider.preset.add", {
+				presetId: "litellm",
+				baseUrl: a,
+				replace: true,
+				keepStoredKey: true,
+			}),
+		).rejects.toMatchObject({ message: "This preset needs an API key." });
+		expect(auth.get("litellm")).toEqual({ type: "api_key", key: pasted.apiKey, origin: new URL(b).origin });
 	});
 
 	it("counts a runtime key where a stored key command yields nothing, and moves it only with confirmation", async () => {
