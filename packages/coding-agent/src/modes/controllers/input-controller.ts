@@ -1609,7 +1609,7 @@ export class InputController {
 		} else if (outcome.reason === "no_active_run") {
 			this.ctx.showWarning("No active run to steer. The message is still waiting for the model switch.");
 		} else if (outcome.reason === "run_bound") {
-			this.ctx.showWarning("This queued message is bound to the current run and cannot be sent as a new prompt");
+			this.ctx.showWarning("This message is bound to its original run. Restore it to the editor to retry.");
 		} else {
 			this.ctx.showStatus("Send already in progress");
 		}

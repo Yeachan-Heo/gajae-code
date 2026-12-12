@@ -3634,6 +3634,7 @@ export class AgentSession {
 	#steeringMessages: QueuedDisplayEntry[] = [];
 	/** Owned local submissions, not executable Agent queue entries until selection/admission finishes. */
 	#pendingSelectionSubmissions = new Map<string, PendingSelectionSubmission>();
+	#forcedSelectionSteers = new WeakMap<AgentMessage, PendingSelectionSubmission>();
 	/** Tracks pending follow-up messages for UI display. Removed when delivered.
 	 *  See `#steeringMessages` for entry shape. */
 	#followUpMessages: QueuedDisplayEntry[] = [];
@@ -4042,6 +4043,16 @@ export class AgentSession {
 		for (const message of messages) {
 			this.#externalSteerMessages.delete(message);
 			this.#sequentialSteerMessages.delete(message);
+			const pending = this.#forcedSelectionSteers.get(message);
+			if (!pending) continue;
+			this.#forcedSelectionSteers.delete(message);
+			// Disowned before polling: restore only an editable draft, never executable work.
+			pending.waiting = false;
+			this.#pendingSelectionSubmissions.set(
+				this.#queuedMessageEditId(pending.mode, pending.entry.sequence),
+				pending,
+			);
+			this.#refreshPendingSelectionSubmission(pending);
 		}
 		this.#fireQueuedRemovalHooks(messages);
 	}
@@ -4241,6 +4252,7 @@ export class AgentSession {
 		let callbackError: unknown;
 		for (const message of messages) {
 			if (promotion?.startsOwnRun === false) this.#queuedRunStartFailureHooks.delete(message);
+			this.#forcedSelectionSteers.delete(message);
 			const steerHook = this.#steerPromotionHooks.get(message);
 			if (steerHook) {
 				this.#steerPromotionHooks.delete(message);
@@ -8554,7 +8566,9 @@ export class AgentSession {
 	}
 
 	#retirePendingSelectionSubmission(pending: PendingSelectionSubmission): void {
-		if (this.#pendingSelectionSubmissions.delete(this.#queuedMessageEditId(pending.mode, pending.entry.sequence))) {
+		const id = this.#queuedMessageEditId(pending.mode, pending.entry.sequence);
+		if (this.#pendingSelectionSubmissions.get(id) === pending) {
+			this.#pendingSelectionSubmissions.delete(id);
 			this.#refreshPendingSelectionSubmission(pending);
 		}
 	}
@@ -18657,13 +18671,17 @@ export class AgentSession {
 		const deepInterviewUserIntentEpoch =
 			claimsGenuineUserIntent && !this.isStreaming ? this.#claimDeepInterviewUserIntent() : undefined;
 		const onQueuedAfterAdmission = pending
-			? (_message: AgentMessage, cancelQueued: () => boolean): void => {
+			? (message: AgentMessage, cancelQueued: () => boolean): void => {
 					if (admissionSignal.aborted) {
 						if (cancelQueued()) throw promptPreflightCancelledError();
 						throw new Error("This message was already delivered; check the conversation before resending.");
 					}
 					// Transfer ownership synchronously with queue admission, before another UI
 					// action can withdraw the waiter while leaving its executable copy behind.
+					if (pending.forcedRun !== undefined) {
+						// Separate identity so late preflight/finally cleanup cannot retire a restored draft.
+						this.#forcedSelectionSteers.set(message, { ...pending, controller: new AbortController() });
+					}
 					this.#retirePendingSelectionSubmission(pending);
 				}
 			: undefined;
@@ -21525,7 +21543,11 @@ export class AgentSession {
 				id,
 				text: pending.entry.text,
 				mode: pending.mode,
-				label: pending.waiting ? "Waiting for model switch" : "Preparing",
+				label: pending.waiting
+					? "Waiting for model switch"
+					: pending.forcedRun
+						? "Not sent — edit to retry"
+						: "Preparing",
 				moveDisabledReason: "Cannot move a submission before queue admission",
 			});
 		}
@@ -22750,6 +22772,7 @@ export class AgentSession {
 		if (pending) {
 			// Explicit send-now transfers only this waiter into the current run. Other
 			// submissions retain their selection fence; never abort the predecessor here.
+			if (!pending.waiting && pending.forcedRun !== undefined) return { kind: "refused", reason: "run_bound" };
 			if (!pending.waiting || pending.forcedRun !== undefined) return { kind: "refused", reason: "duplicate" };
 			const run = this.activePromptHandle;
 			if (!this.agent.state.isStreaming || run === undefined) return { kind: "refused", reason: "no_active_run" };

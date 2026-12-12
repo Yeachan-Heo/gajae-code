@@ -702,6 +702,7 @@ describe("pending model switch submissions (#8340)", () => {
 		expect(
 			h.agent.state.messages.filter(m => m.role === "user" && JSON.stringify(m.content).includes(sentinel)),
 		).toHaveLength(1);
+		expect(h.live.getQueuedMessageEntries()).toEqual([]);
 	});
 
 	for (const newerImage of [false, true]) {
@@ -2961,6 +2962,23 @@ describe("InputController availability-gated navigation palette entries", () => 
 			created.ctx.updatePendingMessagesDisplay = vi.fn();
 			return created;
 		}
+
+		it("directs recovery of an unsent run-bound row to the editor", async () => {
+			const { ctx, editor } = streamingContextWithDraft();
+			editor.setText("");
+			ctx.showWarning = vi.fn();
+			Object.assign(ctx.session, {
+				drainableQueuedMessageCount: 1,
+				getQueuedMessageEntries: () => [{ id: "followUp:1", text: "recover me" }],
+				cancelAndSubmit: async () => ({ kind: "refused", reason: "run_bound" }),
+			});
+			await listPalette(ctx)
+				.find(action => action.id === "app.message.sendNow")
+				?.handler();
+			expect(ctx.showWarning).toHaveBeenCalledWith(
+				"This message is bound to its original run. Restore it to the editor to retry.",
+			);
+		});
 
 		it("passes the trimmed draft to cancelAndSubmit exactly once and clears on submitted", async () => {
 			const { ctx, editor, spies } = streamingContextWithDraft();

@@ -84,7 +84,7 @@ describe("AgentSession concurrent prompt guard", () => {
 		}
 	});
 
-	async function createSession() {
+	async function createSession(onStream?: (stream: AssistantMessageEventStream) => void) {
 		const model = getBundledModel("anthropic", "claude-sonnet-4-5")!;
 		let abortSignal: AbortSignal | undefined;
 
@@ -101,6 +101,7 @@ describe("AgentSession concurrent prompt guard", () => {
 				const stream = new AssistantMessageEventStream();
 				queueMicrotask(() => {
 					stream.push({ type: "start", partial: createAssistantMessage("") });
+					onStream?.(stream);
 					if (abortSignal) {
 						abortSignal.addEventListener(
 							"abort",
@@ -159,6 +160,34 @@ describe("AgentSession concurrent prompt guard", () => {
 		}
 		expect(session.getQueuedMessageEntries()).toHaveLength(0);
 		expect(session.agent.state.messages).toHaveLength(0);
+	});
+
+	it("restores an admitted send-now row for editing if the provider fails before polling", async () => {
+		const started = Promise.withResolvers<AssistantMessageEventStream>();
+		await createSession(started.resolve);
+		const first = session.prompt("first");
+		const stream = await started.promise;
+		const selection = session.setDefaultModelSelection(session.model!, undefined);
+		const sending = session.prompt("recover me", { streamingBehavior: "followUp" });
+		try {
+			const [row] = session.getQueuedMessageEntries();
+			expect(await session.cancelAndSubmit(row!.text, { queuedEntryId: row!.id })).toEqual({ kind: "submitted" });
+			expect(session.agent.snapshotSteering()).toHaveLength(1);
+		} finally {
+			stream.push({
+				type: "error",
+				reason: "error",
+				error: { ...createAssistantMessage(""), stopReason: "error", errorMessage: "invalid request" },
+			});
+			await Promise.all([first.catch(() => {}), selection, sending]);
+		}
+		expect(session.agent.snapshotSteering()).toHaveLength(0);
+		expect(session.agent.snapshotFollowUp()).toHaveLength(0);
+		const rows = session.getQueuedMessageEntries();
+		expect(rows).toHaveLength(1);
+		expect(rows[0]?.label).toBe("Not sent — edit to retry");
+		expect(session.removeQueuedMessageForEditing(rows[0]!.id)).toBe("recover me");
+		expect(session.getQueuedMessageEntries()).toEqual([]);
 	});
 
 	it("should throw when prompt() called while streaming", async () => {
