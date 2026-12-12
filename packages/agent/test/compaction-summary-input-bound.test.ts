@@ -170,4 +170,28 @@ describe("generateSummary request stays within the context window", () => {
 			budgetTokens + templateSlackTokens,
 		);
 	});
+
+	it("leaves room for the previous summary and the conversation on a small window with the default reserve", async () => {
+		const requests: Array<{ context: Context; maxTokens?: number }> = [];
+		vi.spyOn(ai, "completeSimple").mockImplementation(async (_model, context, options) => {
+			requests.push({ context: context as Context, maxTokens: (options as { maxTokens?: number })?.maxTokens });
+			return makeAssistantMessage("summary text");
+		});
+		const smallWindow: Model = { ...MODEL, contextWindow: 16_384 };
+		const messages: AgentMessage[] = [
+			{ role: "user", content: "Fix the flaky login test", timestamp: Date.now() },
+			makeAssistantMessage("Reading the test file first."),
+		];
+
+		await generateSummary(messages, smallWindow, 16_384, "test-key", undefined, undefined, "## Goal\nShip the fix");
+
+		expect(requests).toHaveLength(1);
+		const { context, maxTokens } = requests[0];
+		const promptText = (context.messages[0].content as Array<{ type: "text"; text: string }>)[0].text;
+		// The default reserve alone (0.8 × 16384) would leave a negative input budget and drop both.
+		expect(promptText).toContain("Fix the flaky login test");
+		expect(promptText).toContain("## Goal\nShip the fix");
+		expect(promptText).not.toContain("elided");
+		expect(maxTokens).toBe((16_384 - 4_096) / 2);
+	});
 });

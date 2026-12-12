@@ -943,9 +943,23 @@ export function boundConversationTextForSummary(
 function summaryInputBudgetTokens(model: Model, outputMaxTokens: number): number | undefined {
 	const contextWindow = model.contextWindow;
 	if (!Number.isFinite(contextWindow) || contextWindow <= 0) return undefined;
-	const OVERHEAD_TOKENS = 4096;
-	const SAFETY_FACTOR = 0.6;
-	return Math.floor((contextWindow - Math.max(0, outputMaxTokens) - OVERHEAD_TOKENS) * SAFETY_FACTOR);
+	return Math.floor(
+		(contextWindow - Math.max(0, outputMaxTokens) - SUMMARY_PROMPT_OVERHEAD_TOKENS) * SUMMARY_INPUT_SAFETY_FACTOR,
+	);
+}
+
+const SUMMARY_PROMPT_OVERHEAD_TOKENS = 4096;
+const SUMMARY_INPUT_SAFETY_FACTOR = 0.6;
+
+/**
+ * Output tokens to reserve for a summary: `requested`, but never more than half of what the window leaves
+ * after the prompt overhead. On a small window the default reserve would otherwise leave no input budget,
+ * and the request would drop the conversation and the previous summary it is meant to summarize.
+ */
+function summaryOutputTokens(model: Model, requested: number): number {
+	const contextWindow = model.contextWindow;
+	if (!Number.isFinite(contextWindow) || contextWindow <= 0) return requested;
+	return Math.max(0, Math.min(requested, Math.floor((contextWindow - SUMMARY_PROMPT_OVERHEAD_TOKENS) / 2)));
 }
 
 /**
@@ -1067,7 +1081,7 @@ export async function generateSummary(
 	options?: SummaryOptions,
 ): Promise<string> {
 	assertEndpointConfiguration(options?.endpointConfiguration);
-	const maxTokens = Math.floor(0.8 * reserveTokens);
+	const maxTokens = summaryOutputTokens(model, Math.floor(0.8 * reserveTokens));
 
 	// Use update prompt if we have a previous summary, otherwise initial prompt
 	let basePrompt = previousSummary ? UPDATE_SUMMARIZATION_PROMPT : SUMMARIZATION_PROMPT;
@@ -1824,7 +1838,7 @@ async function generateTurnPrefixSummary(
 	options?: SummaryOptions,
 ): Promise<string> {
 	assertEndpointConfiguration(options?.endpointConfiguration);
-	const maxTokens = Math.floor(0.5 * reserveTokens); // Smaller budget for turn prefix
+	const maxTokens = summaryOutputTokens(model, Math.floor(0.5 * reserveTokens)); // Smaller budget for turn prefix
 
 	const llmMessages = (options?.convertToLlm ?? convertToLlm)(messages);
 	const conversationText = clippedSummaryConversation(serializeConversation(llmMessages), model, maxTokens);
