@@ -207,7 +207,7 @@ export declare class NotificationServer {
    * `state_root` (when given) is where the endpoint discovery file is written
    * (e.g. `<repo>/.gjc/state`). `resolver_available` defaults to `true`.
    */
-  constructor(sessionId: string, token: string, stateRoot?: string | undefined | null, resolverAvailable?: boolean | undefined | null)
+  constructor(sessionId: string, token: string, stateRoot?: string | undefined | null, resolverAvailable?: boolean | undefined | null, idleReleaseV1?: boolean | undefined | null)
   /** Register the reply callback. Must be called before [`Self::start`]. */
   onReply(callback: (err: null | Error, reply: ReplyEvent) => void): void
   /**

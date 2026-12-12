@@ -462,6 +462,7 @@ function pendingCleanupSessionId(response: BrokerResponse): string | undefined {
 }
 
 const LIFECYCLE_OPERATIONS = new Set([
+	"session.release_idle",
 	"session.create",
 	"session.fork",
 	"session.resume",
@@ -1260,6 +1261,7 @@ export function normalizeBrokerInput(operation: string, input: Record<string, un
 		operation !== "session.fork" &&
 		operation !== "session.resume" &&
 		operation !== "session.close" &&
+		operation !== "session.release_idle" &&
 		operation !== "session.delete" &&
 		operation !== "session.reconcile_uncertain"
 	)
@@ -1533,6 +1535,7 @@ function sameSessionControlAuthority(
 }
 
 const SESSION_TARGETED_LIFECYCLE_OPERATIONS: ReadonlySet<string> = new Set([
+	"session.release_idle",
 	"session.close",
 	"session.resume",
 	"session.delete",
@@ -1567,6 +1570,7 @@ function lifecycleTarget(operation: string, input: Record<string, unknown>): unk
 		case "session.reconcile_uncertain":
 			return { sessionId: id };
 		case "session.close":
+		case "session.release_idle":
 			return { sessionId: id, ...closeTargetAuthority(input) };
 		default:
 			return { operation, root, sessionId: id };
@@ -6017,6 +6021,20 @@ export class Broker {
 		const normalization = normalizeBrokerInput(operation, input);
 		if (isBrokerResponse(normalization)) return normalization;
 		input = normalization.input;
+		if (operation === "session.release_idle") {
+			if (
+				!closeTargetAuthority(input).endpointIncarnation ||
+				(input.ifIdle !== undefined && input.ifIdle !== true) ||
+				input.forceReleaseStaleWorktree !== undefined ||
+				input.forceRetireStale !== undefined
+			)
+				return error(
+					"invalid_input",
+					"Idle release requires exact endpoint authority and cannot force retirement.",
+				);
+			if (this.#spawnAuthority?.claims().some(claim => claim.childId === input.sessionId))
+				return error("close_refused", "Spawn-owned hosts do not support idle release.");
+		}
 		const fingerprint = lifecycleFingerprint(operation, input);
 		if (operation === "session.list") {
 			if (input.cursor === undefined) await this.index.refresh();
@@ -6181,7 +6199,8 @@ export class Broker {
 		const metadata = {
 			operationKey,
 			fingerprint,
-			...(operation === "session.close" && typeof input.sessionId === "string"
+			...((operation === "session.close" || operation === "session.release_idle") &&
+			typeof input.sessionId === "string"
 				? { intendedSessionId: input.sessionId }
 				: {}),
 			...(operation === "session.close" &&

@@ -239,10 +239,12 @@ impl NotificationServer {
 		token: String,
 		state_root: Option<String>,
 		resolver_available: Option<bool>,
+		idle_release_v1: Option<bool>,
 	) -> Self {
 		let mut config = ServerConfig::new(session_id, token);
 		config.state_root = state_root.map(PathBuf::from);
 		config.resolver_available = resolver_available.unwrap_or(true);
+		config.idle_release_v1 = idle_release_v1.unwrap_or(false);
 		// TS always owns gate resolution, so the core forwards replies.
 		config.forward_replies = true;
 		Self {
@@ -312,6 +314,9 @@ impl NotificationServer {
 			.ok_or_else(|| Error::from_reason("notification server already started"))?;
 		if self.on_reply.lock().is_none() {
 			config.resolver_available = false;
+		}
+		if self.on_frame.lock().is_none() {
+			config.idle_release_v1 = false;
 		}
 		let session_id = config.session_id.clone();
 		let handle = gjc_sdk::start(config)
@@ -1200,8 +1205,13 @@ mod tests {
 
 	#[tokio::test]
 	async fn active_arbitrated_lease_rejects_legacy_replacement_without_clearing_the_fence() {
-		let server =
-			super::NotificationServer::new("session".to_owned(), "token".to_owned(), None, Some(true));
+		let server = super::NotificationServer::new(
+			"session".to_owned(),
+			"token".to_owned(),
+			None,
+			Some(true),
+			None,
+		);
 		server.start().await.expect("server starts");
 		let arbitrated = r#"{"id":"presentation","kind":"ask","sessionId":"session","question":"question","controls":[]}"#;
 		let lease = server

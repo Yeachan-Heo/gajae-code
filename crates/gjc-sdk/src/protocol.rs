@@ -1249,6 +1249,8 @@ pub mod capabilities {
 	pub const INBOUND_ACK: &str = "inbound_ack";
 	/// Application-level client ping/server pong.
 	pub const CLIENT_PING_PONG: &str = "client_ping_pong";
+	/// Host supports fenced idle release without signal escalation.
+	pub const SESSION_RELEASE_IDLE_V1: &str = "session.release_idle.v1";
 	/// Daemon-owned session lifecycle control (create/close/resume ingress).
 	pub const SESSION_LIFECYCLE: &str = "session_lifecycle";
 	/// Replayable readiness signal for late-connecting clients.

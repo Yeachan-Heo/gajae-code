@@ -147,6 +147,7 @@ import { isAutoroutingInactive, markAutoroutingInactive } from "../host/internal
 import { PromptImageUploadStore, retirePromptImageReservation } from "../host/prompt-image-upload";
 import { CursorRegistry, QueryHandlers, RevisionStore, type SessionSurface } from "../host/query";
 import { RESPONSE_CEILING_BYTES } from "../host/query/handlers";
+import { createIdleReleaseHandler } from "../host/session-runtime";
 import type { SdkFrame } from "../host/types";
 import {
 	parseSyntheticModelId,
@@ -5258,6 +5259,73 @@ export function createNotificationsExtension(
 		// build information and required capability while lifecycle startup can settle
 		// a structured failure instead of leaving the lifecycle caller pending.
 		const token = resolveToken();
+		const persistedSessionFile =
+			typeof ctx.sessionManager?.getSessionFile === "function" ? ctx.sessionManager.getSessionFile() : null;
+		const reconciliationSessionId =
+			typeof ctx.sessionManager?.getSessionId === "function" ? ctx.sessionManager.getSessionId() : "";
+		const sessionFile = reconciliationSessionId
+			? resolveReconciliationSessionFile(persistedSessionFile, stateRoot, String(reconciliationSessionId))
+			: null;
+		const durableStore =
+			sessionFile && reconciliationSessionId
+				? createReconciliationStore({ sessionFile, sessionId: String(reconciliationSessionId) })
+				: null;
+		let registration: SessionIndexEvent | undefined;
+		let publishedEndpointUrl: string | undefined;
+		let inboundWork = 0;
+		// Native hello is fixed at construction. Opt in only for the exact handler
+		// installed below, never for an ambient lifecycle request environment variable.
+		const releaseIdle = createIdleReleaseHandler({
+			ctx,
+			sessionId: id,
+			sessionFile,
+			stateRoot: endpointStateRoot,
+			token,
+			brokerRegistrationRequired: lifecycleRequired,
+			lifecycleRequestId,
+			ephemeral: options.ephemeral,
+			registration: () => registration,
+			endpointUrl: () => publishedEndpointUrl,
+			store: durableStore,
+			async ready() {
+				await reconciliationReady;
+				await kindReconciliation.drain();
+				return reconciliationProducers.size === 0;
+			},
+			captureOwner() {
+				const owner = runtime;
+				if (!owner) return undefined;
+				return {
+					idle: () =>
+						runtimes.get(id) === owner &&
+						!extensionShuttingDown &&
+						!lifecycleStartupCapability?.cancelled &&
+						!owner.stopping &&
+						!owner.inboundFenced &&
+						!owner.busy &&
+						!owner.activePromptCorrelation &&
+						!owner.pendingInbound.size &&
+						!owner.deferredInboundControls.length &&
+						!owner.inFlightTools.size &&
+						!inboundWork &&
+						!identityControlInFlight &&
+						!pendingInteractive.size &&
+						!pendingPromptCorrelations.length &&
+						!pendingPromptCorrelationsBySdkRunToken.size &&
+						!inFlightGateResolutions.size &&
+						!reconciliationProducers.size &&
+						!queuedRemovalTerminals.size &&
+						!sessionLifecycleTasks.size &&
+						!branchStartupTasks.size &&
+						[...promptSubmissions.values()].every(
+							submission => submission.terminal && submission.phase === "delivered",
+						),
+					fence() {
+						owner.inboundFenced = true;
+					},
+				};
+			},
+		});
 		let server: NotificationServer;
 		try {
 			const { NotificationServer, nativeBuildInfo } = sdkBusNatives();
@@ -5266,7 +5334,7 @@ export function createNotificationsExtension(
 				nativeVersion: nativeBuildInfo().version,
 				notificationServer: NotificationServer.prototype,
 			});
-			server = new NotificationServer(id, token, endpointStateRoot, true);
+			server = new NotificationServer(id, token, endpointStateRoot, true, releaseIdle !== undefined);
 		} catch (error) {
 			if (lifecycleRequired) return failLifecycleStartup("failed", error);
 			throw error;
@@ -5760,17 +5828,6 @@ export function createNotificationsExtension(
 		// (contract documented in ./prompt-reconciliation and ../prompt-status).
 		// Active records never age into terminal; documented TTL/capacity
 		// eviction is the only removal, after which lookups report `unknown`.
-		const persistedSessionFile =
-			typeof ctx.sessionManager?.getSessionFile === "function" ? ctx.sessionManager.getSessionFile() : null;
-		const reconciliationSessionId =
-			typeof ctx.sessionManager?.getSessionId === "function" ? ctx.sessionManager.getSessionId() : "";
-		const sessionFile = reconciliationSessionId
-			? resolveReconciliationSessionFile(persistedSessionFile, stateRoot, String(reconciliationSessionId))
-			: null;
-		const durableStore =
-			sessionFile && reconciliationSessionId
-				? createReconciliationStore({ sessionFile, sessionId: String(reconciliationSessionId) })
-				: null;
 		const kindReconciliation = createKindAwareReconciliation({ store: durableStore });
 		// #4743: reconciliation publications and the executions that produce them
 		// are fire-and-forget at their call sites; without joining the PRODUCERS a
@@ -7392,7 +7449,7 @@ export function createNotificationsExtension(
 			discardPromptAcceptance,
 			onPromptDiverted,
 			onPromptPromoted,
-			() => runtime?.stopping !== true,
+			() => runtime?.stopping !== true && !runtime?.inboundFenced && !host?.releasingIdle,
 			trackGateResolution,
 			admitPromptSubmission,
 			releasePromptAdmission,
@@ -8670,6 +8727,7 @@ export function createNotificationsExtension(
 		}
 
 		sdkRuntime = new SessionSdkSessionRuntime({
+			releaseIdle,
 			secureLocalAuthority,
 			masterOwnerSessionId: options.masterOwnerSessionId,
 			onBrokerRegistered: options.onBrokerRegistered,
@@ -8911,7 +8969,11 @@ export function createNotificationsExtension(
 						acknowledgePrompt(connectionId, { commandId: result.commandId, turnId: result.turnId });
 				}
 
-				if (request.operation === "session.close" && response.ok === true) ctx.shutdown();
+				if (
+					(request.operation === "session.close" || request.operation === "session.release_idle") &&
+					response.ok === true
+				)
+					ctx.shutdown();
 			},
 			control: async (connectionId, frame, signal) => {
 				const request = frame as {
@@ -9194,7 +9256,15 @@ export function createNotificationsExtension(
 			if (!options.runBtwTurn) throw new Error("Ephemeral turns are unavailable.");
 			const generation = initializedRuntime.policyGeneration;
 			if (initializedRuntime.policySuspended) throw new Error("Notification policy is provisional.");
-			const result = await options.runBtwTurn(question, signal);
+			if (initializedRuntime.host.releasingIdle || initializedRuntime.inboundFenced)
+				throw new Error("Session is releasing.");
+			inboundWork++;
+			let result: Awaited<ReturnType<typeof options.runBtwTurn>>;
+			try {
+				result = await options.runBtwTurn(question, signal);
+			} finally {
+				inboundWork--;
+			}
 			if (
 				initializedRuntime.policySuspended ||
 				initializedRuntime.policyGeneration !== generation ||
@@ -9364,6 +9434,7 @@ export function createNotificationsExtension(
 			server.onReply((err, reply) => {
 				if (err || !reply) return;
 				if (
+					initializedRuntime.host.releasingIdle ||
 					runtime?.inboundFenced ||
 					runtime?.stopping ||
 					runtime?.policySuspended ||
@@ -9612,7 +9683,7 @@ export function createNotificationsExtension(
 				if (err || !inbound) return;
 				const notificationOrigin = liveHostCapabilities(inbound.connectionId)?.has(ASK_SELECTED_ACK_CAPABILITY);
 				const admission = notificationInboundAdmission({
-					inboundFenced: initializedRuntime.inboundFenced,
+					inboundFenced: initializedRuntime.inboundFenced || initializedRuntime.host.releasingIdle,
 					policySuspended: runtime?.policySuspended ?? false,
 					notificationOrigin: notificationOrigin ?? false,
 					controlCommand: inbound.kind === "control_command",
@@ -9733,6 +9804,7 @@ export function createNotificationsExtension(
 						// acceptance is signalled by the preflight-acceptance callback instead
 						// of after the await; a rejection (preflight, admission, or later)
 						// still reaches the catch and maps to a rejected ack.
+						inboundWork++;
 						await api.sendUserMessage(content, {
 							...(deliverAsSteer ? { deliverAs: "steer" as const } : {}),
 							onPreflightAcceptCommit: acceptAdmission,
@@ -9750,6 +9822,8 @@ export function createNotificationsExtension(
 							"injection_failed",
 						);
 						logger.warn(`notifications: sendUserMessage failed: ${String(e)}`);
+					} finally {
+						inboundWork--;
 					}
 					return;
 				}
@@ -9800,12 +9874,14 @@ export function createNotificationsExtension(
 						});
 						return;
 					}
-					void executeNotificationControlCommand(
-						parseControlCommandPayload(inbound.commandJson),
-						ctx,
-						api,
-						inbound.sessionId,
-					).then(result => {
+					inboundWork++;
+					try {
+						const result = await executeNotificationControlCommand(
+							parseControlCommandPayload(inbound.commandJson),
+							ctx,
+							api,
+							inbound.sessionId,
+						);
 						if (runtime !== activeRuntime) return;
 						pushSessionFrame(activeRuntime, {
 							type: "control_command_result",
@@ -9816,7 +9892,9 @@ export function createNotificationsExtension(
 							message: result.message,
 							modelChoices: result.modelChoices,
 						});
-					});
+					} finally {
+						inboundWork--;
+					}
 				}
 			});
 
@@ -9843,6 +9921,7 @@ export function createNotificationsExtension(
 			};
 			emitSessionEvent(initializedRuntime, identityHeader);
 			const endpoint = await sdkRuntime.startTransport();
+			publishedEndpointUrl = endpoint.url;
 			initializedRuntime.notificationOwnerState = "ready";
 			if (notificationsEnabledForSession && settingsAvailable && settings) {
 				// Daemon ownership is acquired AFTER the core SDK endpoint is
@@ -9940,8 +10019,8 @@ export function createNotificationsExtension(
 					throwIfLifecycleStopped();
 					const locator = await resolveSessionLocator(ctx.cwd, endpointStateRoot);
 					const endpointPath = path.join(endpointStateRoot, "sdk", `${id}.json`);
-					const endpointMtimeMs = fs.statSync(endpointPath).mtimeMs;
 					const endpointIdentity = fs.statSync(endpointPath, { bigint: true });
+					const endpointMtimeMs = Number(endpointIdentity.mtimeNs) / 1_000_000;
 					const endpointFileId = `${endpointIdentity.dev}:${endpointIdentity.ino}`;
 					const hostProcessIncarnation = processIncarnation(process.pid);
 					const direct = await reattestMasterSessionIdentity({
@@ -9956,7 +10035,6 @@ export function createNotificationsExtension(
 						processIncarnation: hostProcessIncarnation,
 					});
 					throwIfLifecycleStopped();
-					let registration: SessionIndexEvent | undefined;
 					await host.registerWithBroker({
 						// The endpoint is written before registration. Its exact mtime
 						// binds this index generation to that discovery record.
