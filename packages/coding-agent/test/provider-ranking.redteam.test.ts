@@ -319,6 +319,7 @@ describe("/provider preset CLI surface", () => {
 			"minimax",
 			"minimax-cn",
 			"aigrow",
+			"atlara",
 			"cheaper-inference",
 			"cloudgpu",
 			"ionet",

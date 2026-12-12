@@ -54,6 +54,41 @@ const glm = getBundledModel("alibaba-token-plan", "glm-5.2") as Model<"openai-co
 const deepseek = getBundledModel("alibaba-token-plan", "deepseek-v4-flash-0731") as Model<"openai-completions">;
 
 describe("Alibaba Token Plan reasoning request parameters", () => {
+	it("serializes Qwen4 Max visual input in its Responses request", async () => {
+		const model = getBundledModel<"openai-responses">("alibaba-token-plan", "qwen4-max");
+		const { promise, resolve } = Promise.withResolvers<Record<string, unknown>>();
+		streamOpenAIResponses(
+			model,
+			{
+				messages: [
+					{
+						role: "user",
+						content: [
+							{ type: "text", text: "Describe this image" },
+							{ type: "image", data: "AAA", mimeType: "image/png" },
+						],
+						timestamp: 0,
+					},
+				],
+			},
+			{
+				apiKey: "test-key",
+				signal: createAbortedSignal(),
+				onPayload: payload => resolve(payload as Record<string, unknown>),
+			},
+		);
+		const payload = await promise;
+		expect(payload.input).toEqual([
+			{
+				role: "user",
+				content: [
+					{ type: "input_text", text: "Describe this image" },
+					{ type: "input_image", image_url: "data:image/png;base64,AAA", detail: "auto" },
+				],
+			},
+		]);
+	});
+
 	it("resolves only the documented Alibaba Token Plan credential environment variable", () => {
 		Bun.env.ALIBABA_TOKEN_PLAN_API_KEY = "alibaba-token-plan-test-key";
 		expect(getEnvApiKey("alibaba-token-plan")).toBe("alibaba-token-plan-test-key");
