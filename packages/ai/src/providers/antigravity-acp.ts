@@ -81,6 +81,7 @@ import { AssistantMessageEventStream } from "../utils/event-stream";
 import type { TransportFailureFacts } from "../utils/fallback-transport";
 import { getStreamFirstEventTimeoutMs, getStreamIdleTimeoutMs } from "../utils/idle-iterator";
 import { normalizeSchemaForMCP, toolWireSchema } from "../utils/schema";
+import { UNSUPPORTED_ACP_CLIENT_METHODS } from "./acp-unsupported-client";
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -1471,6 +1472,7 @@ class AntigravityAcpBridge implements ProviderSessionState {
 
 	#client(): Client {
 		return {
+			...UNSUPPORTED_ACP_CLIENT_METHODS,
 			requestPermission: params => this.#handlePermission(params),
 			sessionUpdate: notification => {
 				const update = notification.update;

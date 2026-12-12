@@ -29,6 +29,7 @@ import { CREDENTIAL_STORE_UNREADABLE_MESSAGE } from "../session/credential-store
 import {
 	type CredentialPreferenceEntryValue,
 	isValidCredentialPreferenceCap,
+	parseCredentialStoreIdentity,
 	parsePreferenceAccount,
 	resolveStartupAuthConfig,
 	type StartupAuthConfigSnapshot,
@@ -222,11 +223,7 @@ async function writePersistentPin(
 		// the YAML writer lock so a reused email cannot retarget the pin.
 		if (pin) pin.storage.resolveOAuthPinTarget(provider, pin.target.canonicalSelector);
 		const pins = pinsFromCurrent(current);
-		const currentAuth = asRecord(current.auth);
-		const existingStoreIdentity =
-			typeof currentAuth?.credentialPinStoreIdentity === "string"
-				? currentAuth.credentialPinStoreIdentity.trim()
-				: undefined;
+		const existingStoreIdentity = parseCredentialStoreIdentity(asRecord(current.auth)?.credentialPinStoreIdentity);
 		if (
 			Object.values(pins).some(value => value.startsWith("id:")) &&
 			credentialStoreIdentity &&

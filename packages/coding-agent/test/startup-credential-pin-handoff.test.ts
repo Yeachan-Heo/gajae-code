@@ -1,4 +1,5 @@
 import { describe, expect, setDefaultTimeout, test } from "bun:test";
+import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { getBundledModel } from "@gajae-code/ai";
 import type { UsageProvider } from "@gajae-code/ai/usage";
@@ -394,16 +395,24 @@ describe("startup credential pin handoff", () => {
 	});
 
 	test("resumed durable AUTO and pin choices override the global paid pin", async () => {
-		for (const resumedChoice of ["auto", "pin"] as const) {
+		for (const resumedChoice of ["auto", "pin", "legacy-alias"] as const) {
 			using tempDir = TempDir.createSync(`@gjc-startup-pin-resume-${resumedChoice}-`);
-			const fixture = await createCredentialFixture(tempDir.path());
+			const profile = path.join(tempDir.path(), "profile");
+			await fs.mkdir(profile);
+			const alias = path.join(tempDir.path(), "alias");
+			if (resumedChoice === "legacy-alias") {
+				await fs.symlink(profile, alias, process.platform === "win32" ? "junction" : "dir");
+			}
+			const fixture = await createCredentialFixture(profile);
+			const storeIdentity = `local:${await fs.realpath(path.join(profile, "auth.db"))}`;
 			const sessionManager = SessionManager.inMemory(fixture.root);
 			sessionManager.appendCustomEntry("auth-credential-pin", {
 				v: 1,
 				scopeId: "credential-scope",
 				provider: fixture.provider,
 				pin: resumedChoice === "auto" ? { auto: true } : { kind: "id", value: String(fixture.wrongRowId) },
-				credentialStoreIdentity: "fixture-store",
+				credentialStoreIdentity:
+					resumedChoice === "legacy-alias" ? `local:${path.join(alias, "auth.db")}` : storeIdentity,
 			});
 			let session: AgentSession | undefined;
 			using _blockedFetch = hookFetch(() => {
@@ -413,7 +422,7 @@ describe("startup credential pin handoff", () => {
 				const result = await createAgentSession({
 					...sessionOptions(fixture),
 					sessionManager,
-					startupAuthConfig: snapshot(fixture.provider, `id:${fixture.paidRowId}`),
+					startupAuthConfig: snapshot(fixture.provider, `id:${fixture.paidRowId}`, storeIdentity),
 					modelRegistryStartupMutation: { owner: "cli-root", onAttempt: () => {} },
 				});
 				session = result.session;

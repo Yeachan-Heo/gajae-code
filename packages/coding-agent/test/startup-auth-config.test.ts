@@ -77,7 +77,7 @@ describe("startup auth config", () => {
 		tempDirs.push(absentDir);
 		await expect(resolveStartupAuthConfig(absentDir)).resolves.toEqual({
 			broker: null,
-			credentialStoreIdentity: `local:${getAgentDbPath(absentDir)}`,
+			credentialStoreIdentity: `local:${getAgentDbPath(await fs.realpath(absentDir))}`,
 			credentialRankingMode: "balanced",
 			credentialPins: {},
 			credentialPreferences: {},
@@ -86,11 +86,23 @@ describe("startup auth config", () => {
 		const emptyDir = await makeAgentDir("");
 		await expect(resolveStartupAuthConfig(emptyDir)).resolves.toEqual({
 			broker: null,
-			credentialStoreIdentity: `local:${getAgentDbPath(emptyDir)}`,
+			credentialStoreIdentity: `local:${getAgentDbPath(await fs.realpath(emptyDir))}`,
 			credentialRankingMode: "balanced",
 			credentialPins: {},
 			credentialPreferences: {},
 		});
+	});
+
+	it("keeps the same local identity when an alias is used before SQLite creates the database", async () => {
+		clearAuthEnv();
+		const profile = await makeAgentDir("");
+		const alias = path.join(await makeAgentDir(""), "alias");
+		await fs.symlink(profile, alias, process.platform === "win32" ? "junction" : "dir");
+		const before = await resolveStartupAuthConfig(alias);
+		const store = await SqliteAuthCredentialStore.open(getAgentDbPath(profile));
+		store.close();
+		const after = await resolveStartupAuthConfig(profile);
+		expect(before.credentialStoreIdentity).toBe(after.credentialStoreIdentity);
 	});
 
 	it("fails closed with a typed unreadable-config error", async () => {

@@ -14,7 +14,7 @@ import {
 	type UsageWindow,
 } from "@gajae-code/ai/core";
 import type { RawSettings, Settings, SettingsAtomicPatch } from "../config/settings";
-import { parsePersistedCredentialSelector } from "./startup-auth-config";
+import { parseCredentialStoreIdentity, parsePersistedCredentialSelector } from "./startup-auth-config";
 
 /** A redacted usage observation attached to an account row. */
 export interface AccountUsageCache extends CachedUsageReport {}
@@ -611,8 +611,7 @@ export function persistentPinRemovalPatches(
 	const selector = typeof raw === "string" ? parsePersistedCredentialSelector(raw) : undefined;
 	if (!selector || !selectorMatchesRemovedRow(selector, provider, inventory, removed)) return [];
 	if (selector.kind === "id") {
-		const pinStore =
-			typeof auth?.credentialPinStoreIdentity === "string" ? auth.credentialPinStoreIdentity.trim() : "";
+		const pinStore = parseCredentialStoreIdentity(auth?.credentialPinStoreIdentity);
 		if (!activeStoreIdentity || pinStore !== activeStoreIdentity) return [];
 	}
 	const nextPins = { ...pins };
