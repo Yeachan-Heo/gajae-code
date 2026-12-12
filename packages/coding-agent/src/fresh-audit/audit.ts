@@ -558,6 +558,12 @@ async function runAdmittedFreshAudit(session: AgentSession, options: RunFreshAud
 	if (attachments.length > 0 && session.settings.get("images.blockImages")) {
 		throw new Error("Fresh audit cannot read the request images while images.blockImages is enabled.");
 	}
+	// Masking rewrites text only; an image showing a configured secret would reach the critic's provider as is.
+	if (attachments.length > 0 && redact) {
+		throw new Error(
+			"Fresh audit cannot send the request images to the critic while configured secrets are masked: masking does not apply to images.",
+		);
+	}
 	const result = await runCritic({
 		cwd,
 		agent: critic,
@@ -595,6 +601,8 @@ async function runAdmittedFreshAudit(session: AgentSession, options: RunFreshAud
 		// that opens ignore files (a root `.gitignore` symlink could lead outside) before any guard.
 		workspaceTree: { rootPath: cwd, rendered: "", truncated: false, totalLines: 0, agentsMdFiles: [] },
 		...(attachments.length > 0 ? { taskImages: attachments } : {}),
+		// Images the critic's tools return are not masked either.
+		...(redact ? { blockImages: true } : {}),
 		// A private registry keeps the critic out of the process-wide IRC roster, so no
 		// live agent (including the audited one) can message or list it.
 		agentRegistry: new AgentRegistry(),
@@ -619,9 +627,9 @@ async function runAdmittedFreshAudit(session: AgentSession, options: RunFreshAud
 	// The critic's own session unmasks what its tools read, so its output is masked again before it is
 	// stored, string by string: in the raw JSON an escaped or multiline secret no longer matches.
 	const parsed = parseFreshAuditVerdict(result.output);
-	const verdict = redact ? redactStrings(parsed, redact) : parsed;
+	const verdict = redact ? redactStrings(parsed, redact, false) : parsed;
 	const criticOutput = redact
-		? JSON.stringify(redactStrings(JSON.parse(result.output) as unknown, redact))
+		? JSON.stringify(redactStrings(JSON.parse(result.output) as unknown, redact, false))
 		: result.output;
 
 	const record: FreshAuditRecord = {

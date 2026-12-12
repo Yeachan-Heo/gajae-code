@@ -458,6 +458,8 @@ export interface ExecutorOptions {
 	skipIgnoreFiles?: boolean;
 	/** Images attached to the initial task prompt. Ignored for resume and message runs. */
 	taskImages?: ImageContent[];
+	/** Replace every image the child would send its model, including tool-returned ones, with a text placeholder. */
+	blockImages?: boolean;
 	/**
 	 * Use the trusted role prompt and literal assignment without discovered or inherited
 	 * prompt context. Keep only the role's tool list and caller-owned inline extensions;
@@ -1235,6 +1237,14 @@ export async function runSubprocessOnce(options: ExecutorOptions): Promise<Singl
 		// Its context is the trusted prompt alone: no memory backend starts or injects prior-session memory.
 		subagentSettings.set("memory.backend", "off");
 		subagentSettings.set("memories.enabled", false);
+	}
+	if (options.blockImages) {
+		subagentSettings.set("images.blockImages", true);
+		// Summaries convert the transcript without the image filter. This turns off ordinary compaction;
+		// a forced (emergency or overflow-recovery) one still runs, so it must stay local and text-only:
+		// remote compaction sends tool-result images.
+		subagentSettings.set("compaction.enabled", false);
+		subagentSettings.set("compaction.remoteEnabled", false);
 	}
 	if (options.requiredModel) {
 		// Context promotion and compaction can send evidence outside the configured model chain.

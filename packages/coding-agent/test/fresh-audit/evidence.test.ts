@@ -23,6 +23,7 @@ import {
 	type FreshAuditWorkspaceState,
 	hashEvidenceBundle,
 	leavesWorkspaceVolume,
+	redactStrings,
 	redactUnifiedDiff,
 	resolveUserPath,
 	resolveUserRequestImages,
@@ -1210,6 +1211,43 @@ describe("fresh-audit evidence bundle", () => {
 		expect(redactUnifiedDiff(diff, text => text)).toBe(
 			["@@ -1,3 +1,3 @@", WITHHELD_HUNK_LINE, "diff --git a/b b/b", ""].join("\n"),
 		);
+	});
+
+	it("keeps binary fields only for an exact image block or reference outside model-written values", () => {
+		const redact = (text: string) => text.replaceAll("SEKRET", "#MASK#");
+		const ref = { artifact: "artifact://7", mimeType: "image/SEKRET", bytes: 6, sha256: "a".repeat(64) };
+		const masked: unknown = redactStrings(
+			{
+				content: [
+					{ type: "image", data: "SEKRETbase64", mimeType: "image/png" },
+					{ type: "image", data: "SEKRETbase64", mimeType: "image/SEKRET", SEKRET: "SEKRET" },
+					ref,
+					{ ...ref, note: "SEKRET" },
+				],
+				toolCall: {
+					type: "toolCall",
+					arguments: { image: { type: "image", data: "SEKRET", mimeType: "text/plain" } },
+				},
+			},
+			redact,
+		);
+		expect(masked).toEqual({
+			content: [
+				{ type: "image", data: "SEKRETbase64", mimeType: "image/png" },
+				{ type: "image", data: "#MASK#base64", mimeType: "image/#MASK#", "#MASK#": "#MASK#" },
+				{ ...ref, mimeType: "image/#MASK#" },
+				{ ...ref, mimeType: "image/#MASK#", note: "#MASK#" },
+			],
+			toolCall: {
+				type: "toolCall",
+				arguments: { image: { type: "image", data: "#MASK#", mimeType: "text/plain" } },
+			},
+		});
+		expect(redactStrings({ type: "image", data: "SEKRET", mimeType: "image/png" }, redact, false)).toEqual({
+			type: "image",
+			data: "#MASK#",
+			mimeType: "image/png",
+		});
 	});
 
 	it("keeps a diff unchanged when no secret spans its lines, including a no-newline marker", () => {
@@ -2409,6 +2447,33 @@ describe("fresh-audit evidence bundle", () => {
 			fs.writeFileSync(path.join(outside, "grafts"), "");
 			fs.symlinkSync(path.join(outside, "grafts"), path.join(grafts, ".git", "info", "grafts"));
 			await refused(grafts, "is a link or not a regular file");
+		});
+
+		itInertGit("keeps changes outside a subdirectory workspace out of status and every diff", async () => {
+			for (const born of [true, false]) {
+				const dir = repo();
+				const sub = path.join(dir, "sub");
+				fs.mkdirSync(sub);
+				fs.writeFileSync(path.join(dir, "sibling.txt"), "sibling-base\n");
+				fs.writeFileSync(path.join(sub, "inside.txt"), "inside-base\n");
+				gitIn(dir, "add", ".");
+				if (born) gitIn(dir, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "init");
+				fs.writeFileSync(path.join(dir, "sibling.txt"), "sibling-secret-change\n");
+				fs.writeFileSync(path.join(dir, "sibling-untracked.txt"), "x\n");
+				fs.writeFileSync(path.join(sub, "inside.txt"), "inside-change\n");
+				fs.writeFileSync(path.join(sub, "inside-untracked.txt"), "x\n");
+				const state = await collectWorkspaceState(sub);
+				expect(state.kind).toBe("git");
+				if (state.kind !== "git") continue;
+				expect(state.status).toContain("sub/inside.txt");
+				expect(state.status).toContain("sub/inside-untracked.txt");
+				expect(state.diff).toContain("+inside-change");
+				expect(`${state.status}${state.diff}`).not.toContain("sibling");
+				// The repository root as workspace still sees both.
+				const whole = await collectWorkspaceState(dir);
+				expect(whole.kind).toBe("git");
+				if (whole.kind === "git") expect(whole.diff).toContain("+sibling-secret-change");
+			}
 		});
 
 		itInertGit("still reads a submodule, whose config names its own working tree", async () => {

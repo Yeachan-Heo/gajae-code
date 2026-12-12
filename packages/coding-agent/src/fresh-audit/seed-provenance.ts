@@ -7,6 +7,8 @@
  * an ordinary custom message: it carries no requests and commits no cleanup.
  */
 import { createHash, randomUUID } from "node:crypto";
+import { constants as fsConstants } from "node:fs";
+import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { sessionStateDir } from "../gjc-runtime/session-layout";
 import { writeJsonAtomic } from "../gjc-runtime/state-writer";
@@ -74,6 +76,33 @@ export async function recordRestartSeedProvenance(
 	});
 }
 
+/**
+ * Read a provenance record without following a link anywhere below the
+ * project directory. The transcript names the source session and seed, so a
+ * link planted on that path must not lead the read to another file.
+ */
+async function readProvenanceRecord(cwd: string, sourceSessionId: string, seedId: string): Promise<unknown> {
+	const base = path.resolve(cwd);
+	const file = provenancePath(cwd, sourceSessionId, seedId);
+	const parts = path.relative(base, file).split(path.sep);
+	if (parts.includes("..") || path.isAbsolute(parts[0] ?? "")) throw new Error("provenance path leaves the project");
+	let current = base;
+	for (const [index, part] of parts.entries()) {
+		current = path.join(current, part);
+		const stat = await fs.lstat(current);
+		if (index === parts.length - 1 ? !stat.isFile() : !stat.isDirectory()) {
+			throw new Error(`provenance path is a link or not a plain entry: ${current}`);
+		}
+	}
+	const handle = await fs.open(file, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
+	try {
+		if (!(await handle.stat()).isFile()) throw new Error(`provenance record is not a regular file: ${file}`);
+		return JSON.parse(await handle.readFile("utf8")) as unknown;
+	} finally {
+		await handle.close();
+	}
+}
+
 function isRecord(value: unknown): value is Record<string, unknown> {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
 }
@@ -85,7 +114,7 @@ export async function isRecordedRestartSeed(cwd: string, details: unknown): Prom
 	if (typeof seedId !== "string" || !SEED_ID.test(seedId)) return false;
 	if (typeof sourceSessionId !== "string" || typeof sourceArtifact !== "string") return false;
 	try {
-		const record: unknown = await Bun.file(provenancePath(cwd, sourceSessionId, seedId)).json();
+		const record = await readProvenanceRecord(cwd, sourceSessionId, seedId);
 		return (
 			isRecord(record) &&
 			record.version === 1 &&

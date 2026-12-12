@@ -560,6 +560,61 @@ describe("/fresh-audit runtime", () => {
 		expect(JSON.stringify(seed?.content)).not.toContain("#GJC1_");
 	});
 
+	it("masks a configured secret used as a tool argument name, keeping colliding names apart", async () => {
+		const secret = "ArgKeySecret-5hQ9";
+		const obfuscator = createSecretObfuscator([{ type: "plain", content: secret }]);
+		Object.defineProperty(ctx.session, "secretObfuscator", { get: () => obfuscator });
+		ctx.sessionManager.appendMessage(userMsg("look up the record"));
+		const call = assistantWithTool();
+		const placeholder = obfuscator.obfuscate(secret);
+		call.content = [
+			{
+				type: "toolCall",
+				id: "call-1",
+				name: "bash",
+				arguments: {
+					command: "lookup",
+					[secret]: "first",
+					[placeholder]: "second",
+					shaped: { type: "image", data: "", mimeType: `text/${secret}`, [secret]: secret },
+					ref: { type: "image", data: "", mimeType: `image/${secret}` },
+					exact: { type: "image", data: secret, mimeType: "text/plain" },
+				},
+			},
+		];
+		ctx.sessionManager.appendMessage(call);
+		const { calls, runner } = recordingRunner(
+			JSON.stringify({ ...VERDICT, attachment: { type: "image", data: secret, mimeType: "text/plain" } }),
+		);
+		const result = await runFreshAudit(ctx.session, {
+			runCritic: runner,
+			resolveCritic: async () => forkAllowedCritic(),
+		});
+		const stored = await readArtifact(ctx.session, result.artifact);
+		expect(stored).not.toContain(secret);
+		expect(calls[0].task).not.toContain(secret);
+		const trace = result.record.bundle.trace.entries;
+		const lookup = trace.find(
+			entry => entry.kind === "tool_call" && (entry.arguments as Record<string, unknown>)?.command === "lookup",
+		);
+		expect(lookup?.kind === "tool_call" ? lookup.arguments : undefined).toEqual({
+			command: "lookup",
+			[placeholder]: "first",
+			[`${placeholder}#2`]: "second",
+			// An image-shaped argument with other fields is text like any other; an exact one keeps its data.
+			shaped: { type: "image", data: "", mimeType: `text/${placeholder}`, [placeholder]: placeholder },
+			ref: { type: "image", data: "", mimeType: `image/${placeholder}` },
+			// Arguments are model-written: an exact image shape there has no binary payload to keep.
+			exact: { type: "image", data: placeholder, mimeType: "text/plain" },
+		});
+		// So is the critic's output.
+		expect(JSON.parse(result.record.criticOutput).attachment).toEqual({
+			type: "image",
+			data: placeholder,
+			mimeType: "text/plain",
+		});
+	});
+
 	it("keeps a configured secret in a refused HEAD ref name out of the critic task and the audit record", async () => {
 		const secret = "team\\vault-7731";
 		const obfuscator = createSecretObfuscator([{ type: "plain", content: secret }]);
@@ -1252,6 +1307,28 @@ describe("/fresh-audit runtime", () => {
 		const legacy: Record<string, unknown> = { ...details, userRequests: [{ text: "LEGACY_GOAL" }] };
 		delete legacy.seedId;
 		expect(await isRecordedRestartSeed(cwd, legacy)).toBe(false);
+
+		// A link on the provenance path is not followed, at the record or at any directory above it.
+		const seedDir = path.join(sessionStateDir(cwd, previousSessionId), "fresh-audit-restart-seeds");
+		const recordFile = path.join(seedDir, `${details.seedId as string}.json`);
+		const outside = fs.mkdtempSync(path.join(os.tmpdir(), "fresh-audit-provenance-"));
+		try {
+			fs.copyFileSync(recordFile, path.join(outside, path.basename(recordFile)));
+			fs.renameSync(recordFile, `${recordFile}.moved`);
+			fs.symlinkSync(path.join(outside, path.basename(recordFile)), recordFile);
+			expect(await isRecordedRestartSeed(cwd, details)).toBe(false);
+			fs.rmSync(recordFile);
+			fs.renameSync(`${recordFile}.moved`, recordFile);
+			expect(await isRecordedRestartSeed(cwd, details)).toBe(true);
+			fs.renameSync(seedDir, `${seedDir}.moved`);
+			fs.symlinkSync(outside, seedDir);
+			expect(await isRecordedRestartSeed(cwd, details)).toBe(false);
+			fs.rmSync(seedDir);
+			fs.renameSync(`${seedDir}.moved`, seedDir);
+		} finally {
+			fs.rmSync(outside, { recursive: true, force: true });
+		}
+		expect(await isRecordedRestartSeed(cwd, details)).toBe(true);
 
 		// A session whose first message is such a legacy seed: the audit carries none of it.
 		await ctx.session.newSession();
@@ -2333,6 +2410,26 @@ describe("restart cleanup interrupted by a crash", () => {
 			completedBy: successorId,
 			outcome: { failed: [] },
 		});
+	}, 30_000);
+
+	it("retries a cleanup left pending by a close failure when the same session object switches back", async () => {
+		const file = modeStatePath(cwd, sourceId, "ralplan");
+		// A corrupt mode state makes the restart's clear refuse without --force.
+		await Bun.write(file, "{not json");
+		const restarted = await restartFromAuditArtifact(own.session, artifact);
+		expect(restarted?.failed).toEqual([expect.objectContaining({ skill: "ralplan", sessionId: sourceId })]);
+		const successorId = own.session.sessionId;
+		expect(successorId).not.toBe(sourceId);
+		expect((await soleRestartCleanupIntent(cwd, sourceId))?.lastAttempt?.by).toBe(successorId);
+
+		// The same object returns to the source: a new open, so the pending cleanup is retried there.
+		await Bun.write(file, "{still not json");
+		expect(await own.session.switchSession(sourceFile)).toBe(true);
+		expect(own.session.sessionId).toBe(sourceId);
+		const pending = await soleRestartCleanupIntent(cwd, sourceId);
+		expect(pending?.status).toBe("pending");
+		expect(pending?.lastAttempt?.by).toBe(sourceId);
+		expect(pending?.lastAttempt?.outcome.failed.map(entry => entry.skill)).toEqual(["ralplan"]);
 	}, 30_000);
 
 	it("retries only the runs the restart superseded, never a run started afterwards", async () => {
@@ -3713,11 +3810,15 @@ describe("fresh-audit publication and sharing", () => {
 	let registry: ModelRegistry;
 	let openSession: (sessionManager: SessionManager) => Promise<AgentSession>;
 	let beforeCriticReply: (() => Promise<void>) | undefined;
+	/** Critic replies sent, in order, before the yield. */
+	let criticToolCalls: Array<{ name: string; arguments: Record<string, unknown> }> = [];
 	const mock = createMockModel({
 		provider,
 		id,
 		handler: async context => {
 			if (!context.tools?.some(tool => tool.name === "yield")) return { content: ["Acknowledged"] };
+			const next = criticToolCalls.shift();
+			if (next) return { content: [{ type: "toolCall", ...next }] };
 			await beforeCriticReply?.();
 			return { content: [{ type: "toolCall", name: "yield", arguments: { result: { data: VERDICT } } }] };
 		},
@@ -3794,6 +3895,7 @@ describe("fresh-audit publication and sharing", () => {
 
 	afterEach(async () => {
 		beforeCriticReply = undefined;
+		criticToolCalls = [];
 		mock.reset();
 		vi.restoreAllMocks();
 		await ctx?.cleanup();
@@ -4059,6 +4161,37 @@ describe("fresh-audit publication and sharing", () => {
 		expect(firstWireContent()).toContainEqual(IMAGE);
 		expect(audit.record.bundle.userRequests.entries[0].images).toHaveLength(1);
 		expect(files()).toHaveLength(2);
+	});
+
+	it("sends the critic no image while configured secrets are masked, from the request or from a tool", async () => {
+		const obfuscator = createSecretObfuscator([{ type: "plain", content: "MaskedSecret-7Kp2" }]);
+		Object.defineProperty(ctx.session, "secretObfuscator", { get: () => obfuscator, configurable: true });
+		await submit(true);
+		await expect(runFreshAudit(ctx.session)).rejects.toThrow("configured secrets are masked");
+		expect(mock.calls).toHaveLength(0);
+		noPublication();
+
+		// A request without images is audited, but an image the critic reads is replaced before its provider sees it.
+		await ctx.session.newSession();
+		await submit();
+		const png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+		fs.writeFileSync(path.join(ctx.tempDir, "shot.png"), Buffer.from(png, "base64"));
+		criticToolCalls = [{ name: "read", arguments: { path: "shot.png" } }];
+		const created = vi.spyOn(sdkModule, "createAgentSession");
+		await runFreshAudit(ctx.session);
+		// Summaries convert the transcript without the image filter: no ordinary compaction, and a forced one
+		// stays local, where only text is summarized.
+		const criticSettings = created.mock.calls.map(([options]) => options?.settings).at(-1);
+		expect(criticSettings?.get("images.blockImages")).toBe(true);
+		expect(criticSettings?.get("compaction.enabled")).toBe(false);
+		expect(criticSettings?.get("compaction.remoteEnabled")).toBe(false);
+		const afterRead = mock.calls.at(-1)?.context.messages ?? [];
+		const toolResults = afterRead.filter(message => message.role === "toolResult");
+		expect(toolResults).toHaveLength(1);
+		const sent = JSON.stringify(afterRead);
+		expect(sent).not.toContain(png);
+		expect(sent).not.toContain('"type":"image"');
+		expect(sent).toContain("Image reading is disabled.");
 	});
 
 	it("refuses to restart an in-memory audit without switching or retiring its live run", async () => {

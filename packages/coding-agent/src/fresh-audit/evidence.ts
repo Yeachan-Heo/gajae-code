@@ -387,17 +387,31 @@ interface MessageEntryView {
 export type FreshAuditRedactor = (text: string) => string;
 
 /**
- * Copy of `value` with `redact` applied to every string. Image payloads and
- * image references are binary references, not text, and stay as they are.
+ * Copy of `value` with `redact` applied to every string, property names
+ * included: tool arguments are arbitrary string-keyed objects. Two names that
+ * mask to the same text keep both values under numbered names. With
+ * `keepBinary`, an exact image block or image reference keeps its binary
+ * fields; model-written values (tool call arguments, critic output) have no
+ * images, so there an image-shaped object is text like any other.
  */
-export function redactStrings<T>(value: T, redact: FreshAuditRedactor): T {
+export function redactStrings<T>(value: T, redact: FreshAuditRedactor, keepBinary = true): T {
 	if (typeof value === "string") return redact(value) as T;
-	if (Array.isArray(value)) return value.map(item => redactStrings(item, redact)) as T;
+	if (Array.isArray(value)) return value.map(item => redactStrings(item, redact, keepBinary)) as T;
 	if (!value || typeof value !== "object") return value;
 	const record = value as Record<string, unknown>;
-	if ((record.type === "image" && typeof record.data === "string") || isImageRef(value)) return value;
+	const exactImage =
+		record.type === "image" && typeof record.data === "string" && hasOnlyKeys(record, IMAGE_BLOCK_KEYS);
+	if (keepBinary && (exactImage || (isImageRef(value) && hasOnlyKeys(record, IMAGE_REF_KEYS)))) {
+		return (typeof record.mimeType === "string" ? { ...record, mimeType: redact(record.mimeType) } : value) as T;
+	}
 	const copy: Record<string, unknown> = {};
-	for (const [key, item] of Object.entries(record)) copy[key] = redactStrings(item, redact);
+	for (const [key, item] of Object.entries(record)) {
+		const masked = redact(key);
+		let name = masked;
+		for (let n = 2; Object.hasOwn(copy, name); n++) name = `${masked}#${n}`;
+		const modelWritten = record.type === "toolCall" && key === "arguments";
+		copy[name] = redactStrings(item, redact, keepBinary && !modelWritten);
+	}
 	return copy as T;
 }
 
@@ -421,6 +435,13 @@ function messageEntries(entries: readonly SessionEntry[]): MessageEntryView[] {
 		views.push({ message: entry.message, evicted: entry.evictedContent !== undefined });
 	}
 	return views;
+}
+
+const IMAGE_BLOCK_KEYS: readonly string[] = ["type", "data", "mimeType"];
+const IMAGE_REF_KEYS: readonly string[] = ["artifact", "mimeType", "bytes", "sha256"];
+
+function hasOnlyKeys(record: Record<string, unknown>, keys: readonly string[]): boolean {
+	return Object.keys(record).every(key => keys.includes(key));
 }
 
 function isImageRef(value: unknown): value is FreshAuditImageRef {
@@ -1600,12 +1621,16 @@ export async function collectWorkspaceState(
 	try {
 		await assertNestedGitStaysLocal(root, signal);
 		const inert = { inertWorktreeRead: true, signal } as const;
+		// The audit workspace is the session cwd, which may be a subdirectory of the repository: git
+		// runs there, so the pathspec `.` keeps sibling changes out of status and every diff.
+		const scope = ["."] as const;
 		const status = truncateChars(
 			redact(
 				await git.status(checkedCwd, {
 					...inert,
 					porcelainV1: true,
 					untrackedFiles: "all",
+					pathspecs: scope,
 				}),
 			),
 			MAX_GIT_STATUS_CHARS,
@@ -1613,8 +1638,8 @@ export async function collectWorkspaceState(
 		const head = await git.head.sha(checkedCwd, signal, inert);
 		// Without a HEAD commit there is nothing to diff against; report staged and unstaged changes.
 		const diffText = head
-			? await git.diff(checkedCwd, { ...inert, base: "HEAD" })
-			: `${await git.diff(checkedCwd, { ...inert, cached: true })}${await git.diff(checkedCwd, inert)}`;
+			? await git.diff(checkedCwd, { ...inert, base: "HEAD", files: scope })
+			: `${await git.diff(checkedCwd, { ...inert, cached: true, files: scope })}${await git.diff(checkedCwd, { ...inert, files: scope })}`;
 		const diff = truncateChars(redactUnifiedDiff(diffText, redact), MAX_GIT_DIFF_CHARS);
 		return {
 			kind: "git",

@@ -4957,7 +4957,8 @@ export class AgentSession {
 	#activeSkillState: { skill: string; sessionId?: string } | undefined;
 	#durableWorkflowSkillState: { skill: string; sessionId: string } | undefined;
 	#workflowHydrationRetrySessionId: string | undefined;
-	#restartCleanupCheckedSessionId: string | undefined;
+	/** The open (manager and identity generation) whose restart cleanup was last checked. */
+	#restartCleanupCheckedOpen: { manager: SessionManager; generation: number } | undefined;
 
 	// Model registry for API key resolution
 	#modelRegistry: ModelRegistry;
@@ -17449,10 +17450,13 @@ export class AgentSession {
 		if (this.#recoveryHydrationContext) return;
 		const manager = this.sessionManager;
 		const sessionId = manager.getSessionId();
-		if (this.#restartCleanupCheckedSessionId === sessionId) return;
-		this.#restartCleanupCheckedSessionId = sessionId;
 		const sessionFile = manager.getSessionFile();
 		const generation = manager.getSessionIdentityGeneration();
+		// Keyed to the open, not the id: switching back to a session whose restart cleanup is still
+		// pending is a new open, and must retry it.
+		const checked = this.#restartCleanupCheckedOpen;
+		if (checked?.manager === manager && checked.generation === generation) return;
+		this.#restartCleanupCheckedOpen = { manager, generation };
 		const assertStillRecoveringSession = () => {
 			if (
 				this.sessionManager !== manager ||
