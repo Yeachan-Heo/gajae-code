@@ -454,6 +454,7 @@ import planModeReferencePrompt from "../prompts/system/plan-mode-reference.md" w
 import planModeToolDecisionReminderPrompt from "../prompts/system/plan-mode-tool-decision-reminder.md" with {
 	type: "text",
 };
+import responseLanguageReminderTemplate from "../prompts/system/response-language-reminder.md" with { type: "text" };
 import ttsrInterruptTemplate from "../prompts/system/ttsr-interrupt.md" with { type: "text" };
 import ttsrToolBlockedReminderTemplate from "../prompts/system/ttsr-tool-blocked-reminder.md" with { type: "text" };
 import ttsrToolReminderTemplate from "../prompts/system/ttsr-tool-reminder.md" with { type: "text" };
@@ -593,6 +594,7 @@ import { operatorErrorMessage } from "./operator-error-message";
 import { isLegacyProviderSafetyStopMessage } from "./provider-safety-stop";
 import { isHiddenUserCompanion, isUserAuthoredQueuedMessage } from "./queued-messages";
 import type { SessionRecapAppendResult, SessionRecapInput } from "./recap";
+import { isInLanguage, isLatinReply, type LanguageEvidence, userLanguageOf } from "./response-language";
 import { readSdkRunCapability } from "./sdk-run-capability";
 import { formatSessionDumpText } from "./session-dump-format";
 import type {
@@ -1207,6 +1209,8 @@ export interface AgentSessionConfig {
 	mandatoryMCPToolNames?: string[];
 	/** TTSR manager for time-traveling stream rules */
 	ttsrManager?: TtsrManager;
+	/** Remind the model mid-turn to write in the user's language. Off for sub-sessions, which answer their parent agent. */
+	responseLanguageReminders?: boolean;
 	/** Secret obfuscator for deobfuscating streaming edit content */
 	obfuscator?: SecretObfuscator;
 	/** Logical owner for retained Python kernels created by this session. */
@@ -2232,6 +2236,9 @@ const noOpUIContext: ExtensionUIContext = {
 	getToolsExpanded: () => false,
 	setToolsExpanded: () => {},
 };
+
+/** Request-scoped reminder to write in the user's language; never persisted, exported or summarized. */
+const RESPONSE_LANGUAGE_REMINDER_TYPE = "response-language-reminder";
 
 function createHandoffContext(document: string): string {
 	return `<handoff-context>\n${document}\n</handoff-context>\n\nThe above is a handoff document from a previous session. Use this context to continue the work seamlessly.`;
@@ -5057,6 +5064,7 @@ export class AgentSession {
 
 	// TTSR manager for time-traveling stream rules
 	#ttsrManager: TtsrManager | undefined = undefined;
+	#responseLanguageReminders = false;
 	#delegationHint: DelegationHintController;
 	#pendingTtsrInjections: Rule[] = [];
 	/**
@@ -7374,7 +7382,8 @@ export class AgentSession {
 			// fresh lineage applies: these entries were never queued as SDK input
 			// and "fresh" entries are not eligible here.
 			this.#settleDeliveredOwnedRegistrations(messages);
-			return messages;
+			const languageReminder = this.#responseLanguageReminder();
+			return languageReminder ? [...messages, languageReminder] : messages;
 		});
 		// Stop-after-result, never abort: a fold arms this once and the loop ends the
 		// turn at its next checkpoint. Consuming the flag here keeps the pause scoped
@@ -7471,6 +7480,7 @@ export class AgentSession {
 			);
 		}
 		this.#ttsrManager = config.ttsrManager;
+		this.#responseLanguageReminders = config.responseLanguageReminders === true;
 		// Reconcile TTSR consumption from persisted custom messages. If ttsr_injection markers
 		// failed to publish but custom messages were persisted, we must mark those rules as consumed
 		// to prevent duplicate reminders on reopen (#7838).
@@ -11591,6 +11601,53 @@ export class AgentSession {
 			else this.#perToolTtsrInjections.delete(toolCallId);
 		}
 		if (claims?.size === 0) this.#perToolTtsrClaims.delete(toolCallId);
+	}
+
+	/**
+	 * Step-boundary reminder to write in the user's language, when the assistant message whose tool calls
+	 * just ran was in Latin script although the user writes in Korean, Japanese or Chinese. The language is
+	 * read from the context the model sees, so a resumed, switched or handed-off transcript is judged by
+	 * what it holds. At most one reminder per user message: a model that keeps English after it is not
+	 * reminded again until the user writes again.
+	 */
+	#responseLanguageReminder(): CustomMessage | undefined {
+		if (!this.#responseLanguageReminders) return undefined;
+		const messages = this.agent.state.messages;
+		let reply: AssistantMessage | undefined;
+		let reminded = false;
+		const evidence: LanguageEvidence[] = [];
+		for (const message of messages) {
+			if (message.role === "assistant") {
+				reply = message;
+			} else if (message.role === "user") {
+				if (message.synthetic === true || message.attribution === "agent") continue;
+				evidence.push({ kind: "user", text: this.#extractUserMessageText(message.content) });
+				reminded = false;
+			} else if (message.role === "compactionSummary" || message.role === "branchSummary") {
+				evidence.push({ kind: "summary", text: message.summary });
+			} else if (message.role === "custom" && message.customType === "handoff") {
+				evidence.push({ kind: "summary", text: this.#extractUserMessageText(message.content) });
+			} else if (message.role === "custom" && message.customType === RESPONSE_LANGUAGE_REMINDER_TYPE) {
+				reminded = true;
+			}
+		}
+		if (reminded || !reply?.content.some(content => content.type === "toolCall")) return undefined;
+		const language = userLanguageOf(evidence);
+		if (!language) return undefined;
+		// What the user reads of this message: its text and the intents shown for its tool calls.
+		const shown = [
+			this.#extractUserMessageText(reply.content),
+			...reply.content.flatMap(content => (content.type === "toolCall" && content.intent ? [content.intent] : [])),
+		].join("\n");
+		if (isInLanguage(shown, language) || !isLatinReply(shown)) return undefined;
+		return {
+			role: "custom",
+			customType: RESPONSE_LANGUAGE_REMINDER_TYPE,
+			content: prompt.render(responseLanguageReminderTemplate, { language }),
+			display: false,
+			attribution: "agent",
+			timestamp: Date.now(),
+		};
 	}
 
 	/**
@@ -18048,7 +18105,11 @@ export class AgentSession {
 
 	/** Request-scoped metadata must never become durable history or compaction input. */
 	#isEphemeralCustomMessageType(customType: string): boolean {
-		return customType === "volatile-project-context" || customType === "untrusted-mcp-server-instructions";
+		return (
+			customType === "volatile-project-context" ||
+			customType === "untrusted-mcp-server-instructions" ||
+			customType === RESPONSE_LANGUAGE_REMINDER_TYPE
+		);
 	}
 
 	#withoutEphemeralCustomMessages(messages: AgentMessage[]): AgentMessage[] {
