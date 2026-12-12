@@ -116,8 +116,13 @@ export class ModelDiscoveryManager<TProvider extends DiscoveryProvider> {
 		this.#lastWarnings.delete(provider);
 	}
 
-	loadCached(provider: TProvider, cacheDbPath?: string, expectedProvenance?: string): readonly Model<Api>[] {
-		const cache = readModelCache<Api>(provider.provider, 24 * 60 * 60 * 1000, Date.now, cacheDbPath);
+	loadCached(
+		provider: TProvider,
+		cacheDbPath?: string,
+		expectedProvenance?: string,
+		cacheReader = readModelCache,
+	): readonly Model<Api>[] {
+		const cache = cacheReader<Api>(provider.provider, 24 * 60 * 60 * 1000, Date.now, cacheDbPath);
 		// A cache row whose dynamic models were discovered under a different
 		// request context (credential/endpoint/headers/shape fingerprint) must
 		// never seed the synchronous catalog: it belongs to a different

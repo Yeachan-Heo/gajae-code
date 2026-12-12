@@ -2401,6 +2401,11 @@ export interface ModelsConfigReloadCandidate {
 	finalize(): void;
 }
 
+export interface ModelRegistryDependencies extends ModelPresetRegistryDependencies {
+	/** Static catalog reads only; this does not make refresh/auth/provider operations read-only. */
+	readModelCache?: typeof readModelCache;
+}
+
 interface ModelRegistryInternalOptions {
 	readonly configFile: ConfigFile<ModelsConfig>;
 	readonly configSource: LoadResult<ModelsConfig>;
@@ -2493,6 +2498,7 @@ export class ModelRegistry {
 	#loadedModelPresetRegistryManifestSha256: string | undefined;
 	#modelPresetRegistryAgentDir: string;
 	#modelPresetRegistryDependencies: Omit<ModelPresetRegistryDependencies, "agentDir">;
+	#readModelCache: typeof readModelCache;
 	#cancelModelPresetRegistryRefresh: (() => Promise<void>) | undefined;
 	#disposePromise: Promise<void> | undefined;
 	#unsubscribeAuthGeneration: (() => void) | undefined;
@@ -2540,7 +2546,7 @@ export class ModelRegistry {
 		readonly authStorage: AuthStorage,
 		modelsPath?: string,
 		registrySettings?: Pick<Settings, "get" | "getGlobal"> & Partial<Pick<Settings, "commitAtomicBatchWithCurrent">>,
-		modelPresetRegistryDependencies: ModelPresetRegistryDependencies = {},
+		modelPresetRegistryDependencies: ModelRegistryDependencies = {},
 		internalOptions?: ModelRegistryInternalOptions,
 	) {
 		this.#authStorageConfigOwner = internalOptions ? internalOptions.runtimeSource.#authStorageConfigOwner : {};
@@ -2565,7 +2571,13 @@ export class ModelRegistry {
 			: modelsPath && path.isAbsolute(modelsPath)
 				? path.dirname(modelsPath)
 				: configuredAgentDir;
-		const { agentDir: _agentDir, ...registryDependencies } = modelPresetRegistryDependencies;
+		const {
+			agentDir: _agentDir,
+			readModelCache: cacheReader,
+			...registryDependencies
+		} = modelPresetRegistryDependencies;
+		this.#readModelCache =
+			cacheReader ?? (internalOptions ? internalOptions.runtimeSource.#readModelCache : readModelCache);
 		this.#modelPresetRegistryDependencies = registryDependencies;
 		this.#cacheDbPath = resolvedModelsPath ? path.join(path.dirname(resolvedModelsPath), "models.db") : undefined;
 		if (internalOptions) {
@@ -3956,7 +3968,12 @@ export class ModelRegistry {
 			if (configuredDiscoveryProviders.has(descriptor.providerId)) {
 				continue;
 			}
-			const cache = readModelCache<Api>(descriptor.providerId, 24 * 60 * 60 * 1000, Date.now, this.#cacheDbPath);
+			const cache = this.#readModelCache<Api>(
+				descriptor.providerId,
+				24 * 60 * 60 * 1000,
+				Date.now,
+				this.#cacheDbPath,
+			);
 			const expectedProvenance = fingerprintDescriptorDiscoveryProvenance(
 				descriptor.providerId,
 				authEvidence ?? this.#getProviderEvidenceGeneration(descriptor.providerId),
@@ -4013,12 +4030,22 @@ export class ModelRegistry {
 				expectedProvenance = undefined;
 			}
 			const models = publishDiscoveryState
-				? this.#discoveryManager.loadCached(providerConfig, this.#cacheDbPath, expectedProvenance)
+				? this.#discoveryManager.loadCached(
+						providerConfig,
+						this.#cacheDbPath,
+						expectedProvenance,
+						this.#readModelCache,
+					)
 				: this.#readCachedDiscoverableModels(providerConfig, expectedProvenance);
 			if (publishDiscoveryState) {
 				const cache =
 					effectiveConfig !== undefined
-						? readModelCache<Api>(effectiveConfig.provider, 24 * 60 * 60 * 1000, Date.now, this.#cacheDbPath)
+						? this.#readModelCache<Api>(
+								effectiveConfig.provider,
+								24 * 60 * 60 * 1000,
+								Date.now,
+								this.#cacheDbPath,
+							)
 						: null;
 				if (
 					effectiveConfig !== undefined &&
@@ -4065,7 +4092,12 @@ export class ModelRegistry {
 		providerConfig: DiscoveryProviderConfig,
 		expectedProvenance: string | undefined,
 	): Model<Api>[] {
-		const cache = readModelCache<Api>(providerConfig.provider, 24 * 60 * 60 * 1000, Date.now, this.#cacheDbPath);
+		const cache = this.#readModelCache<Api>(
+			providerConfig.provider,
+			24 * 60 * 60 * 1000,
+			Date.now,
+			this.#cacheDbPath,
+		);
 		if (
 			cache === null ||
 			cache.dynamicModelIds === undefined ||
