@@ -7903,7 +7903,9 @@ export class ModelRegistry {
 	/** A provider-wide key cannot safely inherit an arbitrary model's destination. */
 	getCredentialBaseUrl(provider: string): string | undefined {
 		const storageProvider = resolveOAuthStorageProvider(provider);
-		// Tavily search has a fixed destination independent of model configuration.
+		// Search transports use fixed destinations independent of model configuration.
+		if (storageProvider === "kagi") return "https://kagi.com";
+		if (storageProvider === "parallel") return "https://api.parallel.ai";
 		if (storageProvider === "tavily") return "https://api.tavily.com";
 		const baseUrl = this.#getProviderBaseUrlForDiscovery(storageProvider);
 		if (!baseUrl) return undefined;

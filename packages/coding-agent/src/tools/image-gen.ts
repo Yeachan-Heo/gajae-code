@@ -944,7 +944,11 @@ async function resolveCredentialsForImageModel(
 	// Images API. Other hosted models, including proxies that declare output:image,
 	// use the Responses API.
 	if (isOpenAIHostedImageModel(model)) {
-		const apiKey = await modelRegistry.getApiKey(model, sessionId);
+		const credentialModel =
+			model.baseUrl === "" && (model.api === "openai-codex-responses" || model.provider === "openai-codex")
+				? { ...model, baseUrl: CODEX_BASE_URL }
+				: model;
+		const apiKey = await modelRegistry.getApiKey(credentialModel, sessionId);
 		if (!isAuthenticated(apiKey)) return null;
 		return {
 			provider: getOpenAIHostedImageProvider(model),

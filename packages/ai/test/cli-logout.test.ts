@@ -9,6 +9,11 @@ import { getCredentialBaseUrl } from "../src/cli";
 
 const CLI_PATH = path.join(import.meta.dir, "..", "src", "cli.ts");
 
+test("search logins resolve fixed origins without a bundled model", () => {
+	expect(getCredentialBaseUrl("kagi")).toBe("https://kagi.com");
+	expect(getCredentialBaseUrl("parallel")).toBe("https://api.parallel.ai");
+});
+
 test("Codex login resolves bundled image transports before comparing origins", () => {
 	expect(getCredentialBaseUrl("openai-codex")).toBe("https://chatgpt.com/backend-api");
 	expect(getCredentialBaseUrl("openai-codex-device")).toBe("https://chatgpt.com/backend-api");

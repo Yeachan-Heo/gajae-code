@@ -143,15 +143,18 @@ describe("ModelRegistry runtime provider registration", () => {
 		}
 	});
 
-	test("Tavily binds search credentials without a bundled model", async () => {
+	test.each([
+		["kagi", "https://kagi.com"],
+		["parallel", "https://api.parallel.ai"],
+		["tavily", "https://api.tavily.com"],
+	])("%s binds search credentials without a bundled model", async (provider, origin) => {
 		const registry = new ModelRegistry(authStorage, modelsJsonPath);
 		try {
-			const baseUrl = registry.getCredentialBaseUrl("tavily");
-			if (!baseUrl) throw new Error("Missing Tavily search destination");
-			expect(baseUrl).toBe("https://api.tavily.com");
-			await authStorage.set("tavily", bindCredentialToOrigin({ type: "api_key", key: "tvly-test" }, baseUrl));
-			expect(await registry.getApiKeyForProvider("tavily")).toBe("tvly-test");
-			expect(await registry.getApiKeyForProvider("tavily", undefined, "https://other.example.test")).toBeUndefined();
+			expect(registry.getCredentialBaseUrl(provider)).toBe(origin);
+			expect(registry.getCredentialBaseUrl("unknown-search")).toBeUndefined();
+			await authStorage.set(provider, bindCredentialToOrigin({ type: "api_key", key: "search-test" }, origin));
+			expect(await registry.getApiKeyForProvider(provider)).toBe("search-test");
+			expect(await registry.getApiKeyForProvider(provider, undefined, "https://other.example.test")).toBeUndefined();
 		} finally {
 			registry.dispose();
 		}

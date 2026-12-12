@@ -24,7 +24,9 @@ describe("Parallel web search", () => {
 		},
 	} as unknown as AgentStorage;
 	const fakeAuthStorage = {
-		async getApiKey() {
+		async getApiKey(provider: string, _sessionId: string | undefined, options: { baseUrl?: string }) {
+			expect(provider).toBe("parallel");
+			expect(options.baseUrl).toBe("https://api.parallel.ai/v1beta/search");
 			return process.env.PARALLEL_API_KEY ?? undefined;
 		},
 		hasAuth() {

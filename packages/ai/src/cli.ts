@@ -61,7 +61,9 @@ function prompt(rl: readline.Interface, question: string): Promise<string> {
 
 export function getCredentialBaseUrl(loginProvider: OAuthProvider): string | undefined {
 	const provider = resolveOAuthStorageProvider(loginProvider);
-	// Tavily search uses a fixed endpoint, not a configurable model base URL.
+	// Search transports use fixed destinations independent of model configuration.
+	if (provider === "kagi") return "https://kagi.com";
+	if (provider === "parallel") return "https://api.parallel.ai";
 	if (provider === "tavily") return "https://api.tavily.com";
 
 	const key = `${provider.replace(/[^A-Za-z0-9]+/g, "_").toUpperCase()}_BASE_URL`;
