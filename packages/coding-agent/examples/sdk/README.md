@@ -10,7 +10,7 @@ Programmatic usage of gjc-coding-agent via `createAgentSession()`.
 | `02-custom-model.ts`       | Select model and thinking level                |
 | `03-custom-prompt.ts`      | Replace or modify system prompt                |
 | `04-skills.ts`             | Discover, filter, or replace skills            |
-| `05-tools.ts`              | Built-in tools, custom tools                   |
+| [Custom tools](../custom-tools/README.md#usage) | Load, register and call a tool using the SDK |
 | `06-hooks.ts`              | Logging, blocking, result modification         |
 | `07-context-files.ts`      | AGENTS.md context files                        |
 | `08-slash-commands.ts`     | File-based slash commands                      |
@@ -37,7 +37,6 @@ import {
 	discoverModels,
 	discoverSkills,
 	discoverHooks,
-	discoverCustomTools,
 	discoverContextFiles,
 	discoverSlashCommands,
 	loadSettings,
@@ -89,7 +88,7 @@ const { session } = await createAgentSession({
 	modelRegistry: customRegistry,
 	systemPrompt: ["You are helpful."],
 	toolNames: ["read", "bash"],
-	customTools: [{ tool: myTool }],
+	customTools: [myTool],
 	hooks: [{ factory: myHook }],
 	skills: [],
 	contextFiles: [],
@@ -138,8 +137,7 @@ await resolveTool.execute("call-1", {
 | `thinkingLevel`             | From settings/"off"           | off, low, medium, high            |
 | `systemPrompt`              | Discovered                    | String or `(default) => modified` |
 | `toolNames`                 | All built-in tools            | Filter which tools to include     |
-| `customTools`               | Discovered                    | Replaces discovery                |
-| `additionalCustomToolPaths` | `[]`                          | Merge with discovery              |
+| `customTools`               | None supplied                 | Pass `CustomTool` objects in standalone sessions. In an extension, register `ToolDefinition` objects with `pi.registerTool()`. |
 | `hooks`                     | Discovered                    | Replaces discovery                |
 | `additionalHookPaths`       | `[]`                          | Merge with discovery              |
 | `skills`                    | Discovered                    | Skills for prompt                 |
