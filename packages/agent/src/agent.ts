@@ -606,6 +606,7 @@ export class Agent {
 	#onBeforeYield?: () => Promise<void> | void;
 	#stepBoundaryMessageProvider?: () => AgentMessage[];
 	#shouldPause?: AgentLoopConfig["shouldPause"];
+	#holdAwaitedJobs?: AgentLoopConfig["holdAwaitedJobs"];
 	/** While set and returning true, the run does not DEQUEUE steering (admission is unaffected). */
 	#steeringAdmissionFence?: () => boolean;
 	#maintainContext?: AgentLoopConfig["maintainContext"];
@@ -1034,6 +1035,10 @@ export class Agent {
 
 	setShouldPause(fn: AgentLoopConfig["shouldPause"] | undefined): void {
 		this.#shouldPause = fn;
+	}
+
+	setHoldAwaitedJobs(fn: AgentLoopConfig["holdAwaitedJobs"] | undefined): void {
+		this.#holdAwaitedJobs = fn;
 	}
 
 	/** The currently installed cooperative pause checkpoint, if any. */
@@ -2442,6 +2447,7 @@ export class Agent {
 				if (this.#activeRunId !== runId) return false;
 				return this.#shouldPause?.() ?? false;
 			},
+			holdAwaitedJobs: signal => this.#holdAwaitedJobs?.(signal) ?? Promise.resolve(undefined),
 			maintainContext: this.#maintainContext
 				? async (context, lifecycle) => {
 						if (this.#activeRunId !== runId) return "not-needed";

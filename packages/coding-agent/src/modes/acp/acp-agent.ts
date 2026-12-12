@@ -236,6 +236,8 @@ interface PromptWaiter {
 	awaitingProviderPreflight: boolean;
 	/** Cancels the armed inactivity watchdog; re-armed by prompt-owned frames. */
 	cancelWatchdog?: () => void;
+	/** The owning prompt is parked at its explicit dependency checkpoint. */
+	awaitedJobsWaiting?: boolean;
 	/** What the host is observably doing — a tool running, a model call unanswered — and the bound that follows from it. */
 	activity: PromptActivity;
 	/** True once a prompt-owned progress frame (agent_start / message / tool) was observed; gates first-turn retries. */
@@ -2669,6 +2671,7 @@ export class AcpAgent implements Agent {
 		const activePrompt = record.activePrompt;
 		if (activePrompt) {
 			const cancellationPending =
+				activePrompt.awaitedJobsWaiting === true ||
 				record.cancelRequested ||
 				activePrompt.cancelAttempt !== undefined ||
 				activePrompt.cancelAcknowledged === true;
@@ -2680,6 +2683,9 @@ export class AcpAgent implements Agent {
 		}
 		try {
 			if (admissionReservation) {
+				if (activePrompt?.awaitedJobsWaiting) {
+					await this.#cancel({ sessionId: params.sessionId, _meta: { gjc: { abortScope: "turn" } } }, true);
+				}
 				const settled = await this.#waitForPromptSettlement(activePrompt as PromptWaiter, admissionReservation);
 				const settlement = admissionReservation.settlement;
 				if (settlement?.kind === "rejected") throw settlement.error;
@@ -2851,7 +2857,7 @@ export class AcpAgent implements Agent {
 				JSON.stringify({
 					type: "control_request",
 					operation: skillInvocation ? "skill.invoke" : "turn.prompt",
-					input: { ...input, clientRef },
+					input: { ...input, clientRef, holdAwaitedJobs: true },
 					// AcpSdkAdapter.control passes `confirm: false` to SdkClient, which serializes
 					// the field even though it is not part of the skill input payload.
 					...(skillInvocation ? { confirm: false } : {}),
@@ -3040,7 +3046,11 @@ export class AcpAgent implements Agent {
 				if (waiter.settled || record.activePrompt !== waiter) return await response;
 				const submit = async (): Promise<unknown> =>
 					skillInvocation
-						? await promptAdapter.control("skill.invoke", { ...skillInvocation, clientRef })
+						? await promptAdapter.control("skill.invoke", {
+								...skillInvocation,
+								clientRef,
+								holdAwaitedJobs: true,
+							})
 						: stagedImages
 							? await stagedImages.submit(
 									promptAdapter,
@@ -3371,6 +3381,10 @@ export class AcpAgent implements Agent {
 	}
 
 	async cancel(params: CancelNotification): Promise<void> {
+		return await this.#cancel(params);
+	}
+
+	async #cancel(params: CancelNotification, preserveSuccessorAdmission = false): Promise<void> {
 		const record = this.#sessions.get(params.sessionId);
 		// A session re-attaching in place is still there: cancel whatever prompt it carries once it settles.
 		const reattaching = record ? undefined : this.#reattachingSessions.get(params.sessionId);
@@ -3383,7 +3397,7 @@ export class AcpAgent implements Agent {
 		// mid-cancel (e.g. preflight `busy`) can still settle as `cancelled`.
 		record.cancelRequested = true;
 		const localCommand = !record.activePrompt && record.pendingPromptAdmission?.localCommand === true;
-		this.#settlePendingPromptAdmission(record, { kind: "cancelled" });
+		if (!preserveSuccessorAdmission) this.#settlePendingPromptAdmission(record, { kind: "cancelled" });
 		// C04 terminal abort: an external client cancel stops the current turn
 		// (`scope:"turn"`, the default, matching the SDK `turn.abort` default and
 		// other ACP clients' cancel behavior). A client that also wants exact owned
@@ -5295,6 +5309,7 @@ export class AcpAgent implements Agent {
 	#armPromptWatchdog(id: string, record: SessionRecord, waiter: PromptWaiter): void {
 		if (waiter.settled || record.statusRecovery === waiter) return;
 		waiter.cancelWatchdog?.();
+		if (waiter.awaitedJobsWaiting && !this.#promptTransportGone(id, record)) return;
 		// No frame can still arrive once the transport is known to be gone, so waiting out
 		// the full bound would only add dead time to an outcome that is already decided.
 		const delayMs = this.#promptTransportGone(id, record) ? 0 : waiter.activity.inactivityBoundMs;
@@ -5332,6 +5347,8 @@ export class AcpAgent implements Agent {
 
 	#observePromptActivity(waiter: PromptWaiter, frame: JsonObject): void {
 		const event = receivedSdkEvent(frame)?.event;
+		if (event?.type === "notice" && event.source === "awaited-jobs-wait") waiter.awaitedJobsWaiting = true;
+		if (event?.type === "notice" && event.source === "awaited-jobs-resume") waiter.awaitedJobsWaiting = false;
 		waiter.lastFrameAt = this.#promptWatchdogClock.now();
 		waiter.lastFrameType =
 			typeof event?.type === "string" ? event.type : typeof frame.type === "string" ? frame.type : "unknown";

@@ -156,9 +156,7 @@ export class MonitorTool implements AgentTool<typeof monitorSchema, MonitorToolD
 		});
 
 		const persistent = params.persistent ?? false;
-		if (params.await && this.session.getClientBridge?.()?.deferAgentInitiatedTurns) {
-			throw new ToolError("This host cannot wake automatically for awaited jobs.");
-		}
+
 		const label = buildMonitorLabel(params);
 		const ownerId = this.session.getAgentId?.() ?? undefined;
 		// Endpoint scope for owned-registration lookups: concurrent sessions reuse

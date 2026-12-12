@@ -1192,7 +1192,7 @@ export class AsyncJobManager {
 		}
 	}
 
-	/** Bind only hosts that can admit agent-initiated turns, scoped to the exact owner. */
+	/** Bind hosts that can continue with results, either in a held or agent-initiated turn. */
 	bindAwaitedJobs(ownerId: string | undefined, barrier: AwaitedJobs, canWake: () => boolean): () => void {
 		if (this.#awaitedOwners.has(ownerId)) throw new Error("Awaited-job owner already bound");
 		const binding = { barrier, canWake };

@@ -1880,9 +1880,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		ctx?: AgentToolContext,
 	): Promise<AgentToolResult<BashToolDetails>> {
 		if (awaitRequested && !asyncRequested) throw new ToolError("await:true requires async:true.");
-		if (awaitRequested && this.session.getClientBridge?.()?.deferAgentInitiatedTurns) {
-			throw new ToolError("This host cannot wake automatically for awaited jobs.");
-		}
+
 		if (asyncRequested && !this.#asyncEnabled) {
 			throw new ToolError("Async bash execution is disabled. Enable async.enabled to use async mode.");
 		}

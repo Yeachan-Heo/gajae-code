@@ -32,7 +32,7 @@ export interface YieldQueueOptions {
 	onPermanentIdleFailure?(messages: readonly AgentMessage[], error: unknown): Promise<void>;
 	onEntriesRetained?(kind: string, entries: readonly unknown[]): void;
 	isStreaming: () => boolean;
-	injectStreaming(msg: AgentMessage): void;
+	injectStreaming(msg: AgentMessage): void | Promise<void>;
 	injectIdle(messages: AgentMessage[], signal?: AbortSignal): Promise<void>;
 	/** Hold delivery admission across draining, message construction and injection. */
 	withIdleAdmission?(body: () => Promise<void>, signal?: AbortSignal): Promise<void>;
@@ -230,7 +230,8 @@ export class YieldQueue {
 			for (const message of messages) {
 				if (mode === "streaming") {
 					try {
-						this.#options.injectStreaming(message);
+						const admission = this.#options.injectStreaming(message);
+						if (admission) await admission;
 					} catch (error) {
 						logger.warn("Yield queue streaming dispatch failed", { kind, error: formatError(error) });
 					}

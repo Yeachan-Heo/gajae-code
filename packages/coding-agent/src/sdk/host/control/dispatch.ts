@@ -276,7 +276,13 @@ function invoke(
 ): Promise<ControlValue> | ControlValue {
 	switch (operation) {
 		case "turn.prompt":
-			return surface.prompt(text(input), input.images, input.clientRef as string | undefined, input.stagedImages);
+			return surface.prompt(
+				text(input),
+				input.images,
+				input.clientRef as string | undefined,
+				input.stagedImages,
+				input.holdAwaitedJobs === true,
+			);
 		case "turn.image.begin":
 			if (!surface.imageBegin) invalidInput("Image uploads are not installed for this session.");
 			return surface.imageBegin(input);
@@ -331,6 +337,7 @@ function invoke(
 				text(input, "name"),
 				input.args,
 				typeof input.clientRef === "string" ? input.clientRef : undefined,
+				input.holdAwaitedJobs === true,
 			);
 		case "mode.plan.set":
 			return surface.setPlanMode(input.on as boolean);

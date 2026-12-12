@@ -77,14 +77,21 @@ describe("await creation schemas", () => {
 	it("requires async bash and rejects hosts that cannot wake before registering work", async () => {
 		const session = createSession();
 		session.settings.set("async.enabled", true);
+		const manager = new AsyncJobManager({ onJobComplete: async () => {} });
+		session.getAsyncJobManager = () => manager;
 		const tool = new BashTool(session);
 		expect(tool.parameters.safeParse({ command: "true", await: true }).success).toBe(false);
 		expect(tool.parameters.safeParse({ command: "true", async: false, await: true }).success).toBe(false);
 		expect(tool.parameters.parse({ command: "true", async: true, await: true })).toMatchObject({ await: true });
-		session.getClientBridge = () => ({ capabilities: {}, deferAgentInitiatedTurns: true });
-		await expect(tool.execute("unsupported-await", { command: "true", async: true, await: true })).rejects.toThrow(
-			"cannot wake",
-		);
+		// No result-continuation owner, rather than ACP's now-supported held-turn capability.
+		try {
+			await expect(tool.execute("unsupported-await", { command: "true", async: true, await: true })).rejects.toThrow(
+				"cannot wake",
+			);
+			expect(manager.getAllJobs()).toHaveLength(0);
+		} finally {
+			await manager.dispose();
+		}
 	});
 });
 

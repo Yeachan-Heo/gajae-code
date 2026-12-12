@@ -27,8 +27,12 @@ With `await:true`, end the launching turn. Intermediate stdout never wakes the m
 the terminal outcome retains captured output. A one-shot monitor still cancels its
 process at the first line, retaining that line in its outcome. Persistent monitors
 wait for exit, failure, timeout or cancellation; without a timeout they may wait
-indefinitely. User input bypasses the hold without cancelling jobs. Unsupported
-hosts reject true. Omitted/false retains the notification lifecycle below.
+indefinitely. User input bypasses the hold without cancelling jobs. ACP v1 keeps
+the originating prompt open; cancel or a replacement prompt releases that wait
+with a cancelled response, leaving jobs running under default turn scope. Results
+not yet delivered remain queued for a later prompt. Print/JSON stays alive through
+the continuation. Only hosts without a result-continuation owner reject true.
+Omitted/false retains the notification lifecycle below.
 
 ## Outputs
 

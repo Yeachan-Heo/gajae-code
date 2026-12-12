@@ -429,6 +429,8 @@ export interface AgentLoopConfig extends SimpleStreamOptions {
 	 * without aborting any in-flight model or tool work.
 	 */
 	shouldPause?: () => boolean | "awaited_jobs";
+	/** Optional host-owned wait. Returned messages resume this run; undefined keeps the ordinary pause. */
+	holdAwaitedJobs?: (signal: AbortSignal) => Promise<AgentMessage[] | undefined>;
 	/**
 	 * Hook fired right before the loop would exit.
 	 *

@@ -4764,7 +4764,19 @@ async function runLoopBody(
 			// The run's steering (which the poll above deliberately leaves queued once
 			// the signal is aborted) is disowned by the terminal instead.
 			if (loopSignal.aborted) break;
-			const pauseReason = config.shouldPause?.();
+			let pauseReason = config.shouldPause?.();
+			if (pauseReason === "awaited_jobs") {
+				const results = await config.holdAwaitedJobs?.(loopSignal);
+				if (results !== undefined) {
+					pauseReason = false;
+					pendingMessages = results;
+				}
+			}
+			if (loopSignal.aborted) {
+				commitMessages(pendingMessages, attemptScope);
+				finishCancelled(attemptScope);
+				return;
+			}
 			if (pauseReason) {
 				publishAgentEnd(
 					stream,
@@ -4825,7 +4837,7 @@ async function runLoopBody(
 			// forcing an extra iteration after the final answer.
 			if (hasMoreToolCalls && config.getStepBoundaryMessages) {
 				const boundaryMessages = config.getStepBoundaryMessages();
-				if (boundaryMessages.length > 0) pendingMessages = boundaryMessages;
+				if (boundaryMessages.length > 0) pendingMessages.push(...boundaryMessages);
 			}
 		}
 
@@ -4841,7 +4853,22 @@ async function runLoopBody(
 			finishCancelled(lastAttemptScope);
 			return;
 		}
-		const pauseReason = !loopSignal.aborted && config.shouldPause?.();
+		let pauseReason = !loopSignal.aborted && config.shouldPause?.();
+		if (pauseReason === "awaited_jobs") {
+			const results = await config.holdAwaitedJobs?.(loopSignal);
+			if (results !== undefined) {
+				pauseReason = false;
+				if (loopSignal.aborted) {
+					commitMessages(results, lastAttemptScope);
+					finishCancelled(lastAttemptScope);
+					return;
+				}
+				if (results.length > 0) {
+					pendingMessages = results;
+					continue;
+				}
+			}
+		}
 		if (pauseReason) {
 			publishAgentEnd(
 				stream,

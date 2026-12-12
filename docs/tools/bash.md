@@ -33,9 +33,19 @@ Awaited jobs keep their existing execution deadlines. All enrolled jobs must set
 their outcomes. Goal/todo reminders, interactive goal timers and recovery
 continuations stay parked without spending reminder budgets. Explicit user input
 still runs; the hold reapplies afterward. Omitted/false preserves existing behavior.
-ACP deferred-turn clients and child execution hosts without autonomous wake ownership
-reject `await:true`. Existing jobs cannot be enrolled retroactively. This is an
-in-memory, session-lifetime contract, not cross-process exactly-once recovery.
+ACP v1 holds the originating `session/prompt` open at the dependency checkpoint,
+delivers all results and continues inside the same turn before responding. Prompt
+inactivity and active-runtime deadlines do not run while that explicit wait is held.
+`session/cancel` releases the wait and settles the prompt as `cancelled`; default
+`turn` scope leaves the jobs running. A new prompt settles the held prompt first,
+without a conflict. Late results remain queued for a subsequent prompt, exactly
+once, rather than starting an unrepresentable ACP v1 turn after cancellation.
+Print and JSON hosts also remain alive through result delivery and continuation.
+Only hosts with no result-continuation owner reject `await:true`. Existing jobs
+cannot be enrolled retroactively. This is an in-memory, session-lifetime contract,
+not cross-process exactly-once recovery. A wait started by a non-ACP attachment in
+a shared session retains its existing behavior pending a separate presentation
+decision; the hold policy applies to the originating ACP prompt, not every attachment.
 
 Result admission gets at most one immediate retry, not a timer/poll loop. A second
 refusal retains the outcomes in session context (and the transcript when writable),

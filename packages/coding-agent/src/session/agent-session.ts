@@ -1305,6 +1305,8 @@ type PreSubmitBuilder = {
 
 /** Options for AgentSession.prompt() */
 export interface PromptOptions {
+	/** Internal single-shot host policy: keep this invocation open across dependency waits. */
+	holdAwaitedJobs?: boolean;
 	/** Whether to expand file-based prompt templates (default: true) */
 	expandPromptTemplates?: boolean;
 	/** Image attachments */
@@ -1349,6 +1351,8 @@ export interface PromptOptions {
 export type QueuedRunStartFailure = { readonly disposition: "not-started"; readonly error: unknown };
 
 export interface SendUserMessageOptions {
+	/** Internal ACP invocation policy, not an attachment-wide capability. */
+	holdAwaitedJobs?: boolean;
 	deliverAs?: QueuedInputDelivery;
 	/** Preserve a busy SDK dispatch as queued work across an admission fence. */
 	queuedAtDispatch?: boolean;
@@ -1405,6 +1409,7 @@ interface SdkContinuationOwnership {
 }
 type InternalCustomMessageOptions = Pick<
 	PromptOptions,
+	| "holdAwaitedJobs"
 	| "streamingBehavior"
 	| "toolChoice"
 	| "followUpQueuePolicy"
@@ -4772,6 +4777,8 @@ export class AgentSession {
 	 */
 	readonly #ownedAsyncJobManager: AsyncJobManager | undefined;
 	readonly #awaitedJobs = new AwaitedJobs();
+	#activeHeldAwaitedTurn = false;
+	#deferHeldAwaitedResults = false;
 	#awaitedResultPending = false;
 	#awaitedResultGeneration = 0;
 	/** Idle yield injection is serialized by the session admission lock. */
@@ -7187,7 +7194,7 @@ export class AgentSession {
 		this.#setGuardedAgentTools(this.agent.state.tools);
 		this.#bindWorkflowGateEmitter();
 		this.yieldQueue = new YieldQueue({
-			isHeld: () => this.#awaitedJobs.holding,
+			isHeld: () => this.#awaitedJobs.holding || this.#deferHeldAwaitedResults,
 			retainRejectedIdleBatch: () => this.#awaitedResultPending && !this.#idleYieldAccepted && !this.#isDisposed,
 			onPermanentIdleFailure: (messages, error) => this.#surfaceUnadmittedAwaitedOutcomes(messages, error),
 			onEntriesRetained: (kind, entries) => {
@@ -7241,7 +7248,7 @@ export class AgentSession {
 						: message.role === "user"
 							? this.#getUserMessageText(message)
 							: "";
-				void this.#queueFollowUpAfterReservation(message, displayText, {
+				const admission = this.#queueFollowUpAfterReservation(message, displayText, {
 					createDisplayEntry: false,
 					trackExternalFollowUp: false,
 					sdkRunToken: this.#activeSdkRunToken,
@@ -7265,6 +7272,8 @@ export class AgentSession {
 						}
 						logger.warn("Owned streaming follow-up was rejected", { error: String(error) });
 					});
+				// A held request must not publish its terminal before its result follow-up is admitted.
+				if (this.#activeHeldAwaitedTurn) return admission;
 			},
 			withIdleAdmission: (body, signal) =>
 				this.#withSessionAdmission("prompt", async () => body(), signal, undefined, { idleDelivery: true }),
@@ -7418,6 +7427,7 @@ export class AgentSession {
 			this.agent.setSteeringAdmissionFence(undefined);
 			return true;
 		});
+		this.agent.setHoldAwaitedJobs(signal => this.#holdAwaitedJobs(signal));
 		this.agent.setMaintainContext((context, lifecycle) =>
 			this.#trackMidRunMaintenance(
 				this.awaitPendingContextTransformations().then(() => this.#runMidRunMaintenance(context, lifecycle)),
@@ -7761,7 +7771,7 @@ export class AgentSession {
 				() =>
 					this.#disposeAsyncJobManager &&
 					this.yieldQueue.hasDispatcher("async-result") &&
-					!this.#clientBridge?.deferAgentInitiatedTurns &&
+					(!this.#clientBridge?.deferAgentInitiatedTurns || this.#activeHeldAwaitedTurn) &&
 					!this.#isDisposed,
 			);
 			const unsubscribe = this.#ownedAsyncJobManager.onChange(() => {
@@ -8587,6 +8597,36 @@ export class AgentSession {
 	/** One admission policy shared by reminder owners, timers and result delivery. */
 	get isAwaitingJobs(): boolean {
 		return this.#awaitedJobs.holding || this.#awaitedResultPending;
+	}
+
+	async #holdAwaitedJobs(signal: AbortSignal): Promise<AgentMessage[] | undefined> {
+		if (!this.#activeHeldAwaitedTurn) return undefined;
+		const changed = Promise.withResolvers<void>();
+		const aborted = Promise.withResolvers<void>();
+		const wake = () => {
+			if (signal.aborted) aborted.resolve();
+			if (signal.aborted || this.#awaitedJobs.ready || !this.#awaitedJobs.holding) changed.resolve();
+		};
+		const unsubscribe = this.#ownedAsyncJobManager?.onChange(wake);
+		signal.addEventListener("abort", wake, { once: true });
+		this.emitNotice("info", "Waiting for awaited jobs.", "awaited-jobs-wait");
+		try {
+			wake();
+			await changed.promise;
+			if (!signal.aborted) await Promise.race([this.#deliverAwaitedJobs(), aborted.promise]);
+			if (signal.aborted) {
+				this.#deferHeldAwaitedResults = true;
+				return [];
+			}
+			const messages = this.yieldQueue.drainStepBoundary();
+			if (!this.yieldQueue.has()) this.#awaitedResultPending = false;
+			this.#settleDeliveredOwnedRegistrations(messages);
+			return messages;
+		} finally {
+			unsubscribe?.();
+			signal.removeEventListener("abort", wake);
+			this.emitNotice("info", "Awaited job wait released.", "awaited-jobs-resume");
+		}
 	}
 
 	#isAwaitedUserBypass(message: AgentMessage): boolean {
@@ -10299,6 +10339,8 @@ export class AgentSession {
 
 		// Check auto-retry and auto-compaction after agent completes
 		if (event.type === "agent_end") {
+			if (this.#activeHeldAwaitedTurn && this.isAwaitingJobs) this.#deferHeldAwaitedResults = true;
+			this.#activeHeldAwaitedTurn = false;
 			if (this.#awaitedJobs.ready) {
 				this.#schedulePostPromptTask(() => this.#deliverAwaitedJobs(), {
 					excludeFromPostPromptRecovery: true,
@@ -17274,7 +17316,12 @@ export class AgentSession {
 		args = "",
 		options?: Pick<
 			PromptOptions,
-			"onPreflightAccepted" | "onPreflightAcceptCommit" | "onSkillPrepared" | "preflightSignal" | "sdkRunCapability"
+			| "onPreflightAccepted"
+			| "onPreflightAcceptCommit"
+			| "onSkillPrepared"
+			| "preflightSignal"
+			| "sdkRunCapability"
+			| "holdAwaitedJobs"
 		>,
 	): Promise<{ name: string; path: string; args?: string; lineCount?: number }> {
 		// A skill always starts a turn; refuse before claiming its epoch or running preflight.
@@ -18555,8 +18602,10 @@ export class AgentSession {
 					options?.onPreflightAccepted ||
 						options?.onPreflightAcceptCommit ||
 						options?.preflightSignal ||
+						options?.holdAwaitedJobs ||
 						internalOptions?.sdkRunToken
 						? {
+								holdAwaitedJobs: options?.holdAwaitedJobs,
 								...(options?.onPreflightAccepted ? { onPreflightAccepted: options.onPreflightAccepted } : {}),
 								...(options?.onPreflightAcceptCommit
 									? { onPreflightAcceptCommit: options.onPreflightAcceptCommit }
@@ -18891,6 +18940,7 @@ export class AgentSession {
 		message: Pick<CustomMessage<T>, "customType" | "content" | "display" | "details" | "attribution">,
 		options?: Pick<
 			PromptOptions,
+			| "holdAwaitedJobs"
 			| "streamingBehavior"
 			| "toolChoice"
 			| "followUpQueuePolicy"
@@ -19010,6 +19060,7 @@ export class AgentSession {
 		expandedText: string,
 		options?: Pick<
 			PromptOptions,
+			| "holdAwaitedJobs"
 			| "toolChoice"
 			| "images"
 			| "skipCompactionCheck"
@@ -19432,6 +19483,8 @@ export class AgentSession {
 				...this.#managedFallbackPromptOptions(),
 				...(options?.sdkRunToken ? { sdkRunToken: options.sdkRunToken } : {}),
 				onRunAccepted: (handle: AttemptRunHandle) => {
+					this.#deferHeldAwaitedResults = false;
+					this.#activeHeldAwaitedTurn = options?.holdAwaitedJobs === true;
 					// Remote input comes only from an explicit `sdkRunRemote`: SDK ingress sets it, a
 					// continuation passes its ownership's, a re-submitted queued message its own. A
 					// token passed without it fails safe as local input.
@@ -21196,6 +21249,7 @@ export class AgentSession {
 			};
 			await this.prompt(text, {
 				expandPromptTemplates: false,
+				holdAwaitedJobs: options?.holdAwaitedJobs,
 				images,
 				sdkRunToken: internalOptions?.sdkRunToken,
 				// This token was read from the caller's run capability: a remote client's message.

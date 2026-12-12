@@ -67,7 +67,7 @@ Use it only for sanctioned GJC workflow CLI persistence or state read/write/cont
 
 - A long blocking `sleep N` (or `sleep N && …`) emits nothing for the entire duration and is indistinguishable from a hung session. Never use it to wait for subagents or background jobs.
 - When the next step depends on background results, launch monitors with `await:true` or task items with `await:true`, then end the turn instead of polling.{{#if asyncEnabled}} Async bash also supports `async:true, await:true`.{{else}} Async bash is disabled (`async.enabled: false`); its schema does not accept `async` or `await`.{{/if}} All awaited jobs share one session/owner barrier; failures, timeouts and cancellations also release it. User input remains available.
-- Omitted/false `await` preserves independent work. Hosts that cannot start autonomous turns reject `await:true`. For already-running work, use `subagent await` or `job poll` only when inspection/control is needed; their observation windows do not cancel work.
+- Omitted/false `await` preserves independent work. ACP v1 keeps the requesting turn open until results and continuation finish; cancel or a new prompt releases the wait without cancelling jobs under default turn scope. Print/JSON also waits through continuation. Only hosts with no way to continue with results reject `await:true`. For already-running work, use `subagent await` or `job poll` only when inspection/control is needed; their observation windows do not cancel work.
 - Short sleeps for rate-limiting or pacing (e.g. `sleep 2` between retries) are fine.
 
 # Output minimizer
