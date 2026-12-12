@@ -396,6 +396,17 @@ export interface ChatMessagePayload {
 			kind: string;
 		}[];
 	};
+	/**
+	 * When present, monitors with changeOnlyPolicy=true can track this delivery for
+	 * deduplication across separate monitor fires. Adapters must pass this to
+	 * delivery.confirm so the gateway can update its last-delivered revision state.
+	 * See issue #930.
+	 */
+	readonly changeOnlyMetadata?: {
+		readonly factKey: string;
+		readonly revision: string;
+		readonly monitorId: string;
+	};
 }
 
 export interface DeliveryConfirmParams {
@@ -613,6 +624,14 @@ export interface MonitorSpec {
 	readonly contextRollTokens?: number;
 	/** Inject each reportable authored result as an internal report into this conversation session. */
 	readonly reportTo?: OriginRef | null;
+	/**
+	 * When true, suppress delivery of authored notes with duplicate fact key and revision.
+	 * The authoring turn should provide structured `factKey` and `revision` fields in each
+	 * JSON response entry when this is enabled. Each unique revision is published once per
+	 * authorized audience; re-delivery of an identical revision is recorded in the audit
+	 * but suppressed from public output. See issue #930.
+	 */
+	readonly changeOnlyPolicy?: boolean;
 	readonly enabled?: boolean;
 }
 

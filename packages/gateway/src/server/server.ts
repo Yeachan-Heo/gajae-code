@@ -1527,6 +1527,21 @@ function confirmAndSettleMonitorDelivery(
 			if (delivery.state === "confirmed") store.monitors.settleForTurn(tx, delivery.turnId, stage);
 			return "already_terminal";
 		}
+		// Update change-only delivery metadata when confirmed (issue #930)
+		if (delivery.payloadJson) {
+			try {
+				const payload = JSON.parse(delivery.payloadJson) as any;
+				if (payload.changeOnlyMetadata) {
+					const { factKey, revision, monitorId } = payload.changeOnlyMetadata;
+					const audienceKey = delivery.originKey;
+					const metaKey = `monitor_fact_delivery:${monitorId}:${audienceKey}:${factKey}`;
+					const now = new Date().toISOString();
+					store.core.metaSet(metaKey, JSON.stringify({ revision, deliveredAt: now }));
+				}
+			} catch {
+				// Silently ignore JSON parse errors - malformed metadata shouldn't block confirmation
+			}
+		}
 		store.outbox.confirm(tx, deliveryId);
 		store.monitors.settleForTurn(tx, delivery.turnId, stage);
 		return "transitioned";

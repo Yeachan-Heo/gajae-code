@@ -104,14 +104,23 @@ export function buildMonitorAuthoringPrompt(input: {
 	readonly procedure?: string;
 	readonly digest?: string;
 	readonly events: readonly { readonly eventId: string; readonly eventType: string; readonly payload: unknown }[];
+	readonly changeOnlyPolicy?: boolean;
 }): string {
 	const lines = [MONITOR_AUTHORING_HEADER];
 	if (input.guidance) lines.push(`Task: ${input.guidance}`);
 	if (input.procedure) lines.push(input.procedure);
 	if (input.digest) lines.push(input.digest);
+	lines.push(MONITOR_AUTHORING_REPORT_RULE);
+	if (input.changeOnlyPolicy) {
+		const msg1 = "Include optional `factKey` and `revision` fields for stable facts. ";
+		const msg2 = "Use consistent keys (e.g., 'repo-A/pr/42/merge') and distinct revisions ";
+		const msg3 = "for each outcome (e.g., 'merged@abc123'). Identical pairs deliver once per ";
+		const msg4 = "audience; re-reports are recorded but not sent again.";
+		lines.push(msg1 + msg2 + msg3 + msg4);
+	}
+	const format = input.changeOnlyPolicy ? `{"eventId","note","factKey"?,"revision"?}` : `{"eventId","note"}`;
 	lines.push(
-		MONITOR_AUTHORING_REPORT_RULE,
-		`Respond ONLY with a JSON array containing exactly one {"eventId","note"} entry per event: ${JSON.stringify(input.events)}`,
+		`Respond ONLY with a JSON array containing exactly one ${format} entry per event: ${JSON.stringify(input.events)}`,
 	);
 	return lines.join("\n");
 }
@@ -1439,6 +1448,7 @@ export class MonitorPropagator {
 					guidance,
 					procedure: procedure.prompt,
 					digest,
+					changeOnlyPolicy: monitor.changeOnlyPolicy,
 					events: await Promise.all(
 						claimed.map(async (row) => ({
 							eventId: row.event_id,
@@ -1771,6 +1781,16 @@ export class MonitorPropagator {
 					if (typeof entry.eventId !== "string" || typeof entry.note !== "string") {
 						throw new Error("authoring response entry missing eventId or note");
 					}
+					// Optional factKey and revision for change-only monitoring (issue #930)
+					if (monitor.changeOnlyPolicy) {
+						const fullEntry = entry as any;
+						if (typeof fullEntry.factKey !== "undefined" && typeof fullEntry.factKey !== "string") {
+							throw new Error("authoring response factKey must be a string when provided");
+						}
+						if (typeof fullEntry.revision !== "undefined" && typeof fullEntry.revision !== "string") {
+							throw new Error("authoring response revision must be a string when provided");
+						}
+					}
 					if (!claimedIds.has(entry.eventId)) {
 						throw new Error(`authoring response contains unknown event ${entry.eventId}`);
 					}
@@ -1882,8 +1902,40 @@ export class MonitorPropagator {
 					);
 					if (updated) noDeliveryRecorded = true;
 				}
+				// Check for change-only suppression (issue #930)
+				const changeOnlySuppressed: Array<{ eventId: string; reason: string }> = [];
+				if (monitor.changeOnlyPolicy && target) {
+					const audienceKey = originKey(target.origin);
+					for (const entry of nonSilentEntries) {
+						const fullEntry = authored.find((e) => e.eventId === entry.eventId) as any;
+						if (fullEntry?.factKey && fullEntry?.revision) {
+							const metaKey = `monitor_fact_delivery:${monitor.monitorId}:${audienceKey}:${fullEntry.factKey}`;
+							const storedMeta = this.#database.core.metaGet(metaKey);
+							if (storedMeta) {
+								const stored = JSON.parse(storedMeta) as { revision: string };
+								if (stored.revision === fullEntry.revision) {
+									// Duplicate revision - suppress delivery but record observation
+									changeOnlySuppressed.push({ eventId: entry.eventId, reason: "fact_suppressed" });
+								}
+							}
+						}
+					}
+				}
+				// Mark change-only suppressed entries as authored_no_delivery
+				for (const { eventId, reason } of changeOnlySuppressed) {
+					if (this.#database.monitors.authoredOutput(eventId) === undefined) continue;
+					const updated = this.#database.transaction((tx) =>
+						this.#database.monitors.eventFencedUpdate(tx, eventId, leaseId, "authored_no_delivery", batchId),
+					);
+					if (updated) {
+						noDeliveryRecorded = true;
+						this.#emitStage(fenced.find((row) => row.event_id === eventId)!, "authored_no_delivery");
+					}
+				}
 				const validDeliveryEntries: typeof nonSilentEntries = [];
 				for (const entry of nonSilentEntries) {
+					// Skip entries already suppressed by change-only logic
+					if (changeOnlySuppressed.some((s) => s.eventId === entry.eventId)) continue;
 					const eventRow = fenced.find((row) => row.event_id === entry.eventId);
 					const isEcho = eventRow ? this.#isContractEcho(monitor, eventRow, entry.note) : false;
 					if (!isEcho) {
@@ -1917,6 +1969,21 @@ export class MonitorPropagator {
 					// never asked to remember who to ping, and the recipient list never
 					// has to be recovered from the event type or the instruction prose.
 					const mentions = (monitor.channelTarget?.mentionUserIds ?? []).map((id) => `<@${id}>`).join(" ");
+					// Extract change-only metadata from first entry that has it (issue #930)
+					let changeOnlyMetadata: { factKey: string; revision: string; monitorId: string } | undefined;
+					if (monitor.changeOnlyPolicy) {
+						for (const entry of validDeliveryEntries) {
+							const fullEntry = authored.find((e) => e.eventId === entry.eventId) as any;
+							if (fullEntry?.factKey && fullEntry?.revision) {
+								changeOnlyMetadata = {
+									factKey: fullEntry.factKey,
+									revision: fullEntry.revision,
+									monitorId: monitor.monitorId,
+								};
+								break;
+							}
+						}
+					}
 					const payload: ChatMessagePayload = {
 						turnId: batchId,
 						origin,
@@ -1924,6 +1991,7 @@ export class MonitorPropagator {
 						text: mentions ? `${mentions} ${deliveryText}` : deliveryText,
 						final: true,
 						deliveryId,
+						...(changeOnlyMetadata && { changeOnlyMetadata }),
 					};
 					const preparedAt = this.#now();
 					const admitted = this.#database.transaction((tx) => {
