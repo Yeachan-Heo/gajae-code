@@ -32,6 +32,13 @@ export interface VerifiedParentHost {
 const OPAQUE = /^[A-Za-z0-9_-]{32,128}$/;
 const VERIFY_TIMEOUT_MS = 2_000;
 
+export class ParentCapabilityUnsupportedError extends Error {
+	constructor() {
+		super("parent capability unsupported by host");
+		this.name = "ParentCapabilityUnsupportedError";
+	}
+}
+
 export interface ParentCapabilityGrant {
 	readonly epoch: string;
 	readonly capability: string;
@@ -42,10 +49,11 @@ export interface ParentCapabilityGrant {
 export async function createParentCapabilityGrant(
 	ownerSessionId: string,
 	cwdRoot: string,
+	isCurrent: () => boolean = () => true,
 ): Promise<ParentCapabilityGrant> {
 	if (ownerSessionId.length === 0 || ownerSessionId.length > 256 || !path.isAbsolute(cwdRoot))
 		throw new Error("Parent enrollment requires a session identity and absolute cwd root.");
-	return new ParentCapabilityGrantImpl(ownerSessionId, await fs.realpath(cwdRoot));
+	return new ParentCapabilityGrantImpl(ownerSessionId, await fs.realpath(cwdRoot), isCurrent);
 }
 
 /**
@@ -57,12 +65,14 @@ class ParentCapabilityGrantImpl implements ParentCapabilityGrant {
 	readonly #secret = randomBytes(32);
 	readonly #ownerSessionId: string;
 	readonly #cwdRoot: string;
+	readonly #isCurrent: () => boolean;
 	readonly epoch = randomBytes(32).toString("base64url");
 	#revoked = false;
 
-	constructor(ownerSessionId: string, cwdRoot: string) {
+	constructor(ownerSessionId: string, cwdRoot: string, isCurrent: () => boolean) {
 		this.#ownerSessionId = ownerSessionId;
 		this.#cwdRoot = cwdRoot;
+		this.#isCurrent = isCurrent;
 	}
 
 	/** Trusted bootstrap only; never put this value in environment, tool input or receipts. */
@@ -78,6 +88,7 @@ class ParentCapabilityGrantImpl implements ParentCapabilityGrant {
 
 	async verify(input: ParentCapabilityChallenge): Promise<ParentCapabilityAnswer> {
 		const denied: ParentCapabilityAnswer = { ok: false, nonce: "", epoch: "" };
+		if (!this.#isCurrent()) this.revoke();
 		if (
 			this.#revoked ||
 			input.ownerSessionId !== this.#ownerSessionId ||
@@ -94,6 +105,7 @@ class ParentCapabilityGrantImpl implements ParentCapabilityGrant {
 		if (presented.length !== this.#secret.length || !timingSafeEqual(presented, this.#secret)) return denied;
 		try {
 			const cwd = await fs.realpath(input.cwd);
+			if (!this.#isCurrent()) this.revoke();
 			const relative = path.relative(this.#cwdRoot, cwd);
 			if (this.#revoked || relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative))
 				return denied;
@@ -148,6 +160,10 @@ async function challengeHost(
 			try {
 				const frame = JSON.parse(String(event.data)) as Record<string, unknown>;
 				if (frame.type === "hello" && !sent) {
+					if (!Array.isArray(frame.capabilities) || !frame.capabilities.includes("parent_capability_verify_v1")) {
+						result.reject(new ParentCapabilityUnsupportedError());
+						return;
+					}
 					sent = true;
 					socket?.send(JSON.stringify({ type: "hello", protocolVersion: 3, capabilities: [] }));
 					socket?.send(JSON.stringify({ type: "parent_capability_verify", id: input.nonce, ...input }));
@@ -164,7 +180,8 @@ async function challengeHost(
 			}
 		});
 		return await result.promise;
-	} catch {
+	} catch (error) {
+		if (error instanceof ParentCapabilityUnsupportedError) throw error;
 		return false;
 	} finally {
 		clearTimeout(timer);
@@ -205,7 +222,8 @@ export async function verifyParentCapability(
 			ownerCwd: pinned.locator.cwd,
 			ownerStateRoot: pinned.locator.stateRoot,
 		};
-	} catch {
+	} catch (error) {
+		if (error instanceof ParentCapabilityUnsupportedError) throw error;
 		return undefined;
 	}
 }

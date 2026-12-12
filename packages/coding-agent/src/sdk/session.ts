@@ -252,6 +252,7 @@ import { guardToolForUltragoalAsk } from "../tools/ultragoal-ask-guard";
 import { EventBus } from "../utils/event-bus";
 import { buildNamedToolChoice, buildNamedToolChoiceResult } from "../utils/tool-choice";
 import type { WorkspaceTree } from "../workspace-tree";
+import { createParentCapabilityGrant, type ParentCapabilityGrant } from "./broker/parent-capability";
 import { JobObservation, JobObservationError } from "./job-observation";
 import { createSessionLifecycleService } from "./lifecycle/client";
 import {
@@ -1883,6 +1884,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 	let session!: AgentSession;
 	let sessionManager!: SessionManager;
 	let hasSession = false;
+	let parentCapabilityGrant: ParentCapabilityGrant | undefined;
 	let processCwdClaimed = false;
 	let hasRegistered = false;
 	let asyncJobManager: AsyncJobManager | undefined;
@@ -4380,6 +4382,23 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		);
 		const sdkHostEligible =
 			shouldHostSdk(notificationCfg, isTopLevelSdkSession) && (options.sdkHostModeSupported ?? true);
+		// Enrollment is private to this exact saved session, never an extension,
+		// environment or model capability. Ephemeral consent is handled separately.
+		const parentSessionId = sessionManager.getSessionId();
+		const parentSessionFile = sessionManager.getSessionFile();
+		if (isTopLevelSdkSession && sdkHostEligible && parentSessionFile && !options.ephemeral) {
+			parentCapabilityGrant = await createParentCapabilityGrant(
+				parentSessionId,
+				cwd,
+				() =>
+					hasSession &&
+					!session.isDisposed &&
+					sessionManager.getSessionId() === parentSessionId &&
+					sessionManager.getSessionFile() === parentSessionFile,
+			);
+		}
+		const parentCapabilityVerify: ParentCapabilityGrant["verify"] = async frame =>
+			(await parentCapabilityGrant?.verify(frame)) ?? { ok: false, nonce: "", epoch: "" };
 		const ownerEndpointGeneration = masterModeContext
 			? createOwnerEndpointGenerationTracker(
 					masterModeContext.ownerSessionId,
@@ -4406,6 +4425,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 							ephemeral: options.ephemeral,
 							settings,
 							primaryControlSurface,
+							parentCapabilityVerify,
 
 							controller: notificationSessionController,
 							spawnedByGjc,
@@ -4499,6 +4519,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 							settings,
 							configOverrides: new Map(),
 							primaryControlSurface,
+							parentCapabilityVerify,
 							...(masterModeContext
 								? {
 										masterCapability: masterModeContext.getCapability(),
@@ -6186,6 +6207,10 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		// carried by the host replay ring through the internal runtime seam above.
 		if (autoroutingInactive) session.configWarnings.push(AUTOROUTING_INACTIVE_WARNING);
 		hasSession = true;
+		if (parentCapabilityGrant) {
+			const grant = parentCapabilityGrant;
+			session.registerToolSessionTransitionCleanup(() => grant.revoke());
+		}
 		if (taskFacade) {
 			const unregisterTaskMoveListener = sessionManager.registerAfterMoveListener(move =>
 				taskFacade.invalidateForSessionMove(move.newCwd),
@@ -6900,6 +6925,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		bindSessionClientControlResources(creationResult);
 		return creationResult;
 	} catch (error) {
+		parentCapabilityGrant?.revoke();
 		// Capture pending owner work before asynchronous startup teardown can yield.
 		const startupPythonCleanup = disposeKernelSessionsByOwner(evalKernelOwnerId);
 		void startupPythonCleanup.catch(() => {});

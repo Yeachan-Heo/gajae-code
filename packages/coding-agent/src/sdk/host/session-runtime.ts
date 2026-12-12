@@ -861,6 +861,8 @@ export interface CreateSdkSessionRuntimeOptions {
 	configOverrides?: Map<string, unknown>;
 	/** In-memory master capability for private broker verification only. */
 	masterCapability?: string;
+	/** Trusted bootstrap enrollment; never exposed through ExtensionContext. */
+	parentCapabilityVerify?: SessionSdkHostOptions["parentCapabilityVerify"];
 	/** Opaque direct-role epoch this effective host may adopt. */
 	masterAttestationEpoch?: string;
 	/** Stable master lineage identity retained across session switches/branches. */
@@ -8215,6 +8217,7 @@ export function createSdkSessionRuntimeExtension(api: ExtensionAPI, options: Cre
 					expectedEpoch: options.masterAttestationEpoch,
 					replay: consumedMasterNonces,
 				}),
+			parentCapabilityVerify: options.parentCapabilityVerify,
 			onFrameAdmission: (_connectionId, frame) =>
 				inputGate.quiescing ? quiescingFrame(frame as Record<string, unknown>) : undefined,
 			control: async (connectionId, frame, signal) => {

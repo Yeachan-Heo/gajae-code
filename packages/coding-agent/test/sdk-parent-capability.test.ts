@@ -16,7 +16,7 @@ import { trackTempDirs } from "./helpers/tracked-temp-dirs";
 
 const temporary = trackTempDirs();
 
-async function fixture() {
+async function fixture(parentFrameSupported = true) {
 	const root = await temporary.mkdtemp(path.join(os.tmpdir(), "gjc-parent-capability-"));
 	const cwd = path.join(root, "workspace");
 	await fs.mkdir(cwd);
@@ -41,7 +41,13 @@ async function fixture() {
 		websocket: {
 			open(socket) {
 				sockets.set(socket.data.id, socket);
-				socket.send(JSON.stringify({ type: "hello", protocolVersion: 3 }));
+				socket.send(
+					JSON.stringify({
+						type: "hello",
+						protocolVersion: 3,
+						capabilities: parentFrameSupported ? ["parent_capability_verify_v1"] : [],
+					}),
+				);
 			},
 			message(socket, data) {
 				const frame = JSON.parse(String(data)) as SdkFrame;
@@ -134,6 +140,50 @@ async function fixture() {
 }
 
 describe("private live parent enrollment", () => {
+	it("rechecks the bootstrap owner after asynchronous verification and permanently revokes retired enrollment", async () => {
+		const cwd = await temporary.mkdtemp(path.join(os.tmpdir(), "gjc-parent-retirement-"));
+		let current = true;
+		const grant = await createParentCapabilityGrant("parent", cwd, () => current);
+		const frame = {
+			ownerSessionId: "parent",
+			cwd,
+			nonce: "n".repeat(43),
+			epoch: grant.epoch,
+			capability: grant.capability,
+		};
+		const pending = grant.verify(frame);
+		// verify has yielded to realpath; teardown occurs before its continuation.
+		current = false;
+		expect(await pending).toEqual({ ok: false, nonce: "", epoch: "" });
+		current = true;
+		expect(await grant.verify(frame)).toEqual({ ok: false, nonce: "", epoch: "" });
+		expect(() => grant.capability).toThrow("Parent enrollment has been revoked.");
+	});
+	it("synchronous revocation cancels a challenge already canonicalizing cwd", async () => {
+		const cwd = await temporary.mkdtemp(path.join(os.tmpdir(), "gjc-parent-revoke-flight-"));
+		const grant = await createParentCapabilityGrant("parent", cwd);
+		const pending = grant.verify({
+			ownerSessionId: "parent",
+			cwd,
+			nonce: "n".repeat(43),
+			epoch: grant.epoch,
+			capability: grant.capability,
+		});
+		grant.revoke();
+		expect(await pending).toEqual({ ok: false, nonce: "", epoch: "" });
+	});
+	it("rejects an unsupported host at hello without sending a challenge", async () => {
+		const f = await fixture(false);
+		try {
+			await expect(verifyParentCapability(f.index, f.input)).rejects.toThrow(
+				"parent capability unsupported by host",
+			);
+			expect(f.observed).toEqual([]);
+			expect(f.responses).toEqual([]);
+		} finally {
+			await f.dispose();
+		}
+	});
 	it("verifies a non-master host and returns only its exact identity pin", async () => {
 		const f = await fixture();
 		try {
