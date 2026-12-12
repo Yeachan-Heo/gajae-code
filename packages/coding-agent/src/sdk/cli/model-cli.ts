@@ -14,12 +14,7 @@ import { PublicHelpError, renderPublicCommandHelp } from "../../cli/public-comma
 import { resolveModelProfileName } from "../../config/model-profile-contract";
 import { resolveProfileBindings } from "../../config/model-profiles";
 import { ModelRegistry } from "../../config/model-registry";
-import {
-	cliModelAvailability,
-	cliModelMatchEvidence,
-	resolveCliModel,
-	resolveSelector,
-} from "../../config/model-resolver";
+import { cliModelAvailability, cliModelMatchEvidence, resolveCliModel } from "../../config/model-resolver";
 import { normalizeModelSelectorValue } from "../../config/model-selector-value";
 import { Settings } from "../../config/settings";
 
@@ -105,22 +100,11 @@ export async function runSdkModelCli(argv: readonly string[]): Promise<void> {
 						return;
 					}
 					selector = selectors[0]!;
-					// Profiles have preset-equivalent alias intent; explicit model pins do not.
-					const equivalent = resolveSelector(selector, registry.getAll(), {
-						modelRegistry: registry,
-						aliasIntent: "preset-equivalent",
-						allowInvalidThinkingSelectorFallback: false,
-					});
-					if (equivalent.model && !selector.includes("/")) {
-						unverified(
-							"Unqualified profile selection can depend on credential eligibility of equivalent providers. Supply an explicit provider/model selector or validate credentials through session startup.",
-						);
-						return;
-					}
 				}
 			}
 			cancellation.signal.throwIfAborted();
-			const result = resolveCliModel({ cliModel: selector, modelRegistry: registry });
+			const aliasIntent = profileName && !explicit ? "preset-equivalent" : undefined;
+			const result = resolveCliModel({ cliModel: selector, modelRegistry: registry, aliasIntent });
 			if (!result.model) {
 				if (result.error === IMAGE_ONLY_CHAT_MESSAGE) {
 					unverified(IMAGE_ONLY_CHAT_MESSAGE);
@@ -134,18 +118,26 @@ export async function runSdkModelCli(argv: readonly string[]): Promise<void> {
 				}
 				throw new PublicCommandFailure({ kind: "unknown_selector", proof: "pre-effect" });
 			}
-			const evidence = cliModelMatchEvidence(selector!, registry);
-			if (
-				!selector!.includes("/") &&
-				new Set(evidence.candidates.map(candidate => candidate.provider)).size > 1 &&
-				(await hasUnobservedAuthSource(agentDir, settings))
-			) {
+			const evidence = cliModelMatchEvidence(selector!, registry, aliasIntent);
+			const pinned = selector!.includes("/") && !evidence.fuzzy;
+			const soleMatch = evidence.candidates.length === 1 ? evidence.candidates[0] : undefined;
+			const opaque =
+				!pinned &&
+				(aliasIntent
+					? soleMatch?.provider !== result.model.provider || soleMatch?.model !== result.model.id
+					: new Set(evidence.candidates.map(candidate => candidate.provider)).size > 1 &&
+						(await hasUnobservedAuthSource(agentDir, settings)));
+			cancellation.signal.throwIfAborted();
+			if (opaque) {
 				emit({
 					status: "unverified",
-					reason: "ranking_depends_on_credential_provenance",
+					reason: aliasIntent
+						? "profile_depends_on_credential_eligibility"
+						: "ranking_depends_on_credential_provenance",
 					availability: "auth_unknown",
-					message:
-						"Equivalent provider ranking depends on credential provenance from a configured auth source. Supply an explicit provider/model selector or validate through session startup.",
+					message: aliasIntent
+						? "Profile selection depends on credential eligibility. Supply an explicit provider/model selector or validate through session startup."
+						: "Equivalent provider ranking depends on credential provenance from a configured auth source. Supply an explicit provider/model selector or validate through session startup.",
 					...evidence,
 				});
 				return;

@@ -1617,22 +1617,33 @@ export function cliModelAvailability(
 export function cliModelMatchEvidence(
 	selector: string,
 	modelRegistry: CliModelRegistry,
+	aliasIntent?: "preset-equivalent",
 ): {
 	fuzzy: boolean;
 	multiple: boolean;
 	candidates: { provider: string; model: string }[];
 } {
 	const models = modelRegistry.getAll();
-	const options = { modelRegistry, allowInvalidThinkingSelectorFallback: false };
+	const options = { modelRegistry, aliasIntent, allowInvalidThinkingSelectorFallback: false };
 	const resolved = resolveSelector(selector.trim(), models, options);
 	const pattern = resolved.explicitThinkingLevel
 		? splitSelectorThinkingSuffix(selector.trim()).selector
 		: selector.trim();
 	const context = buildPreferenceContext(models, undefined);
 	const exact = findStrictExactModelMatch(pattern, models, context, options);
-	const fuzzy = !exact && Boolean(findFuzzyModelMatch(pattern, models, context));
+	const alias = aliasIntent && !exact && resolvePresetEquivalentAlias(selector.trim(), models, options).model;
+	const fuzzy = !exact && !alias && Boolean(findFuzzyModelMatch(pattern, models, context));
+	// A bare exact ID may rank canonical variants with *different* IDs. Matching
+	// each variant in isolation loses the exact ID that established this group.
+	const canonical = exact && !pattern.includes("/") ? modelRegistry.getCanonicalId?.(exact) : undefined;
 	const matches = models.flatMap(model => {
+		if (canonical && modelRegistry.getCanonicalId?.(model) === canonical) return [model];
 		const single = [model];
+		// Startup filters profile candidates by eligibility before matching. Include
+		// alternatives that become selectable when the first choice is absent.
+		if (aliasIntent && !pattern.includes("/")) {
+			return resolveSelector(selector.trim(), single, options).model ? [model] : [];
+		}
 		const match = exact
 			? findStrictExactModelMatch(pattern, single, context, options)
 			: fuzzy
@@ -1641,13 +1652,14 @@ export function cliModelMatchEvidence(
 		return match ? [match] : [];
 	});
 	const candidates = matches.map(model => ({ provider: model.provider, model: model.id }));
-	return { fuzzy: !exact, multiple: candidates.length > 1, candidates };
+	return { fuzzy: !exact && !alias, multiple: candidates.length > 1, candidates };
 }
 
 /** Resolve a single model from CLI flags through the staged selector resolver. */
 export function resolveCliModel(options: {
 	cliProvider?: string;
 	cliModel?: string;
+	aliasIntent?: "preset-equivalent";
 	modelRegistry: CliModelRegistry;
 	preferences?: ModelMatchPreferences;
 }): ResolveCliModelResult {
@@ -1696,6 +1708,7 @@ export function resolveCliModel(options: {
 		? exactProviderResolved
 		: resolveSelector(provider ? pattern : selectorInput, candidates, {
 				allowInvalidThinkingSelectorFallback: false,
+				aliasIntent: options.aliasIntent,
 				modelRegistry: provider ? undefined : modelRegistry,
 				preferences,
 			});

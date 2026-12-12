@@ -6,7 +6,7 @@ import * as path from "node:path";
 import { AuthStorage, closeModelCache, readModelCache, SqliteAuthCredentialStore } from "@gajae-code/ai/core";
 import { checkpointModelCacheFixture } from "../../ai/test/model-cache-fixture";
 import { ModelRegistry } from "../src/config/model-registry";
-import { resolveCliModel } from "../src/config/model-resolver";
+import { cliModelMatchEvidence, resolveCliModel } from "../src/config/model-resolver";
 import { Settings } from "../src/config/settings";
 
 const cli = path.resolve(import.meta.dir, "../src/cli.ts");
@@ -141,6 +141,29 @@ test("profiles use shared bindings, explicit models win, fallback stays unverifi
 	});
 });
 
+test("profile alias eligibility is distinct from an explicit model pin", async () => {
+	await fixture(true, async home => {
+		await Bun.write(
+			path.join(home, "agent/models.yml"),
+			"profiles:\n  ambiguous:\n    required_providers: []\n    model_mapping:\n      default: gpt-4o\n",
+		);
+		const before = await snapshot(home);
+		const args = ["--profile", "ambiguous"];
+		const profile = await run(home, args);
+		expect(profile.code, JSON.stringify(profile.value)).toBe(0);
+		expect(profile.value.status).toBe("unverified");
+		expect(profile.value.reason).toBe("profile_depends_on_credential_eligibility");
+		expect(profile.value.multiple).toBe(true);
+		expect(profile.value.provider).toBeUndefined();
+		const pin = await run(home, ["openai/gpt-4o", ...args]);
+		expect(pin.value.status).toBe("resolved");
+		expect(pin.value.provider).toBe("openai");
+		const missing = await run(home, ["missing/no-model", ...args]);
+		expect(missing.value.error.code).toBe("unknown_selector");
+		expect(await snapshot(home)).toEqual(before);
+	});
+});
+
 test("active WAL and SHM remain byte-for-byte unchanged", async () => {
 	await fixture(false, async home => {
 		await Bun.write(path.join(home, "agent/models.db-wal"), "active wal");
@@ -202,6 +225,11 @@ test("fresh HOME alias choice matches the unchanged session model resolver", asy
 					model: expected.model!.id,
 				});
 			}
+			const model = registry.getAll().find(entry => entry.provider === "openai" && entry.id === "gpt-4o")!;
+			const isolated = { getAll: () => [model] };
+			const evidence = cliModelMatchEvidence("gpt-4o:high", isolated, "preset-equivalent");
+			expect(evidence.candidates).toEqual([{ provider: "openai", model: "gpt-4o" }]);
+			expect(evidence.multiple).toBe(false);
 		} finally {
 			await registry.dispose();
 			auth.close();

@@ -20,8 +20,9 @@ the same registry and scoped settings as session startup.
 
 Like `session.create`'s separate `modelId` and `modelPreset` inputs, the positional
 selector and `--profile` are separate: an explicit selector overrides the profile
-default. Profile names and bindings use the shared startup helpers; the final model
-uses `resolveCliModel` unchanged. No `preset:<name>` selector syntax is introduced.
+default. Profile names and bindings use the shared startup helpers. Only profile
+defaults enable startup's preset-equivalent alias lookup before fuzzy matching.
+No `preset:<name>` selector syntax is introduced.
 
 Successful JSON has `schema: "gjc.sdk.model-resolve"`, `version: 1`, `ok: true` and
 `cache_status: "available" | "unavailable"`. A `status: "resolved"` result includes
@@ -46,8 +47,11 @@ invalid or unreadable cache evidence instead returns exit 0, `status: "unverifie
 and an actionable `message`; this is **not** confirmation that the selector is valid.
 Invalid registries, credential-dependent profile fallback chains, and unqualified
 profile defaults whose equivalent provider choice depends on credentials also
-return `unverified`. Supply an explicit provider/model selector for semantic-only
-preflight. Usage errors exit 2.
+return `unverified`. A single unqualified default with one semantic candidate can
+resolve. When several candidates remain, `profile_depends_on_credential_eligibility`
+identifies the ambiguity even on a fresh HOME: startup filters by eligibility before
+matching. Supply an explicit provider/model selector for semantic-only preflight.
+Usage errors exit 2.
 
 Canonical/alias ranking can itself depend on stored API-key versus OAuth provenance.
 When several provider candidates exist and an auth database or remote broker is
