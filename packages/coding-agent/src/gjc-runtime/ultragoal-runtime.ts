@@ -1250,8 +1250,27 @@ export async function readUltragoalPlan(cwd: string, sessionId?: string | null):
 	}
 }
 
-/** Called only by the authenticated host human-stop service, never a CLI mutation verb. */
-export async function cancelUltragoalRun(cwd: string, sessionId: string): Promise<void> {
+/** Repair the audit row from the immutable marker, never the other way around. */
+export async function recoverHumanCancellationLedger(cwd: string, sessionId: string): Promise<void> {
+	const marker = (await readUltragoalPlan(cwd, sessionId))?.humanCancelled;
+	if (!marker) return;
+	await withWorkflowStateLock(
+		getUltragoalPaths(cwd, sessionId).ledgerPath,
+		async () => {
+			const ledger = await readUltragoalLedger(cwd, sessionId);
+			if (ledger.some(row => row.event === "human_cancelled" && row.cancelledAt === marker.at)) return;
+			await appendLedger(
+				cwd,
+				{ event: "human_cancelled", source: marker.source, cancelledAt: marker.at },
+				sessionId,
+			);
+		},
+		{ cwd },
+	);
+}
+
+/** Called only by the human-stop service, never a CLI mutation verb. */
+export async function cancelUltragoalRun(cwd: string, sessionId: string, onFirstWrite?: () => void): Promise<void> {
 	await withUltragoalPlanOwnership(cwd, sessionId, async () => {
 		const now = new Date().toISOString();
 		// Also fence a create already in flight before the first plan was published.
@@ -1266,18 +1285,13 @@ export async function cancelUltragoalRun(cwd: string, sessionId: string): Promis
 			updatedAt: now,
 		};
 		if (!plan.humanCancelled) {
+			// Identify the original caller under the lock, even if post-write audit fails.
+			onFirstWrite?.();
 			plan.humanCancelled = { at: new Date().toISOString(), source: "human" };
 			plan.updatedAt = plan.humanCancelled.at;
 			await writePlan(cwd, plan, sessionId, { lockHeld: true });
 		}
-		const ledger = await readUltragoalLedger(cwd, sessionId);
-		if (!ledger.some(event => event.event === "human_cancelled")) {
-			await appendLedger(
-				cwd,
-				{ event: "human_cancelled", source: "human", cancelledAt: plan.humanCancelled.at },
-				sessionId,
-			);
-		}
+		await recoverHumanCancellationLedger(cwd, sessionId);
 	});
 	await reconcileUltragoalState(cwd, undefined, sessionId);
 }
@@ -1314,7 +1328,10 @@ export async function getUltragoalStatus(
 	else if (counts.active > 0) status = "active";
 	else if (counts.failed > 0) status = "failed";
 	else if (counts.blocked > 0 || counts.review_blocked > 0) status = "blocked";
-	if (plan.humanCancelled) status = "cancelled";
+	if (plan.humanCancelled) {
+		status = "cancelled";
+		await recoverHumanCancellationLedger(cwd, resolvedSessionId);
+	}
 	const fence = await readUltragoalSuccessionFence(cwd, resolvedSessionId);
 	const nudgeTarget = selectUltragoalNudgeTarget(plan, {
 		currentGoalObjective: currentGoal?.objective,

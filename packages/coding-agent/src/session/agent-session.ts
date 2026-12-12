@@ -418,7 +418,11 @@ import {
 	relocateCoordinatorRuntimeStateForRescope,
 	UNPROVEN_TOOL_LABEL,
 } from "../gjc-runtime/session-state-sidecar";
-import { cancelUltragoalRun, isUltragoalRunCancelled } from "../gjc-runtime/ultragoal-runtime";
+import {
+	cancelUltragoalRun,
+	isUltragoalRunCancelled,
+	recoverHumanCancellationLedger,
+} from "../gjc-runtime/ultragoal-runtime";
 import {
 	isWorkflowRecoveryStalled,
 	projectLatestRalplanRun,
@@ -17143,8 +17147,12 @@ export class AgentSession {
 	async isGoalRunCancelled(): Promise<boolean> {
 		const sessionId = this.sessionId;
 		if (this.#humanStoppedGoalSessions.has(sessionId)) return true;
-		if (await isUltragoalRunCancelled(this.sessionManager.getCwd(), sessionId)) {
+		const cwd = this.sessionManager.getCwd();
+		if (await isUltragoalRunCancelled(cwd, sessionId)) {
 			this.#humanStoppedGoalSessions.add(sessionId);
+			await recoverHumanCancellationLedger(cwd, sessionId).catch(error => {
+				logger.warn("Failed to recover human cancellation ledger", { error: String(error) });
+			});
 			return true;
 		}
 		return this.#humanStoppedGoalSessions.has(sessionId);
@@ -17186,15 +17194,20 @@ export class AgentSession {
 		// Commit the restart fence before abort can terminate this process. A failed
 		// cancellation write must not dispatch terminal abort or report a durable stop.
 		const failures: unknown[] = [];
+		let originalStop = false;
 		try {
-			await cancelUltragoalRun(cwd, sessionId);
+			await cancelUltragoalRun(cwd, sessionId, () => {
+				originalStop = true;
+			});
 		} catch (error) {
 			// Ledger or mode-state cleanup can fail after goals.json was committed.
-			// Only the canonical fence authorizes abort, including on a retry.
+			// A write attempt alone is never proof of a durable cancellation.
 			if (!(await isUltragoalRunCancelled(cwd, sessionId))) throw error;
 			failures.push(error);
 		}
 		const abort = Promise.resolve().then(() => {
+			// A recorded stop authorizes cleanup only, never targeting the current turn anew.
+			if (!originalStop) return { turn: "uncertain", ownedWork: "uncertain", reason: "already_cancelled" };
 			// The plan lock may have outlived the original turn or even this session.
 			if (this.sessionId !== sessionId || generation !== this.#promptGeneration)
 				return { turn: "uncertain", ownedWork: "uncertain", reason: "active_turn_changed" };
@@ -17224,9 +17237,12 @@ export class AgentSession {
 				execution.turn === "stopped" &&
 				"ownedWork" in execution &&
 				execution.ownedWork === "stopped";
-			throw new AggregateError(
-				failures,
-				`Human cancellation was recorded, but cleanup failed. Execution termination is ${stopped ? "confirmed" : "uncertain"}. Retry the human stop to finish cleanup.`,
+			throw Object.assign(
+				new AggregateError(
+					failures,
+					`Human cancellation was recorded, but cleanup failed. Execution termination is ${stopped ? "confirmed" : "uncertain"}. Retry the human stop to finish cleanup.`,
+				),
+				{ cancelled: true, execution },
 			);
 		}
 		return { cancelled: true, execution };
