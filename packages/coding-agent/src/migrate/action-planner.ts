@@ -11,12 +11,14 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { FileType, glob } from "@gajae-code/natives";
 import { isEnoent, parseFrontmatter } from "@gajae-code/utils";
+import { YAML } from "bun";
 import { readMCPConfigFile, validateServerName } from "../runtime-mcp/config-writer";
 import { PROTECTED_AGENT_NAMES } from "./adapters";
 import { isSupportedHookEvent, renderHookModule } from "./hook-module";
 import { mapMcpEntry } from "./mcp-mapper";
 import { slugify } from "./skill-normalizer";
 import type { AdapterResult, ManualAction, MigrateAction, MigrateDestinations, MigrateWarning } from "./types";
+import { MIGRATE_SOURCES } from "./types";
 
 export interface PlanInput {
 	results: AdapterResult[];
@@ -877,11 +879,18 @@ export async function planMigration(input: PlanInput): Promise<PlanOutput> {
 		for (const candidate of result.agentCandidates) {
 			const warnings = [...candidate.warnings];
 			let name = candidate.name;
+			let agentContent = candidate.content;
+			let protectedNameBefore: string | undefined;
 			if (PROTECTED_AGENT_NAMES.has(name.toLowerCase())) {
+				protectedNameBefore = name;
 				name = `${candidate.source}-${name}`;
 				warnings.push(
 					`renamed agent "${candidate.name}" to "${name}" so the bundled ${candidate.name} role stays authoritative`,
 				);
+				// Rewrite the frontmatter to reflect the new name
+				const { frontmatter, body } = parseFrontmatter(agentContent);
+				frontmatter.name = name;
+				agentContent = `---\n${YAML.stringify(frontmatter, null, 2).trimEnd()}\n---\n${body}`;
 			}
 			if (!validAgentName.test(name)) {
 				actions.push({
@@ -911,12 +920,13 @@ export async function planMigration(input: PlanInput): Promise<PlanOutput> {
 					operation: input.force ? "update" : "skip",
 					status: input.force ? "updated" : "skipped_exists",
 					reason: `duplicate agent destination with "${planned.name}"`,
-					...(input.force ? { agent: { content: candidate.content } } : {}),
+					...(input.force ? { agent: { content: agentContent } } : {}),
 				});
 				continue;
 			}
 
 			let exists = false;
+			let existingContent: string | undefined;
 			try {
 				const stat = await fs.lstat(destination);
 				exists = true;
@@ -930,6 +940,7 @@ export async function planMigration(input: PlanInput): Promise<PlanOutput> {
 					plannedAgents.set(collisionKey, { name, destination });
 					continue;
 				}
+				existingContent = await fs.readFile(destination, "utf-8");
 			} catch (error) {
 				if (!isEnoent(error)) {
 					actions.push({
@@ -944,17 +955,120 @@ export async function planMigration(input: PlanInput): Promise<PlanOutput> {
 			}
 
 			if (exists && !input.force) {
-				actions.push({ ...base, operation: "skip", status: "skipped_exists" });
+				const { frontmatter: existingFrontmatter } = parseFrontmatter(existingContent ?? "", {
+					level: "off",
+				});
+				const existingName = typeof existingFrontmatter.name === "string" ? existingFrontmatter.name : "";
+				// The first candidate may already use the prefixed filename. Repair its
+				// persisted identity before a later protected candidate hits duplicate handling.
+				const legacyDestination = MIGRATE_SOURCES.some(
+					source => name.toLowerCase() === `${source}-${existingName}`.toLowerCase(),
+				);
+				if ((protectedNameBefore || legacyDestination) && PROTECTED_AGENT_NAMES.has(existingName.toLowerCase())) {
+					// Parse metadata strictly, but retain the body verbatim (including comments and whitespace).
+					const document = existingContent?.match(
+						/^(\uFEFF?---[ \t]*\r?\n)([\s\S]*?)(\r?\n---[ \t]*(?:\r?\n|$))([\s\S]*)$/,
+					);
+					let preservedContent: string;
+					try {
+						if (!document) throw new Error("missing frontmatter delimiters");
+						if (!document[4].trim()) throw new Error("empty prompt in partial destination");
+						const metadata = YAML.parse(document[2]);
+						if (!metadata || typeof metadata !== "object" || Array.isArray(metadata)) {
+							throw new Error("frontmatter must be a mapping");
+						}
+						preservedContent = `${document[1]}${YAML.stringify({ ...metadata, name }, null, 2).trimEnd()}${document[3]}${document[4]}`;
+					} catch {
+						actions.push({
+							...base,
+							operation: "fail",
+							status: "failed_invalid_destination",
+							reason:
+								"agent destination has invalid frontmatter or an empty prompt; restore the existing document or use --force",
+						});
+						plannedAgents.set(collisionKey, { name, destination });
+						continue;
+					}
+					actions.push({
+						...base,
+						operation: "update",
+						status: "updated",
+						reason: "repaired legacy protected-role frontmatter",
+						agent: { content: preservedContent, expectedContent: existingContent },
+					});
+				} else if (protectedNameBefore && !existingName) {
+					actions.push({
+						...base,
+						operation: "fail",
+						status: "failed_invalid_destination",
+						reason:
+							"agent destination has missing or invalid identity; restore the existing document or use --force",
+					});
+				} else {
+					actions.push({
+						...base,
+						operation: "skip",
+						status: "skipped_exists",
+						...(protectedNameBefore && existingName === name
+							? { agent: { content: existingContent ?? "", syncDirectory: true } }
+							: {}),
+					});
+				}
 			} else {
 				actions.push({
 					...base,
 					operation: exists ? "update" : "create",
 					status: exists ? "updated" : "imported",
-					agent: { content: candidate.content },
+					agent: { content: agentContent },
 				});
 			}
 			plannedAgents.set(collisionKey, { name, destination });
 		}
+	}
+
+	// Rejected source candidates must not hide persisted legacy role overrides.
+	try {
+		const root = await fs.lstat(input.destinations.agentsDir);
+		const agentEntries =
+			root.isDirectory() && !root.isSymbolicLink()
+				? await fs.readdir(input.destinations.agentsDir, { withFileTypes: true })
+				: undefined;
+		if (agentEntries) {
+			for (const entry of agentEntries) {
+				if (!entry.isFile() || entry.isSymbolicLink() || !entry.name.endsWith(".md")) continue;
+
+				const entryPath = path.join(input.destinations.agentsDir, entry.name);
+				const entryCollisionKey = path.resolve(entryPath).toLowerCase();
+
+				// Skip if already planned
+				if (plannedAgents.has(entryCollisionKey)) continue;
+
+				try {
+					const content = await fs.readFile(entryPath, "utf-8");
+					const { frontmatter } = parseFrontmatter(content, { level: "off" });
+					const frontmatterName = typeof frontmatter.name === "string" ? frontmatter.name.trim() : "";
+
+					// Only source-prefixed migration destinations are in scope, not user roles.
+					if (PROTECTED_AGENT_NAMES.has(frontmatterName.toLowerCase())) {
+						const baseNameNoExt = entry.name.slice(0, -3);
+						const source = MIGRATE_SOURCES.find(
+							source => baseNameNoExt.toLowerCase() === `${source}-${frontmatterName}`.toLowerCase(),
+						);
+						if (source) {
+							warnings.push({
+								source,
+								type: "agent",
+								message: `Persisted protected-role agent "${baseNameNoExt}" shadows the bundled ${frontmatterName} role; change its frontmatter name to "${baseNameNoExt}" while preserving its existing content`,
+							});
+						}
+					}
+				} catch {
+					// Failed to read/parse, skip
+				}
+			}
+		}
+	} catch {
+		// Failed to read agents directory, skip
 	}
 
 	return { actions, warnings, manualActions };

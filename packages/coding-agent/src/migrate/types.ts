@@ -175,7 +175,13 @@ export interface MigrateAction {
 	mcp?: { config: MCPServerConfig; force: boolean };
 	skill?: { content: string };
 	command?: { content: string };
-	agent?: { content: string };
+	agent?: {
+		content: string;
+		/** Non-force repairs must still match the document inspected by the planner. */
+		expectedContent?: string;
+		/** Retry the directory durability barrier even when identity is already repaired. */
+		syncDirectory?: boolean;
+	};
 	hook?: { content: string };
 	instruction?: { content: string };
 }

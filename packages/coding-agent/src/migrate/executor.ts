@@ -20,6 +20,53 @@ function trustedSkillDestinationBase(destination: string): string {
 	return path.basename(scopeRoot) === ".gjc" ? path.dirname(scopeRoot) : scopeRoot;
 }
 
+/** Publish agent repairs only after their complete contents have reached disk. */
+async function atomicWriteFileNoFollow(destination: string, content: string, expectedContent?: string): Promise<void> {
+	const original = await fs.lstat(destination);
+	if (!original.isFile() || original.isSymbolicLink()) throw new Error("agent destination is not a regular file");
+	if (expectedContent !== undefined && (await fs.readFile(destination, "utf-8")) !== expectedContent) {
+		throw new Error("agent destination changed after planning; rerun migration");
+	}
+	// Acquire the durability handle before publication, so access failures leave the original intact.
+	const directory =
+		process.platform === "win32" ? undefined : await fs.open(path.dirname(destination), fsSync.constants.O_RDONLY);
+	const tempFile = `${destination}.tmp-${crypto.randomUUID()}`;
+	try {
+		const handle = await fs.open(
+			tempFile,
+			fsSync.constants.O_WRONLY | fsSync.constants.O_CREAT | fsSync.constants.O_EXCL | fsSync.constants.O_NOFOLLOW,
+			original.mode & 0o777,
+		);
+		try {
+			await handle.writeFile(content, "utf-8");
+			await handle.chmod(original.mode & 0o777);
+			await handle.sync();
+		} finally {
+			await handle.close();
+		}
+		const current = await fs.lstat(destination);
+		if (
+			!current.isFile() ||
+			current.isSymbolicLink() ||
+			current.ino !== original.ino ||
+			current.dev !== original.dev ||
+			current.mtimeMs !== original.mtimeMs ||
+			current.ctimeMs !== original.ctimeMs ||
+			(expectedContent !== undefined && (await fs.readFile(destination, "utf-8")) !== expectedContent)
+		) {
+			throw new Error("agent destination changed during repair");
+		}
+		await fs.rename(tempFile, destination);
+		await directory?.sync();
+	} finally {
+		try {
+			await fs.rm(tempFile, { force: true });
+		} finally {
+			await directory?.close();
+		}
+	}
+}
+
 async function ensureRealDirectoryPathNoFollow(
 	directory: string,
 	trustedBase: string,
@@ -131,6 +178,7 @@ async function writeAgentFileNoFollow(
 	content: string,
 	project: boolean,
 	createOnly: boolean,
+	expectedContent?: string,
 ): Promise<void> {
 	const destinationDirectory = path.dirname(destination);
 	if (project) {
@@ -142,20 +190,21 @@ async function writeAgentFileNoFollow(
 	} else {
 		await ensureInstructionDirectory(destinationDirectory, false, "agent destination");
 	}
-	const handle = await fs.open(
-		destination,
-		createOnly
-			? fsSync.constants.O_WRONLY | fsSync.constants.O_CREAT | fsSync.constants.O_EXCL | fsSync.constants.O_NOFOLLOW
-			: fsSync.constants.O_WRONLY |
-					fsSync.constants.O_CREAT |
-					fsSync.constants.O_TRUNC |
-					fsSync.constants.O_NOFOLLOW,
-		0o666,
-	);
-	try {
-		await handle.writeFile(content, "utf-8");
-	} finally {
-		await handle.close();
+	if (createOnly) {
+		// createOnly: file must not exist, use O_EXCL
+		const handle = await fs.open(
+			destination,
+			fsSync.constants.O_WRONLY | fsSync.constants.O_CREAT | fsSync.constants.O_EXCL | fsSync.constants.O_NOFOLLOW,
+			0o666,
+		);
+		try {
+			await handle.writeFile(content, "utf-8");
+		} finally {
+			await handle.close();
+		}
+	} else {
+		// Update existing: use atomic rename for crash-safety
+		await atomicWriteFileNoFollow(destination, content, expectedContent);
 	}
 }
 
@@ -233,11 +282,28 @@ export async function executeActions(
 ): Promise<MigrateAction[]> {
 	const out: MigrateAction[] = [];
 	for (const action of actions) {
-		if (action.operation !== "create" && action.operation !== "update") {
+		const reconcileDirectory =
+			action.type === "agent" && action.operation === "skip" && action.agent?.syncDirectory && action.destination;
+		if (action.operation !== "create" && action.operation !== "update" && !reconcileDirectory) {
 			out.push(action);
 			continue;
 		}
 		try {
+			if (reconcileDirectory) {
+				if (process.platform !== "win32") {
+					const directory = await fs.open(
+						path.dirname(reconcileDirectory),
+						fsSync.constants.O_RDONLY | fsSync.constants.O_NOFOLLOW,
+					);
+					try {
+						await directory.sync();
+					} finally {
+						await directory.close();
+					}
+				}
+				out.push(action);
+				continue;
+			}
 			if (action.type === "mcp" && action.mcp && action.name && action.destination) {
 				// `project` is the migrate scope, not a guess from the directory name.
 				// A user agent dir may itself be named `.gjc`.
@@ -273,6 +339,7 @@ export async function executeActions(
 					action.agent.content,
 					options?.project ?? false,
 					action.operation === "create",
+					action.agent.expectedContent,
 				);
 				out.push(action);
 			} else if (action.type === "command" && action.command && action.destination && action.name) {
