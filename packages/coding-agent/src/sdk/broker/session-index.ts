@@ -138,7 +138,7 @@ function sessionLocatorV2(locator: unknown): locator is SessionLocatorV2 {
 	);
 }
 export interface SessionIndexEvent {
-	version: typeof SDK_STATE_VERSION | typeof SESSION_INDEX_EVENT_VERSION;
+	version: typeof SDK_STATE_VERSION | 4 | typeof SESSION_INDEX_EVENT_VERSION;
 	indexSeq: number;
 	type: SessionIndexEventType;
 	sessionId: string;

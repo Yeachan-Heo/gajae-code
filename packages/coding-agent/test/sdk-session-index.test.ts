@@ -1023,7 +1023,7 @@ describe("SDK session index", () => {
 		const sessionsDir = path.join(dir, "sdk", "sessions");
 		await fs.mkdir(sessionsDir, { recursive: true });
 		const snapshotFile = path.join(sessionsDir, "index.snapshot.json");
-		await fs.writeFile(snapshotFile, JSON.stringify({ version: 5, indexSeq: 7, events: [] }));
+		await fs.writeFile(snapshotFile, JSON.stringify({ version: 6, indexSeq: 7, events: [] }));
 		const unsupported = new SessionIndex(dir);
 		expect(await unsupported.diagnose()).toMatchObject({ status: "unsupported", validPrefixSeq: 0, snapshotSeq: 7 });
 		expect(await unsupported.repair()).toMatchObject({ status: "unsupported", repaired: false });
@@ -1054,7 +1054,7 @@ describe("SDK session index", () => {
 			snapshotSeq: 2,
 		});
 		expect(await futureSnapshot.repair()).toMatchObject({ status: "unsupported", repaired: false });
-		await expect(futureSnapshot.open()).rejects.toThrow(/maximum supported version is 4/);
+		await expect(futureSnapshot.open()).rejects.toThrow(/maximum supported version is 5/);
 		const invalidFutureSnapshot = JSON.stringify({
 			version: 2,
 			indexSeq: 99,
@@ -2471,7 +2471,7 @@ describe("SDK session index", () => {
 		const v4Event = (sessionId: string, indexSeq: number) => {
 			const unsigned = {
 				...event(sessionId),
-				version: SESSION_INDEX_EVENT_VERSION,
+				version: 4,
 				indexSeq,
 				ts: 1,
 			};
@@ -2544,7 +2544,7 @@ describe("SDK session index", () => {
 			return { ...unsigned, checksum: sessionIndexChecksum(unsigned as Parameters<typeof sessionIndexChecksum>[0]) };
 		};
 
-		// A future v5 log row fails closed BEFORE mutation and preserves every byte.
+		// A future log row fails closed BEFORE mutation and preserves every byte.
 		const futureLog = `${JSON.stringify(signed(SESSION_INDEX_EVENT_VERSION, "ok", 1))}\n${JSON.stringify(
 			signed(SESSION_INDEX_EVENT_VERSION + 1, "future", 2),
 		)}\n`;
@@ -2553,10 +2553,10 @@ describe("SDK session index", () => {
 		expect(await future.diagnose()).toMatchObject({
 			status: "unsupported",
 			validPrefixSeq: 1,
-			reason: expect.stringContaining("maximum supported version is 4"),
+			reason: expect.stringContaining("maximum supported version is 5"),
 		});
 		expect(await future.repair()).toMatchObject({ status: "unsupported", repaired: false });
-		await expect(new SessionIndex(dir).open()).rejects.toThrow(/maximum supported version is 4/);
+		await expect(new SessionIndex(dir).open()).rejects.toThrow(/maximum supported version is 5/);
 		expect(await fs.readFile(logPath, "utf8")).toBe(futureLog);
 		expect(await fs.exists(snapshotPath)).toBe(false);
 
@@ -2585,21 +2585,21 @@ describe("SDK session index", () => {
 		// with "maximum supported version is 1", while the dedicated index event
 		// guard accepts v4. The guards must stay distinguishable so no scan path
 		// can apply the generic fence to index rows again.
-		const v4 = { version: SESSION_INDEX_EVENT_VERSION };
+		const v4 = { version: 4 };
 		expect(() => assertSupportedStateVersion("index.jsonl", v4)).toThrow(
-			new UnsupportedStateVersionError("index.jsonl", SESSION_INDEX_EVENT_VERSION),
+			new UnsupportedStateVersionError("index.jsonl", 4),
 		);
 		expect(() => assertSupportedSessionIndexEventVersion("index.jsonl", v4)).not.toThrow();
 		expect(() => assertSupportedSessionIndexEventVersion("index.jsonl", { version: 1 })).not.toThrow();
-		expect(() => assertSupportedSessionIndexEventVersion("index.jsonl", { version: 5 })).toThrow(
-			new UnsupportedStateVersionError("index.jsonl", 5, SESSION_INDEX_EVENT_VERSION),
+		expect(() => assertSupportedSessionIndexEventVersion("index.jsonl", { version: 6 })).toThrow(
+			new UnsupportedStateVersionError("index.jsonl", 6, SESSION_INDEX_EVENT_VERSION),
 		);
 		expect(() =>
 			assertSupportedSnapshotVersion("index.snapshot.json", { version: SESSION_INDEX_SNAPSHOT_VERSION }),
 		).not.toThrow();
 		expect(() => assertSupportedSnapshotVersion("index.snapshot.json", { version: 1 })).not.toThrow();
-		expect(() => assertSupportedSnapshotVersion("index.snapshot.json", { version: 5 })).toThrow(
-			new UnsupportedStateVersionError("index.snapshot.json", 5, SESSION_INDEX_SNAPSHOT_VERSION),
+		expect(() => assertSupportedSnapshotVersion("index.snapshot.json", { version: 6 })).toThrow(
+			new UnsupportedStateVersionError("index.snapshot.json", 6, SESSION_INDEX_SNAPSHOT_VERSION),
 		);
 	});
 	it("canonicalizes cwd and reports null worktree root outside Git", async () => {

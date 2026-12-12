@@ -7,7 +7,7 @@ import { Settings } from "../src/config/settings";
 import type { ExtensionAPI, ExtensionContext } from "../src/extensibility/extensions";
 import { resolveSessionLocator, SessionIndex } from "../src/sdk/broker/session-index";
 import { ChatDaemonRuntime } from "../src/sdk/bus/chat-daemon-runtime";
-import { tokenFingerprint } from "../src/sdk/bus/config";
+import { getNotificationConfig, tokenFingerprint } from "../src/sdk/bus/config";
 import type { DiscordProvider, DiscordThread } from "../src/sdk/bus/discord-provider";
 import { createNotificationsExtension } from "../src/sdk/bus/index";
 import { NotificationSessionController } from "../src/sdk/bus/session-control";
@@ -167,7 +167,7 @@ describe("notification opt-out suppression (#8383)", () => {
 		const normalEndpoint = await seedEndpoint(root, "sess-normal");
 
 		const index = await new SessionIndex(agentDir).open();
-		await index.append({
+		const registration = await index.append({
 			type: "host_registered",
 			sessionId: "sess-opted-out",
 			locator,
@@ -196,6 +196,8 @@ describe("notification opt-out suppression (#8383)", () => {
 		const regOptedOut = reopened.findHostRegistration("sess-opted-out", 1, process.pid);
 		const regNormal = reopened.findHostRegistration("sess-normal", 1, process.pid);
 		expect(regOptedOut?.notificationsOptOut).toBe(true);
+		// A detached pre-filter daemon accepts only v1/v4 events.
+		expect(registration.version).toBeGreaterThan(4);
 		expect(regNormal?.notificationsOptOut).toBe(false);
 	});
 
@@ -269,6 +271,78 @@ describe("notification opt-out suppression (#8383)", () => {
 			await defaultRouter.stop();
 		}
 	});
+
+	test("eligible lifecycle notifications host advertises explicit admission and attaches to a notification router", async () => {
+		await withNotificationEnv(
+			{ GJC_NOTIFICATIONS: "1", GJC_NOTIFY: undefined, GJC_NOTIFICATIONS_TOKEN: undefined },
+			async () => {
+				const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "gjc-eligible-lifecycle-"));
+				const agentDir = path.join(cwd, ".gjc", "agent");
+				const cleanup = await createNotificationFixtureRoot(cwd, agentDir);
+				const settings = isolatedNotificationSettings(agentDir, {
+					"notifications.enabled": true,
+					"notifications.telegram.enabled": false,
+					"notifications.discord.enabled": false,
+					"notifications.slack.enabled": false,
+				});
+				const handlers = new Map<string, (event: unknown, ctx: unknown) => Promise<void> | void>();
+				const api = {
+					on: (event: string, handler: (event: unknown, ctx: unknown) => Promise<void> | void) => {
+						handlers.set(event, handler);
+					},
+					registerCommand: () => {},
+					sendUserMessage: () => {},
+				} as unknown as ExtensionAPI;
+				attachLifecycleStartupCapability(
+					api,
+					new SdkStartupCapability(new SdkStartupRollbackTracker(), "immediate", "eligible-lifecycle-req"),
+				);
+				createNotificationsExtension(api, {
+					settings,
+					notificationsOptOut: false,
+					controller: new NotificationSessionController({
+						eligible: true,
+						getConfig: () => getNotificationConfig(settings),
+					}),
+				});
+				const sessionId = `eligible-lifecycle-${Date.now()}`;
+				const ctx = {
+					cwd,
+					sessionManager: {
+						getSessionId: () => sessionId,
+						getSessionName: () => "Eligible session",
+						getArtifactsDir: () => cwd,
+						getCwd: () => cwd,
+					},
+				} as unknown as ExtensionContext;
+				const attached: string[] = [];
+				const router = new SessionRouter({
+					agentDir,
+					observer: true,
+					excludeNotificationsOptOut: true,
+					deps: {
+						createClient: async authority => {
+							attached.push(authority.sessionId);
+							return createFakeRouterClient(authority.sessionId);
+						},
+					},
+				});
+				try {
+					await handlers.get("session_start")!({ type: "session_start" }, ctx);
+					const index = await new SessionIndex(agentDir).open();
+					const row = index.listSessions().sessions.find(session => session.sessionId === sessionId);
+					expect(row).toBeDefined();
+					expect(row?.notificationsOptOut).toBe(false);
+					await router.start();
+					expect(attached).toEqual([sessionId]);
+				} finally {
+					await router.stop();
+					await handlers.get("session_shutdown")?.({ type: "session_shutdown" }, ctx);
+					await cleanupFixtureRoot(cleanup);
+				}
+			},
+		);
+	}, 20_000);
 
 	for (const envCase of [
 		{ label: "GJC_NOTIFICATIONS=0", env: { GJC_NOTIFICATIONS: "0", GJC_NOTIFY: undefined } },

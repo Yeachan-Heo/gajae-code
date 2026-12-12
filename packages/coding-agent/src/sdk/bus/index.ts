@@ -10014,7 +10014,7 @@ export function createNotificationsExtension(
 								endpointFileId,
 								...(masterRole ? { masterRole } : {}),
 								...(options.ephemeral ? { ephemeral: true } : {}),
-								...(notificationsOptOut ? { notificationsOptOut: true } : {}),
+								notificationsOptOut,
 								...(lifecycleRequestId ? { lifecycleRequestId } : {}),
 							});
 						},
