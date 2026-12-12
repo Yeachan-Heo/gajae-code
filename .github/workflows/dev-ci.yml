@@ -1,4 +1,5 @@
 name: Dev CI
+run-name: ${{ github.event_name == 'pull_request' && github.base_ref != 'dev' && 'Dev CI - advisory stack snapshot' || 'Dev CI' }}
 
 on:
   push:
@@ -285,7 +286,6 @@ jobs:
           if-no-files-found: error
           retention-days: 1
           overwrite: true
-
 
   # The affected planner decides which tasks dev-ci runs, and it plans its own
   # `ci-selftest`/`affected-selftest` task for script and workflow changes. That
@@ -1500,3 +1500,40 @@ jobs:
           if-no-files-found: error
           retention-days: 1
           overwrite: true
+
+  # Only this context authorizes dev integration, together with owner-enforced
+  # up-to-date branch rules. Stack contexts are immutable snapshot evidence, not
+  # freshness or merge-readiness signals. Never reuse their name for the dev gate.
+  integration-gate:
+    name: ${{ (github.event_name == 'pull_request' && github.event.action == 'edited' && (github.event.changes.body != null || github.event.changes.title != null) && github.event.changes.base == null) && 'Not code evidence - integration gate skipped' || (github.event_name == 'pull_request' && github.base_ref == 'dev') && 'Dev integration gate' || 'Advisory stack snapshot' }}
+    if: ${{ always() && github.event_name == 'pull_request' && !(github.event.action == 'edited' && (github.event.changes.body != null || github.event.changes.title != null) && github.event.changes.base == null) }}
+    needs: [resolve-effective-base, affected, gjc-state-gates, virtual-integration]
+    runs-on: ubuntu-22.04
+    timeout-minutes: 5
+    steps:
+      - name: Require successful exact-candidate validation
+        shell: bash
+        run: |
+          set -euo pipefail
+          test '${{ needs.resolve-effective-base.result }}' = success
+          test '${{ needs.affected.result }}' = success
+          test '${{ needs.gjc-state-gates.result }}' = success
+          test '${{ needs.virtual-integration.result }}' = success
+      - name: Record validation snapshot
+        env:
+          DEV_SHA: ${{ needs.resolve-effective-base.outputs.effective_base_sha }}
+          TARGET_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          TARGET_REF: ${{ github.base_ref }}
+        shell: bash
+        run: |
+          {
+            echo '## Dev CI validation snapshot'
+            printf 'Validated head: `%s`\n\nDev snapshot: `%s`\n\nEvent target: `%s`\n\n' "$HEAD_SHA" "$DEV_SHA" "$TARGET_SHA"
+            if [ "$TARGET_REF" != dev ]; then
+              echo 'Advisory stack snapshot only: not a current-dev guarantee or merge-readiness signal.'
+              echo 'Dev or target advances do not refresh this result; old head/target evidence does not transfer.'
+            fi
+            echo 'Integration into dev requires the Dev integration gate for the exact candidate and owner-enforced up-to-date-with-dev rules across every allowed integration path.'
+            echo 'Until that ruleset enforcement is verified, integration remains blocked.'
+          } >> "$GITHUB_STEP_SUMMARY"

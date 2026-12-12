@@ -86,6 +86,40 @@ function requiredEnvValue(value: WorkflowJob | WorkflowStep, key: string): strin
 
 
 describe("dev-ci Telegram daemon generation guard topology", () => {
+	test("integration gate rejects every non-success dependency and separates stack evidence", async () => {
+		const gate = requiredJob(await workflow(), "integration-gate");
+		expect(gate.needs).toEqual(["resolve-effective-base", "affected", "gjc-state-gates", "virtual-integration"]);
+		expect(gate.if).toContain("always()");
+		expect(gate["continue-on-error"]).toBeUndefined();
+		const check = namedStep(gate, "Require successful exact-candidate validation");
+		expect(check.if).toBeUndefined();
+		expect(check["continue-on-error"]).toBeUndefined();
+		const run = check.run;
+		if (!run) throw new Error("Missing integration gate script");
+		for (const dependency of gate.needs ?? []) {
+			for (const result of ["success", "failure", "cancelled", "skipped", ""]) {
+				const script = run.replace(/\$\{\{ needs\.([a-z-]+)\.result \}\}/g, (_, name: string) => name === dependency ? result : "success");
+				const execution = await $`bash -c ${script}`.quiet().nothrow();
+				expect({ dependency, result, passed: execution.exitCode === 0 }).toEqual({ dependency, result, passed: result === "success" });
+			}
+		}
+		const source = gate.name.replace(/^\$\{\{\s*|\s*\}\}$/g, "");
+		for (const [base, metadata, expected] of [
+			["dev", false, "Dev integration gate"],
+			["lower", false, "Advisory stack snapshot"],
+			["dev", true, "Not code evidence - integration gate skipped"],
+			["lower", true, "Not code evidence - integration gate skipped"],
+		] as const) {
+			const github = { event_name: "pull_request", base_ref: base, event: { action: metadata ? "edited" : "synchronize", changes: metadata ? { body: {} } : {} } };
+			expect(new Function("github", `return (${source});`)(github)).toBe(expected);
+		}
+		const summary = namedStep(gate, "Record validation snapshot");
+		expect(summary.env?.DEV_SHA).toBe("${{ needs.resolve-effective-base.outputs.effective_base_sha }}");
+		expect(summary.env?.TARGET_SHA).toBe("${{ github.event.pull_request.base.sha }}");
+		expect(summary.env?.HEAD_SHA).toBe("${{ github.event.pull_request.head.sha }}");
+		expect(summary.run).toContain("not a current-dev guarantee");
+	});
+
 	test("native stacked PRs run Dev CI and are validated against the dev integration base", async () => {
 		const d = await workflow();
 		const on = d.on as unknown as { pull_request: { branches?: string[]; "branches-ignore"?: string[] } };
